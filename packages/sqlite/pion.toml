@@ -1,0 +1,23 @@
+[package]
+name = "sqlite"
+version = "0.1.0"
+license = "MIT"
+description = "Safe cross-platform SQLite 3 native runtime binding for Pion"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_sqlite.c"]
+libs = ["sqlite3"]
+
+[link.macos]
+c_sources = ["native/pion_sqlite.c"]
+libs = ["sqlite3"]
+
+[link.ios]
+c_sources = ["native/pion_sqlite.c"]
+libs = ["sqlite3"]
+
+[link.windows]
+c_sources = ["native/pion_sqlite.c"]
+libs = ["winsqlite3"]

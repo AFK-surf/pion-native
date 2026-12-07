@@ -1,0 +1,290 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned AFK-surf/pion compiler revision used to build and test packages.
+  PION_REV: 7a16438725ff5dcdc053e1236133aa3a1817337c
+
+jobs:
+  linux:
+    name: Linux x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          echo "PION_OUT=$RUNNER_TEMP/pion-out" >> "$GITHUB_ENV"
+          echo "PION_CACHE_DIR=$RUNNER_TEMP/pion-cas" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure libsqlite3-dev is installed
+        run: |
+          if ! pkg-config --exists sqlite3; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libsqlite3-dev
+          fi
+
+      - name: Restore Pion toolchain
+        id: toolchain
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-out
+          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+
+      - name: Check out AFK-surf/pion
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ env.PION_REV }}
+          path: .pion
+          persist-credentials: false
+
+      - name: Bootstrap pionc (seed -> Stage 1)
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          P="$GITHUB_WORKSPACE/.pion"
+          O="$P/out"
+          W="$RUNNER_TEMP/pion-boot"
+          mkdir -p "$O" "$W"
+          export CC=cc
+          sh "$P/scripts/build-qbe.sh" "$O/qbe"
+          sh "$P/scripts/build-runtime.sh" --out-dir "$O" --cli
+          gzip -dc "$P/bootstrap/pionc-seed.ssa.gz" > "$W/seed.ssa"
+          "$O/qbe" -t amd64_sysv --obj -o "$W/pionc0.o" "$W/seed.ssa"
+          cc "$W/pionc0.o" "$O/libpionrt_cli.a" -lm -lpthread -o "$W/pionc0"
+          export PION_QBE="$O/qbe" PION_RT_LIB="$O/libpionrt_cli.a"
+          cd "$P"
+          PION_CACHE_DIR="$W/cas1" "$W/pionc0" build -o "$O/pionc1" compiler/src/core compiler/src/cli/*.pion
+          mkdir -p "$PION_OUT"
+          cp "$O/pionc1" "$O/qbe" "$O/libpionrt.a" "$PION_OUT/"
+          cd "$GITHUB_WORKSPACE"
+          rm -rf "$P" "$W"
+
+      - name: Save Pion toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-out
+          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+
+      - name: Cache Pion CAS
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.toml', 'packages/**/pion.toml', 'packages/**/*.pion', 'packages/**/*.c', 'packages/**/*.h') }}
+          restore-keys: |
+            pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
+
+      - name: Format, check, test, and C unit test
+        run: |
+          set -euo pipefail
+          export PIONC="$PION_OUT/pionc1"
+          export PION_QBE="$PION_OUT/qbe"
+          export PION_RT_LIB="$PION_OUT/libpionrt.a"
+          "$PIONC" --version
+
+          (
+            set -euo pipefail
+            OUT="$("$PIONC" fmt --check --json .)"
+            printf '%s\n' "$OUT"
+            printf '%s' "$OUT" | grep -q '"ok":true'
+          ) &
+          pid_fmt=$!
+          (
+            set -euo pipefail
+            OUT="$("$PIONC" check --json .)"
+            printf '%s\n' "$OUT"
+            printf '%s' "$OUT" | grep -q '"ok":true'
+          ) &
+          pid_chk=$!
+          (
+            set -euo pipefail
+            cc -std=c11 -O2 -Wall -Wextra -Werror \
+              packages/sqlite/native/pion_sqlite.c \
+              packages/sqlite/native/pion_sqlite_test.c \
+              -lsqlite3 -lpthread -o "$RUNNER_TEMP/pion_sqlite_test"
+            "$RUNNER_TEMP/pion_sqlite_test"
+            rm -f "$RUNNER_TEMP/pion_sqlite_test"
+          ) &
+          pid_c=$!
+
+          rc=0
+          wait "$pid_fmt" || rc=1
+          wait "$pid_chk" || rc=1
+          wait "$pid_c" || rc=1
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+
+          OUT="$("$PIONC" test --json .)"
+          printf '%s\n' "$OUT"
+          printf '%s' "$OUT" | grep -q '"ok":true'
+          printf '%s' "$OUT" | grep -q '"failed":0'
+
+      - name: Clean worktree
+        run: |
+          DIRTY=$(git status --porcelain --ignored)
+          if [ -n "$DIRTY" ]; then
+            echo "worktree is not clean:"
+            printf '%s\n' "$DIRTY"
+            exit 1
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job linux duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::linux took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  macos:
+    name: macOS ARM64
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          echo "PION_OUT=$RUNNER_TEMP/pion-out" >> "$GITHUB_ENV"
+          echo "PION_CACHE_DIR=$RUNNER_TEMP/pion-cas" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore Pion toolchain
+        id: toolchain
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-out
+          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+
+      - name: Check out AFK-surf/pion
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ env.PION_REV }}
+          path: .pion
+          persist-credentials: false
+
+      - name: Bootstrap pionc (seed -> Stage 1)
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          P="$GITHUB_WORKSPACE/.pion"
+          O="$P/out"
+          W="$RUNNER_TEMP/pion-boot"
+          mkdir -p "$O" "$W"
+          export CC=cc
+          sh "$P/scripts/build-qbe.sh" "$O/qbe"
+          sh "$P/scripts/build-runtime.sh" --out-dir "$O" --cli
+          gzip -dc "$P/bootstrap/pionc-seed.ssa.gz" > "$W/seed.ssa"
+          "$O/qbe" -t arm64_apple --obj -o "$W/pionc0.o" "$W/seed.ssa"
+          cc "$W/pionc0.o" "$O/libpionrt_cli.a" -lm -lpthread -o "$W/pionc0"
+          export PION_QBE="$O/qbe" PION_RT_LIB="$O/libpionrt_cli.a"
+          cd "$P"
+          PION_CACHE_DIR="$W/cas1" "$W/pionc0" build -o "$O/pionc1" compiler/src/core compiler/src/cli/*.pion
+          mkdir -p "$PION_OUT"
+          cp "$O/pionc1" "$O/qbe" "$O/libpionrt.a" "$PION_OUT/"
+          cd "$GITHUB_WORKSPACE"
+          rm -rf "$P" "$W"
+
+      - name: Save Pion toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-out
+          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+
+      - name: Cache Pion CAS
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.toml', 'packages/**/pion.toml', 'packages/**/*.pion', 'packages/**/*.c', 'packages/**/*.h') }}
+          restore-keys: |
+            pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
+
+      - name: Format, check, test, and C unit test
+        run: |
+          set -euo pipefail
+          export PIONC="$PION_OUT/pionc1"
+          export PION_QBE="$PION_OUT/qbe"
+          export PION_RT_LIB="$PION_OUT/libpionrt.a"
+          "$PIONC" --version
+
+          (
+            set -euo pipefail
+            OUT="$("$PIONC" fmt --check --json .)"
+            printf '%s\n' "$OUT"
+            printf '%s' "$OUT" | grep -q '"ok":true'
+          ) &
+          pid_fmt=$!
+          (
+            set -euo pipefail
+            OUT="$("$PIONC" check --json .)"
+            printf '%s\n' "$OUT"
+            printf '%s' "$OUT" | grep -q '"ok":true'
+          ) &
+          pid_chk=$!
+          (
+            set -euo pipefail
+            cc -std=c11 -O2 -Wall -Wextra -Werror \
+              packages/sqlite/native/pion_sqlite.c \
+              packages/sqlite/native/pion_sqlite_test.c \
+              -lsqlite3 -lpthread -o "$RUNNER_TEMP/pion_sqlite_test"
+            "$RUNNER_TEMP/pion_sqlite_test"
+            rm -f "$RUNNER_TEMP/pion_sqlite_test"
+          ) &
+          pid_c=$!
+
+          rc=0
+          wait "$pid_fmt" || rc=1
+          wait "$pid_chk" || rc=1
+          wait "$pid_c" || rc=1
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+
+          OUT="$("$PIONC" test --json .)"
+          printf '%s\n' "$OUT"
+          printf '%s' "$OUT" | grep -q '"ok":true'
+          printf '%s' "$OUT" | grep -q '"failed":0'
+
+      - name: Clean worktree
+        run: |
+          DIRTY=$(git status --porcelain --ignored)
+          if [ -n "$DIRTY" ]; then
+            echo "worktree is not clean:"
+            printf '%s\n' "$DIRTY"
+            exit 1
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job macos duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::macos took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

@@ -127,7 +127,7 @@ jobs:
           pid_c=$!
           (
             set -euo pipefail
-            cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
               packages/sqlite/native/pion_sqlite.c \
               packages/sqlite/native/pion_sqlite_test.c \
               -lsqlite3 -lpthread -o "$RUNNER_TEMP/pion_sqlite_asan"
@@ -281,7 +281,7 @@ jobs:
           pid_c=$!
           (
             set -euo pipefail
-            cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+            cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
               packages/sqlite/native/pion_sqlite.c \
               packages/sqlite/native/pion_sqlite_test.c \
               -lsqlite3 -lpthread -o "$RUNNER_TEMP/pion_sqlite_asan"

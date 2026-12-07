@@ -27,7 +27,10 @@ typedef SRWLOCK pion_sqlite_lock_t;
 typedef CONDITION_VARIABLE pion_sqlite_cond_t;
 #define PION_SQLITE_LOCK_INIT SRWLOCK_INIT
 #define PION_SQLITE_COND_INIT CONDITION_VARIABLE_INIT
-static void pion_sqlite_lock_init(pion_sqlite_lock_t *l) { InitializeSRWLock(l); }
+static int pion_sqlite_lock_init(pion_sqlite_lock_t *l) {
+    InitializeSRWLock(l);
+    return 1;
+}
 static void pion_sqlite_lock(pion_sqlite_lock_t *l) { AcquireSRWLockExclusive(l); }
 static void pion_sqlite_unlock(pion_sqlite_lock_t *l) { ReleaseSRWLockExclusive(l); }
 static void pion_sqlite_cond_wait(pion_sqlite_cond_t *c, pion_sqlite_lock_t *l) {
@@ -43,7 +46,9 @@ typedef pthread_mutex_t pion_sqlite_lock_t;
 typedef pthread_cond_t pion_sqlite_cond_t;
 #define PION_SQLITE_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
 #define PION_SQLITE_COND_INIT PTHREAD_COND_INITIALIZER
-static void pion_sqlite_lock_init(pion_sqlite_lock_t *l) { pthread_mutex_init(l, NULL); }
+static int pion_sqlite_lock_init(pion_sqlite_lock_t *l) {
+    return pthread_mutex_init(l, NULL) == 0;
+}
 static void pion_sqlite_lock(pion_sqlite_lock_t *l) { pthread_mutex_lock(l); }
 static void pion_sqlite_unlock(pion_sqlite_lock_t *l) { pthread_mutex_unlock(l); }
 static void pion_sqlite_cond_wait(pion_sqlite_cond_t *c, pion_sqlite_lock_t *l) {
@@ -52,6 +57,10 @@ static void pion_sqlite_cond_wait(pion_sqlite_cond_t *c, pion_sqlite_lock_t *l) 
 static void pion_sqlite_cond_broadcast(pion_sqlite_cond_t *c) {
     pthread_cond_broadcast(c);
 }
+#endif
+
+#if !defined(SQLITE_VERSION_NUMBER) || SQLITE_VERSION_NUMBER < 3037000
+#error "pion_sqlite requires SQLite >= 3.37.0 for 64-bit changes APIs"
 #endif
 
 #define PION_SQLITE_MAX_DBS   512u
@@ -325,7 +334,10 @@ int64_t pion_sqlite_open(const char *path, int32_t flags, int32_t busy_timeout_m
             !g_dbs[i].retired &&
             g_dbs[i].inflight == 0) {
             if (!g_dbs[i].lock_inited) {
-                pion_sqlite_lock_init(&g_dbs[i].conn_lock);
+                if (!pion_sqlite_lock_init(&g_dbs[i].conn_lock)) {
+                    handle = -(int64_t)SQLITE_NOMEM;
+                    break;
+                }
                 g_dbs[i].lock_inited = 1;
             }
             g_dbs[i].gen += 1u;
@@ -502,11 +514,7 @@ int64_t pion_sqlite_changes64(int64_t db_h, int32_t *out_rc) {
         }
         return 0;
     }
-#if SQLITE_VERSION_NUMBER >= 3037000
     int64_t n = (int64_t)sqlite3_changes64(db);
-#else
-    int64_t n = (int64_t)sqlite3_changes(db);
-#endif
     release_db(slot);
     if (out_rc != NULL) {
         *out_rc = SQLITE_OK;
@@ -523,11 +531,7 @@ int64_t pion_sqlite_total_changes64(int64_t db_h, int32_t *out_rc) {
         }
         return 0;
     }
-#if SQLITE_VERSION_NUMBER >= 3037000
     int64_t n = (int64_t)sqlite3_total_changes64(db);
-#else
-    int64_t n = (int64_t)sqlite3_total_changes(db);
-#endif
     release_db(slot);
     if (out_rc != NULL) {
         *out_rc = SQLITE_OK;
@@ -640,8 +644,170 @@ int32_t pion_sqlite_wal_checkpoint_hard(
     return (int32_t)rc;
 }
 
+static int sql_is_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static int sql_is_ident_start(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+static int sql_is_ident_cont(unsigned char c) {
+    return sql_is_ident_start(c) || (c >= '0' && c <= '9') || c == '$';
+}
+
+static int sql_kw_eq(const char *s, size_t n, const char *kw) {
+    size_t i = 0;
+    while (kw[i] != '\0') {
+        if (i >= n) {
+            return 0;
+        }
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'a' && c <= 'z') {
+            c = (unsigned char)(c - ('a' - 'A'));
+        }
+        if (c != (unsigned char)kw[i]) {
+            return 0;
+        }
+        i++;
+    }
+    return i == n;
+}
+
+static size_t sql_skip_ws_and_comments(const char *sql, size_t len, size_t i) {
+    while (i < len) {
+        if (sql_is_space((unsigned char)sql[i])) {
+            i++;
+        } else if (i + 1u < len && sql[i] == '-' && sql[i + 1u] == '-') {
+            i += 2u;
+            while (i < len && sql[i] != '\n') {
+                i++;
+            }
+        } else if (i + 1u < len && sql[i] == '/' && sql[i + 1u] == '*') {
+            i += 2u;
+            while (i + 1u < len && !(sql[i] == '*' && sql[i + 1u] == '/')) {
+                i++;
+            }
+            if (i + 1u < len) {
+                i += 2u;
+            } else {
+                i = len;
+            }
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+static int sql_has_token(const char *sql, size_t len) {
+    return sql_skip_ws_and_comments(sql, len, 0) < len;
+}
+
+// Allocation-free lexical scan run BEFORE sqlite3_prepare_v2 so multi-statement inputs
+// (such as "PRAGMA foreign_keys = ON; SELECT 1" or "BEGIN; SELECT 1") are rejected
+// without executing any prepare-time PRAGMA side effects.
+static int has_multiple_statements(const char *sql, size_t len) {
+    size_t i = 0;
+    int token_idx = 0;
+    int saw_create = 0;
+    int saw_temp = 0;
+    int is_trigger = 0;
+    int in_trigger_body = 0;
+    int case_depth = 0;
+
+    while (i < len) {
+        i = sql_skip_ws_and_comments(sql, len, i);
+        if (i >= len) {
+            break;
+        }
+        unsigned char c = (unsigned char)sql[i];
+        if (c == '\'' || c == '"' || c == '`') {
+            unsigned char q = c;
+            i++;
+            while (i < len) {
+                if ((unsigned char)sql[i] == q) {
+                    i++;
+                    if (i < len && (unsigned char)sql[i] == q) {
+                        i++;
+                        continue;
+                    }
+                    break;
+                }
+                i++;
+            }
+            token_idx++;
+        } else if (c == '[') {
+            i++;
+            while (i < len && sql[i] != ']') {
+                i++;
+            }
+            if (i < len) {
+                i++;
+            }
+            token_idx++;
+        } else if (sql_is_ident_start(c)) {
+            size_t start = i;
+            i++;
+            while (i < len && sql_is_ident_cont((unsigned char)sql[i])) {
+                i++;
+            }
+            size_t klen = i - start;
+            const char *kw = sql + start;
+            if (token_idx == 0 && sql_kw_eq(kw, klen, "CREATE")) {
+                saw_create = 1;
+            } else if (token_idx == 1 && saw_create) {
+                if (sql_kw_eq(kw, klen, "TRIGGER")) {
+                    is_trigger = 1;
+                } else if (sql_kw_eq(kw, klen, "TEMP") || sql_kw_eq(kw, klen, "TEMPORARY")) {
+                    saw_temp = 1;
+                }
+            } else if (token_idx == 2 && saw_create && saw_temp && sql_kw_eq(kw, klen, "TRIGGER")) {
+                is_trigger = 1;
+            }
+
+            if (is_trigger) {
+                if (!in_trigger_body && sql_kw_eq(kw, klen, "BEGIN")) {
+                    in_trigger_body = 1;
+                } else if (in_trigger_body) {
+                    if (sql_kw_eq(kw, klen, "CASE")) {
+                        case_depth++;
+                    } else if (sql_kw_eq(kw, klen, "END")) {
+                        if (case_depth > 0) {
+                            case_depth--;
+                        } else {
+                            in_trigger_body = 0;
+                        }
+                    }
+                }
+            }
+            token_idx++;
+        } else if (c == ';') {
+            i++;
+            if (!in_trigger_body) {
+                size_t next = sql_skip_ws_and_comments(sql, len, i);
+                if (next < len) {
+                    return 1;
+                }
+                return 0;
+            }
+            token_idx++;
+        } else {
+            i++;
+            token_idx++;
+        }
+    }
+    return 0;
+}
+
 int64_t pion_sqlite_prepare(int64_t db_h, const char *sql, int32_t sql_len, int32_t *out_rc) {
     if (sql == NULL || sql_len <= 0 || memchr(sql, 0, (size_t)sql_len) != NULL) {
+        if (out_rc != NULL) {
+            *out_rc = SQLITE_MISUSE;
+        }
+        return 0;
+    }
+    if (has_multiple_statements(sql, (size_t)sql_len)) {
         if (out_rc != NULL) {
             *out_rc = SQLITE_MISUSE;
         }
@@ -671,23 +837,15 @@ int64_t pion_sqlite_prepare(int64_t db_h, const char *sql, int32_t sql_len, int3
         return 0;
     }
 
-    // Reject multi-statement SQL strings while allowing trailing whitespace/comments.
+    // Defense-in-depth tail check (lexical only — never invokes a second sqlite3_prepare_v2).
     const char *end = sql + sql_len;
-    if (tail != NULL && tail < end) {
-        sqlite3_stmt *extra = NULL;
-        const char *tail2 = NULL;
-        int rc2 = sqlite3_prepare_v2(db, tail, (int)(end - tail), &extra, &tail2);
-        if (rc2 != SQLITE_OK || extra != NULL) {
-            if (extra != NULL) {
-                sqlite3_finalize(extra);
-            }
-            sqlite3_finalize(stmt);
-            release_db(db_slot);
-            if (out_rc != NULL) {
-                *out_rc = SQLITE_MISUSE;
-            }
-            return 0;
+    if (tail != NULL && tail < end && sql_has_token(tail, (size_t)(end - tail))) {
+        sqlite3_finalize(stmt);
+        release_db(db_slot);
+        if (out_rc != NULL) {
+            *out_rc = SQLITE_MISUSE;
         }
+        return 0;
     }
 
     // Release conn_lock BEFORE acquiring g_table_lock (strict lock order).
@@ -1087,15 +1245,17 @@ void *pion_sqlite_column_text(int64_t stmt_h, int32_t index, int64_t *out_len, i
         return copy_bytes(NULL, 0, out_len, NULL);
     }
     const unsigned char *p = sqlite3_column_text(stmt, (int)index);
-    int n = sqlite3_column_bytes(stmt, (int)index);
     int32_t rc = SQLITE_OK;
     void *res = NULL;
-    if (p == NULL && db != NULL && sqlite3_errcode(db) == SQLITE_NOMEM) {
-        rc = SQLITE_NOMEM;
+    if (p == NULL) {
+        if (db != NULL && sqlite3_errcode(db) == SQLITE_NOMEM) {
+            rc = SQLITE_NOMEM;
+        }
         if (out_len != NULL) {
             *out_len = 0;
         }
     } else {
+        int n = sqlite3_column_bytes(stmt, (int)index);
         int32_t oom = 0;
         res = copy_bytes(p, n, out_len, &oom);
         if (oom) {
@@ -1128,15 +1288,17 @@ void *pion_sqlite_column_blob(int64_t stmt_h, int32_t index, int64_t *out_len, i
         return copy_bytes(NULL, 0, out_len, NULL);
     }
     const void *p = sqlite3_column_blob(stmt, (int)index);
-    int n = sqlite3_column_bytes(stmt, (int)index);
     int32_t rc = SQLITE_OK;
     void *res = NULL;
-    if (p == NULL && db != NULL && sqlite3_errcode(db) == SQLITE_NOMEM) {
-        rc = SQLITE_NOMEM;
+    if (p == NULL) {
+        if (db != NULL && sqlite3_errcode(db) == SQLITE_NOMEM) {
+            rc = SQLITE_NOMEM;
+        }
         if (out_len != NULL) {
             *out_len = 0;
         }
     } else {
+        int n = sqlite3_column_bytes(stmt, (int)index);
         int32_t oom = 0;
         res = copy_bytes(p, n, out_len, &oom);
         if (oom) {

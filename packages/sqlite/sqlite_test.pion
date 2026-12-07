@@ -514,6 +514,43 @@ test "NUL rejection, flag validation, and multi-statement prepare rejection" {
     "prepare rejects multiple statements",
   )
 
+  // PRAGMA side-effect regression: rejected BEFORE sqlite3_prepare_v2 runs, so foreign_keys stays 0.
+  expect(query_i64(db, "PRAGMA foreign_keys") == 0L, "foreign_keys initially 0")
+  expect_err_code(
+    db.prepare("PRAGMA foreign_keys = ON; SELECT 1"),
+    SQLITE_MISUSE,
+    "prepare rejects PRAGMA + second statement",
+  )
+  expect(query_i64(db, "PRAGMA foreign_keys") == 0L, "foreign_keys still 0 (no prepare side effect)")
+  expect_err_code(db.prepare("BEGIN; SELECT 1"), SQLITE_MISUSE, "prepare rejects BEGIN; SELECT 1")
+
+  // Valid CREATE TRIGGER with CASE...END and internal semicolons succeeds.
+  unwrap_ok(db.exec("CREATE TABLE tr_src (x INTEGER)"))
+  unwrap_ok(db.exec("CREATE TABLE tr_log (v INTEGER)"))
+  let tr_st = unwrap_stmt(
+    db.prepare(
+      "CREATE TRIGGER tr_after AFTER INSERT ON tr_src BEGIN INSERT INTO tr_log VALUES (CASE WHEN NEW.x > 0 THEN 1 ELSE 0 END); INSERT INTO tr_log VALUES (NEW.x); END; -- ok",
+    ),
+  )
+  match unwrap_step(tr_st.step()) {
+    StepResult::Done => ()
+    StepResult::Row => panic("create trigger done")
+  }
+  unwrap_ok(tr_st.finalize())
+  unwrap_ok(db.exec("INSERT INTO tr_src VALUES (5)"))
+  expect(query_i64(db, "SELECT COUNT(*) FROM tr_log") == 2L, "trigger fired both inserts")
+
+  // Quoted and commented semicolons are allowed.
+  let q_st = unwrap_stmt(db.prepare("SELECT 'a; b', 'it''s;ok' /* ; */ -- ;\n;"))
+  match unwrap_step(q_st.step()) {
+    StepResult::Row => {
+      expect(unwrap_str(q_st.column_text(0)) == "a; b", "quoted semicolon col 0")
+      expect(unwrap_str(q_st.column_text(1)) == "it's;ok", "escaped quote + semicolon col 1")
+    }
+    StepResult::Done => panic("expected quoted row")
+  }
+  unwrap_ok(q_st.finalize())
+
   // Trailing whitespace and comments are allowed.
   let st = unwrap_stmt(db.prepare("SELECT 7; -- ok\n  "))
   match unwrap_step(st.step()) {

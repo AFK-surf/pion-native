@@ -183,9 +183,44 @@ int main(void) {
     const char nul_sql[] = {'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', '\0', '2'};
     REQUIRE(pion_sqlite_prepare(db, nul_sql, (int32_t)sizeof(nul_sql), &rc) == 0 && rc == 21);
 
-    // Multi-statement prepare() rejected
+    // Multi-statement prepare() rejected BEFORE sqlite3_prepare_v2 (no PRAGMA side effects!)
     const char *multi_sql = "SELECT 1; SELECT 2";
     REQUIRE(pion_sqlite_prepare(db, multi_sql, (int32_t)strlen(multi_sql), &rc) == 0 && rc == 21);
+
+    const char *pragma_multi = "PRAGMA foreign_keys = ON; SELECT 1";
+    REQUIRE(pion_sqlite_prepare(db, pragma_multi, (int32_t)strlen(pragma_multi), &rc) == 0 && rc == 21);
+    const char *fk_check = "PRAGMA foreign_keys";
+    int64_t fk_st = pion_sqlite_prepare(db, fk_check, (int32_t)strlen(fk_check), &rc);
+    REQUIRE(fk_st > 0 && rc == 0);
+    REQUIRE(pion_sqlite_step(fk_st) == 100);
+    REQUIRE(pion_sqlite_column_int64(fk_st, 0, &rc) == 0 && rc == 0); // Still 0!
+    REQUIRE(pion_sqlite_finalize(fk_st) == 0);
+
+    // Transaction BEGIN followed by another statement is also rejected
+    const char *begin_multi = "BEGIN; SELECT 1";
+    REQUIRE(pion_sqlite_prepare(db, begin_multi, (int32_t)strlen(begin_multi), &rc) == 0 && rc == 21);
+
+    // Valid CREATE TRIGGER with internal semicolons and CASE...END passes, while trailing statement fails
+    REQUIRE(pion_sqlite_exec(db, "CREATE TABLE trig_log (v INTEGER)") == 0);
+    const char *valid_trig =
+        "CREATE TRIGGER tr_t AFTER INSERT ON t BEGIN "
+        "INSERT INTO trig_log VALUES (CASE WHEN NEW.x > 0 THEN 1 ELSE 0 END); "
+        "INSERT INTO trig_log VALUES (NEW.x); "
+        "END; -- trailing comment";
+    int64_t tr_st = pion_sqlite_prepare(db, valid_trig, (int32_t)strlen(valid_trig), &rc);
+    REQUIRE(tr_st > 0 && rc == 0);
+    REQUIRE(pion_sqlite_step(tr_st) == 101);
+    REQUIRE(pion_sqlite_finalize(tr_st) == 0);
+
+    const char *bad_trig =
+        "CREATE TRIGGER tr_t2 AFTER INSERT ON t BEGIN INSERT INTO trig_log VALUES (1); END; SELECT 1";
+    REQUIRE(pion_sqlite_prepare(db, bad_trig, (int32_t)strlen(bad_trig), &rc) == 0 && rc == 21);
+
+    // Semicolons inside single quotes, double-quoted/bracket/backtick aliases, and comments are allowed
+    const char *quoted_sql = "SELECT 'a;b' AS \"c;d\", 1 AS [e;f], 2 AS `g;h` /* ; */ -- ;\n;";
+    int64_t q_st = pion_sqlite_prepare(db, quoted_sql, (int32_t)strlen(quoted_sql), &rc);
+    REQUIRE(q_st > 0 && rc == 0);
+    REQUIRE(pion_sqlite_finalize(q_st) == 0);
 
     // Trailing whitespace and SQL comment allowed
     const char *comment_sql = "SELECT x FROM t WHERE x = ?; -- trailing comment\n  ";

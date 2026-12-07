@@ -59,7 +59,7 @@ fn run_example() -> Result[Int64, sqlite::SqliteError] {
 
 ## Platform Linking & System Requirements
 
-`packages/sqlite` v0.1.0 links against the platform's system SQLite library via `[link.<target>]` in `packages/sqlite/pion.toml`:
+`packages/sqlite` v0.1.0 requires **SQLite >= 3.37.0** (for 64-bit `sqlite3_changes64` / `sqlite3_total_changes64`, enforced at compile time) and links against the platform's system SQLite library via `[link.<target>]` in `packages/sqlite/pion.toml`:
 
 | Target | Link config | System requirement |
 | --- | --- | --- |

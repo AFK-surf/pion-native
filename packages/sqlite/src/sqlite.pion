@@ -138,14 +138,17 @@ pub fn is_valid_checkpoint_mode(mode : Int) -> Bool {
   mode >= CKPT_PASSIVE && mode <= CKPT_TRUNCATE
 }
 
-fn has_nul_byte(s : String) -> Bool {
-  let b = s.to_bytes()
+fn bytes_has_nul(b : Bytes) -> Bool {
   for i in 0..<b.length() {
     if (b[i].to_int() & 0xFF) == 0 {
       return true
     }
   }
   false
+}
+
+fn has_nul_byte(s : String) -> Bool {
+  bytes_has_nul(s.to_bytes())
 }
 
 fn bytes_to_str(b : Bytes) -> String {
@@ -399,10 +402,10 @@ pub fn Db::wal_checkpoint_hard(
 }
 
 pub fn Db::prepare(self : Db, sql : String) -> Result[Stmt, SqliteError] {
-  if has_nul_byte(sql) {
+  let sbytes = sql.to_bytes()
+  if bytes_has_nul(sbytes) {
     return Err(SqliteError::{ code: SQLITE_MISUSE, message: "SQL must not contain NUL byte" })
   }
-  let sbytes = sql.to_bytes()
   let rc_buf = ptr_alloc(4L)
   ptr_write_i32(rc_buf, 0L, 0)
   let h = pion_sqlite_prepare(self.handle, bytes_data_ptr(sbytes), sbytes.length(), rc_buf)

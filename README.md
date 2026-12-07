@@ -6,7 +6,7 @@ Official cross-platform native/FFI runtime bridge packages for [Pion](https://gi
 
 - [`AFK-surf/pion`](https://github.com/AFK-surf/pion) (`std`) stays free of heavy third-party dependencies and keeps `libpionrt.a < 64 KB`.
 - [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages) stays 100% pure Pion, zero-C, and Wasm32-compatible.
-- **`AFK-surf/pion-native`** hosts safe, auditable, cross-platform C11 FFI bindings to widely deployed native libraries, with generation-checked handle tables and opaque Pion handle types.
+- **`AFK-surf/pion-native`** hosts safe, auditable, cross-platform C11 FFI bindings to widely deployed native libraries, with generation-checked handle tables, per-connection synchronization, and opaque Pion handle types.
 
 ## Packages
 
@@ -59,21 +59,32 @@ fn run_example() -> Result[Int64, sqlite::SqliteError] {
 
 ## Platform Linking & System Requirements
 
-`packages/sqlite` links directly against the platform's system SQLite library via `[link.<target>]` in `packages/sqlite/pion.toml`:
+`packages/sqlite` v0.1.0 links against the platform's system SQLite library via `[link.<target>]` in `packages/sqlite/pion.toml`:
 
 | Target | Link config | System requirement |
 | --- | --- | --- |
 | **Linux** (`[link.linux]`) | `libs = ["sqlite3"]` | System `libsqlite3` development library (`apt install libsqlite3-dev` / `dnf install sqlite-devel` / `apk add sqlite-dev`) |
 | **macOS** (`[link.macos]`) | `libs = ["sqlite3"]` | Built-in macOS SDK `libsqlite3` (no extra install required) |
 | **iOS** (`[link.ios]`) | `libs = ["sqlite3"]` | Built-in iOS SDK `libsqlite3.tbd` (no extra install required) |
-| **Windows** (`[link.windows]`) | `libs = ["winsqlite3"]` | Built-in `winsqlite3.dll` (Windows 10+) and Windows SDK import library (no separate `sqlite3.dll` required) |
-| **Android** (planned) | — | The Android NDK does not ship a public `libsqlite3` for apps. Future Android support will bundle the SQLite C amalgamation (`sqlite3.c`) under `[link.android]` as an opt-in source unit. |
+| **Windows** (`[link.windows]`) | `libs = ["winsqlite3"]` | Built-in `winsqlite3.dll` (Windows 10+) and Windows SDK import library (Windows CI verification planned in v0.2.0) |
+| **Android** (planned v0.2.0) | — | The Android NDK does not ship a public `libsqlite3` for apps. Future Android support will bundle the SQLite C amalgamation (`sqlite3.c`) under `[link.android]` as an opt-in source unit. |
+
+## Scope & Migration Boundary (v0.1.0)
+
+`packages/sqlite` **v0.1.0** is a clean standalone runtime binding linking system `-lsqlite3` (Linux/macOS/iOS) and `winsqlite3` (Windows). It is **not** a drop-in replacement for:
+
+- **`AFK-surf/monoid/pion/station`** (`sqlite_ffi` / `sql_db`): `monoid` links SQLite statically through host-embedded `libstillfail_shell.a` (bundled rusqlite); linking system `-lsqlite3` alongside a second in-process SQLite copy would risk POSIX `fcntl` lock corruption.
+- **`AFK-surf/Cue/clients/pion/packages/comma_store`**: targets Android where no system `libsqlite3` exists in the NDK.
+
+A host-provided SQLite link mode (omitting `-lsqlite3` when the host binary already exports `sqlite3_*`), Android amalgamation support, and Windows CI verification are tracked for **v0.2.0**.
 
 ## Safety Model
 
 - **Opaque handles**: `Db` and `Stmt` store `priv handle : Int64`, preventing external packages from forging handles or accessing raw pointers (`E_PRIVATE_FIELD`).
-- **Generation-checked C tables**: `native/pion_sqlite.c` maps handles through mutex/SRWLOCK-protected slot tables with monotonic generations. Double-close, double-finalize, use-after-close, and statement-after-db-close return `Err(SqliteError { code: SQLITE_MISUSE, ... })` instead of UAF.
-- **Cascading cleanup on close**: `Db::close` invalidates and finalizes any remaining prepared statements owned by that connection before calling `sqlite3_close_v2`, preventing zombie connections and leaks.
+- **47-bit generation-checked tables & per-connection lock**: `native/pion_sqlite.c` maps handles through a table lock + condition variable and serializes all SQLite calls and borrowed-buffer copies (`column_text`, `column_blob`, `column_name`, `errmsg`) under each connection's `conn_lock`. `finalize` and `close` drain all in-flight operations before freeing SQLite resources, eliminating concurrent UAF and data races even when handles are shared across threads.
+- **Strict API guards**: `OPEN_NO_MUTEX` is rejected (`SQLITE_OPEN_FULLMUTEX` is always enforced); embedded NUL bytes and multi-statement `prepare` strings are rejected; `column_*` value reads are guarded by `sqlite3_data_count`; OOM returns `SQLITE_NOMEM` without `abort()`.
+- **Cascading cleanup on close**: `Db::close` drains in-flight ops and finalizes all remaining prepared statements in an intrusive per-connection list (zero heap allocation) before calling `sqlite3_close_v2`.
+- **Transaction exclusivity**: `Db::transaction` / `Db::savepoint` callbacks require exclusive logical access to the connection for their duration.
 
 ## Development & Verification
 
@@ -82,6 +93,8 @@ pionc fmt --check .
 pionc check --json .
 pionc test --json .
 cc -std=c11 -O2 -Wall -Wextra -Werror packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_test && /tmp/pion_sqlite_test
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_asan && /tmp/pion_sqlite_asan
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_tsan && /tmp/pion_sqlite_tsan
 ```
 
 ## License

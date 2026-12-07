@@ -93,7 +93,7 @@ jobs:
           restore-keys: |
             pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
 
-      - name: Format, check, test, and C unit test
+      - name: Format, check, test, and C sanitizer suite
         run: |
           set -euo pipefail
           export PIONC="$PION_OUT/pionc1"
@@ -125,11 +125,33 @@ jobs:
             rm -f "$RUNNER_TEMP/pion_sqlite_test"
           ) &
           pid_c=$!
+          (
+            set -euo pipefail
+            cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+              packages/sqlite/native/pion_sqlite.c \
+              packages/sqlite/native/pion_sqlite_test.c \
+              -lsqlite3 -lpthread -o "$RUNNER_TEMP/pion_sqlite_asan"
+            "$RUNNER_TEMP/pion_sqlite_asan"
+            rm -f "$RUNNER_TEMP/pion_sqlite_asan"
+          ) &
+          pid_asan=$!
+          (
+            set -euo pipefail
+            cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread \
+              packages/sqlite/native/pion_sqlite.c \
+              packages/sqlite/native/pion_sqlite_test.c \
+              -lsqlite3 -lpthread -o "$RUNNER_TEMP/pion_sqlite_tsan"
+            "$RUNNER_TEMP/pion_sqlite_tsan"
+            rm -f "$RUNNER_TEMP/pion_sqlite_tsan"
+          ) &
+          pid_tsan=$!
 
           rc=0
           wait "$pid_fmt" || rc=1
           wait "$pid_chk" || rc=1
           wait "$pid_c" || rc=1
+          wait "$pid_asan" || rc=1
+          wait "$pid_tsan" || rc=1
           if [ "$rc" -ne 0 ]; then
             exit "$rc"
           fi
@@ -225,7 +247,7 @@ jobs:
           restore-keys: |
             pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
 
-      - name: Format, check, test, and C unit test
+      - name: Format, check, test, and C sanitizer suite
         run: |
           set -euo pipefail
           export PIONC="$PION_OUT/pionc1"
@@ -257,11 +279,33 @@ jobs:
             rm -f "$RUNNER_TEMP/pion_sqlite_test"
           ) &
           pid_c=$!
+          (
+            set -euo pipefail
+            cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+              packages/sqlite/native/pion_sqlite.c \
+              packages/sqlite/native/pion_sqlite_test.c \
+              -lsqlite3 -lpthread -o "$RUNNER_TEMP/pion_sqlite_asan"
+            "$RUNNER_TEMP/pion_sqlite_asan"
+            rm -f "$RUNNER_TEMP/pion_sqlite_asan"
+          ) &
+          pid_asan=$!
+          (
+            set -euo pipefail
+            cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread \
+              packages/sqlite/native/pion_sqlite.c \
+              packages/sqlite/native/pion_sqlite_test.c \
+              -lsqlite3 -lpthread -o "$RUNNER_TEMP/pion_sqlite_tsan"
+            "$RUNNER_TEMP/pion_sqlite_tsan"
+            rm -f "$RUNNER_TEMP/pion_sqlite_tsan"
+          ) &
+          pid_tsan=$!
 
           rc=0
           wait "$pid_fmt" || rc=1
           wait "$pid_chk" || rc=1
           wait "$pid_c" || rc=1
+          wait "$pid_asan" || rc=1
+          wait "$pid_tsan" || rc=1
           if [ "$rc" -ne 0 ]; then
             exit "$rc"
           fi

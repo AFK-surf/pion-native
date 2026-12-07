@@ -8,13 +8,17 @@ extern "C" {
 #endif
 
 // Cross-platform C11 bridge over system `sqlite3_*` (libsqlite3 on Linux/macOS/iOS,
-// winsqlite3 on Windows). Handles are generation-checked indices into private C tables
-// (never raw pointers) so double-close, use-after-close, double-finalize, and
-// statement-after-db-close fail safely with SQLITE_MISUSE without UAF.
+// winsqlite3 on Windows).
 //
-// Threading contract: the internal handle-table lock protects slot allocation, lookup,
-// and release only. Callers must serialize concurrent operations on the same Db/Stmt
-// handle unless opened with SQLITE_OPEN_FULLMUTEX.
+// Concurrency & lifetime safety:
+// - Handles encode a 16-bit slot index and a 47-bit monotonic generation (never raw pointers).
+// - Every operation acquires the table lock to validate the handle and bump inflight counts,
+//   then acquires the per-connection lock (`conn_lock`) before calling SQLite or copying any
+//   borrowed SQLite buffers (`column_text`, `column_blob`, `column_name`, `errmsg`).
+// - `finalize` and `close` mark handles closing and wait on the condition variable until all
+//   in-flight operations complete before calling `sqlite3_finalize` / `sqlite3_close_v2`,
+//   preventing concurrent UAF and data races even when handles are shared across threads.
+// - Connections are always opened with `SQLITE_OPEN_FULLMUTEX`; `SQLITE_OPEN_NOMUTEX` is rejected.
 
 int64_t pion_sqlite_open(const char *path, int32_t flags, int32_t busy_timeout_ms);
 int32_t pion_sqlite_close(int64_t db);
@@ -22,8 +26,10 @@ int32_t pion_sqlite_busy_timeout(int64_t db, int32_t ms);
 void *pion_sqlite_errmsg(int64_t db, int64_t *out_len);
 void *pion_sqlite_stmt_errmsg(int64_t stmt, int64_t *out_len);
 void *pion_sqlite_errstr(int32_t rc, int64_t *out_len);
+int32_t pion_sqlite_extended_errcode(int64_t db, int32_t *out_rc);
 int32_t pion_sqlite_exec(int64_t db, const char *sql);
-int32_t pion_sqlite_changes(int64_t db, int32_t *out_rc);
+int64_t pion_sqlite_changes64(int64_t db, int32_t *out_rc);
+int64_t pion_sqlite_total_changes64(int64_t db, int32_t *out_rc);
 int64_t pion_sqlite_last_insert_rowid(int64_t db, int32_t *out_rc);
 int32_t pion_sqlite_autocommit(int64_t db, int32_t *out_rc);
 int32_t pion_sqlite_wal_checkpoint(

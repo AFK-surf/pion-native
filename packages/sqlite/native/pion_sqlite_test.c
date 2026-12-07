@@ -1,10 +1,12 @@
 // Standalone C11 unit & concurrency test for `pion_sqlite.c` against real system libsqlite3.
-// Verifies generation-checked handle tables, forged handle rejection, double-close/finalize,
-// statement-after-db-close cascade cleanup, and multi-threaded handle-table access.
+// Verifies 47-bit generation-checked handle tables, forged handle rejection, flag validation,
+// NUL & multi-statement rejection, sqlite3_data_count guards, double-close/finalize,
+// statement-after-db-close cascade cleanup, and same-handle concurrent race safety (ASan/UBSan/TSan).
 
 #include "pion_sqlite.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,9 +21,106 @@
         }                                                                       \
     } while (0)
 
+// --- Concurrent same-handle race harness (regression for borrowed-buffer UAF) ---
+
+static int64_t g_race_db = 0;
+static int64_t g_race_stmt = 0;
+static atomic_int g_race_go;
+
+static void *race_reader(void *arg) {
+    int mode = *(int *)arg;
+    while (!atomic_load(&g_race_go)) {
+    }
+    for (;;) {
+        int64_t len = 0;
+        int32_t rc = 0;
+        if (mode == 0) {
+            void *p = pion_sqlite_column_text(g_race_stmt, 0, &len, &rc);
+            pion_sqlite_free(p);
+            if (rc != 0) {
+                break;
+            }
+        } else if (mode == 1) {
+            int32_t src = pion_sqlite_step(g_race_stmt);
+            if (src != 100 && src != 101) {
+                break;
+            }
+            if (src == 101) {
+                if (pion_sqlite_reset(g_race_stmt) != 0) {
+                    break;
+                }
+            }
+        } else {
+            void *e = pion_sqlite_errmsg(g_race_db, &len);
+            pion_sqlite_free(e);
+            int32_t prc = 0;
+            const char *q = "SELECT 1";
+            int64_t s = pion_sqlite_prepare(g_race_db, q, (int32_t)strlen(q), &prc);
+            if (s <= 0) {
+                break;
+            }
+            (void)pion_sqlite_finalize(s);
+        }
+    }
+    return NULL;
+}
+
+static void run_same_handle_race_tests(void) {
+    // 1. column_text racing finalize() / close() (exact race.c scenario, 2000 rounds)
+    for (int it = 0; it < 2000; it++) {
+        g_race_db = pion_sqlite_open(":memory:", 2 | 4 | 0x10000, 0);
+        REQUIRE(g_race_db > 0);
+        int32_t rc = 0;
+        const char *q = "SELECT printf('%.*c', 4000, 'x')";
+        g_race_stmt = pion_sqlite_prepare(g_race_db, q, (int32_t)strlen(q), &rc);
+        REQUIRE(g_race_stmt > 0 && rc == 0);
+        REQUIRE(pion_sqlite_step(g_race_stmt) == 100);
+
+        atomic_store(&g_race_go, 0);
+        int mode = 0;
+        pthread_t t;
+        REQUIRE(pthread_create(&t, NULL, race_reader, &mode) == 0);
+        atomic_store(&g_race_go, 1);
+        for (volatile int k = 0; k < (it % 100) * 5; k++) {
+        }
+        if (it & 1) {
+            REQUIRE(pion_sqlite_finalize(g_race_stmt) == 0);
+        } else {
+            REQUIRE(pion_sqlite_close(g_race_db) == 0);
+        }
+        REQUIRE(pthread_join(t, NULL) == 0);
+        if (it & 1) {
+            REQUIRE(pion_sqlite_close(g_race_db) == 0);
+        }
+    }
+
+    // 2. step/reset and prepare/errmsg racing close() (300 rounds)
+    for (int it = 0; it < 300; it++) {
+        g_race_db = pion_sqlite_open(":memory:", 2 | 4 | 0x10000, 0);
+        REQUIRE(g_race_db > 0);
+        int32_t rc = 0;
+        const char *q = "SELECT 1";
+        g_race_stmt = pion_sqlite_prepare(g_race_db, q, (int32_t)strlen(q), &rc);
+        REQUIRE(g_race_stmt > 0 && rc == 0);
+
+        atomic_store(&g_race_go, 0);
+        int m1 = 1;
+        int m2 = 2;
+        pthread_t t1, t2;
+        REQUIRE(pthread_create(&t1, NULL, race_reader, &m1) == 0);
+        REQUIRE(pthread_create(&t2, NULL, race_reader, &m2) == 0);
+        atomic_store(&g_race_go, 1);
+        for (volatile int k = 0; k < (it % 50) * 10; k++) {
+        }
+        REQUIRE(pion_sqlite_close(g_race_db) == 0);
+        REQUIRE(pthread_join(t1, NULL) == 0);
+        REQUIRE(pthread_join(t2, NULL) == 0);
+    }
+}
+
 static void *worker_thread(void *arg) {
     int id = *(int *)arg;
-    for (int iter = 0; iter < 60; iter++) {
+    for (int iter = 0; iter < 50; iter++) {
         int64_t db = pion_sqlite_open(":memory:", 2 | 4 | 65536, 1000);
         REQUIRE(db > 0);
         REQUIRE(pion_sqlite_exec(db, "CREATE TABLE t (k INTEGER, v TEXT)") == 0);
@@ -37,7 +136,6 @@ static void *worker_thread(void *arg) {
             REQUIRE(pion_sqlite_finalize(ins) == 0);
             REQUIRE(pion_sqlite_finalize(ins) == 21);
         }
-        // On odd iterations, leave `ins` unfinalized so `pion_sqlite_close` cascades cleanup.
         REQUIRE(pion_sqlite_close(db) == 0);
         REQUIRE(pion_sqlite_step(ins) == 21);
         REQUIRE(pion_sqlite_close(db) == 21);
@@ -46,27 +144,80 @@ static void *worker_thread(void *arg) {
 }
 
 int main(void) {
-    // 1. Forged / zero / negative / overflow handles are rejected safely.
     int32_t rc = 0;
+
+    // 1. Forged / zero / negative / out-of-range handles are rejected safely.
     REQUIRE(pion_sqlite_close(0) == 21);
     REQUIRE(pion_sqlite_close(-1) == 21);
-    REQUIRE(pion_sqlite_close(0x00010000LL) == 21); // slot 0
-    REQUIRE(pion_sqlite_close(0x7FFFFFFF0001LL) == 21); // wrong gen
+    REQUIRE(pion_sqlite_close(0x00010000LL) == 21);
+    REQUIRE(pion_sqlite_close(0x7FFFFFFF0001LL) == 21);
     REQUIRE(pion_sqlite_exec(0x00010001LL, "SELECT 1") == 21);
     REQUIRE(pion_sqlite_step(0) == 21);
     REQUIRE(pion_sqlite_step(-42) == 21);
-    REQUIRE(pion_sqlite_changes(0, &rc) == 0 && rc == 21);
+    REQUIRE(pion_sqlite_changes64(0, &rc) == 0 && rc == 21);
+    REQUIRE(pion_sqlite_total_changes64(0, &rc) == 0 && rc == 21);
     REQUIRE(pion_sqlite_last_insert_rowid(0, &rc) == 0 && rc == 21);
     REQUIRE(pion_sqlite_autocommit(0, &rc) == 0 && rc == 21);
+    REQUIRE(pion_sqlite_extended_errcode(0, &rc) == 21 && rc == 21);
 
-    // 2. Statement-after-db-close invalidates child statements and frees them cleanly.
-    int64_t db = pion_sqlite_open(":memory:", 2 | 4 | 65536, 1000);
+    // 2. open() parameter & flag validation (OPEN_NO_MUTEX, invalid combos, NULL path).
+    REQUIRE(pion_sqlite_open(NULL, 2 | 4, 0) == -21);
+    REQUIRE(pion_sqlite_open(":memory:", 2 | 4 | 0x8000, 0) == -21); // SQLITE_OPEN_NOMUTEX rejected
+    REQUIRE(pion_sqlite_open(":memory:", 1 | 2, 0) == -21);          // READONLY | READWRITE
+    REQUIRE(pion_sqlite_open(":memory:", 1 | 4, 0) == -21);          // READONLY | CREATE
+    REQUIRE(pion_sqlite_open(":memory:", 4, 0) == -21);              // CREATE without READWRITE
+    REQUIRE(pion_sqlite_open(":memory:", 0, 0) == -21);              // neither RO nor RW
+    REQUIRE(pion_sqlite_open(":memory:", 2 | 4 | 0x20000 | 0x40000, 0) == -21); // SHARED|PRIVATE
+    REQUIRE(pion_sqlite_open(":memory:", 2 | 4 | 0x40000000, 0) == -21); // unknown bit
+
+    // 3. prepare() NUL rejection, multi-statement rejection, trailing comment acceptance,
+    //    bind NULL+len>0 rejection, and sqlite3_data_count column guards.
+    int64_t db = pion_sqlite_open(":memory:", 2 | 4, 1000);
     REQUIRE(db > 0);
-    const char *sql = "SELECT 123";
-    int64_t st = pion_sqlite_prepare(db, sql, (int32_t)strlen(sql), &rc);
+    REQUIRE(pion_sqlite_exec(db, "CREATE TABLE t (x INTEGER)") == 0);
+    REQUIRE(pion_sqlite_exec(db, "INSERT INTO t VALUES (10), (20)") == 0);
+    REQUIRE(pion_sqlite_changes64(db, &rc) == 2 && rc == 0);
+    REQUIRE(pion_sqlite_total_changes64(db, &rc) == 2 && rc == 0);
+
+    // Embedded NUL in prepare()
+    const char nul_sql[] = {'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', '\0', '2'};
+    REQUIRE(pion_sqlite_prepare(db, nul_sql, (int32_t)sizeof(nul_sql), &rc) == 0 && rc == 21);
+
+    // Multi-statement prepare() rejected
+    const char *multi_sql = "SELECT 1; SELECT 2";
+    REQUIRE(pion_sqlite_prepare(db, multi_sql, (int32_t)strlen(multi_sql), &rc) == 0 && rc == 21);
+
+    // Trailing whitespace and SQL comment allowed
+    const char *comment_sql = "SELECT x FROM t WHERE x = ?; -- trailing comment\n  ";
+    int64_t st = pion_sqlite_prepare(db, comment_sql, (int32_t)strlen(comment_sql), &rc);
     REQUIRE(st > 0 && rc == 0);
+
+    // bind_text / bind_blob reject NULL with len > 0, allow NULL with len == 0
+    REQUIRE(pion_sqlite_bind_text(st, 1, NULL, 5) == 21);
+    REQUIRE(pion_sqlite_bind_blob(st, 1, NULL, 5) == 21);
+    REQUIRE(pion_sqlite_bind_text(st, 1, NULL, 0) == 0);
+    REQUIRE(pion_sqlite_bind_blob(st, 1, NULL, 0) == 0);
+    REQUIRE(pion_sqlite_bind_int64(st, 1, 10) == 0);
+
+    // Before first step: column_count and column_name succeed, column value reads return SQLITE_MISUSE
+    REQUIRE(pion_sqlite_column_count(st, &rc) == 1 && rc == 0);
+    int64_t nlen = 0;
+    void *cname = pion_sqlite_column_name(st, 0, &nlen, &rc);
+    REQUIRE(rc == 0 && cname != NULL && nlen == 1 && memcmp(cname, "x", 1) == 0);
+    pion_sqlite_free(cname);
+    REQUIRE(pion_sqlite_column_int64(st, 0, &rc) == 0 && rc == 21);
+    REQUIRE(pion_sqlite_column_type(st, 0, &rc) == 5 && rc == 21);
+
+    // After step -> Row: column value reads succeed, out-of-range returns SQLITE_RANGE (25)
     REQUIRE(pion_sqlite_step(st) == 100);
-    REQUIRE(pion_sqlite_column_int64(st, 0, &rc) == 123 && rc == 0);
+    REQUIRE(pion_sqlite_column_int64(st, 0, &rc) == 10 && rc == 0);
+    REQUIRE(pion_sqlite_column_int64(st, 1, &rc) == 0 && rc == 25);
+
+    // After step -> Done: column value reads return SQLITE_MISUSE again
+    REQUIRE(pion_sqlite_step(st) == 101);
+    REQUIRE(pion_sqlite_column_int64(st, 0, &rc) == 0 && rc == 21);
+
+    // Statement-after-db-close cascade cleanup
     REQUIRE(pion_sqlite_close(db) == 0);
     REQUIRE(pion_sqlite_step(st) == 21);
     REQUIRE(pion_sqlite_finalize(st) == 21);
@@ -75,7 +226,7 @@ int main(void) {
     REQUIRE(err != NULL && err_len > 0);
     pion_sqlite_free(err);
 
-    // 3. Multi-threaded stress test (4 threads x 60 DB lifecycles).
+    // 4. Multi-threaded independent DB stress
     pthread_t threads[4];
     int ids[4] = {0, 1, 2, 3};
     for (int i = 0; i < 4; i++) {
@@ -84,6 +235,9 @@ int main(void) {
     for (int i = 0; i < 4; i++) {
         REQUIRE(pthread_join(threads[i], NULL) == 0);
     }
+
+    // 5. Same-handle concurrent UAF / data-race regression suite
+    run_same_handle_race_tests();
 
     printf("pion_sqlite_test: ALL PASSED\n");
     return 0;

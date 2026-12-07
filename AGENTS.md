@@ -5,11 +5,14 @@
 ## 1. Safety & API Invariants (Non-Negotiable)
 
 - **Never expose raw pointers or forgeable handles**: all native resource wrapper structs (such as `Db`, `Stmt`) MUST keep their internal handle fields `priv` (`priv handle : Int64`). External callers must never be able to construct or read raw handle integers.
-- **Generation-checked handle tables**: every C bridge (`native/pion_<pkg>.c`) MUST translate integer handles through lock-protected, generation-checked slot tables. Double-close, use-after-close, double-finalize, and child-handle use after parent close MUST safely return `Err` without UAF, memory leaks, or crashes.
+- **47-bit generation-checked tables + per-connection serialization + inflight drain**: every C bridge (`native/pion_<pkg>.c`) MUST translate integer handles through lock-protected, generation-checked slot tables (retiring slots instead of wrapping), serialize per-resource SQLite calls and borrowed-buffer copies under a per-connection lock (`conn_lock`), and drain all in-flight operations via a condition variable before freeing underlying C objects in `finalize`/`close`. Never acquire `g_table_lock` while holding `conn_lock`.
+- **Zero `abort()` on OOM**: bridge helpers must return `SQLITE_NOMEM` on allocation failure and propagate `Err(SQLITE_NOMEM)` to Pion.
+- **Strict FFI boundary validation**: reject `OPEN_NO_MUTEX` (always enforce `SQLITE_OPEN_FULLMUTEX`), validate flag combinations, reject embedded NUL bytes in paths/SQL, reject multi-statement `prepare`, reject `data == NULL && len > 0` on `bind_text`/`bind_blob`, and guard `column_*` value reads with `sqlite3_data_count`.
 - **Zero business-domain naming**: symbol prefixes must be generic `pion_<pkg>_*` (never application-specific prefixes).
-- **Cross-platform C11**: C shims must compile cleanly under `-std=c11 -O2 -Wall -Wextra -Werror` on Linux/macOS/iOS (POSIX `pthread_mutex_t`) and Windows (`SRWLOCK`), with zero non-portable extensions and explicit `[link.<target>]` tables in `pion.toml`.
+- **Cross-platform C11**: C shims must use standard headers (`<sqlite3.h>` / `<winsqlite/winsqlite3.h>`) and compile cleanly under `-std=c11 -O2 -Wall -Wextra -Werror` on Linux/macOS/iOS (POSIX `pthread_mutex_t`/`pthread_cond_t`) and Windows (`SRWLOCK`/`CONDITION_VARIABLE`).
 - **Preserve Pion RC liveness across FFI**: whenever passing `.as_cstr()` or `bytes_data_ptr(b)` into an `extern "C"` call, retain the owning Pion value until after the call returns (e.g. `let _ = b.length()`).
 - **Matched allocators**: free `ptr_alloc(...)` buffers with `ptr_free(...)` and C `malloc(...)` buffers returned across FFI with the package's `pion_<pkg>_free(...)`.
+- **Honest migration boundary**: v0.1.0 links system `-lsqlite3`/`winsqlite3` and is not a drop-in replacement for host-embedded SQLite binaries (`monoid`) or NDK Android (`Cue/comma_store`); host-provided SQLite mode and Android/Windows CI are v0.2.0 milestones.
 
 ## 2. Repository Structure
 
@@ -19,12 +22,13 @@ README.md                        # Overview, platform link requirements, usage
 AGENTS.md / CLAUDE.md            # Agent engineering rules
 index/<name>.toml                # Git-index registry entry (SPEC.md §6)
 packages/<name>/                 # Native bridge package
-  pion.toml                      # [package] + [link.<target>] tables
+  pion.toml                      # [package] + [link.<target>] + [link.test] tables
   native/pion_<name>.{h,c}       # Cross-platform C11 FFI bridge
-  native/pion_<name>_test.c      # Standalone C11 unit + sanitizer test
+  native/pion_<name>_test.c      # Standalone C11 unit + concurrent race + sanitizer test
+  native/test_tmp.c              # Test-only isolated temp DB helper ([link.test])
   src/<name>.pion                # Safe Pion wrapper API
   <name>_test.pion               # Full Pion integration & safety test suite
-.github/workflows/ci.yml         # Ubuntu + macOS CI (<= 60s target, 3m hard cap)
+.github/workflows/ci.yml         # Ubuntu + macOS CI (<= 60s target, 3m hard cap, ASan+UBSan+TSan)
 ```
 
 ## 3. Verification & CI Policy
@@ -37,4 +41,6 @@ packages/<name>/                 # Native bridge package
   pionc check --json .
   pionc test --json .
   cc -std=c11 -O2 -Wall -Wextra -Werror packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_test && /tmp/pion_sqlite_test
+  cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_asan && /tmp/pion_sqlite_asan
+  cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_tsan && /tmp/pion_sqlite_tsan
   ```

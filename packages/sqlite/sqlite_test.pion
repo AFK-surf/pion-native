@@ -1,3 +1,24 @@
+extern "C" fn pion_sqlite_test_tmp_dir(out_len : Ptr) -> Ptr
+extern "C" fn pion_sqlite_test_cleanup_db(dir : Ptr, db_path : Ptr) -> Unit
+
+fn make_tmp_db(name : String) -> (String, String) {
+  let out_len = ptr_alloc(8L)
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = pion_sqlite_test_tmp_dir(out_len)
+  let b = take_c_bytes(p, out_len)
+  let dir = bytes_to_str(b)
+  if dir.length() == 0 {
+    panic("failed to create temp dir")
+  }
+  (dir, dir + "/" + name)
+}
+
+fn cleanup_tmp_db(dir : String, path : String) -> Unit {
+  pion_sqlite_test_cleanup_db(dir.as_cstr(), path.as_cstr())
+  let _ = dir.length()
+  let _ = path.length()
+}
+
 fn expect(cond : Bool, msg : String) -> Unit {
   if !cond {
     panic(msg)
@@ -129,10 +150,14 @@ test "constants and checkpoint mode validation" {
   expect(!is_valid_checkpoint_mode(4), "out-of-range mode")
 }
 
-test "CRUD, changes, last_insert_rowid, autocommit, reset and clear_bindings" {
+test "CRUD, changes64, total_changes, last_insert_rowid, autocommit, reset and clear_bindings" {
   let db = unwrap_db(Db::open_in_memory())
   expect(unwrap_bool(db.autocommit()), "initial autocommit")
-  unwrap_ok(db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, qty INTEGER)"))
+  unwrap_ok(
+    db.exec(
+      "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, qty INTEGER)",
+    ),
+  )
 
   let ins = unwrap_stmt(db.prepare("INSERT INTO items (name, qty) VALUES (?, ?)"))
   expect(!unwrap_bool(ins.readonly()), "insert is not readonly")
@@ -144,7 +169,8 @@ test "CRUD, changes, last_insert_rowid, autocommit, reset and clear_bindings" {
     StepResult::Done => ()
     StepResult::Row => panic("insert should return Done")
   }
-  expect(unwrap_int(db.changes()) == 1, "1 row inserted")
+  expect(unwrap_i64(db.changes()) == 1L, "1 row inserted")
+  expect(unwrap_i64(db.total_changes()) == 1L, "1 total change")
   expect(unwrap_i64(db.last_insert_rowid()) == 1L, "rowid 1")
 
   // Reset keeps bindings unless clear_bindings is called.
@@ -172,6 +198,10 @@ test "CRUD, changes, last_insert_rowid, autocommit, reset and clear_bindings" {
   expect(unwrap_str(sel.column_name(0)) == "id", "col 0 name")
   expect(unwrap_str(sel.column_name(1)) == "name", "col 1 name")
   expect(unwrap_str(sel.column_name(2)) == "qty", "col 2 name")
+
+  // Reading column values before first step must return SQLITE_MISUSE.
+  expect_err_code(sel.column_int64(0), SQLITE_MISUSE, "column_int64 before step")
+  expect_err_code(sel.column_type(0), SQLITE_MISUSE, "column_type before step")
 
   // Row 1: alpha, 10
   match unwrap_step(sel.step()) {
@@ -207,13 +237,16 @@ test "CRUD, changes, last_insert_rowid, autocommit, reset and clear_bindings" {
     StepResult::Done => ()
     StepResult::Row => panic("expected Done after 3 rows")
   }
+  // Reading column values after Done must return SQLITE_MISUSE.
+  expect_err_code(sel.column_int64(0), SQLITE_MISUSE, "column_int64 after Done")
   unwrap_ok(sel.finalize())
 
   // Update and Delete
   unwrap_ok(db.exec("UPDATE items SET qty = 99 WHERE qty IS NULL"))
-  expect(unwrap_int(db.changes()) == 1, "1 row updated")
+  expect(unwrap_i64(db.changes()) == 1L, "1 row updated")
   unwrap_ok(db.exec("DELETE FROM items WHERE id <= 2"))
-  expect(unwrap_int(db.changes()) == 2, "2 rows deleted")
+  expect(unwrap_i64(db.changes()) == 2L, "2 rows deleted")
+  expect(unwrap_i64(db.total_changes()) == 6L, "6 total changes")
   expect(query_i64(db, "SELECT COUNT(*) FROM items") == 1L, "1 row remaining")
 
   unwrap_ok(db.close())
@@ -221,7 +254,11 @@ test "CRUD, changes, last_insert_rowid, autocommit, reset and clear_bindings" {
 
 test "parameter binding: NULL, Int64 boundaries, Double, UTF-8 text, NUL-containing blob" {
   let db = unwrap_db(Db::open_in_memory())
-  unwrap_ok(db.exec("CREATE TABLE types_t (id INTEGER PRIMARY KEY, iv INTEGER, fv REAL, tv TEXT, bv BLOB, nv TEXT)"))
+  unwrap_ok(
+    db.exec(
+      "CREATE TABLE types_t (id INTEGER PRIMARY KEY, iv INTEGER, fv REAL, tv TEXT, bv BLOB, nv TEXT)",
+    ),
+  )
 
   let max64 : Int64 = (0x7FFFFFFFL << 32L) | 0xFFFFFFFFL
   let min64 : Int64 = -max64 - 1L
@@ -236,7 +273,9 @@ test "parameter binding: NULL, Int64 boundaries, Double, UTF-8 text, NUL-contain
   blob_sample[6] = 0x00 as Byte
   blob_sample[7] = 0xFF as Byte
 
-  let ins = unwrap_stmt(db.prepare("INSERT INTO types_t (id, iv, fv, tv, bv, nv) VALUES (?, ?, ?, ?, ?, ?)"))
+  let ins = unwrap_stmt(
+    db.prepare("INSERT INTO types_t (id, iv, fv, tv, bv, nv) VALUES (?, ?, ?, ?, ?, ?)"),
+  )
 
   // Row 1: INT64_MAX, pi, utf8, NUL-blob, NULL
   unwrap_ok(ins.bind_int64(1, 1L))
@@ -266,7 +305,6 @@ test "parameter binding: NULL, Int64 boundaries, Double, UTF-8 text, NUL-contain
   unwrap_ok(ins.finalize())
 
   let sel = unwrap_stmt(db.prepare("SELECT iv, fv, tv, bv, nv FROM types_t ORDER BY id"))
-  // Check Row 1
   match unwrap_step(sel.step()) {
     StepResult::Row => {
       match sel.column_type(0) {
@@ -301,7 +339,6 @@ test "parameter binding: NULL, Int64 boundaries, Double, UTF-8 text, NUL-contain
     StepResult::Done => panic("expected row 1")
   }
 
-  // Check Row 2
   match unwrap_step(sel.step()) {
     StepResult::Row => {
       expect(unwrap_i64(sel.column_int64(0)) == min64, "INT64_MIN roundtrip")
@@ -320,7 +357,6 @@ test "transactions, rollback, and nested savepoints" {
   let db = unwrap_db(Db::open_in_memory())
   unwrap_ok(db.exec("CREATE TABLE log (id INTEGER PRIMARY KEY, tag TEXT)"))
 
-  // Committed transaction
   let res_ok = db.transaction(fn(conn : Db) -> Result[Int, SqliteError] {
     expect(!unwrap_bool(conn.autocommit()), "inside transaction autocommit is false")
     unwrap_ok(conn.exec("INSERT INTO log VALUES (1, 'tx_commit')"))
@@ -330,7 +366,6 @@ test "transactions, rollback, and nested savepoints" {
   expect(unwrap_bool(db.autocommit()), "after commit autocommit is true")
   expect(query_i64(db, "SELECT COUNT(*) FROM log") == 1L, "1 row committed")
 
-  // Rolled-back transaction
   let res_rb = db.transaction(fn(conn : Db) -> Result[Unit, SqliteError] {
     unwrap_ok(conn.exec("INSERT INTO log VALUES (2, 'tx_rollback')"))
     Err(SqliteError::{ code: SQLITE_ERROR, message: "abort tx" })
@@ -339,7 +374,6 @@ test "transactions, rollback, and nested savepoints" {
   expect(unwrap_bool(db.autocommit()), "after rollback autocommit is true")
   expect(query_i64(db, "SELECT COUNT(*) FROM log") == 1L, "rollback discarded row 2")
 
-  // Nested savepoints inside a transaction (including quoted special name)
   let res_sp = db.transaction(fn(conn : Db) -> Result[Unit, SqliteError] {
     unwrap_ok(conn.exec("INSERT INTO log VALUES (10, 'outer')"))
     let sp1 = conn.savepoint("sp_outer\"1", fn(c1 : Db) -> Result[Unit, SqliteError] {
@@ -355,17 +389,19 @@ test "transactions, rollback, and nested savepoints" {
     Ok(())
   })
   unwrap_ok(res_sp)
-  expect(query_i64(db, "SELECT COUNT(*) FROM log") == 3L, "rows 1, 10, 11 committed; 12 rolled back")
+  expect(
+    query_i64(db, "SELECT COUNT(*) FROM log") == 3L,
+    "rows 1, 10, 11 committed; 12 rolled back",
+  )
   expect(query_i64(db, "SELECT COUNT(*) FROM log WHERE id = 12") == 0L, "row 12 absent")
 
-  // Empty savepoint name rejected
   let bad_sp = db.savepoint("", fn(_c : Db) -> Result[Unit, SqliteError] { Ok(()) })
   expect_err_code(bad_sp, SQLITE_MISUSE, "empty savepoint name")
 
   unwrap_ok(db.close())
 }
 
-test "constraint violations return SQLITE_CONSTRAINT with message" {
+test "constraint violations return SQLITE_CONSTRAINT and extended_errcode" {
   let db = unwrap_db(Db::open_in_memory())
   unwrap_ok(
     db.exec(
@@ -374,7 +410,6 @@ test "constraint violations return SQLITE_CONSTRAINT with message" {
   )
   unwrap_ok(db.exec("INSERT INTO users VALUES (1, 'a@example.com', 25)"))
 
-  // UNIQUE violation via exec
   let dup = db.exec("INSERT INTO users VALUES (2, 'a@example.com', 30)")
   match dup {
     Ok(_) => panic("expected UNIQUE constraint error")
@@ -383,17 +418,16 @@ test "constraint violations return SQLITE_CONSTRAINT with message" {
       expect(e.message.length() > 0, "UNIQUE message non-empty")
     }
   }
+  let ext = unwrap_int(db.extended_errcode())
+  expect((ext & 0xFF) == SQLITE_CONSTRAINT, "extended_errcode primary matches SQLITE_CONSTRAINT")
 
-  // NOT NULL violation via prepared statement
   let ins = unwrap_stmt(db.prepare("INSERT INTO users VALUES (?, ?, ?)"))
   unwrap_ok(ins.bind_int64(1, 3L))
   unwrap_ok(ins.bind_null(2))
   unwrap_ok(ins.bind_int64(3, 20L))
   expect_err_code(ins.step(), SQLITE_CONSTRAINT, "NOT NULL constraint")
-  // SQLite's sqlite3_reset returns the error code from the most recent failed step.
   expect_err_code(ins.reset(), SQLITE_CONSTRAINT, "reset propagates step error")
 
-  // CHECK violation via prepared statement
   unwrap_ok(ins.bind_int64(1, 4L))
   unwrap_ok(ins.bind_text(2, "b@example.com"))
   unwrap_ok(ins.bind_int64(3, -5L))
@@ -404,20 +438,17 @@ test "constraint violations return SQLITE_CONSTRAINT with message" {
   unwrap_ok(db.close())
 }
 
-test "WAL mode, checkpoint, and busy timeout on file-backed DB" {
-  let path = "/tmp/pion_sqlite_wal_busy_test.db"
+test "WAL mode, checkpoint (incl. BUSY result), and busy timeout on isolated temp DB" {
+  let (dir, path) = make_tmp_db("wal_busy.db")
   let db1 = unwrap_db(Db::open(path, busy_timeout_ms=200))
   unwrap_ok(db1.exec("PRAGMA journal_mode = WAL"))
-  unwrap_ok(db1.exec("DROP TABLE IF EXISTS wal_t"))
   unwrap_ok(db1.exec("CREATE TABLE wal_t (id INTEGER PRIMARY KEY, body TEXT)"))
   unwrap_ok(db1.exec("INSERT INTO wal_t VALUES (1, 'hello wal')"))
 
-  // Verify busy_timeout pragma and set_busy_timeout
   expect(query_i64(db1, "PRAGMA busy_timeout") == 200L, "initial busy_timeout == 200")
   unwrap_ok(db1.set_busy_timeout(150))
   expect(query_i64(db1, "PRAGMA busy_timeout") == 150L, "updated busy_timeout == 150")
 
-  // WAL checkpoint (passive + truncate + hard)
   let ck1 = match db1.wal_checkpoint(mode=CKPT_PASSIVE) {
     Ok(r) => r
     Err(e) => panic("wal_checkpoint passive failed: " + e.message)
@@ -429,35 +460,78 @@ test "WAL mode, checkpoint, and busy timeout on file-backed DB" {
     Err(e) => panic("wal_checkpoint_hard failed: " + e.message)
   }
   expect(ck2.rc == SQLITE_OK, "hard checkpoint rc == OK")
-  // Verify original busy_timeout restored after wal_checkpoint_hard
   expect(query_i64(db1, "PRAGMA busy_timeout") == 150L, "busy_timeout restored after hard ckpt")
 
-  // Invalid checkpoint mode returns SQLITE_MISUSE
   expect_err_code(db1.wal_checkpoint(mode=99), SQLITE_MISUSE, "invalid checkpoint mode")
 
-  // Two connections: db1 holds write lock, db2 with short busy_timeout gets SQLITE_BUSY
+  // Two connections: db1 holds write lock, db2 with short busy_timeout gets SQLITE_BUSY.
   let db2 = unwrap_db(Db::open(path, busy_timeout_ms=20))
   unwrap_ok(db1.exec("BEGIN IMMEDIATE"))
   unwrap_ok(db1.exec("INSERT INTO wal_t VALUES (2, 'locked')"))
   expect_err_code(db2.exec("BEGIN IMMEDIATE"), SQLITE_BUSY, "db2 blocked by db1 write lock")
-  unwrap_ok(db1.exec("COMMIT"))
 
-  // After db1 commits, db2 can write
+  // Checkpoint TRUNCATE while db1 holds lock returns Ok(CheckpointResult { rc: SQLITE_BUSY, ... }).
+  let ck_busy = match db2.wal_checkpoint(mode=CKPT_TRUNCATE) {
+    Ok(r) => r
+    Err(e) => panic("expected Ok(BUSY) from wal_checkpoint, got Err: " + e.message)
+  }
+  expect(ck_busy.rc == SQLITE_BUSY, "blocked checkpoint returns Ok with rc == SQLITE_BUSY")
+
+  unwrap_ok(db1.exec("COMMIT"))
   unwrap_ok(db2.exec("INSERT INTO wal_t VALUES (3, 'after unlock')"))
   expect(query_i64(db2, "SELECT COUNT(*) FROM wal_t") == 3L, "3 rows visible")
-  unwrap_ok(db2.exec("DROP TABLE wal_t"))
 
   unwrap_ok(db2.close())
   unwrap_ok(db1.close())
+  cleanup_tmp_db(dir, path)
+}
+
+test "NUL rejection, flag validation, and multi-statement prepare rejection" {
+  let sb = StringBuilder::new()
+  sb.write_string("abc")
+  sb.write_byte(0 as Byte)
+  sb.write_string("def")
+  let with_nul = sb.to_string()
+
+  expect_err_code(Db::open(with_nul), SQLITE_MISUSE, "open rejects embedded NUL")
+  expect_err_code(
+    Db::open_with_flags(":memory:", OPEN_READONLY | OPEN_READWRITE),
+    SQLITE_MISUSE,
+    "open rejects READONLY | READWRITE",
+  )
+  expect_err_code(
+    Db::open_with_flags(":memory:", OPEN_READWRITE | OPEN_CREATE | 32768),
+    SQLITE_MISUSE,
+    "open rejects OPEN_NO_MUTEX",
+  )
+
+  let db = unwrap_db(Db::open_in_memory())
+  expect_err_code(db.exec(with_nul), SQLITE_MISUSE, "exec rejects embedded NUL")
+  expect_err_code(db.prepare(with_nul), SQLITE_MISUSE, "prepare rejects embedded NUL")
+  expect_err_code(
+    db.prepare("SELECT 1; SELECT 2"),
+    SQLITE_MISUSE,
+    "prepare rejects multiple statements",
+  )
+
+  // Trailing whitespace and comments are allowed.
+  let st = unwrap_stmt(db.prepare("SELECT 7; -- ok\n  "))
+  match unwrap_step(st.step()) {
+    StepResult::Row => expect(unwrap_i64(st.column_int64(0)) == 7L, "trailing comment query == 7")
+    StepResult::Done => panic("expected row")
+  }
+  unwrap_ok(st.finalize())
+  unwrap_ok(db.close())
 }
 
 test "double-close, use-after-close, double-finalize, and statement-after-db-close return Err safely" {
-  // Open non-existent file read-only -> SQLITE_CANTOPEN
+  let (dir, missing_path) = make_tmp_db("does_not_exist.db")
   expect_err_code(
-    Db::open_with_flags("/tmp/pion_sqlite_definitely_does_not_exist_12345.db", OPEN_READONLY),
+    Db::open_with_flags(missing_path, OPEN_READONLY),
     SQLITE_CANTOPEN,
     "open nonexistent readonly",
   )
+  cleanup_tmp_db(dir, missing_path)
 
   let db = unwrap_db(Db::open_in_memory())
   unwrap_ok(db.exec("CREATE TABLE s (x INTEGER)"))
@@ -466,12 +540,15 @@ test "double-close, use-after-close, double-finalize, and statement-after-db-clo
   let st1 = unwrap_stmt(db.prepare("SELECT x FROM s WHERE x = ?"))
   let st2 = unwrap_stmt(db.prepare("SELECT x FROM s"))
 
-  // Out-of-range bind & column index
   expect_err_code(st1.bind_int64(99, 1L), SQLITE_RANGE, "out-of-range bind index")
-  expect_err_code(st2.column_int64(-1), SQLITE_RANGE, "negative column index")
-  expect_err_code(st2.column_int64(5), SQLITE_RANGE, "out-of-range column index")
+  match unwrap_step(st2.step()) {
+    StepResult::Row => {
+      expect_err_code(st2.column_int64(-1), SQLITE_RANGE, "negative column index")
+      expect_err_code(st2.column_int64(5), SQLITE_RANGE, "out-of-range column index")
+    }
+    StepResult::Done => panic("expected row")
+  }
 
-  // Finalize st1, then double-finalize & use-after-finalize
   unwrap_ok(st1.finalize())
   expect_err_code(st1.finalize(), SQLITE_MISUSE, "double finalize")
   expect_err_code(st1.step(), SQLITE_MISUSE, "step after finalize")
@@ -481,18 +558,18 @@ test "double-close, use-after-close, double-finalize, and statement-after-db-clo
   expect_err_code(st1.column_count(), SQLITE_MISUSE, "column_count after finalize")
   expect_err_code(st1.column_int64(0), SQLITE_MISUSE, "column_int64 after finalize")
 
-  // Close db while st2 is still open -> st2 must be invalidated safely (statement-after-db-close)
   unwrap_ok(db.close())
   expect_err_code(db.close(), SQLITE_MISUSE, "double close")
   expect_err_code(db.exec("SELECT 1"), SQLITE_MISUSE, "exec after close")
   expect_err_code(db.prepare("SELECT 1"), SQLITE_MISUSE, "prepare after close")
   expect_err_code(db.changes(), SQLITE_MISUSE, "changes after close")
+  expect_err_code(db.total_changes(), SQLITE_MISUSE, "total_changes after close")
   expect_err_code(db.last_insert_rowid(), SQLITE_MISUSE, "last_insert_rowid after close")
   expect_err_code(db.autocommit(), SQLITE_MISUSE, "autocommit after close")
+  expect_err_code(db.extended_errcode(), SQLITE_MISUSE, "extended_errcode after close")
   expect_err_code(db.set_busy_timeout(100), SQLITE_MISUSE, "set_busy_timeout after close")
   expect_err_code(db.wal_checkpoint(), SQLITE_MISUSE, "wal_checkpoint after close")
 
-  // Every operation on orphaned st2 returns SQLITE_MISUSE without crashing
   expect_err_code(st2.step(), SQLITE_MISUSE, "stmt step after db close")
   expect_err_code(st2.reset(), SQLITE_MISUSE, "stmt reset after db close")
   expect_err_code(st2.clear_bindings(), SQLITE_MISUSE, "stmt clear_bindings after db close")
@@ -503,7 +580,6 @@ test "double-close, use-after-close, double-finalize, and statement-after-db-clo
 }
 
 test "large blob, bulk rows, and repeated open/close lifecycle without handle exhaustion" {
-  // 1. Large 256 KiB blob round-trip + 500 bulk rows in one transaction
   let db = unwrap_db(Db::open_in_memory())
   unwrap_ok(db.exec("CREATE TABLE bulk (id INTEGER PRIMARY KEY, payload BLOB)"))
 
@@ -555,7 +631,6 @@ test "large blob, bulk rows, and repeated open/close lifecycle without handle ex
   expect(query_i64(db, "SELECT COUNT(*) FROM bulk") == 501L, "501 rows in bulk")
   unwrap_ok(db.close())
 
-  // 2. Repeated open/prepare/step/close cycles (exceeding handle table capacity 512 to prove slot reuse)
   for iter in 0..<600 {
     let d = unwrap_db(Db::open_in_memory())
     let s = unwrap_stmt(d.prepare("SELECT ? + 1"))
@@ -566,7 +641,6 @@ test "large blob, bulk rows, and repeated open/close lifecycle without handle ex
       }
       StepResult::Done => panic("cycle row")
     }
-    // Intentionally leave every 3rd statement unfinalized to exercise Db::close cascade cleanup
     if (iter % 3) != 0 {
       unwrap_ok(s.finalize())
     }
@@ -575,19 +649,16 @@ test "large blob, bulk rows, and repeated open/close lifecycle without handle ex
 }
 
 test "multiple simultaneous connections and interleaved statements stay isolated" {
-  let path = "/tmp/pion_sqlite_multi_conn_test.db"
+  let (dir, path) = make_tmp_db("multi_conn.db")
   let writer = unwrap_db(Db::open(path, busy_timeout_ms=1000))
   let reader = unwrap_db(Db::open(path, busy_timeout_ms=1000))
   unwrap_ok(writer.exec("PRAGMA journal_mode = WAL"))
-  unwrap_ok(writer.exec("DROP TABLE IF EXISTS mc"))
   unwrap_ok(writer.exec("CREATE TABLE mc (k INTEGER PRIMARY KEY, v TEXT)"))
 
-  // Interleave statements on two independent connections (WAL allows concurrent snapshot reads)
   unwrap_ok(writer.exec("INSERT INTO mc VALUES (1, 'v1')"))
   let r_stmt = unwrap_stmt(reader.prepare("SELECT k, v FROM mc ORDER BY k"))
   unwrap_ok(writer.exec("INSERT INTO mc VALUES (2, 'v2')"))
 
-  // Step reader after second insert
   let mut seen = 0
   while true {
     match unwrap_step(r_stmt.step()) {
@@ -600,7 +671,6 @@ test "multiple simultaneous connections and interleaved statements stay isolated
   expect(seen == 2, "reader saw both rows")
   unwrap_ok(r_stmt.finalize())
 
-  // Closing writer does NOT invalidate reader or reader's statements
   let r_stmt2 = unwrap_stmt(reader.prepare("SELECT COUNT(*) FROM mc"))
   unwrap_ok(writer.close())
   match unwrap_step(r_stmt2.step()) {
@@ -610,6 +680,6 @@ test "multiple simultaneous connections and interleaved statements stay isolated
     StepResult::Done => panic("expected count row")
   }
   unwrap_ok(r_stmt2.finalize())
-  unwrap_ok(reader.exec("DROP TABLE mc"))
   unwrap_ok(reader.close())
+  cleanup_tmp_db(dir, path)
 }

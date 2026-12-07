@@ -1,7 +1,7 @@
 // Cross-platform safe SQLite 3 runtime binding for Pion.
-// Calls system `sqlite3_*` (libsqlite3 / winsqlite3) through generation-checked C handle
-// tables (`native/pion_sqlite.c`). Internal `handle` fields on `Db` and `Stmt` are `priv`
-// so external callers cannot forge handles or trigger C-side UAF.
+// Calls system `sqlite3_*` (libsqlite3 / winsqlite3) through 47-bit generation-checked,
+// per-connection-locked C handle tables (`native/pion_sqlite.c`). Internal `handle` fields
+// on `Db` and `Stmt` are `priv` so external callers cannot forge handles or trigger C-side UAF.
 
 extern "C" fn pion_sqlite_open(path : Ptr, flags : Int, busy_timeout_ms : Int) -> Int64
 extern "C" fn pion_sqlite_close(db : Int64) -> Int
@@ -9,8 +9,10 @@ extern "C" fn pion_sqlite_busy_timeout(db : Int64, ms : Int) -> Int
 extern "C" fn pion_sqlite_errmsg(db : Int64, out_len : Ptr) -> Ptr
 extern "C" fn pion_sqlite_stmt_errmsg(stmt : Int64, out_len : Ptr) -> Ptr
 extern "C" fn pion_sqlite_errstr(rc : Int, out_len : Ptr) -> Ptr
+extern "C" fn pion_sqlite_extended_errcode(db : Int64, out_rc : Ptr) -> Int
 extern "C" fn pion_sqlite_exec(db : Int64, sql : Ptr) -> Int
-extern "C" fn pion_sqlite_changes(db : Int64, out_rc : Ptr) -> Int
+extern "C" fn pion_sqlite_changes64(db : Int64, out_rc : Ptr) -> Int64
+extern "C" fn pion_sqlite_total_changes64(db : Int64, out_rc : Ptr) -> Int64
 extern "C" fn pion_sqlite_last_insert_rowid(db : Int64, out_rc : Ptr) -> Int64
 extern "C" fn pion_sqlite_autocommit(db : Int64, out_rc : Ptr) -> Int
 extern "C" fn pion_sqlite_wal_checkpoint(
@@ -81,8 +83,9 @@ pub let OPEN_READWRITE : Int = 2
 pub let OPEN_CREATE : Int = 4
 pub let OPEN_URI : Int = 64
 pub let OPEN_MEMORY : Int = 128
-pub let OPEN_NO_MUTEX : Int = 32768
 pub let OPEN_FULLMUTEX : Int = 65536
+pub let OPEN_SHAREDCACHE : Int = 131072
+pub let OPEN_PRIVATECACHE : Int = 262144
 
 pub let COL_INTEGER : Int = 1
 pub let COL_FLOAT : Int = 2
@@ -133,6 +136,16 @@ pub fn default_open_flags() -> Int {
 
 pub fn is_valid_checkpoint_mode(mode : Int) -> Bool {
   mode >= CKPT_PASSIVE && mode <= CKPT_TRUNCATE
+}
+
+fn has_nul_byte(s : String) -> Bool {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    if (b[i].to_int() & 0xFF) == 0 {
+      return true
+    }
+  }
+  false
 }
 
 fn bytes_to_str(b : Bytes) -> String {
@@ -205,6 +218,9 @@ pub fn Db::open_with_flags(
   flags : Int,
   busy_timeout_ms : Int = 5000,
 ) -> Result[Db, SqliteError] {
+  if has_nul_byte(path) {
+    return Err(SqliteError::{ code: SQLITE_MISUSE, message: "path must not contain NUL byte" })
+  }
   let h = pion_sqlite_open(path.as_cstr(), flags, busy_timeout_ms)
   let _ = path.length()
   if h <= 0L {
@@ -249,7 +265,22 @@ pub fn Db::errmsg(self : Db) -> String {
   bytes_to_str(self.errmsg_bytes())
 }
 
+pub fn Db::extended_errcode(self : Db) -> Result[Int, SqliteError] {
+  let rc_buf = ptr_alloc(4L)
+  ptr_write_i32(rc_buf, 0L, 0)
+  let code = pion_sqlite_extended_errcode(self.handle, rc_buf)
+  let rc = ptr_read_i32(rc_buf, 0L)
+  ptr_free(rc_buf)
+  if rc != SQLITE_OK {
+    return Err(SqliteError::{ code: rc, message: self.errmsg() })
+  }
+  Ok(code)
+}
+
 pub fn Db::exec(self : Db, sql : String) -> Result[Unit, SqliteError] {
+  if has_nul_byte(sql) {
+    return Err(SqliteError::{ code: SQLITE_MISUSE, message: "SQL must not contain NUL byte" })
+  }
   let rc = pion_sqlite_exec(self.handle, sql.as_cstr())
   let _ = sql.length()
   if rc != SQLITE_OK {
@@ -258,10 +289,22 @@ pub fn Db::exec(self : Db, sql : String) -> Result[Unit, SqliteError] {
   Ok(())
 }
 
-pub fn Db::changes(self : Db) -> Result[Int, SqliteError] {
+pub fn Db::changes(self : Db) -> Result[Int64, SqliteError] {
   let rc_buf = ptr_alloc(4L)
   ptr_write_i32(rc_buf, 0L, 0)
-  let n = pion_sqlite_changes(self.handle, rc_buf)
+  let n = pion_sqlite_changes64(self.handle, rc_buf)
+  let rc = ptr_read_i32(rc_buf, 0L)
+  ptr_free(rc_buf)
+  if rc != SQLITE_OK {
+    return Err(SqliteError::{ code: rc, message: self.errmsg() })
+  }
+  Ok(n)
+}
+
+pub fn Db::total_changes(self : Db) -> Result[Int64, SqliteError] {
+  let rc_buf = ptr_alloc(4L)
+  ptr_write_i32(rc_buf, 0L, 0)
+  let n = pion_sqlite_total_changes64(self.handle, rc_buf)
   let rc = ptr_read_i32(rc_buf, 0L)
   ptr_free(rc_buf)
   if rc != SQLITE_OK {
@@ -294,6 +337,8 @@ pub fn Db::autocommit(self : Db) -> Result[Bool, SqliteError] {
   Ok(v != 0)
 }
 
+/// Run a WAL checkpoint. Both `SQLITE_OK` and `SQLITE_BUSY` return `Ok(CheckpointResult)`
+/// so callers can inspect `rc`, `log_frames`, and `checkpointed_frames`.
 pub fn Db::wal_checkpoint(
   self : Db,
   mode : Int = CKPT_PASSIVE,
@@ -310,7 +355,7 @@ pub fn Db::wal_checkpoint(
   let ckpt_frames = ptr_read_i32(ckpt_buf, 0L)
   ptr_free(log_buf)
   ptr_free(ckpt_buf)
-  if rc != SQLITE_OK {
+  if rc != SQLITE_OK && rc != SQLITE_BUSY {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
   Ok(
@@ -322,6 +367,8 @@ pub fn Db::wal_checkpoint(
   )
 }
 
+/// Run a WAL checkpoint with a temporary busy timeout (restored before returning).
+/// Both `SQLITE_OK` and `SQLITE_BUSY` return `Ok(CheckpointResult)`.
 pub fn Db::wal_checkpoint_hard(
   self : Db,
   mode : Int = CKPT_TRUNCATE,
@@ -339,7 +386,7 @@ pub fn Db::wal_checkpoint_hard(
   let ckpt_frames = ptr_read_i32(ckpt_buf, 0L)
   ptr_free(log_buf)
   ptr_free(ckpt_buf)
-  if rc != SQLITE_OK {
+  if rc != SQLITE_OK && rc != SQLITE_BUSY {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
   Ok(
@@ -352,6 +399,9 @@ pub fn Db::wal_checkpoint_hard(
 }
 
 pub fn Db::prepare(self : Db, sql : String) -> Result[Stmt, SqliteError] {
+  if has_nul_byte(sql) {
+    return Err(SqliteError::{ code: SQLITE_MISUSE, message: "SQL must not contain NUL byte" })
+  }
   let sbytes = sql.to_bytes()
   let rc_buf = ptr_alloc(4L)
   ptr_write_i32(rc_buf, 0L, 0)
@@ -365,6 +415,8 @@ pub fn Db::prepare(self : Db, sql : String) -> Result[Stmt, SqliteError] {
   Ok(Stmt::{ handle: h })
 }
 
+/// Run `f` inside `BEGIN IMMEDIATE .. COMMIT`, rolling back on callback or commit error.
+/// Callers must hold exclusive logical access to `self` for the duration of the callback.
 pub fn Db::transaction_err[T, E](
   self : Db,
   f : (Db) -> Result[T, E],
@@ -391,10 +443,15 @@ pub fn Db::transaction_err[T, E](
   }
 }
 
+/// Run `f` inside `BEGIN IMMEDIATE .. COMMIT`.
+/// Callers must hold exclusive logical access to `self` for the duration of the callback.
 pub fn Db::transaction[T](self : Db, f : (Db) -> Result[T, SqliteError]) -> Result[T, SqliteError] {
   self.transaction_err(f, fn(e : SqliteError) -> SqliteError { e })
 }
 
+/// Run `f` inside a named `SAVEPOINT`, rolling back to it on error.
+/// `RELEASE SAVEPOINT` is executed after rollback only when `ROLLBACK TO SAVEPOINT` succeeds.
+/// Callers must hold exclusive logical access to `self` for the duration of the callback.
 pub fn Db::savepoint_err[T, E](
   self : Db,
   name : String,
@@ -411,16 +468,24 @@ pub fn Db::savepoint_err[T, E](
   }
   match f(self) {
     Err(e) => {
-      let _ = self.exec("ROLLBACK TO SAVEPOINT " + qname)
-      let _ = self.exec("RELEASE SAVEPOINT " + qname)
+      match self.exec("ROLLBACK TO SAVEPOINT " + qname) {
+        Ok(_) => {
+          let _ = self.exec("RELEASE SAVEPOINT " + qname)
+        }
+        Err(_) => ()
+      }
       Err(e)
     }
     Ok(v) => {
       match self.exec("RELEASE SAVEPOINT " + qname) {
         Ok(_) => Ok(v)
         Err(e) => {
-          let _ = self.exec("ROLLBACK TO SAVEPOINT " + qname)
-          let _ = self.exec("RELEASE SAVEPOINT " + qname)
+          match self.exec("ROLLBACK TO SAVEPOINT " + qname) {
+            Ok(_) => {
+              let _ = self.exec("RELEASE SAVEPOINT " + qname)
+            }
+            Err(_) => ()
+          }
           Err(map_sql(e))
         }
       }
@@ -428,6 +493,8 @@ pub fn Db::savepoint_err[T, E](
   }
 }
 
+/// Run `f` inside a named `SAVEPOINT`.
+/// Callers must hold exclusive logical access to `self` for the duration of the callback.
 pub fn Db::savepoint[T](
   self : Db,
   name : String,
@@ -444,6 +511,8 @@ pub fn Stmt::finalize(self : Stmt) -> Result[Unit, SqliteError] {
   Ok(())
 }
 
+/// Reset prepared statement state (preserves parameter bindings; call `clear_bindings` explicitly).
+/// Note: per SQLite semantics, if the most recent `step` failed, `reset` also returns that error code.
 pub fn Stmt::reset(self : Stmt) -> Result[Unit, SqliteError] {
   let rc = pion_sqlite_reset(self.handle)
   if rc != SQLITE_OK {

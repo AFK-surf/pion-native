@@ -21,3 +21,6 @@ libs = ["sqlite3"]
 [link.windows]
 c_sources = ["native/pion_sqlite.c"]
 libs = ["winsqlite3"]
+
+[link.test]
+c_sources = ["native/test_tmp.c"]

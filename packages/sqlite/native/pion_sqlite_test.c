@@ -250,6 +250,49 @@ int main(void) {
     const char *dollar_param_multi = "SELECT $label(a;b); SELECT 2";
     REQUIRE(pion_sqlite_prepare(db, dollar_param_multi, (int32_t)strlen(dollar_param_multi), &rc) == 0 && rc == 21);
 
+    // Other SQLite named parameter prefixes (:label(a;b), @label(a;b), #label(a;b))
+    const char *named_params[] = {
+        "SELECT :label(a;b)",
+        "SELECT @label(a;b)",
+        "SELECT #label(a;b)"
+    };
+    for (size_t i = 0; i < 3; i++) {
+        int64_t np_st = pion_sqlite_prepare(db, named_params[i], (int32_t)strlen(named_params[i]), &rc);
+        REQUIRE(np_st > 0 && rc == 0);
+        REQUIRE(pion_sqlite_bind_int64(np_st, 1, (int64_t)(10 + i)) == 0);
+        REQUIRE(pion_sqlite_step(np_st) == 100);
+        REQUIRE(pion_sqlite_column_int64(np_st, 0, &rc) == (int64_t)(10 + i) && rc == 0);
+        REQUIRE(pion_sqlite_finalize(np_st) == 0);
+    }
+    const char *colon_param_multi = "SELECT :label(a;b); SELECT 2";
+    REQUIRE(pion_sqlite_prepare(db, colon_param_multi, (int32_t)strlen(colon_param_multi), &rc) == 0 && rc == 21);
+
+    // Leading/trailing empty semicolons and UTF-8 BOM
+    const char *lead_semi = "; SELECT 1";
+    int64_t ls_st = pion_sqlite_prepare(db, lead_semi, (int32_t)strlen(lead_semi), &rc);
+    REQUIRE(ls_st > 0 && rc == 0);
+    REQUIRE(pion_sqlite_step(ls_st) == 100);
+    REQUIRE(pion_sqlite_column_int64(ls_st, 0, &rc) == 1 && rc == 0);
+    REQUIRE(pion_sqlite_finalize(ls_st) == 0);
+
+    const char *trail_semi = "SELECT 1; ;";
+    int64_t ts_st = pion_sqlite_prepare(db, trail_semi, (int32_t)strlen(trail_semi), &rc);
+    REQUIRE(ts_st > 0 && rc == 0);
+    REQUIRE(pion_sqlite_finalize(ts_st) == 0);
+
+    const char *lead_semi_multi = "; SELECT 1; SELECT 2";
+    REQUIRE(pion_sqlite_prepare(db, lead_semi_multi, (int32_t)strlen(lead_semi_multi), &rc) == 0 && rc == 21);
+
+    const char *only_semis = ";;;";
+    REQUIRE(pion_sqlite_prepare(db, only_semis, (int32_t)strlen(only_semis), &rc) == 0 && rc == 21);
+
+    const char *bom_trig =
+        "\xEF\xBB\xBF" "CREATE TRIGGER example_bom AFTER INSERT ON t BEGIN SELECT 1; END; \xEF\xBB\xBF";
+    int64_t bt_st = pion_sqlite_prepare(db, bom_trig, (int32_t)strlen(bom_trig), &rc);
+    REQUIRE(bt_st > 0 && rc == 0);
+    REQUIRE(pion_sqlite_step(bt_st) == 101);
+    REQUIRE(pion_sqlite_finalize(bt_st) == 0);
+
     // Semicolons inside single quotes, double-quoted/bracket/backtick aliases, and comments are allowed
     const char *quoted_sql = "SELECT 'a;b' AS \"c;d\", 1 AS [e;f], 2 AS `g;h` /* ; */ -- ;\n;";
     int64_t q_st = pion_sqlite_prepare(db, quoted_sql, (int32_t)strlen(quoted_sql), &rc);

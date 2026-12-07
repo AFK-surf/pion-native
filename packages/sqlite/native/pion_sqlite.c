@@ -678,6 +678,11 @@ static size_t sql_skip_ws_and_comments(const char *sql, size_t len, size_t i) {
     while (i < len) {
         if (sql_is_space((unsigned char)sql[i])) {
             i++;
+        } else if (i + 2u < len &&
+                   (unsigned char)sql[i] == 0xEFu &&
+                   (unsigned char)sql[i + 1u] == 0xBBu &&
+                   (unsigned char)sql[i + 2u] == 0xBFu) {
+            i += 3u;
         } else if (i + 1u < len && sql[i] == '-' && sql[i + 1u] == '-') {
             i += 2u;
             while (i < len && sql[i] != '\n') {
@@ -700,8 +705,17 @@ static size_t sql_skip_ws_and_comments(const char *sql, size_t len, size_t i) {
     return i;
 }
 
-static int sql_has_token(const char *sql, size_t len) {
-    return sql_skip_ws_and_comments(sql, len, 0) < len;
+static int sql_has_statement_token(const char *sql, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        i = sql_skip_ws_and_comments(sql, len, i);
+        if (i < len && sql[i] == ';') {
+            i++;
+            continue;
+        }
+        break;
+    }
+    return i < len;
 }
 
 typedef enum {
@@ -739,10 +753,12 @@ static int has_multiple_statements(const char *sql, size_t len) {
         unsigned char c = (unsigned char)sql[i];
         if (c == ';') {
             i++;
-            if (state == SQL_ST_TRIGGER || state == SQL_ST_SEMI) {
+            if (state == SQL_ST_START) {
+                state = SQL_ST_START;
+            } else if (state == SQL_ST_TRIGGER || state == SQL_ST_SEMI) {
                 state = SQL_ST_SEMI;
             } else {
-                return sql_has_token(sql + i, len - i) ? 1 : 0;
+                return sql_has_statement_token(sql + i, len - i) ? 1 : 0;
             }
         } else if (c == '\'' || c == '"' || c == '`') {
             unsigned char q = c;
@@ -776,8 +792,8 @@ static int has_multiple_statements(const char *sql, size_t len) {
             } else {
                 state = SQL_ST_NORMAL;
             }
-        } else if (c == '$') {
-            // SQLite Tcl-style named parameter `$name`, `$a::b`, or `$label(a;b)`.
+        } else if (c == '$' || c == ':' || c == '@' || c == '#') {
+            // SQLite named parameter `$name`, `:name`, `@name`, `#name` (incl. `label(a;b)`).
             i++;
             while (i < len && sql_is_dollar_ident((unsigned char)sql[i])) {
                 i++;
@@ -904,7 +920,7 @@ int64_t pion_sqlite_prepare(int64_t db_h, const char *sql, int32_t sql_len, int3
 
     // Defense-in-depth tail check (lexical only — never invokes a second sqlite3_prepare_v2).
     const char *end = sql + sql_len;
-    if (tail != NULL && tail < end && sql_has_token(tail, (size_t)(end - tail))) {
+    if (tail != NULL && tail < end && sql_has_statement_token(tail, (size_t)(end - tail))) {
         sqlite3_finalize(stmt);
         release_db(db_slot);
         if (out_rc != NULL) {

@@ -584,6 +584,49 @@ test "NUL rejection, flag validation, and multi-statement prepare rejection" {
     "$label(a;b) + second statement rejected",
   )
 
+  // Named parameter prefixes `:`, `@`, `#` with `(a;b)`, leading/trailing `;`, and UTF-8 BOM.
+  for sql in ["SELECT :label(a;b)", "SELECT @label(a;b)", "SELECT #label(a;b)"] {
+    let np_st = unwrap_stmt(db.prepare(sql))
+    unwrap_ok(np_st.bind_int64(1, 88L))
+    match unwrap_step(np_st.step()) {
+      StepResult::Row => expect(unwrap_i64(np_st.column_int64(0)) == 88L, "named param == 88")
+      StepResult::Done => panic("expected named param row")
+    }
+    unwrap_ok(np_st.finalize())
+  }
+  expect_err_code(
+    db.prepare("SELECT :label(a;b); SELECT 2"),
+    SQLITE_MISUSE,
+    ":label(a;b) + second statement rejected",
+  )
+
+  let ls_st = unwrap_stmt(db.prepare("; SELECT 1"))
+  match unwrap_step(ls_st.step()) {
+    StepResult::Row => expect(unwrap_i64(ls_st.column_int64(0)) == 1L, "; SELECT 1 == 1")
+    StepResult::Done => panic("expected ; SELECT 1 row")
+  }
+  unwrap_ok(ls_st.finalize())
+  let ts_st = unwrap_stmt(db.prepare("SELECT 1; ;"))
+  unwrap_ok(ts_st.finalize())
+  expect_err_code(
+    db.prepare("; SELECT 1; SELECT 2"),
+    SQLITE_MISUSE,
+    "; SELECT 1; SELECT 2 rejected",
+  )
+  expect_err_code(db.prepare(";;;"), SQLITE_MISUSE, "empty semicolons rejected")
+
+  let bom_sb = StringBuilder::new()
+  bom_sb.write_byte(0xEF as Byte)
+  bom_sb.write_byte(0xBB as Byte)
+  bom_sb.write_byte(0xBF as Byte)
+  bom_sb.write_string("CREATE TRIGGER example_bom AFTER INSERT ON tr_src BEGIN SELECT 1; END;")
+  let bom_st = unwrap_stmt(db.prepare(bom_sb.to_string()))
+  match unwrap_step(bom_st.step()) {
+    StepResult::Done => ()
+    StepResult::Row => panic("BOM trigger done")
+  }
+  unwrap_ok(bom_st.finalize())
+
   // Quoted and commented semicolons are allowed.
   let q_st = unwrap_stmt(db.prepare("SELECT 'a; b', 'it''s;ok' /* ; */ -- ;\n;"))
   match unwrap_step(q_st.step()) {

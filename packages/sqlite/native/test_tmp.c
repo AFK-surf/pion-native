@@ -1,7 +1,7 @@
 // Test-only helper for unique per-run temporary SQLite database paths and cleanup.
 // Linked only under `[link.test]` during `pionc test`.
 
-#if !defined(_WIN32)
+#if defined(__linux__)
 #define _POSIX_C_SOURCE 200809L
 #endif
 

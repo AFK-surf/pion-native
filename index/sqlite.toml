@@ -1,0 +1,5 @@
+name = "sqlite"
+version = "0.1.0"
+git = "https://github.com/AFK-surf/pion-native.git"
+tag = "sqlite-v0.1.0"
+subdir = "packages/sqlite"

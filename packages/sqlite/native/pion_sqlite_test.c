@@ -216,6 +216,40 @@ int main(void) {
         "CREATE TRIGGER tr_t2 AFTER INSERT ON t BEGIN INSERT INTO trig_log VALUES (1); END; SELECT 1";
     REQUIRE(pion_sqlite_prepare(db, bad_trig, (int32_t)strlen(bad_trig), &rc) == 0 && rc == 21);
 
+    // Valid EXPLAIN CREATE TRIGGER, column named `end` in trigger, and `$label(a;b)` parameter
+    const char *explain_trig =
+        "EXPLAIN CREATE TRIGGER example_ex AFTER INSERT ON t BEGIN SELECT 1; END;";
+    int64_t ex_st = pion_sqlite_prepare(db, explain_trig, (int32_t)strlen(explain_trig), &rc);
+    REQUIRE(ex_st > 0 && rc == 0);
+    REQUIRE(pion_sqlite_finalize(ex_st) == 0);
+
+    const char *explain_trig_multi =
+        "EXPLAIN CREATE TRIGGER example_ex AFTER INSERT ON t BEGIN SELECT 1; END; SELECT 2";
+    REQUIRE(pion_sqlite_prepare(db, explain_trig_multi, (int32_t)strlen(explain_trig_multi), &rc) == 0 && rc == 21);
+
+    REQUIRE(pion_sqlite_exec(db, "CREATE TABLE t_end (\"end\" INTEGER)") == 0);
+    const char *end_col_trig =
+        "CREATE TRIGGER example_end AFTER INSERT ON t_end BEGIN SELECT NEW.end; END;";
+    int64_t ec_st = pion_sqlite_prepare(db, end_col_trig, (int32_t)strlen(end_col_trig), &rc);
+    REQUIRE(ec_st > 0 && rc == 0);
+    REQUIRE(pion_sqlite_step(ec_st) == 101);
+    REQUIRE(pion_sqlite_finalize(ec_st) == 0);
+
+    const char *end_col_trig_multi =
+        "CREATE TRIGGER example_end2 AFTER INSERT ON t_end BEGIN SELECT NEW.end; END; SELECT 2";
+    REQUIRE(pion_sqlite_prepare(db, end_col_trig_multi, (int32_t)strlen(end_col_trig_multi), &rc) == 0 && rc == 21);
+
+    const char *dollar_param = "SELECT $label(a;b)";
+    int64_t dp_st = pion_sqlite_prepare(db, dollar_param, (int32_t)strlen(dollar_param), &rc);
+    REQUIRE(dp_st > 0 && rc == 0);
+    REQUIRE(pion_sqlite_bind_int64(dp_st, 1, 99) == 0);
+    REQUIRE(pion_sqlite_step(dp_st) == 100);
+    REQUIRE(pion_sqlite_column_int64(dp_st, 0, &rc) == 99 && rc == 0);
+    REQUIRE(pion_sqlite_finalize(dp_st) == 0);
+
+    const char *dollar_param_multi = "SELECT $label(a;b); SELECT 2";
+    REQUIRE(pion_sqlite_prepare(db, dollar_param_multi, (int32_t)strlen(dollar_param_multi), &rc) == 0 && rc == 21);
+
     // Semicolons inside single quotes, double-quoted/bracket/backtick aliases, and comments are allowed
     const char *quoted_sql = "SELECT 'a;b' AS \"c;d\", 1 AS [e;f], 2 AS `g;h` /* ; */ -- ;\n;";
     int64_t q_st = pion_sqlite_prepare(db, quoted_sql, (int32_t)strlen(quoted_sql), &rc);

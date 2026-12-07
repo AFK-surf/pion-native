@@ -704,17 +704,32 @@ static int sql_has_token(const char *sql, size_t len) {
     return sql_skip_ws_and_comments(sql, len, 0) < len;
 }
 
-// Allocation-free lexical scan run BEFORE sqlite3_prepare_v2 so multi-statement inputs
-// (such as "PRAGMA foreign_keys = ON; SELECT 1" or "BEGIN; SELECT 1") are rejected
-// without executing any prepare-time PRAGMA side effects.
+typedef enum {
+    SQL_ST_START = 0,
+    SQL_ST_NORMAL,
+    SQL_ST_EXPLAIN,
+    SQL_ST_EXPLAIN_QUERY,
+    SQL_ST_CREATE,
+    SQL_ST_TRIGGER,
+    SQL_ST_SEMI,
+    SQL_ST_END
+} sql_scan_state_t;
+
+static int sql_is_dollar_ident(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') ||
+           c == '_' || c == ':' || c >= 0x80u;
+}
+
+// Allocation-free O(N) lexical scanner aligned with SQLite's `src/complete.c` state machine
+// plus SQLite `$param(...)` token skipping. Run BEFORE `sqlite3_prepare_v2` so multi-statement
+// inputs (e.g. "PRAGMA foreign_keys = ON; SELECT 1") are rejected with zero prepare-time side
+// effects while accepting all valid single statements (EXPLAIN [QUERY PLAN] CREATE TRIGGER,
+// columns named `end`, CASE...END inside triggers, and Tcl-style `$label(a;b)` parameters).
 static int has_multiple_statements(const char *sql, size_t len) {
     size_t i = 0;
-    int token_idx = 0;
-    int saw_create = 0;
-    int saw_temp = 0;
-    int is_trigger = 0;
-    int in_trigger_body = 0;
-    int case_depth = 0;
+    sql_scan_state_t state = SQL_ST_START;
 
     while (i < len) {
         i = sql_skip_ws_and_comments(sql, len, i);
@@ -722,7 +737,14 @@ static int has_multiple_statements(const char *sql, size_t len) {
             break;
         }
         unsigned char c = (unsigned char)sql[i];
-        if (c == '\'' || c == '"' || c == '`') {
+        if (c == ';') {
+            i++;
+            if (state == SQL_ST_TRIGGER || state == SQL_ST_SEMI) {
+                state = SQL_ST_SEMI;
+            } else {
+                return sql_has_token(sql + i, len - i) ? 1 : 0;
+            }
+        } else if (c == '\'' || c == '"' || c == '`') {
             unsigned char q = c;
             i++;
             while (i < len) {
@@ -736,7 +758,11 @@ static int has_multiple_statements(const char *sql, size_t len) {
                 }
                 i++;
             }
-            token_idx++;
+            if (state == SQL_ST_TRIGGER || state == SQL_ST_SEMI || state == SQL_ST_END) {
+                state = SQL_ST_TRIGGER;
+            } else {
+                state = SQL_ST_NORMAL;
+            }
         } else if (c == '[') {
             i++;
             while (i < len && sql[i] != ']') {
@@ -745,7 +771,31 @@ static int has_multiple_statements(const char *sql, size_t len) {
             if (i < len) {
                 i++;
             }
-            token_idx++;
+            if (state == SQL_ST_TRIGGER || state == SQL_ST_SEMI || state == SQL_ST_END) {
+                state = SQL_ST_TRIGGER;
+            } else {
+                state = SQL_ST_NORMAL;
+            }
+        } else if (c == '$') {
+            // SQLite Tcl-style named parameter `$name`, `$a::b`, or `$label(a;b)`.
+            i++;
+            while (i < len && sql_is_dollar_ident((unsigned char)sql[i])) {
+                i++;
+            }
+            if (i < len && sql[i] == '(') {
+                i++;
+                while (i < len && sql[i] != ')') {
+                    i++;
+                }
+                if (i < len) {
+                    i++;
+                }
+            }
+            if (state == SQL_ST_TRIGGER || state == SQL_ST_SEMI || state == SQL_ST_END) {
+                state = SQL_ST_TRIGGER;
+            } else {
+                state = SQL_ST_NORMAL;
+            }
         } else if (sql_is_ident_start(c)) {
             size_t start = i;
             i++;
@@ -754,47 +804,62 @@ static int has_multiple_statements(const char *sql, size_t len) {
             }
             size_t klen = i - start;
             const char *kw = sql + start;
-            if (token_idx == 0 && sql_kw_eq(kw, klen, "CREATE")) {
-                saw_create = 1;
-            } else if (token_idx == 1 && saw_create) {
-                if (sql_kw_eq(kw, klen, "TRIGGER")) {
-                    is_trigger = 1;
-                } else if (sql_kw_eq(kw, klen, "TEMP") || sql_kw_eq(kw, klen, "TEMPORARY")) {
-                    saw_temp = 1;
-                }
-            } else if (token_idx == 2 && saw_create && saw_temp && sql_kw_eq(kw, klen, "TRIGGER")) {
-                is_trigger = 1;
-            }
-
-            if (is_trigger) {
-                if (!in_trigger_body && sql_kw_eq(kw, klen, "BEGIN")) {
-                    in_trigger_body = 1;
-                } else if (in_trigger_body) {
-                    if (sql_kw_eq(kw, klen, "CASE")) {
-                        case_depth++;
-                    } else if (sql_kw_eq(kw, klen, "END")) {
-                        if (case_depth > 0) {
-                            case_depth--;
-                        } else {
-                            in_trigger_body = 0;
-                        }
+            switch (state) {
+                case SQL_ST_START:
+                    if (sql_kw_eq(kw, klen, "EXPLAIN")) {
+                        state = SQL_ST_EXPLAIN;
+                    } else if (sql_kw_eq(kw, klen, "CREATE")) {
+                        state = SQL_ST_CREATE;
+                    } else {
+                        state = SQL_ST_NORMAL;
                     }
-                }
+                    break;
+                case SQL_ST_EXPLAIN:
+                    if (sql_kw_eq(kw, klen, "QUERY")) {
+                        state = SQL_ST_EXPLAIN_QUERY;
+                    } else if (sql_kw_eq(kw, klen, "CREATE")) {
+                        state = SQL_ST_CREATE;
+                    } else {
+                        state = SQL_ST_NORMAL;
+                    }
+                    break;
+                case SQL_ST_EXPLAIN_QUERY:
+                    if (sql_kw_eq(kw, klen, "PLAN")) {
+                        state = SQL_ST_START;
+                    } else {
+                        state = SQL_ST_NORMAL;
+                    }
+                    break;
+                case SQL_ST_CREATE:
+                    if (sql_kw_eq(kw, klen, "TEMP") || sql_kw_eq(kw, klen, "TEMPORARY")) {
+                        state = SQL_ST_CREATE;
+                    } else if (sql_kw_eq(kw, klen, "TRIGGER")) {
+                        state = SQL_ST_TRIGGER;
+                    } else {
+                        state = SQL_ST_NORMAL;
+                    }
+                    break;
+                case SQL_ST_SEMI:
+                    if (sql_kw_eq(kw, klen, "END")) {
+                        state = SQL_ST_END;
+                    } else {
+                        state = SQL_ST_TRIGGER;
+                    }
+                    break;
+                case SQL_ST_END:
+                    state = SQL_ST_TRIGGER;
+                    break;
+                case SQL_ST_TRIGGER:
+                case SQL_ST_NORMAL:
+                    break;
             }
-            token_idx++;
-        } else if (c == ';') {
-            i++;
-            if (!in_trigger_body) {
-                size_t next = sql_skip_ws_and_comments(sql, len, i);
-                if (next < len) {
-                    return 1;
-                }
-                return 0;
-            }
-            token_idx++;
         } else {
             i++;
-            token_idx++;
+            if (state == SQL_ST_TRIGGER || state == SQL_ST_SEMI || state == SQL_ST_END) {
+                state = SQL_ST_TRIGGER;
+            } else {
+                state = SQL_ST_NORMAL;
+            }
         }
     }
     return 0;

@@ -540,6 +540,50 @@ test "NUL rejection, flag validation, and multi-statement prepare rejection" {
   unwrap_ok(db.exec("INSERT INTO tr_src VALUES (5)"))
   expect(query_i64(db, "SELECT COUNT(*) FROM tr_log") == 2L, "trigger fired both inserts")
 
+  // Valid EXPLAIN CREATE TRIGGER, column named `end` inside trigger, and Tcl-style `$label(a;b)` param.
+  let ex_st = unwrap_stmt(
+    db.prepare("EXPLAIN CREATE TRIGGER example_ex AFTER INSERT ON tr_src BEGIN SELECT 1; END;"),
+  )
+  unwrap_ok(ex_st.finalize())
+  expect_err_code(
+    db.prepare(
+      "EXPLAIN CREATE TRIGGER example_ex AFTER INSERT ON tr_src BEGIN SELECT 1; END; SELECT 2",
+    ),
+    SQLITE_MISUSE,
+    "EXPLAIN CREATE TRIGGER + second statement rejected",
+  )
+
+  unwrap_ok(db.exec("CREATE TABLE t_end (\"end\" INTEGER)"))
+  let ec_st = unwrap_stmt(
+    db.prepare("CREATE TRIGGER example_end AFTER INSERT ON t_end BEGIN SELECT NEW.end; END;"),
+  )
+  match unwrap_step(ec_st.step()) {
+    StepResult::Done => ()
+    StepResult::Row => panic("create trigger with NEW.end done")
+  }
+  unwrap_ok(ec_st.finalize())
+  unwrap_ok(db.exec("INSERT INTO t_end VALUES (1)"))
+  expect_err_code(
+    db.prepare(
+      "CREATE TRIGGER example_end2 AFTER INSERT ON t_end BEGIN SELECT NEW.end; END; SELECT 2",
+    ),
+    SQLITE_MISUSE,
+    "CREATE TRIGGER with NEW.end + second statement rejected",
+  )
+
+  let dp_st = unwrap_stmt(db.prepare("SELECT $label(a;b)"))
+  unwrap_ok(dp_st.bind_int64(1, 77L))
+  match unwrap_step(dp_st.step()) {
+    StepResult::Row => expect(unwrap_i64(dp_st.column_int64(0)) == 77L, "$label(a;b) param == 77")
+    StepResult::Done => panic("expected $label(a;b) row")
+  }
+  unwrap_ok(dp_st.finalize())
+  expect_err_code(
+    db.prepare("SELECT $label(a;b); SELECT 2"),
+    SQLITE_MISUSE,
+    "$label(a;b) + second statement rejected",
+  )
+
   // Quoted and commented semicolons are allowed.
   let q_st = unwrap_stmt(db.prepare("SELECT 'a; b', 'it''s;ok' /* ; */ -- ;\n;"))
   match unwrap_step(q_st.step()) {

@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # Pinned AFK-surf/pion compiler revision used to build and test packages.
@@ -85,8 +85,9 @@ jobs:
           path: ${{ runner.temp }}/pion-out
           key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
 
-      - name: Cache Pion CAS
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore Pion CAS
+        id: cas
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/pion-cas
           key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.toml', 'packages/**/pion.toml', 'packages/**/*.pion', 'packages/**/*.c', 'packages/**/*.h') }}
@@ -169,6 +170,14 @@ jobs:
             printf '%s\n' "$DIRTY"
             exit 1
           fi
+
+      # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
+      - name: Save Pion CAS
+        if: github.ref == 'refs/heads/main' && steps.cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.toml', 'packages/**/pion.toml', 'packages/**/*.pion', 'packages/**/*.c', 'packages/**/*.h') }}
 
       - name: Check 60s duration target
         if: always()
@@ -239,8 +248,9 @@ jobs:
           path: ${{ runner.temp }}/pion-out
           key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
 
-      - name: Cache Pion CAS
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore Pion CAS
+        id: cas
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/pion-cas
           key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.toml', 'packages/**/pion.toml', 'packages/**/*.pion', 'packages/**/*.c', 'packages/**/*.h') }}
@@ -324,6 +334,14 @@ jobs:
             exit 1
           fi
 
+      # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
+      - name: Save Pion CAS
+        if: github.ref == 'refs/heads/main' && steps.cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.toml', 'packages/**/pion.toml', 'packages/**/*.pion', 'packages/**/*.c', 'packages/**/*.h') }}
+
       - name: Check 60s duration target
         if: always()
         run: |
@@ -332,3 +350,11 @@ jobs:
           if [ "$ELAPSED" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::macos took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
+
+  ci-policy:
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@38caa7f2d9f37575ba2c9fc0bd6abe768ee045cd
+    with:
+      policy-ref: 38caa7f2d9f37575ba2c9fc0bd6abe768ee045cd
+      default-branch: main
+      max-timeout: 3
+      forbid-pr-cache-save: true

@@ -1,0 +1,987 @@
+///| QUIC over real OS UDP sockets (`udp`): a client side and a server side, each owning its own
+///| non-blocking loopback socket, driven by a real monotonic clock. The same two sides run in
+///| one process (`quic-stream`, `quic-dgram`) or in two processes (`serve` / `connect`, for
+///| interoperability with the Rust twin in `../rust`).
+///|
+///| Application protocol on client-opened bidirectional streams (first byte):
+///|   `Z` + zstd stream: the server decompresses as data arrives and replies with the 32-byte
+///|       SHA-256 of the plain text, then FIN.
+///|   `E` + bytes: echoed back unchanged, then FIN.
+///| Every DATAGRAM is echoed back.
+import "crypto"
+import "crypto_accel"
+import "quic"
+import "tls13"
+import "udp"
+import "zstd"
+
+let alpn : String = "shell-e2e"
+let udp_payload : Int = 1452
+
+fn unhex(s : String) -> Bytes {
+  match crypto::hex_to_bytes(s) {
+    Some(b) => b
+    None => Bytes::new(0)
+  }
+}
+
+fn now_us() -> Int64 {
+  udp::monotonic_ns() / 1000L
+}
+
+fn group_name(g : Int) -> String {
+  if g == tls13::group_x25519_mlkem768 {
+    "x25519mlkem768"
+  } else if g == tls13::group_x25519 {
+    "x25519"
+  } else {
+    "0x" + g.to_string()
+  }
+}
+
+fn group_code(name : String) -> Int {
+  if name == "x25519mlkem768" { tls13::group_x25519_mlkem768 } else { tls13::group_x25519 }
+}
+
+///| Deterministic entropy: a SHA-256 counter stream seeded per side.
+struct CounterEntropy {
+  mut counter : UInt64
+}
+
+impl quic::EntropySource for CounterEntropy {
+  fn random_bytes(self : CounterEntropy, length : Int) -> Bytes {
+    let out = Bytes::new(length)
+    let mut at = 0
+    while at < length {
+      self.counter = self.counter + 1UL
+      let block = Bytes::new(8)
+      for i in 0..<8 { block[i] = ((self.counter >> ((7 - i) * 8)) & 0xffUL).to_int64().to_int().to_byte() }
+      let digest = crypto_accel::sha256(block)
+      let take = if length - at < 32 { length - at } else { 32 }
+      digest.blit_to(out, 0, at, take)
+      at = at + take
+    }
+    out
+  }
+}
+
+fn transport() -> quic::TransportParams {
+  quic::TransportParams::{
+    ..quic::TransportParams::default(),
+    max_idle_timeout: 30000UL,
+    initial_max_data: 16777216UL,
+    initial_max_stream_data_bidi_local: 8388608UL,
+    initial_max_stream_data_bidi_remote: 8388608UL,
+    initial_max_stream_data_uni: 8388608UL,
+    initial_max_streams_bidi: 100UL,
+    initial_max_streams_uni: 100UL,
+    max_datagram_frame_size: Some(65535UL),
+    active_connection_id_limit: 4UL,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sockets
+// ---------------------------------------------------------------------------------------------
+
+fn addr_bytes(a : udp::SocketAddr) -> Bytes {
+  let ip = a.ip.octets()
+  let out = Bytes::new(ip.length() + 2)
+  ip.blit_to(out, 0, 0, ip.length())
+  out[ip.length()] = ((a.port >> 8) & 255).to_byte()
+  out[ip.length() + 1] = (a.port & 255).to_byte()
+  out
+}
+
+fn addr_from_bytes(b : Bytes) -> udp::SocketAddr {
+  let n = b.length() - 2
+  let port = (b[n].to_int() & 255) * 256 + (b[n + 1].to_int() & 255)
+  let ip = if n == 4 {
+    udp::IpAddr::v4(b[0].to_int() & 255, b[1].to_int() & 255, b[2].to_int() & 255, b[3].to_int() & 255)
+  } else {
+    let segs : Array[Int] = []
+    for i in 0..<8 { segs.push((b[2 * i].to_int() & 255) * 256 + (b[2 * i + 1].to_int() & 255)) }
+    match udp::IpAddr::v6(segs) {
+      Some(v) => v
+      None => udp::IpAddr::localhost_v6()
+    }
+  }
+  udp::SocketAddr::new(ip, port)
+}
+
+fn bind_loopback(port : Int) -> udp::UdpSocket {
+  match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), port)) {
+    Ok(s) => {
+      let _ = s.set_recv_buffer_size(8388608L)
+      let _ = s.set_send_buffer_size(8388608L)
+      // Batched sendmsg_x / recvmsg_x on Apple platforms, like noq-udp's `fast-apple-datapath`
+      // (elsewhere this reports Unsupported and the portable batched path stays).
+      let _ = s.set_apple_fast_path(true)
+      s
+    }
+    Err(e) => panic("bind: " + e.message())
+  }
+}
+
+fn local_addr(s : udp::UdpSocket) -> udp::SocketAddr {
+  match s.local_addr() {
+    Ok(a) => a
+    Err(e) => panic("local_addr: " + e.message())
+  }
+}
+
+fn to_udp_ecn(e : quic::EcnCodepoint) -> Option[udp::EcnCodepoint] {
+  udp::EcnCodepoint::from_bits(e.bits())
+}
+
+fn from_udp_ecn(e : Option[udp::EcnCodepoint]) -> quic::EcnCodepoint {
+  match e {
+    Some(cp) => quic::EcnCodepoint::from_bits(cp.to_bits())
+    None => quic::EcnCodepoint::NotEct
+  }
+}
+
+///| Sends one datagram, waiting for room when the socket buffer is full.
+fn send_datagram(s : udp::UdpSocket, dst : udp::SocketAddr, data : Bytes, ecn : quic::EcnCodepoint) -> Unit {
+  let t = udp::Transmit::{ ..udp::Transmit::new(dst, data), ecn: to_udp_ecn(ecn) }
+  while true {
+    match s.send(t) {
+      Ok(_) => return
+      Err(e) => {
+        if !e.is_would_block() { return }
+        let _ = s.poll_writable(100)
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data
+// ---------------------------------------------------------------------------------------------
+
+///| A 1 MiB corpus of synthetic access-log lines (an LCG drives every field), shared byte for
+///| byte with the Rust twin. Upload data is a sequence of 64 KiB windows into it.
+fn put_dec(out : Bytes, at : Int, v : Int, width : Int) -> Int {
+  let mut x = v
+  let mut i = width - 1
+  while i >= 0 {
+    out[at + i] = (48 + x % 10).to_byte()
+    x = x / 10
+    i = i - 1
+  }
+  at + width
+}
+
+fn put_str(out : Bytes, at : Int, s : String) -> Int {
+  let b = s.to_bytes()
+  b.blit_to(out, 0, at, b.length())
+  at + b.length()
+}
+
+pub fn log_corpus() -> Bytes {
+  let size = 1048576
+  let out = Bytes::new(size + 256)
+  let methods = ["GET ", "PUT ", "POST", "HEAD"]
+  let paths = ["/v1/objects/", "/v1/blobs/", "/api/sync/", "/relay/peer/"]
+  let mut s = 0x2545F4914F6CDD1DUL
+  let mut at = 0
+  while at < size {
+    s = s * 6364136223846793005UL + 1442695040888963407UL
+    let r = (s >> 16).to_int64()
+    at = put_str(out, at, "2026-12-14T05:")
+    at = put_dec(out, at, ((r >> 2) % 60L).to_int(), 2)
+    out[at] = 58.to_byte()
+    at = put_dec(out, at + 1, ((r >> 8) % 60L).to_int(), 2)
+    at = put_str(out, at, "Z ")
+    at = put_str(out, at, methods[((r >> 14) & 3L).to_int()])
+    out[at] = 32.to_byte()
+    at = put_str(out, at + 1, paths[((r >> 16) & 3L).to_int()])
+    at = put_dec(out, at, ((r >> 18) % 100000L).to_int(), 6)
+    at = put_str(out, at, " status=")
+    at = put_dec(out, at, if ((r >> 36) & 15L) == 0L { 404 } else { 200 }, 3)
+    at = put_str(out, at, " bytes=")
+    at = put_dec(out, at, ((r >> 40) % 65536L).to_int(), 5)
+    at = put_str(out, at, " rtt_us=")
+    at = put_dec(out, at, ((r >> 24) % 9000L).to_int() + 100, 4)
+    out[at] = 10.to_byte()
+    at = at + 1
+  }
+  out.slice(0, size)
+}
+
+///| Offset of the `k`-th 64 KiB window of the upload inside the corpus.
+fn window_offset(k : Int) -> Int {
+  ((k.to_int64() * 104729L) % (1048576L - 65536L)).to_int()
+}
+
+fn pattern(id : Int, size : Int) -> Bytes {
+  let out = Bytes::new(size)
+  out[0] = ((id >> 24) & 255).to_byte()
+  out[1] = ((id >> 16) & 255).to_byte()
+  out[2] = ((id >> 8) & 255).to_byte()
+  out[3] = (id & 255).to_byte()
+  for i in 4..<size { out[i] = ((id * 131 + i * 7 + 13) & 255).to_byte() }
+  out
+}
+
+fn read_id(b : Bytes) -> Int {
+  ((b[0].to_int() & 255) << 24) | ((b[1].to_int() & 255) << 16) | ((b[2].to_int() & 255) << 8) | (b[3].to_int() & 255)
+}
+
+fn echo_byte(i : Int) -> Byte {
+  ((i * 31 + i / 257) & 255).to_byte()
+}
+
+///| Empties the socket's receive queue (batched `recv`, GRO trains split by stride) before any
+///| datagram is processed, so nothing that already arrived is lost if processing closes the
+///| socket (the client's NAT rebinding).
+fn drain(sock : udp::UdpSocket, bufs : udp::RecvBuffers) -> Array[(Bytes, Bytes, quic::EcnCodepoint)] {
+  let out : Array[(Bytes, Bytes, quic::EcnCodepoint)] = []
+  while true {
+    let n = sock.recv_status(bufs)
+    if n <= 0 { break }
+    for i in 0..<n {
+      let meta = bufs.meta(i)
+      let from = addr_bytes(meta.addr)
+      let ecn = from_udp_ecn(meta.ecn)
+      let data = bufs.payload_bytes(i)
+      let mut at = 0
+      while at < meta.len {
+        let end = if at + meta.stride < meta.len { at + meta.stride } else { meta.len }
+        out.push((from, data.slice(at, end), ecn))
+        at = end
+      }
+    }
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server side: endpoint + echo / zstd-sink application
+// ---------------------------------------------------------------------------------------------
+
+struct InStream {
+  id : UInt64
+  mut kind : Int
+  mut decoder : Option[zstd::ZstdStreamDecoder]
+  hasher : crypto::Sha256
+  mut plain : Int64
+  out : Array[Bytes]
+  mut fin_in : Bool
+  mut done : Bool
+}
+
+pub struct ServerSide {
+  sock : udp::UdpSocket
+  local : Bytes
+  ep : quic::QuicEndpoint
+  bufs : udp::RecvBuffers
+  mut handle : UInt64
+  streams : Array[InStream]
+  echo_backlog : Array[Bytes]
+  mut migrations : Int
+  mut dirty : Bool
+  mut closed : Bool
+  mut group : Int
+}
+
+pub fn ServerSide::new(sock : udp::UdpSocket) -> ServerSide {
+  let credential = tls13::ServerCredential::{ chain: [unhex(leaf_der)], key: tls13::ServerKey::Ed25519(unhex(leaf_seed)), names: [] }
+  let tls = tls13::ServerConfig::{
+    ..tls13::ServerConfig::new([credential]),
+    alpn: [alpn],
+    cipher_suites: [0x1301],
+    now_unix: 1800000000L,
+  }
+  let config = quic::EndpointConfig::{
+    ..quic::EndpointConfig::new(tls, transport(), unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")),
+    issue_new_tokens: false,
+    enable_ecn: true,
+  }
+  let ep = match quic::QuicEndpoint::new(config, CounterEntropy::{ counter: 1000000UL }) {
+    Ok(e) => e
+    Err(_) => panic("endpoint")
+  }
+  ServerSide::{
+    sock: sock, local: addr_bytes(local_addr(sock)), ep: ep, bufs: udp::RecvBuffers::new(32, 2048), handle: 0UL, streams: [], echo_backlog: [],
+    migrations: 0, dirty: false, closed: false, group: 0,
+  }
+}
+
+fn ServerSide::stream(self : ServerSide, id : UInt64) -> InStream {
+  for s in self.streams {
+    if s.id == id { return s }
+  }
+  let s = InStream::{ id: id, kind: 0, decoder: None, hasher: crypto::Sha256::new(), plain: 0L, out: [], fin_in: false, done: false }
+  self.streams.push(s)
+  s
+}
+
+fn ServerSide::on_data(self : ServerSide, id : UInt64, data : Bytes, fin : Bool) -> Unit {
+  let s = self.stream(id)
+  let mut body = data
+  if s.kind == 0 && data.length() > 0 {
+    s.kind = data[0].to_int()
+    if s.kind == 90 { s.decoder = Some(zstd::ZstdStreamDecoder::new()) }
+    body = data.slice(1, data.length())
+  }
+  if s.kind == 90 {
+    match s.decoder {
+      Some(d) => if body.length() > 0 {
+        match d.decode(body, 1073741824, 0) {
+          Ok(r) => {
+            s.hasher.update(r.data)
+            s.plain = s.plain + r.data.length().to_int64()
+          }
+          Err(e) => panic("zstd: " + e.to_string())
+        }
+      }
+      None => ()
+    }
+    if fin {
+      match s.decoder {
+        Some(d) => match d.finish() {
+          Ok(_) => ()
+          Err(e) => panic("zstd finish: " + e.to_string())
+        }
+        None => ()
+      }
+      s.out.push(s.hasher.finalize())
+    }
+  } else if body.length() > 0 {
+    s.out.push(body)
+  }
+  if fin { s.fin_in = true }
+}
+
+fn ServerSide::flush_streams(self : ServerSide) -> Unit {
+  let server = match self.ep.connection(self.handle) {
+    Some(c) => c
+    None => return
+  }
+  // DATAGRAM echoes wait here while the connection's own queue is full.
+  let mut k = 0
+  while k < self.echo_backlog.length() && server.datagram_room() > 0 {
+    let _ = server.send_datagram(self.echo_backlog[k])
+    k = k + 1
+  }
+  if k > 0 {
+    let rest : Array[Bytes] = []
+    for i in k..<self.echo_backlog.length() { rest.push(self.echo_backlog[i]) }
+    self.echo_backlog.clear()
+    for b in rest { self.echo_backlog.push(b) }
+  }
+  for s in self.streams {
+    if s.done { continue }
+    while s.out.length() > 0 {
+      let head = s.out[0]
+      let last = s.out.length() == 1 && s.fin_in
+      match server.write_stream(s.id, head, last) {
+        Ok(n) => {
+          if n < head.length() {
+            s.out[0] = head.slice(n, head.length())
+            break
+          }
+          s.out.remove(0)
+          if last { s.done = true }
+        }
+        Err(_) => break
+      }
+    }
+    if s.out.length() == 0 && s.fin_in && !s.done {
+      match server.write_stream(s.id, Bytes::new(0), true) {
+        Ok(_) => s.done = true
+        Err(_) => ()
+      }
+    }
+  }
+}
+
+///| Handles endpoint events; application work they cause is only marked (`dirty`) and done once
+///| per batch by `settle`.
+fn ServerSide::take(self : ServerSide, events : Array[quic::EndpointEvent]) -> Bool {
+  let mut sent = false
+  for e in events {
+    match e {
+      quic::EndpointEvent::Transmit(t) => {
+        send_datagram(self.sock, addr_from_bytes(t.path.remote), t.data, t.ecn)
+        sent = true
+      }
+      quic::EndpointEvent::Accepted(h) => {
+        self.handle = h
+        match self.ep.connection(h) {
+          Some(c) => {
+            let _ = c.set_max_send_udp_payload_size(udp_payload)
+          }
+          None => ()
+        }
+      }
+      quic::EndpointEvent::Drained(_) => self.closed = true
+      quic::EndpointEvent::Connection(_, ev) => match ev {
+        quic::QuicEvent::HandshakeComplete(info) => self.group = info.group
+        quic::QuicEvent::StreamData(id, data, fin) => {
+          self.on_data(id, data, fin)
+          self.dirty = true
+        }
+        quic::QuicEvent::Datagram(d) => {
+          self.echo_backlog.push(d)
+          self.dirty = true
+        }
+        quic::QuicEvent::Writable => self.dirty = true
+        quic::QuicEvent::PathMigrated(_) => self.migrations = self.migrations + 1
+        quic::QuicEvent::Closed(_) => self.closed = true
+        _ => ()
+      }
+    }
+  }
+  sent
+}
+
+///| Runs the application once for everything the last batch delivered: echoes and stream
+///| replies are queued, then the connection is polled (repeated while that frees more room).
+fn ServerSide::settle(self : ServerSide, now : Int64) -> Bool {
+  let mut sent = false
+  let mut rounds = 0
+  while (self.dirty || (rounds == 0 && self.echo_backlog.length() > 0)) && rounds < 8 {
+    self.dirty = false
+    self.flush_streams()
+    if self.take(self.ep.poll_connection_us(self.handle, now)) { sent = true }
+    rounds = rounds + 1
+  }
+  sent
+}
+
+///| One turn: drain the socket, run timers, transmit. Returns whether any datagram moved.
+pub fn ServerSide::turn(self : ServerSide, now : Int64) -> Bool {
+  let inbound = drain(self.sock, self.bufs)
+  let mut moved = inbound.length() > 0
+  for d in inbound {
+    let (from, data, ecn) = d
+    if self.take(self.ep.ingest_us(data, quic::PathAddr::new(self.local, from), ecn, now)) { moved = true }
+  }
+  if self.settle(now) { moved = true }
+  if self.take(self.ep.poll_us(now)) { moved = true }
+  if self.settle(now) { moved = true }
+  moved
+}
+
+pub fn ServerSide::next_timeout(self : ServerSide, now : Int64) -> Option[Int64] {
+  self.ep.next_timeout_us(now)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client side: one connection running a fixed script
+// ---------------------------------------------------------------------------------------------
+
+///| What the client does once connected: a zstd upload of `upload` plain bytes, then
+///| `datagrams` DATAGRAM echoes (rebinding to a new local port after `rebind_at` of them),
+///| then an echo stream of `echo` bytes, then a clean close.
+pub struct Script {
+  upload : Int
+  datagrams : Int
+  rebind_at : Int
+  echo : Int
+}
+
+pub struct ClientSide {
+  mut sock : udp::UdpSocket
+  server : udp::SocketAddr
+  server_bytes : Bytes
+  mut local : Bytes
+  client : quic::QuicClient
+  bufs : udp::RecvBuffers
+  script : Script
+  corpus : Bytes
+  mut phase : Int
+  mut group : Int
+  mut connected : Bool
+  // upload
+  mut up_id : UInt64
+  mut up_window : Int
+  mut up_pending : Bytes
+  mut up_encoder : Option[zstd::ZstdStreamEncoder]
+  mut up_compressed : Int64
+  mut up_fin_sent : Bool
+  mut up_digest : Bytes
+  // datagrams
+  got : Array[Bool]
+  mut window_lo : Int
+  mut next_id : Int
+  mut window_sent_us : Int64
+  mut echoed : Int
+  mut resent : Int
+  dgram_hash : crypto::Sha256
+  mut rebinds : Int
+  // echo stream
+  mut echo_id : UInt64
+  mut echo_written : Int
+  mut echo_read : Int
+  mut echo_corrupt : Bool
+  echo_hash : crypto::Sha256
+  // results
+  pub mut finished : Bool
+  pub mut failure : String
+  pub lines : Array[String]
+  pub mut handshake_us : Int64
+  pub mut upload_us : Int64
+  pub mut dgram_us : Int64
+  start_us : Int64
+  mut phase_start : Int64
+}
+
+pub fn ClientSide::new(sock : udp::UdpSocket, server : udp::SocketAddr, group : String, script : Script, now : Int64) -> ClientSide {
+  let ent = CounterEntropy::{ counter: 0UL }
+  let g = group_code(group)
+  let config = tls13::ClientConfig::{
+    ..tls13::ClientConfig::new("example.com"),
+    alpn: [alpn],
+    cipher_suites: [0x1301],
+    supported_groups: [g],
+    key_share_groups: [g],
+    verify: tls13::VerifyPolicy::{ anchor: tls13::TrustAnchor::SingleCaDer(unhex(ca_der)), pin_sha256: [] },
+    now_unix: 1800000000L,
+  }
+  let entropy = tls13::ClientEntropy::{
+    random: ent.random_bytes(32), session_id: Bytes::new(0), x25519_secret: ent.random_bytes(32),
+    p256_secret: Bytes::new(0), mlkem_seed: ent.random_bytes(64),
+  }
+  let client = match quic::QuicClient::new(config, entropy, transport(), ent.random_bytes(8), ent.random_bytes(8)) {
+    Ok(c) => c
+    Err(_) => panic("client")
+  }
+  let _ = client.set_max_send_udp_payload_size(udp_payload)
+  let _ = client.set_send_buffer_limit(4194304)
+  client.enable_ecn()
+  let n = if script.datagrams > 0 { script.datagrams } else { 0 }
+  let c = ClientSide::{
+    sock: sock, server: server, server_bytes: addr_bytes(server), local: addr_bytes(local_addr(sock)), client: client,
+    bufs: udp::RecvBuffers::new(32, 2048), script: script, corpus: if script.upload > 0 { log_corpus() } else { Bytes::new(0) },
+    phase: 0, group: 0, connected: false,
+    up_id: 0UL, up_window: 0, up_pending: Bytes::new(0), up_encoder: None, up_compressed: 0L, up_fin_sent: false, up_digest: Bytes::new(0),
+    got: Array::make(n, false), window_lo: 0, next_id: 0, window_sent_us: 0L, echoed: 0, resent: 0, dgram_hash: crypto::Sha256::new(), rebinds: 0,
+    echo_id: 0UL, echo_written: 0, echo_read: 0, echo_corrupt: false, echo_hash: crypto::Sha256::new(),
+    finished: false, failure: "", lines: [], handshake_us: 0L, upload_us: 0L, dgram_us: 0L, start_us: now, phase_start: now,
+  }
+  let _ = c.take(client.start_us(now), now)
+  c
+}
+
+fn ClientSide::send(self : ClientSide, data : Bytes, ecn : quic::EcnCodepoint) -> Unit {
+  send_datagram(self.sock, self.server, data, ecn)
+}
+
+fn ClientSide::fail(self : ClientSide, msg : String) -> Unit {
+  if self.failure == "" { self.failure = msg }
+  self.finished = true
+}
+
+fn ClientSide::take(self : ClientSide, events : Array[quic::QuicEvent], now : Int64) -> Bool {
+  let mut sent = false
+  for e in events {
+    match e {
+      quic::QuicEvent::SendDatagram(d) => {
+        self.send(d, quic::EcnCodepoint::NotEct)
+        sent = true
+      }
+      quic::QuicEvent::Transmit(t) => {
+        self.send(t.data, t.ecn)
+        sent = true
+      }
+      quic::QuicEvent::HandshakeComplete(info) => self.group = info.group
+      quic::QuicEvent::HandshakeConfirmed => {
+        if !self.connected {
+          self.connected = true
+          self.handshake_us = now - self.start_us
+          self.lines.push("handshake group=" + group_name(self.group) + " alpn=" + alpn)
+          self.phase_start = now
+          self.begin_next(now)
+        }
+      }
+      quic::QuicEvent::StreamData(id, data, fin) => self.on_stream(id, data, fin, now)
+      quic::QuicEvent::Datagram(d) => self.on_datagram(d, now)
+      quic::QuicEvent::Writable => self.pump(now)
+      quic::QuicEvent::Closed(c) => {
+        if self.phase != 4 { self.fail("closed early: code " + c.error_code.to_string()) }
+        self.finished = true
+      }
+      quic::QuicEvent::StreamReset(_, _) | quic::QuicEvent::StopSending(_, _) => self.fail("stream reset")
+      quic::QuicEvent::VersionNegotiationFailed => self.fail("version negotiation")
+      _ => ()
+    }
+  }
+  sent
+}
+
+///| Moves to the next scripted phase that has work.
+fn ClientSide::begin_next(self : ClientSide, now : Int64) -> Unit {
+  if self.phase == 0 {
+    self.phase = 1
+    if self.script.upload > 0 {
+      match self.client.open_stream(true) {
+        Ok(id) => self.up_id = id
+        Err(_) => return self.fail("open upload stream")
+      }
+      match zstd::ZstdStreamEncoder::new(3, false) {
+        Ok(enc) => self.up_encoder = Some(enc)
+        Err(_) => return self.fail("zstd encoder")
+      }
+      self.up_pending = "Z".to_bytes()
+      self.pump(now)
+      return
+    }
+  }
+  if self.phase == 1 {
+    self.upload_us = now - self.phase_start
+    self.phase_start = now
+    self.phase = 2
+    if self.script.datagrams > 0 {
+      self.window_sent_us = now
+      self.send_more(now)
+      return
+    }
+  }
+  if self.phase == 2 {
+    self.dgram_us = now - self.phase_start
+    self.phase_start = now
+    self.phase = 3
+    if self.script.echo > 0 {
+      match self.client.open_stream(true) {
+        Ok(id) => self.echo_id = id
+        Err(_) => return self.fail("open echo stream")
+      }
+      self.pump(now)
+      return
+    }
+  }
+  if self.phase == 3 {
+    self.phase = 4
+    let _ = self.take(self.client.close_us(0UL, "done".to_bytes(), now), now)
+  }
+}
+
+///| Writes as much pending stream data as flow control allows.
+fn ClientSide::pump(self : ClientSide, now : Int64) -> Unit {
+  if self.phase == 1 && !self.up_fin_sent {
+    while true {
+      if self.up_pending.length() > 0 {
+        let last = self.up_window * 65536 >= self.script.upload && self.up_encoder is None
+        match self.client.write_stream(self.up_id, self.up_pending, last) {
+          Ok(n) => {
+            self.up_pending = self.up_pending.slice(n, self.up_pending.length())
+            if self.up_pending.length() > 0 { return }
+            if last {
+              self.up_fin_sent = true
+              return
+            }
+          }
+          Err(_) => return
+        }
+      }
+      match self.up_encoder {
+        Some(enc) => {
+          if self.up_window * 65536 < self.script.upload {
+            let off = window_offset(self.up_window)
+            let len = if self.script.upload - self.up_window * 65536 < 65536 { self.script.upload - self.up_window * 65536 } else { 65536 }
+            self.up_window = self.up_window + 1
+            match enc.write(self.corpus.slice(off, off + len)) {
+              Ok(z) => self.append_up(z)
+              Err(_) => return self.fail("zstd write")
+            }
+          } else {
+            match enc.finish() {
+              Ok(z) => self.append_up(z)
+              Err(_) => return self.fail("zstd finish")
+            }
+            self.up_encoder = None
+            if self.up_pending.length() == 0 {
+              match self.client.write_stream(self.up_id, Bytes::new(0), true) {
+                Ok(_) => self.up_fin_sent = true
+                Err(_) => ()
+              }
+              return
+            }
+          }
+        }
+        None => return
+      }
+    }
+  } else if self.phase == 3 {
+    while self.echo_written < self.script.echo + 1 {
+      let total = self.script.echo + 1
+      let len = if total - self.echo_written < 65536 { total - self.echo_written } else { 65536 }
+      let chunk = Bytes::new(len)
+      for i in 0..<len {
+        let pos = self.echo_written + i
+        chunk[i] = if pos == 0 { 69.to_byte() } else { echo_byte(pos - 1) }
+      }
+      match self.client.write_stream(self.echo_id, chunk, self.echo_written + len == total) {
+        Ok(n) => {
+          self.echo_written = self.echo_written + n
+          if n < len { return }
+        }
+        Err(_) => return
+      }
+    }
+  }
+  let _ = now
+}
+
+fn ClientSide::append_up(self : ClientSide, z : Bytes) -> Unit {
+  if z.length() == 0 { return }
+  self.up_compressed = self.up_compressed + z.length().to_int64()
+  if self.up_pending.length() == 0 {
+    self.up_pending = z
+  } else {
+    let joined = Bytes::new(self.up_pending.length() + z.length())
+    self.up_pending.blit_to(joined, 0, 0, self.up_pending.length())
+    z.blit_to(joined, 0, self.up_pending.length(), z.length())
+    self.up_pending = joined
+  }
+}
+
+fn ClientSide::on_stream(self : ClientSide, id : UInt64, data : Bytes, fin : Bool, now : Int64) -> Unit {
+  if self.phase == 1 && id == self.up_id {
+    if data.length() > 0 {
+      let joined = Bytes::new(self.up_digest.length() + data.length())
+      self.up_digest.blit_to(joined, 0, 0, self.up_digest.length())
+      data.blit_to(joined, 0, self.up_digest.length(), data.length())
+      self.up_digest = joined
+    }
+    if fin {
+      if self.up_digest.length() != 32 { return self.fail("upload digest length") }
+      self.lines.push("upload plain_bytes=" + self.script.upload.to_string() + " sha256=" + crypto::bytes_to_hex(self.up_digest))
+      self.begin_next(now)
+    }
+  } else if self.phase == 3 && id == self.echo_id {
+    for i in 0..<data.length() {
+      if data[i] != echo_byte(self.echo_read + i) { self.echo_corrupt = true }
+    }
+    self.echo_hash.update(data)
+    self.echo_read = self.echo_read + data.length()
+    if fin {
+      if self.echo_corrupt || self.echo_read != self.script.echo { return self.fail("echo mismatch") }
+      self.lines.push("echo bytes=" + self.echo_read.to_string() + " sha256=" + self.echo_hash.finalize_hex())
+      self.begin_next(now)
+    }
+  }
+}
+
+let dgram_size : Int = 1000
+let dgram_window : Int = 64
+let dgram_resend_us : Int64 = 200000L
+
+///| Keeps up to `dgram_window` datagrams in flight (sent, not echoed yet).
+fn ClientSide::send_more(self : ClientSide, now : Int64) -> Unit {
+  while self.next_id < self.script.datagrams && self.next_id - self.echoed < dgram_window {
+    match self.client.send_datagram(pattern(self.next_id, dgram_size)) {
+      Ok(_) => self.next_id = self.next_id + 1
+      Err(_) => return
+    }
+  }
+  let _ = now
+}
+
+///| Datagrams are unreliable: after `dgram_resend_us` without an echo, resend the unanswered ones.
+fn ClientSide::resend(self : ClientSide, now : Int64) -> Unit {
+  for id in self.window_lo..<self.next_id {
+    if !self.got[id] {
+      match self.client.send_datagram(pattern(id, dgram_size)) {
+        Ok(_) => self.resent = self.resent + 1
+        Err(_) => break
+      }
+    }
+  }
+  self.window_sent_us = now
+}
+
+fn ClientSide::on_datagram(self : ClientSide, d : Bytes, now : Int64) -> Unit {
+  if self.phase != 2 || d.length() != dgram_size { return }
+  let id = read_id(d)
+  if id < 0 || id >= self.next_id || self.got[id] { return }
+  let want = pattern(id, dgram_size)
+  for i in 0..<dgram_size {
+    if d[i] != want[i] { return self.fail("datagram corrupt") }
+  }
+  self.got[id] = true
+  self.echoed = self.echoed + 1
+  self.window_sent_us = now
+  while self.window_lo < self.script.datagrams && self.got[self.window_lo] { self.window_lo = self.window_lo + 1 }
+  if self.echoed == self.script.datagrams {
+    for k in 0..<self.script.datagrams { self.dgram_hash.update(pattern(k, dgram_size)) }
+    self.lines.push(
+      "datagrams n=" + self.script.datagrams.to_string() + " echoed=" + self.echoed.to_string() + " sha256=" +
+      self.dgram_hash.finalize_hex() + " rebinds=" + self.rebinds.to_string(),
+    )
+    self.begin_next(now)
+    return
+  }
+  if self.script.rebind_at >= 0 && self.echoed >= self.script.rebind_at && self.rebinds == 0 { self.rebind() }
+  self.send_more(now)
+}
+
+///| NAT rebinding: from now on the client sends from a fresh socket on a new local port; the
+///| connection itself is not told (the server sees a new peer address and migrates).
+fn ClientSide::rebind(self : ClientSide) -> Unit {
+  let old = self.sock
+  self.sock = bind_loopback(0)
+  // The connection keeps its path label: only the NAT (here: the socket) changed.
+  let _ = old.close()
+  self.rebinds = self.rebinds + 1
+}
+
+pub fn ClientSide::turn(self : ClientSide, now : Int64) -> Bool {
+  let inbound = drain(self.sock, self.bufs)
+  let mut moved = inbound.length() > 0
+  let path = quic::PathAddr::new(self.local, self.server_bytes)
+  for d in inbound {
+    let (_, data, ecn) = d
+    if self.take(self.client.ingest_us(data, path, ecn, now), now) { moved = true }
+  }
+  // Datagrams are unreliable: resend the unanswered part of the window after 200 ms of silence.
+  if self.phase == 2 {
+    if now - self.window_sent_us > dgram_resend_us { self.resend(now) }
+    self.send_more(now)
+  }
+  if self.take(self.client.poll_us(now), now) { moved = true }
+  // Done once the CONNECTION_CLOSE is on the wire (not after the 3 x PTO draining period).
+  if self.phase == 4 { self.finished = true }
+  moved
+}
+
+pub fn ClientSide::next_timeout(self : ClientSide, now : Int64) -> Option[Int64] {
+  let t = self.client.next_timeout_us(now)
+  if self.phase == 2 {
+    let r = self.window_sent_us + dgram_resend_us
+    match t {
+      Some(v) => if r < v { Some(r) } else { Some(v) }
+      None => Some(r)
+    }
+  } else {
+    t
+  }
+}
+
+pub fn ClientSide::socket(self : ClientSide) -> udp::UdpSocket {
+  self.sock
+}
+
+pub fn ClientSide::compressed(self : ClientSide) -> Int64 {
+  self.up_compressed
+}
+
+pub fn ClientSide::resent(self : ClientSide) -> Int {
+  self.resent
+}
+
+///| Milliseconds to wait for a socket before the earliest timer (0..=`cap`).
+pub fn wait_ms(now : Int64, t : Option[Int64], cap : Int) -> Int {
+  match t {
+    Some(v) => {
+      let d = (v - now + 999L) / 1000L
+      if d <= 0L { 0 } else if d > cap.to_int64() { cap } else { d.to_int() }
+    }
+    None => cap
+  }
+}
+
+pub fn min_timeout(a : Option[Int64], b : Option[Int64]) -> Option[Int64] {
+  match a {
+    Some(x) => match b {
+      Some(y) => if x < y { Some(x) } else { Some(y) }
+      None => Some(x)
+    }
+    None => b
+  }
+}
+
+///| Both sides in one process over two real loopback sockets.
+pub fn run_pair(world : World, group : String, script : Script, label : String) -> Int {
+  let t0 = udp::monotonic_ns()
+  let ssock = bind_loopback(0)
+  let server = ServerSide::new(ssock)
+  let csock = bind_loopback(0)
+  let client = ClientSide::new(csock, local_addr(ssock), group, script, now_us())
+  let deadline = now_us() + 120000000L
+  while !client.finished {
+    let now = now_us()
+    if now > deadline {
+      client.fail("timeout")
+      break
+    }
+    let a = client.turn(now)
+    let b = server.turn(now)
+    if !a && !b {
+      let n2 = now_us()
+      // Two sockets, one readiness wait each: wait at most 1 ms on the client's, so a datagram
+      // for the server is never left waiting for the client's timer (same in the Rust twin).
+      let wait = wait_ms(n2, min_timeout(client.next_timeout(n2), server.next_timeout(n2)), 1)
+      if wait > 0 { let _ = client.socket().poll_readable(wait) }
+    }
+  }
+  // Let the server see the close.
+  let _ = server.turn(now_us())
+  let total = udp::monotonic_ns() - t0
+  if client.failure != "" {
+    io_eprintln(world, label + ": " + client.failure)
+    return 1
+  }
+  for l in client.lines { io_println(world, l) }
+  io_println(world, "server migrations=" + server.migrations.to_string())
+  io_eprintln(world, "server negotiated group=" + group_name(server.group))
+  io_eprintln(
+    world,
+    "{\"total_ns\":" + total.to_string() + ",\"handshake_us\":" + client.handshake_us.to_string() + ",\"upload_us\":" +
+    client.upload_us.to_string() + ",\"dgram_us\":" + client.dgram_us.to_string() + ",\"compressed\":" +
+    client.compressed().to_string() + ",\"resent\":" + client.resent().to_string() + "}",
+  )
+  let _ = client.socket().close()
+  let _ = ssock.close()
+  0
+}
+
+///| Server process: binds 127.0.0.1:`port` (0: any), prints `PORT <n>` on stderr, serves one connection.
+pub fn run_server(world : World, port : Int) -> Int {
+  let sock = bind_loopback(port)
+  let server = ServerSide::new(sock)
+  // On stderr (unbuffered) so the parent sees it before the connection starts.
+  io_eprintln(world, "PORT " + local_addr(sock).port.to_string())
+  let deadline = now_us() + 120000000L
+  while !server.closed && now_us() < deadline {
+    let now = now_us()
+    if !server.turn(now) {
+      let n2 = now_us()
+      let wait = wait_ms(n2, server.next_timeout(n2), 50)
+      let _ = sock.poll_readable(if wait == 0 { 0 } else { wait })
+    }
+  }
+  io_println(world, "server migrations=" + server.migrations.to_string())
+  io_eprintln(world, "server negotiated group=" + group_name(server.group))
+  let _ = sock.close()
+  if server.closed { 0 } else { 1 }
+}
+
+///| Client process against `127.0.0.1:port`.
+pub fn run_client(world : World, port : Int, group : String, script : Script) -> Int {
+  let csock = bind_loopback(0)
+  let client = ClientSide::new(csock, udp::SocketAddr::new(udp::IpAddr::localhost_v4(), port), group, script, now_us())
+  let deadline = now_us() + 120000000L
+  while !client.finished {
+    let now = now_us()
+    if now > deadline {
+      client.fail("timeout")
+      break
+    }
+    if !client.turn(now) {
+      let n2 = now_us()
+      let wait = wait_ms(n2, client.next_timeout(n2), 50)
+      if wait > 0 { let _ = client.socket().poll_readable(wait) }
+    }
+  }
+  if client.failure != "" {
+    io_eprintln(world, "client: " + client.failure)
+    return 1
+  }
+  for l in client.lines { io_println(world, l) }
+  let _ = client.socket().close()
+  0
+}

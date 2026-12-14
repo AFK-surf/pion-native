@@ -35,6 +35,7 @@ extern "C" {
 #define PION_NETWATCH_E_TABLE_FULL    (-5)
 #define PION_NETWATCH_E_UNSUPPORTED   (-6)
 #define PION_NETWATCH_E_PROTOCOL      (-7)
+#define PION_NETWATCH_E_NOT_INITIALIZED (-8) // Android: pion_netwatch_android_register not called
 #define PION_NETWATCH_E_OS_BASE       (-1000)
 
 // Interface flags (POSIX values; Windows derives them from the adapter state).
@@ -124,6 +125,42 @@ int32_t pion_netwatch_route_find_default(const uint8_t *rib, int64_t len, uint8_
 // Finds the interface of the first `default via ... dev <name>` line of `ip route` output
 // (Android). Returns 1 and the name's offset/length, or 0.
 int32_t pion_netwatch_parse_ip_route(const uint8_t *text, int64_t len, int64_t *name_off, int64_t *name_len);
+
+// System DNS servers of the active network, in the system's priority order, deduplicated, as
+// canonical text (`1.1.1.1`, `2001:4860:4860::8888`, `fe80::1%wlan0`), each followed by `\n`:
+//   Android        ConnectivityManager.getActiveNetwork() -> getLinkProperties() -> getDnsServers()
+//                  over JNI (needs pion_netwatch_android_register; PION_NETWATCH_E_NOT_INITIALIZED
+//                  until then; no active network: an empty list).
+//   Linux / BSD    `nameserver` lines of /etc/resolv.conf (what the libc resolver reads; it queries
+//                  only the first 3); no such file: PION_NETWATCH_E_OS_BASE - ENOENT.
+//   macOS / iOS    libresolv `res_ninit` + `res_getservers` (links `resolv`), falling back to
+//                  /etc/resolv.conf.
+//   Windows        IP Helper `GetAdaptersAddresses`: the DNS servers of every adapter that is up,
+//                  by the adapter's IPv4 / IPv6 interface metric (lower first), without the
+//                  `fec0:0:0:ffff::1..3` site-local placeholders.
+// At most PION_NETWATCH_DNS_MAX servers are returned (later ones are dropped). Returns the total
+// size; when it exceeds `cap` nothing usable was written: grow the buffer and call again. Returns a
+// negative status on failure. Never a made-up public resolver.
+#define PION_NETWATCH_DNS_MAX       16
+#define PION_NETWATCH_DNS_TEXT_MAX  63 // longest accepted server text, zone included
+#define PION_NETWATCH_DNS_ZONE_MAX  16 // longest `%zone` (interface name or numeric scope id)
+int64_t pion_netwatch_system_dns(uint8_t *out, int64_t cap);
+
+// The resolv.conf parser behind the Linux / BSD source, as a pure function for tests: `nameserver`
+// lines (leading blanks allowed; `#` / `;` comment lines and trailing comments ignored; extra
+// tokens ignored), IPv4 / IPv6 / IPv6 `%zone` only, invalid or over-long addresses and lines
+// holding a NUL byte skipped, duplicates dropped, at most PION_NETWATCH_DNS_MAX kept. Output and
+// return value as in `pion_netwatch_system_dns`.
+int64_t pion_netwatch_parse_resolv_conf(const char *buf, int64_t len, uint8_t *out, int64_t cap);
+
+// Android host registration: `java_vm` is the process `JavaVM *` (from `JNI_OnLoad` or
+// `GetJavaVM`), `app_context` an `android.content.Context` reference valid on the calling thread
+// (the bridge keeps its own global reference; registering again replaces it). Call once at
+// start-up, before `pion_netwatch_system_dns`. Returns 0, PION_NETWATCH_E_INVALID_INPUT for NULL
+// arguments, or PION_NETWATCH_E_UNSUPPORTED on every other platform (nothing to register there).
+// Calls run on any thread: one that is not attached to the VM is attached for the call and
+// detached before it returns.
+int pion_netwatch_android_register(void *java_vm, void *app_context);
 
 // 1 Linux/Android, 2 macOS/iOS, 3 FreeBSD/OpenBSD/NetBSD/DragonFly, 4 Windows, 0 other.
 int32_t pion_netwatch_platform(void);

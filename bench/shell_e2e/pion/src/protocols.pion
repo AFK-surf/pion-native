@@ -15,6 +15,7 @@
 ///|   `audio_loopback` + `opus`: synthetic 20 ms 48 kHz stereo blocks encoded and decoded;
 ///|   `sqlite`: online backup (`Db::backup_to`) of a live database into a second connection;
 ///|   `fs_ops`: `stat_under_nofollow` of a file, a directory and a symbolic link under a root.
+///|   `netwatch`: the system DNS servers (`system_dns_servers`), each a valid IP address.
 import "adb_proto"
 import "audio_loopback"
 import "crypto"
@@ -24,6 +25,7 @@ import "json"
 import "keyring"
 import "mainline_dht"
 import "mdns"
+import "netwatch"
 import "netaddr"
 import "opus"
 import "quic"
@@ -540,6 +542,27 @@ fn fs_stat(dir : String) -> String {
   "fs_ops stat_under_nofollow file=" + b01(file) + " dir=" + b01(sub) + " link_not_followed=" + b01(link) + " escape_refused=" + b01(escape)
 }
 
+///| `netwatch` 0.2 system DNS servers: every entry must parse as an IP address (`%zone` on IPv6
+///| only). The servers themselves differ per machine, so stdout carries only the verdict.
+fn system_dns() -> String {
+  match netwatch::system_dns_servers() {
+    Ok(servers) => {
+      for s in servers {
+        let mut cut = s.length()
+        for i in 0..<s.length() {
+          if cut == s.length() && s.code_unit_at(i) == 37 { cut = i }
+        }
+        match netwatch::IpAddr::parse(s.slice(0, cut)) {
+          Some(_) => ()
+          None => return "netwatch system_dns error: not an IP address: " + s
+        }
+      }
+      "netwatch system_dns ok (" + servers.length().to_string() + " servers, all IP addresses)"
+    }
+    Err(e) => "netwatch system_dns error: " + e.message()
+  }
+}
+
 pub fn protocols(world : World, dir : String) -> Int {
   let lines = [
     mdns_roundtrip(),
@@ -551,6 +574,7 @@ pub fn protocols(world : World, dir : String) -> Int {
     loopback_opus(),
     sqlite_backup(dir),
     fs_stat(dir),
+    system_dns(),
   ]
   let mut ok = true
   for l in lines {

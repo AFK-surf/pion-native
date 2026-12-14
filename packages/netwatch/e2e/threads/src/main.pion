@@ -1,8 +1,9 @@
 ///| Multi-threaded end-to-end check for `packages/netwatch` (tests have no `World`, so this runs
 ///| as a program): `NetMonitor` copies cross into spawned threads (compile-time `Send`), 4 threads
 ///| take snapshots and default routes in parallel, a waker thread wakes a poller, and for 50
-///| rounds a closer races 4 pollers blocked forever on one monitor. Exits 0 when every snapshot
-///| succeeded, every wake arrived and every blocked poller observed the close as `BadHandle`.
+///| rounds a closer races 4 pollers blocked forever on one monitor, then 4 threads query the system
+///| DNS servers at once. Exits 0 when every snapshot succeeded, every wake arrived, every blocked
+///| poller observed the close as `BadHandle` and every DNS query returned the same result.
 ///|
 ///|   pionc run packages/netwatch/e2e/threads
 
@@ -10,6 +11,21 @@ import "netwatch"
 
 let POLLERS : Int = 4
 let ROUNDS : Int = 50
+
+///| One comparable (and `Send`) line for a DNS query result.
+fn dns_key(r : Result[Array[String], netwatch::NetwatchError]) -> String {
+  match r {
+    Ok(xs) => {
+      let sb = StringBuilder()
+      sb.write_string(xs.length().to_string() + " servers:")
+      for x in xs {
+        sb.write_string(" " + x)
+      }
+      sb.to_string()
+    }
+    Err(e) => "error: " + e.message()
+  }
+}
 
 pub fn main(world : World) -> Int {
   // Parallel snapshots / default route lookups.
@@ -113,8 +129,24 @@ pub fn main(world : World) -> Int {
     worst_ms.to_string() +
     " ms)",
   )
+  // System DNS servers from 4 threads at once: every call returns the same list (or the same
+  // explicit error, e.g. a container without /etc/resolv.conf).
+  let first = dns_key(netwatch::system_dns_servers())
+  let dns_same = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<4 {
+      spawn(sc, fn() -> Unit {
+        for _ in 0..<25 {
+          if dns_key(netwatch::system_dns_servers()) == first {
+            let _ = dns_same.fetch_add(1)
+          }
+        }
+      })
+    }
+  })
+  io_println(world, "parallel system DNS: same=" + dns_same.load().to_string() + "/100 (" + first + ")")
   let ok = snaps.load() == 100 && snap_errors.load() == 0 && woken.load() == 1 &&
-  bad_handle.load() == POLLERS * ROUNDS
+  bad_handle.load() == POLLERS * ROUNDS && dns_same.load() == 100
   if ok {
     0
   } else {

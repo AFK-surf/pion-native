@@ -21,9 +21,26 @@ fn digest_hex(b : Bytes) -> String {
   crypto::bytes_to_hex(crypto_accel::sha256(b))
 }
 
+///|
+///| Timing (stderr JSON): `setup_us` = corpus, keys, codec state; `handshake_us` = the HTTP/1.1
+///| upgrade; `relay_us` = the message loop (steady state); `compressed` = zstd output bytes.
 pub fn relay_pipeline(world : World, messages : Int, size : Int) -> Int {
   let t0 = udp::monotonic_ns()
-  // 1. Upgrade handshake.
+  // 1. Setup.
+  let corpus = log_corpus()
+  let a = iroh_relay::EndpointId::from_bytes_at(unhex(peer_a), 0)
+  let b = iroh_relay::EndpointId::from_bytes_at(unhex(peer_b), 0)
+  let cache = iroh_relay::KeyCache::new(64)
+  let enc = match zstd::ZstdStreamEncoder::with_window_log(3, false, zstd_window_log) {
+    Ok(e) => e
+    Err(_) => return 1
+  }
+  let dec = zstd::ZstdStreamDecoder::new()
+  let relay_in = websocket::Decoder::new(websocket::Role::Server, 1 << 20)
+  let client_in = websocket::Decoder::new(websocket::Role::Client, 1 << 20)
+  let hasher = crypto_accel::Sha256Accel::new()
+  let t_setup = udp::monotonic_ns()
+  // 2. Upgrade handshake.
   let req = match iroh_relay::build_upgrade_request(iroh_relay::UpgradeRequest::new("relay.example.com", ws_key)) {
     Ok(b) => b
     Err(_) => return 1
@@ -45,21 +62,11 @@ pub fn relay_pipeline(world : World, messages : Int, size : Int) -> Int {
     "upgrade request_sha256=" + digest_hex(req) + " response_sha256=" + digest_hex(resp) + " accept=" +
     websocket::compute_accept_key(ws_key),
   )
-  // 2. Frames.
-  let corpus = log_corpus()
-  let a = iroh_relay::EndpointId::from_bytes_at(unhex(peer_a), 0)
-  let b = iroh_relay::EndpointId::from_bytes_at(unhex(peer_b), 0)
-  let cache = iroh_relay::KeyCache::new(64)
-  let enc = match zstd::ZstdStreamEncoder::new(3, false) {
-    Ok(e) => e
-    Err(_) => return 1
-  }
-  let dec = zstd::ZstdStreamDecoder::new()
-  let relay_in = websocket::Decoder::new(websocket::Role::Server, 1 << 20)
-  let client_in = websocket::Decoder::new(websocket::Role::Client, 1 << 20)
-  let hasher = crypto_accel::Sha256Accel::new()
+  // 3. Frames.
+  let t_hs = udp::monotonic_ns()
   let mut plain = 0
   let mut wire = 0
+  let mut compressed = 0
   for i in 0..<messages {
     let off = ((i.to_int64() * 7919L * 61L) % (1048576L - size.to_int64())).to_int()
     // Client: compress, frame for peer B, mask.
@@ -77,6 +84,7 @@ pub fn relay_pipeline(world : World, messages : Int, size : Int) -> Int {
       z2.blit_to(j, 0, z1.length(), z2.length())
       j
     }
+    compressed = compressed + z.length()
     let frame = iroh_relay::encode_datagram_frame(4, b, iroh_relay::Datagrams::from_bytes(z))
     let mask = ((i.to_int64() * 2654435761L) & 0xffffffffL).to_uint64().to_uint()
     let up = websocket::encode_message(websocket::Message::Binary(frame), Some(mask))
@@ -113,8 +121,14 @@ pub fn relay_pipeline(world : World, messages : Int, size : Int) -> Int {
       _ => return 5
     }
   }
-  let total = udp::monotonic_ns() - t0
+  let t_end = udp::monotonic_ns()
+  let total = t_end - t0
   io_println(world, "relay messages=" + messages.to_string() + " plain_bytes=" + plain.to_string() + " sha256=" + hasher.finalize_hex())
-  io_eprintln(world, "{\"total_ns\":" + total.to_string() + ",\"ops\":" + messages.to_string() + ",\"wire_bytes\":" + wire.to_string() + "}")
+  io_eprintln(
+    world,
+    "{\"total_ns\":" + total.to_string() + ",\"setup_us\":" + ((t_setup - t0) / 1000L).to_string() + ",\"handshake_us\":" +
+    ((t_hs - t_setup) / 1000L).to_string() + ",\"relay_us\":" + ((t_end - t_hs) / 1000L).to_string() + ",\"ops\":" +
+    messages.to_string() + ",\"wire_bytes\":" + wire.to_string() + ",\"compressed\":" + compressed.to_string() + "}",
+  )
   0
 }

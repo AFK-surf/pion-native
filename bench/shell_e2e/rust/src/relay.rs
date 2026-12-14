@@ -9,9 +9,9 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use tungstenite::protocol::frame::coding::{Data, OpCode};
 use tungstenite::protocol::frame::{Frame, FrameHeader};
-use zstd::stream::raw::{Decoder, Encoder, InBuffer, Operation, OutBuffer};
+use zstd::stream::raw::{CParameter, Decoder, Encoder, InBuffer, Operation, OutBuffer};
 
-use crate::quic_e2e::{hex, log_corpus};
+use crate::quic_e2e::{hex, log_corpus, ZSTD_WINDOW_LOG};
 
 const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 const PEER_A: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
@@ -76,9 +76,31 @@ fn ws_encode(payload: Vec<u8>, mask: Option<[u8; 4]>) -> Vec<u8> {
     out
 }
 
+/// Timing (stderr JSON): `setup_us` = corpus, keys, codec state; `handshake_us` = the HTTP/1.1
+/// upgrade; `relay_us` = the message loop (steady state); `compressed` = zstd output bytes.
 pub fn relay_pipeline(messages: usize, size: usize) -> i32 {
     let t0 = Instant::now();
-    // 1. Upgrade handshake.
+    // 1. Setup.
+    let corpus = log_corpus();
+    let a = unhex(PEER_A);
+    let b = unhex(PEER_B);
+    let mut enc = Encoder::new(3).unwrap();
+    // Explicit, though it is libzstd's level-3 default for input of unknown size (as in Pion).
+    enc.set_parameter(CParameter::WindowLog(ZSTD_WINDOW_LOG))
+        .unwrap();
+    let mut dec = Decoder::new().unwrap();
+    let mut relay_in = WsReader {
+        buf: Vec::new(),
+        pos: 0,
+    };
+    let mut client_in = WsReader {
+        buf: Vec::new(),
+        pos: 0,
+    };
+    let mut hasher = Sha256::new();
+    let mut zbuf = vec![0u8; 1 << 17];
+    let t_setup = Instant::now();
+    // 2. Upgrade handshake.
     let req = format!(
         "GET /relay HTTP/1.1\r\nHost: relay.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Key: {WS_KEY}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: iroh-relay-v2, iroh-relay-v1\r\n\r\n"
@@ -121,24 +143,11 @@ pub fn relay_pipeline(messages: usize, size: usize) -> i32 {
         hex(&Sha256::digest(&req)),
         hex(&Sha256::digest(&resp))
     );
-    // 2. Frames.
-    let corpus = log_corpus();
-    let a = unhex(PEER_A);
-    let b = unhex(PEER_B);
-    let mut enc = Encoder::new(3).unwrap();
-    let mut dec = Decoder::new().unwrap();
-    let mut relay_in = WsReader {
-        buf: Vec::new(),
-        pos: 0,
-    };
-    let mut client_in = WsReader {
-        buf: Vec::new(),
-        pos: 0,
-    };
-    let mut hasher = Sha256::new();
-    let mut zbuf = vec![0u8; 1 << 17];
+    // 3. Frames.
+    let t_hs = Instant::now();
     let mut plain = 0usize;
     let mut wire = 0usize;
+    let mut compressed = 0usize;
     for i in 0..messages {
         let off = ((i as i64 * 7919 * 61) % (1048576 - size as i64)) as usize;
         // Client: compress + flush, frame for peer B, mask.
@@ -163,6 +172,7 @@ pub fn relay_pipeline(messages: usize, size: usize) -> i32 {
                 break;
             }
         }
+        compressed += frame.len() - 34;
         let mask = ((i as u64 * 2654435761) & 0xffff_ffff) as u32;
         let up = ws_encode(frame, Some(mask.to_be_bytes()));
         wire += up.len();
@@ -203,11 +213,17 @@ pub fn relay_pipeline(messages: usize, size: usize) -> i32 {
             }
         }
     }
-    let total = t0.elapsed().as_nanos();
+    let t_end = Instant::now();
+    let total = (t_end - t0).as_nanos();
     println!(
         "relay messages={messages} plain_bytes={plain} sha256={}",
         hex(&hasher.finalize())
     );
-    eprintln!("{{\"total_ns\":{total},\"ops\":{messages},\"wire_bytes\":{wire}}}");
+    eprintln!(
+        "{{\"total_ns\":{total},\"setup_us\":{},\"handshake_us\":{},\"relay_us\":{},\"ops\":{messages},\"wire_bytes\":{wire},\"compressed\":{compressed}}}",
+        (t_setup - t0).as_micros(),
+        (t_hs - t_setup).as_micros(),
+        (t_end - t_hs).as_micros()
+    );
     0
 }

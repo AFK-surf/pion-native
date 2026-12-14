@@ -18,6 +18,10 @@ import "zstd"
 let alpn : String = "shell-e2e"
 let udp_payload : Int = 1452
 
+///| zstd window: 2 MiB, libzstd's own window for level 3 on input of unknown size (so both sides
+///| can reach back across the whole 1 MiB corpus).
+pub let zstd_window_log : Int = 21
+
 fn unhex(s : String) -> Bytes {
   match crypto::hex_to_bytes(s) {
     Some(b) => b
@@ -525,14 +529,15 @@ pub struct ClientSide {
   pub mut handshake_us : Int64
   pub mut upload_us : Int64
   pub mut dgram_us : Int64
+  pub mut echo_us : Int64
   start_us : Int64
   mut phase_start : Int64
 }
 
-pub fn ClientSide::new(sock : udp::UdpSocket, server : udp::SocketAddr, group : String, script : Script, now : Int64) -> ClientSide {
-  let ent = CounterEntropy::{ counter: 0UL }
+///| The client's TLS configuration (CA parsed, groups set): built before the handshake clock starts.
+pub fn client_config(group : String) -> tls13::ClientConfig {
   let g = group_code(group)
-  let config = tls13::ClientConfig::{
+  tls13::ClientConfig::{
     ..tls13::ClientConfig::new("example.com"),
     alpn: [alpn],
     cipher_suites: [0x1301],
@@ -541,6 +546,19 @@ pub fn ClientSide::new(sock : udp::UdpSocket, server : udp::SocketAddr, group : 
     verify: tls13::VerifyPolicy::{ anchor: tls13::TrustAnchor::SingleCaDer(unhex(ca_der)), pin_sha256: [] },
     now_unix: 1800000000L,
   }
+}
+
+///| Starts the handshake at `now` (the `handshake_us` clock starts here) with a prebuilt `config`
+///| and `corpus` (the upload source, empty without an upload).
+pub fn ClientSide::new(
+  sock : udp::UdpSocket,
+  server : udp::SocketAddr,
+  config : tls13::ClientConfig,
+  corpus : Bytes,
+  script : Script,
+  now : Int64,
+) -> ClientSide {
+  let ent = CounterEntropy::{ counter: 0UL }
   let entropy = tls13::ClientEntropy::{
     random: ent.random_bytes(32), session_id: Bytes::new(0), x25519_secret: ent.random_bytes(32),
     p256_secret: Bytes::new(0), mlkem_seed: ent.random_bytes(64),
@@ -555,12 +573,12 @@ pub fn ClientSide::new(sock : udp::UdpSocket, server : udp::SocketAddr, group : 
   let n = if script.datagrams > 0 { script.datagrams } else { 0 }
   let c = ClientSide::{
     sock: sock, server: server, server_bytes: addr_bytes(server), local: addr_bytes(local_addr(sock)), client: client,
-    bufs: udp::RecvBuffers::new(32, 2048), script: script, corpus: if script.upload > 0 { log_corpus() } else { Bytes::new(0) },
+    bufs: udp::RecvBuffers::new(32, 2048), script: script, corpus: corpus,
     phase: 0, group: 0, connected: false,
     up_id: 0UL, up_window: 0, up_pending: Bytes::new(0), up_encoder: None, up_compressed: 0L, up_fin_sent: false, up_digest: Bytes::new(0),
     got: Array::make(n, false), window_lo: 0, next_id: 0, window_sent_us: 0L, echoed: 0, resent: 0, dgram_hash: crypto_accel::Sha256Accel::new(), rebinds: 0,
     echo_id: 0UL, echo_written: 0, echo_read: 0, echo_corrupt: false, echo_hash: crypto_accel::Sha256Accel::new(),
-    finished: false, failure: "", lines: [], handshake_us: 0L, upload_us: 0L, dgram_us: 0L, start_us: now, phase_start: now,
+    finished: false, failure: "", lines: [], handshake_us: 0L, upload_us: 0L, dgram_us: 0L, echo_us: 0L, start_us: now, phase_start: now,
   }
   c.take(client.start_us(now), now)
   c
@@ -621,7 +639,7 @@ fn ClientSide::begin_next(self : ClientSide, now : Int64) -> Unit {
         Ok(id) => self.up_id = id
         Err(_) => return self.fail("open upload stream")
       }
-      match zstd::ZstdStreamEncoder::new(3, false) {
+      match zstd::ZstdStreamEncoder::with_window_log(3, false, zstd_window_log) {
         Ok(enc) => self.up_encoder = Some(enc)
         Err(_) => return self.fail("zstd encoder")
       }
@@ -654,6 +672,8 @@ fn ClientSide::begin_next(self : ClientSide, now : Int64) -> Unit {
     }
   }
   if self.phase == 3 {
+    self.echo_us = now - self.phase_start
+    self.phase_start = now
     self.phase = 4
     let _ = self.take(self.client.close_us(0UL, "done".to_bytes(), now), now)
   }
@@ -895,12 +915,21 @@ pub fn min_timeout(a : Option[Int64], b : Option[Int64]) -> Option[Int64] {
 }
 
 ///| Both sides in one process over two real loopback sockets.
+///|
+///| Timing (stderr JSON, all wall clock inside the process): `setup_us` = sockets, both TLS
+///| configurations, the server endpoint and the upload corpus (everything before the first
+///| handshake byte); `handshake_us` = client start to handshake confirmed; then the steady-state
+///| phases `upload_us`, `dgram_us`, `echo_us`; `total_ns` = all of it plus the close.
 pub fn run_pair(world : World, group : String, script : Script, label : String) -> Int {
   let t0 = udp::monotonic_ns()
   let ssock = bind_loopback(0)
   let server = ServerSide::new(ssock)
   let csock = bind_loopback(0)
-  let client = ClientSide::new(csock, local_addr(ssock), group, script, now_us())
+  let config = client_config(group)
+  let corpus = if script.upload > 0 { log_corpus() } else { Bytes::new(0) }
+  let hs0 = now_us()
+  let setup_us = hs0 - t0 / 1000L
+  let client = ClientSide::new(csock, local_addr(ssock), config, corpus, script, hs0)
   let deadline = now_us() + 120000000L
   while !client.finished {
     let now = now_us()
@@ -930,8 +959,9 @@ pub fn run_pair(world : World, group : String, script : Script, label : String) 
   io_eprintln(world, "server negotiated group=" + group_name(server.group))
   io_eprintln(
     world,
-    "{\"total_ns\":" + total.to_string() + ",\"handshake_us\":" + client.handshake_us.to_string() + ",\"upload_us\":" +
-    client.upload_us.to_string() + ",\"dgram_us\":" + client.dgram_us.to_string() + ",\"compressed\":" +
+    "{\"total_ns\":" + total.to_string() + ",\"setup_us\":" + setup_us.to_string() + ",\"handshake_us\":" +
+    client.handshake_us.to_string() + ",\"upload_us\":" + client.upload_us.to_string() + ",\"dgram_us\":" +
+    client.dgram_us.to_string() + ",\"echo_us\":" + client.echo_us.to_string() + ",\"compressed\":" +
     client.compressed().to_string() + ",\"resent\":" + client.resent().to_string() + "}",
   )
   let _ = client.socket().close()
@@ -963,7 +993,9 @@ pub fn run_server(world : World, port : Int) -> Int {
 ///| Client process against `127.0.0.1:port`.
 pub fn run_client(world : World, port : Int, group : String, script : Script) -> Int {
   let csock = bind_loopback(0)
-  let client = ClientSide::new(csock, udp::SocketAddr::new(udp::IpAddr::localhost_v4(), port), group, script, now_us())
+  let config = client_config(group)
+  let corpus = if script.upload > 0 { log_corpus() } else { Bytes::new(0) }
+  let client = ClientSide::new(csock, udp::SocketAddr::new(udp::IpAddr::localhost_v4(), port), config, corpus, script, now_us())
   let deadline = now_us() + 120000000L
   while !client.finished {
     let now = now_us()

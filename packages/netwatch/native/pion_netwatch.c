@@ -1862,7 +1862,7 @@ static int sockaddr_inet_ip(const SOCKADDR_INET *s, uint8_t *ip, uint32_t *scope
     return 0;
 }
 
-static IP_ADAPTER_ADDRESSES *win_adapters(int32_t *status) {
+static IP_ADAPTER_ADDRESSES *win_adapters_flags(ULONG flags, int32_t *status) {
     ULONG size = 16 * 1024;
     for (int round = 0; round < 4; round++) {
         IP_ADAPTER_ADDRESSES *buf = (IP_ADAPTER_ADDRESSES *)malloc(size);
@@ -1870,8 +1870,6 @@ static IP_ADAPTER_ADDRESSES *win_adapters(int32_t *status) {
             *status = PION_NETWATCH_E_NOMEM;
             return NULL;
         }
-        ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER |
-                      GAA_FLAG_SKIP_FRIENDLY_NAME;
         ULONG rc = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, buf, &size);
         if (rc == NO_ERROR) {
             *status = 0;
@@ -1889,6 +1887,11 @@ static IP_ADAPTER_ADDRESSES *win_adapters(int32_t *status) {
     }
     *status = win_status(ERROR_BUFFER_OVERFLOW);
     return NULL;
+}
+
+static IP_ADAPTER_ADDRESSES *win_adapters(int32_t *status) {
+    return win_adapters_flags(
+        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME, status);
 }
 
 static int32_t collect_interfaces(nw_list *l) {
@@ -2787,6 +2790,9 @@ void *pion_netwatch_strerror(int32_t code, int64_t *out_len) {
     case PION_NETWATCH_E_PROTOCOL:
         msg = "malformed kernel routing message";
         break;
+    case PION_NETWATCH_E_NOT_INITIALIZED:
+        msg = "not initialized: the Android host has not called pion_netwatch_android_register";
+        break;
     default:
         break;
     }
@@ -2821,3 +2827,811 @@ void *pion_netwatch_strerror(int32_t code, int64_t *out_len) {
 }
 
 void pion_netwatch_free(void *ptr) { free(ptr); }
+
+// ---------------------------------------------------------------------------------------------
+// System DNS servers
+// ---------------------------------------------------------------------------------------------
+//
+// Every source (resolv.conf text, res_getservers sockaddrs, IP Helper sockaddrs, Java
+// `InetAddress.getHostAddress()` strings) goes through one validator and formatter, so every
+// platform returns the same canonical text: dotted-quad IPv4, RFC 5952 IPv6 (lower case, the
+// longest run of two or more zero groups compressed, `::ffff:a.b.c.d` for IPv4-mapped), and an
+// optional `%zone` kept verbatim on IPv6 only. The list lives on the stack (at most
+// PION_NETWATCH_DNS_MAX entries), so collecting it never allocates.
+
+// Largest resolv.conf prefix read (glibc reads the whole file; real ones are a few hundred bytes).
+#define PION_NETWATCH_RESOLV_MAX 65536
+
+typedef struct {
+    int32_t count;
+    char text[PION_NETWATCH_DNS_MAX][PION_NETWATCH_DNS_TEXT_MAX + 1];
+    uint8_t len[PION_NETWATCH_DNS_MAX];
+} dns_list;
+
+static int dns_hexval(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+// Strict dotted quad: four decimal octets 0..255, no leading zeros, nothing else.
+static int dns_parse_v4(const char *s, size_t n, uint8_t out[4]) {
+    size_t i = 0;
+    for (int part = 0; part < 4; part++) {
+        if (part > 0) {
+            if (i >= n || s[i] != '.') {
+                return 0;
+            }
+            i++;
+        }
+        size_t start = i;
+        unsigned v = 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9' && i - start < 3) {
+            v = v * 10 + (unsigned)(s[i] - '0');
+            i++;
+        }
+        size_t digits = i - start;
+        if (digits == 0 || v > 255 || (digits > 1 && s[start] == '0')) {
+            return 0;
+        }
+        out[part] = (uint8_t)v;
+    }
+    return i == n;
+}
+
+// RFC 4291 text form: 1-4 hex digits per group, at most one `::`, an optional trailing dotted quad.
+static int dns_parse_v6(const char *s, size_t n, uint8_t out[16]) {
+    uint16_t g[8];
+    int count = 0;
+    int gap = -1;
+    size_t i = 0;
+    if (n >= 2 && s[0] == ':' && s[1] == ':') {
+        gap = 0;
+        i = 2;
+        if (i == n) {
+            memset(out, 0, 16);
+            return 1;
+        }
+    } else if (n > 0 && s[0] == ':') {
+        return 0;
+    }
+    while (i < n) {
+        if (count == 8) {
+            return 0;
+        }
+        size_t start = i;
+        unsigned v = 0;
+        while (i < n && dns_hexval(s[i]) >= 0 && i - start < 4) {
+            v = (v << 4) | (unsigned)dns_hexval(s[i]);
+            i++;
+        }
+        if (i < n && s[i] == '.') {
+            // Trailing IPv4: needs two groups and must end the address.
+            if (count > 6) {
+                return 0;
+            }
+            uint8_t q[4];
+            if (!dns_parse_v4(s + start, n - start, q)) {
+                return 0;
+            }
+            g[count++] = (uint16_t)((q[0] << 8) | q[1]);
+            g[count++] = (uint16_t)((q[2] << 8) | q[3]);
+            i = n;
+            break;
+        }
+        if (i == start) {
+            return 0;
+        }
+        g[count++] = (uint16_t)v;
+        if (i == n) {
+            break;
+        }
+        if (s[i] != ':') {
+            return 0;
+        }
+        i++;
+        if (i < n && s[i] == ':') {
+            if (gap >= 0) {
+                return 0;
+            }
+            gap = count;
+            i++;
+            if (i == n) {
+                break;
+            }
+        } else if (i == n) {
+            return 0; // trailing single ':'
+        }
+    }
+    if (gap < 0) {
+        if (count != 8) {
+            return 0;
+        }
+    } else {
+        if (count > 7) {
+            return 0;
+        }
+        int tail = count - gap;
+        memmove(&g[8 - tail], &g[gap], (size_t)tail * sizeof(uint16_t));
+        for (int k = gap; k < 8 - tail; k++) {
+            g[k] = 0;
+        }
+    }
+    for (int k = 0; k < 8; k++) {
+        out[2 * k] = (uint8_t)(g[k] >> 8);
+        out[2 * k + 1] = (uint8_t)(g[k] & 0xff);
+    }
+    return 1;
+}
+
+static size_t dns_put_dec(char *o, unsigned v) {
+    char t[4];
+    size_t n = 0;
+    do {
+        t[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    for (size_t k = 0; k < n; k++) {
+        o[k] = t[n - 1 - k];
+    }
+    return n;
+}
+
+static size_t dns_fmt_v4(const uint8_t b[4], char *o) {
+    size_t n = 0;
+    for (int k = 0; k < 4; k++) {
+        if (k > 0) {
+            o[n++] = '.';
+        }
+        n += dns_put_dec(o + n, b[k]);
+    }
+    return n;
+}
+
+// RFC 5952 canonical text; `o` must hold 46 bytes. Returns the length.
+static size_t dns_fmt_v6(const uint8_t b[16], char *o) {
+    static const char hex[] = "0123456789abcdef";
+    uint16_t g[8];
+    for (int k = 0; k < 8; k++) {
+        g[k] = (uint16_t)((b[2 * k] << 8) | b[2 * k + 1]);
+    }
+    size_t n = 0;
+    if (g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xffff) {
+        memcpy(o, "::ffff:", 7);
+        n = 7;
+        return n + dns_fmt_v4(b + 12, o + n);
+    }
+    int best = -1, best_len = 0;
+    for (int k = 0; k < 8;) {
+        if (g[k] != 0) {
+            k++;
+            continue;
+        }
+        int e = k;
+        while (e < 8 && g[e] == 0) {
+            e++;
+        }
+        if (e - k > best_len) {
+            best = k;
+            best_len = e - k;
+        }
+        k = e;
+    }
+    if (best_len < 2) {
+        best = -1;
+    }
+    for (int k = 0; k < 8;) {
+        if (k == best) {
+            o[n++] = ':';
+            o[n++] = ':';
+            k += best_len;
+            continue;
+        }
+        if (k > 0 && k != best + best_len) {
+            o[n++] = ':';
+        }
+        int started = 0;
+        for (int sh = 12; sh >= 0; sh -= 4) {
+            unsigned d = (g[k] >> sh) & 0xf;
+            if (d != 0 || started || sh == 0) {
+                o[n++] = hex[d];
+                started = 1;
+            }
+        }
+        k++;
+    }
+    return n;
+}
+
+// Interface names (`wlan0`, `en0`) or numeric scope ids.
+static int dns_zone_ok(const char *z, size_t n) {
+    if (n == 0 || n > PION_NETWATCH_DNS_ZONE_MAX) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = z[i];
+        int ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '_' ||
+                 c == '-';
+        if (!ok) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Validates `s[0, n)` as an IP address (optionally IPv6 `%zone`) and writes its canonical text
+// into `out` (PION_NETWATCH_DNS_TEXT_MAX + 1 bytes). Returns the length, or 0 when invalid.
+static size_t dns_canon(const char *s, size_t n, char *out) {
+    if (n == 0 || n > PION_NETWATCH_DNS_TEXT_MAX) {
+        return 0;
+    }
+    size_t pct = n;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '%') {
+            pct = i;
+            break;
+        }
+    }
+    uint8_t b[16];
+    if (pct == n && dns_parse_v4(s, n, b)) {
+        return dns_fmt_v4(b, out);
+    }
+    if (!dns_parse_v6(s, pct, b)) {
+        return 0;
+    }
+    size_t len = dns_fmt_v6(b, out);
+    if (pct < n) {
+        size_t zl = n - pct - 1;
+        if (!dns_zone_ok(s + pct + 1, zl)) {
+            return 0;
+        }
+        out[len++] = '%';
+        memcpy(out + len, s + pct + 1, zl);
+        len += zl;
+    }
+    return len;
+}
+
+// Adds one server (any accepted text form); invalid text and duplicates are skipped, and so is
+// everything past PION_NETWATCH_DNS_MAX. Returns 1 when added.
+static int dns_add(dns_list *l, const char *s, size_t n) {
+    char c[PION_NETWATCH_DNS_TEXT_MAX + 1];
+    size_t len = dns_canon(s, n, c);
+    if (len == 0 || l->count >= PION_NETWATCH_DNS_MAX) {
+        return 0;
+    }
+    for (int32_t i = 0; i < l->count; i++) {
+        if (l->len[i] == len && memcmp(l->text[i], c, len) == 0) {
+            return 0;
+        }
+    }
+    memcpy(l->text[l->count], c, len);
+    l->text[l->count][len] = '\0';
+    l->len[l->count] = (uint8_t)len;
+    l->count++;
+    return 1;
+}
+
+#if defined(PION_NW_APPLE) || defined(PION_NW_WINDOWS)
+// Adds a binary address (4 or 16 bytes) with an optional zone.
+static int dns_add_bytes(dns_list *l, int family, const uint8_t *b, const char *zone) {
+    char t[PION_NETWATCH_DNS_TEXT_MAX + 1];
+    size_t n = family == 4 ? dns_fmt_v4(b, t) : dns_fmt_v6(b, t);
+    if (family == 6 && zone != NULL && zone[0] != '\0') {
+        size_t zl = strlen(zone);
+        if (n + 1 + zl > PION_NETWATCH_DNS_TEXT_MAX) {
+            return 0;
+        }
+        t[n++] = '%';
+        memcpy(t + n, zone, zl);
+        n += zl;
+    }
+    return dns_add(l, t, n);
+}
+#endif
+
+// Serializes the list (`text\n` per server); returns the size even when it exceeds `cap`.
+static int64_t dns_write(const dns_list *l, uint8_t *out, int64_t cap) {
+    int64_t need = 0;
+    for (int32_t i = 0; i < l->count; i++) {
+        need += (int64_t)l->len[i] + 1;
+    }
+    if (need > cap) {
+        return need;
+    }
+    int64_t at = 0;
+    for (int32_t i = 0; i < l->count; i++) {
+        memcpy(out + at, l->text[i], l->len[i]);
+        at += l->len[i];
+        out[at++] = '\n';
+    }
+    return need;
+}
+
+static int dns_space(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f'; }
+
+static void dns_parse_resolv(dns_list *l, const char *buf, size_t len) {
+    static const char kw[] = "nameserver";
+    const size_t kwn = sizeof(kw) - 1;
+    size_t at = 0;
+    while (at < len) {
+        size_t end = at;
+        int has_nul = 0;
+        while (end < len && buf[end] != '\n') {
+            if (buf[end] == '\0') {
+                has_nul = 1;
+            }
+            end++;
+        }
+        const char *line = buf + at;
+        size_t n = end - at;
+        at = end < len ? end + 1 : len;
+        if (has_nul) {
+            continue; // a line with an embedded NUL is not text: skip it whole
+        }
+        size_t i = 0;
+        while (i < n && dns_space(line[i])) {
+            i++;
+        }
+        if (n - i <= kwn || memcmp(line + i, kw, kwn) != 0 || !dns_space(line[i + kwn])) {
+            continue; // comments (`#`, `;`), other keywords, `nameserverX`
+        }
+        i += kwn;
+        while (i < n && dns_space(line[i])) {
+            i++;
+        }
+        size_t s = i;
+        while (i < n && !dns_space(line[i]) && line[i] != '#' && line[i] != ';') {
+            i++;
+        }
+        (void)dns_add(l, line + s, i - s);
+    }
+}
+
+int64_t pion_netwatch_parse_resolv_conf(const char *buf, int64_t len, uint8_t *out, int64_t cap) {
+    if (len < 0 || (buf == NULL && len > 0) || cap < 0 || (out == NULL && cap > 0)) {
+        return PION_NETWATCH_E_INVALID_INPUT;
+    }
+    dns_list l;
+    l.count = 0;
+    dns_parse_resolv(&l, buf, (size_t)len);
+    return dns_write(&l, out, cap);
+}
+
+#if !defined(PION_NW_WINDOWS) && !defined(__ANDROID__)
+// Reads at most PION_NETWATCH_RESOLV_MAX bytes of `path`; a longer file loses its last, partial line.
+static int32_t dns_from_resolv_file(dns_list *l, const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) {
+        return errno_status();
+    }
+    char *buf = (char *)malloc(PION_NETWATCH_RESOLV_MAX + 1);
+    if (buf == NULL) {
+        close(fd);
+        return PION_NETWATCH_E_NOMEM;
+    }
+    size_t got = 0;
+    int32_t rc = 0;
+    while (got < PION_NETWATCH_RESOLV_MAX + 1) {
+        ssize_t r = read(fd, buf + got, PION_NETWATCH_RESOLV_MAX + 1 - got);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            rc = errno_status();
+            break;
+        }
+        if (r == 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+    if (rc == 0) {
+        if (got > PION_NETWATCH_RESOLV_MAX) {
+            got = PION_NETWATCH_RESOLV_MAX;
+            while (got > 0 && buf[got - 1] != '\n') {
+                got--;
+            }
+        }
+        dns_parse_resolv(l, buf, got);
+    }
+    free(buf);
+    return rc;
+}
+#endif
+
+#if defined(__ANDROID__)
+#include <jni.h>
+
+static pthread_mutex_t g_dns_android_lock = PTHREAD_MUTEX_INITIALIZER;
+static JavaVM *g_dns_vm;
+static jobject g_dns_ctx; // global reference to the registered Context
+
+typedef struct {
+    JavaVM *vm;
+    JNIEnv *env;
+    int attached;
+} dns_jctx;
+
+static int32_t dns_jenter(dns_jctx *c, JavaVM *vm) {
+    c->vm = vm;
+    c->env = NULL;
+    c->attached = 0;
+    jint r = (*vm)->GetEnv(vm, (void **)&c->env, JNI_VERSION_1_6);
+    if (r == JNI_EDETACHED) {
+        if ((*vm)->AttachCurrentThread(vm, &c->env, NULL) != JNI_OK) {
+            c->env = NULL;
+            return PION_NETWATCH_E_UNSUPPORTED;
+        }
+        c->attached = 1;
+    } else if (r != JNI_OK) {
+        c->env = NULL;
+        return PION_NETWATCH_E_UNSUPPORTED;
+    } else if ((*c->env)->ExceptionCheck(c->env)) {
+        // The caller's own pending exception: no JNI call may run before it is handled, and it is
+        // not ours to clear.
+        c->env = NULL;
+        return PION_NETWATCH_E_INVALID_INPUT;
+    }
+    if ((*c->env)->PushLocalFrame(c->env, 32) != 0) {
+        (*c->env)->ExceptionClear(c->env);
+        if (c->attached) {
+            (*vm)->DetachCurrentThread(vm);
+        }
+        c->env = NULL;
+        return PION_NETWATCH_E_NOMEM;
+    }
+    return 0;
+}
+
+// No exception may be pending here (every failure path cleared it).
+static void dns_jleave(dns_jctx *c) {
+    if (c->env != NULL) {
+        (*c->env)->PopLocalFrame(c->env, NULL);
+        if (c->attached) {
+            (*c->vm)->DetachCurrentThread(c->vm);
+        }
+        c->env = NULL;
+    }
+}
+
+static int dns_jinstance(JNIEnv *env, jthrowable t, const char *cls) {
+    jclass k = (*env)->FindClass(env, cls);
+    if (k == NULL) {
+        (*env)->ExceptionClear(env);
+        return 0;
+    }
+    int r = (*env)->IsInstanceOf(env, t, k) ? 1 : 0;
+    (*env)->DeleteLocalRef(env, k);
+    return r;
+}
+
+// 0 when no exception is pending; otherwise the exception is cleared and mapped to a status:
+// OutOfMemoryError -> NOMEM, SecurityException (missing ACCESS_NETWORK_STATE) -> Os(EACCES),
+// NoSuchMethodError / NoClassDefFoundError (API level too old) -> UNSUPPORTED, else Os(EIO).
+static int32_t dns_jexc(JNIEnv *env) {
+    if (!(*env)->ExceptionCheck(env)) {
+        return 0;
+    }
+    jthrowable t = (*env)->ExceptionOccurred(env);
+    (*env)->ExceptionClear(env);
+    if (t == NULL) {
+        return os_status(EIO);
+    }
+    int32_t rc = os_status(EIO);
+    if (dns_jinstance(env, t, "java/lang/OutOfMemoryError")) {
+        rc = PION_NETWATCH_E_NOMEM;
+    } else if (dns_jinstance(env, t, "java/lang/SecurityException")) {
+        rc = os_status(EACCES);
+    } else if (dns_jinstance(env, t, "java/lang/NoSuchMethodError") ||
+               dns_jinstance(env, t, "java/lang/NoClassDefFoundError")) {
+        rc = PION_NETWATCH_E_UNSUPPORTED;
+    }
+    (*env)->DeleteLocalRef(env, t);
+    return rc;
+}
+
+// Checks for a pending exception after every JNI call; a NULL result without one is `nullrc`.
+#define DNS_JCHECK(env, x, nullrc)                                                                      \
+    do {                                                                                                \
+        int32_t jrc_ = dns_jexc(env);                                                                   \
+        if (jrc_ != 0) {                                                                                \
+            return jrc_;                                                                                \
+        }                                                                                               \
+        if ((x) == NULL) {                                                                              \
+            return (nullrc);                                                                            \
+        }                                                                                               \
+    } while (0)
+
+int pion_netwatch_android_register(void *java_vm, void *app_context) {
+    if (java_vm == NULL || app_context == NULL) {
+        return PION_NETWATCH_E_INVALID_INPUT;
+    }
+    JavaVM *vm = (JavaVM *)java_vm;
+    dns_jctx c;
+    int32_t rc = dns_jenter(&c, vm);
+    if (rc != 0) {
+        return rc;
+    }
+    JNIEnv *env = c.env;
+    jobject g = (*env)->NewGlobalRef(env, (jobject)app_context);
+    rc = dns_jexc(env);
+    if (rc == 0 && g == NULL) {
+        rc = PION_NETWATCH_E_NOMEM;
+    }
+    if (rc == 0) {
+        pthread_mutex_lock(&g_dns_android_lock);
+        jobject old = g_dns_ctx;
+        g_dns_vm = vm;
+        g_dns_ctx = g;
+        pthread_mutex_unlock(&g_dns_android_lock);
+        // Readers take their own local reference under the lock, so the old one can go now.
+        if (old != NULL) {
+            (*env)->DeleteGlobalRef(env, old);
+        }
+    }
+    dns_jleave(&c);
+    return rc;
+}
+
+// Context.getSystemService("connectivity") -> getActiveNetwork() -> getLinkProperties(net)
+// -> getDnsServers() -> InetAddress.getHostAddress() for each.
+static int32_t dns_android_query(JNIEnv *env, jobject ctx, dns_list *l) {
+    jclass ctx_cls = (*env)->FindClass(env, "android/content/Context");
+    DNS_JCHECK(env, ctx_cls, PION_NETWATCH_E_UNSUPPORTED);
+    jmethodID get_svc = (*env)->GetMethodID(env, ctx_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    DNS_JCHECK(env, get_svc, PION_NETWATCH_E_UNSUPPORTED);
+    jstring name = (*env)->NewStringUTF(env, "connectivity");
+    DNS_JCHECK(env, name, PION_NETWATCH_E_NOMEM);
+    jobject cm = (*env)->CallObjectMethod(env, ctx, get_svc, name);
+    DNS_JCHECK(env, cm, PION_NETWATCH_E_UNSUPPORTED);
+    jclass cm_cls = (*env)->FindClass(env, "android/net/ConnectivityManager");
+    DNS_JCHECK(env, cm_cls, PION_NETWATCH_E_UNSUPPORTED);
+    jmethodID active = (*env)->GetMethodID(env, cm_cls, "getActiveNetwork", "()Landroid/net/Network;");
+    DNS_JCHECK(env, active, PION_NETWATCH_E_UNSUPPORTED);
+    jmethodID link_props =
+        (*env)->GetMethodID(env, cm_cls, "getLinkProperties", "(Landroid/net/Network;)Landroid/net/LinkProperties;");
+    DNS_JCHECK(env, link_props, PION_NETWATCH_E_UNSUPPORTED);
+    jobject net = (*env)->CallObjectMethod(env, cm, active);
+    DNS_JCHECK(env, net, 0); // no active network: no DNS servers
+    jobject lp = (*env)->CallObjectMethod(env, cm, link_props, net);
+    DNS_JCHECK(env, lp, 0); // the network went away meanwhile
+    jclass lp_cls = (*env)->FindClass(env, "android/net/LinkProperties");
+    DNS_JCHECK(env, lp_cls, PION_NETWATCH_E_UNSUPPORTED);
+    jmethodID get_dns = (*env)->GetMethodID(env, lp_cls, "getDnsServers", "()Ljava/util/List;");
+    DNS_JCHECK(env, get_dns, PION_NETWATCH_E_UNSUPPORTED);
+    jobject list = (*env)->CallObjectMethod(env, lp, get_dns);
+    DNS_JCHECK(env, list, 0);
+    jclass list_cls = (*env)->FindClass(env, "java/util/List");
+    DNS_JCHECK(env, list_cls, PION_NETWATCH_E_UNSUPPORTED);
+    jmethodID size = (*env)->GetMethodID(env, list_cls, "size", "()I");
+    DNS_JCHECK(env, size, PION_NETWATCH_E_UNSUPPORTED);
+    jmethodID get = (*env)->GetMethodID(env, list_cls, "get", "(I)Ljava/lang/Object;");
+    DNS_JCHECK(env, get, PION_NETWATCH_E_UNSUPPORTED);
+    jclass ia_cls = (*env)->FindClass(env, "java/net/InetAddress");
+    DNS_JCHECK(env, ia_cls, PION_NETWATCH_E_UNSUPPORTED);
+    jmethodID host = (*env)->GetMethodID(env, ia_cls, "getHostAddress", "()Ljava/lang/String;");
+    DNS_JCHECK(env, host, PION_NETWATCH_E_UNSUPPORTED);
+    jint n = (*env)->CallIntMethod(env, list, size);
+    int32_t rc = dns_jexc(env);
+    if (rc != 0) {
+        return rc;
+    }
+    for (jint i = 0; i < n; i++) {
+        jobject addr = (*env)->CallObjectMethod(env, list, get, i);
+        rc = dns_jexc(env);
+        if (rc != 0) {
+            return rc;
+        }
+        if (addr == NULL) {
+            continue;
+        }
+        jstring text = (jstring)(*env)->CallObjectMethod(env, addr, host);
+        rc = dns_jexc(env);
+        if (rc != 0) {
+            return rc;
+        }
+        if (text != NULL) {
+            const char *s = (*env)->GetStringUTFChars(env, text, NULL);
+            rc = dns_jexc(env);
+            if (rc != 0) {
+                return rc;
+            }
+            if (s == NULL) {
+                return PION_NETWATCH_E_NOMEM;
+            }
+            (void)dns_add(l, s, strlen(s));
+            (*env)->ReleaseStringUTFChars(env, text, s);
+            (*env)->DeleteLocalRef(env, text);
+        }
+        (*env)->DeleteLocalRef(env, addr);
+    }
+    return 0;
+}
+
+static int32_t dns_platform(dns_list *l) {
+    pthread_mutex_lock(&g_dns_android_lock);
+    JavaVM *vm = g_dns_vm;
+    pthread_mutex_unlock(&g_dns_android_lock);
+    if (vm == NULL) {
+        return PION_NETWATCH_E_NOT_INITIALIZED;
+    }
+    dns_jctx c;
+    int32_t rc = dns_jenter(&c, vm);
+    if (rc != 0) {
+        return rc;
+    }
+    JNIEnv *env = c.env;
+    pthread_mutex_lock(&g_dns_android_lock);
+    jobject ctx = (*env)->NewLocalRef(env, g_dns_ctx);
+    pthread_mutex_unlock(&g_dns_android_lock);
+    rc = dns_jexc(env);
+    if (rc == 0) {
+        rc = ctx == NULL ? PION_NETWATCH_E_NOT_INITIALIZED : dns_android_query(env, ctx, l);
+    }
+    (*env)->ExceptionClear(env); // never leave the frame with a pending exception
+    dns_jleave(&c);
+    return rc;
+}
+
+#else // !__ANDROID__
+
+int pion_netwatch_android_register(void *java_vm, void *app_context) {
+    (void)java_vm;
+    (void)app_context;
+    return PION_NETWATCH_E_UNSUPPORTED;
+}
+
+#if defined(PION_NW_APPLE)
+#include <resolv.h>
+
+// libresolv's per-call resolver state (thread-safe, unlike `res_init`): Darwin fills it from the
+// system DNS configuration of the primary service. `/etc/resolv.conf` (written by configd) is the
+// fallback when that fails.
+static int32_t dns_platform(dns_list *l) {
+    struct __res_state st;
+    memset(&st, 0, sizeof(st));
+    if (res_ninit(&st) != 0) {
+        res_ndestroy(&st);
+        return dns_from_resolv_file(l, "/etc/resolv.conf");
+    }
+    union res_sockaddr_union sv[PION_NETWATCH_DNS_MAX];
+    memset(sv, 0, sizeof(sv));
+    int n = res_getservers(&st, sv, PION_NETWATCH_DNS_MAX);
+    for (int i = 0; i < n; i++) {
+        if (sv[i].sin.sin_family == AF_INET) {
+            (void)dns_add_bytes(l, 4, (const uint8_t *)&sv[i].sin.sin_addr, NULL);
+        } else if (sv[i].sin6.sin6_family == AF_INET6) {
+            char zone[IF_NAMESIZE + 1];
+            zone[0] = '\0';
+            uint32_t scope = sv[i].sin6.sin6_scope_id;
+            if (scope != 0 && if_indextoname(scope, zone) == NULL) {
+                snprintf(zone, sizeof(zone), "%u", (unsigned)scope);
+            }
+            (void)dns_add_bytes(l, 6, (const uint8_t *)&sv[i].sin6.sin6_addr, zone);
+        }
+    }
+    res_ndestroy(&st);
+    return 0;
+}
+
+#elif defined(PION_NW_WINDOWS)
+
+// Win32's site-local placeholder resolvers, reported by adapters without a configured server.
+static int dns_win_placeholder(const uint8_t *b) {
+    static const uint8_t pfx[15] = {0xfe, 0xc0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0};
+    return memcmp(b, pfx, 15) == 0 && b[15] >= 1 && b[15] <= 3;
+}
+
+typedef struct {
+    ULONG metric;
+    uint32_t order;
+    int family;
+    uint32_t scope;
+    uint8_t ip[16];
+} dns_win_cand;
+
+// Servers of every adapter that is up (not loopback), ordered by the adapter's interface metric
+// for that address family (lower first), then by adapter and server order.
+static int32_t dns_platform(dns_list *l) {
+    int32_t status = 0;
+    ULONG flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    IP_ADAPTER_ADDRESSES *head = win_adapters_flags(flags, &status);
+    if (head == NULL) {
+        return status;
+    }
+    size_t total = 0;
+    for (IP_ADAPTER_ADDRESSES *a = head; a != NULL; a = a->Next) {
+        for (IP_ADAPTER_DNS_SERVER_ADDRESS *d = a->FirstDnsServerAddress; d != NULL; d = d->Next) {
+            total++;
+        }
+    }
+    dns_win_cand *c = total > 0 ? (dns_win_cand *)malloc(total * sizeof(dns_win_cand)) : NULL;
+    if (total > 0 && c == NULL) {
+        free(head);
+        return PION_NETWATCH_E_NOMEM;
+    }
+    size_t n = 0;
+    uint32_t order = 0;
+    for (IP_ADAPTER_ADDRESSES *a = head; a != NULL; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+            continue;
+        }
+        for (IP_ADAPTER_DNS_SERVER_ADDRESS *d = a->FirstDnsServerAddress; d != NULL; d = d->Next) {
+            const SOCKADDR *sa = d->Address.lpSockaddr;
+            if (sa == NULL || n >= total) {
+                continue;
+            }
+            dns_win_cand *e = &c[n];
+            if (sa->sa_family == AF_INET && d->Address.iSockaddrLength >= (INT)sizeof(SOCKADDR_IN)) {
+                memcpy(e->ip, &((const SOCKADDR_IN *)sa)->sin_addr, 4);
+                e->family = 4;
+                e->scope = 0;
+                e->metric = a->Ipv4Metric;
+            } else if (sa->sa_family == AF_INET6 && d->Address.iSockaddrLength >= (INT)sizeof(SOCKADDR_IN6)) {
+                const SOCKADDR_IN6 *s6 = (const SOCKADDR_IN6 *)sa;
+                memcpy(e->ip, &s6->sin6_addr, 16);
+                if (dns_win_placeholder(e->ip)) {
+                    continue;
+                }
+                e->family = 6;
+                // Only link-local servers need their zone.
+                e->scope = (e->ip[0] == 0xfe && (e->ip[1] & 0xc0) == 0x80) ? s6->sin6_scope_id : 0;
+                e->metric = a->Ipv6Metric;
+            } else {
+                continue;
+            }
+            e->order = order++;
+            n++;
+        }
+    }
+    free(head);
+    // Stable insertion sort by metric (lists are a handful of entries).
+    for (size_t i = 1; i < n; i++) {
+        dns_win_cand t = c[i];
+        size_t j = i;
+        while (j > 0 && c[j - 1].metric > t.metric) {
+            c[j] = c[j - 1];
+            j--;
+        }
+        c[j] = t;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char zone[12];
+        zone[0] = '\0';
+        if (c[i].scope != 0) {
+            snprintf(zone, sizeof(zone), "%lu", (unsigned long)c[i].scope);
+        }
+        (void)dns_add_bytes(l, c[i].family, c[i].ip, zone);
+    }
+    free(c);
+    return 0;
+}
+
+#else // Linux, BSD and other POSIX systems: the libc resolver's own configuration file
+
+static int32_t dns_platform(dns_list *l) { return dns_from_resolv_file(l, "/etc/resolv.conf"); }
+
+#endif
+#endif // __ANDROID__
+
+int64_t pion_netwatch_system_dns(uint8_t *out, int64_t cap) {
+    if (cap < 0 || (out == NULL && cap > 0)) {
+        return PION_NETWATCH_E_INVALID_INPUT;
+    }
+    dns_list l;
+    l.count = 0;
+    int32_t rc = dns_platform(&l);
+    if (rc != 0) {
+        return rc;
+    }
+    return dns_write(&l, out, cap);
+}

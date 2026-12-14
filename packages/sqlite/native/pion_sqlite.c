@@ -80,6 +80,15 @@ static void a_add64(volatile uint64_t *p, uint64_t v) {
 static int32_t a_load32(volatile int32_t *p) {
     return (int32_t)InterlockedCompareExchange((volatile LONG *)p, 0, 0);
 }
+static uint32_t a_load32u(volatile uint32_t *p) {
+    return (uint32_t)InterlockedCompareExchange((volatile LONG *)p, 0, 0);
+}
+static uint32_t a_add32u(volatile uint32_t *p, uint32_t v) {
+    return (uint32_t)InterlockedExchangeAdd((volatile LONG *)p, (LONG)v) + v;
+}
+static uint32_t a_sub32u(volatile uint32_t *p, uint32_t v) {
+    return (uint32_t)InterlockedExchangeAdd((volatile LONG *)p, -(LONG)v) - v;
+}
 static void a_store32(volatile int32_t *p, int32_t v) {
     InterlockedExchange((volatile LONG *)p, (LONG)v);
 }
@@ -90,8 +99,15 @@ static uint64_t a_xchg64(volatile uint64_t *p, uint64_t v) {
     return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);
 }
 static void a_add64(volatile uint64_t *p, uint64_t v) { __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
-static int32_t a_load32(volatile int32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static void a_store32(volatile int32_t *p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static int32_t a_load32(volatile int32_t *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static uint32_t a_load32u(volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static uint32_t a_add32u(volatile uint32_t *p, uint32_t v) {
+    return __atomic_add_fetch(p, v, __ATOMIC_SEQ_CST);
+}
+static uint32_t a_sub32u(volatile uint32_t *p, uint32_t v) {
+    return __atomic_sub_fetch(p, v, __ATOMIC_SEQ_CST);
+}
+static void a_store32(volatile int32_t *p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
 #endif
 
 #if !defined(SQLITE_VERSION_NUMBER) || SQLITE_VERSION_NUMBER < 3037000
@@ -127,8 +143,8 @@ typedef struct pion_sqlite_db_slot {
     sqlite3 *ptr;
     uint64_t gen;
     int32_t busy_timeout_ms;
-    uint32_t inflight;
-    uint8_t closing;
+    volatile uint32_t inflight; // atomic: decremented lock-free by release_stmt
+    volatile int32_t closing;   // atomic: read lock-free by release_stmt
     uint8_t retired;
     uint8_t lock_inited;
     uint32_t stmt_head; // 1-based stmt slot index (0 = empty)
@@ -142,10 +158,12 @@ typedef struct pion_sqlite_stmt_slot {
     uint64_t gen;
     uint32_t db_slot;
     uint64_t db_gen;
-    uint32_t inflight;
-    uint8_t closing;
+    volatile uint32_t inflight; // atomic: decremented lock-free by release_stmt
+    volatile int32_t closing;   // atomic: read lock-free by release_stmt
     uint8_t retired;
-    uint8_t stepped; // `step` ran since the last reset (read/written under conn_lock)
+    uint8_t stepped;  // `step` ran since the last reset (read/written under conn_lock)
+    uint8_t borrowed; // SQLITE_STATIC bindings into a caller buffer of a finished call remain
+                      // (cleared lazily before anything could read them; under conn_lock)
     uint32_t prev_in_db; // 1-based stmt slot index (0 = none)
     uint32_t next_in_db; // 1-based stmt slot index (0 = none)
 } pion_sqlite_stmt_slot_t;
@@ -201,6 +219,28 @@ static void stmt_list_remove_locked(uint32_t db_slot, uint32_t stmt_slot) {
     g_stmts[stmt_slot].next_in_db = 0;
 }
 
+// Wakes `close` / `finalize` waiters. Releases decrement `inflight` without `g_table_lock`
+// (sequentially consistent atomics); a waiter stores `closing` and then re-reads `inflight`
+// under the lock, so either the releaser sees `closing` and broadcasts (taking the lock, i.e.
+// after the waiter is parked in cond_wait) or the waiter sees the decrement and never parks.
+static void wake_waiters(void) {
+    pion_sqlite_lock(&g_table_lock);
+    pion_sqlite_cond_broadcast(&g_table_cond);
+    pion_sqlite_unlock(&g_table_lock);
+}
+
+// Caller holds g_table_lock. Whether any statement of the connection is still pinned.
+static int stmt_children_busy_locked(uint32_t db_slot) {
+    uint32_t cur = g_dbs[db_slot].stmt_head;
+    while (cur != 0) {
+        if (a_load32u(&g_stmts[cur - 1u].inflight) > 0) {
+            return 1;
+        }
+        cur = g_stmts[cur - 1u].next_in_db;
+    }
+    return 0;
+}
+
 // Strict lock order: g_table_lock (release) -> conn_lock.
 static sqlite3 *acquire_db(
     int64_t db_h,
@@ -216,9 +256,9 @@ static sqlite3 *acquire_db(
     pion_sqlite_lock(&g_table_lock);
     if (g_dbs[slot].ptr != NULL &&
         g_dbs[slot].gen == gen &&
-        !g_dbs[slot].closing) {
+        !a_load32(&g_dbs[slot].closing)) {
         db = g_dbs[slot].ptr;
-        g_dbs[slot].inflight += 1u;
+        a_add32u(&g_dbs[slot].inflight, 1u);
         if (out_busy_ms != NULL) {
             *out_busy_ms = g_dbs[slot].busy_timeout_ms;
         }
@@ -239,12 +279,9 @@ static sqlite3 *acquire_db(
 
 static void release_db(uint32_t slot) {
     pion_sqlite_unlock(&g_dbs[slot].conn_lock);
-    pion_sqlite_lock(&g_table_lock);
-    g_dbs[slot].inflight -= 1u;
-    if (g_dbs[slot].inflight == 0 && g_dbs[slot].closing) {
-        pion_sqlite_cond_broadcast(&g_table_cond);
+    if (a_sub32u(&g_dbs[slot].inflight, 1u) == 0 && a_load32(&g_dbs[slot].closing)) {
+        wake_waiters();
     }
-    pion_sqlite_unlock(&g_table_lock);
 }
 
 static sqlite3_stmt *acquire_stmt(
@@ -263,17 +300,18 @@ static sqlite3_stmt *acquire_stmt(
     pion_sqlite_lock(&g_table_lock);
     if (g_stmts[sslot].ptr != NULL &&
         g_stmts[sslot].gen == sgen &&
-        !g_stmts[sslot].closing) {
+        !a_load32(&g_stmts[sslot].closing)) {
         dslot = g_stmts[sslot].db_slot;
         uint64_t dgen = g_stmts[sslot].db_gen;
         if (dslot < PION_SQLITE_MAX_DBS &&
             g_dbs[dslot].ptr != NULL &&
             g_dbs[dslot].gen == dgen &&
-            !g_dbs[dslot].closing) {
+            !a_load32(&g_dbs[dslot].closing)) {
             stmt = g_stmts[sslot].ptr;
             db = g_dbs[dslot].ptr;
-            g_stmts[sslot].inflight += 1u;
-            g_dbs[dslot].inflight += 1u;
+            // Only the statement is pinned: `close` marks every child statement closing and
+            // waits for their pins too (see stmt_children_busy_locked).
+            a_add32u(&g_stmts[sslot].inflight, 1u);
         }
     }
     pion_sqlite_unlock(&g_table_lock);
@@ -291,14 +329,12 @@ static sqlite3_stmt *acquire_stmt(
 
 static void release_stmt(uint32_t sslot, uint32_t dslot) {
     pion_sqlite_unlock(&g_dbs[dslot].conn_lock);
-    pion_sqlite_lock(&g_table_lock);
-    g_stmts[sslot].inflight -= 1u;
-    g_dbs[dslot].inflight -= 1u;
-    if ((g_stmts[sslot].inflight == 0 && g_stmts[sslot].closing) ||
-        (g_dbs[dslot].inflight == 0 && g_dbs[dslot].closing)) {
-        pion_sqlite_cond_broadcast(&g_table_cond);
+    (void)dslot;
+    // After this decrement `close` / `finalize` may free the statement and connection: only
+    // static slot memory is touched from here on.
+    if (a_sub32u(&g_stmts[sslot].inflight, 1u) == 0 && a_load32(&g_stmts[sslot].closing)) {
+        wake_waiters();
     }
-    pion_sqlite_unlock(&g_table_lock);
 }
 
 static void *copy_bytes(const void *src, int n, int64_t *out_len, int32_t *out_oom) {
@@ -395,9 +431,9 @@ int64_t pion_sqlite_open(const char *path, int32_t flags, int32_t busy_timeout_m
     pion_sqlite_lock(&g_table_lock);
     for (uint32_t i = 0; i < PION_SQLITE_MAX_DBS; i++) {
         if (g_dbs[i].ptr == NULL &&
-            !g_dbs[i].closing &&
+            !a_load32(&g_dbs[i].closing) &&
             !g_dbs[i].retired &&
-            g_dbs[i].inflight == 0) {
+            a_load32u(&g_dbs[i].inflight) == 0) {
             if (!g_dbs[i].lock_inited) {
                 if (!pion_sqlite_lock_init(&g_dbs[i].conn_lock)) {
                     handle = -(int64_t)SQLITE_NOMEM;
@@ -443,26 +479,26 @@ int32_t pion_sqlite_close(int64_t db_h) {
     pion_sqlite_lock(&g_table_lock);
     if (g_dbs[slot].ptr == NULL ||
         g_dbs[slot].gen != gen ||
-        g_dbs[slot].closing) {
+        a_load32(&g_dbs[slot].closing)) {
         pion_sqlite_unlock(&g_table_lock);
         return SQLITE_MISUSE;
     }
-    g_dbs[slot].closing = PION_SQLITE_CLOSING_DRAIN;
+    a_store32(&g_dbs[slot].closing, (int32_t)(PION_SQLITE_CLOSING_DRAIN));
 
     // Mark all child statements closing so no new statement ops can enter.
     uint32_t cur = g_dbs[slot].stmt_head;
     while (cur != 0) {
         uint32_t idx = cur - 1u;
-        g_stmts[idx].closing = 1;
+        a_store32(&g_stmts[idx].closing, (int32_t)(1));
         cur = g_stmts[idx].next_in_db;
     }
 
     // Drain every in-flight DB op, statement op, and concurrent finalize().
-    while (g_dbs[slot].inflight > 0) {
+    while (a_load32u(&g_dbs[slot].inflight) > 0 || stmt_children_busy_locked(slot)) {
         pion_sqlite_cond_wait(&g_table_cond, &g_table_lock);
     }
     // From here on `interrupt` can no longer pin the connection (see pin_db).
-    g_dbs[slot].closing = PION_SQLITE_CLOSING_TEARDOWN;
+    a_store32(&g_dbs[slot].closing, (int32_t)(PION_SQLITE_CLOSING_TEARDOWN));
 
     // Exclusively finalize all remaining child statements with zero heap allocation.
     while (g_dbs[slot].stmt_head != 0) {
@@ -470,7 +506,7 @@ int32_t pion_sqlite_close(int64_t db_h) {
         stmt_list_remove_locked(slot, sidx);
         sqlite3_stmt *sptr = g_stmts[sidx].ptr;
         g_stmts[sidx].ptr = NULL;
-        g_stmts[sidx].closing = 0;
+        a_store32(&g_stmts[sidx].closing, (int32_t)(0));
         g_stmts[sidx].db_slot = 0;
         g_stmts[sidx].db_gen = 0;
         if (g_stmts[sidx].gen >= PION_SQLITE_MAX_GEN) {
@@ -490,7 +526,7 @@ int32_t pion_sqlite_close(int64_t db_h) {
 
     pion_sqlite_lock(&g_table_lock);
     g_dbs[slot].ptr = NULL;
-    g_dbs[slot].closing = 0;
+    a_store32(&g_dbs[slot].closing, (int32_t)(0));
     g_dbs[slot].busy_timeout_ms = 0;
     g_dbs[slot].stmt_head = 0;
     if (g_dbs[slot].gen >= PION_SQLITE_MAX_GEN) {
@@ -515,8 +551,8 @@ int32_t pion_sqlite_busy_timeout(int64_t db_h, int32_t ms) {
     if (rc == SQLITE_OK && g_dbs[slot].ptr == db && g_dbs[slot].gen == gen) {
         g_dbs[slot].busy_timeout_ms = clamped;
     }
-    g_dbs[slot].inflight -= 1u;
-    if (g_dbs[slot].inflight == 0 && g_dbs[slot].closing) {
+    a_sub32u(&g_dbs[slot].inflight, 1u);
+    if (a_load32u(&g_dbs[slot].inflight) == 0 && a_load32(&g_dbs[slot].closing)) {
         pion_sqlite_cond_broadcast(&g_table_cond);
     }
     pion_sqlite_unlock(&g_table_lock);
@@ -1017,19 +1053,20 @@ int64_t pion_sqlite_prepare(int64_t db_h, const char *sql, int32_t sql_len, int3
     pion_sqlite_lock(&g_table_lock);
     if (g_dbs[db_slot].ptr != db ||
         g_dbs[db_slot].gen != db_gen ||
-        g_dbs[db_slot].closing) {
+        a_load32(&g_dbs[db_slot].closing)) {
         db_closing = 1;
     } else {
         for (uint32_t i = 0; i < PION_SQLITE_MAX_STMTS; i++) {
             if (g_stmts[i].ptr == NULL &&
-                !g_stmts[i].closing &&
+                !a_load32(&g_stmts[i].closing) &&
                 !g_stmts[i].retired &&
-                g_stmts[i].inflight == 0) {
+                a_load32u(&g_stmts[i].inflight) == 0) {
                 g_stmts[i].gen += 1u;
                 g_stmts[i].ptr = stmt;
                 g_stmts[i].db_slot = db_slot;
                 g_stmts[i].db_gen = db_gen;
                 g_stmts[i].stepped = 0;
+                g_stmts[i].borrowed = 0;
                 stmt_list_insert_locked(db_slot, i);
                 handle = encode_handle(i, g_stmts[i].gen);
                 break;
@@ -1037,8 +1074,8 @@ int64_t pion_sqlite_prepare(int64_t db_h, const char *sql, int32_t sql_len, int3
         }
     }
     if (handle > 0) {
-        g_dbs[db_slot].inflight -= 1u;
-        if (g_dbs[db_slot].inflight == 0 && g_dbs[db_slot].closing) {
+        a_sub32u(&g_dbs[db_slot].inflight, 1u);
+        if (a_load32u(&g_dbs[db_slot].inflight) == 0 && a_load32(&g_dbs[db_slot].closing)) {
             pion_sqlite_cond_broadcast(&g_table_cond);
         }
         pion_sqlite_unlock(&g_table_lock);
@@ -1059,6 +1096,15 @@ int64_t pion_sqlite_prepare(int64_t db_h, const char *sql, int32_t sql_len, int3
     return 0;
 }
 
+// Caller holds conn_lock. Drops bindings that point into a buffer of an earlier
+// query_all_binary / execute call before the statement could read or keep them.
+static void drop_borrowed_locked(uint32_t sslot, sqlite3_stmt *stmt) {
+    if (g_stmts[sslot].borrowed) {
+        sqlite3_clear_bindings(stmt);
+        g_stmts[sslot].borrowed = 0;
+    }
+}
+
 int32_t pion_sqlite_finalize(int64_t stmt_h) {
     uint32_t sslot = 0;
     uint64_t sgen = 0;
@@ -1069,7 +1115,7 @@ int32_t pion_sqlite_finalize(int64_t stmt_h) {
     pion_sqlite_lock(&g_table_lock);
     if (g_stmts[sslot].ptr == NULL ||
         g_stmts[sslot].gen != sgen ||
-        g_stmts[sslot].closing) {
+        a_load32(&g_stmts[sslot].closing)) {
         pion_sqlite_unlock(&g_table_lock);
         return SQLITE_MISUSE;
     }
@@ -1078,14 +1124,14 @@ int32_t pion_sqlite_finalize(int64_t stmt_h) {
     if (dslot >= PION_SQLITE_MAX_DBS ||
         g_dbs[dslot].ptr == NULL ||
         g_dbs[dslot].gen != dgen ||
-        g_dbs[dslot].closing) {
+        a_load32(&g_dbs[dslot].closing)) {
         pion_sqlite_unlock(&g_table_lock);
         return SQLITE_MISUSE;
     }
 
-    g_stmts[sslot].closing = 1;
-    g_dbs[dslot].inflight += 1u;
-    while (g_stmts[sslot].inflight > 0) {
+    a_store32(&g_stmts[sslot].closing, (int32_t)(1));
+    a_add32u(&g_dbs[dslot].inflight, 1u);
+    while (a_load32u(&g_stmts[sslot].inflight) > 0) {
         pion_sqlite_cond_wait(&g_table_cond, &g_table_lock);
     }
     sqlite3_stmt *stmt_ptr = g_stmts[sslot].ptr;
@@ -1098,14 +1144,14 @@ int32_t pion_sqlite_finalize(int64_t stmt_h) {
     pion_sqlite_lock(&g_table_lock);
     stmt_list_remove_locked(dslot, sslot);
     g_stmts[sslot].ptr = NULL;
-    g_stmts[sslot].closing = 0;
+    a_store32(&g_stmts[sslot].closing, (int32_t)(0));
     g_stmts[sslot].db_slot = 0;
     g_stmts[sslot].db_gen = 0;
     if (g_stmts[sslot].gen >= PION_SQLITE_MAX_GEN) {
         g_stmts[sslot].retired = 1;
     }
-    g_dbs[dslot].inflight -= 1u;
-    if (g_dbs[dslot].inflight == 0 && g_dbs[dslot].closing) {
+    a_sub32u(&g_dbs[dslot].inflight, 1u);
+    if (a_load32u(&g_dbs[dslot].inflight) == 0 && a_load32(&g_dbs[dslot].closing)) {
         pion_sqlite_cond_broadcast(&g_table_cond);
     }
     pion_sqlite_unlock(&g_table_lock);
@@ -1142,6 +1188,7 @@ int32_t pion_sqlite_step(int64_t stmt_h) {
     if (stmt == NULL) {
         return SQLITE_MISUSE;
     }
+    drop_borrowed_locked(sslot, stmt);
     int rc = sqlite3_step(stmt);
     g_stmts[sslot].stepped = 1;
     release_stmt(sslot, dslot);
@@ -1188,6 +1235,7 @@ int32_t pion_sqlite_bind_null(int64_t stmt_h, int32_t index) {
     if (stmt == NULL) {
         return SQLITE_MISUSE;
     }
+    drop_borrowed_locked(sslot, stmt);
     int rc = sqlite3_bind_null(stmt, (int)index);
     release_stmt(sslot, dslot);
     return (int32_t)rc;
@@ -1199,6 +1247,7 @@ int32_t pion_sqlite_bind_int64(int64_t stmt_h, int32_t index, int64_t value) {
     if (stmt == NULL) {
         return SQLITE_MISUSE;
     }
+    drop_borrowed_locked(sslot, stmt);
     int rc = sqlite3_bind_int64(stmt, (int)index, (sqlite3_int64)value);
     release_stmt(sslot, dslot);
     return (int32_t)rc;
@@ -1210,6 +1259,7 @@ int32_t pion_sqlite_bind_double(int64_t stmt_h, int32_t index, double value) {
     if (stmt == NULL) {
         return SQLITE_MISUSE;
     }
+    drop_borrowed_locked(sslot, stmt);
     int rc = sqlite3_bind_double(stmt, (int)index, value);
     release_stmt(sslot, dslot);
     return (int32_t)rc;
@@ -1224,6 +1274,7 @@ int32_t pion_sqlite_bind_text(int64_t stmt_h, int32_t index, const uint8_t *data
     if (stmt == NULL) {
         return SQLITE_MISUSE;
     }
+    drop_borrowed_locked(sslot, stmt);
     const char *p = (data != NULL) ? (const char *)data : "";
     int rc = sqlite3_bind_text(stmt, (int)index, p, (int)len, SQLITE_TRANSIENT);
     release_stmt(sslot, dslot);
@@ -1239,6 +1290,7 @@ int32_t pion_sqlite_bind_blob(int64_t stmt_h, int32_t index, const uint8_t *data
     if (stmt == NULL) {
         return SQLITE_MISUSE;
     }
+    drop_borrowed_locked(sslot, stmt);
     const void *p = (data != NULL) ? (const void *)data : (const void *)"";
     int rc = sqlite3_bind_blob(stmt, (int)index, p, (int)len, SQLITE_TRANSIENT);
     release_stmt(sslot, dslot);
@@ -1521,9 +1573,9 @@ static sqlite3 *pin_db(int64_t db_h, uint32_t *out_slot) {
     pion_sqlite_lock(&g_table_lock);
     if (g_dbs[slot].ptr != NULL &&
         g_dbs[slot].gen == gen &&
-        g_dbs[slot].closing != PION_SQLITE_CLOSING_TEARDOWN) {
+        a_load32(&g_dbs[slot].closing) != PION_SQLITE_CLOSING_TEARDOWN) {
         db = g_dbs[slot].ptr;
-        g_dbs[slot].inflight += 1u;
+        a_add32u(&g_dbs[slot].inflight, 1u);
     }
     pion_sqlite_unlock(&g_table_lock);
     *out_slot = slot;
@@ -1531,12 +1583,9 @@ static sqlite3 *pin_db(int64_t db_h, uint32_t *out_slot) {
 }
 
 static void unpin_db(uint32_t slot) {
-    pion_sqlite_lock(&g_table_lock);
-    g_dbs[slot].inflight -= 1u;
-    if (g_dbs[slot].inflight == 0 && g_dbs[slot].closing) {
-        pion_sqlite_cond_broadcast(&g_table_cond);
+    if (a_sub32u(&g_dbs[slot].inflight, 1u) == 0 && a_load32(&g_dbs[slot].closing)) {
+        wake_waiters();
     }
-    pion_sqlite_unlock(&g_table_lock);
 }
 
 int32_t pion_sqlite_interrupt(int64_t db_h) {
@@ -1888,30 +1937,57 @@ static inline int frame_reserve(pion_sqlite_frame_t *f, int64_t n) {
     return frame_grow(f, n);
 }
 
-static void put_u32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
-    p[2] = (uint8_t)(v >> 16);
-    p[3] = (uint8_t)(v >> 24);
+// Little-endian field access: a plain (unaligned-safe) memcpy on little-endian hosts, which
+// compilers lower to one load or store; byte-wise elsewhere.
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define PION_SQLITE_LE 0
+#else
+#define PION_SQLITE_LE 1
+#endif
+
+static inline void put_u32(uint8_t *p, uint32_t v) {
+#if PION_SQLITE_LE
+    memcpy(p, &v, 4);
+#else
+    for (int i = 0; i < 4; i++) {
+        p[i] = (uint8_t)(v >> (8 * i));
+    }
+#endif
 }
 
-static void put_u64(uint8_t *p, uint64_t v) {
+static inline void put_u64(uint8_t *p, uint64_t v) {
+#if PION_SQLITE_LE
+    memcpy(p, &v, 8);
+#else
     for (int i = 0; i < 8; i++) {
         p[i] = (uint8_t)(v >> (8 * i));
     }
+#endif
 }
 
-static uint32_t get_u32(const uint8_t *p) {
+static inline uint32_t get_u32(const uint8_t *p) {
+#if PION_SQLITE_LE
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+#else
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
            ((uint32_t)p[3] << 24);
+#endif
 }
 
-static uint64_t get_u64(const uint8_t *p) {
+static inline uint64_t get_u64(const uint8_t *p) {
+#if PION_SQLITE_LE
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+#else
     uint64_t v = 0;
     for (int i = 7; i >= 0; i--) {
         v = (v << 8) | p[i];
     }
     return v;
+#endif
 }
 
 static int is_cont(uint8_t b) { return (b & 0xC0u) == 0x80u; }
@@ -2090,7 +2166,7 @@ static int frame_cell(pion_sqlite_frame_t *f, sqlite3_stmt *stmt, int col) {
 }
 
 // Caller holds conn_lock. Binds a parameter frame (u32 count, then cells) to ?1..?count with
-// SQLITE_STATIC (the caller clears the bindings before releasing the borrowed buffer).
+// SQLITE_STATIC (`borrowed` makes the caller drop them before anything could read them later).
 static int bind_params_locked(sqlite3_stmt *stmt, const uint8_t *p, int64_t n, int *borrowed) {
     if (p == NULL || n < 4) {
         return SQLITE_MISUSE;
@@ -2103,6 +2179,7 @@ static int bind_params_locked(sqlite3_stmt *stmt, const uint8_t *p, int64_t n, i
     if ((int)count < nvars) {
         sqlite3_clear_bindings(stmt); // parameters past `count` are NULL, not stale
     }
+    *borrowed = 0;
     int64_t off = 4;
     for (uint32_t i = 0; i < count; i++) {
         if (off >= n) {
@@ -2191,6 +2268,8 @@ static int32_t run_stmt(int64_t stmt_h, const uint8_t *params, int32_t params_le
     int rc = SQLITE_OK;
     if (params_len >= 0) {
         rc = bind_params_locked(stmt, params, (int64_t)params_len, &bound);
+    } else {
+        drop_borrowed_locked(sslot, stmt);
     }
     int armed_here = 0;
     if (rc == SQLITE_OK && use_budget) {
@@ -2263,10 +2342,14 @@ static int32_t run_stmt(int64_t stmt_h, const uint8_t *params, int32_t params_le
         info[PION_SQLITE_INFO_OWN_ERROR] = stepped_err ? 0 : 1;
     }
     sqlite3_reset(stmt); // release locks; ready for the next run
-    if (bound || (params_len >= 0 && rc != SQLITE_OK)) {
-        // SQLITE_STATIC text/blob bindings must not outlive the borrowed buffer (and a failed
-        // call with a parameter frame leaves no partial bindings behind).
-        sqlite3_clear_bindings(stmt);
+    if (params_len >= 0 && rc != SQLITE_OK) {
+        sqlite3_clear_bindings(stmt); // a failed call leaves no partial bindings behind
+        g_stmts[sslot].borrowed = 0;
+    } else if (params_len >= 0) {
+        // SQLITE_STATIC text/blob bindings point into the caller's buffer: they are cleared
+        // before the next step / bind_* / parameterless run could read them (the next call with
+        // a parameter frame overwrites or clears every parameter anyway).
+        g_stmts[sslot].borrowed = (uint8_t)bound;
     }
     release_stmt(sslot, dslot);
     if (frame != NULL) {

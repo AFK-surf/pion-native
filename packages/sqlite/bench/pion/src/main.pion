@@ -136,20 +136,20 @@ fn point(world : World, path : String, count : Int, mode : Int) -> Int {
         Err(e) => return die(world, e.message)
       }
     } else {
-      let r = if mode == 2 {
-        st.query_all_binary_into(qb, params=p.clear().push_int(id), budget=budget)
+      let _ = p.clear().push_int(id)
+      let rc = if mode == 2 {
+        st.query_all_binary_status(qb, p, budget=budget)
       } else {
-        st.query_all_binary_into(qb, params=p.clear().push_int(id))
+        st.query_all_binary_status(qb, p)
       }
-      match r {
-        Ok(rows) => {
-          let n = rows.byte_len()
-          out.reserve(n)
-          rows.copy_to(out.buf, out.len)
-          out.len = out.len + n
-        }
-        Err(e) => return die(world, e.message)
+      if rc != sqlite::SQLITE_OK {
+        return die(world, qb.error(st, rc).message)
       }
+      let rows = qb.rows()
+      let n = rows.byte_len()
+      out.reserve(n)
+      rows.copy_to(out.buf, out.len)
+      out.len = out.len + n
     }
   }
   let total = sqlite::monotonic_ns() - t0
@@ -282,9 +282,9 @@ fn write(world : World, path : String, rows : Int, txns : Int) -> Int {
       .push_double(i.to_double() * 0.25)
       .push_blob(blob.view(0, bl))
       .push_int64(i.to_int64() * i.to_int64())
-      match ins.execute(params=p) {
-        Ok(_) => ()
-        Err(e) => return die(world, e.message)
+      let changes = ins.execute_status(p)
+      if changes < 0L {
+        return die(world, "insert failed with code " + (0L - changes).to_string())
       }
     }
     match db.exec("COMMIT") {

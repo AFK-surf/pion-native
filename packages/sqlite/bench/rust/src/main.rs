@@ -71,8 +71,18 @@ fn frame<P: rusqlite::Params>(stmt: &mut Statement<'_>, p: P, out: &mut Vec<u8>)
     Ok(())
 }
 
+/// `FULL_MUTEX`: the serialized threading mode the Pion bridge always opens with (rusqlite's
+/// default is `NO_MUTEX`); selected by the `-fm` mode suffix.
+static FULL_MUTEX: AtomicBool = AtomicBool::new(false);
+
 fn open(path: &str, fill: bool) -> Connection {
-    let c = Connection::open(path).unwrap_or_else(|e| die(e));
+    let c = if FULL_MUTEX.load(Ordering::Relaxed) {
+        use rusqlite::OpenFlags as F;
+        Connection::open_with_flags(path, F::SQLITE_OPEN_READ_WRITE | F::SQLITE_OPEN_CREATE | F::SQLITE_OPEN_URI | F::SQLITE_OPEN_FULL_MUTEX)
+    } else {
+        Connection::open(path)
+    }
+    .unwrap_or_else(|e| die(e));
     c.execute_batch(PRAGMAS).unwrap_or_else(|e| die(e));
     c.execute_batch(SCHEMA).unwrap_or_else(|e| die(e));
     if fill {
@@ -222,10 +232,17 @@ fn arg(args: &[String], i: usize, d: usize) -> usize {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        die("usage: sqlite_bench_rust point|budget|write|bulk <db> ...");
+        die("usage: sqlite_bench_rust point|budget|write|bulk[-fm] <db> ...");
     }
     let path = &args[2];
-    match args[1].as_str() {
+    let mode = match args[1].strip_suffix("-fm") {
+        Some(m) => {
+            FULL_MUTEX.store(true, Ordering::Relaxed);
+            m
+        }
+        None => args[1].as_str(),
+    };
+    match mode {
         "point" => point(path, arg(&args, 3, 50000), false),
         "budget" => point(path, arg(&args, 3, 50000), true),
         "write" => write(path, arg(&args, 3, 10000), arg(&args, 4, 100)),

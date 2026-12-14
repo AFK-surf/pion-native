@@ -649,6 +649,25 @@ static void test_query_all_binary(void) {
     // Parameters were bound for that call alone (SQLITE_STATIC, cleared afterwards).
     REQUIRE(pion_sqlite_query_all_binary(st, NULL, -1, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 0);
     REQUIRE(buf[9 + 1 + 5 * 9 + 2 * 9] == 0);
+    // Borrowed (SQLITE_STATIC) text never outlives its buffer: free it, then use step() and
+    // bind_*() — ASan would flag any read of the freed parameter.
+    {
+        int64_t two = prep(db, "SELECT ?, ?");
+        uint8_t *heapp = (uint8_t *)malloc(32);
+        REQUIRE(heapp != NULL);
+        const uint8_t fr[] = {2, 0, 0, 0, 3, 3, 0, 0, 0, 'a', 'b', 'c', 1, 7, 0, 0, 0, 0, 0, 0, 0};
+        memcpy(heapp, fr, sizeof fr);
+        REQUIRE(pion_sqlite_query_all_binary(two, heapp, (int32_t)sizeof fr, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 0);
+        REQUIRE(buf[9] == 3 && memcmp(buf + 14, "abc", 3) == 0);
+        memset(heapp, 0xEE, 32);
+        free(heapp);
+        REQUIRE(pion_sqlite_bind_int64(two, 2, 9) == 0);
+        REQUIRE(pion_sqlite_step(two) == 100);
+        int32_t crc = 0;
+        REQUIRE(pion_sqlite_column_type(two, 0, &crc) == 5 && crc == 0); // dropped, not dangling
+        REQUIRE(pion_sqlite_column_int64(two, 1, &crc) == 9 && crc == 0);
+        REQUIRE(pion_sqlite_finalize(two) == 0);
+    }
     // A buffer too small for the frame: a malloc'd frame with identical bytes.
     REQUIRE(pion_sqlite_query_all_binary(st, params, plen, buf, 16, 0, 0, -1, -1, info, &heap) == 0);
     REQUIRE(heap != NULL && info[PION_SQLITE_INFO_LEN_BYTES] == w && memcmp(heap, want, (size_t)w) == 0);

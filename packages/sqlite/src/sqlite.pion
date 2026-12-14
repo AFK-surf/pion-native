@@ -1652,21 +1652,75 @@ pub fn Stmt::query_all_binary_into(
   if rc != SQLITE_OK {
     return Err(run_error(self.handle, rc, out.info))
   }
-  let n = out.info.read_i64_le(INFO_LEN_BYTES * 8).to_int()
-  let heap = ptr_read_ptr(bytes_data_ptr(out.heap), 0L)
+  // The buffer's one view, updated in place: no allocation for the rows.
+  out.refresh()
+  Ok(out.view)
+}
+
+/// Allocation-free `query_all_binary_into` for hot loops: the raw SQLite code (`SQLITE_OK` on
+/// success). The rows are `out.rows()`, counters / budget outcome `out.info()`, and an error's
+/// message `out.error(self, rc)`.
+pub fn Stmt::query_all_binary_status(
+  self : Stmt,
+  out : QueryBuffer,
+  params : Params,
+  max_bytes : Int = 0,
+  budget? : Budget,
+) -> Int {
+  params.seal()
+  let rc = pion_sqlite_query_all_binary(
+    self.handle,
+    bytes_data_ptr(params.buf),
+    params.len,
+    bytes_data_ptr(out.data),
+    out.data.length().to_int64(),
+    max_bytes.to_int64(),
+    run_flags(false, false, budget),
+    budget_steps_arg(budget),
+    budget_deadline_arg(budget),
+    bytes_data_ptr(out.info),
+    bytes_data_ptr(out.heap),
+  )
+  let _ = params.buf.length()
+  if rc == SQLITE_OK {
+    out.refresh()
+  }
+  rc
+}
+
+fn QueryBuffer::refresh(self : QueryBuffer) -> Unit {
+  let n = self.info.read_i64_le(INFO_LEN_BYTES * 8).to_int()
+  let heap = ptr_read_ptr(bytes_data_ptr(self.heap), 0L)
   if !ptr_is_null(heap) {
-    out.data = bytes_from_ptr(heap, n)
+    self.data = bytes_from_ptr(heap, n)
     pion_sqlite_free(heap)
   }
-  // The buffer's one view, updated in place: no allocation per call.
-  let d = out.data
-  let v = out.view
+  let d = self.data
+  let v = self.view
   v.data = d
   v.len = n
   v.rows = d.read_i32_le(1)
   v.cols = d.read_i32_le(5)
   v.row_index = None
-  Ok(v)
+}
+
+/// The frame of the last successful call through this buffer.
+pub fn QueryBuffer::rows(self : QueryBuffer) -> BinaryRows {
+  self.view
+}
+
+/// The error of a failed `*_status` call through this buffer (`rc` is what it returned).
+pub fn QueryBuffer::error(self : QueryBuffer, stmt : Stmt, rc : Int) -> SqliteError {
+  run_error(stmt.handle, rc, self.info)
+}
+
+/// Allocation-free `execute` for hot loops: `sqlite3_changes64` (>= 0) or the negated extended
+/// error code (call `execute` instead when the error's message matters).
+pub fn Stmt::execute_status(self : Stmt, params : Params) -> Int64 {
+  params.seal()
+  let r = pion_sqlite_execute_changes(self.handle, bytes_data_ptr(params.buf), params.len)
+  let _ = params.buf.length()
+  r
 }
 
 /// `query_all_binary_into` with a fresh buffer of its own (the frame is exactly sized).

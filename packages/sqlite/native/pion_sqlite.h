@@ -140,8 +140,8 @@ int32_t pion_sqlite_exec_all(
     int64_t *out_msg_len);
 
 // One call: reset, bind `params` (params_len < 0 keeps the current bindings; text and blob
-// parameters are bound without a copy and cleared before returning, other values stay bound
-// like bind_*), run every row
+// parameters are bound without a copy and dropped before any later step / bind_* /
+// parameterless run could read them; other values stay bound like bind_*), run every row
 // into a row frame (into `buf` while it fits, then into a malloc'd buffer returned in *out_heap
 // to free with pion_sqlite_free), reset. Errors: SQLITE_TOOBIG past `max_bytes` (<= 0: the
 // INT32_MAX - 16 cap), SQLITE_MISUSE for a malformed parameter frame.

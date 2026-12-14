@@ -29,15 +29,18 @@ WORKLOADS = [
         ("pion query_all_binary", "pion", "point", [LOOKUPS]),
         ("pion step+column_*", "pion", "point-step", [LOOKUPS]),
         ("rust rusqlite", "rust", "point", [LOOKUPS]),
+        ("rust rusqlite FULLMUTEX", "rust", "point-fm", [LOOKUPS]),
     ], "total_ns"),
     ("Batch write 10,000 rows in 100 txns (commit hook on)", [
         ("pion execute(Params)", "pion", "write", WRITE),
         ("rust rusqlite", "rust", "write", WRITE),
+        ("rust rusqlite FULLMUTEX", "rust", "write-fm", WRITE),
     ], "total_ns"),
     ("Bulk read 10,000 rows x 5 cols into a binary frame (median of 30)", [
         ("pion query_all_binary", "pion", "bulk", [BULK_ITERS]),
         ("pion step+column_*", "pion", "bulk-step", [BULK_ITERS]),
         ("rust rusqlite", "rust", "bulk", [BULK_ITERS]),
+        ("rust rusqlite FULLMUTEX", "rust", "bulk-fm", [BULK_ITERS]),
     ], "median_iter_ns"),
     ("Point lookup x50,000 under a budget (progress handler every 1000)", [
         ("pion query_all_binary+budget", "pion", "budget", [LOOKUPS]),
@@ -103,15 +106,19 @@ def main():
     lines = [f"Host: {platform.system()} {platform.machine()} ({platform.platform()}), "
              f"{a.rounds} alternating rounds, fresh database file per run, "
              "WAL + synchronous=NORMAL + secure_delete=OFF, same system libsqlite3.", "",
-             "| Workload | Implementation | Median | Min | vs rusqlite (>1 = faster) |",
-             "|---|---|---:|---:|---:|"]
+             "| Workload | Implementation | Median | Min | vs rusqlite default (NO_MUTEX) | vs rusqlite FULLMUTEX |",
+             "|---|---|---:|---:|---:|---:|"]
     for row in results:
-        rust = [v for k, v in row["impls"].items() if k.startswith("rust")][0]["median_ns"]
-        for k, v in row["impls"].items():
-            ratio = rust / v["median_ns"]
-            lines.append(f"| {row['workload']} | {k} | {fmt_ns(v['median_ns'])} | {fmt_ns(v['min_ns'])} | "
-                         f"{'—' if k.startswith('rust') else f'{ratio:.2f}x'} |")
-    point = {k.split()[0]: v["median_ns"] for k, v in results[0]["impls"].items() if "step" not in k}
+        imp = row["impls"]
+        rust = [v for k, v in imp.items() if k.startswith("rust") and "FULLMUTEX" not in k][0]["median_ns"]
+        fm = [v for k, v in imp.items() if k.endswith("FULLMUTEX")]
+        fm = fm[0]["median_ns"] if fm else None
+        for k, v in imp.items():
+            r1 = "—" if k.startswith("rust") else f"{rust / v['median_ns']:.2f}x"
+            r2 = "—" if (k.startswith("rust") or fm is None) else f"{fm / v['median_ns']:.2f}x"
+            lines.append(f"| {row['workload']} | {k} | {fmt_ns(v['median_ns'])} | {fmt_ns(v['min_ns'])} | {r1} | {r2} |")
+    point = {k.split()[0]: v["median_ns"] for k, v in results[0]["impls"].items()
+             if "step" not in k and "FULLMUTEX" not in k}
     budget = {k.split()[0]: v["median_ns"] for k, v in results[3]["impls"].items()}
     lines += ["", "Budget overhead on 50,000 point lookups (budget median / plain median - 1): " +
               ", ".join(f"{k} {100 * (budget[k] / point[k] - 1):+.1f}%" for k in ("pion", "rust")), "",

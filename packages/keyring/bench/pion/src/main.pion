@@ -1,0 +1,195 @@
+///| Head-to-head benchmark for `packages/keyring` (the Rust twin lives in `../rust`: the same
+///| file-backend algorithm and system calls with `libc` + `sha2`, and the macOS Keychain through
+///| the `security-framework` crate).
+///|
+///| usage: keyring_bench set <dir> <n>       overwrite one 64-byte secret (flock, O_EXCL temp,
+///|                                          fsync, renameat, fsync(root), zero the old record)
+///|        keyring_bench get <dir> <n>       read one 64-byte secret
+///|        keyring_bench exists <dir> <n>    fstatat probe of one entry
+///|        keyring_bench cycle <dir> <n>     set a fresh entry, read it, delete it
+///|        keyring_bench keychain <dir> <n>  macOS login keychain: set + get + delete one item
+///|
+///| stdout carries only work-derived lines (counts and SHA-256 digests of everything read), so
+///| both implementations must print identical bytes; timings go to stderr as one JSON object.
+
+import "fs_ops"
+import "keyring"
+
+fn die(world : World, msg : String) -> Int {
+  io_eprintln(world, "keyring_bench: " + msg)
+  2
+}
+
+fn timing(world : World, total_ns : Int64, ops : Int) -> Unit {
+  io_eprintln(
+    world,
+    "{\"total_ns\":" +
+    total_ns.to_string() +
+    ",\"ops\":" +
+    ops.to_string() +
+    ",\"ns_per_op\":" +
+    (total_ns / ops.to_int64()).to_string() +
+    "}",
+  )
+}
+
+fn arg_int(args : Array[String], i : Int, default : Int) -> Int {
+  if args.length() > i {
+    args[i].to_int().unwrap_or(default)
+  } else {
+    default
+  }
+}
+
+fn pattern(n : Int, seed : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = ((i * 31 + seed * 7 + (i >> 8)) & 255).to_byte()
+  }
+  b
+}
+
+// Running digest input: everything read, appended.
+fn digest(sb : StringBuilder) -> String {
+  sha256_hex(sb.to_string())
+}
+
+fn bench_set(world : World, k : keyring::Keyring, n : Int) -> Int {
+  let secrets = [pattern(64, 1), pattern(64, 2)]
+  let t0 = fs_ops::monotonic_ns()
+  for i in 0..<n {
+    match k.set("bench", "acct", secrets[i & 1]) {
+      Ok(_) => ()
+      Err(e) => return die(world, "set: " + e.message())
+    }
+  }
+  let t1 = fs_ops::monotonic_ns()
+  let back = match k.get("bench", "acct") {
+    Ok(Some(b)) => b
+    _ => return die(world, "get after set")
+  }
+  let sb = StringBuilder()
+  sb.write_bytes(back)
+  io_println(world, "set n=" + n.to_string() + " last_len=" + back.length().to_string() + " sha256=" + digest(sb))
+  timing(world, t1 - t0, n)
+  0
+}
+
+fn bench_get(world : World, k : keyring::Keyring, n : Int) -> Int {
+  match k.set("bench", "acct", pattern(64, 3)) {
+    Ok(_) => ()
+    Err(e) => return die(world, "set: " + e.message())
+  }
+  let sb = StringBuilder::with_capacity(64 * n)
+  let t0 = fs_ops::monotonic_ns()
+  for _ in 0..<n {
+    match k.get("bench", "acct") {
+      Ok(Some(b)) => sb.write_bytes(b)
+      _ => return die(world, "get")
+    }
+  }
+  let t1 = fs_ops::monotonic_ns()
+  io_println(world, "get n=" + n.to_string() + " bytes=" + sb.length().to_string() + " sha256=" + digest(sb))
+  timing(world, t1 - t0, n)
+  0
+}
+
+fn bench_exists(world : World, k : keyring::Keyring, n : Int) -> Int {
+  match k.set("bench", "acct", pattern(64, 4)) {
+    Ok(_) => ()
+    Err(e) => return die(world, "set: " + e.message())
+  }
+  let mut hits = 0
+  let t0 = fs_ops::monotonic_ns()
+  for i in 0..<n {
+    let acct = if (i & 1) == 0 { "acct" } else { "none" }
+    match k.exists("bench", acct) {
+      Ok(true) => hits = hits + 1
+      Ok(false) => ()
+      Err(e) => return die(world, "exists: " + e.message())
+    }
+  }
+  let t1 = fs_ops::monotonic_ns()
+  io_println(world, "exists n=" + n.to_string() + " hits=" + hits.to_string())
+  timing(world, t1 - t0, n)
+  0
+}
+
+fn bench_cycle(world : World, k : keyring::Keyring, n : Int) -> Int {
+  let sb = StringBuilder::with_capacity(64 * n)
+  let mut deleted = 0
+  let t0 = fs_ops::monotonic_ns()
+  for i in 0..<n {
+    let acct = "a" + (i % 16).to_string()
+    match k.set("bench", acct, pattern(64, i)) {
+      Ok(_) => ()
+      Err(e) => return die(world, "set: " + e.message())
+    }
+    match k.get("bench", acct) {
+      Ok(Some(b)) => sb.write_bytes(b)
+      _ => return die(world, "get")
+    }
+    match k.delete("bench", acct) {
+      Ok(true) => deleted = deleted + 1
+      _ => return die(world, "delete")
+    }
+  }
+  let t1 = fs_ops::monotonic_ns()
+  io_println(
+    world,
+    "cycle n=" + n.to_string() + " deleted=" + deleted.to_string() + " bytes=" + sb.length().to_string() +
+    " sha256=" +
+    digest(sb),
+  )
+  timing(world, t1 - t0, n)
+  0
+}
+
+fn bench_keychain(world : World, n : Int, tag : String) -> Int {
+  let k = keyring::Keyring::system()
+  let service = "pion-keyring-bench." + tag
+  let sb = StringBuilder::with_capacity(64 * n)
+  let t0 = fs_ops::monotonic_ns()
+  for i in 0..<n {
+    match k.set(service, "acct", pattern(64, i)) {
+      Ok(_) => ()
+      Err(e) => return die(world, "keychain set: " + e.message())
+    }
+    match k.get(service, "acct") {
+      Ok(Some(b)) => sb.write_bytes(b)
+      _ => return die(world, "keychain get")
+    }
+    match k.delete(service, "acct") {
+      Ok(true) => ()
+      _ => return die(world, "keychain delete")
+    }
+  }
+  let t1 = fs_ops::monotonic_ns()
+  io_println(world, "keychain n=" + n.to_string() + " bytes=" + sb.length().to_string() + " sha256=" + digest(sb))
+  timing(world, t1 - t0, n)
+  0
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() < 3 {
+    return die(world, "usage: keyring_bench set|get|exists|cycle|keychain <dir> <n>")
+  }
+  let mode = args[1]
+  let dir = args[2]
+  let k = keyring::Keyring::file(dir + "/root")
+  if mode == "set" {
+    bench_set(world, k, arg_int(args, 3, 2000))
+  } else if mode == "get" {
+    bench_get(world, k, arg_int(args, 3, 20000))
+  } else if mode == "exists" {
+    bench_exists(world, k, arg_int(args, 3, 50000))
+  } else if mode == "cycle" {
+    bench_cycle(world, k, arg_int(args, 3, 1000))
+  } else if mode == "keychain" {
+    let tag = if args.length() > 4 { args[4] } else { "x" }
+    bench_keychain(world, arg_int(args, 3, 200), tag)
+  } else {
+    die(world, "unknown mode " + mode)
+  }
+}

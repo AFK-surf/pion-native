@@ -14,7 +14,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-PKGS=${*:-"sqlite udp netwatch fs_ops opus"}
+PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring"}
 
 OS=$(uname -s)
 if [ "$OS" = Darwin ]; then
@@ -22,6 +22,10 @@ if [ "$OS" = Darwin ]; then
   OPUS_FLAGS="-I$BREW/include -L$BREW/lib -lopus"
 else
   OPUS_FLAGS=$(pkg-config --cflags --libs opus 2>/dev/null || echo "-lopus")
+fi
+KEYRING_FLAGS=""
+if [ "$OS" = Darwin ]; then
+  KEYRING_FLAGS="-framework Security -framework CoreFoundation"
 fi
 TSAN_RUN=""
 if [ "$OS" = Linux ] && command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
@@ -32,6 +36,7 @@ libs_for() {
   case "$1" in
     sqlite) echo "-lsqlite3 -lpthread" ;;
     opus) echo "$OPUS_FLAGS -lm -lpthread" ;;
+    keyring) echo "$KEYRING_FLAGS -lpthread" ;;
     *) echo "-lpthread" ;;
   esac
 }

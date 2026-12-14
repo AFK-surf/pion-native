@@ -195,12 +195,6 @@ static int32_t a_load32(volatile int32_t *p) {
 static void a_store32(volatile int32_t *p, int32_t v) {
     InterlockedExchange((volatile LONG *)p, (LONG)v);
 }
-static void *a_load_ptr(void *volatile *p) {
-    return InterlockedCompareExchangePointer(p, NULL, NULL);
-}
-static void a_store_ptr(void *volatile *p, void *v) {
-    InterlockedExchangePointer(p, v);
-}
 #else
 static uint64_t a_load64(volatile uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static void a_store64(volatile uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
@@ -212,10 +206,6 @@ static uint64_t a_fetch_sub64(volatile uint64_t *p, uint64_t v) {
 }
 static int32_t a_load32(volatile int32_t *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
 static void a_store32(volatile int32_t *p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
-#if defined(PION_UDP_APPLE)
-static void *a_load_ptr(void *volatile *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static void a_store_ptr(void *volatile *p, void *v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-#endif
 #endif
 
 // ---------------------------------------------------------------------------------------------
@@ -410,16 +400,21 @@ static int make_sockaddr(
     return 0;
 }
 
-// Writes family/port/hi/lo/flowinfo/scope at the given offsets. Returns 0 for unknown families.
+// Decodes a kernel-filled address of `len` bytes. Returns 0 for unknown families or a length too
+// short for the family (never reads bytes the kernel did not write).
 static int decode_sockaddr(
     const struct sockaddr_storage *ss,
+    size_t len,
     int32_t *fam,
     int32_t *port,
     int64_t *hi,
     int64_t *lo,
     uint32_t *flowinfo,
     uint32_t *scope_id) {
-    if (ss->ss_family == AF_INET) {
+    if (len < offsetof(struct sockaddr_storage, ss_family) + sizeof(ss->ss_family) || len > sizeof(*ss)) {
+        return 0;
+    }
+    if (ss->ss_family == AF_INET && len >= sizeof(struct sockaddr_in)) {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)ss;
         *fam = 4;
         *port = (int32_t)ntohs(sin->sin_port);
@@ -429,7 +424,7 @@ static int decode_sockaddr(
         *scope_id = 0;
         return 1;
     }
-    if (ss->ss_family == AF_INET6) {
+    if (ss->ss_family == AF_INET6 && len >= sizeof(struct sockaddr_in6)) {
         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ss;
         uint8_t b[16];
         memcpy(b, &sin6->sin6_addr, 16);
@@ -498,7 +493,7 @@ static int32_t fill_tx(
     if (!make_sockaddr(family, hi, lo, port, scope_id, &tx->dst, &tx->dst_len)) {
         return PION_UDP_E_BAD_ADDRESS;
     }
-    if (ecn < -1 || ecn > 3 || segment_size < 0 || dscp < -1 || dscp > 63) {
+    if (ecn < -1 || ecn > 3 || segment_size < 0 || segment_size > 65535 || dscp < -1 || dscp > 63) {
         return PION_UDP_E_INVALID_INPUT;
     }
     tx->dst_is_ipv4 = family == 4 || is_v4_mapped(hi, lo);
@@ -529,15 +524,31 @@ static int32_t fill_tx(
 // Monotonic clock & poll
 // ---------------------------------------------------------------------------------------------
 
+#if defined(_WIN32)
+static INIT_ONCE g_qpc_once = INIT_ONCE_STATIC_INIT;
+static int64_t g_qpc_freq = 1;
+
+static BOOL CALLBACK pion_udp_qpc_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    LARGE_INTEGER f;
+    if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+        g_qpc_freq = (int64_t)f.QuadPart;
+    }
+    return TRUE;
+}
+#endif
+
 int64_t pion_udp_monotonic_ns(void) {
 #if defined(_WIN32)
-    static LARGE_INTEGER freq;
+    InitOnceExecuteOnce(&g_qpc_once, pion_udp_qpc_init, NULL, NULL);
     LARGE_INTEGER now;
-    if (freq.QuadPart == 0) {
-        QueryPerformanceFrequency(&freq);
-    }
     QueryPerformanceCounter(&now);
-    return (int64_t)((double)now.QuadPart * 1e9 / (double)freq.QuadPart);
+    int64_t q = (int64_t)now.QuadPart;
+    int64_t f = g_qpc_freq;
+    // Integer split keeps full precision (a double loses ns after ~104 days of uptime).
+    return (q / f) * 1000000000LL + (q % f) * 1000000000LL / f;
 #elif defined(PION_UDP_APPLE)
     // CLOCK_MONOTONIC is microsecond-granular on Darwin; CLOCK_UPTIME_RAW (what Rust's Instant
     // uses) has nanosecond resolution.
@@ -553,40 +564,63 @@ int64_t pion_udp_monotonic_ns(void) {
 #define PION_UDP_POLL_SLICE_MS 50
 
 int32_t pion_udp_poll(int64_t sock, int32_t events, int32_t timeout_ms) {
-    if ((events & 3) == 0 || timeout_ms < -1) {
+    if (events <= 0 || (events & ~3) != 0 || timeout_ms < -1) {
         return PION_UDP_E_INVALID_INPUT;
     }
     pion_udp_slot_t *s = acquire(sock);
     if (s == NULL) {
         return PION_UDP_E_BAD_HANDLE;
     }
-    // The clock is only read once a first slice expires, so a ready socket costs one poll(2).
-    int64_t deadline = 0;
-    int have_deadline = 0;
-    int slice = (timeout_ms >= 0 && timeout_ms < PION_UDP_POLL_SLICE_MS) ? timeout_ms : PION_UDP_POLL_SLICE_MS;
+    int64_t deadline = timeout_ms >= 0 ? pion_udp_monotonic_ns() + (int64_t)timeout_ms * 1000000LL : 0;
+    int first = 1;
     int32_t result = 0;
     for (;;) {
         if (slot_closing(s)) {
             result = PION_UDP_E_BAD_HANDLE;
             break;
         }
+        int slice = PION_UDP_POLL_SLICE_MS;
+        if (timeout_ms >= 0) {
+            if (first) {
+                if (timeout_ms < slice) {
+                    slice = timeout_ms;
+                }
+            } else {
+                // Checked on every pass (timeout, EINTR or spurious wakeup alike).
+                int64_t now = pion_udp_monotonic_ns();
+                if (now >= deadline) {
+                    result = 0;
+                    break;
+                }
+                int64_t left_ms = (deadline - now + 999999LL) / 1000000LL;
+                if (left_ms < slice) {
+                    slice = (int)left_ms;
+                }
+            }
+        }
+        first = 0;
 #if defined(_WIN32)
         WSAPOLLFD pfd;
         pfd.fd = s->fd;
         pfd.events = (SHORT)(((events & 1) ? POLLRDNORM : 0) | ((events & 2) ? POLLWRNORM : 0));
         pfd.revents = 0;
         int rc = WSAPoll(&pfd, 1, slice);
-        int readable_bits = POLLRDNORM | POLLERR | POLLHUP;
-        int writable_bits = POLLWRNORM | POLLERR;
+        int readable_bits = POLLRDNORM;
+        int writable_bits = POLLWRNORM;
 #else
         struct pollfd pfd;
         pfd.fd = s->fd;
         pfd.events = (short)(((events & 1) ? POLLIN : 0) | ((events & 2) ? POLLOUT : 0));
         pfd.revents = 0;
         int rc = poll(&pfd, 1, slice);
-        int readable_bits = POLLIN | POLLERR | POLLHUP;
-        int writable_bits = POLLOUT | POLLERR;
+        int readable_bits = POLLIN;
+        int writable_bits = POLLOUT;
 #endif
+        // A close that started while we slept wins over whatever poll reported.
+        if (slot_closing(s)) {
+            result = PION_UDP_E_BAD_HANDLE;
+            break;
+        }
         if (rc < 0) {
             int e = last_error();
             if (is_interrupted(e)) {
@@ -596,6 +630,10 @@ int32_t pion_udp_poll(int64_t sock, int32_t events, int32_t timeout_ms) {
             break;
         }
         if (rc > 0) {
+            if (pfd.revents & POLLNVAL) {
+                result = PION_UDP_E_BAD_HANDLE;
+                break;
+            }
             int32_t mask = 0;
             if ((events & 1) && (pfd.revents & readable_bits)) {
                 mask |= 1;
@@ -603,31 +641,15 @@ int32_t pion_udp_poll(int64_t sock, int32_t events, int32_t timeout_ms) {
             if ((events & 2) && (pfd.revents & writable_bits)) {
                 mask |= 2;
             }
+            if (pfd.revents & (POLLERR | POLLHUP)) {
+                // A pending error / hang-up makes every requested operation return at once
+                // (with the error), so report it ready instead of spinning on it.
+                mask |= events & 3;
+            }
             if (mask != 0) {
                 result = mask;
                 break;
             }
-            if (pfd.revents & POLLNVAL) {
-                result = PION_UDP_E_BAD_HANDLE;
-                break;
-            }
-        }
-        if (rc == 0 && timeout_ms >= 0) {
-            int64_t now = pion_udp_monotonic_ns();
-            if (!have_deadline) {
-                if (timeout_ms <= PION_UDP_POLL_SLICE_MS) {
-                    result = 0;
-                    break;
-                }
-                deadline = now + (int64_t)(timeout_ms - PION_UDP_POLL_SLICE_MS) * 1000000LL;
-                have_deadline = 1;
-            }
-            if (now >= deadline) {
-                result = 0;
-                break;
-            }
-            int64_t left_ms = (deadline - now + 999999LL) / 1000000LL;
-            slice = left_ms < PION_UDP_POLL_SLICE_MS ? (int)left_ms : PION_UDP_POLL_SLICE_MS;
         }
     }
     release(s);
@@ -1139,7 +1161,7 @@ int32_t pion_udp_local_addr(int64_t sock, uint8_t *out) {
     int64_t lo = 0;
     uint32_t flow = 0;
     uint32_t scope = 0;
-    if (!decode_sockaddr(&ss, &fam, &port, &hi, &lo, &flow, &scope)) {
+    if (!decode_sockaddr(&ss, (size_t)len, &fam, &port, &hi, &lo, &flow, &scope)) {
         return PION_UDP_E_BAD_ADDRESS;
     }
     wr_i32(out, fam);
@@ -1283,22 +1305,21 @@ struct pion_msghdr_x {
 typedef ssize_t (*pion_sendmsg_x_fn)(int, const struct pion_msghdr_x *, unsigned int, int);
 typedef ssize_t (*pion_recvmsg_x_fn)(int, struct pion_msghdr_x *, unsigned int, int);
 
-static void *volatile g_sendmsg_x = NULL;
-static void *volatile g_recvmsg_x = NULL;
-static volatile int32_t g_apple_resolved = 0;
+// Resolved exactly once; pthread_once orders the stores before every reader.
+static pthread_once_t g_apple_once = PTHREAD_ONCE_INIT;
+static void *g_sendmsg_x = NULL;
+static void *g_recvmsg_x = NULL;
 
-static void apple_resolve(void) {
-    if (a_load32(&g_apple_resolved)) {
-        return;
-    }
-    a_store_ptr(&g_sendmsg_x, dlsym(RTLD_DEFAULT, "sendmsg_x"));
-    a_store_ptr(&g_recvmsg_x, dlsym(RTLD_DEFAULT, "recvmsg_x"));
-    a_store32(&g_apple_resolved, 1);
+static void apple_resolve_once(void) {
+    g_sendmsg_x = dlsym(RTLD_DEFAULT, "sendmsg_x");
+    g_recvmsg_x = dlsym(RTLD_DEFAULT, "recvmsg_x");
 }
+
+static void apple_resolve(void) { (void)pthread_once(&g_apple_once, apple_resolve_once); }
 
 static pion_sendmsg_x_fn apple_sendmsg_x(void) {
     apple_resolve();
-    void *p = a_load_ptr(&g_sendmsg_x);
+    void *p = g_sendmsg_x;
     pion_sendmsg_x_fn fn;
     memcpy(&fn, &p, sizeof(fn));
     return fn;
@@ -1306,7 +1327,7 @@ static pion_sendmsg_x_fn apple_sendmsg_x(void) {
 
 static pion_recvmsg_x_fn apple_recvmsg_x(void) {
     apple_resolve();
-    void *p = a_load_ptr(&g_recvmsg_x);
+    void *p = g_recvmsg_x;
     pion_recvmsg_x_fn fn;
     memcpy(&fn, &p, sizeof(fn));
     return fn;
@@ -1481,12 +1502,15 @@ typedef struct pion_udp_ctrl_meta {
     int32_t stride;
 } pion_udp_ctrl_meta_t;
 
-static int cmsg_fits(const struct cmsghdr *cm, size_t size) {
-    return (size_t)cm->cmsg_len >= (size_t)CMSG_LEN(size);
+// The payload of `size` bytes is inside both the header's own length and the control buffer the
+// kernel filled (`end`), so a header cut short by MSG_CTRUNC is never read past the buffer.
+static int cmsg_fits(const struct cmsghdr *cm, size_t size, const uint8_t *end) {
+    const uint8_t *p = (const uint8_t *)cm;
+    return (size_t)cm->cmsg_len >= (size_t)CMSG_LEN(size) && (size_t)(end - p) >= (size_t)cm->cmsg_len;
 }
 
-static void decode_cmsg(const struct cmsghdr *cm, pion_udp_ctrl_meta_t *m) {
-    if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_TOS && cmsg_fits(cm, 1)) {
+static void decode_cmsg(const struct cmsghdr *cm, pion_udp_ctrl_meta_t *m, const uint8_t *end) {
+    if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_TOS && cmsg_fits(cm, 1, end)) {
         uint8_t v = *(const uint8_t *)CMSG_DATA(cm);
         m->ecn_bits = v;
         m->tclass = v;
@@ -1495,7 +1519,7 @@ static void decode_cmsg(const struct cmsghdr *cm, pion_udp_ctrl_meta_t *m) {
 #if defined(IP_RECVTOS) && !defined(__OpenBSD__) && !defined(__NetBSD__) && !defined(__DragonFly__) && \
     !defined(PION_UDP_SOLARISH)
     // FreeBSD/macOS deliver the received TOS byte under IP_RECVTOS.
-    if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_RECVTOS && cmsg_fits(cm, 1)) {
+    if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_RECVTOS && cmsg_fits(cm, 1, end)) {
         uint8_t v = *(const uint8_t *)CMSG_DATA(cm);
         m->ecn_bits = v;
         m->tclass = v;
@@ -1505,14 +1529,14 @@ static void decode_cmsg(const struct cmsghdr *cm, pion_udp_ctrl_meta_t *m) {
     if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_TCLASS) {
 #if defined(PION_UDP_APPLE)
         // macOS may report the traffic class as a single byte (broken ABI).
-        if ((size_t)cm->cmsg_len == (size_t)CMSG_LEN(1)) {
+        if ((size_t)cm->cmsg_len == (size_t)CMSG_LEN(1) && cmsg_fits(cm, 1, end)) {
             uint8_t v = *(const uint8_t *)CMSG_DATA(cm);
             m->ecn_bits = v;
             m->tclass = v;
             return;
         }
 #endif
-        if (cmsg_fits(cm, sizeof(int))) {
+        if (cmsg_fits(cm, sizeof(int), end)) {
             int v;
             memcpy(&v, CMSG_DATA(cm), sizeof(v));
             m->ecn_bits = (uint8_t)v;
@@ -1521,7 +1545,7 @@ static void decode_cmsg(const struct cmsghdr *cm, pion_udp_ctrl_meta_t *m) {
         return;
     }
 #if defined(PION_UDP_LINUX)
-    if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO && cmsg_fits(cm, sizeof(struct in_pktinfo))) {
+    if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO && cmsg_fits(cm, sizeof(struct in_pktinfo), end)) {
         struct in_pktinfo pi;
         memcpy(&pi, CMSG_DATA(cm), sizeof(pi));
         m->dst_family = 4;
@@ -1530,7 +1554,7 @@ static void decode_cmsg(const struct cmsghdr *cm, pion_udp_ctrl_meta_t *m) {
         m->ifindex = (uint32_t)pi.ipi_ifindex;
         return;
     }
-    if (cm->cmsg_level == SOL_UDP && cm->cmsg_type == UDP_GRO && cmsg_fits(cm, sizeof(int))) {
+    if (cm->cmsg_level == SOL_UDP && cm->cmsg_type == UDP_GRO && cmsg_fits(cm, sizeof(int), end)) {
         int v;
         memcpy(&v, CMSG_DATA(cm), sizeof(v));
         m->stride = v;
@@ -1538,7 +1562,7 @@ static void decode_cmsg(const struct cmsghdr *cm, pion_udp_ctrl_meta_t *m) {
     }
 #endif
 #if (defined(PION_UDP_BSD) || defined(PION_UDP_APPLE)) && defined(IP_RECVDSTADDR)
-    if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_RECVDSTADDR && cmsg_fits(cm, sizeof(struct in_addr))) {
+    if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_RECVDSTADDR && cmsg_fits(cm, sizeof(struct in_addr), end)) {
         struct in_addr a;
         memcpy(&a, CMSG_DATA(cm), sizeof(a));
         m->dst_family = 4;
@@ -1546,7 +1570,7 @@ static void decode_cmsg(const struct cmsghdr *cm, pion_udp_ctrl_meta_t *m) {
         return;
     }
 #endif
-    if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO && cmsg_fits(cm, sizeof(struct in6_pktinfo))) {
+    if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO && cmsg_fits(cm, sizeof(struct in6_pktinfo), end)) {
         struct in6_pktinfo pi6;
         memcpy(&pi6, CMSG_DATA(cm), sizeof(pi6));
         m->dst_family = 6;
@@ -1560,6 +1584,7 @@ static void decode_cmsg(const struct cmsghdr *cm, pion_udp_ctrl_meta_t *m) {
 // `decode_recv`: writes one metadata record. Returns 0 or PION_UDP_E_BAD_ADDRESS.
 static int32_t decode_recv(
     const struct sockaddr_storage *name,
+    size_t name_len,
     struct msghdr *hdr,
     size_t len,
     int truncated,
@@ -1568,6 +1593,10 @@ static int32_t decode_recv(
     memset(&m, 0, sizeof(m));
     m.tclass = -1;
     m.stride = (int32_t)len;
+    if (hdr->msg_controllen > PION_UDP_CMSG_LEN) {
+        hdr->msg_controllen = PION_UDP_CMSG_LEN;
+    }
+    const uint8_t *end = (const uint8_t *)hdr->msg_control + hdr->msg_controllen;
     if (hdr->msg_control != NULL && hdr->msg_controllen >= (socklen_t)sizeof(struct cmsghdr)) {
 // musl's CMSG_NXTHDR compares size_t with ptrdiff_t.
 #if defined(__GNUC__) || defined(__clang__)
@@ -1577,10 +1606,11 @@ static int32_t decode_recv(
         for (struct cmsghdr *cm = CMSG_FIRSTHDR(hdr); cm != NULL; cm = CMSG_NXTHDR(hdr, cm)) {
             // A zeroed header ends the chain (macOS < 14 recvmsg_x may leave one; CMSG_NXTHDR
             // would otherwise return it forever).
-            if ((size_t)cm->cmsg_len < sizeof(struct cmsghdr)) {
+            if ((size_t)cm->cmsg_len < sizeof(struct cmsghdr) ||
+                (size_t)(end - (const uint8_t *)cm) < sizeof(struct cmsghdr)) {
                 break;
             }
-            decode_cmsg(cm, &m);
+            decode_cmsg(cm, &m, end);
         }
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
@@ -1592,7 +1622,7 @@ static int32_t decode_recv(
     int64_t lo = 0;
     uint32_t flow = 0;
     uint32_t scope = 0;
-    if (!decode_sockaddr(name, &fam, &port, &hi, &lo, &flow, &scope)) {
+    if (!decode_sockaddr(name, name_len, &fam, &port, &hi, &lo, &flow, &scope)) {
         return PION_UDP_E_BAD_ADDRESS;
     }
     wr_i32(meta + 0, (int32_t)len);
@@ -1675,35 +1705,61 @@ static int32_t send_linux_like(pion_udp_slot_t *s, const pion_udp_tx_t *tx) {
             }
             return PION_UDP_E_WOULD_BLOCK;
         }
-#if defined(PION_UDP_LINUX)
-        // Some drivers reject GSO only at send time; stop scheduling segmented transmits.
-        if ((e == EIO || e == EINVAL) && a_load32(&s->max_gso_segments) > 1) {
-            a_store32(&s->max_gso_segments, 1);
-        }
-#endif
-        if (e == EINVAL && !a_load32(&s->sendmsg_einval) && !trying_einval_fallback) {
+        // Old kernels reject the IP_TOS cmsg with EINVAL: retry once without it (IPv4 and
+        // IPv4-mapped destinations only; IPv6 never carries IP_TOS, so a retry would be identical).
+        if (e == EINVAL && tx->dst_is_ipv4 && !a_load32(&s->sendmsg_einval) && !trying_einval_fallback) {
             trying_einval_fallback = 1;
             prepare_msg(tx, &hdr, &iov, &ctrl, s->encode_src_ip, 1);
             continue;
         }
+#if defined(PION_UDP_LINUX)
+        // Some drivers reject GSO only at send time; stop scheduling segmented transmits. Only a
+        // segmented send can blame GSO: EIO, or EINVAL that survived the IP_TOS fallback (or had
+        // none to try). A plain datagram's EINVAL (port 0, route mismatch) leaves GSO alone.
+        if (tx->segment_size > 0 && (e == EIO || e == EINVAL) && a_load32(&s->max_gso_segments) > 1) {
+            a_store32(&s->max_gso_segments, 1);
+        }
+#endif
         return os_status(e);
     }
 }
 #endif
 
 #if defined(PION_UDP_APPLE)
+// Waits up to `ms` for writability after a partial batch (bounded; never spins).
+static int wait_writable(int fd, int ms) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    for (;;) {
+        int rc = poll(&pfd, 1, ms);
+        if (rc >= 0 || !is_interrupted(errno)) {
+            return rc > 0;
+        }
+    }
+}
+
+// Upstream segments `contents` into <= BATCH_SIZE `msghdr_x` entries and ignores the count
+// `sendmsg_x` returns. Here a transmit needing more segments than one call carries is rejected,
+// 0 sent maps to WouldBlock, and a partial send finishes the remaining segments, so the tail is
+// never silently dropped.
 static int32_t send_sendmsg_x(pion_udp_slot_t *s, const pion_udp_tx_t *tx, pion_sendmsg_x_fn fn) {
     struct pion_msghdr_x hdrs[PION_UDP_BATCH_MAX];
     struct iovec iovs[PION_UDP_BATCH_MAX];
     pion_udp_cbuf_t ctrls[PION_UDP_BATCH_MAX];
     size_t seg = tx->segment_size > 0 ? (size_t)tx->segment_size : tx->len;
+    if (seg > 0 && (tx->len + seg - 1) / seg > PION_UDP_BATCH_MAX) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
     int einval = a_load32(&s->sendmsg_einval);
     unsigned int cnt = 0;
     size_t off = 0;
     memset(hdrs, 0, sizeof(hdrs));
     do {
         size_t chunk = tx->len - off < seg ? tx->len - off : seg;
-        iovs[cnt].iov_base = (void *)(uintptr_t)(tx->data + off);
+        // No pointer arithmetic on a NULL (zero-length) payload.
+        iovs[cnt].iov_base = tx->data == NULL ? NULL : (void *)(uintptr_t)(tx->data + off);
         iovs[cnt].iov_len = chunk;
         hdrs[cnt].msg_name = (void *)(uintptr_t)&tx->dst;
         hdrs[cnt].msg_namelen = tx->dst_len;
@@ -1716,15 +1772,30 @@ static int32_t send_sendmsg_x(pion_udp_slot_t *s, const pion_udp_tx_t *tx, pion_
         cnt++;
         off += chunk;
     } while (off < tx->len && cnt < PION_UDP_BATCH_MAX);
-    for (;;) {
-        ssize_t n = fn(s->fd, hdrs, cnt, 0);
-        if (n >= 0) {
-            return 0;
+    unsigned int done = 0;
+    while (done < cnt) {
+        ssize_t n = fn(s->fd, hdrs + done, cnt - done, 0);
+        if (n > 0) {
+            done += (unsigned int)n;
+            continue;
         }
-        if (!is_interrupted(errno)) {
-            return os_status(errno);
+        int e = n == 0 ? EAGAIN : errno;
+        if (n < 0 && is_interrupted(e)) {
+            continue;
         }
+        if (is_would_block(e)) {
+            if (done == 0) {
+                return PION_UDP_E_WOULD_BLOCK;
+            }
+            // Part of the train is on the wire: finish it rather than report a resendable failure.
+            if (slot_closing(s) || !wait_writable(s->fd, 1000)) {
+                return PION_UDP_E_WOULD_BLOCK;
+            }
+            continue;
+        }
+        return os_status(e);
     }
+    return 0;
 }
 #endif
 
@@ -1752,6 +1823,10 @@ static int32_t recv_mmsg(pion_udp_slot_t *s, uint8_t *buf, size_t slot, int n, u
     pion_udp_cbuf_t ctrls[PION_UDP_BATCH_MAX];
     struct iovec iovs[PION_UDP_BATCH_MAX];
     for (int i = 0; i < n; i++) {
+        // decode_sockaddr only reads within the msg_namelen the kernel returns; resetting the
+        // family keeps a short or missing name from ever decoding as a stale address without
+        // clearing 4 KiB per call.
+        names[i].ss_family = AF_UNSPEC;
         memset(&hdrs[i], 0, sizeof(hdrs[i]));
         iovs[i].iov_base = buf + (size_t)i * slot;
         iovs[i].iov_len = slot;
@@ -1778,7 +1853,7 @@ static int32_t recv_mmsg(pion_udp_slot_t *s, uint8_t *buf, size_t slot, int n, u
             // Zero-byte nameless read: end of stream after shutdown(SHUT_RD), not a datagram.
             return i == 0 ? PION_UDP_E_WOULD_BLOCK : i;
         }
-        int32_t rc = decode_recv(&names[i], &hdrs[i].msg_hdr, hdrs[i].msg_len,
+        int32_t rc = decode_recv(&names[i], hdrs[i].msg_hdr.msg_namelen, &hdrs[i].msg_hdr, hdrs[i].msg_len,
                                  (hdrs[i].msg_hdr.msg_flags & MSG_TRUNC) != 0, meta + (size_t)i * PION_UDP_META_SIZE);
         if (rc != 0) {
             return rc;
@@ -1800,6 +1875,7 @@ static int32_t recv_single(pion_udp_slot_t *s, uint8_t *buf, size_t slot, uint8_
     ssize_t n;
     for (;;) {
         memset(&hdr, 0, sizeof(hdr));
+        memset(&name, 0, sizeof(name));
         iov.iov_base = buf;
         iov.iov_len = slot;
         hdr.msg_name = &name;
@@ -1824,7 +1900,7 @@ static int32_t recv_single(pion_udp_slot_t *s, uint8_t *buf, size_t slot, uint8_
         }
         break;
     }
-    int32_t rc = decode_recv(&name, &hdr, (size_t)n, 0, meta);
+    int32_t rc = decode_recv(&name, hdr.msg_namelen, &hdr, (size_t)n, 0, meta);
     return rc != 0 ? rc : 1;
 }
 #endif
@@ -1881,7 +1957,7 @@ static int32_t recv_recvmsg_x(pion_udp_slot_t *s, uint8_t *buf, size_t slot, int
             len = slot;
             truncated = 1;
         }
-        int32_t rc = decode_recv(&names[i], &view, len, truncated,
+        int32_t rc = decode_recv(&names[i], hdrs[i].msg_namelen, &view, len, truncated,
                                  meta + (size_t)i * PION_UDP_META_SIZE);
         if (rc != 0) {
             return rc;
@@ -1969,8 +2045,16 @@ static int32_t send_tx(pion_udp_slot_t *s, const pion_udp_tx_t *tx) {
     return os_status(e);
 }
 
+// The payload of `size` bytes lies inside the header's own length and the returned control
+// buffer.
+static int wcmsg_fits(const WSACMSGHDR *cm, size_t size, const uint8_t *end) {
+    const uint8_t *p = (const uint8_t *)cm;
+    return (size_t)cm->cmsg_len >= (size_t)WSA_CMSG_LEN(size) && (size_t)(end - p) >= (size_t)cm->cmsg_len;
+}
+
 static int32_t recv_single(pion_udp_slot_t *s, uint8_t *buf, size_t slot, uint8_t *meta) {
     pion_udp_wcbuf_t ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
     SOCKADDR_INET source;
     memset(&source, 0, sizeof(source));
     WSABUF data;
@@ -1995,30 +2079,38 @@ static int32_t recv_single(pion_udp_slot_t *s, uint8_t *buf, size_t slot, uint8_
     int32_t has_ifindex = 0;
     uint32_t ifindex = 0;
     uint32_t stride = len;
+    if (msg.Control.len > PION_UDP_CMSG_LEN) {
+        msg.Control.len = PION_UDP_CMSG_LEN;
+    }
+    const uint8_t *cend = ctrl.u.bytes + msg.Control.len;
     for (WSACMSGHDR *cm = WSA_CMSG_FIRSTHDR(&msg); cm != NULL; cm = WSA_CMSG_NXTHDR(&msg, cm)) {
-        if (cm->cmsg_len < sizeof(WSACMSGHDR)) {
+        if (cm->cmsg_len < sizeof(WSACMSGHDR) || (size_t)(cend - (const uint8_t *)cm) < sizeof(WSACMSGHDR)) {
             break;
         }
-        if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO && s->pktinfo_v4_enabled) {
+        if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO && s->pktinfo_v4_enabled &&
+            wcmsg_fits(cm, sizeof(IN_PKTINFO), cend)) {
             IN_PKTINFO pi;
             memcpy(&pi, WSA_CMSG_DATA(cm), sizeof(pi));
             dst_family = 4;
             memcpy(dst, &pi.ipi_addr, 4);
             has_ifindex = 1;
             ifindex = (uint32_t)pi.ipi_ifindex;
-        } else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO && s->pktinfo_v6_enabled) {
+        } else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO && s->pktinfo_v6_enabled &&
+                   wcmsg_fits(cm, sizeof(IN6_PKTINFO), cend)) {
             IN6_PKTINFO pi6;
             memcpy(&pi6, WSA_CMSG_DATA(cm), sizeof(pi6));
             dst_family = 6;
             memcpy(dst, &pi6.ipi6_addr, 16);
             has_ifindex = 1;
             ifindex = (uint32_t)pi6.ipi6_ifindex;
-        } else if ((cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_ECN) ||
-                   (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_ECN)) {
+        } else if (((cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_ECN) ||
+                    (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_ECN)) &&
+                   wcmsg_fits(cm, sizeof(INT), cend)) {
             INT v;
             memcpy(&v, WSA_CMSG_DATA(cm), sizeof(v));
             ecn = v;
-        } else if (cm->cmsg_level == IPPROTO_UDP && cm->cmsg_type == UDP_COALESCED_INFO) {
+        } else if (cm->cmsg_level == IPPROTO_UDP && cm->cmsg_type == UDP_COALESCED_INFO &&
+                   wcmsg_fits(cm, sizeof(DWORD), cend)) {
             DWORD v;
             memcpy(&v, WSA_CMSG_DATA(cm), sizeof(v));
             stride = v;
@@ -2033,7 +2125,8 @@ static int32_t recv_single(pion_udp_slot_t *s, uint8_t *buf, size_t slot, uint8_
     int64_t lo = 0;
     uint32_t flow = 0;
     uint32_t scope = 0;
-    if (!decode_sockaddr(&ss, &fam, &port, &hi, &lo, &flow, &scope)) {
+    size_t name_len = msg.namelen > 0 ? (size_t)msg.namelen : 0;
+    if (!decode_sockaddr(&ss, name_len, &fam, &port, &hi, &lo, &flow, &scope)) {
         return PION_UDP_E_BAD_ADDRESS;
     }
     wr_i32(meta + 0, (int32_t)len);
@@ -2163,7 +2256,9 @@ int32_t pion_udp_send_batch(
                 result = PION_UDP_E_WOULD_BLOCK;
                 break;
             }
-            if (e == EINVAL && !einval && !trying_einval_fallback) {
+            // sendmmsg fails as a whole only on its first datagram: retry without IP_TOS only
+            // when that datagram carried one.
+            if (e == EINVAL && txs[0].dst_is_ipv4 && !einval && !trying_einval_fallback) {
                 trying_einval_fallback = 1;
                 for (int32_t i = 0; i < count; i++) {
                     prepare_msg(&txs[i], &hdrs[i].msg_hdr, &iovs[i], &ctrls[i], s->encode_src_ip, 1);
@@ -2279,7 +2374,12 @@ int32_t pion_udp_recv(
 // ---------------------------------------------------------------------------------------------
 
 #if !defined(_WIN32)
-static pion_udp_lock_t g_strerror_lock = PION_UDP_LOCK_INIT;
+static const char *strerror_gnu(char *r, char *buf) {
+    return r != NULL ? r : buf;
+}
+static const char *strerror_xsi(int r, char *buf) {
+    return (r == 0 && buf[0] != '\0') ? buf : "unknown error";
+}
 #endif
 
 void *pion_udp_strerror(int32_t code, int64_t *out_len) {
@@ -2318,9 +2418,13 @@ void *pion_udp_strerror(int32_t code, int64_t *out_len) {
 #if defined(_WIN32)
         snprintf(tmp, sizeof(tmp), "os error %d", os);
 #else
-        pion_udp_lock(&g_strerror_lock);
-        snprintf(tmp, sizeof(tmp), "%s (os error %d)", strerror(os), os);
-        pion_udp_unlock(&g_strerror_lock);
+        char sys[200];
+        sys[0] = '\0';
+        // Thread-safe strerror_r: _Generic picks the GNU (char *) or XSI (int) variant by its
+        // return type, whichever the libc declares.
+        const char *text = _Generic(strerror_r(os, sys, sizeof(sys)), char *: strerror_gnu, int: strerror_xsi)(
+            strerror_r(os, sys, sizeof(sys)), sys);
+        snprintf(tmp, sizeof(tmp), "%s (os error %d)", text, os);
 #endif
         msg = tmp;
     }

@@ -103,6 +103,7 @@ let E_OS_BASE : Int = -1000
 // ---------------------------------------------------------------------------------------------
 
 /// A UDP operation failure. `Os(code)` carries the raw `errno` (Windows: WSA error code).
+#derive(Eq)
 pub enum UdpError {
   WouldBlock
   BadHandle
@@ -461,14 +462,19 @@ fn parse_hex16(s : String) -> Option[Int] {
 }
 
 // Parses a ':'-separated group list (possibly ending in an embedded IPv4) into segments.
-fn parse_v6_groups(s : String, out : Array[Int]) -> Bool {
+// `allow_v4`: only the final group of the whole address may be an embedded IPv4 (never the part
+// left of `::`).
+fn parse_v6_groups(s : String, out : Array[Int], allow_v4 : Bool) -> Bool {
   if s.length() == 0 {
     return true
   }
   let groups = s.split(":")
   for i in 0..<groups.length() {
     let g = groups[i]
-    if i == groups.length() - 1 && g.contains(".") {
+    if g.contains(".") {
+      if !allow_v4 || i != groups.length() - 1 {
+        return false
+      }
       match parse_v4_value(g) {
         Some(v) => {
           out.push(((v >> 16) & 0xFFFFL).to_int())
@@ -502,14 +508,14 @@ pub fn IpAddr::parse(s : String) -> Option[IpAddr] {
     if rest.contains("::") {
       return None
     }
-    if !parse_v6_groups(s.slice(0, dc), head) || !parse_v6_groups(rest, tail) {
+    if !parse_v6_groups(s.slice(0, dc), head, false) || !parse_v6_groups(rest, tail, true) {
       return None
     }
     if head.length() + tail.length() > 7 {
       return None
     }
   } else {
-    if !parse_v6_groups(s, head) || head.length() != 8 {
+    if !parse_v6_groups(s, head, true) || head.length() != 8 {
       return None
     }
   }
@@ -701,7 +707,7 @@ pub fn Transmit::new(destination : SocketAddr, contents : Bytes) -> Transmit {
 /// the payload length (some drivers reject GSO for a single segment).
 pub fn Transmit::effective_segment_size(self : Transmit) -> Option[Int] {
   match self.segment_size {
-    Some(size) => if size >= self.length { None } else { Some(size) }
+    Some(size) => if size <= 0 || size >= self.length { None } else { Some(size) }
     None => None
   }
 }
@@ -737,9 +743,14 @@ pub struct RecvBuffers {
   priv slot_size : Int
 }
 
+/// `slots` is clamped to 1..=`BATCH_SIZE` and `slot_size` to 1..=65535 × 64 / `slots` bytes
+/// at most, so the backing buffer never exceeds 32-bit sizes (the largest useful slot is a
+/// 64-segment GRO train of 64 KiB datagrams).
 pub fn RecvBuffers::new(slots : Int, slot_size : Int) -> RecvBuffers {
   let n = if slots < 1 { 1 } else if slots > BATCH_SIZE { BATCH_SIZE } else { slots }
-  let size = if slot_size < 1 { 1 } else { slot_size }
+  let max_total = 65535L * 64L * BATCH_SIZE.to_int64()
+  let max_slot = (max_total / n.to_int64()).to_int()
+  let size = if slot_size < 1 { 1 } else if slot_size > max_slot { max_slot } else { slot_size }
   RecvBuffers::{
     data: Bytes::new(n * size),
     meta: Bytes::new(n * META_SIZE),
@@ -1036,7 +1047,12 @@ fn send_impl(sock : UdpSocket, t : Transmit, dscp : Int) -> Result[Unit, UdpErro
     return Err(UdpError::InvalidInput)
   }
   let seg = match t.segment_size {
-    Some(s) => if s > 0 { s } else { 0 }
+    Some(s) => {
+      if s < 0 || s > 65535 {
+        return Err(UdpError::InvalidInput)
+      }
+      s
+    }
     None => 0
   }
   let (sfam, shi, slo) = match t.src_ip {

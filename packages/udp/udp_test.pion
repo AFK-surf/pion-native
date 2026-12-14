@@ -434,6 +434,8 @@ test "effective_segment_size" {
     "segment_size == content_len should yield no effective segment_size",
   )
   expect(t.effective_segment_size().is_none(), "no segment_size should yield no effective segment_size")
+  expect(Transmit::{ ..t, segment_size: Some(0) }.effective_segment_size().is_none(), "zero segment_size")
+  expect(Transmit::{ ..t, segment_size: Some(-5) }.effective_segment_size().is_none(), "negative segment_size")
   match Transmit::{ ..t, segment_size: Some(5) }.effective_segment_size() {
     Some(v) => expect(v == 5, "segment_size < content_len should yield effective segment_size")
     None => panic("segment_size < content_len should yield effective segment_size")
@@ -469,6 +471,9 @@ test "ecn codepoints, IpAddr and SocketAddr parsing and formatting" {
   expect(IpAddr::parse("1::2::3").is_none(), "two ::")
   expect(IpAddr::parse("1:2:3:4:5:6:7:8:9").is_none(), "too many groups")
   expect(IpAddr::parse("12345::").is_none(), "group too long")
+  expect(IpAddr::parse("1.2.3.4::1").is_none(), "embedded IPv4 left of ::")
+  expect(IpAddr::parse("::1.2.3.4:1").is_none(), "embedded IPv4 not last")
+  expect(IpAddr::parse("::1.2.3.4") == Some(IpAddr::V6(0L, 0x01020304L)), "IPv4-compatible tail")
   let mapped = IpAddr::v4(1, 2, 3, 4).to_ipv6_mapped()
   expect(mapped.to_ipv4_mapped() == Some(IpAddr::v4(1, 2, 3, 4)), "unmap")
   expect(mapped.is_ipv4_or_mapped() && !IpAddr::localhost_v6().is_ipv4_or_mapped(), "is mapped")
@@ -671,4 +676,52 @@ test "send after shutdown(write) fails with an OS error instead of SIGPIPE" {
   }
   close(s)
   close(peer)
+}
+
+test "status-code API, accessors and segment_size validation" {
+  expect(UdpError::from_status(0).is_none() && UdpError::from_status(3).is_none(), "success values")
+  expect(UdpError::from_status(STATUS_WOULD_BLOCK) == Some(UdpError::WouldBlock), "would block")
+  expect(UdpError::from_status(-2) == Some(UdpError::BadHandle), "bad handle")
+  expect(UdpError::from_status(-1022) == Some(UdpError::Os(22)), "os error")
+  expect(UdpError::Os(22).status() == -1022, "status round trip")
+  expect(IpAddr::localhost_v4().is_ipv4() && !IpAddr::localhost_v6().is_ipv4(), "IpAddr::is_ipv4")
+  expect(SocketAddr::new(IpAddr::localhost_v4(), 1).is_ipv4(), "SocketAddr::is_ipv4")
+  expect(SocketAddr::new(IpAddr::localhost_v6(), 1).is_ipv6(), "SocketAddr::is_ipv6")
+  let bufs = RecvBuffers::new(4, 1500)
+  expect(bufs.slots() == 4 && bufs.slot_size() == 1500, "slots / slot_size")
+  let clamped = RecvBuffers::new(99, 0)
+  expect(clamped.slots() == BATCH_SIZE && clamped.slot_size() == 1, "clamped")
+  let huge = RecvBuffers::new(BATCH_SIZE, 0x7FFFFFFF)
+  expect(huge.slot_size().to_int64() * BATCH_SIZE.to_int64() <= 0x7FFFFFFFL, "no 32-bit overflow")
+  let send = bind_v4()
+  let recv = bind_v4()
+  let dst = local(recv)
+  let data = text("status")
+  expect(recv.recv_status(bufs) == STATUS_WOULD_BLOCK, "recv_status would block")
+  expect(recv.poll_status(1, 0) == 0, "poll_status timeout")
+  expect(send.poll_status(2, 0) == 2, "poll_status writable")
+  expect(send.poll_status(4, 0) == -3, "poll_status unknown bit")
+  expect(send.send_to_status(dst, data, 0, 6) == 0, "send_to_status")
+  expect(recv.poll_status(1, 5000) == 1, "poll_status readable")
+  expect(recv.recv_status(bufs) == 1, "recv_status")
+  expect(bufs.len(0) == 6 && bufs.stride(0) == 6, "len / stride")
+  expect(send.send_to_status(dst, data, 4, 9) == -3, "send_to_status range")
+  expect_err(send.try_send(Transmit::{ ..transmit(dst, data), segment_size: Some(-1) }), -3, "negative segment")
+  expect_err(send.try_send(Transmit::{ ..transmit(dst, data), segment_size: Some(70000) }), -3, "segment > u16")
+  close(send)
+  close(recv)
+}
+
+// Compile-time proof that `UdpSocket` is `Send` (shared across `spawn`ed threads): `pionc check`
+// type-checks this helper; the threaded run itself lives in `e2e/threads` (tests have no `World`).
+fn udp_socket_is_send(world : World, s : UdpSocket, dst : SocketAddr) -> Int {
+  let sent = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      if s.send_to_status(dst, text("t"), 0, 1) == 0 {
+        let _ = sent.fetch_add(1)
+      }
+    })
+  })
+  sent.load()
 }

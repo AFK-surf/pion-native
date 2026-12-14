@@ -1,0 +1,162 @@
+///| Multi-threaded end-to-end check for `packages/udp` (tests have no `World`, so this runs as a
+///| program): 4 threads share one sending `UdpSocket`, 1 thread receives on another, then a
+///| closer races 3 pollers blocked forever on a third socket. Exits 0 when every datagram arrived
+///| intact and every poller observed the close as `BadHandle`.
+///|
+///|   pionc run packages/udp/e2e/threads
+
+import "udp"
+
+let SENDERS : Int = 4
+let PER_SENDER : Int = 2000
+
+// Datagrams in flight across all senders: keeps the receiver's queue well below the default
+// Linux `rmem_max` (UDP drops on overflow by design; this check is about the socket, not loss).
+let WINDOW : Int = 64
+
+fn payload(sender : Int, i : Int) -> Bytes {
+  let b = Bytes::new(8)
+  b[0] = sender.to_byte()
+  b[1] = (i & 0xFF).to_byte()
+  b[2] = ((i >> 8) & 0xFF).to_byte()
+  for j in 3..<8 {
+    b[j] = ((sender * 31 + i + j) & 0xFF).to_byte()
+  }
+  b
+}
+
+pub fn main(world : World) -> Int {
+  let tx = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln(world, "bind: " + e.message())
+      return 1
+    }
+  }
+  let rx = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln(world, "bind: " + e.message())
+      return 1
+    }
+  }
+  let _ = rx.set_recv_buffer_size(8L * 1024L * 1024L)
+  let dst = match rx.local_addr() {
+    Ok(a) => a
+    Err(e) => {
+      io_eprintln(world, e.message())
+      return 1
+    }
+  }
+  let received = AtomicInt::new(0)
+  let corrupt = AtomicInt::new(0)
+  let send_errors = AtomicInt::new(0)
+  let sent = AtomicInt::new(0)
+  let rx_done = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for k in 0..<SENDERS {
+      spawn(sc, fn() -> Unit {
+        for i in 0..<PER_SENDER {
+          // Flow control: wait (1 ms naps via a poll that never fires) while the window is full.
+          while sent.load() - received.load() >= WINDOW && rx_done.load() == 0 {
+            let _ = tx.poll_status(1, 1)
+          }
+          let _ = sent.fetch_add(1)
+          let p = payload(k, i)
+          while true {
+            let rc = tx.send_to_status(dst, p, 0, 8)
+            if rc == 0 {
+              break
+            }
+            if rc != udp::STATUS_WOULD_BLOCK {
+              let _ = send_errors.fetch_add(1)
+              break
+            }
+            let _ = tx.poll_status(2, 1000)
+          }
+        }
+      })
+    }
+    spawn(sc, fn() -> Unit {
+      let bufs = udp::RecvBuffers::new(udp::BATCH_SIZE, 64)
+      while received.load() < SENDERS * PER_SENDER {
+        let n = rx.recv_status(bufs)
+        if n == udp::STATUS_WOULD_BLOCK {
+          if rx.poll_status(1, 2000) <= 0 {
+            let _ = rx_done.store(1)
+            return
+          }
+          continue
+        }
+        if n < 0 {
+          let _ = rx_done.store(1)
+          return
+        }
+        let data = bufs.data()
+        for i in 0..<n {
+          let base = i * bufs.slot_size()
+          let k = data[base].to_int()
+          let seq = data[base + 1].to_int() | (data[base + 2].to_int() << 8)
+          let want = payload(k, seq)
+          let mut ok = bufs.len(i) == 8 && k < SENDERS
+          for j in 0..<8 {
+            if data[base + j] != want[j] {
+              ok = false
+            }
+          }
+          if !ok {
+            let _ = corrupt.fetch_add(1)
+          }
+          let _ = received.fetch_add(1)
+        }
+      }
+    })
+  })
+  let got = received.load()
+  io_println(
+    world,
+    "shared-socket send/recv: received=" +
+    got.to_string() +
+    "/" +
+    (SENDERS * PER_SENDER).to_string() +
+    " corrupt=" +
+    corrupt.load().to_string() +
+    " send_errors=" +
+    send_errors.load().to_string(),
+  )
+  let _ = tx.close()
+  let _ = rx.close()
+
+  // Close race: pollers blocked forever must all wake with BadHandle.
+  let victim = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
+    Ok(s) => s
+    Err(_) => return 1
+  }
+  let bad_handle = AtomicInt::new(0)
+  let started = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<3 {
+      spawn(sc, fn() -> Unit {
+        let _ = started.fetch_add(1)
+        if victim.poll_status(1, -1) == -2 {
+          let _ = bad_handle.fetch_add(1)
+        }
+      })
+    }
+    spawn(sc, fn() -> Unit {
+      while started.load() < 3 {
+        let _ = victim.poll_status(1, 1)
+      }
+      let _ = victim.poll_status(1, 20)
+      let _ = victim.close()
+    })
+  })
+  io_println(world, "close race: pollers woken with BadHandle=" + bad_handle.load().to_string() + "/3")
+  let ok = got == SENDERS * PER_SENDER && corrupt.load() == 0 && send_errors.load() == 0 &&
+  bad_handle.load() == 3
+  if ok {
+    0
+  } else {
+    1
+  }
+}

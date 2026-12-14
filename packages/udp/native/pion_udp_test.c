@@ -561,6 +561,7 @@ static void test_invalid_input(void) {
     CHECK(pion_udp_send(s, 4, 0, V4_LOCALHOST, d.port, 0, -1, 0, 0, 0, 0, 64, (const uint8_t *)"x", 1) ==
               PION_UDP_E_INVALID_INPUT,
           "bad dscp");
+    CHECK(send_simple(s, d, -1, (const uint8_t *)"x", 1, 70000) == PION_UDP_E_INVALID_INPUT, "segment_size > u16");
     uint8_t buf[8];
     uint8_t meta_buf[PION_UDP_META_SIZE];
     CHECK(pion_udp_recv(s, NULL, 8, 8, 1, meta_buf) == PION_UDP_E_INVALID_INPUT, "NULL buf");
@@ -568,6 +569,17 @@ static void test_invalid_input(void) {
     CHECK(pion_udp_recv(s, buf, 8, 8, 0, meta_buf) == PION_UDP_E_INVALID_INPUT, "zero msgs");
     CHECK(pion_udp_recv(s, buf, 8, 8, 1, meta_buf) == PION_UDP_E_WOULD_BLOCK, "empty socket would block");
     CHECK(pion_udp_poll(s, 0, 0) == PION_UDP_E_INVALID_INPUT, "poll events");
+    CHECK(pion_udp_poll(s, 4, 0) == PION_UDP_E_INVALID_INPUT, "unknown poll bit");
+    CHECK(pion_udp_poll(s, 5, 0) == PION_UDP_E_INVALID_INPUT, "unknown poll bit with a valid one");
+    CHECK(pion_udp_poll(s, -1, 0) == PION_UDP_E_INVALID_INPUT, "negative events");
+    CHECK(pion_udp_poll(s, 1, -2) == PION_UDP_E_INVALID_INPUT, "bad timeout");
+    {
+        // A bounded wait honours its deadline across 50 ms slices.
+        int64_t t0 = pion_udp_monotonic_ns();
+        CHECK(pion_udp_poll(s, 1, 120) == 0, "timeout");
+        int64_t waited = pion_udp_monotonic_ns() - t0;
+        CHECK(waited >= 110000000LL && waited < 1000000000LL, "poll waited %lld ns", (long long)waited);
+    }
     CHECK(pion_udp_poll(s, 1, 0) == 0, "poll timeout 0");
     CHECK(pion_udp_poll(s, 2, 0) == 2, "writable");
     uint8_t desc[PION_UDP_TX_DESC_SIZE];
@@ -811,7 +823,7 @@ static void test_close_wakes_infinite_poll(void) {
     CHECK(pion_udp_close(s) == 0, "close");
     pthread_join(t, NULL);
     int64_t waited = pion_udp_monotonic_ns() - t0;
-    CHECK(pc.rc == PION_UDP_E_BAD_HANDLE || pc.rc == 1, "poll result %d", pc.rc);
+    CHECK(pc.rc == PION_UDP_E_BAD_HANDLE, "poll must report the close, got %d", pc.rc);
     CHECK(waited < 2000000000LL, "close took %lld ns", (long long)waited);
 }
 
@@ -844,6 +856,74 @@ static void test_send_after_shutdown_wr(void) {
     pion_udp_close(s);
     pion_udp_close(peer);
 }
+
+// A plain datagram's EINVAL (here: destination port 0) must neither disable GSO for the socket
+// nor latch the IP_TOS fallback.
+static void test_einval_keeps_gso(void) {
+    for (int fam = 4; fam <= 6; fam += 2) {
+        int64_t s = fam == 4 ? bind_v4() : bind_v6();
+        if (s <= 0) {
+            continue;
+        }
+        int32_t before = pion_udp_max_gso_segments(s);
+        addr_t zero = {fam, 0, 0, fam == 4 ? V4_LOCALHOST : V6_LOCALHOST_LO, 0};
+        int32_t rc = send_simple(s, zero, 2, (const uint8_t *)"x", 1, 0);
+#if defined(__linux__)
+        CHECK(rc == PION_UDP_E_OS_BASE - 22, "linux: send to port 0 is EINVAL, got %d", rc);
+#else
+        CHECK(rc == 0 || rc <= PION_UDP_E_OS_BASE, "send to port 0: %d", rc); // macOS drops it silently
+#endif
+        CHECK(pion_udp_max_gso_segments(s) == before, "GSO kept: %d -> %d", before, pion_udp_max_gso_segments(s));
+        CHECK(pion_udp_sendmsg_einval(s) == 0, "no IP_TOS latch from a destination EINVAL");
+        void *msg = pion_udp_strerror(rc, NULL);
+        CHECK(msg != NULL, "strerror");
+        pion_udp_free(msg);
+        pion_udp_close(s);
+    }
+}
+
+// Zero-byte datagrams (NULL payload) go through every send path without pointer arithmetic on
+// NULL, and arrive as zero-length datagrams.
+static void test_zero_length_datagram(int fast) {
+    int64_t send = bind_v4();
+    int64_t recv = bind_v4();
+    if (fast) {
+        if (pion_udp_set_apple_fast_path(send, 1) != 0) {
+            pion_udp_close(send);
+            pion_udp_close(recv);
+            return;
+        }
+        CHECK(pion_udp_set_apple_fast_path(recv, 1) == 0, "fast recv");
+    }
+    addr_t dst = local_addr(recv);
+    CHECK(send_simple(send, dst, -1, NULL, 0, 0) == 0, "empty send");
+    CHECK(send_simple(send, dst, -1, NULL, 0, 1200) == 0, "empty send with segment size");
+    static uint8_t buf[64];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    for (int i = 0; i < 2; i++) {
+        CHECK(recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf) == 1, "recv empty");
+        CHECK(read_meta(meta_buf).len == 0 && read_meta(meta_buf).port == local_addr(send).port, "empty datagram");
+    }
+    if (fast) {
+        // More segments than one sendmsg_x call carries is rejected instead of truncated.
+        static uint8_t big[330];
+        memset(big, 3, sizeof(big));
+        CHECK(send_simple(send, dst, -1, big, (int64_t)sizeof(big), 10) == PION_UDP_E_INVALID_INPUT,
+              "33 segments rejected");
+        CHECK(send_simple(send, dst, -1, big, 320, 10) == 0, "32 segments accepted");
+        int got = 0;
+        while (got < 32) {
+            CHECK(recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf) == 1, "recv seg");
+            CHECK(read_meta(meta_buf).len == 10, "segment len");
+            got++;
+        }
+    }
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+
+static void test_zero_length_slow(void) { test_zero_length_datagram(0); }
+static void test_zero_length_fast(void) { test_zero_length_datagram(1); }
 
 typedef struct named_test {
     const char *name;
@@ -880,6 +960,9 @@ int main(void) {
         {"send_batch", test_send_batch},
         {"may_fragment", test_may_fragment},
         {"send_after_shutdown_wr_no_sigpipe", test_send_after_shutdown_wr},
+        {"einval_keeps_gso", test_einval_keeps_gso},
+        {"zero_length_datagram", test_zero_length_slow},
+        {"zero_length_datagram_apple_fast", test_zero_length_fast},
         {"concurrent_close_race", test_concurrent_close_race},
         {"close_wakes_infinite_poll", test_close_wakes_infinite_poll},
     };

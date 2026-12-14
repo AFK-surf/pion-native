@@ -50,6 +50,7 @@ def main():
     impls = [tuple(s.split("=", 1)) for s in a.impl]
     names = [n for n, _ in impls]
     results = []
+    burst_stdout = {}
     for fam in a.families.split(","):
         for wname, wargs, kind in WORKLOADS:
             args = [x.replace("{fam}", fam) for x in wargs]
@@ -65,6 +66,10 @@ def main():
                         raise SystemExit(
                             f"stdout mismatch for {wname} v{fam} ({name}):\n{out!r}\n!=\n{stdout_ref!r}")
                     samples[name].append(m)
+            if kind == "burst":
+                prev = burst_stdout.setdefault(fam, stdout_ref)
+                if prev != stdout_ref:
+                    raise SystemExit(f"burst stdout differs between modes for v{fam}")
             row = {"family": f"v{fam}", "workload": wname, "kind": kind,
                    "stdout": stdout_ref.decode().strip(),
                    "stdout_sha256": hashlib.sha256(stdout_ref).hexdigest(), "impls": {}}
@@ -114,6 +119,11 @@ def main():
             for _ in range(a.rounds):
                 out, m = run([path, "burst", fam, "50000", "1200", mode])
                 out_ref = out_ref or out
+                # Same datagrams, same bytes: the extra mode must reproduce the compared runs'
+                # stdout (and so their payload SHA-256) exactly, in every round.
+                want = burst_stdout.get(fam, out_ref)
+                if out != want:
+                    raise SystemExit(f"stdout mismatch for extra mode {mode} v{fam}:\n{out!r}\n!=\n{want!r}")
                 ss.append(m)
             tot = statistics.median(s["total_ns"] for s in ss)
             results.append({"family": f"v{fam}", "workload": f"burst 1200B x50000 {mode}", "kind": "burst",

@@ -95,7 +95,8 @@ int32_t pion_udp_apple_fast_path(int64_t sock);
 void pion_udp_set_dscp(int32_t dscp);
 int32_t pion_udp_dscp(void);
 
-// Sends one transmit (`segment_size > 0` asks for segmentation offload). `ecn` is -1 for none
+// Sends one transmit (`0 < segment_size <= 65535` asks for segmentation offload; on the Apple fast
+// path at most PION_UDP_BATCH_MAX segments, else PION_UDP_E_INVALID_INPUT). `ecn` is -1 for none
 // or the two ECN bits; `src_family` 0 means no explicit source; `dscp` is -1 for the process
 // DSCP or 0..63 to override it for this call. Returns 0 or a negative status.
 int32_t pion_udp_send(
@@ -136,8 +137,9 @@ int32_t pion_udp_recv(
     uint8_t *meta);
 
 // Waits until readable (events bit 0) and/or writable (bit 1) or `timeout_ms` elapses
-// (-1 waits until ready or the socket is closed). Returns the ready mask, 0 on timeout,
-// or a negative status (PION_UDP_E_BAD_HANDLE once a concurrent close starts).
+// (-1 waits until ready or the socket is closed). Any other event bit is PION_UDP_E_INVALID_INPUT.
+// Returns the ready mask (a pending error / hang-up counts as ready), 0 on timeout, or a negative
+// status (PION_UDP_E_BAD_HANDLE once a concurrent close starts, even if data also arrived).
 int32_t pion_udp_poll(int64_t sock, int32_t events, int32_t timeout_ms);
 
 // Monotonic clock in nanoseconds (timers and benchmarks).

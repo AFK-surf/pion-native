@@ -25,10 +25,21 @@ next receive; Linux GSO is probed once with `UDP_SEGMENT` and switched back off 
 per datagram. Additions over upstream: sends use `MSG_NOSIGNAL` / `SO_NOSIGPIPE` (no `SIGPIPE`
 after `shutdown`), `RecvMeta` exposes the full traffic-class byte and the truncation flag
 (`recvmmsg` reports truncated datagrams instead of dropping them; xnu's `recvmsg_x` clips silently),
-`recvmmsg` also maps the post-shutdown zero-byte read to `WouldBlock`, and every control message is
-length-checked before it is decoded.
+`recvmmsg` also maps the post-shutdown zero-byte read to `WouldBlock`, every control message is
+checked against both its own length and the returned control buffer (`MSG_CTRUNC`-safe) and every
+received address against the returned name length before it is decoded. GSO is only disabled by a
+*segmented* send's `EIO` / `EINVAL` (after the `IP_TOS` retry), so a plain datagram's `EINVAL`
+(port 0, route mismatch) never turns it off, and IPv6 destinations skip the pointless `IP_TOS`
+retry. On the Apple fast path a transmit needing more than 32 segments is rejected
+(`InvalidInput`) instead of silently losing its tail, `sendmsg_x` returning 0 is `WouldBlock`,
+and a partial `sendmsg_x` finishes the remaining segments.
 
 ## Safety model
+
+`poll_readable` / `poll_writable` / `poll_status` validate the event mask, honour bounded
+timeouts across 50 ms slices (and `EINTR`), report a pending error / hang-up as ready (the next
+operation returns it) instead of spinning, and return `BadHandle` as soon as a concurrent `close`
+starts — even when `poll(2)` itself woke up with data.
 
 `UdpSocket` holds a `priv` 64-bit handle (16-bit slot + 47-bit generation), never a descriptor.
 Each slot packs `generation | closing | inflight` into one atomic word: every operation validates
@@ -91,10 +102,18 @@ fn echo_once() -> Result[Int, udp::UdpError] {
   `recv_survives_icmp_unreachable_from_prior_send`, the three `recv_single` truncation / shutdown
   tests, `apple_fast_datapath`, `apple_fast_recv_after_shutdown_rd_returns_would_block`,
   `effective_segment_size`) plus handle safety, invalid input, DSCP, `dst_ip`, `send_batch`,
-  `may_fragment`, no-`SIGPIPE`, a 6-thread send/recv/close race and close-wakes-infinite-poll.
+  `may_fragment`, no-`SIGPIPE`, EINVAL-keeps-GSO, zero-length datagrams (also over `sendmsg_x`,
+  plus the 32-segment limit), bounded poll deadlines and event validation, a 3-sender /
+  3-receiver / 2-closer race and close-wakes-infinite-poll (exactly `BadHandle`). 26 tests on
+  macOS, 24 on Linux (two are Apple-only).
   Green under `-O2 -Wall -Wextra -Werror`, ASan + UBSan and TSan on macOS arm64 and Linux x86_64;
   compiles warning-free for iOS, Android (NDK r27), FreeBSD, NetBSD, OpenBSD and Windows (MinGW).
-- `udp_test.pion`: the same suite through the Pion API plus address parsing / formatting.
+- `udp_test.pion` (24 tests): the same suite through the Pion API plus address parsing /
+  formatting, the allocation-free `*_status` API and a compile-time `UdpSocket: Send` check
+  (`pionc test` type-checks a `scope` / `spawn` helper).
+- `e2e/threads` (`pionc run packages/udp/e2e/threads`; tests have no `World`): 4 threads share one
+  sending socket while a fifth receives 8,000 datagrams intact, then 3 threads blocked in an
+  infinite poll all wake with `BadHandle` when a fourth closes the socket.
 - The upstream `KernelVersion` parser unit tests have no public surface here; the parser accepts
   `major.minor[.patch][-suffix]` and GSO is gated on `>= 4.18` the same way.
 
@@ -129,27 +148,28 @@ Workloads, all on loopback in one thread, identical in both implementations:
 
 | family | workload | impl | median RTT / total | best round | p95 RTT | µs/op or packets/s | MB/s | speed vs rust (median / best round) | stdout SHA-256 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| v4 | pingpong 64B x10000 | pion | 5.09 µs | 5.02 µs | 5.21 µs | 5.25 µs/op | — | 0.966x / 0.972x | `ad43d269da9c292f` |
-| v4 | pingpong 64B x10000 | rust | 4.92 µs | 4.88 µs | 5.08 µs | 5.10 µs/op | — | 1.000x / 1.000x | `ad43d269da9c292f` |
-| v4 | pingpong 1200B x10000 | pion | 5.29 µs | 5.25 µs | 5.60 µs | 5.53 µs/op | — | 0.981x / 0.975x | `f843c7de0b1b12e4` |
-| v4 | pingpong 1200B x10000 | rust | 5.19 µs | 5.12 µs | 5.51 µs | 5.40 µs/op | — | 1.000x / 1.000x | `f843c7de0b1b12e4` |
-| v4 | burst 1200B x50000 single | pion | 131.6 ms | 129.6 ms | — | 380,036 pkt/s | 456.0 | 0.973x / 0.969x | `9efd456bf9951e38` |
-| v4 | burst 1200B x50000 single | rust | 128.0 ms | 125.6 ms | — | 390,652 pkt/s | 468.8 | 1.000x / 1.000x | `9efd456bf9951e38` |
-| v4 | burst 1200B x50000 gso | pion | 21.7 ms | 21.1 ms | — | 2,303,604 pkt/s | 2764.3 | 0.990x / 1.001x | `9efd456bf9951e38` |
-| v4 | burst 1200B x50000 gso | rust | 21.5 ms | 21.2 ms | — | 2,326,928 pkt/s | 2792.3 | 1.000x / 1.000x | `9efd456bf9951e38` |
-| v6 | pingpong 64B x10000 | pion | 5.03 µs | 4.96 µs | 5.12 µs | 5.17 µs/op | — | 0.961x / 0.969x | `953f7d9725eadba1` |
-| v6 | pingpong 64B x10000 | rust | 4.84 µs | 4.81 µs | 5.00 µs | 5.03 µs/op | — | 1.000x / 1.000x | `953f7d9725eadba1` |
-| v6 | pingpong 1200B x10000 | pion | 5.24 µs | 5.15 µs | 5.53 µs | 5.43 µs/op | — | 0.960x / 0.968x | `5417aa5c5f4a5804` |
-| v6 | pingpong 1200B x10000 | rust | 5.03 µs | 4.99 µs | 5.36 µs | 5.25 µs/op | — | 1.000x / 1.000x | `5417aa5c5f4a5804` |
-| v6 | burst 1200B x50000 single | pion | 129.9 ms | 127.8 ms | — | 385,053 pkt/s | 462.1 | 0.964x / 0.970x | `aebe2479276fb4cc` |
-| v6 | burst 1200B x50000 single | rust | 125.2 ms | 124.0 ms | — | 399,464 pkt/s | 479.4 | 1.000x / 1.000x | `aebe2479276fb4cc` |
-| v6 | burst 1200B x50000 gso | pion | 21.3 ms | 20.8 ms | — | 2,347,170 pkt/s | 2816.6 | 0.993x / 1.004x | `aebe2479276fb4cc` |
-| v6 | burst 1200B x50000 gso | rust | 21.2 ms | 20.9 ms | — | 2,363,097 pkt/s | 2835.7 | 1.000x / 1.000x | `aebe2479276fb4cc` |
-| v4 | burst 1200B x50000 batch | pion | 119.4 ms | 117.4 ms | — | 418,653 pkt/s | 502.4 | — | `9efd456bf9951e38` |
-| v6 | burst 1200B x50000 batch | pion | 116.4 ms | 115.0 ms | — | 429,424 pkt/s | 515.3 | — | `aebe2479276fb4cc` |
+| v4 | pingpong 64B x10000 | pion | 5.10 µs | 5.07 µs | 5.27 µs | 5.30 µs/op | — | 0.967x / 0.960x | `ad43d269da9c292f` |
+| v4 | pingpong 64B x10000 | rust | 4.93 µs | 4.86 µs | 5.07 µs | 5.10 µs/op | — | 1.000x / 1.000x | `ad43d269da9c292f` |
+| v4 | pingpong 1200B x10000 | pion | 5.32 µs | 5.21 µs | 5.62 µs | 5.53 µs/op | — | 0.981x / 0.986x | `f843c7de0b1b12e4` |
+| v4 | pingpong 1200B x10000 | rust | 5.21 µs | 5.14 µs | 5.55 µs | 5.43 µs/op | — | 1.000x / 1.000x | `f843c7de0b1b12e4` |
+| v4 | burst 1200B x50000 single | pion | 131.5 ms | 129.7 ms | — | 380,152 pkt/s | 456.2 | 0.967x / 0.970x | `9efd456bf9951e38` |
+| v4 | burst 1200B x50000 single | rust | 127.2 ms | 125.9 ms | — | 393,089 pkt/s | 471.7 | 1.000x / 1.000x | `9efd456bf9951e38` |
+| v4 | burst 1200B x50000 gso | pion | 21.4 ms | 21.0 ms | — | 2,340,262 pkt/s | 2808.3 | 0.992x / 1.003x | `9efd456bf9951e38` |
+| v4 | burst 1200B x50000 gso | rust | 21.2 ms | 21.0 ms | — | 2,359,215 pkt/s | 2831.1 | 1.000x / 1.000x | `9efd456bf9951e38` |
+| v6 | pingpong 64B x10000 | pion | 5.02 µs | 4.96 µs | 5.12 µs | 5.16 µs/op | — | 0.954x / 0.961x | `953f7d9725eadba1` |
+| v6 | pingpong 64B x10000 | rust | 4.79 µs | 4.77 µs | 4.89 µs | 4.91 µs/op | — | 1.000x / 1.000x | `953f7d9725eadba1` |
+| v6 | pingpong 1200B x10000 | pion | 5.22 µs | 5.16 µs | 5.51 µs | 5.41 µs/op | — | 0.968x / 0.970x | `5417aa5c5f4a5804` |
+| v6 | pingpong 1200B x10000 | rust | 5.06 µs | 5.01 µs | 5.38 µs | 5.26 µs/op | — | 1.000x / 1.000x | `5417aa5c5f4a5804` |
+| v6 | burst 1200B x50000 single | pion | 131.1 ms | 128.5 ms | — | 381,272 pkt/s | 457.5 | 0.948x / 0.958x | `aebe2479276fb4cc` |
+| v6 | burst 1200B x50000 single | rust | 124.3 ms | 123.1 ms | — | 402,114 pkt/s | 482.5 | 1.000x / 1.000x | `aebe2479276fb4cc` |
+| v6 | burst 1200B x50000 gso | pion | 21.4 ms | 20.9 ms | — | 2,339,046 pkt/s | 2806.9 | 0.995x / 0.997x | `aebe2479276fb4cc` |
+| v6 | burst 1200B x50000 gso | rust | 21.3 ms | 20.8 ms | — | 2,349,967 pkt/s | 2820.0 | 1.000x / 1.000x | `aebe2479276fb4cc` |
+| v4 | burst 1200B x50000 batch | pion | 119.0 ms | 117.9 ms | — | 420,335 pkt/s | 504.4 | — | `9efd456bf9951e38` |
+| v6 | burst 1200B x50000 batch | pion | 116.5 ms | 115.1 ms | — | 429,211 pkt/s | 515.1 | — | `aebe2479276fb4cc` |
 
 **macOS arm64** — Apple M5 Max, macOS 27.0.1, Apple clang, same toolchain revisions, 15
-alternating rounds on a *shared* build host (load average 3.6 → 9 during the run): loopback RTTs
+alternating rounds on a *shared* build host (measured on the first revision of this package; the
+review fixes since then touch only validation and the poll / Apple partial-send slow paths) (load average 3.6 → 9 during the run): loopback RTTs
 there are bimodal (≈13 µs vs ≈25 µs runs) with the scheduler, so read the best-round column;
 re-run on an idle Mac for publication-grade numbers:
 
@@ -174,8 +194,9 @@ re-run on an idle Mac for publication-grade numbers:
 | v4 | burst 1200B x50000 batch | pion | 188.7 ms | 175.2 ms | — | 264,914 pkt/s | 317.9 | — | `9efd456bf9951e38` |
 | v6 | burst 1200B x50000 batch | pion | 355.5 ms | 297.1 ms | — | 140,639 pkt/s | 168.8 | — | `aebe2479276fb4cc` |
 
-Reading: on the quiet Linux host Pion is at 0.960x–0.993x of Rust on the median (0.968x–1.004x
-best round). The remaining ~3 % on single-datagram paths (≈40–50 ns per call) is the price of the
+Reading: on the quiet Linux host Pion is at 0.948x–0.995x of Rust on the median (0.958x–1.003x
+best round; run-to-run spread between fresh VMs is about ±1 %). The remaining 3–5 % on
+single-datagram paths (≈40–60 ns per call) is the price of the
 handle table: every call validates and pins the generation-checked handle with one
 compare-and-swap and releases it with one atomic decrement, which `noq-udp` (borrowing a raw fd)
 does not pay. Segmentation-offload bursts are at parity, and `send_batch` (`sendmmsg`) moves

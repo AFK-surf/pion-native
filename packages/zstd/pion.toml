@@ -1,0 +1,25 @@
+[package]
+name = "zstd"
+version = "0.1.0"
+license = "MIT"
+description = "Zstandard (RFC 8878) for Pion over the system libzstd: one-shot compress / bounded decompress, streaming decoder and encoder"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_zstd.c"]
+libs = ["zstd", "pthread"]
+
+[link.macos]
+c_sources = ["native/pion_zstd.c"]
+cc_flags = ["-I/opt/homebrew/include", "-I/usr/local/include"]
+search_paths = ["/opt/homebrew/lib", "/usr/local/lib"]
+libs = ["zstd"]
+
+[link.ios]
+c_sources = ["native/pion_zstd.c"]
+libs = ["zstd"]
+
+[link.windows]
+c_sources = ["native/pion_zstd.c"]
+libs = ["zstd"]

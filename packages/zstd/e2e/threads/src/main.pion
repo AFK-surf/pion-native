@@ -1,0 +1,327 @@
+///| Multi-threaded end-to-end check for `packages/zstd` (tests have no `World`, so this runs as a
+///| program): 8 threads compress and decompress through the one-shot API at once (shared
+///| context pool) and must reproduce the single-threaded frames byte for byte; 8 threads feed one
+///| shared `Decoder` while a ninth thread closes it, over 20 rounds (every step returns data, a
+///| corrupt-stream report from the interleaving, or `BadHandle`, nothing else); 8 threads each
+///| stream through a private `Encoder` + `Decoder` and must produce identical frames; then 8
+///| threads churn decoders and encoders open and closed. Exits 0 when all of that holds.
+///|
+///|   pionc run packages/zstd/e2e/threads
+
+import "zstd"
+
+let THREADS : Int = 8
+let ROUNDS : Int = 20
+let PER_THREAD : Int = 200
+
+fn corpus(n : Int, seed : Int) -> Bytes {
+  let words = ["alpha", "beta", "gamma", "delta", "frame", "window", "{\"id\":", "\"ok\":true}", "GET /api/v1", "\n"]
+  let sb = StringBuilder::new()
+  let mut s = seed.to_int64()
+  let mut len = 0
+  while len < n {
+    s = (s * 1103515245L + 12345L) & 4294967295L
+    let w = words[((s >> 8) % 10L).to_int()] + " "
+    sb.write_string(w)
+    len = len + w.length()
+  }
+  sb.to_string().to_bytes().slice(0, n)
+}
+
+// Order-sensitive checksum (threads compare frames through it: `Bytes` is not `Send`).
+fn sum(b : Bytes) -> Int {
+  let mut h = b.length() + 17
+  for i in 0..<b.length() {
+    h = (h * 31 + b[i].to_int()) & 1073741823
+  }
+  h
+}
+
+fn same(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+// Streams `src` through a private encoder (4 KiB pieces) and decoder (64 KiB steps); returns the
+// frame (`None` on any failure or mismatch).
+fn private_stream(src : Bytes) -> Option[Bytes] {
+  let enc = match zstd::Encoder::open(3, 20) {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let sb : Array[Bytes] = []
+  let mut at = 0
+  while at < src.length() {
+    let k = if src.length() - at < 4096 {
+      src.length() - at
+    } else {
+      4096
+    }
+    match enc.compress_range(src, at, k) {
+      Ok(b) => sb.push(b)
+      Err(_) => return None
+    }
+    at = at + k
+  }
+  match enc.finish() {
+    Ok(b) => sb.push(b)
+    Err(_) => return None
+  }
+  let _ = enc.close()
+  let mut total = 0
+  for p in sb {
+    total = total + p.length()
+  }
+  let frame = Bytes::new(total)
+  let mut pos = 0
+  for p in sb {
+    p.blit_to(frame, 0, pos, p.length())
+    pos = pos + p.length()
+  }
+  let dec = match zstd::Decoder::open(20) {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let out = Bytes::new(src.length())
+  let mut got = 0
+  let mut used = 0
+  let mut done = false
+  let mut spins = 0
+  while !done && spins < 100000 {
+    spins = spins + 1
+    match dec.decompress_range(frame, used, frame.length() - used, 65536) {
+      Ok(step) => {
+        if got + step.output.length() > out.length() {
+          return None
+        }
+        step.output.blit_to(out, 0, got, step.output.length())
+        got = got + step.output.length()
+        used = used + step.consumed
+        done = step.frame_finished && !step.has_more && used == frame.length()
+      }
+      Err(_) => return None
+    }
+  }
+  let _ = dec.close()
+  if done && got == src.length() && same(out, src) {
+    Some(frame)
+  } else {
+    None
+  }
+}
+
+fn fail(world : World, msg : String) -> Int {
+  io_eprintln(world, "zstd e2e/threads: " + msg)
+  1
+}
+
+pub fn main(world : World) -> Int {
+  let src0 = corpus(262144, 1)
+  let ref_sum = match zstd::compress(src0, 3) {
+    Ok(c) => sum(c)
+    Err(e) => return fail(world, e.message())
+  }
+  let bad = AtomicInt::new(0)
+
+  // One-shot API from every thread at once: identical frames, exact round trips.
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<THREADS {
+      spawn(sc, fn() -> Unit {
+        let src = corpus(262144, 1)
+        for i in 0..<12 {
+          match zstd::compress(src, 3) {
+            Ok(c) => {
+              if sum(c) != ref_sum {
+                let _ = bad.fetch_add(1)
+              }
+              match zstd::decompress(c, src.length()) {
+                Ok(d) => {
+                  if !same(d, src) {
+                    let _ = bad.fetch_add(1)
+                  }
+                }
+                Err(_) => {
+                  let _ = bad.fetch_add(1)
+                }
+              }
+              if i % 3 == 0 {
+                match zstd::decompress(c, src.length() - 1) {
+                  Err(zstd::ZstdError::OutputLimit) => ()
+                  _ => {
+                    let _ = bad.fetch_add(1)
+                  }
+                }
+              }
+            }
+            Err(_) => {
+              let _ = bad.fetch_add(1)
+            }
+          }
+        }
+      })
+    }
+  })
+  if bad.load() != 0 {
+    return fail(world, "one-shot: " + bad.load().to_string() + " mismatches")
+  }
+  io_println(world, "one-shot: " + THREADS.to_string() + " threads x 12 identical frames + round trips")
+
+  // One decoder shared by 8 feeders while a ninth thread closes it.
+  let closed_seen = AtomicInt::new(0)
+  let decoded = AtomicInt::new(0)
+  for round in 0..<ROUNDS {
+    let d = match zstd::Decoder::open(23) {
+      Ok(x) => x
+      Err(e) => return fail(world, e.message())
+    }
+    let started = AtomicInt::new(0)
+    scope(world, fn(sc : Scope) -> Unit {
+      for _ in 0..<THREADS {
+        spawn(sc, fn() -> Unit {
+          let reference = match zstd::compress(corpus(262144, 1), 3) {
+            Ok(c) => c
+            Err(_) => Bytes::new(0)
+          }
+          let _ = started.fetch_add(1)
+          for i in 0..<PER_THREAD {
+            match d.decompress_range(reference, 0, 64, 4096) {
+              Ok(_) => {
+                let _ = decoded.fetch_add(1)
+              }
+              Err(zstd::ZstdError::BadHandle) => {
+                let _ = closed_seen.fetch_add(1)
+              }
+              Err(zstd::ZstdError::Corrupt) => {
+                // Threads interleave pieces of one stream on one decoder.
+                match d.reset() {
+                  Ok(_) => ()
+                  Err(zstd::ZstdError::BadHandle) => ()
+                  Err(_) => {
+                    let _ = bad.fetch_add(1)
+                  }
+                }
+              }
+              Err(_) => {
+                let _ = bad.fetch_add(1)
+              }
+            }
+            if i % 25 == 0 {
+              match d.reset() {
+                Ok(_) => ()
+                Err(zstd::ZstdError::BadHandle) => ()
+                Err(_) => {
+                  let _ = bad.fetch_add(1)
+                }
+              }
+            }
+          }
+        })
+      }
+      spawn(sc, fn() -> Unit {
+        let reference = match zstd::compress(corpus(262144, 1), 3) {
+          Ok(c) => c
+          Err(_) => Bytes::new(0)
+        }
+        while started.load() < THREADS {
+        }
+        for _ in 0..<(10 + round * 10) {
+          let _ = d.decompress_range(reference, 0, 32, 4096)
+        }
+        match d.close() {
+          Ok(_) => ()
+          Err(_) => {
+            let _ = bad.fetch_add(1)
+          }
+        }
+      })
+    })
+    match d.close() {
+      Err(zstd::ZstdError::BadHandle) => ()
+      _ => {
+        let _ = bad.fetch_add(1)
+      }
+    }
+  }
+  if bad.load() != 0 {
+    return fail(world, "shared decoder: " + bad.load().to_string() + " unexpected results")
+  }
+  io_println(
+    world,
+    "shared decoder + concurrent close: " + ROUNDS.to_string() + " rounds ok (" + decoded.load().to_string() +
+    " steps, " + closed_seen.load().to_string() + " BadHandle after close)",
+  )
+
+  // Private streaming on every thread: identical frames.
+  let stream_sum = match private_stream(src0) {
+    Some(f) => sum(f)
+    None => return fail(world, "reference stream failed")
+  }
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<THREADS {
+      spawn(sc, fn() -> Unit {
+        let src = corpus(262144, 1)
+        for _ in 0..<3 {
+          match private_stream(src) {
+            Some(f) => {
+              if sum(f) != stream_sum {
+                let _ = bad.fetch_add(1)
+              }
+            }
+            None => {
+              let _ = bad.fetch_add(1)
+            }
+          }
+        }
+      })
+    }
+  })
+  if bad.load() != 0 {
+    return fail(world, "private streams: " + bad.load().to_string() + " threads differ or failed")
+  }
+  io_println(world, "private encoders/decoders: " + THREADS.to_string() + " threads x 3, identical frames")
+
+  // Open / close churn.
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<THREADS {
+      spawn(sc, fn() -> Unit {
+        for i in 0..<200 {
+          if i % 2 == 0 {
+            match zstd::Decoder::open(20) {
+              Ok(x) => {
+                if x.close() != Ok(()) {
+                  let _ = bad.fetch_add(1)
+                }
+              }
+              Err(_) => {
+                let _ = bad.fetch_add(1)
+              }
+            }
+          } else {
+            match zstd::Encoder::open(1, 0) {
+              Ok(x) => {
+                if x.close() != Ok(()) {
+                  let _ = bad.fetch_add(1)
+                }
+              }
+              Err(_) => {
+                let _ = bad.fetch_add(1)
+              }
+            }
+          }
+        }
+      })
+    }
+  })
+  if bad.load() != 0 {
+    return fail(world, "churn: " + bad.load().to_string() + " failures")
+  }
+  io_println(world, "open/close churn: " + THREADS.to_string() + " threads x 200 ok")
+  0
+}

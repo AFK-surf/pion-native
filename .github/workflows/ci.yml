@@ -33,11 +33,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Ensure libsqlite3-dev and libopus-dev are installed
+      - name: Ensure libsqlite3-dev, libopus-dev and libzstd-dev are installed
         run: |
           MISSING=""
           pkg-config --exists sqlite3 || MISSING="$MISSING libsqlite3-dev"
           pkg-config --exists opus || MISSING="$MISSING libopus-dev"
+          pkg-config --exists libzstd || MISSING="$MISSING libzstd-dev"
           if [ -n "$MISSING" ]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends $MISSING
@@ -176,10 +177,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Ensure opus is installed
+      - name: Ensure opus and zstd are installed
         run: |
-          if ! brew --prefix --installed opus >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --quiet opus
+          MISSING=""
+          brew --prefix --installed opus >/dev/null 2>&1 || MISSING="$MISSING opus"
+          brew --prefix --installed zstd >/dev/null 2>&1 || MISSING="$MISSING zstd"
+          if [ -n "$MISSING" ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --quiet $MISSING
           fi
 
       - name: Restore Pion toolchain

@@ -6,7 +6,7 @@
 #
 #   sh scripts/c-suite.sh [pkg ...]        (default: every package)
 #
-# libopus is found with pkg-config (Linux) or under `brew --prefix` (macOS). On Linux, TSan runs
+# libopus and libzstd are found with pkg-config (Linux) or under `brew --prefix` (macOS). On Linux, TSan runs
 # under `setarch -R` when available (high mmap ASLR entropy breaks TSan's shadow mapping).
 # Binaries and logs live in a fresh temporary directory, removed on success.
 set -eu
@@ -14,14 +14,16 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback"}
+PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback zstd"}
 
 OS=$(uname -s)
 if [ "$OS" = Darwin ]; then
   BREW=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
   OPUS_FLAGS="-I$BREW/include -L$BREW/lib -lopus"
+  ZSTD_FLAGS="-I$BREW/include -L$BREW/lib -lzstd"
 else
   OPUS_FLAGS=$(pkg-config --cflags --libs opus 2>/dev/null || echo "-lopus")
+  ZSTD_FLAGS=$(pkg-config --cflags --libs libzstd 2>/dev/null || echo "-lzstd")
 fi
 KEYRING_FLAGS=""
 # netwatch: libresolv (system DNS servers) on macOS.
@@ -43,6 +45,7 @@ libs_for() {
   case "$1" in
     sqlite) echo "-lsqlite3 -lpthread" ;;
     opus) echo "$OPUS_FLAGS -lm -lpthread" ;;
+    zstd) echo "$ZSTD_FLAGS -lpthread" ;;
     keyring) echo "$KEYRING_FLAGS -lpthread" ;;
     netwatch) echo "$NETWATCH_FLAGS -lpthread" ;;
     audio_loopback) echo "$AUDIO_LOOPBACK_FLAGS -lm -lpthread" ;;

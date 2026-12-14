@@ -1,0 +1,17 @@
+[package]
+name = "zstd_bench_rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The system libzstd (pkg-config), the same library the Pion package links.
+zstd = { version = "=0.13.3", default-features = false, features = ["pkg-config"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

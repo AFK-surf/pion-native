@@ -1,0 +1,215 @@
+///| Multi-threaded end-to-end check for `packages/keyring` (tests have no `World`, so this runs
+///| as a program):
+///|   1. 8 threads share one file-backend `Keyring` (captured by value: it is `Send`) and race
+///|      `set` / `get` / `exists` / `delete` on 3 shared entries; every secret carries its own
+///|      checksum, so a reader must only ever see a whole secret or `None`, never a torn or zeroed
+///|      one, and no call may fail;
+///|   2. each thread also round-trips a private entry exactly, then deletes it;
+///|   3. with `PION_KEYRING_SYSTEM_PROBE=1`, the same private round trips run against the
+///|      platform store (Keychain / Credential Manager / Linux default root) under a random
+///|      service name, every entry deleted afterwards; a store this process may not use must
+///|      answer `AccessDenied` / `BackendUnavailable`, which is reported, not hidden.
+///| Exits 0 when all hold.
+///|
+///|   pionc run packages/keyring/e2e/threads
+
+import "fs_ops"
+import "keyring"
+
+let THREADS : Int = 8
+let ITERS : Int = 150
+let KEYS : Int = 3
+
+fn secret(tid : Int, it : Int) -> Bytes {
+  let n = 16 + (tid * 37 + it * 11) % 200
+  let b = Bytes::new(n)
+  let mut sum = 0
+  for i in 4..<n {
+    b[i] = ((tid * 13 + it * 7 + i) & 255).to_byte()
+    sum = (sum * 31 + b[i].to_int()) & 16777215
+  }
+  b[0] = (sum & 255).to_byte()
+  b[1] = ((sum >> 8) & 255).to_byte()
+  b[2] = ((sum >> 16) & 255).to_byte()
+  b[3] = 0.to_byte()
+  b
+}
+
+fn whole(b : Bytes) -> Bool {
+  if b.length() < 16 {
+    return false
+  }
+  let mut sum = 0
+  for i in 4..<b.length() {
+    sum = (sum * 31 + b[i].to_int()) & 16777215
+  }
+  b[0].to_int() == (sum & 255) && b[1].to_int() == ((sum >> 8) & 255) && b[2].to_int() == ((sum >> 16) & 255) &&
+  b[3].to_int() == 0
+}
+
+fn hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef".to_bytes()
+  let sb = StringBuilder()
+  for i in 0..<b.length() {
+    let v = b[i].to_int()
+    sb.write_byte(digits[v >> 4])
+    sb.write_byte(digits[v & 15])
+  }
+  sb.to_string()
+}
+
+fn rand_tag(world : World) -> String {
+  let t = clock_now_ms(world)
+  let b = Bytes::new(8)
+  for i in 0..<8 {
+    b[i] = ((t >> (i * 8)) & 255L).to_int().to_byte()
+  }
+  hex(b)
+}
+
+fn race(world : World, k : keyring::Keyring, service : String, shared : Bool) -> (Int, Int, Int) {
+  let torn = AtomicInt::new(0)
+  let errors = AtomicInt::new(0)
+  let hits = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for t in 0..<THREADS {
+      spawn(sc, fn() -> Unit {
+        let own = "own-" + t.to_string()
+        for it in 0..<ITERS {
+          if shared {
+            let acct = "k" + ((t + it) % KEYS).to_string()
+            let op = (t * 7 + it) % 5
+            if op <= 1 {
+              match k.set(service, acct, secret(t, it)) {
+                Ok(_) => ()
+                Err(_) => {
+                  let _ = errors.fetch_add(1)
+                }
+              }
+            } else if op == 2 {
+              match k.delete(service, acct) {
+                Ok(_) => ()
+                Err(_) => {
+                  let _ = errors.fetch_add(1)
+                }
+              }
+            } else if op == 3 {
+              match k.exists(service, acct) {
+                Ok(_) => ()
+                Err(_) => {
+                  let _ = errors.fetch_add(1)
+                }
+              }
+            } else {
+              match k.get(service, acct) {
+                Ok(Some(b)) => {
+                  let _ = hits.fetch_add(1)
+                  if !whole(b) {
+                    let _ = torn.fetch_add(1)
+                  }
+                }
+                Ok(None) => ()
+                Err(_) => {
+                  let _ = errors.fetch_add(1)
+                }
+              }
+            }
+          }
+          let mine = secret(t, it + 1000)
+          let ok = match k.set(service, own, mine) {
+            Ok(_) => {
+              match k.get(service, own) {
+                Ok(Some(b)) => b == mine
+                _ => false
+              }
+            }
+            Err(_) => false
+          }
+          if !ok {
+            let _ = errors.fetch_add(1)
+          }
+        }
+        match k.delete(service, own) {
+          Ok(true) => ()
+          _ => {
+            let _ = errors.fetch_add(1)
+          }
+        }
+      })
+    }
+  })
+  if shared {
+    for i in 0..<KEYS {
+      let _ = k.delete(service, "k" + i.to_string())
+    }
+  }
+  (hits.load(), torn.load(), errors.load())
+}
+
+pub fn main(world : World) -> Int {
+  let base = match env_get(world, "TMPDIR") {
+    Some(t) => if t.length() > 0 { t } else { "/tmp" }
+    None => "/tmp"
+  }
+  let root = base + "/pion_keyring_e2e_" + rand_tag(world)
+  let k = keyring::Keyring::file(root)
+  let (hits, torn, errors) = race(world, k, "race", true)
+  let left = match k.exists("race", "k0") {
+    Ok(v) => v
+    Err(_) => true
+  }
+  io_println(
+    world,
+    "file backend: " +
+    THREADS.to_string() +
+    " threads x " +
+    ITERS.to_string() +
+    " iterations, reader hits=" +
+    hits.to_string() +
+    " torn=" +
+    torn.to_string() +
+    " errors=" +
+    errors.to_string(),
+  )
+  let file_ok = torn == 0 && errors == 0 && hits > 0 && !left
+  match fs_ops::remove(root, recursive=true) {
+    Ok(_) => ()
+    Err(e) => {
+      io_eprintln(world, "cleanup " + root + ": " + e.message())
+      return 1
+    }
+  }
+
+  let mut sys_ok = true
+  match env_get(world, "PION_KEYRING_SYSTEM_PROBE") {
+    Some(v) => {
+      if v == "1" {
+        let caps = keyring::capabilities()
+        let service = "pion-keyring-probe." + rand_tag(world)
+        let s = keyring::Keyring::system()
+        match s.set(service, "probe", Bytes::new(0)) {
+          Ok(_) => {
+            let _ = s.delete(service, "probe")
+            let (_, t2, e2) = race(world, s, service, false)
+            io_println(
+              world,
+              "system store (" + caps.backend + "): private round trips torn=" + t2.to_string() + " errors=" +
+              e2.to_string(),
+            )
+            sys_ok = t2 == 0 && e2 == 0
+          }
+          Err(e) => {
+            io_println(world, "system store (" + caps.backend + ") not usable here: " + e.message())
+            sys_ok = e == keyring::KeyringError::AccessDenied || e == keyring::KeyringError::BackendUnavailable
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  if file_ok && sys_ok {
+    0
+  } else {
+    1
+  }
+}

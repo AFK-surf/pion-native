@@ -1,0 +1,477 @@
+// Tests for `packages/keyring`: the file backend end to end (round trips of binary, empty and
+// 64 KiB secrets, updates, deletes, `exists`, strings), argument validation, names that look like
+// path traversal staying hashed inside the root, symbolic-link / FIFO / lax-mode attacks on
+// entries and on the root, policies the file backend cannot enforce (refused, nothing stored),
+// corrupt records, capabilities, and the system store's static policy matrix. The platform
+// store itself is never written here (CI must not touch a host keychain): the C suite's opt-in
+// probe and `e2e/threads` (`PION_KEYRING_SYSTEM_PROBE=1`) do that.
+
+extern "C" fn pion_keyring_test_platform() -> Int
+extern "C" fn pion_keyring_test_tmp_dir() -> Ptr
+extern "C" fn pion_keyring_test_free(p : Ptr) -> Unit
+extern "C" fn pion_keyring_test_rm_tree(path : Ptr) -> Int
+extern "C" fn pion_keyring_test_symlink(target : Ptr, link : Ptr) -> Int
+extern "C" fn pion_keyring_test_mkfifo(path : Ptr) -> Int
+extern "C" fn pion_keyring_test_mkdir(path : Ptr, mode : Int) -> Int
+extern "C" fn pion_keyring_test_chmod(path : Ptr, mode : Int) -> Int
+extern "C" fn pion_keyring_test_mode(path : Ptr) -> Int
+extern "C" fn pion_keyring_test_count(path : Ptr) -> Int
+extern "C" fn pion_keyring_test_write(path : Ptr, data : Ptr, len : Int64, mode : Int) -> Int
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ok_or_panic[T](r : Result[T, KeyringError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect_err[T](r : Result[T, KeyringError], want : KeyringError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected " + want.message() + ", got Ok")
+    Err(e) => {
+      if e != want {
+        panic(what + ": expected " + want.message() + ", got " + e.message())
+      }
+    }
+  }
+}
+
+// NUL-terminated copy of `s` for the C test helpers.
+fn cstr(s : String) -> Bytes {
+  let src = s.to_bytes()
+  let out = Bytes::new(src.length() + 1)
+  for i in 0..<src.length() {
+    out[i] = src[i]
+  }
+  out
+}
+
+fn b(s : String) -> Bytes {
+  s.to_bytes()
+}
+
+fn is_windows() -> Bool {
+  pion_keyring_test_platform() == 3
+}
+
+fn is_apple() -> Bool {
+  let p = pion_keyring_test_platform()
+  p == 2 || p == 5
+}
+
+fn tmp_dir() -> String {
+  let p = pion_keyring_test_tmp_dir()
+  if ptr_is_null(p) {
+    panic("tmp dir")
+  }
+  let s = cstr_to_str(p)
+  pion_keyring_test_free(p)
+  s
+}
+
+fn cleanup(dir : String) -> Unit {
+  let c = cstr(dir)
+  let _ = pion_keyring_test_rm_tree(bytes_data_ptr(c))
+  let _ = c.length()
+  expect(mode_of(dir) == -1, "cleanup left " + dir)
+}
+
+fn symlink(target : String, link : String) -> Unit {
+  let t = cstr(target)
+  let l = cstr(link)
+  let rc = pion_keyring_test_symlink(bytes_data_ptr(t), bytes_data_ptr(l))
+  let _ = t.length() + l.length()
+  expect(rc == 0, "symlink " + link)
+}
+
+fn mkfifo(path : String) -> Unit {
+  let c = cstr(path)
+  let rc = pion_keyring_test_mkfifo(bytes_data_ptr(c))
+  let _ = c.length()
+  expect(rc == 0, "mkfifo " + path)
+}
+
+fn mkdir(path : String, mode : Int) -> Unit {
+  let c = cstr(path)
+  let rc = pion_keyring_test_mkdir(bytes_data_ptr(c), mode)
+  let _ = c.length()
+  expect(rc == 0, "mkdir " + path)
+}
+
+fn chmod(path : String, mode : Int) -> Unit {
+  let c = cstr(path)
+  let rc = pion_keyring_test_chmod(bytes_data_ptr(c), mode)
+  let _ = c.length()
+  expect(rc == 0, "chmod " + path)
+}
+
+fn mode_of(path : String) -> Int {
+  let c = cstr(path)
+  let m = pion_keyring_test_mode(bytes_data_ptr(c))
+  let _ = c.length()
+  m
+}
+
+fn count(path : String) -> Int {
+  let c = cstr(path)
+  let n = pion_keyring_test_count(bytes_data_ptr(c))
+  let _ = c.length()
+  n
+}
+
+fn write_raw(path : String, data : Bytes, mode : Int) -> Unit {
+  let c = cstr(path)
+  let rc = pion_keyring_test_write(bytes_data_ptr(c), bytes_data_ptr(data), data.length().to_int64(), mode)
+  let _ = c.length() + data.length()
+  expect(rc == 0, "write " + path)
+}
+
+fn entry_path(root : String, service : String, account : String) -> String {
+  root + "/" + ok_or_panic(entry_name(service, account), "entry_name")
+}
+
+fn get_some(k : Keyring, service : String, account : String) -> Bytes {
+  match ok_or_panic(k.get(service, account), "get " + account) {
+    Some(b) => b
+    None => panic("get " + account + ": missing")
+  }
+}
+
+fn pattern(n : Int, seed : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = ((i * 131 + seed * 7 + (i >> 8)) & 255).to_byte()
+  }
+  b
+}
+
+fn all_policies() -> Array[AccessPolicy] {
+  [
+    AccessPolicy::Default,
+    AccessPolicy::WhenUnlockedThisDeviceOnly,
+    AccessPolicy::BiometryAny,
+    AccessPolicy::BiometryCurrentSet,
+    AccessPolicy::UserPresence,
+  ]
+}
+
+// ---------------------------------------------------------------------------------------------
+
+test "capabilities and policy matrix" {
+  let f = Keyring::file("/nonexistent-root")
+  expect(f.is_file(), "file kind")
+  expect(f.root_dir() == "/nonexistent-root", "root_dir")
+  let fc = f.capabilities()
+  expect(fc.backend == "file" || fc.backend == "file-dpapi", "file backend name " + fc.backend)
+  expect(fc.available && fc.persistent && !fc.biometry && !fc.hardware_isolation, "file caps")
+  ok_or_panic(f.supports(AccessPolicy::Default), "file Default")
+  for p in all_policies() {
+    if p != AccessPolicy::Default {
+      expect_err(f.supports(p), KeyringError::UnsupportedPolicy, "file policy")
+    }
+  }
+  let s = Keyring::system()
+  expect(!s.is_file() && s.root_dir() == "", "system kind")
+  let sc = capabilities()
+  expect(sc.backend.length() > 0, "system backend name")
+  expect(sc.persistent, "system persistent")
+  ok_or_panic(s.supports(AccessPolicy::Default), "system Default")
+  if is_apple() {
+    expect(sc.backend == "apple-keychain" && sc.biometry && sc.hardware_isolation, "apple caps")
+    for p in all_policies() {
+      ok_or_panic(s.supports(p), "apple policy")
+    }
+  } else {
+    expect(!sc.biometry, "biometry is Apple-only in v0.1")
+    expect_err(s.supports(AccessPolicy::BiometryAny), KeyringError::UnsupportedPolicy, "BiometryAny")
+    expect_err(s.supports(AccessPolicy::BiometryCurrentSet), KeyringError::UnsupportedPolicy, "BiometryCurrentSet")
+    expect_err(s.supports(AccessPolicy::UserPresence), KeyringError::UnsupportedPolicy, "UserPresence")
+    // Refused before any I/O: the host store is never touched.
+    expect_err(
+      set("pion-keyring-test", "bio", b("x"), policy=AccessPolicy::BiometryAny),
+      KeyringError::UnsupportedPolicy,
+      "system set BiometryAny",
+    )
+  }
+  expect_err(android_set_data_dir("/data/x"), KeyringError::InvalidArg, "android hook off-device")
+}
+
+test "error codes and messages" {
+  let all = [
+    KeyringError::NotFound,
+    KeyringError::InvalidArg,
+    KeyringError::AccessDenied,
+    KeyringError::AuthCanceled,
+    KeyringError::AuthFailed,
+    KeyringError::UnsupportedPolicy,
+    KeyringError::BackendUnavailable,
+    KeyringError::QuotaExceeded,
+    KeyringError::NoMemory,
+    KeyringError::IoError(5),
+    KeyringError::Internal,
+  ]
+  for i in 0..<all.length() {
+    expect(all[i].status() == -(i + 1), "status " + i.to_string())
+    expect(all[i].message().length() > 0, "message")
+  }
+  expect(KeyringError::IoError(28).os_code() == Some(28), "os_code")
+  expect(KeyringError::Internal.os_code() == None, "no os_code")
+}
+
+test "entry names are hashed, length-prefixed hex" {
+  let a = ok_or_panic(entry_name("a", "bc"), "a/bc")
+  let b = ok_or_panic(entry_name("ab", "c"), "ab/c")
+  expect(a != b, "length prefix")
+  expect(a == ok_or_panic(entry_name("a", "bc"), "again"), "deterministic")
+  expect(a.length() == 64, "64 hex")
+  let bytes = a.to_bytes()
+  for i in 0..<bytes.length() {
+    let c = bytes[i].to_int()
+    expect((c >= 48 && c <= 57) || (c >= 97 && c <= 102), "lowercase hex")
+  }
+  expect_err(entry_name("", "x"), KeyringError::InvalidArg, "empty service")
+}
+
+test "file backend round trips" {
+  if is_windows() {
+    return
+  }
+  let dir = tmp_dir()
+  let root = dir + "/store"
+  let k = Keyring::file(root)
+  // Missing root: absent, not an error; the first set creates it 0700.
+  expect(ok_or_panic(k.exists("svc", "alice"), "exists missing root") == false, "absent")
+  expect(ok_or_panic(k.get("svc", "alice"), "get missing root") == None, "None")
+  expect(ok_or_panic(k.delete("svc", "alice"), "delete missing root") == false, "false")
+  ok_or_panic(k.set("svc", "alice", b("hunter2")), "set")
+  expect(mode_of(root) == 448, "root 0700")
+  expect(mode_of(entry_path(root, "svc", "alice")) == 384, "entry 0600")
+  expect(get_some(k, "svc", "alice") == b("hunter2"), "get")
+  expect(ok_or_panic(k.exists("svc", "alice"), "exists") == true, "exists true")
+  expect(ok_or_panic(k.exists("svc", "bob"), "exists bob") == false, "other account")
+  expect(ok_or_panic(k.exists("svc2", "alice"), "exists svc2") == false, "other service")
+  // Update.
+  ok_or_panic(k.set("svc", "alice", b("correct horse battery staple")), "update")
+  expect(get_some(k, "svc", "alice") == b("correct horse battery staple"), "updated")
+  expect(count(root) == 1, "one file, no temporaries")
+  // Strings, including non-ASCII names.
+  ok_or_panic(k.set_string("服务", "🔑 user", "pässwörd ✓"), "set_string")
+  expect(ok_or_panic(k.get_string("服务", "🔑 user"), "get_string") == Some("pässwörd ✓"), "string")
+  expect(ok_or_panic(k.get_string("服务", "nobody"), "get_string none") == None, "string none")
+  // Empty and binary secrets.
+  ok_or_panic(k.set("svc", "empty", Bytes::new(0)), "empty")
+  expect(get_some(k, "svc", "empty").length() == 0, "empty back")
+  let bin = Bytes::new(256)
+  for i in 0..<256 {
+    bin[i] = i.to_byte()
+  }
+  ok_or_panic(k.set("svc", "bin", bin), "bin")
+  expect(get_some(k, "svc", "bin") == bin, "bin back")
+  expect_err(k.get_string("svc", "bin"), KeyringError::InvalidArg, "binary is not UTF-8")
+  // Largest secret, and one byte too many.
+  let big = pattern(MAX_SECRET, 3)
+  ok_or_panic(k.set("svc", "big", big), "big")
+  expect(get_some(k, "svc", "big") == big, "big back")
+  expect_err(k.set("svc", "big", pattern(MAX_SECRET + 1, 4)), KeyringError::QuotaExceeded, "too big")
+  expect(get_some(k, "svc", "big") == big, "too big left the old value")
+  // Delete.
+  for acct in ["alice", "empty", "bin", "big"] {
+    expect(ok_or_panic(k.delete("svc", acct), "delete " + acct) == true, "deleted " + acct)
+    expect(ok_or_panic(k.delete("svc", acct), "delete again " + acct) == false, "gone " + acct)
+    expect(ok_or_panic(k.get("svc", acct), "get deleted") == None, "None after delete")
+  }
+  expect(ok_or_panic(k.delete("服务", "🔑 user"), "delete string") == true, "deleted string")
+  expect(count(root) == 0, "root empty")
+  // Trailing separators are dropped.
+  let k2 = Keyring::file(root + "//")
+  ok_or_panic(k2.set("s", "a", b("v")), "trailing slash")
+  expect(get_some(k, "s", "a") == b("v"), "same root")
+  expect(ok_or_panic(k.delete("s", "a"), "delete trailing") == true, "trailing deleted")
+  // Missing parents are not created.
+  expect_err(Keyring::file(dir + "/no/such").set("s", "a", b("v")), KeyringError::NotFound, "missing parent")
+  cleanup(dir)
+}
+
+test "argument validation" {
+  if is_windows() {
+    return
+  }
+  let dir = tmp_dir()
+  let k = Keyring::file(dir)
+  let long = StringBuilder()
+  for _ in 0..<MAX_NAME {
+    long.write_byte(120.to_byte())
+  }
+  let n255 = long.to_string()
+  let n256 = n255 + "x"
+  expect_err(k.set("", "a", b("v")), KeyringError::InvalidArg, "empty service")
+  expect_err(k.set("s", "", b("v")), KeyringError::InvalidArg, "empty account")
+  expect_err(k.set(n256, "a", b("v")), KeyringError::InvalidArg, "long service")
+  expect_err(k.set("s", n256, b("v")), KeyringError::InvalidArg, "long account")
+  expect_err(k.get(n256, "a"), KeyringError::InvalidArg, "long get")
+  expect_err(k.exists("s", n256), KeyringError::InvalidArg, "long exists")
+  expect_err(k.delete(n256, "a"), KeyringError::InvalidArg, "long delete")
+  ok_or_panic(k.set(n255, n255, b("v")), "255 bytes is fine")
+  expect(ok_or_panic(k.delete(n255, n255), "delete 255") == true, "deleted 255")
+  // Embedded NUL and invalid UTF-8 (built byte by byte).
+  let nul = StringBuilder()
+  nul.write_byte(97.to_byte())
+  nul.write_byte(0.to_byte())
+  nul.write_byte(98.to_byte())
+  expect_err(k.set(nul.to_string(), "a", b("v")), KeyringError::InvalidArg, "NUL service")
+  expect_err(k.get("s", nul.to_string()), KeyringError::InvalidArg, "NUL account")
+  let bad = StringBuilder()
+  bad.write_byte(192.to_byte())
+  bad.write_byte(175.to_byte())
+  expect_err(k.set(bad.to_string(), "a", b("v")), KeyringError::InvalidArg, "overlong UTF-8")
+  // Prompt bounds.
+  let p = StringBuilder()
+  for _ in 0..<(MAX_PROMPT + 1) {
+    p.write_byte(112.to_byte())
+  }
+  expect_err(k.get("s", "a", prompt=p.to_string()), KeyringError::InvalidArg, "long prompt")
+  expect(ok_or_panic(k.get("s", "a", prompt="Unlock"), "prompt ok") == None, "prompt accepted")
+  // A root holding NUL.
+  expect_err(Keyring::file(nul.to_string()).set("s", "a", b("v")), KeyringError::InvalidArg, "NUL root")
+  expect_err(Keyring::file("").set("s", "a", b("v")), KeyringError::InvalidArg, "empty root")
+  expect(count(dir) == 0, "nothing written by rejected calls")
+  cleanup(dir)
+}
+
+test "path-like names stay hashed inside the root" {
+  if is_windows() {
+    return
+  }
+  let dir = tmp_dir()
+  let root = dir + "/root"
+  let k = Keyring::file(root)
+  let names = ["..", "../..", "../../../../etc/passwd", "/etc/passwd", "a/b(", ")..\\..\\x", ".", "~"]
+  for i in 0..<names.length() {
+    ok_or_panic(k.set(names[i], names[(i + 3) % names.length()], pattern(10, i)), "set " + names[i])
+  }
+  expect(count(root) == names.length(), "all inside root")
+  expect(count(dir) == 1, "nothing escaped the root")
+  for i in 0..<names.length() {
+    expect(get_some(k, names[i], names[(i + 3) % names.length()]) == pattern(10, i), "get " + names[i])
+    expect(ok_or_panic(k.delete(names[i], names[(i + 3) % names.length()]), "delete") == true, "deleted")
+  }
+  expect(count(root) == 0, "root empty")
+  cleanup(dir)
+}
+
+test "links, FIFOs, directories and lax modes are refused" {
+  if is_windows() {
+    return
+  }
+  let dir = tmp_dir()
+  let root = dir + "/root"
+  mkdir(root, 448)
+  let k = Keyring::file(root)
+  let victim = dir + "/victim"
+  write_raw(victim, b("do not touch"), 384)
+  // An entry replaced by a link to a file outside the root.
+  let link = entry_path(root, "svc", "link")
+  symlink(victim, link)
+  expect_err(k.get("svc", "link"), KeyringError::AccessDenied, "get link")
+  expect_err(k.exists("svc", "link"), KeyringError::AccessDenied, "exists link")
+  expect_err(k.delete("svc", "link"), KeyringError::AccessDenied, "delete link")
+  ok_or_panic(k.set("svc", "link", b("fresh")), "set replaces the link itself")
+  expect(mode_of(link) == 384, "regular 0600 entry")
+  expect(get_some(k, "svc", "link") == b("fresh"), "fresh")
+  expect(ok_or_panic(k.delete("svc", "link"), "delete fresh") == true, "deleted")
+  expect(mode_of(victim) == 384, "victim kept")
+  // A dangling link is never created through.
+  let dangling = entry_path(root, "svc", "dangle")
+  symlink(dir + "/ghost", dangling)
+  expect_err(k.get("svc", "dangle"), KeyringError::AccessDenied, "get dangling")
+  expect(mode_of(dir + "/ghost") == -1, "ghost not created")
+  cleanup(dir + "/root")
+  mkdir(root, 448)
+  // A FIFO never blocks a read.
+  mkfifo(entry_path(root, "svc", "fifo"))
+  expect_err(k.get("svc", "fifo"), KeyringError::AccessDenied, "get fifo")
+  expect_err(k.exists("svc", "fifo"), KeyringError::AccessDenied, "exists fifo")
+  expect_err(k.delete("svc", "fifo"), KeyringError::AccessDenied, "delete fifo")
+  // A directory in place of an entry.
+  mkdir(entry_path(root, "svc", "dir"), 448)
+  expect_err(k.get("svc", "dir"), KeyringError::AccessDenied, "get dir")
+  // A group-readable entry.
+  ok_or_panic(k.set("svc", "lax", b("v")), "set lax")
+  chmod(entry_path(root, "svc", "lax"), 420)
+  expect_err(k.get("svc", "lax"), KeyringError::AccessDenied, "get lax entry")
+  expect_err(k.exists("svc", "lax"), KeyringError::AccessDenied, "exists lax entry")
+  // The root as a link, as a lax directory, as a file.
+  let root_link = dir + "/rootlink"
+  symlink(root, root_link)
+  expect_err(Keyring::file(root_link).set("s", "a", b("v")), KeyringError::AccessDenied, "root link")
+  expect_err(Keyring::file(root_link + "/").get("s", "a"), KeyringError::AccessDenied, "root link/")
+  let lax = dir + "/lax"
+  mkdir(lax, 493)
+  expect_err(Keyring::file(lax).set("s", "a", b("v")), KeyringError::AccessDenied, "lax root")
+  expect(count(lax) == 0, "lax root untouched")
+  expect_err(Keyring::file(victim).set("s", "a", b("v")), KeyringError::AccessDenied, "file root")
+  cleanup(dir)
+}
+
+test "unsupported policies are refused, never downgraded" {
+  if is_windows() {
+    return
+  }
+  let dir = tmp_dir()
+  let k = Keyring::file(dir)
+  for p in all_policies() {
+    if p != AccessPolicy::Default {
+      expect_err(k.set("svc", "bio", b("v"), policy=p), KeyringError::UnsupportedPolicy, "file policy")
+      expect_err(k.set_string("svc", "bio", "v", policy=p), KeyringError::UnsupportedPolicy, "string policy")
+    }
+  }
+  expect(ok_or_panic(k.exists("svc", "bio"), "exists") == false, "nothing stored")
+  expect(count(dir) == 0, "no file")
+  ok_or_panic(k.set("svc", "bio", b("keep")), "default")
+  expect_err(
+    k.set("svc", "bio", b("new!"), policy=AccessPolicy::BiometryCurrentSet),
+    KeyringError::UnsupportedPolicy,
+    "stronger policy",
+  )
+  expect(get_some(k, "svc", "bio") == b("keep"), "old value kept")
+  cleanup(dir)
+}
+
+test "corrupt and foreign records" {
+  if is_windows() {
+    return
+  }
+  let dir = tmp_dir()
+  let k = Keyring::file(dir)
+  ok_or_panic(k.set("svc", "a", b("secret-a")), "set a")
+  // Truncated, garbage and empty records are Internal, never a wrong secret.
+  write_raw(entry_path(dir, "svc", "c"), b("PKR1"), 384)
+  expect_err(k.get("svc", "c"), KeyringError::Internal, "truncated")
+  write_raw(entry_path(dir, "svc", "c"), pattern(64, 9), 384)
+  expect_err(k.get("svc", "c"), KeyringError::Internal, "garbage")
+  write_raw(entry_path(dir, "svc", "c"), Bytes::new(0), 384)
+  expect_err(k.get("svc", "c"), KeyringError::Internal, "empty")
+  expect(ok_or_panic(k.exists("svc", "c"), "exists corrupt") == true, "metadata only")
+  expect(ok_or_panic(k.delete("svc", "c"), "delete corrupt") == true, "removable")
+  // Overwriting a corrupt record heals it.
+  write_raw(entry_path(dir, "svc", "c"), pattern(40, 2), 384)
+  ok_or_panic(k.set("svc", "c", b("secret-c")), "set c")
+  expect(get_some(k, "svc", "c") == b("secret-c"), "c healed")
+  expect(get_some(k, "svc", "a") == b("secret-a"), "a untouched")
+  cleanup(dir)
+}
+
+test "zeroize" {
+  let b = pattern(100, 1)
+  zeroize(b)
+  for i in 0..<100 {
+    expect(b[i].to_int() == 0, "zeroed")
+  }
+  zeroize(Bytes::new(0))
+}

@@ -1,0 +1,611 @@
+// OS secret storage for Pion, with no UI dependency: the macOS / iOS Keychain, the Windows
+// Credential Manager, the Android Keystore (JNI) and a private-directory file backend for
+// Linux, headless hosts and tests (`native/pion_keyring.c`). `Keyring::system()` is the
+// platform store, `Keyring::file(root)` a `0700` directory of `0600` records written atomically
+// on every platform. An `AccessPolicy` a backend cannot enforce is refused with
+// `UnsupportedPolicy` (or `BackendUnavailable`), never silently downgraded.
+//
+// Secrets are `Bytes` (any bytes, up to `MAX_SECRET`), with `String` conveniences. Every native
+// copy of a secret is zeroed before it is freed; `zeroize` wipes a caller's own buffer. No
+// secret ever appears in an error. A `Keyring` holds no native handle (just the backend kind and
+// the file root), so it is a plain immutable, `Send` value.
+
+extern "C" fn pion_keyring_set(
+  backend : Int,
+  root : Ptr,
+  root_len : Int64,
+  service : Ptr,
+  service_len : Int64,
+  account : Ptr,
+  account_len : Int64,
+  secret : Ptr,
+  secret_len : Int64,
+  policy : Int,
+  prompt : Ptr,
+  prompt_len : Int64,
+) -> Int
+extern "C" fn pion_keyring_get(
+  backend : Int,
+  root : Ptr,
+  root_len : Int64,
+  service : Ptr,
+  service_len : Int64,
+  account : Ptr,
+  account_len : Int64,
+  prompt : Ptr,
+  prompt_len : Int64,
+  out_len : Ptr,
+  out_status : Ptr,
+) -> Ptr
+extern "C" fn pion_keyring_delete(
+  backend : Int,
+  root : Ptr,
+  root_len : Int64,
+  service : Ptr,
+  service_len : Int64,
+  account : Ptr,
+  account_len : Int64,
+) -> Int
+extern "C" fn pion_keyring_exists(
+  backend : Int,
+  root : Ptr,
+  root_len : Int64,
+  service : Ptr,
+  service_len : Int64,
+  account : Ptr,
+  account_len : Int64,
+) -> Int
+extern "C" fn pion_keyring_policy_status(backend : Int, policy : Int) -> Int
+extern "C" fn pion_keyring_capabilities(backend : Int) -> Int
+extern "C" fn pion_keyring_backend_name(backend : Int) -> Ptr
+extern "C" fn pion_keyring_last_os_error() -> Int64
+extern "C" fn pion_keyring_secure_zero(p : Ptr, len : Int64) -> Unit
+extern "C" fn pion_keyring_free(p : Ptr, len : Int64) -> Unit
+extern "C" fn pion_keyring_android_set_data_dir(dir : Ptr, dir_len : Int64) -> Int
+extern "C" fn pion_keyring_entry_name(
+  service : Ptr,
+  service_len : Int64,
+  account : Ptr,
+  account_len : Int64,
+  out : Ptr,
+) -> Int
+
+/// Longest `service` / `account` name in UTF-8 bytes.
+pub let MAX_NAME : Int = 255
+
+/// Longest authentication prompt in UTF-8 bytes.
+pub let MAX_PROMPT : Int = 1024
+
+/// Largest secret in bytes (the Windows Credential Manager stops at 2,560: `QuotaExceeded`).
+pub let MAX_SECRET : Int = 65536
+
+let BACKEND_SYSTEM : Int = 0
+let BACKEND_FILE : Int = 1
+
+let E_NOT_FOUND : Int = -1
+let E_INVALID_ARG : Int = -2
+let E_ACCESS_DENIED : Int = -3
+let E_AUTH_CANCELED : Int = -4
+let E_AUTH_FAILED : Int = -5
+let E_UNSUPPORTED_POLICY : Int = -6
+let E_BACKEND_UNAVAILABLE : Int = -7
+let E_QUOTA_EXCEEDED : Int = -8
+let E_NOMEM : Int = -9
+let E_IO : Int = -10
+let E_INTERNAL : Int = -11
+
+let CAP_AVAILABLE : Int = 1
+let CAP_BIOMETRY : Int = 2
+let CAP_HARDWARE_ISOLATION : Int = 4
+let CAP_PERSISTENT : Int = 8
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// A keyring failure. None of them carries secret material.
+#derive(Eq)
+pub enum KeyringError {
+  /// No such entry (only where absence is an error; `get` / `delete` / `exists` report it as
+  /// `None` / `false`).
+  NotFound
+  /// Empty, over-long, NUL-holding or invalid UTF-8 `service` / `account` / `prompt`, a bad
+  /// root path, or (`get_string`) a secret that is not UTF-8.
+  InvalidArg
+  /// The OS refused: a locked keychain, a foreign ACL, or (file backend) a symbolic link,
+  /// FIFO, directory or group/other-accessible file where a private entry or root belongs.
+  AccessDenied
+  /// The user dismissed a biometric / passcode prompt.
+  AuthCanceled
+  /// Authentication failed, or the key was invalidated (biometry re-enrolled).
+  AuthFailed
+  /// This backend cannot enforce the requested `AccessPolicy` (it is never downgraded).
+  UnsupportedPolicy
+  /// The backend exists but not for this process (missing keychain entitlement, no JVM or
+  /// data directory registered on Android, no `HOME` on Linux, ...).
+  BackendUnavailable
+  /// The secret is too large for the backend, or the disk / quota is full.
+  QuotaExceeded
+  NoMemory
+  /// An OS error without a variant of its own: `errno`, `GetLastError()` or `OSStatus`.
+  IoError(Int)
+  /// A corrupt record or an unexpected platform failure.
+  Internal
+}
+
+fn error_from_status(rc : Int) -> KeyringError {
+  if rc == E_NOT_FOUND {
+    KeyringError::NotFound
+  } else if rc == E_INVALID_ARG {
+    KeyringError::InvalidArg
+  } else if rc == E_ACCESS_DENIED {
+    KeyringError::AccessDenied
+  } else if rc == E_AUTH_CANCELED {
+    KeyringError::AuthCanceled
+  } else if rc == E_AUTH_FAILED {
+    KeyringError::AuthFailed
+  } else if rc == E_UNSUPPORTED_POLICY {
+    KeyringError::UnsupportedPolicy
+  } else if rc == E_BACKEND_UNAVAILABLE {
+    KeyringError::BackendUnavailable
+  } else if rc == E_QUOTA_EXCEEDED {
+    KeyringError::QuotaExceeded
+  } else if rc == E_NOMEM {
+    KeyringError::NoMemory
+  } else if rc == E_IO {
+    // Read on the thread that got the status, right after the call.
+    KeyringError::IoError(pion_keyring_last_os_error().to_int())
+  } else {
+    KeyringError::Internal
+  }
+}
+
+/// The native status code of this error (`IoError` maps to the generic I/O status).
+pub fn KeyringError::status(self : KeyringError) -> Int {
+  match self {
+    NotFound => E_NOT_FOUND
+    InvalidArg => E_INVALID_ARG
+    AccessDenied => E_ACCESS_DENIED
+    AuthCanceled => E_AUTH_CANCELED
+    AuthFailed => E_AUTH_FAILED
+    UnsupportedPolicy => E_UNSUPPORTED_POLICY
+    BackendUnavailable => E_BACKEND_UNAVAILABLE
+    QuotaExceeded => E_QUOTA_EXCEEDED
+    NoMemory => E_NOMEM
+    IoError(_) => E_IO
+    Internal => E_INTERNAL
+  }
+}
+
+/// The OS error code of an `IoError`.
+pub fn KeyringError::os_code(self : KeyringError) -> Option[Int] {
+  match self {
+    IoError(code) => Some(code)
+    _ => None
+  }
+}
+
+/// Human-readable description (never includes a name or a secret).
+pub fn KeyringError::message(self : KeyringError) -> String {
+  match self {
+    NotFound => "no such keyring entry"
+    InvalidArg => "invalid keyring argument"
+    AccessDenied => "access to the keyring entry was denied"
+    AuthCanceled => "authentication was canceled"
+    AuthFailed => "authentication failed"
+    UnsupportedPolicy => "the keyring backend cannot enforce this access policy"
+    BackendUnavailable => "the keyring backend is unavailable in this process"
+    QuotaExceeded => "keyring quota exceeded (secret too large or storage full)"
+    NoMemory => "out of memory"
+    IoError(code) => "keyring I/O error " + code.to_string()
+    Internal => "corrupt keyring record or internal keyring error"
+  }
+}
+
+fn status_unit(rc : Int) -> Result[Unit, KeyringError] {
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+fn status_bool(rc : Int) -> Result[Bool, KeyringError] {
+  if rc >= 0 {
+    Ok(rc > 0)
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Access policies and capabilities
+// ---------------------------------------------------------------------------------------------
+
+/// How a stored secret is protected.
+#derive(Eq)
+pub enum AccessPolicy {
+  /// Readable once the device was unlocked after boot, this device only
+  /// (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` / the user's DPAPI / a `0600` file).
+  Default
+  /// Readable only while the device is unlocked, this device only.
+  WhenUnlockedThisDeviceOnly
+  /// Any enrolled biometric (Touch ID / Face ID) for every read.
+  BiometryAny
+  /// The biometrics enrolled now; re-enrolling invalidates the entry.
+  BiometryCurrentSet
+  /// A biometric or the device passcode for every read.
+  UserPresence
+}
+
+fn policy_code(p : AccessPolicy) -> Int {
+  match p {
+    Default => 0
+    WhenUnlockedThisDeviceOnly => 1
+    BiometryAny => 2
+    BiometryCurrentSet => 3
+    UserPresence => 4
+  }
+}
+
+/// What a backend can do on this platform.
+pub struct Capabilities {
+  /// "apple-keychain", "windows-credential-manager", "android-keystore", "file" or
+  /// "file-dpapi" (the Windows file backend).
+  pub backend : String
+  /// Usable now (Android: a JVM and a data directory were registered).
+  pub available : Bool
+  /// The biometric / user-presence policies are wired (Apple platforms in v0.1).
+  pub biometry : Bool
+  /// Keys live in a Secure Enclave / TEE.
+  pub hardware_isolation : Bool
+  /// Entries survive process restarts.
+  pub persistent : Bool
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keyring
+// ---------------------------------------------------------------------------------------------
+
+/// A secret store: the platform's (`system`) or a private directory (`file`). Every method
+/// is thread-safe; a `Keyring` is an immutable `Send` value.
+pub struct Keyring {
+  priv kind : Int
+  priv root : String
+}
+
+/// The platform store (Keychain / Credential Manager / Android Keystore / on Linux the file
+/// backend under `$XDG_DATA_HOME/pion-keyring` or `~/.local/share/pion-keyring`).
+pub fn Keyring::system() -> Keyring {
+  Keyring::{ kind: BACKEND_SYSTEM, root: "" }
+}
+
+/// The file backend rooted at `root` (created `0700` when missing; it must be a directory
+/// owned by this user with no group / other access). It never touches the host keychain, so it
+/// suits tests, CI and headless services; it supports `AccessPolicy::Default` only.
+pub fn Keyring::file(root : String) -> Keyring {
+  Keyring::{ kind: BACKEND_FILE, root }
+}
+
+/// True for a file-backend keyring.
+pub fn Keyring::is_file(self : Keyring) -> Bool {
+  self.kind == BACKEND_FILE
+}
+
+/// The file backend's root directory ("" for the system store).
+pub fn Keyring::root_dir(self : Keyring) -> String {
+  self.root
+}
+
+/// The backend's capabilities on this platform.
+pub fn Keyring::capabilities(self : Keyring) -> Capabilities {
+  let caps = pion_keyring_capabilities(self.kind)
+  Capabilities::{
+    backend: cstr_to_str(pion_keyring_backend_name(self.kind)),
+    available: (caps & CAP_AVAILABLE) != 0,
+    biometry: (caps & CAP_BIOMETRY) != 0,
+    hardware_isolation: (caps & CAP_HARDWARE_ISOLATION) != 0,
+    persistent: (caps & CAP_PERSISTENT) != 0,
+  }
+}
+
+/// `Ok` when this backend can enforce `policy` here, else `UnsupportedPolicy` (static: whether
+/// this process has the entitlement it needs shows only when storing).
+pub fn Keyring::supports(self : Keyring, policy : AccessPolicy) -> Result[Unit, KeyringError] {
+  status_unit(pion_keyring_policy_status(self.kind, policy_code(policy)))
+}
+
+/// Stores `secret` under (`service`, `account`) with `policy`, replacing any previous value and
+/// its policy. A policy the backend cannot enforce is `Err(UnsupportedPolicy)` (or
+/// `Err(BackendUnavailable)`), and nothing is stored.
+pub fn Keyring::set(
+  self : Keyring,
+  service : String,
+  account : String,
+  secret : Bytes,
+  policy : AccessPolicy = AccessPolicy::Default,
+  prompt : String = "",
+) -> Result[Unit, KeyringError] {
+  status_unit(self.set_status(service, account, secret, policy, prompt))
+}
+
+/// `set` returning the raw status (0 or a negative `KeyringError::status`).
+pub fn Keyring::set_status(
+  self : Keyring,
+  service : String,
+  account : String,
+  secret : Bytes,
+  policy : AccessPolicy,
+  prompt : String,
+) -> Int {
+  let rc = pion_keyring_set(
+    self.kind,
+    str_data_ptr(self.root),
+    self.root.length().to_int64(),
+    str_data_ptr(service),
+    service.length().to_int64(),
+    str_data_ptr(account),
+    account.length().to_int64(),
+    bytes_data_ptr(secret),
+    secret.length().to_int64(),
+    policy_code(policy),
+    str_data_ptr(prompt),
+    prompt.length().to_int64(),
+  )
+  let _ = self.root.length() + service.length() + account.length() + secret.length() + prompt.length()
+  rc
+}
+
+/// Stores the UTF-8 bytes of `secret` (the temporary copy is zeroed afterwards; the `String`
+/// itself is the caller's).
+pub fn Keyring::set_string(
+  self : Keyring,
+  service : String,
+  account : String,
+  secret : String,
+  policy : AccessPolicy = AccessPolicy::Default,
+  prompt : String = "",
+) -> Result[Unit, KeyringError] {
+  let b = secret.to_bytes()
+  let rc = self.set_status(service, account, b, policy, prompt)
+  zeroize(b)
+  status_unit(rc)
+}
+
+/// The secret, `Ok(None)` when there is no entry. A protected entry may show the platform's
+/// authentication UI with `prompt` (Apple: `kSecUseOperationPrompt`); a dismissed prompt is
+/// `Err(AuthCanceled)`, a refused one `Err(AccessDenied)` / `Err(AuthFailed)`.
+pub fn Keyring::get(
+  self : Keyring,
+  service : String,
+  account : String,
+  prompt : String = "",
+) -> Result[Option[Bytes], KeyringError] {
+  let outs = ptr_alloc(16L)
+  ptr_write_i64(outs, 0L, 0L)
+  ptr_write_i64(outs, 8L, 0L)
+  let p = pion_keyring_get(
+    self.kind,
+    str_data_ptr(self.root),
+    self.root.length().to_int64(),
+    str_data_ptr(service),
+    service.length().to_int64(),
+    str_data_ptr(account),
+    account.length().to_int64(),
+    str_data_ptr(prompt),
+    prompt.length().to_int64(),
+    outs,
+    ptr_offset(outs, 8L),
+  )
+  let _ = self.root.length() + service.length() + account.length() + prompt.length()
+  let n = ptr_read_i64(outs, 0L)
+  let st = ptr_read_i32(outs, 8L)
+  ptr_free(outs)
+  if ptr_is_null(p) {
+    if st == E_NOT_FOUND {
+      return Ok(None)
+    }
+    return Err(error_from_status(if st < 0 { st } else { E_INTERNAL }))
+  }
+  let b = if n > 0L {
+    bytes_from_ptr(p, n.to_int())
+  } else {
+    Bytes::new(0)
+  }
+  pion_keyring_free(p, n)
+  Ok(Some(b))
+}
+
+/// `get` decoding the secret as UTF-8 (`Err(InvalidArg)` when it is not; the intermediate
+/// bytes are zeroed either way).
+pub fn Keyring::get_string(
+  self : Keyring,
+  service : String,
+  account : String,
+  prompt : String = "",
+) -> Result[Option[String], KeyringError] {
+  match self.get(service, account, prompt) {
+    Ok(Some(b)) => {
+      if !utf8_valid(b) {
+        zeroize(b)
+        return Err(KeyringError::InvalidArg)
+      }
+      let sb = StringBuilder::with_capacity(b.length())
+      sb.write_bytes(b)
+      zeroize(b)
+      Ok(Some(sb.to_string()))
+    }
+    Ok(None) => Ok(None)
+    Err(e) => Err(e)
+  }
+}
+
+/// Removes the entry: `Ok(true)` when one was removed, `Ok(false)` when there was none.
+/// Never prompts. The file backend zeroes the record after unlinking it.
+pub fn Keyring::delete(self : Keyring, service : String, account : String) -> Result[Bool, KeyringError] {
+  let rc = pion_keyring_delete(
+    self.kind,
+    str_data_ptr(self.root),
+    self.root.length().to_int64(),
+    str_data_ptr(service),
+    service.length().to_int64(),
+    str_data_ptr(account),
+    account.length().to_int64(),
+  )
+  let _ = self.root.length() + service.length() + account.length()
+  status_bool(rc)
+}
+
+/// Whether the entry exists, without reading the secret or prompting (Apple: attributes only
+/// with authentication UI refused; file backend and Android: `fstatat`; Windows reads the
+/// credential without UI).
+pub fn Keyring::exists(self : Keyring, service : String, account : String) -> Result[Bool, KeyringError] {
+  let rc = pion_keyring_exists(
+    self.kind,
+    str_data_ptr(self.root),
+    self.root.length().to_int64(),
+    str_data_ptr(service),
+    service.length().to_int64(),
+    str_data_ptr(account),
+    account.length().to_int64(),
+  )
+  let _ = self.root.length() + service.length() + account.length()
+  status_bool(rc)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The platform store, as free functions
+// ---------------------------------------------------------------------------------------------
+
+/// `Keyring::system().set(...)`.
+pub fn set(
+  service : String,
+  account : String,
+  secret : Bytes,
+  policy : AccessPolicy = AccessPolicy::Default,
+  prompt : String = "",
+) -> Result[Unit, KeyringError] {
+  Keyring::system().set(service, account, secret, policy=policy, prompt=prompt)
+}
+
+/// `Keyring::system().set_string(...)`.
+pub fn set_string(
+  service : String,
+  account : String,
+  secret : String,
+  policy : AccessPolicy = AccessPolicy::Default,
+  prompt : String = "",
+) -> Result[Unit, KeyringError] {
+  Keyring::system().set_string(service, account, secret, policy=policy, prompt=prompt)
+}
+
+/// `Keyring::system().get(...)`.
+pub fn get(service : String, account : String, prompt : String = "") -> Result[Option[Bytes], KeyringError] {
+  Keyring::system().get(service, account, prompt=prompt)
+}
+
+/// `Keyring::system().get_string(...)`.
+pub fn get_string(service : String, account : String, prompt : String = "") -> Result[Option[String], KeyringError] {
+  Keyring::system().get_string(service, account, prompt=prompt)
+}
+
+/// `Keyring::system().delete(...)`.
+pub fn delete(service : String, account : String) -> Result[Bool, KeyringError] {
+  Keyring::system().delete(service, account)
+}
+
+/// `Keyring::system().exists(...)`.
+pub fn exists(service : String, account : String) -> Result[Bool, KeyringError] {
+  Keyring::system().exists(service, account)
+}
+
+/// `Keyring::system().capabilities()`.
+pub fn capabilities() -> Capabilities {
+  Keyring::system().capabilities()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Overwrites `b` with zeros in a way the C compiler may not elide (`memset_s` /
+/// `explicit_bzero` / `SecureZeroMemory`).
+pub fn zeroize(b : Bytes) -> Unit {
+  pion_keyring_secure_zero(bytes_data_ptr(b), b.length().to_int64())
+  let _ = b.length()
+}
+
+/// Android only: the app-private directory (e.g. `Context.getNoBackupFilesDir()`) under which
+/// `pion-keyring/` holds the encrypted records. The host must also hand the `JavaVM` to
+/// `pion_keyring_android_register_vm` from C. `Err(InvalidArg)` on other platforms.
+pub fn android_set_data_dir(dir : String) -> Result[Unit, KeyringError] {
+  let rc = pion_keyring_android_set_data_dir(str_data_ptr(dir), dir.length().to_int64())
+  let _ = dir.length()
+  status_unit(rc)
+}
+
+/// The 64-character hex name of the file-backend record of (`service`, `account`): the
+/// SHA-256 of the length-prefixed pair, so no name can reach outside the root.
+pub fn entry_name(service : String, account : String) -> Result[String, KeyringError] {
+  let out = ptr_alloc(65L)
+  let rc = pion_keyring_entry_name(
+    str_data_ptr(service),
+    service.length().to_int64(),
+    str_data_ptr(account),
+    account.length().to_int64(),
+    out,
+  )
+  let _ = service.length() + account.length()
+  if rc != 0 {
+    ptr_free(out)
+    return Err(error_from_status(rc))
+  }
+  let s = cstr_to_str(out)
+  ptr_free(out)
+  Ok(s)
+}
+
+// Strict UTF-8 (no overlongs, surrogates or code points past U+10FFFF).
+fn utf8_valid(b : Bytes) -> Bool {
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int()
+    if c < 128 {
+      i = i + 1
+      continue
+    }
+    let mut need = 0
+    let mut cp = 0
+    if c >= 194 && c <= 223 {
+      need = 1
+      cp = c & 31
+    } else if c >= 224 && c <= 239 {
+      need = 2
+      cp = c & 15
+    } else if c >= 240 && c <= 244 {
+      need = 3
+      cp = c & 7
+    } else {
+      return false
+    }
+    if n - i - 1 < need {
+      return false
+    }
+    for k in 1..=need {
+      let d = b[i + k].to_int()
+      if (d & 192) != 128 {
+        return false
+      }
+      cp = (cp << 6) | (d & 63)
+    }
+    if need == 2 && (cp < 2048 || (cp >= 55296 && cp <= 57343)) {
+      return false
+    }
+    if need == 3 && (cp < 65536 || cp > 1114111) {
+      return false
+    }
+    i = i + need + 1
+  }
+  true
+}

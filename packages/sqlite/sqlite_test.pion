@@ -2,9 +2,8 @@ extern "C" fn pion_sqlite_test_tmp_dir(out_len : Ptr) -> Ptr
 extern "C" fn pion_sqlite_test_cleanup_db(dir : Ptr, db_path : Ptr) -> Unit
 
 fn make_tmp_db(name : String) -> (String, String) {
-  let out_len = ptr_alloc(8L)
-  ptr_write_i64(out_len, 0L, 0L)
-  let p = pion_sqlite_test_tmp_dir(out_len)
+  let out_len = Bytes::new(8)
+  let p = pion_sqlite_test_tmp_dir(bytes_data_ptr(out_len))
   let b = take_c_bytes(p, out_len)
   let dir = bytes_to_str(b)
   if dir.length() == 0 {
@@ -806,4 +805,601 @@ test "multiple simultaneous connections and interleaved statements stay isolated
   unwrap_ok(r_stmt2.finalize())
   unwrap_ok(reader.close())
   cleanup_tmp_db(dir, path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.2.0
+// ---------------------------------------------------------------------------------------------
+
+let ENDLESS : String = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT max(x) FROM r"
+
+fn unwrap_rows(res : Result[BinaryRows, SqliteError]) -> BinaryRows {
+  match res {
+    Ok(v) => v
+    Err(e) => panic("unexpected rows error (" + e.code.to_string() + "): " + e.message)
+  }
+}
+
+fn unwrap_cache(res : Result[CacheStatus, SqliteError]) -> CacheStatus {
+  match res {
+    Ok(v) => v
+    Err(e) => panic("unexpected cache_status error (" + e.code.to_string() + "): " + e.message)
+  }
+}
+
+fn unwrap_status(res : Result[StmtStatus, SqliteError]) -> StmtStatus {
+  match res {
+    Ok(v) => v
+    Err(e) => panic("unexpected stmt status error (" + e.code.to_string() + "): " + e.message)
+  }
+}
+
+fn unwrap_outcome(res : Result[BudgetOutcome, SqliteError]) -> BudgetOutcome {
+  match res {
+    Ok(v) => v
+    Err(e) => panic("unexpected budget error (" + e.code.to_string() + "): " + e.message)
+  }
+}
+
+fn bin_i64(db : Db, sql : String) -> Int64 {
+  let st = unwrap_stmt(db.prepare(sql))
+  let rows = unwrap_rows(st.query_all_binary())
+  unwrap_ok(st.finalize())
+  match rows.int64(0, 0) {
+    Some(v) => v
+    None => panic("not an integer: " + sql)
+  }
+}
+
+fn drained(db : Db) -> Int64 {
+  unwrap_i64(db.drain_commits())
+}
+
+fn is_preempted(p : Option[Preempted], want : Preempted) -> Bool {
+  match p {
+    Some(x) => x == want
+    None => false
+  }
+}
+
+fn le_bytes(v : Int64, n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = ((v >> (8 * i).to_int64()) & 0xFFL).to_int().to_byte()
+  }
+  b
+}
+
+fn concat_all(parts : Array[Bytes]) -> Bytes {
+  let mut n = 0
+  for p in parts {
+    n = n + p.length()
+  }
+  let out = Bytes::new(n)
+  let mut off = 0
+  for p in parts {
+    p.blit_to(out, 0, off, p.length())
+    off = off + p.length()
+  }
+  out
+}
+
+fn byte1(v : Int) -> Bytes {
+  let b = Bytes::new(1)
+  b[0] = v.to_byte()
+  b
+}
+
+test "v0.2 commit hook counts real commits only; cache status sees dirty pages and misses" {
+  let (dir, path) = make_tmp_db("meter.db")
+  let db = unwrap_db(Db::open(path))
+  unwrap_ok(db.exec_all("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL"))
+  unwrap_ok(db.pragma_set("secure_delete", "OFF"))
+  expect(unwrap_i64(db.pragma_int("secure_delete")) == 0L, "secure_delete off")
+  match db.pragma_text("journal_mode") {
+    Ok(m) => expect(m == "wal", "journal_mode wal, got " + m)
+    Err(e) => panic(e.message)
+  }
+  unwrap_ok(db.exec_all("CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT)"))
+  let _ = drained(db)
+  let _ = unwrap_cache(db.cache_status(reset=true))
+  let empty = unwrap_cache(db.cache_status())
+  expect(empty.writes == 0L && empty.misses == 0L && empty.used_bytes > 0L, "reset counters")
+
+  expect(bin_i64(db, "SELECT count(*) FROM t") == 0L, "empty")
+  expect(drained(db) == 0L, "read-only: no commit")
+  expect(unwrap_cache(db.cache_status()).writes == 0L, "read-only: no dirty page")
+
+  for _ in 0..<3 {
+    unwrap_ok(db.exec("INSERT INTO t (v) VALUES ('auto')"))
+  }
+  expect(drained(db) == 3L, "3 autocommit inserts")
+  expect(drained(db) == 0L, "drained")
+  let auto = unwrap_cache(db.cache_status())
+  expect(auto.writes > 0L, "dirty pages written")
+
+  let ins = unwrap_stmt(db.prepare("INSERT INTO t (v) VALUES (?)"))
+  let p = Params::new()
+  let mut tx_err = false
+  match
+  db.transaction(fn(d : Db) -> Result[Unit, SqliteError] {
+    for i in 0..<200 {
+      match ins.execute(params=p.clear().push_text("row-" + i.to_string())) {
+        Ok(n) => expect(n == 1L, "one change")
+        Err(e) => return Err(e)
+      }
+    }
+    let _ = d
+    Ok(())
+  }) {
+    Ok(_) => ()
+    Err(_) => tx_err = true
+  }
+  expect(!tx_err, "tx ok")
+  expect(drained(db) == 1L, "explicit tx: one commit")
+  let tx = unwrap_cache(db.cache_status())
+  expect(tx.delta(auto).writes > 0L, "explicit tx wrote more pages")
+
+  unwrap_ok(db.exec_all("BEGIN; INSERT INTO t (v) VALUES ('rb'); ROLLBACK"))
+  expect(drained(db) == 0L, "rollback does not count")
+  let sp = db.savepoint("outer", fn(d : Db) -> Result[Unit, SqliteError] {
+    d.exec("INSERT INTO t (v) VALUES ('sp')")
+  })
+  unwrap_ok(sp)
+  expect(drained(db) == 1L, "released savepoint commits once")
+  expect(bin_i64(db, "SELECT count(*) FROM t") == 204L, "rows")
+  unwrap_ok(ins.finalize())
+  unwrap_ok(db.close())
+
+  let db2 = unwrap_db(Db::open(path))
+  expect(bin_i64(db2, "SELECT sum(length(v)) FROM t") > 0L, "read")
+  let c1 = unwrap_cache(db2.cache_status())
+  expect(c1.misses > 0L, "a fresh connection misses the cache")
+  match db2.db_status(DBSTATUS_CACHE_MISS) {
+    Ok((cur, _)) => expect(cur == c1.misses, "db_status agrees")
+    Err(e) => panic(e.message)
+  }
+  unwrap_ok(db2.close())
+  expect_err_code(db2.drain_commits(), SQLITE_MISUSE, "drain after close")
+  expect_err_code(db2.cache_status(), SQLITE_MISUSE, "cache_status after close")
+  cleanup_tmp_db(dir, path)
+}
+
+test "v0.2 stmt status: full scan vs index seek vs sort, in one call" {
+  let db = unwrap_db(Db::open_in_memory())
+  unwrap_ok(
+    db.exec_all(
+      "CREATE TABLE s (id INTEGER PRIMARY KEY, a INTEGER, b TEXT); INSERT INTO s (a, b) WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 500) SELECT i % 37, 'v' || i FROM r",
+    ),
+  )
+  let scan = unwrap_stmt(db.prepare("SELECT count(*) FROM s WHERE a = 5"))
+  let _ = unwrap_step(scan.step())
+  let st = unwrap_status(scan.status())
+  expect(st.vm_steps > 500L && st.fullscan_steps >= 499L && st.sorts == 0L, "full scan counted")
+  let _ = unwrap_status(scan.status(reset=true))
+  expect(unwrap_status(scan.status()).vm_steps == 0L, "reset")
+  unwrap_ok(scan.finalize())
+
+  let seek = unwrap_stmt(db.prepare("SELECT b FROM s WHERE id = ?"))
+  let buf = QueryBuffer::new()
+  let rows = unwrap_rows(
+    seek.query_all_binary_into(buf, params=Params::new().push_int64(250L), status=true),
+  )
+  match rows.string(0, 0) {
+    Some(s) => expect(s == "v250", "seek value")
+    None => panic("seek text")
+  }
+  let info = buf.info()
+  expect(info.rows == 1L && info.vm_steps > 0L && info.vm_steps < 50L, "seek steps")
+  expect(info.fullscan_steps == 0L && info.sorts == 0L, "seek: no scan, no sort")
+  unwrap_ok(seek.finalize())
+
+  let sorted = unwrap_stmt(db.prepare("SELECT b FROM s ORDER BY a DESC, b"))
+  let all = unwrap_rows(sorted.query_all_binary_into(buf, status=true))
+  expect(all.rows() == 500, "500 rows")
+  expect(buf.info().sorts >= 1L && buf.info().fullscan_steps >= 499L, "sorted")
+  expect(unwrap_status(sorted.status()).vm_steps == 0L, "status reset by default")
+  unwrap_ok(sorted.finalize())
+  expect_err_code(sorted.status(), SQLITE_MISUSE, "status after finalize")
+  unwrap_ok(db.close())
+}
+
+test "v0.2 budget: steps, deadline, yield, pass-through, disarm, and rollback of interrupted writes" {
+  let db = unwrap_db(Db::open_in_memory())
+  unwrap_ok(db.exec("CREATE TABLE t (k TEXT)"))
+  let endless = unwrap_stmt(db.prepare(ENDLESS))
+  let buf = QueryBuffer::new(capacity=64)
+
+  match endless.query_all_binary_into(buf, budget=Budget::steps(50000L)) {
+    Ok(_) => panic("endless finished")
+    Err(e) => {
+      expect(is_interrupted(e), "interrupted: " + e.message)
+      expect(e.message.contains("steps"), "message names the reason: " + e.message)
+    }
+  }
+  let i1 = buf.info()
+  expect(is_preempted(i1.preempted, Preempted::Steps), "by steps")
+  expect(i1.budget_steps >= 50000L && i1.budget_steps <= 51000L, "steps within one look")
+
+  match endless.query_all_binary_into(buf, budget=Budget::timeout_ms(0L)) {
+    Ok(_) => panic("endless finished")
+    Err(e) => expect(is_interrupted(e), "deadline")
+  }
+  expect(is_preempted(buf.info().preempted, Preempted::Deadline), "by deadline")
+
+  let gw = Budget::new(max_steps=20000L, give_way=true)
+  match endless.query_all_binary_into(buf, budget=gw) {
+    Ok(_) => panic("endless finished")
+    Err(_) => ()
+  }
+  expect(is_preempted(buf.info().preempted, Preempted::Steps), "nobody waits: runs to its steps")
+  unwrap_ok(db.set_yield(true))
+  match endless.query_all_binary_into(buf, budget=Budget::new(give_way=true)) {
+    Ok(_) => panic("endless finished")
+    Err(_) => ()
+  }
+  expect(is_preempted(buf.info().preempted, Preempted::Yield), "gives way")
+  expect(buf.info().budget_steps <= 1000L, "at the first look")
+  unwrap_ok(db.set_yield(false))
+
+  let fits = unwrap_stmt(
+    db.prepare(
+      "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 1000) SELECT max(x) FROM r",
+    ),
+  )
+  let r = unwrap_rows(fits.query_all_binary_into(buf, budget=Budget::new(max_steps=1000000L)))
+  expect(r.int64(0, 0) == Some(1000L) && buf.info().preempted == None, "within budget")
+
+  // A connection budget spans statements until disarmed.
+  unwrap_ok(db.budget_arm(Budget::new(max_steps=3000L, every=500)))
+  expect_err_code(fits.query_all_binary(budget=Budget::steps(1L)), SQLITE_MISUSE, "nested budget")
+  expect_err_code(endless.query_all_binary(), SQLITE_INTERRUPT, "armed budget preempts")
+  let out = unwrap_outcome(db.budget_disarm())
+  expect(is_preempted(out.preempted, Preempted::Steps), "outcome by steps")
+  expect(out.steps >= 3000L && out.steps <= 3500L, "outcome steps")
+  let again = unwrap_outcome(db.budget_disarm())
+  expect(again.preempted == None, "told once")
+  expect(
+    bin_i64(
+      db,
+      "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 100000) SELECT max(x) FROM r",
+    ) ==
+    100000L,
+    "disarmed: runs to the end",
+  )
+
+  unwrap_ok(db.budget_arm(Budget::steps(5000L)))
+  expect_err_code(db.exec_all(ENDLESS), SQLITE_INTERRUPT, "exec_all preempted")
+  let _ = unwrap_outcome(db.budget_disarm())
+
+  unwrap_ok(db.exec("INSERT INTO t VALUES ('a')"))
+  let w = unwrap_stmt(
+    db.prepare(
+      "INSERT INTO t WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT x FROM r",
+    ),
+  )
+  expect_err_code(w.execute(budget=Budget::steps(30000L)), SQLITE_INTERRUPT, "write preempted")
+  expect(bin_i64(db, "SELECT count(*) FROM t") == 1L, "interrupted write rolled back")
+  expect(unwrap_bool(db.autocommit()), "autocommit")
+  unwrap_ok(db.exec_all("BEGIN; INSERT INTO t VALUES ('in-tx')"))
+  expect_err_code(w.execute(budget=Budget::steps(30000L)), SQLITE_INTERRUPT, "write in tx preempted")
+  expect(unwrap_bool(db.autocommit()), "whole transaction rolled back")
+  expect(bin_i64(db, "SELECT count(*) FROM t") == 1L, "tx rows gone")
+  unwrap_ok(w.finalize())
+  unwrap_ok(fits.finalize())
+  unwrap_ok(endless.finalize())
+  unwrap_ok(db.close())
+  expect_err_code(db.interrupt(), SQLITE_MISUSE, "interrupt after close")
+  expect_err_code(db.budget_arm(Budget::steps(1L)), SQLITE_MISUSE, "arm after close")
+  expect_err_code(db.budget_disarm(), SQLITE_MISUSE, "disarm after close")
+}
+
+test "v0.2 query_all_binary: every type byte for byte, zero rows, max_bytes, reuse, and step parity" {
+  let db = unwrap_db(Db::open_in_memory())
+  unwrap_ok(db.exec("CREATE TABLE t (k TEXT, n INTEGER)"))
+  let text = "引号\"\\\n中文"
+  let tb = text.to_bytes()
+  let tnul = Bytes::new(tb.length() + 1)
+  tb.blit_to(tnul, 0, 0, tb.length())
+  let st = unwrap_stmt(
+    db.prepare(
+      "SELECT NULL, 0, -1, 9007199254740993, -9223372036854775808, 9223372036854775807, 1.5, -0.0, ?, X'00FF', CAST(X'FF' AS TEXT), 1e999",
+    ),
+  )
+  let p = Params::new().push_text_bytes(tnul.as_view())
+  let rows = unwrap_rows(st.query_all_binary(params=p))
+  let parts : Array[Bytes] = [byte1(0), le_bytes(1L, 4), le_bytes(12L, 4), byte1(0)]
+  for v in [0L, -1L, 9007199254740993L, -9223372036854775807L - 1L, 9223372036854775807L] {
+    parts.push(byte1(1))
+    parts.push(le_bytes(v, 8))
+  }
+  for d in [1.5, -0.0] {
+    parts.push(byte1(2))
+    parts.push(le_bytes(d.to_bits(), 8))
+  }
+  parts.push(byte1(3))
+  parts.push(le_bytes(tnul.length().to_int64(), 4))
+  parts.push(tnul)
+  let tail : Array[Int] = [4, 2, 0, 0, 0, 0, 255, 3, 3, 0, 0, 0, 0xef, 0xbf, 0xbd, 0]
+  for x in tail {
+    parts.push(byte1(x))
+  }
+  let want = concat_all(parts)
+  expect(rows.to_bytes() == want, "frame bytes")
+  expect(rows.rows() == 1 && rows.cols() == 12 && rows.byte_len() == want.length(), "shape")
+  expect(rows.int64(0, 4) == Some(-9223372036854775807L - 1L), "INT64_MIN")
+  expect(rows.double(0, 7) == Some(-0.0), "-0.0")
+  expect(rows.double(0, 11) == None, "Inf is Null")
+  match rows.cell(0, 8) {
+    CellView::Text(v) => expect(v.length() == tnul.length() && v.to_bytes() == tnul, "text with NUL")
+    _ => panic("text cell")
+  }
+  expect(rows.string(0, 10) == Some("\u{FFFD}"), "invalid UTF-8 becomes U+FFFD")
+  expect(rows.bytes(0, 9) == Some(le_bytes(0xFF00L, 2)), "blob")
+  match BinaryRows::from_bytes(want) {
+    Ok(v) => expect(v.rows() == 1 && v.int64(0, 3) == Some(9007199254740993L), "from_bytes")
+    Err(e) => panic(e.message)
+  }
+  expect_err_code(BinaryRows::from_bytes(want.slice(0, want.length() - 1)), SQLITE_MISMATCH, "truncated")
+  expect_err_code(BinaryRows::from_bytes(le_bytes(0L, 3)), SQLITE_MISMATCH, "short header")
+
+  // Bound for that call alone.
+  let unbound = unwrap_rows(st.query_all_binary())
+  match unbound.cell(0, 8) {
+    CellView::Null => ()
+    _ => panic("params must not outlive the call")
+  }
+  // TOOBIG, never a truncated frame; exact size fits.
+  expect_err_code(st.query_all_binary(params=p, max_bytes=want.length() - 1), SQLITE_TOOBIG, "max_bytes")
+  let exact = unwrap_rows(st.query_all_binary(params=p, max_bytes=want.length()))
+  expect(exact.byte_len() == want.length(), "exact fits")
+  expect_err_code(
+    st.query_all_binary(params=Params::new().push_int(1).push_int(2)),
+    SQLITE_RANGE,
+    "too many params",
+  )
+  unwrap_ok(st.finalize())
+
+  let none = unwrap_stmt(db.prepare("SELECT k, n FROM t"))
+  let z = unwrap_rows(none.query_all_binary())
+  expect(z.rows() == 0 && z.cols() == 2 && z.byte_len() == 9, "zero rows keep cols")
+  unwrap_ok(none.finalize())
+
+  unwrap_ok(
+    db.exec_all(
+      "CREATE TABLE big (id INTEGER PRIMARY KEY, s TEXT, r REAL, b BLOB, n INTEGER); INSERT INTO big (s, r, b, n) WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 2000) SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE 'row-' || i || '-中' END, i * 0.25, CASE WHEN i % 5 = 0 THEN X'' ELSE randomblob(i % 61) END, CASE WHEN i % 11 = 0 THEN NULL ELSE i * 1000003 END FROM q; INSERT INTO big (s, r, b, n) VALUES ('', -1e308, zeroblob(300000), -9223372036854775808)",
+    ),
+  )
+  let sel = unwrap_stmt(db.prepare("SELECT id, s, r, b, n FROM big ORDER BY id"))
+  let qb = QueryBuffer::new(capacity=64)
+  let big = unwrap_rows(sel.query_all_binary_into(qb, status=true))
+  expect(big.rows() == 2001 && big.cols() == 5, "2001 x 5")
+  let big_bytes = big.to_bytes()
+  expect(qb.capacity() >= big.byte_len(), "buffer grew to the frame")
+  expect(qb.info().rows == 2001L && qb.info().vm_steps > 0L, "info")
+  // Cell for cell equal to step() + column_*().
+  let cur = big.cursor()
+  let step_st = unwrap_stmt(db.prepare("SELECT id, s, r, b, n FROM big ORDER BY id"))
+  let mut n = 0
+  while true {
+    match unwrap_step(step_st.step()) {
+      StepResult::Done => break
+      StepResult::Row => ()
+    }
+    for c in 0..<5 {
+      let cell = cur.next()
+      match unwrap_step_type(step_st.column_type(c)) {
+        ColumnType::Integer => {
+          match cell {
+            CellView::Int(v) => expect(v == unwrap_i64(step_st.column_int64(c)), "int")
+            _ => panic("int tag")
+          }
+        }
+        ColumnType::Float => {
+          match cell {
+            CellView::Float(v) => expect(v == unwrap_f64(step_st.column_double(c)), "float")
+            _ => panic("float tag")
+          }
+        }
+        ColumnType::Text => {
+          match cell {
+            CellView::Text(v) => expect(v.to_bytes() == unwrap_bytes(step_st.column_text_bytes(c)), "text")
+            _ => panic("text tag")
+          }
+        }
+        ColumnType::Blob => {
+          match cell {
+            CellView::Blob(v) => expect(v.to_bytes() == unwrap_bytes(step_st.column_blob(c)), "blob")
+            _ => panic("blob tag")
+          }
+        }
+        ColumnType::Null => {
+          match cell {
+            CellView::Null => ()
+            _ => panic("null tag")
+          }
+        }
+      }
+    }
+    n = n + 1
+  }
+  expect(n == 2001 && !cur.has_next(), "every cell compared")
+  // Random access after sequential, and a steady-state rerun into the same buffer.
+  expect(big.int64(2000, 4) == Some(-9223372036854775807L - 1L), "last row")
+  expect(big.string(1, 1) == Some("row-2-中"), "row 2 text")
+  let again = unwrap_rows(sel.query_all_binary_into(qb))
+  expect(again.to_bytes() == big_bytes, "deterministic frame")
+  let copy = Bytes::new(again.byte_len() + 3)
+  again.copy_to(copy, 3)
+  expect(copy.slice(3, copy.length()) == big_bytes, "copy_to")
+  let mut seen = 0
+  again.for_each(fn(_r : Int, _c : Int, _v : CellView) -> Unit { seen = seen + 1 })
+  expect(seen == 2001 * 5, "for_each visits every cell")
+  expect_err_code(sel.query_all_binary(max_bytes=200000), SQLITE_TOOBIG, "big row past max_bytes")
+  unwrap_ok(step_st.finalize())
+  unwrap_ok(sel.finalize())
+  expect_err_code(sel.query_all_binary(), SQLITE_MISUSE, "after finalize")
+  unwrap_ok(db.close())
+}
+
+fn unwrap_step_type(res : Result[ColumnType, SqliteError]) -> ColumnType {
+  match res {
+    Ok(v) => v
+    Err(e) => panic("unexpected column type error: " + e.message)
+  }
+}
+
+test "v0.2 exec_all drains incremental_vacuum and reports extended codes; libversion" {
+  let (dir, path) = make_tmp_db("vacuum.db")
+  let db = unwrap_db(Db::open(path))
+  unwrap_ok(db.exec_all("PRAGMA auto_vacuum = INCREMENTAL; VACUUM; PRAGMA journal_mode = WAL;"))
+  expect(unwrap_i64(db.pragma_int("auto_vacuum")) == 2L, "incremental")
+  unwrap_ok(
+    db.exec_all(
+      "CREATE TABLE bloat (id INTEGER PRIMARY KEY, pad BLOB); INSERT INTO bloat (pad) WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 504) SELECT zeroblob(3500) FROM r; DELETE FROM bloat;",
+    ),
+  )
+  let before = unwrap_i64(db.pragma_int("freelist_count"))
+  expect(before >= 500L && before <= 512L, "freelist " + before.to_string())
+  unwrap_ok(db.exec_all("PRAGMA incremental_vacuum(256)"))
+  expect(unwrap_i64(db.pragma_int("freelist_count")) == before - 256L, "drained 256 pages")
+  unwrap_ok(db.exec_all("PRAGMA incremental_vacuum(256)"))
+  expect(unwrap_i64(db.pragma_int("freelist_count")) == 0L, "drained all")
+  match db.exec_all("CREATE TABLE u (k TEXT UNIQUE); INSERT INTO u VALUES ('a'); INSERT INTO u VALUES ('a')") {
+    Ok(_) => panic("duplicate accepted")
+    Err(e) => {
+      expect(e.code == 2067, "SQLITE_CONSTRAINT_UNIQUE, got " + e.code.to_string())
+      expect(e.message.contains("UNIQUE"), e.message)
+    }
+  }
+  for noop in ["", "   \n\t  ", "-- noop", "/* block */ -- noop\n"] {
+    unwrap_ok(db.exec_all(noop))
+  }
+  expect_err_code(db.exec_all("SELECT 1\u{0}; SELECT 2"), SQLITE_MISUSE, "NUL")
+  expect_err_code(db.pragma_set("journal_mode; DROP TABLE u", "x"), SQLITE_MISUSE, "pragma name")
+  unwrap_ok(db.close())
+  expect_err_code(db.exec_all("SELECT 1"), SQLITE_MISUSE, "after close")
+  cleanup_tmp_db(dir, path)
+
+  expect(sqlite_libversion_number() >= 3037000, "SQLite >= 3.37")
+  expect(sqlite_libversion().starts_with("3."), "libversion " + sqlite_libversion())
+  let t0 = monotonic_ns()
+  expect(monotonic_ns() >= t0 && t0 > 0L, "monotonic")
+}
+
+test "v0.2 execute with reusable Params: every bind type, changes, and parity with bind_*" {
+  let db = unwrap_db(Db::open_in_memory())
+  unwrap_ok(db.exec("CREATE TABLE p (a INTEGER, b REAL, c TEXT, d BLOB, e)"))
+  let ins = unwrap_stmt(db.prepare("INSERT INTO p VALUES (?, ?, ?, ?, ?)"))
+  let p = Params::new(capacity=16)
+  let blob = le_bytes(0x0102030405L, 5)
+  for i in 0..<100 {
+    let _ = p.clear()
+    .push_int(i)
+    .push_double(i.to_double() * 0.5)
+    .push_text("t" + i.to_string())
+    .push_blob(blob.as_view())
+    .push_null()
+    expect(p.count() == 5, "5 params")
+    expect(unwrap_i64(ins.execute(params=p)) == 1L, "1 change")
+  }
+  let upd = unwrap_stmt(db.prepare("UPDATE p SET e = ? WHERE a < ?"))
+  expect(unwrap_i64(upd.execute(params=Params::new().push_text("x").push_int(10))) == 10L, "10 changes")
+  let q = unwrap_stmt(db.prepare("SELECT a, b, c, d, e FROM p WHERE a = ?"))
+  let r = unwrap_rows(q.query_all_binary(params=Params::new().push_int(7)))
+  expect(r.int64(0, 0) == Some(7L) && r.double(0, 1) == Some(3.5), "nums")
+  expect(r.string(0, 2) == Some("t7") && r.bytes(0, 3) == Some(blob) && r.string(0, 4) == Some("x"), "text/blob")
+  // Classic bind_* then query with the current bindings (no params).
+  unwrap_ok(q.bind_int64(1, 42L))
+  let r2 = unwrap_rows(q.query_all_binary())
+  expect(r2.string(0, 2) == Some("t42"), "current bindings kept")
+  expect(q.step_status() == SQLITE_ROW, "step_status")
+  expect(q.reset_status() == SQLITE_OK, "reset_status")
+  expect(q.bind_int64_status(9, 1L) == SQLITE_RANGE, "bind status range")
+  unwrap_ok(db.exec("CREATE TABLE uq (k TEXT UNIQUE)"))
+  let uq = unwrap_stmt(db.prepare("INSERT INTO uq VALUES (?)"))
+  expect(unwrap_i64(uq.execute(params=Params::new().push_text("a"))) == 1L, "first insert")
+  match uq.execute(params=Params::new().push_text("a")) {
+    Ok(_) => panic("duplicate accepted")
+    Err(e) => {
+      expect(e.code == 2067, "extended code on the plain path, got " + e.code.to_string())
+      expect(e.message.contains("UNIQUE"), e.message)
+    }
+  }
+  expect(uq.execute_status(Params::new().push_text("b")) == 1L, "execute_status changes")
+  expect(uq.execute_status(Params::new().push_text("b")) == -2067L, "execute_status error code")
+  let lk = unwrap_stmt(db.prepare("SELECT k FROM uq WHERE k = ?"))
+  let qb = QueryBuffer::new(capacity=16)
+  let lp = Params::new()
+  expect(lk.query_all_binary_status(qb, lp.clear().push_text("b")) == SQLITE_OK, "status ok")
+  expect(qb.rows().rows() == 1 && qb.rows().string(0, 0) == Some("b"), "status rows")
+  expect(lk.query_all_binary_status(qb, lp.clear().push_text("zz")) == SQLITE_OK, "status none")
+  expect(qb.rows().rows() == 0, "status zero rows")
+  let big = unwrap_stmt(db.prepare("SELECT zeroblob(5000)"))
+  expect(big.query_all_binary_status(qb, lp.clear(), max_bytes=100) == SQLITE_TOOBIG, "status toobig")
+  expect(qb.error(big, SQLITE_TOOBIG).code == SQLITE_TOOBIG, "status error")
+  expect(big.query_all_binary_status(qb, lp.clear()) == SQLITE_OK, "status grows")
+  expect(qb.rows().bytes(0, 0) == Some(Bytes::new(5000)), "grown frame")
+  unwrap_ok(big.finalize())
+  unwrap_ok(lk.finalize())
+  unwrap_ok(uq.finalize())
+  expect(uq.execute_status(Params::new()) == -21L, "execute_status after finalize")
+  expect_err_code(uq.execute(), SQLITE_MISUSE, "execute after finalize")
+  unwrap_ok(ins.finalize())
+  unwrap_ok(upd.finalize())
+  unwrap_ok(q.finalize())
+  unwrap_ok(db.close())
+}
+
+test "v0.2 review regressions: per-call every, stale views, frame-scoped params, limits" {
+  let db = unwrap_db(Db::open_in_memory())
+  let endless = unwrap_stmt(db.prepare(ENDLESS))
+  let qb = QueryBuffer::new(capacity=64)
+  // A call's own `every` is honoured even after the connection used another period.
+  unwrap_ok(db.budget_arm(Budget::new(every=50000)))
+  let _ = unwrap_outcome(db.budget_disarm())
+  match endless.query_all_binary_into(qb, budget=Budget::new(max_steps=1000L, every=100)) {
+    Ok(_) => panic("endless finished")
+    Err(e) => expect(is_interrupted(e), e.message)
+  }
+  let st = qb.info().budget_steps
+  expect(st > 1000L && st <= 1100L, "every=100 honoured, steps " + st.to_string())
+  expect_err_code(db.budget_arm(Budget::new(every=-1)), SQLITE_MISUSE, "negative every (arm)")
+  expect_err_code(
+    endless.query_all_binary(budget=Budget::new(max_steps=10L, every=-1)),
+    SQLITE_MISUSE,
+    "negative every (call)",
+  )
+  // A failed call leaves an empty view, never the previous frame.
+  let one = unwrap_stmt(db.prepare("SELECT zeroblob(200)"))
+  let p = Params::new()
+  expect(one.query_all_binary_status(qb, p.clear()) == SQLITE_OK && qb.rows().rows() == 1, "ok")
+  expect(one.query_all_binary_status(qb, p.clear(), max_bytes=50) == SQLITE_TOOBIG, "toobig")
+  expect(qb.rows().rows() == 0 && qb.rows().cols() == 0 && qb.rows().byte_len() == 0, "cleared")
+  let _ = unwrap_rows(one.query_all_binary_into(qb))
+  expect_err_code(one.query_all_binary_into(qb, max_bytes=50), SQLITE_TOOBIG, "toobig into")
+  expect(qb.rows().rows() == 0, "cleared (into)")
+  // Numbers from a frame hold for that call only.
+  let num = unwrap_stmt(db.prepare("SELECT ?"))
+  expect(unwrap_rows(num.query_all_binary(params=Params::new().push_int(7))).int64(0, 0) == Some(7L), "7")
+  expect(unwrap_rows(num.query_all_binary()).int64(0, 0) == None, "frame params dropped")
+  // Bridge refusals on the plain execute path carry SQLite's generic message, not a stale one.
+  match num.execute(params=Params::new().push_int(1).push_int(2)) {
+    Ok(_) => panic("too many params accepted")
+    Err(e) => expect(e.code == SQLITE_RANGE, "range, got " + e.code.to_string())
+  }
+  // Deadlines saturate; malformed frames with rows but no columns are refused.
+  expect(Budget::timeout_ms(9223372036854775807L).deadline_ns == 9223372036854775807L, "saturates")
+  expect(Budget::timeout_ms(-5L).deadline_ns == 0L, "already due")
+  let bad = Bytes::new(9)
+  bad[1] = 5 as Byte
+  expect_err_code(BinaryRows::from_bytes(bad), SQLITE_MISMATCH, "rows without cols")
+  // Negative pragma values.
+  unwrap_ok(db.pragma_set("cache_size", "-64000"))
+  expect(unwrap_i64(db.pragma_int("cache_size")) == -64000L, "cache_size")
+  expect_err_code(db.pragma_set("cache_size", "-"), SQLITE_MISUSE, "bare minus")
+  unwrap_ok(num.finalize())
+  unwrap_ok(one.finalize())
+  unwrap_ok(endless.finalize())
+  unwrap_ok(db.close())
 }

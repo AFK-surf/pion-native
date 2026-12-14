@@ -63,14 +63,67 @@ extern "C" fn pion_sqlite_column_blob(
   out_rc : Ptr,
 ) -> Ptr
 extern "C" fn pion_sqlite_free(ptr : Ptr) -> Unit
+extern "C" fn pion_sqlite_monotonic_ns() -> Int64
+extern "C" fn pion_sqlite_libversion_number() -> Int
+extern "C" fn pion_sqlite_libversion(out_len : Ptr) -> Ptr
+extern "C" fn pion_sqlite_interrupt(db : Int64) -> Int
+extern "C" fn pion_sqlite_set_yield(db : Int64, waiting : Int) -> Int
+extern "C" fn pion_sqlite_drain_commits(db : Int64, out_rc : Ptr) -> Int64
+extern "C" fn pion_sqlite_budget_arm(
+  db : Int64,
+  every : Int,
+  max_steps : Int64,
+  deadline_ns : Int64,
+  give_way : Int,
+) -> Int
+extern "C" fn pion_sqlite_budget_disarm(db : Int64, out_steps : Ptr) -> Int
+extern "C" fn pion_sqlite_db_status(db : Int64, op : Int, reset : Int, out2 : Ptr) -> Int
+extern "C" fn pion_sqlite_db_cache_status(db : Int64, reset : Int, out4 : Ptr) -> Int
+extern "C" fn pion_sqlite_stmt_status(stmt : Int64, reset : Int, out8 : Ptr) -> Int
+extern "C" fn pion_sqlite_exec_all(
+  db : Int64,
+  sql : Ptr,
+  sql_len : Int,
+  out_ext : Ptr,
+  out_msg : Ptr,
+  out_msg_len : Ptr,
+) -> Int
+extern "C" fn pion_sqlite_query_all_binary(
+  stmt : Int64,
+  params : Ptr,
+  params_len : Int,
+  buf : Ptr,
+  cap : Int64,
+  max_bytes : Int64,
+  flags : Int,
+  budget_steps : Int64,
+  budget_deadline_ns : Int64,
+  budget_every : Int,
+  info : Ptr,
+  out_heap : Ptr,
+) -> Int
+extern "C" fn pion_sqlite_execute_changes(stmt : Int64, params : Ptr, params_len : Int) -> Int64
+extern "C" fn pion_sqlite_execute(
+  stmt : Int64,
+  params : Ptr,
+  params_len : Int,
+  flags : Int,
+  budget_steps : Int64,
+  budget_deadline_ns : Int64,
+  budget_every : Int,
+  info : Ptr,
+) -> Int
 
 pub let SQLITE_OK : Int = 0
 pub let SQLITE_ERROR : Int = 1
+pub let SQLITE_ABORT : Int = 4
 pub let SQLITE_BUSY : Int = 5
 pub let SQLITE_LOCKED : Int = 6
 pub let SQLITE_NOMEM : Int = 7
 pub let SQLITE_READONLY : Int = 8
+pub let SQLITE_INTERRUPT : Int = 9
 pub let SQLITE_CANTOPEN : Int = 14
+pub let SQLITE_TOOBIG : Int = 18
 pub let SQLITE_CONSTRAINT : Int = 19
 pub let SQLITE_MISMATCH : Int = 20
 pub let SQLITE_MISUSE : Int = 21
@@ -152,16 +205,11 @@ fn has_nul_byte(s : String) -> Bool {
 }
 
 fn bytes_to_str(b : Bytes) -> String {
-  let sb = StringBuilder::new()
-  for i in 0..<b.length() {
-    sb.write_byte(b[i])
-  }
-  sb.to_string()
+  b.as_view().to_string()
 }
 
-fn take_c_bytes(p : Ptr, out_len : Ptr) -> Bytes {
-  let n = ptr_read_i64(out_len, 0L)
-  ptr_free(out_len)
+fn take_c_bytes(p : Ptr, out_len : Bytes) -> Bytes {
+  let n = out_len.read_i64_le(0)
   if ptr_is_null(p) || n <= 0L {
     if !ptr_is_null(p) {
       pion_sqlite_free(p)
@@ -174,9 +222,8 @@ fn take_c_bytes(p : Ptr, out_len : Ptr) -> Bytes {
 }
 
 pub fn errstr_bytes(rc : Int) -> Bytes {
-  let out_len = ptr_alloc(8L)
-  ptr_write_i64(out_len, 0L, 0L)
-  let p = pion_sqlite_errstr(rc, out_len)
+  let out_len = Bytes::new(8)
+  let p = pion_sqlite_errstr(rc, bytes_data_ptr(out_len))
   take_c_bytes(p, out_len)
 }
 
@@ -185,9 +232,8 @@ pub fn errstr(rc : Int) -> String {
 }
 
 fn stmt_errmsg(stmt_h : Int64) -> String {
-  let out_len = ptr_alloc(8L)
-  ptr_write_i64(out_len, 0L, 0L)
-  let p = pion_sqlite_stmt_errmsg(stmt_h, out_len)
+  let out_len = Bytes::new(8)
+  let p = pion_sqlite_stmt_errmsg(stmt_h, bytes_data_ptr(out_len))
   bytes_to_str(take_c_bytes(p, out_len))
 }
 
@@ -258,9 +304,8 @@ pub fn Db::set_busy_timeout(self : Db, ms : Int) -> Result[Unit, SqliteError] {
 }
 
 pub fn Db::errmsg_bytes(self : Db) -> Bytes {
-  let out_len = ptr_alloc(8L)
-  ptr_write_i64(out_len, 0L, 0L)
-  let p = pion_sqlite_errmsg(self.handle, out_len)
+  let out_len = Bytes::new(8)
+  let p = pion_sqlite_errmsg(self.handle, bytes_data_ptr(out_len))
   take_c_bytes(p, out_len)
 }
 
@@ -269,11 +314,9 @@ pub fn Db::errmsg(self : Db) -> String {
 }
 
 pub fn Db::extended_errcode(self : Db) -> Result[Int, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let code = pion_sqlite_extended_errcode(self.handle, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let code = pion_sqlite_extended_errcode(self.handle, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
@@ -293,11 +336,9 @@ pub fn Db::exec(self : Db, sql : String) -> Result[Unit, SqliteError] {
 }
 
 pub fn Db::changes(self : Db) -> Result[Int64, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let n = pion_sqlite_changes64(self.handle, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let n = pion_sqlite_changes64(self.handle, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
@@ -305,11 +346,9 @@ pub fn Db::changes(self : Db) -> Result[Int64, SqliteError] {
 }
 
 pub fn Db::total_changes(self : Db) -> Result[Int64, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let n = pion_sqlite_total_changes64(self.handle, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let n = pion_sqlite_total_changes64(self.handle, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
@@ -317,11 +356,9 @@ pub fn Db::total_changes(self : Db) -> Result[Int64, SqliteError] {
 }
 
 pub fn Db::last_insert_rowid(self : Db) -> Result[Int64, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let id = pion_sqlite_last_insert_rowid(self.handle, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let id = pion_sqlite_last_insert_rowid(self.handle, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
@@ -329,11 +366,9 @@ pub fn Db::last_insert_rowid(self : Db) -> Result[Int64, SqliteError] {
 }
 
 pub fn Db::autocommit(self : Db) -> Result[Bool, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let v = pion_sqlite_autocommit(self.handle, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let v = pion_sqlite_autocommit(self.handle, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
@@ -349,15 +384,13 @@ pub fn Db::wal_checkpoint(
   if !is_valid_checkpoint_mode(mode) {
     return Err(SqliteError::{ code: SQLITE_MISUSE, message: "invalid WAL checkpoint mode" })
   }
-  let log_buf = ptr_alloc(4L)
-  let ckpt_buf = ptr_alloc(4L)
-  ptr_write_i32(log_buf, 0L, -1)
-  ptr_write_i32(ckpt_buf, 0L, -1)
-  let rc = pion_sqlite_wal_checkpoint(self.handle, mode, log_buf, ckpt_buf)
-  let log_frames = ptr_read_i32(log_buf, 0L)
-  let ckpt_frames = ptr_read_i32(ckpt_buf, 0L)
-  ptr_free(log_buf)
-  ptr_free(ckpt_buf)
+  let log_buf = Bytes::new(4)
+  let ckpt_buf = Bytes::new(4)
+  ptr_write_i32(bytes_data_ptr(log_buf), 0L, -1)
+  ptr_write_i32(bytes_data_ptr(ckpt_buf), 0L, -1)
+  let rc = pion_sqlite_wal_checkpoint(self.handle, mode, bytes_data_ptr(log_buf), bytes_data_ptr(ckpt_buf))
+  let log_frames = log_buf.read_i32_le(0)
+  let ckpt_frames = ckpt_buf.read_i32_le(0)
   if rc != SQLITE_OK && rc != SQLITE_BUSY {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
@@ -380,15 +413,13 @@ pub fn Db::wal_checkpoint_hard(
   if !is_valid_checkpoint_mode(mode) {
     return Err(SqliteError::{ code: SQLITE_MISUSE, message: "invalid WAL checkpoint mode" })
   }
-  let log_buf = ptr_alloc(4L)
-  let ckpt_buf = ptr_alloc(4L)
-  ptr_write_i32(log_buf, 0L, -1)
-  ptr_write_i32(ckpt_buf, 0L, -1)
-  let rc = pion_sqlite_wal_checkpoint_hard(self.handle, mode, temp_busy_ms, log_buf, ckpt_buf)
-  let log_frames = ptr_read_i32(log_buf, 0L)
-  let ckpt_frames = ptr_read_i32(ckpt_buf, 0L)
-  ptr_free(log_buf)
-  ptr_free(ckpt_buf)
+  let log_buf = Bytes::new(4)
+  let ckpt_buf = Bytes::new(4)
+  ptr_write_i32(bytes_data_ptr(log_buf), 0L, -1)
+  ptr_write_i32(bytes_data_ptr(ckpt_buf), 0L, -1)
+  let rc = pion_sqlite_wal_checkpoint_hard(self.handle, mode, temp_busy_ms, bytes_data_ptr(log_buf), bytes_data_ptr(ckpt_buf))
+  let log_frames = log_buf.read_i32_le(0)
+  let ckpt_frames = ckpt_buf.read_i32_le(0)
   if rc != SQLITE_OK && rc != SQLITE_BUSY {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
@@ -406,12 +437,10 @@ pub fn Db::prepare(self : Db, sql : String) -> Result[Stmt, SqliteError] {
   if bytes_has_nul(sbytes) {
     return Err(SqliteError::{ code: SQLITE_MISUSE, message: "SQL must not contain NUL byte" })
   }
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let h = pion_sqlite_prepare(self.handle, bytes_data_ptr(sbytes), sbytes.length(), rc_buf)
+  let rc_buf = Bytes::new(4)
+  let h = pion_sqlite_prepare(self.handle, bytes_data_ptr(sbytes), sbytes.length(), bytes_data_ptr(rc_buf))
   let _ = sbytes.length()
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc = rc_buf.read_i32_le(0)
   if h == 0L {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
@@ -544,11 +573,9 @@ pub fn Stmt::step(self : Stmt) -> Result[StepResult, SqliteError] {
 }
 
 pub fn Stmt::readonly(self : Stmt) -> Result[Bool, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let v = pion_sqlite_stmt_readonly(self.handle, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let v = pion_sqlite_stmt_readonly(self.handle, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
   }
@@ -556,11 +583,9 @@ pub fn Stmt::readonly(self : Stmt) -> Result[Bool, SqliteError] {
 }
 
 pub fn Stmt::bind_parameter_count(self : Stmt) -> Result[Int, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let n = pion_sqlite_bind_parameter_count(self.handle, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let n = pion_sqlite_bind_parameter_count(self.handle, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
   }
@@ -620,11 +645,9 @@ pub fn Stmt::bind_blob(self : Stmt, index : Int, value : Bytes) -> Result[Unit, 
 }
 
 pub fn Stmt::column_count(self : Stmt) -> Result[Int, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let n = pion_sqlite_column_count(self.handle, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let n = pion_sqlite_column_count(self.handle, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
   }
@@ -632,13 +655,10 @@ pub fn Stmt::column_count(self : Stmt) -> Result[Int, SqliteError] {
 }
 
 pub fn Stmt::column_name(self : Stmt, index : Int) -> Result[String, SqliteError] {
-  let out_len = ptr_alloc(8L)
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i64(out_len, 0L, 0L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let p = pion_sqlite_column_name(self.handle, index, out_len, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let out_len = Bytes::new(8)
+  let rc_buf = Bytes::new(4)
+  let p = pion_sqlite_column_name(self.handle, index, bytes_data_ptr(out_len), bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   let b = take_c_bytes(p, out_len)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
@@ -647,11 +667,9 @@ pub fn Stmt::column_name(self : Stmt, index : Int) -> Result[String, SqliteError
 }
 
 pub fn Stmt::column_type(self : Stmt, index : Int) -> Result[ColumnType, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let ty = pion_sqlite_column_type(self.handle, index, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let ty = pion_sqlite_column_type(self.handle, index, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
   }
@@ -669,11 +687,9 @@ pub fn Stmt::column_type(self : Stmt, index : Int) -> Result[ColumnType, SqliteE
 }
 
 pub fn Stmt::column_int64(self : Stmt, index : Int) -> Result[Int64, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let v = pion_sqlite_column_int64(self.handle, index, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let v = pion_sqlite_column_int64(self.handle, index, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
   }
@@ -681,11 +697,9 @@ pub fn Stmt::column_int64(self : Stmt, index : Int) -> Result[Int64, SqliteError
 }
 
 pub fn Stmt::column_double(self : Stmt, index : Int) -> Result[Double, SqliteError] {
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let v = pion_sqlite_column_double(self.handle, index, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let rc_buf = Bytes::new(4)
+  let v = pion_sqlite_column_double(self.handle, index, bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
   }
@@ -693,13 +707,10 @@ pub fn Stmt::column_double(self : Stmt, index : Int) -> Result[Double, SqliteErr
 }
 
 pub fn Stmt::column_text_bytes(self : Stmt, index : Int) -> Result[Bytes, SqliteError] {
-  let out_len = ptr_alloc(8L)
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i64(out_len, 0L, 0L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let p = pion_sqlite_column_text(self.handle, index, out_len, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let out_len = Bytes::new(8)
+  let rc_buf = Bytes::new(4)
+  let p = pion_sqlite_column_text(self.handle, index, bytes_data_ptr(out_len), bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   let b = take_c_bytes(p, out_len)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
@@ -715,16 +726,1146 @@ pub fn Stmt::column_text(self : Stmt, index : Int) -> Result[String, SqliteError
 }
 
 pub fn Stmt::column_blob(self : Stmt, index : Int) -> Result[Bytes, SqliteError] {
-  let out_len = ptr_alloc(8L)
-  let rc_buf = ptr_alloc(4L)
-  ptr_write_i64(out_len, 0L, 0L)
-  ptr_write_i32(rc_buf, 0L, 0)
-  let p = pion_sqlite_column_blob(self.handle, index, out_len, rc_buf)
-  let rc = ptr_read_i32(rc_buf, 0L)
-  ptr_free(rc_buf)
+  let out_len = Bytes::new(8)
+  let rc_buf = Bytes::new(4)
+  let p = pion_sqlite_column_blob(self.handle, index, bytes_data_ptr(out_len), bytes_data_ptr(rc_buf))
+  let rc = rc_buf.read_i32_le(0)
   let b = take_c_bytes(p, out_len)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
   }
   Ok(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.2.0: observation, budgets, interrupt, exec_all, parameter frames, binary row frames
+// ---------------------------------------------------------------------------------------------
+
+/// `sqlite3_db_status` verbs (pass to `Db::db_status`).
+pub let DBSTATUS_LOOKASIDE_USED : Int = 0
+pub let DBSTATUS_CACHE_USED : Int = 1
+pub let DBSTATUS_SCHEMA_USED : Int = 2
+pub let DBSTATUS_STMT_USED : Int = 3
+pub let DBSTATUS_CACHE_HIT : Int = 7
+pub let DBSTATUS_CACHE_MISS : Int = 8
+pub let DBSTATUS_CACHE_WRITE : Int = 9
+
+/// Binary cell tags shared by row frames and parameter frames.
+pub let CELL_NULL : Int = 0
+pub let CELL_INT64 : Int = 1
+pub let CELL_FLOAT64 : Int = 2
+pub let CELL_TEXT : Int = 3
+pub let CELL_BLOB : Int = 4
+
+/// Row frame header: `u8 version = 0`, `u32 rows`, `u32 cols`.
+pub let FRAME_HEADER_LEN : Int = 9
+
+/// The largest frame (one `Bytes`).
+pub let FRAME_MAX_BYTES : Int = 2147483631
+
+let RUN_STATUS : Int = 1
+let RUN_RESET_STATUS : Int = 2
+let RUN_BUDGET : Int = 4
+let RUN_GIVE_WAY : Int = 8
+
+let INFO_LEN_BYTES : Int = 0
+let INFO_ROWS : Int = 1
+let INFO_CHANGES : Int = 2
+let INFO_VM_STEPS : Int = 3
+let INFO_FULLSCAN : Int = 4
+let INFO_SORTS : Int = 5
+let INFO_AUTOINDEX : Int = 6
+let INFO_BUDGET_BY : Int = 7
+let INFO_BUDGET_STEPS : Int = 8
+let INFO_EXT : Int = 9
+let INFO_OWN_ERROR : Int = 10
+let INFO_SLOTS : Int = 12
+let OWN_ERROR_BIT : Int = 1073741824
+
+/// Version of the linked SQLite library (e.g. `"3.45.1"`).
+pub fn sqlite_libversion() -> String {
+  let out_len = Bytes::new(8)
+  let p = pion_sqlite_libversion(bytes_data_ptr(out_len))
+  let n = out_len.read_i64_le(0)
+  if ptr_is_null(p) || n <= 0L {
+    if !ptr_is_null(p) {
+      pion_sqlite_free(p)
+    }
+    return ""
+  }
+  let b = bytes_from_ptr(p, n.to_int())
+  pion_sqlite_free(p)
+  b.as_view().to_string()
+}
+
+/// `SQLITE_VERSION_NUMBER` of the linked library (e.g. `3045001`).
+pub fn sqlite_libversion_number() -> Int {
+  pion_sqlite_libversion_number()
+}
+
+/// Monotonic clock in nanoseconds (the clock `Budget::deadline_ns` is measured against).
+pub fn monotonic_ns() -> Int64 {
+  pion_sqlite_monotonic_ns()
+}
+
+/// `true` when `e` is `SQLITE_INTERRUPT` (a budget preemption or `Db::interrupt`).
+pub fn is_interrupted(e : SqliteError) -> Bool {
+  (e.code & 0xFF) == SQLITE_INTERRUPT
+}
+
+/// Why a budget stopped a statement.
+#derive(Eq)
+pub enum Preempted {
+  Steps
+  Deadline
+  Yield
+}
+
+fn preempted_of(by : Int) -> Option[Preempted] {
+  if by == 1 {
+    Some(Preempted::Steps)
+  } else if by == 2 {
+    Some(Preempted::Deadline)
+  } else if by == 3 {
+    Some(Preempted::Yield)
+  } else {
+    None
+  }
+}
+
+pub fn Preempted::name(self : Preempted) -> String {
+  match self {
+    Steps => "steps"
+    Deadline => "deadline"
+    Yield => "yield"
+  }
+}
+
+/// A budget checked by the connection's native progress handler every `every` VM steps
+/// (no Pion callback): at most `max_steps` VM steps (< 0: none), until the monotonic
+/// `deadline_ns` (< 0: none), and, with `give_way`, none while `Db::set_yield(true)` is raised.
+/// A statement over it fails with `SQLITE_INTERRUPT`; SQLite rolls back an interrupted write
+/// (and, inside an explicit transaction, the whole transaction).
+pub struct Budget {
+  pub max_steps : Int64
+  pub deadline_ns : Int64
+  pub give_way : Bool
+  pub every : Int
+}
+
+pub fn Budget::new(
+  max_steps : Int64 = -1L,
+  deadline_ns : Int64 = -1L,
+  give_way : Bool = false,
+  every : Int = 1000,
+) -> Budget {
+  Budget::{ max_steps: max_steps, deadline_ns: deadline_ns, give_way: give_way, every: every }
+}
+
+/// At most `n` VM steps.
+pub fn Budget::steps(n : Int64) -> Budget {
+  Budget::new(max_steps=n)
+}
+
+/// Until `ms` milliseconds from now.
+pub fn Budget::timeout_ms(ms : Int64) -> Budget {
+  if ms <= 0L {
+    return Budget::new(deadline_ns=0L) // already due: preempted at the first look
+  }
+  let now = monotonic_ns()
+  let max = 9223372036854775807L
+  // Saturate instead of overflowing into a negative ("no deadline") value.
+  let deadline = if ms > (max - now) / 1000000L { max } else { now + ms * 1000000L }
+  Budget::new(deadline_ns=deadline)
+}
+
+/// What an armed budget saw: the reason it preempted (if it did) and the VM steps it counted
+/// (to within `every`).
+pub struct BudgetOutcome {
+  pub preempted : Option[Preempted]
+  pub steps : Int64
+}
+
+/// Page cache counters of a connection (`sqlite3_db_status`); -1 when the linked SQLite lacks one.
+pub struct CacheStatus {
+  pub misses : Int64
+  pub writes : Int64
+  pub hits : Int64
+  pub used_bytes : Int64
+}
+
+/// Counter growth since `earlier` (`used_bytes` is the current gauge).
+pub fn CacheStatus::delta(self : CacheStatus, earlier : CacheStatus) -> CacheStatus {
+  CacheStatus::{
+    misses: self.misses - earlier.misses,
+    writes: self.writes - earlier.writes,
+    hits: self.hits - earlier.hits,
+    used_bytes: self.used_bytes,
+  }
+}
+
+/// Statement counters (`sqlite3_stmt_status`); -1 when the linked SQLite lacks one.
+pub struct StmtStatus {
+  pub vm_steps : Int64
+  pub fullscan_steps : Int64
+  pub sorts : Int64
+  pub autoindexes : Int64
+  pub runs : Int64
+  pub reprepares : Int64
+  pub filter_hits : Int64
+  pub filter_misses : Int64
+}
+
+fn rc_error(code : Int, message : String) -> SqliteError {
+  SqliteError::{ code: code, message: message }
+}
+
+/// Interrupts the statement running on this connection now (from any thread). It does not wait
+/// for the connection's lock, so it reaches a long statement another thread is running.
+pub fn Db::interrupt(self : Db) -> Result[Unit, SqliteError] {
+  let rc = pion_sqlite_interrupt(self.handle)
+  if rc != SQLITE_OK {
+    return Err(rc_error(rc, errstr(rc)))
+  }
+  Ok(())
+}
+
+/// Raises (or lowers) the connection's yield flag: a budget with `give_way` preempts its
+/// statement at the next look while it is raised. Callable from any thread.
+pub fn Db::set_yield(self : Db, waiting : Bool) -> Result[Unit, SqliteError] {
+  let rc = pion_sqlite_set_yield(self.handle, if waiting { 1 } else { 0 })
+  if rc != SQLITE_OK {
+    return Err(rc_error(rc, errstr(rc)))
+  }
+  Ok(())
+}
+
+/// Real commits (`sqlite3_commit_hook`, counted natively) since the last drain; resets to 0.
+/// Rolled-back transactions and read-only statements never count.
+pub fn Db::drain_commits(self : Db) -> Result[Int64, SqliteError] {
+  let rc_box = Bytes::new(4)
+  let n = pion_sqlite_drain_commits(self.handle, bytes_data_ptr(rc_box))
+  let rc = rc_box.read_i32_le(0)
+  if rc != SQLITE_OK {
+    return Err(rc_error(rc, errstr(rc)))
+  }
+  Ok(n)
+}
+
+/// Arms `budget` on the connection until `budget_disarm`: every statement run meanwhile counts
+/// against the same steps and deadline.
+pub fn Db::budget_arm(self : Db, budget : Budget) -> Result[Unit, SqliteError] {
+  let rc = pion_sqlite_budget_arm(
+    self.handle,
+    budget.every,
+    budget.max_steps,
+    budget.deadline_ns,
+    if budget.give_way { 1 } else { 0 },
+  )
+  if rc != SQLITE_OK {
+    return Err(rc_error(rc, errstr(rc)))
+  }
+  Ok(())
+}
+
+/// Disarms the connection's budget and tells what it saw.
+pub fn Db::budget_disarm(self : Db) -> Result[BudgetOutcome, SqliteError] {
+  let steps = Bytes::new(8)
+  let by = pion_sqlite_budget_disarm(self.handle, bytes_data_ptr(steps))
+  if by < 0 {
+    return Err(rc_error(0 - by, errstr(0 - by)))
+  }
+  Ok(BudgetOutcome::{ preempted: preempted_of(by), steps: steps.read_i64_le(0) })
+}
+
+/// Raw `sqlite3_db_status(op)`: `(current, highwater)`.
+pub fn Db::db_status(self : Db, op : Int, reset : Bool = false) -> Result[(Int64, Int64), SqliteError] {
+  let out = Bytes::new(16)
+  let rc = pion_sqlite_db_status(self.handle, op, if reset { 1 } else { 0 }, bytes_data_ptr(out))
+  if rc != SQLITE_OK {
+    return Err(rc_error(rc, errstr(rc)))
+  }
+  Ok((out.read_i64_le(0), out.read_i64_le(8)))
+}
+
+/// Page cache misses, dirty pages written, hits and bytes used, in one call. `reset` zeroes the
+/// three counters after reading them.
+pub fn Db::cache_status(self : Db, reset : Bool = false) -> Result[CacheStatus, SqliteError] {
+  let out = Bytes::new(32)
+  let rc = pion_sqlite_db_cache_status(self.handle, if reset { 1 } else { 0 }, bytes_data_ptr(out))
+  if rc != SQLITE_OK {
+    return Err(rc_error(rc, errstr(rc)))
+  }
+  Ok(
+    CacheStatus::{
+      misses: out.read_i64_le(0),
+      writes: out.read_i64_le(8),
+      hits: out.read_i64_le(16),
+      used_bytes: out.read_i64_le(24),
+    },
+  )
+}
+
+/// Runs every statement of `sql` to completion (draining every row, so multi-row pragmas such as
+/// `PRAGMA incremental_vacuum(N)` finish). Errors carry the extended code and SQLite's message,
+/// read under the same lock as the statement.
+pub fn Db::exec_all(self : Db, sql : String) -> Result[Unit, SqliteError] {
+  let sbytes = sql.to_bytes()
+  if bytes_has_nul(sbytes) {
+    return Err(rc_error(SQLITE_MISUSE, "SQL must not contain NUL byte"))
+  }
+  let out = Bytes::new(24)
+  let rc = pion_sqlite_exec_all(
+    self.handle,
+    sql.as_cstr(),
+    sbytes.length(),
+    bytes_data_ptr(out),
+    ptr_offset(bytes_data_ptr(out), 8L),
+    ptr_offset(bytes_data_ptr(out), 16L),
+  )
+  let _ = sql.length()
+  if rc == SQLITE_OK {
+    return Ok(())
+  }
+  let ext = out.read_i32_le(0)
+  let p = ptr_read_ptr(bytes_data_ptr(out), 8L)
+  let n = out.read_i64_le(16)
+  let msg = if ptr_is_null(p) {
+    errstr(rc)
+  } else {
+    let b = bytes_from_ptr(p, n.to_int())
+    pion_sqlite_free(p)
+    b.as_view().to_string()
+  }
+  Err(rc_error(if ext != 0 { ext } else { rc }, msg))
+}
+
+fn quote_ident(name : String) -> Result[String, SqliteError] {
+  let b = name.to_bytes()
+  if b.length() == 0 {
+    return Err(rc_error(SQLITE_MISUSE, "pragma name must not be empty"))
+  }
+  for i in 0..<b.length() {
+    let ch = b[i].to_int() & 0xFF
+    let ok = (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) ||
+    ch == 95 ||
+    ch == 46
+    if !ok {
+      return Err(rc_error(SQLITE_MISUSE, "pragma name must be [A-Za-z0-9_.]"))
+    }
+  }
+  Ok(name)
+}
+
+/// `PRAGMA <name>` read as an integer (first column of the first row).
+pub fn Db::pragma_int(self : Db, name : String) -> Result[Int64, SqliteError] {
+  let n = match quote_ident(name) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let st = match self.prepare("PRAGMA " + n) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let rows = st.query_all_binary()
+  let _ = st.finalize()
+  match rows {
+    Ok(r) => {
+      if r.rows() == 0 || r.cols() == 0 {
+        return Err(rc_error(SQLITE_MISMATCH, "pragma returned no value"))
+      }
+      match r.cell(0, 0) {
+        CellView::Int(v) => Ok(v)
+        _ => Err(rc_error(SQLITE_MISMATCH, "pragma value is not an integer"))
+      }
+    }
+    Err(e) => Err(e)
+  }
+}
+
+/// `PRAGMA <name>` read as text (first column of the first row; integers are formatted).
+pub fn Db::pragma_text(self : Db, name : String) -> Result[String, SqliteError] {
+  let n = match quote_ident(name) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let st = match self.prepare("PRAGMA " + n) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let rows = st.query_all_binary()
+  let _ = st.finalize()
+  match rows {
+    Ok(r) => {
+      if r.rows() == 0 || r.cols() == 0 {
+        return Err(rc_error(SQLITE_MISMATCH, "pragma returned no value"))
+      }
+      match r.cell(0, 0) {
+        CellView::Text(v) => Ok(v.to_string())
+        CellView::Int(v) => Ok(v.to_string())
+        _ => Err(rc_error(SQLITE_MISMATCH, "pragma value is not text"))
+      }
+    }
+    Err(e) => Err(e)
+  }
+}
+
+/// `PRAGMA <name> = <value>`, draining any rows it returns.
+pub fn Db::pragma_set(self : Db, name : String, value : String) -> Result[Unit, SqliteError] {
+  let n = match quote_ident(name) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  // A word or a number, optionally negative (`PRAGMA cache_size = -64000`).
+  let vb = value.to_bytes()
+  let unsigned = if vb.length() > 1 && (vb[0].to_int() & 0xFF) == 45 {
+    value.view(1, value.length()).to_string()
+  } else {
+    value
+  }
+  match quote_ident(unsigned) {
+    Ok(_) => ()
+    Err(_) => return Err(rc_error(SQLITE_MISUSE, "pragma value must be [-][A-Za-z0-9_.]"))
+  }
+  self.exec_all("PRAGMA " + n + " = " + value)
+}
+
+/// The statement's counters in one call (`reset` zeroes them after reading).
+pub fn Stmt::status(self : Stmt, reset : Bool = false) -> Result[StmtStatus, SqliteError] {
+  let out = Bytes::new(64)
+  let rc = pion_sqlite_stmt_status(self.handle, if reset { 1 } else { 0 }, bytes_data_ptr(out))
+  if rc != SQLITE_OK {
+    return Err(rc_error(rc, errstr(rc)))
+  }
+  Ok(
+    StmtStatus::{
+      vm_steps: out.read_i64_le(0),
+      fullscan_steps: out.read_i64_le(8),
+      sorts: out.read_i64_le(16),
+      autoindexes: out.read_i64_le(24),
+      runs: out.read_i64_le(32),
+      reprepares: out.read_i64_le(40),
+      filter_hits: out.read_i64_le(48),
+      filter_misses: out.read_i64_le(56),
+    },
+  )
+}
+
+/// Allocation-free `step`: the raw SQLite code (`SQLITE_ROW`, `SQLITE_DONE`, or an error).
+pub fn Stmt::step_status(self : Stmt) -> Int {
+  pion_sqlite_step(self.handle)
+}
+
+/// Allocation-free `reset`: the raw SQLite code.
+pub fn Stmt::reset_status(self : Stmt) -> Int {
+  pion_sqlite_reset(self.handle)
+}
+
+/// Allocation-free `bind_int64`: the raw SQLite code.
+pub fn Stmt::bind_int64_status(self : Stmt, index : Int, value : Int64) -> Int {
+  pion_sqlite_bind_int64(self.handle, index, value)
+}
+
+// --- Parameter frames ---
+
+/// A reusable parameter list bound to `?1..?n` by `query_all_binary` / `execute` in the same
+/// native call (`clear` and refill it for the next row: no per-row allocation once grown).
+pub struct Params {
+  priv mut buf : Bytes
+  priv mut len : Int
+  priv mut count : Int
+}
+
+pub fn Params::new(capacity : Int = 64) -> Params {
+  let cap = if capacity < 16 { 16 } else { capacity }
+  let p = Params::{ buf: Bytes::new(cap), len: 4, count: 0 }
+  p
+}
+
+pub fn Params::clear(self : Params) -> Params {
+  self.len = 4
+  self.count = 0
+  self
+}
+
+pub fn Params::count(self : Params) -> Int {
+  self.count
+}
+
+fn Params::reserve(self : Params, n : Int) -> Unit {
+  let need = self.len + n
+  if need <= self.buf.length() {
+    return ()
+  }
+  let mut cap = self.buf.length() * 2
+  if cap < need {
+    cap = need
+  }
+  let nb = Bytes::new(cap)
+  self.buf.blit_to(nb, 0, 0, self.len)
+  self.buf = nb
+}
+
+fn Params::tag(self : Params, tag : Int) -> Unit {
+  self.buf[self.len] = tag.to_byte()
+  self.len = self.len + 1
+  self.count = self.count + 1
+}
+
+pub fn Params::push_null(self : Params) -> Params {
+  self.reserve(1)
+  self.tag(CELL_NULL)
+  self
+}
+
+pub fn Params::push_int64(self : Params, v : Int64) -> Params {
+  self.reserve(9)
+  self.tag(CELL_INT64)
+  ptr_write_i64(bytes_data_ptr(self.buf), self.len.to_int64(), v)
+  self.len = self.len + 8
+  self
+}
+
+pub fn Params::push_int(self : Params, v : Int) -> Params {
+  self.push_int64(v.to_int64())
+}
+
+pub fn Params::push_double(self : Params, v : Double) -> Params {
+  self.reserve(9)
+  self.tag(CELL_FLOAT64)
+  ptr_write_i64(bytes_data_ptr(self.buf), self.len.to_int64(), v.to_bits())
+  self.len = self.len + 8
+  self
+}
+
+pub fn Params::push_text(self : Params, v : String) -> Params {
+  let n = v.length()
+  self.reserve(5 + n)
+  self.tag(CELL_TEXT)
+  ptr_write_i32(bytes_data_ptr(self.buf), self.len.to_int64(), n)
+  self.len = self.len + 4
+  if n > 0 {
+    self.buf.copy_from_string(self.len, v, 0, n)
+  }
+  self.len = self.len + n
+  self
+}
+
+fn Params::push_bytes(self : Params, tag : Int, v : BytesView) -> Params {
+  let n = v.length()
+  self.reserve(5 + n)
+  self.tag(tag)
+  ptr_write_i32(bytes_data_ptr(self.buf), self.len.to_int64(), n)
+  self.len = self.len + 4
+  if n > 0 {
+    v.blit_to(self.buf, 0, self.len, n)
+  }
+  self.len = self.len + n
+  self
+}
+
+/// Text given as UTF-8 bytes.
+pub fn Params::push_text_bytes(self : Params, v : BytesView) -> Params {
+  self.push_bytes(CELL_TEXT, v)
+}
+
+pub fn Params::push_blob(self : Params, v : BytesView) -> Params {
+  self.push_bytes(CELL_BLOB, v)
+}
+
+fn Params::seal(self : Params) -> Unit {
+  ptr_write_i32(bytes_data_ptr(self.buf), 0L, self.count)
+}
+
+// --- Binary row frames ---
+
+/// One cell of a `BinaryRows` frame. `Text` and `Blob` are zero-copy views into the frame.
+pub enum CellView {
+  Null
+  Int(Int64)
+  Float(Double)
+  Text(BytesView)
+  Blob(BytesView)
+}
+
+/// What the last `query_all_binary` / `execute` through a `QueryBuffer` did: rows, changes,
+/// the statement's counters (when asked for) and its budget's outcome (when it had one).
+pub struct RunInfo {
+  pub rows : Int64
+  pub changes : Int64
+  pub vm_steps : Int64
+  pub fullscan_steps : Int64
+  pub sorts : Int64
+  pub autoindexes : Int64
+  pub preempted : Option[Preempted]
+  pub budget_steps : Int64
+}
+
+/// Reusable output buffer of `query_all_binary_into`: the frame is written straight into it
+/// while it fits (it grows once to the largest frame seen), so steady-state queries allocate
+/// nothing for their rows.
+pub struct QueryBuffer {
+  priv mut data : Bytes
+  priv info : Bytes
+  priv heap : Bytes
+  priv view : BinaryRows
+}
+
+pub fn QueryBuffer::new(capacity : Int = 4096) -> QueryBuffer {
+  let cap = if capacity < FRAME_HEADER_LEN { FRAME_HEADER_LEN } else { capacity }
+  let data = Bytes::new(cap)
+  QueryBuffer::{
+    data: data,
+    info: Bytes::new(INFO_SLOTS * 8),
+    heap: Bytes::new(8),
+    view: BinaryRows::{ data: data, len: 0, rows: 0, cols: 0, row_index: None },
+  }
+}
+
+pub fn QueryBuffer::capacity(self : QueryBuffer) -> Int {
+  self.data.length()
+}
+
+/// Counters and budget outcome of the last call through this buffer.
+pub fn QueryBuffer::info(self : QueryBuffer) -> RunInfo {
+  let i = self.info
+  RunInfo::{
+    rows: i.read_i64_le(INFO_ROWS * 8),
+    changes: i.read_i64_le(INFO_CHANGES * 8),
+    vm_steps: i.read_i64_le(INFO_VM_STEPS * 8),
+    fullscan_steps: i.read_i64_le(INFO_FULLSCAN * 8),
+    sorts: i.read_i64_le(INFO_SORTS * 8),
+    autoindexes: i.read_i64_le(INFO_AUTOINDEX * 8),
+    preempted: preempted_of(i.read_i64_le(INFO_BUDGET_BY * 8).to_int()),
+    budget_steps: i.read_i64_le(INFO_BUDGET_STEPS * 8),
+  }
+}
+
+/// A positional binary row frame (little-endian): `u8 version = 0`, `u32 rows`, `u32 cols`,
+/// then `rows * cols` cells in row order — `0` Null, `1` Int64 (8 B), `2` Float64 (8 B; NaN and
+/// infinities are Null), `3` Text (`u32` length + UTF-8; invalid sequences become U+FFFD),
+/// `4` Blob (`u32` length + bytes).
+pub struct BinaryRows {
+  priv mut data : Bytes
+  priv mut len : Int
+  priv mut rows : Int
+  priv mut cols : Int
+  priv mut row_index : Option[Array[Int]]
+}
+
+fn cell_size(b : Bytes, off : Int) -> Int {
+  let tag = b[off].to_int() & 0xFF
+  if tag == CELL_INT64 || tag == CELL_FLOAT64 {
+    9
+  } else if tag == CELL_TEXT || tag == CELL_BLOB {
+    5 + b.read_i32_le(off + 1)
+  } else {
+    1
+  }
+}
+
+fn frame_error(msg : String) -> SqliteError {
+  rc_error(SQLITE_MISMATCH, "malformed row frame: " + msg)
+}
+
+/// Validates an external frame (every tag and length inside `b`) and wraps it.
+pub fn BinaryRows::from_bytes(b : Bytes) -> Result[BinaryRows, SqliteError] {
+  let n = b.length()
+  if n < FRAME_HEADER_LEN || (b[0].to_int() & 0xFF) != 0 {
+    return Err(frame_error("bad header"))
+  }
+  let rows = b.read_i32_le(1)
+  let cols = b.read_i32_le(5)
+  if rows < 0 || cols < 0 || (rows > 0 && cols == 0) {
+    return Err(frame_error("count out of range"))
+  }
+  let mut off = FRAME_HEADER_LEN
+  let cells = rows.to_int64() * cols.to_int64()
+  let mut k = 0L
+  while k < cells {
+    if off >= n {
+      return Err(frame_error("truncated"))
+    }
+    let tag = b[off].to_int() & 0xFF
+    if tag == CELL_NULL {
+      off = off + 1
+    } else if tag == CELL_INT64 || tag == CELL_FLOAT64 {
+      if n - off < 9 {
+        return Err(frame_error("truncated number"))
+      }
+      off = off + 9
+    } else if tag == CELL_TEXT || tag == CELL_BLOB {
+      if n - off < 5 {
+        return Err(frame_error("truncated length"))
+      }
+      let len = b.read_i32_le(off + 1)
+      if len < 0 || len > n - off - 5 {
+        return Err(frame_error("length out of range"))
+      }
+      off = off + 5 + len
+    } else {
+      return Err(frame_error("unknown tag " + tag.to_string()))
+    }
+    k = k + 1L
+  }
+  if off != n {
+    return Err(frame_error("trailing bytes"))
+  }
+  Ok(BinaryRows::{ data: b, len: n, rows: rows, cols: cols, row_index: None })
+}
+
+pub fn BinaryRows::rows(self : BinaryRows) -> Int {
+  self.rows
+}
+
+pub fn BinaryRows::cols(self : BinaryRows) -> Int {
+  self.cols
+}
+
+/// Frame size in bytes.
+pub fn BinaryRows::byte_len(self : BinaryRows) -> Int {
+  self.len
+}
+
+/// The whole frame, zero-copy.
+pub fn BinaryRows::as_view(self : BinaryRows) -> BytesView {
+  self.data.view(0, self.len)
+}
+
+/// A copy of the whole frame.
+pub fn BinaryRows::to_bytes(self : BinaryRows) -> Bytes {
+  self.data.slice(0, self.len)
+}
+
+/// Copies the whole frame into `dst` at `dst_off` (bounds-checked; no allocation).
+pub fn BinaryRows::copy_to(self : BinaryRows, dst : Bytes, dst_off : Int) -> Unit {
+  self.data.blit_to(dst, 0, dst_off, self.len)
+}
+
+/// Byte offset of row `r`'s first cell (an index of row offsets is built on first use).
+fn BinaryRows::row_offset(self : BinaryRows, r : Int) -> Int {
+  if r == 0 {
+    return FRAME_HEADER_LEN
+  }
+  match self.row_index {
+    Some(idx) => idx[r]
+    None => {
+      let idx : Array[Int] = Array::with_capacity(self.rows)
+      let mut off = FRAME_HEADER_LEN
+      for _ in 0..<self.rows {
+        idx.push(off)
+        for _ in 0..<self.cols {
+          off = off + cell_size(self.data, off)
+        }
+      }
+      self.row_index = Some(idx)
+      idx[r]
+    }
+  }
+}
+
+fn BinaryRows::cell_at(self : BinaryRows, off : Int) -> CellView {
+  let b = self.data
+  let tag = b[off].to_int() & 0xFF
+  if tag == CELL_INT64 {
+    CellView::Int(b.read_i64_le(off + 1))
+  } else if tag == CELL_FLOAT64 {
+    CellView::Float(b.read_f64_le(off + 1))
+  } else if tag == CELL_TEXT {
+    let n = b.read_i32_le(off + 1)
+    CellView::Text(b.view(off + 5, off + 5 + n))
+  } else if tag == CELL_BLOB {
+    let n = b.read_i32_le(off + 1)
+    CellView::Blob(b.view(off + 5, off + 5 + n))
+  } else {
+    CellView::Null
+  }
+}
+
+/// Cell `(r, c)` (panics when out of range, like array indexing).
+pub fn BinaryRows::cell(self : BinaryRows, r : Int, c : Int) -> CellView {
+  if r < 0 || r >= self.rows || c < 0 || c >= self.cols {
+    panic(
+      "BinaryRows::cell(" + r.to_string() + ", " + c.to_string() + ") out of range " +
+      self.rows.to_string() +
+      "x" +
+      self.cols.to_string(),
+    )
+  }
+  let mut off = self.row_offset(r)
+  for _ in 0..<c {
+    off = off + cell_size(self.data, off)
+  }
+  self.cell_at(off)
+}
+
+/// Integer cell `(r, c)`; `None` for any other type.
+pub fn BinaryRows::int64(self : BinaryRows, r : Int, c : Int) -> Option[Int64] {
+  match self.cell(r, c) {
+    CellView::Int(v) => Some(v)
+    _ => None
+  }
+}
+
+/// Float cell `(r, c)`; `None` for any other type.
+pub fn BinaryRows::double(self : BinaryRows, r : Int, c : Int) -> Option[Double] {
+  match self.cell(r, c) {
+    CellView::Float(v) => Some(v)
+    _ => None
+  }
+}
+
+/// Text cell `(r, c)` as a `String`; `None` for any other type.
+pub fn BinaryRows::string(self : BinaryRows, r : Int, c : Int) -> Option[String] {
+  match self.cell(r, c) {
+    CellView::Text(v) => Some(v.to_string())
+    _ => None
+  }
+}
+
+/// Blob cell `(r, c)` as a copy; `None` for any other type.
+pub fn BinaryRows::bytes(self : BinaryRows, r : Int, c : Int) -> Option[Bytes] {
+  match self.cell(r, c) {
+    CellView::Blob(v) => Some(v.to_bytes())
+    _ => None
+  }
+}
+
+/// Sequential reader over every cell in row order (no index).
+pub fn BinaryRows::cursor(self : BinaryRows) -> RowCursor {
+  RowCursor::{ rows: self, off: FRAME_HEADER_LEN, cell: 0 }
+}
+
+/// Calls `f(row, col, cell)` for every cell in row order.
+pub fn BinaryRows::for_each(self : BinaryRows, f : (Int, Int, CellView) -> Unit) -> Unit {
+  let mut off = FRAME_HEADER_LEN
+  for r in 0..<self.rows {
+    for c in 0..<self.cols {
+      f(r, c, self.cell_at(off))
+      off = off + cell_size(self.data, off)
+    }
+  }
+}
+
+pub struct RowCursor {
+  priv rows : BinaryRows
+  priv mut off : Int
+  priv mut cell : Int
+}
+
+/// `true` while cells remain.
+pub fn RowCursor::has_next(self : RowCursor) -> Bool {
+  self.cell < self.rows.rows * self.rows.cols
+}
+
+/// The next cell in row order (panics past the end).
+pub fn RowCursor::next(self : RowCursor) -> CellView {
+  if !self.has_next() {
+    panic("RowCursor::next past the last cell")
+  }
+  let v = self.rows.cell_at(self.off)
+  self.off = self.off + cell_size(self.rows.data, self.off)
+  self.cell = self.cell + 1
+  v
+}
+
+fn run_flags(status : Bool, reset_status : Bool, budget : Option[Budget]) -> Int {
+  let mut f = 0
+  if status {
+    f = f | RUN_STATUS
+    if reset_status {
+      f = f | RUN_RESET_STATUS
+    }
+  }
+  match budget {
+    Some(b) => {
+      f = f | RUN_BUDGET
+      if b.give_way {
+        f = f | RUN_GIVE_WAY
+      }
+    }
+    None => ()
+  }
+  f
+}
+
+fn budget_steps_arg(budget : Option[Budget]) -> Int64 {
+  match budget {
+    Some(b) => b.max_steps
+    None => -1L
+  }
+}
+
+fn budget_every_arg(budget : Option[Budget]) -> Int {
+  match budget {
+    Some(b) => b.every
+    None => 0
+  }
+}
+
+fn budget_deadline_arg(budget : Option[Budget]) -> Int64 {
+  match budget {
+    Some(b) => b.deadline_ns
+    None => -1L
+  }
+}
+
+fn run_error(stmt_h : Int64, rc : Int, info : Bytes) -> SqliteError {
+  let ext = info.read_i64_le(INFO_EXT * 8).to_int()
+  let own = info.read_i64_le(INFO_OWN_ERROR * 8) != 0L
+  let code = if ext != 0 { ext } else { rc }
+  let base = if own { errstr(rc) } else { stmt_errmsg(stmt_h) }
+  match preempted_of(info.read_i64_le(INFO_BUDGET_BY * 8).to_int()) {
+    Some(p) => {
+      if (rc & 0xFF) == SQLITE_INTERRUPT {
+        rc_error(
+          code,
+          base + " (budget preempted by " + p.name() + " after " +
+          info.read_i64_le(INFO_BUDGET_STEPS * 8).to_string() +
+          " steps)",
+        )
+      } else {
+        rc_error(code, base)
+      }
+    }
+    None => rc_error(code, base)
+  }
+}
+
+/// Runs the statement to completion in ONE native call — reset, bind `params` (if given; else
+/// the current bindings), every `SQLITE_ROW` encoded into a binary row frame written straight
+/// into `out`, reset — optionally reading its counters (`status`) and running under `budget`.
+/// The returned frame is `out`'s own view, refreshed by every call through it (copy it with
+/// `to_bytes` / `copy_to` to keep it).
+/// Errors: `SQLITE_TOOBIG` once the frame would exceed `max_bytes` (<= 0: `FRAME_MAX_BYTES`).
+pub fn Stmt::query_all_binary_into(
+  self : Stmt,
+  out : QueryBuffer,
+  params? : Params,
+  max_bytes : Int = 0,
+  status : Bool = false,
+  reset_status : Bool = true,
+  budget? : Budget,
+) -> Result[BinaryRows, SqliteError] {
+  let mut pptr = bytes_data_ptr(out.heap)
+  let mut plen = -1
+  let mut pkeep = out.heap
+  match params {
+    Some(p) => {
+      p.seal()
+      pptr = bytes_data_ptr(p.buf)
+      plen = p.len
+      pkeep = p.buf
+    }
+    None => ()
+  }
+  let rc = pion_sqlite_query_all_binary(
+    self.handle,
+    pptr,
+    plen,
+    bytes_data_ptr(out.data),
+    out.data.length().to_int64(),
+    max_bytes.to_int64(),
+    run_flags(status, reset_status, budget),
+    budget_steps_arg(budget),
+    budget_deadline_arg(budget),
+    budget_every_arg(budget),
+    bytes_data_ptr(out.info),
+    bytes_data_ptr(out.heap),
+  )
+  let _ = pkeep.length()
+  if rc != SQLITE_OK {
+    out.clear_view() // never a stale frame after a failure
+    return Err(run_error(self.handle, rc, out.info))
+  }
+  // The buffer's one view, updated in place: no allocation for the rows.
+  out.refresh()
+  Ok(out.view)
+}
+
+/// Allocation-free `query_all_binary_into` for hot loops: the raw SQLite code (`SQLITE_OK` on
+/// success). The rows are `out.rows()`, counters / budget outcome `out.info()`, and an error's
+/// message `out.error(self, rc)`.
+pub fn Stmt::query_all_binary_status(
+  self : Stmt,
+  out : QueryBuffer,
+  params : Params,
+  max_bytes : Int = 0,
+  budget? : Budget,
+) -> Int {
+  params.seal()
+  let rc = pion_sqlite_query_all_binary(
+    self.handle,
+    bytes_data_ptr(params.buf),
+    params.len,
+    bytes_data_ptr(out.data),
+    out.data.length().to_int64(),
+    max_bytes.to_int64(),
+    run_flags(false, false, budget),
+    budget_steps_arg(budget),
+    budget_deadline_arg(budget),
+    budget_every_arg(budget),
+    bytes_data_ptr(out.info),
+    bytes_data_ptr(out.heap),
+  )
+  let _ = params.buf.length()
+  if rc == SQLITE_OK {
+    out.refresh()
+  } else {
+    out.clear_view() // never a stale frame after a failure
+  }
+  rc
+}
+
+fn QueryBuffer::clear_view(self : QueryBuffer) -> Unit {
+  let v = self.view
+  v.len = 0
+  v.rows = 0
+  v.cols = 0
+  v.row_index = None
+}
+
+fn QueryBuffer::refresh(self : QueryBuffer) -> Unit {
+  let n = self.info.read_i64_le(INFO_LEN_BYTES * 8).to_int()
+  let heap = ptr_read_ptr(bytes_data_ptr(self.heap), 0L)
+  if !ptr_is_null(heap) {
+    self.data = bytes_from_ptr(heap, n)
+    pion_sqlite_free(heap)
+  }
+  let d = self.data
+  let v = self.view
+  v.data = d
+  v.len = n
+  v.rows = d.read_i32_le(1)
+  v.cols = d.read_i32_le(5)
+  v.row_index = None
+}
+
+/// The frame of the last call through this buffer (empty: 0 rows, 0 cols, after a failure).
+pub fn QueryBuffer::rows(self : QueryBuffer) -> BinaryRows {
+  self.view
+}
+
+/// The error of a failed `*_status` call through this buffer (`rc` is what it returned).
+pub fn QueryBuffer::error(self : QueryBuffer, stmt : Stmt, rc : Int) -> SqliteError {
+  run_error(stmt.handle, rc, self.info)
+}
+
+/// Allocation-free `execute` for hot loops: `sqlite3_changes64` (>= 0) or the negated extended
+/// error code, with bit 30 (`0x40000000`) set when the bridge itself refused the call (call
+/// `execute` instead when the error's message matters).
+pub fn Stmt::execute_status(self : Stmt, params : Params) -> Int64 {
+  params.seal()
+  let r = pion_sqlite_execute_changes(self.handle, bytes_data_ptr(params.buf), params.len)
+  let _ = params.buf.length()
+  r
+}
+
+/// `query_all_binary_into` with a fresh buffer of its own (the frame is exactly sized).
+pub fn Stmt::query_all_binary(
+  self : Stmt,
+  params? : Params,
+  max_bytes : Int = 0,
+  budget? : Budget,
+) -> Result[BinaryRows, SqliteError] {
+  let out = QueryBuffer::new(capacity=256)
+  match params {
+    Some(p) => {
+      match budget {
+        Some(b) => self.query_all_binary_into(out, params=p, max_bytes=max_bytes, budget=b)
+        None => self.query_all_binary_into(out, params=p, max_bytes=max_bytes)
+      }
+    }
+    None => {
+      match budget {
+        Some(b) => self.query_all_binary_into(out, max_bytes=max_bytes, budget=b)
+        None => self.query_all_binary_into(out, max_bytes=max_bytes)
+      }
+    }
+  }
+}
+
+/// Runs a statement to completion in ONE native call (reset, bind `params` if given, step until
+/// done discarding rows, reset) and returns `sqlite3_changes64`. With `info`, its counters and
+/// budget outcome are written there.
+pub fn Stmt::execute(
+  self : Stmt,
+  params? : Params,
+  budget? : Budget,
+  info? : QueryBuffer,
+) -> Result[Int64, SqliteError] {
+  let plain = match info {
+    Some(_) => false
+    None => {
+      match budget {
+        Some(_) => false
+        None => true
+      }
+    }
+  }
+  if plain {
+    // Hot path: no counters, no budget, nothing allocated.
+    let r = match params {
+      Some(p) => {
+        p.seal()
+        let v = pion_sqlite_execute_changes(self.handle, bytes_data_ptr(p.buf), p.len)
+        let _ = p.buf.length()
+        v
+      }
+      None => {
+        let none = Bytes::new(0)
+        pion_sqlite_execute_changes(self.handle, bytes_data_ptr(none), -1)
+      }
+    }
+    if r < 0L {
+      let raw = (0L - r).to_int()
+      if (raw & OWN_ERROR_BIT) != 0 {
+        let code = raw & (OWN_ERROR_BIT - 1)
+        return Err(rc_error(code, errstr(code)))
+      }
+      return Err(rc_error(raw, stmt_errmsg(self.handle)))
+    }
+    return Ok(r)
+  }
+  let ibuf = match info {
+    Some(q) => q.info
+    None => Bytes::new(INFO_SLOTS * 8)
+  }
+  let status = match info {
+    Some(_) => true
+    None => false
+  }
+  let rc = match params {
+    Some(p) => {
+      p.seal()
+      let r = pion_sqlite_execute(
+        self.handle,
+        bytes_data_ptr(p.buf),
+        p.len,
+        run_flags(status, true, budget),
+        budget_steps_arg(budget),
+        budget_deadline_arg(budget),
+        budget_every_arg(budget),
+        bytes_data_ptr(ibuf),
+      )
+      let _ = p.buf.length()
+      r
+    }
+    None => {
+      pion_sqlite_execute(
+        self.handle,
+        bytes_data_ptr(ibuf),
+        -1,
+        run_flags(status, true, budget),
+        budget_steps_arg(budget),
+        budget_deadline_arg(budget),
+        budget_every_arg(budget),
+        bytes_data_ptr(ibuf),
+      )
+    }
+  }
+  if rc != SQLITE_OK {
+    return Err(run_error(self.handle, rc, ibuf))
+  }
+  Ok(ibuf.read_i64_le(INFO_CHANGES * 8))
 }

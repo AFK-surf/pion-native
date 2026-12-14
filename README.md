@@ -12,7 +12,7 @@ Official cross-platform native/FFI runtime bridge packages for [Pion](https://gi
 
 | Package | Version | License | Description |
 | --- | --- | --- | --- |
-| [`sqlite`](packages/sqlite) | `0.1.0` | MIT | Safe cross-platform SQLite 3 runtime binding (`Db`, `Stmt`, prepared statements, transactions, nested savepoints, WAL checkpoints, busy timeout) |
+| [`sqlite`](packages/sqlite) | `0.2.0` | MIT | Safe cross-platform SQLite 3 runtime binding (`Db`, `Stmt`, prepared statements, transactions, nested savepoints, WAL checkpoints, busy timeout) plus one-call binary row frames (`query_all_binary`, `execute`), native commit / page-cache / statement counters, progress-handler budgets and cross-thread `interrupt` |
 | [`udp`](packages/udp) | `0.1.0` | MIT | QUIC-grade non-blocking UDP sockets: ECN, DSCP, destination address / interface reporting, source address selection, Linux GSO/GRO + `recvmmsg`/`sendmmsg`, Apple `sendmsg_x`/`recvmsg_x`, Windows `WSASendMsg`/`WSARecvMsg` |
 | [`netwatch`](packages/netwatch) | `0.1.0` | MIT | Network interface snapshots (flags, MAC, IPv4/IPv6 prefixes, IPv6 scope ids and address flags), default route and gateway, and handle-based change monitoring: Linux netlink, BSD/Darwin `getifaddrs` + `PF_ROUTE`, Windows IP Helper (no WMI) |
 
@@ -28,7 +28,7 @@ Or depend on it by path/git in `pion.toml`:
 
 ```toml
 [dependencies]
-sqlite = { git = "https://github.com/AFK-surf/pion-native.git", tag = "sqlite-v0.1.0", subdir = "packages/sqlite" }
+sqlite = { git = "https://github.com/AFK-surf/pion-native.git", tag = "sqlite-v0.2.0", subdir = "packages/sqlite" }
 ```
 
 ### Example
@@ -61,7 +61,7 @@ fn run_example() -> Result[Int64, sqlite::SqliteError] {
 
 ## Platform Linking & System Requirements
 
-`packages/sqlite` v0.1.0 requires **SQLite >= 3.37.0** (for 64-bit `sqlite3_changes64` / `sqlite3_total_changes64`, enforced at compile time) and links against the platform's system SQLite library via `[link.<target>]` in `packages/sqlite/pion.toml`:
+`packages/sqlite` requires **SQLite >= 3.37.0** (for 64-bit `sqlite3_changes64` / `sqlite3_total_changes64`, enforced at compile time) and links against the platform's system SQLite library via `[link.<target>]` in `packages/sqlite/pion.toml`:
 
 | Target | Link config | System requirement |
 | --- | --- | --- |

@@ -1,0 +1,418 @@
+///| Head-to-head benchmark for `packages/sqlite` (the Rust `rusqlite` twin lives in `../rust`).
+///|
+///| usage: sqlite_bench point <db> <lookups>            one-call query_all_binary per lookup
+///|        sqlite_bench point-step <db> <lookups>       bind_int64 + step + column_* per lookup
+///|        sqlite_bench budget <db> <lookups>           point, each lookup under a budget
+///|        sqlite_bench write <db> <rows> <txns>        execute(Params) in BEGIN..COMMIT batches
+///|        sqlite_bench bulk <db> <iters>               10,000 x 5 rows with query_all_binary
+///|        sqlite_bench bulk-step <db> <iters>          the same rows with step + column_*
+///|
+///| stdout carries only work-derived lines (counts and the SHA-256 of every row frame), so
+///| every implementation must print identical bytes; timings go to stderr as one JSON object.
+
+import "sqlite"
+
+let ROWS : Int = 10000
+
+let PRAGMAS : String = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = OFF;"
+
+let SCHEMA : String = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL, data BLOB, n INTEGER);"
+
+let FILL : String = "INSERT INTO t (id, name, score, data, n) WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 10000) SELECT i, 'name-' || i || '-名', CASE WHEN i % 13 = 0 THEN NULL ELSE i * 0.5 END, CASE WHEN i % 9 = 0 THEN NULL ELSE CAST(printf('%0*d', i % 48, i) AS BLOB) END, i * 1000003 - 5000000000 FROM r;"
+
+let LOOKUP : String = "SELECT id, name, score, data, n FROM t WHERE id = ?"
+
+let ALL : String = "SELECT id, name, score, data, n FROM t ORDER BY id"
+
+/// A growable byte sink (frames are appended back to back).
+struct Out {
+  mut buf : Bytes
+  mut len : Int
+}
+
+fn Out::new(cap : Int) -> Out {
+  Out::{ buf: Bytes::new(cap), len: 0 }
+}
+
+fn Out::reserve(self : Out, n : Int) -> Unit {
+  if self.len + n <= self.buf.length() {
+    return ()
+  }
+  let mut cap = self.buf.length() * 2
+  if cap < self.len + n {
+    cap = self.len + n
+  }
+  let nb = Bytes::new(cap)
+  self.buf.blit_to(nb, 0, 0, self.len)
+  self.buf = nb
+}
+
+fn Out::view(self : Out, v : BytesView) -> Unit {
+  let n = v.length()
+  self.reserve(n)
+  v.blit_to(self.buf, 0, self.len, n)
+  self.len = self.len + n
+}
+
+fn Out::byte(self : Out, b : Int) -> Unit {
+  self.reserve(1)
+  self.buf[self.len] = b.to_byte()
+  self.len = self.len + 1
+}
+
+fn Out::u32(self : Out, v : Int) -> Unit {
+  self.reserve(4)
+  ptr_write_i32(bytes_data_ptr(self.buf), self.len.to_int64(), v)
+  self.len = self.len + 4
+}
+
+fn Out::i64(self : Out, v : Int64) -> Unit {
+  self.reserve(8)
+  ptr_write_i64(bytes_data_ptr(self.buf), self.len.to_int64(), v)
+  self.len = self.len + 8
+}
+
+fn Out::sha256(self : Out) -> String {
+  let sb = StringBuilder::with_capacity(self.len)
+  sb.write_bytes(self.buf.slice(0, self.len))
+  sha256_hex(sb.to_string())
+}
+
+fn die(world : World, msg : String) -> Int {
+  io_eprintln(world, "sqlite_bench: " + msg)
+  2
+}
+
+fn open_db(path : String, fill : Bool) -> Result[sqlite::Db, sqlite::SqliteError] {
+  let db = match sqlite::Db::open(path) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  let sql = if fill { PRAGMAS + SCHEMA + FILL } else { PRAGMAS + SCHEMA }
+  match db.exec_all(sql) {
+    Ok(_) => Ok(db)
+    Err(e) => Err(e)
+  }
+}
+
+fn timing(world : World, total_ns : Int64, ops : Int, extra : String) -> Unit {
+  io_eprintln(
+    world,
+    "{\"total_ns\":" +
+    total_ns.to_string() +
+    ",\"ops\":" +
+    ops.to_string() +
+    ",\"ns_per_op\":" +
+    (total_ns / ops.to_int64()).to_string() +
+    extra +
+    "}",
+  )
+}
+
+fn lookup_id(i : Int) -> Int {
+  (i * 7919) % ROWS + 1
+}
+
+// mode 0: query_all_binary, 1: step + column_*, 2: query_all_binary under a budget
+fn point(world : World, path : String, count : Int, mode : Int) -> Int {
+  let db = match open_db(path, true) {
+    Ok(d) => d
+    Err(e) => return die(world, e.message)
+  }
+  let st = match db.prepare(LOOKUP) {
+    Ok(s) => s
+    Err(e) => return die(world, e.message)
+  }
+  let out = Out::new(count * 64)
+  let qb = sqlite::QueryBuffer::new(capacity=256)
+  let p = sqlite::Params::new()
+  let budget = sqlite::Budget::new(max_steps=1000000L, every=1000)
+  let t0 = sqlite::monotonic_ns()
+  for i in 0..<count {
+    let id = lookup_id(i)
+    if mode == 1 {
+      match step_frame(st, id, out) {
+        Ok(_) => ()
+        Err(e) => return die(world, e.message)
+      }
+    } else {
+      let _ = p.clear().push_int(id)
+      let rc = if mode == 2 {
+        st.query_all_binary_status(qb, p, budget=budget)
+      } else {
+        st.query_all_binary_status(qb, p)
+      }
+      if rc != sqlite::SQLITE_OK {
+        return die(world, qb.error(st, rc).message)
+      }
+      let rows = qb.rows()
+      let n = rows.byte_len()
+      out.reserve(n)
+      rows.copy_to(out.buf, out.len)
+      out.len = out.len + n
+    }
+  }
+  let total = sqlite::monotonic_ns() - t0
+  io_println(
+    world,
+    "point lookups=" + count.to_string() + " bytes=" + out.len.to_string() + " sha256=" + out.sha256(),
+  )
+  timing(world, total, count, "")
+  let _ = st.finalize()
+  let _ = db.close()
+  0
+}
+
+// One lookup with the v0.1 per-value API, encoded into the same frame bytes.
+fn step_frame(st : sqlite::Stmt, id : Int, out : Out) -> Result[Unit, sqlite::SqliteError] {
+  match st.reset() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if st.bind_int64_status(1, id.to_int64()) != sqlite::SQLITE_OK {
+    return Err(sqlite::SqliteError::{ code: sqlite::SQLITE_ERROR, message: "bind" })
+  }
+  encode_rows(st, out)
+}
+
+fn encode_rows(st : sqlite::Stmt, out : Out) -> Result[Unit, sqlite::SqliteError] {
+  let cols = match st.column_count() {
+    Ok(c) => c
+    Err(e) => return Err(e)
+  }
+  let start = out.len
+  out.byte(0)
+  out.u32(0)
+  out.u32(cols)
+  let mut rows = 0
+  while true {
+    let rc = st.step_status()
+    if rc == sqlite::SQLITE_DONE {
+      break
+    }
+    if rc != sqlite::SQLITE_ROW {
+      return Err(sqlite::SqliteError::{ code: rc, message: sqlite::errstr(rc) })
+    }
+    rows = rows + 1
+    for c in 0..<cols {
+      let ty = match st.column_type(c) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      match ty {
+        sqlite::ColumnType::Integer => {
+          match st.column_int64(c) {
+            Ok(v) => {
+              out.byte(1)
+              out.i64(v)
+            }
+            Err(e) => return Err(e)
+          }
+        }
+        sqlite::ColumnType::Float => {
+          match st.column_double(c) {
+            Ok(v) => {
+              if v.is_finite() {
+                out.byte(2)
+                out.i64(v.to_bits())
+              } else {
+                out.byte(0)
+              }
+            }
+            Err(e) => return Err(e)
+          }
+        }
+        sqlite::ColumnType::Text => {
+          match st.column_text_bytes(c) {
+            Ok(b) => {
+              out.byte(3)
+              out.u32(b.length())
+              out.view(b.as_view())
+            }
+            Err(e) => return Err(e)
+          }
+        }
+        sqlite::ColumnType::Blob => {
+          match st.column_blob(c) {
+            Ok(b) => {
+              out.byte(4)
+              out.u32(b.length())
+              out.view(b.as_view())
+            }
+            Err(e) => return Err(e)
+          }
+        }
+        sqlite::ColumnType::Null => out.byte(0)
+      }
+    }
+  }
+  ptr_write_i32(bytes_data_ptr(out.buf), (start + 1).to_int64(), rows)
+  let _ = st.reset()
+  Ok(())
+}
+
+fn write(world : World, path : String, rows : Int, txns : Int) -> Int {
+  let db = match open_db(path, false) {
+    Ok(d) => d
+    Err(e) => return die(world, e.message)
+  }
+  let _ = db.drain_commits()
+  let ins = match db.prepare("INSERT INTO t (id, name, score, data, n) VALUES (?, ?, ?, ?, ?)") {
+    Ok(s) => s
+    Err(e) => return die(world, e.message)
+  }
+  let per = rows / txns
+  let p = sqlite::Params::new(capacity=128)
+  let blob = Bytes::new(32)
+  let t0 = sqlite::monotonic_ns()
+  for t in 0..<txns {
+    match db.exec("BEGIN") {
+      Ok(_) => ()
+      Err(e) => return die(world, e.message)
+    }
+    for k in 0..<per {
+      let i = t * per + k + 1
+      let bl = i % 32
+      for j in 0..<bl {
+        blob[j] = ((i * 31 + j) & 0xFF).to_byte()
+      }
+      let _ = p.clear()
+      .push_int(i)
+      .push_text("w-" + i.to_string())
+      .push_double(i.to_double() * 0.25)
+      .push_blob(blob.view(0, bl))
+      .push_int64(i.to_int64() * i.to_int64())
+      let changes = ins.execute_status(p)
+      if changes < 0L {
+        return die(world, "insert failed with code " + (0L - changes).to_string())
+      }
+    }
+    match db.exec("COMMIT") {
+      Ok(_) => ()
+      Err(e) => return die(world, e.message)
+    }
+  }
+  let total = sqlite::monotonic_ns() - t0
+  let commits = match db.drain_commits() {
+    Ok(n) => n
+    Err(e) => return die(world, e.message)
+  }
+  let all = match db.prepare(ALL) {
+    Ok(s) => s
+    Err(e) => return die(world, e.message)
+  }
+  let frame = match all.query_all_binary() {
+    Ok(r) => r
+    Err(e) => return die(world, e.message)
+  }
+  let out = Out::new(frame.byte_len())
+  out.view(frame.as_view())
+  io_println(
+    world,
+    "write rows=" +
+    frame.rows().to_string() +
+    " txns=" +
+    txns.to_string() +
+    " commits=" +
+    commits.to_string() +
+    " sha256=" +
+    out.sha256(),
+  )
+  timing(world, total, per * txns, "")
+  let _ = all.finalize()
+  let _ = ins.finalize()
+  let _ = db.close()
+  0
+}
+
+fn bulk(world : World, path : String, iters : Int, step : Bool) -> Int {
+  let db = match open_db(path, true) {
+    Ok(d) => d
+    Err(e) => return die(world, e.message)
+  }
+  let st = match db.prepare(ALL) {
+    Ok(s) => s
+    Err(e) => return die(world, e.message)
+  }
+  let qb = sqlite::QueryBuffer::new(capacity=4096)
+  let out = Out::new(4096)
+  let samples : Array[Int64] = Array::with_capacity(iters)
+  let mut first = ""
+  let mut rows = 0
+  let mut bytes = 0
+  for it in 0..<iters {
+    let t0 = sqlite::monotonic_ns()
+    if step {
+      out.len = 0
+      match encode_rows(st, out) {
+        Ok(_) => ()
+        Err(e) => return die(world, e.message)
+      }
+      samples.push(sqlite::monotonic_ns() - t0)
+      if it == 0 {
+        first = out.sha256()
+        rows = out.buf.read_i32_le(1)
+        bytes = out.len
+      }
+    } else {
+      match st.query_all_binary_into(qb) {
+        Ok(r) => {
+          samples.push(sqlite::monotonic_ns() - t0)
+          if it == 0 {
+            let o = Out::new(r.byte_len())
+            o.view(r.as_view())
+            first = o.sha256()
+            rows = r.rows()
+            bytes = r.byte_len()
+          }
+        }
+        Err(e) => return die(world, e.message)
+      }
+    }
+  }
+  let mut total = 0L
+  for s in samples {
+    total = total + s
+  }
+  samples.sort()
+  io_println(
+    world,
+    "bulk rows=" + rows.to_string() + " cols=5 bytes=" + bytes.to_string() + " sha256=" + first,
+  )
+  timing(world, total, iters, ",\"median_iter_ns\":" + samples[iters / 2].to_string())
+  let _ = st.finalize()
+  let _ = db.close()
+  0
+}
+
+fn arg_int(args : Array[String], i : Int, default : Int) -> Int {
+  if args.length() > i {
+    args[i].to_int().unwrap_or(default)
+  } else {
+    default
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() < 3 {
+    return die(world, "usage: sqlite_bench point|point-step|budget|write|bulk|bulk-step <db> ...")
+  }
+  let mode = args[1]
+  let path = args[2]
+  if mode == "point" {
+    point(world, path, arg_int(args, 3, 50000), 0)
+  } else if mode == "point-step" {
+    point(world, path, arg_int(args, 3, 50000), 1)
+  } else if mode == "budget" {
+    point(world, path, arg_int(args, 3, 50000), 2)
+  } else if mode == "write" {
+    write(world, path, arg_int(args, 3, 10000), arg_int(args, 4, 100))
+  } else if mode == "bulk" {
+    bulk(world, path, arg_int(args, 3, 30), false)
+  } else if mode == "bulk-step" {
+    bulk(world, path, arg_int(args, 3, 30), true)
+  } else {
+    die(world, "unknown mode " + mode)
+  }
+}

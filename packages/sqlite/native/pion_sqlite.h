@@ -68,6 +68,111 @@ void *pion_sqlite_column_blob(int64_t stmt, int32_t index, int64_t *out_len, int
 
 void pion_sqlite_free(void *ptr);
 
+// --- v0.2.0 -------------------------------------------------------------------------------
+
+// Binary cell tags (row frames and parameter frames, little-endian):
+//   0 Null | 1 Int64 (8 B) | 2 Float64 (8 B; NaN/Inf encode as Null) | 3 Text (u32 len + UTF-8)
+//   | 4 Blob (u32 len + bytes).
+// Row frame: u8 version = 0, u32 rows, u32 cols, then rows * cols cells in row order.
+// Parameter frame: u32 count, then `count` cells bound to ?1..?count.
+#define PION_SQLITE_CELL_NULL 0
+#define PION_SQLITE_CELL_INT64 1
+#define PION_SQLITE_CELL_FLOAT64 2
+#define PION_SQLITE_CELL_TEXT 3
+#define PION_SQLITE_CELL_BLOB 4
+
+// Budget preemption reasons.
+#define PION_SQLITE_BUDGET_NONE 0
+#define PION_SQLITE_BUDGET_STEPS 1
+#define PION_SQLITE_BUDGET_DEADLINE 2
+#define PION_SQLITE_BUDGET_YIELD 3
+
+// `flags` of query_all_binary / execute.
+#define PION_SQLITE_RUN_STATUS 1       // fill INFO_VM_STEPS..INFO_AUTOINDEX
+#define PION_SQLITE_RUN_RESET_STATUS 2 // ...and reset the statement's counters
+#define PION_SQLITE_RUN_BUDGET 4       // arm a budget for this call alone
+#define PION_SQLITE_RUN_GIVE_WAY 8     // ...that also yields while `set_yield` is raised
+
+// `info` slots (int64) written by query_all_binary / execute.
+#define PION_SQLITE_INFO_LEN_BYTES 0
+#define PION_SQLITE_INFO_ROWS 1
+#define PION_SQLITE_INFO_CHANGES 2
+#define PION_SQLITE_INFO_VM_STEPS 3
+#define PION_SQLITE_INFO_FULLSCAN 4
+#define PION_SQLITE_INFO_SORTS 5
+#define PION_SQLITE_INFO_AUTOINDEX 6
+#define PION_SQLITE_INFO_BUDGET_BY 7
+#define PION_SQLITE_INFO_BUDGET_STEPS 8
+#define PION_SQLITE_INFO_EXT 9
+#define PION_SQLITE_INFO_OWN_ERROR 10
+#define PION_SQLITE_INFO_LEN 12
+
+int64_t pion_sqlite_monotonic_ns(void);
+int32_t pion_sqlite_libversion_number(void);
+void *pion_sqlite_libversion(int64_t *out_len);
+
+// Thread-safe without `conn_lock`: pins the handle only, so it reaches a statement running on
+// another thread (also while `close` waits for that statement to drain).
+int32_t pion_sqlite_interrupt(int64_t db);
+int32_t pion_sqlite_set_yield(int64_t db, int32_t waiting);
+int64_t pion_sqlite_drain_commits(int64_t db, int32_t *out_rc);
+
+// Budget gate on the connection's progress handler (checked every `every` VM steps, 0 = 1000);
+// max_steps / deadline_ns < 0 mean none. disarm returns the preemption reason (or -MISUSE).
+int32_t pion_sqlite_budget_arm(
+    int64_t db,
+    int32_t every,
+    int64_t max_steps,
+    int64_t deadline_ns,
+    int32_t give_way);
+int32_t pion_sqlite_budget_disarm(int64_t db, int64_t *out_steps);
+
+int32_t pion_sqlite_db_status(int64_t db, int32_t op, int32_t reset, int64_t *out2);
+int32_t pion_sqlite_db_cache_status(int64_t db, int32_t reset, int64_t *out4);
+int32_t pion_sqlite_stmt_status(int64_t stmt, int32_t reset, int64_t *out8);
+
+int32_t pion_sqlite_exec_all(
+    int64_t db,
+    const char *sql,
+    int32_t sql_len,
+    int32_t *out_ext,
+    void **out_msg,
+    int64_t *out_msg_len);
+
+// One call: reset, bind `params` (params_len < 0 keeps the current bindings; parameters given
+// by a frame hold for that call only: text and blob ones are bound without a copy, and all are
+// dropped before any later step / bind_* / parameterless run could read them), run every row
+// into a row frame (into `buf` while it fits, then into a malloc'd buffer returned in *out_heap
+// to free with pion_sqlite_free), reset. Errors: SQLITE_TOOBIG past `max_bytes` (<= 0: the
+// INT32_MAX - 16 cap), SQLITE_MISUSE for a malformed parameter frame or `budget_every` < 0
+// (0: the connection's current progress-handler period, initially 1000).
+int32_t pion_sqlite_query_all_binary(
+    int64_t stmt,
+    const uint8_t *params,
+    int32_t params_len,
+    uint8_t *buf,
+    int64_t cap,
+    int64_t max_bytes,
+    int32_t flags,
+    int64_t budget_steps,
+    int64_t budget_deadline_ns,
+    int32_t budget_every,
+    int64_t *info,
+    void **out_heap);
+int32_t pion_sqlite_execute(
+    int64_t stmt,
+    const uint8_t *params,
+    int32_t params_len,
+    int32_t flags,
+    int64_t budget_steps,
+    int64_t budget_deadline_ns,
+    int32_t budget_every,
+    int64_t *info);
+// `execute` without counters or budget: sqlite3_changes64 (>= 0) or -(extended error code),
+// with PION_SQLITE_OWN_ERROR_BIT set when the bridge itself refused (SQLite's errmsg is stale).
+#define PION_SQLITE_OWN_ERROR_BIT 0x40000000
+int64_t pion_sqlite_execute_changes(int64_t stmt, const uint8_t *params, int32_t params_len);
+
 #ifdef __cplusplus
 }
 #endif

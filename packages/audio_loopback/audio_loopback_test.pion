@@ -1,0 +1,282 @@
+// Tests for `packages/audio_loopback`, all on synthetic streams (no audio hardware, no device is
+// opened and no permission prompt can appear): configuration and capabilities, argument
+// validation, the triangle source, exact f32 passthrough and i16 quantization through reused
+// buffers, channel mixing, resampling, partial blocks, drop-oldest accounting, a paced producer
+// thread, idempotent close and handle safety, and error codes. Multi-threaded checks and the
+// loopback -> Opus round trip live in `e2e/threads` (they need a `World`).
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ok_or_panic[T](r : Result[T, LoopbackError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect_err[T](r : Result[T, LoopbackError], want : LoopbackError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected " + want.message() + ", got Ok")
+    Err(e) => {
+      if e != want {
+        panic(what + ": expected " + want.message() + ", got " + e.message())
+      }
+    }
+  }
+}
+
+fn f32_at(b : Bytes, i : Int) -> Double {
+  let v = ptr_read_f32(bytes_data_ptr(b), (4 * i).to_int64())
+  let _ = b.length()
+  v
+}
+
+fn set_f32(b : Bytes, i : Int, v : Double) -> Unit {
+  ptr_write_f32(bytes_data_ptr(b), (4 * i).to_int64(), v)
+  let _ = b.length()
+}
+
+fn i16_at(b : Bytes, i : Int) -> Int {
+  let v = b[2 * i].to_int() | (b[2 * i + 1].to_int() << 8)
+  if v >= 32768 {
+    v - 65536
+  } else {
+    v
+  }
+}
+
+fn fed(config : LoopbackConfig, rate : Int, channels : Int) -> LoopbackStream {
+  ok_or_panic(
+    LoopbackStream::open_synthetic(
+      config,
+      SyntheticSource::new(source_rate=rate, source_channels=channels, speed_pct=0),
+    ),
+    "open_synthetic",
+  )
+}
+
+// `frames` interleaved f32 frames of `channels`, every sample `value`.
+fn constant(frames : Int, channels : Int, value : Double) -> Bytes {
+  let b = Bytes::new(frames * channels * 4)
+  for i in 0..<(frames * channels) {
+    set_f32(b, i, value)
+  }
+  b
+}
+
+test "config_defaults_and_block_sizes" {
+  let c = LoopbackConfig::new()
+  expect(c.sample_rate == 48000 && c.channels == 2 && c.frame_ms == 20, "defaults")
+  expect(c.ring_capacity_ms == 400 && c.exclude_self_pid, "ring / exclude defaults")
+  expect(c.frame_samples() == 960, "960 frames per 20 ms block")
+  expect(c.f32_block_bytes() == 7680 && c.i16_block_bytes() == 3840, "block bytes")
+  let m = LoopbackConfig::new(sample_rate=16000, channels=1, frame_ms=10)
+  expect(m.frame_samples() == 160 && m.i16_block_bytes() == 320, "16 kHz mono 10 ms")
+  let caps = capabilities()
+  expect(caps.backend.length() > 0, "backend name")
+  expect(caps.available == caps.unavailable_reason.is_none(), "reason iff unavailable")
+  if caps.process_tap {
+    expect(caps.backend == "coreaudio-process-tap", "process taps only on macOS")
+  }
+}
+
+test "invalid_arguments" {
+  expect_err(LoopbackStream::open(LoopbackConfig::new(sample_rate=44100)), LoopbackError::InvalidArg, "44.1 kHz out")
+  expect_err(LoopbackStream::open(LoopbackConfig::new(channels=3)), LoopbackError::InvalidArg, "3 channels")
+  expect_err(LoopbackStream::open(LoopbackConfig::new(frame_ms=15)), LoopbackError::InvalidArg, "15 ms")
+  expect_err(
+    LoopbackStream::open(LoopbackConfig::new(ring_capacity_ms=MAX_RING_MS + 1)),
+    LoopbackError::InvalidArg,
+    "ring too long",
+  )
+  expect_err(
+    LoopbackStream::open(LoopbackConfig::new(ring_capacity_ms=10)),
+    LoopbackError::InvalidArg,
+    "ring shorter than a block",
+  )
+  let c = LoopbackConfig::new()
+  expect_err(
+    LoopbackStream::open_synthetic(c, SyntheticSource::new(source_rate=7999)),
+    LoopbackError::InvalidArg,
+    "source rate",
+  )
+  expect_err(
+    LoopbackStream::open_synthetic(c, SyntheticSource::new(source_channels=65)),
+    LoopbackError::InvalidArg,
+    "source channels",
+  )
+  expect_err(LoopbackStream::open_synthetic(c, SyntheticSource::new(tone_hz=0)), LoopbackError::InvalidArg, "tone")
+  expect_err(
+    LoopbackStream::open_synthetic(c, SyntheticSource::new(speed_pct=-1)),
+    LoopbackError::InvalidArg,
+    "speed",
+  )
+  let s = fed(c, 48000, 2)
+  expect_err(s.read_f32_into(Bytes::new(s.f32_block_bytes() - 1)), LoopbackError::BufferTooSmall, "short f32")
+  expect_err(s.read_i16_into(Bytes::new(s.i16_block_bytes() - 1)), LoopbackError::BufferTooSmall, "short i16")
+  expect_err(s.read_f32_into(Bytes::new(s.f32_block_bytes()), timeout_ms=-2), LoopbackError::InvalidArg, "timeout")
+  expect_err(s.synthetic_feed(0), LoopbackError::InvalidArg, "feed 0")
+  expect_err(s.inject_f32(Bytes::new(7), 1), LoopbackError::InvalidArg, "short injection")
+  ok_or_panic(s.close(), "close")
+}
+
+test "synthetic_tone_through_reused_buffers" {
+  let s = ok_or_panic(
+    LoopbackStream::open_synthetic(LoopbackConfig::new(), SyntheticSource::new(tone_hz=1000, speed_pct=0)),
+    "open",
+  )
+  let f = Bytes::new(s.f32_block_bytes())
+  let pcm = Bytes::new(s.i16_block_bytes())
+  expect_err(s.read_f32_into(f), LoopbackError::WouldBlock, "empty ring")
+  expect(ok_or_panic(s.synthetic_feed(960), "feed") == 960, "fed 960")
+  expect(ok_or_panic(s.read_f32_into(f), "read f32") == 960, "one block")
+  expect(f32_at(f, 0) == -0.5, "left starts at the trough")
+  expect(f32_at(f, 1) == 0.0, "right a quarter period behind")
+  for i in 0..<1920 {
+    let v = f32_at(f, i)
+    expect(v >= -0.5 && v <= 0.5, "amplitude 0.5")
+  }
+  let _ = s.synthetic_feed(960)
+  expect(ok_or_panic(s.read_i16_into(pcm), "read i16") == 960, "i16 block")
+  for i in 0..<1920 {
+    let v = i16_at(pcm, i)
+    expect(v >= -16384 && v <= 16384, "i16 amplitude")
+  }
+  let st = ok_or_panic(s.stats(), "stats")
+  expect(st.frames_captured == 1920L && st.frames_read == 1920L && st.frames_dropped == 0L, "counters")
+  expect(st.sample_rate == 48000 && st.channels == 2 && st.frame_samples == 960, "format")
+  expect(st.source_rate == 48000 && !st.excludes_self, "source")
+  ok_or_panic(s.close(), "close")
+}
+
+test "exact_passthrough_and_quantization" {
+  let s = fed(LoopbackConfig::new(sample_rate=16000, channels=1, frame_ms=10), 16000, 1)
+  let input = Bytes::new(160 * 4)
+  for i in 0..<160 {
+    set_f32(input, i, (i - 80).to_double() / 256.0)
+  }
+  set_f32(input, 0, 2.0)
+  set_f32(input, 1, -2.0)
+  set_f32(input, 2, 3.0 / 65536.0)
+  set_f32(input, 3, 1.0 / 65536.0)
+  expect(ok_or_panic(s.inject_f32(input, 160), "inject") == 160, "injected")
+  let out = ok_or_panic(s.read_f32(), "read_f32")
+  for i in 0..<160 {
+    expect(f32_at(out, i) == f32_at(input, i), "f32 passthrough is exact")
+  }
+  let _ = s.inject_f32(input, 160)
+  let pcm = ok_or_panic(s.read_i16(), "read_i16")
+  expect(i16_at(pcm, 0) == 32767 && i16_at(pcm, 1) == -32768, "saturation")
+  expect(i16_at(pcm, 2) == 2 && i16_at(pcm, 3) == 0, "round half to even")
+  for i in 4..<160 {
+    expect(i16_at(pcm, i) == (i - 80) * 128, "x * 32768")
+  }
+  ok_or_panic(s.close(), "close")
+}
+
+test "mixing_and_resampling" {
+  // Stereo -> mono averages; 24 kHz -> 48 kHz doubles the frame count.
+  let s = fed(LoopbackConfig::new(channels=1), 24000, 2)
+  let input = Bytes::new(481 * 2 * 4)
+  for i in 0..<481 {
+    set_f32(input, 2 * i, 0.25)
+    set_f32(input, 2 * i + 1, 0.75)
+  }
+  let _ = ok_or_panic(s.inject_f32(input, 481), "inject")
+  let out = Bytes::new(s.f32_block_bytes())
+  expect(ok_or_panic(s.read_f32_into(out), "read") == 960, "961 outputs make one block")
+  for i in 0..<960 {
+    expect(f32_at(out, i) == 0.5, "(L + R) / 2")
+  }
+  expect_err(s.read_f32_into(out), LoopbackError::WouldBlock, "the 961st frame is a partial block")
+  ok_or_panic(s.close(), "close")
+
+  // 44.1 kHz -> 48 kHz: one second gives 47,999 frames, 49 whole blocks.
+  let r = fed(LoopbackConfig::new(channels=1, ring_capacity_ms=1000), 44100, 1)
+  let _ = ok_or_panic(r.inject_f32(constant(44100, 1, 0.125), 44100), "inject 1 s")
+  let mut blocks = 0
+  while r.read_f32_status(out, 0) == 960 {
+    blocks = blocks + 1
+  }
+  expect(blocks == 49, "49 blocks, got " + blocks.to_string())
+  let st = ok_or_panic(r.stats(), "stats")
+  expect(st.source_rate == 44100 && st.frames_captured == 47040L, "resampled counters")
+  ok_or_panic(r.close(), "close")
+}
+
+test "overflow_drops_the_oldest_blocks" {
+  let s = fed(LoopbackConfig::new(channels=1, ring_capacity_ms=100), 48000, 1)
+  for k in 0..<8 {
+    let _ = ok_or_panic(s.inject_f32(constant(960, 1, k.to_double()), 960), "inject")
+  }
+  let out = Bytes::new(s.f32_block_bytes())
+  for k in 3..<8 {
+    expect(ok_or_panic(s.read_f32_into(out), "read") == 960, "block")
+    expect(f32_at(out, 0) == k.to_double() && f32_at(out, 959) == k.to_double(), "oldest kept block first")
+  }
+  expect_err(s.read_f32_into(out), LoopbackError::WouldBlock, "drained")
+  let st = ok_or_panic(s.stats(), "stats")
+  expect(st.frames_captured == 7680L && st.frames_read == 4800L && st.frames_dropped == 2880L, "accounting")
+  ok_or_panic(s.close(), "close")
+}
+
+test "paced_producer_thread" {
+  let s = ok_or_panic(
+    LoopbackStream::open_synthetic(
+      LoopbackConfig::new(sample_rate=24000, channels=2),
+      SyntheticSource::new(source_rate=44100, source_channels=6, speed_pct=1000),
+    ),
+    "open",
+  )
+  let buf = Bytes::new(s.i16_block_bytes())
+  for _ in 0..<5 {
+    expect(ok_or_panic(s.read_i16_into(buf, timeout_ms=2000), "read") == 480, "24 kHz block")
+  }
+  expect_err(s.synthetic_feed(10), LoopbackError::InvalidArg, "a paced stream is not fed")
+  ok_or_panic(s.close(), "close")
+}
+
+test "close_is_idempotent_and_handles_die" {
+  let s = fed(LoopbackConfig::new(), 48000, 2)
+  let copy = s
+  ok_or_panic(s.close(), "close")
+  ok_or_panic(copy.close(), "second close")
+  let buf = Bytes::new(s.f32_block_bytes())
+  expect_err(s.read_f32_into(buf), LoopbackError::BadHandle, "read after close")
+  expect_err(copy.read_i16_into(buf), LoopbackError::BadHandle, "copy after close")
+  expect_err(s.stats(), LoopbackError::BadHandle, "stats after close")
+  expect_err(s.synthetic_feed(10), LoopbackError::BadHandle, "feed after close")
+  expect(s.read_f32_status(buf, 0) == LoopbackError::BadHandle.status(), "raw status")
+  // A new stream takes the slot back; the old handle stays dead.
+  let t = fed(LoopbackConfig::new(), 48000, 2)
+  expect_err(s.read_f32_into(buf), LoopbackError::BadHandle, "old handle after reuse")
+  expect_err(t.read_f32_into(buf), LoopbackError::WouldBlock, "new stream alive")
+  ok_or_panic(t.close(), "close new")
+}
+
+test "error_codes_round_trip" {
+  let all = [
+    LoopbackError::PermissionDenied,
+    LoopbackError::Unsupported,
+    LoopbackError::DeviceUnavailable,
+    LoopbackError::InvalidArg,
+    LoopbackError::BufferTooSmall,
+    LoopbackError::BadHandle,
+    LoopbackError::Closed,
+    LoopbackError::WouldBlock,
+    LoopbackError::NoMemory,
+    LoopbackError::TableFull,
+    LoopbackError::Internal,
+    LoopbackError::Other(-77),
+  ]
+  for e in all {
+    expect(LoopbackError::from_status(e.status()) == Some(e), "round trip " + e.message())
+    expect(e.message().length() > 0, "message")
+  }
+  expect(LoopbackError::from_status(0).is_none(), "success")
+  expect(LoopbackError::from_status(960).is_none(), "frame counts")
+}

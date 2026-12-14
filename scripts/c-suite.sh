@@ -14,7 +14,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring"}
+PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback"}
 
 OS=$(uname -s)
 if [ "$OS" = Darwin ]; then
@@ -24,8 +24,12 @@ else
   OPUS_FLAGS=$(pkg-config --cflags --libs opus 2>/dev/null || echo "-lopus")
 fi
 KEYRING_FLAGS=""
+# audio_loopback: Core Audio + the Objective-C runtime on macOS; `dlopen` (libpulse-simple is
+# loaded at run time, never linked) elsewhere.
+AUDIO_LOOPBACK_FLAGS="-ldl"
 if [ "$OS" = Darwin ]; then
   KEYRING_FLAGS="-framework Security -framework CoreFoundation"
+  AUDIO_LOOPBACK_FLAGS="-framework CoreAudio -framework CoreFoundation -lobjc"
 fi
 TSAN_RUN=""
 if [ "$OS" = Linux ] && command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
@@ -37,6 +41,7 @@ libs_for() {
     sqlite) echo "-lsqlite3 -lpthread" ;;
     opus) echo "$OPUS_FLAGS -lm -lpthread" ;;
     keyring) echo "$KEYRING_FLAGS -lpthread" ;;
+    audio_loopback) echo "$AUDIO_LOOPBACK_FLAGS -lm -lpthread" ;;
     *) echo "-lpthread" ;;
   esac
 }

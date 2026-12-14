@@ -1,0 +1,93 @@
+///| Head-to-head benchmark of the `packages/audio_loopback` capture pipeline (the twin is
+///| `../rust`): a fed synthetic stream produces each 20 ms of source audio on this thread
+///| (triangle source -> channel mix -> linear resampler -> sequence-locked block ring, the code
+///| the OS audio callback runs) and reads the blocks back (f32 copy or i16 quantization), as a
+///| capture loop does before handing 20 ms frames to an encoder.
+///|
+///|   audio_loopback_bench mono16|stereo32|speech16 <blocks> <pcm_out>
+///|
+///| Workloads: `mono16` 44.1 kHz stereo -> 48 kHz mono i16, `stereo32` 48 kHz stereo -> 48 kHz
+///| stereo f32, `speech16` 48 kHz stereo -> 16 kHz mono i16. Prints the block and frame counts on
+///| stdout, the first `KEEP` blocks of PCM to `pcm_out`, and one JSON timing object on stderr.
+
+import "audio_loopback"
+
+let KEEP : Int = 250
+
+fn die(world : World, msg : String) -> Int {
+  io_eprintln(world, "audio_loopback_bench: " + msg)
+  2
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() < 4 {
+    return die(world, "usage: audio_loopback_bench mono16|stereo32|speech16 <blocks> <pcm_out>")
+  }
+  let mode = args[1]
+  let blocks = args[2].to_int().unwrap_or(10000)
+  let (out_rate, out_ch, src_rate, f32) = if mode == "mono16" {
+    (48000, 1, 44100, false)
+  } else if mode == "stereo32" {
+    (48000, 2, 48000, true)
+  } else if mode == "speech16" {
+    (16000, 1, 48000, false)
+  } else {
+    return die(world, "unknown mode " + mode)
+  }
+  let s = match audio_loopback::LoopbackStream::open_synthetic(
+    audio_loopback::LoopbackConfig::new(sample_rate=out_rate, channels=out_ch),
+    audio_loopback::SyntheticSource::new(source_rate=src_rate, source_channels=2, tone_hz=440, speed_pct=0),
+  ) {
+    Ok(x) => x
+    Err(e) => return die(world, e.message())
+  }
+  let feed = src_rate / 50
+  let block_bytes = if f32 { s.f32_block_bytes() } else { s.i16_block_bytes() }
+  let buf = Bytes::new(block_bytes)
+  let kept = Bytes::new(KEEP * block_bytes)
+  let mut read = 0
+  let t0 = clock_monotonic_us()
+  for _ in 0..<blocks {
+    if s.synthetic_feed(feed) != Ok(feed) {
+      return die(world, "feed failed")
+    }
+    let mut more = true
+    while more {
+      let n = if f32 { s.read_f32_status(buf, 0) } else { s.read_i16_status(buf, 0) }
+      if n > 0 {
+        if read < KEEP {
+          let base = read * block_bytes
+          for j in 0..<block_bytes {
+            kept[base + j] = buf[j]
+          }
+        }
+        read = read + 1
+      } else {
+        more = false
+      }
+    }
+  }
+  let total_ns = (clock_monotonic_us() - t0) * 1000L
+  let st = match s.stats() {
+    Ok(x) => x
+    Err(e) => return die(world, e.message())
+  }
+  let _ = s.close()
+  let keep_n = if read < KEEP { read } else { KEEP }
+  match fs_write_atomic_bytes(args[3], kept.slice(0, keep_n * block_bytes)) {
+    Ok(_) => ()
+    Err(e) => return die(world, args[3] + ": " + e)
+  }
+  io_println(
+    world,
+    mode + " blocks_fed=" + blocks.to_string() + " blocks_read=" + read.to_string() + " frames=" +
+    st.frames_read.to_string() + " dropped=" + st.frames_dropped.to_string(),
+  )
+  io_eprintln(
+    world,
+    "{\"total_ns\":" + total_ns.to_string() + ",\"ops\":" + blocks.to_string() + ",\"ns_per_op\":" +
+    (total_ns / blocks.to_int64()).to_string() + "}",
+  )
+  0
+}

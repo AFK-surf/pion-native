@@ -1,0 +1,27 @@
+[package]
+name = "audio_loopback"
+version = "0.1.0"
+license = "MIT"
+description = "System audio loopback capture for Pion without UI dependencies: macOS Core Audio process taps, Windows WASAPI loopback and the Linux PulseAudio / PipeWire monitor source (loaded at run time), as fixed 10-60 ms f32 / i16 PCM blocks from a lock-free bounded ring"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_audio_loopback.c"]
+libs = ["m", "dl", "pthread"]
+
+[link.macos]
+c_sources = ["native/pion_audio_loopback.c"]
+frameworks = ["CoreAudio", "CoreFoundation"]
+libs = ["objc"]
+
+[link.ios]
+c_sources = ["native/pion_audio_loopback.c"]
+
+[link.android]
+c_sources = ["native/pion_audio_loopback.c"]
+libs = ["m"]
+
+[link.windows]
+c_sources = ["native/pion_audio_loopback.c"]
+libs = ["ole32"]

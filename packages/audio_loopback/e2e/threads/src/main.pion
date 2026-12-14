@@ -1,0 +1,328 @@
+///| Multi-threaded end-to-end check for `packages/audio_loopback` (tests have no `World`, so this
+///| runs as a program), entirely on synthetic streams (no audio hardware, no permission prompt):
+///| 1. 20 rounds of 8 threads reading one paced stream (`read_i16_into` / `read_f32_into` with
+///|    and without timeouts, `stats`) while a ninth closes it: every call returns a whole block,
+///|    `WouldBlock`, `Closed` or `BadHandle`, nothing else, and every block is in range.
+///| 2. A producer thread feeding a fed stream while a reader thread consumes it: with a ring
+///|    longer than the run, every block arrives exactly once (no drops).
+///| 3. Loopback -> Opus: 1 s of 20 ms 48 kHz stereo i16 blocks encoded with `opus` at 128 kbit/s
+///|    and decoded again must match the captured PCM (best delay near the encoder lookahead).
+///| 4. 8 threads churning streams open and closed.
+///|
+///|   pionc run packages/audio_loopback/e2e/threads
+
+import "audio_loopback"
+import "opus"
+
+let THREADS : Int = 8
+let ROUNDS : Int = 20
+let PER_THREAD : Int = 120
+
+fn fail(world : World, msg : String) -> Int {
+  io_eprintln(world, "audio_loopback e2e/threads: " + msg)
+  1
+}
+
+fn i16_at(b : Bytes, off : Int) -> Int {
+  let v = b[off].to_int() | (b[off + 1].to_int() << 8)
+  if v >= 32768 {
+    v - 65536
+  } else {
+    v
+  }
+}
+
+fn f32_at(b : Bytes, i : Int) -> Double {
+  let v = ptr_read_f32(bytes_data_ptr(b), (4 * i).to_int64())
+  let _ = b.length()
+  v
+}
+
+fn db_ratio(db : Int) -> Double {
+  let mut r = 1.0
+  for _ in 0..<(db / 10) {
+    r = r * 10.0
+  }
+  let mut rest = db % 10
+  while rest > 0 {
+    r = r * 1.2589254117941673
+    rest = rest - 1
+  }
+  r
+}
+
+fn expected_status(rc : Int) -> Bool {
+  rc == audio_loopback::LoopbackError::WouldBlock.status() || rc == audio_loopback::LoopbackError::Closed.status() ||
+  rc == audio_loopback::LoopbackError::BadHandle.status()
+}
+
+// Round of section 1. Returns the number of unexpected results.
+fn race_round(world : World, round : Int, frames : AtomicInt, closed_seen : AtomicInt) -> Int {
+  let bad = AtomicInt::new(0)
+  let s = match audio_loopback::LoopbackStream::open_synthetic(
+    audio_loopback::LoopbackConfig::new(ring_capacity_ms=60),
+    audio_loopback::SyntheticSource::new(source_rate=44100, speed_pct=4000),
+  ) {
+    Ok(x) => x
+    Err(_) => return 1
+  }
+  let started = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for t in 0..<THREADS {
+      spawn(sc, fn() -> Unit {
+        let pcm = Bytes::new(s.i16_block_bytes())
+        let f = Bytes::new(s.f32_block_bytes())
+        let _ = started.fetch_add(1)
+        for i in 0..<PER_THREAD {
+          let k = (i + t) % 3
+          if k == 2 {
+            match s.stats() {
+              Ok(st) => {
+                if st.channels != 2 || st.frame_samples != 960 {
+                  let _ = bad.fetch_add(1)
+                }
+              }
+              Err(e) => {
+                if !expected_status(e.status()) {
+                  let _ = bad.fetch_add(1)
+                }
+              }
+            }
+          } else {
+            let timeout = if i % 4 == 0 { 3 } else { 0 }
+            let rc = if k == 0 { s.read_i16_status(pcm, timeout) } else { s.read_f32_status(f, timeout) }
+            if rc == 960 {
+              let _ = frames.fetch_add(1)
+              if k == 0 {
+                let mut j = 0
+                while j < 3840 {
+                  let v = i16_at(pcm, j)
+                  if v < -16384 || v > 16384 {
+                    let _ = bad.fetch_add(1)
+                  }
+                  j = j + 254
+                }
+              } else {
+                let v = f32_at(f, (i * 7) % 1920)
+                if v < -0.5 || v > 0.5 {
+                  let _ = bad.fetch_add(1)
+                }
+              }
+            } else if expected_status(rc) {
+              if rc != audio_loopback::LoopbackError::WouldBlock.status() {
+                let _ = closed_seen.fetch_add(1)
+              }
+            } else {
+              let _ = bad.fetch_add(1)
+            }
+          }
+        }
+      })
+    }
+    spawn(sc, fn() -> Unit {
+      while started.load() < THREADS {
+      }
+      // Close after a varying number of reads of its own.
+      let pcm = Bytes::new(s.i16_block_bytes())
+      for _ in 0..<(2 + round % 6) {
+        let _ = s.read_i16_status(pcm, 20)
+      }
+      match s.close() {
+        Ok(_) => ()
+        Err(_) => {
+          let _ = bad.fetch_add(1)
+        }
+      }
+    })
+  })
+  match s.close() {
+    Ok(_) => ()
+    Err(_) => {
+      let _ = bad.fetch_add(1)
+    }
+  }
+  bad.load()
+}
+
+pub fn main(world : World) -> Int {
+  // 1. Readers, stats and close racing on one paced stream.
+  let frames = AtomicInt::new(0)
+  let closed_seen = AtomicInt::new(0)
+  let mut bad = 0
+  for round in 0..<ROUNDS {
+    bad = bad + race_round(world, round, frames, closed_seen)
+  }
+  if bad != 0 {
+    return fail(world, "shared stream: " + bad.to_string() + " unexpected results")
+  }
+  io_println(
+    world,
+    "shared stream + concurrent close: " + ROUNDS.to_string() + " rounds ok (" + frames.load().to_string() +
+    " blocks, " + closed_seen.load().to_string() + " Closed/BadHandle after close)",
+  )
+
+  // 2. Producer thread -> consumer thread, no drops.
+  let blocks = 400
+  let s = match audio_loopback::LoopbackStream::open_synthetic(
+    audio_loopback::LoopbackConfig::new(channels=1, ring_capacity_ms=5000),
+    audio_loopback::SyntheticSource::new(source_rate=48000, source_channels=2, speed_pct=0),
+  ) {
+    Ok(x) => x
+    Err(e) => return fail(world, "fed stream: " + e.message())
+  }
+  let got = AtomicInt::new(0)
+  let errors = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      for _ in 0..<blocks {
+        match s.synthetic_feed(960) {
+          Ok(_) => ()
+          Err(_) => {
+            let _ = errors.fetch_add(1)
+          }
+        }
+      }
+    })
+    spawn(sc, fn() -> Unit {
+      let buf = Bytes::new(s.f32_block_bytes())
+      while got.load() < blocks && errors.load() == 0 {
+        match s.read_f32_into(buf, timeout_ms=2000) {
+          Ok(_) => {
+            let _ = got.fetch_add(1)
+          }
+          Err(_) => {
+            let _ = errors.fetch_add(1)
+          }
+        }
+      }
+    })
+  })
+  let st = match s.stats() {
+    Ok(x) => x
+    Err(e) => return fail(world, "stats: " + e.message())
+  }
+  if errors.load() != 0 || got.load() != blocks || st.frames_dropped != 0L || st.frames_read != (blocks * 960).to_int64() {
+    return fail(world, "producer/consumer: " + got.load().to_string() + " blocks, " + errors.load().to_string() + " errors")
+  }
+  let _ = s.close()
+  io_println(world, "producer thread -> consumer thread: " + blocks.to_string() + " blocks, 0 dropped")
+
+  // 3. Loopback 20 ms PCM -> Opus encode -> decode.
+  let nframes = 50
+  let src = match audio_loopback::LoopbackStream::open_synthetic(
+    audio_loopback::LoopbackConfig::new(ring_capacity_ms=2000),
+    audio_loopback::SyntheticSource::new(source_rate=44100, tone_hz=330, speed_pct=0),
+  ) {
+    Ok(x) => x
+    Err(e) => return fail(world, "opus source: " + e.message())
+  }
+  let enc = match opus::OpusEncoder::new(48000, 2, opus::Application::Audio) {
+    Ok(x) => x
+    Err(e) => return fail(world, "encoder: " + e.message())
+  }
+  let dec = match opus::OpusDecoder::new(48000, 2) {
+    Ok(x) => x
+    Err(e) => return fail(world, "decoder: " + e.message())
+  }
+  let _ = enc.set_bitrate(128000)
+  let _ = enc.set_complexity(10)
+  let lookahead = match enc.lookahead() {
+    Ok(v) => v
+    Err(e) => return fail(world, "lookahead: " + e.message())
+  }
+  let block = src.i16_block_bytes()
+  let input = Bytes::new(nframes * block)
+  let output = Bytes::new(nframes * block)
+  let pcm = Bytes::new(block)
+  let pkt = Bytes::new(opus::MAX_ENCODED_PACKET)
+  let frame = Bytes::new(block)
+  let mut packet_bytes = 0
+  // 882 frames at 44.1 kHz resample to 960 at 48 kHz; prime the resampler so every 20 ms of
+  // input completes a whole block.
+  let _ = src.synthetic_feed(100)
+  for f in 0..<nframes {
+    let _ = src.synthetic_feed(882) // 20 ms at 44.1 kHz
+    match src.read_i16_into(pcm, timeout_ms=0) {
+      Ok(_) => ()
+      Err(e) => return fail(world, "loopback block " + f.to_string() + ": " + e.message())
+    }
+    let n = enc.encode_pcm16_status(pcm, 0, 960, pkt)
+    if n <= 0 {
+      return fail(world, "encode frame " + f.to_string() + " -> " + n.to_string())
+    }
+    packet_bytes = packet_bytes + n
+    if dec.decode_pcm16_status(pkt, 0, n, frame, false) != 960 {
+      return fail(world, "decode frame " + f.to_string())
+    }
+    for i in 0..<block {
+      input[f * block + i] = pcm[i]
+      output[f * block + i] = frame[i]
+    }
+  }
+  let total = nframes * 960
+  let mut best = -1
+  let mut dl = lookahead - 48
+  while dl <= lookahead + 48 {
+    if dl >= 0 {
+      let mut sig = 0.0
+      let mut noise = 0.0
+      for i in (total / 2)..<total {
+        for ch in 0..<2 {
+          let x = i16_at(input, ((i - dl) * 2 + ch) * 2).to_double()
+          let y = i16_at(output, (i * 2 + ch) * 2).to_double()
+          sig = sig + x * x
+          noise = noise + (x - y) * (x - y)
+        }
+      }
+      let mut db = 0
+      while db < 60 && noise * db_ratio(db + 1) <= sig {
+        db = db + 1
+      }
+      if db > best {
+        best = db
+      }
+    }
+    dl = dl + 1
+  }
+  let _ = enc.close()
+  let _ = dec.close()
+  let _ = src.close()
+  if best < 20 {
+    return fail(world, "opus round trip SNR " + best.to_string() + " dB < 20 dB")
+  }
+  io_println(
+    world,
+    "loopback -> opus -> pcm: " + nframes.to_string() + " x 20 ms 48 kHz stereo, " + packet_bytes.to_string() +
+    " packet bytes, SNR >= " + best.to_string() + " dB",
+  )
+
+  // 4. Open / close churn.
+  let churn_bad = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<THREADS {
+      spawn(sc, fn() -> Unit {
+        for i in 0..<100 {
+          let speed = if i % 10 == 0 { 5000 } else { 0 }
+          match audio_loopback::LoopbackStream::open_synthetic(
+            audio_loopback::LoopbackConfig::new(sample_rate=16000, channels=1, frame_ms=10, ring_capacity_ms=40),
+            audio_loopback::SyntheticSource::new(source_rate=16000, source_channels=1, speed_pct=speed),
+          ) {
+            Ok(x) => {
+              if x.close() != Ok(()) {
+                let _ = churn_bad.fetch_add(1)
+              }
+            }
+            Err(_) => {
+              let _ = churn_bad.fetch_add(1)
+            }
+          }
+        }
+      })
+    }
+  })
+  if churn_bad.load() != 0 {
+    return fail(world, "churn: " + churn_bad.load().to_string() + " failures")
+  }
+  io_println(world, "open/close churn: " + THREADS.to_string() + " threads x 100 ok")
+  0
+}

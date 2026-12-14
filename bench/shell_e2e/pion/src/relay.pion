@@ -31,11 +31,15 @@ pub fn relay_pipeline(world : World, messages : Int, size : Int) -> Int {
   let a = iroh_relay::EndpointId::from_bytes_at(unhex(peer_a), 0)
   let b = iroh_relay::EndpointId::from_bytes_at(unhex(peer_b), 0)
   let cache = iroh_relay::KeyCache::new(64)
-  let enc = match zstd::ZstdStreamEncoder::with_window_log(3, false, zstd_window_log) {
+  let enc = match zstd::Encoder::open(3, zstd_window_log) {
     Ok(e) => e
     Err(_) => return 1
   }
-  let dec = zstd::ZstdStreamDecoder::new()
+  let dec = match zstd::Decoder::open(zstd_window_log) {
+    Ok(d) => d
+    Err(_) => return 1
+  }
+  let zbuf = Bytes::new(zstd_scratch)
   let relay_in = websocket::Decoder::new(websocket::Role::Server, 1 << 20)
   let client_in = websocket::Decoder::new(websocket::Role::Client, 1 << 20)
   let hasher = crypto_accel::Sha256Accel::new()
@@ -70,7 +74,7 @@ pub fn relay_pipeline(world : World, messages : Int, size : Int) -> Int {
   for i in 0..<messages {
     let off = ((i.to_int64() * 7919L * 61L) % (1048576L - size.to_int64())).to_int()
     // Client: compress, frame for peer B, mask.
-    let z1 = match enc.write(corpus.slice(off, off + size)) {
+    let z1 = match enc.compress_range(corpus, off, size) {
       Ok(z) => z
       Err(_) => return 1
     }
@@ -110,11 +114,8 @@ pub fn relay_pipeline(world : World, messages : Int, size : Int) -> Int {
     match iroh_relay::decode_relay_to_client(msg, cache, iroh_relay::ProtocolVersion::V2) {
       Ok(iroh_relay::RelayToClientMsg::Datagrams(src, d)) => {
         if src != a { return 5 }
-        match dec.decode(d.contents.to_bytes(), 1 << 20, 0) {
-          Ok(r) => {
-            hasher.update(r.data)
-            plain = plain + r.data.length()
-          }
+        match zstd_sink(dec, d.contents.to_bytes(), zbuf, hasher) {
+          Ok((n, _)) => plain = plain + n
           Err(_) => return 6
         }
       }

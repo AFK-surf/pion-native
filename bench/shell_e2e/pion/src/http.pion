@@ -1,0 +1,336 @@
+///| `http_client` 0.1 end to end:
+///|   HTTP/1.1 on real loopback TCP: the pool's `Connect` is dialed with
+///|           `std/dial::tcp_connect_timeout` and accepted by a listener in this process, which
+///|           answers with `http1`; two sequential GETs must share that one keep-alive
+///|           connection (one dial, one accept, the second request sent on the pooled socket);
+///|   HTTP/2 in memory: eight GETs on an `https:` origin negotiated as `h2` are multiplexed as
+///|           eight concurrent streams of one connection, answered by an `http2` server.
+import "dial"
+import "http1"
+import "http2"
+import "http_client"
+
+///| One loopback TCP connection opened for the pool: the dialed side and the accepted side.
+struct Link {
+  conn : Int
+  client_fd : Int
+  server_fd : Int
+}
+
+///| Reads what is available on the non-blocking `fd` into `sb`, waiting up to about 5 s.
+///| Returns the byte count, 0 at EOF, or a negative value on error or timeout.
+fn read_some(w : World, fd : Int, sb : StringBuilder) -> Int {
+  let mut waited = 0
+  while waited < 5000 {
+    let n = tcp_read_nb(w, fd, sb, 65536)
+    if n != -2 { return n }
+    sleep_ms(w, 1)
+    waited = waited + 1
+  }
+  -3
+}
+
+///| Writes all of `data` to the non-blocking `fd`.
+fn write_all(w : World, fd : Int, data : Bytes) -> Bool {
+  let mut off = 0
+  let mut waited = 0
+  while off < data.length() && waited < 5000 {
+    let n = tcp_write_bytes_nb(w, fd, data, off)
+    if n > 0 {
+      off = off + n
+    } else if n == -2 {
+      sleep_ms(w, 1)
+      waited = waited + 1
+    } else {
+      return false
+    }
+  }
+  off == data.length()
+}
+
+///| The listener side: reads one whole request from `fd` and answers `ok:<path>` with a
+///| `Content-Length` (keep-alive). Returns the request path, or "" on failure.
+fn h1_serve_one(w : World, fd : Int) -> String {
+  let sb = StringBuilder::new()
+  while true {
+    let buf = sb.to_bytes()
+    match http1::parse_request_at(buf, 0, buf.length(), http1::Limits::default()) {
+      Ok(http1::ParseStatus::Complete(r, used)) => {
+        if used != buf.length() { return "" }
+        let body = "ok:" + r.path
+        let resp = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: " + body.length().to_string() + "\r\n\r\n" + body
+        if !write_all(w, fd, resp.to_bytes()) { return "" }
+        return r.path
+      }
+      Ok(_) => if read_some(w, fd, sb) <= 0 { return "" }
+      Err(_) => return ""
+    }
+  }
+  ""
+}
+
+fn link_of(links : Array[Link], conn : Int) -> Option[Link] {
+  for l in links {
+    if l.conn == conn { return Some(l) }
+  }
+  None
+}
+
+///| Two sequential GETs through the pool on real loopback TCP.
+pub fn http_h1_loopback(w : World) -> String {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return "http_client h1 error listen" }
+  let port = tcp_local_port(w, lfd)
+  let c = http_client::HttpClient::new(http_client::PoolConfig::default())
+  let links : Array[Link] = []
+  let mut dials = 0
+  let mut sends = 0
+  let mut ok = 0
+  let mut bodies = true
+  let mut failure = ""
+  let mut now = 0L
+  for i in 0..<2 {
+    let path = "/item/" + i.to_string()
+    let id = match c.request(http_client::ClientRequest::get("http://127.0.0.1:" + port.to_string() + path), now) {
+      Ok(id) => id
+      Err(e) => {
+        failure = "request " + e.to_string()
+        break
+      }
+    }
+    let mut done = false
+    let mut spins = 0
+    while !done && failure == "" && spins < 100 {
+      spins = spins + 1
+      now = now + 1L
+      let mut pending : Option[Link] = None
+      while true {
+        match c.poll_action() {
+          Some(http_client::Action::Connect(conn, origin)) => {
+            dials = dials + 1
+            match dial::tcp_connect_timeout(w, origin.host, origin.port, 5000) {
+              Ok(fd) => {
+                let sfd = tcp_accept(w, lfd)
+                if sfd < 0 || !tcp_set_nonblock(w, fd, true) || !tcp_set_nonblock(w, sfd, true) {
+                  failure = "accept"
+                } else {
+                  links.push(Link::{ conn: conn, client_fd: fd, server_fd: sfd })
+                  c.on_connected(conn, "http/1.1", now)
+                }
+              }
+              Err(e) => {
+                failure = "dial " + e.message
+                c.on_connect_failed(conn, e.message, now)
+              }
+            }
+          }
+          Some(http_client::Action::Send(conn, data)) => match link_of(links, conn) {
+            Some(l) => {
+              sends = sends + 1
+              if !write_all(w, l.client_fd, data) { failure = "send" }
+              if h1_serve_one(w, l.server_fd) != path { failure = "serve" }
+              pending = Some(l)
+            }
+            None => failure = "send on unknown connection"
+          }
+          Some(http_client::Action::Close(conn)) => match link_of(links, conn) {
+            Some(l) => {
+              tcp_close(w, l.client_fd)
+              tcp_close(w, l.server_fd)
+            }
+            None => ()
+          }
+          Some(http_client::Action::Response(rid, resp)) => {
+            if rid == id && resp.status == 200 {
+              ok = ok + 1
+              if resp.body != ("ok:" + path).to_bytes() { bodies = false }
+            } else {
+              failure = "response status " + resp.status.to_string()
+            }
+            done = true
+          }
+          Some(http_client::Action::Error(_, e)) => {
+            failure = "error " + e.to_string()
+            done = true
+          }
+          None => break
+        }
+      }
+      match pending {
+        Some(l) => {
+          let sb = StringBuilder::new()
+          let n = read_some(w, l.client_fd, sb)
+          if n > 0 { c.on_recv(l.conn, sb.to_bytes(), now) } else { c.on_closed(l.conn, now) }
+        }
+        None => ()
+      }
+    }
+  }
+  let open = c.open_conns()
+  let idle = c.idle_conns()
+  for l in links {
+    tcp_close(w, l.client_fd)
+    tcp_close(w, l.server_fd)
+  }
+  tcp_close(w, lfd)
+  if failure != "" { return "http_client h1 error " + failure }
+  "http_client h1 tcp requests=2 ok=" + ok.to_string() + " dials=" + dials.to_string() + " accepts=" + links.length().to_string() +
+  " sends=" + sends.to_string() + " open=" + open.to_string() + " idle=" + idle.to_string() + " bodies=" + b01(bodies)
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP/2 in memory
+// ---------------------------------------------------------------------------------------------
+
+struct H2Srv {
+  conn : http2::Connection
+  enc : http2::HpackEncoder
+  mut buf : Bytes
+  mut preface : Bool
+  paths : Map[Int, String]
+  mut streams : Int
+  mut max_open : Int
+}
+
+fn h2_frame(f : http2::Frame) -> Bytes {
+  match http2::encode_frame(f) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+fn h2_respond(s : H2Srv, out : StringBuilder, sid : Int) -> Unit {
+  let path = match s.paths.get(sid) {
+    Some(p) => p
+    None => ""
+  }
+  s.paths.remove(sid)
+  let body = ("ok:" + path).to_bytes()
+  let block = s.enc.encode([
+    http2::HeaderField::new(":status", "200"),
+    http2::HeaderField::new("content-type", "text/plain"),
+    http2::HeaderField::new("content-length", body.length().to_string()),
+  ])
+  let _ = s.conn.open_stream(sid, false)
+  out.write_bytes(h2_frame(http2::Frame::Headers(sid, block, false, true, None)))
+  let _ = s.conn.send_data(sid, body.length(), true)
+  out.write_bytes(h2_frame(http2::Frame::Data(sid, body, true)))
+}
+
+///| Feeds client bytes; answers every complete request only after the whole batch was read, so
+///| the streams of one flight are open at the same time.
+fn h2_serve(s : H2Srv, data : Bytes) -> Bytes {
+  let out = StringBuilder::new()
+  let mut buf = if s.buf.length() > 0 { s.buf.concat(data) } else { data }
+  if !s.preface {
+    if buf.length() < 24 {
+      s.buf = buf
+      return out.to_bytes()
+    }
+    buf = buf.slice(24, buf.length())
+    s.preface = true
+    out.write_bytes(h2_frame(http2::Frame::Settings([http2::Setting::new(http2::setting_max_concurrent_streams, 100L)], false)))
+  }
+  match s.conn.feed(buf) {
+    Ok((evs, used)) => {
+      s.buf = buf.slice(used, buf.length())
+      let ready : Array[Int] = []
+      for ev in evs {
+        match ev {
+          http2::ConnectionEvent::Settings(_, ack) => if !ack { out.write_bytes(h2_frame(http2::Frame::Settings([], true))) }
+          http2::ConnectionEvent::Headers(sid, hs, end) => {
+            s.streams = s.streams + 1
+            for h in hs {
+              if h.name == ":path" { s.paths.set(sid, h.value) }
+            }
+            if end { ready.push(sid) }
+          }
+          http2::ConnectionEvent::Data(sid, _, end) => if end { ready.push(sid) }
+          _ => ()
+        }
+      }
+      if ready.length() > s.max_open { s.max_open = ready.length() }
+      for sid in ready {
+        h2_respond(s, out, sid)
+      }
+    }
+    Err(_) => ()
+  }
+  out.to_bytes()
+}
+
+///| Eight GETs submitted at once on an `https:` origin that negotiates `h2`.
+pub fn http_h2_memory() -> String {
+  let c = http_client::HttpClient::new(http_client::PoolConfig::default())
+  let n = 8
+  let mut now = 0L
+  let expect : Map[Int, String] = Map::new()
+  for i in 0..<n {
+    let path = "/stream/" + i.to_string()
+    match c.request(http_client::ClientRequest::get("https://h2.test" + path), now) {
+      Ok(id) => expect.set(id, path)
+      Err(e) => return "http_client h2 error request " + e.to_string()
+    }
+  }
+  let servers : Map[Int, H2Srv] = Map::new()
+  let mut connects = 0
+  let mut ok = 0
+  let mut bodies = true
+  let mut protocol_h2 = true
+  let mut spins = 0
+  while ok < n && spins < 1000 {
+    spins = spins + 1
+    now = now + 1L
+    let inbound : Array[(Int, Bytes)] = []
+    while true {
+      match c.poll_action() {
+        Some(http_client::Action::Connect(conn, _)) => {
+          connects = connects + 1
+          servers.set(
+            conn,
+            H2Srv::{
+              conn: http2::Connection::server(), enc: http2::HpackEncoder::new(4096), buf: Bytes::new(0), preface: false, paths: Map::new(),
+              streams: 0, max_open: 0,
+            },
+          )
+          c.on_connected(conn, "h2", now)
+        }
+        Some(http_client::Action::Send(conn, data)) => match servers.get(conn) {
+          Some(s) => {
+            let back = h2_serve(s, data)
+            if back.length() > 0 { inbound.push((conn, back)) }
+          }
+          None => return "http_client h2 error send on unknown connection"
+        }
+        Some(http_client::Action::Close(_)) => ()
+        Some(http_client::Action::Response(rid, resp)) => {
+          ok = ok + 1
+          match expect.get(rid) {
+            Some(p) => if resp.status != 200 || resp.body != ("ok:" + p).to_bytes() { bodies = false }
+            None => bodies = false
+          }
+          if !(resp.protocol is http_client::Protocol::Http2) { protocol_h2 = false }
+        }
+        Some(http_client::Action::Error(_, e)) => return "http_client h2 error " + e.to_string()
+        None => break
+      }
+    }
+    for x in inbound {
+      let (conn, data) = x
+      c.on_recv(conn, data, now)
+    }
+  }
+  let mut streams = 0
+  let mut max_open = 0
+  for k in servers.keys() {
+    match servers.get(k) {
+      Some(s) => {
+        streams = streams + s.streams
+        if s.max_open > max_open { max_open = s.max_open }
+      }
+      None => ()
+    }
+  }
+  "http_client h2 memory requests=" + n.to_string() + " ok=" + ok.to_string() + " connects=" + connects.to_string() + " streams=" +
+  streams.to_string() + " concurrent=" + max_open.to_string() + " h2=" + b01(protocol_h2) + " bodies=" + b01(bodies)
+}

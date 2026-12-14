@@ -9,6 +9,13 @@ rev = "196da8e5b8fc45e80cfb1fd113f9b8848b6eecba"
 subdir = "packages/adb_proto"
 
 [[package]]
+name = "asn1"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:quic-v0.3.2"
+rev = "61bf8ce52d026bce4a1a615f43e25c7234cb5ffd"
+subdir = "packages/asn1"
+
+[[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:base64-v0.1.2"
@@ -25,8 +32,8 @@ subdir = "packages/crypto"
 [[package]]
 name = "crypto_accel"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto_accel-v0.1.4"
-rev = "c725323d016124ec21520ba0d546dac5f977e7d7"
+ref = "tag:crypto_accel-v0.1.5"
+rev = "a721b8603a448b8d30fcb2aa51cea49c6af07838"
 subdir = "packages/crypto_accel"
 
 [[package]]
@@ -44,10 +51,24 @@ rev = "1dc5b09a212fdd7e135963bf7527356dc8284dc6"
 subdir = "packages/http1"
 
 [[package]]
+name = "http2"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:http2-v0.1.3"
+rev = "0858bb5e48bbc24aefb2978292be1bfc1b37cd73"
+subdir = "packages/http2"
+
+[[package]]
+name = "http_client"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:http_client-v0.1.0"
+rev = "0858bb5e48bbc24aefb2978292be1bfc1b37cd73"
+subdir = "packages/http_client"
+
+[[package]]
 name = "iroh_endpoint"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:iroh_endpoint-v0.2.0"
-rev = "aec0292500b4008221bba596f77cb0dee056d493"
+ref = "tag:iroh_endpoint-v0.3.0"
+rev = "61bf8ce52d026bce4a1a615f43e25c7234cb5ffd"
 subdir = "packages/iroh_endpoint"
 
 [[package]]
@@ -60,8 +81,8 @@ subdir = "packages/iroh_relay"
 [[package]]
 name = "mainline_dht"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:mainline_dht-v0.1.1"
-rev = "60fd94d6a49dbc894dc1cfcf52851af7a46b54fe"
+ref = "tag:mainline_dht-v0.1.2"
+rev = "a721b8603a448b8d30fcb2aa51cea49c6af07838"
 subdir = "packages/mainline_dht"
 
 [[package]]
@@ -88,8 +109,8 @@ subdir = "packages/portmapper"
 [[package]]
 name = "quic"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.1"
-rev = "b8a57c0b8ec08952ba0ee69785704769ec5324e5"
+ref = "tag:quic-v0.3.2"
+rev = "61bf8ce52d026bce4a1a615f43e25c7234cb5ffd"
 subdir = "packages/quic"
 
 [[package]]
@@ -102,8 +123,8 @@ subdir = "packages/stun"
 [[package]]
 name = "tls13"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:tls13-v0.6.2"
-rev = "aec0292500b4008221bba596f77cb0dee056d493"
+ref = "tag:tls13-v0.6.3"
+rev = "a721b8603a448b8d30fcb2aa51cea49c6af07838"
 subdir = "packages/tls13"
 
 [[package]]
@@ -119,10 +140,3 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:websocket-v0.3.0"
 rev = "1dc5b09a212fdd7e135963bf7527356dc8284dc6"
 subdir = "packages/websocket"
-
-[[package]]
-name = "zstd"
-git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:zstd-v0.2.0"
-rev = "4e95b7fbc6bd1d20f5570e26a960101755a000b1"
-subdir = "packages/zstd"

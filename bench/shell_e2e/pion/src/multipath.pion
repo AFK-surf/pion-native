@@ -1,0 +1,236 @@
+///| `iroh_endpoint` 0.3 multipath, in memory: two endpoints with RFC 7250 raw public keys and
+///| Disco off (as iroh 1.x), joined by a UDP fabric and a custom datagram transport. The
+///| connection is dialed over the custom transport while UDP is down; once UDP comes up NAT
+///| traversal inside the connection opens a direct path and traffic moves to it; when UDP dies
+///| again the connection falls back to the custom transport. A stream must arrive whole in each
+///| of the three phases.
+import "iroh_endpoint"
+import "netaddr"
+
+let mp_transport : UInt64 = 77UL
+
+let mp_alpn : String = "shell-e2e-mp"
+
+struct MpNet {
+  eps : Array[iroh_endpoint::IrohEndpoint]
+  udp : Array[netaddr::SocketAddr]
+  custom : Array[iroh_endpoint::CustomAddr]
+  handles : Array[UInt64]
+  peers : Array[Bool]
+  /// Stream bytes and FIN received per endpoint, per stream id.
+  rx : Array[Map[UInt64, StringBuilder]]
+  fins : Array[Map[UInt64, Bool]]
+  mut now : Int64
+  mut udp_blocked : Bool
+  mut udp_packets : Int
+  mut custom_packets : Int
+  mut failed : String
+}
+
+fn mp_endpoint(tag : Int) -> Result[iroh_endpoint::IrohEndpoint, String] {
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = ((tag * 29 + i * 7 + 1) & 255).to_byte() }
+  let key = match iroh_endpoint::SecretKey::from_seed(seed) {
+    Ok(k) => k
+    Err(e) => return Err(e.to_string())
+  }
+  let cfg = iroh_endpoint::EndpointConfig::{
+    ..iroh_endpoint::EndpointConfig::new(key, [mp_alpn]),
+    identity_mode: iroh_endpoint::IdentityMode::RawPublicKey,
+    disco: false,
+  }
+  match iroh_endpoint::IrohEndpoint::new(cfg, Ent::{ s: 0x2545f4914f6cdd1dUL + tag.to_int64().to_uint64() }) {
+    Ok(e) => {
+      match e.add_custom_transport(mp_transport) {
+        Ok(_) => Ok(e)
+        Err(x) => Err(x.to_string())
+      }
+    }
+    Err(e) => Err(e.to_string())
+  }
+}
+
+fn mp_find_udp(n : MpNet, a : netaddr::SocketAddr) -> Int {
+  for i in 0..<n.udp.length() {
+    if n.udp[i].port() == a.port() && n.udp[i].ip().eq(a.ip()) { return i }
+  }
+  -1
+}
+
+///| Drains every endpoint's outputs and delivers them until the network is quiet.
+fn mp_pump(n : MpNet) -> Unit {
+  let mut rounds = 0
+  while rounds < 10000 {
+    rounds = rounds + 1
+    let mut moved = false
+    for i in 0..<n.eps.length() {
+      let j = 1 - i
+      while true {
+        match n.eps[i].poll_output() {
+          Some(iroh_endpoint::Output::Udp(dst, ecn, data)) => {
+            n.udp_packets = n.udp_packets + 1
+            if !n.udp_blocked && mp_find_udp(n, dst) == j {
+              moved = true
+              n.eps[j].handle_udp(n.now, n.udp[i], ecn, data)
+            }
+          }
+          Some(iroh_endpoint::Output::Custom(dst, ecn, data)) => {
+            n.custom_packets = n.custom_packets + 1
+            if dst.eq(n.custom[j]) {
+              moved = true
+              n.eps[j].on_custom_datagram(n.now, n.custom[i], ecn, data)
+            }
+          }
+          Some(iroh_endpoint::Output::Event(e)) => {
+            moved = true
+            match e {
+              iroh_endpoint::Event::Connected(h, peer, _) => {
+                n.handles[i] = h
+                n.peers[i] = peer == n.eps[j].id()
+              }
+              iroh_endpoint::Event::ConnectFailed(_, why) => n.failed = why
+              iroh_endpoint::Event::StreamData(_, id, data, fin) => {
+                match n.rx[i].get(id) {
+                  Some(sb) => sb.write_bytes(data)
+                  None => {
+                    let sb = StringBuilder::new()
+                    sb.write_bytes(data)
+                    n.rx[i].set(id, sb)
+                  }
+                }
+                if fin { n.fins[i].set(id, true) }
+              }
+              _ => ()
+            }
+          }
+          Some(_) => moved = true
+          None => break
+        }
+      }
+    }
+    if !moved { return }
+  }
+}
+
+///| Advances the virtual clock by `us`, running every timer in order.
+fn mp_advance(n : MpNet, us : Int64) -> Unit {
+  let until = n.now + us
+  mp_pump(n)
+  let mut spins = 0
+  while spins < 200000 {
+    spins = spins + 1
+    let mut next = until
+    for e in n.eps {
+      match e.next_timeout_us() {
+        Some(t) => if t < next { next = t }
+        None => ()
+      }
+    }
+    if next > n.now { n.now = next }
+    for e in n.eps {
+      match e.next_timeout_us() {
+        Some(t) => if t <= n.now { e.handle_timeout(n.now) }
+        None => ()
+      }
+    }
+    mp_pump(n)
+    if n.now >= until {
+      let mut due = false
+      for e in n.eps {
+        match e.next_timeout_us() {
+          Some(t) => if t <= n.now { due = true }
+          None => ()
+        }
+      }
+      if !due { return }
+    }
+  }
+}
+
+fn mp_pattern(len : Int, salt : Int) -> Bytes {
+  let b = Bytes::new(len)
+  for i in 0..<len { b[i] = ((i * 31 + i / 251 + salt * 7) & 255).to_byte() }
+  b
+}
+
+///| Sends `len` bytes from endpoint 0 to endpoint 1 on a new stream; true when they arrive whole.
+fn mp_stream(n : MpNet, len : Int, salt : Int) -> Bool {
+  let h = n.handles[0]
+  let id = match n.eps[0].open_stream(h, true) {
+    Ok(s) => s
+    Err(_) => return false
+  }
+  let payload = mp_pattern(len, salt)
+  let mut off = 0
+  let mut spins = 0
+  while off < len && spins < 100000 {
+    spins = spins + 1
+    match n.eps[0].write_stream(h, id, payload.slice(off, len), true) {
+      Ok(taken) => off = off + taken
+      Err(_) => return false
+    }
+    n.eps[0].flush(n.now)
+    mp_advance(n, 2000L)
+  }
+  mp_advance(n, 8000000L)
+  let got = match n.rx[1].get(id) {
+    Some(sb) => sb.to_bytes()
+    None => Bytes::new(0)
+  }
+  let fin = match n.fins[1].get(id) {
+    Some(f) => f
+    None => false
+  }
+  fin && got == payload
+}
+
+fn mp_kind(n : MpNet, i : Int) -> String {
+  match n.eps[i].connection_path(n.handles[i]) {
+    Some(iroh_endpoint::PathKind::Custom(_)) => "custom"
+    Some(iroh_endpoint::PathKind::Direct(_)) => "direct"
+    Some(iroh_endpoint::PathKind::Relay(_)) => "relay"
+    Some(_) => "other"
+    None => "none"
+  }
+}
+
+pub fn multipath_custom() -> String {
+  let a = match mp_endpoint(1) { Ok(e) => e; Err(e) => return "multipath error " + e }
+  let b = match mp_endpoint(2) { Ok(e) => e; Err(e) => return "multipath error " + e }
+  let a_udp = match netaddr::SocketAddr::parse("10.0.1.1:4433") { Some(x) => x; None => return "multipath error addr" }
+  let b_udp = match netaddr::SocketAddr::parse("10.0.1.2:4433") { Some(x) => x; None => return "multipath error addr" }
+  let n = MpNet::{
+    eps: [a, b], udp: [a_udp, b_udp],
+    custom: [iroh_endpoint::CustomAddr::new(mp_transport, "mesh-a".to_bytes()), iroh_endpoint::CustomAddr::new(mp_transport, "mesh-b".to_bytes())],
+    handles: [0UL, 0UL], peers: [false, false], rx: [Map::new(), Map::new()], fins: [Map::new(), Map::new()], now: 1000000L, udp_blocked: true,
+    udp_packets: 0, custom_packets: 0, failed: "",
+  }
+  a.set_local_addrs(n.now, [a_udp])
+  b.set_local_addrs(n.now, [b_udp])
+  match a.connect(n.now, iroh_endpoint::EndpointAddr::new(b.id()).with_custom_addrs([n.custom[1]]), mp_alpn) {
+    Ok(_) => ()
+    Err(e) => return "multipath error connect " + e.to_string()
+  }
+  mp_advance(n, 500000L)
+  if n.failed != "" { return "multipath error " + n.failed }
+  if n.handles[0] == 0UL || n.handles[1] == 0UL { return "multipath error not connected" }
+  let rpk = n.eps[0].peer_identity_mode(n.handles[0]) == Some(iroh_endpoint::IdentityMode::RawPublicKey) &&
+  n.eps[1].peer_identity_mode(n.handles[1]) == Some(iroh_endpoint::IdentityMode::RawPublicKey)
+  let mp = n.eps[0].is_multipath(n.handles[0]) && n.eps[1].is_multipath(n.handles[1])
+  let dial_path = mp_kind(n, 0)
+  let mut intact = 0
+  if mp_stream(n, 30000, 1) { intact = intact + 1 }
+  // UDP comes up: NAT traversal inside the connection opens a direct path.
+  n.udp_blocked = false
+  mp_advance(n, 8000000L)
+  let upgraded = mp_kind(n, 0) + "/" + mp_kind(n, 1)
+  let custom_before = n.custom_packets
+  if mp_stream(n, 100000, 2) { intact = intact + 1 }
+  let bulk_direct = n.custom_packets - custom_before < 40
+  // UDP dies: the connection falls back to the custom transport.
+  n.udp_blocked = true
+  if mp_stream(n, 60000, 3) { intact = intact + 1 }
+  let fallback = mp_kind(n, 0)
+  "iroh_endpoint multipath rpk=" + b01(rpk) + " multipath=" + b01(mp) + " ids_match=" + b01(n.peers[0] && n.peers[1]) + " dial=" + dial_path +
+  " upgraded=" + upgraded + " bulk_on_direct=" + b01(bulk_direct) + " fallback=" + fallback + " streams_intact=" + intact.to_string()
+}

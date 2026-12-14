@@ -1,2 +1,2 @@
 [workspace]
-members = ["packages/sqlite", "packages/udp", "packages/netwatch", "packages/fs_ops", "packages/opus", "packages/keyring"]
+members = ["packages/sqlite", "packages/udp", "packages/netwatch", "packages/fs_ops", "packages/opus", "packages/keyring", "packages/audio_loopback"]

@@ -1,0 +1,7 @@
+[package]
+name = "audio_loopback_e2e_threads"
+version = "0.1.0"
+
+[dependencies]
+audio_loopback = { path = "../.." }
+opus = { path = "../../../opus" }

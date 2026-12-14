@@ -1,0 +1,485 @@
+// System audio loopback capture for Pion, with no UI framework: a Core Audio process tap on
+// macOS 14.2+, WASAPI loopback of the default render endpoint on Windows, and the default
+// sink's monitor source through a run-time loaded `libpulse.so.0` on Linux (PulseAudio or
+// PipeWire). iOS and Android report `Unsupported`.
+//
+// A stream delivers fixed blocks of `frame_ms` (default 20 ms) of interleaved little-endian
+// `f32` or `i16` PCM at 16, 24 or 48 kHz, mono or stereo, ready for `opus::OpusEncoder`. The OS
+// audio thread mixes, resamples and writes whole blocks into a bounded ring without allocating
+// or locking; when readers fall behind the oldest block is overwritten and counted in
+// `LoopbackStats::frames_dropped`.
+//
+// `LoopbackStream` is a `Send` value whose native handle is `priv` and generation-checked
+// (`native/pion_audio_loopback.c`): reads of one stream are serialized natively, `close` stops
+// the OS callback, wakes blocked readers and drains every call in flight before anything is
+// freed, a read racing it returns `Err(Closed)`, and every later use returns `Err(BadHandle)`.
+// The `*_status` methods return raw status codes and allocate nothing.
+
+extern "C" fn pion_audio_loopback_backend() -> Ptr
+extern "C" fn pion_audio_loopback_probe() -> Int
+extern "C" fn pion_audio_loopback_can_exclude_self() -> Int
+extern "C" fn pion_audio_loopback_open(
+  sample_rate : Int,
+  channels : Int,
+  frame_ms : Int,
+  ring_ms : Int,
+  exclude_self : Int,
+) -> Int64
+extern "C" fn pion_audio_loopback_open_synthetic(
+  sample_rate : Int,
+  channels : Int,
+  frame_ms : Int,
+  ring_ms : Int,
+  source_rate : Int,
+  source_channels : Int,
+  tone_hz : Int,
+  speed_pct : Int,
+) -> Int64
+extern "C" fn pion_audio_loopback_synthetic_feed(h : Int64, frames : Int) -> Int
+extern "C" fn pion_audio_loopback_inject_f32(h : Int64, data : Ptr, data_len : Int64, frames : Int) -> Int
+extern "C" fn pion_audio_loopback_read_f32(h : Int64, out : Ptr, out_len : Int64, timeout_ms : Int) -> Int
+extern "C" fn pion_audio_loopback_read_i16(h : Int64, out : Ptr, out_len : Int64, timeout_ms : Int) -> Int
+extern "C" fn pion_audio_loopback_stats(h : Int64, out : Ptr) -> Int
+extern "C" fn pion_audio_loopback_close(h : Int64) -> Int
+
+/// Longest ring a stream may keep (ms).
+pub let MAX_RING_MS : Int = 5000
+
+/// Longest finite read timeout (ms); `-1` waits without limit.
+pub let MAX_TIMEOUT_MS : Int = 3600000
+
+let E_INVALID_ARG : Int = -1
+let E_BUFFER_TOO_SMALL : Int = -2
+let E_WOULD_BLOCK : Int = -3
+let E_CLOSED : Int = -4
+let E_BAD_HANDLE : Int = -5
+let E_PERMISSION_DENIED : Int = -6
+let E_UNSUPPORTED : Int = -7
+let E_DEVICE_UNAVAILABLE : Int = -8
+let E_NOMEM : Int = -9
+let E_TABLE_FULL : Int = -10
+let E_INTERNAL : Int = -11
+
+let STATS_LEN : Int = 8
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// A loopback failure.
+#derive(Eq)
+pub enum LoopbackError {
+  /// The OS refused the capture (TCC / privacy settings, `E_ACCESSDENIED`, Pulse access).
+  PermissionDenied
+  /// No backend on this platform or OS version (macOS before 14.2, iOS, Android, Linux without
+  /// `libpulse.so.0`), or a device format the backend cannot read.
+  Unsupported
+  /// No output device, no audio server, or the device went away during the capture.
+  DeviceUnavailable
+  /// An argument out of range.
+  InvalidArg
+  /// The buffer cannot hold one block.
+  BufferTooSmall
+  /// A closed or foreign stream.
+  BadHandle
+  /// The stream is being closed.
+  Closed
+  /// No complete block arrived within the timeout.
+  WouldBlock
+  /// Allocation failure.
+  NoMemory
+  /// Too many open streams.
+  TableFull
+  /// An unexpected OS failure.
+  Internal
+  /// Any other native status.
+  Other(Int)
+}
+
+fn error_from_status(rc : Int) -> LoopbackError {
+  if rc == E_INVALID_ARG {
+    LoopbackError::InvalidArg
+  } else if rc == E_BUFFER_TOO_SMALL {
+    LoopbackError::BufferTooSmall
+  } else if rc == E_WOULD_BLOCK {
+    LoopbackError::WouldBlock
+  } else if rc == E_CLOSED {
+    LoopbackError::Closed
+  } else if rc == E_BAD_HANDLE {
+    LoopbackError::BadHandle
+  } else if rc == E_PERMISSION_DENIED {
+    LoopbackError::PermissionDenied
+  } else if rc == E_UNSUPPORTED {
+    LoopbackError::Unsupported
+  } else if rc == E_DEVICE_UNAVAILABLE {
+    LoopbackError::DeviceUnavailable
+  } else if rc == E_NOMEM {
+    LoopbackError::NoMemory
+  } else if rc == E_TABLE_FULL {
+    LoopbackError::TableFull
+  } else if rc == E_INTERNAL {
+    LoopbackError::Internal
+  } else {
+    LoopbackError::Other(rc)
+  }
+}
+
+/// Decodes a status returned by the `*_status` methods (`None` for success values).
+pub fn LoopbackError::from_status(rc : Int) -> Option[LoopbackError] {
+  if rc >= 0 {
+    None
+  } else {
+    Some(error_from_status(rc))
+  }
+}
+
+/// The native status code of this error.
+pub fn LoopbackError::status(self : LoopbackError) -> Int {
+  match self {
+    InvalidArg => E_INVALID_ARG
+    BufferTooSmall => E_BUFFER_TOO_SMALL
+    WouldBlock => E_WOULD_BLOCK
+    Closed => E_CLOSED
+    BadHandle => E_BAD_HANDLE
+    PermissionDenied => E_PERMISSION_DENIED
+    Unsupported => E_UNSUPPORTED
+    DeviceUnavailable => E_DEVICE_UNAVAILABLE
+    NoMemory => E_NOMEM
+    TableFull => E_TABLE_FULL
+    Internal => E_INTERNAL
+    Other(code) => code
+  }
+}
+
+/// Human-readable description.
+pub fn LoopbackError::message(self : LoopbackError) -> String {
+  match self {
+    PermissionDenied => "system audio capture permission denied"
+    Unsupported => "system audio loopback is not supported here"
+    DeviceUnavailable => "no audio output device or audio server available"
+    InvalidArg => "invalid argument"
+    BufferTooSmall => "buffer smaller than one block"
+    BadHandle => "closed or invalid loopback stream"
+    Closed => "loopback stream is closing"
+    WouldBlock => "no complete block available yet"
+    NoMemory => "memory allocation failed"
+    TableFull => "too many open loopback streams"
+    Internal => "internal audio system error"
+    Other(code) => "audio loopback error " + code.to_string()
+  }
+}
+
+fn status_int(rc : Int) -> Result[Int, LoopbackError] {
+  if rc >= 0 {
+    Ok(rc)
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+fn flag(b : Bool) -> Int {
+  if b {
+    1
+  } else {
+    0
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Configuration, statistics, capabilities
+// ---------------------------------------------------------------------------------------------
+
+/// The output a stream delivers.
+pub struct LoopbackConfig {
+  /// 16000, 24000 or 48000 Hz.
+  pub sample_rate : Int
+  /// 1 (mono) or 2 (interleaved stereo).
+  pub channels : Int
+  /// Block duration: 10, 20, 40 or 60 ms.
+  pub frame_ms : Int
+  /// Ring length in ms (`frame_ms..=MAX_RING_MS`); older blocks are overwritten past it.
+  pub ring_capacity_ms : Int
+  /// Leave this process's own output out of the capture where the backend can
+  /// (`Capabilities::can_exclude_self`; `LoopbackStats::excludes_self` reports what happened).
+  pub exclude_self_pid : Bool
+}
+
+/// A configuration with the given fields (defaults: 48 kHz stereo, 20 ms blocks, a 400 ms
+/// ring, own output excluded).
+pub fn LoopbackConfig::new(
+  sample_rate~ : Int = 48000,
+  channels~ : Int = 2,
+  frame_ms~ : Int = 20,
+  ring_capacity_ms~ : Int = 400,
+  exclude_self_pid~ : Bool = true,
+) -> LoopbackConfig {
+  LoopbackConfig::{ sample_rate, channels, frame_ms, ring_capacity_ms, exclude_self_pid }
+}
+
+/// Sample frames (per channel) in one block.
+pub fn LoopbackConfig::frame_samples(self : LoopbackConfig) -> Int {
+  self.sample_rate / 1000 * self.frame_ms
+}
+
+/// Bytes of one interleaved `f32` block.
+pub fn LoopbackConfig::f32_block_bytes(self : LoopbackConfig) -> Int {
+  self.frame_samples() * self.channels * 4
+}
+
+/// Bytes of one interleaved `i16` block.
+pub fn LoopbackConfig::i16_block_bytes(self : LoopbackConfig) -> Int {
+  self.frame_samples() * self.channels * 2
+}
+
+/// Counters of one stream, in sample frames per channel.
+pub struct LoopbackStats {
+  /// Written into the ring by the OS audio thread.
+  pub frames_captured : Int64
+  /// Returned by reads.
+  pub frames_read : Int64
+  /// Overwritten before any read reached them.
+  pub frames_dropped : Int64
+  pub sample_rate : Int
+  pub channels : Int
+  /// Sample frames per block.
+  pub frame_samples : Int
+  /// This process's own output is left out of the capture.
+  pub excludes_self : Bool
+  /// The rate the backend delivers before resampling (0 until known).
+  pub source_rate : Int
+}
+
+/// What this platform's backend can do.
+pub struct Capabilities {
+  /// "coreaudio-process-tap", "wasapi-loopback", "pulse-monitor" or "none".
+  pub backend : String
+  /// The backend can be opened on this OS (no device is opened to find out and no permission
+  /// prompt is shown).
+  pub available : Bool
+  /// Why not, when `available` is false.
+  pub unavailable_reason : Option[LoopbackError]
+  /// macOS 14.2+ Core Audio process taps are present.
+  pub process_tap : Bool
+  /// `exclude_self_pid` is honoured.
+  pub can_exclude_self : Bool
+}
+
+/// The backend of this platform and whether it can be used.
+pub fn capabilities() -> Capabilities {
+  let backend = cstr_to_str(pion_audio_loopback_backend())
+  let rc = pion_audio_loopback_probe()
+  let available = rc == 0
+  Capabilities::{
+    backend,
+    available,
+    unavailable_reason: LoopbackError::from_status(rc),
+    process_tap: available && backend == "coreaudio-process-tap",
+    can_exclude_self: pion_audio_loopback_can_exclude_self() == 1,
+  }
+}
+
+/// A deterministic test source for `LoopbackStream::open_synthetic`: a triangle wave of
+/// `tone_hz` at amplitude 0.5 (channel `c` a quarter period behind channel `c - 1`) produced at
+/// `source_rate` with `source_channels`, run through the same mix / resample / ring pipeline as a
+/// real capture.
+pub struct SyntheticSource {
+  /// 8000..=384000 Hz.
+  pub source_rate : Int
+  /// 1..=64.
+  pub source_channels : Int
+  /// 1..=20000 Hz.
+  pub tone_hz : Int
+  /// Pace of a producer thread in % of real time (100 = real time), or 0 for no thread: the
+  /// caller feeds it with `synthetic_feed` / `inject_f32`.
+  pub speed_pct : Int
+}
+
+/// A synthetic source (defaults: 48 kHz stereo, 440 Hz, real time).
+pub fn SyntheticSource::new(
+  source_rate~ : Int = 48000,
+  source_channels~ : Int = 2,
+  tone_hz~ : Int = 440,
+  speed_pct~ : Int = 100,
+) -> SyntheticSource {
+  SyntheticSource::{ source_rate, source_channels, tone_hz, speed_pct }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stream
+// ---------------------------------------------------------------------------------------------
+
+/// A running loopback capture. Copies share one native stream; see the module comment.
+pub val struct LoopbackStream {
+  priv handle : Int64
+  priv rate : Int
+  priv chans : Int
+  priv block : Int
+}
+
+fn stream_from(h : Int64, config : LoopbackConfig) -> Result[LoopbackStream, LoopbackError] {
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(LoopbackStream::{ handle: h, rate: config.sample_rate, chans: config.channels, block: config.frame_samples() })
+}
+
+/// Starts capturing what the system plays. On macOS the first open shows the system
+/// audio recording prompt (the host app needs `NSAudioCaptureUsageDescription`); while the
+/// permission is missing or pending, `open` returns `PermissionDenied` after waiting up to 1 s
+/// for the tap to start.
+pub fn LoopbackStream::open(config : LoopbackConfig) -> Result[LoopbackStream, LoopbackError] {
+  let h = pion_audio_loopback_open(
+    config.sample_rate,
+    config.channels,
+    config.frame_ms,
+    config.ring_capacity_ms,
+    flag(config.exclude_self_pid),
+  )
+  stream_from(h, config)
+}
+
+/// Opens a stream fed by a deterministic synthetic source instead of the system output, on
+/// every platform (tests, benchmarks, CI without audio hardware).
+pub fn LoopbackStream::open_synthetic(
+  config : LoopbackConfig,
+  source : SyntheticSource,
+) -> Result[LoopbackStream, LoopbackError] {
+  let h = pion_audio_loopback_open_synthetic(
+    config.sample_rate,
+    config.channels,
+    config.frame_ms,
+    config.ring_capacity_ms,
+    source.source_rate,
+    source.source_channels,
+    source.tone_hz,
+    source.speed_pct,
+  )
+  stream_from(h, config)
+}
+
+/// The output sample rate (Hz).
+pub fn LoopbackStream::sample_rate(self : LoopbackStream) -> Int {
+  self.rate
+}
+
+/// The number of interleaved output channels.
+pub fn LoopbackStream::channels(self : LoopbackStream) -> Int {
+  self.chans
+}
+
+/// Sample frames (per channel) in one block.
+pub fn LoopbackStream::frame_samples(self : LoopbackStream) -> Int {
+  self.block
+}
+
+/// Bytes of one interleaved `f32` block.
+pub fn LoopbackStream::f32_block_bytes(self : LoopbackStream) -> Int {
+  self.block * self.chans * 4
+}
+
+/// Bytes of one interleaved `i16` block.
+pub fn LoopbackStream::i16_block_bytes(self : LoopbackStream) -> Int {
+  self.block * self.chans * 2
+}
+
+/// Reads the oldest complete block into the start of `buf` as interleaved little-endian `f32`.
+/// `timeout_ms` 0 does not wait, a positive value waits up to that long, -1 waits until a
+/// block arrives or the stream closes. Returns the sample frames per channel written (one
+/// block) or a negative status; allocates nothing.
+pub fn LoopbackStream::read_f32_status(self : LoopbackStream, buf : Bytes, timeout_ms : Int) -> Int {
+  let rc = pion_audio_loopback_read_f32(self.handle, bytes_data_ptr(buf), buf.length().to_int64(), timeout_ms)
+  let _ = buf.length()
+  rc
+}
+
+/// `read_f32_status` with `i16` samples (`round_half_even(x * 32768)`, saturated).
+pub fn LoopbackStream::read_i16_status(self : LoopbackStream, buf : Bytes, timeout_ms : Int) -> Int {
+  let rc = pion_audio_loopback_read_i16(self.handle, bytes_data_ptr(buf), buf.length().to_int64(), timeout_ms)
+  let _ = buf.length()
+  rc
+}
+
+/// Reads one block into the reused buffer `buf` (interleaved `f32`, at least
+/// `f32_block_bytes()`); returns the sample frames per channel written.
+pub fn LoopbackStream::read_f32_into(
+  self : LoopbackStream,
+  buf : Bytes,
+  timeout_ms : Int = 0,
+) -> Result[Int, LoopbackError] {
+  status_int(self.read_f32_status(buf, timeout_ms))
+}
+
+/// Reads one block into the reused buffer `buf` (interleaved `i16`, at least
+/// `i16_block_bytes()`); returns the sample frames per channel written.
+pub fn LoopbackStream::read_i16_into(
+  self : LoopbackStream,
+  buf : Bytes,
+  timeout_ms : Int = 0,
+) -> Result[Int, LoopbackError] {
+  status_int(self.read_i16_status(buf, timeout_ms))
+}
+
+/// Reads one block into new `f32` PCM bytes.
+pub fn LoopbackStream::read_f32(self : LoopbackStream, timeout_ms : Int = 0) -> Result[Bytes, LoopbackError] {
+  let buf = Bytes::new(self.f32_block_bytes())
+  match self.read_f32_into(buf, timeout_ms) {
+    Ok(_) => Ok(buf)
+    Err(e) => Err(e)
+  }
+}
+
+/// Reads one block into new `i16` PCM bytes.
+pub fn LoopbackStream::read_i16(self : LoopbackStream, timeout_ms : Int = 0) -> Result[Bytes, LoopbackError] {
+  let buf = Bytes::new(self.i16_block_bytes())
+  match self.read_i16_into(buf, timeout_ms) {
+    Ok(_) => Ok(buf)
+    Err(e) => Err(e)
+  }
+}
+
+/// Produces the next `frames` source frames of a fed (`speed_pct` 0) synthetic stream on this
+/// thread. `InvalidArg` on any other stream.
+pub fn LoopbackStream::synthetic_feed(self : LoopbackStream, frames : Int) -> Result[Int, LoopbackError] {
+  status_int(pion_audio_loopback_synthetic_feed(self.handle, frames))
+}
+
+/// Feeds `frames` caller-supplied interleaved little-endian `f32` source frames (at the
+/// synthetic source's rate and channel count) into a fed synthetic stream instead of its tone.
+pub fn LoopbackStream::inject_f32(self : LoopbackStream, data : Bytes, frames : Int) -> Result[Int, LoopbackError] {
+  let rc = pion_audio_loopback_inject_f32(self.handle, bytes_data_ptr(data), data.length().to_int64(), frames)
+  let _ = data.length()
+  status_int(rc)
+}
+
+/// Current counters.
+pub fn LoopbackStream::stats(self : LoopbackStream) -> Result[LoopbackStats, LoopbackError] {
+  let cells = ptr_alloc((STATS_LEN * 8).to_int64())
+  let rc = pion_audio_loopback_stats(self.handle, cells)
+  if rc != 0 {
+    ptr_free(cells)
+    return Err(error_from_status(rc))
+  }
+  let s = LoopbackStats::{
+    frames_captured: ptr_read_i64(cells, 0L),
+    frames_read: ptr_read_i64(cells, 8L),
+    frames_dropped: ptr_read_i64(cells, 16L),
+    sample_rate: ptr_read_i64(cells, 24L).to_int(),
+    channels: ptr_read_i64(cells, 32L).to_int(),
+    frame_samples: ptr_read_i64(cells, 40L).to_int(),
+    excludes_self: ptr_read_i64(cells, 48L) == 1L,
+    source_rate: ptr_read_i64(cells, 56L).to_int(),
+  }
+  ptr_free(cells)
+  Ok(s)
+}
+
+/// Stops the capture and frees it. Idempotent: closing a closed stream (or one another thread
+/// is closing, after waiting for it) is `Ok`.
+pub fn LoopbackStream::close(self : LoopbackStream) -> Result[Unit, LoopbackError] {
+  let rc = pion_audio_loopback_close(self.handle)
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
+}

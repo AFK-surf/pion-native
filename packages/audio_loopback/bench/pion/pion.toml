@@ -1,0 +1,6 @@
+[package]
+name = "audio_loopback_bench"
+version = "0.1.0"
+
+[dependencies]
+audio_loopback = { path = "../.." }

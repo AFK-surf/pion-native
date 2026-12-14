@@ -11,8 +11,8 @@ subdir = "packages/adb_proto"
 [[package]]
 name = "asn1"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.2"
-rev = "61bf8ce52d026bce4a1a615f43e25c7234cb5ffd"
+ref = "tag:quic-v0.3.3"
+rev = "4ab61c36a5ed613c5f84fcc8bd85af59d8a906c2"
 subdir = "packages/asn1"
 
 [[package]]
@@ -32,8 +32,8 @@ subdir = "packages/crypto"
 [[package]]
 name = "crypto_accel"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto_accel-v0.1.5"
-rev = "a721b8603a448b8d30fcb2aa51cea49c6af07838"
+ref = "tag:crypto_accel-v0.1.6"
+rev = "4ab61c36a5ed613c5f84fcc8bd85af59d8a906c2"
 subdir = "packages/crypto_accel"
 
 [[package]]
@@ -67,8 +67,8 @@ subdir = "packages/http_client"
 [[package]]
 name = "iroh_endpoint"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:iroh_endpoint-v0.3.0"
-rev = "61bf8ce52d026bce4a1a615f43e25c7234cb5ffd"
+ref = "tag:iroh_endpoint-v0.3.1"
+rev = "4ab61c36a5ed613c5f84fcc8bd85af59d8a906c2"
 subdir = "packages/iroh_endpoint"
 
 [[package]]
@@ -109,8 +109,8 @@ subdir = "packages/portmapper"
 [[package]]
 name = "quic"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.2"
-rev = "61bf8ce52d026bce4a1a615f43e25c7234cb5ffd"
+ref = "tag:quic-v0.3.3"
+rev = "4ab61c36a5ed613c5f84fcc8bd85af59d8a906c2"
 subdir = "packages/quic"
 
 [[package]]
@@ -123,8 +123,8 @@ subdir = "packages/stun"
 [[package]]
 name = "tls13"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:tls13-v0.6.3"
-rev = "a721b8603a448b8d30fcb2aa51cea49c6af07838"
+ref = "tag:tls13-v0.6.4"
+rev = "4ab61c36a5ed613c5f84fcc8bd85af59d8a906c2"
 subdir = "packages/tls13"
 
 [[package]]

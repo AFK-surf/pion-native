@@ -4,6 +4,7 @@
 ///|
 ///| usage: shell_e2e quic-stream <x25519|x25519mlkem768> <bytes>
 ///|        shell_e2e quic-dgram <x25519|x25519mlkem768> <count> <rebind_at> <echo_bytes>
+///|        shell_e2e quic-hs <x25519|x25519mlkem768> <connections>
 ///|        shell_e2e relay-pipeline <messages> <size>
 ///|        shell_e2e storage <state_dir> <opus_corpus>
 ///|        shell_e2e protocols <state_dir>
@@ -30,6 +31,8 @@ pub fn main(world : World) -> Int {
     run_pair(world, group, Script::{ upload: arg_int(args, 3, 16777216), datagrams: 0, rebind_at: -1, echo: 0 }, cmd)
   } else if cmd == "quic-dgram" {
     run_pair(world, group, Script::{ upload: 0, datagrams: arg_int(args, 3, 10000), rebind_at: arg_int(args, 4, 5000), echo: arg_int(args, 5, 262144) }, cmd)
+  } else if cmd == "quic-hs" {
+    run_handshakes(world, group, arg_int(args, 3, 200), cmd)
   } else if cmd == "relay-pipeline" {
     relay_pipeline(world, arg_int(args, 2, 2048), arg_int(args, 3, 16384))
   } else if cmd == "storage" {
@@ -42,7 +45,7 @@ pub fn main(world : World) -> Int {
     let script = Script::{ upload: arg_int(args, 4, 0), datagrams: arg_int(args, 5, 0), rebind_at: arg_int(args, 6, -1), echo: arg_int(args, 7, 0) }
     run_client(world, arg_int(args, 2, 0), if args.length() > 3 { args[3] } else { "x25519" }, script)
   } else {
-    io_eprintln(world, "usage: shell_e2e quic-stream|quic-dgram|serve|connect ...")
+    io_eprintln(world, "usage: shell_e2e quic-stream|quic-dgram|quic-hs|serve|connect ...")
     2
   }
 }

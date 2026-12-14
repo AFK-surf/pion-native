@@ -16,6 +16,8 @@ Gates (any failure aborts the run, nothing is reported):
 - on the compression workloads every run reports `compressed`: the same count in every round of
   an implementation, between 1 byte and the plain bytes moved, and within `--max-compressed-skew`
   (default 5%) of the baseline implementation's count (both sides must do the same work);
+- on the `quic-hs` workloads every run reports `resumed` = 0: no connection resumed a TLS
+  session, so both sides run the same full handshake every time;
 - on Linux the `rss_spawn` trampoline must read a small program's own peak RSS (`/bin/true`
   under 16 MiB) before anything is measured.
 The report ends with a North-Star line: the worst and the range of the steady-state phase
@@ -43,6 +45,7 @@ MIB = 1 << 20
 # Phases of the QUIC and relay workloads, by command.
 QUIC_STREAM_PHASES = ["setup_us", "handshake_us", "upload_us"]
 QUIC_DGRAM_PHASES = ["setup_us", "handshake_us", "dgram_us", "echo_us"]
+QUIC_HS_PHASES = ["setup_us", "handshakes_us"]
 RELAY_PHASES = ["setup_us", "handshake_us", "relay_us"]
 STORAGE_PHASES = ["net_ns", "fs_ns", "sqlite_ns", "opus_ns"]
 
@@ -55,6 +58,11 @@ WORKLOADS = [
      ["quic-stream", "x25519mlkem768", str(16 * MIB)], 16 * MIB, QUIC_STREAM_PHASES, True),
     ("E2E real-UDP QUIC 10,000 DATAGRAM echoes + NAT rebind at 5,000 + 256 KiB echo stream",
      ["quic-dgram", "x25519", "10000", "5000", "262144"], None, QUIC_DGRAM_PHASES, False),
+    ("E2E real-UDP QUIC 200 sequential full handshakes (fresh endpoint each, no resumption), X25519",
+     ["quic-hs", "x25519", "200"], None, QUIC_HS_PHASES, False),
+    ("E2E real-UDP QUIC 200 sequential full handshakes (fresh endpoint each, no resumption), "
+     "X25519MLKEM768",
+     ["quic-hs", "x25519mlkem768", "200"], None, QUIC_HS_PHASES, False),
     ("E2E HTTP/1.1 upgrade + WebSocket + iroh relay frames + zstd, 2,048 x 16 KiB",
      ["relay-pipeline", "2048", "16384"], 2048 * 16384, RELAY_PHASES, True),
     ("E2E local storage + media: netwatch, fs_ops (64 atomic writes + CoW clones + flock), "
@@ -107,6 +115,14 @@ def check_phases(wname, impl, rnd, own, phases):
     bad = [k for k in phases if not isinstance(own[k], (int, float)) or own[k] < 0]
     if bad:
         raise SystemExit(f"{wname}: {impl} round {rnd} reported invalid phase value(s) {bad}: {own}")
+
+
+def check_no_resumption(wname, impl, rnd, own):
+    """`quic-hs`: every run, warm-up included, must report `resumed` as the integer 0 (every
+    handshake a full one on both sides)."""
+    v = own.get("resumed")
+    if type(v) is not int or v != 0:
+        raise SystemExit(f"{wname}: {impl} round {rnd} reported resumed={v!r}: not a full handshake each")
 
 
 def check_compressed(wname, samples, nbytes, baseline, max_skew):
@@ -190,7 +206,7 @@ def med(xs):
 
 # Phase timings each program prints in its stderr JSON (microseconds unless named *_ns), in
 # table order: setup, handshake, steady state, then the storage sub-steps.
-PHASES = [("setup_us", "setup"), ("handshake_us", "handshake"), ("upload_us", "upload"),
+PHASES = [("setup_us", "setup"), ("handshake_us", "handshake"), ("handshakes_us", "200 handshakes"), ("upload_us", "upload"),
           ("dgram_us", "DATAGRAM echoes"), ("echo_us", "echo stream"), ("relay_us", "relay messages"),
           ("net_ns", "netwatch"), ("fs_ns", "fs_ops"), ("sqlite_ns", "sqlite"), ("opus_ns", "opus")]
 
@@ -300,6 +316,8 @@ def main():
             for name, path in order:
                 out, m = run_measured(path, wargs, a.corpus)
                 check_phases(wname, name, r, m["own"], phases)
+                if wargs[0] == "quic-hs":
+                    check_no_resumption(wname, name, r, m["own"])
                 if ref is None:
                     ref = out
                 elif out != ref:
@@ -330,6 +348,9 @@ def main():
                 "phases_ms": {k: med([s["own"][k] for s in ss]) / (1e6 if k.endswith("_ns") else 1e3)
                               for k in phases},
                 "compressed": compressed.get(n),
+                # QUIC workloads: datagrams resent, per measured round (all must be read, not
+                # just the median round's).
+                "resent_rounds": [s["own"].get("resent") for s in ss if "resent" in s["own"]],
             }
             if nbytes:
                 d["mb_per_s_wall"] = nbytes / (d["wall_ms"] / 1e3) / 1e6
@@ -380,6 +401,10 @@ def main():
                        if base is not None and row["impls"][n]["phases_ms"][k] > 0 else "—") for n in others]
             lines.append(f"| {row['workload']} | {label} | " + " | ".join(f"{v:.2f} ms" for v in vals) + " | " +
                          " | ".join(ratios) + " |")
+        rs = [row["impls"][n]["resent_rounds"] for n in names]
+        if all(rs):
+            lines.append(f"| {row['workload']} | datagrams resent (max over rounds) | " +
+                         " | ".join(str(max(r)) for r in rs) + " | " + " | ".join("—" for _ in others) + " |")
         comp = [row["impls"][n].get("compressed") for n in names]
         if all(c is not None for c in comp):
             lines.append(f"| {row['workload']} | zstd output | " + " | ".join(f"{c:,} B" for c in comp) + " | " +

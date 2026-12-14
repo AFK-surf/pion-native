@@ -135,20 +135,21 @@ All eight packages, together with the `pion-packages` protocol stacks (`quic`, `
 
 Real-UDP QUIC interop passes in both directions, Pion client with Rust server and Rust client with Pion server, over X25519 and X25519MLKEM768. Each run covers a zstd stream upload, DATAGRAM echoes across a NAT rebinding, and an echo stream after the migration.
 
-Results on an idle dedicated Linux x86_64 VM (Intel Xeon @ 2.20 GHz, 12 CPUs, load average below 1.0 before the run; `pionc` at `AFK-surf/pion@974cc451`; 1 warm-up + 9 alternating rounds, medians), Pion compared with Rust (above 1.00x means Pion is faster or smaller). Each program times its own phases, so one-off process start-up is reported apart from steady-state work; peak RSS is each program's own:
+Results on an idle dedicated Linux x86_64 VM (Intel Xeon @ 2.20 GHz, 12 CPUs, load average below 1.0 before the run; `pionc` at `AFK-surf/pion@2055c1b7`; 1 warm-up + 9 alternating rounds, medians), Pion compared with Rust (above 1.00x means Pion is faster or smaller). Each program times its own phases, so one-off process start-up is reported apart from steady-state work; peak RSS is each program's own:
 
 | | Pion | Rust | Pion vs Rust |
 | --- | ---: | ---: | ---: |
-| stripped executable | 2.04 MiB | 7.14 MiB | 71% smaller |
-| peak RSS (five workloads) | 6.0–10.7 MiB | 7.4–12.1 MiB | 0.97x–1.23x |
-| setup before the first handshake byte | 0.22–5.17 ms | 51.4–53.7 ms | see below |
-| X25519 / X25519MLKEM768 handshake | 1.04 / 1.47 ms | 0.68 / 0.85 ms | 0.65x / 0.58x |
-| QUIC + zstd upload, 16 MiB (steady state) | 147.7–149.0 ms | 146.1–147.2 ms | 0.98x–1.00x |
-| 10,000 QUIC DATAGRAM echoes / 256 KiB echo stream | 204.3 / 74.2 ms | 120.6 / 66.6 ms | 0.59x / 0.90x |
-| relay pipeline, 32 MiB (steady state) | 291.2 ms | 293.4 ms | 1.01x |
-| storage: netwatch / fs_ops / sqlite / opus | 0.15 / 385 / 31.0 / 43.1 ms | 1.47 / 382 / 32.7 / 58.8 ms | 9.83x / 0.99x / 1.06x / 1.36x |
+| stripped executable | 1.98 MiB | 7.14 MiB | 72% smaller |
+| peak RSS (seven workloads) | 4.9–10.7 MiB | 7.0–12.1 MiB | 0.97x–1.44x |
+| setup before the first handshake byte (QUIC workloads) | 0.02–4.37 ms | 51.2–53.9 ms | see below |
+| X25519 / X25519MLKEM768 handshake (fresh process) | 0.97 / 1.23 ms | 1.06 / 1.29 ms | 1.09x / 1.05x |
+| 200 sequential handshakes, X25519 / X25519MLKEM768 | 148.6 / 197.1 ms | 121.9 / 156.3 ms | 0.82x / 0.79x |
+| QUIC + zstd upload, 16 MiB (steady state) | 146.7–147.2 ms | 143.6–144.3 ms | 0.98x |
+| 10,000 QUIC DATAGRAM echoes / 256 KiB echo stream | 180.5 / 73.3 ms | 119.8 / 66.5 ms | 0.66x / 0.91x |
+| relay pipeline, 32 MiB (steady state) | 283.0 ms | 286.9 ms | 1.01x |
+| storage: netwatch / fs_ops / sqlite / opus | 0.15 / 349 / 28.7 / 43.0 ms | 1.49 / 341 / 29.4 / 58.5 ms | 10.16x / 0.98x / 1.03x / 1.36x |
 
-North-Star steady state: worst 0.59x (QUIC DATAGRAM echoes), all five steady-state phases 0.59x–1.01x. Whole-process wall time favours Pion on the two QUIC uploads (1.28x–1.30x) only because the Rust side's first TLS RNG draw seeds the `aws-lc` DRBG from CPU jitter entropy (about 52 ms on this host), while the benchmark gives Pion a deterministic counter as its entropy source. Both sides compress with the C libzstd at level 3 with the same 2 MiB window (`window_log = 21`): with the same libzstd version the output is byte-for-byte the same size (965,527 B for the 16 MiB upload, 2,009,395 B for the 32 MiB relay); on the benchmark host the system libzstd 1.5.5 (Pion) and the crate's bundled 1.6.0 (Rust) differ by 0.20% and 0.05%. `fs_ops` is dominated by `fsync` wait, the Rust `netwatch` snapshot includes a tokio runtime start, and `opus` compares the system C `libopus` (Pion) with the pure-Rust `opus-rs`. Full tables, methodology and reproduction commands are in [`bench/shell_e2e/README.md`](bench/shell_e2e/README.md).
+North-Star steady state: worst 0.66x (QUIC DATAGRAM echoes), all five steady-state phases 0.66x–1.01x (0.63x–1.01x with the previous pin, `974cc451`, measured in the same rounds; the new compiler cuts RC operations by 31–34% per DATAGRAM echo and per handshake and makes the DATAGRAM echoes and repeated handshakes 5–6% faster). Whole-process wall time favours Pion on the two QUIC uploads (1.29x–1.30x) only because the Rust side's first TLS RNG draw seeds the `aws-lc` DRBG from CPU jitter entropy (about 52 ms on this host), while the benchmark gives Pion a deterministic counter as its entropy source. Both sides compress with the C libzstd at level 3 with the same 2 MiB window (`window_log = 21`): with the same libzstd version the output is byte-for-byte the same size (965,527 B for the 16 MiB upload, 2,009,395 B for the 32 MiB relay); on the benchmark host the system libzstd 1.5.5 (Pion) and the crate's bundled 1.6.0 (Rust) differ by 0.20% and 0.05%. `fs_ops` is dominated by `fsync` wait, the Rust `netwatch` snapshot includes a tokio runtime start, and `opus` compares the system C `libopus` (Pion) with the pure-Rust `opus-rs`. Full tables, methodology and reproduction commands are in [`bench/shell_e2e/README.md`](bench/shell_e2e/README.md).
 
 ## Development & Verification
 

@@ -1,0 +1,809 @@
+// Port of the reference native filesystem test suite (random bytes, flock exclusive/shared
+// interop and no-follow, stat/lstat/realpath/read_dir, positional I/O and strict capped reads,
+// atomic writes, tear-free read-only streaming, the root-confined no-follow suite, clones,
+// utimes no-follow, FIFOs, >4 GiB sparse offsets, EACCES vs ENOENT, long names, dangling links,
+// mkdir -p modes, non-UTF-8 byte-transparent names, read_dir_under / read_public_under) plus
+// in-place log rotation, error decoding and handle-safety tests for the Pion API. Values that
+// are octal in C are written in decimal (0o600 = 384, 0o644 = 420, 0o700 = 448).
+
+extern "C" fn pion_fs_ops_test_tmp_dir(out_len : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_test_free(p : Ptr) -> Unit
+extern "C" fn pion_fs_ops_test_mkfifo(path : Ptr) -> Int
+extern "C" fn pion_fs_ops_test_geteuid() -> Int
+extern "C" fn pion_fs_ops_test_platform() -> Int
+extern "C" fn pion_fs_ops_test_umask(mask : Int) -> Int
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ok_or_panic[T](r : Result[T, FsError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect_err[T](r : Result[T, FsError], want : FsError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected " + want.message() + ", got Ok")
+    Err(e) => expect(e == want, what + ": expected " + want.message() + ", got " + e.message())
+  }
+}
+
+fn tmp_dir() -> String {
+  let out_len = Bytes::new(8)
+  let p = pion_fs_ops_test_tmp_dir(bytes_data_ptr(out_len))
+  let n = out_len.read_i64_le(0)
+  if ptr_is_null(p) || n <= 0L {
+    panic("tmp dir")
+  }
+  let b = bytes_from_ptr(p, n.to_int())
+  pion_fs_ops_test_free(p)
+  let sb = StringBuilder::with_capacity(b.length())
+  sb.write_bytes(b)
+  sb.to_string()
+}
+
+fn cleanup(dir : String) -> Unit {
+  ok_or_panic(remove(dir, recursive=true), "cleanup " + dir)
+  expect(lstat(dir) == Err(FsError::NotFound), "cleanup left " + dir)
+}
+
+fn is_macos() -> Bool {
+  pion_fs_ops_test_platform() == 0
+}
+
+fn is_linux() -> Bool {
+  pion_fs_ops_test_platform() == 1
+}
+
+fn is_windows() -> Bool {
+  pion_fs_ops_test_platform() == 2
+}
+
+fn mkfifo(path : String) -> Bool {
+  let rc = pion_fs_ops_test_mkfifo(str_data_ptr(path))
+  let _ = path.length()
+  rc == 0
+}
+
+fn b(s : String) -> Bytes {
+  s.to_bytes()
+}
+
+fn filled(n : Int, v : Int) -> Bytes {
+  let out = Bytes::new(n)
+  for i in 0..<n {
+    out[i] = v.to_byte()
+  }
+  out
+}
+
+fn text(data : Bytes) -> String {
+  let sb = StringBuilder::with_capacity(data.length())
+  sb.write_bytes(data)
+  sb.to_string()
+}
+
+fn read_text(path : String) -> String {
+  text(ok_or_panic(read_file(path), "read " + path))
+}
+
+fn kind_of(path : String) -> FileKind {
+  ok_or_panic(lstat(path), "lstat " + path).kind
+}
+
+fn exists(path : String) -> Bool {
+  match lstat(path) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+fn names(es : Array[DirEntry]) -> String {
+  let sb = StringBuilder()
+  for i, e in es {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(e.name)
+  }
+  sb.to_string()
+}
+
+fn take_lock(r : Result[Option[FileLock], FsError], what : String) -> FileLock {
+  match ok_or_panic(r, what) {
+    Some(l) => l
+    None => panic(what + ": busy")
+  }
+}
+
+fn expect_busy(r : Result[Option[FileLock], FsError], what : String) -> Unit {
+  match r {
+    Ok(None) => ()
+    Ok(Some(_)) => panic(what + ": expected busy, got a lock")
+    Err(e) => panic(what + ": expected busy, got " + e.message())
+  }
+}
+
+test "random bytes" {
+  let r1 = ok_or_panic(random_bytes(24), "random 24")
+  let r2 = ok_or_panic(random_bytes(24), "random 24")
+  expect(r1.length() == 24 && r2.length() == 24, "length")
+  expect(r1 != r2, "two draws differ")
+  expect(ok_or_panic(random_bytes(0), "random 0").length() == 0, "empty draw")
+  expect_err(random_bytes(-1), FsError::InvalidInput, "negative length")
+  let buf = Bytes::new(4096)
+  ok_or_panic(random_fill(buf), "fill")
+  let mut zeros = 0
+  for i in 0..<4096 {
+    if buf[i] == 0.to_byte() {
+      zeros = zeros + 1
+    }
+  }
+  expect(zeros < 64, "4096 random bytes are not mostly zero")
+}
+
+test "flock exclusive, nofollow and create" {
+  let dir = tmp_dir()
+  let lf = dir + "/lock.file"
+  let h1 = take_lock(flock_try_exclusive(lf, nofollow=false, create=true), "lock")
+  expect_busy(flock_try_exclusive(lf, nofollow=false, create=true), "second lock")
+  ok_or_panic(h1.unlock(), "unlock")
+  expect_err(h1.unlock(), FsError::BadHandle, "second unlock")
+
+  let missing = dir + "/missing.lock"
+  expect_err(flock_try_exclusive(missing), FsError::NotFound, "missing without create")
+  let h2 = take_lock(flock_try_exclusive(missing, create=true), "create")
+  expect_busy(flock_try_exclusive(missing), "held")
+  ok_or_panic(h2.unlock(), "unlock created")
+
+  if !is_windows() {
+    let sym = dir + "/sym.lock"
+    ok_or_panic(symlink(lf, sym), "symlink")
+    expect_err(flock_try_exclusive(sym), FsError::SymlinkLoop, "nofollow refuses a link")
+    expect_err(flock_try_exclusive(sym, create=true), FsError::SymlinkLoop, "nofollow+create refuses a link")
+    expect_err(flock_try_shared_nofollow(sym), FsError::SymlinkLoop, "shared refuses a link")
+    let h3 = take_lock(flock_try_exclusive(sym, nofollow=false), "followed")
+    expect_busy(flock_try_exclusive(lf), "target held through the link")
+    ok_or_panic(h3.unlock(), "unlock followed")
+    ok_or_panic(remove(sym), "remove link")
+  }
+  expect_err(flock_try_shared_nofollow(dir), FsError::IsDirectory, "a directory is no lock file")
+  cleanup(dir)
+}
+
+test "flock shared and exclusive interop" {
+  let dir = tmp_dir()
+  let lp = dir + "/gen.lock"
+  expect_err(flock_try_shared_nofollow(lp), FsError::NotFound, "missing")
+  ok_or_panic(write_file_atomic(lp, Bytes::new(0), mode=384), "make lock file")
+  let s1 = take_lock(flock_try_shared_nofollow(lp), "shared 1")
+  let s2 = take_lock(flock_try_shared_nofollow(lp), "shared 2")
+  expect_busy(flock_try_exclusive(lp), "exclusive while 2 shared")
+  ok_or_panic(s1.unlock(), "unlock s1")
+  expect_busy(flock_try_exclusive(lp), "exclusive while 1 shared")
+  ok_or_panic(s2.unlock(), "unlock s2")
+  let ex = take_lock(flock_try_exclusive(lp), "exclusive")
+  expect_busy(flock_try_shared_nofollow(lp), "shared while exclusive")
+  ok_or_panic(ex.unlock(), "unlock ex")
+  let s3 = take_lock(flock_try_shared_nofollow(lp), "shared again")
+  ok_or_panic(s3.unlock(), "unlock s3")
+  cleanup(dir)
+}
+
+test "stat, lstat, realpath, readlink, read_dir and mkdir" {
+  let dir = tmp_dir()
+  let sub = dir + "/a/b"
+  let file = sub + "/data.log"
+  ok_or_panic(mkdir_p(sub), "mkdir -p")
+  ok_or_panic(mkdir_p(sub), "mkdir -p on an existing directory")
+  ok_or_panic(write_file_atomic(file, b("0123456789ABCDEF"), mode=384), "write")
+  let st = ok_or_panic(lstat(file), "lstat")
+  expect(st.kind == FileKind::File && st.size == 16L, "file|16")
+  if !is_windows() {
+    expect(st.mode == 384, "mode 0600, got " + st.mode.to_string())
+    expect(st.nlink == 1 && st.ino != 0L, "nlink / ino")
+  }
+  expect(st.mtime_ms > 1.0e12, "mtime is recent")
+  ok_or_panic(truncate_in_place(file, 0L), "truncate")
+  expect(ok_or_panic(lstat(file), "lstat").size == 0L, "file|0")
+  expect(ok_or_panic(stat(sub), "stat dir").kind == FileKind::Dir, "dir kind")
+
+  let es = ok_or_panic(read_dir(sub), "read_dir")
+  expect(es.length() == 1 && es[0].name == "data.log" && es[0].kind == FileKind::File, "one entry")
+  expect_err(read_dir(file), FsError::NotDirectory, "read_dir of a file")
+  expect_err(read_dir(dir + "/nope"), FsError::NotFound, "read_dir of nothing")
+  expect(read_dir_count_status(sub) == 1, "count")
+
+  let excl = dir + "/excl"
+  ok_or_panic(mkdir_exclusive(excl), "mkdir exclusive")
+  expect_err(mkdir_exclusive(excl), FsError::AlreadyExists, "mkdir exclusive twice")
+  ok_or_panic(remove(excl), "rmdir")
+  let mdir = dir + "/mode_dir"
+  ok_or_panic(mkdir_mode(mdir, 448), "mkdir mode")
+  expect_err(mkdir_mode(mdir, 448), FsError::AlreadyExists, "mkdir mode twice")
+  if !is_windows() {
+    expect(ok_or_panic(lstat(mdir), "lstat").mode == 448, "mode 0700")
+  }
+  ok_or_panic(remove(mdir), "rmdir")
+  ok_or_panic(remove(mdir), "remove of nothing is success")
+
+  let miss = "/nonexistent_pion_fs_rs_xyz_9999"
+  expect_err(stat(miss), FsError::NotFound, "stat missing")
+  expect_err(lstat(miss), FsError::NotFound, "lstat missing")
+  expect_err(realpath(miss), FsError::NotFound, "realpath missing")
+
+  if !is_windows() {
+    let link = dir + "/sym"
+    ok_or_panic(symlink(sub, link, is_dir=true), "symlink")
+    expect(kind_of(link) == FileKind::Link, "lstat says link")
+    expect(ok_or_panic(stat(link), "stat").kind == FileKind::Dir, "stat follows")
+    expect(ok_or_panic(readlink(link), "readlink") == sub, "readlink")
+    expect_err(readlink(file), FsError::InvalidInput, "readlink of a file")
+    let rp = ok_or_panic(realpath(link), "realpath link")
+    expect(rp == ok_or_panic(realpath(sub), "realpath sub"), "realpath resolves the link")
+    expect(rp.ends_with("/a/b"), "realpath keeps names: " + rp)
+
+    let dangle = dir + "/dangle"
+    ok_or_panic(symlink("/nonexistent_pion_fs_target_xyz", dangle), "dangling symlink")
+    expect(ok_or_panic(readlink(dangle), "readlink dangling") == "/nonexistent_pion_fs_target_xyz", "dangling target")
+    expect_err(realpath(dangle), FsError::NotFound, "realpath dangling")
+    let la = dir + "/loop_a"
+    let lb = dir + "/loop_b"
+    ok_or_panic(symlink(la, lb), "loop b")
+    ok_or_panic(symlink(lb, la), "loop a")
+    expect_err(realpath(la), FsError::SymlinkLoop, "realpath of a loop")
+    let dotted = ok_or_panic(realpath(dir + "/a/b/../b/./data.log"), "realpath dotted")
+    expect(dotted == rp + "/data.log", "lexical .. and .: " + dotted)
+    // A relative path resolves against the working directory.
+    expect(ok_or_panic(realpath("."), "realpath .").starts_with("/"), "absolute")
+  }
+
+  let hl = dir + "/hard"
+  ok_or_panic(hard_link(file, hl), "hard link")
+  expect_err(hard_link(file, hl), FsError::AlreadyExists, "hard link twice")
+  let s1 = ok_or_panic(lstat(file), "lstat file")
+  let s2 = ok_or_panic(lstat(hl), "lstat link")
+  expect(s1.ino == s2.ino && s1.dev == s2.dev && s2.nlink == 2, "same inode")
+  if !is_windows() {
+    ok_or_panic(chmod(hl, 416), "chmod")
+    expect(ok_or_panic(lstat(file), "lstat").mode == 416, "mode through the hard link")
+  }
+  expect_err(chmod(hl, 70000), FsError::InvalidInput, "chmod out of range")
+  // An embedded NUL is refused before touching the filesystem.
+  expect_err(stat(dir + "\u{0}x"), FsError::InvalidInput, "embedded NUL")
+  expect_err(stat(""), FsError::InvalidInput, "empty path")
+  cleanup(dir)
+}
+
+test "utimes with sub-millisecond and negative times, nofollow" {
+  let dir = tmp_dir()
+  let f = dir + "/t.txt"
+  ok_or_panic(write_file_atomic(f, b("utimes"), mode=420), "write")
+  ok_or_panic(utimes(f, -1500.25, 1700000000123.5), "utimes")
+  let st = ok_or_panic(stat(f), "stat")
+  expect(st.mtime_ms == 1700000000123.5, "mtime " + st.mtime_ms.to_string())
+  expect(st.atime_ms == -1500.25, "atime " + st.atime_ms.to_string())
+  expect_err(utimes(f, 0.0, 1.0 / 0.0), FsError::InvalidInput, "infinite time")
+  if !is_windows() {
+    let l = dir + "/t.lnk"
+    ok_or_panic(utimes(f, 1.0e12, 1.0e12), "reset")
+    ok_or_panic(symlink(f, l), "symlink")
+    ok_or_panic(utimes(l, 2.0e12, 2.0e12, nofollow=true), "nofollow")
+    expect(ok_or_panic(lstat(f), "lstat").mtime_ms == 1.0e12, "target untouched")
+    expect(ok_or_panic(lstat(l), "lstat").mtime_ms == 2.0e12, "link moved")
+    ok_or_panic(utimes(l, 3.0e12, 3.0e12), "follow")
+    expect(ok_or_panic(lstat(f), "lstat").mtime_ms == 3.0e12, "target moved")
+  }
+  expect_err(utimes(dir + "/missing", 0.0, 0.0), FsError::NotFound, "missing")
+  cleanup(dir)
+}
+
+test "atomic write, strict capped read, long names" {
+  let dir = tmp_dir()
+  let sec = dir + "/secret.bin"
+  let payload = Bytes::new(4)
+  payload[0] = 0.to_byte()
+  payload[1] = 255.to_byte()
+  payload[2] = 127.to_byte()
+  payload[3] = 128.to_byte()
+  ok_or_panic(write_file_atomic(sec, payload, mode=384), "write")
+  expect(ok_or_panic(read_file(sec), "read") == payload, "round trip")
+  expect(ok_or_panic(read_file(sec, max_bytes=4L), "read cap 4") == payload, "cap 4")
+  expect_err(read_file(sec, max_bytes=3L), FsError::TooLarge, "cap 3")
+  expect_err(read_file(dir + "/missing.bin"), FsError::NotFound, "missing")
+  expect_err(read_file(dir), FsError::IsDirectory, "directory")
+  if !is_windows() {
+    expect(ok_or_panic(lstat(sec), "lstat").mode == 384, "0600")
+    // fchmod is explicit: the mode is exact whatever the umask.
+    let old = pion_fs_ops_test_umask(63)
+    ok_or_panic(write_file_atomic(sec, payload, mode=420), "write 0644 under umask 077")
+    let _ = pion_fs_ops_test_umask(old)
+    expect(ok_or_panic(lstat(sec), "lstat").mode == 420, "0644 despite umask")
+    for blen in [240, 255] {
+      let sb = StringBuilder()
+      for _ in 0..<(blen - 4) {
+        sb.write_string("x")
+      }
+      sb.write_string(".bin")
+      let lp = dir + "/" + sb.to_string()
+      ok_or_panic(write_file_atomic(lp, payload), "long name " + blen.to_string())
+      expect(ok_or_panic(read_file(lp), "read long") == payload, "long round trip")
+      ok_or_panic(remove(lp), "remove long")
+    }
+  }
+  // No temporary left behind; a missing directory fails cleanly.
+  expect(names(ok_or_panic(read_dir(dir), "ls")) == "secret.bin", "only the file")
+  expect_err(write_file_atomic(dir + "/no/such/dir/x", payload), FsError::NotFound, "missing parent")
+  if is_linux() {
+    expect(ok_or_panic(read_file("/proc/cmdline"), "proc").length() > 0, "/proc/cmdline")
+  }
+  for _ in 0..<32 {
+    expect(ok_or_panic(read_file(sec), "repeat").length() == 4, "repeat read")
+  }
+  cleanup(dir)
+}
+
+test "read-only streaming handles are tear-free" {
+  let dir = tmp_dir()
+  let fa = dir + "/a.bin"
+  let fb = dir + "/b.bin"
+  let sz = 128 * 1024
+  let ba = filled(sz, 65)
+  let bb = filled(sz, 66)
+  ok_or_panic(write_file_atomic(fa, ba, mode=420), "write a")
+  ok_or_panic(write_file_atomic(fb, bb, mode=420), "write b")
+  expect_err(open_ro(dir), FsError::IsDirectory, "directory")
+  expect_err(open_ro("/nonexistent_pion_fs_ro_xyz"), FsError::NotFound, "missing")
+  let f = ok_or_panic(open_ro(fa), "open")
+  expect(f.size_at_open() == sz.to_int64(), "size at open")
+  ok_or_panic(rename(fb, fa), "replace under the handle")
+  let chunk = Bytes::new(32 * 1024)
+  let mut off = 0L
+  while off < f.size_at_open() {
+    let n = ok_or_panic(f.pread(chunk, off), "pread")
+    expect(n > 0, "progress")
+    for i in 0..<n {
+      if chunk[i] != 65.to_byte() {
+        panic("torn read at " + (off + i.to_int64()).to_string())
+      }
+    }
+    off = off + n.to_int64()
+  }
+  expect(ok_or_panic(f.pread(chunk, off + 10L), "past end") == 0, "0 past the end")
+  expect(ok_or_panic(f.size(), "size") == sz.to_int64(), "size")
+  expect(ok_or_panic(f.read_at(0L, 3), "read_at").length() == 3, "read_at")
+  expect_err(f.pwrite(b("x"), 0L), FsError::BadHandle, "read-only handle refuses writes")
+  expect(f.pread_status(chunk, -1L) == FsError::InvalidInput.status().to_int64(), "negative offset")
+  ok_or_panic(f.close(), "close")
+  expect_err(f.close(), FsError::BadHandle, "second close")
+  expect_err(f.pread(chunk, 0L), FsError::BadHandle, "pread after close")
+  expect_err(f.size(), FsError::BadHandle, "size after close")
+  if !is_windows() {
+    let lk = dir + "/a.lnk"
+    ok_or_panic(symlink(fa, lk), "symlink")
+    expect_err(open_ro(lk), FsError::SymlinkLoop, "nofollow")
+    let g = ok_or_panic(open_ro(lk, nofollow=false), "follow")
+    ok_or_panic(g.close(), "close g")
+  }
+  // Reopened handles never alias a closed one.
+  for _ in 0..<16 {
+    let h = ok_or_panic(open_ro(fa), "reopen")
+    expect(ok_or_panic(h.pread(chunk, 0L, len=64), "pread 64") == 64, "64 bytes")
+    ok_or_panic(h.close(), "close")
+    expect_err(h.pread(chunk, 0L), FsError::BadHandle, "stale handle")
+  }
+  cleanup(dir)
+}
+
+test "nofollow under root suite" {
+  let dir = tmp_dir()
+  let outside = tmp_dir()
+  let unix = !is_windows()
+  if unix {
+    ok_or_panic(symlink(outside, dir + "/symdir", is_dir=true), "symdir")
+  }
+  ok_or_panic(write_under_nofollow(dir, "sub/a.txt", b("hello "), mode=384), "write_under")
+  expect_err(
+    write_under_nofollow(dir, "sub/a.txt", b("world!"), offset=99L, truncate_end=true),
+    FsError::InvalidInput,
+    "offset past the end",
+  )
+  ok_or_panic(write_under_nofollow(dir, "sub/a.txt", b("world!"), offset=6L, truncate_end=true), "append")
+  let r = ok_or_panic(read_under_nofollow(dir, "sub/a.txt"), "read_under")
+  expect(r.size == 12L && text(r.data) == "hello world!", "hello world!")
+  let part = ok_or_panic(read_under_nofollow(dir, "sub/a.txt", offset=6L, max_bytes=3L), "partial")
+  expect(text(part.data) == "wor" && part.size == 12L, "partial read")
+  expect_err(read_under_nofollow(dir, "sub/a.txt", offset=13L), FsError::InvalidInput, "offset past end")
+  expect_err(read_under_nofollow(dir, "../etc/passwd"), FsError::InvalidInput, "..")
+  expect_err(read_under_nofollow(dir, "/etc/passwd"), FsError::InvalidInput, "absolute")
+  expect_err(read_under_nofollow(dir, "sub/./a.txt"), FsError::InvalidInput, ".")
+  expect_err(read_under_nofollow(dir, ""), FsError::InvalidInput, "empty")
+  expect_err(read_under_nofollow(dir, "sub"), FsError::IsDirectory, "directory")
+  expect_err(read_under_nofollow(dir, "nope/x"), FsError::NotFound, "missing parent")
+  expect(text(ok_or_panic(read_under_nofollow(dir, "sub\\a.txt"), "backslash").data) == "hello world!", "backslash")
+
+  ok_or_panic(create_excl_under_nofollow(dir, "sub/file.part", mode=384), "create excl")
+  expect_err(create_excl_under_nofollow(dir, "sub/file.part"), FsError::AlreadyExists, "create excl twice")
+  expect_err(create_excl_under_nofollow(dir, "../escape.part"), FsError::InvalidInput, "escape")
+  ok_or_panic(write_at_under_nofollow(dir, "sub/file.part", b("hello "), 0L), "write_at")
+  ok_or_panic(write_at_under_nofollow(dir, "sub/file.part", b("world"), 6L, sync=true), "write_at sync")
+  expect_err(write_at_under_nofollow(dir, "sub/none.part", b("x"), 0L), FsError::NotFound, "write_at missing")
+
+  expect_err(
+    publish_noreplace_under_nofollow(dir, "sub/file.part", "sub/a.txt"),
+    FsError::AlreadyExists,
+    "noreplace over an existing file",
+  )
+  expect(read_text(dir + "/sub/a.txt") == "hello world!", "untouched")
+  ok_or_panic(publish_noreplace_under_nofollow(dir, "sub/file.part", "sub/final.txt"), "publish")
+  expect_err(unlink_under_nofollow(dir, "sub/file.part"), FsError::NotFound, "source moved")
+  ok_or_panic(create_excl_under_nofollow(dir, "sub/deep.part"), "deep part")
+  ok_or_panic(publish_noreplace_under_nofollow(dir, "sub/deep.part", "x/y/z.txt"), "publish makes parents")
+
+  let f = ok_or_panic(open_ro_under_nofollow(dir, "sub/final.txt"), "open_ro_under")
+  expect(f.size_at_open() == 11L, "size 11")
+  expect(text(ok_or_panic(f.read_at(0L, 11), "read")) == "hello world", "hello world")
+  ok_or_panic(f.close(), "close")
+
+  ok_or_panic(publish_replace_under_nofollow(dir, "sub/final.txt", "sub/a.txt"), "replace")
+  expect(read_text(dir + "/sub/a.txt") == "hello world", "replaced")
+  ok_or_panic(write_atomic_under_nofollow(dir, "nested/deep/file.md", b("ATOMIC_NESTED_V1"), mode=420), "atomic under")
+  expect(read_text(dir + "/nested/deep/file.md") == "ATOMIC_NESTED_V1", "atomic content")
+  ok_or_panic(ensure_dir_mode_under_nofollow(dir, "nested/empty", 448), "ensure dir")
+  ok_or_panic(ensure_dir_mode_under_nofollow(dir, "nested/empty", 488), "ensure dir again")
+  if unix {
+    expect(ok_or_panic(lstat(dir + "/nested/deep/file.md"), "lstat").mode == 420, "0644")
+    expect(ok_or_panic(lstat(dir + "/nested/empty"), "lstat").mode == 488, "0750")
+  }
+  expect_err(rmdir_under_nofollow(dir, "nested"), FsError::NotEmpty, "rmdir non-empty")
+  expect_err(rmdir_under_nofollow(dir, "nested/deep/file.md"), FsError::NotDirectory, "rmdir a file")
+  ok_or_panic(rmdir_under_nofollow(dir, "nested/empty"), "rmdir")
+  expect_err(rmdir_under_nofollow(dir, "nested/empty"), FsError::NotFound, "rmdir twice")
+  expect_err(unlink_under_nofollow(dir, "nested"), FsError::IsDirectory, "unlink a directory")
+
+  if unix {
+    // Every operation refuses a linked directory on the way; the outside stays untouched.
+    let keep = outside + "/keep_outside.txt"
+    ok_or_panic(write_file_atomic(keep, b("SAFE")), "outside file")
+    let loops = FsError::SymlinkLoop
+    expect_err(create_excl_under_nofollow(dir, "symdir/escape.part"), loops, "create through symdir")
+    expect_err(write_atomic_under_nofollow(dir, "symdir/escape.md", b("X")), loops, "atomic through symdir")
+    expect_err(open_ro_under_nofollow(dir, "symdir/keep_outside.txt"), loops, "open through symdir")
+    expect_err(read_under_nofollow(dir, "symdir/keep_outside.txt"), loops, "read through symdir")
+    expect_err(unlink_under_nofollow(dir, "symdir/keep_outside.txt"), loops, "unlink through symdir")
+    expect_err(write_under_nofollow(dir, "symdir/keep_outside.txt", b("x")), loops, "write through symdir")
+    expect_err(write_at_under_nofollow(dir, "symdir/keep_outside.txt", b("x"), 0L), loops, "write_at through symdir")
+    expect_err(ensure_dir_mode_under_nofollow(dir, "symdir/x", 448), loops, "ensure through symdir")
+    expect_err(ensure_dir_mode_under_nofollow(dir, "symdir", 448), loops, "ensure on symdir")
+    expect_err(rmdir_under_nofollow(dir, "symdir"), loops, "rmdir symdir")
+    expect_err(create_excl_open_under_nofollow(dir, "symdir/x.part"), loops, "create_open through symdir")
+    expect(read_text(keep) == "SAFE", "outside untouched")
+    // A leaf link is never read, written through, published over or replaced.
+    ok_or_panic(symlink(keep, dir + "/sub/dst_sym.txt"), "leaf link")
+    expect_err(read_under_nofollow(dir, "sub/dst_sym.txt"), loops, "read leaf link")
+    expect_err(write_under_nofollow(dir, "sub/dst_sym.txt", b("x")), loops, "write leaf link")
+    expect_err(write_at_under_nofollow(dir, "sub/dst_sym.txt", b("x"), 0L), loops, "write_at leaf link")
+    ok_or_panic(create_excl_under_nofollow(dir, "sub/rep.part"), "rep part")
+    expect_err(publish_replace_under_nofollow(dir, "sub/rep.part", "sub/dst_sym.txt"), loops, "replace over a link")
+    expect_err(publish_replace_under_nofollow(dir, "sub/rep.part", "symdir/escape.txt"), loops, "replace into symdir")
+    expect_err(publish_noreplace_under_nofollow(dir, "sub/dst_sym.txt", "sub/moved.txt"), loops, "publish a link")
+    expect_err(write_atomic_under_nofollow(dir, "sub/dst_sym.txt", b("x")), loops, "atomic over a link")
+    expect(read_text(keep) == "SAFE", "outside still untouched")
+    ok_or_panic(unlink_under_nofollow(dir, "sub/dst_sym.txt"), "unlink the link itself")
+    expect(read_text(keep) == "SAFE", "target survives")
+    expect_err(read_under_nofollow(dir + "/symdir", "keep_outside.txt"), loops, "a linked root")
+  }
+  cleanup(dir)
+  cleanup(outside)
+}
+
+test "read_dir_under and read_public_under" {
+  let root = tmp_dir()
+  ok_or_panic(mkdir_p(root + "/skills/real"), "mkdir")
+  ok_or_panic(write_file_atomic(root + "/skills/real/SKILL.md", b("x"), mode=420), "SKILL.md")
+  ok_or_panic(write_file_atomic(root + "/skills/real/private.md", b("x"), mode=384), "private.md")
+  ok_or_panic(mkdir_p(root + "/secret"), "secret")
+  ok_or_panic(write_file_atomic(root + "/secret/hidden.md", b("x")), "hidden")
+  if !is_windows() {
+    ok_or_panic(symlink(root + "/secret", root + "/skills/linked", is_dir=true), "linked dir")
+    ok_or_panic(symlink(root + "/secret/hidden.md", root + "/skills/real/link.md"), "linked file")
+    let real = ok_or_panic(read_dir_under_nofollow(root, "skills/real"), "list real")
+    expect(names(real) == "SKILL.md,link.md,private.md", "sorted: " + names(real))
+    expect(real[0].kind == FileKind::File && real[0].mode == 420, "SKILL.md file 0644")
+    expect(real[1].kind == FileKind::Link, "a link entry is told as one")
+    expect(real[2].kind == FileKind::File && real[2].mode == 384, "private.md 0600")
+    expect_err(read_dir_under_nofollow(root, "skills/linked"), FsError::SymlinkLoop, "a linked directory")
+    expect_err(read_dir_under_nofollow(root, "skills/linked/"), FsError::SymlinkLoop, "trailing slash")
+    // Owner-only files are refused by the public read only.
+    expect(text(ok_or_panic(read_public_under_nofollow(root, "skills/real/SKILL.md"), "public").data) == "x", "shared")
+    expect_err(read_public_under_nofollow(root, "skills/real/private.md"), FsError::PermissionDenied, "owner-only")
+    expect(text(ok_or_panic(read_under_nofollow(root, "skills/real/private.md"), "general").data) == "x", "general read")
+  }
+  expect_err(read_dir_under_nofollow(root, "../"), FsError::InvalidInput, "..")
+  let top = ok_or_panic(read_dir_under_nofollow(root, ""), "list root")
+  expect(names(top) == "secret,skills", "root: " + names(top))
+  expect(top[0].kind == FileKind::Dir, "dir kind")
+  cleanup(root)
+}
+
+test "clone_file cow, copy fallback, excl and no-follow" {
+  let dir = tmp_dir()
+  let src = dir + "/src.bin"
+  let dst = dir + "/dst.bin"
+  let only = dir + "/only.bin"
+  let payload = Bytes::new(64 * 1024)
+  for i in 0..<payload.length() {
+    payload[i] = ((i * 31 + 7) & 255).to_byte()
+  }
+  ok_or_panic(write_file_atomic(src, payload, mode=416), "src")
+  let first = ok_or_panic(clone_file(src, dst, excl=true), "clone")
+  expect(ok_or_panic(read_file(dst), "read dst") == payload, "clone content")
+  if !is_windows() {
+    expect(ok_or_panic(lstat(dst), "lstat").mode == 416, "mode carried")
+  }
+  if is_macos() {
+    expect(first == CloneKind::Cow, "APFS clones")
+  }
+  expect_err(clone_file(src, dst, excl=true), FsError::AlreadyExists, "excl")
+  expect(ok_or_panic(clone_file(src, dst), "replace") == first, "replace same kind")
+  let cow = clone_file(src, only, excl=true, allow_copy_fallback=false)
+  match first {
+    Cow => expect(cow == Ok(CloneKind::Cow), "cow only")
+    Copy => {
+      expect(cow == Err(FsError::Unsupported), "no silent copy")
+      expect(!exists(only), "nothing left behind")
+    }
+  }
+  expect_err(clone_file(dir, only), FsError::IsDirectory, "source directory")
+  expect_err(clone_file(src, dir), FsError::IsDirectory, "destination directory")
+  expect_err(clone_file(dir + "/missing", only), FsError::NotFound, "missing source")
+  if !is_windows() {
+    ok_or_panic(symlink(src, dir + "/sym.bin"), "link")
+    expect_err(clone_file(dir + "/sym.bin", only), FsError::SymlinkLoop, "source link refused")
+    expect(mkfifo(dir + "/pipe.fifo"), "mkfifo")
+    expect_err(clone_file(dir + "/pipe.fifo", only), FsError::NotRegular, "fifo source refused")
+  }
+  expect(clone_file_status(src, dst, false, true) > 0, "status API")
+  cleanup(dir)
+}
+
+test "FIFOs are refused without blocking" {
+  if is_windows() {
+    return ()
+  }
+  let dir = tmp_dir()
+  let fifo = dir + "/pipe.fifo"
+  expect(mkfifo(fifo), "mkfifo")
+  let nr = FsError::NotRegular
+  expect_err(read_file(fifo), nr, "read_file")
+  expect_err(open_ro(fifo), nr, "open_ro")
+  expect_err(truncate_in_place(fifo, 0L), nr, "truncate")
+  expect_err(read_under_nofollow(dir, "pipe.fifo"), nr, "read_under")
+  expect_err(write_under_nofollow(dir, "pipe.fifo", b("x")), nr, "write_under")
+  expect_err(write_at_under_nofollow(dir, "pipe.fifo", b("x"), 0L), nr, "write_at_under")
+  expect_err(open_ro_under_nofollow(dir, "pipe.fifo"), nr, "open_ro_under")
+  expect_err(flock_try_shared_nofollow(fifo), nr, "shared lock")
+  expect_err(flock_try_exclusive(fifo), nr, "exclusive lock")
+  expect_err(rotate_in_place(fifo, 0L), nr, "rotate refuses a FIFO")
+  expect(kind_of(fifo) == FileKind::Other, "kind other")
+  cleanup(dir)
+}
+
+test "sparse file past 4 GiB and EACCES vs ENOENT" {
+  let dir = tmp_dir()
+  let f = ok_or_panic(create_excl_open_under_nofollow(dir, "sparse.bin", mode=384), "create")
+  ok_or_panic(f.pwrite(b("start"), 0L), "start")
+  let big = (1L << 32) + 123L
+  ok_or_panic(f.pwrite(b("OVER4G!"), big), "over 4G")
+  ok_or_panic(f.fsync(), "fsync")
+  expect(ok_or_panic(f.size(), "size") == big + 7L, "size")
+  expect(text(ok_or_panic(f.read_at(big, 7), "read 4G")) == "OVER4G!", "4G content")
+  expect(text(ok_or_panic(f.read_at(0L, 5), "read 0")) == "start", "start content")
+  ok_or_panic(f.close(), "close")
+  let r = ok_or_panic(read_under_nofollow(dir, "sparse.bin", offset=big, max_bytes=7L), "read_under 4G")
+  expect(text(r.data) == "OVER4G!" && r.size == big + 7L, "read_under 4G content")
+  let g = ok_or_panic(open_ro_under_nofollow(dir, "sparse.bin"), "open 4G")
+  expect(g.size_at_open() == big + 7L, "size at open")
+  ok_or_panic(g.close(), "close g")
+
+  if !is_windows() && pion_fs_ops_test_geteuid() != 0 {
+    let locked = dir + "/locked"
+    let child = locked + "/secret.txt"
+    ok_or_panic(mkdir_mode(locked, 448), "mkdir")
+    ok_or_panic(write_file_atomic(child, b("s")), "child")
+    ok_or_panic(chmod(locked, 0), "lock it")
+    let pd = FsError::PermissionDenied
+    expect_err(stat(child), pd, "stat")
+    expect_err(lstat(child), pd, "lstat")
+    expect_err(realpath(child), pd, "realpath")
+    expect_err(read_file(child), pd, "read_file")
+    expect_err(read_under_nofollow(dir, "locked/secret.txt"), pd, "read_under")
+    ok_or_panic(chmod(locked, 448), "unlock")
+  }
+  cleanup(dir)
+}
+
+test "mkdir_p mode, recursive remove never follows links" {
+  let dir = tmp_dir()
+  let mp = dir + "/mp_a/mp_b"
+  let old = pion_fs_ops_test_umask(0)
+  ok_or_panic(mkdir_p(mp), "mkdir -p")
+  let _ = pion_fs_ops_test_umask(old)
+  if !is_windows() {
+    expect((ok_or_panic(lstat(mp), "lstat").mode & 18) == 0, "never group/other writable")
+  }
+  let plain = dir + "/plain"
+  ok_or_panic(write_file_atomic(plain, b("x")), "plain")
+  expect(mkdir_p(plain + "/sub").is_err(), "mkdir -p through a file")
+  expect_err(mkdir_p(plain), FsError::NotDirectory, "mkdir -p on a file")
+  let outside = tmp_dir()
+  ok_or_panic(write_file_atomic(outside + "/keep.txt", b("KEEP")), "keep")
+  if !is_windows() {
+    ok_or_panic(symlink(outside, mp + "/escape", is_dir=true), "escape link")
+    ok_or_panic(mkdir_mode(mp + "/ro", 365), "read-only dir")
+  }
+  expect_err(remove(dir), FsError::NotEmpty, "non-recursive")
+  ok_or_panic(remove(dir, recursive=true), "recursive")
+  expect(!exists(dir), "gone")
+  expect(read_text(outside + "/keep.txt") == "KEEP", "link target survives")
+  cleanup(outside)
+}
+
+test "rotate_in_place keeps the inode and the tail" {
+  let dir = tmp_dir()
+  let log = dir + "/app.log"
+  expect(ok_or_panic(rotate_in_place(log, 10L, keep=4L), "missing") == false, "missing log")
+  ok_or_panic(write_file_atomic(log, b("0123456789ABCDEF")), "log")
+  expect(ok_or_panic(rotate_in_place(log, 16L, keep=4L), "at cap") == false, "not over the cap")
+  let before = ok_or_panic(lstat(log), "before")
+  expect(ok_or_panic(rotate_in_place(log, 10L, keep=4L), "rotate") == true, "rotated")
+  let after = ok_or_panic(lstat(log), "after")
+  expect(before.ino == after.ino && before.dev == after.dev, "same inode")
+  expect(after.size == 0L, "truncated")
+  expect(read_text(log + ".1") == "CDEF", "tail kept")
+  if !is_windows() {
+    expect(ok_or_panic(lstat(log + ".1"), "bak").mode == 384, "backup 0600")
+  }
+  expect(!exists(log + ".1.tmp"), "no temporary")
+  ok_or_panic(write_file_atomic(log, b("abcdef")), "again")
+  expect(ok_or_panic(rotate_in_place(log, 1L), "keep defaults to cap") == true, "rotated")
+  expect(read_text(log + ".1") == "f", "keep = cap = 1")
+  ok_or_panic(write_file_atomic(log, b("abcdef")), "again")
+  expect(ok_or_panic(rotate_in_place(log, 1L, keep=100L), "keep all") == true, "rotated")
+  expect(read_text(log + ".1") == "abcdef", "everything kept")
+  expect_err(rotate_in_place(log, -1L, keep=0L), FsError::InvalidInput, "negative cap")
+  cleanup(dir)
+}
+
+test "read-write handles, create excl, publish" {
+  let dir = tmp_dir()
+  let f = ok_or_panic(create_excl_open_under_nofollow(dir, "sub/stream.part", mode=384), "create")
+  expect_err(create_excl_open_under_nofollow(dir, "sub/stream.part"), FsError::AlreadyExists, "twice")
+  expect_err(create_excl_open_under_nofollow(dir, "../escape.part"), FsError::InvalidInput, "escape")
+  ok_or_panic(f.pwrite(b("hello "), 0L), "pwrite")
+  ok_or_panic(f.pwrite(b("world"), 6L), "pwrite 6")
+  ok_or_panic(f.fsync(), "fsync")
+  expect(text(ok_or_panic(f.read_at(0L, 16), "read back")) == "hello world", "read back")
+  ok_or_panic(f.close(), "close")
+  expect_err(f.pwrite(b("x"), 0L), FsError::BadHandle, "pwrite after close")
+  expect_err(f.fsync(), FsError::BadHandle, "fsync after close")
+  ok_or_panic(publish_noreplace_under_nofollow(dir, "sub/stream.part", "sub/final.txt"), "publish")
+  expect(text(ok_or_panic(read_under_nofollow(dir, "sub/final.txt"), "read").data) == "hello world", "published")
+  cleanup(dir)
+}
+
+test "non-UTF-8 names are byte-transparent" {
+  // APFS refuses non-UTF-8 names (EILSEQ) and Windows paths are UTF-16: Linux only.
+  if !is_linux() {
+    return ()
+  }
+  let dir = tmp_dir()
+  let sb = StringBuilder()
+  sb.write_string(dir + "/bad_")
+  sb.write_byte(255.to_byte())
+  sb.write_byte(254.to_byte())
+  sb.write_string(".txt")
+  let full = sb.to_string()
+  ok_or_panic(write_file_atomic(full, b("rawbytes"), mode=384), "write")
+  expect(read_text(full) == "rawbytes", "read")
+  let es = ok_or_panic(read_dir(dir), "ls")
+  expect(es.length() == 1 && es[0].name.length() == 10, "one 10-byte name")
+  expect(es[0].name.to_bytes()[4] == 255.to_byte() && es[0].name.to_bytes()[5] == 254.to_byte(), "raw bytes kept")
+  ok_or_panic(truncate_in_place(full, 3L), "truncate")
+  expect(read_text(full) == "raw", "truncated")
+  ok_or_panic(remove(full), "remove")
+  cleanup(dir)
+}
+
+test "errors decode and describe themselves" {
+  let all = [
+    FsError::Busy,
+    FsError::NotFound,
+    FsError::PermissionDenied,
+    FsError::IsDirectory,
+    FsError::SymlinkLoop,
+    FsError::InvalidInput,
+    FsError::AlreadyExists,
+    FsError::Unsupported,
+    FsError::BadHandle,
+    FsError::NoMemory,
+    FsError::TableFull,
+    FsError::NotRegular,
+    FsError::NotEmpty,
+    FsError::TooLarge,
+    FsError::NotDirectory,
+    FsError::Os(28),
+  ]
+  for e in all {
+    expect(FsError::from_status(e.status()) == Some(e), "round trip " + e.status().to_string())
+    expect(e.message().length() > 0, "message")
+  }
+  expect(FsError::from_status(0) == None, "0 is success")
+  expect(FsError::Os(28).os_code() == Some(28), "os code")
+  expect(FsError::NotFound.os_code() == None, "not an OS error")
+  expect(FsError::Os(28).message().contains("os error 28"), "os message")
+  expect(monotonic_ns() > 0L, "clock")
+  // StatBuf hot path.
+  let dir = tmp_dir()
+  let sb = StatBuf::new()
+  expect(lstat_into(dir, sb) == STATUS_OK && sb.is_dir() && !sb.is_file() && !sb.is_link(), "lstat_into")
+  expect(stat_into(dir + "/missing", sb) == FsError::NotFound.status(), "stat_into missing")
+  cleanup(dir)
+}
+
+test "review regressions: trailing separators, ghost writes, planted rotation links" {
+  let dir = tmp_dir()
+  let outside = tmp_dir()
+  ok_or_panic(write_file_atomic(outside + "/secret.txt", b("SECRET")), "secret")
+  ok_or_panic(write_file_atomic(dir + "/plain.txt", b("ok")), "plain")
+  let loops = FsError::SymlinkLoop
+  let bad = FsError::InvalidInput
+  if !is_windows() {
+    // A linked root is refused however many trailing separators it carries.
+    ok_or_panic(symlink(outside, dir + "/symdir", is_dir=true), "symdir")
+    for tail in ["/", "//"] {
+      let root = dir + "/symdir" + tail
+      expect_err(read_under_nofollow(root, "secret.txt"), loops, "read through " + root)
+      expect_err(read_dir_under_nofollow(root, ""), loops, "list " + root)
+      expect_err(write_under_nofollow(root, "x.txt", b("x")), loops, "write through " + root)
+      expect_err(open_ro_under_nofollow(root, "secret.txt"), loops, "open through " + root)
+    }
+    expect(read_text(outside + "/secret.txt") == "SECRET", "outside untouched")
+  }
+  expect(text(ok_or_panic(read_under_nofollow(dir + "//", "plain.txt"), "real root with slashes").data) == "ok", "root//")
+  // Empty components and trailing separators on file operations.
+  expect_err(read_under_nofollow(dir, "plain.txt/"), bad, "file/")
+  expect_err(read_under_nofollow(dir, "a//b"), bad, "a//b")
+  expect_err(write_under_nofollow(dir, "a//b", b("x")), bad, "write a//b")
+  expect_err(create_excl_under_nofollow(dir, "new.txt/"), bad, "create file/")
+  expect_err(unlink_under_nofollow(dir, "plain.txt/"), bad, "unlink file/")
+  expect(!exists(dir + "/a"), "nothing made for a//b")
+  ok_or_panic(ensure_dir_mode_under_nofollow(dir, "d/", 448), "dir/ accepted for directories")
+  expect(ok_or_panic(read_dir_under_nofollow(dir, "d/"), "list d/").length() == 0, "empty")
+  expect_err(read_dir_under_nofollow(dir, "d//"), bad, "d//")
+  ok_or_panic(rmdir_under_nofollow(dir, "d/"), "rmdir d/")
+  // A write past the end of a missing file leaves nothing behind.
+  expect_err(write_under_nofollow(dir, "ghost/g.txt", b("x"), offset=5L), bad, "ghost in a new dir")
+  expect_err(write_under_nofollow(dir, "g.txt", b("x"), offset=5L), bad, "ghost file")
+  expect(!exists(dir + "/ghost") && !exists(dir + "/g.txt"), "no ghost file or directory")
+  // A link planted at the old fixed temporary name is never written through.
+  if !is_windows() {
+    let log = dir + "/app.log"
+    ok_or_panic(write_file_atomic(outside + "/victim.txt", b("VICTIM")), "victim")
+    ok_or_panic(symlink(outside + "/victim.txt", log + ".1.tmp"), "planted link")
+    ok_or_panic(write_file_atomic(log, b("0123456789ABCDEF")), "log")
+    expect(ok_or_panic(rotate_in_place(log, 10L, keep=4L), "rotate") == true, "rotated")
+    expect(read_text(outside + "/victim.txt") == "VICTIM", "victim untouched")
+    expect(read_text(log + ".1") == "CDEF", "tail kept")
+    expect(kind_of(log + ".1.tmp") == FileKind::Link, "planted link left alone")
+  }
+  // A read limit past what Bytes can hold is clamped, not truncated.
+  expect(text(ok_or_panic(read_file(dir + "/plain.txt", max_bytes=1099511627776L), "huge limit")) == "ok", "clamped")
+  cleanup(dir)
+  cleanup(outside)
+}

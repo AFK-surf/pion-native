@@ -65,7 +65,11 @@ fn publish(root : String, data : Bytes) -> Result[Unit, fs_ops::FsError] {
   `write_at_under_nofollow(sync?)`, `publish_noreplace_under_nofollow`,
   `publish_replace_under_nofollow` (never over a link or directory), `write_atomic_under_nofollow`,
   `unlink_under_nofollow`, `rmdir_under_nofollow`, `ensure_dir_mode_under_nofollow`,
-  `read_dir_under_nofollow` (entries lstat'ed on the one directory descriptor, with modes).
+  `read_dir_under_nofollow` (entries lstat'ed on the one directory descriptor, with modes),
+  `stat_under_nofollow` / allocation-free `stat_under_nofollow_into(StatBuf)` (since v0.1.1: the
+  `lstat` record of `rel` without opening it; `""` or `"."` is the root itself, a final link is
+  `FileKind::Link` and never followed, a link among the parents is `SymlinkLoop`, and one trailing
+  separator requires a directory — `SymlinkLoop` for a link, `NotDirectory` otherwise).
 - **Streaming handles**: `open_ro(nofollow?)`, `open_ro_under_nofollow`,
   `create_excl_open_under_nofollow` → `File` with `pread` / `pread_status` (into a caller buffer,
   allocation-free), `read_at`, `pwrite`, `fsync`, `size`, `size_at_open`, `close`. Offsets are
@@ -102,7 +106,7 @@ converts strict UTF-8 to UTF-16 (`MB_ERR_INVALID_CHARS`). An embedded NUL is `In
 ## Verification
 
 ```sh
-pionc test --json packages/fs_ops                 # 17 Pion integration tests (1849 C assertions below)
+pionc test --json packages/fs_ops                 # 19 Pion integration tests (1987 C assertions below)
 pionc run packages/fs_ops/e2e/threads             # shared-handle pwrite/pread, flock contention, close race
 cc -std=c11 -O2 -Wall -Wextra -Werror packages/fs_ops/native/pion_fs_ops.c packages/fs_ops/native/pion_fs_ops_test.c -lpthread -o /tmp/t && /tmp/t
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined packages/fs_ops/native/pion_fs_ops.c packages/fs_ops/native/pion_fs_ops_test.c -lpthread -o /tmp/a && /tmp/a

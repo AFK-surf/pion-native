@@ -770,6 +770,121 @@ static void test_read_dir_under(void) {
     CHECK_EQ(pion_fs_ops_remove(L(d), 1), 0);
 }
 
+static int32_t stat_under_rec(const char *root, const char *rel, uint8_t rec[PION_FS_OPS_STAT_SIZE]) {
+    memset(rec, 0xA5, PION_FS_OPS_STAT_SIZE);
+    return pion_fs_ops_stat_under(L(root), L(rel), rec);
+}
+
+static void test_stat_under(void) {
+    char d[600], p[800], t[800];
+    tmpdir(d, sizeof d);
+    join(p, sizeof p, d, "outside");
+    CHECK_EQ(pion_fs_ops_mkdir(L(p), 0, 1), 0);
+    join(p, sizeof p, d, "outside/secret.txt");
+    CHECK_EQ(write_plain(p, "0123456789", 10, 0600), 0);
+    char root[800];
+    join(root, sizeof root, d, "root");
+    CHECK_EQ(pion_fs_ops_mkdir(L(root), 0, 1), 0);
+    join(p, sizeof p, root, "a/b");
+    CHECK_EQ(pion_fs_ops_mkdir(L(p), 0, 1), 0);
+    join(p, sizeof p, root, "a/b/f.bin");
+    CHECK_EQ(write_plain(p, "abc", 3, 0644), 0);
+    join(t, sizeof t, d, "outside/secret.txt");
+    join(p, sizeof p, root, "a/leaf_link");
+    CHECK_EQ(pion_fs_ops_symlink(L(t), L(p), 0), 0);
+    join(t, sizeof t, d, "outside");
+    join(p, sizeof p, root, "symdir");
+    CHECK_EQ(pion_fs_ops_symlink(L(t), L(p), 1), 0);
+
+    uint8_t rec[PION_FS_OPS_STAT_SIZE], want[PION_FS_OPS_STAT_SIZE];
+    // A regular file: byte-identical to lstat's record.
+    CHECK_EQ(stat_under_rec(root, "a/b/f.bin", rec), 0);
+    join(p, sizeof p, root, "a/b/f.bin");
+    CHECK_EQ(pion_fs_ops_stat(L(p), 0, want), 0);
+    CHECK(memcmp(rec, want, 40) == 0); // kind, mode, size, dev, ino, mtime (atime may move)
+    CHECK(memcmp(rec + 56, want + 56, 8) == 0);
+    CHECK_EQ(stat_kind(p, 0, NULL, NULL), PION_FS_OPS_KIND_FILE);
+    int64_t size;
+    uint32_t mode;
+    int32_t kind;
+    memcpy(&kind, rec, 4);
+    memcpy(&mode, rec + 4, 4);
+    memcpy(&size, rec + 8, 8);
+    CHECK_EQ(kind, PION_FS_OPS_KIND_FILE);
+    CHECK_EQ(mode, 0644);
+    CHECK_EQ(size, 3);
+    // Backslash separators work too.
+    CHECK_EQ(stat_under_rec(root, "a\\b\\f.bin", rec), 0);
+    CHECK(memcmp(rec, want, 32) == 0);
+    // A directory, with or without one trailing separator; the root itself as "" and ".".
+    CHECK_EQ(stat_under_rec(root, "a/b", rec), 0);
+    memcpy(&kind, rec, 4);
+    CHECK_EQ(kind, PION_FS_OPS_KIND_DIR);
+    join(p, sizeof p, root, "a/b");
+    CHECK_EQ(pion_fs_ops_stat(L(p), 0, want), 0);
+    CHECK(memcmp(rec, want, 32) == 0);
+    CHECK_EQ(stat_under_rec(root, "a/b/", rec), 0);
+    CHECK(memcmp(rec, want, 32) == 0);
+    CHECK_EQ(pion_fs_ops_stat(L(root), 0, want), 0);
+    CHECK_EQ(stat_under_rec(root, "", rec), 0);
+    CHECK(memcmp(rec, want, 32) == 0);
+    CHECK_EQ(stat_under_rec(root, ".", rec), 0);
+    CHECK(memcmp(rec, want, 32) == 0);
+    char root_slash[808];
+    cat3(root_slash, sizeof root_slash, root, "//", "");
+    CHECK_EQ(stat_under_rec(root_slash, "a/b/f.bin", rec), 0);
+    // A final link describes itself (lstat), its target is never looked at.
+    CHECK_EQ(stat_under_rec(root, "a/leaf_link", rec), 0);
+    memcpy(&kind, rec, 4);
+    memcpy(&size, rec + 8, 8);
+    CHECK_EQ(kind, PION_FS_OPS_KIND_LINK);
+    join(t, sizeof t, d, "outside/secret.txt");
+    CHECK_EQ(size, (int64_t)strlen(t)); // the link's own size, not the target's 10 bytes
+    join(p, sizeof p, root, "a/leaf_link");
+    CHECK_EQ(pion_fs_ops_stat(L(p), 0, want), 0);
+    CHECK(memcmp(rec, want, 32) == 0);
+    CHECK_EQ(stat_under_rec(root, "symdir", rec), 0);
+    memcpy(&kind, rec, 4);
+    CHECK_EQ(kind, PION_FS_OPS_KIND_LINK);
+    // A link required to be a directory (trailing separator) or crossed as a parent is refused.
+    CHECK_EQ(stat_under_rec(root, "symdir/", rec), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(stat_under_rec(root, "symdir/secret.txt", rec), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(stat_under_rec(root, "a/leaf_link/", rec), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(stat_under_rec(root, "a/b/f.bin/", rec), PION_FS_OPS_E_NOT_DIR);
+    CHECK_EQ(stat_under_rec(root, "a/b/f.bin/x", rec), PION_FS_OPS_E_NOT_DIR);
+    // A linked root is refused, with or without trailing separators.
+    CHECK_EQ(stat_under_rec(p, "", rec), PION_FS_OPS_E_SYMLINK_LOOP);
+    join(p, sizeof p, root, "symdir");
+    CHECK_EQ(stat_under_rec(p, "secret.txt", rec), PION_FS_OPS_E_SYMLINK_LOOP);
+    cat3(t, sizeof t, p, "/", "");
+    CHECK_EQ(stat_under_rec(t, "secret.txt", rec), PION_FS_OPS_E_SYMLINK_LOOP);
+    // Escapes and malformed paths.
+    CHECK_EQ(stat_under_rec(root, "..", rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(stat_under_rec(root, "../outside/secret.txt", rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(stat_under_rec(root, "a/../../outside", rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(stat_under_rec(root, "a\\..\\..\\outside", rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(stat_under_rec(root, "/etc/passwd", rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(stat_under_rec(root, "\\etc", rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(stat_under_rec(root, "a//b", rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(stat_under_rec(root, "./a", rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(stat_under_rec(root, "a/b//", rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_stat_under(L(root), "a\0b", 3, rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_stat_under(L(root), "ab", 1, rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_stat_under(L(root), L("a"), NULL), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_stat_under("", 0, L("a"), rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_stat_under(root, -1, L("a"), rec), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_stat_under(L(root), "a", -1, rec), PION_FS_OPS_E_INVALID_INPUT);
+    // Missing entries.
+    CHECK_EQ(stat_under_rec(root, "missing", rec), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(stat_under_rec(root, "missing/deeper", rec), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(stat_under_rec(root, "a/b/missing/", rec), PION_FS_OPS_E_NOT_FOUND);
+    join(p, sizeof p, d, "no_such_root");
+    CHECK_EQ(stat_under_rec(p, "a", rec), PION_FS_OPS_E_NOT_FOUND);
+    join(p, sizeof p, root, "a/b/f.bin");
+    CHECK_EQ(stat_under_rec(p, "", rec), PION_FS_OPS_E_NOT_DIR);
+    CHECK_EQ(pion_fs_ops_remove(L(d), 1), 0);
+}
+
 static void test_clone(void) {
     char d[600], src[700], dst[700], sym[700], only[700];
     tmpdir(d, sizeof d);
@@ -1257,6 +1372,7 @@ int main(void) {
     test_nofollow_under_root();
     test_review_regressions();
     test_read_dir_under();
+    test_stat_under();
     test_read_dir_sort_order();
     test_clone();
     test_fifo_nonblocking();

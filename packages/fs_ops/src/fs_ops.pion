@@ -118,6 +118,7 @@ extern "C" fn pion_fs_ops_read_dir_under(
   out_len : Ptr,
   out_status : Ptr,
 ) -> Ptr
+extern "C" fn pion_fs_ops_stat_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, out : Ptr) -> Int
 extern "C" fn pion_fs_ops_open_ro(path : Ptr, path_len : Int64, nofollow : Int, out_size : Ptr) -> Int64
 extern "C" fn pion_fs_ops_open_ro_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, out_size : Ptr) -> Int64
 extern "C" fn pion_fs_ops_create_excl_open_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, mode : Int) -> Int64
@@ -447,7 +448,8 @@ pub struct FileStat {
   nlink : Int
 }
 
-/// A reusable stat record for the allocation-free `stat_into` / `lstat_into` hot path.
+/// A reusable stat record for the allocation-free `stat_into` / `lstat_into` /
+/// `stat_under_nofollow_into` hot path.
 pub struct StatBuf {
   priv rec : Bytes
 }
@@ -998,6 +1000,29 @@ pub fn read_dir_under_nofollow(root : String, rel : String) -> Result[Array[DirE
   let p = pion_fs_ops_read_dir_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), o.len(), o.status())
   let _ = root.length() + rel.length()
   o.finish_dirents(p)
+}
+
+/// `lstat` of `rel` under `root` into `buf` (`""` or `"."`: the root itself), without opening
+/// it; returns a raw status (0 or negative), no allocation. A final link describes itself
+/// (`FileKind::Link`, its target is never looked at); a link among the parents is `SymlinkLoop`. One
+/// trailing separator requires a directory (`SymlinkLoop` for a link, else `NotDirectory`).
+pub fn stat_under_nofollow_into(root : String, rel : String, buf : StatBuf) -> Int {
+  if buf.rec.length() < STAT_SIZE {
+    return E_INVALID_INPUT
+  }
+  let rc = pion_fs_ops_stat_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), bytes_data_ptr(buf.rec))
+  let _ = root.length() + rel.length() + buf.rec.length()
+  rc
+}
+
+/// `lstat` of `rel` under `root` (see `stat_under_nofollow_into`).
+pub fn stat_under_nofollow(root : String, rel : String) -> Result[FileStat, FsError] {
+  let b = StatBuf::new()
+  let rc = stat_under_nofollow_into(root, rel, b)
+  if rc != 0 {
+    return Err(error_from_status(rc))
+  }
+  Ok(b.to_stat())
 }
 
 // ---------------------------------------------------------------------------------------------

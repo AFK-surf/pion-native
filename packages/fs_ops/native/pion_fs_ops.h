@@ -121,10 +121,10 @@ int32_t pion_fs_ops_clone_file(const char *from, int64_t from_len, const char *t
 // ---- Root-confined no-follow operations ----------------------------------------------------
 // `rel` is relative to `root` (`/` or `\` separated, at most 128 components; no empty (`a//b`),
 // `.` or `..` component; no trailing separator except one on the directory operations
-// `rmdir_under`, `ensure_dir_mode_under`, `read_dir_under`). `root` must be a directory, not a link
-// (trailing separators are stripped before it is opened no-follow); no component of `rel` is
-// followed if it is a link (PION_FS_OPS_E_SYMLINK_LOOP). Operations marked (mk) create missing
-// parent directories 0755.
+// `rmdir_under`, `ensure_dir_mode_under`, `read_dir_under`, and on `stat_under`). `root` must be a
+// directory, not a link (trailing separators are stripped before it is opened no-follow); no
+// component of `rel` is followed if it is a link (PION_FS_OPS_E_SYMLINK_LOOP). Operations marked
+// (mk) create missing parent directories 0755.
 
 // Reads up to `max_bytes` from `offset` of a regular file; `*out_size` is the file size.
 // flags bit 0: refuse a file with no group/other permission bits (owner-only).
@@ -158,6 +158,14 @@ int32_t pion_fs_ops_ensure_dir_mode_under(const char *root, int64_t root_len, co
 // directory descriptor (records carry the mode).
 void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
                              int64_t *out_len, int32_t *out_status);
+// Writes the `pion_fs_ops_stat` record of `rel` (empty `rel` or `.`: the root itself) without
+// opening it for reading. lstat semantics: a final link describes itself (kind
+// PION_FS_OPS_KIND_LINK, `fstatat(.., AT_SYMLINK_NOFOLLOW)`; Windows: a name-surrogate reparse
+// point opened with FILE_FLAG_OPEN_REPARSE_POINT) and its target is never looked at; a link
+// among the parent components is PION_FS_OPS_E_SYMLINK_LOOP. One trailing separator is accepted
+// and requires a directory: a link there is PION_FS_OPS_E_SYMLINK_LOOP, anything else
+// PION_FS_OPS_E_NOT_DIR.
+int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, uint8_t *out);
 
 // ---- Streaming handles ---------------------------------------------------------------------
 // Opens a regular file read-only (`nofollow` refuses a final link) and returns a handle (> 0) or

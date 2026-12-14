@@ -5,6 +5,7 @@
 ///| `query_all_binary` call, then runs a cross join under a step budget that must preempt it ->
 ///| `opus` decodes the 404-packet corpus (48 kHz stereo 20 ms float PCM).
 import "crypto"
+import "crypto_accel"
 import "fs_ops"
 import "netwatch"
 import "opus"
@@ -51,7 +52,7 @@ fn net_digest(st : netwatch::NetworkState) -> String {
 
 ///| SHA-256 of the positional row frame (the same bytes the Rust twin re-encodes cell by cell).
 fn frame_sha(rows : sqlite::BinaryRows) -> String {
-  crypto::bytes_to_hex(crypto::sha256(rows.to_bytes()))
+  crypto::bytes_to_hex(crypto_accel::sha256(rows.to_bytes()))
 }
 
 fn blob_name(i : Int) -> String {
@@ -108,7 +109,7 @@ pub fn storage_pipeline(world : World, root : String, corpus_path : String) -> I
       return 1
     }
   }
-  let h = crypto::Sha256::new()
+  let h = crypto_accel::Sha256Accel::new()
   let mut bytes = 0
   for i in 0..<64 {
     match fs_ops::read_file(root + "/clones/" + blob_name(i)) {
@@ -153,7 +154,7 @@ pub fn storage_pipeline(world : World, root : String, corpus_path : String) -> I
   for i in 1..=5000 {
     let bl = i % 32
     for j in 0..<bl { blob[j] = ((i * 31 + j) & 0xFF).to_byte() }
-    let _ = p.clear().push_int(i).push_text("w-" + i.to_string()).push_double(i.to_double() * 0.25).push_blob(blob.view(0, bl)).push_int64(i.to_int64() * i.to_int64())
+    p.clear().push_int(i).push_text("w-" + i.to_string()).push_double(i.to_double() * 0.25).push_blob(blob.view(0, bl)).push_int64(i.to_int64() * i.to_int64())
     if ins.execute_status(p) < 0L {
       io_eprintln(world, "insert " + i.to_string())
       return 1
@@ -215,7 +216,7 @@ pub fn storage_pipeline(world : World, root : String, corpus_path : String) -> I
     }
   }
   let out = Bytes::new(960 * 2 * 4)
-  let pcm = crypto::Sha256::new()
+  let pcm = crypto_accel::Sha256Accel::new()
   let mut packets = 0
   let mut samples = 0
   let mut at = 0
@@ -234,7 +235,7 @@ pub fn storage_pipeline(world : World, root : String, corpus_path : String) -> I
   }
   let _ = d.close()
   io_println(world, "opus packets=" + packets.to_string() + " samples_per_channel=" + samples.to_string())
-  let _ = lock.unlock_status()
+  lock.unlock_status()
   let t_end = udp::monotonic_ns()
   io_eprintln(
     world,

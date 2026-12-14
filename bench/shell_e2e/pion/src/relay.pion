@@ -5,6 +5,7 @@
 ///| decode, re-frame as relay-to-client datagram, unmasked WebSocket message -> client side:
 ///| WebSocket decode, relay frame decode, zstd stream-decode, SHA-256 of the plain text.
 import "crypto"
+import "crypto_accel"
 import "udp"
 import "iroh_relay"
 import "websocket"
@@ -17,7 +18,7 @@ let peer_a : String = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f
 let peer_b : String = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
 
 fn digest_hex(b : Bytes) -> String {
-  crypto::bytes_to_hex(crypto::sha256(b))
+  crypto::bytes_to_hex(crypto_accel::sha256(b))
 }
 
 pub fn relay_pipeline(world : World, messages : Int, size : Int) -> Int {
@@ -56,7 +57,7 @@ pub fn relay_pipeline(world : World, messages : Int, size : Int) -> Int {
   let dec = zstd::ZstdStreamDecoder::new()
   let relay_in = websocket::Decoder::new(websocket::Role::Server, 1 << 20)
   let client_in = websocket::Decoder::new(websocket::Role::Client, 1 << 20)
-  let hasher = crypto::Sha256::new()
+  let hasher = crypto_accel::Sha256Accel::new()
   let mut plain = 0
   let mut wire = 0
   for i in 0..<messages {

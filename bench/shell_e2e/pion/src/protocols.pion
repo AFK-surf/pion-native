@@ -1,15 +1,34 @@
-///| Discovery and device-protocol round trips of the shell stack, each through its real wire
-///| encoding (functional checks; not part of the Rust head-to-head):
+///| Discovery, device-protocol, identity and local-system round trips of the shell stack, each
+///| through its real wire encoding or system call (functional checks; not part of the Rust
+///| head-to-head):
 ///|   `mdns`: endpoint B publishes its addresses, endpoint A subscribes and discovers them
 ///|           (two lookups exchanging their real DNS packets on a simulated subnet);
 ///|   `mainline_dht`: a find_node query and its response (BEP 5 KRPC over bencode), answered
 ///|           from a routing table of 64 nodes, decoded back to the same closest nodes;
 ///|   `adb_proto`: a client session opens a shell stream through the StreamMux, the device
-///|           accepts it and sends data back; every packet crosses the wire as encoded bytes.
+///|           accepts it and sends data back; every packet crosses the wire as encoded bytes;
+///|   `iroh_endpoint`: two endpoints dial each other with RFC 7250 raw public keys in both
+///|           directions (in memory), each authenticating the other's endpoint id;
+///|   `updater` + `std/json`: a `#derive(Json)` release event is encoded, signed as a canonical
+///|           JSON envelope, verified and decoded back; a tampered envelope is refused;
+///|   `keyring`: file backend set / get / delete under a private directory;
+///|   `audio_loopback` + `opus`: synthetic 20 ms 48 kHz stereo blocks encoded and decoded;
+///|   `sqlite`: online backup (`Db::backup_to`) of a live database into a second connection;
+///|   `fs_ops`: `stat_under_nofollow` of a file, a directory and a symbolic link under a root.
 import "adb_proto"
+import "audio_loopback"
+import "crypto"
+import "fs_ops"
+import "iroh_endpoint"
+import "json"
+import "keyring"
 import "mainline_dht"
 import "mdns"
 import "netaddr"
+import "opus"
+import "quic"
+import "sqlite"
+import "updater"
 
 fn id32(n : Int) -> Bytes {
   let b = Bytes::new(32)
@@ -92,7 +111,7 @@ fn dht_roundtrip() -> String {
   let me = mainline_dht::Id::random(rng)
   let mut table = mainline_dht::RoutingTable::new(me)
   for i in 0..<64 {
-    let _ = table.add(mainline_dht::Node::new(mainline_dht::Id::random(rng), mainline_dht::Addr::new(10, 0, i / 256, i % 256 + 1, 6881), 0L), 0L)
+    table.add(mainline_dht::Node::new(mainline_dht::Id::random(rng), mainline_dht::Addr::new(10, 0, i / 256, i % 256 + 1, 6881), 0L), 0L)
   }
   let target = mainline_dht::Id::random(rng)
   let req = mainline_dht::Message::{
@@ -179,8 +198,360 @@ fn adb_roundtrip() -> String {
   closes.length().to_string()
 }
 
-pub fn protocols(world : World) -> Int {
-  let lines = [mdns_roundtrip(), dht_roundtrip(), adb_roundtrip()]
+// ---------------------------------------------------------------------------------------------
+// iroh_endpoint: RFC 7250 raw public keys in both directions
+// ---------------------------------------------------------------------------------------------
+
+struct Ent {
+  mut s : UInt64
+}
+
+impl quic::EntropySource for Ent {
+  fn random_bytes(self : Ent, length : Int) -> Bytes {
+    let out = Bytes::new(length)
+    for i in 0..<length {
+      self.s = self.s ^ (self.s << 13)
+      self.s = self.s ^ (self.s >> 7)
+      self.s = self.s ^ (self.s << 17)
+      out[i] = (self.s >> 32).to_int().to_byte()
+    }
+    out
+  }
+}
+
+fn rpk_endpoint(tag : Int) -> Result[iroh_endpoint::IrohEndpoint, String] {
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = ((tag * 13 + i) & 255).to_byte() }
+  let key = match iroh_endpoint::SecretKey::from_seed(seed) {
+    Ok(k) => k
+    Err(e) => return Err(e.to_string())
+  }
+  let cfg = iroh_endpoint::EndpointConfig::{
+    ..iroh_endpoint::EndpointConfig::new(key, ["shell-e2e"]),
+    identity_mode: iroh_endpoint::IdentityMode::RawPublicKey,
+  }
+  match iroh_endpoint::IrohEndpoint::new(cfg, Ent::{ s: 0x9e3779b97f4a7c15UL + tag.to_int64().to_uint64() }) {
+    Ok(e) => Ok(e)
+    Err(e) => Err(e.to_string())
+  }
+}
+
+struct RpkNet {
+  eps : Array[iroh_endpoint::IrohEndpoint]
+  addrs : Array[netaddr::SocketAddr]
+  handles : Array[UInt64]
+  peers : Array[Bool]
+  mut failed : String
+  mut now : Int64
+  mut packets : Int
+}
+
+///| Moves every pending datagram and event of endpoint `i` to the other one.
+fn RpkNet::deliver(self : RpkNet, i : Int) -> Bool {
+  let j = 1 - i
+  let mut moved = false
+  while true {
+    match self.eps[i].poll_output() {
+      Some(iroh_endpoint::Output::Udp(_, ecn, data)) => {
+        moved = true
+        self.packets = self.packets + 1
+        self.eps[j].handle_udp(self.now, self.addrs[i], ecn, data)
+      }
+      Some(iroh_endpoint::Output::Event(iroh_endpoint::Event::Connected(h, peer, _))) => {
+        moved = true
+        self.handles[i] = h
+        self.peers[i] = peer == self.eps[j].id()
+      }
+      Some(iroh_endpoint::Output::Event(iroh_endpoint::Event::ConnectFailed(_, why))) => {
+        moved = true
+        self.failed = why
+      }
+      Some(_) => moved = true
+      None => break
+    }
+  }
+  moved
+}
+
+fn rpk_roundtrip() -> String {
+  let a = match rpk_endpoint(1) { Ok(e) => e; Err(e) => return "rpk error " + e }
+  let b = match rpk_endpoint(2) { Ok(e) => e; Err(e) => return "rpk error " + e }
+  let a_addr = match netaddr::SocketAddr::parse("10.0.0.1:4433") { Some(x) => x; None => return "rpk error addr" }
+  let b_addr = match netaddr::SocketAddr::parse("10.0.0.2:4433") { Some(x) => x; None => return "rpk error addr" }
+  let net = RpkNet::{ eps: [a, b], addrs: [a_addr, b_addr], handles: [0UL, 0UL], peers: [false, false], failed: "", now: 1000000L, packets: 0 }
+  a.set_local_addrs(net.now, [a_addr])
+  b.set_local_addrs(net.now, [b_addr])
+  match a.connect(net.now, iroh_endpoint::EndpointAddr::new(b.id()).with_addrs([b_addr]), "shell-e2e") {
+    Ok(_) => ()
+    Err(e) => return "rpk error connect " + e.to_string()
+  }
+  let mut steps = 0
+  while (net.handles[0] == 0UL || net.handles[1] == 0UL) && net.failed == "" && steps < 10000 {
+    steps = steps + 1
+    let mut rounds = 0
+    while rounds < 1000 && (net.deliver(0) || net.deliver(1)) { rounds = rounds + 1 }
+    let mut next = -1L
+    for e in net.eps {
+      match e.next_timeout_us() {
+        Some(t) => if next < 0L || t < next { next = t }
+        None => ()
+      }
+    }
+    net.now = if next > net.now { next } else { net.now + 1L }
+    for e in net.eps {
+      match e.next_timeout_us() {
+        Some(t) => if t <= net.now { e.handle_timeout(net.now) }
+        None => ()
+      }
+    }
+  }
+  if net.failed != "" { return "rpk error " + net.failed }
+  let raw = fn(i : Int) -> Bool {
+    net.eps[i].peer_identity_mode(net.handles[i]) == Some(iroh_endpoint::IdentityMode::RawPublicKey)
+  }
+  "rpk connected=" + b01(net.handles[0] != 0UL && net.handles[1] != 0UL) + " client_raw=" + b01(raw(0)) + " server_raw=" + b01(raw(1)) +
+  " ids_match=" + b01(net.peers[0] && net.peers[1]) + " packets=" + net.packets.to_string()
+}
+
+// ---------------------------------------------------------------------------------------------
+// updater 0.2 + std/json `#derive(Json)`
+// ---------------------------------------------------------------------------------------------
+
+#derive(Json)
+#json(rename_all = "camelCase")
+struct ReleaseNote {
+  build_number : Int64
+  channel_name : String
+  file_names : Array[String]
+}
+
+#derive(Json)
+#json(tag = "kind", content = "data", rename_all = "snake_case")
+enum UpdateEvent {
+  NewRelease(ReleaseNote)
+  UpToDate
+}
+
+fn same_event(a : UpdateEvent, b : UpdateEvent) -> Bool {
+  match (a, b) {
+    (UpdateEvent::NewRelease(x), UpdateEvent::NewRelease(y)) => {
+      if x.build_number != y.build_number || x.channel_name != y.channel_name || x.file_names.length() != y.file_names.length() {
+        return false
+      }
+      for i in 0..<x.file_names.length() {
+        if x.file_names[i] != y.file_names[i] { return false }
+      }
+      true
+    }
+    (UpdateEvent::UpToDate, UpdateEvent::UpToDate) => true
+    _ => false
+  }
+}
+
+fn decode_event(text : String) -> Result[UpdateEvent, json::DecodeError] {
+  json::from_str(text)
+}
+
+fn updater_roundtrip() -> String {
+  let ev = UpdateEvent::NewRelease(ReleaseNote::{ build_number: 4242L, channel_name: "stable", file_names: ["shell.tar.zst", "shell.delta"] })
+  let text = json::to_string(ev)
+  let tagged = text.contains("\"kind\":\"new_release\"") && text.contains("\"buildNumber\":4242")
+  let payload = match json::parse(text) {
+    Ok(v) => v
+    Err(e) => return "updater error parse " + e
+  }
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = ((i * 7 + 1) & 255).to_byte() }
+  let env = match updater::sign_canonical_payload(seed, payload) {
+    Ok(e) => e
+    Err(e) => return "updater error sign " + e.to_string()
+  }
+  let pk = match crypto::ed25519_public_key(seed) {
+    Ok(p) => p
+    Err(_) => return "updater error key"
+  }
+  let ring = match updater::KeyRing::from_raw_keys([pk]) {
+    Ok(r) => r
+    Err(e) => return "updater error ring " + e.to_string()
+  }
+  let (verified, kid) = match updater::verify_envelope(env, ring) {
+    Ok(x) => x
+    Err(e) => return "updater error verify " + e.to_string()
+  }
+  // The signed payload is RFC 8785 canonical JSON (keys sorted: "data" before "kind"); the
+  // derived decoder takes the members in any order.
+  let back = match decode_event(json::stringify(verified)) {
+    Ok(v) => v
+    Err(e) => return "updater error decode " + e.to_string()
+  }
+  // A flipped byte in the signed payload must be refused.
+  let forged = updater::SignedEnvelope::{ ..env, release_b64: env.release_b64.replace("Q", "R") }
+  let refused = updater::verify_envelope(forged, ring) is Err(_)
+  "updater signed=1 key_id=" + kid + " tagged=" + b01(tagged) + " roundtrip=" + b01(same_event(ev, back)) +
+  " forged_refused=" + b01(refused)
+}
+
+// ---------------------------------------------------------------------------------------------
+// keyring, audio_loopback -> opus, sqlite backup, fs_ops stat_under_nofollow
+// ---------------------------------------------------------------------------------------------
+
+fn keyring_roundtrip(dir : String) -> String {
+  let root = dir + "/keyring"
+  match fs_ops::mkdir_mode(root, 448) { // 0700: the file backend requires a private root
+    Ok(_) => ()
+    Err(e) => return "keyring error mkdir " + e.message()
+  }
+  let kr = keyring::Keyring::file(root)
+  let secret = Bytes::new(48)
+  for i in 0..<48 { secret[i] = ((i * 29 + 5) & 255).to_byte() }
+  match kr.set("shell-e2e", "relay-token", secret) {
+    Ok(_) => ()
+    Err(e) => return "keyring error set " + e.message()
+  }
+  let got = match kr.get("shell-e2e", "relay-token") {
+    Ok(Some(b)) => bytes_same(b, secret)
+    Ok(None) => false
+    Err(e) => return "keyring error get " + e.message()
+  }
+  let deleted = match kr.delete("shell-e2e", "relay-token") {
+    Ok(d) => d
+    Err(e) => return "keyring error delete " + e.message()
+  }
+  let gone = match kr.get("shell-e2e", "relay-token") {
+    Ok(None) => true
+    _ => false
+  }
+  "keyring backend=file set=1 get=" + b01(got) + " delete=" + b01(deleted) + " gone=" + b01(gone)
+}
+
+fn loopback_opus() -> String {
+  let src = match audio_loopback::LoopbackStream::open_synthetic(
+    audio_loopback::LoopbackConfig::new(ring_capacity_ms=2000),
+    audio_loopback::SyntheticSource::new(tone_hz=440, speed_pct=0),
+  ) {
+    Ok(x) => x
+    Err(e) => return "loopback error " + e.message()
+  }
+  let enc = match opus::OpusEncoder::new(48000, 2, opus::Application::Audio) {
+    Ok(x) => x
+    Err(e) => return "loopback error encoder " + e.message()
+  }
+  let dec = match opus::OpusDecoder::new(48000, 2) {
+    Ok(x) => x
+    Err(e) => return "loopback error decoder " + e.message()
+  }
+  let _ = enc.set_bitrate(128000)
+  let frames = 50
+  let block = src.i16_block_bytes()
+  let pcm = Bytes::new(block)
+  let pkt = Bytes::new(opus::MAX_ENCODED_PACKET)
+  let out = Bytes::new(block)
+  let mut decoded = 0
+  let mut packet_bytes = 0
+  for f in 0..<frames {
+    let _ = src.synthetic_feed(960) // 20 ms at 48 kHz
+    match src.read_i16_into(pcm, timeout_ms=0) {
+      Ok(_) => ()
+      Err(e) => return "loopback error block " + f.to_string() + " " + e.message()
+    }
+    let n = enc.encode_pcm16_status(pcm, 0, 960, pkt)
+    if n <= 0 { return "loopback error encode " + n.to_string() }
+    packet_bytes = packet_bytes + n
+    if dec.decode_pcm16_status(pkt, 0, n, out, false) == 960 { decoded = decoded + 1 }
+  }
+  let dropped = match src.stats() {
+    Ok(st) => st.frames_dropped
+    Err(_) => -1L
+  }
+  let _ = enc.close()
+  let _ = dec.close()
+  let _ = src.close()
+  "loopback->opus blocks=" + frames.to_string() + " decoded=" + decoded.to_string() + " no_drops=" + b01(dropped == 0L) + " packet_bytes=" +
+  packet_bytes.to_string()
+}
+
+fn count_rows(db : sqlite::Db) -> Int64 {
+  match db.prepare("SELECT count(*), sum(n) FROM t") {
+    Ok(st) => {
+      let n = match st.step() {
+        Ok(sqlite::StepResult::Row) => match (st.column_int64(0), st.column_int64(1)) {
+          (Ok(c), Ok(s)) => c * 1000000L + s % 1000000L
+          _ => -1L
+        }
+        _ => -1L
+      }
+      let _ = st.finalize()
+      n
+    }
+    Err(_) => -1L
+  }
+}
+
+fn sqlite_backup(dir : String) -> String {
+  let src = match sqlite::Db::open(dir + "/backup-src.db") {
+    Ok(d) => d
+    Err(e) => return "backup error open " + e.message
+  }
+  let dst = match sqlite::Db::open_in_memory() {
+    Ok(d) => d
+    Err(e) => return "backup error open " + e.message
+  }
+  match src.exec_all("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000) INSERT INTO t SELECT x, x * 7 FROM c;") {
+    Ok(_) => ()
+    Err(e) => return "backup error fill " + e.message
+  }
+  let p = match src.backup_to(dst, pages_per_step=4) {
+    Ok(p) => p
+    Err(e) => return "backup error " + e.message
+  }
+  let same = count_rows(src) == count_rows(dst) && count_rows(dst) > 0L
+  let _ = dst.close()
+  let _ = src.close()
+  "sqlite backup pages=" + p.pagecount.to_string() + " steps_multi=" + b01(p.steps > 1L) + " complete=" + b01(p.remaining == 0L) + " same=" + b01(same)
+}
+
+fn fs_stat(dir : String) -> String {
+  let root = dir + "/statroot"
+  match fs_ops::mkdir_p(root + "/sub") {
+    Ok(_) => ()
+    Err(e) => return "stat error mkdir " + e.message()
+  }
+  match fs_ops::write_atomic_under_nofollow(root, "sub/file.bin", Bytes::new(1234)) {
+    Ok(_) => ()
+    Err(e) => return "stat error write " + e.message()
+  }
+  match fs_ops::symlink("sub/file.bin", root + "/link") {
+    Ok(_) => ()
+    Err(e) => return "stat error symlink " + e.message()
+  }
+  let file = match fs_ops::stat_under_nofollow(root, "sub/file.bin") {
+    Ok(st) => st.kind is fs_ops::FileKind::File && st.size == 1234L
+    Err(_) => false
+  }
+  let sub = match fs_ops::stat_under_nofollow(root, "sub/") {
+    Ok(st) => st.kind is fs_ops::FileKind::Dir
+    Err(_) => false
+  }
+  let link = match fs_ops::stat_under_nofollow(root, "link") {
+    Ok(st) => st.kind is fs_ops::FileKind::Link
+    Err(_) => false
+  }
+  let escape = fs_ops::stat_under_nofollow(root, "../statroot") is Err(_)
+  "fs_ops stat_under_nofollow file=" + b01(file) + " dir=" + b01(sub) + " link_not_followed=" + b01(link) + " escape_refused=" + b01(escape)
+}
+
+pub fn protocols(world : World, dir : String) -> Int {
+  let lines = [
+    mdns_roundtrip(),
+    dht_roundtrip(),
+    adb_roundtrip(),
+    rpk_roundtrip(),
+    updater_roundtrip(),
+    keyring_roundtrip(dir),
+    loopback_opus(),
+    sqlite_backup(dir),
+    fs_stat(dir),
+  ]
   let mut ok = true
   for l in lines {
     io_println(world, l)

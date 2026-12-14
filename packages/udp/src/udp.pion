@@ -1,0 +1,1255 @@
+// Cross-platform QUIC-grade UDP sockets for Pion.
+// Non-blocking IPv4 / IPv6 / dual-stack sockets with ECN, DSCP, destination address and
+// interface reporting, explicit source addresses, disabled IP fragmentation, Linux GSO/GRO and
+// `recvmmsg`/`sendmmsg`, the Apple `sendmsg_x`/`recvmsg_x` fast datapath, and Windows
+// `WSASendMsg`/`WSARecvMsg`, through the generation-checked C handle table in
+// `native/pion_udp.c`. The socket handle on `UdpSocket` is `priv`: callers can neither forge nor
+// read it, and every use after `close` returns `UdpError::BadHandle`.
+
+extern "C" fn pion_udp_bind(
+  family : Int,
+  ip_hi : Int64,
+  ip_lo : Int64,
+  port : Int,
+  scope_id : Int,
+  v6only : Int,
+) -> Int64
+extern "C" fn pion_udp_close(sock : Int64) -> Int
+extern "C" fn pion_udp_local_addr(sock : Int64, out : Ptr) -> Int
+extern "C" fn pion_udp_connect(
+  sock : Int64,
+  family : Int,
+  ip_hi : Int64,
+  ip_lo : Int64,
+  port : Int,
+  scope_id : Int,
+) -> Int
+extern "C" fn pion_udp_shutdown(sock : Int64, how : Int) -> Int
+extern "C" fn pion_udp_max_gso_segments(sock : Int64) -> Int
+extern "C" fn pion_udp_gro_segments(sock : Int64) -> Int
+extern "C" fn pion_udp_may_fragment(sock : Int64) -> Int
+extern "C" fn pion_udp_batch_size(sock : Int64) -> Int
+extern "C" fn pion_udp_sendmsg_einval(sock : Int64) -> Int
+extern "C" fn pion_udp_only_v6(sock : Int64) -> Int
+extern "C" fn pion_udp_send_buffer_size(sock : Int64) -> Int64
+extern "C" fn pion_udp_recv_buffer_size(sock : Int64) -> Int64
+extern "C" fn pion_udp_set_send_buffer_size(sock : Int64, bytes : Int64) -> Int
+extern "C" fn pion_udp_set_recv_buffer_size(sock : Int64, bytes : Int64) -> Int
+extern "C" fn pion_udp_set_gro(sock : Int64, enable : Int) -> Int
+extern "C" fn pion_udp_set_apple_fast_path(sock : Int64, enable : Int) -> Int
+extern "C" fn pion_udp_apple_fast_path(sock : Int64) -> Int
+extern "C" fn pion_udp_set_dscp(dscp : Int) -> Unit
+extern "C" fn pion_udp_dscp() -> Int
+extern "C" fn pion_udp_send(
+  sock : Int64,
+  family : Int,
+  ip_hi : Int64,
+  ip_lo : Int64,
+  port : Int,
+  scope_id : Int,
+  ecn : Int,
+  src_family : Int,
+  src_hi : Int64,
+  src_lo : Int64,
+  segment_size : Int,
+  dscp : Int,
+  data : Ptr,
+  len : Int64,
+) -> Int
+extern "C" fn pion_udp_send_batch(
+  sock : Int64,
+  descs : Ptr,
+  count : Int,
+  data : Ptr,
+  data_len : Int64,
+  dscp : Int,
+) -> Int
+extern "C" fn pion_udp_recv(
+  sock : Int64,
+  buf : Ptr,
+  buf_len : Int64,
+  slot_size : Int64,
+  max_msgs : Int,
+  meta : Ptr,
+) -> Int
+extern "C" fn pion_udp_poll(sock : Int64, events : Int, timeout_ms : Int) -> Int
+extern "C" fn pion_udp_monotonic_ns() -> Int64
+extern "C" fn pion_udp_strerror(code : Int, out_len : Ptr) -> Ptr
+extern "C" fn pion_udp_free(ptr : Ptr) -> Unit
+
+/// Maximum number of datagrams one `recv` / `send_batch` call moves (`BATCH_SIZE`).
+pub let BATCH_SIZE : Int = 32
+
+/// Bytes of metadata the native layer writes per received datagram.
+pub let META_SIZE : Int = 80
+
+/// Bytes of one `TxBatch` descriptor.
+pub let TX_DESC_SIZE : Int = 72
+
+/// Status the allocation-free `*_status` methods return when the operation would block.
+pub let STATUS_WOULD_BLOCK : Int = -1
+
+let E_WOULD_BLOCK : Int = -1
+let E_BAD_HANDLE : Int = -2
+let E_INVALID_INPUT : Int = -3
+let E_NOMEM : Int = -4
+let E_TABLE_FULL : Int = -5
+let E_UNSUPPORTED : Int = -6
+let E_BAD_ADDRESS : Int = -7
+let E_OS_BASE : Int = -1000
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// A UDP operation failure. `Os(code)` carries the raw `errno` (Windows: WSA error code).
+#derive(Eq)
+pub enum UdpError {
+  WouldBlock
+  BadHandle
+  InvalidInput
+  NoMemory
+  TableFull
+  Unsupported
+  BadAddress
+  Os(Int)
+}
+
+fn error_from_status(rc : Int) -> UdpError {
+  if rc == E_WOULD_BLOCK {
+    UdpError::WouldBlock
+  } else if rc == E_BAD_HANDLE {
+    UdpError::BadHandle
+  } else if rc == E_INVALID_INPUT {
+    UdpError::InvalidInput
+  } else if rc == E_NOMEM {
+    UdpError::NoMemory
+  } else if rc == E_TABLE_FULL {
+    UdpError::TableFull
+  } else if rc == E_UNSUPPORTED {
+    UdpError::Unsupported
+  } else if rc == E_BAD_ADDRESS {
+    UdpError::BadAddress
+  } else {
+    UdpError::Os(E_OS_BASE - rc)
+  }
+}
+
+/// Decodes a negative status returned by the `*_status` methods (`None` for success values).
+pub fn UdpError::from_status(rc : Int) -> Option[UdpError] {
+  if rc >= 0 {
+    None
+  } else {
+    Some(error_from_status(rc))
+  }
+}
+
+/// The native status code of this error (stable across platforms except `Os`).
+pub fn UdpError::status(self : UdpError) -> Int {
+  match self {
+    WouldBlock => E_WOULD_BLOCK
+    BadHandle => E_BAD_HANDLE
+    InvalidInput => E_INVALID_INPUT
+    NoMemory => E_NOMEM
+    TableFull => E_TABLE_FULL
+    Unsupported => E_UNSUPPORTED
+    BadAddress => E_BAD_ADDRESS
+    Os(code) => E_OS_BASE - code
+  }
+}
+
+/// `true` for `WouldBlock`: wait for readiness (`poll_readable` / `poll_writable`) and retry.
+pub fn UdpError::is_would_block(self : UdpError) -> Bool {
+  match self {
+    WouldBlock => true
+    _ => false
+  }
+}
+
+/// The raw OS error code, if this is an OS error.
+pub fn UdpError::os_code(self : UdpError) -> Option[Int] {
+  match self {
+    Os(code) => Some(code)
+    _ => None
+  }
+}
+
+/// Human-readable description (OS errors include the system message).
+pub fn UdpError::message(self : UdpError) -> String {
+  let out_len = ptr_alloc(8L)
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = pion_udp_strerror(self.status(), out_len)
+  let n = ptr_read_i64(out_len, 0L)
+  ptr_free(out_len)
+  if ptr_is_null(p) || n <= 0L {
+    if !ptr_is_null(p) {
+      pion_udp_free(p)
+    }
+    return "udp error"
+  }
+  let b = bytes_from_ptr(p, n.to_int())
+  pion_udp_free(p)
+  let sb = StringBuilder::with_capacity(b.length())
+  sb.write_bytes(b)
+  sb.to_string()
+}
+
+fn status_unit(rc : Int) -> Result[Unit, UdpError] {
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+fn status_int(rc : Int) -> Result[Int, UdpError] {
+  if rc >= 0 {
+    Ok(rc)
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------------------------
+
+/// An IP address. `V4(v)` holds `a<<24 | b<<16 | c<<8 | d`; `V6(hi, lo)` holds the 16 address
+/// bytes as two big-endian 64-bit halves.
+#derive(Eq)
+pub enum IpAddr {
+  V4(Int64)
+  V6(Int64, Int64)
+}
+
+pub fn IpAddr::v4(a : Int, b : Int, c : Int, d : Int) -> IpAddr {
+  let v = ((a & 0xFF).to_int64() << 24) |
+  ((b & 0xFF).to_int64() << 16) |
+  ((c & 0xFF).to_int64() << 8) |
+  (d & 0xFF).to_int64()
+  IpAddr::V4(v)
+}
+
+/// IPv6 from eight 16-bit segments (`[0, 0, 0, 0, 0, 0, 0, 1]` is `::1`).
+pub fn IpAddr::v6(segments : Array[Int]) -> Option[IpAddr] {
+  if segments.length() != 8 {
+    return None
+  }
+  let mut hi = 0L
+  let mut lo = 0L
+  for i in 0..<4 {
+    hi = (hi << 16) | (segments[i] & 0xFFFF).to_int64()
+    lo = (lo << 16) | (segments[i + 4] & 0xFFFF).to_int64()
+  }
+  Some(IpAddr::V6(hi, lo))
+}
+
+pub fn IpAddr::localhost_v4() -> IpAddr {
+  IpAddr::V4(0x7F000001L)
+}
+
+pub fn IpAddr::localhost_v6() -> IpAddr {
+  IpAddr::V6(0L, 1L)
+}
+
+pub fn IpAddr::unspecified_v4() -> IpAddr {
+  IpAddr::V4(0L)
+}
+
+pub fn IpAddr::unspecified_v6() -> IpAddr {
+  IpAddr::V6(0L, 0L)
+}
+
+pub fn IpAddr::is_ipv4(self : IpAddr) -> Bool {
+  match self {
+    V4(_) => true
+    V6(_, _) => false
+  }
+}
+
+pub fn IpAddr::is_ipv6(self : IpAddr) -> Bool {
+  !self.is_ipv4()
+}
+
+/// `::ffff:a.b.c.d` for IPv4; IPv6 addresses are returned unchanged.
+pub fn IpAddr::to_ipv6_mapped(self : IpAddr) -> IpAddr {
+  match self {
+    V4(v) => IpAddr::V6(0L, 0xFFFF00000000L | (v & 0xFFFFFFFFL))
+    V6(_, _) => self
+  }
+}
+
+/// The IPv4 address inside an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`).
+pub fn IpAddr::to_ipv4_mapped(self : IpAddr) -> Option[IpAddr] {
+  match self {
+    V4(_) => None
+    V6(hi, lo) => {
+      if hi == 0L && ((lo >> 32) & 0xFFFFFFFFL) == 0xFFFFL {
+        Some(IpAddr::V4(lo & 0xFFFFFFFFL))
+      } else {
+        None
+      }
+    }
+  }
+}
+
+/// IPv4 or IPv4-mapped IPv6 (the addresses that carry ECN in `IP_TOS`).
+pub fn IpAddr::is_ipv4_or_mapped(self : IpAddr) -> Bool {
+  match self {
+    V4(_) => true
+    V6(_, _) => self.to_ipv4_mapped().is_some()
+  }
+}
+
+/// The address bytes in network order (4 or 16).
+pub fn IpAddr::octets(self : IpAddr) -> Bytes {
+  match self {
+    V4(v) => {
+      let b = Bytes::new(4)
+      for i in 0..<4 {
+        b[i] = ((v >> ((3 - i) * 8).to_int64()) & 0xFFL).to_int().to_byte()
+      }
+      b
+    }
+    V6(hi, lo) => {
+      let b = Bytes::new(16)
+      for i in 0..<8 {
+        let sh = ((7 - i) * 8).to_int64()
+        b[i] = ((hi >> sh) & 0xFFL).to_int().to_byte()
+        b[i + 8] = ((lo >> sh) & 0xFFL).to_int().to_byte()
+      }
+      b
+    }
+  }
+}
+
+fn hex_digit(v : Int) -> String {
+  "0123456789abcdef".slice(v, v + 1)
+}
+
+fn hex16(v : Int) -> String {
+  if v == 0 {
+    return "0"
+  }
+  let sb = StringBuilder()
+  let mut started = false
+  let mut shift = 12
+  while shift >= 0 {
+    let d = (v >> shift) & 0xF
+    if d != 0 || started {
+      sb.write_string(hex_digit(d))
+      started = true
+    }
+    shift = shift - 4
+  }
+  sb.to_string()
+}
+
+fn v6_segment(hi : Int64, lo : Int64, i : Int) -> Int {
+  let half = if i < 4 { hi } else { lo }
+  let sh = ((3 - (i % 4)) * 16).to_int64()
+  ((half >> sh) & 0xFFFFL).to_int()
+}
+
+/// Canonical text form (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`, RFC 5952 zero compression).
+pub fn IpAddr::to_string(self : IpAddr) -> String {
+  match self {
+    V4(v) => {
+      let a = ((v >> 24) & 0xFFL).to_string()
+      let b = ((v >> 16) & 0xFFL).to_string()
+      let c = ((v >> 8) & 0xFFL).to_string()
+      let d = (v & 0xFFL).to_string()
+      a + "." + b + "." + c + "." + d
+    }
+    V6(hi, lo) => {
+      match self.to_ipv4_mapped() {
+        Some(v4) => return "::ffff:" + v4.to_string()
+        None => ()
+      }
+      // Longest run (>= 2) of zero segments.
+      let mut best_start = -1
+      let mut best_len = 0
+      let mut i = 0
+      while i < 8 {
+        if v6_segment(hi, lo, i) == 0 {
+          let mut j = i
+          while j < 8 && v6_segment(hi, lo, j) == 0 {
+            j = j + 1
+          }
+          if j - i > best_len && j - i >= 2 {
+            best_start = i
+            best_len = j - i
+          }
+          i = j
+        } else {
+          i = i + 1
+        }
+      }
+      let sb = StringBuilder()
+      let mut k = 0
+      while k < 8 {
+        if k == best_start {
+          sb.write_string("::")
+          k = k + best_len
+          continue
+        }
+        if k > 0 && k != best_start + best_len {
+          sb.write_string(":")
+        }
+        sb.write_string(hex16(v6_segment(hi, lo, k)))
+        k = k + 1
+      }
+      sb.to_string()
+    }
+  }
+}
+
+fn parse_dec_octet(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 3 {
+    return None
+  }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10 + (c - 48)
+  }
+  if s.length() > 1 && s.code_unit_at(0) == 48 {
+    return None
+  }
+  if v > 255 {
+    return None
+  }
+  Some(v)
+}
+
+fn parse_v4_value(s : String) -> Option[Int64] {
+  let parts = s.split(".")
+  if parts.length() != 4 {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<4 {
+    match parse_dec_octet(parts[i]) {
+      Some(o) => v = (v << 8) | o.to_int64()
+      None => return None
+    }
+  }
+  Some(v)
+}
+
+fn parse_hex16(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 4 {
+    return None
+  }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else {
+      return None
+    }
+    v = v * 16 + d
+  }
+  Some(v)
+}
+
+// Parses a ':'-separated group list (possibly ending in an embedded IPv4) into segments.
+// `allow_v4`: only the final group of the whole address may be an embedded IPv4 (never the part
+// left of `::`).
+fn parse_v6_groups(s : String, out : Array[Int], allow_v4 : Bool) -> Bool {
+  if s.length() == 0 {
+    return true
+  }
+  let groups = s.split(":")
+  for i in 0..<groups.length() {
+    let g = groups[i]
+    if g.contains(".") {
+      if !allow_v4 || i != groups.length() - 1 {
+        return false
+      }
+      match parse_v4_value(g) {
+        Some(v) => {
+          out.push(((v >> 16) & 0xFFFFL).to_int())
+          out.push((v & 0xFFFFL).to_int())
+        }
+        None => return false
+      }
+    } else {
+      match parse_hex16(g) {
+        Some(v) => out.push(v)
+        None => return false
+      }
+    }
+  }
+  true
+}
+
+/// Parses dotted IPv4 (`127.0.0.1`) or IPv6 text (`::1`, `fe80::1`, `::ffff:1.2.3.4`).
+pub fn IpAddr::parse(s : String) -> Option[IpAddr] {
+  if !s.contains(":") {
+    return match parse_v4_value(s) {
+      Some(v) => Some(IpAddr::V4(v))
+      None => None
+    }
+  }
+  let dc = s.index_of("::")
+  let head : Array[Int] = []
+  let tail : Array[Int] = []
+  if dc >= 0 {
+    let rest = s.slice(dc + 2, s.length())
+    if rest.contains("::") {
+      return None
+    }
+    if !parse_v6_groups(s.slice(0, dc), head, false) || !parse_v6_groups(rest, tail, true) {
+      return None
+    }
+    if head.length() + tail.length() > 7 {
+      return None
+    }
+  } else {
+    if !parse_v6_groups(s, head, true) || head.length() != 8 {
+      return None
+    }
+  }
+  let segs : Array[Int] = []
+  for i in 0..<head.length() {
+    segs.push(head[i])
+  }
+  let zeros = 8 - head.length() - tail.length()
+  for _ in 0..<zeros {
+    segs.push(0)
+  }
+  for i in 0..<tail.length() {
+    segs.push(tail[i])
+  }
+  IpAddr::v6(segs)
+}
+
+fn ip_family(ip : IpAddr) -> Int {
+  match ip {
+    V4(_) => 4
+    V6(_, _) => 6
+  }
+}
+
+fn ip_hi(ip : IpAddr) -> Int64 {
+  match ip {
+    V4(_) => 0L
+    V6(hi, _) => hi
+  }
+}
+
+fn ip_lo(ip : IpAddr) -> Int64 {
+  match ip {
+    V4(v) => v
+    V6(_, lo) => lo
+  }
+}
+
+fn ip_from_parts(family : Int, hi : Int64, lo : Int64) -> IpAddr {
+  if family == 4 {
+    IpAddr::V4(lo & 0xFFFFFFFFL)
+  } else {
+    IpAddr::V6(hi, lo)
+  }
+}
+
+/// A socket address: IP, port, and for IPv6 the flow label and scope (interface) id.
+#derive(Eq)
+pub struct SocketAddr {
+  pub ip : IpAddr
+  pub port : Int
+  pub flowinfo : Int
+  pub scope_id : Int
+}
+
+pub fn SocketAddr::new(ip : IpAddr, port : Int) -> SocketAddr {
+  SocketAddr::{ ip, port, flowinfo: 0, scope_id: 0 }
+}
+
+pub fn SocketAddr::is_ipv4(self : SocketAddr) -> Bool {
+  self.ip.is_ipv4()
+}
+
+pub fn SocketAddr::is_ipv6(self : SocketAddr) -> Bool {
+  self.ip.is_ipv6()
+}
+
+/// `127.0.0.1:443`, `[::1]:443`.
+pub fn SocketAddr::to_string(self : SocketAddr) -> String {
+  if self.ip.is_ipv4() {
+    self.ip.to_string() + ":" + self.port.to_string()
+  } else {
+    "[" + self.ip.to_string() + "]:" + self.port.to_string()
+  }
+}
+
+/// Parses `a.b.c.d:port` or `[v6]:port`.
+pub fn SocketAddr::parse(s : String) -> Option[SocketAddr] {
+  let colon = if s.starts_with("[") {
+    let close = s.index_of("]:")
+    if close < 0 {
+      return None
+    }
+    close + 1
+  } else {
+    let first = s.index_of(":")
+    if first < 0 || s.slice(first + 1, s.length()).contains(":") {
+      return None
+    }
+    first
+  }
+  let host = if s.starts_with("[") { s.slice(1, colon - 1) } else { s.slice(0, colon) }
+  let port_s = s.slice(colon + 1, s.length())
+  if port_s.length() == 0 || port_s.length() > 5 {
+    return None
+  }
+  let mut port = 0
+  for i in 0..<port_s.length() {
+    let c = port_s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    port = port * 10 + (c - 48)
+  }
+  if port > 65535 {
+    return None
+  }
+  match IpAddr::parse(host) {
+    Some(ip) => {
+      if s.starts_with("[") && ip.is_ipv4() {
+        return None
+      }
+      Some(SocketAddr::new(ip, port))
+    }
+    None => None
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ECN, transmits and receive metadata
+// ---------------------------------------------------------------------------------------------
+
+/// Explicit congestion notification codepoint.
+#derive(Eq)
+pub enum EcnCodepoint {
+  /// ECT(0): the endpoint is ECN-capable (`0b10`).
+  Ect0
+  /// ECT(1): the endpoint is ECN-capable (`0b01`).
+  Ect1
+  /// CE: congestion experienced (`0b11`).
+  Ce
+}
+
+/// Decodes the two low bits; `0b00` (Not-ECT) is `None`.
+pub fn EcnCodepoint::from_bits(x : Int) -> Option[EcnCodepoint] {
+  let b = x & 3
+  if b == 2 {
+    Some(EcnCodepoint::Ect0)
+  } else if b == 1 {
+    Some(EcnCodepoint::Ect1)
+  } else if b == 3 {
+    Some(EcnCodepoint::Ce)
+  } else {
+    None
+  }
+}
+
+pub fn EcnCodepoint::to_bits(self : EcnCodepoint) -> Int {
+  match self {
+    Ect0 => 2
+    Ect1 => 1
+    Ce => 3
+  }
+}
+
+fn ecn_arg(ecn : Option[EcnCodepoint]) -> Int {
+  match ecn {
+    Some(cp) => cp.to_bits()
+    None => -1
+  }
+}
+
+/// An outgoing datagram (or, with `segment_size`, a GSO train of equal-size datagrams whose last
+/// one may be shorter). The payload is `contents[offset, offset + length)` and is never copied.
+pub struct Transmit {
+  pub destination : SocketAddr
+  pub ecn : Option[EcnCodepoint]
+  pub contents : Bytes
+  pub offset : Int
+  pub length : Int
+  pub segment_size : Option[Int]
+  pub src_ip : Option[IpAddr]
+}
+
+/// A single datagram carrying all of `contents`.
+pub fn Transmit::new(destination : SocketAddr, contents : Bytes) -> Transmit {
+  Transmit::{
+    destination,
+    ecn: None,
+    contents,
+    offset: 0,
+    length: contents.length(),
+    segment_size: None,
+    src_ip: None,
+  }
+}
+
+/// The segment size actually requested from the kernel: `None` when absent or when it is at least
+/// the payload length (some drivers reject GSO for a single segment).
+pub fn Transmit::effective_segment_size(self : Transmit) -> Option[Int] {
+  match self.segment_size {
+    Some(size) => if size <= 0 || size >= self.length { None } else { Some(size) }
+    None => None
+  }
+}
+
+/// Metadata of one received buffer, which holds one or more datagrams of `stride` bytes each
+/// (more than one only with GRO / URO).
+pub struct RecvMeta {
+  /// Source address of the datagram(s).
+  pub addr : SocketAddr
+  /// Bytes received into the buffer.
+  pub len : Int
+  /// Size of a single datagram in the buffer (`len` unless GRO coalesced several).
+  pub stride : Int
+  /// ECN bits of the datagram(s).
+  pub ecn : Option[EcnCodepoint]
+  /// The local (destination) IP address the datagram was sent to, where the platform reports it
+  /// (Linux, Android, macOS, iOS, FreeBSD, OpenBSD, NetBSD, Windows).
+  pub dst_ip : Option[IpAddr]
+  /// Index of the interface the datagram arrived on, where reported.
+  pub interface_index : Option[Int]
+  /// The full received IPv4 TOS / IPv6 traffic class byte (DSCP << 2 | ECN), where reported.
+  pub tclass : Option[Int]
+  /// The kernel cut the datagram to fit the buffer.
+  pub truncated : Bool
+}
+
+/// Reusable receive buffers: `slots` buffers of `slot_size` bytes plus their metadata records.
+/// Allocate once (`slot_size` = MTU × `gro_segments()`) and pass to every `recv`.
+pub struct RecvBuffers {
+  priv data : Bytes
+  priv meta : Bytes
+  priv slots : Int
+  priv slot_size : Int
+}
+
+/// `slots` is clamped to 1..=`BATCH_SIZE` and `slot_size` to 1..=65535 × 64 / `slots` bytes
+/// at most, so the backing buffer never exceeds 32-bit sizes (the largest useful slot is a
+/// 64-segment GRO train of 64 KiB datagrams).
+pub fn RecvBuffers::new(slots : Int, slot_size : Int) -> RecvBuffers {
+  let n = if slots < 1 { 1 } else if slots > BATCH_SIZE { BATCH_SIZE } else { slots }
+  let max_total = 65535L * 64L * BATCH_SIZE.to_int64()
+  let max_slot = (max_total / n.to_int64()).to_int()
+  let size = if slot_size < 1 { 1 } else if slot_size > max_slot { max_slot } else { slot_size }
+  RecvBuffers::{
+    data: Bytes::new(n * size),
+    meta: Bytes::new(n * META_SIZE),
+    slots: n,
+    slot_size: size,
+  }
+}
+
+pub fn RecvBuffers::slots(self : RecvBuffers) -> Int {
+  self.slots
+}
+
+pub fn RecvBuffers::slot_size(self : RecvBuffers) -> Int {
+  self.slot_size
+}
+
+/// The backing buffer: datagram `i` starts at `i * slot_size()`.
+pub fn RecvBuffers::data(self : RecvBuffers) -> Bytes {
+  self.data
+}
+
+/// Byte length received into slot `i` (valid for `i` < the count `recv` returned).
+pub fn RecvBuffers::len(self : RecvBuffers, i : Int) -> Int {
+  self.meta.read_i32_le(i * META_SIZE)
+}
+
+/// Datagram size within slot `i` (GRO stride).
+pub fn RecvBuffers::stride(self : RecvBuffers, i : Int) -> Int {
+  self.meta.read_i32_le(i * META_SIZE + 4)
+}
+
+/// Zero-copy view of slot `i`'s received bytes.
+pub fn RecvBuffers::payload(self : RecvBuffers, i : Int) -> BytesView {
+  let start = i * self.slot_size
+  self.data.view(start, start + self.len(i))
+}
+
+/// Copy of slot `i`'s received bytes.
+pub fn RecvBuffers::payload_bytes(self : RecvBuffers, i : Int) -> Bytes {
+  let start = i * self.slot_size
+  self.data.slice(start, start + self.len(i))
+}
+
+/// Full metadata of slot `i`.
+pub fn RecvBuffers::meta(self : RecvBuffers, i : Int) -> RecvMeta {
+  let m = self.meta
+  let base = i * META_SIZE
+  let fam = m.read_i32_le(base + 8)
+  let addr = SocketAddr::{
+    ip: ip_from_parts(fam, m.read_i64_le(base + 16), m.read_i64_le(base + 24)),
+    port: m.read_i32_le(base + 12),
+    flowinfo: m.read_i32_le(base + 32),
+    scope_id: m.read_i32_le(base + 36),
+  }
+  let dst_fam = m.read_i32_le(base + 48)
+  let dst_ip = if dst_fam == 4 || dst_fam == 6 {
+    Some(ip_from_parts(dst_fam, m.read_i64_le(base + 56), m.read_i64_le(base + 64)))
+  } else {
+    None
+  }
+  let tclass = m.read_i32_le(base + 44)
+  RecvMeta::{
+    addr,
+    len: m.read_i32_le(base),
+    stride: m.read_i32_le(base + 4),
+    ecn: EcnCodepoint::from_bits(m.read_i32_le(base + 40)),
+    dst_ip,
+    interface_index: if m.read_i32_le(base + 52) != 0 {
+      Some(m.read_i32_le(base + 72))
+    } else {
+      None
+    },
+    tclass: if tclass >= 0 { Some(tclass) } else { None },
+    truncated: (m.read_i32_le(base + 76) & 1) != 0,
+  }
+}
+
+/// Reusable batch of datagram descriptors for `send_batch`, all taking their payload from one
+/// `Bytes` buffer at the given offsets.
+pub struct TxBatch {
+  priv descs : Bytes
+  priv mut count : Int
+}
+
+pub fn TxBatch::new() -> TxBatch {
+  TxBatch::{ descs: Bytes::new(BATCH_SIZE * TX_DESC_SIZE), count: 0 }
+}
+
+pub fn TxBatch::count(self : TxBatch) -> Int {
+  self.count
+}
+
+pub fn TxBatch::clear(mut self : TxBatch) -> Unit {
+  self.count = 0
+}
+
+fn put_i32(b : Bytes, off : Int, v : Int) -> Unit {
+  ptr_write_i32(bytes_data_ptr(b), off.to_int64(), v)
+}
+
+fn put_i64(b : Bytes, off : Int, v : Int64) -> Unit {
+  ptr_write_i64(bytes_data_ptr(b), off.to_int64(), v)
+}
+
+/// Appends one datagram `data[offset, offset + length)` for `destination`. Returns `false` once
+/// the batch already holds `BATCH_SIZE` datagrams or the range is negative.
+pub fn TxBatch::push(
+  mut self : TxBatch,
+  destination : SocketAddr,
+  offset : Int,
+  length : Int,
+  ecn? : EcnCodepoint,
+  src_ip? : IpAddr,
+) -> Bool {
+  if self.count >= BATCH_SIZE || offset < 0 || length < 0 {
+    return false
+  }
+  let d = self.descs
+  let base = self.count * TX_DESC_SIZE
+  put_i32(d, base, ip_family(destination.ip))
+  put_i32(d, base + 4, destination.port)
+  put_i64(d, base + 8, ip_hi(destination.ip))
+  put_i64(d, base + 16, ip_lo(destination.ip))
+  put_i32(d, base + 24, destination.scope_id)
+  put_i32(d, base + 28, ecn_arg(ecn))
+  match src_ip {
+    Some(ip) => {
+      put_i32(d, base + 32, ip_family(ip))
+      put_i64(d, base + 40, ip_hi(ip))
+      put_i64(d, base + 48, ip_lo(ip))
+    }
+    None => {
+      put_i32(d, base + 32, 0)
+      put_i64(d, base + 40, 0L)
+      put_i64(d, base + 48, 0L)
+    }
+  }
+  put_i32(d, base + 36, 0)
+  put_i64(d, base + 56, offset.to_int64())
+  put_i64(d, base + 64, length.to_int64())
+  self.count = self.count + 1
+  true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Socket
+// ---------------------------------------------------------------------------------------------
+
+/// A non-blocking UDP socket configured for QUIC. Copies share the same native socket; `close`
+/// is idempotent-safe (later calls return `Err(BadHandle)`), and every operation on a closed
+/// socket returns `Err(BadHandle)` instead of touching a reused descriptor.
+pub struct UdpSocket {
+  priv handle : Int64
+}
+
+/// Binds a UDP socket. `v6only` (IPv6 only): `Some(false)` accepts IPv4 too (dual-stack; bind
+/// `IpAddr::unspecified_v6()`), `Some(true)` restricts to IPv6, `None` keeps the OS default.
+pub fn UdpSocket::bind(addr : SocketAddr, v6only? : Bool) -> Result[UdpSocket, UdpError] {
+  let mode = match v6only {
+    Some(true) => 1
+    Some(false) => 0
+    None => -1
+  }
+  let h = pion_udp_bind(ip_family(addr.ip), ip_hi(addr.ip), ip_lo(addr.ip), addr.port, addr.scope_id, mode)
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(UdpSocket::{ handle: h })
+}
+
+/// Closes the socket after in-flight operations on other threads finish; pending `poll_*` calls
+/// return `Err(BadHandle)`.
+pub fn UdpSocket::close(self : UdpSocket) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_close(self.handle))
+}
+
+/// The bound address (with the kernel-chosen port after binding port 0).
+pub fn UdpSocket::local_addr(self : UdpSocket) -> Result[SocketAddr, UdpError] {
+  let rec = Bytes::new(32)
+  let rc = pion_udp_local_addr(self.handle, bytes_data_ptr(rec))
+  let _ = rec.length()
+  if rc != 0 {
+    return Err(error_from_status(rc))
+  }
+  Ok(
+    SocketAddr::{
+      ip: ip_from_parts(rec.read_i32_le(0), rec.read_i64_le(8), rec.read_i64_le(16)),
+      port: rec.read_i32_le(4),
+      flowinfo: rec.read_i32_le(28),
+      scope_id: rec.read_i32_le(24),
+    },
+  )
+}
+
+/// Connects the socket to `peer` (filters incoming datagrams; sends still name a destination).
+pub fn UdpSocket::connect(self : UdpSocket, peer : SocketAddr) -> Result[Unit, UdpError] {
+  status_unit(
+    pion_udp_connect(self.handle, ip_family(peer.ip), ip_hi(peer.ip), ip_lo(peer.ip), peer.port, peer.scope_id),
+  )
+}
+
+/// Shuts down reading (`how` 0), writing (1) or both (2).
+pub fn UdpSocket::shutdown(self : UdpSocket, how : Int) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_shutdown(self.handle, how))
+}
+
+/// Maximum segments per `Transmit` with `segment_size` (GSO; 1 when unavailable). Drops to 1
+/// after the kernel rejects segmentation offload.
+pub fn UdpSocket::max_gso_segments(self : UdpSocket) -> Result[Int, UdpError] {
+  status_int(pion_udp_max_gso_segments(self.handle))
+}
+
+/// Datagrams GRO may coalesce into one buffer (64 on Linux/Windows, else 1): size receive slots
+/// as MTU × this.
+pub fn UdpSocket::gro_segments(self : UdpSocket) -> Result[Int, UdpError] {
+  status_int(pion_udp_gro_segments(self.handle))
+}
+
+/// Whether sent datagrams may be fragmented by the IP layer.
+pub fn UdpSocket::may_fragment(self : UdpSocket) -> Result[Bool, UdpError] {
+  match status_int(pion_udp_may_fragment(self.handle)) {
+    Ok(v) => Ok(v != 0)
+    Err(e) => Err(e)
+  }
+}
+
+/// Datagrams one `recv` can return (32 with `recvmmsg` / `recvmsg_x`, else 1).
+pub fn UdpSocket::batch_size(self : UdpSocket) -> Result[Int, UdpError] {
+  status_int(pion_udp_batch_size(self.handle))
+}
+
+/// Whether the socket fell back to sending without `IP_TOS` after an old kernel's `EINVAL`.
+pub fn UdpSocket::sendmsg_einval(self : UdpSocket) -> Result[Bool, UdpError] {
+  match status_int(pion_udp_sendmsg_einval(self.handle)) {
+    Ok(v) => Ok(v != 0)
+    Err(e) => Err(e)
+  }
+}
+
+/// Whether an IPv6 socket rejects IPv4 peers.
+pub fn UdpSocket::only_v6(self : UdpSocket) -> Result[Bool, UdpError] {
+  match status_int(pion_udp_only_v6(self.handle)) {
+    Ok(v) => Ok(v != 0)
+    Err(e) => Err(e)
+  }
+}
+
+fn status_i64(v : Int64) -> Result[Int64, UdpError] {
+  if v >= 0L {
+    Ok(v)
+  } else {
+    Err(error_from_status(v.to_int()))
+  }
+}
+
+pub fn UdpSocket::send_buffer_size(self : UdpSocket) -> Result[Int64, UdpError] {
+  status_i64(pion_udp_send_buffer_size(self.handle))
+}
+
+pub fn UdpSocket::recv_buffer_size(self : UdpSocket) -> Result[Int64, UdpError] {
+  status_i64(pion_udp_recv_buffer_size(self.handle))
+}
+
+pub fn UdpSocket::set_send_buffer_size(self : UdpSocket, bytes : Int64) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_set_send_buffer_size(self.handle, bytes))
+}
+
+pub fn UdpSocket::set_recv_buffer_size(self : UdpSocket, bytes : Int64) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_set_recv_buffer_size(self.handle, bytes))
+}
+
+/// Windows receive segment coalescing (URO); `Err(Unsupported)` elsewhere.
+pub fn UdpSocket::set_gro(self : UdpSocket, enable : Bool) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_set_gro(self.handle, if enable { 1 } else { 0 }))
+}
+
+/// Turns the Apple `sendmsg_x` / `recvmsg_x` datapath on or off (off by default). Enabling
+/// raises `max_gso_segments` and `batch_size` to `BATCH_SIZE`; it fails with `Unsupported`
+/// off Apple platforms or when the running OS lacks either call.
+pub fn UdpSocket::set_apple_fast_path(self : UdpSocket, enable : Bool) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_set_apple_fast_path(self.handle, if enable { 1 } else { 0 }))
+}
+
+pub fn UdpSocket::is_apple_fast_path_enabled(self : UdpSocket) -> Result[Bool, UdpError] {
+  match status_int(pion_udp_apple_fast_path(self.handle)) {
+    Ok(v) => Ok(v != 0)
+    Err(e) => Err(e)
+  }
+}
+
+fn send_impl(sock : UdpSocket, t : Transmit, dscp : Int) -> Result[Unit, UdpError] {
+  let c = t.contents
+  if t.offset < 0 || t.length < 0 || t.offset > c.length() || t.length > c.length() - t.offset {
+    return Err(UdpError::InvalidInput)
+  }
+  let seg = match t.segment_size {
+    Some(s) => {
+      if s < 0 || s > 65535 {
+        return Err(UdpError::InvalidInput)
+      }
+      s
+    }
+    None => 0
+  }
+  let (sfam, shi, slo) = match t.src_ip {
+    Some(ip) => (ip_family(ip), ip_hi(ip), ip_lo(ip))
+    None => (0, 0L, 0L)
+  }
+  let d = t.destination
+  let rc = pion_udp_send(
+    sock.handle,
+    ip_family(d.ip),
+    ip_hi(d.ip),
+    ip_lo(d.ip),
+    d.port,
+    d.scope_id,
+    ecn_arg(t.ecn),
+    sfam,
+    shi,
+    slo,
+    seg,
+    dscp,
+    ptr_offset(bytes_data_ptr(c), t.offset.to_int64()),
+    t.length.to_int64(),
+  )
+  let _ = c.length()
+  status_unit(rc)
+}
+
+/// Sends a transmit and reports every error (`try_send` upstream).
+pub fn UdpSocket::try_send(self : UdpSocket, transmit : Transmit) -> Result[Unit, UdpError] {
+  send_impl(self, transmit, -1)
+}
+
+/// `try_send` with this call's DSCP (0..63) instead of the process-wide one.
+pub fn UdpSocket::try_send_with_dscp(
+  self : UdpSocket,
+  transmit : Transmit,
+  dscp : Int,
+) -> Result[Unit, UdpError] {
+  send_impl(self, transmit, dscp & 0x3F)
+}
+
+/// Sends a transmit, returning only `WouldBlock` (and `BadHandle` / invalid-argument errors):
+/// UDP delivery is unreliable anyway, so other send failures (including `EMSGSIZE` from MTU
+/// probes) are swallowed as upstream does.
+pub fn UdpSocket::send(self : UdpSocket, transmit : Transmit) -> Result[Unit, UdpError] {
+  match send_impl(self, transmit, -1) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      match e {
+        WouldBlock | BadHandle | InvalidInput | BadAddress => Err(e)
+        _ => Ok(())
+      }
+    }
+  }
+}
+
+/// Allocation-free `send_to` for hot loops: 0, or a negative status (`STATUS_WOULD_BLOCK`
+/// when the send buffer is full; `UdpError::from_status` decodes the rest).
+pub fn UdpSocket::send_to_status(
+  self : UdpSocket,
+  destination : SocketAddr,
+  data : Bytes,
+  offset : Int,
+  length : Int,
+) -> Int {
+  if offset < 0 || length < 0 || offset > data.length() || length > data.length() - offset {
+    return E_INVALID_INPUT
+  }
+  let ip = destination.ip
+  let rc = pion_udp_send(
+    self.handle,
+    ip_family(ip),
+    ip_hi(ip),
+    ip_lo(ip),
+    destination.port,
+    destination.scope_id,
+    -1,
+    0,
+    0L,
+    0L,
+    0,
+    -1,
+    ptr_offset(bytes_data_ptr(data), offset.to_int64()),
+    length.to_int64(),
+  )
+  let _ = data.length()
+  rc
+}
+
+/// Fast path: sends `data[offset, offset + length)` as one datagram to `destination`.
+pub fn UdpSocket::send_to(
+  self : UdpSocket,
+  destination : SocketAddr,
+  data : Bytes,
+  offset : Int,
+  length : Int,
+  ecn? : EcnCodepoint,
+) -> Result[Unit, UdpError] {
+  if offset < 0 || length < 0 || offset > data.length() || length > data.length() - offset {
+    return Err(UdpError::InvalidInput)
+  }
+  let ip = destination.ip
+  let rc = pion_udp_send(
+    self.handle,
+    ip_family(ip),
+    ip_hi(ip),
+    ip_lo(ip),
+    destination.port,
+    destination.scope_id,
+    ecn_arg(ecn),
+    0,
+    0L,
+    0L,
+    0,
+    -1,
+    ptr_offset(bytes_data_ptr(data), offset.to_int64()),
+    length.to_int64(),
+  )
+  let _ = data.length()
+  status_unit(rc)
+}
+
+/// Sends every datagram of `batch` with payloads taken from `data`, in one `sendmmsg` (Linux)
+/// or `sendmsg_x` (Apple fast path) where available. Returns how many were sent (> 0); resend
+/// the rest after `poll_writable` when it is less than `batch.count()`.
+pub fn UdpSocket::send_batch(self : UdpSocket, batch : TxBatch, data : Bytes) -> Result[Int, UdpError] {
+  if batch.count == 0 {
+    return Ok(0)
+  }
+  let rc = pion_udp_send_batch(
+    self.handle,
+    bytes_data_ptr(batch.descs),
+    batch.count,
+    bytes_data_ptr(data),
+    data.length().to_int64(),
+    -1,
+  )
+  let _ = data.length()
+  let _ = batch.descs.length()
+  status_int(rc)
+}
+
+/// Receives up to `bufs.slots()` datagrams (at most `batch_size()`), returning how many slots
+/// were filled; `Err(WouldBlock)` when nothing is queued.
+pub fn UdpSocket::recv(self : UdpSocket, bufs : RecvBuffers) -> Result[Int, UdpError] {
+  status_int(self.recv_status(bufs))
+}
+
+/// Allocation-free `recv` for hot loops: the number of filled slots (> 0), or a negative status
+/// (`STATUS_WOULD_BLOCK` when nothing is queued; `UdpError::from_status` decodes the rest).
+pub fn UdpSocket::recv_status(self : UdpSocket, bufs : RecvBuffers) -> Int {
+  let rc = pion_udp_recv(
+    self.handle,
+    bytes_data_ptr(bufs.data),
+    bufs.data.length().to_int64(),
+    bufs.slot_size.to_int64(),
+    bufs.slots,
+    bytes_data_ptr(bufs.meta),
+  )
+  let _ = bufs.data.length()
+  let _ = bufs.meta.length()
+  rc
+}
+
+/// Allocation-free readiness wait: `events` bit 0 = readable, bit 1 = writable. Returns the
+/// ready mask, 0 on timeout, or a negative status (`BadHandle` once the socket is closed).
+pub fn UdpSocket::poll_status(self : UdpSocket, events : Int, timeout_ms : Int) -> Int {
+  pion_udp_poll(self.handle, events, timeout_ms)
+}
+
+/// Waits up to `timeout_ms` (-1: forever) for readability. `Ok(false)` on timeout.
+pub fn UdpSocket::poll_readable(self : UdpSocket, timeout_ms : Int) -> Result[Bool, UdpError] {
+  match status_int(pion_udp_poll(self.handle, 1, timeout_ms)) {
+    Ok(m) => Ok((m & 1) != 0)
+    Err(e) => Err(e)
+  }
+}
+
+/// Waits up to `timeout_ms` (-1: forever) for writability. `Ok(false)` on timeout.
+pub fn UdpSocket::poll_writable(self : UdpSocket, timeout_ms : Int) -> Result[Bool, UdpError] {
+  match status_int(pion_udp_poll(self.handle, 2, timeout_ms)) {
+    Ok(m) => Ok((m & 2) != 0)
+    Err(e) => Err(e)
+  }
+}
+
+/// Marks every datagram this process sends from now on with DSCP `dscp` (six low bits) above
+/// the ECN bits; 0 marks none. Unix only (in the `IP_TOS` / `IPV6_TCLASS` control message).
+pub fn set_dscp(dscp : Int) -> Unit {
+  pion_udp_set_dscp(dscp)
+}
+
+pub fn dscp() -> Int {
+  pion_udp_dscp()
+}
+
+/// Monotonic clock in nanoseconds.
+pub fn monotonic_ns() -> Int64 {
+  pion_udp_monotonic_ns()
+}

@@ -14,6 +14,7 @@ Official cross-platform native/FFI runtime bridge packages for [Pion](https://gi
 | --- | --- | --- | --- |
 | [`sqlite`](packages/sqlite) | `0.1.0` | MIT | Safe cross-platform SQLite 3 runtime binding (`Db`, `Stmt`, prepared statements, transactions, nested savepoints, WAL checkpoints, busy timeout) |
 | [`udp`](packages/udp) | `0.1.0` | MIT | QUIC-grade non-blocking UDP sockets: ECN, DSCP, destination address / interface reporting, source address selection, Linux GSO/GRO + `recvmmsg`/`sendmmsg`, Apple `sendmsg_x`/`recvmsg_x`, Windows `WSASendMsg`/`WSARecvMsg` |
+| [`netwatch`](packages/netwatch) | `0.1.0` | MIT | Network interface snapshots (flags, MAC, IPv4/IPv6 prefixes, IPv6 scope ids and address flags), default route and gateway, and handle-based change monitoring: Linux netlink, BSD/Darwin `getifaddrs` + `PF_ROUTE`, Windows IP Helper (no WMI) |
 
 ## Quick Start
 
@@ -96,6 +97,9 @@ pionc test --json .
 cc -std=c11 -O2 -Wall -Wextra -Werror packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_test && /tmp/pion_sqlite_test
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_asan && /tmp/pion_sqlite_asan
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_tsan && /tmp/pion_sqlite_tsan
+cc -std=c11 -O2 -Wall -Wextra -Werror packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c -lpthread -o /tmp/pion_netwatch_test && /tmp/pion_netwatch_test
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c -lpthread -o /tmp/pion_netwatch_asan && /tmp/pion_netwatch_asan
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c -lpthread -o /tmp/pion_netwatch_tsan && /tmp/pion_netwatch_tsan
 ```
 
 ## License

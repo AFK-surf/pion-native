@@ -1,0 +1,123 @@
+///| Multi-threaded end-to-end check for `packages/netwatch` (tests have no `World`, so this runs
+///| as a program): `NetMonitor` copies cross into spawned threads (compile-time `Send`), 4 threads
+///| take snapshots and default routes in parallel, a waker thread wakes a poller, and for 50
+///| rounds a closer races 4 pollers blocked forever on one monitor. Exits 0 when every snapshot
+///| succeeded, every wake arrived and every blocked poller observed the close as `BadHandle`.
+///|
+///|   pionc run packages/netwatch/e2e/threads
+
+import "netwatch"
+
+let POLLERS : Int = 4
+let ROUNDS : Int = 50
+
+pub fn main(world : World) -> Int {
+  // Parallel snapshots / default route lookups.
+  let snaps = AtomicInt::new(0)
+  let snap_errors = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<4 {
+      spawn(sc, fn() -> Unit {
+        for _ in 0..<25 {
+          match netwatch::snapshot() {
+            Ok(s) => {
+              if s.interfaces.length() > 0 {
+                let _ = snaps.fetch_add(1)
+              } else {
+                let _ = snap_errors.fetch_add(1)
+              }
+            }
+            Err(_) => {
+              let _ = snap_errors.fetch_add(1)
+            }
+          }
+          if netwatch::default_route().is_err() {
+            let _ = snap_errors.fetch_add(1)
+          }
+        }
+      })
+    }
+  })
+  io_println(world, "parallel snapshots: ok=" + snaps.load().to_string() + "/100 errors=" + snap_errors.load().to_string())
+
+  // A wake from another thread reaches a poller blocked forever.
+  let mon = match netwatch::NetMonitor::open() {
+    Ok(m) => m
+    Err(e) => {
+      io_eprintln(world, "open: " + e.message())
+      return 1
+    }
+  }
+  let woken = AtomicInt::new(0)
+  let waiting = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let _ = waiting.store(1)
+      if mon.poll_status(-1) == 1 {
+        let _ = woken.store(1)
+      }
+    })
+    spawn(sc, fn() -> Unit {
+      while waiting.load() == 0 {
+        let _ = mon.poll_status(1)
+      }
+      let _ = mon.wake()
+    })
+  })
+  let _ = mon.close()
+  io_println(world, "cross-thread wake: woken=" + woken.load().to_string() + "/1")
+
+  // Close race: pollers blocked forever must all wake with BadHandle.
+  let bad_handle = AtomicInt::new(0)
+  let mut worst_ms = 0L
+  for _ in 0..<ROUNDS {
+    let victim = match netwatch::NetMonitor::open() {
+      Ok(m) => m
+      Err(_) => return 1
+    }
+    let started = AtomicInt::new(0)
+    let t_close = netwatch::monotonic_ns()
+    scope(world, fn(sc : Scope) -> Unit {
+      for _ in 0..<POLLERS {
+        spawn(sc, fn() -> Unit {
+          let _ = started.fetch_add(1)
+          let mut rc = victim.poll_status(-1)
+          while rc == 1 {
+            rc = victim.poll_status(-1)
+          }
+          if rc == netwatch::STATUS_BAD_HANDLE {
+            let _ = bad_handle.fetch_add(1)
+          }
+        })
+      }
+      spawn(sc, fn() -> Unit {
+        while started.load() < POLLERS {
+          let _ = victim.poll_status(1)
+        }
+        let _ = victim.poll_status(2)
+        let _ = victim.close()
+      })
+    })
+    let ms = (netwatch::monotonic_ns() - t_close) / 1000000L
+    if ms > worst_ms {
+      worst_ms = ms
+    }
+  }
+  io_println(
+    world,
+    "close race: pollers woken with BadHandle=" +
+    bad_handle.load().to_string() +
+    "/" +
+    (POLLERS * ROUNDS).to_string() +
+    " (worst round " +
+    worst_ms.to_string() +
+    " ms)",
+  )
+  let ok = snaps.load() == 100 && snap_errors.load() == 0 && woken.load() == 1 &&
+  bad_handle.load() == POLLERS * ROUNDS
+  if ok {
+    0
+  } else {
+    1
+  }
+}

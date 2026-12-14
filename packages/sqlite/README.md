@@ -9,8 +9,8 @@ v0.2.0 keeps the whole v0.1.0 API and adds:
 
 | Area | API | What it does natively |
 | --- | --- | --- |
-| One-call statements | `Stmt::query_all_binary[_into]`, `Stmt::execute`, `Params`, `QueryBuffer` | reset → bind every parameter → run every row → reset, in **one** FFI call and one lock hold. Rows come back as one positional binary frame written straight into a reusable buffer. |
-| Zero-copy rows | `BinaryRows` (`rows`, `cols`, `cell`, `int64`, `double`, `string`, `bytes`, `cursor`, `for_each`, `from_bytes`), `CellView` | Reads the frame in place; `Text` / `Blob` cells are `BytesView`s into it. |
+| One-call statements | `Stmt::query_all_binary[_into]`, `Stmt::execute`, allocation-free `Stmt::query_all_binary_status` / `execute_status` (+ `QueryBuffer::rows` / `error`), `Params`, `QueryBuffer` | reset → bind every parameter → run every row → reset, in **one** FFI call and one lock hold. Rows come back as one positional binary frame written straight into a reusable buffer. |
+| Zero-copy rows | `BinaryRows` (`rows`, `cols`, `cell`, `int64`, `double`, `string`, `bytes`, `cursor`, `for_each`, `copy_to`, `to_bytes`, `from_bytes`), `CellView` | Reads the frame in place; `Text` / `Blob` cells are `BytesView`s into it. |
 | Commit counter | `Db::drain_commits` | `sqlite3_commit_hook` installed at `open` atomically counts real commits (rollbacks and reads never count); no callback into Pion. |
 | Page cache counters | `Db::cache_status` (`CacheStatus::delta`), `Db::db_status` | `SQLITE_DBSTATUS_CACHE_MISS` / `_WRITE` (dirty pages written) / `_HIT` / `_USED` in one call, with optional reset. |
 | Statement counters | `Stmt::status`, or `status=true` on a query (`QueryBuffer::info`) | `VM_STEP`, `FULLSCAN_STEP`, `SORT`, `AUTOINDEX`, `RUN`, `REPREPARE`, `FILTER_HIT/MISS` packed in one call (missing on an older SQLite: `-1`). |
@@ -30,8 +30,9 @@ cell: 0 Null | 1 Int64 (8 B) | 2 Float64 (8 B; NaN / ±Inf encode as Null)
 ```
 
 A frame that would exceed `max_bytes` (or the cap) fails with `SQLITE_TOOBIG`; it is never
-truncated. Parameter frames use the same cells after a `u32` count and are bound with
-`SQLITE_STATIC` for that call only (cleared before it returns).
+truncated. Parameter frames use the same cells after a `u32` count. Text and blob parameters are
+bound without a copy (`SQLITE_STATIC`) and dropped before any later `step`, `bind_*` or
+parameterless run could read them; other values stay bound like `bind_*`.
 
 ## Example
 
@@ -46,7 +47,7 @@ fn lookup(db : sqlite::Db) -> Result[Unit, sqlite::SqliteError] {
   let params = sqlite::Params::new()
   let out = sqlite::QueryBuffer::new()
   for id in 1..<1000 {
-    // One native call per lookup; no allocation once `out` has grown.
+    // One native call per lookup; `query_all_binary_status` also skips the `Result`.
     match st.query_all_binary_into(out, params=params.clear().push_int(id), budget=sqlite::Budget::steps(100000L)) {
       Ok(rows) => {
         if rows.rows() == 1 {
@@ -103,7 +104,68 @@ Workloads (10,000-row table `t(id INTEGER PRIMARY KEY, name TEXT, score REAL, da
 
 Speed ratio = rusqlite median / Pion median (> 1: Pion faster).
 
-<!-- BENCH-RESULTS -->
+### Results (2026-12-14)
+
+`pionc` `7a16438725ff` (`--release`), `rusqlite` 0.37.0 (`cargo --release`, LTO), 11 alternating
+rounds, fresh database file per run. `FULLMUTEX` is the serialized threading mode this bridge
+always opens connections with (rusqlite's default is `NO_MUTEX`); the second ratio column compares
+like with like.
+
+**macOS ARM64** — Apple M5 Pro, macOS 27.2.1, system `libsqlite3` (`/usr/lib/libsqlite3.dylib`), rustc 1.98.1:
+
+| Workload | Implementation | Median | Min | vs rusqlite default (NO_MUTEX) | vs rusqlite FULLMUTEX |
+|---|---|---:|---:|---:|---:|
+| Point lookup x50,000 (prepared, by primary key) | pion query_all_binary | 90.97 ms | 86.88 ms | 0.95x | 0.98x |
+| Point lookup x50,000 (prepared, by primary key) | pion step+column_* | 112.25 ms | 107.75 ms | 0.77x | 0.80x |
+| Point lookup x50,000 (prepared, by primary key) | rust rusqlite | 86.54 ms | 82.99 ms | — | — |
+| Point lookup x50,000 (prepared, by primary key) | rust rusqlite FULLMUTEX | 89.41 ms | 86.41 ms | — | — |
+| Batch write 10,000 rows in 100 txns (commit hook on) | pion execute(Params) | 5.42 ms | 5.33 ms | 0.96x | 1.02x |
+| Batch write 10,000 rows in 100 txns (commit hook on) | rust rusqlite | 5.18 ms | 5.14 ms | — | — |
+| Batch write 10,000 rows in 100 txns (commit hook on) | rust rusqlite FULLMUTEX | 5.54 ms | 5.43 ms | — | — |
+| Bulk read 10,000 rows x 5 cols into a binary frame (median of 30) | pion query_all_binary | 1.11 ms | 1.05 ms | 1.01x | 1.41x |
+| Bulk read 10,000 rows x 5 cols into a binary frame (median of 30) | pion step+column_* | 4.60 ms | 4.46 ms | 0.24x | 0.34x |
+| Bulk read 10,000 rows x 5 cols into a binary frame (median of 30) | rust rusqlite | 1.12 ms | 1.10 ms | — | — |
+| Bulk read 10,000 rows x 5 cols into a binary frame (median of 30) | rust rusqlite FULLMUTEX | 1.57 ms | 1.41 ms | — | — |
+| Point lookup x50,000 under a budget (progress handler every 1000) | pion query_all_binary+budget | 91.67 ms | 90.05 ms | 0.96x | — |
+| Point lookup x50,000 under a budget (progress handler every 1000) | rust rusqlite+progress_handler | 87.67 ms | 85.90 ms | — | — |
+
+Budget overhead on 50,000 point lookups (budget median / plain median - 1): pion +0.8%, rust +1.3%
+
+**Linux x86_64** — dedicated VM, Intel Xeon @ 2.20 GHz (12 vCPU), kernel 6.6, GCC 13.3, Ubuntu
+24.04 `libsqlite3` 3.45.1, rustc 1.100.1:
+
+| Workload | Implementation | Median | Min | vs rusqlite default (NO_MUTEX) | vs rusqlite FULLMUTEX |
+|---|---|---:|---:|---:|---:|
+| Point lookup x50,000 (prepared, by primary key) | pion query_all_binary | 132.51 ms | 128.08 ms | 0.92x | 1.00x |
+| Point lookup x50,000 (prepared, by primary key) | pion step+column_* | 209.62 ms | 204.49 ms | 0.58x | 0.63x |
+| Point lookup x50,000 (prepared, by primary key) | rust rusqlite | 121.73 ms | 119.44 ms | — | — |
+| Point lookup x50,000 (prepared, by primary key) | rust rusqlite FULLMUTEX | 132.37 ms | 129.73 ms | — | — |
+| Batch write 10,000 rows in 100 txns (commit hook on) | pion execute(Params) | 12.43 ms | 12.21 ms | 0.85x | 0.91x |
+| Batch write 10,000 rows in 100 txns (commit hook on) | rust rusqlite | 10.58 ms | 10.46 ms | — | — |
+| Batch write 10,000 rows in 100 txns (commit hook on) | rust rusqlite FULLMUTEX | 11.31 ms | 11.20 ms | — | — |
+| Bulk read 10,000 rows x 5 cols into a binary frame (median of 30) | pion query_all_binary | 3.31 ms | 3.30 ms | 1.09x | 1.48x |
+| Bulk read 10,000 rows x 5 cols into a binary frame (median of 30) | pion step+column_* | 15.95 ms | 15.87 ms | 0.23x | 0.31x |
+| Bulk read 10,000 rows x 5 cols into a binary frame (median of 30) | rust rusqlite | 3.59 ms | 3.58 ms | — | — |
+| Bulk read 10,000 rows x 5 cols into a binary frame (median of 30) | rust rusqlite FULLMUTEX | 4.91 ms | 4.89 ms | — | — |
+| Point lookup x50,000 under a budget (progress handler every 1000) | pion query_all_binary+budget | 132.00 ms | 129.03 ms | 0.93x | — |
+| Point lookup x50,000 under a budget (progress handler every 1000) | rust rusqlite+progress_handler | 122.71 ms | 116.41 ms | — | — |
+
+Budget overhead on 50,000 point lookups (budget median / plain median - 1): pion -0.4%, rust +0.8%
+
+Where the time goes (Linux, in-memory, `valgrind --tool=callgrind` and C microbenchmarks against
+raw `sqlite3_*` loops): the serialized (`FULLMUTEX`) SQLite mutex costs ~110–140 ns per point
+lookup and ~70 ns per insert over `NO_MUTEX`, and the bridge's handle pin + `conn_lock` ~60–100 ns;
+the `step` + `column_*` rows pay both on every value call, which is what one-call
+`query_all_binary` / `execute` remove. Bulk reads win because `query_all_binary` reads each cell
+with one `sqlite3_column_value` and encodes it in C.
+
+Byte-identical stdout per workload (SHA-256 of every row frame):
+
+- Point lookup x50,000 (prepared, by primary key): `point lookups=50000 bytes=3948620 sha256=820c05c4e4630fbe2c49f5e5d130d25d172302bffd167ad4cb5daabe26c18711`
+- Batch write 10,000 rows in 100 txns (commit hook on): `write rows=10000 txns=100 commits=100 sha256=9a87ae511effe6049645a7647dc95c8e1fbc8204fb16da06eb7f9fcd637aeaf8`
+- Bulk read 10,000 rows x 5 cols into a binary frame (median of 30): `bulk rows=10000 cols=5 bytes=699733 sha256=44869b080ac23cd9af594e0033df38cb3735350cc9f0bf2a78042fc4760a7873`
+- Point lookup x50,000 under a budget (progress handler every 1000): `point lookups=50000 bytes=3948620 sha256=820c05c4e4630fbe2c49f5e5d130d25d172302bffd167ad4cb5daabe26c18711`
+
 
 ## Verification
 

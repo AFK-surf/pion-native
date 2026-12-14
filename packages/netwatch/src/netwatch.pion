@@ -1361,7 +1361,19 @@ pub fn Monitor::next_change(
     }
     if quiet > 0 {
       while true {
-        let more = self.mon.poll_status(quiet)
+        // The debounce never outlasts the caller's overall timeout.
+        let mut slice = quiet
+        if timeout_ms >= 0 {
+          let left = if timeout_ms > 0 { deadline - monotonic_ns() } else { 0L }
+          if left <= 0L {
+            break
+          }
+          let left_ms = ((left + 999999L) / 1000000L).to_int()
+          if left_ms < slice {
+            slice = left_ms
+          }
+        }
+        let more = self.mon.poll_status(slice)
         if more < 0 {
           return Err(error_from_status(more))
         }

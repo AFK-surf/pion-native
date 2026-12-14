@@ -116,6 +116,11 @@ int32_t pion_netwatch_route_parse_addrs(
     uint8_t *out,
     int32_t max);
 
+// Default-route selection over a native routing table dump (`sysctl(NET_RT_DUMP[2])` format), for
+// tests: writes a route record like `pion_netwatch_default_route` (without a name) and returns 1,
+// 0 when there is none, or PION_NETWATCH_E_UNSUPPORTED off Darwin/BSD.
+int32_t pion_netwatch_route_find_default(const uint8_t *rib, int64_t len, uint8_t *out, int64_t cap);
+
 // Finds the interface of the first `default via ... dev <name>` line of `ip route` output
 // (Android). Returns 1 and the name's offset/length, or 0.
 int32_t pion_netwatch_parse_ip_route(const uint8_t *text, int64_t len, int64_t *name_off, int64_t *name_len);

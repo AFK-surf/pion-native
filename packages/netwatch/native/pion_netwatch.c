@@ -423,8 +423,10 @@ static void write_route(uint8_t *p, const nw_route *r, int32_t name_len) {
 
 
 static int64_t serialize(const nw_list *l, const nw_route *r, uint8_t *out, int64_t cap) {
-    const char *dname = r->name;
-    int32_t dlen = r->present ? r->name_len : 0;
+    const char *dname = "";
+    int32_t dlen = 0;
+    nw_route none;
+    memset(&none, 0, sizeof(none));
     if (r->present) {
         for (int32_t i = 0; i < l->nifs; i++) {
             if (l->ifs[i].index == r->index) {
@@ -432,6 +434,10 @@ static int64_t serialize(const nw_list *l, const nw_route *r, uint8_t *out, int6
                 dlen = l->ifs[i].name_len;
                 break;
             }
+        }
+        if (dlen == 0) {
+            // The route's interface vanished between the dumps: report no default route.
+            r = &none;
         }
     }
     int64_t size = PION_NETWATCH_HEADER_SIZE + pad8(dlen);
@@ -498,7 +504,7 @@ static int32_t write_route_out(const nw_route *r, uint8_t *out, int64_t cap) {
 // ---------------------------------------------------------------------------------------------
 
 #define NW_NLMSG_HDRLEN   16
-#define NW_NLMSG_ALIGN(n) (((n) + 3u) & ~3u)
+#define NW_NLMSG_ALIGN(n) (((size_t)(n) + 3u) & ~(size_t)3u)
 #define NW_NL_AF_INET     2
 #define NW_NL_AF_INET6    10
 #define NW_NLMSG_ERROR    2
@@ -636,7 +642,7 @@ static int32_t nl_classify(nw_cache *cache, const uint8_t *buf, size_t len) {
             size_t tlen = 0;
             size_t dlen = 0;
             const uint8_t *t = nl_attr(pl + 12, plen - 12, NW_RTA_TABLE, &tlen);
-            uint32_t table = (t != NULL && tlen >= 4) ? rd32(t) : 0;
+            uint32_t table = (t != NULL && tlen >= 4) ? rd32(t) : pl[4];
             const uint8_t *d = nl_attr(pl + 12, plen - 12, NW_RTA_DST, &dlen);
             if (d != NULL && (table == NW_RT_TABLE_MAIN || table == NW_RT_TABLE_LOCAL)) {
                 int fam = pl[0] == NW_NL_AF_INET ? 4 : (pl[0] == NW_NL_AF_INET6 ? 6 : 0);
@@ -760,11 +766,13 @@ static int rt_kernel_inet_addr(const uint8_t *b, size_t len, size_t align, int d
         memcpy(a->ip, b + 4, 4);
     } else {
         // BSD convention: AF_UNSPEC or an unknown family is IPv4.
+        // sin_addr always starts at offset 4; a short (prefix-only) form carries fewer bytes,
+        // e.g. a trailing Darwin `/24` mask {7, 0, 0, 0, 255, 255, 255}.
         a->kind = NW_RT_INET4;
-        if (l - 1 < 4) {
-            memcpy(a->ip, b + 1, l - 1);
+        if (l > 4) {
+            memcpy(a->ip, b + 4, l - 4 < 4 ? l - 4 : 4);
         } else {
-            memcpy(a->ip, b + l - 4, 4);
+            memcpy(a->ip, b + 1, l - 1);
         }
     }
     *out_l = b[0];
@@ -956,9 +964,10 @@ static int interesting_interface(const char *name, size_t n) {
 enum { NW_MSG_SKIP = 0, NW_MSG_ROUTE, NW_MSG_IFACE, NW_MSG_IFADDR, NW_MSG_IFMADDR };
 
 // Maps a message type to its kind and header size (`probe_routing_stack` wire formats).
-static int rt_wire(const uint8_t *m, size_t *body_off) {
+static int rt_wire(const uint8_t *m, size_t l, size_t *body_off) {
     int type = m[3];
 #if defined(PION_NW_APPLE)
+    (void)l;
     if ((type >= NW_RTM_ADD && type <= NW_RTM_LOCK) || type == NW_RTM_RESOLVE || type == NW_RTM_GET2) {
         *body_off = NW_RTM_HDR;
         return NW_MSG_ROUTE;
@@ -1023,7 +1032,17 @@ static int rt_wire(const uint8_t *m, size_t *body_off) {
         return NW_MSG_SKIP;
     }
 #if defined(__OpenBSD__)
+    // Every OpenBSD message carries its header length; it must cover the fixed header we read.
+    if (l < offsetof(struct rt_msghdr, rtm_hdrlen) + 2) {
+        return PION_NETWATCH_E_PROTOCOL;
+    }
+    size_t min = *body_off;
     *body_off = rd16(m + offsetof(struct rt_msghdr, rtm_hdrlen));
+    if (*body_off < min) {
+        return PION_NETWATCH_E_PROTOCOL;
+    }
+#else
+    (void)l;
 #endif
     return kind;
 #endif
@@ -1058,9 +1077,9 @@ static int rt_parse_msg(const uint8_t *m, size_t l, nw_rtaddr *addrs, int32_t *p
         return NW_MSG_SKIP;
     }
     size_t body = 0;
-    int kind = rt_wire(m, &body);
-    if (kind == NW_MSG_SKIP) {
-        return NW_MSG_SKIP;
+    int kind = rt_wire(m, l, &body);
+    if (kind <= NW_MSG_SKIP) {
+        return kind;
     }
     size_t aoff = NW_MSG_ADDRS_OFF(kind);
     if (l < body || l < aoff + 4) {
@@ -1092,7 +1111,7 @@ static int32_t rt_classify(const uint8_t *b, size_t len) {
     int32_t interesting = 0;
     while (len > 4) {
         size_t l = rd16(b);
-        if (l == 0 || len < l) {
+        if (l < 4 || len < l) {
             return PION_NETWATCH_E_PROTOCOL;
         }
         nw_rtaddr addrs[NW_RTAX_MAX];
@@ -1174,21 +1193,16 @@ static uint8_t *fetch_rib(size_t *out_len, int32_t *status) {
 }
 
 // `default_route_interface_index` + `likely_home_router` over the routing table dump.
-static int32_t rt_default_route(nw_route *r) {
+// Scans a routing table dump for the default route. A malformed message makes the whole table
+// unusable (upstream `parse_rib`): no default route.
+static void rt_find_default(const uint8_t *rib, size_t len, nw_route *r) {
     memset(r, 0, sizeof(*r));
-    size_t len = 0;
-    int32_t status = 0;
-    uint8_t *rib = fetch_rib(&len, &status);
-    if (rib == NULL) {
-        return status;
-    }
-    // Pass 1: parse everything (a malformed message makes the table unusable, as upstream).
     const uint8_t *b = rib;
     size_t left = len;
     int32_t rc = 0;
     while (left > 4) {
         size_t l = rd16(b);
-        if (l == 0 || left < l) {
+        if (l < 4 || left < l) {
             rc = PION_NETWATCH_E_PROTOCOL;
             break;
         }
@@ -1213,8 +1227,9 @@ static int32_t rt_default_route(nw_route *r) {
                 const nw_rtaddr *mask = &addrs[NW_RTAX_NETMASK];
                 is_default = (dst->kind == NW_RT_INET4 && mask->kind == NW_RT_INET4 && zero_bytes(dst->ip, 4) &&
                               zero_bytes(mask->ip, 4)) ||
-                             (dst->kind == NW_RT_INET6 && mask->kind == NW_RT_INET6 && zero_bytes(dst->ip, 16) &&
-                              zero_bytes(mask->ip, 16));
+                             (dst->kind == NW_RT_INET6 && zero_bytes(dst->ip, 16) &&
+                              ((mask->kind == NW_RT_INET6 && zero_bytes(mask->ip, 16)) ||
+                               (mask->kind == NW_RT_INET4 && zero_bytes(mask->ip, 4))));
             }
             if (is_default) {
                 r->present = 1;
@@ -1233,11 +1248,21 @@ static int32_t rt_default_route(nw_route *r) {
         b += l;
         left -= l;
     }
-    free(rib);
     if (rc != 0) {
         memset(r, 0, sizeof(*r));
-        return rc == PION_NETWATCH_E_PROTOCOL ? 0 : rc;
     }
+}
+
+static int32_t rt_default_route(nw_route *r) {
+    memset(r, 0, sizeof(*r));
+    size_t len = 0;
+    int32_t status = 0;
+    uint8_t *rib = fetch_rib(&len, &status);
+    if (rib == NULL) {
+        return status;
+    }
+    rt_find_default(rib, len, r);
+    free(rib);
     return 0;
 }
 
@@ -1352,6 +1377,9 @@ static int32_t collect_interfaces(nw_list *l) {
         return errno_status();
     }
     int fd6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd6 >= 0) {
+        (void)fcntl(fd6, F_SETFD, FD_CLOEXEC);
+    }
     int32_t rc = 0;
     for (struct ifaddrs *it = head; it != NULL && rc == 0; it = it->ifa_next) {
         if (it->ifa_name == NULL) {
@@ -1513,7 +1541,7 @@ static int32_t nl_recv(int fd, uint32_t seq, uint8_t *buf, nl_cb cb, void *ctx) 
             }
             return errno_status();
         }
-        if ((size_t)n > NW_NL_BUF) {
+        if (n == 0 || (size_t)n > NW_NL_BUF) {
             return PION_NETWATCH_E_PROTOCOL;
         }
         size_t len = (size_t)n;
@@ -1654,7 +1682,8 @@ static int nl_route_cb(void *ctx, uint16_t type, const uint8_t *pl, size_t plen)
         return 0;
     }
     int fam = pl[0] == NW_NL_AF_INET ? 4 : (pl[0] == NW_NL_AF_INET6 ? 6 : 0);
-    if (fam == 0 || pl[1] != 0) {
+    // Default routes only: /0 destination, no source prefix, unicast.
+    if (fam == 0 || pl[1] != 0 || pl[2] != 0 || pl[7] != RTN_UNICAST) {
         return 0;
     }
     const uint8_t *attrs = pl + 12;
@@ -2070,7 +2099,7 @@ int32_t pion_netwatch_default_route(uint8_t *out, int64_t cap) {
 
 typedef struct nw_mon {
     pion_nw_lock_t conn_lock;  // serializes draining and the classifier state
-    volatile int32_t pending;  // a manual wake not yet reported
+    volatile int32_t pending;  // POSIX: a manual wake not yet reported
     nw_cache cache;            // Linux NEWADDR de-duplication (also used by feed_netlink)
 #if defined(PION_NW_WINDOWS)
     HANDLE change_ev;          // auto-reset: route / address notifications and manual wakes
@@ -2393,10 +2422,11 @@ int32_t pion_netwatch_monitor_wake(int64_t mon) {
         return PION_NETWATCH_E_BAD_HANDLE;
     }
     nw_mon *m = s->mon;
-    (void)a_xchg32(&m->pending, 1);
 #if defined(PION_NW_WINDOWS)
+    // The auto-reset event alone carries the wake: one SetEvent releases exactly one poll.
     SetEvent(m->change_ev);
 #else
+    (void)a_xchg32(&m->pending, 1);
     signal_wake(m);
 #endif
     release(s);
@@ -2492,7 +2522,6 @@ int32_t pion_netwatch_monitor_poll(int64_t mon, int32_t timeout_ms) {
             break;
         }
         if (w == WAIT_OBJECT_0 + 1) {
-            (void)a_xchg32(&m->pending, 0);
             result = 1;
             break;
         }
@@ -2614,6 +2643,19 @@ int32_t pion_netwatch_monitor_feed_netlink(int64_t mon, const uint8_t *msgs, int
 // Misc
 // ---------------------------------------------------------------------------------------------
 
+int32_t pion_netwatch_route_find_default(const uint8_t *rib, int64_t len, uint8_t *out, int64_t cap) {
+    if (len < 0 || (rib == NULL && len > 0) || out == NULL || cap < PION_NETWATCH_ROUTE_SIZE) {
+        return PION_NETWATCH_E_INVALID_INPUT;
+    }
+#if defined(PION_NW_ROUTE)
+    nw_route r;
+    rt_find_default(rib, (size_t)len, &r);
+    return write_route_out(&r, out, cap);
+#else
+    return PION_NETWATCH_E_UNSUPPORTED;
+#endif
+}
+
 int32_t pion_netwatch_platform(void) {
 #if defined(PION_NW_LINUX)
     return 1;
@@ -2680,15 +2722,31 @@ int32_t pion_netwatch_parse_ip_route(const uint8_t *text, int64_t len, int64_t *
     return 0;
 }
 
+#if defined(PION_NW_WINDOWS)
+static INIT_ONCE g_qpc_once = INIT_ONCE_STATIC_INIT;
+static int64_t g_qpc_freq = 1;
+
+static BOOL CALLBACK qpc_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    LARGE_INTEGER f;
+    if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+        g_qpc_freq = (int64_t)f.QuadPart;
+    }
+    return TRUE;
+}
+#endif
+
 int64_t pion_netwatch_monotonic_ns(void) {
 #if defined(PION_NW_WINDOWS)
-    static LARGE_INTEGER freq;
+    InitOnceExecuteOnce(&g_qpc_once, qpc_init, NULL, NULL);
     LARGE_INTEGER now;
-    if (freq.QuadPart == 0) {
-        QueryPerformanceFrequency(&freq);
-    }
     QueryPerformanceCounter(&now);
-    return (int64_t)((double)now.QuadPart * 1e9 / (double)freq.QuadPart);
+    int64_t q = (int64_t)now.QuadPart;
+    int64_t f = g_qpc_freq;
+    // Integer split keeps full precision (a double loses ns after ~104 days of uptime).
+    return (q / f) * 1000000000LL + (q % f) * 1000000000LL / f;
 #elif defined(PION_NW_APPLE)
     // CLOCK_MONOTONIC is microsecond-granular on Darwin.
     return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

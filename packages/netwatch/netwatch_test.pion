@@ -490,12 +490,45 @@ test "test_smoke_monitor" {
   expect_err(mm.next_change(0), NetwatchError::BadHandle, "after close")
 }
 
+test "next_change debounce stays within the overall timeout" {
+  let m = ok_or_panic(Monitor::open(), "Monitor::open")
+  let mut mm = m
+  ok_or_panic(mm.network_change(), "network_change")
+  let t0 = monotonic_ns()
+  // A 10 s debounce window must still return by the 100 ms deadline (plus one snapshot).
+  match mm.next_change(100, debounce_ms=10000) {
+    Ok(_) => ()
+    Err(e) => panic("next_change: " + e.message())
+  }
+  let ms = (monotonic_ns() - t0) / 1000000L
+  expect(ms < 2000L, "next_change took " + ms.to_string() + " ms")
+  ok_or_panic(mm.close(), "close")
+}
+
+test "Linux reports IFA_F_PERMANENT on ::1" {
+  if platform() != 1 {
+    return
+  }
+  let st = ok_or_panic(snapshot(), "snapshot")
+  for i in 0..<st.interfaces.length() {
+    let f = st.interfaces[i]
+    for k in 0..<f.addrs.length() {
+      let a = f.addrs[k]
+      if a.addr == IpAddr::V6(0L, 1L) {
+        expect(a.flags.permanent && !a.flags.tentative && !a.flags.temporary, "::1 flags")
+        expect(a.prefix_len == 128 && a.scope_id == 0, "::1 prefix / scope")
+      }
+    }
+  }
+}
+
 test "NetMonitor poll, wake, timeout and closed handles" {
   let mon = ok_or_panic(NetMonitor::open(), "open")
   let first = ok_or_panic(mon.poll_change(0), "poll 0")
   let _ = first
   ok_or_panic(mon.wake(), "wake")
   expect(ok_or_panic(mon.poll_change(1000), "poll after wake"), "wake reported")
+  expect(!ok_or_panic(mon.poll_change(0), "poll after the reported wake"), "one wake, one report")
   ok_or_panic(mon.wake(), "wake 2")
   expect(mon.poll_status(-1) == 1, "status after wake")
   let t0 = monotonic_ns()

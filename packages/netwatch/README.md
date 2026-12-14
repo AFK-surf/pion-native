@@ -108,7 +108,7 @@ Deliberate differences:
   netlink filter and its cache, the Darwin route-message filter, forged / stale / closed handles,
   wakeups, 60 rounds of concurrent close racing 4 blocked pollers (with and without a concurrent
   waker), parallel snapshots. Plain, ASan+UBSan and TSan on Linux x86_64 and macOS ARM64.
-- `netwatch_test.pion` — 22 tests: the upstream `State` / prefix / usability / local-address
+- `netwatch_test.pion` — 24 tests: the upstream `State` / prefix / usability / local-address
   tests, IP classification, snapshot and default-route consistency, parsers, monitor handles,
   `NetMonitor: Send`.
 - `e2e/threads` (`pionc run packages/netwatch/e2e/threads`) — parallel snapshots from 4 threads, a

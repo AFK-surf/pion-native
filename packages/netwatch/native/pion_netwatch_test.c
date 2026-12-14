@@ -178,11 +178,12 @@ static const uint8_t ADDRS_2[] = {
 
 static void test_parse_addrs(void) {
     uint8_t out[8 * PION_NETWATCH_RTADDR_SIZE];
+    int32_t n;
     for (int variant = 0; variant < 2; variant++) {
         int32_t align = variant == 0 ? 4 : 8;
         int32_t darwin = variant == 0;
         // RTA_DST | RTA_GATEWAY | RTA_NETMASK | RTA_BRD
-        int32_t n = pion_netwatch_route_parse_addrs(0x1 | 0x2 | 0x4 | 0x80, align, darwin, ADDRS_1, sizeof(ADDRS_1), out, 8);
+        n = pion_netwatch_route_parse_addrs(0x1 | 0x2 | 0x4 | 0x80, align, darwin, ADDRS_1, sizeof(ADDRS_1), out, 8);
         CHECK(n == 4);
         if (n == 4) {
             const uint8_t *a = out;
@@ -213,6 +214,14 @@ static void test_parse_addrs(void) {
             CHECK(r32(a) == 2 && memcmp(a + 8, ip, 4) == 0);
         }
     }
+    // A trailing short kernel-form IPv4 mask (Darwin keeps its unrounded length): /24.
+    static const uint8_t tail_mask[8] = {7, 0, 0, 0, 255, 255, 255, 0};
+    for (int variant = 0; variant < 2; variant++) {
+        n = pion_netwatch_route_parse_addrs(0x4, variant == 0 ? 4 : 8, variant == 0, tail_mask, 8, out, 8);
+        CHECK(n == 1);
+        static const uint8_t m24[4] = {255, 255, 255, 0};
+        CHECK(n == 1 && r32(out) == 2 && memcmp(out + 8, m24, 4) == 0);
+    }
     // Truncated input is rejected rather than over-read.
     CHECK(pion_netwatch_route_parse_addrs(0x1 | 0x2, 4, 1, ADDRS_1, 60, out, 8) == PION_NETWATCH_E_PROTOCOL);
     uint8_t short_link[8] = {0x14, 0x12, 0x01, 0x00, 0x06, 0x10, 0x00, 0x00}; // name longer than buffer
@@ -237,7 +246,7 @@ static void test_parse_addrs(void) {
     six[9] = 0x80;
     six[11] = 4;
     six[23] = 1;
-    int32_t n = pion_netwatch_route_parse_addrs(0x1, 4, 1, six, sizeof(six), out, 8);
+    n = pion_netwatch_route_parse_addrs(0x1, 4, 1, six, sizeof(six), out, 8);
     CHECK(n == 1);
     if (n == 1) {
         CHECK(r32(out) == 3 && r32(out + 24) == 4 && out[8] == 0xfe && out[9] == 0x80 && out[11] == 0 && out[23] == 1);
@@ -473,6 +482,66 @@ static void test_route_classifier(void) {
     CHECK(pion_netwatch_monitor_feed(mon, m, (int64_t)n) == PION_NETWATCH_E_PROTOCOL);
     CHECK(pion_netwatch_monitor_close(mon) == 0);
 }
+
+// Darwin RTM_GET2 routing table entry: DST | GATEWAY | NETMASK sockaddrs after the 0x5c header.
+static size_t darwin_route(uint8_t *b, uint32_t flags, uint16_t index, const uint8_t *sas, size_t salen) {
+    size_t len = 0x5c + salen;
+    memset(b, 0, len);
+    w16(b, (uint16_t)len);
+    b[2] = 5;
+    b[3] = 0x14; // RTM_GET2
+    w16(b + 4, index);
+    w32(b + 8, flags);
+    w32(b + 12, 0x7);
+    memcpy(b + 0x5c, sas, salen);
+    return len;
+}
+
+static void test_route_find_default(void) {
+    uint8_t rib[1024];
+    uint8_t out[PION_NETWATCH_ROUTE_SIZE + 256];
+    size_t n = 0;
+    // 1. IPv4 default with RTF_IFSCOPE: skipped (Darwin).
+    uint8_t v4[16 + 16 + 8];
+    memset(v4, 0, sizeof(v4));
+    v4[0] = 16;
+    v4[1] = 2;
+    v4[16] = 16;
+    v4[17] = 2;
+    v4[20] = 10;
+    v4[21] = 0;
+    v4[22] = 0;
+    v4[23] = 1;
+    v4[32] = 0; // mask: zero-length kernel form
+    n += darwin_route(rib + n, 0x2 | 0x1000000, 29, v4, 36);
+    // 2. IPv6 default whose /0 mask is the zero-length (IPv4-shaped) kernel form; gateway fe80::1
+    //    with KAME embedded scope 4.
+    uint8_t v6[28 + 28 + 4];
+    memset(v6, 0, sizeof(v6));
+    v6[0] = 28;
+    v6[1] = 30;
+    v6[28] = 28;
+    v6[29] = 30;
+    v6[36] = 0xfe;
+    v6[37] = 0x80;
+    v6[39] = 4;
+    v6[51] = 1;
+    n += darwin_route(rib + n, 0x2, 4, v6, sizeof(v6));
+    CHECK(pion_netwatch_route_find_default(rib, (int64_t)n, out, sizeof(out)) == 1);
+    CHECK(r32(out + 4) == 4 && r32(out + 8) == 6 && r32(out + 12) == 4);
+    CHECK(r64(out + 16) == 0xfe80000000000000ULL && r64(out + 24) == 1);
+    // Only the scoped route: no default.
+    size_t first = darwin_route(rib, 0x2 | 0x1000000, 29, v4, 36);
+    CHECK(pion_netwatch_route_find_default(rib, (int64_t)first, out, sizeof(out)) == 0);
+    // Unscoped IPv4 default via 10.0.0.1.
+    first = darwin_route(rib, 0x2, 7, v4, 36);
+    CHECK(pion_netwatch_route_find_default(rib, (int64_t)first, out, sizeof(out)) == 1);
+    CHECK(r32(out + 4) == 7 && r32(out + 8) == 4 && r64(out + 24) == 0x0a000001ULL);
+    // A malformed message (length < 4) invalidates the table.
+    w16(rib + first, 2);
+    CHECK(pion_netwatch_route_find_default(rib, (int64_t)first + 8, out, sizeof(out)) == 0);
+    CHECK(pion_netwatch_route_find_default(NULL, 4, out, sizeof(out)) == PION_NETWATCH_E_INVALID_INPUT);
+}
 #endif
 
 // --- monitor handles ---------------------------------------------------------------------------
@@ -494,6 +563,7 @@ static void test_monitor_basics(void) {
     // A manual wake is reported once.
     CHECK(pion_netwatch_monitor_wake(mon) == 0);
     CHECK(pion_netwatch_monitor_poll(mon, 1000) == 1);
+    CHECK(pion_netwatch_monitor_poll(mon, 0) == 0); // one wake, one report
     CHECK(pion_netwatch_monitor_wake(mon) == 0);
     CHECK(pion_netwatch_monitor_wake(mon) == 0);
     CHECK(pion_netwatch_monitor_poll(mon, -1) == 1);
@@ -690,6 +760,12 @@ int main(void) {
     test_netlink_classifier();
 #if defined(__APPLE__)
     test_route_classifier();
+    test_route_find_default();
+#else
+    if (pion_netwatch_platform() != 3) {
+        uint8_t rr[PION_NETWATCH_ROUTE_SIZE];
+        CHECK(pion_netwatch_route_find_default(rr, 0, rr, sizeof(rr)) == PION_NETWATCH_E_UNSUPPORTED);
+    }
 #endif
     test_monitor_basics();
     test_concurrent_close();

@@ -3,9 +3,15 @@
 // NUL & multi-statement rejection, sqlite3_data_count guards, double-close/finalize,
 // statement-after-db-close cascade cleanup, and same-handle concurrent race safety (ASan/UBSan/TSan).
 
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "pion_sqlite.h"
 
 #include <pthread.h>
+#include <time.h>
+#include <unistd.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -141,6 +147,671 @@ static void *worker_thread(void *arg) {
         REQUIRE(pion_sqlite_close(db) == 21);
     }
     return NULL;
+}
+
+// ===================================================================================
+// v0.2.0 suite: commit hook, page cache / statement counters, budget gate, interrupt,
+// exec_all, query_all_binary / execute (one native call per statement).
+// ===================================================================================
+
+#define RW_CREATE (2 | 4)
+#define ENDLESS "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT max(x) FROM r"
+
+static char g_tmp_dir[256];
+
+static void tmp_dir_make(void) {
+    const char *base = getenv("TMPDIR");
+    if (base == NULL || base[0] == '\0' || strlen(base) > 180) {
+        base = "/tmp";
+    }
+    snprintf(g_tmp_dir, sizeof g_tmp_dir, "%s/pion_sqlite_v020_XXXXXX", base);
+    REQUIRE(mkdtemp(g_tmp_dir) != NULL);
+}
+
+static void tmp_path(char *out, size_t n, const char *name) {
+    snprintf(out, n, "%s/%s", g_tmp_dir, name);
+}
+
+static void tmp_remove_db(const char *name) {
+    char p[320];
+    const char *suffix[] = {"", "-wal", "-shm", "-journal"};
+    for (int i = 0; i < 4; i++) {
+        char q[340];
+        tmp_path(p, sizeof p, name);
+        snprintf(q, sizeof q, "%s%s", p, suffix[i]);
+        (void)unlink(q);
+    }
+}
+
+static int64_t prep(int64_t db, const char *sql) {
+    int32_t rc = 0;
+    int64_t st = pion_sqlite_prepare(db, sql, (int32_t)strlen(sql), &rc);
+    if (st <= 0) {
+        int64_t n = 0;
+        void *m = pion_sqlite_errmsg(db, &n);
+        fprintf(stderr, "prepare failed (%d): %s: %.*s\n", rc, sql, (int)n, (const char *)m);
+        pion_sqlite_free(m);
+    }
+    REQUIRE(st > 0 && rc == 0);
+    return st;
+}
+
+static uint32_t rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int64_t rd_i64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) {
+        v = (v << 8) | p[i];
+    }
+    return (int64_t)v;
+}
+
+// Runs `sql` through query_all_binary and returns the first cell as an integer.
+static int64_t q_i64(int64_t db, const char *sql) {
+    int64_t st = prep(db, sql);
+    uint8_t buf[64];
+    int64_t info[PION_SQLITE_INFO_LEN];
+    void *heap = NULL;
+    REQUIRE(pion_sqlite_query_all_binary(st, NULL, -1, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 0);
+    REQUIRE(heap == NULL);
+    REQUIRE(rd_u32(buf + 1) >= 1 && rd_u32(buf + 5) >= 1 && buf[9] == PION_SQLITE_CELL_INT64);
+    int64_t v = rd_i64(buf + 10);
+    REQUIRE(pion_sqlite_finalize(st) == 0);
+    return v;
+}
+
+static int64_t commits(int64_t db) {
+    int32_t rc = -1;
+    int64_t n = pion_sqlite_drain_commits(db, &rc);
+    REQUIRE(rc == 0);
+    return n;
+}
+
+static void test_commit_hook_and_cache_status(void) {
+    tmp_remove_db("meter.db");
+    char path[320];
+    tmp_path(path, sizeof path, "meter.db");
+    int64_t db = pion_sqlite_open(path, RW_CREATE, 1000);
+    REQUIRE(db > 0);
+    const char *setup = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=OFF; "
+                        "CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT)";
+    REQUIRE(pion_sqlite_exec_all(db, setup, (int32_t)strlen(setup), NULL, NULL, NULL) == 0);
+    REQUIRE(commits(db) >= 1); // CREATE TABLE (and the WAL switch)
+    int64_t c4[4];
+    REQUIRE(pion_sqlite_db_cache_status(db, 1, c4) == 0); // reset
+    REQUIRE(pion_sqlite_db_cache_status(db, 0, c4) == 0);
+    REQUIRE(c4[0] == 0 && c4[1] == 0 && c4[2] == 0 && c4[3] > 0);
+
+    // Read-only statements: no commit, no dirty page written.
+    REQUIRE(q_i64(db, "SELECT count(*) FROM t") == 0);
+    REQUIRE(commits(db) == 0);
+    REQUIRE(pion_sqlite_db_cache_status(db, 0, c4) == 0 && c4[1] == 0);
+
+    // 3 autocommit inserts: 3 commits, dirty pages written.
+    for (int i = 0; i < 3; i++) {
+        REQUIRE(pion_sqlite_exec(db, "INSERT INTO t (v) VALUES ('auto')") == 0);
+    }
+    REQUIRE(commits(db) == 3);
+    REQUIRE(commits(db) == 0); // drained
+    REQUIRE(pion_sqlite_db_cache_status(db, 0, c4) == 0);
+    int64_t auto_dirty = c4[1];
+    REQUIRE(auto_dirty > 0);
+
+    // One explicit transaction of 200 rows: +1 commit, more dirty pages.
+    REQUIRE(pion_sqlite_exec(db, "BEGIN") == 0);
+    for (int i = 0; i < 200; i++) {
+        REQUIRE(pion_sqlite_exec(db, "INSERT INTO t (v) VALUES (printf('%.*c', 300, 'x'))") == 0);
+    }
+    REQUIRE(commits(db) == 0);
+    REQUIRE(pion_sqlite_exec(db, "COMMIT") == 0);
+    REQUIRE(commits(db) == 1);
+    REQUIRE(pion_sqlite_db_cache_status(db, 0, c4) == 0 && c4[1] > auto_dirty);
+
+    // Rollback never counts; savepoint outside BEGIN commits once on RELEASE.
+    REQUIRE(pion_sqlite_exec(db, "BEGIN; INSERT INTO t (v) VALUES ('rb'); ROLLBACK") == 0);
+    REQUIRE(commits(db) == 0);
+    REQUIRE(pion_sqlite_exec(db, "SAVEPOINT a; INSERT INTO t (v) VALUES ('sp'); SAVEPOINT b; "
+                                 "INSERT INTO t (v) VALUES ('sp2'); ROLLBACK TO b; RELEASE b; RELEASE a") == 0);
+    REQUIRE(commits(db) == 1);
+    REQUIRE(q_i64(db, "SELECT count(*) FROM t") == 204);
+
+    // reset zeroes the counters; generic db_status agrees with the packed read.
+    int64_t two[2];
+    REQUIRE(pion_sqlite_db_cache_status(db, 1, c4) == 0);
+    REQUIRE(pion_sqlite_db_status(db, 9 /* CACHE_WRITE */, 0, two) == 0 && two[0] == 0);
+    REQUIRE(pion_sqlite_db_status(db, -1, 0, two) == 21);
+    REQUIRE(pion_sqlite_db_status(db, 9999, 0, two) != 0);
+    REQUIRE(pion_sqlite_close(db) == 0);
+
+    // A fresh connection reading the table misses the page cache.
+    db = pion_sqlite_open(path, RW_CREATE, 1000);
+    REQUIRE(db > 0);
+    REQUIRE(q_i64(db, "SELECT sum(length(v)) FROM t") > 0);
+    REQUIRE(pion_sqlite_db_cache_status(db, 0, c4) == 0 && c4[0] > 0);
+    REQUIRE(q_i64(db, "SELECT sum(length(v)) FROM t") > 0);
+    int64_t c4b[4];
+    REQUIRE(pion_sqlite_db_cache_status(db, 0, c4b) == 0 && c4b[2] > c4[2]); // hits grow
+    REQUIRE(pion_sqlite_close(db) == 0);
+    REQUIRE(pion_sqlite_drain_commits(db, NULL) == 0);
+    REQUIRE(pion_sqlite_db_cache_status(db, 0, c4) == 21);
+    tmp_remove_db("meter.db");
+}
+
+static void test_stmt_status(void) {
+    int64_t db = pion_sqlite_open(":memory:", RW_CREATE, 0);
+    REQUIRE(db > 0);
+    REQUIRE(pion_sqlite_exec(db, "CREATE TABLE s (id INTEGER PRIMARY KEY, a INTEGER, b TEXT); "
+                                 "CREATE TABLE u (x INTEGER); "
+                                 "INSERT INTO s (a, b) WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 500) "
+                                 "SELECT i % 37, 'v' || i FROM r; "
+                                 "INSERT INTO u SELECT a FROM s LIMIT 300") == 0);
+    int64_t out[8];
+    int64_t scan = prep(db, "SELECT count(*) FROM s WHERE a = 5");
+    REQUIRE(pion_sqlite_step(scan) == 100);
+    REQUIRE(pion_sqlite_stmt_status(scan, 0, out) == 0);
+    REQUIRE(out[0] > 500 && out[1] >= 499 && out[2] == 0);
+    REQUIRE(out[4] == -1 || out[4] == 0 || out[4] == 1); // RUN counts finished runs (version dependent)
+    REQUIRE(pion_sqlite_stmt_status(scan, 1, out) == 0);  // read + reset
+    REQUIRE(pion_sqlite_stmt_status(scan, 0, out) == 0 && out[0] == 0 && out[1] == 0);
+    REQUIRE(pion_sqlite_finalize(scan) == 0);
+
+    int64_t seek = prep(db, "SELECT b FROM s WHERE id = 250");
+    REQUIRE(pion_sqlite_step(seek) == 100);
+    REQUIRE(pion_sqlite_stmt_status(seek, 0, out) == 0);
+    REQUIRE(out[0] > 0 && out[0] < 50 && out[1] == 0 && out[2] == 0);
+    REQUIRE(pion_sqlite_finalize(seek) == 0);
+
+    int64_t sorted = prep(db, "SELECT b FROM s ORDER BY a DESC, b");
+    REQUIRE(pion_sqlite_step(sorted) == 100);
+    REQUIRE(pion_sqlite_stmt_status(sorted, 0, out) == 0 && out[2] >= 1 && out[1] >= 499);
+    REQUIRE(pion_sqlite_finalize(sorted) == 0);
+
+    // Automatic index: SQLite plans one for the unindexed join when EXPLAIN QUERY PLAN says so.
+    const char *join = "SELECT count(*) FROM s, u WHERE s.a = u.x";
+    char eqp_sql[200];
+    snprintf(eqp_sql, sizeof eqp_sql, "EXPLAIN QUERY PLAN %s", join);
+    int64_t eqp = prep(db, eqp_sql);
+    int automatic = 0;
+    while (pion_sqlite_step(eqp) == 100) {
+        int64_t n = 0;
+        int32_t rc = 0;
+        void *d = pion_sqlite_column_text(eqp, 3, &n, &rc);
+        if (d != NULL && n >= 9) {
+            for (int64_t i = 0; i + 9 <= n; i++) {
+                if (memcmp((char *)d + i, "AUTOMATIC", 9) == 0) {
+                    automatic = 1;
+                }
+            }
+        }
+        pion_sqlite_free(d);
+    }
+    REQUIRE(pion_sqlite_finalize(eqp) == 0);
+    int64_t j = prep(db, join);
+    uint8_t buf[64];
+    int64_t info[PION_SQLITE_INFO_LEN];
+    void *heap = NULL;
+    REQUIRE(pion_sqlite_query_all_binary(j, NULL, -1, buf, sizeof buf, 0, PION_SQLITE_RUN_STATUS, -1, -1, info, &heap) == 0);
+    REQUIRE(info[PION_SQLITE_INFO_ROWS] == 1);
+    REQUIRE((info[PION_SQLITE_INFO_AUTOINDEX] > 0) == automatic);
+    REQUIRE(info[PION_SQLITE_INFO_VM_STEPS] > 0);
+    // RUN_STATUS without RESET leaves the counters; a second run accumulates.
+    int64_t first = info[PION_SQLITE_INFO_VM_STEPS];
+    REQUIRE(pion_sqlite_query_all_binary(j, NULL, -1, buf, sizeof buf, 0,
+                                         PION_SQLITE_RUN_STATUS | PION_SQLITE_RUN_RESET_STATUS, -1, -1, info, &heap) == 0);
+    REQUIRE(info[PION_SQLITE_INFO_VM_STEPS] == 2 * first);
+    REQUIRE(pion_sqlite_stmt_status(j, 0, out) == 0 && out[0] == 0);
+    REQUIRE(pion_sqlite_finalize(j) == 0);
+    REQUIRE(pion_sqlite_stmt_status(j, 0, out) == 21);
+    REQUIRE(pion_sqlite_close(db) == 0);
+}
+
+static void test_budget_gate(void) {
+    int64_t db = pion_sqlite_open(":memory:", RW_CREATE, 0);
+    REQUIRE(db > 0);
+    REQUIRE(pion_sqlite_exec(db, "CREATE TABLE t (k TEXT)") == 0);
+    int64_t endless = prep(db, ENDLESS);
+    uint8_t buf[64];
+    int64_t info[PION_SQLITE_INFO_LEN];
+    void *heap = NULL;
+    int64_t steps = 0;
+
+    // Steps: preempted within one look of the limit.
+    REQUIRE(pion_sqlite_query_all_binary(endless, NULL, -1, buf, sizeof buf, 0, PION_SQLITE_RUN_BUDGET,
+                                         50000, -1, info, &heap) == 9);
+    REQUIRE(info[PION_SQLITE_INFO_BUDGET_BY] == PION_SQLITE_BUDGET_STEPS);
+    REQUIRE(info[PION_SQLITE_INFO_BUDGET_STEPS] >= 50000 && info[PION_SQLITE_INFO_BUDGET_STEPS] <= 51000);
+    REQUIRE(info[PION_SQLITE_INFO_EXT] == 9 && info[PION_SQLITE_INFO_OWN_ERROR] == 0);
+    // An inline budget's outcome is told in `info` only, never by a later disarm.
+    REQUIRE(pion_sqlite_budget_disarm(db, &steps) == 0 && steps == 0);
+    // A refused parameter frame never reports a stale budget outcome.
+    uint8_t badp[5] = {0, 0, 0, 0, 9}; // trailing byte after zero params
+    REQUIRE(pion_sqlite_query_all_binary(endless, badp, 5, buf, sizeof buf, 0, PION_SQLITE_RUN_BUDGET,
+                                         1, -1, info, &heap) == 21);
+    REQUIRE(info[PION_SQLITE_INFO_BUDGET_BY] == 0);
+
+    // Deadline already passed: preempted at the first look.
+    REQUIRE(pion_sqlite_query_all_binary(endless, NULL, -1, buf, sizeof buf, 0, PION_SQLITE_RUN_BUDGET,
+                                         -1, pion_sqlite_monotonic_ns(), info, &heap) == 9);
+    REQUIRE(info[PION_SQLITE_INFO_BUDGET_BY] == PION_SQLITE_BUDGET_DEADLINE);
+    REQUIRE(info[PION_SQLITE_INFO_BUDGET_STEPS] <= 1000);
+
+    // Yield: runs on while nobody waits (bounded by its steps), gives way at once when raised.
+    REQUIRE(pion_sqlite_query_all_binary(endless, NULL, -1, buf, sizeof buf, 0,
+                                         PION_SQLITE_RUN_BUDGET | PION_SQLITE_RUN_GIVE_WAY, 20000, -1, info, &heap) == 9);
+    REQUIRE(info[PION_SQLITE_INFO_BUDGET_BY] == PION_SQLITE_BUDGET_STEPS);
+    REQUIRE(pion_sqlite_set_yield(db, 1) == 0);
+    REQUIRE(pion_sqlite_query_all_binary(endless, NULL, -1, buf, sizeof buf, 0,
+                                         PION_SQLITE_RUN_BUDGET | PION_SQLITE_RUN_GIVE_WAY, -1, -1, info, &heap) == 9);
+    REQUIRE(info[PION_SQLITE_INFO_BUDGET_BY] == PION_SQLITE_BUDGET_YIELD);
+    REQUIRE(info[PION_SQLITE_INFO_BUDGET_STEPS] <= 1000);
+    REQUIRE(pion_sqlite_set_yield(db, 0) == 0);
+
+    // Within budget: completes normally, nothing preempted.
+    int64_t ok = prep(db, "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 1000) SELECT max(x) FROM r");
+    REQUIRE(pion_sqlite_query_all_binary(ok, NULL, -1, buf, sizeof buf, 0, PION_SQLITE_RUN_BUDGET,
+                                         1000000, pion_sqlite_monotonic_ns() + 60000000000LL, info, &heap) == 0);
+    REQUIRE(info[PION_SQLITE_INFO_BUDGET_BY] == 0 && rd_i64(buf + 10) == 1000);
+
+    // Explicit arm spans statements; an inline budget is refused while it is armed.
+    REQUIRE(pion_sqlite_budget_arm(db, 500, 3000, -1, 0) == 0);
+    REQUIRE(pion_sqlite_query_all_binary(ok, NULL, -1, buf, sizeof buf, 0, PION_SQLITE_RUN_BUDGET,
+                                         -1, -1, info, &heap) == 21);
+    REQUIRE(pion_sqlite_query_all_binary(endless, NULL, -1, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 9);
+    REQUIRE(pion_sqlite_budget_disarm(db, &steps) == PION_SQLITE_BUDGET_STEPS);
+    REQUIRE(steps >= 3000 && steps <= 3500);
+    REQUIRE(pion_sqlite_budget_arm(db, -1, 1, -1, 0) == 21);
+    // Disarmed: a 1,000,000-step query runs to the end again.
+    int64_t big = prep(db, "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 100000) SELECT max(x) FROM r");
+    REQUIRE(pion_sqlite_query_all_binary(big, NULL, -1, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 0);
+    REQUIRE(rd_i64(buf + 10) == 100000);
+    REQUIRE(pion_sqlite_budget_disarm(db, &steps) == 0);
+
+    // exec_all under an armed budget is preempted too.
+    REQUIRE(pion_sqlite_budget_arm(db, 0, 5000, -1, 0) == 0);
+    int32_t ext = 0;
+    REQUIRE(pion_sqlite_exec_all(db, ENDLESS, (int32_t)strlen(ENDLESS), &ext, NULL, NULL) == 9 && ext == 9);
+    REQUIRE(pion_sqlite_budget_disarm(db, &steps) == PION_SQLITE_BUDGET_STEPS);
+
+    // An interrupted autocommit write rolls back alone.
+    REQUIRE(pion_sqlite_exec(db, "INSERT INTO t VALUES ('a')") == 0);
+    int64_t w = prep(db, "INSERT INTO t WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT x FROM r");
+    REQUIRE(pion_sqlite_execute(w, NULL, -1, PION_SQLITE_RUN_BUDGET, 30000, -1, info) == 9);
+    REQUIRE(info[PION_SQLITE_INFO_BUDGET_BY] == PION_SQLITE_BUDGET_STEPS);
+    REQUIRE(q_i64(db, "SELECT count(*) FROM t") == 1);
+    int32_t rc = 0;
+    REQUIRE(pion_sqlite_autocommit(db, &rc) == 1);
+
+    // ...and inside an explicit transaction SQLite rolls the whole transaction back.
+    REQUIRE(pion_sqlite_exec(db, "BEGIN; INSERT INTO t VALUES ('in-tx')") == 0);
+    REQUIRE(pion_sqlite_execute(w, NULL, -1, PION_SQLITE_RUN_BUDGET, 30000, -1, info) == 9);
+    REQUIRE(pion_sqlite_autocommit(db, &rc) == 1);
+    REQUIRE(q_i64(db, "SELECT count(*) FROM t") == 1);
+
+    REQUIRE(pion_sqlite_close(db) == 0);
+    REQUIRE(pion_sqlite_budget_arm(db, 0, 1, -1, 0) == 21);
+    REQUIRE(pion_sqlite_budget_disarm(db, &steps) == -21);
+    REQUIRE(pion_sqlite_set_yield(db, 1) == 21);
+    REQUIRE(pion_sqlite_interrupt(db) == 21);
+}
+
+typedef struct {
+    int64_t db;
+    int64_t stmt;
+    int32_t rc;
+    atomic_int started;
+    atomic_int stop;
+    atomic_int interrupts;
+} interrupt_ctx_t;
+
+static void *run_endless(void *arg) {
+    interrupt_ctx_t *c = (interrupt_ctx_t *)arg;
+    uint8_t buf[64];
+    int64_t info[PION_SQLITE_INFO_LEN];
+    void *heap = NULL;
+    atomic_store(&c->started, 1);
+    c->rc = pion_sqlite_query_all_binary(c->stmt, NULL, -1, buf, sizeof buf, 0, 0, -1, -1, info, &heap);
+    atomic_store(&c->stop, 1);
+    return NULL;
+}
+
+static void *interrupter(void *arg) {
+    interrupt_ctx_t *c = (interrupt_ctx_t *)arg;
+    for (;;) {
+        if (pion_sqlite_interrupt(c->db) != 0) {
+            break; // torn down
+        }
+        atomic_fetch_add(&c->interrupts, 1);
+    }
+    return NULL;
+}
+
+static void sleep_ms(int ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static void test_cross_thread_interrupt(void) {
+    // 1. A long recursive CTE on one thread is cut short by interrupt() from another while the
+    //    runner holds the connection lock.
+    interrupt_ctx_t c;
+    memset(&c, 0, sizeof c);
+    c.db = pion_sqlite_open(":memory:", RW_CREATE, 0);
+    REQUIRE(c.db > 0);
+    c.stmt = prep(c.db, ENDLESS);
+    pthread_t t;
+    REQUIRE(pthread_create(&t, NULL, run_endless, &c) == 0);
+    while (!atomic_load(&c.started)) {
+    }
+    int64_t t0 = pion_sqlite_monotonic_ns();
+    while (!atomic_load(&c.stop)) {
+        sleep_ms(2);
+        REQUIRE(pion_sqlite_interrupt(c.db) == 0); // never waits for the runner's conn_lock
+        REQUIRE(pion_sqlite_monotonic_ns() - t0 < 10000000000LL);
+    }
+    REQUIRE(pthread_join(t, NULL) == 0);
+    REQUIRE(c.rc == 9);
+    REQUIRE(pion_sqlite_close(c.db) == 0);
+
+    // 2. close() racing a running statement and a stream of interrupts: close drains the
+    //    statement (cut short by the interrupts) and the interrupter only ever sees an open
+    //    connection or MISUSE (no use-after-free under ASan/TSan).
+    for (int round = 0; round < 60; round++) {
+        memset(&c, 0, sizeof c);
+        c.db = pion_sqlite_open(":memory:", RW_CREATE, 0);
+        REQUIRE(c.db > 0);
+        c.stmt = prep(c.db, ENDLESS);
+        pthread_t runner, intr;
+        REQUIRE(pthread_create(&runner, NULL, run_endless, &c) == 0);
+        while (!atomic_load(&c.started)) {
+        }
+        REQUIRE(pthread_create(&intr, NULL, interrupter, &c) == 0);
+        if (round % 3 == 0) {
+            sleep_ms(1);
+        }
+        REQUIRE(pion_sqlite_close(c.db) == 0);
+        REQUIRE(pthread_join(runner, NULL) == 0);
+        REQUIRE(pthread_join(intr, NULL) == 0); // it stops once close tore the handle down
+        REQUIRE(c.rc == 9 || c.rc == 21);
+        REQUIRE(pion_sqlite_interrupt(c.db) == 21);
+    }
+}
+
+static int frame_equals_stepwise(int64_t db, const char *sql, const uint8_t *frame, int64_t len) {
+    // Re-encodes the rows with step()+column_*() and compares byte for byte.
+    int64_t st = prep(db, sql);
+    int32_t rc = 0;
+    int cols = pion_sqlite_column_count(st, &rc);
+    int64_t off = 9;
+    uint32_t rows = 0;
+    int same = frame[0] == 0 && (int)rd_u32(frame + 5) == cols;
+    while (same && pion_sqlite_step(st) == 100) {
+        rows++;
+        for (int c = 0; c < cols && same; c++) {
+            int ty = pion_sqlite_column_type(st, c, &rc);
+            if (off >= len) {
+                same = 0;
+                break;
+            }
+            uint8_t tag = frame[off];
+            if (ty == 1) {
+                same = tag == 1 && rd_i64(frame + off + 1) == pion_sqlite_column_int64(st, c, &rc);
+                off += 9;
+            } else if (ty == 2) {
+                double d = pion_sqlite_column_double(st, c, &rc);
+                uint64_t bits;
+                memcpy(&bits, &d, 8);
+                if ((bits & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) {
+                    same = tag == 0;
+                    off += 1;
+                } else {
+                    same = tag == 2 && (uint64_t)rd_i64(frame + off + 1) == bits;
+                    off += 9;
+                }
+            } else if (ty == 3 || ty == 4) {
+                int64_t n = 0;
+                void *p = ty == 3 ? pion_sqlite_column_text(st, c, &n, &rc) : pion_sqlite_column_blob(st, c, &n, &rc);
+                uint32_t fl = rd_u32(frame + off + 1);
+                // (text with invalid UTF-8 differs by design: compare only valid-text cells)
+                same = tag == ty && (fl == (uint32_t)n) && (n == 0 || memcmp(frame + off + 5, p, (size_t)n) == 0);
+                off += 5 + fl;
+                pion_sqlite_free(p);
+            } else {
+                same = tag == 0;
+                off += 1;
+            }
+        }
+    }
+    same = same && rows == rd_u32(frame + 1) && off == len;
+    REQUIRE(pion_sqlite_finalize(st) == 0);
+    return same;
+}
+
+static void test_query_all_binary(void) {
+    int64_t db = pion_sqlite_open(":memory:", RW_CREATE, 0);
+    REQUIRE(db > 0);
+    REQUIRE(pion_sqlite_exec(db, "CREATE TABLE t (k TEXT, n INTEGER)") == 0);
+
+    // Every type, Int64 extremes, -0.0, embedded NUL text, invalid UTF-8 text, empty blob, Inf.
+    const char text[] = "\xe5\xbc\x95\xe5\x8f\xb7\"\\\n\xe4\xb8\xad\xe6\x96\x87\0";
+    const int text_len = (int)sizeof(text) - 1; // keep the embedded NUL, drop the terminator
+    const char *sql =
+        "SELECT NULL, 0, -1, 9007199254740993, -9223372036854775808, 9223372036854775807, 1.5, -0.0, ?, "
+        "X'00FF', CAST(X'FF' AS TEXT), 1e999";
+    int64_t st = prep(db, sql);
+    uint8_t params[64];
+    params[0] = 1;
+    params[1] = params[2] = params[3] = 0;
+    params[4] = PION_SQLITE_CELL_TEXT;
+    params[5] = (uint8_t)text_len;
+    params[6] = params[7] = params[8] = 0;
+    memcpy(params + 9, text, (size_t)text_len);
+    int32_t plen = 9 + text_len;
+
+    uint8_t want[256];
+    int w = 0;
+    want[w++] = 0;
+    want[w++] = 1; want[w++] = 0; want[w++] = 0; want[w++] = 0;
+    want[w++] = 12; want[w++] = 0; want[w++] = 0; want[w++] = 0;
+    want[w++] = 0;
+    int64_t ints[5] = {0, -1, 9007199254740993LL, INT64_MIN, INT64_MAX};
+    for (int i = 0; i < 5; i++) {
+        want[w++] = 1;
+        for (int b = 0; b < 8; b++) {
+            want[w++] = (uint8_t)((uint64_t)ints[i] >> (8 * b));
+        }
+    }
+    double dbl[2] = {1.5, -0.0};
+    for (int i = 0; i < 2; i++) {
+        uint64_t bits;
+        memcpy(&bits, &dbl[i], 8);
+        want[w++] = 2;
+        for (int b = 0; b < 8; b++) {
+            want[w++] = (uint8_t)(bits >> (8 * b));
+        }
+    }
+    want[w++] = 3;
+    want[w++] = (uint8_t)text_len; want[w++] = 0; want[w++] = 0; want[w++] = 0;
+    memcpy(want + w, text, (size_t)text_len);
+    w += text_len;
+    const uint8_t tail[] = {4, 2, 0, 0, 0, 0, 255, 3, 3, 0, 0, 0, 0xef, 0xbf, 0xbd, 0};
+    memcpy(want + w, tail, sizeof tail);
+    w += (int)sizeof tail;
+
+    uint8_t buf[256];
+    int64_t info[PION_SQLITE_INFO_LEN];
+    void *heap = NULL;
+    REQUIRE(pion_sqlite_query_all_binary(st, params, plen, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 0);
+    REQUIRE(heap == NULL && info[PION_SQLITE_INFO_LEN_BYTES] == w && memcmp(buf, want, (size_t)w) == 0);
+    // Parameters were bound for that call alone (SQLITE_STATIC, cleared afterwards).
+    REQUIRE(pion_sqlite_query_all_binary(st, NULL, -1, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 0);
+    REQUIRE(buf[9 + 1 + 5 * 9 + 2 * 9] == 0);
+    // A buffer too small for the frame: a malloc'd frame with identical bytes.
+    REQUIRE(pion_sqlite_query_all_binary(st, params, plen, buf, 16, 0, 0, -1, -1, info, &heap) == 0);
+    REQUIRE(heap != NULL && info[PION_SQLITE_INFO_LEN_BYTES] == w && memcmp(heap, want, (size_t)w) == 0);
+    pion_sqlite_free(heap);
+    heap = NULL;
+    // max_bytes: one byte short is SQLITE_TOOBIG (never a truncated frame), exact fits.
+    REQUIRE(pion_sqlite_query_all_binary(st, params, plen, buf, sizeof buf, w - 1, 0, -1, -1, info, &heap) == 18);
+    REQUIRE(heap == NULL && info[PION_SQLITE_INFO_LEN_BYTES] == 0 && info[PION_SQLITE_INFO_OWN_ERROR] == 1);
+    REQUIRE(pion_sqlite_query_all_binary(st, params, plen, buf, 8, w - 1, 0, -1, -1, info, &heap) == 18);
+    REQUIRE(heap == NULL);
+    REQUIRE(pion_sqlite_query_all_binary(st, params, plen, buf, sizeof buf, w, 0, -1, -1, info, &heap) == 0);
+    // Malformed parameter frames are refused before anything runs.
+    uint8_t bad[16] = {1, 0, 0, 0, 9};
+    REQUIRE(pion_sqlite_query_all_binary(st, bad, 5, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 21);
+    uint8_t trunc[8] = {1, 0, 0, 0, 1, 0, 0, 0};
+    REQUIRE(pion_sqlite_query_all_binary(st, trunc, 8, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 21);
+    uint8_t longtext[12] = {1, 0, 0, 0, 3, 200, 0, 0, 0, 'a', 'b', 'c'};
+    REQUIRE(pion_sqlite_query_all_binary(st, longtext, 12, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 21);
+    uint8_t two[11] = {2, 0, 0, 0, 0, 0};
+    REQUIRE(pion_sqlite_query_all_binary(st, two, 6, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 25);
+    REQUIRE(pion_sqlite_query_all_binary(st, NULL, 4, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 21);
+    REQUIRE(pion_sqlite_query_all_binary(st, NULL, -1, NULL, 16, 0, 0, -1, -1, info, &heap) == 21);
+    REQUIRE(pion_sqlite_finalize(st) == 0);
+    REQUIRE(pion_sqlite_query_all_binary(st, NULL, -1, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 21);
+
+    // Zero rows keep the column count; NULL then empty blob.
+    st = prep(db, "SELECT k, n FROM t");
+    REQUIRE(pion_sqlite_query_all_binary(st, NULL, -1, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 0);
+    const uint8_t empty[] = {0, 0, 0, 0, 0, 2, 0, 0, 0};
+    REQUIRE(info[PION_SQLITE_INFO_LEN_BYTES] == 9 && memcmp(buf, empty, 9) == 0);
+    REQUIRE(pion_sqlite_finalize(st) == 0);
+    st = prep(db, "SELECT NULL UNION ALL SELECT X''");
+    REQUIRE(pion_sqlite_query_all_binary(st, NULL, -1, NULL, 0, 0, 0, -1, -1, info, &heap) == 0);
+    const uint8_t nb[] = {0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 4, 0, 0, 0, 0};
+    REQUIRE(heap != NULL && info[PION_SQLITE_INFO_LEN_BYTES] == 15 && memcmp(heap, nb, 15) == 0);
+    pion_sqlite_free(heap);
+    heap = NULL;
+    REQUIRE(pion_sqlite_finalize(st) == 0);
+
+    // Many rows of every type (incl. a 1 MiB blob) through a growing heap frame, cell for cell
+    // equal to step()+column_*().
+    REQUIRE(pion_sqlite_exec(db, "CREATE TABLE big (id INTEGER PRIMARY KEY, s TEXT, r REAL, b BLOB, n INTEGER); "
+                                 "INSERT INTO big (s, r, b, n) WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 3000) "
+                                 "SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE 'row-' || i || '-\xe4\xb8\xad' END, i * 0.25, "
+                                 "CASE WHEN i % 5 = 0 THEN X'' ELSE randomblob(i % 61) END, CASE WHEN i % 11 = 0 THEN NULL ELSE i * 1000003 END FROM q; "
+                                 "INSERT INTO big (s, r, b, n) VALUES ('', -1e308, zeroblob(1048576), -9223372036854775808)") == 0);
+    const char *all = "SELECT id, s, r, b, n FROM big ORDER BY id";
+    st = prep(db, all);
+    REQUIRE(pion_sqlite_query_all_binary(st, NULL, -1, buf, 64, 0, PION_SQLITE_RUN_STATUS, -1, -1, info, &heap) == 0);
+    REQUIRE(heap != NULL && info[PION_SQLITE_INFO_ROWS] == 3001 && rd_u32((uint8_t *)heap + 1) == 3001);
+    REQUIRE(info[PION_SQLITE_INFO_LEN_BYTES] > 1048576);
+    REQUIRE(frame_equals_stepwise(db, all, (const uint8_t *)heap, info[PION_SQLITE_INFO_LEN_BYTES]));
+    pion_sqlite_free(heap);
+    heap = NULL;
+    // max_bytes smaller than the 1 MiB blob row: TOOBIG, nothing leaked (ASan).
+    REQUIRE(pion_sqlite_query_all_binary(st, NULL, -1, buf, 64, 1 << 20, 0, -1, -1, info, &heap) == 18 && heap == NULL);
+    REQUIRE(pion_sqlite_finalize(st) == 0);
+
+    // execute: bound parameters, changes, statement left reset (read locks released).
+    int64_t ins = prep(db, "INSERT INTO t (k, n) VALUES (?, ?)");
+    uint8_t p2[32] = {2, 0, 0, 0, 3, 2, 0, 0, 0, 'h', 'i', 1, 42, 0, 0, 0, 0, 0, 0, 0};
+    REQUIRE(pion_sqlite_execute(ins, p2, 20, PION_SQLITE_RUN_STATUS, -1, -1, info) == 0);
+    REQUIRE(info[PION_SQLITE_INFO_CHANGES] == 1 && info[PION_SQLITE_INFO_VM_STEPS] > 0);
+    REQUIRE(pion_sqlite_execute(ins, p2, 20, 0, -1, -1, info) == 0);
+    REQUIRE(q_i64(db, "SELECT sum(n) FROM t WHERE k = 'hi'") == 84);
+    REQUIRE(pion_sqlite_execute(ins, p2, 19, 0, -1, -1, info) == 21);
+    // A statement `step` left halted (or on a row) is reset before binding.
+    REQUIRE(pion_sqlite_bind_int64(ins, 2, 7) == 0);
+    REQUIRE(pion_sqlite_step(ins) == 101);
+    REQUIRE(pion_sqlite_execute(ins, p2, 20, 0, -1, -1, info) == 0 && info[PION_SQLITE_INFO_CHANGES] == 1);
+    int64_t sel = prep(db, "SELECT n FROM t WHERE n = ?");
+    uint8_t p42[13] = {1, 0, 0, 0, 1, 42, 0, 0, 0, 0, 0, 0, 0};
+    REQUIRE(pion_sqlite_bind_int64(sel, 1, 42) == 0);
+    REQUIRE(pion_sqlite_step(sel) == 100);
+    REQUIRE(pion_sqlite_query_all_binary(sel, p42, 13, buf, sizeof buf, 0, 0, -1, -1, info, &heap) == 0);
+    REQUIRE(info[PION_SQLITE_INFO_ROWS] == 3);
+    REQUIRE(pion_sqlite_finalize(sel) == 0);
+    REQUIRE(pion_sqlite_execute(ins, NULL, -1, 0, -1, -1, NULL) == 21);
+    REQUIRE(pion_sqlite_finalize(ins) == 0);
+    REQUIRE(pion_sqlite_close(db) == 0);
+}
+
+static int contains(const void *hay, int64_t n, const char *needle) {
+    size_t k = strlen(needle);
+    for (int64_t i = 0; i + (int64_t)k <= n; i++) {
+        if (memcmp((const char *)hay + i, needle, k) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_exec_all(void) {
+    tmp_remove_db("vac.db");
+    char path[320];
+    tmp_path(path, sizeof path, "vac.db");
+    int64_t db = pion_sqlite_open(path, RW_CREATE, 1000);
+    REQUIRE(db > 0);
+    const char *setup = "PRAGMA auto_vacuum = INCREMENTAL; VACUUM; PRAGMA journal_mode = WAL; "
+                        "CREATE TABLE bloat (id INTEGER PRIMARY KEY, pad BLOB); "
+                        "INSERT INTO bloat (pad) WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 504) "
+                        "SELECT zeroblob(3500) FROM r; DELETE FROM bloat;";
+    int32_t ext = -1;
+    REQUIRE(pion_sqlite_exec_all(db, setup, (int32_t)strlen(setup), &ext, NULL, NULL) == 0 && ext == 0);
+    REQUIRE(q_i64(db, "PRAGMA auto_vacuum") == 2);
+    int64_t before = q_i64(db, "PRAGMA freelist_count");
+    REQUIRE(before >= 500 && before <= 512);
+    const char *vac = "PRAGMA incremental_vacuum(256)";
+    REQUIRE(pion_sqlite_exec_all(db, vac, (int32_t)strlen(vac), &ext, NULL, NULL) == 0);
+    REQUIRE(q_i64(db, "PRAGMA freelist_count") == before - 256);
+    // A prepared single step stops after the first page: exec_all is what drains it.
+    int64_t once = prep(db, vac);
+    REQUIRE(pion_sqlite_step(once) == 100);
+    REQUIRE(pion_sqlite_finalize(once) == 0);
+    REQUIRE(q_i64(db, "PRAGMA freelist_count") == before - 257);
+    REQUIRE(pion_sqlite_exec_all(db, vac, (int32_t)strlen(vac), &ext, NULL, NULL) == 0);
+    REQUIRE(q_i64(db, "PRAGMA freelist_count") == 0);
+
+    // Errors: extended code and SQLite's own message, captured under the same lock.
+    const char *ddl = "CREATE TABLE u (k TEXT UNIQUE); INSERT INTO u VALUES ('a'); INSERT INTO u VALUES ('a')";
+    void *msg = NULL;
+    int64_t mlen = 0;
+    REQUIRE(pion_sqlite_exec_all(db, ddl, (int32_t)strlen(ddl), &ext, &msg, &mlen) == 19);
+    REQUIRE(ext == 2067 && msg != NULL && mlen > 0);
+    REQUIRE(contains(msg, mlen, "UNIQUE"));
+    pion_sqlite_free(msg);
+    REQUIRE(pion_sqlite_exec_all(db, "SELEC 1", 7, &ext, &msg, &mlen) == 1 && ext == 1 && msg != NULL);
+    pion_sqlite_free(msg);
+    // No-ops, embedded NUL and a length that does not match the C string.
+    const char *noops[] = {"", "   \n\t  ", "-- noop", "/* block */ -- noop\n"};
+    for (int i = 0; i < 4; i++) {
+        REQUIRE(pion_sqlite_exec_all(db, noops[i], (int32_t)strlen(noops[i]), &ext, NULL, NULL) == 0);
+    }
+    const char nul[] = "SELECT 1\0; SELECT 2";
+    REQUIRE(pion_sqlite_exec_all(db, nul, (int32_t)sizeof(nul) - 1, &ext, NULL, NULL) == 21 && ext == 21);
+    REQUIRE(pion_sqlite_exec_all(db, "SELECT 1", 3, &ext, NULL, NULL) == 21);
+    REQUIRE(pion_sqlite_exec_all(db, NULL, 0, &ext, NULL, NULL) == 21);
+    REQUIRE(pion_sqlite_close(db) == 0);
+    REQUIRE(pion_sqlite_exec_all(db, "SELECT 1", 8, &ext, NULL, NULL) == 21);
+    tmp_remove_db("vac.db");
+}
+
+static void run_v020_tests(void) {
+    tmp_dir_make();
+    char ver_ok = pion_sqlite_libversion_number() >= 3037000;
+    REQUIRE(ver_ok);
+    int64_t vlen = 0;
+    void *ver = pion_sqlite_libversion(&vlen);
+    REQUIRE(ver != NULL && vlen >= 5 && ((char *)ver)[0] == '3');
+    pion_sqlite_free(ver);
+    int64_t a = pion_sqlite_monotonic_ns();
+    int64_t b = pion_sqlite_monotonic_ns();
+    REQUIRE(a > 0 && b >= a);
+    REQUIRE(pion_sqlite_interrupt(0) == 21 && pion_sqlite_interrupt(-5) == 21);
+    REQUIRE(pion_sqlite_drain_commits(0x7FFFFFFF0001LL, NULL) == 0);
+
+    test_commit_hook_and_cache_status();
+    test_stmt_status();
+    test_budget_gate();
+    test_query_all_binary();
+    test_exec_all();
+    test_cross_thread_interrupt();
+    REQUIRE(rmdir(g_tmp_dir) == 0);
 }
 
 int main(void) {
@@ -350,6 +1021,9 @@ int main(void) {
 
     // 5. Same-handle concurrent UAF / data-race regression suite
     run_same_handle_race_tests();
+
+    // 6. v0.2.0: observation, budgets, interrupt, exec_all, binary frames
+    run_v020_tests();
 
     printf("pion_sqlite_test: ALL PASSED\n");
     return 0;

@@ -1,0 +1,175 @@
+///| Multi-threaded end-to-end check for `packages/sqlite` (tests have no `World`, so this runs
+///| as a program):
+///|   1. 4 threads run 2,000 one-call point lookups each on one shared connection.
+///|   2. `Db::interrupt` from another thread cuts a long recursive CTE short while the runner
+///|      holds the connection lock.
+///|   3. 40 rounds of `close` racing a running statement and a stream of `interrupt` calls:
+///|      `close` drains the statement, the interrupter only ever sees Ok or MISUSE.
+///| Exits 0 when every check holds.
+///|
+///|   pionc run packages/sqlite/e2e/threads
+
+import "sqlite"
+
+let ENDLESS : String = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT max(x) FROM r"
+
+let LOOKUP_THREADS : Int = 4
+let LOOKUPS : Int = 2000
+
+fn fail(world : World, msg : String) -> Int {
+  io_eprintln(world, "sqlite e2e threads: " + msg)
+  1
+}
+
+pub fn main(world : World) -> Int {
+  let db = match sqlite::Db::open_in_memory() {
+    Ok(d) => d
+    Err(e) => return fail(world, e.message)
+  }
+  match
+  db.exec_all(
+    "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO kv (v) WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 1000) SELECT 'v' || i FROM r",
+  ) {
+    Ok(_) => ()
+    Err(e) => return fail(world, e.message)
+  }
+  let lookup = match db.prepare("SELECT v FROM kv WHERE id = ?") {
+    Ok(s) => s
+    Err(e) => return fail(world, e.message)
+  }
+
+  // 1. Shared connection, shared statement, concurrent one-call lookups.
+  let wrong = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for t in 0..<LOOKUP_THREADS {
+      spawn(sc, fn() -> Unit {
+        let p = sqlite::Params::new()
+        let out = sqlite::QueryBuffer::new()
+        for i in 0..<LOOKUPS {
+          let id = (i * 7 + t * 131) % 1000 + 1
+          match lookup.query_all_binary_into(out, params=p.clear().push_int(id)) {
+            Ok(rows) => {
+              if rows.string(0, 0) != Some("v" + id.to_string()) {
+                let _ = wrong.fetch_add(1)
+              }
+            }
+            Err(_) => {
+              let _ = wrong.fetch_add(1)
+            }
+          }
+        }
+      })
+    }
+  })
+  if wrong.load() != 0 {
+    return fail(world, "concurrent lookups: " + wrong.load().to_string() + " wrong")
+  }
+  io_println(world, "concurrent lookups: " + (LOOKUP_THREADS * LOOKUPS).to_string() + " ok")
+
+  // 2. Cross-thread interrupt of a running statement.
+  let endless = match db.prepare(ENDLESS) {
+    Ok(s) => s
+    Err(e) => return fail(world, e.message)
+  }
+  let done = AtomicInt::new(0)
+  let code = AtomicInt::new(0)
+  let sent = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      match endless.query_all_binary() {
+        Ok(_) => {
+          let _ = code.store(-1)
+        }
+        Err(e) => {
+          let _ = code.store(e.code)
+        }
+      }
+      let _ = done.store(1)
+    })
+    spawn(sc, fn() -> Unit {
+      let t0 = sqlite::monotonic_ns()
+      while done.load() == 0 && sqlite::monotonic_ns() - t0 < 10000000000L {
+        let t1 = sqlite::monotonic_ns()
+        while sqlite::monotonic_ns() - t1 < 2000000L {
+        }
+        match db.interrupt() {
+          Ok(_) => {
+            let _ = sent.fetch_add(1)
+          }
+          Err(_) => ()
+        }
+      }
+    })
+  })
+  if code.load() != sqlite::SQLITE_INTERRUPT {
+    return fail(world, "interrupt: runner ended with " + code.load().to_string())
+  }
+  io_println(world, "cross-thread interrupt: ok after " + sent.load().to_string() + " interrupt(s)")
+  let _ = endless.finalize()
+  let _ = lookup.finalize()
+  let _ = db.close()
+
+  // 3. close() racing a running statement and a stream of interrupts.
+  let bad = AtomicInt::new(0)
+  for round in 0..<40 {
+    let d = match sqlite::Db::open_in_memory() {
+      Ok(x) => x
+      Err(e) => return fail(world, e.message)
+    }
+    let st = match d.prepare(ENDLESS) {
+      Ok(s) => s
+      Err(e) => return fail(world, e.message)
+    }
+    let started = AtomicInt::new(0)
+    scope(world, fn(sc : Scope) -> Unit {
+      spawn(sc, fn() -> Unit {
+        let _ = started.store(1)
+        match st.query_all_binary() {
+          Ok(_) => {
+            let _ = bad.fetch_add(1)
+          }
+          Err(e) => {
+            if e.code != sqlite::SQLITE_INTERRUPT && e.code != sqlite::SQLITE_MISUSE {
+              let _ = bad.fetch_add(1)
+            }
+          }
+        }
+      })
+      spawn(sc, fn() -> Unit {
+        while started.load() == 0 {
+        }
+        while true {
+          match d.interrupt() {
+            Ok(_) => ()
+            Err(e) => {
+              if e.code != sqlite::SQLITE_MISUSE {
+                let _ = bad.fetch_add(1)
+              }
+              break
+            }
+          }
+        }
+      })
+      spawn(sc, fn() -> Unit {
+        while started.load() == 0 {
+        }
+        if round % 2 == 0 {
+          let t1 = sqlite::monotonic_ns()
+          while sqlite::monotonic_ns() - t1 < 1000000L {
+          }
+        }
+        match d.close() {
+          Ok(_) => ()
+          Err(_) => {
+            let _ = bad.fetch_add(1)
+          }
+        }
+      })
+    })
+  }
+  if bad.load() != 0 {
+    return fail(world, "close race: " + bad.load().to_string() + " unexpected results")
+  }
+  io_println(world, "close/interrupt race: 40 rounds ok")
+  0
+}

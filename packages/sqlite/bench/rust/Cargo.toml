@@ -1,0 +1,18 @@
+[package]
+name = "sqlite_bench_rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# No `bundled` feature: links the same system libsqlite3 as the Pion package.
+rusqlite = { version = "=0.37.0", default-features = false, features = ["hooks"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

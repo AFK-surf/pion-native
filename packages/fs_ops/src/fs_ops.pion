@@ -1,0 +1,1151 @@
+// Operating-system filesystem primitives for Pion.
+// Root-confined no-follow path walks (`openat` + `O_NOFOLLOW` + `O_DIRECTORY`, Windows held
+// parent handles), crash-safe atomic writes, no-replace publishes, cross-process advisory locks,
+// copy-on-write clones, positional streaming file handles (64-bit offsets), in-place log
+// rotation, metadata, links, timestamps and OS random bytes, through the generation-checked C
+// handle table in `native/pion_fs_ops.c`. File and lock handles are `priv`: callers can neither forge
+// nor read them, and every use after `close` / `unlock` returns `FsError::BadHandle` instead of
+// touching a reused descriptor.
+//
+// Paths are `String`s passed byte-for-byte (a `String` holding non-UTF-8 bytes, built with
+// `StringBuilder::write_bytes`, names a non-UTF-8 file on POSIX); an embedded NUL is
+// `FsError::InvalidInput`.
+
+extern "C" fn pion_fs_ops_random_bytes(buf : Ptr, len : Int64) -> Int
+extern "C" fn pion_fs_ops_stat(path : Ptr, path_len : Int64, follow : Int, out : Ptr) -> Int
+extern "C" fn pion_fs_ops_realpath(path : Ptr, path_len : Int64, out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_readlink(path : Ptr, path_len : Int64, out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_symlink(target : Ptr, target_len : Int64, link : Ptr, link_len : Int64, is_dir : Int) -> Int
+extern "C" fn pion_fs_ops_hard_link(from : Ptr, from_len : Int64, to : Ptr, to_len : Int64) -> Int
+extern "C" fn pion_fs_ops_chmod(path : Ptr, path_len : Int64, mode : Int) -> Int
+extern "C" fn pion_fs_ops_utimes(
+  path : Ptr,
+  path_len : Int64,
+  atime_ms : Double,
+  mtime_ms : Double,
+  nofollow : Int,
+) -> Int
+extern "C" fn pion_fs_ops_truncate(path : Ptr, path_len : Int64, size : Int64) -> Int
+extern "C" fn pion_fs_ops_read_dir(path : Ptr, path_len : Int64, sorted : Int, out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_mkdir(path : Ptr, path_len : Int64, mode : Int, flags : Int) -> Int
+extern "C" fn pion_fs_ops_remove(path : Ptr, path_len : Int64, recursive : Int) -> Int
+extern "C" fn pion_fs_ops_rename(from : Ptr, from_len : Int64, to : Ptr, to_len : Int64, sync_dir : Int) -> Int
+extern "C" fn pion_fs_ops_read_file(path : Ptr, path_len : Int64, max_bytes : Int64, out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_write_file_atomic(
+  path : Ptr,
+  path_len : Int64,
+  data : Ptr,
+  len : Int64,
+  mode : Int,
+  sync_dir : Int,
+) -> Int
+extern "C" fn pion_fs_ops_rotate_in_place(path : Ptr, path_len : Int64, cap : Int64, keep : Int64) -> Int
+extern "C" fn pion_fs_ops_clone_file(
+  from : Ptr,
+  from_len : Int64,
+  to : Ptr,
+  to_len : Int64,
+  excl : Int,
+  allow_copy_fallback : Int,
+) -> Int
+extern "C" fn pion_fs_ops_read_under(
+  root : Ptr,
+  root_len : Int64,
+  rel : Ptr,
+  rel_len : Int64,
+  offset : Int64,
+  max_bytes : Int64,
+  flags : Int,
+  out_len : Ptr,
+  out_size : Ptr,
+  out_status : Ptr,
+) -> Ptr
+extern "C" fn pion_fs_ops_write_under(
+  root : Ptr,
+  root_len : Int64,
+  rel : Ptr,
+  rel_len : Int64,
+  data : Ptr,
+  len : Int64,
+  offset : Int64,
+  mode : Int,
+  truncate_end : Int,
+) -> Int
+extern "C" fn pion_fs_ops_create_excl_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, mode : Int) -> Int
+extern "C" fn pion_fs_ops_write_at_under(
+  root : Ptr,
+  root_len : Int64,
+  rel : Ptr,
+  rel_len : Int64,
+  data : Ptr,
+  len : Int64,
+  offset : Int64,
+  sync : Int,
+) -> Int
+extern "C" fn pion_fs_ops_publish_noreplace_under(
+  root : Ptr,
+  root_len : Int64,
+  src : Ptr,
+  src_len : Int64,
+  dst : Ptr,
+  dst_len : Int64,
+) -> Int
+extern "C" fn pion_fs_ops_publish_replace_under(
+  root : Ptr,
+  root_len : Int64,
+  src : Ptr,
+  src_len : Int64,
+  dst : Ptr,
+  dst_len : Int64,
+) -> Int
+extern "C" fn pion_fs_ops_write_atomic_under(
+  root : Ptr,
+  root_len : Int64,
+  rel : Ptr,
+  rel_len : Int64,
+  data : Ptr,
+  len : Int64,
+  mode : Int,
+) -> Int
+extern "C" fn pion_fs_ops_unlink_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64) -> Int
+extern "C" fn pion_fs_ops_rmdir_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64) -> Int
+extern "C" fn pion_fs_ops_ensure_dir_mode_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, mode : Int) -> Int
+extern "C" fn pion_fs_ops_read_dir_under(
+  root : Ptr,
+  root_len : Int64,
+  rel : Ptr,
+  rel_len : Int64,
+  out_len : Ptr,
+  out_status : Ptr,
+) -> Ptr
+extern "C" fn pion_fs_ops_open_ro(path : Ptr, path_len : Int64, nofollow : Int, out_size : Ptr) -> Int64
+extern "C" fn pion_fs_ops_open_ro_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, out_size : Ptr) -> Int64
+extern "C" fn pion_fs_ops_create_excl_open_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, mode : Int) -> Int64
+extern "C" fn pion_fs_ops_file_pread(handle : Int64, buf : Ptr, len : Int64, offset : Int64) -> Int64
+extern "C" fn pion_fs_ops_file_pwrite(handle : Int64, data : Ptr, len : Int64, offset : Int64) -> Int
+extern "C" fn pion_fs_ops_file_fsync(handle : Int64) -> Int
+extern "C" fn pion_fs_ops_file_size(handle : Int64) -> Int64
+extern "C" fn pion_fs_ops_file_size_at_open(handle : Int64) -> Int64
+extern "C" fn pion_fs_ops_file_close(handle : Int64) -> Int
+extern "C" fn pion_fs_ops_flock_try_exclusive(path : Ptr, path_len : Int64, nofollow : Int, create : Int) -> Int64
+extern "C" fn pion_fs_ops_flock_try_shared(path : Ptr, path_len : Int64) -> Int64
+extern "C" fn pion_fs_ops_flock_unlock(handle : Int64) -> Int
+extern "C" fn pion_fs_ops_monotonic_ns() -> Int64
+extern "C" fn pion_fs_ops_strerror(code : Int, out_len : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_free(ptr : Ptr) -> Unit
+
+/// Bytes of the record `StatBuf` holds (`native/pion_fs_ops.h`, `PION_FS_OPS_STAT_SIZE`).
+pub let STAT_SIZE : Int = 64
+
+/// The status the `*_status` methods return for success.
+pub let STATUS_OK : Int = 0
+
+/// The status a non-blocking lock attempt returns while another holder has it.
+pub let STATUS_BUSY : Int = -1
+
+/// `clone_file_status` success values.
+pub let CLONE_COW : Int = 1
+pub let CLONE_COPY : Int = 2
+
+let E_BUSY : Int = -1
+let E_NOT_FOUND : Int = -2
+let E_PERMISSION : Int = -3
+let E_IS_DIR : Int = -4
+let E_SYMLINK_LOOP : Int = -5
+let E_INVALID_INPUT : Int = -6
+let E_ALREADY_EXISTS : Int = -7
+let E_UNSUPPORTED : Int = -8
+let E_BAD_HANDLE : Int = -9
+let E_NOMEM : Int = -10
+let E_TABLE_FULL : Int = -11
+let E_NOT_REGULAR : Int = -12
+let E_NOT_EMPTY : Int = -13
+let E_TOO_LARGE : Int = -14
+let E_NOT_DIR : Int = -15
+let E_OS_BASE : Int = -1000
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// A filesystem operation failure. `Os(code)` carries the raw `errno` (Windows: `GetLastError`)
+/// of errors without a variant of their own (EIO, ENOSPC, EDQUOT, ...).
+#derive(Eq)
+pub enum FsError {
+  /// A non-blocking lock is held elsewhere.
+  Busy
+  NotFound
+  PermissionDenied
+  IsDirectory
+  /// A symbolic link (or reparse point) was refused by a no-follow operation, or links loop.
+  SymlinkLoop
+  /// Bad argument: embedded NUL, `..` / absolute relative path, negative size, ...
+  InvalidInput
+  AlreadyExists
+  Unsupported
+  BadHandle
+  NoMemory
+  TableFull
+  /// A FIFO, socket, device or other non-regular file where a regular one is required.
+  NotRegular
+  NotEmpty
+  /// A read limit was exceeded.
+  TooLarge
+  NotDirectory
+  Os(Int)
+}
+
+fn error_from_status(rc : Int) -> FsError {
+  if rc == E_BUSY {
+    FsError::Busy
+  } else if rc == E_NOT_FOUND {
+    FsError::NotFound
+  } else if rc == E_PERMISSION {
+    FsError::PermissionDenied
+  } else if rc == E_IS_DIR {
+    FsError::IsDirectory
+  } else if rc == E_SYMLINK_LOOP {
+    FsError::SymlinkLoop
+  } else if rc == E_INVALID_INPUT {
+    FsError::InvalidInput
+  } else if rc == E_ALREADY_EXISTS {
+    FsError::AlreadyExists
+  } else if rc == E_UNSUPPORTED {
+    FsError::Unsupported
+  } else if rc == E_BAD_HANDLE {
+    FsError::BadHandle
+  } else if rc == E_NOMEM {
+    FsError::NoMemory
+  } else if rc == E_TABLE_FULL {
+    FsError::TableFull
+  } else if rc == E_NOT_REGULAR {
+    FsError::NotRegular
+  } else if rc == E_NOT_EMPTY {
+    FsError::NotEmpty
+  } else if rc == E_TOO_LARGE {
+    FsError::TooLarge
+  } else if rc == E_NOT_DIR {
+    FsError::NotDirectory
+  } else {
+    FsError::Os(E_OS_BASE - rc)
+  }
+}
+
+/// Decodes a status returned by the `*_status` functions (`None` for success values).
+pub fn FsError::from_status(rc : Int) -> Option[FsError] {
+  if rc >= 0 {
+    None
+  } else {
+    Some(error_from_status(rc))
+  }
+}
+
+/// The native status code of this error (stable across platforms except `Os`).
+pub fn FsError::status(self : FsError) -> Int {
+  match self {
+    Busy => E_BUSY
+    NotFound => E_NOT_FOUND
+    PermissionDenied => E_PERMISSION
+    IsDirectory => E_IS_DIR
+    SymlinkLoop => E_SYMLINK_LOOP
+    InvalidInput => E_INVALID_INPUT
+    AlreadyExists => E_ALREADY_EXISTS
+    Unsupported => E_UNSUPPORTED
+    BadHandle => E_BAD_HANDLE
+    NoMemory => E_NOMEM
+    TableFull => E_TABLE_FULL
+    NotRegular => E_NOT_REGULAR
+    NotEmpty => E_NOT_EMPTY
+    TooLarge => E_TOO_LARGE
+    NotDirectory => E_NOT_DIR
+    Os(code) => E_OS_BASE - code
+  }
+}
+
+/// The raw OS error code, if this is an OS error.
+pub fn FsError::os_code(self : FsError) -> Option[Int] {
+  match self {
+    Os(code) => Some(code)
+    _ => None
+  }
+}
+
+/// Human-readable description (OS errors include the system message).
+pub fn FsError::message(self : FsError) -> String {
+  let out_len = ptr_alloc(8L)
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = pion_fs_ops_strerror(self.status(), out_len)
+  let n = ptr_read_i64(out_len, 0L)
+  ptr_free(out_len)
+  if ptr_is_null(p) {
+    return "filesystem error"
+  }
+  let s = take_string(p, n)
+  s
+}
+
+fn status_unit(rc : Int) -> Result[Unit, FsError] {
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+// Copies a malloc'd native buffer into `Bytes` and frees it.
+fn take_bytes(p : Ptr, n : Int64) -> Bytes {
+  let b = if n > 0L {
+    bytes_from_ptr(p, n.to_int())
+  } else {
+    Bytes::new(0)
+  }
+  pion_fs_ops_free(p)
+  b
+}
+
+// Copies a malloc'd native buffer into a byte-for-byte `String` and frees it.
+fn take_string(p : Ptr, n : Int64) -> String {
+  let b = take_bytes(p, n)
+  let sb = StringBuilder::with_capacity(b.length())
+  sb.write_bytes(b)
+  sb.to_string()
+}
+
+// Scratch for `(out_len, out_status)` / `(out_len, out_size, out_status)` out-parameters.
+struct Outs {
+  p : Ptr
+}
+
+fn Outs::new() -> Outs {
+  let p = ptr_alloc(24L)
+  ptr_write_i64(p, 0L, 0L)
+  ptr_write_i64(p, 8L, 0L)
+  ptr_write_i64(p, 16L, 0L)
+  Outs::{ p }
+}
+
+fn Outs::len(self : Outs) -> Ptr {
+  self.p
+}
+
+fn Outs::size(self : Outs) -> Ptr {
+  ptr_offset(self.p, 8L)
+}
+
+fn Outs::status(self : Outs) -> Ptr {
+  ptr_offset(self.p, 16L)
+}
+
+// Collects a malloc'd result (bytes on success, status otherwise) and frees the scratch.
+fn Outs::finish_bytes(self : Outs, p : Ptr) -> Result[Bytes, FsError] {
+  let n = ptr_read_i64(self.p, 0L)
+  let st = ptr_read_i32(self.p, 16L)
+  ptr_free(self.p)
+  if ptr_is_null(p) {
+    return Err(error_from_status(if st < 0 { st } else { E_NOMEM }))
+  }
+  Ok(take_bytes(p, n))
+}
+
+fn Outs::finish_string(self : Outs, p : Ptr) -> Result[String, FsError] {
+  match self.finish_bytes(p) {
+    Ok(b) => {
+      let sb = StringBuilder::with_capacity(b.length())
+      sb.write_bytes(b)
+      Ok(sb.to_string())
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn plen(s : String) -> Int64 {
+  s.length().to_int64()
+}
+
+fn flag(b : Bool) -> Int {
+  if b {
+    1
+  } else {
+    0
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Random bytes
+// ---------------------------------------------------------------------------------------------
+
+/// Fills `buf` with OS randomness (`arc4random_buf` / `getrandom` / `BCryptGenRandom`).
+pub fn random_fill(buf : Bytes) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_random_bytes(bytes_data_ptr(buf), buf.length().to_int64())
+  let _ = buf.length()
+  status_unit(rc)
+}
+
+/// `n` bytes of OS randomness.
+pub fn random_bytes(n : Int) -> Result[Bytes, FsError] {
+  if n < 0 {
+    return Err(FsError::InvalidInput)
+  }
+  let b = Bytes::new(n)
+  match random_fill(b) {
+    Ok(_) => Ok(b)
+    Err(e) => Err(e)
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Metadata
+// ---------------------------------------------------------------------------------------------
+
+/// What a path is.
+#derive(Eq)
+pub enum FileKind {
+  File
+  Dir
+  Link
+  Other
+}
+
+fn kind_from(k : Int) -> FileKind {
+  if k == 0 {
+    FileKind::File
+  } else if k == 1 {
+    FileKind::Dir
+  } else if k == 2 {
+    FileKind::Link
+  } else {
+    FileKind::Other
+  }
+}
+
+/// What `stat` / `lstat` say of a path. Times are signed fractional Unix milliseconds
+/// (`sec * 1e3 + nsec / 1e6`, as Node reports them). On Windows `mode` is derived from the
+/// read-only attribute, `dev` is the volume serial, `ino` the file index and `uid` is -1.
+#derive(Eq)
+pub struct FileStat {
+  kind : FileKind
+  mode : Int
+  size : Int64
+  dev : Int64
+  ino : Int64
+  mtime_ms : Double
+  ctime_ms : Double
+  atime_ms : Double
+  uid : Int
+  nlink : Int
+}
+
+/// A reusable stat record for the allocation-free `stat_into` / `lstat_into` hot path.
+pub struct StatBuf {
+  priv rec : Bytes
+}
+
+pub fn StatBuf::new() -> StatBuf {
+  StatBuf::{ rec: Bytes::new(STAT_SIZE) }
+}
+
+pub fn StatBuf::kind(self : StatBuf) -> FileKind {
+  kind_from(self.rec.read_i32_le(0))
+}
+
+pub fn StatBuf::is_file(self : StatBuf) -> Bool {
+  self.rec.read_i32_le(0) == 0
+}
+
+pub fn StatBuf::is_dir(self : StatBuf) -> Bool {
+  self.rec.read_i32_le(0) == 1
+}
+
+pub fn StatBuf::is_link(self : StatBuf) -> Bool {
+  self.rec.read_i32_le(0) == 2
+}
+
+pub fn StatBuf::mode(self : StatBuf) -> Int {
+  self.rec.read_i32_le(4)
+}
+
+pub fn StatBuf::size(self : StatBuf) -> Int64 {
+  self.rec.read_i64_le(8)
+}
+
+pub fn StatBuf::dev(self : StatBuf) -> Int64 {
+  self.rec.read_i64_le(16)
+}
+
+pub fn StatBuf::ino(self : StatBuf) -> Int64 {
+  self.rec.read_i64_le(24)
+}
+
+pub fn StatBuf::mtime_ms(self : StatBuf) -> Double {
+  self.rec.read_f64_le(32)
+}
+
+pub fn StatBuf::ctime_ms(self : StatBuf) -> Double {
+  self.rec.read_f64_le(40)
+}
+
+pub fn StatBuf::atime_ms(self : StatBuf) -> Double {
+  self.rec.read_f64_le(48)
+}
+
+pub fn StatBuf::to_stat(self : StatBuf) -> FileStat {
+  let r = self.rec
+  FileStat::{
+    kind: kind_from(r.read_i32_le(0)),
+    mode: r.read_i32_le(4),
+    size: r.read_i64_le(8),
+    dev: r.read_i64_le(16),
+    ino: r.read_i64_le(24),
+    mtime_ms: r.read_f64_le(32),
+    ctime_ms: r.read_f64_le(40),
+    atime_ms: r.read_f64_le(48),
+    uid: r.read_i32_le(56),
+    nlink: r.read_i32_le(60),
+  }
+}
+
+/// `stat` (links followed) into `buf`; returns a raw status (0 or negative), no allocation.
+pub fn stat_into(path : String, buf : StatBuf) -> Int {
+  let rc = pion_fs_ops_stat(str_data_ptr(path), plen(path), 1, bytes_data_ptr(buf.rec))
+  let _ = buf.rec.length()
+  rc
+}
+
+/// `lstat` (a link describes itself) into `buf`; returns a raw status, no allocation.
+pub fn lstat_into(path : String, buf : StatBuf) -> Int {
+  let rc = pion_fs_ops_stat(str_data_ptr(path), plen(path), 0, bytes_data_ptr(buf.rec))
+  let _ = buf.rec.length()
+  rc
+}
+
+/// `stat(2)`: a link is followed.
+pub fn stat(path : String) -> Result[FileStat, FsError] {
+  let b = StatBuf::new()
+  let rc = stat_into(path, b)
+  if rc != 0 {
+    return Err(error_from_status(rc))
+  }
+  Ok(b.to_stat())
+}
+
+/// `lstat(2)`: a link describes itself.
+pub fn lstat(path : String) -> Result[FileStat, FsError] {
+  let b = StatBuf::new()
+  let rc = lstat_into(path, b)
+  if rc != 0 {
+    return Err(error_from_status(rc))
+  }
+  Ok(b.to_stat())
+}
+
+/// Node-style `realpath`: made absolute, `.`/`..` removed lexically, then every component
+/// lstat'ed from the root with a link replaced by its target; more than 256 links is
+/// `SymlinkLoop`. The components keep the spelling given.
+pub fn realpath(path : String) -> Result[String, FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_realpath(str_data_ptr(path), plen(path), o.len(), o.status())
+  let _ = path.length()
+  o.finish_string(p)
+}
+
+/// What a link points to (`InvalidInput` when the path is not a link).
+pub fn readlink(path : String) -> Result[String, FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_readlink(str_data_ptr(path), plen(path), o.len(), o.status())
+  let _ = path.length()
+  o.finish_string(p)
+}
+
+/// A symbolic link at `link` naming `target` (`is_dir` makes a directory link on Windows).
+pub fn symlink(target : String, link : String, is_dir : Bool = false) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_symlink(str_data_ptr(target), plen(target), str_data_ptr(link), plen(link), flag(is_dir))
+  let _ = target.length() + link.length()
+  status_unit(rc)
+}
+
+/// A hard link `to` of `from` (`AlreadyExists` when `to` exists).
+pub fn hard_link(from : String, to : String) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_hard_link(str_data_ptr(from), plen(from), str_data_ptr(to), plen(to))
+  let _ = from.length() + to.length()
+  status_unit(rc)
+}
+
+/// Sets the permission bits (`0..=0o7777`; Windows maps the owner write bit to read-only).
+pub fn chmod(path : String, mode : Int) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_chmod(str_data_ptr(path), plen(path), mode)
+  let _ = path.length()
+  status_unit(rc)
+}
+
+/// Sets access and modification times (signed fractional Unix ms); `nofollow` changes a link
+/// itself (Unix `utimensat(AT_SYMLINK_NOFOLLOW)`, Windows `FILE_FLAG_OPEN_REPARSE_POINT`).
+pub fn utimes(path : String, atime_ms : Double, mtime_ms : Double, nofollow : Bool = false) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_utimes(str_data_ptr(path), plen(path), atime_ms, mtime_ms, flag(nofollow))
+  let _ = path.length()
+  status_unit(rc)
+}
+
+/// Cuts a regular file to `size` in place (same inode); FIFOs and devices are `NotRegular`.
+pub fn truncate_in_place(path : String, size : Int64) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_truncate(str_data_ptr(path), plen(path), size)
+  let _ = path.length()
+  status_unit(rc)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Directories
+// ---------------------------------------------------------------------------------------------
+
+/// One directory entry (`mode` is filled by `read_dir_under_nofollow` only, else 0).
+#derive(Eq)
+pub val struct DirEntry {
+  name : String
+  kind : FileKind
+  mode : Int
+}
+
+// Builds the entries straight from the native frame (each name NUL-terminated, copied once into
+// its `String`), then frees the frame.
+fn take_dirents(p : Ptr, n : Int64) -> Array[DirEntry] {
+  // (a record is at least 14 bytes: an upper bound on the count, so the array never regrows)
+  let out : Array[DirEntry] = Array::with_capacity((n / 14L).to_int())
+  let mut at = 0L
+  while at + 12L < n {
+    let nl = ptr_read_i32(p, at)
+    let kind = kind_from(ptr_read_i32(p, at + 4L))
+    let mode = ptr_read_i32(p, at + 8L)
+    let next = at + 13L + nl.to_int64()
+    if nl < 0 || next > n {
+      break
+    }
+    out.push(DirEntry::{ name: cstr_to_str(ptr_offset(p, at + 12L)), kind, mode })
+    at = next
+  }
+  pion_fs_ops_free(p)
+  out
+}
+
+// Collects a listing frame (or its status) and frees the scratch.
+fn Outs::finish_dirents(self : Outs, p : Ptr) -> Result[Array[DirEntry], FsError] {
+  let n = ptr_read_i64(self.p, 0L)
+  let st = ptr_read_i32(self.p, 16L)
+  ptr_free(self.p)
+  if ptr_is_null(p) {
+    return Err(error_from_status(if st < 0 { st } else { E_NOMEM }))
+  }
+  Ok(take_dirents(p, n))
+}
+
+/// The entries of a directory (without `.` / `..`) with their kinds (links not followed).
+/// `sorted` orders them by name bytes (as Node's `readdirSync` / libuv); `false` keeps the order
+/// the filesystem gives.
+pub fn read_dir(path : String, sorted : Bool = true) -> Result[Array[DirEntry], FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_read_dir(str_data_ptr(path), plen(path), flag(sorted), o.len(), o.status())
+  let _ = path.length()
+  o.finish_dirents(p)
+}
+
+/// The number of entries `read_dir` would return, without building them (raw frame length).
+/// Returns the entry count or a negative status.
+pub fn read_dir_count_status(path : String, sorted : Bool = true) -> Int {
+  let o = Outs::new()
+  let p = pion_fs_ops_read_dir(str_data_ptr(path), plen(path), flag(sorted), o.len(), o.status())
+  let _ = path.length()
+  let n = ptr_read_i64(o.p, 0L)
+  let st = ptr_read_i32(o.p, 16L)
+  ptr_free(o.p)
+  if ptr_is_null(p) {
+    return if st < 0 { st } else { E_NOMEM }
+  }
+  let mut count = 0
+  let mut at = 0L
+  while at + 12L < n {
+    let nl = ptr_read_i32(p, at)
+    at = at + 13L + nl.to_int64()
+    count = count + 1
+  }
+  pion_fs_ops_free(p)
+  count
+}
+
+/// `mkdir -p`: creates `path` and its missing parents (`mode`, default 0755, before umask); an
+/// existing directory is success.
+pub fn mkdir_p(path : String, mode : Int = 0) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_mkdir(str_data_ptr(path), plen(path), mode, 1)
+  let _ = path.length()
+  status_unit(rc)
+}
+
+/// Creates one directory 0700, `AlreadyExists` if anything is there.
+pub fn mkdir_exclusive(path : String) -> Result[Unit, FsError] {
+  mkdir_mode(path, 448)
+}
+
+/// Creates one directory with `mode` (0 means 0700), `AlreadyExists` if anything is there.
+pub fn mkdir_mode(path : String, mode : Int) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_mkdir(str_data_ptr(path), plen(path), mode, 0)
+  let _ = path.length()
+  status_unit(rc)
+}
+
+/// Removes a file, link or empty directory; `recursive` removes a whole tree without following
+/// links inside it. Nothing there is success (`rm -f`).
+pub fn remove(path : String, recursive : Bool = false) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_remove(str_data_ptr(path), plen(path), flag(recursive))
+  let _ = path.length()
+  status_unit(rc)
+}
+
+/// Renames `from` to `to` (replacing it); `sync_dir` fsyncs both parent directories after.
+pub fn rename(from : String, to : String, sync_dir : Bool = false) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_rename(str_data_ptr(from), plen(from), str_data_ptr(to), plen(to), flag(sync_dir))
+  let _ = from.length() + to.length()
+  status_unit(rc)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whole files
+// ---------------------------------------------------------------------------------------------
+
+/// Reads a whole regular file (opened non-blocking, so a FIFO is `NotRegular` instead of
+/// hanging); more than `max_bytes` is `TooLarge`, never truncated.
+pub fn read_file(path : String, max_bytes : Int64 = 1073741824L) -> Result[Bytes, FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_read_file(str_data_ptr(path), plen(path), max_bytes, o.len(), o.status())
+  let _ = path.length()
+  o.finish_bytes(p)
+}
+
+/// Crash-safe replace of `path` with `data`: exclusive no-follow temporary in the same directory,
+/// explicit `fchmod(mode)` (`mode < 0` keeps `0666 & ~umask`), write + fsync, atomic rename, then
+/// with `sync_dir` an fsync of the parent directory (permission / unsupported errors there are
+/// ignored once the rename happened; EIO, ENOSPC, EDQUOT are returned).
+pub fn write_file_atomic(path : String, data : Bytes, mode : Int = -1, sync_dir : Bool = true) -> Result[Unit, FsError] {
+  status_unit(write_file_atomic_status(path, data, mode, sync_dir))
+}
+
+/// `write_file_atomic` returning the raw status (no allocation).
+pub fn write_file_atomic_status(path : String, data : Bytes, mode : Int, sync_dir : Bool) -> Int {
+  let rc = pion_fs_ops_write_file_atomic(
+    str_data_ptr(path),
+    plen(path),
+    bytes_data_ptr(data),
+    data.length().to_int64(),
+    mode,
+    flag(sync_dir),
+  )
+  let _ = path.length() + data.length()
+  rc
+}
+
+/// Rotates a log other processes append to once it is larger than `cap`: its last `keep` bytes
+/// (default `cap`) go to `<path>.1` (0600, through `<path>.1.tmp`) and `<path>` is truncated to 0
+/// in place, keeping its inode. `Ok(false)` when there was nothing to do.
+pub fn rotate_in_place(path : String, cap : Int64, keep : Int64 = -1L) -> Result[Bool, FsError] {
+  let k = if keep < 0L { cap } else { keep }
+  let rc = pion_fs_ops_rotate_in_place(str_data_ptr(path), plen(path), cap, k)
+  let _ = path.length()
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(rc == 1)
+  }
+}
+
+/// How `clone_file` made the copy.
+#derive(Eq)
+pub enum CloneKind {
+  /// Copy-on-write (APFS `clonefile`, Linux `FICLONE`): no data blocks copied.
+  Cow
+  /// A byte copy (only with `allow_copy_fallback`).
+  Copy
+}
+
+/// Clones regular file `from` to `to`; `from` is never followed. `excl` refuses an existing
+/// `to` (`AlreadyExists`), otherwise it is replaced atomically. Without `allow_copy_fallback` a
+/// filesystem without copy-on-write is `Unsupported` and nothing is left behind.
+pub fn clone_file(
+  from : String,
+  to : String,
+  excl : Bool = false,
+  allow_copy_fallback : Bool = true,
+) -> Result[CloneKind, FsError] {
+  let rc = clone_file_status(from, to, excl, allow_copy_fallback)
+  if rc == CLONE_COW {
+    Ok(CloneKind::Cow)
+  } else if rc == CLONE_COPY {
+    Ok(CloneKind::Copy)
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+/// `clone_file` returning `CLONE_COW`, `CLONE_COPY` or a negative status (no allocation).
+pub fn clone_file_status(from : String, to : String, excl : Bool, allow_copy_fallback : Bool) -> Int {
+  let rc = pion_fs_ops_clone_file(
+    str_data_ptr(from),
+    plen(from),
+    str_data_ptr(to),
+    plen(to),
+    flag(excl),
+    flag(allow_copy_fallback),
+  )
+  let _ = from.length() + to.length()
+  rc
+}
+
+// ---------------------------------------------------------------------------------------------
+// Root-confined no-follow operations
+// ---------------------------------------------------------------------------------------------
+
+/// What `read_under_nofollow` read: `data` from the requested offset and the file's `size`.
+pub struct UnderRead {
+  data : Bytes
+  size : Int64
+}
+
+fn read_under(root : String, rel : String, offset : Int64, max_bytes : Int64, flags : Int) -> Result[UnderRead, FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_read_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(rel),
+    plen(rel),
+    offset,
+    max_bytes,
+    flags,
+    o.len(),
+    o.size(),
+    o.status(),
+  )
+  let _ = root.length() + rel.length()
+  let size = ptr_read_i64(o.p, 8L)
+  match o.finish_bytes(p) {
+    Ok(b) => Ok(UnderRead::{ data: b, size })
+    Err(e) => Err(e)
+  }
+}
+
+/// Reads at most `max_bytes` from `offset` of the regular file `rel` under `root`. `rel` is
+/// relative (no empty, `.` or `..` component; `/` or `\` separated); no component of it, nor
+/// `root` itself, is followed if it is a link (`SymlinkLoop`); a FIFO is `NotRegular` without
+/// blocking; `offset` past the end is `InvalidInput`.
+pub fn read_under_nofollow(
+  root : String,
+  rel : String,
+  offset : Int64 = 0L,
+  max_bytes : Int64 = 1073741824L,
+) -> Result[UnderRead, FsError] {
+  read_under(root, rel, offset, max_bytes, 0)
+}
+
+/// `read_under_nofollow` refusing a file with no group/other permission bits
+/// (`PermissionDenied`), as the descriptor it opened says.
+pub fn read_public_under_nofollow(
+  root : String,
+  rel : String,
+  offset : Int64 = 0L,
+  max_bytes : Int64 = 1073741824L,
+) -> Result[UnderRead, FsError] {
+  read_under(root, rel, offset, max_bytes, 1)
+}
+
+/// Opens or creates (`mode`, 0 means 0600; missing parents made 0755) the file `rel` under `root`
+/// and writes `data` at `offset` (at most its current size); `truncate_end` cuts it after.
+pub fn write_under_nofollow(
+  root : String,
+  rel : String,
+  data : Bytes,
+  offset : Int64 = 0L,
+  mode : Int = 0,
+  truncate_end : Bool = false,
+) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_write_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(rel),
+    plen(rel),
+    bytes_data_ptr(data),
+    data.length().to_int64(),
+    offset,
+    mode,
+    flag(truncate_end),
+  )
+  let _ = root.length() + rel.length() + data.length()
+  status_unit(rc)
+}
+
+/// Creates an empty file exclusively (`AlreadyExists`), missing parents made 0755.
+pub fn create_excl_under_nofollow(root : String, rel : String, mode : Int = 0) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_create_excl_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), mode)
+  let _ = root.length() + rel.length()
+  status_unit(rc)
+}
+
+/// Writes `data` at `offset` of an existing regular file; `sync` fsyncs it after.
+pub fn write_at_under_nofollow(
+  root : String,
+  rel : String,
+  data : Bytes,
+  offset : Int64,
+  sync : Bool = false,
+) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_write_at_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(rel),
+    plen(rel),
+    bytes_data_ptr(data),
+    data.length().to_int64(),
+    offset,
+    flag(sync),
+  )
+  let _ = root.length() + rel.length() + data.length()
+  status_unit(rc)
+}
+
+/// Moves regular file `src` to `dst` (both under `root`) only if `dst` does not exist
+/// (`AlreadyExists`): macOS `renameatx_np(RENAME_EXCL)`, Linux `renameat2(RENAME_NOREPLACE)`
+/// (`linkat` + `unlinkat` where unsupported), Windows `MoveFileExW` without replace.
+pub fn publish_noreplace_under_nofollow(root : String, src : String, dst : String) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_publish_noreplace_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(src),
+    plen(src),
+    str_data_ptr(dst),
+    plen(dst),
+  )
+  let _ = root.length() + src.length() + dst.length()
+  status_unit(rc)
+}
+
+/// Moves regular file `src` over `dst` (which must be absent or a regular file, never a link).
+pub fn publish_replace_under_nofollow(root : String, src : String, dst : String) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_publish_replace_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(src),
+    plen(src),
+    str_data_ptr(dst),
+    plen(dst),
+  )
+  let _ = root.length() + src.length() + dst.length()
+  status_unit(rc)
+}
+
+/// Atomic temp + fsync + rename of `rel` inside its confined parent (`mode`, 0 means 0600).
+pub fn write_atomic_under_nofollow(root : String, rel : String, data : Bytes, mode : Int = 0) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_write_atomic_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(rel),
+    plen(rel),
+    bytes_data_ptr(data),
+    data.length().to_int64(),
+    mode,
+  )
+  let _ = root.length() + rel.length() + data.length()
+  status_unit(rc)
+}
+
+/// Removes the file or link `rel` (a directory is `IsDirectory`).
+pub fn unlink_under_nofollow(root : String, rel : String) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_unlink_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel))
+  let _ = root.length() + rel.length()
+  status_unit(rc)
+}
+
+/// Removes the empty directory `rel` (`NotEmpty`, `NotDirectory`, `SymlinkLoop` for a link).
+pub fn rmdir_under_nofollow(root : String, rel : String) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_rmdir_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel))
+  let _ = root.length() + rel.length()
+  status_unit(rc)
+}
+
+/// Creates the directory `rel` if missing, then sets its mode (no-follow `fchmod`).
+pub fn ensure_dir_mode_under_nofollow(root : String, rel : String, mode : Int) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_ensure_dir_mode_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), mode)
+  let _ = root.length() + rel.length()
+  status_unit(rc)
+}
+
+/// Lists the directory `rel` under `root` (`""` lists the root), sorted by name bytes, each
+/// entry lstat'ed on the one directory descriptor (kind and mode).
+pub fn read_dir_under_nofollow(root : String, rel : String) -> Result[Array[DirEntry], FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_read_dir_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), o.len(), o.status())
+  let _ = root.length() + rel.length()
+  o.finish_dirents(p)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streaming file handles
+// ---------------------------------------------------------------------------------------------
+
+/// An open regular file. Copies share the same native handle; `close` drains reads and writes in
+/// flight on other threads first, and every later use returns `Err(BadHandle)`.
+pub val struct File {
+  priv handle : Int64
+  priv opened_size : Int64
+}
+
+fn file_from(h : Int64) -> Result[File, FsError] {
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(File::{ handle: h, opened_size: pion_fs_ops_file_size_at_open(h) })
+}
+
+/// Opens a regular file read-only (`nofollow` refuses a final link with `SymlinkLoop`).
+pub fn open_ro(path : String, nofollow : Bool = true) -> Result[File, FsError] {
+  let h = pion_fs_ops_open_ro(str_data_ptr(path), plen(path), flag(nofollow), ptr_null())
+  let _ = path.length()
+  file_from(h)
+}
+
+/// Opens regular file `rel` under `root` read-only, never through a link.
+pub fn open_ro_under_nofollow(root : String, rel : String) -> Result[File, FsError] {
+  let h = pion_fs_ops_open_ro_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), ptr_null())
+  let _ = root.length() + rel.length()
+  file_from(h)
+}
+
+/// Creates `rel` under `root` exclusively (`mode`, 0 means 0600; parents made 0755) and returns a
+/// read-write handle.
+pub fn create_excl_open_under_nofollow(root : String, rel : String, mode : Int = 0) -> Result[File, FsError] {
+  let h = pion_fs_ops_create_excl_open_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), mode)
+  let _ = root.length() + rel.length()
+  file_from(h)
+}
+
+/// The file's size when it was opened.
+pub fn File::size_at_open(self : File) -> Int64 {
+  self.opened_size
+}
+
+/// Reads up to `len` bytes (default: the whole buffer) at 64-bit `offset` into the start of
+/// `buf`; the count is short only at end of file. Returns the count or a negative status (no
+/// allocation).
+pub fn File::pread_status(self : File, buf : Bytes, offset : Int64, len : Int = -1) -> Int64 {
+  let n = if len < 0 || len > buf.length() { buf.length() } else { len }
+  let rc = pion_fs_ops_file_pread(self.handle, bytes_data_ptr(buf), n.to_int64(), offset)
+  let _ = buf.length()
+  rc
+}
+
+/// `pread_status` as a `Result`.
+pub fn File::pread(self : File, buf : Bytes, offset : Int64, len : Int = -1) -> Result[Int, FsError] {
+  let rc = self.pread_status(buf, offset, len=len)
+  if rc < 0L {
+    Err(error_from_status(rc.to_int()))
+  } else {
+    Ok(rc.to_int())
+  }
+}
+
+/// Reads up to `len` bytes at `offset` into new `Bytes` (shorter at end of file).
+pub fn File::read_at(self : File, offset : Int64, len : Int) -> Result[Bytes, FsError] {
+  if len < 0 {
+    return Err(FsError::InvalidInput)
+  }
+  let buf = Bytes::new(len)
+  match self.pread(buf, offset) {
+    Ok(n) => {
+      if n == len {
+        Ok(buf)
+      } else {
+        Ok(buf.slice(0, n))
+      }
+    }
+    Err(e) => Err(e)
+  }
+}
+
+/// Writes all of `data` at `offset` (read-write handles only; a read-only one is `BadHandle`).
+pub fn File::pwrite(self : File, data : Bytes, offset : Int64) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_file_pwrite(self.handle, bytes_data_ptr(data), data.length().to_int64(), offset)
+  let _ = data.length()
+  status_unit(rc)
+}
+
+/// Flushes the file to stable storage.
+pub fn File::fsync(self : File) -> Result[Unit, FsError] {
+  status_unit(pion_fs_ops_file_fsync(self.handle))
+}
+
+/// The file's current size.
+pub fn File::size(self : File) -> Result[Int64, FsError] {
+  let rc = pion_fs_ops_file_size(self.handle)
+  if rc < 0L {
+    Err(error_from_status(rc.to_int()))
+  } else {
+    Ok(rc)
+  }
+}
+
+/// Closes the file after operations in flight on other threads finish.
+pub fn File::close(self : File) -> Result[Unit, FsError] {
+  status_unit(pion_fs_ops_file_close(self.handle))
+}
+
+/// `close` returning the raw status.
+pub fn File::close_status(self : File) -> Int {
+  pion_fs_ops_file_close(self.handle)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cross-process advisory locks
+// ---------------------------------------------------------------------------------------------
+
+/// A held advisory lock (`flock` / `LockFileEx`), released by `unlock` or when the process exits.
+pub val struct FileLock {
+  priv handle : Int64
+}
+
+fn lock_from(h : Int64) -> Result[Option[FileLock], FsError] {
+  if h > 0L {
+    Ok(Some(FileLock::{ handle: h }))
+  } else if h == E_BUSY.to_int64() {
+    Ok(None)
+  } else {
+    Err(error_from_status(h.to_int()))
+  }
+}
+
+/// Tries to take an exclusive lock without blocking: `Ok(None)` while another holder has it.
+/// `nofollow` refuses a link and anything but a regular file; `create` makes a missing lock
+/// file 0600 (otherwise `NotFound`).
+pub fn flock_try_exclusive(path : String, nofollow : Bool = true, create : Bool = false) -> Result[Option[FileLock], FsError] {
+  let h = pion_fs_ops_flock_try_exclusive(str_data_ptr(path), plen(path), flag(nofollow), flag(create))
+  let _ = path.length()
+  lock_from(h)
+}
+
+/// Tries to take a shared lock on an existing regular file without blocking, never through a
+/// link: `Ok(None)` while an exclusive holder has it.
+pub fn flock_try_shared_nofollow(path : String) -> Result[Option[FileLock], FsError] {
+  let h = pion_fs_ops_flock_try_shared(str_data_ptr(path), plen(path))
+  let _ = path.length()
+  lock_from(h)
+}
+
+/// Releases the lock (a second call is `BadHandle`).
+pub fn FileLock::unlock(self : FileLock) -> Result[Unit, FsError] {
+  status_unit(pion_fs_ops_flock_unlock(self.handle))
+}
+
+/// `unlock` returning the raw status.
+pub fn FileLock::unlock_status(self : FileLock) -> Int {
+  pion_fs_ops_flock_unlock(self.handle)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clock
+// ---------------------------------------------------------------------------------------------
+
+/// Monotonic clock in nanoseconds (benchmarks, timeouts).
+pub fn monotonic_ns() -> Int64 {
+  pion_fs_ops_monotonic_ns()
+}

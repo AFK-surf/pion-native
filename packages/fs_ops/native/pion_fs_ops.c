@@ -1,0 +1,4473 @@
+// Cross-platform C11 FFI bridge for operating-system filesystem primitives (see pion_fs_ops.h).
+//
+// Handle safety: handles are `generation << 16 | (slot + 1)`; each slot carries one atomic word
+// `generation << 17 | closing << 16 | inflight` so the hot path validates and pins a handle with a
+// single compare-and-swap. `close` sets `closing` under `g_table_lock`, waits on the table
+// condition variable until `inflight` drains, then closes the descriptor. Slots retire instead
+// of wrapping their generation. A slot also records its kind (read-only file, read-write file,
+// lock) so a handle of one kind is never accepted where another is expected.
+//
+// Confinement: every `*_under` entry point opens `root` (O_DIRECTORY | O_NOFOLLOW) and then each
+// directory component of `rel` with `openat(.., O_DIRECTORY | O_NOFOLLOW)`, acting only through
+// the last directory descriptor and the leaf name, so neither a link nor a concurrent rename of
+// an ancestor can redirect the operation outside `root`. Windows holds a handle on every parent
+// (no FILE_SHARE_DELETE, FILE_FLAG_OPEN_REPARSE_POINT) for the duration of the operation and
+// refuses reparse points.
+
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if (defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)) && \
+    !defined(__BSD_VISIBLE)
+#define __BSD_VISIBLE 1
+#endif
+
+#include "pion_fs_ops.h"
+
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ---------------------------------------------------------------------------------------------
+// Platform layer: locks, atomics
+// ---------------------------------------------------------------------------------------------
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#include <bcrypt.h>
+
+typedef HANDLE pion_fs_ops_fd_t;
+#define PION_FS_OPS_BAD_FD INVALID_HANDLE_VALUE
+typedef SRWLOCK pion_fs_ops_lock_t;
+typedef CONDITION_VARIABLE pion_fs_ops_cond_t;
+#define PION_FS_OPS_LOCK_INIT SRWLOCK_INIT
+#define PION_FS_OPS_COND_INIT CONDITION_VARIABLE_INIT
+static void pion_fs_ops_lock(pion_fs_ops_lock_t *l) { AcquireSRWLockExclusive(l); }
+static void pion_fs_ops_unlock(pion_fs_ops_lock_t *l) { ReleaseSRWLockExclusive(l); }
+static void pion_fs_ops_cond_wait(pion_fs_ops_cond_t *c, pion_fs_ops_lock_t *l) { SleepConditionVariableSRW(c, l, INFINITE, 0); }
+static void pion_fs_ops_cond_broadcast(pion_fs_ops_cond_t *c) { WakeAllConditionVariable(c); }
+
+#else // POSIX
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/attr.h>
+#include <sys/clonefile.h>
+#endif
+#if defined(__linux__)
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#endif
+
+typedef int pion_fs_ops_fd_t;
+#define PION_FS_OPS_BAD_FD (-1)
+typedef pthread_mutex_t pion_fs_ops_lock_t;
+typedef pthread_cond_t pion_fs_ops_cond_t;
+#define PION_FS_OPS_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+#define PION_FS_OPS_COND_INIT PTHREAD_COND_INITIALIZER
+static void pion_fs_ops_lock(pion_fs_ops_lock_t *l) { pthread_mutex_lock(l); }
+static void pion_fs_ops_unlock(pion_fs_ops_lock_t *l) { pthread_mutex_unlock(l); }
+static void pion_fs_ops_cond_wait(pion_fs_ops_cond_t *c, pion_fs_ops_lock_t *l) { pthread_cond_wait(c, l); }
+static void pion_fs_ops_cond_broadcast(pion_fs_ops_cond_t *c) { pthread_cond_broadcast(c); }
+
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
+
+#endif // _WIN32
+
+#if defined(_MSC_VER) && !defined(__clang__)
+static uint64_t a_load64(volatile uint64_t *p) {
+    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+}
+static void a_store64(volatile uint64_t *p, uint64_t v) { InterlockedExchange64((volatile LONG64 *)p, (LONG64)v); }
+static int a_cas64(volatile uint64_t *p, uint64_t *expected, uint64_t desired) {
+    LONG64 prev = InterlockedCompareExchange64((volatile LONG64 *)p, (LONG64)desired, (LONG64)*expected);
+    if ((uint64_t)prev == *expected) {
+        return 1;
+    }
+    *expected = (uint64_t)prev;
+    return 0;
+}
+static uint64_t a_fetch_sub64(volatile uint64_t *p, uint64_t v) {
+    return (uint64_t)InterlockedExchangeAdd64((volatile LONG64 *)p, -(LONG64)v);
+}
+static uint64_t a_fetch_add64(volatile uint64_t *p, uint64_t v) {
+    return (uint64_t)InterlockedExchangeAdd64((volatile LONG64 *)p, (LONG64)v);
+}
+#else
+static uint64_t a_load64(volatile uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static void a_store64(volatile uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static int a_cas64(volatile uint64_t *p, uint64_t *expected, uint64_t desired) {
+    return __atomic_compare_exchange_n(p, expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static uint64_t a_fetch_sub64(volatile uint64_t *p, uint64_t v) { return __atomic_fetch_sub(p, v, __ATOMIC_ACQ_REL); }
+static uint64_t a_fetch_add64(volatile uint64_t *p, uint64_t v) { return __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// Handle table
+// ---------------------------------------------------------------------------------------------
+
+#define PION_FS_OPS_MAX_HANDLES  16384u
+#define PION_FS_OPS_MAX_GEN      (((uint64_t)1u << 47) - 1u)
+#define PION_FS_OPS_ST_CLOSING   ((uint64_t)1u << 16)
+#define PION_FS_OPS_ST_INFLIGHT  ((uint64_t)0xFFFFu)
+#define PION_FS_OPS_ST_GEN_SHIFT 17
+
+#define KIND_RO   1
+#define KIND_RW   2
+#define KIND_LOCK 3
+
+typedef struct pion_fs_ops_slot {
+    volatile uint64_t state; // generation << 17 | closing << 16 | inflight
+    pion_fs_ops_fd_t fd;
+    int32_t kind;            // KIND_*
+    int64_t opened_size;     // size when opened (files)
+    uint64_t gen;            // last generation handed out (g_table_lock)
+    uint8_t in_use;          // g_table_lock
+    uint8_t retired;         // g_table_lock
+} pion_fs_ops_slot_t;
+
+static pion_fs_ops_lock_t g_table_lock = PION_FS_OPS_LOCK_INIT;
+static pion_fs_ops_cond_t g_table_cond = PION_FS_OPS_COND_INIT;
+static pion_fs_ops_slot_t g_slots[PION_FS_OPS_MAX_HANDLES];
+// Lowest slot index that may be free (a hint only; publish scans from it under g_table_lock).
+static uint32_t g_free_hint = 0;
+
+static int64_t encode_handle(uint32_t slot, uint64_t gen) { return (int64_t)((gen << 16) | (uint64_t)(slot + 1u)); }
+
+static int decode_handle(int64_t h, uint32_t *out_slot, uint64_t *out_gen) {
+    if (h <= 0) {
+        return 0;
+    }
+    uint64_t u = (uint64_t)h;
+    uint32_t raw_slot = (uint32_t)(u & 0xFFFFu);
+    uint64_t gen = u >> 16;
+    if (raw_slot == 0 || raw_slot > PION_FS_OPS_MAX_HANDLES || gen == 0 || gen > PION_FS_OPS_MAX_GEN) {
+        return 0;
+    }
+    *out_slot = raw_slot - 1u;
+    *out_gen = gen;
+    return 1;
+}
+
+// Pins a live handle of one of the kinds in `kinds` (bit mask of 1 << KIND_*), one CAS.
+static pion_fs_ops_slot_t *acquire(int64_t h, int kinds) {
+    uint32_t idx = 0;
+    uint64_t gen = 0;
+    if (!decode_handle(h, &idx, &gen)) {
+        return NULL;
+    }
+    pion_fs_ops_slot_t *s = &g_slots[idx];
+    uint64_t st = a_load64(&s->state);
+    for (;;) {
+        if ((st >> PION_FS_OPS_ST_GEN_SHIFT) != gen || (st & PION_FS_OPS_ST_CLOSING) != 0 ||
+            (st & PION_FS_OPS_ST_INFLIGHT) == PION_FS_OPS_ST_INFLIGHT) {
+            return NULL;
+        }
+        if (a_cas64(&s->state, &st, st + 1u)) {
+            break;
+        }
+    }
+    // `kind` is written before the generation is published (release) and never changes while
+    // the slot holds this generation, so it is stable once pinned.
+    if ((kinds & (1 << s->kind)) == 0) {
+        uint64_t prev = a_fetch_sub64(&s->state, 1u);
+        if ((prev & PION_FS_OPS_ST_CLOSING) != 0 && (prev & PION_FS_OPS_ST_INFLIGHT) == 1u) {
+            pion_fs_ops_lock(&g_table_lock);
+            pion_fs_ops_cond_broadcast(&g_table_cond);
+            pion_fs_ops_unlock(&g_table_lock);
+        }
+        return NULL;
+    }
+    return s;
+}
+
+static void release(pion_fs_ops_slot_t *s) {
+    uint64_t prev = a_fetch_sub64(&s->state, 1u);
+    if ((prev & PION_FS_OPS_ST_CLOSING) != 0 && (prev & PION_FS_OPS_ST_INFLIGHT) == 1u) {
+        // The closer re-reads `inflight` under g_table_lock before waiting, so broadcasting
+        // under the same lock after the decrement cannot lose the wakeup.
+        pion_fs_ops_lock(&g_table_lock);
+        pion_fs_ops_cond_broadcast(&g_table_cond);
+        pion_fs_ops_unlock(&g_table_lock);
+    }
+}
+
+int64_t pion_fs_ops_file_size_at_open(int64_t handle) {
+    pion_fs_ops_slot_t *s = acquire(handle, (1 << KIND_RO) | (1 << KIND_RW));
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    int64_t v = s->opened_size;
+    release(s);
+    return v;
+}
+
+// Publishes `fd` as a new handle of `kind`, or returns PION_FS_OPS_E_TABLE_FULL (caller closes fd).
+static int64_t publish(pion_fs_ops_fd_t fd, int32_t kind, int64_t opened_size) {
+    int64_t handle = PION_FS_OPS_E_TABLE_FULL;
+    pion_fs_ops_lock(&g_table_lock);
+    for (uint32_t n = 0; n < PION_FS_OPS_MAX_HANDLES; n++) {
+        uint32_t i = (g_free_hint + n) % PION_FS_OPS_MAX_HANDLES;
+        pion_fs_ops_slot_t *s = &g_slots[i];
+        if (s->in_use || s->retired) {
+            continue;
+        }
+        uint64_t gen = s->gen + 1u;
+        s->gen = gen;
+        s->fd = fd;
+        s->kind = kind;
+        s->opened_size = opened_size;
+        s->in_use = 1;
+        a_store64(&s->state, gen << PION_FS_OPS_ST_GEN_SHIFT);
+        handle = encode_handle(i, gen);
+        g_free_hint = (i + 1u) % PION_FS_OPS_MAX_HANDLES;
+        break;
+    }
+    pion_fs_ops_unlock(&g_table_lock);
+    return handle;
+}
+
+// Marks the slot closing, drains in-flight operations and detaches its descriptor.
+static int32_t retire_handle(int64_t h, int kinds, pion_fs_ops_fd_t *out_fd) {
+    uint32_t idx = 0;
+    uint64_t gen = 0;
+    if (!decode_handle(h, &idx, &gen)) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    pion_fs_ops_slot_t *s = &g_slots[idx];
+    pion_fs_ops_lock(&g_table_lock);
+    uint64_t st = a_load64(&s->state);
+    for (;;) {
+        if (!s->in_use || (st >> PION_FS_OPS_ST_GEN_SHIFT) != gen || (st & PION_FS_OPS_ST_CLOSING) != 0 ||
+            (kinds & (1 << s->kind)) == 0) {
+            pion_fs_ops_unlock(&g_table_lock);
+            return PION_FS_OPS_E_BAD_HANDLE;
+        }
+        if (a_cas64(&s->state, &st, st | PION_FS_OPS_ST_CLOSING)) {
+            break;
+        }
+    }
+    while ((a_load64(&s->state) & PION_FS_OPS_ST_INFLIGHT) != 0) {
+        pion_fs_ops_cond_wait(&g_table_cond, &g_table_lock);
+    }
+    *out_fd = s->fd;
+    s->fd = PION_FS_OPS_BAD_FD;
+    s->in_use = 0;
+    if (gen >= PION_FS_OPS_MAX_GEN) {
+        s->retired = 1;
+    } else if (idx < g_free_hint) {
+        g_free_hint = idx;
+    }
+    pion_fs_ops_unlock(&g_table_lock);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------------------------
+
+static void set64(int64_t *p, int64_t v) {
+    if (p != NULL) {
+        *p = v;
+    }
+}
+static void set32(int32_t *p, int32_t v) {
+    if (p != NULL) {
+        *p = v;
+    }
+}
+
+// A path argument: non-NULL, 1..=65535 bytes, NUL exactly at p[len].
+static int path_ok(const char *p, int64_t len) {
+    return p != NULL && len > 0 && len <= 65535 && memchr(p, 0, (size_t)len) == NULL && p[len] == 0;
+}
+// A relative path argument may be empty (read_dir_under lists the root).
+static int rel_ok(const char *p, int64_t len) {
+    return p != NULL && len >= 0 && len <= 65535 && (len == 0 || memchr(p, 0, (size_t)len) == NULL) && p[len] == 0;
+}
+
+static void *dup_bytes(const void *data, size_t len, int64_t *out_len) {
+    char *out = (char *)malloc(len + 1u);
+    if (out == NULL) {
+        set64(out_len, 0);
+        return NULL;
+    }
+    if (len > 0) {
+        memcpy(out, data, len);
+    }
+    out[len] = 0;
+    set64(out_len, (int64_t)len);
+    return out;
+}
+
+static int is_sep(char c) { return c == '/' || c == '\\'; }
+
+// Splits `rel` into components, rejecting absolute paths and empty / `.` / `..` components
+// (empty runs between separators are skipped). Fills offsets/lengths; returns the count or -1.
+#define PION_FS_OPS_MAX_DEPTH 128
+static int split_rel(const char *rel, int64_t len, int64_t *offs, int64_t *lens) {
+    if (len <= 0 || is_sep(rel[0])) {
+        return -1;
+    }
+    int n = 0;
+    int64_t i = 0;
+    while (i < len) {
+        while (i < len && is_sep(rel[i])) {
+            i++;
+        }
+        if (i >= len) {
+            break;
+        }
+        int64_t s = i;
+        while (i < len && !is_sep(rel[i])) {
+            i++;
+        }
+        int64_t l = i - s;
+        if (l == 0 || l > 255 || (l == 1 && rel[s] == '.') || (l == 2 && rel[s] == '.' && rel[s + 1] == '.')) {
+            return -1;
+        }
+#if defined(_WIN32)
+        if (memchr(rel + s, ':', (size_t)l) != NULL) {
+            return -1;
+        }
+#endif
+        if (n >= PION_FS_OPS_MAX_DEPTH) {
+            return -1;
+        }
+        offs[n] = s;
+        lens[n] = l;
+        n++;
+    }
+    return n > 0 ? n : -1;
+}
+
+typedef struct dirent_rec {
+    size_t name_off;  // into dir_list_t.arena
+    const char *name; // arena + name_off, set once the arena stops growing
+    int32_t name_len;
+    int32_t kind;
+    uint32_t mode;
+} dirent_rec_t;
+
+// Entries plus one arena holding every name back to back (one allocation per growth, never
+// one per entry).
+typedef struct dir_list {
+    dirent_rec_t *items;
+    size_t count;
+    size_t cap;
+    char *arena;
+    size_t arena_len;
+    size_t arena_cap;
+} dir_list_t;
+
+static int dir_list_push(dir_list_t *l, const char *name, size_t name_len, int32_t kind, uint32_t mode) {
+    if (name_len > INT32_MAX - 64) {
+        return 0;
+    }
+    if (l->count == l->cap) {
+        size_t cap = l->cap == 0 ? 64 : l->cap * 2;
+        dirent_rec_t *n = (dirent_rec_t *)realloc(l->items, cap * sizeof(*n));
+        if (n == NULL) {
+            return 0;
+        }
+        l->items = n;
+        l->cap = cap;
+    }
+    if (l->arena_len + name_len > l->arena_cap) {
+        size_t cap = l->arena_cap == 0 ? 4096 : l->arena_cap;
+        while (cap < l->arena_len + name_len) {
+            cap *= 2;
+        }
+        char *n = (char *)realloc(l->arena, cap);
+        if (n == NULL) {
+            return 0;
+        }
+        l->arena = n;
+        l->arena_cap = cap;
+    }
+    memcpy(l->arena + l->arena_len, name, name_len);
+    l->items[l->count].name_off = l->arena_len;
+    l->items[l->count].name_len = (int32_t)name_len;
+    l->items[l->count].kind = kind;
+    l->items[l->count].mode = mode;
+    l->arena_len += name_len;
+    l->count++;
+    return 1;
+}
+
+static void dir_list_free(dir_list_t *l) {
+    free(l->items);
+    free(l->arena);
+    memset(l, 0, sizeof(*l));
+}
+
+// Name-byte ordering without qsort: glibc's qsort (indirect calls, merge buffer) cost more than
+// the readdir loop itself on 1,000 entries. Entries are sorted as compact 16-byte keys whose
+// first word is the name's first 8 bytes big-endian (one integer compare decides most pairs),
+// with an inlined introsort (median-of-3 quicksort, insertion sort below 16, heapsort past the
+// depth limit).
+typedef struct sort_key {
+    uint64_t prefix;
+    uint32_t idx;
+} sort_key_t;
+
+static int key_less(const sort_key_t *a, const sort_key_t *b, const dirent_rec_t *items) {
+    if (a->prefix != b->prefix) {
+        return a->prefix < b->prefix;
+    }
+    const dirent_rec_t *x = &items[a->idx];
+    const dirent_rec_t *y = &items[b->idx];
+    if (x->name_len <= 8 || y->name_len <= 8) {
+        return x->name_len < y->name_len; // equal 8-byte prefixes, one name ends there
+    }
+    int32_t n = (x->name_len < y->name_len ? x->name_len : y->name_len) - 8;
+    int c = memcmp(x->name + 8, y->name + 8, (size_t)n);
+    if (c != 0) {
+        return c < 0;
+    }
+    return x->name_len < y->name_len;
+}
+
+static void key_swap(sort_key_t *a, sort_key_t *b) {
+    sort_key_t t = *a;
+    *a = *b;
+    *b = t;
+}
+
+static void key_sift(sort_key_t *k, size_t start, size_t n, const dirent_rec_t *items) {
+    size_t root = start;
+    for (;;) {
+        size_t child = 2 * root + 1;
+        if (child >= n) {
+            return;
+        }
+        if (child + 1 < n && key_less(&k[child], &k[child + 1], items)) {
+            child++;
+        }
+        if (!key_less(&k[root], &k[child], items)) {
+            return;
+        }
+        key_swap(&k[root], &k[child]);
+        root = child;
+    }
+}
+
+static void key_introsort(sort_key_t *k, size_t n, int depth, const dirent_rec_t *items) {
+    while (n > 16) {
+        if (depth-- == 0) {
+            for (size_t i = n / 2; i-- > 0;) {
+                key_sift(k, i, n, items);
+            }
+            for (size_t end = n - 1; end > 0; end--) {
+                key_swap(&k[0], &k[end]);
+                key_sift(k, 0, end, items);
+            }
+            return;
+        }
+        size_t mid = n / 2;
+        if (key_less(&k[mid], &k[0], items)) {
+            key_swap(&k[mid], &k[0]);
+        }
+        if (key_less(&k[n - 1], &k[0], items)) {
+            key_swap(&k[n - 1], &k[0]);
+        }
+        if (key_less(&k[n - 1], &k[mid], items)) {
+            key_swap(&k[n - 1], &k[mid]);
+        }
+        sort_key_t pivot = k[mid];
+        size_t i = 0, j = n - 1;
+        for (;;) {
+            while (key_less(&k[i], &pivot, items)) {
+                i++;
+            }
+            while (key_less(&pivot, &k[j], items)) {
+                j--;
+            }
+            if (i >= j) {
+                break;
+            }
+            key_swap(&k[i], &k[j]);
+            i++;
+            j--;
+        }
+        // Recurse into the smaller side, loop on the larger (bounded stack).
+        size_t left = j + 1;
+        if (left < n - left) {
+            key_introsort(k, left, depth, items);
+            k += left;
+            n -= left;
+        } else {
+            key_introsort(k + left, n - left, depth, items);
+            n = left;
+        }
+    }
+    for (size_t i = 1; i < n; i++) {
+        sort_key_t v = k[i];
+        size_t j = i;
+        while (j > 0 && key_less(&v, &k[j - 1], items)) {
+            k[j] = k[j - 1];
+            j--;
+        }
+        k[j] = v;
+    }
+}
+
+static void put_i32(uint8_t *p, int32_t v) { memcpy(p, &v, 4); }
+static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_i64(uint8_t *p, int64_t v) { memcpy(p, &v, 8); }
+static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static void put_f64(uint8_t *p, double v) { memcpy(p, &v, 8); }
+
+// Serializes (and frees) a listing into one malloc'd frame: per entry a 12-byte header, the
+// name and a NUL (so the Pion side copies each name straight out of native memory).
+static void *dir_list_finish(dir_list_t *l, int sorted, int64_t *out_len, int32_t *out_status) {
+    sort_key_t *keys = NULL;
+    for (size_t i = 0; i < l->count; i++) {
+        l->items[i].name = l->arena + l->items[i].name_off;
+    }
+    if (sorted && l->count > 1) {
+        if (l->count > UINT32_MAX || (keys = (sort_key_t *)malloc(l->count * sizeof(sort_key_t))) == NULL) {
+            dir_list_free(l);
+            set32(out_status, PION_FS_OPS_E_NOMEM);
+            return NULL;
+        }
+        for (size_t i = 0; i < l->count; i++) {
+            const unsigned char *nm = (const unsigned char *)l->items[i].name;
+            int32_t nl = l->items[i].name_len;
+            uint64_t pfx = 0;
+            for (int b = 0; b < 8; b++) {
+                pfx = (pfx << 8) | (b < nl ? nm[b] : 0u);
+            }
+            keys[i].prefix = pfx;
+            keys[i].idx = (uint32_t)i;
+        }
+        int depth = 0;
+        for (size_t n = l->count; n > 1; n >>= 1) {
+            depth += 2;
+        }
+        key_introsort(keys, l->count, depth, l->items);
+    }
+    size_t bytes = l->count * (PION_FS_OPS_DIRENT_HEADER + 1) + l->arena_len;
+    uint8_t *out = (uint8_t *)malloc(bytes == 0 ? 1 : bytes);
+    if (out == NULL) {
+        free(keys);
+        dir_list_free(l);
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    size_t at = 0;
+    for (size_t i = 0; i < l->count; i++) {
+        dirent_rec_t *e = &l->items[keys != NULL ? keys[i].idx : i];
+        put_i32(out + at, e->name_len);
+        put_i32(out + at + 4, e->kind);
+        put_u32(out + at + 8, e->mode);
+        memcpy(out + at + PION_FS_OPS_DIRENT_HEADER, e->name, (size_t)e->name_len);
+        out[at + PION_FS_OPS_DIRENT_HEADER + (size_t)e->name_len] = 0;
+        at += PION_FS_OPS_DIRENT_HEADER + (size_t)e->name_len + 1;
+    }
+    free(keys);
+    set64(out_len, (int64_t)at);
+    set32(out_status, 0);
+    dir_list_free(l);
+    return out;
+}
+
+// Signed fractional Unix milliseconds (sec * 1e3 + nsec / 1e6, as Node/libuv report them).
+static double ts_ms(int64_t sec, int64_t nsec) { return (double)sec * 1e3 + (double)nsec / 1e6; }
+
+// Splits milliseconds into floor seconds + nanoseconds in [0, 1e9).
+static int ms_split(double ms, int64_t *sec, int64_t *nsec) {
+    // (no libm: floor and round by hand; NaN fails both comparisons)
+    if (!(ms <= 9.0e15 && ms >= -9.0e15)) {
+        return 0;
+    }
+    double q = ms / 1000.0;
+    int64_t s = (int64_t)q;
+    if ((double)s > q) {
+        s -= 1;
+    }
+    double frac_ns = (ms - (double)s * 1000.0) * 1000000.0;
+    int64_t ns = (int64_t)(frac_ns + 0.5);
+    if (ns >= 1000000000) {
+        s += 1;
+        ns -= 1000000000;
+    } else if (ns < 0) {
+        s -= 1;
+        ns += 1000000000;
+    }
+    *sec = s;
+    *nsec = ns;
+    return 1;
+}
+
+static uint64_t g_rand_counter = 0;
+
+#if !defined(_WIN32)
+// =============================================================================================
+// POSIX implementation
+// =============================================================================================
+
+static int32_t map_errno(int e) {
+    switch (e) {
+    case ENOENT:
+    case ENOTDIR:
+        return PION_FS_OPS_E_NOT_FOUND;
+    case EACCES:
+    case EPERM:
+    case EROFS:
+        return PION_FS_OPS_E_PERMISSION;
+    case EISDIR:
+        return PION_FS_OPS_E_IS_DIR;
+    case ELOOP:
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    case EEXIST:
+        return PION_FS_OPS_E_ALREADY_EXISTS;
+    case ENOTEMPTY:
+        return PION_FS_OPS_E_NOT_EMPTY;
+    case ENOMEM:
+        return PION_FS_OPS_E_NOMEM;
+    case ENXIO:
+        return PION_FS_OPS_E_NOT_REGULAR;
+#if EWOULDBLOCK != EAGAIN
+    case EWOULDBLOCK:
+#endif
+    case EAGAIN:
+        return PION_FS_OPS_E_BUSY;
+    default:
+        if (e <= 0 || e > 100000) {
+            return PION_FS_OPS_E_OS_BASE - 5; // EIO
+        }
+        return PION_FS_OPS_E_OS_BASE - (int32_t)e;
+    }
+}
+
+static int retry_open(const char *p, int flags, mode_t mode) {
+    int fd;
+    do {
+        fd = open(p, flags, mode);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+static int retry_openat(int dfd, const char *p, int flags, mode_t mode) {
+    int fd;
+    do {
+        fd = openat(dfd, p, flags, mode);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+static int retry_fsync(int fd) {
+    int rc;
+    do {
+        rc = fsync(fd);
+    } while (rc != 0 && errno == EINTR);
+    return rc;
+}
+static int retry_ftruncate(int fd, off_t n) {
+    int rc;
+    do {
+        rc = ftruncate(fd, n);
+    } while (rc != 0 && errno == EINTR);
+    return rc;
+}
+
+static int32_t kind_of(mode_t m) {
+    if (S_ISREG(m)) {
+        return PION_FS_OPS_KIND_FILE;
+    }
+    if (S_ISDIR(m)) {
+        return PION_FS_OPS_KIND_DIR;
+    }
+    if (S_ISLNK(m)) {
+        return PION_FS_OPS_KIND_LINK;
+    }
+    return PION_FS_OPS_KIND_OTHER;
+}
+
+// Status for a non-regular file found where a regular one is required.
+static int32_t nonreg_status(mode_t m) {
+    if (S_ISDIR(m)) {
+        return PION_FS_OPS_E_IS_DIR;
+    }
+    if (S_ISLNK(m)) {
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    }
+    return PION_FS_OPS_E_NOT_REGULAR;
+}
+
+#if defined(__APPLE__)
+#define ST_MTIM_NS(st) ((st).st_mtimespec.tv_nsec)
+#define ST_CTIM_NS(st) ((st).st_ctimespec.tv_nsec)
+#define ST_ATIM_NS(st) ((st).st_atimespec.tv_nsec)
+#else
+#define ST_MTIM_NS(st) ((st).st_mtim.tv_nsec)
+#define ST_CTIM_NS(st) ((st).st_ctim.tv_nsec)
+#define ST_ATIM_NS(st) ((st).st_atim.tv_nsec)
+#endif
+
+static void fill_stat(const struct stat *st, uint8_t *out) {
+    memset(out, 0, PION_FS_OPS_STAT_SIZE);
+    put_i32(out, kind_of(st->st_mode));
+    put_u32(out + 4, (uint32_t)(st->st_mode & 07777));
+    put_i64(out + 8, (int64_t)st->st_size);
+    put_u64(out + 16, (uint64_t)st->st_dev);
+    put_u64(out + 24, (uint64_t)st->st_ino);
+    put_f64(out + 32, ts_ms((int64_t)st->st_mtime, (int64_t)ST_MTIM_NS(*st)));
+    put_f64(out + 40, ts_ms((int64_t)st->st_ctime, (int64_t)ST_CTIM_NS(*st)));
+    put_f64(out + 48, ts_ms((int64_t)st->st_atime, (int64_t)ST_ATIM_NS(*st)));
+    put_i32(out + 56, (int32_t)st->st_uid);
+    put_u32(out + 60, (uint32_t)st->st_nlink);
+}
+
+static ssize_t pread_all(int fd, uint8_t *buf, size_t want, int64_t off) {
+    size_t tot = 0;
+    while (tot < want) {
+        ssize_t n = pread(fd, buf + tot, want - tot, (off_t)(off + (int64_t)tot));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+        tot += (size_t)n;
+    }
+    return (ssize_t)tot;
+}
+
+static int pwrite_all(int fd, const uint8_t *data, size_t len, int64_t off) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pwrite(fd, data + done, len - done, (off_t)(off + (int64_t)done));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static int write_all(int fd, const uint8_t *data, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, data + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+// ---- random ---------------------------------------------------------------------------------
+
+int32_t pion_fs_ops_random_bytes(uint8_t *buf, int64_t len) {
+    if (len < 0 || (len > 0 && buf == NULL)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    if (len == 0) {
+        return 0;
+    }
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    arc4random_buf(buf, (size_t)len);
+    return 0;
+#elif defined(__linux__) && defined(SYS_getrandom)
+    size_t got = 0;
+    while (got < (size_t)len) {
+        long n = syscall(SYS_getrandom, buf + got, (size_t)len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return map_errno(errno);
+        }
+        got += (size_t)n;
+    }
+    return 0;
+#else
+    int fd = retry_open("/dev/urandom", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return map_errno(errno);
+    }
+    ssize_t n = pread_all(fd, buf, (size_t)len, 0);
+    int e = errno;
+    close(fd);
+    if (n != (ssize_t)len) {
+        return map_errno(n < 0 ? e : EIO);
+    }
+    return 0;
+#endif
+}
+
+// 16 lowercase hex characters of OS randomness (falls back to pid + counter + clock).
+static void rand_hex16(char out[17]) {
+    uint8_t r[8];
+    if (pion_fs_ops_random_bytes(r, 8) != 0) {
+        uint64_t v = ((uint64_t)getpid() << 32) ^ a_fetch_add64(&g_rand_counter, 1u) ^ (uint64_t)time(NULL);
+        memcpy(r, &v, 8);
+    }
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        out[2 * i] = hx[r[i] >> 4];
+        out[2 * i + 1] = hx[r[i] & 15];
+    }
+    out[16] = 0;
+}
+
+// ---- metadata ---------------------------------------------------------------------------------
+
+int32_t pion_fs_ops_stat(const char *path, int64_t path_len, int32_t follow, uint8_t *out) {
+    if (!path_ok(path, path_len) || out == NULL) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    struct stat st;
+    if ((follow ? stat(path, &st) : lstat(path, &st)) != 0) {
+        return map_errno(errno);
+    }
+    fill_stat(&st, out);
+    return 0;
+}
+
+void *pion_fs_ops_readlink(const char *path, int64_t path_len, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    if (!path_ok(path, path_len)) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    size_t cap = 256;
+    for (;;) {
+        char *buf = (char *)malloc(cap + 1);
+        if (buf == NULL) {
+            set32(out_status, PION_FS_OPS_E_NOMEM);
+            return NULL;
+        }
+        ssize_t n = readlink(path, buf, cap);
+        if (n < 0) {
+            int e = errno;
+            free(buf);
+            set32(out_status, e == EINVAL ? PION_FS_OPS_E_INVALID_INPUT : map_errno(e));
+            return NULL;
+        }
+        if ((size_t)n < cap) {
+            buf[n] = 0;
+            set64(out_len, (int64_t)n);
+            set32(out_status, 0);
+            return buf;
+        }
+        free(buf);
+        if (cap >= (1u << 20)) {
+            set32(out_status, PION_FS_OPS_E_TOO_LARGE);
+            return NULL;
+        }
+        cap *= 4;
+    }
+}
+
+// A growable byte string for path assembly.
+typedef struct sbuf {
+    char *p;
+    size_t len;
+    size_t cap;
+} sbuf_t;
+
+static int sb_reserve(sbuf_t *b, size_t extra) {
+    if (b->len + extra + 1 <= b->cap) {
+        return 1;
+    }
+    size_t cap = b->cap == 0 ? 256 : b->cap;
+    while (cap < b->len + extra + 1) {
+        cap *= 2;
+    }
+    char *n = (char *)realloc(b->p, cap);
+    if (n == NULL) {
+        return 0;
+    }
+    b->p = n;
+    b->cap = cap;
+    return 1;
+}
+static int sb_put(sbuf_t *b, const char *s, size_t n) {
+    if (!sb_reserve(b, n)) {
+        return 0;
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = 0;
+    return 1;
+}
+
+// Appends `src` (n bytes) to the absolute path `out`, resolving `.` / `..` lexically.
+static int lexical_push(sbuf_t *out, const char *src, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && src[i] == '/') {
+            i++;
+        }
+        size_t s = i;
+        while (i < n && src[i] != '/') {
+            i++;
+        }
+        size_t l = i - s;
+        if (l == 0 || (l == 1 && src[s] == '.')) {
+            continue;
+        }
+        if (l == 2 && src[s] == '.' && src[s + 1] == '.') {
+            while (out->len > 1 && out->p[out->len - 1] != '/') {
+                out->len--;
+            }
+            if (out->len > 1) {
+                out->len--; // drop the separator too (never the root '/')
+            }
+            out->p[out->len] = 0;
+            continue;
+        }
+        if (out->len > 1 && !sb_put(out, "/", 1)) {
+            return 0;
+        }
+        if (!sb_put(out, src + s, l)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void *pion_fs_ops_realpath(const char *path, int64_t path_len, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    if (!path_ok(path, path_len)) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    sbuf_t cur = {0};
+    sbuf_t next = {0};
+    sbuf_t done = {0};
+    int32_t status = PION_FS_OPS_E_NOMEM;
+    if (!sb_put(&cur, "/", 1)) {
+        goto out;
+    }
+    if (path[0] != '/') {
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd)) == NULL) {
+            status = map_errno(errno);
+            goto out;
+        }
+        if (!lexical_push(&cur, cwd, strlen(cwd))) {
+            goto out;
+        }
+    }
+    if (!lexical_push(&cur, path, (size_t)path_len)) {
+        goto out;
+    }
+    int links = 0;
+    for (;;) {
+        // Walk the components of `cur` from the root, lstat'ing each prefix.
+        done.len = 0;
+        if (!sb_put(&done, "/", 1)) {
+            goto out;
+        }
+        size_t i = 1;
+        int restarted = 0;
+        while (i < cur.len) {
+            size_t s = i;
+            while (i < cur.len && cur.p[i] != '/') {
+                i++;
+            }
+            size_t mark = done.len;
+            if ((done.len > 1 && !sb_put(&done, "/", 1)) || !sb_put(&done, cur.p + s, i - s)) {
+                goto out;
+            }
+            struct stat st;
+            if (lstat(done.p, &st) != 0) {
+                status = map_errno(errno);
+                goto out;
+            }
+            if (S_ISLNK(st.st_mode)) {
+                if (++links > 256) {
+                    status = PION_FS_OPS_E_SYMLINK_LOOP;
+                    goto out;
+                }
+                int64_t tl = 0;
+                int32_t ts = 0;
+                char *target = (char *)pion_fs_ops_readlink(done.p, (int64_t)done.len, &tl, &ts);
+                if (target == NULL) {
+                    status = ts;
+                    goto out;
+                }
+                // next = lexical(parent-of-link + target) + rest-of-cur
+                next.len = 0;
+                if (!sb_put(&next, "/", 1)) {
+                    free(target);
+                    goto out;
+                }
+                if (target[0] != '/') {
+                    if (!lexical_push(&next, done.p, mark)) {
+                        free(target);
+                        goto out;
+                    }
+                }
+                int ok = lexical_push(&next, target, (size_t)tl);
+                free(target);
+                if (!ok || !lexical_push(&next, cur.p + i, cur.len - i)) {
+                    goto out;
+                }
+                sbuf_t t = cur;
+                cur = next;
+                next = t;
+                restarted = 1;
+                break;
+            }
+            if (i < cur.len) {
+                i++; // skip '/'
+            }
+        }
+        if (!restarted) {
+            break;
+        }
+    }
+    {
+        void *res = dup_bytes(done.p, done.len, out_len);
+        status = res == NULL ? PION_FS_OPS_E_NOMEM : 0;
+        free(cur.p);
+        free(next.p);
+        free(done.p);
+        set32(out_status, status);
+        return res;
+    }
+out:
+    free(cur.p);
+    free(next.p);
+    free(done.p);
+    set32(out_status, status);
+    return NULL;
+}
+
+int32_t pion_fs_ops_symlink(const char *target, int64_t target_len, const char *link, int64_t link_len, int32_t is_dir) {
+    (void)is_dir;
+    if (!path_ok(target, target_len) || !path_ok(link, link_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    return symlink(target, link) == 0 ? 0 : map_errno(errno);
+}
+
+int32_t pion_fs_ops_hard_link(const char *from, int64_t from_len, const char *to, int64_t to_len) {
+    if (!path_ok(from, from_len) || !path_ok(to, to_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    return linkat(AT_FDCWD, from, AT_FDCWD, to, 0) == 0 ? 0 : map_errno(errno);
+}
+
+int32_t pion_fs_ops_chmod(const char *path, int64_t path_len, int32_t mode) {
+    if (!path_ok(path, path_len) || mode < 0 || mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    return chmod(path, (mode_t)mode) == 0 ? 0 : map_errno(errno);
+}
+
+int32_t pion_fs_ops_utimes(const char *path, int64_t path_len, double atime_ms, double mtime_ms, int32_t nofollow) {
+    if (!path_ok(path, path_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int64_t as = 0, an = 0, ms = 0, mn = 0;
+    if (!ms_split(atime_ms, &as, &an) || !ms_split(mtime_ms, &ms, &mn)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)as;
+    ts[0].tv_nsec = (long)an;
+    ts[1].tv_sec = (time_t)ms;
+    ts[1].tv_nsec = (long)mn;
+    if (utimensat(AT_FDCWD, path, ts, nofollow ? AT_SYMLINK_NOFOLLOW : 0) != 0) {
+        return map_errno(errno);
+    }
+    return 0;
+}
+
+int32_t pion_fs_ops_truncate(const char *path, int64_t path_len, int64_t size) {
+    if (!path_ok(path, path_len) || size < 0) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int fd = retry_open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return map_errno(errno);
+    }
+    struct stat st;
+    int32_t rc = 0;
+    if (fstat(fd, &st) != 0) {
+        rc = map_errno(errno);
+    } else if (!S_ISREG(st.st_mode)) {
+        rc = nonreg_status(st.st_mode);
+    } else if (retry_ftruncate(fd, (off_t)size) != 0) {
+        rc = map_errno(errno);
+    }
+    if (close(fd) != 0 && rc == 0) {
+        rc = map_errno(errno);
+    }
+    return rc;
+}
+
+#if defined(DT_UNKNOWN)
+static int32_t kind_of_dtype(unsigned char t) {
+    switch (t) {
+    case DT_REG:
+        return PION_FS_OPS_KIND_FILE;
+    case DT_DIR:
+        return PION_FS_OPS_KIND_DIR;
+    case DT_LNK:
+        return PION_FS_OPS_KIND_LINK;
+    case DT_UNKNOWN:
+        return -1;
+    default:
+        return PION_FS_OPS_KIND_OTHER;
+    }
+}
+#endif
+
+// Lists `dfd` (consumed: closed on return). `with_mode` lstat's every entry for its mode.
+static void *list_dirfd(int dfd, int sorted, int with_mode, int64_t *out_len, int32_t *out_status) {
+    int lfd = with_mode ? dup(dfd) : dfd;
+    if (lfd < 0) {
+        int e = errno;
+        close(dfd);
+        set32(out_status, map_errno(e));
+        return NULL;
+    }
+    DIR *d = fdopendir(lfd);
+    if (d == NULL) {
+        int e = errno;
+        close(lfd);
+        if (with_mode) {
+            close(dfd);
+        }
+        set32(out_status, map_errno(e));
+        return NULL;
+    }
+    dir_list_t l = {0};
+    int32_t status = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(d);
+        if (ent == NULL) {
+            if (errno != 0) {
+                status = map_errno(errno);
+            }
+            break;
+        }
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) {
+            continue;
+        }
+        int32_t kind = -1;
+        uint32_t mode = 0;
+#if defined(DT_UNKNOWN)
+        if (!with_mode) {
+            kind = kind_of_dtype(ent->d_type);
+        }
+#endif
+        if (kind < 0) {
+            struct stat st;
+            if (fstatat(dirfd(d), nm, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                if (with_mode) {
+                    continue; // gone between readdir and fstatat
+                }
+                kind = PION_FS_OPS_KIND_OTHER;
+            } else {
+                kind = kind_of(st.st_mode);
+                mode = with_mode ? (uint32_t)(st.st_mode & 07777) : 0;
+            }
+        }
+        if (!dir_list_push(&l, nm, strlen(nm), kind, mode)) {
+            status = PION_FS_OPS_E_NOMEM;
+            break;
+        }
+    }
+    closedir(d);
+    if (with_mode) {
+        close(dfd);
+    }
+    if (status != 0) {
+        dir_list_free(&l);
+        set32(out_status, status);
+        return NULL;
+    }
+    return dir_list_finish(&l, sorted, out_len, out_status);
+}
+
+void *pion_fs_ops_read_dir(const char *path, int64_t path_len, int32_t sorted, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    if (!path_ok(path, path_len)) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    int dfd = retry_open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dfd < 0) {
+        set32(out_status, errno == ENOTDIR ? PION_FS_OPS_E_NOT_DIR : map_errno(errno));
+        return NULL;
+    }
+    return list_dirfd(dfd, sorted, 0, out_len, out_status);
+}
+
+static int32_t mkdir_one(const char *p, mode_t mode, int exist_ok) {
+    if (mkdir(p, mode) == 0) {
+        return 0;
+    }
+    int e = errno;
+    if (e == EEXIST && exist_ok) {
+        struct stat st;
+        if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+            return 0;
+        }
+        return PION_FS_OPS_E_NOT_DIR;
+    }
+    return map_errno(e);
+}
+
+int32_t pion_fs_ops_mkdir(const char *path, int64_t path_len, int32_t mode, int32_t flags) {
+    if (!path_ok(path, path_len) || mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int recursive = (flags & 1) != 0;
+    mode_t m = (mode_t)(mode > 0 ? mode : (recursive ? 0755 : 0700));
+    if (!recursive) {
+        return mkdir_one(path, m, 0);
+    }
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        return S_ISDIR(st.st_mode) ? 0 : PION_FS_OPS_E_NOT_DIR;
+    }
+    char *buf = (char *)malloc((size_t)path_len + 1);
+    if (buf == NULL) {
+        return PION_FS_OPS_E_NOMEM;
+    }
+    memcpy(buf, path, (size_t)path_len + 1);
+    int32_t rc = 0;
+    for (int64_t i = 1; i <= path_len; i++) {
+        if (i == path_len || buf[i] == '/') {
+            if (buf[i - 1] == '/') {
+                continue;
+            }
+            char saved = buf[i];
+            buf[i] = 0;
+            rc = mkdir_one(buf, m, 1);
+            buf[i] = saved;
+            if (rc != 0) {
+                break;
+            }
+        }
+    }
+    free(buf);
+    return rc;
+}
+
+// Removes everything inside directory `dfd` (consumed), never following a link.
+static int32_t clear_dirfd(int dfd, int depth) {
+    if (depth > 256) {
+        close(dfd);
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    }
+    DIR *d = fdopendir(dfd);
+    if (d == NULL) {
+        int e = errno;
+        close(dfd);
+        return map_errno(e);
+    }
+    int32_t rc = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(d);
+        if (ent == NULL) {
+            if (errno != 0) {
+                rc = map_errno(errno);
+            }
+            break;
+        }
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) {
+            continue;
+        }
+        if (unlinkat(dirfd(d), nm, 0) == 0) {
+            continue;
+        }
+        int e = errno;
+        if (e == ENOENT) {
+            continue;
+        }
+        if (e != EISDIR && e != EPERM) {
+            rc = map_errno(e);
+            break;
+        }
+        int sub = openat(dirfd(d), nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (sub < 0) {
+            rc = map_errno(e);
+            break;
+        }
+        rc = clear_dirfd(sub, depth + 1);
+        if (rc != 0) {
+            break;
+        }
+        if (unlinkat(dirfd(d), nm, AT_REMOVEDIR) != 0 && errno != ENOENT) {
+            rc = map_errno(errno);
+            break;
+        }
+    }
+    closedir(d);
+    return rc;
+}
+
+int32_t pion_fs_ops_remove(const char *path, int64_t path_len, int32_t recursive) {
+    if (!path_ok(path, path_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return errno == ENOENT ? 0 : map_errno(errno);
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return (unlink(path) == 0 || errno == ENOENT) ? 0 : map_errno(errno);
+    }
+    if (recursive) {
+        int dfd = retry_open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (dfd < 0) {
+            return map_errno(errno);
+        }
+        int32_t rc = clear_dirfd(dfd, 0);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    return (rmdir(path) == 0 || errno == ENOENT) ? 0 : map_errno(errno);
+}
+
+// fsync of `path`'s parent directory after a rename; permission / unsupported errors from
+// write-only or virtual mounts are ignored (the rename already happened), real storage errors
+// (EIO, ENOSPC, EDQUOT, ...) are returned.
+static int dir_sync_ignorable(int e) {
+    return e == EINVAL || e == EROFS || e == EBADF || e == ENOTSUP || e == EOPNOTSUPP || e == ENOSYS ||
+           e == EPERM || e == EACCES;
+}
+static int32_t sync_parent_dir(const char *path, size_t len) {
+    size_t cut = len;
+    while (cut > 0 && path[cut - 1] != '/') {
+        cut--;
+    }
+    char small[512];
+    char *dir = small;
+    if (cut == 0) {
+        strcpy(small, ".");
+    } else {
+        size_t dl = cut == 1 ? 1 : cut - 1; // keep "/" for a root parent
+        if (dl + 1 > sizeof(small)) {
+            dir = (char *)malloc(dl + 1);
+            if (dir == NULL) {
+                return PION_FS_OPS_E_NOMEM;
+            }
+        }
+        memcpy(dir, path, dl);
+        dir[dl] = 0;
+    }
+    int32_t rc = 0;
+    int fd = retry_open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        rc = dir_sync_ignorable(errno) ? 0 : map_errno(errno);
+    } else {
+        if (retry_fsync(fd) != 0 && !dir_sync_ignorable(errno)) {
+            rc = map_errno(errno);
+        }
+        close(fd);
+    }
+    if (dir != small) {
+        free(dir);
+    }
+    return rc;
+}
+
+int32_t pion_fs_ops_rename(const char *from, int64_t from_len, const char *to, int64_t to_len, int32_t sync_dir) {
+    if (!path_ok(from, from_len) || !path_ok(to, to_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    if (rename(from, to) != 0) {
+        return map_errno(errno);
+    }
+    if (sync_dir) {
+        int32_t rc = sync_parent_dir(to, (size_t)to_len);
+        if (rc != 0) {
+            return rc;
+        }
+        return sync_parent_dir(from, (size_t)from_len);
+    }
+    return 0;
+}
+
+// ---- whole-file I/O -----------------------------------------------------------------------------
+
+void *pion_fs_ops_read_file(const char *path, int64_t path_len, int64_t max_bytes, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    if (!path_ok(path, path_len) || max_bytes < 0 || (uint64_t)max_bytes > (uint64_t)SIZE_MAX / 2) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    int fd = retry_open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) {
+        set32(out_status, map_errno(errno));
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        set32(out_status, map_errno(e));
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        set32(out_status, nonreg_status(st.st_mode));
+        return NULL;
+    }
+    if ((int64_t)st.st_size > max_bytes) {
+        close(fd);
+        set32(out_status, PION_FS_OPS_E_TOO_LARGE);
+        return NULL;
+    }
+    // Size from fstat, plus one byte to notice growth past it (never more than max + 1).
+    size_t cap = (size_t)st.st_size + 1u;
+    if (cap > (size_t)max_bytes + 1u) {
+        cap = (size_t)max_bytes + 1u;
+    }
+    if (cap < 64) {
+        cap = (size_t)max_bytes + 1u < 64 ? (size_t)max_bytes + 1u : 64;
+    }
+    uint8_t *buf = (uint8_t *)malloc(cap + 1);
+    if (buf == NULL) {
+        close(fd);
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    size_t off = 0;
+    int32_t status = 0;
+    for (;;) {
+        if (off == cap) {
+            if (cap > (size_t)max_bytes) {
+                status = PION_FS_OPS_E_TOO_LARGE;
+                break;
+            }
+            size_t ncap = cap * 2;
+            if (ncap > (size_t)max_bytes + 1u) {
+                ncap = (size_t)max_bytes + 1u;
+            }
+            uint8_t *nb = (uint8_t *)realloc(buf, ncap + 1);
+            if (nb == NULL) {
+                status = PION_FS_OPS_E_NOMEM;
+                break;
+            }
+            buf = nb;
+            cap = ncap;
+        }
+        ssize_t n = read(fd, buf + off, cap - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            status = map_errno(errno);
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        off += (size_t)n;
+        if (off > (size_t)max_bytes) {
+            status = PION_FS_OPS_E_TOO_LARGE;
+            break;
+        }
+    }
+    close(fd);
+    if (status != 0) {
+        free(buf);
+        set32(out_status, status);
+        return NULL;
+    }
+    buf[off] = 0;
+    set64(out_len, (int64_t)off);
+    set32(out_status, 0);
+    return buf;
+}
+
+// `<dir-of-path>/.pion-fs.<pid>.<hex16>.tmp` (fits NAME_MAX for any basename).
+static char *sibling_tmp(const char *path, size_t len, const char *tag) {
+    size_t cut = len;
+    while (cut > 0 && path[cut - 1] != '/') {
+        cut--;
+    }
+    char hex[17];
+    rand_hex16(hex);
+    char name[96];
+    snprintf(name, sizeof(name), ".pion-fs-%s.%ld.%s", tag, (long)getpid(), hex);
+    size_t nl = strlen(name);
+    char *out = (char *)malloc(cut + nl + 1);
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, path, cut);
+    memcpy(out + cut, name, nl + 1);
+    return out;
+}
+
+int32_t pion_fs_ops_write_file_atomic(const char *path, int64_t path_len, const uint8_t *data, int64_t len, int32_t mode,
+                                  int32_t sync_dir) {
+    if (!path_ok(path, path_len) || len < 0 || (len > 0 && data == NULL) || mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int enforce = mode >= 0;
+    mode_t open_mode = enforce ? (mode_t)(mode & 07777) : 0666;
+    char *tmp = NULL;
+    int fd = -1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        tmp = sibling_tmp(path, (size_t)path_len, "tmp");
+        if (tmp == NULL) {
+            return PION_FS_OPS_E_NOMEM;
+        }
+        fd = retry_open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, open_mode);
+        if (fd >= 0) {
+            break;
+        }
+        int e = errno;
+        free(tmp);
+        tmp = NULL;
+        if (e != EEXIST) {
+            return map_errno(e);
+        }
+    }
+    if (fd < 0) {
+        return PION_FS_OPS_E_ALREADY_EXISTS;
+    }
+    int32_t rc = 0;
+    if ((enforce && fchmod(fd, open_mode) != 0) || write_all(fd, data, (size_t)len) != 0 || retry_fsync(fd) != 0) {
+        rc = map_errno(errno);
+        close(fd);
+        unlink(tmp);
+        free(tmp);
+        return rc;
+    }
+    if (close(fd) != 0 || rename(tmp, path) != 0) {
+        rc = map_errno(errno);
+        unlink(tmp);
+        free(tmp);
+        return rc;
+    }
+    free(tmp);
+    return sync_dir ? sync_parent_dir(path, (size_t)path_len) : 0;
+}
+
+int32_t pion_fs_ops_rotate_in_place(const char *path, int64_t path_len, int64_t cap, int64_t keep) {
+    if (!path_ok(path, path_len) || cap < 0 || keep < 0 || path_len > 65535 - 8) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int from = retry_open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+    if (from < 0) {
+        return 0;
+    }
+    struct stat st;
+    if (fstat(from, &st) != 0 || !S_ISREG(st.st_mode) || (int64_t)st.st_size <= cap) {
+        close(from);
+        return 0;
+    }
+    char *tmp = (char *)malloc((size_t)path_len + 8);
+    char *bak = (char *)malloc((size_t)path_len + 8);
+    uint8_t *buf = (uint8_t *)malloc(64 * 1024);
+    if (tmp == NULL || bak == NULL || buf == NULL) {
+        free(tmp);
+        free(bak);
+        free(buf);
+        close(from);
+        return PION_FS_OPS_E_NOMEM;
+    }
+    memcpy(tmp, path, (size_t)path_len);
+    memcpy(tmp + path_len, ".1.tmp", 7);
+    memcpy(bak, path, (size_t)path_len);
+    memcpy(bak + path_len, ".1", 3);
+    int32_t rc = 0;
+    int to = -1;
+    (void)unlink(tmp);
+    to = retry_open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (to < 0 || fchmod(to, 0600) != 0) {
+        rc = map_errno(errno);
+        goto fail;
+    }
+    {
+        int64_t size = (int64_t)st.st_size;
+        int64_t at = size > keep ? size - keep : 0;
+        // Two passes: whatever was appended while the first ran is copied too.
+        for (int pass = 0; pass < 2; pass++) {
+            while (at < size) {
+                size_t want = (size_t)(size - at) < 64 * 1024 ? (size_t)(size - at) : 64 * 1024;
+                ssize_t n = pread_all(from, buf, want, at);
+                if (n < 0) {
+                    rc = map_errno(errno);
+                    goto fail;
+                }
+                if (n == 0) {
+                    break;
+                }
+                if (write_all(to, buf, (size_t)n) != 0) {
+                    rc = map_errno(errno);
+                    goto fail;
+                }
+                at += n;
+            }
+            struct stat st2;
+            if (fstat(from, &st2) != 0) {
+                rc = map_errno(errno);
+                goto fail;
+            }
+            size = (int64_t)st2.st_size;
+        }
+    }
+    if (close(to) != 0) {
+        to = -1;
+        rc = map_errno(errno);
+        goto fail;
+    }
+    to = -1;
+    if (rename(tmp, bak) != 0) {
+        rc = map_errno(errno);
+        goto fail;
+    }
+    {
+        int w = retry_open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC, 0);
+        if (w < 0) {
+            rc = map_errno(errno);
+        } else {
+            if (retry_ftruncate(w, 0) != 0) {
+                rc = map_errno(errno);
+            }
+            close(w);
+        }
+    }
+    close(from);
+    free(tmp);
+    free(bak);
+    free(buf);
+    return rc == 0 ? 1 : rc;
+fail:
+    if (to >= 0) {
+        close(to);
+    }
+    (void)unlink(tmp);
+    close(from);
+    free(tmp);
+    free(bak);
+    free(buf);
+    return rc;
+}
+
+static int32_t copy_fd(int sfd, int dfd) {
+    uint8_t *buf = (uint8_t *)malloc(256 * 1024);
+    if (buf == NULL) {
+        return PION_FS_OPS_E_NOMEM;
+    }
+    int32_t rc = 0;
+    for (;;) {
+        ssize_t n = read(sfd, buf, 256 * 1024);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            rc = map_errno(errno);
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (write_all(dfd, buf, (size_t)n) != 0) {
+            rc = map_errno(errno);
+            break;
+        }
+    }
+    free(buf);
+    return rc;
+}
+
+static int clone_unsupported_errno(int e) {
+    return e == EXDEV || e == ENOTSUP || e == EOPNOTSUPP || e == EINVAL || e == ENOSYS || e == ENOTTY ||
+           e == EPERM;
+}
+
+#if defined(__linux__) && !defined(FICLONE)
+#define FICLONE _IOW(0x94, 9, int)
+#endif
+
+int32_t pion_fs_ops_clone_file(const char *from, int64_t from_len, const char *to, int64_t to_len, int32_t excl,
+                           int32_t allow_copy_fallback) {
+    if (!path_ok(from, from_len) || !path_ok(to, to_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    struct stat sst;
+    if (lstat(from, &sst) != 0) {
+        return map_errno(errno);
+    }
+    if (!S_ISREG(sst.st_mode)) {
+        return nonreg_status(sst.st_mode);
+    }
+    if (!excl) {
+        struct stat dst;
+        if (lstat(to, &dst) == 0 && S_ISDIR(dst.st_mode)) {
+            return PION_FS_OPS_E_IS_DIR;
+        }
+    }
+    mode_t fmode = sst.st_mode & 0777;
+#if defined(__APPLE__)
+    if (excl) {
+        if (clonefile(from, to, CLONE_NOFOLLOW) == 0) {
+            (void)utimes(to, NULL);
+            return PION_FS_OPS_CLONE_COW;
+        }
+        int ce = errno;
+        if (ce == EEXIST) {
+            return PION_FS_OPS_E_ALREADY_EXISTS;
+        }
+        if (!clone_unsupported_errno(ce)) {
+            return map_errno(ce);
+        }
+    } else {
+        for (int attempt = 0; attempt < 8; attempt++) {
+            char *tc = sibling_tmp(to, (size_t)to_len, "clone");
+            if (tc == NULL) {
+                return PION_FS_OPS_E_NOMEM;
+            }
+            if (clonefile(from, tc, CLONE_NOFOLLOW) == 0) {
+                (void)utimes(tc, NULL);
+                if (rename(tc, to) != 0) {
+                    int e = errno;
+                    unlink(tc);
+                    free(tc);
+                    return map_errno(e);
+                }
+                free(tc);
+                return PION_FS_OPS_CLONE_COW;
+            }
+            int ce = errno;
+            free(tc);
+            if (ce == EEXIST) {
+                continue;
+            }
+            if (clone_unsupported_errno(ce)) {
+                break;
+            }
+            return map_errno(ce);
+        }
+    }
+    if (!allow_copy_fallback) {
+        return PION_FS_OPS_E_UNSUPPORTED;
+    }
+#endif
+    int sfd = retry_open(from, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    if (sfd < 0) {
+        return map_errno(errno);
+    }
+    struct stat fst;
+    if (fstat(sfd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+        close(sfd);
+        return PION_FS_OPS_E_NOT_REGULAR;
+    }
+    char *tc = NULL;
+    int dfd = -1;
+    if (excl) {
+        dfd = retry_open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, fmode);
+        if (dfd < 0) {
+            int e = errno;
+            close(sfd);
+            return map_errno(e);
+        }
+    } else {
+        for (int attempt = 0; attempt < 8 && dfd < 0; attempt++) {
+            tc = sibling_tmp(to, (size_t)to_len, "clone");
+            if (tc == NULL) {
+                close(sfd);
+                return PION_FS_OPS_E_NOMEM;
+            }
+            dfd = retry_open(tc, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, fmode);
+            if (dfd < 0) {
+                int e = errno;
+                free(tc);
+                tc = NULL;
+                if (e != EEXIST) {
+                    close(sfd);
+                    return map_errno(e);
+                }
+            }
+        }
+        if (dfd < 0) {
+            close(sfd);
+            return PION_FS_OPS_E_ALREADY_EXISTS;
+        }
+    }
+    const char *made = tc != NULL ? tc : to;
+    (void)fchmod(dfd, fmode);
+    int32_t kind = PION_FS_OPS_CLONE_COPY;
+    int32_t rc = 0;
+#if defined(__linux__)
+    if (ioctl(dfd, FICLONE, sfd) == 0) {
+        kind = PION_FS_OPS_CLONE_COW;
+    } else if (!clone_unsupported_errno(errno)) {
+        rc = map_errno(errno);
+    } else if (!allow_copy_fallback) {
+        rc = PION_FS_OPS_E_UNSUPPORTED;
+    }
+#elif !defined(__APPLE__)
+    if (!allow_copy_fallback) {
+        rc = PION_FS_OPS_E_UNSUPPORTED;
+    }
+#endif
+    if (rc == 0 && kind == PION_FS_OPS_CLONE_COPY) {
+        rc = copy_fd(sfd, dfd);
+    }
+    if (close(dfd) != 0 && rc == 0) {
+        rc = map_errno(errno);
+    }
+    close(sfd);
+    if (rc == 0 && tc != NULL && rename(tc, to) != 0) {
+        rc = map_errno(errno);
+    }
+    if (rc != 0) {
+        (void)unlink(made); // never leave a half-written target behind
+        free(tc);
+        return rc;
+    }
+    free(tc);
+    return kind;
+}
+
+// ---- root-confined walks ------------------------------------------------------------------------
+
+// Opens a confinement root: a directory, never through a final link.
+static int open_root(const char *root, int32_t *st) {
+    int dfd = retry_open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (dfd < 0) {
+        int e = errno;
+        struct stat ls;
+        if (lstat(root, &ls) == 0) {
+            *st = S_ISLNK(ls.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : (S_ISDIR(ls.st_mode) ? map_errno(e) : PION_FS_OPS_E_NOT_DIR);
+        } else {
+            *st = map_errno(errno);
+        }
+    }
+    return dfd;
+}
+
+typedef struct walk {
+    int dfd;        // the leaf's parent directory
+    char leaf[256]; // the leaf name
+} walk_t;
+
+// Opens `root` and every directory component of `rel` but the last, no-follow; `mk` creates
+// missing ones (0755). On success the caller owns `w->dfd`.
+static int32_t walk_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int mk, walk_t *w) {
+    int64_t offs[PION_FS_OPS_MAX_DEPTH];
+    int64_t lens[PION_FS_OPS_MAX_DEPTH];
+    if (!path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int n = split_rel(rel, rel_len, offs, lens);
+    if (n < 0) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int32_t rst = 0;
+    int dfd = open_root(root, &rst);
+    if (dfd < 0) {
+        return rst;
+    }
+    char seg[256];
+    for (int i = 0; i + 1 < n; i++) {
+        memcpy(seg, rel + offs[i], (size_t)lens[i]);
+        seg[lens[i]] = 0;
+        if (mk) {
+            (void)mkdirat(dfd, seg, 0755);
+        }
+        int next = retry_openat(dfd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (next < 0) {
+            int e = errno;
+            struct stat st;
+            int32_t rc = map_errno(e);
+            if (fstatat(dfd, seg, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                rc = S_ISLNK(st.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : (S_ISDIR(st.st_mode) ? rc : PION_FS_OPS_E_NOT_DIR);
+            }
+            close(dfd);
+            return rc;
+        }
+        close(dfd);
+        dfd = next;
+    }
+    memcpy(w->leaf, rel + offs[n - 1], (size_t)lens[n - 1]);
+    w->leaf[lens[n - 1]] = 0;
+    w->dfd = dfd;
+    return 0;
+}
+
+// Error for a failed open of the leaf: a link is SYMLINK_LOOP whatever errno the OS chose.
+static int32_t leaf_open_status(int dfd, const char *leaf, int e) {
+    if (e == ELOOP || e == EMLINK) {
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    }
+    struct stat st;
+    if ((e == ENOTDIR || e == EISDIR || e == ENXIO) && fstatat(dfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        return nonreg_status(st.st_mode);
+    }
+    return map_errno(e);
+}
+
+void *pion_fs_ops_read_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t offset,
+                         int64_t max_bytes, int32_t flags, int64_t *out_len, int64_t *out_size, int32_t *out_status) {
+    set64(out_len, 0);
+    set64(out_size, 0);
+    if (offset < 0 || max_bytes < 0 || (uint64_t)max_bytes > (uint64_t)SIZE_MAX / 2) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        set32(out_status, rc);
+        return NULL;
+    }
+    int fd = retry_openat(w.dfd, w.leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) {
+        rc = leaf_open_status(w.dfd, w.leaf, errno);
+        close(w.dfd);
+        set32(out_status, rc);
+        return NULL;
+    }
+    close(w.dfd);
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        rc = map_errno(errno);
+    } else if (!S_ISREG(st.st_mode)) {
+        rc = nonreg_status(st.st_mode);
+    } else if ((flags & 1) != 0 && (st.st_mode & 077) == 0) {
+        rc = PION_FS_OPS_E_PERMISSION;
+    } else if (offset > (int64_t)st.st_size) {
+        rc = PION_FS_OPS_E_INVALID_INPUT;
+    }
+    if (rc != 0) {
+        close(fd);
+        set32(out_status, rc);
+        return NULL;
+    }
+    set64(out_size, (int64_t)st.st_size);
+    int64_t want = (int64_t)st.st_size - offset;
+    if (want > max_bytes) {
+        want = max_bytes;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)want + 1);
+    if (buf == NULL) {
+        close(fd);
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    ssize_t got = pread_all(fd, buf, (size_t)want, offset);
+    int e = errno;
+    close(fd);
+    if (got < 0) {
+        free(buf);
+        set32(out_status, map_errno(e));
+        return NULL;
+    }
+    buf[got] = 0;
+    set64(out_len, (int64_t)got);
+    set32(out_status, 0);
+    return buf;
+}
+
+static int32_t check_reg_fd(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        return map_errno(errno);
+    }
+    return S_ISREG(st.st_mode) ? 0 : nonreg_status(st.st_mode);
+}
+
+int32_t pion_fs_ops_write_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, const uint8_t *data,
+                            int64_t len, int64_t offset, int32_t mode, int32_t truncate_end) {
+    if (len < 0 || offset < 0 || (len > 0 && data == NULL) || offset > INT64_MAX - len || mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 1, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    mode_t m = (mode_t)(mode > 0 ? mode : 0600);
+    int fd = retry_openat(w.dfd, w.leaf, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, m);
+    if (fd < 0) {
+        rc = leaf_open_status(w.dfd, w.leaf, errno);
+        close(w.dfd);
+        return rc;
+    }
+    close(w.dfd);
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        rc = map_errno(errno);
+    } else if (!S_ISREG(st.st_mode)) {
+        rc = nonreg_status(st.st_mode);
+    } else if (offset > (int64_t)st.st_size) {
+        rc = PION_FS_OPS_E_INVALID_INPUT;
+    } else if (pwrite_all(fd, data, (size_t)len, offset) != 0) {
+        rc = map_errno(errno);
+    } else if (truncate_end && retry_ftruncate(fd, (off_t)(offset + len)) != 0) {
+        rc = map_errno(errno);
+    }
+    if (close(fd) != 0 && rc == 0) {
+        rc = map_errno(errno);
+    }
+    return rc;
+}
+
+int32_t pion_fs_ops_create_excl_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t mode) {
+    if (mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 1, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    int fd = retry_openat(w.dfd, w.leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                          (mode_t)(mode > 0 ? mode : 0600));
+    if (fd < 0) {
+        rc = leaf_open_status(w.dfd, w.leaf, errno);
+        close(w.dfd);
+        return rc;
+    }
+    close(w.dfd);
+    return close(fd) == 0 ? 0 : map_errno(errno);
+}
+
+int32_t pion_fs_ops_write_at_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
+                               const uint8_t *data, int64_t len, int64_t offset, int32_t sync) {
+    if (len < 0 || offset < 0 || (len > 0 && data == NULL) || offset > INT64_MAX - len) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    int fd = retry_openat(w.dfd, w.leaf, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) {
+        rc = leaf_open_status(w.dfd, w.leaf, errno);
+        close(w.dfd);
+        return rc;
+    }
+    close(w.dfd);
+    rc = check_reg_fd(fd);
+    if (rc == 0 && pwrite_all(fd, data, (size_t)len, offset) != 0) {
+        rc = map_errno(errno);
+    }
+    if (rc == 0 && sync && retry_fsync(fd) != 0) {
+        rc = map_errno(errno);
+    }
+    if (close(fd) != 0 && rc == 0) {
+        rc = map_errno(errno);
+    }
+    return rc;
+}
+
+static int32_t lstat_at(int dfd, const char *leaf, struct stat *st) {
+    return fstatat(dfd, leaf, st, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : map_errno(errno);
+}
+
+int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
+                                        const char *dst, int64_t dst_len) {
+    walk_t s, d;
+    int32_t rc = walk_under(root, root_len, src, src_len, 0, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = walk_under(root, root_len, dst, dst_len, 1, &d);
+    if (rc != 0) {
+        close(s.dfd);
+        return rc;
+    }
+    struct stat st;
+    rc = lstat_at(s.dfd, s.leaf, &st);
+    if (rc == 0 && !S_ISREG(st.st_mode)) {
+        rc = nonreg_status(st.st_mode);
+    }
+    if (rc == 0) {
+        int done = 0;
+#if defined(__APPLE__) && defined(RENAME_EXCL)
+        if (renameatx_np(s.dfd, s.leaf, d.dfd, d.leaf, RENAME_EXCL) == 0) {
+            done = 1;
+        } else if (errno != ENOTSUP && errno != EINVAL) {
+            rc = map_errno(errno);
+        }
+#elif defined(__linux__) && defined(SYS_renameat2)
+        if (syscall(SYS_renameat2, s.dfd, s.leaf, d.dfd, d.leaf, 1 /* RENAME_NOREPLACE */) == 0) {
+            done = 1;
+        } else if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP) {
+            rc = map_errno(errno);
+        }
+#endif
+        if (!done && rc == 0) {
+            // Filesystems without an atomic no-replace rename: link (fails on EEXIST), unlink.
+            if (linkat(s.dfd, s.leaf, d.dfd, d.leaf, 0) != 0) {
+                rc = map_errno(errno);
+            } else if (unlinkat(s.dfd, s.leaf, 0) != 0) {
+                rc = map_errno(errno);
+            }
+        }
+    }
+    close(d.dfd);
+    close(s.dfd);
+    return rc;
+}
+
+int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
+                                      const char *dst, int64_t dst_len) {
+    walk_t s, d;
+    int32_t rc = walk_under(root, root_len, src, src_len, 0, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = walk_under(root, root_len, dst, dst_len, 1, &d);
+    if (rc != 0) {
+        close(s.dfd);
+        return rc;
+    }
+    struct stat st;
+    rc = lstat_at(s.dfd, s.leaf, &st);
+    if (rc == 0 && !S_ISREG(st.st_mode)) {
+        rc = nonreg_status(st.st_mode);
+    }
+    if (rc == 0) {
+        struct stat dt;
+        if (fstatat(d.dfd, d.leaf, &dt, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(dt.st_mode)) {
+            rc = nonreg_status(dt.st_mode);
+        }
+    }
+    if (rc == 0 && renameat(s.dfd, s.leaf, d.dfd, d.leaf) != 0) {
+        rc = map_errno(errno);
+    }
+    close(d.dfd);
+    close(s.dfd);
+    return rc;
+}
+
+int32_t pion_fs_ops_write_atomic_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
+                                   const uint8_t *data, int64_t len, int32_t mode) {
+    if (len < 0 || (len > 0 && data == NULL) || mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 1, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    struct stat dst;
+    if (fstatat(w.dfd, w.leaf, &dst, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(dst.st_mode)) {
+        close(w.dfd);
+        return nonreg_status(dst.st_mode);
+    }
+    char hex[17];
+    rand_hex16(hex);
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), ".pion-fs-atom-%s", hex);
+    mode_t eff = (mode_t)(mode > 0 ? (mode & 07777) : 0600);
+    int fd = retry_openat(w.dfd, tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        rc = map_errno(errno);
+        close(w.dfd);
+        return rc;
+    }
+    if (write_all(fd, data, (size_t)len) != 0 || (eff != 0600 && fchmod(fd, eff) != 0) || retry_fsync(fd) != 0) {
+        rc = map_errno(errno);
+        close(fd);
+        (void)unlinkat(w.dfd, tmp, 0);
+        close(w.dfd);
+        return rc;
+    }
+    // The temporary must still be ours (same inode) before it is renamed into place.
+    struct stat fs, ps;
+    if (fstat(fd, &fs) != 0 || fstatat(w.dfd, tmp, &ps, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(ps.st_mode) ||
+        ps.st_dev != fs.st_dev || ps.st_ino != fs.st_ino) {
+        close(fd);
+        close(w.dfd);
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    }
+    if (close(fd) != 0) {
+        rc = map_errno(errno);
+        (void)unlinkat(w.dfd, tmp, 0);
+        close(w.dfd);
+        return rc;
+    }
+    if (renameat(w.dfd, tmp, w.dfd, w.leaf) != 0) {
+        rc = map_errno(errno);
+        (void)unlinkat(w.dfd, tmp, 0);
+        close(w.dfd);
+        return rc;
+    }
+    close(w.dfd);
+    return 0;
+}
+
+int32_t pion_fs_ops_unlink_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len) {
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    if (unlinkat(w.dfd, w.leaf, 0) != 0) {
+        rc = errno == EPERM || errno == EISDIR ? leaf_open_status(w.dfd, w.leaf, EISDIR) : map_errno(errno);
+    }
+    close(w.dfd);
+    return rc;
+}
+
+int32_t pion_fs_ops_rmdir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len) {
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    if (unlinkat(w.dfd, w.leaf, AT_REMOVEDIR) != 0) {
+        int e = errno;
+        struct stat st;
+        if (e == ENOTDIR && fstatat(w.dfd, w.leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            rc = S_ISLNK(st.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : PION_FS_OPS_E_NOT_DIR;
+        } else if (e == EEXIST) {
+            rc = PION_FS_OPS_E_NOT_EMPTY;
+        } else {
+            rc = map_errno(e);
+        }
+    }
+    close(w.dfd);
+    return rc;
+}
+
+int32_t pion_fs_ops_ensure_dir_mode_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
+                                      int32_t mode) {
+    if (mode < 0 || mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 1, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    mode_t m = (mode_t)(mode & 0777);
+    if (mkdirat(w.dfd, w.leaf, m) != 0 && errno != EEXIST) {
+        rc = map_errno(errno);
+        close(w.dfd);
+        return rc;
+    }
+    int cfd = retry_openat(w.dfd, w.leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (cfd < 0) {
+        int e = errno;
+        struct stat st;
+        rc = map_errno(e);
+        if (fstatat(w.dfd, w.leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            rc = S_ISLNK(st.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : (S_ISDIR(st.st_mode) ? rc : PION_FS_OPS_E_NOT_DIR);
+        }
+        close(w.dfd);
+        return rc;
+    }
+    close(w.dfd);
+    rc = fchmod(cfd, m) == 0 ? 0 : map_errno(errno);
+    close(cfd);
+    return rc;
+}
+
+void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t *out_len,
+                             int32_t *out_status) {
+    set64(out_len, 0);
+    if (!path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    int dfd;
+    if (rel_len == 0 || (rel_len == 1 && rel[0] == '.')) {
+        int32_t rst = 0;
+        dfd = open_root(root, &rst);
+        if (dfd < 0) {
+            set32(out_status, rst);
+            return NULL;
+        }
+    } else {
+        walk_t w;
+        int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+        if (rc != 0) {
+            set32(out_status, rc);
+            return NULL;
+        }
+        dfd = retry_openat(w.dfd, w.leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (dfd < 0) {
+            int e = errno;
+            struct stat st;
+            rc = map_errno(e);
+            if (fstatat(w.dfd, w.leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                rc = S_ISLNK(st.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : (S_ISDIR(st.st_mode) ? rc : PION_FS_OPS_E_NOT_DIR);
+            }
+            close(w.dfd);
+            set32(out_status, rc);
+            return NULL;
+        }
+        close(w.dfd);
+    }
+    return list_dirfd(dfd, 1, 1, out_len, out_status);
+}
+
+// ---- handles ---------------------------------------------------------------------------------
+
+static int64_t finish_open(int fd, int32_t kind, int64_t *out_size) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        return map_errno(e);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return nonreg_status(st.st_mode);
+    }
+    int64_t h = publish(fd, kind, (int64_t)st.st_size);
+    if (h < 0) {
+        close(fd);
+        return h;
+    }
+    set64(out_size, (int64_t)st.st_size);
+    return h;
+}
+
+int64_t pion_fs_ops_open_ro(const char *path, int64_t path_len, int32_t nofollow, int64_t *out_size) {
+    set64(out_size, 0);
+    if (!path_ok(path, path_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int fd = retry_open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0), 0);
+    if (fd < 0) {
+        int e = errno;
+        if (nofollow && e != ENOENT && e != EACCES) {
+            struct stat st;
+            if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) {
+                return PION_FS_OPS_E_SYMLINK_LOOP;
+            }
+        }
+        return map_errno(e);
+    }
+    return finish_open(fd, KIND_RO, out_size);
+}
+
+int64_t pion_fs_ops_open_ro_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t *out_size) {
+    set64(out_size, 0);
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    int fd = retry_openat(w.dfd, w.leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) {
+        rc = leaf_open_status(w.dfd, w.leaf, errno);
+        close(w.dfd);
+        return rc;
+    }
+    close(w.dfd);
+    return finish_open(fd, KIND_RO, out_size);
+}
+
+int64_t pion_fs_ops_create_excl_open_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
+                                       int32_t mode) {
+    if (mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 1, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    int fd = retry_openat(w.dfd, w.leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                          (mode_t)(mode > 0 ? mode : 0600));
+    if (fd < 0) {
+        rc = leaf_open_status(w.dfd, w.leaf, errno);
+        close(w.dfd);
+        return rc;
+    }
+    close(w.dfd);
+    return finish_open(fd, KIND_RW, NULL);
+}
+
+#define FILE_KINDS ((1 << KIND_RO) | (1 << KIND_RW))
+
+int64_t pion_fs_ops_file_pread(int64_t handle, uint8_t *buf, int64_t len, int64_t offset) {
+    if (len < 0 || offset < 0 || (len > 0 && buf == NULL) || offset > INT64_MAX - len) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    pion_fs_ops_slot_t *s = acquire(handle, FILE_KINDS);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    ssize_t n = len == 0 ? 0 : pread_all(s->fd, buf, (size_t)len, offset);
+    int64_t rc = n < 0 ? (int64_t)map_errno(errno) : (int64_t)n;
+    release(s);
+    return rc;
+}
+
+int32_t pion_fs_ops_file_pwrite(int64_t handle, const uint8_t *data, int64_t len, int64_t offset) {
+    if (len < 0 || offset < 0 || (len > 0 && data == NULL) || offset > INT64_MAX - len) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    pion_fs_ops_slot_t *s = acquire(handle, 1 << KIND_RW);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    int32_t rc = pwrite_all(s->fd, data, (size_t)len, offset) == 0 ? 0 : map_errno(errno);
+    release(s);
+    return rc;
+}
+
+int32_t pion_fs_ops_file_fsync(int64_t handle) {
+    pion_fs_ops_slot_t *s = acquire(handle, FILE_KINDS);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    int32_t rc = retry_fsync(s->fd) == 0 ? 0 : map_errno(errno);
+    release(s);
+    return rc;
+}
+
+int64_t pion_fs_ops_file_size(int64_t handle) {
+    pion_fs_ops_slot_t *s = acquire(handle, FILE_KINDS);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    struct stat st;
+    int64_t rc = fstat(s->fd, &st) == 0 ? (int64_t)st.st_size : (int64_t)map_errno(errno);
+    release(s);
+    return rc;
+}
+
+int32_t pion_fs_ops_file_close(int64_t handle) {
+    int fd = -1;
+    int32_t rc = retire_handle(handle, FILE_KINDS, &fd);
+    if (rc != 0) {
+        return rc;
+    }
+    return close(fd) == 0 ? 0 : map_errno(errno);
+}
+
+// ---- locks ----------------------------------------------------------------------------------------
+
+static int64_t lock_fd(int fd, int op) {
+    int r;
+    do {
+        r = flock(fd, op | LOCK_NB);
+    } while (r != 0 && errno == EINTR);
+    if (r != 0) {
+        int e = errno;
+        close(fd);
+        return (e == EWOULDBLOCK || e == EAGAIN) ? PION_FS_OPS_E_BUSY : map_errno(e);
+    }
+    int64_t h = publish(fd, KIND_LOCK, 0);
+    if (h < 0) {
+        close(fd); // releases the lock
+    }
+    return h;
+}
+
+int64_t pion_fs_ops_flock_try_exclusive(const char *path, int64_t path_len, int32_t nofollow, int32_t create) {
+    if (!path_ok(path, path_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int flags = O_RDWR | O_APPEND | O_CLOEXEC | (create ? O_CREAT : 0) | (nofollow ? (O_NOFOLLOW | O_NONBLOCK) : 0);
+    int fd = retry_open(path, flags, 0600);
+    if (fd < 0) {
+        int e = errno;
+        if (nofollow && e != ENOENT) {
+            struct stat st;
+            if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) {
+                return PION_FS_OPS_E_SYMLINK_LOOP;
+            }
+        }
+        return map_errno(e);
+    }
+    if (nofollow) {
+        int32_t rc = check_reg_fd(fd);
+        if (rc != 0) {
+            close(fd);
+            return rc;
+        }
+    }
+    return lock_fd(fd, LOCK_EX);
+}
+
+int64_t pion_fs_ops_flock_try_shared(const char *path, int64_t path_len) {
+    if (!path_ok(path, path_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int fd = retry_open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0);
+    if (fd < 0) {
+        int e = errno;
+        if (e != ENOENT) {
+            struct stat st;
+            if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) {
+                return PION_FS_OPS_E_SYMLINK_LOOP;
+            }
+        }
+        return map_errno(e);
+    }
+    int32_t rc = check_reg_fd(fd);
+    if (rc != 0) {
+        close(fd);
+        return rc;
+    }
+    return lock_fd(fd, LOCK_SH);
+}
+
+int32_t pion_fs_ops_flock_unlock(int64_t handle) {
+    int fd = -1;
+    int32_t rc = retire_handle(handle, 1 << KIND_LOCK, &fd);
+    if (rc != 0) {
+        return rc;
+    }
+    (void)flock(fd, LOCK_UN);
+    return close(fd) == 0 ? 0 : map_errno(errno);
+}
+
+int64_t pion_fs_ops_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
+}
+
+static void os_message(int32_t os, char *buf, size_t cap);
+
+#else
+// =============================================================================================
+// Windows implementation (Wide API)
+// =============================================================================================
+
+#ifndef SYMBOLIC_LINK_FLAG_DIRECTORY
+#define SYMBOLIC_LINK_FLAG_DIRECTORY 0x1
+#endif
+#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+#ifndef IO_REPARSE_TAG_SYMLINK
+#define IO_REPARSE_TAG_SYMLINK 0xA000000CL
+#endif
+#ifndef IO_REPARSE_TAG_MOUNT_POINT
+#define IO_REPARSE_TAG_MOUNT_POINT 0xA0000003L
+#endif
+#ifndef FSCTL_GET_REPARSE_POINT
+#define FSCTL_GET_REPARSE_POINT 0x000900A8
+#endif
+#ifndef MAXIMUM_REPARSE_DATA_BUFFER_SIZE
+#define MAXIMUM_REPARSE_DATA_BUFFER_SIZE (16 * 1024)
+#endif
+#ifndef BCRYPT_USE_SYSTEM_PREFERRED_RNG
+#define BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x00000002
+#endif
+
+#define SH_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+#define SH_RW (FILE_SHARE_READ | FILE_SHARE_WRITE)
+
+static int32_t map_win(DWORD e) {
+    switch (e) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_NAME:
+    case ERROR_BAD_NETPATH:
+        return PION_FS_OPS_E_NOT_FOUND;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_PRIVILEGE_NOT_HELD:
+    case ERROR_WRITE_PROTECT:
+        return PION_FS_OPS_E_PERMISSION;
+    case ERROR_DIRECTORY:
+        return PION_FS_OPS_E_NOT_DIR;
+    case ERROR_CANT_RESOLVE_FILENAME:
+    case ERROR_STOPPED_ON_SYMLINK:
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS:
+        return PION_FS_OPS_E_ALREADY_EXISTS;
+    case ERROR_DIR_NOT_EMPTY:
+        return PION_FS_OPS_E_NOT_EMPTY;
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY:
+        return PION_FS_OPS_E_NOMEM;
+    case ERROR_LOCK_VIOLATION:
+        return PION_FS_OPS_E_BUSY;
+    case ERROR_NOT_SUPPORTED:
+    case ERROR_INVALID_FUNCTION:
+        return PION_FS_OPS_E_UNSUPPORTED;
+    default:
+        if (e == 0 || e > 100000) {
+            return PION_FS_OPS_E_OS_BASE - 1;
+        }
+        return PION_FS_OPS_E_OS_BASE - (int32_t)e;
+    }
+}
+static int32_t last_win(void) { return map_win(GetLastError()); }
+
+// Strict UTF-8 -> NUL-terminated UTF-16 (malloc'd); NULL on invalid UTF-8 or OOM (*st set).
+static wchar_t *widen(const char *s, int64_t len, int32_t *st) {
+    if (len == 0) {
+        wchar_t *w = (wchar_t *)malloc(sizeof(wchar_t));
+        if (w == NULL) {
+            *st = PION_FS_OPS_E_NOMEM;
+            return NULL;
+        }
+        w[0] = 0;
+        return w;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, (int)len, NULL, 0);
+    if (n <= 0) {
+        *st = PION_FS_OPS_E_INVALID_INPUT;
+        return NULL;
+    }
+    wchar_t *w = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
+    if (w == NULL) {
+        *st = PION_FS_OPS_E_NOMEM;
+        return NULL;
+    }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, (int)len, w, n) != n) {
+        free(w);
+        *st = PION_FS_OPS_E_INVALID_INPUT;
+        return NULL;
+    }
+    w[n] = 0;
+    return w;
+}
+
+// UTF-16 (n units) -> malloc'd UTF-8.
+static char *narrow(const wchar_t *w, int n, int64_t *out_len) {
+    int m = n == 0 ? 0 : WideCharToMultiByte(CP_UTF8, 0, w, n, NULL, 0, NULL, NULL);
+    if (n != 0 && m <= 0) {
+        return NULL;
+    }
+    char *s = (char *)malloc((size_t)m + 1);
+    if (s == NULL) {
+        return NULL;
+    }
+    if (m > 0 && WideCharToMultiByte(CP_UTF8, 0, w, n, s, m, NULL, NULL) != m) {
+        free(s);
+        return NULL;
+    }
+    s[m] = 0;
+    set64(out_len, m);
+    return s;
+}
+
+#define WPATH(var, p, n)                                                                                               \
+    int32_t var##_st = PION_FS_OPS_E_INVALID_INPUT;                                                                        \
+    wchar_t *var = path_ok(p, n) ? widen(p, n, &var##_st) : NULL
+
+static const uint64_t EPOCH_DIFF_100NS = 116444736000000000ULL;
+
+static double ft_ms(FILETIME f) {
+    int64_t v = (int64_t)((((uint64_t)f.dwHighDateTime) << 32) | f.dwLowDateTime) - (int64_t)EPOCH_DIFF_100NS;
+    // floor-borrowed seconds as POSIX timespec, then sec * 1e3 + nsec / 1e6
+    int64_t sec = v / 10000000;
+    int64_t rem = v % 10000000;
+    if (rem < 0) {
+        sec -= 1;
+        rem += 10000000;
+    }
+    return ts_ms(sec, rem * 100);
+}
+
+static int ms_to_ft(double ms, FILETIME *out) {
+    int64_t s = 0, ns = 0;
+    if (!ms_split(ms, &s, &ns)) {
+        return 0;
+    }
+    int64_t v = s * 10000000 + ns / 100 + (int64_t)EPOCH_DIFF_100NS;
+    if (v < 0) {
+        return 0;
+    }
+    out->dwLowDateTime = (DWORD)((uint64_t)v & 0xFFFFFFFFu);
+    out->dwHighDateTime = (DWORD)((uint64_t)v >> 32);
+    return 1;
+}
+
+static int is_name_surrogate(DWORD attrs, DWORD tag) {
+    return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && (tag & 0x20000000u) != 0;
+}
+
+static int get_tag(HANDLE h, FILE_ATTRIBUTE_TAG_INFO *t) {
+    return GetFileInformationByHandleEx(h, FileAttributeTagInfo, t, sizeof(*t)) != 0;
+}
+
+int32_t pion_fs_ops_random_bytes(uint8_t *buf, int64_t len) {
+    if (len < 0 || (len > 0 && buf == NULL)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    while (len > 0) {
+        ULONG chunk = len > 0x40000000 ? 0x40000000u : (ULONG)len;
+        if (BCryptGenRandom(NULL, buf, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            return PION_FS_OPS_E_OS_BASE - 1;
+        }
+        buf += chunk;
+        len -= chunk;
+    }
+    return 0;
+}
+
+static void rand_hex16(char out[17]) {
+    uint8_t r[8];
+    if (pion_fs_ops_random_bytes(r, 8) != 0) {
+        uint64_t v = ((uint64_t)GetCurrentProcessId() << 32) ^ a_fetch_add64(&g_rand_counter, 1u) ^ GetTickCount64();
+        memcpy(r, &v, 8);
+    }
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        out[2 * i] = hx[r[i] >> 4];
+        out[2 * i + 1] = hx[r[i] & 15];
+    }
+    out[16] = 0;
+}
+
+static HANDLE open_meta(const wchar_t *w, int follow, DWORD access) {
+    return CreateFileW(w, access, SH_ALL, NULL, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
+}
+
+static void fill_stat_h(HANDLE h, const BY_HANDLE_FILE_INFORMATION *bi, uint8_t *out) {
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    memset(&tag, 0, sizeof(tag));
+    int32_t kind;
+    if (get_tag(h, &tag) && is_name_surrogate(tag.FileAttributes, tag.ReparseTag)) {
+        kind = PION_FS_OPS_KIND_LINK;
+    } else if ((bi->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        kind = PION_FS_OPS_KIND_DIR;
+    } else if (GetFileType(h) == FILE_TYPE_DISK) {
+        kind = PION_FS_OPS_KIND_FILE;
+    } else {
+        kind = PION_FS_OPS_KIND_OTHER;
+    }
+    FILE_BASIC_INFO basic;
+    memset(&basic, 0, sizeof(basic));
+    FILETIME ct = bi->ftLastWriteTime;
+    if (GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic))) {
+        ct.dwLowDateTime = (DWORD)((uint64_t)basic.ChangeTime.QuadPart & 0xFFFFFFFFu);
+        ct.dwHighDateTime = (DWORD)((uint64_t)basic.ChangeTime.QuadPart >> 32);
+    }
+    uint32_t mode = (bi->dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666;
+    if (kind == PION_FS_OPS_KIND_DIR) {
+        mode |= 0111;
+    }
+    memset(out, 0, PION_FS_OPS_STAT_SIZE);
+    put_i32(out, kind);
+    put_u32(out + 4, mode);
+    put_i64(out + 8, (int64_t)(((uint64_t)bi->nFileSizeHigh << 32) | bi->nFileSizeLow));
+    put_u64(out + 16, (uint64_t)bi->dwVolumeSerialNumber);
+    put_u64(out + 24, ((uint64_t)bi->nFileIndexHigh << 32) | bi->nFileIndexLow);
+    put_f64(out + 32, ft_ms(bi->ftLastWriteTime));
+    put_f64(out + 40, ft_ms(ct));
+    put_f64(out + 48, ft_ms(bi->ftLastAccessTime));
+    put_i32(out + 56, -1);
+    put_u32(out + 60, (uint32_t)bi->nNumberOfLinks);
+}
+
+int32_t pion_fs_ops_stat(const char *path, int64_t path_len, int32_t follow, uint8_t *out) {
+    if (out == NULL) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    HANDLE h = open_meta(w, follow, FILE_READ_ATTRIBUTES);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return last_win();
+    }
+    BY_HANDLE_FILE_INFORMATION bi;
+    int32_t rc = 0;
+    if (!GetFileInformationByHandle(h, &bi)) {
+        rc = last_win();
+    } else {
+        fill_stat_h(h, &bi, out);
+    }
+    CloseHandle(h);
+    return rc;
+}
+
+// Strips `\\?\` / `\\?\UNC\` as libuv does.
+static char *plain_final(const wchar_t *b, int n, int64_t *out_len) {
+    if (n >= 8 && wcsncmp(b, L"\\\\?\\UNC\\", 8) == 0) {
+        wchar_t *t = (wchar_t *)malloc(((size_t)n - 6 + 1) * sizeof(wchar_t));
+        if (t == NULL) {
+            return NULL;
+        }
+        t[0] = L'\\';
+        t[1] = L'\\';
+        memcpy(t + 2, b + 8, ((size_t)n - 8) * sizeof(wchar_t));
+        char *s = narrow(t, n - 6, out_len);
+        free(t);
+        return s;
+    }
+    if (n >= 4 && wcsncmp(b, L"\\\\?\\", 4) == 0) {
+        return narrow(b + 4, n - 4, out_len);
+    }
+    return narrow(b, n, out_len);
+}
+
+void *pion_fs_ops_realpath(const char *path, int64_t path_len, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        set32(out_status, w_st);
+        return NULL;
+    }
+    HANDLE h = open_meta(w, 1, 0);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        set32(out_status, last_win());
+        return NULL;
+    }
+    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, 0);
+    if (need == 0) {
+        set32(out_status, last_win());
+        CloseHandle(h);
+        return NULL;
+    }
+    wchar_t *b = (wchar_t *)malloc(((size_t)need + 1) * sizeof(wchar_t));
+    if (b == NULL) {
+        CloseHandle(h);
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    DWORD got = GetFinalPathNameByHandleW(h, b, need + 1, 0);
+    int32_t err = last_win();
+    CloseHandle(h);
+    if (got == 0 || got > need) {
+        free(b);
+        set32(out_status, err);
+        return NULL;
+    }
+    char *s = plain_final(b, (int)got, out_len);
+    free(b);
+    set32(out_status, s == NULL ? PION_FS_OPS_E_NOMEM : 0);
+    return s;
+}
+
+typedef struct {
+    ULONG ReparseTag;
+    USHORT ReparseDataLength;
+    USHORT Reserved;
+    USHORT SubstituteNameOffset;
+    USHORT SubstituteNameLength;
+    USHORT PrintNameOffset;
+    USHORT PrintNameLength;
+} pion_reparse_head_t;
+
+void *pion_fs_ops_readlink(const char *path, int64_t path_len, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        set32(out_status, w_st);
+        return NULL;
+    }
+    HANDLE h = open_meta(w, 0, 0);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        set32(out_status, last_win());
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+    if (buf == NULL) {
+        CloseHandle(h);
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    DWORD got = 0;
+    if (!DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, buf, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &got, NULL)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        free(buf);
+        set32(out_status, e == ERROR_NOT_A_REPARSE_POINT ? PION_FS_OPS_E_INVALID_INPUT : map_win(e));
+        return NULL;
+    }
+    CloseHandle(h);
+    pion_reparse_head_t head;
+    if (got < sizeof(head)) {
+        free(buf);
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    memcpy(&head, buf, sizeof(head));
+    size_t path_base;
+    if (head.ReparseTag == IO_REPARSE_TAG_SYMLINK) {
+        path_base = sizeof(head) + 4; // + ULONG Flags
+    } else if (head.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+        path_base = sizeof(head);
+    } else {
+        free(buf);
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    // Prefer the print name; fall back to the substitute name. Every length is checked against
+    // the bytes the kernel returned.
+    USHORT off = head.PrintNameLength != 0 ? head.PrintNameOffset : head.SubstituteNameOffset;
+    USHORT ln = head.PrintNameLength != 0 ? head.PrintNameLength : head.SubstituteNameLength;
+    if ((size_t)path_base + off + ln > got || (ln & 1u) != 0) {
+        free(buf);
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    int n = ln / 2;
+    wchar_t *t = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
+    if (t == NULL) {
+        free(buf);
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    memcpy(t, buf + path_base + off, ln);
+    t[n] = 0;
+    free(buf);
+    char *s = plain_final(t, n, out_len);
+    free(t);
+    set32(out_status, s == NULL ? PION_FS_OPS_E_NOMEM : 0);
+    return s;
+}
+
+int32_t pion_fs_ops_symlink(const char *target, int64_t target_len, const char *link, int64_t link_len, int32_t is_dir) {
+    WPATH(t, target, target_len);
+    if (t == NULL) {
+        return t_st;
+    }
+    WPATH(l, link, link_len);
+    if (l == NULL) {
+        free(t);
+        return l_st;
+    }
+    for (wchar_t *c = t; *c; c++) {
+        if (*c == L'/') {
+            *c = L'\\';
+        }
+    }
+    DWORD flags = is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
+    BOOLEAN ok = CreateSymbolicLinkW(l, t, flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
+    if (!ok && GetLastError() == ERROR_INVALID_PARAMETER) {
+        ok = CreateSymbolicLinkW(l, t, flags);
+    }
+    int32_t rc = ok ? 0 : last_win();
+    free(t);
+    free(l);
+    return rc;
+}
+
+int32_t pion_fs_ops_hard_link(const char *from, int64_t from_len, const char *to, int64_t to_len) {
+    WPATH(f, from, from_len);
+    if (f == NULL) {
+        return f_st;
+    }
+    WPATH(t, to, to_len);
+    if (t == NULL) {
+        free(f);
+        return t_st;
+    }
+    int32_t rc = CreateHardLinkW(t, f, NULL) ? 0 : last_win();
+    free(f);
+    free(t);
+    return rc;
+}
+
+int32_t pion_fs_ops_chmod(const char *path, int64_t path_len, int32_t mode) {
+    if (mode < 0 || mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    DWORD a = GetFileAttributesW(w);
+    int32_t rc = 0;
+    if (a == INVALID_FILE_ATTRIBUTES) {
+        rc = last_win();
+    } else {
+        DWORD na = (mode & 0200) ? (a & ~(DWORD)FILE_ATTRIBUTE_READONLY) : (a | FILE_ATTRIBUTE_READONLY);
+        if (na != a && !SetFileAttributesW(w, na)) {
+            rc = last_win();
+        }
+    }
+    free(w);
+    return rc;
+}
+
+int32_t pion_fs_ops_utimes(const char *path, int64_t path_len, double atime_ms, double mtime_ms, int32_t nofollow) {
+    FILETIME at, mt;
+    if (!ms_to_ft(atime_ms, &at) || !ms_to_ft(mtime_ms, &mt)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    HANDLE h = open_meta(w, !nofollow, FILE_WRITE_ATTRIBUTES);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return last_win();
+    }
+    int32_t rc = SetFileTime(h, NULL, &at, &mt) ? 0 : last_win();
+    CloseHandle(h);
+    return rc;
+}
+
+static int32_t check_reg_h(HANDLE h) {
+    FILE_ATTRIBUTE_TAG_INFO t;
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        return PION_FS_OPS_E_NOT_REGULAR;
+    }
+    if (!get_tag(h, &t)) {
+        return last_win();
+    }
+    if (is_name_surrogate(t.FileAttributes, t.ReparseTag)) {
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    }
+    if ((t.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return PION_FS_OPS_E_IS_DIR;
+    }
+    return 0;
+}
+
+static int32_t set_len(HANDLE h, int64_t n) {
+    FILE_END_OF_FILE_INFO eof;
+    eof.EndOfFile.QuadPart = n;
+    return SetFileInformationByHandle(h, FileEndOfFileInfo, &eof, sizeof(eof)) ? 0 : last_win();
+}
+
+int32_t pion_fs_ops_truncate(const char *path, int64_t path_len, int64_t size) {
+    if (size < 0) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    HANDLE h = CreateFileW(w, GENERIC_WRITE, SH_ALL, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return last_win();
+    }
+    int32_t rc = check_reg_h(h);
+    if (rc == 0) {
+        rc = set_len(h, size);
+    }
+    CloseHandle(h);
+    return rc;
+}
+
+static int32_t kind_of_find(const WIN32_FIND_DATAW *fd) {
+    if (is_name_surrogate(fd->dwFileAttributes, fd->dwReserved0)) {
+        return PION_FS_OPS_KIND_LINK;
+    }
+    if (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        return PION_FS_OPS_KIND_DIR;
+    }
+    if (fd->dwFileAttributes & FILE_ATTRIBUTE_DEVICE) {
+        return PION_FS_OPS_KIND_OTHER;
+    }
+    return PION_FS_OPS_KIND_FILE;
+}
+
+// Lists the directory named by `w` (pattern `w\*`).
+static void *list_dir_w(const wchar_t *w, int sorted, int with_mode, int64_t *out_len, int32_t *out_status) {
+    size_t wl = wcslen(w);
+    wchar_t *pat = (wchar_t *)malloc((wl + 3) * sizeof(wchar_t));
+    if (pat == NULL) {
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    memcpy(pat, w, wl * sizeof(wchar_t));
+    size_t at = wl;
+    if (at > 0 && pat[at - 1] != L'\\' && pat[at - 1] != L'/') {
+        pat[at++] = L'\\';
+    }
+    pat[at++] = L'*';
+    pat[at] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    free(pat);
+    if (f == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        set32(out_status, e == ERROR_DIRECTORY ? PION_FS_OPS_E_NOT_DIR : map_win(e));
+        return NULL;
+    }
+    dir_list_t l = {0};
+    int32_t status = 0;
+    do {
+        const wchar_t *nm = fd.cFileName;
+        if (nm[0] == L'.' && (nm[1] == 0 || (nm[1] == L'.' && nm[2] == 0))) {
+            continue;
+        }
+        int64_t nl = 0;
+        char *u = narrow(nm, (int)wcslen(nm), &nl);
+        if (u == NULL) {
+            status = PION_FS_OPS_E_NOMEM;
+            break;
+        }
+        int32_t kind = kind_of_find(&fd);
+        uint32_t mode = 0;
+        if (with_mode) {
+            mode = (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666;
+            if (kind == PION_FS_OPS_KIND_DIR) {
+                mode |= 0111;
+            }
+        }
+        int ok = dir_list_push(&l, u, (size_t)nl, kind, mode);
+        free(u);
+        if (!ok) {
+            status = PION_FS_OPS_E_NOMEM;
+            break;
+        }
+    } while (FindNextFileW(f, &fd));
+    if (status == 0 && GetLastError() != ERROR_NO_MORE_FILES) {
+        status = last_win();
+    }
+    FindClose(f);
+    if (status != 0) {
+        dir_list_free(&l);
+        set32(out_status, status);
+        return NULL;
+    }
+    return dir_list_finish(&l, sorted, out_len, out_status);
+}
+
+void *pion_fs_ops_read_dir(const char *path, int64_t path_len, int32_t sorted, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        set32(out_status, w_st);
+        return NULL;
+    }
+    void *r = list_dir_w(w, sorted, 0, out_len, out_status);
+    free(w);
+    return r;
+}
+
+static int32_t mkdir_one_w(const wchar_t *w, int exist_ok) {
+    if (CreateDirectoryW(w, NULL)) {
+        return 0;
+    }
+    DWORD e = GetLastError();
+    if (e == ERROR_ALREADY_EXISTS && exist_ok) {
+        DWORD a = GetFileAttributesW(w);
+        return (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) ? 0 : PION_FS_OPS_E_NOT_DIR;
+    }
+    return map_win(e);
+}
+
+int32_t pion_fs_ops_mkdir(const char *path, int64_t path_len, int32_t mode, int32_t flags) {
+    if (mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    int32_t rc = 0;
+    if ((flags & 1) == 0) {
+        rc = mkdir_one_w(w, 0);
+    } else {
+        size_t n = wcslen(w);
+        // Skip a drive (`C:\`) or UNC (`\\server\share\`) prefix.
+        size_t start = 1;
+        if (n >= 3 && w[1] == L':') {
+            start = 3;
+        } else if (n >= 2 && (w[0] == L'\\' || w[0] == L'/') && (w[1] == L'\\' || w[1] == L'/')) {
+            int seps = 0;
+            for (start = 2; start < n && seps < 2; start++) {
+                if (w[start] == L'\\' || w[start] == L'/') {
+                    seps++;
+                }
+            }
+        }
+        for (size_t i = start; i <= n && rc == 0; i++) {
+            if (i == n || w[i] == L'\\' || w[i] == L'/') {
+                if (w[i - 1] == L'\\' || w[i - 1] == L'/') {
+                    continue;
+                }
+                wchar_t saved = w[i];
+                w[i] = 0;
+                rc = mkdir_one_w(w, 1);
+                w[i] = saved;
+            }
+        }
+    }
+    free(w);
+    return rc;
+}
+
+static int32_t remove_tree_w(const wchar_t *w, int depth) {
+    if (depth > 256) {
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    }
+    DWORD a = GetFileAttributesW(w);
+    if (a == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        return (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? 0 : map_win(e);
+    }
+    if ((a & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if (a & FILE_ATTRIBUTE_READONLY) {
+            (void)SetFileAttributesW(w, a & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+        }
+        return DeleteFileW(w) ? 0 : last_win();
+    }
+    if ((a & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        size_t wl = wcslen(w);
+        wchar_t *pat = (wchar_t *)malloc((wl + 3) * sizeof(wchar_t));
+        if (pat == NULL) {
+            return PION_FS_OPS_E_NOMEM;
+        }
+        memcpy(pat, w, wl * sizeof(wchar_t));
+        pat[wl] = L'\\';
+        pat[wl + 1] = L'*';
+        pat[wl + 2] = 0;
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+        free(pat);
+        if (f != INVALID_HANDLE_VALUE) {
+            int32_t rc = 0;
+            do {
+                const wchar_t *nm = fd.cFileName;
+                if (nm[0] == L'.' && (nm[1] == 0 || (nm[1] == L'.' && nm[2] == 0))) {
+                    continue;
+                }
+                size_t nl = wcslen(nm);
+                wchar_t *child = (wchar_t *)malloc((wl + nl + 2) * sizeof(wchar_t));
+                if (child == NULL) {
+                    rc = PION_FS_OPS_E_NOMEM;
+                    break;
+                }
+                memcpy(child, w, wl * sizeof(wchar_t));
+                child[wl] = L'\\';
+                memcpy(child + wl + 1, nm, (nl + 1) * sizeof(wchar_t));
+                rc = remove_tree_w(child, depth + 1);
+                free(child);
+            } while (rc == 0 && FindNextFileW(f, &fd));
+            FindClose(f);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+    }
+    // A directory link / junction is removed itself, never what it points at.
+    return RemoveDirectoryW(w) ? 0 : last_win();
+}
+
+int32_t pion_fs_ops_remove(const char *path, int64_t path_len, int32_t recursive) {
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    int32_t rc;
+    DWORD a = GetFileAttributesW(w);
+    if (a == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        rc = (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? 0 : map_win(e);
+    } else if ((a & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        rc = DeleteFileW(w) ? 0 : last_win();
+    } else if (recursive) {
+        rc = remove_tree_w(w, 0);
+    } else {
+        rc = RemoveDirectoryW(w) ? 0 : last_win();
+    }
+    free(w);
+    return rc;
+}
+
+static int move_retry(const wchar_t *s, const wchar_t *d, DWORD flags) {
+    static const DWORD waits[] = {20, 40, 80, 160};
+    for (int i = 0;; i++) {
+        if (MoveFileExW(s, d, flags)) {
+            return 1;
+        }
+        DWORD e = GetLastError();
+        if (i < 4 && (e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION)) {
+            Sleep(waits[i]);
+            continue;
+        }
+        return 0;
+    }
+}
+
+int32_t pion_fs_ops_rename(const char *from, int64_t from_len, const char *to, int64_t to_len, int32_t sync_dir) {
+    WPATH(f, from, from_len);
+    if (f == NULL) {
+        return f_st;
+    }
+    WPATH(t, to, to_len);
+    if (t == NULL) {
+        free(f);
+        return t_st;
+    }
+    DWORD flags = MOVEFILE_REPLACE_EXISTING | (sync_dir ? MOVEFILE_WRITE_THROUGH : 0);
+    int32_t rc = move_retry(f, t, flags) ? 0 : last_win();
+    free(f);
+    free(t);
+    return rc;
+}
+
+static int64_t file_size_h(HANDLE h) {
+    LARGE_INTEGER sz;
+    return GetFileSizeEx(h, &sz) ? (int64_t)sz.QuadPart : -1;
+}
+
+static int read_at(HANDLE h, uint8_t *buf, size_t want, int64_t off, size_t *got) {
+    size_t tot = 0;
+    while (tot < want) {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        uint64_t cur = (uint64_t)off + tot;
+        ov.Offset = (DWORD)(cur & 0xFFFFFFFFu);
+        ov.OffsetHigh = (DWORD)(cur >> 32);
+        DWORD n = 0;
+        DWORD chunk = (want - tot) > 0x7FFFFFFFu ? 0x7FFFFFFFu : (DWORD)(want - tot);
+        if (!ReadFile(h, buf + tot, chunk, &n, &ov)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) {
+                break;
+            }
+            return 0;
+        }
+        if (n == 0) {
+            break;
+        }
+        tot += n;
+    }
+    *got = tot;
+    return 1;
+}
+
+static int write_at(HANDLE h, const uint8_t *data, size_t len, int64_t off) {
+    size_t done = 0;
+    while (done < len) {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        uint64_t cur = (uint64_t)off + done;
+        ov.Offset = (DWORD)(cur & 0xFFFFFFFFu);
+        ov.OffsetHigh = (DWORD)(cur >> 32);
+        DWORD n = 0;
+        DWORD chunk = (len - done) > 0x7FFFFFFFu ? 0x7FFFFFFFu : (DWORD)(len - done);
+        if (!WriteFile(h, data + done, chunk, &n, &ov)) {
+            return 0;
+        }
+        if (n == 0) {
+            SetLastError(ERROR_WRITE_FAULT);
+            return 0;
+        }
+        done += n;
+    }
+    return 1;
+}
+
+static int write_seq(HANDLE h, const uint8_t *data, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        DWORD n = 0;
+        DWORD chunk = (len - done) > 0x7FFFFFFFu ? 0x7FFFFFFFu : (DWORD)(len - done);
+        if (!WriteFile(h, data + done, chunk, &n, NULL)) {
+            return 0;
+        }
+        if (n == 0) {
+            SetLastError(ERROR_WRITE_FAULT);
+            return 0;
+        }
+        done += n;
+    }
+    return 1;
+}
+
+void *pion_fs_ops_read_file(const char *path, int64_t path_len, int64_t max_bytes, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    if (max_bytes < 0) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        set32(out_status, w_st);
+        return NULL;
+    }
+    HANDLE h = CreateFileW(w, GENERIC_READ, SH_ALL, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        set32(out_status, last_win());
+        return NULL;
+    }
+    int32_t rc = check_reg_h(h);
+    int64_t size = rc == 0 ? file_size_h(h) : 0;
+    if (rc == 0 && size < 0) {
+        rc = last_win();
+    }
+    if (rc == 0 && size > max_bytes) {
+        rc = PION_FS_OPS_E_TOO_LARGE;
+    }
+    if (rc != 0) {
+        CloseHandle(h);
+        set32(out_status, rc);
+        return NULL;
+    }
+    size_t cap = (size_t)size + 1u;
+    uint8_t *buf = (uint8_t *)malloc(cap + 1);
+    if (buf == NULL) {
+        CloseHandle(h);
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    size_t got = 0;
+    if (!read_at(h, buf, cap, 0, &got)) {
+        rc = last_win();
+    } else if (got > (size_t)max_bytes) {
+        rc = PION_FS_OPS_E_TOO_LARGE;
+    }
+    CloseHandle(h);
+    if (rc != 0) {
+        free(buf);
+        set32(out_status, rc);
+        return NULL;
+    }
+    buf[got] = 0;
+    set64(out_len, (int64_t)got);
+    set32(out_status, 0);
+    return buf;
+}
+
+// `<dir>\.pion-fs-<tag>.<pid>.<hex16>` as UTF-16.
+static wchar_t *sibling_tmp_w(const wchar_t *w, const char *tag) {
+    size_t n = wcslen(w);
+    size_t cut = n;
+    while (cut > 0 && w[cut - 1] != L'\\' && w[cut - 1] != L'/' && w[cut - 1] != L':') {
+        cut--;
+    }
+    char hex[17];
+    rand_hex16(hex);
+    char name[96];
+    snprintf(name, sizeof(name), ".pion-fs-%s.%lu.%s", tag, (unsigned long)GetCurrentProcessId(), hex);
+    size_t nl = strlen(name);
+    wchar_t *out = (wchar_t *)malloc((cut + nl + 1) * sizeof(wchar_t));
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, w, cut * sizeof(wchar_t));
+    for (size_t i = 0; i <= nl; i++) {
+        out[cut + i] = (wchar_t)(unsigned char)name[i];
+    }
+    return out;
+}
+
+int32_t pion_fs_ops_write_file_atomic(const char *path, int64_t path_len, const uint8_t *data, int64_t len, int32_t mode,
+                                  int32_t sync_dir) {
+    if (len < 0 || (len > 0 && data == NULL) || mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    wchar_t *tmp = NULL;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD attrs = (mode >= 0 && (mode & 0200) == 0) ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL;
+    for (int i = 0; i < 8 && h == INVALID_HANDLE_VALUE; i++) {
+        free(tmp);
+        tmp = sibling_tmp_w(w, "tmp");
+        if (tmp == NULL) {
+            free(w);
+            return PION_FS_OPS_E_NOMEM;
+        }
+        h = CreateFileW(tmp, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_EXISTS) {
+            break;
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        int32_t rc = last_win();
+        free(tmp);
+        free(w);
+        return rc;
+    }
+    int32_t rc = 0;
+    if (!write_seq(h, data, (size_t)len) || !FlushFileBuffers(h)) {
+        rc = last_win();
+    }
+    CloseHandle(h);
+    if (rc == 0 && attrs == FILE_ATTRIBUTE_READONLY) {
+        (void)SetFileAttributesW(tmp, attrs);
+    }
+    if (rc == 0 && !move_retry(tmp, w, MOVEFILE_REPLACE_EXISTING | (sync_dir ? MOVEFILE_WRITE_THROUGH : 0))) {
+        rc = last_win();
+    }
+    if (rc != 0) {
+        (void)SetFileAttributesW(tmp, FILE_ATTRIBUTE_NORMAL);
+        (void)DeleteFileW(tmp);
+    }
+    free(tmp);
+    free(w);
+    return rc;
+}
+
+int32_t pion_fs_ops_rotate_in_place(const char *path, int64_t path_len, int64_t cap, int64_t keep) {
+    if (cap < 0 || keep < 0 || path_len > 65535 - 8) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    HANDLE from = CreateFileW(w, GENERIC_READ, SH_ALL, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (from == INVALID_HANDLE_VALUE) {
+        free(w);
+        return 0;
+    }
+    int64_t size = file_size_h(from);
+    if (size < 0 || size <= cap || check_reg_h(from) != 0) {
+        CloseHandle(from);
+        free(w);
+        return 0;
+    }
+    size_t wl = wcslen(w);
+    wchar_t *tmp = (wchar_t *)malloc((wl + 8) * sizeof(wchar_t));
+    wchar_t *bak = (wchar_t *)malloc((wl + 8) * sizeof(wchar_t));
+    uint8_t *buf = (uint8_t *)malloc(64 * 1024);
+    int32_t rc = 0;
+    HANDLE to = INVALID_HANDLE_VALUE;
+    if (tmp == NULL || bak == NULL || buf == NULL) {
+        rc = PION_FS_OPS_E_NOMEM;
+        goto done;
+    }
+    memcpy(tmp, w, wl * sizeof(wchar_t));
+    memcpy(tmp + wl, L".1.tmp", 7 * sizeof(wchar_t));
+    memcpy(bak, w, wl * sizeof(wchar_t));
+    memcpy(bak + wl, L".1", 3 * sizeof(wchar_t));
+    to = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (to == INVALID_HANDLE_VALUE) {
+        rc = last_win();
+        goto done;
+    }
+    {
+        int64_t at = size > keep ? size - keep : 0;
+        for (int pass = 0; pass < 2 && rc == 0; pass++) {
+            while (at < size) {
+                size_t want = (size_t)(size - at) < 64 * 1024 ? (size_t)(size - at) : 64 * 1024;
+                size_t got = 0;
+                if (!read_at(from, buf, want, at, &got)) {
+                    rc = last_win();
+                    break;
+                }
+                if (got == 0) {
+                    break;
+                }
+                if (!write_seq(to, buf, got)) {
+                    rc = last_win();
+                    break;
+                }
+                at += (int64_t)got;
+            }
+            int64_t ns = file_size_h(from);
+            if (ns >= 0) {
+                size = ns;
+            }
+        }
+    }
+    CloseHandle(to);
+    to = INVALID_HANDLE_VALUE;
+    if (rc == 0 && !move_retry(tmp, bak, MOVEFILE_REPLACE_EXISTING)) {
+        rc = last_win();
+    }
+    if (rc == 0) {
+        HANDLE t = CreateFileW(w, GENERIC_WRITE, SH_ALL, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (t == INVALID_HANDLE_VALUE) {
+            rc = last_win();
+        } else {
+            rc = set_len(t, 0);
+            CloseHandle(t);
+        }
+    } else {
+        (void)DeleteFileW(tmp);
+    }
+done:
+    if (to != INVALID_HANDLE_VALUE) {
+        CloseHandle(to);
+        (void)DeleteFileW(tmp);
+    }
+    CloseHandle(from);
+    free(tmp);
+    free(bak);
+    free(buf);
+    free(w);
+    return rc == 0 ? 1 : rc;
+}
+
+int32_t pion_fs_ops_clone_file(const char *from, int64_t from_len, const char *to, int64_t to_len, int32_t excl,
+                           int32_t allow_copy_fallback) {
+    WPATH(f, from, from_len);
+    if (f == NULL) {
+        return f_st;
+    }
+    WPATH(t, to, to_len);
+    if (t == NULL) {
+        free(f);
+        return t_st;
+    }
+    int32_t rc = 0;
+    HANDLE src = CreateFileW(f, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (src == INVALID_HANDLE_VALUE) {
+        rc = last_win();
+        free(f);
+        free(t);
+        return rc;
+    }
+    rc = check_reg_h(src);
+    if (rc == 0 && !excl) {
+        DWORD a = GetFileAttributesW(t);
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+            rc = PION_FS_OPS_E_IS_DIR;
+        }
+    }
+    // Block cloning (ReFS FSCTL_DUPLICATE_EXTENTS_TO_FILE) is not attempted: copy-on-write is
+    // reported unsupported unless a byte copy is allowed.
+    if (rc == 0 && !allow_copy_fallback) {
+        rc = PION_FS_OPS_E_UNSUPPORTED;
+    }
+    if (rc != 0) {
+        CloseHandle(src);
+        free(f);
+        free(t);
+        return rc;
+    }
+    wchar_t *made = excl ? t : sibling_tmp_w(t, "clone");
+    if (made == NULL) {
+        CloseHandle(src);
+        free(f);
+        free(t);
+        return PION_FS_OPS_E_NOMEM;
+    }
+    HANDLE dst = CreateFileW(made, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (dst == INVALID_HANDLE_VALUE) {
+        rc = last_win();
+    } else {
+        uint8_t *buf = (uint8_t *)malloc(256 * 1024);
+        if (buf == NULL) {
+            rc = PION_FS_OPS_E_NOMEM;
+        }
+        int64_t at = 0;
+        while (rc == 0) {
+            size_t got = 0;
+            if (!read_at(src, buf, 256 * 1024, at, &got)) {
+                rc = last_win();
+                break;
+            }
+            if (got == 0) {
+                break;
+            }
+            if (!write_seq(dst, buf, got)) {
+                rc = last_win();
+                break;
+            }
+            at += (int64_t)got;
+        }
+        free(buf);
+        CloseHandle(dst);
+        if (rc == 0 && !excl && !move_retry(made, t, MOVEFILE_REPLACE_EXISTING)) {
+            rc = last_win();
+        }
+        if (rc != 0) {
+            (void)DeleteFileW(made);
+        }
+    }
+    CloseHandle(src);
+    if (made != t) {
+        free(made);
+    }
+    free(f);
+    free(t);
+    return rc == 0 ? PION_FS_OPS_CLONE_COPY : rc;
+}
+
+// ---- root-confined walks ------------------------------------------------------------------------
+
+typedef struct walk_w {
+    HANDLE parents[PION_FS_OPS_MAX_DEPTH + 1];
+    int count;
+    wchar_t *full; // root\seg\...\leaf
+    wchar_t *leaf; // points into `full`
+} walk_w_t;
+
+static void walk_w_free(walk_w_t *w) {
+    for (int i = w->count - 1; i >= 0; i--) {
+        CloseHandle(w->parents[i]);
+    }
+    w->count = 0;
+    free(w->full);
+    w->full = NULL;
+}
+
+// A directory opened no-follow and held without FILE_SHARE_DELETE (it cannot be renamed or
+// removed while held).
+static HANDLE open_dir_held(const wchar_t *w, int32_t *st) {
+    HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, SH_RW, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        *st = last_win();
+        return h;
+    }
+    FILE_ATTRIBUTE_TAG_INFO t;
+    if (!get_tag(h, &t)) {
+        *st = last_win();
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    if ((t.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        *st = PION_FS_OPS_E_SYMLINK_LOOP;
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    if ((t.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        *st = PION_FS_OPS_E_NOT_DIR;
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+static int32_t walk_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int mk, walk_w_t *w) {
+    int64_t offs[PION_FS_OPS_MAX_DEPTH];
+    int64_t lens[PION_FS_OPS_MAX_DEPTH];
+    memset(w, 0, sizeof(*w));
+    if (!path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int n = split_rel(rel, rel_len, offs, lens);
+    if (n < 0) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int32_t st = 0;
+    wchar_t *wr = widen(root, root_len, &st);
+    if (wr == NULL) {
+        return st;
+    }
+    size_t rl = wcslen(wr);
+    while (rl > 1 && (wr[rl - 1] == L'\\' || wr[rl - 1] == L'/')) {
+        rl--;
+    }
+    wr[rl] = 0;
+    // root + one separator + widened rel (UTF-16 units never exceed UTF-8 bytes).
+    wchar_t *full = (wchar_t *)malloc((rl + (size_t)rel_len + 2) * sizeof(wchar_t));
+    if (full == NULL) {
+        free(wr);
+        return PION_FS_OPS_E_NOMEM;
+    }
+    memcpy(full, wr, rl * sizeof(wchar_t));
+    size_t at = rl;
+    full[at] = 0;
+    free(wr);
+    w->full = full;
+    HANDLE h = open_dir_held(full, &st);
+    if (h == INVALID_HANDLE_VALUE) {
+        walk_w_free(w);
+        return st;
+    }
+    w->parents[w->count++] = h;
+    for (int i = 0; i < n; i++) {
+        int32_t cs = 0;
+        wchar_t *seg = widen(rel + offs[i], lens[i], &cs);
+        if (seg == NULL) {
+            walk_w_free(w);
+            return cs;
+        }
+        size_t sl = wcslen(seg);
+        full[at++] = L'\\';
+        memcpy(full + at, seg, (sl + 1) * sizeof(wchar_t));
+        free(seg);
+        if (i + 1 == n) {
+            w->leaf = full + at;
+            at += sl;
+            return 0;
+        }
+        at += sl;
+        if (mk) {
+            (void)CreateDirectoryW(full, NULL);
+        }
+        h = open_dir_held(full, &st);
+        if (h == INVALID_HANDLE_VALUE) {
+            walk_w_free(w);
+            return st;
+        }
+        w->parents[w->count++] = h;
+    }
+    walk_w_free(w);
+    return PION_FS_OPS_E_INVALID_INPUT;
+}
+
+// Opens the walked leaf without following a reparse point; refuses one that is.
+static HANDLE open_leaf(walk_w_t *w, DWORD access, DWORD share, DWORD disp, DWORD extra, int32_t *st) {
+    HANDLE h = CreateFileW(w->full, access, share, NULL, disp, FILE_FLAG_OPEN_REPARSE_POINT | extra, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        *st = last_win();
+        return h;
+    }
+    int32_t rc = check_reg_h(h);
+    if (rc != 0) {
+        CloseHandle(h);
+        *st = rc;
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+void *pion_fs_ops_read_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t offset,
+                         int64_t max_bytes, int32_t flags, int64_t *out_len, int64_t *out_size, int32_t *out_status) {
+    (void)flags; // Windows has no owner-only mode bits to refuse on.
+    set64(out_len, 0);
+    set64(out_size, 0);
+    if (offset < 0 || max_bytes < 0) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        set32(out_status, rc);
+        return NULL;
+    }
+    HANDLE h = open_leaf(&w, GENERIC_READ, SH_ALL, OPEN_EXISTING, 0, &rc);
+    walk_w_free(&w);
+    if (h == INVALID_HANDLE_VALUE) {
+        set32(out_status, rc);
+        return NULL;
+    }
+    int64_t size = file_size_h(h);
+    if (size < 0 || offset > size) {
+        rc = size < 0 ? last_win() : PION_FS_OPS_E_INVALID_INPUT;
+        CloseHandle(h);
+        set32(out_status, rc);
+        return NULL;
+    }
+    set64(out_size, size);
+    int64_t want = size - offset < max_bytes ? size - offset : max_bytes;
+    uint8_t *buf = (uint8_t *)malloc((size_t)want + 1);
+    size_t got = 0;
+    if (buf == NULL) {
+        rc = PION_FS_OPS_E_NOMEM;
+    } else if (!read_at(h, buf, (size_t)want, offset, &got)) {
+        rc = last_win();
+    }
+    CloseHandle(h);
+    if (rc != 0) {
+        free(buf);
+        set32(out_status, rc);
+        return NULL;
+    }
+    buf[got] = 0;
+    set64(out_len, (int64_t)got);
+    set32(out_status, 0);
+    return buf;
+}
+
+int32_t pion_fs_ops_write_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, const uint8_t *data,
+                            int64_t len, int64_t offset, int32_t mode, int32_t truncate_end) {
+    (void)mode;
+    if (len < 0 || offset < 0 || (len > 0 && data == NULL) || offset > INT64_MAX - len) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 1, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    HANDLE h = open_leaf(&w, GENERIC_WRITE, SH_ALL, OPEN_ALWAYS, 0, &rc);
+    walk_w_free(&w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return rc;
+    }
+    int64_t size = file_size_h(h);
+    if (size < 0) {
+        rc = last_win();
+    } else if (offset > size) {
+        rc = PION_FS_OPS_E_INVALID_INPUT;
+    } else if (!write_at(h, data, (size_t)len, offset)) {
+        rc = last_win();
+    } else if (truncate_end) {
+        rc = set_len(h, offset + len);
+    }
+    CloseHandle(h);
+    return rc;
+}
+
+int32_t pion_fs_ops_create_excl_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t mode) {
+    (void)mode;
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 1, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    HANDLE h = open_leaf(&w, GENERIC_WRITE, SH_ALL, CREATE_NEW, 0, &rc);
+    walk_w_free(&w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return rc;
+    }
+    CloseHandle(h);
+    return 0;
+}
+
+int32_t pion_fs_ops_write_at_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
+                               const uint8_t *data, int64_t len, int64_t offset, int32_t sync) {
+    if (len < 0 || offset < 0 || (len > 0 && data == NULL) || offset > INT64_MAX - len) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    HANDLE h = open_leaf(&w, GENERIC_WRITE, SH_ALL, OPEN_EXISTING, 0, &rc);
+    walk_w_free(&w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return rc;
+    }
+    if (!write_at(h, data, (size_t)len, offset) || (sync && !FlushFileBuffers(h))) {
+        rc = last_win();
+    }
+    CloseHandle(h);
+    return rc;
+}
+
+static int32_t publish_under(const char *root, int64_t root_len, const char *src, int64_t src_len, const char *dst,
+                             int64_t dst_len, int replace) {
+    walk_w_t s, d;
+    int32_t rc = walk_under(root, root_len, src, src_len, 0, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = walk_under(root, root_len, dst, dst_len, 1, &d);
+    if (rc != 0) {
+        walk_w_free(&s);
+        return rc;
+    }
+    HANDLE sh = open_leaf(&s, FILE_READ_ATTRIBUTES, SH_ALL, OPEN_EXISTING, 0, &rc);
+    if (sh != INVALID_HANDLE_VALUE) {
+        CloseHandle(sh);
+        if (replace) {
+            HANDLE dh = CreateFileW(d.full, FILE_READ_ATTRIBUTES, SH_ALL, NULL, OPEN_EXISTING,
+                                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            if (dh != INVALID_HANDLE_VALUE) {
+                rc = check_reg_h(dh);
+                CloseHandle(dh);
+            }
+        }
+        if (rc == 0 && !move_retry(s.full, d.full, replace ? MOVEFILE_REPLACE_EXISTING : 0)) {
+            rc = last_win();
+        }
+    }
+    walk_w_free(&d);
+    walk_w_free(&s);
+    return rc;
+}
+
+int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
+                                        const char *dst, int64_t dst_len) {
+    return publish_under(root, root_len, src, src_len, dst, dst_len, 0);
+}
+
+int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
+                                      const char *dst, int64_t dst_len) {
+    return publish_under(root, root_len, src, src_len, dst, dst_len, 1);
+}
+
+int32_t pion_fs_ops_write_atomic_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
+                                   const uint8_t *data, int64_t len, int32_t mode) {
+    (void)mode;
+    if (len < 0 || (len > 0 && data == NULL)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 1, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    HANDLE dh = CreateFileW(w.full, FILE_READ_ATTRIBUTES, SH_ALL, NULL, OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (dh != INVALID_HANDLE_VALUE) {
+        rc = check_reg_h(dh);
+        CloseHandle(dh);
+        if (rc != 0) {
+            walk_w_free(&w);
+            return rc;
+        }
+    }
+    wchar_t *tmp = sibling_tmp_w(w.full, "atom");
+    if (tmp == NULL) {
+        walk_w_free(&w);
+        return PION_FS_OPS_E_NOMEM;
+    }
+    HANDLE h = CreateFileW(tmp, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        rc = last_win();
+    } else {
+        if (!write_seq(h, data, (size_t)len) || !FlushFileBuffers(h)) {
+            rc = last_win();
+        }
+        CloseHandle(h);
+        if (rc == 0 && !move_retry(tmp, w.full, MOVEFILE_REPLACE_EXISTING)) {
+            rc = last_win();
+        }
+        if (rc != 0) {
+            (void)DeleteFileW(tmp);
+        }
+    }
+    free(tmp);
+    walk_w_free(&w);
+    return rc;
+}
+
+int32_t pion_fs_ops_unlink_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len) {
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    DWORD a = GetFileAttributesW(w.full);
+    if (a == INVALID_FILE_ATTRIBUTES) {
+        rc = last_win();
+    } else if ((a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        rc = PION_FS_OPS_E_IS_DIR;
+    } else if ((a & FILE_ATTRIBUTE_DIRECTORY) ? !RemoveDirectoryW(w.full) : !DeleteFileW(w.full)) {
+        rc = last_win();
+    }
+    walk_w_free(&w);
+    return rc;
+}
+
+int32_t pion_fs_ops_rmdir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len) {
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    DWORD a = GetFileAttributesW(w.full);
+    if (a == INVALID_FILE_ATTRIBUTES) {
+        rc = last_win();
+    } else if (a & FILE_ATTRIBUTE_REPARSE_POINT) {
+        rc = PION_FS_OPS_E_SYMLINK_LOOP;
+    } else if (!(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        rc = PION_FS_OPS_E_NOT_DIR;
+    } else if (!RemoveDirectoryW(w.full)) {
+        rc = last_win();
+    }
+    walk_w_free(&w);
+    return rc;
+}
+
+int32_t pion_fs_ops_ensure_dir_mode_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
+                                      int32_t mode) {
+    if (mode < 0 || mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 1, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!CreateDirectoryW(w.full, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        rc = last_win();
+    } else {
+        HANDLE h = open_dir_held(w.full, &rc);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+        }
+    }
+    walk_w_free(&w);
+    return rc;
+}
+
+void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t *out_len,
+                             int32_t *out_status) {
+    set64(out_len, 0);
+    if (!path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    int32_t rc = 0;
+    if (rel_len == 0 || (rel_len == 1 && rel[0] == '.')) {
+        wchar_t *wr = widen(root, root_len, &rc);
+        if (wr == NULL) {
+            set32(out_status, rc);
+            return NULL;
+        }
+        HANDLE h = open_dir_held(wr, &rc);
+        void *r = NULL;
+        if (h == INVALID_HANDLE_VALUE) {
+            set32(out_status, rc);
+        } else {
+            r = list_dir_w(wr, 1, 1, out_len, out_status);
+            CloseHandle(h);
+        }
+        free(wr);
+        return r;
+    }
+    walk_w_t w;
+    rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        set32(out_status, rc);
+        return NULL;
+    }
+    HANDLE h = open_dir_held(w.full, &rc);
+    void *r = NULL;
+    if (h == INVALID_HANDLE_VALUE) {
+        set32(out_status, rc);
+    } else {
+        r = list_dir_w(w.full, 1, 1, out_len, out_status);
+        CloseHandle(h);
+    }
+    walk_w_free(&w);
+    return r;
+}
+
+// ---- handles ---------------------------------------------------------------------------------------
+
+static int64_t finish_open_h(HANDLE h, int32_t kind, int64_t *out_size) {
+    int32_t rc = check_reg_h(h);
+    if (rc != 0) {
+        CloseHandle(h);
+        return rc;
+    }
+    int64_t size = file_size_h(h);
+    if (size < 0) {
+        rc = last_win();
+        CloseHandle(h);
+        return rc;
+    }
+    int64_t id = publish(h, kind, size);
+    if (id < 0) {
+        CloseHandle(h);
+        return id;
+    }
+    set64(out_size, size);
+    return id;
+}
+
+int64_t pion_fs_ops_open_ro(const char *path, int64_t path_len, int32_t nofollow, int64_t *out_size) {
+    set64(out_size, 0);
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    HANDLE h = CreateFileW(w, GENERIC_READ, SH_ALL, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | (nofollow ? FILE_FLAG_OPEN_REPARSE_POINT : 0), NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return last_win();
+    }
+    return finish_open_h(h, KIND_RO, out_size);
+}
+
+int64_t pion_fs_ops_open_ro_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t *out_size) {
+    set64(out_size, 0);
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    HANDLE h = CreateFileW(w.full, GENERIC_READ, SH_ALL, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        rc = last_win();
+    }
+    walk_w_free(&w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return rc;
+    }
+    return finish_open_h(h, KIND_RO, out_size);
+}
+
+int64_t pion_fs_ops_create_excl_open_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
+                                       int32_t mode) {
+    (void)mode;
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 1, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    HANDLE h = CreateFileW(w.full, GENERIC_READ | GENERIC_WRITE, SH_ALL, NULL, CREATE_NEW,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        rc = last_win();
+    }
+    walk_w_free(&w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return rc;
+    }
+    return finish_open_h(h, KIND_RW, NULL);
+}
+
+#define FILE_KINDS ((1 << KIND_RO) | (1 << KIND_RW))
+
+int64_t pion_fs_ops_file_pread(int64_t handle, uint8_t *buf, int64_t len, int64_t offset) {
+    if (len < 0 || offset < 0 || (len > 0 && buf == NULL) || offset > INT64_MAX - len) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    pion_fs_ops_slot_t *s = acquire(handle, FILE_KINDS);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    size_t got = 0;
+    int64_t rc = (len == 0 || read_at(s->fd, buf, (size_t)len, offset, &got)) ? (int64_t)got : (int64_t)last_win();
+    release(s);
+    return rc;
+}
+
+int32_t pion_fs_ops_file_pwrite(int64_t handle, const uint8_t *data, int64_t len, int64_t offset) {
+    if (len < 0 || offset < 0 || (len > 0 && data == NULL) || offset > INT64_MAX - len) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    pion_fs_ops_slot_t *s = acquire(handle, 1 << KIND_RW);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    int32_t rc = write_at(s->fd, data, (size_t)len, offset) ? 0 : last_win();
+    release(s);
+    return rc;
+}
+
+int32_t pion_fs_ops_file_fsync(int64_t handle) {
+    pion_fs_ops_slot_t *s = acquire(handle, FILE_KINDS);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    int32_t rc = 0;
+    if (s->kind == KIND_RW && !FlushFileBuffers(s->fd)) {
+        rc = last_win();
+    }
+    release(s);
+    return rc;
+}
+
+int64_t pion_fs_ops_file_size(int64_t handle) {
+    pion_fs_ops_slot_t *s = acquire(handle, FILE_KINDS);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    int64_t sz = file_size_h(s->fd);
+    int64_t rc = sz >= 0 ? sz : (int64_t)last_win();
+    release(s);
+    return rc;
+}
+
+int32_t pion_fs_ops_file_close(int64_t handle) {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int32_t rc = retire_handle(handle, FILE_KINDS, &h);
+    if (rc != 0) {
+        return rc;
+    }
+    return CloseHandle(h) ? 0 : last_win();
+}
+
+static int64_t lock_h(HANDLE h, DWORD flags) {
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    if (!LockFileEx(h, flags | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        return (e == ERROR_LOCK_VIOLATION || e == ERROR_IO_PENDING) ? PION_FS_OPS_E_BUSY : map_win(e);
+    }
+    int64_t id = publish(h, KIND_LOCK, 0);
+    if (id < 0) {
+        CloseHandle(h);
+    }
+    return id;
+}
+
+int64_t pion_fs_ops_flock_try_exclusive(const char *path, int64_t path_len, int32_t nofollow, int32_t create) {
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    HANDLE h = CreateFileW(w, GENERIC_READ | FILE_APPEND_DATA, SH_ALL, NULL, create ? OPEN_ALWAYS : OPEN_EXISTING,
+                           nofollow ? FILE_FLAG_OPEN_REPARSE_POINT : FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return last_win();
+    }
+    if (nofollow) {
+        int32_t rc = check_reg_h(h);
+        if (rc != 0) {
+            CloseHandle(h);
+            return rc;
+        }
+    }
+    return lock_h(h, LOCKFILE_EXCLUSIVE_LOCK);
+}
+
+int64_t pion_fs_ops_flock_try_shared(const char *path, int64_t path_len) {
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        return w_st;
+    }
+    HANDLE h = CreateFileW(w, GENERIC_READ, SH_ALL, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return last_win();
+    }
+    int32_t rc = check_reg_h(h);
+    if (rc != 0) {
+        CloseHandle(h);
+        return rc;
+    }
+    return lock_h(h, 0);
+}
+
+int32_t pion_fs_ops_flock_unlock(int64_t handle) {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int32_t rc = retire_handle(handle, 1 << KIND_LOCK, &h);
+    if (rc != 0) {
+        return rc;
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    (void)UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+    return CloseHandle(h) ? 0 : last_win();
+}
+
+int64_t pion_fs_ops_monotonic_ns(void) {
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    QueryPerformanceCounter(&now);
+    return (int64_t)((double)now.QuadPart * 1e9 / (double)freq.QuadPart);
+}
+
+static void os_message(int32_t os, char *buf, size_t cap);
+
+#endif // _WIN32
+
+// ---------------------------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------------------------
+
+#if defined(_WIN32)
+static void os_message(int32_t os, char *buf, size_t cap) {
+    char sys[200];
+    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, (DWORD)os, 0, sys,
+                             (DWORD)sizeof(sys), NULL);
+    while (n > 0 && (sys[n - 1] == '\n' || sys[n - 1] == '\r' || sys[n - 1] == ' ' || sys[n - 1] == '.')) {
+        n--;
+    }
+    sys[n] = 0;
+    snprintf(buf, cap, "%s (os error %ld)", n > 0 ? sys : "unknown error", (long)os);
+}
+#else
+static const char *strerror_gnu(char *r, char *buf) { return r != NULL ? r : buf; }
+static const char *strerror_xsi(int r, char *buf) { return (r == 0 && buf[0] != '\0') ? buf : "unknown error"; }
+static void os_message(int32_t os, char *buf, size_t cap) {
+    char sys[200];
+    sys[0] = 0;
+    // Thread-safe strerror_r: _Generic picks the GNU (char *) or XSI (int) variant.
+    const char *text = _Generic(strerror_r(os, sys, sizeof(sys)), char *: strerror_gnu, int: strerror_xsi)(
+        strerror_r(os, sys, sizeof(sys)), sys);
+    snprintf(buf, cap, "%s (os error %d)", text, (int)os);
+}
+#endif
+
+void *pion_fs_ops_strerror(int32_t code, int64_t *out_len) {
+    char tmp[256];
+    const char *msg = NULL;
+    switch (code) {
+    case 0:
+        msg = "ok";
+        break;
+    case PION_FS_OPS_E_BUSY:
+        msg = "lock is held elsewhere";
+        break;
+    case PION_FS_OPS_E_NOT_FOUND:
+        msg = "no such file or directory";
+        break;
+    case PION_FS_OPS_E_PERMISSION:
+        msg = "permission denied";
+        break;
+    case PION_FS_OPS_E_IS_DIR:
+        msg = "is a directory";
+        break;
+    case PION_FS_OPS_E_SYMLINK_LOOP:
+        msg = "symbolic link refused (no-follow) or too many levels of links";
+        break;
+    case PION_FS_OPS_E_INVALID_INPUT:
+        msg = "invalid argument";
+        break;
+    case PION_FS_OPS_E_ALREADY_EXISTS:
+        msg = "file already exists";
+        break;
+    case PION_FS_OPS_E_UNSUPPORTED:
+        msg = "operation not supported on this platform or filesystem";
+        break;
+    case PION_FS_OPS_E_BAD_HANDLE:
+        msg = "invalid or closed file handle";
+        break;
+    case PION_FS_OPS_E_NOMEM:
+        msg = "out of memory";
+        break;
+    case PION_FS_OPS_E_TABLE_FULL:
+        msg = "file handle table is full";
+        break;
+    case PION_FS_OPS_E_NOT_REGULAR:
+        msg = "not a regular file";
+        break;
+    case PION_FS_OPS_E_NOT_EMPTY:
+        msg = "directory not empty";
+        break;
+    case PION_FS_OPS_E_TOO_LARGE:
+        msg = "file is larger than the read limit";
+        break;
+    case PION_FS_OPS_E_NOT_DIR:
+        msg = "not a directory";
+        break;
+    default:
+        if (code <= PION_FS_OPS_E_OS_BASE) {
+            os_message(PION_FS_OPS_E_OS_BASE - code, tmp, sizeof(tmp));
+        } else {
+            snprintf(tmp, sizeof(tmp), "unknown status %d", (int)code);
+        }
+        msg = tmp;
+    }
+    size_t len = strlen(msg);
+    return dup_bytes(msg, len, out_len);
+}
+
+void pion_fs_ops_free(void *ptr) { free(ptr); }

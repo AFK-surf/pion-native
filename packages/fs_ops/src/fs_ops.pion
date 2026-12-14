@@ -358,6 +358,18 @@ fn Outs::finish_string(self : Outs, p : Ptr) -> Result[String, FsError] {
   }
 }
 
+// `Bytes` lengths are `Int` (32-bit): a read limit past that is clamped to it, so a larger file
+// is `TooLarge` instead of its length being truncated when copied into `Bytes`.
+let MAX_BYTES_LEN : Int64 = 2147483647L
+
+fn clamp_max(max_bytes : Int64) -> Int64 {
+  if max_bytes > MAX_BYTES_LEN {
+    MAX_BYTES_LEN
+  } else {
+    max_bytes
+  }
+}
+
 fn plen(s : String) -> Int64 {
   s.length().to_int64()
 }
@@ -507,14 +519,14 @@ pub fn StatBuf::to_stat(self : StatBuf) -> FileStat {
 /// `stat` (links followed) into `buf`; returns a raw status (0 or negative), no allocation.
 pub fn stat_into(path : String, buf : StatBuf) -> Int {
   let rc = pion_fs_ops_stat(str_data_ptr(path), plen(path), 1, bytes_data_ptr(buf.rec))
-  let _ = buf.rec.length()
+  let _ = path.length() + buf.rec.length()
   rc
 }
 
 /// `lstat` (a link describes itself) into `buf`; returns a raw status, no allocation.
 pub fn lstat_into(path : String, buf : StatBuf) -> Int {
   let rc = pion_fs_ops_stat(str_data_ptr(path), plen(path), 0, bytes_data_ptr(buf.rec))
-  let _ = buf.rec.length()
+  let _ = path.length() + buf.rec.length()
   rc
 }
 
@@ -662,7 +674,11 @@ pub fn read_dir_count_status(path : String, sorted : Bool = true) -> Int {
   let mut at = 0L
   while at + 12L < n {
     let nl = ptr_read_i32(p, at)
-    at = at + 13L + nl.to_int64()
+    let next = at + 13L + nl.to_int64()
+    if nl < 0 || next > n {
+      break
+    }
+    at = next
     count = count + 1
   }
   pion_fs_ops_free(p)
@@ -712,7 +728,7 @@ pub fn rename(from : String, to : String, sync_dir : Bool = false) -> Result[Uni
 /// hanging); more than `max_bytes` is `TooLarge`, never truncated.
 pub fn read_file(path : String, max_bytes : Int64 = 1073741824L) -> Result[Bytes, FsError] {
   let o = Outs::new()
-  let p = pion_fs_ops_read_file(str_data_ptr(path), plen(path), max_bytes, o.len(), o.status())
+  let p = pion_fs_ops_read_file(str_data_ptr(path), plen(path), clamp_max(max_bytes), o.len(), o.status())
   let _ = path.length()
   o.finish_bytes(p)
 }
@@ -740,8 +756,9 @@ pub fn write_file_atomic_status(path : String, data : Bytes, mode : Int, sync_di
 }
 
 /// Rotates a log other processes append to once it is larger than `cap`: its last `keep` bytes
-/// (default `cap`) go to `<path>.1` (0600, through `<path>.1.tmp`) and `<path>` is truncated to 0
-/// in place, keeping its inode. `Ok(false)` when there was nothing to do.
+/// (default `cap`) go to `<path>.1` (0600, through a fresh random exclusive no-follow temporary)
+/// and `<path>` is truncated to 0 in place through the descriptor it was read from, keeping its
+/// inode. `Ok(false)` when it is missing or not over `cap`; any other failure is an error.
 pub fn rotate_in_place(path : String, cap : Int64, keep : Int64 = -1L) -> Result[Bool, FsError] {
   let k = if keep < 0L { cap } else { keep }
   let rc = pion_fs_ops_rotate_in_place(str_data_ptr(path), plen(path), cap, k)
@@ -813,7 +830,7 @@ fn read_under(root : String, rel : String, offset : Int64, max_bytes : Int64, fl
     str_data_ptr(rel),
     plen(rel),
     offset,
-    max_bytes,
+    clamp_max(max_bytes),
     flags,
     o.len(),
     o.size(),
@@ -828,9 +845,10 @@ fn read_under(root : String, rel : String, offset : Int64, max_bytes : Int64, fl
 }
 
 /// Reads at most `max_bytes` from `offset` of the regular file `rel` under `root`. `rel` is
-/// relative (no empty, `.` or `..` component; `/` or `\` separated); no component of it, nor
-/// `root` itself, is followed if it is a link (`SymlinkLoop`); a FIFO is `NotRegular` without
-/// blocking; `offset` past the end is `InvalidInput`.
+/// relative (`/` or `\` separated; no empty, `.` or `..` component, no trailing separator); no
+/// component of it, nor `root` itself (trailing separators or not), is followed if it is a link
+/// (`SymlinkLoop`); a FIFO is `NotRegular` without blocking; `offset` past the end is
+/// `InvalidInput`. A `max_bytes` past 2^31 - 1 is clamped to it (`Bytes` lengths are 32-bit).
 pub fn read_under_nofollow(
   root : String,
   rel : String,
@@ -851,8 +869,10 @@ pub fn read_public_under_nofollow(
   read_under(root, rel, offset, max_bytes, 1)
 }
 
-/// Opens or creates (`mode`, 0 means 0600; missing parents made 0755) the file `rel` under `root`
-/// and writes `data` at `offset` (at most its current size); `truncate_end` cuts it after.
+/// Opens the file `rel` under `root` (or, at `offset` 0 only, creates it with `mode`, 0 meaning
+/// 0600, and its missing parents 0755) and writes `data` at `offset` (at most its current size: a
+/// missing file with `offset > 0` is `InvalidInput` and nothing is created); `truncate_end` cuts it
+/// after.
 pub fn write_under_nofollow(
   root : String,
   rel : String,

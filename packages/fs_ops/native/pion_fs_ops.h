@@ -107,8 +107,10 @@ void *pion_fs_ops_read_file(const char *path, int64_t path_len, int64_t max_byte
 // passing EIO/ENOSPC/EDQUOT and every other error up.
 int32_t pion_fs_ops_write_file_atomic(const char *path, int64_t path_len, const uint8_t *data, int64_t len, int32_t mode, int32_t sync_dir);
 // Rotates a log other processes append to once it is larger than `cap`: its last `keep` bytes
-// are streamed into `<path>.1.tmp` (0600), renamed to `<path>.1`, then `<path>` is truncated to
-// 0 in place (same inode). Returns 1 rotated, 0 nothing to do (missing or small), or a status.
+// are streamed into a fresh random temporary beside it (exclusive, no-follow, 0600), renamed to
+// `<path>.1`, then `<path>` is truncated to 0 in place (same inode) through the one descriptor it
+// was read from. Returns 1 rotated, 0 when it is missing or not over `cap`, else a status (an
+// unreadable log or a non-regular file is an error, not "nothing to do").
 int32_t pion_fs_ops_rotate_in_place(const char *path, int64_t path_len, int64_t cap, int64_t keep);
 // Clones a regular file (the source is never followed). macOS: clonefile(CLONE_NOFOLLOW);
 // Linux: ioctl(FICLONE); a byte copy only with `allow_copy_fallback`. `excl` refuses an existing
@@ -117,16 +119,20 @@ int32_t pion_fs_ops_rotate_in_place(const char *path, int64_t path_len, int64_t 
 int32_t pion_fs_ops_clone_file(const char *from, int64_t from_len, const char *to, int64_t to_len, int32_t excl, int32_t allow_copy_fallback);
 
 // ---- Root-confined no-follow operations ----------------------------------------------------
-// `rel` is relative to `root` (`/` or `\` separated, no empty, `.` or `..` components, at most 128
-// of them); `root` must be a directory, not a link; no component of `rel` is followed if it is a
-// link (PION_FS_OPS_E_SYMLINK_LOOP). Operations marked (mk) create missing parent directories 0755.
+// `rel` is relative to `root` (`/` or `\` separated, at most 128 components; no empty (`a//b`),
+// `.` or `..` component; no trailing separator except one on the directory operations
+// `rmdir_under`, `ensure_dir_mode_under`, `read_dir_under`). `root` must be a directory, not a link
+// (trailing separators are stripped before it is opened no-follow); no component of `rel` is
+// followed if it is a link (PION_FS_OPS_E_SYMLINK_LOOP). Operations marked (mk) create missing
+// parent directories 0755.
 
 // Reads up to `max_bytes` from `offset` of a regular file; `*out_size` is the file size.
 // flags bit 0: refuse a file with no group/other permission bits (owner-only).
 void *pion_fs_ops_read_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
                          int64_t offset, int64_t max_bytes, int32_t flags,
                          int64_t *out_len, int64_t *out_size, int32_t *out_status);
-// (mk) Opens or creates (`mode <= 0`: 0600) and writes at `offset` (<= current size);
+// (mk) Opens (or, at `offset` 0 only, creates with `mode`, `<= 0`: 0600) and writes at `offset`
+// (<= current size; a missing file with `offset > 0` is INVALID_INPUT and nothing is created);
 // `truncate_end` cuts the file at `offset + len`.
 int32_t pion_fs_ops_write_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
                             const uint8_t *data, int64_t len, int64_t offset, int32_t mode, int32_t truncate_end);

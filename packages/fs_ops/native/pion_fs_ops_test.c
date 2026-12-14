@@ -51,11 +51,26 @@ static int g_checks = 0;
 static char g_base[512];
 static int g_seq = 0;
 
+// out = a + b + c, failing the run (never truncating) when it does not fit.
+static void cat3(char *out, size_t cap, const char *a, const char *b, const char *c) {
+    size_t la = strlen(a), lb = strlen(b), lc = strlen(c);
+    if (la + lb + lc + 1 > cap) {
+        fprintf(stderr, "test path too long: %s%s%s\n", a, b, c);
+        exit(2);
+    }
+    memcpy(out, a, la);
+    memcpy(out + la, b, lb);
+    memcpy(out + la + lb, c, lc + 1);
+}
+
+static void join(char *out, size_t cap, const char *a, const char *b) { cat3(out, cap, a, "/", b); }
+
 static void tmpdir(char *out, size_t cap) {
-    snprintf(out, cap, "%s/t%d", g_base, ++g_seq);
+    char leaf[32];
+    snprintf(leaf, sizeof leaf, "t%d", ++g_seq);
+    join(out, cap, g_base, leaf);
     CHECK_EQ(pion_fs_ops_mkdir(L(out), 0700, 1), 0);
 }
-static void join(char *out, size_t cap, const char *a, const char *b) { snprintf(out, cap, "%s/%s", a, b); }
 
 static int write_plain(const char *p, const void *data, size_t n, mode_t mode) {
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, mode);
@@ -262,7 +277,7 @@ static void test_basic_stat_realpath_read_dir(void) {
 
     // Relative paths resolve against the working directory, `..` lexically.
     char rel[800];
-    snprintf(rel, sizeof rel, "%s/a/b/../b/./data.log", d);
+    join(rel, sizeof rel, d, "a/b/../b/./data.log");
     rp = (char *)pion_fs_ops_realpath(L(rel), &n, &st);
     want = realpath(file, NULL);
     CHECK(rp != NULL && want != NULL && strcmp(rp, want) == 0);
@@ -629,14 +644,14 @@ static void test_nofollow_under_root(void) {
     CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("nested/deep/file.md"), (const uint8_t *)"ATOMIC_NESTED_V1", 16, 0644),
              0);
     char nested[800];
-    snprintf(nested, sizeof nested, "%s/nested/deep/file.md", d);
+    join(nested, sizeof nested, d, "nested/deep/file.md");
     uint32_t mode = 0;
     CHECK_EQ(stat_kind(nested, 0, NULL, &mode), PION_FS_OPS_KIND_FILE);
     CHECK_EQ(mode, 0644);
     CHECK(read_eq(nested, "ATOMIC_NESTED_V1", 16));
     CHECK_EQ(pion_fs_ops_ensure_dir_mode_under(L(d), L("nested/empty"), 0700), 0);
     CHECK_EQ(pion_fs_ops_ensure_dir_mode_under(L(d), L("nested/empty"), 0750), 0);
-    snprintf(nested, sizeof nested, "%s/nested/empty", d);
+    join(nested, sizeof nested, d, "nested/empty");
     CHECK_EQ(stat_kind(nested, 0, NULL, &mode), PION_FS_OPS_KIND_DIR);
     CHECK_EQ(mode, 0750);
     CHECK_EQ(pion_fs_ops_rmdir_under(L(d), L("nested")), PION_FS_OPS_E_NOT_EMPTY);
@@ -664,7 +679,7 @@ static void test_nofollow_under_root(void) {
     CHECK(read_eq(outside_file, "SAFE", 4));
     // A leaf link is refused too (never written through, never published over).
     char leaf_link[800];
-    snprintf(leaf_link, sizeof leaf_link, "%s/sub/dst_sym.txt", d);
+    join(leaf_link, sizeof leaf_link, d, "sub/dst_sym.txt");
     CHECK_EQ(pion_fs_ops_symlink(L(outside_file), L(leaf_link), 0), 0);
     CHECK(rd_under(d, "sub/dst_sym.txt", 0, 16, 0, &n, &size, &st) == NULL && st == PION_FS_OPS_E_SYMLINK_LOOP);
     CHECK_EQ(pion_fs_ops_write_under(L(d), L("sub/dst_sym.txt"), hello, 6, 0, 0600, 1), PION_FS_OPS_E_SYMLINK_LOOP);
@@ -699,22 +714,22 @@ static void test_nofollow_under_root(void) {
 static void test_read_dir_under(void) {
     char d[600], p[800];
     tmpdir(d, sizeof d);
-    snprintf(p, sizeof p, "%s/skills/real", d);
+    join(p, sizeof p, d, "skills/real");
     CHECK_EQ(pion_fs_ops_mkdir(L(p), 0, 1), 0);
-    snprintf(p, sizeof p, "%s/skills/real/SKILL.md", d);
+    join(p, sizeof p, d, "skills/real/SKILL.md");
     CHECK_EQ(write_plain(p, "x", 1, 0644), 0);
-    snprintf(p, sizeof p, "%s/skills/real/private.md", d);
+    join(p, sizeof p, d, "skills/real/private.md");
     CHECK_EQ(write_plain(p, "x", 1, 0600), 0);
-    snprintf(p, sizeof p, "%s/secret", d);
+    join(p, sizeof p, d, "secret");
     CHECK_EQ(pion_fs_ops_mkdir(L(p), 0, 1), 0);
-    snprintf(p, sizeof p, "%s/secret/hidden.md", d);
+    join(p, sizeof p, d, "secret/hidden.md");
     CHECK_EQ(write_plain(p, "x", 1, 0644), 0);
     char t[800];
-    snprintf(t, sizeof t, "%s/secret", d);
-    snprintf(p, sizeof p, "%s/skills/linked", d);
+    join(t, sizeof t, d, "secret");
+    join(p, sizeof p, d, "skills/linked");
     CHECK_EQ(pion_fs_ops_symlink(L(t), L(p), 1), 0);
-    snprintf(t, sizeof t, "%s/secret/hidden.md", d);
-    snprintf(p, sizeof p, "%s/skills/real/link.md", d);
+    join(t, sizeof t, d, "secret/hidden.md");
+    join(p, sizeof p, d, "skills/real/link.md");
     CHECK_EQ(pion_fs_ops_symlink(L(t), L(p), 0), 0);
 
     int64_t n = 0;
@@ -830,7 +845,7 @@ static void test_fifo_nonblocking(void) {
     CHECK_EQ(pion_fs_ops_flock_try_shared(L(fifo)), PION_FS_OPS_E_NOT_REGULAR);
     CHECK_EQ(pion_fs_ops_flock_try_exclusive(L(fifo), 1, 0), PION_FS_OPS_E_NOT_REGULAR);
     CHECK_EQ(pion_fs_ops_open_ro_under(L(d), L("pipe.fifo"), &sz), PION_FS_OPS_E_NOT_REGULAR);
-    CHECK_EQ(pion_fs_ops_rotate_in_place(L(fifo), 0, 0), 0);
+    CHECK_EQ(pion_fs_ops_rotate_in_place(L(fifo), 0, 0), PION_FS_OPS_E_NOT_REGULAR);
     CHECK_EQ(stat_kind(fifo, 0, NULL, NULL), PION_FS_OPS_KIND_OTHER);
     CHECK_EQ(pion_fs_ops_remove(L(d), 1), 0);
 }
@@ -999,7 +1014,7 @@ static void test_read_dir_sort_order(void) {
     CHECK_EQ(pion_fs_ops_random_bytes(rnd, sizeof rnd), 0);
     const char *stems[] = {"a", "ab", "abcdefgh", "abcdefg", "abcdefghi", "abcdefghij", "file-10000", "file-1000", "Z", "_"};
     for (int i = 0; i < 10; i++) {
-        snprintf(names[n], sizeof names[n], "%s", stems[i]);
+        cat3(names[n], sizeof names[n], stems[i], "", "");
         n++;
     }
     uint32_t lcg = (uint32_t)rnd[0] | ((uint32_t)rnd[1] << 8) | ((uint32_t)rnd[2] << 16) | 1u;
@@ -1057,7 +1072,7 @@ static void test_read_dir_sort_order(void) {
 static void test_non_utf8_paths(void) {
     char d[600], full[800];
     tmpdir(d, sizeof d);
-    snprintf(full, sizeof full, "%s/bad_\xff\xfe.txt", d);
+    join(full, sizeof full, d, "bad_\xff\xfe.txt");
     CHECK_EQ(pion_fs_ops_write_file_atomic(L(full), (const uint8_t *)"rawbytes", 8, 0600, 0), 0);
     CHECK(read_eq(full, "rawbytes", 8));
     int64_t n = 0;
@@ -1071,6 +1086,123 @@ static void test_non_utf8_paths(void) {
     CHECK_EQ(pion_fs_ops_remove(L(d), 1), 0);
 }
 #endif
+
+
+// Regressions from the security review: trailing separators on the root and in `rel`, a link
+// planted at a predictable rotation temporary, ghost files from writes past the end, rotation
+// errors other than "missing", and the umask narrowing an atomic write's mode.
+static void test_review_regressions(void) {
+    char d[600], out[600], symdir[700], buf[800];
+    tmpdir(d, sizeof d);
+    tmpdir(out, sizeof out);
+    join(symdir, sizeof symdir, d, "symdir");
+    CHECK_EQ(pion_fs_ops_symlink(L(out), L(symdir), 1), 0);
+    char secret[700];
+    join(secret, sizeof secret, out, "secret.txt");
+    CHECK_EQ(write_plain(secret, "SECRET", 6, 0644), 0);
+    int64_t n = 0, size = 0;
+    int32_t st = -1;
+
+    // P0-1: "symdir/" as the root must not resolve the link before O_NOFOLLOW.
+    const char *roots[] = {"/", "//", "///"};
+    for (int i = 0; i < 3; i++) {
+        cat3(buf, sizeof buf, symdir, roots[i], "");
+        CHECK(pion_fs_ops_read_under(L(buf), L("secret.txt"), 0, 64, 0, &n, &size, &st) == NULL &&
+              st == PION_FS_OPS_E_SYMLINK_LOOP);
+        CHECK(pion_fs_ops_read_dir_under(L(buf), L(""), &n, &st) == NULL && st == PION_FS_OPS_E_SYMLINK_LOOP);
+        CHECK_EQ(pion_fs_ops_write_under(L(buf), L("x.txt"), (const uint8_t *)"x", 1, 0, 0600, 0),
+                 PION_FS_OPS_E_SYMLINK_LOOP);
+        CHECK_EQ(pion_fs_ops_open_ro_under(L(buf), L("secret.txt"), &size), PION_FS_OPS_E_SYMLINK_LOOP);
+    }
+    CHECK(read_eq(secret, "SECRET", 6));
+    // A real directory root with trailing separators still works.
+    cat3(buf, sizeof buf, d, "//", "");
+    CHECK_EQ(pion_fs_ops_write_under(L(buf), L("plain.txt"), (const uint8_t *)"ok", 2, 0, 0600, 0), 0);
+    uint8_t *b = (uint8_t *)pion_fs_ops_read_under(L(buf), L("plain.txt"), 0, 64, 0, &n, &size, &st);
+    CHECK(b != NULL && n == 2);
+    pion_fs_ops_free(b);
+
+    // P1-1: empty components and trailing separators on file operations are refused.
+    CHECK(pion_fs_ops_read_under(L(d), L("plain.txt/"), 0, 64, 0, &n, &size, &st) == NULL &&
+          st == PION_FS_OPS_E_INVALID_INPUT);
+    CHECK(pion_fs_ops_read_under(L(d), L("a//b"), 0, 64, 0, &n, &size, &st) == NULL && st == PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_write_under(L(d), L("a//b"), (const uint8_t *)"x", 1, 0, 0600, 0), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_create_excl_under(L(d), L("new.txt/"), 0600), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_unlink_under(L(d), L("plain.txt/")), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_open_ro_under(L(d), L("plain.txt\\"), &size), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("plain.txt"), L("dst/")), PION_FS_OPS_E_INVALID_INPUT);
+    char ab[700];
+    join(ab, sizeof ab, d, "a");
+    CHECK(!exists(ab)); // nothing was created for "a//b"
+    // Directory operations accept one trailing separator, not two.
+    CHECK_EQ(pion_fs_ops_ensure_dir_mode_under(L(d), L("dir/"), 0700), 0);
+    b = (uint8_t *)pion_fs_ops_read_dir_under(L(d), L("dir/"), &n, &st);
+    CHECK(b != NULL && st == 0 && n == 0);
+    pion_fs_ops_free(b);
+    CHECK(pion_fs_ops_read_dir_under(L(d), L("dir//"), &n, &st) == NULL && st == PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_rmdir_under(L(d), L("dir/")), 0);
+
+    // P1-6: a write past the end of a missing file creates nothing (no file, no parents).
+    CHECK_EQ(pion_fs_ops_write_under(L(d), L("ghost/g.txt"), (const uint8_t *)"x", 1, 5, 0600, 0),
+             PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_write_under(L(d), L("g.txt"), (const uint8_t *)"x", 1, 5, 0600, 0), PION_FS_OPS_E_INVALID_INPUT);
+    join(buf, sizeof buf, d, "ghost");
+    CHECK(!exists(buf));
+    join(buf, sizeof buf, d, "g.txt");
+    CHECK(!exists(buf));
+
+    // P0-2: a link planted at the old fixed temporary name is never written through; the log is
+    // truncated through the descriptor it was copied from.
+    char log[700], planted[700], victim[700], bak[700];
+    join(log, sizeof log, d, "app.log");
+    join(planted, sizeof planted, d, "app.log.1.tmp");
+    join(victim, sizeof victim, out, "victim.txt");
+    join(bak, sizeof bak, d, "app.log.1");
+    CHECK_EQ(write_plain(victim, "VICTIM", 6, 0644), 0);
+    CHECK_EQ(pion_fs_ops_symlink(L(victim), L(planted), 0), 0);
+    CHECK_EQ(write_plain(log, "0123456789ABCDEF", 16, 0644), 0);
+    CHECK_EQ(pion_fs_ops_rotate_in_place(L(log), 10, 4), 1);
+    CHECK(read_eq(victim, "VICTIM", 6));
+    CHECK(read_eq(bak, "CDEF", 4));
+    CHECK_EQ(stat_kind(planted, 0, NULL, NULL), PION_FS_OPS_KIND_LINK);
+    // A link planted at `<path>.1` is replaced, not followed.
+    CHECK_EQ(pion_fs_ops_remove(L(bak), 0), 0);
+    CHECK_EQ(pion_fs_ops_symlink(L(victim), L(bak), 0), 0);
+    CHECK_EQ(write_plain(log, "0123456789ABCDEF", 16, 0644), 0);
+    CHECK_EQ(pion_fs_ops_rotate_in_place(L(log), 10, 4), 1);
+    CHECK(read_eq(victim, "VICTIM", 6));
+    CHECK_EQ(stat_kind(bak, 0, NULL, NULL), PION_FS_OPS_KIND_FILE);
+    // Only "missing" means nothing to do: an unreadable log is an error.
+    if (geteuid() != 0) {
+        CHECK_EQ(write_plain(log, "0123456789ABCDEF", 16, 0644), 0);
+        CHECK_EQ(chmod(log, 0), 0);
+        CHECK_EQ(pion_fs_ops_rotate_in_place(L(log), 10, 4), PION_FS_OPS_E_PERMISSION);
+        CHECK_EQ(chmod(log, 0644), 0);
+    }
+    join(buf, sizeof buf, d, "missing.log");
+    CHECK_EQ(pion_fs_ops_rotate_in_place(L(buf), 10, 4), 0);
+
+    // P1-6: the umask never narrows an explicit mode (atomic writes, both flavours).
+    mode_t old = umask(0277);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("atomic.md"), (const uint8_t *)"x", 1, 0644), 0);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("private.md"), (const uint8_t *)"x", 1, 0), 0);
+    join(buf, sizeof buf, d, "whole.bin");
+    CHECK_EQ(pion_fs_ops_write_file_atomic(L(buf), (const uint8_t *)"x", 1, 0640, 0), 0);
+    umask(old);
+    uint32_t mode = 0;
+    join(buf, sizeof buf, d, "atomic.md");
+    CHECK_EQ(stat_kind(buf, 0, NULL, &mode), PION_FS_OPS_KIND_FILE);
+    CHECK_EQ(mode, 0644);
+    join(buf, sizeof buf, d, "private.md");
+    CHECK_EQ(stat_kind(buf, 0, NULL, &mode), PION_FS_OPS_KIND_FILE);
+    CHECK_EQ(mode, 0600);
+    join(buf, sizeof buf, d, "whole.bin");
+    CHECK_EQ(stat_kind(buf, 0, NULL, &mode), PION_FS_OPS_KIND_FILE);
+    CHECK_EQ(mode, 0640);
+
+    CHECK_EQ(pion_fs_ops_remove(L(d), 1), 0);
+    CHECK_EQ(pion_fs_ops_remove(L(out), 1), 0);
+}
 
 static void test_messages_and_handles_table(void) {
     int64_t n = 0;
@@ -1101,7 +1233,7 @@ static void test_messages_and_handles_table(void) {
 int main(void) {
     const char *t = getenv("TMPDIR");
     char tmpl[sizeof g_base];
-    snprintf(tmpl, sizeof tmpl, "%.400s/pion_fs_ops_test_XXXXXX", (t != NULL && t[0] != 0) ? t : "/tmp");
+    cat3(tmpl, sizeof tmpl, (t != NULL && t[0] != 0 && strlen(t) < 400) ? t : "/tmp", "/", "pion_fs_ops_test_XXXXXX");
     // strip a trailing '/' doubled by TMPDIR
     char *dd = strstr(tmpl, "//");
     if (dd != NULL) {
@@ -1123,6 +1255,7 @@ int main(void) {
     test_concurrent_close_races();
     test_concurrent_locks();
     test_nofollow_under_root();
+    test_review_regressions();
     test_read_dir_under();
     test_read_dir_sort_order();
     test_clone();

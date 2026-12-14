@@ -52,11 +52,14 @@ fn publish(root : String, data : Bytes) -> Result[Unit, fs_ops::FsError] {
   the cap, never truncated); `write_file_atomic(mode?, sync_dir?)` (exclusive no-follow temporary,
   explicit `fchmod`, write + fsync, rename, then a parent-directory fsync that ignores
   EINVAL/EROFS/ENOTSUP/EOPNOTSUPP/ENOSYS/EPERM/EACCES/EBADF but returns EIO/ENOSPC/EDQUOT);
-  `rotate_in_place(cap, keep?)` (log tail to `<path>.1` through `<path>.1.tmp` 0600, then the log
-  truncated in place, keeping its inode for appenders); `clone_file(excl?, allow_copy_fallback?)`
+  `rotate_in_place(cap, keep?)` (log tail to `<path>.1` through a random exclusive no-follow 0600
+  temporary, then the log truncated in place through the descriptor it was read from, keeping its
+  inode for appenders); `clone_file(excl?, allow_copy_fallback?)`
   → `CloneKind::{Cow, Copy}`.
-- **Root-confined, no-follow** (`rel` is relative: no empty, `.` or `..` component, `/` or `\`
-  separated, at most 128 components; neither `root` nor any component may be a link):
+- **Root-confined, no-follow** (`rel` is relative: `/` or `\` separated, at most 128 components,
+  no empty (`a//b`), `.` or `..` component, no trailing separator except one on the directory
+  operations; neither `root` (with or without trailing separators) nor any component may be a
+  link):
   `read_under_nofollow(offset?, max_bytes?)` / `read_public_under_nofollow` (refuses owner-only
   files) → `UnderRead { data, size }`, `write_under_nofollow`, `create_excl_under_nofollow`,
   `write_at_under_nofollow(sync?)`, `publish_noreplace_under_nofollow`,

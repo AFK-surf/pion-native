@@ -589,7 +589,7 @@ test "FIFOs are refused without blocking" {
   expect_err(open_ro_under_nofollow(dir, "pipe.fifo"), nr, "open_ro_under")
   expect_err(flock_try_shared_nofollow(fifo), nr, "shared lock")
   expect_err(flock_try_exclusive(fifo), nr, "exclusive lock")
-  expect(ok_or_panic(rotate_in_place(fifo, 0L), "rotate") == false, "rotate skips")
+  expect_err(rotate_in_place(fifo, 0L), nr, "rotate refuses a FIFO")
   expect(kind_of(fifo) == FileKind::Other, "kind other")
   cleanup(dir)
 }
@@ -754,4 +754,56 @@ test "errors decode and describe themselves" {
   expect(lstat_into(dir, sb) == STATUS_OK && sb.is_dir() && !sb.is_file() && !sb.is_link(), "lstat_into")
   expect(stat_into(dir + "/missing", sb) == FsError::NotFound.status(), "stat_into missing")
   cleanup(dir)
+}
+
+test "review regressions: trailing separators, ghost writes, planted rotation links" {
+  let dir = tmp_dir()
+  let outside = tmp_dir()
+  ok_or_panic(write_file_atomic(outside + "/secret.txt", b("SECRET")), "secret")
+  ok_or_panic(write_file_atomic(dir + "/plain.txt", b("ok")), "plain")
+  let loops = FsError::SymlinkLoop
+  let bad = FsError::InvalidInput
+  if !is_windows() {
+    // A linked root is refused however many trailing separators it carries.
+    ok_or_panic(symlink(outside, dir + "/symdir", is_dir=true), "symdir")
+    for tail in ["/", "//"] {
+      let root = dir + "/symdir" + tail
+      expect_err(read_under_nofollow(root, "secret.txt"), loops, "read through " + root)
+      expect_err(read_dir_under_nofollow(root, ""), loops, "list " + root)
+      expect_err(write_under_nofollow(root, "x.txt", b("x")), loops, "write through " + root)
+      expect_err(open_ro_under_nofollow(root, "secret.txt"), loops, "open through " + root)
+    }
+    expect(read_text(outside + "/secret.txt") == "SECRET", "outside untouched")
+  }
+  expect(text(ok_or_panic(read_under_nofollow(dir + "//", "plain.txt"), "real root with slashes").data) == "ok", "root//")
+  // Empty components and trailing separators on file operations.
+  expect_err(read_under_nofollow(dir, "plain.txt/"), bad, "file/")
+  expect_err(read_under_nofollow(dir, "a//b"), bad, "a//b")
+  expect_err(write_under_nofollow(dir, "a//b", b("x")), bad, "write a//b")
+  expect_err(create_excl_under_nofollow(dir, "new.txt/"), bad, "create file/")
+  expect_err(unlink_under_nofollow(dir, "plain.txt/"), bad, "unlink file/")
+  expect(!exists(dir + "/a"), "nothing made for a//b")
+  ok_or_panic(ensure_dir_mode_under_nofollow(dir, "d/", 448), "dir/ accepted for directories")
+  expect(ok_or_panic(read_dir_under_nofollow(dir, "d/"), "list d/").length() == 0, "empty")
+  expect_err(read_dir_under_nofollow(dir, "d//"), bad, "d//")
+  ok_or_panic(rmdir_under_nofollow(dir, "d/"), "rmdir d/")
+  // A write past the end of a missing file leaves nothing behind.
+  expect_err(write_under_nofollow(dir, "ghost/g.txt", b("x"), offset=5L), bad, "ghost in a new dir")
+  expect_err(write_under_nofollow(dir, "g.txt", b("x"), offset=5L), bad, "ghost file")
+  expect(!exists(dir + "/ghost") && !exists(dir + "/g.txt"), "no ghost file or directory")
+  // A link planted at the old fixed temporary name is never written through.
+  if !is_windows() {
+    let log = dir + "/app.log"
+    ok_or_panic(write_file_atomic(outside + "/victim.txt", b("VICTIM")), "victim")
+    ok_or_panic(symlink(outside + "/victim.txt", log + ".1.tmp"), "planted link")
+    ok_or_panic(write_file_atomic(log, b("0123456789ABCDEF")), "log")
+    expect(ok_or_panic(rotate_in_place(log, 10L, keep=4L), "rotate") == true, "rotated")
+    expect(read_text(outside + "/victim.txt") == "VICTIM", "victim untouched")
+    expect(read_text(log + ".1") == "CDEF", "tail kept")
+    expect(kind_of(log + ".1.tmp") == FileKind::Link, "planted link left alone")
+  }
+  // A read limit past what Bytes can hold is clamped, not truncated.
+  expect(text(ok_or_panic(read_file(dir + "/plain.txt", max_bytes=1099511627776L), "huge limit")) == "ok", "clamped")
+  cleanup(dir)
+  cleanup(outside)
 }

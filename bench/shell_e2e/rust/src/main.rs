@@ -36,6 +36,12 @@ fn main() {
             },
             cmd,
         ),
+        "quic-hs" => quic_e2e::run_handshakes(
+            &group,
+            arg(&args, 3, 200),
+            args.get(4).map(String::as_str).unwrap_or(""),
+            cmd,
+        ),
         "relay-pipeline" => relay::relay_pipeline(arg(&args, 2, 2048), arg(&args, 3, 16384)),
         "storage" => storage::storage_pipeline(
             args.get(2).map(String::as_str).unwrap_or("."),
@@ -53,7 +59,7 @@ fn main() {
             },
         ),
         _ => {
-            eprintln!("usage: shell_e2e_rust quic-stream|quic-dgram|serve|connect ...");
+            eprintln!("usage: shell_e2e_rust quic-stream|quic-dgram|quic-hs|serve|connect ...");
             2
         }
     };

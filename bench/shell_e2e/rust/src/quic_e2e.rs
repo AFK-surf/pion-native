@@ -89,7 +89,44 @@ fn transport() -> Arc<TransportConfig> {
     Arc::new(t)
 }
 
-fn server_config() -> Arc<ServerConfig> {
+/// Server-side session-cache hits: a client PSK (session id or ticket) that the server found
+/// again, i.e. a resumption candidate. Installed on every server configuration; `quic-hs` reports
+/// it as `resumed`, so a resumed handshake is counted, not inferred from timing.
+static RESUMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug)]
+struct CountingCache(Arc<dyn rustls::server::StoresServerSessions>);
+
+impl rustls::server::StoresServerSessions for CountingCache {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        self.0.put(key, value)
+    }
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let v = self.0.get(key);
+        if v.is_some() {
+            RESUMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        v
+    }
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let v = self.0.take(key);
+        if v.is_some() {
+            RESUMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        v
+    }
+    fn can_cache(&self) -> bool {
+        self.0.can_cache()
+    }
+}
+
+/// TLS session resumption: off on both sides unless `resume` (only `quic-hs ... rustls-defaults`,
+/// kept to measure what rustls's defaults would change). The Pion `tls13` server issues no
+/// NewSessionTicket and the Pion client never offers a PSK, so with `resume == false` both sides
+/// run the same full 1-RTT handshake: the rustls server sends no tickets (its default is 2) and
+/// the rustls client keeps no session cache (its default stores 256 sessions and offers a PSK on
+/// the next connection to the same name).
+pub fn server_config(resume: bool) -> Arc<ServerConfig> {
     let leaf = CertificateDer::from(unhex(fixtures::LEAF_DER));
     let mut pkcs8 = unhex("302e020100300506032b657004220420");
     pkcs8.extend(unhex(fixtures::LEAF_SEED));
@@ -102,6 +139,13 @@ fn server_config() -> Arc<ServerConfig> {
         .unwrap();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.max_early_data_size = 0;
+    // Every server session lookup goes through the counter, with or without tickets.
+    tls.session_storage = Arc::new(CountingCache(
+        rustls::server::ServerSessionMemoryCache::new(256),
+    ));
+    if !resume {
+        tls.send_tls13_tickets = 0;
+    }
     let mut server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
     server.transport_config(transport());
     let mut tokens = noq_proto::ValidationTokenConfig::default();
@@ -110,7 +154,7 @@ fn server_config() -> Arc<ServerConfig> {
     Arc::new(server)
 }
 
-pub fn client_config(group: &str) -> ClientConfig {
+pub fn client_config(group: &str, resume: bool) -> ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(unhex(fixtures::CA_DER)))
@@ -122,6 +166,9 @@ pub fn client_config(group: &str) -> ClientConfig {
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.enable_early_data = false;
+    if !resume {
+        tls.resumption = rustls::client::Resumption::disabled();
+    }
     let mut client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
     client.transport_config(transport());
     client
@@ -331,7 +378,11 @@ pub struct ServerSide {
 
 impl ServerSide {
     pub fn new(sock: Sock) -> ServerSide {
-        let config = server_config();
+        ServerSide::with_config(sock, server_config(false))
+    }
+
+    /// A server endpoint with a prebuilt configuration (shared by `quic-hs`'s connections).
+    pub fn with_config(sock: Sock, config: Arc<ServerConfig>) -> ServerSide {
         ServerSide {
             sock,
             ep: Endpoint::new(endpoint_config(), Some(config.clone()), false),
@@ -888,14 +939,18 @@ impl ClientSide {
     fn app(&mut self, now: Instant) {
         while let Some(e) = self.conn.poll() {
             match e {
-                Event::HandshakeConfirmed | Event::Connected if !self.connected => {
+                // Only HandshakeConfirmed (HANDSHAKE_DONE received) ends the handshake, as on the
+                // Pion side; `Connected` comes one step earlier. The clock is read after the
+                // packet that confirmed it has been processed, again as on the Pion side.
+                Event::HandshakeConfirmed if !self.connected => {
+                    let t = Instant::now();
                     self.connected = true;
-                    self.handshake_us = (now - self.start).as_micros() as u64;
+                    self.handshake_us = (t - self.start).as_micros() as u64;
                     let alpn = std::str::from_utf8(ALPN).unwrap();
                     self.lines
                         .push(format!("handshake group={} alpn={alpn}", self.group));
-                    self.phase_start = now;
-                    self.begin_next(now);
+                    self.phase_start = t;
+                    self.begin_next(t);
                 }
                 Event::Stream(StreamEvent::Writable { .. }) => self.pump(),
                 Event::ConnectionLost { reason } => {
@@ -1069,7 +1124,7 @@ pub fn run_pair(group: &str, script: Script, label: &str) -> i32 {
     let saddr = ssock.local();
     let mut server = ServerSide::new(ssock);
     let csock = bind_loopback(0);
-    let config = client_config(group);
+    let config = client_config(group, false);
     let corpus = if script.upload > 0 {
         log_corpus()
     } else {
@@ -1147,7 +1202,7 @@ pub fn run_server(port: u16) -> i32 {
 pub fn run_client(port: u16, group: &str, script: Script) -> i32 {
     let csock = bind_loopback(0);
     let server = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let config = client_config(group);
+    let config = client_config(group, false);
     let corpus = if script.upload > 0 {
         log_corpus()
     } else {
@@ -1176,5 +1231,85 @@ pub fn run_client(port: u16, group: &str, script: Script) -> i32 {
     for l in &client.lines {
         println!("{l}");
     }
+    0
+}
+
+/// `quic-hs`: `n` sequential connections in one process, each with a fresh server endpoint and
+/// fresh sockets (built before its clock starts) and a full handshake, then an immediate close.
+/// The TLS configurations are built once in `setup_us`. `handshakes_us` sums each connection's
+/// `handshake_us` (client start to HandshakeConfirmed, as in `run_pair`); a connection that ends
+/// without a confirmed handshake fails the run. `mode` `rustls-defaults` (never used by the
+/// benchmark) keeps rustls's session tickets and client session cache, shared by the
+/// connections: every connection after the first then resumes, the positive control of the
+/// `resumed` counter.
+pub fn run_handshakes(group: &str, n: usize, mode: &str, label: &str) -> i32 {
+    let resume = mode == "rustls-defaults";
+    let t0 = Instant::now();
+    let sconfig = server_config(resume);
+    let config = client_config(group, resume);
+    warm_rng();
+    let setup_us = t0.elapsed().as_micros();
+    let mut total_hs: u64 = 0;
+    let mut first = String::new();
+    for i in 0..n {
+        let ssock = bind_loopback(0);
+        let saddr = ssock.local();
+        let mut server = ServerSide::with_config(ssock, sconfig.clone());
+        let csock = bind_loopback(0);
+        let script = Script {
+            upload: 0,
+            datagrams: 0,
+            rebind_at: -1,
+            echo: 0,
+        };
+        let mut client = ClientSide::new(
+            csock,
+            saddr,
+            group,
+            config.clone(),
+            Vec::new(),
+            script,
+            Instant::now(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !client.finished {
+            let now = Instant::now();
+            if now > deadline {
+                client.fail("timeout");
+                break;
+            }
+            let a = client.turn(now);
+            let b = server.turn(now);
+            if !a && !b {
+                let n2 = Instant::now();
+                let wait = wait_ms(
+                    n2,
+                    min_timeout(client.next_timeout(), server.next_timeout()),
+                    1,
+                );
+                if wait > 0 {
+                    poll_fd(&client.sock.sock, libc::POLLIN, wait);
+                }
+            }
+        }
+        let _ = server.turn(Instant::now());
+        if !client.failure.is_empty() {
+            eprintln!("{label}: connection {i}: {}", client.failure);
+            return 1;
+        }
+        if !client.connected {
+            eprintln!("{label}: connection {i}: handshake never confirmed");
+            return 1;
+        }
+        total_hs += client.handshake_us;
+        if i == 0 {
+            first = client.lines.first().cloned().unwrap_or_default();
+        }
+    }
+    let total = t0.elapsed().as_nanos();
+    let resumed = RESUMED.load(std::sync::atomic::Ordering::Relaxed);
+    println!("{first}");
+    println!("handshakes={n}");
+    eprintln!("{{\"total_ns\":{total},\"setup_us\":{setup_us},\"handshakes_us\":{total_hs},\"resumed\":{resumed}}}");
     0
 }

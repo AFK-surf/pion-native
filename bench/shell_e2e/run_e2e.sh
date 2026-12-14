@@ -23,6 +23,7 @@ mkdir -p "$OUT_DIR/state-proto"
 "$P" protocols "$OUT_DIR/state-proto"
 for g in x25519 x25519mlkem768; do
   same "quic-stream $g 4 MiB" quic-stream "$g" 4194304
+  same "quic-hs $g 20 full handshakes" quic-hs "$g" 20
 done
 same "quic-dgram 2000 + rebind + echo" quic-dgram x25519mlkem768 2000 1000 1048576
 same "relay-pipeline 256 x 16 KiB" relay-pipeline 256 16384

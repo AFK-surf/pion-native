@@ -321,6 +321,12 @@ pub struct ServerSide {
 }
 
 pub fn ServerSide::new(sock : udp::UdpSocket) -> ServerSide {
+  ServerSide::with_config(sock, server_config())
+}
+
+///| The server endpoint configuration (Ed25519 certificate, ALPN, one cipher suite). The `tls13`
+///| server issues no NewSessionTicket, so every connection runs a full handshake.
+pub fn server_config() -> quic::EndpointConfig {
   let credential = tls13::ServerCredential::{ chain: [unhex(leaf_der)], key: tls13::ServerKey::Ed25519(unhex(leaf_seed)), names: [] }
   let tls = tls13::ServerConfig::{
     ..tls13::ServerConfig::new([credential]),
@@ -328,11 +334,15 @@ pub fn ServerSide::new(sock : udp::UdpSocket) -> ServerSide {
     cipher_suites: [0x1301],
     now_unix: 1800000000L,
   }
-  let config = quic::EndpointConfig::{
+  quic::EndpointConfig::{
     ..quic::EndpointConfig::new(tls, transport(), unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")),
     issue_new_tokens: false,
     enable_ecn: true,
   }
+}
+
+///| A server endpoint with a prebuilt configuration (shared by `quic-hs`'s connections).
+pub fn ServerSide::with_config(sock : udp::UdpSocket, config : quic::EndpointConfig) -> ServerSide {
   let ep = match quic::QuicEndpoint::new(config, CounterEntropy::{ counter: 1000000UL }) {
     Ok(e) => e
     Err(_) => panic("endpoint")
@@ -644,11 +654,14 @@ fn ClientSide::take(self : ClientSide, events : Array[quic::QuicEvent], now : In
       quic::QuicEvent::HandshakeComplete(info) => self.group = info.group
       quic::QuicEvent::HandshakeConfirmed => {
         if !self.connected {
+          // The clock is read after the packet that confirmed the handshake has been processed
+          // (same in the Rust twin, which also waits for HandshakeConfirmed).
+          let t = now_us()
           self.connected = true
-          self.handshake_us = now - self.start_us
+          self.handshake_us = t - self.start_us
           self.lines.push("handshake group=" + group_name(self.group) + " alpn=" + alpn)
-          self.phase_start = now
-          self.begin_next(now)
+          self.phase_start = t
+          self.begin_next(t)
         }
       }
       quic::QuicEvent::StreamData(id, data, fin) => self.on_stream(id, data, fin, now)
@@ -1052,5 +1065,63 @@ pub fn run_client(world : World, port : Int, group : String, script : Script) ->
   }
   for l in client.lines { io_println(world, l) }
   let _ = client.socket().close()
+  0
+}
+
+///| `quic-hs`: `n` sequential connections in one process, each with a fresh server endpoint and
+///| fresh sockets (built before its clock starts) and a full handshake, then an immediate close.
+///| Both TLS configurations are built once in `setup_us`; `handshakes_us` sums each connection's
+///| `handshake_us` (client start to HandshakeConfirmed, as in `run_pair`); a connection that ends
+///| without a confirmed handshake fails the run.
+pub fn run_handshakes(world : World, group : String, n : Int, label : String) -> Int {
+  let t0 = udp::monotonic_ns()
+  let sconfig = server_config()
+  let config = client_config(group)
+  let setup_us = now_us() - t0 / 1000L
+  let mut total_hs = 0L
+  let mut first = ""
+  for i in 0..<n {
+    let ssock = bind_loopback(0)
+    let server = ServerSide::with_config(ssock, sconfig)
+    let csock = bind_loopback(0)
+    let script = Script::{ upload: 0, datagrams: 0, rebind_at: -1, echo: 0 }
+    let client = ClientSide::new(csock, local_addr(ssock), config, Bytes::new(0), script, now_us())
+    let deadline = now_us() + 120000000L
+    while !client.finished {
+      let now = now_us()
+      if now > deadline {
+        client.fail("timeout")
+        break
+      }
+      let a = client.turn(now)
+      let b = server.turn(now)
+      if !a && !b {
+        let n2 = now_us()
+        let wait = wait_ms(n2, min_timeout(client.next_timeout(n2), server.next_timeout(n2)), 1)
+        if wait > 0 { let _ = client.socket().poll_readable(wait) }
+      }
+    }
+    server.turn(now_us())
+    if client.failure != "" {
+      io_eprintln(world, label + ": connection " + i.to_string() + ": " + client.failure)
+      return 1
+    }
+    if !client.connected {
+      io_eprintln(world, label + ": connection " + i.to_string() + ": handshake never confirmed")
+      return 1
+    }
+    total_hs = total_hs + client.handshake_us
+    if i == 0 && client.lines.length() > 0 { first = client.lines[0] }
+    let _ = client.socket().close()
+    let _ = ssock.close()
+  }
+  let total = udp::monotonic_ns() - t0
+  io_println(world, first)
+  io_println(world, "handshakes=" + n.to_string())
+  io_eprintln(
+    world,
+    "{\"total_ns\":" + total.to_string() + ",\"setup_us\":" + setup_us.to_string() + ",\"handshakes_us\":" +
+    total_hs.to_string() + ",\"resumed\":0}",
+  )
   0
 }

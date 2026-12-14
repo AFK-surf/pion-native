@@ -1,0 +1,19 @@
+[package]
+name = "netwatch_bench_rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+netwatch = { version = "=0.19.3", default-features = false }
+n0-watcher = "1"
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

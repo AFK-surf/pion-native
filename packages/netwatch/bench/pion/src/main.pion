@@ -1,0 +1,187 @@
+///| Head-to-head benchmark for `packages/netwatch` (the Rust twin lives in `../rust`).
+///
+/// usage: netwatch_bench snapshot <count>
+///        netwatch_bench default_route <count>
+///        netwatch_bench monitor <count>
+///        netwatch_bench monitor_raw <count>
+///
+/// stdout carries only work-derived lines (interface / address counts, the default route
+/// interface and the SHA-256 of a canonical dump of the observed state), so both implementations
+/// must print identical bytes; timings go to stderr as one JSON object.
+
+import "netwatch"
+
+fn b01(b : Bool) -> String {
+  if b {
+    "1"
+  } else {
+    "0"
+  }
+}
+
+fn net_line(n : netwatch::IpNet) -> String {
+  let base = n.addr.to_string() + "/" + n.prefix_len.to_string()
+  if n.is_ipv4() {
+    return base
+  }
+  let f = n.flags
+  base +
+  "%" +
+  n.scope_id.to_string() +
+  " d" +
+  b01(f.deprecated) +
+  "t" +
+  b01(f.temporary) +
+  "T" +
+  b01(f.tentative) +
+  "D" +
+  b01(f.duplicated) +
+  "p" +
+  b01(f.permanent)
+}
+
+// Canonical state dump: interfaces sorted by name, each with its up bit and addresses.
+fn digest(world : World, st : netwatch::NetworkState) -> String {
+  let names : Array[String] = []
+  for i in 0..<st.interfaces.length() {
+    names.push(st.interfaces[i].name)
+  }
+  names.sort()
+  let sb = StringBuilder()
+  let mut naddrs = 0
+  for i in 0..<names.length() {
+    match st.interface(names[i]) {
+      Some(f) => {
+        sb.write_string(f.name + " up=" + b01(f.is_up()) + " [")
+        for k in 0..<f.addrs.length() {
+          if k > 0 {
+            sb.write_string(" ")
+          }
+          sb.write_string(net_line(f.addrs[k]))
+        }
+        naddrs = naddrs + f.addrs.length()
+        sb.write_string("]\n")
+      }
+      None => ()
+    }
+  }
+  let def = st.default_route_interface().unwrap_or("-")
+  sb.write_string("v4=" + b01(st.have_v4) + " v6=" + b01(st.have_v6) + " default=" + def + "\n")
+  let text = sb.to_string()
+  match env_get(world, "NETWATCH_BENCH_DUMP") {
+    Some(_) => io_eprintln(world, text)
+    None => ()
+  }
+  "interfaces=" +
+  names.length().to_string() +
+  " addrs=" +
+  naddrs.to_string() +
+  " default=" +
+  def +
+  " sha256=" +
+  sha256_hex(text)
+}
+
+fn report(world : World, samples : Array[Int64], total : Int64) -> Unit {
+  samples.sort()
+  let n = samples.length()
+  let median = samples[n / 2]
+  let p95_idx = if n * 95 / 100 < n - 1 { n * 95 / 100 } else { n - 1 }
+  let mean = total / n.to_int64()
+  io_eprintln(
+    world,
+    "{\"impl\":\"pion\",\"count\":" +
+    n.to_string() +
+    ",\"median_ns\":" +
+    median.to_string() +
+    ",\"p95_ns\":" +
+    samples[p95_idx].to_string() +
+    ",\"mean_ns\":" +
+    mean.to_string() +
+    ",\"total_ns\":" +
+    total.to_string() +
+    "}",
+  )
+}
+
+fn die(world : World, msg : String) -> Int {
+  io_eprintln(world, "netwatch_bench: " + msg)
+  2
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() != 3 {
+    return die(world, "usage: netwatch_bench <snapshot|default_route|monitor|monitor_raw> <count>")
+  }
+  let count = args[2].to_int().unwrap_or(0)
+  if count < 1 {
+    return die(world, "bad count")
+  }
+  let samples : Array[Int64] = []
+  let start = netwatch::monotonic_ns()
+  let mode = args[1]
+  let mut out = ""
+  if mode == "snapshot" {
+    let mut last : Option[netwatch::NetworkState] = None
+    for _ in 0..<count {
+      let t = netwatch::monotonic_ns()
+      match netwatch::snapshot() {
+        Ok(s) => last = Some(s)
+        Err(e) => return die(world, "snapshot: " + e.message())
+      }
+      samples.push(netwatch::monotonic_ns() - t)
+    }
+    match last {
+      Some(s) => out = digest(world, s)
+      None => ()
+    }
+  } else if mode == "default_route" {
+    let mut name = "-"
+    for _ in 0..<count {
+      let t = netwatch::monotonic_ns()
+      match netwatch::default_route() {
+        Ok(Some(r)) => name = r.interface_name
+        Ok(None) => name = "-"
+        Err(e) => return die(world, "default_route: " + e.message())
+      }
+      samples.push(netwatch::monotonic_ns() - t)
+    }
+    out = "default_route=" + name
+  } else if mode == "monitor" || mode == "monitor_raw" {
+    let mut ok = 0
+    for _ in 0..<count {
+      let t = netwatch::monotonic_ns()
+      if mode == "monitor" {
+        // Same work as upstream `Monitor::new()`: initial snapshot + change subscription.
+        match netwatch::Monitor::open() {
+          Ok(m) => {
+            if m.monitor().poll_status(0) >= 0 && m.state().interfaces.length() > 0 {
+              ok = ok + 1
+            }
+            let _ = m.close()
+          }
+          Err(e) => return die(world, "monitor: " + e.message())
+        }
+      } else {
+        match netwatch::NetMonitor::open() {
+          Ok(m) => {
+            if m.poll_status(0) >= 0 {
+              ok = ok + 1
+            }
+            let _ = m.close()
+          }
+          Err(e) => return die(world, "monitor: " + e.message())
+        }
+      }
+      samples.push(netwatch::monotonic_ns() - t)
+    }
+    out = "monitor_cycles=" + ok.to_string()
+  } else {
+    return die(world, "unknown workload " + mode)
+  }
+  let total = netwatch::monotonic_ns() - start
+  io_println(world, out)
+  report(world, samples, total)
+  0
+}

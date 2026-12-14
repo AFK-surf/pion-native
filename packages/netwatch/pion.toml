@@ -1,0 +1,21 @@
+[package]
+name = "netwatch"
+version = "0.1.0"
+license = "MIT"
+description = "Cross-platform network interface snapshots, default route and network change monitoring for Pion"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_netwatch.c"]
+libs = ["pthread"]
+
+[link.macos]
+c_sources = ["native/pion_netwatch.c"]
+
+[link.ios]
+c_sources = ["native/pion_netwatch.c"]
+
+[link.windows]
+c_sources = ["native/pion_netwatch.c"]
+libs = ["iphlpapi", "ws2_32"]

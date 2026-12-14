@@ -1,0 +1,584 @@
+// Port of the upstream `netwatch` test suite (`interfaces.rs` State / prefix tests,
+// `netdev_impl.rs` usability and local-address tests, `linux.rs` default route and Android
+// `ip route` parsing, `bsd.rs` `parse_addrs` / version-mismatch tests, `netmon` smoke test) plus
+// IP classification, snapshot decoding, handle-safety, wakeup and parser tests for the Pion API.
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ok_or_panic[T](r : Result[T, NetwatchError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect_err[T](r : Result[T, NetwatchError], want : NetwatchError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected " + want.message() + ", got Ok")
+    Err(e) => expect(e == want, what + ": expected " + want.message() + ", got " + e.message())
+  }
+}
+
+fn ip(s : String) -> IpAddr {
+  match IpAddr::parse(s) {
+    Some(a) => a
+    None => panic("bad test address " + s)
+  }
+}
+
+fn net4(s : String, prefix : Int) -> IpNet {
+  IpNet::v4(ip(s), prefix)
+}
+
+fn bytes_of(xs : Array[Int]) -> Bytes {
+  let b = Bytes::new(xs.length())
+  for i in 0..<xs.length() {
+    b[i] = xs[i].to_byte()
+  }
+  b
+}
+
+// --- IP classification -------------------------------------------------------------------------
+
+test "ip parse and format round-trips" {
+  let cases = [
+    "127.0.0.1", "0.0.0.0", "255.255.255.255", "::", "::1", "fe80::1", "2001:db8::8a2e:370:7334",
+    "::ffff:192.168.1.1", "fd7a:115c:a1e0::8c2c:9b55",
+  ]
+  for i in 0..<cases.length() {
+    expect(ip(cases[i]).to_string() == cases[i], "round trip " + cases[i])
+  }
+  expect(IpAddr::parse("1.2.3").is_none(), "short v4")
+  expect(IpAddr::parse("1.2.3.256").is_none(), "v4 octet")
+  expect(IpAddr::parse("01.2.3.4").is_none(), "leading zero")
+  expect(IpAddr::parse("1::2::3").is_none(), "double ::")
+  expect(IpAddr::parse("12345::").is_none(), "group")
+  expect(ip("2001:DB8::1") == ip("2001:db8::1"), "case")
+  expect(IpAddr::v4(10, 1, 2, 3) == ip("10.1.2.3"), "v4 ctor")
+  expect(IpAddr::v6([0xfe80, 0, 0, 0, 0, 0, 0, 1]) == Some(ip("fe80::1")), "v6 ctor")
+  expect(IpAddr::v6([1, 2]).is_none(), "v6 ctor length")
+  expect(ip("1.2.3.4").octet(0) == 1 && ip("1.2.3.4").octet(3) == 4, "octets")
+  expect(ip("fe80::1").octet(0) == 0xfe && ip("fe80::1").octet(15) == 1, "v6 octets")
+}
+
+test "link-local, private, ULA, CGNAT and global classification" {
+  // `is_link_local` / `is_unicast_link_local`
+  expect(ip("169.254.10.1").is_link_local(), "v4 link-local")
+  expect(!ip("169.253.10.1").is_link_local(), "v4 not link-local")
+  expect(ip("fe80::cbc9:6aff:5b07:4a9e").is_link_local(), "v6 link-local")
+  expect(ip("febf::1").is_unicast_link_local(), "fe80::/10 upper end")
+  expect(!ip("fec0::1").is_unicast_link_local(), "site-local is not link-local")
+  expect(!ip("169.254.0.1").is_unicast_link_local(), "v4 never unicast link-local")
+  // `is_private` (RFC 1918 / RFC 4193)
+  expect(ip("10.0.0.1").is_private(), "10/8")
+  expect(ip("172.16.0.1").is_private() && ip("172.31.255.1").is_private(), "172.16/12")
+  expect(!ip("172.32.0.1").is_private() && !ip("172.15.0.1").is_private(), "outside 172.16/12")
+  expect(ip("192.168.1.1").is_private(), "192.168/16")
+  expect(!ip("192.169.1.1").is_private(), "outside 192.168/16")
+  expect(ip("fc00::1").is_private() && ip("fd7a:115c:a1e0::1").is_private(), "fc00::/7")
+  expect(ip("fd00::1").is_unique_local() && !ip("fe00::1").is_unique_local(), "ULA")
+  // CGNAT (RFC 6598)
+  expect(ip("100.64.0.1").is_shared() && ip("100.127.255.254").is_shared(), "100.64/10")
+  expect(!ip("100.128.0.1").is_shared() && !ip("100.63.255.255").is_shared(), "outside 100.64/10")
+  expect(!ip("100.64.0.1").is_private(), "CGNAT is not RFC 1918")
+  // Global
+  expect(ip("8.8.8.8").is_global() && ip("1.1.1.1").is_global(), "v4 global")
+  expect(!ip("10.0.0.1").is_global() && !ip("100.64.0.1").is_global() && !ip("127.0.0.1").is_global(), "v4 non-global")
+  expect(!ip("255.255.255.255").is_global() && !ip("224.0.0.1").is_global(), "broadcast / multicast")
+  expect(ip("2a01:4ff:f0:c4a1::1").is_global() && ip("2603:3ff:f1:c3aa:1:2:3:1").is_global(), "v6 global")
+  expect(!ip("fd00::1").is_global() && !ip("::1").is_global() && !ip("fe80::1").is_global(), "v6 non-global")
+  // Loopback / multicast / unspecified
+  expect(ip("127.8.9.10").is_loopback() && ip("::1").is_loopback(), "loopback")
+  expect(ip("224.0.0.251").is_multicast() && ip("ff02::fb").is_multicast(), "multicast")
+  expect(ip("0.0.0.0").is_unspecified() && ip("::").is_unspecified(), "unspecified")
+}
+
+test "is_usable_v6 (upstream test_is_usable_v6) and is_usable_v4" {
+  expect(!is_usable_v6(ip("::1")), "loopback")
+  expect(!is_usable_v6(ip("fe80::cbc9:6aff:5b07:4a9e")), "link local")
+  expect(is_usable_v6(ip("2a01:4ff:f0:c4a1::1")), "relay use1")
+  expect(is_usable_v6(ip("2603:3ff:f1:c3aa:1:2:3:1")), "random 2603")
+  expect(is_usable_v6(ip("fd00::1")), "ULA")
+  expect(!is_usable_v6(ip("1.2.3.4")), "v4 is not v6")
+  expect(is_usable_v4(ip("192.168.0.1")) && is_usable_v4(ip("169.254.1.1")), "v4 usable")
+  expect(!is_usable_v4(ip("127.0.0.1")) && !is_usable_v4(ip("::1")), "v4 not usable")
+}
+
+test "IpAddr ordering matches Rust IpAddr: Ord" {
+  expect(ip("255.255.255.255").compare(ip("::")) < 0, "v4 before v6")
+  expect(ip("10.0.0.1").compare(ip("9.255.255.255")) > 0, "v4 numeric")
+  expect(ip("8000::").compare(ip("7fff::")) > 0, "v6 unsigned high half")
+  expect(ip("::8000:0:0:0").compare(ip("::7fff:0:0:0")) > 0, "v6 unsigned low half")
+  expect(ip("fe80::1").compare(ip("fe80::1")) == 0, "equal")
+}
+
+// --- State equality / major change -----------------------------------------------------------
+
+test "test_is_major_change_identical" {
+  let a = NetworkState::fake()
+  let b = NetworkState::fake()
+  expect(!a.is_major_change(b), "identical states are not a major change")
+  expect(a.equals(b), "identical states are equal")
+}
+
+test "test_is_major_change_new_interface_added" {
+  let old = NetworkState::fake()
+  let fresh = NetworkState::fake()
+  let f = Interface::fake()
+  fresh.interfaces.push(Interface::{ name: "eth1", index: 10, flags: f.flags, mac: f.mac, addrs: f.addrs })
+  expect(fresh.is_major_change(old), "a new interface is a major change")
+  expect(!fresh.equals(old), "states differ")
+  let d = fresh.diff(old)
+  expect(d.added.length() == 1 && d.added[0] == "eth1" && d.removed.length() == 0 && d.major, "diff added")
+}
+
+test "test_is_major_change_interface_removed" {
+  let old = NetworkState::fake()
+  let fresh = NetworkState::fake()
+  let _ = fresh.interfaces.pop()
+  expect(fresh.is_major_change(old), "a removed interface is a major change")
+  let d = fresh.diff(old)
+  expect(d.removed.length() == 1 && d.removed[0] == "wifi0", "diff removed")
+}
+
+test "major change on flags, prefixes, default route and address families" {
+  let old = NetworkState::fake()
+  let f = Interface::fake()
+  // Link flags changed (interface down).
+  let down = NetworkState::from_interfaces(
+    [Interface::{ name: f.name, index: f.index, flags: f.flags & -2, mac: f.mac, addrs: f.addrs }],
+    old.default_route,
+  )
+  expect(down.is_major_change(old), "flags change")
+  // A new interesting prefix.
+  let more = NetworkState::fake()
+  more.interfaces[0].addrs.push(net4("10.1.2.3", 8))
+  expect(more.is_major_change(old), "new prefix")
+  expect(more.equals(old), "upstream State equality ignores interface addresses")
+  let d = more.diff(old)
+  expect(d.changed.length() == 1 && d.changed[0] == "wifi0", "diff changed")
+  // A new link-local / loopback / multicast address is not a major change.
+  let ll = NetworkState::fake()
+  ll.interfaces[0].addrs.push(IpNet::v6(ip("fe80::1"), 64, 2, Ipv6AddrFlags::none()))
+  ll.interfaces[0].addrs.push(net4("127.0.0.2", 8))
+  ll.interfaces[0].addrs.push(net4("224.0.0.1", 4))
+  expect(!ll.is_major_change(old), "uninteresting prefixes")
+  // Default route moved.
+  let moved = NetworkState::fake()
+  let moved2 = NetworkState::{
+    interfaces: moved.interfaces,
+    local_addresses: moved.local_addresses,
+    have_v4: moved.have_v4,
+    have_v6: moved.have_v6,
+    is_expensive: false,
+    default_route: None,
+  }
+  expect(moved2.is_major_change(old) && !moved2.equals(old), "default route gone")
+  expect(moved2.diff(old).default_route_changed, "diff default route")
+  // have_v6 / is_expensive flipped.
+  let v6 = NetworkState::{
+    interfaces: old.interfaces,
+    local_addresses: old.local_addresses,
+    have_v4: true,
+    have_v6: false,
+    is_expensive: false,
+    default_route: old.default_route,
+  }
+  expect(v6.is_major_change(old) && v6.diff(old).have_v6_changed, "have_v6")
+  let exp = NetworkState::{
+    interfaces: old.interfaces,
+    local_addresses: old.local_addresses,
+    have_v4: true,
+    have_v6: true,
+    is_expensive: true,
+    default_route: old.default_route,
+  }
+  expect(exp.is_major_change(old) && !exp.equals(old), "is_expensive")
+}
+
+test "uninteresting interfaces are ignored on Darwin/BSD" {
+  let old = NetworkState::fake()
+  let fresh = NetworkState::fake()
+  fresh.interfaces.push(Interface::{ name: "awdl0", index: 30, flags: 0x8863, mac: None, addrs: [] })
+  let bsd = platform() == 2 || platform() == 3
+  expect(fresh.is_major_change(old) == !bsd, "awdl0 major change only off Darwin/BSD")
+  expect(is_interesting_interface("en0"), "en0")
+  expect(is_interesting_interface("llw0") == !bsd, "llw0")
+  expect(is_interesting_interface("ipsec12") == !bsd, "ipsec12")
+}
+
+test "test_prefixes_major_equal" {
+  let a1 = net4("192.168.0.1", 24)
+  let a2 = net4("10.0.0.1", 8)
+  let a3 = net4("172.16.0.1", 16)
+  expect(prefixes_major_equal([a1, a2], [a1, a2]), "equal lists")
+  expect(prefixes_major_equal([], []), "both empty")
+  expect(!prefixes_major_equal([a1], [a2]), "different prefixes")
+  expect(!prefixes_major_equal([a1, a2, a3], [a1, a2]), "a has extra prefix")
+  expect(!prefixes_major_equal([a1, a2], [a1, a2, a3]), "b has extra prefix")
+  let ll = IpNet::v6(ip("fe80::1"), 64, 3, Ipv6AddrFlags::none())
+  expect(prefixes_major_equal([ll, a1], [a1]), "link-local skipped")
+  expect(!prefixes_major_equal([net4("10.0.0.1", 8)], [net4("10.0.0.1", 16)]), "prefix length matters")
+  let t = Ipv6AddrFlags::{ deprecated: false, temporary: true, tentative: false, duplicated: false, permanent: false }
+  let g = ip("2001:db8::1")
+  expect(!prefixes_major_equal([IpNet::v6(g, 64, 0, t)], [IpNet::v6(g, 64, 0, Ipv6AddrFlags::none())]), "v6 flags matter")
+}
+
+test "local_addresses fallbacks (netdev_impl::local_addresses)" {
+  let up = 0x1 | 0x40
+  let lo = Interface::{
+    name: "lo",
+    index: 1,
+    flags: up | 0x8,
+    mac: None,
+    addrs: [net4("127.0.0.1", 8), IpNet::v6(ip("::1"), 128, 0, Ipv6AddrFlags::none())],
+  }
+  let eth = Interface::{
+    name: "eth0",
+    index: 2,
+    flags: up,
+    mac: Some(0x020000000001L),
+    addrs: [
+      net4("192.168.1.5", 24), IpNet::v6(ip("fe80::1"), 64, 2, Ipv6AddrFlags::none()),
+      IpNet::v6(ip("fd00::5"), 64, 0, Ipv6AddrFlags::none()), net4("10.0.0.5", 8),
+    ],
+  }
+  let down = Interface::{ name: "eth9", index: 9, flags: 0, mac: None, addrs: [net4("8.8.8.8", 8)] }
+  let la = local_addresses([lo, eth, down])
+  expect(la.loopback.length() == 2 && la.loopback[0] == ip("127.0.0.1") && la.loopback[1] == ip("::1"), "loopback")
+  expect(la.regular.length() == 2 && la.regular[0] == ip("10.0.0.5") && la.regular[1] == ip("192.168.1.5"), "regular sorted")
+  // Without regular addresses: IPv4 link-local and IPv6 ULA are accepted.
+  let lambda = Interface::{
+    name: "eth0",
+    index: 2,
+    flags: up,
+    mac: None,
+    addrs: [net4("169.254.76.1", 16), IpNet::v6(ip("fd00::7"), 64, 0, Ipv6AddrFlags::none())],
+  }
+  let lb = local_addresses([lo, lambda])
+  expect(lb.regular.length() == 2 && lb.regular[0] == ip("169.254.76.1") && lb.regular[1] == ip("fd00::7"), "fallback")
+  let st = NetworkState::from_interfaces([lo, eth], None)
+  expect(st.have_v4 && st.have_v6, "have_v4 / have_v6")
+  let only_lo = NetworkState::from_interfaces([lo], None)
+  expect(!only_lo.have_v4 && !only_lo.have_v6, "loopback only")
+}
+
+test "home router and display" {
+  let up = 0x1 | 0x40
+  let eth = Interface::{
+    name: "eth0",
+    index: 2,
+    flags: up,
+    mac: Some(0x0a0b0c0d0e0fL),
+    addrs: [net4("192.168.1.5", 24)],
+  }
+  let st = NetworkState::from_interfaces(
+    [eth],
+    Some(
+      DefaultRoute::{
+        interface_name: "eth0",
+        interface_index: 2,
+        gateway_ip: Some(ip("192.168.1.1")),
+        gateway_scope_id: 0,
+      },
+    ),
+  )
+  match st.home_router() {
+    Some(h) => expect(h.gateway == ip("192.168.1.1") && h.my_ip == Some(ip("192.168.1.5")), "home router")
+    None => panic("no home router")
+  }
+  expect(eth.mac_string() == Some("0a:0b:0c:0d:0e:0f"), "mac string")
+  expect(st.to_string() == "2. eth0 up=true addrs=[192.168.1.5/24] (default)\n", "display: " + st.to_string())
+  expect(NetworkState::fake().home_router().is_none(), "no gateway, no home router")
+}
+
+// --- System snapshot / default route ---------------------------------------------------------
+
+test "snapshot lists a loopback interface and is self-consistent" {
+  let st = ok_or_panic(snapshot(), "snapshot")
+  expect(st.interfaces.length() > 0, "interfaces")
+  let mut loopback = false
+  let mut prev = -1
+  for i in 0..<st.interfaces.length() {
+    let f = st.interfaces[i]
+    expect(f.index >= prev, "sorted by index")
+    prev = f.index
+    expect(f.name.length() > 0, "name")
+    for k in 0..<f.addrs.length() {
+      let a = f.addrs[k]
+      if k > 0 {
+        let p = f.addrs[k - 1]
+        expect(!p.is_ipv4() || a.is_ipv4() == false || p.addr.compare(a.addr) <= 0, "v4 sorted")
+        expect(!(p.addr.is_ipv6() && a.is_ipv4()), "IPv4 first")
+      }
+      expect(a.prefix_len >= 0 && a.prefix_len <= (if a.is_ipv4() { 32 } else { 128 }), "prefix range")
+      if a.is_ipv4() {
+        expect(a.scope_id == 0 && a.flags == Ipv6AddrFlags::none(), "no v6 metadata on v4")
+      }
+      if a.addr.is_loopback() && f.is_loopback() {
+        loopback = true
+      }
+    }
+  }
+  expect(loopback, "loopback interface with a loopback address")
+  expect(st.local_addresses.loopback.length() > 0, "upstream test_local_addresses: loopback")
+  match st.default_route {
+    Some(r) => {
+      expect(st.interface(r.interface_name).is_some(), "default route names a listed interface")
+      expect(r.interface_index > 0, "default index")
+    }
+    None => ()
+  }
+  // Two snapshots back to back describe the same machine.
+  let again = ok_or_panic(snapshot(), "snapshot again")
+  expect(again.interfaces.length() > 0, "again")
+}
+
+test "test_default_route and default_route_interface" {
+  match ok_or_panic(default_route(), "default_route") {
+    Some(r) => {
+      expect(r.interface_name.length() > 0, "name")
+      expect(r.interface_index > 0, "index")
+      match r.gateway_ip {
+        Some(g) => expect(!g.is_unspecified(), "gateway")
+        None => ()
+      }
+      expect(ok_or_panic(default_route_interface(), "iface") == Some(r.interface_name), "same interface")
+    }
+    None => expect(ok_or_panic(default_route_interface(), "iface").is_none(), "no default route")
+  }
+}
+
+// --- Parsers ---------------------------------------------------------------------------------
+
+test "test_parse_android_ip_route" {
+  expect(parse_ip_route("default via 10.0.2.2. dev radio0 table 1016 proto static mtu 1500") == Some("radio0"), "radio0")
+  expect(parse_ip_route("10.0.0.0/8 dev wlan0\ndefault via 1.1.1.1 dev rmnet_data0 proto static\n") == Some("rmnet_data0"), "multi")
+  expect(parse_ip_route("10.0.0.0/8 dev wlan0\n").is_none(), "none")
+  expect(parse_ip_route("").is_none(), "empty")
+}
+
+test "test_parse_addrs (BSD routing message addresses)" {
+  let b1 = bytes_of([
+    0x38, 0x12, 0x0, 0x0, 0xff, 0xff, 0xff, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x38, 0x12, 0x2, 0x0, 0x6, 0x3, 0x6,
+    0x0, 0x65, 0x6d, 0x31, 0x0, 0xc, 0x29, 0x66, 0x2c, 0xdc, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x10, 0x2, 0x0, 0x0, 0xac, 0x10, 0xdc, 0xb4, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+    0x0, 0x0, 0x10, 0x2, 0x0, 0x0, 0xac, 0x10, 0xdc, 0xff, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+  ])
+  let b2 = bytes_of([
+    0x7, 0x0, 0x0, 0x0, 0xff, 0xff, 0xff, 0x0, 0x18, 0x12, 0xa, 0x0, 0x87, 0x8, 0x0, 0x0, 0x76, 0x6c, 0x61, 0x6e,
+    0x35, 0x36, 0x38, 0x32, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x10, 0x2, 0x0, 0x0, 0xa9, 0xfe, 0x0, 0x1, 0x0,
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
+  ])
+  // Darwin (align 4) and 64-bit FreeBSD (align 8) parse the same vectors.
+  let variants = [(4, true), (8, false)]
+  for v in 0..<variants.length() {
+    let (align, darwin) = variants[v]
+    let r1 = ok_or_panic(route_parse_addrs(0x1 | 0x2 | 0x4 | 0x80, align, darwin, b1), "parse 1")
+    expect(r1.length() == 4, "four addresses")
+    expect(r1[0] == RouteAddr::Link(0, "", ""), "link 0")
+    expect(r1[1] == RouteAddr::Link(2, "em1", "000c29662cdc"), "em1")
+    expect(r1[2] == RouteAddr::Inet(ip("172.16.220.180"), 0), "ifa")
+    expect(r1[3] == RouteAddr::Inet(ip("172.16.220.255"), 0), "brd")
+    let r2 = ok_or_panic(route_parse_addrs(0x4 | 0x10 | 0x20, align, darwin, b2), "parse 2")
+    expect(r2.length() == 3, "three addresses")
+    expect(r2[0] == RouteAddr::Inet(ip("255.255.255.0"), 0), "netmask")
+    expect(r2[1] == RouteAddr::Link(10, "vlan5682", ""), "vlan5682")
+    expect(r2[2] == RouteAddr::Inet(ip("169.254.0.1"), 0), "ifa")
+  }
+  expect_err(route_parse_addrs(0x1 | 0x2, 4, true, b1.slice(0, 60)), NetwatchError::Protocol, "truncated")
+  expect_err(route_parse_addrs(0x1, 5, true, b1), NetwatchError::InvalidInput, "bad alignment")
+}
+
+// Netlink message builders for the Linux change filter.
+fn nl_put16(b : Bytes, off : Int, v : Int) -> Unit {
+  b[off] = (v & 0xFF).to_byte()
+  b[off + 1] = ((v >> 8) & 0xFF).to_byte()
+}
+
+fn nl_put32(b : Bytes, off : Int, v : Int) -> Unit {
+  nl_put16(b, off, v & 0xFFFF)
+  nl_put16(b, off + 2, (v >> 16) & 0xFFFF)
+}
+
+// One netlink message: header, `fixed` zero bytes (with `family`, `index` at 4), then attributes.
+fn nl_message(kind : Int, fixed : Int, family : Int, index : Int, attrs : Array[(Int, Array[Int])]) -> Bytes {
+  let mut len = 16 + fixed
+  for i in 0..<attrs.length() {
+    let (_, data) = attrs[i]
+    len = len + ((4 + data.length() + 3) & -4)
+  }
+  let b = Bytes::new(len)
+  nl_put32(b, 0, len)
+  nl_put16(b, 4, kind)
+  b[16] = family.to_byte()
+  if fixed == 8 {
+    nl_put32(b, 20, index)
+  }
+  let mut off = 16 + fixed
+  for i in 0..<attrs.length() {
+    let (t, data) = attrs[i]
+    nl_put16(b, off, 4 + data.length())
+    nl_put16(b, off + 2, t)
+    for k in 0..<data.length() {
+      b[off + 4 + k] = data[k].to_byte()
+    }
+    off = off + ((4 + data.length() + 3) & -4)
+  }
+  b
+}
+
+fn le32(v : Int) -> Array[Int] {
+  [v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF]
+}
+
+test "netlink change filter and NEWADDR address cache (netmon::linux)" {
+  let mon = ok_or_panic(NetMonitor::open(), "open")
+  let a4 = [192, 168, 1, 10]
+  let newaddr = nl_message(20, 8, 2, 3, [(1, a4)])
+  expect(ok_or_panic(mon.feed_netlink(newaddr), "newaddr"), "first NEWADDR is a change")
+  expect(!ok_or_panic(mon.feed_netlink(newaddr), "newaddr again"), "repeated NEWADDR is not")
+  expect(ok_or_panic(mon.feed_netlink(nl_message(20, 8, 2, 4, [(1, a4)])), "other iface"), "other interface")
+  expect(!ok_or_panic(mon.feed_netlink(nl_message(20, 8, 2, 3, [])), "no addr"), "NEWADDR without address")
+  expect(ok_or_panic(mon.feed_netlink(nl_message(21, 8, 2, 3, [(1, a4)])), "deladdr"), "DELADDR")
+  expect(ok_or_panic(mon.feed_netlink(newaddr), "re-added"), "re-added after DELADDR")
+  let ll6 = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let mc4 = [224, 0, 0, 251]
+  let main = le32(254)
+  expect(!ok_or_panic(mon.feed_netlink(nl_message(24, 12, 10, 0, [(15, main), (1, ll6)])), "ll6"), "link-local route")
+  expect(!ok_or_panic(mon.feed_netlink(nl_message(25, 12, 2, 0, [(15, le32(255)), (1, mc4)])), "mc4"), "multicast route")
+  expect(ok_or_panic(mon.feed_netlink(nl_message(24, 12, 10, 0, [(15, le32(100)), (1, ll6)])), "t100"), "other table")
+  expect(ok_or_panic(mon.feed_netlink(nl_message(24, 12, 2, 0, [(15, main), (1, [10, 0, 0, 0])])), "net"), "route")
+  expect(ok_or_panic(mon.feed_netlink(nl_message(25, 12, 2, 0, [(15, main)])), "default"), "default route")
+  expect(ok_or_panic(mon.feed_netlink(nl_message(32, 12, 2, 0, [])), "rule"), "NEWRULE")
+  expect(!ok_or_panic(mon.feed_netlink(nl_message(16, 16, 0, 0, [])), "link"), "NEWLINK")
+  expect_err(mon.feed_netlink(bytes_of([200, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), NetwatchError::Protocol, "bad")
+  ok_or_panic(mon.close(), "close")
+}
+
+test "routing messages with the wrong version are skipped (test_parse_rib_skips_version_mismatch)" {
+  if platform() != 2 && platform() != 3 {
+    return
+  }
+  let mon = ok_or_panic(NetMonitor::open(), "open")
+  let m = bytes_of([8, 0, 0xff, 0, 0, 0, 0, 0])
+  expect(!ok_or_panic(mon.feed(m), "feed"), "skipped message is not a change")
+  expect(!ok_or_panic(mon.feed(m.concat(m).concat(m)), "feed many"), "every queued message drained, none a change")
+  ok_or_panic(mon.close(), "close")
+}
+
+// --- Monitor ---------------------------------------------------------------------------------
+
+test "test_smoke_monitor" {
+  let m = ok_or_panic(Monitor::open(), "Monitor::open")
+  expect(m.state().interfaces.length() > 0, "current state")
+  // A manual network change wakes the monitor; nothing changed, so no new state within the timeout.
+  ok_or_panic(m.network_change(), "network_change")
+  let mut mm = m
+  match mm.next_change(50, debounce_ms=1) {
+    Ok(_) => ()
+    Err(e) => panic("next_change: " + e.message())
+  }
+  ok_or_panic(mm.close(), "close")
+  expect_err(mm.next_change(0), NetwatchError::BadHandle, "after close")
+}
+
+test "next_change debounce stays within the overall timeout" {
+  let m = ok_or_panic(Monitor::open(), "Monitor::open")
+  let mut mm = m
+  ok_or_panic(mm.network_change(), "network_change")
+  let t0 = monotonic_ns()
+  // A 10 s debounce window must still return by the 100 ms deadline (plus one snapshot).
+  match mm.next_change(100, debounce_ms=10000) {
+    Ok(_) => ()
+    Err(e) => panic("next_change: " + e.message())
+  }
+  let ms = (monotonic_ns() - t0) / 1000000L
+  expect(ms < 2000L, "next_change took " + ms.to_string() + " ms")
+  ok_or_panic(mm.close(), "close")
+}
+
+test "Linux reports IFA_F_PERMANENT on ::1" {
+  if platform() != 1 {
+    return
+  }
+  let st = ok_or_panic(snapshot(), "snapshot")
+  for i in 0..<st.interfaces.length() {
+    let f = st.interfaces[i]
+    for k in 0..<f.addrs.length() {
+      let a = f.addrs[k]
+      if a.addr == IpAddr::V6(0L, 1L) {
+        expect(a.flags.permanent && !a.flags.tentative && !a.flags.temporary, "::1 flags")
+        expect(a.prefix_len == 128 && a.scope_id == 0, "::1 prefix / scope")
+      }
+    }
+  }
+}
+
+test "NetMonitor poll, wake, timeout and closed handles" {
+  let mon = ok_or_panic(NetMonitor::open(), "open")
+  let first = ok_or_panic(mon.poll_change(0), "poll 0")
+  let _ = first
+  ok_or_panic(mon.wake(), "wake")
+  expect(ok_or_panic(mon.poll_change(1000), "poll after wake"), "wake reported")
+  expect(!ok_or_panic(mon.poll_change(0), "poll after the reported wake"), "one wake, one report")
+  ok_or_panic(mon.wake(), "wake 2")
+  expect(mon.poll_status(-1) == 1, "status after wake")
+  let t0 = monotonic_ns()
+  let r = ok_or_panic(mon.poll_change(20), "poll 20")
+  expect(r || monotonic_ns() - t0 >= 15000000L, "timeout honoured")
+  expect_err(mon.poll_change(-5), NetwatchError::InvalidInput, "bad timeout")
+  let copy = mon
+  ok_or_panic(mon.close(), "close")
+  expect_err(copy.close(), NetwatchError::BadHandle, "double close via copy")
+  expect_err(copy.poll_change(0), NetwatchError::BadHandle, "poll after close")
+  expect_err(copy.wake(), NetwatchError::BadHandle, "wake after close")
+  expect_err(copy.feed_netlink(Bytes::new(0)), NetwatchError::BadHandle, "feed after close")
+  expect(copy.poll_status(0) == STATUS_BAD_HANDLE, "status after close")
+  // Reopening never revives the old handle.
+  let again = ok_or_panic(NetMonitor::open(), "reopen")
+  expect_err(copy.poll_change(0), NetwatchError::BadHandle, "stale handle")
+  ok_or_panic(again.close(), "close again")
+  for _ in 0..<100 {
+    let m = ok_or_panic(NetMonitor::open(), "cycle")
+    ok_or_panic(m.close(), "cycle close")
+  }
+}
+
+test "errors: status round-trip and messages" {
+  let errs = [
+    NetwatchError::BadHandle, NetwatchError::InvalidInput, NetwatchError::NoMemory, NetwatchError::TableFull,
+    NetwatchError::Unsupported, NetwatchError::Protocol, NetwatchError::Os(2),
+  ]
+  for i in 0..<errs.length() {
+    let e = errs[i]
+    expect(NetwatchError::from_status(e.status()) == Some(e), "round trip")
+    expect(e.message().length() > 0, "message")
+  }
+  expect(NetwatchError::from_status(0).is_none() && NetwatchError::from_status(1).is_none(), "success")
+  expect(NetwatchError::Os(2).os_code() == Some(2) && NetwatchError::BadHandle.os_code().is_none(), "os_code")
+  expect(NetwatchError::BadHandle.message() == "invalid or closed network monitor handle", "bad handle text")
+}
+
+// `NetMonitor: Send` is checked at compile time (`Channel[T]` requires `T: Send`); the real
+// multi-threaded close race lives in `e2e/threads`.
+test "NetMonitor is Send" {
+  let mon = ok_or_panic(NetMonitor::open(), "open")
+  let ch : Channel[NetMonitor] = Channel::new(1)
+  ch.send(mon)
+  match ch.recv() {
+    Some(m) => {
+      ok_or_panic(m.wake(), "wake through the channel copy")
+      expect(mon.poll_status(0) == 1, "same native monitor")
+    }
+    None => panic("channel closed")
+  }
+  ok_or_panic(mon.close(), "close")
+}

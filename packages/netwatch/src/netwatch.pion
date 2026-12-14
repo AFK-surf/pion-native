@@ -1,0 +1,1489 @@
+// Cross-platform network interface snapshots, default route lookup and network change monitoring
+// for Pion: interface name, index, BSD flags, MAC address, IPv4/IPv6 prefixes with IPv6 scope ids
+// and per-address state flags, the default route (interface and gateway), the `State` equality /
+// major-change rules of the `netwatch` crate, and a handle-based change monitor (Linux netlink,
+// BSD/Darwin routing socket, Windows IP Helper notifications) through the generation-checked C
+// handle table in `native/pion_netwatch.c`. The monitor handle on `NetMonitor` is `priv`: callers
+// can neither forge nor read it, and every use after `close` returns `NetwatchError::BadHandle`.
+
+extern "C" fn pion_netwatch_snapshot(out : Ptr, cap : Int64) -> Int64
+extern "C" fn pion_netwatch_default_route(out : Ptr, cap : Int64) -> Int
+extern "C" fn pion_netwatch_monitor_open() -> Int64
+extern "C" fn pion_netwatch_monitor_poll(mon : Int64, timeout_ms : Int) -> Int
+extern "C" fn pion_netwatch_monitor_wake(mon : Int64) -> Int
+extern "C" fn pion_netwatch_monitor_close(mon : Int64) -> Int
+extern "C" fn pion_netwatch_monitor_feed(mon : Int64, msgs : Ptr, len : Int64) -> Int
+extern "C" fn pion_netwatch_monitor_feed_netlink(mon : Int64, msgs : Ptr, len : Int64) -> Int
+extern "C" fn pion_netwatch_route_parse_addrs(
+  attrs : Int,
+  align : Int,
+  darwin : Int,
+  data : Ptr,
+  len : Int64,
+  out : Ptr,
+  max : Int,
+) -> Int
+extern "C" fn pion_netwatch_parse_ip_route(text : Ptr, len : Int64, name_off : Ptr, name_len : Ptr) -> Int
+extern "C" fn pion_netwatch_platform() -> Int
+extern "C" fn pion_netwatch_is_interesting_interface(name : Ptr, len : Int64) -> Int
+extern "C" fn pion_netwatch_monotonic_ns() -> Int64
+extern "C" fn pion_netwatch_strerror(code : Int, out_len : Ptr) -> Ptr
+extern "C" fn pion_netwatch_free(ptr : Ptr) -> Unit
+
+let E_BAD_HANDLE : Int = -2
+let E_INVALID_INPUT : Int = -3
+let E_NOMEM : Int = -4
+let E_TABLE_FULL : Int = -5
+let E_UNSUPPORTED : Int = -6
+let E_PROTOCOL : Int = -7
+let E_OS_BASE : Int = -1000
+
+let HEADER_SIZE : Int = 56
+let IFACE_SIZE : Int = 32
+let ADDR_SIZE : Int = 32
+let ROUTE_SIZE : Int = 40
+let ROUTE_NAME_MAX : Int = 256
+let RTADDR_SIZE : Int = 64
+
+/// `IFF_UP`.
+pub let IFF_UP : Int = 0x1
+/// `IFF_BROADCAST`.
+pub let IFF_BROADCAST : Int = 0x2
+/// `IFF_LOOPBACK`.
+pub let IFF_LOOPBACK : Int = 0x8
+/// `IFF_POINTOPOINT`.
+pub let IFF_POINTOPOINT : Int = 0x10
+/// `IFF_RUNNING`.
+pub let IFF_RUNNING : Int = 0x40
+/// `IFF_MULTICAST` (Darwin/BSD value; Linux reports 0x1000 in its own flags word).
+pub let IFF_MULTICAST : Int = 0x8000
+
+/// Status `NetMonitor::poll_status` returns when the monitor was closed (also concurrently).
+pub let STATUS_BAD_HANDLE : Int = -2
+
+/// Default debounce window of `Monitor::next_change` (upstream `DEBOUNCE`).
+pub let DEBOUNCE_MS : Int = 250
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// A netwatch failure. `Os(code)` carries the raw `errno` (Windows: Win32 error code).
+#derive(Eq)
+pub enum NetwatchError {
+  BadHandle
+  InvalidInput
+  NoMemory
+  TableFull
+  Unsupported
+  Protocol
+  Os(Int)
+}
+
+fn error_from_status(rc : Int) -> NetwatchError {
+  if rc == E_BAD_HANDLE {
+    NetwatchError::BadHandle
+  } else if rc == E_INVALID_INPUT {
+    NetwatchError::InvalidInput
+  } else if rc == E_NOMEM {
+    NetwatchError::NoMemory
+  } else if rc == E_TABLE_FULL {
+    NetwatchError::TableFull
+  } else if rc == E_UNSUPPORTED {
+    NetwatchError::Unsupported
+  } else if rc == E_PROTOCOL {
+    NetwatchError::Protocol
+  } else {
+    NetwatchError::Os(E_OS_BASE - rc)
+  }
+}
+
+/// Decodes a negative status returned by `NetMonitor::poll_status` (`None` for success values).
+pub fn NetwatchError::from_status(rc : Int) -> Option[NetwatchError] {
+  if rc >= 0 {
+    None
+  } else {
+    Some(error_from_status(rc))
+  }
+}
+
+/// The native status code of this error (stable across platforms except `Os`).
+pub fn NetwatchError::status(self : NetwatchError) -> Int {
+  match self {
+    BadHandle => E_BAD_HANDLE
+    InvalidInput => E_INVALID_INPUT
+    NoMemory => E_NOMEM
+    TableFull => E_TABLE_FULL
+    Unsupported => E_UNSUPPORTED
+    Protocol => E_PROTOCOL
+    Os(code) => E_OS_BASE - code
+  }
+}
+
+/// The raw OS error code, if this is an OS error.
+pub fn NetwatchError::os_code(self : NetwatchError) -> Option[Int] {
+  match self {
+    Os(code) => Some(code)
+    _ => None
+  }
+}
+
+/// Human-readable description (OS errors include the system message).
+pub fn NetwatchError::message(self : NetwatchError) -> String {
+  let out_len = ptr_alloc(8L)
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = pion_netwatch_strerror(self.status(), out_len)
+  let n = ptr_read_i64(out_len, 0L)
+  ptr_free(out_len)
+  if ptr_is_null(p) || n <= 0L {
+    if !ptr_is_null(p) {
+      pion_netwatch_free(p)
+    }
+    return "netwatch error"
+  }
+  let b = bytes_from_ptr(p, n.to_int())
+  pion_netwatch_free(p)
+  b.to_string()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------------------------
+
+/// An IP address. `V4(v)` holds `a<<24 | b<<16 | c<<8 | d`; `V6(hi, lo)` holds the 16 address
+/// bytes as two big-endian 64-bit halves.
+#derive(Eq)
+pub enum IpAddr {
+  V4(Int64)
+  V6(Int64, Int64)
+}
+
+pub fn IpAddr::v4(a : Int, b : Int, c : Int, d : Int) -> IpAddr {
+  let v = ((a & 0xFF).to_int64() << 24) |
+  ((b & 0xFF).to_int64() << 16) |
+  ((c & 0xFF).to_int64() << 8) |
+  (d & 0xFF).to_int64()
+  IpAddr::V4(v)
+}
+
+/// IPv6 from eight 16-bit segments (`[0, 0, 0, 0, 0, 0, 0, 1]` is `::1`).
+pub fn IpAddr::v6(segments : Array[Int]) -> Option[IpAddr] {
+  if segments.length() != 8 {
+    return None
+  }
+  let mut hi = 0L
+  let mut lo = 0L
+  for i in 0..<4 {
+    hi = (hi << 16) | (segments[i] & 0xFFFF).to_int64()
+    lo = (lo << 16) | (segments[i + 4] & 0xFFFF).to_int64()
+  }
+  Some(IpAddr::V6(hi, lo))
+}
+
+pub fn IpAddr::is_ipv4(self : IpAddr) -> Bool {
+  match self {
+    V4(_) => true
+    V6(_, _) => false
+  }
+}
+
+pub fn IpAddr::is_ipv6(self : IpAddr) -> Bool {
+  !self.is_ipv4()
+}
+
+/// Segment `i` (0..8) of an IPv6 address (0 for IPv4).
+pub fn IpAddr::segment(self : IpAddr, i : Int) -> Int {
+  match self {
+    V4(_) => 0
+    V6(hi, lo) => v6_segment(hi, lo, i)
+  }
+}
+
+/// Octet `i` of the address (0..4 for IPv4, 0..16 for IPv6).
+pub fn IpAddr::octet(self : IpAddr, i : Int) -> Int {
+  match self {
+    V4(v) => ((v >> ((3 - i) * 8).to_int64()) & 0xFFL).to_int()
+    V6(hi, lo) => {
+      let half = if i < 8 { hi } else { lo }
+      ((half >> ((7 - (i % 8)) * 8).to_int64()) & 0xFFL).to_int()
+    }
+  }
+}
+
+/// `127.0.0.0/8` or `::1`.
+pub fn IpAddr::is_loopback(self : IpAddr) -> Bool {
+  match self {
+    V4(v) => ((v >> 24) & 0xFFL) == 127L
+    V6(hi, lo) => hi == 0L && lo == 1L
+  }
+}
+
+/// `224.0.0.0/4` or `ff00::/8`.
+pub fn IpAddr::is_multicast(self : IpAddr) -> Bool {
+  match self {
+    V4(v) => ((v >> 28) & 0xFL) == 0xEL
+    V6(hi, _) => ((hi >> 56) & 0xFFL) == 0xFFL
+  }
+}
+
+/// `0.0.0.0` or `::`.
+pub fn IpAddr::is_unspecified(self : IpAddr) -> Bool {
+  match self {
+    V4(v) => v == 0L
+    V6(hi, lo) => hi == 0L && lo == 0L
+  }
+}
+
+/// `netwatch::ip::is_link_local`: `169.254.0.0/16` or unicast `fe80::/10`.
+pub fn IpAddr::is_link_local(self : IpAddr) -> Bool {
+  match self {
+    V4(v) => ((v >> 16) & 0xFFFFL) == 0xA9FEL
+    V6(_, _) => self.is_unicast_link_local()
+  }
+}
+
+/// `fe80::/10` (`is_unicast_link_local`, RFC 4291); always `false` for IPv4.
+pub fn IpAddr::is_unicast_link_local(self : IpAddr) -> Bool {
+  match self {
+    V4(_) => false
+    V6(_, _) => (self.segment(0) & 0xFFC0) == 0xFE80
+  }
+}
+
+/// `fc00::/7` (RFC 4193 unique local); always `false` for IPv4.
+pub fn IpAddr::is_unique_local(self : IpAddr) -> Bool {
+  match self {
+    V4(_) => false
+    V6(hi, _) => ((hi >> 57) & 0x7FL) == 0x7EL
+  }
+}
+
+/// `netwatch::ip::is_private`: RFC 1918 (`10/8`, `172.16/12`, `192.168/16`) or RFC 4193 `fc00::/7`.
+pub fn IpAddr::is_private(self : IpAddr) -> Bool {
+  match self {
+    V4(_) => {
+      let a = self.octet(0)
+      let b = self.octet(1)
+      a == 10 || (a == 172 && (b & 0xF0) == 16) || (a == 192 && b == 168)
+    }
+    V6(_, _) => self.is_unique_local()
+  }
+}
+
+/// RFC 6598 shared address space (carrier-grade NAT, `100.64.0.0/10`); always `false` for IPv6.
+pub fn IpAddr::is_shared(self : IpAddr) -> Bool {
+  match self {
+    V4(_) => self.octet(0) == 100 && (self.octet(1) & 0xC0) == 64
+    V6(_, _) => false
+  }
+}
+
+/// Global unicast per the `netwatch` IPv6 usability rule (`2000::/3`); for IPv4 any address that
+/// is not loopback, link-local, private, shared, multicast, broadcast or unspecified.
+pub fn IpAddr::is_global(self : IpAddr) -> Bool {
+  match self {
+    V4(v) => {
+      !self.is_loopback() &&
+      !self.is_link_local() &&
+      !self.is_private() &&
+      !self.is_shared() &&
+      !self.is_multicast() &&
+      !self.is_unspecified() &&
+      v != 0xFFFFFFFFL
+    }
+    V6(_, _) => (self.segment(0) & 0xE000) == 0x2000
+  }
+}
+
+/// Total order: IPv4 before IPv6, then by address bytes (matches Rust's `IpAddr: Ord`).
+pub fn IpAddr::compare(self : IpAddr, other : IpAddr) -> Int {
+  match (self, other) {
+    (V4(_), V6(_, _)) => -1
+    (V6(_, _), V4(_)) => 1
+    (V4(a), V4(b)) => if a < b { -1 } else if a > b { 1 } else { 0 }
+    (V6(ah, al), V6(bh, bl)) => {
+      let c = cmp_u64(ah, bh)
+      if c != 0 {
+        c
+      } else {
+        cmp_u64(al, bl)
+      }
+    }
+  }
+}
+
+fn cmp_u64(a : Int64, b : Int64) -> Int {
+  if a == b {
+    return 0
+  }
+  // Unsigned comparison: flip the sign bit.
+  let x = a ^ (1L << 63)
+  let y = b ^ (1L << 63)
+  if x < y {
+    -1
+  } else {
+    1
+  }
+}
+
+fn hex_digit(v : Int) -> String {
+  "0123456789abcdef".slice(v, v + 1)
+}
+
+fn hex16(v : Int) -> String {
+  if v == 0 {
+    return "0"
+  }
+  let sb = StringBuilder()
+  let mut started = false
+  let mut shift = 12
+  while shift >= 0 {
+    let d = (v >> shift) & 0xF
+    if d != 0 || started {
+      sb.write_string(hex_digit(d))
+      started = true
+    }
+    shift = shift - 4
+  }
+  sb.to_string()
+}
+
+fn v6_segment(hi : Int64, lo : Int64, i : Int) -> Int {
+  let half = if i < 4 { hi } else { lo }
+  let sh = ((3 - (i % 4)) * 16).to_int64()
+  ((half >> sh) & 0xFFFFL).to_int()
+}
+
+/// Canonical text form (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`, RFC 5952 zero compression).
+pub fn IpAddr::to_string(self : IpAddr) -> String {
+  match self {
+    V4(v) => {
+      let a = ((v >> 24) & 0xFFL).to_string()
+      let b = ((v >> 16) & 0xFFL).to_string()
+      let c = ((v >> 8) & 0xFFL).to_string()
+      let d = (v & 0xFFL).to_string()
+      a + "." + b + "." + c + "." + d
+    }
+    V6(hi, lo) => {
+      if hi == 0L && ((lo >> 32) & 0xFFFFFFFFL) == 0xFFFFL {
+        return "::ffff:" + IpAddr::V4(lo & 0xFFFFFFFFL).to_string()
+      }
+      // Longest run (>= 2) of zero segments.
+      let mut best_start = -1
+      let mut best_len = 0
+      let mut i = 0
+      while i < 8 {
+        if v6_segment(hi, lo, i) == 0 {
+          let mut j = i
+          while j < 8 && v6_segment(hi, lo, j) == 0 {
+            j = j + 1
+          }
+          if j - i > best_len && j - i >= 2 {
+            best_start = i
+            best_len = j - i
+          }
+          i = j
+        } else {
+          i = i + 1
+        }
+      }
+      let sb = StringBuilder()
+      let mut k = 0
+      while k < 8 {
+        if k == best_start {
+          sb.write_string("::")
+          k = k + best_len
+          continue
+        }
+        if k > 0 && k != best_start + best_len {
+          sb.write_string(":")
+        }
+        sb.write_string(hex16(v6_segment(hi, lo, k)))
+        k = k + 1
+      }
+      sb.to_string()
+    }
+  }
+}
+
+fn parse_dec_octet(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 3 {
+    return None
+  }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10 + (c - 48)
+  }
+  if s.length() > 1 && s.code_unit_at(0) == 48 {
+    return None
+  }
+  if v > 255 {
+    return None
+  }
+  Some(v)
+}
+
+fn parse_v4_value(s : String) -> Option[Int64] {
+  let parts = s.split(".")
+  if parts.length() != 4 {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<4 {
+    match parse_dec_octet(parts[i]) {
+      Some(o) => v = (v << 8) | o.to_int64()
+      None => return None
+    }
+  }
+  Some(v)
+}
+
+fn parse_hex16(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 4 {
+    return None
+  }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else {
+      return None
+    }
+    v = v * 16 + d
+  }
+  Some(v)
+}
+
+fn parse_v6_groups(s : String, out : Array[Int], allow_v4 : Bool) -> Bool {
+  if s.length() == 0 {
+    return true
+  }
+  let groups = s.split(":")
+  for i in 0..<groups.length() {
+    let g = groups[i]
+    if g.contains(".") {
+      if !allow_v4 || i != groups.length() - 1 {
+        return false
+      }
+      match parse_v4_value(g) {
+        Some(v) => {
+          out.push(((v >> 16) & 0xFFFFL).to_int())
+          out.push((v & 0xFFFFL).to_int())
+        }
+        None => return false
+      }
+    } else {
+      match parse_hex16(g) {
+        Some(v) => out.push(v)
+        None => return false
+      }
+    }
+  }
+  true
+}
+
+/// Parses dotted IPv4 (`127.0.0.1`) or IPv6 text (`::1`, `fe80::1`, `::ffff:1.2.3.4`).
+pub fn IpAddr::parse(s : String) -> Option[IpAddr] {
+  if !s.contains(":") {
+    return match parse_v4_value(s) {
+      Some(v) => Some(IpAddr::V4(v))
+      None => None
+    }
+  }
+  let dc = s.index_of("::")
+  let head : Array[Int] = []
+  let tail : Array[Int] = []
+  if dc >= 0 {
+    let rest = s.slice(dc + 2, s.length())
+    if rest.contains("::") {
+      return None
+    }
+    if !parse_v6_groups(s.slice(0, dc), head, false) || !parse_v6_groups(rest, tail, true) {
+      return None
+    }
+    if head.length() + tail.length() > 7 {
+      return None
+    }
+  } else {
+    if !parse_v6_groups(s, head, true) || head.length() != 8 {
+      return None
+    }
+  }
+  let segs : Array[Int] = []
+  for i in 0..<head.length() {
+    segs.push(head[i])
+  }
+  for _ in 0..<(8 - head.length() - tail.length()) {
+    segs.push(0)
+  }
+  for i in 0..<tail.length() {
+    segs.push(tail[i])
+  }
+  IpAddr::v6(segs)
+}
+
+fn ip_from_parts(family : Int, hi : Int64, lo : Int64) -> IpAddr {
+  if family == 4 {
+    IpAddr::V4(lo & 0xFFFFFFFFL)
+  } else {
+    IpAddr::V6(hi, lo)
+  }
+}
+
+/// `netdev_impl::is_usable_v4`: any non-loopback IPv4 address may have Internet connectivity
+/// (globally routable, private, and in some environments link-local).
+pub fn is_usable_v4(ip : IpAddr) -> Bool {
+  ip.is_ipv4() && !ip.is_loopback()
+}
+
+/// `netdev_impl::is_usable_v6`: global unicast `2000::/3` or unique local `fc00::/7` (used with
+/// address translation in some environments).
+pub fn is_usable_v6(ip : IpAddr) -> Bool {
+  match ip {
+    V4(_) => false
+    V6(_, _) => (ip.segment(0) & 0xE000) == 0x2000 || ip.is_unique_local()
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Interfaces
+// ---------------------------------------------------------------------------------------------
+
+/// State flags of one IPv6 address (`false` where the platform does not report them).
+///
+/// Linux/Android: netlink `IFA_FLAGS`; macOS/iOS/BSD: `SIOCGIFAFLAG_IN6` (`IN6_IFF_*`; `permanent`
+/// is never reported); Windows: `NL_DAD_STATE` and `NL_SUFFIX_ORIGIN`.
+#derive(Eq)
+pub struct Ipv6AddrFlags {
+  /// The preferred lifetime expired: valid for existing connections, avoid for new ones.
+  pub deprecated : Bool
+  /// RFC 4941 privacy address with a randomized interface identifier.
+  pub temporary : Bool
+  /// Duplicate address detection is still running; not usable yet.
+  pub tentative : Bool
+  /// Duplicate address detection failed: another node uses this address.
+  pub duplicated : Bool
+  /// Configured manually rather than via SLAAC (Linux only).
+  pub permanent : Bool
+}
+
+pub fn Ipv6AddrFlags::none() -> Ipv6AddrFlags {
+  Ipv6AddrFlags::{ deprecated: false, temporary: false, tentative: false, duplicated: false, permanent: false }
+}
+
+fn flags6_from_bits(b : Int) -> Ipv6AddrFlags {
+  Ipv6AddrFlags::{
+    deprecated: (b & 1) != 0,
+    temporary: (b & 2) != 0,
+    tentative: (b & 4) != 0,
+    duplicated: (b & 8) != 0,
+    permanent: (b & 16) != 0,
+  }
+}
+
+/// An IP network on one of the machine's interfaces. For IPv4, `scope_id` is 0 and `flags` is
+/// `Ipv6AddrFlags::none()`. For IPv6, `scope_id` is the interface index of a link-local address
+/// (0 when unscoped) and `flags` the OS-reported address state.
+#derive(Eq)
+pub struct IpNet {
+  pub addr : IpAddr
+  pub prefix_len : Int
+  pub scope_id : Int
+  pub flags : Ipv6AddrFlags
+}
+
+pub fn IpNet::v4(addr : IpAddr, prefix_len : Int) -> IpNet {
+  IpNet::{ addr, prefix_len, scope_id: 0, flags: Ipv6AddrFlags::none() }
+}
+
+pub fn IpNet::v6(addr : IpAddr, prefix_len : Int, scope_id : Int, flags : Ipv6AddrFlags) -> IpNet {
+  IpNet::{ addr, prefix_len, scope_id, flags }
+}
+
+pub fn IpNet::is_ipv4(self : IpNet) -> Bool {
+  self.addr.is_ipv4()
+}
+
+/// `addr/prefix_len` (`%scope_id` appended for scoped IPv6).
+pub fn IpNet::to_string(self : IpNet) -> String {
+  let base = self.addr.to_string() + "/" + self.prefix_len.to_string()
+  if self.scope_id != 0 {
+    base + "%" + self.scope_id.to_string()
+  } else {
+    base
+  }
+}
+
+/// A network interface. `flags` are BSD-style interface flags (`IFF_*`); on Windows they are
+/// derived from the adapter state.
+pub struct Interface {
+  /// The interface name (`eth0`, `en0`; the adapter GUID name on Windows).
+  pub name : String
+  /// The OS-assigned interface index.
+  pub index : Int
+  /// Interface flags (`IFF_UP`, `IFF_RUNNING`, `IFF_LOOPBACK`, `IFF_MULTICAST`, ...).
+  pub flags : Int
+  /// The 48-bit hardware address (`aa:bb:..` as `0xaabb..`), if the interface has one.
+  pub mac : Option[Int64]
+  /// The IP networks of the interface: IPv4 first, then IPv6, each sorted by address.
+  pub addrs : Array[IpNet]
+}
+
+pub fn Interface::is_up(self : Interface) -> Bool {
+  (self.flags & IFF_UP) != 0
+}
+
+pub fn Interface::is_loopback(self : Interface) -> Bool {
+  (self.flags & IFF_LOOPBACK) != 0
+}
+
+pub fn Interface::is_running(self : Interface) -> Bool {
+  (self.flags & IFF_RUNNING) != 0
+}
+
+pub fn Interface::is_point_to_point(self : Interface) -> Bool {
+  (self.flags & IFF_POINTOPOINT) != 0
+}
+
+/// The MAC address as `aa:bb:cc:dd:ee:ff`.
+pub fn Interface::mac_string(self : Interface) -> Option[String] {
+  match self.mac {
+    None => None
+    Some(m) => {
+      let sb = StringBuilder()
+      for i in 0..<6 {
+        if i > 0 {
+          sb.write_string(":")
+        }
+        let b = ((m >> ((5 - i) * 8).to_int64()) & 0xFFL).to_int()
+        sb.write_string(hex_digit(b >> 4))
+        sb.write_string(hex_digit(b & 0xF))
+      }
+      Some(sb.to_string())
+    }
+  }
+}
+
+/// Link equality of upstream `Interface: PartialEq`: index, name, flags and MAC address (the
+/// addresses are compared separately by `NetworkState::is_major_change`).
+pub fn Interface::equals(self : Interface, other : Interface) -> Bool {
+  self.index == other.index && self.name == other.name && self.flags == other.flags && self.mac == other.mac
+}
+
+/// `{index}. {name} up={is_up} addrs=[...]`.
+pub fn Interface::to_string(self : Interface) -> String {
+  let sb = StringBuilder()
+  sb.write_string(self.index.to_string() + ". " + self.name + " up=" + self.is_up().to_string() + " addrs=[")
+  for i in 0..<self.addrs.length() {
+    if i > 0 {
+      sb.write_string(", ")
+    }
+    sb.write_string(self.addrs[i].to_string())
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+/// Upstream `Interface::fake()`: `wifi0` (index 2, flags 69699, MAC 02:03:04:05:06:07) with
+/// `192.168.0.189/24`, so tests do not depend on the host interfaces.
+pub fn Interface::fake() -> Interface {
+  Interface::{
+    name: "wifi0",
+    index: 2,
+    flags: 69699,
+    mac: Some(0x020304050607L),
+    addrs: [IpNet::v4(IpAddr::v4(192, 168, 0, 189), 24)],
+  }
+}
+
+/// `interfaces::is_interesting_interface`: `false` for interfaces whose churn is ignored (Darwin
+/// and BSD `awdl*`, `llw*`, `ipsec*`; every interface is interesting elsewhere).
+pub fn is_interesting_interface(name : String) -> Bool {
+  let b = name.to_bytes()
+  let rc = pion_netwatch_is_interesting_interface(bytes_data_ptr(b), b.length().to_int64())
+  let _ = b.length()
+  rc != 0
+}
+
+/// The machine's local IP addresses (upstream `LocalAddresses`), each list sorted.
+#derive(Eq)
+pub struct LocalAddresses {
+  /// Loopback addresses (and every address of a loopback interface).
+  pub loopback : Array[IpAddr]
+  /// Regular addresses; IPv4 link-local / IPv6 unique-local when there are no others.
+  pub regular : Array[IpAddr]
+}
+
+/// The details about a default route.
+#derive(Eq)
+pub struct DefaultRoute {
+  /// The interface name (`eth0`, `en0`; the adapter GUID name on Windows).
+  pub interface_name : String
+  /// The interface index.
+  pub interface_index : Int
+  /// The next hop, when the route has a gateway (also gives the home router).
+  pub gateway_ip : Option[IpAddr]
+  /// Scope id of a link-local IPv6 gateway (0 otherwise).
+  pub gateway_scope_id : Int
+}
+
+/// The state of the machine's network interfaces and default route (upstream `State`).
+pub struct NetworkState {
+  /// Every interface, sorted by index.
+  pub interfaces : Array[Interface]
+  /// The machine's local IP addresses.
+  pub local_addresses : LocalAddresses
+  /// Whether some up interface has a non-loopback IPv4 address.
+  pub have_v4 : Bool
+  /// Whether some up interface has a global (`2000::/3`) or unique local IPv6 address.
+  pub have_v6 : Bool
+  /// Whether the current network is "expensive" (cellular); never set by `snapshot`.
+  pub is_expensive : Bool
+  /// The default route, when there is one.
+  pub default_route : Option[DefaultRoute]
+}
+
+/// The interface name of the default route (upstream `State::default_route_interface`).
+pub fn NetworkState::default_route_interface(self : NetworkState) -> Option[String] {
+  match self.default_route {
+    Some(r) => Some(r.interface_name)
+    None => None
+  }
+}
+
+/// Looks up an interface by name.
+pub fn NetworkState::interface(self : NetworkState, name : String) -> Option[Interface] {
+  for i in 0..<self.interfaces.length() {
+    if self.interfaces[i].name == name {
+      return Some(self.interfaces[i])
+    }
+  }
+  None
+}
+
+fn same_ips(a : Array[IpAddr], b : Array[IpAddr]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+/// Upstream `State: PartialEq`: the same interfaces by name (link equality), local addresses,
+/// `have_v4`, `have_v6`, `is_expensive` and default route interface.
+pub fn NetworkState::equals(self : NetworkState, other : NetworkState) -> Bool {
+  if self.have_v4 != other.have_v4 ||
+  self.have_v6 != other.have_v6 ||
+  self.is_expensive != other.is_expensive ||
+  self.default_route_interface() != other.default_route_interface() {
+    return false
+  }
+  if !same_ips(self.local_addresses.loopback, other.local_addresses.loopback) ||
+  !same_ips(self.local_addresses.regular, other.local_addresses.regular) {
+    return false
+  }
+  if self.interfaces.length() != other.interfaces.length() {
+    return false
+  }
+  for i in 0..<self.interfaces.length() {
+    let a = self.interfaces[i]
+    match other.interface(a.name) {
+      Some(b) => {
+        if !a.equals(b) {
+          return false
+        }
+      }
+      None => return false
+    }
+  }
+  true
+}
+
+fn is_interesting_prefix(p : IpNet) -> Bool {
+  !p.addr.is_link_local() && !p.addr.is_loopback() && !p.addr.is_multicast()
+}
+
+/// `prefixes_major_equal`: equal after dropping link-local, loopback and multicast addresses.
+pub fn prefixes_major_equal(a : Array[IpNet], b : Array[IpNet]) -> Bool {
+  let mut i = 0
+  let mut j = 0
+  while true {
+    while i < a.length() && !is_interesting_prefix(a[i]) {
+      i = i + 1
+    }
+    while j < b.length() && !is_interesting_prefix(b[j]) {
+      j = j + 1
+    }
+    if i >= a.length() || j >= b.length() {
+      return i >= a.length() && j >= b.length()
+    }
+    if a[i] != b[j] {
+      return false
+    }
+    i = i + 1
+    j = j + 1
+  }
+  true
+}
+
+/// Upstream `State::is_major_change`: `have_v4`/`have_v6`/`is_expensive`/default route changed,
+/// or an interesting interface appeared, disappeared, changed its link or its interesting
+/// prefixes.
+pub fn NetworkState::is_major_change(self : NetworkState, old : NetworkState) -> Bool {
+  if self.have_v6 != old.have_v6 ||
+  self.have_v4 != old.have_v4 ||
+  self.is_expensive != old.is_expensive ||
+  self.default_route_interface() != old.default_route_interface() {
+    return true
+  }
+  for i in 0..<old.interfaces.length() {
+    let a = old.interfaces[i]
+    if !is_interesting_interface(a.name) {
+      continue
+    }
+    match self.interface(a.name) {
+      Some(b) => {
+        if !a.equals(b) || !prefixes_major_equal(a.addrs, b.addrs) {
+          return true
+        }
+      }
+      None => return true
+    }
+  }
+  for i in 0..<self.interfaces.length() {
+    let b = self.interfaces[i]
+    if is_interesting_interface(b.name) && old.interface(b.name).is_none() {
+      return true
+    }
+  }
+  false
+}
+
+/// What changed between two states.
+pub struct StateDiff {
+  /// Interfaces present now but not before.
+  pub added : Array[String]
+  /// Interfaces present before but not now.
+  pub removed : Array[String]
+  /// Interfaces whose link (index, flags, MAC) or address list changed.
+  pub changed : Array[String]
+  pub have_v4_changed : Bool
+  pub have_v6_changed : Bool
+  pub default_route_changed : Bool
+  /// `NetworkState::is_major_change` of the two states.
+  pub major : Bool
+}
+
+fn same_nets(a : Array[IpNet], b : Array[IpNet]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+/// The differences from `old` to `self`.
+pub fn NetworkState::diff(self : NetworkState, old : NetworkState) -> StateDiff {
+  let added : Array[String] = []
+  let removed : Array[String] = []
+  let changed : Array[String] = []
+  for i in 0..<self.interfaces.length() {
+    let b = self.interfaces[i]
+    match old.interface(b.name) {
+      Some(a) => {
+        if !a.equals(b) || !same_nets(a.addrs, b.addrs) {
+          changed.push(b.name)
+        }
+      }
+      None => added.push(b.name)
+    }
+  }
+  for i in 0..<old.interfaces.length() {
+    if self.interface(old.interfaces[i].name).is_none() {
+      removed.push(old.interfaces[i].name)
+    }
+  }
+  StateDiff::{
+    added,
+    removed,
+    changed,
+    have_v4_changed: self.have_v4 != old.have_v4,
+    have_v6_changed: self.have_v6 != old.have_v6,
+    default_route_changed: self.default_route != old.default_route,
+    major: self.is_major_change(old),
+  }
+}
+
+/// One line per interface sorted by index, `(default)` marking the default route interface.
+pub fn NetworkState::to_string(self : NetworkState) -> String {
+  let sb = StringBuilder()
+  let def = self.default_route_interface()
+  for i in 0..<self.interfaces.length() {
+    let f = self.interfaces[i]
+    sb.write_string(f.to_string())
+    if def == Some(f.name) {
+      sb.write_string(" (default)")
+    }
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+/// Upstream `State::fake()`: only `Interface::fake()`, which is also the default route.
+pub fn NetworkState::fake() -> NetworkState {
+  let f = Interface::fake()
+  NetworkState::{
+    interfaces: [f],
+    local_addresses: LocalAddresses::{ loopback: [], regular: [] },
+    have_v4: true,
+    have_v6: true,
+    is_expensive: false,
+    default_route: Some(
+      DefaultRoute::{ interface_name: f.name, interface_index: f.index, gateway_ip: None, gateway_scope_id: 0 },
+    ),
+  }
+}
+
+fn insert_sorted(a : Array[IpAddr], ip : IpAddr) -> Unit {
+  a.push(ip)
+  let mut i = a.length() - 1
+  while i > 0 && a[i - 1].compare(a[i]) > 0 {
+    let t = a[i - 1]
+    a[i - 1] = a[i]
+    a[i] = t
+    i = i - 1
+  }
+}
+
+/// `netdev_impl::local_addresses` over a list of interfaces: loopback addresses, and regular
+/// addresses falling back to IPv4 link-local / IPv6 unique-local when there are none.
+pub fn local_addresses(ifaces : Array[Interface]) -> LocalAddresses {
+  let loopback : Array[IpAddr] = []
+  let regular4 : Array[IpAddr] = []
+  let regular6 : Array[IpAddr] = []
+  let linklocal4 : Array[IpAddr] = []
+  let ula6 : Array[IpAddr] = []
+  for i in 0..<ifaces.length() {
+    let f = ifaces[i]
+    if !f.is_up() {
+      continue
+    }
+    for k in 0..<f.addrs.length() {
+      // `to_canonical`: IPv4-mapped IPv6 counts as IPv4.
+      let raw = f.addrs[k].addr
+      let ip = match raw {
+        V6(hi, lo) => {
+          if hi == 0L && ((lo >> 32) & 0xFFFFFFFFL) == 0xFFFFL {
+            IpAddr::V4(lo & 0xFFFFFFFFL)
+          } else {
+            raw
+          }
+        }
+        V4(_) => raw
+      }
+      if ip.is_loopback() || f.is_loopback() {
+        insert_sorted(loopback, ip)
+      } else if ip.is_link_local() {
+        if ip.is_ipv4() {
+          linklocal4.push(ip)
+        }
+      } else if ip.is_ipv6() && ip.is_private() {
+        ula6.push(ip)
+      } else if ip.is_ipv4() {
+        regular4.push(ip)
+      } else {
+        regular6.push(ip)
+      }
+    }
+  }
+  let regular : Array[IpAddr] = []
+  if regular4.length() == 0 && regular6.length() == 0 {
+    for i in 0..<linklocal4.length() {
+      insert_sorted(regular, linklocal4[i])
+    }
+    for i in 0..<ula6.length() {
+      insert_sorted(regular, ula6[i])
+    }
+  } else {
+    for i in 0..<regular4.length() {
+      insert_sorted(regular, regular4[i])
+    }
+    for i in 0..<regular6.length() {
+      insert_sorted(regular, regular6[i])
+    }
+  }
+  LocalAddresses::{ loopback, regular }
+}
+
+/// Assembles a `NetworkState` (have_v4 / have_v6 and local addresses) from interfaces.
+pub fn NetworkState::from_interfaces(
+  interfaces : Array[Interface],
+  default_route : Option[DefaultRoute],
+) -> NetworkState {
+  let mut have_v4 = false
+  let mut have_v6 = false
+  for i in 0..<interfaces.length() {
+    let f = interfaces[i]
+    if !f.is_up() {
+      continue
+    }
+    for k in 0..<f.addrs.length() {
+      let ip = f.addrs[k].addr
+      if ip.is_loopback() {
+        continue
+      }
+      if is_usable_v6(ip) {
+        have_v6 = true
+      }
+      if is_usable_v4(ip) {
+        have_v4 = true
+      }
+    }
+  }
+  NetworkState::{
+    interfaces,
+    local_addresses: local_addresses(interfaces),
+    have_v4,
+    have_v6,
+    is_expensive: false,
+    default_route,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshot and default route
+// ---------------------------------------------------------------------------------------------
+
+fn pad8(n : Int) -> Int {
+  (n + 7) & -8
+}
+
+fn decode_route(b : Bytes, off : Int, name : String) -> Option[DefaultRoute] {
+  if b.read_i32_le(off) == 0 {
+    return None
+  }
+  let fam = b.read_i32_le(off + 8)
+  let gw = if fam == 4 || fam == 6 {
+    Some(ip_from_parts(fam, b.read_i64_le(off + 16), b.read_i64_le(off + 24)))
+  } else {
+    None
+  }
+  Some(
+    DefaultRoute::{
+      interface_name: name,
+      interface_index: b.read_i32_le(off + 4),
+      gateway_ip: gw,
+      gateway_scope_id: b.read_i32_le(off + 12),
+    },
+  )
+}
+
+fn decode_snapshot(b : Bytes) -> NetworkState {
+  let n = b.read_i32_le(4)
+  let dlen = b.read_i32_le(8 + 32)
+  let mut off = HEADER_SIZE
+  let dname = b.slice(off, off + dlen).to_string()
+  off = off + pad8(dlen)
+  let ifaces : Array[Interface] = []
+  for _ in 0..<n {
+    let index = b.read_i32_le(off)
+    let flags = b.read_i32_le(off + 4)
+    let nlen = b.read_i32_le(off + 8)
+    let na = b.read_i32_le(off + 12)
+    let mac = if b.read_i32_le(off + 16) != 0 {
+      let mut m = 0L
+      for k in 0..<6 {
+        m = (m << 8) | (b[off + 20 + k].to_int() & 0xFF).to_int64()
+      }
+      Some(m)
+    } else {
+      None
+    }
+    off = off + IFACE_SIZE
+    let name = b.slice(off, off + nlen).to_string()
+    off = off + pad8(nlen)
+    let addrs : Array[IpNet] = []
+    for _ in 0..<na {
+      let fam = b.read_i32_le(off)
+      let ip = ip_from_parts(fam, b.read_i64_le(off + 8), b.read_i64_le(off + 16))
+      let prefix = b.read_i32_le(off + 4)
+      if fam == 4 {
+        addrs.push(IpNet::v4(ip, prefix))
+      } else {
+        addrs.push(IpNet::v6(ip, prefix, b.read_i32_le(off + 24), flags6_from_bits(b.read_i32_le(off + 28))))
+      }
+      off = off + ADDR_SIZE
+    }
+    ifaces.push(Interface::{ name, index, flags, mac, addrs })
+  }
+  NetworkState::from_interfaces(ifaces, decode_route(b, 8, dname))
+}
+
+/// Returns the state of all the machine's network interfaces and its default route
+/// (upstream `State::new`; `is_expensive` is never set).
+pub fn snapshot() -> Result[NetworkState, NetwatchError] {
+  let mut cap = 4096
+  while true {
+    let buf = Bytes::new(cap)
+    let n = pion_netwatch_snapshot(bytes_data_ptr(buf), cap.to_int64())
+    let _ = buf.length()
+    if n < 0L {
+      return Err(error_from_status(n.to_int()))
+    }
+    if n <= cap.to_int64() {
+      return Ok(decode_snapshot(buf))
+    }
+    // The interface list grew past the buffer: retry with room to spare.
+    cap = n.to_int() + 1024
+  }
+  Err(NetwatchError::Protocol)
+}
+
+/// Reads the default route (upstream `DefaultRouteDetails::new`): the Linux main-table IPv4
+/// default route, else the first IPv4 / IPv6 default route with a gateway; on BSD/Darwin the
+/// first unscoped default gateway route; on Windows the lowest-metric default route.
+pub fn default_route() -> Result[Option[DefaultRoute], NetwatchError] {
+  let buf = Bytes::new(ROUTE_SIZE + ROUTE_NAME_MAX)
+  let rc = pion_netwatch_default_route(bytes_data_ptr(buf), (ROUTE_SIZE + ROUTE_NAME_MAX).to_int64())
+  let _ = buf.length()
+  if rc < 0 {
+    return Err(error_from_status(rc))
+  }
+  if rc == 0 {
+    return Ok(None)
+  }
+  let nlen = buf.read_i32_le(32)
+  Ok(decode_route(buf, 0, buf.slice(ROUTE_SIZE, ROUTE_SIZE + nlen).to_string()))
+}
+
+/// Like `default_route` but only the interface name (upstream `default_route_interface`).
+pub fn default_route_interface() -> Result[Option[String], NetwatchError] {
+  match default_route() {
+    Ok(Some(r)) => Ok(Some(r.interface_name))
+    Ok(None) => Ok(None)
+    Err(e) => Err(e)
+  }
+}
+
+/// The residential router behind the default route and this machine's address on that link
+/// (upstream `HomeRouter`).
+#derive(Eq)
+pub struct HomeRouter {
+  pub gateway : IpAddr
+  pub my_ip : Option[IpAddr]
+}
+
+/// The default route's gateway and the first usable address of its interface.
+pub fn NetworkState::home_router(self : NetworkState) -> Option[HomeRouter] {
+  let r = match self.default_route {
+    Some(r) => r
+    None => return None
+  }
+  let gw = match r.gateway_ip {
+    Some(g) => g
+    None => return None
+  }
+  let mut mine : Option[IpAddr] = None
+  match self.interface(r.interface_name) {
+    Some(f) => {
+      for i in 0..<f.addrs.length() {
+        let ip = f.addrs[i].addr
+        if mine.is_none() && ip.is_ipv4() == gw.is_ipv4() && !ip.is_loopback() && !ip.is_link_local() {
+          mine = Some(ip)
+        }
+      }
+    }
+    None => ()
+  }
+  Some(HomeRouter::{ gateway: gw, my_ip: mine })
+}
+
+/// 1 Linux/Android, 2 macOS/iOS, 3 FreeBSD/OpenBSD/NetBSD/DragonFly, 4 Windows, 0 other.
+pub fn platform() -> Int {
+  pion_netwatch_platform()
+}
+
+/// Monotonic clock in nanoseconds.
+pub fn monotonic_ns() -> Int64 {
+  pion_netwatch_monotonic_ns()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Change monitor
+// ---------------------------------------------------------------------------------------------
+
+fn status_unit(rc : Int) -> Result[Unit, NetwatchError] {
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+fn status_bool(rc : Int) -> Result[Bool, NetwatchError] {
+  if rc >= 0 {
+    Ok(rc > 0)
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+/// A network change monitor: an OS change subscription (Linux `NETLINK_ROUTE` groups, BSD/Darwin
+/// `PF_ROUTE` socket, Windows route + unicast address notifications) filtered like upstream
+/// `netmon`. Copies share the same native monitor, so it can be shared across threads; `close`
+/// wakes every blocked `poll_change` with `Err(BadHandle)` and later calls fail the same way.
+pub struct NetMonitor {
+  priv handle : Int64
+}
+
+pub fn NetMonitor::open() -> Result[NetMonitor, NetwatchError] {
+  let h = pion_netwatch_monitor_open()
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(NetMonitor::{ handle: h })
+}
+
+/// Waits up to `timeout_ms` (-1: until a change or close; 0: just checks) for an interesting
+/// change. `Ok(true)` on change, `Ok(false)` on timeout.
+pub fn NetMonitor::poll_change(self : NetMonitor, timeout_ms : Int) -> Result[Bool, NetwatchError] {
+  status_bool(pion_netwatch_monitor_poll(self.handle, timeout_ms))
+}
+
+/// Allocation-free `poll_change`: 1 change, 0 timeout, or a negative status
+/// (`STATUS_BAD_HANDLE` once closed).
+pub fn NetMonitor::poll_status(self : NetMonitor, timeout_ms : Int) -> Int {
+  pion_netwatch_monitor_poll(self.handle, timeout_ms)
+}
+
+/// Reports a potential change detected elsewhere (upstream `Monitor::network_change`): the next
+/// or a currently blocked `poll_change` returns `Ok(true)`.
+pub fn NetMonitor::wake(self : NetMonitor) -> Result[Unit, NetwatchError] {
+  status_unit(pion_netwatch_monitor_wake(self.handle))
+}
+
+/// Closes the monitor after in-flight polls on other threads return `Err(BadHandle)`.
+pub fn NetMonitor::close(self : NetMonitor) -> Result[Unit, NetwatchError] {
+  status_unit(pion_netwatch_monitor_close(self.handle))
+}
+
+/// Classifies raw kernel change messages with this monitor's filter state as if they had been
+/// read from its socket (Linux netlink / BSD routing messages): `Ok(true)` when one of them is an
+/// interesting change. `Err(Unsupported)` on Windows.
+pub fn NetMonitor::feed(self : NetMonitor, msgs : Bytes) -> Result[Bool, NetwatchError] {
+  let rc = pion_netwatch_monitor_feed(self.handle, bytes_data_ptr(msgs), msgs.length().to_int64())
+  let _ = msgs.length()
+  status_bool(rc)
+}
+
+/// `feed` for Linux netlink messages on every platform (the netlink filter and its address cache).
+pub fn NetMonitor::feed_netlink(self : NetMonitor, msgs : Bytes) -> Result[Bool, NetwatchError] {
+  let rc = pion_netwatch_monitor_feed_netlink(self.handle, bytes_data_ptr(msgs), msgs.length().to_int64())
+  let _ = msgs.length()
+  status_bool(rc)
+}
+
+/// Monitors network changes and keeps the latest `NetworkState` (upstream `netmon::Monitor`
+/// and its actor): `next_change` debounces bursts of OS notifications, takes a fresh snapshot
+/// and reports it only when it differs from the previous state (`NetworkState::equals`).
+pub struct Monitor {
+  priv mon : NetMonitor
+  priv mut state : NetworkState
+}
+
+/// Takes the initial snapshot and subscribes to changes.
+pub fn Monitor::open() -> Result[Monitor, NetwatchError] {
+  let st = match snapshot() {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  match NetMonitor::open() {
+    Ok(m) => Ok(Monitor::{ mon: m, state: st })
+    Err(e) => Err(e)
+  }
+}
+
+/// The latest known state.
+pub fn Monitor::state(self : Monitor) -> NetworkState {
+  self.state
+}
+
+/// The underlying change subscription (shareable with other threads, e.g. to `wake` or `close`).
+pub fn Monitor::monitor(self : Monitor) -> NetMonitor {
+  self.mon
+}
+
+/// Reports a potential change detected elsewhere (upstream `Monitor::network_change`).
+pub fn Monitor::network_change(self : Monitor) -> Result[Unit, NetwatchError] {
+  self.mon.wake()
+}
+
+/// Waits up to `timeout_ms` (-1: forever) for the network state to change. Each notification
+/// burst is debounced (`debounce_ms`, default `DEBOUNCE_MS`: wait until that long passes without
+/// another notification), then a new snapshot replaces the state if it differs. Returns the new
+/// state, `Ok(None)` on timeout, or `Err(BadHandle)` after `close`.
+pub fn Monitor::next_change(
+  mut self : Monitor,
+  timeout_ms : Int,
+  debounce_ms? : Int,
+) -> Result[Option[NetworkState], NetwatchError] {
+  let quiet = debounce_ms.unwrap_or(DEBOUNCE_MS)
+  let deadline = if timeout_ms > 0 { monotonic_ns() + timeout_ms.to_int64() * 1000000L } else { 0L }
+  while true {
+    let mut wait = timeout_ms
+    if timeout_ms > 0 {
+      let left = deadline - monotonic_ns()
+      wait = if left <= 0L { 0 } else { ((left + 999999L) / 1000000L).to_int() }
+    }
+    let rc = self.mon.poll_status(wait)
+    if rc < 0 {
+      return Err(error_from_status(rc))
+    }
+    if rc == 0 {
+      return Ok(None)
+    }
+    if quiet > 0 {
+      while true {
+        // The debounce never outlasts the caller's overall timeout.
+        let mut slice = quiet
+        if timeout_ms >= 0 {
+          let left = if timeout_ms > 0 { deadline - monotonic_ns() } else { 0L }
+          if left <= 0L {
+            break
+          }
+          let left_ms = ((left + 999999L) / 1000000L).to_int()
+          if left_ms < slice {
+            slice = left_ms
+          }
+        }
+        let more = self.mon.poll_status(slice)
+        if more < 0 {
+          return Err(error_from_status(more))
+        }
+        if more == 0 {
+          break
+        }
+      }
+    }
+    let fresh = match snapshot() {
+      Ok(s) => s
+      Err(e) => return Err(e)
+    }
+    if !fresh.equals(self.state) {
+      self.state = fresh
+      return Ok(Some(fresh))
+    }
+    if timeout_ms == 0 {
+      return Ok(None)
+    }
+  }
+  Ok(None)
+}
+
+/// Closes the change subscription.
+pub fn Monitor::close(self : Monitor) -> Result[Unit, NetwatchError] {
+  self.mon.close()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parser test hooks
+// ---------------------------------------------------------------------------------------------
+
+/// One address parsed from a BSD routing message (`route_parse_addrs`).
+#derive(Eq)
+pub enum RouteAddr {
+  /// `sockaddr_dl`: interface index, name and link-layer address bytes (as hex).
+  Link(Int, String, String)
+  Inet(IpAddr, Int)
+  Other(Int)
+}
+
+/// BSD routing-message address parser (`parse_addrs`) over raw sockaddrs: `align` is the
+/// kernel's sockaddr alignment (4 on Darwin, 8 on 64-bit FreeBSD/OpenBSD), `darwin` selects
+/// Darwin's kernel-form filler rule.
+pub fn route_parse_addrs(attrs : Int, align : Int, darwin : Bool, data : Bytes) -> Result[Array[RouteAddr], NetwatchError] {
+  let out = Bytes::new(8 * RTADDR_SIZE)
+  let n = pion_netwatch_route_parse_addrs(
+    attrs,
+    align,
+    if darwin { 1 } else { 0 },
+    bytes_data_ptr(data),
+    data.length().to_int64(),
+    bytes_data_ptr(out),
+    8,
+  )
+  let _ = data.length()
+  let _ = out.length()
+  if n < 0 {
+    return Err(error_from_status(n))
+  }
+  let res : Array[RouteAddr] = []
+  for i in 0..<n {
+    let base = i * RTADDR_SIZE
+    let kind = out.read_i32_le(base)
+    if kind == 1 {
+      let nl = out.read_i32_le(base + 28)
+      let ll = out.read_i32_le(base + 48)
+      let sb = StringBuilder()
+      for k in 0..<ll {
+        let v = out[base + 52 + k].to_int() & 0xFF
+        sb.write_string(hex_digit(v >> 4))
+        sb.write_string(hex_digit(v & 0xF))
+      }
+      res.push(RouteAddr::Link(out.read_i32_le(base + 4), out.slice(base + 32, base + 32 + nl).to_string(), sb.to_string()))
+    } else if kind == 2 || kind == 3 {
+      let hi = if kind == 2 { 0L } else { be64_at(out, base + 8) }
+      let lo = if kind == 2 {
+        (be64_at(out, base + 8) >> 32) & 0xFFFFFFFFL
+      } else {
+        be64_at(out, base + 16)
+      }
+      res.push(RouteAddr::Inet(ip_from_parts(if kind == 2 { 4 } else { 6 }, hi, lo), out.read_i32_le(base + 24)))
+    } else {
+      res.push(RouteAddr::Other(out.read_i32_le(base + 4)))
+    }
+  }
+  Ok(res)
+}
+
+fn be64_at(b : Bytes, off : Int) -> Int64 {
+  let mut v = 0L
+  for i in 0..<8 {
+    v = (v << 8) | (b[off + i].to_int() & 0xFF).to_int64()
+  }
+  v
+}
+
+/// The interface of the first `default via ... dev <name>` line of `ip route` output (Android).
+pub fn parse_ip_route(text : String) -> Option[String] {
+  let b = text.to_bytes()
+  let p = ptr_alloc(16L)
+  ptr_write_i64(p, 0L, 0L)
+  ptr_write_i64(p, 8L, 0L)
+  let rc = pion_netwatch_parse_ip_route(bytes_data_ptr(b), b.length().to_int64(), p, ptr_offset(p, 8L))
+  let _ = b.length()
+  let off = ptr_read_i64(p, 0L).to_int()
+  let len = ptr_read_i64(p, 8L).to_int()
+  ptr_free(p)
+  if rc != 1 {
+    return None
+  }
+  Some(b.slice(off, off + len).to_string())
+}

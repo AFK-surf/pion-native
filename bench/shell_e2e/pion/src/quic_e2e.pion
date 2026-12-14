@@ -19,8 +19,37 @@ let alpn : String = "shell-e2e"
 let udp_payload : Int = 1452
 
 ///| zstd window: 2 MiB, libzstd's own window for level 3 on input of unknown size (so both sides
-///| can reach back across the whole 1 MiB corpus).
+///| can reach back across the whole 1 MiB corpus). Both sides run the C libzstd with the same
+///| parameters: the system library through `zstd` from this repository on the Pion side, the
+///| copy the `zstd` crate bundles on the Rust side. With the same libzstd version the compressed
+///| bytes are identical; across versions they differ by a fraction of a percent.
 pub let zstd_window_log : Int = 21
+
+///| Size of the scratch buffer decompressed text goes through (the Rust twin's `zbuf`).
+pub let zstd_scratch : Int = 131072
+
+///| Decompresses all of `input` with `d` through the scratch buffer `out` and hashes the plain
+///| text. Returns the plain byte count and whether the decoder now stands at a frame end.
+pub fn zstd_sink(d : zstd::Decoder, input : Bytes, out : Bytes, hasher : crypto_accel::Sha256Accel) -> Result[(Int, Bool), zstd::ZstdError] {
+  let mut off = 0
+  let mut plain = 0
+  let mut at_end = false
+  while true {
+    let info = match d.decompress_into(input, off, input.length() - off, out, 0) {
+      Ok(i) => i
+      Err(e) => return Err(e)
+    }
+    off = off + info.consumed
+    if info.produced > 0 {
+      hasher.update_slice(out, 0, info.produced)
+      plain = plain + info.produced
+    }
+    at_end = info.frame_finished
+    if off >= input.length() && !info.has_more { break }
+    if info.consumed == 0 && info.produced == 0 { break }
+  }
+  Ok((plain, at_end))
+}
 
 fn unhex(s : String) -> Bytes {
   match crypto::hex_to_bytes(s) {
@@ -267,7 +296,8 @@ fn drain(sock : udp::UdpSocket, bufs : udp::RecvBuffers) -> Array[(Bytes, Bytes,
 struct InStream {
   id : UInt64
   mut kind : Int
-  mut decoder : Option[zstd::ZstdStreamDecoder]
+  mut decoder : Option[zstd::Decoder]
+  mut frame_end : Bool
   hasher : crypto_accel::Sha256Accel
   mut plain : Int64
   out : Array[Bytes]
@@ -280,6 +310,7 @@ pub struct ServerSide {
   local : Bytes
   ep : quic::QuicEndpoint
   bufs : udp::RecvBuffers
+  zbuf : Bytes
   mut handle : UInt64
   streams : Array[InStream]
   echo_backlog : Array[Bytes]
@@ -307,7 +338,7 @@ pub fn ServerSide::new(sock : udp::UdpSocket) -> ServerSide {
     Err(_) => panic("endpoint")
   }
   ServerSide::{
-    sock: sock, local: addr_bytes(local_addr(sock)), ep: ep, bufs: udp::RecvBuffers::new(32, 2048), handle: 0UL, streams: [], echo_backlog: [],
+    sock: sock, local: addr_bytes(local_addr(sock)), ep: ep, bufs: udp::RecvBuffers::new(32, 2048), zbuf: Bytes::new(zstd_scratch), handle: 0UL, streams: [], echo_backlog: [],
     migrations: 0, dirty: false, closed: false, group: 0,
   }
 }
@@ -316,7 +347,7 @@ fn ServerSide::stream(self : ServerSide, id : UInt64) -> InStream {
   for s in self.streams {
     if s.id == id { return s }
   }
-  let s = InStream::{ id: id, kind: 0, decoder: None, hasher: crypto_accel::Sha256Accel::new(), plain: 0L, out: [], fin_in: false, done: false }
+  let s = InStream::{ id: id, kind: 0, decoder: None, frame_end: false, hasher: crypto_accel::Sha256Accel::new(), plain: 0L, out: [], fin_in: false, done: false }
   self.streams.push(s)
   s
 }
@@ -326,27 +357,32 @@ fn ServerSide::on_data(self : ServerSide, id : UInt64, data : Bytes, fin : Bool)
   let mut body = data
   if s.kind == 0 && data.length() > 0 {
     s.kind = data[0].to_int()
-    if s.kind == 90 { s.decoder = Some(zstd::ZstdStreamDecoder::new()) }
+    if s.kind == 90 {
+      match zstd::Decoder::open(zstd_window_log) {
+        Ok(d) => s.decoder = Some(d)
+        Err(e) => panic("zstd: " + e.message())
+      }
+    }
     body = data.slice(1, data.length())
   }
   if s.kind == 90 {
     match s.decoder {
       Some(d) => if body.length() > 0 {
-        match d.decode(body, 1073741824, 0) {
-          Ok(r) => {
-            s.hasher.update(r.data)
-            s.plain = s.plain + r.data.length().to_int64()
+        match zstd_sink(d, body, self.zbuf, s.hasher) {
+          Ok((n, end)) => {
+            s.plain = s.plain + n.to_int64()
+            s.frame_end = end
           }
-          Err(e) => panic("zstd: " + e.to_string())
+          Err(e) => panic("zstd: " + e.message())
         }
       }
       None => ()
     }
     if fin {
       match s.decoder {
-        Some(d) => match d.finish() {
-          Ok(_) => ()
-          Err(e) => panic("zstd finish: " + e.to_string())
+        Some(d) => {
+          if !s.frame_end { panic("zstd: stream ended inside a frame") }
+          let _ = d.close()
         }
         None => ()
       }
@@ -503,7 +539,7 @@ pub struct ClientSide {
   mut up_id : UInt64
   mut up_window : Int
   mut up_pending : Bytes
-  mut up_encoder : Option[zstd::ZstdStreamEncoder]
+  mut up_encoder : Option[zstd::Encoder]
   mut up_compressed : Int64
   mut up_fin_sent : Bool
   mut up_digest : Bytes
@@ -639,7 +675,7 @@ fn ClientSide::begin_next(self : ClientSide, now : Int64) -> Unit {
         Ok(id) => self.up_id = id
         Err(_) => return self.fail("open upload stream")
       }
-      match zstd::ZstdStreamEncoder::with_window_log(3, false, zstd_window_log) {
+      match zstd::Encoder::open(3, zstd_window_log) {
         Ok(enc) => self.up_encoder = Some(enc)
         Err(_) => return self.fail("zstd encoder")
       }
@@ -703,7 +739,7 @@ fn ClientSide::pump(self : ClientSide, now : Int64) -> Unit {
             let off = window_offset(self.up_window)
             let len = if self.script.upload - self.up_window * 65536 < 65536 { self.script.upload - self.up_window * 65536 } else { 65536 }
             self.up_window = self.up_window + 1
-            match enc.write(self.corpus.slice(off, off + len)) {
+            match enc.compress_range(self.corpus, off, len) {
               Ok(z) => self.append_up(z)
               Err(_) => return self.fail("zstd write")
             }
@@ -712,6 +748,7 @@ fn ClientSide::pump(self : ClientSide, now : Int64) -> Unit {
               Ok(z) => self.append_up(z)
               Err(_) => return self.fail("zstd finish")
             }
+            let _ = enc.close()
             self.up_encoder = None
             if self.up_pending.length() == 0 {
               match self.client.write_stream(self.up_id, Bytes::new(0), true) {

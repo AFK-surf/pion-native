@@ -15,10 +15,22 @@
 ///|   `audio_loopback` + `opus`: synthetic 20 ms 48 kHz stereo blocks encoded and decoded;
 ///|   `sqlite`: online backup (`Db::backup_to`) of a live database into a second connection;
 ///|   `fs_ops`: `stat_under_nofollow` of a file, a directory and a symbolic link under a root.
-///|   `netwatch`: the system DNS servers (`system_dns_servers`), each a valid IP address.
+///|   `netwatch`: the system DNS servers (`system_dns_servers`), each a valid IP address;
+///|   `crypto_accel` 0.1.5: RSA-2048 key generation from a fixed seed (known answer), the key
+///|           parsed by `crypto`, an RS256 signature verified and a tampered one refused;
+///|   `http_client` 0.1 (`http.pion`): HTTP/1.1 keep-alive reuse on real loopback TCP dialed with
+///|           `std/dial`, and HTTP/2 multiplexing in memory;
+///|   `iroh_endpoint` 0.3 multipath (`multipath.pion`): raw public keys, a custom transport,
+///|           the upgrade to a direct UDP path and the fall back to the custom transport.
+///|
+///| Every line is checked against its exact expected text (`expected_lines`): counts and
+///| verdicts must match exactly, and `#` stands only for a positive number that depends on the
+///| platform (libopus packet sizes, SQLite page counts, the number of DNS servers) or on the
+///| packets a protocol happens to exchange.
 import "adb_proto"
 import "audio_loopback"
 import "crypto"
+import "crypto_accel"
 import "fs_ops"
 import "iroh_endpoint"
 import "json"
@@ -563,6 +575,90 @@ fn system_dns() -> String {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// crypto_accel 0.1.5: RSA-2048 key generation
+// ---------------------------------------------------------------------------------------------
+
+///| SHA-256 of the PKCS#8 and SPKI DER `rsa_generate_2048` derives from the seed 00 01 .. 1f
+///| (the package's own known answer).
+let rsa_kat_pkcs8 : String = "0d9f3e15a9fa9caff1fbeb50269639ebc3108df98c044b667ba2843d3dd105b1"
+
+let rsa_kat_spki : String = "2cd98748bea56ee6bbadf080f78e6d0cab82d6940cb7973d7debd4f4707130b5"
+
+fn rsa_keygen() -> String {
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = i.to_byte() }
+  let key = match crypto_accel::rsa_generate_2048(seed) {
+    Ok(k) => k
+    Err(_) => return "crypto_accel rsa2048 error generate"
+  }
+  let kat = crypto::bytes_to_hex(crypto::sha256(key.pkcs8_der)) == rsa_kat_pkcs8 && crypto::bytes_to_hex(crypto::sha256(key.spki_der)) == rsa_kat_spki
+  let sk = match crypto::RsaPrivateKey::from_pkcs8_der(key.pkcs8_der) {
+    Ok(k) => k
+    Err(_) => return "crypto_accel rsa2048 error pkcs8"
+  }
+  let pk = match crypto::RsaPublicKey::from_spki_der(key.spki_der) {
+    Ok(k) => k
+    Err(_) => return "crypto_accel rsa2048 error spki"
+  }
+  let msg = "shell-e2e identity".to_bytes()
+  let sig = match crypto::rsa_sign_rs256(sk, msg) {
+    Ok(x) => x
+    Err(_) => return "crypto_accel rsa2048 error sign"
+  }
+  let verified = crypto::rsa_verify_rs256(pk, msg, sig) is Ok(_)
+  sig[17] = (sig[17].to_int() ^ 1).to_byte()
+  let tampered = crypto::rsa_verify_rs256(pk, msg, sig) is Err(_)
+  "crypto_accel rsa2048 kat=" + b01(kat) + " modulus_bytes=" + key.modulus.length().to_string() + " e=" + key.public_exponent.to_string() +
+  " signature_bytes=" + sig.length().to_string() + " verified=" + b01(verified) + " tampered_refused=" + b01(tampered)
+}
+
+///| The exact text every check must print, in order (`#`: a positive number, see the file
+///| comment).
+let expected_lines : Array[String] = [
+  "mdns discovered=1 name=fazt4sku",
+  "dht table=48 closest=20 match=1",
+  "adb open=1 ready=1 write=1 closes=1",
+  "rpk connected=1 client_raw=1 server_raw=1 ids_match=1 packets=#",
+  "updater signed=1 key_id=d3c05ab2093cb220 tagged=1 roundtrip=1 forged_refused=1",
+  "keyring backend=file set=1 get=1 delete=1 gone=1",
+  "loopback->opus blocks=50 decoded=50 no_drops=1 packet_bytes=#",
+  "sqlite backup pages=# steps_multi=1 complete=1 same=1",
+  "fs_ops stat_under_nofollow file=1 dir=1 link_not_followed=1 escape_refused=1",
+  "netwatch system_dns ok (# servers, all IP addresses)",
+  "crypto_accel rsa2048 kat=1 modulus_bytes=256 e=65537 signature_bytes=256 verified=1 tampered_refused=1",
+  "http_client h1 tcp requests=2 ok=2 dials=1 accepts=1 sends=2 open=1 idle=1 bodies=1",
+  "http_client h2 memory requests=8 ok=8 connects=1 streams=8 concurrent=8 h2=1 bodies=1",
+  "iroh_endpoint multipath rpk=1 multipath=1 ids_match=1 dial=custom upgraded=direct/direct bulk_on_direct=1 fallback=custom streams_intact=3",
+]
+
+fn is_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+///| `line` equals `template`, where each `#` of the template matches a positive decimal number.
+fn line_matches(line : String, template : String) -> Bool {
+  let mut i = 0
+  let mut j = 0
+  while j < template.length() {
+    let t = template.code_unit_at(j)
+    if t == 35 {
+      let start = i
+      let mut nonzero = false
+      while i < line.length() && is_digit(line.code_unit_at(i)) {
+        if line.code_unit_at(i) != 48 { nonzero = true }
+        i = i + 1
+      }
+      if i == start || !nonzero || (line.code_unit_at(start) == 48) { return false }
+    } else {
+      if i >= line.length() || line.code_unit_at(i) != t { return false }
+      i = i + 1
+    }
+    j = j + 1
+  }
+  i == line.length()
+}
+
 pub fn protocols(world : World, dir : String) -> Int {
   let lines = [
     mdns_roundtrip(),
@@ -575,11 +671,24 @@ pub fn protocols(world : World, dir : String) -> Int {
     sqlite_backup(dir),
     fs_stat(dir),
     system_dns(),
+    rsa_keygen(),
+    http_h1_loopback(world),
+    http_h2_memory(),
+    multipath_custom(),
   ]
-  let mut ok = true
-  for l in lines {
+  let mut failed = 0
+  for i, l in lines {
     io_println(world, l)
-    if l.contains("error") || l.contains("=0") { ok = false }
+    if i >= expected_lines.length() || !line_matches(l, expected_lines[i]) {
+      failed = failed + 1
+      io_eprintln(world, "FAIL check " + i.to_string() + ": got `" + l + "`, want `" + (if i < expected_lines.length() { expected_lines[i] } else { "" }) + "`")
+    }
   }
-  if ok { 0 } else { 1 }
+  if lines.length() != expected_lines.length() { failed = failed + 1 }
+  if failed == 0 {
+    io_println(world, "protocols checks=" + lines.length().to_string() + " passed=" + lines.length().to_string())
+    0
+  } else {
+    1
+  }
 }

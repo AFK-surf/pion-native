@@ -131,23 +131,24 @@ Android amalgamation support landed in **v0.3.0** (`[link.android]`). A host-pro
 
 ## End-to-End Shell Stack (`bench/shell_e2e`)
 
-All seven packages, together with the `pion-packages` protocol stacks (`quic`, `tls13`, `crypto_accel`, `zstd`, `http1`, `websocket`, `iroh_relay`, `iroh_endpoint`, `disco`, `stun`, `portmapper`, `mdns`, `mainline_dht`, `adb_proto`, `updater`) at their latest tags and the standard library's `json`, run in one Pion program on real UDP sockets, files, SQLite, libopus and the system audio and keychain libraries, with no duplicate package copies (`W_DUPLICATE_PACKAGE` / `W_STD_DUPLICATE`: 0). The same program is measured head to head against a Rust `--release` (fat LTO) twin: `noq-proto` + `noq-udp` + `rustls`, libzstd, `httparse` + `tungstenite`, `rusqlite`, `std::fs` + `libc`, `opus-rs` and `netwatch`. Every run's stdout must be byte-identical across the two.
+All eight packages, together with the `pion-packages` protocol stacks (`quic`, `tls13`, `crypto_accel`, `http1`, `http2`, `http_client`, `websocket`, `iroh_relay`, `iroh_endpoint`, `disco`, `stun`, `portmapper`, `mdns`, `mainline_dht`, `adb_proto`, `updater`) at their latest tags and the standard library's `json` and `dial`, run in one Pion program on real UDP and TCP sockets, files, SQLite, libzstd, libopus and the system audio and keychain libraries, with no duplicate package copies (`W_DUPLICATE_PACKAGE` / `W_STD_DUPLICATE`: 0). The same program is measured head to head against a Rust `--release` (fat LTO) twin: `noq-proto` + `noq-udp` + `rustls`, the `zstd` crate's libzstd, `httparse` + `tungstenite`, `rusqlite`, `std::fs` + `libc`, `opus-rs` and `netwatch`. Every run's stdout must be byte-identical across the two, every run must report every phase of its workload, and the zstd output bytes must be constant across rounds and within 5% of Rust's.
 
 Real-UDP QUIC interop passes in both directions, Pion client with Rust server and Rust client with Pion server, over X25519 and X25519MLKEM768. Each run covers a zstd stream upload, DATAGRAM echoes across a NAT rebinding, and an echo stream after the migration.
 
-Results on an idle Linux x86_64 host (AMD EPYC 9B45, 48 CPUs, load average about 1.0; `pionc` at `AFK-surf/pion@974cc451`; 1 warm-up + 9 alternating rounds, medians), Pion compared with Rust (above 1.00x means Pion is faster or smaller). Each program times its own phases, so one-off process start-up is reported apart from steady-state work:
+Results on an idle dedicated Linux x86_64 VM (Intel Xeon @ 2.20 GHz, 12 CPUs, load average below 1.0 before the run; `pionc` at `AFK-surf/pion@974cc451`; 1 warm-up + 9 alternating rounds, medians), Pion compared with Rust (above 1.00x means Pion is faster or smaller). Each program times its own phases, so one-off process start-up is reported apart from steady-state work; peak RSS is each program's own:
 
 | | Pion | Rust | Pion vs Rust |
 | --- | ---: | ---: | ---: |
-| stripped executable | 1.57 MiB | 7.13 MiB | 78% smaller |
-| setup before the first handshake byte | 0.06–2.04 ms | 22.3–23.1 ms | see below |
-| X25519 / X25519MLKEM768 handshake | 0.46 / 0.81 ms | 0.27 / 0.35 ms | 0.60x / 0.43x |
-| QUIC + zstd upload, 16 MiB (steady state) | 41.8–42.8 ms | 28.7–29.9 ms | 0.69x–0.70x |
-| 10,000 QUIC DATAGRAM echoes / 256 KiB echo stream | 97.5 / 12.7 ms | 51.7 / 8.7 ms | 0.53x / 0.68x |
-| relay pipeline, 32 MiB (steady state) | 78.0 ms | 57.0 ms | 0.73x |
-| storage: netwatch / fs_ops / sqlite / opus | 0.08 / 371 / 24.8 / 13.2 ms | 0.71 / 339 / 21.9 / 16.9 ms | 8.57x / 0.91x / 0.88x / 1.28x |
+| stripped executable | 2.04 MiB | 7.14 MiB | 71% smaller |
+| peak RSS (five workloads) | 6.0–10.7 MiB | 7.4–12.1 MiB | 0.97x–1.23x |
+| setup before the first handshake byte | 0.22–5.17 ms | 51.4–53.7 ms | see below |
+| X25519 / X25519MLKEM768 handshake | 1.04 / 1.47 ms | 0.68 / 0.85 ms | 0.65x / 0.58x |
+| QUIC + zstd upload, 16 MiB (steady state) | 147.7–149.0 ms | 146.1–147.2 ms | 0.98x–1.00x |
+| 10,000 QUIC DATAGRAM echoes / 256 KiB echo stream | 204.3 / 74.2 ms | 120.6 / 66.6 ms | 0.59x / 0.90x |
+| relay pipeline, 32 MiB (steady state) | 291.2 ms | 293.4 ms | 1.01x |
+| storage: netwatch / fs_ops / sqlite / opus | 0.15 / 385 / 31.0 / 43.1 ms | 1.47 / 382 / 32.7 / 58.8 ms | 9.83x / 0.99x / 1.06x / 1.36x |
 
-Whole-process wall time favours Pion on the two QUIC uploads (1.16x–1.17x) only because the Rust side's first TLS RNG draw seeds the `aws-lc` DRBG from CPU jitter entropy (about 22 ms), while the benchmark gives Pion a deterministic counter as its entropy source; in every steady-state QUIC and relay phase Rust is faster (0.43x–0.73x). Both zstd encoders use level 3 with the same 2 MiB window (`window_log = 21`), so they send the same amount of data (16 MiB upload: 985,681 B Pion, 965,527 B Rust; 32 MiB relay: 1,982,190 B Pion, 2,009,395 B Rust). `fs_ops` is dominated by `fsync` wait (the whole storage process uses about 30 ms of CPU on either side), the Rust `netwatch` snapshot includes a tokio runtime start, and `opus` compares the system C `libopus` (Pion) with the pure-Rust `opus-rs`. Full tables, methodology and reproduction commands are in [`bench/shell_e2e/README.md`](bench/shell_e2e/README.md).
+North-Star steady state: worst 0.59x (QUIC DATAGRAM echoes), all five steady-state phases 0.59x–1.01x. Whole-process wall time favours Pion on the two QUIC uploads (1.28x–1.30x) only because the Rust side's first TLS RNG draw seeds the `aws-lc` DRBG from CPU jitter entropy (about 52 ms on this host), while the benchmark gives Pion a deterministic counter as its entropy source. Both sides compress with the C libzstd at level 3 with the same 2 MiB window (`window_log = 21`): with the same libzstd version the output is byte-for-byte the same size (965,527 B for the 16 MiB upload, 2,009,395 B for the 32 MiB relay); on the benchmark host the system libzstd 1.5.5 (Pion) and the crate's bundled 1.6.0 (Rust) differ by 0.20% and 0.05%. `fs_ops` is dominated by `fsync` wait, the Rust `netwatch` snapshot includes a tokio runtime start, and `opus` compares the system C `libopus` (Pion) with the pure-Rust `opus-rs`. Full tables, methodology and reproduction commands are in [`bench/shell_e2e/README.md`](bench/shell_e2e/README.md).
 
 ## Development & Verification
 

@@ -10,6 +10,17 @@ object printed as the last stderr line. On Linux the program is started through 
 (built here with `cc`), because Linux carries a process's peak RSS across `execve`: a program
 spawned straight from this runner would report at least the runner's own RSS. Binary sizes are measured on stripped copies.
 
+Gates (any failure aborts the run, nothing is reported):
+- every run of every implementation prints every phase its workload declares (`WORKLOADS`), as a
+  non-negative number; a missing phase is an error, never a skipped table row;
+- on the compression workloads every run reports `compressed`: the same count in every round of
+  an implementation, between 1 byte and the plain bytes moved, and within `--max-compressed-skew`
+  (default 5%) of the baseline implementation's count (both sides must do the same work);
+- on Linux the `rss_spawn` trampoline must read a small program's own peak RSS (`/bin/true`
+  under 16 MiB) before anything is measured.
+The report ends with a North-Star line: the worst and the range of the steady-state phase
+ratios (`STEADY`) against the baseline.
+
 usage: bench_compare.py --impl pion=PATH --impl rust=PATH --corpus opus.corpus
            [--rounds 7] [--warmup 1] [--only NAME] [--md-out F] [--json-out F]
 """
@@ -29,20 +40,31 @@ import time
 
 MIB = 1 << 20
 
+# Phases of the QUIC and relay workloads, by command.
+QUIC_STREAM_PHASES = ["setup_us", "handshake_us", "upload_us"]
+QUIC_DGRAM_PHASES = ["setup_us", "handshake_us", "dgram_us", "echo_us"]
+RELAY_PHASES = ["setup_us", "handshake_us", "relay_us"]
+STORAGE_PHASES = ["net_ns", "fs_ns", "sqlite_ns", "opus_ns"]
+
 WORKLOADS = [
-    # (name, args, bytes moved for throughput or None)
+    # (name, args, bytes moved for throughput or None, phases every run must print,
+    #  whether the run reports zstd output bytes as `compressed`)
     ("E2E real-UDP QUIC + zstd streaming upload, 16 MiB, X25519",
-     ["quic-stream", "x25519", str(16 * MIB)], 16 * MIB),
+     ["quic-stream", "x25519", str(16 * MIB)], 16 * MIB, QUIC_STREAM_PHASES, True),
     ("E2E real-UDP QUIC + zstd streaming upload, 16 MiB, X25519MLKEM768",
-     ["quic-stream", "x25519mlkem768", str(16 * MIB)], 16 * MIB),
+     ["quic-stream", "x25519mlkem768", str(16 * MIB)], 16 * MIB, QUIC_STREAM_PHASES, True),
     ("E2E real-UDP QUIC 10,000 DATAGRAM echoes + NAT rebind at 5,000 + 256 KiB echo stream",
-     ["quic-dgram", "x25519", "10000", "5000", "262144"], None),
+     ["quic-dgram", "x25519", "10000", "5000", "262144"], None, QUIC_DGRAM_PHASES, False),
     ("E2E HTTP/1.1 upgrade + WebSocket + iroh relay frames + zstd, 2,048 x 16 KiB",
-     ["relay-pipeline", "2048", "16384"], 2048 * 16384),
+     ["relay-pipeline", "2048", "16384"], 2048 * 16384, RELAY_PHASES, True),
     ("E2E local storage + media: netwatch, fs_ops (64 atomic writes + CoW clones + flock), "
      "sqlite 5,000 rows + query_all_binary + budget, opus 404 packets",
-     ["storage", "{dir}", "{corpus}"], None),
+     ["storage", "{dir}", "{corpus}"], None, STORAGE_PHASES, False),
 ]
+
+# Steady-state phases (after setup and handshake; storage sub-steps are system-call and library
+# bound, see the README) that the North-Star line summarizes.
+STEADY = ["upload_us", "dgram_us", "echo_us", "relay_us"]
 
 
 RSS_SPAWN = None  # Linux: path of the built rss_spawn trampoline
@@ -56,6 +78,57 @@ def build_rss_spawn():
     atexit.register(shutil.rmtree, d, True)
     subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-o", exe, src], check=True)
     return exe
+
+
+def check_rss_spawn():
+    """Linux: the trampoline must read a small program's own peak RSS, not this runner's."""
+    fd, ru_file = tempfile.mkstemp(prefix="shell-e2e-ru-")
+    os.close(fd)
+    try:
+        argv = [RSS_SPAWN, ru_file, "/bin/true"]
+        pid = os.posix_spawn(argv[0], argv, os.environ)
+        _, status, _ = os.wait4(pid, 0)
+        if os.waitstatus_to_exitcode(status) != 0:
+            raise SystemExit("rss_spawn /bin/true failed")
+        with open(ru_file) as f:
+            kib = int(f.read().split()[0])
+    finally:
+        os.unlink(ru_file)
+    if not 0 < kib < 16 * 1024:
+        raise SystemExit(f"rss_spawn reads {kib} KiB for /bin/true: not the program's own peak RSS")
+    return kib
+
+
+def check_phases(wname, impl, rnd, own, phases):
+    """Every declared phase must be present and a non-negative number in every run."""
+    missing = [k for k in phases + ["total_ns"] if k not in own]
+    if missing:
+        raise SystemExit(f"{wname}: {impl} round {rnd} did not report phase(s) {missing}: {own}")
+    bad = [k for k in phases if not isinstance(own[k], (int, float)) or own[k] < 0]
+    if bad:
+        raise SystemExit(f"{wname}: {impl} round {rnd} reported invalid phase value(s) {bad}: {own}")
+
+
+def check_compressed(wname, samples, nbytes, baseline, max_skew):
+    """`compressed` in every run, constant per implementation, sane, and like the baseline's."""
+    per_impl = {}
+    for n, ss in samples.items():
+        counts = [s["own"].get("compressed") for s in ss]
+        if any(not isinstance(c, int) for c in counts):
+            raise SystemExit(f"{wname}: {n} did not report `compressed` in every round: {counts}")
+        if len(set(counts)) != 1:
+            raise SystemExit(f"{wname}: {n} compressed byte counts differ across rounds: {counts}")
+        c = counts[0]
+        if not 0 < c < nbytes:
+            raise SystemExit(f"{wname}: {n} compressed {c} B, outside (0, {nbytes}) plain bytes")
+        per_impl[n] = c
+    base = per_impl.get(baseline)
+    if base:
+        for n, c in per_impl.items():
+            if abs(c - base) > max_skew * base:
+                raise SystemExit(f"{wname}: {n} compressed {c} B vs {baseline} {base} B "
+                                 f"(more than {max_skew:.0%} apart: not the same work)")
+    return per_impl
 
 
 def run_measured(path, args, corpus):
@@ -155,6 +228,34 @@ def stripped_size(path):
         shutil.rmtree(d, ignore_errors=True)
 
 
+def north_star(results, names, baseline):
+    """Worst and range of the steady-state phase ratios (baseline time / implementation time)."""
+    others = [n for n in names if n != baseline]
+    if baseline not in names or not others:
+        return None
+    impl = others[0]
+    ratios = []
+    for row in results:
+        for k in row["phases"]:
+            if k not in STEADY:
+                continue
+            b = row["impls"][baseline]["phases_ms"][k]
+            v = row["impls"][impl]["phases_ms"][k]
+            if v > 0:
+                ratios.append((b / v, row["workload"], dict(PHASES)[k]))
+    if not ratios:
+        return None
+    lo = min(ratios)
+    hi = max(ratios)
+    line = (f"**North-Star steady state ({impl} vs {baseline}, above 1.00x = {impl} faster):** "
+            f"worst {lo[0]:.2f}x ({lo[1]}, {lo[2]}); all {len(ratios)} steady-state phases "
+            f"{lo[0]:.2f}x–{hi[0]:.2f}x.")
+    return {"impl": impl, "baseline": baseline, "min_ratio": round(lo[0], 4), "min_workload": lo[1],
+            "min_phase": lo[2], "max_ratio": round(hi[0], 4), "phases": len(ratios),
+            "ratios": [{"workload": w, "phase": p, "ratio": round(r, 4)} for r, w, p in ratios],
+            "line": line}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--impl", action="append", required=True, help="NAME=PATH")
@@ -168,10 +269,15 @@ def main():
     ap.add_argument("--max-load", type=float, default=None,
                     help="before measuring, wait (up to --max-wait s) until the 1-minute load average is below this")
     ap.add_argument("--max-wait", type=int, default=900)
+    ap.add_argument("--max-compressed-skew", type=float, default=0.05,
+                    help="largest relative difference of zstd output bytes from the baseline's")
     a = ap.parse_args()
     global RSS_SPAWN
+    rss_probe_kib = None
     if platform.system() == "Linux":
         RSS_SPAWN = build_rss_spawn()
+        rss_probe_kib = check_rss_spawn()
+        print(f"rss_spawn: /bin/true peak RSS {rss_probe_kib} KiB", file=sys.stderr)
     if a.max_load is not None:
         t_end = time.time() + a.max_wait
         while loadavg() is not None and loadavg()[0] >= a.max_load and time.time() < t_end:
@@ -184,7 +290,7 @@ def main():
     names = [n for n, _ in impls]
     results = []
     load_before = loadavg()
-    for wname, wargs, nbytes in WORKLOADS:
+    for wname, wargs, nbytes, phases, compressing in WORKLOADS:
         if a.only and wargs[0] not in a.only and " ".join(wargs[:2]) not in a.only:
             continue
         ref = None
@@ -193,13 +299,15 @@ def main():
             order = impls if r % 2 == 0 else list(reversed(impls))
             for name, path in order:
                 out, m = run_measured(path, wargs, a.corpus)
+                check_phases(wname, name, r, m["own"], phases)
                 if ref is None:
                     ref = out
                 elif out != ref:
                     raise SystemExit(f"stdout mismatch for {wname} ({name}, round {r}):\n{out.decode()}\n!=\n{ref.decode()}")
                 if r >= a.warmup:
                     samples[name].append(m)
-        row = {"workload": wname, "args": wargs, "stdout": ref.decode(),
+        compressed = check_compressed(wname, samples, nbytes, a.baseline, a.max_compressed_skew) if compressing else {}
+        row = {"workload": wname, "args": wargs, "phases": phases, "stdout": ref.decode(),
                "stdout_sha256": hashlib.sha256(ref).hexdigest(), "impls": {}}
         for n in names:
             ss = samples[n]
@@ -220,8 +328,8 @@ def main():
                 "own": sorted(ss, key=lambda s: s["wall_s"])[len(ss) // 2]["own"],
                 # Per-phase medians across rounds (ms), and the compressed byte count.
                 "phases_ms": {k: med([s["own"][k] for s in ss]) / (1e6 if k.endswith("_ns") else 1e3)
-                              for k, _ in PHASES if all(k in s["own"] for s in ss)},
-                "compressed": ss[0]["own"].get("compressed"),
+                              for k in phases},
+                "compressed": compressed.get(n),
             }
             if nbytes:
                 d["mb_per_s_wall"] = nbytes / (d["wall_ms"] / 1e3) / 1e6
@@ -242,7 +350,7 @@ def main():
         sizes[n] = {"bytes": full, "stripped_bytes": stripped}
     env = {"system": platform.system(), "release": platform.release(), "machine": platform.machine(),
            "cpu": cpu_model(), "cpus": os.cpu_count(), "rounds": a.rounds, "warmup": a.warmup,
-           "load_avg_before": load_before, "load_avg_after": loadavg()}
+           "load_avg_before": load_before, "load_avg_after": loadavg(), "rss_probe_true_kib": rss_probe_kib}
     lines = [f"Host: {env['system']} {env['release']} {env['machine']}, {env['cpu']} ({env['cpus']} CPUs); "
              f"load average {env['load_avg_before']} before, {env['load_avg_after']} after (1/5/15 min); "
              f"{a.warmup} warm-up + {a.rounds} alternating "
@@ -264,8 +372,7 @@ def main():
               " | ".join(f"{n} vs {a.baseline}" for n in others) + " |",
               "| --- | --- | " + " | ".join("---:" for _ in names) + " | " + " | ".join("---:" for _ in others) + " |"]
     for row in results:
-        keys = [k for k, _ in PHASES if all(k in row["impls"][n]["phases_ms"] for n in names)]
-        for k in keys:
+        for k in row["phases"]:
             label = dict(PHASES)[k]
             vals = [row["impls"][n]["phases_ms"][k] for n in names]
             base = row["impls"][a.baseline]["phases_ms"][k] if a.baseline in names else None
@@ -281,6 +388,9 @@ def main():
     for n, s in sizes.items():
         lines.append(f"| {n} | {s['bytes'] / 1024:.1f} KB ({s['bytes'] / MIB:.2f} MiB) | "
                      f"{s['stripped_bytes'] / 1024:.1f} KB ({s['stripped_bytes'] / MIB:.2f} MiB) |")
+    north = north_star(results, names, a.baseline)
+    if north:
+        lines += ["", north["line"]]
     md = "\n".join(lines) + "\n"
     print(md)
     if a.md_out:
@@ -288,7 +398,7 @@ def main():
             f.write(md)
     if a.json_out:
         with open(a.json_out, "w") as f:
-            json.dump({"env": env, "sizes": sizes, "results": results}, f, indent=2)
+            json.dump({"env": env, "sizes": sizes, "results": results, "north_star": north}, f, indent=2)
 
 
 if __name__ == "__main__":

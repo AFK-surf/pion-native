@@ -102,6 +102,17 @@ extern "C" fn pion_sqlite_query_all_binary(
   info : Ptr,
   out_heap : Ptr,
 ) -> Int
+extern "C" fn pion_sqlite_backup(
+  src : Int64,
+  src_name : Ptr,
+  dst : Int64,
+  dst_name : Ptr,
+  pages_per_step : Int,
+  sleep_ms : Int,
+  deadline_ns : Int64,
+  give_way : Int,
+  info : Ptr,
+) -> Int
 extern "C" fn pion_sqlite_execute_changes(stmt : Int64, params : Ptr, params_len : Int) -> Int64
 extern "C" fn pion_sqlite_execute(
   stmt : Int64,
@@ -1868,4 +1879,264 @@ pub fn Stmt::execute(
     return Err(run_error(self.handle, rc, ibuf))
   }
   Ok(ibuf.read_i64_le(INFO_CHANGES * 8))
+}
+
+// --- v0.3.0: online backup -------------------------------------------------------------------
+
+/// Why an online backup stopped before copying every page (the destination is left as it was).
+#derive(Eq)
+pub enum BackupStop {
+  /// `deadline_ms` ran out.
+  Deadline
+  /// `give_way` was set and `Db::set_yield(true)` was raised on the source or destination.
+  Yield
+  /// `Db::interrupt` was called on the source or destination.
+  Interrupt
+  /// `Db::close` began on the source or destination (it waits for the backup to stop).
+  Closing
+}
+
+fn backup_stop_of(by : Int) -> Option[BackupStop] {
+  if by == 2 {
+    Some(BackupStop::Deadline)
+  } else if by == 3 {
+    Some(BackupStop::Yield)
+  } else if by == 4 {
+    Some(BackupStop::Interrupt)
+  } else if by == 5 {
+    Some(BackupStop::Closing)
+  } else {
+    None
+  }
+}
+
+pub fn BackupStop::name(self : BackupStop) -> String {
+  match self {
+    Deadline => "deadline"
+    Yield => "yield"
+    Interrupt => "interrupt"
+    Closing => "closing"
+  }
+}
+
+/// What one online backup did. `rc` is `SQLITE_OK` when every page was copied (`remaining == 0`);
+/// `stopped` tells why it stopped early (`rc` then is `SQLITE_INTERRUPT`, or `SQLITE_BUSY` /
+/// `SQLITE_LOCKED` when the deadline ran out while a database stayed locked).
+pub struct BackupProgress {
+  pub rc : Int
+  /// Pages of the source database at the last step (-1 if the backup never started).
+  pub pagecount : Int64
+  /// Pages not copied yet (0 when complete, -1 if the backup never started).
+  pub remaining : Int64
+  /// `sqlite3_backup_step` calls made.
+  pub steps : Int64
+  /// Steps that found a database locked (`SQLITE_BUSY` / `SQLITE_LOCKED`) and were retried.
+  pub busy_steps : Int64
+  pub stopped : Option[BackupStop]
+}
+
+/// `true` when the backup copied every page.
+pub fn BackupProgress::done(self : BackupProgress) -> Bool {
+  self.rc == SQLITE_OK && self.remaining == 0L
+}
+
+fn backup_deadline_ns(deadline_ms : Int64) -> Int64 {
+  if deadline_ms <= 0L {
+    return -1L
+  }
+  let now = monotonic_ns()
+  let max = 9223372036854775807L
+  if deadline_ms > (max - now) / 1000000L { max } else { now + deadline_ms * 1000000L }
+}
+
+fn backup_progress(rc : Int, info : Bytes) -> BackupProgress {
+  BackupProgress::{
+    rc: rc,
+    pagecount: info.read_i64_le(8),
+    remaining: info.read_i64_le(0),
+    steps: info.read_i64_le(24),
+    busy_steps: info.read_i64_le(32),
+    stopped: backup_stop_of(info.read_i64_le(16).to_int()),
+  }
+}
+
+fn backup_misuse(
+  self : Db,
+  dst : Db,
+  src_name : String,
+  dst_name : String,
+  pages_per_step : Int,
+  sleep_ms : Int,
+  deadline_ms : Int64,
+) -> Option[String] {
+  if self.handle == dst.handle {
+    return Some("cannot back up a connection into itself")
+  }
+  backup_args_misuse(src_name, dst_name, pages_per_step, sleep_ms, deadline_ms)
+}
+
+fn backup_args_misuse(
+  src_name : String,
+  dst_name : String,
+  pages_per_step : Int,
+  sleep_ms : Int,
+  deadline_ms : Int64,
+) -> Option[String] {
+  if pages_per_step == 0 {
+    return Some("backup pages_per_step must not be 0 (< 0: all pages in one step)")
+  }
+  if sleep_ms < 0 || sleep_ms > 10000 {
+    return Some("backup sleep_ms must be in 0..=10000")
+  }
+  if src_name.length() == 0 || dst_name.length() == 0 {
+    return Some("backup database names must not be empty")
+  }
+  if has_nul_byte(src_name) || has_nul_byte(dst_name) {
+    return Some("backup database names must not contain NUL")
+  }
+  if deadline_ms < 0L {
+    return Some("backup deadline_ms must be >= 0 (0: none)")
+  }
+  None
+}
+
+/// Online backup (`sqlite3_backup_*`) of database `src_name` of this connection into `dst_name`
+/// of `dst`, never raising an error: the outcome, including why it stopped, is in the
+/// `BackupProgress` (see `Db::backup_to`). Allocation-light; for loops that retry on `stopped`.
+pub fn Db::backup_to_report(
+  self : Db,
+  dst : Db,
+  src_name : String = "main",
+  dst_name : String = "main",
+  pages_per_step : Int = 100,
+  sleep_ms : Int = 5,
+  deadline_ms : Int64 = 0L,
+  give_way : Bool = false,
+) -> BackupProgress {
+  match backup_misuse(self, dst, src_name, dst_name, pages_per_step, sleep_ms, deadline_ms) {
+    Some(_) => {
+      return BackupProgress::{
+        rc: SQLITE_MISUSE,
+        pagecount: -1L,
+        remaining: -1L,
+        steps: 0L,
+        busy_steps: 0L,
+        stopped: None,
+      }
+    }
+    None => ()
+  }
+  let info = Bytes::new(40)
+  let rc = pion_sqlite_backup(
+    self.handle,
+    src_name.as_cstr(),
+    dst.handle,
+    dst_name.as_cstr(),
+    pages_per_step,
+    sleep_ms,
+    backup_deadline_ns(deadline_ms),
+    if give_way { 1 } else { 0 },
+    bytes_data_ptr(info),
+  )
+  let _ = src_name.length()
+  let _ = dst_name.length()
+  backup_progress(rc, info)
+}
+
+/// Copies database `src_name` of this connection (`"main"`, `"temp"` or an attached name) into
+/// `dst_name` of `dst` with SQLite's online backup API: a consistent snapshot, also of a live
+/// WAL database other connections keep writing (their uncommitted transactions are not copied;
+/// a commit by another connection between steps restarts the copy). `pages_per_step` pages are
+/// copied per step (< 0: all in one step; 0 is `SQLITE_MISUSE`); a step that finds a database
+/// locked is retried after `sleep_ms` (0..=10000).
+///
+/// Both connections are locked for the whole backup (other users of either handle wait), in a
+/// fixed global order, so backups in opposite directions from different threads never deadlock;
+/// backing a connection up into itself is `SQLITE_MISUSE`. Before every step the backup stops
+/// (leaving `dst` as it was) when `Db::interrupt` is called or `Db::close` begins on either
+/// handle, when `deadline_ms` (0: none) runs out, or, with `give_way`, while `Db::set_yield(true)`
+/// is raised on either handle: `Err` with `SQLITE_INTERRUPT` (`SQLITE_BUSY` / `SQLITE_LOCKED` if
+/// the deadline ran out while waiting for a lock); `Db::backup_to_report` returns the reason.
+pub fn Db::backup_to(
+  self : Db,
+  dst : Db,
+  src_name : String = "main",
+  dst_name : String = "main",
+  pages_per_step : Int = 100,
+  sleep_ms : Int = 5,
+  deadline_ms : Int64 = 0L,
+  give_way : Bool = false,
+) -> Result[BackupProgress, SqliteError] {
+  match backup_misuse(self, dst, src_name, dst_name, pages_per_step, sleep_ms, deadline_ms) {
+    Some(m) => return Err(rc_error(SQLITE_MISUSE, m))
+    None => ()
+  }
+  let p = self.backup_to_report(
+    dst,
+    src_name=src_name,
+    dst_name=dst_name,
+    pages_per_step=pages_per_step,
+    sleep_ms=sleep_ms,
+    deadline_ms=deadline_ms,
+    give_way=give_way,
+  )
+  if p.rc == SQLITE_OK {
+    return Ok(p)
+  }
+  match p.stopped {
+    Some(why) => {
+      let msg = "backup stopped (" + why.name() + ") with " + p.remaining.to_string() + " of " +
+      p.pagecount.to_string() + " pages left"
+      Err(rc_error(p.rc, msg))
+    }
+    None => {
+      if p.rc == SQLITE_MISUSE {
+        Err(rc_error(p.rc, "invalid backup arguments or closed connection"))
+      } else {
+        Err(rc_error(p.rc, dst.errmsg()))
+      }
+    }
+  }
+}
+
+/// Backs this connection's `src_name` database up into the file at `path` (created when missing,
+/// replaced otherwise): opens it, runs `Db::backup_to`, and closes it again on every path (no
+/// handle leaks). Defaults to the whole copy in one step.
+pub fn Db::backup_to_path(
+  self : Db,
+  path : String,
+  src_name : String = "main",
+  pages_per_step : Int = -1,
+  sleep_ms : Int = 5,
+  deadline_ms : Int64 = 0L,
+  give_way : Bool = false,
+) -> Result[BackupProgress, SqliteError] {
+  // Refuse bad arguments before the destination file is created.
+  match backup_args_misuse(src_name, "main", pages_per_step, sleep_ms, deadline_ms) {
+    Some(m) => return Err(rc_error(SQLITE_MISUSE, m))
+    None => ()
+  }
+  let dst = match Db::open(path) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  let r = self.backup_to(
+    dst,
+    src_name=src_name,
+    dst_name="main",
+    pages_per_step=pages_per_step,
+    sleep_ms=sleep_ms,
+    deadline_ms=deadline_ms,
+    give_way=give_way,
+  )
+  let closed = dst.close()
+  match r {
+    Ok(p) => {
+      match closed {
+        Ok(_) => Ok(p)
+        Err(e) => Err(e)
+      }
+    }
+    Err(e) => Err(e)
+  }
 }

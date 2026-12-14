@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 # No `bundled` feature: links the same system libsqlite3 as the Pion package.
-rusqlite = { version = "=0.37.0", default-features = false, features = ["hooks"] }
+rusqlite = { version = "=0.37.0", default-features = false, features = ["hooks", "backup"] }
 sha2 = "0.10"
 
 [profile.release]

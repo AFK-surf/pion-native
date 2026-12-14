@@ -1403,3 +1403,169 @@ test "v0.2 review regressions: per-call every, stale views, frame-scoped params,
   unwrap_ok(endless.finalize())
   unwrap_ok(db.close())
 }
+
+fn query_text(db : Db, sql : String) -> String {
+  let st = unwrap_stmt(db.prepare(sql))
+  match unwrap_step(st.step()) {
+    StepResult::Row => {
+      let v = unwrap_str(st.column_text(0))
+      unwrap_ok(st.finalize())
+      v
+    }
+    StepResult::Done => {
+      unwrap_ok(st.finalize())
+      panic("query_text returned no rows: " + sql)
+    }
+  }
+}
+
+fn unwrap_backup(res : Result[BackupProgress, SqliteError]) -> BackupProgress {
+  match res {
+    Ok(p) => p
+    Err(e) => panic("unexpected backup error (" + e.code.to_string() + "): " + e.message)
+  }
+}
+
+fn is_none(s : Option[BackupStop]) -> Bool {
+  match s {
+    Some(_) => false
+    None => true
+  }
+}
+
+fn is_stop(s : Option[BackupStop], want : BackupStop) -> Bool {
+  match s {
+    Some(x) => x == want
+    None => false
+  }
+}
+
+// Every row, byte for byte, in one string.
+let ROWS_DIGEST : String = "SELECT count(*) || '|' || coalesce(group_concat(id || ':' || v || ':' || hex(b), ','), '') FROM (SELECT id, v, b FROM t ORDER BY id)"
+
+test "v0.3 backup_to: validation, self-backup refused, restore direction, closed handles" {
+  let a = unwrap_db(Db::open_in_memory())
+  let b = unwrap_db(Db::open_in_memory())
+  unwrap_ok(a.exec_all("CREATE TABLE t (x); INSERT INTO t VALUES (1), (2)"))
+  expect_err_code(a.backup_to(a), SQLITE_MISUSE, "self-backup")
+  expect_err_code(a.backup_to(b, src_name=""), SQLITE_MISUSE, "empty name")
+  let nb = StringBuilder::new()
+  nb.write_string("ma")
+  nb.write_byte(0 as Byte)
+  nb.write_string("in")
+  expect_err_code(a.backup_to(b, dst_name=nb.to_string()), SQLITE_MISUSE, "NUL name")
+  expect_err_code(a.backup_to(b, deadline_ms=-1L), SQLITE_MISUSE, "negative deadline")
+  expect_err_code(a.backup_to(b, pages_per_step=0), SQLITE_MISUSE, "zero pages per step")
+  expect_err_code(a.backup_to(b, sleep_ms=-1), SQLITE_MISUSE, "negative sleep")
+  let r0 = a.backup_to_report(a)
+  expect(r0.rc == SQLITE_MISUSE && r0.remaining == -1L && r0.steps == 0L, "report of self-backup")
+  match a.backup_to(b, src_name="nosuch") {
+    Ok(_) => panic("unknown schema backed up")
+    Err(e) => {
+      expect(e.code == SQLITE_ERROR, "unknown schema: SQLITE_ERROR")
+      expect(e.message.contains("nosuch"), "SQLite's message: " + e.message)
+    }
+  }
+
+  let p = unwrap_backup(a.backup_to(b, pages_per_step=1))
+  expect(p.done() && p.remaining == 0L && p.pagecount >= 2L, "complete")
+  expect(p.steps == p.pagecount && p.busy_steps == 0L, "one page per step")
+  expect(is_none(p.stopped), "not stopped")
+  expect(query_i64(b, "SELECT sum(x) FROM t") == 3L, "copied")
+  unwrap_ok(b.exec("INSERT INTO t VALUES (10)"))
+  let back = unwrap_backup(b.backup_to(a, pages_per_step=-1))
+  expect(back.steps == 1L, "all in one step")
+  expect(query_i64(a, "SELECT sum(x) FROM t") == 13L, "restored")
+
+  unwrap_ok(b.close())
+  expect_err_code(a.backup_to(b), SQLITE_MISUSE, "closed destination")
+  expect_err_code(b.backup_to(a), SQLITE_MISUSE, "closed source")
+  unwrap_ok(a.close())
+}
+
+test "v0.3 backup_to: hot WAL snapshot with un-checkpointed frames and an open writer" {
+  let (dir, path) = make_tmp_db("hot.db")
+  let (dir2, copy) = make_tmp_db("hot_copy.db")
+  let src = unwrap_db(Db::open(path))
+  unwrap_ok(src.exec_all("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, b BLOB)"))
+  unwrap_ok(src.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) INSERT INTO t (v, b) SELECT printf('row-%05d', i), randomblob(100) FROM n"))
+  let writer = unwrap_db(Db::open(path))
+  unwrap_ok(writer.exec_all("BEGIN IMMEDIATE; INSERT INTO t (v) VALUES ('uncommitted'); DELETE FROM t WHERE id <= 10"))
+
+  let dst = unwrap_db(Db::open(copy))
+  let p = unwrap_backup(src.backup_to(dst, pages_per_step=8, sleep_ms=1))
+  expect(p.done() && p.pagecount > 20L && p.steps >= p.pagecount / 8L, "paged copy")
+  expect(unwrap_str(dst.pragma_text("integrity_check")) == "ok", "integrity_check ok")
+  expect(query_i64(dst, "SELECT count(*) FROM t") == 1500L, "committed rows only")
+  expect(query_text(dst, ROWS_DIGEST) == query_text(src, ROWS_DIGEST), "row for row equal")
+
+  unwrap_ok(writer.exec("COMMIT"))
+  unwrap_ok(dst.close())
+  // backup_to_path opens, copies and closes; the copy reopens standalone.
+  let p2 = unwrap_backup(src.backup_to_path(copy))
+  expect(p2.done() && p2.steps == 1L, "path backup in one step")
+  let reopened = unwrap_db(Db::open(copy))
+  expect(unwrap_str(reopened.pragma_text("integrity_check")) == "ok", "reopened integrity ok")
+  expect(query_i64(reopened, "SELECT count(*) FROM t") == 1491L, "writer's commit included")
+  expect(query_text(reopened, ROWS_DIGEST) == query_text(src, ROWS_DIGEST), "row for row equal again")
+  unwrap_ok(reopened.close())
+  expect_err_code(src.backup_to_path(dir + "/missing/dir/x.db"), SQLITE_CANTOPEN, "unopenable path")
+  // Bad arguments are refused before the destination file is created.
+  let never = dir + "/never.db"
+  expect_err_code(src.backup_to_path(never, pages_per_step=0), SQLITE_MISUSE, "path: 0 pages")
+  expect_err_code(src.backup_to_path(never, sleep_ms=10001), SQLITE_MISUSE, "path: sleep_ms")
+  expect_err_code(src.backup_to_path(never, deadline_ms=-1L), SQLITE_MISUSE, "path: deadline")
+  expect_err_code(src.backup_to_path(never, src_name=""), SQLITE_MISUSE, "path: empty name")
+  expect_err_code(
+    Db::open_with_flags(never, OPEN_READWRITE),
+    SQLITE_CANTOPEN,
+    "no destination file was created",
+  )
+  unwrap_ok(writer.close())
+  unwrap_ok(src.close())
+  cleanup_tmp_db(dir, path)
+  cleanup_tmp_db(dir2, copy)
+}
+
+test "v0.3 backup_to: deadline, yield and a locked destination stop it and leave it intact" {
+  let (dir, path) = make_tmp_db("locked.db")
+  let src = unwrap_db(Db::open_in_memory())
+  unwrap_ok(src.exec("CREATE TABLE t AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) SELECT i AS id, randomblob(500) AS b FROM n"))
+  let dst = unwrap_db(Db::open(path, busy_timeout_ms=0))
+  unwrap_ok(dst.exec_all("CREATE TABLE keep (k); INSERT INTO keep VALUES (42)"))
+
+  unwrap_ok(dst.set_yield(true))
+  match src.backup_to(dst, give_way=true) {
+    Ok(_) => panic("backup ran while a yield was raised")
+    Err(e) => {
+      expect(is_interrupted(e), "yield: SQLITE_INTERRUPT")
+      expect(e.message.contains("yield"), "message names the reason: " + e.message)
+    }
+  }
+  let ry = src.backup_to_report(dst, give_way=true)
+  expect(ry.rc == SQLITE_INTERRUPT && is_stop(ry.stopped, BackupStop::Yield) && ry.steps == 0L, "report: yield")
+  unwrap_ok(dst.set_yield(false))
+  expect(query_i64(dst, "SELECT k FROM keep") == 42L, "untouched")
+
+  let holder = unwrap_db(Db::open(path, busy_timeout_ms=0))
+  unwrap_ok(holder.exec_all("BEGIN EXCLUSIVE; INSERT INTO keep VALUES (1)"))
+  let t0 = monotonic_ns()
+  let rd = src.backup_to_report(dst, pages_per_step=4, sleep_ms=1, deadline_ms=40L)
+  expect(rd.rc == SQLITE_BUSY && is_stop(rd.stopped, BackupStop::Deadline), "deadline while locked: BUSY")
+  expect(rd.busy_steps >= 2L && rd.busy_steps == rd.steps, "every step found the lock")
+  expect(monotonic_ns() - t0 >= 40000000L, "waited for the deadline")
+  expect_err_code(src.backup_to(dst, sleep_ms=1, deadline_ms=10L), SQLITE_BUSY, "Err(BUSY)")
+  let t1 = monotonic_ns()
+  expect_err_code(src.backup_to(dst, sleep_ms=5000, deadline_ms=50L), SQLITE_BUSY, "long sleep_ms")
+  expect(monotonic_ns() - t1 < 200000000L, "a long sleep_ms never outlives the deadline")
+  unwrap_ok(holder.exec("ROLLBACK"))
+  expect(query_i64(dst, "SELECT k FROM keep") == 42L, "still untouched")
+
+  let ok = unwrap_backup(src.backup_to(dst, pages_per_step=4))
+  expect(ok.done(), "completes once the lock is gone")
+  expect(query_i64(dst, "SELECT count(*) FROM t") == 500L, "copied")
+  unwrap_ok(holder.close())
+  unwrap_ok(dst.close())
+  unwrap_ok(src.close())
+  cleanup_tmp_db(dir, path)
+}

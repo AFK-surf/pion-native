@@ -22,6 +22,7 @@ import tempfile
 LOOKUPS = "50000"
 WRITE = ["10000", "100"]
 BULK_ITERS = "30"
+BACKUP_ITERS = "15"
 
 # (workload, [(label, impl, mode, args)], metric)
 WORKLOADS = [
@@ -41,6 +42,16 @@ WORKLOADS = [
         ("pion step+column_*", "pion", "bulk-step", [BULK_ITERS]),
         ("rust rusqlite", "rust", "bulk", [BULK_ITERS]),
         ("rust rusqlite FULLMUTEX", "rust", "bulk-fm", [BULK_ITERS]),
+    ], "median_iter_ns"),
+    ("Online backup of a 13 MB database into :memory:, 100 pages per step (median of 15)", [
+        ("pion backup_to", "pion", "backup", [BACKUP_ITERS]),
+        ("rust rusqlite Backup", "rust", "backup", [BACKUP_ITERS]),
+        ("rust rusqlite Backup FULLMUTEX", "rust", "backup-fm", [BACKUP_ITERS]),
+    ], "median_iter_ns"),
+    ("Online backup of a 13 MB database into :memory:, all pages in one step (median of 15)", [
+        ("pion backup_to", "pion", "backup-all", [BACKUP_ITERS]),
+        ("rust rusqlite Backup", "rust", "backup-all", [BACKUP_ITERS]),
+        ("rust rusqlite Backup FULLMUTEX", "rust", "backup-all-fm", [BACKUP_ITERS]),
     ], "median_iter_ns"),
     ("Point lookup x50,000 under a budget (progress handler every 1000)", [
         ("pion query_all_binary+budget", "pion", "budget", [LOOKUPS]),
@@ -119,7 +130,7 @@ def main():
             lines.append(f"| {row['workload']} | {k} | {fmt_ns(v['median_ns'])} | {fmt_ns(v['min_ns'])} | {r1} | {r2} |")
     point = {k.split()[0]: v["median_ns"] for k, v in results[0]["impls"].items()
              if "step" not in k and "FULLMUTEX" not in k}
-    budget = {k.split()[0]: v["median_ns"] for k, v in results[3]["impls"].items()}
+    budget = {k.split()[0]: v["median_ns"] for k, v in results[-1]["impls"].items()}
     lines += ["", "Budget overhead on 50,000 point lookups (budget median / plain median - 1): " +
               ", ".join(f"{k} {100 * (budget[k] / point[k] - 1):+.1f}%" for k in ("pion", "rust")), "",
               "Byte-identical stdout per workload (SHA-256 of every row frame):", ""]

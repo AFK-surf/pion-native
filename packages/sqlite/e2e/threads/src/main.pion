@@ -5,6 +5,9 @@
 ///|      holds the connection lock.
 ///|   3. 40 rounds of `close` racing a running statement and a stream of `interrupt` calls:
 ///|      `close` drains the statement, the interrupter only ever sees Ok or MISUSE.
+///|   4. 20 rounds of opposite-direction online backups (`a.backup_to(b)` / `b.backup_to(a)`)
+///|      racing a writer on `a` and an interrupter that finally closes both: no deadlock, and
+///|      only Ok / SQLITE_INTERRUPT / SQLITE_MISUSE (after close) come back.
 ///| Exits 0 when every check holds.
 ///|
 ///|   pionc run packages/sqlite/e2e/threads
@@ -171,5 +174,114 @@ pub fn main(world : World) -> Int {
     return fail(world, "close race: " + bad.load().to_string() + " unexpected results")
   }
   io_println(world, "close/interrupt race: 40 rounds ok")
+
+  // 4. Opposite-direction backups + writer + interrupter/closer.
+  let bad_backup = AtomicInt::new(0)
+  let backups = AtomicInt::new(0)
+  let t_all = sqlite::monotonic_ns()
+  for round in 0..<20 {
+    let a = match sqlite::Db::open_in_memory() {
+      Ok(x) => x
+      Err(e) => return fail(world, e.message)
+    }
+    let b = match sqlite::Db::open_in_memory() {
+      Ok(x) => x
+      Err(e) => return fail(world, e.message)
+    }
+    let seed = "CREATE TABLE t (v); INSERT INTO t VALUES (randomblob(4000)), (randomblob(4000))"
+    match a.exec_all(seed) {
+      Ok(_) => ()
+      Err(e) => return fail(world, e.message)
+    }
+    match b.exec_all(seed) {
+      Ok(_) => ()
+      Err(e) => return fail(world, e.message)
+    }
+    let ok_now = AtomicInt::new(0)
+    scope(world, fn(sc : Scope) -> Unit {
+      for dir in 0..<2 {
+        spawn(sc, fn() -> Unit {
+          while true {
+            let r = if dir == 0 {
+              a.backup_to(b, pages_per_step=1, sleep_ms=0)
+            } else {
+              b.backup_to(a, pages_per_step=1, sleep_ms=0)
+            }
+            match r {
+              Ok(_) => {
+                let _ = ok_now.fetch_add(1)
+                let _ = backups.fetch_add(1)
+              }
+              Err(e) => {
+                if e.code == sqlite::SQLITE_MISUSE {
+                  break
+                }
+                if e.code != sqlite::SQLITE_INTERRUPT {
+                  let _ = bad_backup.fetch_add(1)
+                }
+              }
+            }
+          }
+        })
+      }
+      spawn(sc, fn() -> Unit {
+        while true {
+          match a.exec("INSERT INTO t VALUES (randomblob(200))") {
+            Ok(_) => ()
+            Err(e) => {
+              if e.code == sqlite::SQLITE_MISUSE {
+                break
+              }
+              // A b -> a restore may replace the schema mid-loop; recreate and go on.
+              if e.code != sqlite::SQLITE_INTERRUPT && e.code != sqlite::SQLITE_ERROR {
+                let _ = bad_backup.fetch_add(1)
+              }
+              let _ = a.exec("CREATE TABLE IF NOT EXISTS t (v)")
+            }
+          }
+        }
+      })
+      spawn(sc, fn() -> Unit {
+        for k in 0..<(30 + round) {
+          let target = if k % 2 == 0 { a } else { b }
+          match target.interrupt() {
+            Ok(_) => ()
+            Err(_) => {
+              let _ = bad_backup.fetch_add(1)
+            }
+          }
+        }
+        let t0 = sqlite::monotonic_ns()
+        while ok_now.load() < 4 && sqlite::monotonic_ns() - t0 < 20000000000L {
+        }
+        if ok_now.load() < 4 {
+          let _ = bad_backup.fetch_add(1)
+        }
+        let first = if round % 2 == 0 { a } else { b }
+        let second = if round % 2 == 0 { b } else { a }
+        match first.close() {
+          Ok(_) => ()
+          Err(_) => {
+            let _ = bad_backup.fetch_add(1)
+          }
+        }
+        match second.close() {
+          Ok(_) => ()
+          Err(_) => {
+            let _ = bad_backup.fetch_add(1)
+          }
+        }
+      })
+    })
+  }
+  if bad_backup.load() != 0 {
+    return fail(world, "backup race: " + bad_backup.load().to_string() + " unexpected results")
+  }
+  let ms = (sqlite::monotonic_ns() - t_all) / 1000000L
+  io_println(
+    world,
+    "opposite-direction backup race: 20 rounds ok (" + backups.load().to_string() +
+    " complete backups, " + ms.to_string() + " ms)",
+  )
   0
 }

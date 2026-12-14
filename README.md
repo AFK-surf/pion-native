@@ -12,7 +12,7 @@ Official cross-platform native/FFI runtime bridge packages for [Pion](https://gi
 
 | Package | Version | License | Description |
 | --- | --- | --- | --- |
-| [`sqlite`](packages/sqlite) | `0.2.0` | MIT | Safe cross-platform SQLite 3 runtime binding (`Db`, `Stmt`, prepared statements, transactions, nested savepoints, WAL checkpoints, busy timeout) plus one-call binary row frames (`query_all_binary`, `execute`), native commit / page-cache / statement counters, progress-handler budgets and cross-thread `interrupt` |
+| [`sqlite`](packages/sqlite) | `0.3.0` | MIT | Safe cross-platform SQLite 3 runtime binding (`Db`, `Stmt`, prepared statements, transactions, nested savepoints, WAL checkpoints, busy timeout) plus one-call binary row frames (`query_all_binary`, `execute`), native commit / page-cache / statement counters, progress-handler budgets, cross-thread `interrupt`, deadlock-free online backup (`backup_to`, hot WAL snapshots) and a bundled SQLite on Android |
 | [`udp`](packages/udp) | `0.1.0` | MIT | QUIC-grade non-blocking UDP sockets: ECN, DSCP, destination address / interface reporting, source address selection, Linux GSO/GRO + `recvmmsg`/`sendmmsg`, Apple `sendmsg_x`/`recvmsg_x`, Windows `WSASendMsg`/`WSARecvMsg` |
 | [`netwatch`](packages/netwatch) | `0.1.0` | MIT | Network interface snapshots (flags, MAC, IPv4/IPv6 prefixes, IPv6 scope ids and address flags), default route and gateway, and handle-based change monitoring: Linux netlink, BSD/Darwin `getifaddrs` + `PF_ROUTE`, Windows IP Helper (no WMI) |
 | [`fs_ops`](packages/fs_ops) | `0.1.0` | MIT | OS filesystem primitives: root-confined no-follow I/O (`openat` + `O_NOFOLLOW`), crash-safe atomic writes, no-replace publish (`renameatx_np` / `renameat2`), `flock` / `LockFileEx` locks, copy-on-write clones (`clonefile` / `FICLONE`), positional streaming handles, in-place log rotation, metadata, links, timestamps, OS random bytes |
@@ -30,7 +30,7 @@ Or depend on it by path/git in `pion.toml`:
 
 ```toml
 [dependencies]
-sqlite = { git = "https://github.com/AFK-surf/pion-native.git", tag = "sqlite-v0.2.0", subdir = "packages/sqlite" }
+sqlite = { git = "https://github.com/AFK-surf/pion-native.git", tag = "sqlite-v0.3.0", subdir = "packages/sqlite" }
 ```
 
 ### Example
@@ -63,15 +63,15 @@ fn run_example() -> Result[Int64, sqlite::SqliteError] {
 
 ## Platform Linking & System Requirements
 
-`packages/sqlite` requires **SQLite >= 3.37.0** (for 64-bit `sqlite3_changes64` / `sqlite3_total_changes64`, enforced at compile time) and links against the platform's system SQLite library via `[link.<target>]` in `packages/sqlite/pion.toml`:
+`packages/sqlite` requires **SQLite >= 3.37.0** (for 64-bit `sqlite3_changes64` / `sqlite3_total_changes64`, enforced at compile time) and links against the platform's system SQLite library via `[link.<target>]` in `packages/sqlite/pion.toml`, except on Android, where it compiles the vendored SQLite amalgamation into the package:
 
 | Target | Link config | System requirement |
 | --- | --- | --- |
 | **Linux** (`[link.linux]`) | `libs = ["sqlite3"]` | System `libsqlite3` development library (`apt install libsqlite3-dev` / `dnf install sqlite-devel` / `apk add sqlite-dev`) |
 | **macOS** (`[link.macos]`) | `libs = ["sqlite3"]` | Built-in macOS SDK `libsqlite3` (no extra install required) |
 | **iOS** (`[link.ios]`) | `libs = ["sqlite3"]` | Built-in iOS SDK `libsqlite3.tbd` (no extra install required) |
-| **Windows** (`[link.windows]`) | `libs = ["winsqlite3"]` | Built-in `winsqlite3.dll` (Windows 10+) and Windows SDK import library (Windows CI verification planned in v0.2.0) |
-| **Android** (planned v0.2.0) | — | The Android NDK does not ship a public `libsqlite3` for apps. Future Android support will bundle the SQLite C amalgamation (`sqlite3.c`) under `[link.android]` as an opt-in source unit. |
+| **Windows** (`[link.windows]`) | `libs = ["winsqlite3"]` | Built-in `winsqlite3.dll` (Windows 10+) and Windows SDK import library (Windows CI verification still planned) |
+| **Android** (`[link.android]`, v0.3.0) | `c_sources` += `native/vendor/sqlite3.c`, `-DPION_SQLITE_BUNDLED` + SQLite compile options, `libs = ["m"]` | Nothing: the NDK ships no public `libsqlite3` for apps, so the public-domain SQLite 3.55.0 amalgamation is compiled in (`android_arm64`, `android_x64`). Other targets never compile it. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). |
 
 `packages/opus` links the system `libopus` (1.1 or later; tested with 1.4 and 1.6.1):
 
@@ -89,7 +89,7 @@ fn run_example() -> Result[Int64, sqlite::SqliteError] {
 - **`AFK-surf/monoid/pion/station`** (`sqlite_ffi` / `sql_db`): `monoid` links SQLite statically through host-embedded `libstillfail_shell.a` (bundled rusqlite); linking system `-lsqlite3` alongside a second in-process SQLite copy would risk POSIX `fcntl` lock corruption.
 - **`AFK-surf/Cue/clients/pion/packages/comma_store`**: targets Android where no system `libsqlite3` exists in the NDK.
 
-A host-provided SQLite link mode (omitting `-lsqlite3` when the host binary already exports `sqlite3_*`), Android amalgamation support, and Windows CI verification are tracked for **v0.2.0**.
+Android amalgamation support landed in **v0.3.0** (`[link.android]`). A host-provided SQLite link mode (omitting `-lsqlite3` when the host binary already exports `sqlite3_*`) and Windows CI verification are still open.
 
 ## Safety Model
 

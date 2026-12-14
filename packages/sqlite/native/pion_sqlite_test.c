@@ -848,6 +848,485 @@ static void test_exec_all(void) {
     tmp_remove_db("vac.db");
 }
 
+
+// ===================================================================================
+// v0.3.0: online backup
+// ===================================================================================
+
+static int64_t bk(int64_t src, int64_t dst, int32_t pages, int32_t sleep, int64_t deadline,
+                  int32_t give_way, int64_t *info) {
+    return pion_sqlite_backup(src, "main", dst, "main", pages, sleep, deadline, give_way, info);
+}
+
+static void exec_ok(int64_t db, const char *sql) {
+    int32_t ext = 0;
+    void *msg = NULL;
+    int64_t n = 0;
+    int32_t rc = pion_sqlite_exec_all(db, sql, (int32_t)strlen(sql), &ext, &msg, &n);
+    if (rc != 0) {
+        fprintf(stderr, "exec_all failed (%d/%d): %s: %.*s\n", rc, ext, sql, (int)n, (const char *)msg);
+    }
+    pion_sqlite_free(msg);
+    REQUIRE(rc == 0);
+}
+
+// Text of the first cell of `sql` (caller frees).
+static char *q_text(int64_t db, const char *sql) {
+    int64_t st = prep(db, sql);
+    REQUIRE(pion_sqlite_step(st) == 100);
+    int64_t n = 0;
+    int32_t rc = 0;
+    void *p = pion_sqlite_column_text(st, 0, &n, &rc);
+    REQUIRE(rc == 0);
+    char *out = (char *)malloc((size_t)n + 1u);
+    REQUIRE(out != NULL);
+    if (n > 0) {
+        memcpy(out, p, (size_t)n);
+    }
+    out[n] = '\0';
+    pion_sqlite_free(p);
+    REQUIRE(pion_sqlite_finalize(st) == 0);
+    return out;
+}
+
+static void require_integrity_ok(int64_t db) {
+    char *ok = q_text(db, "PRAGMA integrity_check");
+    REQUIRE(strcmp(ok, "ok") == 0);
+    free(ok);
+}
+
+// Every row of `sql` read from both connections is identical (ints and texts, same order).
+static void require_same_rows(int64_t a, int64_t b, const char *sql, int64_t expect_rows) {
+    int64_t sa = prep(a, sql);
+    int64_t sb = prep(b, sql);
+    int32_t rc = 0;
+    int32_t cols = pion_sqlite_column_count(sa, &rc);
+    REQUIRE(rc == 0 && cols == pion_sqlite_column_count(sb, &rc));
+    int64_t rows = 0;
+    for (;;) {
+        int32_t ra = pion_sqlite_step(sa);
+        int32_t rb = pion_sqlite_step(sb);
+        REQUIRE(ra == rb);
+        if (ra == 101) {
+            break;
+        }
+        REQUIRE(ra == 100);
+        for (int32_t c = 0; c < cols; c++) {
+            int64_t na = 0, nb = 0;
+            void *pa = pion_sqlite_column_blob(sa, c, &na, &rc);
+            REQUIRE(rc == 0);
+            void *pb = pion_sqlite_column_blob(sb, c, &nb, &rc);
+            REQUIRE(rc == 0);
+            REQUIRE(na == nb && (na == 0 || memcmp(pa, pb, (size_t)na) == 0));
+            pion_sqlite_free(pa);
+            pion_sqlite_free(pb);
+        }
+        rows++;
+    }
+    REQUIRE(rows == expect_rows);
+    REQUIRE(pion_sqlite_finalize(sa) == 0);
+    REQUIRE(pion_sqlite_finalize(sb) == 0);
+}
+
+static void test_backup_validation(void) {
+    int64_t info[PION_SQLITE_BACKUP_INFO_LEN];
+    int64_t a = pion_sqlite_open(":memory:", RW_CREATE, 0);
+    int64_t b = pion_sqlite_open(":memory:", RW_CREATE, 0);
+    REQUIRE(a > 0 && b > 0);
+    exec_ok(a, "CREATE TABLE t (x); INSERT INTO t VALUES (1)");
+
+    // Self-backup is refused up front (never deadlocks on its own conn_lock).
+    REQUIRE(bk(a, a, 100, 0, -1, 0, info) == 21);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_STEPS] == 0 && info[PION_SQLITE_BACKUP_INFO_REMAINING] == -1);
+    // Forged, zero and stale handles; bad arguments.
+    REQUIRE(bk(0, b, 100, 0, -1, 0, info) == 21);
+    REQUIRE(bk(a, -7, 100, 0, -1, 0, info) == 21);
+    REQUIRE(bk(a, 0x7FFFFFFF0001LL, 100, 0, -1, 0, info) == 21);
+    REQUIRE(bk(a, b, 0, 0, -1, 0, info) == 21);
+    REQUIRE(bk(a, b, 100, -1, -1, 0, info) == 21);
+    REQUIRE(bk(a, b, 100, PION_SQLITE_BACKUP_MAX_SLEEP_MS + 1, -1, 0, info) == 21);
+    REQUIRE(pion_sqlite_backup(a, NULL, b, "main", 100, 0, -1, 0, info) == 21);
+    REQUIRE(pion_sqlite_backup(a, "main", b, "", 100, 0, -1, 0, info) == 21);
+    REQUIRE(pion_sqlite_backup(a, "main", b, "main", 100, 0, -1, 0, NULL) == 0); // info optional
+    // An unknown schema name is SQLite's error, left on the destination.
+    REQUIRE(pion_sqlite_backup(a, "nosuch", b, "main", 100, 0, -1, 0, info) == 1);
+    int64_t n = 0;
+    void *m = pion_sqlite_errmsg(b, &n);
+    REQUIRE(contains(m, n, "nosuch"));
+    pion_sqlite_free(m);
+
+    // A destination with an open read transaction cannot be overwritten (sqlite3_backup_init).
+    exec_ok(b, "CREATE TABLE r (y); INSERT INTO r VALUES (1), (2)");
+    int64_t open_read = prep(b, "SELECT y FROM r");
+    REQUIRE(pion_sqlite_step(open_read) == 100);
+    REQUIRE(bk(a, b, 100, 0, -1, 0, info) == 1);
+    REQUIRE(pion_sqlite_finalize(open_read) == 0);
+
+    // All in one step (-1) and page by page give the same copy; the source stays usable.
+    REQUIRE(bk(a, b, -1, 0, -1, 0, info) == 0);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_REMAINING] == 0 && info[PION_SQLITE_BACKUP_INFO_PAGECOUNT] >= 2);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_STEPS] == 1 && info[PION_SQLITE_BACKUP_INFO_BY] == 0);
+    REQUIRE(q_i64(b, "SELECT count(*) FROM t") == 1);
+    REQUIRE(q_i64(b, "SELECT count(*) FROM sqlite_schema WHERE name = 'r'") == 0); // replaced
+    exec_ok(a, "INSERT INTO t VALUES (2)");
+    REQUIRE(bk(a, b, 1, 0, -1, 0, info) == 0);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_STEPS] == info[PION_SQLITE_BACKUP_INFO_PAGECOUNT]);
+    REQUIRE(q_i64(b, "SELECT sum(x) FROM t") == 3);
+    // Restore direction (b -> a) through the same entry point.
+    exec_ok(b, "INSERT INTO t VALUES (10)");
+    REQUIRE(bk(b, a, 100, 0, -1, 0, info) == 0);
+    REQUIRE(q_i64(a, "SELECT sum(x) FROM t") == 13);
+
+    // Closed handles.
+    REQUIRE(pion_sqlite_close(b) == 0);
+    REQUIRE(bk(a, b, 100, 0, -1, 0, info) == 21);
+    REQUIRE(bk(b, a, 100, 0, -1, 0, info) == 21);
+    REQUIRE(pion_sqlite_close(a) == 0);
+}
+
+// A live WAL database with committed frames never checkpointed and another connection's open
+// write transaction is copied consistently (committed rows only) while it stays in use.
+static void test_backup_hot_wal(void) {
+    tmp_remove_db("hot.db");
+    tmp_remove_db("hot_copy.db");
+    char path[320], copy[320];
+    tmp_path(path, sizeof path, "hot.db");
+    tmp_path(copy, sizeof copy, "hot_copy.db");
+    int64_t src = pion_sqlite_open(path, RW_CREATE, 1000);
+    REQUIRE(src > 0);
+    exec_ok(src, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; "
+                 "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, b BLOB); CREATE INDEX t_v ON t(v)");
+    exec_ok(src, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) "
+                 "INSERT INTO t (v, b) SELECT printf('row-%05d', i), randomblob(200) FROM n");
+    char wal[340];
+    snprintf(wal, sizeof wal, "%s-wal", path);
+    FILE *wf = fopen(wal, "rb");
+    REQUIRE(wf != NULL);
+    REQUIRE(fseek(wf, 0, SEEK_END) == 0 && ftell(wf) > 100000); // the rows live in the WAL only
+    fclose(wf);
+
+    // Another connection holds an uncommitted write transaction on the same file.
+    int64_t writer = pion_sqlite_open(path, RW_CREATE, 1000);
+    REQUIRE(writer > 0);
+    exec_ok(writer, "BEGIN IMMEDIATE; INSERT INTO t (v) VALUES ('uncommitted'); "
+                    "DELETE FROM t WHERE id <= 100");
+
+    int64_t dst = pion_sqlite_open(copy, RW_CREATE, 1000);
+    REQUIRE(dst > 0);
+    int64_t info[PION_SQLITE_BACKUP_INFO_LEN];
+    REQUIRE(bk(src, dst, 16, 1, -1, 0, info) == 0);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_REMAINING] == 0);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_PAGECOUNT] > 100);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_STEPS] >= info[PION_SQLITE_BACKUP_INFO_PAGECOUNT] / 16);
+    require_integrity_ok(dst);
+    REQUIRE(q_i64(dst, "SELECT count(*) FROM t") == 3000);
+    REQUIRE(q_i64(dst, "SELECT count(*) FROM t WHERE v = 'uncommitted'") == 0);
+    require_same_rows(src, dst, "SELECT id, v, b FROM t ORDER BY id", 3000);
+
+    // The source keeps working; the writer commits; a second backup sees it.
+    exec_ok(writer, "COMMIT");
+    REQUIRE(q_i64(src, "SELECT count(*) FROM t") == 2901);
+    REQUIRE(bk(src, dst, -1, 0, -1, 0, info) == 0);
+    require_integrity_ok(dst);
+    require_same_rows(src, dst, "SELECT id, v, b FROM t ORDER BY id", 2901);
+    REQUIRE(pion_sqlite_close(dst) == 0);
+
+    // The copy reopens as a standalone database.
+    dst = pion_sqlite_open(copy, 1, 0);
+    REQUIRE(dst > 0);
+    require_integrity_ok(dst);
+    REQUIRE(q_i64(dst, "SELECT count(*) FROM t WHERE v = 'uncommitted'") == 1);
+    REQUIRE(pion_sqlite_close(dst) == 0);
+    REQUIRE(pion_sqlite_close(writer) == 0);
+    REQUIRE(pion_sqlite_close(src) == 0);
+    tmp_remove_db("hot.db");
+    tmp_remove_db("hot_copy.db");
+}
+
+typedef struct backup_ctx {
+    int64_t src;
+    int64_t dst;
+    int64_t deadline_ns;
+    int32_t give_way;
+    int32_t rc;
+    int64_t info[PION_SQLITE_BACKUP_INFO_LEN];
+    atomic_int started;
+    atomic_int done;
+} backup_ctx_t;
+
+static void *run_backup(void *arg) {
+    backup_ctx_t *c = (backup_ctx_t *)arg;
+    atomic_store(&c->started, 1);
+    c->rc = (int32_t)bk(c->src, c->dst, 4, 1, c->deadline_ns, c->give_way, c->info);
+    atomic_store(&c->done, 1);
+    return NULL;
+}
+
+static void *run_backup_long_sleep(void *arg) {
+    backup_ctx_t *c = (backup_ctx_t *)arg;
+    atomic_store(&c->started, 1);
+    c->rc = (int32_t)bk(c->src, c->dst, 4, PION_SQLITE_BACKUP_MAX_SLEEP_MS, -1, 0, c->info);
+    atomic_store(&c->done, 1);
+    return NULL;
+}
+
+// Starts a backup into a destination file another connection holds exclusively, so every step
+// is SQLITE_BUSY until something stops it.
+static void start_blocked_backup(backup_ctx_t *c, pthread_t *t, int64_t src, int64_t dst,
+                                 int64_t deadline_ns, int32_t give_way) {
+    memset(c, 0, sizeof *c);
+    c->src = src;
+    c->dst = dst;
+    c->deadline_ns = deadline_ns;
+    c->give_way = give_way;
+    REQUIRE(pthread_create(t, NULL, run_backup, c) == 0);
+    while (!atomic_load(&c->started)) {
+    }
+}
+
+static void test_backup_stops(void) {
+    tmp_remove_db("big.db");
+    tmp_remove_db("locked.db");
+    char big[320], locked[320];
+    tmp_path(big, sizeof big, "big.db");
+    tmp_path(locked, sizeof locked, "locked.db");
+    int64_t src = pion_sqlite_open(big, RW_CREATE, 0);
+    REQUIRE(src > 0);
+    exec_ok(src, "CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB); "
+                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200) "
+                 "INSERT INTO t (b) SELECT randomblob(1000) FROM n");
+    int64_t dst = pion_sqlite_open(locked, RW_CREATE, 0); // no busy handler: steps report BUSY
+    REQUIRE(dst > 0);
+    exec_ok(dst, "CREATE TABLE keep (k); INSERT INTO keep VALUES (42)");
+    int64_t holder = pion_sqlite_open(locked, RW_CREATE, 0);
+    REQUIRE(holder > 0);
+    int64_t info[PION_SQLITE_BACKUP_INFO_LEN];
+
+    // 1. A deadline already due stops before the first step.
+    REQUIRE(bk(src, dst, 4, 0, 0, 0, info) == 9);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_BY] == PION_SQLITE_BUDGET_DEADLINE);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_STEPS] == 0);
+    // 2. A raised yield flag (on either side) stops a give_way backup; without give_way it runs.
+    REQUIRE(pion_sqlite_set_yield(dst, 1) == 0);
+    REQUIRE(bk(src, dst, 4, 0, -1, 1, info) == 9);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_BY] == PION_SQLITE_BUDGET_YIELD);
+    REQUIRE(pion_sqlite_set_yield(dst, 0) == 0);
+    REQUIRE(q_i64(dst, "SELECT k FROM keep") == 42); // untouched
+
+    exec_ok(holder, "BEGIN EXCLUSIVE; INSERT INTO keep VALUES (1)");
+    // 3. Deadline while the destination stays locked: SQLITE_BUSY, many busy steps.
+    int64_t t0 = pion_sqlite_monotonic_ns();
+    REQUIRE(bk(src, dst, 4, 1, t0 + 60000000LL, 0, info) == 5);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_BY] == PION_SQLITE_BUDGET_DEADLINE);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_BUSY] >= 2);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_BUSY] == info[PION_SQLITE_BACKUP_INFO_STEPS]);
+    REQUIRE(pion_sqlite_monotonic_ns() - t0 >= 60000000LL);
+
+    // 3b. A long sleep_ms never outlives the deadline (slept in slices capped at the deadline).
+    t0 = pion_sqlite_monotonic_ns();
+    REQUIRE(bk(src, dst, 4, 5000, t0 + 50000000LL, 0, info) == 5);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_BY] == PION_SQLITE_BUDGET_DEADLINE);
+    REQUIRE(pion_sqlite_monotonic_ns() - t0 < 200000000LL);
+    // 3c. ...nor delays a close / interrupt by more than a slice.
+    {
+        backup_ctx_t c;
+        memset(&c, 0, sizeof c);
+        c.src = src;
+        c.dst = dst;
+        c.deadline_ns = -1;
+        pthread_t t;
+        REQUIRE(pthread_create(&t, NULL, run_backup_long_sleep, &c) == 0);
+        while (!atomic_load(&c.started)) {
+        }
+        sleep_ms(10);
+        int64_t i0 = pion_sqlite_monotonic_ns();
+        REQUIRE(pion_sqlite_interrupt(dst) == 0);
+        REQUIRE(pthread_join(t, NULL) == 0);
+        REQUIRE(pion_sqlite_monotonic_ns() - i0 < 1000000000LL); // not the 10 s sleep_ms
+        REQUIRE(c.rc == 9 && c.info[PION_SQLITE_BACKUP_INFO_BY] == PION_SQLITE_BACKUP_BY_INTERRUPT);
+    }
+
+    // 4. interrupt() on the source, then on the destination, from another thread.
+    for (int side = 0; side < 2; side++) {
+        backup_ctx_t c;
+        pthread_t t;
+        start_blocked_backup(&c, &t, src, dst, -1, 0);
+        int64_t w0 = pion_sqlite_monotonic_ns();
+        while (!atomic_load(&c.done)) {
+            sleep_ms(2);
+            REQUIRE(pion_sqlite_interrupt(side == 0 ? src : dst) == 0);
+            REQUIRE(pion_sqlite_monotonic_ns() - w0 < 10000000000LL);
+        }
+        REQUIRE(pthread_join(t, NULL) == 0);
+        REQUIRE(c.rc == 9 && c.info[PION_SQLITE_BACKUP_INFO_BY] == PION_SQLITE_BACKUP_BY_INTERRUPT);
+    }
+    // 5. set_yield from another thread stops a give_way backup that is waiting on the lock.
+    {
+        backup_ctx_t c;
+        pthread_t t;
+        start_blocked_backup(&c, &t, src, dst, -1, 1);
+        sleep_ms(5);
+        REQUIRE(pion_sqlite_set_yield(src, 1) == 0);
+        REQUIRE(pthread_join(t, NULL) == 0);
+        REQUIRE(c.rc == 9 && c.info[PION_SQLITE_BACKUP_INFO_BY] == PION_SQLITE_BUDGET_YIELD);
+        REQUIRE(pion_sqlite_set_yield(src, 0) == 0);
+    }
+    exec_ok(holder, "ROLLBACK");
+    // Both connections are still usable and the destination is as it was.
+    REQUIRE(q_i64(dst, "SELECT k FROM keep") == 42);
+    REQUIRE(q_i64(src, "SELECT count(*) FROM t") == 1200);
+    require_integrity_ok(dst);
+
+    // 6. close() of the source while a backup is blocked: close waits for it, the backup stops
+    //    with SQLITE_INTERRUPT (closing), and the handle is gone afterwards.
+    exec_ok(holder, "BEGIN EXCLUSIVE; INSERT INTO keep VALUES (1)");
+    {
+        backup_ctx_t c;
+        pthread_t t;
+        start_blocked_backup(&c, &t, src, dst, -1, 0);
+        sleep_ms(3);
+        REQUIRE(pion_sqlite_close(src) == 0);
+        REQUIRE(pthread_join(t, NULL) == 0);
+        REQUIRE(c.rc == 9 && c.info[PION_SQLITE_BACKUP_INFO_BY] == PION_SQLITE_BACKUP_BY_CLOSING);
+        REQUIRE(bk(src, dst, 4, 0, -1, 0, info) == 21);
+    }
+    exec_ok(holder, "ROLLBACK");
+    // 7. Once the lock is gone the same backup completes, a large one page group at a time.
+    src = pion_sqlite_open(big, RW_CREATE, 0);
+    REQUIRE(src > 0);
+    REQUIRE(bk(src, dst, 4, 0, -1, 0, info) == 0);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_PAGECOUNT] > 250);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_STEPS] == (info[PION_SQLITE_BACKUP_INFO_PAGECOUNT] + 3) / 4);
+    require_integrity_ok(dst);
+    require_same_rows(src, dst, "SELECT id, b FROM t ORDER BY id", 1200);
+    REQUIRE(pion_sqlite_close(holder) == 0);
+    REQUIRE(pion_sqlite_close(dst) == 0);
+    REQUIRE(pion_sqlite_close(src) == 0);
+    tmp_remove_db("big.db");
+    tmp_remove_db("locked.db");
+}
+
+// Opposite-direction backups (a -> b, b -> a), a writer on a, and an interrupter that finally
+// closes both, all at once: no deadlock (a lock-order inversion would hang or trip TSan), no
+// use-after-free, and only the documented codes.
+typedef struct abba_ctx {
+    int64_t a;
+    int64_t b;
+    atomic_int go;
+    atomic_int backups_ok;
+    atomic_int writes_ok;
+} abba_ctx_t;
+
+static void *abba_backup(void *arg, int forward) {
+    abba_ctx_t *c = (abba_ctx_t *)arg;
+    while (!atomic_load(&c->go)) {
+    }
+    for (;;) {
+        int64_t info[PION_SQLITE_BACKUP_INFO_LEN];
+        int32_t rc = (int32_t)(forward ? bk(c->a, c->b, 2, 0, -1, 0, info)
+                                       : bk(c->b, c->a, 2, 0, -1, 0, info));
+        if (rc == 21) {
+            break; // one side closed
+        }
+        REQUIRE(rc == 0 || rc == 9);
+        if (rc == 0) {
+            atomic_fetch_add(&c->backups_ok, 1);
+        }
+    }
+    return NULL;
+}
+
+static void *abba_forward(void *arg) { return abba_backup(arg, 1); }
+static void *abba_backward(void *arg) { return abba_backup(arg, 0); }
+
+static void *abba_writer(void *arg) {
+    abba_ctx_t *c = (abba_ctx_t *)arg;
+    while (!atomic_load(&c->go)) {
+    }
+    for (int i = 0;; i++) {
+        int32_t rc = pion_sqlite_exec(c->a, "INSERT INTO t (v) VALUES (randomblob(300))");
+        if (rc == 21) {
+            break;
+        }
+        REQUIRE(rc == 0 || rc == 9 || rc == 1); // 1: the table vanished under a b -> a restore
+        if (rc == 1) {
+            (void)pion_sqlite_exec(c->a, "CREATE TABLE IF NOT EXISTS t (v)");
+        }
+        if (rc == 0) {
+            atomic_fetch_add(&c->writes_ok, 1);
+        }
+        (void)i;
+    }
+    return NULL;
+}
+
+static void test_backup_abba(void) {
+    int64_t t0 = pion_sqlite_monotonic_ns();
+    int rounds = 12;
+    for (int round = 0; round < rounds; round++) {
+        abba_ctx_t c;
+        memset(&c, 0, sizeof c);
+        c.a = pion_sqlite_open(":memory:", RW_CREATE, 0);
+        c.b = pion_sqlite_open(":memory:", RW_CREATE, 0);
+        REQUIRE(c.a > 0 && c.b > 0);
+        // Alternate which connection gets the lower slot.
+        if (round & 1) {
+            int64_t tmp = c.a;
+            c.a = c.b;
+            c.b = tmp;
+        }
+        exec_ok(c.a, "CREATE TABLE t (v); INSERT INTO t VALUES (1)");
+        exec_ok(c.b, "CREATE TABLE t (v); INSERT INTO t VALUES (2)");
+        pthread_t f, bw, w;
+        REQUIRE(pthread_create(&f, NULL, abba_forward, &c) == 0);
+        REQUIRE(pthread_create(&bw, NULL, abba_backward, &c) == 0);
+        REQUIRE(pthread_create(&w, NULL, abba_writer, &c) == 0);
+        atomic_store(&c.go, 1);
+        // The interrupter: a burst of interrupts on both handles, then close both.
+        for (int k = 0; k < 40 + round * 5; k++) {
+            REQUIRE(pion_sqlite_interrupt(k & 1 ? c.a : c.b) == 0);
+            if (k % 8 == 0) {
+                sleep_ms(1);
+            }
+        }
+        while (atomic_load(&c.backups_ok) < 4) {
+            sleep_ms(1);
+            REQUIRE(pion_sqlite_monotonic_ns() - t0 < 60000000000LL);
+        }
+        if (round & 2) {
+            REQUIRE(pion_sqlite_close(c.a) == 0);
+            REQUIRE(pion_sqlite_close(c.b) == 0);
+        } else {
+            REQUIRE(pion_sqlite_close(c.b) == 0);
+            REQUIRE(pion_sqlite_close(c.a) == 0);
+        }
+        REQUIRE(pthread_join(f, NULL) == 0);
+        REQUIRE(pthread_join(bw, NULL) == 0);
+        REQUIRE(pthread_join(w, NULL) == 0);
+        REQUIRE(pion_sqlite_interrupt(c.a) == 21 && pion_sqlite_interrupt(c.b) == 21);
+    }
+    // Every slot was released: the table can still be filled to its limit and emptied again.
+    int64_t hs[512];
+    int opened = 0;
+    for (; opened < 512; opened++) {
+        hs[opened] = pion_sqlite_open(":memory:", RW_CREATE, 0);
+        if (hs[opened] <= 0) {
+            break;
+        }
+    }
+    REQUIRE(opened == 512);
+    for (int i = 0; i < opened; i++) {
+        REQUIRE(pion_sqlite_close(hs[i]) == 0);
+    }
+}
+
+static void run_v030_tests(void) {
+    test_backup_validation();
+    test_backup_hot_wal();
+    test_backup_stops();
+    test_backup_abba();
+}
+
 static void run_v020_tests(void) {
     tmp_dir_make();
     char ver_ok = pion_sqlite_libversion_number() >= 3037000;
@@ -868,6 +1347,7 @@ static void run_v020_tests(void) {
     test_query_all_binary();
     test_exec_all();
     test_cross_thread_interrupt();
+    run_v030_tests();
     REQUIRE(rmdir(g_tmp_dir) == 0);
 }
 
@@ -1082,6 +1562,9 @@ int main(void) {
     // 6. v0.2.0: observation, budgets, interrupt, exec_all, binary frames
     run_v020_tests();
 
-    printf("pion_sqlite_test: ALL PASSED\n");
+    int64_t vlen = 0;
+    void *ver = pion_sqlite_libversion(&vlen);
+    printf("pion_sqlite_test: ALL PASSED (SQLite %.*s)\n", (int)vlen, (const char *)ver);
+    pion_sqlite_free(ver);
     return 0;
 }

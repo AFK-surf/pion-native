@@ -13,9 +13,10 @@ extern "C" {
 //   runtime from plain C) on a private aggregate device, read by an IOProc.
 // - Windows: WASAPI shared-mode loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) on the default render
 //   endpoint, read by a dedicated capture thread.
-// - Linux: the default sink's monitor source (`@DEFAULT_MONITOR@`) through `libpulse-simple.so.0`
-//   loaded with `dlopen` (PulseAudio or PipeWire's Pulse server), read by a capture thread. The
-//   library is never linked at build time.
+// - Linux: the default sink's monitor source (`@DEFAULT_MONITOR@`) through `libpulse.so.0`
+//   loaded with `dlopen` (PulseAudio or PipeWire's Pulse server): an asynchronous record stream on
+//   a `pa_threaded_mainloop`, whose read callback is the producer. The library is never linked at
+//   build time, and stopping the mainloop never waits on audio (idle or suspended sinks).
 // - iOS and Android: `PION_AUDIO_LOOPBACK_E_UNSUPPORTED`.
 // A synthetic source (a deterministic triangle wave, either produced on a pacing thread or fed
 // by the caller) runs the very same pipeline on every platform for tests and benchmarks.
@@ -75,7 +76,7 @@ extern "C" {
 // (static storage).
 const char *pion_audio_loopback_backend(void);
 // 0 when the platform backend can be opened on this OS (macOS 14.2+ process taps present,
-// `libpulse-simple.so.0` loadable, Windows), else a negative status. Opens no device and never
+// `libpulse.so.0` loadable, Windows), else a negative status. Opens no device and never
 // prompts for a permission.
 int32_t pion_audio_loopback_probe(void);
 // 1 when the backend can leave this process's own output out of the capture (process taps).

@@ -7,7 +7,7 @@ blocks of interleaved little-endian `f32` or `i16` PCM, ready for `opus::OpusEnc
 | --- | --- | --- |
 | macOS 14.2+ | Core Audio process tap (`CATapDescription`, `AudioHardwareCreateProcessTap`) on a private aggregate device, read by an IOProc | Built from plain C11 through the Objective-C runtime; `exclude_self_pid` leaves this process's own output out. Older macOS releases report `Unsupported` |
 | Windows | WASAPI shared-mode loopback of the default render endpoint (`AUDCLNT_STREAMFLAGS_LOOPBACK`, event driven), read by a capture thread | Captures every process |
-| Linux | The default sink's monitor source (`@DEFAULT_MONITOR@`) through `libpulse-simple.so.0` loaded with `dlopen` (PulseAudio, or PipeWire's Pulse server) | Never linked at build time: no library → `Unsupported`, no server → `DeviceUnavailable`. Captures every client |
+| Linux | The default sink's monitor source (`@DEFAULT_MONITOR@`) through `libpulse.so.0` loaded with `dlopen` (PulseAudio, or PipeWire's Pulse server): an asynchronous record stream on a `pa_threaded_mainloop` | Never linked at build time: no library → `Unsupported`, no server → `DeviceUnavailable`. `close` returns at once even on an idle or suspended sink. Captures every client |
 | iOS, Android | — | `Unsupported` |
 
 ## Usage

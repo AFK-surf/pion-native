@@ -24,7 +24,7 @@ else
   OPUS_FLAGS=$(pkg-config --cflags --libs opus 2>/dev/null || echo "-lopus")
 fi
 KEYRING_FLAGS=""
-# audio_loopback: Core Audio + the Objective-C runtime on macOS; `dlopen` (libpulse-simple is
+# audio_loopback: Core Audio + the Objective-C runtime on macOS; `dlopen` (libpulse is
 # loaded at run time, never linked) elsewhere.
 AUDIO_LOOPBACK_FLAGS="-ldl"
 if [ "$OS" = Darwin ]; then

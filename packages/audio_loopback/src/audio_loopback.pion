@@ -1,6 +1,6 @@
 // System audio loopback capture for Pion, with no UI framework: a Core Audio process tap on
 // macOS 14.2+, WASAPI loopback of the default render endpoint on Windows, and the default
-// sink's monitor source through a run-time loaded `libpulse-simple.so.0` on Linux (PulseAudio or
+// sink's monitor source through a run-time loaded `libpulse.so.0` on Linux (PulseAudio or
 // PipeWire). iOS and Android report `Unsupported`.
 //
 // A stream delivers fixed blocks of `frame_ms` (default 20 ms) of interleaved little-endian
@@ -72,7 +72,7 @@ pub enum LoopbackError {
   /// The OS refused the capture (TCC / privacy settings, `E_ACCESSDENIED`, Pulse access).
   PermissionDenied
   /// No backend on this platform or OS version (macOS before 14.2, iOS, Android, Linux without
-  /// `libpulse-simple.so.0`), or a device format the backend cannot read.
+  /// `libpulse.so.0`), or a device format the backend cannot read.
   Unsupported
   /// No output device, no audio server, or the device went away during the capture.
   DeviceUnavailable

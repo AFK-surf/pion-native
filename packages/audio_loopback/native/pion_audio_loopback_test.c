@@ -752,9 +752,10 @@ static void system_probe(void) {
     if (env == NULL || strcmp(env, "1") != 0) {
         return;
     }
+    int64_t t_open = now_ms();
     int64_t h = pion_audio_loopback_open(48000, 2, 20, 400, 1);
-    printf("system probe: backend %s, probe %d, open -> %lld\n", pion_audio_loopback_backend(),
-           (int)pion_audio_loopback_probe(), (long long)h);
+    printf("system probe: backend %s, probe %d, open -> %lld in %lld ms\n", pion_audio_loopback_backend(),
+           (int)pion_audio_loopback_probe(), (long long)h, (long long)(now_ms() - t_open));
     if (h <= 0) {
         CHECK(h == PION_AUDIO_LOOPBACK_E_PERMISSION_DENIED || h == PION_AUDIO_LOOPBACK_E_UNSUPPORTED ||
               h == PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE);
@@ -782,7 +783,9 @@ static void system_probe(void) {
     stats(h, st);
     printf("system probe: %d blocks, peak %.4f, captured %lld, dropped %lld, source rate %lld, excludes self %lld\n",
            got, peak, (long long)st[0], (long long)st[2], (long long)st[7], (long long)st[6]);
+    int64_t t_close = now_ms();
     CHECK_EQ(pion_audio_loopback_close(h), 0);
+    printf("system probe: close in %lld ms\n", (long long)(now_ms() - t_close));
 }
 
 int main(void) {

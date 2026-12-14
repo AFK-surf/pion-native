@@ -241,10 +241,10 @@ typedef struct al_sys {
 } al_sys_t;
 #elif AL_LINUX
 typedef struct al_sys {
-    al_thread_t thread;
-    void *pa;          // pa_simple *
-    float *buf;        // one block of interleaved f32 at the target format
-    uint32_t buf_frames;
+    void *ml;      // pa_threaded_mainloop *
+    void *ctx;     // pa_context *
+    void *stream;  // pa_stream *
+    int started;   // the mainloop thread runs
 } al_sys_t;
 #else
 typedef struct al_sys {
@@ -724,9 +724,6 @@ static void al_stream_free(al_stream_t *st) {
     free(st->seq);
     free(st->data);
     free(st->synth_buf);
-#if AL_LINUX
-    free(st->sys.buf);
-#endif
     free(st);
 }
 
@@ -945,17 +942,18 @@ static OSStatus al_ioproc(AudioObjectID dev, const AudioTimeStamp *now, const Au
             if (nch == 0 || buf->mData == NULL) {
                 continue;
             }
-            uint32_t f = buf->mDataByteSize / (4u * nch);
+            uint32_t f = (uint32_t)(buf->mDataByteSize / ((size_t)4u * nch));
             if (f < frames) {
                 frames = f;
             }
             for (uint32_t c = 0; c < nch && nplanes < PION_AUDIO_LOOPBACK_MAX_SOURCE_CH; c++) {
-                planes[nplanes] = (const float *)buf->mData + c;
+                planes[nplanes] = (const uint8_t *)buf->mData + (size_t)c * 4u;
                 strides[nplanes] = nch;
                 nplanes++;
             }
         }
-        if (in->mNumberBuffers == 1 && nplanes > 0 && frames != UINT32_MAX) {
+        if (in->mNumberBuffers == 1 && nplanes > 0 && nplanes == in->mBuffers[0].mNumberChannels &&
+            frames != UINT32_MAX) {
             al_feed_interleaved(st, A_LOAD(&st->src_rate, RLX), in->mBuffers[0].mData, nplanes, AL_FMT_F32, frames);
         } else if (nplanes > 0 && frames != UINT32_MAX) {
             al_feed(st, A_LOAD(&st->src_rate, RLX), planes, strides, nplanes, AL_FMT_F32, frames);
@@ -967,7 +965,9 @@ static OSStatus al_ioproc(AudioObjectID dev, const AudioTimeStamp *now, const Au
 
 static CFStringRef al_cfstr(const char *s) { return CFStringCreateWithCString(NULL, s, kCFStringEncodingUTF8); }
 
-// Builds the process tap, its private aggregate device and the IOProc; `al_sys_stop` undoes it.
+// Builds the process tap, a private tap-only aggregate device and the IOProc; `al_sys_stop`
+// undoes it. The aggregate holds the tap and nothing else: no hardware sub-device, so a duplex
+// output device (headset, display, USB interface) can never add its microphone to the input.
 static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
     al_create_tap_fn create_tap = al_create_tap();
     al_destroy_tap_fn destroy_tap = al_destroy_tap();
@@ -980,7 +980,6 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
     void *pool = objc_autoreleasePoolPush();
     CFMutableArrayRef excluded = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
     CFStringRef tap_uid = NULL;
-    CFStringRef out_uid = NULL;
     CFStringRef agg_uid = NULL;
     CFMutableDictionaryRef agg_desc = NULL;
     id desc = nil;
@@ -1002,13 +1001,15 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
             if (num != NULL) {
                 CFArrayAppendValue(excluded, num);
                 CFRelease(num);
+                // Reported only once this process is really in the exclusion list.
+                st->excludes_self = 1;
             }
         }
-        st->excludes_self = 1;
     }
-    desc = al_msg(al_msg((id)cls, "alloc"), "init");
-    desc = al_msg_id(desc, st->channels == 2 ? "initStereoGlobalTapButExcludeProcesses:"
-                                             : "initMonoGlobalTapButExcludeProcesses:",
+    // [[CATapDescription alloc] init{Stereo,Mono}GlobalTapButExcludeProcesses:excluded]
+    desc = al_msg_id(al_msg((id)cls, "alloc"),
+                     st->channels == 2 ? "initStereoGlobalTapButExcludeProcesses:"
+                                       : "initMonoGlobalTapButExcludeProcesses:",
                      (id)excluded);
     if (desc == nil) {
         rc = PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
@@ -1023,6 +1024,10 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
             goto done;
         }
         tap_uid = CFStringCreateCopy(NULL, (CFStringRef)uuid_str);
+        if (tap_uid == NULL) {
+            rc = PION_AUDIO_LOOPBACK_E_NOMEM;
+            goto done;
+        }
     }
     os = create_tap(desc, &st->sys.tap);
     if (os != 0) {
@@ -1030,6 +1035,7 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
         rc = pion_audio_loopback_map_osstatus(os);
         goto done;
     }
+    double tap_rate = 0.0;
     {
         AudioStreamBasicDescription fmt;
         memset(&fmt, 0, sizeof fmt);
@@ -1040,26 +1046,11 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
             goto done;
         }
         if (fmt.mFormatID != kAudioFormatLinearPCM || (fmt.mFormatFlags & kAudioFormatFlagIsFloat) == 0 ||
-            fmt.mBitsPerChannel != 32 || fmt.mSampleRate < 8000.0 || fmt.mSampleRate > 384000.0) {
+            fmt.mBitsPerChannel != 32) {
             rc = PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
             goto done;
         }
-        A_STORE(&st->src_rate, (int32_t)fmt.mSampleRate, RLX);
-    }
-    {
-        AudioObjectID out_dev = kAudioObjectUnknown;
-        os = al_get_prop(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultSystemOutputDevice, 0, NULL,
-                         sizeof out_dev, &out_dev);
-        if (os != 0 || out_dev == kAudioObjectUnknown) {
-            rc = os != 0 ? pion_audio_loopback_map_osstatus(os) : PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE;
-            goto done;
-        }
-        os = al_get_prop(out_dev, kAudioDevicePropertyDeviceUID, 0, NULL, sizeof out_uid, &out_uid);
-        if (os != 0 || out_uid == NULL) {
-            out_uid = NULL;
-            rc = os != 0 ? pion_audio_loopback_map_osstatus(os) : PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE;
-            goto done;
-        }
+        tap_rate = fmt.mSampleRate;
     }
     {
         char name[96];
@@ -1068,56 +1059,40 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
         snprintf(name, sizeof name, "pion.audio_loopback.%d.%u", (int)getpid(), k);
         agg_uid = al_cfstr(name);
         agg_desc = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        CFMutableDictionaryRef sub = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-                                                               &kCFTypeDictionaryValueCallBacks);
         CFMutableDictionaryRef tap = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
                                                                &kCFTypeDictionaryValueCallBacks);
-        if (agg_uid == NULL || agg_desc == NULL || sub == NULL || tap == NULL) {
-            if (sub != NULL) {
-                CFRelease(sub);
-            }
-            if (tap != NULL) {
-                CFRelease(tap);
-            }
-            rc = PION_AUDIO_LOOPBACK_E_NOMEM;
-            goto done;
-        }
         int one = 1;
         int zero = 0;
         CFNumberRef n1 = CFNumberCreate(NULL, kCFNumberIntType, &one);
         CFNumberRef n0 = CFNumberCreate(NULL, kCFNumberIntType, &zero);
-        CFDictionarySetValue(sub, CFSTR("uid"), out_uid);
-        CFDictionarySetValue(tap, CFSTR("uid"), tap_uid);
-        CFDictionarySetValue(tap, CFSTR("drift"), kCFBooleanTrue);
-        CFArrayRef subs = CFArrayCreate(NULL, (const void **)&sub, 1, &kCFTypeArrayCallBacks);
-        CFArrayRef taps = CFArrayCreate(NULL, (const void **)&tap, 1, &kCFTypeArrayCallBacks);
-        CFDictionarySetValue(agg_desc, CFSTR("name"), agg_uid);
-        CFDictionarySetValue(agg_desc, CFSTR("uid"), agg_uid);
-        CFDictionarySetValue(agg_desc, CFSTR("master"), out_uid);
-        CFDictionarySetValue(agg_desc, CFSTR("private"), n1);
-        CFDictionarySetValue(agg_desc, CFSTR("stacked"), n0);
-        CFDictionarySetValue(agg_desc, CFSTR("tapautostart"), kCFBooleanTrue);
-        if (subs != NULL) {
-            CFDictionarySetValue(agg_desc, CFSTR("subdevices"), subs);
+        CFArrayRef taps = NULL;
+        int complete = agg_uid != NULL && agg_desc != NULL && tap != NULL && n1 != NULL && n0 != NULL;
+        if (complete) {
+            CFDictionarySetValue(tap, CFSTR("uid"), tap_uid);         // kAudioSubTapUIDKey
+            CFDictionarySetValue(tap, CFSTR("drift"), kCFBooleanTrue); // kAudioSubTapDriftCompensationKey
+            taps = CFArrayCreate(NULL, (const void **)&tap, 1, &kCFTypeArrayCallBacks);
+            complete = taps != NULL;
         }
-        if (taps != NULL) {
+        if (complete) {
+            CFDictionarySetValue(agg_desc, CFSTR("name"), agg_uid);
+            CFDictionarySetValue(agg_desc, CFSTR("uid"), agg_uid);
+            CFDictionarySetValue(agg_desc, CFSTR("private"), n1);
+            CFDictionarySetValue(agg_desc, CFSTR("stacked"), n0);
+            CFDictionarySetValue(agg_desc, CFSTR("tapautostart"), kCFBooleanTrue);
             CFDictionarySetValue(agg_desc, CFSTR("taps"), taps);
         }
-        int complete = n1 != NULL && n0 != NULL && subs != NULL && taps != NULL;
+        if (taps != NULL) {
+            CFRelease(taps);
+        }
         if (n1 != NULL) {
             CFRelease(n1);
         }
         if (n0 != NULL) {
             CFRelease(n0);
         }
-        if (subs != NULL) {
-            CFRelease(subs);
+        if (tap != NULL) {
+            CFRelease(tap);
         }
-        if (taps != NULL) {
-            CFRelease(taps);
-        }
-        CFRelease(sub);
-        CFRelease(tap);
         if (!complete) {
             rc = PION_AUDIO_LOOPBACK_E_NOMEM;
             goto done;
@@ -1128,6 +1103,19 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
         st->sys.agg = kAudioObjectUnknown;
         rc = pion_audio_loopback_map_osstatus(os);
         goto done;
+    }
+    {
+        // The IOProc runs at the aggregate device's rate; the tap's format is the fallback.
+        Float64 agg_rate = 0.0;
+        if (al_get_prop(st->sys.agg, kAudioDevicePropertyNominalSampleRate, 0, NULL, sizeof agg_rate, &agg_rate) != 0 ||
+            !(agg_rate >= 8000.0 && agg_rate <= 384000.0)) {
+            agg_rate = tap_rate;
+        }
+        if (!(agg_rate >= 8000.0 && agg_rate <= 384000.0)) {
+            rc = PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
+            goto done;
+        }
+        A_STORE(&st->src_rate, (int32_t)agg_rate, RLX);
     }
     os = AudioDeviceCreateIOProcID(st->sys.agg, al_ioproc, st, &st->sys.proc);
     if (os != 0) {
@@ -1188,9 +1176,6 @@ done:
     if (agg_uid != NULL) {
         CFRelease(agg_uid);
     }
-    if (out_uid != NULL) {
-        CFRelease(out_uid);
-    }
     if (tap_uid != NULL) {
         CFRelease(tap_uid);
     }
@@ -1247,6 +1232,7 @@ static const GUID AL_SUBTYPE_PCM = {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x0
 #define AL_WAVE_FORMAT_IEEE_FLOAT 3
 #define AL_WAVE_FORMAT_EXTENSIBLE 0xFFFE
 #define AL_AUDCLNT_BUFFERFLAGS_SILENT 0x2
+#define AL_AUDCLNT_S_BUFFER_EMPTY ((HRESULT)0x08890001L)
 
 // Sample format of a mix format: AL_FMT_F32 / AL_FMT_I16, 0 when unsupported.
 static int al_wave_fmt(const WAVEFORMATEX *wf) {
@@ -1370,6 +1356,11 @@ init_done:
                 if (FAILED(hr)) {
                     break;
                 }
+                if (hr == AL_AUDCLNT_S_BUFFER_EMPTY || frames == 0) {
+                    // Nothing to read (and nothing to release).
+                    hr = S_OK;
+                    break;
+                }
                 al_feed_interleaved(st, src_rate, (flags & AL_AUDCLNT_BUFFERFLAGS_SILENT) ? NULL : data, nch, fmt,
                                     frames);
                 IAudioCaptureClient_ReleaseBuffer(cap, frames);
@@ -1449,6 +1440,10 @@ int32_t pion_audio_loopback_can_exclude_self(void) { return 0; }
 #elif AL_LINUX
 #include <dlfcn.h>
 
+// libpulse's asynchronous API, loaded with dlopen (never linked). The stream is driven by a
+// `pa_threaded_mainloop`: the read callback (our producer) runs on its thread, and stopping the
+// mainloop joins that thread whatever the sink is doing (playing, idle, suspended), so `close`
+// never waits on audio.
 typedef struct al_pa_sample_spec {
     int format;
     uint32_t rate;
@@ -1461,56 +1456,152 @@ typedef struct al_pa_buffer_attr {
     uint32_t minreq;
     uint32_t fragsize;
 } al_pa_buffer_attr;
-#define AL_PA_SAMPLE_FLOAT32LE 5
-#define AL_PA_STREAM_RECORD    2
+#define AL_PA_SAMPLE_FLOAT32LE      5
+#define AL_PA_CONTEXT_NOAUTOSPAWN   0x0001
+#define AL_PA_CONTEXT_READY         4
+#define AL_PA_CONTEXT_FAILED        5
+#define AL_PA_CONTEXT_TERMINATED    6
+#define AL_PA_STREAM_READY          2
+#define AL_PA_STREAM_FAILED         3
+#define AL_PA_STREAM_TERMINATED     4
+#define AL_PA_STREAM_ADJUST_LATENCY 0x2000
 
-typedef void *(*al_pa_new_fn)(const char *, const char *, int, const char *, const char *, const al_pa_sample_spec *,
-                              const void *, const al_pa_buffer_attr *, int *);
-typedef int (*al_pa_read_fn)(void *, void *, size_t, int *);
-typedef void (*al_pa_free_fn)(void *);
+typedef void (*al_pa_ctx_cb)(void *ctx, void *user);
+typedef void (*al_pa_stream_cb)(void *s, void *user);
+typedef void (*al_pa_read_cb)(void *s, size_t nbytes, void *user);
 
+static struct {
+    void *(*ml_new)(void);
+    int (*ml_start)(void *);
+    void (*ml_stop)(void *);
+    void (*ml_free)(void *);
+    void (*ml_lock)(void *);
+    void (*ml_unlock)(void *);
+    void (*ml_wait)(void *);
+    void (*ml_signal)(void *, int);
+    void *(*ml_get_api)(void *);
+    void *(*ctx_new)(void *, const char *);
+    void (*ctx_set_state_cb)(void *, al_pa_ctx_cb, void *);
+    int (*ctx_connect)(void *, const char *, int, const void *);
+    int (*ctx_get_state)(void *);
+    int (*ctx_errno)(void *);
+    void (*ctx_disconnect)(void *);
+    void (*ctx_unref)(void *);
+    void *(*s_new)(void *, const char *, const al_pa_sample_spec *, const void *);
+    void (*s_set_state_cb)(void *, al_pa_stream_cb, void *);
+    void (*s_set_read_cb)(void *, al_pa_read_cb, void *);
+    int (*s_connect_record)(void *, const char *, const al_pa_buffer_attr *, int);
+    int (*s_get_state)(void *);
+    int (*s_peek)(void *, const void **, size_t *);
+    int (*s_drop)(void *);
+    int (*s_disconnect)(void *);
+    void (*s_unref)(void *);
+} g_pa;
 static al_lock_t g_pa_lock = AL_LOCK_INIT;
 static int g_pa_tried;
-static al_pa_new_fn g_pa_new;
-static al_pa_read_fn g_pa_read;
-static al_pa_free_fn g_pa_free;
+static int g_pa_ok;
 
-// Loads libpulse-simple once (kept loaded: capture threads may still run its code).
+#define AL_PA_SYM(field, name)                                                                     \
+    do {                                                                                           \
+        void *sym_ = dlsym(lib, name);                                                             \
+        if (sym_ == NULL) {                                                                        \
+            ok = 0;                                                                                \
+        }                                                                                          \
+        memcpy(&g_pa.field, &sym_, sizeof sym_);                                                   \
+    } while (0)
+
+// Loads libpulse once (kept loaded: no library code may be unmapped under a running thread).
 static int al_pa_load(void) {
     al_lock(&g_pa_lock);
     if (!g_pa_tried) {
         g_pa_tried = 1;
-        void *lib = dlopen("libpulse-simple.so.0", RTLD_NOW | RTLD_LOCAL);
+        void *lib = dlopen("libpulse.so.0", RTLD_NOW | RTLD_LOCAL);
         if (lib != NULL) {
-            al_pa_new_fn n = (al_pa_new_fn)dlsym(lib, "pa_simple_new");
-            al_pa_read_fn r = (al_pa_read_fn)dlsym(lib, "pa_simple_read");
-            al_pa_free_fn f = (al_pa_free_fn)dlsym(lib, "pa_simple_free");
-            if (n != NULL && r != NULL && f != NULL) {
-                g_pa_new = n;
-                g_pa_read = r;
-                g_pa_free = f;
+            int ok = 1;
+            AL_PA_SYM(ml_new, "pa_threaded_mainloop_new");
+            AL_PA_SYM(ml_start, "pa_threaded_mainloop_start");
+            AL_PA_SYM(ml_stop, "pa_threaded_mainloop_stop");
+            AL_PA_SYM(ml_free, "pa_threaded_mainloop_free");
+            AL_PA_SYM(ml_lock, "pa_threaded_mainloop_lock");
+            AL_PA_SYM(ml_unlock, "pa_threaded_mainloop_unlock");
+            AL_PA_SYM(ml_wait, "pa_threaded_mainloop_wait");
+            AL_PA_SYM(ml_signal, "pa_threaded_mainloop_signal");
+            AL_PA_SYM(ml_get_api, "pa_threaded_mainloop_get_api");
+            AL_PA_SYM(ctx_new, "pa_context_new");
+            AL_PA_SYM(ctx_set_state_cb, "pa_context_set_state_callback");
+            AL_PA_SYM(ctx_connect, "pa_context_connect");
+            AL_PA_SYM(ctx_get_state, "pa_context_get_state");
+            AL_PA_SYM(ctx_errno, "pa_context_errno");
+            AL_PA_SYM(ctx_disconnect, "pa_context_disconnect");
+            AL_PA_SYM(ctx_unref, "pa_context_unref");
+            AL_PA_SYM(s_new, "pa_stream_new");
+            AL_PA_SYM(s_set_state_cb, "pa_stream_set_state_callback");
+            AL_PA_SYM(s_set_read_cb, "pa_stream_set_read_callback");
+            AL_PA_SYM(s_connect_record, "pa_stream_connect_record");
+            AL_PA_SYM(s_get_state, "pa_stream_get_state");
+            AL_PA_SYM(s_peek, "pa_stream_peek");
+            AL_PA_SYM(s_drop, "pa_stream_drop");
+            AL_PA_SYM(s_disconnect, "pa_stream_disconnect");
+            AL_PA_SYM(s_unref, "pa_stream_unref");
+            if (ok) {
+                g_pa_ok = 1;
             } else {
                 dlclose(lib);
             }
         }
     }
-    int ok = g_pa_new != NULL;
+    int ok = g_pa_ok;
     al_unlock(&g_pa_lock);
     return ok;
 }
 
-static void al_pulse_thread(void *arg) {
-    al_stream_t *st = (al_stream_t *)arg;
-    size_t bytes = (size_t)st->sys.buf_frames * (size_t)st->channels * sizeof(float);
-    while (!A_LOAD(&st->stop, ACQ)) {
-        int err = 0;
-        if (g_pa_read(st->sys.pa, st->sys.buf, bytes, &err) < 0) {
-            int32_t rc = pion_audio_loopback_map_pa_error(err);
-            al_fail(st, rc != 0 ? rc : PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE);
-            break;
+// Mainloop thread: wakes `open`, and fails the stream once it is published if the server goes.
+static void al_pa_ctx_state(void *ctx, void *user) {
+    al_stream_t *st = (al_stream_t *)user;
+    int state = g_pa.ctx_get_state(ctx);
+    if (state == AL_PA_CONTEXT_FAILED || state == AL_PA_CONTEXT_TERMINATED) {
+        if (A_LOAD(&st->src_rate, RLX) != 0) {
+            al_fail(st, PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE);
         }
-        al_feed_interleaved(st, st->rate, st->sys.buf, (uint32_t)st->channels, AL_FMT_F32, st->sys.buf_frames);
     }
+    g_pa.ml_signal(st->sys.ml, 0);
+}
+
+static void al_pa_stream_state(void *s, void *user) {
+    al_stream_t *st = (al_stream_t *)user;
+    int state = g_pa.s_get_state(s);
+    if (state == AL_PA_STREAM_FAILED || state == AL_PA_STREAM_TERMINATED) {
+        if (A_LOAD(&st->src_rate, RLX) != 0) {
+            al_fail(st, PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE);
+        }
+    }
+    g_pa.ml_signal(st->sys.ml, 0);
+}
+
+// The producer: drains every fragment the server delivered (holes become silence).
+static void al_pa_read(void *s, size_t nbytes, void *user) {
+    (void)nbytes;
+    al_stream_t *st = (al_stream_t *)user;
+    size_t frame_bytes = (size_t)st->channels * sizeof(float);
+    for (;;) {
+        const void *data = NULL;
+        size_t n = 0;
+        if (g_pa.s_peek(s, &data, &n) < 0 || n == 0) {
+            return;
+        }
+        if (!A_LOAD(&st->stop, ACQ)) {
+            uint32_t frames = (uint32_t)(n / frame_bytes);
+            al_feed_interleaved(st, st->rate, data, (uint32_t)st->channels, AL_FMT_F32, frames);
+        }
+        g_pa.s_drop(s);
+    }
+}
+
+static void al_sys_stop(al_stream_t *st);
+
+static int32_t al_pa_error(al_stream_t *st) {
+    int32_t rc = st->sys.ctx != NULL ? pion_audio_loopback_map_pa_error(g_pa.ctx_errno(st->sys.ctx)) : 0;
+    return rc != 0 && rc != PION_AUDIO_LOOPBACK_E_INTERNAL ? rc : PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE;
 }
 
 static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
@@ -1518,37 +1609,112 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
     if (!al_pa_load()) {
         return PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
     }
-    // The server converts to the target rate / channels, so the pipeline passes through.
-    st->sys.buf_frames = st->block_frames;
-    st->sys.buf = (float *)malloc((size_t)st->sys.buf_frames * (size_t)st->channels * sizeof(float));
-    if (st->sys.buf == NULL) {
+    int32_t rc = 0;
+    st->sys.ml = g_pa.ml_new();
+    if (st->sys.ml == NULL) {
         return PION_AUDIO_LOOPBACK_E_NOMEM;
     }
-    al_pa_sample_spec ss = {AL_PA_SAMPLE_FLOAT32LE, (uint32_t)st->rate, (uint8_t)st->channels};
-    uint32_t block_bytes = st->block_samples * (uint32_t)sizeof(float);
-    al_pa_buffer_attr attr = {(uint32_t)-1, (uint32_t)-1, (uint32_t)-1, (uint32_t)-1, block_bytes};
-    int err = 0;
-    st->sys.pa = g_pa_new(NULL, "pion-audio-loopback", AL_PA_STREAM_RECORD, "@DEFAULT_MONITOR@", "loopback", &ss,
-                          NULL, &attr, &err);
-    if (st->sys.pa == NULL) {
-        int32_t rc = pion_audio_loopback_map_pa_error(err);
-        return rc != 0 ? rc : PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE;
-    }
-    A_STORE(&st->src_rate, st->rate, RLX);
-    if (!al_thread_start(&st->sys.thread, al_pulse_thread, st)) {
-        g_pa_free(st->sys.pa);
-        st->sys.pa = NULL;
+    st->sys.ctx = g_pa.ctx_new(g_pa.ml_get_api(st->sys.ml), "pion-audio-loopback");
+    if (st->sys.ctx == NULL) {
+        al_sys_stop(st);
         return PION_AUDIO_LOOPBACK_E_NOMEM;
     }
-    return 0;
+    g_pa.ctx_set_state_cb(st->sys.ctx, al_pa_ctx_state, st);
+    if (g_pa.ctx_connect(st->sys.ctx, NULL, AL_PA_CONTEXT_NOAUTOSPAWN, NULL) < 0) {
+        rc = al_pa_error(st);
+        al_sys_stop(st);
+        return rc;
+    }
+    g_pa.ml_lock(st->sys.ml);
+    if (g_pa.ml_start(st->sys.ml) < 0) {
+        g_pa.ml_unlock(st->sys.ml);
+        al_sys_stop(st);
+        return PION_AUDIO_LOOPBACK_E_NOMEM;
+    }
+    st->sys.started = 1;
+    for (;;) {
+        int state = g_pa.ctx_get_state(st->sys.ctx);
+        if (state == AL_PA_CONTEXT_READY) {
+            break;
+        }
+        if (state == AL_PA_CONTEXT_FAILED || state == AL_PA_CONTEXT_TERMINATED) {
+            rc = al_pa_error(st);
+            break;
+        }
+        g_pa.ml_wait(st->sys.ml);
+    }
+    if (rc == 0) {
+        // The server converts to the target rate / channels, so the pipeline passes through.
+        al_pa_sample_spec ss = {AL_PA_SAMPLE_FLOAT32LE, (uint32_t)st->rate, (uint8_t)st->channels};
+        uint32_t block_bytes = st->block_samples * (uint32_t)sizeof(float);
+        al_pa_buffer_attr attr = {(uint32_t)-1, (uint32_t)-1, (uint32_t)-1, (uint32_t)-1, block_bytes};
+        st->sys.stream = g_pa.s_new(st->sys.ctx, "loopback", &ss, NULL);
+        if (st->sys.stream == NULL) {
+            rc = al_pa_error(st);
+        } else {
+            g_pa.s_set_state_cb(st->sys.stream, al_pa_stream_state, st);
+            g_pa.s_set_read_cb(st->sys.stream, al_pa_read, st);
+            if (g_pa.s_connect_record(st->sys.stream, "@DEFAULT_MONITOR@", &attr, AL_PA_STREAM_ADJUST_LATENCY) < 0) {
+                rc = al_pa_error(st);
+            }
+        }
+        while (rc == 0) {
+            int state = g_pa.s_get_state(st->sys.stream);
+            if (state == AL_PA_STREAM_READY) {
+                break;
+            }
+            if (state == AL_PA_STREAM_FAILED || state == AL_PA_STREAM_TERMINATED) {
+                rc = al_pa_error(st);
+                break;
+            }
+            g_pa.ml_wait(st->sys.ml);
+        }
+    }
+    if (rc == 0) {
+        // From here on a server failure fails the stream (readers get DEVICE_UNAVAILABLE).
+        A_STORE(&st->src_rate, st->rate, RLX);
+    }
+    g_pa.ml_unlock(st->sys.ml);
+    if (rc != 0) {
+        A_STORE(&st->stop, 1, SEQ);
+        al_sys_stop(st);
+    }
+    return rc;
 }
 
+// Detaches the callbacks under the mainloop lock, stops (joins) the mainloop thread, then frees
+// the stream, the context and the mainloop: no callback runs after this returns.
 static void al_sys_stop(al_stream_t *st) {
-    // A monitor source delivers a block every `frame_ms` while it is recorded (it keeps its sink
-    // awake), so the capture thread sees `stop` within one block.
-    al_thread_join(&st->sys.thread);
-    g_pa_free(st->sys.pa);
-    st->sys.pa = NULL;
+    if (st->sys.ml == NULL) {
+        return;
+    }
+    if (st->sys.started) {
+        g_pa.ml_lock(st->sys.ml);
+    }
+    if (st->sys.stream != NULL) {
+        g_pa.s_set_read_cb(st->sys.stream, NULL, NULL);
+        g_pa.s_set_state_cb(st->sys.stream, NULL, NULL);
+        g_pa.s_disconnect(st->sys.stream);
+    }
+    if (st->sys.ctx != NULL) {
+        g_pa.ctx_set_state_cb(st->sys.ctx, NULL, NULL);
+        g_pa.ctx_disconnect(st->sys.ctx);
+    }
+    if (st->sys.started) {
+        g_pa.ml_unlock(st->sys.ml);
+        g_pa.ml_stop(st->sys.ml);
+        st->sys.started = 0;
+    }
+    if (st->sys.stream != NULL) {
+        g_pa.s_unref(st->sys.stream);
+        st->sys.stream = NULL;
+    }
+    if (st->sys.ctx != NULL) {
+        g_pa.ctx_unref(st->sys.ctx);
+        st->sys.ctx = NULL;
+    }
+    g_pa.ml_free(st->sys.ml);
+    st->sys.ml = NULL;
 }
 
 const char *pion_audio_loopback_backend(void) { return "pulse-monitor"; }

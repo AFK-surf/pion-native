@@ -1,0 +1,501 @@
+// Tests for `packages/zstd`: one-shot round trips at every level band and explicit window logs,
+// multi-frame and skippable input, frames without a recorded size, the `max_output` limit on
+// both kinds of frame, lying headers and real high-ratio bombs, truncated / corrupted / foreign
+// input, streaming decode and encode with 1 / 7 / 4096-byte pieces and small output steps, the
+// decoder window limit, flush / finish / reset, and handle safety. Multi-threaded checks live in
+// `e2e/threads` (they need a `World`).
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ok_or_panic[T](r : Result[T, ZstdError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect_err[T](r : Result[T, ZstdError], want : ZstdError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected " + want.message() + ", got Ok")
+    Err(e) => {
+      if e != want {
+        panic(what + ": expected " + want.message() + ", got " + e.message())
+      }
+    }
+  }
+}
+
+let WORDS : Array[String] = [
+  "the", "quick", "zstandard", "frame", "window", "stream", "buffer", "decoder", "encoder", "level", "block",
+  "literal", "match", "offset", "entropy", "pion",
+]
+
+// Deterministic mixed text / log / JSON lines, `n` bytes.
+fn corpus(n : Int, seed : Int) -> Bytes {
+  let sb = StringBuilder::new()
+  let mut s = seed.to_int64()
+  let mut len = 0
+  while len < n {
+    s = (s * 1103515245L + 12345L) & 4294967295L
+    let r = ((s >> 8) & 16777215L).to_int()
+    let line = if r % 3 == 0 {
+      "2026-12-14T13:" + (r % 60).to_string() + ":" + (r % 59).to_string() + "Z INFO worker-" + (r % 8).to_string() +
+      " request id=" + (r % 99991).to_string() + " path=/api/v1/items/" + (r % 5000).to_string() + " status=" +
+      (if r % 7 == 0 {
+        "404"
+      } else {
+        "200"
+      }) + " bytes=" + (r % 65536).to_string() + "\n"
+    } else if r % 3 == 1 {
+      "{\"id\":" + (r % 100000).to_string() + ",\"name\":\"item-" + (r % 1000).to_string() + "\",\"tags\":[\"" +
+      WORDS[r % 16] + "\",\"" + WORDS[(r / 16) % 16] + "\"],\"score\":" + (r % 100).to_string() + "}\n"
+    } else {
+      WORDS[r % 16] + " " + WORDS[(r / 16) % 16] + " " + WORDS[(r / 256) % 16] + " " + WORDS[(r / 4096) % 16] + " " +
+      WORDS[(r / 65536) % 16] + ".\n"
+    }
+    sb.write_string(line)
+    len = len + line.length()
+  }
+  sb.to_string().to_bytes().slice(0, n)
+}
+
+fn join(parts : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  for p in parts {
+    total = total + p.length()
+  }
+  let out = Bytes::new(total)
+  let mut at = 0
+  for p in parts {
+    p.blit_to(out, 0, at, p.length())
+    at = at + p.length()
+  }
+  out
+}
+
+fn same(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+// Every frame of `c` through a `Encoder` in `piece`-byte pieces, then `finish`.
+fn encode_pieces(enc : Encoder, src : Bytes, piece : Int) -> Bytes {
+  let parts : Array[Bytes] = []
+  let mut at = 0
+  while at < src.length() {
+    let k = if src.length() - at < piece {
+      src.length() - at
+    } else {
+      piece
+    }
+    parts.push(ok_or_panic(enc.compress_range(src, at, k), "compress_range"))
+    at = at + k
+  }
+  parts.push(ok_or_panic(enc.finish(), "finish"))
+  join(parts)
+}
+
+// Decodes `c` in `piece`-byte input pieces and `max_out` output steps; returns the output and
+// the number of frame ends seen.
+fn decode_pieces(dec : Decoder, c : Bytes, piece : Int, max_out : Int) -> (Bytes, Int) {
+  let parts : Array[Bytes] = []
+  let mut at = 0
+  let mut frames = 0
+  let mut spins = 0
+  while spins < 10000000 {
+    spins = spins + 1
+    let k = if c.length() - at < piece {
+      c.length() - at
+    } else {
+      piece
+    }
+    let step = ok_or_panic(dec.decompress_range(c, at, k, max_out), "decode step")
+    expect(step.output.length() <= max_out, "step within max_output")
+    expect(step.consumed >= 0 && step.consumed <= k, "consumed within the piece")
+    parts.push(step.output)
+    at = at + step.consumed
+    if step.frame_finished && !step.has_more {
+      frames = frames + 1
+    }
+    if at == c.length() && !step.has_more {
+      break
+    }
+  }
+  (join(parts), frames)
+}
+
+fn put_le64(b : Bytes, at : Int, v : Int64) -> Unit {
+  for i in 0..<8 {
+    b[at + i] = ((v >> (8 * i).to_int64()) & 255L).to_int().to_byte()
+  }
+}
+
+test "version_levels_and_bounds" {
+  expect(version().length() > 0, "version")
+  expect(min_level() < 0 && max_level() >= 19, "levels")
+  expect(min_window_log() == 10 && max_window_log() >= 30, "window logs")
+  expect(ok_or_panic(compress_bound(1048576), "bound") >= 1048576, "bound")
+  expect_err(compress_bound(-1), ZstdError::BadArg, "bound -1")
+  // Bounds past what one `Bytes` holds are refused, never wrapped to a negative `Ok`.
+  expect_err(compress_bound(2139127807), ZstdError::BadArg, "bound 2139127807")
+  expect_err(compress_bound(2147483632), ZstdError::BadArg, "bound 2147483632")
+}
+
+test "one_shot_round_trips_every_level_band" {
+  let src = corpus(200000, 1)
+  for level in [-5, -1, 0, 1, 3, 6, 9] {
+    let c = ok_or_panic(compress(src, level), "compress")
+    expect(c.length() < src.length() / 2, "ratio at level " + level.to_string())
+    expect(same(c, ok_or_panic(compress_with_window(src, level, 0), "window 0")), "window 0 is the level's window")
+    expect(ok_or_panic(decompressed_size(c, src.length()), "size") == Some(src.length()), "recorded size")
+    expect(same(ok_or_panic(decompress(c, src.length()), "decompress"), src), "round trip " + level.to_string())
+    expect_err(decompress(c, src.length() - 1), ZstdError::OutputLimit, "one byte over the limit")
+  }
+  let small = src.slice(0, 20000)
+  for level in [19, 22] {
+    let c = ok_or_panic(compress(small, level), "high level")
+    expect(same(ok_or_panic(decompress(c, 20000), "decompress high"), small), "high level round trip")
+  }
+  // Compression is deterministic.
+  expect(same(ok_or_panic(compress(src, 3), "a"), ok_or_panic(compress(src, 3), "b")), "deterministic")
+  // Empty input is one valid empty frame.
+  let e = ok_or_panic(compress(Bytes::new(0), 3), "empty")
+  expect(e.length() > 0, "empty frame")
+  expect(ok_or_panic(decompress(e, 0), "decompress empty").length() == 0, "decompress empty")
+}
+
+test "explicit_window_log_is_declared_and_enforced" {
+  let src = corpus(2600000, 7)
+  let c = ok_or_panic(compress_with_window(src, 3, 21), "w21")
+  // Frame header: not single-segment, window descriptor 0x58 = 2^21.
+  expect((c[4].to_int() & 32) == 0 && c[5].to_int() == 88, "window descriptor 2^21")
+  expect(same(ok_or_panic(decompress(c, src.length()), "decompress w21"), src), "w21 round trip")
+  let d20 = ok_or_panic(Decoder::open(20), "decoder 20")
+  expect_err(d20.decompress_chunk(c, 65536), ZstdError::WindowTooLarge, "window over max_window_log")
+  ok_or_panic(d20.close(), "close")
+  let d21 = ok_or_panic(Decoder::open(21), "decoder 21")
+  let (out, frames) = decode_pieces(d21, c, 65536, 1048576)
+  expect(frames == 1 && same(out, src), "w21 streamed")
+  ok_or_panic(d21.close(), "close 21")
+  for w in [10, 17, 24] {
+    let cw = ok_or_panic(compress_with_window(src.slice(0, 300000), 3, w), "window")
+    expect(same(ok_or_panic(decompress(cw, 300000), "decompress window"), src.slice(0, 300000)), "window round trip")
+  }
+  expect_err(compress_with_window(src, 3, 9), ZstdError::BadArg, "window 9")
+  expect_err(compress_with_window(src, 3, max_window_log() + 1), ZstdError::BadArg, "window max + 1")
+  expect_err(compress(src, max_level() + 1), ZstdError::BadArg, "level max + 1")
+  expect_err(compress(src, min_level() - 1), ZstdError::BadArg, "level min - 1")
+}
+
+test "multi_frame_skippable_and_unknown_size" {
+  let a = corpus(100000, 2)
+  let b = corpus(100000, 3)
+  let ca = ok_or_panic(compress(a, 1), "a")
+  let cb = ok_or_panic(compress(b, 5), "b")
+  let skip = Bytes::new(13)
+  skip[0] = 80.to_byte()
+  skip[1] = 42.to_byte()
+  skip[2] = 77.to_byte()
+  skip[3] = 24.to_byte()
+  skip[4] = 5.to_byte()
+  let cat = join([ca, skip, cb])
+  expect(ok_or_panic(decompressed_size(cat, 200000), "size") == Some(200000), "multi-frame size")
+  expect(same(ok_or_panic(decompress(cat, 200000), "multi"), join([a, b])), "multi-frame decompress")
+  expect_err(decompress(cat, 199999), ZstdError::OutputLimit, "multi-frame over the limit")
+
+  let enc = ok_or_panic(Encoder::open(3, 0), "encoder")
+  let u = encode_pieces(enc, a, 4096)
+  ok_or_panic(enc.close(), "close encoder")
+  expect(ok_or_panic(decompressed_size(u, 1000000), "unknown size") == None, "streamed frame has no size")
+  let all = join([cat, u])
+  expect(ok_or_panic(decompressed_size(all, 1000000), "mixed size") == None, "mixed frames")
+  expect(same(ok_or_panic(decompress(all, 300000), "mixed"), join([a, b, a])), "decompress with unknown-size frame")
+  expect_err(decompress(all, 299999), ZstdError::OutputLimit, "unknown-size over the limit")
+  expect(same(ok_or_panic(decompress(u, 100000), "exact"), a), "unknown-size at exactly the limit")
+  expect_err(decompress(u, 1000), ZstdError::OutputLimit, "unknown-size small limit")
+  expect_err(decompress(u, 0), ZstdError::OutputLimit, "unknown-size zero limit")
+  expect_err(decompress(u, -1), ZstdError::BadArg, "negative limit")
+}
+
+test "size_less_frames_over_the_limit_are_output_limit" {
+  // Window 2^16 below every limit tried: the growing path, where a call that only flushes
+  // buffered output up to the limit must count as progress.
+  let src = corpus(100000, 21)
+  let enc = ok_or_panic(Encoder::open(3, 16), "encoder")
+  let u = encode_pieces(enc, src, 4096)
+  ok_or_panic(enc.close(), "close")
+  let mut limit = 65537
+  while limit < 100000 {
+    expect_err(decompress(u, limit), ZstdError::OutputLimit, "limit " + limit.to_string())
+    limit = limit + 211
+  }
+  expect(same(ok_or_panic(decompress(u, 100000), "exact"), src), "exact fit")
+  let skip = Bytes::new(11)
+  skip[0] = 95.to_byte()
+  skip[1] = 42.to_byte()
+  skip[2] = 77.to_byte()
+  skip[3] = 24.to_byte()
+  skip[4] = 3.to_byte()
+  expect(same(ok_or_panic(decompress(join([u, skip]), 100000), "exact + skippable"), src), "exact fit + skippable")
+  // 3 MiB through the default level-3 window (2 MiB) against a 2,100,000-byte limit.
+  let big = corpus(3145728, 22)
+  let enc3 = ok_or_panic(Encoder::open(3, 0), "encoder 3")
+  let ub = encode_pieces(enc3, big, 1048576)
+  ok_or_panic(enc3.close(), "close 3")
+  expect_err(decompress(ub, 2100000), ZstdError::OutputLimit, "3 MiB over 2,100,000")
+  expect(same(ok_or_panic(decompress(ub, 3145728), "3 MiB exact"), big), "3 MiB exact fit")
+}
+
+test "bombs_and_lying_headers" {
+  let zeros = Bytes::new(8388608)
+  let c = ok_or_panic(compress(zeros, 1), "bomb")
+  expect(c.length() < 4096, "bomb compresses to a few KiB")
+  expect_err(decompressed_size(c, 1048576), ZstdError::OutputLimit, "bomb size")
+  expect_err(decompress(c, 1048576), ZstdError::OutputLimit, "bomb refused")
+  let enc = ok_or_panic(Encoder::open(1, 0), "encoder")
+  let u = encode_pieces(enc, zeros, 1048576)
+  ok_or_panic(enc.close(), "close")
+  expect_err(decompress(u, 1048576), ZstdError::OutputLimit, "unknown-size bomb refused")
+  // The streaming decoder drains it in bounded steps.
+  let dec = ok_or_panic(Decoder::open(27), "decoder")
+  let mut at = 0
+  let mut total = 0
+  let mut steps = 0
+  while steps < 1000 {
+    let step = ok_or_panic(dec.decompress_range(u, at, u.length() - at, 1048576), "bomb step")
+    expect(step.output.length() <= 1048576, "bounded step")
+    total = total + step.output.length()
+    at = at + step.consumed
+    steps = steps + 1
+    if step.frame_finished && !step.has_more && at == u.length() {
+      break
+    }
+  }
+  expect(total == 8388608 && steps >= 8, "bomb drained in bounded steps")
+  ok_or_panic(dec.close(), "close")
+
+  // magic | FHD (single segment, 8-byte content size) | content size | last raw block of size 0.
+  let lie = Bytes::new(16)
+  lie[0] = 40.to_byte()
+  lie[1] = 181.to_byte()
+  lie[2] = 47.to_byte()
+  lie[3] = 253.to_byte()
+  lie[4] = 224.to_byte()
+  lie[13] = 1.to_byte()
+  put_le64(lie, 5, 1L << 40)
+  expect_err(decompressed_size(lie, 2147483647), ZstdError::OutputLimit, "2^40 claim over the limit")
+  put_le64(lie, 5, 1L << 30)
+  expect_err(decompress(lie, 1048576), ZstdError::OutputLimit, "2^30 claim, 1 MiB limit")
+  expect_err(decompress(lie, 2147483647), ZstdError::Corrupt, "2^30 claim from 16 bytes is a lie")
+  put_le64(lie, 5, 1000L)
+  expect(ok_or_panic(decompressed_size(lie, 1048576), "1000") == Some(1000), "plausible claim")
+  expect_err(decompress(lie, 1048576), ZstdError::Corrupt, "false plausible claim")
+}
+
+test "truncated_corrupted_and_foreign_input" {
+  let src = corpus(50000, 4)
+  let c = ok_or_panic(compress(src, 3), "compress")
+  for cut in 1..<40 {
+    expect_err(decompress(c.slice(0, c.length() - cut), 1000000), ZstdError::Truncated, "truncated")
+  }
+  expect_err(decompress(Bytes::new(0), 10), ZstdError::Truncated, "empty input")
+  expect_err(decompress(c.slice(0, 3), 10), ZstdError::Truncated, "3 bytes")
+  expect_err(decompress(join([c, "garbage!".to_bytes()]), 1000000), ZstdError::Corrupt, "trailing garbage")
+  expect_err(decompress("definitely not a zstd frame".to_bytes(), 1000), ZstdError::Corrupt, "foreign data")
+  // Flipped bytes: an error or a result within the limit, never anything else.
+  let small = corpus(5000, 9)
+  let cs = ok_or_panic(compress(small, 3), "small")
+  let mut errors = 0
+  let mut tried = 0
+  let mut i = 0
+  while i < cs.length() {
+    let m = cs.slice(0, cs.length())
+    m[i] = (m[i].to_int() ^ (1 << (i % 8))).to_byte()
+    match decompress(m, 5000) {
+      Ok(out) => expect(out.length() <= 5000, "within the limit")
+      Err(_) => {
+        errors = errors + 1
+      }
+    }
+    tried = tried + 1
+    i = i + if i < 64 {
+      1
+    } else {
+      5
+    }
+  }
+  expect(errors > tried / 4, "most flips detected")
+  // A decoder fed junk reports Corrupt and recovers after reset.
+  let dec = ok_or_panic(Decoder::open(23), "decoder")
+  expect_err(dec.decompress_chunk("junk junk junk".to_bytes(), 100), ZstdError::Corrupt, "junk stream")
+  ok_or_panic(dec.reset(), "reset")
+  let step = ok_or_panic(dec.decompress_chunk(cs, 100000), "after reset")
+  expect(same(step.output, small) && step.frame_finished && step.consumed == cs.length(), "decoder recovered")
+  ok_or_panic(dec.close(), "close")
+}
+
+test "streaming_any_piece_size_and_output_step" {
+  let src = corpus(150000, 11)
+  for piece in [1, 7, 4096, 65536] {
+    let span = if piece == 1 {
+      6000
+    } else if piece == 7 {
+      30000
+    } else {
+      src.length()
+    }
+    let part = src.slice(0, span)
+    let enc = ok_or_panic(Encoder::open(3, 21), "encoder")
+    let c1 = encode_pieces(enc, part, piece)
+    // A second frame from the same encoder after finish.
+    let c2 = encode_pieces(enc, part.slice(0, span / 2), 4096)
+    ok_or_panic(enc.close(), "close encoder")
+    // Same pieces through a fresh encoder: identical bytes.
+    let enc2 = ok_or_panic(Encoder::open(3, 21), "encoder 2")
+    expect(same(encode_pieces(enc2, part, piece), c1), "encoder output deterministic")
+    ok_or_panic(enc2.close(), "close encoder 2")
+    let c = join([c1, c2])
+    let want = join([part, part.slice(0, span / 2)])
+    for max_out in [100, 65536, 1048576] {
+      let dec = ok_or_panic(Decoder::open(21), "decoder")
+      let in_piece = if piece == 65536 {
+        4096
+      } else {
+        piece
+      }
+      let (out, frames) = decode_pieces(dec, c, in_piece, max_out)
+      expect(same(out, want), "piece " + piece.to_string() + " out " + max_out.to_string())
+      expect(frames == 2, "two frame ends")
+      ok_or_panic(dec.close(), "close decoder")
+    }
+  }
+}
+
+test "decompress_into_a_caller_buffer" {
+  let src = corpus(60000, 13)
+  let enc = ok_or_panic(Encoder::open(3, 0), "encoder")
+  let c = join([encode_pieces(enc, src, 4096), encode_pieces(enc, src.slice(0, 1000), 1000)])
+  ok_or_panic(enc.close(), "close")
+  let dec = ok_or_panic(Decoder::open(23), "decoder")
+  let out = Bytes::new(61000)
+  let mut got = 0
+  let mut at = 0
+  let mut frames = 0
+  let mut spins = 0
+  while spins < 1000000 {
+    spins = spins + 1
+    let k = if c.length() - at < 7 {
+      c.length() - at
+    } else {
+      7
+    }
+    let end = if got + 1000 < out.length() {
+      got + 1000
+    } else {
+      out.length()
+    }
+    let window = out.slice(0, end)
+    let info = ok_or_panic(dec.decompress_into(c, at, k, window, got), "into step")
+    window.blit_to(out, got, got, info.produced)
+    expect(info.produced <= end - got && info.consumed <= k, "step bounds")
+    got = got + info.produced
+    at = at + info.consumed
+    if info.frame_finished && !info.has_more {
+      frames = frames + 1
+    }
+    if at == c.length() && !info.has_more {
+      break
+    }
+  }
+  expect(got == 61000 && frames == 2 && same(out, join([src, src.slice(0, 1000)])), "decoded into one buffer")
+  expect_err(dec.decompress_into(c, 0, 4, out, out.length() + 1), ZstdError::BadArg, "out_offset past the end")
+  expect_err(dec.decompress_into(c, 0, c.length() + 1, out, 0), ZstdError::BadArg, "input past the end")
+  let z = ok_or_panic(dec.decompress_into(c, 0, c.length(), out, out.length()), "no room")
+  expect(z.produced == 0 && z.consumed == 0, "no room consumes nothing")
+  ok_or_panic(dec.close(), "close decoder")
+  expect_err(dec.decompress_into(c, 0, 4, out, 0), ZstdError::BadHandle, "into after close")
+}
+
+test "flush_finish_and_reset" {
+  let src = corpus(20000, 12)
+  let enc = ok_or_panic(Encoder::open(3, 0), "encoder")
+  let dec = ok_or_panic(Decoder::open(23), "decoder")
+  let a = ok_or_panic(enc.compress_range(src, 0, 5000), "compress")
+  let f = ok_or_panic(enc.flush(), "flush")
+  expect(f.length() > 0, "flush emits bytes")
+  let step = ok_or_panic(dec.decompress_chunk(join([a, f]), 100000), "prefix")
+  expect(same(step.output, src.slice(0, 5000)) && !step.frame_finished && !step.has_more, "flushed prefix decodes")
+  // has_more: a small step leaves output pending; an empty input drains it.
+  ok_or_panic(enc.reset(), "encoder reset")
+  ok_or_panic(dec.reset(), "decoder reset")
+  let whole = encode_pieces(enc, src, 20000)
+  let s1 = ok_or_panic(dec.decompress_chunk(whole, 1000), "small step")
+  expect(s1.output.length() == 1000 && s1.has_more && !s1.frame_finished, "has_more")
+  let parts : Array[Bytes] = [s1.output]
+  let mut at = s1.consumed
+  let mut done = false
+  let mut spins = 0
+  while !done && spins < 1000 {
+    spins = spins + 1
+    let s = ok_or_panic(dec.decompress_range(whole, at, whole.length() - at, 1000), "drain")
+    parts.push(s.output)
+    at = at + s.consumed
+    done = s.frame_finished && !s.has_more
+  }
+  expect(done && at == whole.length() && same(join(parts), src), "drained in 1000-byte steps")
+  // Empty steps.
+  let e = ok_or_panic(dec.decompress_chunk(Bytes::new(0), 100), "empty step")
+  expect(e.output.length() == 0 && e.consumed == 0, "empty step")
+  let z = ok_or_panic(dec.decompress_chunk(whole, 0), "zero max_output")
+  expect(z.output.length() == 0 && z.consumed == 0, "zero max_output consumes nothing")
+  expect_err(dec.decompress_range(whole, 5, whole.length(), 10), ZstdError::BadArg, "range past the end")
+  expect_err(dec.decompress_range(whole, -1, 1, 10), ZstdError::BadArg, "negative offset")
+  expect_err(dec.decompress_chunk(whole, -1), ZstdError::BadArg, "negative max_output")
+  expect_err(enc.compress_range(src, 0, src.length() + 1), ZstdError::BadArg, "encoder range past the end")
+  ok_or_panic(enc.close(), "close")
+  ok_or_panic(dec.close(), "close")
+}
+
+test "closed_handles_return_bad_handle" {
+  expect_err(Decoder::open(9), ZstdError::BadArg, "decoder window 9")
+  expect_err(Decoder::open(max_window_log() + 1), ZstdError::BadArg, "decoder window max + 1")
+  expect_err(Encoder::open(max_level() + 1, 0), ZstdError::BadArg, "encoder level")
+  expect_err(Encoder::open(3, 9), ZstdError::BadArg, "encoder window")
+  let dec = ok_or_panic(Decoder::open(23), "decoder")
+  let copy = dec
+  let enc = ok_or_panic(Encoder::open(3, 0), "encoder")
+  ok_or_panic(dec.close(), "close")
+  expect_err(dec.close(), ZstdError::BadHandle, "double close")
+  expect_err(copy.decompress_chunk(Bytes::new(4), 10), ZstdError::BadHandle, "copy after close")
+  expect_err(copy.reset(), ZstdError::BadHandle, "reset after close")
+  ok_or_panic(enc.close(), "close encoder")
+  expect_err(enc.compress_chunk("x".to_bytes()), ZstdError::BadHandle, "encoder after close")
+  expect_err(enc.flush(), ZstdError::BadHandle, "flush after close")
+  expect_err(enc.finish(), ZstdError::BadHandle, "finish after close")
+  expect_err(enc.reset(), ZstdError::BadHandle, "encoder reset after close")
+  expect_err(enc.close(), ZstdError::BadHandle, "encoder double close")
+}
+
+test "error_codes_round_trip" {
+  let all = [
+    ZstdError::BadArg, ZstdError::NoMemory, ZstdError::OutputLimit, ZstdError::Corrupt, ZstdError::Truncated,
+    ZstdError::WindowTooLarge, ZstdError::InternalError, ZstdError::BadHandle, ZstdError::TableFull,
+    ZstdError::Other(-999),
+  ]
+  for e in all {
+    expect(ZstdError::from_status(e.status()) == Some(e), "round trip " + e.message())
+    expect(e.message().length() > 0, "message")
+  }
+  expect(ZstdError::from_status(0) == None, "0 is not an error")
+}

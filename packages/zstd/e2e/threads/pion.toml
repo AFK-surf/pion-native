@@ -1,0 +1,6 @@
+[package]
+name = "zstd_e2e_threads"
+version = "0.1.0"
+
+[dependencies]
+zstd = { path = "../.." }

@@ -1,0 +1,529 @@
+// Zstandard (RFC 8878) compression for Pion over the system `libzstd`.
+//
+// One-shot `compress` / `compress_with_window` / `decompress` are stateless and thread-safe.
+// `decompress` takes a hard `max_output`: no frame header is trusted to size an allocation, the
+// output never grows past the limit, and a frame that would exceed it is `OutputLimit`.
+//
+// `Decoder` / `Encoder` are streaming libzstd contexts behind the generation-checked handle
+// table in `native/pion_zstd.c`: the handle is `priv` (callers can neither forge nor read it),
+// every call on one handle is serialized natively, `close` drains calls in flight on other
+// threads first, and every later use returns `ZstdError::BadHandle`. A `Decoder` accepts input
+// cut anywhere, any number of concatenated frames, and gives at most `max_output` bytes per
+// step (backpressure), refusing frames whose window exceeds its `max_window_log`.
+
+extern "C" fn pion_zstd_version() -> Ptr
+extern "C" fn pion_zstd_min_level() -> Int
+extern "C" fn pion_zstd_max_level() -> Int
+extern "C" fn pion_zstd_min_window_log() -> Int
+extern "C" fn pion_zstd_max_window_log() -> Int
+extern "C" fn pion_zstd_compress_bound(len : Int64) -> Int64
+extern "C" fn pion_zstd_free(p : Ptr) -> Unit
+extern "C" fn pion_zstd_compress_leased(
+  src : Ptr,
+  len : Int64,
+  level : Int,
+  window_log : Int,
+  lease : Ptr,
+  data : Ptr,
+) -> Int64
+extern "C" fn pion_zstd_lease_release(lease : Ptr) -> Unit
+extern "C" fn pion_zstd_decompressed_size(src : Ptr, len : Int64, max_output : Int64) -> Int64
+extern "C" fn pion_zstd_decompress_into(src : Ptr, len : Int64, dst : Ptr, cap : Int64) -> Int64
+extern "C" fn pion_zstd_decompress(src : Ptr, len : Int64, max_output : Int64, out : Ptr) -> Int64
+extern "C" fn pion_zstd_decoder_open(max_window_log : Int) -> Int64
+extern "C" fn pion_zstd_decoder_close(dec : Int64) -> Int
+extern "C" fn pion_zstd_decoder_reset(dec : Int64) -> Int
+extern "C" fn pion_zstd_decoder_decompress(
+  dec : Int64,
+  src : Ptr,
+  len : Int64,
+  max_output : Int64,
+  out : Ptr,
+  info : Ptr,
+) -> Int64
+extern "C" fn pion_zstd_decoder_decompress_into(
+  dec : Int64,
+  src : Ptr,
+  len : Int64,
+  dst : Ptr,
+  cap : Int64,
+  info : Ptr,
+) -> Int64
+extern "C" fn pion_zstd_encoder_open(level : Int, window_log : Int) -> Int64
+extern "C" fn pion_zstd_encoder_close(enc : Int64) -> Int
+extern "C" fn pion_zstd_encoder_reset(enc : Int64) -> Int
+extern "C" fn pion_zstd_encoder_compress(enc : Int64, src : Ptr, len : Int64, mode : Int, out : Ptr) -> Int64
+
+/// libzstd's default compression level (also what level 0 means).
+pub let DEFAULT_LEVEL : Int = 3
+
+/// A `Decoder::open` window limit matching libzstd's own default (128 MiB).
+pub let DEFAULT_MAX_WINDOW_LOG : Int = 27
+
+/// The most one `Decoder` step returns, whatever `max_output` asks for (8 MiB).
+pub let STEP_MAX : Int = 8388608
+
+let E_BAD_ARG : Int = -1
+let E_NOMEM : Int = -2
+let E_OUTPUT_LIMIT : Int = -3
+let E_CORRUPT : Int = -4
+let E_TRUNCATED : Int = -5
+let E_WINDOW_TOO_LARGE : Int = -6
+let E_INTERNAL : Int = -7
+let E_BAD_HANDLE : Int = -100
+let E_TABLE_FULL : Int = -101
+let SIZE_UNKNOWN : Int64 = -200L
+
+let STEP_FRAME_FINISHED : Int64 = 1L
+let STEP_HAS_MORE : Int64 = 2L
+
+let MODE_CONTINUE : Int = 0
+let MODE_FLUSH : Int = 1
+let MODE_END : Int = 2
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// A zstd operation failure.
+#derive(Eq)
+pub enum ZstdError {
+  /// NULL data, negative lengths or limits, a level or window log out of range.
+  BadArg
+  /// An allocation failed.
+  NoMemory
+  /// The decompressed data would exceed `max_output`.
+  OutputLimit
+  /// Not a zstd frame, corrupted data, a checksum mismatch, or a header claiming more than the
+  /// input can decode to.
+  Corrupt
+  /// The input ends inside a frame (one-shot `decompress`).
+  Truncated
+  /// The frame's window exceeds the decoder's `max_window_log`.
+  WindowTooLarge
+  /// Any other libzstd error.
+  InternalError
+  /// A closed or foreign handle.
+  BadHandle
+  /// Too many open decoders and encoders.
+  TableFull
+  Other(Int)
+}
+
+fn error_from_status(rc : Int) -> ZstdError {
+  if rc == E_BAD_ARG {
+    ZstdError::BadArg
+  } else if rc == E_NOMEM {
+    ZstdError::NoMemory
+  } else if rc == E_OUTPUT_LIMIT {
+    ZstdError::OutputLimit
+  } else if rc == E_CORRUPT {
+    ZstdError::Corrupt
+  } else if rc == E_TRUNCATED {
+    ZstdError::Truncated
+  } else if rc == E_WINDOW_TOO_LARGE {
+    ZstdError::WindowTooLarge
+  } else if rc == E_INTERNAL {
+    ZstdError::InternalError
+  } else if rc == E_BAD_HANDLE {
+    ZstdError::BadHandle
+  } else if rc == E_TABLE_FULL {
+    ZstdError::TableFull
+  } else {
+    ZstdError::Other(rc)
+  }
+}
+
+/// Decodes a negative native status (`None` for success values).
+pub fn ZstdError::from_status(rc : Int) -> Option[ZstdError] {
+  if rc >= 0 {
+    None
+  } else {
+    Some(error_from_status(rc))
+  }
+}
+
+/// The native status code of this error.
+pub fn ZstdError::status(self : ZstdError) -> Int {
+  match self {
+    BadArg => E_BAD_ARG
+    NoMemory => E_NOMEM
+    OutputLimit => E_OUTPUT_LIMIT
+    Corrupt => E_CORRUPT
+    Truncated => E_TRUNCATED
+    WindowTooLarge => E_WINDOW_TOO_LARGE
+    InternalError => E_INTERNAL
+    BadHandle => E_BAD_HANDLE
+    TableFull => E_TABLE_FULL
+    Other(code) => code
+  }
+}
+
+/// Human-readable description.
+pub fn ZstdError::message(self : ZstdError) -> String {
+  match self {
+    BadArg => "invalid argument"
+    NoMemory => "memory allocation failed"
+    OutputLimit => "decompressed data exceeds max_output"
+    Corrupt => "corrupted or invalid zstd data"
+    Truncated => "input ends inside a zstd frame"
+    WindowTooLarge => "frame window exceeds the decoder's max_window_log"
+    InternalError => "internal zstd error"
+    BadHandle => "closed or invalid zstd handle"
+    TableFull => "too many open zstd decoders and encoders"
+    Other(code) => "zstd error " + code.to_string()
+  }
+}
+
+fn status_unit(rc : Int) -> Result[Unit, ZstdError] {
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+/// Version string of the linked libzstd (for example `1.5.7`).
+pub fn version() -> String {
+  cstr_to_str(pion_zstd_version())
+}
+
+/// The lowest accepted compression level (negative: fastest).
+pub fn min_level() -> Int {
+  pion_zstd_min_level()
+}
+
+/// The highest accepted compression level (22).
+pub fn max_level() -> Int {
+  pion_zstd_max_level()
+}
+
+/// The smallest window log `compress_with_window` / `Encoder::open` / `Decoder::open` accept (10).
+pub fn min_window_log() -> Int {
+  pion_zstd_min_window_log()
+}
+
+/// The largest window log they accept (31 on 64-bit targets).
+pub fn max_window_log() -> Int {
+  pion_zstd_max_window_log()
+}
+
+/// The worst-case compressed size of `len` input bytes.
+pub fn compress_bound(len : Int) -> Result[Int, ZstdError] {
+  let n = pion_zstd_compress_bound(len.to_int64())
+  if n < 0L {
+    Err(error_from_status(n.to_int()))
+  } else {
+    Ok(n.to_int())
+  }
+}
+
+// Takes the `malloc` buffer `pion_zstd_*` left in `cell` (`n` bytes): copies it into `Bytes`,
+// frees it and the cell.
+fn take_output(n : Int64, cell : Ptr) -> Result[Bytes, ZstdError] {
+  let p = ptr_read_ptr(cell, 0L)
+  ptr_free(cell)
+  if n < 0L {
+    pion_zstd_free(p)
+    return Err(error_from_status(n.to_int()))
+  }
+  let out = if n == 0L {
+    Bytes::new(0)
+  } else {
+    bytes_from_ptr(p, n.to_int())
+  }
+  pion_zstd_free(p)
+  Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// One-shot
+// ---------------------------------------------------------------------------------------------
+
+/// Compresses `src` into one frame at `level` (`min_level()..=max_level()`, 0 = default 3). The
+/// frame records its content size. Byte-identical to libzstd's `ZSTD_compress2` at that level.
+pub fn compress(src : Bytes, level : Int) -> Result[Bytes, ZstdError] {
+  compress_with_window(src, level, 0)
+}
+
+/// `compress` with an explicit window log (`min_window_log()..=max_window_log()`; for example
+/// 21 = 2 MiB; 0 keeps the level's window). libzstd still shrinks the window to the input size.
+pub fn compress_with_window(src : Bytes, level : Int, window_log : Int) -> Result[Bytes, ZstdError] {
+  // The frame is copied once, straight out of the pooled context's buffer.
+  let cell = ptr_alloc(16L)
+  let n = pion_zstd_compress_leased(
+    bytes_data_ptr(src),
+    src.length().to_int64(),
+    level,
+    window_log,
+    cell,
+    ptr_offset(cell, 8L),
+  )
+  let _ = src.length()
+  let lease = ptr_read_ptr(cell, 0L)
+  let data = ptr_read_ptr(cell, 8L)
+  ptr_free(cell)
+  let out = if n > 0L {
+    bytes_from_ptr(data, n.to_int())
+  } else {
+    Bytes::new(0)
+  }
+  pion_zstd_lease_release(lease)
+  if n < 0L {
+    Err(error_from_status(n.to_int()))
+  } else {
+    Ok(out)
+  }
+}
+
+/// Decompresses every frame of `src` (skippable frames are skipped), refusing to produce more
+/// than `max_output` bytes (`OutputLimit`): a header claiming more is refused before anything is
+/// allocated, a header claiming more than the input can decode to is `Corrupt`, and frames that
+/// do not record their size are decoded with the output capped at `max_output`.
+pub fn decompress(src : Bytes, max_output : Int) -> Result[Bytes, ZstdError] {
+  if max_output < 0 {
+    return Err(ZstdError::BadArg)
+  }
+  let len = src.length().to_int64()
+  let size = pion_zstd_decompressed_size(bytes_data_ptr(src), len, max_output.to_int64())
+  let _ = src.length()
+  if size >= 0L {
+    // Every frame records its size, within the limit: decode straight into the result.
+    let out = Bytes::new(size.to_int())
+    let n = pion_zstd_decompress_into(bytes_data_ptr(src), len, bytes_data_ptr(out), size)
+    let _ = src.length()
+    let _ = out.length()
+    if n == size {
+      return Ok(out)
+    }
+    if n < 0L {
+      if n.to_int() == E_OUTPUT_LIMIT {
+        return Err(ZstdError::Corrupt)
+      }
+      return Err(error_from_status(n.to_int()))
+    }
+    return Err(ZstdError::Corrupt)
+  }
+  if size != SIZE_UNKNOWN {
+    return Err(error_from_status(size.to_int()))
+  }
+  let cell = ptr_alloc(8L)
+  let n = pion_zstd_decompress(bytes_data_ptr(src), len, max_output.to_int64(), cell)
+  let _ = src.length()
+  take_output(n, cell)
+}
+
+/// The total decompressed size the frames of `src` record (`None` when some frame does not
+/// record it), checked against `max_output` and against what the input can decode to.
+pub fn decompressed_size(src : Bytes, max_output : Int) -> Result[Option[Int], ZstdError] {
+  if max_output < 0 {
+    return Err(ZstdError::BadArg)
+  }
+  let size = pion_zstd_decompressed_size(bytes_data_ptr(src), src.length().to_int64(), max_output.to_int64())
+  let _ = src.length()
+  if size >= 0L {
+    Ok(Some(size.to_int()))
+  } else if size == SIZE_UNKNOWN {
+    Ok(None)
+  } else {
+    Err(error_from_status(size.to_int()))
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streaming decoder
+// ---------------------------------------------------------------------------------------------
+
+/// One `Decoder::decompress_chunk` step.
+pub struct DecodeStep {
+  /// Decompressed bytes (at most the step's `max_output`).
+  pub output : Bytes
+  /// Input bytes consumed; feed the rest (`input[consumed..]`) again.
+  pub consumed : Int
+  /// The decoder stands at a frame boundary: a frame ended in this step and is fully output. A
+  /// step stops at every frame end, so `consumed` marks where the next frame starts.
+  pub frame_finished : Bool
+  /// Output stopped at `max_output` with more pending: call again (with no new input if need be).
+  pub has_more : Bool
+}
+
+/// A streaming zstd decoder. Copies share one native decoder; calls on it are serialized,
+/// `close` waits for calls in flight on other threads, and every later use returns
+/// `Err(BadHandle)`.
+pub val struct Decoder {
+  priv handle : Int64
+}
+
+/// Opens a decoder refusing frames whose window exceeds `1 << max_window_log`
+/// (`min_window_log()..=max_window_log()`; `DEFAULT_MAX_WINDOW_LOG` = 27 is libzstd's default):
+/// the bound on the memory a hostile stream can make it allocate.
+pub fn Decoder::open(max_window_log : Int) -> Result[Decoder, ZstdError] {
+  let h = pion_zstd_decoder_open(max_window_log)
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(Decoder::{ handle: h })
+}
+
+/// Feeds `input[offset, offset + len)` and returns up to `max_output` decompressed bytes (capped
+/// at `STEP_MAX`). Input may be cut anywhere and may hold several frames.
+pub fn Decoder::decompress_range(
+  self : Decoder,
+  input : Bytes,
+  offset : Int,
+  len : Int,
+  max_output : Int,
+) -> Result[DecodeStep, ZstdError] {
+  if offset < 0 || len < 0 || offset > input.length() || len > input.length() - offset || max_output < 0 {
+    return Err(ZstdError::BadArg)
+  }
+  let cell = ptr_alloc(24L)
+  let src = ptr_offset(bytes_data_ptr(input), offset.to_int64())
+  let n = pion_zstd_decoder_decompress(self.handle, src, len.to_int64(), max_output.to_int64(), cell, ptr_offset(cell, 8L))
+  let _ = input.length()
+  let consumed = ptr_read_i64(cell, 8L).to_int()
+  let flags = ptr_read_i64(cell, 16L)
+  match take_output(n, cell) {
+    Ok(out) => Ok(
+      DecodeStep::{
+        output: out,
+        consumed: consumed,
+        frame_finished: (flags & STEP_FRAME_FINISHED) != 0L,
+        has_more: (flags & STEP_HAS_MORE) != 0L,
+      },
+    )
+    Err(e) => Err(e)
+  }
+}
+
+/// Feeds all of `input` (see `decompress_range`).
+pub fn Decoder::decompress_chunk(self : Decoder, input : Bytes, max_output : Int) -> Result[DecodeStep, ZstdError] {
+  self.decompress_range(input, 0, input.length(), max_output)
+}
+
+/// One `Decoder::decompress_into` step.
+pub struct DecodeInfo {
+  /// Bytes written into the caller's buffer.
+  pub produced : Int
+  /// Input bytes consumed; feed the rest again.
+  pub consumed : Int
+  /// As `DecodeStep::frame_finished`.
+  pub frame_finished : Bool
+  /// The output room filled up with more pending.
+  pub has_more : Bool
+}
+
+/// `decompress_range` written straight into `out[out_offset..]` (at most
+/// `out.length() - out_offset` bytes, no `STEP_MAX` cap): no output allocation and no copy.
+pub fn Decoder::decompress_into(
+  self : Decoder,
+  input : Bytes,
+  offset : Int,
+  len : Int,
+  out : Bytes,
+  out_offset : Int,
+) -> Result[DecodeInfo, ZstdError] {
+  if offset < 0 || len < 0 || offset > input.length() || len > input.length() - offset || out_offset < 0 ||
+  out_offset > out.length() {
+    return Err(ZstdError::BadArg)
+  }
+  let cell = ptr_alloc(16L)
+  let src = ptr_offset(bytes_data_ptr(input), offset.to_int64())
+  let dst = ptr_offset(bytes_data_ptr(out), out_offset.to_int64())
+  let n = pion_zstd_decoder_decompress_into(
+    self.handle,
+    src,
+    len.to_int64(),
+    dst,
+    (out.length() - out_offset).to_int64(),
+    cell,
+  )
+  let _ = input.length()
+  let _ = out.length()
+  let consumed = ptr_read_i64(cell, 0L).to_int()
+  let flags = ptr_read_i64(cell, 8L)
+  ptr_free(cell)
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  Ok(
+    DecodeInfo::{
+      produced: n.to_int(),
+      consumed: consumed,
+      frame_finished: (flags & STEP_FRAME_FINISHED) != 0L,
+      has_more: (flags & STEP_HAS_MORE) != 0L,
+    },
+  )
+}
+
+/// Drops any partial frame (after an error, or to start over); the next input starts a frame.
+pub fn Decoder::reset(self : Decoder) -> Result[Unit, ZstdError] {
+  status_unit(pion_zstd_decoder_reset(self.handle))
+}
+
+/// Closes the decoder; later calls on any copy return `Err(BadHandle)`.
+pub fn Decoder::close(self : Decoder) -> Result[Unit, ZstdError] {
+  status_unit(pion_zstd_decoder_close(self.handle))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streaming encoder
+// ---------------------------------------------------------------------------------------------
+
+/// A streaming zstd encoder (frames without a recorded content size). Copies share one native
+/// encoder; calls on it are serialized, `close` waits for calls in flight on other threads, and
+/// every later use returns `Err(BadHandle)`.
+pub val struct Encoder {
+  priv handle : Int64
+}
+
+/// Opens an encoder at `level` (0 = default 3) with `window_log` (0 keeps the level's window).
+pub fn Encoder::open(level : Int, window_log : Int) -> Result[Encoder, ZstdError] {
+  let h = pion_zstd_encoder_open(level, window_log)
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(Encoder::{ handle: h })
+}
+
+fn Encoder::run(self : Encoder, input : Bytes, offset : Int, len : Int, mode : Int) -> Result[Bytes, ZstdError] {
+  if offset < 0 || len < 0 || offset > input.length() || len > input.length() - offset {
+    return Err(ZstdError::BadArg)
+  }
+  let cell = ptr_alloc(8L)
+  let src = ptr_offset(bytes_data_ptr(input), offset.to_int64())
+  let n = pion_zstd_encoder_compress(self.handle, src, len.to_int64(), mode, cell)
+  let _ = input.length()
+  take_output(n, cell)
+}
+
+/// Compresses `input[offset, offset + len)`, returning whatever compressed bytes are ready
+/// (often none until a block fills).
+pub fn Encoder::compress_range(self : Encoder, input : Bytes, offset : Int, len : Int) -> Result[Bytes, ZstdError] {
+  self.run(input, offset, len, MODE_CONTINUE)
+}
+
+/// Compresses all of `input` (see `compress_range`).
+pub fn Encoder::compress_chunk(self : Encoder, input : Bytes) -> Result[Bytes, ZstdError] {
+  self.run(input, 0, input.length(), MODE_CONTINUE)
+}
+
+/// Ends the current block: everything fed so far becomes decodable from the bytes returned.
+pub fn Encoder::flush(self : Encoder) -> Result[Bytes, ZstdError] {
+  self.run(Bytes::new(0), 0, 0, MODE_FLUSH)
+}
+
+/// Ends the frame and returns its last bytes; the next input starts a new frame.
+pub fn Encoder::finish(self : Encoder) -> Result[Bytes, ZstdError] {
+  self.run(Bytes::new(0), 0, 0, MODE_END)
+}
+
+/// Drops any partial frame; the next input starts a new frame.
+pub fn Encoder::reset(self : Encoder) -> Result[Unit, ZstdError] {
+  status_unit(pion_zstd_encoder_reset(self.handle))
+}
+
+/// Closes the encoder; later calls on any copy return `Err(BadHandle)`.
+pub fn Encoder::close(self : Encoder) -> Result[Unit, ZstdError] {
+  status_unit(pion_zstd_encoder_close(self.handle))
+}

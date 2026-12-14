@@ -6,7 +6,7 @@
 ///|        shell_e2e quic-dgram <x25519|x25519mlkem768> <count> <rebind_at> <echo_bytes>
 ///|        shell_e2e relay-pipeline <messages> <size>
 ///|        shell_e2e storage <state_dir> <opus_corpus>
-///|        shell_e2e protocols
+///|        shell_e2e protocols <state_dir>
 ///|        shell_e2e serve [port]
 ///|        shell_e2e connect <port> <group> <upload> <datagrams> <rebind_at> <echo_bytes>
 
@@ -35,7 +35,7 @@ pub fn main(world : World) -> Int {
   } else if cmd == "storage" {
     storage_pipeline(world, if args.length() > 2 { args[2] } else { "." }, if args.length() > 3 { args[3] } else { "" })
   } else if cmd == "protocols" {
-    protocols(world)
+    protocols(world, if args.length() > 2 { args[2] } else { "." })
   } else if cmd == "serve" {
     run_server(world, arg_int(args, 2, 0))
   } else if cmd == "connect" {

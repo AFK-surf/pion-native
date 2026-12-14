@@ -18,8 +18,9 @@ same() { # name, then the command line both implementations run
   sed "s/^/  /" "$OUT_DIR/p.out"
   echo "OK   $name (pion and rust stdout identical)"
 }
-echo "==> Discovery / device protocols (Pion: mdns, mainline_dht, adb_proto)"
-"$P" protocols
+echo "==> Discovery, device, identity and local-system round trips (Pion only)"
+mkdir -p "$OUT_DIR/state-proto"
+"$P" protocols "$OUT_DIR/state-proto"
 for g in x25519 x25519mlkem768; do
   same "quic-stream $g 4 MiB" quic-stream "$g" 4194304
 done

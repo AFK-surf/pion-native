@@ -121,17 +121,17 @@ Android amalgamation support landed in **v0.3.0** (`[link.android]`). A host-pro
 
 ## End-to-End Shell Stack (`bench/shell_e2e`)
 
-All five packages, together with the `pion-packages` protocol stacks (`quic`, `tls13`, `zstd`, `http1`, `websocket`, `iroh_relay`, `mdns`, `mainline_dht`, `adb_proto`), run in one Pion program on real UDP sockets, files, SQLite and libopus. The same program is measured head to head against a Rust `--release` (fat LTO) twin: `noq-proto` + `noq-udp` + `rustls`, libzstd, `httparse` + `tungstenite`, `rusqlite`, `std::fs` + `libc`, `opus-rs` and `netwatch`. Every run's stdout must be byte-identical across the two.
+All seven packages, together with the `pion-packages` protocol stacks (`quic`, `tls13`, `crypto_accel`, `zstd`, `http1`, `websocket`, `iroh_relay`, `iroh_endpoint`, `disco`, `stun`, `portmapper`, `mdns`, `mainline_dht`, `adb_proto`, `updater`) at their latest tags and the standard library's `json`, run in one Pion program on real UDP sockets, files, SQLite, libopus and the system audio and keychain libraries, with no duplicate package copies (`W_DUPLICATE_PACKAGE` / `W_STD_DUPLICATE`: 0). The same program is measured head to head against a Rust `--release` (fat LTO) twin: `noq-proto` + `noq-udp` + `rustls`, libzstd, `httparse` + `tungstenite`, `rusqlite`, `std::fs` + `libc`, `opus-rs` and `netwatch`. Every run's stdout must be byte-identical across the two.
 
 Real-UDP QUIC interop passes in both directions, Pion client with Rust server and Rust client with Pion server, over X25519 and X25519MLKEM768. Each run covers a zstd stream upload, DATAGRAM echoes across a NAT rebinding, and an echo stream after the migration.
 
-Results on macOS ARM64 (Apple M5 Max, shared host), Pion compared with Rust (above 1.00x means Pion is faster or smaller):
+Results on macOS ARM64 (Apple M5 Max, shared host, `pionc` at `AFK-surf/pion@974cc451`), Pion compared with Rust (above 1.00x means Pion is faster or smaller):
 
-| | stripped executable | peak RSS | CPU time |
-| --- | --- | --- | --- |
-| Pion vs Rust | 1.40 MiB vs 4.29 MiB (67% smaller) | 27–57% lower on every workload | 1.00x on storage + media, 0.95x on DATAGRAM + migration, 0.68–0.73x on zstd/QUIC/relay pipelines |
+| | stripped executable | peak RSS | CPU time | wall time |
+| --- | --- | --- | --- | --- |
+| Pion vs Rust | 1.60 MiB vs 4.29 MiB (63% smaller) | 17% lower to 8% higher (+4.2 MiB fixed cost of the audio and keychain frameworks) | 1.17x–1.56x on all five workloads | 1.11x–1.55x on four, 0.98x on DATAGRAM + migration |
 
-The pipelines trail Rust mostly because Pion's streaming SHA-256 is pure software, and because Pion's zstd compresses less at the same level. Full tables, root causes and reproduction commands are in [`bench/shell_e2e/README.md`](bench/shell_e2e/README.md).
+Streaming SHA-256 now runs on the ARMv8 SHA-256 instructions (`crypto_accel::Sha256Accel`); with the pure-Pion hasher the same pipelines ran at 0.69x–0.74x of Rust's CPU time. Full tables, before/after numbers, root causes and reproduction commands are in [`bench/shell_e2e/README.md`](bench/shell_e2e/README.md).
 
 ## Development & Verification
 

@@ -11,8 +11,8 @@ subdir = "packages/adb_proto"
 [[package]]
 name = "asn1"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.3"
-rev = "4ab61c36a5ed613c5f84fcc8bd85af59d8a906c2"
+ref = "tag:tls13-v0.6.5"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
 subdir = "packages/asn1"
 
 [[package]]
@@ -25,15 +25,15 @@ subdir = "packages/base64"
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto-v0.8.2"
-rev = "cd9c2a6abf77496303b2a41395f2335115031dbb"
+ref = "tag:crypto-v0.8.3"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
 subdir = "packages/crypto"
 
 [[package]]
 name = "crypto_accel"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto_accel-v0.1.6"
-rev = "4ab61c36a5ed613c5f84fcc8bd85af59d8a906c2"
+ref = "tag:crypto_accel-v0.1.7"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
 subdir = "packages/crypto_accel"
 
 [[package]]
@@ -123,8 +123,8 @@ subdir = "packages/stun"
 [[package]]
 name = "tls13"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:tls13-v0.6.4"
-rev = "4ab61c36a5ed613c5f84fcc8bd85af59d8a906c2"
+ref = "tag:tls13-v0.6.5"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
 subdir = "packages/tls13"
 
 [[package]]

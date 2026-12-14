@@ -922,11 +922,12 @@ typedef struct sbuf {
 } sbuf_t;
 
 static int sb_reserve(sbuf_t *b, size_t extra) {
-    if (b->len + extra + 1 <= b->cap) {
-        return 1;
-    }
+    // Overflow check first: `b->len + extra + 1` below must not wrap.
     if (extra > SIZE_MAX - b->len - 1) {
         return 0;
+    }
+    if (b->len + extra + 1 <= b->cap) {
+        return 1;
     }
     size_t cap = b->cap == 0 ? 256 : b->cap;
     while (cap < b->len + extra + 1) {
@@ -3734,7 +3735,10 @@ int32_t pion_fs_ops_clone_file(const char *from, int64_t from_len, const char *t
         return t_st;
     }
     int32_t rc = 0;
-    HANDLE src = CreateFileW(f, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    // FILE_FLAG_BACKUP_SEMANTICS lets a directory source open so check_reg_h reports it as
+    // IS_DIR (as on POSIX) instead of CreateFileW failing with ACCESS_DENIED.
+    HANDLE src = CreateFileW(f, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (src == INVALID_HANDLE_VALUE) {
         rc = last_win();
         free(f);

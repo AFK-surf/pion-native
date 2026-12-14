@@ -16,6 +16,7 @@ Official cross-platform native/FFI runtime bridge packages for [Pion](https://gi
 | [`udp`](packages/udp) | `0.1.0` | MIT | QUIC-grade non-blocking UDP sockets: ECN, DSCP, destination address / interface reporting, source address selection, Linux GSO/GRO + `recvmmsg`/`sendmmsg`, Apple `sendmsg_x`/`recvmsg_x`, Windows `WSASendMsg`/`WSARecvMsg` |
 | [`netwatch`](packages/netwatch) | `0.1.0` | MIT | Network interface snapshots (flags, MAC, IPv4/IPv6 prefixes, IPv6 scope ids and address flags), default route and gateway, and handle-based change monitoring: Linux netlink, BSD/Darwin `getifaddrs` + `PF_ROUTE`, Windows IP Helper (no WMI) |
 | [`fs_ops`](packages/fs_ops) | `0.1.0` | MIT | OS filesystem primitives: root-confined no-follow I/O (`openat` + `O_NOFOLLOW`), crash-safe atomic writes, no-replace publish (`renameatx_np` / `renameat2`), `flock` / `LockFileEx` locks, copy-on-write clones (`clonefile` / `FICLONE`), positional streaming handles, in-place log rotation, metadata, links, timestamps, OS random bytes |
+| [`opus`](packages/opus) | `0.1.0` | MIT | Opus (RFC 6716) over the system `libopus`: stateful decoders (PCM16 / float, allocation-free reused-buffer decode, loss concealment, in-band FEC, `reset`), stateless packet inspection, and an encoder (VoIP / audio / restricted low-delay, bitrate, bandwidth, FEC, DTX) |
 
 ## Quick Start
 
@@ -72,6 +73,15 @@ fn run_example() -> Result[Int64, sqlite::SqliteError] {
 | **Windows** (`[link.windows]`) | `libs = ["winsqlite3"]` | Built-in `winsqlite3.dll` (Windows 10+) and Windows SDK import library (Windows CI verification planned in v0.2.0) |
 | **Android** (planned v0.2.0) | — | The Android NDK does not ship a public `libsqlite3` for apps. Future Android support will bundle the SQLite C amalgamation (`sqlite3.c`) under `[link.android]` as an opt-in source unit. |
 
+`packages/opus` links the system `libopus` (1.1 or later; tested with 1.4 and 1.6.1):
+
+| Target | Link config | System requirement |
+| --- | --- | --- |
+| **Linux** (`[link.linux]`) | `libs = ["opus", "pthread"]` | `apt install libopus-dev` / `dnf install opus-devel` / `apk add opus-dev` |
+| **macOS** (`[link.macos]`) | `libs = ["opus"]`, Homebrew include / library paths (`/opt/homebrew`, `/usr/local`) | `brew install opus` |
+| **iOS** (`[link.ios]`) | `libs = ["opus"]` | A `libopus` built for the device / simulator SDK on the library search path |
+| **Windows** (`[link.windows]`) | `libs = ["opus"]` | `opus.lib` / `opus.dll` (for example `vcpkg install opus`) on the include and library paths |
+
 ## Scope & Migration Boundary (v0.1.0)
 
 `packages/sqlite` **v0.1.0** is a clean standalone runtime binding linking system `-lsqlite3` (Linux/macOS/iOS) and `winsqlite3` (Windows). It is **not** a drop-in replacement for:
@@ -95,16 +105,12 @@ A host-provided SQLite link mode (omitting `-lsqlite3` when the host binary alre
 pionc fmt --check .
 pionc check --json .
 pionc test --json .
-cc -std=c11 -O2 -Wall -Wextra -Werror packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_test && /tmp/pion_sqlite_test
-cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_asan && /tmp/pion_sqlite_asan
-cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_tsan && /tmp/pion_sqlite_tsan
-cc -std=c11 -O2 -Wall -Wextra -Werror packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c -lpthread -o /tmp/pion_netwatch_test && /tmp/pion_netwatch_test
-cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c -lpthread -o /tmp/pion_netwatch_asan && /tmp/pion_netwatch_asan
-cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c -lpthread -o /tmp/pion_netwatch_tsan && /tmp/pion_netwatch_tsan
-cc -std=c11 -O2 -Wall -Wextra -Werror packages/fs_ops/native/pion_fs_ops.c packages/fs_ops/native/pion_fs_ops_test.c -lpthread -o /tmp/pion_fs_ops_test && /tmp/pion_fs_ops_test
-cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined packages/fs_ops/native/pion_fs_ops.c packages/fs_ops/native/pion_fs_ops_test.c -lpthread -o /tmp/pion_fs_ops_asan && /tmp/pion_fs_ops_asan
-cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/fs_ops/native/pion_fs_ops.c packages/fs_ops/native/pion_fs_ops_test.c -lpthread -o /tmp/pion_fs_ops_tsan && /tmp/pion_fs_ops_tsan
+sh scripts/c-suite.sh            # every package's C11 test: -O2 -Werror, ASan+UBSan, TSan (in parallel)
+pionc run packages/sqlite/e2e/threads
+pionc run packages/udp/e2e/threads
+pionc run packages/netwatch/e2e/threads
 pionc run packages/fs_ops/e2e/threads
+pionc run packages/opus/e2e/threads
 ```
 
 ## License

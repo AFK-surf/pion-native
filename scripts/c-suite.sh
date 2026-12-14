@@ -1,0 +1,82 @@
+#!/bin/sh
+# Builds and runs every package's standalone C11 test (`packages/<pkg>/native/pion_<pkg>_test.c`)
+# three ways, all in parallel: `-O2 -Wall -Wextra -Werror`, ASan+UBSan
+# (`-fno-sanitize-recover=undefined`) and TSan. Exits non-zero if any build or run fails and
+# prints the log of each failure.
+#
+#   sh scripts/c-suite.sh [pkg ...]        (default: every package)
+#
+# libopus is found with pkg-config (Linux) or under `brew --prefix` (macOS). On Linux, TSan runs
+# under `setarch -R` when available (high mmap ASLR entropy breaks TSan's shadow mapping).
+# Binaries and logs live in a fresh temporary directory, removed on success.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+CC=${CC:-cc}
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
+PKGS=${*:-"sqlite udp netwatch fs_ops opus"}
+
+OS=$(uname -s)
+if [ "$OS" = Darwin ]; then
+  BREW=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
+  OPUS_FLAGS="-I$BREW/include -L$BREW/lib -lopus"
+else
+  OPUS_FLAGS=$(pkg-config --cflags --libs opus 2>/dev/null || echo "-lopus")
+fi
+TSAN_RUN=""
+if [ "$OS" = Linux ] && command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
+  TSAN_RUN="setarch $(uname -m) -R"
+fi
+
+libs_for() {
+  case "$1" in
+    sqlite) echo "-lsqlite3 -lpthread" ;;
+    opus) echo "$OPUS_FLAGS -lm -lpthread" ;;
+    *) echo "-lpthread" ;;
+  esac
+}
+
+run_one() { # pkg variant flags...
+  pkg=$1
+  variant=$2
+  shift 2
+  bin="$WORK/${pkg}_$variant"
+  log="$bin.log"
+  src="$ROOT/packages/$pkg/native"
+  runner=""
+  if [ "$variant" = tsan ]; then
+    runner=$TSAN_RUN
+  fi
+  # shellcheck disable=SC2046 # word-split flag lists on purpose
+  if $CC -std=c11 "$@" -Wall -Wextra -Werror "$src/pion_$pkg.c" "$src/pion_${pkg}_test.c" \
+    $(libs_for "$pkg") -o "$bin" >"$log" 2>&1 && $runner "$bin" >>"$log" 2>&1; then
+    echo "ok   $pkg $variant: $(tail -n 1 "$log")"
+  else
+    echo "FAIL $pkg $variant" >"$bin.failed"
+    echo "FAIL $pkg $variant"
+  fi
+}
+
+T0=$(date +%s)
+pids=""
+for pkg in $PKGS; do
+  run_one "$pkg" o2 -O2 &
+  pids="$pids $!"
+  run_one "$pkg" asan -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined &
+  pids="$pids $!"
+  run_one "$pkg" tsan -O1 -g -fsanitize=thread &
+  pids="$pids $!"
+done
+for p in $pids; do
+  wait "$p"
+done
+echo "C suite: $(( $(date +%s) - T0 ))s"
+if ls "$WORK"/*.failed >/dev/null 2>&1; then
+  for f in "$WORK"/*.failed; do
+    echo "==== $(cat "$f") ===="
+    cat "${f%.failed}.log"
+  done
+  rm -rf "$WORK"
+  exit 1
+fi
+rm -rf "$WORK"

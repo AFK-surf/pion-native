@@ -1,0 +1,244 @@
+///| Multi-threaded end-to-end check for `packages/opus` (tests have no `World`, so this runs as a
+///| program): 8 threads decode the AudioToolbox vectors through one shared decoder with
+///| `decode_pcm16_status` (and `reset` now and then) while a ninth thread closes it, over 20
+///| rounds; then 8 threads each decode through a private decoder and must produce identical
+///| PCM; then 8 threads churn decoders and encoders open and closed. Exits 0 when every shared
+///| call returned a whole frame (960) or `BadHandle`, nothing else, and every private output
+///| matched.
+///|
+///|   pionc run packages/opus/e2e/threads
+
+import "opus"
+
+let THREADS : Int = 8
+let ROUNDS : Int = 20
+let PER_THREAD : Int = 400
+
+fn hexval(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else {
+    c - 87
+  }
+}
+
+fn unhex(s : String) -> Bytes {
+  let src = s.to_bytes()
+  let n = src.length() / 2
+  let out = Bytes::new(n)
+  for i in 0..<n {
+    out[i] = (hexval(src[2 * i].to_int()) * 16 + hexval(src[2 * i + 1].to_int())).to_byte()
+  }
+  out
+}
+
+fn tone_opus(i : Int) -> Bytes {
+  if i == 0 {
+    unhex(
+      "fc7efcfac83adf72422eb70639fd4e7994094ff81dca24140fcda72ab2837dafcb307757fd6f158807f14e5e02ba87d1" +
+      "08d7bd98511d4749ba09a54029f42122017d75bb3f223221c5fca7b5cd5d7ea2a96148eb32fcc8e81946df99d205a49c" +
+      "d119fd285e189d81b698fe1eb8a4cea59aa6b594d60479250ecd7fcc39e8231dde329ac910ad059cc974b3dc9f2151d6" +
+      "05aa2169f84ff7e1dbc00263e2c45f6243d8dad8ff115909f7c119fc6f003690930e4f7b70a549bf3fb41999da21cfa2" +
+      "21cfa7445c5eea9f2dea8d6e4752a3a16abe4752a77619af9e3f8443068d0e8f4b3b67e429ea271c65f49d1280a1f826" +
+      "b8a6e4235d037e42f70b1b3def726cd85c5675900040f45954157bb1fed63d34848eb0c9061d95fa530354ab8f281430" +
+      "570d47f20f2e1ce4b8379de776c5758efa3b17e75eb7df13019e2eb8127e",
+    )
+  } else if i == 1 {
+    unhex(
+      "fcf01f552abac40cb85b1b9c453ab1c5c0efde6ee2a4abc433f8c758944a04de36245ed4673c74936b45224cd6674e8e" +
+      "979829b7673b8ee8d5faae9dfb85461dc85db4fcfe1ca13bf53a8e7d455427f10b9283f4e3969eaca97907055f74b4f3" +
+      "c68af224684fcea74a70759c10ce055a78da40cfe736edb1f06af2e1516d9c9b0596688961e12b253da1eb5255a67bb0" +
+      "7d1b5bd61e2b25abbaab1cc4eed48e12cce89ccbf893d75f050cbf06e645c0d5cc8e",
+    )
+  } else if i == 2 {
+    unhex(
+      "fcf0533d61b4ccf9c20a05dd48d2b7a632b6b587bf7509d2330cbf4df6837f3fff1a8f72494cb696db3b4f99658c1997" +
+      "d9a4ad792c6ad90573eb04a8ba81ea16e73fe342e66946a731490469fd67f67cb28038aab73f603d03c51d9eba899826" +
+      "c31d1240e44aeb48a68649472d543c2b233cdd6908a1968506aaaa461321ac70e71855735019314fde063951e507e1f3" +
+      "3e5883ba01f68ff0e094dde1ec8e",
+    )
+  } else {
+    unhex(
+      "fced3cd57d7aa6a3555bbe8628998d7798b5f24ff8b642112c57c81112f8b2b55d3d49112fd2e45042ae08e20c311cc5" +
+      "d634041eb70f9edee772340f4c0c4b37067ffc0378b1e7934408b5f67f1c18a2704671798a125eadce7ee7f637212681" +
+      "3aa7441d008cf744241e40631cbed650ac8ed66b3172863ef769665807743a9e63409d45846a5361e3926ce68773ceb4" +
+      "a34ff103e65fda8b9c924ae4d77c8e",
+    )
+  }
+}
+
+// Decodes the vectors PER_THREAD times through a private decoder (reset every 64 packets) and
+// returns a checksum of the PCM (`None` on any failure).
+fn private_sum() -> Option[Int] {
+  let packets = [tone_opus(0), tone_opus(1), tone_opus(2), tone_opus(3)]
+  let out = Bytes::new(960 * 2 * 2)
+  let dec = match opus::OpusDecoder::new(48000, 2) {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let mut sum = 17
+  for i in 0..<PER_THREAD {
+    if i % 64 == 0 {
+      let _ = dec.reset()
+    }
+    let p = packets[i % 4]
+    if dec.decode_pcm16_status(p, 0, p.length(), out, false) != 960 {
+      return None
+    }
+    let mut k = 0
+    while k < 3840 {
+      sum = (sum * 31 + out[k].to_int()) & 1073741823
+      k = k + 61
+    }
+  }
+  match dec.close() {
+    Ok(_) => Some(sum)
+    Err(_) => None
+  }
+}
+
+fn fail(world : World, msg : String) -> Int {
+  io_eprintln(world, "opus e2e/threads: " + msg)
+  1
+}
+
+pub fn main(world : World) -> Int {
+  let bad = AtomicInt::new(0)
+  let closed_seen = AtomicInt::new(0)
+  let decoded = AtomicInt::new(0)
+  for round in 0..<ROUNDS {
+    let d = match opus::OpusDecoder::new(48000, 2) {
+      Ok(x) => x
+      Err(e) => return fail(world, e.message())
+    }
+    let started = AtomicInt::new(0)
+    scope(world, fn(sc : Scope) -> Unit {
+      for t in 0..<THREADS {
+        spawn(sc, fn() -> Unit {
+          let packets = [tone_opus(0), tone_opus(1), tone_opus(2), tone_opus(3)]
+          let out = Bytes::new(960 * 2 * 2)
+          let _ = started.fetch_add(1)
+          for i in 0..<PER_THREAD {
+            let p = packets[(i + t) % 4]
+            let n = d.decode_pcm16_status(p, 0, p.length(), out, false)
+            if n == 960 {
+              let _ = decoded.fetch_add(1)
+            } else if n == opus::OpusError::BadHandle.status() {
+              let _ = closed_seen.fetch_add(1)
+            } else {
+              let _ = bad.fetch_add(1)
+            }
+            if i % 50 == 0 {
+              match d.reset() {
+                Ok(_) => ()
+                Err(e) => {
+                  if e != opus::OpusError::BadHandle {
+                    let _ = bad.fetch_add(1)
+                  }
+                }
+              }
+            }
+          }
+        })
+      }
+      spawn(sc, fn() -> Unit {
+        while started.load() < THREADS {
+        }
+        // Close at a different point each round (after a few decodes of its own).
+        let p = tone_opus(0)
+        let out = Bytes::new(960 * 2 * 2)
+        for _ in 0..<(40 + round * 20) {
+          let _ = d.decode_pcm16_status(p, 0, p.length(), out, false)
+        }
+        match d.close() {
+          Ok(_) => ()
+          Err(_) => {
+            let _ = bad.fetch_add(1)
+          }
+        }
+      })
+    })
+    match d.close() {
+      Ok(_) => {
+        let _ = bad.fetch_add(1)
+      }
+      Err(e) => {
+        if e != opus::OpusError::BadHandle {
+          let _ = bad.fetch_add(1)
+        }
+      }
+    }
+  }
+  if bad.load() != 0 {
+    return fail(world, "shared decoder: " + bad.load().to_string() + " unexpected results")
+  }
+  io_println(
+    world,
+    "shared decoder + concurrent close: " + ROUNDS.to_string() + " rounds ok (" + decoded.load().to_string() +
+    " frames, " + closed_seen.load().to_string() + " BadHandle after close)",
+  )
+
+  // Private decoders on every thread produce the PCM a single-threaded decoder does.
+  let reference = match private_sum() {
+    Some(v) => v
+    None => return fail(world, "reference decode failed")
+  }
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<THREADS {
+      spawn(sc, fn() -> Unit {
+        match private_sum() {
+          Some(v) => {
+            if v != reference {
+              let _ = bad.fetch_add(1)
+            }
+          }
+          None => {
+            let _ = bad.fetch_add(1)
+          }
+        }
+      })
+    }
+  })
+  if bad.load() != 0 {
+    return fail(world, "private decoders: " + bad.load().to_string() + " threads differ or failed")
+  }
+  io_println(world, "private decoders: " + THREADS.to_string() + " threads, identical PCM")
+
+  // Open / close churn of decoders and encoders across threads.
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<THREADS {
+      spawn(sc, fn() -> Unit {
+        for i in 0..<200 {
+          if i % 2 == 0 {
+            match opus::OpusDecoder::new(16000, 1) {
+              Ok(x) => {
+                if x.close() != Ok(()) {
+                  let _ = bad.fetch_add(1)
+                }
+              }
+              Err(_) => {
+                let _ = bad.fetch_add(1)
+              }
+            }
+          } else {
+            match opus::OpusEncoder::new(16000, 1, opus::Application::Voip) {
+              Ok(x) => {
+                if x.close() != Ok(()) {
+                  let _ = bad.fetch_add(1)
+                }
+              }
+              Err(_) => {
+                let _ = bad.fetch_add(1)
+              }
+            }
+          }
+        }
+      })
+    }
+  })
+  if bad.load() != 0 {
+    return fail(world, "churn: " + bad.load().to_string() + " failures")
+  }
+  io_println(world, "open/close churn: " + THREADS.to_string() + " threads x 200 ok")
+  0
+}

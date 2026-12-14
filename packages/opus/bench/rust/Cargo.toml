@@ -1,0 +1,16 @@
+[package]
+name = "opus_bench_rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+opus-rs = "=0.1.42"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

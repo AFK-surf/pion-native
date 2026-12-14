@@ -1,0 +1,25 @@
+[package]
+name = "opus"
+version = "0.1.0"
+license = "MIT"
+description = "Opus (RFC 6716) audio decoding and encoding for Pion over the system libopus: PCM16/float decode, PLC, FEC, packet inspection"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_opus.c"]
+libs = ["opus", "pthread"]
+
+[link.macos]
+c_sources = ["native/pion_opus.c"]
+cc_flags = ["-I/opt/homebrew/include", "-I/usr/local/include"]
+search_paths = ["/opt/homebrew/lib", "/usr/local/lib"]
+libs = ["opus"]
+
+[link.ios]
+c_sources = ["native/pion_opus.c"]
+libs = ["opus"]
+
+[link.windows]
+c_sources = ["native/pion_opus.c"]
+libs = ["opus"]

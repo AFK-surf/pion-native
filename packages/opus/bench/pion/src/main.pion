@@ -1,0 +1,302 @@
+///| Head-to-head benchmark for `packages/opus` (the pure-Rust `opus-rs 0.1.42` twin lives in
+///| `../rust` and decodes the same corpus the same way).
+///|
+///| usage: opus_bench corpus <out>                       write the shared packet corpus
+///|        opus_bench decode <corpus> <packets> <pcm>    decode_float_status into one buffer
+///|        opus_bench decode16 <corpus> <packets> <pcm>  decode_pcm16_status into one buffer
+///|
+///| The corpus is real 48 kHz stereo 20 ms packets as `u16 LE length + packet` records: the four
+///| AudioToolbox vectors, then one libopus encoder's stream of a two-tone signal with a sweep
+///| moving through CELT (64 and 128 kbit/s), Hybrid (32 kbit/s fullband voice) and SILK
+///| (24 kbit/s wideband voice), 100 packets each.
+///| `decode*` decodes `packets` packets cycling through the corpus with one decoder and one
+///| reused output buffer, writes the PCM of the first pass to `pcm` (f32 / i16 LE interleaved),
+///| prints packet and sample counts on stdout and one JSON timing object on stderr.
+
+import "opus"
+
+let FRAME : Int = 960
+
+fn die(world : World, msg : String) -> Int {
+  io_eprintln(world, "opus_bench: " + msg)
+  2
+}
+
+fn hexval(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else {
+    c - 87
+  }
+}
+
+fn unhex(s : String) -> Bytes {
+  let src = s.to_bytes()
+  let n = src.length() / 2
+  let out = Bytes::new(n)
+  for i in 0..<n {
+    out[i] = (hexval(src[2 * i].to_int()) * 16 + hexval(src[2 * i + 1].to_int())).to_byte()
+  }
+  out
+}
+
+fn tone_opus(i : Int) -> Bytes {
+  if i == 0 {
+    unhex(
+      "fc7efcfac83adf72422eb70639fd4e7994094ff81dca24140fcda72ab2837dafcb307757fd6f158807f14e5e02ba87d1" +
+      "08d7bd98511d4749ba09a54029f42122017d75bb3f223221c5fca7b5cd5d7ea2a96148eb32fcc8e81946df99d205a49c" +
+      "d119fd285e189d81b698fe1eb8a4cea59aa6b594d60479250ecd7fcc39e8231dde329ac910ad059cc974b3dc9f2151d6" +
+      "05aa2169f84ff7e1dbc00263e2c45f6243d8dad8ff115909f7c119fc6f003690930e4f7b70a549bf3fb41999da21cfa2" +
+      "21cfa7445c5eea9f2dea8d6e4752a3a16abe4752a77619af9e3f8443068d0e8f4b3b67e429ea271c65f49d1280a1f826" +
+      "b8a6e4235d037e42f70b1b3def726cd85c5675900040f45954157bb1fed63d34848eb0c9061d95fa530354ab8f281430" +
+      "570d47f20f2e1ce4b8379de776c5758efa3b17e75eb7df13019e2eb8127e",
+    )
+  } else if i == 1 {
+    unhex(
+      "fcf01f552abac40cb85b1b9c453ab1c5c0efde6ee2a4abc433f8c758944a04de36245ed4673c74936b45224cd6674e8e" +
+      "979829b7673b8ee8d5faae9dfb85461dc85db4fcfe1ca13bf53a8e7d455427f10b9283f4e3969eaca97907055f74b4f3" +
+      "c68af224684fcea74a70759c10ce055a78da40cfe736edb1f06af2e1516d9c9b0596688961e12b253da1eb5255a67bb0" +
+      "7d1b5bd61e2b25abbaab1cc4eed48e12cce89ccbf893d75f050cbf06e645c0d5cc8e",
+    )
+  } else if i == 2 {
+    unhex(
+      "fcf0533d61b4ccf9c20a05dd48d2b7a632b6b587bf7509d2330cbf4df6837f3fff1a8f72494cb696db3b4f99658c1997" +
+      "d9a4ad792c6ad90573eb04a8ba81ea16e73fe342e66946a731490469fd67f67cb28038aab73f603d03c51d9eba899826" +
+      "c31d1240e44aeb48a68649472d543c2b233cdd6908a1968506aaaa461321ac70e71855735019314fde063951e507e1f3" +
+      "3e5883ba01f68ff0e094dde1ec8e",
+    )
+  } else {
+    unhex(
+      "fced3cd57d7aa6a3555bbe8628998d7798b5f24ff8b642112c57c81112f8b2b55d3d49112fd2e45042ae08e20c311cc5" +
+      "d634041eb70f9edee772340f4c0c4b37067ffc0378b1e7934408b5f67f1c18a2704671798a125eadce7ee7f637212681" +
+      "3aa7441d008cf744241e40631cbed650ac8ed66b3172863ef769665807743a9e63409d45846a5361e3926ce68773ceb4" +
+      "a34ff103e65fda8b9c924ae4d77c8e",
+    )
+  }
+}
+
+let PI : Double = 3.141592653589793
+
+fn sin(x0 : Double) -> Double {
+  let two_pi = 2.0 * PI
+  let k = (x0 / two_pi).to_int64()
+  let mut x = x0 - k.to_double() * two_pi
+  if x > PI {
+    x = x - two_pi
+  }
+  if x < -PI {
+    x = x + two_pi
+  }
+  let x2 = x * x
+  let mut term = x
+  let mut sum = x
+  let mut n = 1
+  while n < 13 {
+    term = -term * x2 / ((2 * n).to_double() * (2 * n + 1).to_double())
+    sum = sum + term
+    n = n + 1
+  }
+  sum
+}
+
+fn round_int(x : Double) -> Int {
+  if x >= 0.0 {
+    (x + 0.5).to_int()
+  } else {
+    -((-x + 0.5).to_int())
+  }
+}
+
+// One 20 ms stereo frame of the signal starting at sample `start`: 440 Hz + a 200..4000 Hz sweep
+// on the left, 660 Hz + 3 kHz on the right.
+fn signal_frame(start : Int) -> Bytes {
+  let out = Bytes::new(FRAME * 4)
+  for i in 0..<FRAME {
+    let n = start + i
+    let t = n.to_double() / 48000.0
+    let sweep = 200.0 + 3800.0 * ((n % 96000).to_double() / 96000.0)
+    let l = 0.3 * sin(2.0 * PI * 440.0 * t) + 0.15 * sin(2.0 * PI * sweep * t)
+    let r = 0.25 * sin(2.0 * PI * 660.0 * t) + 0.05 * sin(2.0 * PI * 3000.0 * t)
+    let lv = round_int(32767.0 * l)
+    let rv = round_int(32767.0 * r)
+    out[4 * i] = (lv & 255).to_byte()
+    out[4 * i + 1] = ((lv >> 8) & 255).to_byte()
+    out[4 * i + 2] = (rv & 255).to_byte()
+    out[4 * i + 3] = ((rv >> 8) & 255).to_byte()
+  }
+  out
+}
+
+fn append(sb : Array[Bytes], p : Bytes) -> Unit {
+  let rec = Bytes::new(2 + p.length())
+  rec[0] = (p.length() & 255).to_byte()
+  rec[1] = ((p.length() >> 8) & 255).to_byte()
+  for i in 0..<p.length() {
+    rec[2 + i] = p[i]
+  }
+  sb.push(rec)
+}
+
+// One encoder through four phases of 100 packets each, switching the way a live stream does
+// (the encoder signals each mode change itself): CELT at 64 and 128 kbit/s, Hybrid (fullband
+// voice, 32 kbit/s), SILK (wideband voice, 24 kbit/s).
+fn encode_phases(recs : Array[Bytes]) -> Result[Unit, opus::OpusError] {
+  let e = match opus::OpusEncoder::new(48000, 2, opus::Application::Audio) {
+    Ok(x) => x
+    Err(err) => return Err(err)
+  }
+  let rates = [64000, 128000, 32000, 24000]
+  for phase in 0..<4 {
+    let steps = if phase < 2 {
+      [e.set_bitrate(rates[phase]), e.set_signal(opus::Signal::Music), e.set_bandwidth(opus::Bandwidth::Fullband)]
+    } else if phase == 2 {
+      [e.set_bitrate(rates[phase]), e.set_signal(opus::Signal::Voice), e.set_bandwidth(opus::Bandwidth::Fullband)]
+    } else {
+      [e.set_bitrate(rates[phase]), e.set_signal(opus::Signal::Voice), e.set_bandwidth(opus::Bandwidth::Wideband)]
+    }
+    for i in 0..<steps.length() {
+      match steps[i] {
+        Ok(_) => ()
+        Err(err) => return Err(err)
+      }
+    }
+    for f in 0..<100 {
+      match e.encode_pcm16(signal_frame((phase * 100 + f) * FRAME), FRAME) {
+        Ok(p) => append(recs, p)
+        Err(err) => return Err(err)
+      }
+    }
+  }
+  e.close()
+}
+
+fn concat(recs : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  for i in 0..<recs.length() {
+    total = total + recs[i].length()
+  }
+  let out = Bytes::new(total)
+  let mut at = 0
+  for i in 0..<recs.length() {
+    let r = recs[i]
+    for j in 0..<r.length() {
+      out[at + j] = r[j]
+    }
+    at = at + r.length()
+  }
+  out
+}
+
+fn make_corpus(world : World, path : String) -> Int {
+  let recs : Array[Bytes] = []
+  for k in 0..<4 {
+    append(recs, tone_opus(k))
+  }
+  match encode_phases(recs) {
+    Ok(_) => ()
+    Err(e) => return die(world, "encode: " + e.message())
+  }
+  let data = concat(recs)
+  match fs_write_atomic_bytes(path, data) {
+    Ok(_) => ()
+    Err(e) => return die(world, path + ": " + e)
+  }
+  io_println(world, "corpus packets=" + recs.length().to_string() + " bytes=" + data.length().to_string())
+  0
+}
+
+fn load(world : World, path : String) -> Result[Array[Bytes], String] {
+  let raw = match fs_read_bytes_if_exists(world, path) {
+    Ok(Some(b)) => b
+    Ok(None) => return Err(path + ": not found")
+    Err(e) => return Err(path + ": " + e)
+  }
+  let out : Array[Bytes] = []
+  let mut at = 0
+  while at + 2 <= raw.length() {
+    let n = raw[at].to_int() | (raw[at + 1].to_int() << 8)
+    at = at + 2
+    if at + n > raw.length() {
+      return Err("truncated corpus")
+    }
+    out.push(raw.slice(at, at + n))
+    at = at + n
+  }
+  if out.length() == 0 {
+    return Err("empty corpus")
+  }
+  Ok(out)
+}
+
+fn decode(world : World, path : String, packets : Int, pcm_path : String, width : Int) -> Int {
+  let corpus = match load(world, path) {
+    Ok(c) => c
+    Err(e) => return die(world, e)
+  }
+  let d = match opus::OpusDecoder::new(48000, 2) {
+    Ok(x) => x
+    Err(e) => return die(world, e.message())
+  }
+  let frame_bytes = FRAME * 2 * width
+  let out = Bytes::new(frame_bytes)
+  let first = Bytes::new(corpus.length() * frame_bytes)
+  let mut samples = 0L
+  let t0 = clock_monotonic_us()
+  for i in 0..<packets {
+    let p = corpus[i % corpus.length()]
+    let n = if width == 4 {
+      d.decode_float_status(p, 0, p.length(), out, false)
+    } else {
+      d.decode_pcm16_status(p, 0, p.length(), out, false)
+    }
+    if n <= 0 {
+      return die(world, "packet " + i.to_string() + ": status " + n.to_string())
+    }
+    samples = samples + n.to_int64()
+    if i < corpus.length() {
+      let base = i * frame_bytes
+      for j in 0..<(n * 2 * width) {
+        first[base + j] = out[j]
+      }
+    }
+  }
+  let total_ns = (clock_monotonic_us() - t0) * 1000L
+  let _ = d.close()
+  match fs_write_atomic_bytes(pcm_path, first) {
+    Ok(_) => ()
+    Err(e) => return die(world, pcm_path + ": " + e)
+  }
+  io_println(
+    world,
+    "decode packets=" + packets.to_string() + " corpus=" + corpus.length().to_string() + " samples_per_channel=" +
+    samples.to_string(),
+  )
+  io_eprintln(
+    world,
+    "{\"total_ns\":" + total_ns.to_string() + ",\"ops\":" + packets.to_string() + ",\"ns_per_op\":" +
+    (total_ns / packets.to_int64()).to_string() + ",\"libopus\":\"" + opus::version() + "\"}",
+  )
+  0
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() < 3 {
+    return die(world, "usage: opus_bench corpus <out> | decode|decode16 <corpus> <packets> <pcm>")
+  }
+  let mode = args[1]
+  if mode == "corpus" {
+    return make_corpus(world, args[2])
+  }
+  if args.length() < 5 {
+    return die(world, "usage: opus_bench decode|decode16 <corpus> <packets> <pcm>")
+  }
+  let packets = args[3].to_int().unwrap_or(10000)
+  if mode == "decode" {
+    decode(world, args[2], packets, args[4], 4)
+  } else if mode == "decode16" {
+    decode(world, args[2], packets, args[4], 2)
+  } else {
+    die(world, "unknown mode " + mode)
+  }
+}

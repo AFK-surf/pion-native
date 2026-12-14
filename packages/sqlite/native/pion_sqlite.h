@@ -139,12 +139,13 @@ int32_t pion_sqlite_exec_all(
     void **out_msg,
     int64_t *out_msg_len);
 
-// One call: reset, bind `params` (params_len < 0 keeps the current bindings; text and blob
-// parameters are bound without a copy and dropped before any later step / bind_* /
-// parameterless run could read them; other values stay bound like bind_*), run every row
+// One call: reset, bind `params` (params_len < 0 keeps the current bindings; parameters given
+// by a frame hold for that call only: text and blob ones are bound without a copy, and all are
+// dropped before any later step / bind_* / parameterless run could read them), run every row
 // into a row frame (into `buf` while it fits, then into a malloc'd buffer returned in *out_heap
 // to free with pion_sqlite_free), reset. Errors: SQLITE_TOOBIG past `max_bytes` (<= 0: the
-// INT32_MAX - 16 cap), SQLITE_MISUSE for a malformed parameter frame.
+// INT32_MAX - 16 cap), SQLITE_MISUSE for a malformed parameter frame or `budget_every` < 0
+// (0: the connection's current progress-handler period, initially 1000).
 int32_t pion_sqlite_query_all_binary(
     int64_t stmt,
     const uint8_t *params,
@@ -155,6 +156,7 @@ int32_t pion_sqlite_query_all_binary(
     int32_t flags,
     int64_t budget_steps,
     int64_t budget_deadline_ns,
+    int32_t budget_every,
     int64_t *info,
     void **out_heap);
 int32_t pion_sqlite_execute(
@@ -164,8 +166,11 @@ int32_t pion_sqlite_execute(
     int32_t flags,
     int64_t budget_steps,
     int64_t budget_deadline_ns,
+    int32_t budget_every,
     int64_t *info);
-// `execute` without counters or budget: sqlite3_changes64 (>= 0) or -(extended error code).
+// `execute` without counters or budget: sqlite3_changes64 (>= 0) or -(extended error code),
+// with PION_SQLITE_OWN_ERROR_BIT set when the bridge itself refused (SQLite's errmsg is stale).
+#define PION_SQLITE_OWN_ERROR_BIT 0x40000000
 int64_t pion_sqlite_execute_changes(int64_t stmt, const uint8_t *params, int32_t params_len);
 
 #ifdef __cplusplus

@@ -14,7 +14,7 @@ v0.2.0 keeps the whole v0.1.0 API and adds:
 | Commit counter | `Db::drain_commits` | `sqlite3_commit_hook` installed at `open` atomically counts real commits (rollbacks and reads never count); no callback into Pion. |
 | Page cache counters | `Db::cache_status` (`CacheStatus::delta`), `Db::db_status` | `SQLITE_DBSTATUS_CACHE_MISS` / `_WRITE` (dirty pages written) / `_HIT` / `_USED` in one call, with optional reset. |
 | Statement counters | `Stmt::status`, or `status=true` on a query (`QueryBuffer::info`) | `VM_STEP`, `FULLSCAN_STEP`, `SORT`, `AUTOINDEX`, `RUN`, `REPREPARE`, `FILTER_HIT/MISS` packed in one call (missing on an older SQLite: `-1`). |
-| Budgets | `Budget` (`steps`, `timeout_ms`, `new(max_steps, deadline_ns, give_way, every)`), `budget=` on a query, `Db::budget_arm` / `budget_disarm`, `Db::set_yield` | A C progress handler checks the budget every `every` VM steps (default 1000) with no Pion callback; over budget the statement fails with `SQLITE_INTERRUPT` and the reason (`Preempted::Steps` / `Deadline` / `Yield`) and steps are reported. |
+| Budgets | `Budget` (`steps`, `timeout_ms`, `new(max_steps, deadline_ns, give_way, every)`), `budget=` on a query, `Db::budget_arm` / `budget_disarm`, `Db::set_yield` | A C progress handler checks the budget every `every` VM steps (default 1000; a negative `every` is `SQLITE_MISUSE`) with no Pion callback; over budget the statement fails with `SQLITE_INTERRUPT` and the reason (`Preempted::Steps` / `Deadline` / `Yield`) and steps are reported. |
 | Cancellation | `Db::interrupt`, `is_interrupted` | `sqlite3_interrupt` from any thread without waiting for the connection lock, safe against a concurrent `close`. |
 | Batch SQL | `Db::exec_all`, `pragma_int` / `pragma_text` / `pragma_set` | Runs every statement to completion (multi-row pragmas such as `PRAGMA incremental_vacuum(N)` drain fully) and returns the extended code with SQLite's own message. |
 | Misc | `sqlite_libversion`, `sqlite_libversion_number`, `monotonic_ns`, `Stmt::step_status` / `reset_status` / `bind_int64_status` | Allocation-free raw-status hot paths. |
@@ -30,9 +30,10 @@ cell: 0 Null | 1 Int64 (8 B) | 2 Float64 (8 B; NaN / ±Inf encode as Null)
 ```
 
 A frame that would exceed `max_bytes` (or the cap) fails with `SQLITE_TOOBIG`; it is never
-truncated. Parameter frames use the same cells after a `u32` count. Text and blob parameters are
-bound without a copy (`SQLITE_STATIC`) and dropped before any later `step`, `bind_*` or
-parameterless run could read them; other values stay bound like `bind_*`.
+truncated. Parameter frames use the same cells after a `u32` count and hold for that call only:
+text and blob parameters are bound without a copy (`SQLITE_STATIC`), and every frame parameter is
+dropped before any later `step`, `bind_*` or parameterless run could read it (bind with `bind_*`
+to keep values across calls).
 
 ## Example
 
@@ -92,10 +93,10 @@ byte-identical across implementations, modes and rounds; timings come from stder
 Workloads (10,000-row table `t(id INTEGER PRIMARY KEY, name TEXT, score REAL, data BLOB, n INTEGER)`):
 
 1. **Point lookup × 50,000** — prepared `SELECT … WHERE id = ?` reused, each row encoded into the
-   frame format. Pion `query_all_binary_into` (one call per lookup) and Pion v0.1-style
+   frame format. Pion `query_all_binary_status` (one call per lookup, no allocation) and Pion v0.1-style
    `bind_int64` + `step` + `column_*`; Rust `stmt.query([id])` + `get_ref` per cell.
 2. **Batch write** — 10,000 rows in 100 `BEGIN … COMMIT` transactions with a commit hook counting
-   (100 commits on both sides). Pion `execute(params=…)`; Rust `stmt.execute(params![…])`.
+   (100 commits on both sides). Pion `execute_status(params)`; Rust `stmt.execute(params![…])`.
 3. **Bulk read** — all 10,000 rows × 5 columns into one frame, median of 30 runs. Pion
    `query_all_binary_into` and Pion `step` + `column_*`; Rust `query_map` + the same encoding.
 4. **Budget overhead** — workload 1 with a 1,000,000-step budget armed for every lookup (progress

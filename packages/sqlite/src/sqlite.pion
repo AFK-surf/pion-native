@@ -98,6 +98,7 @@ extern "C" fn pion_sqlite_query_all_binary(
   flags : Int,
   budget_steps : Int64,
   budget_deadline_ns : Int64,
+  budget_every : Int,
   info : Ptr,
   out_heap : Ptr,
 ) -> Int
@@ -109,6 +110,7 @@ extern "C" fn pion_sqlite_execute(
   flags : Int,
   budget_steps : Int64,
   budget_deadline_ns : Int64,
+  budget_every : Int,
   info : Ptr,
 ) -> Int
 
@@ -778,6 +780,7 @@ let INFO_BUDGET_STEPS : Int = 8
 let INFO_EXT : Int = 9
 let INFO_OWN_ERROR : Int = 10
 let INFO_SLOTS : Int = 12
+let OWN_ERROR_BIT : Int = 1073741824
 
 /// Version of the linked SQLite library (e.g. `"3.45.1"`).
 pub fn sqlite_libversion() -> String {
@@ -866,7 +869,14 @@ pub fn Budget::steps(n : Int64) -> Budget {
 
 /// Until `ms` milliseconds from now.
 pub fn Budget::timeout_ms(ms : Int64) -> Budget {
-  Budget::new(deadline_ns=monotonic_ns() + ms * 1000000L)
+  if ms <= 0L {
+    return Budget::new(deadline_ns=0L) // already due: preempted at the first look
+  }
+  let now = monotonic_ns()
+  let max = 9223372036854775807L
+  // Saturate instead of overflowing into a negative ("no deadline") value.
+  let deadline = if ms > (max - now) / 1000000L { max } else { now + ms * 1000000L }
+  Budget::new(deadline_ns=deadline)
 }
 
 /// What an armed budget saw: the reason it preempted (if it did) and the VM steps it counted
@@ -947,7 +957,7 @@ pub fn Db::drain_commits(self : Db) -> Result[Int64, SqliteError] {
 pub fn Db::budget_arm(self : Db, budget : Budget) -> Result[Unit, SqliteError] {
   let rc = pion_sqlite_budget_arm(
     self.handle,
-    if budget.every > 0 { budget.every } else { 0 },
+    budget.every,
     budget.max_steps,
     budget.deadline_ns,
     if budget.give_way { 1 } else { 0 },
@@ -1106,9 +1116,16 @@ pub fn Db::pragma_set(self : Db, name : String, value : String) -> Result[Unit, 
     Ok(v) => v
     Err(e) => return Err(e)
   }
-  match quote_ident(value) {
+  // A word or a number, optionally negative (`PRAGMA cache_size = -64000`).
+  let vb = value.to_bytes()
+  let unsigned = if vb.length() > 1 && (vb[0].to_int() & 0xFF) == 45 {
+    value.view(1, value.length()).to_string()
+  } else {
+    value
+  }
+  match quote_ident(unsigned) {
     Ok(_) => ()
-    Err(_) => return Err(rc_error(SQLITE_MISUSE, "pragma value must be [A-Za-z0-9_.]"))
+    Err(_) => return Err(rc_error(SQLITE_MISUSE, "pragma value must be [-][A-Za-z0-9_.]"))
   }
   self.exec_all("PRAGMA " + n + " = " + value)
 }
@@ -1359,7 +1376,7 @@ pub fn BinaryRows::from_bytes(b : Bytes) -> Result[BinaryRows, SqliteError] {
   }
   let rows = b.read_i32_le(1)
   let cols = b.read_i32_le(5)
-  if rows < 0 || cols < 0 {
+  if rows < 0 || cols < 0 || (rows > 0 && cols == 0) {
     return Err(frame_error("count out of range"))
   }
   let mut off = FRAME_HEADER_LEN
@@ -1579,6 +1596,13 @@ fn budget_steps_arg(budget : Option[Budget]) -> Int64 {
   }
 }
 
+fn budget_every_arg(budget : Option[Budget]) -> Int {
+  match budget {
+    Some(b) => b.every
+    None => 0
+  }
+}
+
 fn budget_deadline_arg(budget : Option[Budget]) -> Int64 {
   match budget {
     Some(b) => b.deadline_ns
@@ -1645,11 +1669,13 @@ pub fn Stmt::query_all_binary_into(
     run_flags(status, reset_status, budget),
     budget_steps_arg(budget),
     budget_deadline_arg(budget),
+    budget_every_arg(budget),
     bytes_data_ptr(out.info),
     bytes_data_ptr(out.heap),
   )
   let _ = pkeep.length()
   if rc != SQLITE_OK {
+    out.clear_view() // never a stale frame after a failure
     return Err(run_error(self.handle, rc, out.info))
   }
   // The buffer's one view, updated in place: no allocation for the rows.
@@ -1678,14 +1704,25 @@ pub fn Stmt::query_all_binary_status(
     run_flags(false, false, budget),
     budget_steps_arg(budget),
     budget_deadline_arg(budget),
+    budget_every_arg(budget),
     bytes_data_ptr(out.info),
     bytes_data_ptr(out.heap),
   )
   let _ = params.buf.length()
   if rc == SQLITE_OK {
     out.refresh()
+  } else {
+    out.clear_view() // never a stale frame after a failure
   }
   rc
+}
+
+fn QueryBuffer::clear_view(self : QueryBuffer) -> Unit {
+  let v = self.view
+  v.len = 0
+  v.rows = 0
+  v.cols = 0
+  v.row_index = None
 }
 
 fn QueryBuffer::refresh(self : QueryBuffer) -> Unit {
@@ -1704,7 +1741,7 @@ fn QueryBuffer::refresh(self : QueryBuffer) -> Unit {
   v.row_index = None
 }
 
-/// The frame of the last successful call through this buffer.
+/// The frame of the last call through this buffer (empty: 0 rows, 0 cols, after a failure).
 pub fn QueryBuffer::rows(self : QueryBuffer) -> BinaryRows {
   self.view
 }
@@ -1715,7 +1752,8 @@ pub fn QueryBuffer::error(self : QueryBuffer, stmt : Stmt, rc : Int) -> SqliteEr
 }
 
 /// Allocation-free `execute` for hot loops: `sqlite3_changes64` (>= 0) or the negated extended
-/// error code (call `execute` instead when the error's message matters).
+/// error code, with bit 30 (`0x40000000`) set when the bridge itself refused the call (call
+/// `execute` instead when the error's message matters).
 pub fn Stmt::execute_status(self : Stmt, params : Params) -> Int64 {
   params.seal()
   let r = pion_sqlite_execute_changes(self.handle, bytes_data_ptr(params.buf), params.len)
@@ -1780,7 +1818,12 @@ pub fn Stmt::execute(
       }
     }
     if r < 0L {
-      return Err(rc_error((0L - r).to_int(), stmt_errmsg(self.handle)))
+      let raw = (0L - r).to_int()
+      if (raw & OWN_ERROR_BIT) != 0 {
+        let code = raw & (OWN_ERROR_BIT - 1)
+        return Err(rc_error(code, errstr(code)))
+      }
+      return Err(rc_error(raw, stmt_errmsg(self.handle)))
     }
     return Ok(r)
   }
@@ -1802,6 +1845,7 @@ pub fn Stmt::execute(
         run_flags(status, true, budget),
         budget_steps_arg(budget),
         budget_deadline_arg(budget),
+        budget_every_arg(budget),
         bytes_data_ptr(ibuf),
       )
       let _ = p.buf.length()
@@ -1815,6 +1859,7 @@ pub fn Stmt::execute(
         run_flags(status, true, budget),
         budget_steps_arg(budget),
         budget_deadline_arg(budget),
+        budget_every_arg(budget),
         bytes_data_ptr(ibuf),
       )
     }

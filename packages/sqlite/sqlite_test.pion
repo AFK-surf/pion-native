@@ -1350,3 +1350,56 @@ test "v0.2 execute with reusable Params: every bind type, changes, and parity wi
   unwrap_ok(q.finalize())
   unwrap_ok(db.close())
 }
+
+test "v0.2 review regressions: per-call every, stale views, frame-scoped params, limits" {
+  let db = unwrap_db(Db::open_in_memory())
+  let endless = unwrap_stmt(db.prepare(ENDLESS))
+  let qb = QueryBuffer::new(capacity=64)
+  // A call's own `every` is honoured even after the connection used another period.
+  unwrap_ok(db.budget_arm(Budget::new(every=50000)))
+  let _ = unwrap_outcome(db.budget_disarm())
+  match endless.query_all_binary_into(qb, budget=Budget::new(max_steps=1000L, every=100)) {
+    Ok(_) => panic("endless finished")
+    Err(e) => expect(is_interrupted(e), e.message)
+  }
+  let st = qb.info().budget_steps
+  expect(st > 1000L && st <= 1100L, "every=100 honoured, steps " + st.to_string())
+  expect_err_code(db.budget_arm(Budget::new(every=-1)), SQLITE_MISUSE, "negative every (arm)")
+  expect_err_code(
+    endless.query_all_binary(budget=Budget::new(max_steps=10L, every=-1)),
+    SQLITE_MISUSE,
+    "negative every (call)",
+  )
+  // A failed call leaves an empty view, never the previous frame.
+  let one = unwrap_stmt(db.prepare("SELECT zeroblob(200)"))
+  let p = Params::new()
+  expect(one.query_all_binary_status(qb, p.clear()) == SQLITE_OK && qb.rows().rows() == 1, "ok")
+  expect(one.query_all_binary_status(qb, p.clear(), max_bytes=50) == SQLITE_TOOBIG, "toobig")
+  expect(qb.rows().rows() == 0 && qb.rows().cols() == 0 && qb.rows().byte_len() == 0, "cleared")
+  let _ = unwrap_rows(one.query_all_binary_into(qb))
+  expect_err_code(one.query_all_binary_into(qb, max_bytes=50), SQLITE_TOOBIG, "toobig into")
+  expect(qb.rows().rows() == 0, "cleared (into)")
+  // Numbers from a frame hold for that call only.
+  let num = unwrap_stmt(db.prepare("SELECT ?"))
+  expect(unwrap_rows(num.query_all_binary(params=Params::new().push_int(7))).int64(0, 0) == Some(7L), "7")
+  expect(unwrap_rows(num.query_all_binary()).int64(0, 0) == None, "frame params dropped")
+  // Bridge refusals on the plain execute path carry SQLite's generic message, not a stale one.
+  match num.execute(params=Params::new().push_int(1).push_int(2)) {
+    Ok(_) => panic("too many params accepted")
+    Err(e) => expect(e.code == SQLITE_RANGE, "range, got " + e.code.to_string())
+  }
+  // Deadlines saturate; malformed frames with rows but no columns are refused.
+  expect(Budget::timeout_ms(9223372036854775807L).deadline_ns == 9223372036854775807L, "saturates")
+  expect(Budget::timeout_ms(-5L).deadline_ns == 0L, "already due")
+  let bad = Bytes::new(9)
+  bad[1] = 5 as Byte
+  expect_err_code(BinaryRows::from_bytes(bad), SQLITE_MISMATCH, "rows without cols")
+  // Negative pragma values.
+  unwrap_ok(db.pragma_set("cache_size", "-64000"))
+  expect(unwrap_i64(db.pragma_int("cache_size")) == -64000L, "cache_size")
+  expect_err_code(db.pragma_set("cache_size", "-"), SQLITE_MISUSE, "bare minus")
+  unwrap_ok(num.finalize())
+  unwrap_ok(one.finalize())
+  unwrap_ok(endless.finalize())
+  unwrap_ok(db.close())
+}

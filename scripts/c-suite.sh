@@ -24,11 +24,14 @@ else
   OPUS_FLAGS=$(pkg-config --cflags --libs opus 2>/dev/null || echo "-lopus")
 fi
 KEYRING_FLAGS=""
+# netwatch: libresolv (system DNS servers) on macOS.
+NETWATCH_FLAGS=""
 # audio_loopback: Core Audio + the Objective-C runtime on macOS; `dlopen` (libpulse is
 # loaded at run time, never linked) elsewhere.
 AUDIO_LOOPBACK_FLAGS="-ldl"
 if [ "$OS" = Darwin ]; then
   KEYRING_FLAGS="-framework Security -framework CoreFoundation"
+  NETWATCH_FLAGS="-lresolv"
   AUDIO_LOOPBACK_FLAGS="-framework CoreAudio -framework CoreFoundation -lobjc"
 fi
 TSAN_RUN=""
@@ -41,6 +44,7 @@ libs_for() {
     sqlite) echo "-lsqlite3 -lpthread" ;;
     opus) echo "$OPUS_FLAGS -lm -lpthread" ;;
     keyring) echo "$KEYRING_FLAGS -lpthread" ;;
+    netwatch) echo "$NETWATCH_FLAGS -lpthread" ;;
     audio_loopback) echo "$AUDIO_LOOPBACK_FLAGS -lm -lpthread" ;;
     *) echo "-lpthread" ;;
   esac

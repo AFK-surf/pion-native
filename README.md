@@ -14,7 +14,7 @@ Official cross-platform native/FFI runtime bridge packages for [Pion](https://gi
 | --- | --- | --- | --- |
 | [`sqlite`](packages/sqlite) | `0.3.0` | MIT | Safe cross-platform SQLite 3 runtime binding (`Db`, `Stmt`, prepared statements, transactions, nested savepoints, WAL checkpoints, busy timeout) plus one-call binary row frames (`query_all_binary`, `execute`), native commit / page-cache / statement counters, progress-handler budgets, cross-thread `interrupt`, deadlock-free online backup (`backup_to`, hot WAL snapshots) and a bundled SQLite on Android |
 | [`udp`](packages/udp) | `0.1.0` | MIT | QUIC-grade non-blocking UDP sockets: ECN, DSCP, destination address / interface reporting, source address selection, Linux GSO/GRO + `recvmmsg`/`sendmmsg`, Apple `sendmsg_x`/`recvmsg_x`, Windows `WSASendMsg`/`WSARecvMsg` |
-| [`netwatch`](packages/netwatch) | `0.1.0` | MIT | Network interface snapshots (flags, MAC, IPv4/IPv6 prefixes, IPv6 scope ids and address flags), default route and gateway, and handle-based change monitoring: Linux netlink, BSD/Darwin `getifaddrs` + `PF_ROUTE`, Windows IP Helper (no WMI) |
+| [`netwatch`](packages/netwatch) | `0.2.0` | MIT | Network interface snapshots (flags, MAC, IPv4/IPv6 prefixes, IPv6 scope ids and address flags), default route and gateway, handle-based change monitoring (Linux netlink, BSD/Darwin `getifaddrs` + `PF_ROUTE`, Windows IP Helper, no WMI), and the system DNS servers of the active network on five platforms (Android `ConnectivityManager` over JNI, Linux/BSD `resolv.conf`, macOS/iOS libresolv, Windows IP Helper) |
 | [`fs_ops`](packages/fs_ops) | `0.1.1` | MIT | OS filesystem primitives: root-confined no-follow I/O (`openat` + `O_NOFOLLOW`), crash-safe atomic writes, no-replace publish (`renameatx_np` / `renameat2`), `flock` / `LockFileEx` locks, copy-on-write clones (`clonefile` / `FICLONE`), positional streaming handles, in-place log rotation, metadata, links, timestamps, OS random bytes |
 | [`keyring`](packages/keyring) | `0.1.0` | MIT | OS secret storage without UI dependencies: macOS / iOS Keychain (`SecItem*`, biometric `SecAccessControl` policies), Windows Credential Manager, Android Keystore AES-GCM over JNI, and a private `0600` atomic file backend (hashed entry names, no-follow, zeroed on delete) for Linux, headless hosts and tests; unsupported access policies are refused, never downgraded |
 | [`audio_loopback`](packages/audio_loopback) | `0.1.0` | MIT | System audio loopback capture without UI dependencies: macOS 14.2+ Core Audio process taps (own process excluded), Windows WASAPI loopback, the Linux PulseAudio / PipeWire monitor source through a run-time `dlopen` (no build-time library), as fixed 10–60 ms f32 / i16 PCM blocks at 16 / 24 / 48 kHz from an allocation-free, lock-free sequence-locked ring (drop-oldest with counters), plus a deterministic synthetic source for headless tests |
@@ -125,13 +125,19 @@ All seven packages, together with the `pion-packages` protocol stacks (`quic`, `
 
 Real-UDP QUIC interop passes in both directions, Pion client with Rust server and Rust client with Pion server, over X25519 and X25519MLKEM768. Each run covers a zstd stream upload, DATAGRAM echoes across a NAT rebinding, and an echo stream after the migration.
 
-Results on macOS ARM64 (Apple M5 Max, shared host, `pionc` at `AFK-surf/pion@974cc451`), Pion compared with Rust (above 1.00x means Pion is faster or smaller):
+Results on an idle Linux x86_64 host (AMD EPYC 9B45, 48 CPUs, load average about 1.0; `pionc` at `AFK-surf/pion@974cc451`; 1 warm-up + 9 alternating rounds, medians), Pion compared with Rust (above 1.00x means Pion is faster or smaller). Each program times its own phases, so one-off process start-up is reported apart from steady-state work:
 
-| | stripped executable | peak RSS | CPU time | wall time |
-| --- | --- | --- | --- | --- |
-| Pion vs Rust | 1.60 MiB vs 4.29 MiB (63% smaller) | 17% lower to 8% higher (+4.2 MiB fixed cost of the audio and keychain frameworks) | 1.17x–1.56x on all five workloads | 1.11x–1.55x on four, 0.98x on DATAGRAM + migration |
+| | Pion | Rust | Pion vs Rust |
+| --- | ---: | ---: | ---: |
+| stripped executable | 1.57 MiB | 7.13 MiB | 78% smaller |
+| setup before the first handshake byte | 0.06–2.04 ms | 22.3–23.1 ms | see below |
+| X25519 / X25519MLKEM768 handshake | 0.46 / 0.81 ms | 0.27 / 0.35 ms | 0.60x / 0.43x |
+| QUIC + zstd upload, 16 MiB (steady state) | 41.8–42.8 ms | 28.7–29.9 ms | 0.69x–0.70x |
+| 10,000 QUIC DATAGRAM echoes / 256 KiB echo stream | 97.5 / 12.7 ms | 51.7 / 8.7 ms | 0.53x / 0.68x |
+| relay pipeline, 32 MiB (steady state) | 78.0 ms | 57.0 ms | 0.73x |
+| storage: netwatch / fs_ops / sqlite / opus | 0.08 / 371 / 24.8 / 13.2 ms | 0.71 / 339 / 21.9 / 16.9 ms | 8.57x / 0.91x / 0.88x / 1.28x |
 
-Streaming SHA-256 now runs on the ARMv8 SHA-256 instructions (`crypto_accel::Sha256Accel`); with the pure-Pion hasher the same pipelines ran at 0.69x–0.74x of Rust's CPU time. Full tables, before/after numbers, root causes and reproduction commands are in [`bench/shell_e2e/README.md`](bench/shell_e2e/README.md).
+Whole-process wall time favours Pion on the two QUIC uploads (1.16x–1.17x) only because the Rust side's first TLS RNG draw seeds the `aws-lc` DRBG from CPU jitter entropy (about 22 ms), while the benchmark gives Pion a deterministic counter as its entropy source; in every steady-state QUIC and relay phase Rust is faster (0.43x–0.73x). Both zstd encoders use level 3 with the same 2 MiB window (`window_log = 21`), so they send the same amount of data (16 MiB upload: 985,681 B Pion, 965,527 B Rust; 32 MiB relay: 1,982,190 B Pion, 2,009,395 B Rust). `fs_ops` is dominated by `fsync` wait (the whole storage process uses about 30 ms of CPU on either side), the Rust `netwatch` snapshot includes a tokio runtime start, and `opus` compares the system C `libopus` (Pion) with the pure-Rust `opus-rs`. Full tables, methodology and reproduction commands are in [`bench/shell_e2e/README.md`](bench/shell_e2e/README.md).
 
 ## Development & Verification
 

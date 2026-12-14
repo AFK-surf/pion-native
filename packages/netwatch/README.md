@@ -1,4 +1,4 @@
-# `netwatch` — network interfaces, default route and change monitoring for Pion
+# `netwatch` — network interfaces, default route, change monitoring and system DNS for Pion
 
 A port of the Rust [`netwatch`](https://crates.io/crates/netwatch) crate (`interfaces` +
 `netmon`, v0.19.3) behind a safe Pion API. The native layer (`native/pion_netwatch.{h,c}`, C11)
@@ -11,8 +11,10 @@ talks to the kernel directly, with no framework or WMI dependency:
 | IPv6 address flags | `IFA_FLAGS` (`IFA_F_DEPRECATED` / `TEMPORARY` / `TENTATIVE` / `DADFAILED` / `PERMANENT`) | `SIOCGIFAFLAG_IN6` (`IN6_IFF_*`) | `NL_DAD_STATE`, `NL_SUFFIX_ORIGIN` |
 | Default route (interface, index, gateway) | `RTM_GETROUTE` dumps + `RTM_GETLINK` | `sysctl(CTL_NET, PF_ROUTE, …, NET_RT_DUMP[2])` | `GetIpForwardTable2` |
 | Change monitor | `NETLINK_ROUTE` multicast groups (link, IPv4/IPv6 address, route, rule) + `eventfd` | `PF_ROUTE` socket + self-pipe | `NotifyRouteChange2` + `NotifyUnicastIpAddressChange` + events |
+| System DNS servers (0.2) | Linux: `/etc/resolv.conf` `nameserver` lines; Android: `ConnectivityManager` → `LinkProperties.getDnsServers()` (JNI) | macOS / iOS: libresolv `res_ninit` + `res_getservers` (fallback `/etc/resolv.conf`); BSD: `/etc/resolv.conf` | `GetAdaptersAddresses` DNS servers of adapters that are up, by interface metric |
 
-`[link.windows]` links `iphlpapi` and `ws2_32`; no other platform needs a library or framework.
+`[link.windows]` links `iphlpapi` and `ws2_32`, `[link.macos]` / `[link.ios]` link `resolv` (0.2);
+Android links nothing (the JNI calls go through the registered `JavaVM`).
 
 ## API
 
@@ -57,6 +59,48 @@ fn show() -> Result[Unit, netwatch::NetwatchError] {
 - `Monitor::{open, state, next_change, network_change, close}`: upstream `netmon::Monitor` and its
   actor — initial snapshot, 250 ms debounce of notification bursts, fresh snapshot, and a result
   only when the state differs.
+- `system_dns_servers() -> Result[Array[String], NetwatchError]` (0.2): see below.
+  `parse_resolv_conf(Bytes)` is the Linux / BSD parser as a pure function;
+  `android_register(java_vm, app_context)` is the Pion-side registration hook.
+
+## System DNS servers (0.2)
+
+`system_dns_servers()` returns the DNS servers of the active network in the system's priority
+order, without duplicates, as canonical text: dotted-quad IPv4 (`"1.1.1.1"`), RFC 5952 IPv6
+(`"2001:4860:4860::8888"`: lower case, longest zero run compressed, `::ffff:a.b.c.d` for
+IPv4-mapped) and a `%zone` on scoped IPv6 (`"fe80::1%wlan0"`), at most 16. It needs no `World`,
+holds no state (except the Android registration) and is safe from any thread. Every source goes
+through one validator and formatter, so the text is the same on every platform. It never falls
+back to a hard-coded public resolver: a failure is an error.
+
+| Platform | Source | Errors / empty |
+| --- | --- | --- |
+| Android | `Context.getSystemService("connectivity")` → `getActiveNetwork()` → `getLinkProperties(net)` → `getDnsServers()` → `InetAddress.getHostAddress()` (JNI, API 23+) | `NotInitialized` until the host registered; `Ok([])` without an active network; `Os(EACCES)` without `ACCESS_NETWORK_STATE`; `Unsupported` below API 23 |
+| Linux, FreeBSD, OpenBSD, NetBSD | `nameserver` lines of `/etc/resolv.conf` (what the libc resolver reads; it queries only the first 3) | `Os(ENOENT)` without the file; `Ok([])` when none is configured |
+| macOS, iOS | libresolv `res_ninit` + `res_getservers` (the primary service's resolvers), `/etc/resolv.conf` if that fails | |
+| Windows | `GetAdaptersAddresses`: DNS servers of every adapter that is up (not loopback), ordered by the adapter's IPv4 / IPv6 interface metric, `fec0:0:0:ffff::1..3` placeholders dropped | |
+
+Android hosts register once at start-up, from C (`native/pion_netwatch.h`):
+
+```c
+// JNI_OnLoad or the host's init, on a thread attached to the VM:
+int rc = pion_netwatch_android_register(java_vm, application_context);
+```
+
+`app_context` only has to be valid on the calling thread: the bridge keeps its own global
+reference (registering again replaces it). Calls on threads the VM does not know are attached
+for the call and detached before it returns; every JNI call is followed by an exception check,
+and a pending exception is cleared (and mapped to an error) before any further JNI call or local
+reference release. A call made while the calling thread already has a pending exception of its
+own returns `InvalidInput` without touching that exception or making any other JNI call. On
+every other platform the registration returns `Unsupported`.
+
+The resolv.conf parser accepts leading blanks, skips `#` / `;` comment lines and trailing
+comments, ignores extra tokens after the address, rejects anything that is not an IPv4 / IPv6
+address (`%zone` only on IPv6, at most 16 characters of `[A-Za-z0-9._-]`), skips a line holding a
+NUL byte, drops duplicates in any spelling, keeps the first 16 and reads at most 64 KiB of the
+file (a longer file loses its last, partial line). It allocates only the read buffer
+(`NoMemory` if that fails, never `abort()`).
 
 ## Safety model
 
@@ -98,8 +142,10 @@ Deliberate differences:
 - `Monitor` does not poll the wall clock for suspend detection (`last_unsuspend`); callers that
   care can call `network_change()` on resume.
 - Windows picks the lowest-metric default route from `GetIpForwardTable2`; interface names are the
-  adapter GUID names (`AdapterName`). The Windows path is compile- and link-checked with MinGW
-  (x86_64 and aarch64) but not yet run in CI.
+  adapter GUID names (`AdapterName`). The Windows path (system DNS included) is compile- and
+  link-checked with MinGW (x86_64 and aarch64) but not yet run in CI.
+- The Android `ConnectivityManager` path is compile- and link-checked with the NDK
+  (`aarch64-linux-android24`, `x86_64-linux-android24`) but not run in CI (no emulator).
 
 ## Tests
 
@@ -107,15 +153,23 @@ Deliberate differences:
   (`parse_addrs` vectors, `parse_android_ip_route`, version-mismatched routing messages), the
   netlink filter and its cache, the Darwin route-message filter, forged / stale / closed handles,
   wakeups, 60 rounds of concurrent close racing 4 blocked pollers (with and without a concurrent
-  waker), parallel snapshots. Plain, ASan+UBSan and TSan on Linux x86_64 and macOS ARM64.
-- `netwatch_test.pion` — 24 tests: the upstream `State` / prefix / usability / local-address
+  waker), parallel snapshots; the resolv.conf parser (empty input, comments, blanks, CRLF,
+  trailing comments, IPv4 / IPv6 / zones, canonical RFC 5952 text, duplicates in other spellings,
+  invalid and over-long addresses, a 10,000-byte line, NUL bytes, the 16-server limit, the size
+  protocol), the live `pion_netwatch_system_dns` (every entry canonical, parsing back to itself),
+  the registration on non-Android platforms, and 6 threads querying the DNS servers at once.
+  Plain, ASan+UBSan and TSan on Linux x86_64 and macOS ARM64 (where it also links `-lresolv`).
+- `netwatch_test.pion` — 29 tests: the upstream `State` / prefix / usability / local-address
   tests, IP classification, snapshot and default-route consistency, parsers, monitor handles,
-  `NetMonitor: Send`.
+  `NetMonitor: Send`, the resolv.conf parser, `system_dns_servers()` (valid canonical
+  addresses, or an explicit `Os` / `NotInitialized` error, so a container without
+  `/etc/resolv.conf` still passes) and the registration hook.
 - `e2e/threads` (`pionc run packages/netwatch/e2e/threads`) — parallel snapshots from 4 threads, a
-  cross-thread wake, and 50 rounds of a closer racing 4 pollers blocked forever.
+  cross-thread wake, 50 rounds of a closer racing 4 pollers blocked forever, and 4 threads x 25
+  `system_dns_servers()` calls that must all return the same result.
 
 ```sh
-cc -std=c11 -O2 -Wall -Wextra -Werror packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c -lpthread -o /tmp/pion_netwatch_test && /tmp/pion_netwatch_test
+cc -std=c11 -O2 -Wall -Wextra -Werror packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c -lpthread -o /tmp/pion_netwatch_test && /tmp/pion_netwatch_test   # macOS: add -lresolv
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c -lpthread -o /tmp/pion_netwatch_asan && /tmp/pion_netwatch_asan
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c -lpthread -o /tmp/pion_netwatch_tsan && /tmp/pion_netwatch_tsan
 pionc test --json packages/netwatch

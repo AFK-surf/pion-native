@@ -29,6 +29,9 @@ extern "C" fn pion_netwatch_is_interesting_interface(name : Ptr, len : Int64) ->
 extern "C" fn pion_netwatch_monotonic_ns() -> Int64
 extern "C" fn pion_netwatch_strerror(code : Int, out_len : Ptr) -> Ptr
 extern "C" fn pion_netwatch_free(ptr : Ptr) -> Unit
+extern "C" fn pion_netwatch_system_dns(out : Ptr, cap : Int64) -> Int64
+extern "C" fn pion_netwatch_parse_resolv_conf(buf : Ptr, len : Int64, out : Ptr, cap : Int64) -> Int64
+extern "C" fn pion_netwatch_android_register(java_vm : Ptr, app_context : Ptr) -> Int
 
 let E_BAD_HANDLE : Int = -2
 let E_INVALID_INPUT : Int = -3
@@ -36,6 +39,7 @@ let E_NOMEM : Int = -4
 let E_TABLE_FULL : Int = -5
 let E_UNSUPPORTED : Int = -6
 let E_PROTOCOL : Int = -7
+let E_NOT_INITIALIZED : Int = -8
 let E_OS_BASE : Int = -1000
 
 let HEADER_SIZE : Int = 56
@@ -77,6 +81,8 @@ pub enum NetwatchError {
   TableFull
   Unsupported
   Protocol
+  /// Android: the host has not called `pion_netwatch_android_register` (or `android_register`).
+  NotInitialized
   Os(Int)
 }
 
@@ -93,6 +99,8 @@ fn error_from_status(rc : Int) -> NetwatchError {
     NetwatchError::Unsupported
   } else if rc == E_PROTOCOL {
     NetwatchError::Protocol
+  } else if rc == E_NOT_INITIALIZED {
+    NetwatchError::NotInitialized
   } else {
     NetwatchError::Os(E_OS_BASE - rc)
   }
@@ -116,6 +124,7 @@ pub fn NetwatchError::status(self : NetwatchError) -> Int {
     TableFull => E_TABLE_FULL
     Unsupported => E_UNSUPPORTED
     Protocol => E_PROTOCOL
+    NotInitialized => E_NOT_INITIALIZED
     Os(code) => E_OS_BASE - code
   }
 }
@@ -1223,6 +1232,78 @@ pub fn platform() -> Int {
 /// Monotonic clock in nanoseconds.
 pub fn monotonic_ns() -> Int64 {
   pion_netwatch_monotonic_ns()
+}
+
+// ---------------------------------------------------------------------------------------------
+// System DNS servers
+// ---------------------------------------------------------------------------------------------
+
+/// Calls `f(out, cap)` with a growing buffer until the `text\n`-per-entry list fits.
+fn read_text_list(f : (Ptr, Int64) -> Int64) -> Result[Array[String], NetwatchError] {
+  let mut cap = 1024
+  for _ in 0..<4 {
+    let buf = Bytes::new(cap)
+    let n = f(bytes_data_ptr(buf), cap.to_int64())
+    let _ = buf.length()
+    if n < 0L {
+      return Err(error_from_status(n.to_int()))
+    }
+    if n <= cap.to_int64() {
+      let out : Array[String] = []
+      let len = n.to_int()
+      let mut start = 0
+      for i in 0..<len {
+        if buf[i].to_int() == 10 {
+          out.push(buf.slice(start, i).to_string())
+          start = i + 1
+        }
+      }
+      return Ok(out)
+    }
+    cap = n.to_int() + 64
+  }
+  Err(NetwatchError::Protocol)
+}
+
+/// The system DNS servers of the active network, in the system's priority order and without
+/// duplicates, as canonical text: dotted-quad IPv4 (`"1.1.1.1"`), RFC 5952 IPv6
+/// (`"2001:4860:4860::8888"`), with a `%zone` on scoped IPv6 (`"fe80::1%wlan0"`). At most 16.
+///
+/// - Android: `ConnectivityManager.getActiveNetwork()` -> `getLinkProperties()` ->
+///   `getDnsServers()` over JNI; `Err(NotInitialized)` until the host registered its `JavaVM`
+///   and `Context` (`pion_netwatch_android_register` in C, or `android_register`); `Ok([])`
+///   when there is no active network; a missing `ACCESS_NETWORK_STATE` permission is `Os(EACCES)`.
+/// - Linux / BSD: the `nameserver` lines of `/etc/resolv.conf` (the libc resolver queries only
+///   the first 3); no such file is `Os(ENOENT)`; none configured is `Ok([])`.
+/// - macOS / iOS: libresolv `res_ninit` + `res_getservers`, falling back to `/etc/resolv.conf`.
+/// - Windows: IP Helper `GetAdaptersAddresses`: every adapter that is up, by interface metric,
+///   without the `fec0:0:0:ffff::1..3` placeholders.
+///
+/// Never a made-up public resolver: a failure is an error. Needs no `World`; any thread.
+pub fn system_dns_servers() -> Result[Array[String], NetwatchError] {
+  read_text_list(fn(out : Ptr, cap : Int64) -> Int64 { pion_netwatch_system_dns(out, cap) })
+}
+
+/// The resolv.conf parser behind the Linux / BSD source (`nameserver` lines, comments, blanks,
+/// invalid and over-long addresses, NUL bytes, duplicates, at most 16), for tests.
+pub fn parse_resolv_conf(text : Bytes) -> Result[Array[String], NetwatchError] {
+  let r = read_text_list(fn(out : Ptr, cap : Int64) -> Int64 {
+    pion_netwatch_parse_resolv_conf(bytes_data_ptr(text), text.length().to_int64(), out, cap)
+  })
+  let _ = text.length()
+  r
+}
+
+/// Android host registration from Pion code that holds the process `JavaVM *` and an
+/// `android.content.Context` reference (valid on the calling thread); hosts written in C call
+/// `pion_netwatch_android_register` instead. `Err(Unsupported)` on every other platform.
+pub fn android_register(java_vm : Ptr, app_context : Ptr) -> Result[Unit, NetwatchError] {
+  let rc = pion_netwatch_android_register(java_vm, app_context)
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
 }
 
 // ---------------------------------------------------------------------------------------------

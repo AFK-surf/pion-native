@@ -6,13 +6,16 @@ alternating which implementation goes first each round, and requires every run's
 byte-identical across implementations and rounds (SHA-256 compared; any mismatch aborts).
 Per run it records, for the measured process itself (`os.wait4` on the direct child, no shell
 in between): wall time, user + system CPU time and peak RSS; plus the program's own timing
-object printed as the last stderr line. Binary sizes are measured on stripped copies.
+object printed as the last stderr line. On Linux the program is started through `rss_spawn.c`
+(built here with `cc`), because Linux carries a process's peak RSS across `execve`: a program
+spawned straight from this runner would report at least the runner's own RSS. Binary sizes are measured on stripped copies.
 
 usage: bench_compare.py --impl pion=PATH --impl rust=PATH --corpus opus.corpus
            [--rounds 7] [--warmup 1] [--only NAME] [--md-out F] [--json-out F]
 """
 
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -42,8 +45,21 @@ WORKLOADS = [
 ]
 
 
+RSS_SPAWN = None  # Linux: path of the built rss_spawn trampoline
+
+
+def build_rss_spawn():
+    """Linux only: builds rss_spawn.c into a temporary directory and returns its path."""
+    d = tempfile.mkdtemp(prefix="shell-e2e-rss-")
+    exe = os.path.join(d, "rss_spawn")
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rss_spawn.c")
+    atexit.register(shutil.rmtree, d, True)
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-o", exe, src], check=True)
+    return exe
+
+
 def run_measured(path, args, corpus):
-    """Spawns the program directly and reaps it with wait4 to read its own rusage."""
+    """Spawns the program directly (Linux: through rss_spawn) and reads its own rusage."""
     tmp = None
     real = []
     for a in args:
@@ -56,16 +72,27 @@ def run_measured(path, args, corpus):
             real.append(a)
     out_f = tempfile.TemporaryFile()
     err_f = tempfile.TemporaryFile()
+    ru_file = None
+    argv = [path] + real
+    if RSS_SPAWN:
+        fd, ru_file = tempfile.mkstemp(prefix="shell-e2e-ru-")
+        os.close(fd)
+        argv = [RSS_SPAWN, ru_file] + argv
     try:
         t0 = time.perf_counter()
-        pid = os.posix_spawn(path, [path] + real, os.environ,
+        pid = os.posix_spawn(argv[0], argv, os.environ,
                              file_actions=[(os.POSIX_SPAWN_DUP2, out_f.fileno(), 1),
                                            (os.POSIX_SPAWN_DUP2, err_f.fileno(), 2)])
         _, status, ru = os.wait4(pid, 0)
         wall = time.perf_counter() - t0
+        if ru_file:
+            with open(ru_file) as f:
+                kib, ut, st = (int(x) for x in f.read().split())
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
+        if ru_file:
+            os.unlink(ru_file)
     out_f.seek(0)
     err_f.seek(0)
     out = out_f.read()
@@ -75,7 +102,10 @@ def run_measured(path, args, corpus):
         raise SystemExit(f"{path} {' '.join(real)} failed ({code}):\n{err}")
     lines = [l for l in err.strip().splitlines() if l.startswith("{")]
     own = json.loads(lines[-1]) if lines else {}
-    # ru_maxrss: bytes on macOS, KiB on Linux.
+    if ru_file:  # the program's own rusage, read by rss_spawn (ru_maxrss in KiB)
+        return out, {"wall_s": wall, "cpu_s": (ut + st) / 1e6, "user_s": ut / 1e6, "sys_s": st / 1e6,
+                     "rss_bytes": kib * 1024, "own": own}
+    # ru_maxrss: bytes on macOS, KiB on other systems.
     rss = ru.ru_maxrss if platform.system() == "Darwin" else ru.ru_maxrss * 1024
     return out, {"wall_s": wall, "cpu_s": ru.ru_utime + ru.ru_stime, "user_s": ru.ru_utime,
                  "sys_s": ru.ru_stime, "rss_bytes": rss, "own": own}
@@ -83,6 +113,35 @@ def run_measured(path, args, corpus):
 
 def med(xs):
     return statistics.median(xs)
+
+
+# Phase timings each program prints in its stderr JSON (microseconds unless named *_ns), in
+# table order: setup, handshake, steady state, then the storage sub-steps.
+PHASES = [("setup_us", "setup"), ("handshake_us", "handshake"), ("upload_us", "upload"),
+          ("dgram_us", "DATAGRAM echoes"), ("echo_us", "echo stream"), ("relay_us", "relay messages"),
+          ("net_ns", "netwatch"), ("fs_ns", "fs_ops"), ("sqlite_ns", "sqlite"), ("opus_ns", "opus")]
+
+
+def cpu_model():
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    try:
+        return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True,
+                              text=True).stdout.strip()
+    except OSError:
+        return ""
+
+
+def loadavg():
+    try:
+        return [round(x, 2) for x in os.getloadavg()]
+    except OSError:
+        return None
 
 
 def stripped_size(path):
@@ -106,10 +165,25 @@ def main():
     ap.add_argument("--only", action="append", default=[], help="run workloads whose command matches")
     ap.add_argument("--md-out")
     ap.add_argument("--json-out")
+    ap.add_argument("--max-load", type=float, default=None,
+                    help="before measuring, wait (up to --max-wait s) until the 1-minute load average is below this")
+    ap.add_argument("--max-wait", type=int, default=900)
     a = ap.parse_args()
+    global RSS_SPAWN
+    if platform.system() == "Linux":
+        RSS_SPAWN = build_rss_spawn()
+    if a.max_load is not None:
+        t_end = time.time() + a.max_wait
+        while loadavg() is not None and loadavg()[0] >= a.max_load and time.time() < t_end:
+            time.sleep(5)
+        la = loadavg()
+        if la is not None and la[0] >= a.max_load:
+            raise SystemExit(f"host not idle: load average {la} (wanted 1-minute < {a.max_load})")
+        print(f"idle: load average {la}", file=sys.stderr)
     impls = [tuple(s.split("=", 1)) for s in a.impl]
     names = [n for n, _ in impls]
     results = []
+    load_before = loadavg()
     for wname, wargs, nbytes in WORKLOADS:
         if a.only and wargs[0] not in a.only and " ".join(wargs[:2]) not in a.only:
             continue
@@ -144,6 +218,10 @@ def main():
                 "rounds_cpu_ms": [round(s["cpu_s"] * 1e3, 2) for s in ss],
                 # The program's own timing object of the median-wall round.
                 "own": sorted(ss, key=lambda s: s["wall_s"])[len(ss) // 2]["own"],
+                # Per-phase medians across rounds (ms), and the compressed byte count.
+                "phases_ms": {k: med([s["own"][k] for s in ss]) / (1e6 if k.endswith("_ns") else 1e3)
+                              for k, _ in PHASES if all(k in s["own"] for s in ss)},
+                "compressed": ss[0]["own"].get("compressed"),
             }
             if nbytes:
                 d["mb_per_s_wall"] = nbytes / (d["wall_ms"] / 1e3) / 1e6
@@ -163,12 +241,11 @@ def main():
         full, stripped = stripped_size(p)
         sizes[n] = {"bytes": full, "stripped_bytes": stripped}
     env = {"system": platform.system(), "release": platform.release(), "machine": platform.machine(),
-           "rounds": a.rounds, "warmup": a.warmup}
-    try:
-        env["load_avg"] = os.getloadavg()
-    except OSError:
-        pass
-    lines = [f"Host: {env['system']} {env['release']} {env['machine']}; {a.warmup} warm-up + {a.rounds} alternating "
+           "cpu": cpu_model(), "cpus": os.cpu_count(), "rounds": a.rounds, "warmup": a.warmup,
+           "load_avg_before": load_before, "load_avg_after": loadavg()}
+    lines = [f"Host: {env['system']} {env['release']} {env['machine']}, {env['cpu']} ({env['cpus']} CPUs); "
+             f"load average {env['load_avg_before']} before, {env['load_avg_after']} after (1/5/15 min); "
+             f"{a.warmup} warm-up + {a.rounds} alternating "
              f"rounds; medians across rounds; every run's stdout byte-identical (SHA-256 shown).", "",
              f"| workload | impl | wall median | wall min | CPU (user+sys) median | peak RSS | MB/s (wall) "
              f"| wall vs {a.baseline} | CPU vs {a.baseline} | stdout SHA-256 |",
@@ -181,6 +258,25 @@ def main():
             lines.append(f"| {row['workload']} | {n} | {d['wall_ms']:.1f} ms | {d['wall_min_ms']:.1f} ms | "
                          f"{d['cpu_ms']:.1f} ms | {d['rss_mib']:.1f} MiB | {mbs} | {wv} | {cv} | "
                          f"`{row['stdout_sha256'][:16]}` |")
+    # Phases: each program's own clock, medians across rounds; ratio > 1.00x: Pion faster.
+    others = [n for n in names if n != a.baseline]
+    lines += ["", f"| workload | phase | " + " | ".join(names) + " | " +
+              " | ".join(f"{n} vs {a.baseline}" for n in others) + " |",
+              "| --- | --- | " + " | ".join("---:" for _ in names) + " | " + " | ".join("---:" for _ in others) + " |"]
+    for row in results:
+        keys = [k for k, _ in PHASES if all(k in row["impls"][n]["phases_ms"] for n in names)]
+        for k in keys:
+            label = dict(PHASES)[k]
+            vals = [row["impls"][n]["phases_ms"][k] for n in names]
+            base = row["impls"][a.baseline]["phases_ms"][k] if a.baseline in names else None
+            ratios = [(f"{base / row['impls'][n]['phases_ms'][k]:.2f}x"
+                       if base is not None and row["impls"][n]["phases_ms"][k] > 0 else "—") for n in others]
+            lines.append(f"| {row['workload']} | {label} | " + " | ".join(f"{v:.2f} ms" for v in vals) + " | " +
+                         " | ".join(ratios) + " |")
+        comp = [row["impls"][n].get("compressed") for n in names]
+        if all(c is not None for c in comp):
+            lines.append(f"| {row['workload']} | zstd output | " + " | ".join(f"{c:,} B" for c in comp) + " | " +
+                         " | ".join("—" for _ in others) + " |")
     lines += ["", "| binary | size | stripped |", "| --- | ---: | ---: |"]
     for n, s in sizes.items():
         lines.append(f"| {n} | {s['bytes'] / 1024:.1f} KB ({s['bytes'] / MIB:.2f} MiB) | "

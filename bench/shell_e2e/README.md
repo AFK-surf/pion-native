@@ -24,7 +24,8 @@ PIONC=/path/to/pionc sh bench/shell_e2e/run_bench.sh 9    # head-to-head, 1 warm
 `build.sh` builds into a fresh temporary directory: `pionc build --release`, then
 `cargo build --release --locked` (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
 `panic = "abort"`). It also builds the 404-packet Opus corpus with `packages/opus/bench`.
-Nothing is written inside the worktree.
+Nothing is written inside the worktree. On Linux, `bench_compare.py` also builds `rss_spawn.c` (a
+fork + exec trampoline) in a temporary directory to read each program's own peak RSS.
 
 ## What runs
 
@@ -34,7 +35,7 @@ Nothing is written inside the worktree.
 | `quic-dgram <group> <n> <rebind_at> <echo>` | `n` 1000-byte DATAGRAMs echoed with up to 64 in flight. After `rebind_at` echoes the client moves to a new socket on a new port, without telling the connection (a NAT rebinding). The server must migrate exactly once. Then a 256 KiB echo stream runs | same |
 | `relay-pipeline <messages> <size>` | iroh relay HTTP/1.1 upgrade (`iroh_relay` over `http1`, accept key via `websocket`). Per message: zstd stream-compress and flush 16 KiB of the corpus, wrap it in a client-to-relay datagram frame, send it as a masked WebSocket message. The relay decodes it and forwards it as an unmasked relay-to-client frame. The receiver decodes, decompresses and hashes it | `httparse` 1.10, `tungstenite` 0.27 frames, the same relay frame layout, libzstd |
 | `storage <dir> <corpus>` | `netwatch` snapshot digest; `fs_ops`: exclusive `flock` (a second one must be refused), 64 × 64 KiB atomic writes (fsync + directory sync), 64 CoW clones (`clonefile`) read back and hashed; `sqlite`: 5,000 rows in one transaction (commit hook), one `query_all_binary` read-back, then a cross join that a 200,000-step budget must preempt; `opus`: decode 404 real packets (48 kHz stereo float) | `netwatch` 0.19.3 on a current-thread tokio runtime, `std::fs` + `libc` (same system calls), `rusqlite` 0.37 on the same system SQLite (commit hook, progress handler), `opus-rs` 0.1.42 |
-| `protocols <dir>` | `mdns`: B publishes, A subscribes and discovers it, using real DNS packets on a simulated subnet. `mainline_dht`: KRPC `find_node` query and response via bencode, answered from a 64-node routing table. `adb_proto`: a shell stream opened and answered through `StreamMux`, every packet encoded and decoded. `iroh_endpoint`: two endpoints dial with RFC 7250 raw public keys in both directions (in memory) and each authenticates the other's endpoint id. `updater` + `std/json`: a `#derive(Json)` enum (`tag` / `content` / `rename_all`) is encoded, signed as an RFC 8785 canonical envelope, verified and decoded back; a tampered envelope is refused. `keyring`: file backend set / get / delete under a private directory. `audio_loopback` → `opus`: 50 synthetic 20 ms 48 kHz stereo blocks encoded and decoded. `sqlite`: `Db::backup_to` of a live database in several steps, same rows after. `fs_ops`: `stat_under_nofollow` of a file, a directory and a symbolic link (not followed), `..` refused | Pion only (functional) |
+| `protocols <dir>` | `mdns`: B publishes, A subscribes and discovers it, using real DNS packets on a simulated subnet. `mainline_dht`: KRPC `find_node` query and response via bencode, answered from a 64-node routing table. `adb_proto`: a shell stream opened and answered through `StreamMux`, every packet encoded and decoded. `iroh_endpoint`: two endpoints dial with RFC 7250 raw public keys in both directions (in memory) and each authenticates the other's endpoint id. `updater` + `std/json`: a `#derive(Json)` enum (`tag` / `content` / `rename_all`) is encoded, signed as an RFC 8785 canonical envelope, verified and decoded back; a tampered envelope is refused. `keyring`: file backend set / get / delete under a private directory. `audio_loopback` → `opus`: 50 synthetic 20 ms 48 kHz stereo blocks encoded and decoded. `sqlite`: `Db::backup_to` of a live database in several steps, same rows after. `fs_ops`: `stat_under_nofollow` of a file, a directory and a symbolic link (not followed), `..` refused. `netwatch` 0.2: `system_dns_servers()`, every entry a valid IP address (only the verdict is printed: the servers differ per machine) | Pion only (functional) |
 | `serve [port]` / `connect <port> <group> <upload> <n> <rebind_at> <echo>` | one side per process, for the interop matrix | same |
 
 Every QUIC connection uses TLS 1.3 with `TLS_AES_128_GCM_SHA256` and an Ed25519 certificate
@@ -45,7 +46,7 @@ handshake proves that group was negotiated. The Pion server also logs the group 
 
 `interop.py` runs every server × client pair for each group. Each client does a 4 MiB zstd
 upload, then 2,000 DATAGRAM echoes with a NAT rebind after 1,000, then a 1 MiB echo stream after
-the rebind, then a close. On the macOS run below, all 8 runs passed (Pion↔Pion, Pion↔Rust,
+the rebind, then a close. On macOS ARM64 and on Linux x86_64, all 8 runs passed (Pion↔Pion, Pion↔Rust,
 Rust↔Pion and Rust↔Rust; `x25519` and `x25519mlkem768`):
 
 - the client's stdout is byte-identical across all four pairs of a group;
@@ -55,88 +56,118 @@ Rust↔Pion and Rust↔Rust; `x25519` and `x25519mlkem768`):
 
 ## Head-to-head results
 
-macOS ARM64: Apple M5 Max (18 cores, 64 GB), macOS 27.0.1, Apple clang 21.0.0, Apple `ld`.
-`pionc` at `AFK-surf/pion@974cc451` (`--release`), `rustc` 1.100.1. System SQLite 3.54.0 and
-Homebrew libopus 1.6.1 are shared by both sides, except that Rust decodes Opus with `opus-rs`.
-The host was shared (load average 13–22 over 1/5/15 minutes during the run), so
-CPU time (user + sys of the measured process itself, from `wait4`) is given next to wall time.
-Peak RSS also comes from `wait4` on the measured process itself.
-1 warm-up + 9 alternating rounds; medians; ratios above 1.00x mean Pion is faster or smaller.
+Linux x86_64: AMD EPYC 9B45 (48 CPUs), kernel 6.6, an otherwise idle host (1-minute load average
+0.97 before the run and 1.13 after; `run_bench.sh` with `MAX_LOAD=1.0` refuses to start above it).
+`pionc` at `AFK-surf/pion@974cc451` (`--release`), the Rust twin `--release` with fat LTO. Both
+sides use the same system SQLite and libzstd; Pion decodes Opus with the system C `libopus`, Rust
+with `opus-rs`. 1 warm-up + 9 alternating rounds; medians across rounds; every run's stdout is
+byte-identical across the two sides (SHA-256 checked on every run). Ratios are Rust time divided
+by Pion time: above 1.00x means Pion is faster or smaller, below 1.00x that Rust is.
 
-| workload | Pion wall | Rust wall | wall Pion vs Rust | Pion CPU | Rust CPU | CPU Pion vs Rust | Pion peak RSS | Rust peak RSS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| QUIC + zstd upload, 16 MiB, X25519 | 64.1 ms | 71.9 ms | 1.12x | 57.0 ms | 69.6 ms | 1.22x | 15.5 MiB | 15.5 MiB (level) |
-| QUIC + zstd upload, 16 MiB, X25519MLKEM768 | 64.3 ms | 71.5 ms | 1.11x | 57.1 ms | 69.4 ms | 1.21x | 15.6 MiB | 15.8 MiB (−1%) |
-| QUIC 10,000 DATAGRAM echoes + NAT rebind + 256 KiB echo | 144.5 ms | 141.3 ms | 0.98x | 116.5 ms | 136.4 ms | 1.17x | 8.7 MiB | 10.5 MiB (−17%) |
-| HTTP/1.1 + WebSocket + relay frames + zstd, 2,048 × 16 KiB (32 MiB) | 60.8 ms | 94.4 ms | 1.55x | 60.0 ms | 93.7 ms | 1.56x | 13.8 MiB | 13.3 MiB (+4%) |
-| storage + media (netwatch, fs_ops, sqlite, opus) | 51.9 ms | 70.1 ms | 1.35x | 40.1 ms | 58.3 ms | 1.45x | 10.8 MiB | 10.0 MiB (+8%) |
+### Whole process
+
+| workload | Pion wall | Rust wall | wall Pion vs Rust | Pion CPU | Rust CPU | CPU Pion vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| QUIC + zstd upload, 16 MiB, X25519 | 45.2 ms | 52.8 ms | 1.17x | 40.9 ms | 52.7 ms | 1.29x |
+| QUIC + zstd upload, 16 MiB, X25519MLKEM768 | 46.6 ms | 54.1 ms | 1.16x | 41.2 ms | 53.0 ms | 1.29x |
+| QUIC 10,000 DATAGRAM echoes + NAT rebind + 256 KiB echo | 111.5 ms | 83.7 ms | 0.75x | 88.3 ms | 83.6 ms | 0.95x |
+| HTTP/1.1 + WebSocket + relay frames + zstd, 2,048 × 16 KiB (32 MiB) | 80.9 ms | 58.8 ms | 0.73x | 80.9 ms | 58.7 ms | 0.73x |
+| storage + media (netwatch, fs_ops, sqlite, opus) | 412.0 ms | 378.0 ms | 0.92x | 29.2 ms | 32.3 ms | 1.11x |
 
 | single executable (all of the above) | size | stripped (`strip`) |
 | --- | ---: | ---: |
-| Pion | 1,851.8 KB (1.81 MiB) | **1,636.1 KB (1.60 MiB)** |
-| Rust `--release`, fat LTO | 4,838.2 KB (4.72 MiB) | 4,393.0 KB (4.29 MiB) |
+| Pion | 1,854.0 KB (1.81 MiB) | **1,607.3 KB (1.57 MiB)** |
+| Rust `--release`, fat LTO | 7,911.6 KB (7.73 MiB) | 7,306.1 KB (7.13 MiB) |
 
-Pion's stripped binary is 63% smaller than Rust's, although it now also carries the six
-capabilities of `protocols` that the Rust twin does not have (raw-public-key `iroh_endpoint`,
-`updater` with `std/json`, `keyring`, `audio_loopback`, SQLite online backup, `fs_ops`
-`stat_under_nofollow`). Both sides wait for readiness the same way: on the client's socket only,
-at most 1 ms at a time in the one-process runs, and up to 50 ms in the one-socket `serve` /
-`connect` processes. The X25519 handshake takes 4.4 ms (Pion) and 19.6 ms (Rust). Every run
-resent 0 datagrams on both sides. Both sides enable the Apple batched datapath
-(`sendmsg_x` / `recvmsg_x`): `set_apple_fast_path(true)` in Pion and `set_apple_fast_path()`
-in `noq-udp`. The Cargo feature `fast-apple-datapath` alone leaves it off.
+**These whole-process numbers overstate Pion on the QUIC workloads.** On the Rust side the
+first draw from the TLS provider's RNG in a process seeds the `aws-lc` DRBG from CPU jitter
+entropy, 22.3–23.1 ms of CPU; the twin does that draw in `setup` (`warm_rng`), before the first
+handshake byte. The Pion side has no such cost **because this benchmark gives it a deterministic
+counter as its entropy source** (so runs are reproducible), not because it seeds a CSPRNG faster:
+its whole `setup` is 0.06–2.04 ms. That one-off cost is larger than the whole gap: once it is
+taken out, Rust is faster in every steady-state QUIC and relay phase (next table).
 
-### Before and after: streaming SHA-256 on the native kernel, latest tags
+Peak RSS is not reported for this run: on Linux a process keeps its parent's peak RSS across
+`execve`, and the runner then spawned the programs straight from Python, so every row read the
+runner's own 20.2 MiB. `bench_compare.py` now starts each program through `rss_spawn.c`, which
+reads the program's own peak (checked: `/bin/true` spawned from a 300 MiB Python process reads
+316,140 KiB directly and 1,228 KiB through the trampoline). macOS was never affected.
 
-Every plain-text digest the pipelines compute (QUIC upload and echo streams, DATAGRAM payloads,
-relay messages, files, SQLite frames, PCM) now goes through `crypto_accel::Sha256Accel`
-(`crypto_accel` 0.1.4: ARMv8 SHA-256 instructions, the same digests as `crypto::Sha256`, so
-stdout is unchanged and still byte-identical to Rust). "Before" is the previous revision of this
-directory (pure-Pion `crypto::Sha256`, the earlier tags) built with the same `pionc@974cc451`
-on the same host, minutes before the "after" run, same rounds; the first column is the table
-this README published at `AFK-surf/pion@835e38ca`.
+### Phase by phase
 
-| workload | Pion wall, published (`835e38ca`) | Pion wall, before | Pion wall, after | Pion CPU, before → after | CPU Pion vs Rust, before → after | Pion peak RSS, before → after |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| QUIC + zstd upload, X25519 | 104.2 ms | 102.3 ms | **64.1 ms** | 96.1 → 57.0 ms | 0.74x → **1.22x** | 11.3 → 15.5 MiB |
-| QUIC + zstd upload, X25519MLKEM768 | 106.5 ms | 101.0 ms | **64.3 ms** | 94.6 → 57.1 ms | 0.74x → **1.21x** | 11.3 → 15.6 MiB |
-| QUIC DATAGRAM echoes + rebind + echo | 173.5 ms | 168.3 ms | **144.5 ms** | 142.8 → 116.5 ms | 0.97x → **1.17x** | 4.4 → 8.7 MiB |
-| relay pipeline, 32 MiB | 143.3 ms | 136.8 ms | **60.8 ms** | 136.1 → 60.0 ms | 0.69x → **1.56x** | 9.7 → 13.8 MiB |
-| storage + media | 71.3 ms | 68.1 ms | **51.9 ms** | 57.3 → 40.1 ms | 1.03x → **1.45x** | 6.6 → 10.8 MiB |
+Each program times its own phases with a monotonic clock and prints them on stderr; the table
+gives the medians across the 9 rounds. `setup` is everything before the first handshake byte
+(sockets, both TLS configurations, the server endpoint, the corpus; for the relay pipeline the
+corpus, keys and codec state), `handshake` runs from the client's start to handshake
+confirmation (for the relay pipeline: the HTTP/1.1 upgrade), and the rest is steady state.
 
-| Pion executable | size | stripped |
+| workload | phase | Pion | Rust | Pion vs Rust |
+| --- | --- | ---: | ---: | ---: |
+| QUIC + zstd upload, X25519 | setup | 1.97 ms | 23.05 ms | 11.73x |
+| | handshake | 0.46 ms | 0.27 ms | **0.60x** |
+| | 16 MiB upload | 41.79 ms | 28.70 ms | **0.69x** |
+| QUIC + zstd upload, X25519MLKEM768 | setup | 2.04 ms | 23.04 ms | 11.28x |
+| | handshake | 0.81 ms | 0.35 ms | **0.43x** |
+| | 16 MiB upload | 42.82 ms | 29.88 ms | **0.70x** |
+| QUIC DATAGRAM + rebind + echo (X25519) | setup | 0.06 ms | 22.29 ms | 391x |
+| | handshake | 0.46 ms | 0.28 ms | 0.61x |
+| | 10,000 DATAGRAM echoes | 97.45 ms | 51.69 ms | **0.53x** |
+| | 256 KiB echo stream | 12.71 ms | 8.69 ms | **0.68x** |
+| relay pipeline | setup | 1.97 ms | 0.86 ms | 0.44x |
+| | HTTP/1.1 upgrade | 0.04 ms | 0.04 ms | 0.96x |
+| | 2,048 relay messages (32 MiB) | 78.03 ms | 57.04 ms | **0.73x** |
+| storage + media | netwatch | 0.08 ms | 0.71 ms | 8.57x |
+| | fs_ops | 371.20 ms | 338.83 ms | 0.91x |
+| | sqlite | 24.75 ms | 21.88 ms | 0.88x |
+| | opus (404 packets) | 13.19 ms | 16.86 ms | 1.28x |
+
+Steady state, Rust is ahead: 0.69x–0.70x on the QUIC + zstd upload, 0.53x on the DATAGRAM
+echoes and 0.68x on the echo stream after the migration, 0.73x on the relay pipeline, and the
+handshake takes 0.60x (X25519) and 0.43x (X25519MLKEM768) of Rust's speed. Every run resent 0
+datagrams on both sides.
+
+Notes on the storage sub-steps:
+
+- `fs_ops` is almost all `fsync` wait: the whole storage process uses 29.2 ms (Pion) and 32.3 ms
+  (Rust) of CPU against about 400 ms of wall time, both sides make the same system calls, and the
+  fastest rounds are 339.1 ms and 329.3 ms. Read 0.91x as disk latency, not code speed.
+- `netwatch` 8.57x: the Rust `netwatch` crate takes its snapshot on a current-thread tokio
+  runtime, whose start-up is inside the measured step.
+- `opus` 1.28x compares two different decoders: the system C `libopus` 1.x on the Pion side
+  against the pure-Rust `opus-rs` on the Rust side (the PCM differs, so its SHA-256 is printed
+  on stderr and not compared). It measures the libraries, not the languages.
+- `sqlite` 0.88x: both sides drive the same system SQLite (`rusqlite` on the Rust side).
+
+### Same compression on both sides
+
+Both encoders now use zstd level 3 with a 2 MiB window (`window_log = 21`, libzstd's own window
+for level 3 on input of unknown size), so neither side sends more bytes than the other. Before,
+the Pion side used a smaller window and turned the 16 MiB upload into 2,066,856 bytes against
+965,527 for libzstd, so it encrypted and sent 2.1x as many bytes and the comparison was not
+like for like.
+
+| workload | Pion zstd output | Rust (libzstd) output |
 | --- | ---: | ---: |
-| published (`835e38ca`) | 1,599.5 KB | 1,429.1 KB |
-| before (`974cc451`) | 1,518.8 KB | 1,348.4 KB |
-| after (`974cc451`, seven `pion-native` packages, 18 tags + `std/json`) | 1,851.8 KB | 1,636.1 KB |
+| 16 MiB QUIC upload | 985,681 B | 965,527 B (−2.0%) |
+| 32 MiB relay pipeline | 1,982,190 B | 2,009,395 B (+1.4%) |
 
-The Rust side did not change (71.9 / 71.5 / 141.3 / 94.4 / 70.1 ms wall after, against
-72.7 / 71.7 / 143.3 / 95.2 / 70.0 ms before).
+### Summary
 
-### Where Pion is behind, and why
+- **Binary size:** Pion's stripped executable is 1.57 MiB against 7.13 MiB (78% smaller), and it
+  also carries the `protocols` capabilities the Rust twin does not have.
+- **Process start-up:** Pion needs 0.06–2.04 ms before the first handshake byte, Rust 22.3–23.1 ms,
+  almost all of it the `aws-lc` DRBG seeding, which the Pion side skips here (deterministic
+  counter entropy). It decides the whole-process result of these short runs and should not be
+  read as a Pion advantage.
+- **Steady-state throughput and handshakes:** Rust is faster, 0.43x–0.73x on every QUIC and
+  relay phase. That is the work still to do on the Pion side.
 
-- **Peak RSS rose by about 4.2 MiB on every workload, and is now level with Rust or above it on
-  three.** This is a fixed start-up cost, not the workloads: `audio_loopback` links Core Audio,
-  Core Foundation and the Objective-C runtime and `keyring` links Security, so `dyld` maps and
-  initializes those frameworks before `main`. A run that only prints the usage line peaks at
-  6.6 MiB (31.6 M instructions) against 2.4 MiB (21.7 M instructions) before; the Rust twin
-  links neither library. A program that needs neither capability does not pay it.
-- **The Pion zstd encoder compresses less at the same level number.** The 16 MiB log corpus
-  becomes 2,066,856 bytes with `zstd` 0.2.0 at level 3, and 965,527 bytes with libzstd 1.6.0
-  at level 3. The Pion side therefore encrypts and sends 2.1x as many bytes over QUIC, and is
-  still ahead.
-- **DATAGRAM phase wall time:** 0.98x at 1.17x CPU: 129 ms of DATAGRAM phase for Pion against
-  97 ms for Rust, while Pion's handshake is 17 ms shorter. No datagram is lost or resent on
-  either side; the system time of both sides is the same (73.5 ms against 73.7 ms).
-
-### Where Pion is level or ahead
-
-- **CPU time:** ahead on all five workloads (1.17x–1.56x), and wall time on four of them.
-- **Storage and media:** 1.35x wall, 1.45x CPU. The fs and SQLite work is the same system calls
-  on the same system SQLite; the difference is the file, frame and PCM hashing. Opus runs
-  libopus 1.6.1 on the Pion side against `opus-rs` on the Rust side, so the PCM differs: the PCM
-  SHA-256 is printed on stderr, not compared.
-- **Binary size:** 63% smaller, with more in it.
+An earlier revision of this README published a macOS ARM64 run (shared host, load 13–22) in which
+Pion was ahead on four of the five whole-process wall times. That run timed whole processes only,
+with the Rust TLS start-up inside them and with the Pion zstd window smaller than libzstd's, so
+its ratios are not comparable with the steady-state phases above and are no longer quoted.
+Its interop results and the `run_e2e.sh` functional run still pass on macOS ARM64 at this
+revision, `netwatch::system_dns_servers()` included.
 
 ## Downstream resolution notes
 

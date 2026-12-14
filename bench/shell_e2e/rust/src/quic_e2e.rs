@@ -40,6 +40,22 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// zstd window: 2 MiB, libzstd's own window for level 3 on input of unknown size (set
+/// explicitly on both sides so both can reach back across the whole 1 MiB corpus).
+pub const ZSTD_WINDOW_LOG: u32 = 21;
+
+/// Draws once from the TLS provider's RNG. aws-lc seeds its DRBG tree on the first draw in a
+/// process (CPU jitter entropy, tens of milliseconds of CPU); doing it here keeps that one-time
+/// process cost in `setup_us` instead of in the first handshake. The Pion side uses a
+/// deterministic counter entropy source and has no such cost.
+pub fn warm_rng() {
+    let mut b = [0u8; 32];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut b)
+        .unwrap();
+}
+
 fn provider(group: Option<&str>) -> Arc<rustls::crypto::CryptoProvider> {
     let base = rustls::crypto::aws_lc_rs::default_provider();
     let kx = match group {
@@ -94,7 +110,7 @@ fn server_config() -> Arc<ServerConfig> {
     Arc::new(server)
 }
 
-fn client_config(group: &str) -> ClientConfig {
+pub fn client_config(group: &str) -> ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(unhex(fixtures::CA_DER)))
@@ -584,6 +600,7 @@ pub struct ClientSide {
     pub handshake_us: u64,
     pub upload_us: u64,
     pub dgram_us: u64,
+    pub echo_us: u64,
     start: Instant,
     phase_start: Instant,
     store: Vec<Vec<u8>>,
@@ -592,16 +609,20 @@ pub struct ClientSide {
 }
 
 impl ClientSide {
+    /// Starts the handshake at `now` (the `handshake_us` clock starts here) with a prebuilt
+    /// `config` and `corpus` (the upload source, empty without an upload).
     pub fn new(
         sock: Sock,
         server: SocketAddr,
         group: &str,
+        config: ClientConfig,
+        corpus: Vec<u8>,
         script: Script,
         now: Instant,
     ) -> ClientSide {
         let mut ep = Endpoint::new(endpoint_config(), None, false);
         let (ch, conn) = ep
-            .connect(now, client_config(group), server, "example.com")
+            .connect(now, config, server, "example.com")
             .expect("connect");
         ClientSide {
             sock,
@@ -611,11 +632,7 @@ impl ClientSide {
             conn,
             group: group.to_string(),
             script,
-            corpus: if script.upload > 0 {
-                log_corpus()
-            } else {
-                Vec::new()
-            },
+            corpus,
             phase: 0,
             connected: false,
             up_id: None,
@@ -643,6 +660,7 @@ impl ClientSide {
             handshake_us: 0,
             upload_us: 0,
             dgram_us: 0,
+            echo_us: 0,
             start: now,
             phase_start: now,
             store: recv_store(),
@@ -666,7 +684,10 @@ impl ClientSide {
                 if self.up_id.is_none() {
                     return self.fail("open upload stream");
                 }
-                self.up_encoder = Some(zstd::stream::raw::Encoder::new(3).unwrap());
+                let mut enc = zstd::stream::raw::Encoder::new(3).unwrap();
+                enc.set_parameter(zstd::stream::raw::CParameter::WindowLog(ZSTD_WINDOW_LOG))
+                    .unwrap();
+                self.up_encoder = Some(enc);
                 self.up_pending = b"Z".to_vec();
                 self.pump();
                 return;
@@ -696,6 +717,8 @@ impl ClientSide {
             }
         }
         if self.phase == 3 {
+            self.echo_us = (now - self.phase_start).as_micros() as u64;
+            self.phase_start = now;
             self.phase = 4;
             self.conn
                 .close(now, 0u32.into(), Bytes::from_static(b"done"));
@@ -1036,13 +1059,26 @@ fn min_timeout(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     }
 }
 
+/// Timing (stderr JSON, all wall clock inside the process): `setup_us` = sockets, both TLS
+/// configurations, the server endpoint, the upload corpus and the RNG seeding (everything before
+/// the first handshake byte); `handshake_us` = client start to handshake confirmed; then the
+/// steady-state phases `upload_us`, `dgram_us`, `echo_us`; `total_ns` = all of it plus the close.
 pub fn run_pair(group: &str, script: Script, label: &str) -> i32 {
     let t0 = Instant::now();
     let ssock = bind_loopback(0);
     let saddr = ssock.local();
     let mut server = ServerSide::new(ssock);
     let csock = bind_loopback(0);
-    let mut client = ClientSide::new(csock, saddr, group, script, Instant::now());
+    let config = client_config(group);
+    let corpus = if script.upload > 0 {
+        log_corpus()
+    } else {
+        Vec::new()
+    };
+    warm_rng();
+    let hs0 = Instant::now();
+    let setup_us = (hs0 - t0).as_micros();
+    let mut client = ClientSide::new(csock, saddr, group, config, corpus, script, hs0);
     let deadline = Instant::now() + Duration::from_secs(120);
     while !client.finished {
         let now = Instant::now();
@@ -1077,8 +1113,13 @@ pub fn run_pair(group: &str, script: Script, label: &str) -> i32 {
     }
     println!("server migrations={}", server.migrations);
     eprintln!(
-        "{{\"total_ns\":{total},\"handshake_us\":{},\"upload_us\":{},\"dgram_us\":{},\"compressed\":{},\"resent\":{}}}",
-        client.handshake_us, client.upload_us, client.dgram_us, client.up_compressed, client.resent
+        "{{\"total_ns\":{total},\"setup_us\":{setup_us},\"handshake_us\":{},\"upload_us\":{},\"dgram_us\":{},\"echo_us\":{},\"compressed\":{},\"resent\":{}}}",
+        client.handshake_us,
+        client.upload_us,
+        client.dgram_us,
+        client.echo_us,
+        client.up_compressed,
+        client.resent
     );
     0
 }
@@ -1106,7 +1147,13 @@ pub fn run_server(port: u16) -> i32 {
 pub fn run_client(port: u16, group: &str, script: Script) -> i32 {
     let csock = bind_loopback(0);
     let server = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut client = ClientSide::new(csock, server, group, script, Instant::now());
+    let config = client_config(group);
+    let corpus = if script.upload > 0 {
+        log_corpus()
+    } else {
+        Vec::new()
+    };
+    let mut client = ClientSide::new(csock, server, group, config, corpus, script, Instant::now());
     let deadline = Instant::now() + Duration::from_secs(120);
     while !client.finished {
         let now = Instant::now();

@@ -531,6 +531,61 @@ test "read_dir_under and read_public_under" {
   cleanup(root)
 }
 
+test "stat_under_nofollow" {
+  let dir = tmp_dir()
+  let root = dir + "/root"
+  ok_or_panic(mkdir_p(root + "/a/b"), "mkdir")
+  ok_or_panic(mkdir_p(dir + "/outside"), "outside")
+  ok_or_panic(write_file_atomic(dir + "/outside/secret.txt", b("0123456789"), mode=384), "secret")
+  ok_or_panic(write_file_atomic(root + "/a/b/f.bin", b("abc"), mode=420), "f.bin")
+  // A regular file: the same record as `lstat`, through the zero-allocation variant too.
+  let f = ok_or_panic(stat_under_nofollow(root, "a/b/f.bin"), "stat file")
+  let want = ok_or_panic(lstat(root + "/a/b/f.bin"), "lstat file")
+  expect(f.kind == FileKind::File && f.size == 3L, "file kind and size")
+  expect(f.ino == want.ino && f.dev == want.dev && f.mtime_ms == want.mtime_ms && f.mode == want.mode, "same record")
+  let buf = StatBuf::new()
+  expect(stat_under_nofollow_into(root, "a/b/f.bin", buf) == 0, "into status")
+  expect(buf.is_file() && buf.size() == 3L && buf.ino() == want.ino, "into record")
+  // Directories, with one trailing separator, and the root itself.
+  let d = ok_or_panic(stat_under_nofollow(root, "a/b"), "stat dir")
+  expect(d.kind == FileKind::Dir && d.ino == ok_or_panic(lstat(root + "/a/b"), "lstat dir").ino, "dir record")
+  expect(ok_or_panic(stat_under_nofollow(root, "a/b/"), "trailing slash").ino == d.ino, "trailing slash dir")
+  let r = ok_or_panic(lstat(root), "lstat root").ino
+  expect(ok_or_panic(stat_under_nofollow(root, ""), "empty rel").ino == r, "empty rel is the root")
+  expect(ok_or_panic(stat_under_nofollow(root, "."), "dot rel").ino == r, "dot is the root")
+  expect_err(stat_under_nofollow(root, "a/b/f.bin/"), FsError::NotDirectory, "file with trailing slash")
+  if !is_windows() {
+    ok_or_panic(symlink(dir + "/outside/secret.txt", root + "/a/leaf_link"), "leaf link")
+    ok_or_panic(symlink(dir + "/outside", root + "/symdir", is_dir=true), "dir link")
+    // A final link describes itself; its target is never looked at.
+    let l = ok_or_panic(stat_under_nofollow(root, "a/leaf_link"), "stat link")
+    expect(l.kind == FileKind::Link, "a final link is a Link")
+    expect(l.size == (dir + "/outside/secret.txt").length().to_int64(), "the link's own size")
+    expect(l.ino == ok_or_panic(lstat(root + "/a/leaf_link"), "lstat link").ino, "lstat record")
+    expect(ok_or_panic(stat_under_nofollow(root, "symdir"), "stat dir link").kind == FileKind::Link, "dir link")
+    expect(buf.is_file(), "buffer untouched so far")
+    expect(stat_under_nofollow_into(root, "symdir", buf) == 0 && buf.is_link(), "into a link")
+    // Crossing a link, or requiring it to be a directory, is refused.
+    expect_err(stat_under_nofollow(root, "symdir/secret.txt"), FsError::SymlinkLoop, "parent link")
+    expect_err(stat_under_nofollow(root, "symdir/"), FsError::SymlinkLoop, "dir link with trailing slash")
+    expect_err(stat_under_nofollow(root, "a/leaf_link/"), FsError::SymlinkLoop, "file link with trailing slash")
+    expect_err(stat_under_nofollow(root + "/symdir", "secret.txt"), FsError::SymlinkLoop, "linked root")
+    expect_err(stat_under_nofollow(root + "/symdir/", "secret.txt"), FsError::SymlinkLoop, "linked root slash")
+  }
+  expect_err(stat_under_nofollow(root, ".."), FsError::InvalidInput, "..")
+  expect_err(stat_under_nofollow(root, "../outside/secret.txt"), FsError::InvalidInput, "../ escape")
+  expect_err(stat_under_nofollow(root, "a/../../outside"), FsError::InvalidInput, "inner ..")
+  expect_err(stat_under_nofollow(root, "a\\..\\..\\outside"), FsError::InvalidInput, "backslash ..")
+  expect_err(stat_under_nofollow(root, "/etc/passwd"), FsError::InvalidInput, "absolute")
+  expect_err(stat_under_nofollow(root, "a//b"), FsError::InvalidInput, "empty component")
+  expect_err(stat_under_nofollow(root, "a\u{0}b"), FsError::InvalidInput, "embedded NUL")
+  expect_err(stat_under_nofollow(root, "missing"), FsError::NotFound, "missing")
+  expect_err(stat_under_nofollow(root, "missing/deeper"), FsError::NotFound, "missing parent")
+  expect_err(stat_under_nofollow(dir + "/no_such_root", "a"), FsError::NotFound, "missing root")
+  expect(stat_under_nofollow_into(root, "missing", buf) == FsError::NotFound.status(), "raw status")
+  cleanup(dir)
+}
+
 test "clone_file cow, copy fallback, excl and no-follow" {
   let dir = tmp_dir()
   let src = dir + "/src.bin"

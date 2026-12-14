@@ -2401,6 +2401,42 @@ void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char 
     return list_dirfd(dfd, 1, 1, out_len, out_status);
 }
 
+int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, uint8_t *out) {
+    if (out == NULL || !path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    struct stat st;
+    if (rel_len == 0 || (rel_len == 1 && rel[0] == '.')) {
+        int32_t rst = 0;
+        int dfd = open_root(root, root_len, &rst);
+        if (dfd < 0) {
+            return rst;
+        }
+        int32_t rc = fstat(dfd, &st) == 0 ? 0 : map_errno(errno);
+        close(dfd);
+        if (rc == 0) {
+            fill_stat(&st, out);
+        }
+        return rc;
+    }
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, WALK_DIR, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    // AT_SYMLINK_NOFOLLOW: a final link describes itself (lstat), its target is never looked at.
+    if (fstatat(w.dfd, w.leaf, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        rc = map_errno(errno);
+    } else if (is_sep(rel[rel_len - 1]) && !S_ISDIR(st.st_mode)) {
+        rc = S_ISLNK(st.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : PION_FS_OPS_E_NOT_DIR;
+    }
+    close(w.dfd);
+    if (rc == 0) {
+        fill_stat(&st, out);
+    }
+    return rc;
+}
+
 // ---- handles ---------------------------------------------------------------------------------
 
 static int64_t finish_open(int fd, int32_t kind, int64_t *out_size) {
@@ -4257,6 +4293,68 @@ void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char 
     }
     walk_w_free(&w);
     return r;
+}
+
+// Reads the metadata of an open handle (no-follow: a reparse point describes itself).
+static int32_t stat_h(HANDLE h, uint8_t *out) {
+    BY_HANDLE_FILE_INFORMATION bi;
+    if (!GetFileInformationByHandle(h, &bi)) {
+        return last_win();
+    }
+    fill_stat_h(h, &bi, out);
+    return 0;
+}
+
+int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, uint8_t *out) {
+    if (out == NULL || !path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int32_t rc = 0;
+    if (rel_len == 0 || (rel_len == 1 && rel[0] == '.')) {
+        wchar_t *wr = widen(root, root_len, &rc);
+        if (wr == NULL) {
+            return rc;
+        }
+        size_t rl = wcslen(wr);
+        while (rl > 1 && (wr[rl - 1] == L'\\' || wr[rl - 1] == L'/') && wr[rl - 2] != L':') {
+            rl--;
+        }
+        wr[rl] = 0;
+        HANDLE h = open_dir_held(wr, &rc);
+        free(wr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return rc;
+        }
+        rc = stat_h(h, out);
+        CloseHandle(h);
+        return rc;
+    }
+    walk_w_t w;
+    rc = walk_under(root, root_len, rel, rel_len, WALK_DIR, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    HANDLE h = open_meta(w.full, 0, FILE_READ_ATTRIBUTES);
+    if (h == INVALID_HANDLE_VALUE) {
+        rc = last_win(); // before walk_w_free: CloseHandle / free may reset GetLastError()
+    }
+    walk_w_free(&w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return rc;
+    }
+    uint8_t rec[PION_FS_OPS_STAT_SIZE];
+    rc = stat_h(h, rec);
+    CloseHandle(h);
+    if (rc != 0) {
+        return rc;
+    }
+    int32_t kind;
+    memcpy(&kind, rec, 4);
+    if (is_sep(rel[rel_len - 1]) && kind != PION_FS_OPS_KIND_DIR) {
+        return kind == PION_FS_OPS_KIND_LINK ? PION_FS_OPS_E_SYMLINK_LOOP : PION_FS_OPS_E_NOT_DIR;
+    }
+    memcpy(out, rec, PION_FS_OPS_STAT_SIZE);
+    return 0;
 }
 
 // ---- handles ---------------------------------------------------------------------------------------

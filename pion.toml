@@ -1,2 +1,2 @@
 [workspace]
-members = ["packages/sqlite"]
+members = ["packages/sqlite", "packages/udp"]

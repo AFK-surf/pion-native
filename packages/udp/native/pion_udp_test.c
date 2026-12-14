@@ -1,0 +1,893 @@
+// Standalone C11 test suite for pion_udp.{h,c}: a 1:1 port of the upstream QUIC UDP datapath
+// tests (basic, src_ip, ECN v4/v6/dual-stack/v4-mapped, GSO, socket buffers, ICMP-unreachable
+// recv survival, Apple fast datapath, recvmsg_x/recvmsg after SHUT_RD, truncated datagrams,
+// effective segment size) plus handle-safety, DSCP, batch, poll and close-race tests.
+//
+//   cc -std=c11 -O2 -Wall -Wextra -Werror pion_udp.c pion_udp_test.c -lpthread -o t && ./t
+//   (also with -fsanitize=address,undefined and -fsanitize=thread)
+
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
+#include "pion_udp.h"
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static int g_checks = 0;
+
+#define CHECK(cond, ...)                                                       \
+    do {                                                                       \
+        __atomic_fetch_add(&g_checks, 1, __ATOMIC_RELAXED);                    \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond);    \
+            fprintf(stderr, __VA_ARGS__);                                      \
+            fprintf(stderr, "\n");                                             \
+            exit(1);                                                           \
+        }                                                                      \
+    } while (0)
+
+#define V4_LOCALHOST ((int64_t)0x7F000001)
+#define V6_LOCALHOST_LO ((int64_t)1)
+#define V4_MAPPED_LOCALHOST_LO ((int64_t)0x0000FFFF7F000001LL)
+
+typedef struct addr {
+    int32_t family;
+    int32_t port;
+    int64_t hi;
+    int64_t lo;
+    uint32_t scope;
+} addr_t;
+
+static int32_t rd32(const uint8_t *p) {
+    int32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+static int64_t rd64(const uint8_t *p) {
+    int64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+static void wr32(uint8_t *p, int32_t v) { memcpy(p, &v, 4); }
+static void wr64(uint8_t *p, int64_t v) { memcpy(p, &v, 8); }
+
+static addr_t local_addr(int64_t s) {
+    uint8_t rec[PION_UDP_ADDR_SIZE];
+    int32_t rc = pion_udp_local_addr(s, rec);
+    CHECK(rc == 0, "local_addr rc=%d", rc);
+    addr_t a;
+    a.family = rd32(rec);
+    a.port = rd32(rec + 4);
+    a.hi = rd64(rec + 8);
+    a.lo = rd64(rec + 16);
+    a.scope = (uint32_t)rd32(rec + 24);
+    return a;
+}
+
+static int64_t bind_v4(void) { return pion_udp_bind(4, 0, V4_LOCALHOST, 0, 0, -1); }
+static int64_t bind_v6(void) { return pion_udp_bind(6, 0, V6_LOCALHOST_LO, 0, 0, -1); }
+// `UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).or_else(|_| bind((Ipv4Addr::LOCALHOST, 0)))`
+static int64_t bind_v6_or_v4(void) {
+    int64_t s = bind_v6();
+    if (s <= 0) {
+        s = bind_v4();
+    }
+    CHECK(s > 0, "bind failed: %lld", (long long)s);
+    return s;
+}
+
+typedef struct meta {
+    int32_t len;
+    int32_t stride;
+    int32_t family;
+    int32_t port;
+    int64_t hi;
+    int64_t lo;
+    int32_t ecn;
+    int32_t tclass;
+    int32_t dst_family;
+    int64_t dst_hi;
+    int64_t dst_lo;
+    int32_t has_ifindex;
+    int32_t truncated;
+} meta_t;
+
+static meta_t read_meta(const uint8_t *m) {
+    meta_t r;
+    r.len = rd32(m);
+    r.stride = rd32(m + 4);
+    r.family = rd32(m + 8);
+    r.port = rd32(m + 12);
+    r.hi = rd64(m + 16);
+    r.lo = rd64(m + 24);
+    r.ecn = rd32(m + 40);
+    r.tclass = rd32(m + 44);
+    r.dst_family = rd32(m + 48);
+    r.has_ifindex = rd32(m + 52);
+    r.dst_hi = rd64(m + 56);
+    r.dst_lo = rd64(m + 64);
+    r.truncated = rd32(m + 76) & 1;
+    return r;
+}
+
+static int32_t send_simple(int64_t s, addr_t dst, int32_t ecn, const uint8_t *data, int64_t len, int32_t seg) {
+    return pion_udp_send(s, dst.family, dst.hi, dst.lo, dst.port, dst.scope, ecn, 0, 0, 0, seg, -1, data, len);
+}
+
+// Blocking receive of one batch: waits up to 5 s for readability.
+static int32_t recv_wait(int64_t s, uint8_t *buf, int64_t slot, int32_t max_msgs, uint8_t *meta) {
+    for (int attempt = 0; attempt < 200; attempt++) {
+        int32_t ready = pion_udp_poll(s, 1, 5000);
+        CHECK(ready >= 0, "poll rc=%d", ready);
+        CHECK(ready != 0, "timed out waiting for a datagram");
+        int32_t n = pion_udp_recv(s, buf, slot * max_msgs, slot, max_msgs, meta);
+        if (n == PION_UDP_E_WOULD_BLOCK) {
+            continue; // spurious readiness
+        }
+        return n;
+    }
+    CHECK(0, "recv kept returning WouldBlock");
+    return -1;
+}
+
+static int is_v4_or_mapped(addr_t a) {
+    return a.family == 4 || (a.hi == 0 && ((uint64_t)a.lo >> 32) == 0xFFFFu);
+}
+
+// Port of `test_send_recv`.
+static void test_send_recv(int64_t send, int64_t recv, addr_t dst, int32_t ecn, const uint8_t *contents,
+                           int64_t len, int32_t segment_size, int32_t src_family, int64_t src_hi, int64_t src_lo) {
+    int32_t rc = pion_udp_send(send, dst.family, dst.hi, dst.lo, dst.port, dst.scope, ecn, src_family, src_hi, src_lo,
+                               segment_size, -1, contents, len);
+#if defined(_WIN32)
+    if (rc == PION_UDP_E_OS_BASE - 10022 /* WSAEINVAL */) {
+        CHECK(pion_udp_max_gso_segments(send) == 1, "GSO should be disabled after failure");
+        return;
+    }
+#endif
+    CHECK(rc == 0, "send failed: %d", rc);
+    static uint8_t buf[65535];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    int64_t seg = segment_size > 0 ? segment_size : len;
+    int64_t expected = len / seg;
+    int64_t datagrams = 0;
+    addr_t send_addr = local_addr(send);
+    addr_t recv_addr = local_addr(recv);
+    while (datagrams < expected) {
+        int32_t n = recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf);
+        CHECK(n == 1, "recv returned %d", n);
+        meta_t m = read_meta(meta_buf);
+        CHECK(m.stride > 0, "stride %d", m.stride);
+        int64_t segments = m.len / m.stride;
+        for (int64_t i = 0; i < segments; i++) {
+            CHECK(memcmp(buf + i * m.stride, contents + (datagrams + i) * seg, (size_t)seg) == 0,
+                  "segment %lld content mismatch", (long long)(datagrams + i));
+        }
+        datagrams += segments;
+        CHECK(m.port == send_addr.port, "source port %d != %d", m.port, send_addr.port);
+        int send_v6 = send_addr.family == 6;
+        int recv_v6 = recv_addr.family == 6;
+        addr_t cands[2];
+        int ncands = 0;
+        cands[ncands].family = m.family;
+        cands[ncands].hi = m.hi;
+        cands[ncands].lo = m.lo;
+        ncands++;
+        if (m.dst_family != 0) {
+            cands[ncands].family = m.dst_family;
+            cands[ncands].hi = m.dst_hi;
+            cands[ncands].lo = m.dst_lo;
+            ncands++;
+        }
+        for (int i = 0; i < ncands; i++) {
+            addr_t a = cands[i];
+            if (!recv_v6) {
+                CHECK(a.family == 4 && a.lo == V4_LOCALHOST, "expected 127.0.0.1, got fam %d lo %llx", a.family,
+                      (unsigned long long)a.lo);
+            } else if (!send_v6) {
+                // Canonicalize to v4-mapped (Windows reports real IPv4 addresses).
+                int64_t lo = a.family == 4 ? (int64_t)(0x0000FFFF00000000LL | a.lo) : a.lo;
+                CHECK((a.family == 4 || a.hi == 0) && lo == V4_MAPPED_LOCALHOST_LO, "expected ::ffff:127.0.0.1");
+            } else {
+                CHECK(a.family == 6 && a.hi == 0 && (a.lo == V6_LOCALHOST_LO || a.lo == V4_MAPPED_LOCALHOST_LO),
+                      "expected ::1 or ::ffff:127.0.0.1, got %llx:%llx", (unsigned long long)a.hi,
+                      (unsigned long long)a.lo);
+            }
+        }
+        (void)is_v4_or_mapped;
+        int32_t want_ecn = ecn < 0 ? 0 : ecn;
+        CHECK(m.ecn == want_ecn, "ecn %d != %d", m.ecn, want_ecn);
+    }
+    CHECK(datagrams == expected, "datagrams %lld != %lld", (long long)datagrams, (long long)expected);
+}
+
+static void test_basic(void) {
+    int64_t send = bind_v6_or_v4();
+    int64_t recv = bind_v6_or_v4();
+    addr_t dst = local_addr(recv);
+    test_send_recv(send, recv, dst, -1, (const uint8_t *)"hello", 5, 0, 0, 0, 0);
+    CHECK(pion_udp_close(send) == 0, "close");
+    CHECK(pion_udp_close(recv) == 0, "close");
+}
+
+static void test_basic_src_ip(void) {
+    int64_t send = bind_v6_or_v4();
+    int64_t recv = bind_v6_or_v4();
+    addr_t src = local_addr(send);
+    addr_t dst = local_addr(recv);
+    test_send_recv(send, recv, dst, -1, (const uint8_t *)"hello", 5, 0, src.family, src.hi, src.lo);
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+
+static void test_ecn_v6(void) {
+    int64_t send = bind_v6();
+    int64_t recv = bind_v6();
+    CHECK(send > 0 && recv > 0, "bind v6");
+    for (int32_t cp = 0; cp < 2; cp++) {
+        int32_t ecn = cp == 0 ? 2 /* ECT0 */ : 1 /* ECT1 */;
+        test_send_recv(send, recv, local_addr(recv), ecn, (const uint8_t *)"hello", 5, 0, 0, 0, 0);
+    }
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+
+static void test_ecn_v4(void) {
+    int64_t send = bind_v4();
+    int64_t recv = bind_v4();
+    CHECK(send > 0 && recv > 0, "bind v4");
+    for (int32_t cp = 0; cp < 2; cp++) {
+        int32_t ecn = cp == 0 ? 2 : 1;
+        test_send_recv(send, recv, local_addr(recv), ecn, (const uint8_t *)"hello", 5, 0, 0, 0, 0);
+    }
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+
+static void test_ecn_v6_dualstack(void) {
+    // Must bind the unspecified address to support dual-stack mode.
+    int64_t recv = pion_udp_bind(6, 0, 0, 0, 0, 0);
+    CHECK(recv > 0, "bind [::]:0 dual-stack: %lld", (long long)recv);
+    CHECK(pion_udp_only_v6(recv) == 0, "dual-stack socket must not be v6-only");
+    int32_t port = local_addr(recv).port;
+    addr_t recv_v6 = {6, port, 0, V6_LOCALHOST_LO, 0};
+    addr_t recv_v4 = {4, port, 0, V4_LOCALHOST, 0};
+    for (int k = 0; k < 2; k++) {
+        int64_t send = k == 0 ? bind_v6() : bind_v4();
+        CHECK(send > 0, "bind sender");
+        addr_t dst = k == 0 ? recv_v6 : recv_v4;
+        for (int32_t cp = 0; cp < 2; cp++) {
+            test_send_recv(send, recv, dst, cp == 0 ? 2 : 1, (const uint8_t *)"hello", 5, 0, 0, 0, 0);
+        }
+        pion_udp_close(send);
+    }
+    pion_udp_close(recv);
+}
+
+static void test_ecn_v4_mapped_v6(void) {
+    int64_t send = pion_udp_bind(6, 0, 0, 0, 0, 0);
+    CHECK(send > 0, "bind [::]:0");
+    int64_t recv = bind_v4();
+    addr_t dst = {6, local_addr(recv).port, 0, V4_MAPPED_LOCALHOST_LO, 0};
+    for (int32_t cp = 0; cp < 2; cp++) {
+        test_send_recv(send, recv, dst, cp == 0 ? 2 : 1, (const uint8_t *)"hello", 5, 0, 0, 0, 0);
+    }
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+
+static void test_gso(void) {
+    int64_t send = bind_v6_or_v4();
+    int64_t recv = bind_v6_or_v4();
+    int32_t max_segments = pion_udp_max_gso_segments(send);
+    CHECK(max_segments >= 1, "max_gso_segments %d", max_segments);
+#if defined(__linux__) && !defined(__ANDROID__)
+    CHECK(max_segments == 64 || max_segments == 1, "linux gso segments %d", max_segments);
+#elif defined(__APPLE__)
+    CHECK(max_segments == 1, "apple gso segments without fast path %d", max_segments);
+#endif
+    const int32_t seg = 128;
+    int64_t len = (int64_t)seg * max_segments;
+    uint8_t *msg = (uint8_t *)malloc((size_t)len);
+    CHECK(msg != NULL, "oom");
+    memset(msg, 0xAB, (size_t)len);
+    test_send_recv(send, recv, local_addr(recv), -1, msg, len, seg, 0, 0, 0);
+    free(msg);
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+
+static void test_socket_buffers(void) {
+    const int64_t size = 123456;
+#if defined(__linux__)
+    const int64_t factor = 2; // Linux and Android double the requested size.
+#else
+    const int64_t factor = 1;
+#endif
+    int64_t socks[2];
+    for (int i = 0; i < 2; i++) {
+        socks[i] = bind_v4();
+        CHECK(socks[i] > 0, "bind");
+        int64_t s = socks[i];
+        int64_t before = pion_udp_send_buffer_size(s);
+        CHECK(before > 0, "send buffer %lld", (long long)before);
+        CHECK(before != size * factor, "make sure buffer is not already desired size");
+        CHECK(pion_udp_set_send_buffer_size(s, size) == 0, "set send buffer");
+        CHECK(pion_udp_send_buffer_size(s) == size * factor, "send buffer %lld -> %lld", (long long)before,
+              (long long)pion_udp_send_buffer_size(s));
+        CHECK(pion_udp_set_recv_buffer_size(s, size) == 0, "set recv buffer");
+        CHECK(pion_udp_recv_buffer_size(s) == size * factor, "recv buffer %lld",
+              (long long)pion_udp_recv_buffer_size(s));
+    }
+    test_send_recv(socks[0], socks[1], local_addr(socks[1]), -1, (const uint8_t *)"hello", 5, 0, 0, 0, 0);
+    pion_udp_close(socks[0]);
+    pion_udp_close(socks[1]);
+}
+
+static void sleep_ms(int ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+// A recv must survive an ICMP port-unreachable drawn by an earlier send on the same socket
+// (Windows reports it as WSAECONNRESET on the next recv unless SIO_UDP_CONNRESET is disabled).
+static void test_recv_survives_icmp_unreachable(void) {
+    int64_t receiver = bind_v4();
+    int64_t sender = bind_v4();
+    addr_t receiver_addr = local_addr(receiver);
+    addr_t sender_addr = local_addr(sender);
+    int64_t tmp = bind_v4();
+    addr_t closed = local_addr(tmp);
+    pion_udp_close(tmp);
+    CHECK(send_simple(receiver, closed, -1, (const uint8_t *)"void", 4, 0) == 0, "send to closed port");
+    sleep_ms(100); // Let the ICMP reply arrive before the real datagram and the recv.
+    CHECK(send_simple(sender, receiver_addr, -1, (const uint8_t *)"hello", 5, 0) == 0, "send hello");
+    uint8_t buf[16];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    int32_t n = recv_wait(receiver, buf, (int64_t)sizeof(buf), 1, meta_buf);
+    CHECK(n == 1, "recv must not surface the ICMP error: %d", n);
+    meta_t m = read_meta(meta_buf);
+    CHECK(m.len == 5 && memcmp(buf, "hello", 5) == 0, "payload");
+    CHECK(m.port == sender_addr.port, "port");
+    pion_udp_close(receiver);
+    pion_udp_close(sender);
+}
+
+// `recv_single_after_truncation_returns_would_block_instead_of_spin` +
+// `recv_single_skips_truncated_datagrams`. Apple/BSD `recvmsg` drops truncated datagrams;
+// Linux `recvmmsg` (like upstream) returns them flagged as truncated.
+static void test_truncation(void) {
+    int64_t receiver = bind_v4();
+    int64_t sender = bind_v4();
+    addr_t recv_addr = local_addr(receiver);
+    uint8_t big[256];
+    memset(big, 0xAB, sizeof(big));
+    uint8_t buf[64];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    meta_t m;
+
+    // 1. A lone oversized datagram must not spin: WouldBlock (or a flagged datagram on Linux).
+    CHECK(send_simple(sender, recv_addr, -1, big, (int64_t)sizeof(big), 0) == 0, "send big");
+    CHECK(pion_udp_poll(receiver, 1, 5000) == 1, "readable");
+    int32_t n = pion_udp_recv(receiver, buf, (int64_t)sizeof(buf), (int64_t)sizeof(buf), 1, meta_buf);
+#if defined(__linux__)
+    CHECK(n == 1, "linux recvmmsg returns the truncated datagram: %d", n);
+    m = read_meta(meta_buf);
+    CHECK(m.truncated == 1 && m.len == (int32_t)sizeof(buf), "truncated flag len=%d", m.len);
+    n = pion_udp_recv(receiver, buf, (int64_t)sizeof(buf), (int64_t)sizeof(buf), 1, meta_buf);
+#endif
+    CHECK(n == PION_UDP_E_WOULD_BLOCK, "expected WouldBlock when no valid datagram remains: %d", n);
+
+    // 2. A truncated datagram followed by a valid one yields the valid one.
+    CHECK(send_simple(sender, recv_addr, -1, big, (int64_t)sizeof(big), 0) == 0, "send big");
+    CHECK(send_simple(sender, recv_addr, -1, (const uint8_t *)"valid", 5, 0) == 0, "send valid");
+    sleep_ms(20);
+    n = recv_wait(receiver, buf, (int64_t)sizeof(buf), 1, meta_buf);
+#if defined(__linux__)
+    CHECK(n == 1 && read_meta(meta_buf).truncated == 1, "linux: truncated first");
+    n = recv_wait(receiver, buf, (int64_t)sizeof(buf), 1, meta_buf);
+#endif
+    CHECK(n == 1, "recv valid %d", n);
+    m = read_meta(meta_buf);
+    CHECK(m.len == 5 && memcmp(buf, "valid", 5) == 0 && m.truncated == 0, "valid payload");
+    pion_udp_close(receiver);
+    pion_udp_close(sender);
+}
+
+static void test_recv_after_shutdown_rd(int fast) {
+    int64_t sender = bind_v4();
+    int64_t recv = bind_v4();
+    addr_t s = local_addr(sender);
+    CHECK(pion_udp_connect(recv, s.family, s.hi, s.lo, s.port, 0) == 0, "connect");
+    if (fast) {
+        CHECK(pion_udp_set_apple_fast_path(recv, 1) == 0, "enable apple fast path");
+    }
+    CHECK(pion_udp_shutdown(recv, 0) == 0, "shutdown(SHUT_RD)");
+    uint8_t buf[64];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    int32_t n = pion_udp_recv(recv, buf, (int64_t)sizeof(buf), (int64_t)sizeof(buf), 1, meta_buf);
+    CHECK(n == PION_UDP_E_WOULD_BLOCK, "recv after SHUT_RD must be WouldBlock, got %d", n);
+    pion_udp_close(sender);
+    pion_udp_close(recv);
+}
+
+#if defined(__APPLE__)
+static void test_apple_fast_datapath(void) {
+    int64_t send = bind_v4();
+    int64_t recv = bind_v4();
+    addr_t dst = local_addr(recv);
+    CHECK(pion_udp_apple_fast_path(send) == 0, "fast path disabled initially");
+    CHECK(pion_udp_max_gso_segments(send) == 1, "max_gso_segments 1 before enabling");
+    CHECK(pion_udp_batch_size(recv) == 1, "batch 1 before enabling");
+    CHECK(pion_udp_set_apple_fast_path(send, 1) == 0, "enable send");
+    CHECK(pion_udp_set_apple_fast_path(recv, 1) == 0, "enable recv");
+    CHECK(pion_udp_apple_fast_path(send) == 1, "enabled");
+    CHECK(pion_udp_max_gso_segments(send) == PION_UDP_BATCH_MAX, "max_gso_segments == BATCH_SIZE");
+    CHECK(pion_udp_batch_size(recv) == PION_UDP_BATCH_MAX, "batch size");
+    const int32_t seg = 128;
+    int32_t segments = pion_udp_max_gso_segments(send);
+    uint8_t msg[128 * PION_UDP_BATCH_MAX];
+    for (int i = 0; i < (int)sizeof(msg); i++) {
+        msg[i] = (uint8_t)(0xAB ^ (i / seg));
+    }
+    CHECK(send_simple(send, dst, -1, msg, (int64_t)seg * segments, seg) == 0, "sendmsg_x");
+    static uint8_t buf[65535];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    int32_t total = 0;
+    while (total < segments) {
+        int32_t n = recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf);
+        CHECK(n == 1, "recv %d", n);
+        meta_t m = read_meta(meta_buf);
+        int32_t got = m.len / m.stride;
+        for (int32_t i = 0; i < got; i++) {
+            CHECK(memcmp(buf + i * m.stride, msg + (total + i) * seg, (size_t)seg) == 0, "segment %d", total + i);
+        }
+        total += got;
+    }
+    CHECK(total == segments, "all segments");
+
+    // Batched receive through recvmsg_x with 32 slots, and MSG_TRUNC reporting.
+    CHECK(send_simple(send, dst, -1, msg, (int64_t)seg * segments, seg) == 0, "sendmsg_x 2");
+    static uint8_t slots[PION_UDP_BATCH_MAX * 2048];
+    uint8_t metas[PION_UDP_BATCH_MAX * PION_UDP_META_SIZE];
+    total = 0;
+    while (total < segments) {
+        int32_t n = recv_wait(recv, slots, 2048, PION_UDP_BATCH_MAX, metas);
+        CHECK(n >= 1, "batched recv %d", n);
+        for (int32_t i = 0; i < n; i++) {
+            meta_t m = read_meta(metas + i * PION_UDP_META_SIZE);
+            CHECK(m.len == seg && m.truncated == 0, "slot len %d", m.len);
+            CHECK(memcmp(slots + i * 2048, msg + (total + i) * seg, (size_t)seg) == 0, "slot payload");
+        }
+        total += n;
+    }
+    uint8_t big[300];
+    memset(big, 1, sizeof(big));
+    CHECK(send_simple(send, dst, -1, big, (int64_t)sizeof(big), 0) == 0, "send big");
+    int32_t n = recv_wait(recv, slots, 100, 1, metas);
+    CHECK(n == 1, "recvmsg_x truncated %d", n);
+    meta_t m = read_meta(metas);
+    // xnu's recvmsg_x clips to the slot without reporting MSG_TRUNC per message; the flag is set
+    // whenever the kernel does report it (or reports a datalen above the slot).
+    CHECK(m.len == 100 && (m.truncated == 0 || m.truncated == 1), "clipped len %d", m.len);
+    CHECK(slots[0] == 1 && slots[99] == 1, "clipped payload");
+    CHECK(pion_udp_set_apple_fast_path(send, 0) == 0, "disable");
+    CHECK(pion_udp_max_gso_segments(send) == 1 && pion_udp_apple_fast_path(send) == 0, "disabled");
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+#endif
+
+static void test_effective_segment_size(void) {
+    // segment_size >= len (or 0) means one datagram: the receiver sees stride == len.
+    int64_t send = bind_v4();
+    int64_t recv = bind_v4();
+    addr_t dst = local_addr(recv);
+    static const int32_t segs[3] = {15, 10, 0};
+    uint8_t ten[10];
+    memset(ten, 7, sizeof(ten));
+    static uint8_t buf[2048];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    for (int i = 0; i < 3; i++) {
+        CHECK(send_simple(send, dst, -1, ten, 10, segs[i]) == 0, "send");
+        int32_t n = recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf);
+        CHECK(n == 1, "recv");
+        meta_t m = read_meta(meta_buf);
+        CHECK(m.len == 10 && m.stride == 10, "single datagram len=%d stride=%d", m.len, m.stride);
+    }
+    // segment_size < len on a GSO platform gives two 5-byte datagrams (or one 10-byte datagram
+    // where segmentation offload is unavailable, as upstream).
+    CHECK(send_simple(send, dst, -1, ten, 10, pion_udp_max_gso_segments(send) > 1 ? 5 : 0) == 0, "send seg");
+    int32_t got = 0;
+    while (got < 10) {
+        int32_t n = recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf);
+        CHECK(n == 1, "recv");
+        got += read_meta(meta_buf).len;
+    }
+    CHECK(got == 10, "bytes");
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+
+static void test_handles(void) {
+    CHECK(pion_udp_close(0) == PION_UDP_E_BAD_HANDLE, "close 0");
+    CHECK(pion_udp_close(-1) == PION_UDP_E_BAD_HANDLE, "close -1");
+    CHECK(pion_udp_close(((int64_t)1 << 16) | 0xFFFF) == PION_UDP_E_BAD_HANDLE, "out of range slot");
+    CHECK(pion_udp_max_gso_segments(123456789) == PION_UDP_E_BAD_HANDLE, "forged");
+    int64_t s = bind_v4();
+    CHECK(s > 0, "bind");
+    CHECK(pion_udp_close(s) == 0, "close");
+    CHECK(pion_udp_close(s) == PION_UDP_E_BAD_HANDLE, "double close");
+    uint8_t buf[16];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    CHECK(pion_udp_recv(s, buf, 16, 16, 1, meta_buf) == PION_UDP_E_BAD_HANDLE, "recv after close");
+    addr_t d = {4, 9, 0, V4_LOCALHOST, 0};
+    CHECK(send_simple(s, d, -1, buf, 1, 0) == PION_UDP_E_BAD_HANDLE, "send after close");
+    CHECK(pion_udp_poll(s, 1, 0) == PION_UDP_E_BAD_HANDLE, "poll after close");
+    // The slot is reused with a new generation; the stale handle stays dead.
+    int64_t s2 = bind_v4();
+    CHECK(s2 > 0 && s2 != s, "new generation");
+    CHECK(pion_udp_max_gso_segments(s) == PION_UDP_E_BAD_HANDLE, "stale handle");
+    CHECK(pion_udp_max_gso_segments(s2) >= 1, "live handle");
+    pion_udp_close(s2);
+    // Many open/close cycles never exhaust the table.
+    for (int i = 0; i < 2000; i++) {
+        int64_t t = bind_v4();
+        CHECK(t > 0, "bind %d", i);
+        CHECK(pion_udp_close(t) == 0, "close %d", i);
+    }
+}
+
+static void test_invalid_input(void) {
+    CHECK(pion_udp_bind(5, 0, 0, 0, 0, -1) == PION_UDP_E_BAD_ADDRESS, "bad family");
+    CHECK(pion_udp_bind(4, 0, V4_LOCALHOST, 70000, 0, -1) == PION_UDP_E_BAD_ADDRESS, "bad port");
+    CHECK(pion_udp_bind(4, 0, (int64_t)1 << 32, 0, 0, -1) == PION_UDP_E_BAD_ADDRESS, "bad v4");
+    CHECK(pion_udp_bind(4, 0, V4_LOCALHOST, 0, 0, 1) == PION_UDP_E_INVALID_INPUT, "v6only on v4");
+    int64_t s = bind_v4();
+    addr_t d = local_addr(s);
+    CHECK(send_simple(s, d, -1, NULL, 3, 0) == PION_UDP_E_INVALID_INPUT, "NULL data");
+    CHECK(send_simple(s, d, 9, (const uint8_t *)"x", 1, 0) == PION_UDP_E_INVALID_INPUT, "bad ecn");
+    CHECK(pion_udp_send(s, 4, 0, V4_LOCALHOST, d.port, 0, -1, 0, 0, 0, 0, 64, (const uint8_t *)"x", 1) ==
+              PION_UDP_E_INVALID_INPUT,
+          "bad dscp");
+    uint8_t buf[8];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    CHECK(pion_udp_recv(s, NULL, 8, 8, 1, meta_buf) == PION_UDP_E_INVALID_INPUT, "NULL buf");
+    CHECK(pion_udp_recv(s, buf, 8, 16, 1, meta_buf) == PION_UDP_E_INVALID_INPUT, "slot > buf");
+    CHECK(pion_udp_recv(s, buf, 8, 8, 0, meta_buf) == PION_UDP_E_INVALID_INPUT, "zero msgs");
+    CHECK(pion_udp_recv(s, buf, 8, 8, 1, meta_buf) == PION_UDP_E_WOULD_BLOCK, "empty socket would block");
+    CHECK(pion_udp_poll(s, 0, 0) == PION_UDP_E_INVALID_INPUT, "poll events");
+    CHECK(pion_udp_poll(s, 1, 0) == 0, "poll timeout 0");
+    CHECK(pion_udp_poll(s, 2, 0) == 2, "writable");
+    uint8_t desc[PION_UDP_TX_DESC_SIZE];
+    memset(desc, 0, sizeof(desc));
+    CHECK(pion_udp_send_batch(s, desc, 0, buf, 8, -1) == PION_UDP_E_INVALID_INPUT, "zero batch");
+    CHECK(pion_udp_send_batch(s, desc, PION_UDP_BATCH_MAX + 1, buf, 8, -1) == PION_UDP_E_INVALID_INPUT, "big batch");
+    wr32(desc, 4);
+    wr32(desc + 4, d.port);
+    wr64(desc + 16, V4_LOCALHOST);
+    wr32(desc + 28, -1);
+    wr64(desc + 56, 4);
+    wr64(desc + 64, 8);
+    CHECK(pion_udp_send_batch(s, desc, 1, buf, 8, -1) == PION_UDP_E_INVALID_INPUT, "desc out of range");
+    void *msg = pion_udp_strerror(PION_UDP_E_OS_BASE - 22, NULL);
+    CHECK(msg != NULL, "strerror");
+    pion_udp_free(msg);
+    pion_udp_close(s);
+}
+
+static void test_dscp(void) {
+    // Per-call DSCP (EF = 46) above the ECN bits; the receiver sees the full traffic class where
+    // the platform reports it.
+    for (int fam = 4; fam <= 6; fam += 2) {
+        int64_t send = fam == 4 ? bind_v4() : bind_v6();
+        int64_t recv = fam == 4 ? bind_v4() : bind_v6();
+        if (send <= 0 || recv <= 0) {
+            continue;
+        }
+        addr_t dst = local_addr(recv);
+        static uint8_t buf[2048];
+        uint8_t meta_buf[PION_UDP_META_SIZE];
+        CHECK(pion_udp_send(send, dst.family, dst.hi, dst.lo, dst.port, 0, 2, 0, 0, 0, 0, 46, (const uint8_t *)"d", 1) ==
+                  0,
+              "send dscp");
+        CHECK(recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf) == 1, "recv");
+        meta_t m = read_meta(meta_buf);
+        CHECK(m.ecn == 2, "ecn kept below dscp: %d", m.ecn);
+        if (m.tclass >= 0) {
+            CHECK(m.tclass == ((46 << 2) | 2), "tclass %d", m.tclass);
+        }
+        // Process-wide DSCP.
+        pion_udp_set_dscp(0x40 | 10); // only the six low bits are taken
+        CHECK(pion_udp_dscp() == 10, "dscp masked");
+        CHECK(send_simple(send, dst, 1, (const uint8_t *)"e", 1, 0) == 0, "send");
+        CHECK(recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf) == 1, "recv");
+        m = read_meta(meta_buf);
+        CHECK(m.ecn == 1, "ecn ect1");
+        if (m.tclass >= 0) {
+            CHECK(m.tclass == ((10 << 2) | 1), "tclass process dscp %d", m.tclass);
+        }
+        pion_udp_set_dscp(0);
+        CHECK(pion_udp_sendmsg_einval(send) == 0, "no EINVAL latch on a healthy kernel");
+        pion_udp_close(send);
+        pion_udp_close(recv);
+    }
+}
+
+static void test_dst_ip_and_ifindex(void) {
+    int64_t send = bind_v4();
+    int64_t recv = bind_v4();
+    static uint8_t buf[64];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    CHECK(send_simple(send, local_addr(recv), -1, (const uint8_t *)"x", 1, 0) == 0, "send");
+    CHECK(recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf) == 1, "recv");
+    meta_t m = read_meta(meta_buf);
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32) || defined(__FreeBSD__)
+    CHECK(m.dst_family == 4 && m.dst_lo == V4_LOCALHOST, "dst_ip reported: fam %d", m.dst_family);
+#endif
+#if defined(__linux__)
+    CHECK(m.has_ifindex == 1, "interface index on linux");
+#endif
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+
+static void test_send_batch(void) {
+    int64_t send = bind_v4();
+    int64_t recv = bind_v4();
+    addr_t dst = local_addr(recv);
+    const int count = PION_UDP_BATCH_MAX;
+    uint8_t data[PION_UDP_BATCH_MAX * 100];
+    uint8_t descs[PION_UDP_BATCH_MAX * PION_UDP_TX_DESC_SIZE];
+    memset(descs, 0, sizeof(descs));
+    for (int i = 0; i < count; i++) {
+        memset(data + i * 100, i + 1, 100);
+        uint8_t *d = descs + i * PION_UDP_TX_DESC_SIZE;
+        wr32(d, 4);
+        wr32(d + 4, dst.port);
+        wr64(d + 16, V4_LOCALHOST);
+        wr32(d + 28, i % 2 == 0 ? 2 : -1);
+        wr64(d + 56, (int64_t)i * 100);
+        wr64(d + 64, 60 + i);
+    }
+    int sent = 0;
+    while (sent < count) {
+        int32_t r = pion_udp_send_batch(send, descs + sent * PION_UDP_TX_DESC_SIZE, count - sent, data,
+                                        (int64_t)sizeof(data), -1);
+        if (r == PION_UDP_E_WOULD_BLOCK) {
+            CHECK(pion_udp_poll(send, 2, 5000) == 2, "writable");
+            continue;
+        }
+        CHECK(r > 0, "send_batch %d", r);
+        sent += r;
+    }
+    static uint8_t slots[PION_UDP_BATCH_MAX * 2048];
+    uint8_t metas[PION_UDP_BATCH_MAX * PION_UDP_META_SIZE];
+    int got = 0;
+    while (got < count) {
+        int32_t n = recv_wait(recv, slots, 2048, PION_UDP_BATCH_MAX, metas);
+        CHECK(n >= 1 && n <= pion_udp_batch_size(recv), "recv batch %d", n);
+        for (int i = 0; i < n; i++) {
+            meta_t m = read_meta(metas + i * PION_UDP_META_SIZE);
+            int k = got + i;
+            CHECK(m.len == 60 + k, "len %d for %d", m.len, k);
+            CHECK(slots[i * 2048] == (uint8_t)(k + 1) && slots[i * 2048 + m.len - 1] == (uint8_t)(k + 1), "payload");
+            CHECK(m.ecn == (k % 2 == 0 ? 2 : 0), "ecn %d", m.ecn);
+        }
+        got += n;
+    }
+    CHECK(got == count, "all datagrams");
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Concurrency: many senders/receivers on shared handles while another thread closes them.
+// ---------------------------------------------------------------------------------------------
+
+typedef struct race_ctx {
+    int64_t sock;
+    addr_t dst;
+    int iterations;
+    int closed_seen;
+} race_ctx_t;
+
+static void *race_sender(void *arg) {
+    race_ctx_t *c = (race_ctx_t *)arg;
+    uint8_t payload[200];
+    memset(payload, 0x5A, sizeof(payload));
+    for (int i = 0; i < c->iterations; i++) {
+        int32_t r = send_simple(c->sock, c->dst, 2, payload, (int64_t)sizeof(payload), 0);
+        if (r == PION_UDP_E_BAD_HANDLE) {
+            c->closed_seen = 1;
+            break;
+        }
+        CHECK(r == 0 || r == PION_UDP_E_WOULD_BLOCK || r <= PION_UDP_E_OS_BASE, "send rc %d", r);
+    }
+    return NULL;
+}
+
+static void *race_receiver(void *arg) {
+    race_ctx_t *c = (race_ctx_t *)arg;
+    uint8_t *slots = (uint8_t *)malloc(PION_UDP_BATCH_MAX * 256);
+    uint8_t metas[PION_UDP_BATCH_MAX * PION_UDP_META_SIZE];
+    CHECK(slots != NULL, "oom");
+    for (int i = 0; i < c->iterations; i++) {
+        int32_t p = pion_udp_poll(c->sock, 1, 20);
+        if (p == PION_UDP_E_BAD_HANDLE) {
+            c->closed_seen = 1;
+            break;
+        }
+        int32_t n = pion_udp_recv(c->sock, slots, PION_UDP_BATCH_MAX * 256, 256, PION_UDP_BATCH_MAX, metas);
+        if (n == PION_UDP_E_BAD_HANDLE) {
+            c->closed_seen = 1;
+            break;
+        }
+        CHECK(n > 0 || n == PION_UDP_E_WOULD_BLOCK || n <= PION_UDP_E_OS_BASE, "recv rc %d", n);
+        for (int k = 0; k < n; k++) {
+            meta_t m = read_meta(metas + k * PION_UDP_META_SIZE);
+            CHECK(m.len == 200 && slots[k * 256] == 0x5A, "payload");
+        }
+    }
+    free(slots);
+    return NULL;
+}
+
+typedef struct closer_ctx {
+    int64_t sock;
+    int delay_ms;
+    int32_t rc;
+} closer_ctx_t;
+
+static void *race_closer(void *arg) {
+    closer_ctx_t *c = (closer_ctx_t *)arg;
+    sleep_ms(c->delay_ms);
+    c->rc = pion_udp_close(c->sock);
+    return NULL;
+}
+
+static void test_concurrent_close_race(void) {
+    for (int round = 0; round < 8; round++) {
+        int64_t a = bind_v4();
+        int64_t b = bind_v4();
+        CHECK(a > 0 && b > 0, "bind");
+        enum { NS = 3, NR = 3 };
+        race_ctx_t senders[NS];
+        race_ctx_t receivers[NR];
+        pthread_t ts[NS + NR + 2];
+        for (int i = 0; i < NS; i++) {
+            senders[i].sock = a;
+            senders[i].dst = local_addr(b);
+            senders[i].iterations = 2000;
+            senders[i].closed_seen = 0;
+            CHECK(pthread_create(&ts[i], NULL, race_sender, &senders[i]) == 0, "thread");
+        }
+        for (int i = 0; i < NR; i++) {
+            receivers[i].sock = b;
+            receivers[i].iterations = 1000000;
+            receivers[i].closed_seen = 0;
+            CHECK(pthread_create(&ts[NS + i], NULL, race_receiver, &receivers[i]) == 0, "thread");
+        }
+        closer_ctx_t ca = {a, 5 + round, 0};
+        closer_ctx_t cb = {b, 30 + round, 0};
+        CHECK(pthread_create(&ts[NS + NR], NULL, race_closer, &ca) == 0, "thread");
+        CHECK(pthread_create(&ts[NS + NR + 1], NULL, race_closer, &cb) == 0, "thread");
+        for (int i = 0; i < NS + NR + 2; i++) {
+            pthread_join(ts[i], NULL);
+        }
+        CHECK(ca.rc == 0 && cb.rc == 0, "close rc %d %d", ca.rc, cb.rc);
+        for (int i = 0; i < NR; i++) {
+            CHECK(receivers[i].closed_seen, "receiver %d observed close", i);
+        }
+        CHECK(pion_udp_close(a) == PION_UDP_E_BAD_HANDLE && pion_udp_close(b) == PION_UDP_E_BAD_HANDLE,
+              "closed");
+    }
+}
+
+static void *poll_forever(void *arg) {
+    closer_ctx_t *c = (closer_ctx_t *)arg;
+    c->rc = pion_udp_poll(c->sock, 1, -1);
+    return NULL;
+}
+
+static void test_close_wakes_infinite_poll(void) {
+    int64_t s = bind_v4();
+    closer_ctx_t pc = {s, 0, 99};
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, poll_forever, &pc) == 0, "thread");
+    sleep_ms(30);
+    int64_t t0 = pion_udp_monotonic_ns();
+    CHECK(pion_udp_close(s) == 0, "close");
+    pthread_join(t, NULL);
+    int64_t waited = pion_udp_monotonic_ns() - t0;
+    CHECK(pc.rc == PION_UDP_E_BAD_HANDLE || pc.rc == 1, "poll result %d", pc.rc);
+    CHECK(waited < 2000000000LL, "close took %lld ns", (long long)waited);
+}
+
+static void test_may_fragment(void) {
+    int64_t s4 = bind_v4();
+    int64_t s6 = bind_v6_or_v4();
+#if defined(__linux__) || defined(__APPLE__)
+    CHECK(pion_udp_may_fragment(s4) == 0, "v4 DONTFRAG/PMTUDISC_PROBE");
+    CHECK(pion_udp_may_fragment(s6) == 0, "v6 DONTFRAG");
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+    CHECK(pion_udp_gro_segments(s4) == 64 || pion_udp_gro_segments(s4) == 1, "gro");
+#else
+    CHECK(pion_udp_gro_segments(s4) >= 1, "gro");
+#endif
+    CHECK(pion_udp_set_gro(s4, 1) == PION_UDP_E_UNSUPPORTED || pion_udp_set_gro(s4, 1) == 0, "set_gro");
+    pion_udp_close(s4);
+    pion_udp_close(s6);
+}
+
+// A send after shutdown(SHUT_WR) must return an error status, never raise SIGPIPE.
+static void test_send_after_shutdown_wr(void) {
+    int64_t s = bind_v4();
+    int64_t peer = bind_v4();
+    addr_t d = local_addr(peer);
+    CHECK(pion_udp_connect(s, d.family, d.hi, d.lo, d.port, 0) == 0, "connect");
+    CHECK(pion_udp_shutdown(s, 1) == 0, "shutdown(SHUT_WR)");
+    int32_t rc = send_simple(s, d, -1, (const uint8_t *)"x", 1, 0);
+    CHECK(rc <= PION_UDP_E_OS_BASE, "send after SHUT_WR must fail with an OS error, got %d", rc);
+    pion_udp_close(s);
+    pion_udp_close(peer);
+}
+
+typedef struct named_test {
+    const char *name;
+    void (*fn)(void);
+} named_test_t;
+
+static void test_recv_after_shutdown_slow(void) { test_recv_after_shutdown_rd(0); }
+#if defined(__APPLE__)
+static void test_recv_after_shutdown_fast(void) { test_recv_after_shutdown_rd(1); }
+#endif
+
+int main(void) {
+    static const named_test_t tests[] = {
+        {"basic", test_basic},
+        {"basic_src_ip", test_basic_src_ip},
+        {"ecn_v6", test_ecn_v6},
+        {"ecn_v4", test_ecn_v4},
+        {"ecn_v6_dualstack", test_ecn_v6_dualstack},
+        {"ecn_v4_mapped_v6", test_ecn_v4_mapped_v6},
+        {"gso", test_gso},
+        {"socket_buffers", test_socket_buffers},
+        {"recv_survives_icmp_unreachable_from_prior_send", test_recv_survives_icmp_unreachable},
+        {"recv_single_truncation", test_truncation},
+        {"recv_single_after_shutdown_rd_returns_would_block", test_recv_after_shutdown_slow},
+#if defined(__APPLE__)
+        {"apple_fast_datapath", test_apple_fast_datapath},
+        {"apple_fast_recv_after_shutdown_rd_returns_would_block", test_recv_after_shutdown_fast},
+#endif
+        {"effective_segment_size", test_effective_segment_size},
+        {"handles", test_handles},
+        {"invalid_input", test_invalid_input},
+        {"dscp", test_dscp},
+        {"dst_ip_and_ifindex", test_dst_ip_and_ifindex},
+        {"send_batch", test_send_batch},
+        {"may_fragment", test_may_fragment},
+        {"send_after_shutdown_wr_no_sigpipe", test_send_after_shutdown_wr},
+        {"concurrent_close_race", test_concurrent_close_race},
+        {"close_wakes_infinite_poll", test_close_wakes_infinite_poll},
+    };
+    size_t n = sizeof(tests) / sizeof(tests[0]);
+    for (size_t i = 0; i < n; i++) {
+        tests[i].fn();
+        printf("ok   %s\n", tests[i].name);
+    }
+    printf("pion_udp_test: %zu tests, %d checks passed\n", n, g_checks);
+    return 0;
+}

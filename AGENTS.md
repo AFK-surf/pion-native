@@ -6,6 +6,7 @@
 
 - **Never expose raw pointers or forgeable handles**: all native resource wrapper structs (such as `Db`, `Stmt`) MUST keep their internal handle fields `priv` (`priv handle : Int64`). External callers must never be able to construct or read raw handle integers.
 - **47-bit generation-checked tables + per-connection serialization + inflight drain**: every C bridge (`native/pion_<pkg>.c`) MUST translate integer handles through lock-protected, generation-checked slot tables (retiring slots instead of wrapping), serialize per-resource SQLite calls and borrowed-buffer copies under a per-connection lock (`conn_lock`), and drain all in-flight operations via a condition variable before freeing underlying C objects in `finalize`/`close`. Never acquire `g_table_lock` while holding `conn_lock`.
+- **UDP (`packages/udp`) handle model**: sockets use the same 16-bit slot + 47-bit generation handles, but each slot packs `generation | closing | inflight` into one atomic word so `send`/`recv`/`poll` pin a handle with a single compare-and-swap and run concurrently on one socket (the kernel serializes datagram syscalls; no borrowed buffers cross the boundary, so there is no `conn_lock`). `close` takes `g_table_lock`, sets `closing`, wakes pollers (`shutdown` + 50 ms poll slices), waits on the condition variable until `inflight` drains, then closes the descriptor. Hot-path entry points must stay allocation-free on both sides (`*_status` Pion variants return raw status codes).
 - **Zero `abort()` on OOM**: bridge helpers must return `SQLITE_NOMEM` on allocation failure and propagate `Err(SQLITE_NOMEM)` to Pion.
 - **Strict FFI boundary validation**: reject `OPEN_NO_MUTEX` (always enforce `SQLITE_OPEN_FULLMUTEX`), validate flag combinations, reject embedded NUL bytes in paths/SQL, reject multi-statement `prepare`, reject `data == NULL && len > 0` on `bind_text`/`bind_blob`, and guard `column_*` value reads with `sqlite3_data_count`.
 - **Zero business-domain naming**: symbol prefixes must be generic `pion_<pkg>_*` (never application-specific prefixes).
@@ -25,7 +26,8 @@ packages/<name>/                 # Native bridge package
   pion.toml                      # [package] + [link.<target>] + [link.test] tables
   native/pion_<name>.{h,c}       # Cross-platform C11 FFI bridge
   native/pion_<name>_test.c      # Standalone C11 unit + concurrent race + sanitizer test
-  native/test_tmp.c              # Test-only isolated temp DB helper ([link.test])
+  native/test_tmp.c              # Test-only isolated temp DB helper ([link.test]; sqlite)
+  bench/                         # Optional head-to-head benchmark vs the reference implementation
   src/<name>.pion                # Safe Pion wrapper API
   <name>_test.pion               # Full Pion integration & safety test suite
 .github/workflows/ci.yml         # Ubuntu + macOS CI (<= 60s target, 3m hard cap, ASan+UBSan+TSan)
@@ -44,4 +46,7 @@ packages/<name>/                 # Native bridge package
   cc -std=c11 -O2 -Wall -Wextra -Werror packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_test && /tmp/pion_sqlite_test
   cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_asan && /tmp/pion_sqlite_asan
   cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/pion_sqlite_tsan && /tmp/pion_sqlite_tsan
+  cc -std=c11 -O2 -Wall -Wextra -Werror packages/udp/native/pion_udp.c packages/udp/native/pion_udp_test.c -lpthread -o /tmp/pion_udp_test && /tmp/pion_udp_test
+  cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined packages/udp/native/pion_udp.c packages/udp/native/pion_udp_test.c -lpthread -o /tmp/pion_udp_asan && /tmp/pion_udp_asan
+  cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/udp/native/pion_udp.c packages/udp/native/pion_udp_test.c -lpthread -o /tmp/pion_udp_tsan && /tmp/pion_udp_tsan
   ```

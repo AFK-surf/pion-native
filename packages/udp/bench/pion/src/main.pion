@@ -1,0 +1,320 @@
+///| Head-to-head loopback benchmark for `packages/udp` (the Rust twin lives in `../rust`).
+///
+/// usage: udp_bench pingpong <4|6> <count> <size>
+///        udp_bench burst <4|6> <count> <size> <single|gso|batch>
+///
+/// stdout carries only work-derived lines (datagram count, bytes, SHA-256 of every payload byte
+/// received, in order), so both implementations must print identical bytes; timings go to
+/// stderr as one JSON object.
+
+import "udp"
+
+fn payload_byte(i : Int, j : Int) -> Byte {
+  ((i * 131 + j * 7 + 13) & 0xFF).to_byte()
+}
+
+fn make_packets(count : Int, size : Int) -> Bytes {
+  let b = Bytes::new(count * size)
+  for i in 0..<count {
+    let base = i * size
+    for j in 0..<size {
+      b[base + j] = payload_byte(i, j)
+    }
+  }
+  b
+}
+
+fn die(world : World, msg : String) -> Int {
+  io_eprintln(world, "udp_bench: " + msg)
+  2
+}
+
+fn bind_loopback(family : Int) -> Result[udp::UdpSocket, udp::UdpError] {
+  let ip = if family == 6 { udp::IpAddr::localhost_v6() } else { udp::IpAddr::localhost_v4() }
+  udp::UdpSocket::bind(udp::SocketAddr::new(ip, 0))
+}
+
+fn sha256_of(b : Bytes) -> String {
+  let sb = StringBuilder::with_capacity(b.length())
+  sb.write_bytes(b)
+  sha256_hex(sb.to_string())
+}
+
+// Sends one datagram, waiting for writability on WouldBlock. Returns 0 or a negative status.
+// Hot loops use the allocation-free `*_status` API.
+fn send_one(s : udp::UdpSocket, dst : udp::SocketAddr, data : Bytes, off : Int, len : Int) -> Int {
+  while true {
+    let rc = s.send_to_status(dst, data, off, len)
+    if rc != udp::STATUS_WOULD_BLOCK {
+      return rc
+    }
+    let _ = s.poll_status(2, 1000)
+  }
+  0
+}
+
+// Receives at least one datagram, polling on WouldBlock; a 2 s silence means a lost datagram.
+fn recv_some(s : udp::UdpSocket, bufs : udp::RecvBuffers) -> Int {
+  while true {
+    let n = s.recv_status(bufs)
+    if n != udp::STATUS_WOULD_BLOCK {
+      return n
+    }
+    let ready = s.poll_status(1, 2000)
+    if ready <= 0 {
+      return if ready == 0 { -1000 - 60 } else { ready }
+    }
+  }
+  0
+}
+
+fn status_message(rc : Int) -> String {
+  match udp::UdpError::from_status(rc) {
+    Some(e) => e.message()
+    None => "ok"
+  }
+}
+
+fn sort_i64(a : Array[Int64]) -> Unit {
+  a.sort()
+}
+
+fn pingpong(world : World, family : Int, count : Int, size : Int) -> Int {
+  let a = match bind_loopback(family) {
+    Ok(s) => s
+    Err(e) => return die(world, "bind: " + e.message())
+  }
+  let b = match bind_loopback(family) {
+    Ok(s) => s
+    Err(e) => return die(world, "bind: " + e.message())
+  }
+  let a_addr = match a.local_addr() {
+    Ok(x) => x
+    Err(e) => return die(world, e.message())
+  }
+  let b_addr = match b.local_addr() {
+    Ok(x) => x
+    Err(e) => return die(world, e.message())
+  }
+  let packets = make_packets(count, size)
+  let echoed = Bytes::new(count * size)
+  let bufs_a = udp::RecvBuffers::new(1, 2048)
+  let bufs_b = udp::RecvBuffers::new(1, 2048)
+  let rtts : Array[Int64] = Array::with_capacity(count)
+  let t_start = udp::monotonic_ns()
+  for i in 0..<count {
+    let t0 = udp::monotonic_ns()
+    let r1 = send_one(a, b_addr, packets, i * size, size)
+    if r1 < 0 {
+      return die(world, "send a->b: " + status_message(r1))
+    }
+    let r2 = recv_some(b, bufs_b)
+    if r2 < 0 {
+      return die(world, "recv b: " + status_message(r2))
+    }
+    let r3 = send_one(b, a_addr, bufs_b.data(), 0, bufs_b.len(0))
+    if r3 < 0 {
+      return die(world, "send b->a: " + status_message(r3))
+    }
+    let r4 = recv_some(a, bufs_a)
+    if r4 < 0 {
+      return die(world, "recv a: " + status_message(r4))
+    }
+    let t1 = udp::monotonic_ns()
+    rtts.push(t1 - t0)
+    let n = bufs_a.len(0)
+    if n != size {
+      return die(world, "short echo")
+    }
+    bufs_a.data().blit_to(echoed, 0, i * size, n)
+  }
+  let total = udp::monotonic_ns() - t_start
+  sort_i64(rtts)
+  let median = rtts[count / 2]
+  let p95 = rtts[(count * 95) / 100]
+  let p99 = rtts[(count * 99) / 100]
+  io_println(
+    world,
+    "pingpong family=v" +
+    family.to_string() +
+    " size=" +
+    size.to_string() +
+    " rtts=" +
+    count.to_string() +
+    " bytes=" +
+    (count * size).to_string() +
+    " sha256=" +
+    sha256_of(echoed),
+  )
+  io_eprintln(
+    world,
+    "{\"total_ns\":" +
+    total.to_string() +
+    ",\"median_ns\":" +
+    median.to_string() +
+    ",\"p95_ns\":" +
+    p95.to_string() +
+    ",\"p99_ns\":" +
+    p99.to_string() +
+    ",\"min_ns\":" +
+    rtts[0].to_string() +
+    "}",
+  )
+  let _ = a.close()
+  let _ = b.close()
+  0
+}
+
+fn burst(world : World, family : Int, count : Int, size : Int, mode : String) -> Int {
+  let a = match bind_loopback(family) {
+    Ok(s) => s
+    Err(e) => return die(world, "bind: " + e.message())
+  }
+  let b = match bind_loopback(family) {
+    Ok(s) => s
+    Err(e) => return die(world, "bind: " + e.message())
+  }
+  let b_addr = match b.local_addr() {
+    Ok(x) => x
+    Err(e) => return die(world, e.message())
+  }
+  if mode == "gso" {
+    // Apple: segmentation is the sendmsg_x/recvmsg_x fast path (Linux GSO needs nothing).
+    let _ = a.set_apple_fast_path(true)
+    let _ = b.set_apple_fast_path(true)
+  }
+  let gso = a.max_gso_segments().unwrap_or(1)
+  let gro = b.gro_segments().unwrap_or(1)
+  let per_burst = if mode == "gso" { if gso < 32 { gso } else { 32 } } else { 32 }
+  if mode == "gso" && per_burst < 2 {
+    return die(world, "segmentation offload unavailable")
+  }
+  let slot = if size * gro > 2048 { size * gro } else { 2048 }
+  let bufs = udp::RecvBuffers::new(udp::BATCH_SIZE, slot)
+  let packets = make_packets(count, size)
+  let received = Bytes::new(count * size)
+  let mut batch = udp::TxBatch::new()
+  let mut sent = 0
+  let mut got = 0
+  let t0 = udp::monotonic_ns()
+  while sent < count {
+    let k = if count - sent < per_burst { count - sent } else { per_burst }
+    if mode == "gso" {
+      let t = udp::Transmit::{
+        ..udp::Transmit::new(b_addr, packets),
+        offset: sent * size,
+        length: k * size,
+        segment_size: Some(size),
+      }
+      let mut done = false
+      while !done {
+        match a.try_send(t) {
+          Ok(_) => done = true
+          Err(e) => {
+            if !e.is_would_block() {
+              return die(world, "gso send: " + e.message())
+            }
+            let _ = a.poll_writable(1000)
+          }
+        }
+      }
+    } else if mode == "batch" {
+      let mut off = 0
+      while off < k {
+        batch.clear()
+        for j in off..<k {
+          let _ = batch.push(b_addr, (sent + j) * size, size)
+        }
+        match a.send_batch(batch, packets) {
+          Ok(n) => off = off + n
+          Err(e) => {
+            if !e.is_would_block() {
+              return die(world, "send_batch: " + e.message())
+            }
+            let _ = a.poll_writable(1000)
+          }
+        }
+      }
+    } else {
+      for j in 0..<k {
+        let rc = send_one(a, b_addr, packets, (sent + j) * size, size)
+        if rc < 0 {
+          return die(world, "send: " + status_message(rc))
+        }
+      }
+    }
+    sent = sent + k
+    while got < sent {
+      let n = recv_some(b, bufs)
+      if n < 0 {
+        return die(world, "recv (datagrams lost?): " + status_message(n))
+      }
+      let data = bufs.data()
+      for i in 0..<n {
+        let len = bufs.len(i)
+        let stride = bufs.stride(i)
+        let mut off = 0
+        while off < len {
+          let seg = if len - off < stride { len - off } else { stride }
+          if seg != size || got >= count {
+            return die(world, "unexpected datagram size")
+          }
+          data.blit_to(received, i * slot + off, got * size, seg)
+          got = got + 1
+          off = off + seg
+        }
+      }
+    }
+  }
+  let total = udp::monotonic_ns() - t0
+  io_println(
+    world,
+    "burst family=v" +
+    family.to_string() +
+    " size=" +
+    size.to_string() +
+    " datagrams=" +
+    got.to_string() +
+    " bytes=" +
+    (got * size).to_string() +
+    " sha256=" +
+    sha256_of(received),
+  )
+  io_eprintln(
+    world,
+    "{\"total_ns\":" +
+    total.to_string() +
+    ",\"per_burst\":" +
+    per_burst.to_string() +
+    ",\"gro\":" +
+    gro.to_string() +
+    "}",
+  )
+  let _ = a.close()
+  let _ = b.close()
+  0
+}
+
+fn arg_int(args : Array[String], i : Int, default : Int) -> Int {
+  if args.length() > i {
+    args[i].to_int().unwrap_or(default)
+  } else {
+    default
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() < 3 {
+    return die(world, "usage: udp_bench pingpong|burst <4|6> <count> <size> [single|gso|batch]")
+  }
+  let family = arg_int(args, 2, 4)
+  if args[1] == "pingpong" {
+    pingpong(world, family, arg_int(args, 3, 10000), arg_int(args, 4, 64))
+  } else if args[1] == "burst" {
+    let mode = if args.length() > 5 { args[5] } else { "single" }
+    burst(world, family, arg_int(args, 3, 50000), arg_int(args, 4, 1200), mode)
+  } else {
+    die(world, "unknown workload " + args[1])
+  }
+}

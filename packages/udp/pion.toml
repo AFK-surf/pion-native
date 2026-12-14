@@ -1,0 +1,21 @@
+[package]
+name = "udp"
+version = "0.1.0"
+license = "MIT"
+description = "Cross-platform QUIC-grade non-blocking UDP sockets (ECN, DSCP, GSO/GRO, batched I/O) for Pion"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_udp.c"]
+libs = ["pthread"]
+
+[link.macos]
+c_sources = ["native/pion_udp.c"]
+
+[link.ios]
+c_sources = ["native/pion_udp.c"]
+
+[link.windows]
+c_sources = ["native/pion_udp.c"]
+libs = ["ws2_32"]

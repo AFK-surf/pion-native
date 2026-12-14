@@ -1,0 +1,674 @@
+// Port of the upstream QUIC UDP datapath test suite (`tests/tests.rs`, the `unix.rs` recv tests
+// and the `lib.rs` `effective_segment_size` test) plus address, handle-safety, DSCP, batch and
+// poll tests for the Pion API.
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ok_or_panic[T](r : Result[T, UdpError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect_err[T](r : Result[T, UdpError], status : Int, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected error " + status.to_string() + ", got Ok")
+    Err(e) => {
+      if e.status() != status {
+        panic(what + ": expected status " + status.to_string() + ", got " + e.status().to_string())
+      }
+    }
+  }
+}
+
+fn bind_v4() -> UdpSocket {
+  ok_or_panic(UdpSocket::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)), "bind 127.0.0.1:0")
+}
+
+fn try_bind_v6() -> Option[UdpSocket] {
+  match UdpSocket::bind(SocketAddr::new(IpAddr::localhost_v6(), 0)) {
+    Ok(s) => Some(s)
+    Err(_) => None
+  }
+}
+
+fn bind_v6() -> UdpSocket {
+  ok_or_panic(UdpSocket::bind(SocketAddr::new(IpAddr::localhost_v6(), 0)), "bind [::1]:0")
+}
+
+// `bind((Ipv6Addr::LOCALHOST, 0)).or_else(|_| bind((Ipv4Addr::LOCALHOST, 0)))`
+fn bind_v6_or_v4() -> UdpSocket {
+  match try_bind_v6() {
+    Some(s) => s
+    None => bind_v4()
+  }
+}
+
+fn local(s : UdpSocket) -> SocketAddr {
+  ok_or_panic(s.local_addr(), "local_addr")
+}
+
+fn close(s : UdpSocket) -> Unit {
+  ok_or_panic(s.close(), "close")
+}
+
+fn fill(len : Int, v : Int) -> Bytes {
+  let b = Bytes::new(len)
+  for i in 0..<len {
+    b[i] = v.to_byte()
+  }
+  b
+}
+
+fn text(s : String) -> Bytes {
+  s.to_bytes()
+}
+
+// Blocks (up to 5 s per wait) until `recv` returns at least one datagram.
+fn recv_wait(s : UdpSocket, bufs : RecvBuffers) -> Int {
+  let mut attempts = 0
+  while attempts < 200 {
+    let ready = ok_or_panic(s.poll_readable(5000), "poll_readable")
+    expect(ready, "timed out waiting for a datagram")
+    match s.recv(bufs) {
+      Ok(n) => return n
+      Err(e) => {
+        if !e.is_would_block() {
+          panic("recv failed: " + e.message())
+        }
+      }
+    }
+    attempts = attempts + 1
+  }
+  panic("recv kept returning WouldBlock")
+}
+
+fn same_bytes(a : Bytes, a_off : Int, b : Bytes, b_off : Int, len : Int) -> Bool {
+  for i in 0..<len {
+    if a[a_off + i] != b[b_off + i] {
+      return false
+    }
+  }
+  true
+}
+
+fn ecn_eq(a : Option[EcnCodepoint], b : Option[EcnCodepoint]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => x == y
+    _ => false
+  }
+}
+
+// Port of `test_send_recv`.
+fn send_recv(send : UdpSocket, recv : UdpSocket, t : Transmit) -> Unit {
+  ok_or_panic(send.try_send(t), "send")
+  let bufs = RecvBuffers::new(1, 65535)
+  let segment_size = match t.segment_size {
+    Some(s) => s
+    None => t.length
+  }
+  let expected = t.length / segment_size
+  let send_addr = local(send)
+  let recv_addr = local(recv)
+  let mut datagrams = 0
+  while datagrams < expected {
+    let n = recv_wait(recv, bufs)
+    expect(n == 1, "recv returned " + n.to_string())
+    let meta = bufs.meta(0)
+    let segments = meta.len / meta.stride
+    for i in 0..<segments {
+      expect(
+        same_bytes(bufs.data(), i * meta.stride, t.contents, t.offset + (datagrams + i) * segment_size, segment_size),
+        "segment " + (datagrams + i).to_string() + " content mismatch",
+      )
+    }
+    datagrams = datagrams + segments
+    expect(meta.addr.port == send_addr.port, "source port")
+    let send_v6 = send_addr.is_ipv6()
+    let recv_v6 = recv_addr.is_ipv6()
+    let addresses : Array[IpAddr] = [meta.addr.ip]
+    match meta.dst_ip {
+      Some(ip) => addresses.push(ip)
+      None => ()
+    }
+    for addr in addresses {
+      if !recv_v6 {
+        expect(addr == IpAddr::localhost_v4(), "expected 127.0.0.1, got " + addr.to_string())
+      } else if !send_v6 {
+        // Windows reports real IPv4 addresses, *nix IPv4-mapped: canonicalize to mapped.
+        expect(
+          addr.to_ipv6_mapped() == IpAddr::localhost_v4().to_ipv6_mapped(),
+          "expected ::ffff:127.0.0.1, got " + addr.to_string(),
+        )
+      } else {
+        expect(
+          addr == IpAddr::localhost_v6() || addr == IpAddr::localhost_v4().to_ipv6_mapped(),
+          "expected ::1 or ::ffff:127.0.0.1, got " + addr.to_string(),
+        )
+      }
+    }
+    expect(ecn_eq(meta.ecn, t.ecn), "ecn mismatch")
+  }
+  expect(datagrams == expected, "datagram count")
+}
+
+fn transmit(dst : SocketAddr, contents : Bytes) -> Transmit {
+  Transmit::new(dst, contents)
+}
+
+test "basic" {
+  let send = bind_v6_or_v4()
+  let recv = bind_v6_or_v4()
+  send_recv(send, recv, transmit(local(recv), text("hello")))
+  close(send)
+  close(recv)
+}
+
+test "basic_src_ip" {
+  let send = bind_v6_or_v4()
+  let recv = bind_v6_or_v4()
+  let t = Transmit::{ ..transmit(local(recv), text("hello")), src_ip: Some(local(send).ip) }
+  send_recv(send, recv, t)
+  close(send)
+  close(recv)
+}
+
+test "ecn_v6" {
+  let send = bind_v6()
+  let recv = bind_v6()
+  for cp in [EcnCodepoint::Ect0, EcnCodepoint::Ect1] {
+    send_recv(send, recv, Transmit::{ ..transmit(local(recv), text("hello")), ecn: Some(cp) })
+  }
+  close(send)
+  close(recv)
+}
+
+test "ecn_v4" {
+  let send = bind_v4()
+  let recv = bind_v4()
+  for cp in [EcnCodepoint::Ect0, EcnCodepoint::Ect1] {
+    send_recv(send, recv, Transmit::{ ..transmit(local(recv), text("hello")), ecn: Some(cp) })
+  }
+  close(send)
+  close(recv)
+}
+
+test "ecn_v6_dualstack" {
+  // The unspecified address (not a local one) is required for dual-stack mode.
+  let recv = ok_or_panic(
+    UdpSocket::bind(SocketAddr::new(IpAddr::unspecified_v6(), 0), v6only=false),
+    "bind [::]:0",
+  )
+  expect(!ok_or_panic(recv.only_v6(), "only_v6"), "dual-stack")
+  let port = local(recv).port
+  let recv_v6 = SocketAddr::new(IpAddr::localhost_v6(), port)
+  let recv_v4 = SocketAddr::new(IpAddr::localhost_v4(), port)
+  let pairs = [(IpAddr::localhost_v6(), recv_v6), (IpAddr::localhost_v4(), recv_v4)]
+  for pair in pairs {
+    let (src, dst) = pair
+    let send = ok_or_panic(UdpSocket::bind(SocketAddr::new(src, 0)), "bind sender")
+    for cp in [EcnCodepoint::Ect0, EcnCodepoint::Ect1] {
+      send_recv(send, recv, Transmit::{ ..transmit(dst, text("hello")), ecn: Some(cp) })
+    }
+    close(send)
+  }
+  close(recv)
+}
+
+test "ecn_v4_mapped_v6" {
+  let send = ok_or_panic(
+    UdpSocket::bind(SocketAddr::new(IpAddr::unspecified_v6(), 0), v6only=false),
+    "bind [::]:0",
+  )
+  let recv = bind_v4()
+  let dst = SocketAddr::new(IpAddr::localhost_v4().to_ipv6_mapped(), local(recv).port)
+  for cp in [EcnCodepoint::Ect0, EcnCodepoint::Ect1] {
+    send_recv(send, recv, Transmit::{ ..transmit(dst, text("hello")), ecn: Some(cp) })
+  }
+  close(send)
+  close(recv)
+}
+
+test "gso" {
+  let send = bind_v6_or_v4()
+  let recv = bind_v6_or_v4()
+  let max_segments = ok_or_panic(send.max_gso_segments(), "max_gso_segments")
+  expect(max_segments >= 1, "max_gso_segments >= 1")
+  let segment = 128
+  let msg = fill(segment * max_segments, 0xAB)
+  send_recv(send, recv, Transmit::{ ..transmit(local(recv), msg), segment_size: Some(segment) })
+  close(send)
+  close(recv)
+}
+
+test "socket_buffers" {
+  let size = 123456L
+  // Linux and Android double the requested size; everyone else is sane.
+  let factor = if is_linux() { 2L } else { 1L }
+  let send = bind_v4()
+  let recv = bind_v4()
+  for sock in [send, recv] {
+    let before = ok_or_panic(sock.send_buffer_size(), "send_buffer_size")
+    expect(before != size * factor, "make sure buffer is not already desired size")
+    ok_or_panic(sock.set_send_buffer_size(size), "set_send_buffer_size")
+    let after = ok_or_panic(sock.send_buffer_size(), "send_buffer_size after")
+    expect(after == size * factor, "send buffer " + before.to_string() + " -> " + after.to_string())
+    ok_or_panic(sock.set_recv_buffer_size(size), "set_recv_buffer_size")
+    let rafter = ok_or_panic(sock.recv_buffer_size(), "recv_buffer_size after")
+    expect(rafter == size * factor, "recv buffer -> " + rafter.to_string())
+  }
+  send_recv(send, recv, transmit(local(recv), text("hello")))
+  close(send)
+  close(recv)
+}
+
+// Linux/Android: UDP_GRO is available (64 segments) while Windows-only URO control is not.
+fn is_linux() -> Bool {
+  let s = bind_v4()
+  let gro = ok_or_panic(s.gro_segments(), "gro")
+  let uro = s.set_gro(false)
+  close(s)
+  gro == 64 && uro.is_err()
+}
+
+fn busy_wait_ms(ms : Int) -> Unit {
+  let end = monotonic_ns() + ms.to_int64() * 1000000L
+  while monotonic_ns() < end {
+    ()
+  }
+}
+
+test "recv_survives_icmp_unreachable_from_prior_send" {
+  let receiver = bind_v4()
+  let receiver_addr = local(receiver)
+  let sender = bind_v4()
+  let sender_addr = local(sender)
+  let tmp = bind_v4()
+  let closed_addr = local(tmp)
+  close(tmp)
+  ok_or_panic(receiver.try_send(transmit(closed_addr, text("void"))), "send to closed port")
+  // Give the ICMP reply time to arrive before the real datagram and the recv.
+  busy_wait_ms(100)
+  ok_or_panic(sender.try_send(transmit(receiver_addr, text("hello"))), "send hello")
+  let bufs = RecvBuffers::new(1, 16)
+  let n = recv_wait(receiver, bufs)
+  expect(n == 1, "recv must not surface the ICMP error")
+  expect(same_bytes(bufs.data(), 0, text("hello"), 0, 5) && bufs.len(0) == 5, "hello payload")
+  expect(bufs.meta(0).addr.port == sender_addr.port, "sender port")
+  close(receiver)
+  close(sender)
+}
+
+test "recv_single_after_truncation_returns_would_block_instead_of_spin" {
+  let receiver = bind_v4()
+  let recv_addr = local(receiver)
+  let sender = bind_v4()
+  ok_or_panic(sender.try_send(transmit(recv_addr, fill(256, 0xAB))), "send 256")
+  expect(ok_or_panic(receiver.poll_readable(5000), "poll"), "readable")
+  let bufs = RecvBuffers::new(1, 64)
+  let mut r = receiver.recv(bufs)
+  // Linux `recvmmsg` returns the truncated datagram flagged; Apple/BSD `recvmsg` drops it.
+  match r {
+    Ok(n) => {
+      expect(n == 1 && bufs.meta(0).truncated && bufs.len(0) == 64, "truncated datagram flagged")
+      r = receiver.recv(bufs)
+    }
+    Err(_) => ()
+  }
+  expect_err(r, -1, "expected WouldBlock when no valid datagram remains")
+  close(receiver)
+  close(sender)
+}
+
+test "recv_single_skips_truncated_datagrams" {
+  let receiver = bind_v4()
+  let recv_addr = local(receiver)
+  let sender = bind_v4()
+  ok_or_panic(sender.try_send(transmit(recv_addr, fill(256, 0xAB))), "send 256")
+  ok_or_panic(sender.try_send(transmit(recv_addr, text("valid"))), "send valid")
+  busy_wait_ms(20)
+  let bufs = RecvBuffers::new(1, 64)
+  let mut n = recv_wait(receiver, bufs)
+  if bufs.meta(0).truncated {
+    n = recv_wait(receiver, bufs)
+  }
+  expect(n == 1, "one datagram")
+  expect(bufs.len(0) == 5 && same_bytes(bufs.data(), 0, text("valid"), 0, 5), "valid payload")
+  close(receiver)
+  close(sender)
+}
+
+test "recv_single_after_shutdown_rd_returns_would_block" {
+  let sender = bind_v4()
+  let receiver = bind_v4()
+  ok_or_panic(receiver.connect(local(sender)), "connect")
+  ok_or_panic(receiver.shutdown(0), "shutdown(Read)")
+  expect_err(receiver.recv(RecvBuffers::new(1, 64)), -1, "recv after SHUT_RD")
+  close(sender)
+  close(receiver)
+}
+
+test "apple_fast_datapath" {
+  let send = bind_v4()
+  let recv = bind_v4()
+  let dst = local(recv)
+  expect(!ok_or_panic(send.is_apple_fast_path_enabled(), "enabled?"), "fast path disabled initially")
+  expect(ok_or_panic(send.max_gso_segments(), "gso") >= 1, "gso")
+  match send.set_apple_fast_path(true) {
+    Err(e) => {
+      // Not an Apple platform (or the OS lacks sendmsg_x/recvmsg_x).
+      expect(e.status() == -6, "Unsupported off Apple: " + e.message())
+      expect(!ok_or_panic(send.is_apple_fast_path_enabled(), "enabled?"), "still disabled")
+    }
+    Ok(_) => {
+      ok_or_panic(recv.set_apple_fast_path(true), "enable recv")
+      expect(ok_or_panic(send.is_apple_fast_path_enabled(), "enabled?"), "enabled")
+      let segments = ok_or_panic(send.max_gso_segments(), "gso")
+      expect(segments == BATCH_SIZE, "max_gso_segments == BATCH_SIZE")
+      expect(ok_or_panic(recv.batch_size(), "batch") == BATCH_SIZE, "batch_size == BATCH_SIZE")
+      let segment = 128
+      let msg = Bytes::new(segment * segments)
+      for i in 0..<msg.length() {
+        msg[i] = ((0xAB + i / segment) & 0xFF).to_byte()
+      }
+      ok_or_panic(
+        send.try_send(Transmit::{ ..transmit(dst, msg), segment_size: Some(segment) }),
+        "sendmsg_x",
+      )
+      let bufs = RecvBuffers::new(BATCH_SIZE, 2048)
+      let mut total = 0
+      while total < segments {
+        let n = recv_wait(recv, bufs)
+        for k in 0..<n {
+          let m = bufs.meta(k)
+          let got = m.len / m.stride
+          for j in 0..<got {
+            expect(
+              same_bytes(bufs.data(), k * 2048 + j * m.stride, msg, (total + j) * segment, segment),
+              "segment content",
+            )
+          }
+          total = total + got
+        }
+      }
+      expect(total == segments, "all segments")
+      ok_or_panic(send.set_apple_fast_path(false), "disable")
+      expect(ok_or_panic(send.max_gso_segments(), "gso") == 1, "max_gso_segments back to 1")
+    }
+  }
+  close(send)
+  close(recv)
+}
+
+test "apple_fast_recv_after_shutdown_rd_returns_would_block" {
+  let sender = bind_v4()
+  let receiver = bind_v4()
+  ok_or_panic(receiver.connect(local(sender)), "connect")
+  match receiver.set_apple_fast_path(true) {
+    Ok(_) => {
+      ok_or_panic(receiver.shutdown(0), "shutdown(Read)")
+      expect_err(receiver.recv(RecvBuffers::new(1, 64)), -1, "recvmsg_x after SHUT_RD")
+    }
+    Err(e) => expect(e.status() == -6, "Unsupported off Apple")
+  }
+  close(sender)
+  close(receiver)
+}
+
+test "effective_segment_size" {
+  let dst = SocketAddr::new(IpAddr::unspecified_v4(), 1)
+  let ten = Bytes::new(10)
+  let t = Transmit::new(dst, ten)
+  expect(
+    Transmit::{ ..t, segment_size: Some(15) }.effective_segment_size().is_none(),
+    "segment_size > content_len should yield no effective segment_size",
+  )
+  expect(
+    Transmit::{ ..t, segment_size: Some(10) }.effective_segment_size().is_none(),
+    "segment_size == content_len should yield no effective segment_size",
+  )
+  expect(t.effective_segment_size().is_none(), "no segment_size should yield no effective segment_size")
+  match Transmit::{ ..t, segment_size: Some(5) }.effective_segment_size() {
+    Some(v) => expect(v == 5, "segment_size < content_len should yield effective segment_size")
+    None => panic("segment_size < content_len should yield effective segment_size")
+  }
+}
+
+test "ecn codepoints, IpAddr and SocketAddr parsing and formatting" {
+  expect(EcnCodepoint::from_bits(2) == Some(EcnCodepoint::Ect0), "ect0")
+  expect(EcnCodepoint::from_bits(1) == Some(EcnCodepoint::Ect1), "ect1")
+  expect(EcnCodepoint::from_bits(3) == Some(EcnCodepoint::Ce), "ce")
+  expect(EcnCodepoint::from_bits(0).is_none(), "not-ect")
+  expect(EcnCodepoint::from_bits(0xFE) == Some(EcnCodepoint::Ect0), "only two bits")
+  expect(EcnCodepoint::Ce.to_bits() == 3, "ce bits")
+  expect(IpAddr::localhost_v4().to_string() == "127.0.0.1", "v4 text")
+  expect(IpAddr::localhost_v6().to_string() == "::1", "v6 text")
+  expect(IpAddr::unspecified_v6().to_string() == "::", "unspecified text")
+  expect(IpAddr::localhost_v4().to_ipv6_mapped().to_string() == "::ffff:127.0.0.1", "mapped text")
+  let fe80 = IpAddr::parse("fe80::1:2")
+  expect(fe80 == IpAddr::v6([0xfe80, 0, 0, 0, 0, 0, 1, 2]), "parse fe80")
+  match fe80 {
+    Some(ip) => expect(ip.to_string() == "fe80::1:2", "fe80 text " + ip.to_string())
+    None => panic("fe80 parse")
+  }
+  expect(IpAddr::parse("2001:db8:0:0:1:0:0:1") == IpAddr::v6([0x2001, 0xdb8, 0, 0, 1, 0, 0, 1]), "full")
+  match IpAddr::parse("2001:db8:0:0:1:0:0:1") {
+    Some(ip) => expect(ip.to_string() == "2001:db8::1:0:0:1", "rfc5952 " + ip.to_string())
+    None => panic("parse")
+  }
+  expect(IpAddr::parse("::ffff:10.1.2.3") == Some(IpAddr::v4(10, 1, 2, 3).to_ipv6_mapped()), "embedded v4")
+  expect(IpAddr::parse("10.1.2.3") == Some(IpAddr::v4(10, 1, 2, 3)), "v4 parse")
+  expect(IpAddr::parse("256.1.1.1").is_none(), "octet range")
+  expect(IpAddr::parse("01.1.1.1").is_none(), "leading zero")
+  expect(IpAddr::parse("1::2::3").is_none(), "two ::")
+  expect(IpAddr::parse("1:2:3:4:5:6:7:8:9").is_none(), "too many groups")
+  expect(IpAddr::parse("12345::").is_none(), "group too long")
+  let mapped = IpAddr::v4(1, 2, 3, 4).to_ipv6_mapped()
+  expect(mapped.to_ipv4_mapped() == Some(IpAddr::v4(1, 2, 3, 4)), "unmap")
+  expect(mapped.is_ipv4_or_mapped() && !IpAddr::localhost_v6().is_ipv4_or_mapped(), "is mapped")
+  let o = IpAddr::v4(192, 168, 1, 254).octets()
+  expect(o.length() == 4 && o[0] == (192).to_byte() && o[3] == (254).to_byte(), "octets")
+  expect(IpAddr::localhost_v6().octets()[15] == (1).to_byte(), "v6 octets")
+  expect(SocketAddr::parse("127.0.0.1:443") == Some(SocketAddr::new(IpAddr::localhost_v4(), 443)), "sa v4")
+  expect(SocketAddr::parse("[::1]:8080") == Some(SocketAddr::new(IpAddr::localhost_v6(), 8080)), "sa v6")
+  expect(SocketAddr::parse("[::1]:65536").is_none(), "port range")
+  expect(SocketAddr::parse("::1:80").is_none(), "unbracketed v6")
+  expect(SocketAddr::new(IpAddr::localhost_v6(), 1).to_string() == "[::1]:1", "sa text")
+}
+
+test "use after close, double close and stale handles return BadHandle" {
+  let s = bind_v4()
+  let addr = local(s)
+  expect(addr.ip == IpAddr::localhost_v4() && addr.port > 0, "port 0 resolves to a real port")
+  close(s)
+  expect_err(s.close(), -2, "double close")
+  expect_err(s.local_addr(), -2, "local_addr after close")
+  expect_err(s.try_send(transmit(addr, text("x"))), -2, "send after close")
+  expect_err(s.send(transmit(addr, text("x"))), -2, "lenient send still reports BadHandle")
+  expect_err(s.recv(RecvBuffers::new(1, 16)), -2, "recv after close")
+  expect_err(s.poll_readable(0), -2, "poll after close")
+  expect_err(s.max_gso_segments(), -2, "gso after close")
+  // The slot is reused with a new generation: the old handle stays dead.
+  let s2 = bind_v4()
+  expect_err(s.gro_segments(), -2, "stale handle")
+  expect(ok_or_panic(s2.gro_segments(), "live") >= 1, "live handle")
+  close(s2)
+  // Thousands of open/close cycles never exhaust the handle table.
+  for _ in 0..<1500 {
+    close(bind_v4())
+  }
+}
+
+test "invalid arguments are rejected without touching the socket" {
+  expect_err(UdpSocket::bind(SocketAddr::new(IpAddr::localhost_v4(), 70000)), -7, "port range")
+  expect_err(UdpSocket::bind(SocketAddr::new(IpAddr::localhost_v4(), 0), v6only=true), -3, "v6only on v4")
+  let s = bind_v4()
+  let dst = local(s)
+  let data = text("abc")
+  expect_err(s.try_send(Transmit::{ ..transmit(dst, data), offset: 2, length: 5 }), -3, "range")
+  expect_err(s.send_to(dst, data, -1, 1), -3, "negative offset")
+  expect_err(s.recv(RecvBuffers::new(1, 16)), -1, "empty socket would block")
+  expect(!ok_or_panic(s.poll_readable(0), "poll 0"), "not readable")
+  expect(ok_or_panic(s.poll_writable(0), "poll w"), "writable")
+  let mut batch = TxBatch::new()
+  expect(ok_or_panic(s.send_batch(batch, data), "empty batch") == 0, "empty batch sends nothing")
+  expect(batch.push(dst, 2, 5), "push accepts")
+  expect_err(s.send_batch(batch, data), -3, "descriptor out of range")
+  expect(UdpError::Os(22).message().length() > 0, "os message")
+  expect(UdpError::WouldBlock.is_would_block() && UdpError::Os(4).os_code() == Some(4), "helpers")
+  close(s)
+}
+
+test "dscp marks the traffic class above the ECN bits" {
+  for fam in [4, 6] {
+    let pair = if fam == 4 {
+      Some((bind_v4(), bind_v4()))
+    } else {
+      match (try_bind_v6(), try_bind_v6()) {
+        (Some(a), Some(b)) => Some((a, b))
+        _ => None
+      }
+    }
+    match pair {
+      None => ()
+      Some(p) => {
+        let (send, recv) = p
+        let dst = local(recv)
+        let bufs = RecvBuffers::new(1, 2048)
+        ok_or_panic(
+          send.try_send_with_dscp(Transmit::{ ..transmit(dst, text("d")), ecn: Some(EcnCodepoint::Ect0) }, 46),
+          "send dscp",
+        )
+        expect(recv_wait(recv, bufs) == 1, "recv")
+        let m = bufs.meta(0)
+        expect(ecn_eq(m.ecn, Some(EcnCodepoint::Ect0)), "ecn kept")
+        match m.tclass {
+          Some(tc) => expect(tc == ((46 << 2) | 2), "tclass " + tc.to_string())
+          None => ()
+        }
+        set_dscp(0x40 | 10)
+        expect(dscp() == 10, "six low bits")
+        ok_or_panic(send.try_send(Transmit::{ ..transmit(dst, text("e")), ecn: Some(EcnCodepoint::Ect1) }), "send")
+        expect(recv_wait(recv, bufs) == 1, "recv")
+        match bufs.meta(0).tclass {
+          Some(tc) => expect(tc == ((10 << 2) | 1), "process dscp " + tc.to_string())
+          None => ()
+        }
+        set_dscp(0)
+        expect(!ok_or_panic(send.sendmsg_einval(), "einval"), "no EINVAL latch")
+        close(send)
+        close(recv)
+      }
+    }
+  }
+}
+
+test "dst_ip, may_fragment and gro_segments" {
+  let send = bind_v4()
+  let recv = bind_v4()
+  ok_or_panic(send.send_to(local(recv), text("x"), 0, 1), "send_to")
+  let bufs = RecvBuffers::new(1, 64)
+  expect(recv_wait(recv, bufs) == 1, "recv")
+  let m = bufs.meta(0)
+  match m.dst_ip {
+    Some(ip) => expect(ip == IpAddr::localhost_v4(), "dst_ip " + ip.to_string())
+    None => ()
+  }
+  expect(!m.truncated && m.len == 1 && m.stride == 1, "single datagram")
+  let gro = ok_or_panic(recv.gro_segments(), "gro")
+  expect(gro == 1 || gro == 64, "gro segments")
+  let _ = ok_or_panic(recv.may_fragment(), "may_fragment")
+  close(send)
+  close(recv)
+}
+
+test "send_batch and batched recv move BATCH_SIZE datagrams" {
+  let send = bind_v4()
+  let recv = bind_v4()
+  let dst = local(recv)
+  let data = Bytes::new(BATCH_SIZE * 100)
+  let mut batch = TxBatch::new()
+  for i in 0..<BATCH_SIZE {
+    for j in 0..<100 {
+      data[i * 100 + j] = (i + 1).to_byte()
+    }
+    let ok = if i % 2 == 0 {
+      batch.push(dst, i * 100, 60 + i, ecn=EcnCodepoint::Ect0)
+    } else {
+      batch.push(dst, i * 100, 60 + i)
+    }
+    expect(ok, "push")
+  }
+  expect(!batch.push(dst, 0, 1), "batch full")
+  expect(batch.count() == BATCH_SIZE, "count")
+  let mut sent = 0
+  while sent < BATCH_SIZE {
+    match send.send_batch(batch, data) {
+      Ok(n) => {
+        expect(n > 0, "progress")
+        sent = sent + n
+        if sent < BATCH_SIZE {
+          // Rebuild the remainder (rare on loopback).
+          batch.clear()
+          for i in sent..<BATCH_SIZE {
+            let _ = if i % 2 == 0 {
+              batch.push(dst, i * 100, 60 + i, ecn=EcnCodepoint::Ect0)
+            } else {
+              batch.push(dst, i * 100, 60 + i)
+            }
+          }
+        }
+      }
+      Err(e) => {
+        expect(e.is_would_block(), "send_batch: " + e.message())
+        let _ = send.poll_writable(5000)
+      }
+    }
+  }
+  let bufs = RecvBuffers::new(BATCH_SIZE, 2048)
+  let max_batch = ok_or_panic(recv.batch_size(), "batch_size")
+  let mut got = 0
+  while got < BATCH_SIZE {
+    let n = recv_wait(recv, bufs)
+    expect(n >= 1 && n <= max_batch, "batch count " + n.to_string())
+    for k in 0..<n {
+      let i = got + k
+      let m = bufs.meta(k)
+      expect(m.len == 60 + i, "len " + m.len.to_string())
+      let p = bufs.payload(k)
+      expect(p.length() == m.len, "payload view")
+      expect(bufs.payload_bytes(k)[0] == (i + 1).to_byte(), "payload byte")
+      let want = if i % 2 == 0 { Some(EcnCodepoint::Ect0) } else { None }
+      expect(ecn_eq(m.ecn, want), "ecn per datagram")
+    }
+    got = got + n
+  }
+  close(send)
+  close(recv)
+}
+
+test "close while a poll is pending on a copy of the socket" {
+  let s = bind_v4()
+  let copy = s
+  close(s)
+  expect_err(copy.poll_readable(-1), -2, "poll on closed copy returns immediately")
+}
+
+test "send after shutdown(write) fails with an OS error instead of SIGPIPE" {
+  let s = bind_v4()
+  let peer = bind_v4()
+  ok_or_panic(s.connect(local(peer)), "connect")
+  ok_or_panic(s.shutdown(1), "shutdown(Write)")
+  match s.try_send(transmit(local(peer), text("x"))) {
+    Ok(_) => panic("send after SHUT_WR must fail")
+    Err(e) => expect(e.os_code().is_some(), "os error expected: " + e.message())
+  }
+  close(s)
+  close(peer)
+}

@@ -1,0 +1,26 @@
+[package]
+name = "shell_e2e"
+version = "0.1.0"
+
+# pion-native packages from this checkout; pion-packages at their published tags. `crypto` and
+# `base64` are pinned at the root so every tag's sibling `../crypto` / `../base64` resolves to one
+# copy (without the `crypto` pin, `tls13` and `mainline_dht` fail to type-check: E_TYPE_MISMATCH).
+[dependencies]
+udp = { path = "../../../packages/udp" }
+netwatch = { path = "../../../packages/netwatch" }
+sqlite = { path = "../../../packages/sqlite" }
+fs_ops = { path = "../../../packages/fs_ops" }
+opus = { path = "../../../packages/opus" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.2", subdir = "packages/crypto" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.2", subdir = "packages/base64" }
+crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto_accel-v0.1.3", subdir = "packages/crypto_accel" }
+tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.6.0", subdir = "packages/tls13" }
+quic = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "quic-v0.3.0", subdir = "packages/quic" }
+zstd = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "zstd-v0.2.0", subdir = "packages/zstd" }
+http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0.2.0", subdir = "packages/http1" }
+websocket = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "websocket-v0.3.0", subdir = "packages/websocket" }
+iroh_relay = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "iroh_relay-v0.1.0", subdir = "packages/iroh_relay" }
+mdns = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "mdns-v0.1.0", subdir = "packages/mdns" }
+mainline_dht = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "mainline_dht-v0.1.0", subdir = "packages/mainline_dht" }
+adb_proto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "adb_proto-v0.1.0", subdir = "packages/adb_proto" }
+netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "netaddr-v0.1.2", subdir = "packages/netaddr" }

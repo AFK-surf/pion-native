@@ -99,6 +99,20 @@ A host-provided SQLite link mode (omitting `-lsqlite3` when the host binary alre
 - **Cascading cleanup on close**: `Db::close` drains in-flight ops and finalizes all remaining prepared statements in an intrusive per-connection list (zero heap allocation) before calling `sqlite3_close_v2`.
 - **Transaction exclusivity**: `Db::transaction` / `Db::savepoint` callbacks require exclusive logical access to the connection for their duration.
 
+## End-to-End Shell Stack (`bench/shell_e2e`)
+
+All five packages, together with the `pion-packages` protocol stacks (`quic`, `tls13`, `zstd`, `http1`, `websocket`, `iroh_relay`, `mdns`, `mainline_dht`, `adb_proto`), run in one Pion program on real UDP sockets, files, SQLite and libopus. The same program is measured head to head against a Rust `--release` (fat LTO) twin: `noq-proto` + `noq-udp` + `rustls`, libzstd, `httparse` + `tungstenite`, `rusqlite`, `std::fs` + `libc`, `opus-rs` and `netwatch`. Every run's stdout must be byte-identical across the two.
+
+Real-UDP QUIC interop passes in both directions, Pion client with Rust server and Rust client with Pion server, over X25519 and X25519MLKEM768. Each run covers a zstd stream upload, DATAGRAM echoes across a NAT rebinding, and an echo stream after the migration.
+
+Results on macOS ARM64 (Apple M5 Max, shared host), Pion compared with Rust (above 1.00x means Pion is faster or smaller):
+
+| | stripped executable | peak RSS | CPU time |
+| --- | --- | --- | --- |
+| Pion vs Rust | 1.40 MiB vs 4.29 MiB (67% smaller) | 27–57% lower on every workload | 1.00x on storage + media, 0.95x on DATAGRAM + migration, 0.68–0.73x on zstd/QUIC/relay pipelines |
+
+The pipelines trail Rust mostly because Pion's streaming SHA-256 is pure software, and because Pion's zstd compresses less at the same level. Full tables, root causes and reproduction commands are in [`bench/shell_e2e/README.md`](bench/shell_e2e/README.md).
+
 ## Development & Verification
 
 ```sh
@@ -111,6 +125,8 @@ pionc run packages/udp/e2e/threads
 pionc run packages/netwatch/e2e/threads
 pionc run packages/fs_ops/e2e/threads
 pionc run packages/opus/e2e/threads
+PIONC=/path/to/pionc sh bench/shell_e2e/run_e2e.sh     # whole-stack end-to-end + Pion <-> Rust interop (needs network, cargo)
+PIONC=/path/to/pionc sh bench/shell_e2e/run_bench.sh   # whole-stack head-to-head vs Rust --release
 ```
 
 ## License

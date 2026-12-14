@@ -1,0 +1,119 @@
+///| Relay frame pipeline, as a shell's relay path runs it (in memory, both ends in-process):
+///| HTTP/1.1 Upgrade (`iroh_relay` over `http1`) -> per message: `zstd` stream-compress a
+///| 16 KiB block of the log corpus and flush, wrap it in an iroh relay client datagram frame,
+///| send it as a masked WebSocket binary message -> relay side: WebSocket decode, relay frame
+///| decode, re-frame as relay-to-client datagram, unmasked WebSocket message -> client side:
+///| WebSocket decode, relay frame decode, zstd stream-decode, SHA-256 of the plain text.
+import "crypto"
+import "udp"
+import "iroh_relay"
+import "websocket"
+import "zstd"
+
+let ws_key : String = "dGhlIHNhbXBsZSBub25jZQ=="
+
+///| Two valid Ed25519 public keys (RFC 8032 test vectors 1 and 2) as endpoint ids.
+let peer_a : String = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+let peer_b : String = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+
+fn digest_hex(b : Bytes) -> String {
+  crypto::bytes_to_hex(crypto::sha256(b))
+}
+
+pub fn relay_pipeline(world : World, messages : Int, size : Int) -> Int {
+  let t0 = udp::monotonic_ns()
+  // 1. Upgrade handshake.
+  let req = match iroh_relay::build_upgrade_request(iroh_relay::UpgradeRequest::new("relay.example.com", ws_key)) {
+    Ok(b) => b
+    Err(_) => return 1
+  }
+  let parsed = match iroh_relay::parse_upgrade_request(req) {
+    Ok(iroh_relay::UpgradeParse::Complete(p)) => p
+    _ => return 1
+  }
+  let resp = match iroh_relay::build_upgrade_response(parsed.ws_key, parsed.version, None) {
+    Ok(b) => b
+    Err(_) => return 1
+  }
+  match iroh_relay::parse_upgrade_response(resp, ws_key) {
+    Ok(iroh_relay::UpgradeResponseParse::Complete(_)) => ()
+    _ => return 1
+  }
+  io_println(
+    world,
+    "upgrade request_sha256=" + digest_hex(req) + " response_sha256=" + digest_hex(resp) + " accept=" +
+    websocket::compute_accept_key(ws_key),
+  )
+  // 2. Frames.
+  let corpus = log_corpus()
+  let a = iroh_relay::EndpointId::from_bytes_at(unhex(peer_a), 0)
+  let b = iroh_relay::EndpointId::from_bytes_at(unhex(peer_b), 0)
+  let cache = iroh_relay::KeyCache::new(64)
+  let enc = match zstd::ZstdStreamEncoder::new(3, false) {
+    Ok(e) => e
+    Err(_) => return 1
+  }
+  let dec = zstd::ZstdStreamDecoder::new()
+  let relay_in = websocket::Decoder::new(websocket::Role::Server, 1 << 20)
+  let client_in = websocket::Decoder::new(websocket::Role::Client, 1 << 20)
+  let hasher = crypto::Sha256::new()
+  let mut plain = 0
+  let mut wire = 0
+  for i in 0..<messages {
+    let off = ((i.to_int64() * 7919L * 61L) % (1048576L - size.to_int64())).to_int()
+    // Client: compress, frame for peer B, mask.
+    let z1 = match enc.write(corpus.slice(off, off + size)) {
+      Ok(z) => z
+      Err(_) => return 1
+    }
+    let z2 = match enc.flush() {
+      Ok(z) => z
+      Err(_) => return 1
+    }
+    let z = if z1.length() == 0 { z2 } else {
+      let j = Bytes::new(z1.length() + z2.length())
+      z1.blit_to(j, 0, 0, z1.length())
+      z2.blit_to(j, 0, z1.length(), z2.length())
+      j
+    }
+    let frame = iroh_relay::encode_datagram_frame(4, b, iroh_relay::Datagrams::from_bytes(z))
+    let mask = ((i.to_int64() * 2654435761L) & 0xffffffffL).to_uint64().to_uint()
+    let up = websocket::encode_message(websocket::Message::Binary(frame), Some(mask))
+    wire = wire + up.length()
+    // Relay: decode the client's message, forward to B as coming from A.
+    relay_in.feed(up)
+    let got = match relay_in.next_message() {
+      Ok(Some(websocket::Message::Binary(p))) => p.to_imm()
+      _ => return 2
+    }
+    if !iroh_relay::is_datagram_frame(got, 4, cache) { return 3 }
+    let dst = iroh_relay::datagram_frame_id(got)
+    if dst != b { return 3 }
+    let fwd = iroh_relay::encode_datagram_frame(6, a, iroh_relay::datagram_frame_datagrams(got))
+    let down = websocket::encode_message(websocket::Message::Binary(fwd), None)
+    wire = wire + down.length()
+    // Client B: decode, unwrap, decompress, hash.
+    client_in.feed(down)
+    let msg = match client_in.next_message() {
+      Ok(Some(websocket::Message::Binary(p))) => p.to_imm()
+      _ => return 4
+    }
+    match iroh_relay::decode_relay_to_client(msg, cache, iroh_relay::ProtocolVersion::V2) {
+      Ok(iroh_relay::RelayToClientMsg::Datagrams(src, d)) => {
+        if src != a { return 5 }
+        match dec.decode(d.contents.to_bytes(), 1 << 20, 0) {
+          Ok(r) => {
+            hasher.update(r.data)
+            plain = plain + r.data.length()
+          }
+          Err(_) => return 6
+        }
+      }
+      _ => return 5
+    }
+  }
+  let total = udp::monotonic_ns() - t0
+  io_println(world, "relay messages=" + messages.to_string() + " plain_bytes=" + plain.to_string() + " sha256=" + hasher.finalize_hex())
+  io_eprintln(world, "{\"total_ns\":" + total.to_string() + ",\"ops\":" + messages.to_string() + ",\"wire_bytes\":" + wire.to_string() + "}")
+  0
+}

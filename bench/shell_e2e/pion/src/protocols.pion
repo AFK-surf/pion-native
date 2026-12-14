@@ -1,0 +1,190 @@
+///| Discovery and device-protocol round trips of the shell stack, each through its real wire
+///| encoding (functional checks; not part of the Rust head-to-head):
+///|   `mdns`: endpoint B publishes its addresses, endpoint A subscribes and discovers them
+///|           (two lookups exchanging their real DNS packets on a simulated subnet);
+///|   `mainline_dht`: a find_node query and its response (BEP 5 KRPC over bencode), answered
+///|           from a routing table of 64 nodes, decoded back to the same closest nodes;
+///|   `adb_proto`: a client session opens a shell stream through the StreamMux, the device
+///|           accepts it and sends data back; every packet crosses the wire as encoded bytes.
+import "adb_proto"
+import "mainline_dht"
+import "mdns"
+import "netaddr"
+
+fn id32(n : Int) -> Bytes {
+  let b = Bytes::new(32)
+  for i in 0..<32 { b[i] = ((n * 37 + i * 11 + 3) & 255).to_byte() }
+  b
+}
+
+fn bytes_same(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+fn mdns_roundtrip() -> String {
+  let mut a = match mdns::MdnsAddressLookup::new(id32(0), false, mdns::n0_service_name, id32(100), 0L) {
+    Ok(l) => l
+    Err(e) => return "mdns error " + e.to_string()
+  }
+  let mut b = match mdns::MdnsAddressLookup::new(id32(1), true, mdns::n0_service_name, id32(101), 0L) {
+    Ok(l) => l
+    Err(e) => return "mdns error " + e.to_string()
+  }
+  let sub = a.subscribe()
+  let addr = match netaddr::SocketAddr::parse("192.168.1.2:11111") {
+    Some(x) => x
+    None => return "mdns error addr"
+  }
+  let data = mdns::EndpointData::new([addr]).with_user_data("shell-e2e")
+  b.publish(data)
+  let ip_a = match netaddr::IpAddr::parse("192.168.1.1") { Some(x) => x; None => return "mdns error ip" }
+  let ip_b = match netaddr::IpAddr::parse("192.168.1.2") { Some(x) => x; None => return "mdns error ip" }
+  let mut now = 0L
+  let mut packets = 0
+  let mut found = false
+  while now < 5000L && !found {
+    if a.poll_timeout() <= now { a.handle_timeout(now) }
+    if b.poll_timeout() <= now { b.handle_timeout(now) }
+    let mut moved = true
+    while moved {
+      moved = false
+      while true {
+        match a.poll_transmit() {
+          Some(t) => {
+            b.handle_datagram(now, ip_a, t.payload)
+            packets = packets + 1
+            moved = true
+          }
+          None => break
+        }
+      }
+      while true {
+        match b.poll_transmit() {
+          Some(t) => {
+            a.handle_datagram(now, ip_b, t.payload)
+            packets = packets + 1
+            moved = true
+          }
+          None => break
+        }
+      }
+    }
+    while true {
+      match a.poll_output() {
+        Some(mdns::LookupOutput::Event(s, mdns::DiscoveryEvent::Discovered(info))) =>
+        if s == sub && bytes_same(info.endpoint_id, id32(1)) && info.data.eq(data) { found = true }
+        Some(_) => ()
+        None => break
+      }
+    }
+    let next = if a.poll_timeout() < b.poll_timeout() { a.poll_timeout() } else { b.poll_timeout() }
+    now = if next > now { next } else { now + 1L }
+  }
+  "mdns discovered=" + (if found { "1" } else { "0" }) + " name=" + mdns::endpoint_id_to_name(id32(1)).slice(0, 8)
+}
+
+fn dht_roundtrip() -> String {
+  let rng = mainline_dht::Rng::deterministic(7)
+  let me = mainline_dht::Id::random(rng)
+  let mut table = mainline_dht::RoutingTable::new(me)
+  for i in 0..<64 {
+    let _ = table.add(mainline_dht::Node::new(mainline_dht::Id::random(rng), mainline_dht::Addr::new(10, 0, i / 256, i % 256 + 1, 6881), 0L), 0L)
+  }
+  let target = mainline_dht::Id::random(rng)
+  let req = mainline_dht::Message::{
+    transaction_id: 77U, version: None, requester_ip: None, read_only: false,
+    message_type: mainline_dht::MessageType::Request(mainline_dht::RequestSpecific::{
+      requester_id: mainline_dht::Id::random(rng), request_type: mainline_dht::RequestTypeSpecific::FindNode(target),
+    }),
+  }
+  let wire_q = req.to_bytes()
+  let q = match mainline_dht::Message::from_bytes(wire_q, 0L) {
+    Ok(m) => m
+    Err(e) => return "dht error " + e.to_string()
+  }
+  let asked = match q.message_type {
+    mainline_dht::MessageType::Request(r) => match r.request_type {
+      mainline_dht::RequestTypeSpecific::FindNode(t) => t
+      _ => return "dht error kind"
+    }
+    _ => return "dht error kind"
+  }
+  let closest = table.closest(asked)
+  let resp = mainline_dht::Message::{
+    transaction_id: q.transaction_id, version: None, requester_ip: None, read_only: false,
+    message_type: mainline_dht::MessageType::Response(mainline_dht::ResponseSpecific::FindNode(me, closest)),
+  }
+  let back = match mainline_dht::Message::from_bytes(resp.to_bytes(), 0L) {
+    Ok(m) => m
+    Err(e) => return "dht error " + e.to_string()
+  }
+  let nodes = match back.closer_nodes() {
+    Some(n) => n
+    None => return "dht error nodes"
+  }
+  let mut same = nodes.length() == closest.length() && back.transaction_id == 77U
+  for i in 0..<nodes.length() {
+    if same && !(nodes[i].id.eq(closest[i].id) && nodes[i].addr.eq(closest[i].addr)) { same = false }
+  }
+  "dht table=" + table.size().to_string() + " closest=" + nodes.length().to_string() + " match=" + (if same { "1" } else { "0" })
+}
+
+fn wire(p : adb_proto::AdbPacket, sum : adb_proto::Checksum) -> Option[adb_proto::AdbPacket] {
+  match p.encode(sum) {
+    Ok(b) => match adb_proto::decode_packet(b, 0, b.length(), 1048576U) {
+      Ok(Some((q, n))) => if n == b.length() { Some(q) } else { None }
+      _ => None
+    }
+    Err(_) => None
+  }
+}
+
+fn adb_roundtrip() -> String {
+  let sum = adb_proto::checksum_for_version(0x01000000U)
+  let mux = adb_proto::StreamMux::new()
+  mux.add_session(1UL)
+  // Client session 1 opens `shell:` as its local id 5.
+  let open = match wire(adb_proto::AdbPacket::new(adb_proto::Command::Open, 5U, 0U, "shell:\u{0}".to_bytes()), sum) {
+    Some(p) => p
+    None => return "adb error open"
+  }
+  let to_device = match mux.of_session(1UL, open) {
+    Some(p) => p
+    None => return "adb error route"
+  }
+  // The device answers READY from its stream 9 and then writes data.
+  let ready = match wire(adb_proto::AdbPacket::new(adb_proto::Command::Ready, 9U, to_device.arg0, Bytes::new(0)), sum) {
+    Some(p) => p
+    None => return "adb error ready"
+  }
+  let ok_ready = match mux.of_device(ready) {
+    adb_proto::MuxRoute::ToSession(s, q) => s == 1UL && q.arg0 == 9U && q.arg1 == 5U
+    _ => false
+  }
+  let payload = "uid=2000(shell) gid=2000(shell)\n".to_bytes()
+  let write = match wire(adb_proto::AdbPacket::new(adb_proto::Command::Write, 9U, to_device.arg0, payload), sum) {
+    Some(p) => p
+    None => return "adb error write"
+  }
+  let ok_write = match mux.of_device(write) {
+    adb_proto::MuxRoute::ToSession(s, q) => s == 1UL && q.arg1 == 5U && bytes_same(q.data, payload)
+    _ => false
+  }
+  let closes = mux.end(1UL)
+  "adb open=1 ready=" + (if ok_ready { "1" } else { "0" }) + " write=" + (if ok_write { "1" } else { "0" }) + " closes=" +
+  closes.length().to_string()
+}
+
+pub fn protocols(world : World) -> Int {
+  let lines = [mdns_roundtrip(), dht_roundtrip(), adb_roundtrip()]
+  let mut ok = true
+  for l in lines {
+    io_println(world, l)
+    if l.contains("error") || l.contains("=0") { ok = false }
+  }
+  if ok { 0 } else { 1 }
+}

@@ -35,6 +35,7 @@ packages/<name>/                 # Native bridge package
   e2e/threads/                   # Optional multi-threaded `pionc run` check (needs a World)
   src/<name>.pion                # Safe Pion wrapper API
   <name>_test.pion               # Full Pion integration & safety test suite
+bench/shell_e2e/                 # Whole-stack e2e + interop + head-to-head vs Rust (not a workspace member; never in CI)
 scripts/c-suite.sh               # All packages' C11 tests: -O2 -Werror, ASan+UBSan, TSan, in parallel
 .github/workflows/ci.yml         # Ubuntu + macOS CI (<= 60s target, 3m hard cap, ASan+UBSan+TSan)
 ```

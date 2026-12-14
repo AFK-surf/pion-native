@@ -1,0 +1,246 @@
+///| Local shell storage and media pipeline over the real OS: `netwatch` samples the network
+///| interfaces -> `fs_ops` takes the state directory's exclusive `flock`, writes 64 blobs with
+///| atomic replace (fsync + parent directory sync) and CoW-clones each of them -> `sqlite`
+///| writes 5,000 rows in one transaction (commit hook counted), reads every row back in one
+///| `query_all_binary` call, then runs a cross join under a step budget that must preempt it ->
+///| `opus` decodes the 404-packet corpus (48 kHz stereo 20 ms float PCM).
+import "crypto"
+import "fs_ops"
+import "netwatch"
+import "opus"
+import "sqlite"
+import "udp"
+
+fn b01(b : Bool) -> String {
+  if b { "1" } else { "0" }
+}
+
+fn net_line(n : netwatch::IpNet) -> String {
+  let base = n.addr.to_string() + "/" + n.prefix_len.to_string()
+  if n.is_ipv4() { return base }
+  let f = n.flags
+  base + "%" + n.scope_id.to_string() + " d" + b01(f.deprecated) + "t" + b01(f.temporary) + "T" + b01(f.tentative) + "D" +
+  b01(f.duplicated) + "p" + b01(f.permanent)
+}
+
+///| Canonical state dump (shared with the netwatch benchmark): interfaces sorted by name.
+fn net_digest(st : netwatch::NetworkState) -> String {
+  let names : Array[String] = []
+  for i in 0..<st.interfaces.length() { names.push(st.interfaces[i].name) }
+  names.sort()
+  let sb = StringBuilder()
+  let mut naddrs = 0
+  for i in 0..<names.length() {
+    match st.interface(names[i]) {
+      Some(f) => {
+        sb.write_string(f.name + " up=" + b01(f.is_up()) + " [")
+        for k in 0..<f.addrs.length() {
+          if k > 0 { sb.write_string(" ") }
+          sb.write_string(net_line(f.addrs[k]))
+        }
+        naddrs = naddrs + f.addrs.length()
+        sb.write_string("]\n")
+      }
+      None => ()
+    }
+  }
+  let def = st.default_route_interface().unwrap_or("-")
+  sb.write_string("v4=" + b01(st.have_v4) + " v6=" + b01(st.have_v6) + " default=" + def + "\n")
+  "interfaces=" + names.length().to_string() + " addrs=" + naddrs.to_string() + " sha256=" + sha256_hex(sb.to_string())
+}
+
+///| SHA-256 of the positional row frame (the same bytes the Rust twin re-encodes cell by cell).
+fn frame_sha(rows : sqlite::BinaryRows) -> String {
+  crypto::bytes_to_hex(crypto::sha256(rows.to_bytes()))
+}
+
+fn blob_name(i : Int) -> String {
+  (if i < 10 { "0" } else { "" }) + i.to_string()
+}
+
+pub fn storage_pipeline(world : World, root : String, corpus_path : String) -> Int {
+  let t0 = udp::monotonic_ns()
+  // 1. Network snapshot.
+  match netwatch::snapshot() {
+    Ok(st) => io_println(world, "netwatch " + net_digest(st))
+    Err(e) => {
+      io_eprintln(world, "netwatch: " + e.message())
+      return 1
+    }
+  }
+  let t_net = udp::monotonic_ns()
+  // 2. State directory: exclusive lock, atomic writes, CoW clones.
+  let lock = match fs_ops::flock_try_exclusive(root + "/shell.lock", nofollow=true, create=true) {
+    Ok(Some(l)) => l
+    Ok(None) => {
+      io_eprintln(world, "state directory is locked")
+      return 1
+    }
+    Err(e) => {
+      io_eprintln(world, "flock: " + e.message())
+      return 1
+    }
+  }
+  match fs_ops::flock_try_exclusive(root + "/shell.lock", nofollow=true, create=false) {
+    Ok(None) => ()
+    _ => {
+      io_eprintln(world, "second flock was not refused")
+      return 1
+    }
+  }
+  let _ = fs_ops::mkdir_mode(root + "/blobs", 493)
+  let _ = fs_ops::mkdir_mode(root + "/clones", 493)
+  let corpus = log_corpus()
+  for i in 0..<64 {
+    let off = window_offset(i)
+    if fs_ops::write_file_atomic_status(root + "/blobs/" + blob_name(i), corpus.slice(off, off + 65536), 420, true) != 0 {
+      io_eprintln(world, "write_file_atomic " + i.to_string())
+      return 1
+    }
+  }
+  let mut cow = 0
+  for i in 0..<64 {
+    let rc = fs_ops::clone_file_status(root + "/blobs/" + blob_name(i), root + "/clones/" + blob_name(i), false, true)
+    if rc == fs_ops::CLONE_COW {
+      cow = cow + 1
+    } else if rc != fs_ops::CLONE_COPY {
+      io_eprintln(world, "clone_file " + rc.to_string())
+      return 1
+    }
+  }
+  let h = crypto::Sha256::new()
+  let mut bytes = 0
+  for i in 0..<64 {
+    match fs_ops::read_file(root + "/clones/" + blob_name(i)) {
+      Ok(b) => {
+        h.update(b)
+        bytes = bytes + b.length()
+      }
+      Err(e) => {
+        io_eprintln(world, "read clone: " + e.message())
+        return 1
+      }
+    }
+  }
+  io_println(world, "fs files=64 bytes=" + bytes.to_string() + " sha256=" + h.finalize_hex() + " lock=exclusive")
+  let t_fs = udp::monotonic_ns()
+  // 3. SQLite: one transaction of 5,000 rows, one-call read-back, budget gate.
+  let db = match sqlite::Db::open(root + "/shell.db") {
+    Ok(d) => d
+    Err(e) => {
+      io_eprintln(world, "open: " + e.message)
+      return 1
+    }
+  }
+  match db.exec_all("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL, data BLOB, n INTEGER);") {
+    Ok(_) => ()
+    Err(e) => {
+      io_eprintln(world, "schema: " + e.message)
+      return 1
+    }
+  }
+  let _ = db.drain_commits()
+  let ins = match db.prepare("INSERT INTO t (id, name, score, data, n) VALUES (?, ?, ?, ?, ?)") {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln(world, "prepare: " + e.message)
+      return 1
+    }
+  }
+  let p = sqlite::Params::new(capacity=128)
+  let blob = Bytes::new(32)
+  let _ = db.exec("BEGIN")
+  for i in 1..=5000 {
+    let bl = i % 32
+    for j in 0..<bl { blob[j] = ((i * 31 + j) & 0xFF).to_byte() }
+    let _ = p.clear().push_int(i).push_text("w-" + i.to_string()).push_double(i.to_double() * 0.25).push_blob(blob.view(0, bl)).push_int64(i.to_int64() * i.to_int64())
+    if ins.execute_status(p) < 0L {
+      io_eprintln(world, "insert " + i.to_string())
+      return 1
+    }
+  }
+  match db.exec("COMMIT") {
+    Ok(_) => ()
+    Err(e) => {
+      io_eprintln(world, "commit: " + e.message)
+      return 1
+    }
+  }
+  let commits = match db.drain_commits() {
+    Ok(n) => n
+    Err(_) => -1L
+  }
+  let all = match db.prepare("SELECT id, name, score, data, n FROM t ORDER BY id") {
+    Ok(s) => s
+    Err(_) => return 1
+  }
+  let rows = match all.query_all_binary() {
+    Ok(r) => r
+    Err(e) => {
+      io_eprintln(world, "query_all_binary: " + e.message)
+      return 1
+    }
+  }
+  let join = match db.prepare("SELECT count(*) FROM t a, t b WHERE a.n + b.n = 7") {
+    Ok(s) => s
+    Err(_) => return 1
+  }
+  let preempted = match join.query_all_binary(budget=sqlite::Budget::steps(200000L)) {
+    Ok(_) => false
+    Err(e) => sqlite::is_interrupted(e)
+  }
+  io_println(
+    world,
+    "sqlite rows=" + rows.rows().to_string() + " commits=" + commits.to_string() + " sha256=" + frame_sha(rows) + " budget_preempted=" +
+    b01(preempted),
+  )
+  let _ = join.finalize()
+  let _ = all.finalize()
+  let _ = ins.finalize()
+  let _ = db.close()
+  let t_db = udp::monotonic_ns()
+  // 4. Opus: decode the corpus.
+  let raw = match fs_ops::read_file(corpus_path) {
+    Ok(b) => b
+    Err(e) => {
+      io_eprintln(world, "corpus: " + e.message())
+      return 1
+    }
+  }
+  let d = match opus::OpusDecoder::new(48000, 2) {
+    Ok(x) => x
+    Err(e) => {
+      io_eprintln(world, "decoder: " + e.message())
+      return 1
+    }
+  }
+  let out = Bytes::new(960 * 2 * 4)
+  let pcm = crypto::Sha256::new()
+  let mut packets = 0
+  let mut samples = 0
+  let mut at = 0
+  while at + 2 <= raw.length() {
+    let n = (raw[at].to_int() & 255) | ((raw[at + 1].to_int() & 255) << 8)
+    at = at + 2
+    let got = d.decode_float_status(raw, at, n, out, false)
+    if got <= 0 {
+      io_eprintln(world, "opus packet " + packets.to_string() + ": " + got.to_string())
+      return 1
+    }
+    pcm.update_slice(out, 0, got * 8)
+    samples = samples + got
+    packets = packets + 1
+    at = at + n
+  }
+  let _ = d.close()
+  io_println(world, "opus packets=" + packets.to_string() + " samples_per_channel=" + samples.to_string())
+  let _ = lock.unlock_status()
+  let t_end = udp::monotonic_ns()
+  io_eprintln(
+    world,
+    "{\"total_ns\":" + (t_end - t0).to_string() + ",\"net_ns\":" + (t_net - t0).to_string() + ",\"fs_ns\":" + (t_fs - t_net).to_string() +
+    ",\"sqlite_ns\":" + (t_db - t_fs).to_string() + ",\"opus_ns\":" + (t_end - t_db).to_string() + ",\"cow\":" + cow.to_string() +
+    ",\"pcm_sha256\":\"" + pcm.finalize_hex() + "\"}",
+  )
+  0
+}

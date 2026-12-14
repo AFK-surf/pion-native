@@ -1,0 +1,48 @@
+///| End-to-end shell stack: pion-native system packages and pion-packages protocol stacks in
+///| one program, over real sockets, files, SQLite and libopus. The Rust twin in `../rust`
+///| accepts the same commands and prints the same stdout.
+///|
+///| usage: shell_e2e quic-stream <x25519|x25519mlkem768> <bytes>
+///|        shell_e2e quic-dgram <x25519|x25519mlkem768> <count> <rebind_at> <echo_bytes>
+///|        shell_e2e relay-pipeline <messages> <size>
+///|        shell_e2e storage <state_dir> <opus_corpus>
+///|        shell_e2e protocols
+///|        shell_e2e serve [port]
+///|        shell_e2e connect <port> <group> <upload> <datagrams> <rebind_at> <echo_bytes>
+
+fn arg_int(args : Array[String], i : Int, default : Int) -> Int {
+  if i >= args.length() { return default }
+  let s = args[i]
+  let mut n = 0
+  let mut neg = false
+  for k in 0..<s.length() {
+    let c = s.code_unit_at(k)
+    if c == 45 { neg = true } else { n = n * 10 + (c - 48) }
+  }
+  if neg { -n } else { n }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let cmd = if args.length() > 1 { args[1] } else { "" }
+  let group = if args.length() > 2 { args[2] } else { "x25519" }
+  if cmd == "quic-stream" {
+    run_pair(world, group, Script::{ upload: arg_int(args, 3, 16777216), datagrams: 0, rebind_at: -1, echo: 0 }, cmd)
+  } else if cmd == "quic-dgram" {
+    run_pair(world, group, Script::{ upload: 0, datagrams: arg_int(args, 3, 10000), rebind_at: arg_int(args, 4, 5000), echo: arg_int(args, 5, 262144) }, cmd)
+  } else if cmd == "relay-pipeline" {
+    relay_pipeline(world, arg_int(args, 2, 2048), arg_int(args, 3, 16384))
+  } else if cmd == "storage" {
+    storage_pipeline(world, if args.length() > 2 { args[2] } else { "." }, if args.length() > 3 { args[3] } else { "" })
+  } else if cmd == "protocols" {
+    protocols(world)
+  } else if cmd == "serve" {
+    run_server(world, arg_int(args, 2, 0))
+  } else if cmd == "connect" {
+    let script = Script::{ upload: arg_int(args, 4, 0), datagrams: arg_int(args, 5, 0), rebind_at: arg_int(args, 6, -1), echo: arg_int(args, 7, 0) }
+    run_client(world, arg_int(args, 2, 0), if args.length() > 3 { args[3] } else { "x25519" }, script)
+  } else {
+    io_eprintln(world, "usage: shell_e2e quic-stream|quic-dgram|serve|connect ...")
+    2
+  }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "sqlite"
-version = "0.2.0"
+version = "0.3.0"
 license = "MIT"
 description = "Safe cross-platform SQLite 3 native runtime binding for Pion"
 
@@ -17,6 +17,23 @@ libs = ["sqlite3"]
 [link.ios]
 c_sources = ["native/pion_sqlite.c"]
 libs = ["sqlite3"]
+
+# Android ships no public libsqlite3 for apps: compile the vendored public-domain amalgamation
+# (SQLite 3.55.0, native/vendor/) into the package. Other targets keep the system library.
+[link.android]
+c_sources = ["native/pion_sqlite.c", "native/vendor/sqlite3.c"]
+cc_flags = [
+  "-DPION_SQLITE_BUNDLED",
+  "-DSQLITE_THREADSAFE=1",
+  "-DSQLITE_DQS=0",
+  "-DSQLITE_DEFAULT_MEMSTATUS=0",
+  "-DSQLITE_OMIT_LOAD_EXTENSION",
+  "-DSQLITE_ENABLE_FTS5",
+  "-DSQLITE_ENABLE_JSON1",
+  "-DSQLITE_TEMP_STORE=3",
+  "-DHAVE_USLEEP=1",
+]
+libs = ["m"]
 
 [link.windows]
 c_sources = ["native/pion_sqlite.c"]

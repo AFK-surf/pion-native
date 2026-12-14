@@ -9,16 +9,25 @@
 
 #include "pion_sqlite.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
+// Bundled mode (Android always; elsewhere opt-in with -DPION_SQLITE_BUNDLED) compiles against the
+// vendored public-domain amalgamation (`vendor/sqlite3.{h,c}`) instead of the system library.
+#if defined(PION_SQLITE_BUNDLED) || defined(__ANDROID__)
+#define PION_SQLITE_USE_VENDOR 1
+#endif
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#if defined(__has_include)
+#if defined(PION_SQLITE_USE_VENDOR)
+#include "vendor/sqlite3.h"
+#elif defined(__has_include)
 #if __has_include(<winsqlite/winsqlite3.h>)
 #include <winsqlite/winsqlite3.h>
 #else
@@ -46,7 +55,11 @@ static void pion_sqlite_cond_broadcast(pion_sqlite_cond_t *c) {
 #else
 #include <pthread.h>
 #include <time.h>
+#if defined(PION_SQLITE_USE_VENDOR)
+#include "vendor/sqlite3.h"
+#else
 #include <sqlite3.h>
+#endif
 typedef pthread_mutex_t pion_sqlite_lock_t;
 typedef pthread_cond_t pion_sqlite_cond_t;
 #define PION_SQLITE_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
@@ -150,6 +163,7 @@ typedef struct pion_sqlite_db_slot {
     uint32_t stmt_head; // 1-based stmt slot index (0 = empty)
     pion_sqlite_lock_t conn_lock;
     volatile uint64_t commits; // real commits seen by the commit hook since last drained
+    volatile uint32_t interrupts; // atomic: bumped by every `interrupt` (seen by `backup`)
     pion_sqlite_gate_t gate;
 } pion_sqlite_db_slot_t;
 
@@ -1614,6 +1628,7 @@ int32_t pion_sqlite_interrupt(int64_t db_h) {
     if (db == NULL) {
         return SQLITE_MISUSE;
     }
+    a_add32u(&g_dbs[slot].interrupts, 1u); // cuts a running `backup` short at its next step
     sqlite3_interrupt(db); // documented thread-safe; `db` stays open while pinned
     unpin_db(slot);
     return SQLITE_OK;
@@ -2434,4 +2449,182 @@ int64_t pion_sqlite_execute_changes(int64_t stmt_h, const uint8_t *params, int32
         return -ext;
     }
     return info[PION_SQLITE_INFO_CHANGES];
+}
+
+// --- Online backup (v0.3.0) ---
+
+#define PION_SQLITE_BACKUP_SLICE_MS 25
+
+static void backup_sleep_ms(int32_t ms) {
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+        // interrupted by a signal: sleep for the remainder
+    }
+#endif
+}
+
+// Caller holds g_table_lock. Whether the db slot is open under `gen` and not closing.
+static int db_live_locked(uint32_t slot, uint64_t gen) {
+    return g_dbs[slot].ptr != NULL && g_dbs[slot].gen == gen && !a_load32(&g_dbs[slot].closing);
+}
+
+static int32_t backup_stop_reason(uint32_t s, uint32_t d, uint32_t s_int, uint32_t d_int,
+                                  int64_t deadline_ns, int32_t give_way) {
+    if (a_load32(&g_dbs[s].closing) || a_load32(&g_dbs[d].closing)) {
+        return PION_SQLITE_BACKUP_BY_CLOSING;
+    }
+    if (a_load32u(&g_dbs[s].interrupts) != s_int || a_load32u(&g_dbs[d].interrupts) != d_int) {
+        return PION_SQLITE_BACKUP_BY_INTERRUPT;
+    }
+    if (deadline_ns >= 0 && pion_sqlite_monotonic_ns() >= deadline_ns) {
+        return PION_SQLITE_BUDGET_DEADLINE;
+    }
+    if (give_way &&
+        (a_load32(&g_dbs[s].gate.yield_flag) || a_load32(&g_dbs[d].gate.yield_flag))) {
+        return PION_SQLITE_BUDGET_YIELD;
+    }
+    return PION_SQLITE_BUDGET_NONE;
+}
+
+int32_t pion_sqlite_backup(int64_t src_h, const char *src_name, int64_t dst_h,
+                           const char *dst_name, int32_t pages_per_step, int32_t sleep_ms,
+                           int64_t deadline_ns, int32_t give_way, int64_t *info) {
+    if (info != NULL) {
+        info[PION_SQLITE_BACKUP_INFO_REMAINING] = -1;
+        info[PION_SQLITE_BACKUP_INFO_PAGECOUNT] = -1;
+        info[PION_SQLITE_BACKUP_INFO_BY] = PION_SQLITE_BUDGET_NONE;
+        info[PION_SQLITE_BACKUP_INFO_STEPS] = 0;
+        info[PION_SQLITE_BACKUP_INFO_BUSY] = 0;
+    }
+    if (src_name == NULL || dst_name == NULL || src_name[0] == '\0' || dst_name[0] == '\0' ||
+        pages_per_step == 0 || sleep_ms < 0 || sleep_ms > PION_SQLITE_BACKUP_MAX_SLEEP_MS) {
+        return SQLITE_MISUSE;
+    }
+    uint32_t s = 0, d = 0;
+    uint64_t sgen = 0, dgen = 0;
+    if (!decode_handle(src_h, PION_SQLITE_MAX_DBS, &s, &sgen) ||
+        !decode_handle(dst_h, PION_SQLITE_MAX_DBS, &d, &dgen) || s == d) {
+        return SQLITE_MISUSE; // forged handle, or a connection backed up into itself
+    }
+
+    // Pin both connections under g_table_lock (never held together with a conn_lock), so
+    // neither can be torn down until we unpin; `close` meanwhile waits and we see `closing`.
+    sqlite3 *src = NULL;
+    sqlite3 *dst = NULL;
+    pion_sqlite_lock(&g_table_lock);
+    if (db_live_locked(s, sgen) && db_live_locked(d, dgen)) {
+        src = g_dbs[s].ptr;
+        dst = g_dbs[d].ptr;
+        a_add32u(&g_dbs[s].inflight, 1u);
+        a_add32u(&g_dbs[d].inflight, 1u);
+    }
+    pion_sqlite_unlock(&g_table_lock);
+    if (src == NULL) {
+        return SQLITE_MISUSE;
+    }
+
+    // Both connection locks, always in ascending slot order: backup(a -> b) racing
+    // backup(b -> a) can never deadlock. Both stay held until the backup object is finished
+    // (SQLite requires the destination to be unused meanwhile; the source lock keeps every
+    // other user of the two handles out of SQLite's own per-connection mutexes).
+    uint32_t lo = s < d ? s : d;
+    uint32_t hi = s < d ? d : s;
+    pion_sqlite_lock(&g_dbs[lo].conn_lock);
+    pion_sqlite_lock(&g_dbs[hi].conn_lock);
+    // SQLite's own (recursive) connection mutexes, in the same order: the backup functions enter
+    // the source's and then the destination's, which would invert between opposite-direction
+    // backups. Holding both first makes those re-entries, so the order stays ascending by slot.
+    sqlite3_mutex *m_lo = sqlite3_db_mutex(g_dbs[lo].ptr);
+    sqlite3_mutex *m_hi = sqlite3_db_mutex(g_dbs[hi].ptr);
+    sqlite3_mutex_enter(m_lo);
+    sqlite3_mutex_enter(m_hi);
+    uint32_t s_int = a_load32u(&g_dbs[s].interrupts);
+    uint32_t d_int = a_load32u(&g_dbs[d].interrupts);
+
+    int32_t rc = SQLITE_OK;
+    int32_t by = PION_SQLITE_BUDGET_NONE;
+    int64_t steps = 0;
+    int64_t busy = 0;
+    int64_t remaining = -1;
+    int64_t pagecount = -1;
+    sqlite3_backup *bk = sqlite3_backup_init(dst, dst_name, src, src_name);
+    if (bk == NULL) {
+        rc = (int32_t)sqlite3_extended_errcode(dst); // the error is left on the destination
+        if (rc == SQLITE_OK) {
+            rc = SQLITE_ERROR;
+        }
+    } else {
+        int n = pages_per_step < 0 ? -1 : (int)pages_per_step;
+        int last = SQLITE_OK;
+        for (;;) {
+            by = backup_stop_reason(s, d, s_int, d_int, deadline_ns, give_way);
+            if (by != PION_SQLITE_BUDGET_NONE) {
+                // A deadline that ran out while the source stayed locked reports that lock.
+                rc = (by == PION_SQLITE_BUDGET_DEADLINE &&
+                      (last == SQLITE_BUSY || last == SQLITE_LOCKED))
+                         ? (int32_t)last
+                         : SQLITE_INTERRUPT;
+                break;
+            }
+            last = sqlite3_backup_step(bk, n);
+            steps++;
+            if (last == SQLITE_DONE) {
+                break;
+            }
+            if (last == SQLITE_BUSY || last == SQLITE_LOCKED) {
+                busy++;
+                // Back off in slices of at most PION_SQLITE_BACKUP_SLICE_MS, never past the
+                // deadline, re-checking every stop condition between slices so `close` /
+                // `interrupt` / a yield are seen within one slice of a long `sleep_ms`.
+                int32_t left = sleep_ms;
+                while (left > 0 &&
+                       backup_stop_reason(s, d, s_int, d_int, deadline_ns, give_way) ==
+                           PION_SQLITE_BUDGET_NONE) {
+                    int32_t slice = left < PION_SQLITE_BACKUP_SLICE_MS ? left
+                                                                       : PION_SQLITE_BACKUP_SLICE_MS;
+                    if (deadline_ns >= 0) {
+                        int64_t rem_ns = deadline_ns - pion_sqlite_monotonic_ns();
+                        if (rem_ns < (int64_t)slice * 1000000LL) {
+                            slice = (int32_t)((rem_ns + 999999LL) / 1000000LL);
+                        }
+                    }
+                    if (slice <= 0) {
+                        break;
+                    }
+                    backup_sleep_ms(slice);
+                    left -= slice;
+                }
+                continue;
+            }
+            if (last != SQLITE_OK) {
+                break; // a hard error: sqlite3_backup_finish reports it
+            }
+        }
+        remaining = (int64_t)sqlite3_backup_remaining(bk);
+        pagecount = (int64_t)sqlite3_backup_pagecount(bk);
+        int frc = sqlite3_backup_finish(bk); // rolls the destination back unless done
+        if (by == PION_SQLITE_BUDGET_NONE) {
+            rc = (int32_t)frc;
+        }
+    }
+
+    sqlite3_mutex_leave(m_hi);
+    sqlite3_mutex_leave(m_lo);
+    pion_sqlite_unlock(&g_dbs[hi].conn_lock);
+    pion_sqlite_unlock(&g_dbs[lo].conn_lock);
+    unpin_db(s);
+    unpin_db(d);
+    if (info != NULL) {
+        info[PION_SQLITE_BACKUP_INFO_REMAINING] = remaining;
+        info[PION_SQLITE_BACKUP_INFO_PAGECOUNT] = pagecount;
+        info[PION_SQLITE_BACKUP_INFO_BY] = by;
+        info[PION_SQLITE_BACKUP_INFO_STEPS] = steps;
+        info[PION_SQLITE_BACKUP_INFO_BUSY] = busy;
+    }
+    return rc;
 }

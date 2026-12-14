@@ -8,7 +8,8 @@ extern "C" {
 #endif
 
 // Cross-platform C11 bridge over system `sqlite3_*` (libsqlite3 on Linux/macOS/iOS,
-// winsqlite3 on Windows).
+// winsqlite3 on Windows), or over the vendored amalgamation (`vendor/sqlite3.c`) on Android and
+// wherever `PION_SQLITE_BUNDLED` is defined.
 //
 // Concurrency & lifetime safety:
 // - Handles encode a 16-bit slot index and a 47-bit monotonic generation (never raw pointers).
@@ -172,6 +173,46 @@ int32_t pion_sqlite_execute(
 // with PION_SQLITE_OWN_ERROR_BIT set when the bridge itself refused (SQLite's errmsg is stale).
 #define PION_SQLITE_OWN_ERROR_BIT 0x40000000
 int64_t pion_sqlite_execute_changes(int64_t stmt, const uint8_t *params, int32_t params_len);
+
+// --- v0.3.0 -------------------------------------------------------------------------------
+
+// Stop reasons of `backup` beyond the budget ones (PION_SQLITE_BUDGET_DEADLINE / _YIELD).
+#define PION_SQLITE_BACKUP_BY_INTERRUPT 4 // `interrupt` on the source or destination
+#define PION_SQLITE_BACKUP_BY_CLOSING 5   // `close` began on the source or destination
+
+// `info` slots (int64) written by backup.
+#define PION_SQLITE_BACKUP_INFO_REMAINING 0 // pages left (0 when done; -1 before init)
+#define PION_SQLITE_BACKUP_INFO_PAGECOUNT 1 // source pages at the last step (-1 before init)
+#define PION_SQLITE_BACKUP_INFO_BY 2        // stop reason (PION_SQLITE_BUDGET_NONE when not stopped)
+#define PION_SQLITE_BACKUP_INFO_STEPS 3     // sqlite3_backup_step calls
+#define PION_SQLITE_BACKUP_INFO_BUSY 4      // steps that returned SQLITE_BUSY / SQLITE_LOCKED
+#define PION_SQLITE_BACKUP_INFO_LEN 5
+#define PION_SQLITE_BACKUP_MAX_SLEEP_MS 10000
+
+// Online backup (`sqlite3_backup_init` / `step` / `finish`) of database `src_name` of `src` into
+// `dst_name` of `dst` (two different open connections; the same one is SQLITE_MISUSE). Both
+// handles are pinned and both connection locks are taken in ascending slot order and held until
+// the backup object is finished, so concurrent backups in opposite directions never deadlock
+// and neither handle can be freed underneath. Copies `pages_per_step` pages per step (< 0: all
+// in one step; 0: SQLITE_MISUSE); a step that finds a lock (SQLITE_BUSY / SQLITE_LOCKED) is
+// retried after `sleep_ms` (0..=10000; slept in slices of at most 25 ms that stop early at the
+// deadline or when any stop condition below appears). Before every step it stops (finishing the backup, which
+// leaves the destination as it was) when `close` begins on either handle or `interrupt` was
+// called on either since the backup started (SQLITE_INTERRUPT), when the monotonic
+// `deadline_ns` (< 0: none) has passed (SQLITE_INTERRUPT, or the BUSY / LOCKED of the last step
+// when it was still waiting for a lock), or, with `give_way`, while either handle's yield flag
+// (`set_yield`) is raised (SQLITE_INTERRUPT). Returns SQLITE_OK when the copy is complete, or
+// the error; SQLite errors are also left on `dst` (errmsg).
+int32_t pion_sqlite_backup(
+    int64_t src,
+    const char *src_name,
+    int64_t dst,
+    const char *dst_name,
+    int32_t pages_per_step,
+    int32_t sleep_ms,
+    int64_t deadline_ns,
+    int32_t give_way,
+    int64_t *info);
 
 #ifdef __cplusplus
 }

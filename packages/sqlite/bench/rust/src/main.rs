@@ -4,8 +4,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, Statement};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,7 @@ const ROWS: i64 = 10000;
 const PRAGMAS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = OFF;";
 const SCHEMA: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL, data BLOB, n INTEGER);";
 const FILL: &str = "INSERT INTO t (id, name, score, data, n) WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 10000) SELECT i, 'name-' || i || '-名', CASE WHEN i % 13 = 0 THEN NULL ELSE i * 0.5 END, CASE WHEN i % 9 = 0 THEN NULL ELSE CAST(printf('%0*d', i % 48, i) AS BLOB) END, i * 1000003 - 5000000000 FROM r;";
+const BIG: &str = "CREATE TABLE big AS WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 30000) SELECT i AS id, printf('%0400d', i) AS pad FROM r;";
 const LOOKUP: &str = "SELECT id, name, score, data, n FROM t WHERE id = ?";
 const ALL: &str = "SELECT id, name, score, data, n FROM t ORDER BY id";
 
@@ -225,6 +227,56 @@ fn bulk(path: &str, iters: usize) {
     timing(total, iters, &format!(",\"median_iter_ns\":{}", samples[iters / 2]));
 }
 
+fn open_memory() -> Connection {
+    if FULL_MUTEX.load(Ordering::Relaxed) {
+        use rusqlite::OpenFlags as F;
+        Connection::open_with_flags(":memory:", F::SQLITE_OPEN_READ_WRITE | F::SQLITE_OPEN_CREATE | F::SQLITE_OPEN_URI | F::SQLITE_OPEN_FULL_MUTEX)
+    } else {
+        Connection::open_in_memory()
+    }
+    .unwrap_or_else(|e| die(e))
+}
+
+/// `rusqlite::backup::Backup` into a fresh in-memory connection per iteration: 100 pages per step
+/// through `run_to_completion` (no pause), or every page in one `step(-1)`.
+fn backup(path: &str, iters: usize, all_at_once: bool) {
+    let c = open(path, true);
+    c.execute_batch(BIG).unwrap_or_else(|e| die(e));
+    let mut samples = Vec::with_capacity(iters);
+    let mut line = String::new();
+    for it in 0..iters {
+        let mut dst = open_memory();
+        let t0 = Instant::now();
+        let pagecount = {
+            let b = Backup::new(&c, &mut dst).unwrap_or_else(|e| die(e));
+            if all_at_once {
+                match b.step(-1).unwrap_or_else(|e| die(e)) {
+                    StepResult::Done => {}
+                    _ => die("backup step(-1) did not finish"),
+                }
+            } else {
+                b.run_to_completion(100, Duration::ZERO, None).unwrap_or_else(|e| die(e));
+            }
+            b.progress().pagecount
+        };
+        samples.push(t0.elapsed().as_nanos());
+        if it == iters - 1 {
+            let mut all = dst.prepare(ALL).unwrap_or_else(|e| die(e));
+            let mut out = Vec::new();
+            frame(&mut all, [], &mut out).unwrap_or_else(|e| die(e));
+            let n = u32::from_le_bytes(out[1..5].try_into().unwrap());
+            let (bn, bl): (i64, i64) = dst
+                .query_row("SELECT count(*), sum(length(pad)) FROM big", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap_or_else(|e| die(e));
+            line = format!("backup pages={pagecount} rows={n} big={bn}/{bl} sha256={}", hex(&Sha256::digest(&out)));
+        }
+    }
+    let total: u128 = samples.iter().sum();
+    samples.sort();
+    println!("{line}");
+    timing(total, iters, &format!(",\"median_iter_ns\":{}", samples[iters / 2]));
+}
+
 fn arg(args: &[String], i: usize, d: usize) -> usize {
     args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d)
 }
@@ -232,7 +284,7 @@ fn arg(args: &[String], i: usize, d: usize) -> usize {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        die("usage: sqlite_bench_rust point|budget|write|bulk[-fm] <db> ...");
+        die("usage: sqlite_bench_rust point|budget|write|bulk|backup|backup-all[-fm] <db> ...");
     }
     let path = &args[2];
     let mode = match args[1].strip_suffix("-fm") {
@@ -247,6 +299,8 @@ fn main() {
         "budget" => point(path, arg(&args, 3, 50000), true),
         "write" => write(path, arg(&args, 3, 10000), arg(&args, 4, 100)),
         "bulk" => bulk(path, arg(&args, 3, 30)),
+        "backup" => backup(path, arg(&args, 3, 15), false),
+        "backup-all" => backup(path, arg(&args, 3, 15), true),
         m => die(format!("unknown mode {m}")),
     }
 }

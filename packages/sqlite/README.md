@@ -1,11 +1,67 @@
 # `sqlite` — safe SQLite 3 binding for Pion
 
 A safe, cross-platform binding over the system SQLite library (`libsqlite3` on Linux / macOS /
-iOS, `winsqlite3` on Windows; SQLite >= 3.37.0). Every native handle goes through
-generation-checked slot tables and a per-connection lock (see the repository `AGENTS.md`), so a
-`Db` / `Stmt` shared across threads can never reach freed memory.
+iOS, `winsqlite3` on Windows; SQLite >= 3.37.0), or over a bundled SQLite on Android (see
+[Android](#android-bundled-sqlite)). Every native handle goes through generation-checked slot
+tables and a per-connection lock (see the repository `AGENTS.md`), so a `Db` / `Stmt` shared
+across threads can never reach freed memory.
 
-v0.2.0 keeps the whole v0.1.0 API and adds:
+v0.3.0 keeps the whole v0.2.0 API (and its speed, measured below) and adds:
+
+| Area | API | What it does natively |
+| --- | --- | --- |
+| Online backup | `Db::backup_to(dst, src_name, dst_name, pages_per_step, sleep_ms, deadline_ms, give_way)`, `Db::backup_to_report`, `Db::backup_to_path`, `BackupProgress` (`pagecount`, `remaining`, `steps`, `busy_steps`, `stopped`, `done`), `BackupStop` | `sqlite3_backup_init` / `step` / `finish` in one FFI call: a consistent snapshot of a live database, including a WAL database with un-checkpointed frames while other connections write (their uncommitted transactions are not copied). Steps that find a lock are retried after `sleep_ms`. It stops before any step on `Db::interrupt` or `Db::close` of either connection, on `deadline_ms`, or with `give_way` while `Db::set_yield(true)` is raised on either connection. A stopped backup leaves the destination as it was. |
+| Deadlock freedom | — | Both connections are pinned together, then their locks (bridge `conn_lock` and SQLite's own connection mutex) are taken in one global order. Backups in opposite directions from different threads, running beside writers, `interrupt` and `close`, can never deadlock. Backing a connection up into itself is `SQLITE_MISUSE`. |
+| Android | `[link.android]` | Compiles the vendored public-domain SQLite 3.55.0 amalgamation into the package (the NDK has no public `libsqlite3`). |
+
+`backup_to` returns `Ok` only for a complete copy. When it stops early it returns `Err` with
+`SQLITE_INTERRUPT`, or `SQLITE_BUSY` / `SQLITE_LOCKED` if the deadline ran out while it waited for
+a lock; the message names the reason. `backup_to_report` returns the same outcome without an
+`Err`, with the reason in `stopped`. While a backup runs, other calls on either handle wait for it.
+`pages_per_step` only bounds how soon a stop takes effect: < 0 copies everything in one step.
+
+```pion
+// Snapshot a live database to a file, giving up after 2 s.
+match db.backup_to_path("/data/backup.db", deadline_ms=2000L) {
+  Ok(p) => io_println(world, "copied " + p.pagecount.to_string() + " pages")
+  Err(e) => io_eprintln(world, "backup failed: " + e.message)
+}
+// Load a file database into an in-memory connection.
+match sqlite::Db::open_in_memory() {
+  Ok(mem) => {
+    let _ = file_db.backup_to(mem, pages_per_step=256)
+  }
+  Err(_) => ()
+}
+```
+
+## Android (bundled SQLite)
+
+`[link.android]` (`android_arm64`, `android_x64`) compiles `native/vendor/sqlite3.c` together with
+the bridge, with `-DPION_SQLITE_BUNDLED -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0
+-DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5
+-DSQLITE_ENABLE_JSON1 -DSQLITE_TEMP_STORE=3 -DHAVE_USLEEP=1`. Temporary tables stay in memory
+because apps have no writable `/tmp`, and `HAVE_USLEEP` keeps busy-handler sleeps under a second.
+The only extra library is `libm`. No other target compiles the 9.8 MB amalgamation: Linux, macOS,
+iOS and Windows link the system library, and CI's C suite never builds it.
+
+- Source: `sqlite-amalgamation-3550000.zip`, unmodified, SHA3-256 as published
+  (`d1ae05ff…b824214`); SHA-256 `sqlite3.c` `d16663a4…1df5a`, `sqlite3.h` `40f64c42…5ed6`. SQLite
+  is public domain; see [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
+- Bundled mode outside Android: compile `native/vendor/sqlite3.c` too and define
+  `PION_SQLITE_BUNDLED`.
+
+What was checked (Linux x86_64 host, NDK r27c):
+
+| Check | Result |
+| --- | --- |
+| `pionc build --target android_arm64` / `android_x64` / `--release --target android_arm64` of `e2e/threads` | links; `NEEDED` only `libm`, `libdl`, `libc`; SQLite 3.55.0 is inside |
+| `zig cc -target {aarch64,x86_64}-linux-android` (NDK sysroot) and NDK clang, `pion_sqlite.c` with `-std=c11 -O2 -Wall -Wextra -Werror` | no warnings |
+| `zig cc -target aarch64-linux-android` and NDK clang, `vendor/sqlite3.c` with `-O2` | compiles |
+| The whole C suite (`pion_sqlite_test.c`) as a **static Android x86_64 (bionic) binary** with the bundled SQLite, run on the Linux kernel | `ALL PASSED (SQLite 3.55.0)` |
+| The same suite on Linux with `-DPION_SQLITE_BUNDLED`: `-O2`, ASan+UBSan, TSan (SQLite itself instrumented) | all pass |
+
+v0.2.0 added (all still present):
 
 | Area | API | What it does natively |
 | --- | --- | --- |
@@ -80,6 +136,12 @@ fn lookup(db : sqlite::Db) -> Result[Unit, sqlite::SqliteError] {
 - `Db`, `Stmt` and `Budget` are `Send`; `Params`, `QueryBuffer` and `BinaryRows` hold `Bytes` and
   stay on the thread that made them.
 
+- `backup_to` holds both connections for the whole copy. `interrupt`, `set_yield` and `close` on
+  either connection reach it before its next step; `close` waits for it to stop.
+  `packages/sqlite/e2e/threads` runs 20 rounds of opposite-direction backups beside a writer and an
+  interrupter that finally closes both connections. The C suite does the same under TSan and
+  ASan+UBSan.
+
 ## Benchmark vs Rust `rusqlite`
 
 See [`bench/`](bench): `PIONC=… sh packages/sqlite/bench/run_bench.sh [rounds]` builds the Pion
@@ -102,6 +164,10 @@ Workloads (10,000-row table `t(id INTEGER PRIMARY KEY, name TEXT, score REAL, da
 4. **Budget overhead** — workload 1 with a 1,000,000-step budget armed for every lookup (progress
    handler every 1000 steps). Rust arms the same kind of gate (atomics read by a
    `progress_handler` closure).
+5. **Online backup** (v0.3.0) — the table above plus a 30,000-row, 12 MB `big` table (3,480
+   pages) backed up into a fresh `:memory:` connection, median of 15, 100 pages per step and all
+   in one step. Pion `backup_to`; Rust `rusqlite::backup::Backup` (`run_to_completion(100, 0, None)`
+   / `step(-1)`). stdout: the copy's page count, rows and the SHA-256 of its rows.
 
 Speed ratio = rusqlite median / Pion median (> 1: Pion faster).
 
@@ -153,6 +219,38 @@ Budget overhead on 50,000 point lookups (budget median / plain median - 1): pion
 
 Budget overhead on 50,000 point lookups (budget median / plain median - 1): pion -0.4%, rust +0.8%
 
+**v0.3.0 online backup, Linux x86_64** (same kind of VM: Intel Xeon @ 2.20 GHz, 12 vCPU, kernel
+6.6, `libsqlite3` 3.45.1; `pionc` `7a16438725ff` `--release`, rusqlite 0.37.0 with the `backup`
+feature, rustc 1.100.0, 11 alternating rounds):
+
+| Workload | Implementation | Median | Min | vs rusqlite default (NO_MUTEX) | vs rusqlite FULLMUTEX |
+|---|---|---:|---:|---:|---:|
+| Online backup of a 13 MB database into :memory:, 100 pages per step (median of 15) | pion backup_to | 12.24 ms | 11.90 ms | 1.00x | 0.99x |
+| Online backup of a 13 MB database into :memory:, 100 pages per step (median of 15) | rust rusqlite Backup | 12.21 ms | 11.63 ms | — | — |
+| Online backup of a 13 MB database into :memory:, 100 pages per step (median of 15) | rust rusqlite Backup FULLMUTEX | 12.16 ms | 11.90 ms | — | — |
+| Online backup of a 13 MB database into :memory:, all pages in one step (median of 15) | pion backup_to | 12.12 ms | 11.72 ms | 0.99x | 0.99x |
+| Online backup of a 13 MB database into :memory:, all pages in one step (median of 15) | rust rusqlite Backup | 11.93 ms | 11.46 ms | — | — |
+| Online backup of a 13 MB database into :memory:, all pages in one step (median of 15) | rust rusqlite Backup FULLMUTEX | 11.99 ms | 11.77 ms | — | — |
+
+Backup is page copying inside SQLite, so both sides run at the same speed (0.99–1.00x). The
+bridge's pins, two ordered locks and per-step checks cost nothing measurable.
+
+v0.3.0 against v0.2.0 on the same VM: both Pion benchmark binaries, alternating, 11 rounds,
+byte-identical stdout:
+
+| Workload | v0.2.0 median | v0.3.0 median | v0.3.0 / v0.2.0 |
+|---|---:|---:|---:|
+| Point lookup x50,000, query_all_binary | 133.92 ms | 133.12 ms | 0.994 |
+| Point lookup x50,000, step+column_* | 208.55 ms | 212.69 ms | 1.020 |
+| Point lookup x50,000 under a budget | 132.98 ms | 133.49 ms | 1.004 |
+| Batch write 10,000 rows in 100 txns | 12.38 ms | 12.56 ms | 1.015 |
+| Bulk read, query_all_binary (median of 30) | 3.33 ms | 3.30 ms | 0.991 |
+| Bulk read, step+column_* (median of 30) | 15.88 ms | 15.83 ms | 0.997 |
+
+Every ratio is within 2% (half faster, half slower), inside run-to-run spread. The v0.2.0 code
+paths are unchanged: the only addition on them is one atomic add in `interrupt`. The v0.3.0
+head-to-head run also reproduced the v0.2.0 rows above within 2%.
+
 Where the time goes (Linux, in-memory, `valgrind --tool=callgrind` and C microbenchmarks against
 raw `sqlite3_*` loops): the serialized (`FULLMUTEX`) SQLite mutex costs ~110–140 ns per point
 lookup and ~70 ns per insert over `NO_MUTEX`, and the bridge's handle pin + `conn_lock` ~60–100 ns;
@@ -166,6 +264,7 @@ Byte-identical stdout per workload (SHA-256 of every row frame):
 - Batch write 10,000 rows in 100 txns (commit hook on): `write rows=10000 txns=100 commits=100 sha256=9a87ae511effe6049645a7647dc95c8e1fbc8204fb16da06eb7f9fcd637aeaf8`
 - Bulk read 10,000 rows x 5 cols into a binary frame (median of 30): `bulk rows=10000 cols=5 bytes=699733 sha256=44869b080ac23cd9af594e0033df38cb3735350cc9f0bf2a78042fc4760a7873`
 - Point lookup x50,000 under a budget (progress handler every 1000): `point lookups=50000 bytes=3948620 sha256=820c05c4e4630fbe2c49f5e5d130d25d172302bffd167ad4cb5daabe26c18711`
+- Online backup (both modes): `backup pages=3480 rows=10000 big=30000/12000000 sha256=44869b080ac23cd9af594e0033df38cb3735350cc9f0bf2a78042fc4760a7873`
 
 
 ## Verification
@@ -176,6 +275,14 @@ cc -std=c11 -O2 -Wall -Wextra -Werror packages/sqlite/native/pion_sqlite.c packa
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/a && /tmp/a
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c -lsqlite3 -lpthread -o /tmp/ts && /tmp/ts
 pionc run packages/sqlite/e2e/threads
+```
+
+Bundled mode (what Android compiles), on any host:
+
+```sh
+F="-DPION_SQLITE_BUNDLED -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_TEMP_STORE=3 -DHAVE_USLEEP=1"
+cc -O2 -w $F -c packages/sqlite/native/vendor/sqlite3.c -o /tmp/s3.o
+cc -std=c11 -O2 -Wall -Wextra -Werror $F packages/sqlite/native/pion_sqlite.c packages/sqlite/native/pion_sqlite_test.c /tmp/s3.o -lpthread -lm -o /tmp/b && /tmp/b
 ```
 
 The C bridge also compiles and passes its suite against the SQLite 3.37.0 amalgamation headers

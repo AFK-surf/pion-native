@@ -357,6 +357,9 @@ def main():
                 "own_total_ms": med([s["own"].get("total_ns", 0) for s in ss]) / 1e6,
                 "rounds_wall_ms": [round(s["wall_s"] * 1e3, 2) for s in ss],
                 "rounds_cpu_ms": [round(s["cpu_s"] * 1e3, 2) for s in ss],
+                # Every measured round's own timing object, in round order (the implementations
+                # alternate within each round, so round r of two implementations form a pair).
+                "rounds_own": [s["own"] for s in ss],
                 # The program's own timing object of the median-wall round.
                 "own": sorted(ss, key=lambda s: s["wall_s"])[len(ss) // 2]["own"],
                 # Per-phase medians across rounds (ms), and the compressed byte count.

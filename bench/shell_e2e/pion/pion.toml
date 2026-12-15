@@ -2,20 +2,10 @@
 name = "shell_e2e"
 version = "0.1.0"
 
-# All eight pion-native packages from this checkout (`zstd` is the system-libzstd bridge, the
-# same C library the Rust twin uses); pion-packages at their latest published tags; `json` and
-# `dial` from the standard library (`json`: the `updater` 0.2 and `#derive(Json)` provider;
-# `dial`: the TCP connect the `http_client` check drives). A tag brings its siblings
-# (`../crypto`, `../asn1`, ...) from its own commit, so every package that tags at different
-# commits share is pinned here and resolves to one copy: `pionc check --json` and
-# `pionc lint --json` report no `W_DUPLICATE_PACKAGE` and no `W_STD_DUPLICATE` (without the
-# `crypto` pin, `tls13` and `mainline_dht` fail to type-check: E_TYPE_MISMATCH). `asn1` is
-# pinned at the commit `tls13` 0.6.5 and `crypto` 0.8.3 both tag, and so are `mlkem768`,
-# `mlkem_core` and `sha3` (which `tls13` and `crypto_accel` both depend on), so they share it;
-# `iroh_endpoint` 0.3.2, `tls13` 0.6.6, `quic` 0.3.9 and `crypto_accel` 0.1.13 (each tagged at a
-# later commit, in that order) take `crypto`, `asn1`, `mlkem768`, `mlkem_core` and `sha3` from
-# here (none of them changed between these commits); `quic` 0.3.9 takes `crypto_accel` from its
-# pin (0.1.13, tagged one commit after it; `quic` did not change in between).
+# Use all eight local bridges and one copy of each shared dependency. Sibling paths
+# otherwise resolve against the commit of each parent tag, creating distinct types.
+# tls13 and crypto_accel share the same ASN.1, ML-KEM and SHA-3 sources. updater
+# and flate are tagged together, with semver resolved from that same checkout.
 [dependencies]
 udp = { path = "../../../packages/udp" }
 netwatch = { path = "../../../packages/netwatch" }
@@ -25,7 +15,7 @@ opus = { path = "../../../packages/opus" }
 keyring = { path = "../../../packages/keyring" }
 audio_loopback = { path = "../../../packages/audio_loopback" }
 zstd = { path = "../../../packages/zstd" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.3", subdir = "packages/crypto" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.4", subdir = "packages/crypto" }
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.2", subdir = "packages/base64" }
 netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "netaddr-v0.1.2", subdir = "packages/netaddr" }
 asn1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.6.5", subdir = "packages/asn1" }
@@ -35,7 +25,7 @@ sha3 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.
 crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto_accel-v0.1.13", subdir = "packages/crypto_accel" }
 tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.6.6", subdir = "packages/tls13" }
 quic = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "quic-v0.3.9", subdir = "packages/quic" }
-iroh_endpoint = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "iroh_endpoint-v0.3.2", subdir = "packages/iroh_endpoint" }
+iroh_endpoint = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "iroh_endpoint-v0.3.3", subdir = "packages/iroh_endpoint" }
 disco = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "disco-v0.1.3", subdir = "packages/disco" }
 stun = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "stun-v0.1.2", subdir = "packages/stun" }
 iroh_relay = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "iroh_relay-v0.1.0", subdir = "packages/iroh_relay" }
@@ -47,6 +37,7 @@ http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0
 websocket = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "websocket-v0.3.0", subdir = "packages/websocket" }
 http2 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http2-v0.1.3", subdir = "packages/http2" }
 http_client = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http_client-v0.1.0", subdir = "packages/http_client" }
-updater = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "updater-v0.2.0", subdir = "packages/updater" }
+updater = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "updater-v0.3.6", subdir = "packages/updater" }
+flate = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "flate-v0.1.6", subdir = "packages/flate" }
 json = { std = true }
 dial = { std = true }

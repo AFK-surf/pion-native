@@ -18,19 +18,14 @@ system libzstd 1.5.5, whose output differs by 0.20% and 0.05% (see "Same compres
 sides"). Each side decodes the other's output in the interop matrix.
 
 This directory is not a workspace member. The default `pionc check|test .` and CI never build it.
-The Pion side resolves `pion-packages` through their latest published git tags, so it needs
-network access once and a `pionc` at least as new as `AFK-surf/pion@974cc451` (the revision
-`pion-packages` CI pins; this repository's CI pins `9ec77195`) that finds its standard library (`PION_SRC` pointing
-at that checkout, or an installed `share/pion/std`). `pion/pion.toml` pins every package that tags
-at different commits share, so `pionc check --json` and `pionc lint --json` on `pion/` report no
-`W_DUPLICATE_PACKAGE` and no `W_STD_DUPLICATE`, and `pion/pion.lock` lists each of its 23 git
-packages once. `tls13` 0.6.5 and `crypto` 0.8.3 are tagged at one commit, and `asn1`, `mlkem768`,
-`mlkem_core` and `sha3` are pinned at that commit too (`tls13` and `crypto_accel` both depend on
-the last three; without those pins `crypto_accel` 0.1.13 brings a second copy of each);
-`iroh_endpoint` 0.3.2, `tls13` 0.6.6, `quic` 0.3.9 and `crypto_accel` 0.1.13 are tagged at later
-commits, in that order; they all take `crypto`, `asn1`, `mlkem768`, `mlkem_core` and `sha3` from
-these pins (none of them changed between these commits), and `quic` 0.3.9 takes `crypto_accel`
-from its pin (0.1.13, tagged one commit after `quic` 0.3.9, which did not change in between).
+Use the published `AFK-surf/pion@c462ef48` toolchain pinned by CI, with its installed
+`share/pion/std` or a matching checkout in `PION_SRC`. The first build needs network access.
+The 24 Git entries in `pion/pion.lock` include `crypto` 0.8.4, `iroh_endpoint` 0.3.3,
+`updater` 0.3.6 and `flate` 0.1.6. The last two share a commit, which also supplies
+`semver` through a sibling path. Root pins keep `asn1`, `mlkem768`, `mlkem_core` and
+`sha3` at the `tls13-v0.6.5` commit across consumers, including `tls13` 0.6.6 and
+`crypto_accel` 0.1.13. Check for duplicate packages with `pionc check --json` and
+`pionc lint --json` in `pion/`.
 
 ```sh
 PIONC=/path/to/pionc sh bench/shell_e2e/run_e2e.sh        # functional run + Pion <-> Rust interop matrix
@@ -129,11 +124,9 @@ now on the Xeon host (tables below).
 
 `interop.py` runs every server × client pair for each group. Each client does a 4 MiB zstd
 upload, then 2,000 DATAGRAM echoes with a NAT rebind after 1,000, then a 1 MiB echo stream after
-the rebind, then a close. On the Xeon host below, at this revision, all 32 runs passed: four
-implementations (Pion A, B and C and Rust) as server and as client, 16 pairs for each of `x25519`
-and `x25519mlkem768`. The EPYC host was not re-run at this revision; at the previous one its 18
-runs (Pion A, Pion B and Rust of that revision) passed. The macOS ARM64 matrix was last run with
-the earlier pure-Pion `zstd` and has not been re-run with the libzstd bridge:
+the rebind, then a close. On Xeon all 32 combinations passed. A, B, Rust and a fourth
+control (A sources built with B’s compiler, used only for interop) each ran as server
+and client with both key exchange groups. Within each group:
 
 - the client's stdout is byte-identical across all pairs of a group;
 - the server reported exactly one migration;
@@ -141,6 +134,136 @@ the earlier pure-Pion `zstd` and has not been re-run with the libzstd bridge:
   Rust crate's libzstd, and the reverse), and both recover the same plain-text SHA-256.
 
 ## Head-to-head results
+
+A is [`8a1fee5f`](https://github.com/AFK-surf/pion-native/commit/8a1fee5ff05ba58f671c9e62f72106e93045d642)
+with `pionc` `9ec77195`. B uses `c462ef48` plus `crypto` 0.8.4, `iroh_endpoint` 0.3.3,
+`flate` 0.1.6 and `updater` 0.3.6. A/B measures the combined change. Both use the
+published Linux x86-64 toolchains and `--release`. Rust is the unchanged twin with
+fat LTO. For each workload, run one warm-up and nine measured rounds, alternating
+A, B, Rust with Rust, B, A. X means X25519 and PQ means X25519MLKEM768.
+
+Times are medians in milliseconds unless marked otherwise. Each timing ratio cell gives the
+ratio of medians (percentage relative to 1), then the median of the nine paired ratios
+[min, nearest-rank P95, which is the maximum here]. Above 1 favors the denominator.
+A range spanning 1 means the direction varied or tied across rounds. Small movements
+and sub-millisecond phases are especially sensitive to scheduling and clock resolution.
+
+- Read the phase clocks for steady state. Rust seeds its TLS RNG from CPU jitter during
+  setup. The Pion benchmark uses a deterministic counter. Whole-process times include both.
+- Upload includes zstd compression, transfer, decompression and digest verification.
+  The reverse transfer is the 256 KiB echo stream. Its clock includes the preceding
+  10 MB DATAGRAM digest. The Digest and Echo less digest rows split that clock within each round.
+- Storage includes fsync waits, a Tokio runtime start on the Rust netwatch path, and
+  different Opus decoders (system libopus vs opus-rs). The PCM hashes can differ.
+- The updater probe uses a temporary driver calling the unchanged `updater_roundtrip()`
+  100 times per process, checking each line against the expected signed and verified
+  result including rejection of a forged envelope. It alternates A and B separately.
+  Rust has no counterpart. The probe is excluded from sizes and steady-state results.
+- Pion includes the additional protocol checks and dynamically links libzstd. Rust
+  statically links its bundled libzstd. Peak RSS is the median per-process peak.
+  On Xeon, rustc 1.100.1 and GNU ld 2.42 were installed. The 16 MiB upload produced
+  967,499 bytes with system libzstd 1.5.5 and 965,527 with bundled 1.6.0. The relay
+  produced 2,010,425 and 2,009,395 bytes respectively.
+
+### Xeon
+
+The stripped build shrank by 20.736 KB (0.95%). For 10,000 DATAGRAM echoes, the
+ratio of medians suggests an 8.24% gain over A, but the paired median is 0.999×.
+All three builds took 191–220 ms in the first three rounds and 114–136 ms in the
+last five. Round four crossed the transition. Rust led B in all nine rounds.
+There were no reported QUIC retransmissions. The 200 PQ handshakes also change direction
+between the two statistics (Rust/B 0.974× versus 1.022× paired). The echo stream
+alone trails Rust. Including the digest puts B ahead. SQLite and cold builds took
+longer with B than A, and neither the updater nor the uploads show a consistent gain.
+
+**Intel(R) Xeon(R) CPU @ 2.00GHz** (2 logical CPUs, Linux x86-64). The one-minute load average
+was 0.99 before the run and 1.69 after. Across the five steady-state phases, Rust/B ranged from
+0.976× to 1.429×. The lowest was DATAGRAM echoes.
+
+| Workload | A | B | Rust | A/B | Rust/B | Rust/A |
+|---|---:|---:|---:|---:|---:|---:|
+| Upload X wall | 111.0200 | 111.4100 | 198.1300 | 0.9965× (-0.35%) · 0.9957 [0.8421, 1.1006] | 1.7784× (+77.84%) · 1.7772 [1.5706, 1.9097] | 1.7846× (+78.46%) · 1.7883 [1.6103, 1.9160] |
+| Upload X cpu | 106.5600 | 106.9400 | 196.9700 | 0.9964× (-0.36%) · 0.9964 [0.8675, 1.0805] | 1.8419× (+84.19%) · 1.8376 [1.6747, 1.9772] | 1.8484× (+84.84%) · 1.8468 [1.6973, 1.9646] |
+| Upload X setup | 4.4020 | 4.2350 | 52.7040 | 1.0394× (+3.94%) · 1.0189 [0.9901, 1.1248] | 12.4449× (+1144.49%) · 12.6574 [10.8952, 13.3468] | 11.9727× (+1097.27%) · 12.0457 [10.7700, 12.9320] |
+| Upload X handshake | 0.8010 | 0.8330 | 0.9610 | 0.9616× (-3.84%) · 0.9840 [0.6634, 1.0840] | 1.1537× (+15.37%) · 1.1621 [1.0086, 1.5716] | 1.1998× (+19.98%) · 1.2152 [1.0679, 1.5429] |
+| Upload X upload | 101.7540 | 102.4440 | 140.9720 | 0.9933× (-0.67%) · 0.9980 [0.8342, 1.1047] | 1.3761× (+37.61%) · 1.3728 [1.1924, 1.5083] | 1.3854× (+38.54%) · 1.3801 [1.2426, 1.5185] |
+| Upload PQ wall | 112.1500 | 111.5100 | 197.0200 | 1.0057× (+0.57%) · 0.9912 [0.8874, 1.0984] | 1.7668× (+76.68%) · 1.7585 [1.5964, 1.8500] | 1.7568× (+75.68%) · 1.7645 [1.5327, 1.9477] |
+| Upload PQ cpu | 106.7200 | 107.1100 | 195.5900 | 0.9964× (-0.36%) · 0.9911 [0.9057, 1.0661] | 1.8261× (+82.61%) · 1.8199 [1.6883, 1.9283] | 1.8327× (+83.27%) · 1.8361 [1.6323, 2.0152] |
+| Upload PQ setup | 4.3750 | 4.1920 | 51.8640 | 1.0437× (+4.37%) · 1.0347 [0.8960, 1.0692] | 12.3721× (+1137.21%) · 12.2514 [10.6731, 13.1148] | 11.8546× (+1085.46%) · 11.9118 [11.0966, 13.3406] |
+| Upload PQ handshake | 1.0480 | 1.0910 | 1.2170 | 0.9606× (-3.94%) · 0.9757 [0.8544, 1.0790] | 1.1155× (+11.55%) · 1.1171 [1.0500, 1.2254] | 1.1613× (+16.13%) · 1.1613 [0.9813, 1.3797] |
+| Upload PQ upload | 102.8290 | 102.0550 | 140.4390 | 1.0076× (+0.76%) · 0.9890 [0.8840, 1.1144] | 1.3761× (+37.61%) · 1.3512 [1.2373, 1.4566] | 1.3658× (+36.58%) · 1.3678 [1.1772, 1.5376] |
+| Migration wall | 183.9100 | 180.2800 | 243.3500 | 1.0201× (+2.01%) · 1.0047 [0.9220, 1.5431] | 1.3498× (+34.98%) · 1.3803 [1.3002, 1.4241] | 1.3232× (+32.32%) · 1.3604 [0.8426, 1.4448] |
+| Migration cpu | 180.1700 | 179.0500 | 241.9100 | 1.0063× (+0.63%) · 0.9910 [0.9229, 1.4643] | 1.3511× (+35.11%) · 1.3645 [1.3014, 1.4273] | 1.3427× (+34.27%) · 1.3855 [0.8888, 1.4478] |
+| Migration setup | 0.2640 | 0.2580 | 52.1590 | 1.0233× (+2.33%) · 0.9714 [0.7946, 1.3056] | 202.1667× (+20116.67%) · 240.0701 [196.0865, 306.0811] | 197.5720× (+19657.20%) · 234.9505 [188.0284, 307.1186] |
+| Migration handshake | 0.8370 | 0.8810 | 1.0480 | 0.9501× (-4.99%) · 1.0906 [0.8297, 2.3139] | 1.1896× (+18.96%) · 1.2413 [1.0681, 1.7084] | 1.2521× (+25.21%) · 1.2521 [0.4616, 1.5664] |
+| Migration dgram | 134.7010 | 124.4470 | 121.4200 | 1.0824× (+8.24%) · 0.9990 [0.8826, 1.8150] | 0.9757× (-2.43%) · 0.9269 [0.8842, 0.9958] | 0.9014× (-9.86%) · 0.9458 [0.5000, 1.0427] |
+| Migration echo | 46.5530 | 46.8830 | 67.0170 | 0.9930× (-0.70%) · 0.9925 [0.9159, 1.1634] | 1.4295× (+42.95%) · 1.5182 [1.2555, 1.7220] | 1.4396× (+43.96%) · 1.4496 [1.3545, 1.8338] |
+| Digest | 40.9340 | 41.3560 | 61.5770 | 0.9898× (-1.02%) · 1.0031 [0.9125, 1.0653] | 1.4889× (+48.89%) · 1.5659 [1.3114, 1.8656] | 1.5043× (+50.43%) · 1.5102 [1.4051, 1.9699] |
+| Echo less digest | 5.2950 | 5.6250 | 5.3740 | 0.9413× (-5.87%) · 0.9419 [0.8872, 1.8206] | 0.9554× (-4.46%) · 0.9004 [0.8059, 1.1293] | 1.0149× (+1.49%) · 0.9677 [0.4946, 1.0732] |
+| 200 X wall | 136.4100 | 134.0900 | 193.2900 | 1.0173× (+1.73%) · 1.0244 [0.9089, 1.0903] | 1.4415× (+44.15%) · 1.4417 [1.2722, 1.4840] | 1.4170× (+41.70%) · 1.4054 [1.3223, 1.4396] |
+| 200 X cpu | 135.2000 | 132.9700 | 192.1400 | 1.0168× (+1.68%) · 1.0256 [0.9165, 1.0887] | 1.4450× (+44.50%) · 1.4461 [1.2857, 1.4871] | 1.4212× (+42.12%) · 1.4082 [1.3282, 1.4428] |
+| 200 X setup | 0.0540 | 0.0580 | 49.5180 | 0.9310× (-6.90%) · 0.9310 [0.6957, 1.8519] | 853.7586× (+85275.86%) · 835.5517 [704.0580, 979.4444] | 917.0000× (+91600.00%) · 917.0000 [528.9000, 1127.0233] |
+| 200 X handshakes | 116.6990 | 115.2100 | 126.5940 | 1.0129× (+1.29%) · 1.0301 [0.9034, 1.0899] | 1.0988× (+9.88%) · 1.0923 [0.9635, 1.1655] | 1.0848× (+8.48%) · 1.0721 [0.9882, 1.1240] |
+| 200 PQ wall | 196.3800 | 200.0200 | 241.8300 | 0.9818× (-1.82%) · 1.0040 [0.8810, 1.0784] | 1.2090× (+20.90%) · 1.2584 [1.2090, 1.3887] | 1.2314× (+23.14%) · 1.2657 [1.2150, 1.3907] |
+| 200 PQ cpu | 195.1000 | 198.1500 | 240.7000 | 0.9846× (-1.54%) · 1.0044 [0.9843, 1.0657] | 1.2147× (+21.47%) · 1.2727 [1.2125, 1.4109] | 1.2337× (+23.37%) · 1.2510 [1.2086, 1.3860] |
+| 200 PQ setup | 0.0570 | 0.0720 | 50.6220 | 0.7917× (-20.83%) · 0.9286 [0.5000, 1.1020] | 703.0833× (+70208.33%) · 885.3750 [604.9877, 1249.4583] | 888.1053× (+88710.53%) · 953.4808 [676.1806, 1389.5082] |
+| 200 PQ handshakes | 174.0200 | 176.9190 | 172.2390 | 0.9836× (-1.64%) · 1.0111 [0.8858, 1.0825] | 0.9735× (-2.65%) · 1.0221 [0.9197, 1.1108] | 0.9898× (-1.02%) · 1.0159 [0.9096, 1.1099] |
+| Relay wall | 209.2800 | 205.5000 | 283.9100 | 1.0184× (+1.84%) · 1.0102 [0.9324, 1.0972] | 1.3816× (+38.16%) · 1.3625 [1.2630, 1.4830] | 1.3566× (+35.66%) · 1.3487 [1.2599, 1.4457] |
+| Relay cpu | 208.1000 | 204.2400 | 282.5700 | 1.0189× (+1.89%) · 1.0102 [0.9357, 1.0856] | 1.3835× (+38.35%) · 1.3639 [1.2645, 1.4855] | 1.3579× (+35.79%) · 1.3501 [1.2744, 1.4476] |
+| Relay setup | 4.1970 | 4.1170 | 2.0730 | 1.0194× (+1.94%) · 1.0315 [0.9538, 1.5594] | 0.5035× (-49.65%) · 0.5095 [0.4473, 0.5443] | 0.4939× (-50.61%) · 0.4911 [0.3336, 0.5239] |
+| Relay handshake | 0.0760 | 0.0730 | 0.0950 | 1.0411× (+4.11%) · 1.0000 [0.6356, 1.5797] | 1.3014× (+30.14%) · 1.1014 [0.9011, 1.7681] | 1.2500× (+25.00%) · 1.2963 [0.6972, 1.6053] |
+| Relay relay | 201.2710 | 197.4670 | 278.5840 | 1.0193× (+1.93%) · 1.0117 [0.9287, 1.0892] | 1.4108× (+41.08%) · 1.3930 [1.2864, 1.5176] | 1.3841× (+38.41%) · 1.3770 [1.2958, 1.4789] |
+| Storage wall | 408.3000 | 407.0100 | 442.2600 | 1.0032× (+0.32%) · 0.9974 [0.9786, 1.2230] | 1.0866× (+8.66%) · 1.0821 [1.0147, 1.1703] | 1.0832× (+8.32%) · 1.0832 [0.8297, 1.1622] |
+| Storage cpu | 89.4600 | 91.2100 | 124.4200 | 0.9808× (-1.92%) · 0.9974 [0.9073, 1.3480] | 1.3641× (+36.41%) · 1.3710 [1.2343, 1.5907] | 1.3908× (+39.08%) · 1.3746 [0.9814, 1.6043] |
+| Storage net | 0.1661 | 0.1452 | 1.6498 | 1.1442× (+14.42%) · 1.0358 [0.9417, 1.4595] | 11.3627× (+1036.27%) · 11.2205 [9.9746, 23.0710] | 9.9306× (+893.06%) · 10.1245 [8.4618, 23.6300] |
+| Storage fs | 340.9873 | 338.9723 | 351.4186 | 1.0059× (+0.59%) · 1.0059 [0.9534, 1.1728] | 1.0367× (+3.67%) · 1.0371 [0.9426, 1.0886] | 1.0306× (+3.06%) · 1.0194 [0.8037, 1.0823] |
+| Storage sqlite | 28.1051 | 28.7779 | 29.0303 | 0.9766× (-2.34%) · 0.9683 [0.9010, 1.4798] | 1.0088× (+0.88%) · 1.0055 [0.9061, 1.1014] | 1.0329× (+3.29%) · 1.0383 [0.7222, 1.1157] |
+| Storage opus | 35.8364 | 34.7741 | 59.4048 | 1.0305× (+3.05%) · 1.0034 [0.9852, 1.5517] | 1.7083× (+70.83%) · 1.7284 [1.6272, 2.1277] | 1.6577× (+65.77%) · 1.6883 [1.1139, 2.1259] |
+| Cold build (s) | 19.0800 | 19.4200 | — | 0.9825× (-1.75%) · 0.9454 [0.8765, 1.0496] | — | — |
+| 100 updater calls (probe) | 133.0179 | 131.5102 | — | 1.0115× (+1.15%) · 0.9943 [0.9459, 1.1638] | — | — |
+
+| Workload | A | B | Rust | A/B | Rust/B |
+|---|---:|---:|---:|---:|---:|
+| Executable before stripping | 2.609 MB | 2.583 MB | 8.111 MB | 1.010× (+1.0%) | 3.140× (+214.0%) |
+| Stripped executable | 2.184 MB | 2.163 MB | 7.488 MB | 1.010× (+1.0%) | 3.462× (+246.2%) |
+| Upload X peak RSS | 10.760 MB | 11.665 MB | 12.452 MB | 0.922× (-7.8%) | 1.067× (+6.7%) |
+| Upload PQ peak RSS | 10.891 MB | 11.928 MB | 12.714 MB | 0.913× (-8.7%) | 1.066× (+6.6%) |
+| Migration peak RSS | 6.029 MB | 6.029 MB | 7.733 MB | 1.000× (+0.0%) | 1.283× (+28.3%) |
+| 200 X peak RSS | 5.243 MB | 5.112 MB | 7.209 MB | 1.026× (+2.6%) | 1.410× (+41.0%) |
+| 200 PQ peak RSS | 5.112 MB | 5.112 MB | 7.340 MB | 1.000× (+0.0%) | 1.436× (+43.6%) |
+| Relay peak RSS | 10.797 MB | 12.059 MB | 10.748 MB | 0.895× (-10.5%) | 0.891× (-10.9%) |
+| Storage peak RSS | 7.815 MB | 9.093 MB | 8.913 MB | 0.859× (-14.1%) | 0.980× (-2.0%) |
+
+One Rust build with a fresh target directory took 279.75 s. No paired Rust build ratio is available. The Pion cold-build row
+uses an empty compiler cache each time with Git dependencies already present, alternating
+A/B and B/A after one discarded pair. Sizes use decimal MB. The stripped binary changed by
+-20.736 KB (-0.95%) from A to B.
+
+The two handshake batches, storage, relay and protocols each shed 53 heap objects, 5,824 heap bytes, 108 payload allocations and 40 RC operations per process. The fixed difference across different commands is consistent with shared startup work. It does not establish a per-handshake saving.
+
+### Allocation and reference counts on Xeon
+
+One separate `--profile=alloc,rc` run per build and command. A → B, percent change in counts or bytes. The last row subtracts the zero-DATAGRAM run and divides by 10,000, with no echo stream.
+
+| Command | Heap objects | Heap bytes | Payload allocations | RC operations |
+| --- | ---: | ---: | ---: | ---: |
+| stream-x25519 | 108,058 → 108,002 (-0.05%) | 6,375,696 → 6,369,800 (-0.09%) | 3,098 → 2,976 (-3.94%) | 234,017 → 233,972 (-0.02%) |
+| stream-x25519mlkem768 | 107,910 → 107,958 (+0.04%) | 6,364,224 → 6,364,504 (+0.00%) | 3,052 → 3,007 (-1.47%) | 231,505 → 232,662 (+0.50%) |
+| Migration | 219,719 → 219,708 (-0.01%) | 12,639,120 → 12,636,144 (-0.02%) | 97,295 → 97,215 (-0.08%) | 2,613,878 → 2,614,244 (+0.01%) |
+| x25519 | 396,994 → 396,941 (-0.01%) | 30,709,528 → 30,703,704 (-0.02%) | 15,196 → 15,088 (-0.71%) | 1,206,587 → 1,206,547 (-0.00%) |
+| x25519mlkem768 | 415,194 → 415,141 (-0.01%) | 31,320,736 → 31,314,912 (-0.02%) | 26,996 → 26,888 (-0.40%) | 1,278,787 → 1,278,747 (-0.00%) |
+| relay | 147,002 → 146,949 (-0.04%) | 8,163,920 → 8,158,096 (-0.07%) | 22,218 → 22,110 (-0.49%) | 212,681 → 212,641 (-0.02%) |
+| Storage | 103,936 → 103,883 (-0.05%) | 5,920,480 → 5,914,656 (-0.10%) | 334 → 226 (-32.34%) | 163,947 → 163,907 (-0.02%) |
+| Protocols | 55,186 → 55,133 (-0.10%) | 5,944,936 → 5,939,112 (-0.10%) | 3,719 → 3,611 (-2.90%) | 328,885 → 328,845 (-0.01%) |
+| Per DATAGRAM | 20.87 → 20.872 (+0.01%) | 1,175.063 → 1,175.239 (+0.01%) | 9.545 → 9.546 (+0.02%) | 251.73 → 251.788 (+0.02%) |
+
+The latest AMD EPYC results remain those of `4d56f1dd`. No EPYC instance was available for this run.
+
+## Historical measurements at `8a1fee5f`
+
+The following analysis through “Summary” uses the labels, compilers and hosts of
+`8a1fee5f`. “This revision” in this section refers to that snapshot. Its A/B/C
+labels are local to that experiment. The earlier EPYC data is from `4d56f1dd`.
 
 Linux x86_64: an idle cloud VM (a reused instance, not a freshly booted one: up 9 minutes when the
 measurement script started and 15 minutes when the measured rounds started), Intel Xeon @ 2.20 GHz
@@ -326,7 +449,7 @@ Notes on the storage sub-steps:
   which is why `crypto_accel` 0.1.10 made it 17% faster on this host.
 - `sqlite` 1.04x: both sides drive the same system SQLite (`rusqlite` on the Rust side).
 
-## Where the Pion time goes (function-level attribution)
+### Where the Pion time goes (function-level attribution)
 
 The tables of this section were measured five pins ago (`2055c1b7` → `ffc7c258`, with `quic`
 0.3.3, `udp` 0.1.0 and `crypto_accel` 0.1.7); the same counts for A, B and C of this revision are
@@ -434,9 +557,9 @@ Reading it:
   inlining or #828 changed it is for the compiler side to check.
 - **Boxed scalar tuples are not gone on this path.** #831 returns `Result` / `Option` of 2–3 word
   tuples through a wide result buffer, and removes almost all of them per handshake (below); the
-  2.00 left per echo are one site, `udp::send_impl` (the profiler reports line 1046 of
+  2.00 left per echo are one site, `udp::send_impl` (the historical profiler reported line 1046 of
   `udp.pion`; the tuple is `let (sfam, shi, slo) = match t.src_ip { ... }` at
-  `udp.pion:1058`, built by a `match` expression into a local, not a returned value).
+  `udp.pion:1108`, built by a `match` expression into a local, not a returned value).
 - `StringBuilder::write_bytes` ([AFK-surf/pion#812](https://github.com/AFK-surf/pion/issues/812))
   takes no samples here: `tls13` already encodes with block copies.
 
@@ -938,5 +1061,5 @@ however, brings its own siblings (`../crypto`, `../netaddr`, `../crypto_accel`, 
 commit. Without a pin, `tls13` and `mainline_dht` fail to type-check (`E_TYPE_MISMATCH` on
 `crypto::CryptoError`), and packages such as `asn1` are linked once per commit
 (`W_DUPLICATE_PACKAGE`). Pinning those packages at the root, as `pion/pion.toml` does, unifies
-them; `json = { std = true }` makes the root and `updater` 0.2 share the standard library's copy,
+them; `json = { std = true }` makes the root and `updater` 0.3.6 share the standard library's copy,
 and `dial = { std = true }` gives the `http_client` check the standard library's TCP connect.

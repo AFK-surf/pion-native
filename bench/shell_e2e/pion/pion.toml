@@ -11,7 +11,7 @@ version = "0.1.0"
 # `pionc lint --json` report no `W_DUPLICATE_PACKAGE` and no `W_STD_DUPLICATE` (without the
 # `crypto` pin, `tls13` and `mainline_dht` fail to type-check: E_TYPE_MISMATCH). `asn1` is
 # pinned at the commit `tls13` 0.6.5, `crypto_accel` 0.1.7 and `crypto` 0.8.3 all tag, so they
-# share it; `quic` 0.3.3 and `iroh_endpoint` 0.3.1 (an earlier commit) take all four from here.
+# share it; `quic` 0.3.4 and `iroh_endpoint` 0.3.2 (a later commit) take all four from here.
 [dependencies]
 udp = { path = "../../../packages/udp" }
 netwatch = { path = "../../../packages/netwatch" }
@@ -27,8 +27,8 @@ netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "netadd
 asn1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.6.5", subdir = "packages/asn1" }
 crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto_accel-v0.1.7", subdir = "packages/crypto_accel" }
 tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.6.5", subdir = "packages/tls13" }
-quic = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "quic-v0.3.3", subdir = "packages/quic" }
-iroh_endpoint = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "iroh_endpoint-v0.3.1", subdir = "packages/iroh_endpoint" }
+quic = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "quic-v0.3.4", subdir = "packages/quic" }
+iroh_endpoint = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "iroh_endpoint-v0.3.2", subdir = "packages/iroh_endpoint" }
 disco = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "disco-v0.1.3", subdir = "packages/disco" }
 stun = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "stun-v0.1.2", subdir = "packages/stun" }
 iroh_relay = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "iroh_relay-v0.1.0", subdir = "packages/iroh_relay" }

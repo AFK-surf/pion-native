@@ -736,11 +736,20 @@ pub struct RecvMeta {
 
 /// Reusable receive buffers: `slots` buffers of `slot_size` bytes plus their metadata records.
 /// Allocate once (`slot_size` = MTU × `gro_segments()`) and pass to every `recv`.
+///
+/// `meta(i)` remembers the last record it decoded (`memo`, a byte copy of that record) and the
+/// `RecvMeta` built from it (`last`). A record equal to it byte for byte returns that same
+/// (immutable) `RecvMeta`; otherwise the source `SocketAddr` and the destination `IpAddr` of `last`
+/// are reused when their bytes are unchanged, so a stream of datagrams from one peer decodes
+/// without allocating. Every native record is fully written (`decode_recv`), so equal bytes mean
+/// equal metadata.
 pub struct RecvBuffers {
   priv data : Bytes
   priv meta : Bytes
   priv slots : Int
   priv slot_size : Int
+  priv memo : Bytes
+  priv mut last : RecvMeta
 }
 
 /// `slots` is clamped to 1..=`BATCH_SIZE` and `slot_size` to 1..=65535 × 64 / `slots` bytes
@@ -751,11 +760,15 @@ pub fn RecvBuffers::new(slots : Int, slot_size : Int) -> RecvBuffers {
   let max_total = 65535L * 64L * BATCH_SIZE.to_int64()
   let max_slot = (max_total / n.to_int64()).to_int()
   let size = if slot_size < 1 { 1 } else if slot_size > max_slot { max_slot } else { slot_size }
+  // `last` starts as the decode of the all-zero `memo`, so the two always agree.
+  let memo = Bytes::new(META_SIZE)
   RecvBuffers::{
     data: Bytes::new(n * size),
     meta: Bytes::new(n * META_SIZE),
     slots: n,
     slot_size: size,
+    memo,
+    last: decode_meta(memo, 0),
   }
 }
 
@@ -798,19 +811,51 @@ pub fn RecvBuffers::payload_bytes(self : RecvBuffers, i : Int) -> Bytes {
 pub fn RecvBuffers::meta(self : RecvBuffers, i : Int) -> RecvMeta {
   let m = self.meta
   let base = i * META_SIZE
-  let fam = m.read_i32_le(base + 8)
-  let addr = SocketAddr::{
-    ip: ip_from_parts(fam, m.read_i64_le(base + 16), m.read_i64_le(base + 24)),
+  let memo = self.memo
+  // Source address: bytes 8..40 (family, port, address, flow label, scope).
+  let same_src = m.read_i64_le(base + 8) == memo.read_i64_le(8) &&
+  m.read_i64_le(base + 16) == memo.read_i64_le(16) &&
+  m.read_i64_le(base + 24) == memo.read_i64_le(24) &&
+  m.read_i64_le(base + 32) == memo.read_i64_le(32)
+  // Destination address: bytes 48..72 (family, has-interface flag, address).
+  let same_dst = m.read_i64_le(base + 48) == memo.read_i64_le(48) &&
+  m.read_i64_le(base + 56) == memo.read_i64_le(56) &&
+  m.read_i64_le(base + 64) == memo.read_i64_le(64)
+  // The rest: length and stride (0..8), ECN and traffic class (40..48), interface and flags (72..80).
+  if same_src && same_dst &&
+  m.read_i64_le(base) == memo.read_i64_le(0) &&
+  m.read_i64_le(base + 40) == memo.read_i64_le(40) &&
+  m.read_i64_le(base + 72) == memo.read_i64_le(72) {
+    return self.last
+  }
+  let prev = self.last
+  let addr = if same_src { prev.addr } else { decode_addr(m, base) }
+  let dst_ip = if same_dst { prev.dst_ip } else { decode_dst_ip(m, base) }
+  let r = build_meta(m, base, addr, dst_ip)
+  m.blit_to(memo, base, 0, META_SIZE)
+  self.last = r
+  r
+}
+
+fn decode_addr(m : Bytes, base : Int) -> SocketAddr {
+  SocketAddr::{
+    ip: ip_from_parts(m.read_i32_le(base + 8), m.read_i64_le(base + 16), m.read_i64_le(base + 24)),
     port: m.read_i32_le(base + 12),
     flowinfo: m.read_i32_le(base + 32),
     scope_id: m.read_i32_le(base + 36),
   }
+}
+
+fn decode_dst_ip(m : Bytes, base : Int) -> Option[IpAddr] {
   let dst_fam = m.read_i32_le(base + 48)
-  let dst_ip = if dst_fam == 4 || dst_fam == 6 {
+  if dst_fam == 4 || dst_fam == 6 {
     Some(ip_from_parts(dst_fam, m.read_i64_le(base + 56), m.read_i64_le(base + 64)))
   } else {
     None
   }
+}
+
+fn build_meta(m : Bytes, base : Int, addr : SocketAddr, dst_ip : Option[IpAddr]) -> RecvMeta {
   let tclass = m.read_i32_le(base + 44)
   RecvMeta::{
     addr,
@@ -826,6 +871,11 @@ pub fn RecvBuffers::meta(self : RecvBuffers, i : Int) -> RecvMeta {
     tclass: if tclass >= 0 { Some(tclass) } else { None },
     truncated: (m.read_i32_le(base + 76) & 1) != 0,
   }
+}
+
+// Decodes a record with no memo (used once, for the initial `last`).
+fn decode_meta(m : Bytes, base : Int) -> RecvMeta {
+  build_meta(m, base, decode_addr(m, base), decode_dst_ip(m, base))
 }
 
 /// Reusable batch of datagram descriptors for `send_batch`, all taking their payload from one

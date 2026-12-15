@@ -86,6 +86,11 @@ fn echo_once() -> Result[Int, udp::UdpError] {
 - `set_dscp(d)` marks every datagram of the process; `try_send_with_dscp` overrides per call.
 - Allocation-free hot-path variants return raw status codes instead of `Result`:
   `recv_status`, `send_to_status`, `poll_status` (`STATUS_WOULD_BLOCK`, `UdpError::from_status`).
+- `RecvBuffers::meta(i)` (0.1.1) does not allocate for a datagram whose metadata record is
+  byte-identical to the one it decoded last (same peer, length, ECN, destination, interface and
+  flags): it returns that same immutable `RecvMeta`. Otherwise it allocates the `RecvMeta`, and
+  the `SocketAddr` / destination `IpAddr` only when their bytes changed. 0.1.0 built 4 heap
+  objects per call. `len(i)` / `stride(i)` / `payload(i)` never allocate.
 
 ## Platform linking
 
@@ -108,9 +113,15 @@ fn echo_once() -> Result[Int, udp::UdpError] {
   macOS, 24 on Linux (two are Apple-only).
   Green under `-O2 -Wall -Wextra -Werror`, ASan + UBSan and TSan on macOS arm64 and Linux x86_64;
   compiles warning-free for iOS, Android (NDK r27), FreeBSD, NetBSD, OpenBSD and Windows (MinGW).
-- `udp_test.pion` (24 tests): the same suite through the Pion API plus address parsing /
-  formatting, the allocation-free `*_status` API and a compile-time `UdpSocket: Send` check
-  (`pionc test` type-checks a `scope` / `spawn` helper).
+- `udp_test.pion` (27 tests): the same suite through the Pion API plus address parsing /
+  formatting, the allocation-free `*_status` API, a compile-time `UdpSocket: Send` check
+  (`pionc test` type-checks a `scope` / `spawn` helper) and the `meta` memo: every field of the
+  record changed one at a time against a fresh decode (length, stride, source family / address /
+  port / flow label / scope, ECN, traffic class, destination family / high and low 64 bits,
+  interface flag and index, truncation; a changed record never returns the memoized value, and
+  returning to an older record decodes it again), and real batches (empty, partial, two peers
+  alternating over 4 rounds, a 65,507-byte datagram followed by a 5-byte one from the same peer;
+  9,000 bytes on Darwin, which caps a datagram at `net.inet.udp.maxdgram`, 9,216 B by default).
 - `e2e/threads` (`pionc run packages/udp/e2e/threads`; tests have no `World`): 4 threads share one
   sending socket while a fifth receives 8,000 datagrams intact, then 3 threads blocked in an
   infinite poll all wake with `BadHandle` when a fourth closes the socket.

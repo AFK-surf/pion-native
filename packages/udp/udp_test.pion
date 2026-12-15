@@ -725,3 +725,197 @@ fn udp_socket_is_send(world : World, s : UdpSocket, dst : SocketAddr) -> Int {
   })
   sent.load()
 }
+
+// ---------------------------------------------------------------------------------------------
+// `RecvBuffers::meta` memo (0.1.1): records written by hand into the metadata buffer, then real
+// sockets (empty batch, partial batch, large datagram, alternating peers across rounds).
+// ---------------------------------------------------------------------------------------------
+
+// One native-layout record (see `decode_recv` in `native/pion_udp.c`).
+fn put_record(
+  bufs : RecvBuffers,
+  i : Int,
+  len : Int,
+  fam : Int,
+  lo : Int64,
+  port : Int,
+  ecn : Int,
+  dst_lo : Int64,
+  ifindex : Int,
+  truncated : Bool,
+) -> Unit {
+  let m = bufs.meta
+  let base = i * META_SIZE
+  put_i32(m, base, len)
+  put_i32(m, base + 4, len)
+  put_i32(m, base + 8, fam)
+  put_i32(m, base + 12, port)
+  put_i64(m, base + 16, if fam == 6 { 0x20010DB800000000L } else { 0L })
+  put_i64(m, base + 24, lo)
+  put_i32(m, base + 32, 0)
+  put_i32(m, base + 36, 0)
+  put_i32(m, base + 40, if ecn >= 0 { ecn & 3 } else { 0 })
+  put_i32(m, base + 44, if ecn >= 0 { ecn } else { -1 })
+  put_i32(m, base + 48, if dst_lo != 0L { fam } else { 0 })
+  put_i32(m, base + 52, if ifindex > 0 { 1 } else { 0 })
+  put_i64(m, base + 56, 0L)
+  put_i64(m, base + 64, dst_lo)
+  put_i32(m, base + 72, ifindex)
+  put_i32(m, base + 76, if truncated { 1 } else { 0 })
+}
+
+fn opt_ip_eq(a : Option[IpAddr], b : Option[IpAddr]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => x == y
+    _ => false
+  }
+}
+
+fn opt_int_eq(a : Option[Int], b : Option[Int]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => x == y
+    _ => false
+  }
+}
+
+// The memoized `meta(i)` must equal a fresh decode of slot `i`'s record, field by field.
+fn expect_fresh(bufs : RecvBuffers, i : Int, what : String) -> RecvMeta {
+  let got = bufs.meta(i)
+  let want = decode_meta(bufs.meta, i * META_SIZE)
+  expect(got.addr == want.addr, what + ": addr")
+  expect(got.len == want.len && got.stride == want.stride, what + ": len / stride")
+  expect(ecn_eq(got.ecn, want.ecn), what + ": ecn")
+  expect(opt_ip_eq(got.dst_ip, want.dst_ip), what + ": dst_ip")
+  expect(opt_int_eq(got.interface_index, want.interface_index), what + ": interface_index")
+  expect(opt_int_eq(got.tclass, want.tclass), what + ": tclass")
+  expect(got.truncated == want.truncated, what + ": truncated")
+  got
+}
+
+test "meta memo returns fresh values for every field change" {
+  let bufs = RecvBuffers::new(4, 64)
+  // A fresh buffer decodes its all-zero records like before (no memo state leaks in).
+  let z = expect_fresh(bufs, 3, "zero record")
+  expect(z.len == 0 && z.dst_ip.is_none() && z.interface_index.is_none(), "zero record fields")
+  let lo4 = 0x7F000001L
+  put_record(bufs, 0, 100, 4, lo4, 4433, 2, 0x7F000002L, 1, false)
+  put_record(bufs, 1, 100, 4, lo4, 4433, 2, 0x7F000002L, 1, false)
+  let a = expect_fresh(bufs, 0, "first")
+  expect(a.len == 100 && a.addr.port == 4433 && a.addr.ip == IpAddr::V4(lo4), "first fields")
+  // Identical record: the same immutable value, no allocation.
+  let b = expect_fresh(bufs, 1, "identical")
+  expect(physical_equal(a, b), "identical record reuses the memoized RecvMeta")
+  // Only the length differs: new RecvMeta, same SocketAddr and destination IpAddr objects.
+  put_record(bufs, 2, 37, 4, lo4, 4433, 2, 0x7F000002L, 1, false)
+  let c = expect_fresh(bufs, 2, "length change")
+  expect(c.len == 37 && !physical_equal(c, b), "length change builds a new RecvMeta")
+  expect(physical_equal(c.addr, b.addr), "unchanged source address is reused")
+  // Each other field, one at a time: port, address, family, ECN, destination, interface, flag.
+  put_record(bufs, 3, 37, 4, lo4, 4434, 2, 0x7F000002L, 1, false)
+  let d = expect_fresh(bufs, 3, "port change")
+  expect(d.addr.port == 4434 && !physical_equal(d.addr, c.addr), "port change decodes the address")
+  put_record(bufs, 0, 37, 4, 0x0A000001L, 4434, 2, 0x7F000002L, 1, false)
+  expect(expect_fresh(bufs, 0, "ip change").addr.ip == IpAddr::V4(0x0A000001L), "ip change")
+  put_record(bufs, 1, 37, 6, 1L, 4434, 2, 0L, 0, false)
+  let e = expect_fresh(bufs, 1, "family change")
+  expect(e.addr.is_ipv6() && e.dst_ip.is_none() && e.interface_index.is_none(), "v6 fields")
+  put_record(bufs, 2, 37, 6, 1L, 4434, 3, 0L, 0, false)
+  expect(ecn_eq(expect_fresh(bufs, 2, "ecn change").ecn, Some(EcnCodepoint::Ce)), "ecn change")
+  put_record(bufs, 3, 37, 6, 1L, 4434, -1, 5L, 7, false)
+  let f = expect_fresh(bufs, 3, "dst / interface change")
+  expect(f.ecn.is_none() && f.tclass.is_none() && opt_int_eq(f.interface_index, Some(7)), "dst fields")
+  put_record(bufs, 0, 37, 6, 1L, 4434, -1, 5L, 7, true)
+  expect(expect_fresh(bufs, 0, "truncated change").truncated, "truncated change")
+  // Going back to an older record is decoded again, never taken from a stale memo.
+  put_record(bufs, 1, 100, 4, lo4, 4433, 2, 0x7F000002L, 1, false)
+  let g = expect_fresh(bufs, 1, "back to the first record")
+  expect(g.addr == a.addr && g.len == 100 && !g.truncated, "first record again")
+}
+
+test "meta memo: each remaining record field changed on its own" {
+  let bufs = RecvBuffers::new(1, 64)
+  let m = bufs.meta
+  // (offset, 32- or 64-bit, new value): stride != len, flow label, scope id, traffic class alone,
+  // the interface flag with the destination unchanged, the destination family (IPv4 -> IPv6 with
+  // the same low 64 bits), the destination's high 64 bits, the interface index.
+  let edits : Array[(Int, Bool, Int64)] = [
+    (4, false, 1200L),
+    (32, false, 0x12345L),
+    (36, false, 3L),
+    (44, false, 0x2EL),
+    (52, false, 1L),
+    (48, false, 6L),
+    (56, true, 0x20010DB800000000L),
+    (72, false, 9L),
+  ]
+  for e in edits {
+    let (off, wide, v) = e
+    // The base record: IPv4 source and destination, no interface, 65,507 bytes.
+    put_record(bufs, 0, 65507, 4, 0x7F000001L, 4433, 2, 0x7F000002L, 0, false)
+    let before = expect_fresh(bufs, 0, "base " + off.to_string())
+    if wide { put_i64(m, off, v) } else { put_i32(m, off, v.to_int()) }
+    let after = expect_fresh(bufs, 0, "field at " + off.to_string())
+    expect(!physical_equal(before, after), "changed field at " + off.to_string() + " is never memoized")
+  }
+}
+
+test "meta over real batches: empty, partial, large and alternating peers" {
+  let recv = bind_v4()
+  let dst = local(recv)
+  let p1 = bind_v4()
+  let p2 = bind_v4()
+  let bufs = RecvBuffers::new(BATCH_SIZE, 65535)
+  // Empty batch: nothing received, the buffers are left as they were.
+  expect(recv.recv_status(bufs) == STATUS_WOULD_BLOCK, "empty batch")
+  expect(expect_fresh(bufs, 0, "empty").len == 0, "empty batch leaves slot 0 untouched")
+  for round in 0..<4 {
+    // Partial batch: 3 datagrams of equal length from one peer, then one from the other peer.
+    let from = if round % 2 == 0 { p1 } else { p2 }
+    let other = if round % 2 == 0 { p2 } else { p1 }
+    for k in 0..<3 {
+      ok_or_panic(from.try_send(transmit(dst, fill(200 + round, k + 1))), "send")
+    }
+    ok_or_panic(other.try_send(transmit(dst, fill(10 + round, 9))), "send other")
+    let mut got = 0
+    while got < 4 {
+      let n = recv_wait(recv, bufs)
+      expect(n >= 1 && got + n <= 4, "partial batch count")
+      for k in 0..<n {
+        let m = expect_fresh(bufs, k, "round " + round.to_string())
+        let want = if got + k < 3 { local(from) } else { local(other) }
+        expect(m.addr == want, "source of datagram " + (got + k).to_string())
+        expect(m.len == (if got + k < 3 { 200 + round } else { 10 + round }), "len per datagram")
+        expect(bufs.payload(k).length() == m.len, "payload length")
+      }
+      got = got + n
+    }
+  }
+  // Large datagram, then a small one from the same peer: the length is never stale.
+  // 65,507 B (the IPv4 maximum) where the kernel takes it; Darwin caps a datagram at
+  // `net.inet.udp.maxdgram` (9,216 B by default, EMSGSIZE above it whatever SO_SNDBUF is), so
+  // there the large datagram is 9,000 B.
+  ok_or_panic(p1.set_send_buffer_size(131072L), "send buffer")
+  ok_or_panic(recv.set_recv_buffer_size(131072L), "recv buffer")
+  let mut size = 65507
+  match p1.try_send(transmit(dst, fill(size, 7))) {
+    Ok(_) => ()
+    Err(e) => {
+      expect(e.os_code().is_some(), "send large: " + e.message())
+      size = 9000
+      ok_or_panic(p1.try_send(transmit(dst, fill(size, 7))), "send 9,000 B")
+    }
+  }
+  let big = fill(size, 7)
+  expect(recv_wait(recv, bufs) == 1, "large datagram")
+  let l = expect_fresh(bufs, 0, "large")
+  expect(l.len == size && !l.truncated && same_bytes(bufs.data(), 0, big, 0, size), "large payload")
+  ok_or_panic(p1.try_send(transmit(dst, text("small"))), "send small")
+  expect(recv_wait(recv, bufs) == 1, "small datagram")
+  let s = expect_fresh(bufs, 0, "small after large")
+  expect(s.len == 5 && s.addr == local(p1) && physical_equal(s.addr, l.addr), "small after large")
+  close(p1)
+  close(p2)
+  close(recv)
+}

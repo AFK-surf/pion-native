@@ -3,8 +3,9 @@
 ///| 1. 20 rounds of 8 threads reading one paced stream (`read_i16_into` / `read_f32_into` with
 ///|    and without timeouts, `stats`) while a ninth closes it: every call returns a whole block,
 ///|    `WouldBlock`, `Closed` or `BadHandle`, nothing else, and every block is in range.
-///| 2. A producer thread feeding a fed stream while a reader thread consumes it: with a ring
-///|    longer than the run, every block arrives exactly once (no drops).
+///| 2. A producer thread feeding a fed stream while a reader thread consumes it: 400 blocks through
+///|    a 250-block ring, the producer at most 128 blocks ahead of the reader (a bounded channel as
+///|    the credit window, no sleeps), so every block arrives exactly once (no drops).
 ///| 3. Loopback -> Opus: 1 s of 20 ms 48 kHz stereo i16 blocks encoded with `opus` at 128 kbit/s
 ///|    and decoded again must match the captured PCM (best delay near the encoder lookahead).
 ///| 4. 8 threads churning streams open and closed.
@@ -17,6 +18,7 @@ import "opus"
 let THREADS : Int = 8
 let ROUNDS : Int = 20
 let PER_THREAD : Int = 120
+let WINDOW : Int = 128
 
 fn fail(world : World, msg : String) -> Int {
   io_eprintln(world, "audio_loopback e2e/threads: " + msg)
@@ -172,9 +174,15 @@ pub fn main(world : World) -> Int {
   }
   let got = AtomicInt::new(0)
   let errors = AtomicInt::new(0)
+  // Flow control: at most WINDOW blocks fed and not yet read (the ring holds 250), so a reader
+  // that starts late or is descheduled on a loaded host cannot be lapped. One token per fed block;
+  // the reader takes one back per block read and closes the channel if it gives up.
+  let window : Channel[Int] = Channel::new(WINDOW)
   scope(world, fn(sc : Scope) -> Unit {
     spawn(sc, fn() -> Unit {
-      for _ in 0..<blocks {
+      for i in 0..<blocks {
+        let _ = window.send(i)
+        if errors.load() != 0 { break }
         match s.synthetic_feed(960) {
           Ok(_) => ()
           Err(_) => {
@@ -188,13 +196,15 @@ pub fn main(world : World) -> Int {
       while got.load() < blocks && errors.load() == 0 {
         match s.read_f32_into(buf, timeout_ms=2000) {
           Ok(_) => {
-            let _ = got.fetch_add(1)
+            got.fetch_add(1)
+            let _ = window.recv()
           }
           Err(_) => {
             let _ = errors.fetch_add(1)
           }
         }
       }
+      window.close()
     })
   })
   let st = match s.stats() {

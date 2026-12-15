@@ -47,10 +47,12 @@ def rc_total(r):
 # CPU classes, by function name (first match wins); Pion functions not matched here are
 # attributed to their package. `compress` is `crypto_accel`'s portable SHA-256 block function before
 # 0.1.8 (`sha256_portable` since); its SHA-NI / ARMv8 and, since 0.1.8, AVX2 / SSSE3 kernels appear
-# under their own names when the CPU has them.
+# under their own names when the CPU has them. `fe64_*` / `x25519_fe64` are the radix-2^64 BMI2 + ADX
+# X25519 of 0.1.11, `tail_and_lengths` its AES-GCM tail and `wide_seal` / `wide_open` / `use_wide` its
+# VAES AES-GCM, counted with Curve25519 and AES-GCM. Only C functions (`external`) count as AES-GCM:
+# the Pion `aes_*` / `aes_backend_*` wrappers in `crypto` / `crypto_accel` stay with their package.
 EXTERNAL_IO = ("[external]", "recv_mmsg", "fill_tx", "prepare_msg.isra.0", "make_sockaddr.constprop.0",
-               "acquire", "release", "pion_udp_send", "pion_udp_recv", "enc_push", "wr_i32", "wr_u32",
-               "use_wide")
+               "acquire", "release", "pion_udp_send", "pion_udp_recv", "enc_push", "wr_i32", "wr_u32")
 SHA256_KERNELS = ("compress", "sha256_portable", "sha256_ni", "sha256_armv8", "sha256_avx2", "sha256_ssse3")
 CPU_CLASSES = [
     ("profiler (excluded)", lambda f: f["name"].startswith("pion_prof_")),
@@ -58,11 +60,12 @@ CPU_CLASSES = [
         or f["name"].startswith(("pion_crypto_accel_sha256", "pion_crypto_accel_hmac", "pion_crypto_accel_expand",
                                  "ctx_"))),
     ("Curve25519: X25519 + Ed25519 (C)", lambda f: re.match(
-        r"(ge_|fe_|precomp_|ed_|sc_|wnaf|sha512|pion_crypto_accel_(x25519|ed25519|sha512))", f["name"])),
+        r"(ge_|fe_|fe64_|x25519_|precomp_|ed_|sc_|wnaf|sha512|pion_crypto_accel_(x25519|ed25519|sha512))", f["name"])),
     ("ML-KEM-768 (C)", lambda f: re.match(
         r"(keccak|rej_uniform|poly|kpke|basemul|ntt|invntt|pion_crypto_accel_mlkem)", f["name"])),
-    ("AES-128-GCM + header protection (C)", lambda f: re.match(
-        r"(pion_crypto_accel_(seal|open|encrypt_block)|ghash|aes)", f["name"])),
+    ("AES-128-GCM + header protection (C)", lambda f: f.get("category") == "external" and re.match(
+        r"(pion_crypto_accel_(seal|open|encrypt_block)|ghash|aes|wide_seal|wide_open|use_wide|tail_and_lengths)",
+        f["name"])),
     ("kernel / libc / udp bridge", lambda f: f["name"] in EXTERNAL_IO),
     ("RC inc/dec/destroy (#811)", lambda f: f["name"] in ("pion_rc_inc", "pion_rc_dec") or f.get("category") == "runtime_rc"),
     ("StringBuilder push_byte (#812)", lambda f: f["name"].startswith("pion_strbuf_push")),

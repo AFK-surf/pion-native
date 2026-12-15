@@ -32,8 +32,8 @@ subdir = "packages/crypto"
 [[package]]
 name = "crypto_accel"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto_accel-v0.1.10"
-rev = "80ea502457f6bdefe97d6074cabe6442e7c3c25b"
+ref = "tag:crypto_accel-v0.1.11"
+rev = "7f978bc5ef6c7eca780765ff259e36395b779735"
 subdir = "packages/crypto_accel"
 
 [[package]]
@@ -123,8 +123,8 @@ subdir = "packages/portmapper"
 [[package]]
 name = "quic"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.5"
-rev = "80ea502457f6bdefe97d6074cabe6442e7c3c25b"
+ref = "tag:quic-v0.3.6"
+rev = "c06839ca277bdceb5effe1fe8fc6ca357d88f840"
 subdir = "packages/quic"
 
 [[package]]

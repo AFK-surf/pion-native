@@ -275,14 +275,22 @@ fn drain(sock : udp::UdpSocket, bufs : udp::RecvBuffers) -> Array[(Bytes, Bytes,
     if n <= 0 { break }
     for i in 0..<n {
       let meta = bufs.meta(i)
+      if meta.len <= 0 { continue }
       let from = addr_bytes(meta.addr)
       let ecn = from_udp_ecn(meta.ecn)
       let data = bufs.payload_bytes(i)
-      let mut at = 0
-      while at < meta.len {
-        let end = if at + meta.stride < meta.len { at + meta.stride } else { meta.len }
-        out.push((from, data.slice(at, end), ecn))
-        at = end
+      let len = if meta.len <= data.length() { meta.len } else { data.length() }
+      if meta.stride <= 0 || len <= meta.stride {
+        // One datagram (no GRO train; every loopback packet here): `payload_bytes` already copied
+        // it, so that copy is pushed as it is (one copy per datagram, as in the Rust twin).
+        out.push((from, if len == data.length() { data } else { data.slice(0, len) }, ecn))
+      } else {
+        let mut at = 0
+        while at < len {
+          let end = if at + meta.stride < len { at + meta.stride } else { len }
+          out.push((from, data.slice(at, end), ecn))
+          at = end
+        }
       }
     }
   }

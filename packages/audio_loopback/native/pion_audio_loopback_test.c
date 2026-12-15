@@ -788,6 +788,392 @@ static void system_probe(void) {
     printf("system probe: close in %lld ms\n", (long long)(now_ms() - t_close));
 }
 
+// ---- v0.2.0: source formats, self exclusion, cancel tokens, bounded Pulse open ----------------
+
+#define E_CANCELLED PION_AUDIO_LOOPBACK_E_CANCELLED
+#define E_TIMED_OUT PION_AUDIO_LOOPBACK_E_TIMED_OUT
+#define E_SELF      PION_AUDIO_LOOPBACK_E_SELF_UNAVAILABLE
+#define PCM_F32     PION_AUDIO_LOOPBACK_PCM_F32
+#define PCM_I16     PION_AUDIO_LOOPBACK_PCM_I16
+#define PCM_I32     PION_AUDIO_LOOPBACK_PCM_I32
+#define PCM_NI      PION_AUDIO_LOOPBACK_PCM_NONINTERLEAVED
+
+static int inject_bufs(int64_t h, int fmt, int nbuf, const void *const *data, const uint32_t *ch, const uint32_t *bytes) {
+    return pion_audio_loopback_inject_buffers(h, fmt, nbuf, data, ch, bytes);
+}
+
+// Reads one 960-frame stereo f32 block and compares it with `want` (exact).
+static int read_block_eq(int64_t h, const float *want, int samples) {
+    static uint8_t out[960 * 2 * 4];
+    if (pion_audio_loopback_read_f32(h, out, sizeof out, 0) != samples / 2) {
+        return 0;
+    }
+    for (int i = 0; i < samples; i++) {
+        if (f32_at(out, i) != want[i]) {
+            fprintf(stderr, "sample %d: %.9g != %.9g\n", i, (double)f32_at(out, i), (double)want[i]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_source_formats(void) {
+    enum { N = 960 };
+    static int16_t i16[N * 2], i16l[N], i16r[N];
+    static int32_t i32[N * 2], i32l[N], i32r[N];
+    static float f32l[N], f32r[N], want16[N * 2], want32[N * 2], wantf[N * 2];
+    for (int i = 0; i < N; i++) {
+        int16_t l = (int16_t)((i - 480) * 64), r = (int16_t)(32767 - i * 3);
+        int32_t L = (int32_t)(i - 480) * (1 << 20), R = (int32_t)(-i) * (1 << 21);
+        i16[2 * i] = i16l[i] = l;
+        i16[2 * i + 1] = i16r[i] = r;
+        i32[2 * i] = i32l[i] = L;
+        i32[2 * i + 1] = i32r[i] = R;
+        want16[2 * i] = (float)l / 32768.0f;
+        want16[2 * i + 1] = (float)r / 32768.0f;
+        want32[2 * i] = (float)L / 2147483648.0f;
+        want32[2 * i + 1] = (float)R / 2147483648.0f;
+        f32l[i] = wantf[2 * i] = (float)(i - 480) / 1024.0f;
+        f32r[i] = wantf[2 * i + 1] = (float)i / -2048.0f;
+    }
+    int16_t edge[4] = {-32768, 32767, 0, -1};
+    int32_t edge32[4] = {INT32_MIN, INT32_MAX, 0, -1};
+    int64_t h = open_fed(48000, 2, 20, 400, 48000, 2);
+
+    // Interleaved int16 and int32: one buffer of both channels.
+    const void *d1[1] = {i16};
+    uint32_t c2[1] = {2};
+    uint32_t b1[1] = {sizeof i16};
+    CHECK_EQ(inject_bufs(h, PCM_I16, 1, d1, c2, b1), N);
+    CHECK(read_block_eq(h, want16, N * 2));
+    d1[0] = i32;
+    b1[0] = sizeof i32;
+    CHECK_EQ(inject_bufs(h, PCM_I32, 1, d1, c2, b1), N);
+    CHECK(read_block_eq(h, want32, N * 2));
+    // Non-interleaved float32, int16, int32: one buffer per channel.
+    const void *d2[2] = {f32l, f32r};
+    uint32_t c11[2] = {1, 1};
+    uint32_t b2[2] = {sizeof f32l, sizeof f32r};
+    CHECK_EQ(inject_bufs(h, PCM_F32, 2, d2, c11, b2), N);
+    CHECK(read_block_eq(h, wantf, N * 2));
+    d2[0] = i16l;
+    d2[1] = i16r;
+    b2[0] = b2[1] = sizeof i16l;
+    CHECK_EQ(inject_bufs(h, PCM_I16, 2, d2, c11, b2), N);
+    CHECK(read_block_eq(h, want16, N * 2));
+    d2[0] = i32l;
+    d2[1] = i32r;
+    b2[0] = b2[1] = sizeof i32l;
+    CHECK_EQ(inject_bufs(h, PCM_I32, 2, d2, c11, b2), N);
+    CHECK(read_block_eq(h, want32, N * 2));
+    // Full-scale edges: -32768 / INT32_MIN map to exactly -1.0, the maxima just under 1.0.
+    {
+        static int16_t e16[N * 2];
+        static int32_t e32[N * 2];
+        static float we16[N * 2], we32[N * 2];
+        for (int i = 0; i < N * 2; i++) {
+            e16[i] = edge[i % 4];
+            e32[i] = edge32[i % 4];
+            we16[i] = (float)edge[i % 4] / 32768.0f;
+            we32[i] = (float)edge32[i % 4] * (1.0f / 2147483648.0f);
+        }
+        CHECK(we16[0] == -1.0f && we32[0] == -1.0f && we16[1] < 1.0f && we32[1] <= 1.0f);
+        d1[0] = e16;
+        b1[0] = sizeof e16;
+        CHECK_EQ(inject_bufs(h, PCM_I16, 1, d1, c2, b1), N);
+        CHECK(read_block_eq(h, we16, N * 2));
+        d1[0] = e32;
+        b1[0] = sizeof e32;
+        CHECK_EQ(inject_bufs(h, PCM_I32, 1, d1, c2, b1), N);
+        CHECK(read_block_eq(h, we32, N * 2));
+    }
+    // Unequal buffers: the fewest frames win (non-interleaved, right channel 10 frames short)
+    // only when the byte counts are whole frames; a ragged count is refused.
+    d2[0] = f32l;
+    d2[1] = f32r;
+    b2[0] = sizeof f32l;
+    b2[1] = sizeof f32r - 3;
+    CHECK_EQ(inject_bufs(h, PCM_F32, 2, d2, c11, b2), E_INVALID);
+    // Channel totals must match the source; formats and counts are checked.
+    uint32_t c1[1] = {1};
+    CHECK_EQ(inject_bufs(h, PCM_F32, 1, d2, c1, b2), E_INVALID);
+    CHECK_EQ(inject_bufs(h, 4, 2, d2, c11, b2), E_INVALID);
+    CHECK_EQ(inject_bufs(h, PCM_F32, 0, d2, c11, b2), E_INVALID);
+    CHECK_EQ(inject_bufs(h, PCM_F32, 2, NULL, c11, b2), E_INVALID);
+    const void *dn[2] = {f32l, NULL};
+    b2[1] = sizeof f32r;
+    CHECK_EQ(inject_bufs(h, PCM_F32, 2, dn, c11, b2), E_INVALID);
+    int64_t st[PION_AUDIO_LOOPBACK_STATS_LEN];
+    stats(h, st);
+    CHECK_EQ(st[PION_AUDIO_LOOPBACK_STAT_CAPTURED], 7 * N);
+    CHECK_EQ(st[PION_AUDIO_LOOPBACK_STAT_DROPPED], 0);
+    CHECK_EQ(pion_audio_loopback_close(h), 0);
+    CHECK_EQ(inject_bufs(h, PCM_F32, 2, d2, c11, b2), E_BAD);
+
+    // Six non-interleaved int32 channels mixed to mono equal the same samples fed as f32.
+    {
+        static int32_t planes[6][N];
+        static float inter[N * 6];
+        const void *dp[6];
+        uint32_t cp[6], bp[6];
+        for (int c = 0; c < 6; c++) {
+            for (int i = 0; i < N; i++) {
+                planes[c][i] = (int32_t)((c + 1) * (i - 480)) * (1 << 18);
+                inter[i * 6 + c] = (float)planes[c][i] * (1.0f / 2147483648.0f);
+            }
+            dp[c] = planes[c];
+            cp[c] = 1;
+            bp[c] = sizeof planes[c];
+        }
+        int64_t a = open_fed(48000, 1, 20, 100, 48000, 6);
+        int64_t b = open_fed(48000, 1, 20, 100, 48000, 6);
+        CHECK_EQ(inject_bufs(a, PCM_I32, 6, dp, cp, bp), N);
+        CHECK_EQ(inject(b, inter, N, 6), N);
+        static uint8_t oa[N * 4], ob[N * 4];
+        CHECK_EQ(pion_audio_loopback_read_f32(a, oa, sizeof oa, 0), N);
+        CHECK_EQ(pion_audio_loopback_read_f32(b, ob, sizeof ob, 0), N);
+        CHECK(memcmp(oa, ob, sizeof oa) == 0);
+        CHECK_EQ(pion_audio_loopback_close(a), 0);
+        CHECK_EQ(pion_audio_loopback_close(b), 0);
+    }
+    // Only fed synthetic streams take buffers.
+    int64_t paced = pion_audio_loopback_open_synthetic(48000, 2, 20, 400, 48000, 2, 440, 100);
+    CHECK(paced > 0);
+    d2[0] = f32l;
+    d2[1] = f32r;
+    b2[0] = b2[1] = sizeof f32l;
+    CHECK_EQ(inject_bufs(paced, PCM_F32, 2, d2, c11, b2), E_INVALID);
+    CHECK_EQ(pion_audio_loopback_close(paced), 0);
+
+    // Stream descriptions (AudioStreamBasicDescription flags: float 1, big-endian 2, signed 4,
+    // packed 8, non-interleaved 0x20).
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x9, 32, 8, 2), PCM_F32);
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x29, 32, 4, 2), PCM_F32 | PCM_NI);
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0xC, 16, 4, 2), PCM_I16);
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x2C, 16, 2, 2), PCM_I16 | PCM_NI);
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0xC, 32, 8, 2), PCM_I32);
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x2C, 32, 4, 6), PCM_I32 | PCM_NI);
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x9, 32, 4, 1), PCM_F32);
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0xB, 32, 8, 2), PION_AUDIO_LOOPBACK_E_UNSUPPORTED);  // big-endian
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x9, 64, 16, 2), PION_AUDIO_LOOPBACK_E_UNSUPPORTED); // float64
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0xC, 24, 6, 2), PION_AUDIO_LOOPBACK_E_UNSUPPORTED);  // 24-bit
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0xC, 24, 8, 2), PION_AUDIO_LOOPBACK_E_UNSUPPORTED);  // 24 in 32
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x8, 16, 4, 2), PION_AUDIO_LOOPBACK_E_UNSUPPORTED);  // unsigned
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0xC, 8, 2, 2), PION_AUDIO_LOOPBACK_E_UNSUPPORTED);   // 8-bit
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x9, 32, 4, 2), PION_AUDIO_LOOPBACK_E_UNSUPPORTED);  // frame too short
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x29, 32, 8, 2), PION_AUDIO_LOOPBACK_E_UNSUPPORTED); // NI frame of 2
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x9, 32, 0, 0), PION_AUDIO_LOOPBACK_E_UNSUPPORTED);
+    CHECK_EQ(pion_audio_loopback_classify_lpcm(0x29, 32, 4, 65), PION_AUDIO_LOOPBACK_E_UNSUPPORTED);
+}
+
+static void test_self_exclusion_never_falls_back(void) {
+    // A missing process object (kAudioObjectUnknown) or a failed lookup refuses the capture;
+    // there is no path that quietly opens a tap including this process.
+    CHECK_EQ(pion_audio_loopback_map_self_process(0, 0), E_SELF);
+    CHECK_EQ(pion_audio_loopback_map_self_process(0x77686F3F /* 'who?' */, 0), E_SELF);
+    CHECK_EQ(pion_audio_loopback_map_self_process(0x77686F3F, 42), E_SELF);
+    CHECK_EQ(pion_audio_loopback_map_self_process(-1, 42), E_SELF);
+    CHECK_EQ(pion_audio_loopback_map_self_process(0, 42), 0);
+    CHECK(E_SELF != PION_AUDIO_LOOPBACK_E_UNSUPPORTED && E_SELF != PION_AUDIO_LOOPBACK_E_PERMISSION_DENIED);
+}
+
+static void *cancel_spinner(void *arg) {
+    int64_t tok = *(int64_t *)arg;
+    for (int i = 0; i < 2000; i++) {
+        (void)pion_audio_loopback_cancel(tok);
+        (void)pion_audio_loopback_cancel_state(tok);
+    }
+    return NULL;
+}
+
+static void test_cancel_tokens(void) {
+    int64_t t = pion_audio_loopback_cancel_new();
+    CHECK(t > 0);
+    CHECK_EQ(pion_audio_loopback_cancel_state(t), 0);
+    CHECK_EQ(pion_audio_loopback_cancel(t), 0);
+    CHECK_EQ(pion_audio_loopback_cancel_state(t), 1);
+    CHECK_EQ(pion_audio_loopback_cancel(t), 0); // idempotent
+    // A cancelled token stops an open before any backend is touched (every platform).
+    CHECK_EQ(pion_audio_loopback_open_ex(48000, 2, 20, 400, 1, 500, t), E_CANCELLED);
+    CHECK_EQ(pion_audio_loopback_open_ex(48000, 2, 20, 400, 1, -1, t), E_CANCELLED);
+    CHECK_EQ(pion_audio_loopback_cancel_free(t), 0);
+    CHECK_EQ(pion_audio_loopback_cancel_state(t), E_BAD);
+    CHECK_EQ(pion_audio_loopback_cancel(t), E_BAD);
+    CHECK_EQ(pion_audio_loopback_cancel_free(t), E_BAD);
+    CHECK_EQ(pion_audio_loopback_open_ex(48000, 2, 20, 400, 1, 500, t), E_BAD);
+    // Forged and out-of-range tokens.
+    CHECK_EQ(pion_audio_loopback_cancel(0), E_BAD);
+    CHECK_EQ(pion_audio_loopback_cancel(-5), E_BAD);
+    CHECK_EQ(pion_audio_loopback_cancel_state(0x10000 | 300), E_BAD);
+    CHECK_EQ(pion_audio_loopback_cancel_state(((int64_t)99 << 16) | 1), E_BAD);
+    CHECK_EQ(pion_audio_loopback_open_ex(48000, 2, 20, 400, 1, 500, -3), E_INVALID);
+    // Argument checks come first.
+    CHECK_EQ(pion_audio_loopback_open_ex(48000, 2, 20, 400, 1, 0, 0), E_INVALID);
+    CHECK_EQ(pion_audio_loopback_open_ex(48000, 2, 20, 400, 1, -2, 0), E_INVALID);
+    CHECK_EQ(pion_audio_loopback_open_ex(48000, 2, 20, 400, 1, PION_AUDIO_LOOPBACK_MAX_TIMEOUT_MS + 1, 0), E_INVALID);
+    CHECK_EQ(pion_audio_loopback_open_ex(48000, 2, 20, 400, 2, 500, 0), E_INVALID);
+    // The table: MAX_CANCEL tokens, then TABLE_FULL; freed slots come back with a new generation.
+    static int64_t all[PION_AUDIO_LOOPBACK_MAX_CANCEL];
+    int n = 0;
+    for (; n < PION_AUDIO_LOOPBACK_MAX_CANCEL; n++) {
+        all[n] = pion_audio_loopback_cancel_new();
+        if (all[n] <= 0) {
+            break;
+        }
+    }
+    CHECK_EQ(n, PION_AUDIO_LOOPBACK_MAX_CANCEL);
+    CHECK_EQ(pion_audio_loopback_cancel_new(), E_FULL);
+    for (int i = 0; i < n; i++) {
+        CHECK_EQ(pion_audio_loopback_cancel_free(all[i]), 0);
+    }
+    int64_t again = pion_audio_loopback_cancel_new();
+    CHECK(again > 0);
+    for (int i = 0; i < n; i++) {
+        CHECK(all[i] != again);
+    }
+    // Concurrent cancel / state on one token (TSan).
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) {
+        CHECK_EQ(pthread_create(&th[i], NULL, cancel_spinner, &again), 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(th[i], NULL);
+    }
+    CHECK_EQ(pion_audio_loopback_cancel_state(again), 1);
+    CHECK_EQ(pion_audio_loopback_cancel_free(again), 0);
+}
+
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <dirent.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static int count_dir(const char *path) {
+    DIR *d = opendir(path);
+    if (d == NULL) {
+        return -1;
+    }
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        n += e->d_name[0] != '.';
+    }
+    closedir(d);
+    return n; // /proc/self/fd also lists opendir's own descriptor: the same on both sides
+}
+
+typedef struct pending_open {
+    int64_t token;
+    int32_t timeout_ms;
+    int64_t rc;
+    int64_t returned_ms;
+} pending_open_t;
+
+static void *open_pending(void *arg) {
+    pending_open_t *p = (pending_open_t *)arg;
+    p->rc = pion_audio_loopback_open_ex(48000, 2, 20, 400, 0, p->timeout_ms, p->token);
+    __atomic_store_n(&p->returned_ms, now_ms(), __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+// A PulseAudio "server" that accepts the connection into its backlog and never answers: the
+// client stays in the authorization handshake. `open` must give up at its deadline or on cancel,
+// and leave no thread or descriptor behind.
+static void test_pulse_open_bounded(void) {
+#if defined(__SANITIZE_THREAD__)
+    // libpulse is not instrumented: TSan reports its internal mutex set-up as races. The O2 and
+    // ASan+UBSan builds run this test.
+    printf("pulse bounded open: skipped under TSan (uninstrumented libpulse)\n");
+    return;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    printf("pulse bounded open: skipped under TSan (uninstrumented libpulse)\n");
+    return;
+#endif
+#endif
+    if (pion_audio_loopback_probe() != 0) {
+        printf("pulse bounded open: skipped (libpulse.so.0 not loadable)\n");
+        return;
+    }
+    char dir[] = "/tmp/pion_al_pulse_XXXXXX";
+    if (mkdtemp(dir) == NULL) {
+        CHECK(0);
+        return;
+    }
+    char sock_path[128];
+    snprintf(sock_path, sizeof sock_path, "%s/native", dir);
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
+    CHECK(srv >= 0 && bind(srv, (struct sockaddr *)&addr, sizeof addr) == 0 && listen(srv, 16) == 0);
+    char server[160];
+    snprintf(server, sizeof server, "unix:%s", sock_path);
+    const char *old = getenv("PULSE_SERVER");
+    char *saved = old != NULL ? strdup(old) : NULL;
+    setenv("PULSE_SERVER", server, 1);
+
+    // Warm-up: the first attempt loads the library and its one-time state.
+    CHECK_EQ(pion_audio_loopback_open_ex(48000, 2, 20, 400, 0, 50, 0), E_TIMED_OUT);
+    int fds0 = count_dir("/proc/self/fd");
+    int threads0 = count_dir("/proc/self/task");
+
+    for (int round = 0; round < 3; round++) {
+        int64_t t0 = now_ms();
+        CHECK_EQ(pion_audio_loopback_open_ex(48000, 2, 20, 400, 0, 200, 0), E_TIMED_OUT);
+        int64_t took = now_ms() - t0;
+        CHECK(took >= 200 && took < 5000);
+    }
+    // The plain `open` is bounded by the default 500 ms.
+    int64_t t0 = now_ms();
+    CHECK_EQ(pion_audio_loopback_open(48000, 2, 20, 400, 0), E_TIMED_OUT);
+    int64_t took = now_ms() - t0;
+    CHECK(took >= PION_AUDIO_LOOPBACK_OPEN_TIMEOUT_MS && took < 5000);
+
+    // Cancel an open that has no deadline, from another thread.
+    pending_open_t p;
+    memset(&p, 0, sizeof p);
+    p.token = pion_audio_loopback_cancel_new();
+    p.timeout_ms = -1;
+    CHECK(p.token > 0);
+    pthread_t th;
+    CHECK_EQ(pthread_create(&th, NULL, open_pending, &p), 0);
+    sleep_ms(30);
+    int64_t cancelled_at = now_ms();
+    CHECK_EQ(pion_audio_loopback_cancel(p.token), 0);
+    pthread_join(th, NULL);
+    CHECK_EQ(p.rc, E_CANCELLED);
+    CHECK(p.returned_ms - cancelled_at < 2000);
+    CHECK_EQ(pion_audio_loopback_cancel_free(p.token), 0);
+
+    // Zero leaks: every mainloop thread joined, every socket / pipe / memfd closed.
+    // Never more than before. A joined thread's /proc entry can outlive pthread_join by a
+    // moment (the kernel clears the join futex before the task is reaped), so a leak is a
+    // count that stays above the baseline for a whole second, not one sample.
+    int fds1 = count_dir("/proc/self/fd");
+    int threads1 = count_dir("/proc/self/task");
+    for (int i = 0; i < 100 && (fds1 > fds0 || threads1 > threads0); i++) {
+        sleep_ms(10);
+        fds1 = count_dir("/proc/self/fd");
+        threads1 = count_dir("/proc/self/task");
+    }
+    CHECK(fds1 >= 0 && fds1 <= fds0);
+    CHECK(threads1 >= 0 && threads1 <= threads0);
+
+    if (saved != NULL) {
+        setenv("PULSE_SERVER", saved, 1);
+        free(saved);
+    } else {
+        unsetenv("PULSE_SERVER");
+    }
+    close(srv);
+    unlink(sock_path);
+    rmdir(dir);
+}
+#endif
+
 int main(void) {
     test_args_and_handles();
     test_passthrough();
@@ -802,6 +1188,12 @@ int main(void) {
     test_churn_and_table();
     test_error_maps();
     test_backend_probe();
+    test_source_formats();
+    test_self_exclusion_never_falls_back();
+    test_cancel_tokens();
+#if defined(__linux__) && !defined(__ANDROID__)
+    test_pulse_open_bounded();
+#endif
     system_probe();
     if (g_failures != 0) {
         printf("audio_loopback C test: %d of %d checks FAILED\n", g_failures, g_checks);

@@ -17,6 +17,8 @@ extern "C" fn pion_keyring_test_chmod(path : Ptr, mode : Int) -> Int
 extern "C" fn pion_keyring_test_mode(path : Ptr) -> Int
 extern "C" fn pion_keyring_test_count(path : Ptr) -> Int
 extern "C" fn pion_keyring_test_write(path : Ptr, data : Ptr, len : Int64, mode : Int) -> Int
+extern "C" fn pion_keyring_test_inject_fault(step : Int) -> Unit
+extern "C" fn pion_keyring_test_restore_attempts() -> Int
 
 fn expect(cond : Bool, msg : String) -> Unit {
   if !cond {
@@ -474,4 +476,148 @@ test "zeroize" {
     expect(b[i].to_int() == 0, "zeroed")
   }
   zeroize(Bytes::new(0))
+}
+
+fn expect_migrate_err(r : Result[MigrateOutcome, MigrateError], want : MigrateError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected an error, got Ok")
+    Err(e) => expect(e == want, what + ": wrong error")
+  }
+}
+
+fn migrated(r : Result[MigrateOutcome, MigrateError], what : String) -> MigrateOutcome {
+  match r {
+    Ok(o) => o
+    Err(Failed(e)) => panic(what + ": " + e.message())
+    Err(_) => panic(what + ": destination differs or verify failed")
+  }
+}
+
+test "legacy migration keeps the original on every failure (v0.2.0)" {
+  if is_windows() {
+    return
+  }
+  let dir = tmp_dir()
+  let legacy = Keyring::file(dir + "/legacy")
+  let current = Keyring::file(dir + "/current")
+  let secret = pattern(300, 7)
+  ok_or_panic(legacy.set("old-svc", "old-acct", secret), "legacy set")
+  let src = LegacySource::Keyring(legacy, "old-svc", "old-acct")
+  ok_or_panic(src.available(), "available")
+  expect(ok_or_panic(src.read(), "read") == Some(secret), "read legacy")
+  // A failure at each step (read, decode, write, verify), with delete_source asked: the
+  // legacy entry stays, nothing is left at the destination.
+  for step in 1..=4 {
+    pion_keyring_test_inject_fault(step)
+    match current.migrate_from(src, "svc", "acct", delete_source=true) {
+      Ok(_) => panic("migration with an injected fault succeeded")
+      Err(_) => ()
+    }
+    expect(get_some(legacy, "old-svc", "old-acct") == secret, "legacy intact after a failed step")
+    expect(ok_or_panic(current.exists("svc", "acct"), "exists") == false, "no destination left")
+  }
+  pion_keyring_test_inject_fault(4)
+  expect_migrate_err(current.migrate_from(src, "svc", "acct", delete_source=true), MigrateError::VerifyFailed, "verify")
+  // A different destination is not replaced unless asked; a failed overwrite restores it.
+  ok_or_panic(current.set("svc", "acct", b("previous")), "previous")
+  expect_migrate_err(current.migrate_from(src, "svc", "acct"), MigrateError::DestinationDiffers, "differs")
+  pion_keyring_test_inject_fault(3)
+  match current.migrate_from(src, "svc", "acct", overwrite=true, delete_source=true) {
+    Ok(_) => panic("write fault ignored")
+    Err(e) => expect(e != MigrateError::DestinationDiffers, "write failure")
+  }
+  expect(get_some(current, "svc", "acct") == b("previous"), "destination restored")
+  expect(get_some(legacy, "old-svc", "old-acct") == secret, "legacy intact")
+  // Copy, copy again (harmless), then a removal that fails, then the real move.
+  expect(migrated(current.migrate_from(src, "svc", "acct", overwrite=true), "copy") == MigrateOutcome::Copied, "copied")
+  expect(migrated(current.migrate_from(src, "svc", "acct"), "again") == MigrateOutcome::Copied, "idempotent")
+  pion_keyring_test_inject_fault(5)
+  expect(
+    migrated(current.migrate_from(src, "svc", "acct", delete_source=true), "removal fails") ==
+    MigrateOutcome::CopiedSourceNotRemoved,
+    "source kept when its removal fails",
+  )
+  expect(get_some(legacy, "old-svc", "old-acct") == secret, "legacy still there")
+  expect(
+    migrated(current.migrate_from(src, "svc", "acct", delete_source=true), "move") ==
+    MigrateOutcome::CopiedSourceRemoved,
+    "moved",
+  )
+  expect(get_some(current, "svc", "acct") == secret, "destination holds the secret")
+  expect(ok_or_panic(src.read(), "read gone") == None, "legacy removed")
+  expect_migrate_err(
+    current.migrate_from(src, "svc", "acct", delete_source=true),
+    MigrateError::Failed(KeyringError::NotFound),
+    "nothing left to migrate",
+  )
+  // Policies that need a person for every read cannot be verified: refused.
+  ok_or_panic(legacy.set("bio", "acct", secret), "legacy bio")
+  expect_migrate_err(
+    current.migrate_from(LegacySource::Keyring(legacy, "bio", "acct"), "bio", "acct", policy=AccessPolicy::BiometryAny),
+    MigrateError::Failed(KeyringError::UnsupportedPolicy),
+    "biometric policy",
+  )
+  // A source changed while the migration ran is kept (forced through the step-7 hook here; the
+  // C suite rewrites it for real), and its newer value is never deleted.
+  ok_or_panic(legacy.set("chg", "acct", b("orig")), "chg")
+  pion_keyring_test_inject_fault(7)
+  expect(
+    migrated(current.migrate_from(LegacySource::Keyring(legacy, "chg", "acct"), "chg", "acct", delete_source=true), "chg") ==
+    MigrateOutcome::CopiedSourceKept,
+    "changed source kept",
+  )
+  expect(get_some(legacy, "chg", "acct") == b("orig"), "source kept")
+  // The same entry under another spelling of its root: kept, never deleted.
+  expect(
+    migrated(
+      Keyring::file(dir + "/legacy//").migrate_from(LegacySource::Keyring(legacy, "chg", "acct"), "chg", "acct", delete_source=true),
+      "alias",
+    ) ==
+    MigrateOutcome::CopiedSourceKept,
+    "alias kept",
+  )
+  expect(get_some(legacy, "chg", "acct") == b("orig"), "alias intact")
+  // A failed rollback is reported, not swallowed.
+  ok_or_panic(current.set("chg", "acct", b("dest-old")), "dest-old")
+  pion_keyring_test_inject_fault(4)
+  pion_keyring_test_inject_fault(6)
+  expect_migrate_err(
+    current.migrate_from(LegacySource::Keyring(legacy, "chg", "acct"), "chg", "acct", overwrite=true, delete_source=true),
+    MigrateError::RollbackFailed,
+    "rollback failed",
+  )
+  pion_keyring_test_inject_fault(0)
+  expect(pion_keyring_test_restore_attempts() == 3, "every restore attempt made")
+  expect(get_some(legacy, "chg", "acct") == b("orig"), "source intact after a failed rollback")
+  // The same entry as source and destination is refused.
+  expect_migrate_err(
+    legacy.migrate_from(LegacySource::Keyring(legacy, "bio", "acct"), "bio", "acct", delete_source=true),
+    MigrateError::Failed(KeyringError::InvalidArg),
+    "source is the destination",
+  )
+  expect(get_some(legacy, "bio", "acct") == secret, "bio intact")
+  // Sources other platforms have are BackendUnavailable here, and nothing is written.
+  let foreign = [
+    LegacySource::DpapiFile("C:\\legacy.bin", Bytes::new(0)),
+    LegacySource::AndroidKeystore("legacy", "/data/legacy.bin", Bytes::new(0)),
+  ]
+  for f in foreign {
+    expect_err(f.available(), KeyringError::BackendUnavailable, "foreign source")
+    expect_migrate_err(
+      current.migrate_from(f, "x", "y", delete_source=true),
+      MigrateError::Failed(KeyringError::BackendUnavailable),
+      "foreign migrate",
+    )
+  }
+  if !is_apple() {
+    expect_err(LegacySource::MacLoginKeychain("s", "a").available(), KeyringError::BackendUnavailable, "mac")
+  }
+  // libsecret: a locator without attributes is refused before anything is loaded.
+  expect_migrate_err(
+    current.migrate_from(LegacySource::LibSecret("org.example.Legacy", []), "x", "y"),
+    MigrateError::Failed(if is_apple() { KeyringError::BackendUnavailable } else { KeyringError::InvalidArg }),
+    "libsecret without attributes",
+  )
+  expect(ok_or_panic(current.exists("x", "y"), "x/y") == false, "nothing written")
+  cleanup(dir)
 }

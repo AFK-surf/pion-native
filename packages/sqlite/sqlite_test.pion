@@ -1569,3 +1569,37 @@ test "v0.3 backup_to: deadline, yield and a locked destination stop it and leave
   unwrap_ok(src.close())
   cleanup_tmp_db(dir, path)
 }
+
+test "db_filename: file, attached, in-memory, temporary and closed databases (v0.4.0)" {
+  let (dir, path) = make_tmp_db("fname.db")
+  let aux = dir + "/fname_aux.db"
+  let db = unwrap_db(Db::open(path))
+  match db.db_filename() {
+    Some(f) => expect(f.ends_with("/fname.db") || f.ends_with("\\fname.db"), "main file name: " + f)
+    None => panic("file database has a file name")
+  }
+  expect(db.db_filename(schema="main") == db.db_filename(), "default schema is main")
+  expect(db.db_filename(schema="temp") == None, "temp schema has no file")
+  expect(db.db_filename(schema="nope") == None, "unknown schema")
+  expect(db.db_filename(schema="ma\u{0}in") == None, "NUL in schema")
+  unwrap_ok(db.exec("ATTACH '" + aux + "' AS aux"))
+  unwrap_ok(db.exec("ATTACH ':memory:' AS mem"))
+  match db.db_filename(schema="aux") {
+    Some(f) => expect(f.ends_with("fname_aux.db"), "attached file name: " + f)
+    None => panic("attached file database has a file name")
+  }
+  expect(db.db_filename(schema="mem") == None, "attached :memory: has no file")
+  unwrap_ok(db.exec("DETACH aux"))
+  expect(db.db_filename(schema="aux") == None, "detached")
+  let mem = unwrap_db(Db::open_in_memory())
+  expect(mem.db_filename() == None, ":memory:")
+  unwrap_ok(mem.close())
+  expect(mem.db_filename() == None, "closed :memory: handle")
+  let anon = unwrap_db(Db::open(""))
+  expect(anon.db_filename() == None, "anonymous temporary database")
+  unwrap_ok(anon.close())
+  unwrap_ok(db.close())
+  expect(db.db_filename() == None, "closed handle")
+  cleanup_tmp_db("", aux)
+  cleanup_tmp_db(dir, path)
+}

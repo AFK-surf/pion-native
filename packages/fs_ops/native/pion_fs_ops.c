@@ -45,6 +45,8 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <bcrypt.h>
+#include <objbase.h>
+#include <shlobj.h>
 
 typedef HANDLE pion_fs_ops_fd_t;
 #define PION_FS_OPS_BAD_FD INVALID_HANDLE_VALUE
@@ -63,6 +65,7 @@ static void pion_fs_ops_cond_broadcast(pion_fs_ops_cond_t *c) { WakeAllCondition
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -70,6 +73,7 @@ static void pion_fs_ops_cond_broadcast(pion_fs_ops_cond_t *c) { WakeAllCondition
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <sys/attr.h>
 #include <sys/clonefile.h>
 #endif
@@ -2664,6 +2668,328 @@ int64_t pion_fs_ops_monotonic_ns(void) {
 #endif
 }
 
+// ---- user directories, environment expansion, writability probe (v0.2.0) ------------------------
+
+// The value of environment variable `name` when it is an absolute path (starts with `/`), else
+// NULL: an empty or relative `HOME` / `XDG_*` / `TMPDIR` is ignored, as the XDG spec requires.
+static const char *abs_env(const char *name) {
+    const char *v = getenv(name);
+    if (v == NULL || v[0] != '/') {
+        return NULL;
+    }
+    return v;
+}
+
+// A malloc'd copy of `p[0..n)` with trailing `/` removed (but never the root itself).
+static void *dup_dir(const char *p, size_t n, int64_t *out_len, int32_t *st) {
+    while (n > 1 && p[n - 1] == '/') {
+        n--;
+    }
+    if (n == 0 || n > 65535 || memchr(p, 0, n) != NULL) {
+        *st = PION_FS_OPS_E_NOT_FOUND;
+        return NULL;
+    }
+    void *out = dup_bytes(p, n, out_len);
+    if (out == NULL) {
+        *st = PION_FS_OPS_E_NOMEM;
+    }
+    return out;
+}
+
+// `base` (no trailing `/`) + `/` + `rest`, malloc'd.
+static void *join_dir(const char *base, size_t bn, const char *rest, int64_t *out_len, int32_t *st) {
+    while (bn > 1 && base[bn - 1] == '/') {
+        bn--;
+    }
+    size_t rn = strlen(rest);
+    size_t sep = (bn == 1 && base[0] == '/') ? 0u : 1u;
+    char *buf = (char *)malloc(bn + sep + rn + 1u);
+    if (buf == NULL) {
+        *st = PION_FS_OPS_E_NOMEM;
+        return NULL;
+    }
+    memcpy(buf, base, bn);
+    if (sep != 0) {
+        buf[bn] = '/';
+    }
+    memcpy(buf + bn + sep, rest, rn);
+    void *out = dup_dir(buf, bn + sep + rn, out_len, st);
+    free(buf);
+    return out;
+}
+
+// The passwd entry's home directory of the effective uid (getpwuid_r, buffer grown on ERANGE).
+static void *home_from_passwd(int64_t *out_len, int32_t *st) {
+    long hint = sysconf(_SC_GETPW_R_SIZE_MAX);
+    size_t cap = (hint > 0 && hint < 65536) ? (size_t)hint : 4096u;
+    for (;;) {
+        char *buf = (char *)malloc(cap);
+        if (buf == NULL) {
+            *st = PION_FS_OPS_E_NOMEM;
+            return NULL;
+        }
+        struct passwd pw;
+        struct passwd *res = NULL;
+        int rc;
+        do {
+            rc = getpwuid_r(geteuid(), &pw, buf, cap, &res);
+        } while (rc == EINTR);
+        if (rc == ERANGE && cap < ((size_t)1 << 20)) {
+            free(buf);
+            cap *= 2u;
+            continue;
+        }
+        void *out = NULL;
+        if (rc == 0 && res != NULL && res->pw_dir != NULL && res->pw_dir[0] == '/') {
+            out = dup_dir(res->pw_dir, strlen(res->pw_dir), out_len, st);
+        } else {
+            *st = rc != 0 && rc != ENOENT && rc != ESRCH ? map_errno(rc) : PION_FS_OPS_E_NOT_FOUND;
+        }
+        free(buf);
+        return out;
+    }
+}
+
+void *pion_fs_ops_home_dir(int64_t *out_len, int32_t *out_status) {
+    int32_t st = 0;
+    set64(out_len, 0);
+    set32(out_status, 0);
+    const char *h = abs_env("HOME");
+    void *out = h != NULL ? dup_dir(h, strlen(h), out_len, &st) : home_from_passwd(out_len, &st);
+    set32(out_status, out == NULL ? (st < 0 ? st : PION_FS_OPS_E_NOT_FOUND) : 0);
+    return out;
+}
+
+#if !defined(__APPLE__)
+// `XDG_DOWNLOAD_DIR` from `<config>/user-dirs.dirs` (the xdg-user-dirs file: `KEY="$HOME/rel"` or
+// `KEY="/abs"` lines). NULL (status untouched) when the file, the key or a usable value is missing.
+static void *xdg_user_download(const char *home, size_t hn, int64_t *out_len, int32_t *st) {
+    int32_t cst = 0;
+    int64_t cl = 0;
+    char *cfg = NULL;
+    const char *x = abs_env("XDG_CONFIG_HOME");
+    cfg = x != NULL ? (char *)join_dir(x, strlen(x), "user-dirs.dirs", &cl, &cst)
+                    : (char *)join_dir(home, hn, ".config/user-dirs.dirs", &cl, &cst);
+    if (cfg == NULL) {
+        return NULL;
+    }
+    int fd = retry_open(cfg, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+    free(cfg);
+    if (fd < 0) {
+        return NULL;
+    }
+    struct stat sb;
+    char text[16384];
+    ssize_t n = -1;
+    if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode)) {
+        n = pread_all(fd, (uint8_t *)text, sizeof(text) - 1u, 0);
+    }
+    close(fd);
+    if (n <= 0) {
+        return NULL;
+    }
+    text[n] = 0;
+    static const char key[] = "XDG_DOWNLOAD_DIR=";
+    for (char *line = text; line != NULL && *line != 0;) {
+        char *nl = strchr(line, '\n');
+        if (nl != NULL) {
+            *nl = 0;
+        }
+        while (*line == ' ' || *line == '\t') {
+            line++;
+        }
+        if (strncmp(line, key, sizeof(key) - 1u) == 0) {
+            char *v = line + sizeof(key) - 1u;
+            char val[4096];
+            size_t vn = 0;
+            int quoted = *v == '"';
+            if (quoted) {
+                v++;
+            }
+            for (; *v != 0 && vn + 1u < sizeof(val); v++) {
+                if (quoted && *v == '"') {
+                    break;
+                }
+                if (!quoted && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '#')) {
+                    break;
+                }
+                if (*v == '\\' && v[1] != 0) {
+                    v++;
+                }
+                val[vn++] = *v;
+            }
+            val[vn] = 0;
+            // `$HOME` alone means the directory is disabled: fall back to the default.
+            if (strncmp(val, "$HOME/", 6) == 0 && val[6] != 0) {
+                char *full = (char *)malloc(hn + vn + 1u);
+                if (full == NULL) {
+                    *st = PION_FS_OPS_E_NOMEM;
+                    return NULL;
+                }
+                memcpy(full, home, hn);
+                memcpy(full + hn, val + 5, vn - 5u + 1u);
+                void *out = dup_dir(full, hn + vn - 5u, out_len, st);
+                free(full);
+                return out;
+            }
+            if (val[0] == '/') {
+                return dup_dir(val, vn, out_len, st);
+            }
+            return NULL;
+        }
+        line = nl != NULL ? nl + 1 : NULL;
+    }
+    return NULL;
+}
+#endif
+
+void *pion_fs_ops_known_dir(int32_t which, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    set32(out_status, 0);
+    if (which < PION_FS_OPS_DIR_HOME || which > PION_FS_OPS_DIR_TEMP) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    int32_t st = 0;
+    void *out = NULL;
+    if (which == PION_FS_OPS_DIR_TEMP) {
+        const char *t = abs_env("TMPDIR");
+        if (t != NULL) {
+            out = dup_dir(t, strlen(t), out_len, &st);
+        } else {
+#if defined(__APPLE__) && defined(_CS_DARWIN_USER_TEMP_DIR)
+            char buf[1024];
+            size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof(buf));
+            if (n > 1 && n <= sizeof(buf) && buf[0] == '/') {
+                out = dup_dir(buf, n - 1u, out_len, &st);
+            } else {
+                out = dup_dir("/tmp", 4, out_len, &st);
+            }
+#elif defined(__ANDROID__)
+            out = dup_dir("/data/local/tmp", 15, out_len, &st);
+#else
+            out = dup_dir("/tmp", 4, out_len, &st);
+#endif
+        }
+        set32(out_status, out == NULL ? (st < 0 ? st : PION_FS_OPS_E_NOT_FOUND) : 0);
+        return out;
+    }
+#if defined(__ANDROID__)
+    // An app has no meaningful passwd home: only what the environment names is reported.
+    const char *hv = abs_env("HOME");
+    if (hv == NULL) {
+        set32(out_status, PION_FS_OPS_E_UNSUPPORTED);
+        return NULL;
+    }
+    int64_t hl = 0;
+    char *home = (char *)dup_dir(hv, strlen(hv), &hl, &st);
+#else
+    int64_t hl = 0;
+    char *home = (char *)pion_fs_ops_home_dir(&hl, &st);
+#endif
+    if (home == NULL) {
+        set32(out_status, st < 0 ? st : PION_FS_OPS_E_NOT_FOUND);
+        return NULL;
+    }
+    size_t hn = (size_t)hl;
+    const char *xdg = NULL;
+    const char *rel = NULL;
+    switch (which) {
+    case PION_FS_OPS_DIR_HOME:
+        set64(out_len, hl);
+        return home;
+#if defined(__APPLE__)
+    case PION_FS_OPS_DIR_DATA:
+    case PION_FS_OPS_DIR_CONFIG:
+        rel = "Library/Application Support";
+        break;
+    case PION_FS_OPS_DIR_CACHE:
+        rel = "Library/Caches";
+        break;
+    default: // PION_FS_OPS_DIR_DOWNLOADS
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        free(home);
+        set32(out_status, PION_FS_OPS_E_UNSUPPORTED);
+        return NULL;
+#else
+        rel = "Downloads";
+        break;
+#endif
+#else
+    case PION_FS_OPS_DIR_DATA:
+        xdg = "XDG_DATA_HOME";
+        rel = ".local/share";
+        break;
+    case PION_FS_OPS_DIR_CACHE:
+        xdg = "XDG_CACHE_HOME";
+        rel = ".cache";
+        break;
+    case PION_FS_OPS_DIR_CONFIG:
+        xdg = "XDG_CONFIG_HOME";
+        rel = ".config";
+        break;
+    default: // PION_FS_OPS_DIR_DOWNLOADS
+        out = xdg_user_download(home, hn, out_len, &st);
+        if (out == NULL && st == 0) {
+            out = join_dir(home, hn, "Downloads", out_len, &st);
+        }
+        free(home);
+        set32(out_status, out == NULL ? (st < 0 ? st : PION_FS_OPS_E_NOT_FOUND) : 0);
+        return out;
+#endif
+    }
+    const char *xv = xdg != NULL ? abs_env(xdg) : NULL;
+    out = xv != NULL ? dup_dir(xv, strlen(xv), out_len, &st) : join_dir(home, hn, rel, out_len, &st);
+    free(home);
+    set32(out_status, out == NULL ? (st < 0 ? st : PION_FS_OPS_E_NOT_FOUND) : 0);
+    return out;
+}
+
+// POSIX has no shell-free environment expansion in paths: the input comes back unchanged.
+void *pion_fs_ops_expand_env(const char *s, int64_t len, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    if (!rel_ok(s, len)) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    void *out = dup_bytes(s, (size_t)len, out_len);
+    set32(out_status, out == NULL ? PION_FS_OPS_E_NOMEM : 0);
+    return out;
+}
+
+int32_t pion_fs_ops_probe_writable(const char *dir, int64_t dir_len) {
+    if (!path_ok(dir, dir_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int32_t st = 0;
+    int dfd = open_root(dir, dir_len, &st);
+    if (dfd < 0) {
+        return st;
+    }
+    int32_t rc = PION_FS_OPS_E_ALREADY_EXISTS;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        char name[32];
+        char hex[17];
+        rand_hex16(hex);
+        snprintf(name, sizeof(name), ".pion-probe-%s", hex);
+        int fd = retry_openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            int e = errno;
+            if (e == EEXIST) {
+                continue;
+            }
+            rc = map_errno(e);
+            break;
+        }
+        // Unlinked before anything else: nothing is left behind even if close fails.
+        rc = unlinkat(dfd, name, 0) == 0 ? 0 : map_errno(errno);
+        close(fd);
+        break;
+    }
+    close(dfd);
+    return rc;
+}
+
 static void os_message(int32_t os, char *buf, size_t cap);
 
 #else
@@ -4586,6 +4912,242 @@ int64_t pion_fs_ops_monotonic_ns(void) {
     int64_t f = g_qpc_freq;
     // Integer split keeps full precision (a double loses nanoseconds after ~104 days of uptime).
     return (q / f) * 1000000000LL + (q % f) * 1000000000LL / f;
+}
+
+// ---- user directories, environment expansion, writability probe (v0.2.0) ------------------------
+
+// Local copies of the Known Folder IDs (no `uuid` import library).
+static const GUID PION_FOLDERID_Profile = {0x5E6C858F, 0x0E22, 0x4760, {0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73}};
+static const GUID PION_FOLDERID_RoamingAppData = {0x3EB685DB, 0x65F9, 0x4CF6, {0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D}};
+static const GUID PION_FOLDERID_LocalAppData = {0xF1B32785, 0x6FBA, 0x4FCF, {0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91}};
+static const GUID PION_FOLDERID_Downloads = {0x374DE290, 0x123F, 0x4565, {0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B}};
+
+// UTF-16 `w[0..n)` without trailing separators (a drive root keeps its own) as malloc'd UTF-8.
+static void *narrow_dir(const wchar_t *w, size_t n, int64_t *out_len, int32_t *st) {
+    while (n > 1 && (w[n - 1] == L'\\' || w[n - 1] == L'/') && w[n - 2] != L':') {
+        n--;
+    }
+    if (n == 0 || n > 32767) {
+        *st = PION_FS_OPS_E_NOT_FOUND;
+        return NULL;
+    }
+    void *out = narrow(w, (int)n, out_len);
+    if (out == NULL) {
+        *st = PION_FS_OPS_E_NOMEM;
+    }
+    return out;
+}
+
+static void *known_folder(const GUID *id, int64_t *out_len, int32_t *st) {
+    PWSTR p = NULL;
+    // KF_FLAG_DONT_VERIFY (0x4000): report the configured path without creating or checking it.
+    HRESULT hr = SHGetKnownFolderPath(id, 0x00004000, NULL, &p);
+    void *out = NULL;
+    if (SUCCEEDED(hr) && p != NULL && p[0] != 0) {
+        out = narrow_dir(p, wcslen(p), out_len, st);
+    } else {
+        *st = PION_FS_OPS_E_NOT_FOUND;
+    }
+    if (p != NULL) {
+        CoTaskMemFree(p);
+    }
+    return out;
+}
+
+// An environment variable as malloc'd UTF-16 (buffer grown until it fits); NULL when unset/empty.
+static wchar_t *env_w(const wchar_t *name) {
+    DWORD cap = 260;
+    for (int i = 0; i < 8; i++) {
+        wchar_t *buf = (wchar_t *)malloc((size_t)cap * sizeof(wchar_t));
+        if (buf == NULL) {
+            return NULL;
+        }
+        DWORD n = GetEnvironmentVariableW(name, buf, cap);
+        if (n == 0) {
+            free(buf);
+            return NULL;
+        }
+        if (n < cap) {
+            return buf;
+        }
+        free(buf);
+        cap = n + 1;
+    }
+    return NULL;
+}
+
+void *pion_fs_ops_home_dir(int64_t *out_len, int32_t *out_status) {
+    int32_t st = 0;
+    set64(out_len, 0);
+    void *out = known_folder(&PION_FOLDERID_Profile, out_len, &st);
+    if (out == NULL && st != PION_FS_OPS_E_NOMEM) {
+        st = PION_FS_OPS_E_NOT_FOUND;
+        wchar_t *up = env_w(L"USERPROFILE");
+        if (up != NULL) {
+            out = narrow_dir(up, wcslen(up), out_len, &st);
+            free(up);
+        } else {
+            wchar_t *drive = env_w(L"HOMEDRIVE");
+            wchar_t *path = env_w(L"HOMEPATH");
+            if (drive != NULL && path != NULL) {
+                size_t dn = wcslen(drive);
+                size_t pn = wcslen(path);
+                wchar_t *both = (wchar_t *)malloc((dn + pn + 1) * sizeof(wchar_t));
+                if (both == NULL) {
+                    st = PION_FS_OPS_E_NOMEM;
+                } else {
+                    memcpy(both, drive, dn * sizeof(wchar_t));
+                    memcpy(both + dn, path, (pn + 1) * sizeof(wchar_t));
+                    out = narrow_dir(both, dn + pn, out_len, &st);
+                    free(both);
+                }
+            }
+            free(drive);
+            free(path);
+        }
+    }
+    set32(out_status, out == NULL ? (st < 0 ? st : PION_FS_OPS_E_NOT_FOUND) : 0);
+    return out;
+}
+
+void *pion_fs_ops_known_dir(int32_t which, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    set32(out_status, 0);
+    int32_t st = 0;
+    void *out = NULL;
+    switch (which) {
+    case PION_FS_OPS_DIR_HOME:
+        return pion_fs_ops_home_dir(out_len, out_status);
+    case PION_FS_OPS_DIR_DATA:
+    case PION_FS_OPS_DIR_CONFIG:
+        out = known_folder(&PION_FOLDERID_RoamingAppData, out_len, &st);
+        break;
+    case PION_FS_OPS_DIR_CACHE:
+        out = known_folder(&PION_FOLDERID_LocalAppData, out_len, &st);
+        break;
+    case PION_FS_OPS_DIR_DOWNLOADS:
+        out = known_folder(&PION_FOLDERID_Downloads, out_len, &st);
+        break;
+    case PION_FS_OPS_DIR_TEMP: {
+        DWORD cap = MAX_PATH + 1;
+        st = PION_FS_OPS_E_NOT_FOUND;
+        for (int i = 0; i < 8 && out == NULL; i++) {
+            wchar_t *buf = (wchar_t *)malloc((size_t)cap * sizeof(wchar_t));
+            if (buf == NULL) {
+                st = PION_FS_OPS_E_NOMEM;
+                break;
+            }
+            DWORD n = GetTempPathW(cap, buf);
+            if (n == 0) {
+                st = last_win();
+                free(buf);
+                break;
+            }
+            if (n < cap) {
+                out = narrow_dir(buf, n, out_len, &st);
+                free(buf);
+                break;
+            }
+            free(buf);
+            cap = n + 1;
+        }
+        break;
+    }
+    default:
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    set32(out_status, out == NULL ? (st < 0 ? st : PION_FS_OPS_E_NOT_FOUND) : 0);
+    return out;
+}
+
+// ExpandEnvironmentStringsW into a buffer grown to the size it reports (the environment can
+// change between calls, so it is retried until the expansion fits; never truncated).
+void *pion_fs_ops_expand_env(const char *s, int64_t len, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    if (!rel_ok(s, len)) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    if (len == 0) {
+        void *e = dup_bytes("", 0, out_len);
+        set32(out_status, e == NULL ? PION_FS_OPS_E_NOMEM : 0);
+        return e;
+    }
+    int32_t st = PION_FS_OPS_E_INVALID_INPUT;
+    wchar_t *w = widen(s, len, &st);
+    if (w == NULL) {
+        set32(out_status, st);
+        return NULL;
+    }
+    DWORD cap = (DWORD)wcslen(w) + 64u;
+    void *out = NULL;
+    st = PION_FS_OPS_E_OS_BASE - 1;
+    for (int i = 0; i < 16; i++) {
+        wchar_t *buf = (wchar_t *)malloc((size_t)cap * sizeof(wchar_t));
+        if (buf == NULL) {
+            st = PION_FS_OPS_E_NOMEM;
+            break;
+        }
+        DWORD n = ExpandEnvironmentStringsW(w, buf, cap);
+        if (n == 0) {
+            st = last_win();
+            free(buf);
+            break;
+        }
+        if (n <= cap) { // n counts the terminating NUL
+            out = narrow(buf, (int)(n - 1u), out_len);
+            st = out == NULL ? PION_FS_OPS_E_NOMEM : 0;
+            free(buf);
+            break;
+        }
+        free(buf);
+        if (n > (1u << 24)) {
+            st = PION_FS_OPS_E_TOO_LARGE;
+            break;
+        }
+        cap = n;
+    }
+    free(w);
+    set32(out_status, out == NULL ? st : 0);
+    return out;
+}
+
+int32_t pion_fs_ops_probe_writable(const char *dir, int64_t dir_len) {
+    if (!path_ok(dir, dir_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int32_t rc = PION_FS_OPS_E_ALREADY_EXISTS;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        char name[32];
+        char hex[17];
+        rand_hex16(hex);
+        snprintf(name, sizeof(name), ".pion-probe-%s", hex);
+        // The directory is held (no FILE_SHARE_DELETE, reparse points refused) while the probe
+        // exists; FILE_FLAG_DELETE_ON_CLOSE removes the probe when its only handle closes, even
+        // if the process dies first.
+        walk_w_t w;
+        int32_t st = walk_under(dir, dir_len, name, (int64_t)strlen(name), 0, &w);
+        if (st != 0) {
+            return st;
+        }
+        HANDLE h = CreateFileW(w.full, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW,
+                               FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE |
+                                   FILE_FLAG_OPEN_REPARSE_POINT,
+                               NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+            walk_w_free(&w);
+            if (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) {
+                continue;
+            }
+            return map_win(e);
+        }
+        rc = CloseHandle(h) ? 0 : last_win();
+        walk_w_free(&w);
+        break;
+    }
+    return rc;
 }
 
 static void os_message(int32_t os, char *buf, size_t cap);

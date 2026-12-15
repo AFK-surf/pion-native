@@ -55,11 +55,27 @@ extern "C" {
 #define PION_AUDIO_LOOPBACK_E_NOMEM              (-9)
 #define PION_AUDIO_LOOPBACK_E_TABLE_FULL         (-10)
 #define PION_AUDIO_LOOPBACK_E_INTERNAL           (-11)
+// v0.2.0
+#define PION_AUDIO_LOOPBACK_E_TIMED_OUT          (-12) // the backend did not become ready in time
+#define PION_AUDIO_LOOPBACK_E_CANCELLED          (-13) // the open's cancel token was cancelled
+// `exclude_self` was asked for but this process's own audio object cannot be found (macOS
+// process taps): the capture is refused instead of silently including this process.
+#define PION_AUDIO_LOOPBACK_E_SELF_UNAVAILABLE   (-14)
 
 // Limits.
 #define PION_AUDIO_LOOPBACK_MAX_RING_MS      5000
 #define PION_AUDIO_LOOPBACK_MAX_SOURCE_CH    64
 #define PION_AUDIO_LOOPBACK_MAX_TIMEOUT_MS   3600000
+// Default limit of `pion_audio_loopback_open` for the backend to become ready (v0.2.0).
+#define PION_AUDIO_LOOPBACK_OPEN_TIMEOUT_MS  500
+// Cancel tokens that may exist at once.
+#define PION_AUDIO_LOOPBACK_MAX_CANCEL       256
+
+// Source sample formats (`classify_lpcm`, `inject_buffers`).
+#define PION_AUDIO_LOOPBACK_PCM_F32 1 // little-endian IEEE float32
+#define PION_AUDIO_LOOPBACK_PCM_I16 2 // little-endian signed int16 (full scale 32768)
+#define PION_AUDIO_LOOPBACK_PCM_I32 3 // little-endian signed int32 (full scale 2^31)
+#define PION_AUDIO_LOOPBACK_PCM_NONINTERLEAVED 0x100 // `classify_lpcm` flag: one buffer per channel
 
 // `stats` output slots (`int64_t out[PION_AUDIO_LOOPBACK_STATS_LEN]`).
 #define PION_AUDIO_LOOPBACK_STAT_CAPTURED      0 // sample frames written into the ring
@@ -82,7 +98,8 @@ int32_t pion_audio_loopback_probe(void);
 // 1 when the backend can leave this process's own output out of the capture (process taps).
 int32_t pion_audio_loopback_can_exclude_self(void);
 
-// Opens a loopback capture of the system output. `sample_rate` 16000/24000/48000, `channels`
+// Opens a loopback capture of the system output (`pion_audio_loopback_open_ex` with
+// `PION_AUDIO_LOOPBACK_OPEN_TIMEOUT_MS` and no cancel token). `sample_rate` 16000/24000/48000, `channels`
 // 1 or 2, `frame_ms` 10/20/40/60, `ring_ms` in `frame_ms..=5000`. `exclude_self` asks the
 // backend to leave this process's output out (honoured where `can_exclude_self` is 1).
 // Returns a handle (> 0) or a negative status. macOS: when the tap's aggregate device does not
@@ -94,6 +111,36 @@ int64_t pion_audio_loopback_open(
     int32_t frame_ms,
     int32_t ring_ms,
     int32_t exclude_self);
+
+// v0.2.0: `open` with a limit and a way to give up. `timeout_ms` (1..=MAX_TIMEOUT_MS, or -1 for
+// no limit) bounds how long the backend may take to become ready: Linux bounds the whole
+// PulseAudio handshake (context connect, then the record stream), so an unresponsive server
+// fails with `E_TIMED_OUT` instead of blocking the caller; macOS keeps its own 1 s permission
+// check; WASAPI initialization is synchronous. `cancel` is 0 or a token from
+// `pion_audio_loopback_cancel_new`: cancelling it from another thread makes a pending open
+// return `E_CANCELLED` within one 10 ms wait slice (Linux handshake, macOS permission check;
+// every backend checks it before it starts). Whatever the outcome, everything the attempt
+// created (mainloop thread, context, stream, tap, aggregate device) is released before return.
+int64_t pion_audio_loopback_open_ex(
+    int32_t sample_rate,
+    int32_t channels,
+    int32_t frame_ms,
+    int32_t ring_ms,
+    int32_t exclude_self,
+    int32_t timeout_ms,
+    int64_t cancel);
+
+// Cancel tokens: generation-checked handles into a static table (never freed memory, so a
+// token used after `cancel_free` is `E_BAD_HANDLE`, never a dangling pointer).
+// Returns a token (> 0) or `E_TABLE_FULL`.
+int64_t pion_audio_loopback_cancel_new(void);
+// Cancels the token (idempotent). 0 or `E_BAD_HANDLE`.
+int32_t pion_audio_loopback_cancel(int64_t token);
+// 1 cancelled, 0 not, or `E_BAD_HANDLE`.
+int32_t pion_audio_loopback_cancel_state(int64_t token);
+// Releases the token; an open still using it carries on as if it were never cancelled again.
+// 0 or `E_BAD_HANDLE`.
+int32_t pion_audio_loopback_cancel_free(int64_t token);
 
 // Opens a synthetic stream: a triangle wave of `tone_hz` (1..20000) at amplitude 0.5 produced
 // at `source_rate` (8000..384000) with `source_channels` (1..64; channel `c` is shifted by a
@@ -121,6 +168,20 @@ int32_t pion_audio_loopback_inject_f32(
     int64_t data_len,
     int32_t frames);
 
+// v0.2.0: feeds caller-supplied source PCM into a fed synthetic stream through the very
+// conversion the Core Audio IOProc uses: `nbuf` buffers (`data[b]`, `bytes[b]` bytes holding
+// `channels[b]` interleaved channels each: one buffer of all channels is interleaved, one buffer
+// per channel is non-interleaved) of `fmt` (`PION_AUDIO_LOOPBACK_PCM_*`). The channels of all
+// buffers, in order, must add up to the source's channel count; frames are the fewest any buffer
+// holds. Returns the frames fed or a negative status.
+int32_t pion_audio_loopback_inject_buffers(
+    int64_t h,
+    int32_t fmt,
+    int32_t nbuf,
+    const void *const *data,
+    const uint32_t *channels,
+    const uint32_t *bytes);
+
 // Reads the oldest complete block into `out` (`out_len` bytes, at least one block:
 // `frame_samples * channels * 4` for f32, `* 2` for i16). `timeout_ms` 0 returns
 // `PION_AUDIO_LOOPBACK_E_WOULD_BLOCK` at once when no block is ready, a positive value waits up
@@ -141,6 +202,16 @@ int32_t pion_audio_loopback_close(int64_t h);
 int32_t pion_audio_loopback_map_osstatus(int32_t status);
 int32_t pion_audio_loopback_map_hresult(int32_t hr);
 int32_t pion_audio_loopback_map_pa_error(int32_t err);
+// v0.2.0, pure (every platform): the source format of a linear-PCM stream description (Core
+// Audio `AudioStreamBasicDescription` fields: `mFormatFlags`, `mBitsPerChannel`,
+// `mBytesPerFrame`, `mChannelsPerFrame`) as `PION_AUDIO_LOOPBACK_PCM_*`, OR-ed with
+// `PION_AUDIO_LOOPBACK_PCM_NONINTERLEAVED`, or `E_UNSUPPORTED` (big-endian, unsigned, 8/24/64-bit,
+// inconsistent frame sizes, 0 or more than MAX_SOURCE_CH channels).
+int32_t pion_audio_loopback_classify_lpcm(uint32_t flags, uint32_t bits, uint32_t bytes_per_frame, uint32_t channels);
+// v0.2.0, pure: the verdict on this process's own audio object for `exclude_self`, from the
+// status and object of `kAudioHardwarePropertyTranslatePIDToProcessObject`: 0 when it can be
+// excluded, else `E_SELF_UNAVAILABLE` (never a silent capture that includes this process).
+int32_t pion_audio_loopback_map_self_process(int32_t status, uint32_t object_id);
 
 #ifdef __cplusplus
 }

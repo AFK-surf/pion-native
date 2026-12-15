@@ -93,6 +93,9 @@ extern "C" {
 #define PION_KEYRING_E_NOMEM               (-9)  // allocation failure (never abort())
 #define PION_KEYRING_E_IO                  (-10) // OS error: code in pion_keyring_last_os_error()
 #define PION_KEYRING_E_INTERNAL            (-11) // corrupt record, unexpected platform failure
+#define PION_KEYRING_E_ALREADY_EXISTS      (-12) // migrate: the destination holds a different secret
+#define PION_KEYRING_E_VERIFY_FAILED       (-13) // migrate: the written entry did not read back equal
+#define PION_KEYRING_E_ROLLBACK_FAILED     (-14) // migrate: a failed step could not put the destination back
 
 // Capability bits (`pion_keyring_capabilities`).
 #define PION_KEYRING_CAP_AVAILABLE          1   // usable now (Android: registered)
@@ -151,6 +154,104 @@ void pion_keyring_free(void *p, int64_t len);
 // directory such as `Context.getNoBackupFilesDir()`, under which `pion-keyring/` is created.
 int32_t pion_keyring_android_register_vm(void *jvm);
 int32_t pion_keyring_android_set_data_dir(const char *dir, int64_t dir_len);
+
+// ---- v0.2.0: legacy credentials and safe migration ---------------------------------------------
+//
+// A legacy source names a credential stored outside this keyring's namespace. Its locator is a
+// sequence of `u32le key_len, key, u32le value_len, value` records (keys 1..=64 bytes, values
+// 0..=65,536 bytes, no key twice, at most 64 records / 1 MiB):
+//
+//   PION_KEYRING_LEGACY_KEYRING          (every platform) an entry of this bridge in another
+//       root, backend or under older names: `backend` ("0" system, "1" file), `root` (file),
+//       `service`, `account`.
+//   PION_KEYRING_LEGACY_LIBSECRET        (Linux / BSD) a Secret Service item through libsecret,
+//       loaded with `dlopen("libsecret-1.so.0")` (no build-time dependency; BACKEND_UNAVAILABLE
+//       without it): `schema` (optional; absent matches items of any schema,
+//       `SECRET_SCHEMA_DONT_MATCH_NAME`), and one to 32 string attributes `attr.<name>`. Binary
+//       secrets come through `secret_password_lookupv_binary_sync` (libsecret 0.19+), else the
+//       text lookup. A locked collection may make the Secret Service ask its user to unlock it.
+//   PION_KEYRING_LEGACY_DPAPI_FILE       (Windows) a file holding one `CryptProtectData` blob of
+//       the current user: `path` (UTF-8), `entropy` (optional bytes). Unsealed with
+//       `CRYPTPROTECT_UI_FORBIDDEN`; a reparse point or hard-linked file is ACCESS_DENIED.
+//   PION_KEYRING_LEGACY_MACOS_LOGIN_KEYCHAIN (macOS) a generic password of the file-based
+//       (login) keychain, never the data-protection one: `service`, `account` (1..=255 bytes).
+//       Read with `kSecUseAuthenticationUIFail`: an item that would need a prompt is
+//       ACCESS_DENIED. A system-backend destination of a migration is then exactly one keychain
+//       (`kSecUseDataProtectionKeychain` true, never the login fallback nor its clean-up of the
+//       login copy); in a process without a data-protection keychain the destination is the
+//       login keychain itself, and a source with the destination's names is that very item:
+//       never rewritten, never removed (MIGRATED_SOURCE_KEPT).
+//   PION_KEYRING_LEGACY_ANDROID_KEYSTORE (Android, JVM registered) an AES key under an Android
+//       Keystore alias and its `AES/GCM/NoPadding` ciphertext in a file: `alias`, `path`
+//       (absolute; `iv (12 bytes) || ciphertext || tag (16 bytes)`), `aad` (optional).
+//
+// A source a platform does not have is BACKEND_UNAVAILABLE. Reading never modifies the source.
+#define PION_KEYRING_LEGACY_KEYRING              0
+#define PION_KEYRING_LEGACY_LIBSECRET            1
+#define PION_KEYRING_LEGACY_DPAPI_FILE           2
+#define PION_KEYRING_LEGACY_MACOS_LOGIN_KEYCHAIN 3
+#define PION_KEYRING_LEGACY_ANDROID_KEYSTORE     4
+
+// `pion_keyring_migrate` flags.
+#define PION_KEYRING_MIGRATE_DELETE_SOURCE 1 // remove the legacy credential once the copy verified
+#define PION_KEYRING_MIGRATE_OVERWRITE     2 // replace a destination that holds another secret
+
+// `pion_keyring_migrate` results (>= 1).
+#define PION_KEYRING_MIGRATED                    1 // copied and verified; source kept (as asked)
+#define PION_KEYRING_MIGRATED_SOURCE_REMOVED     2 // copied, verified, source removed
+#define PION_KEYRING_MIGRATED_SOURCE_NOT_REMOVED 3 // copied and verified, but removing the source failed
+#define PION_KEYRING_MIGRATED_SOURCE_KEPT        4 // copied and verified; the source deliberately kept: it is the
+                                                   // destination entry itself (another spelling of its root),
+                                                   // could not be proven independent, or changed meanwhile
+
+// 0 when `source` can be read on this platform now, else BACKEND_UNAVAILABLE / INVALID_ARG.
+int32_t pion_keyring_legacy_available(int32_t source);
+// Reads a legacy credential (malloc'd, release with `pion_keyring_free`), like `pion_keyring_get`.
+void *pion_keyring_legacy_read(int32_t source, const uint8_t *loc, int64_t loc_len, int64_t *out_len,
+                               int32_t *out_status);
+// Removes a legacy credential: 1 removed, 0 none, negative on error.
+int32_t pion_keyring_legacy_delete(int32_t source, const uint8_t *loc, int64_t loc_len);
+// Copies a legacy credential into (`backend`, `root`, `service`, `account`) with `policy`
+// (`DEFAULT` or `WHEN_UNLOCKED_THIS_DEVICE_ONLY`: the copy is read back to verify it, which a
+// policy needing a person for every read could not do without UI, so those are
+// UNSUPPORTED_POLICY). Steps: read the source -> decode -> look at the destination (one holding a
+// different secret is ALREADY_EXISTS unless OVERWRITE; one holding the same secret is not
+// rewritten) -> write -> read back and compare (VERIFY_FAILED) -> with DELETE_SOURCE, remove the
+// source — only when it is provably not the destination entry (same names: the root directories'
+// device / inode, Windows volume / file index) and still holds the copied secret, compared under
+// the source store's writer lock (file backends, Android records; the Keychain, Credential
+// Manager, libsecret and DPAPI files are re-read and compared right before the removal), else it
+// is kept (MIGRATED_SOURCE_KEPT). A failure at any step up to and including the verification
+// returns a negative status, leaves the source untouched and puts the destination back as it was
+// (a new entry removed, an overwritten one restored; when that restore itself fails,
+// ROLLBACK_FAILED). Returns PION_KEYRING_MIGRATED* (>= 1). A source spelled exactly like the
+// destination is INVALID_ARG. Re-running a migration whose source is still there gives the same
+// result; once the source was removed it is NOT_FOUND and nothing changes.
+int32_t pion_keyring_migrate(int32_t source, const uint8_t *loc, int64_t loc_len, int32_t backend, const char *root,
+                             int64_t root_len, const char *service, int64_t service_len, const char *account,
+                             int64_t account_len, int32_t policy, int32_t flags);
+
+// Test hook: arms migration step `step` on the calling thread to fail once (1 read, 2 decode,
+// 3 write, 4 verify, 5 removal of the source, 6 the rollback of the destination, 7 the source
+// found changed at removal, 8 (keychain test double, until disarmed) every data-protection
+// removal reports no data-protection keychain; several may be armed; 0 disarms all).
+void pion_keyring_test_inject_fault(int32_t step);
+// Test hook: `fn(arg)` runs once on the calling thread right before the next migration removes
+// its source (to change the source in between, as a concurrent writer would); NULL disarms.
+void pion_keyring_test_set_release_hook(void (*fn)(void *), void *arg);
+// Test hook: restore attempts made by the last rollback on the calling thread (3 when every
+// attempt failed).
+int32_t pion_keyring_test_restore_attempts(void);
+// Test double of the two macOS keychains a migration keeps apart (every platform; tests only,
+// not thread-safe): mode 1 = a data-protection and a login keychain, 2 = a login keychain only
+// (an unentitled process), 0 = off (the real keychains on macOS, none elsewhere). While on, a
+// system-backend migration destination and PION_KEYRING_LEGACY_MACOS_LOGIN_KEYCHAIN use it.
+int32_t pion_keyring_test_fake_keychain(int32_t mode);
+// Puts / reads an item of the double (`dp` 1 data-protection, 0 login). `get`: 1 found, 0 absent.
+int32_t pion_keyring_test_fake_keychain_put(int32_t dp, const char *svc, int64_t sl, const char *acct, int64_t al,
+                                            const uint8_t *sec, int64_t n);
+int32_t pion_keyring_test_fake_keychain_get(int32_t dp, const char *svc, int64_t sl, const char *acct, int64_t al,
+                                            uint8_t *out, int64_t cap, int64_t *len);
 
 // Test hook: the 64-character lowercase hex entry name (plus NUL) of (`service`, `account`).
 int32_t pion_keyring_entry_name(const char *service, int64_t service_len, const char *account, int64_t account_len,

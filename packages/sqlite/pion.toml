@@ -1,6 +1,6 @@
 [package]
 name = "sqlite"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
 description = "Safe cross-platform SQLite 3 native runtime binding for Pion"
 
@@ -19,9 +19,11 @@ c_sources = ["native/pion_sqlite.c"]
 libs = ["sqlite3"]
 
 # Android ships no public libsqlite3 for apps: compile the vendored public-domain amalgamation
-# (SQLite 3.55.0, native/vendor/) into the package. Other targets keep the system library.
+# (SQLite 3.55.0, native/vendor/, through native/pion_sqlite_amalgamation.c) into the package.
+# Other targets keep the system library. A host build that already links its own SQLite adds
+# -DPION_SQLITE_EXTERNAL: the amalgamation unit is then empty (see that file and README).
 [link.android]
-c_sources = ["native/pion_sqlite.c", "native/vendor/sqlite3.c"]
+c_sources = ["native/pion_sqlite.c", "native/pion_sqlite_amalgamation.c"]
 cc_flags = [
   "-DPION_SQLITE_BUNDLED",
   "-DSQLITE_THREADSAFE=1",

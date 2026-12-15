@@ -106,3 +106,20 @@ int32_t pion_fs_ops_test_umask(int32_t mask) {
     return (int32_t)umask((mode_t)mask);
 #endif
 }
+
+// The value of environment variable `name` (NUL-terminated) as malloc'd bytes, NULL when unset.
+void *pion_fs_ops_test_getenv(const char *name, int64_t *out_len) {
+    const char *v = getenv(name);
+    if (out_len) *out_len = 0;
+    if (v == NULL) {
+        return NULL;
+    }
+    size_t n = strlen(v);
+    char *out = (char *)malloc(n + 1);
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, v, n + 1);
+    if (out_len) *out_len = (int64_t)n;
+    return out;
+}

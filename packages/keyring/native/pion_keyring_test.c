@@ -851,6 +851,437 @@ static void probe_system(void) {
     printf("  system round trip ok, entry removed\n");
 }
 
+// ---- v0.2.0: legacy sources and migration ----------------------------------------------------------
+
+typedef struct {
+    uint8_t b[4096];
+    size_t n;
+} loc_t;
+
+static void loc_put(loc_t *l, const char *k, const void *v, size_t vl) {
+    size_t kl = strlen(k);
+    uint32_t a = (uint32_t)kl, c = (uint32_t)vl;
+    memcpy(l->b + l->n, &a, 4); // little-endian hosts only (every CI host)
+    memcpy(l->b + l->n + 4, k, kl);
+    memcpy(l->b + l->n + 4 + kl, &c, 4);
+    memcpy(l->b + l->n + 8 + kl, v, vl);
+    l->n += 8 + kl + vl;
+}
+
+static void loc_str(loc_t *l, const char *k, const char *v) { loc_put(l, k, v, strlen(v)); }
+
+static loc_t kr_loc(const char *root, const char *svc, const char *acct) {
+    loc_t l;
+    l.n = 0;
+    loc_str(&l, "backend", "1");
+    loc_str(&l, "root", root);
+    loc_str(&l, "service", svc);
+    loc_str(&l, "account", acct);
+    return l;
+}
+
+static int32_t migrate(const loc_t *l, const char *root, const char *svc, const char *acct, int32_t policy,
+                       int32_t flags) {
+    return pion_keyring_migrate(PION_KEYRING_LEGACY_KEYRING, l->b, (int64_t)l->n, FILE_BE, root,
+                                (int64_t)strlen(root), svc, (int64_t)strlen(svc), acct, (int64_t)strlen(acct), policy,
+                                flags);
+}
+
+// The raw bytes of an entry's record file (to prove a source is byte-for-byte untouched).
+static size_t raw_record(const char *root, const char *svc, const char *acct, uint8_t *out, size_t cap) {
+    char p[2048];
+    entry_path(root, svc, acct, p, sizeof p);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    ssize_t n = read(fd, out, cap);
+    close(fd);
+    return n > 0 ? (size_t)n : 0;
+}
+
+static int has_secret(const char *root, const char *svc, const char *acct, const char *want) {
+    uint8_t got[256];
+    size_t n = 0;
+    return kget(root, svc, acct, got, sizeof got, &n) == 0 && n == strlen(want) && memcmp(got, want, n) == 0;
+}
+
+typedef struct {
+    loc_t loc;
+    const char *root;
+    int32_t rc;
+} mig_race_t;
+
+static const char *g_hook_root;
+
+// Release hook: a "concurrent writer" replaces the source right before the migration removes it.
+static void rewrite_source(void *arg) {
+    (void)arg;
+    CHECK_EQ(kset(g_hook_root, "chg", "a", "NEW", 3, PION_KEYRING_POLICY_DEFAULT), 0);
+}
+
+static void *mig_racer(void *arg) {
+    mig_race_t *m = (mig_race_t *)arg;
+    m->rc = migrate(&m->loc, m->root, "new-svc", "race", PION_KEYRING_POLICY_DEFAULT,
+                    PION_KEYRING_MIGRATE_DELETE_SOURCE);
+    return NULL;
+}
+
+static void test_migration(void) {
+    char old_root[1200], new_root[1200], old_slash[1300];
+    snprintf(old_root, sizeof old_root, "%s/legacy", g_base);
+    snprintf(new_root, sizeof new_root, "%s/current", g_base);
+    snprintf(old_slash, sizeof old_slash, "%s/legacy//", g_base);
+    static const char secret[] = "s3cr\xe9t\x00\x01-legacy"; // binary: a NUL and a non-UTF-8 byte
+    size_t sn = sizeof secret - 1;
+    CHECK_EQ(kset(old_root, "old-svc", "old-acct", secret, sn, PION_KEYRING_POLICY_DEFAULT), 0);
+    loc_t l = kr_loc(old_root, "old-svc", "old-acct");
+    uint8_t before[2048], after[2048];
+    size_t bn = raw_record(old_root, "old-svc", "old-acct", before, sizeof before);
+    CHECK(bn > 0);
+    CHECK_EQ(pion_keyring_legacy_available(PION_KEYRING_LEGACY_KEYRING), 0);
+
+    // Reading a legacy item never changes it.
+    int64_t rn = 0;
+    int32_t st = 1;
+    void *p = pion_keyring_legacy_read(PION_KEYRING_LEGACY_KEYRING, l.b, (int64_t)l.n, &rn, &st);
+    CHECK(p != NULL && st == 0 && rn == (int64_t)sn && memcmp(p, secret, sn) == 0);
+    pion_keyring_free(p, rn);
+
+    // A failure at every step before the removal: the source byte-for-byte intact, the
+    // destination never left behind.
+    for (int32_t step = 1; step <= 4; step++) {
+        pion_keyring_test_inject_fault(step);
+        int32_t rc = migrate(&l, new_root, "new-svc", "acct", PION_KEYRING_POLICY_DEFAULT,
+                             PION_KEYRING_MIGRATE_DELETE_SOURCE);
+        CHECK(rc < 0);
+        CHECK_EQ(rc, step == 1 || step == 3 ? PION_KEYRING_E_IO
+                     : step == 2            ? PION_KEYRING_E_INTERNAL
+                                            : PION_KEYRING_E_VERIFY_FAILED);
+        CHECK_EQ(raw_record(old_root, "old-svc", "old-acct", after, sizeof after), bn);
+        CHECK(memcmp(before, after, bn) == 0);
+        CHECK(has_secret(old_root, "old-svc", "old-acct", "") == 0); // (non-empty secret)
+        uint8_t got[64];
+        size_t gn = 0;
+        CHECK_EQ(kget(old_root, "old-svc", "old-acct", got, sizeof got, &gn), 0);
+        CHECK(gn == sn && memcmp(got, secret, sn) == 0);
+        CHECK_EQ(kexists(new_root, "new-svc", "acct"), 0);
+    }
+    pion_keyring_test_inject_fault(0);
+
+    // The same failures against an existing destination (OVERWRITE): it keeps its old value.
+    CHECK_EQ(kset(new_root, "new-svc", "acct", "previous", 8, PION_KEYRING_POLICY_DEFAULT), 0);
+    CHECK_EQ(migrate(&l, new_root, "new-svc", "acct", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_E_ALREADY_EXISTS);
+    for (int32_t step = 3; step <= 4; step++) {
+        pion_keyring_test_inject_fault(step);
+        CHECK(migrate(&l, new_root, "new-svc", "acct", PION_KEYRING_POLICY_DEFAULT,
+                      PION_KEYRING_MIGRATE_DELETE_SOURCE | PION_KEYRING_MIGRATE_OVERWRITE) < 0);
+        CHECK(has_secret(new_root, "new-svc", "acct", "previous"));
+        CHECK_EQ(raw_record(old_root, "old-svc", "old-acct", after, sizeof after), bn);
+        CHECK(memcmp(before, after, bn) == 0);
+    }
+    pion_keyring_test_inject_fault(0);
+
+    // Copy without removing, then again (identical destination: nothing rewritten), then a
+    // failed removal of the source (both copies stay), then the real move.
+    CHECK_EQ(kdel(new_root, "new-svc", "acct"), 1);
+    CHECK_EQ(migrate(&l, new_root, "new-svc", "acct", PION_KEYRING_POLICY_DEFAULT, 0), PION_KEYRING_MIGRATED);
+    uint8_t dest1[2048];
+    size_t d1 = raw_record(new_root, "new-svc", "acct", dest1, sizeof dest1);
+    CHECK_EQ(migrate(&l, new_root, "new-svc", "acct", PION_KEYRING_POLICY_DEFAULT, 0), PION_KEYRING_MIGRATED);
+    CHECK_EQ(raw_record(new_root, "new-svc", "acct", after, sizeof after), d1);
+    CHECK(memcmp(dest1, after, d1) == 0);
+    pion_keyring_test_inject_fault(5);
+    CHECK_EQ(migrate(&l, new_root, "new-svc", "acct", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_MIGRATED_SOURCE_NOT_REMOVED);
+    CHECK_EQ(raw_record(old_root, "old-svc", "old-acct", after, sizeof after), bn);
+    CHECK_EQ(migrate(&l, new_root, "new-svc", "acct", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_MIGRATED_SOURCE_REMOVED);
+    CHECK_EQ(kexists(old_root, "old-svc", "old-acct"), 0);
+    uint8_t got[64];
+    size_t gn = 0;
+    CHECK_EQ(kget(new_root, "new-svc", "acct", got, sizeof got, &gn), 0);
+    CHECK(gn == sn && memcmp(got, secret, sn) == 0);
+    // Source gone: NOT_FOUND, and the destination stays.
+    CHECK_EQ(migrate(&l, new_root, "new-svc", "acct", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_E_NOT_FOUND);
+    CHECK_EQ(kexists(new_root, "new-svc", "acct"), 1);
+
+    // OVERWRITE replaces a different destination.
+    CHECK_EQ(kset(old_root, "o2", "a2", "fresh", 5, PION_KEYRING_POLICY_DEFAULT), 0);
+    loc_t l2 = kr_loc(old_root, "o2", "a2");
+    CHECK_EQ(migrate(&l2, new_root, "new-svc", "acct", PION_KEYRING_POLICY_DEFAULT, 0), PION_KEYRING_E_ALREADY_EXISTS);
+    CHECK_EQ(migrate(&l2, new_root, "new-svc", "acct", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_OVERWRITE),
+             PION_KEYRING_MIGRATED);
+    CHECK(has_secret(new_root, "new-svc", "acct", "fresh"));
+
+    // Source == destination: refused outright. The same entry under another spelling of its
+    // root is recognized by the directory's identity before anything is removed: the one copy
+    // is never deleted (not even "deleted, then written back"), byte-for-byte.
+    CHECK_EQ(migrate(&l2, old_root, "o2", "a2", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_E_INVALID_ARG);
+    uint8_t alias_before[2048];
+    size_t ab = raw_record(old_root, "o2", "a2", alias_before, sizeof alias_before);
+    struct stat alias_st0, alias_st1;
+    char alias_path[2048];
+    entry_path(old_root, "o2", "a2", alias_path, sizeof alias_path);
+    CHECK_EQ(stat(alias_path, &alias_st0), 0);
+    CHECK_EQ(migrate(&l2, old_slash, "o2", "a2", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_MIGRATED_SOURCE_KEPT);
+    CHECK_EQ(stat(alias_path, &alias_st1), 0);
+    CHECK(alias_st0.st_ino == alias_st1.st_ino); // the same file: never removed nor rewritten
+    CHECK_EQ(raw_record(old_root, "o2", "a2", after, sizeof after), ab);
+    CHECK(memcmp(alias_before, after, ab) == 0);
+    CHECK(has_secret(old_root, "o2", "a2", "fresh"));
+    // The other way round too (destination spelled plainly, source with the extra separators).
+    loc_t l2s = kr_loc(old_slash, "o2", "a2");
+    CHECK_EQ(migrate(&l2s, old_root, "o2", "a2", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_MIGRATED_SOURCE_KEPT);
+    CHECK(has_secret(old_root, "o2", "a2", "fresh"));
+
+    // A source rewritten between the copy and its removal keeps its newer secret: it is
+    // compared under the source's writer lock and left in place.
+    CHECK_EQ(kset(old_root, "chg", "a", "orig", 4, PION_KEYRING_POLICY_DEFAULT), 0);
+    loc_t lc = kr_loc(old_root, "chg", "a");
+    g_hook_root = old_root;
+    pion_keyring_test_set_release_hook(rewrite_source, NULL);
+    CHECK_EQ(migrate(&lc, new_root, "chg-new", "a", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_MIGRATED_SOURCE_KEPT);
+    CHECK(has_secret(old_root, "chg", "a", "NEW"));     // the concurrent update survives
+    CHECK(has_secret(new_root, "chg-new", "a", "orig")); // the verified copy of what was read
+    // Run again: the newer secret now differs from the destination: nothing replaced, nothing lost.
+    CHECK_EQ(migrate(&lc, new_root, "chg-new", "a", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_E_ALREADY_EXISTS);
+    CHECK(has_secret(old_root, "chg", "a", "NEW"));
+    CHECK_EQ(migrate(&lc, new_root, "chg-new", "a", PION_KEYRING_POLICY_DEFAULT,
+                     PION_KEYRING_MIGRATE_DELETE_SOURCE | PION_KEYRING_MIGRATE_OVERWRITE),
+             PION_KEYRING_MIGRATED_SOURCE_REMOVED);
+    CHECK(has_secret(new_root, "chg-new", "a", "NEW"));
+    CHECK_EQ(kexists(old_root, "chg", "a"), 0);
+
+    // A failed rollback is never swallowed: verify fails on an overwrite and the restore of the
+    // previous value fails too -> ROLLBACK_FAILED (the source is still intact).
+    CHECK_EQ(kset(old_root, "rb", "a", "src", 3, PION_KEYRING_POLICY_DEFAULT), 0);
+    CHECK_EQ(kset(new_root, "rb", "a", "old-dest", 8, PION_KEYRING_POLICY_DEFAULT), 0);
+    loc_t lr = kr_loc(old_root, "rb", "a");
+    pion_keyring_test_inject_fault(4);
+    pion_keyring_test_inject_fault(6);
+    CHECK_EQ(migrate(&lr, new_root, "rb", "a", PION_KEYRING_POLICY_DEFAULT,
+                     PION_KEYRING_MIGRATE_DELETE_SOURCE | PION_KEYRING_MIGRATE_OVERWRITE),
+             PION_KEYRING_E_ROLLBACK_FAILED);
+    pion_keyring_test_inject_fault(0);
+    CHECK_EQ(pion_keyring_test_restore_attempts(), 3); // every restore attempt was made, and failed
+    CHECK(has_secret(old_root, "rb", "a", "src"));
+    CHECK(has_secret(new_root, "rb", "a", "src")); // the copy the failed restore left in place
+    // ... and a new entry whose removal fails is reported the same way.
+    pion_keyring_test_inject_fault(4);
+    pion_keyring_test_inject_fault(6);
+    CHECK_EQ(migrate(&lr, new_root, "rb-fresh", "a", PION_KEYRING_POLICY_DEFAULT, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_E_ROLLBACK_FAILED);
+    pion_keyring_test_inject_fault(0);
+    CHECK_EQ(pion_keyring_test_restore_attempts(), 3);
+    CHECK(has_secret(old_root, "rb", "a", "src"));
+    CHECK(has_secret(new_root, "rb-fresh", "a", "src")); // the new entry the failed removal left
+    CHECK_EQ(kdel(new_root, "rb-fresh", "a"), 1);
+    // Without the restore fault the previous value comes back.
+    CHECK_EQ(kset(new_root, "rb", "a", "old-dest", 8, PION_KEYRING_POLICY_DEFAULT), 0);
+    pion_keyring_test_inject_fault(4);
+    CHECK_EQ(migrate(&lr, new_root, "rb", "a", PION_KEYRING_POLICY_DEFAULT,
+                     PION_KEYRING_MIGRATE_DELETE_SOURCE | PION_KEYRING_MIGRATE_OVERWRITE),
+             PION_KEYRING_E_VERIFY_FAILED);
+    CHECK_EQ(pion_keyring_test_restore_attempts(), 1); // the first attempt put it back
+    CHECK(has_secret(new_root, "rb", "a", "old-dest"));
+    CHECK(has_secret(old_root, "rb", "a", "src"));
+
+    // Policies that need a person for every read cannot be verified: refused, nothing written.
+    CHECK_EQ(migrate(&l2, new_root, "bio", "acct", PION_KEYRING_POLICY_BIOMETRY_ANY, 0),
+             PION_KEYRING_E_UNSUPPORTED_POLICY);
+    CHECK_EQ(migrate(&l2, new_root, "bio", "acct", PION_KEYRING_POLICY_WHEN_UNLOCKED_THIS_DEVICE_ONLY, 0),
+             PION_KEYRING_E_UNSUPPORTED_POLICY); // the file backend enforces DEFAULT only
+    CHECK_EQ(kexists(new_root, "bio", "acct"), 0);
+    CHECK_EQ(migrate(&l2, new_root, "x", "y", PION_KEYRING_POLICY_DEFAULT, 4), PION_KEYRING_E_INVALID_ARG);
+    CHECK_EQ(migrate(&l2, new_root, "x", "y", 9, 0), PION_KEYRING_E_INVALID_ARG);
+
+    // Malformed locators.
+    loc_t bad;
+    bad.n = 0;
+    CHECK_EQ(migrate(&bad, new_root, "x", "y", PION_KEYRING_POLICY_DEFAULT, 0), PION_KEYRING_E_INVALID_ARG);
+    bad = kr_loc(old_root, "o2", "a2");
+    bad.n -= 1; // truncated
+    CHECK_EQ(migrate(&bad, new_root, "x", "y", PION_KEYRING_POLICY_DEFAULT, 0), PION_KEYRING_E_INVALID_ARG);
+    bad = kr_loc(old_root, "o2", "a2");
+    loc_str(&bad, "service", "again"); // a key twice
+    CHECK_EQ(migrate(&bad, new_root, "x", "y", PION_KEYRING_POLICY_DEFAULT, 0), PION_KEYRING_E_INVALID_ARG);
+    bad.n = 0;
+    loc_str(&bad, "backend", "2");
+    loc_str(&bad, "service", "s");
+    loc_str(&bad, "account", "a");
+    CHECK_EQ(migrate(&bad, new_root, "x", "y", PION_KEYRING_POLICY_DEFAULT, 0), PION_KEYRING_E_INVALID_ARG);
+    CHECK_EQ(pion_keyring_legacy_delete(PION_KEYRING_LEGACY_KEYRING, bad.b, (int64_t)bad.n), PION_KEYRING_E_INVALID_ARG);
+    CHECK_EQ(pion_keyring_migrate(9, l2.b, (int64_t)l2.n, FILE_BE, new_root, (int64_t)strlen(new_root), "x", 1, "y", 1,
+                                  0, 0),
+             PION_KEYRING_E_INVALID_ARG);
+    CHECK_EQ(kexists(new_root, "x", "y"), 0);
+    CHECK(has_secret(old_root, "o2", "a2", "fresh"));
+
+    // Sources this platform does not have: BACKEND_UNAVAILABLE, nothing written.
+    loc_t foreign;
+    foreign.n = 0;
+    loc_str(&foreign, "path", "C:\\legacy.bin");
+    loc_str(&foreign, "alias", "legacy");
+    loc_str(&foreign, "service", "s");
+    loc_str(&foreign, "account", "a");
+    int32_t unavailable[] = {PION_KEYRING_LEGACY_DPAPI_FILE, PION_KEYRING_LEGACY_ANDROID_KEYSTORE,
+#if !defined(__APPLE__)
+                             PION_KEYRING_LEGACY_MACOS_LOGIN_KEYCHAIN,
+#endif
+    };
+    for (size_t i = 0; i < sizeof unavailable / sizeof unavailable[0]; i++) {
+        CHECK_EQ(pion_keyring_legacy_available(unavailable[i]), PION_KEYRING_E_BACKEND_UNAVAILABLE);
+        CHECK_EQ(pion_keyring_migrate(unavailable[i], foreign.b, (int64_t)foreign.n, FILE_BE, new_root,
+                                      (int64_t)strlen(new_root), "x", 1, "y", 1, 0, PION_KEYRING_MIGRATE_DELETE_SOURCE),
+                 PION_KEYRING_E_BACKEND_UNAVAILABLE);
+        CHECK_EQ(pion_keyring_legacy_delete(unavailable[i], foreign.b, (int64_t)foreign.n),
+                 PION_KEYRING_E_BACKEND_UNAVAILABLE);
+    }
+    CHECK_EQ(kexists(new_root, "x", "y"), 0);
+    CHECK_EQ(pion_keyring_legacy_available(42), PION_KEYRING_E_INVALID_ARG);
+#if defined(__linux__)
+    // libsecret: the locator is checked first (one `attr.*` at least); the lookup itself only
+    // runs against a real Secret Service with PION_KEYRING_SYSTEM_PROBE=1.
+    loc_t ls;
+    ls.n = 0;
+    loc_str(&ls, "schema", "org.example.Legacy");
+    CHECK_EQ(pion_keyring_migrate(PION_KEYRING_LEGACY_LIBSECRET, ls.b, (int64_t)ls.n, FILE_BE, new_root,
+                                  (int64_t)strlen(new_root), "x", 1, "y", 1, 0, 0),
+             PION_KEYRING_E_INVALID_ARG);
+    int32_t la = pion_keyring_legacy_available(PION_KEYRING_LEGACY_LIBSECRET);
+    CHECK(la == 0 || la == PION_KEYRING_E_BACKEND_UNAVAILABLE);
+    printf("libsecret: %s\n", la == 0 ? "loadable" : "not installed (BACKEND_UNAVAILABLE)");
+#endif
+
+    // Concurrent moves of one source: every caller succeeds or finds it gone; the destination
+    // ends up holding the secret and the source is gone.
+    CHECK_EQ(kset(old_root, "race-svc", "race", "racing", 6, PION_KEYRING_POLICY_DEFAULT), 0);
+    mig_race_t r[4];
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) {
+        r[i].loc = kr_loc(old_root, "race-svc", "race");
+        r[i].root = new_root;
+        r[i].rc = 0;
+        CHECK_EQ(pthread_create(&th[i], NULL, mig_racer, &r[i]), 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(th[i], NULL);
+        CHECK(r[i].rc == PION_KEYRING_MIGRATED_SOURCE_REMOVED || r[i].rc == PION_KEYRING_E_NOT_FOUND);
+    }
+    CHECK(has_secret(new_root, "new-svc", "race", "racing"));
+    CHECK_EQ(kexists(old_root, "race-svc", "race"), 0);
+}
+
+static void probe_libsecret(void) {
+#if defined(__linux__)
+    // Opt-in (PION_KEYRING_SYSTEM_PROBE=1): looks up an item that does not exist.
+    loc_t ls;
+    ls.n = 0;
+    loc_str(&ls, "attr.pion-keyring-probe", "does-not-exist");
+    int64_t n = 0;
+    int32_t st = 0;
+    void *p = pion_keyring_legacy_read(PION_KEYRING_LEGACY_LIBSECRET, ls.b, (int64_t)ls.n, &n, &st);
+    printf("libsecret probe: status %d\n", (int)st);
+    CHECK(p == NULL && (st == PION_KEYRING_E_NOT_FOUND || st == PION_KEYRING_E_BACKEND_UNAVAILABLE));
+#endif
+}
+
+// The two macOS keychains (data-protection, login) a migration must keep apart, through the
+// test double (the same code paths as the real SecItem primitives; every platform).
+static int fkc_has(int dp, const char *svc, const char *acct, const char *want) {
+    uint8_t got[64];
+    int64_t n = 0;
+    int32_t rc = pion_keyring_test_fake_keychain_get(dp, svc, (int64_t)strlen(svc), acct, (int64_t)strlen(acct), got,
+                                                     sizeof got, &n);
+    if (want == NULL) {
+        return rc == 0;
+    }
+    return rc == 1 && n == (int64_t)strlen(want) && memcmp(got, want, (size_t)n) == 0;
+}
+
+static void fkc_put(int dp, const char *svc, const char *acct, const char *v) {
+    CHECK_EQ(pion_keyring_test_fake_keychain_put(dp, svc, (int64_t)strlen(svc), acct, (int64_t)strlen(acct),
+                                                 (const uint8_t *)v, (int64_t)strlen(v)),
+             0);
+}
+
+static int32_t migrate_login(const char *src_svc, const char *dst_svc, const char *acct, int32_t flags) {
+    loc_t l;
+    l.n = 0;
+    loc_str(&l, "service", src_svc);
+    loc_str(&l, "account", acct);
+    return pion_keyring_migrate(PION_KEYRING_LEGACY_MACOS_LOGIN_KEYCHAIN, l.b, (int64_t)l.n, SYS_BE, NULL, 0, dst_svc,
+                                (int64_t)strlen(dst_svc), acct, (int64_t)strlen(acct), PION_KEYRING_POLICY_DEFAULT, flags);
+}
+
+static void test_macos_keychains_double(void) {
+    // 1. Only the login keychain holds the item, same names, DELETE_SOURCE: the destination
+    //    is the data-protection keychain alone, so it is written there and verified there (no
+    //    login fallback mistaking the source for an "already migrated" copy); only then the
+    //    login item goes.
+    CHECK_EQ(pion_keyring_test_fake_keychain(1), 0);
+    CHECK_EQ(pion_keyring_legacy_available(PION_KEYRING_LEGACY_MACOS_LOGIN_KEYCHAIN), 0);
+    fkc_put(0, "svc", "acct", "login-secret");
+    CHECK_EQ(migrate_login("svc", "svc", "acct", PION_KEYRING_MIGRATE_DELETE_SOURCE), PION_KEYRING_MIGRATED_SOURCE_REMOVED);
+    CHECK(fkc_has(1, "svc", "acct", "login-secret"));
+    CHECK(fkc_has(0, "svc", "acct", NULL));
+
+    // 2. The data-protection keychain holds an older value, OVERWRITE without DELETE_SOURCE:
+    //    the login item is left alone (no "drop the stale login copy" side effect).
+    CHECK_EQ(pion_keyring_test_fake_keychain(1), 0);
+    fkc_put(1, "svc", "acct", "dp-old");
+    fkc_put(0, "svc", "acct", "login-secret");
+    CHECK_EQ(migrate_login("svc", "svc", "acct", 0), PION_KEYRING_E_ALREADY_EXISTS);
+    CHECK_EQ(migrate_login("svc", "svc", "acct", PION_KEYRING_MIGRATE_OVERWRITE), PION_KEYRING_MIGRATED);
+    CHECK(fkc_has(1, "svc", "acct", "login-secret"));
+    CHECK(fkc_has(0, "svc", "acct", "login-secret"));
+    // ... and a failed verification puts the data-protection value back, login untouched.
+    fkc_put(1, "svc", "acct", "dp-old");
+    pion_keyring_test_inject_fault(4);
+    CHECK_EQ(migrate_login("svc", "svc", "acct", PION_KEYRING_MIGRATE_OVERWRITE | PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_E_VERIFY_FAILED);
+    CHECK(fkc_has(1, "svc", "acct", "dp-old"));
+    CHECK(fkc_has(0, "svc", "acct", "login-secret"));
+
+    // 2b. The keychain is fixed once, by the destination snapshot: when the rollback's
+    //     data-protection removal reports "no data-protection keychain", it is an error, never a
+    //     switch to the login keychain (which holds the source).
+    CHECK_EQ(pion_keyring_test_fake_keychain(1), 0);
+    fkc_put(0, "svc", "acct", "login-secret");
+    pion_keyring_test_inject_fault(4);
+    pion_keyring_test_inject_fault(8);
+    CHECK_EQ(migrate_login("svc", "svc", "acct", 0), PION_KEYRING_E_ROLLBACK_FAILED);
+    pion_keyring_test_inject_fault(0);
+    CHECK_EQ(pion_keyring_test_restore_attempts(), 3);
+    CHECK(fkc_has(0, "svc", "acct", "login-secret"));  // the source, untouched
+    CHECK(fkc_has(1, "svc", "acct", "login-secret"));  // the copy the failed rollback left
+
+    // 3. No data-protection keychain (unentitled process): the destination is the login
+    //    keychain itself, so the same names are one item: never rewritten, never removed.
+    CHECK_EQ(pion_keyring_test_fake_keychain(2), 0);
+    fkc_put(0, "svc", "acct", "only-copy");
+    CHECK_EQ(migrate_login("svc", "svc", "acct", PION_KEYRING_MIGRATE_DELETE_SOURCE), PION_KEYRING_MIGRATED_SOURCE_KEPT);
+    CHECK(fkc_has(0, "svc", "acct", "only-copy"));
+    //    Other names there are a real move inside the login keychain.
+    CHECK_EQ(migrate_login("svc", "svc2", "acct", PION_KEYRING_MIGRATE_DELETE_SOURCE),
+             PION_KEYRING_MIGRATED_SOURCE_REMOVED);
+    CHECK(fkc_has(0, "svc2", "acct", "only-copy"));
+    CHECK(fkc_has(0, "svc", "acct", NULL));
+
+    CHECK_EQ(pion_keyring_test_fake_keychain(0), 0);
+#if !defined(__APPLE__)
+    CHECK_EQ(pion_keyring_legacy_available(PION_KEYRING_LEGACY_MACOS_LOGIN_KEYCHAIN), PION_KEYRING_E_BACKEND_UNAVAILABLE);
+#endif
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR");
     if (tmp == NULL || tmp[0] == 0) {
@@ -877,9 +1308,12 @@ int main(void) {
     test_zeroing();
     test_default_root();
     test_threads();
+    test_migration();
+    test_macos_keychains_double();
     const char *probe = getenv("PION_KEYRING_SYSTEM_PROBE");
     if (probe != NULL && strcmp(probe, "1") == 0) {
         probe_system();
+        probe_libsecret();
     }
 
     rm_tree(g_base);

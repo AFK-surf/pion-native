@@ -1,8 +1,8 @@
 [package]
 name = "audio_loopback"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
-description = "System audio loopback capture for Pion without UI dependencies: macOS Core Audio process taps, Windows WASAPI loopback and the Linux PulseAudio / PipeWire monitor source (loaded at run time), as fixed 10-60 ms f32 / i16 PCM blocks from a lock-free bounded ring"
+description = "System audio loopback capture for Pion without UI dependencies: macOS Core Audio process taps, Windows WASAPI loopback and the Linux PulseAudio / PipeWire monitor source (loaded at run time), as fixed 10-60 ms f32 / i16 PCM blocks from a lock-free bounded ring, with a bounded, cancellable open"
 
 [dependencies]
 

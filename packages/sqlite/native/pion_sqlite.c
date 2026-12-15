@@ -17,7 +17,9 @@
 #include <string.h>
 
 // Bundled mode (Android always; elsewhere opt-in with -DPION_SQLITE_BUNDLED) compiles against the
-// vendored public-domain amalgamation (`vendor/sqlite3.{h,c}`) instead of the system library.
+// vendored public-domain amalgamation header (`vendor/sqlite3.h`) instead of the system one. The
+// amalgamation itself is compiled by `pion_sqlite_amalgamation.c`, which is empty under
+// `-DPION_SQLITE_EXTERNAL` (the host process provides the `sqlite3_*` symbols).
 #if defined(PION_SQLITE_BUNDLED) || defined(__ANDROID__)
 #define PION_SQLITE_USE_VENDOR 1
 #endif
@@ -428,6 +430,13 @@ int64_t pion_sqlite_open(const char *path, int32_t flags, int32_t busy_timeout_m
     if (path == NULL || !validate_open_flags(flags)) {
         return -(int64_t)SQLITE_MISUSE;
     }
+#if defined(PION_SQLITE_EXTERNAL)
+    // External link mode: the host process provides `sqlite3_*`. Refuse a library older than
+    // the bridge needs or one built without mutexes (FULLMUTEX would silently do nothing).
+    if (sqlite3_libversion_number() < 3037000 || sqlite3_threadsafe() == 0) {
+        return -(int64_t)SQLITE_MISUSE;
+    }
+#endif
     int effective_flags = (int)(flags | SQLITE_OPEN_FULLMUTEX);
     sqlite3 *db = NULL;
     int rc = sqlite3_open_v2(path, &db, effective_flags, NULL);
@@ -1592,6 +1601,39 @@ int32_t pion_sqlite_libversion_number(void) {
 
 void *pion_sqlite_libversion(int64_t *out_len) {
     return copy_cstr(sqlite3_libversion(), out_len, NULL);
+}
+
+void *pion_sqlite_db_filename(int64_t db_h, const char *schema, int32_t schema_len, int64_t *out_len,
+                              int32_t *out_rc) {
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (out_rc != NULL) {
+        *out_rc = SQLITE_MISUSE;
+    }
+    if (schema == NULL || schema_len < 0 || schema[schema_len] != 0 ||
+        memchr(schema, 0, (size_t)schema_len) != NULL) {
+        return NULL;
+    }
+    uint32_t slot = 0;
+    sqlite3 *db = acquire_db(db_h, &slot, NULL, NULL);
+    if (db == NULL) {
+        return NULL;
+    }
+    // The returned name is owned by the connection and valid only while the schema stays
+    // attached: copied under `conn_lock`. NULL (no such schema) and "" (`:memory:`, a temporary
+    // or anonymous database) both mean "no file".
+    const char *name = sqlite3_db_filename(db, schema);
+    int32_t oom = 0;
+    void *res = NULL;
+    if (name != NULL && name[0] != 0) {
+        res = copy_cstr(name, out_len, &oom);
+    }
+    release_db(slot);
+    if (out_rc != NULL) {
+        *out_rc = oom ? SQLITE_NOMEM : SQLITE_OK;
+    }
+    return res;
 }
 
 // Pins a connection without taking `conn_lock` (so it works while another thread runs a long

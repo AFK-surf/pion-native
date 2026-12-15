@@ -62,6 +62,23 @@ extern "C" fn pion_keyring_last_os_error() -> Int64
 extern "C" fn pion_keyring_secure_zero(p : Ptr, len : Int64) -> Unit
 extern "C" fn pion_keyring_free(p : Ptr, len : Int64) -> Unit
 extern "C" fn pion_keyring_android_set_data_dir(dir : Ptr, dir_len : Int64) -> Int
+extern "C" fn pion_keyring_legacy_available(source : Int) -> Int
+extern "C" fn pion_keyring_legacy_read(source : Int, loc : Ptr, loc_len : Int64, out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn pion_keyring_legacy_delete(source : Int, loc : Ptr, loc_len : Int64) -> Int
+extern "C" fn pion_keyring_migrate(
+  source : Int,
+  loc : Ptr,
+  loc_len : Int64,
+  backend : Int,
+  root : Ptr,
+  root_len : Int64,
+  service : Ptr,
+  service_len : Int64,
+  account : Ptr,
+  account_len : Int64,
+  policy : Int,
+  flags : Int,
+) -> Int
 extern "C" fn pion_keyring_entry_name(
   service : Ptr,
   service_len : Int64,
@@ -93,6 +110,9 @@ let E_QUOTA_EXCEEDED : Int = -8
 let E_NOMEM : Int = -9
 let E_IO : Int = -10
 let E_INTERNAL : Int = -11
+let E_ALREADY_EXISTS : Int = -12
+let E_VERIFY_FAILED : Int = -13
+let E_ROLLBACK_FAILED : Int = -14
 
 let CAP_AVAILABLE : Int = 1
 let CAP_BIOMETRY : Int = 2
@@ -608,4 +628,252 @@ fn utf8_valid(b : Bytes) -> Bool {
     i = i + need + 1
   }
   true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Legacy credentials and safe migration (v0.2.0)
+// ---------------------------------------------------------------------------------------------
+
+/// A credential stored outside this keyring's namespace, to read or migrate (never modified by a
+/// read). A source this platform does not have is `Err(BackendUnavailable)`.
+pub enum LegacySource {
+  /// An entry of this package in another keyring (root / backend) or under older names:
+  /// keyring, service, account. Every platform.
+  Keyring(Keyring, String, String)
+  /// Linux / BSD: a Secret Service item through libsecret (`libsecret-1.so.0` loaded at run time,
+  /// no build-time dependency): schema name (`""` matches items of any schema) and one to 32
+  /// string attributes. A locked collection may make the Secret Service ask its user to unlock.
+  LibSecret(String, Array[(String, String)])
+  /// Windows: a file holding one `CryptProtectData` blob of the current user, and the optional
+  /// entropy it was sealed with (empty for none). Unsealed without UI.
+  DpapiFile(String, Bytes)
+  /// macOS: a generic password (service, account) of the file-based login keychain, never the
+  /// data-protection one, read with authentication UI refused (an item that would prompt is
+  /// `Err(AccessDenied)`).
+  MacLoginKeychain(String, String)
+  /// Android (JVM registered): an AES key under an Android Keystore alias, the absolute path of
+  /// its `AES/GCM/NoPadding` ciphertext file (`iv (12 bytes) || ciphertext || tag (16 bytes)`) and
+  /// the additional authenticated data (empty for none).
+  AndroidKeystore(String, String, Bytes)
+}
+
+/// How a migration ended (the copy was written and read back equal in every case).
+#derive(Eq)
+pub enum MigrateOutcome {
+  /// Copied and verified; the legacy credential kept (as asked).
+  Copied
+  /// Copied, verified, and the legacy credential removed.
+  CopiedSourceRemoved
+  /// Copied and verified, but removing the legacy credential failed: both exist.
+  CopiedSourceNotRemoved
+  /// Copied and verified; the legacy credential deliberately kept: it is the destination entry
+  /// itself (another spelling of its root), could not be proven to be a different entry, or was
+  /// changed while the migration ran (its newer secret stays where it is).
+  CopiedSourceKept
+}
+
+/// Why a migration stopped. In every case the legacy credential is untouched; the destination
+/// is as it was before the call except after `RollbackFailed`.
+#derive(Eq)
+pub enum MigrateError {
+  /// Reading, decoding or writing failed (`NotFound`: no legacy credential).
+  Failed(KeyringError)
+  /// The destination already holds a different secret (pass `overwrite=true` to replace it).
+  DestinationDiffers
+  /// The written entry did not read back equal (it was removed, or the previous value restored).
+  VerifyFailed
+  /// A step failed and the destination could not be put back as it was: it may hold the copied
+  /// secret instead of its previous value, or keep a new entry. The legacy credential is intact.
+  RollbackFailed
+}
+
+fn put_le32(b : Bytes, at : Int, v : Int) -> Unit {
+  b[at] = (v & 255).to_byte()
+  b[at + 1] = ((v >> 8) & 255).to_byte()
+  b[at + 2] = ((v >> 16) & 255).to_byte()
+  b[at + 3] = ((v >> 24) & 255).to_byte()
+}
+
+// `u32le key_len, key, u32le value_len, value` records (`native/pion_keyring.h`).
+fn encode_locator(kv : Array[(String, Bytes)]) -> Bytes {
+  let mut total = 0
+  for e in kv {
+    let (k, v) = e
+    total = total + 8 + k.length() + v.length()
+  }
+  let out = Bytes::new(total)
+  let mut at = 0
+  for e in kv {
+    let (k, v) = e
+    let kb = k.to_bytes()
+    put_le32(out, at, kb.length())
+    at = at + 4
+    for i in 0..<kb.length() {
+      out[at + i] = kb[i]
+    }
+    at = at + kb.length()
+    put_le32(out, at, v.length())
+    at = at + 4
+    for i in 0..<v.length() {
+      out[at + i] = v[i]
+    }
+    at = at + v.length()
+  }
+  out
+}
+
+fn source_code(src : LegacySource) -> Int {
+  match src {
+    Keyring(_, _, _) => 0
+    LibSecret(_, _) => 1
+    DpapiFile(_, _) => 2
+    MacLoginKeychain(_, _) => 3
+    AndroidKeystore(_, _, _) => 4
+  }
+}
+
+fn source_locator(src : LegacySource) -> Bytes {
+  match src {
+    Keyring(k, service, account) => {
+      let backend = if k.kind == BACKEND_FILE {
+        "1"
+      } else {
+        "0"
+      }
+      let kv : Array[(String, Bytes)] = [
+        ("backend", backend.to_bytes()),
+        ("service", service.to_bytes()),
+        ("account", account.to_bytes()),
+      ]
+      if k.kind == BACKEND_FILE {
+        kv.push(("root", k.root.to_bytes()))
+      }
+      encode_locator(kv)
+    }
+    LibSecret(schema, attrs) => {
+      let kv : Array[(String, Bytes)] = []
+      if schema.length() > 0 {
+        kv.push(("schema", schema.to_bytes()))
+      }
+      for a in attrs {
+        let (name, value) = a
+        kv.push(("attr." + name, value.to_bytes()))
+      }
+      encode_locator(kv)
+    }
+    DpapiFile(path, entropy) => {
+      let kv : Array[(String, Bytes)] = [("path", path.to_bytes())]
+      if entropy.length() > 0 {
+        kv.push(("entropy", entropy))
+      }
+      encode_locator(kv)
+    }
+    MacLoginKeychain(service, account) => encode_locator([("service", service.to_bytes()), ("account", account.to_bytes())])
+    AndroidKeystore(alias, path, aad) => {
+      let kv : Array[(String, Bytes)] = [("alias", alias.to_bytes()), ("path", path.to_bytes())]
+      if aad.length() > 0 {
+        kv.push(("aad", aad))
+      }
+      encode_locator(kv)
+    }
+  }
+}
+
+/// `Ok` when this kind of legacy credential can be read on this platform now.
+pub fn LegacySource::available(self : LegacySource) -> Result[Unit, KeyringError] {
+  status_unit(pion_keyring_legacy_available(source_code(self)))
+}
+
+/// The legacy credential, `Ok(None)` when there is none. Never modifies it and never shows UI
+/// (except a Secret Service unlock prompt for a locked collection).
+pub fn LegacySource::read(self : LegacySource) -> Result[Option[Bytes], KeyringError] {
+  let loc = source_locator(self)
+  let outs = ptr_alloc(16L)
+  ptr_write_i64(outs, 0L, 0L)
+  ptr_write_i64(outs, 8L, 0L)
+  let p = pion_keyring_legacy_read(source_code(self), bytes_data_ptr(loc), loc.length().to_int64(), outs, ptr_offset(outs, 8L))
+  let _ = loc.length()
+  zeroize(loc)
+  let n = ptr_read_i64(outs, 0L)
+  let st = ptr_read_i32(outs, 8L)
+  ptr_free(outs)
+  if ptr_is_null(p) {
+    if st == E_NOT_FOUND {
+      return Ok(None)
+    }
+    return Err(error_from_status(if st < 0 { st } else { E_INTERNAL }))
+  }
+  let b = if n > 0L {
+    bytes_from_ptr(p, n.to_int())
+  } else {
+    Bytes::new(0)
+  }
+  pion_keyring_free(p, n)
+  Ok(Some(b))
+}
+
+/// Removes the legacy credential: `Ok(true)` when one was removed, `Ok(false)` when there was
+/// none. Prefer `Keyring::migrate_from(.., delete_source=true)`, which removes it only after the
+/// copy was verified.
+pub fn LegacySource::delete(self : LegacySource) -> Result[Bool, KeyringError] {
+  let loc = source_locator(self)
+  let rc = pion_keyring_legacy_delete(source_code(self), bytes_data_ptr(loc), loc.length().to_int64())
+  let _ = loc.length()
+  zeroize(loc)
+  status_bool(rc)
+}
+
+/// Copies a legacy credential into (`service`, `account`) of this keyring: read it, decode it,
+/// write the entry, read the entry back and compare, and only then (`delete_source`) remove the
+/// legacy credential — and only if it is provably not the destination entry and still holds the
+/// copied secret (else `CopiedSourceKept`). A failure at any step up to the verification leaves the legacy credential
+/// untouched and the destination as it was (`Err`). A destination holding a different secret
+/// is `Err(DestinationDiffers)` unless `overwrite`; one already holding this secret is left as
+/// it is, so re-running a migration is harmless. `policy` is `Default` or
+/// `WhenUnlockedThisDeviceOnly` (a policy that needs a person for every read could not be
+/// verified without UI: `Err(Failed(UnsupportedPolicy))`).
+pub fn Keyring::migrate_from(
+  self : Keyring,
+  source : LegacySource,
+  service : String,
+  account : String,
+  policy~ : AccessPolicy = AccessPolicy::Default,
+  delete_source~ : Bool = false,
+  overwrite~ : Bool = false,
+) -> Result[MigrateOutcome, MigrateError] {
+  let loc = source_locator(source)
+  let flags = (if delete_source { 1 } else { 0 }) | (if overwrite { 2 } else { 0 })
+  let rc = pion_keyring_migrate(
+    source_code(source),
+    bytes_data_ptr(loc),
+    loc.length().to_int64(),
+    self.kind,
+    str_data_ptr(self.root),
+    self.root.length().to_int64(),
+    str_data_ptr(service),
+    service.length().to_int64(),
+    str_data_ptr(account),
+    account.length().to_int64(),
+    policy_code(policy),
+    flags,
+  )
+  let _ = loc.length() + self.root.length() + service.length() + account.length()
+  zeroize(loc)
+  if rc == 1 {
+    Ok(MigrateOutcome::Copied)
+  } else if rc == 2 {
+    Ok(MigrateOutcome::CopiedSourceRemoved)
+  } else if rc == 3 {
+    Ok(MigrateOutcome::CopiedSourceNotRemoved)
+  } else if rc == 4 {
+    Ok(MigrateOutcome::CopiedSourceKept)
+  } else if rc == E_ROLLBACK_FAILED {
+    Err(MigrateError::RollbackFailed)
+  } else if rc == E_ALREADY_EXISTS {
+    Err(MigrateError::DestinationDiffers)
+  } else if rc == E_VERIFY_FAILED {
+    Err(MigrateError::VerifyFailed)
+  } else {
+    Err(MigrateError::Failed(error_from_status(if rc < 0 { rc } else { E_INTERNAL })))
+  }
 }

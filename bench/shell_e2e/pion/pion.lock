@@ -123,8 +123,8 @@ subdir = "packages/portmapper"
 [[package]]
 name = "quic"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.7"
-rev = "dc5c030bba6d26f417f53d4c5aca1eed0a470324"
+ref = "tag:quic-v0.3.8"
+rev = "36c5b197172284982318605c7d97a6e44c527f88"
 subdir = "packages/quic"
 
 [[package]]
@@ -144,8 +144,8 @@ subdir = "packages/stun"
 [[package]]
 name = "tls13"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:tls13-v0.6.5"
-rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+ref = "tag:tls13-v0.6.6"
+rev = "36c5b197172284982318605c7d97a6e44c527f88"
 subdir = "packages/tls13"
 
 [[package]]

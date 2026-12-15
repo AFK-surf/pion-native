@@ -652,6 +652,9 @@ pub struct ClientSide {
     pub upload_us: u64,
     pub dgram_us: u64,
     pub echo_us: u64,
+    /// Part of `echo_us`: the client's digest of the echoed DATAGRAM payloads (`pattern` +
+    /// SHA-256), timed for attribution only; the echo phase clock starts before it.
+    pub digest_us: u64,
     start: Instant,
     phase_start: Instant,
     store: Vec<Vec<u8>>,
@@ -712,6 +715,7 @@ impl ClientSide {
             upload_us: 0,
             dgram_us: 0,
             echo_us: 0,
+            digest_us: 0,
             start: now,
             phase_start: now,
             store: recv_store(),
@@ -911,10 +915,12 @@ impl ClientSide {
             self.window_lo += 1;
         }
         if self.echoed == self.script.datagrams {
+            let d0 = Instant::now();
             let mut h = Sha256::new();
             for k in 0..self.script.datagrams {
                 h.update(pattern(k, DGRAM_SIZE));
             }
+            self.digest_us = d0.elapsed().as_micros() as u64;
             self.lines.push(format!(
                 "datagrams n={} echoed={} sha256={} rebinds={}",
                 self.script.datagrams,
@@ -1168,11 +1174,12 @@ pub fn run_pair(group: &str, script: Script, label: &str) -> i32 {
     }
     println!("server migrations={}", server.migrations);
     eprintln!(
-        "{{\"total_ns\":{total},\"setup_us\":{setup_us},\"handshake_us\":{},\"upload_us\":{},\"dgram_us\":{},\"echo_us\":{},\"compressed\":{},\"resent\":{}}}",
+        "{{\"total_ns\":{total},\"setup_us\":{setup_us},\"handshake_us\":{},\"upload_us\":{},\"dgram_us\":{},\"echo_us\":{},\"digest_us\":{},\"compressed\":{},\"resent\":{}}}",
         client.handshake_us,
         client.upload_us,
         client.dgram_us,
         client.echo_us,
+        client.digest_us,
         client.up_compressed,
         client.resent
     );

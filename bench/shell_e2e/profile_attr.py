@@ -48,7 +48,8 @@ def rc_total(r):
 # attributed to their package. `compress` is `crypto_accel`'s portable SHA-256 block function before
 # 0.1.8 (`sha256_portable` since); its SHA-NI / ARMv8 and, since 0.1.8, AVX2 / SSSE3 kernels appear
 # under their own names when the CPU has them. `fe64_*` / `x25519_fe64` are the radix-2^64 BMI2 + ADX
-# X25519 of 0.1.11, `tail_and_lengths` its AES-GCM tail and `wide_seal` / `wide_open` / `use_wide` its
+# X25519 of 0.1.11, `tail_and_lengths` and `finish_fused_tag` (0.1.15) its AES-GCM tail,
+# and `wide_seal` / `wide_open` / `use_wide` its
 # VAES AES-GCM, counted with Curve25519 and AES-GCM; `ge64_*` / `ed64_*` / `fe51_to_fe64` /
 # `ed25519_base_fe64` / `x25519_base_fe64` are the radix-2^64 Ed25519 (and fixed-base X25519) of
 # 0.1.12, counted with Curve25519. Only C functions (`external`) count as Curve25519 and AES-GCM:
@@ -67,7 +68,7 @@ CPU_CLASSES = [
     ("ML-KEM-768 (C)", lambda f: re.match(
         r"(keccak|rej_uniform|poly|kpke|basemul|ntt|invntt|pion_crypto_accel_mlkem)", f["name"])),
     ("AES-128-GCM + header protection (C)", lambda f: f.get("category") == "external" and re.match(
-        r"(pion_crypto_accel_(seal|open|encrypt_block)|ghash|aes|wide_seal|wide_open|use_wide|tail_and_lengths)",
+        r"(pion_crypto_accel_(seal|open|encrypt_block)|ghash|aes|wide_seal|wide_open|use_wide|tail_and_lengths|finish_fused_tag)",
         f["name"])),
     ("kernel / libc / udp bridge", lambda f: f["name"] in EXTERNAL_IO),
     ("RC inc/dec/destroy (#811)", lambda f: f["name"] in ("pion_rc_inc", "pion_rc_dec") or f.get("category") == "runtime_rc"),

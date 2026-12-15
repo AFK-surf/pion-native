@@ -151,44 +151,55 @@ All eight packages, together with the `pion-packages` protocol stacks (`quic`, `
 
 Real-UDP QUIC interop passes in both directions, Pion client with Rust server and Rust client with Pion server, over X25519 and X25519MLKEM768. Each run covers a zstd stream upload, DATAGRAM echoes across a NAT rebinding, and an echo stream after the migration.
 
-The results compare `8a1fee5f` (A, `pionc` `9ec77195`) with the updated shell (B,
-`pionc` `c462ef48`, `crypto` 0.8.4, `iroh_endpoint` 0.3.3, `updater` 0.3.6 and
-`flate` 0.1.6) and the unchanged Rust twin. Each workload has one warm-up and nine
-alternating rounds. Ratios divide median times or sizes, so above 1 favors B.
-X denotes X25519 and PQ denotes X25519MLKEM768.
+A is `05021080` with `pionc` `c462ef48` and `crypto_accel` 0.1.13. B uses
+`pionc` `19f9f746` and `crypto_accel` 0.1.14. Both use the same benchmark
+as the previous revision. All 32 interop combinations passed. X denotes
+X25519 and PQ denotes X25519MLKEM768.
 
 ### Xeon
 
-The stripped build shrank by 20.736 KB (0.95%). For 10,000 DATAGRAM echoes, the
-ratio of medians suggests an 8.24% gain over A, but the paired median is 0.999×.
-All three builds took 191–220 ms in the first three rounds and 114–136 ms in the
-last five. Round four crossed the transition. Rust led B in all nine rounds.
-There were no reported retransmissions. The 200 PQ handshakes also change direction
-between the two statistics (Rust/B 0.974× versus 1.022× paired). The echo stream
-alone trails Rust. Including the digest puts B ahead. SQLite and cold builds took
-longer with B than A, and neither the updater nor the uploads show a consistent gain.
+The 256 KiB echo including the digest was faster in B than in A and Rust in
+all nine rounds. The digest accounts for most of that clock. The stream alone
+took 5.012 ms in B versus 4.623 ms in Rust. B also trailed Rust on DATAGRAM
+echoes in eight rounds out of nine. All three implementations took 171–214 ms
+in the first two rounds and 108–132 ms in the last seven. No retransmissions
+were reported. The A and B medians differ by just 0.007 ms.
+
+For 200 PQ handshakes the ratio of medians favors B over A (1.0461×), while
+the paired median favors A (0.9922×). The same reversal appears in the stream
+alone, netwatch and SQLite. Both uploads and relay beat Rust in every round.
+B used more peak memory than Rust for relay and storage. The single
+handshakes in both uploads and DATAGRAM took longer in B than in A.
+
+The stripped Pion executable stayed at 2,163,080 bytes (2.163 MB) in A and B.
+Rust occupied 7,488,224 bytes (7.488 MB). B saved 5,325,144 bytes (71.11%)
+against Rust. Sizes use decimal MB.
+
+Phase times are medians in ms after one warm-up and nine alternating rounds.
+Each comparison shows the ratio of medians (percentage relative to 1), then
+the paired median [min, P95]. Above 1 favors B.
 
 | Workload | A | B | Rust | A/B | Rust/B |
 |---|---:|---:|---:|---:|---:|
-| Stripped executable | 2.184 MB | 2.163 MB | 7.488 MB | 1.010× (+1.0%) | 3.462× (+246.2%) |
-| 16 MiB upload · X | 101.754 ms | 102.444 ms | 140.972 ms | 0.993× (-0.7%) | 1.376× (+37.6%) |
-| 16 MiB upload · PQ | 102.829 ms | 102.055 ms | 140.439 ms | 1.008× (+0.8%) | 1.376× (+37.6%) |
-| 10,000 DATAGRAM echoes | 134.701 ms | 124.447 ms | 121.420 ms | 1.082× (+8.2%) | 0.976× (-2.4%) |
-| 256 KiB echo + digest | 46.553 ms | 46.883 ms | 67.017 ms | 0.993× (-0.7%) | 1.429× (+42.9%) |
-| 200 X handshakes | 116.699 ms | 115.210 ms | 126.594 ms | 1.013× (+1.3%) | 1.099× (+9.9%) |
-| 200 PQ handshakes | 174.020 ms | 176.919 ms | 172.239 ms | 0.984× (-1.6%) | 0.974× (-2.6%) |
-| 32 MiB relay | 201.271 ms | 197.467 ms | 278.584 ms | 1.019× (+1.9%) | 1.411× (+41.1%) |
-| netwatch | 0.166 ms | 0.145 ms | 1.650 ms | 1.144× (+14.4%) | 11.363× (+1036.3%) |
-| fs_ops | 340.987 ms | 338.972 ms | 351.419 ms | 1.006× (+0.6%) | 1.037× (+3.7%) |
-| SQLite | 28.105 ms | 28.778 ms | 29.030 ms | 0.977× (-2.3%) | 1.009× (+0.9%) |
-| Opus | 35.836 ms | 34.774 ms | 59.405 ms | 1.031× (+3.1%) | 1.708× (+70.8%) |
+| Upload X · upload | 95.6370 | 92.9500 | 132.6610 | 1.0289× (+2.89%) · 1.0329 [0.9889, 1.1576] | 1.4272× (+42.72%) · 1.4360 [1.3828, 1.5860] |
+| Upload PQ · upload | 99.0010 | 93.1460 | 134.3810 | 1.0629× (+6.29%) · 1.0647 [0.9287, 1.5104] | 1.4427× (+44.27%) · 1.4431 [1.0476, 1.5972] |
+| DATAGRAM · 10,000 echoes | 116.3480 | 116.3550 | 113.3650 | 0.9999× (-0.01%) · 0.9933 [0.8847, 1.1036] | 0.9743× (-2.57%) · 0.9414 [0.8561, 1.0842] |
+| DATAGRAM · echo + digest | 43.3450 | 40.9930 | 61.1400 | 1.0574× (+5.74%) · 1.0470 [1.0120, 1.1168] | 1.4915× (+49.15%) · 1.4995 [1.0737, 1.6605] |
+| DATAGRAM · digest | 38.3690 | 35.8910 | 56.4280 | 1.0690× (+6.90%) · 1.0611 [0.9957, 1.1185] | 1.5722× (+57.22%) · 1.5687 [1.1603, 1.7693] |
+| DATAGRAM · echo less digest | 5.0330 | 5.0120 | 4.6230 | 1.0042× (+0.42%) · 0.9964 [0.9198, 1.1341] | 0.9224× (-7.76%) · 0.9308 [0.5121, 1.0327] |
+| 200 X · handshakes | 108.8640 | 107.5590 | 119.2520 | 1.0121× (+1.21%) · 1.0211 [0.9873, 1.0733] | 1.1087× (+10.87%) · 1.1149 [1.0653, 1.1781] |
+| 200 PQ · handshakes | 163.4580 | 156.2580 | 164.7410 | 1.0461× (+4.61%) · 0.9922 [0.9001, 1.0597] | 1.0543× (+5.43%) · 1.0543 [0.7270, 1.3592] |
+| Relay · transfer | 196.4920 | 190.5580 | 271.3910 | 1.0311× (+3.11%) · 1.0437 [0.8965, 1.2225] | 1.4242× (+42.42%) · 1.4280 [1.2447, 1.5336] |
+| Storage · netwatch | 0.1444 | 0.1257 | 1.4546 | 1.1481× (+14.81%) · 0.9793 [0.5331, 1.4348] | 11.5682× (+1056.82%) · 11.0391 [2.9945, 13.5812] |
+| Storage · fs_ops | 350.6258 | 346.7816 | 351.4273 | 1.0111× (+1.11%) · 1.0226 [0.9513, 1.2687] | 1.0134× (+1.34%) · 1.0122 [0.9212, 1.1494] |
+| Storage · SQLite | 28.4439 | 28.3027 | 29.5178 | 1.0050× (+0.50%) · 0.9980 [0.9202, 1.1944] | 1.0429× (+4.29%) · 1.0503 [0.9183, 1.2442] |
+| Storage · Opus | 31.8911 | 30.9299 | 54.1875 | 1.0311× (+3.11%) · 1.0263 [0.9653, 1.1504] | 1.7519× (+75.19%) · 1.7439 [1.6822, 2.1265] |
 
 The latest AMD EPYC results remain those of `4d56f1dd`. No EPYC instance was available for this run.
 
-The echo clock includes the DATAGRAM digest. The two programs use different RNG
-initialization paths, Opus decoders and libzstd linkage. See the
-[full results and paired ratios](bench/shell_e2e/README.md#head-to-head-results)
-for phase boundaries, setup costs, allocations and reproducibility details.
+See the [full results](bench/shell_e2e/README.md#head-to-head-results)
+for process times, peak memory, phase boundaries, per-round DATAGRAM results
+and CPU profiles.
 
 ## Development & Verification
 

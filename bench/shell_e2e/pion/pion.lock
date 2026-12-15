@@ -32,8 +32,8 @@ subdir = "packages/crypto"
 [[package]]
 name = "crypto_accel"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto_accel-v0.1.13"
-rev = "2de3eabd53aeea3bcb0ae2855d8af58b56073dc5"
+ref = "tag:crypto_accel-v0.1.14"
+rev = "e35a77ede47cc935f6091488e29f13fe065a8e34"
 subdir = "packages/crypto_accel"
 
 [[package]]

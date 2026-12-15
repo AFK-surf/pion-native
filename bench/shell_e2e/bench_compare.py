@@ -20,8 +20,9 @@ Gates (any failure aborts the run, nothing is reported):
   session, so both sides run the same full handshake every time;
 - on Linux the `rss_spawn` trampoline must read a small program's own peak RSS (`/bin/true`
   under 16 MiB) before anything is measured.
-The report ends with a North-Star line: the worst and the range of the steady-state phase
-ratios (`STEADY`) against the baseline.
+The report ends with one North-Star line per implementation other than the baseline (in `--impl`
+order): the worst and the range of its steady-state phase ratios (`STEADY`) against the
+baseline; a steady-state phase without a positive median aborts the run.
 
 usage: bench_compare.py --impl pion=PATH --impl rust=PATH --corpus opus.corpus
            [--rounds 7] [--warmup 1] [--only NAME] [--md-out F] [--json-out F]
@@ -31,6 +32,7 @@ import argparse
 import atexit
 import hashlib
 import json
+import math
 import os
 import platform
 import shutil
@@ -107,12 +109,18 @@ def check_rss_spawn():
     return kib
 
 
+def finite_number(x):
+    """A JSON number that is finite (not a bool, not NaN or an infinity)."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
 def check_phases(wname, impl, rnd, own, phases):
-    """Every declared phase must be present and a non-negative number in every run."""
-    missing = [k for k in phases + ["total_ns"] if k not in own]
+    """Every declared phase must be present and a finite, non-negative number in every run."""
+    required = phases + ["total_ns"]
+    missing = [k for k in required if k not in own]
     if missing:
         raise SystemExit(f"{wname}: {impl} round {rnd} did not report phase(s) {missing}: {own}")
-    bad = [k for k in phases if not isinstance(own[k], (int, float)) or own[k] < 0]
+    bad = [k for k in required if not finite_number(own[k]) or own[k] < 0]
     if bad:
         raise SystemExit(f"{wname}: {impl} round {rnd} reported invalid phase value(s) {bad}: {own}")
 
@@ -245,31 +253,38 @@ def stripped_size(path):
 
 
 def north_star(results, names, baseline):
-    """Worst and range of the steady-state phase ratios (baseline time / implementation time)."""
+    """Worst and range of the steady-state phase ratios (baseline time / implementation time), one
+    entry per implementation other than the baseline, in `--impl` order. A steady-state phase that
+    a workload declares but an implementation or the baseline did not time (missing or not
+    positive) aborts the run instead of leaving the phase out of the summary."""
     others = [n for n in names if n != baseline]
     if baseline not in names or not others:
-        return None
-    impl = others[0]
-    ratios = []
-    for row in results:
-        for k in row["phases"]:
-            if k not in STEADY:
-                continue
-            b = row["impls"][baseline]["phases_ms"][k]
-            v = row["impls"][impl]["phases_ms"][k]
-            if v > 0:
+        return []
+    out = []
+    for impl in others:
+        ratios = []
+        for row in results:
+            for k in row["phases"]:
+                if k not in STEADY:
+                    continue
+                b = row["impls"][baseline]["phases_ms"].get(k)
+                v = row["impls"][impl]["phases_ms"].get(k)
+                if not finite_number(b) or not finite_number(v) or b <= 0 or v <= 0:
+                    raise SystemExit(f"North-Star: {row['workload']}: steady-state phase {dict(PHASES)[k]} "
+                                     f"has no positive median for {impl} ({v}) or {baseline} ({b})")
                 ratios.append((b / v, row["workload"], dict(PHASES)[k]))
-    if not ratios:
-        return None
-    lo = min(ratios)
-    hi = max(ratios)
-    line = (f"**North-Star steady state ({impl} vs {baseline}, above 1.00x = {impl} faster):** "
-            f"worst {lo[0]:.2f}x ({lo[1]}, {lo[2]}); all {len(ratios)} steady-state phases "
-            f"{lo[0]:.2f}x–{hi[0]:.2f}x.")
-    return {"impl": impl, "baseline": baseline, "min_ratio": round(lo[0], 4), "min_workload": lo[1],
-            "min_phase": lo[2], "max_ratio": round(hi[0], 4), "phases": len(ratios),
-            "ratios": [{"workload": w, "phase": p, "ratio": round(r, 4)} for r, w, p in ratios],
-            "line": line}
+        if not ratios:
+            continue
+        lo = min(ratios)
+        hi = max(ratios)
+        line = (f"**North-Star steady state ({impl} vs {baseline}, above 1.00x = {impl} faster):** "
+                f"worst {lo[0]:.2f}x ({lo[1]}, {lo[2]}); all {len(ratios)} steady-state phases "
+                f"{lo[0]:.2f}x–{hi[0]:.2f}x.")
+        out.append({"impl": impl, "baseline": baseline, "min_ratio": round(lo[0], 4), "min_workload": lo[1],
+                    "min_phase": lo[2], "max_ratio": round(hi[0], 4), "phases": len(ratios),
+                    "ratios": [{"workload": w, "phase": p, "ratio": round(r, 4)} for r, w, p in ratios],
+                    "line": line})
+    return out
 
 
 def main():
@@ -415,7 +430,7 @@ def main():
                      f"{s['stripped_bytes'] / 1024:.1f} KB ({s['stripped_bytes'] / MIB:.2f} MiB) |")
     north = north_star(results, names, a.baseline)
     if north:
-        lines += ["", north["line"]]
+        lines += [""] + [n["line"] for n in north]
     md = "\n".join(lines) + "\n"
     print(md)
     if a.md_out:
@@ -423,7 +438,11 @@ def main():
             f.write(md)
     if a.json_out:
         with open(a.json_out, "w") as f:
-            json.dump({"env": env, "sizes": sizes, "results": results, "north_star": north}, f, indent=2)
+            # `north_star`: the first implementation's entry (the shape a two-way run has always
+            # written); `north_star_by_impl`: every implementation other than the baseline.
+            json.dump({"env": env, "sizes": sizes, "results": results,
+                       "north_star": north[0] if north else None,
+                       "north_star_by_impl": {n["impl"]: n for n in north}}, f, indent=2, allow_nan=False)
 
 
 if __name__ == "__main__":

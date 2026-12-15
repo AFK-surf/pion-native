@@ -33,12 +33,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Ensure libsqlite3-dev, libopus-dev and libzstd-dev are installed
+      - name: Ensure libsqlite3-dev, libopus-dev, libzstd-dev and libpulse0 are installed
         run: |
           MISSING=""
           pkg-config --exists sqlite3 || MISSING="$MISSING libsqlite3-dev"
           pkg-config --exists opus || MISSING="$MISSING libopus-dev"
           pkg-config --exists libzstd || MISSING="$MISSING libzstd-dev"
+          /sbin/ldconfig -p | grep -q 'libpulse\.so\.0 ' || MISSING="$MISSING libpulse0"
           if [ -n "$MISSING" ]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends $MISSING

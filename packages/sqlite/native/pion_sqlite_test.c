@@ -1114,19 +1114,47 @@ static void test_backup_stops(void) {
     REQUIRE(q_i64(dst, "SELECT k FROM keep") == 42); // untouched
 
     exec_ok(holder, "BEGIN EXCLUSIVE; INSERT INTO keep VALUES (1)");
-    // 3. Deadline while the destination stays locked: SQLITE_BUSY, many busy steps.
+    // 3. Deadline while the destination stays locked: SQLITE_BUSY, stopped by the deadline. The
+    // verdict rests on the result and on step accounting, never on how many steps a loaded host
+    // fits into the window: every step was a busy one, at least one ran, the call returned no
+    // earlier than the deadline and well before a generous bound.
     int64_t t0 = pion_sqlite_monotonic_ns();
     REQUIRE(bk(src, dst, 4, 1, t0 + 60000000LL, 0, info) == 5);
     REQUIRE(info[PION_SQLITE_BACKUP_INFO_BY] == PION_SQLITE_BUDGET_DEADLINE);
-    REQUIRE(info[PION_SQLITE_BACKUP_INFO_BUSY] >= 2);
+    REQUIRE(info[PION_SQLITE_BACKUP_INFO_BUSY] >= 1);
     REQUIRE(info[PION_SQLITE_BACKUP_INFO_BUSY] == info[PION_SQLITE_BACKUP_INFO_STEPS]);
     REQUIRE(pion_sqlite_monotonic_ns() - t0 >= 60000000LL);
+    REQUIRE(pion_sqlite_monotonic_ns() - t0 < 10000000000LL);
+    // 3a. Busy steps are retried, not fatal: once the holder lets go, a backup that has no
+    // deadline completes. Whatever the interleaving, its final step is not a busy one.
+    {
+        char other[320];
+        tmp_remove_db("locked2.db");
+        tmp_path(other, sizeof other, "locked2.db");
+        int64_t dst2 = pion_sqlite_open(other, RW_CREATE, 0);
+        int64_t holder2 = pion_sqlite_open(other, RW_CREATE, 0);
+        REQUIRE(dst2 > 0 && holder2 > 0);
+        exec_ok(holder2, "BEGIN EXCLUSIVE; CREATE TABLE x (v)");
+        backup_ctx_t c;
+        pthread_t t;
+        start_blocked_backup(&c, &t, src, dst2, -1, 0);
+        exec_ok(holder2, "ROLLBACK");
+        REQUIRE(pthread_join(t, NULL) == 0);
+        REQUIRE(c.rc == 0);
+        REQUIRE(c.info[PION_SQLITE_BACKUP_INFO_REMAINING] == 0);
+        REQUIRE(c.info[PION_SQLITE_BACKUP_INFO_BUSY] < c.info[PION_SQLITE_BACKUP_INFO_STEPS]);
+        REQUIRE(q_i64(dst2, "SELECT count(*) FROM t") == 1200);
+        REQUIRE(pion_sqlite_close(holder2) == 0);
+        REQUIRE(pion_sqlite_close(dst2) == 0);
+        tmp_remove_db("locked2.db");
+    }
 
     // 3b. A long sleep_ms never outlives the deadline (slept in slices capped at the deadline).
+    // The bound only has to tell "the deadline" from "the 5 s sleep".
     t0 = pion_sqlite_monotonic_ns();
     REQUIRE(bk(src, dst, 4, 5000, t0 + 50000000LL, 0, info) == 5);
     REQUIRE(info[PION_SQLITE_BACKUP_INFO_BY] == PION_SQLITE_BUDGET_DEADLINE);
-    REQUIRE(pion_sqlite_monotonic_ns() - t0 < 200000000LL);
+    REQUIRE(pion_sqlite_monotonic_ns() - t0 < 2500000000LL);
     // 3c. ...nor delays a close / interrupt by more than a slice.
     {
         backup_ctx_t c;
@@ -1320,10 +1348,13 @@ static void test_backup_abba(void) {
     }
 }
 
+static void test_db_filename(void);
+
 static void run_v030_tests(void) {
     test_backup_validation();
     test_backup_hot_wal();
     test_backup_stops();
+    test_db_filename();
     test_backup_abba();
 }
 
@@ -1349,6 +1380,110 @@ static void run_v020_tests(void) {
     test_cross_thread_interrupt();
     run_v030_tests();
     REQUIRE(rmdir(g_tmp_dir) == 0);
+}
+
+// v0.4.0: sqlite3_db_filename for file, attached, in-memory, temporary and closed databases.
+static int fname_is(int64_t db, const char *schema, const char *want_suffix, int32_t want_rc) {
+    int64_t n = -1;
+    int32_t rc = -1;
+    char *p = (char *)pion_sqlite_db_filename(db, schema, (int32_t)strlen(schema), &n, &rc);
+    int ok;
+    if (want_suffix == NULL) {
+        ok = p == NULL && n == 0 && rc == want_rc;
+    } else {
+        size_t sl = strlen(want_suffix);
+        ok = p != NULL && rc == 0 && n > 0 && p[0] == '/' && (size_t)n >= sl &&
+             memcmp(p + n - (int64_t)sl, want_suffix, sl) == 0 && memchr(p, 0, (size_t)n) == NULL;
+    }
+    if (!ok) {
+        fprintf(stderr, "db_filename(%s): got %.*s rc=%d\n", schema, p ? (int)n : 4, p ? p : "NULL", (int)rc);
+    }
+    pion_sqlite_free(p);
+    return ok;
+}
+
+typedef struct fname_race {
+    int64_t db;
+    atomic_int stop;
+    atomic_int bad;
+} fname_race_t;
+
+static void *fname_reader(void *arg) {
+    fname_race_t *r = (fname_race_t *)arg;
+    while (!atomic_load(&r->stop)) {
+        int64_t n = 0;
+        int32_t rc = -1;
+        char *p = (char *)pion_sqlite_db_filename(r->db, "main", 4, &n, &rc);
+        // Either the name (connection open) or MISUSE (closed under us); never anything else.
+        if (!((p != NULL && rc == 0 && n > 0) || (p == NULL && rc == 21))) {
+            atomic_fetch_add(&r->bad, 1);
+        }
+        pion_sqlite_free(p);
+        if (rc == 21) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void test_db_filename(void) {
+    tmp_remove_db("fname.db");
+    tmp_remove_db("fname_aux.db");
+    char path[320], aux[320], sql[400];
+    tmp_path(path, sizeof path, "fname.db");
+    tmp_path(aux, sizeof aux, "fname_aux.db");
+    int64_t db = pion_sqlite_open(path, RW_CREATE, 0);
+    REQUIRE(db > 0);
+    REQUIRE(fname_is(db, "main", "/fname.db", 0));
+    REQUIRE(fname_is(db, "temp", NULL, 0));       // temp schema: no file
+    REQUIRE(fname_is(db, "nope", NULL, 0));       // no such schema
+    REQUIRE(fname_is(db, "", NULL, 0));
+    snprintf(sql, sizeof sql, "ATTACH '%s' AS aux", aux);
+    exec_ok(db, sql);
+    exec_ok(db, "ATTACH ':memory:' AS mem");
+    REQUIRE(fname_is(db, "aux", "/fname_aux.db", 0));
+    REQUIRE(fname_is(db, "AUX", "/fname_aux.db", 0)); // schema names are case-insensitive
+    REQUIRE(fname_is(db, "mem", NULL, 0));
+    // Bad schema arguments.
+    int64_t n = 7;
+    int32_t rc = 0;
+    REQUIRE(pion_sqlite_db_filename(db, NULL, 0, &n, &rc) == NULL && rc == 21 && n == 0);
+    REQUIRE(pion_sqlite_db_filename(db, "ma\0in", 5, &n, &rc) == NULL && rc == 21);
+    REQUIRE(pion_sqlite_db_filename(db, "main", -1, &n, &rc) == NULL && rc == 21);
+    exec_ok(db, "DETACH aux");
+    REQUIRE(fname_is(db, "aux", NULL, 0));
+
+    // In-memory and anonymous temporary databases have no file.
+    int64_t mem = pion_sqlite_open(":memory:", RW_CREATE, 0);
+    int64_t anon = pion_sqlite_open("", RW_CREATE, 0);
+    REQUIRE(mem > 0 && anon > 0);
+    REQUIRE(fname_is(mem, "main", NULL, 0));
+    REQUIRE(fname_is(anon, "main", NULL, 0));
+    REQUIRE(pion_sqlite_close(mem) == 0);
+    REQUIRE(pion_sqlite_close(anon) == 0);
+    // Closed, forged and zero handles: MISUSE, never a stale name.
+    REQUIRE(fname_is(mem, "main", NULL, 21));
+    REQUIRE(fname_is(0, "main", NULL, 21));
+    REQUIRE(fname_is(0x7FFFFFFF0001LL, "main", NULL, 21));
+
+    // Readers racing close see the name or MISUSE, nothing else (TSan / ASan cover the copy).
+    fname_race_t r;
+    memset(&r, 0, sizeof r);
+    r.db = db;
+    pthread_t th[3];
+    for (int i = 0; i < 3; i++) {
+        REQUIRE(pthread_create(&th[i], NULL, fname_reader, &r) == 0);
+    }
+    sleep_ms(5);
+    REQUIRE(pion_sqlite_close(db) == 0);
+    atomic_store(&r.stop, 1);
+    for (int i = 0; i < 3; i++) {
+        REQUIRE(pthread_join(th[i], NULL) == 0);
+    }
+    REQUIRE(atomic_load(&r.bad) == 0);
+    REQUIRE(fname_is(db, "main", NULL, 21));
+    tmp_remove_db("fname.db");
+    tmp_remove_db("fname_aux.db");
 }
 
 int main(void) {

@@ -131,6 +131,10 @@ extern "C" fn pion_fs_ops_file_close(handle : Int64) -> Int
 extern "C" fn pion_fs_ops_flock_try_exclusive(path : Ptr, path_len : Int64, nofollow : Int, create : Int) -> Int64
 extern "C" fn pion_fs_ops_flock_try_shared(path : Ptr, path_len : Int64) -> Int64
 extern "C" fn pion_fs_ops_flock_unlock(handle : Int64) -> Int
+extern "C" fn pion_fs_ops_home_dir(out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_known_dir(which : Int, out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_expand_env(s : Ptr, len : Int64, out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_probe_writable(dir : Ptr, dir_len : Int64) -> Int
 extern "C" fn pion_fs_ops_monotonic_ns() -> Int64
 extern "C" fn pion_fs_ops_strerror(code : Int, out_len : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_free(ptr : Ptr) -> Unit
@@ -1184,6 +1188,84 @@ pub fn FileLock::unlock(self : FileLock) -> Result[Unit, FsError] {
 /// `unlock` returning the raw status.
 pub fn FileLock::unlock_status(self : FileLock) -> Int {
   pion_fs_ops_flock_unlock(self.handle)
+}
+
+// ---------------------------------------------------------------------------------------------
+// User directories, environment expansion, writability probe (v0.2.0)
+// ---------------------------------------------------------------------------------------------
+
+/// A standard per-user directory (`known_dir`).
+#derive(Eq)
+pub enum KnownDir {
+  /// The home directory (`home_dir`).
+  Home
+  /// Per-user application data: `$XDG_DATA_HOME` / `~/.local/share`, macOS
+  /// `~/Library/Application Support`, Windows `FOLDERID_RoamingAppData`.
+  Data
+  /// Per-user caches: `$XDG_CACHE_HOME` / `~/.cache`, macOS `~/Library/Caches`, Windows
+  /// `FOLDERID_LocalAppData`.
+  Cache
+  /// Per-user configuration: `$XDG_CONFIG_HOME` / `~/.config`, macOS
+  /// `~/Library/Application Support`, Windows `FOLDERID_RoamingAppData`.
+  Config
+  /// Downloads: `XDG_DOWNLOAD_DIR` of `user-dirs.dirs` / `~/Downloads`, Windows
+  /// `FOLDERID_Downloads` (`Unsupported` on iOS).
+  Downloads
+  /// Temporary files: `$TMPDIR` / `/tmp` (macOS: the per-user `confstr` directory, Android
+  /// `/data/local/tmp`), Windows `GetTempPathW`.
+  Temp
+}
+
+fn known_dir_code(which : KnownDir) -> Int {
+  match which {
+    Home => 0
+    Data => 1
+    Cache => 2
+    Config => 3
+    Downloads => 4
+    Temp => 5
+  }
+}
+
+/// The user's home directory, without a trailing separator. POSIX: `HOME` when it is an
+/// absolute path, else the passwd entry of the effective user (`getpwuid_r`); Windows:
+/// `SHGetKnownFolderPath(FOLDERID_Profile)`, else `USERPROFILE`, else `HOMEDRIVE` + `HOMEPATH`.
+/// `NotFound` when nothing names one. The directory is not checked to exist.
+pub fn home_dir() -> Result[String, FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_home_dir(o.len(), o.status())
+  o.finish_string(p)
+}
+
+/// A standard per-user directory (see `KnownDir`), without a trailing separator. Relative
+/// `XDG_*` / `TMPDIR` values are ignored, as the XDG spec requires. The directory may not exist
+/// yet (create it with `mkdir_p`). Android reports only what `HOME` / `XDG_*` name
+/// (`Unsupported` without `HOME`).
+pub fn known_dir(which : KnownDir) -> Result[String, FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_known_dir(known_dir_code(which), o.len(), o.status())
+  o.finish_string(p)
+}
+
+/// Windows: `ExpandEnvironmentStringsW` (`%NAME%` references; an unknown one stays as written),
+/// grown until the whole result fits (never truncated, longer than `MAX_PATH` is fine). POSIX:
+/// returned unchanged (`$NAME` and `~` are shell syntax, not path syntax).
+pub fn expand_env(s : String) -> Result[String, FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_expand_env(str_data_ptr(s), plen(s), o.len(), o.status())
+  let _ = s.length()
+  o.finish_string(p)
+}
+
+/// `Ok` when a file can be created in directory `dir` right now. `dir` is opened no-follow (a
+/// link or reparse point is `SymlinkLoop`, a non-directory `NotDirectory`); a random
+/// `.pion-probe-*` file is created exclusively inside it and removed at once (POSIX
+/// `O_CREAT | O_EXCL | O_NOFOLLOW` + `unlink`, Windows `FILE_FLAG_DELETE_ON_CLOSE`), so nothing is
+/// left behind. A read-only directory or filesystem is `PermissionDenied`.
+pub fn probe_writable(dir : String) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_probe_writable(str_data_ptr(dir), plen(dir))
+  let _ = dir.length()
+  status_unit(rc)
 }
 
 // ---------------------------------------------------------------------------------------------

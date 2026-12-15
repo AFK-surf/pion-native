@@ -194,6 +194,43 @@ int64_t pion_fs_ops_flock_try_exclusive(const char *path, int64_t path_len, int3
 int64_t pion_fs_ops_flock_try_shared(const char *path, int64_t path_len);
 int32_t pion_fs_ops_flock_unlock(int64_t handle);
 
+// ---- User directories, environment expansion, writability probe (v0.2.0) --------------------
+// `pion_fs_ops_known_dir` selectors.
+#define PION_FS_OPS_DIR_HOME      0
+#define PION_FS_OPS_DIR_DATA      1
+#define PION_FS_OPS_DIR_CACHE     2
+#define PION_FS_OPS_DIR_CONFIG    3
+#define PION_FS_OPS_DIR_DOWNLOADS 4
+#define PION_FS_OPS_DIR_TEMP      5
+
+// The user's home directory (malloc'd, no trailing separator). POSIX: `HOME` when it is an
+// absolute path, else the passwd entry of the effective uid (`getpwuid_r`); Windows:
+// `SHGetKnownFolderPath(FOLDERID_Profile)`, else `USERPROFILE`, else `HOMEDRIVE` + `HOMEPATH`.
+// PION_FS_OPS_E_NOT_FOUND when nothing names one. The directory is not required to exist.
+void *pion_fs_ops_home_dir(int64_t *out_len, int32_t *out_status);
+// A standard per-user directory (malloc'd, no trailing separator; it may not exist yet):
+//   Linux / BSD (XDG): Data `$XDG_DATA_HOME` | `~/.local/share`, Cache `$XDG_CACHE_HOME` | `~/.cache`,
+//     Config `$XDG_CONFIG_HOME` | `~/.config` (relative XDG values are ignored, as the spec says),
+//     Downloads `XDG_DOWNLOAD_DIR` of `<config>/user-dirs.dirs` | `~/Downloads`, Temp `$TMPDIR` | `/tmp`.
+//   macOS: Data and Config `~/Library/Application Support`, Cache `~/Library/Caches`, Downloads
+//     `~/Downloads`, Temp `$TMPDIR` | `confstr(_CS_DARWIN_USER_TEMP_DIR)`. iOS: Downloads is UNSUPPORTED.
+//   Windows: Data and Config FOLDERID_RoamingAppData, Cache FOLDERID_LocalAppData, Downloads
+//     FOLDERID_Downloads (all `SHGetKnownFolderPath`), Temp `GetTempPathW`.
+//   Android: only what `HOME` / `XDG_*` name (UNSUPPORTED without `HOME`); Temp `$TMPDIR` | `/data/local/tmp`.
+// An unknown selector is PION_FS_OPS_E_INVALID_INPUT.
+void *pion_fs_ops_known_dir(int32_t which, int64_t *out_len, int32_t *out_status);
+// Windows: `ExpandEnvironmentStringsW` (`%NAME%` references; an unknown one stays as written),
+// buffer grown to the size it reports until the result fits (never truncated; results longer than
+// MAX_PATH are fine). POSIX: no expansion at all, the input comes back unchanged (no `$NAME` / `~`
+// handling: that is shell syntax, not path syntax). Empty input gives an empty result.
+void *pion_fs_ops_expand_env(const char *s, int64_t len, int64_t *out_len, int32_t *out_status);
+// 0 when a file can be created in directory `dir` right now. `dir` is opened no-follow (a link,
+// or a reparse point on Windows, is PION_FS_OPS_E_SYMLINK_LOOP; a non-directory NOT_DIR); a random
+// `.pion-probe-*` name is created exclusively inside it (POSIX `O_CREAT | O_EXCL | O_NOFOLLOW` and
+// unlinked at once; Windows `CREATE_NEW | FILE_FLAG_DELETE_ON_CLOSE`), so nothing is left behind.
+// A read-only directory or filesystem is PION_FS_OPS_E_PERMISSION.
+int32_t pion_fs_ops_probe_writable(const char *dir, int64_t dir_len);
+
 // ---- Misc ------------------------------------------------------------------------------------
 int64_t pion_fs_ops_monotonic_ns(void);
 // Human-readable message for a status code (malloc'd, free with pion_fs_ops_free).

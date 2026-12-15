@@ -25,7 +25,8 @@ else
   OPUS_FLAGS=$(pkg-config --cflags --libs opus 2>/dev/null || echo "-lopus")
   ZSTD_FLAGS=$(pkg-config --cflags --libs libzstd 2>/dev/null || echo "-lzstd")
 fi
-KEYRING_FLAGS=""
+# keyring: `dlopen` (libsecret for legacy migration, loaded at run time) off Apple.
+KEYRING_FLAGS="-ldl"
 # netwatch: libresolv (system DNS servers) on macOS.
 NETWATCH_FLAGS=""
 # audio_loopback: Core Audio + the Objective-C runtime on macOS; `dlopen` (libpulse is
@@ -74,6 +75,49 @@ run_one() { # pkg variant flags...
   fi
 }
 
+# sqlite link modes (v0.4.0). `native/pion_sqlite_amalgamation.c` is compiled once at -O0 (with the
+# Android flags of `[link.android]`) as "the" SQLite copy of the process. embedded: the bridge
+# (`PION_SQLITE_BUNDLED`) links that copy and no system library. external: the amalgamation unit
+# built with `-DPION_SQLITE_EXTERNAL` must define no symbol, and the bridge runs against a copy the
+# "host" provides (that object) and against the system library. conflict: two copies in one link
+# must fail, which is what the external mode exists to avoid.
+sqlite_link_modes() {
+  bin="$WORK/sqlite_link"
+  log="$bin.log"
+  src="$ROOT/packages/sqlite/native"
+  defs="-DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5 -DSQLITE_TEMP_STORE=3 -DHAVE_USLEEP=1"
+  extra="-lm -lpthread"
+  if [ "$OS" != Darwin ]; then
+    extra="$extra -ldl"
+  fi
+  strict="-std=c11 -O2 -Wall -Wextra -Werror"
+  # shellcheck disable=SC2086 # word-split flag lists on purpose
+  if {
+    $CC -std=c11 -O0 -w $defs -c "$src/pion_sqlite_amalgamation.c" -o "$bin.copy.o" &&
+      $CC $strict -DPION_SQLITE_BUNDLED -DPION_SQLITE_EXTERNAL -c "$src/pion_sqlite_amalgamation.c" -o "$bin.ext.o" &&
+      if nm "$bin.ext.o" 2>/dev/null | grep -q sqlite3_; then echo "external unit defines sqlite3_ symbols"; false; fi &&
+      $CC $strict -DPION_SQLITE_BUNDLED -c "$src/pion_sqlite.c" -o "$bin.bridge.o" &&
+      $CC $strict -DPION_SQLITE_BUNDLED -DPION_SQLITE_EXTERNAL -c "$src/pion_sqlite.c" -o "$bin.bridge_ext.o" &&
+      $CC $strict -c "$src/pion_sqlite_test.c" -o "$bin.test.o" &&
+      echo "== embedded" && $CC "$bin.bridge.o" "$bin.test.o" "$bin.copy.o" $extra -o "$bin.embedded" &&
+      "$bin.embedded" &&
+      echo "== external, host copy" && $CC "$bin.bridge_ext.o" "$bin.ext.o" "$bin.test.o" "$bin.copy.o" $extra -o "$bin.external" &&
+      "$bin.external" &&
+      echo "== external, system library" && $CC "$bin.bridge_ext.o" "$bin.ext.o" "$bin.test.o" -lsqlite3 $extra -o "$bin.external_sys" &&
+      "$bin.external_sys" &&
+      echo "== conflict" && if $CC "$bin.bridge.o" "$bin.test.o" "$bin.copy.o" "$bin.copy.o" $extra -o "$bin.dup" 2>"$bin.dup.log"; then
+        echo "two SQLite copies linked without a duplicate-symbol error"; false
+      else
+        grep -c sqlite3_ "$bin.dup.log" | sed 's/^/duplicate-symbol lines: /'
+      fi
+  } >"$log" 2>&1; then
+    echo "ok   sqlite link-modes: embedded + external (host copy, system) + conflict refused"
+  else
+    echo "FAIL sqlite link-modes" >"$bin.failed"
+    echo "FAIL sqlite link-modes"
+  fi
+}
+
 T0=$(date +%s)
 pids=""
 for pkg in $PKGS; do
@@ -84,6 +128,12 @@ for pkg in $PKGS; do
   run_one "$pkg" tsan -O1 -g -fsanitize=thread &
   pids="$pids $!"
 done
+case " $PKGS " in
+  *" sqlite "*)
+    sqlite_link_modes &
+    pids="$pids $!"
+    ;;
+esac
 for p in $pids; do
   wait "$p"
 done

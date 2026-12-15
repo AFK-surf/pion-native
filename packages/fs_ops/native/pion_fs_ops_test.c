@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1345,6 +1346,276 @@ static void test_messages_and_handles_table(void) {
     CHECK_EQ(pion_fs_ops_remove(L(d), 1), 0);
 }
 
+// ---- v0.2.0: user directories, environment expansion, writability probe ----------------------
+
+// The result of a (ptr, out_len, out_status) call as a NUL-terminated string compared with `want`
+// (NULL: expect failure with status `want_st`).
+static int str_result_eq(char *p, int64_t n, int32_t st, const char *want, int32_t want_st) {
+    int ok;
+    if (want == NULL) {
+        ok = p == NULL && st == want_st;
+    } else {
+        ok = p != NULL && st == 0 && (size_t)n == strlen(want) && memcmp(p, want, (size_t)n) == 0 && p[n] == 0;
+    }
+    if (!ok) {
+        fprintf(stderr, "  got %s%.*s%s (status %d), want %s (status %d)\n", p ? "\"" : "", p ? (int)n : 4,
+                p ? p : "NULL", p ? "\"" : "", (int)st, want ? want : "NULL", (int)want_st);
+    }
+    pion_fs_ops_free(p);
+    return ok;
+}
+
+static int known_eq(int32_t which, const char *want, int32_t want_st) {
+    int64_t n = -1;
+    int32_t st = 1;
+    char *p = (char *)pion_fs_ops_known_dir(which, &n, &st);
+    return str_result_eq(p, n, st, want, want_st);
+}
+
+static int home_eq(const char *want) {
+    int64_t n = -1;
+    int32_t st = 1;
+    char *p = (char *)pion_fs_ops_home_dir(&n, &st);
+    return str_result_eq(p, n, st, want, 0);
+}
+
+static void save_env(const char *name, char **slot) {
+    const char *v = getenv(name);
+    *slot = v != NULL ? strdup(v) : NULL;
+}
+
+static void restore_env(const char *name, char *saved) {
+    if (saved != NULL) {
+        setenv(name, saved, 1);
+        free(saved);
+    } else {
+        unsetenv(name);
+    }
+}
+
+static int count_entries(const char *dir) {
+    int64_t n = 0;
+    int32_t st = -1;
+    void *p = pion_fs_ops_read_dir(L(dir), 0, &n, &st);
+    if (p == NULL || st != 0) {
+        return -1;
+    }
+    int count = 0;
+    for (int64_t at = 0; at + PION_FS_OPS_DIRENT_HEADER <= n;) {
+        int32_t nl = 0;
+        memcpy(&nl, (char *)p + at, 4);
+        at += PION_FS_OPS_DIRENT_HEADER + nl + 1;
+        count++;
+    }
+    pion_fs_ops_free(p);
+    return count;
+}
+
+static void test_user_dirs(void) {
+    static const char *names[] = {"HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "TMPDIR"};
+    char *saved[5];
+    for (int i = 0; i < 5; i++) {
+        save_env(names[i], &saved[i]);
+    }
+    char d[600], h[700], want[900], cfg[800], dirs[900];
+    tmpdir(d, sizeof d);
+    join(h, sizeof h, d, "home");
+
+    // HOME: absolute, trailing separators dropped.
+    cat3(want, sizeof want, h, "//", "");
+    setenv("HOME", want, 1);
+    CHECK(home_eq(h));
+    setenv("HOME", "/", 1);
+    CHECK(home_eq("/"));
+    // A relative or empty HOME, or none at all, falls back to the passwd entry (getpwuid_r).
+    struct passwd *pw = getpwuid(geteuid());
+    if (pw != NULL && pw->pw_dir != NULL && pw->pw_dir[0] == '/') {
+        char pwd_home[600];
+        size_t pn = strlen(pw->pw_dir);
+        while (pn > 1 && pw->pw_dir[pn - 1] == '/') {
+            pn--;
+        }
+        if (pn < sizeof pwd_home) {
+            memcpy(pwd_home, pw->pw_dir, pn);
+            pwd_home[pn] = 0;
+            setenv("HOME", "relative/home", 1);
+            CHECK(home_eq(pwd_home));
+            setenv("HOME", "", 1);
+            CHECK(home_eq(pwd_home));
+            unsetenv("HOME");
+            CHECK(home_eq(pwd_home));
+            CHECK(known_eq(PION_FS_OPS_DIR_HOME, pwd_home, 0));
+        }
+    }
+
+    setenv("HOME", h, 1);
+    unsetenv("XDG_DATA_HOME");
+    unsetenv("XDG_CACHE_HOME");
+    unsetenv("XDG_CONFIG_HOME");
+    CHECK(known_eq(PION_FS_OPS_DIR_HOME, h, 0));
+#if defined(__APPLE__)
+    join(want, sizeof want, h, "Library/Application Support");
+    CHECK(known_eq(PION_FS_OPS_DIR_DATA, want, 0));
+    CHECK(known_eq(PION_FS_OPS_DIR_CONFIG, want, 0));
+    join(want, sizeof want, h, "Library/Caches");
+    CHECK(known_eq(PION_FS_OPS_DIR_CACHE, want, 0));
+    join(want, sizeof want, h, "Downloads");
+    CHECK(known_eq(PION_FS_OPS_DIR_DOWNLOADS, want, 0));
+    (void)cfg;
+    (void)dirs;
+#else
+    join(want, sizeof want, h, ".local/share");
+    CHECK(known_eq(PION_FS_OPS_DIR_DATA, want, 0));
+    join(want, sizeof want, h, ".cache");
+    CHECK(known_eq(PION_FS_OPS_DIR_CACHE, want, 0));
+    join(want, sizeof want, h, ".config");
+    CHECK(known_eq(PION_FS_OPS_DIR_CONFIG, want, 0));
+    join(want, sizeof want, h, "Downloads");
+    CHECK(known_eq(PION_FS_OPS_DIR_DOWNLOADS, want, 0)); // no user-dirs.dirs
+
+    // Absolute XDG values win (trailing separators dropped); relative ones are ignored.
+    setenv("XDG_DATA_HOME", "/xdg/data/", 1);
+    CHECK(known_eq(PION_FS_OPS_DIR_DATA, "/xdg/data", 0));
+    setenv("XDG_CACHE_HOME", "rel/cache", 1);
+    join(want, sizeof want, h, ".cache");
+    CHECK(known_eq(PION_FS_OPS_DIR_CACHE, want, 0));
+    setenv("XDG_CACHE_HOME", "/xdg/cache", 1);
+    CHECK(known_eq(PION_FS_OPS_DIR_CACHE, "/xdg/cache", 0));
+
+    // Downloads from user-dirs.dirs under the config directory.
+    join(cfg, sizeof cfg, d, "cfg");
+    CHECK_EQ(pion_fs_ops_mkdir(L(cfg), 0700, 1), 0);
+    setenv("XDG_CONFIG_HOME", cfg, 1);
+    CHECK(known_eq(PION_FS_OPS_DIR_CONFIG, cfg, 0));
+    join(dirs, sizeof dirs, cfg, "user-dirs.dirs");
+    const char *f1 = "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\n  XDG_DOWNLOAD_DIR=\"$HOME/My \\\"Dl\\\"/\"\n";
+    CHECK_EQ(write_plain(dirs, f1, strlen(f1), 0600), 0);
+    cat3(want, sizeof want, h, "/My \"Dl\"", "");
+    CHECK(known_eq(PION_FS_OPS_DIR_DOWNLOADS, want, 0));
+    const char *f2 = "XDG_DOWNLOAD_DIR=\"/srv/downloads\"\n";
+    CHECK_EQ(write_plain(dirs, f2, strlen(f2), 0600), 0);
+    CHECK(known_eq(PION_FS_OPS_DIR_DOWNLOADS, "/srv/downloads", 0));
+    const char *f3 = "XDG_DOWNLOAD_DIR=\"$HOME\"\n"; // disabled: the default
+    CHECK_EQ(write_plain(dirs, f3, strlen(f3), 0600), 0);
+    join(want, sizeof want, h, "Downloads");
+    CHECK(known_eq(PION_FS_OPS_DIR_DOWNLOADS, want, 0));
+    const char *f4 = "XDG_DOWNLOAD_DIR=\"relative/dl\"\n"; // not a usable value: the default
+    CHECK_EQ(write_plain(dirs, f4, strlen(f4), 0600), 0);
+    CHECK(known_eq(PION_FS_OPS_DIR_DOWNLOADS, want, 0));
+#endif
+
+    // Temp: an absolute TMPDIR, else the platform default.
+    setenv("TMPDIR", "/var/tmp/x//", 1);
+    CHECK(known_eq(PION_FS_OPS_DIR_TEMP, "/var/tmp/x", 0));
+    setenv("TMPDIR", "relative", 1);
+#if defined(__APPLE__)
+    {
+        int64_t n = 0;
+        int32_t st = -1;
+        char *p = (char *)pion_fs_ops_known_dir(PION_FS_OPS_DIR_TEMP, &n, &st);
+        CHECK(p != NULL && st == 0 && n > 0 && p[0] == '/');
+        pion_fs_ops_free(p);
+    }
+#else
+    CHECK(known_eq(PION_FS_OPS_DIR_TEMP, "/tmp", 0));
+#endif
+    CHECK(known_eq(-1, NULL, PION_FS_OPS_E_INVALID_INPUT));
+    CHECK(known_eq(6, NULL, PION_FS_OPS_E_INVALID_INPUT));
+
+    for (int i = 0; i < 5; i++) {
+        restore_env(names[i], saved[i]);
+    }
+}
+
+static void test_expand_env(void) {
+    // POSIX: no expansion, byte-for-byte identity (including what would be Windows syntax).
+    static const char *inputs[] = {"%USERPROFILE%\\AppData", "$HOME/x", "~/x", "plain"};
+    for (size_t i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+        int64_t n = -1;
+        int32_t st = 1;
+        char *p = (char *)pion_fs_ops_expand_env(L(inputs[i]), &n, &st);
+        CHECK(str_result_eq(p, n, st, inputs[i], 0));
+    }
+    int64_t n = -1;
+    int32_t st = 1;
+    char *p = (char *)pion_fs_ops_expand_env("", 0, &n, &st);
+    CHECK(str_result_eq(p, n, st, "", 0));
+    p = (char *)pion_fs_ops_expand_env("a\0b", 3, &n, &st);
+    CHECK(str_result_eq(p, n, st, NULL, PION_FS_OPS_E_INVALID_INPUT));
+    p = (char *)pion_fs_ops_expand_env(NULL, 0, &n, &st);
+    CHECK(str_result_eq(p, n, st, NULL, PION_FS_OPS_E_INVALID_INPUT));
+}
+
+typedef struct probe_arg {
+    const char *dir;
+    int bad;
+} probe_arg_t;
+
+static void *probe_worker(void *p) {
+    probe_arg_t *a = (probe_arg_t *)p;
+    for (int i = 0; i < 64; i++) {
+        if (pion_fs_ops_probe_writable(L(a->dir)) != 0) {
+            a->bad++;
+        }
+    }
+    return NULL;
+}
+
+static void test_probe_writable(void) {
+    char d[600], sub[700], link[700], linkslash[700], file[700], ro[700], missing[700];
+    tmpdir(d, sizeof d);
+    join(sub, sizeof sub, d, "w");
+    CHECK_EQ(pion_fs_ops_mkdir(L(sub), 0700, 0), 0);
+
+    CHECK_EQ(pion_fs_ops_probe_writable(L(sub)), 0);
+    CHECK_EQ(count_entries(sub), 0); // zero residue
+    cat3(linkslash, sizeof linkslash, sub, "///", "");
+    CHECK_EQ(pion_fs_ops_probe_writable(L(linkslash)), 0);
+    CHECK_EQ(count_entries(sub), 0);
+
+    // Concurrent probes never collide and leave nothing behind.
+    pthread_t th[4];
+    probe_arg_t args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i].dir = sub;
+        args[i].bad = 0;
+        CHECK_EQ(pthread_create(&th[i], NULL, probe_worker, &args[i]), 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(th[i], NULL);
+        CHECK_EQ(args[i].bad, 0);
+    }
+    CHECK_EQ(count_entries(sub), 0);
+
+    // A link to a writable directory is refused (also with a trailing separator) and the target
+    // stays untouched.
+    join(link, sizeof link, d, "link");
+    CHECK_EQ(symlink(sub, link), 0);
+    CHECK_EQ(pion_fs_ops_probe_writable(L(link)), PION_FS_OPS_E_SYMLINK_LOOP);
+    cat3(linkslash, sizeof linkslash, link, "/", "");
+    CHECK_EQ(pion_fs_ops_probe_writable(L(linkslash)), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(count_entries(sub), 0);
+
+    join(file, sizeof file, d, "file");
+    CHECK_EQ(write_plain(file, "x", 1, 0600), 0);
+    CHECK_EQ(pion_fs_ops_probe_writable(L(file)), PION_FS_OPS_E_NOT_DIR);
+    join(missing, sizeof missing, d, "missing");
+    CHECK_EQ(pion_fs_ops_probe_writable(L(missing)), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_probe_writable("", 0), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_probe_writable("a\0b", 3), PION_FS_OPS_E_INVALID_INPUT);
+
+    // A read-only directory: PERMISSION and nothing created (root bypasses mode bits).
+    join(ro, sizeof ro, d, "ro");
+    CHECK_EQ(pion_fs_ops_mkdir(L(ro), 0700, 0), 0);
+    CHECK_EQ(chmod(ro, 0500), 0);
+    if (geteuid() != 0) {
+        CHECK_EQ(pion_fs_ops_probe_writable(L(ro)), PION_FS_OPS_E_PERMISSION);
+    }
+    CHECK_EQ(count_entries(ro), 0);
+    CHECK_EQ(chmod(ro, 0700), 0);
+    CHECK_EQ(count_entries(d), 4); // w, link, file, ro: no probe left anywhere
+}
+
 int main(void) {
     const char *t = getenv("TMPDIR");
     char tmpl[sizeof g_base];
@@ -1384,6 +1655,9 @@ int main(void) {
     test_non_utf8_paths();
 #endif
     test_messages_and_handles_table();
+    test_user_dirs();
+    test_expand_env();
+    test_probe_writable();
 
     CHECK_EQ(pion_fs_ops_remove(L(g_base), 1), 0);
     if (g_failures != 0) {

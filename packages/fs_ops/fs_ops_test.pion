@@ -12,6 +12,7 @@ extern "C" fn pion_fs_ops_test_mkfifo(path : Ptr) -> Int
 extern "C" fn pion_fs_ops_test_geteuid() -> Int
 extern "C" fn pion_fs_ops_test_platform() -> Int
 extern "C" fn pion_fs_ops_test_umask(mask : Int) -> Int
+extern "C" fn pion_fs_ops_test_getenv(name : Ptr, out_len : Ptr) -> Ptr
 
 fn expect(cond : Bool, msg : String) -> Unit {
   if !cond {
@@ -861,4 +862,107 @@ test "review regressions: trailing separators, ghost writes, planted rotation li
   expect(text(ok_or_panic(read_file(dir + "/plain.txt", max_bytes=1099511627776L), "huge limit")) == "ok", "clamped")
   cleanup(dir)
   cleanup(outside)
+}
+
+fn getenv_opt(name : String) -> Option[String] {
+  let out_len = Bytes::new(8)
+  let p = pion_fs_ops_test_getenv(str_data_ptr(name), bytes_data_ptr(out_len))
+  let _ = name.length()
+  if ptr_is_null(p) {
+    return None
+  }
+  let n = out_len.read_i64_le(0)
+  let v = if n > 0L {
+    bytes_from_ptr(p, n.to_int())
+  } else {
+    Bytes::new(0)
+  }
+  pion_fs_ops_test_free(p)
+  let sb = StringBuilder::with_capacity(v.length())
+  sb.write_bytes(v)
+  Some(sb.to_string())
+}
+
+fn is_absolute_dir(p : String) -> Bool {
+  if is_windows() {
+    p.length() >= 3 && (!p.ends_with("\\") || p.ends_with(":\\"))
+  } else {
+    p.starts_with("/") && (p == "/" || !p.ends_with("/"))
+  }
+}
+
+test "home_dir, known_dir and expand_env" {
+  let home = ok_or_panic(home_dir(), "home_dir")
+  expect(is_absolute_dir(home), "home is absolute without a trailing separator: " + home)
+  if !is_windows() {
+    match getenv_opt("HOME") {
+      Some(h) =>
+      if h.starts_with("/") && !h.ends_with("/") {
+        expect(home == h, "home follows HOME")
+      }
+      None => ()
+    }
+  }
+  expect(ok_or_panic(known_dir(KnownDir::Home), "known Home") == home, "Home == home_dir")
+  let dirs = [KnownDir::Data, KnownDir::Cache, KnownDir::Config, KnownDir::Downloads, KnownDir::Temp]
+  for d in dirs {
+    let p = ok_or_panic(known_dir(d), "known_dir")
+    expect(is_absolute_dir(p), "known dir is absolute: " + p)
+    expect(p != home, "known dir is not the home itself")
+  }
+  if is_macos() {
+    expect(ok_or_panic(known_dir(KnownDir::Cache), "cache") == home + "/Library/Caches", "macOS cache")
+  }
+  if is_linux() {
+    match getenv_opt("XDG_CACHE_HOME") {
+      Some(_) => ()
+      None => expect(ok_or_panic(known_dir(KnownDir::Cache), "cache") == home + "/.cache", "XDG cache default")
+    }
+  }
+  // Windows expands %NAME%; POSIX returns the input unchanged.
+  let sb = StringBuilder::new()
+  for _ in 0..<600 {
+    sb.write_string("abcdefgh")
+  }
+  let long = sb.to_string()
+  let inputs = ["%PION_FS_OPS_NO_SUCH_VAR%\\x", "$HOME/x", "", long + "%PION_FS_OPS_NO_SUCH_VAR%"]
+  for s in inputs {
+    expect(ok_or_panic(expand_env(s), "expand_env") == s, "unknown references and POSIX input stay as written")
+  }
+  if is_windows() {
+    let root = ok_or_panic(expand_env("%SystemRoot%"), "SystemRoot")
+    expect(!root.contains("%") && root.length() >= 3, "SystemRoot expanded")
+    let big = ok_or_panic(expand_env(long + "%SystemRoot%"), "long expansion")
+    expect(big == long + root, "expansion past MAX_PATH is not truncated")
+  }
+  expect_err(expand_env("a\u{0}b"), FsError::InvalidInput, "embedded NUL")
+}
+
+test "probe_writable leaves nothing and refuses links" {
+  let dir = tmp_dir()
+  let w = dir + "/w"
+  ok_or_panic(mkdir_mode(w, 448), "mkdir w")
+  for _ in 0..<16 {
+    ok_or_panic(probe_writable(w), "probe")
+  }
+  ok_or_panic(probe_writable(w + "//"), "probe with trailing separators")
+  expect(ok_or_panic(read_dir(w), "list w").length() == 0, "zero residue")
+  ok_or_panic(write_file_atomic(dir + "/file", b("x")), "file")
+  expect_err(probe_writable(dir + "/file"), FsError::NotDirectory, "file")
+  expect_err(probe_writable(dir + "/missing"), FsError::NotFound, "missing")
+  expect_err(probe_writable(""), FsError::InvalidInput, "empty")
+  if !is_windows() {
+    ok_or_panic(symlink(w, dir + "/link"), "link")
+    expect_err(probe_writable(dir + "/link"), FsError::SymlinkLoop, "link")
+    expect_err(probe_writable(dir + "/link/"), FsError::SymlinkLoop, "link/")
+    ok_or_panic(mkdir_mode(dir + "/ro", 448), "mkdir ro")
+    ok_or_panic(chmod(dir + "/ro", 320), "chmod 0500")
+    if pion_fs_ops_test_geteuid() != 0 {
+      expect_err(probe_writable(dir + "/ro"), FsError::PermissionDenied, "read-only dir")
+    }
+    expect(ok_or_panic(read_dir(dir + "/ro"), "list ro").length() == 0, "nothing in ro")
+    ok_or_panic(chmod(dir + "/ro", 448), "chmod back")
+  }
+  expect(ok_or_panic(read_dir(w), "list w again").length() == 0, "still empty")
+  cleanup(dir)
 }

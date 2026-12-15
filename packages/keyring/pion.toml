@@ -1,14 +1,14 @@
 [package]
 name = "keyring"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
-description = "OS secret storage for Pion without UI dependencies: macOS / iOS Keychain, Windows Credential Manager, Android Keystore (JNI) and a private 0600 atomic file backend, with biometric access-policy slots"
+description = "OS secret storage for Pion without UI dependencies: macOS / iOS Keychain, Windows Credential Manager, Android Keystore (JNI) and a private 0600 atomic file backend, with biometric access-policy slots, plus verified migration of legacy credentials (libsecret, DPAPI files, the macOS login keychain, Android Keystore aliases)"
 
 [dependencies]
 
 [link.linux]
 c_sources = ["native/pion_keyring.c"]
-libs = ["pthread"]
+libs = ["pthread", "dl"]
 
 [link.macos]
 c_sources = ["native/pion_keyring.c"]

@@ -66,6 +66,7 @@ extern "C" fn pion_sqlite_free(ptr : Ptr) -> Unit
 extern "C" fn pion_sqlite_monotonic_ns() -> Int64
 extern "C" fn pion_sqlite_libversion_number() -> Int
 extern "C" fn pion_sqlite_libversion(out_len : Ptr) -> Ptr
+extern "C" fn pion_sqlite_db_filename(db : Int64, schema : Ptr, schema_len : Int, out_len : Ptr, out_rc : Ptr) -> Ptr
 extern "C" fn pion_sqlite_interrupt(db : Int64) -> Int
 extern "C" fn pion_sqlite_set_yield(db : Int64, waiting : Int) -> Int
 extern "C" fn pion_sqlite_drain_commits(db : Int64, out_rc : Ptr) -> Int64
@@ -374,6 +375,31 @@ pub fn Db::last_insert_rowid(self : Db) -> Result[Int64, SqliteError] {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
   Ok(id)
+}
+
+/// The file of database `schema` (`"main"`, `"temp"` or an `ATTACH` name, case-insensitive), as
+/// SQLite resolved it (`sqlite3_db_filename`). `None` when it has no file — `:memory:`, a
+/// temporary or anonymous (`""`) database, a schema that is not attached — and for a closed
+/// handle or a schema holding a NUL byte.
+pub fn Db::db_filename(self : Db, schema : String = "main") -> Option[String] {
+  let sbytes = schema.to_bytes()
+  if bytes_has_nul(sbytes) {
+    return None
+  }
+  let out_len = Bytes::new(8)
+  let rc_buf = Bytes::new(4)
+  let p = pion_sqlite_db_filename(
+    self.handle,
+    schema.as_cstr(),
+    sbytes.length(),
+    bytes_data_ptr(out_len),
+    bytes_data_ptr(rc_buf),
+  )
+  let _ = schema.length()
+  if ptr_is_null(p) {
+    return None
+  }
+  Some(bytes_to_str(take_c_bytes(p, out_len)))
 }
 
 pub fn Db::autocommit(self : Db) -> Result[Bool, SqliteError] {

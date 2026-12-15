@@ -41,6 +41,27 @@ extern "C" fn pion_audio_loopback_read_f32(h : Int64, out : Ptr, out_len : Int64
 extern "C" fn pion_audio_loopback_read_i16(h : Int64, out : Ptr, out_len : Int64, timeout_ms : Int) -> Int
 extern "C" fn pion_audio_loopback_stats(h : Int64, out : Ptr) -> Int
 extern "C" fn pion_audio_loopback_close(h : Int64) -> Int
+extern "C" fn pion_audio_loopback_open_ex(
+  sample_rate : Int,
+  channels : Int,
+  frame_ms : Int,
+  ring_ms : Int,
+  exclude_self : Int,
+  timeout_ms : Int,
+  cancel : Int64,
+) -> Int64
+extern "C" fn pion_audio_loopback_cancel_new() -> Int64
+extern "C" fn pion_audio_loopback_cancel(token : Int64) -> Int
+extern "C" fn pion_audio_loopback_cancel_state(token : Int64) -> Int
+extern "C" fn pion_audio_loopback_cancel_free(token : Int64) -> Int
+extern "C" fn pion_audio_loopback_inject_buffers(
+  h : Int64,
+  fmt : Int,
+  nbuf : Int,
+  data : Ptr,
+  channels : Ptr,
+  bytes : Ptr,
+) -> Int
 
 /// Longest ring a stream may keep (ms).
 pub let MAX_RING_MS : Int = 5000
@@ -59,6 +80,20 @@ let E_DEVICE_UNAVAILABLE : Int = -8
 let E_NOMEM : Int = -9
 let E_TABLE_FULL : Int = -10
 let E_INTERNAL : Int = -11
+
+/// The backend did not become ready within the open's timeout (v0.2.0; `LoopbackError::Other`).
+pub let E_TIMED_OUT : Int = -12
+
+/// The open's `OpenCancel` was cancelled (v0.2.0; `LoopbackError::Other`).
+pub let E_CANCELLED : Int = -13
+
+/// `exclude_self_pid` was asked for but this process's own audio object cannot be found (macOS
+/// process taps): the capture is refused rather than silently including this process (v0.2.0;
+/// `LoopbackError::Other`).
+pub let E_SELF_UNAVAILABLE : Int = -14
+
+/// How long `LoopbackStream::open` lets the backend take to become ready (ms).
+pub let OPEN_TIMEOUT_MS : Int = 500
 
 let STATS_LEN : Int = 8
 
@@ -151,6 +186,21 @@ pub fn LoopbackError::status(self : LoopbackError) -> Int {
   }
 }
 
+/// The backend did not become ready in time (`Other(E_TIMED_OUT)`).
+pub fn LoopbackError::is_timed_out(self : LoopbackError) -> Bool {
+  self == LoopbackError::Other(E_TIMED_OUT)
+}
+
+/// The open was cancelled through its `OpenCancel` (`Other(E_CANCELLED)`).
+pub fn LoopbackError::is_cancelled(self : LoopbackError) -> Bool {
+  self == LoopbackError::Other(E_CANCELLED)
+}
+
+/// This process could not be left out of the capture (`Other(E_SELF_UNAVAILABLE)`).
+pub fn LoopbackError::is_self_unavailable(self : LoopbackError) -> Bool {
+  self == LoopbackError::Other(E_SELF_UNAVAILABLE)
+}
+
 /// Human-readable description.
 pub fn LoopbackError::message(self : LoopbackError) -> String {
   match self {
@@ -165,7 +215,16 @@ pub fn LoopbackError::message(self : LoopbackError) -> String {
     NoMemory => "memory allocation failed"
     TableFull => "too many open loopback streams"
     Internal => "internal audio system error"
-    Other(code) => "audio loopback error " + code.to_string()
+    Other(code) =>
+    if code == E_TIMED_OUT {
+      "audio backend did not become ready in time"
+    } else if code == E_CANCELLED {
+      "loopback open was cancelled"
+    } else if code == E_SELF_UNAVAILABLE {
+      "this process cannot be excluded from the capture"
+    } else {
+      "audio loopback error " + code.to_string()
+    }
   }
 }
 
@@ -326,7 +385,9 @@ fn stream_from(h : Int64, config : LoopbackConfig) -> Result[LoopbackStream, Loo
 /// Starts capturing what the system plays. On macOS the first open shows the system
 /// audio recording prompt (the host app needs `NSAudioCaptureUsageDescription`); while the
 /// permission is missing or pending, `open` returns `PermissionDenied` after waiting up to 1 s
-/// for the tap to start.
+/// for the tap to start. With `exclude_self_pid` on macOS, a process whose own audio object
+/// cannot be found gets `Other(E_SELF_UNAVAILABLE)`, never a capture that includes it. Since
+/// v0.2.0 the backend gets `OPEN_TIMEOUT_MS` to become ready (`open_with` to choose).
 pub fn LoopbackStream::open(config : LoopbackConfig) -> Result[LoopbackStream, LoopbackError] {
   let h = pion_audio_loopback_open(
     config.sample_rate,
@@ -334,6 +395,80 @@ pub fn LoopbackStream::open(config : LoopbackConfig) -> Result[LoopbackStream, L
     config.frame_ms,
     config.ring_capacity_ms,
     flag(config.exclude_self_pid),
+  )
+  stream_from(h, config)
+}
+
+/// A way to give up a pending `LoopbackStream::open_with` from another thread (v0.2.0). Tokens
+/// live in a fixed native table (`free` releases one; at most 256 exist at once): a cancelled
+/// or freed token can never touch memory, only fail with `BadHandle`.
+pub val struct OpenCancel {
+  priv token : Int64
+}
+
+/// A fresh, not yet cancelled token (`TableFull` when 256 are in use).
+pub fn OpenCancel::new() -> Result[OpenCancel, LoopbackError] {
+  let t = pion_audio_loopback_cancel_new()
+  if t <= 0L {
+    return Err(error_from_status(t.to_int()))
+  }
+  Ok(OpenCancel::{ token: t })
+}
+
+/// Cancels the token: an open using it returns `Other(E_CANCELLED)` within one 10 ms wait slice,
+/// after releasing everything it created. Idempotent.
+pub fn OpenCancel::cancel(self : OpenCancel) -> Result[Unit, LoopbackError] {
+  let rc = pion_audio_loopback_cancel(self.token)
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+/// Whether `cancel` was called (`BadHandle` once freed).
+pub fn OpenCancel::is_cancelled(self : OpenCancel) -> Result[Bool, LoopbackError] {
+  let rc = pion_audio_loopback_cancel_state(self.token)
+  if rc < 0 {
+    return Err(error_from_status(rc))
+  }
+  Ok(rc == 1)
+}
+
+/// Releases the token (later uses: `BadHandle`).
+pub fn OpenCancel::free(self : OpenCancel) -> Result[Unit, LoopbackError] {
+  let rc = pion_audio_loopback_cancel_free(self.token)
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+/// `open` with a limit and a way to give up (v0.2.0). `timeout_ms` (1..=`MAX_TIMEOUT_MS`, or -1
+/// for none) bounds how long the backend may take to become ready: on Linux the whole
+/// PulseAudio handshake, so a server that does not answer gives `Other(E_TIMED_OUT)` instead of
+/// blocking; macOS keeps its 1 s permission check and Windows initializes synchronously.
+/// `cancel` stops a pending open from another thread (`Other(E_CANCELLED)`); every backend
+/// checks it before it starts. A failed open leaves nothing behind (no thread, connection,
+/// tap or device).
+pub fn LoopbackStream::open_with(
+  config : LoopbackConfig,
+  timeout_ms~ : Int = 500,
+  cancel~ : Option[OpenCancel] = None,
+) -> Result[LoopbackStream, LoopbackError] {
+  let token = match cancel {
+    Some(c) => c.token
+    None => 0L
+  }
+  let h = pion_audio_loopback_open_ex(
+    config.sample_rate,
+    config.channels,
+    config.frame_ms,
+    config.ring_capacity_ms,
+    flag(config.exclude_self_pid),
+    timeout_ms,
+    token,
   )
   stream_from(h, config)
 }
@@ -448,6 +583,62 @@ pub fn LoopbackStream::synthetic_feed(self : LoopbackStream, frames : Int) -> Re
 pub fn LoopbackStream::inject_f32(self : LoopbackStream, data : Bytes, frames : Int) -> Result[Int, LoopbackError] {
   let rc = pion_audio_loopback_inject_f32(self.handle, bytes_data_ptr(data), data.length().to_int64(), frames)
   let _ = data.length()
+  status_int(rc)
+}
+
+/// Sample format of `LoopbackStream::inject_pcm` buffers (little-endian).
+#derive(Eq)
+pub enum PcmFormat {
+  /// IEEE float32.
+  F32
+  /// Signed int16, full scale 32768.
+  I16
+  /// Signed int32, full scale 2^31.
+  I32
+}
+
+/// Feeds source PCM into a fed (`speed_pct` 0) synthetic stream through the conversion the
+/// macOS process-tap callback uses (v0.2.0): `buffers[b]` holds `channels[b]` interleaved
+/// channels of `format`. One buffer of every channel is interleaved, one per channel
+/// non-interleaved; the channels must add up to the source's count and every buffer must hold
+/// whole frames (the fewest any holds are fed). Returns the frames fed.
+pub fn LoopbackStream::inject_pcm(
+  self : LoopbackStream,
+  buffers : Array[Bytes],
+  channels : Array[Int],
+  format : PcmFormat,
+) -> Result[Int, LoopbackError] {
+  let n = buffers.length()
+  if n == 0 || n != channels.length() || n > 64 {
+    return Err(LoopbackError::InvalidArg)
+  }
+  let fmt = match format {
+    F32 => 1
+    I16 => 2
+    I32 => 3
+  }
+  let ptrs = ptr_alloc((n * 8).to_int64())
+  let chs = ptr_alloc((n * 4).to_int64())
+  let lens = ptr_alloc((n * 4).to_int64())
+  for i in 0..<n {
+    let c = channels[i]
+    if c < 0 {
+      ptr_free(ptrs)
+      ptr_free(chs)
+      ptr_free(lens)
+      return Err(LoopbackError::InvalidArg)
+    }
+    // `buffers` keeps every element alive until after the native call below.
+    let buf = buffers[i]
+    ptr_write_ptr(ptrs, (i * 8).to_int64(), bytes_data_ptr(buf))
+    ptr_write_i32(chs, (i * 4).to_int64(), c)
+    ptr_write_i32(lens, (i * 4).to_int64(), buf.length())
+  }
+  let rc = pion_audio_loopback_inject_buffers(self.handle, fmt, n, ptrs, chs, lens)
+  let _ = buffers.length()
+  ptr_free(ptrs)
+  ptr_free(chs)
+  ptr_free(lens)
   status_int(rc)
 }
 

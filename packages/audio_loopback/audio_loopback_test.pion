@@ -280,3 +280,105 @@ test "error_codes_round_trip" {
   expect(LoopbackError::from_status(0).is_none(), "success")
   expect(LoopbackError::from_status(960).is_none(), "frame counts")
 }
+
+fn put_i16(b : Bytes, i : Int, v : Int) -> Unit {
+  let u = if v < 0 {
+    v + 65536
+  } else {
+    v
+  }
+  b[2 * i] = (u & 255).to_byte()
+  b[2 * i + 1] = ((u >> 8) & 255).to_byte()
+}
+
+fn put_i32(b : Bytes, i : Int, v : Int) -> Unit {
+  ptr_write_i32(bytes_data_ptr(b), (4 * i).to_int64(), v)
+  let _ = b.length()
+}
+
+test "inject_pcm_int16_int32_float32_both_layouts" {
+  let config = LoopbackConfig::new(sample_rate=48000, channels=2, frame_ms=20, ring_capacity_ms=400)
+  let s = fed(config, 48000, 2)
+  let n = 960
+  let inter16 = Bytes::new(n * 4)
+  let l16 = Bytes::new(n * 2)
+  let r16 = Bytes::new(n * 2)
+  let inter32 = Bytes::new(n * 8)
+  let l32 = Bytes::new(n * 4)
+  let r32 = Bytes::new(n * 4)
+  let lf = Bytes::new(n * 4)
+  let rf = Bytes::new(n * 4)
+  for i in 0..<n {
+    let l = (i - 480) * 64
+    let r = 32767 - i * 3
+    put_i16(inter16, 2 * i, l)
+    put_i16(inter16, 2 * i + 1, r)
+    put_i16(l16, i, l)
+    put_i16(r16, i, r)
+    put_i32(inter32, 2 * i, (i - 480) * 1048576)
+    put_i32(inter32, 2 * i + 1, -i * 2097152)
+    put_i32(l32, i, (i - 480) * 1048576)
+    put_i32(r32, i, -i * 2097152)
+    set_f32(lf, i, (i - 480).to_double() / 1024.0)
+    set_f32(rf, i, i.to_double() / -2048.0)
+  }
+  // Interleaved int16: exactly v / 32768.
+  expect(ok_or_panic(s.inject_pcm([inter16], [2], PcmFormat::I16), "i16") == n, "i16 frames")
+  let a = ok_or_panic(s.read_f32(), "read i16")
+  expect(f32_at(a, 0) == -0.9375 && f32_at(a, 1) == 32767.0 / 32768.0, "i16 scale")
+  // Non-interleaved int16 gives the very same block.
+  expect(ok_or_panic(s.inject_pcm([l16, r16], [1, 1], PcmFormat::I16), "ni i16") == n, "ni i16 frames")
+  expect(ok_or_panic(s.read_f32(), "read ni i16") == a, "non-interleaved i16 == interleaved")
+  // int32, both layouts: v / 2^31.
+  expect(ok_or_panic(s.inject_pcm([inter32], [2], PcmFormat::I32), "i32") == n, "i32 frames")
+  let c = ok_or_panic(s.read_f32(), "read i32")
+  expect(f32_at(c, 0) == -0.234375 && f32_at(c, 3) == -0.0009765625, "i32 scale")
+  expect(ok_or_panic(s.inject_pcm([l32, r32], [1, 1], PcmFormat::I32), "ni i32") == n, "ni i32 frames")
+  expect(ok_or_panic(s.read_f32(), "read ni i32") == c, "non-interleaved i32 == interleaved")
+  // Non-interleaved float32 equals inject_f32 of the interleaved frames.
+  expect(ok_or_panic(s.inject_pcm([lf, rf], [1, 1], PcmFormat::F32), "ni f32") == n, "ni f32 frames")
+  let f = ok_or_panic(s.read_f32(), "read ni f32")
+  let inter = Bytes::new(n * 8)
+  for i in 0..<n {
+    set_f32(inter, 2 * i, f32_at(lf, i))
+    set_f32(inter, 2 * i + 1, f32_at(rf, i))
+  }
+  expect(ok_or_panic(s.inject_f32(inter, n), "f32") == n, "f32 frames")
+  expect(ok_or_panic(s.read_f32(), "read f32") == f, "non-interleaved f32 == interleaved")
+  // Refused: channel totals, ragged buffers, empty lists.
+  expect_err(s.inject_pcm([l16], [1], PcmFormat::I16), LoopbackError::InvalidArg, "1 of 2 channels")
+  expect_err(s.inject_pcm([Bytes::new(5)], [2], PcmFormat::I16), LoopbackError::InvalidArg, "ragged")
+  expect_err(s.inject_pcm([], [], PcmFormat::F32), LoopbackError::InvalidArg, "no buffers")
+  expect_err(s.inject_pcm([lf, rf], [1], PcmFormat::F32), LoopbackError::InvalidArg, "lengths differ")
+  ok_or_panic(s.close(), "close")
+  expect_err(s.inject_pcm([lf, rf], [1, 1], PcmFormat::F32), LoopbackError::BadHandle, "closed")
+}
+
+test "open_cancel_tokens_and_open_with" {
+  let t = ok_or_panic(OpenCancel::new(), "token")
+  expect(ok_or_panic(t.is_cancelled(), "state") == false, "fresh token")
+  ok_or_panic(t.cancel(), "cancel")
+  ok_or_panic(t.cancel(), "cancel again")
+  expect(ok_or_panic(t.is_cancelled(), "state") == true, "cancelled")
+  // A cancelled token stops the open before any backend is touched, on every platform.
+  match LoopbackStream::open_with(LoopbackConfig::new(), cancel=Some(t)) {
+    Ok(_) => panic("cancelled open succeeded")
+    Err(e) => {
+      expect(e.is_cancelled(), "Other(E_CANCELLED): " + e.message())
+      expect(e.status() == E_CANCELLED && !e.is_timed_out(), "status")
+    }
+  }
+  ok_or_panic(t.free(), "free")
+  expect_err(t.cancel(), LoopbackError::BadHandle, "cancel after free")
+  expect_err(t.is_cancelled(), LoopbackError::BadHandle, "state after free")
+  expect_err(t.free(), LoopbackError::BadHandle, "double free")
+  expect_err(
+    LoopbackStream::open_with(LoopbackConfig::new(), cancel=Some(t)),
+    LoopbackError::BadHandle,
+    "freed token",
+  )
+  expect_err(LoopbackStream::open_with(LoopbackConfig::new(), timeout_ms=0), LoopbackError::InvalidArg, "timeout 0")
+  expect_err(LoopbackStream::open_with(LoopbackConfig::new(), timeout_ms=-2), LoopbackError::InvalidArg, "timeout -2")
+  expect(LoopbackError::Other(E_SELF_UNAVAILABLE).is_self_unavailable(), "self predicate")
+  expect(LoopbackError::Other(E_TIMED_OUT).message() == "audio backend did not become ready in time", "message")
+}

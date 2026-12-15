@@ -215,8 +215,9 @@ static void al_sem_wait_ms(al_sem_t *s, int32_t ms) {
 #define AL_BACKEND_SYNTH_THREAD 2
 #define AL_BACKEND_SYSTEM       3
 
-#define AL_FMT_F32 1
-#define AL_FMT_I16 2
+#define AL_FMT_F32 1 // PION_AUDIO_LOOPBACK_PCM_F32
+#define AL_FMT_I16 2 // PION_AUDIO_LOOPBACK_PCM_I16
+#define AL_FMT_I32 3 // PION_AUDIO_LOOPBACK_PCM_I32 (source only)
 
 #define AL_WAIT_SLICE_MS 50
 
@@ -231,6 +232,7 @@ typedef struct al_sys {
     AudioDeviceIOProcID proc;
     uint32_t cb_active; // IOProc invocations running (atomic)
     uint32_t cb_seen;   // set by the first IOProc invocation (atomic)
+    int fmt;            // AL_FMT_* of the input the IOProc receives (set before it starts)
 } al_sys_t;
 #elif AL_WIN
 typedef struct al_sys {
@@ -245,6 +247,12 @@ typedef struct al_sys {
     void *ctx;     // pa_context *
     void *stream;  // pa_stream *
     int started;   // the mainloop thread runs
+    // `open` waits on `wake` (posted by the state callbacks, which also record the states) in
+    // slices, so it can give up at its deadline or on cancel without the mainloop lock held.
+    al_sem_t wake;
+    int wake_inited;
+    int32_t ctx_state; // atomic
+    int32_t s_state;   // atomic
 } al_sys_t;
 #else
 typedef struct al_sys {
@@ -298,6 +306,10 @@ struct al_stream {
     uint32_t synth_frames;
     int64_t pace_us;      // thread mode: sleep per 10 ms chunk
     al_thread_t synth_thread;
+
+    // `open` only: how long the backend may take to become ready, and its cancel token.
+    int32_t open_timeout_ms; // -1: no limit
+    int64_t open_cancel;     // 0: none
 
     al_sys_t sys;
     int locks_inited;
@@ -379,11 +391,18 @@ AL_INLINE void al_push_input(al_stream_t *st, int32_t src_rate, float a, float b
     st->prev[1] = b;
 }
 
+static size_t al_fmt_width(int fmt) { return fmt == AL_FMT_I16 ? 2u : 4u; }
+
 static float al_sample(const void *plane, int fmt, size_t idx) {
     if (fmt == AL_FMT_F32) {
         float v;
         memcpy(&v, (const uint8_t *)plane + idx * 4u, 4);
         return v;
+    }
+    if (fmt == AL_FMT_I32) {
+        int32_t w;
+        memcpy(&w, (const uint8_t *)plane + idx * 4u, 4);
+        return (float)w * (1.0f / 2147483648.0f);
     }
     int16_t v;
     memcpy(&v, (const uint8_t *)plane + idx * 2u, 2);
@@ -466,7 +485,7 @@ static void al_feed_interleaved(al_stream_t *st, int32_t src_rate, const void *d
     }
     const void *planes[PION_AUDIO_LOOPBACK_MAX_SOURCE_CH];
     uint32_t strides[PION_AUDIO_LOOPBACK_MAX_SOURCE_CH];
-    size_t width = fmt == AL_FMT_F32 ? 4u : 2u;
+    size_t width = al_fmt_width(fmt);
     if (channels == 0 || channels > PION_AUDIO_LOOPBACK_MAX_SOURCE_CH) {
         return;
     }
@@ -475,6 +494,44 @@ static void al_feed_interleaved(al_stream_t *st, int32_t src_rate, const void *d
         strides[c] = channels;
     }
     al_feed(st, src_rate, data == NULL ? NULL : planes, strides, channels, fmt, frames);
+}
+
+// Feeds a set of buffers as Core Audio delivers them (`AudioBufferList`): buffer `b` holds
+// `nch[b]` interleaved channels of `fmt` in `bytes[b]` bytes; one buffer of every channel is
+// interleaved, one buffer per channel non-interleaved, anything between works too. The source
+// channels are those of all buffers in order (empty or NULL buffers skipped); frames are the
+// fewest any buffer holds. Returns the frames fed.
+static uint32_t al_feed_buffers(al_stream_t *st, int32_t src_rate, int fmt, uint32_t nbuf, const void *const *data,
+                                const uint32_t *nch, const uint32_t *bytes) {
+    const void *planes[PION_AUDIO_LOOPBACK_MAX_SOURCE_CH];
+    uint32_t strides[PION_AUDIO_LOOPBACK_MAX_SOURCE_CH];
+    uint32_t nplanes = 0;
+    uint32_t frames = UINT32_MAX;
+    size_t width = al_fmt_width(fmt);
+    for (uint32_t b = 0; b < nbuf; b++) {
+        uint32_t c_n = nch[b];
+        if (c_n == 0 || data[b] == NULL) {
+            continue;
+        }
+        uint32_t f = (uint32_t)(bytes[b] / (width * c_n));
+        if (f < frames) {
+            frames = f;
+        }
+        for (uint32_t c = 0; c < c_n && nplanes < PION_AUDIO_LOOPBACK_MAX_SOURCE_CH; c++) {
+            planes[nplanes] = (const uint8_t *)data[b] + (size_t)c * width;
+            strides[nplanes] = c_n;
+            nplanes++;
+        }
+    }
+    if (nplanes == 0 || frames == UINT32_MAX || frames == 0) {
+        return 0;
+    }
+    if (nbuf == 1) {
+        al_feed_interleaved(st, src_rate, data[0], nplanes, fmt, frames);
+    } else {
+        al_feed(st, src_rate, planes, strides, nplanes, fmt, frames);
+    }
+    return frames;
 }
 
 // Deterministic triangle wave: amplitude 0.5, channel c a quarter period behind channel c - 1.
@@ -705,6 +762,163 @@ static int64_t al_publish(al_stream_t *st) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 4b. Open cancel tokens (v0.2.0)
+// ---------------------------------------------------------------------------------------------
+
+// Each slot's word is `generation << 1 | cancelled` (0: free), in static storage that is never
+// freed: a token is validated by comparing generations, so one used after `cancel_free` or
+// forged is `E_BAD_HANDLE`, and an open reading a freed slot just sees "not cancelled".
+static uint64_t g_cancel_state[PION_AUDIO_LOOPBACK_MAX_CANCEL];
+static uint64_t g_cancel_gen[PION_AUDIO_LOOPBACK_MAX_CANCEL]; // last generation (g_table_lock)
+static uint8_t g_cancel_retired[PION_AUDIO_LOOPBACK_MAX_CANCEL]; // g_table_lock
+
+static int al_decode_cancel(int64_t token, uint32_t *slot, uint64_t *gen) {
+    if (token <= 0) {
+        return 0;
+    }
+    uint64_t u = (uint64_t)token;
+    uint32_t raw = (uint32_t)(u & 0xFFFFu);
+    uint64_t g = u >> 16;
+    if (raw == 0 || raw > PION_AUDIO_LOOPBACK_MAX_CANCEL || g == 0 || g > AL_MAX_GEN) {
+        return 0;
+    }
+    *slot = raw - 1u;
+    *gen = g;
+    return 1;
+}
+
+int64_t pion_audio_loopback_cancel_new(void) {
+    int64_t token = PION_AUDIO_LOOPBACK_E_TABLE_FULL;
+    al_lock(&g_table_lock);
+    for (uint32_t i = 0; i < PION_AUDIO_LOOPBACK_MAX_CANCEL; i++) {
+        if (A_LOAD(&g_cancel_state[i], ACQ) != 0 || g_cancel_retired[i]) {
+            continue;
+        }
+        uint64_t gen = g_cancel_gen[i] + 1u;
+        g_cancel_gen[i] = gen;
+        if (gen >= AL_MAX_GEN) {
+            g_cancel_retired[i] = 1; // its last generation: never reused once freed
+        }
+        A_STORE(&g_cancel_state[i], gen << 1, REL);
+        token = (int64_t)((gen << 16) | (uint64_t)(i + 1u));
+        break;
+    }
+    al_unlock(&g_table_lock);
+    return token;
+}
+
+int32_t pion_audio_loopback_cancel(int64_t token) {
+    uint32_t i = 0;
+    uint64_t gen = 0;
+    if (!al_decode_cancel(token, &i, &gen)) {
+        return PION_AUDIO_LOOPBACK_E_BAD_HANDLE;
+    }
+    uint64_t want = gen << 1;
+    if (A_CAS(&g_cancel_state[i], &want, want | 1u) || want == ((gen << 1) | 1u)) {
+        return 0;
+    }
+    return PION_AUDIO_LOOPBACK_E_BAD_HANDLE;
+}
+
+int32_t pion_audio_loopback_cancel_state(int64_t token) {
+    uint32_t i = 0;
+    uint64_t gen = 0;
+    if (!al_decode_cancel(token, &i, &gen)) {
+        return PION_AUDIO_LOOPBACK_E_BAD_HANDLE;
+    }
+    uint64_t v = A_LOAD(&g_cancel_state[i], ACQ);
+    if ((v >> 1) != gen) {
+        return PION_AUDIO_LOOPBACK_E_BAD_HANDLE;
+    }
+    return (int32_t)(v & 1u);
+}
+
+int32_t pion_audio_loopback_cancel_free(int64_t token) {
+    uint32_t i = 0;
+    uint64_t gen = 0;
+    if (!al_decode_cancel(token, &i, &gen)) {
+        return PION_AUDIO_LOOPBACK_E_BAD_HANDLE;
+    }
+    int32_t rc = PION_AUDIO_LOOPBACK_E_BAD_HANDLE;
+    al_lock(&g_table_lock);
+    uint64_t v = A_LOAD(&g_cancel_state[i], ACQ);
+    if (v != 0 && (v >> 1) == gen) {
+        A_STORE(&g_cancel_state[i], 0, REL);
+        rc = 0;
+    }
+    al_unlock(&g_table_lock);
+    return rc;
+}
+
+static int al_cancel_requested(int64_t token) { return token > 0 && pion_audio_loopback_cancel_state(token) == 1; }
+
+// Waiting during `open`: 0 while the attempt may go on, else why it must stop. `deadline_ms` < 0
+// means no limit.
+__attribute__((unused)) static int32_t al_open_expired(const al_stream_t *st, int64_t deadline_ms) {
+    if (al_cancel_requested(st->open_cancel)) {
+        return PION_AUDIO_LOOPBACK_E_CANCELLED;
+    }
+    if (deadline_ms >= 0 && al_now_ms() >= deadline_ms) {
+        return PION_AUDIO_LOOPBACK_E_TIMED_OUT;
+    }
+    return 0;
+}
+
+// Longest single wait while opening, so a cancel is seen within one slice.
+#define AL_OPEN_SLICE_MS 10
+
+// The next wait slice before `deadline_ms` (< 0: none), at least 1 ms.
+__attribute__((unused)) static int32_t al_open_slice(int64_t deadline_ms) {
+    if (deadline_ms < 0) {
+        return AL_OPEN_SLICE_MS;
+    }
+    int64_t left = deadline_ms - al_now_ms();
+    if (left > AL_OPEN_SLICE_MS) {
+        return AL_OPEN_SLICE_MS;
+    }
+    return left < 1 ? 1 : (int32_t)left;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4c. Pure format and self-exclusion decisions (v0.2.0; every platform, used by Core Audio)
+// ---------------------------------------------------------------------------------------------
+
+#define AL_CA_FLAG_FLOAT          0x1u  // kAudioFormatFlagIsFloat
+#define AL_CA_FLAG_BIG_ENDIAN     0x2u  // kAudioFormatFlagIsBigEndian
+#define AL_CA_FLAG_SIGNED_INTEGER 0x4u  // kAudioFormatFlagIsSignedInteger
+#define AL_CA_FLAG_NONINTERLEAVED 0x20u // kAudioFormatFlagIsNonInterleaved
+
+int32_t pion_audio_loopback_classify_lpcm(uint32_t flags, uint32_t bits, uint32_t bytes_per_frame, uint32_t channels) {
+    if (channels == 0 || channels > PION_AUDIO_LOOPBACK_MAX_SOURCE_CH || (flags & AL_CA_FLAG_BIG_ENDIAN) != 0) {
+        return PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
+    }
+    int32_t fmt;
+    if ((flags & AL_CA_FLAG_FLOAT) != 0) {
+        if (bits != 32) {
+            return PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
+        }
+        fmt = AL_FMT_F32;
+    } else if ((flags & AL_CA_FLAG_SIGNED_INTEGER) != 0 && bits == 16) {
+        fmt = AL_FMT_I16;
+    } else if ((flags & AL_CA_FLAG_SIGNED_INTEGER) != 0 && bits == 32) {
+        fmt = AL_FMT_I32;
+    } else {
+        return PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
+    }
+    uint32_t width = bits / 8u;
+    if ((flags & AL_CA_FLAG_NONINTERLEAVED) != 0) {
+        // One buffer per channel: a frame of one buffer is one sample.
+        return bytes_per_frame == width ? fmt | PION_AUDIO_LOOPBACK_PCM_NONINTERLEAVED : PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
+    }
+    return bytes_per_frame == width * channels ? fmt : PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
+}
+
+int32_t pion_audio_loopback_map_self_process(int32_t status, uint32_t object_id) {
+    // kAudioObjectUnknown is 0.
+    return status == 0 && object_id != 0 ? 0 : PION_AUDIO_LOOPBACK_E_SELF_UNAVAILABLE;
+}
+
+// ---------------------------------------------------------------------------------------------
 // 5. Stream lifetime and backends
 // ---------------------------------------------------------------------------------------------
 
@@ -932,32 +1146,19 @@ static OSStatus al_ioproc(AudioObjectID dev, const AudioTimeStamp *now, const Au
     A_ADD(&st->sys.cb_active, 1u, SEQ);
     A_STORE(&st->sys.cb_seen, 1u, RLX);
     if (!A_LOAD(&st->stop, SEQ) && in != NULL && in->mNumberBuffers > 0) {
-        const void *planes[PION_AUDIO_LOOPBACK_MAX_SOURCE_CH];
-        uint32_t strides[PION_AUDIO_LOOPBACK_MAX_SOURCE_CH];
-        uint32_t nplanes = 0;
-        uint32_t frames = UINT32_MAX;
-        for (UInt32 b = 0; b < in->mNumberBuffers; b++) {
-            const AudioBuffer *buf = &in->mBuffers[b];
-            uint32_t nch = buf->mNumberChannels;
-            if (nch == 0 || buf->mData == NULL) {
-                continue;
-            }
-            uint32_t f = (uint32_t)(buf->mDataByteSize / ((size_t)4u * nch));
-            if (f < frames) {
-                frames = f;
-            }
-            for (uint32_t c = 0; c < nch && nplanes < PION_AUDIO_LOOPBACK_MAX_SOURCE_CH; c++) {
-                planes[nplanes] = (const uint8_t *)buf->mData + (size_t)c * 4u;
-                strides[nplanes] = nch;
-                nplanes++;
-            }
+        // Interleaved (one buffer) or non-interleaved (one buffer per channel) int16 / int32 /
+        // float32, as classified at open; at most MAX_SOURCE_CH buffers are looked at.
+        const void *data[PION_AUDIO_LOOPBACK_MAX_SOURCE_CH];
+        uint32_t nch[PION_AUDIO_LOOPBACK_MAX_SOURCE_CH];
+        uint32_t bytes[PION_AUDIO_LOOPBACK_MAX_SOURCE_CH];
+        uint32_t nbuf = in->mNumberBuffers < PION_AUDIO_LOOPBACK_MAX_SOURCE_CH ? (uint32_t)in->mNumberBuffers
+                                                                              : PION_AUDIO_LOOPBACK_MAX_SOURCE_CH;
+        for (uint32_t b = 0; b < nbuf; b++) {
+            data[b] = in->mBuffers[b].mData;
+            nch[b] = in->mBuffers[b].mNumberChannels;
+            bytes[b] = in->mBuffers[b].mDataByteSize;
         }
-        if (in->mNumberBuffers == 1 && nplanes > 0 && nplanes == in->mBuffers[0].mNumberChannels &&
-            frames != UINT32_MAX) {
-            al_feed_interleaved(st, A_LOAD(&st->src_rate, RLX), in->mBuffers[0].mData, nplanes, AL_FMT_F32, frames);
-        } else if (nplanes > 0 && frames != UINT32_MAX) {
-            al_feed(st, A_LOAD(&st->src_rate, RLX), planes, strides, nplanes, AL_FMT_F32, frames);
-        }
+        (void)al_feed_buffers(st, A_LOAD(&st->src_rate, RLX), st->sys.fmt, nbuf, data, nch, bytes);
     }
     A_SUB(&st->sys.cb_active, 1u, SEQ);
     return 0;
@@ -993,18 +1194,24 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
     if (exclude_self) {
         pid_t pid = getpid();
         AudioObjectID self_obj = kAudioObjectUnknown;
-        // 'id2p' kAudioHardwarePropertyTranslatePIDToProcessObject (macOS 14).
-        if (al_get_prop(kAudioObjectSystemObject, 0x69643270, sizeof pid, &pid, sizeof self_obj, &self_obj) == 0 &&
-            self_obj != kAudioObjectUnknown) {
-            SInt64 v = (SInt64)self_obj;
-            CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt64Type, &v);
-            if (num != NULL) {
-                CFArrayAppendValue(excluded, num);
-                CFRelease(num);
-                // Reported only once this process is really in the exclusion list.
-                st->excludes_self = 1;
-            }
+        // 'id2p' kAudioHardwarePropertyTranslatePIDToProcessObject (macOS 14). Without this
+        // process's object the tap cannot leave it out: refuse (E_SELF_UNAVAILABLE) rather than
+        // fall back to a capture that includes this process's own output.
+        os = al_get_prop(kAudioObjectSystemObject, 0x69643270, sizeof pid, &pid, sizeof self_obj, &self_obj);
+        rc = pion_audio_loopback_map_self_process((int32_t)os, (uint32_t)self_obj);
+        if (rc != 0) {
+            goto done;
         }
+        SInt64 v = (SInt64)self_obj;
+        CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt64Type, &v);
+        if (num == NULL) {
+            rc = PION_AUDIO_LOOPBACK_E_NOMEM;
+            goto done;
+        }
+        CFArrayAppendValue(excluded, num);
+        CFRelease(num);
+        // Reported only once this process is really in the exclusion list.
+        st->excludes_self = 1;
     }
     // [[CATapDescription alloc] init{Stereo,Mono}GlobalTapButExcludeProcesses:excluded]
     desc = al_msg_id(al_msg((id)cls, "alloc"),
@@ -1045,11 +1252,15 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
             rc = pion_audio_loopback_map_osstatus(os);
             goto done;
         }
-        if (fmt.mFormatID != kAudioFormatLinearPCM || (fmt.mFormatFlags & kAudioFormatFlagIsFloat) == 0 ||
-            fmt.mBitsPerChannel != 32) {
+        int32_t cls = fmt.mFormatID == kAudioFormatLinearPCM
+                          ? pion_audio_loopback_classify_lpcm(fmt.mFormatFlags, fmt.mBitsPerChannel,
+                                                              fmt.mBytesPerFrame, fmt.mChannelsPerFrame)
+                          : PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
+        if (cls < 0) {
             rc = PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
             goto done;
         }
+        st->sys.fmt = cls & 0xFF;
         tap_rate = fmt.mSampleRate;
     }
     {
@@ -1117,6 +1328,25 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
         }
         A_STORE(&st->src_rate, (int32_t)agg_rate, RLX);
     }
+    {
+        // The IOProc receives the aggregate device's input stream format: prefer it over the
+        // tap's when the HAL reports one ('sfmt' kAudioDevicePropertyStreamFormat, input scope).
+        AudioStreamBasicDescription in_fmt;
+        memset(&in_fmt, 0, sizeof in_fmt);
+        AudioObjectPropertyAddress a = {0x73666D74, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
+        UInt32 sz = sizeof in_fmt;
+        if (AudioObjectGetPropertyData(st->sys.agg, &a, 0, NULL, &sz, &in_fmt) == 0 && sz == sizeof in_fmt) {
+            int32_t cls = in_fmt.mFormatID == kAudioFormatLinearPCM
+                              ? pion_audio_loopback_classify_lpcm(in_fmt.mFormatFlags, in_fmt.mBitsPerChannel,
+                                                                  in_fmt.mBytesPerFrame, in_fmt.mChannelsPerFrame)
+                              : PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
+            if (cls < 0) {
+                rc = PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
+                goto done;
+            }
+            st->sys.fmt = cls & 0xFF;
+        }
+    }
     os = AudioDeviceCreateIOProcID(st->sys.agg, al_ioproc, st, &st->sys.proc);
     if (os != 0) {
         st->sys.proc = NULL;
@@ -1139,7 +1369,11 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
                       (al_get_prop(st->sys.agg, kAudioDevicePropertyDeviceIsRunning, 0, NULL, sizeof r, &r) == 0 &&
                        r != 0);
             if (!running) {
-                al_sleep_us(10000);
+                if (al_cancel_requested(st->open_cancel)) {
+                    rc = PION_AUDIO_LOOPBACK_E_CANCELLED;
+                    goto done;
+                }
+                al_sleep_us(AL_OPEN_SLICE_MS * 1000);
             }
         }
         if (!running) {
@@ -1555,28 +1789,36 @@ static int al_pa_load(void) {
     return ok;
 }
 
-// Mainloop thread: wakes `open`, and fails the stream once it is published if the server goes.
+// Mainloop thread: records the state and wakes `open`; fails the stream once it is published
+// if the server goes.
 static void al_pa_ctx_state(void *ctx, void *user) {
     al_stream_t *st = (al_stream_t *)user;
     int state = g_pa.ctx_get_state(ctx);
+    A_STORE(&st->sys.ctx_state, state, SEQ);
     if (state == AL_PA_CONTEXT_FAILED || state == AL_PA_CONTEXT_TERMINATED) {
         if (A_LOAD(&st->src_rate, RLX) != 0) {
             al_fail(st, PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE);
         }
     }
-    g_pa.ml_signal(st->sys.ml, 0);
+    al_sem_post(&st->sys.wake);
 }
 
 static void al_pa_stream_state(void *s, void *user) {
     al_stream_t *st = (al_stream_t *)user;
     int state = g_pa.s_get_state(s);
+    A_STORE(&st->sys.s_state, state, SEQ);
     if (state == AL_PA_STREAM_FAILED || state == AL_PA_STREAM_TERMINATED) {
         if (A_LOAD(&st->src_rate, RLX) != 0) {
             al_fail(st, PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE);
         }
     }
-    g_pa.ml_signal(st->sys.ml, 0);
+    al_sem_post(&st->sys.wake);
 }
+
+// Waits (without the mainloop lock) until `*state` is `ready` (0), failed or terminated (the
+// server's error), or the open's deadline / cancel token says to stop.
+static int32_t al_pa_wait_state(al_stream_t *st, int32_t *state, int ready, int failed, int terminated,
+                                int64_t deadline_ms);
 
 // The producer: drains every fragment the server delivered (holes become silence).
 static void al_pa_read(void *s, size_t nbytes, void *user) {
@@ -1604,14 +1846,43 @@ static int32_t al_pa_error(al_stream_t *st) {
     return rc != 0 && rc != PION_AUDIO_LOOPBACK_E_INTERNAL ? rc : PION_AUDIO_LOOPBACK_E_DEVICE_UNAVAILABLE;
 }
 
+static int32_t al_pa_wait_state(al_stream_t *st, int32_t *state, int ready, int failed, int terminated,
+                                int64_t deadline_ms) {
+    for (;;) {
+        int s = A_LOAD(state, SEQ);
+        if (s == ready) {
+            return 0;
+        }
+        if (s == failed || s == terminated) {
+            g_pa.ml_lock(st->sys.ml);
+            int32_t rc = al_pa_error(st);
+            g_pa.ml_unlock(st->sys.ml);
+            return rc;
+        }
+        int32_t why = al_open_expired(st, deadline_ms);
+        if (why != 0) {
+            return why;
+        }
+        // A state change posts `wake` after storing the state, so it is never missed.
+        al_sem_wait_ms(&st->sys.wake, al_open_slice(deadline_ms));
+    }
+}
+
 static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
     (void)exclude_self; // a sink monitor carries every client's output
     if (!al_pa_load()) {
         return PION_AUDIO_LOOPBACK_E_UNSUPPORTED;
     }
+    // The whole handshake (context, then record stream) shares one deadline.
+    int64_t deadline = st->open_timeout_ms < 0 ? -1 : al_now_ms() + st->open_timeout_ms;
     int32_t rc = 0;
+    if (!al_sem_init(&st->sys.wake)) {
+        return PION_AUDIO_LOOPBACK_E_NOMEM;
+    }
+    st->sys.wake_inited = 1;
     st->sys.ml = g_pa.ml_new();
     if (st->sys.ml == NULL) {
+        al_sys_stop(st);
         return PION_AUDIO_LOOPBACK_E_NOMEM;
     }
     st->sys.ctx = g_pa.ctx_new(g_pa.ml_get_api(st->sys.ml), "pion-audio-loopback");
@@ -1625,25 +1896,19 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
         al_sys_stop(st);
         return rc;
     }
-    g_pa.ml_lock(st->sys.ml);
     if (g_pa.ml_start(st->sys.ml) < 0) {
-        g_pa.ml_unlock(st->sys.ml);
         al_sys_stop(st);
         return PION_AUDIO_LOOPBACK_E_NOMEM;
     }
     st->sys.started = 1;
-    for (;;) {
-        int state = g_pa.ctx_get_state(st->sys.ctx);
-        if (state == AL_PA_CONTEXT_READY) {
-            break;
-        }
-        if (state == AL_PA_CONTEXT_FAILED || state == AL_PA_CONTEXT_TERMINATED) {
-            rc = al_pa_error(st);
-            break;
-        }
-        g_pa.ml_wait(st->sys.ml);
-    }
+    // The state may have changed before the callback could see it recorded: seed it once.
+    g_pa.ml_lock(st->sys.ml);
+    A_STORE(&st->sys.ctx_state, g_pa.ctx_get_state(st->sys.ctx), SEQ);
+    g_pa.ml_unlock(st->sys.ml);
+    rc = al_pa_wait_state(st, &st->sys.ctx_state, AL_PA_CONTEXT_READY, AL_PA_CONTEXT_FAILED,
+                          AL_PA_CONTEXT_TERMINATED, deadline);
     if (rc == 0) {
+        g_pa.ml_lock(st->sys.ml);
         // The server converts to the target rate / channels, so the pipeline passes through.
         al_pa_sample_spec ss = {AL_PA_SAMPLE_FLOAT32LE, (uint32_t)st->rate, (uint8_t)st->channels};
         uint32_t block_bytes = st->block_samples * (uint32_t)sizeof(float);
@@ -1656,25 +1921,20 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
             g_pa.s_set_read_cb(st->sys.stream, al_pa_read, st);
             if (g_pa.s_connect_record(st->sys.stream, "@DEFAULT_MONITOR@", &attr, AL_PA_STREAM_ADJUST_LATENCY) < 0) {
                 rc = al_pa_error(st);
+            } else {
+                A_STORE(&st->sys.s_state, g_pa.s_get_state(st->sys.stream), SEQ);
             }
         }
-        while (rc == 0) {
-            int state = g_pa.s_get_state(st->sys.stream);
-            if (state == AL_PA_STREAM_READY) {
-                break;
-            }
-            if (state == AL_PA_STREAM_FAILED || state == AL_PA_STREAM_TERMINATED) {
-                rc = al_pa_error(st);
-                break;
-            }
-            g_pa.ml_wait(st->sys.ml);
-        }
+        g_pa.ml_unlock(st->sys.ml);
+    }
+    if (rc == 0) {
+        rc = al_pa_wait_state(st, &st->sys.s_state, AL_PA_STREAM_READY, AL_PA_STREAM_FAILED, AL_PA_STREAM_TERMINATED,
+                              deadline);
     }
     if (rc == 0) {
         // From here on a server failure fails the stream (readers get DEVICE_UNAVAILABLE).
         A_STORE(&st->src_rate, st->rate, RLX);
     }
-    g_pa.ml_unlock(st->sys.ml);
     if (rc != 0) {
         A_STORE(&st->stop, 1, SEQ);
         al_sys_stop(st);
@@ -1686,6 +1946,10 @@ static int32_t al_sys_open(al_stream_t *st, int exclude_self) {
 // the stream, the context and the mainloop: no callback runs after this returns.
 static void al_sys_stop(al_stream_t *st) {
     if (st->sys.ml == NULL) {
+        if (st->sys.wake_inited) {
+            al_sem_destroy(&st->sys.wake);
+            st->sys.wake_inited = 0;
+        }
         return;
     }
     if (st->sys.started) {
@@ -1715,6 +1979,11 @@ static void al_sys_stop(al_stream_t *st) {
     }
     g_pa.ml_free(st->sys.ml);
     st->sys.ml = NULL;
+    // The mainloop thread is joined: no callback can post `wake` any more.
+    if (st->sys.wake_inited) {
+        al_sem_destroy(&st->sys.wake);
+        st->sys.wake_inited = 0;
+    }
 }
 
 const char *pion_audio_loopback_backend(void) { return "pulse-monitor"; }
@@ -1741,16 +2010,33 @@ int32_t pion_audio_loopback_can_exclude_self(void) { return 0; }
 
 int64_t pion_audio_loopback_open(int32_t sample_rate, int32_t channels, int32_t frame_ms, int32_t ring_ms,
                                  int32_t exclude_self) {
+    return pion_audio_loopback_open_ex(sample_rate, channels, frame_ms, ring_ms, exclude_self,
+                                       PION_AUDIO_LOOPBACK_OPEN_TIMEOUT_MS, 0);
+}
+
+int64_t pion_audio_loopback_open_ex(int32_t sample_rate, int32_t channels, int32_t frame_ms, int32_t ring_ms,
+                                    int32_t exclude_self, int32_t timeout_ms, int64_t cancel) {
+    if ((exclude_self != 0 && exclude_self != 1) || timeout_ms == 0 || timeout_ms < -1 ||
+        timeout_ms > PION_AUDIO_LOOPBACK_MAX_TIMEOUT_MS || cancel < 0) {
+        return PION_AUDIO_LOOPBACK_E_INVALID_ARG;
+    }
+    if (cancel != 0) {
+        int32_t cs = pion_audio_loopback_cancel_state(cancel);
+        if (cs < 0) {
+            return cs;
+        }
+        if (cs == 1) {
+            return PION_AUDIO_LOOPBACK_E_CANCELLED;
+        }
+    }
     al_stream_t *st = NULL;
     int32_t rc = al_stream_new(sample_rate, channels, frame_ms, ring_ms, &st);
     if (rc != 0) {
         return rc;
     }
-    if (exclude_self != 0 && exclude_self != 1) {
-        al_stream_free(st);
-        return PION_AUDIO_LOOPBACK_E_INVALID_ARG;
-    }
     st->backend = AL_BACKEND_SYSTEM;
+    st->open_timeout_ms = timeout_ms;
+    st->open_cancel = cancel;
     rc = al_sys_open(st, exclude_self);
     if (rc != 0) {
         al_stream_free(st);
@@ -1854,6 +2140,48 @@ int32_t pion_audio_loopback_inject_f32(int64_t h, const uint8_t *data, int64_t d
     } else {
         al_feed_interleaved(st, st->src_rate, data, (uint32_t)st->src_channels, AL_FMT_F32, (uint32_t)frames);
         rc = frames;
+    }
+    al_unlock(&st->feed_lock);
+    al_unpin(s);
+    return rc;
+}
+
+int32_t pion_audio_loopback_inject_buffers(int64_t h, int32_t fmt, int32_t nbuf, const void *const *data,
+                                           const uint32_t *channels, const uint32_t *bytes) {
+    if ((fmt != AL_FMT_F32 && fmt != AL_FMT_I16 && fmt != AL_FMT_I32) || nbuf < 1 ||
+        nbuf > PION_AUDIO_LOOPBACK_MAX_SOURCE_CH || data == NULL || channels == NULL || bytes == NULL) {
+        return PION_AUDIO_LOOPBACK_E_INVALID_ARG;
+    }
+    int32_t rc = 0;
+    al_slot_t *s = al_pin_fed(h, &rc);
+    if (s == NULL) {
+        return rc;
+    }
+    al_stream_t *st = s->obj;
+    rc = 0; // al_pin leaves its failure status in `rc`
+    uint32_t total = 0;
+    uint64_t frames = UINT64_MAX;
+    size_t width = al_fmt_width(fmt);
+    for (int32_t b = 0; b < nbuf && rc == 0; b++) {
+        if (channels[b] == 0 || data[b] == NULL || bytes[b] % (width * channels[b]) != 0) {
+            rc = PION_AUDIO_LOOPBACK_E_INVALID_ARG;
+            break;
+        }
+        total += channels[b];
+        uint64_t f = bytes[b] / (width * channels[b]);
+        if (f < frames) {
+            frames = f;
+        }
+    }
+    if (rc == 0 && (total != (uint32_t)st->src_channels || frames == 0 || frames > (uint64_t)st->src_rate * 10u)) {
+        rc = PION_AUDIO_LOOPBACK_E_INVALID_ARG;
+    }
+    if (rc == 0) {
+        if (A_LOAD(&st->stop, ACQ)) {
+            rc = PION_AUDIO_LOOPBACK_E_CLOSED;
+        } else {
+            rc = (int32_t)al_feed_buffers(st, st->src_rate, fmt, (uint32_t)nbuf, data, channels, bytes);
+        }
     }
     al_unlock(&st->feed_lock);
     al_unpin(s);

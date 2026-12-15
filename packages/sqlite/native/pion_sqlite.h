@@ -111,6 +111,12 @@ void pion_sqlite_free(void *ptr);
 int64_t pion_sqlite_monotonic_ns(void);
 int32_t pion_sqlite_libversion_number(void);
 void *pion_sqlite_libversion(int64_t *out_len);
+// v0.4.0: the file name of database `schema` ("main", "temp" or an ATTACH name; `schema_len`
+// bytes, NUL-terminated there, no NUL before), copied under `conn_lock` (malloc'd, free with
+// `pion_sqlite_free`). Returns NULL with `*out_rc = SQLITE_OK` when it has no file (`:memory:`, a
+// temporary or anonymous database, no such schema), NULL with SQLITE_MISUSE for an invalid or
+// closed handle or a bad schema argument, NULL with SQLITE_NOMEM when the copy fails.
+void *pion_sqlite_db_filename(int64_t db, const char *schema, int32_t schema_len, int64_t *out_len, int32_t *out_rc);
 
 // Thread-safe without `conn_lock`: pins the handle only, so it reaches a statement running on
 // another thread (also while `close` waits for that statement to drain).

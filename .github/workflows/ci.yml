@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # Pinned AFK-surf/pion compiler revision used to build and test packages.
-  PION_REV: d989effaa969749e51a978dd9563680284fb1ed7
+  PION_REV: 9ec77195502b98d2f2cd153992f5ce8076311fba
 
 jobs:
   linux:
@@ -306,9 +306,9 @@ jobs:
           fi
 
   ci-policy:
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@d989effaa969749e51a978dd9563680284fb1ed7
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@9ec77195502b98d2f2cd153992f5ce8076311fba
     with:
-      policy-ref: d989effaa969749e51a978dd9563680284fb1ed7
+      policy-ref: 9ec77195502b98d2f2cd153992f5ce8076311fba
       default-branch: main
       max-timeout: 3
       forbid-pr-cache-save: true

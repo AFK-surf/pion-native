@@ -49,7 +49,9 @@ def rc_total(r):
 # 0.1.8 (`sha256_portable` since); its SHA-NI / ARMv8 and, since 0.1.8, AVX2 / SSSE3 kernels appear
 # under their own names when the CPU has them. `fe64_*` / `x25519_fe64` are the radix-2^64 BMI2 + ADX
 # X25519 of 0.1.11, `tail_and_lengths` its AES-GCM tail and `wide_seal` / `wide_open` / `use_wide` its
-# VAES AES-GCM, counted with Curve25519 and AES-GCM. Only C functions (`external`) count as AES-GCM:
+# VAES AES-GCM, counted with Curve25519 and AES-GCM; `ge64_*` / `ed64_*` / `fe51_to_fe64` /
+# `ed25519_base_fe64` / `x25519_base_fe64` are the radix-2^64 Ed25519 (and fixed-base X25519) of
+# 0.1.12, counted with Curve25519. Only C functions (`external`) count as Curve25519 and AES-GCM:
 # the Pion `aes_*` / `aes_backend_*` wrappers in `crypto` / `crypto_accel` stay with their package.
 EXTERNAL_IO = ("[external]", "recv_mmsg", "fill_tx", "prepare_msg.isra.0", "make_sockaddr.constprop.0",
                "acquire", "release", "pion_udp_send", "pion_udp_recv", "enc_push", "wr_i32", "wr_u32")
@@ -59,8 +61,9 @@ CPU_CLASSES = [
     ("SHA-256 / HMAC / HKDF (C)", lambda f: f["name"] in SHA256_KERNELS
         or f["name"].startswith(("pion_crypto_accel_sha256", "pion_crypto_accel_hmac", "pion_crypto_accel_expand",
                                  "ctx_"))),
-    ("Curve25519: X25519 + Ed25519 (C)", lambda f: re.match(
-        r"(ge_|fe_|fe64_|x25519_|precomp_|ed_|sc_|wnaf|sha512|pion_crypto_accel_(x25519|ed25519|sha512))", f["name"])),
+    ("Curve25519: X25519 + Ed25519 (C)", lambda f: f.get("category") == "external" and re.match(
+        r"(ge_|ge64_|fe_|fe64_|fe51_to_fe64|x25519_|ed25519_base_fe64|precomp_|ed_|ed64_|sc_|wnaf|sha512|"
+        r"pion_crypto_accel_(x25519|ed25519|sha512))", f["name"])),
     ("ML-KEM-768 (C)", lambda f: re.match(
         r"(keccak|rej_uniform|poly|kpke|basemul|ntt|invntt|pion_crypto_accel_mlkem)", f["name"])),
     ("AES-128-GCM + header protection (C)", lambda f: f.get("category") == "external" and re.match(

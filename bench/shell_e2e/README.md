@@ -18,13 +18,13 @@ system libzstd 1.5.5, whose output differs by 0.20% and 0.05% (see "Same compres
 sides"). Each side decodes the other's output in the interop matrix.
 
 This directory is not a workspace member. The default `pionc check|test .` and CI never build it.
-Use the published `AFK-surf/pion@19f9f746` toolchain pinned by CI, with its installed
+Use the published `AFK-surf/pion@d73fd5ed` toolchain pinned by CI, with its installed
 `share/pion/std` or a matching checkout in `PION_SRC`. The first build needs network access.
-The 24 Git entries in `pion/pion.lock` include `crypto` 0.8.4, `iroh_endpoint` 0.3.3,
+The 24 Git entries in `pion/pion.lock` include `crypto` 0.8.4, `iroh_endpoint` 0.3.5, `quic` 0.3.11,
 `updater` 0.3.6 and `flate` 0.1.6. The last two share a commit, which also supplies
 `semver` through a sibling path. Root pins keep `asn1`, `mlkem768`, `mlkem_core` and
 `sha3` at the `tls13-v0.6.5` commit across consumers, including `tls13` 0.6.6 and
-`crypto_accel` 0.1.14. Check for duplicate packages with `pionc check --json` and
+`crypto_accel` 0.1.15. Check for duplicate packages with `pionc check --json` and
 `pionc lint --json` in `pion/`.
 
 ```sh
@@ -48,7 +48,7 @@ fork + exec trampoline) in a temporary directory to read each program's own peak
 - on the two `quic-hs` workloads every run must report `resumed` = 0 (no TLS session resumed,
   see "Handshake fairness");
 - on Linux, before measuring, the trampoline must read `/bin/true`'s own peak RSS (under 16 MiB;
-  1,152 KiB in the run below) and not the runner's;
+  1,280 KiB in the run below) and not the runner's;
 - the report ends with a **North-Star** line for every implementation other than the baseline (in
   `--impl` order): the worst steady-state phase ratio, which workload and phase it is, and the
   range over all steady-state phases (in the JSON as `north_star_by_impl`; `north_star` keeps the
@@ -117,7 +117,7 @@ connection that closes without a confirmed handshake fails the run. This moves R
 times up (its single handshakes and `quic-hs`), so the handshake ratios of revisions before Wave 7
 are not comparable with the ones below. With the old end point a first run of the Wave 7
 `quic-hs` showed 0.35x–0.37x and single handshakes at 0.61x–0.69x; with the same end point on
-both sides they were 0.66x–0.74x and 0.87x–1.00x at Wave 7, and are 1.01x–1.06x and 1.22x–1.33x
+both sides they were 0.66x–0.74x and 0.87x–1.00x at Wave 7, and are 0.9990×–1.0913× and 1.19×–1.36×
 now on the Xeon host (tables below).
 
 ## Interoperability (real UDP, separate processes)
@@ -125,7 +125,7 @@ now on the Xeon host (tables below).
 `interop.py` runs every server × client pair for each group. Each client does a 4 MiB zstd
 upload, then 2,000 DATAGRAM echoes with a NAT rebind after 1,000, then a 1 MiB echo stream after
 the rebind, then a close. On Xeon all 32 combinations passed. A, B, Rust and a fourth
-control (A sources built with B’s compiler, used only for interop) each ran as server
+control (a stripped copy of A, used only for interop) each ran as server
 and client with both key exchange groups. Within each group:
 
 - the client's stdout is byte-identical across all pairs of a group;
@@ -135,9 +135,10 @@ and client with both key exchange groups. Within each group:
 
 ## Head-to-head results
 
-A is [`05021080`](https://github.com/AFK-surf/pion-native/commit/05021080d804f1dcfc65335bf49d7bd753c4c195) with `pionc` `c462ef48` and `crypto_accel` 0.1.13.
-B uses `pionc` `19f9f746` and `crypto_accel` 0.1.14. The benchmark sources and
-Rust twin are unchanged. A/B measures the combined effect of both updates.
+A is [`7f071516`](https://github.com/AFK-surf/pion-native/commit/7f0715162761c663481cff3fd0310d8c567d7447) with `pionc` `19f9f746`, `crypto_accel` 0.1.14,
+`quic` 0.3.9 and `iroh_endpoint` 0.3.3. B uses `pionc` `d73fd5ed`, `crypto_accel` 0.1.15,
+`quic` 0.3.11 and `iroh_endpoint` 0.3.5. The fixtures and Rust twin are unchanged.
+A/B measures the four updates together.
 Both Pion builds use published Linux x86-64 toolchains with `--release`.
 Rust uses `--release` with fat LTO. X means X25519 and PQ means X25519MLKEM768.
 
@@ -169,219 +170,264 @@ Phase times use each program's own microsecond or nanosecond counters.
 
 ### Xeon
 
-The 256 KiB echo including the digest was faster in B than in A and Rust in
-all nine rounds. The digest accounts for most of that clock. The stream alone
-took 5.012 ms in B versus 4.623 ms in Rust. B also trailed Rust on DATAGRAM
-echoes in eight rounds out of nine. All three implementations took 171–214 ms
-in the first two rounds and 108–132 ms in the last seven. No retransmissions
-were reported. The A and B medians differ by just 0.007 ms.
+B completed 10,000 DATAGRAM echoes in 123.582 ms, down from 126.747 ms in A.
+B beat A in all nine rounds (paired median 1.0323×) and Rust in two.
+Rust took 120.909 ms (Rust/B 0.9784×). The 256 KiB stream alone took
+5.118 ms in B and 5.164 ms in Rust. The ratio of medians favored B (1.0090×)
+while the paired median favored Rust (0.9947×).
 
-For 200 PQ handshakes the ratio of medians favors B over A (1.0461×), while
-the paired median favors A (0.9922×). The same reversal appears in the stream
-alone, netwatch and SQLite. Both uploads and relay beat Rust in every round.
-B used more peak memory than Rust for relay and storage. The single
-handshakes in both uploads and DATAGRAM took longer in B than in A.
+Two short phases slowed down in all nine pairs. Netwatch rose from 141.0 to
+147.7 μs and the initial DATAGRAM handshake from 755 to 779 μs. Rust took
+10.23× and 1.36× as long as B, respectively. For 200 PQ handshakes B took
+155.894 ms versus A's 155.141 ms. A/B was 0.9952× (−0.48%), with paired
+ratios on both sides of 1 [0.9861, 1.0368]. B lost six of the nine pairs.
 
-The stripped Pion executable stayed at 2,163,080 bytes (2.163 MB) in A and B.
-Rust occupied 7,488,224 bytes (7.488 MB). B saved 5,325,144 bytes (71.11%)
-against Rust. Sizes use decimal MB.
+The two statistics also disagree on A/B for DATAGRAM setup and digest,
+200 X handshakes (phase, wall and CPU), SQLite and Opus. In each case except
+Opus the ratio of medians favors B and the paired median favors A. For the
+relay handshake, as for the stream alone, the ratio of medians favors B
+and the paired median favors Rust.
 
-Intel Xeon CPU @ 2.00 GHz, two logical CPUs, Linux x86-64, GNU ld 2.42,
-rustc 1.100.1, SQLite 3.45.1 and libopus 1.4. One-minute load averages
-were 2.93 before and 2.47 after the run. Pion used system libzstd 1.5.5
-and Rust used bundled 1.6.0. The compressed uploads were 967,499 bytes
-in A and B and 965,527 bytes in Rust. Relay output was 2,010,425 and
-2,009,395 bytes respectively.
+The stripped executable grew from 2,163,080 to 2,175,368 bytes (+12,288 bytes,
++0.57%). B was 5,312,856 bytes smaller than Rust (7,488,224 bytes), a 70.95%
+reduction. Peak RSS exceeded Rust's for relay and storage.
+
+In B, the `ClientSide::on_datagram` fast loop has no `jae` bounds checks
+and no conditional jumps crossing a 32-byte boundary. The fallback retains
+both checks. A separate `je` elsewhere in the function crosses a boundary.
+
+GNU `objdump -d` shows A checking both byte loads at `0x15f186` and
+`0x15f194`. B tests both lengths against 999 before entering the fast path.
+The loop occupies `0x164440` through `0x16445d`, with `jne` at `0x16444e`
+and `jl` at `0x16445c`. The fallback checks are at `0x164396` and `0x1643a4`.
+Outside the loop, `je` at `0x16457f` straddles a boundary and `jge` at
+`0x16431a` ends exactly at one.
+
+Intel Xeon CPU @ 2.20 GHz, 12 logical CPUs, Linux x86-64, GNU ld 2.42,
+rustc 1.100.1, SQLite 3.45.1, system libzstd 1.5.5 and libopus 1.4.
+One-minute load averages were 2.07 before and 1.77 after measurement.
+The CPU cgroup recorded zero throttled periods and zero throttled microseconds.
+Both uploads produced 967,499 compressed bytes in A and B versus 965,527
+in Rust. Relay produced 2,010,425 versus 2,009,395 bytes.
 
 The latest AMD EPYC results remain those of `4d56f1dd`. No EPYC instance was available for this run.
 
+#### Whole process (ms)
+
 | Workload | A | B | Rust | A/B | Rust/B |
 |---|---:|---:|---:|---:|---:|
-| Upload X · WALL | 103.7400 [101.1700, 119.0600] | 101.0100 [98.6200, 104.4400] | 186.7800 [183.8700, 202.0900] | 1.0270× (+2.70%) · 1.0319 [0.9845, 1.2007] | 1.8491× (+84.91%) · 1.8710 [1.7884, 2.0189] |
-| Upload X · CPU | 99.6000 [98.0200, 111.6900] | 96.8200 [94.3900, 99.9100] | 185.6000 [182.9100, 200.9200] | 1.0287× (+2.87%) · 1.0287 [0.9963, 1.1780] | 1.9170× (+91.70%) · 1.9417 [1.8577, 2.0895] |
-| Upload PQ · WALL | 107.3100 [103.0900, 169.2900] | 101.3000 [99.9400, 173.8900] | 187.9100 [184.2800, 219.8400] | 1.0593× (+5.93%) · 1.0554 [0.9339, 1.4713] | 1.8550× (+85.50%) · 1.8558 [1.2642, 1.9972] |
-| Upload PQ · CPU | 103.0400 [98.9100, 152.7200] | 97.0800 [95.6800, 155.5000] | 186.7900 [183.1900, 216.1200] | 1.0614× (+6.14%) · 1.0570 [0.9281, 1.4364] | 1.9241× (+92.41%) · 1.9270 [1.3898, 2.0736] |
-| DATAGRAM · WALL | 163.4600 [160.5900, 291.6500] | 161.6000 [159.0700, 278.7800] | 227.7800 [220.7600, 401.6900] | 1.0115× (+1.15%) · 1.0216 [0.9256, 1.0869] | 1.4095× (+40.95%) · 1.4218 [1.2113, 1.4888] |
-| DATAGRAM · CPU | 162.4200 [159.4300, 280.7100] | 160.3400 [157.8400, 273.9900] | 226.5400 [219.7000, 398.7700] | 1.0130× (+1.30%) · 1.0220 [0.9263, 1.0881] | 1.4129× (+41.29%) · 1.4242 [1.2163, 1.4907] |
-| 200 X · WALL | 126.9900 [125.2200, 136.5800] | 125.7100 [123.3600, 129.2300] | 187.8400 [179.1800, 192.5600] | 1.0102× (+1.02%) · 1.0201 [0.9820, 1.0592] | 1.4942× (+49.42%) · 1.4749 [1.3895, 1.5329] |
-| 200 X · CPU | 125.9500 [124.2600, 135.2200] | 124.7200 [122.3500, 127.9800] | 186.8000 [178.1000, 191.4100] | 1.0099× (+0.99%) · 1.0205 [0.9832, 1.0733] | 1.4978× (+49.78%) · 1.4796 [1.4136, 1.5354] |
-| 200 PQ · WALL | 184.8000 [163.5900, 269.6000] | 177.4300 [165.5800, 289.3400] | 233.3600 [215.8000, 368.3700] | 1.0415× (+4.15%) · 0.9880 [0.9060, 1.0580] | 1.3152× (+31.52%) · 1.3152 [0.9173, 1.6091] |
-| 200 PQ · CPU | 183.6900 [162.5200, 256.2800] | 175.7500 [164.4900, 261.3200] | 231.9100 [214.7900, 351.6100] | 1.0452× (+4.52%) · 0.9819 [0.9443, 1.0452] | 1.3195× (+31.95%) · 1.3250 [0.9204, 1.5698] |
-| Relay · WALL | 204.1900 [198.4500, 242.1500] | 198.1100 [189.2500, 228.2800] | 276.7700 [269.3200, 291.5600] | 1.0307× (+3.07%) · 1.0460 [0.9045, 1.2223] | 1.3971× (+39.71%) · 1.3998 [1.2251, 1.5037] |
-| Relay · CPU | 202.8400 [197.1600, 240.8200] | 196.9800 [188.1000, 226.8600] | 275.5000 [268.1300, 288.4300] | 1.0297× (+2.97%) · 1.0442 [0.9036, 1.2226] | 1.3986× (+39.86%) · 1.4023 [1.2260, 1.4964] |
-| Storage · WALL | 414.1200 [394.2200, 551.6700] | 408.5100 [394.4100, 453.7500] | 439.5600 [427.7800, 561.4000] | 1.0137× (+1.37%) · 1.0188 [0.9650, 1.2263] | 1.0760× (+7.60%) · 1.0833 [0.9755, 1.2372] |
-| Storage · CPU | 84.7000 [82.2800, 119.8400] | 83.5100 [79.9700, 119.4800] | 115.0200 [111.5600, 190.0200] | 1.0142× (+1.42%) · 1.0060 [0.9818, 1.0449] | 1.3773× (+37.73%) · 1.4086 [1.1932, 1.5904] |
+| Upload X · WALL | 110.0800 [108.8000, 112.4700] | 109.6600 [108.1500, 112.0200] | 201.8900 [200.9700, 204.8000] | 1.0038× (+0.38%) · 1.0058 [0.9818, 1.0227] | 1.8411× (+84.11%) · 1.8435 [1.8043, 1.8664] |
+| Upload X · CPU | 105.2300 [104.4700, 107.1100] | 104.8900 [103.8600, 106.6300] | 200.8400 [199.8600, 203.5800] | 1.0032× (+0.32%) · 1.0065 [0.9809, 1.0212] | 1.9148× (+91.48%) · 1.9184 [1.8843, 1.9338] |
+| Upload PQ · WALL | 110.3600 [109.0800, 113.2000] | 110.1800 [108.6700, 112.6200] | 202.0500 [201.0500, 204.0100] | 1.0016× (+0.16%) · 1.0052 [0.9868, 1.0235] | 1.8338× (+83.38%) · 1.8423 [1.7979, 1.8504] |
+| Upload PQ · CPU | 105.9700 [104.7600, 107.8400] | 105.7900 [104.3600, 107.1900] | 200.8800 [199.8400, 202.8700] | 1.0017× (+0.17%) · 1.0042 [0.9958, 1.0165] | 1.8989× (+89.89%) · 1.9064 [1.8776, 1.9165] |
+| DATAGRAM · WALL | 175.7800 [174.4800, 187.8800] | 172.5200 [170.2700, 174.8200] | 242.9800 [239.0200, 247.4500] | 1.0189× (+1.89%) · 1.0234 [1.0034, 1.0848] | 1.4084× (+40.84%) · 1.4116 [1.3817, 1.4287] |
+| DATAGRAM · CPU | 174.6600 [173.2500, 186.8200] | 171.3900 [169.1500, 173.7000] | 241.8900 [237.7600, 246.2000] | 1.0191× (+1.91%) · 1.0238 [1.0039, 1.0863] | 1.4113× (+41.13%) · 1.4142 [1.3838, 1.4316] |
+| 200 X · WALL | 129.2400 [128.4900, 132.1200] | 128.7700 [128.5200, 130.4600] | 188.1300 [187.1700, 191.9700] | 1.0036× (+0.36%) · 0.9992 [0.9894, 1.0266] | 1.4610× (+46.10%) · 1.4635 [1.4444, 1.4798] |
+| 200 X · CPU | 128.1100 [127.3500, 130.9700] | 127.6000 [127.3000, 129.2400] | 186.9900 [186.0000, 190.7500] | 1.0040× (+0.40%) · 0.9996 [0.9900, 1.0267] | 1.4654× (+46.54%) · 1.4673 [1.4487, 1.4845] |
+| 200 PQ · WALL | 175.6300 [174.9800, 182.5500] | 176.6400 [175.4300, 178.3900] | 224.4900 [223.0400, 231.7200] | 0.9943× (-0.57%) · 0.9954 [0.9819, 1.0400] | 1.2709× (+27.09%) · 1.2709 [1.2540, 1.3116] |
+| 200 PQ · CPU | 174.4600 [173.7900, 181.3700] | 175.4200 [174.3100, 177.1500] | 223.4000 [221.8900, 230.5900] | 0.9945× (-0.55%) · 0.9950 [0.9826, 1.0396] | 1.2735× (+27.35%) · 1.2726 [1.2562, 1.3145] |
+| Relay · WALL | 210.3200 [206.9800, 217.9700] | 209.9000 [205.1500, 218.0200] | 294.3400 [291.6800, 297.6100] | 1.0020× (+0.20%) · 1.0082 [0.9524, 1.0394] | 1.4023× (+40.23%) · 1.4102 [1.3427, 1.4501] |
+| Relay · CPU | 209.0900 [205.8400, 216.8000] | 208.6900 [203.9200, 216.8300] | 293.1400 [290.4300, 296.2900] | 1.0019× (+0.19%) · 1.0082 [0.9521, 1.0400] | 1.4047× (+40.47%) · 1.4140 [1.3444, 1.4528] |
+| Storage · WALL | 402.9600 [393.9300, 421.0000] | 402.9900 [390.5000, 419.7800] | 432.2900 [422.0300, 459.9000] | 0.9999× (-0.01%) · 0.9886 [0.9689, 1.0521] | 1.0727× (+7.27%) · 1.0769 [1.0298, 1.1283] |
+| Storage · CPU | 86.2400 [85.1400, 86.5100] | 86.6700 [85.2800, 87.3000] | 121.8000 [121.4300, 124.8900] | 0.9950× (-0.50%) · 0.9956 [0.9869, 1.0067] | 1.4053× (+40.53%) · 1.4064 [1.3933, 1.4373] |
 
-Peak RSS in decimal MB across all nine rounds and the SHA-256 prefix of the shared stdout.
+#### Peak RSS across nine rounds (decimal MB)
 
-| Workload | A | B | Rust | SHA-256 |
+| Peak MB | A | B | Rust | stdout SHA-256 prefix |
 |---|---:|---:|---:|---|
-| Upload X | 11.796 | 11.887 | 12.714 | `4854b646c9fb57a4` |
-| Upload PQ | 11.928 | 11.928 | 12.845 | `927aa6f5fac6e363` |
-| DATAGRAM | 6.029 | 6.160 | 7.995 | `945e8bfe910dcb69` |
-| 200 X | 5.243 | 5.243 | 7.471 | `335172aceb925e61` |
-| 200 PQ | 5.243 | 5.243 | 7.471 | `14546638f04afe06` |
-| Relay | 12.059 | 12.190 | 11.141 | `64bbdb1fb15bf815` |
-| Storage | 9.228 | 9.265 | 9.044 | `1c93dceefcf99084` |
+| Upload X | 11.796 | 11.796 | 12.714 | 4854b646c9fb57a4 |
+| Upload PQ | 11.928 | 11.928 | 12.845 | 927aa6f5fac6e363 |
+| DATAGRAM | 6.029 | 6.029 | 7.995 | 945e8bfe910dcb69 |
+| 200 X | 5.243 | 5.243 | 7.471 | 335172aceb925e61 |
+| 200 PQ | 5.243 | 5.243 | 7.602 | 14546638f04afe06 |
+| Relay | 12.059 | 12.190 | 11.141 | 64bbdb1fb15bf815 |
+| Storage | 9.265 | 9.208 | 8.782 | 1c93dceefcf99084 |
 
-Phase times in ms
+#### Phases (ms)
 
 | Workload | A | B | Rust | A/B | Rust/B |
 |---|---:|---:|---:|---:|---:|
-| Upload X · setup | 4.0310 [3.8960, 8.8580] | 3.9190 [3.8060, 4.1210] | 49.8120 [49.1860, 62.5330] | 1.0286× (+2.86%) · 1.0572 [0.9495, 2.1495] | 12.7104× (+1171.04%) · 12.8030 [12.1565, 16.3999] |
-| Upload X · handshake | 0.7400 [0.6640, 0.9660] | 0.7710 [0.7000, 0.7940] | 0.8740 [0.7980, 1.4050] | 0.9598× (-4.02%) · 0.9433 [0.8748, 1.3800] | 1.1336× (+13.36%) · 1.1511 [1.0166, 1.8223] |
-| Upload X · upload | 95.6370 [93.1970, 105.1870] | 92.9500 [90.8680, 95.9340] | 132.6610 [130.4830, 147.5820] | 1.0289× (+2.89%) · 1.0329 [0.9889, 1.1576] | 1.4272× (+42.72%) · 1.4360 [1.3828, 1.5860] |
-| Upload PQ · setup | 4.0040 [3.9330, 13.3190] | 3.8980 [3.8120, 8.7440] | 49.6120 [49.1180, 50.6170] | 1.0272× (+2.72%) · 1.0265 [0.8402, 1.5232] | 12.7276× (+1172.76%) · 12.7778 [5.7888, 13.0113] |
-| Upload PQ · handshake | 0.9790 [0.9140, 4.4080] | 1.0220 [0.9270, 2.3890] | 1.1060 [0.9990, 1.5930] | 0.9579× (-4.21%) · 0.9723 [0.8699, 1.8451] | 1.0822× (+8.22%) · 1.0798 [0.4864, 1.4469] |
-| Upload PQ · upload | 99.0010 [95.0240, 145.2060] | 93.1460 [91.5680, 156.3090] | 134.3810 [130.8030, 163.7420] | 1.0629× (+6.29%) · 1.0647 [0.9287, 1.5104] | 1.4427× (+44.27%) · 1.4431 [1.0476, 1.5972] |
-| DATAGRAM · setup | 0.1990 [0.1770, 0.2970] | 0.2050 [0.1890, 0.2860] | 48.3000 [47.0900, 88.9390] | 0.9707× (-2.93%) · 0.9363 [0.7645, 1.2124] | 235.6098× (+23460.98%) · 247.3264 [198.2521, 310.9755] |
-| DATAGRAM · handshake | 0.7360 [0.6840, 1.0370] | 0.7500 [0.6790, 1.1100] | 0.9310 [0.8090, 1.5380] | 0.9813× (-1.87%) · 0.9733 [0.8598, 1.0839] | 1.2413× (+24.13%) · 1.2432 [1.1605, 1.4634] |
-| DATAGRAM · 10,000 echoes | 116.3480 [113.1550, 213.9660] | 116.3550 [113.5900, 201.1260] | 113.3650 [108.2390, 189.3090] | 0.9999× (-0.01%) · 0.9933 [0.8847, 1.1036] | 0.9743× (-2.57%) · 0.9414 [0.8561, 1.0842] |
-| DATAGRAM · echo + digest | 43.3450 [42.7300, 72.2720] | 40.9930 [39.9340, 71.4180] | 61.1400 [60.6800, 118.5900] | 1.0574× (+5.74%) · 1.0470 [1.0120, 1.1168] | 1.4915× (+49.15%) · 1.4995 [1.0737, 1.6605] |
-| DATAGRAM · digest | 38.3690 [38.0510, 62.7660] | 35.8910 [35.1160, 63.0360] | 56.4280 [56.0600, 109.9790] | 1.0690× (+6.90%) · 1.0611 [0.9957, 1.1185] | 1.5722× (+57.22%) · 1.5687 [1.1603, 1.7693] |
-| DATAGRAM · echo less digest | 5.0330 [4.6790, 9.5060] | 5.0120 [4.5630, 8.8680] | 4.6230 [4.5210, 8.6110] | 1.0042× (+0.42%) · 0.9964 [0.9198, 1.1341] | 0.9224× (-7.76%) · 0.9308 [0.5121, 1.0327] |
-| 200 X · setup | 0.0490 [0.0420, 0.0550] | 0.0550 [0.0530, 0.0600] | 47.8820 [46.9130, 57.7190] | 0.8909× (-10.91%) · 0.9000 [0.7636, 1.0000] | 870.5818× (+86958.18%) · 874.6364 [788.7833, 1089.0377] |
-| 200 X · handshakes | 108.8640 [107.5530, 116.7020] | 107.5590 [105.1130, 110.2170] | 119.2520 [115.8250, 127.6620] | 1.0121× (+1.21%) · 1.0211 [0.9873, 1.0733] | 1.1087× (+10.87%) · 1.1149 [1.0653, 1.1781] |
-| 200 PQ · setup | 0.0690 [0.0450, 0.0980] | 0.0640 [0.0550, 0.0970] | 48.5120 [47.1930, 84.5650] | 1.0781× (+7.81%) · 0.8594 [0.7010, 1.6545] | 758.0000× (+75700.00%) · 803.2258 [502.0532, 1098.2468] |
-| 200 PQ · handshakes | 163.4580 [144.5730, 240.0710] | 156.2580 [145.7080, 259.6210] | 164.7410 [150.4140, 258.5130] | 1.0461× (+4.61%) · 0.9922 [0.9001, 1.0597] | 1.0543× (+5.43%) · 1.0543 [0.7270, 1.3592] |
-| Relay · setup | 4.1380 [3.9030, 4.9860] | 3.8840 [3.7650, 4.1790] | 2.0810 [1.9880, 3.4650] | 1.0654× (+6.54%) · 1.0624 [1.0088, 1.2837] | 0.5358× (-46.42%) · 0.5458 [0.4757, 0.9203] |
-| Relay · handshake | 0.0740 [0.0660, 0.1060] | 0.0720 [0.0670, 0.1260] | 0.0760 [0.0720, 0.0990] | 1.0278× (+2.78%) · 0.9474 [0.5873, 1.4930] | 1.0556× (+5.56%) · 1.0286 [0.7451, 1.3239] |
-| Relay · transfer | 196.4920 [190.6070, 233.1010] | 190.5580 [181.0440, 220.2430] | 271.3910 [264.3050, 285.8930] | 1.0311× (+3.11%) · 1.0437 [0.8965, 1.2225] | 1.4242× (+42.42%) · 1.4280 [1.2447, 1.5336] |
-| Storage · netwatch | 0.1444 [0.1187, 0.2352] | 0.1257 [0.1204, 0.4413] | 1.4546 [1.2700, 1.6631] | 1.1481× (+14.81%) · 0.9793 [0.5331, 1.4348] | 11.5682× (+1056.82%) · 11.0391 [2.9945, 13.5812] |
-| Storage · fs_ops | 350.6258 [330.2061, 486.9509] | 346.7816 [331.7963, 383.8094] | 351.4273 [341.6960, 416.4162] | 1.0111× (+1.11%) · 1.0226 [0.9513, 1.2687] | 1.0134× (+1.34%) · 1.0122 [0.9212, 1.1494] |
-| Storage · SQLite | 28.4439 [27.3516, 46.5390] | 28.3027 [27.4458, 38.9634] | 29.5178 [28.4644, 39.9056] | 1.0050× (+0.50%) · 0.9980 [0.9202, 1.1944] | 1.0429× (+4.29%) · 1.0503 [0.9183, 1.2442] |
-| Storage · Opus | 31.8911 [31.2581, 54.1549] | 30.9299 [30.3782, 47.0739] | 54.1875 [52.6341, 100.1026] | 1.0311× (+3.11%) · 1.0263 [0.9653, 1.1504] | 1.7519× (+75.19%) · 1.7439 [1.6822, 2.1265] |
+| Upload X · setup | 4.4100 [4.3900, 4.5450] | 4.2180 [4.0770, 4.3080] | 53.4130 [53.2720, 53.9520] | 1.0455× (+4.55%) · 1.0461 [1.0304, 1.1148] | 12.6631× (+1166.31%) · 12.6382 [12.3658, 13.2333] |
+| Upload X · handshake | 0.7740 [0.7610, 0.8670] | 0.8080 [0.7590, 0.8340] | 1.0440 [1.0300, 1.0730] | 0.9579× (-4.21%) · 0.9938 [0.9185, 1.0586] | 1.2921× (+29.21%) · 1.3004 [1.2482, 1.3887] |
+| Upload X · upload | 100.9390 [99.7470, 103.2170] | 100.6810 [99.4580, 103.0760] | 144.1100 [143.2720, 147.1200] | 1.0026× (+0.26%) · 1.0036 [0.9793, 1.0218] | 1.4314× (+43.14%) · 1.4341 [1.4028, 1.4533] |
+| Upload PQ · setup | 4.4040 [4.3620, 4.4500] | 4.2410 [3.9950, 4.2550] | 53.4970 [53.3400, 53.8770] | 1.0384× (+3.84%) · 1.0384 [1.0280, 1.0966] | 12.6142× (+1161.42%) · 12.6598 [12.5575, 13.3517] |
+| Upload PQ · handshake | 1.0520 [1.0370, 1.1470] | 1.0800 [1.0660, 1.1150] | 1.2900 [1.2650, 1.4050] | 0.9741× (-2.59%) · 0.9768 [0.9427, 1.0740] | 1.1944× (+19.44%) · 1.1944 [1.1623, 1.3155] |
+| Upload PQ · upload | 101.1390 [99.8720, 103.8920] | 100.9800 [99.7320, 103.3400] | 143.9960 [143.2680, 145.5710] | 1.0016× (+0.16%) · 1.0034 [0.9864, 1.0229] | 1.4260× (+42.60%) · 1.4299 [1.3967, 1.4399] |
+| DATAGRAM · setup | 0.2470 [0.2020, 0.2740] | 0.2420 [0.2150, 0.2660] | 51.3170 [51.2410, 51.7580] | 1.0207× (+2.07%) · 0.9844 [0.9140, 1.1322] | 212.0537× (+21105.37%) · 213.1405 [194.5789, 238.3302] |
+| DATAGRAM · handshake | 0.7550 [0.7380, 0.7670] | 0.7790 [0.7550, 0.8350] | 1.0580 [1.0130, 1.0950] | 0.9692× (-3.08%) · 0.9753 [0.9114, 0.9871] | 1.3582× (+35.82%) · 1.3437 [1.2671, 1.4093] |
+| DATAGRAM · 10,000 echoes | 126.7470 [125.6250, 137.2300] | 123.5820 [121.6920, 125.8760] | 120.9090 [117.1040, 125.0480] | 1.0256× (+2.56%) · 1.0323 [1.0069, 1.1054] | 0.9784× (-2.16%) · 0.9833 [0.9502, 1.0072] |
+| DATAGRAM · echo + digest | 44.1400 [43.9690, 50.8880] | 43.9020 [43.7360, 44.3740] | 66.7050 [66.1480, 66.8510] | 1.0054× (+0.54%) · 1.0056 [0.9937, 1.1591] | 1.5194× (+51.94%) · 1.5128 [1.4907, 1.5281] |
+| DATAGRAM · digest | 38.8050 [38.6720, 45.2770] | 38.7600 [38.6680, 39.0300] | 61.4490 [61.0700, 61.6070] | 1.0012× (+0.12%) · 0.9998 [0.9942, 1.1674] | 1.5854× (+58.54%) · 1.5844 [1.5647, 1.5925] |
+| DATAGRAM · echo less digest | 5.3770 [5.1590, 5.6110] | 5.1180 [5.0610, 5.5760] | 5.1640 [5.0320, 5.3070] | 1.0506× (+5.06%) · 1.0510 [0.9510, 1.0963] | 1.0090× (+0.90%) · 0.9947 [0.9261, 1.0362] |
+| 200 X · setup | 0.0580 [0.0510, 0.0650] | 0.0630 [0.0580, 0.0660] | 51.3670 [51.1180, 52.0760] | 0.9206× (-7.94%) · 0.8906 [0.8030, 1.0656] | 815.3492× (+81434.92%) · 826.6032 [775.5455, 881.3448] |
+| 200 X · handshakes | 110.2700 [109.7940, 112.5490] | 110.1690 [109.8910, 111.3970] | 120.2260 [119.8320, 123.8710] | 1.0009× (+0.09%) · 0.9986 [0.9890, 1.0237] | 1.0913× (+9.13%) · 1.0938 [1.0828, 1.1155] |
+| 200 PQ · setup | 0.0530 [0.0470, 0.0650] | 0.0620 [0.0580, 0.0660] | 51.2740 [51.1830, 52.0960] | 0.8548× (-14.52%) · 0.8966 [0.7581, 1.0484] | 827.0000× (+82600.00%) · 828.1935 [775.8333, 885.9483] |
+| 200 PQ · handshakes | 155.1410 [154.8410, 160.9770] | 155.8940 [155.0840, 157.6140] | 155.7360 [154.5210, 161.5160] | 0.9952× (-0.48%) · 0.9952 [0.9861, 1.0368] | 0.9990× (-0.10%) · 0.9981 [0.9879, 1.0365] |
+| Relay · setup | 4.2730 [4.0120, 4.3790] | 4.1390 [3.8540, 4.2270] | 2.2230 [2.2000, 2.2360] | 1.0324× (+3.24%) · 1.0389 [0.9822, 1.0810] | 0.5371× (-46.29%) · 0.5364 [0.5290, 0.5732] |
+| Relay · handshake | 0.0880 [0.0770, 0.1070] | 0.0830 [0.0780, 0.1030] | 0.0850 [0.0760, 0.0960] | 1.0602× (+6.02%) · 1.0440 [0.7573, 1.2442] | 1.0241× (+2.41%) · 0.9753 [0.9320, 1.0465] |
+| Relay · transfer | 202.0040 [199.0340, 209.6180] | 201.8000 [197.4000, 210.1370] | 288.9160 [286.2350, 292.1430] | 1.0010× (+0.10%) · 1.0083 [0.9491, 1.0417] | 1.4317× (+43.17%) · 1.4395 [1.3669, 1.4800] |
+| Storage · netwatch | 0.1410 [0.1364, 0.2424] | 0.1477 [0.1374, 0.3570] | 1.5112 [1.4251, 2.2299] | 0.9544× (-4.56%) · 0.9732 [0.6789, 0.9978] | 10.2296× (+922.96%) · 10.1859 [6.2454, 15.4426] |
+| Storage · fs_ops | 335.7684 [327.1366, 354.1054] | 336.6645 [324.4327, 352.7975] | 340.0216 [328.9062, 363.6180] | 0.9973× (-0.27%) · 0.9868 [0.9669, 1.0625] | 1.0100× (+1.00%) · 1.0073 [0.9638, 1.0686] |
+| Storage · SQLite | 28.5194 [27.7459, 29.0043] | 27.9109 [27.1881, 29.6669] | 29.4333 [27.8811, 31.2351] | 1.0218× (+2.18%) · 0.9941 [0.9624, 1.0668] | 1.0545× (+5.45%) · 1.0383 [0.9744, 1.1203] |
+| Storage · Opus | 34.7010 [34.5361, 35.1301] | 34.7395 [34.5323, 35.2850] | 59.2712 [58.9109, 59.4545] | 0.9989× (-0.11%) · 1.0010 [0.9834, 1.0163] | 1.7062× (+70.62%) · 1.7067 [1.6850, 1.7212] |
 
-DATAGRAM phase by round in ms
+#### DATAGRAM echoes by round
 
-| Round | A | B | Rust | A/B | Rust/B | Resent A / B / Rust |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 | 213.966 | 201.126 | 189.309 | 1.0638× | 0.9412× | 0 / 0 / 0 |
-| 2 | 204.462 | 199.590 | 171.341 | 1.0244× | 0.8585× | 0 / 0 / 0 |
-| 3 | 113.155 | 119.778 | 109.819 | 0.9447× | 0.9169× | 0 / 0 / 0 |
-| 4 | 118.056 | 113.933 | 123.527 | 1.0362× | 1.0842× | 0 / 0 / 0 |
-| 5 | 113.784 | 115.429 | 109.277 | 0.9857× | 0.9467× | 0 / 0 / 0 |
-| 6 | 114.761 | 116.355 | 115.343 | 0.9863× | 0.9913× | 0 / 0 / 0 |
-| 7 | 125.359 | 113.590 | 113.365 | 1.1036× | 0.9980× | 0 / 0 / 0 |
-| 8 | 116.348 | 131.505 | 112.582 | 0.8847× | 0.8561× | 0 / 0 / 0 |
-| 9 | 114.206 | 114.973 | 108.239 | 0.9933× | 0.9414× | 0 / 0 / 0 |
+All three implementations reported zero retransmissions in every measured round.
+
+| Round | A ms | B ms | Rust ms | A/B | Rust/B |
+|---|---:|---:|---:|---:|---:|
+| 1 | 126.601 | 123.982 | 120.909 | 1.0211 | 0.9752 |
+| 2 | 125.625 | 121.692 | 119.664 | 1.0323 | 0.9833 |
+| 3 | 126.747 | 125.876 | 125.048 | 1.0069 | 0.9934 |
+| 4 | 126.768 | 123.464 | 124.090 | 1.0268 | 1.0051 |
+| 5 | 137.230 | 124.145 | 125.035 | 1.1054 | 1.0072 |
+| 6 | 125.753 | 122.147 | 120.944 | 1.0295 | 0.9902 |
+| 7 | 128.214 | 123.582 | 117.789 | 1.0375 | 0.9531 |
+| 8 | 128.862 | 124.715 | 118.508 | 1.0333 | 0.9502 |
+| 9 | 125.905 | 121.874 | 117.104 | 1.0331 | 0.9609 |
 
 ### CPU samples on Xeon
 
-The first B runs recorded zero profiler frames in 173 X and 169 PQ samples.
-DATAGRAM recorded two in `pion_prof_on_reserved_add` out of 162 (1.23%).
-Excluding those frames, the first `sha256_avx2` shares were 15.61%, 12.43%
-and 21.25%, respectively. A second series used nine A/B pairs per scenario
-in alternating order to check the short samples. Every pair produced matching
-program output. The tables below use only that second series.
+Five alternating A/B pairs per scenario produced matching program output
+after removing the compiler's profile summary. Each report used CPU mode only.
+The timing tables above come from separate unprofiled runs.
 
 Run each compiler with its matching source tree. For the handshake runs, replace the DATAGRAM
 arguments with `quic-hs x25519 200` and `quic-hs x25519mlkem768 200`.
 The DATAGRAM profile includes the digest and omits the echo stream.
 
 ```sh
-env -u PION_RT_LIB pionc run --release --profile=cpu --profile-out dg.json \
+env -u PION_RT_LIB PION_PROF_MODES=1 pionc run --release --profile=cpu --profile-out dg.json \
   bench/shell_e2e/pion -- quic-dgram x25519 10000 5000 0
 ```
 
-Pool counts by symbol across runs. Self shares follow `profile_attr.py`
-and exclude profiler samples. Inclusive shares weight each full-stack report
-by its sample count and include descendants, so they overlap. The two columns
-rank symbols independently. `[external]` groups unresolved samples.
-The three-function summaries exclude that group and the shell fixture. The digest runs
-inside the fixture and contributes to the SHA-256 kernel's self time.
-These shares describe the entire process. The timing tables above use separate
-unprofiled runs.
+The tables pool self samples across the five runs per build using
+`profile_attr.py`. Table percentages exclude profiler frames. The counts
+above each table use the full sample total. The function rankings omit
+the shell fixture and unresolved `[external]` samples.
 
-#### 200 X handshakes
+For DATAGRAM, fixture samples fell from 154 to 134 (−12.99%), AES-GCM
+including header protection from 83 to 72 (−13.25%), and `quic` from
+76 to 67 (−11.84%). RC held at 55. The AES-GCM bucket includes eight
+`finish_fused_tag` samples in B. SHA-256 includes the fixture's digest.
+The top three named functions outside the fixture were `sha256_avx2`,
+`pion_crypto_accel_seal_fused` and `pion_crypto_accel_open_fused`.
 
-A recorded 1,314 samples, including 0 profiler samples (0.00%). `sha256_avx2` accounted for 189/1314 (14.38%).
+#### 200 X
 
-B recorded 1,283 samples, including 0 profiler samples (0.00%). `sha256_avx2` accounted for 173/1283 (13.48%).
+A recorded 659 samples, including 0 profiler frames (0.00%).
+`pion_prof_on_reserved_add` accounted for 0 (0.00% of all samples).
+`pion_prof_on_reserved_sub` accounted for 0 (0.00% of all samples).
+`finish_fused_tag` accounted for 0 (0.00% of all samples).
 
-B changed by -0.90 percentage points against A in this run and -1.12 points against the earlier 14.6% at `05021080`.
+B recorded 665 samples, including 0 profiler frames (0.00%).
+`pion_prof_on_reserved_add` accounted for 0 (0.00% of all samples).
+`pion_prof_on_reserved_sub` accounted for 0 (0.00% of all samples).
+`finish_fused_tag` accounted for 3 (0.45% of all samples).
 
-B’s three leading named functions outside the fixture were `sha256_avx2` (13.48%), `ed64_verify_core` (12.24%), `x25519_fe64` (12.00%).
+| Self samples | A | B |
+|---|---:|---:|
+| Curve25519: X25519 + Ed25519 (C) | 274 (41.58%) | 258 (38.80%) |
+| SHA-256 / HMAC / HKDF (C) | 104 (15.78%) | 100 (15.04%) |
+| kernel / libc / udp bridge | 77 (11.68%) | 95 (14.29%) |
+| RC inc/dec/destroy (#811) | 72 (10.93%) | 52 (7.82%) |
+| quic | 30 (4.55%) | 33 (4.96%) |
+| tls13 | 22 (3.34%) | 31 (4.66%) |
+| other runtime / C | 19 (2.88%) | 28 (4.21%) |
+| crypto | 23 (3.49%) | 24 (3.61%) |
+| allocator | 14 (2.12%) | 18 (2.71%) |
+| asn1 | 4 (0.61%) | 8 (1.20%) |
+| AES-128-GCM + header protection (C) | 9 (1.37%) | 7 (1.05%) |
+| udp | 5 (0.76%) | 5 (0.75%) |
+| crypto_accel | 2 (0.30%) | 4 (0.60%) |
+| shell_e2e | 4 (0.61%) | 2 (0.30%) |
+| unlisted | 0 (0.00%) | 0 (0.00%) |
 
-| Rank | B self | Share | B inclusive | Share |
-|---:|---|---:|---|---:|
-| 1 | `sha256_avx2` | 13.48% | `[external]` | 76.38% |
-| 2 | `ed64_verify_core` | 12.24% | `start` | 34.22% |
-| 3 | `x25519_fe64` | 12.00% | `main` | 34.22% |
-| 4 | `[external]` | 11.93% | `pion_pkg_0L10_shell_ue2e_fn_main` | 34.22% |
-| 5 | `ge64_scalarmult_base` | 6.47% | `run_handshakes` | 34.22% |
-| 6 | `pion_rc_dec` | 4.60% | `QuicConnection::ingest_us` | 16.76% |
-| 7 | `pion_destroy` | 4.29% | `QuicConnection::receive_on` | 16.76% |
-| 8 | `pion_alloc_uninit` | 2.65% | `QuicConnection::receive_packet` | 16.21% |
-| 9 | `fe64_sqn.constprop.2` | 2.18% | `QuicConnection::receive_protected` | 15.90% |
-| 10 | `pion_rc_inc` | 2.10% | `QuicConnection::handle_payload` | 14.89% |
-| 11 | `fe64_sqn.constprop.1` | 1.64% | `QuicConnection::handle_frame` | 13.80% |
-| 12 | `pion_crypto_accel_expand` | 1.01% | `sha256_avx2` | 13.48% |
-| 13 | `ctx_final` | 0.86% | `ctx_update` | 12.70% |
-| 14 | `sha256_compress_w` | 0.78% | `ClientSide::turn` | 12.47% |
-| 15 | `pion_rc_mask` | 0.78% | `ed64_verify_core` | 12.24% |
+| Top non-fixture functions in B | A | B |
+|---|---:|---:|
+| `x25519_fe64` (external) | 96 (14.57%) | 96 (14.44%) |
+| `sha256_avx2` (external) | 88 (13.35%) | 83 (12.48%) |
+| `ed64_verify_core` (external) | 79 (11.99%) | 75 (11.28%) |
+| `ge64_scalarmult_base` (external) | 38 (5.77%) | 30 (4.51%) |
+| `pion_destroy` (runtime_rc) | 21 (3.19%) | 24 (3.61%) |
 
-#### 200 PQ handshakes
+#### 200 PQ
 
-A recorded 1,802 samples, including 0 profiler samples (0.00%). `sha256_avx2` accounted for 207/1802 (11.49%).
+A recorded 902 samples, including 0 profiler frames (0.00%).
+`pion_prof_on_reserved_add` accounted for 0 (0.00% of all samples).
+`pion_prof_on_reserved_sub` accounted for 0 (0.00% of all samples).
+`finish_fused_tag` accounted for 0 (0.00% of all samples).
 
-B recorded 1,785 samples, including 0 profiler samples (0.00%). `sha256_avx2` accounted for 216/1785 (12.10%).
+B recorded 905 samples, including 1 profiler frame (0.11%).
+`pion_prof_on_reserved_add` accounted for 0 (0.00% of all samples).
+`pion_prof_on_reserved_sub` accounted for 1 (0.11% of all samples).
+`finish_fused_tag` accounted for 1 (0.11% of all samples).
 
-B changed by +0.61 percentage points against A in this run and -0.70 points against the earlier 12.8% at `05021080`.
+| Self samples | A | B |
+|---|---:|---:|
+| Curve25519: X25519 + Ed25519 (C) | 293 (32.48%) | 286 (31.64%) |
+| ML-KEM-768 (C) | 131 (14.52%) | 134 (14.82%) |
+| SHA-256 / HMAC / HKDF (C) | 123 (13.64%) | 117 (12.94%) |
+| kernel / libc / udp bridge | 89 (9.87%) | 116 (12.83%) |
+| RC inc/dec/destroy (#811) | 75 (8.31%) | 66 (7.30%) |
+| quic | 47 (5.21%) | 42 (4.65%) |
+| other runtime / C | 35 (3.88%) | 39 (4.31%) |
+| tls13 | 22 (2.44%) | 34 (3.76%) |
+| allocator | 29 (3.22%) | 28 (3.10%) |
+| crypto | 28 (3.10%) | 17 (1.88%) |
+| AES-128-GCM + header protection (C) | 7 (0.78%) | 9 (1.00%) |
+| asn1 | 10 (1.11%) | 7 (0.77%) |
+| crypto_accel | 2 (0.22%) | 7 (0.77%) |
+| shell_e2e | 6 (0.67%) | 1 (0.11%) |
+| udp | 4 (0.44%) | 1 (0.11%) |
+| unlisted | 0 (0.00%) | 0 (0.00%) |
+| user | 1 (0.11%) | 0 (0.00%) |
 
-B’s three leading named functions outside the fixture were `sha256_avx2` (12.10%), `ed64_verify_core` (8.18%), `x25519_fe64` (7.84%).
-
-| Rank | B self | Share | B inclusive | Share |
-|---:|---|---:|---|---:|
-| 1 | `[external]` | 12.10% | `[external]` | 74.40% |
-| 2 | `sha256_avx2` | 12.10% | `start` | 30.87% |
-| 3 | `ed64_verify_core` | 8.18% | `main` | 30.87% |
-| 4 | `x25519_fe64` | 7.84% | `pion_pkg_0L10_shell_ue2e_fn_main` | 30.87% |
-| 5 | `ge64_scalarmult_base` | 5.27% | `run_handshakes` | 30.87% |
-| 6 | `pion_destroy` | 3.14% | `QuicConnection::ingest_us` | 15.01% |
-| 7 | `pion_rc_dec` | 3.03% | `QuicConnection::receive_on` | 14.96% |
-| 8 | `rej_uniform` | 3.03% | `QuicConnection::receive_packet` | 14.29% |
-| 9 | `keccakx4_f1600` | 2.80% | `QuicConnection::receive_protected` | 13.84% |
-| 10 | `keccak_f1600` | 2.52% | `QuicConnection::handle_payload` | 12.83% |
-| 11 | `pion_alloc_uninit` | 2.30% | `sha256_avx2` | 12.10% |
-| 12 | `fe64_sqn.constprop.1` | 1.68% | `QuicConnection::handle_frame` | 11.48% |
-| 13 | `pion_rc_inc` | 1.57% | `ClientSide::turn` | 10.81% |
-| 14 | `fe64_sqn.constprop.2` | 1.46% | `ServerSide::turn` | 10.59% |
-| 15 | `poly_ntt` | 1.29% | `QuicConnection::receive_crypto` | 10.25% |
+| Top non-fixture functions in B | A | B |
+|---|---:|---:|
+| `sha256_avx2` (external) | 110 (12.20%) | 110 (12.17%) |
+| `x25519_fe64` (external) | 94 (10.42%) | 98 (10.84%) |
+| `ed64_verify_core` (external) | 74 (8.20%) | 74 (8.19%) |
+| `ge64_scalarmult_base` (external) | 46 (5.10%) | 41 (4.54%) |
+| `keccak_f1600` (external) | 26 (2.88%) | 35 (3.87%) |
 
 #### 10,000 DATAGRAM echoes
 
-A recorded 1,491 samples, including 3 profiler samples (0.20%). `sha256_avx2` accounted for 307/1488 (20.63%).
+A recorded 863 samples, including 7 profiler frames (0.81%).
+`pion_prof_on_reserved_add` accounted for 4 (0.46% of all samples).
+`pion_prof_on_reserved_sub` accounted for 3 (0.35% of all samples).
+`finish_fused_tag` accounted for 0 (0.00% of all samples).
 
-B recorded 1,946 samples, including 10 profiler samples (0.51%). `sha256_avx2` accounted for 341/1936 (17.61%).
+B recorded 848 samples, including 7 profiler frames (0.83%).
+`pion_prof_on_reserved_add` accounted for 4 (0.47% of all samples).
+`pion_prof_on_reserved_sub` accounted for 3 (0.35% of all samples).
+`finish_fused_tag` accounted for 8 (0.94% of all samples).
 
-B changed by -3.02 percentage points against A in this run and -7.99 points against the earlier 25.6% at `05021080`.
+| Self samples | A | B |
+|---|---:|---:|
+| kernel / libc / udp bridge | 297 (34.70%) | 296 (35.20%) |
+| SHA-256 / HMAC / HKDF (C) | 149 (17.41%) | 160 (19.02%) |
+| shell_e2e | 154 (17.99%) | 134 (15.93%) |
+| AES-128-GCM + header protection (C) | 83 (9.70%) | 72 (8.56%) |
+| quic | 76 (8.88%) | 67 (7.97%) |
+| RC inc/dec/destroy (#811) | 55 (6.43%) | 55 (6.54%) |
+| other runtime / C | 11 (1.29%) | 23 (2.73%) |
+| allocator | 11 (1.29%) | 15 (1.78%) |
+| udp | 12 (1.40%) | 9 (1.07%) |
+| crypto_accel | 5 (0.58%) | 8 (0.95%) |
+| crypto | 0 (0.00%) | 1 (0.12%) |
+| tls13 | 0 (0.00%) | 1 (0.12%) |
+| unlisted | 0 (0.00%) | 0 (0.00%) |
+| user | 3 (0.35%) | 0 (0.00%) |
 
-B’s three leading named functions outside the fixture were `sha256_avx2` (17.61%), `pion_crypto_accel_open_fused` (4.60%), `pion_crypto_accel_seal_fused` (3.67%).
-
-| Rank | B self | Share | B inclusive | Share |
-|---:|---|---:|---|---:|
-| 1 | `[external]` | 29.29% | `[external]` | 88.03% |
-| 2 | `sha256_avx2` | 17.61% | `start` | 44.04% |
-| 3 | `pattern` | 13.69% | `main` | 44.04% |
-| 4 | `ClientSide::on_datagram` | 4.70% | `pion_pkg_0L10_shell_ue2e_fn_main` | 44.04% |
-| 5 | `pion_crypto_accel_open_fused` | 4.60% | `run_pair` | 44.04% |
-| 6 | `pion_crypto_accel_seal_fused` | 3.67% | `ClientSide::turn` | 30.32% |
-| 7 | `pion_rc_dec` | 2.74% | `ClientSide::take` | 20.50% |
-| 8 | `pion_rc_inc` | 2.17% | `ClientSide::on_datagram` | 19.89% |
-| 9 | `tail_and_lengths` | 2.07% | `pion_crypto_accel_sha256_blocks` | 17.57% |
-| 10 | `QuicConnection::make_packet_raw` | 1.45% | `sha256_avx2` | 17.52% |
-| 11 | `pion_destroy` | 0.88% | `pattern` | 14.13% |
-| 12 | `pion_alloc_uninit` | 0.72% | `ServerSide::turn` | 13.57% |
-| 13 | `QuicConnection::seal_packet_raw` | 0.57% | `QuicConnection::poll_us` | 8.89% |
-| 14 | `recv_mmsg` | 0.57% | `QuicConnection::flush` | 8.63% |
-| 15 | `pion_arr_foreach_obj_from` | 0.52% | `QuicConnection::flush_path` | 8.48% |
-
-The DATAGRAM profiler frames were `pion_prof_on_reserved_add` and
-`pion_prof_on_reserved_sub`. B recorded 283, 281, 167, 157, 157, 176, 285,
-284 and 156 samples by round. A recorded 179, 161, 159, 158, 163, 176, 175,
-159 and 161. B had more SHA-256 samples despite its lower share.
-The share change alone cannot establish a reduction in absolute CPU time.
+| Top non-fixture functions in B | A | B |
+|---|---:|---:|
+| `sha256_avx2` (external) | 148 (17.29%) | 160 (19.02%) |
+| `pion_crypto_accel_seal_fused` (external) | 38 (4.44%) | 35 (4.16%) |
+| `pion_crypto_accel_open_fused` (external) | 31 (3.62%) | 27 (3.21%) |
+| `pion_rc_inc` (runtime_rc) | 19 (2.22%) | 20 (2.38%) |
+| `pion_rc_dec` (runtime_rc) | 24 (2.80%) | 17 (2.02%) |
 
 ## Historical measurements at `05021080`
 

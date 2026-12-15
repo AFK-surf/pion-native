@@ -151,29 +151,39 @@ All eight packages, together with the `pion-packages` protocol stacks (`quic`, `
 
 Real-UDP QUIC interop passes in both directions, Pion client with Rust server and Rust client with Pion server, over X25519 and X25519MLKEM768. Each run covers a zstd stream upload, DATAGRAM echoes across a NAT rebinding, and an echo stream after the migration.
 
-A is `05021080` with `pionc` `c462ef48` and `crypto_accel` 0.1.13. B uses
-`pionc` `19f9f746` and `crypto_accel` 0.1.14. Both use the same benchmark
-as the previous revision. All 32 interop combinations passed. X denotes
-X25519 and PQ denotes X25519MLKEM768.
+A is [`7f071516`](https://github.com/AFK-surf/pion-native/commit/7f0715162761c663481cff3fd0310d8c567d7447) with `pionc` `19f9f746`, `crypto_accel` 0.1.14,
+`quic` 0.3.9 and `iroh_endpoint` 0.3.3. B uses `pionc` `d73fd5ed`, `crypto_accel` 0.1.15,
+`quic` 0.3.11 and `iroh_endpoint` 0.3.5. The fixtures and Rust twin are unchanged.
+A/B measures the four updates together. All 32 interop combinations passed.
+X denotes X25519 and PQ denotes X25519MLKEM768.
 
 ### Xeon
 
-The 256 KiB echo including the digest was faster in B than in A and Rust in
-all nine rounds. The digest accounts for most of that clock. The stream alone
-took 5.012 ms in B versus 4.623 ms in Rust. B also trailed Rust on DATAGRAM
-echoes in eight rounds out of nine. All three implementations took 171–214 ms
-in the first two rounds and 108–132 ms in the last seven. No retransmissions
-were reported. The A and B medians differ by just 0.007 ms.
+B completed 10,000 DATAGRAM echoes in 123.582 ms, down from 126.747 ms in A.
+B beat A in all nine rounds (paired median 1.0323×) and Rust in two.
+Rust took 120.909 ms (Rust/B 0.9784×). The 256 KiB stream alone took
+5.118 ms in B and 5.164 ms in Rust. The ratio of medians favored B (1.0090×)
+while the paired median favored Rust (0.9947×).
 
-For 200 PQ handshakes the ratio of medians favors B over A (1.0461×), while
-the paired median favors A (0.9922×). The same reversal appears in the stream
-alone, netwatch and SQLite. Both uploads and relay beat Rust in every round.
-B used more peak memory than Rust for relay and storage. The single
-handshakes in both uploads and DATAGRAM took longer in B than in A.
+Two short phases slowed down in all nine pairs. Netwatch rose from 141.0 to
+147.7 μs and the initial DATAGRAM handshake from 755 to 779 μs. Rust took
+10.23× and 1.36× as long as B, respectively. For 200 PQ handshakes B took
+155.894 ms versus A's 155.141 ms. A/B was 0.9952× (−0.48%), with paired
+ratios on both sides of 1 [0.9861, 1.0368]. B lost six of the nine pairs.
 
-The stripped Pion executable stayed at 2,163,080 bytes (2.163 MB) in A and B.
-Rust occupied 7,488,224 bytes (7.488 MB). B saved 5,325,144 bytes (71.11%)
-against Rust. Sizes use decimal MB.
+The two statistics also disagree on A/B for DATAGRAM setup and digest,
+200 X handshakes (phase, wall and CPU), SQLite and Opus. In each case except
+Opus the ratio of medians favors B and the paired median favors A. For the
+relay handshake, as for the stream alone, the ratio of medians favors B
+and the paired median favors Rust.
+
+The stripped executable grew from 2,163,080 to 2,175,368 bytes (+12,288 bytes,
++0.57%). B was 5,312,856 bytes smaller than Rust (7,488,224 bytes), a 70.95%
+reduction. Peak RSS exceeded Rust's for relay and storage.
+
+In B, the `ClientSide::on_datagram` fast loop has no `jae` bounds checks
+and no conditional jumps crossing a 32-byte boundary. The fallback retains
+both checks. A separate `je` elsewhere in the function crosses a boundary.
 
 Phase times are medians in ms after one warm-up and nine alternating rounds.
 Each comparison shows the ratio of medians (percentage relative to 1), then
@@ -181,19 +191,19 @@ the paired median [min, P95]. Above 1 favors B.
 
 | Workload | A | B | Rust | A/B | Rust/B |
 |---|---:|---:|---:|---:|---:|
-| Upload X · upload | 95.6370 | 92.9500 | 132.6610 | 1.0289× (+2.89%) · 1.0329 [0.9889, 1.1576] | 1.4272× (+42.72%) · 1.4360 [1.3828, 1.5860] |
-| Upload PQ · upload | 99.0010 | 93.1460 | 134.3810 | 1.0629× (+6.29%) · 1.0647 [0.9287, 1.5104] | 1.4427× (+44.27%) · 1.4431 [1.0476, 1.5972] |
-| DATAGRAM · 10,000 echoes | 116.3480 | 116.3550 | 113.3650 | 0.9999× (-0.01%) · 0.9933 [0.8847, 1.1036] | 0.9743× (-2.57%) · 0.9414 [0.8561, 1.0842] |
-| DATAGRAM · echo + digest | 43.3450 | 40.9930 | 61.1400 | 1.0574× (+5.74%) · 1.0470 [1.0120, 1.1168] | 1.4915× (+49.15%) · 1.4995 [1.0737, 1.6605] |
-| DATAGRAM · digest | 38.3690 | 35.8910 | 56.4280 | 1.0690× (+6.90%) · 1.0611 [0.9957, 1.1185] | 1.5722× (+57.22%) · 1.5687 [1.1603, 1.7693] |
-| DATAGRAM · echo less digest | 5.0330 | 5.0120 | 4.6230 | 1.0042× (+0.42%) · 0.9964 [0.9198, 1.1341] | 0.9224× (-7.76%) · 0.9308 [0.5121, 1.0327] |
-| 200 X · handshakes | 108.8640 | 107.5590 | 119.2520 | 1.0121× (+1.21%) · 1.0211 [0.9873, 1.0733] | 1.1087× (+10.87%) · 1.1149 [1.0653, 1.1781] |
-| 200 PQ · handshakes | 163.4580 | 156.2580 | 164.7410 | 1.0461× (+4.61%) · 0.9922 [0.9001, 1.0597] | 1.0543× (+5.43%) · 1.0543 [0.7270, 1.3592] |
-| Relay · transfer | 196.4920 | 190.5580 | 271.3910 | 1.0311× (+3.11%) · 1.0437 [0.8965, 1.2225] | 1.4242× (+42.42%) · 1.4280 [1.2447, 1.5336] |
-| Storage · netwatch | 0.1444 | 0.1257 | 1.4546 | 1.1481× (+14.81%) · 0.9793 [0.5331, 1.4348] | 11.5682× (+1056.82%) · 11.0391 [2.9945, 13.5812] |
-| Storage · fs_ops | 350.6258 | 346.7816 | 351.4273 | 1.0111× (+1.11%) · 1.0226 [0.9513, 1.2687] | 1.0134× (+1.34%) · 1.0122 [0.9212, 1.1494] |
-| Storage · SQLite | 28.4439 | 28.3027 | 29.5178 | 1.0050× (+0.50%) · 0.9980 [0.9202, 1.1944] | 1.0429× (+4.29%) · 1.0503 [0.9183, 1.2442] |
-| Storage · Opus | 31.8911 | 30.9299 | 54.1875 | 1.0311× (+3.11%) · 1.0263 [0.9653, 1.1504] | 1.7519× (+75.19%) · 1.7439 [1.6822, 2.1265] |
+| Upload X · upload | 100.9390 | 100.6810 | 144.1100 | 1.0026× (+0.26%) · 1.0036 [0.9793, 1.0218] | 1.4314× (+43.14%) · 1.4341 [1.4028, 1.4533] |
+| Upload PQ · upload | 101.1390 | 100.9800 | 143.9960 | 1.0016× (+0.16%) · 1.0034 [0.9864, 1.0229] | 1.4260× (+42.60%) · 1.4299 [1.3967, 1.4399] |
+| DATAGRAM · 10,000 echoes | 126.7470 | 123.5820 | 120.9090 | 1.0256× (+2.56%) · 1.0323 [1.0069, 1.1054] | 0.9784× (-2.16%) · 0.9833 [0.9502, 1.0072] |
+| DATAGRAM · echo + digest | 44.1400 | 43.9020 | 66.7050 | 1.0054× (+0.54%) · 1.0056 [0.9937, 1.1591] | 1.5194× (+51.94%) · 1.5128 [1.4907, 1.5281] |
+| DATAGRAM · digest | 38.8050 | 38.7600 | 61.4490 | 1.0012× (+0.12%) · 0.9998 [0.9942, 1.1674] | 1.5854× (+58.54%) · 1.5844 [1.5647, 1.5925] |
+| DATAGRAM · echo less digest | 5.3770 | 5.1180 | 5.1640 | 1.0506× (+5.06%) · 1.0510 [0.9510, 1.0963] | 1.0090× (+0.90%) · 0.9947 [0.9261, 1.0362] |
+| 200 X · handshakes | 110.2700 | 110.1690 | 120.2260 | 1.0009× (+0.09%) · 0.9986 [0.9890, 1.0237] | 1.0913× (+9.13%) · 1.0938 [1.0828, 1.1155] |
+| 200 PQ · handshakes | 155.1410 | 155.8940 | 155.7360 | 0.9952× (-0.48%) · 0.9952 [0.9861, 1.0368] | 0.9990× (-0.10%) · 0.9981 [0.9879, 1.0365] |
+| Relay · transfer | 202.0040 | 201.8000 | 288.9160 | 1.0010× (+0.10%) · 1.0083 [0.9491, 1.0417] | 1.4317× (+43.17%) · 1.4395 [1.3669, 1.4800] |
+| Storage · netwatch | 0.1410 | 0.1477 | 1.5112 | 0.9544× (-4.56%) · 0.9732 [0.6789, 0.9978] | 10.2296× (+922.96%) · 10.1859 [6.2454, 15.4426] |
+| Storage · fs_ops | 335.7684 | 336.6645 | 340.0216 | 0.9973× (-0.27%) · 0.9868 [0.9669, 1.0625] | 1.0100× (+1.00%) · 1.0073 [0.9638, 1.0686] |
+| Storage · SQLite | 28.5194 | 27.9109 | 29.4333 | 1.0218× (+2.18%) · 0.9941 [0.9624, 1.0668] | 1.0545× (+5.45%) · 1.0383 [0.9744, 1.1203] |
+| Storage · Opus | 34.7010 | 34.7395 | 59.2712 | 0.9989× (-0.11%) · 1.0010 [0.9834, 1.0163] | 1.7062× (+70.62%) · 1.7067 [1.6850, 1.7212] |
 
 The latest AMD EPYC results remain those of `4d56f1dd`. No EPYC instance was available for this run.
 

@@ -32,8 +32,8 @@ subdir = "packages/crypto"
 [[package]]
 name = "crypto_accel"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto_accel-v0.1.14"
-rev = "e35a77ede47cc935f6091488e29f13fe065a8e34"
+ref = "tag:crypto_accel-v0.1.15"
+rev = "aed8e3c951098182d3426c33d6f46f886804ea44"
 subdir = "packages/crypto_accel"
 
 [[package]]
@@ -74,8 +74,8 @@ subdir = "packages/http_client"
 [[package]]
 name = "iroh_endpoint"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:iroh_endpoint-v0.3.3"
-rev = "920e14597fadd11ba0b28bf6ff163ea31c8755ed"
+ref = "tag:iroh_endpoint-v0.3.5"
+rev = "894593cfc8ca1ec0729ebd626f75dcd6afbcddaa"
 subdir = "packages/iroh_endpoint"
 
 [[package]]
@@ -130,8 +130,8 @@ subdir = "packages/portmapper"
 [[package]]
 name = "quic"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.9"
-rev = "b46d05b844285a3ac46dad895f9d14c1aa269109"
+ref = "tag:quic-v0.3.11"
+rev = "9b9d840cf366af9ed912de1455749385eb61b14c"
 subdir = "packages/quic"
 
 [[package]]

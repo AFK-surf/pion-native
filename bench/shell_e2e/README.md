@@ -20,17 +20,17 @@ sides"). Each side decodes the other's output in the interop matrix.
 This directory is not a workspace member. The default `pionc check|test .` and CI never build it.
 The Pion side resolves `pion-packages` through their latest published git tags, so it needs
 network access once and a `pionc` at least as new as `AFK-surf/pion@974cc451` (the revision
-`pion-packages` CI pins; this repository's CI pins `c4545f3d`) that finds its standard library (`PION_SRC` pointing
+`pion-packages` CI pins; this repository's CI pins `d989effa`) that finds its standard library (`PION_SRC` pointing
 at that checkout, or an installed `share/pion/std`). `pion/pion.toml` pins every package that tags
 at different commits share, so `pionc check --json` and `pionc lint --json` on `pion/` report no
 `W_DUPLICATE_PACKAGE` and no `W_STD_DUPLICATE`, and `pion/pion.lock` lists each of its 23 git
 packages once. `tls13` 0.6.5 and `crypto` 0.8.3 are tagged at one commit, and `asn1`, `mlkem768`,
 `mlkem_core` and `sha3` are pinned at that commit too (`tls13` and `crypto_accel` both depend on
-the last three; without those pins `crypto_accel` 0.1.11 brings a second copy of each);
-`iroh_endpoint` 0.3.2 is tagged at a later commit, `crypto_accel` 0.1.11 and `quic` 0.3.6 at two
+the last three; without those pins `crypto_accel` 0.1.12 brings a second copy of each);
+`iroh_endpoint` 0.3.2 is tagged at a later commit, `quic` 0.3.7 and `crypto_accel` 0.1.12 at two
 later ones still, and they take those six packages from these pins (none of the six changed between
-the four commits); `quic` 0.3.6 takes `crypto_accel` from its pin (it did not change between the two
-tags' commits).
+the four commits); `quic` 0.3.7 takes `crypto_accel` from its pin (its own commit has 0.1.11; the
+0.1.12 tag is the next commit, which changes only `crypto_accel`).
 
 ```sh
 PIONC=/path/to/pionc sh bench/shell_e2e/run_e2e.sh        # functional run + Pion <-> Rust interop matrix
@@ -68,7 +68,7 @@ fork + exec trampoline) in a temporary directory to read each program's own peak
 | `quic-hs <group> <n>` | `n` sequential connections in one process, each a full TLS 1.3 handshake on a fresh server endpoint and fresh sockets (built before the connection's clock starts), closed as soon as the handshake is confirmed. Both TLS configurations are built once, in `setup`; `handshakes_us` sums the `n` handshake times. The Pion `tls13` server issues no session ticket and its client offers no PSK | same, with session resumption turned off on both rustls sides (see "Handshake fairness") |
 | `relay-pipeline <messages> <size>` | iroh relay HTTP/1.1 upgrade (`iroh_relay` over `http1`, accept key via `websocket`). Per message: zstd stream-compress and flush 16 KiB of the corpus, wrap it in a client-to-relay datagram frame, send it as a masked WebSocket message. The relay decodes it and forwards it as an unmasked relay-to-client frame. The receiver decodes, decompresses and hashes it | `httparse` 1.10, `tungstenite` 0.27 frames, the same relay frame layout, libzstd |
 | `storage <dir> <corpus>` | `netwatch` snapshot digest; `fs_ops`: exclusive `flock` (a second one must be refused), 64 × 64 KiB atomic writes (fsync + directory sync), 64 CoW clones (`clonefile`) read back and hashed; `sqlite`: 5,000 rows in one transaction (commit hook), one `query_all_binary` read-back, then a cross join that a 200,000-step budget must preempt; `opus`: decode 404 real packets (48 kHz stereo float) | `netwatch` 0.19.3 on a current-thread tokio runtime, `std::fs` + `libc` (same system calls), `rusqlite` 0.37 on the same system SQLite (commit hook, progress handler), `opus-rs` 0.1.42 |
-| `protocols <dir>` | `mdns`: B publishes, A subscribes and discovers it, using real DNS packets on a simulated subnet. `mainline_dht`: KRPC `find_node` query and response via bencode, answered from a 64-node routing table. `adb_proto`: a shell stream opened and answered through `StreamMux`, every packet encoded and decoded. `iroh_endpoint`: two endpoints dial with RFC 7250 raw public keys in both directions (in memory) and each authenticates the other's endpoint id. `updater` + `std/json`: a `#derive(Json)` enum (`tag` / `content` / `rename_all`) is encoded, signed as an RFC 8785 canonical envelope, verified and decoded back; a tampered envelope is refused. `keyring`: file backend set / get / delete under a private directory. `audio_loopback` → `opus`: 50 synthetic 20 ms 48 kHz stereo blocks encoded and decoded. `sqlite`: `Db::backup_to` of a live database in several steps, same rows after. `fs_ops`: `stat_under_nofollow` of a file, a directory and a symbolic link (not followed), `..` refused. `netwatch` 0.2: `system_dns_servers()`, every entry a valid IP address (only the verdict is printed: the servers differ per machine). `crypto_accel` 0.1.11: RSA-2048 key generation from a fixed seed (the package's known answer), parsed by `crypto`, an RS256 signature verified and a tampered one refused. `http_client` 0.1 + `std/dial`: two GETs through the pool on real loopback TCP (`dial::tcp_connect_timeout` to a listener in the process, answered with `http1`) must reuse one keep-alive connection (1 dial, 1 accept, 2 sends); eight GETs on an `h2` origin (in memory, answered with `http2`) must run as 8 concurrent streams of 1 connection. `iroh_endpoint` 0.3 multipath (in memory, raw public keys, Disco off): dialed over a custom transport while UDP is down, NAT traversal moves it to a direct UDP path once UDP is up, and it falls back to the custom transport when UDP dies, with a stream arriving whole in each phase. Each line is compared with its exact expected text (`expected_lines` in `protocols.pion`: every count and verdict exact, `#` only for a positive platform-dependent number such as libopus packet bytes); any difference fails the run | Pion only (functional) |
+| `protocols <dir>` | `mdns`: B publishes, A subscribes and discovers it, using real DNS packets on a simulated subnet. `mainline_dht`: KRPC `find_node` query and response via bencode, answered from a 64-node routing table. `adb_proto`: a shell stream opened and answered through `StreamMux`, every packet encoded and decoded. `iroh_endpoint`: two endpoints dial with RFC 7250 raw public keys in both directions (in memory) and each authenticates the other's endpoint id. `updater` + `std/json`: a `#derive(Json)` enum (`tag` / `content` / `rename_all`) is encoded, signed as an RFC 8785 canonical envelope, verified and decoded back; a tampered envelope is refused. `keyring`: file backend set / get / delete under a private directory. `audio_loopback` → `opus`: 50 synthetic 20 ms 48 kHz stereo blocks encoded and decoded. `sqlite`: `Db::backup_to` of a live database in several steps, same rows after. `fs_ops`: `stat_under_nofollow` of a file, a directory and a symbolic link (not followed), `..` refused. `netwatch` 0.2: `system_dns_servers()`, every entry a valid IP address (only the verdict is printed: the servers differ per machine). `crypto_accel` 0.1.12: RSA-2048 key generation from a fixed seed (the package's known answer), parsed by `crypto`, an RS256 signature verified and a tampered one refused. `http_client` 0.1 + `std/dial`: two GETs through the pool on real loopback TCP (`dial::tcp_connect_timeout` to a listener in the process, answered with `http1`) must reuse one keep-alive connection (1 dial, 1 accept, 2 sends); eight GETs on an `h2` origin (in memory, answered with `http2`) must run as 8 concurrent streams of 1 connection. `iroh_endpoint` 0.3 multipath (in memory, raw public keys, Disco off): dialed over a custom transport while UDP is down, NAT traversal moves it to a direct UDP path once UDP is up, and it falls back to the custom transport when UDP dies, with a stream arriving whole in each phase. Each line is compared with its exact expected text (`expected_lines` in `protocols.pion`: every count and verdict exact, `#` only for a positive platform-dependent number such as libopus packet bytes); any difference fails the run | Pion only (functional) |
 | `serve [port]` / `connect <port> <group> <upload> <n> <rebind_at> <echo>` | one side per process, for the interop matrix | same |
 
 Every QUIC connection uses TLS 1.3 with `TLS_AES_128_GCM_SHA256` and an Ed25519 certificate
@@ -122,8 +122,8 @@ connection that closes without a confirmed handshake fails the run. This moves R
 times up (its single handshakes and `quic-hs`), so the handshake ratios of revisions before Wave 7
 are not comparable with the ones below. With the old end point a first run of the Wave 7
 `quic-hs` showed 0.35x–0.37x and single handshakes at 0.61x–0.69x; with the same end point on
-both sides they were 0.66x–0.74x and 0.87x–1.00x at Wave 7, and are 0.88x–0.91x and 1.11x–1.17x
-now (tables below).
+both sides they were 0.66x–0.74x and 0.87x–1.00x at Wave 7, and are 0.93x–0.97x and 1.15x–1.22x
+now on the Xeon host (tables below).
 
 ## Interoperability (real UDP, separate processes)
 
@@ -142,69 +142,69 @@ libzstd bridge:
 ## Head-to-head results
 
 Linux x86_64: a dedicated cloud VM, Intel Xeon @ 2.20 GHz (12 CPUs; AVX2, BMI2, ADX and AVX-512,
-**no SHA extensions and no VAES**), kernel 6.6, Ubuntu 24.04 (system libzstd 1.5.5, libopus 1.4,
-SQLite 3.45.1), otherwise idle (1-minute load average 0.95 before the measured rounds and 1.76
-after; `bench_compare.py --max-load 1.0`, as `run_bench.sh` with `MAX_LOAD=1.0` passes it, refuses
-to start at or above 1.0). `pionc` at `AFK-surf/pion@c4545f3d` (`--release`), `quic` 0.3.6,
-`crypto_accel` 0.1.11, `iroh_endpoint` 0.3.2 and `udp` 0.1.1, the Rust twin with rustc 1.100.1
-`--release` and fat LTO. Both sides use the same system SQLite; Pion uses the system libzstd and
-decodes Opus with the system C `libopus`, Rust uses its bundled libzstd 1.6.0 and `opus-rs`.
-1 warm-up + 9 alternating rounds; medians across rounds; every run's stdout is byte-identical
-across the implementations (SHA-256 checked on every run). Ratios are Rust time (or size) divided
-by Pion's: above 1.00x means Pion is faster or smaller, below 1.00x that Rust is.
+**no SHA extensions and no VAES**), kernel 6.6, Ubuntu 24.04 (system libzstd 1.5.5), otherwise
+idle (1-minute load average 0.93 before the measured rounds and 1.43 after; `bench_compare.py
+--max-load 1.0`, as `run_bench.sh` with `MAX_LOAD=1.0` passes it, refuses to start at or above
+1.0). `pionc` at `AFK-surf/pion@d989effa` (`--release`), `quic` 0.3.7, `crypto_accel` 0.1.12,
+`iroh_endpoint` 0.3.2 and `udp` 0.1.1, the Rust twin with rustc 1.100.1 `--release` and fat LTO.
+Both sides use the same system SQLite; Pion uses the system libzstd and decodes Opus with the
+system C `libopus`, Rust uses its bundled libzstd 1.6.0 and `opus-rs`. 1 warm-up + 9 alternating
+rounds; medians across rounds; every run's stdout is byte-identical across the implementations
+(SHA-256 checked on every run). Ratios are Rust time (or size) divided by Pion's: above 1.00x
+means Pion is faster or smaller, below 1.00x that Rust is.
 
 The same run measured two more Pion builds of the same program as further implementations in the
 same alternating rounds (each compiler bootstrapped from its own seed on that VM), which split the
-change into its package part and its compiler part:
+change into its package and driver part and its compiler part:
 
-- **A**: the previous state, `AFK-surf/pion@254cd5c2` + `quic` 0.3.5 + `crypto_accel` 0.1.10 with
+- **A**: the previous state, `AFK-surf/pion@c4545f3d` + `quic` 0.3.6 + `crypto_accel` 0.1.11 with
   the previous benchmark driver;
-- **B**: `254cd5c2` + `quic` 0.3.6 + `crypto_accel` 0.1.11 with this revision's driver (the
+- **B**: `c4545f3d` + `quic` 0.3.7 + `crypto_accel` 0.1.12 with this revision's driver (the
   package and driver change alone);
-- **C**: `c4545f3d` + `quic` 0.3.6 + `crypto_accel` 0.1.11 (this revision, the "Pion" columns
+- **C**: `d989effa` + `quic` 0.3.7 + `crypto_accel` 0.1.12 (this revision, the "Pion" columns
   below).
 
-The driver change is one copy fewer per received datagram in `drain` (see
-[A → B → C](#254cd5c2--c4545f3d-quic-036-crypto_accel-0111-three-way-ab)). Their medians are quoted in the tables as A and B. The
-same script on a second VM type with SHA extensions and VAES is in
-[A second host](#a-second-host-amd-epyc-with-sha-ni-and-vaes). Different VMs of one type put the
-same Pion phase a few percent apart (A here reproduces the previous revision's C within 1.6%:
-167.01 ms against 169.69 ms for the 10,000 DATAGRAM echoes, 109.62 ms against 109.24 ms for the
-X25519 upload), so compare the columns of one run, not figures across revisions.
+The driver change takes allocations out of the per-datagram send and receive paths (see
+[A → B → C](#c4545f3d--d989effa-quic-037-crypto_accel-0112-four-way-abc)). Their medians are
+quoted in the tables as A and B. The same script on a second VM type with SHA extensions and VAES
+is in [A second host](#a-second-host-amd-epyc-with-sha-ni-and-vaes). Different VMs of one type put
+the same Pion phase a few percent apart (A here is the previous revision's C: 156.50 ms against
+161.52 ms for the 10,000 DATAGRAM echoes, 105.79 ms against 105.79 ms for the X25519 upload), so
+compare the columns of one run, not figures across revisions.
 
 ### Whole process
 
 | workload | Pion wall | Rust wall | wall Pion vs Rust | Pion CPU | Rust CPU | CPU Pion vs Rust | Pion peak RSS | Rust peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| QUIC + zstd upload, 16 MiB, X25519 | 115.2 ms | 202.8 ms | 1.76x | 109.8 ms | 201.7 ms | 1.84x | 10.3 MiB | 12.0 MiB |
-| QUIC + zstd upload, 16 MiB, X25519MLKEM768 | 115.3 ms | 202.4 ms | 1.76x | 110.4 ms | 201.2 ms | 1.82x | 10.3 MiB | 12.1 MiB |
-| QUIC 10,000 DATAGRAM echoes + NAT rebind + 256 KiB echo | 214.1 ms | 242.6 ms | 1.13x | 190.5 ms | 241.4 ms | 1.27x | 5.8 MiB | 7.4 MiB |
-| QUIC 200 full handshakes, X25519 | 152.9 ms | 188.6 ms | 1.23x | 151.8 ms | 187.3 ms | 1.23x | 4.8 MiB | 7.0 MiB |
-| QUIC 200 full handshakes, X25519MLKEM768 | 200.0 ms | 227.6 ms | 1.14x | 198.8 ms | 226.4 ms | 1.14x | 4.9 MiB | 7.1 MiB |
-| HTTP/1.1 + WebSocket + relay frames + zstd, 2,048 × 16 KiB (32 MiB) | 218.8 ms | 293.4 ms | 1.34x | 217.6 ms | 292.2 ms | 1.34x | 10.3 MiB | 10.5 MiB |
-| storage + media (netwatch, fs_ops, sqlite, opus) | 410.7 ms | 449.9 ms | 1.10x | 89.3 ms | 122.5 ms | 1.37x | 7.4 MiB | 8.1 MiB |
+| QUIC + zstd upload, 16 MiB, X25519 | 114.6 ms | 201.4 ms | 1.76x | 109.6 ms | 200.2 ms | 1.83x | 10.3 MiB | 12.1 MiB |
+| QUIC + zstd upload, 16 MiB, X25519MLKEM768 | 115.1 ms | 202.6 ms | 1.76x | 110.0 ms | 201.4 ms | 1.83x | 10.3 MiB | 12.1 MiB |
+| QUIC 10,000 DATAGRAM echoes + NAT rebind + 256 KiB echo | 181.7 ms | 241.3 ms | 1.33x | 180.5 ms | 240.2 ms | 1.33x | 5.8 MiB | 7.5 MiB |
+| QUIC 200 full handshakes, X25519 | 145.1 ms | 189.2 ms | 1.30x | 144.0 ms | 188.1 ms | 1.31x | 4.9 MiB | 6.9 MiB |
+| QUIC 200 full handshakes, X25519MLKEM768 | 190.4 ms | 225.9 ms | 1.19x | 189.3 ms | 224.8 ms | 1.19x | 4.9 MiB | 7.1 MiB |
+| HTTP/1.1 + WebSocket + relay frames + zstd, 2,048 × 16 KiB (32 MiB) | 219.9 ms | 296.7 ms | 1.35x | 218.7 ms | 295.4 ms | 1.35x | 10.3 MiB | 10.4 MiB |
+| storage + media (netwatch, fs_ops, sqlite, opus) | 436.2 ms | 456.7 ms | 1.05x | 89.2 ms | 121.4 ms | 1.36x | 7.3 MiB | 8.2 MiB |
 
 Peak RSS is each program's own `ru_maxrss` (medians across rounds), read through `rss_spawn.c`
 (on Linux a process keeps its parent's peak RSS across `execve`; the trampoline reads 1,152 KiB
-for `/bin/true` on this host). Pion's peak RSS is lower on all seven workloads (by 0.2 MiB on the
-relay pipeline). A's whole-process wall times were 118.7, 118.8, 221.9, 156.2, 203.4, 217.1 and
-414.5 ms (same order), B's 114.3, 114.4, 218.1, 152.7, 199.0, 217.7 and 410.7 ms; A's and B's
-peak RSS were within 0.2 MiB of C's.
+for `/bin/true` on this host). Pion's peak RSS is lower on all seven workloads (by 0.08 MiB on the
+relay pipeline). A's whole-process wall times were 115.2, 116.5, 208.4, 154.0, 202.7, 219.7 and
+414.7 ms (same order), B's 115.6, 115.6, 197.6, 145.4, 191.2, 218.2 and 427.2 ms; A's and B's
+peak RSS were within 0.13 MiB of C's.
 
-The Pion processes of the two QUIC data workloads use less CPU than their wall time: 23.6 ms less
-for the DATAGRAM workload (Rust: 1.20 ms) and 4.9–5.4 ms for the uploads (A: 7.4–7.5 ms; Rust:
-1.2–1.3 ms). The DATAGRAM one is idle time inside the DATAGRAM phase after the NAT rebinding; see
-[Idle time after the NAT rebinding](#idle-time-after-the-nat-rebinding).
+The Pion process of the DATAGRAM workload no longer waits after the NAT rebinding: its wall time
+exceeds its CPU time by 1.1 ms in B and C, as in Rust (1.1 ms), against 23.5 ms in A; see
+[The NAT rebinding no longer idles](#the-nat-rebinding-no-longer-idles). The uploads still use
+5.0–5.1 ms less CPU than wall time in C (A: 4.4–5.0 ms; B: 4.7 ms; Rust: 1.1–1.2 ms).
 
 | single executable (all of the above) | size | stripped (`strip`) |
 | --- | ---: | ---: |
-| Pion C (`c4545f3d`, `quic` 0.3.6, `crypto_accel` 0.1.11) | 2,465.9 KB (2.41 MiB) | **2,052.6 KB (2.00 MiB)** |
-| Pion B (`254cd5c2`, same packages) | 2,469.9 KB (2.41 MiB) | 2,056.6 KB (2.01 MiB) |
-| Pion A (`254cd5c2`, previous packages) | 2,417.3 KB (2.36 MiB) | 2,004.5 KB (1.96 MiB) |
-| Rust `--release`, fat LTO | 7,921.0 KB (7.74 MiB) | 7,312.5 KB (7.14 MiB) |
+| Pion C (`d989effa`, `quic` 0.3.7, `crypto_accel` 0.1.12) | 2,567,256 B (2.45 MiB) | **2,142,856 B (2.04 MiB)** |
+| Pion B (`c4545f3d`, same packages and driver) | 2,567,216 B (2.45 MiB) | 2,142,856 B (2.04 MiB) |
+| Pion A (`c4545f3d`, previous packages and driver) | 2,524,960 B (2.41 MiB) | 2,101,896 B (2.00 MiB) |
+| Rust `--release`, fat LTO | 8,111,128 B (7.74 MiB) | 7,488,032 B (7.14 MiB) |
 
-The new packages add 53,344 B after `strip` (A → B; 51,016 B of `text`); the compiler makes the
-program 4,096 B smaller (B → C; 1,632 B of `text`, the rest segment padding of GNU ld 2.42).
+The new packages and driver add 40,960 B after `strip` (A → B; 41,504 B of `text`); the
+compiler leaves the stripped file the same size (B → C; 73 B less `text`; GNU ld 2.42).
 
 The Pion executable also carries everything `protocols` runs, which the Rust twin does not
 (`http_client` + `http2` + `url`, multipath `iroh_endpoint`, RSA key generation, `mdns`,
@@ -214,11 +214,11 @@ the Rust binary links its bundled libzstd statically, so its size includes it.
 **The whole-process QUIC wall times overstate Pion.** On the Rust side the first draw from the
 TLS provider's RNG in a process seeds the `aws-lc` DRBG from CPU jitter entropy; the twin does
 that draw in `setup` (`warm_rng`), before the first handshake byte, and it is most of the Rust
-`setup` of 51.4–53.6 ms on this host (the rest is the sockets, the TLS configurations, the server
+`setup` of 51.3–53.8 ms on this host (the rest is the sockets, the TLS configurations, the server
 endpoint and the corpus). The Pion side has no such cost **because this benchmark gives it a
 deterministic counter as its entropy source** (so runs are reproducible), not because it seeds a
-CSPRNG faster: its whole `setup` is 0.03–4.56 ms. That one-time 51 ms is also why 200 X25519
-handshakes come out at 1.23x for the whole process while the handshakes themselves run at 0.91x.
+CSPRNG faster: its whole `setup` is 0.03–4.41 ms. That one-time 51 ms is also why 200 X25519
+handshakes come out at 1.30x for the whole process while the handshakes themselves run at 0.97x.
 Read the phases below for the steady state.
 
 ### Phase by phase
@@ -237,45 +237,41 @@ that is the last echo, so the SHA-256 over all 10,000 patterns that follows it (
 `datagrams ... sha256=` line) is timed in the **256 KiB echo stream** phase on both sides, not in
 the DATAGRAM phase; likewise the PCM SHA-256 is timed in the `opus` step.
 
-| workload | phase | Pion (C) | Rust | Pion vs Rust | A (`254cd5c2`, old packages) | B (`254cd5c2`, new packages) |
+| workload | phase | Pion (C) | Rust | Pion vs Rust | A (`c4545f3d`, old packages and driver) | B (`c4545f3d`, new packages and driver) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| QUIC + zstd upload, X25519 | setup | 4.56 ms | 53.60 ms | 11.75x | 4.22 ms | 4.51 ms |
-|  | handshake | 0.94 ms | 1.07 ms | 1.13x | 0.92 ms | 0.93 ms |
-|  | 16 MiB upload | 105.79 ms | 144.91 ms | **1.37x** | 109.62 ms (1.32x) | 105.05 ms (1.38x) |
-| QUIC + zstd upload, X25519MLKEM768 | setup | 4.43 ms | 53.59 ms | 12.09x | 4.23 ms | 4.53 ms |
-|  | handshake | 1.19 ms | 1.32 ms | 1.11x | 1.19 ms | 1.20 ms |
-|  | 16 MiB upload | 105.63 ms | 144.29 ms | **1.37x** | 109.38 ms (1.32x) | 104.75 ms (1.38x) |
-| QUIC DATAGRAM + rebind + echo (X25519) | setup | 0.23 ms | 51.83 ms | 230x | 0.22 ms | 0.23 ms |
-|  | handshake | 0.92 ms | 1.08 ms | 1.17x | 0.94 ms | 0.92 ms |
-|  | 10,000 DATAGRAM echoes | 161.52 ms | 119.58 ms | **0.74x** | 167.01 ms (0.72x) | 163.06 ms (0.73x) |
-|  | 256 KiB echo stream (+ the 10 MB digest) | 47.02 ms | 66.79 ms | **1.42x** | 50.37 ms (1.33x) | 50.06 ms (1.33x) |
-| QUIC 200 full handshakes, X25519 | setup | 0.03 ms | 51.41 ms | — | 0.03 ms | 0.03 ms |
-|  | 200 handshakes | 133.10 ms | 120.77 ms | **0.91x** | 136.13 ms (0.89x) | 132.55 ms (0.91x) |
-| QUIC 200 full handshakes, X25519MLKEM768 | setup | 0.03 ms | 51.37 ms | — | 0.03 ms | 0.03 ms |
-|  | 200 handshakes | 178.43 ms | 157.73 ms | **0.88x** | 182.26 ms (0.87x) | 177.68 ms (0.89x) |
-| relay pipeline | setup | 4.51 ms | 2.20 ms | 0.49x | 4.09 ms | 4.39 ms |
-|  | HTTP/1.1 upgrade | 0.08 ms | 0.08 ms | 1.04x | 0.08 ms | 0.08 ms |
-|  | 2,048 relay messages (32 MiB) | 210.20 ms | 288.02 ms | **1.37x** | 208.88 ms (1.38x) | 209.37 ms (1.38x) |
-| storage + media | netwatch | 0.16 ms | 1.48 ms | 9.39x | 0.16 ms | 0.15 ms |
-|  | fs_ops | 343.52 ms | 355.54 ms | 1.03x | 346.13 ms | 342.43 ms |
-|  | sqlite | 29.48 ms | 30.06 ms | 1.02x | 29.11 ms | 29.23 ms |
-|  | opus (404 packets, + the PCM digest) | 35.60 ms | 58.44 ms | 1.64x | 35.49 ms | 35.47 ms |
+| QUIC + zstd upload, 16 MiB, X25519 | setup | 4.41 ms | 53.39 ms | 12.12x | 4.64 ms | 4.59 ms |
+|  | handshake | 0.87 ms | 1.06 ms | 1.22x | 0.90 ms | 0.85 ms |
+|  | 16 MiB upload | 105.58 ms | 143.92 ms | **1.36x** | 105.79 ms (1.36x) | 106.58 ms (1.35x) |
+| QUIC + zstd upload, 16 MiB, X25519MLKEM768 | setup | 4.40 ms | 53.76 ms | 12.21x | 4.67 ms | 4.55 ms |
+|  | handshake | 1.13 ms | 1.30 ms | 1.15x | 1.20 ms | 1.13 ms |
+|  | 16 MiB upload | 105.66 ms | 143.80 ms | **1.36x** | 106.71 ms (1.35x) | 106.03 ms (1.36x) |
+| QUIC 10,000 DATAGRAM echoes + NAT rebind + 256 KiB echo | setup | 0.22 ms | 51.41 ms | — | 0.21 ms | 0.20 ms |
+|  | handshake | 0.87 ms | 1.05 ms | 1.21x | 0.89 ms | 0.85 ms |
+|  | 10,000 DATAGRAM echoes | 129.96 ms | 119.00 ms | **0.92x** | 156.50 ms (0.76x) | 145.48 ms (0.82x) |
+|  | 256 KiB echo stream (+ the 10 MB digest) | 46.91 ms | 66.47 ms | **1.42x** | 46.97 ms (1.42x) | 47.09 ms (1.41x) |
+| QUIC 200 full handshakes, X25519 | setup | 0.03 ms | 51.27 ms | — | 0.03 ms | 0.03 ms |
+|  | 200 handshakes | 125.21 ms | 121.47 ms | **0.97x** | 134.06 ms (0.91x) | 125.60 ms (0.97x) |
+| QUIC 200 full handshakes, X25519MLKEM768 | setup | 0.03 ms | 51.64 ms | — | 0.03 ms | 0.03 ms |
+|  | 200 handshakes | 169.18 ms | 156.84 ms | **0.93x** | 180.85 ms (0.87x) | 169.82 ms (0.92x) |
+| HTTP/1.1 + WebSocket + relay frames + zstd, 2,048 × 16 KiB (32 MiB) | setup | 4.35 ms | 2.21 ms | 0.51x | 4.57 ms | 4.47 ms |
+|  | handshake | 0.08 ms | 0.08 ms | 1.08x | 0.08 ms | 0.08 ms |
+|  | 2,048 relay messages (32 MiB) | 211.72 ms | 291.25 ms | **1.38x** | 211.45 ms (1.38x) | 209.75 ms (1.39x) |
+| storage + media (netwatch, fs_ops, sqlite, opus) | netwatch | 0.15 ms | 1.47 ms | 9.81x | 0.15 ms | 0.16 ms |
+|  | fs_ops | 359.51 ms | 361.88 ms | 1.01x | 347.50 ms | 359.06 ms |
+|  | sqlite | 29.93 ms | 30.56 ms | 1.02x | 28.56 ms | 29.36 ms |
+|  | opus (404 packets, + the PCM digest) | 35.48 ms | 58.43 ms | 1.65x | 35.47 ms | 35.49 ms |
 
-**North-Star steady state (Pion vs Rust, above 1.00x = Pion faster):** worst 0.74x (QUIC
-10,000 DATAGRAM echoes); all 5 steady-state phases 0.74x–1.42x (A: 0.72x–1.38x; B: 0.73x–1.38x).
+**North-Star steady state (Pion vs Rust, above 1.00x = Pion faster):** worst 0.92x (QUIC
+10,000 DATAGRAM echoes); all 5 steady-state phases 0.92x–1.42x (A: 0.76x–1.42x; B: 0.82x–1.41x).
 The `quic-hs` handshakes are not steady state and stay out of this line, as the single handshakes
 do. `bench_compare.py` prints one such line for every implementation other than the baseline.
 
-With the same end point on both sides, one handshake in a fresh process takes 0.92–0.94 ms
-(Pion) against 1.07–1.08 ms (Rust) with X25519 and 1.19 ms against 1.32 ms with X25519MLKEM768
-(A: 0.92–0.94 ms and 1.19 ms). In `quic-hs`, with warm caches and the TLS configurations built
-once, it takes 0.67 ms against 0.60 ms (X25519) and 0.89 ms against 0.79 ms (X25519MLKEM768):
-Rust still gains more from the warm process than Pion does.
-
-`setup` of the QUIC upload and relay workloads is 0.20–0.42 ms longer with B's and C's packages
-than with A's (4.22 → 4.51–4.56 ms) on this host, as it was at the previous package change; on the
-second host C's is 0.08–0.12 ms shorter than A's. The per-unit profiles below subtract it and the
-CPU profiles barely sample it, so this revision does not attribute it.
+With the same end point on both sides, one handshake in a fresh process takes 0.87 ms (Pion)
+against 1.05–1.06 ms (Rust) with X25519 and 1.13 ms against 1.30 ms with X25519MLKEM768 (A:
+0.89–0.90 ms and 1.20 ms). In `quic-hs`, with warm caches and the TLS configurations built once,
+it takes 0.63 ms against 0.61 ms (X25519) and 0.85 ms against 0.78 ms (X25519MLKEM768): Rust
+still gains more from the warm process than Pion does, and the 200 handshakes stay below 1.00x
+(0.97x and 0.93x).
 
 What the running transcript hash (`tls13` 0.6.5) changed at Wave 8, against Wave 7, both on the
 same kind of VM with `974cc451`:
@@ -293,25 +289,27 @@ and follows the transcript: its ClientHello and ServerHello carry 2.3 KB more ke
 
 Notes on the storage sub-steps:
 
-- `fs_ops` is almost all `fsync` wait: the whole storage process uses 89.3 ms (Pion) and
-  122.5 ms (Rust) of CPU against about 411–450 ms of wall time, and both sides make the same
-  system calls. Read 1.03x as disk latency, not code speed.
-- `netwatch` 9.39x: the Rust `netwatch` crate takes its snapshot on a current-thread tokio
+- `fs_ops` is almost all `fsync` wait: the whole storage process uses 89.2 ms (Pion) and
+  121.4 ms (Rust) of CPU against 436.2 ms and 456.7 ms of wall time, and both sides make the same
+  system calls. Read 1.01x as disk latency, not code speed; the same disk wait moves A, B and C
+  by up to 3.5% between columns on this host (A → C; on the second host at most 1.3%).
+- `netwatch` 9.81x: the Rust `netwatch` crate takes its snapshot on a current-thread tokio
   runtime, whose start-up is inside the measured step.
-- `opus` 1.64x compares two different decoders: the system C `libopus` 1.4 on the Pion side
-  against the pure-Rust `opus-rs` on the Rust side (the PCM differs, so its SHA-256 is printed on
-  stderr and not compared). It measures the libraries, not the languages; the step also hashes
-  the PCM, which is why `crypto_accel` 0.1.10 made it 17% faster on this host.
+- `opus` 1.65x compares two different decoders: the system C `libopus` on the Pion side against
+  the pure-Rust `opus-rs` on the Rust side (the PCM differs, so its SHA-256 is printed on stderr
+  and not compared). It measures the libraries, not the languages; the step also hashes the PCM,
+  which is why `crypto_accel` 0.1.10 made it 17% faster on this host.
 - `sqlite` 1.02x: both sides drive the same system SQLite (`rusqlite` on the Rust side).
 
 ## Where the Pion time goes (function-level attribution)
 
-The tables of this section were measured two pins ago (`2055c1b7` → `ffc7c258`, with `quic`
+The tables of this section were measured three pins ago (`2055c1b7` → `ffc7c258`, with `quic`
 0.3.3, `udp` 0.1.0 and `crypto_accel` 0.1.7); the same counts for A, B and C of this revision are
-in [A → B → C](#254cd5c2--c4545f3d-quic-036-crypto_accel-0111-three-way-ab). Later revisions took them from 57.78 to 47.95
-(`c8656519`, `udp` 0.1.1, `quic` 0.3.4), 41.11 (`254cd5c2`, `quic` 0.3.5: this revision's A,
-which reproduces that count) and 38.98 heap objects per echo (this revision), and from 454.2 to
-412.3, 305.9 and 308.1 RC operations.
+in [A → B → C](#c4545f3d--d989effa-quic-037-crypto_accel-0112-four-way-abc). Later revisions took
+them from 57.78 to 47.95 (`c8656519`, `udp` 0.1.1, `quic` 0.3.4), 41.11 (`254cd5c2`, `quic`
+0.3.5), 38.98 (`c4545f3d`, `quic` 0.3.6: this revision's A, which reproduces that count) and
+27.83 heap objects per echo (this revision), and from 454.2 to 412.3, 305.9, 308.0 and 292.7 RC
+operations.
 
 `pionc run --release --profile=...` on the same VM as the tables above, same packages, once with
 each compiler (`2055c1b7` → `ffc7c258`; the `2055c1b7` allocation and RC counts are exactly those
@@ -471,54 +469,69 @@ Reading it:
   within noise in the head-to-head run (−1.0% X25519, −0.1% X25519MLKEM768): RC and allocation
   are 12–14% of this CPU, and the crypto kernels did not change.
 
-### `254cd5c2` → `c4545f3d`, `quic` 0.3.6, `crypto_accel` 0.1.11: three-way A/B
+### `c4545f3d` → `d989effa`, `quic` 0.3.7, `crypto_accel` 0.1.12: four-way A/B/C
 
-A = `254cd5c2` + `quic` 0.3.5 + `crypto_accel` 0.1.10 with the previous driver (the previous
-revision's C); B = `254cd5c2` + `quic` 0.3.6 + `crypto_accel` 0.1.11 with this revision's driver;
-C = `c4545f3d` with B's packages and driver. Times are the medians of the head-to-head tables
+A = `c4545f3d` + `quic` 0.3.6 + `crypto_accel` 0.1.11 with the previous driver (the previous
+revision's C); B = `c4545f3d` + `quic` 0.3.7 + `crypto_accel` 0.1.12 with this revision's driver;
+C = `d989effa` with B's packages and driver. Times are the medians of the head-to-head tables
 above (one `bench_compare.py` run, A, B, C and Rust alternating in the same rounds on one VM).
 Allocation and RC counts are exact per run (`profile_attr.py`, the commands at the top of the
 attribution section) and quoted from the Xeon host: the per-handshake counts are the same on the
-EPYC host, the per-echo and per-MiB counts differ slightly between the hosts (C per MiB of the
-upload there: 24,634.5 heap objects, 327.75 payload allocations, 34,829.5 RC operations; per
-echo 38.9955 heap objects and 308.1861 RC operations against 38.9809 and 308.0769). CPU shares are
-from the Xeon host.
+EPYC host, the per-echo and per-MiB counts differ slightly between the hosts (C per echo there:
+27.83 heap objects and 292.70 RC operations, as here; per MiB of the upload 24,268.00 heap
+objects, 327.75 payload allocations and 34,343.50 RC operations against 24,250.00, 323.75 and
+34,111.50 here). CPU shares are from the Xeon host unless a host is named.
 
-The package change: `quic` 0.3.6 paces with a token bucket that no longer holds a packet for less
-than a millisecond, and wipes packet keys without RC; `crypto_accel` 0.1.11 computes GHASH in the
-POLYVAL domain and X25519 on radix 2^64 with BMI2 + ADX (chosen at run time by CPUID; both hosts
-have them). The driver change: `drain` (`quic_e2e.pion`) pushes the `Bytes` that
-`RecvBuffers::payload_bytes` already copied out of the receive buffer when the datagram is one
-whole packet (no GRO segment split, every packet of these loopback runs), instead of copying it a
-second time with `slice`, so it copies each packet once, as the Rust twin does
-(`BytesMut::from(&store[i][at..end])`). `c4545f3d` is 3 commits after `254cd5c2`; the one that
-changes generated code is AFK-surf/pion#850 (`BytesView` / `ImmBytesView` / `StrView` loop
-headers hoisted with their bounds checks, and no read-only test in proven `b[i] = v` loops).
+The package change: `quic` 0.3.7 keeps the congestion controller and the RTT estimate when only
+the peer's port changes (RFC 9000 §9.4 allows it for a NAT rebinding; 0.3.6 reset both, see
+[the next section](#the-nat-rebinding-no-longer-idles)); `crypto_accel` 0.1.12
+computes Ed25519 (signing, verification and the fixed-base multiplication) on radix 2^64 with
+BMI2 + ADX, chosen at run time by CPUID (both hosts have them), as 0.1.11 did for X25519. The
+driver change (`quic_e2e.pion`), with the same work on the wire and the same checks:
 
-| phase (medians) | A | B | C | A → B (packages + driver) | B → C (compiler) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 10,000 DATAGRAM echoes | 167.01 ms | 163.06 ms | 161.52 ms | −2.4% | −0.9% |
-| 256 KiB echo stream (+ the 10 MB digest) | 50.37 ms | 50.06 ms | 47.02 ms | −0.6% | **−6.1%** |
-| 200 handshakes, X25519 | 136.13 ms | 132.55 ms | 133.10 ms | −2.6% | +0.4% |
-| 200 handshakes, X25519MLKEM768 | 182.26 ms | 177.68 ms | 178.43 ms | −2.5% | +0.4% |
-| one handshake (fresh process), X25519 / X25519MLKEM768 | 0.92–0.94 / 1.19 ms | 0.92–0.93 / 1.20 ms | 0.92–0.94 / 1.19 ms | within noise | within noise |
-| 16 MiB upload, X25519 | 109.62 ms | 105.05 ms | 105.79 ms | **−4.2%** | +0.7% |
-| 16 MiB upload, X25519MLKEM768 | 109.38 ms | 104.75 ms | 105.63 ms | **−4.2%** | +0.8% |
-| 2,048 relay messages (32 MiB) | 208.88 ms | 209.37 ms | 210.20 ms | +0.2% | +0.4% |
-| storage: fs_ops / sqlite / opus (+ PCM digest) | 346.13 / 29.11 / 35.49 ms | 342.43 / 29.23 / 35.47 ms | 343.52 / 29.48 / 35.60 ms | within noise | within noise |
-| stripped executable | 2,052,648 B | 2,105,992 B | 2,101,896 B | +53,344 B | −4,096 B |
+- `send_datagram` sends an unmarked (`NotEct`) datagram with `UdpSocket::send_to_status`, which
+  allocates nothing and makes the same `sendmsg` as a `Transmit` without ECN, source address,
+  segment size or DSCP (still one datagram per call, as the Rust twin; no `send_batch` or GSO);
+  an ECN-marked datagram still builds a `Transmit`;
+- the server caches the last peer address and the `PathAddr` built from it, and the last transmit
+  remote and the `SocketAddr` decoded from it (rebuilt only when the peer changes, which here
+  is the one migration), where it encoded and decoded both for every datagram;
+- `drain` passes on the `SocketAddr` `RecvBuffers::meta` already decoded instead of encoding it
+  for every datagram (the client ignores it; the server encodes it only when it changes), and
+  still empties the socket before any datagram is processed, so nothing is lost at the
+  rebinding; the client builds its fixed `PathAddr` once instead of once per turn.
 
-Whole-process wall times of the 9 rounds: DATAGRAM workload A 220.5 ms at best (median 221.9),
-B 215.0 (218.1), C 212.7 (214.1); X25519 upload A 116.9 (118.7), B 113.3 (114.3), C 113.3
-(115.2).
+`d989effa` is 12 commits after `c4545f3d`. The ones that change generated code: match bindings
+and certified borrows held beside `mut` arguments (`23c73378`), `#feff` aggregate noescape masks
+closed over same-package calls (`e95cbef6`) and given to `.pionstub` dependencies (`71195f4a`),
+POD `val struct` fields stored inline in concrete enum payloads (`4f856355`) and a runtime panic
+hook (`03517447`); `d989effa` itself adds `[link.dep.<pkg>]` C flags to the manifest.
+
+| phase (medians) | A | B | C | Rust | C vs Rust | A → B (packages + driver) | B → C (compiler) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 MiB upload, X25519 | 105.79 ms | 106.58 ms | 105.58 ms | 143.92 ms | 1.36x | +0.7% | −0.9% |
+| 16 MiB upload, X25519MLKEM768 | 106.71 ms | 106.03 ms | 105.66 ms | 143.80 ms | 1.36x | −0.6% | −0.3% |
+| 10,000 DATAGRAM echoes | 156.50 ms | 145.48 ms | 129.96 ms | 119.00 ms | 0.92x | −7.0% | −10.7% |
+| 256 KiB echo stream (+ the 10 MB digest) | 46.97 ms | 47.09 ms | 46.91 ms | 66.47 ms | 1.42x | +0.3% | −0.4% |
+| 200 handshakes, X25519 | 134.06 ms | 125.60 ms | 125.21 ms | 121.47 ms | 0.97x | −6.3% | −0.3% |
+| 200 handshakes, X25519MLKEM768 | 180.85 ms | 169.82 ms | 169.18 ms | 156.84 ms | 0.93x | −6.1% | −0.4% |
+| 2,048 relay messages (32 MiB) | 211.45 ms | 209.75 ms | 211.72 ms | 291.25 ms | 1.38x | −0.8% | +0.9% |
+| storage: fs_ops | 347.50 ms | 359.06 ms | 359.51 ms | 361.88 ms | 1.01x | +3.3% | +0.1% |
+| storage: sqlite | 28.56 ms | 29.36 ms | 29.93 ms | 30.56 ms | 1.02x | +2.8% | +2.0% |
+| storage: opus (404 packets, + the PCM digest) | 35.47 ms | 35.49 ms | 35.48 ms | 58.43 ms | 1.65x | +0.1% | 0.0% |
+| stripped executable | 2,101,896 B | 2,142,856 B | 2,142,856 B | 7,488,032 B | 3.49x | +40,960 B | 0 B |
+
+Whole-process wall times of the 9 rounds: DATAGRAM workload A 206.6 ms at best (median 208.4),
+B 196.3 (197.6), C 180.3 (181.7); X25519 handshakes A 152.9 (154.0), B 144.4 (145.4), C 144.0
+(145.1).
 
 Cold build of `pion/` (`pionc build --release` with an empty `PION_CACHE_DIR` and the git
 dependencies already in `PION_GIT_CACHE_DIR`; the two compilers alternating, 3 builds each):
 
-| host | `254cd5c2` | `c4545f3d` | change | no-op rebuild (same CAS) |
+| host | `c4545f3d` | `d989effa` | change (medians) | no-op rebuild (same CAS) |
 | --- | ---: | ---: | ---: | ---: |
-| Xeon @ 2.20 GHz, 12 CPUs | 3,990 / 4,006 / 4,089 ms | 3,959 / 3,967 / 4,117 ms | −1.0% (medians), within noise | 154–163 → 156–159 ms |
-| AMD EPYC 9B45, 48 CPUs | 1,177 / 1,229 / 1,234 ms | 1,170 / 1,176 / 1,207 ms | −4.3% (medians) | 43–45 → 43–45 ms |
+| Xeon @ 2.20 GHz, 12 CPUs | 4,215 / 4,432 / 4,593 ms | 4,310 / 4,360 / 4,492 ms | −1.6%, within the spread of either | 148–151 → 152–156 ms |
+| AMD EPYC 9B45, 48 CPUs | 1,341 / 1,347 / 1,354 ms | 1,345 / 1,347 / 1,354 ms | 0.0% | 41 → 40–41 ms |
 
 Both compilers build this revision's `pion/` (B's and C's packages and driver).
 
@@ -526,160 +539,182 @@ Per DATAGRAM echo (`quic-dgram x25519 10000 5000 0` minus `... 0 -1 0`, per echo
 
 | measure | A | B | C |
 | --- | ---: | ---: | ---: |
-| managed heap objects | 41.11 (2,337 B) | **38.98 (2,234 B)** | 38.98 (2,234 B) |
-| payload (backing) allocations | 16.75 | **14.57** | 14.57 |
-| RC operations | 305.9 | 308.1 | 308.1 |
-| tuples (`alloc:tuple`) | <0.001 | <0.001 | <0.001 |
-| `QuicConnection::make_packet_raw` RC | 45.14 | **39.48** | 39.47 |
-| driver `drain`: heap objects / RC | 6.09 / 10.00 | **4.08** / 12.00 | 4.08 / 12.00 |
+| managed heap objects | 38.98 (2,233 B) | **29.83 (1,754 B)** | **27.83 (1,594 B)** |
+| … `alloc:runtime_internal` / `alloc:struct` / `alloc:enum` | 20.42 / 10.26 / 8.07 | 14.33 / 8.22 / 7.07 | 14.33 / **6.22** / 7.07 |
+| … `alloc:val_struct` | 0.14 | 0.14 | 0.14 |
+| payload (backing) allocations | 14.57 | 14.57 | 14.57 |
+| RC operations | 308.0 | 302.7 | **292.7** |
+| driver (`shell_e2e`): heap objects / RC | 13.12 / 37.27 | 7.11 / 23.18 | **5.11 / 13.18** |
+| `udp`: heap objects | 3.14 | 0.14 | 0.14 |
+| driver `drain`: heap objects / RC | 4.08 / 12.00 | 2.07 / 8.00 | 2.07 / 8.00 |
+| driver `ServerSide::turn`: heap objects / RC | 3.00 / 10.08 | — | — |
+| driver `send_datagram`: heap objects / RC | 2.00 / 10.00 | 2.00 / 10.00 | — |
+
+(— : not among the functions the profiler lists, which hold every heap object counted here.)
 
 Per handshake (`quic-hs <group> 200` minus `... 0`, per handshake):
 
 | measure | A | B | C |
 | --- | ---: | ---: | ---: |
-| X25519: heap objects | 2,653 (190,360 B) | 2,643 (189,496 B) | 2,643 (189,496 B) |
-| X25519: RC operations | 8,301 | **7,695** | 7,695 |
-| X25519: `PacketKeys::wipe` / `KeyDirection::wipe` RC | 736 / 234 | **352 / 170** | 352 / 170 |
-| X25519: tuples | 32 | 32 | 32 |
-| X25519MLKEM768: heap objects | 2,758 (194,120 B) | 2,746 (193,160 B) | 2,746 (193,160 B) |
-| X25519MLKEM768: RC operations | 8,706 | **8,102** | 8,102 |
-| X25519MLKEM768: tuples | 36 | 36 | 36 |
+| X25519: heap objects | 2,643 (189,496 B) | 2,600 (187,144 B) | **2,592 (186,520 B)** |
+| X25519: `alloc:struct` / `alloc:val_struct` / `alloc:tuple` | 513 / 301 / 32 | 500 / 301 / 32 | 492 / 301 / 32 |
+| X25519: RC operations | 7,695 | 7,662 | **7,630** |
+| X25519MLKEM768: heap objects | 2,746 (193,160 B) | 2,692 (190,176 B) | **2,684 (189,552 B)** |
+| X25519MLKEM768: `alloc:struct` / `alloc:val_struct` / `alloc:tuple` | 532 / 301 / 36 | 515 / 301 / 36 | 507 / 301 / 36 |
+| X25519MLKEM768: RC operations | 8,102 | 8,054 | **8,022** |
 
 Per MiB of the X25519 upload (`quic-stream x25519 4194304` minus `... 0`, per MiB): heap objects
-24,745.00 (A) → 24,621.50 (B) → 24,608.50 (C), payload allocations 396.25 → **325.50** → 323.75,
-RC operations 35,344.5 → 34,708.5 → 34,587.5, tuples 0.75 in all three.
+24,621.50 (A) → 24,308.75 (B) → 24,250.00 (C), of them `alloc:struct` 491.50 → 427.25 → 368.50;
+payload allocations 324.75 → 323.75 → 323.75, RC operations 34,708.50 → 34,405.25 → 34,111.50.
 
 | CPU class (Xeon host, Pion process) | A | B | C |
 | --- | ---: | ---: | ---: |
-| `quic-dgram`, 100,000 echoes: whole run (profiler included) | 2,236 ms | 2,263 ms | 2,056 ms |
-| … kernel / libc / `udp` bridge | 29.4% | 30.5% | 35.0% |
-| … benchmark driver Pion code (`pattern`, `ClientSide::on_datagram`, socket loops) | 21.6% | 23.3% | **15.7%** |
-| … of which `ClientSide::on_datagram` / `pattern` (self) | 8.3% / 11.8% | 9.9% / 11.6% | **4.5% / 10.3%** |
-| … SHA-256 / HMAC / HKDF (C, `sha256_avx2`) | 16.5% | 16.9% | 18.1% |
-| … AES-128-GCM + header protection (C) | 11.1% | 9.3% | 7.9% |
-| … RC runtime + allocator | 10.5% | 9.7% | 11.4% |
-| … `quic` Pion code | 7.6% | 6.6% | 7.7% |
-| `quic-hs x25519`, 3,000 handshakes: whole run | 2,617 ms | 2,609 ms | 2,624 ms |
-| … Curve25519: X25519 + Ed25519 (C) | 41.2% | 38.1% | 38.5% |
-| … of which X25519 itself (`pion_crypto_accel_x25519` → `x25519_fe64`, self) | 12.5% | 9.8% | 10.1% |
-| … SHA-256 / HMAC / HKDF (C) | 14.9% | 15.9% | 16.6% |
-| … RC runtime + allocator | 13.2% | 15.1% | 13.7% |
-| `quic-stream x25519`, 16 MiB: SHA-256 / kernel + `udp` bridge | 51.4% / 40.4% | 41.9% / 51.3% | 51.8% / 39.5% |
+| `quic-dgram`, 100,000 echoes: whole run (profiler included) | 2,032 ms | 2,089 ms | 1,942 ms |
+| … kernel / libc / `udp` bridge | 30.2% | 29.6% | 32.9% |
+| … benchmark driver Pion code (`pattern`, `ClientSide::on_datagram`, socket loops) | 16.6% | 21.5% | 17.3% |
+| … of which `ClientSide::on_datagram` / `pattern` (self) | 4.8% / 10.4% | **10.3%** / 9.8% | 6.0% / 9.8% |
+| … SHA-256 / HMAC / HKDF (C, `sha256_avx2`) | 18.5% | 17.8% | 18.9% |
+| … AES-128-GCM + header protection (C) | 10.3% | 9.5% | 9.7% |
+| … RC runtime + allocator | 11.6% | 10.0% | 10.1% |
+| … `quic` Pion code | 9.1% | 8.4% | 7.9% |
+| `quic-hs x25519`, 3,000 handshakes: whole run | 2,574 ms | 2,449 ms | 2,437 ms |
+| … Curve25519: X25519 + Ed25519 (C) | 39.6% | 37.0% | 36.6% |
+| … of which X25519 itself (`x25519_fe64`, self) | 10.4% | 12.2% | 11.6% |
+| … SHA-256 / HMAC / HKDF (C) | 16.2% | 16.4% | 18.8% |
+| … RC runtime + allocator | 14.4% | 15.2% | 14.8% |
+| `quic-stream x25519`, 16 MiB: SHA-256 / kernel + `udp` bridge | 46.3% / 47.2% | 59.5% / 34.2% | 57.7% / 36.9% |
 
-The CPU runs: 2,205 / 2,232 / 2,026 DATAGRAM samples (170 / 192 / 185 profiler samples left out,
-none outside the listed functions) and 2,608 / 2,600 / 2,614 handshake samples (193 / 219 / 228
-left out; 51 / 42 / 27 outside). The 16 MiB upload profile has only 111–117 samples, so its shares
+The CPU runs: 2,002 / 2,081 / 1,936 DATAGRAM samples (169 / 155 / 147 profiler samples left out,
+none outside the listed functions) and 2,565 / 2,441 / 2,428 handshake samples (186 / 186 / 209
+left out; 41 / 35 / 39 outside). The 16 MiB upload profile has only 112–113 samples, so its shares
 are coarse. Wall times taken under the profiler include its overhead and are not performance
 figures.
 
 Reading it:
 
-- **The packages (A → B) make the upload 4.2% and the 200 handshakes 2.5–2.6% faster, the
-  DATAGRAM echoes 2.4%.** On the handshake path `quic` 0.3.6 removes 7% of the RC operations
-  (8,301 → 7,695 for X25519, 8,706 → 8,102 for X25519MLKEM768; the key wipes alone go from 970 to
-  522) and `crypto_accel` 0.1.11's radix-2^64 X25519 takes X25519's own share from 12.5% to 9.8%
-  of the `quic-hs` CPU. On the DATAGRAM path `quic` 0.3.6 takes 5.7 RC operations per echo out
-  of `make_packet_raw` (45.14 → 39.48). A → B changes the packages and the driver together, so
-  its count changes are their joint result: 2.18 fewer payload allocations and 2.13 fewer heap
-  objects per echo (2.01 of them attributed to `drain`, whose single copy is the change there, with
-  2 more RC operations in it), 308.1 RC operations per echo in all (+2.2), and 70.75 fewer payload
-  allocations per MiB of the upload (396.25 → 325.50), which receives through the same `drain`.
-- **The compiler (B → C) makes the echo stream 6.1% faster** (50.06 → 47.02 ms; 1.33x → 1.42x),
-  the phase that carries the 10 MB DATAGRAM digest and the 256 KiB stream echo, and keeps the
-  other four steady-state phases within +0.8% / −0.9% on this host (on the EPYC host: −3.5% on the
-  echo stream, the others within +1.3% / −0.3%). It leaves the per-handshake counts unchanged. On the
-  Xeon host, RC operations per echo move from 308.1232 to 308.0769, payload allocations per MiB
-  from 325.50 to 323.75 and RC operations per MiB from 34,708.5 to 34,587.5; these runs do not
-  isolate the cause of those small differences. In the CPU profile of the DATAGRAM process
-  the driver's `ClientSide::on_datagram` falls from 9.9% to 4.5% self and `pattern` from 11.6% to
-  10.3% (byte-by-byte comparisons and fills in `BytesView` / `Bytes` loops), but the 10,000
-  echoes themselves move by only −0.9% (163.06 → 161.52 ms) because the phase also holds the
-  idle time below. With no steady-state phase slower by 1% or more on this host and the echo
-  stream 6.1% faster (on the EPYC host the DATAGRAM echoes are 1.3% slower, 82.58 → 83.67 ms, and
-  the echo stream 3.5% faster), `c4545f3d` replaces `254cd5c2` as `PION_REV` of this repository's CI. It also makes the
-  program 4,096 B smaller and builds it from an empty cache in the same time (−1.0%, within
-  noise, on the Xeon; −4.3% on the EPYC).
+- **The packages and the driver (A → B) remove the idle time after the NAT rebinding and make the
+  handshakes 6.1–6.3% faster (EPYC 9.2–11.2%).** With `quic` 0.3.7 the DATAGRAM process uses as
+  much CPU as wall time (next section); the 10,000 echoes go from 156.50 to 145.48 ms here (−7.0%)
+  and from 82.48 to 58.28 ms on the EPYC host (−29.3%). `crypto_accel` 0.1.12's radix-2^64
+  Ed25519 takes the Curve25519 share of the `quic-hs` CPU from 39.6% to 37.0% (EPYC: 55.2% to
+  53.1%); the Ed25519 group functions are now its `ge64_*` versions (C: `ge64_p2_dbl` 4.0%,
+  `ge64_madd` 3.3%, `ge64_p1p1_to_p3` 3.2%, `ge64_p1p1_to_p2` 2.8% self, against `ge_p2_dbl`
+  5.3%, `ge_p1p1_to_p3` 4.1%, `ge_madd` 3.8%, `ge_p1p1_to_p2` 3.7% in A). The driver takes 9.14
+  heap objects and 5.3 RC operations per echo out (38.98 → 29.83, 308.0 → 302.7): the server's
+  per-datagram `PathAddr` and address decoding (`ServerSide::turn`, 3.00) and the per-datagram
+  address encoding in `drain` (4.08 → 2.07) are gone, and so are 3.00 of `udp`'s heap objects
+  (the unmarked datagrams no longer go through `send`). Per handshake 43 heap objects (X25519,
+  2,643 → 2,600) and 33 RC operations fewer; per MiB of the upload 312.75 heap objects fewer.
+- **On the Xeon host, B's echoes are slower than A's without the rebinding** (133.79 → 143.87 ms,
+  +7.5%, in the variants below; on the EPYC host 58.92 → 58.39 ms, −0.9%). The CPU profile puts
+  it in `ClientSide::on_datagram` (4.8% → 10.3% self), a function this revision does not change:
+  its instructions in B and C are the same (`objdump -d`, addresses aside), and A's differ only
+  in the field offsets of `ClientSide` (one field more). In C it is at 6.0% and the echoes take
+  129.35 ms. These runs do not isolate the cause (code placement is the likely one: the three
+  copies of the function start at different offsets), so B → C on this phase on this host
+  (−10.7%) mixes the compiler's change with it.
+- **The compiler (B → C) takes another 2.00 heap objects and 10.0 RC operations per echo out**
+  (29.83 → 27.83, 302.7 → 292.7): the `Transmit` that `send_datagram` builds for ECN-marked
+  datagrams is no longer allocated (`alloc:struct` 8.22 → 6.22; `send_datagram` leaves the list),
+  and 8 heap objects and 32 RC operations per handshake, 58.75 heap objects and 293.75 RC
+  operations per MiB of the upload. All of it is `alloc:struct`. Neither `alloc:flat_unbox` nor
+  `alloc:val_struct` falls: `alloc:flat_unbox` is 1 allocation in a whole 10,000-echo run (0.0001
+  per echo) with every build on both hosts and 0 per handshake and per MiB, and `alloc:val_struct`
+  is 0.1434 per echo in B and C on both hosts and 301 per handshake in A, B and C. In time: the 200 handshakes −0.3% / −0.4% on this host and
+  −4.4% / −3.5% on the EPYC host; the other steady-state phases within +0.9% / −0.9% on this host
+  and +0.8% / −0.6% on the EPYC host. The stripped executable is the same size and the cold build
+  takes the same time, so `d989effa` replaces `c4545f3d` as `PION_REV` of this repository's CI.
 
-### Idle time after the NAT rebinding
+### The NAT rebinding no longer idles
 
-`quic` 0.3.6's pacing change did not remove the gap between wall time and CPU time of the
-DATAGRAM workload. Each Pion process of that workload uses about 23.6 ms less CPU than its wall
-time in A, B and C alike, on both hosts (Rust: 1.20 ms on the Xeon host, 0.52 ms on the EPYC
-host). Variants of the same command on the
-benchmark VMs, A, B, C and Rust interleaved, 1 warm-up + 6 runs each, medians
+In the previous revision every Pion process of the DATAGRAM workload used about 23 ms less CPU
+than its wall time: `quic` 0.3.6's `QuicConnection::migrate_to` reset the congestion controller
+and the RTT estimate on a port-only NAT rebinding, so the connection restarted from its initial
+window and waited. `quic` 0.3.7 keeps both when only the peer's port changes. Variants of the
+same command on the benchmark VMs, A, B, C and Rust interleaved, 1 warm-up + 6 runs each, medians
 (`quic-dgram x25519 <n> <rebind_at> <echo>`, whole process; wall − CPU is the median wall time
-minus the median CPU time; the voluntary context switches are each process's own `ru_nvcsw`):
+minus the median CPU time; the voluntary context switches are each process's own `ru_nvcsw`; the
+DATAGRAM phase is the program's own timing):
 
-| variant (Xeon host) | wall − CPU, A / B / C / Rust | voluntary context switches | DATAGRAM phase, C / Rust |
+Xeon host:
+
+| variant | wall − CPU, A / B / C / Rust | voluntary context switches, A / B / C / Rust | DATAGRAM phase, A / B / C / Rust |
 | --- | ---: | ---: | ---: |
-| 10,000 echoes, rebinding at 5,000, no echo stream | 22.59 / 22.57 / 22.57 / 0.33 ms | 22 / 22 / 22 / 1 | 161.44 / 120.97 ms (0.75x) |
-| 10,000 echoes, no rebinding, no echo stream | 0.36 / 0.33 / 0.30 / 0.34 ms | 1 / 1 / 1 / 1 | **140.75 / 118.25 ms (0.84x)** |
-| handshake and close only | 0.22 / 0.17 / 0.16 / 0.22 ms | 1 | — |
-| no DATAGRAM, 256 KiB echo stream | 0.23 / 0.20 / 0.22 / 0.22 ms | 1 | — |
-| 16 MiB upload (`quic-stream`) | 6.08 / 3.85 / 3.48 / 0.33 ms | 7 / 4 / 4 / 1 | — |
+| 10,000 echoes, rebinding at 5,000, no echo stream | 22.55 / 0.24 / 0.26 / 0.27 ms | 22 / 1 / 1 / 1 | 157.41 / 144.27 / 129.11 / 119.37 ms |
+| 10,000 echoes, no rebinding, no echo stream | 0.27 / 0.31 / 0.26 / 0.24 ms | 1 / 1 / 1 / 1 | 133.79 / 143.87 / 129.35 / 119.14 ms |
+| handshake and close only | 0.20 / 0.13 / 0.12 / 0.15 ms | 1 / 1 / 1 / 1 | — |
+| no DATAGRAM, 256 KiB echo stream | 0.20 / 0.17 / 0.15 / 0.19 ms | 1 / 1 / 1 / 1 | — |
+| 10,000 echoes, rebinding at 5,000, 256 KiB echo stream (the benchmarked command) | 22.55 / 0.28 / 0.25 / 0.31 ms | 22 / 1 / 1 / 1 | 156.53 / 144.91 / 129.40 / 120.30 ms |
+| 16 MiB upload (`quic-stream`) | 3.59 / 3.54 / 4.35 / 0.32 ms | 4 / 4 / 5 / 1 | — |
 
-On the EPYC host: 23.30 / 23.29 / 23.28 / 0.13 ms with the rebinding (23 context switches),
-0.12–0.13 ms without; the 16 MiB upload 3.26 / 2.23 / 2.22 ms (Rust: 30.43 ms there).
+EPYC host:
 
-So the idle time is the rebinding: an estimated 22.6 ms (Xeon) to 23.3 ms (EPYC), with 21–22
-additional voluntary context switches (`ru_nvcsw` counts blocking waits, not an exact number of
-timer sleeps), the same before and after the pacing change, while the upload's gap shrank from 6.1 to 3.5 ms with
-`quic` 0.3.6. On a port-only rebinding `QuicConnection::migrate_to` (`conn_paths.pion`) calls
-`reset_path_congestion`, which restarts the congestion controller from its initial window and the
-RTT estimate from its initial value, as RFC 9000 §9.4 requires for a new peer address; §9.4 also
-lets an endpoint keep both when only the port changed, which is what NAT rebinding is. In an
-experimental build of `quic` 0.3.6 without that call (not part of this revision; a shared, loaded
-development host, 7 runs each after a warm-up), the same 10,000 echoes with the rebinding ran
-with 5.8 ms between wall time and CPU (23.4 ms with the call) and 1 voluntary context switch
-(17); without the rebinding the two builds were the same (0.8 / 1.0 ms). The 0.74x of the
-DATAGRAM phase therefore includes about 22.6 ms of waiting that the Rust twin's `noq-proto` does
-not do; the echoes themselves run at 0.84x on this host. Keeping the congestion and RTT state on
-a port-only rebinding belongs in `quic`, not in this benchmark.
+| variant | wall − CPU, A / B / C / Rust | voluntary context switches, A / B / C / Rust | DATAGRAM phase, A / B / C / Rust |
+| --- | ---: | ---: | ---: |
+| 10,000 echoes, rebinding at 5,000, no echo stream | 23.25 / 0.10 / 0.09 / 0.09 ms | 23 / 1 / 1 / 1 | 82.48 / 58.17 / 58.08 / 51.95 ms |
+| 10,000 echoes, no rebinding, no echo stream | 0.08 / 0.10 / 0.08 / 0.08 ms | 1 / 1 / 1 / 1 | 58.92 / 58.39 / 57.83 / 51.61 ms |
+| handshake and close only | 0.07 / 0.07 / 0.07 / 0.08 ms | 1 / 1 / 1 / 1 | — |
+| no DATAGRAM, 256 KiB echo stream | 0.09 / 0.09 / 0.09 / 0.09 ms | 1 / 1 / 1 / 1 | — |
+| 10,000 echoes, rebinding at 5,000, 256 KiB echo stream (the benchmarked command) | 23.23 / 0.08 / 0.09 / 0.09 ms | 23 / 1 / 1 / 1 | 82.07 / 58.35 / 57.90 / 51.77 ms |
+| 16 MiB upload (`quic-stream`) | 2.19 / 2.20 / 2.19 / 30.49 ms | 3 / 3 / 3 / 30 | — |
 
-- **Next highest-leverage items** (C, Xeon host; DATAGRAM 0.74x, handshakes 0.88x–0.91x):
-  1. the idle time after a port-only rebinding (above): 22.6 ms of the 161.5 ms DATAGRAM phase;
-  2. the DATAGRAM transmit / receive path: kernel / libc / `udp` bridge 35.0% of the DATAGRAM
-     process CPU (`[external]` 32.9% self), one `sendmsg` per DATAGRAM (no GSO or `send_batch` in
-     `quic`'s transmit queue or in the driver);
-  3. Curve25519 for the handshakes: X25519 + Ed25519 sign / verify are 38.5% of the `quic-hs`
-     CPU (`x25519_fe64` 10.1% self; the Ed25519 `ge_*` / `fe_*` group arithmetic, not yet on
-     radix 2^64, most of the rest: `ge_p2_dbl` 5.2%, `ge_p1p1_to_p3` 4.5%, `ge_p1p1_to_p2` 4.1%,
-     `ge_madd` 3.3%), against `aws-lc`'s assembly on the Rust side; then SHA-256 (`sha256_avx2`
-     13.8% of the handshake CPU, 18.1% of the DATAGRAM CPU) and RC + allocator (13.7% of the
-     handshake CPU, 11.4% of the DATAGRAM CPU; per handshake `asn1::parse_x509_der_with_limits` 378 RC operations, `PacketKeys::wipe`
-     352, `make_packet_raw` 305, per echo `make_packet_raw` 39.5 and `receive_on` 20.0).
-  The driver's own checking (`pattern` 10.3% self, `ClientSide::on_datagram` 4.5%) is work the
-  Rust twin does too.
-
-The previous revision's three-way run (`c8656519` → `254cd5c2`, `quic` 0.3.5, `crypto_accel`
-0.1.10) made the 16 MiB upload, the 32 MiB relay and the echo stream 25–31% faster on this host
-(AVX2 SHA-256), the 200 handshakes 7% and the DATAGRAM echoes 2.6% faster; its tables are in this
-file's history.
+With the rebinding, wall − CPU falls from 22.55 ms to 0.24 ms (B) and 0.26 ms (C) on the Xeon
+host and from 23.25 ms to 0.10 / 0.09 ms on the EPYC host, the same as Rust (0.27 and 0.09 ms),
+and the voluntary context switches from 22 and 23 to 1. The DATAGRAM phase with and without the
+rebinding is now the same within 0.25 ms in C (129.11 against 129.35 ms on the Xeon host, 58.08
+against 57.83 ms on the EPYC host; B: +0.40 / −0.22 ms; Rust: 119.37 against 119.14 and 51.95
+against 51.61 ms, +0.23 / +0.34 ms). The
+16 MiB upload, which has no rebinding, keeps 3.5–4.4 ms (Xeon) and 2.2 ms (EPYC) of wall time
+over CPU time in A, B and C alike (Rust: 0.32 ms and 30.49 ms).
 
 ### A second host: AMD EPYC with SHA-NI and VAES
 
 The same script, the same three builds and the same rounds on a dedicated AMD EPYC 9B45 VM (48
 CPUs; SHA-NI, VAES, AVX-512, BMI2, ADX; same Ubuntu image, libzstd and rustc; 1-minute load
-average 0.94 before the measured rounds, 1.38 after). Its SHA-256 runs through `sha256_ni` in all
+average 0.95 before the measured rounds, 1.20 after). Its SHA-256 runs through `sha256_ni` in all
 three builds (and through SHA-NI in the Rust `sha2`), and its AES-GCM through the VAES kernels:
 
-| phase (medians) | A | B | C | Rust | C vs Rust | A → B | B → C |
+| phase (medians) | A | B | C | Rust | C vs Rust | A → B (packages + driver) | B → C (compiler) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 MiB upload, X25519 | 31.36 ms | 30.60 ms | 30.49 ms | 28.96 ms | 0.95x | −2.4% | −0.3% |
-| 16 MiB upload, X25519MLKEM768 | 31.53 ms | 30.29 ms | 30.23 ms | 28.27 ms | 0.94x | −3.9% | −0.2% |
-| 10,000 DATAGRAM echoes | 86.65 ms | 82.58 ms | 83.67 ms | 51.42 ms | **0.61x** | −4.7% | +1.3% |
-| 256 KiB echo stream (+ the 10 MB digest) | 12.29 ms | 11.82 ms | 11.41 ms | 8.43 ms | 0.74x | −3.8% | −3.5% |
-| 2,048 relay messages (32 MiB) | 58.07 ms | 57.92 ms | 58.16 ms | 56.34 ms | 0.97x | −0.3% | +0.4% |
-| 200 handshakes, X25519 | 51.94 ms | 49.42 ms | 49.45 ms | 41.92 ms | 0.85x | −4.9% | +0.1% |
-| 200 handshakes, X25519MLKEM768 | 65.28 ms | 63.07 ms | 62.83 ms | 53.07 ms | 0.84x | −3.4% | −0.4% |
-| storage: fs_ops / sqlite / opus | 282.14 / 18.78 / 13.17 ms | 278.10 / 19.15 / 13.19 ms | 285.51 / 18.41 / 13.15 ms | 276.70 / 18.87 / 16.80 ms | 0.97x / 1.03x / 1.28x | within noise | within noise |
+| 16 MiB upload, X25519 | 30.44 ms | 30.22 ms | 30.19 ms | 28.33 ms | 0.94x | −0.7% | −0.1% |
+| 16 MiB upload, X25519MLKEM768 | 30.28 ms | 30.12 ms | 30.37 ms | 28.21 ms | 0.93x | −0.5% | +0.8% |
+| 10,000 DATAGRAM echoes | 82.48 ms | 58.28 ms | 57.95 ms | 52.19 ms | 0.90x | −29.3% | −0.6% |
+| 256 KiB echo stream (+ the 10 MB digest) | 11.30 ms | 11.32 ms | 11.29 ms | 8.40 ms | 0.74x | +0.1% | −0.3% |
+| 200 handshakes, X25519 | 55.22 ms | 49.04 ms | 46.86 ms | 42.00 ms | 0.90x | −11.2% | −4.4% |
+| 200 handshakes, X25519MLKEM768 | 68.60 ms | 62.27 ms | 60.08 ms | 53.31 ms | 0.89x | −9.2% | −3.5% |
+| 2,048 relay messages (32 MiB) | 58.26 ms | 58.48 ms | 58.30 ms | 56.80 ms | 0.97x | +0.4% | −0.3% |
+| storage: fs_ops | 274.55 ms | 276.83 ms | 273.15 ms | 278.78 ms | 1.02x | +0.8% | −1.3% |
+| storage: sqlite | 18.73 ms | 18.73 ms | 18.23 ms | 19.15 ms | 1.05x | +0.0% | −2.6% |
+| storage: opus (404 packets, + the PCM digest) | 13.15 ms | 13.18 ms | 13.19 ms | 16.83 ms | 1.28x | +0.2% | +0.1% |
 
-North-Star steady state on this host: C 0.61x–0.97x (A 0.59x–0.97x, B 0.62x–0.97x). Of the 83.67 ms
-DATAGRAM phase about 23.3 ms is the same idle time after the rebinding as on the Xeon host
-(without the rebinding the phase is 60.13 ms against Rust's 51.97 ms, 0.86x). The CPU profile of
-C attributes the DATAGRAM process to the kernel / libc / `udp` bridge 36.7%, the driver 22.2%
-(`pattern` 14.5% self, `ClientSide::on_datagram` 6.0%), AES-GCM 10.3%, `quic` 7.7%, RC 7.5% and
-SHA-256 / HMAC / HKDF 7.3% (`sha256_ni` itself 7.1%); the handshakes to Curve25519 53.8%, SHA-256 9.6% and RC 8.3%.
+North-Star steady state on this host: C 0.74x–0.97x (A 0.63x–0.98x, B 0.74x–0.97x); the worst
+phase is now the echo stream (0.74x in A, B and C), no longer the DATAGRAM echoes (A 0.63x, C
+0.90x). One handshake in a fresh process: 0.39 ms against Rust's 0.39–0.41 ms with X25519 (C vs
+Rust 1.00x–1.04x) and 0.48 ms against 0.46 ms with X25519MLKEM768 (0.96x; A: 0.43–0.45 and
+0.53 ms). The CPU profile of C attributes the DATAGRAM process to the kernel / libc / `udp` bridge
+32.7%, the driver 24.4% (`pattern` 17.9% self, `ClientSide::on_datagram` 4.9%), AES-GCM 11.4%,
+`quic` 11.0%, RC 8.1% and SHA-256 / HMAC / HKDF 7.7%; the X25519 handshakes to Curve25519 51.4%
+(`x25519_fe64` 15.7% self, then `ge64_p2_dbl` 5.3% and `ge64_p1p1_to_p2` 5.1%), the kernel /
+libc / `udp` bridge 11.6%, RC 8.8% and SHA-256 / HMAC / HKDF 7.4%.
+
+- **Next highest-leverage items** (C; Xeon: DATAGRAM 0.92x, handshakes 0.97x / 0.93x; EPYC:
+  echo stream 0.74x, DATAGRAM 0.90x, handshakes 0.90x / 0.89x):
+  1. the DATAGRAM transmit / receive path: the kernel / libc / `udp` bridge is 32.9% (Xeon) and
+     32.7% (EPYC) of the DATAGRAM process CPU (`[external]` 31.0% self on the Xeon host), one
+     `sendmsg` per datagram on both sides; per echo `make_packet_raw` still makes 39.40 RC
+     operations, `receive_on` 20.01 and `seal_packet` 12.00, and `QuicConnection::send_datagram`
+     allocates 6.00 heap objects;
+  2. Curve25519 for the handshakes: 36.6% (Xeon) and 51.4% (EPYC) of the `quic-hs` CPU, now all
+     on radix 2^64 (`x25519_fe64` 11.6% / 15.7% self, the `ge64_*` group functions most of the
+     rest), against `aws-lc`'s assembly on the Rust side; then SHA-256 (`sha256_avx2` 15.8% of the
+     Xeon handshake CPU) and RC + allocator (14.8% of the Xeon handshake CPU; per handshake the
+     driver's `run_handshakes` 441 RC operations, `asn1::parse_x509_der_with_limits` 378,
+     `PacketKeys::wipe` 352, `make_packet_raw` 305; heap objects: `asn1::decode_header_at` 280,
+     `hkdf_sha256_expand_accel` and `hkdf_expand_label` 144 each, `aes_backend_new` 96);
+  3. the echo stream on the EPYC host (0.74x in all three builds: 11.29 against 8.40 ms), which
+     carries the 10 MB DATAGRAM digest and the 256 KiB stream echo.
+  The driver's own checking (`pattern` 9.8% self on the Xeon host, 17.9% on the EPYC host,
+  `ClientSide::on_datagram` 6.0% / 4.9%) is work the Rust twin does too.
 
 ### Same compression on both sides
 
@@ -698,31 +733,35 @@ package (985,681 B and 1,982,190 B).
 
 ### Summary
 
-- **Binary size:** Pion's stripped executable is 2.00 MiB against 7.14 MiB (72% smaller), and it
-  also carries the `protocols` capabilities the Rust twin does not have.
-- **Peak RSS:** 4.8–10.3 MiB for Pion against 7.0–12.1 MiB for Rust; Pion is lower on all seven
-  workloads.
-- **Process start-up:** Pion needs 0.03–4.56 ms before the first handshake byte, Rust
-  51.4–53.6 ms, most of it the `aws-lc` DRBG seeding, which the Pion side skips here
+- **Binary size:** Pion's stripped executable is 2,142,856 B (2.04 MiB) against 7,488,032 B
+  (7.14 MiB), 71.4% smaller, and it also carries the `protocols` capabilities the Rust twin does
+  not have.
+- **Peak RSS:** 4.9–10.3 MiB for Pion against 6.9–12.1 MiB for Rust on the Xeon host (EPYC:
+  4.5–10.4 against 7.1–12.4 MiB); Pion is lower on all seven workloads on both hosts.
+- **Process start-up:** Pion needs 0.03–4.41 ms before the first handshake byte, Rust
+  51.3–53.8 ms, most of it the `aws-lc` DRBG seeding, which the Pion side skips here
   (deterministic counter entropy). It decides the whole-process QUIC results and should not be
   read as a Pion advantage.
 - **Steady state (Xeon without SHA extensions):** Pion is ahead on the phases that hash bulk data
-  (upload 1.37x, relay 1.37x, echo stream with the DATAGRAM digest 1.42x); Rust is ahead on the
-  QUIC DATAGRAM path (0.74x, of which about 22.6 ms is idle time after the NAT rebinding: 0.84x
-  without the rebinding; part of the rest is the benchmark's own checking, done on both sides). On
-  the EPYC host with SHA-NI on both sides: 0.61x–0.97x.
-- **Handshakes:** one handshake in a fresh process is at 1.13–1.17x (X25519) and 1.11x
-  (X25519MLKEM768); repeated in one process, 0.91x and 0.88x (EPYC: 0.85x and 0.84x).
-- **This revision (A → B → C):** `quic` 0.3.6 + `crypto_accel` 0.1.11 and the single-copy `drain`
-  make the 16 MiB upload 4.2% faster, the 200 handshakes 2.5–2.6% (EPYC 3.4–4.9%) and the 10,000
-  DATAGRAM echoes 2.4% (EPYC 4.7%), take 7% of the RC operations per handshake (8,301 → 7,695) and
-  2.13 heap objects per echo (41.11 → 38.98), and add 53,344 B to the stripped executable
-  (51,016 B of `text`). The compiler
-  `254cd5c2` → `c4545f3d` makes the echo stream 6.1% faster (EPYC 3.5%), keeps the other
-  steady-state phases within +1.3% / −0.9% on both hosts, removes 4,096 B and builds in the same
-  time; it is this repository's new CI pin. `quic` 0.3.6 did not remove the 22.6–23.3 ms of idle
-  time after the NAT rebinding (it does shrink the upload's from 6.1 to 3.5 ms); that idle time
-  comes from resetting congestion and RTT state on a port-only rebinding.
+  (upload 1.36x, relay 1.38x, echo stream with the DATAGRAM digest 1.42x); Rust is ahead on the
+  QUIC DATAGRAM path (0.92x; the idle time after the NAT rebinding is gone). On the EPYC host with
+  SHA-NI on both sides: 0.74x–0.97x (worst the echo stream; DATAGRAM echoes 0.90x).
+- **Handshakes:** one handshake in a fresh process is at 1.21x–1.22x (X25519) and 1.15x
+  (X25519MLKEM768) on the Xeon host, 1.00x–1.04x and 0.96x on the EPYC host; repeated in one
+  process, 0.97x and 0.93x (EPYC: 0.90x and 0.89x), still below Rust.
+- **This revision (A → B → C):** `quic` 0.3.7 removes the 22.6–23.3 ms of idle time after the NAT
+  rebinding (wall − CPU 22.55 → 0.26 ms on the Xeon host, 23.25 → 0.09 ms on the EPYC host;
+  voluntary context switches 22–23 → 1), `crypto_accel` 0.1.12's radix-2^64 Ed25519 and the
+  driver's allocation-free unmarked send and cached peer addresses make the 200 handshakes
+  6.1–6.3% faster (EPYC 9.2–11.2%) and take 9.14 heap objects per echo out (38.98 → 29.83), and add 40,960 B to the stripped executable. The
+  compiler `c4545f3d` → `d989effa` takes 2.00 more heap objects and 10.0 RC operations per echo
+  out (27.83 and 292.7 per echo; 2,592 heap objects and 7,630 RC operations per X25519
+  handshake), makes the handshakes 0.3–0.4% (EPYC 3.5–4.4%) faster, keeps the other steady-state
+  phases within +0.9% / −0.9% on both hosts apart from the Xeon DATAGRAM phase (−10.7%, see the
+  code placement note above), leaves the stripped size unchanged and builds in the same time; it
+  is this repository's new CI pin. A → C: the 10,000 DATAGRAM echoes −17.0% (Xeon, 0.76x → 0.92x)
+  and −29.7% (EPYC, 0.63x → 0.90x), the 200 handshakes −6.6% / −6.5% (Xeon; X25519 /
+  X25519MLKEM768) and −15.1% / −12.4% (EPYC).
 
 An earlier revision of this README published a macOS ARM64 run (shared host, load 13–22) in which
 Pion was ahead on four of the five whole-process wall times. That run timed whole processes only,

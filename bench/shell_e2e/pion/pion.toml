@@ -12,9 +12,9 @@ version = "0.1.0"
 # `crypto` pin, `tls13` and `mainline_dht` fail to type-check: E_TYPE_MISMATCH). `asn1` is
 # pinned at the commit `tls13` 0.6.5 and `crypto` 0.8.3 both tag, and so are `mlkem768`,
 # `mlkem_core` and `sha3` (which `tls13` and `crypto_accel` both depend on), so they share it;
-# `iroh_endpoint` 0.3.2 and, at two later commits, `crypto_accel` 0.1.11 and `quic` 0.3.6 take those
-# six from here (none of them changed between the four commits); `quic` 0.3.6 takes `crypto_accel`
-# from its pin (unchanged between the two tags' commits).
+# `iroh_endpoint` 0.3.2 and, at two later commits, `quic` 0.3.7 and `crypto_accel` 0.1.12 take those
+# six from here (none of them changed between the four commits); `quic` 0.3.7 takes `crypto_accel`
+# from its pin (its own commit has 0.1.11; 0.1.12 is the next commit and changes only `crypto_accel`).
 [dependencies]
 udp = { path = "../../../packages/udp" }
 netwatch = { path = "../../../packages/netwatch" }
@@ -31,9 +31,9 @@ asn1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.
 mlkem768 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.6.5", subdir = "packages/mlkem768" }
 mlkem_core = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.6.5", subdir = "packages/mlkem_core" }
 sha3 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.6.5", subdir = "packages/sha3" }
-crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto_accel-v0.1.11", subdir = "packages/crypto_accel" }
+crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto_accel-v0.1.12", subdir = "packages/crypto_accel" }
 tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "tls13-v0.6.5", subdir = "packages/tls13" }
-quic = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "quic-v0.3.6", subdir = "packages/quic" }
+quic = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "quic-v0.3.7", subdir = "packages/quic" }
 iroh_endpoint = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "iroh_endpoint-v0.3.2", subdir = "packages/iroh_endpoint" }
 disco = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "disco-v0.1.3", subdir = "packages/disco" }
 stun = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "stun-v0.1.2", subdir = "packages/stun" }

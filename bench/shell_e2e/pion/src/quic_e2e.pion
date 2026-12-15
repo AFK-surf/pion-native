@@ -174,8 +174,16 @@ fn from_udp_ecn(e : Option[udp::EcnCodepoint]) -> quic::EcnCodepoint {
   }
 }
 
-///| Sends one datagram, waiting for room when the socket buffer is full.
+///| Sends one datagram, waiting for room when the socket buffer is full. An unmarked datagram
+///| goes through `send_to_status`, which allocates nothing (the same `sendmsg` as a `Transmit`
+///| without ECN, source address, segment size or DSCP); a marked one needs a `Transmit`.
 fn send_datagram(s : udp::UdpSocket, dst : udp::SocketAddr, data : Bytes, ecn : quic::EcnCodepoint) -> Unit {
+  if ecn is quic::EcnCodepoint::NotEct {
+    while true {
+      if s.send_to_status(dst, data, 0, data.length()) != udp::STATUS_WOULD_BLOCK { return }
+      let _ = s.poll_writable(100)
+    }
+  }
   let t = udp::Transmit::{ ..udp::Transmit::new(dst, data), ecn: to_udp_ecn(ecn) }
   while true {
     match s.send(t) {
@@ -267,16 +275,17 @@ fn echo_byte(i : Int) -> Byte {
 
 ///| Empties the socket's receive queue (batched `recv`, GRO trains split by stride) before any
 ///| datagram is processed, so nothing that already arrived is lost if processing closes the
-///| socket (the client's NAT rebinding).
-fn drain(sock : udp::UdpSocket, bufs : udp::RecvBuffers) -> Array[(Bytes, Bytes, quic::EcnCodepoint)] {
-  let out : Array[(Bytes, Bytes, quic::EcnCodepoint)] = []
+///| socket (the client's NAT rebinding). The source is the `SocketAddr` `RecvBuffers::meta`
+///| decoded (the same value while the peer does not change); only the server encodes it.
+fn drain(sock : udp::UdpSocket, bufs : udp::RecvBuffers) -> Array[(udp::SocketAddr, Bytes, quic::EcnCodepoint)] {
+  let out : Array[(udp::SocketAddr, Bytes, quic::EcnCodepoint)] = []
   while true {
     let n = sock.recv_status(bufs)
     if n <= 0 { break }
     for i in 0..<n {
       let meta = bufs.meta(i)
       if meta.len <= 0 { continue }
-      let from = addr_bytes(meta.addr)
+      let from = meta.addr
       let ecn = from_udp_ecn(meta.ecn)
       let data = bufs.payload_bytes(i)
       let len = if meta.len <= data.length() { meta.len } else { data.length() }
@@ -322,6 +331,12 @@ pub struct ServerSide {
   mut handle : UInt64
   streams : Array[InStream]
   echo_backlog : Array[Bytes]
+  // The last peer address seen and the path built from it, and the last transmit remote and the
+  // address decoded from it (one peer per connection here; both change only on a migration).
+  mut rx_addr : Option[udp::SocketAddr]
+  mut rx_path : quic::PathAddr
+  mut tx_remote : Bytes
+  mut tx_addr : Option[udp::SocketAddr]
   mut migrations : Int
   mut dirty : Bool
   mut closed : Bool
@@ -357,7 +372,7 @@ pub fn ServerSide::with_config(sock : udp::UdpSocket, config : quic::EndpointCon
   }
   ServerSide::{
     sock: sock, local: addr_bytes(local_addr(sock)), ep: ep, bufs: udp::RecvBuffers::new(32, 2048), zbuf: Bytes::new(zstd_scratch), handle: 0UL, streams: [], echo_backlog: [],
-    migrations: 0, dirty: false, closed: false, group: 0,
+    rx_addr: None, rx_path: quic::PathAddr::unspecified(), tx_remote: Bytes::new(0), tx_addr: None, migrations: 0, dirty: false, closed: false, group: 0,
   }
 }
 
@@ -462,7 +477,7 @@ fn ServerSide::take(self : ServerSide, events : Array[quic::EndpointEvent]) -> B
   for e in events {
     match e {
       quic::EndpointEvent::Transmit(t) => {
-        send_datagram(self.sock, addr_from_bytes(t.path.remote), t.data, t.ecn)
+        send_datagram(self.sock, self.tx_to(t.path.remote), t.data, t.ecn)
         sent = true
       }
       quic::EndpointEvent::Accepted(h) => {
@@ -509,13 +524,44 @@ fn ServerSide::settle(self : ServerSide, now : Int64) -> Bool {
   sent
 }
 
+///| The path a datagram from `from` arrived on (rebuilt only when the peer address changes).
+fn ServerSide::rx_path_of(self : ServerSide, from : udp::SocketAddr) -> quic::PathAddr {
+  match self.rx_addr {
+    Some(last) => if last == from { return self.rx_path }
+    None => ()
+  }
+  self.rx_addr = Some(from)
+  self.rx_path = quic::PathAddr::new(self.local, addr_bytes(from))
+  self.rx_path
+}
+
+fn same_bytes(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+///| The socket address of a transmit's `remote` (decoded only when it changes).
+fn ServerSide::tx_to(self : ServerSide, remote : Bytes) -> udp::SocketAddr {
+  match self.tx_addr {
+    Some(a) => if same_bytes(remote, self.tx_remote) { return a }
+    None => ()
+  }
+  let a = addr_from_bytes(remote)
+  self.tx_remote = remote
+  self.tx_addr = Some(a)
+  a
+}
+
 ///| One turn: drain the socket, run timers, transmit. Returns whether any datagram moved.
 pub fn ServerSide::turn(self : ServerSide, now : Int64) -> Bool {
   let inbound = drain(self.sock, self.bufs)
   let mut moved = inbound.length() > 0
   for d in inbound {
     let (from, data, ecn) = d
-    if self.take(self.ep.ingest_us(data, quic::PathAddr::new(self.local, from), ecn, now)) { moved = true }
+    if self.take(self.ep.ingest_us(data, self.rx_path_of(from), ecn, now)) { moved = true }
   }
   if self.settle(now) { moved = true }
   if self.take(self.ep.poll_us(now)) { moved = true }
@@ -546,6 +592,8 @@ pub struct ClientSide {
   server : udp::SocketAddr
   server_bytes : Bytes
   mut local : Bytes
+  // The connection's path label (fixed: a NAT rebinding changes only the socket).
+  path : quic::PathAddr
   client : quic::QuicClient
   bufs : udp::RecvBuffers
   script : Script
@@ -625,8 +673,10 @@ pub fn ClientSide::new(
   let _ = client.set_send_buffer_limit(4194304)
   client.enable_ecn()
   let n = if script.datagrams > 0 { script.datagrams } else { 0 }
+  let server_bytes = addr_bytes(server)
+  let local = addr_bytes(local_addr(sock))
   let c = ClientSide::{
-    sock: sock, server: server, server_bytes: addr_bytes(server), local: addr_bytes(local_addr(sock)), client: client,
+    sock: sock, server: server, server_bytes: server_bytes, local: local, path: quic::PathAddr::new(local, server_bytes), client: client,
     bufs: udp::RecvBuffers::new(32, 2048), script: script, corpus: corpus,
     phase: 0, group: 0, connected: false,
     up_id: 0UL, up_window: 0, up_pending: Bytes::new(0), up_encoder: None, up_compressed: 0L, up_fin_sent: false, up_digest: Bytes::new(0),
@@ -910,10 +960,9 @@ fn ClientSide::rebind(self : ClientSide) -> Unit {
 pub fn ClientSide::turn(self : ClientSide, now : Int64) -> Bool {
   let inbound = drain(self.sock, self.bufs)
   let mut moved = inbound.length() > 0
-  let path = quic::PathAddr::new(self.local, self.server_bytes)
   for d in inbound {
     let (_, data, ecn) = d
-    if self.take(self.client.ingest_us(data, path, ecn, now), now) { moved = true }
+    if self.take(self.client.ingest_us(data, self.path, ecn, now), now) { moved = true }
   }
   // Datagrams are unreliable: resend the unanswered part of the window after 200 ms of silence.
   if self.phase == 2 {

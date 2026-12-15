@@ -147,25 +147,48 @@ Android amalgamation support landed in **v0.3.0** (`[link.android]`); **v0.4.0**
 
 ## End-to-End Shell Stack (`bench/shell_e2e`)
 
-All eight packages, together with the `pion-packages` protocol stacks (`quic`, `tls13`, `crypto_accel`, `http1`, `http2`, `http_client`, `websocket`, `iroh_relay`, `iroh_endpoint`, `disco`, `stun`, `portmapper`, `mdns`, `mainline_dht`, `adb_proto`, `updater`) at their latest tags and the standard library's `json` and `dial`, run in one Pion program on real UDP and TCP sockets, files, SQLite, libzstd, libopus and the system audio and keychain libraries, with no duplicate package copies (`W_DUPLICATE_PACKAGE` / `W_STD_DUPLICATE`: 0). The same program is measured head to head against a Rust `--release` (fat LTO) twin: `noq-proto` + `noq-udp` + `rustls`, the `zstd` crate's libzstd, `httparse` + `tungstenite`, `rusqlite`, `std::fs` + `libc`, `opus-rs` and `netwatch`. Every run's stdout must be byte-identical across the two, every run must report every phase of its workload, and the zstd output bytes must be constant across rounds and within 5% of Rust's.
+All eight packages, together with the `pion-packages` protocol stacks (`quic`, `tls13`, `crypto_accel`, `http1`, `http2`, `http_client`, `websocket`, `iroh_relay`, `iroh_endpoint`, `disco`, `stun`, `portmapper`, `mdns`, `mainline_dht`, `adb_proto`, `updater`) at pinned tags and the standard library's `json` and `dial`, run in one Pion program on real UDP and TCP sockets, files, SQLite, libzstd, libopus and the system audio and keychain libraries, with no duplicate package copies (`W_DUPLICATE_PACKAGE` / `W_STD_DUPLICATE`: 0). The same program is measured head to head against a Rust `--release` (fat LTO) twin: `noq-proto` + `noq-udp` + `rustls`, the `zstd` crate's libzstd, `httparse` + `tungstenite`, `rusqlite`, `std::fs` + `libc`, `opus-rs` and `netwatch`. Every run's stdout must be byte-identical across the two, every run must report every phase of its workload, and the zstd output bytes must be constant across rounds and within 5% of Rust's.
 
 Real-UDP QUIC interop passes in both directions, Pion client with Rust server and Rust client with Pion server, over X25519 and X25519MLKEM768. Each run covers a zstd stream upload, DATAGRAM echoes across a NAT rebinding, and an echo stream after the migration.
 
-Results on an idle cloud Linux x86_64 VM (a reused instance; Intel Xeon @ 2.20 GHz, 12 CPUs, AVX2, BMI2 and ADX without SHA extensions or VAES; idleness checked only by the 1-minute load average before the run, 0.98, and evened out by alternating rounds; `pionc` at `AFK-surf/pion@9ec77195` (the published toolchain, not rebuilt), `quic` 0.3.9, `tls13` 0.6.6, `crypto_accel` 0.1.13, `iroh_endpoint` 0.3.2, `udp` 0.1.1; 1 warm-up + 9 alternating rounds, medians), Pion compared with Rust (above 1.00x means Pion is faster or smaller). Each program times its own phases, so one-off process start-up is reported apart from steady-state work; peak RSS is each program's own:
+The results compare `8a1fee5f` (A, `pionc` `9ec77195`) with the updated shell (B,
+`pionc` `c462ef48`, `crypto` 0.8.4, `iroh_endpoint` 0.3.3, `updater` 0.3.6 and
+`flate` 0.1.6) and the unchanged Rust twin. Each workload has one warm-up and nine
+alternating rounds. Ratios divide median times or sizes, so above 1 favors B.
+X denotes X25519 and PQ denotes X25519MLKEM768.
 
-| | Pion | Rust | Pion vs Rust |
-| --- | ---: | ---: | ---: |
-| stripped executable | 2,175,744 B (2.07 MiB) | 7,488,224 B (7.14 MiB) | 70.9% smaller |
-| peak RSS (seven workloads) | 4.9–10.4 MiB | 6.9–12.1 MiB | 1.02x–1.46x |
-| setup before the first handshake byte (QUIC workloads) | 0.06–4.51 ms | 51.2–53.6 ms | see below |
-| X25519 / X25519MLKEM768 handshake (fresh process) | 0.79 / 1.07 ms | 1.05 / 1.30 ms | 1.33x / 1.22x |
-| 200 sequential handshakes, X25519 / X25519MLKEM768 | 114.0 / 156.9 ms | 120.8 / 158.1 ms | **1.06x** / **1.01x** |
-| QUIC + zstd upload, 16 MiB (steady state) | 104.4–104.5 ms | 145.0–145.2 ms | 1.39x |
-| 10,000 QUIC DATAGRAM echoes / 256 KiB echo stream (+ the 10 MB DATAGRAM digest) | 126.4 / 46.8 ms | 119.2 / 66.7 ms | 0.94x / 1.43x |
-| relay pipeline, 32 MiB (steady state) | 206.4 ms | 286.5 ms | 1.39x |
-| storage: netwatch / fs_ops / sqlite / opus | 0.15 / 354 / 29.2 / 35.6 ms | 1.48 / 356 / 30.4 / 59.3 ms | 9.55x / 1.00x / 1.04x / 1.67x |
+### Xeon
 
-North-Star steady state: worst 0.94x (QUIC DATAGRAM echoes: 0.943x as the ratio of the medians, 0.950x as the median of the 9 paired per-round ratios, Rust ahead in every round), all five steady-state phases 0.94x–1.43x. The same rounds also ran the previous state built by the previous compiler (A: `4d56f1dd`, `pionc` `d989effa`, `quic` 0.3.8, `crypto_accel` 0.1.12: 0.93x–1.43x) and this revision's sources built by the previous compiler (B), so the packages (A → B) and the compiler (B → C) are measured apart. `quic` 0.3.9 takes 25.0% of the heap objects and 12.8% of the RC operations out of every DATAGRAM echo; `pionc` `9ec77195` (AFK-surf/pion#868: small arrays in a single allocation) takes 60.7% of the payload allocations out of every X25519 handshake (191 → 75) and, with #867, 3.0% of its RC operations. The 200 handshakes get 3.4% (X25519) and 2.6% (X25519MLKEM768) faster than A, and **200 X25519MLKEM768 handshakes now also run faster in Pion than in Rust on this host (1.01x; A: 0.98x)**; the DATAGRAM echoes get 1.6% faster than A (0.93x → 0.94x against Rust). B, the new packages with the previous compiler, is 6.2% slower than A on the DATAGRAM echoes: the CPU profiles put the difference in an unchanged driver function whose instructions are the same in A, B and C but start at a different address mod 32 in B, so it is most likely code placement (an inference: no hardware counters were read), and the B → C step there is not read as a compiler gain. The other steady-state phases stay within 1.1% of A; the stripped executable grows by 35,824 B (+1.7%) and a cold `--release` build takes 4.22 s against 4.30 s with the previous compiler. Every ratio of the single handshakes, the steady-state phases, the 200 handshakes and the `fs_ops`, `sqlite` and `opus` steps is also given as the median of the 9 paired per-round ratios (with min and P95) in the benchmark README; the two statistics agree within 0.8 points on every steady-state phase and on the 200 handshakes. The AMD EPYC cloud VM type (SHA-NI and VAES) could not be measured at this revision; its last measurement, of `4d56f1dd` (steady state 0.74x–0.96x, handshakes 0.95x / 0.93x, worst the 256 KiB echo stream at 0.74x, mostly the 10 MB DATAGRAM digest's byte-at-a-time `pattern` loop), is kept in the benchmark README and labelled as such. Whole-process wall time favours Pion on the QUIC workloads partly because the Rust side's first TLS RNG draw seeds the `aws-lc` DRBG from CPU jitter entropy (most of the Rust `setup` of 51.2–53.6 ms on this host), while the benchmark gives Pion a deterministic counter as its entropy source. Both sides compress with the C libzstd at level 3 with the same 2 MiB window (`window_log = 21`): with the same libzstd version the output is byte-for-byte the same size (965,527 B for the 16 MiB upload, 2,009,395 B for the 32 MiB relay); on the benchmark host the system libzstd 1.5.5 (Pion) and the crate's bundled 1.6.0 (Rust) differ by 0.20% and 0.05%. `fs_ops` is dominated by `fsync` wait, the Rust `netwatch` snapshot includes a tokio runtime start, and `opus` compares the system C `libopus` (Pion) with the pure-Rust `opus-rs` (and hashes the PCM). Full tables, methodology and reproduction commands are in [`bench/shell_e2e/README.md`](bench/shell_e2e/README.md).
+The stripped build shrank by 20.736 KB (0.95%). For 10,000 DATAGRAM echoes, the
+ratio of medians suggests an 8.24% gain over A, but the paired median is 0.999×.
+All three builds took 191–220 ms in the first three rounds and 114–136 ms in the
+last five. Round four crossed the transition. Rust led B in all nine rounds.
+There were no reported retransmissions. The 200 PQ handshakes also change direction
+between the two statistics (Rust/B 0.974× versus 1.022× paired). The echo stream
+alone trails Rust. Including the digest puts B ahead. SQLite and cold builds took
+longer with B than A, and neither the updater nor the uploads show a consistent gain.
+
+| Workload | A | B | Rust | A/B | Rust/B |
+|---|---:|---:|---:|---:|---:|
+| Stripped executable | 2.184 MB | 2.163 MB | 7.488 MB | 1.010× (+1.0%) | 3.462× (+246.2%) |
+| 16 MiB upload · X | 101.754 ms | 102.444 ms | 140.972 ms | 0.993× (-0.7%) | 1.376× (+37.6%) |
+| 16 MiB upload · PQ | 102.829 ms | 102.055 ms | 140.439 ms | 1.008× (+0.8%) | 1.376× (+37.6%) |
+| 10,000 DATAGRAM echoes | 134.701 ms | 124.447 ms | 121.420 ms | 1.082× (+8.2%) | 0.976× (-2.4%) |
+| 256 KiB echo + digest | 46.553 ms | 46.883 ms | 67.017 ms | 0.993× (-0.7%) | 1.429× (+42.9%) |
+| 200 X handshakes | 116.699 ms | 115.210 ms | 126.594 ms | 1.013× (+1.3%) | 1.099× (+9.9%) |
+| 200 PQ handshakes | 174.020 ms | 176.919 ms | 172.239 ms | 0.984× (-1.6%) | 0.974× (-2.6%) |
+| 32 MiB relay | 201.271 ms | 197.467 ms | 278.584 ms | 1.019× (+1.9%) | 1.411× (+41.1%) |
+| netwatch | 0.166 ms | 0.145 ms | 1.650 ms | 1.144× (+14.4%) | 11.363× (+1036.3%) |
+| fs_ops | 340.987 ms | 338.972 ms | 351.419 ms | 1.006× (+0.6%) | 1.037× (+3.7%) |
+| SQLite | 28.105 ms | 28.778 ms | 29.030 ms | 0.977× (-2.3%) | 1.009× (+0.9%) |
+| Opus | 35.836 ms | 34.774 ms | 59.405 ms | 1.031× (+3.1%) | 1.708× (+70.8%) |
+
+The latest AMD EPYC results remain those of `4d56f1dd`. No EPYC instance was available for this run.
+
+The echo clock includes the DATAGRAM digest. The two programs use different RNG
+initialization paths, Opus decoders and libzstd linkage. See the
+[full results and paired ratios](bench/shell_e2e/README.md#head-to-head-results)
+for phase boundaries, setup costs, allocations and reproducibility details.
 
 ## Development & Verification
 

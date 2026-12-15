@@ -45,14 +45,16 @@ def rc_total(r):
 
 
 # CPU classes, by function name (first match wins); Pion functions not matched here are
-# attributed to their package. `compress` is `crypto_accel`'s portable SHA-256 block function (its
-# SHA-NI / ARMv8 kernels appear under their own names when the CPU has them).
+# attributed to their package. `compress` is `crypto_accel`'s portable SHA-256 block function before
+# 0.1.8 (`sha256_portable` since); its SHA-NI / ARMv8 and, since 0.1.8, AVX2 / SSSE3 kernels appear
+# under their own names when the CPU has them.
 EXTERNAL_IO = ("[external]", "recv_mmsg", "fill_tx", "prepare_msg.isra.0", "make_sockaddr.constprop.0",
                "acquire", "release", "pion_udp_send", "pion_udp_recv", "enc_push", "wr_i32", "wr_u32",
                "use_wide")
+SHA256_KERNELS = ("compress", "sha256_portable", "sha256_ni", "sha256_armv8", "sha256_avx2", "sha256_ssse3")
 CPU_CLASSES = [
     ("profiler (excluded)", lambda f: f["name"].startswith("pion_prof_")),
-    ("SHA-256 / HMAC / HKDF (C)", lambda f: f["name"] in ("compress", "sha256_ni", "sha256_armv8")
+    ("SHA-256 / HMAC / HKDF (C)", lambda f: f["name"] in SHA256_KERNELS
         or f["name"].startswith(("pion_crypto_accel_sha256", "pion_crypto_accel_hmac", "pion_crypto_accel_expand",
                                  "ctx_"))),
     ("Curve25519: X25519 + Ed25519 (C)", lambda f: re.match(

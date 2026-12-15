@@ -32,8 +32,8 @@ subdir = "packages/crypto"
 [[package]]
 name = "crypto_accel"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto_accel-v0.1.7"
-rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+ref = "tag:crypto_accel-v0.1.10"
+rev = "80ea502457f6bdefe97d6074cabe6442e7c3c25b"
 subdir = "packages/crypto_accel"
 
 [[package]]
@@ -93,6 +93,20 @@ rev = "bad94dd0f5f11c93a735103044de840053e5b74f"
 subdir = "packages/mdns"
 
 [[package]]
+name = "mlkem768"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:tls13-v0.6.5"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+subdir = "packages/mlkem768"
+
+[[package]]
+name = "mlkem_core"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:tls13-v0.6.5"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+subdir = "packages/mlkem_core"
+
+[[package]]
 name = "netaddr"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:netaddr-v0.1.2"
@@ -109,9 +123,16 @@ subdir = "packages/portmapper"
 [[package]]
 name = "quic"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.4"
-rev = "b7d0cc9fd9bbf40133ef68ea9ebfafe792097780"
+ref = "tag:quic-v0.3.5"
+rev = "80ea502457f6bdefe97d6074cabe6442e7c3c25b"
 subdir = "packages/quic"
+
+[[package]]
+name = "sha3"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:tls13-v0.6.5"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+subdir = "packages/sha3"
 
 [[package]]
 name = "stun"

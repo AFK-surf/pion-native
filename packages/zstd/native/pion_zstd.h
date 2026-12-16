@@ -45,9 +45,9 @@ extern "C" {
 // Returned only by `pion_zstd_decompressed_size`: some frame does not record its size.
 #define PION_ZSTD_SIZE_UNKNOWN        (-200)
 
-// Decoder step flags (`pion_zstd_decoder_decompress` info[1]).
-#define PION_ZSTD_STEP_FRAME_FINISHED 1 // the decoder stands at a frame boundary
-#define PION_ZSTD_STEP_HAS_MORE       2 // output was cut at max_output: call again for the rest
+// Streaming step flags (info[1]).
+#define PION_ZSTD_STEP_FRAME_FINISHED 1 // the frame has ended
+#define PION_ZSTD_STEP_HAS_MORE       2 // retry with remaining input and fresh output room
 
 // Largest output buffer one decoder step allocates, whatever `max_output` asks for.
 #define PION_ZSTD_STEP_MAX            ((int64_t)8 << 20)
@@ -129,6 +129,12 @@ int32_t pion_zstd_encoder_reset(int64_t enc);
 // `mode` 0 = continue (compress `src`), 1 = flush (end the current block), 2 = end the frame
 // (the next input starts a new frame). Returns the compressed bytes produced (`*out` holds them).
 int64_t pion_zstd_encoder_compress(int64_t enc, const uint8_t *src, int64_t len, int32_t mode, uint8_t **out);
+
+// One step into disjoint caller storage. Returns bytes written, info = {consumed, flags}.
+// Retry HAS_MORE with the same mode and remaining input. A zero cap leaves state
+// untouched and reports HAS_MORE. FRAME_FINISHED signals a fully drained end.
+int64_t pion_zstd_encoder_compress_into(int64_t enc, const uint8_t *src, int64_t len, int32_t mode,
+                                        uint8_t *dst, int64_t cap, int64_t *info);
 
 #ifdef __cplusplus
 }

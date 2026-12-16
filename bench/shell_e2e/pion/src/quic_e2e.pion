@@ -318,6 +318,7 @@ struct InStream {
   hasher : crypto_accel::Sha256Accel
   mut plain : Int64
   out : Array[Bytes]
+  mut out_off : Int
   mut fin_in : Bool
   mut done : Bool
 }
@@ -382,7 +383,7 @@ fn ServerSide::stream(self : ServerSide, id : UInt64) -> InStream {
   for s in self.streams {
     if s.id == id { return s }
   }
-  let s = InStream::{ id: id, kind: 0, decoder: None, frame_end: false, hasher: crypto_accel::Sha256Accel::new(), plain: 0L, out: [], fin_in: false, done: false }
+  let s = InStream::{ id: id, kind: 0, decoder: None, frame_end: false, hasher: crypto_accel::Sha256Accel::new(), plain: 0L, out: [], out_off: 0, fin_in: false, done: false }
   self.streams.push(s)
   s
 }
@@ -451,12 +452,11 @@ fn ServerSide::flush_streams(self : ServerSide) -> Unit {
     while s.out.length() > 0 {
       let head = s.out[0]
       let last = s.out.length() == 1 && s.fin_in
-      match server.write_stream(s.id, head, last) {
+      match server.write_stream_slice(s.id, head, s.out_off, head.length() - s.out_off, last) {
         Ok(n) => {
-          if n < head.length() {
-            s.out[0] = head.slice(n, head.length())
-            break
-          }
+          s.out_off = s.out_off + n
+          if s.out_off < head.length() { break }
+          s.out_off = 0
           s.out.remove(0)
           if last { s.done = true }
         }
@@ -626,8 +626,10 @@ pub struct ClientSide {
   mut connected : Bool
   // upload
   mut up_id : UInt64
-  mut up_window : Int
-  mut up_pending : Bytes
+  mut up_read : Int
+  mut zbuf : Bytes
+  mut up_pending_off : Int
+  mut up_pending_end : Int
   mut up_encoder : Option[zstd::Encoder]
   mut up_compressed : Int64
   mut up_fin_sent : Bool
@@ -711,7 +713,7 @@ pub fn ClientSide::new(
     sock: sock, server: server, server_bytes: server_bytes, local: local, path: quic::PathAddr::new(local, server_bytes), client: client,
     bufs: udp::RecvBuffers::new(32, 2048), script: script, corpus: corpus,
     phase: 0, group: 0, connected: false,
-    up_id: 0UL, up_window: 0, up_pending: Bytes::new(0), up_encoder: None, up_compressed: 0L, up_fin_sent: false, up_digest: Bytes::new(0),
+    up_id: 0UL, up_read: 0, zbuf: Bytes::new(0), up_pending_off: 0, up_pending_end: 0, up_encoder: None, up_compressed: 0L, up_fin_sent: false, up_digest: Bytes::new(0),
     got: Array::make(n, false), window_lo: 0, next_id: 0, window_sent_us: 0L, echoed: 0, resent: 0, dgram_hash: crypto_accel::Sha256Accel::new(), rebinds: 0,
     echo_id: 0UL, echo_written: 0, echo_read: 0, echo_corrupt: false, echo_hash: crypto_accel::Sha256Accel::new(),
     finished: false, failure: "", lines: [], handshake_us: 0L, upload_us: 0L, dgram_us: 0L, echo_us: 0L, digest_us: 0L, start_us: now, phase_start: now,
@@ -782,7 +784,9 @@ fn ClientSide::begin_next(self : ClientSide, now : Int64) -> Unit {
         Ok(enc) => self.up_encoder = Some(enc)
         Err(_) => return self.fail("zstd encoder")
       }
-      self.up_pending = "Z".to_bytes()
+      self.zbuf = Bytes::new(zstd_scratch)
+      self.zbuf[0] = 90.to_byte() // 'Z'
+      self.up_pending_end = 1
       self.pump(now)
       return
     }
@@ -822,12 +826,14 @@ fn ClientSide::begin_next(self : ClientSide, now : Int64) -> Unit {
 fn ClientSide::pump(self : ClientSide, now : Int64) -> Unit {
   if self.phase == 1 && !self.up_fin_sent {
     while true {
-      if self.up_pending.length() > 0 {
-        let last = self.up_window * 65536 >= self.script.upload && self.up_encoder is None
-        match self.client.write_stream(self.up_id, self.up_pending, last) {
+      // QUIC owns the accepted prefix. Drain the rest before reusing zbuf.
+      let left = self.up_pending_end - self.up_pending_off
+      let last = self.up_encoder is None
+      if left > 0 || last {
+        match self.client.write_stream_slice(self.up_id, self.zbuf, self.up_pending_off, left, last) {
           Ok(n) => {
-            self.up_pending = self.up_pending.slice(n, self.up_pending.length())
-            if self.up_pending.length() > 0 { return }
+            self.up_pending_off = self.up_pending_off + n
+            if n < left { return }
             if last {
               self.up_fin_sent = true
               return
@@ -836,33 +842,31 @@ fn ClientSide::pump(self : ClientSide, now : Int64) -> Unit {
           Err(_) => return
         }
       }
-      match self.up_encoder {
-        Some(enc) => {
-          if self.up_window * 65536 < self.script.upload {
-            let off = window_offset(self.up_window)
-            let len = if self.script.upload - self.up_window * 65536 < 65536 { self.script.upload - self.up_window * 65536 } else { 65536 }
-            self.up_window = self.up_window + 1
-            match enc.compress_range(self.corpus, off, len) {
-              Ok(z) => self.append_up(z)
-              Err(_) => return self.fail("zstd write")
-            }
-          } else {
-            match enc.finish() {
-              Ok(z) => self.append_up(z)
-              Err(_) => return self.fail("zstd finish")
-            }
+      let enc = match self.up_encoder {
+        Some(e) => e
+        None => return
+      }
+      let step = if self.up_read < self.script.upload {
+        let pos = self.up_read % 65536
+        let off = window_offset(self.up_read / 65536) + pos
+        let rest = self.script.upload - self.up_read
+        let len = if rest < 65536 - pos { rest } else { 65536 - pos }
+        enc.compress_into(self.corpus, off, len, self.zbuf, 0)
+      } else {
+        enc.finish_into(self.zbuf, 0)
+      }
+      match step {
+        Ok(z) => {
+          self.up_read = self.up_read + z.consumed
+          self.up_pending_off = 0
+          self.up_pending_end = z.produced
+          self.up_compressed = self.up_compressed + z.produced.to_int64()
+          if z.finished {
             let _ = enc.close()
             self.up_encoder = None
-            if self.up_pending.length() == 0 {
-              match self.client.write_stream(self.up_id, Bytes::new(0), true) {
-                Ok(_) => self.up_fin_sent = true
-                Err(_) => ()
-              }
-              return
-            }
           }
         }
-        None => return
+        Err(_) => return self.fail("zstd write")
       }
     }
   } else if self.phase == 3 {
@@ -884,19 +888,6 @@ fn ClientSide::pump(self : ClientSide, now : Int64) -> Unit {
     }
   }
   let _ = now
-}
-
-fn ClientSide::append_up(self : ClientSide, z : Bytes) -> Unit {
-  if z.length() == 0 { return }
-  self.up_compressed = self.up_compressed + z.length().to_int64()
-  if self.up_pending.length() == 0 {
-    self.up_pending = z
-  } else {
-    let joined = Bytes::new(self.up_pending.length() + z.length())
-    self.up_pending.blit_to(joined, 0, 0, self.up_pending.length())
-    z.blit_to(joined, 0, self.up_pending.length(), z.length())
-    self.up_pending = joined
-  }
 }
 
 fn ClientSide::on_stream(self : ClientSide, id : UInt64, data : Bytes, fin : Bool, now : Int64) -> Unit {

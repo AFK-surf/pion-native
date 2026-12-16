@@ -52,6 +52,7 @@ extern "C" fn pion_zstd_decoder_decompress_into(
 extern "C" fn pion_zstd_encoder_open(level : Int, window_log : Int) -> Int64
 extern "C" fn pion_zstd_encoder_close(enc : Int64) -> Int
 extern "C" fn pion_zstd_encoder_reset(enc : Int64) -> Int
+extern "C" fn pion_zstd_encoder_compress_into(enc : Int64, src : Ptr, len : Int64, mode : Int, dst : Ptr, cap : Int64, info : Ptr) -> Int64
 extern "C" fn pion_zstd_encoder_compress(enc : Int64, src : Ptr, len : Int64, mode : Int, out : Ptr) -> Int64
 
 /// libzstd's default compression level (also what level 0 means).
@@ -495,6 +496,74 @@ fn Encoder::run(self : Encoder, input : Bytes, offset : Int, len : Int, mode : I
   let n = pion_zstd_encoder_compress(self.handle, src, len.to_int64(), mode, cell)
   let _ = input.length()
   take_output(n, cell)
+}
+
+/// Progress of one encoding step. Retry the same operation with the unconsumed
+/// suffix while has_more is true. Zero output room makes no progress.
+pub struct EncodeInfo {
+  pub produced : Int
+  pub consumed : Int
+  /// Only true after finish_into has emitted the entire frame.
+  pub finished : Bool
+  pub has_more : Bool
+}
+
+fn Encoder::run_into(
+  self : Encoder,
+  input : Bytes,
+  offset : Int,
+  len : Int,
+  mode : Int,
+  out : Bytes,
+  out_offset : Int,
+) -> Result[EncodeInfo, ZstdError] {
+  if offset < 0 || len < 0 || offset > input.length() || len > input.length() - offset || out_offset < 0 ||
+  out_offset > out.length() {
+    return Err(ZstdError::BadArg)
+  }
+  let cell = ptr_alloc(16L)
+  let src = ptr_offset(bytes_data_ptr(input), offset.to_int64())
+  let dst = ptr_offset(bytes_data_ptr(out), out_offset.to_int64())
+  let n = pion_zstd_encoder_compress_into(
+    self.handle,
+    src,
+    len.to_int64(),
+    mode,
+    dst,
+    (out.length() - out_offset).to_int64(),
+    cell,
+  )
+  let _ = input.length()
+  let _ = out.length()
+  let consumed = ptr_read_i64(cell, 0L).to_int()
+  let flags = ptr_read_i64(cell, 8L)
+  ptr_free(cell)
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  Ok(
+    EncodeInfo::{
+      produced: n.to_int(),
+      consumed: consumed,
+      finished: (flags & STEP_FRAME_FINISHED) != 0L,
+      has_more: (flags & STEP_HAS_MORE) != 0L,
+    },
+  )
+}
+
+/// Compresses a range into out[out_offset..]. Input and output must not overlap.
+pub fn Encoder::compress_into(self : Encoder, input : Bytes, offset : Int, len : Int, out : Bytes, out_offset : Int) -> Result[EncodeInfo, ZstdError] {
+  self.run_into(input, offset, len, MODE_CONTINUE, out, out_offset)
+}
+
+/// Ends the block into out[out_offset..], leaving the frame open.
+pub fn Encoder::flush_into(self : Encoder, out : Bytes, out_offset : Int) -> Result[EncodeInfo, ZstdError] {
+  self.run_into(out, 0, 0, MODE_FLUSH, out, out_offset)
+}
+
+/// Ends the frame into out[out_offset..]. Repeat until finished before starting a new frame.
+pub fn Encoder::finish_into(self : Encoder, out : Bytes, out_offset : Int) -> Result[EncodeInfo, ZstdError] {
+  self.run_into(out, 0, 0, MODE_END, out, out_offset)
 }
 
 /// Compresses `input[offset, offset + len)`, returning whatever compressed bytes are ready

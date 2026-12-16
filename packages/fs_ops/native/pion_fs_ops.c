@@ -131,6 +131,16 @@ static uint64_t a_fetch_sub64(volatile uint64_t *p, uint64_t v) { return __atomi
 static uint64_t a_fetch_add64(volatile uint64_t *p, uint64_t v) { return __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
 #endif
 
+#if defined(__APPLE__) || defined(_WIN32) || defined(PION_FS_OPS_TESTING)
+// 512-byte blocks covering `bytes` of allocation, rounded up as st_blocks is (never overflows).
+static int64_t blocks_512(int64_t bytes) { return bytes <= 0 ? 0 : (bytes - 1) / 512 + 1; }
+#endif
+
+#ifdef PION_FS_OPS_TESTING
+// Entries this thread's listings described from bulk directory attributes (test builds only).
+static _Thread_local int64_t t_bulk_records = 0;
+#endif
+
 // ---------------------------------------------------------------------------------------------
 // Handle table
 // ---------------------------------------------------------------------------------------------
@@ -1261,10 +1271,19 @@ static int32_t list_bulk(int dfd, dir_list_t *list) {
         .fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
     };
     _Alignas(8) uint8_t buf[32768];
+#ifdef PION_FS_OPS_TESTING
+    int64_t hits = 0;
+#endif
     for (;;) {
         int count = getattrlistbulk(dfd, &attrs, buf, sizeof(buf), FSOPT_NOFOLLOW);
-        if (count <= 0) {
-            return count == 0 ? 0 : 1;
+        if (count == 0) {
+#ifdef PION_FS_OPS_TESTING
+            t_bulk_records += hits;
+#endif
+            return 0;
+        }
+        if (count < 0) {
+            return 1;
         }
         size_t at = 0;
         for (int i = 0; i < count; i++) {
@@ -1311,7 +1330,7 @@ static int32_t list_bulk(int dfd, dir_list_t *list) {
             st.st_dev = e.dev;
             st.st_ino = e.ino;
             st.st_nlink = e.links;
-            st.st_blocks = e.allocated / 512;
+            st.st_blocks = blocks_512((int64_t)e.allocated);
             st.st_uid = e.uid;
             st.st_mtimespec = e.modified;
             st.st_ctimespec = e.changed;
@@ -1321,6 +1340,9 @@ static int32_t list_bulk(int dfd, dir_list_t *list) {
             if (!dir_list_push(list, name, n - 1, 0, 0, rec)) {
                 return PION_FS_OPS_E_NOMEM;
             }
+#ifdef PION_FS_OPS_TESTING
+            hits++;
+#endif
         }
     }
 }
@@ -3413,7 +3435,7 @@ static int32_t stat_h(HANDLE h, uint8_t *out, int extended) {
             return last_win();
         }
         put_u64(out + 32, bi->nNumberOfLinks);
-        put_i64(out + 40, standard.AllocationSize.QuadPart / 512);
+        put_i64(out + 40, blocks_512(standard.AllocationSize.QuadPart));
         put_filetime(out, 0, bi->ftLastWriteTime);
         put_filetime(out, 1, ct);
         put_filetime(out, 2, bi->ftLastAccessTime);
@@ -5508,3 +5530,8 @@ void *pion_fs_ops_strerror(int32_t code, int64_t *out_len) {
 }
 
 void pion_fs_ops_free(void *ptr) { free(ptr); }
+
+#ifdef PION_FS_OPS_TESTING
+int64_t pion_fs_ops_test_blocks_512(int64_t bytes) { return blocks_512(bytes); }
+int64_t pion_fs_ops_test_bulk_records(void) { return t_bulk_records; }
+#endif

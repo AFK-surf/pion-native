@@ -250,6 +250,15 @@ int64_t pion_fs_ops_monotonic_ns(void);
 void *pion_fs_ops_strerror(int32_t code, int64_t *out_len);
 void pion_fs_ops_free(void *ptr);
 
+#ifdef PION_FS_OPS_TESTING
+// ---- Test hooks (C test builds only, -DPION_FS_OPS_TESTING; not part of the Pion API) -------
+// st_blocks for `bytes` of allocation, rounded up to whole 512-byte blocks (0 for bytes <= 0).
+int64_t pion_fs_ops_test_blocks_512(int64_t bytes);
+// Entries this thread's Darwin listings described from bulk attributes without a per-entry
+// lookup (always 0 elsewhere).
+int64_t pion_fs_ops_test_bulk_records(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

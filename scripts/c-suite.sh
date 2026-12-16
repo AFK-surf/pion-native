@@ -54,6 +54,13 @@ libs_for() {
   esac
 }
 
+# Test-only defines of a package's C test build (never in its pion.toml).
+defs_for() {
+  case "$1" in
+    fs_ops) echo "-DPION_FS_OPS_TESTING" ;;
+  esac
+}
+
 run_one() { # pkg variant flags...
   pkg=$1
   variant=$2
@@ -66,7 +73,7 @@ run_one() { # pkg variant flags...
     runner=$TSAN_RUN
   fi
   # shellcheck disable=SC2046 # word-split flag lists on purpose
-  if $CC -std=c11 "$@" -Wall -Wextra -Werror "$src/pion_$pkg.c" "$src/pion_${pkg}_test.c" \
+  if $CC -std=c11 "$@" -Wall -Wextra -Werror $(defs_for "$pkg") "$src/pion_$pkg.c" "$src/pion_${pkg}_test.c" \
     $(libs_for "$pkg") -o "$bin" >"$log" 2>&1 && $runner "$bin" >>"$log" 2>&1; then
     echo "ok   $pkg $variant: $(tail -n 1 "$log")"
   else

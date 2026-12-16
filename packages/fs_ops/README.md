@@ -50,7 +50,9 @@ fn publish(root : String, data : Bytes) -> Result[Unit, fs_ops::FsError] {
   a fraction (`_nsec`, 0 through 999999999). Use `mtime_ns()` and `ctime_ns()` for dates
   fitting signed 64-bit Unix nanoseconds. `dir_stamp()` compares device, inode, mtime,
   ctime, size and link count without narrowing timestamps. `blocks` counts allocated
-  512-byte units (Windows allocation size divided by 512). The original `StatBuf` is unchanged.
+  512-byte units, rounded up when the allocation is not a multiple of 512 (as `st_blocks`
+  is; Darwin bulk listings and the Windows allocation size round the same way, v0.3.1).
+  The original `StatBuf` is unchanged.
 - **Listings with metadata (v0.3.0)** — `read_dir_stat(path, sorted=true)` and
   `read_dir_stat_under(root, rel, sorted=true)` return `Array[DirEntryStat]` with `name`
   and `stat` in one native scan. Sorting compares name bytes. Set `sorted=false` for native

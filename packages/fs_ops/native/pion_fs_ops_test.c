@@ -25,6 +25,9 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#endif
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -776,12 +779,27 @@ static int32_t stat_under_rec(const char *root, const char *rel, uint8_t rec[PIO
     return pion_fs_ops_stat_under(L(root), L(rel), rec);
 }
 
-static void compare_listing(const char *root, const char *rel, int expected) {
+// 1 where listings must take the Darwin bulk path (APFS), 0 where none exists, -1 when unknown.
+static int bulk_path_expected(const char *dir) {
+#if defined(__APPLE__)
+    struct statfs fs;
+    return statfs(dir, &fs) == 0 && strcmp(fs.f_fstypename, "apfs") == 0 ? 1 : -1;
+#else
+    (void)dir;
+    return 0;
+#endif
+}
+
+// `bulk` of the `expected` entries are regular files the Darwin bulk path describes without a
+// per-entry lookup; every record must still equal stat_ex(follow=0) byte for byte.
+static void compare_listing(const char *root, const char *rel, int expected, int bulk) {
     char dir[800], path[1024];
     join(dir, sizeof dir, root, rel);
+    int bulk_path = bulk_path_expected(dir);
     for (int sorted = 0; sorted <= 1; sorted++) {
         int64_t len = -1;
         int32_t rc = -1;
+        int64_t hits = pion_fs_ops_test_bulk_records();
         uint8_t *data = sorted ? pion_fs_ops_read_dir_stat(L(dir), 1, &len, &rc)
                                : pion_fs_ops_read_dir_stat_under(L(root), L(rel), 0, &len, &rc);
         CHECK_EQ(rc, 0);
@@ -809,8 +827,25 @@ static void compare_listing(const char *root, const char *rel, int expected) {
         }
         CHECK_EQ(count, expected);
         CHECK_EQ(at, len);
+        hits = pion_fs_ops_test_bulk_records() - hits;
+        if (bulk_path >= 0) {
+            CHECK_EQ(hits, bulk_path ? bulk : 0);
+        }
         pion_fs_ops_free(data);
     }
+}
+
+static void test_blocks_512(void) {
+    CHECK_EQ(pion_fs_ops_test_blocks_512(-1), 0);
+    CHECK_EQ(pion_fs_ops_test_blocks_512(0), 0);
+    CHECK_EQ(pion_fs_ops_test_blocks_512(1), 1);
+    CHECK_EQ(pion_fs_ops_test_blocks_512(511), 1);
+    CHECK_EQ(pion_fs_ops_test_blocks_512(512), 1);
+    CHECK_EQ(pion_fs_ops_test_blocks_512(513), 2);
+    CHECK_EQ(pion_fs_ops_test_blocks_512(1000), 2); // a 1000-byte allocation unit (smbfs, FUSE)
+    CHECK_EQ(pion_fs_ops_test_blocks_512(4096), 8);
+    CHECK_EQ(pion_fs_ops_test_blocks_512(4097), 9);
+    CHECK_EQ(pion_fs_ops_test_blocks_512(INT64_MAX), INT64_MAX / 512 + 1);
 }
 
 // A disappearing name may be omitted or report its complete link metadata.
@@ -862,13 +897,13 @@ static void test_disappearing_entries(void) {
     }
     CHECK_EQ(at, len);
     pion_fs_ops_free(data);
-    compare_listing(root, ".", 0);
+    compare_listing(root, ".", 0, 0);
 }
 
 static void test_stat_ex(void) {
     char root[600], file[800], path[800], sub[800];
     tmpdir(root, sizeof root);
-    compare_listing(root, ".", 0);
+    compare_listing(root, ".", 0, 0);
     join(file, sizeof file, root, "normal");
     CHECK_EQ(write_plain(file, "abc", 3, 0640), 0);
     join(path, sizeof path, root, "hard");
@@ -910,8 +945,8 @@ static void test_stat_ex(void) {
 #else
     CHECK_EQ(ns, st.st_mtim.tv_nsec);
 #endif
-    compare_listing(root, ".", 6);
-    compare_listing(root, "nested", 300);
+    compare_listing(root, ".", 6, 4); // normal, hard, empty, sparse
+    compare_listing(root, "nested", 300, 300);
     CHECK_EQ(pion_fs_ops_stat_ex_under(L(root), L("sym"), rec), 0);
     CHECK_EQ(rec[0], PION_FS_OPS_KIND_LINK);
     CHECK_EQ(pion_fs_ops_stat_ex_under(L(root), L("sym/child"), rec), PION_FS_OPS_E_SYMLINK_LOOP);
@@ -1794,6 +1829,7 @@ int main(void) {
     test_review_regressions();
     test_read_dir_under();
     test_stat_under();
+    test_blocks_512();
     test_stat_ex();
     test_disappearing_entries();
     test_read_dir_sort_order();

@@ -13,6 +13,7 @@
 
 extern "C" fn pion_fs_ops_random_bytes(buf : Ptr, len : Int64) -> Int
 extern "C" fn pion_fs_ops_stat(path : Ptr, path_len : Int64, follow : Int, out : Ptr) -> Int
+extern "C" fn pion_fs_ops_stat_ex(path : Ptr, path_len : Int64, follow : Int, out : Ptr) -> Int
 extern "C" fn pion_fs_ops_realpath(path : Ptr, path_len : Int64, out_len : Ptr, out_status : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_readlink(path : Ptr, path_len : Int64, out_len : Ptr, out_status : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_symlink(target : Ptr, target_len : Int64, link : Ptr, link_len : Int64, is_dir : Int) -> Int
@@ -27,6 +28,7 @@ extern "C" fn pion_fs_ops_utimes(
 ) -> Int
 extern "C" fn pion_fs_ops_truncate(path : Ptr, path_len : Int64, size : Int64) -> Int
 extern "C" fn pion_fs_ops_read_dir(path : Ptr, path_len : Int64, sorted : Int, out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_read_dir_stat(path : Ptr, path_len : Int64, sorted : Int, out_len : Ptr, out_status : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_mkdir(path : Ptr, path_len : Int64, mode : Int, flags : Int) -> Int
 extern "C" fn pion_fs_ops_remove(path : Ptr, path_len : Int64, recursive : Int) -> Int
 extern "C" fn pion_fs_ops_rename(from : Ptr, from_len : Int64, to : Ptr, to_len : Int64, sync_dir : Int) -> Int
@@ -118,7 +120,17 @@ extern "C" fn pion_fs_ops_read_dir_under(
   out_len : Ptr,
   out_status : Ptr,
 ) -> Ptr
+extern "C" fn pion_fs_ops_read_dir_stat_under(
+  root : Ptr,
+  root_len : Int64,
+  rel : Ptr,
+  rel_len : Int64,
+  sorted : Int,
+  out_len : Ptr,
+  out_status : Ptr,
+) -> Ptr
 extern "C" fn pion_fs_ops_stat_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, out : Ptr) -> Int
+extern "C" fn pion_fs_ops_stat_ex_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, out : Ptr) -> Int
 extern "C" fn pion_fs_ops_open_ro(path : Ptr, path_len : Int64, nofollow : Int, out_size : Ptr) -> Int64
 extern "C" fn pion_fs_ops_open_ro_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, out_size : Ptr) -> Int64
 extern "C" fn pion_fs_ops_create_excl_open_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, mode : Int) -> Int64
@@ -450,6 +462,159 @@ pub struct FileStat {
   atime_ms : Double
   uid : Int
   nlink : Int
+}
+
+/// Exact timestamps as Unix seconds and nonnegative nanosecond fractions.
+#derive(Eq)
+pub struct StatEx {
+  kind : FileKind
+  mode : Int
+  size : Int64
+  dev : Int64
+  ino : Int64
+  nlink : Int64
+  blocks : Int64
+  mtime_sec : Int64
+  ctime_sec : Int64
+  atime_sec : Int64
+  mtime_nsec : Int
+  ctime_nsec : Int
+  atime_nsec : Int
+  uid : Int
+}
+
+/// For timestamps representable in signed 64-bit Unix nanoseconds.
+pub fn StatEx::mtime_ns(self : StatEx) -> Int64 {
+  self.mtime_sec * 1000000000L + self.mtime_nsec.to_int64()
+}
+
+/// For timestamps representable in signed 64-bit Unix nanoseconds.
+pub fn StatEx::ctime_ns(self : StatEx) -> Int64 {
+  self.ctime_sec * 1000000000L + self.ctime_nsec.to_int64()
+}
+
+/// Comparable change stamp, excluding access time.
+#derive(Eq)
+pub struct DirStamp {
+  dev : Int64
+  ino : Int64
+  mtime_sec : Int64
+  mtime_nsec : Int
+  ctime_sec : Int64
+  ctime_nsec : Int
+  size : Int64
+  nlink : Int64
+}
+
+pub fn StatEx::dir_stamp(self : StatEx) -> DirStamp {
+  DirStamp::{
+    dev: self.dev,
+    ino: self.ino,
+    mtime_sec: self.mtime_sec,
+    mtime_nsec: self.mtime_nsec,
+    ctime_sec: self.ctime_sec,
+    ctime_nsec: self.ctime_nsec,
+    size: self.size,
+    nlink: self.nlink,
+  }
+}
+
+fn decode_stat_ex(p : Ptr, at : Int64) -> StatEx {
+  StatEx::{
+    kind: kind_from(ptr_read_i32(p, at)),
+    mode: ptr_read_i32(p, at + 4L),
+    size: ptr_read_i64(p, at + 8L),
+    dev: ptr_read_i64(p, at + 16L),
+    ino: ptr_read_i64(p, at + 24L),
+    nlink: ptr_read_i64(p, at + 32L),
+    blocks: ptr_read_i64(p, at + 40L),
+    mtime_sec: ptr_read_i64(p, at + 48L),
+    ctime_sec: ptr_read_i64(p, at + 56L),
+    atime_sec: ptr_read_i64(p, at + 64L),
+    mtime_nsec: ptr_read_i32(p, at + 72L),
+    ctime_nsec: ptr_read_i32(p, at + 76L),
+    atime_nsec: ptr_read_i32(p, at + 80L),
+    uid: ptr_read_i32(p, at + 84L),
+  }
+}
+
+fn finish_stat_ex(rc : Int, rec : Bytes) -> Result[StatEx, FsError] {
+  if rc != 0 {
+    return Err(error_from_status(rc))
+  }
+  let result = decode_stat_ex(bytes_data_ptr(rec), 0L)
+  let _ = rec.length()
+  Ok(result)
+}
+
+/// Set follow=false to inspect the final link itself.
+pub fn stat_ex(path : String, follow : Bool = true) -> Result[StatEx, FsError] {
+  let rec = Bytes::new(88)
+  let rc = pion_fs_ops_stat_ex(str_data_ptr(path), plen(path), flag(follow), bytes_data_ptr(rec))
+  let _ = path.length()
+  finish_stat_ex(rc, rec)
+}
+
+/// No-follow metadata under root. Empty rel or "." describes root itself.
+pub fn stat_ex_under(root : String, rel : String) -> Result[StatEx, FsError] {
+  let rec = Bytes::new(88)
+  let rc = pion_fs_ops_stat_ex_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), bytes_data_ptr(rec))
+  let _ = root.length() + rel.length()
+  finish_stat_ex(rc, rec)
+}
+
+#derive(Eq)
+pub val struct DirEntryStat {
+  name : String
+  stat : StatEx
+}
+
+fn Outs::finish_dir_stats(self : Outs, p : Ptr) -> Result[Array[DirEntryStat], FsError] {
+  let n = ptr_read_i64(self.p, 0L)
+  let st = ptr_read_i32(self.p, 16L)
+  ptr_free(self.p)
+  if ptr_is_null(p) {
+    return Err(error_from_status(if st < 0 { st } else { E_NOMEM }))
+  }
+  let out : Array[DirEntryStat] = Array::with_capacity((n / 94L).to_int())
+  let mut at = 0L
+  while at + 92L < n {
+    let nl = ptr_read_i32(p, at)
+    let next = at + 93L + nl.to_int64()
+    if nl < 0 || next > n {
+      pion_fs_ops_free(p)
+      return Err(FsError::InvalidInput)
+    }
+    let name = cstr_to_str(ptr_offset(p, at + 92L))
+    out.push(DirEntryStat::{ name, stat: decode_stat_ex(p, at + 4L) })
+    at = next
+  }
+  pion_fs_ops_free(p)
+  Ok(out)
+}
+
+/// List names with no-follow metadata, skipping entries that disappear during lookup.
+pub fn read_dir_stat(path : String, sorted : Bool = true) -> Result[Array[DirEntryStat], FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_read_dir_stat(str_data_ptr(path), plen(path), flag(sorted), o.len(), o.status())
+  let _ = path.length()
+  o.finish_dir_stats(p)
+}
+
+/// Like read_dir_stat, refusing links in the directory walk.
+pub fn read_dir_stat_under(root : String, rel : String, sorted : Bool = true) -> Result[Array[DirEntryStat], FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_read_dir_stat_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(rel),
+    plen(rel),
+    flag(sorted),
+    o.len(),
+    o.status(),
+  )
+  let _ = root.length() + rel.length()
+  o.finish_dir_stats(p)
 }
 
 /// A reusable stat record for the allocation-free `stat_into` / `lstat_into` /

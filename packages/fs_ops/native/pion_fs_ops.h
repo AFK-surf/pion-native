@@ -62,6 +62,19 @@ extern "C" {
 //   56 i32 uid (-1 on Windows)            60 u32 nlink
 #define PION_FS_OPS_STAT_SIZE 64
 
+// StatEx: 0 i32 kind, 4 u32 mode, 8 i64 size, 16 u64 dev, 24 u64 ino,
+// 32 u64 nlink, 40 i64 blocks (512 bytes), 48/56/64 i64 mtime/ctime/atime seconds,
+// 72/76/80 i32 corresponding nanoseconds, 84 i32 uid. No floating-point conversion.
+#define PION_FS_OPS_STAT_EX_SIZE 88
+// read_dir_stat[_under]: i32 name length, StatEx, name bytes, NUL. Free with
+// pion_fs_ops_free. Omit vanished entries, fail the scan on other lookup errors.
+#define PION_FS_OPS_DIRENT_STAT_HEADER (4 + PION_FS_OPS_STAT_EX_SIZE)
+int32_t pion_fs_ops_stat_ex(const char *path, int64_t path_len, int32_t follow, uint8_t *out);
+int32_t pion_fs_ops_stat_ex_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, uint8_t *out);
+void *pion_fs_ops_read_dir_stat(const char *path, int64_t path_len, int32_t sorted, int64_t *out_len, int32_t *out_status);
+void *pion_fs_ops_read_dir_stat_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t sorted, int64_t *out_len, int32_t *out_status);
+
+
 // `read_dir` / `read_dir_under` return a malloc'd frame of records, each
 //   0 i32 name_len    4 i32 kind    8 u32 mode (read_dir_under only, else 0)
 //   12 name bytes, then one NUL (record size 12 + name_len + 1)

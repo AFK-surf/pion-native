@@ -966,3 +966,31 @@ test "probe_writable leaves nothing and refuses links" {
   expect(ok_or_panic(read_dir(w), "list w again").length() == 0, "still empty")
   cleanup(dir)
 }
+
+test "exact stat and directory metadata" {
+  let root = tmp_dir()
+  let sub = root + "/sub"
+  ok_or_panic(mkdir_p(sub), "mkdir")
+  expect(ok_or_panic(read_dir_stat(sub), "empty").length() == 0, "empty listing")
+  ok_or_panic(write_file_atomic(sub + "/z", b("xyz")), "write")
+  ok_or_panic(write_file_atomic(sub + "/a", b("")), "empty")
+  let info = ok_or_panic(stat_ex(sub + "/z", follow=false), "stat_ex")
+  expect(info.size == 3L && info.nlink == 1L && info.blocks >= 0L, "size and allocation")
+  expect(info.mtime_ns() % 1000000000L == info.mtime_nsec.to_int64(), "mtime")
+  expect(info.ctime_ns() % 1000000000L == info.ctime_nsec.to_int64(), "ctime")
+  let entries = ok_or_panic(read_dir_stat_under(root, "sub"), "list under")
+  expect(entries.length() == 2 && entries[0].name == "a" && entries[1].name == "z", "byte order")
+  expect(entries[1].stat == info && entries[0].stat.size == 0L, "all fields")
+  let exact = ok_or_panic(stat_ex_under(root, "sub/z"), "under")
+  expect(exact.dir_stamp() == info.dir_stamp(), "same stamp")
+  expect(ok_or_panic(read_dir_stat(sub, sorted=false), "unsorted").length() == 2, "count")
+  expect_err(stat_ex_under(root, "../z"), FsError::InvalidInput, "escape")
+  expect_err(read_dir_stat_under(root, "sub/z"), FsError::NotDirectory, "file")
+  if !is_windows() {
+    ok_or_panic(symlink(sub, root + "/link", is_dir=true), "link")
+    expect(ok_or_panic(stat_ex(root + "/link"), "follow").kind == FileKind::Dir, "follow")
+    expect(ok_or_panic(stat_ex_under(root, "link"), "link").kind == FileKind::Link, "nofollow")
+    expect_err(read_dir_stat_under(root, "link"), FsError::SymlinkLoop, "link directory")
+  }
+  cleanup(root)
+}

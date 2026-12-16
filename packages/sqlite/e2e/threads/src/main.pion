@@ -49,6 +49,15 @@ pub fn main(world : World) -> Int {
         let p = sqlite::Params::new()
         let out = sqlite::QueryBuffer::new()
         for i in 0..<LOOKUPS {
+          if i % 128 == 0 {
+            match db.release_memory() {
+              Ok(_) => ()
+              Err(_) => { let _ = wrong.fetch_add(1) }
+            }
+            if sqlite::db_memory_used() <= 0L || sqlite::db_memory_highwater(reset=true) <= 0L {
+              let _ = wrong.fetch_add(1)
+            }
+          }
           let id = (i * 7 + t * 131) % 1000 + 1
           match lookup.query_all_binary_into(out, params=p.clear().push_int(id)) {
             Ok(rows) => {

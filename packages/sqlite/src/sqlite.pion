@@ -135,6 +135,7 @@ pub let SQLITE_NOMEM : Int = 7
 pub let SQLITE_READONLY : Int = 8
 pub let SQLITE_INTERRUPT : Int = 9
 pub let SQLITE_CANTOPEN : Int = 14
+pub let SQLITE_SCHEMA : Int = 17
 pub let SQLITE_TOOBIG : Int = 18
 pub let SQLITE_CONSTRAINT : Int = 19
 pub let SQLITE_MISMATCH : Int = 20
@@ -2165,4 +2166,89 @@ pub fn Db::backup_to_path(
     }
     Err(e) => Err(e)
   }
+}
+
+// --- Memory accounting and reusable column reads ---
+
+extern "C" fn pion_sqlite_db_release_memory(db : Int64) -> Int
+extern "C" fn pion_sqlite_memory_used() -> Int64
+extern "C" fn pion_sqlite_memory_highwater(reset : Int) -> Int64
+extern "C" fn pion_sqlite_db_memory_used() -> Int64
+extern "C" fn pion_sqlite_db_memory_highwater(reset : Int) -> Int64
+extern "C" fn pion_sqlite_column_bytes_into(
+  stmt : Int64,
+  index : Int,
+  is_blob : Int,
+  dst : Ptr,
+  cap : Int,
+  out_len : Ptr,
+) -> Int
+
+/// Ask SQLite to release unused memory and refresh this connection's sample.
+pub fn Db::release_memory(self : Db) -> Result[Unit, SqliteError] {
+  let rc = pion_sqlite_db_release_memory(self.handle)
+  if rc != SQLITE_OK {
+    return Err(rc_error(rc, errstr(rc)))
+  }
+  Ok(())
+}
+
+/// SQLite allocator statistics can be zero with memory tracking disabled.
+pub fn memory_used() -> Int64 {
+  pion_sqlite_memory_used()
+}
+
+pub fn memory_highwater(reset : Bool = false) -> Int64 {
+  pion_sqlite_memory_highwater(if reset { 1 } else { 0 })
+}
+
+/// Sampled cache, schema and statement bytes across all open bridge connections.
+pub fn db_memory_used() -> Int64 {
+  pion_sqlite_db_memory_used()
+}
+
+pub fn db_memory_highwater(reset : Bool = false) -> Int64 {
+  pion_sqlite_db_memory_highwater(if reset { 1 } else { 0 })
+}
+
+/// Reuse one buffer across reads. Views are valid until the next read into this buffer.
+pub struct ColumnBuffer {
+  priv mut data : Bytes
+  priv size : Bytes
+}
+
+pub fn ColumnBuffer::new(capacity : Int = 256) -> ColumnBuffer {
+  ColumnBuffer::{ data: Bytes::new(if capacity > 0 { capacity } else { 0 }), size: Bytes::new(4) }
+}
+
+pub fn ColumnBuffer::capacity(self : ColumnBuffer) -> Int {
+  self.data.length()
+}
+
+fn Stmt::column_into(self : Stmt, index : Int, out : ColumnBuffer, blob : Int) -> Result[BytesView, SqliteError] {
+  for attempt in 0..<2 {
+    let data = out.data
+    let rc = pion_sqlite_column_bytes_into(self.handle, index, blob, bytes_data_ptr(data), data.length(), bytes_data_ptr(out.size))
+    let n = out.size.read_i32_le(0)
+    let cap = data.length()
+    if rc != SQLITE_OK {
+      return Err(rc_error(rc, errstr(rc)))
+    }
+    if n <= cap {
+      return Ok(data.view(0, n))
+    }
+    if n > 2147483631 {
+      return Err(rc_error(SQLITE_TOOBIG, "column exceeds buffer limit"))
+    }
+    if attempt == 0 { out.data = Bytes::new(n) }
+  }
+  Err(rc_error(SQLITE_BUSY, "column changed during resize"))
+}
+
+pub fn Stmt::column_text_into(self : Stmt, index : Int, out : ColumnBuffer) -> Result[BytesView, SqliteError] {
+  self.column_into(index, out, 0)
+}
+
+pub fn Stmt::column_blob_into(self : Stmt, index : Int, out : ColumnBuffer) -> Result[BytesView, SqliteError] {
+  self.column_into(index, out, 1)
 }

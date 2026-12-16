@@ -23,6 +23,12 @@ extern "C" {
 
 int64_t pion_sqlite_open(const char *path, int32_t flags, int32_t busy_timeout_ms);
 int32_t pion_sqlite_close(int64_t db);
+int32_t pion_sqlite_db_release_memory(int64_t db);
+int64_t pion_sqlite_memory_used(void);
+int64_t pion_sqlite_memory_highwater(int32_t reset);
+// Sum of sampled cache, schema and statement bytes across open bridge connections.
+int64_t pion_sqlite_db_memory_used(void);
+int64_t pion_sqlite_db_memory_highwater(int32_t reset);
 int32_t pion_sqlite_busy_timeout(int64_t db, int32_t ms);
 void *pion_sqlite_errmsg(int64_t db, int64_t *out_len);
 void *pion_sqlite_stmt_errmsg(int64_t stmt, int64_t *out_len);
@@ -65,6 +71,9 @@ int32_t pion_sqlite_column_type(int64_t stmt, int32_t index, int32_t *out_rc);
 int64_t pion_sqlite_column_int64(int64_t stmt, int32_t index, int32_t *out_rc);
 double pion_sqlite_column_double(int64_t stmt, int32_t index, int32_t *out_rc);
 void *pion_sqlite_column_text(int64_t stmt, int32_t index, int64_t *out_len, int32_t *out_rc);
+// SQLITE_OK with *out_len > cap means retry with a larger buffer. No partial writes.
+int32_t pion_sqlite_column_bytes_into(int64_t stmt, int32_t index, int32_t is_blob,
+                                      uint8_t *dst, int32_t cap, int32_t *out_len);
 void *pion_sqlite_column_blob(int64_t stmt, int32_t index, int64_t *out_len, int32_t *out_rc);
 
 void pion_sqlite_free(void *ptr);

@@ -776,6 +776,156 @@ static int32_t stat_under_rec(const char *root, const char *rel, uint8_t rec[PIO
     return pion_fs_ops_stat_under(L(root), L(rel), rec);
 }
 
+static void compare_listing(const char *root, const char *rel, int expected) {
+    char dir[800], path[1024];
+    join(dir, sizeof dir, root, rel);
+    for (int sorted = 0; sorted <= 1; sorted++) {
+        int64_t len = -1;
+        int32_t rc = -1;
+        uint8_t *data = sorted ? pion_fs_ops_read_dir_stat(L(dir), 1, &len, &rc)
+                               : pion_fs_ops_read_dir_stat_under(L(root), L(rel), 0, &len, &rc);
+        CHECK_EQ(rc, 0);
+        CHECK(data != NULL);
+        int count = 0;
+        int64_t at = 0;
+        const char *prev = NULL;
+        while (data && at + PION_FS_OPS_DIRENT_STAT_HEADER < len) {
+            int32_t n;
+            memcpy(&n, data + at, 4);
+            const char *name = (char *)data + at + PION_FS_OPS_DIRENT_STAT_HEADER;
+            if (n <= 0 || at + PION_FS_OPS_DIRENT_STAT_HEADER + n >= len || name[n] != 0) {
+                CHECK(0);
+                break;
+            }
+            CHECK_EQ(strlen(name), n);
+            CHECK(!sorted || !prev || strcmp(prev, name) < 0);
+            prev = name;
+            join(path, sizeof path, dir, name);
+            uint8_t single[PION_FS_OPS_STAT_EX_SIZE];
+            CHECK_EQ(pion_fs_ops_stat_ex(L(path), 0, single), 0);
+            CHECK(memcmp(single, data + at + 4, sizeof single) == 0);
+            at += PION_FS_OPS_DIRENT_STAT_HEADER + n + 1;
+            count++;
+        }
+        CHECK_EQ(count, expected);
+        CHECK_EQ(at, len);
+        pion_fs_ops_free(data);
+    }
+}
+
+// A disappearing name may be omitted or report its complete link metadata.
+// Never fail the scan for ENOENT or synthesize an empty record.
+static void *unlink_entries(void *arg) {
+    char path[800], leaf[32];
+    for (int i = 0; i < 128; i++) {
+        snprintf(leaf, sizeof leaf, "link-%d", i);
+        join(path, sizeof path, arg, leaf);
+        if (unlink(path) != 0) {
+            return arg;
+        }
+    }
+    return NULL;
+}
+
+static void test_disappearing_entries(void) {
+    char root[600], path[800], leaf[32];
+    tmpdir(root, sizeof root);
+    for (int i = 0; i < 128; i++) {
+        snprintf(leaf, sizeof leaf, "link-%d", i);
+        join(path, sizeof path, root, leaf);
+        CHECK_EQ(symlink("missing", path), 0);
+    }
+    pthread_t worker;
+    int started = pthread_create(&worker, NULL, unlink_entries, root);
+    CHECK_EQ(started, 0);
+    if (started != 0) {
+        return;
+    }
+    int64_t len;
+    int32_t rc;
+    uint8_t *data = pion_fs_ops_read_dir_stat_under(L(root), L(""), 1, &len, &rc);
+    void *result = NULL;
+    CHECK_EQ(pthread_join(worker, &result), 0);
+    CHECK(result == NULL);
+    CHECK_EQ(rc, 0);
+    CHECK(data != NULL);
+    int64_t at = 0;
+    while (data && at + PION_FS_OPS_DIRENT_STAT_HEADER < len) {
+        int32_t n, kind;
+        memcpy(&n, data + at, 4);
+        memcpy(&kind, data + at + 4, 4);
+        if (n <= 0 || kind != PION_FS_OPS_KIND_LINK) {
+            CHECK(0);
+            break;
+        }
+        at += PION_FS_OPS_DIRENT_STAT_HEADER + n + 1;
+    }
+    CHECK_EQ(at, len);
+    pion_fs_ops_free(data);
+    compare_listing(root, ".", 0);
+}
+
+static void test_stat_ex(void) {
+    char root[600], file[800], path[800], sub[800];
+    tmpdir(root, sizeof root);
+    compare_listing(root, ".", 0);
+    join(file, sizeof file, root, "normal");
+    CHECK_EQ(write_plain(file, "abc", 3, 0640), 0);
+    join(path, sizeof path, root, "hard");
+    CHECK_EQ(link(file, path), 0);
+    join(path, sizeof path, root, "empty");
+    CHECK_EQ(write_plain(path, "", 0, 0600), 0);
+    join(path, sizeof path, root, "sparse");
+    CHECK_EQ(write_plain(path, "", 0, 0600), 0);
+    CHECK_EQ(truncate(path, (1LL << 33) + 7), 0);
+    join(path, sizeof path, root, "sym");
+    CHECK_EQ(symlink("nested", path), 0);
+    join(sub, sizeof sub, root, "nested");
+    CHECK_EQ(mkdir(sub, 0700), 0);
+    for (int i = 0; i < 300; i++) {
+        char leaf[32];
+        snprintf(leaf, sizeof leaf, "long-prefix-%d", i);
+        join(path, sizeof path, sub, leaf);
+        CHECK_EQ(write_plain(path, "x", 1, 0600), 0);
+    }
+    struct timespec times[2] = {{1700000000, 111111111}, {1700000001, 123456789}};
+    CHECK_EQ(utimensat(AT_FDCWD, file, times, 0), 0);
+    uint8_t rec[PION_FS_OPS_STAT_EX_SIZE], other[PION_FS_OPS_STAT_EX_SIZE];
+    CHECK_EQ(pion_fs_ops_stat_ex(L(file), 0, rec), 0);
+    CHECK_EQ(pion_fs_ops_stat_ex_under(L(root), L("hard"), other), 0);
+    CHECK(memcmp(rec, other, sizeof rec) == 0);
+    int64_t links, blocks, sec;
+    int32_t ns;
+    memcpy(&links, rec + 32, 8);
+    memcpy(&blocks, rec + 40, 8);
+    memcpy(&sec, rec + 48, 8);
+    memcpy(&ns, rec + 72, 4);
+    struct stat st;
+    CHECK_EQ(lstat(file, &st), 0);
+    CHECK_EQ(links, 2);
+    CHECK_EQ(blocks, st.st_blocks);
+    CHECK_EQ(sec, st.st_mtime);
+#if defined(__APPLE__)
+    CHECK_EQ(ns, st.st_mtimespec.tv_nsec);
+#else
+    CHECK_EQ(ns, st.st_mtim.tv_nsec);
+#endif
+    compare_listing(root, ".", 6);
+    compare_listing(root, "nested", 300);
+    CHECK_EQ(pion_fs_ops_stat_ex_under(L(root), L("sym"), rec), 0);
+    CHECK_EQ(rec[0], PION_FS_OPS_KIND_LINK);
+    CHECK_EQ(pion_fs_ops_stat_ex_under(L(root), L("sym/child"), rec), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_stat_ex_under(L(root), L("missing"), rec), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_stat_ex_under(L(root), L(""), rec), 0);
+    CHECK_EQ(rec[0], PION_FS_OPS_KIND_DIR);
+    int64_t len;
+    int32_t rc;
+    CHECK(!pion_fs_ops_read_dir_stat_under(L(root), L("sym"), 1, &len, &rc));
+    CHECK_EQ(rc, PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK(!pion_fs_ops_read_dir_stat_under(L(root), L("../"), 1, &len, &rc));
+    CHECK_EQ(rc, PION_FS_OPS_E_INVALID_INPUT);
+}
+
 static void test_stat_under(void) {
     char d[600], p[800], t[800];
     tmpdir(d, sizeof d);
@@ -1644,6 +1794,8 @@ int main(void) {
     test_review_regressions();
     test_read_dir_under();
     test_stat_under();
+    test_stat_ex();
+    test_disappearing_entries();
     test_read_dir_sort_order();
     test_clone();
     test_fifo_nonblocking();

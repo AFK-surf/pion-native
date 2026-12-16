@@ -391,10 +391,13 @@ typedef struct dir_list {
     char *arena;
     size_t arena_len;
     size_t arena_cap;
+    int extended; // each name in the arena is followed by its StatEx record
 } dir_list_t;
 
-static int dir_list_push(dir_list_t *l, const char *name, size_t name_len, int32_t kind, uint32_t mode) {
-    if (name_len > INT32_MAX - 64) {
+static int dir_list_push(dir_list_t *l, const char *name, size_t name_len, int32_t kind, uint32_t mode,
+                         const uint8_t *record) {
+    size_t extra = record ? PION_FS_OPS_STAT_EX_SIZE : 0;
+    if (name_len > INT32_MAX - 128 || l->arena_len > SIZE_MAX - name_len - extra) {
         return 0;
     }
     if (l->count == l->cap) {
@@ -409,9 +412,9 @@ static int dir_list_push(dir_list_t *l, const char *name, size_t name_len, int32
         l->items = n;
         l->cap = cap;
     }
-    if (l->arena_len + name_len > l->arena_cap) {
+    if (l->arena_len + name_len + extra > l->arena_cap) {
         size_t cap = l->arena_cap == 0 ? 4096 : l->arena_cap;
-        while (cap < l->arena_len + name_len) {
+        while (cap < l->arena_len + name_len + extra) {
             if (cap > SIZE_MAX / 2) {
                 return 0; // never wraps around into an endless loop
             }
@@ -430,6 +433,11 @@ static int dir_list_push(dir_list_t *l, const char *name, size_t name_len, int32
     l->items[l->count].kind = kind;
     l->items[l->count].mode = mode;
     l->arena_len += name_len;
+    if (record) {
+        l->extended = 1;
+        memcpy(l->arena + l->arena_len, record, extra);
+        l->arena_len += extra;
+    }
     l->count++;
     return 1;
 }
@@ -557,7 +565,7 @@ static void put_i64(uint8_t *p, int64_t v) { memcpy(p, &v, 8); }
 static void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static void put_f64(uint8_t *p, double v) { memcpy(p, &v, 8); }
 
-// Serializes (and frees) a listing into one malloc'd frame: per entry a 12-byte header, the
+// Serializes (and frees) a listing into one malloc'd frame: per entry a 12- or 92-byte header, the
 // name and a NUL (so the Pion side copies each name straight out of native memory).
 static void *dir_list_finish(dir_list_t *l, int sorted, int64_t *out_len, int32_t *out_status) {
     sort_key_t *keys = NULL;
@@ -586,8 +594,14 @@ static void *dir_list_finish(dir_list_t *l, int sorted, int64_t *out_len, int32_
         }
         key_introsort(keys, l->count, depth, l->items);
     }
-    // count < UINT32_MAX and the arena never wraps (dir_list_push), so this cannot overflow size_t.
-    size_t bytes = l->count * (PION_FS_OPS_DIRENT_HEADER + 1) + l->arena_len;
+    size_t overhead = l->extended ? 5 : PION_FS_OPS_DIRENT_HEADER + 1;
+    if (l->count > (SIZE_MAX - l->arena_len) / overhead) {
+        free(keys);
+        dir_list_free(l);
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    size_t bytes = l->count * overhead + l->arena_len;
     uint8_t *out = (uint8_t *)malloc(bytes == 0 ? 1 : bytes);
     if (out == NULL) {
         free(keys);
@@ -599,11 +613,17 @@ static void *dir_list_finish(dir_list_t *l, int sorted, int64_t *out_len, int32_
     for (size_t i = 0; i < l->count; i++) {
         dirent_rec_t *e = &l->items[keys != NULL ? keys[i].idx : i];
         put_i32(out + at, e->name_len);
-        put_i32(out + at + 4, e->kind);
-        put_u32(out + at + 8, e->mode);
-        memcpy(out + at + PION_FS_OPS_DIRENT_HEADER, e->name, (size_t)e->name_len);
-        out[at + PION_FS_OPS_DIRENT_HEADER + (size_t)e->name_len] = 0;
-        at += PION_FS_OPS_DIRENT_HEADER + (size_t)e->name_len + 1;
+        if (l->extended) {
+            memcpy(out + at + 4, e->name + e->name_len, PION_FS_OPS_STAT_EX_SIZE);
+            at += PION_FS_OPS_DIRENT_STAT_HEADER;
+        } else {
+            put_i32(out + at + 4, e->kind);
+            put_u32(out + at + 8, e->mode);
+            at += PION_FS_OPS_DIRENT_HEADER;
+        }
+        memcpy(out + at, e->name, (size_t)e->name_len);
+        at += (size_t)e->name_len;
+        out[at++] = 0;
     }
     free(keys);
     set64(out_len, (int64_t)at);
@@ -744,13 +764,25 @@ static int32_t nonreg_status(mode_t m) {
 #define ST_ATIM_NS(st) ((st).st_atim.tv_nsec)
 #endif
 
-static void fill_stat(const struct stat *st, uint8_t *out) {
+static void fill_stat(const struct stat *st, uint8_t *out, int extended) {
     memset(out, 0, PION_FS_OPS_STAT_SIZE);
     put_i32(out, kind_of(st->st_mode));
     put_u32(out + 4, (uint32_t)(st->st_mode & 07777));
     put_i64(out + 8, (int64_t)st->st_size);
     put_u64(out + 16, (uint64_t)st->st_dev);
     put_u64(out + 24, (uint64_t)st->st_ino);
+    if (extended) {
+        put_u64(out + 32, st->st_nlink);
+        put_i64(out + 40, st->st_blocks);
+        put_i64(out + 48, st->st_mtime);
+        put_i64(out + 56, st->st_ctime);
+        put_i64(out + 64, st->st_atime);
+        put_i32(out + 72, ST_MTIM_NS(*st));
+        put_i32(out + 76, ST_CTIM_NS(*st));
+        put_i32(out + 80, ST_ATIM_NS(*st));
+        put_i32(out + 84, (int32_t)st->st_uid);
+        return;
+    }
     put_f64(out + 32, ts_ms((int64_t)st->st_mtime, (int64_t)ST_MTIM_NS(*st)));
     put_f64(out + 40, ts_ms((int64_t)st->st_ctime, (int64_t)ST_CTIM_NS(*st)));
     put_f64(out + 48, ts_ms((int64_t)st->st_atime, (int64_t)ST_ATIM_NS(*st)));
@@ -871,7 +903,7 @@ static void rand_hex16(char out[17]) {
 
 // ---- metadata ---------------------------------------------------------------------------------
 
-int32_t pion_fs_ops_stat(const char *path, int64_t path_len, int32_t follow, uint8_t *out) {
+static int32_t stat_impl(const char *path, int64_t path_len, int32_t follow, uint8_t *out, int extended) {
     if (!path_ok(path, path_len) || out == NULL) {
         return PION_FS_OPS_E_INVALID_INPUT;
     }
@@ -879,7 +911,7 @@ int32_t pion_fs_ops_stat(const char *path, int64_t path_len, int32_t follow, uin
     if ((follow ? stat(path, &st) : lstat(path, &st)) != 0) {
         return map_errno(errno);
     }
-    fill_stat(&st, out);
+    fill_stat(&st, out, extended);
     return 0;
 }
 
@@ -1183,8 +1215,144 @@ static int32_t kind_of_dtype(unsigned char t) {
 }
 #endif
 
+static int32_t append_stat(dir_list_t *l, int dfd, const char *name) {
+    struct stat st;
+    if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : map_errno(errno);
+    }
+    uint8_t rec[PION_FS_OPS_STAT_EX_SIZE];
+    fill_stat(&st, rec, 1);
+    return dir_list_push(l, name, strlen(name), 0, 0, rec) ? 0 : PION_FS_OPS_E_NOMEM;
+}
+
+#if defined(__APPLE__)
+#include <sys/vnode.h>
+
+// Darwin packs attributes in bitmap order at four-byte alignment. NAME is the
+// first variable reference even when later attributes are missing.
+#pragma pack(push, 4)
+typedef struct {
+    uint32_t length;
+    attribute_set_t returned;
+    attrreference_t name;
+    dev_t dev;
+    fsobj_type_t type;
+    struct timespec modified, changed, accessed;
+    uid_t uid;
+    uint32_t mode, flags;
+    uint64_t ino;
+    uint32_t links;
+    off_t allocated, data_length;
+} bulk_entry_t;
+#pragma pack(pop)
+
+// 1 means discard the partial list and restart with readdir. Negative errors
+// from the precise lookup or allocation are final.
+static int32_t list_bulk(int dfd, dir_list_t *list) {
+    struct stat parent;
+    if (fstat(dfd, &parent) != 0) {
+        return 1;
+    }
+    struct attrlist attrs = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
+                      ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_ACCTIME | ATTR_CMN_OWNERID |
+                      ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS | ATTR_CMN_FILEID,
+        .fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
+    };
+    _Alignas(8) uint8_t buf[32768];
+    for (;;) {
+        int count = getattrlistbulk(dfd, &attrs, buf, sizeof(buf), FSOPT_NOFOLLOW);
+        if (count <= 0) {
+            return count == 0 ? 0 : 1;
+        }
+        size_t at = 0;
+        for (int i = 0; i < count; i++) {
+            bulk_entry_t e;
+            size_t prefix = offsetof(bulk_entry_t, dev);
+            if (sizeof(buf) - at < prefix) {
+                return 1;
+            }
+            memcpy(&e, buf + at, prefix);
+            if (e.length < prefix || e.length > sizeof(buf) - at ||
+                !(e.returned.commonattr & ATTR_CMN_NAME) || e.name.attr_dataoffset < 0) {
+                return 1;
+            }
+            size_t off = offsetof(bulk_entry_t, name) + (size_t)e.name.attr_dataoffset;
+            size_t n = e.name.attr_length;
+            if (off < prefix || off > e.length || n < 2 || n > e.length - off) {
+                return 1;
+            }
+            const char *name = (const char *)buf + at + off;
+            if (name[n - 1] || memchr(name, 0, n - 1) || memchr(name, '/', n - 1)) {
+                return 1;
+            }
+            if (off >= sizeof(e)) {
+                memcpy(&e, buf + at, sizeof(e));
+            }
+            at += e.length;
+            if (!strcmp(name, ".") || !strcmp(name, "..")) {
+                continue;
+            }
+            // Directories (including mount points), links and special files
+            // always use the descriptor-relative no-follow lookup.
+            if (off < sizeof(e) || e.returned.commonattr != attrs.commonattr ||
+                e.returned.fileattr != attrs.fileattr || e.type != VREG ||
+                e.dev != parent.st_dev || (e.flags & UF_COMPRESSED)) {
+                int32_t rc = append_stat(list, dfd, name);
+                if (rc != 0) {
+                    return rc;
+                }
+                continue;
+            }
+            struct stat st = {0};
+            st.st_mode = S_IFREG | (e.mode & 07777);
+            st.st_size = e.data_length;
+            st.st_dev = e.dev;
+            st.st_ino = e.ino;
+            st.st_nlink = e.links;
+            st.st_blocks = e.allocated / 512;
+            st.st_uid = e.uid;
+            st.st_mtimespec = e.modified;
+            st.st_ctimespec = e.changed;
+            st.st_atimespec = e.accessed;
+            uint8_t rec[PION_FS_OPS_STAT_EX_SIZE];
+            fill_stat(&st, rec, 1);
+            if (!dir_list_push(list, name, n - 1, 0, 0, rec)) {
+                return PION_FS_OPS_E_NOMEM;
+            }
+        }
+    }
+}
+#endif
+
 // Lists `dfd` (consumed: closed on return). `with_mode` lstat's every entry for its mode.
-static void *list_dirfd(int dfd, int sorted, int with_mode, int64_t *out_len, int32_t *out_status) {
+static void *list_dirfd(int dfd, int sorted, int with_mode, int extended, int64_t *out_len, int32_t *out_status) {
+#if defined(__APPLE__)
+    if (extended) {
+        dir_list_t bulk = {0};
+        int32_t rc = list_bulk(dfd, &bulk);
+        if (rc == 0) {
+            close(dfd);
+            return dir_list_finish(&bulk, sorted, out_len, out_status);
+        }
+        dir_list_free(&bulk);
+        if (rc < 0) {
+            close(dfd);
+            set32(out_status, rc);
+            return NULL;
+        }
+        // A partial bulk scan advanced the directory offset. Restart on the same object.
+        int fresh = retry_openat(dfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, 0);
+        int e = errno;
+        close(dfd);
+        if (fresh < 0) {
+            set32(out_status, map_errno(e));
+            return NULL;
+        }
+        dfd = fresh;
+    }
+#endif
     DIR *d = fdopendir(dfd); // takes the descriptor; entries are lstat'ed through dirfd(d)
     if (d == NULL) {
         int e = errno;
@@ -1207,6 +1375,13 @@ static void *list_dirfd(int dfd, int sorted, int with_mode, int64_t *out_len, in
         if (nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) {
             continue;
         }
+        if (extended) {
+            status = append_stat(&l, dirfd(d), nm);
+            if (status != 0) {
+                break;
+            }
+            continue;
+        }
         int32_t kind = -1;
         uint32_t mode = 0;
 #if defined(DT_UNKNOWN)
@@ -1226,7 +1401,7 @@ static void *list_dirfd(int dfd, int sorted, int with_mode, int64_t *out_len, in
                 mode = with_mode ? (uint32_t)(st.st_mode & 07777) : 0;
             }
         }
-        if (!dir_list_push(&l, nm, strlen(nm), kind, mode)) {
+        if (!dir_list_push(&l, nm, strlen(nm), kind, mode, NULL)) {
             status = PION_FS_OPS_E_NOMEM;
             break;
         }
@@ -1240,7 +1415,7 @@ static void *list_dirfd(int dfd, int sorted, int with_mode, int64_t *out_len, in
     return dir_list_finish(&l, sorted, out_len, out_status);
 }
 
-void *pion_fs_ops_read_dir(const char *path, int64_t path_len, int32_t sorted, int64_t *out_len, int32_t *out_status) {
+static void *read_dir_impl(const char *path, int64_t path_len, int32_t sorted, int64_t *out_len, int32_t *out_status, int extended) {
     set64(out_len, 0);
     if (!path_ok(path, path_len)) {
         set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
@@ -1251,7 +1426,7 @@ void *pion_fs_ops_read_dir(const char *path, int64_t path_len, int32_t sorted, i
         set32(out_status, errno == ENOTDIR ? PION_FS_OPS_E_NOT_DIR : map_errno(errno));
         return NULL;
     }
-    return list_dirfd(dfd, sorted, 0, out_len, out_status);
+    return list_dirfd(dfd, sorted, 0, extended, out_len, out_status);
 }
 
 static int32_t mkdir_one(const char *p, mode_t mode, int exist_ok) {
@@ -2366,8 +2541,7 @@ int32_t pion_fs_ops_ensure_dir_mode_under(const char *root, int64_t root_len, co
     return rc;
 }
 
-void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t *out_len,
-                             int32_t *out_status) {
+static void *read_dir_under_impl(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t sorted, int64_t *out_len, int32_t *out_status, int extended) {
     set64(out_len, 0);
     if (!path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
         set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
@@ -2402,10 +2576,10 @@ void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char 
         }
         close(w.dfd);
     }
-    return list_dirfd(dfd, 1, 1, out_len, out_status);
+    return list_dirfd(dfd, sorted, 1, extended, out_len, out_status);
 }
 
-int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, uint8_t *out) {
+static int32_t stat_under_impl(const char *root, int64_t root_len, const char *rel, int64_t rel_len, uint8_t *out, int extended) {
     if (out == NULL || !path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
         return PION_FS_OPS_E_INVALID_INPUT;
     }
@@ -2419,7 +2593,7 @@ int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *r
         int32_t rc = fstat(dfd, &st) == 0 ? 0 : map_errno(errno);
         close(dfd);
         if (rc == 0) {
-            fill_stat(&st, out);
+            fill_stat(&st, out, extended);
         }
         return rc;
     }
@@ -2436,7 +2610,7 @@ int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *r
     }
     close(w.dfd);
     if (rc == 0) {
-        fill_stat(&st, out);
+        fill_stat(&st, out, extended);
     }
     return rc;
 }
@@ -3186,11 +3360,26 @@ static HANDLE open_meta(const wchar_t *w, int follow, DWORD access) {
                        FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
 }
 
-static void fill_stat_h(HANDLE h, const BY_HANDLE_FILE_INFORMATION *bi, uint8_t *out) {
+static void put_filetime(uint8_t *out, int i, FILETIME ft) {
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    put_i64(out + 48 + 8 * i, (int64_t)(ticks / 10000000) - 11644473600LL);
+    put_i32(out + 72 + 4 * i, (int32_t)(ticks % 10000000) * 100);
+}
+
+static int32_t stat_h(HANDLE h, uint8_t *out, int extended) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, &info)) {
+        return last_win();
+    }
+    const BY_HANDLE_FILE_INFORMATION *bi = &info;
     FILE_ATTRIBUTE_TAG_INFO tag;
     memset(&tag, 0, sizeof(tag));
     int32_t kind;
-    if (get_tag(h, &tag) && is_name_surrogate(tag.FileAttributes, tag.ReparseTag)) {
+    int tagged = get_tag(h, &tag);
+    if (!tagged && extended && (bi->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return last_win();
+    }
+    if (tagged && is_name_surrogate(tag.FileAttributes, tag.ReparseTag)) {
         kind = PION_FS_OPS_KIND_LINK;
     } else if ((bi->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
         kind = PION_FS_OPS_KIND_DIR;
@@ -3205,6 +3394,8 @@ static void fill_stat_h(HANDLE h, const BY_HANDLE_FILE_INFORMATION *bi, uint8_t 
     if (GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic))) {
         ct.dwLowDateTime = (DWORD)((uint64_t)basic.ChangeTime.QuadPart & 0xFFFFFFFFu);
         ct.dwHighDateTime = (DWORD)((uint64_t)basic.ChangeTime.QuadPart >> 32);
+    } else if (extended) {
+        return last_win();
     }
     uint32_t mode = (bi->dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666;
     if (kind == PION_FS_OPS_KIND_DIR) {
@@ -3216,14 +3407,28 @@ static void fill_stat_h(HANDLE h, const BY_HANDLE_FILE_INFORMATION *bi, uint8_t 
     put_i64(out + 8, (int64_t)(((uint64_t)bi->nFileSizeHigh << 32) | bi->nFileSizeLow));
     put_u64(out + 16, (uint64_t)bi->dwVolumeSerialNumber);
     put_u64(out + 24, ((uint64_t)bi->nFileIndexHigh << 32) | bi->nFileIndexLow);
+    if (extended) {
+        FILE_STANDARD_INFO standard;
+        if (!GetFileInformationByHandleEx(h, FileStandardInfo, &standard, sizeof(standard))) {
+            return last_win();
+        }
+        put_u64(out + 32, bi->nNumberOfLinks);
+        put_i64(out + 40, standard.AllocationSize.QuadPart / 512);
+        put_filetime(out, 0, bi->ftLastWriteTime);
+        put_filetime(out, 1, ct);
+        put_filetime(out, 2, bi->ftLastAccessTime);
+        put_i32(out + 84, -1);
+        return 0;
+    }
     put_f64(out + 32, ft_ms(bi->ftLastWriteTime));
     put_f64(out + 40, ft_ms(ct));
     put_f64(out + 48, ft_ms(bi->ftLastAccessTime));
     put_i32(out + 56, -1);
     put_u32(out + 60, (uint32_t)bi->nNumberOfLinks);
+    return 0;
 }
 
-int32_t pion_fs_ops_stat(const char *path, int64_t path_len, int32_t follow, uint8_t *out) {
+static int32_t stat_impl(const char *path, int64_t path_len, int32_t follow, uint8_t *out, int extended) {
     if (out == NULL) {
         return PION_FS_OPS_E_INVALID_INPUT;
     }
@@ -3236,13 +3441,7 @@ int32_t pion_fs_ops_stat(const char *path, int64_t path_len, int32_t follow, uin
     if (h == INVALID_HANDLE_VALUE) {
         return last_win();
     }
-    BY_HANDLE_FILE_INFORMATION bi;
-    int32_t rc = 0;
-    if (!GetFileInformationByHandle(h, &bi)) {
-        rc = last_win();
-    } else {
-        fill_stat_h(h, &bi, out);
-    }
+    int32_t rc = stat_h(h, out, extended);
     CloseHandle(h);
     return rc;
 }
@@ -3527,9 +3726,9 @@ static int32_t kind_of_find(const WIN32_FIND_DATAW *fd) {
 }
 
 // Lists the directory named by `w` (pattern `w\*`).
-static void *list_dir_w(const wchar_t *w, int sorted, int with_mode, int64_t *out_len, int32_t *out_status) {
+static void *list_dir_w(const wchar_t *w, int sorted, int with_mode, int extended, int64_t *out_len, int32_t *out_status) {
     size_t wl = wcslen(w);
-    wchar_t *pat = (wchar_t *)malloc((wl + 3) * sizeof(wchar_t));
+    wchar_t *pat = (wchar_t *)malloc((wl + 3 + (extended ? MAX_PATH : 0)) * sizeof(wchar_t));
     if (pat == NULL) {
         set32(out_status, PION_FS_OPS_E_NOMEM);
         return NULL;
@@ -3543,9 +3742,13 @@ static void *list_dir_w(const wchar_t *w, int sorted, int with_mode, int64_t *ou
     pat[at] = 0;
     WIN32_FIND_DATAW fd;
     HANDLE f = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
-    free(pat);
     if (f == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
+        free(pat);
+        if (extended && e == ERROR_FILE_NOT_FOUND) {
+            dir_list_t empty = {0};
+            return dir_list_finish(&empty, sorted, out_len, out_status);
+        }
         set32(out_status, e == ERROR_DIRECTORY ? PION_FS_OPS_E_NOT_DIR : map_win(e));
         return NULL;
     }
@@ -3555,6 +3758,24 @@ static void *list_dir_w(const wchar_t *w, int sorted, int with_mode, int64_t *ou
         const wchar_t *nm = fd.cFileName;
         if (nm[0] == L'.' && (nm[1] == 0 || (nm[1] == L'.' && nm[2] == 0))) {
             continue;
+        }
+        uint8_t rec[PION_FS_OPS_STAT_EX_SIZE];
+        if (extended) {
+            wcscpy(pat + at - 1, nm); // cFileName is bounded by MAX_PATH
+            HANDLE child = open_meta(pat, 0, FILE_READ_ATTRIBUTES);
+            if (child == INVALID_HANDLE_VALUE) {
+                DWORD e = GetLastError();
+                if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
+                    continue;
+                }
+                status = map_win(e);
+                break;
+            }
+            status = stat_h(child, rec, 1);
+            CloseHandle(child);
+            if (status != 0) {
+                break;
+            }
         }
         int64_t nl = 0;
         char *u = narrow(nm, (int)wcslen(nm), &nl);
@@ -3570,7 +3791,7 @@ static void *list_dir_w(const wchar_t *w, int sorted, int with_mode, int64_t *ou
                 mode |= 0111;
             }
         }
-        int ok = dir_list_push(&l, u, (size_t)nl, kind, mode);
+        int ok = dir_list_push(&l, u, (size_t)nl, kind, mode, extended ? rec : NULL);
         free(u);
         if (!ok) {
             status = PION_FS_OPS_E_NOMEM;
@@ -3581,6 +3802,7 @@ static void *list_dir_w(const wchar_t *w, int sorted, int with_mode, int64_t *ou
         status = last_win();
     }
     FindClose(f);
+    free(pat);
     if (status != 0) {
         dir_list_free(&l);
         set32(out_status, status);
@@ -3589,14 +3811,26 @@ static void *list_dir_w(const wchar_t *w, int sorted, int with_mode, int64_t *ou
     return dir_list_finish(&l, sorted, out_len, out_status);
 }
 
-void *pion_fs_ops_read_dir(const char *path, int64_t path_len, int32_t sorted, int64_t *out_len, int32_t *out_status) {
+static void *read_dir_impl(const char *path, int64_t path_len, int32_t sorted, int64_t *out_len, int32_t *out_status, int extended) {
     set64(out_len, 0);
     WPATH(w, path, path_len);
     if (w == NULL) {
         set32(out_status, w_st);
         return NULL;
     }
-    void *r = list_dir_w(w, sorted, 0, out_len, out_status);
+    HANDLE held = INVALID_HANDLE_VALUE;
+    if (extended) {
+        held = CreateFileW(w, FILE_READ_ATTRIBUTES, SH_RW, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (held == INVALID_HANDLE_VALUE) {
+            set32(out_status, last_win());
+            free(w);
+            return NULL;
+        }
+    }
+    void *r = list_dir_w(w, sorted, 0, extended, out_len, out_status);
+    if (extended) {
+        CloseHandle(held);
+    }
     free(w);
     return r;
 }
@@ -4578,8 +4812,7 @@ int32_t pion_fs_ops_ensure_dir_mode_under(const char *root, int64_t root_len, co
     return rc;
 }
 
-void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t *out_len,
-                             int32_t *out_status) {
+static void *read_dir_under_impl(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t sorted, int64_t *out_len, int32_t *out_status, int extended) {
     set64(out_len, 0);
     if (!path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
         set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
@@ -4592,12 +4825,17 @@ void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char 
             set32(out_status, rc);
             return NULL;
         }
+        size_t rl = wcslen(wr);
+        while (rl > 1 && (wr[rl - 1] == L'\\' || wr[rl - 1] == L'/') && wr[rl - 2] != L':') {
+            rl--;
+        }
+        wr[rl] = 0;
         HANDLE h = open_dir_held(wr, &rc);
         void *r = NULL;
         if (h == INVALID_HANDLE_VALUE) {
             set32(out_status, rc);
         } else {
-            r = list_dir_w(wr, 1, 1, out_len, out_status);
+            r = list_dir_w(wr, sorted, 1, extended, out_len, out_status);
             CloseHandle(h);
         }
         free(wr);
@@ -4614,24 +4852,14 @@ void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char 
     if (h == INVALID_HANDLE_VALUE) {
         set32(out_status, rc);
     } else {
-        r = list_dir_w(w.full, 1, 1, out_len, out_status);
+        r = list_dir_w(w.full, sorted, 1, extended, out_len, out_status);
         CloseHandle(h);
     }
     walk_w_free(&w);
     return r;
 }
 
-// Reads the metadata of an open handle (no-follow: a reparse point describes itself).
-static int32_t stat_h(HANDLE h, uint8_t *out) {
-    BY_HANDLE_FILE_INFORMATION bi;
-    if (!GetFileInformationByHandle(h, &bi)) {
-        return last_win();
-    }
-    fill_stat_h(h, &bi, out);
-    return 0;
-}
-
-int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, uint8_t *out) {
+static int32_t stat_under_impl(const char *root, int64_t root_len, const char *rel, int64_t rel_len, uint8_t *out, int extended) {
     if (out == NULL || !path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
         return PION_FS_OPS_E_INVALID_INPUT;
     }
@@ -4651,7 +4879,7 @@ int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *r
         if (h == INVALID_HANDLE_VALUE) {
             return rc;
         }
-        rc = stat_h(h, out);
+        rc = stat_h(h, out, extended);
         CloseHandle(h);
         return rc;
     }
@@ -4668,8 +4896,8 @@ int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *r
     if (h == INVALID_HANDLE_VALUE) {
         return rc;
     }
-    uint8_t rec[PION_FS_OPS_STAT_SIZE];
-    rc = stat_h(h, rec);
+    uint8_t rec[PION_FS_OPS_STAT_EX_SIZE];
+    rc = stat_h(h, rec, extended);
     CloseHandle(h);
     if (rc != 0) {
         return rc;
@@ -4679,7 +4907,7 @@ int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *r
     if (is_sep(rel[rel_len - 1]) && kind != PION_FS_OPS_KIND_DIR) {
         return kind == PION_FS_OPS_KIND_LINK ? PION_FS_OPS_E_SYMLINK_LOOP : PION_FS_OPS_E_NOT_DIR;
     }
-    memcpy(out, rec, PION_FS_OPS_STAT_SIZE);
+    memcpy(out, rec, extended ? PION_FS_OPS_STAT_EX_SIZE : PION_FS_OPS_STAT_SIZE);
     return 0;
 }
 
@@ -5153,6 +5381,39 @@ int32_t pion_fs_ops_probe_writable(const char *dir, int64_t dir_len) {
 static void os_message(int32_t os, char *buf, size_t cap);
 
 #endif // _WIN32
+
+int32_t pion_fs_ops_stat(const char *path, int64_t path_len, int32_t follow, uint8_t *out) {
+    return stat_impl(path, path_len, follow, out, 0);
+}
+
+int32_t pion_fs_ops_stat_ex(const char *path, int64_t path_len, int32_t follow, uint8_t *out) {
+    return stat_impl(path, path_len, follow, out, 1);
+}
+
+int32_t pion_fs_ops_stat_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, uint8_t *out) {
+    return stat_under_impl(root, root_len, rel, rel_len, out, 0);
+}
+
+int32_t pion_fs_ops_stat_ex_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, uint8_t *out) {
+    return stat_under_impl(root, root_len, rel, rel_len, out, 1);
+}
+
+void *pion_fs_ops_read_dir(const char *path, int64_t path_len, int32_t sorted, int64_t *out_len, int32_t *out_status) {
+    return read_dir_impl(path, path_len, sorted, out_len, out_status, 0);
+}
+
+void *pion_fs_ops_read_dir_stat(const char *path, int64_t path_len, int32_t sorted, int64_t *out_len, int32_t *out_status) {
+    return read_dir_impl(path, path_len, sorted, out_len, out_status, 1);
+}
+
+void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t *out_len, int32_t *out_status) {
+    return read_dir_under_impl(root, root_len, rel, rel_len, 1, out_len, out_status, 0);
+}
+
+void *pion_fs_ops_read_dir_stat_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t sorted, int64_t *out_len, int32_t *out_status) {
+    return read_dir_under_impl(root, root_len, rel, rel_len, sorted, out_len, out_status, 1);
+}
+
 
 // ---------------------------------------------------------------------------------------------
 // Messages

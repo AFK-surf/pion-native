@@ -45,6 +45,21 @@ fn publish(root : String, data : Bytes) -> Result[Unit, fs_ops::FsError] {
   `stat_into` / `lstat_into` with a reusable `StatBuf`. `realpath` (Node-style: lexical `.`/`..`,
   then every component lstat'ed from the root, a link replaced by its target, 256-link cap),
   `readlink`, `symlink`, `hard_link`, `chmod`, `utimes(nofollow?)`, `truncate_in_place`.
+- **Exact metadata (v0.3.0)** — `stat_ex(path, follow=true)` and `stat_ex_under(root, rel)`
+  return `StatEx`. Each of mtime, ctime and atime has signed Unix seconds (`_sec`) and
+  a fraction (`_nsec`, 0 through 999999999). Use `mtime_ns()` and `ctime_ns()` for dates
+  fitting signed 64-bit Unix nanoseconds. `dir_stamp()` compares device, inode, mtime,
+  ctime, size and link count without narrowing timestamps. `blocks` counts allocated
+  512-byte units (Windows allocation size divided by 512). The original `StatBuf` is unchanged.
+- **Listings with metadata (v0.3.0)** — `read_dir_stat(path, sorted=true)` and
+  `read_dir_stat_under(root, rel, sorted=true)` return `Array[DirEntryStat]` with `name`
+  and `stat` in one native scan. Sorting compares name bytes. Set `sorted=false` for native
+  order. Dot entries are excluded. Each link describes itself. A name that vanishes before
+  lookup (ENOENT) is skipped. Other lookup errors fail the scan. Concurrent changes can
+  be observed during enumeration. Both extended `_under` APIs follow the same rules as
+  their no-follow counterparts below. POSIX uses descriptor-relative lookups. On Darwin,
+  bulk records for uncompressed regular files on the same device with complete attributes
+  avoid individual lookups. Unsupported bulk scans restart with ordinary enumeration.
 - **Directories**: `read_dir(sorted?)` → `Array[DirEntry { name, kind, mode }]` (byte order or disk
   order), `mkdir_p(mode?)`, `mkdir_exclusive`, `mkdir_mode`, `remove(recursive?)` (a tree is removed
   without following links), `rename(sync_dir?)`.
@@ -106,7 +121,7 @@ converts strict UTF-8 to UTF-16 (`MB_ERR_INVALID_CHARS`). An embedded NUL is `In
 ## Verification
 
 ```sh
-pionc test --json packages/fs_ops                 # 19 Pion integration tests (1987 C assertions below)
+pionc test --json packages/fs_ops                 # Pion integration tests
 pionc run packages/fs_ops/e2e/threads             # shared-handle pwrite/pread, flock contention, close race
 cc -std=c11 -O2 -Wall -Wextra -Werror packages/fs_ops/native/pion_fs_ops.c packages/fs_ops/native/pion_fs_ops_test.c -lpthread -o /tmp/t && /tmp/t
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined packages/fs_ops/native/pion_fs_ops.c packages/fs_ops/native/pion_fs_ops_test.c -lpthread -o /tmp/a && /tmp/a

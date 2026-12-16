@@ -1,0 +1,201 @@
+// Only idle entries are linked. Empty SQL cannot be prepared, so "" marks both
+// ends. Links are keys, avoiding reference cycles between adjacent entries.
+struct CachedStmt {
+  stmt : Stmt
+  mut older : String
+  mut newer : String
+  mut busy : Bool
+}
+
+pub struct StmtCacheStats {
+  pub hits : Int64
+  pub misses : Int64
+  pub evictions : Int64
+  pub len : Int
+}
+
+/// Single-owner cache. A callback borrows its statement only until it returns.
+pub struct StmtCache {
+  priv db : Db
+  priv limit : Int
+  priv entries : Map[String, CachedStmt]
+  priv mut oldest : String
+  priv mut newest : String
+  priv mut active : Int
+  priv mut closed : Bool
+  priv mut hits : Int64
+  priv mut misses : Int64
+  priv mut evictions : Int64
+}
+
+pub fn StmtCache::new(db : Db, max_entries : Int = 64) -> StmtCache {
+  StmtCache::{
+    db: db,
+    limit: if max_entries < 1 { 1 } else { max_entries },
+    entries: Map::new(),
+    oldest: "",
+    newest: "",
+    active: 0,
+    closed: false,
+    hits: 0L,
+    misses: 0L,
+    evictions: 0L,
+  }
+}
+
+pub fn StmtCache::stats(self : StmtCache) -> StmtCacheStats {
+  StmtCacheStats::{ hits: self.hits, misses: self.misses, evictions: self.evictions, len: self.entries.length() }
+}
+
+fn StmtCache::unlink(self : StmtCache, entry : CachedStmt) -> Unit {
+  match self.entries.get(entry.older) {
+    Some(prev) => prev.newer = entry.newer
+    None => self.oldest = entry.newer
+  }
+  match self.entries.get(entry.newer) {
+    Some(next) => next.older = entry.older
+    None => self.newest = entry.older
+  }
+}
+
+fn StmtCache::put_idle(self : StmtCache, sql : String, entry : CachedStmt) -> Unit {
+  entry.busy = false
+  entry.older = self.newest
+  entry.newer = ""
+  match self.entries.get(self.newest) {
+    Some(prev) => prev.newer = sql
+    None => self.oldest = sql
+  }
+  self.newest = sql
+}
+
+fn StmtCache::drop_oldest(self : StmtCache) -> Result[Unit, SqliteError] {
+  let sql = self.oldest
+  match self.entries.get(sql) {
+    None => Err(rc_error(SQLITE_BUSY, "all cached statements are in use"))
+    Some(entry) => {
+      self.unlink(entry)
+      self.entries.remove(sql)
+      entry.stmt.finalize()
+    }
+  }
+}
+
+fn clean_statement(stmt : Stmt) -> Result[Unit, SqliteError] {
+  let reset = stmt.reset()
+  let cleared = stmt.clear_bindings()
+  match reset {
+    Err(e) => Err(e)
+    Ok(_) => cleared
+  }
+}
+
+fn StmtCache::checkout(self : StmtCache, sql : String) -> Result[CachedStmt, SqliteError] {
+  if self.closed {
+    return Err(rc_error(SQLITE_MISUSE, "statement cache is closed"))
+  }
+  match self.entries.get(sql) {
+    Some(entry) => {
+      if entry.busy {
+        return Err(rc_error(SQLITE_BUSY, "statement already in use"))
+      }
+      self.unlink(entry)
+      match clean_statement(entry.stmt) {
+        Err(e) => {
+          self.entries.remove(sql)
+          let _ = entry.stmt.finalize()
+          self.evictions += 1L
+          return Err(e)
+        }
+        Ok(_) => ()
+      }
+      entry.busy = true
+      self.hits += 1L
+      Ok(entry)
+    }
+    None => {
+      self.misses += 1L
+      if self.entries.length() >= self.limit {
+        self.drop_oldest()?
+        self.evictions += 1L
+      }
+      let stmt = self.db.prepare(sql)?
+      let entry = CachedStmt::{ stmt: stmt, older: "", newer: "", busy: true }
+      self.entries.set(sql, entry)
+      Ok(entry)
+    }
+  }
+}
+
+/// The callback must not retain or finalize the statement. Nested calls can borrow
+/// other idle entries. Discard a failed statement without replaying any writes.
+pub fn StmtCache::with_stmt[T](self : StmtCache, sql : String, f : (Stmt) -> Result[T, SqliteError]) -> Result[T, SqliteError] {
+  let entry = self.checkout(sql)?
+  self.active += 1
+  let result = f(entry.stmt)
+  self.active -= 1
+  let cleanup = clean_statement(entry.stmt)
+  let discard = match result {
+    Err(_) => true
+    Ok(_) => match cleanup {
+      Err(_) => true
+      Ok(_) => false
+    }
+  }
+  if discard {
+    self.entries.remove(sql)
+    self.evictions += 1L
+    let _ = entry.stmt.finalize()
+  } else {
+    self.put_idle(sql, entry)
+  }
+  match result {
+    Err(e) => Err(e)
+    Ok(value) => {
+      cleanup?
+      Ok(value)
+    }
+  }
+}
+
+pub fn StmtCache::query_all_binary(self : StmtCache, sql : String, params : Params, max_bytes : Int = 0, budget? : Budget) -> Result[BinaryRows, SqliteError] {
+  self.with_stmt(sql, fn(stmt : Stmt) -> Result[BinaryRows, SqliteError] {
+    match budget {
+      Some(b) => stmt.query_all_binary(params=params, max_bytes=max_bytes, budget=b)
+      None => stmt.query_all_binary(params=params, max_bytes=max_bytes)
+    }
+  })
+}
+
+pub fn StmtCache::execute(self : StmtCache, sql : String, params : Params, budget? : Budget) -> Result[Int64, SqliteError] {
+  self.with_stmt(sql, fn(stmt : Stmt) -> Result[Int64, SqliteError] {
+    match budget {
+      Some(b) => stmt.execute(params=params, budget=b)
+      None => stmt.execute(params=params)
+    }
+  })
+}
+
+pub fn StmtCache::invalidate_all(self : StmtCache) -> Result[Unit, SqliteError] {
+  if self.active != 0 {
+    return Err(rc_error(SQLITE_BUSY, "statement cache is in use"))
+  }
+  let mut result : Result[Unit, SqliteError] = Ok(())
+  while self.oldest != "" {
+    match self.drop_oldest() {
+      Err(e) => result = Err(e)
+      Ok(_) => ()
+    }
+  }
+  result
+}
+
+pub fn StmtCache::clear(self : StmtCache) -> Result[Unit, SqliteError] {
+  self.invalidate_all()
+}
+
+pub fn StmtCache::close(self : StmtCache) -> Result[Unit, SqliteError] {
+  self.invalidate_all()?
+  self.closed = true
+  Ok(())
+}

@@ -41,6 +41,10 @@ static void *race_reader(void *arg) {
         int64_t len = 0;
         int32_t rc = 0;
         if (mode == 0) {
+            uint8_t buf[32];
+            int32_t n;
+            rc = pion_sqlite_column_bytes_into(g_race_stmt, 0, 0, buf, sizeof buf, &n);
+            if (rc != 0) break;
             void *p = pion_sqlite_column_text(g_race_stmt, 0, &len, &rc);
             pion_sqlite_free(p);
             if (rc != 0) {
@@ -138,6 +142,9 @@ static void *worker_thread(void *arg) {
         const char *val = "worker";
         REQUIRE(pion_sqlite_bind_text(ins, 2, (const uint8_t *)val, (int32_t)strlen(val)) == 0);
         REQUIRE(pion_sqlite_step(ins) == 101);
+        REQUIRE(pion_sqlite_db_release_memory(db) == 0);
+        REQUIRE(pion_sqlite_db_memory_used() > 0);
+        REQUIRE(pion_sqlite_db_memory_highwater(iter % 2) > 0);
         if (iter % 2 == 0) {
             REQUIRE(pion_sqlite_finalize(ins) == 0);
             REQUIRE(pion_sqlite_finalize(ins) == 21);
@@ -1486,6 +1493,64 @@ static void test_db_filename(void) {
     tmp_remove_db("fname_aux.db");
 }
 
+static void pion_sqlite_test_samples_and_columns(void) {
+    int64_t start_mem = pion_sqlite_db_memory_used();
+    int64_t db = pion_sqlite_open(":memory:", RW_CREATE, 0);
+    int64_t baseline = pion_sqlite_db_memory_used();
+    REQUIRE(db > 0 && baseline > start_mem);
+    int64_t other = pion_sqlite_open(":memory:", RW_CREATE, 0);
+    REQUIRE(other > 0 && pion_sqlite_db_memory_used() > baseline);
+    REQUIRE(pion_sqlite_close(other) == 0 && pion_sqlite_db_memory_used() == baseline);
+    REQUIRE(pion_sqlite_db_memory_highwater(1) > baseline);
+    REQUIRE(pion_sqlite_db_memory_highwater(0) == baseline);
+    exec_ok(db, "CREATE TABLE t(v); INSERT INTO t VALUES(zeroblob(65536))");
+    // The setup counts once. Leave the sample one completed run away from refresh.
+    for (int i = 0; i < 62; i++) REQUIRE(pion_sqlite_exec(db, "SELECT 1") == 0);
+    int64_t scan = prep(db, "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL "
+                            "SELECT x+1 FROM r WHERE x<128) SELECT x FROM r");
+    for (int i = 0; i < 128; i++) {
+        REQUIRE(pion_sqlite_step(scan) == 100);
+        REQUIRE(pion_sqlite_db_memory_used() == baseline);
+    }
+    REQUIRE(pion_sqlite_step(scan) == 101);
+    REQUIRE(pion_sqlite_db_memory_used() > baseline);
+    REQUIRE(pion_sqlite_finalize(scan) == 0);
+    baseline = pion_sqlite_db_memory_used();
+    exec_ok(db, "INSERT INTO t VALUES(zeroblob(65536))");
+    for (int i = 0; i < 63; i++) REQUIRE(pion_sqlite_exec(db, "SELECT 1") == 0);
+    REQUIRE(pion_sqlite_db_memory_used() > baseline);
+    REQUIRE(pion_sqlite_db_release_memory(db) == 0);
+    int64_t sum = 0, pair[2];
+    for (int op = 1; op <= 3; op++) {
+        REQUIRE(pion_sqlite_db_status(db, op, 0, pair) == 0);
+        sum += pair[0];
+    }
+    REQUIRE(pion_sqlite_db_memory_used() - start_mem == sum);
+    REQUIRE(pion_sqlite_memory_highwater(1) >= pion_sqlite_memory_used());
+    int64_t st = prep(db, "SELECT 'abc', x'00ff', NULL, x'', ''");
+    uint8_t b[4] = {9, 9, 9, 9};
+    int32_t n;
+    REQUIRE(pion_sqlite_column_bytes_into(st, 0, 0, b, 4, &n) == 21);
+    REQUIRE(pion_sqlite_step(st) == 100);
+    REQUIRE(pion_sqlite_column_bytes_into(st, 0, 0, NULL, 0, &n) == 0 && n == 3);
+    REQUIRE(pion_sqlite_column_bytes_into(st, 0, 0, b, 2, &n) == 0 && n == 3 && b[0] == 9);
+    REQUIRE(pion_sqlite_column_bytes_into(st, 0, 0, b, 3, &n) == 0 && n == 3);
+    REQUIRE(!memcmp(b, "abc", 3) && b[3] == 9);
+    REQUIRE(pion_sqlite_column_bytes_into(st, 1, 1, b, 4, &n) == 0 && n == 2);
+    REQUIRE(b[0] == 0 && b[1] == 255 && b[2] == 'c');
+    for (int i = 2; i < 5; i++)
+        REQUIRE(pion_sqlite_column_bytes_into(st, i, i == 3, NULL, 0, &n) == 0 && n == 0);
+    REQUIRE(pion_sqlite_column_bytes_into(st, 5, 0, b, 4, &n) == 25);
+    REQUIRE(pion_sqlite_column_bytes_into(st, 0, 0, NULL, 1, &n) == 21);
+    REQUIRE(pion_sqlite_column_bytes_into(st, 0, 0, b, -1, &n) == 21);
+    REQUIRE(pion_sqlite_column_bytes_into(st, 0, 2, b, 4, &n) == 21);
+    REQUIRE(pion_sqlite_column_bytes_into(st, 0, 0, b, 4, NULL) == 21);
+    REQUIRE(pion_sqlite_close(db) == 0);
+    REQUIRE(pion_sqlite_db_release_memory(db) == 21);
+    REQUIRE(pion_sqlite_column_bytes_into(st, 0, 0, b, 4, &n) == 21);
+    REQUIRE(pion_sqlite_db_memory_used() == start_mem);
+}
+
 int main(void) {
     int32_t rc = 0;
 
@@ -1696,6 +1761,7 @@ int main(void) {
 
     // 6. v0.2.0: observation, budgets, interrupt, exec_all, binary frames
     run_v020_tests();
+    pion_sqlite_test_samples_and_columns();
 
     int64_t vlen = 0;
     void *ver = pion_sqlite_libversion(&vlen);

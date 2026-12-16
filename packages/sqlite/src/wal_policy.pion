@@ -1,0 +1,78 @@
+/// One policy per connection. This policy owns the connection's commit drain.
+pub struct WalCheckpointer {
+  priv min_commits : Int64
+  priv min_interval_ms : Int64
+  priv mut owner : Int64
+  priv mut pending : Int64
+  priv mut last_ns : Int64
+}
+
+pub fn WalCheckpointer::new(min_commits : Int64 = 64L, min_interval_ms : Int64 = 1000L) -> WalCheckpointer {
+  WalCheckpointer::{
+    min_commits: if min_commits < 1L { 1L } else { min_commits },
+    min_interval_ms: if min_interval_ms < 0L { 0L } else { min_interval_ms },
+    owner: 0L,
+    pending: 0L,
+    last_ns: -1L,
+  }
+}
+
+fn WalCheckpointer::collect(self : WalCheckpointer, db : Db) -> Result[Unit, SqliteError] {
+  if self.owner != 0L && self.owner != db.handle {
+    return Err(rc_error(SQLITE_MISUSE, "checkpointer belongs to a different connection"))
+  }
+  let n = db.drain_commits()?
+  self.owner = db.handle
+  let remaining = self.min_commits - self.pending
+  self.pending = if n >= remaining { self.min_commits } else { self.pending + n }
+  Ok(())
+}
+
+fn WalCheckpointer::run_checkpoint(self : WalCheckpointer, db : Db, mode : Int) -> Result[CheckpointResult, SqliteError] {
+  self.last_ns = monotonic_ns()
+  let result = db.wal_checkpoint(mode=mode)?
+  if result.rc == SQLITE_OK && result.checkpointed_frames >= result.log_frames {
+    self.pending = 0L
+  }
+  Ok(result)
+}
+
+/// Both thresholds must hold. The first attempt has no previous interval to wait for.
+/// Keep pending work after a busy or partial checkpoint.
+pub fn WalCheckpointer::maybe_checkpoint(self : WalCheckpointer, db : Db) -> Result[Option[CheckpointResult], SqliteError] {
+  self.collect(db)?
+  if self.pending < self.min_commits {
+    return Ok(None)
+  }
+  if self.last_ns >= 0L && (monotonic_ns() - self.last_ns) / 1000000L < self.min_interval_ms {
+    return Ok(None)
+  }
+  let result = self.run_checkpoint(db, CKPT_PASSIVE)?
+  Ok(Some(result))
+}
+
+pub fn WalCheckpointer::force_checkpoint(self : WalCheckpointer, db : Db, mode : Int) -> Result[CheckpointResult, SqliteError] {
+  if !is_valid_checkpoint_mode(mode) {
+    return Err(rc_error(SQLITE_MISUSE, "invalid WAL checkpoint mode"))
+  }
+  self.collect(db)?
+  self.run_checkpoint(db, mode)
+}
+
+/// Never rebuild an existing database implicitly. A database created in NONE mode
+/// may need an explicit VACUUM after this pragma before incremental vacuum is active.
+pub fn Db::enable_incremental_vacuum(self : Db) -> Result[Unit, SqliteError] {
+  self.exec_all("PRAGMA auto_vacuum = INCREMENTAL")?
+  let mode = self.pragma_int("auto_vacuum")?
+  if mode != 2L {
+    return Err(rc_error(SQLITE_ERROR, "incremental vacuum requires an explicit VACUUM"))
+  }
+  Ok(())
+}
+
+pub fn Db::incremental_vacuum(self : Db, pages : Int) -> Result[Unit, SqliteError] {
+  if pages <= 0 {
+    return Err(rc_error(SQLITE_RANGE, "pages must be positive"))
+  }
+  self.exec_all("PRAGMA incremental_vacuum(" + pages.to_string() + ")")
+}

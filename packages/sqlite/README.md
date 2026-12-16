@@ -6,6 +6,37 @@ iOS, `winsqlite3` on Windows; SQLite >= 3.37.0), or over a bundled SQLite on And
 tables and a per-connection lock (see the repository `AGENTS.md`), so a `Db` / `Stmt` shared
 across threads can never reach freed memory.
 
+## Reuse and maintenance (v0.5.0)
+
+- `memory_used()` and `memory_highwater(reset=true)` read SQLite's process allocator counters.
+  They can be zero when memory tracking is disabled. `db_memory_used()` and
+  `db_memory_highwater(reset=true)` read an atomic sum and peak of the latest cache, schema and
+  statement samples across open bridge connections, including bundled builds. Samples refresh
+  on open, every 64 executions (each completed run counts once), and on `db.release_memory()`.
+  Closing removes the sample. These estimates may double-count shared caches. Reset returns
+  the previous peak and starts tracking from current use.
+- `let out = ColumnBuffer::new(capacity=256)` gives `stmt.column_text_into(0, out)` and
+  `stmt.column_blob_into(1, out)` reusable storage. The returned byte view lasts until reuse.
+  NULL and empty values yield empty views. Use `column_type` to distinguish them. The bridge
+  copies without allocating a temporary C buffer. The wrapper grows storage and retries once
+  when needed. Keep exclusive access to the cursor across the read.
+- `let cache = StmtCache::new(db, max_entries=64)` limits a single-owner cache to at least
+  one entry. Use `cache.query_all_binary(sql, params)`, `cache.execute(sql, params)` or
+  `cache.with_stmt(sql, f)`. A callback may borrow other idle statements. Never retain or
+  finalize its statement. Conflicting borrows and clearing while borrowed return SQLITE_BUSY.
+  Errors discard the statement without retry. `stats()` counts hits, misses and evictions
+  (capacity and error discards), plus the current length. `clear()` and `invalidate_all()`
+  finalize entries. Call `cache.close()` before closing the database.
+- `let policy = WalCheckpointer::new(min_commits=64L, min_interval_ms=1000L)` takes sole
+  ownership of one connection's commit drain. `policy.maybe_checkpoint(db)` returns
+  `Ok(None)` until both thresholds hold. It uses PASSIVE, retains pending work on partial
+  progress and leaves SQLite's own autocheckpoint setting unchanged. Use
+  `policy.force_checkpoint(db, CKPT_TRUNCATE)` to bypass throttling.
+- Call `db.enable_incremental_vacuum()` before creating tables. For an existing database
+  in NONE mode, schedule an explicit `VACUUM` if the helper reports it is required.
+  `db.incremental_vacuum(256)` drains the pragma, accepting only positive page counts.
+
+
 v0.3.0 keeps the whole v0.2.0 API (and its speed, measured below) and adds:
 
 | Area | API | What it does natively |

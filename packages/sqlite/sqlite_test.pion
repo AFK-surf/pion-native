@@ -1261,7 +1261,7 @@ test "v0.2 exec_all drains incremental_vacuum and reports extended codes; libver
   )
   let before = unwrap_i64(db.pragma_int("freelist_count"))
   expect(before >= 500L && before <= 512L, "freelist " + before.to_string())
-  unwrap_ok(db.exec_all("PRAGMA incremental_vacuum(256)"))
+  unwrap_ok(db.incremental_vacuum(256))
   expect(unwrap_i64(db.pragma_int("freelist_count")) == before - 256L, "drained 256 pages")
   unwrap_ok(db.exec_all("PRAGMA incremental_vacuum(256)"))
   expect(unwrap_i64(db.pragma_int("freelist_count")) == 0L, "drained all")
@@ -1602,4 +1602,131 @@ test "db_filename: file, attached, in-memory, temporary and closed databases (v0
   expect(db.db_filename() == None, "closed handle")
   cleanup_tmp_db("", aux)
   cleanup_tmp_db(dir, path)
+}
+
+test "memory samples and reusable column views" {
+  let db = unwrap_db(Db::open_in_memory())
+  let st = unwrap_stmt(db.prepare("SELECT 'hello', x'410042', NULL"))
+  let out = ColumnBuffer::new(capacity=1)
+  expect_err_code(st.column_text_into(0, out), SQLITE_MISUSE, "no row")
+  let _ = unwrap_step(st.step())
+  match st.column_text_into(0, out) {
+    Ok(v) => expect(v.to_string() == "hello", "text resize")
+    Err(e) => panic(e.message)
+  }
+  let cap = out.capacity()
+  match st.column_blob_into(1, out) {
+    Ok(v) => expect(v.to_string() == "A\u{0}B", "blob bytes")
+    Err(e) => panic(e.message)
+  }
+  expect(cap == 5 && out.capacity() == cap, "reuse")
+  match st.column_text_into(2, out) {
+    Ok(v) => expect(v.length() == 0, "NULL")
+    Err(e) => panic(e.message)
+  }
+  expect_err_code(st.column_blob_into(3, out), SQLITE_RANGE, "index")
+  unwrap_ok(db.release_memory())
+  expect(db_memory_used() > 0L, "sample")
+  expect(db_memory_highwater(reset=true) >= db_memory_used(), "sample peak")
+  expect(memory_highwater() >= memory_used(), "allocator peak")
+  unwrap_ok(db.close())
+  expect_err_code(db.release_memory(), SQLITE_MISUSE, "closed")
+  expect_err_code(st.column_text_into(0, out), SQLITE_MISUSE, "stale")
+}
+
+test "statement cache evicts the least recently used idle statement and cleans borrows" {
+  let db = unwrap_db(Db::open_in_memory())
+  let cache = StmtCache::new(db, max_entries=2)
+  let p = Params::new()
+  let a = "SELECT ?"
+  let b = "SELECT 2"
+  let old = unwrap_stmt(cache.with_stmt(b, fn(st : Stmt) -> Result[Stmt, SqliteError] { Ok(st) }))
+  let _ = unwrap_rows(cache.query_all_binary(a, p.push_int(42)))
+  let _ = unwrap_rows(cache.query_all_binary(b, p.clear()))
+  unwrap_ok(cache.with_stmt(a, fn(st : Stmt) -> Result[Unit, SqliteError] {
+    expect_err_code(cache.query_all_binary(a, p), SQLITE_BUSY, "reentrant")
+    expect_err_code(cache.clear(), SQLITE_BUSY, "clear during borrow")
+    let _ = unwrap_step(st.step())
+    expect(unwrap_i64(st.column_int64(0)) == 0L, "binding cleared")
+    let _ = unwrap_rows(cache.query_all_binary(b, p))
+    Ok(())
+  }))
+  let _ = unwrap_rows(cache.query_all_binary("SELECT 3", p))
+  expect_err_code(old.step(), SQLITE_MISUSE, "eviction finalized")
+  let stats = cache.stats()
+  expect(stats.len == 2 && stats.hits == 3L && stats.misses == 3L && stats.evictions == 1L, "LRU")
+  expect_err_code(cache.with_stmt(a, fn(st : Stmt) -> Result[Unit, SqliteError] {
+    unwrap_ok(st.bind_int64(1, 99L))
+    Err(rc_error(SQLITE_SCHEMA, "schema changed"))
+  }), SQLITE_SCHEMA, "callback failure")
+  expect(cache.stats().len == 1, "failed entry discarded")
+  unwrap_ok(cache.invalidate_all())
+  expect(cache.stats().len == 0, "empty")
+  unwrap_ok(db.exec("CREATE TABLE t(x UNIQUE)"))
+  let insert = "INSERT INTO t VALUES(?)"
+  expect(unwrap_i64(cache.execute(insert, p.push_int(1))) == 1L, "write")
+  match cache.execute(insert, p) {
+    Err(e) => expect((e.code & 255) == SQLITE_CONSTRAINT, "preserve error")
+    Ok(_) => panic("duplicate")
+  }
+  expect(cache.stats().len == 0, "failed write discarded")
+  expect(unwrap_i64(cache.execute(insert, p.clear().push_int(2))) == 1L, "recover")
+  unwrap_ok(cache.close())
+  expect_err_code(cache.execute(insert, p), SQLITE_MISUSE, "closed cache")
+  unwrap_ok(db.close())
+}
+
+test "WAL policy accumulates drains, throttles attempts and permits a forced checkpoint" {
+  let (dir, path) = make_tmp_db("policy.db")
+  let db = unwrap_db(Db::open(path))
+  unwrap_ok(db.enable_incremental_vacuum())
+  expect_err_code(db.incremental_vacuum(0), SQLITE_RANGE, "zero would drain all")
+  expect_err_code(db.incremental_vacuum(-1), SQLITE_RANGE, "negative")
+  unwrap_ok(db.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(v);"))
+  let _ = unwrap_i64(db.drain_commits())
+  let policy = WalCheckpointer::new(min_commits=2L, min_interval_ms=600000L)
+  unwrap_ok(db.exec("INSERT INTO t VALUES(1)"))
+  match policy.maybe_checkpoint(db) {
+    Ok(None) => ()
+    _ => panic("too early")
+  }
+  unwrap_ok(db.exec("INSERT INTO t VALUES(2)"))
+  match policy.maybe_checkpoint(db) {
+    Ok(Some(r)) => expect(r.rc == SQLITE_OK && r.log_frames > 0, "passive")
+    _ => panic("missing checkpoint")
+  }
+  unwrap_ok(db.exec_all("INSERT INTO t VALUES(3); INSERT INTO t VALUES(4)"))
+  match policy.maybe_checkpoint(db) {
+    Ok(None) => ()
+    _ => panic("interval")
+  }
+  expect_err_code(policy.force_checkpoint(db, 99), SQLITE_MISUSE, "mode")
+  match policy.force_checkpoint(db, CKPT_TRUNCATE) {
+    Ok(r) => expect(r.rc == SQLITE_OK, "forced")
+    Err(e) => panic(e.message)
+  }
+  let other = unwrap_db(Db::open_in_memory())
+  expect_err_code(policy.maybe_checkpoint(other), SQLITE_MISUSE, "wrong connection")
+  unwrap_ok(other.close())
+  unwrap_ok(db.close())
+  cleanup_tmp_db(dir, path)
+}
+
+test "capacity one never lends an active entry and stale database cleanup drains the cache" {
+  let db = unwrap_db(Db::open_in_memory())
+  let cache = StmtCache::new(db, max_entries=0)
+  unwrap_ok(cache.with_stmt("SELECT 1", fn(st : Stmt) -> Result[Unit, SqliteError] {
+    expect_err_code(cache.query_all_binary("SELECT 2", Params::new()), SQLITE_BUSY, "all busy")
+    let _ = unwrap_step(st.step())
+    Ok(())
+  }))
+  unwrap_ok(cache.clear())
+  let many = StmtCache::new(db)
+  for i in 0..<3 {
+    let _ = unwrap_rows(many.query_all_binary("SELECT " + i.to_string(), Params::new()))
+  }
+  unwrap_ok(db.close())
+  expect_err_code(many.clear(), SQLITE_MISUSE, "database already closed")
+  expect(many.stats().len == 0, "drain despite error")
+  unwrap_ok(many.close())
 }

@@ -763,7 +763,7 @@ static void *unpublish(int64_t h, uint32_t kind, int32_t *rc) {
 }
 
 // A buffer of at least `cap` bytes for the slot's next output (under conn_lock): the slot keeps
-// it while steps produce nothing, and hands it over (`take_scratch`) once they produce bytes.
+// it for empty steps and small encoder results, otherwise transferring it via take_scratch.
 static uint8_t *slot_scratch(pion_zstd_slot_t *s, size_t cap) {
     if (s->scratch == NULL || s->scratch_cap < cap) {
         free(s->scratch);
@@ -1019,9 +1019,53 @@ int64_t pion_zstd_encoder_compress(int64_t enc, const uint8_t *src, int64_t len,
     if (result == 0 && ob.pos > (size_t)PION_ZSTD_MAX_LEN) {
         result = PION_ZSTD_E_OUTPUT_LIMIT; // more than one Pion `Bytes` can hold
     } else if (result == 0 && ob.pos > 0) {
-        *out = take_scratch(s);
+        // Keep the block-sized workspace across small flushes. For large results
+        // hand it off directly to avoid a second large allocation and copy.
+        if (s->scratch_cap <= PION_ZSTD_POOL_KEEP && ob.pos < 128 * 1024 && ob.pos < s->scratch_cap / 2) {
+            *out = malloc(ob.pos);
+            if (*out == NULL) {
+                release(s);
+                return PION_ZSTD_E_NOMEM;
+            }
+            memcpy(*out, ob.dst, ob.pos);
+        } else {
+            *out = take_scratch(s);
+        }
         result = (int64_t)ob.pos;
     }
     release(s);
     return result;
+}
+
+int64_t pion_zstd_encoder_compress_into(int64_t enc, const uint8_t *src, int64_t len, int32_t mode,
+                                        uint8_t *dst, int64_t cap, int64_t *info) {
+    if (info == NULL) {
+        return PION_ZSTD_E_BAD_ARG;
+    }
+    info[0] = 0;
+    info[1] = 0;
+    if (!valid_buf(src, len) || !valid_buf(dst, cap) || mode < 0 || mode > 2) {
+        return PION_ZSTD_E_BAD_ARG;
+    }
+    // The safe wrapper may receive two ranges of the same Bytes.
+    uintptr_t a = (uintptr_t)src, b = (uintptr_t)dst;
+    if (len && cap && (a <= b ? b - a < (uintptr_t)len : a - b < (uintptr_t)cap)) {
+        return PION_ZSTD_E_BAD_ARG;
+    }
+    pion_zstd_slot_t *s = acquire(enc, PION_ZSTD_KIND_ENCODER);
+    if (s == NULL) {
+        return PION_ZSTD_E_BAD_HANDLE;
+    }
+    ZSTD_inBuffer in = {len > 0 ? src : NULL, (size_t)len, 0};
+    ZSTD_outBuffer ob = {dst, (size_t)cap, 0};
+    ZSTD_EndDirective directive = mode == 0 ? ZSTD_e_continue : (mode == 1 ? ZSTD_e_flush : ZSTD_e_end);
+    size_t r = cap ? ZSTD_compressStream2((ZSTD_CCtx *)s->obj, &ob, &in, directive) : 1;
+    release(s);
+    if (ZSTD_isError(r)) {
+        return status_of(r);
+    }
+    info[0] = (int64_t)in.pos;
+    info[1] = in.pos < in.size || r != 0 ? PION_ZSTD_STEP_HAS_MORE
+              : mode == 2 ? PION_ZSTD_STEP_FRAME_FINISHED : 0;
+    return (int64_t)ob.pos;
 }

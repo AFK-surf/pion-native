@@ -910,6 +910,73 @@ typedef struct {
     int bad;
 } worker_t;
 
+// Optional deterministic failure of the result copy (GNU ld --wrap=malloc).
+#ifdef PION_ZSTD_TEST_WRAP_MALLOC
+static _Thread_local int fail_next_alloc;
+void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size) {
+    if (fail_next_alloc) {
+        fail_next_alloc = 0;
+        return NULL;
+    }
+    return __real_malloc(size);
+}
+#endif
+
+static void test_encoder_into(void) {
+    int64_t h = pion_zstd_encoder_open(3, 0), info[2];
+    uint8_t input[] = "short block", frame[128], decoded[sizeof input];
+    CHECK(h > 0, "open encoder");
+    CHECK(pion_zstd_encoder_compress_into(h, input, sizeof input, 2, NULL, 0, info) == 0 &&
+          info[0] == 0 && info[1] == PION_ZSTD_STEP_HAS_MORE, "no room");
+    CHECK(pion_zstd_encoder_compress_into(h, NULL, 1, 0, frame, 1, info) == PION_ZSTD_E_BAD_ARG, "null input");
+    CHECK(pion_zstd_encoder_compress_into(h, input, 1, 3, frame, 1, info) == PION_ZSTD_E_BAD_ARG, "bad mode");
+    CHECK(pion_zstd_encoder_compress_into(h, input, 1, 0, NULL, 1, info) == PION_ZSTD_E_BAD_ARG, "null dst");
+    CHECK(pion_zstd_encoder_compress_into(h, input, 1, 0, frame, -1, info) == PION_ZSTD_E_BAD_ARG, "bad cap");
+    CHECK(pion_zstd_encoder_compress_into(h, input, 1, 0, frame, 1, NULL) == PION_ZSTD_E_BAD_ARG, "null info");
+    CHECK(pion_zstd_encoder_compress_into(h, input, 2, 0, input + 1, 1, info) == PION_ZSTD_E_BAD_ARG, "alias");
+    size_t pos = 0, used = 0;
+    while (used < sizeof frame) {
+        int64_t n = pion_zstd_encoder_compress_into(h, input + pos, sizeof input - pos, 2, frame + used, 1, info);
+        CHECK(n == 1 && (uint64_t)info[0] <= sizeof input - pos, "one byte step");
+        if (n != 1 || (uint64_t)info[0] > sizeof input - pos) break;
+        pos += (size_t)info[0];
+        used++;
+        if (info[1] == PION_ZSTD_STEP_FRAME_FINISHED) break;
+        CHECK(info[1] == PION_ZSTD_STEP_HAS_MORE, "pending");
+    }
+    CHECK(pos == sizeof input && info[1] == PION_ZSTD_STEP_FRAME_FINISHED, "drained end");
+    CHECK(ZSTD_decompress(decoded, sizeof decoded, frame, used) == sizeof input &&
+          memcmp(decoded, input, sizeof input) == 0, "tiny output round trip");
+#ifdef PION_ZSTD_TEST_WRAP_MALLOC
+    uint8_t *out = NULL;
+    CHECK(pion_zstd_encoder_compress(h, input, sizeof input, 0, &out) == 0, "prime scratch");
+    fail_next_alloc = 1;
+    CHECK(pion_zstd_encoder_compress(h, NULL, 0, 1, &out) == PION_ZSTD_E_NOMEM && !out, "copy OOM");
+    CHECK(pion_zstd_encoder_reset(h) == 0, "recover after OOM");
+    fail_next_alloc = 1;
+    int64_t written = pion_zstd_encoder_compress_into(h, input, sizeof input, 2, frame, sizeof frame, info);
+    CHECK(written > 0 && fail_next_alloc, "no bridge allocation");
+    fail_next_alloc = 0;
+#endif
+    CHECK(pion_zstd_encoder_close(h) == 0, "close encoder");
+    CHECK(pion_zstd_encoder_compress_into(h, input, 1, 0, frame, 1, info) == PION_ZSTD_E_BAD_HANDLE, "stale");
+}
+
+static void *shared_encoder_worker(void *arg) {
+    worker_t *w = arg;
+    uint8_t frame[256], decoded[64];
+    int64_t info[2];
+    for (int i = 0; i < w->iters; i++) {
+        int64_t n = pion_zstd_encoder_compress_into(w->handle, w->src, 64, 2, frame, sizeof frame, info);
+        if (n <= 0 || info[0] != 64 || info[1] != PION_ZSTD_STEP_FRAME_FINISHED ||
+            ZSTD_decompress(decoded, sizeof decoded, frame, (size_t)n) != 64 || memcmp(decoded, w->src, 64)) {
+            w->bad++;
+        }
+    }
+    return NULL;
+}
+
 static void *oneshot_worker(void *arg) {
     worker_t *w = arg;
     for (int i = 0; i < w->iters; i++) {
@@ -1005,6 +1072,17 @@ static void test_concurrency(void) {
         CHECK(ws[i].bad == 0 && ws[i].ok == 12, "one-shot worker %d", i);
     }
 
+    int64_t enc = pion_zstd_encoder_open(3, 0);
+    for (int i = 0; i < THREADS; i++) {
+        ws[i] = (worker_t){src + i * 64, 64, enc, NULL, 0, 100, 0, 0, 0};
+        pthread_create(&ts[i], NULL, shared_encoder_worker, &ws[i]);
+    }
+    for (int i = 0; i < THREADS; i++) {
+        pthread_join(ts[i], NULL);
+        CHECK(ws[i].bad == 0, "shared encoder worker %d", i);
+    }
+    CHECK(pion_zstd_encoder_close(enc) == 0, "shared encoder close");
+
     uint8_t *frame = NULL;
     int64_t fn = pion_zstd_compress(src, (int64_t)N, 3, 0, &frame);
     for (int round = 0; round < 6; round++) {
@@ -1052,6 +1130,7 @@ int main(int argc, char **argv) {
         {"growing_limits", test_growing_limits},
         {"bombs", test_bombs_and_corruption},
         {"streaming", test_streaming},
+        {"encoder_into", test_encoder_into},
         {"handles", test_handles},
         {"concurrency", test_concurrency},
     };

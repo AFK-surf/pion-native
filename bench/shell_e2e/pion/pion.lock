@@ -74,8 +74,8 @@ subdir = "packages/http_client"
 [[package]]
 name = "iroh_endpoint"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:iroh_endpoint-v0.3.6"
-rev = "fd3d2b70560b07282b788d03f7ae9af0157158f5"
+ref = "tag:iroh_endpoint-v0.3.7"
+rev = "a4ca5429d17b99801ab8e17ad3ec7e0c88be1dca"
 subdir = "packages/iroh_endpoint"
 
 [[package]]
@@ -130,8 +130,8 @@ subdir = "packages/portmapper"
 [[package]]
 name = "quic"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.13"
-rev = "fd3d2b70560b07282b788d03f7ae9af0157158f5"
+ref = "tag:quic-v0.3.14"
+rev = "a4ca5429d17b99801ab8e17ad3ec7e0c88be1dca"
 subdir = "packages/quic"
 
 [[package]]

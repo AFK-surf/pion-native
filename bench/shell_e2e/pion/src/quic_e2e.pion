@@ -323,6 +323,7 @@ struct InStream {
 }
 
 pub struct ServerSide {
+  batch : quic::OutputBatch
   sock : udp::UdpSocket
   local : Bytes
   ep : quic::QuicEndpoint
@@ -371,6 +372,7 @@ pub fn ServerSide::with_config(sock : udp::UdpSocket, config : quic::EndpointCon
     Err(_) => panic("endpoint")
   }
   ServerSide::{
+    batch: quic::OutputBatch::new(),
     sock: sock, local: addr_bytes(local_addr(sock)), ep: ep, bufs: udp::RecvBuffers::new(32, 2048), zbuf: Bytes::new(zstd_scratch), handle: 0UL, streams: [], echo_backlog: [],
     rx_addr: None, rx_path: quic::PathAddr::unspecified(), tx_remote: Bytes::new(0), tx_addr: None, migrations: 0, dirty: false, closed: false, group: 0,
   }
@@ -472,6 +474,24 @@ fn ServerSide::flush_streams(self : ServerSide) -> Unit {
 
 ///| Handles endpoint events; application work they cause is only marked (`dirty`) and done once
 ///| per batch by `settle`.
+fn ServerSide::on_event(self : ServerSide, ev : quic::QuicEvent) -> Unit {
+  match ev {
+    quic::QuicEvent::HandshakeComplete(info) => self.group = info.group
+    quic::QuicEvent::StreamData(id, data, fin) => {
+      self.on_data(id, data, fin)
+      self.dirty = true
+    }
+    quic::QuicEvent::Datagram(d) => {
+      self.echo_backlog.push(d)
+      self.dirty = true
+    }
+    quic::QuicEvent::Writable => self.dirty = true
+    quic::QuicEvent::PathMigrated(_) => self.migrations = self.migrations + 1
+    quic::QuicEvent::Closed(_) => self.closed = true
+    _ => ()
+  }
+}
+
 fn ServerSide::take(self : ServerSide, events : Array[quic::EndpointEvent]) -> Bool {
   let mut sent = false
   for e in events {
@@ -490,21 +510,7 @@ fn ServerSide::take(self : ServerSide, events : Array[quic::EndpointEvent]) -> B
         }
       }
       quic::EndpointEvent::Drained(_) => self.closed = true
-      quic::EndpointEvent::Connection(_, ev) => match ev {
-        quic::QuicEvent::HandshakeComplete(info) => self.group = info.group
-        quic::QuicEvent::StreamData(id, data, fin) => {
-          self.on_data(id, data, fin)
-          self.dirty = true
-        }
-        quic::QuicEvent::Datagram(d) => {
-          self.echo_backlog.push(d)
-          self.dirty = true
-        }
-        quic::QuicEvent::Writable => self.dirty = true
-        quic::QuicEvent::PathMigrated(_) => self.migrations = self.migrations + 1
-        quic::QuicEvent::Closed(_) => self.closed = true
-        _ => ()
-      }
+      quic::EndpointEvent::Connection(_, ev) => self.on_event(ev)
     }
   }
   sent
@@ -555,16 +561,32 @@ fn ServerSide::tx_to(self : ServerSide, remote : Bytes) -> udp::SocketAddr {
   a
 }
 
+fn ServerSide::take_batch(self : ServerSide) -> Bool {
+  let b = self.batch
+  let n = b.packets.length()
+  let mut i = 0
+  while i < n {
+    send_datagram(self.sock, self.tx_to(b.paths[i].remote), b.packets[i], quic::EcnCodepoint::from_bits(b.ecns[i]))
+    i = i + 1
+  }
+  for ev in b.events { self.on_event(ev) }
+  let sent = self.take(b.endpoint)
+  b.clear()
+  sent || n > 0
+}
+
 ///| One turn: drain the socket, run timers, transmit. Returns whether any datagram moved.
 pub fn ServerSide::turn(self : ServerSide, now : Int64) -> Bool {
   let inbound = drain(self.sock, self.bufs)
   let mut moved = inbound.length() > 0
   for d in inbound {
     let (from, data, ecn) = d
-    if self.take(self.ep.ingest_us(data, self.rx_path_of(from), ecn, now)) { moved = true }
+    self.ep.ingest_into(data, self.rx_path_of(from), ecn, now, self.batch)
+    if self.take_batch() { moved = true }
   }
   if self.settle(now) { moved = true }
-  if self.take(self.ep.poll_us(now)) { moved = true }
+  self.ep.poll_into(now, self.batch)
+  if self.take_batch() { moved = true }
   if self.settle(now) { moved = true }
   moved
 }
@@ -588,6 +610,7 @@ pub struct Script {
 }
 
 pub struct ClientSide {
+  batch : quic::OutputBatch
   mut sock : udp::UdpSocket
   server : udp::SocketAddr
   server_bytes : Bytes
@@ -684,6 +707,7 @@ pub fn ClientSide::new(
   let server_bytes = addr_bytes(server)
   let local = addr_bytes(local_addr(sock))
   let c = ClientSide::{
+    batch: quic::OutputBatch::new(),
     sock: sock, server: server, server_bytes: server_bytes, local: local, path: quic::PathAddr::new(local, server_bytes), client: client,
     bufs: udp::RecvBuffers::new(32, 2048), script: script, corpus: corpus,
     phase: 0, group: 0, connected: false,
@@ -967,19 +991,34 @@ fn ClientSide::rebind(self : ClientSide) -> Unit {
   self.rebinds = self.rebinds + 1
 }
 
+fn ClientSide::take_batch(self : ClientSide, now : Int64) -> Bool {
+  let b = self.batch
+  let n = b.packets.length()
+  let mut i = 0
+  while i < n {
+    self.send(b.packets[i], quic::EcnCodepoint::from_bits(b.ecns[i]))
+    i = i + 1
+  }
+  let sent = self.take(b.events, now)
+  b.clear()
+  sent || n > 0
+}
+
 pub fn ClientSide::turn(self : ClientSide, now : Int64) -> Bool {
   let inbound = drain(self.sock, self.bufs)
   let mut moved = inbound.length() > 0
   for d in inbound {
     let (_, data, ecn) = d
-    if self.take(self.client.ingest_us(data, self.path, ecn, now), now) { moved = true }
+    self.client.ingest_into(data, self.path, ecn, now, self.batch)
+    if self.take_batch(now) { moved = true }
   }
   // Datagrams are unreliable: resend the unanswered part of the window after 200 ms of silence.
   if self.phase == 2 {
     if now - self.window_sent_us > dgram_resend_us { self.resend(now) }
     self.send_more(now)
   }
-  if self.take(self.client.poll_us(now), now) { moved = true }
+  self.client.poll_into(now, self.batch)
+  if self.take_batch(now) { moved = true }
   // Done once the CONNECTION_CLOSE is on the wire (not after the 3 x PTO draining period).
   if self.phase == 4 { self.finished = true }
   moved

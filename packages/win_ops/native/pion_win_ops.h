@@ -532,6 +532,22 @@ int32_t pion_win_ops_set_default_dll_directories_system32(int64_t *out);
 // `GetSystemDirectoryW` grown until it fits, as UTF-8.
 uint8_t *pion_win_ops_system_directory(int64_t *out_len, int32_t *out_status, int64_t *out);
 
+// ---------------------------------------------------------------------------------------------
+// v0.3.1
+// ---------------------------------------------------------------------------------------------
+
+// Field named by an INVALID_INPUT reason (continued).
+#define PION_WIN_OPS_FIELD_PARAMETERS 23 // run_elevated_raw raw parameter string
+
+// As `pion_win_ops_run_elevated`, but `params` is the raw parameter string itself, not a list:
+// a non-empty one is converted to UTF-16 and passed verbatim as `lpParameters` (no argv splitting
+// or quoting), an empty one passes NULL. It holds at most PION_WIN_OPS_MAX_CMDLINE UTF-16 code
+// units (refused with `PION_WIN_OPS_FIELD_PARAMETERS * 16 + kind`). `exe`, `dir`, the wait, the
+// window, the results and every exit path are those of `pion_win_ops_run_elevated`.
+int32_t pion_win_ops_run_elevated_raw(const uint8_t *exe, int64_t exe_len, const uint8_t *params,
+                                      int64_t params_len, const uint8_t *dir, int64_t dir_len, int64_t timeout_ms,
+                                      int32_t show_window, int64_t *out);
+
 #ifdef PION_WIN_OPS_TESTING
 // Test builds only (`scripts/c-suite.sh`): the named mutex handle table on every platform, with
 // opaque fake OS handles and explicit thread ids.

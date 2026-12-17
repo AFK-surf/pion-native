@@ -20,7 +20,13 @@
 ///|      `Unsupported` for valid calls; on Windows only harmless reads: the raw command line, the
 ///|      system directory and a missing shortcut (`NotFound`); `spawn_raw_cmdline` only with
 ///|      arguments it refuses before any OS call, so never a process, a shortcut, a shell verb or
-///|      a message box.
+///|      a message box;
+///|   6. the v0.3.1 `run_elevated_raw_with_options`: validation refusals (empty / NUL / invalid
+///|      UTF-8 / over-long `exe_path`, `parameters`, `working_dir`) answering the exact
+///|      `InvalidInput` on every platform, then off Windows `Unsupported` for valid calls (empty
+///|      parameters, a raw string with spaces, quotes and backslashes, exactly `MAX_CMDLINE`
+///|      units); on Windows it is only ever called with arguments refused before any OS call, so
+///|      never a UAC prompt.
 ///| Exits 0 when every call answered as expected.
 ///|
 ///|   pionc run packages/win_ops/e2e/threads
@@ -205,6 +211,52 @@ fn v3_check(t : Int, it : Int, windows : Bool) -> Bool {
   }
 }
 
+// One v0.3.1 check per iteration (`it % 3`). `run_elevated_raw_with_options` is called with valid
+// arguments only off Windows: on Windows it would show a UAC prompt.
+fn v31_check(t : Int, it : Int, windows : Bool) -> Bool {
+  let none = win_ops::ElevateOptions::default()
+  match it % 3 {
+    0 => expect_err(win_ops::run_elevated_raw_with_options("", "/S", none), invalid("exe_path is empty")) &&
+    expect_err(
+      win_ops::run_elevated_raw_with_options("setup.exe", with_byte("/S", 0), none),
+      invalid("parameters contains a NUL byte"),
+    ) &&
+    expect_err(
+      win_ops::run_elevated_raw_with_options("setup.exe", repeat("p", 32767), none),
+      invalid("parameters is too long (over 32766 UTF-16 code units)"),
+    )
+    1 =>
+    expect_err(
+      win_ops::run_elevated_raw_with_options(with_byte("setup", 0), "", none),
+      invalid("exe_path contains a NUL byte"),
+    ) &&
+    expect_err(
+      win_ops::run_elevated_raw_with_options("setup.exe", with_byte("/S ", 0xFF), none),
+      invalid("parameters is not valid Unicode text"),
+    ) &&
+    expect_err(
+      win_ops::run_elevated_raw_with_options(
+        "setup.exe",
+        "/S",
+        win_ops::ElevateOptions::{ working_dir: with_byte("C:\\", 0), timeout_ms: 0L, show_window: false },
+      ),
+      invalid("working_dir contains a NUL byte"),
+    )
+    _ => {
+      if windows {
+        true
+      } else {
+        let unsupported = win_ops::WinOpsError::Unsupported
+        let raw = "/S \"/LOG=C:\\Temp\\log " + t.to_string() + ".txt\" /D=C:\\Program Files\\Example _?=C:\\tmp"
+        let opts = win_ops::ElevateOptions::{ working_dir: "C:\\Temp", timeout_ms: (it + 1).to_int64(), show_window: true }
+        expect_err(win_ops::run_elevated_raw_with_options("setup.exe", "", none), unsupported) &&
+        expect_err(win_ops::run_elevated_raw_with_options("C:\\Temp\\setup.exe", raw, opts), unsupported) &&
+        expect_err(win_ops::run_elevated_raw_with_options("setup.exe", repeat("p", 32766), none), unsupported)
+      }
+    }
+  }
+}
+
 // One v0.2.0 check per iteration (`it % 8`).
 fn v2_check(t : Int, it : Int, windows : Bool) -> Bool {
   let unsupported = win_ops::WinOpsError::Unsupported
@@ -280,6 +332,7 @@ pub fn main(world : World) -> Int {
   let refused = AtomicInt::new(0)
   let v2 = AtomicInt::new(0)
   let v3 = AtomicInt::new(0)
+  let v31 = AtomicInt::new(0)
   scope(world, fn(sc : Scope) -> Unit {
     for t in 0..<THREADS {
       spawn(sc, fn() -> Unit {
@@ -336,6 +389,11 @@ pub fn main(world : World) -> Int {
           } else {
             let _ = bad.fetch_add(1)
           }
+          if v31_check(t, it, windows) {
+            let _ = v31.fetch_add(1)
+          } else {
+            let _ = bad.fetch_add(1)
+          }
         }
       })
     }
@@ -344,12 +402,12 @@ pub fn main(world : World) -> Int {
     world,
     "win_ops e2e/threads: " + THREADS.to_string() + " threads, quoted round trips " + quoted.load().to_string() +
     ", expected refusals " + refused.load().to_string() + ", v0.2 checks " + v2.load().to_string() + ", v0.3 checks " +
-    v3.load().to_string() + ", bad " +
+    v3.load().to_string() + ", v0.3.1 checks " + v31.load().to_string() + ", bad " +
     bad.load().to_string() + " (windows: " +
     windows.to_string() + ")",
   )
   if bad.load() == 0 && quoted.load() == THREADS * ITERS && refused.load() == THREADS * ITERS &&
-  v2.load() == THREADS * ITERS && v3.load() == THREADS * ITERS {
+  v2.load() == THREADS * ITERS && v3.load() == THREADS * ITERS && v31.load() == THREADS * ITERS {
     0
   } else {
     1

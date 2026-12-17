@@ -1394,9 +1394,10 @@ pub fn raw_command_line() -> Result[String, WinOpsError] {
 
 /// Starts `exe` with the command line `cmdline` exactly as given (`CreateProcessW(exe, cmdline,
 /// ..)`, no handle inheritance, the parent's environment and current directory). `exe` is the
-/// program's path (required, not searched on `PATH`); `cmdline` is passed verbatim (it may be ""
-/// and holds at most `MAX_CMDLINE` UTF-16 code units; by convention it starts with the program
-/// name, quote the rest with `quote_windows_args`). `wait_ms <= 0` returns at once; `wait_ms > 0`
+/// program's path (required, not searched on `PATH`). A non-empty `cmdline` is passed byte for
+/// byte as `lpCommandLine`; an empty one passes `NULL` and Windows then uses `exe` as the command
+/// line. It holds at most `MAX_CMDLINE` UTF-16 code units; by convention it starts with the
+/// program name (quote the rest with `quote_windows_args`). `wait_ms <= 0` returns at once; `wait_ms > 0`
 /// waits up to that long (in slices, never `INFINITE`). Returns `(pid, Some(exit code))` when it
 /// exited within the wait (a DWORD as a 32-bit `Int`), `(pid, None)` otherwise (it keeps
 /// running). `Err(NotFound(exe))` when the program does not exist. Off Windows `Err(Unsupported)`
@@ -1543,8 +1544,11 @@ pub fn create_shortcut(
   unit_result(st, code, stage, lnk_path)
 }
 
-/// Reads the shortcut `lnk_path` (`IPersistFile::Load(STGM_READ)`; no field is cut at
-/// `MAX_PATH`). COM as for `create_shortcut`. `Err(NotFound(lnk_path))` when it does not exist.
+/// Reads the shortcut `lnk_path` (`IPersistFile::Load(STGM_READ)`). The bridge gives every getter
+/// a 32768 UTF-16 code unit buffer, but `IShellLinkW::GetPath` itself is still bounded by the
+/// Windows Shell's `MAX_PATH`. An AppUserModelID that is unset or not a string is ""; a property
+/// store that cannot be queried (other than `E_NOINTERFACE`) or read is an error. COM as for
+/// `create_shortcut`. `Err(NotFound(lnk_path))` when it does not exist.
 /// Off Windows `Err(Unsupported)` once `lnk_path` is valid.
 pub fn read_shortcut(lnk_path : String) -> Result[ShortcutInfo, WinOpsError] {
   let outs = ptr_alloc(32L)

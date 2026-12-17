@@ -226,8 +226,9 @@ fn relaunch_and_pin() -> Result[Unit, win_ops::WinOpsError] {
   UTF-8, never truncated — the line before any splitting, e.g. to re-launch with it verbatim.
 - **`spawn_raw_cmdline(exe, cmdline, wait_ms)`**: `CreateProcessW(exe, cmdline, NULL, NULL,
   FALSE, 0, NULL, NULL, ..)`. `exe` is required (1..=32767 UTF-16 code units) and is not searched
-  on `PATH`; `cmdline` is passed verbatim in a writable heap copy (the API may modify it), may be
-  `""` (NULL) and holds at most `MAX_CMDLINE` = 32766 code units (32767 `wchar_t` with the
+  on `PATH`; a non-empty `cmdline` is passed byte for byte as `lpCommandLine` in a writable heap copy
+  (the API may modify it); an empty `cmdline` passes `NULL`, and Windows then uses `exe` as the
+  command line. It holds at most `MAX_CMDLINE` = 32766 code units (32767 `wchar_t` with the
   terminator); by convention it starts with the program name — quote the rest with
   `quote_windows_args`. The thread handle is closed at once. `wait_ms <= 0` returns
   `Ok((pid, None))` at once; `wait_ms > 0` waits on the process handle (slices of at most
@@ -244,8 +245,13 @@ fn relaunch_and_pin() -> Result[Unit, win_ops::WinOpsError] {
   `VT_LPWSTR` whose string comes from `CoTaskMemAlloc` (what `PropVariantClear` frees), then
   `Commit`. `IPersistFile::Save(path, TRUE)` counts only `S_OK` as success (`S_FALSE` means nothing
   was saved). Reading loads with `STGM_READ`, reads the target with `SLGP_RAWPATH` (environment
-  references kept), every text into a 32768-unit buffer (never cut at `MAX_PATH`), and the
-  AppUserModelID only when it is a `VT_LPWSTR` (`PropVariantClear` always runs); the fields cross
+  references kept), every getter into its own 32768 UTF-16 code unit buffer (the bridge adds no `MAX_PATH` limit,
+  but `IShellLinkW::GetPath` itself is still bounded by the Windows Shell's `MAX_PATH`), and the
+  AppUserModelID only when it is a `VT_LPWSTR` (`VT_EMPTY` or another type reads as `""`;
+  `PropVariantClear` always runs). Only `E_NOINTERFACE` from `QueryInterface(IPropertyStore)`
+  means "no AppUserModelID"; any other failed `QueryInterface` or `GetValue` (e.g.
+  `E_OUTOFMEMORY` → `OsError(.., "out of memory")`) is an error at the property-store stage, never a silent `""`
+  (`pion_win_ops_classify_prop_store_hr`, pure and C-tested). The fields cross
   the FFI as a strict `tag:u8 len:u32le` record (`pion_win_ops_pack_shortcut`, tags 1..7, the
   icon index as 4 little-endian bytes) decoded strictly in Pion. A missing file or directory —
   `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` raw or as `HRESULT`, `STG_E_FILENOTFOUND`,
@@ -334,7 +340,8 @@ and 8 threads running the pure functions at once. `win_ops_test.pion` covers the
 API and every new error message (all assertions hold under `--release`), and `e2e/threads` races 8
 threads of quoting round trips and v0.1 / v0.2 / v0.3 validation (on Windows each thread also
 takes and releases its own named mutex and makes only harmless v0.3 reads: the raw command line,
-the system directory, a missing shortcut and a missing program). `win_ops_test.pion` also packs
+the system directory and a missing shortcut; `spawn_raw_cmdline` is only called with arguments
+it refuses before any OS call, never with a valid path a placed file could turn into a process). `win_ops_test.pion` also packs
 shortcut records with the C bridge and decodes them in Pion. None of them verifies a real file,
 elevates, starts a process, writes a shortcut, opens a shell verb, shows a message box, takes a
 real mutex off Windows or touches the registry; the Windows branch is compiled and linked with

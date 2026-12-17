@@ -1406,6 +1406,41 @@ static void test_missing_hr(void) {
     }
 }
 
+static int prop_is(uint32_t qi, int32_t has_store, uint32_t get, uint32_t vt, int32_t has_str, int32_t want,
+                   int64_t want_code) {
+    int64_t code = -99;
+    return pion_win_ops_classify_prop_store_hr(qi, has_store, get, vt, has_str, &code) == want && code == want_code;
+}
+
+static void test_classify_prop_store(void) {
+    const uint32_t vt_empty = 0, vt_i4 = 3, vt_bstr = 8, vt_lpstr = 30, vt_lpwstr = 31;
+    // QueryInterface: only E_NOINTERFACE means "no property store".
+    CHECK(prop_is(0x80004002u, 0, 0, 0, 0, PION_WIN_OPS_PROP_STORE_EMPTY, 0));
+    CHECK(prop_is(0x8007000Eu, 0, 0, 0, 0, PION_WIN_OPS_E_NOMEM, (int64_t)(int32_t)0x8007000Eu));
+    CHECK(prop_is(0x80004005u, 0, 0, 0, 0, PION_WIN_OPS_E_OS, (int64_t)(int32_t)0x80004005u));
+    CHECK(prop_is(0x80070005u, 0, 0, 0, 0, PION_WIN_OPS_E_OS, (int64_t)(int32_t)0x80070005u));
+    CHECK(prop_is(0x80004002u, 1, 0, vt_lpwstr, 1, PION_WIN_OPS_PROP_STORE_EMPTY, 0));
+    // A success without an interface is E_FAIL; GetValue is never looked at.
+    CHECK(prop_is(0, 0, 0, vt_lpwstr, 1, PION_WIN_OPS_E_OS, (int64_t)(int32_t)0x80004005u));
+    CHECK(prop_is(1, 0, 0, vt_lpwstr, 1, PION_WIN_OPS_E_OS, (int64_t)(int32_t)0x80004005u));
+    // GetValue failures are errors (E_NOINTERFACE included: only the QueryInterface may say "none").
+    CHECK(prop_is(0, 1, 0x8007000Eu, vt_lpwstr, 1, PION_WIN_OPS_E_NOMEM, (int64_t)(int32_t)0x8007000Eu));
+    CHECK(prop_is(0, 1, 0x80070008u, vt_empty, 0, PION_WIN_OPS_E_NOMEM, (int64_t)(int32_t)0x80070008u));
+    CHECK(prop_is(0, 1, 0x80004005u, vt_empty, 0, PION_WIN_OPS_E_OS, (int64_t)(int32_t)0x80004005u));
+    CHECK(prop_is(0, 1, 0x80004002u, vt_empty, 0, PION_WIN_OPS_E_OS, (int64_t)(int32_t)0x80004002u));
+    CHECK(prop_is(0, 1, 0x80030002u, vt_empty, 0, PION_WIN_OPS_E_NOT_FOUND, (int64_t)(int32_t)0x80030002u));
+    // Successful reads: only a VT_LPWSTR with a string is read; VT_EMPTY and other types are "".
+    CHECK(prop_is(0, 1, 0, vt_lpwstr, 1, PION_WIN_OPS_PROP_STORE_READ, 0));
+    CHECK(prop_is(0, 1, 1, vt_lpwstr, 1, PION_WIN_OPS_PROP_STORE_READ, 0)); // S_FALSE
+    CHECK(prop_is(0, 1, 0, vt_lpwstr, 0, PION_WIN_OPS_PROP_STORE_EMPTY, 0));
+    CHECK(prop_is(0, 1, 0, vt_empty, 0, PION_WIN_OPS_PROP_STORE_EMPTY, 0));
+    CHECK(prop_is(0, 1, 0, vt_empty, 1, PION_WIN_OPS_PROP_STORE_EMPTY, 0));
+    CHECK(prop_is(0, 1, 0, vt_i4, 1, PION_WIN_OPS_PROP_STORE_EMPTY, 0));
+    CHECK(prop_is(0, 1, 0, vt_bstr, 1, PION_WIN_OPS_PROP_STORE_EMPTY, 0));
+    CHECK(prop_is(0, 1, 0, vt_lpstr, 1, PION_WIN_OPS_PROP_STORE_EMPTY, 0));
+    CHECK(prop_is(0, 1, 0, vt_lpwstr | 0x1000u, 1, PION_WIN_OPS_PROP_STORE_EMPTY, 0)); // VT_VECTOR
+}
+
 static int shell_is(int64_t rc, int32_t want_status, int64_t want_code) {
     int32_t st = 99;
     int64_t code = -99;
@@ -2047,6 +2082,7 @@ int main(void) {
     test_v2_entry_points();
     test_missing_hr();
     test_classify_shell_execute();
+    test_classify_prop_store();
     test_pack_shortcut();
     test_v3_entry_points();
     test_mutex_table();

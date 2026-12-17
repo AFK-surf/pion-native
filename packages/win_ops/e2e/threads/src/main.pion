@@ -18,8 +18,9 @@
 ///|      `exe`, `cmdline`, shortcut fields, `shell_open` target, message box text) answering the
 ///|      exact `InvalidInput`, then off Windows
 ///|      `Unsupported` for valid calls; on Windows only harmless reads: the raw command line, the
-///|      system directory, a missing shortcut and a missing program (`NotFound`, nothing started),
-///|      never a process, a shortcut, a shell verb or a message box.
+///|      system directory and a missing shortcut (`NotFound`); `spawn_raw_cmdline` only with
+///|      arguments it refuses before any OS call, so never a process, a shortcut, a shell verb or
+///|      a message box.
 ///| Exits 0 when every call answered as expected.
 ///|
 ///|   pionc run packages/win_ops/e2e/threads
@@ -182,11 +183,11 @@ fn v3_check(t : Int, it : Int, windows : Bool) -> Bool {
           Ok(d) => d.length() > 3
           Err(_) => false
         }
+        // `spawn_raw_cmdline` is never called with valid arguments here: whatever path it got, a
+        // file placed there would be started.
         let missing_lnk = "C:\\pion-win-ops-e2e-missing-" + t.to_string() + "\\x.lnk"
-        let missing_exe = "C:\\pion-win-ops-e2e-missing-" + t.to_string() + "\\x.exe"
         line && sys &&
-        expect_err(win_ops::read_shortcut(missing_lnk), win_ops::WinOpsError::NotFound(missing_lnk)) &&
-        expect_err(win_ops::spawn_raw_cmdline(missing_exe, "x", 0L), win_ops::WinOpsError::NotFound(missing_exe))
+        expect_err(win_ops::read_shortcut(missing_lnk), win_ops::WinOpsError::NotFound(missing_lnk))
       } else {
         expect_err(win_ops::raw_command_line(), unsupported) &&
         expect_err(win_ops::system_directory(), unsupported) &&

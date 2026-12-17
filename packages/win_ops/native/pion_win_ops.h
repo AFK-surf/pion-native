@@ -452,8 +452,9 @@ int32_t pion_win_ops_wait_pid_exit_code(int32_t pid, int64_t timeout_ms, int64_t
 uint8_t *pion_win_ops_raw_command_line(int64_t *out_len, int32_t *out_status, int64_t *out);
 
 // `CreateProcessW(exe, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, ..)`: `exe` is required (it is
-// not searched on PATH), `cmdline` may be empty (NULL is passed) and holds at most
-// PION_WIN_OPS_MAX_CMDLINE UTF-16 code units; it goes in a writable copy. The thread handle is
+// not searched on PATH), a non-empty `cmdline` is passed exactly as given (in a writable copy) as
+// `lpCommandLine`; an empty one passes NULL, and Windows then uses `exe` as the command line. It
+// holds at most PION_WIN_OPS_MAX_CMDLINE UTF-16 code units. The thread handle is
 // closed at once. `wait_ms` <= 0 returns without waiting; > 0 waits on the process handle (slices
 // of at most 0xFFFFFFFE ms, never INFINITE). `out` holds 3 values: 0 with out[0] = the process id,
 // out[1] = 1 and out[2] = the exit code (a DWORD, zero-extended) when it exited within `wait_ms`,
@@ -476,7 +477,9 @@ int32_t pion_win_ops_create_shortcut(const uint8_t *lnk_path, int64_t lnk_path_l
 
 // Reads a `.lnk` shortcut (`IPersistFile::Load(full path, STGM_READ)`, then `GetPath(SLGP_RAWPATH)`
 // / `GetWorkingDirectory` / `GetArguments` / `GetIconLocation` / `GetDescription` into a 32768-unit
-// buffer and `PKEY_AppUserModel_ID` when it is a `VT_LPWSTR`, else ""). Returns the shortcut record
+// buffer and `PKEY_AppUserModel_ID` when it is a `VT_LPWSTR`, else ""; a property store that
+// cannot be queried or read for any reason but E_NOINTERFACE is an error at STAGE_PROPERTY_STORE,
+// see `pion_win_ops_classify_prop_store_hr`). Returns the shortcut record
 // (see `pion_win_ops_pack_shortcut`) or NULL with `*out_status` < 0; a missing file (see
 // `pion_win_ops_is_missing_hr`) is NOT_FOUND.
 uint8_t *pion_win_ops_read_shortcut(const uint8_t *lnk_path, int64_t lnk_path_len, int64_t *out_len,
@@ -493,6 +496,22 @@ uint8_t *pion_win_ops_pack_shortcut(const uint16_t *const fields[6], const int64
 // ERROR_PATH_NOT_FOUND (raw or HRESULT_FROM_WIN32), STG_E_FILENOTFOUND (0x80030002) or
 // STG_E_PATHNOTFOUND (0x80030003). Pure.
 int32_t pion_win_ops_is_missing_hr(uint32_t code);
+
+// What `pion_win_ops_read_shortcut` does with the AppUserModelID property (non-negative results).
+#define PION_WIN_OPS_PROP_STORE_EMPTY 0 // no value: ""
+#define PION_WIN_OPS_PROP_STORE_READ 1  // a VT_LPWSTR with a string: read it
+
+// Classifies the `IPropertyStore` read of `pion_win_ops_read_shortcut`: `qi_hr` is the result of
+// `QueryInterface(IID_IPropertyStore)` and `has_store` whether it gave an interface; `get_hr`,
+// `vt` and `has_str` (`pwszVal != NULL`) describe `GetValue(PKEY_AppUserModel_ID)` and are read
+// only when the interface was obtained. E_NOINTERFACE is PROP_STORE_EMPTY (the link has no
+// property store); any other failed `qi_hr` or `get_hr` is an error status (NOMEM for
+// E_OUTOFMEMORY, NOT_FOUND for a missing file, else OS) with `*out_code` = that HRESULT
+// sign-extended, and a success without an interface is OS with E_FAIL. A successful read is
+// PROP_STORE_READ for a VT_LPWSTR with a string and PROP_STORE_EMPTY for VT_EMPTY or any other
+// type. `*out_code` = 0 unless an error is returned. Pure.
+int32_t pion_win_ops_classify_prop_store_hr(uint32_t qi_hr, int32_t has_store, uint32_t get_hr, uint32_t vt,
+                                            int32_t has_str, int64_t *out_code);
 
 // `ShellExecuteW(NULL, "open", target, NULL, NULL, SW_SHOWNORMAL)` (COM initialized as above).
 int32_t pion_win_ops_shell_open(const uint8_t *target, int64_t target_len, int64_t *out);

@@ -2615,6 +2615,48 @@ int32_t pion_win_ops_is_missing_hr(uint32_t code) {
     return win32_missing(code) || code == WO_STG_E_FILENOTFOUND || code == WO_STG_E_PATHNOTFOUND;
 }
 
+#define WO_E_NOINTERFACE 0x80004002u
+#define WO_E_FAIL 0x80004005u
+#define WO_VT_LPWSTR 31u
+
+#if defined(_WIN32)
+_Static_assert((uint32_t)E_NOINTERFACE == WO_E_NOINTERFACE, "E_NOINTERFACE");
+_Static_assert((uint32_t)E_FAIL == WO_E_FAIL, "E_FAIL");
+_Static_assert(VT_LPWSTR == WO_VT_LPWSTR, "VT_LPWSTR");
+#endif
+
+// The status of a failed HRESULT (or Win32 code): NOMEM for E_OUTOFMEMORY /
+// ERROR_NOT_ENOUGH_MEMORY (8) / ERROR_OUTOFMEMORY (14), NOT_FOUND for a missing file or
+// directory, otherwise OS.
+static int32_t hr_status(uint32_t code) {
+    uint32_t w = win32_of(code);
+    if (code == 0x8007000Eu || w == 8u || w == 14u) {
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    return pion_win_ops_is_missing_hr(code) ? PION_WIN_OPS_E_NOT_FOUND : PION_WIN_OPS_E_OS;
+}
+
+int32_t pion_win_ops_classify_prop_store_hr(uint32_t qi_hr, int32_t has_store, uint32_t get_hr, uint32_t vt,
+                                            int32_t has_str, int64_t *out_code) {
+    *out_code = 0;
+    if ((int32_t)qi_hr < 0) {
+        if (qi_hr == WO_E_NOINTERFACE) {
+            return PION_WIN_OPS_PROP_STORE_EMPTY; // the link has no property store
+        }
+        *out_code = sext32(qi_hr);
+        return hr_status(qi_hr);
+    }
+    if (!has_store) {
+        *out_code = sext32(WO_E_FAIL); // success without an interface
+        return PION_WIN_OPS_E_OS;
+    }
+    if ((int32_t)get_hr < 0) {
+        *out_code = sext32(get_hr);
+        return hr_status(get_hr);
+    }
+    return vt == WO_VT_LPWSTR && has_str ? PION_WIN_OPS_PROP_STORE_READ : PION_WIN_OPS_PROP_STORE_EMPTY;
+}
+
 void pion_win_ops_classify_shell_execute(int64_t rc, int32_t *out_status, int64_t *out_code) {
     if (rc > 32) {
         *out_status = PION_WIN_OPS_OK;
@@ -2705,11 +2747,7 @@ static int32_t hr_fail(int64_t *out, HRESULT hr, int32_t stage) {
     uint32_t code = (uint32_t)hr;
     out[0] = sext32(code);
     out[1] = stage;
-    uint32_t w = win32_of(code);
-    if (code == 0x8007000Eu || w == ERROR_NOT_ENOUGH_MEMORY || w == ERROR_OUTOFMEMORY) {
-        return PION_WIN_OPS_E_NOMEM;
-    }
-    return pion_win_ops_is_missing_hr(code) ? PION_WIN_OPS_E_NOT_FOUND : PION_WIN_OPS_E_OS;
+    return hr_status(code);
 }
 
 // Enters a single-threaded apartment on this thread. `*need_uninit` = 1 when this call must be
@@ -2799,7 +2837,8 @@ int32_t pion_win_ops_spawn_raw_cmdline(const uint8_t *exe, int64_t exe_len, cons
     return PION_WIN_OPS_E_UNSUPPORTED;
 #else
     wchar_t *w_exe = wide(exe, exe_len);
-    // `CreateProcessW` may write into `lpCommandLine`: `wide` gives a writable heap copy.
+    // A non-empty `cmdline` is passed as `lpCommandLine` exactly as given, in a writable heap copy
+    // (`CreateProcessW` may write into it); an empty one passes NULL: Windows then uses `exe`.
     wchar_t *w_cmd = cmdline_len > 0 ? wide(cmdline, cmdline_len) : NULL;
     if (w_exe == NULL || (cmdline_len > 0 && w_cmd == NULL)) {
         free(w_exe);
@@ -2984,7 +3023,8 @@ done:
 }
 
 #if defined(_WIN32)
-// Getter buffer: 32768 units, so no path or argument string is cut at MAX_PATH.
+// Getter buffer: 32768 UTF-16 code units for every getter. The bridge imposes no MAX_PATH limit,
+// but `IShellLinkW::GetPath` itself is still bounded by the Windows Shell's MAX_PATH.
 #define WO_LNK_CAP 32768
 #endif
 
@@ -3078,12 +3118,33 @@ uint8_t *pion_win_ops_read_shortcut(const uint8_t *lnk_path, int64_t lnk_path_le
         field[i][WO_LNK_CAP - 1] = 0;
         units[i] = (int64_t)wcslen(field[i]);
     }
+    // Only E_NOINTERFACE means "no property store, no AppUserModelID"; any other failure of the
+    // QueryInterface or the GetValue (E_OUTOFMEMORY, ...) is an error, never an empty value.
     hr = sl->lpVtbl->QueryInterface(sl, &WO_IID_IPropertyStore, (void **)&ps);
-    if (SUCCEEDED(hr) && ps != NULL) {
+    int64_t ps_code = 0;
+    int32_t ps_st = pion_win_ops_classify_prop_store_hr((uint32_t)hr, ps != NULL, 0, 0, 0, &ps_code);
+    if (FAILED(hr) || ps == NULL) {
+        ps = NULL;
+        if (ps_st < 0) {
+            out[0] = ps_code;
+            out[1] = PION_WIN_OPS_STAGE_PROPERTY_STORE;
+            st = ps_st;
+            goto done;
+        }
+    } else {
         PROPVARIANT pv;
         PropVariantInit(&pv);
         hr = ps->lpVtbl->GetValue(ps, &WO_PKEY_AppUserModel_ID, &pv);
-        if (SUCCEEDED(hr) && pv.vt == VT_LPWSTR && pv.pwszVal != NULL) {
+        ps_st = pion_win_ops_classify_prop_store_hr(S_OK, 1, (uint32_t)hr, (uint32_t)pv.vt, pv.pwszVal != NULL,
+                                                    &ps_code);
+        if (ps_st < 0) {
+            PropVariantClear(&pv); // GetValue may leave a partial value behind
+            out[0] = ps_code;
+            out[1] = PION_WIN_OPS_STAGE_PROPERTY_STORE;
+            st = ps_st;
+            goto done;
+        }
+        if (ps_st == PION_WIN_OPS_PROP_STORE_READ) { // VT_LPWSTR with a string; VT_EMPTY / other: ""
             size_t n = wcslen(pv.pwszVal);
             if (n > PION_WIN_OPS_MAX_UTF16) {
                 st = os_fail(out, ERROR_INVALID_DATA, PION_WIN_OPS_STAGE_PROPERTY_STORE);
@@ -3101,8 +3162,6 @@ uint8_t *pion_win_ops_read_shortcut(const uint8_t *lnk_path, int64_t lnk_path_le
         if (st != PION_WIN_OPS_OK) {
             goto done;
         }
-    } else {
-        ps = NULL; // no property store: no AppUserModelID
     }
     {
         const uint16_t *const cf[6] = {(const uint16_t *)field[0], (const uint16_t *)field[1],

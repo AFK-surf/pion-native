@@ -1,0 +1,6 @@
+[package]
+name = "win_ops_e2e_threads"
+version = "0.1.0"
+
+[dependencies]
+win_ops = { path = "../.." }

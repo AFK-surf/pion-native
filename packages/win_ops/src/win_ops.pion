@@ -1,0 +1,534 @@
+// Generic Windows OS primitives for Pion (`native/pion_win_ops.c`):
+//
+//   - `verify_authenticode`: verify the Authenticode signature of a PE file (`WinVerifyTrust`,
+//     no UI) and read the identity of its signer (leaf certificate SHA-1 / SHA-256, subject
+//     fields, whether a valid timestamp countersignature is present), taken from the verified
+//     state itself, never from a second open of the path.
+//   - `run_elevated`: run a program elevated through UAC (`ShellExecuteExW` "runas") and wait for
+//     its exit code.
+//   - `quote_windows_args`: quote an argument list into one command line that
+//     `CommandLineToArgvW` / the Microsoft C runtime split back exactly (every platform).
+//
+// Every other platform validates the arguments exactly as Windows does and returns
+// `Err(Unsupported)` with no side effect. The bridge is stateless: no handle, no global state,
+// every value here is an immutable `Send` value, and every function is safe to call from any
+// number of threads at once.
+
+extern "C" fn pion_win_ops_supported() -> Int
+extern "C" fn pion_win_ops_check_text(s : Ptr, len : Int64, required : Int, max_utf16 : Int64) -> Int
+extern "C" fn pion_win_ops_free(p : Ptr) -> Unit
+extern "C" fn pion_win_ops_verify_authenticode(
+  path : Ptr,
+  path_len : Int64,
+  check_revocation : Int,
+  allow_network : Int,
+  out_len : Ptr,
+  out_status : Ptr,
+  out : Ptr,
+) -> Ptr
+extern "C" fn pion_win_ops_run_elevated(
+  exe : Ptr,
+  exe_len : Int64,
+  args : Ptr,
+  args_len : Int64,
+  dir : Ptr,
+  dir_len : Int64,
+  timeout_ms : Int64,
+  show_window : Int,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_quote_args(
+  args : Ptr,
+  args_len : Int64,
+  out_len : Ptr,
+  out_status : Ptr,
+  out_reason : Ptr,
+) -> Ptr
+
+/// Longest path, program, working directory or quoted argument string, in UTF-16 code units.
+pub let MAX_UTF16 : Int = 32767
+
+let E_UNSUPPORTED : Int = -1
+let E_INVALID_INPUT : Int = -2
+let E_NOT_FOUND : Int = -3
+let E_CANCELLED : Int = -4
+let E_TIMEOUT : Int = -5
+let E_NOT_SIGNED : Int = -6
+let E_UNTRUSTED : Int = -7
+let E_OS : Int = -8
+let E_NOMEM : Int = -9
+
+let FIELD_PATH : Int = 1
+let FIELD_EXE : Int = 2
+let FIELD_ARGS : Int = 3
+let FIELD_DIR : Int = 4
+let FIELD_RECORD : Int = 5
+
+let TAG_COUNT : Int = 8
+
+// ERROR_INVALID_DATA / ERROR_NOT_ENOUGH_MEMORY.
+let OS_INVALID_DATA : Int64 = 13L
+let OS_NOMEM : Int64 = 8L
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// A win_ops failure.
+#derive(Eq)
+pub enum WinOpsError {
+  /// Not Windows (returned only after the arguments were found valid; nothing happened).
+  Unsupported
+  /// An empty path or program, a NUL byte, invalid UTF-8, or a value over `MAX_UTF16` UTF-16
+  /// code units (the text says which argument and why).
+  InvalidInput(String)
+  /// The file, program or working directory does not exist (the text names the path given).
+  NotFound(String)
+  /// The user declined the UAC prompt (`ERROR_CANCELLED`).
+  Cancelled
+  /// The elevated program was still running when the timeout expired (it keeps running).
+  Timeout
+  /// The file carries no Authenticode signature (`TRUST_E_NOSIGNATURE`).
+  NotSigned
+  /// Signature, certificate chain, hash, validity period or revocation check failed: the exact
+  /// `WinVerifyTrust` status (a sign-extended `LONG`, e.g. `TRUST_E_BAD_DIGEST`) and its meaning.
+  Untrusted(Int64, String)
+  /// Any other OS failure: the `GetLastError()` code or `HRESULT` and the call that failed.
+  OsError(Int64, String)
+}
+
+fn hex32(v : Int64) -> String {
+  let digits = "0123456789abcdef".to_bytes()
+  let sb = StringBuilder()
+  sb.write_string("0x")
+  let mut shift = 28L
+  while shift >= 0L {
+    sb.write_byte(digits[((v >> shift) & 15L).to_int()])
+    shift = shift - 4L
+  }
+  sb.to_string()
+}
+
+fn field_name(field : Int) -> String {
+  if field == FIELD_PATH {
+    "path"
+  } else if field == FIELD_EXE {
+    "exe_path"
+  } else if field == FIELD_ARGS {
+    "an argument"
+  } else if field == FIELD_DIR {
+    "working_dir"
+  } else {
+    "a signer certificate name"
+  }
+}
+
+fn kind_text(kind : Int) -> String {
+  if kind == 1 {
+    "is empty"
+  } else if kind == 2 {
+    "contains a NUL byte"
+  } else if kind == 3 {
+    "is not valid Unicode text"
+  } else if kind == 4 {
+    "is too long (over " + MAX_UTF16.to_string() + " UTF-16 code units)"
+  } else {
+    "is malformed"
+  }
+}
+
+fn reason_error(reason : Int64) -> WinOpsError {
+  let field = (reason / 16L).to_int()
+  let kind = (reason % 16L).to_int()
+  if field == FIELD_RECORD {
+    // Not the caller's input: the certificate carries a name the bridge refuses to pass on.
+    return WinOpsError::OsError(OS_INVALID_DATA, field_name(field) + " " + kind_text(kind))
+  }
+  WinOpsError::InvalidInput(field_name(field) + " " + kind_text(kind))
+}
+
+/// The meaning of a `WinVerifyTrust` status.
+pub fn trust_status_text(status : Int64) -> String {
+  let s = status & 0xFFFFFFFFL
+  if s == 0L {
+    "trusted"
+  } else if s == 0x800B0100L {
+    "TRUST_E_NOSIGNATURE: no signature"
+  } else if s == 0x80096010L {
+    "TRUST_E_BAD_DIGEST: the file does not match its signature"
+  } else if s == 0x800B0111L {
+    "TRUST_E_EXPLICIT_DISTRUST: the signer or a certificate is explicitly distrusted"
+  } else if s == 0x800B0004L {
+    "TRUST_E_SUBJECT_NOT_TRUSTED: not trusted by local policy"
+  } else if s == 0x800B0003L {
+    "TRUST_E_SUBJECT_FORM_UNKNOWN: the file format cannot be verified"
+  } else if s == 0x800B0001L {
+    "TRUST_E_PROVIDER_UNKNOWN: no trust provider for this file"
+  } else if s == 0x800B010BL {
+    "TRUST_E_FAIL: generic trust failure"
+  } else if s == 0x80096005L {
+    "TRUST_E_TIME_STAMP: the timestamp signature or certificate is invalid"
+  } else if s == 0x80096019L {
+    "TRUST_E_BASIC_CONSTRAINTS: invalid basic constraints in the chain"
+  } else if s == 0x800B0101L {
+    "CERT_E_EXPIRED: a certificate is expired or not yet valid"
+  } else if s == 0x800B0109L {
+    "CERT_E_UNTRUSTEDROOT: the chain ends in an untrusted root"
+  } else if s == 0x800B010DL {
+    "CERT_E_UNTRUSTEDTESTROOT: the chain ends in a test root"
+  } else if s == 0x800B010AL {
+    "CERT_E_CHAINING: the certificate chain could not be built"
+  } else if s == 0x800B010CL {
+    "CERT_E_REVOKED: a certificate in the chain was revoked"
+  } else if s == 0x800B010EL {
+    "CERT_E_REVOCATION_FAILURE: revocation could not be checked"
+  } else if s == 0x80092013L {
+    "CRYPT_E_REVOCATION_OFFLINE: the revocation server was offline"
+  } else if s == 0x80092012L {
+    "CRYPT_E_NO_REVOCATION_CHECK: the revocation function cannot check the certificate"
+  } else if s == 0x800B0110L {
+    "CERT_E_WRONG_USAGE: a certificate is not valid for code signing"
+  } else if s == 0x80092026L {
+    "CRYPT_E_SECURITY_SETTINGS: blocked by local security settings"
+  } else if s == 0x80092003L {
+    "CRYPT_E_FILE_ERROR: the file could not be read"
+  } else {
+    "WinVerifyTrust failed with " + hex32(s)
+  }
+}
+
+fn stage_name(stage : Int64) -> String {
+  if stage == 1L {
+    "ShellExecuteExW"
+  } else if stage == 2L {
+    "ShellExecuteExW returned no process handle"
+  } else if stage == 3L {
+    "WaitForSingleObject"
+  } else if stage == 4L {
+    "GetExitCodeProcess"
+  } else if stage == 5L {
+    "WinVerifyTrust"
+  } else if stage == 6L {
+    "WTHelperProvDataFromStateData / WTHelperGetProvSignerFromChain / WTHelperGetProvCertFromChain"
+  } else if stage == 7L {
+    "CertGetNameStringW / CertNameToStrW"
+  } else {
+    "win_ops"
+  }
+}
+
+fn error_from(status : Int, code : Int64, stage : Int64, what : String) -> WinOpsError {
+  if status == E_UNSUPPORTED {
+    WinOpsError::Unsupported
+  } else if status == E_INVALID_INPUT {
+    reason_error(code)
+  } else if status == E_NOT_FOUND {
+    WinOpsError::NotFound(what)
+  } else if status == E_CANCELLED {
+    WinOpsError::Cancelled
+  } else if status == E_TIMEOUT {
+    WinOpsError::Timeout
+  } else if status == E_NOT_SIGNED {
+    WinOpsError::NotSigned
+  } else if status == E_UNTRUSTED {
+    WinOpsError::Untrusted(code, trust_status_text(code))
+  } else if status == E_NOMEM {
+    WinOpsError::OsError(OS_NOMEM, "out of memory")
+  } else if status == E_OS {
+    WinOpsError::OsError(code, stage_name(stage) + " failed (" + hex32(code) + ")")
+  } else {
+    WinOpsError::OsError(OS_INVALID_DATA, "unexpected win_ops status " + status.to_string())
+  }
+}
+
+/// Human-readable description.
+pub fn WinOpsError::message(self : WinOpsError) -> String {
+  match self {
+    Unsupported => "not supported on this platform (Windows only)"
+    InvalidInput(why) => "invalid input: " + why
+    NotFound(path) => "not found: " + path
+    Cancelled => "the user cancelled the elevation prompt"
+    Timeout => "timed out waiting for the elevated process"
+    NotSigned => "the file is not signed"
+    Untrusted(code, why) => "untrusted signature (" + hex32(code) + "): " + why
+    OsError(code, why) => "OS error " + code.to_string() + ": " + why
+  }
+}
+
+/// `message()`; lets `?` turn a `WinOpsError` into a `String` error.
+#into
+pub fn WinOpsError::to_string(self : WinOpsError) -> String {
+  self.message()
+}
+
+/// True on Windows, where the OS entry points do something.
+pub fn is_supported() -> Bool {
+  pion_win_ops_supported() == 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// Authenticode
+// ---------------------------------------------------------------------------------------------
+
+/// How `verify_authenticode_with_options` checks revocation.
+pub val struct AuthenticodeOptions {
+  /// Check every certificate of the chain for revocation (`WTD_REVOKE_WHOLECHAIN` +
+  /// `WTD_REVOCATION_CHECK_CHAIN`); false: `WTD_REVOKE_NONE` / `WTD_REVOCATION_CHECK_NONE`.
+  pub check_revocation : Bool
+  /// Fetch CRLs / OCSP responses over the network; false: cached data only
+  /// (`WTD_CACHE_ONLY_URL_RETRIEVAL`), so an uncached revocation status is an `Untrusted` error.
+  pub allow_network : Bool
+}
+
+/// Revocation checked for the whole chain, network allowed.
+pub fn AuthenticodeOptions::default() -> AuthenticodeOptions {
+  AuthenticodeOptions::{ check_revocation: true, allow_network: true }
+}
+
+/// Revocation checked from cached data only (no network access).
+pub fn AuthenticodeOptions::offline() -> AuthenticodeOptions {
+  AuthenticodeOptions::{ check_revocation: true, allow_network: false }
+}
+
+/// The verified signer of a file: its leaf (signing) certificate.
+#derive(Eq)
+pub struct AuthenticodeSigner {
+  /// SHA-1 of the certificate's DER encoding (40 lowercase hex digits; the Windows thumbprint).
+  pub sha1_hex : String
+  /// SHA-256 of the certificate's DER encoding (64 lowercase hex digits).
+  pub sha256_hex : String
+  /// Subject CN ("" when absent).
+  pub common_name : String
+  /// Subject O ("" when absent).
+  pub organization : String
+  /// Subject L ("" when absent).
+  pub locality : String
+  /// Subject C ("" when absent).
+  pub country : String
+  /// The whole subject DN (`CertNameToStrW(CERT_X500_NAME_STR)`).
+  pub subject : String
+  /// A timestamp countersignature (Authenticode or RFC 3161) is present and was verified.
+  pub timestamped : Bool
+  /// The `WinVerifyTrust` status (0: trusted).
+  pub trust_status : Int64
+}
+
+fn rd_u32(b : Bytes, at : Int) -> Int64 {
+  b[at].to_int().to_int64() | (b[at + 1].to_int().to_int64() << 8) | (b[at + 2].to_int().to_int64() << 16) |
+  (b[at + 3].to_int().to_int64() << 24)
+}
+
+fn is_lower_hex(s : String, n : Int) -> Bool {
+  let b = s.to_bytes()
+  if b.length() != n {
+    return false
+  }
+  for i in 0..<n {
+    let c = b[i].to_int()
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+// Decodes a signer record (`tag:u8 len:u32le value`, tags 1..8 once each, in order).
+fn decode_signer(rec : Bytes, trust_status : Int64) -> Result[AuthenticodeSigner, WinOpsError] {
+  let bad = WinOpsError::OsError(OS_INVALID_DATA, "malformed signer record")
+  let vals : Array[String] = []
+  let mut pos = 0
+  let mut stamp = false
+  for want in 1..<(TAG_COUNT + 1) {
+    if rec.length() - pos < 5 || rec[pos].to_int() != want {
+      return Err(bad)
+    }
+    let n = rd_u32(rec, pos + 1)
+    if n > (rec.length() - pos - 5).to_int64() {
+      return Err(bad)
+    }
+    let start = pos + 5
+    let end = start + n.to_int()
+    if want == TAG_COUNT {
+      if n != 1L || rec[start].to_int() > 1 {
+        return Err(bad)
+      }
+      stamp = rec[start].to_int() == 1
+    } else {
+      let piece = rec.slice(start, end)
+      // The bridge's own validator: UTF-8, no NUL.
+      let kind = pion_win_ops_check_text(bytes_data_ptr(piece), piece.length().to_int64(), 0, 1099511627776L)
+      let _ = piece.length()
+      if kind != 0 {
+        return Err(bad)
+      }
+      let sb = StringBuilder::with_capacity(piece.length())
+      sb.write_bytes(piece)
+      vals.push(sb.to_string())
+    }
+    pos = end
+  }
+  if pos != rec.length() || !is_lower_hex(vals[0], 40) || !is_lower_hex(vals[1], 64) {
+    return Err(bad)
+  }
+  Ok(AuthenticodeSigner::{
+    sha1_hex: vals[0],
+    sha256_hex: vals[1],
+    common_name: vals[2],
+    organization: vals[3],
+    locality: vals[4],
+    country: vals[5],
+    subject: vals[6],
+    timestamped: stamp,
+    trust_status,
+  })
+}
+
+/// `verify_authenticode_with_options(path, AuthenticodeOptions::default())`.
+pub fn verify_authenticode(path : String) -> Result[AuthenticodeSigner, WinOpsError] {
+  verify_authenticode_with_options(path, AuthenticodeOptions::default())
+}
+
+/// Verifies the Authenticode signature of the PE file at `path` with no UI and returns its
+/// signer. `Err(NotSigned)` for an unsigned file, `Err(Untrusted(status, why))` for any failed
+/// signature / chain / hash / validity / revocation check, `Err(NotFound(path))` for a missing
+/// file; off Windows `Err(Unsupported)` once `path` is valid.
+pub fn verify_authenticode_with_options(
+  path : String,
+  opts : AuthenticodeOptions,
+) -> Result[AuthenticodeSigner, WinOpsError] {
+  let outs = ptr_alloc(32L)
+  ptr_write_i64(outs, 0L, 0L)
+  ptr_write_i64(outs, 8L, 0L)
+  ptr_write_i64(outs, 16L, 0L)
+  ptr_write_i64(outs, 24L, 0L)
+  let p = pion_win_ops_verify_authenticode(
+    str_data_ptr(path),
+    path.length().to_int64(),
+    if opts.check_revocation { 1 } else { 0 },
+    if opts.allow_network { 1 } else { 0 },
+    outs,
+    ptr_offset(outs, 8L),
+    ptr_offset(outs, 16L),
+  )
+  let _ = path.length()
+  let n = ptr_read_i64(outs, 0L)
+  let st = ptr_read_i32(outs, 8L)
+  let code = ptr_read_i64(outs, 16L)
+  let stage = ptr_read_i64(outs, 24L)
+  ptr_free(outs)
+  if ptr_is_null(p) {
+    return Err(error_from(if st < 0 { st } else { E_OS }, code, stage, path))
+  }
+  let rec = bytes_from_ptr(p, n.to_int())
+  pion_win_ops_free(p)
+  decode_signer(rec, code)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Elevation and argument quoting
+// ---------------------------------------------------------------------------------------------
+
+/// How `run_elevated_with_options` starts and waits for the program.
+pub val struct ElevateOptions {
+  /// Working directory of the program ("": the shell's default).
+  pub working_dir : String
+  /// Longest wait in milliseconds (< 0: forever; 0: only check whether it already exited).
+  pub timeout_ms : Int64
+  /// `SW_SHOWNORMAL` when true, `SW_HIDE` when false.
+  pub show_window : Bool
+}
+
+/// No working directory, no timeout, hidden window.
+pub fn ElevateOptions::default() -> ElevateOptions {
+  ElevateOptions::{ working_dir: "", timeout_ms: -1L, show_window: false }
+}
+
+// `len:u32le bytes` per argument.
+fn encode_args(args : Array[String]) -> Bytes {
+  let mut total = 0
+  for a in args {
+    total = total + 4 + a.length()
+  }
+  let out = Bytes::new(total)
+  let mut pos = 0
+  for a in args {
+    let b = a.to_bytes()
+    let n = b.length()
+    out[pos] = (n & 255).to_byte()
+    out[pos + 1] = ((n >> 8) & 255).to_byte()
+    out[pos + 2] = ((n >> 16) & 255).to_byte()
+    out[pos + 3] = ((n >> 24) & 255).to_byte()
+    for i in 0..<n {
+      out[pos + 4 + i] = b[i]
+    }
+    pos = pos + 4 + n
+  }
+  out
+}
+
+/// Quotes `args` into one command line that `CommandLineToArgvW` and the Microsoft C runtime
+/// split back into exactly `args` (spaces, tabs, quotes and trailing backslashes handled; empty
+/// arguments kept). `Err(InvalidInput)` for a NUL byte, invalid UTF-8 or a result over
+/// `MAX_UTF16` UTF-16 code units. Pure: the same on every platform.
+pub fn quote_windows_args(args : Array[String]) -> Result[String, WinOpsError] {
+  let blob = encode_args(args)
+  let outs = ptr_alloc(24L)
+  ptr_write_i64(outs, 0L, 0L)
+  ptr_write_i64(outs, 8L, 0L)
+  ptr_write_i64(outs, 16L, 0L)
+  let p = pion_win_ops_quote_args(bytes_data_ptr(blob), blob.length().to_int64(), outs, ptr_offset(outs, 8L), ptr_offset(outs, 16L))
+  let _ = blob.length()
+  let n = ptr_read_i64(outs, 0L)
+  let st = ptr_read_i32(outs, 8L)
+  let reason = ptr_read_i64(outs, 16L)
+  ptr_free(outs)
+  if ptr_is_null(p) {
+    return Err(error_from(if st < 0 { st } else { E_OS }, reason, 0L, ""))
+  }
+  let b = bytes_from_ptr(p, n.to_int())
+  pion_win_ops_free(p)
+  let sb = StringBuilder::with_capacity(b.length())
+  sb.write_bytes(b)
+  Ok(sb.to_string())
+}
+
+/// `run_elevated_with_options(exe_path, args, ElevateOptions::default())`.
+pub fn run_elevated(exe_path : String, args : Array[String]) -> Result[Int, WinOpsError] {
+  run_elevated_with_options(exe_path, args, ElevateOptions::default())
+}
+
+/// Runs `exe_path` with `args` elevated through UAC (`ShellExecuteExW` "runas", no error UI)
+/// and returns its exit code (a DWORD as a 32-bit `Int`, so NTSTATUS codes are negative).
+/// `Err(Cancelled)` when the user declines the prompt, `Err(Timeout)` when it is still running
+/// after `timeout_ms` (it is left running), `Err(NotFound(exe_path))` when the program or the
+/// working directory does not exist; off Windows `Err(Unsupported)` once every argument is valid.
+pub fn run_elevated_with_options(
+  exe_path : String,
+  args : Array[String],
+  opts : ElevateOptions,
+) -> Result[Int, WinOpsError] {
+  let blob = encode_args(args)
+  let dir = opts.working_dir
+  let outs = ptr_alloc(16L)
+  ptr_write_i64(outs, 0L, 0L)
+  ptr_write_i64(outs, 8L, 0L)
+  let st = pion_win_ops_run_elevated(
+    str_data_ptr(exe_path),
+    exe_path.length().to_int64(),
+    bytes_data_ptr(blob),
+    blob.length().to_int64(),
+    str_data_ptr(dir),
+    dir.length().to_int64(),
+    opts.timeout_ms,
+    if opts.show_window { 1 } else { 0 },
+    outs,
+  )
+  let _ = exe_path.length() + blob.length() + dir.length()
+  let code = ptr_read_i64(outs, 0L)
+  let stage = ptr_read_i64(outs, 8L)
+  ptr_free(outs)
+  if st == 0 {
+    return Ok(code.to_int())
+  }
+  Err(error_from(st, code, stage, exe_path))
+}

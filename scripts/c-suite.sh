@@ -14,7 +14,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback zstd"}
+PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback zstd win_ops"}
 
 OS=$(uname -s)
 if [ "$OS" = Darwin ]; then

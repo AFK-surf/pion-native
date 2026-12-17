@@ -1,8 +1,11 @@
 // Tests for `packages/win_ops`: error mapping and messages, option defaults, `CommandLineToArgvW`
 // quoting (spaces, tabs, quotes, trailing backslashes, empty arguments, Unicode, refusals),
 // argument validation of `verify_authenticode` / `run_elevated` (empty, NUL, invalid UTF-8,
-// over-long; then `Unsupported` off Windows with no side effect) and the signer record decoder
-// (round trip, wrong order, truncation, bad digests, NUL or invalid UTF-8 in a name).
+// over-long; then `Unsupported` off Windows with no side effect), the signer record decoder
+// (round trip, wrong order, truncation, bad digests, NUL or invalid UTF-8 in a name, the issuer
+// digest) and, for the v0.2.0 entry points, the same validation-then-`Unsupported` contract and
+// every new error's mapping and message. Every assertion holds in `--release` (no
+// `debug_assert`).
 
 fn expect(cond : Bool, msg : String) -> Unit {
   if !cond {
@@ -83,6 +86,8 @@ test "options_defaults" {
   expect(d.check_revocation && d.allow_network, "authenticode default")
   let o = AuthenticodeOptions::offline()
   expect(o.check_revocation && !o.allow_network, "offline")
+  let n = AuthenticodeOptions::no_revocation()
+  expect(!n.check_revocation && !n.allow_network, "no revocation")
   let e = ElevateOptions::default()
   expect(e.working_dir == "" && e.timeout_ms == -1L && !e.show_window, "elevate default")
 }
@@ -221,11 +226,14 @@ fn good_vals() -> Array[Bytes] {
     "US".to_bytes(),
     "CN=Test, O=é".to_bytes(),
     stamp(1),
+    ISSUER.to_bytes(),
   ]
 }
 
+let ISSUER : String = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
 fn tags() -> Array[Int] {
-  [1, 2, 3, 4, 5, 6, 7, 8]
+  [1, 2, 3, 4, 5, 6, 7, 8, 9]
 }
 
 test "signer_record_round_trip" {
@@ -234,14 +242,18 @@ test "signer_record_round_trip" {
   expect(s.common_name == "Test 😀" && s.organization == "Example Ltd." && s.locality == "", "names")
   expect(s.country == "US" && s.subject == "CN=Test, O=é", "country / subject")
   expect(s.timestamped && s.trust_status == 0L, "stamp / status")
+  expect(s.issuer_sha256_hex == ISSUER, "issuer")
   let vals = good_vals()
   vals[7] = stamp(0)
   expect(!ok_or_panic(decode_signer(record(vals, tags()), 0L), "unstamped").timestamped, "not timestamped")
+  let single = good_vals()
+  single[8] = "".to_bytes()
+  expect(ok_or_panic(decode_signer(record(single, tags()), 5L), "chain of one").issuer_sha256_hex == "", "no issuer")
 }
 
 test "signer_record_refusals" {
   let bad = WinOpsError::OsError(13L, "malformed signer record")
-  let swapped = [1, 2, 4, 3, 5, 6, 7, 8]
+  let swapped = [1, 2, 4, 3, 5, 6, 7, 8, 9]
   expect_err(decode_signer(record(good_vals(), swapped), 0L), bad, "order")
   let full = record(good_vals(), tags())
   expect_err(decode_signer(full.slice(0, full.length() - 1), 0L), bad, "truncated value")
@@ -270,6 +282,24 @@ test "signer_record_refusals" {
   let v5 = good_vals()
   v5[7] = stamp(2)
   expect_err(decode_signer(record(v5, tags()), 0L), bad, "stamp flag")
+  // The issuer digest: "" or exactly 64 lowercase hex digits.
+  let v6 = good_vals()
+  v6[8] = ISSUER.replace("a", "A").to_bytes()
+  expect_err(decode_signer(record(v6, tags()), 0L), bad, "uppercase issuer")
+  let v7 = good_vals()
+  v7[8] = SHA1.to_bytes()
+  expect_err(decode_signer(record(v7, tags()), 0L), bad, "short issuer")
+  let v8 = good_vals()
+  v8[8] = (ISSUER + "0").to_bytes()
+  expect_err(decode_signer(record(v8, tags()), 0L), bad, "long issuer")
+  // A v0.1 record (8 tags) is refused: tag 9 is required.
+  let old_vals = good_vals()
+  let _ = old_vals.pop()
+  expect_err(decode_signer(record(old_vals, [1, 2, 3, 4, 5, 6, 7, 8]), 0L), bad, "missing tag 9")
+  // Tag 9 repeated / a tenth entry.
+  let extra = good_vals()
+  extra.push("".to_bytes())
+  expect_err(decode_signer(record(extra, [1, 2, 3, 4, 5, 6, 7, 8, 9, 9]), 0L), bad, "tag 9 twice")
 }
 
 test "argument_lists_refused_before_allocation" {
@@ -307,4 +337,169 @@ test "signer_name_limit_message" {
     reason_error(83L) == WinOpsError::OsError(13L, "a signer certificate name is not valid Unicode text"),
     "record utf",
   )
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.2.0
+// ---------------------------------------------------------------------------------------------
+
+test "v2_error_messages" {
+  expect(WinOpsError::ReparsePoint("x").message() == "reparse point: x", "reparse")
+  expect(WinOpsError::UnsafeAcl("x").message() == "unsafe ACL: x", "acl")
+  expect(WinOpsError::NonLocalVolume("x").message() == "not on a local fixed volume: x", "non local")
+  expect(WinOpsError::UnsafeAcl("a") != WinOpsError::NonLocalVolume("a"), "distinct")
+  expect(
+    error_from(-10, 1L, 0L, "C:\\d") == WinOpsError::ReparsePoint("C:\\d is a reparse point (symbolic link, junction or mount point)"),
+    "reparse link",
+  )
+  expect(error_from(-10, 2L, 0L, "C:\\f") == WinOpsError::ReparsePoint("C:\\f is not a directory"), "not a dir")
+  expect(
+    error_from(-11, 1L, 18L, "C:\\d") == WinOpsError::UnsafeAcl("C:\\d: the owner is not SYSTEM, Administrators or TrustedInstaller"),
+    "owner",
+  )
+  expect(
+    error_from(-11, 3L, 18L, "p") == WinOpsError::UnsafeAcl("p: a non-administrator is granted more access than the policy allows"),
+    "mask",
+  )
+  expect(
+    error_from(-11, 6L, 13L, "p") == WinOpsError::UnsafeAcl("p: the security descriptor cannot be read (access denied)"),
+    "access denied",
+  )
+  expect(error_from(-11, 4L, 18L, "p").message().contains("CREATOR OWNER"), "creator owner")
+  expect(error_from(-11, 5L, 18L, "p").message().contains("no DACL"), "no dacl")
+  expect(error_from(-11, 2L, 18L, "p").message().contains("neither access-allowed"), "ace type")
+  expect(error_from(-12, 2L, 4L, "Z:\\x") == WinOpsError::NonLocalVolume("Z:\\x is on a drive of type 4, not a fixed disk"), "drive type")
+  expect(error_from(-12, 3L, 0L, "p").message().contains("network redirector"), "redirector")
+  expect(error_from(-12, 1L, 0L, "p").message().contains("UNC"), "unc")
+  expect(
+    error_from(-13, 0L, 0L, "") == WinOpsError::InvalidInput("named mutex handle is invalid or already released"),
+    "bad handle",
+  )
+  expect(
+    error_from(-14, 288L, 12L, "") == WinOpsError::OsError(288L, "ReleaseMutex: mutex is owned by another thread"),
+    "wrong thread",
+  )
+  expect(error_from(-8, 5L, 22L, "k") == WinOpsError::OsError(5L, "RegOpenKeyExW / RegCreateKeyExW failed (0x00000005)"), "stage")
+  expect(error_from(-8, 5L, 26L, "k").message().contains("OpenProcess"), "open process")
+  expect(error_from(-3, 2L, 23L, "HKEY_CURRENT_USER\\S value v") == WinOpsError::NotFound("HKEY_CURRENT_USER\\S value v"), "not found")
+  expect(reason_error((6 * 16 + 4).to_int64()) == invalid("name is too long (over 260 UTF-16 code units)"), "name limit")
+  expect(reason_error((9 * 16 + 4).to_int64()) == invalid("value is too long (over 524287 UTF-16 code units)"), "value limit")
+  expect(reason_error((12 * 16 + 6).to_int64()) == invalid("an option is out of range"), "range")
+}
+
+test "is_admin_known_folder_shell_notify" {
+  if !is_supported() {
+    expect_err(is_admin(), WinOpsError::Unsupported, "is_admin")
+    expect_err(shell_notify_assoc_changed(), WinOpsError::Unsupported, "notify")
+    let all = [
+      KnownFolder::ProgramFiles,
+      KnownFolder::ProgramFilesX64,
+      KnownFolder::ProgramData,
+      KnownFolder::LocalAppData,
+      KnownFolder::Profile,
+      KnownFolder::Desktop,
+      KnownFolder::Programs,
+      KnownFolder::CommonPrograms,
+      KnownFolder::PublicDesktop,
+    ]
+    for f in all {
+      expect_err(known_folder(f), WinOpsError::Unsupported, "known_folder")
+    }
+  }
+  expect(KnownFolder::ProgramData != KnownFolder::Profile, "folder eq")
+  expect(folder_code(KnownFolder::PublicDesktop) == 8, "folder codes")
+}
+
+test "named_mutex_validation" {
+  expect_err(NamedMutex::try_acquire(""), invalid("name is empty"), "empty")
+  expect_err(NamedMutex::try_acquire(with_bytes("Global\\a", [0], "")), invalid("name contains a NUL byte"), "nul")
+  expect_err(NamedMutex::try_acquire(with_bytes("Local\\", [0xFF], "")), invalid("name is not valid Unicode text"), "utf8")
+  expect_err(
+    NamedMutex::try_acquire(repeat("m", 261)),
+    invalid("name is too long (over 260 UTF-16 code units)"),
+    "too long",
+  )
+  expect_err(
+    NamedMutex::try_acquire(repeat("m", 259) + "😀"),
+    invalid("name is too long (over 260 UTF-16 code units)"),
+    "too long, surrogate pair",
+  )
+  if !is_supported() {
+    expect_err(NamedMutex::try_acquire(repeat("m", 260)), WinOpsError::Unsupported, "at the limit")
+    expect_err(NamedMutex::try_acquire("Global\\pion-win-ops-test"), WinOpsError::Unsupported, "global")
+    expect_err(NamedMutex::try_acquire("Local\\é"), WinOpsError::Unsupported, "local")
+  }
+}
+
+test "path_security_validation" {
+  let policies = [AdminAclPolicy::AdminOnly, AdminAclPolicy::NonAdminReadExec, AdminAclPolicy::ManagedParent]
+  for p in policies {
+    expect_err(verify_path_security("", true, p), invalid("path is empty"), "empty")
+    expect_err(verify_dir_security(with_bytes("C:\\", [0], ""), p), invalid("path contains a NUL byte"), "nul")
+    expect_err(verify_path_security(repeat("p", 32768), false, p), invalid("path " + TOO_LONG), "too long")
+    if !is_supported() {
+      expect_err(verify_path_security("C:\\ProgramData\\x\\a.exe", false, p), WinOpsError::Unsupported, "file")
+      expect_err(verify_dir_security("C:\\ProgramData\\x", p), WinOpsError::Unsupported, "dir")
+    }
+  }
+  expect_err(verify_admin_only_dir(with_bytes("C:\\", [0xC0, 0x80], "")), invalid("path is not valid Unicode text"), "overlong")
+  expect_err(ensure_admin_only_dir(""), invalid("path is empty"), "ensure empty")
+  expect_err(ensure_admin_only_dir(with_bytes("C:\\", [0xED, 0xA0, 0x80], "")), invalid("path is not valid Unicode text"), "ensure surrogate")
+  if !is_supported() {
+    expect_err(verify_admin_only_dir("C:\\ProgramData\\x"), WinOpsError::Unsupported, "admin only")
+    expect_err(ensure_admin_only_dir("C:\\ProgramData\\x"), WinOpsError::Unsupported, "ensure")
+  }
+}
+
+test "move_file_ex_validation" {
+  expect_err(move_file_ex("", "b", false, false), invalid("src is empty"), "empty src")
+  expect_err(move_file_ex("a", "", false, false), invalid("dst is empty"), "empty dst")
+  expect_err(move_file_ex("a", "", true, false), invalid("dst is empty"), "empty dst, replace")
+  expect_err(
+    move_file_ex("a", "", true, true),
+    invalid("dst \"\" (delete at reboot) cannot be combined with replace_existing"),
+    "delete + replace",
+  )
+  expect_err(move_file_ex("a", with_bytes("b", [0], ""), false, true), invalid("dst contains a NUL byte"), "nul dst")
+  expect_err(move_file_ex(with_bytes("", [0xFF], ""), "b", false, false), invalid("src is not valid Unicode text"), "utf8 src")
+  if !is_supported() {
+    expect_err(move_file_ex("C:\\a", "", false, true), WinOpsError::Unsupported, "delete at reboot")
+    expect_err(move_file_ex("C:\\a", "C:\\b", true, true), WinOpsError::Unsupported, "replace at reboot")
+    expect_err(move_file_ex("C:\\a", "C:\\b", true, false), WinOpsError::Unsupported, "now")
+  }
+}
+
+test "registry_validation" {
+  let hives = [RegHive::LocalMachine, RegHive::CurrentUser]
+  for h in hives {
+    expect_err(reg_get_string(h, "", "v"), invalid("subkey is empty"), "get string, empty subkey")
+    expect_err(reg_get_dword(h, "Software\\X", with_bytes("v", [0], "")), invalid("value name contains a NUL byte"), "nul name")
+    expect_err(reg_set_string(h, "Software\\X", "v", with_bytes("", [0xC0, 0x80], "")), invalid("value is not valid Unicode text"), "bad data")
+    expect_err(reg_set_dword(h, "Software\\X", "v", -1L), invalid("value must be in 0..=0xFFFFFFFF"), "negative")
+    expect_err(reg_set_dword(h, "Software\\X", "v", 0x100000000L), invalid("value must be in 0..=0xFFFFFFFF"), "too big")
+    expect_err(reg_delete_value(h, "", ""), invalid("subkey is empty"), "delete value, empty subkey")
+    expect_err(reg_delete_tree(h, ""), invalid("subkey is empty"), "delete tree, empty")
+    expect_err(reg_delete_tree(h, "\\"), invalid("subkey is empty"), "delete tree, root separator")
+    expect_err(reg_delete_tree(h, "\\\\\\"), invalid("subkey is empty"), "delete tree, separators")
+    expect_err(reg_set_string(h, "S", "v", repeat("v", 524288)), invalid("value is too long (over 524287 UTF-16 code units)"), "long value")
+    if !is_supported() {
+      expect_err(reg_get_string(h, "Software\\X", ""), WinOpsError::Unsupported, "get string")
+      expect_err(reg_set_string(h, "Software\\X", "", ""), WinOpsError::Unsupported, "set empty default")
+      expect_err(reg_set_string(h, "S", "v", repeat("v", 524287)), WinOpsError::Unsupported, "value at the limit")
+      expect_err(reg_get_dword(h, "Software\\X", "v"), WinOpsError::Unsupported, "get dword")
+      expect_err(reg_set_dword(h, "Software\\X", "v", 0xFFFFFFFFL), WinOpsError::Unsupported, "max dword")
+      expect_err(reg_set_dword(h, "Software\\X", "v", 0L), WinOpsError::Unsupported, "zero dword")
+      expect_err(reg_delete_value(h, "Software\\X", ""), WinOpsError::Unsupported, "delete value")
+      expect_err(reg_delete_tree(h, "Software\\X"), WinOpsError::Unsupported, "delete tree")
+    }
+  }
+}
+
+test "wait_pid_validation" {
+  expect_err(wait_pid_exit_code(0, 0L), invalid("pid must be positive"), "zero")
+  expect_err(wait_pid_exit_code(-1, -1L), invalid("pid must be positive"), "negative")
+  if !is_supported() {
+    expect_err(wait_pid_exit_code(4, -1L), WinOpsError::Unsupported, "forever")
+    expect_err(wait_pid_exit_code(2147483647, 8589934591L), WinOpsError::Unsupported, "long timeout")
+  }
 }

@@ -153,6 +153,29 @@ uint8_t *pion_win_ops_pack_signer(const uint8_t *cert, size_t cert_len, const ui
                                   const int64_t units[5], int32_t timestamped, int64_t *out_len, int32_t *out_status,
                                   int64_t *out_reason);
 
+// `CRYPT_PROVIDER_SGNR::dwSignerType` of a timestamp countersigner (`SGNR_TYPE_TIMESTAMP`).
+#define PION_WIN_OPS_SGNR_TYPE_TIMESTAMP 0x10u
+
+// 1 when a countersigner counts as a verified timestamp: `dwSignerType == SGNR_TYPE_TIMESTAMP`
+// (an unknown type, 0 included, does not count), `dwError == 0` and a non-empty certificate chain
+// (`csCertChain > 0` and `pasCertChain != NULL`). Pure.
+int32_t pion_win_ops_is_verified_timestamp(uint32_t signer_type, uint32_t error, uint32_t chain_len,
+                                           int32_t has_chain);
+
+// Classifies a failed or successful `WinVerifyTrust` status `st` (the LONG, any sign extension) and
+// the thread's last error `le` read right after it, following the WinVerifyTrust contract:
+//   st == 0: OK.
+//   st == TRUST_E_NOSIGNATURE: NOT_SIGNED only when `le` is TRUST_E_NOSIGNATURE,
+//     TRUST_E_SUBJECT_FORM_UNKNOWN or TRUST_E_PROVIDER_UNKNOWN; NOT_FOUND when `le` is
+//     ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND (raw or HRESULT_FROM_WIN32); otherwise OS with
+//     `le` (or `st` when `le` is 0), never a guessed NOT_SIGNED.
+//   st a Win32 code (raw or HRESULT_FROM_WIN32): NOT_FOUND for codes 2 / 3, otherwise OS (code `st`).
+//   st == CRYPT_E_FILE_ERROR: NOT_FOUND when `le` is 2 / 3 (code `le`), otherwise OS (code `st`).
+//   any other status: UNTRUSTED (code `st`).
+// Codes are 32-bit values sign-extended to 64 bits; `*out_stage` is PION_WIN_OPS_STAGE_VERIFY for
+// NOT_FOUND / OS, else 0. Pure.
+void pion_win_ops_classify_wvt(int64_t st, uint32_t le, int32_t *out_status, int64_t *out_code, int64_t *out_stage);
+
 // Walks a TLV record: reads the entry at `*pos`, advances it. 1 = an entry, 0 = the end,
 // -1 = truncated or overlong.
 int32_t pion_win_ops_tlv_next(const uint8_t *buf, int64_t len, int64_t *pos, int32_t *tag, const uint8_t **val,

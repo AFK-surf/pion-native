@@ -2,9 +2,10 @@
 // (supplementary planes, overlong forms, surrogates, truncation, NUL), FIPS 180-4 / RFC 3174
 // SHA-256 / SHA-1 vectors (block boundaries included), `CommandLineToArgvW` quoting checked
 // against a reference splitter of the Microsoft C runtime rules (fixed cases + 20,000 random
-// argument lists), the signer record encoder and TLV walker, argument validation of both OS
-// entry points (everything but Windows then answers UNSUPPORTED), and 8 threads running all of it
-// at once against single-threaded results (TSan).
+// argument lists), the signer record encoder and TLV walker, the `WinVerifyTrust` status
+// classifier and the timestamp countersigner predicate, argument validation of both OS entry
+// points (everything but Windows then answers UNSUPPORTED), and 8 threads running all of it at
+// once against single-threaded results (TSan).
 //
 //   cc -std=c11 -O2 -Wall -Wextra -Werror pion_win_ops.c pion_win_ops_test.c -lpthread
 
@@ -486,6 +487,51 @@ static void test_quote(void) {
         }
     }
 
+    {
+        // Refused before any allocation: more arguments than can fit (each quotes to at least one
+        // code unit, plus a separator), or more content bytes than 3 per code unit.
+        buf_t b = {0};
+        for (int i = 0; i < 16384; i++) {
+            list_add(&b, "a", 1);
+        }
+        int64_t len = 0;
+        uint8_t *q = pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason);
+        CHECK(q != NULL && len == 32767);
+        pion_win_ops_free(q);
+        list_add(&b, "a", 1);
+        CHECK(pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_TOO_LONG));
+        b.len = 0;
+        for (int i = 0; i < 40000; i++) {
+            list_add(&b, "", 0);
+        }
+        CHECK(pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_TOO_LONG));
+        // 32767 three-byte characters (98301 bytes) fit exactly; one more byte of content does not.
+        size_t eur = 32767;
+        char *e = malloc(eur * 3 + 1);
+        if (e != NULL) {
+            for (size_t i = 0; i < eur; i++) {
+                memcpy(e + 3 * i, "\xE2\x82\xAC", 3);
+            }
+            b.len = 0;
+            list_add(&b, e, eur * 3);
+            q = pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason);
+            CHECK(q != NULL && len == (int64_t)(eur * 3));
+            pion_win_ops_free(q);
+            list_add(&b, "", 0);
+            CHECK(pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason) == NULL);
+            CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_TOO_LONG));
+            b.len = 0;
+            list_add(&b, e, eur * 3);
+            list_add(&b, "x", 1);
+            CHECK(pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason) == NULL);
+            CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_TOO_LONG));
+            free(e);
+        }
+        free(b.data);
+    }
+
     // Random lists over the characters that matter, split back by the reference splitter.
     static const char alphabet[] = {'a', ' ', '\t', '"', '\\', 'z', '\\', '"'};
     uint32_t seed = 12345;
@@ -633,6 +679,18 @@ static void test_signer(void) {
         free(big);
     }
 
+    {
+        // Over PION_WIN_OPS_MAX_FIELD code units is refused before any conversion (no buffer read).
+        static const uint16_t one[] = {'a'};
+        const uint16_t *f6[5] = {NULL, NULL, one, NULL, NULL};
+        const int64_t u6[5] = {0, 0, (int64_t)PION_WIN_OPS_MAX_FIELD + 1, 0, 0};
+        CHECK(pion_win_ops_pack_signer((const uint8_t *)"x", 1, f6, u6, 0, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_TOO_LONG));
+        const int64_t u7[5] = {0, 0, INT64_MAX, 0, 0};
+        CHECK(pion_win_ops_pack_signer((const uint8_t *)"x", 1, f6, u7, 0, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_TOO_LONG));
+    }
+
     // TLV walker bounds.
     static const uint8_t ok1[] = {3, 2, 0, 0, 0, 'h', 'i'};
     static const uint8_t short_hdr[] = {3, 2, 0, 0};
@@ -733,6 +791,75 @@ static void test_entry_points(void) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// WinVerifyTrust classification and timestamp countersigners (pure, every platform)
+// ---------------------------------------------------------------------------------------------
+
+#define SX(v) ((int64_t)(int32_t)(uint32_t)(v))
+
+static int classify_is(int64_t st, uint32_t le, int32_t want_status, int64_t want_code, int64_t want_stage) {
+    int32_t status = 99;
+    int64_t code = -1, stage = -1;
+    pion_win_ops_classify_wvt(st, le, &status, &code, &stage);
+    if (status != want_status || code != want_code || stage != want_stage) {
+        fprintf(stderr, "classify(0x%08x, 0x%08x): status %d code %lld stage %lld\n", (unsigned)(uint32_t)st,
+                (unsigned)le, status, (long long)code, (long long)stage);
+        return 0;
+    }
+    return 1;
+}
+
+static void test_classify(void) {
+    const uint32_t NOSIG = 0x800B0100u, FORM = 0x800B0003u, PROV = 0x800B0001u, FILE_ERR = 0x80092003u;
+    const int V = PION_WIN_OPS_STAGE_VERIFY;
+    CHECK(classify_is(0, 0, PION_WIN_OPS_OK, 0, 0));
+    CHECK(classify_is(0, 2, PION_WIN_OPS_OK, 0, 0));
+    // Unsigned: only the three TRUST_E_* reasons, the status given either sign-extended or not.
+    CHECK(classify_is(SX(NOSIG), NOSIG, PION_WIN_OPS_E_NOT_SIGNED, SX(NOSIG), 0));
+    CHECK(classify_is((int64_t)NOSIG, FORM, PION_WIN_OPS_E_NOT_SIGNED, SX(NOSIG), 0));
+    CHECK(classify_is(SX(NOSIG), PROV, PION_WIN_OPS_E_NOT_SIGNED, SX(NOSIG), 0));
+    // TRUST_E_NOSIGNATURE with a missing file (raw / HRESULT), other I/O errors, 0, unknown codes.
+    CHECK(classify_is(SX(NOSIG), 2, PION_WIN_OPS_E_NOT_FOUND, 2, V));
+    CHECK(classify_is(SX(NOSIG), 3, PION_WIN_OPS_E_NOT_FOUND, 3, V));
+    CHECK(classify_is(SX(NOSIG), 0x80070002u, PION_WIN_OPS_E_NOT_FOUND, SX(0x80070002u), V));
+    CHECK(classify_is(SX(NOSIG), 0x80070003u, PION_WIN_OPS_E_NOT_FOUND, SX(0x80070003u), V));
+    CHECK(classify_is(SX(NOSIG), 5, PION_WIN_OPS_E_OS, 5, V));
+    CHECK(classify_is(SX(NOSIG), 0x80070005u, PION_WIN_OPS_E_OS, SX(0x80070005u), V));
+    CHECK(classify_is(SX(NOSIG), 0, PION_WIN_OPS_E_OS, SX(NOSIG), V));
+    CHECK(classify_is(SX(NOSIG), 0x800B0111u, PION_WIN_OPS_E_OS, SX(0x800B0111u), V));
+    CHECK(classify_is(SX(NOSIG), FILE_ERR, PION_WIN_OPS_E_OS, SX(FILE_ERR), V));
+    // The status itself a Win32 error (HRESULT_FROM_WIN32 or raw).
+    CHECK(classify_is(SX(0x80070002u), 0, PION_WIN_OPS_E_NOT_FOUND, SX(0x80070002u), V));
+    CHECK(classify_is(SX(0x80070003u), 5, PION_WIN_OPS_E_NOT_FOUND, SX(0x80070003u), V));
+    CHECK(classify_is(SX(0x80070005u), 0, PION_WIN_OPS_E_OS, SX(0x80070005u), V));
+    CHECK(classify_is(SX(0x80070020u), 0, PION_WIN_OPS_E_OS, SX(0x80070020u), V)); // sharing violation
+    CHECK(classify_is(2, 0, PION_WIN_OPS_E_NOT_FOUND, 2, V));
+    CHECK(classify_is(5, 0, PION_WIN_OPS_E_OS, 5, V));
+    // CRYPT_E_FILE_ERROR: missing (raw / HRESULT) vs any other reason.
+    CHECK(classify_is(SX(FILE_ERR), 2, PION_WIN_OPS_E_NOT_FOUND, 2, V));
+    CHECK(classify_is(SX(FILE_ERR), 0x80070003u, PION_WIN_OPS_E_NOT_FOUND, SX(0x80070003u), V));
+    CHECK(classify_is(SX(FILE_ERR), 5, PION_WIN_OPS_E_OS, SX(FILE_ERR), V));
+    CHECK(classify_is(SX(FILE_ERR), 0, PION_WIN_OPS_E_OS, SX(FILE_ERR), V));
+    // Trust failures keep their exact status, whatever the last error says.
+    CHECK(classify_is(SX(0x800B0111u), 0, PION_WIN_OPS_E_UNTRUSTED, SX(0x800B0111u), 0)); // explicit distrust
+    CHECK(classify_is(SX(0x800B0101u), 2, PION_WIN_OPS_E_UNTRUSTED, SX(0x800B0101u), 0)); // expired
+    CHECK(classify_is(SX(0x80096010u), 0, PION_WIN_OPS_E_UNTRUSTED, SX(0x80096010u), 0)); // bad digest
+    CHECK(classify_is(SX(0x800B010Cu), 0, PION_WIN_OPS_E_UNTRUSTED, SX(0x800B010Cu), 0)); // revoked
+    CHECK(classify_is(SX(0x80092013u), 0, PION_WIN_OPS_E_UNTRUSTED, SX(0x80092013u), 0)); // revocation offline
+    CHECK(classify_is(SX(FORM), FORM, PION_WIN_OPS_E_UNTRUSTED, SX(FORM), 0)); // not NOSIGNATURE itself
+
+    // Timestamp countersigners.
+    const uint32_t TS = PION_WIN_OPS_SGNR_TYPE_TIMESTAMP;
+    CHECK_EQ(TS, 0x10);
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS, 0, 1, 1), 1);
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS, 0, 3, 1), 1);
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(0, 0, 1, 1), 0);          // unknown type 0
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS | 1, 0, 1, 1), 0);     // other type bits
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS, 0x800B0101u, 1, 1), 0); // failed countersignature
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS, 0, 0, 1), 0);         // empty chain
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS, 0, 1, 0), 0);         // no chain array
+}
+
+// ---------------------------------------------------------------------------------------------
 // Threads: every pure function at once, compared with single-threaded results.
 // ---------------------------------------------------------------------------------------------
 
@@ -791,6 +918,7 @@ int main(void) {
     test_quote();
     test_signer();
     test_entry_points();
+    test_classify();
     test_threads();
     if (g_failed != 0) {
         printf("win_ops: %d of %d checks FAILED\n", g_failed, g_checks);

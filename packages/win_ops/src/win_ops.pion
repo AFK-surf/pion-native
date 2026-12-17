@@ -1,13 +1,16 @@
 // Generic Windows OS primitives for Pion (`native/pion_win_ops.c`):
 //
 //   - `verify_authenticode`: verify the Authenticode signature of a PE file (`WinVerifyTrust`,
-//     no UI) and read the identity of its signer (leaf certificate SHA-1 / SHA-256, subject
-//     fields, whether a valid timestamp countersignature is present), taken from the verified
-//     state itself, never from a second open of the path.
+//     no UI) and read the identity of its primary signer (signer 0 of the verified state: leaf
+//     certificate SHA-1 / SHA-256, subject fields, whether a verified timestamp countersignature
+//     is present), taken from the verified state itself, never from a second open of the path.
+//     Nested (dual) signatures of a PE file are not enumerated.
 //   - `run_elevated`: run a program elevated through UAC (`ShellExecuteExW` "runas") and wait for
 //     its exit code.
-//   - `quote_windows_args`: quote an argument list into one command line that
-//     `CommandLineToArgvW` / the Microsoft C runtime split back exactly (every platform).
+//   - `quote_windows_args`: quote the arguments after the program name (`argv[1..]`, i.e. what
+//     `lpParameters` holds) into one string that `CommandLineToArgvW` / the Microsoft C runtime
+//     split back exactly (every platform). The program name itself follows different rules and
+//     is never part of it.
 //
 // Every other platform validates the arguments exactly as Windows does and returns
 // `Err(Unsupported)` with no side effect. The bridge is stateless: no handle, no global state,
@@ -82,13 +85,16 @@ pub enum WinOpsError {
   /// An empty path or program, a NUL byte, invalid UTF-8, or a value over `MAX_UTF16` UTF-16
   /// code units (the text says which argument and why).
   InvalidInput(String)
-  /// The file, program or working directory does not exist (the text names the path given).
+  /// The file, program or working directory does not exist: `ERROR_FILE_NOT_FOUND` /
+  /// `ERROR_PATH_NOT_FOUND`, raw or as `HRESULT_FROM_WIN32` (the text names the path given).
   NotFound(String)
   /// The user declined the UAC prompt (`ERROR_CANCELLED`).
   Cancelled
   /// The elevated program was still running when the timeout expired (it keeps running).
   Timeout
-  /// The file carries no Authenticode signature (`TRUST_E_NOSIGNATURE`).
+  /// The file carries no Authenticode signature: `TRUST_E_NOSIGNATURE` with `TRUST_E_NOSIGNATURE`,
+  /// `TRUST_E_SUBJECT_FORM_UNKNOWN` or `TRUST_E_PROVIDER_UNKNOWN` as the last error. Any other
+  /// last error (an I/O failure, or none) is `OsError` with its code, never a guessed `NotSigned`.
   NotSigned
   /// Signature, certificate chain, hash, validity period or revocation check failed: the exact
   /// `WinVerifyTrust` status (a sign-extended `LONG`, e.g. `TRUST_E_BAD_DIGEST`) and its meaning.
@@ -140,6 +146,9 @@ fn kind_text(kind : Int) -> String {
 fn reason_error(reason : Int64) -> WinOpsError {
   let field = (reason / 16L).to_int()
   let kind = (reason % 16L).to_int()
+  if field == FIELD_RECORD && kind == 4 {
+    return WinOpsError::OsError(OS_INVALID_DATA, field_name(field) + " is too long (over 64 KiB of UTF-8)")
+  }
   if field == FIELD_RECORD {
     // Not the caller's input: the certificate carries a name the bridge refuses to pass on.
     return WinOpsError::OsError(OS_INVALID_DATA, field_name(field) + " " + kind_text(kind))
@@ -270,7 +279,10 @@ pub fn is_supported() -> Bool {
 // Authenticode
 // ---------------------------------------------------------------------------------------------
 
-/// How `verify_authenticode_with_options` checks revocation.
+/// How `verify_authenticode_with_options` checks revocation. Revocation is checked by
+/// `WinVerifyTrust` / CryptoAPI for every certificate of the chain (`WTD_REVOCATION_CHECK_CHAIN`,
+/// the root included); a status it cannot determine (no CRL / OCSP answer, offline cache miss)
+/// is an `Untrusted` error carrying the exact status (e.g. `CRYPT_E_REVOCATION_OFFLINE`).
 pub val struct AuthenticodeOptions {
   /// Check every certificate of the chain for revocation (`WTD_REVOKE_WHOLECHAIN` +
   /// `WTD_REVOCATION_CHECK_CHAIN`); false: `WTD_REVOKE_NONE` / `WTD_REVOCATION_CHECK_NONE`.
@@ -290,7 +302,8 @@ pub fn AuthenticodeOptions::offline() -> AuthenticodeOptions {
   AuthenticodeOptions::{ check_revocation: true, allow_network: false }
 }
 
-/// The verified signer of a file: its leaf (signing) certificate.
+/// The verified primary signer of a file (signer 0 of the `WinVerifyTrust` state): its leaf
+/// (signing) certificate. Nested signatures of dual-signed files are not reported.
 #derive(Eq)
 pub struct AuthenticodeSigner {
   /// SHA-1 of the certificate's DER encoding (40 lowercase hex digits; the Windows thumbprint).
@@ -307,7 +320,9 @@ pub struct AuthenticodeSigner {
   pub country : String
   /// The whole subject DN (`CertNameToStrW(CERT_X500_NAME_STR)`).
   pub subject : String
-  /// A timestamp countersignature (Authenticode or RFC 3161) is present and was verified.
+  /// A countersigner of type `SGNR_TYPE_TIMESTAMP` (Authenticode or RFC 3161 timestamp) was
+  /// verified (`dwError == 0`) with a non-empty certificate chain; other countersigners do not
+  /// count.
   pub timestamped : Bool
   /// The `WinVerifyTrust` status (0: trusted).
   pub trust_status : Int64
@@ -389,7 +404,7 @@ pub fn verify_authenticode(path : String) -> Result[AuthenticodeSigner, WinOpsEr
 }
 
 /// Verifies the Authenticode signature of the PE file at `path` with no UI and returns its
-/// signer. `Err(NotSigned)` for an unsigned file, `Err(Untrusted(status, why))` for any failed
+/// primary signer (signer 0 of the verified state; nested signatures are not enumerated). `Err(NotSigned)` for an unsigned file, `Err(Untrusted(status, why))` for any failed
 /// signature / chain / hash / validity / revocation check, `Err(NotFound(path))` for a missing
 /// file; off Windows `Err(Unsupported)` once `path` is valid.
 pub fn verify_authenticode_with_options(
@@ -429,10 +444,18 @@ pub fn verify_authenticode_with_options(
 // ---------------------------------------------------------------------------------------------
 
 /// How `run_elevated_with_options` starts and waits for the program.
+///
+/// COM: the bridge does not initialize COM. Elevating an executable (`runas` on a `.exe`) works on
+/// any thread; a program that is not an executable (a document, a shortcut, an association)
+/// may go through shell extensions, which Microsoft documents as needing COM initialized on the
+/// calling thread (`CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)`), so call
+/// it from such a thread in that case.
 pub val struct ElevateOptions {
   /// Working directory of the program ("": the shell's default).
   pub working_dir : String
-  /// Longest wait in milliseconds (< 0: forever; 0: only check whether it already exited).
+  /// Longest wait for the started program to exit, in milliseconds (< 0: forever; 0: only check
+  /// whether it already exited). It starts once `ShellExecuteExW` returned: the time the user
+  /// spends on the UAC prompt is not bounded by it.
   pub timeout_ms : Int64
   /// `SW_SHOWNORMAL` when true, `SW_HIDE` when false.
   pub show_window : Bool
@@ -443,12 +466,27 @@ pub fn ElevateOptions::default() -> ElevateOptions {
   ElevateOptions::{ working_dir: "", timeout_ms: -1L, show_window: false }
 }
 
-// `len:u32le bytes` per argument.
-fn encode_args(args : Array[String]) -> Bytes {
-  let mut total = 0
-  for a in args {
-    total = total + 4 + a.length()
+// Most arguments a quoted string can hold: each quotes to at least one UTF-16 code unit and is
+// followed by a separator (`n + (n - 1) <= MAX_UTF16`).
+let MAX_ARGS : Int = 16384
+
+// `len:u32le bytes` per argument. Lists that cannot fit in `MAX_UTF16` code units once quoted
+// are refused before anything is allocated: more than `MAX_ARGS` arguments, or more than 3 UTF-8
+// bytes per code unit in total (summed in `Int64`, so it cannot overflow). The native side still
+// measures the quoted string exactly.
+fn encode_args(args : Array[String]) -> Result[Bytes, WinOpsError] {
+  let too_long = reason_error((FIELD_ARGS * 16 + 4).to_int64())
+  if args.length() > MAX_ARGS {
+    return Err(too_long)
   }
+  let mut content = 0L
+  for a in args {
+    content = content + a.length().to_int64()
+    if content > 3L * MAX_UTF16.to_int64() {
+      return Err(too_long)
+    }
+  }
+  let total = content.to_int() + 4 * args.length()
   let out = Bytes::new(total)
   let mut pos = 0
   for a in args {
@@ -463,15 +501,16 @@ fn encode_args(args : Array[String]) -> Bytes {
     }
     pos = pos + 4 + n
   }
-  out
+  Ok(out)
 }
 
-/// Quotes `args` into one command line that `CommandLineToArgvW` and the Microsoft C runtime
-/// split back into exactly `args` (spaces, tabs, quotes and trailing backslashes handled; empty
-/// arguments kept). `Err(InvalidInput)` for a NUL byte, invalid UTF-8 or a result over
+/// Quotes `args`, the arguments after the program name (`argv[1..]`, what `lpParameters` holds),
+/// into one string that `CommandLineToArgvW` and the Microsoft C runtime split back into exactly
+/// `args` (spaces, tabs, quotes and trailing backslashes handled; empty arguments kept). It is not
+/// meant for the program name (`argv[0]`), which those parsers read with different rules. `Err(InvalidInput)` for a NUL byte, invalid UTF-8 or a result over
 /// `MAX_UTF16` UTF-16 code units. Pure: the same on every platform.
 pub fn quote_windows_args(args : Array[String]) -> Result[String, WinOpsError] {
-  let blob = encode_args(args)
+  let blob = encode_args(args)?
   let outs = ptr_alloc(24L)
   ptr_write_i64(outs, 0L, 0L)
   ptr_write_i64(outs, 8L, 0L)
@@ -500,14 +539,15 @@ pub fn run_elevated(exe_path : String, args : Array[String]) -> Result[Int, WinO
 /// Runs `exe_path` with `args` elevated through UAC (`ShellExecuteExW` "runas", no error UI)
 /// and returns its exit code (a DWORD as a 32-bit `Int`, so NTSTATUS codes are negative).
 /// `Err(Cancelled)` when the user declines the prompt, `Err(Timeout)` when it is still running
-/// after `timeout_ms` (it is left running), `Err(NotFound(exe_path))` when the program or the
-/// working directory does not exist; off Windows `Err(Unsupported)` once every argument is valid.
+/// after `timeout_ms` (it is left running; the wait starts after the UAC prompt was answered),
+/// `Err(NotFound(exe_path))` when the program or the working directory does not exist; off
+/// Windows `Err(Unsupported)` once every argument is valid. See `ElevateOptions` for COM.
 pub fn run_elevated_with_options(
   exe_path : String,
   args : Array[String],
   opts : ElevateOptions,
 ) -> Result[Int, WinOpsError] {
-  let blob = encode_args(args)
+  let blob = encode_args(args)?
   let dir = opts.working_dir
   let outs = ptr_alloc(16L)
   ptr_write_i64(outs, 0L, 0L)

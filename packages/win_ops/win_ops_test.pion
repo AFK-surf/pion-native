@@ -271,3 +271,40 @@ test "signer_record_refusals" {
   v5[7] = stamp(2)
   expect_err(decode_signer(record(v5, tags()), 0L), bad, "stamp flag")
 }
+
+test "argument_lists_refused_before_allocation" {
+  let ten_kib = repeat("x", 10240)
+  let many : Array[String] = []
+  for _ in 0..<220000 {
+    many.push(ten_kib) // 2.25 GB of content: past a 32-bit `Int` length if it were ever summed in one
+  }
+  expect_err(quote_windows_args(many), invalid("an argument " + TOO_LONG), "huge content")
+  expect_err(run_elevated("setup.exe", many), invalid("an argument " + TOO_LONG), "huge content, elevate")
+  let count : Array[String] = []
+  for _ in 0..<16384 {
+    count.push("a")
+  }
+  expect(ok_or_panic(quote_windows_args(count), "16384 arguments").length() == 32767, "16384 arguments fit")
+  count.push("a")
+  expect_err(quote_windows_args(count), invalid("an argument " + TOO_LONG), "16385 arguments")
+  let empties : Array[String] = []
+  for _ in 0..<40000 {
+    empties.push("")
+  }
+  expect_err(quote_windows_args(empties), invalid("an argument " + TOO_LONG), "40000 empty arguments")
+  // 32767 three-byte characters fit exactly; one more content byte cannot.
+  let euros = repeat("€", 32767)
+  expect(ok_or_panic(quote_windows_args([euros]), "euros").length() == 98301, "3 bytes per code unit at the limit")
+  expect_err(quote_windows_args([euros, "x"]), invalid("an argument " + TOO_LONG), "one byte over")
+}
+
+test "signer_name_limit_message" {
+  expect(
+    reason_error(84L) == WinOpsError::OsError(13L, "a signer certificate name is too long (over 64 KiB of UTF-8)"),
+    "record too long",
+  )
+  expect(
+    reason_error(83L) == WinOpsError::OsError(13L, "a signer certificate name is not valid Unicode text"),
+    "record utf",
+  )
+}

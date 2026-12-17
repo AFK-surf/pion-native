@@ -7,7 +7,7 @@
 ///|   2. `verify_authenticode` / `run_elevated` argument validation (empty, NUL, invalid UTF-8)
 ///|      answering the exact `InvalidInput`;
 ///|   3. off Windows, valid calls answering `Unsupported` (on Windows only a missing file is
-///|      verified, `NotFound` / `NotSigned`, and nothing is ever elevated).
+///|      verified, `NotFound`, and nothing is ever elevated).
 ///| Exits 0 when every call answered as expected.
 ///|
 ///|   pionc run packages/win_ops/e2e/threads
@@ -167,10 +167,7 @@ pub fn main(world : World) -> Int {
             _ => {
               if windows {
                 let missing = "C:\\pion-win-ops-e2e-missing-" + t.to_string() + "\\x.exe"
-                // Some Windows builds report a missing file as TRUST_E_NOSIGNATURE without a
-                // Win32 reason; either way nothing was verified and nothing was elevated.
-                expect_err(win_ops::verify_authenticode(missing), win_ops::WinOpsError::NotFound(missing)) ||
-                expect_err(win_ops::verify_authenticode(missing), win_ops::WinOpsError::NotSigned)
+                expect_err(win_ops::verify_authenticode(missing), win_ops::WinOpsError::NotFound(missing))
               } else {
                 expect_err(win_ops::verify_authenticode("C:\\x.exe"), win_ops::WinOpsError::Unsupported) &&
                 expect_err(win_ops::run_elevated("setup.exe", args), win_ops::WinOpsError::Unsupported)

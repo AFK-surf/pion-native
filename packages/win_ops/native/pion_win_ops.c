@@ -82,7 +82,7 @@ static int32_t utf8_next(const uint8_t *s, size_t n, size_t *i, uint32_t *cp) {
 // Validates and counts UTF-16 code units (capped by max_utf16).
 static int32_t utf8_scan(const uint8_t *s, int64_t len, int32_t required, int64_t max_utf16, int64_t *units) {
     *units = 0;
-    if (len < 0 || (s == NULL && len > 0)) {
+    if (len < 0 || (s == NULL && len > 0) || (uint64_t)len > (uint64_t)SIZE_MAX) {
         return PION_WIN_OPS_BAD_FORMAT;
     }
     if (len == 0) {
@@ -149,6 +149,9 @@ uint8_t *pion_win_ops_utf16_to_utf8(const uint16_t *s, int64_t units, int64_t *o
     if (units < 0 || (s == NULL && units > 0)) {
         *out_kind = PION_WIN_OPS_BAD_FORMAT;
         return NULL;
+    }
+    if ((uint64_t)units > (uint64_t)(SIZE_MAX / 4 - 1)) {
+        return NULL; // kind 0: cannot allocate (at most 4 bytes per unit, plus the terminator)
     }
     size_t n = (size_t)units, bytes = 0;
     for (size_t i = 0; i < n; i++) {
@@ -363,6 +366,9 @@ static uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+// (n + (n - 1) <= PION_WIN_OPS_MAX_UTF16)
+#define QUOTE_MAX_ARGS ((PION_WIN_OPS_MAX_UTF16 + 1) / 2)
+
 static int needs_quotes(const uint8_t *a, size_t n) {
     if (n == 0) {
         return 1;
@@ -380,12 +386,15 @@ static int needs_quotes(const uint8_t *a, size_t n) {
 static int32_t quote_list(const uint8_t *args, int64_t args_len, uint8_t **out, size_t *out_len) {
     *out = NULL;
     *out_len = 0;
-    if (args_len < 0 || (args == NULL && args_len > 0)) {
+    if (args_len < 0 || (args == NULL && args_len > 0) || (uint64_t)args_len > (uint64_t)SIZE_MAX) {
         return PION_WIN_OPS_BAD_FORMAT;
     }
     // Pass 1: validate every entry and bound the output (each argument grows to at most 2n + 2
-    // bytes, plus one separator).
-    size_t n = (size_t)args_len, pos = 0, bound = 1;
+    // bytes, plus one separator). Lists that cannot fit are refused before any allocation: every
+    // argument quotes to at least one code unit and is separated by one space (so at most
+    // QUOTE_MAX_ARGS of them fit), and a UTF-16 code unit is at most 3 UTF-8 bytes (so more than
+    // 3 * MAX_UTF16 content bytes cannot fit either).
+    size_t n = (size_t)args_len, pos = 0, bound = 1, count = 0, content = 0;
     while (pos < n) {
         if (n - pos < 4) {
             return PION_WIN_OPS_BAD_FORMAT;
@@ -394,6 +403,11 @@ static int32_t quote_list(const uint8_t *args, int64_t args_len, uint8_t **out, 
         pos += 4;
         if (len > n - pos) {
             return PION_WIN_OPS_BAD_FORMAT;
+        }
+        count++;
+        content += len;
+        if (count > QUOTE_MAX_ARGS || content > 3u * PION_WIN_OPS_MAX_UTF16) {
+            return PION_WIN_OPS_BAD_TOO_LONG;
         }
         int32_t kind = pion_win_ops_check_text(args + pos, (int64_t)len, 0, PION_WIN_OPS_MAX_UTF16);
         if (kind != 0) {
@@ -524,6 +538,11 @@ uint8_t *pion_win_ops_pack_signer(const uint8_t *cert, size_t cert_len, const ui
     size_t total = (5 + 40) + (5 + 64) + (5 + 1);
     for (int i = 0; i < 5; i++) {
         int32_t kind = 0;
+        if (units[i] > PION_WIN_OPS_MAX_FIELD) {
+            // Every code unit is at least one UTF-8 byte: over the limit before converting.
+            *out_reason = PION_WIN_OPS_FIELD_RECORD * 16 + PION_WIN_OPS_BAD_TOO_LONG;
+            goto done;
+        }
         text[i] = pion_win_ops_utf16_to_utf8(fields[i], units[i], &text_len[i], &kind);
         if (text[i] == NULL) {
             if (kind == 0) {
@@ -594,6 +613,83 @@ int32_t pion_win_ops_tlv_next(const uint8_t *buf, int64_t len, int64_t *pos, int
 // Authenticode
 // ---------------------------------------------------------------------------------------------
 
+#define WVT_TRUST_E_NOSIGNATURE 0x800B0100u
+#define WVT_TRUST_E_SUBJECT_FORM_UNKNOWN 0x800B0003u
+#define WVT_TRUST_E_PROVIDER_UNKNOWN 0x800B0001u
+#define WVT_CRYPT_E_FILE_ERROR 0x80092003u
+
+#if defined(_WIN32)
+_Static_assert((uint32_t)TRUST_E_NOSIGNATURE == WVT_TRUST_E_NOSIGNATURE, "TRUST_E_NOSIGNATURE");
+_Static_assert((uint32_t)TRUST_E_SUBJECT_FORM_UNKNOWN == WVT_TRUST_E_SUBJECT_FORM_UNKNOWN, "TRUST_E_SUBJECT_FORM_UNKNOWN");
+_Static_assert((uint32_t)TRUST_E_PROVIDER_UNKNOWN == WVT_TRUST_E_PROVIDER_UNKNOWN, "TRUST_E_PROVIDER_UNKNOWN");
+_Static_assert((uint32_t)CRYPT_E_FILE_ERROR == WVT_CRYPT_E_FILE_ERROR, "CRYPT_E_FILE_ERROR");
+_Static_assert(SGNR_TYPE_TIMESTAMP == PION_WIN_OPS_SGNR_TYPE_TIMESTAMP, "SGNR_TYPE_TIMESTAMP");
+#endif
+
+int32_t pion_win_ops_is_verified_timestamp(uint32_t signer_type, uint32_t error, uint32_t chain_len,
+                                           int32_t has_chain) {
+    return signer_type == PION_WIN_OPS_SGNR_TYPE_TIMESTAMP && error == 0 && chain_len > 0 && has_chain != 0;
+}
+
+// The Win32 error a code carries: a raw code (1..0xFFFF) or HRESULT_FROM_WIN32 (0x8007xxxx); 0 if none.
+static uint32_t win32_of(uint32_t v) {
+    if (v != 0 && v <= 0xFFFFu) {
+        return v;
+    }
+    if ((v & 0xFFFF0000u) == 0x80070000u) {
+        return v & 0xFFFFu;
+    }
+    return 0;
+}
+
+static int win32_missing(uint32_t v) {
+    uint32_t w = win32_of(v);
+    return w == 2 || w == 3; // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+}
+
+static int64_t sext32(uint32_t v) {
+    return (int64_t)(int32_t)v;
+}
+
+void pion_win_ops_classify_wvt(int64_t st, uint32_t le, int32_t *out_status, int64_t *out_code, int64_t *out_stage) {
+    uint32_t s = (uint32_t)st;
+    *out_code = sext32(s);
+    *out_stage = 0;
+    if (s == 0) {
+        *out_status = PION_WIN_OPS_OK;
+        return;
+    }
+    if (s == WVT_TRUST_E_NOSIGNATURE) {
+        if (le == WVT_TRUST_E_NOSIGNATURE || le == WVT_TRUST_E_SUBJECT_FORM_UNKNOWN ||
+            le == WVT_TRUST_E_PROVIDER_UNKNOWN) {
+            *out_status = PION_WIN_OPS_E_NOT_SIGNED;
+            return;
+        }
+        *out_stage = PION_WIN_OPS_STAGE_VERIFY;
+        if (le != 0) {
+            *out_code = sext32(le);
+        }
+        *out_status = win32_missing(le) ? PION_WIN_OPS_E_NOT_FOUND : PION_WIN_OPS_E_OS;
+        return;
+    }
+    if (win32_of(s) != 0) {
+        *out_stage = PION_WIN_OPS_STAGE_VERIFY;
+        *out_status = win32_missing(s) ? PION_WIN_OPS_E_NOT_FOUND : PION_WIN_OPS_E_OS;
+        return;
+    }
+    if (s == WVT_CRYPT_E_FILE_ERROR) {
+        *out_stage = PION_WIN_OPS_STAGE_VERIFY;
+        if (win32_missing(le)) {
+            *out_code = sext32(le);
+            *out_status = PION_WIN_OPS_E_NOT_FOUND;
+        } else {
+            *out_status = PION_WIN_OPS_E_OS;
+        }
+        return;
+    }
+    *out_status = PION_WIN_OPS_E_UNTRUSTED;
+}
+
 #if defined(_WIN32)
 
 static wchar_t *wide(const uint8_t *s, int64_t len) {
@@ -663,7 +759,8 @@ static uint8_t *signer_from_state(HANDLE state, int64_t *out_len, int32_t *out_s
     int timestamped = 0;
     for (DWORD i = 0; sg->pasCounterSigners != NULL && i < sg->csCounterSigners; i++) {
         const CRYPT_PROVIDER_SGNR *cs = &sg->pasCounterSigners[i];
-        if (cs->dwError == 0 && cs->csCertChain > 0 && cs->pasCertChain != NULL) {
+        if (pion_win_ops_is_verified_timestamp(cs->dwSignerType, cs->dwError, cs->csCertChain,
+                                               cs->pasCertChain != NULL)) {
             timestamped = 1;
         }
     }
@@ -699,10 +796,6 @@ static uint8_t *signer_from_state(HANDLE state, int64_t *out_len, int32_t *out_s
         free(fields[i]);
     }
     return rec;
-}
-
-static int is_not_found(DWORD e) {
-    return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
 }
 
 #endif // _WIN32
@@ -749,36 +842,10 @@ uint8_t *pion_win_ops_verify_authenticode(const uint8_t *path, int64_t path_len,
     LONG st = WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &action, &wtd);
     DWORD le = GetLastError();
     uint8_t *rec = NULL;
-    if (st == 0) {
+    pion_win_ops_classify_wvt((int64_t)st, (uint32_t)le, out_status, &out[0], &out[1]);
+    if (*out_status == PION_WIN_OPS_OK) {
+        out[0] = 0;
         rec = signer_from_state(wtd.hWVTStateData, out_len, out_status, out);
-    } else if ((DWORD)st == (DWORD)TRUST_E_NOSIGNATURE) {
-        // Per the WinVerifyTrust contract: an unsigned file leaves a TRUST_E_* reason in the last
-        // error; a Win32 error there means the file could not be examined at all.
-        if (is_not_found(le)) {
-            *out_status = PION_WIN_OPS_E_NOT_FOUND;
-            out[0] = (int64_t)le;
-            out[1] = PION_WIN_OPS_STAGE_VERIFY;
-        } else if (le != 0 && le < 0x10000) {
-            *out_status = PION_WIN_OPS_E_OS;
-            out[0] = (int64_t)le;
-            out[1] = PION_WIN_OPS_STAGE_VERIFY;
-        } else {
-            *out_status = PION_WIN_OPS_E_NOT_SIGNED;
-            out[0] = (int64_t)st;
-        }
-    } else if (((DWORD)st & 0xFFFF0000u) == 0x80070000u) {
-        // HRESULT_FROM_WIN32: the file could not be opened or read.
-        DWORD code = (DWORD)st & 0xFFFFu;
-        *out_status = is_not_found(code) ? PION_WIN_OPS_E_NOT_FOUND : PION_WIN_OPS_E_OS;
-        out[0] = (int64_t)st;
-        out[1] = PION_WIN_OPS_STAGE_VERIFY;
-    } else if ((DWORD)st == (DWORD)CRYPT_E_FILE_ERROR && is_not_found(le)) {
-        *out_status = PION_WIN_OPS_E_NOT_FOUND;
-        out[0] = (int64_t)le;
-        out[1] = PION_WIN_OPS_STAGE_VERIFY;
-    } else {
-        *out_status = PION_WIN_OPS_E_UNTRUSTED;
-        out[0] = (int64_t)st; // the exact LONG, sign-extended
     }
     // Release the verification state on every path.
     wtd.dwStateAction = WTD_STATEACTION_CLOSE;
@@ -847,7 +914,7 @@ int32_t pion_win_ops_run_elevated(const uint8_t *exe, int64_t exe_len, const uin
         if (err == ERROR_CANCELLED) {
             status = PION_WIN_OPS_E_CANCELLED;
         } else {
-            status = is_not_found(err) ? PION_WIN_OPS_E_NOT_FOUND : PION_WIN_OPS_E_OS;
+            status = win32_missing(err) ? PION_WIN_OPS_E_NOT_FOUND : PION_WIN_OPS_E_OS;
             out[0] = (int64_t)err;
             out[1] = PION_WIN_OPS_STAGE_SHELL_EXECUTE;
         }

@@ -387,6 +387,10 @@ fn stage_name(stage : Int64) -> String {
     "OpenProcess"
   } else if stage == 27L {
     "the named mutex table is full"
+  } else if stage == 28L {
+    "OpenThread"
+  } else if stage == 29L {
+    "GetFinalPathNameByHandleW (VOLUME_NAME_GUID)"
   } else {
     "win_ops"
   }
@@ -549,7 +553,8 @@ pub struct AuthenticodeSigner {
   /// The `WinVerifyTrust` status (0: trusted).
   pub trust_status : Int64
   /// SHA-256 of the DER encoding of the certificate that issued the leaf (element 1 of the same
-  /// verified chain; 64 lowercase hex digits), "" when the chain holds only the leaf.
+  /// verified chain; 64 lowercase hex digits), "" only when the chain holds just the leaf (a
+  /// longer chain whose element 1 cannot be read fails with `OsError`).
   pub issuer_sha256_hex : String
 }
 
@@ -946,7 +951,9 @@ pub fn known_folder(folder : KnownFolder) -> Result[String, WinOpsError] {
 /// a thread: only the thread that acquired it can release it (any other gets
 /// `OsError(288, ..)` and the mutex stays held, still releasable by its owner). A mutex never
 /// released is released by Windows when its owning thread ends (the next owner then sees it as
-/// abandoned, which `try_acquire` accepts).
+/// abandoned, which `try_acquire` accepts); its table entry keeps a handle to that thread, so the
+/// thread id is never reused while the entry lives, and the entry is reclaimed (no `ReleaseMutex`)
+/// by the next `release` of any copy (`Err(InvalidInput(..))`) or when the table fills up.
 pub struct NamedMutex {
   priv handle : Int64
 }
@@ -971,8 +978,9 @@ pub fn NamedMutex::try_acquire(name : String) -> Result[Option[NamedMutex], WinO
 }
 
 /// Releases the mutex (`ReleaseMutex` + `CloseHandle`, outside every lock).
-/// `Err(InvalidInput(..))` when it was already released; `Err(OsError(288, ..))` from a thread
-/// that does not own it (nothing changes: the owner can still release it).
+/// `Err(InvalidInput(..))` when it was already released or its owning thread has ended (the
+/// entry is then reclaimed without `ReleaseMutex`); `Err(OsError(288, ..))` from another live
+/// thread (nothing changes: the owner can still release it).
 pub fn NamedMutex::release(self : NamedMutex) -> Result[Unit, WinOpsError] {
   let outs = outs2()
   let st = pion_win_ops_mutex_release(self.handle, outs)

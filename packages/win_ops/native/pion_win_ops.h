@@ -116,6 +116,8 @@ extern "C" {
 #define PION_WIN_OPS_STAGE_REG_DELETE 25
 #define PION_WIN_OPS_STAGE_OPEN_PROCESS 26
 #define PION_WIN_OPS_STAGE_TABLE_FULL 27
+#define PION_WIN_OPS_STAGE_OPEN_THREAD 28
+#define PION_WIN_OPS_STAGE_VOLUME_PATH 29
 
 // Signer record (TLV): repeated `tag:u8 len:u32le value[len]`, each tag exactly once, in order.
 #define PION_WIN_OPS_TAG_SHA1 1
@@ -257,10 +259,16 @@ uint8_t *pion_win_ops_known_folder(int32_t folder, int64_t *out_len, int32_t *ou
 // retired instead of wrapping). `name`: required, at most PION_WIN_OPS_MAX_MUTEX_NAME UTF-16 code
 // units (`Global\` / `Local\` prefixes allowed).
 // 0 with out[0] = the handle (> 0) when acquired (also WAIT_ABANDONED), out[0] = 0 when another
-// owner holds it (the OS handle is closed again). The acquiring thread owns it.
+// owner holds it (the OS handle is closed again). The acquiring thread owns it: its slot keeps an
+// `OpenThread(SYNCHRONIZE)` handle to that thread (OS with STAGE_OPEN_THREAD when it cannot be
+// opened; the mutex is released and closed again), so the thread id is never reused while the
+// slot lives and the slot is reclaimed once the thread has ended (see release). A full table is
+// first swept for such slots.
 int32_t pion_win_ops_mutex_try_acquire(const uint8_t *name, int64_t name_len, int64_t *out);
 
-// Releases a held mutex: BAD_HANDLE for an invalid / forged / released handle, WRONG_THREAD
+// Releases a held mutex: BAD_HANDLE for an invalid / forged / released handle, and for one whose
+// owner thread has ended (the slot is reclaimed: both OS handles closed, never `ReleaseMutex`,
+// since the kernel abandoned the mutex), WRONG_THREAD
 // (out[0] = ERROR_NOT_OWNER = 288) when called from another thread than the owner (the handle
 // stays valid and the owner can still release it). Otherwise `closing` is set under the table
 // lock, in-flight pins drain, and `ReleaseMutex` + `CloseHandle` run outside every lock.
@@ -308,6 +316,14 @@ typedef struct pion_win_ops_ace_info {
 // device paths, too short). Pure.
 int32_t pion_win_ops_is_local_final_path(const uint8_t *final_utf8, int64_t len, char out_drive[4]);
 
+// Length of a volume GUID root `\\?\Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}\`, in bytes.
+#define PION_WIN_OPS_VOLUME_GUID_ROOT_LEN 49
+
+// 1 when `guid_utf8` (a `GetFinalPathNameByHandleW(VOLUME_NAME_GUID)` result) starts with a volume
+// GUID root: exactly `\\?\Volume{` + 8-4-4-4-12 hex digits + `}\` (49 bytes), and holds no NUL;
+// `out_root` = those 49 bytes, NUL-terminated. 0 otherwise (`out_root` = ""). Pure.
+int32_t pion_win_ops_extract_volume_guid_root(const uint8_t *guid_utf8, int64_t len, char out_root[64]);
+
 // 1 when the first string of a `QueryDosDeviceW` result names a network redirector (case
 // insensitive prefixes `\Device\Mup`, `\Device\LanmanRedirector`, `\Device\WebDavRedirector`,
 // `\??\UNC\`). Pure.
@@ -322,7 +338,10 @@ int32_t pion_win_ops_check_acl_policy(const char *owner_sid, const pion_win_ops_
 
 // Opens `path` once (`READ_CONTROL`, `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`)
 // and checks through that handle: no reparse point, a directory when `require_dir`, a final
-// path on a local fixed drive that no redirector serves, and the owner / DACL against `policy`.
+// path on a local fixed drive that no redirector serves (`VOLUME_NAME_DOS` drive letter:
+// `GetDriveTypeW` + `QueryDosDeviceW`; and the same handle's `VOLUME_NAME_GUID` root, which no
+// drive letter remapping can change: `GetDriveTypeW` again; both must pass), and the owner / DACL
+// against `policy`.
 int32_t pion_win_ops_verify_path_security(const uint8_t *path, int64_t path_len, int32_t require_dir,
                                           int32_t policy, int64_t *out);
 
@@ -341,8 +360,9 @@ int32_t pion_win_ops_move_file_ex(const uint8_t *src, int64_t src_len, const uin
 #define PION_WIN_OPS_HIVE_LOCAL_MACHINE 0
 #define PION_WIN_OPS_HIVE_CURRENT_USER 1
 
-// REG_SZ / REG_EXPAND_SZ (not expanded) as UTF-8, at most PION_WIN_OPS_MAX_REG_BYTES; other
-// types are OS with ERROR_INVALID_DATA.
+// REG_SZ / REG_EXPAND_SZ (not expanded) as UTF-8, at most PION_WIN_OPS_MAX_REG_BYTES (the read
+// buffer never grows past it; larger values are OS with ERROR_MORE_DATA); other types, odd byte
+// counts and text `pion_win_ops_decode_reg_sz` refuses are OS with ERROR_INVALID_DATA.
 uint8_t *pion_win_ops_reg_get_string(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
                                      int64_t name_len, int64_t *out_len, int32_t *out_status, int64_t *out);
 int32_t pion_win_ops_reg_set_string(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
@@ -350,6 +370,13 @@ int32_t pion_win_ops_reg_set_string(int32_t hive, const uint8_t *subkey, int64_t
 // REG_DWORD (exactly 4 bytes): out[0] = the value, zero-extended.
 int32_t pion_win_ops_reg_get_dword(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
                                    int64_t name_len, int64_t *out);
+// Decodes raw REG_SZ data (`cb` bytes of UTF-16LE, any alignment): every trailing NUL unit is
+// dropped, then the text goes through `pion_win_ops_utf16_to_utf8` (inner NUL and unpaired
+// surrogates refused). NULL with `*out_kind` = BAD_TOO_LONG when `cb` > PION_WIN_OPS_MAX_REG_BYTES
+// or more than PION_WIN_OPS_MAX_REG_BYTES / 2 - 1 units remain, BAD_FORMAT for an odd `cb`
+// (never truncated), BAD_NUL / BAD_UTF8 from the conversion, 0 when out of memory. Pure.
+uint8_t *pion_win_ops_decode_reg_sz(const uint8_t *raw, size_t cb, int64_t *out_len, int32_t *out_kind);
+
 // `value` in 0..=0xFFFFFFFF.
 int32_t pion_win_ops_reg_set_dword(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
                                    int64_t name_len, int64_t value, int64_t *out);
@@ -373,9 +400,16 @@ int64_t pion_win_ops_test_mutex_register(uintptr_t os_handle, uint64_t owner_tid
 // Pins a handle (as an operation in flight would): 0 or BAD_HANDLE.
 int32_t pion_win_ops_test_mutex_pin(int64_t handle);
 void pion_win_ops_test_mutex_unpin(int64_t handle);
-// Releases as thread `tid`: 0 with `*out_os` = the OS handle that would be released and closed,
-// BAD_HANDLE, WRONG_THREAD or E_TIMEOUT-free blocking until pins drain.
+// Releases as thread `tid` through the production path (blocking until pins drain): 0 with
+// `*out_os` = the OS handle released and closed; BAD_HANDLE (also when the owner thread has
+// ended: the slot is reclaimed, both handles closed, no release); WRONG_THREAD.
 int32_t pion_win_ops_test_mutex_release(int64_t handle, uint64_t tid, uintptr_t *out_os);
+// Fake owner threads are their thread ids (< 4096): marks one ended (1) or alive (0); -1 when out
+// of range. A slot whose owner has ended is reclaimed without a release.
+int32_t pion_win_ops_test_mutex_set_thread_dead(uint64_t tid, int32_t dead);
+// Totals over fake slots: out[0] = ReleaseMutex calls, out[1] = mutex handle closes,
+// out[2] = thread handle closes.
+void pion_win_ops_test_mutex_counters(uint64_t out[3]);
 // Forces the generation counter of a slot (to test retirement); returns 0 or -1 for a bad index.
 int32_t pion_win_ops_test_mutex_set_slot_gen(uint32_t slot, uint64_t gen);
 #define PION_WIN_OPS_MUTEX_SLOTS_FOR_TESTS 1024u

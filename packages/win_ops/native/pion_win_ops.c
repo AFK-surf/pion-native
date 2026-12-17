@@ -219,6 +219,38 @@ uint8_t *pion_win_ops_utf16_to_utf8(const uint16_t *s, int64_t units, int64_t *o
     return out;
 }
 
+uint8_t *pion_win_ops_decode_reg_sz(const uint8_t *raw, size_t cb, int64_t *out_len, int32_t *out_kind) {
+    *out_len = 0;
+    *out_kind = 0;
+    if (cb > PION_WIN_OPS_MAX_REG_BYTES) {
+        *out_kind = PION_WIN_OPS_BAD_TOO_LONG;
+        return NULL;
+    }
+    if ((cb & 1u) != 0 || (raw == NULL && cb > 0)) {
+        *out_kind = PION_WIN_OPS_BAD_FORMAT; // an odd byte count is never truncated
+        return NULL;
+    }
+    size_t units = cb / 2;
+    // Little-endian code units read byte by byte (no alignment assumed); trailing NULs dropped.
+    while (units > 0 && raw[2 * units - 2] == 0 && raw[2 * units - 1] == 0) {
+        units--;
+    }
+    if (units > PION_WIN_OPS_MAX_REG_BYTES / 2 - 1) {
+        *out_kind = PION_WIN_OPS_BAD_TOO_LONG; // no room left for the terminator
+        return NULL;
+    }
+    uint16_t *w = malloc((units > 0 ? units : 1) * sizeof(uint16_t));
+    if (w == NULL) {
+        return NULL; // kind 0
+    }
+    for (size_t i = 0; i < units; i++) {
+        w[i] = (uint16_t)(raw[2 * i] | (uint16_t)raw[2 * i + 1] << 8);
+    }
+    uint8_t *r = pion_win_ops_utf16_to_utf8(w, (int64_t)units, out_len, out_kind);
+    free(w);
+    return r;
+}
+
 // ---------------------------------------------------------------------------------------------
 // SHA-256 (FIPS 180-4) and SHA-1 (RFC 3174)
 // ---------------------------------------------------------------------------------------------
@@ -797,6 +829,22 @@ static uint8_t *signer_from_state(HANDLE state, int64_t *out_len, int32_t *out_s
         out[1] = PION_WIN_OPS_STAGE_PROVIDER;
         return NULL;
     }
+    // The issuer: chain element 1 of the same verified state. A chain of one has none (tag 9
+    // empty); a longer chain whose element 1 cannot be read is an error, never an empty digest.
+    const uint8_t *issuer = NULL;
+    size_t issuer_len = 0;
+    if (sg->csCertChain >= 2) {
+        CRYPT_PROVIDER_CERT *ic = WTHelperGetProvCertFromChain(sg, 1);
+        if (ic == NULL || ic->pCert == NULL || ic->pCert->pbCertEncoded == NULL || ic->pCert->cbCertEncoded == 0) {
+            DWORD le = GetLastError();
+            *out_status = PION_WIN_OPS_E_OS;
+            out[0] = le != 0 ? (int64_t)le : ERROR_INVALID_DATA;
+            out[1] = PION_WIN_OPS_STAGE_PROVIDER;
+            return NULL;
+        }
+        issuer = ic->pCert->pbCertEncoded;
+        issuer_len = ic->pCert->cbCertEncoded;
+    }
     int timestamped = 0;
     for (DWORD i = 0; sg->pasCounterSigners != NULL && i < sg->csCounterSigners; i++) {
         const CRYPT_PROVIDER_SGNR *cs = &sg->pasCounterSigners[i];
@@ -824,16 +872,6 @@ static uint8_t *signer_from_state(HANDLE state, int64_t *out_len, int32_t *out_s
         out[0] = (int64_t)err;
         out[1] = PION_WIN_OPS_STAGE_CERT_NAME;
     } else {
-        // The issuer: chain element 1 of the same verified state (none for a chain of one).
-        const uint8_t *issuer = NULL;
-        size_t issuer_len = 0;
-        if (sg->csCertChain >= 2) {
-            CRYPT_PROVIDER_CERT *ic = WTHelperGetProvCertFromChain(sg, 1);
-            if (ic != NULL && ic->pCert != NULL && ic->pCert->pbCertEncoded != NULL && ic->pCert->cbCertEncoded > 0) {
-                issuer = ic->pCert->pbCertEncoded;
-                issuer_len = ic->pCert->cbCertEncoded;
-            }
-        }
         const uint16_t *const cf[5] = {fields[0], fields[1], fields[2], fields[3], fields[4]};
         int64_t reason = 0;
         rec = pion_win_ops_pack_signer(cert->pbCertEncoded, cert->cbCertEncoded, cf, units, timestamped, issuer,
@@ -1093,6 +1131,44 @@ int32_t pion_win_ops_is_network_dos_device(const uint8_t *dos_utf8, int64_t len)
     return 0;
 }
 
+static int hex_digit(uint8_t c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+int32_t pion_win_ops_extract_volume_guid_root(const uint8_t *guid_utf8, int64_t len, char out_root[64]) {
+    static const char prefix[] = "\\\\?\\Volume{"; // \\?\Volume{ (11 bytes)
+    if (out_root != NULL) {
+        out_root[0] = 0;
+    }
+    if (guid_utf8 == NULL || len < PION_WIN_OPS_VOLUME_GUID_ROOT_LEN) {
+        return 0;
+    }
+    for (int64_t i = 0; i < len; i++) {
+        if (guid_utf8[i] == 0) {
+            return 0;
+        }
+    }
+    const uint8_t *p = guid_utf8;
+    if (memcmp(p, prefix, 11) != 0) {
+        return 0;
+    }
+    // 8-4-4-4-12 hex digits at offsets 11..46, hyphens at 19, 24, 29, 34.
+    for (int i = 11; i < 47; i++) {
+        int hyphen = i == 19 || i == 24 || i == 29 || i == 34;
+        if (hyphen ? p[i] != '-' : !hex_digit(p[i])) {
+            return 0;
+        }
+    }
+    if (p[47] != '}' || p[48] != '\\') {
+        return 0;
+    }
+    if (out_root != NULL) {
+        memcpy(out_root, p, PION_WIN_OPS_VOLUME_GUID_ROOT_LEN);
+        out_root[PION_WIN_OPS_VOLUME_GUID_ROOT_LEN] = 0;
+    }
+    return 1;
+}
+
 static int str_eq_ci(const char *a, const char *b) {
     for (;; a++, b++) {
         if (ascii_upper((unsigned char)*a) != ascii_upper((unsigned char)*b)) {
@@ -1169,10 +1245,17 @@ int32_t pion_win_ops_check_acl_policy(const char *owner_sid, const pion_win_ops_
 // ---------------------------------------------------------------------------------------------
 //
 // Handles are `generation << 16 | (slot + 1)`; each slot carries one atomic word
-// `generation << 17 | closing << 16 | inflight` (the fs_ops model). `release` checks the handle
-// and the owning thread under `g_table_lock`, sets `closing`, waits on `g_table_cond` until
-// `inflight` drains, detaches the OS handle, then releases / closes it outside every lock and
-// finally frees the slot (retired once its generation is exhausted, never wrapped).
+// `generation << 17 | closing << 16 | inflight` (the fs_ops model). Each slot also holds the
+// owning thread's id and a `SYNCHRONIZE` handle to that thread (`OpenThread`): while that handle
+// is open Windows never reuses the thread id, and the handle is signalled exactly when the thread
+// has ended. `release` checks the handle under `g_table_lock`; when the owner has ended the slot
+// is reclaimed (closing, drained, both OS handles closed outside every lock with no
+// `ReleaseMutex`: the kernel already abandoned the mutex) and the call is BAD_HANDLE; another live
+// thread is WRONG_THREAD; otherwise it sets `closing`, waits on `g_table_cond` until `inflight`
+// drains, detaches the OS handles, then releases / closes them outside every lock and finally
+// frees the slot (retired once its generation is exhausted, never wrapped). `mx_register`
+// reclaims every dead-owner slot the same way when it finds the table full, so threads that end
+// without releasing never exhaust it.
 
 #if defined(_WIN32) || defined(PION_WIN_OPS_TESTING)
 
@@ -1234,16 +1317,77 @@ MX_MAYBE_UNUSED static uint64_t mx_fetch_sub(volatile uint64_t *p, uint64_t v) {
 typedef struct {
     volatile uint64_t state; // generation << 17 | closing << 16 | inflight
     uintptr_t os;            // the OS mutex handle (g_table_lock)
+    uintptr_t owner_thread;  // SYNCHRONIZE handle to the acquiring thread (g_table_lock)
     uint64_t owner_tid;      // the acquiring thread (fixed while the generation lives)
     uint64_t gen;            // last generation handed out (g_table_lock)
     uint8_t in_use;          // g_table_lock
     uint8_t retired;         // g_table_lock
+    uint8_t fake;            // test registration: fake OS handles (PION_WIN_OPS_TESTING only)
 } mx_slot_t;
 
 static mx_lock_t g_table_lock = MX_LOCK_INIT;
 static mx_cond_t g_table_cond = MX_COND_INIT;
 static mx_slot_t g_mx[MX_SLOTS];
 static uint32_t g_mx_hint = 0;
+
+// OS operations on a slot's handles. Test registrations (`fake`) never reach the OS: thread
+// liveness comes from a test-controlled table and every release / close is counted instead.
+#ifdef PION_WIN_OPS_TESTING
+#define MX_FAKE_THREADS 4096u
+static volatile uint8_t g_fake_dead[MX_FAKE_THREADS];
+static volatile uint64_t g_fake_releases, g_fake_os_closes, g_fake_thread_closes;
+static void mx_count(volatile uint64_t *c) { __atomic_add_fetch(c, 1u, __ATOMIC_SEQ_CST); }
+#endif
+
+static int mx_owner_dead(int fake, uintptr_t thread) {
+    (void)fake;
+#ifdef PION_WIN_OPS_TESTING
+    if (fake) {
+        return thread < MX_FAKE_THREADS && __atomic_load_n(&g_fake_dead[thread], __ATOMIC_SEQ_CST) != 0;
+    }
+#endif
+#if defined(_WIN32)
+    return WaitForSingleObject((HANDLE)thread, 0) == WAIT_OBJECT_0;
+#else
+    (void)thread;
+    return 0;
+#endif
+}
+
+// ReleaseMutex: 0 or the Win32 error.
+static uint32_t mx_os_release(int fake, uintptr_t os) {
+    (void)fake;
+#ifdef PION_WIN_OPS_TESTING
+    if (fake) {
+        mx_count(&g_fake_releases);
+        return 0;
+    }
+#endif
+#if defined(_WIN32)
+    return ReleaseMutex((HANDLE)os) ? 0u : (uint32_t)GetLastError();
+#else
+    (void)os;
+    return 0;
+#endif
+}
+
+static void mx_os_close(int fake, uintptr_t os, uintptr_t thread) {
+    (void)fake;
+#ifdef PION_WIN_OPS_TESTING
+    if (fake) {
+        mx_count(&g_fake_os_closes);
+        mx_count(&g_fake_thread_closes);
+        return;
+    }
+#endif
+#if defined(_WIN32)
+    CloseHandle((HANDLE)os);
+    CloseHandle((HANDLE)thread);
+#else
+    (void)os;
+    (void)thread;
+#endif
+}
 
 static int mx_decode(int64_t h, uint32_t *slot, uint64_t *gen) {
     if (h <= 0) {
@@ -1260,10 +1404,10 @@ static int mx_decode(int64_t h, uint32_t *slot, uint64_t *gen) {
     return 1;
 }
 
-// Publishes an acquired OS mutex; 0 when the table is full (the caller releases it).
-static int64_t mx_register(uintptr_t os, uint64_t owner_tid) {
-    int64_t handle = 0;
-    mx_lock(&g_table_lock);
+static void mx_finish(uint32_t idx);
+
+// Takes a free slot (g_table_lock held); 0 when there is none.
+static int64_t mx_take(uintptr_t os, uintptr_t owner_thread, uint64_t owner_tid, int fake) {
     for (uint32_t n = 0; n < MX_SLOTS; n++) {
         uint32_t i = (g_mx_hint + n) % MX_SLOTS;
         mx_slot_t *s = &g_mx[i];
@@ -1273,34 +1417,100 @@ static int64_t mx_register(uintptr_t os, uint64_t owner_tid) {
         uint64_t gen = s->gen + 1u;
         s->gen = gen;
         s->os = os;
+        s->owner_thread = owner_thread;
         s->owner_tid = owner_tid;
+        s->fake = (uint8_t)(fake != 0);
         s->in_use = 1;
         mx_store(&s->state, gen << MX_GEN_SHIFT);
-        handle = (int64_t)((gen << 16) | (uint64_t)(i + 1u));
         g_mx_hint = (i + 1u) % MX_SLOTS;
-        break;
+        return (int64_t)((gen << 16) | (uint64_t)(i + 1u));
+    }
+    return 0;
+}
+
+// Reclaims every slot whose owner thread has ended (g_table_lock held on entry and on return):
+// marks them closing under the lock (only idle ones: no pin in flight), detaches both OS handles,
+// closes them outside the lock with no ReleaseMutex (the kernel abandoned the mutex when its
+// owner ended), then frees the slots. Returns how many were reclaimed.
+static uint32_t mx_reclaim_dead_locked(void) {
+    uint32_t idx[64];
+    uintptr_t os[64], thr[64];
+    uint8_t fake[64];
+    uint32_t total = 0;
+    for (;;) {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < MX_SLOTS && n < 64u; i++) {
+            mx_slot_t *s = &g_mx[i];
+            if (!s->in_use) {
+                continue;
+            }
+            uint64_t st = mx_load(&s->state);
+            if ((st & MX_CLOSING) != 0 || (st & MX_INFLIGHT) != 0 || !mx_owner_dead(s->fake, s->owner_thread)) {
+                continue;
+            }
+            if (!mx_cas(&s->state, &st, st | MX_CLOSING)) {
+                continue; // a pin raced in: leave it for the next pass
+            }
+            idx[n] = i;
+            os[n] = s->os;
+            thr[n] = s->owner_thread;
+            fake[n] = s->fake;
+            s->os = 0;
+            s->owner_thread = 0;
+            n++;
+        }
+        if (n == 0) {
+            return total;
+        }
+        mx_unlock(&g_table_lock);
+        for (uint32_t k = 0; k < n; k++) {
+            mx_os_close(fake[k], os[k], thr[k]);
+        }
+        for (uint32_t k = 0; k < n; k++) {
+            mx_finish(idx[k]);
+        }
+        total += n;
+        mx_lock(&g_table_lock);
+    }
+}
+
+// Publishes an acquired OS mutex and a SYNCHRONIZE handle to its owner thread; 0 when the table
+// is full even after reclaiming dead owners' slots (the caller releases and closes both).
+static int64_t mx_register(uintptr_t os, uintptr_t owner_thread, uint64_t owner_tid, int fake) {
+    mx_lock(&g_table_lock);
+    int64_t handle = mx_take(os, owner_thread, owner_tid, fake);
+    if (handle == 0 && mx_reclaim_dead_locked() > 0) {
+        handle = mx_take(os, owner_thread, owner_tid, fake);
     }
     mx_unlock(&g_table_lock);
     return handle;
 }
 
-// First half of a release: validates the handle and the owner, marks it closing, drains pins
-// and detaches the OS handle. The slot stays in use (closing) until `mx_finish`.
-static int32_t mx_begin_release(int64_t h, uint64_t tid, uint32_t *out_slot, uintptr_t *out_os) {
+// A release: validates the handle; reclaims the slot (BAD_HANDLE, no ReleaseMutex) when the
+// owner thread has ended; refuses another live thread (WRONG_THREAD, nothing changes); otherwise
+// marks it closing, drains pins, detaches the OS handles and releases / closes them outside every
+// lock before freeing the slot. `*out_os` = the mutex handle released (0 unless OK); `*out_err` =
+// the ReleaseMutex error (0 when it succeeded).
+static int32_t mx_release(int64_t h, uint64_t tid, uintptr_t *out_os, uint32_t *out_err) {
     uint32_t idx = 0;
     uint64_t gen = 0;
+    *out_os = 0;
+    *out_err = 0;
     if (!mx_decode(h, &idx, &gen)) {
         return PION_WIN_OPS_E_BAD_HANDLE;
     }
     mx_slot_t *s = &g_mx[idx];
     mx_lock(&g_table_lock);
     uint64_t st = mx_load(&s->state);
+    int dead = 0;
     for (;;) {
         if (!s->in_use || (st >> MX_GEN_SHIFT) != gen || (st & MX_CLOSING) != 0) {
             mx_unlock(&g_table_lock);
             return PION_WIN_OPS_E_BAD_HANDLE;
         }
-        if (s->owner_tid != tid) {
+        // The owner's thread handle is still open, so its id cannot belong to another thread yet.
+        dead = mx_owner_dead(s->fake, s->owner_thread);
+        if (!dead && s->owner_tid != tid) {
             // Never marked closing: the owner can still release it.
             mx_unlock(&g_table_lock);
             return PION_WIN_OPS_E_WRONG_THREAD;
@@ -1312,11 +1522,19 @@ static int32_t mx_begin_release(int64_t h, uint64_t tid, uint32_t *out_slot, uin
     while ((mx_load(&s->state) & MX_INFLIGHT) != 0) {
         mx_cond_wait(&g_table_cond, &g_table_lock);
     }
-    *out_os = s->os;
+    uintptr_t os = s->os, thr = s->owner_thread;
+    int fake = s->fake;
     s->os = 0;
+    s->owner_thread = 0;
     mx_unlock(&g_table_lock);
-    *out_slot = idx;
-    return PION_WIN_OPS_OK;
+    // Outside every lock.
+    if (!dead) {
+        *out_err = mx_os_release(fake, os);
+        *out_os = os;
+    }
+    mx_os_close(fake, os, thr);
+    mx_finish(idx);
+    return dead ? PION_WIN_OPS_E_BAD_HANDLE : PION_WIN_OPS_OK;
 }
 
 static void mx_finish(uint32_t idx) {
@@ -1363,7 +1581,22 @@ MX_MAYBE_UNUSED static void mx_unpin(mx_slot_t *s) {
 
 #ifdef PION_WIN_OPS_TESTING
 int64_t pion_win_ops_test_mutex_register(uintptr_t os_handle, uint64_t owner_tid) {
-    return mx_register(os_handle, owner_tid);
+    // The fake thread token is the thread id itself (see pion_win_ops_test_mutex_set_thread_dead).
+    return mx_register(os_handle, (uintptr_t)owner_tid, owner_tid, 1);
+}
+
+int32_t pion_win_ops_test_mutex_set_thread_dead(uint64_t tid, int32_t dead) {
+    if (tid >= MX_FAKE_THREADS) {
+        return -1;
+    }
+    __atomic_store_n(&g_fake_dead[tid], (uint8_t)(dead != 0), __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+void pion_win_ops_test_mutex_counters(uint64_t out[3]) {
+    out[0] = __atomic_load_n(&g_fake_releases, __ATOMIC_SEQ_CST);
+    out[1] = __atomic_load_n(&g_fake_os_closes, __ATOMIC_SEQ_CST);
+    out[2] = __atomic_load_n(&g_fake_thread_closes, __ATOMIC_SEQ_CST);
 }
 
 int32_t pion_win_ops_test_mutex_pin(int64_t handle) {
@@ -1379,13 +1612,8 @@ void pion_win_ops_test_mutex_unpin(int64_t handle) {
 }
 
 int32_t pion_win_ops_test_mutex_release(int64_t handle, uint64_t tid, uintptr_t *out_os) {
-    uint32_t idx = 0;
-    *out_os = 0;
-    int32_t st = mx_begin_release(handle, tid, &idx, out_os);
-    if (st == PION_WIN_OPS_OK) {
-        mx_finish(idx);
-    }
-    return st;
+    uint32_t err = 0;
+    return mx_release(handle, tid, out_os, &err);
 }
 
 int32_t pion_win_ops_test_mutex_set_slot_gen(uint32_t slot, uint64_t gen) {
@@ -1536,10 +1764,21 @@ int32_t pion_win_ops_mutex_try_acquire(const uint8_t *name, int64_t name_len, in
         CloseHandle(h);
         return os_fail(out, err, PION_WIN_OPS_STAGE_WAIT_MUTEX);
     }
-    int64_t handle = mx_register((uintptr_t)h, (uint64_t)GetCurrentThreadId());
+    // A SYNCHRONIZE handle to this thread: while it is open the thread id is never reused, and it
+    // is signalled exactly when this thread has ended (its slot can then be reclaimed).
+    DWORD tid = GetCurrentThreadId();
+    HANDLE thr = OpenThread(SYNCHRONIZE, FALSE, tid);
+    if (thr == NULL) {
+        err = GetLastError();
+        ReleaseMutex(h);
+        CloseHandle(h);
+        return os_fail(out, err, PION_WIN_OPS_STAGE_OPEN_THREAD);
+    }
+    int64_t handle = mx_register((uintptr_t)h, (uintptr_t)thr, (uint64_t)tid, 0);
     if (handle == 0) {
         ReleaseMutex(h);
         CloseHandle(h);
+        CloseHandle(thr);
         out[0] = ERROR_TOO_MANY_OPEN_FILES;
         out[1] = PION_WIN_OPS_STAGE_TABLE_FULL;
         return PION_WIN_OPS_E_OS;
@@ -1555,9 +1794,9 @@ int32_t pion_win_ops_mutex_release(int64_t handle, int64_t *out) {
     (void)handle;
     return PION_WIN_OPS_E_BAD_HANDLE; // no handle is ever issued off Windows
 #else
-    uint32_t idx = 0;
     uintptr_t os = 0;
-    int32_t st = mx_begin_release(handle, (uint64_t)GetCurrentThreadId(), &idx, &os);
+    uint32_t err = 0;
+    int32_t st = mx_release(handle, (uint64_t)GetCurrentThreadId(), &os, &err);
     if (st == PION_WIN_OPS_E_WRONG_THREAD) {
         out[0] = ERROR_NOT_OWNER;
         out[1] = PION_WIN_OPS_STAGE_RELEASE_MUTEX;
@@ -1566,16 +1805,8 @@ int32_t pion_win_ops_mutex_release(int64_t handle, int64_t *out) {
     if (st != PION_WIN_OPS_OK) {
         return st;
     }
-    // Outside every lock.
-    HANDLE h = (HANDLE)os;
-    DWORD err = 0;
-    if (!ReleaseMutex(h)) {
-        err = GetLastError();
-    }
-    CloseHandle(h);
-    mx_finish(idx);
     if (err != 0) {
-        return os_fail(out, err, PION_WIN_OPS_STAGE_RELEASE_MUTEX);
+        return os_fail(out, (DWORD)err, PION_WIN_OPS_STAGE_RELEASE_MUTEX);
     }
     return PION_WIN_OPS_OK;
 #endif
@@ -1723,9 +1954,9 @@ done:
     return st;
 }
 
-// `GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)` grown until it fits, as
-// UTF-8. NULL with `*status` set.
-static uint8_t *final_path(HANDLE h, int64_t *len, int32_t *status, int64_t *out) {
+// `GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED | volume)` (`VOLUME_NAME_DOS` or
+// `VOLUME_NAME_GUID`) grown until it fits, as UTF-8. NULL with `*status` set (`stage`).
+static uint8_t *final_path(HANDLE h, DWORD volume, int32_t stage, int64_t *len, int32_t *status, int64_t *out) {
     DWORD cap = MAX_PATH + 1;
     for (int attempt = 0; attempt < 8; attempt++) {
         wchar_t *buf = malloc((size_t)cap * sizeof(wchar_t));
@@ -1733,22 +1964,22 @@ static uint8_t *final_path(HANDLE h, int64_t *len, int32_t *status, int64_t *out
             *status = PION_WIN_OPS_E_NOMEM;
             return NULL;
         }
-        DWORD n = GetFinalPathNameByHandleW(h, buf, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        DWORD n = GetFinalPathNameByHandleW(h, buf, cap, FILE_NAME_NORMALIZED | volume);
         if (n == 0) {
             DWORD err = GetLastError();
             free(buf);
-            *status = os_fail(out, err, PION_WIN_OPS_STAGE_FINAL_PATH);
+            *status = os_fail(out, err, stage);
             return NULL;
         }
         if (n < cap) {
-            uint8_t *s = narrow(buf, n, len, status, out, PION_WIN_OPS_STAGE_FINAL_PATH);
+            uint8_t *s = narrow(buf, n, len, status, out, stage);
             free(buf);
             return s;
         }
         free(buf);
         cap = n + 1; // n is the size needed, terminator included; +1 guards a racing rename
     }
-    *status = os_fail(out, ERROR_INSUFFICIENT_BUFFER, PION_WIN_OPS_STAGE_FINAL_PATH);
+    *status = os_fail(out, ERROR_INSUFFICIENT_BUFFER, stage);
     return NULL;
 }
 
@@ -1796,7 +2027,7 @@ static int32_t path_security(const wchar_t *w, int32_t require_dir, int32_t poli
         return os_fail(out, err, PION_WIN_OPS_STAGE_OPEN_PATH);
     }
     int32_t st = PION_WIN_OPS_OK;
-    uint8_t *fin = NULL, *dev = NULL;
+    uint8_t *fin = NULL, *dev = NULL, *vol = NULL;
     BY_HANDLE_FILE_INFORMATION info;
     memset(&info, 0, sizeof info);
     if (!GetFileInformationByHandle(h, &info)) {
@@ -1814,7 +2045,7 @@ static int32_t path_security(const wchar_t *w, int32_t require_dir, int32_t poli
         goto done;
     }
     int64_t fin_len = 0, dev_len = 0;
-    fin = final_path(h, &fin_len, &st, out);
+    fin = final_path(h, VOLUME_NAME_DOS, PION_WIN_OPS_STAGE_FINAL_PATH, &fin_len, &st, out);
     if (fin == NULL) {
         goto done;
     }
@@ -1841,10 +2072,35 @@ static int32_t path_security(const wchar_t *w, int32_t require_dir, int32_t poli
         st = PION_WIN_OPS_E_NON_LOCAL;
         goto done;
     }
+    // The drive letter checks above read a mapping that can change; the volume GUID path of the
+    // same handle names the volume itself, so its drive type cannot be swapped under us.
+    int64_t vol_len = 0;
+    vol = final_path(h, VOLUME_NAME_GUID, PION_WIN_OPS_STAGE_VOLUME_PATH, &vol_len, &st, out);
+    if (vol == NULL) {
+        goto done;
+    }
+    char groot[64];
+    if (!pion_win_ops_extract_volume_guid_root(vol, vol_len, groot)) {
+        out[0] = PION_WIN_OPS_NONLOCAL_PATH;
+        st = PION_WIN_OPS_E_NON_LOCAL;
+        goto done;
+    }
+    wchar_t wroot[PION_WIN_OPS_VOLUME_GUID_ROOT_LEN + 1];
+    for (int i = 0; i <= PION_WIN_OPS_VOLUME_GUID_ROOT_LEN; i++) {
+        wroot[i] = (wchar_t)(unsigned char)groot[i]; // ASCII, NUL included
+    }
+    type = GetDriveTypeW(wroot);
+    if (type != DRIVE_FIXED) {
+        out[0] = PION_WIN_OPS_NONLOCAL_DRIVE_TYPE;
+        out[1] = (int64_t)type;
+        st = PION_WIN_OPS_E_NON_LOCAL;
+        goto done;
+    }
     st = check_handle_acl(h, policy, out);
 done:
     free(fin);
     free(dev);
+    free(vol);
     CloseHandle(h);
     return st;
 }
@@ -2041,11 +2297,13 @@ uint8_t *pion_win_ops_reg_get_string(int32_t hive, const uint8_t *subkey, int64_
     if (*out_status != PION_WIN_OPS_OK) {
         goto done;
     }
+    // The buffer never exceeds PION_WIN_OPS_MAX_REG_BYTES: a larger value is refused, never
+    // truncated.
     DWORD cap = 512, type = 0, cb = 0;
     LSTATUS r = ERROR_MORE_DATA;
     for (int attempt = 0; attempt < 8 && r == ERROR_MORE_DATA; attempt++) {
         free(buf);
-        buf = malloc((size_t)cap + 2);
+        buf = malloc((size_t)cap);
         if (buf == NULL) {
             *out_status = PION_WIN_OPS_E_NOMEM;
             goto done;
@@ -2054,26 +2312,36 @@ uint8_t *pion_win_ops_reg_get_string(int32_t hive, const uint8_t *subkey, int64_
         r = RegQueryValueExW(k, wname, NULL, &type, buf, &cb);
         if (r == ERROR_MORE_DATA) {
             if (cb > PION_WIN_OPS_MAX_REG_BYTES) {
-                break; // refused, never truncated
+                break;
             }
-            cap = cb + 2; // the value may grow between calls
+            // The value may grow between calls.
+            cap = cb <= PION_WIN_OPS_MAX_REG_BYTES - 2 ? cb + 2 : PION_WIN_OPS_MAX_REG_BYTES;
         }
     }
     if (r != ERROR_SUCCESS) {
         *out_status = os_fail(out, (DWORD)r, PION_WIN_OPS_STAGE_REG_QUERY);
         goto done;
     }
+    if (cb > cap || cb > PION_WIN_OPS_MAX_REG_BYTES) {
+        *out_status = os_fail(out, ERROR_MORE_DATA, PION_WIN_OPS_STAGE_REG_QUERY);
+        goto done;
+    }
     if (type != REG_SZ && type != REG_EXPAND_SZ) {
         *out_status = os_fail(out, ERROR_INVALID_DATA, PION_WIN_OPS_STAGE_REG_QUERY);
         goto done;
     }
-    // An odd trailing byte is dropped, then every trailing NUL; an inner NUL is refused.
-    size_t units = cb / 2;
-    const wchar_t *wv = (const wchar_t *)buf;
-    while (units > 0 && wv[units - 1] == 0) {
-        units--;
+    {
+        int32_t kind = 0;
+        result = pion_win_ops_decode_reg_sz(buf, (size_t)cb, out_len, &kind);
+        if (result == NULL) {
+            if (kind == 0) {
+                *out_status = PION_WIN_OPS_E_NOMEM;
+            } else {
+                *out_status = os_fail(out, kind == PION_WIN_OPS_BAD_TOO_LONG ? ERROR_MORE_DATA : ERROR_INVALID_DATA,
+                                      PION_WIN_OPS_STAGE_REG_QUERY);
+            }
+        }
     }
-    result = narrow(wv, units, out_len, out_status, out, PION_WIN_OPS_STAGE_REG_QUERY);
 done:
     if (k != NULL) {
         RegCloseKey(k);

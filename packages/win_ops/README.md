@@ -46,12 +46,18 @@ fn setup() -> Result[Unit, win_ops::WinOpsError] {
     Some(m) => m
     None => return Err(win_ops::WinOpsError::InvalidInput("another setup is running"))
   }
+  // Keep the result: a `?` here would return early and skip the release.
+  let result = setup_locked()
+  let _ = lock.release() // always, on the thread that acquired it
+  result
+}
+
+fn setup_locked() -> Result[Unit, win_ops::WinOpsError] {
   let data = win_ops::known_folder(win_ops::KnownFolder::ProgramData)?
   win_ops::verify_dir_security(data, win_ops::AdminAclPolicy::ManagedParent)?
   win_ops::ensure_admin_only_dir(data + "\\Example")?
   win_ops::reg_set_string(win_ops::RegHive::CurrentUser, "Software\\Classes\\.example", "", "Example.Doc")?
-  win_ops::shell_notify_assoc_changed()?
-  lock.release() // on the thread that acquired it
+  win_ops::shell_notify_assoc_changed()
 }
 ```
 
@@ -73,7 +79,8 @@ fn setup() -> Result[Unit, win_ops::WinOpsError] {
   `SGNR_TYPE_TIMESTAMP` — Authenticode or RFC 3161 — verified with `dwError == 0` and a non-empty
   chain; other countersigners do not count), `trust_status` (the `WinVerifyTrust` status, `0`)
   and, since v0.2, `issuer_sha256_hex` (SHA-256 of the DER encoding of chain element 1 of the
-  same verified state, the certificate that issued the leaf; `""` for a chain of one).
+  same verified state, the certificate that issued the leaf; `""` only for a chain of one: a
+  longer chain whose element 1 cannot be read is an `OsError`, never an empty digest).
 - **`ElevateOptions { working_dir, timeout_ms, show_window }`**: `default()` is the shell's
   default directory, no timeout (`-1`) and `SW_HIDE`. `timeout_ms` bounds only the wait for the
   started program to exit, from the moment `ShellExecuteExW` returns: the time the user spends on
@@ -125,14 +132,24 @@ fn setup() -> Result[Unit, win_ops::WinOpsError] {
   `release()` (or one on any copy after the first) is
   `InvalidInput("named mutex handle is invalid or already released")`. Win32 mutexes are
   recursive: the owning thread acquiring the same name again gets a second handle that must be
-  released too. A mutex never released is released by Windows when its thread ends.
+  released too. A mutex never released is released by Windows when its thread ends (the next
+  owner sees it abandoned). Its table entry holds an `OpenThread(SYNCHRONIZE)` handle to the
+  owning thread, so that thread id is never reused while the entry lives and the entry knows
+  exactly when the thread has ended; such an entry is reclaimed — both handles closed, never
+  `ReleaseMutex` — by the next `release()` of any copy (`InvalidInput(..)`, as for a released
+  handle) or by `try_acquire` when the 1024-entry table is full, so threads that end without
+  releasing never exhaust it. Release on every path: keep the protected work's `Result`, release,
+  then return it (see the example above).
 - **`verify_path_security(path, require_dir, policy)`** (and `verify_dir_security(path, policy)`
   = `require_dir: true`, `verify_admin_only_dir(path)` = `AdminOnly`): everything goes through one
   handle opened without following links, so nothing can be swapped between the checks:
   `ReparsePoint` for a reparse point (or a file when a directory is required), `NonLocalVolume`
-  unless the final path (`GetFinalPathNameByHandleW`, grown until it fits) is `\\?\X:\...` on a
-  `DRIVE_FIXED` drive whose `QueryDosDeviceW` target is no network redirector (`\Device\Mup`,
-  `\Device\LanmanRedirector`, `\Device\WebDavRedirector`, `\??\UNC\`), `UnsafeAcl` unless the owner is
+  unless the final path (`GetFinalPathNameByHandleW(VOLUME_NAME_DOS)`, grown until it fits) is
+  `\\?\X:\...` on a `DRIVE_FIXED` drive whose `QueryDosDeviceW` target is no network redirector
+  (`\Device\Mup`, `\Device\LanmanRedirector`, `\Device\WebDavRedirector`, `\??\UNC\`) **and** the
+  same handle's `VOLUME_NAME_GUID` path starts with an exact `\\?\Volume{GUID}\` root that
+  `GetDriveTypeW` also reports `DRIVE_FIXED` (a drive letter can be remapped between calls; the
+  volume GUID cannot), `UnsafeAcl` unless the owner is
   SYSTEM, Administrators or TrustedInstaller and every allow ACE for another SID stays within
   the `AdminAclPolicy`:
 
@@ -156,8 +173,10 @@ fn setup() -> Result[Unit, win_ops::WinOpsError] {
   cannot be combined with `replace_existing`.
 - **Registry** (`RegHive::{LocalMachine, CurrentUser}`; `subkey` required, `name == ""` is the
   default value; registry views are not redirected): `reg_get_string` reads `REG_SZ` /
-  `REG_EXPAND_SZ` (not expanded) up to 1 MiB, never truncated, trailing NULs dropped, anything
-  else `OsError(13)`; `reg_set_string` writes `REG_SZ` (key created when missing, value up to
+  `REG_EXPAND_SZ` (not expanded) up to 1 MiB (the read buffer never grows past it), never
+  truncated, trailing NULs dropped, then at most 524287 UTF-16 code units (larger:
+  `OsError(234)`, `ERROR_MORE_DATA`); an odd byte count, an inner NUL, an unpaired surrogate or
+  any other type is `OsError(13)`; `reg_set_string` writes `REG_SZ` (key created when missing, value up to
   524287 UTF-16 code units); `reg_get_dword` / `reg_set_dword` take exactly 4-byte `REG_DWORD`
   values `0..=0xFFFFFFFF`; `reg_delete_value`; `reg_delete_tree` (`RegDeleteTreeW`) refuses an
   empty subkey or one made only of separators, so a hive root is never deleted. A missing key or
@@ -192,7 +211,10 @@ fn setup() -> Result[Unit, win_ops::WinOpsError] {
   `fs_ops`; slots retired instead of wrapping its generation): it cannot be forged, a released or
   stale copy is refused, and `release` checks the handle and the owning thread under the table
   lock before setting `closing`, drains in-flight pins, then calls `ReleaseMutex` + `CloseHandle`
-  outside every lock.
+  (mutex and owner thread handles) outside every lock. The held `SYNCHRONIZE` thread handle keeps
+  the owner's thread id from being reused, so the thread check cannot be passed by a later thread
+  that got the same id; an entry whose owner has ended is reclaimed with `CloseHandle` only
+  (the kernel has already abandoned the mutex; `ReleaseMutex` is never called for it).
 - **No TOCTOU in path checks**: one handle, opened with `FILE_FLAG_OPEN_REPARSE_POINT`, answers
   every question; the path is never reopened. Every OS resource (`CloseHandle`, `LocalFree` of the
   security descriptor and SID strings, `CoTaskMemFree`, `RegCloseKey`) is released on every exit.
@@ -212,11 +234,17 @@ quoting against a reference C runtime splitter on 20,000 random argument lists, 
 record encoder (issuer digest included) and TLV walker, every branch of the `WinVerifyTrust`
 classifier and the timestamp predicate, the v0.2 pure decisions (final paths, DOS devices,
 administrator SIDs, every policy against every access bit, CREATOR OWNER, deny / unknown ACE
-types), validation of every OS entry point, the named mutex table through test hooks compiled
+types, volume GUID roots, raw `REG_SZ` decoding at and past its 1 MiB / 524287-unit limits, odd
+byte counts, inner NULs and lone surrogates), validation of every OS entry point (only refusals
+made before any OS call run on Windows; calls that pass validation are compiled only elsewhere,
+where they answer `Unsupported`, so the test has no side effect on a Windows host), the named
+mutex table through test hooks compiled
 only with `-DPION_WIN_OPS_TESTING` (forged, stale and double releases, a release from another
 thread that leaves the mutex releasable by its owner, a release waiting for in-flight pins, slot
-reuse with the next generation, retirement at the last generation, a full table, 8 owners racing
-under TSan), and 8 threads running the pure functions at once. `win_ops_test.pion` covers the Pion
+reuse with the next generation, retirement at the last generation, a full table, owners that end
+without releasing — refused even for the same thread id, reclaimed with both handles closed and
+no `ReleaseMutex`, 3072 such registrations never exhausting the 1024 slots — and 8 owners racing
+with full-table sweeps under TSan), and 8 threads running the pure functions at once. `win_ops_test.pion` covers the Pion
 API and every new error message (all assertions hold under `--release`), and `e2e/threads` races 8
 threads of quoting round trips and v0.1 / v0.2 validation (on Windows each thread also takes and
 releases its own named mutex). None of them verifies a real file, elevates, takes a real mutex

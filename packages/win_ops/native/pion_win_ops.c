@@ -3,7 +3,9 @@
 // portable pieces they rest on (strict UTF-8 <-> UTF-16, SHA-1 / SHA-256, `CommandLineToArgvW`
 // quoting, the signer record); v0.2.0 adds administrator checks, Known Folders, named mutexes,
 // single-handle path security checks, `MoveFileExW`, basic registry access, association change
-// notification and waiting for a process by id. Every buffer is owned by exactly one call; the
+// notification and waiting for a process by id; v0.3.0 adds the raw command line, `CreateProcessW`
+// with a verbatim command line, `.lnk` shortcuts (COM, balanced STA), `ShellExecuteW` open, error
+// message boxes, the DLL search order and the system directory. Every buffer is owned by exactly one call; the
 // only global mutable state is the named mutex handle table (`g_table_lock`, Windows and C test
 // builds only).
 
@@ -1246,9 +1248,10 @@ int32_t pion_win_ops_check_acl_policy(const char *owner_sid, const pion_win_ops_
 //
 // Handles are `generation << 16 | (slot + 1)`; each slot carries one atomic word
 // `generation << 17 | closing << 16 | inflight` (the fs_ops model). Each slot also holds the
-// owning thread's id and a `SYNCHRONIZE` handle to that thread (`OpenThread`): while that handle
-// is open Windows never reuses the thread id, and the handle is signalled exactly when the thread
-// has ended. `release` checks the handle under `g_table_lock`; when the owner has ended the slot
+// owning thread's id and a `SYNCHRONIZE` handle to that thread (`OpenThread`), signalled exactly
+// when the thread has ended. `release` first uses that retained handle to tell whether the owner
+// has exited and compares thread ids only while it is still alive (a thread id is unique while
+// the thread runs). `release` checks the handle under `g_table_lock`; when the owner has ended the slot
 // is reclaimed (closing, drained, both OS handles closed outside every lock with no
 // `ReleaseMutex`: the kernel already abandoned the mutex) and the call is BAD_HANDLE; another live
 // thread is WRONG_THREAD; otherwise it sets `closing`, waits on `g_table_cond` until `inflight`
@@ -1508,7 +1511,8 @@ static int32_t mx_release(int64_t h, uint64_t tid, uintptr_t *out_os, uint32_t *
             mx_unlock(&g_table_lock);
             return PION_WIN_OPS_E_BAD_HANDLE;
         }
-        // The owner's thread handle is still open, so its id cannot belong to another thread yet.
+        // The retained thread handle says whether the owner has exited; only while it is alive is
+        // its id compared (a thread id is unique while the thread runs).
         dead = mx_owner_dead(s->fake, s->owner_thread);
         if (!dead && s->owner_tid != tid) {
             // Never marked closing: the owner can still release it.
@@ -1764,8 +1768,9 @@ int32_t pion_win_ops_mutex_try_acquire(const uint8_t *name, int64_t name_len, in
         CloseHandle(h);
         return os_fail(out, err, PION_WIN_OPS_STAGE_WAIT_MUTEX);
     }
-    // A SYNCHRONIZE handle to this thread: while it is open the thread id is never reused, and it
-    // is signalled exactly when this thread has ended (its slot can then be reclaimed).
+    // A SYNCHRONIZE handle to this thread, signalled exactly when it has ended: `release` checks it
+    // first and compares thread ids only while the owner is alive (an id is unique while its
+    // thread runs); once it has ended the slot can be reclaimed.
     DWORD tid = GetCurrentThreadId();
     HANDLE thr = OpenThread(SYNCHRONIZE, FALSE, tid);
     if (thr == NULL) {
@@ -2580,5 +2585,740 @@ int32_t pion_win_ops_wait_pid_exit_code(int32_t pid, int64_t timeout_ms, int64_t
     }
     CloseHandle(h);
     return st;
+#endif
+}
+
+// =============================================================================================
+// v0.3.0
+// =============================================================================================
+
+// Validates one text argument: 0, or INVALID_INPUT with out[0] = field * 16 + kind.
+static int32_t check_field(const uint8_t *s, int64_t len, int32_t required, int64_t max_utf16, int32_t field,
+                           int64_t *out) {
+    int32_t kind = pion_win_ops_check_text(s, len, required, max_utf16);
+    return kind != 0 ? refuse(out, field, kind) : PION_WIN_OPS_OK;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure classifiers and the shortcut record
+// ---------------------------------------------------------------------------------------------
+
+#define WO_STG_E_FILENOTFOUND 0x80030002u
+#define WO_STG_E_PATHNOTFOUND 0x80030003u
+
+#if defined(_WIN32)
+_Static_assert((uint32_t)STG_E_FILENOTFOUND == WO_STG_E_FILENOTFOUND, "STG_E_FILENOTFOUND");
+_Static_assert((uint32_t)STG_E_PATHNOTFOUND == WO_STG_E_PATHNOTFOUND, "STG_E_PATHNOTFOUND");
+#endif
+
+int32_t pion_win_ops_is_missing_hr(uint32_t code) {
+    return win32_missing(code) || code == WO_STG_E_FILENOTFOUND || code == WO_STG_E_PATHNOTFOUND;
+}
+
+#define WO_E_NOINTERFACE 0x80004002u
+#define WO_E_FAIL 0x80004005u
+#define WO_VT_LPWSTR 31u
+
+#if defined(_WIN32)
+_Static_assert((uint32_t)E_NOINTERFACE == WO_E_NOINTERFACE, "E_NOINTERFACE");
+_Static_assert((uint32_t)E_FAIL == WO_E_FAIL, "E_FAIL");
+_Static_assert(VT_LPWSTR == WO_VT_LPWSTR, "VT_LPWSTR");
+#endif
+
+// The status of a failed HRESULT (or Win32 code): NOMEM for E_OUTOFMEMORY /
+// ERROR_NOT_ENOUGH_MEMORY (8) / ERROR_OUTOFMEMORY (14), NOT_FOUND for a missing file or
+// directory, otherwise OS.
+static int32_t hr_status(uint32_t code) {
+    uint32_t w = win32_of(code);
+    if (code == 0x8007000Eu || w == 8u || w == 14u) {
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    return pion_win_ops_is_missing_hr(code) ? PION_WIN_OPS_E_NOT_FOUND : PION_WIN_OPS_E_OS;
+}
+
+int32_t pion_win_ops_classify_prop_store_hr(uint32_t qi_hr, int32_t has_store, uint32_t get_hr, uint32_t vt,
+                                            int32_t has_str, int64_t *out_code) {
+    *out_code = 0;
+    if ((int32_t)qi_hr < 0) {
+        if (qi_hr == WO_E_NOINTERFACE) {
+            return PION_WIN_OPS_PROP_STORE_EMPTY; // the link has no property store
+        }
+        *out_code = sext32(qi_hr);
+        return hr_status(qi_hr);
+    }
+    if (!has_store) {
+        *out_code = sext32(WO_E_FAIL); // success without an interface
+        return PION_WIN_OPS_E_OS;
+    }
+    if ((int32_t)get_hr < 0) {
+        *out_code = sext32(get_hr);
+        return hr_status(get_hr);
+    }
+    return vt == WO_VT_LPWSTR && has_str ? PION_WIN_OPS_PROP_STORE_READ : PION_WIN_OPS_PROP_STORE_EMPTY;
+}
+
+void pion_win_ops_classify_shell_execute(int64_t rc, int32_t *out_status, int64_t *out_code) {
+    if (rc > 32) {
+        *out_status = PION_WIN_OPS_OK;
+        *out_code = 0;
+        return;
+    }
+    *out_code = rc;
+    if (rc == 2 || rc == 3) { // SE_ERR_FNF / SE_ERR_PNF
+        *out_status = PION_WIN_OPS_E_NOT_FOUND;
+    } else if (rc == 8) { // SE_ERR_OOM
+        *out_status = PION_WIN_OPS_E_NOMEM;
+    } else {
+        *out_status = PION_WIN_OPS_E_OS;
+    }
+}
+
+uint8_t *pion_win_ops_pack_shortcut(const uint16_t *const fields[6], const int64_t units[6], int32_t icon_index,
+                                    int64_t *out_len, int32_t *out_status, int64_t *out_reason) {
+    static const uint8_t tags[6] = {PION_WIN_OPS_LNK_TARGET,    PION_WIN_OPS_LNK_WORK_DIR, PION_WIN_OPS_LNK_ARGS,
+                                    PION_WIN_OPS_LNK_ICON_PATH, PION_WIN_OPS_LNK_AUMID,    PION_WIN_OPS_LNK_DESCRIPTION};
+    *out_len = 0;
+    *out_reason = 0;
+    *out_status = PION_WIN_OPS_E_INVALID_INPUT;
+    uint8_t *text[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+    int64_t text_len[6] = {0, 0, 0, 0, 0, 0};
+    uint8_t *result = NULL;
+    size_t total = 5 + 4; // the icon index
+    for (int i = 0; i < 6; i++) {
+        int32_t kind = 0;
+        if (units[i] < 0 || units[i] > PION_WIN_OPS_MAX_UTF16) {
+            *out_reason = PION_WIN_OPS_FIELD_RECORD * 16 + (units[i] < 0 ? PION_WIN_OPS_BAD_FORMAT : PION_WIN_OPS_BAD_TOO_LONG);
+            goto done;
+        }
+        text[i] = pion_win_ops_utf16_to_utf8(fields[i], units[i], &text_len[i], &kind);
+        if (text[i] == NULL) {
+            if (kind == 0) {
+                *out_status = PION_WIN_OPS_E_NOMEM;
+            } else {
+                *out_reason = PION_WIN_OPS_FIELD_RECORD * 16 + kind;
+            }
+            goto done;
+        }
+        total += 5 + (size_t)text_len[i];
+    }
+    rec_t r = {malloc(total), 0};
+    if (r.data == NULL) {
+        *out_status = PION_WIN_OPS_E_NOMEM;
+        goto done;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (tags[i] == PION_WIN_OPS_LNK_AUMID) {
+            uint32_t v = (uint32_t)icon_index;
+            uint8_t le[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+            rec_put(&r, PION_WIN_OPS_LNK_ICON_INDEX, le, 4);
+        }
+        rec_put(&r, tags[i], text[i], (size_t)text_len[i]);
+    }
+    result = r.data;
+    *out_len = (int64_t)r.len;
+    *out_status = PION_WIN_OPS_OK;
+done:
+    for (int i = 0; i < 6; i++) {
+        free(text[i]);
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows: COM apartment, HRESULT failures, full paths
+// ---------------------------------------------------------------------------------------------
+
+#if defined(_WIN32)
+
+// Local copies (no `uuid` / `propsys` import library).
+static const CLSID WO_CLSID_ShellLink = {0x00021401, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const IID WO_IID_IShellLinkW = {0x000214F9, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const IID WO_IID_IPersistFile = {0x0000010B, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const IID WO_IID_IPropertyStore = {0x886D8EEB, 0x8CF2, 0x4446, {0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99}};
+static const PROPERTYKEY WO_PKEY_AppUserModel_ID = {
+    {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
+
+#define WO_RPC_E_CHANGED_MODE 0x80010106u
+_Static_assert((uint32_t)RPC_E_CHANGED_MODE == WO_RPC_E_CHANGED_MODE, "RPC_E_CHANGED_MODE");
+
+// A failed HRESULT (or Win32 code): NOMEM for E_OUTOFMEMORY / ERROR_(NOT_ENOUGH_MEMORY|OUTOFMEMORY),
+// NOT_FOUND for a missing file or directory, otherwise OS. out[0] = the code (sign-extended).
+static int32_t hr_fail(int64_t *out, HRESULT hr, int32_t stage) {
+    uint32_t code = (uint32_t)hr;
+    out[0] = sext32(code);
+    out[1] = stage;
+    return hr_status(code);
+}
+
+// Enters a single-threaded apartment on this thread. `*need_uninit` = 1 when this call must be
+// balanced by `CoUninitialize` (S_OK / S_FALSE), 0 when the thread already is in another
+// apartment (RPC_E_CHANGED_MODE: used as it is, never uninitialized).
+static int32_t com_enter(int *need_uninit, int64_t *out) {
+    *need_uninit = 0;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (SUCCEEDED(hr)) {
+        *need_uninit = 1;
+        return PION_WIN_OPS_OK;
+    }
+    if ((uint32_t)hr == WO_RPC_E_CHANGED_MODE) {
+        return PION_WIN_OPS_OK;
+    }
+    return hr_fail(out, hr, PION_WIN_OPS_STAGE_COM_INIT);
+}
+
+static void com_leave(int need_uninit) {
+    if (need_uninit) {
+        CoUninitialize();
+    }
+}
+
+// `GetFullPathNameW` grown until it fits (a few attempts: the current directory may change
+// between calls). NULL with the status set.
+static wchar_t *full_path(const wchar_t *w, int32_t *status, int64_t *out) {
+    DWORD cap = MAX_PATH + 1;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        wchar_t *buf = malloc((size_t)cap * sizeof(wchar_t));
+        if (buf == NULL) {
+            *status = PION_WIN_OPS_E_NOMEM;
+            return NULL;
+        }
+        DWORD n = GetFullPathNameW(w, cap, buf, NULL);
+        if (n == 0) {
+            DWORD err = GetLastError();
+            free(buf);
+            *status = os_fail(out, err != 0 ? err : ERROR_INVALID_NAME, PION_WIN_OPS_STAGE_FULL_PATH);
+            return NULL;
+        }
+        if (n < cap) {
+            return buf;
+        }
+        free(buf);
+        cap = n; // the size needed, terminator included
+    }
+    *status = os_fail(out, ERROR_INSUFFICIENT_BUFFER, PION_WIN_OPS_STAGE_FULL_PATH);
+    return NULL;
+}
+
+#endif // _WIN32
+
+// ---------------------------------------------------------------------------------------------
+// raw_command_line, spawn_raw_cmdline
+// ---------------------------------------------------------------------------------------------
+
+uint8_t *pion_win_ops_raw_command_line(int64_t *out_len, int32_t *out_status, int64_t *out) {
+    *out_len = 0;
+    clear_out(out);
+#if !defined(_WIN32)
+    *out_status = PION_WIN_OPS_E_UNSUPPORTED;
+    return NULL;
+#else
+    const wchar_t *w = GetCommandLineW();
+    if (w == NULL) {
+        w = L"";
+    }
+    *out_status = PION_WIN_OPS_OK;
+    return narrow(w, wcslen(w), out_len, out_status, out, PION_WIN_OPS_STAGE_COMMAND_LINE);
+#endif
+}
+
+int32_t pion_win_ops_spawn_raw_cmdline(const uint8_t *exe, int64_t exe_len, const uint8_t *cmdline,
+                                       int64_t cmdline_len, int64_t wait_ms, int64_t *out) {
+    clear_out(out);
+    out[2] = 0;
+    int32_t st = check_field(exe, exe_len, 1, PION_WIN_OPS_MAX_UTF16, PION_WIN_OPS_FIELD_EXE, out);
+    if (st == PION_WIN_OPS_OK) {
+        st = check_field(cmdline, cmdline_len, 0, PION_WIN_OPS_MAX_CMDLINE, PION_WIN_OPS_FIELD_CMDLINE, out);
+    }
+    if (st != PION_WIN_OPS_OK) {
+        return st;
+    }
+#if !defined(_WIN32)
+    (void)wait_ms;
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *w_exe = wide(exe, exe_len);
+    // A non-empty `cmdline` is passed as `lpCommandLine` exactly as given, in a writable heap copy
+    // (`CreateProcessW` may write into it); an empty one passes NULL: Windows then uses `exe`.
+    wchar_t *w_cmd = cmdline_len > 0 ? wide(cmdline, cmdline_len) : NULL;
+    if (w_exe == NULL || (cmdline_len > 0 && w_cmd == NULL)) {
+        free(w_exe);
+        free(w_cmd);
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (!CreateProcessW(w_exe, w_cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        st = os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_CREATE_PROCESS);
+        free(w_exe);
+        free(w_cmd);
+        return st;
+    }
+    CloseHandle(pi.hThread);
+    int64_t pid = (int64_t)(uint32_t)pi.dwProcessId, has_code = 0, exit_code = 0;
+    if (wait_ms > 0) {
+        DWORD wr = wait_sliced(pi.hProcess, wait_ms);
+        if (wr == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(pi.hProcess, &code)) {
+                has_code = 1;
+                exit_code = (int64_t)code;
+            } else {
+                st = os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_EXIT_CODE);
+            }
+        } else if (wr != WAIT_TIMEOUT) {
+            st = os_fail(out, wr == WAIT_FAILED ? GetLastError() : wr, PION_WIN_OPS_STAGE_WAIT);
+        }
+    }
+    CloseHandle(pi.hProcess);
+    free(w_exe);
+    free(w_cmd);
+    if (st == PION_WIN_OPS_OK) {
+        out[0] = pid;
+        out[1] = has_code;
+        out[2] = exit_code;
+    }
+    return st;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shortcuts (.lnk)
+// ---------------------------------------------------------------------------------------------
+
+int32_t pion_win_ops_create_shortcut(const uint8_t *lnk_path, int64_t lnk_path_len, const uint8_t *target,
+                                     int64_t target_len, const uint8_t *work_dir, int64_t work_dir_len,
+                                     const uint8_t *args, int64_t args_len, const uint8_t *icon_path,
+                                     int64_t icon_path_len, int32_t icon_index, const uint8_t *aumid,
+                                     int64_t aumid_len, const uint8_t *description, int64_t description_len,
+                                     int64_t *out) {
+    clear_out(out);
+    const uint8_t *const txt[7] = {lnk_path, target, work_dir, args, icon_path, aumid, description};
+    const int64_t len[7] = {lnk_path_len, target_len, work_dir_len, args_len, icon_path_len, aumid_len, description_len};
+    static const int32_t field[7] = {PION_WIN_OPS_FIELD_LNK_PATH,  PION_WIN_OPS_FIELD_TARGET,
+                                     PION_WIN_OPS_FIELD_WORK_DIR,  PION_WIN_OPS_FIELD_LNK_ARGS,
+                                     PION_WIN_OPS_FIELD_ICON_PATH, PION_WIN_OPS_FIELD_AUMID,
+                                     PION_WIN_OPS_FIELD_DESCRIPTION};
+    for (int i = 0; i < 7; i++) {
+        int32_t st = check_field(txt[i], len[i], i < 2, PION_WIN_OPS_MAX_UTF16, field[i], out);
+        if (st != PION_WIN_OPS_OK) {
+            return st;
+        }
+    }
+#if !defined(_WIN32)
+    (void)icon_index;
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *w[7] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    int64_t w_units[7] = {0, 0, 0, 0, 0, 0, 0};
+    wchar_t *full = NULL;
+    IShellLinkW *sl = NULL;
+    IPropertyStore *ps = NULL;
+    IPersistFile *pf = NULL;
+    int need_uninit = 0, com = 0;
+    int32_t st = PION_WIN_OPS_OK;
+    for (int i = 0; i < 7; i++) {
+        if (len[i] > 0) {
+            int32_t kind = 0;
+            w[i] = (wchar_t *)pion_win_ops_utf8_to_utf16(txt[i], len[i], &w_units[i], &kind);
+            if (w[i] == NULL) {
+                st = PION_WIN_OPS_E_NOMEM;
+                goto done;
+            }
+        }
+    }
+    full = full_path(w[0], &st, out);
+    if (full == NULL) {
+        goto done;
+    }
+    st = com_enter(&need_uninit, out);
+    if (st != PION_WIN_OPS_OK) {
+        goto done;
+    }
+    com = 1;
+    HRESULT hr = CoCreateInstance(&WO_CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &WO_IID_IShellLinkW, (void **)&sl);
+    if (FAILED(hr) || sl == NULL) {
+        st = hr_fail(out, FAILED(hr) ? hr : E_NOINTERFACE, PION_WIN_OPS_STAGE_SHELL_LINK);
+        sl = NULL;
+        goto done;
+    }
+    hr = sl->lpVtbl->SetPath(sl, w[1]);
+    if (SUCCEEDED(hr) && w[2] != NULL) {
+        hr = sl->lpVtbl->SetWorkingDirectory(sl, w[2]);
+    }
+    if (SUCCEEDED(hr) && w[3] != NULL) {
+        hr = sl->lpVtbl->SetArguments(sl, w[3]);
+    }
+    if (SUCCEEDED(hr) && w[4] != NULL) {
+        hr = sl->lpVtbl->SetIconLocation(sl, w[4], (int)icon_index);
+    }
+    if (SUCCEEDED(hr) && w[6] != NULL) {
+        hr = sl->lpVtbl->SetDescription(sl, w[6]);
+    }
+    if (FAILED(hr)) {
+        st = hr_fail(out, hr, PION_WIN_OPS_STAGE_SHORTCUT_SET);
+        goto done;
+    }
+    if (w[5] != NULL) {
+        hr = sl->lpVtbl->QueryInterface(sl, &WO_IID_IPropertyStore, (void **)&ps);
+        if (FAILED(hr) || ps == NULL) {
+            st = hr_fail(out, FAILED(hr) ? hr : E_NOINTERFACE, PION_WIN_OPS_STAGE_SHELL_LINK);
+            ps = NULL;
+            goto done;
+        }
+        // PropVariantClear frees `pwszVal` with CoTaskMemFree: it must come from CoTaskMemAlloc.
+        size_t bytes = ((size_t)w_units[5] + 1) * sizeof(wchar_t);
+        wchar_t *co = CoTaskMemAlloc(bytes);
+        if (co == NULL) {
+            st = PION_WIN_OPS_E_NOMEM;
+            goto done;
+        }
+        memcpy(co, w[5], bytes);
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        pv.vt = VT_LPWSTR;
+        pv.pwszVal = co;
+        hr = ps->lpVtbl->SetValue(ps, &WO_PKEY_AppUserModel_ID, &pv);
+        PropVariantClear(&pv);
+        if (SUCCEEDED(hr)) {
+            hr = ps->lpVtbl->Commit(ps);
+        }
+        if (FAILED(hr)) {
+            st = hr_fail(out, hr, PION_WIN_OPS_STAGE_PROPERTY_STORE);
+            goto done;
+        }
+    }
+    hr = sl->lpVtbl->QueryInterface(sl, &WO_IID_IPersistFile, (void **)&pf);
+    if (FAILED(hr) || pf == NULL) {
+        st = hr_fail(out, FAILED(hr) ? hr : E_NOINTERFACE, PION_WIN_OPS_STAGE_SHELL_LINK);
+        pf = NULL;
+        goto done;
+    }
+    hr = pf->lpVtbl->Save(pf, full, TRUE);
+    if (hr != S_OK) {
+        // S_FALSE means nothing was saved: an error too.
+        st = hr_fail(out, FAILED(hr) ? hr : E_FAIL, PION_WIN_OPS_STAGE_SHORTCUT_SAVE);
+    }
+done:
+    if (pf != NULL) {
+        pf->lpVtbl->Release(pf);
+    }
+    if (ps != NULL) {
+        ps->lpVtbl->Release(ps);
+    }
+    if (sl != NULL) {
+        sl->lpVtbl->Release(sl);
+    }
+    if (com) {
+        com_leave(need_uninit);
+    }
+    free(full);
+    for (int i = 0; i < 7; i++) {
+        free(w[i]);
+    }
+    return st;
+#endif
+}
+
+#if defined(_WIN32)
+// Getter buffer: 32768 UTF-16 code units for every getter. The bridge imposes no MAX_PATH limit,
+// but `IShellLinkW::GetPath` itself is still bounded by the Windows Shell's MAX_PATH.
+#define WO_LNK_CAP 32768
+#endif
+
+uint8_t *pion_win_ops_read_shortcut(const uint8_t *lnk_path, int64_t lnk_path_len, int64_t *out_len,
+                                    int32_t *out_status, int64_t *out) {
+    *out_len = 0;
+    clear_out(out);
+    *out_status = check_field(lnk_path, lnk_path_len, 1, PION_WIN_OPS_MAX_UTF16, PION_WIN_OPS_FIELD_LNK_PATH, out);
+    if (*out_status != PION_WIN_OPS_OK) {
+        return NULL;
+    }
+#if !defined(_WIN32)
+    *out_status = PION_WIN_OPS_E_UNSUPPORTED;
+    return NULL;
+#else
+    wchar_t *w = wide(lnk_path, lnk_path_len);
+    wchar_t *full = NULL;
+    wchar_t *field[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+    int64_t units[6] = {0, 0, 0, 0, 0, 0};
+    int icon = 0;
+    IShellLinkW *sl = NULL;
+    IPersistFile *pf = NULL;
+    IPropertyStore *ps = NULL;
+    int need_uninit = 0, com = 0;
+    uint8_t *rec = NULL;
+    int32_t st = PION_WIN_OPS_OK;
+    if (w == NULL) {
+        st = PION_WIN_OPS_E_NOMEM;
+        goto done;
+    }
+    full = full_path(w, &st, out);
+    if (full == NULL) {
+        goto done;
+    }
+    st = com_enter(&need_uninit, out);
+    if (st != PION_WIN_OPS_OK) {
+        goto done;
+    }
+    com = 1;
+    HRESULT hr = CoCreateInstance(&WO_CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &WO_IID_IShellLinkW, (void **)&sl);
+    if (FAILED(hr) || sl == NULL) {
+        st = hr_fail(out, FAILED(hr) ? hr : E_NOINTERFACE, PION_WIN_OPS_STAGE_SHELL_LINK);
+        sl = NULL;
+        goto done;
+    }
+    hr = sl->lpVtbl->QueryInterface(sl, &WO_IID_IPersistFile, (void **)&pf);
+    if (FAILED(hr) || pf == NULL) {
+        st = hr_fail(out, FAILED(hr) ? hr : E_NOINTERFACE, PION_WIN_OPS_STAGE_SHELL_LINK);
+        pf = NULL;
+        goto done;
+    }
+    hr = pf->lpVtbl->Load(pf, full, STGM_READ);
+    if (FAILED(hr)) {
+        st = hr_fail(out, hr, PION_WIN_OPS_STAGE_SHORTCUT_LOAD);
+        goto done;
+    }
+    // Five getters, each into its own zeroed buffer (NUL-terminated whatever the getter writes).
+    for (int i = 0; i < 6; i++) {
+        if (i == 4) {
+            continue; // the AppUserModelID comes from the property store below
+        }
+        field[i] = calloc(WO_LNK_CAP, sizeof(wchar_t));
+        if (field[i] == NULL) {
+            st = PION_WIN_OPS_E_NOMEM;
+            goto done;
+        }
+        switch (i) {
+        case 0:
+            hr = sl->lpVtbl->GetPath(sl, field[i], WO_LNK_CAP, NULL, SLGP_RAWPATH);
+            break;
+        case 1:
+            hr = sl->lpVtbl->GetWorkingDirectory(sl, field[i], WO_LNK_CAP);
+            break;
+        case 2:
+            hr = sl->lpVtbl->GetArguments(sl, field[i], WO_LNK_CAP);
+            break;
+        case 3:
+            hr = sl->lpVtbl->GetIconLocation(sl, field[i], WO_LNK_CAP, &icon);
+            break;
+        default:
+            hr = sl->lpVtbl->GetDescription(sl, field[i], WO_LNK_CAP);
+            break;
+        }
+        if (FAILED(hr)) {
+            st = hr_fail(out, hr, PION_WIN_OPS_STAGE_SHORTCUT_GET);
+            goto done;
+        }
+        if (hr != S_OK) {
+            field[i][0] = 0; // S_FALSE (e.g. no path): ""
+        }
+        field[i][WO_LNK_CAP - 1] = 0;
+        units[i] = (int64_t)wcslen(field[i]);
+    }
+    // Only E_NOINTERFACE means "no property store, no AppUserModelID"; any other failure of the
+    // QueryInterface or the GetValue (E_OUTOFMEMORY, ...) is an error, never an empty value.
+    hr = sl->lpVtbl->QueryInterface(sl, &WO_IID_IPropertyStore, (void **)&ps);
+    int64_t ps_code = 0;
+    int32_t ps_st = pion_win_ops_classify_prop_store_hr((uint32_t)hr, ps != NULL, 0, 0, 0, &ps_code);
+    if (FAILED(hr) || ps == NULL) {
+        ps = NULL;
+        if (ps_st < 0) {
+            out[0] = ps_code;
+            out[1] = PION_WIN_OPS_STAGE_PROPERTY_STORE;
+            st = ps_st;
+            goto done;
+        }
+    } else {
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        hr = ps->lpVtbl->GetValue(ps, &WO_PKEY_AppUserModel_ID, &pv);
+        ps_st = pion_win_ops_classify_prop_store_hr(S_OK, 1, (uint32_t)hr, (uint32_t)pv.vt, pv.pwszVal != NULL,
+                                                    &ps_code);
+        if (ps_st < 0) {
+            PropVariantClear(&pv); // GetValue may leave a partial value behind
+            out[0] = ps_code;
+            out[1] = PION_WIN_OPS_STAGE_PROPERTY_STORE;
+            st = ps_st;
+            goto done;
+        }
+        if (ps_st == PION_WIN_OPS_PROP_STORE_READ) { // VT_LPWSTR with a string; VT_EMPTY / other: ""
+            size_t n = wcslen(pv.pwszVal);
+            if (n > PION_WIN_OPS_MAX_UTF16) {
+                st = os_fail(out, ERROR_INVALID_DATA, PION_WIN_OPS_STAGE_PROPERTY_STORE);
+            } else {
+                field[4] = malloc((n + 1) * sizeof(wchar_t));
+                if (field[4] == NULL) {
+                    st = PION_WIN_OPS_E_NOMEM;
+                } else {
+                    memcpy(field[4], pv.pwszVal, (n + 1) * sizeof(wchar_t));
+                    units[4] = (int64_t)n;
+                }
+            }
+        }
+        PropVariantClear(&pv);
+        if (st != PION_WIN_OPS_OK) {
+            goto done;
+        }
+    }
+    {
+        const uint16_t *const cf[6] = {(const uint16_t *)field[0], (const uint16_t *)field[1],
+                                       (const uint16_t *)field[2], (const uint16_t *)field[3],
+                                       (const uint16_t *)field[4], (const uint16_t *)field[5]};
+        int64_t reason = 0;
+        rec = pion_win_ops_pack_shortcut(cf, units, (int32_t)icon, out_len, &st, &reason);
+        if (rec == NULL && st == PION_WIN_OPS_E_INVALID_INPUT) {
+            // Text the bridge refuses to pass on (an unpaired surrogate): not the caller's input.
+            st = os_fail(out, ERROR_INVALID_DATA, PION_WIN_OPS_STAGE_SHORTCUT_GET);
+        }
+    }
+done:
+    if (ps != NULL) {
+        ps->lpVtbl->Release(ps);
+    }
+    if (pf != NULL) {
+        pf->lpVtbl->Release(pf);
+    }
+    if (sl != NULL) {
+        sl->lpVtbl->Release(sl);
+    }
+    if (com) {
+        com_leave(need_uninit);
+    }
+    for (int i = 0; i < 6; i++) {
+        free(field[i]);
+    }
+    free(full);
+    free(w);
+    if (rec == NULL) {
+        *out_len = 0;
+    }
+    *out_status = st;
+    return rec;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// shell_open, message_box_error
+// ---------------------------------------------------------------------------------------------
+
+int32_t pion_win_ops_shell_open(const uint8_t *target, int64_t target_len, int64_t *out) {
+    clear_out(out);
+    int32_t st = check_field(target, target_len, 1, PION_WIN_OPS_MAX_UTF16, PION_WIN_OPS_FIELD_TARGET, out);
+    if (st != PION_WIN_OPS_OK) {
+        return st;
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *w = wide(target, target_len);
+    if (w == NULL) {
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    int need_uninit = 0;
+    st = com_enter(&need_uninit, out);
+    if (st == PION_WIN_OPS_OK) {
+        INT_PTR r = (INT_PTR)ShellExecuteW(NULL, L"open", w, NULL, NULL, SW_SHOWNORMAL);
+        com_leave(need_uninit);
+        int64_t code = 0;
+        pion_win_ops_classify_shell_execute((int64_t)r, &st, &code);
+        if (st != PION_WIN_OPS_OK) {
+            out[0] = code;
+            out[1] = PION_WIN_OPS_STAGE_SHELL_OPEN;
+        }
+    }
+    free(w);
+    return st;
+#endif
+}
+
+int32_t pion_win_ops_message_box_error(const uint8_t *title, int64_t title_len, const uint8_t *body,
+                                       int64_t body_len, int64_t *out) {
+    clear_out(out);
+    int32_t st = check_field(title, title_len, 0, PION_WIN_OPS_MAX_UTF16, PION_WIN_OPS_FIELD_TITLE, out);
+    if (st == PION_WIN_OPS_OK) {
+        st = check_field(body, body_len, 0, PION_WIN_OPS_MAX_UTF16, PION_WIN_OPS_FIELD_BODY, out);
+    }
+    if (st != PION_WIN_OPS_OK) {
+        return st;
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *w_title = wide(title, title_len);
+    wchar_t *w_body = wide(body, body_len);
+    if (w_title == NULL || w_body == NULL) {
+        free(w_title);
+        free(w_body);
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    if (MessageBoxW(NULL, w_body, w_title, MB_OK | MB_ICONERROR) == 0) {
+        st = os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_MESSAGE_BOX);
+    }
+    free(w_title);
+    free(w_body);
+    return st;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// DLL search order, system directory
+// ---------------------------------------------------------------------------------------------
+
+int32_t pion_win_ops_set_default_dll_directories_system32(int64_t *out) {
+    clear_out(out);
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    typedef BOOL(WINAPI * set_dirs_fn)(DWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    FARPROC fp = k32 != NULL ? GetProcAddress(k32, "SetDefaultDllDirectories") : NULL;
+    if (fp == NULL) {
+        return os_fail(out, ERROR_PROC_NOT_FOUND, PION_WIN_OPS_STAGE_SET_DLL_DIRS);
+    }
+    set_dirs_fn fn;
+    _Static_assert(sizeof fn == sizeof fp, "function pointer size");
+    memcpy(&fn, &fp, sizeof fn); // no cast between incompatible function types
+    if (!fn(0x00000800u)) {      // LOAD_LIBRARY_SEARCH_SYSTEM32
+        return os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_SET_DLL_DIRS);
+    }
+    return PION_WIN_OPS_OK;
+#endif
+}
+
+uint8_t *pion_win_ops_system_directory(int64_t *out_len, int32_t *out_status, int64_t *out) {
+    *out_len = 0;
+    clear_out(out);
+#if !defined(_WIN32)
+    *out_status = PION_WIN_OPS_E_UNSUPPORTED;
+    return NULL;
+#else
+    UINT cap = MAX_PATH + 1;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        wchar_t *buf = malloc((size_t)cap * sizeof(wchar_t));
+        if (buf == NULL) {
+            *out_status = PION_WIN_OPS_E_NOMEM;
+            return NULL;
+        }
+        UINT n = GetSystemDirectoryW(buf, cap);
+        if (n == 0) {
+            DWORD err = GetLastError();
+            free(buf);
+            *out_status = os_fail(out, err != 0 ? err : ERROR_INVALID_DATA, PION_WIN_OPS_STAGE_SYSTEM_DIRECTORY);
+            return NULL;
+        }
+        if (n < cap) {
+            *out_status = PION_WIN_OPS_OK;
+            uint8_t *s = narrow(buf, n, out_len, out_status, out, PION_WIN_OPS_STAGE_SYSTEM_DIRECTORY);
+            free(buf);
+            return s;
+        }
+        free(buf);
+        cap = n; // the size needed, terminator included
+    }
+    *out_status = os_fail(out, ERROR_INSUFFICIENT_BUFFER, PION_WIN_OPS_STAGE_SYSTEM_DIRECTORY);
+    return NULL;
 #endif
 }

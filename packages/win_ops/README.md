@@ -17,10 +17,19 @@ Windows operations that have no portable equivalent, behind a C11 bridge
 | `reg_get_string` / `reg_set_string` / `reg_get_dword` / `reg_set_dword` / `reg_delete_value` / `reg_delete_tree` (v0.2) | `RegOpenKeyExW` / `RegCreateKeyExW` / `RegQueryValueExW` / `RegSetValueExW` / `RegDeleteValueW` / `RegDeleteTreeW` on `HKLM` / `HKCU` | `Err(Unsupported)` once valid |
 | `shell_notify_assoc_changed()` (v0.2) | `SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL)` | `Err(Unsupported)` |
 | `wait_pid_exit_code(pid, timeout_ms)` (v0.2) | `OpenProcess(SYNCHRONIZE \| PROCESS_QUERY_LIMITED_INFORMATION)`, sliced wait, `GetExitCodeProcess` | `Err(Unsupported)` once `pid > 0` |
+| `raw_command_line()` (v0.3) | `GetCommandLineW()` | `Err(Unsupported)` |
+| `spawn_raw_cmdline(exe, cmdline, wait_ms)` (v0.3) | `CreateProcessW` with a writable command-line copy, sliced wait, `GetExitCodeProcess` | `Err(Unsupported)` once valid |
+| `create_shortcut(..)` / `read_shortcut(lnk_path)` (v0.3) | COM `IShellLinkW` + `IPersistFile` + `IPropertyStore` (`PKEY_AppUserModel_ID`), local GUID copies | `Err(Unsupported)` once valid |
+| `shell_open(target)` (v0.3) | `ShellExecuteW(NULL, "open", ..)` in a balanced STA | `Err(Unsupported)` once valid |
+| `message_box_error(title, body)` (v0.3) | `MessageBoxW(MB_OK \| MB_ICONERROR)` | `Err(Unsupported)` once valid |
+| `set_default_dll_directories_system32()` (v0.3) | `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, resolved at run time | `Err(Unsupported)` |
+| `system_directory()` (v0.3) | `GetSystemDirectoryW`, grown until it fits | `Err(Unsupported)` |
 
-`[link.windows]` links `wintrust`, `crypt32`, `shell32`, `advapi32` and `ole32`; every other
-target compiles the same C source with no system library (v0.2 adds none: off Windows the named
-mutex table is not even compiled outside the C test build).
+`[link.windows]` links `wintrust`, `crypt32`, `shell32`, `advapi32`, `ole32` and (v0.3, for
+`MessageBoxW`) `user32` — never `uuid` or `propsys`: every CLSID, IID and `PROPERTYKEY` is a local
+copy and `PropVariantClear` / `CoTaskMemAlloc` / `CoInitializeEx` come from `ole32`. Every other
+target compiles the same C source with no system library (v0.2 and v0.3 add none: off Windows the
+named mutex table is not even compiled outside the C test build).
 
 ## API
 
@@ -134,8 +143,9 @@ fn setup_locked() -> Result[Unit, win_ops::WinOpsError] {
   recursive: the owning thread acquiring the same name again gets a second handle that must be
   released too. A mutex never released is released by Windows when its thread ends (the next
   owner sees it abandoned). Its table entry holds an `OpenThread(SYNCHRONIZE)` handle to the
-  owning thread, so that thread id is never reused while the entry lives and the entry knows
-  exactly when the thread has ended; such an entry is reclaimed — both handles closed, never
+  owning thread, signalled exactly when that thread has ended: `release` checks it first and
+  compares thread ids only while the owner is still alive (a thread id is unique while its thread
+  runs); such an entry is reclaimed — both handles closed, never
   `ReleaseMutex` — by the next `release()` of any copy (`InvalidInput(..)`, as for a released
   handle) or by `try_acquire` when the 1024-entry table is full, so threads that end without
   releasing never exhaust it. Release on every path: keep the protected work's `Result`, release,
@@ -172,7 +182,9 @@ fn setup_locked() -> Result[Unit, win_ops::WinOpsError] {
   `MOVEFILE_REPLACE_EXISTING`; with `delay_until_reboot`, `dst == ""` deletes `src` at reboot and
   cannot be combined with `replace_existing`.
 - **Registry** (`RegHive::{LocalMachine, CurrentUser}`; `subkey` required, `name == ""` is the
-  default value; registry views are not redirected): `reg_get_string` reads `REG_SZ` /
+  default value; the process's default registry view is used — a 64-bit process the 64-bit view,
+  a 32-bit WOW64 process the 32-bit view, no `KEY_WOW64_*` view selected explicitly):
+  `reg_get_string` reads `REG_SZ` /
   `REG_EXPAND_SZ` (not expanded) up to 1 MiB (the read buffer never grows past it), never
   truncated, trailing NULs dropped, then at most 524287 UTF-16 code units (larger:
   `OsError(234)`, `ERROR_MORE_DATA`); an odd byte count, an inner NUL, an unpaired surrogate or
@@ -187,6 +199,80 @@ fn setup_locked() -> Result[Unit, win_ops::WinOpsError] {
   positive")`); `Ok(Some(code))` once it exited, `Ok(None)` while it runs past `timeout_ms`
   (`< 0` forever, waits past `0xFFFFFFFE` ms in slices as in `run_elevated`), `NotFound` when no
   such process can be opened. Pids are reused after a process ends and its last handle closes.
+
+### v0.3.0
+
+```pion
+fn relaunch_and_pin() -> Result[Unit, win_ops::WinOpsError] {
+  win_ops::set_default_dll_directories_system32()? // before any DLL is loaded by name
+  let line = win_ops::raw_command_line()? // exactly as Windows holds it
+  let sys = win_ops::system_directory()?
+  let (pid, code) = win_ops::spawn_raw_cmdline(sys + "\\cmd.exe", "cmd.exe /c exit 3", 5000L)?
+  let _ = (line, pid, code) // code == Some(3) once it exited within 5 s
+  let programs = win_ops::known_folder(win_ops::KnownFolder::Programs)?
+  win_ops::create_shortcut(
+    programs + "\\Example.lnk", "C:\\Program Files\\Example\\example.exe", "", "--start", "", 0,
+    "Example.App", "Example",
+  )?
+  let info = win_ops::read_shortcut(programs + "\\Example.lnk")?
+  if info.app_user_model_id != "Example.App" {
+    return win_ops::message_box_error("Example", "unexpected shortcut")
+  }
+  win_ops::shell_open("https://example.com/")
+}
+```
+
+- **`raw_command_line()`**: `GetCommandLineW()` (a NULL answer reads as `""`), strict UTF-16 →
+  UTF-8, never truncated — the line before any splitting, e.g. to re-launch with it verbatim.
+- **`spawn_raw_cmdline(exe, cmdline, wait_ms)`**: `CreateProcessW(exe, cmdline, NULL, NULL,
+  FALSE, 0, NULL, NULL, ..)`. `exe` is required (1..=32767 UTF-16 code units) and is not searched
+  on `PATH`; a non-empty `cmdline` is passed byte for byte as `lpCommandLine` in a writable heap copy
+  (the API may modify it); an empty `cmdline` passes `NULL`, and Windows then uses `exe` as the
+  command line. It holds at most `MAX_CMDLINE` = 32766 code units (32767 `wchar_t` with the
+  terminator); by convention it starts with the program name — quote the rest with
+  `quote_windows_args`. The thread handle is closed at once. `wait_ms <= 0` returns
+  `Ok((pid, None))` at once; `wait_ms > 0` waits on the process handle (slices of at most
+  `0xFFFFFFFE` ms, never `INFINITE`) and returns `Ok((pid, Some(exit code)))` once it exited or
+  `Ok((pid, None))` while it still runs (it is never terminated). A missing program is
+  `NotFound(exe)`; the process handle is closed on every exit.
+- **Shortcuts**: `create_shortcut(lnk_path, target, work_dir, args, icon_path, icon_index,
+  app_user_model_id, description)` — `lnk_path` and `target` required, the rest left unset when
+  `""` — and `read_shortcut(lnk_path) -> ShortcutInfo { target, work_dir, args, icon_path,
+  icon_index, app_user_model_id, description }` (`#derive(Eq)`, `""` for anything unset). Both go
+  through `CoCreateInstance(CLSID_ShellLink)` → `IShellLinkW` / `IPersistFile` and make
+  `lnk_path` absolute with `GetFullPathNameW` first (relative paths work). A non-empty
+  `app_user_model_id` is written as `PKEY_AppUserModel_ID` through `IPropertyStore`: a
+  `VT_LPWSTR` whose string comes from `CoTaskMemAlloc` (what `PropVariantClear` frees), then
+  `Commit`. `IPersistFile::Save(path, TRUE)` counts only `S_OK` as success (`S_FALSE` means nothing
+  was saved). Reading loads with `STGM_READ`, reads the target with `SLGP_RAWPATH` (environment
+  references kept), every getter into its own 32768 UTF-16 code unit buffer (the bridge adds no `MAX_PATH` limit,
+  but `IShellLinkW::GetPath` itself is still bounded by the Windows Shell's `MAX_PATH`), and the
+  AppUserModelID only when it is a `VT_LPWSTR` (`VT_EMPTY` or another type reads as `""`;
+  `PropVariantClear` always runs). Only `E_NOINTERFACE` from `QueryInterface(IPropertyStore)`
+  means "no AppUserModelID"; any other failed `QueryInterface` or `GetValue` (e.g.
+  `E_OUTOFMEMORY` → `OsError(.., "out of memory")`) is an error at the property-store stage, never a silent `""`
+  (`pion_win_ops_classify_prop_store_hr`, pure and C-tested). The fields cross
+  the FFI as a strict `tag:u8 len:u32le` record (`pion_win_ops_pack_shortcut`, tags 1..7, the
+  icon index as 4 little-endian bytes) decoded strictly in Pion. A missing file or directory —
+  `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` raw or as `HRESULT`, `STG_E_FILENOTFOUND`,
+  `STG_E_PATHNOTFOUND` (`pion_win_ops_is_missing_hr`) — is `NotFound(lnk_path)`.
+- **`shell_open(target)`**: `ShellExecuteW(NULL, "open", target, NULL, NULL, SW_SHOWNORMAL)`; the
+  result goes through `pion_win_ops_classify_shell_execute`: `> 32` succeeds, `SE_ERR_FNF` /
+  `SE_ERR_PNF` (2 / 3) are `NotFound(target)`, `SE_ERR_OOM` (8) is out of memory, any other value
+  `<= 32` is `OsError(value, "ShellExecuteW failed ..")`.
+- **`message_box_error(title, body)`**: `MessageBoxW(NULL, body, title, MB_OK | MB_ICONERROR)`,
+  both texts may be empty; it returns once the user closed the box (`0` from the API is
+  `OsError`).
+- **`set_default_dll_directories_system32()`**: `SetDefaultDllDirectories(0x800)`
+  (`LOAD_LIBRARY_SEARCH_SYSTEM32`), looked up in `kernel32` with `GetProcAddress` (converted with
+  `memcpy`, no function-pointer cast); missing → `OsError(127)` (`ERROR_PROC_NOT_FOUND`).
+- **`system_directory()`**: `GetSystemDirectoryW`, the buffer grown (from `MAX_PATH + 1`, four
+  attempts) until the answer fits.
+- **COM** (shortcuts, `shell_open`): `CoInitializeEx(NULL, COINIT_APARTMENTTHREADED |
+  COINIT_DISABLE_OLE1DDE)` on the calling thread; `S_OK` / `S_FALSE` are balanced by
+  `CoUninitialize` after every COM object was released, `RPC_E_CHANGED_MODE` (the thread is already
+  in a multithreaded apartment) is used as it is and never uninitialized, any other failure is
+  `OsError` at `CoInitializeEx`.
 
 ## Safety model
 
@@ -211,15 +297,17 @@ fn setup_locked() -> Result[Unit, win_ops::WinOpsError] {
   `fs_ops`; slots retired instead of wrapping its generation): it cannot be forged, a released or
   stale copy is refused, and `release` checks the handle and the owning thread under the table
   lock before setting `closing`, drains in-flight pins, then calls `ReleaseMutex` + `CloseHandle`
-  (mutex and owner thread handles) outside every lock. The held `SYNCHRONIZE` thread handle keeps
-  the owner's thread id from being reused, so the thread check cannot be passed by a later thread
-  that got the same id; an entry whose owner has ended is reclaimed with `CloseHandle` only
+  (mutex and owner thread handles) outside every lock. The held `SYNCHRONIZE` thread handle is
+  checked first to tell whether the owner has exited, and the thread ids are compared only while
+  it is still alive (a thread id is unique while its thread runs), so a later thread that got the
+  same id after the owner ended never passes the check; an entry whose owner has ended is reclaimed with `CloseHandle` only
   (the kernel has already abandoned the mutex; `ReleaseMutex` is never called for it).
 - **No TOCTOU in path checks**: one handle, opened with `FILE_FLAG_OPEN_REPARSE_POINT`, answers
   every question; the path is never reopened. Every OS resource (`CloseHandle`, `LocalFree` of the
   security descriptor and SID strings, `CoTaskMemFree`, `RegCloseKey`) is released on every exit.
-- **COM / security boundaries**: the bridge never initializes COM (`SHGetKnownFolderPath`,
-  `SHChangeNotify` and `IsUserAnAdmin` do not need it). Nothing here elevates by itself: writing
+- **COM / security boundaries**: only the v0.3 shortcut functions and `shell_open` initialize
+  COM, always balanced on the calling thread as above (`SHGetKnownFolderPath`, `SHChangeNotify`,
+  `IsUserAnAdmin` and `run_elevated` do not initialize it). Nothing here elevates by itself: writing
   `HKLM`, `delay_until_reboot` moves and `ensure_admin_only_dir` need an elevated administrator and
   fail with `OsError` (e.g. `ERROR_ACCESS_DENIED`) otherwise. `verify_path_security` answers for
   the object it opened at that moment; it does not lock it against later changes by an
@@ -244,9 +332,18 @@ thread that leaves the mutex releasable by its owner, a release waiting for in-f
 reuse with the next generation, retirement at the last generation, a full table, owners that end
 without releasing — refused even for the same thread id, reclaimed with both handles closed and
 no `ReleaseMutex`, 3072 such registrations never exhausting the 1024 slots — and 8 owners racing
-with full-table sweeps under TSan), and 8 threads running the pure functions at once. `win_ops_test.pion` covers the Pion
+with full-table sweeps under TSan), the v0.3 pure pieces (`pion_win_ops_is_missing_hr`, every
+`ShellExecuteW` result class, the shortcut record round trip — negative and extreme icon indexes,
+32767 three-byte units at the limit — and its refusals) and validation of the v0.3 entry points
+(again compiled past validation only off Windows: no process, shortcut, shell verb or message box),
+and 8 threads running the pure functions at once. `win_ops_test.pion` covers the Pion
 API and every new error message (all assertions hold under `--release`), and `e2e/threads` races 8
-threads of quoting round trips and v0.1 / v0.2 validation (on Windows each thread also takes and
-releases its own named mutex). None of them verifies a real file, elevates, takes a real mutex
-off Windows or touches the registry; the Windows branch is compiled and linked with
-`x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -shared ... -lwintrust -lcrypt32 -lshell32 -ladvapi32 -lole32 -Wl,--no-undefined`.
+threads of quoting round trips and v0.1 / v0.2 / v0.3 validation (on Windows each thread also
+takes and releases its own named mutex and makes only harmless v0.3 reads: the raw command line,
+the system directory and a missing shortcut; `spawn_raw_cmdline` is only called with arguments
+it refuses before any OS call, never with a valid path a placed file could turn into a process). `win_ops_test.pion` also packs
+shortcut records with the C bridge and decodes them in Pion. None of them verifies a real file,
+elevates, starts a process, writes a shortcut, opens a shell verb, shows a message box, takes a
+real mutex off Windows or touches the registry; the Windows branch is compiled and linked with
+`x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -shared ... -lwintrust -lcrypt32 -lshell32 -ladvapi32 -lole32 -luser32 -Wl,--no-undefined`
+(and `native/pion_win_ops_test.c` with `-DPION_WIN_OPS_TESTING` into a test executable).

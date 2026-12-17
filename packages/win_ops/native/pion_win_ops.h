@@ -261,9 +261,10 @@ uint8_t *pion_win_ops_known_folder(int32_t folder, int64_t *out_len, int32_t *ou
 // 0 with out[0] = the handle (> 0) when acquired (also WAIT_ABANDONED), out[0] = 0 when another
 // owner holds it (the OS handle is closed again). The acquiring thread owns it: its slot keeps an
 // `OpenThread(SYNCHRONIZE)` handle to that thread (OS with STAGE_OPEN_THREAD when it cannot be
-// opened; the mutex is released and closed again), so the thread id is never reused while the
-// slot lives and the slot is reclaimed once the thread has ended (see release). A full table is
-// first swept for such slots.
+// opened; the mutex is released and closed again): `release` first uses that retained handle to
+// tell whether the owner has exited and compares thread ids only while it is still alive (a
+// thread id is unique while its thread runs); the slot is reclaimed once the thread has ended
+// (see release). A full table is first swept for such slots.
 int32_t pion_win_ops_mutex_try_acquire(const uint8_t *name, int64_t name_len, int64_t *out);
 
 // Releases a held mutex: BAD_HANDLE for an invalid / forged / released handle, and for one whose
@@ -392,6 +393,144 @@ int32_t pion_win_ops_shell_notify_assoc_changed(int64_t *out);
 // most 0xFFFFFFFE ms): 0 with out[0] = the exit code (a DWORD, zero-extended), TIMEOUT while it
 // still runs, NOT_FOUND when no such process can be opened (ERROR_INVALID_PARAMETER).
 int32_t pion_win_ops_wait_pid_exit_code(int32_t pid, int64_t timeout_ms, int64_t *out);
+
+// ---------------------------------------------------------------------------------------------
+// v0.3.0
+// ---------------------------------------------------------------------------------------------
+//
+// Same contract as v0.2.0: every entry point validates its arguments on every platform first,
+// then returns `PION_WIN_OPS_E_UNSUPPORTED` off Windows with no side effect. Calls that need COM
+// (`create_shortcut`, `read_shortcut`, `shell_open`) initialize it on the calling thread
+// (`CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)`) and balance it with
+// `CoUninitialize` after every COM object is released; a thread already in another apartment
+// (`RPC_E_CHANGED_MODE`) is used as it is and never uninitialized.
+
+// Fields named by an INVALID_INPUT reason (continued).
+#define PION_WIN_OPS_FIELD_CMDLINE 13     // spawn_raw_cmdline command line
+#define PION_WIN_OPS_FIELD_LNK_PATH 14    // shortcut (.lnk) path
+#define PION_WIN_OPS_FIELD_TARGET 15      // shortcut target / shell_open target
+#define PION_WIN_OPS_FIELD_WORK_DIR 16    // shortcut working directory
+#define PION_WIN_OPS_FIELD_LNK_ARGS 17    // shortcut arguments
+#define PION_WIN_OPS_FIELD_ICON_PATH 18   // shortcut icon path
+#define PION_WIN_OPS_FIELD_AUMID 19       // shortcut AppUserModelID
+#define PION_WIN_OPS_FIELD_DESCRIPTION 20 // shortcut description
+#define PION_WIN_OPS_FIELD_TITLE 21       // message box title
+#define PION_WIN_OPS_FIELD_BODY 22        // message box text
+
+// Longest `lpCommandLine` of `CreateProcessW`, in UTF-16 code units without the terminator
+// (32767 `wchar_t` with it).
+#define PION_WIN_OPS_MAX_CMDLINE 32766
+
+// Win32 / COM call that failed (continued).
+#define PION_WIN_OPS_STAGE_CREATE_PROCESS 30
+#define PION_WIN_OPS_STAGE_COM_INIT 31        // CoInitializeEx
+#define PION_WIN_OPS_STAGE_SHELL_LINK 32      // CoCreateInstance(CLSID_ShellLink) / QueryInterface
+#define PION_WIN_OPS_STAGE_SHORTCUT_SET 33    // IShellLinkW::Set*
+#define PION_WIN_OPS_STAGE_SHORTCUT_SAVE 34   // IPersistFile::Save
+#define PION_WIN_OPS_STAGE_SHORTCUT_LOAD 35   // IPersistFile::Load
+#define PION_WIN_OPS_STAGE_SHORTCUT_GET 36    // IShellLinkW::Get*
+#define PION_WIN_OPS_STAGE_PROPERTY_STORE 37  // IPropertyStore::SetValue / Commit / GetValue
+#define PION_WIN_OPS_STAGE_FULL_PATH 38       // GetFullPathNameW
+#define PION_WIN_OPS_STAGE_SHELL_OPEN 39      // ShellExecuteW("open")
+#define PION_WIN_OPS_STAGE_MESSAGE_BOX 40     // MessageBoxW
+#define PION_WIN_OPS_STAGE_SET_DLL_DIRS 41    // SetDefaultDllDirectories
+#define PION_WIN_OPS_STAGE_SYSTEM_DIRECTORY 42 // GetSystemDirectoryW
+#define PION_WIN_OPS_STAGE_COMMAND_LINE 43    // GetCommandLineW
+
+// Shortcut record (TLV, `tag:u8 len:u32le value[len]`, each tag exactly once, in order).
+#define PION_WIN_OPS_LNK_TARGET 1
+#define PION_WIN_OPS_LNK_WORK_DIR 2
+#define PION_WIN_OPS_LNK_ARGS 3
+#define PION_WIN_OPS_LNK_ICON_PATH 4
+#define PION_WIN_OPS_LNK_ICON_INDEX 5 // exactly 4 bytes: int32 little-endian
+#define PION_WIN_OPS_LNK_AUMID 6
+#define PION_WIN_OPS_LNK_DESCRIPTION 7
+#define PION_WIN_OPS_LNK_TAG_COUNT 7
+
+// `GetCommandLineW()` as UTF-8 (NULL from the OS reads as ""; strict conversion, never
+// truncated). NULL with `*out_status` < 0 on failure.
+uint8_t *pion_win_ops_raw_command_line(int64_t *out_len, int32_t *out_status, int64_t *out);
+
+// `CreateProcessW(exe, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, ..)`: `exe` is required (it is
+// not searched on PATH), a non-empty `cmdline` is passed exactly as given (in a writable copy) as
+// `lpCommandLine`; an empty one passes NULL, and Windows then uses `exe` as the command line. It
+// holds at most PION_WIN_OPS_MAX_CMDLINE UTF-16 code units. The thread handle is
+// closed at once. `wait_ms` <= 0 returns without waiting; > 0 waits on the process handle (slices
+// of at most 0xFFFFFFFE ms, never INFINITE). `out` holds 3 values: 0 with out[0] = the process id,
+// out[1] = 1 and out[2] = the exit code (a DWORD, zero-extended) when it exited within `wait_ms`,
+// else out[1] = 0. Failures: out[0] = the Win32 error, out[1] = the stage (NOT_FOUND for a missing
+// program). The process handle is closed on every exit; the process is never terminated.
+int32_t pion_win_ops_spawn_raw_cmdline(const uint8_t *exe, int64_t exe_len, const uint8_t *cmdline,
+                                       int64_t cmdline_len, int64_t wait_ms, int64_t *out);
+
+// Writes a `.lnk` shortcut (`IShellLinkW` + `IPersistFile::Save(full path, TRUE)`, anything but
+// S_OK is an error); `lnk_path` (made absolute with `GetFullPathNameW`) and `target` are
+// required, every other text is optional ("" leaves it unset). A non-empty `aumid` is stored as
+// `PKEY_AppUserModel_ID` (`VT_LPWSTR` from `CoTaskMemAlloc`, released by `PropVariantClear`,
+// then `IPropertyStore::Commit`). Missing directories are NOT_FOUND.
+int32_t pion_win_ops_create_shortcut(const uint8_t *lnk_path, int64_t lnk_path_len, const uint8_t *target,
+                                     int64_t target_len, const uint8_t *work_dir, int64_t work_dir_len,
+                                     const uint8_t *args, int64_t args_len, const uint8_t *icon_path,
+                                     int64_t icon_path_len, int32_t icon_index, const uint8_t *aumid,
+                                     int64_t aumid_len, const uint8_t *description, int64_t description_len,
+                                     int64_t *out);
+
+// Reads a `.lnk` shortcut (`IPersistFile::Load(full path, STGM_READ)`, then `GetPath(SLGP_RAWPATH)`
+// / `GetWorkingDirectory` / `GetArguments` / `GetIconLocation` / `GetDescription` into a 32768-unit
+// buffer and `PKEY_AppUserModel_ID` when it is a `VT_LPWSTR`, else ""; a property store that
+// cannot be queried or read for any reason but E_NOINTERFACE is an error at STAGE_PROPERTY_STORE,
+// see `pion_win_ops_classify_prop_store_hr`). Returns the shortcut record
+// (see `pion_win_ops_pack_shortcut`) or NULL with `*out_status` < 0; a missing file (see
+// `pion_win_ops_is_missing_hr`) is NOT_FOUND.
+uint8_t *pion_win_ops_read_shortcut(const uint8_t *lnk_path, int64_t lnk_path_len, int64_t *out_len,
+                                    int32_t *out_status, int64_t *out);
+
+// Builds a shortcut record from six UTF-16 fields (target, working directory, arguments, icon
+// path, AppUserModelID, description; NULL with 0 units = empty) and the icon index. NULL with
+// `*out_status` = INVALID_INPUT (`*out_reason` = RECORD * 16 + kind) when a field holds a NUL or
+// an unpaired surrogate or exceeds PION_WIN_OPS_MAX_UTF16 units, or NOMEM. Pure.
+uint8_t *pion_win_ops_pack_shortcut(const uint16_t *const fields[6], const int64_t units[6], int32_t icon_index,
+                                    int64_t *out_len, int32_t *out_status, int64_t *out_reason);
+
+// 1 when a failed `HRESULT` / Win32 code means a missing file or directory: ERROR_FILE_NOT_FOUND /
+// ERROR_PATH_NOT_FOUND (raw or HRESULT_FROM_WIN32), STG_E_FILENOTFOUND (0x80030002) or
+// STG_E_PATHNOTFOUND (0x80030003). Pure.
+int32_t pion_win_ops_is_missing_hr(uint32_t code);
+
+// What `pion_win_ops_read_shortcut` does with the AppUserModelID property (non-negative results).
+#define PION_WIN_OPS_PROP_STORE_EMPTY 0 // no value: ""
+#define PION_WIN_OPS_PROP_STORE_READ 1  // a VT_LPWSTR with a string: read it
+
+// Classifies the `IPropertyStore` read of `pion_win_ops_read_shortcut`: `qi_hr` is the result of
+// `QueryInterface(IID_IPropertyStore)` and `has_store` whether it gave an interface; `get_hr`,
+// `vt` and `has_str` (`pwszVal != NULL`) describe `GetValue(PKEY_AppUserModel_ID)` and are read
+// only when the interface was obtained. E_NOINTERFACE is PROP_STORE_EMPTY (the link has no
+// property store); any other failed `qi_hr` or `get_hr` is an error status (NOMEM for
+// E_OUTOFMEMORY, NOT_FOUND for a missing file, else OS) with `*out_code` = that HRESULT
+// sign-extended, and a success without an interface is OS with E_FAIL. A successful read is
+// PROP_STORE_READ for a VT_LPWSTR with a string and PROP_STORE_EMPTY for VT_EMPTY or any other
+// type. `*out_code` = 0 unless an error is returned. Pure.
+int32_t pion_win_ops_classify_prop_store_hr(uint32_t qi_hr, int32_t has_store, uint32_t get_hr, uint32_t vt,
+                                            int32_t has_str, int64_t *out_code);
+
+// `ShellExecuteW(NULL, "open", target, NULL, NULL, SW_SHOWNORMAL)` (COM initialized as above).
+int32_t pion_win_ops_shell_open(const uint8_t *target, int64_t target_len, int64_t *out);
+
+// Classifies a `ShellExecuteW` result: > 32 OK; 2 / 3 (SE_ERR_FNF / SE_ERR_PNF) NOT_FOUND;
+// 8 (SE_ERR_OOM) NOMEM; any other value <= 32 OS. `*out_code` = `rc` (0 for OK). Pure.
+void pion_win_ops_classify_shell_execute(int64_t rc, int32_t *out_status, int64_t *out_code);
+
+// `MessageBoxW(NULL, body, title, MB_OK | MB_ICONERROR)` (both may be empty); blocks until the
+// user closes it.
+int32_t pion_win_ops_message_box_error(const uint8_t *title, int64_t title_len, const uint8_t *body,
+                                       int64_t body_len, int64_t *out);
+
+// `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, looked up in kernel32 at run time
+// (OS with ERROR_PROC_NOT_FOUND when missing).
+int32_t pion_win_ops_set_default_dll_directories_system32(int64_t *out);
+
+// `GetSystemDirectoryW` grown until it fits, as UTF-8.
+uint8_t *pion_win_ops_system_directory(int64_t *out_len, int32_t *out_status, int64_t *out);
 
 #ifdef PION_WIN_OPS_TESTING
 // Test builds only (`scripts/c-suite.sh`): the named mutex handle table on every platform, with

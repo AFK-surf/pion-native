@@ -13,7 +13,13 @@
 ///|      `InvalidInput`, then off Windows `Unsupported` for valid calls; on Windows each thread
 ///|      takes and releases its own named mutex (a second release is refused, a second
 ///|      `try_acquire` from the same thread while held succeeds as Win32 mutexes are recursive),
-///|      checks a missing path (`NotFound`) and reads `ProgramData`, without writing anything.
+///|      checks a missing path (`NotFound`) and reads `ProgramData`, without writing anything;
+///|   5. the v0.3.0 entry points: validation refusals (empty / NUL / invalid UTF-8 / over-long
+///|      `exe`, `cmdline`, shortcut fields, `shell_open` target, message box text) answering the
+///|      exact `InvalidInput`, then off Windows
+///|      `Unsupported` for valid calls; on Windows only harmless reads: the raw command line, the
+///|      system directory, a missing shortcut and a missing program (`NotFound`, nothing started),
+///|      never a process, a shortcut, a shell verb or a message box.
 ///| Exits 0 when every call answered as expected.
 ///|
 ///|   pionc run packages/win_ops/e2e/threads
@@ -146,6 +152,58 @@ fn repeat(c : String, n : Int) -> String {
   sb.to_string()
 }
 
+// One v0.3.0 check per iteration (`it % 6`).
+fn v3_check(t : Int, it : Int, windows : Bool) -> Bool {
+  let unsupported = win_ops::WinOpsError::Unsupported
+  match it % 6 {
+    0 => expect_err(win_ops::spawn_raw_cmdline("", "x", 0L), invalid("exe_path is empty")) &&
+    expect_err(
+      win_ops::spawn_raw_cmdline("a.exe", repeat("c", 32767), 1L),
+      invalid("cmdline is too long (over 32766 UTF-16 code units)"),
+    ) &&
+    expect_err(win_ops::spawn_raw_cmdline("a.exe", with_byte("a", 0), 0L), invalid("cmdline contains a NUL byte"))
+    1 => expect_err(win_ops::create_shortcut("", "t", "", "", "", 0, "", ""), invalid("lnk_path is empty")) &&
+    expect_err(win_ops::create_shortcut("a.lnk", "", "", "", "", 0, "", ""), invalid("target is empty")) &&
+    expect_err(
+      win_ops::create_shortcut("a.lnk", "t", "", "", "", 0, with_byte("A", 0xFF), ""),
+      invalid("app_user_model_id is not valid Unicode text"),
+    ) &&
+    expect_err(win_ops::read_shortcut(with_byte("x", 0)), invalid("lnk_path contains a NUL byte"))
+    2 => expect_err(win_ops::shell_open(""), invalid("target is empty")) &&
+    expect_err(win_ops::message_box_error(with_byte("t", 0), ""), invalid("title contains a NUL byte")) &&
+    expect_err(win_ops::message_box_error("", with_byte("b", 0xC0)), invalid("body is not valid Unicode text"))
+    _ => {
+      if windows {
+        let line = match win_ops::raw_command_line() {
+          Ok(l) => l.length() > 0
+          Err(_) => false
+        }
+        let sys = match win_ops::system_directory() {
+          Ok(d) => d.length() > 3
+          Err(_) => false
+        }
+        let missing_lnk = "C:\\pion-win-ops-e2e-missing-" + t.to_string() + "\\x.lnk"
+        let missing_exe = "C:\\pion-win-ops-e2e-missing-" + t.to_string() + "\\x.exe"
+        line && sys &&
+        expect_err(win_ops::read_shortcut(missing_lnk), win_ops::WinOpsError::NotFound(missing_lnk)) &&
+        expect_err(win_ops::spawn_raw_cmdline(missing_exe, "x", 0L), win_ops::WinOpsError::NotFound(missing_exe))
+      } else {
+        expect_err(win_ops::raw_command_line(), unsupported) &&
+        expect_err(win_ops::system_directory(), unsupported) &&
+        expect_err(win_ops::set_default_dll_directories_system32(), unsupported) &&
+        expect_err(win_ops::spawn_raw_cmdline("C:\\a.exe", "a \"b c\"", (it + 1).to_int64()), unsupported) &&
+        expect_err(
+          win_ops::create_shortcut("C:\\a.lnk", "C:\\t.exe", "C:\\", "-x", "C:\\t.exe", t, "Example.App", "é"),
+          unsupported,
+        ) &&
+        expect_err(win_ops::read_shortcut("C:\\a.lnk"), unsupported) &&
+        expect_err(win_ops::shell_open("https://example.com/"), unsupported) &&
+        expect_err(win_ops::message_box_error("Error", "😀"), unsupported)
+      }
+    }
+  }
+}
+
 // One v0.2.0 check per iteration (`it % 8`).
 fn v2_check(t : Int, it : Int, windows : Bool) -> Bool {
   let unsupported = win_ops::WinOpsError::Unsupported
@@ -220,6 +278,7 @@ pub fn main(world : World) -> Int {
   let quoted = AtomicInt::new(0)
   let refused = AtomicInt::new(0)
   let v2 = AtomicInt::new(0)
+  let v3 = AtomicInt::new(0)
   scope(world, fn(sc : Scope) -> Unit {
     for t in 0..<THREADS {
       spawn(sc, fn() -> Unit {
@@ -271,6 +330,11 @@ pub fn main(world : World) -> Int {
           } else {
             let _ = bad.fetch_add(1)
           }
+          if v3_check(t, it, windows) {
+            let _ = v3.fetch_add(1)
+          } else {
+            let _ = bad.fetch_add(1)
+          }
         }
       })
     }
@@ -278,12 +342,13 @@ pub fn main(world : World) -> Int {
   io_println(
     world,
     "win_ops e2e/threads: " + THREADS.to_string() + " threads, quoted round trips " + quoted.load().to_string() +
-    ", expected refusals " + refused.load().to_string() + ", v0.2 checks " + v2.load().to_string() + ", bad " +
+    ", expected refusals " + refused.load().to_string() + ", v0.2 checks " + v2.load().to_string() + ", v0.3 checks " +
+    v3.load().to_string() + ", bad " +
     bad.load().to_string() + " (windows: " +
     windows.to_string() + ")",
   )
   if bad.load() == 0 && quoted.load() == THREADS * ITERS && refused.load() == THREADS * ITERS &&
-  v2.load() == THREADS * ITERS {
+  v2.load() == THREADS * ITERS && v3.load() == THREADS * ITERS {
     0
   } else {
     1

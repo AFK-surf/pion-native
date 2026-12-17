@@ -10,8 +10,10 @@
 // test has no side effect on a Windows host), the named mutex handle table through its test hooks
 // (forged / stale / double / cross-thread releases, pin drain, slot reuse and retirement, a full
 // table, owners that end without releasing: reclaimed without ReleaseMutex, never exhausting the
-// table; 8 owners racing with sweeps), and 8 threads running the pure functions at once against
-// single-threaded results (TSan).
+// table; 8 owners racing with sweeps), the v0.3.0 pure pieces (missing-file HRESULTs, every
+// `ShellExecuteW` result class, the shortcut record round trip and its refusals) and validation of
+// the v0.3.0 entry points (again only off Windows past validation: no process, shortcut or message
+// box), and 8 threads running the pure functions at once against single-threaded results (TSan).
 //
 //   cc -std=c11 -O2 -Wall -Wextra -Werror -DPION_WIN_OPS_TESTING pion_win_ops.c pion_win_ops_test.c -lpthread
 
@@ -1389,6 +1391,284 @@ static void test_v2_entry_points(void) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// v0.3.0 pure pieces: missing-file HRESULTs, ShellExecuteW results, the shortcut record
+// ---------------------------------------------------------------------------------------------
+
+static void test_missing_hr(void) {
+    static const uint32_t yes[] = {2u, 3u, 0x80070002u, 0x80070003u, 0x80030002u, 0x80030003u};
+    static const uint32_t no[] = {0u,          1u,          5u,          0x80070005u, 0x80030001u, 0x80030004u,
+                                  0x80004005u, 0x00030002u, 0x80020002u, 0x8007000Eu, 0xC0030002u, 0x10002u};
+    for (size_t i = 0; i < sizeof yes / sizeof yes[0]; i++) {
+        CHECK_EQ(pion_win_ops_is_missing_hr(yes[i]), 1);
+    }
+    for (size_t i = 0; i < sizeof no / sizeof no[0]; i++) {
+        CHECK_EQ(pion_win_ops_is_missing_hr(no[i]), 0);
+    }
+}
+
+static int shell_is(int64_t rc, int32_t want_status, int64_t want_code) {
+    int32_t st = 99;
+    int64_t code = -99;
+    pion_win_ops_classify_shell_execute(rc, &st, &code);
+    return st == want_status && code == want_code;
+}
+
+static void test_classify_shell_execute(void) {
+    CHECK(shell_is(33, PION_WIN_OPS_OK, 0));
+    CHECK(shell_is(42, PION_WIN_OPS_OK, 0));
+    CHECK(shell_is(INT64_MAX, PION_WIN_OPS_OK, 0));
+    CHECK(shell_is(32, PION_WIN_OPS_E_OS, 32));
+    CHECK(shell_is(2, PION_WIN_OPS_E_NOT_FOUND, 2));  // SE_ERR_FNF
+    CHECK(shell_is(3, PION_WIN_OPS_E_NOT_FOUND, 3));  // SE_ERR_PNF
+    CHECK(shell_is(8, PION_WIN_OPS_E_NOMEM, 8));      // SE_ERR_OOM
+    CHECK(shell_is(5, PION_WIN_OPS_E_OS, 5));         // SE_ERR_ACCESSDENIED
+    CHECK(shell_is(31, PION_WIN_OPS_E_OS, 31));       // SE_ERR_NOASSOC
+    CHECK(shell_is(26, PION_WIN_OPS_E_OS, 26));       // SE_ERR_SHARE
+    CHECK(shell_is(0, PION_WIN_OPS_E_OS, 0));         // out of resources
+    CHECK(shell_is(-1, PION_WIN_OPS_E_OS, -1));
+    CHECK(shell_is(INT64_MIN, PION_WIN_OPS_E_OS, INT64_MIN));
+}
+
+static const uint16_t L_TARGET[] = {'C', ':', '\\', 'A', 'p', 'p', '\\', 0xE9, '.', 'e', 'x', 'e'};
+static const uint16_t L_ARGS[] = {'-', '-', 'x', ' ', '"', 'a', ' ', 'b', '"', ' ', 0xD83D, 0xDE00};
+static const uint16_t L_AUMID[] = {'E', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'A', 'p', 'p'};
+
+// Packs, then walks the record with `pion_win_ops_tlv_next` and compares every entry.
+static int shortcut_round_trip(int32_t icon) {
+    const uint16_t *const f[6] = {L_TARGET, NULL, L_ARGS, L_TARGET, L_AUMID, NULL};
+    const int64_t u[6] = {12, 0, 12, 12, 11, 0};
+    static const char *const want[7] = {"C:\\App\\\xC3\xA9.exe", "", "--x \"a b\" \xF0\x9F\x98\x80",
+                                        "C:\\App\\\xC3\xA9.exe", NULL, "Example.App", ""};
+    int64_t len = 0, reason = -1;
+    int32_t st = 99;
+    uint8_t *rec = pion_win_ops_pack_shortcut(f, u, icon, &len, &st, &reason);
+    if (rec == NULL || st != PION_WIN_OPS_OK || reason != 0) {
+        free(rec);
+        return 0;
+    }
+    int ok = 1;
+    int64_t pos = 0;
+    for (int i = 0; i < PION_WIN_OPS_LNK_TAG_COUNT && ok; i++) {
+        int32_t tag = 0;
+        const uint8_t *val = NULL;
+        int64_t vlen = 0;
+        ok = pion_win_ops_tlv_next(rec, len, &pos, &tag, &val, &vlen) == 1 && tag == i + 1;
+        if (!ok) {
+            break;
+        }
+        if (tag == PION_WIN_OPS_LNK_ICON_INDEX) {
+            uint32_t v = (uint32_t)val[0] | (uint32_t)val[1] << 8 | (uint32_t)val[2] << 16 | (uint32_t)val[3] << 24;
+            ok = vlen == 4 && (int32_t)v == icon;
+        } else {
+            ok = vlen == (int64_t)strlen(want[i]) && (vlen == 0 || memcmp(val, want[i], (size_t)vlen) == 0);
+        }
+    }
+    int32_t tag = 0;
+    const uint8_t *val = NULL;
+    int64_t vlen = 0;
+    ok = ok && pion_win_ops_tlv_next(rec, len, &pos, &tag, &val, &vlen) == 0 && pos == len;
+    free(rec);
+    return ok;
+}
+
+static int32_t pack_one_status(int idx, const uint16_t *w, int64_t units, int64_t *reason) {
+    const uint16_t *f[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+    int64_t u[6] = {0, 0, 0, 0, 0, 0};
+    f[idx] = w;
+    u[idx] = units;
+    int64_t len = -1;
+    int32_t st = 99;
+    uint8_t *rec = pion_win_ops_pack_shortcut(f, u, 0, &len, &st, reason);
+    if (rec != NULL) {
+        free(rec);
+    } else {
+        CHECK_EQ(len, 0);
+    }
+    return st;
+}
+
+static void test_pack_shortcut(void) {
+    CHECK(shortcut_round_trip(0));
+    CHECK(shortcut_round_trip(-3));
+    CHECK(shortcut_round_trip(INT32_MIN));
+    CHECK(shortcut_round_trip(INT32_MAX));
+    {
+        // All empty: 6 * 5 header bytes + the 9-byte icon entry.
+        const uint16_t *const f[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+        const int64_t u[6] = {0, 0, 0, 0, 0, 0};
+        int64_t len = 0, reason = 0;
+        int32_t st = 99;
+        uint8_t *rec = pion_win_ops_pack_shortcut(f, u, 7, &len, &st, &reason);
+        CHECK(rec != NULL);
+        CHECK_EQ(st, PION_WIN_OPS_OK);
+        CHECK_EQ(len, 6 * 5 + 9);
+        if (rec != NULL) {
+            CHECK_EQ(rec[0], PION_WIN_OPS_LNK_TARGET);
+            CHECK_EQ(rec[20], PION_WIN_OPS_LNK_ICON_INDEX);
+            CHECK_EQ(rec[21], 4);
+            CHECK_EQ(rec[25], 7);
+            CHECK_EQ(rec[29], PION_WIN_OPS_LNK_AUMID);
+            CHECK_EQ(rec[34], PION_WIN_OPS_LNK_DESCRIPTION);
+        }
+        free(rec);
+    }
+    // Refusals name FIELD_RECORD, for every field.
+    static const uint16_t lone_hi[] = {'a', 0xD800};
+    static const uint16_t lone_lo[] = {0xDC00, 'a'};
+    static const uint16_t nul[] = {'a', 0, 'b'};
+    for (int i = 0; i < 6; i++) {
+        int64_t reason = 0;
+        CHECK_EQ(pack_one_status(i, lone_hi, 2, &reason), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_UTF8));
+        CHECK_EQ(pack_one_status(i, lone_lo, 2, &reason), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_UTF8));
+        CHECK_EQ(pack_one_status(i, nul, 3, &reason), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_NUL));
+        CHECK_EQ(pack_one_status(i, nul, -1, &reason), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_FORMAT));
+        CHECK_EQ(pack_one_status(i, NULL, 1, &reason), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_FORMAT));
+    }
+    {
+        // PION_WIN_OPS_MAX_UTF16 units of a three-byte character fit; one more unit does not.
+        uint16_t *big = malloc((PION_WIN_OPS_MAX_UTF16 + 1) * sizeof(uint16_t));
+        if (big != NULL) {
+            for (int i = 0; i <= PION_WIN_OPS_MAX_UTF16; i++) {
+                big[i] = 0x20AC;
+            }
+            int64_t reason = 0;
+            CHECK_EQ(pack_one_status(2, big, PION_WIN_OPS_MAX_UTF16, &reason), PION_WIN_OPS_OK);
+            CHECK_EQ(pack_one_status(2, big, PION_WIN_OPS_MAX_UTF16 + 1, &reason), PION_WIN_OPS_E_INVALID_INPUT);
+            CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_TOO_LONG));
+            free(big);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.3.0 entry points: validation, then UNSUPPORTED off Windows. Nothing that passes validation
+// is compiled on Windows: no process is started, no shortcut written, no box shown.
+// ---------------------------------------------------------------------------------------------
+
+static int32_t mk_lnk(const char *lnk, size_t lnk_n, const char *target, size_t target_n, const char *opt,
+                      size_t opt_n, int which, int64_t *out) {
+    const uint8_t *e = (const uint8_t *)"";
+    const uint8_t *o = (const uint8_t *)opt;
+    return pion_win_ops_create_shortcut((const uint8_t *)lnk, (int64_t)lnk_n, (const uint8_t *)target,
+                                        (int64_t)target_n, which == 0 ? o : e, which == 0 ? (int64_t)opt_n : 0,
+                                        which == 1 ? o : e, which == 1 ? (int64_t)opt_n : 0, which == 2 ? o : e,
+                                        which == 2 ? (int64_t)opt_n : 0, 0, which == 3 ? o : e,
+                                        which == 3 ? (int64_t)opt_n : 0, which == 4 ? o : e,
+                                        which == 4 ? (int64_t)opt_n : 0, out);
+}
+
+static void test_v3_entry_points(void) {
+    int64_t out[3] = {-1, -1, -1};
+    int64_t len = -1;
+    int32_t st = 99;
+#if !defined(_WIN32)
+    CHECK(pion_win_ops_raw_command_line(&len, &st, out) == NULL);
+    CHECK_EQ(st, PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK(pion_win_ops_system_directory(&len, &st, out) == NULL);
+    CHECK_EQ(st, PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_set_default_dll_directories_system32(out), PION_WIN_OPS_E_UNSUPPORTED);
+#endif
+
+    // spawn_raw_cmdline: exe required, cmdline optional up to PION_WIN_OPS_MAX_CMDLINE units.
+    CHECK_EQ(pion_win_ops_spawn_raw_cmdline(TXT(""), TXT("x"), 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_EXE, PION_WIN_OPS_BAD_EMPTY));
+    CHECK_EQ(pion_win_ops_spawn_raw_cmdline(TXT("a\0.exe"), TXT(""), 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_EXE, PION_WIN_OPS_BAD_NUL));
+    CHECK_EQ(pion_win_ops_spawn_raw_cmdline(TXT("a.exe"), TXT("a \xFF"), 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_CMDLINE, PION_WIN_OPS_BAD_UTF8));
+    CHECK_EQ(pion_win_ops_spawn_raw_cmdline(TXT("a.exe"), TXT("a\0b"), 5, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_CMDLINE, PION_WIN_OPS_BAD_NUL));
+    {
+        uint8_t *big = malloc(PION_WIN_OPS_MAX_UTF16 + 1);
+        if (big != NULL) {
+            memset(big, 'c', PION_WIN_OPS_MAX_UTF16 + 1);
+            CHECK_EQ(pion_win_ops_spawn_raw_cmdline(TXT("a.exe"), big, PION_WIN_OPS_MAX_CMDLINE + 1, 0, out),
+                     PION_WIN_OPS_E_INVALID_INPUT);
+            CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_CMDLINE, PION_WIN_OPS_BAD_TOO_LONG));
+            CHECK_EQ(pion_win_ops_spawn_raw_cmdline(big, PION_WIN_OPS_MAX_UTF16 + 1, TXT(""), 0, out),
+                     PION_WIN_OPS_E_INVALID_INPUT);
+            CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_EXE, PION_WIN_OPS_BAD_TOO_LONG));
+#if !defined(_WIN32)
+            CHECK_EQ(pion_win_ops_spawn_raw_cmdline(TXT("a.exe"), big, PION_WIN_OPS_MAX_CMDLINE, 0, out),
+                     PION_WIN_OPS_E_UNSUPPORTED);
+            CHECK_EQ(pion_win_ops_spawn_raw_cmdline(big, PION_WIN_OPS_MAX_UTF16, TXT(""), -1, out),
+                     PION_WIN_OPS_E_UNSUPPORTED);
+#endif
+            free(big);
+        }
+    }
+#if !defined(_WIN32)
+    CHECK_EQ(pion_win_ops_spawn_raw_cmdline(TXT("C:\\a.exe"), TXT(""), 0, out), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_spawn_raw_cmdline(TXT("C:\\a.exe"), TXT("a \"b c\""), INT64_MAX, out), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_spawn_raw_cmdline(TXT("C:\\a.exe"), TXT("a"), INT64_MIN, out), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(out[0], 0);
+    CHECK_EQ(out[1], 0);
+    CHECK_EQ(out[2], 0);
+#endif
+
+    // Shortcuts.
+    CHECK_EQ(mk_lnk("", 0, "t", 1, "", 0, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_LNK_PATH, PION_WIN_OPS_BAD_EMPTY));
+    CHECK_EQ(mk_lnk("a.lnk", 5, "", 0, "", 0, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_TARGET, PION_WIN_OPS_BAD_EMPTY));
+    CHECK_EQ(mk_lnk("a\0.lnk", 6, "t", 1, "", 0, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_LNK_PATH, PION_WIN_OPS_BAD_NUL));
+    CHECK_EQ(mk_lnk("a.lnk", 5, "t\xC0\x80", 3, "", 0, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_TARGET, PION_WIN_OPS_BAD_UTF8));
+    static const int32_t opt_field[5] = {PION_WIN_OPS_FIELD_WORK_DIR, PION_WIN_OPS_FIELD_LNK_ARGS,
+                                         PION_WIN_OPS_FIELD_ICON_PATH, PION_WIN_OPS_FIELD_AUMID,
+                                         PION_WIN_OPS_FIELD_DESCRIPTION};
+    for (int which = 0; which < 5; which++) {
+        CHECK_EQ(mk_lnk("a.lnk", 5, "t", 1, "x\0", 2, which, out), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(out[0], REASON(opt_field[which], PION_WIN_OPS_BAD_NUL));
+        CHECK_EQ(mk_lnk("a.lnk", 5, "t", 1, "\xED\xA0\x80", 3, which, out), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(out[0], REASON(opt_field[which], PION_WIN_OPS_BAD_UTF8));
+#if !defined(_WIN32)
+        CHECK_EQ(mk_lnk("C:\\a.lnk", 8, "C:\\t.exe", 8, "x y", 3, which, out), PION_WIN_OPS_E_UNSUPPORTED);
+#endif
+    }
+#if !defined(_WIN32)
+    CHECK_EQ(mk_lnk("a.lnk", 5, "t", 1, "", 0, 0, out), PION_WIN_OPS_E_UNSUPPORTED);
+#endif
+    CHECK(pion_win_ops_read_shortcut(TXT(""), &len, &st, out) == NULL);
+    CHECK_EQ(st, PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_LNK_PATH, PION_WIN_OPS_BAD_EMPTY));
+    CHECK(pion_win_ops_read_shortcut(TXT("a\xF5.lnk"), &len, &st, out) == NULL);
+    CHECK_EQ(st, PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_LNK_PATH, PION_WIN_OPS_BAD_UTF8));
+#if !defined(_WIN32)
+    CHECK(pion_win_ops_read_shortcut(TXT("C:\\a.lnk"), &len, &st, out) == NULL);
+    CHECK_EQ(st, PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(len, 0);
+#endif
+
+    // shell_open, message_box_error.
+    CHECK_EQ(pion_win_ops_shell_open(TXT(""), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_TARGET, PION_WIN_OPS_BAD_EMPTY));
+    CHECK_EQ(pion_win_ops_shell_open(TXT("https://example.com/\0"), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_TARGET, PION_WIN_OPS_BAD_NUL));
+#if !defined(_WIN32)
+    CHECK_EQ(pion_win_ops_shell_open(TXT("https://example.com/"), out), PION_WIN_OPS_E_UNSUPPORTED);
+#endif
+    CHECK_EQ(pion_win_ops_message_box_error(TXT("t\0"), TXT("b"), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_TITLE, PION_WIN_OPS_BAD_NUL));
+    CHECK_EQ(pion_win_ops_message_box_error(TXT("t"), TXT("\xE2\x82"), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_BODY, PION_WIN_OPS_BAD_UTF8));
+#if !defined(_WIN32)
+    CHECK_EQ(pion_win_ops_message_box_error(TXT(""), TXT(""), out), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_message_box_error(TXT("Error"), TXT("Something failed \xE2\x82\xAC"), out),
+             PION_WIN_OPS_E_UNSUPPORTED);
+#endif
+    (void)len;
+    (void)st;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Named mutex handle table (PION_WIN_OPS_TESTING hooks: fake OS handles, explicit thread ids)
 // ---------------------------------------------------------------------------------------------
 
@@ -1713,6 +1993,10 @@ static void *worker(void *arg) {
         if (!signer_round_trip()) {
             failures++;
         }
+        if (!shortcut_round_trip(it - id) || !shell_is(2, PION_WIN_OPS_E_NOT_FOUND, 2) ||
+            !pion_win_ops_is_missing_hr(0x80030003u)) {
+            failures++;
+        }
         const char *a[] = {"x", "y z", "a\\\"b", "end\\"};
         if (!quote_is(a, 4, "x \"y z\" \"a\\\\\\\"b\" end\\")) {
             failures++;
@@ -1761,6 +2045,10 @@ int main(void) {
     test_decode_reg_sz();
     test_acl();
     test_v2_entry_points();
+    test_missing_hr();
+    test_classify_shell_execute();
+    test_pack_shortcut();
+    test_v3_entry_points();
     test_mutex_table();
     test_mutex_dead_owner();
     test_mutex_threads();

@@ -16,6 +16,10 @@
 // (`verify_path_security` and friends, `ensure_admin_only_dir`), `move_file_ex`, basic registry
 // access (`reg_*`), `shell_notify_assoc_changed` and `wait_pid_exit_code`.
 //
+// v0.3.0 adds `raw_command_line`, `spawn_raw_cmdline`, `.lnk` shortcuts (`create_shortcut`,
+// `read_shortcut`, `ShortcutInfo`), `shell_open`, `message_box_error`,
+// `set_default_dll_directories_system32` and `system_directory`.
+//
 // Every other platform validates the arguments exactly as Windows does and returns
 // `Err(Unsupported)` with no side effect. Everything but `NamedMutex` is stateless: no handle, no
 // global state, every value here is an immutable `Send` value, and every function is safe to call
@@ -114,6 +118,44 @@ extern "C" fn pion_win_ops_reg_delete_value(
 extern "C" fn pion_win_ops_reg_delete_tree(hive : Int, subkey : Ptr, subkey_len : Int64, out : Ptr) -> Int
 extern "C" fn pion_win_ops_shell_notify_assoc_changed(out : Ptr) -> Int
 extern "C" fn pion_win_ops_wait_pid_exit_code(pid : Int, timeout_ms : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_raw_command_line(out_len : Ptr, out_status : Ptr, out : Ptr) -> Ptr
+extern "C" fn pion_win_ops_spawn_raw_cmdline(
+  exe : Ptr,
+  exe_len : Int64,
+  cmdline : Ptr,
+  cmdline_len : Int64,
+  wait_ms : Int64,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_create_shortcut(
+  lnk_path : Ptr,
+  lnk_path_len : Int64,
+  target : Ptr,
+  target_len : Int64,
+  work_dir : Ptr,
+  work_dir_len : Int64,
+  args : Ptr,
+  args_len : Int64,
+  icon_path : Ptr,
+  icon_path_len : Int64,
+  icon_index : Int,
+  aumid : Ptr,
+  aumid_len : Int64,
+  description : Ptr,
+  description_len : Int64,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_read_shortcut(
+  lnk_path : Ptr,
+  lnk_path_len : Int64,
+  out_len : Ptr,
+  out_status : Ptr,
+  out : Ptr,
+) -> Ptr
+extern "C" fn pion_win_ops_shell_open(target : Ptr, target_len : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_message_box_error(title : Ptr, title_len : Int64, body : Ptr, body_len : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_set_default_dll_directories_system32(out : Ptr) -> Int
+extern "C" fn pion_win_ops_system_directory(out_len : Ptr, out_status : Ptr, out : Ptr) -> Ptr
 extern "C" fn pion_win_ops_quote_args(
   args : Ptr,
   args_len : Int64,
@@ -151,6 +193,20 @@ let FIELD_VALUE : Int = 8
 let FIELD_DATA : Int = 9
 let FIELD_SRC : Int = 10
 let FIELD_DST : Int = 11
+let FIELD_CMDLINE : Int = 13
+let FIELD_LNK_PATH : Int = 14
+let FIELD_TARGET : Int = 15
+let FIELD_WORK_DIR : Int = 16
+let FIELD_LNK_ARGS : Int = 17
+let FIELD_ICON_PATH : Int = 18
+let FIELD_AUMID : Int = 19
+let FIELD_DESCRIPTION : Int = 20
+let FIELD_TITLE : Int = 21
+let FIELD_BODY : Int = 22
+
+/// Longest `spawn_raw_cmdline` command line, in UTF-16 code units (`CreateProcessW` takes at most
+/// 32767 `wchar_t` with the terminator).
+pub let MAX_CMDLINE : Int = 32766
 
 /// Longest `NamedMutex` name, in UTF-16 code units (`MAX_PATH`).
 pub let MAX_MUTEX_NAME : Int = 260
@@ -240,6 +296,26 @@ fn field_name(field : Int) -> String {
     "dst"
   } else if field == FIELD_RECORD {
     "a signer certificate name"
+  } else if field == FIELD_CMDLINE {
+    "cmdline"
+  } else if field == FIELD_LNK_PATH {
+    "lnk_path"
+  } else if field == FIELD_TARGET {
+    "target"
+  } else if field == FIELD_WORK_DIR {
+    "work_dir"
+  } else if field == FIELD_LNK_ARGS {
+    "args"
+  } else if field == FIELD_ICON_PATH {
+    "icon_path"
+  } else if field == FIELD_AUMID {
+    "app_user_model_id"
+  } else if field == FIELD_DESCRIPTION {
+    "description"
+  } else if field == FIELD_TITLE {
+    "title"
+  } else if field == FIELD_BODY {
+    "body"
   } else {
     "an option"
   }
@@ -250,6 +326,8 @@ fn field_limit(field : Int) -> Int {
     MAX_MUTEX_NAME
   } else if field == FIELD_DATA {
     MAX_REG_STRING
+  } else if field == FIELD_CMDLINE {
+    MAX_CMDLINE
   } else {
     MAX_UTF16
   }
@@ -391,6 +469,34 @@ fn stage_name(stage : Int64) -> String {
     "OpenThread"
   } else if stage == 29L {
     "GetFinalPathNameByHandleW (VOLUME_NAME_GUID)"
+  } else if stage == 30L {
+    "CreateProcessW"
+  } else if stage == 31L {
+    "CoInitializeEx"
+  } else if stage == 32L {
+    "CoCreateInstance(CLSID_ShellLink) / QueryInterface"
+  } else if stage == 33L {
+    "IShellLinkW::Set*"
+  } else if stage == 34L {
+    "IPersistFile::Save"
+  } else if stage == 35L {
+    "IPersistFile::Load"
+  } else if stage == 36L {
+    "IShellLinkW::Get*"
+  } else if stage == 37L {
+    "IPropertyStore (PKEY_AppUserModel_ID)"
+  } else if stage == 38L {
+    "GetFullPathNameW"
+  } else if stage == 39L {
+    "ShellExecuteW"
+  } else if stage == 40L {
+    "MessageBoxW"
+  } else if stage == 41L {
+    "SetDefaultDllDirectories"
+  } else if stage == 42L {
+    "GetSystemDirectoryW"
+  } else if stage == 43L {
+    "GetCommandLineW"
   } else {
     "win_ops"
   }
@@ -951,8 +1057,9 @@ pub fn known_folder(folder : KnownFolder) -> Result[String, WinOpsError] {
 /// a thread: only the thread that acquired it can release it (any other gets
 /// `OsError(288, ..)` and the mutex stays held, still releasable by its owner). A mutex never
 /// released is released by Windows when its owning thread ends (the next owner then sees it as
-/// abandoned, which `try_acquire` accepts); its table entry keeps a handle to that thread, so the
-/// thread id is never reused while the entry lives, and the entry is reclaimed (no `ReleaseMutex`)
+/// abandoned, which `try_acquire` accepts); its table entry keeps a handle to that thread, used
+/// first to tell whether the owner has exited (thread ids are compared only while it is alive: an
+/// id is unique while its thread runs), and the entry is reclaimed (no `ReleaseMutex`)
 /// by the next `release` of any copy (`Err(InvalidInput(..))`) or when the table fills up.
 pub struct NamedMutex {
   priv handle : Int64
@@ -1131,7 +1238,8 @@ fn reg_what(hive : RegHive, subkey : String, name : String) -> String {
 /// `MAX_REG_STRING` UTF-16 code units, never truncated) of `subkey`; `name == ""` reads the
 /// default value. Trailing NULs are dropped; a value of another type, with an inner NUL or
 /// invalid UTF-16 is `Err(OsError(13, ..))`. `Err(NotFound(..))` when the key or value does not
-/// exist. Registry views are not redirected (a 32-bit process sees the WOW64 view).
+/// exist. Uses the process's default registry view (a 64-bit process sees the 64-bit view, a
+/// 32-bit WOW64 process the 32-bit view; no `KEY_WOW64_*` view is selected explicitly).
 pub fn reg_get_string(hive : RegHive, subkey : String, name : String) -> Result[String, WinOpsError] {
   let h = hive_code(hive)
   let r = string_call(
@@ -1272,4 +1380,239 @@ pub fn wait_pid_exit_code(pid : Int, timeout_ms : Int64) -> Result[Option[Int], 
     return Ok(None)
   }
   Err(error_from(st, code, stage, "process " + pid.to_string()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.3.0: raw command lines, process creation
+// ---------------------------------------------------------------------------------------------
+
+/// This process's command line exactly as Windows holds it (`GetCommandLineW()`, strict UTF-16 to
+/// UTF-8, never truncated), before any splitting into arguments. Off Windows `Err(Unsupported)`.
+pub fn raw_command_line() -> Result[String, WinOpsError] {
+  string_call(fn(len : Ptr, st : Ptr, out : Ptr) -> Ptr { pion_win_ops_raw_command_line(len, st, out) }, "")
+}
+
+/// Starts `exe` with the command line `cmdline` exactly as given (`CreateProcessW(exe, cmdline,
+/// ..)`, no handle inheritance, the parent's environment and current directory). `exe` is the
+/// program's path (required, not searched on `PATH`); `cmdline` is passed verbatim (it may be ""
+/// and holds at most `MAX_CMDLINE` UTF-16 code units; by convention it starts with the program
+/// name, quote the rest with `quote_windows_args`). `wait_ms <= 0` returns at once; `wait_ms > 0`
+/// waits up to that long (in slices, never `INFINITE`). Returns `(pid, Some(exit code))` when it
+/// exited within the wait (a DWORD as a 32-bit `Int`), `(pid, None)` otherwise (it keeps
+/// running). `Err(NotFound(exe))` when the program does not exist. Off Windows `Err(Unsupported)`
+/// once the arguments are valid.
+pub fn spawn_raw_cmdline(exe : String, cmdline : String, wait_ms : Int64) -> Result[(Int, Option[Int]), WinOpsError] {
+  let outs = ptr_alloc(24L)
+  ptr_write_i64(outs, 0L, 0L)
+  ptr_write_i64(outs, 8L, 0L)
+  ptr_write_i64(outs, 16L, 0L)
+  let st = pion_win_ops_spawn_raw_cmdline(
+    str_data_ptr(exe),
+    exe.length().to_int64(),
+    str_data_ptr(cmdline),
+    cmdline.length().to_int64(),
+    wait_ms,
+    outs,
+  )
+  let _ = exe.length() + cmdline.length()
+  let a = ptr_read_i64(outs, 0L)
+  let b = ptr_read_i64(outs, 8L)
+  let c = ptr_read_i64(outs, 16L)
+  ptr_free(outs)
+  if st != 0 {
+    return Err(error_from(st, a, b, exe))
+  }
+  Ok((a.to_int(), if b != 0L { Some(c.to_int()) } else { None }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.3.0: shortcuts (.lnk)
+// ---------------------------------------------------------------------------------------------
+
+/// What a `.lnk` shortcut holds (`read_shortcut`); "" for anything unset.
+#derive(Eq)
+pub struct ShortcutInfo {
+  /// The target path as stored (`GetPath(SLGP_RAWPATH)`: environment references not expanded).
+  pub target : String
+  /// The working directory.
+  pub work_dir : String
+  /// The arguments passed to the target.
+  pub args : String
+  /// The icon file.
+  pub icon_path : String
+  /// The icon's index in `icon_path`.
+  pub icon_index : Int
+  /// `PKEY_AppUserModel_ID` (the taskbar / notification identity), "" when absent.
+  pub app_user_model_id : String
+  /// The description (tooltip).
+  pub description : String
+}
+
+let LNK_TAG_ICON_INDEX : Int = 5
+let LNK_TAG_COUNT : Int = 7
+
+// Decodes a shortcut record (`tag:u8 len:u32le value`, tags 1..7 once each, in order; tag 5 is
+// exactly 4 bytes of little-endian `int32`, the others UTF-8 without NUL).
+fn decode_shortcut(rec : Bytes) -> Result[ShortcutInfo, WinOpsError] {
+  let bad = WinOpsError::OsError(OS_INVALID_DATA, "malformed shortcut record")
+  let vals : Array[String] = []
+  let mut icon = 0
+  let mut pos = 0
+  for want in 1..<(LNK_TAG_COUNT + 1) {
+    if rec.length() - pos < 5 || rec[pos].to_int() != want {
+      return Err(bad)
+    }
+    let n = rd_u32(rec, pos + 1)
+    if n > (rec.length() - pos - 5).to_int64() {
+      return Err(bad)
+    }
+    let start = pos + 5
+    let end = start + n.to_int()
+    if want == LNK_TAG_ICON_INDEX {
+      if n != 4L {
+        return Err(bad)
+      }
+      // Sign-extend the little-endian int32.
+      let v = rd_u32(rec, start)
+      icon = (if v >= 0x80000000L { v - 0x100000000L } else { v }).to_int()
+    } else {
+      let piece = rec.slice(start, end)
+      let kind = pion_win_ops_check_text(bytes_data_ptr(piece), piece.length().to_int64(), 0, MAX_UTF16.to_int64())
+      let _ = piece.length()
+      if kind != 0 {
+        return Err(bad)
+      }
+      vals.push(bytes_text(piece))
+    }
+    pos = end
+  }
+  if pos != rec.length() {
+    return Err(bad)
+  }
+  Ok(ShortcutInfo::{
+    target: vals[0],
+    work_dir: vals[1],
+    args: vals[2],
+    icon_path: vals[3],
+    icon_index: icon,
+    app_user_model_id: vals[4],
+    description: vals[5],
+  })
+}
+
+/// Writes the shortcut `lnk_path` (made absolute with `GetFullPathNameW`; an existing file is
+/// replaced) pointing at `target` (`IShellLinkW` + `IPersistFile::Save`). `lnk_path` and
+/// `target` are required; `work_dir`, `args`, `icon_path` (with `icon_index`), `description` and
+/// `app_user_model_id` (stored as `PKEY_AppUserModel_ID`) are left unset when "". Every text is at
+/// most `MAX_UTF16` UTF-16 code units with no NUL. COM is initialized on the calling thread
+/// (single-threaded apartment) and uninitialized again; a thread already in another apartment is
+/// used as it is. `Err(NotFound(lnk_path))` when its directory does not exist. Off Windows
+/// `Err(Unsupported)` once every argument is valid.
+pub fn create_shortcut(
+  lnk_path : String,
+  target : String,
+  work_dir : String,
+  args : String,
+  icon_path : String,
+  icon_index : Int,
+  app_user_model_id : String,
+  description : String,
+) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_create_shortcut(
+    str_data_ptr(lnk_path),
+    lnk_path.length().to_int64(),
+    str_data_ptr(target),
+    target.length().to_int64(),
+    str_data_ptr(work_dir),
+    work_dir.length().to_int64(),
+    str_data_ptr(args),
+    args.length().to_int64(),
+    str_data_ptr(icon_path),
+    icon_path.length().to_int64(),
+    icon_index,
+    str_data_ptr(app_user_model_id),
+    app_user_model_id.length().to_int64(),
+    str_data_ptr(description),
+    description.length().to_int64(),
+    outs,
+  )
+  let _ = lnk_path.length() + target.length() + work_dir.length() + args.length() + icon_path.length() +
+  app_user_model_id.length() + description.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, lnk_path)
+}
+
+/// Reads the shortcut `lnk_path` (`IPersistFile::Load(STGM_READ)`; no field is cut at
+/// `MAX_PATH`). COM as for `create_shortcut`. `Err(NotFound(lnk_path))` when it does not exist.
+/// Off Windows `Err(Unsupported)` once `lnk_path` is valid.
+pub fn read_shortcut(lnk_path : String) -> Result[ShortcutInfo, WinOpsError] {
+  let outs = ptr_alloc(32L)
+  ptr_write_i64(outs, 0L, 0L)
+  ptr_write_i64(outs, 8L, 0L)
+  ptr_write_i64(outs, 16L, 0L)
+  ptr_write_i64(outs, 24L, 0L)
+  let p = pion_win_ops_read_shortcut(
+    str_data_ptr(lnk_path),
+    lnk_path.length().to_int64(),
+    outs,
+    ptr_offset(outs, 8L),
+    ptr_offset(outs, 16L),
+  )
+  let _ = lnk_path.length()
+  let n = ptr_read_i64(outs, 0L)
+  let st = ptr_read_i32(outs, 8L)
+  let code = ptr_read_i64(outs, 16L)
+  let stage = ptr_read_i64(outs, 24L)
+  ptr_free(outs)
+  if ptr_is_null(p) {
+    return Err(error_from(if st < 0 { st } else { E_OS }, code, stage, lnk_path))
+  }
+  let rec = bytes_from_ptr(p, n.to_int())
+  pion_win_ops_free(p)
+  decode_shortcut(rec)
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.3.0: shell, UI, DLL search order, system directory
+// ---------------------------------------------------------------------------------------------
+
+/// Opens `target` (a file, folder or URL) with its default handler (`ShellExecuteW(NULL, "open",
+/// target, NULL, NULL, SW_SHOWNORMAL)`, COM initialized as for `create_shortcut`).
+/// `Err(NotFound(target))` for `SE_ERR_FNF` / `SE_ERR_PNF`; any other result `<= 32` is
+/// `OsError(result, ..)`. Off Windows `Err(Unsupported)` once `target` is valid.
+pub fn shell_open(target : String) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_shell_open(str_data_ptr(target), target.length().to_int64(), outs)
+  let _ = target.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, target)
+}
+
+/// Shows a modal error box (`MessageBoxW(NULL, body, title, MB_OK | MB_ICONERROR)`) and returns
+/// once the user closed it. `title` and `body` may be empty. Off Windows `Err(Unsupported)` once
+/// both are valid.
+pub fn message_box_error(title : String, body : String) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_message_box_error(str_data_ptr(title), title.length().to_int64(), str_data_ptr(body), body.length().to_int64(), outs)
+  let _ = title.length() + body.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, "")
+}
+
+/// Restricts the DLL search path of later `LoadLibrary` calls to `System32`
+/// (`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, looked up at run time:
+/// `OsError(127, ..)` where kernel32 lacks it). Call it early, before any DLL is loaded by name.
+/// Off Windows `Err(Unsupported)`.
+pub fn set_default_dll_directories_system32() -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_set_default_dll_directories_system32(outs)
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, "")
+}
+
+/// The Windows system directory (`GetSystemDirectoryW`, e.g. `C:\Windows\system32`; no trailing
+/// separator). Off Windows `Err(Unsupported)`.
+pub fn system_directory() -> Result[String, WinOpsError] {
+  string_call(fn(len : Ptr, st : Ptr, out : Ptr) -> Ptr { pion_win_ops_system_directory(len, st, out) }, "")
 }

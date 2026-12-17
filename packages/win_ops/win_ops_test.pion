@@ -1,0 +1,310 @@
+// Tests for `packages/win_ops`: error mapping and messages, option defaults, `CommandLineToArgvW`
+// quoting (spaces, tabs, quotes, trailing backslashes, empty arguments, Unicode, refusals),
+// argument validation of `verify_authenticode` / `run_elevated` (empty, NUL, invalid UTF-8,
+// over-long; then `Unsupported` off Windows with no side effect) and the signer record decoder
+// (round trip, wrong order, truncation, bad digests, NUL or invalid UTF-8 in a name).
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ok_or_panic[T](r : Result[T, WinOpsError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect_err[T](r : Result[T, WinOpsError], want : WinOpsError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected " + want.message() + ", got Ok")
+    Err(e) => {
+      if e != want {
+        panic(what + ": expected " + want.message() + ", got " + e.message())
+      }
+    }
+  }
+}
+
+fn with_bytes(prefix : String, bytes : Array[Int], suffix : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string(prefix)
+  for v in bytes {
+    sb.write_byte(v.to_byte())
+  }
+  sb.write_string(suffix)
+  sb.to_string()
+}
+
+fn repeat(c : String, n : Int) -> String {
+  let sb = StringBuilder()
+  for _ in 0..<n {
+    sb.write_string(c)
+  }
+  sb.to_string()
+}
+
+fn invalid(why : String) -> WinOpsError {
+  WinOpsError::InvalidInput(why)
+}
+
+let TOO_LONG : String = "is too long (over 32767 UTF-16 code units)"
+
+test "errors_and_messages" {
+  expect(WinOpsError::Unsupported.message() == "not supported on this platform (Windows only)", "unsupported")
+  expect(WinOpsError::Cancelled.message() == "the user cancelled the elevation prompt", "cancelled")
+  expect(WinOpsError::NotFound("C:\\x.exe").message() == "not found: C:\\x.exe", "not found")
+  let bad_digest = WinOpsError::Untrusted(-2146869232L, trust_status_text(-2146869232L))
+  expect(
+    bad_digest.message() == "untrusted signature (0x80096010): TRUST_E_BAD_DIGEST: the file does not match its signature",
+    "untrusted: " + bad_digest.message(),
+  )
+  expect(trust_status_text(0x800B010CL).contains("CERT_E_REVOKED"), "revoked")
+  expect(trust_status_text(-2146762487L).contains("CERT_E_UNTRUSTEDROOT"), "untrusted root, sign-extended")
+  expect(trust_status_text(0x800B0101L).contains("CERT_E_EXPIRED"), "expired")
+  expect(trust_status_text(0x12345678L) == "WinVerifyTrust failed with 0x12345678", "unknown status")
+  expect(WinOpsError::OsError(5L, "x").message() == "OS error 5: x", "os error")
+  expect(WinOpsError::Timeout.to_string() == WinOpsError::Timeout.message(), "to_string")
+  expect(WinOpsError::NotSigned != WinOpsError::Unsupported, "eq")
+  expect(WinOpsError::Untrusted(1L, "a") == WinOpsError::Untrusted(1L, "a"), "payload eq")
+  expect(WinOpsError::Untrusted(1L, "a") != WinOpsError::Untrusted(2L, "a"), "payload ne")
+}
+
+fn quoted_len(args : Array[String]) -> Result[Int, String] {
+  // `?` converts a `WinOpsError` into a `String` error through `#into to_string`.
+  let q = quote_windows_args(args)?
+  Ok(q.length())
+}
+
+test "options_defaults" {
+  let d = AuthenticodeOptions::default()
+  expect(d.check_revocation && d.allow_network, "authenticode default")
+  let o = AuthenticodeOptions::offline()
+  expect(o.check_revocation && !o.allow_network, "offline")
+  let e = ElevateOptions::default()
+  expect(e.working_dir == "" && e.timeout_ms == -1L && !e.show_window, "elevate default")
+}
+
+test "quote_windows_args" {
+  expect(ok_or_panic(quote_windows_args([]), "empty list") == "", "empty list")
+  expect(ok_or_panic(quote_windows_args(["a"]), "a") == "a", "plain")
+  expect(ok_or_panic(quote_windows_args([""]), "empty") == "\"\"", "empty arg")
+  expect(ok_or_panic(quote_windows_args(["a b"]), "space") == "\"a b\"", "space")
+  expect(ok_or_panic(quote_windows_args(["a\tb"]), "tab") == "\"a\tb\"", "tab")
+  expect(ok_or_panic(quote_windows_args(["a\nb"]), "newline") == "\"a\nb\"", "newline")
+  expect(ok_or_panic(quote_windows_args(["a\"b"]), "quote") == "\"a\\\"b\"", "quote")
+  expect(ok_or_panic(quote_windows_args(["a\\b", "a\\"]), "bs") == "a\\b a\\", "backslashes verbatim")
+  expect(
+    ok_or_panic(quote_windows_args(["C:\\Program Files\\x\\"]), "trailing") == "\"C:\\Program Files\\x\\\\\"",
+    "trailing backslash doubled before the closing quote",
+  )
+  expect(ok_or_panic(quote_windows_args(["a\\\"b"]), "bs quote") == "\"a\\\\\\\"b\"", "2n+1 backslashes")
+  expect(
+    ok_or_panic(quote_windows_args(["x", "y z", "", "\"", "\\"]), "mixed") == "x \"y z\" \"\" \"\\\"\" \\",
+    "mixed",
+  )
+  expect(ok_or_panic(quote_windows_args(["été 😀"]), "unicode") == "\"été 😀\"", "unicode")
+  expect_err(quote_windows_args(["ok", with_bytes("a", [0], "b")]), invalid("an argument contains a NUL byte"), "nul")
+  expect_err(
+    quote_windows_args([with_bytes("", [0xED, 0xA0, 0x80], "")]),
+    invalid("an argument is not valid Unicode text"),
+    "surrogate",
+  )
+  expect(ok_or_panic(quote_windows_args([repeat("x", 32767)]), "max").length() == 32767, "at the limit")
+  expect_err(quote_windows_args([repeat("x", 32766) + " "]), invalid("an argument " + TOO_LONG), "quotes overflow")
+  match quoted_len(["a", "b c"]) {
+    Ok(n) => expect(n == 7, "quoted_len")
+    Err(e) => panic(e)
+  }
+  match quoted_len([with_bytes("", [0], "")]) {
+    Ok(_) => panic("expected an error")
+    Err(e) => expect(e == "invalid input: an argument contains a NUL byte", "into string: " + e)
+  }
+}
+
+test "verify_authenticode_validation" {
+  expect_err(verify_authenticode(""), invalid("path is empty"), "empty")
+  expect_err(verify_authenticode(with_bytes("C:\\a", [0], ".exe")), invalid("path contains a NUL byte"), "nul")
+  expect_err(
+    verify_authenticode(with_bytes("C:\\", [0xFF], ".exe")),
+    invalid("path is not valid Unicode text"),
+    "utf8",
+  )
+  expect_err(
+    verify_authenticode_with_options(repeat("p", 32768), AuthenticodeOptions::offline()),
+    invalid("path " + TOO_LONG),
+    "too long",
+  )
+  // A supplementary character is two UTF-16 code units.
+  expect_err(verify_authenticode(repeat("p", 32766) + "😀"), invalid("path " + TOO_LONG), "too long, surrogate pair")
+  if !is_supported() {
+    expect_err(verify_authenticode("C:\\Windows\\notepad.exe"), WinOpsError::Unsupported, "unsupported")
+    expect_err(verify_authenticode(repeat("p", 32767)), WinOpsError::Unsupported, "at the limit")
+    expect_err(
+      verify_authenticode_with_options("C:\\é.exe", AuthenticodeOptions::{ check_revocation: false, allow_network: false }),
+      WinOpsError::Unsupported,
+      "no revocation",
+    )
+  }
+}
+
+test "run_elevated_validation" {
+  expect_err(run_elevated("", ["/quiet"]), invalid("exe_path is empty"), "empty exe")
+  expect_err(run_elevated(with_bytes("", [0xC0, 0x80], ""), []), invalid("exe_path is not valid Unicode text"), "overlong")
+  expect_err(run_elevated("setup.exe", ["a", with_bytes("b", [0], "")]), invalid("an argument contains a NUL byte"), "nul arg")
+  expect_err(run_elevated("setup.exe", [repeat("y", 32768)]), invalid("an argument " + TOO_LONG), "args too long")
+  let bad_dir = ElevateOptions::{ working_dir: with_bytes("C:\\", [0xED, 0xA0, 0x80], ""), timeout_ms: 10L, show_window: true }
+  expect_err(
+    run_elevated_with_options("setup.exe", [], bad_dir),
+    invalid("working_dir is not valid Unicode text"),
+    "bad dir",
+  )
+  let nul_dir = ElevateOptions::{ working_dir: with_bytes("C:", [0], ""), timeout_ms: -1L, show_window: false }
+  expect_err(run_elevated_with_options("setup.exe", [], nul_dir), invalid("working_dir contains a NUL byte"), "nul dir")
+  if !is_supported() {
+    expect_err(run_elevated("setup.exe", ["/quiet", "with space"]), WinOpsError::Unsupported, "unsupported")
+    let opts = ElevateOptions::{ working_dir: "C:\\Temp", timeout_ms: 8589934591L, show_window: true }
+    expect_err(run_elevated_with_options("setup.exe", [], opts), WinOpsError::Unsupported, "long timeout")
+    let zero = ElevateOptions::{ working_dir: "", timeout_ms: 0L, show_window: false }
+    expect_err(run_elevated_with_options("C:\\é\\setup.exe", [""], zero), WinOpsError::Unsupported, "poll")
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Signer records
+// ---------------------------------------------------------------------------------------------
+
+fn put(out : Bytes, at : Int, tag : Int, v : Bytes) -> Int {
+  out[at] = tag.to_byte()
+  let n = v.length()
+  out[at + 1] = (n & 255).to_byte()
+  out[at + 2] = ((n >> 8) & 255).to_byte()
+  out[at + 3] = ((n >> 16) & 255).to_byte()
+  out[at + 4] = ((n >> 24) & 255).to_byte()
+  for i in 0..<n {
+    out[at + 5 + i] = v[i]
+  }
+  at + 5 + n
+}
+
+fn record(vals : Array[Bytes], tags : Array[Int]) -> Bytes {
+  let mut total = 0
+  for v in vals {
+    total = total + 5 + v.length()
+  }
+  let out = Bytes::new(total)
+  let mut at = 0
+  for i in 0..<vals.length() {
+    at = put(out, at, tags[i], vals[i])
+  }
+  out
+}
+
+fn stamp(v : Int) -> Bytes {
+  let b = Bytes::new(1)
+  b[0] = v.to_byte()
+  b
+}
+
+let SHA1 : String = "a9993e364706816aba3e25717850c26c9cd0d89d"
+let SHA256 : String = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+fn good_vals() -> Array[Bytes] {
+  [
+    SHA1.to_bytes(),
+    SHA256.to_bytes(),
+    "Test 😀".to_bytes(),
+    "Example Ltd.".to_bytes(),
+    "".to_bytes(),
+    "US".to_bytes(),
+    "CN=Test, O=é".to_bytes(),
+    stamp(1),
+  ]
+}
+
+fn tags() -> Array[Int] {
+  [1, 2, 3, 4, 5, 6, 7, 8]
+}
+
+test "signer_record_round_trip" {
+  let s = ok_or_panic(decode_signer(record(good_vals(), tags()), 0L), "decode")
+  expect(s.sha1_hex == SHA1 && s.sha256_hex == SHA256, "digests")
+  expect(s.common_name == "Test 😀" && s.organization == "Example Ltd." && s.locality == "", "names")
+  expect(s.country == "US" && s.subject == "CN=Test, O=é", "country / subject")
+  expect(s.timestamped && s.trust_status == 0L, "stamp / status")
+  let vals = good_vals()
+  vals[7] = stamp(0)
+  expect(!ok_or_panic(decode_signer(record(vals, tags()), 0L), "unstamped").timestamped, "not timestamped")
+}
+
+test "signer_record_refusals" {
+  let bad = WinOpsError::OsError(13L, "malformed signer record")
+  let swapped = [1, 2, 4, 3, 5, 6, 7, 8]
+  expect_err(decode_signer(record(good_vals(), swapped), 0L), bad, "order")
+  let full = record(good_vals(), tags())
+  expect_err(decode_signer(full.slice(0, full.length() - 1), 0L), bad, "truncated value")
+  expect_err(decode_signer(full.slice(0, 3), 0L), bad, "truncated header")
+  expect_err(decode_signer(Bytes::new(0), 0L), bad, "empty")
+  let longer = Bytes::new(full.length() + 1)
+  for i in 0..<full.length() {
+    longer[i] = full[i]
+  }
+  expect_err(decode_signer(longer, 0L), bad, "trailing byte")
+  let over = record(good_vals(), tags())
+  over[1] = 0xFF.to_byte() // the first length now runs past the end
+  expect_err(decode_signer(over, 0L), bad, "overlong length")
+  let v1 = good_vals()
+  v1[0] = SHA1.replace("a", "A").to_bytes()
+  expect_err(decode_signer(record(v1, tags()), 0L), bad, "uppercase hex")
+  let v2 = good_vals()
+  v2[1] = SHA1.to_bytes()
+  expect_err(decode_signer(record(v2, tags()), 0L), bad, "short sha256")
+  let v3 = good_vals()
+  v3[2] = with_bytes("a", [0], "b").to_bytes()
+  expect_err(decode_signer(record(v3, tags()), 0L), bad, "nul in a name")
+  let v4 = good_vals()
+  v4[3] = with_bytes("", [0xC3], "").to_bytes()
+  expect_err(decode_signer(record(v4, tags()), 0L), bad, "invalid utf-8 in a name")
+  let v5 = good_vals()
+  v5[7] = stamp(2)
+  expect_err(decode_signer(record(v5, tags()), 0L), bad, "stamp flag")
+}
+
+test "argument_lists_refused_before_allocation" {
+  let ten_kib = repeat("x", 10240)
+  let many : Array[String] = []
+  for _ in 0..<220000 {
+    many.push(ten_kib) // 2.25 GB of content: past a 32-bit `Int` length if it were ever summed in one
+  }
+  expect_err(quote_windows_args(many), invalid("an argument " + TOO_LONG), "huge content")
+  expect_err(run_elevated("setup.exe", many), invalid("an argument " + TOO_LONG), "huge content, elevate")
+  let count : Array[String] = []
+  for _ in 0..<16384 {
+    count.push("a")
+  }
+  expect(ok_or_panic(quote_windows_args(count), "16384 arguments").length() == 32767, "16384 arguments fit")
+  count.push("a")
+  expect_err(quote_windows_args(count), invalid("an argument " + TOO_LONG), "16385 arguments")
+  let empties : Array[String] = []
+  for _ in 0..<40000 {
+    empties.push("")
+  }
+  expect_err(quote_windows_args(empties), invalid("an argument " + TOO_LONG), "40000 empty arguments")
+  // 32767 three-byte characters fit exactly; one more content byte cannot.
+  let euros = repeat("€", 32767)
+  expect(ok_or_panic(quote_windows_args([euros]), "euros").length() == 98301, "3 bytes per code unit at the limit")
+  expect_err(quote_windows_args([euros, "x"]), invalid("an argument " + TOO_LONG), "one byte over")
+}
+
+test "signer_name_limit_message" {
+  expect(
+    reason_error(84L) == WinOpsError::OsError(13L, "a signer certificate name is too long (over 64 KiB of UTF-8)"),
+    "record too long",
+  )
+  expect(
+    reason_error(83L) == WinOpsError::OsError(13L, "a signer certificate name is not valid Unicode text"),
+    "record utf",
+  )
+}

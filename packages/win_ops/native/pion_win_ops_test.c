@@ -1,0 +1,929 @@
+// Standalone C11 test for the win_ops bridge, on every platform: strict UTF-8 <-> UTF-16
+// (supplementary planes, overlong forms, surrogates, truncation, NUL), FIPS 180-4 / RFC 3174
+// SHA-256 / SHA-1 vectors (block boundaries included), `CommandLineToArgvW` quoting checked
+// against a reference splitter of the Microsoft C runtime rules (fixed cases + 20,000 random
+// argument lists), the signer record encoder and TLV walker, the `WinVerifyTrust` status
+// classifier and the timestamp countersigner predicate, argument validation of both OS entry
+// points (everything but Windows then answers UNSUPPORTED), and 8 threads running all of it at
+// once against single-threaded results (TSan).
+//
+//   cc -std=c11 -O2 -Wall -Wextra -Werror pion_win_ops.c pion_win_ops_test.c -lpthread
+
+#include "pion_win_ops.h"
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_checks = 0;
+static int g_failed = 0;
+
+#define CHECK(cond)                                                                                     \
+    do {                                                                                                \
+        g_checks++;                                                                                     \
+        if (!(cond)) {                                                                                  \
+            g_failed++;                                                                                 \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond);                   \
+        }                                                                                               \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                                                  \
+    do {                                                                                                \
+        long long va_ = (long long)(a), vb_ = (long long)(b);                                           \
+        g_checks++;                                                                                     \
+        if (va_ != vb_) {                                                                               \
+            g_failed++;                                                                                 \
+            fprintf(stderr, "%s:%d: CHECK_EQ failed: %s = %lld, %s = %lld\n", __FILE__, __LINE__, #a, va_, \
+                    #b, vb_);                                                                           \
+        }                                                                                               \
+    } while (0)
+
+#define REASON(field, kind) ((field) * 16 + (kind))
+
+static void hex(const uint8_t *d, size_t n, char *out) {
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i] = digits[d[i] >> 4];
+        out[2 * i + 1] = digits[d[i] & 15];
+    }
+    out[2 * n] = 0;
+}
+
+static int sha1_is(const void *data, size_t len, const char *want) {
+    uint8_t d[20];
+    char h[41];
+    pion_win_ops_sha1((const uint8_t *)data, len, d);
+    hex(d, 20, h);
+    return strcmp(h, want) == 0;
+}
+
+static int sha256_is(const void *data, size_t len, const char *want) {
+    uint8_t d[32];
+    char h[65];
+    pion_win_ops_sha256((const uint8_t *)data, len, d);
+    hex(d, 32, h);
+    return strcmp(h, want) == 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// SHA
+// ---------------------------------------------------------------------------------------------
+
+static void test_sha(void) {
+    const char *abc = "abc";
+    const char *two = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    CHECK(sha1_is("", 0, "da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+    CHECK(sha1_is(abc, 3, "a9993e364706816aba3e25717850c26c9cd0d89d"));
+    CHECK(sha1_is(two, strlen(two), "84983e441c3bd26ebaae4aa1f95129e5e54670f1"));
+    CHECK(sha256_is("", 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    CHECK(sha256_is(abc, 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    CHECK(sha256_is(two, strlen(two), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    size_t million = 1000000;
+    char *a = malloc(million);
+    CHECK(a != NULL);
+    if (a != NULL) {
+        memset(a, 'a', million);
+        CHECK(sha1_is(a, million, "34aa973cd4c4daa4f61eeb2bdbad27316534016f"));
+        CHECK(sha256_is(a, million, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
+        free(a);
+    }
+    // Padding boundaries: 55 / 56 bytes (length field fits / spills), 63 / 64 / 65, 119, 128.
+    static const struct {
+        size_t n;
+        const char *sha1;
+        const char *sha256;
+    } cases[] = {
+        {55, "ddf57317ef34bfee3b6df83d359098930eb278bc", "e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b"},
+        {56, "a0d492bb0fc889d0eca3bc137066ab6f4f74f369", "4324d65f3c103567f5589c710bc08f8523f929a9272e3af36fc968e52abc6c27"},
+        {63, "c55856749bef509bdfe6bfebfc7bf4e793e82132", "81c80242132f230c3bd41b3e63bbcff16107339549214a99614ff26664625055"},
+        {64, "bede92be29c3874e1b54ddc77988d606fc857a8e", "39e3d7b6b5d075d37d053ad89b24b41bef4f3c29760c84447cab3f3be1882241"},
+        {65, "b05a80522b053d6dc7e0a517d0e70212c7dad11f", "aacca6ff74fdbb296d165a45cecfa04e5127bc008770fbbdd48006f2d2fae95e"},
+        {119, "504e27376a6e0f0dba8295b85cb25dc4dfa17d23", "9ce7368e4daf32341631b492e80359dc9f594b48453cd0dd5bf0b19279cc177e"},
+        {128, "a09133e6730ffe899efb70204cb5646cd5dc24ee", "d2742f1f4ac6bb7ca2b239ee18402ba8b3f9f8e652d2a72973c2b9ba11c08cf6"},
+    };
+    uint8_t buf[128];
+    for (size_t i = 0; i < sizeof buf; i++) {
+        buf[i] = (uint8_t)(i * 7 + 3);
+    }
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        CHECK(sha1_is(buf, cases[i].n, cases[i].sha1));
+        CHECK(sha256_is(buf, cases[i].n, cases[i].sha256));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// UTF-8 <-> UTF-16
+// ---------------------------------------------------------------------------------------------
+
+static int to16_is(const char *s, size_t n, const uint16_t *want, int64_t want_units) {
+    int64_t units = -1;
+    int32_t kind = -1;
+    uint16_t *w = pion_win_ops_utf8_to_utf16((const uint8_t *)s, (int64_t)n, &units, &kind);
+    int ok = w != NULL && units == want_units && w[units] == 0 &&
+             memcmp(w, want, (size_t)want_units * sizeof(uint16_t)) == 0;
+    pion_win_ops_free(w);
+    return ok;
+}
+
+static int32_t to16_kind(const char *s, size_t n) {
+    int64_t units = -1;
+    int32_t kind = -1;
+    uint16_t *w = pion_win_ops_utf8_to_utf16((const uint8_t *)s, (int64_t)n, &units, &kind);
+    if (w != NULL) {
+        pion_win_ops_free(w);
+        return 0;
+    }
+    return kind;
+}
+
+static int to8_is(const uint16_t *w, int64_t units, const char *want, size_t want_len) {
+    int64_t n = -1;
+    int32_t kind = -1;
+    uint8_t *s = pion_win_ops_utf16_to_utf8(w, units, &n, &kind);
+    int ok = s != NULL && n == (int64_t)want_len && s[n] == 0 && memcmp(s, want, want_len) == 0;
+    pion_win_ops_free(s);
+    return ok;
+}
+
+static int32_t to8_kind(const uint16_t *w, int64_t units) {
+    int64_t n = -1;
+    int32_t kind = -1;
+    uint8_t *s = pion_win_ops_utf16_to_utf8(w, units, &n, &kind);
+    if (s != NULL) {
+        pion_win_ops_free(s);
+        return 0;
+    }
+    return kind;
+}
+
+static void test_utf(void) {
+    static const uint16_t w_a[] = {0x61};
+    static const uint16_t w_mix[] = {0x61, 0xE9, 0x20AC, 0xD83D, 0xDE00, 0xDBFF, 0xDFFF, 0x7FF, 0x800, 0xFFFD};
+    const char *mix = "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\xF4\x8F\xBF\xBF\xDF\xBF\xE0\xA0\x80\xEF\xBF\xBD";
+    CHECK(to16_is("", 0, w_a, 0));
+    CHECK(to16_is("a", 1, w_a, 1));
+    CHECK(to16_is(mix, strlen(mix), w_mix, 10));
+    CHECK(to8_is(w_mix, 10, mix, strlen(mix)));
+    CHECK(to8_is(w_a, 0, "", 0));
+
+    // Invalid UTF-8.
+    CHECK_EQ(to16_kind("a\0b", 3), PION_WIN_OPS_BAD_NUL);
+    CHECK_EQ(to16_kind("\xC0\x80", 2), PION_WIN_OPS_BAD_UTF8);         // overlong NUL
+    CHECK_EQ(to16_kind("\xC1\xBF", 2), PION_WIN_OPS_BAD_UTF8);         // overlong
+    CHECK_EQ(to16_kind("\xE0\x80\x80", 3), PION_WIN_OPS_BAD_UTF8);     // overlong
+    CHECK_EQ(to16_kind("\xE0\x9F\xBF", 3), PION_WIN_OPS_BAD_UTF8);     // overlong U+07FF
+    CHECK_EQ(to16_kind("\xF0\x8F\xBF\xBF", 4), PION_WIN_OPS_BAD_UTF8); // overlong U+FFFF
+    CHECK_EQ(to16_kind("\xED\xA0\x80", 3), PION_WIN_OPS_BAD_UTF8);     // U+D800
+    CHECK_EQ(to16_kind("\xED\xBF\xBF", 3), PION_WIN_OPS_BAD_UTF8);     // U+DFFF
+    CHECK_EQ(to16_kind("\xF4\x90\x80\x80", 4), PION_WIN_OPS_BAD_UTF8); // U+110000
+    CHECK_EQ(to16_kind("\xF5\x80\x80\x80", 4), PION_WIN_OPS_BAD_UTF8);
+    CHECK_EQ(to16_kind("\xF8\x88\x80\x80\x80", 5), PION_WIN_OPS_BAD_UTF8);
+    CHECK_EQ(to16_kind("\xFF", 1), PION_WIN_OPS_BAD_UTF8);
+    CHECK_EQ(to16_kind("\x80", 1), PION_WIN_OPS_BAD_UTF8); // lone continuation
+    CHECK_EQ(to16_kind("a\xE2\x82", 3), PION_WIN_OPS_BAD_UTF8); // truncated
+    CHECK_EQ(to16_kind("\xF0\x9F\x98", 3), PION_WIN_OPS_BAD_UTF8);
+    CHECK_EQ(to16_kind("\xE2\x28\xAC", 3), PION_WIN_OPS_BAD_UTF8); // bad continuation
+    CHECK_EQ(to16_kind("\xC3", 1), PION_WIN_OPS_BAD_UTF8);
+
+    // Invalid UTF-16.
+    static const uint16_t lone_hi[] = {0x61, 0xD83D};
+    static const uint16_t lone_lo[] = {0xDE00, 0x61};
+    static const uint16_t hi_then_a[] = {0xD83D, 0x41};
+    static const uint16_t hi_hi[] = {0xD83D, 0xD83D, 0xDE00};
+    static const uint16_t nul[] = {0x61, 0, 0x62};
+    CHECK_EQ(to8_kind(lone_hi, 2), PION_WIN_OPS_BAD_UTF8); // truncated pair
+    CHECK_EQ(to8_kind(lone_lo, 2), PION_WIN_OPS_BAD_UTF8);
+    CHECK_EQ(to8_kind(hi_then_a, 2), PION_WIN_OPS_BAD_UTF8);
+    CHECK_EQ(to8_kind(hi_hi, 3), PION_WIN_OPS_BAD_UTF8);
+    CHECK_EQ(to8_kind(nul, 3), PION_WIN_OPS_BAD_NUL);
+
+    // NULL with a length, negative lengths.
+    int64_t units = 0;
+    int32_t kind = 0;
+    CHECK(pion_win_ops_utf8_to_utf16(NULL, 2, &units, &kind) == NULL && kind == PION_WIN_OPS_BAD_FORMAT);
+    CHECK(pion_win_ops_utf8_to_utf16((const uint8_t *)"a", -1, &units, &kind) == NULL &&
+          kind == PION_WIN_OPS_BAD_FORMAT);
+    CHECK(pion_win_ops_utf16_to_utf8(NULL, 1, &units, &kind) == NULL && kind == PION_WIN_OPS_BAD_FORMAT);
+
+    // Every scalar value round-trips (both directions agree with each other).
+    int bad = 0;
+    for (uint32_t cp = 1; cp <= 0x10FFFF; cp++) {
+        if (cp >= 0xD800 && cp <= 0xDFFF) {
+            continue;
+        }
+        if (cp > 0xFFFF && (cp & 0xFF) != 0x5A) {
+            continue; // sample the supplementary planes (1 in 256) to keep the test fast under TSan
+        }
+        uint16_t w[2];
+        int64_t wn = 1;
+        if (cp > 0xFFFF) {
+            w[0] = (uint16_t)(0xD800 + ((cp - 0x10000) >> 10));
+            w[1] = (uint16_t)(0xDC00 + ((cp - 0x10000) & 0x3FF));
+            wn = 2;
+        } else {
+            w[0] = (uint16_t)cp;
+        }
+        int64_t n8 = 0;
+        int32_t k = 0;
+        uint8_t *s = pion_win_ops_utf16_to_utf8(w, wn, &n8, &k);
+        if (s == NULL) {
+            bad++;
+            continue;
+        }
+        int64_t n16 = 0;
+        uint16_t *back = pion_win_ops_utf8_to_utf16(s, n8, &n16, &k);
+        if (back == NULL || n16 != wn || memcmp(back, w, (size_t)wn * 2) != 0 ||
+            n8 != (cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4)) {
+            bad++;
+        }
+        pion_win_ops_free(back);
+        pion_win_ops_free(s);
+    }
+    CHECK_EQ(bad, 0);
+
+    // check_text: required, length in UTF-16 units (a supplementary character counts 2).
+    CHECK_EQ(pion_win_ops_check_text((const uint8_t *)"", 0, 1, 10), PION_WIN_OPS_BAD_EMPTY);
+    CHECK_EQ(pion_win_ops_check_text((const uint8_t *)"", 0, 0, 10), 0);
+    CHECK_EQ(pion_win_ops_check_text((const uint8_t *)"abc", 3, 1, 3), 0);
+    CHECK_EQ(pion_win_ops_check_text((const uint8_t *)"abcd", 4, 1, 3), PION_WIN_OPS_BAD_TOO_LONG);
+    CHECK_EQ(pion_win_ops_check_text((const uint8_t *)"a\xF0\x9F\x98\x80", 5, 1, 3), 0);
+    CHECK_EQ(pion_win_ops_check_text((const uint8_t *)"ab\xF0\x9F\x98\x80", 6, 1, 3), PION_WIN_OPS_BAD_TOO_LONG);
+    CHECK_EQ(pion_win_ops_check_text((const uint8_t *)"a\0", 2, 1, 3), PION_WIN_OPS_BAD_NUL);
+    CHECK_EQ(pion_win_ops_check_text((const uint8_t *)"\xC0\x80", 2, 1, 3), PION_WIN_OPS_BAD_UTF8);
+    CHECK_EQ(pion_win_ops_check_text(NULL, 1, 1, 3), PION_WIN_OPS_BAD_FORMAT);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Argument lists and quoting
+// ---------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} buf_t;
+
+static void buf_put(buf_t *b, const void *p, size_t n) {
+    if (b->len + n > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 64;
+        while (cap < b->len + n) {
+            cap *= 2;
+        }
+        uint8_t *d = realloc(b->data, cap);
+        if (d == NULL) {
+            fprintf(stderr, "out of memory\n");
+            exit(2);
+        }
+        b->data = d;
+        b->cap = cap;
+    }
+    if (n > 0) {
+        memcpy(b->data + b->len, p, n);
+    }
+    b->len += n;
+}
+
+static void list_add(buf_t *b, const char *s, size_t n) {
+    uint8_t h[4] = {(uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24)};
+    buf_put(b, h, 4);
+    buf_put(b, s, n);
+}
+
+// Quotes a list of C strings; returns a malloc'ed copy of the result or NULL (status in *st).
+static char *quote(const char *const *args, size_t n, int32_t *st, int64_t *reason) {
+    buf_t b = {0};
+    for (size_t i = 0; i < n; i++) {
+        list_add(&b, args[i], strlen(args[i]));
+    }
+    int64_t len = -1;
+    *st = 99;
+    *reason = -1;
+    uint8_t *q = pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, st, reason);
+    free(b.data);
+    if (q == NULL) {
+        return NULL;
+    }
+    char *out = malloc((size_t)len + 1);
+    if (out != NULL) {
+        memcpy(out, q, (size_t)len + 1);
+        if ((int64_t)strlen(out) != len) {
+            free(out);
+            out = NULL;
+        }
+    }
+    pion_win_ops_free(q);
+    return out;
+}
+
+static int quote_is(const char *const *args, size_t n, const char *want) {
+    int32_t st;
+    int64_t reason;
+    char *q = quote(args, n, &st, &reason);
+    int ok = q != NULL && st == 0 && strcmp(q, want) == 0;
+    if (!ok) {
+        fprintf(stderr, "quote: got [%s], want [%s]\n", q ? q : "(null)", want);
+    }
+    free(q);
+    return ok;
+}
+
+// Reference splitter: the Microsoft C runtime (2008+) / CommandLineToArgvW rules for every
+// argument after the program name. Returns the number of arguments; fills `out` (NUL-separated).
+static int split(const char *s, char out[][256], int max) {
+    int argc = 0;
+    size_t i = 0, n = strlen(s);
+    for (;;) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t')) {
+            i++;
+        }
+        if (i >= n) {
+            return argc;
+        }
+        if (argc >= max) {
+            return -1;
+        }
+        size_t o = 0;
+        int inq = 0;
+        while (i < n) {
+            if (!inq && (s[i] == ' ' || s[i] == '\t')) {
+                break;
+            }
+            if (s[i] == '\\') {
+                size_t bs = 0;
+                while (i < n && s[i] == '\\') {
+                    bs++;
+                    i++;
+                }
+                if (i < n && s[i] == '"') {
+                    for (size_t k = 0; k < bs / 2; k++) {
+                        out[argc][o++] = '\\';
+                    }
+                    if (bs % 2 == 1) {
+                        out[argc][o++] = '"';
+                        i++;
+                    }
+                } else {
+                    for (size_t k = 0; k < bs; k++) {
+                        out[argc][o++] = '\\';
+                    }
+                }
+                continue;
+            }
+            if (s[i] == '"') {
+                if (inq && i + 1 < n && s[i + 1] == '"') {
+                    out[argc][o++] = '"'; // "" inside quotes: a literal quote, still quoted
+                    i += 2;
+                    continue;
+                }
+                inq = !inq;
+                i++;
+                continue;
+            }
+            out[argc][o++] = s[i++];
+        }
+        out[argc][o] = 0;
+        argc++;
+    }
+}
+
+static void test_quote(void) {
+    {
+        const char *a[] = {"a"};
+        CHECK(quote_is(a, 0, ""));
+        CHECK(quote_is(a, 1, "a"));
+    }
+    {
+        const char *a[] = {""};
+        CHECK(quote_is(a, 1, "\"\""));
+    }
+    {
+        const char *a[] = {"a b"};
+        CHECK(quote_is(a, 1, "\"a b\""));
+    }
+    {
+        const char *a[] = {"a\tb", "c\nd", "e\vf"};
+        CHECK(quote_is(a, 3, "\"a\tb\" \"c\nd\" \"e\vf\""));
+    }
+    {
+        const char *a[] = {"a\"b"};
+        CHECK(quote_is(a, 1, "\"a\\\"b\""));
+    }
+    {
+        const char *a[] = {"a\\b", "a\\", "C:\\Program Files\\x\\"};
+        CHECK(quote_is(a, 3, "a\\b a\\ \"C:\\Program Files\\x\\\\\""));
+    }
+    {
+        const char *a[] = {"a\\\"b"}; // a\"b: one backslash before a quote -> three
+        CHECK(quote_is(a, 1, "\"a\\\\\\\"b\""));
+    }
+    {
+        const char *a[] = {"\\\\server\\share dir\\\\"};
+        CHECK(quote_is(a, 1, "\"\\\\server\\share dir\\\\\\\\\""));
+    }
+    {
+        const char *a[] = {"x", "y z", "", "\"", "\\"};
+        CHECK(quote_is(a, 5, "x \"y z\" \"\" \"\\\"\" \\"));
+    }
+    {
+        const char *a[] = {"\xC3\xA9t\xC3\xA9 \xF0\x9F\x98\x80"};
+        CHECK(quote_is(a, 1, "\"\xC3\xA9t\xC3\xA9 \xF0\x9F\x98\x80\""));
+    }
+
+    // Refusals.
+    int32_t st;
+    int64_t reason;
+    {
+        buf_t b = {0};
+        list_add(&b, "ok", 2);
+        list_add(&b, "a\0b", 3);
+        int64_t len;
+        CHECK(pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason) == NULL);
+        CHECK_EQ(st, PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_NUL));
+        free(b.data);
+    }
+    {
+        const char *a[] = {"\xED\xA0\x80"};
+        CHECK(quote(a, 1, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_UTF8));
+    }
+    {
+        // Truncated list: a header promising more than there is, and a partial header.
+        static const uint8_t trunc1[] = {5, 0, 0, 0, 'a', 'b'};
+        static const uint8_t trunc2[] = {1, 0, 0, 0, 'a', 1, 0};
+        int64_t len;
+        CHECK(pion_win_ops_quote_args(trunc1, sizeof trunc1, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_FORMAT));
+        CHECK(pion_win_ops_quote_args(trunc2, sizeof trunc2, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_FORMAT));
+        CHECK(pion_win_ops_quote_args(NULL, 4, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_FORMAT));
+        uint8_t *empty = pion_win_ops_quote_args(NULL, 0, &len, &st, &reason);
+        CHECK(empty != NULL && st == 0 && len == 0 && empty[0] == 0);
+        pion_win_ops_free(empty);
+    }
+    {
+        // The quoted string is bounded by PION_WIN_OPS_MAX_UTF16 code units.
+        size_t n = PION_WIN_OPS_MAX_UTF16;
+        char *big = malloc(n + 2);
+        if (big != NULL) {
+            memset(big, 'x', n);
+            big[n] = 0;
+            const char *a[] = {big};
+            char *q = quote(a, 1, &st, &reason);
+            CHECK(q != NULL && strlen(q) == n);
+            free(q);
+            big[n] = 'x';
+            big[n + 1] = 0;
+            CHECK(quote(a, 1, &st, &reason) == NULL);
+            CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_TOO_LONG));
+            big[n - 1] = ' '; // quotes push an otherwise fitting argument over the limit
+            big[n] = 0;
+            CHECK(quote(a, 1, &st, &reason) == NULL);
+            CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_TOO_LONG));
+            free(big);
+        }
+    }
+
+    {
+        // Refused before any allocation: more arguments than can fit (each quotes to at least one
+        // code unit, plus a separator), or more content bytes than 3 per code unit.
+        buf_t b = {0};
+        for (int i = 0; i < 16384; i++) {
+            list_add(&b, "a", 1);
+        }
+        int64_t len = 0;
+        uint8_t *q = pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason);
+        CHECK(q != NULL && len == 32767);
+        pion_win_ops_free(q);
+        list_add(&b, "a", 1);
+        CHECK(pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_TOO_LONG));
+        b.len = 0;
+        for (int i = 0; i < 40000; i++) {
+            list_add(&b, "", 0);
+        }
+        CHECK(pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_TOO_LONG));
+        // 32767 three-byte characters (98301 bytes) fit exactly; one more byte of content does not.
+        size_t eur = 32767;
+        char *e = malloc(eur * 3 + 1);
+        if (e != NULL) {
+            for (size_t i = 0; i < eur; i++) {
+                memcpy(e + 3 * i, "\xE2\x82\xAC", 3);
+            }
+            b.len = 0;
+            list_add(&b, e, eur * 3);
+            q = pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason);
+            CHECK(q != NULL && len == (int64_t)(eur * 3));
+            pion_win_ops_free(q);
+            list_add(&b, "", 0);
+            CHECK(pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason) == NULL);
+            CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_TOO_LONG));
+            b.len = 0;
+            list_add(&b, e, eur * 3);
+            list_add(&b, "x", 1);
+            CHECK(pion_win_ops_quote_args(b.data, (int64_t)b.len, &len, &st, &reason) == NULL);
+            CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_TOO_LONG));
+            free(e);
+        }
+        free(b.data);
+    }
+
+    // Random lists over the characters that matter, split back by the reference splitter.
+    static const char alphabet[] = {'a', ' ', '\t', '"', '\\', 'z', '\\', '"'};
+    uint32_t seed = 12345;
+    int mismatches = 0;
+    for (int iter = 0; iter < 20000; iter++) {
+        char args[6][32];
+        const char *ptrs[6];
+        seed = seed * 1103515245u + 12345u;
+        size_t nargs = (seed >> 16) % 6 + 1;
+        for (size_t k = 0; k < nargs; k++) {
+            seed = seed * 1103515245u + 12345u;
+            size_t len = (seed >> 16) % 12;
+            for (size_t j = 0; j < len; j++) {
+                seed = seed * 1103515245u + 12345u;
+                args[k][j] = alphabet[(seed >> 16) % sizeof alphabet];
+            }
+            args[k][len] = 0;
+            ptrs[k] = args[k];
+        }
+        char *q = quote(ptrs, nargs, &st, &reason);
+        char back[8][256];
+        int argc = q != NULL ? split(q, back, 8) : -1;
+        int same = argc == (int)nargs;
+        for (size_t k = 0; same && k < nargs; k++) {
+            same = strcmp(back[k], args[k]) == 0;
+        }
+        if (!same) {
+            if (mismatches++ < 5) {
+                fprintf(stderr, "round trip failed for [%s]\n", q ? q : "(null)");
+            }
+        }
+        free(q);
+    }
+    CHECK_EQ(mismatches, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Signer records
+// ---------------------------------------------------------------------------------------------
+
+static const uint16_t W_CN[] = {'T', 'e', 's', 't', ' ', 0xD83D, 0xDE00};
+static const uint16_t W_O[] = {'E', 'x', 'a', 'm', 'p', 'l', 'e', ' ', 'L', 't', 'd', '.'};
+static const uint16_t W_C[] = {'U', 'S'};
+static const uint16_t W_SUBJ[] = {'C', 'N', '=', 'T', 'e', 's', 't', ',', ' ', 'O', '=', 0xE9};
+
+static const char *const WANT_FIELDS[8] = {
+    "a9993e364706816aba3e25717850c26c9cd0d89d",
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "Test \xF0\x9F\x98\x80",
+    "Example Ltd.",
+    "",
+    "US",
+    "CN=Test, O=\xC3\xA9",
+    "\x01",
+};
+
+// Packs the fixed record; returns 1 when it decodes back to WANT_FIELDS.
+static int signer_round_trip(void) {
+    const uint16_t *fields[5] = {W_CN, W_O, NULL, W_C, W_SUBJ};
+    const int64_t units[5] = {7, 12, 0, 2, 12};
+    int64_t len = -1, reason = -1;
+    int32_t st = 99;
+    uint8_t *rec = pion_win_ops_pack_signer((const uint8_t *)"abc", 3, fields, units, 1, &len, &st, &reason);
+    if (rec == NULL || st != 0) {
+        return 0;
+    }
+    int64_t pos = 0;
+    int ok = 1;
+    for (int32_t want_tag = 1; want_tag <= PION_WIN_OPS_TAG_COUNT; want_tag++) {
+        int32_t tag = 0;
+        const uint8_t *val = NULL;
+        int64_t vlen = -1;
+        if (pion_win_ops_tlv_next(rec, len, &pos, &tag, &val, &vlen) != 1 || tag != want_tag ||
+            vlen != (int64_t)strlen(WANT_FIELDS[want_tag - 1]) || memcmp(val, WANT_FIELDS[want_tag - 1], (size_t)vlen) != 0) {
+            ok = 0;
+        }
+    }
+    int32_t tag;
+    const uint8_t *val;
+    int64_t vlen;
+    if (pion_win_ops_tlv_next(rec, len, &pos, &tag, &val, &vlen) != 0) {
+        ok = 0;
+    }
+    pion_win_ops_free(rec);
+    return ok;
+}
+
+static void test_signer(void) {
+    CHECK(signer_round_trip());
+
+    // Not timestamped: tag 8 holds 0.
+    const uint16_t *fields[5] = {NULL, NULL, NULL, NULL, NULL};
+    const int64_t zero[5] = {0, 0, 0, 0, 0};
+    int64_t len, reason;
+    int32_t st;
+    uint8_t *rec = pion_win_ops_pack_signer((const uint8_t *)"", 0, fields, zero, 0, &len, &st, &reason);
+    CHECK(rec != NULL);
+    if (rec != NULL) {
+        int64_t pos = 0;
+        int32_t tag;
+        const uint8_t *val;
+        int64_t vlen;
+        int entries = 0;
+        while (pion_win_ops_tlv_next(rec, len, &pos, &tag, &val, &vlen) == 1) {
+            entries++;
+            if (tag == PION_WIN_OPS_TAG_SHA1) {
+                CHECK(vlen == 40 && memcmp(val, "da39a3ee5e6b4b0d3255bfef95601890afd80709", 40) == 0);
+            }
+            if (tag == PION_WIN_OPS_TAG_TIMESTAMPED) {
+                CHECK(vlen == 1 && val[0] == 0);
+            }
+        }
+        CHECK_EQ(entries, PION_WIN_OPS_TAG_COUNT);
+        pion_win_ops_free(rec);
+    }
+
+    // A field with a lone surrogate or a NUL is refused.
+    static const uint16_t lone[] = {'a', 0xDC00};
+    static const uint16_t nul[] = {'a', 0};
+    const uint16_t *f2[5] = {lone, NULL, NULL, NULL, NULL};
+    const int64_t u2[5] = {2, 0, 0, 0, 0};
+    CHECK(pion_win_ops_pack_signer((const uint8_t *)"x", 1, f2, u2, 0, &len, &st, &reason) == NULL);
+    CHECK_EQ(st, PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_UTF8));
+    f2[0] = NULL;
+    f2[4] = nul;
+    const int64_t u3[5] = {0, 0, 0, 0, 2};
+    CHECK(pion_win_ops_pack_signer((const uint8_t *)"x", 1, f2, u3, 0, &len, &st, &reason) == NULL);
+    CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_NUL));
+    // Over PION_WIN_OPS_MAX_FIELD bytes once converted (3-byte characters).
+    int64_t big_units = PION_WIN_OPS_MAX_FIELD / 3 + 1;
+    uint16_t *big = malloc((size_t)big_units * sizeof(uint16_t));
+    if (big != NULL) {
+        for (int64_t i = 0; i < big_units; i++) {
+            big[i] = 0x20AC;
+        }
+        const uint16_t *f4[5] = {NULL, big, NULL, NULL, NULL};
+        const int64_t u4[5] = {0, big_units, 0, 0, 0};
+        CHECK(pion_win_ops_pack_signer((const uint8_t *)"x", 1, f4, u4, 0, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_TOO_LONG));
+        const int64_t u5[5] = {0, big_units - 1, 0, 0, 0};
+        rec = pion_win_ops_pack_signer((const uint8_t *)"x", 1, f4, u5, 0, &len, &st, &reason);
+        CHECK(rec != NULL);
+        pion_win_ops_free(rec);
+        free(big);
+    }
+
+    {
+        // Over PION_WIN_OPS_MAX_FIELD code units is refused before any conversion (no buffer read).
+        static const uint16_t one[] = {'a'};
+        const uint16_t *f6[5] = {NULL, NULL, one, NULL, NULL};
+        const int64_t u6[5] = {0, 0, (int64_t)PION_WIN_OPS_MAX_FIELD + 1, 0, 0};
+        CHECK(pion_win_ops_pack_signer((const uint8_t *)"x", 1, f6, u6, 0, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_TOO_LONG));
+        const int64_t u7[5] = {0, 0, INT64_MAX, 0, 0};
+        CHECK(pion_win_ops_pack_signer((const uint8_t *)"x", 1, f6, u7, 0, &len, &st, &reason) == NULL);
+        CHECK_EQ(reason, REASON(PION_WIN_OPS_FIELD_RECORD, PION_WIN_OPS_BAD_TOO_LONG));
+    }
+
+    // TLV walker bounds.
+    static const uint8_t ok1[] = {3, 2, 0, 0, 0, 'h', 'i'};
+    static const uint8_t short_hdr[] = {3, 2, 0, 0};
+    static const uint8_t over[] = {3, 3, 0, 0, 0, 'h', 'i'};
+    static const uint8_t huge[] = {3, 0xFF, 0xFF, 0xFF, 0xFF, 'h'};
+    int64_t pos = 0;
+    int32_t tag;
+    const uint8_t *val;
+    int64_t vlen;
+    CHECK_EQ(pion_win_ops_tlv_next(ok1, sizeof ok1, &pos, &tag, &val, &vlen), 1);
+    CHECK(tag == 3 && vlen == 2 && val == ok1 + 5 && pos == 7);
+    CHECK_EQ(pion_win_ops_tlv_next(ok1, sizeof ok1, &pos, &tag, &val, &vlen), 0);
+    pos = 0;
+    CHECK_EQ(pion_win_ops_tlv_next(short_hdr, sizeof short_hdr, &pos, &tag, &val, &vlen), -1);
+    pos = 0;
+    CHECK_EQ(pion_win_ops_tlv_next(over, sizeof over, &pos, &tag, &val, &vlen), -1);
+    pos = 0;
+    CHECK_EQ(pion_win_ops_tlv_next(huge, sizeof huge, &pos, &tag, &val, &vlen), -1);
+    pos = 9;
+    CHECK_EQ(pion_win_ops_tlv_next(ok1, sizeof ok1, &pos, &tag, &val, &vlen), -1);
+    pos = -1;
+    CHECK_EQ(pion_win_ops_tlv_next(ok1, sizeof ok1, &pos, &tag, &val, &vlen), -1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// OS entry points: validation (and UNSUPPORTED off Windows)
+// ---------------------------------------------------------------------------------------------
+
+static int32_t verify(const char *p, size_t n, int64_t *code) {
+    int64_t len = -1;
+    int32_t st = 99;
+    int64_t out[2] = {-1, -1};
+    uint8_t *rec = pion_win_ops_verify_authenticode((const uint8_t *)p, (int64_t)n, 1, 1, &len, &st, out);
+    *code = out[0];
+    if (rec != NULL) {
+        pion_win_ops_free(rec);
+        return st == 0 ? 0 : 99;
+    }
+    return st;
+}
+
+static int32_t elevate(const char *exe, const buf_t *args, const char *dir, int64_t timeout, int64_t *code) {
+    int64_t out[2] = {-1, -1};
+    int32_t st = pion_win_ops_run_elevated((const uint8_t *)exe, (int64_t)strlen(exe), args ? args->data : NULL,
+                                           args ? (int64_t)args->len : 0, (const uint8_t *)dir,
+                                           (int64_t)strlen(dir), timeout, 0, out);
+    *code = out[0];
+    return st;
+}
+
+static void test_entry_points(void) {
+    int64_t code;
+    CHECK_EQ(pion_win_ops_supported(), 0);
+
+    CHECK_EQ(verify("", 0, &code), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(code, REASON(PION_WIN_OPS_FIELD_PATH, PION_WIN_OPS_BAD_EMPTY));
+    CHECK_EQ(verify("a\0b", 3, &code), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(code, REASON(PION_WIN_OPS_FIELD_PATH, PION_WIN_OPS_BAD_NUL));
+    CHECK_EQ(verify("C:\\\xFF.exe", 8, &code), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(code, REASON(PION_WIN_OPS_FIELD_PATH, PION_WIN_OPS_BAD_UTF8));
+    CHECK_EQ(verify(NULL, 3, &code), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(code, REASON(PION_WIN_OPS_FIELD_PATH, PION_WIN_OPS_BAD_FORMAT));
+    char *long_path = malloc(PION_WIN_OPS_MAX_UTF16 + 1);
+    if (long_path != NULL) {
+        memset(long_path, 'p', PION_WIN_OPS_MAX_UTF16 + 1);
+        CHECK_EQ(verify(long_path, PION_WIN_OPS_MAX_UTF16 + 1, &code), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(code, REASON(PION_WIN_OPS_FIELD_PATH, PION_WIN_OPS_BAD_TOO_LONG));
+        CHECK_EQ(verify(long_path, PION_WIN_OPS_MAX_UTF16, &code), PION_WIN_OPS_E_UNSUPPORTED);
+        free(long_path);
+    }
+    CHECK_EQ(verify("C:\\Windows\\notepad.exe", 22, &code), PION_WIN_OPS_E_UNSUPPORTED);
+
+    buf_t args = {0};
+    list_add(&args, "/quiet", 6);
+    list_add(&args, "with space", 10);
+    CHECK_EQ(elevate("", &args, "", -1, &code), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(code, REASON(PION_WIN_OPS_FIELD_EXE, PION_WIN_OPS_BAD_EMPTY));
+    CHECK_EQ(elevate("\xC0\x80", &args, "", -1, &code), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(code, REASON(PION_WIN_OPS_FIELD_EXE, PION_WIN_OPS_BAD_UTF8));
+    CHECK_EQ(elevate("setup.exe", &args, "\xED\xA0\x80", -1, &code), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(code, REASON(PION_WIN_OPS_FIELD_DIR, PION_WIN_OPS_BAD_UTF8));
+    CHECK_EQ(elevate("setup.exe", &args, "", -1, &code), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(elevate("setup.exe", &args, "C:\\Temp", 0, &code), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(elevate("setup.exe", NULL, "", 0x1FFFFFFFFLL, &code), PION_WIN_OPS_E_UNSUPPORTED);
+    list_add(&args, "bad\0", 4);
+    CHECK_EQ(elevate("setup.exe", &args, "", -1, &code), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(code, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_NUL));
+    args.len -= 2; // cut into the last entry: a malformed list
+    CHECK_EQ(elevate("setup.exe", &args, "", -1, &code), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(code, REASON(PION_WIN_OPS_FIELD_ARGS, PION_WIN_OPS_BAD_FORMAT));
+    free(args.data);
+    {
+        int64_t out[2];
+        CHECK_EQ(pion_win_ops_run_elevated((const uint8_t *)"a", 1, NULL, 0, NULL, 1, -1, 0, out),
+                 PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_DIR, PION_WIN_OPS_BAD_FORMAT));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WinVerifyTrust classification and timestamp countersigners (pure, every platform)
+// ---------------------------------------------------------------------------------------------
+
+#define SX(v) ((int64_t)(int32_t)(uint32_t)(v))
+
+static int classify_is(int64_t st, uint32_t le, int32_t want_status, int64_t want_code, int64_t want_stage) {
+    int32_t status = 99;
+    int64_t code = -1, stage = -1;
+    pion_win_ops_classify_wvt(st, le, &status, &code, &stage);
+    if (status != want_status || code != want_code || stage != want_stage) {
+        fprintf(stderr, "classify(0x%08x, 0x%08x): status %d code %lld stage %lld\n", (unsigned)(uint32_t)st,
+                (unsigned)le, status, (long long)code, (long long)stage);
+        return 0;
+    }
+    return 1;
+}
+
+static void test_classify(void) {
+    const uint32_t NOSIG = 0x800B0100u, FORM = 0x800B0003u, PROV = 0x800B0001u, FILE_ERR = 0x80092003u;
+    const int V = PION_WIN_OPS_STAGE_VERIFY;
+    CHECK(classify_is(0, 0, PION_WIN_OPS_OK, 0, 0));
+    CHECK(classify_is(0, 2, PION_WIN_OPS_OK, 0, 0));
+    // Unsigned: only the three TRUST_E_* reasons, the status given either sign-extended or not.
+    CHECK(classify_is(SX(NOSIG), NOSIG, PION_WIN_OPS_E_NOT_SIGNED, SX(NOSIG), 0));
+    CHECK(classify_is((int64_t)NOSIG, FORM, PION_WIN_OPS_E_NOT_SIGNED, SX(NOSIG), 0));
+    CHECK(classify_is(SX(NOSIG), PROV, PION_WIN_OPS_E_NOT_SIGNED, SX(NOSIG), 0));
+    // TRUST_E_NOSIGNATURE with a missing file (raw / HRESULT), other I/O errors, 0, unknown codes.
+    CHECK(classify_is(SX(NOSIG), 2, PION_WIN_OPS_E_NOT_FOUND, 2, V));
+    CHECK(classify_is(SX(NOSIG), 3, PION_WIN_OPS_E_NOT_FOUND, 3, V));
+    CHECK(classify_is(SX(NOSIG), 0x80070002u, PION_WIN_OPS_E_NOT_FOUND, SX(0x80070002u), V));
+    CHECK(classify_is(SX(NOSIG), 0x80070003u, PION_WIN_OPS_E_NOT_FOUND, SX(0x80070003u), V));
+    CHECK(classify_is(SX(NOSIG), 5, PION_WIN_OPS_E_OS, 5, V));
+    CHECK(classify_is(SX(NOSIG), 0x80070005u, PION_WIN_OPS_E_OS, SX(0x80070005u), V));
+    CHECK(classify_is(SX(NOSIG), 0, PION_WIN_OPS_E_OS, SX(NOSIG), V));
+    CHECK(classify_is(SX(NOSIG), 0x800B0111u, PION_WIN_OPS_E_OS, SX(0x800B0111u), V));
+    CHECK(classify_is(SX(NOSIG), FILE_ERR, PION_WIN_OPS_E_OS, SX(FILE_ERR), V));
+    // The status itself a Win32 error (HRESULT_FROM_WIN32 or raw).
+    CHECK(classify_is(SX(0x80070002u), 0, PION_WIN_OPS_E_NOT_FOUND, SX(0x80070002u), V));
+    CHECK(classify_is(SX(0x80070003u), 5, PION_WIN_OPS_E_NOT_FOUND, SX(0x80070003u), V));
+    CHECK(classify_is(SX(0x80070005u), 0, PION_WIN_OPS_E_OS, SX(0x80070005u), V));
+    CHECK(classify_is(SX(0x80070020u), 0, PION_WIN_OPS_E_OS, SX(0x80070020u), V)); // sharing violation
+    CHECK(classify_is(2, 0, PION_WIN_OPS_E_NOT_FOUND, 2, V));
+    CHECK(classify_is(5, 0, PION_WIN_OPS_E_OS, 5, V));
+    // CRYPT_E_FILE_ERROR: missing (raw / HRESULT) vs any other reason.
+    CHECK(classify_is(SX(FILE_ERR), 2, PION_WIN_OPS_E_NOT_FOUND, 2, V));
+    CHECK(classify_is(SX(FILE_ERR), 0x80070003u, PION_WIN_OPS_E_NOT_FOUND, SX(0x80070003u), V));
+    CHECK(classify_is(SX(FILE_ERR), 5, PION_WIN_OPS_E_OS, SX(FILE_ERR), V));
+    CHECK(classify_is(SX(FILE_ERR), 0, PION_WIN_OPS_E_OS, SX(FILE_ERR), V));
+    // Trust failures keep their exact status, whatever the last error says.
+    CHECK(classify_is(SX(0x800B0111u), 0, PION_WIN_OPS_E_UNTRUSTED, SX(0x800B0111u), 0)); // explicit distrust
+    CHECK(classify_is(SX(0x800B0101u), 2, PION_WIN_OPS_E_UNTRUSTED, SX(0x800B0101u), 0)); // expired
+    CHECK(classify_is(SX(0x80096010u), 0, PION_WIN_OPS_E_UNTRUSTED, SX(0x80096010u), 0)); // bad digest
+    CHECK(classify_is(SX(0x800B010Cu), 0, PION_WIN_OPS_E_UNTRUSTED, SX(0x800B010Cu), 0)); // revoked
+    CHECK(classify_is(SX(0x80092013u), 0, PION_WIN_OPS_E_UNTRUSTED, SX(0x80092013u), 0)); // revocation offline
+    CHECK(classify_is(SX(FORM), FORM, PION_WIN_OPS_E_UNTRUSTED, SX(FORM), 0)); // not NOSIGNATURE itself
+
+    // Timestamp countersigners.
+    const uint32_t TS = PION_WIN_OPS_SGNR_TYPE_TIMESTAMP;
+    CHECK_EQ(TS, 0x10);
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS, 0, 1, 1), 1);
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS, 0, 3, 1), 1);
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(0, 0, 1, 1), 0);          // unknown type 0
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS | 1, 0, 1, 1), 0);     // other type bits
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS, 0x800B0101u, 1, 1), 0); // failed countersignature
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS, 0, 0, 1), 0);         // empty chain
+    CHECK_EQ(pion_win_ops_is_verified_timestamp(TS, 0, 1, 0), 0);         // no chain array
+}
+
+// ---------------------------------------------------------------------------------------------
+// Threads: every pure function at once, compared with single-threaded results.
+// ---------------------------------------------------------------------------------------------
+
+#define THREADS 8
+#define ITERS 300
+
+static void *worker(void *arg) {
+    int id = (int)(intptr_t)arg;
+    long failures = 0;
+    for (int it = 0; it < ITERS; it++) {
+        uint8_t data[97];
+        for (size_t i = 0; i < sizeof data; i++) {
+            data[i] = (uint8_t)(i * 7 + 3);
+        }
+        if (!sha256_is(data, 64, "39e3d7b6b5d075d37d053ad89b24b41bef4f3c29760c84447cab3f3be1882241") ||
+            !sha1_is(data, 64, "bede92be29c3874e1b54ddc77988d606fc857a8e")) {
+            failures++;
+        }
+        if (!signer_round_trip()) {
+            failures++;
+        }
+        const char *a[] = {"x", "y z", "a\\\"b", "end\\"};
+        if (!quote_is(a, 4, "x \"y z\" \"a\\\\\\\"b\" end\\")) {
+            failures++;
+        }
+        static const uint16_t w_mix[] = {0x61, 0xE9, 0xD83D, 0xDE00};
+        if (!to8_is(w_mix, 4, "a\xC3\xA9\xF0\x9F\x98\x80", 7) || to16_kind("\xED\xA0\x80", 3) != PION_WIN_OPS_BAD_UTF8) {
+            failures++;
+        }
+        int64_t code;
+        if (verify((it + id) % 2 ? "C:\\x.exe" : "", (it + id) % 2 ? 8 : 0, &code) ==
+            PION_WIN_OPS_OK) {
+            failures++;
+        }
+    }
+    return (void *)(intptr_t)failures;
+}
+
+static void test_threads(void) {
+    pthread_t th[THREADS];
+    for (int i = 0; i < THREADS; i++) {
+        CHECK_EQ(pthread_create(&th[i], NULL, worker, (void *)(intptr_t)i), 0);
+    }
+    long failures = 0;
+    for (int i = 0; i < THREADS; i++) {
+        void *r = NULL;
+        pthread_join(th[i], &r);
+        failures += (long)(intptr_t)r;
+    }
+    CHECK_EQ(failures, 0);
+}
+
+int main(void) {
+    test_sha();
+    test_utf();
+    test_quote();
+    test_signer();
+    test_entry_points();
+    test_classify();
+    test_threads();
+    if (g_failed != 0) {
+        printf("win_ops: %d of %d checks FAILED\n", g_failed, g_checks);
+        return 1;
+    }
+    printf("win_ops: %d checks passed\n", g_checks);
+    return 0;
+}

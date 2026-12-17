@@ -1,0 +1,197 @@
+///| Multi-threaded end-to-end check for `packages/win_ops` (tests have no `World`, so this runs as
+///| a program). 8 threads at once, each with its own deterministic random stream:
+///|   1. `quote_windows_args` on random argument lists over the characters that matter (space,
+///|      tab, quote, backslash, non-ASCII, empty arguments), every result split back by a
+///|      reference splitter of the Microsoft C runtime / `CommandLineToArgvW` rules and compared
+///|      with the input;
+///|   2. `verify_authenticode` / `run_elevated` argument validation (empty, NUL, invalid UTF-8)
+///|      answering the exact `InvalidInput`;
+///|   3. off Windows, valid calls answering `Unsupported` (on Windows only a missing file is
+///|      verified, `NotFound`, and nothing is ever elevated).
+///| Exits 0 when every call answered as expected.
+///|
+///|   pionc run packages/win_ops/e2e/threads
+
+import "win_ops"
+
+let THREADS : Int = 8
+let ITERS : Int = 400
+
+fn next(seed : Int64) -> Int64 {
+  (seed * 6364136223846793005L + 1442695040888963407L) & 0x7FFFFFFFFFFFFFFFL
+}
+
+fn pick(seed : Int64, n : Int) -> Int {
+  ((seed >> 33) % n.to_int64()).to_int()
+}
+
+fn random_args(seed0 : Int64) -> (Array[String], Int64) {
+  let alphabet = ["a", " ", "\t", "\"", "\\", "z", "\\", "\"", "é", "😀"]
+  let mut seed = next(seed0)
+  let count = pick(seed, 6)
+  let out : Array[String] = []
+  for _ in 0..<count {
+    seed = next(seed)
+    let len = pick(seed, 12)
+    let sb = StringBuilder()
+    for _ in 0..<len {
+      seed = next(seed)
+      sb.write_string(alphabet[pick(seed, alphabet.length())])
+    }
+    out.push(sb.to_string())
+  }
+  (out, seed)
+}
+
+// The C runtime (2008+) / CommandLineToArgvW split of every argument after the program name.
+fn split(line : String) -> Array[String] {
+  let b = line.to_bytes()
+  let n = b.length()
+  let out : Array[String] = []
+  let mut i = 0
+  while true {
+    while i < n && (b[i].to_int() == 32 || b[i].to_int() == 9) {
+      i = i + 1
+    }
+    if i >= n {
+      break
+    }
+    let sb = StringBuilder()
+    let mut quoted = false
+    while i < n {
+      let c = b[i].to_int()
+      if !quoted && (c == 32 || c == 9) {
+        break
+      }
+      if c == 92 {
+        let mut bs = 0
+        while i < n && b[i].to_int() == 92 {
+          bs = bs + 1
+          i = i + 1
+        }
+        if i < n && b[i].to_int() == 34 {
+          for _ in 0..<(bs / 2) {
+            sb.write_byte(b'\\')
+          }
+          if bs % 2 == 1 {
+            sb.write_byte(b'"')
+            i = i + 1
+          }
+        } else {
+          for _ in 0..<bs {
+            sb.write_byte(b'\\')
+          }
+        }
+        continue
+      }
+      if c == 34 {
+        if quoted && i + 1 < n && b[i + 1].to_int() == 34 {
+          sb.write_byte(b'"')
+          i = i + 2
+          continue
+        }
+        quoted = !quoted
+        i = i + 1
+        continue
+      }
+      sb.write_byte(b[i])
+      i = i + 1
+    }
+    out.push(sb.to_string())
+  }
+  out
+}
+
+fn same(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn with_byte(prefix : String, v : Int) -> String {
+  let sb = StringBuilder()
+  sb.write_string(prefix)
+  sb.write_byte(v.to_byte())
+  sb.to_string()
+}
+
+fn expect_err[T](r : Result[T, win_ops::WinOpsError], want : win_ops::WinOpsError) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(e) => e == want
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let windows = win_ops::is_supported()
+  let bad = AtomicInt::new(0)
+  let quoted = AtomicInt::new(0)
+  let refused = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for t in 0..<THREADS {
+      spawn(sc, fn() -> Unit {
+        let mut seed = (t + 1).to_int64() * 7919L
+        for it in 0..<ITERS {
+          let (args, s) = random_args(seed)
+          seed = s
+          match win_ops::quote_windows_args(args) {
+            Ok(line) => {
+              if same(split(line), args) {
+                let _ = quoted.fetch_add(1)
+              } else {
+                let _ = bad.fetch_add(1)
+              }
+            }
+            Err(_) => {
+              let _ = bad.fetch_add(1)
+            }
+          }
+          let ok = match it % 4 {
+            0 => expect_err(win_ops::verify_authenticode(""), win_ops::WinOpsError::InvalidInput("path is empty"))
+            1 =>
+            expect_err(
+              win_ops::run_elevated(with_byte("setup", 0), []),
+              win_ops::WinOpsError::InvalidInput("exe_path contains a NUL byte"),
+            )
+            2 =>
+            expect_err(
+              win_ops::run_elevated("setup.exe", [with_byte("x", 0xFF)]),
+              win_ops::WinOpsError::InvalidInput("an argument is not valid Unicode text"),
+            )
+            _ => {
+              if windows {
+                let missing = "C:\\pion-win-ops-e2e-missing-" + t.to_string() + "\\x.exe"
+                expect_err(win_ops::verify_authenticode(missing), win_ops::WinOpsError::NotFound(missing))
+              } else {
+                expect_err(win_ops::verify_authenticode("C:\\x.exe"), win_ops::WinOpsError::Unsupported) &&
+                expect_err(win_ops::run_elevated("setup.exe", args), win_ops::WinOpsError::Unsupported)
+              }
+            }
+          }
+          if ok {
+            let _ = refused.fetch_add(1)
+          } else {
+            let _ = bad.fetch_add(1)
+          }
+        }
+      })
+    }
+  })
+  io_println(
+    world,
+    "win_ops e2e/threads: " + THREADS.to_string() + " threads, quoted round trips " + quoted.load().to_string() +
+    ", expected refusals " + refused.load().to_string() + ", bad " + bad.load().to_string() + " (windows: " +
+    windows.to_string() + ")",
+  )
+  if bad.load() == 0 && quoted.load() == THREADS * ITERS && refused.load() == THREADS * ITERS {
+    0
+  } else {
+    1
+  }
+}

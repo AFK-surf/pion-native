@@ -1,0 +1,23 @@
+[package]
+name = "win_ops"
+version = "0.1.0"
+license = "MIT"
+description = "Generic Windows OS primitives for Pion: Authenticode verification of PE files with the verified signer's identity (WinVerifyTrust, leaf certificate SHA-1 / SHA-256 and subject), UAC-elevated program runs with exit codes (ShellExecuteExW runas), and CommandLineToArgvW-exact argument quoting; other platforms validate and return Unsupported"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_win_ops.c"]
+
+[link.macos]
+c_sources = ["native/pion_win_ops.c"]
+
+[link.ios]
+c_sources = ["native/pion_win_ops.c"]
+
+[link.android]
+c_sources = ["native/pion_win_ops.c"]
+
+[link.windows]
+c_sources = ["native/pion_win_ops.c"]
+libs = ["wintrust", "crypt32", "shell32"]

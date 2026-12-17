@@ -137,6 +137,8 @@ jobs:
           printf '%s' "$OUT" | grep -q '"ok":true'
           printf '%s' "$OUT" | grep -q '"failed":0'
 
+          "$PIONC" run packages/win_ops/e2e/threads
+
       - name: Clean worktree
         run: |
           DIRTY=$(git status --porcelain --ignored)
@@ -278,6 +280,8 @@ jobs:
           printf '%s\n' "$OUT"
           printf '%s' "$OUT" | grep -q '"ok":true'
           printf '%s' "$OUT" | grep -q '"failed":0'
+
+          "$PIONC" run packages/win_ops/e2e/threads
 
       - name: Clean worktree
         run: |

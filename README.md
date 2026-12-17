@@ -20,6 +20,7 @@ Official cross-platform native/FFI runtime bridge packages for [Pion](https://gi
 | [`audio_loopback`](packages/audio_loopback) | `0.2.0` | MIT | System audio loopback capture without UI dependencies: macOS 14.2+ Core Audio process taps (own process excluded, or the open refused), int16 / int32 / float32 interleaved and non-interleaved tap formats, Windows WASAPI loopback, the Linux PulseAudio / PipeWire monitor source through a run-time `dlopen` (no build-time library) with a bounded, cancellable open, as fixed 10–60 ms f32 / i16 PCM blocks at 16 / 24 / 48 kHz from an allocation-free, lock-free sequence-locked ring (drop-oldest with counters), plus a deterministic synthetic source for headless tests |
 | [`opus`](packages/opus) | `0.1.0` | MIT | Opus (RFC 6716) over the system `libopus`: stateful decoders (PCM16 / float, allocation-free reused-buffer decode, loss concealment, in-band FEC, `reset`), stateless packet inspection, and an encoder (VoIP / audio / restricted low-delay, bitrate, bandwidth, FEC, DTX) |
 | [`zstd`](packages/zstd) | `0.1.1` | MIT | Zstandard (RFC 8878) over the system `libzstd`: thread-safe one-shot compression (any level, explicit `window_log`, byte-identical to libzstd) and decompression with a hard `max_output` (no header-sized allocation, bomb-proof for frames with and without a recorded size, multi-frame and skippable input), plus streaming `Decoder` (input cut anywhere, frame boundaries, per-step output cap, `max_window_log`) and `Encoder` (`*_into` / `flush` / `finish` / `reset`). The native twin of the pure-Pion `pion-packages` `zstd` |
+| [`win_ops`](packages/win_ops) | `0.1.0` | MIT | Generic Windows OS primitives: Authenticode verification of PE files (`WinVerifyTrust`, no UI, whole-chain or offline revocation) with the verified signer's identity taken from the verified state (leaf certificate SHA-1 / SHA-256, CN / O / L / C, subject DN, timestamp countersignature), UAC-elevated runs with exit codes and bounded waits (`ShellExecuteExW` `runas`), and `CommandLineToArgvW`-exact argument quoting; other platforms validate and return `Unsupported` |
 
 ## Quick Start
 
@@ -127,6 +128,13 @@ a define to a dependency's C sources yet, so choosing the external mode from a c
 | **Windows** (`[link.windows]`) | `libs = ["ole32"]` | WASAPI shared-mode loopback of the default render endpoint (`AUDCLNT_STREAMFLAGS_LOOPBACK`), capture thread |
 | **Linux** (`[link.linux]`) | `libs = ["m", "dl", "pthread"]` | `dlopen("libpulse.so.0")`, records `@DEFAULT_MONITOR@` through a `pa_threaded_mainloop` stream (PulseAudio or PipeWire's Pulse server); missing library → `Unsupported`, no server → `DeviceUnavailable`, a server that does not answer within the open's timeout (500 ms by default) → `E_TIMED_OUT`, a cancelled `OpenCancel` → `E_CANCELLED`, with the mainloop thread and connection released either way |
 | **iOS / Android** (`[link.ios]` / `[link.android]`) | — | `Unsupported` (the synthetic source still works) |
+
+`packages/win_ops` needs no third-party library:
+
+| Target | Link config | Backend |
+| --- | --- | --- |
+| **Windows** (`[link.windows]`) | `libs = ["wintrust", "crypt32", "shell32"]` | `WinVerifyTrust` + `WTHelper*` + `CertGetNameStringW` / `CertNameToStrW`; `ShellExecuteExW` `runas` + `WaitForSingleObject` + `GetExitCodeProcess` |
+| **Linux / macOS / iOS / Android** | `c_sources` only, no system library | Arguments validated as on Windows, then `Unsupported`; `quote_windows_args` works everywhere |
 
 ## SQLite integration
 
@@ -314,6 +322,7 @@ pionc run packages/opus/e2e/threads
 pionc run packages/keyring/e2e/threads   # PION_KEYRING_SYSTEM_PROBE=1 also exercises the platform store
 pionc run packages/audio_loopback/e2e/threads   # synthetic streams + loopback -> Opus round trip
 pionc run packages/zstd/e2e/threads
+pionc run packages/win_ops/e2e/threads   # quoting round trips + validation, 8 threads (never elevates)
 PIONC=/path/to/pionc sh packages/zstd/bench/run_bench.sh   # zstd head-to-head vs the Rust `zstd` crate (same libzstd)
 PIONC=/path/to/pionc sh bench/shell_e2e/run_e2e.sh     # whole-stack end-to-end + Pion <-> Rust interop (needs network, cargo)
 PIONC=/path/to/pionc sh bench/shell_e2e/run_bench.sh   # whole-stack head-to-head vs Rust --release

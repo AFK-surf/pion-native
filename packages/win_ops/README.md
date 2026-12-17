@@ -24,6 +24,7 @@ Windows operations that have no portable equivalent, behind a C11 bridge
 | `message_box_error(title, body)` (v0.3) | `MessageBoxW(MB_OK \| MB_ICONERROR)` | `Err(Unsupported)` once valid |
 | `set_default_dll_directories_system32()` (v0.3) | `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, resolved at run time | `Err(Unsupported)` |
 | `system_directory()` (v0.3) | `GetSystemDirectoryW`, grown until it fits | `Err(Unsupported)` |
+| `run_elevated_raw_with_options(exe, parameters, opts)` (v0.3.1) | `ShellExecuteExW` `runas` with a raw `lpParameters`, as `run_elevated_with_options` | `Err(Unsupported)` once every argument is valid |
 
 `[link.windows]` links `wintrust`, `crypt32`, `shell32`, `advapi32`, `ole32` and (v0.3, for
 `MessageBoxW`) `user32` — never `uuid` or `propsys`: every CLSID, IID and `PROPERTYKEY` is a local
@@ -226,7 +227,8 @@ fn relaunch_and_pin() -> Result[Unit, win_ops::WinOpsError] {
   UTF-8, never truncated — the line before any splitting, e.g. to re-launch with it verbatim.
 - **`spawn_raw_cmdline(exe, cmdline, wait_ms)`**: `CreateProcessW(exe, cmdline, NULL, NULL,
   FALSE, 0, NULL, NULL, ..)`. `exe` is required (1..=32767 UTF-16 code units) and is not searched
-  on `PATH`; a non-empty `cmdline` is passed byte for byte as `lpCommandLine` in a writable heap copy
+  on `PATH`; a non-empty `cmdline` is converted to UTF-16 and passed verbatim without argv splitting
+  or quoting as `lpCommandLine` in a writable heap copy
   (the API may modify it); an empty `cmdline` passes `NULL`, and Windows then uses `exe` as the
   command line. It holds at most `MAX_CMDLINE` = 32766 code units (32767 `wchar_t` with the
   terminator); by convention it starts with the program name — quote the rest with
@@ -273,6 +275,26 @@ fn relaunch_and_pin() -> Result[Unit, win_ops::WinOpsError] {
   `CoUninitialize` after every COM object was released, `RPC_E_CHANGED_MODE` (the thread is already
   in a multithreaded apartment) is used as it is and never uninitialized, any other failure is
   `OsError` at `CoInitializeEx`.
+
+### v0.3.1
+
+```pion
+// NSIS-style installers read `/D=` themselves: it must come last and unquoted, even with spaces,
+// which `CommandLineToArgvW` quoting cannot produce.
+fn install_to(path : String) -> Result[Int, win_ops::WinOpsError] {
+  let opts = win_ops::ElevateOptions::{ working_dir: "", timeout_ms: 600000L, show_window: false }
+  win_ops::run_elevated_raw_with_options(path, "/S /D=C:\\Program Files\\Example", opts)
+}
+```
+
+- **`run_elevated_raw_with_options(exe_path, parameters, opts)`**: `run_elevated_with_options`
+  with the parameter string itself instead of an argument list. A non-empty `parameters` is
+  converted to UTF-16 and passed verbatim as `lpParameters`, without argv splitting or quoting;
+  an empty one passes `NULL`. It is strict UTF-8 with no NUL and at most `MAX_CMDLINE` = 32766
+  UTF-16 code units (`InvalidInput("parameters ...")`). Everything else — `ShellExecuteExW`
+  `runas` with no error UI, the working directory, the sliced wait, `Cancelled`, `Timeout`,
+  `NotFound(exe_path)`, the exit code and the process handle closed on every exit — is the same
+  code path as `run_elevated_with_options`. No new library.
 
 ## Safety model
 
@@ -336,12 +358,17 @@ with full-table sweeps under TSan), the v0.3 pure pieces (`pion_win_ops_is_missi
 `ShellExecuteW` result class, the shortcut record round trip — negative and extreme icon indexes,
 32767 three-byte units at the limit — and its refusals) and validation of the v0.3 entry points
 (again compiled past validation only off Windows: no process, shortcut, shell verb or message box),
+the v0.3.1 `run_elevated_raw` refusals (empty / NUL / invalid UTF-8 / one unit over the limit, ASCII
+and surrogate pairs, checked in the order `exe`, parameters, `dir`) with valid parameter strings —
+empty, raw quotes, spaces and backslashes, exactly 32766 units — answering `Unsupported` off
+Windows only,
 and 8 threads running the pure functions at once. `win_ops_test.pion` covers the Pion
 API and every new error message (all assertions hold under `--release`), and `e2e/threads` races 8
-threads of quoting round trips and v0.1 / v0.2 / v0.3 validation (on Windows each thread also
+threads of quoting round trips and v0.1 / v0.2 / v0.3 / v0.3.1 validation (on Windows each thread also
 takes and releases its own named mutex and makes only harmless v0.3 reads: the raw command line,
 the system directory and a missing shortcut; `spawn_raw_cmdline` is only called with arguments
-it refuses before any OS call, never with a valid path a placed file could turn into a process). `win_ops_test.pion` also packs
+it refuses before any OS call, never with a valid path a placed file could turn into a process,
+and `run_elevated_raw_with_options` likewise, never reaching a UAC prompt). `win_ops_test.pion` also packs
 shortcut records with the C bridge and decodes them in Pion. None of them verifies a real file,
 elevates, starts a process, writes a shortcut, opens a shell verb, shows a message box, takes a
 real mutex off Windows or touches the registry; the Windows branch is compiled and linked with

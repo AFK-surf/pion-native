@@ -20,6 +20,8 @@
 // `read_shortcut`, `ShortcutInfo`), `shell_open`, `message_box_error`,
 // `set_default_dll_directories_system32` and `system_directory`.
 //
+// v0.3.1 adds `run_elevated_raw_with_options` (a raw `lpParameters` string instead of a list).
+//
 // Every other platform validates the arguments exactly as Windows does and returns
 // `Err(Unsupported)` with no side effect. Everything but `NamedMutex` is stateless: no handle, no
 // global state, every value here is an immutable `Send` value, and every function is safe to call
@@ -43,6 +45,17 @@ extern "C" fn pion_win_ops_run_elevated(
   exe_len : Int64,
   args : Ptr,
   args_len : Int64,
+  dir : Ptr,
+  dir_len : Int64,
+  timeout_ms : Int64,
+  show_window : Int,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_run_elevated_raw(
+  exe : Ptr,
+  exe_len : Int64,
+  params : Ptr,
+  params_len : Int64,
   dir : Ptr,
   dir_len : Int64,
   timeout_ms : Int64,
@@ -203,9 +216,10 @@ let FIELD_AUMID : Int = 19
 let FIELD_DESCRIPTION : Int = 20
 let FIELD_TITLE : Int = 21
 let FIELD_BODY : Int = 22
+let FIELD_PARAMETERS : Int = 23
 
-/// Longest `spawn_raw_cmdline` command line, in UTF-16 code units (`CreateProcessW` takes at most
-/// 32767 `wchar_t` with the terminator).
+/// Longest `spawn_raw_cmdline` command line and `run_elevated_raw_with_options` parameter string,
+/// in UTF-16 code units (`CreateProcessW` takes at most 32767 `wchar_t` with the terminator).
 pub let MAX_CMDLINE : Int = 32766
 
 /// Longest `NamedMutex` name, in UTF-16 code units (`MAX_PATH`).
@@ -316,6 +330,8 @@ fn field_name(field : Int) -> String {
     "title"
   } else if field == FIELD_BODY {
     "body"
+  } else if field == FIELD_PARAMETERS {
+    "parameters"
   } else {
     "an option"
   }
@@ -326,7 +342,7 @@ fn field_limit(field : Int) -> Int {
     MAX_MUTEX_NAME
   } else if field == FIELD_DATA {
     MAX_REG_STRING
-  } else if field == FIELD_CMDLINE {
+  } else if field == FIELD_CMDLINE || field == FIELD_PARAMETERS {
     MAX_CMDLINE
   } else {
     MAX_UTF16
@@ -782,7 +798,7 @@ pub fn verify_authenticode_with_options(
 // Elevation and argument quoting
 // ---------------------------------------------------------------------------------------------
 
-/// How `run_elevated_with_options` starts and waits for the program.
+/// How `run_elevated_with_options` and `run_elevated_raw_with_options` start and wait for the program.
 ///
 /// COM: the bridge does not initialize COM. Elevating an executable (`runas` on a `.exe`) works on
 /// any thread; a program that is not an executable (a document, a shortcut, an association)
@@ -903,6 +919,45 @@ pub fn run_elevated_with_options(
     outs,
   )
   let _ = exe_path.length() + blob.length() + dir.length()
+  let code = ptr_read_i64(outs, 0L)
+  let stage = ptr_read_i64(outs, 8L)
+  ptr_free(outs)
+  if st == 0 {
+    return Ok(code.to_int())
+  }
+  Err(error_from(st, code, stage, exe_path))
+}
+
+/// Runs `exe_path` elevated through UAC (`ShellExecuteExW` "runas", no error UI) with the raw
+/// parameter string `parameters` and returns its exit code, as `run_elevated_with_options` does
+/// for an argument list. A non-empty `parameters` is converted to UTF-16 and passed verbatim as
+/// `lpParameters`, without argv splitting or quoting (for installers whose own parsers do not
+/// follow `CommandLineToArgvW`, such as `/D=C:\Program Files\Example`, which must come last and
+/// unquoted); an empty one passes `NULL`. It holds at most `MAX_CMDLINE` UTF-16 code units. The
+/// working directory, timeout, window, results (`Cancelled`, `Timeout`, `NotFound(exe_path)`,
+/// exit codes) and COM notes are those of `run_elevated_with_options`; off Windows
+/// `Err(Unsupported)` once every argument is valid.
+pub fn run_elevated_raw_with_options(
+  exe_path : String,
+  parameters : String,
+  opts : ElevateOptions,
+) -> Result[Int, WinOpsError] {
+  let dir = opts.working_dir
+  let outs = ptr_alloc(16L)
+  ptr_write_i64(outs, 0L, 0L)
+  ptr_write_i64(outs, 8L, 0L)
+  let st = pion_win_ops_run_elevated_raw(
+    str_data_ptr(exe_path),
+    exe_path.length().to_int64(),
+    str_data_ptr(parameters),
+    parameters.length().to_int64(),
+    str_data_ptr(dir),
+    dir.length().to_int64(),
+    opts.timeout_ms,
+    if opts.show_window { 1 } else { 0 },
+    outs,
+  )
+  let _ = exe_path.length() + parameters.length() + dir.length()
   let code = ptr_read_i64(outs, 0L)
   let stage = ptr_read_i64(outs, 8L)
   ptr_free(outs)
@@ -1394,8 +1449,8 @@ pub fn raw_command_line() -> Result[String, WinOpsError] {
 
 /// Starts `exe` with the command line `cmdline` exactly as given (`CreateProcessW(exe, cmdline,
 /// ..)`, no handle inheritance, the parent's environment and current directory). `exe` is the
-/// program's path (required, not searched on `PATH`). A non-empty `cmdline` is passed byte for
-/// byte as `lpCommandLine`; an empty one passes `NULL` and Windows then uses `exe` as the command
+/// program's path (required, not searched on `PATH`). A non-empty `cmdline` is converted to UTF-16
+/// and passed verbatim as `lpCommandLine`, without argv splitting or quoting; an empty one passes `NULL` and Windows then uses `exe` as the command
 /// line. It holds at most `MAX_CMDLINE` UTF-16 code units; by convention it starts with the
 /// program name (quote the rest with `quote_windows_args`). `wait_ms <= 0` returns at once; `wait_ms > 0`
 /// waits up to that long (in slices, never `INFINITE`). Returns `(pid, Some(exit code))` when it

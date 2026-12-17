@@ -532,6 +532,8 @@ test "v3_error_messages" {
   expect(reason_error((20 * 16 + 3).to_int64()) == invalid("description is not valid Unicode text"), "description")
   expect(reason_error((21 * 16 + 2).to_int64()) == invalid("title contains a NUL byte"), "title")
   expect(reason_error((22 * 16 + 3).to_int64()) == invalid("body is not valid Unicode text"), "body")
+  expect(reason_error((23 * 16 + 4).to_int64()) == invalid("parameters is too long (over 32766 UTF-16 code units)"), "parameters limit")
+  expect(reason_error((23 * 16 + 2).to_int64()) == invalid("parameters contains a NUL byte"), "parameters nul")
   expect(error_from(-3, 2L, 30L, "C:\\a.exe") == WinOpsError::NotFound("C:\\a.exe"), "spawn not found")
   expect(error_from(-8, 5L, 30L, "x") == WinOpsError::OsError(5L, "CreateProcessW failed (0x00000005)"), "spawn os")
   expect(error_from(-8, -2147467259L, 34L, "x") == WinOpsError::OsError(-2147467259L, "IPersistFile::Save failed (0x80004005)"), "save")
@@ -583,6 +585,54 @@ test "process_and_system_validation" {
     expect_err(raw_command_line(), WinOpsError::Unsupported, "raw_command_line")
     expect_err(system_directory(), WinOpsError::Unsupported, "system_directory")
     expect_err(set_default_dll_directories_system32(), WinOpsError::Unsupported, "dll dirs")
+  }
+}
+
+test "run_elevated_raw_validation" {
+  let none = ElevateOptions::default()
+  let over = "parameters is too long (over 32766 UTF-16 code units)"
+  expect_err(run_elevated_raw_with_options("", "/S", none), invalid("exe_path is empty"), "empty exe")
+  expect_err(run_elevated_raw_with_options(with_bytes("set", [0], "up.exe"), "", none), invalid("exe_path contains a NUL byte"), "nul exe")
+  expect_err(run_elevated_raw_with_options(repeat("e", 32768), "", none), invalid("exe_path " + TOO_LONG), "exe too long")
+  expect_err(
+    run_elevated_raw_with_options("setup.exe", with_bytes("/S", [0], "/D=x"), none),
+    invalid("parameters contains a NUL byte"),
+    "nul parameters",
+  )
+  expect_err(
+    run_elevated_raw_with_options("setup.exe", with_bytes("/S ", [0xC0, 0x80], ""), none),
+    invalid("parameters is not valid Unicode text"),
+    "overlong parameters",
+  )
+  expect_err(run_elevated_raw_with_options("setup.exe", repeat("p", 32767), none), invalid(over), "parameters over the limit")
+  expect_err(
+    run_elevated_raw_with_options("setup.exe", repeat("p", 32765) + "😀", none),
+    invalid(over),
+    "parameters over the limit, surrogate pair",
+  )
+  let nul_dir = ElevateOptions::{ working_dir: with_bytes("C:\\", [0], ""), timeout_ms: -1L, show_window: false }
+  expect_err(run_elevated_raw_with_options("setup.exe", "/S", nul_dir), invalid("working_dir contains a NUL byte"), "nul dir")
+  let long_dir = ElevateOptions::{ working_dir: repeat("d", 32768), timeout_ms: 0L, show_window: true }
+  expect_err(run_elevated_raw_with_options("setup.exe", "", long_dir), invalid("working_dir " + TOO_LONG), "dir too long")
+  // Checked in order: exe_path, parameters, working_dir.
+  expect_err(run_elevated_raw_with_options("", with_bytes("", [0], ""), nul_dir), invalid("exe_path is empty"), "order exe")
+  expect_err(
+    run_elevated_raw_with_options("setup.exe", with_bytes("", [0], ""), nul_dir),
+    invalid("parameters contains a NUL byte"),
+    "order parameters",
+  )
+  if !is_supported() {
+    let raw = "/S \"/LOG=C:\\Temp\\install log.txt\" /D=C:\\Program Files\\Example _?=C:\\tmp"
+    expect_err(run_elevated_raw_with_options("setup.exe", "", none), WinOpsError::Unsupported, "empty parameters")
+    expect_err(run_elevated_raw_with_options("C:\\Temp\\setup.exe", raw, none), WinOpsError::Unsupported, "raw parameters")
+    expect_err(run_elevated_raw_with_options("setup.exe", repeat("p", 32766), none), WinOpsError::Unsupported, "at the limit")
+    expect_err(
+      run_elevated_raw_with_options("setup.exe", repeat("p", 32764) + "😀", ElevateOptions::{ working_dir: "C:\\Temp", timeout_ms: 0L, show_window: true }),
+      WinOpsError::Unsupported,
+      "at the limit, surrogate pair",
+    )
+    let opts = ElevateOptions::{ working_dir: "C:\\é", timeout_ms: 9223372036854775807L, show_window: true }
+    expect_err(run_elevated_raw_with_options("C:\\é\\setup.exe", "\"\\\"", opts), WinOpsError::Unsupported, "quotes")
   }
 }
 

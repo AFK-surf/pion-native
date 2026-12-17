@@ -1703,6 +1703,89 @@ static void test_v3_entry_points(void) {
     (void)st;
 }
 
+// v0.3.1: run_elevated_raw. Refusals (made before any OS call) run everywhere; every call that
+// passes validation sits inside `#if !defined(_WIN32)`, so this never shows a UAC prompt.
+static int32_t elevate_raw(const char *exe, int64_t exe_len, const char *params, int64_t params_len,
+                           const char *dir, int64_t dir_len, int64_t *out) {
+    out[0] = -1;
+    out[1] = -1;
+    return pion_win_ops_run_elevated_raw((const uint8_t *)exe, exe_len, (const uint8_t *)params, params_len,
+                                         (const uint8_t *)dir, dir_len, -1, 0, out);
+}
+
+#define S(s) (s), (int64_t)(sizeof(s) - 1)
+
+static void test_run_elevated_raw(void) {
+    int64_t out[2] = {-1, -1};
+    CHECK_EQ(elevate_raw(S(""), S("/S"), S(""), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_EXE, PION_WIN_OPS_BAD_EMPTY));
+    CHECK_EQ(out[1], 0);
+    CHECK_EQ(elevate_raw(S("set\0up.exe"), S(""), S(""), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_EXE, PION_WIN_OPS_BAD_NUL));
+    CHECK_EQ(elevate_raw(S("setup.exe"), S("/S\0/D=x"), S(""), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_PARAMETERS, PION_WIN_OPS_BAD_NUL));
+    CHECK_EQ(elevate_raw(S("setup.exe"), S("/S \xC0\x80"), S(""), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_PARAMETERS, PION_WIN_OPS_BAD_UTF8));
+    CHECK_EQ(elevate_raw(S("setup.exe"), S("\xED\xA0\x80"), S(""), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_PARAMETERS, PION_WIN_OPS_BAD_UTF8));
+    CHECK_EQ(elevate_raw(S("setup.exe"), S("/S"), S("C:\\\0"), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_DIR, PION_WIN_OPS_BAD_NUL));
+    // Order: exe, then parameters, then dir.
+    CHECK_EQ(elevate_raw(S(""), S("\0"), S("\0"), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_EXE, PION_WIN_OPS_BAD_EMPTY));
+    CHECK_EQ(elevate_raw(S("setup.exe"), S("\0"), S("\0"), out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_PARAMETERS, PION_WIN_OPS_BAD_NUL));
+    {
+        // 32767 units: ASCII, and 16383 surrogate pairs + 1 (both one unit over MAX_CMDLINE).
+        size_t cap = 4 * (size_t)PION_WIN_OPS_MAX_UTF16 + 8;
+        char *big = malloc(cap);
+        if (big != NULL) {
+            memset(big, 'p', PION_WIN_OPS_MAX_UTF16 + 1);
+            CHECK_EQ(elevate_raw(S("setup.exe"), big, PION_WIN_OPS_MAX_CMDLINE + 1, S(""), out),
+                     PION_WIN_OPS_E_INVALID_INPUT);
+            CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_PARAMETERS, PION_WIN_OPS_BAD_TOO_LONG));
+            CHECK_EQ(elevate_raw(big, PION_WIN_OPS_MAX_UTF16 + 1, S(""), S(""), out), PION_WIN_OPS_E_INVALID_INPUT);
+            CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_EXE, PION_WIN_OPS_BAD_TOO_LONG));
+            CHECK_EQ(elevate_raw(S("setup.exe"), S(""), big, PION_WIN_OPS_MAX_UTF16 + 1, out),
+                     PION_WIN_OPS_E_INVALID_INPUT);
+            CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_DIR, PION_WIN_OPS_BAD_TOO_LONG));
+            int64_t n = 0;
+            for (int i = 0; i < PION_WIN_OPS_MAX_CMDLINE / 2; i++) {
+                memcpy(big + n, "\xF0\x9F\x98\x80", 4); // U+1F600: 2 UTF-16 units
+                n += 4;
+            }
+            big[n] = 'x';
+            CHECK_EQ(elevate_raw(S("setup.exe"), big, n + 1, S(""), out), PION_WIN_OPS_E_INVALID_INPUT);
+            CHECK_EQ(out[0], REASON(PION_WIN_OPS_FIELD_PARAMETERS, PION_WIN_OPS_BAD_TOO_LONG));
+#if !defined(_WIN32)
+            // Exactly MAX_CMDLINE units passes validation.
+            CHECK_EQ(elevate_raw(S("setup.exe"), big, n, S(""), out), PION_WIN_OPS_E_UNSUPPORTED);
+            memset(big, 'p', PION_WIN_OPS_MAX_CMDLINE);
+            CHECK_EQ(elevate_raw(S("setup.exe"), big, PION_WIN_OPS_MAX_CMDLINE, S(""), out),
+                     PION_WIN_OPS_E_UNSUPPORTED);
+            CHECK_EQ(out[0], 0);
+            CHECK_EQ(out[1], 0);
+#endif
+            free(big);
+        }
+    }
+#if !defined(_WIN32)
+    CHECK_EQ(elevate_raw(S("setup.exe"), S(""), S(""), out), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(out[0], 0);
+    CHECK_EQ(out[1], 0);
+    CHECK_EQ(elevate_raw(S("C:\\Temp\\setup.exe"),
+                         S("/S \"/LOG=C:\\Temp\\install log.txt\" /D=C:\\Program Files\\Example _?=C:\\tmp"),
+                         S("C:\\Temp"), out),
+             PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_run_elevated_raw((const uint8_t *)"a", 1, NULL, 0, NULL, 0, INT64_MAX, 1, out),
+             PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_run_elevated_raw((const uint8_t *)"a", 1, (const uint8_t *)"\"\\\"", 3, NULL, 0, 0, 0, out),
+             PION_WIN_OPS_E_UNSUPPORTED);
+#endif
+}
+
+#undef S
+
 // ---------------------------------------------------------------------------------------------
 // Named mutex handle table (PION_WIN_OPS_TESTING hooks: fake OS handles, explicit thread ids)
 // ---------------------------------------------------------------------------------------------
@@ -2085,6 +2168,7 @@ int main(void) {
     test_classify_prop_store();
     test_pack_shortcut();
     test_v3_entry_points();
+    test_run_elevated_raw();
     test_mutex_table();
     test_mutex_dead_owner();
     test_mutex_threads();

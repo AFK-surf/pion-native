@@ -950,44 +950,32 @@ uint8_t *pion_win_ops_verify_authenticode(const uint8_t *path, int64_t path_len,
 // UAC elevation
 // ---------------------------------------------------------------------------------------------
 
-int32_t pion_win_ops_run_elevated(const uint8_t *exe, int64_t exe_len, const uint8_t *args, int64_t args_len,
-                                  const uint8_t *dir, int64_t dir_len, int64_t timeout_ms, int32_t show_window,
-                                  int64_t *out) {
-    out[0] = 0;
-    out[1] = 0;
-    int32_t kind = pion_win_ops_check_text(exe, exe_len, 1, PION_WIN_OPS_MAX_UTF16);
-    if (kind != 0) {
-        out[0] = PION_WIN_OPS_FIELD_EXE * 16 + kind;
-        return PION_WIN_OPS_E_INVALID_INPUT;
-    }
-    uint8_t *params = NULL;
-    size_t params_len = 0;
-    kind = quote_list(args, args_len, &params, &params_len);
-    if (kind == -1) {
-        return PION_WIN_OPS_E_NOMEM;
-    }
-    if (kind != 0) {
-        out[0] = PION_WIN_OPS_FIELD_ARGS * 16 + kind;
-        return PION_WIN_OPS_E_INVALID_INPUT;
-    }
-    kind = pion_win_ops_check_text(dir, dir_len, 0, PION_WIN_OPS_MAX_UTF16);
-    if (kind != 0) {
-        free(params);
-        out[0] = PION_WIN_OPS_FIELD_DIR * 16 + kind;
-        return PION_WIN_OPS_E_INVALID_INPUT;
-    }
+// The shared body of `run_elevated` / `run_elevated_raw`, called once `exe`, the parameters and
+// `dir` are valid: `params` is the parameter string (UTF-8). An empty one is passed as an empty
+// string when `empty_params_null` is 0 (`run_elevated`, as before) and as NULL otherwise. Off
+// Windows: UNSUPPORTED, no side effect.
+static int32_t run_elevated_core(const uint8_t *exe, int64_t exe_len, const uint8_t *params, int64_t params_len,
+                                 int empty_params_null, const uint8_t *dir, int64_t dir_len, int64_t timeout_ms,
+                                 int32_t show_window, int64_t *out) {
 #if !defined(_WIN32)
+    (void)exe;
+    (void)exe_len;
+    (void)params;
+    (void)params_len;
+    (void)empty_params_null;
+    (void)dir;
+    (void)dir_len;
     (void)timeout_ms;
     (void)show_window;
-    free(params);
+    (void)out;
     return PION_WIN_OPS_E_UNSUPPORTED;
 #else
+    int params_null = empty_params_null && params_len == 0;
     wchar_t *w_exe = wide(exe, exe_len);
-    wchar_t *w_params = wide(params, (int64_t)params_len);
+    wchar_t *w_params = params_null ? NULL : wide(params, params_len);
     wchar_t *w_dir = dir_len > 0 ? wide(dir, dir_len) : NULL;
-    free(params);
     int32_t status = PION_WIN_OPS_OK;
-    if (w_exe == NULL || w_params == NULL || (dir_len > 0 && w_dir == NULL)) {
+    if (w_exe == NULL || (!params_null && w_params == NULL) || (dir_len > 0 && w_dir == NULL)) {
         status = PION_WIN_OPS_E_NOMEM;
         goto done;
     }
@@ -1041,6 +1029,65 @@ done:
     free(w_dir);
     return status;
 #endif
+}
+
+int32_t pion_win_ops_run_elevated(const uint8_t *exe, int64_t exe_len, const uint8_t *args, int64_t args_len,
+                                  const uint8_t *dir, int64_t dir_len, int64_t timeout_ms, int32_t show_window,
+                                  int64_t *out) {
+    out[0] = 0;
+    out[1] = 0;
+    int32_t kind = pion_win_ops_check_text(exe, exe_len, 1, PION_WIN_OPS_MAX_UTF16);
+    if (kind != 0) {
+        out[0] = PION_WIN_OPS_FIELD_EXE * 16 + kind;
+        return PION_WIN_OPS_E_INVALID_INPUT;
+    }
+    uint8_t *params = NULL;
+    size_t params_len = 0;
+    kind = quote_list(args, args_len, &params, &params_len);
+    if (kind == -1) {
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    if (kind != 0) {
+        out[0] = PION_WIN_OPS_FIELD_ARGS * 16 + kind;
+        return PION_WIN_OPS_E_INVALID_INPUT;
+    }
+    kind = pion_win_ops_check_text(dir, dir_len, 0, PION_WIN_OPS_MAX_UTF16);
+    if (kind != 0) {
+        free(params);
+        out[0] = PION_WIN_OPS_FIELD_DIR * 16 + kind;
+        return PION_WIN_OPS_E_INVALID_INPUT;
+    }
+    int32_t status = run_elevated_core(exe, exe_len, params, (int64_t)params_len, 0, dir, dir_len, timeout_ms,
+                                       show_window, out);
+    free(params);
+    return status;
+}
+
+// =============================================================================================
+// v0.3.1
+// =============================================================================================
+
+int32_t pion_win_ops_run_elevated_raw(const uint8_t *exe, int64_t exe_len, const uint8_t *params,
+                                      int64_t params_len, const uint8_t *dir, int64_t dir_len, int64_t timeout_ms,
+                                      int32_t show_window, int64_t *out) {
+    out[0] = 0;
+    out[1] = 0;
+    int32_t kind = pion_win_ops_check_text(exe, exe_len, 1, PION_WIN_OPS_MAX_UTF16);
+    if (kind != 0) {
+        out[0] = PION_WIN_OPS_FIELD_EXE * 16 + kind;
+        return PION_WIN_OPS_E_INVALID_INPUT;
+    }
+    kind = pion_win_ops_check_text(params, params_len, 0, PION_WIN_OPS_MAX_CMDLINE);
+    if (kind != 0) {
+        out[0] = PION_WIN_OPS_FIELD_PARAMETERS * 16 + kind;
+        return PION_WIN_OPS_E_INVALID_INPUT;
+    }
+    kind = pion_win_ops_check_text(dir, dir_len, 0, PION_WIN_OPS_MAX_UTF16);
+    if (kind != 0) {
+        out[0] = PION_WIN_OPS_FIELD_DIR * 16 + kind;
+        return PION_WIN_OPS_E_INVALID_INPUT;
+    }
+    return run_elevated_core(exe, exe_len, params, params_len, 1, dir, dir_len, timeout_ms, show_window, out);
 }
 
 // =============================================================================================

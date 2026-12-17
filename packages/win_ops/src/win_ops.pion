@@ -12,10 +12,15 @@
 //     split back exactly (every platform). The program name itself follows different rules and
 //     is never part of it.
 //
+// v0.2.0 adds `is_admin`, `known_folder`, `NamedMutex`, the single-handle path security checks
+// (`verify_path_security` and friends, `ensure_admin_only_dir`), `move_file_ex`, basic registry
+// access (`reg_*`), `shell_notify_assoc_changed` and `wait_pid_exit_code`.
+//
 // Every other platform validates the arguments exactly as Windows does and returns
-// `Err(Unsupported)` with no side effect. The bridge is stateless: no handle, no global state,
-// every value here is an immutable `Send` value, and every function is safe to call from any
-// number of threads at once.
+// `Err(Unsupported)` with no side effect. Everything but `NamedMutex` is stateless: no handle, no
+// global state, every value here is an immutable `Send` value, and every function is safe to call
+// from any number of threads at once. A `NamedMutex` is owned by the thread that acquired it and
+// only that thread can release it (Win32 mutex ownership is per thread).
 
 extern "C" fn pion_win_ops_supported() -> Int
 extern "C" fn pion_win_ops_check_text(s : Ptr, len : Int64, required : Int, max_utf16 : Int64) -> Int
@@ -40,6 +45,75 @@ extern "C" fn pion_win_ops_run_elevated(
   show_window : Int,
   out : Ptr,
 ) -> Int
+extern "C" fn pion_win_ops_is_admin(out : Ptr) -> Int
+extern "C" fn pion_win_ops_known_folder(folder : Int, out_len : Ptr, out_status : Ptr, out : Ptr) -> Ptr
+extern "C" fn pion_win_ops_mutex_try_acquire(name : Ptr, name_len : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_mutex_release(handle : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_verify_path_security(
+  path : Ptr,
+  path_len : Int64,
+  require_dir : Int,
+  policy : Int,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_ensure_admin_only_dir(path : Ptr, path_len : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_move_file_ex(
+  src : Ptr,
+  src_len : Int64,
+  dst : Ptr,
+  dst_len : Int64,
+  replace_existing : Int,
+  delay_until_reboot : Int,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_reg_get_string(
+  hive : Int,
+  subkey : Ptr,
+  subkey_len : Int64,
+  name : Ptr,
+  name_len : Int64,
+  out_len : Ptr,
+  out_status : Ptr,
+  out : Ptr,
+) -> Ptr
+extern "C" fn pion_win_ops_reg_set_string(
+  hive : Int,
+  subkey : Ptr,
+  subkey_len : Int64,
+  name : Ptr,
+  name_len : Int64,
+  value : Ptr,
+  value_len : Int64,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_reg_get_dword(
+  hive : Int,
+  subkey : Ptr,
+  subkey_len : Int64,
+  name : Ptr,
+  name_len : Int64,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_reg_set_dword(
+  hive : Int,
+  subkey : Ptr,
+  subkey_len : Int64,
+  name : Ptr,
+  name_len : Int64,
+  value : Int64,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_reg_delete_value(
+  hive : Int,
+  subkey : Ptr,
+  subkey_len : Int64,
+  name : Ptr,
+  name_len : Int64,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_reg_delete_tree(hive : Int, subkey : Ptr, subkey_len : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_shell_notify_assoc_changed(out : Ptr) -> Int
+extern "C" fn pion_win_ops_wait_pid_exit_code(pid : Int, timeout_ms : Int64, out : Ptr) -> Int
 extern "C" fn pion_win_ops_quote_args(
   args : Ptr,
   args_len : Int64,
@@ -60,14 +134,33 @@ let E_NOT_SIGNED : Int = -6
 let E_UNTRUSTED : Int = -7
 let E_OS : Int = -8
 let E_NOMEM : Int = -9
+let E_REPARSE_POINT : Int = -10
+let E_UNSAFE_ACL : Int = -11
+let E_NON_LOCAL : Int = -12
+let E_BAD_HANDLE : Int = -13
+let E_WRONG_THREAD : Int = -14
 
 let FIELD_PATH : Int = 1
 let FIELD_EXE : Int = 2
 let FIELD_ARGS : Int = 3
 let FIELD_DIR : Int = 4
 let FIELD_RECORD : Int = 5
+let FIELD_NAME : Int = 6
+let FIELD_SUBKEY : Int = 7
+let FIELD_VALUE : Int = 8
+let FIELD_DATA : Int = 9
+let FIELD_SRC : Int = 10
+let FIELD_DST : Int = 11
 
-let TAG_COUNT : Int = 8
+/// Longest `NamedMutex` name, in UTF-16 code units (`MAX_PATH`).
+pub let MAX_MUTEX_NAME : Int = 260
+
+/// Longest registry string value written by `reg_set_string`, in UTF-16 code units (1 MiB of
+/// data with the terminator); `reg_get_string` refuses larger values the same way.
+pub let MAX_REG_STRING : Int = 524287
+
+let TAG_STAMP : Int = 8
+let TAG_COUNT : Int = 9
 
 // ERROR_INVALID_DATA / ERROR_NOT_ENOUGH_MEMORY.
 let OS_INVALID_DATA : Int64 = 13L
@@ -101,6 +194,15 @@ pub enum WinOpsError {
   Untrusted(Int64, String)
   /// Any other OS failure: the `GetLastError()` code or `HRESULT` and the call that failed.
   OsError(Int64, String)
+  /// The path is a reparse point (symbolic link, junction, mount point), or not the kind of object
+  /// required (a file where a directory was required).
+  ReparsePoint(String)
+  /// The owner or the DACL violates the `AdminAclPolicy` checked, or the security descriptor
+  /// cannot be read (`ERROR_ACCESS_DENIED`).
+  UnsafeAcl(String)
+  /// The path is not on a local fixed disk: a UNC or volume path, a drive that is not
+  /// `DRIVE_FIXED`, or a drive a network redirector serves.
+  NonLocalVolume(String)
 }
 
 fn hex32(v : Int64) -> String {
@@ -124,12 +226,36 @@ fn field_name(field : Int) -> String {
     "an argument"
   } else if field == FIELD_DIR {
     "working_dir"
-  } else {
+  } else if field == FIELD_NAME {
+    "name"
+  } else if field == FIELD_SUBKEY {
+    "subkey"
+  } else if field == FIELD_VALUE {
+    "value name"
+  } else if field == FIELD_DATA {
+    "value"
+  } else if field == FIELD_SRC {
+    "src"
+  } else if field == FIELD_DST {
+    "dst"
+  } else if field == FIELD_RECORD {
     "a signer certificate name"
+  } else {
+    "an option"
   }
 }
 
-fn kind_text(kind : Int) -> String {
+fn field_limit(field : Int) -> Int {
+  if field == FIELD_NAME {
+    MAX_MUTEX_NAME
+  } else if field == FIELD_DATA {
+    MAX_REG_STRING
+  } else {
+    MAX_UTF16
+  }
+}
+
+fn kind_text(kind : Int, limit : Int) -> String {
   if kind == 1 {
     "is empty"
   } else if kind == 2 {
@@ -137,7 +263,9 @@ fn kind_text(kind : Int) -> String {
   } else if kind == 3 {
     "is not valid Unicode text"
   } else if kind == 4 {
-    "is too long (over " + MAX_UTF16.to_string() + " UTF-16 code units)"
+    "is too long (over " + limit.to_string() + " UTF-16 code units)"
+  } else if kind == 6 {
+    "is out of range"
   } else {
     "is malformed"
   }
@@ -151,9 +279,9 @@ fn reason_error(reason : Int64) -> WinOpsError {
   }
   if field == FIELD_RECORD {
     // Not the caller's input: the certificate carries a name the bridge refuses to pass on.
-    return WinOpsError::OsError(OS_INVALID_DATA, field_name(field) + " " + kind_text(kind))
+    return WinOpsError::OsError(OS_INVALID_DATA, field_name(field) + " " + kind_text(kind, MAX_UTF16))
   }
-  WinOpsError::InvalidInput(field_name(field) + " " + kind_text(kind))
+  WinOpsError::InvalidInput(field_name(field) + " " + kind_text(kind, field_limit(field)))
 }
 
 /// The meaning of a `WinVerifyTrust` status.
@@ -221,8 +349,82 @@ fn stage_name(stage : Int64) -> String {
     "WTHelperProvDataFromStateData / WTHelperGetProvSignerFromChain / WTHelperGetProvCertFromChain"
   } else if stage == 7L {
     "CertGetNameStringW / CertNameToStrW"
+  } else if stage == 9L {
+    "SHGetKnownFolderPath"
+  } else if stage == 10L {
+    "CreateMutexW"
+  } else if stage == 11L {
+    "WaitForSingleObject (mutex)"
+  } else if stage == 12L {
+    "ReleaseMutex"
+  } else if stage == 13L {
+    "CreateFileW"
+  } else if stage == 14L {
+    "GetFileInformationByHandle"
+  } else if stage == 15L {
+    "GetFinalPathNameByHandleW"
+  } else if stage == 16L {
+    "QueryDosDeviceW"
+  } else if stage == 17L {
+    "GetSecurityInfo"
+  } else if stage == 18L {
+    "reading the DACL"
+  } else if stage == 19L {
+    "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+  } else if stage == 20L {
+    "CreateDirectoryW"
+  } else if stage == 21L {
+    "MoveFileExW"
+  } else if stage == 22L {
+    "RegOpenKeyExW / RegCreateKeyExW"
+  } else if stage == 23L {
+    "RegQueryValueExW"
+  } else if stage == 24L {
+    "RegSetValueExW"
+  } else if stage == 25L {
+    "RegDeleteValueW / RegDeleteTreeW"
+  } else if stage == 26L {
+    "OpenProcess"
+  } else if stage == 27L {
+    "the named mutex table is full"
   } else {
     "win_ops"
+  }
+}
+
+fn acl_text(reason : Int64) -> String {
+  if reason == 1L {
+    "the owner is not SYSTEM, Administrators or TrustedInstaller"
+  } else if reason == 2L {
+    "the DACL holds an ACE that is neither access-allowed nor access-denied"
+  } else if reason == 3L {
+    "a non-administrator is granted more access than the policy allows"
+  } else if reason == 4L {
+    "CREATOR OWNER is granted access on the object itself"
+  } else if reason == 5L {
+    "there is no DACL (everyone has full access)"
+  } else if reason == 6L {
+    "the security descriptor cannot be read (access denied)"
+  } else {
+    "the security descriptor is malformed"
+  }
+}
+
+fn reparse_text(reason : Int64) -> String {
+  if reason == 2L {
+    "is not a directory"
+  } else {
+    "is a reparse point (symbolic link, junction or mount point)"
+  }
+}
+
+fn non_local_text(reason : Int64, drive_type : Int64) -> String {
+  if reason == 2L {
+    "is on a drive of type " + drive_type.to_string() + ", not a fixed disk"
+  } else if reason == 3L {
+    "is on a drive served by a network redirector"
+  } else {
+    "is not on a local drive letter (UNC, volume or device path)"
   }
 }
 
@@ -245,6 +447,16 @@ fn error_from(status : Int, code : Int64, stage : Int64, what : String) -> WinOp
     WinOpsError::OsError(OS_NOMEM, "out of memory")
   } else if status == E_OS {
     WinOpsError::OsError(code, stage_name(stage) + " failed (" + hex32(code) + ")")
+  } else if status == E_REPARSE_POINT {
+    WinOpsError::ReparsePoint(what + " " + reparse_text(code))
+  } else if status == E_UNSAFE_ACL {
+    WinOpsError::UnsafeAcl(what + ": " + acl_text(code))
+  } else if status == E_NON_LOCAL {
+    WinOpsError::NonLocalVolume(what + " " + non_local_text(code, stage))
+  } else if status == E_BAD_HANDLE {
+    WinOpsError::InvalidInput("named mutex handle is invalid or already released")
+  } else if status == E_WRONG_THREAD {
+    WinOpsError::OsError(288L, "ReleaseMutex: mutex is owned by another thread")
   } else {
     WinOpsError::OsError(OS_INVALID_DATA, "unexpected win_ops status " + status.to_string())
   }
@@ -261,6 +473,9 @@ pub fn WinOpsError::message(self : WinOpsError) -> String {
     NotSigned => "the file is not signed"
     Untrusted(code, why) => "untrusted signature (" + hex32(code) + "): " + why
     OsError(code, why) => "OS error " + code.to_string() + ": " + why
+    ReparsePoint(why) => "reparse point: " + why
+    UnsafeAcl(why) => "unsafe ACL: " + why
+    NonLocalVolume(why) => "not on a local fixed volume: " + why
   }
 }
 
@@ -302,6 +517,13 @@ pub fn AuthenticodeOptions::offline() -> AuthenticodeOptions {
   AuthenticodeOptions::{ check_revocation: true, allow_network: false }
 }
 
+/// No revocation check and no network access (`WTD_REVOKE_NONE`, `WTD_REVOCATION_CHECK_NONE |
+/// WTD_CACHE_ONLY_URL_RETRIEVAL`): the signature, chain, hash and validity period are still
+/// checked.
+pub fn AuthenticodeOptions::no_revocation() -> AuthenticodeOptions {
+  AuthenticodeOptions::{ check_revocation: false, allow_network: false }
+}
+
 /// The verified primary signer of a file (signer 0 of the `WinVerifyTrust` state): its leaf
 /// (signing) certificate. Nested signatures of dual-signed files are not reported.
 #derive(Eq)
@@ -326,6 +548,9 @@ pub struct AuthenticodeSigner {
   pub timestamped : Bool
   /// The `WinVerifyTrust` status (0: trusted).
   pub trust_status : Int64
+  /// SHA-256 of the DER encoding of the certificate that issued the leaf (element 1 of the same
+  /// verified chain; 64 lowercase hex digits), "" when the chain holds only the leaf.
+  pub issuer_sha256_hex : String
 }
 
 fn rd_u32(b : Bytes, at : Int) -> Int64 {
@@ -347,7 +572,7 @@ fn is_lower_hex(s : String, n : Int) -> Bool {
   true
 }
 
-// Decodes a signer record (`tag:u8 len:u32le value`, tags 1..8 once each, in order).
+// Decodes a signer record (`tag:u8 len:u32le value`, tags 1..9 once each, in order).
 fn decode_signer(rec : Bytes, trust_status : Int64) -> Result[AuthenticodeSigner, WinOpsError] {
   let bad = WinOpsError::OsError(OS_INVALID_DATA, "malformed signer record")
   let vals : Array[String] = []
@@ -363,7 +588,7 @@ fn decode_signer(rec : Bytes, trust_status : Int64) -> Result[AuthenticodeSigner
     }
     let start = pos + 5
     let end = start + n.to_int()
-    if want == TAG_COUNT {
+    if want == TAG_STAMP {
       if n != 1L || rec[start].to_int() > 1 {
         return Err(bad)
       }
@@ -382,7 +607,9 @@ fn decode_signer(rec : Bytes, trust_status : Int64) -> Result[AuthenticodeSigner
     }
     pos = end
   }
-  if pos != rec.length() || !is_lower_hex(vals[0], 40) || !is_lower_hex(vals[1], 64) {
+  let issuer = vals[7]
+  if pos != rec.length() || !is_lower_hex(vals[0], 40) || !is_lower_hex(vals[1], 64) ||
+  !(issuer == "" || is_lower_hex(issuer, 64)) {
     return Err(bad)
   }
   Ok(AuthenticodeSigner::{
@@ -395,6 +622,7 @@ fn decode_signer(rec : Bytes, trust_status : Int64) -> Result[AuthenticodeSigner
     subject: vals[6],
     timestamped: stamp,
     trust_status,
+    issuer_sha256_hex: issuer,
   })
 }
 
@@ -571,4 +799,469 @@ pub fn run_elevated_with_options(
     return Ok(code.to_int())
   }
   Err(error_from(st, code, stage, exe_path))
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.2.0 plumbing
+// ---------------------------------------------------------------------------------------------
+
+// Two `Int64` outputs (`out[0]` = value / code / reason, `out[1]` = stage), zeroed.
+fn outs2() -> Ptr {
+  let outs = ptr_alloc(16L)
+  ptr_write_i64(outs, 0L, 0L)
+  ptr_write_i64(outs, 8L, 0L)
+  outs
+}
+
+// Reads and frees `outs2`: (value / code, stage).
+fn take2(outs : Ptr) -> (Int64, Int64) {
+  let a = ptr_read_i64(outs, 0L)
+  let b = ptr_read_i64(outs, 8L)
+  ptr_free(outs)
+  (a, b)
+}
+
+fn unit_result(st : Int, code : Int64, stage : Int64, what : String) -> Result[Unit, WinOpsError] {
+  if st == 0 {
+    Ok(())
+  } else {
+    Err(error_from(st, code, stage, what))
+  }
+}
+
+fn bytes_text(b : Bytes) -> String {
+  let sb = StringBuilder::with_capacity(b.length())
+  sb.write_bytes(b)
+  sb.to_string()
+}
+
+// A malloc'd UTF-8 string returned with `(out_len, out_status, out[2])`.
+fn string_call(
+  call : (Ptr, Ptr, Ptr) -> Ptr,
+  what : String,
+) -> Result[String, WinOpsError] {
+  let outs = ptr_alloc(32L)
+  ptr_write_i64(outs, 0L, 0L)
+  ptr_write_i64(outs, 8L, 0L)
+  ptr_write_i64(outs, 16L, 0L)
+  ptr_write_i64(outs, 24L, 0L)
+  let p = call(outs, ptr_offset(outs, 8L), ptr_offset(outs, 16L))
+  let n = ptr_read_i64(outs, 0L)
+  let st = ptr_read_i32(outs, 8L)
+  let code = ptr_read_i64(outs, 16L)
+  let stage = ptr_read_i64(outs, 24L)
+  ptr_free(outs)
+  if ptr_is_null(p) {
+    return Err(error_from(if st < 0 { st } else { E_OS }, code, stage, what))
+  }
+  let b = bytes_from_ptr(p, n.to_int())
+  pion_win_ops_free(p)
+  Ok(bytes_text(b))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Administrator check, Known Folders
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the current process runs with an administrator token (`IsUserAnAdmin()`: an elevated
+/// token of a member of Administrators; a filtered UAC token answers false).
+pub fn is_admin() -> Result[Bool, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_is_admin(outs)
+  let (v, stage) = take2(outs)
+  if st != 0 {
+    return Err(error_from(st, v, stage, ""))
+  }
+  Ok(v == 1L)
+}
+
+/// A Windows Known Folder (`SHGetKnownFolderPath`).
+#derive(Eq)
+pub enum KnownFolder {
+  /// `FOLDERID_ProgramFiles` (`{905E63B6-C1BF-494E-B29C-65B732D3D21A}`): `Program Files` of the
+  /// process's bitness (`Program Files (x86)` in a 32-bit process on 64-bit Windows).
+  ProgramFiles
+  /// `FOLDERID_ProgramFilesX64` (`{6D809377-6AF0-444B-8957-A3773F02200E}`): the 64-bit
+  /// `Program Files` (not available to 32-bit processes).
+  ProgramFilesX64
+  /// `FOLDERID_ProgramData` (`{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}`).
+  ProgramData
+  /// `FOLDERID_LocalAppData` (`{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}`).
+  LocalAppData
+  /// `FOLDERID_Profile` (`{5E6C858F-0E22-4760-9AFE-EA3317B67173}`).
+  Profile
+  /// `FOLDERID_Desktop` (`{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}`).
+  Desktop
+  /// `FOLDERID_Programs` (`{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}`): the user's Start menu
+  /// programs.
+  Programs
+  /// `FOLDERID_CommonPrograms` (`{0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}`): Start menu programs
+  /// of all users.
+  CommonPrograms
+  /// `FOLDERID_PublicDesktop` (`{C4AA340D-F20F-4863-AFEF-F87EF2E6BA25}`).
+  PublicDesktop
+}
+
+fn folder_code(folder : KnownFolder) -> Int {
+  match folder {
+    ProgramFiles => 0
+    ProgramFilesX64 => 1
+    ProgramData => 2
+    LocalAppData => 3
+    Profile => 4
+    Desktop => 5
+    Programs => 6
+    CommonPrograms => 7
+    PublicDesktop => 8
+  }
+}
+
+fn folder_name(folder : KnownFolder) -> String {
+  match folder {
+    ProgramFiles => "FOLDERID_ProgramFiles"
+    ProgramFilesX64 => "FOLDERID_ProgramFilesX64"
+    ProgramData => "FOLDERID_ProgramData"
+    LocalAppData => "FOLDERID_LocalAppData"
+    Profile => "FOLDERID_Profile"
+    Desktop => "FOLDERID_Desktop"
+    Programs => "FOLDERID_Programs"
+    CommonPrograms => "FOLDERID_CommonPrograms"
+    PublicDesktop => "FOLDERID_PublicDesktop"
+  }
+}
+
+/// The path of a Known Folder (`SHGetKnownFolderPath(id, 0)`, so the folder must exist; no
+/// trailing separator). `Err(NotFound(name))` when Windows reports it missing.
+pub fn known_folder(folder : KnownFolder) -> Result[String, WinOpsError] {
+  let code = folder_code(folder)
+  string_call(fn(len : Ptr, st : Ptr, out : Ptr) -> Ptr { pion_win_ops_known_folder(code, len, st, out) }, folder_name(folder))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Named mutexes
+// ---------------------------------------------------------------------------------------------
+
+/// A held named Win32 mutex (`CreateMutexW`). The handle is an opaque, generation-checked table
+/// entry: it cannot be forged, and once released every copy is dead. Win32 mutexes are owned by
+/// a thread: only the thread that acquired it can release it (any other gets
+/// `OsError(288, ..)` and the mutex stays held, still releasable by its owner). A mutex never
+/// released is released by Windows when its owning thread ends (the next owner then sees it as
+/// abandoned, which `try_acquire` accepts).
+pub struct NamedMutex {
+  priv handle : Int64
+}
+
+/// Tries to take the named mutex `name` without waiting (`CreateMutexW` +
+/// `WaitForSingleObject(0)`): `Ok(Some(..))` when this thread now holds it (also when the previous
+/// owner ended without releasing it: `WAIT_ABANDONED`), `Ok(None)` while someone else holds it.
+/// `name` is 1..=`MAX_MUTEX_NAME` UTF-16 code units with no NUL; a `Global\\` or `Local\\` prefix
+/// picks the namespace (`Local\\` by default). Off Windows `Err(Unsupported)` once `name` is valid.
+pub fn NamedMutex::try_acquire(name : String) -> Result[Option[NamedMutex], WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_mutex_try_acquire(str_data_ptr(name), name.length().to_int64(), outs)
+  let _ = name.length()
+  let (v, stage) = take2(outs)
+  if st != 0 {
+    return Err(error_from(st, v, stage, name))
+  }
+  if v == 0L {
+    return Ok(None)
+  }
+  Ok(Some(NamedMutex::{ handle: v }))
+}
+
+/// Releases the mutex (`ReleaseMutex` + `CloseHandle`, outside every lock).
+/// `Err(InvalidInput(..))` when it was already released; `Err(OsError(288, ..))` from a thread
+/// that does not own it (nothing changes: the owner can still release it).
+pub fn NamedMutex::release(self : NamedMutex) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_mutex_release(self.handle, outs)
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, "")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Path security
+// ---------------------------------------------------------------------------------------------
+
+/// What `verify_path_security` accepts in a DACL. Every policy requires an administrator owner
+/// (SYSTEM `S-1-5-18`, Administrators `S-1-5-32-544` or TrustedInstaller), skips deny ACEs,
+/// refuses every ACE type other than access-allowed / access-denied, and lets administrator SIDs
+/// hold any access. They differ in what other SIDs may be allowed:
+#derive(Eq)
+pub enum AdminAclPolicy {
+  /// Nothing (mask 0); inherit-only ACEs count too.
+  AdminOnly
+  /// Read and execute (`0xA01200A9`: `GENERIC_READ | GENERIC_EXECUTE | SYNCHRONIZE |
+  /// READ_CONTROL | FILE_READ_DATA | FILE_READ_EA | FILE_EXECUTE | FILE_READ_ATTRIBUTES`);
+  /// CREATOR OWNER (`S-1-3-0`) only on inherit-only ACEs; inherit-only ACEs count too.
+  NonAdminReadExec
+  /// What a standard managed parent such as `ProgramData` grants (`0xA01201BF`: read and execute
+  /// plus creating files / folders and writing data, extended attributes and attributes), never
+  /// `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_WRITE` or `GENERIC_ALL`;
+  /// inherit-only ACEs (which apply to children only) are ignored.
+  ManagedParent
+}
+
+fn policy_code(policy : AdminAclPolicy) -> Int {
+  match policy {
+    AdminOnly => 0
+    NonAdminReadExec => 1
+    ManagedParent => 2
+  }
+}
+
+/// Checks `path` through one handle (opened with `FILE_FLAG_OPEN_REPARSE_POINT`, never
+/// following a link, so nothing can be swapped between the checks):
+/// `Err(ReparsePoint(..))` for a symbolic link, junction or mount point, or a file when
+/// `require_dir`; `Err(NonLocalVolume(..))` unless its final path is on a local fixed drive
+/// letter no network redirector serves; `Err(UnsafeAcl(..))` when its owner or DACL violates
+/// `policy` (or cannot be read); `Err(NotFound(path))` when it does not exist. Only `path` itself
+/// is checked, not its ancestors. Off Windows `Err(Unsupported)` once `path` is valid.
+pub fn verify_path_security(path : String, require_dir : Bool, policy : AdminAclPolicy) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_verify_path_security(
+    str_data_ptr(path),
+    path.length().to_int64(),
+    if require_dir { 1 } else { 0 },
+    policy_code(policy),
+    outs,
+  )
+  let _ = path.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, path)
+}
+
+/// `verify_path_security(path, true, policy)`.
+pub fn verify_dir_security(path : String, policy : AdminAclPolicy) -> Result[Unit, WinOpsError] {
+  verify_path_security(path, true, policy)
+}
+
+/// `verify_path_security(path, true, AdminAclPolicy::AdminOnly)`.
+pub fn verify_admin_only_dir(path : String) -> Result[Unit, WinOpsError] {
+  verify_path_security(path, true, AdminAclPolicy::AdminOnly)
+}
+
+/// Creates the directory `path` (its parent must exist) owned by Administrators with a protected
+/// DACL granting only SYSTEM and Administrators full control, inherited by everything below
+/// (`O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`), then checks it with `verify_admin_only_dir`; an
+/// existing directory is never trusted without that check. Needs an elevated administrator
+/// (setting that owner otherwise fails with `OsError`).
+pub fn ensure_admin_only_dir(path : String) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_ensure_admin_only_dir(str_data_ptr(path), path.length().to_int64(), outs)
+  let _ = path.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// MoveFileExW
+// ---------------------------------------------------------------------------------------------
+
+/// `MoveFileExW(src, dst, ..)`. Immediate moves use `MOVEFILE_WRITE_THROUGH` (it returns once the
+/// move is on disk); `delay_until_reboot` uses `MOVEFILE_DELAY_UNTIL_REBOOT` (registered for the
+/// next boot; needs an administrator), and then `dst == ""` deletes `src` at reboot (which cannot
+/// be combined with `replace_existing`). `replace_existing` adds `MOVEFILE_REPLACE_EXISTING`.
+/// `Err(NotFound(src))` when a path does not exist. Off Windows `Err(Unsupported)` once valid.
+pub fn move_file_ex(src : String, dst : String, replace_existing : Bool, delay_until_reboot : Bool) -> Result[Unit, WinOpsError] {
+  if dst == "" && delay_until_reboot && replace_existing {
+    return Err(WinOpsError::InvalidInput("dst \"\" (delete at reboot) cannot be combined with replace_existing"))
+  }
+  let outs = outs2()
+  let st = pion_win_ops_move_file_ex(
+    str_data_ptr(src),
+    src.length().to_int64(),
+    str_data_ptr(dst),
+    dst.length().to_int64(),
+    if replace_existing { 1 } else { 0 },
+    if delay_until_reboot { 1 } else { 0 },
+    outs,
+  )
+  let _ = src.length() + dst.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, src)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------------------------
+
+/// A registry root key.
+#derive(Eq)
+pub enum RegHive {
+  /// `HKEY_LOCAL_MACHINE` (writes need an administrator).
+  LocalMachine
+  /// `HKEY_CURRENT_USER`.
+  CurrentUser
+}
+
+fn hive_code(hive : RegHive) -> Int {
+  match hive {
+    LocalMachine => 0
+    CurrentUser => 1
+  }
+}
+
+fn hive_name(hive : RegHive) -> String {
+  match hive {
+    LocalMachine => "HKEY_LOCAL_MACHINE"
+    CurrentUser => "HKEY_CURRENT_USER"
+  }
+}
+
+fn reg_what(hive : RegHive, subkey : String, name : String) -> String {
+  let key = hive_name(hive) + "\\" + subkey
+  if name == "" {
+    key + " (default value)"
+  } else {
+    key + " value " + name
+  }
+}
+
+/// A `REG_SZ` / `REG_EXPAND_SZ` value (environment references are not expanded; at most
+/// `MAX_REG_STRING` UTF-16 code units, never truncated) of `subkey`; `name == ""` reads the
+/// default value. Trailing NULs are dropped; a value of another type, with an inner NUL or
+/// invalid UTF-16 is `Err(OsError(13, ..))`. `Err(NotFound(..))` when the key or value does not
+/// exist. Registry views are not redirected (a 32-bit process sees the WOW64 view).
+pub fn reg_get_string(hive : RegHive, subkey : String, name : String) -> Result[String, WinOpsError] {
+  let h = hive_code(hive)
+  let r = string_call(
+    fn(len : Ptr, st : Ptr, out : Ptr) -> Ptr {
+      pion_win_ops_reg_get_string(
+        h,
+        str_data_ptr(subkey),
+        subkey.length().to_int64(),
+        str_data_ptr(name),
+        name.length().to_int64(),
+        len,
+        st,
+        out,
+      )
+    },
+    reg_what(hive, subkey, name),
+  )
+  let _ = subkey.length() + name.length()
+  r
+}
+
+/// Writes `value` as `REG_SZ` (`subkey` is created when missing, non-volatile); `name == ""`
+/// writes the default value. `value` may be empty, at most `MAX_REG_STRING` UTF-16 code units.
+pub fn reg_set_string(hive : RegHive, subkey : String, name : String, value : String) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_reg_set_string(
+    hive_code(hive),
+    str_data_ptr(subkey),
+    subkey.length().to_int64(),
+    str_data_ptr(name),
+    name.length().to_int64(),
+    str_data_ptr(value),
+    value.length().to_int64(),
+    outs,
+  )
+  let _ = subkey.length() + name.length() + value.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, reg_what(hive, subkey, name))
+}
+
+/// A `REG_DWORD` value (exactly 4 bytes), zero-extended (`0..=0xFFFFFFFF`). Another type is
+/// `Err(OsError(13, ..))`; a missing key or value `Err(NotFound(..))`.
+pub fn reg_get_dword(hive : RegHive, subkey : String, name : String) -> Result[Int64, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_reg_get_dword(
+    hive_code(hive),
+    str_data_ptr(subkey),
+    subkey.length().to_int64(),
+    str_data_ptr(name),
+    name.length().to_int64(),
+    outs,
+  )
+  let _ = subkey.length() + name.length()
+  let (v, stage) = take2(outs)
+  if st != 0 {
+    return Err(error_from(st, v, stage, reg_what(hive, subkey, name)))
+  }
+  Ok(v)
+}
+
+/// Writes `value` (`0..=0xFFFFFFFF`) as `REG_DWORD` (`subkey` is created when missing).
+pub fn reg_set_dword(hive : RegHive, subkey : String, name : String, value : Int64) -> Result[Unit, WinOpsError] {
+  if value < 0L || value > 0xFFFFFFFFL {
+    return Err(WinOpsError::InvalidInput("value must be in 0..=0xFFFFFFFF"))
+  }
+  let outs = outs2()
+  let st = pion_win_ops_reg_set_dword(
+    hive_code(hive),
+    str_data_ptr(subkey),
+    subkey.length().to_int64(),
+    str_data_ptr(name),
+    name.length().to_int64(),
+    value,
+    outs,
+  )
+  let _ = subkey.length() + name.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, reg_what(hive, subkey, name))
+}
+
+/// Deletes one value of `subkey` (`name == ""`: the default value). `Err(NotFound(..))` when the
+/// key or value does not exist.
+pub fn reg_delete_value(hive : RegHive, subkey : String, name : String) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_reg_delete_value(
+    hive_code(hive),
+    str_data_ptr(subkey),
+    subkey.length().to_int64(),
+    str_data_ptr(name),
+    name.length().to_int64(),
+    outs,
+  )
+  let _ = subkey.length() + name.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, reg_what(hive, subkey, name))
+}
+
+/// Deletes `subkey` with every value and subkey below it (`RegDeleteTreeW`). `subkey` must name
+/// a key below the hive: an empty one (or only separators) is refused, so a hive root is never
+/// deleted. `Err(NotFound(..))` when it does not exist.
+pub fn reg_delete_tree(hive : RegHive, subkey : String) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_reg_delete_tree(hive_code(hive), str_data_ptr(subkey), subkey.length().to_int64(), outs)
+  let _ = subkey.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, hive_name(hive) + "\\" + subkey)
+}
+
+/// Tells the shell that file associations changed (`SHChangeNotify(SHCNE_ASSOCCHANGED,
+/// SHCNF_IDLIST, NULL, NULL)`), e.g. after writing a `ProgId` / extension key.
+pub fn shell_notify_assoc_changed() -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_shell_notify_assoc_changed(outs)
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, "")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Waiting for a process
+// ---------------------------------------------------------------------------------------------
+
+/// Waits up to `timeout_ms` (< 0: forever; 0: only check) for process `pid` to exit
+/// (`OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)`; waits past `0xFFFFFFFE` ms
+/// in slices) and returns `Ok(Some(exit code))` (a DWORD as a 32-bit `Int`), or `Ok(None)` while
+/// it still runs. `Err(NotFound(..))` when no such process can be opened. A pid can be reused
+/// once its process ended and every handle to it was closed, so wait on one you know is alive.
+pub fn wait_pid_exit_code(pid : Int, timeout_ms : Int64) -> Result[Option[Int], WinOpsError] {
+  if pid <= 0 {
+    return Err(WinOpsError::InvalidInput("pid must be positive"))
+  }
+  let outs = outs2()
+  let st = pion_win_ops_wait_pid_exit_code(pid, timeout_ms, outs)
+  let (code, stage) = take2(outs)
+  if st == 0 {
+    return Ok(Some(code.to_int()))
+  }
+  if st == E_TIMEOUT {
+    return Ok(None)
+  }
+  Err(error_from(st, code, stage, "process " + pid.to_string()))
 }

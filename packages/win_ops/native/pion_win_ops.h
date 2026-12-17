@@ -8,8 +8,10 @@
 extern "C" {
 #endif
 
-// Cross-platform C11 bridge to two Windows OS primitives, stateless (no handle table, no global
-// state: every call acquires what it needs and releases it before returning):
+// Cross-platform C11 bridge to generic Windows OS primitives. Everything but named mutexes is
+// stateless (no global state: every call acquires what it needs and releases it before
+// returning); named mutexes (v0.2.0) live in a 47-bit generation-checked handle table (see
+// `pion_win_ops_mutex_try_acquire`).
 //
 //   - Authenticode verification of a PE file and the identity of its signer
 //     (`pion_win_ops_verify_authenticode`): `WinVerifyTrust(WINTRUST_ACTION_GENERIC_VERIFY_V2)`
@@ -45,6 +47,12 @@ extern "C" {
 #define PION_WIN_OPS_E_UNTRUSTED (-7)
 #define PION_WIN_OPS_E_OS (-8)
 #define PION_WIN_OPS_E_NOMEM (-9)
+// v0.2.0
+#define PION_WIN_OPS_E_REPARSE_POINT (-10) // out[0] = PION_WIN_OPS_REPARSE_*
+#define PION_WIN_OPS_E_UNSAFE_ACL (-11)    // out[0] = PION_WIN_OPS_ACL_*, out[1] = stage
+#define PION_WIN_OPS_E_NON_LOCAL (-12)     // out[0] = PION_WIN_OPS_NONLOCAL_*, out[1] = drive type
+#define PION_WIN_OPS_E_BAD_HANDLE (-13)    // a named mutex handle that is invalid or already released
+#define PION_WIN_OPS_E_WRONG_THREAD (-14)  // a named mutex released by a thread that does not own it
 
 // Fields named by an INVALID_INPUT reason (`field * 16 + kind`).
 #define PION_WIN_OPS_FIELD_PATH 1
@@ -52,16 +60,30 @@ extern "C" {
 #define PION_WIN_OPS_FIELD_ARGS 3
 #define PION_WIN_OPS_FIELD_DIR 4
 #define PION_WIN_OPS_FIELD_RECORD 5
+#define PION_WIN_OPS_FIELD_NAME 6     // named mutex name
+#define PION_WIN_OPS_FIELD_SUBKEY 7   // registry subkey
+#define PION_WIN_OPS_FIELD_VALUE 8    // registry value name
+#define PION_WIN_OPS_FIELD_DATA 9     // registry string data / DWORD range
+#define PION_WIN_OPS_FIELD_SRC 10     // move_file_ex source
+#define PION_WIN_OPS_FIELD_DST 11     // move_file_ex destination
+#define PION_WIN_OPS_FIELD_OPTION 12  // an enum code (folder, hive, policy), a pid or a flag combination
 
 #define PION_WIN_OPS_BAD_EMPTY 1
 #define PION_WIN_OPS_BAD_NUL 2
 #define PION_WIN_OPS_BAD_UTF8 3
 #define PION_WIN_OPS_BAD_TOO_LONG 4
 #define PION_WIN_OPS_BAD_FORMAT 5
+#define PION_WIN_OPS_BAD_RANGE 6 // a number or enum code out of range, or a refused combination
 
 // Longest path, program, working directory or quoted argument string, in UTF-16 code units
 // without the terminator (the Win32 limit of an extended-length path and of a command line).
 #define PION_WIN_OPS_MAX_UTF16 32767
+
+// Longest named mutex name, in UTF-16 code units without the terminator (MAX_PATH).
+#define PION_WIN_OPS_MAX_MUTEX_NAME 260
+
+// Largest registry string value read, in bytes (larger values are refused, never truncated).
+#define PION_WIN_OPS_MAX_REG_BYTES (1024 * 1024)
 
 // Longest signer text field after conversion to UTF-8, in bytes.
 #define PION_WIN_OPS_MAX_FIELD 65536
@@ -75,6 +97,25 @@ extern "C" {
 #define PION_WIN_OPS_STAGE_PROVIDER 6
 #define PION_WIN_OPS_STAGE_CERT_NAME 7
 #define PION_WIN_OPS_STAGE_CERT_TEXT 8
+#define PION_WIN_OPS_STAGE_KNOWN_FOLDER 9
+#define PION_WIN_OPS_STAGE_CREATE_MUTEX 10
+#define PION_WIN_OPS_STAGE_WAIT_MUTEX 11
+#define PION_WIN_OPS_STAGE_RELEASE_MUTEX 12
+#define PION_WIN_OPS_STAGE_OPEN_PATH 13
+#define PION_WIN_OPS_STAGE_FILE_INFO 14
+#define PION_WIN_OPS_STAGE_FINAL_PATH 15
+#define PION_WIN_OPS_STAGE_QUERY_DOS_DEVICE 16
+#define PION_WIN_OPS_STAGE_SECURITY_INFO 17
+#define PION_WIN_OPS_STAGE_ACL 18
+#define PION_WIN_OPS_STAGE_SECURITY_DESCRIPTOR 19
+#define PION_WIN_OPS_STAGE_CREATE_DIRECTORY 20
+#define PION_WIN_OPS_STAGE_MOVE_FILE 21
+#define PION_WIN_OPS_STAGE_REG_OPEN 22
+#define PION_WIN_OPS_STAGE_REG_QUERY 23
+#define PION_WIN_OPS_STAGE_REG_SET 24
+#define PION_WIN_OPS_STAGE_REG_DELETE 25
+#define PION_WIN_OPS_STAGE_OPEN_PROCESS 26
+#define PION_WIN_OPS_STAGE_TABLE_FULL 27
 
 // Signer record (TLV): repeated `tag:u8 len:u32le value[len]`, each tag exactly once, in order.
 #define PION_WIN_OPS_TAG_SHA1 1
@@ -85,7 +126,8 @@ extern "C" {
 #define PION_WIN_OPS_TAG_COUNTRY 6
 #define PION_WIN_OPS_TAG_SUBJECT 7
 #define PION_WIN_OPS_TAG_TIMESTAMPED 8
-#define PION_WIN_OPS_TAG_COUNT 8
+#define PION_WIN_OPS_TAG_ISSUER_SHA256 9 // "" (chain of one) or 64 lowercase hex digits (v0.2.0)
+#define PION_WIN_OPS_TAG_COUNT 9
 
 // 1 on Windows, 0 elsewhere.
 int32_t pion_win_ops_supported(void);
@@ -145,13 +187,14 @@ void pion_win_ops_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 void pion_win_ops_sha1(const uint8_t *data, size_t len, uint8_t out[20]);
 
 // Builds a signer record from the DER certificate (hashed for tags 1 and 2, lowercase hex), the
-// five UTF-16 text fields (common name, organization, locality, country, subject; NULL = empty)
-// and the timestamp flag. NULL with `*out_status` = INVALID_INPUT (`*out_reason` = RECORD * 16 +
+// five UTF-16 text fields (common name, organization, locality, country, subject; NULL = empty),
+// the timestamp flag and the DER issuer certificate (chain element 1; NULL / 0 = none: tag 9 is
+// empty, otherwise its SHA-256 in lowercase hex). NULL with `*out_status` = INVALID_INPUT (`*out_reason` = RECORD * 16 +
 // kind) when a field is not valid UTF-16, holds a NUL or exceeds PION_WIN_OPS_MAX_FIELD bytes, or
 // NOMEM.
 uint8_t *pion_win_ops_pack_signer(const uint8_t *cert, size_t cert_len, const uint16_t *const fields[5],
-                                  const int64_t units[5], int32_t timestamped, int64_t *out_len, int32_t *out_status,
-                                  int64_t *out_reason);
+                                  const int64_t units[5], int32_t timestamped, const uint8_t *issuer_cert,
+                                  size_t issuer_cert_len, int64_t *out_len, int32_t *out_status, int64_t *out_reason);
 
 // `CRYPT_PROVIDER_SGNR::dwSignerType` of a timestamp countersigner (`SGNR_TYPE_TIMESTAMP`).
 #define PION_WIN_OPS_SGNR_TYPE_TIMESTAMP 0x10u
@@ -180,6 +223,163 @@ void pion_win_ops_classify_wvt(int64_t st, uint32_t le, int32_t *out_status, int
 // -1 = truncated or overlong.
 int32_t pion_win_ops_tlv_next(const uint8_t *buf, int64_t len, int64_t *pos, int32_t *tag, const uint8_t **val,
                               int64_t *val_len);
+
+// ---------------------------------------------------------------------------------------------
+// v0.2.0
+// ---------------------------------------------------------------------------------------------
+//
+// Every entry point below validates its arguments on every platform first (same refusals,
+// `out[0]` = `field * 16 + kind`), then returns `PION_WIN_OPS_E_UNSUPPORTED` off Windows with no
+// side effect. Failures report `out[0]` = the Win32 error / HRESULT and `out[1]` = the stage unless
+// stated otherwise. `out` always holds at least 2 values.
+
+// `IsUserAnAdmin()`: 0 with out[0] = 0 / 1.
+int32_t pion_win_ops_is_admin(int64_t *out);
+
+// Known Folder codes (`SHGetKnownFolderPath`, local GUID copies).
+#define PION_WIN_OPS_FOLDER_PROGRAM_FILES 0
+#define PION_WIN_OPS_FOLDER_PROGRAM_FILES_X64 1
+#define PION_WIN_OPS_FOLDER_PROGRAM_DATA 2
+#define PION_WIN_OPS_FOLDER_LOCAL_APP_DATA 3
+#define PION_WIN_OPS_FOLDER_PROFILE 4
+#define PION_WIN_OPS_FOLDER_DESKTOP 5
+#define PION_WIN_OPS_FOLDER_PROGRAMS 6
+#define PION_WIN_OPS_FOLDER_COMMON_PROGRAMS 7
+#define PION_WIN_OPS_FOLDER_PUBLIC_DESKTOP 8
+#define PION_WIN_OPS_FOLDER_COUNT 9
+
+// The path of a Known Folder as UTF-8 (`*out_len` bytes, NUL-terminated, release with
+// `pion_win_ops_free`), or NULL with `*out_status` < 0. `CoTaskMemFree` runs on every exit.
+uint8_t *pion_win_ops_known_folder(int32_t folder, int64_t *out_len, int32_t *out_status, int64_t *out);
+
+// Named mutexes (`CreateMutexW` + `WaitForSingleObject(0)`), held through a 47-bit
+// generation-checked handle table (`generation << 17 | closing << 16 | inflight` per slot, slots
+// retired instead of wrapping). `name`: required, at most PION_WIN_OPS_MAX_MUTEX_NAME UTF-16 code
+// units (`Global\` / `Local\` prefixes allowed).
+// 0 with out[0] = the handle (> 0) when acquired (also WAIT_ABANDONED), out[0] = 0 when another
+// owner holds it (the OS handle is closed again). The acquiring thread owns it.
+int32_t pion_win_ops_mutex_try_acquire(const uint8_t *name, int64_t name_len, int64_t *out);
+
+// Releases a held mutex: BAD_HANDLE for an invalid / forged / released handle, WRONG_THREAD
+// (out[0] = ERROR_NOT_OWNER = 288) when called from another thread than the owner (the handle
+// stays valid and the owner can still release it). Otherwise `closing` is set under the table
+// lock, in-flight pins drain, and `ReleaseMutex` + `CloseHandle` run outside every lock.
+int32_t pion_win_ops_mutex_release(int64_t handle, int64_t *out);
+
+// Path security (single handle, no TOCTOU).
+#define PION_WIN_OPS_POLICY_ADMIN_ONLY 0
+#define PION_WIN_OPS_POLICY_NON_ADMIN_READ_EXEC 1
+#define PION_WIN_OPS_POLICY_MANAGED_PARENT 2
+
+#define PION_WIN_OPS_MASK_NON_ADMIN_READ_EXEC 0xA01200A9u
+#define PION_WIN_OPS_MASK_MANAGED_PARENT 0xA01201BFu
+
+#define PION_WIN_OPS_ACE_ALLOWED 0u    // ACCESS_ALLOWED_ACE_TYPE
+#define PION_WIN_OPS_ACE_DENIED 1u     // ACCESS_DENIED_ACE_TYPE
+#define PION_WIN_OPS_ACE_INHERIT_ONLY 0x08u
+
+// UNSAFE_ACL reasons (out[0]).
+#define PION_WIN_OPS_ACL_OWNER 1            // no owner, or an owner that is not SYSTEM / Administrators / TrustedInstaller
+#define PION_WIN_OPS_ACL_ACE_TYPE 2         // an ACE that is neither access-allowed nor access-denied
+#define PION_WIN_OPS_ACL_NON_ADMIN_MASK 3   // a non-administrator allow ACE grants more than the policy allows
+#define PION_WIN_OPS_ACL_CREATOR_OWNER 4    // CREATOR OWNER allowed on the object itself (not inherit-only)
+#define PION_WIN_OPS_ACL_NO_DACL 5          // no DACL (everyone has full access)
+#define PION_WIN_OPS_ACL_ACCESS_DENIED 6    // the security descriptor cannot be read
+#define PION_WIN_OPS_ACL_MALFORMED 7        // a malformed ACE / SID, or NULL ACEs with a count
+
+// REPARSE_POINT reasons (out[0]).
+#define PION_WIN_OPS_REPARSE_LINK 1         // FILE_ATTRIBUTE_REPARSE_POINT (symbolic link, junction, mount point)
+#define PION_WIN_OPS_REPARSE_NOT_DIRECTORY 2 // a directory was required
+
+// NON_LOCAL reasons (out[0]).
+#define PION_WIN_OPS_NONLOCAL_PATH 1        // the final path is not `\\?\X:\...` (UNC, volume GUID, ...)
+#define PION_WIN_OPS_NONLOCAL_DRIVE_TYPE 2  // GetDriveTypeW != DRIVE_FIXED (out[1] = the type)
+#define PION_WIN_OPS_NONLOCAL_REDIRECTOR 3  // QueryDosDeviceW names a network redirector
+
+typedef struct pion_win_ops_ace_info {
+    const char *sid;  // string SID ("S-1-5-32-544"); may be NULL for ACE types other than ALLOWED
+    uint32_t type;    // ACE_HEADER.AceType
+    uint32_t flags;   // ACE_HEADER.AceFlags
+    uint32_t mask;    // ACCESS_MASK
+} pion_win_ops_ace_info_t;
+
+// 1 when `final_utf8` (a `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` result) is `\\?\X:\...` with an
+// ASCII letter X (`out_drive` = `X:\` upper-case, NUL-terminated), 0 otherwise (UNC, volume GUID,
+// device paths, too short). Pure.
+int32_t pion_win_ops_is_local_final_path(const uint8_t *final_utf8, int64_t len, char out_drive[4]);
+
+// 1 when the first string of a `QueryDosDeviceW` result names a network redirector (case
+// insensitive prefixes `\Device\Mup`, `\Device\LanmanRedirector`, `\Device\WebDavRedirector`,
+// `\??\UNC\`). Pure.
+int32_t pion_win_ops_is_network_dos_device(const uint8_t *dos_utf8, int64_t len);
+
+// 1 for SYSTEM, Administrators and TrustedInstaller (case insensitive string SIDs). Pure.
+int32_t pion_win_ops_is_admin_sid(const char *sid);
+
+// Checks an owner and DACL against a policy: 0, or a PION_WIN_OPS_ACL_* reason. Pure.
+int32_t pion_win_ops_check_acl_policy(const char *owner_sid, const pion_win_ops_ace_info_t *aces, size_t count,
+                                      int32_t policy);
+
+// Opens `path` once (`READ_CONTROL`, `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`)
+// and checks through that handle: no reparse point, a directory when `require_dir`, a final
+// path on a local fixed drive that no redirector serves, and the owner / DACL against `policy`.
+int32_t pion_win_ops_verify_path_security(const uint8_t *path, int64_t path_len, int32_t require_dir,
+                                          int32_t policy, int64_t *out);
+
+// Creates `path` with owner Administrators and a protected DACL granting SYSTEM and
+// Administrators full control (inherited), or takes an existing one; then verifies it with
+// ADMIN_ONLY (an existing directory is never trusted unchecked).
+int32_t pion_win_ops_ensure_admin_only_dir(const uint8_t *path, int64_t path_len, int64_t *out);
+
+// `MoveFileExW`: `dst` empty only with `delay_until_reboot` (delete at reboot, never combined with
+// `replace_existing`). Flags: DELAY_UNTIL_REBOOT or WRITE_THROUGH, plus REPLACE_EXISTING.
+int32_t pion_win_ops_move_file_ex(const uint8_t *src, int64_t src_len, const uint8_t *dst, int64_t dst_len,
+                                  int32_t replace_existing, int32_t delay_until_reboot, int64_t *out);
+
+// Registry (`hive`: 0 = HKEY_LOCAL_MACHINE, 1 = HKEY_CURRENT_USER). `subkey` required, `name`
+// "" = the default value. A missing key or value is NOT_FOUND.
+#define PION_WIN_OPS_HIVE_LOCAL_MACHINE 0
+#define PION_WIN_OPS_HIVE_CURRENT_USER 1
+
+// REG_SZ / REG_EXPAND_SZ (not expanded) as UTF-8, at most PION_WIN_OPS_MAX_REG_BYTES; other
+// types are OS with ERROR_INVALID_DATA.
+uint8_t *pion_win_ops_reg_get_string(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                                     int64_t name_len, int64_t *out_len, int32_t *out_status, int64_t *out);
+int32_t pion_win_ops_reg_set_string(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                                    int64_t name_len, const uint8_t *value, int64_t value_len, int64_t *out);
+// REG_DWORD (exactly 4 bytes): out[0] = the value, zero-extended.
+int32_t pion_win_ops_reg_get_dword(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                                   int64_t name_len, int64_t *out);
+// `value` in 0..=0xFFFFFFFF.
+int32_t pion_win_ops_reg_set_dword(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                                   int64_t name_len, int64_t value, int64_t *out);
+int32_t pion_win_ops_reg_delete_value(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                                      int64_t name_len, int64_t *out);
+// `RegDeleteTreeW(hive, subkey)`: `subkey` must be non-empty (a hive root is never deleted).
+int32_t pion_win_ops_reg_delete_tree(int32_t hive, const uint8_t *subkey, int64_t subkey_len, int64_t *out);
+
+// `SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL)`.
+int32_t pion_win_ops_shell_notify_assoc_changed(int64_t *out);
+
+// Waits for process `pid` (> 0) up to `timeout_ms` (< 0: forever, waits taken in slices of at
+// most 0xFFFFFFFE ms): 0 with out[0] = the exit code (a DWORD, zero-extended), TIMEOUT while it
+// still runs, NOT_FOUND when no such process can be opened (ERROR_INVALID_PARAMETER).
+int32_t pion_win_ops_wait_pid_exit_code(int32_t pid, int64_t timeout_ms, int64_t *out);
+
+#ifdef PION_WIN_OPS_TESTING
+// Test builds only (`scripts/c-suite.sh`): the named mutex handle table on every platform, with
+// opaque fake OS handles and explicit thread ids.
+int64_t pion_win_ops_test_mutex_register(uintptr_t os_handle, uint64_t owner_tid);
+// Pins a handle (as an operation in flight would): 0 or BAD_HANDLE.
+int32_t pion_win_ops_test_mutex_pin(int64_t handle);
+void pion_win_ops_test_mutex_unpin(int64_t handle);
+// Releases as thread `tid`: 0 with `*out_os` = the OS handle that would be released and closed,
+// BAD_HANDLE, WRONG_THREAD or E_TIMEOUT-free blocking until pins drain.
+int32_t pion_win_ops_test_mutex_release(int64_t handle, uint64_t tid, uintptr_t *out_os);
+// Forces the generation counter of a slot (to test retirement); returns 0 or -1 for a bad index.
+int32_t pion_win_ops_test_mutex_set_slot_gen(uint32_t slot, uint64_t gen);
+#define PION_WIN_OPS_MUTEX_SLOTS_FOR_TESTS 1024u
+#endif
 
 #ifdef __cplusplus
 }

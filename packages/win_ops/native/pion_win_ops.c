@@ -1,11 +1,19 @@
 // Cross-platform C11 bridge to generic Windows OS primitives (see pion_win_ops.h): Authenticode
 // verification with the verified signer's identity, UAC-elevated runs with exit codes, and the
 // portable pieces they rest on (strict UTF-8 <-> UTF-16, SHA-1 / SHA-256, `CommandLineToArgvW`
-// quoting, the signer record). Stateless: no global mutable state, no locks, every buffer is
-// owned by exactly one call.
+// quoting, the signer record); v0.2.0 adds administrator checks, Known Folders, named mutexes,
+// single-handle path security checks, `MoveFileExW`, basic registry access, association change
+// notification and waiting for a process by id. Every buffer is owned by exactly one call; the
+// only global mutable state is the named mutex handle table (`g_table_lock`, Windows and C test
+// builds only).
+
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0601 // Windows 7
+#endif
 
 #include "pion_win_ops.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +24,13 @@
 #include <wintrust.h>
 #include <softpub.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <objbase.h>
+#include <sddl.h>
+#include <aclapi.h>
 _Static_assert(sizeof(wchar_t) == sizeof(uint16_t), "UTF-16 wchar_t");
+#elif defined(PION_WIN_OPS_TESTING)
+#include <pthread.h> // the named mutex table, exercised by the C tests off Windows
 #endif
 
 int32_t pion_win_ops_supported(void) {
@@ -523,19 +537,20 @@ static void to_hex(const uint8_t *d, size_t n, char *out) {
 }
 
 uint8_t *pion_win_ops_pack_signer(const uint8_t *cert, size_t cert_len, const uint16_t *const fields[5],
-                                  const int64_t units[5], int32_t timestamped, int64_t *out_len, int32_t *out_status,
-                                  int64_t *out_reason) {
+                                  const int64_t units[5], int32_t timestamped, const uint8_t *issuer_cert,
+                                  size_t issuer_cert_len, int64_t *out_len, int32_t *out_status, int64_t *out_reason) {
     *out_len = 0;
     *out_reason = 0;
     *out_status = PION_WIN_OPS_E_INVALID_INPUT;
-    if (cert == NULL && cert_len > 0) {
+    if ((cert == NULL && cert_len > 0) || (issuer_cert == NULL && issuer_cert_len > 0)) {
         *out_reason = PION_WIN_OPS_FIELD_RECORD * 16 + PION_WIN_OPS_BAD_FORMAT;
         return NULL;
     }
+    int has_issuer = issuer_cert != NULL && issuer_cert_len > 0;
     uint8_t *text[5] = {NULL, NULL, NULL, NULL, NULL};
     int64_t text_len[5] = {0, 0, 0, 0, 0};
     uint8_t *result = NULL;
-    size_t total = (5 + 40) + (5 + 64) + (5 + 1);
+    size_t total = (5 + 40) + (5 + 64) + (5 + 1) + (5 + (has_issuer ? 64 : 0));
     for (int i = 0; i < 5; i++) {
         int32_t kind = 0;
         if (units[i] > PION_WIN_OPS_MAX_FIELD) {
@@ -576,6 +591,15 @@ uint8_t *pion_win_ops_pack_signer(const uint8_t *cert, size_t cert_len, const ui
     }
     uint8_t stamp = timestamped ? 1 : 0;
     rec_put(&r, PION_WIN_OPS_TAG_TIMESTAMPED, &stamp, 1);
+    if (has_issuer) {
+        uint8_t di[32];
+        char hi[64];
+        pion_win_ops_sha256(issuer_cert, issuer_cert_len, di);
+        to_hex(di, 32, hi);
+        rec_put(&r, PION_WIN_OPS_TAG_ISSUER_SHA256, hi, 64);
+    } else {
+        rec_put(&r, PION_WIN_OPS_TAG_ISSUER_SHA256, NULL, 0);
+    }
     result = r.data;
     *out_len = (int64_t)r.len;
     *out_status = PION_WIN_OPS_OK;
@@ -698,6 +722,23 @@ static wchar_t *wide(const uint8_t *s, int64_t len) {
     return (wchar_t *)pion_win_ops_utf8_to_utf16(s, len, &units, &kind);
 }
 
+// `WaitForSingleObject` for `timeout_ms` (< 0: INFINITE). Waits past 0xFFFFFFFE ms go in slices:
+// 0xFFFFFFFF would mean INFINITE.
+static DWORD wait_sliced(HANDLE h, int64_t timeout_ms) {
+    if (timeout_ms < 0) {
+        return WaitForSingleObject(h, INFINITE);
+    }
+    int64_t remaining = timeout_ms;
+    for (;;) {
+        DWORD slice = remaining > 0xFFFFFFFELL ? 0xFFFFFFFEu : (DWORD)remaining;
+        DWORD wr = WaitForSingleObject(h, slice);
+        remaining -= (int64_t)slice;
+        if (wr != WAIT_TIMEOUT || remaining <= 0) {
+            return wr;
+        }
+    }
+}
+
 // One subject attribute (`CertGetNameStringW(CERT_NAME_ATTR_TYPE)`), "" when absent: two calls,
 // the first sizing the buffer, so nothing is ever truncated. 0, or a Win32 error.
 static DWORD cert_attr(PCCERT_CONTEXT cert, const char *oid, uint16_t **out, int64_t *units) {
@@ -783,10 +824,20 @@ static uint8_t *signer_from_state(HANDLE state, int64_t *out_len, int32_t *out_s
         out[0] = (int64_t)err;
         out[1] = PION_WIN_OPS_STAGE_CERT_NAME;
     } else {
+        // The issuer: chain element 1 of the same verified state (none for a chain of one).
+        const uint8_t *issuer = NULL;
+        size_t issuer_len = 0;
+        if (sg->csCertChain >= 2) {
+            CRYPT_PROVIDER_CERT *ic = WTHelperGetProvCertFromChain(sg, 1);
+            if (ic != NULL && ic->pCert != NULL && ic->pCert->pbCertEncoded != NULL && ic->pCert->cbCertEncoded > 0) {
+                issuer = ic->pCert->pbCertEncoded;
+                issuer_len = ic->pCert->cbCertEncoded;
+            }
+        }
         const uint16_t *const cf[5] = {fields[0], fields[1], fields[2], fields[3], fields[4]};
         int64_t reason = 0;
-        rec = pion_win_ops_pack_signer(cert->pbCertEncoded, cert->cbCertEncoded, cf, units, timestamped, out_len,
-                                       out_status, &reason);
+        rec = pion_win_ops_pack_signer(cert->pbCertEncoded, cert->cbCertEncoded, cf, units, timestamped, issuer,
+                                       issuer_len, out_len, out_status, &reason);
         if (rec == NULL && *out_status == PION_WIN_OPS_E_INVALID_INPUT) {
             out[0] = reason; // FIELD_RECORD: a name the bridge refuses to pass on
             out[1] = PION_WIN_OPS_STAGE_CERT_TEXT;
@@ -926,21 +977,7 @@ int32_t pion_win_ops_run_elevated(const uint8_t *exe, int64_t exe_len, const uin
         out[1] = PION_WIN_OPS_STAGE_NO_PROCESS;
         goto done;
     }
-    DWORD wr;
-    if (timeout_ms < 0) {
-        wr = WaitForSingleObject(sei.hProcess, INFINITE);
-    } else {
-        // Waits past 0xFFFFFFFE ms go in slices: 0xFFFFFFFF would mean INFINITE.
-        int64_t remaining = timeout_ms;
-        for (;;) {
-            DWORD slice = remaining > 0xFFFFFFFELL ? 0xFFFFFFFEu : (DWORD)remaining;
-            wr = WaitForSingleObject(sei.hProcess, slice);
-            remaining -= (int64_t)slice;
-            if (wr != WAIT_TIMEOUT || remaining <= 0) {
-                break;
-            }
-        }
-    }
+    DWORD wr = wait_sliced(sei.hProcess, timeout_ms);
     if (wr == WAIT_OBJECT_0) {
         DWORD code = 0;
         if (GetExitCodeProcess(sei.hProcess, &code)) {
@@ -963,5 +1000,1317 @@ done:
     free(w_params);
     free(w_dir);
     return status;
+#endif
+}
+
+// =============================================================================================
+// v0.2.0
+// =============================================================================================
+
+static int32_t refuse(int64_t *out, int32_t field, int32_t kind) {
+    out[0] = (int64_t)field * 16 + kind;
+    out[1] = 0;
+    return PION_WIN_OPS_E_INVALID_INPUT;
+}
+
+static void clear_out(int64_t *out) {
+    out[0] = 0;
+    out[1] = 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure checks: final paths, DOS devices, SIDs and ACL policies
+// ---------------------------------------------------------------------------------------------
+
+static int ascii_upper(int c) {
+    return (c >= 'a' && c <= 'z') ? c - 'a' + 'A' : c;
+}
+
+static int ascii_letter(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+// Case-insensitive (ASCII) prefix test.
+static int has_prefix_ci(const uint8_t *s, size_t n, const char *prefix) {
+    size_t k = strlen(prefix);
+    if (n < k) {
+        return 0;
+    }
+    for (size_t i = 0; i < k; i++) {
+        if (ascii_upper(s[i]) != ascii_upper((unsigned char)prefix[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int32_t pion_win_ops_is_local_final_path(const uint8_t *final_utf8, int64_t len, char out_drive[4]) {
+    if (out_drive != NULL) {
+        out_drive[0] = 0;
+    }
+    if (final_utf8 == NULL || len < 7) {
+        return 0;
+    }
+    const uint8_t *p = final_utf8;
+    // \\?\X:\ (7 bytes); `\\?\UNC\` and `\\?\Volume{...}` fail the letter / colon test.
+    if (p[0] != '\\' || p[1] != '\\' || p[2] != '?' || p[3] != '\\' || !ascii_letter(p[4]) || p[5] != ':' ||
+        p[6] != '\\') {
+        return 0;
+    }
+    for (int64_t i = 0; i < len; i++) {
+        if (p[i] == 0) {
+            return 0;
+        }
+    }
+    if (out_drive != NULL) {
+        out_drive[0] = (char)ascii_upper(p[4]);
+        out_drive[1] = ':';
+        out_drive[2] = '\\';
+        out_drive[3] = 0;
+    }
+    return 1;
+}
+
+int32_t pion_win_ops_is_network_dos_device(const uint8_t *dos_utf8, int64_t len) {
+    if (dos_utf8 == NULL || len <= 0) {
+        return 0;
+    }
+    // The first string of a multi-sz result.
+    size_t n = 0;
+    while (n < (size_t)len && dos_utf8[n] != 0) {
+        n++;
+    }
+    static const char *const prefixes[] = {"\\Device\\Mup", "\\Device\\LanmanRedirector", "\\Device\\WebDavRedirector",
+                                           "\\??\\UNC\\"};
+    for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++) {
+        size_t k = strlen(prefixes[i]);
+        // `\Device\Mup` must end there or continue with a separator (not `\Device\MupX`).
+        if (has_prefix_ci(dos_utf8, n, prefixes[i]) &&
+            (prefixes[i][k - 1] == '\\' || n == k || dos_utf8[k] == '\\' || dos_utf8[k] == ';')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int str_eq_ci(const char *a, const char *b) {
+    for (;; a++, b++) {
+        if (ascii_upper((unsigned char)*a) != ascii_upper((unsigned char)*b)) {
+            return 0;
+        }
+        if (*a == 0) {
+            return 1;
+        }
+    }
+}
+
+#define SID_SYSTEM "S-1-5-18"
+#define SID_ADMINISTRATORS "S-1-5-32-544"
+#define SID_TRUSTED_INSTALLER "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+#define SID_CREATOR_OWNER "S-1-3-0"
+
+int32_t pion_win_ops_is_admin_sid(const char *sid) {
+    if (sid == NULL) {
+        return 0;
+    }
+    return str_eq_ci(sid, SID_SYSTEM) || str_eq_ci(sid, SID_ADMINISTRATORS) || str_eq_ci(sid, SID_TRUSTED_INSTALLER);
+}
+
+int32_t pion_win_ops_check_acl_policy(const char *owner_sid, const pion_win_ops_ace_info_t *aces, size_t count,
+                                      int32_t policy) {
+    uint32_t allowed;
+    if (policy == PION_WIN_OPS_POLICY_ADMIN_ONLY) {
+        allowed = 0;
+    } else if (policy == PION_WIN_OPS_POLICY_NON_ADMIN_READ_EXEC) {
+        allowed = PION_WIN_OPS_MASK_NON_ADMIN_READ_EXEC;
+    } else if (policy == PION_WIN_OPS_POLICY_MANAGED_PARENT) {
+        allowed = PION_WIN_OPS_MASK_MANAGED_PARENT;
+    } else {
+        return PION_WIN_OPS_ACL_MALFORMED;
+    }
+    if (!pion_win_ops_is_admin_sid(owner_sid)) {
+        return PION_WIN_OPS_ACL_OWNER;
+    }
+    if (aces == NULL && count > 0) {
+        return PION_WIN_OPS_ACL_MALFORMED;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const pion_win_ops_ace_info_t *a = &aces[i];
+        if (a->type == PION_WIN_OPS_ACE_DENIED) {
+            continue; // a deny ACE only takes access away
+        }
+        if (a->type != PION_WIN_OPS_ACE_ALLOWED) {
+            return PION_WIN_OPS_ACL_ACE_TYPE; // object, callback, compound or unknown ACEs
+        }
+        if (policy == PION_WIN_OPS_POLICY_MANAGED_PARENT && (a->flags & PION_WIN_OPS_ACE_INHERIT_ONLY) != 0) {
+            continue; // applies to children only
+        }
+        if (a->sid == NULL) {
+            return PION_WIN_OPS_ACL_MALFORMED;
+        }
+        if (pion_win_ops_is_admin_sid(a->sid)) {
+            continue;
+        }
+        if (policy == PION_WIN_OPS_POLICY_NON_ADMIN_READ_EXEC && str_eq_ci(a->sid, SID_CREATOR_OWNER)) {
+            if ((a->flags & PION_WIN_OPS_ACE_INHERIT_ONLY) != 0) {
+                continue;
+            }
+            return PION_WIN_OPS_ACL_CREATOR_OWNER;
+        }
+        if ((a->mask & ~allowed) != 0) {
+            return PION_WIN_OPS_ACL_NON_ADMIN_MASK;
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Named mutex handle table (Windows, and C test builds on every platform)
+// ---------------------------------------------------------------------------------------------
+//
+// Handles are `generation << 16 | (slot + 1)`; each slot carries one atomic word
+// `generation << 17 | closing << 16 | inflight` (the fs_ops model). `release` checks the handle
+// and the owning thread under `g_table_lock`, sets `closing`, waits on `g_table_cond` until
+// `inflight` drains, detaches the OS handle, then releases / closes it outside every lock and
+// finally frees the slot (retired once its generation is exhausted, never wrapped).
+
+#if defined(_WIN32) || defined(PION_WIN_OPS_TESTING)
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MX_MAYBE_UNUSED __attribute__((unused))
+#else
+#define MX_MAYBE_UNUSED
+#endif
+
+#if defined(_WIN32)
+typedef SRWLOCK mx_lock_t;
+typedef CONDITION_VARIABLE mx_cond_t;
+#define MX_LOCK_INIT SRWLOCK_INIT
+#define MX_COND_INIT CONDITION_VARIABLE_INIT
+static void mx_lock(mx_lock_t *l) { AcquireSRWLockExclusive(l); }
+static void mx_unlock(mx_lock_t *l) { ReleaseSRWLockExclusive(l); }
+static void mx_cond_wait(mx_cond_t *c, mx_lock_t *l) { SleepConditionVariableSRW(c, l, INFINITE, 0); }
+MX_MAYBE_UNUSED static void mx_cond_broadcast(mx_cond_t *c) { WakeAllConditionVariable(c); }
+#else
+typedef pthread_mutex_t mx_lock_t;
+typedef pthread_cond_t mx_cond_t;
+#define MX_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+#define MX_COND_INIT PTHREAD_COND_INITIALIZER
+static void mx_lock(mx_lock_t *l) { pthread_mutex_lock(l); }
+static void mx_unlock(mx_lock_t *l) { pthread_mutex_unlock(l); }
+static void mx_cond_wait(mx_cond_t *c, mx_lock_t *l) { pthread_cond_wait(c, l); }
+MX_MAYBE_UNUSED static void mx_cond_broadcast(mx_cond_t *c) { pthread_cond_broadcast(c); }
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+static uint64_t mx_load(volatile uint64_t *p) { return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0); }
+static void mx_store(volatile uint64_t *p, uint64_t v) { InterlockedExchange64((volatile LONG64 *)p, (LONG64)v); }
+static int mx_cas(volatile uint64_t *p, uint64_t *expected, uint64_t desired) {
+    LONG64 prev = InterlockedCompareExchange64((volatile LONG64 *)p, (LONG64)desired, (LONG64)*expected);
+    if ((uint64_t)prev == *expected) {
+        return 1;
+    }
+    *expected = (uint64_t)prev;
+    return 0;
+}
+MX_MAYBE_UNUSED static uint64_t mx_fetch_sub(volatile uint64_t *p, uint64_t v) {
+    return (uint64_t)InterlockedExchangeAdd64((volatile LONG64 *)p, -(LONG64)v);
+}
+#else
+static uint64_t mx_load(volatile uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static void mx_store(volatile uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static int mx_cas(volatile uint64_t *p, uint64_t *expected, uint64_t desired) {
+    return __atomic_compare_exchange_n(p, expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+MX_MAYBE_UNUSED static uint64_t mx_fetch_sub(volatile uint64_t *p, uint64_t v) { return __atomic_fetch_sub(p, v, __ATOMIC_ACQ_REL); }
+#endif
+
+#define MX_SLOTS 1024u
+#define MX_MAX_GEN (((uint64_t)1u << 47) - 1u)
+#define MX_CLOSING ((uint64_t)1u << 16)
+#define MX_INFLIGHT ((uint64_t)0xFFFFu)
+#define MX_GEN_SHIFT 17
+
+typedef struct {
+    volatile uint64_t state; // generation << 17 | closing << 16 | inflight
+    uintptr_t os;            // the OS mutex handle (g_table_lock)
+    uint64_t owner_tid;      // the acquiring thread (fixed while the generation lives)
+    uint64_t gen;            // last generation handed out (g_table_lock)
+    uint8_t in_use;          // g_table_lock
+    uint8_t retired;         // g_table_lock
+} mx_slot_t;
+
+static mx_lock_t g_table_lock = MX_LOCK_INIT;
+static mx_cond_t g_table_cond = MX_COND_INIT;
+static mx_slot_t g_mx[MX_SLOTS];
+static uint32_t g_mx_hint = 0;
+
+static int mx_decode(int64_t h, uint32_t *slot, uint64_t *gen) {
+    if (h <= 0) {
+        return 0;
+    }
+    uint64_t u = (uint64_t)h;
+    uint32_t raw = (uint32_t)(u & 0xFFFFu);
+    uint64_t g = u >> 16;
+    if (raw == 0 || raw > MX_SLOTS || g == 0 || g > MX_MAX_GEN) {
+        return 0;
+    }
+    *slot = raw - 1u;
+    *gen = g;
+    return 1;
+}
+
+// Publishes an acquired OS mutex; 0 when the table is full (the caller releases it).
+static int64_t mx_register(uintptr_t os, uint64_t owner_tid) {
+    int64_t handle = 0;
+    mx_lock(&g_table_lock);
+    for (uint32_t n = 0; n < MX_SLOTS; n++) {
+        uint32_t i = (g_mx_hint + n) % MX_SLOTS;
+        mx_slot_t *s = &g_mx[i];
+        if (s->in_use || s->retired) {
+            continue;
+        }
+        uint64_t gen = s->gen + 1u;
+        s->gen = gen;
+        s->os = os;
+        s->owner_tid = owner_tid;
+        s->in_use = 1;
+        mx_store(&s->state, gen << MX_GEN_SHIFT);
+        handle = (int64_t)((gen << 16) | (uint64_t)(i + 1u));
+        g_mx_hint = (i + 1u) % MX_SLOTS;
+        break;
+    }
+    mx_unlock(&g_table_lock);
+    return handle;
+}
+
+// First half of a release: validates the handle and the owner, marks it closing, drains pins
+// and detaches the OS handle. The slot stays in use (closing) until `mx_finish`.
+static int32_t mx_begin_release(int64_t h, uint64_t tid, uint32_t *out_slot, uintptr_t *out_os) {
+    uint32_t idx = 0;
+    uint64_t gen = 0;
+    if (!mx_decode(h, &idx, &gen)) {
+        return PION_WIN_OPS_E_BAD_HANDLE;
+    }
+    mx_slot_t *s = &g_mx[idx];
+    mx_lock(&g_table_lock);
+    uint64_t st = mx_load(&s->state);
+    for (;;) {
+        if (!s->in_use || (st >> MX_GEN_SHIFT) != gen || (st & MX_CLOSING) != 0) {
+            mx_unlock(&g_table_lock);
+            return PION_WIN_OPS_E_BAD_HANDLE;
+        }
+        if (s->owner_tid != tid) {
+            // Never marked closing: the owner can still release it.
+            mx_unlock(&g_table_lock);
+            return PION_WIN_OPS_E_WRONG_THREAD;
+        }
+        if (mx_cas(&s->state, &st, st | MX_CLOSING)) {
+            break;
+        }
+    }
+    while ((mx_load(&s->state) & MX_INFLIGHT) != 0) {
+        mx_cond_wait(&g_table_cond, &g_table_lock);
+    }
+    *out_os = s->os;
+    s->os = 0;
+    mx_unlock(&g_table_lock);
+    *out_slot = idx;
+    return PION_WIN_OPS_OK;
+}
+
+static void mx_finish(uint32_t idx) {
+    mx_slot_t *s = &g_mx[idx];
+    mx_lock(&g_table_lock);
+    s->in_use = 0;
+    if (s->gen >= MX_MAX_GEN) {
+        s->retired = 1;
+    } else if (idx < g_mx_hint) {
+        g_mx_hint = idx;
+    }
+    mx_unlock(&g_table_lock);
+}
+
+// Pins a live handle (one CAS), as an operation in flight on the mutex does; `release` drains
+// every pin before it releases the OS handle. Only the C test hooks pin today.
+MX_MAYBE_UNUSED static mx_slot_t *mx_pin(int64_t h) {
+    uint32_t idx = 0;
+    uint64_t gen = 0;
+    if (!mx_decode(h, &idx, &gen)) {
+        return NULL;
+    }
+    mx_slot_t *s = &g_mx[idx];
+    uint64_t st = mx_load(&s->state);
+    for (;;) {
+        if ((st >> MX_GEN_SHIFT) != gen || (st & MX_CLOSING) != 0 || (st & MX_INFLIGHT) == MX_INFLIGHT) {
+            return NULL;
+        }
+        if (mx_cas(&s->state, &st, st + 1u)) {
+            return s;
+        }
+    }
+}
+
+MX_MAYBE_UNUSED static void mx_unpin(mx_slot_t *s) {
+    uint64_t prev = mx_fetch_sub(&s->state, 1u);
+    if ((prev & MX_CLOSING) != 0 && (prev & MX_INFLIGHT) == 1u) {
+        // The releaser re-reads `inflight` under g_table_lock before waiting.
+        mx_lock(&g_table_lock);
+        mx_cond_broadcast(&g_table_cond);
+        mx_unlock(&g_table_lock);
+    }
+}
+
+#ifdef PION_WIN_OPS_TESTING
+int64_t pion_win_ops_test_mutex_register(uintptr_t os_handle, uint64_t owner_tid) {
+    return mx_register(os_handle, owner_tid);
+}
+
+int32_t pion_win_ops_test_mutex_pin(int64_t handle) {
+    return mx_pin(handle) != NULL ? PION_WIN_OPS_OK : PION_WIN_OPS_E_BAD_HANDLE;
+}
+
+void pion_win_ops_test_mutex_unpin(int64_t handle) {
+    uint32_t idx = 0;
+    uint64_t gen = 0;
+    if (mx_decode(handle, &idx, &gen)) {
+        mx_unpin(&g_mx[idx]);
+    }
+}
+
+int32_t pion_win_ops_test_mutex_release(int64_t handle, uint64_t tid, uintptr_t *out_os) {
+    uint32_t idx = 0;
+    *out_os = 0;
+    int32_t st = mx_begin_release(handle, tid, &idx, out_os);
+    if (st == PION_WIN_OPS_OK) {
+        mx_finish(idx);
+    }
+    return st;
+}
+
+int32_t pion_win_ops_test_mutex_set_slot_gen(uint32_t slot, uint64_t gen) {
+    if (slot >= MX_SLOTS || gen >= MX_MAX_GEN) {
+        return -1;
+    }
+    mx_lock(&g_table_lock);
+    int32_t rc = -1;
+    if (!g_mx[slot].in_use) {
+        g_mx[slot].gen = gen;
+        g_mx[slot].retired = 0;
+        rc = 0;
+    }
+    mx_unlock(&g_table_lock);
+    return rc;
+}
+#endif // PION_WIN_OPS_TESTING
+
+#endif // _WIN32 || PION_WIN_OPS_TESTING
+
+// ---------------------------------------------------------------------------------------------
+// Windows helpers
+// ---------------------------------------------------------------------------------------------
+
+#if defined(_WIN32)
+
+static int32_t os_fail(int64_t *out, DWORD err, int32_t stage) {
+    out[0] = (int64_t)err;
+    out[1] = stage;
+    if (err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_OUTOFMEMORY) {
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    return win32_missing(err) ? PION_WIN_OPS_E_NOT_FOUND : PION_WIN_OPS_E_OS;
+}
+
+// Strict UTF-16 -> UTF-8 of `n` units; NULL with `*status` set (OS ERROR_INVALID_DATA for text
+// the bridge refuses: lone surrogates, NUL).
+static uint8_t *narrow(const wchar_t *w, size_t n, int64_t *out_len, int32_t *status, int64_t *out, int32_t stage) {
+    int32_t kind = 0;
+    uint8_t *s = pion_win_ops_utf16_to_utf8((const uint16_t *)w, (int64_t)n, out_len, &kind);
+    if (s == NULL) {
+        if (kind == 0) {
+            *status = PION_WIN_OPS_E_NOMEM;
+        } else {
+            *status = PION_WIN_OPS_E_OS;
+            out[0] = ERROR_INVALID_DATA;
+            out[1] = stage;
+        }
+    }
+    return s;
+}
+
+static HKEY hive_root(int32_t hive) {
+    return hive == PION_WIN_OPS_HIVE_LOCAL_MACHINE ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+}
+
+#endif // _WIN32
+
+// ---------------------------------------------------------------------------------------------
+// is_admin, known_folder
+// ---------------------------------------------------------------------------------------------
+
+int32_t pion_win_ops_is_admin(int64_t *out) {
+    clear_out(out);
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    out[0] = IsUserAnAdmin() ? 1 : 0;
+    return PION_WIN_OPS_OK;
+#endif
+}
+
+#if defined(_WIN32)
+// Local copies of the Known Folder IDs (no `uuid` import library), in PION_WIN_OPS_FOLDER_* order.
+static const GUID PION_WIN_OPS_FOLDER_IDS[PION_WIN_OPS_FOLDER_COUNT] = {
+    {0x905E63B6, 0xC1BF, 0x494E, {0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A}}, // ProgramFiles
+    {0x6D809377, 0x6AF0, 0x444B, {0x89, 0x57, 0xA3, 0x77, 0x3F, 0x02, 0x20, 0x0E}}, // ProgramFilesX64
+    {0x62AB5D82, 0xFDC1, 0x4DC3, {0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97}}, // ProgramData
+    {0xF1B32785, 0x6FBA, 0x4FCF, {0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91}}, // LocalAppData
+    {0x5E6C858F, 0x0E22, 0x4760, {0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73}}, // Profile
+    {0xB4BFCC3A, 0xDB2C, 0x424C, {0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41}}, // Desktop
+    {0xA77F5D77, 0x2E2B, 0x44C3, {0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51}}, // Programs
+    {0x0139D44E, 0x6AFE, 0x49F2, {0x86, 0x90, 0x3D, 0xAF, 0xCA, 0xE6, 0xFF, 0xB8}}, // CommonPrograms
+    {0xC4AA340D, 0xF20F, 0x4863, {0xAF, 0xEF, 0xF8, 0x7E, 0xF2, 0xE6, 0xBA, 0x25}}, // PublicDesktop
+};
+#endif
+
+uint8_t *pion_win_ops_known_folder(int32_t folder, int64_t *out_len, int32_t *out_status, int64_t *out) {
+    *out_len = 0;
+    clear_out(out);
+    if (folder < 0 || folder >= PION_WIN_OPS_FOLDER_COUNT) {
+        *out_status = refuse(out, PION_WIN_OPS_FIELD_OPTION, PION_WIN_OPS_BAD_RANGE);
+        return NULL;
+    }
+#if !defined(_WIN32)
+    *out_status = PION_WIN_OPS_E_UNSUPPORTED;
+    return NULL;
+#else
+    PWSTR w = NULL;
+    HRESULT hr = SHGetKnownFolderPath(&PION_WIN_OPS_FOLDER_IDS[folder], 0, NULL, &w);
+    uint8_t *s = NULL;
+    if (FAILED(hr) || w == NULL) {
+        uint32_t code = (uint32_t)hr;
+        out[0] = sext32(code);
+        out[1] = PION_WIN_OPS_STAGE_KNOWN_FOLDER;
+        *out_status = win32_missing(code) ? PION_WIN_OPS_E_NOT_FOUND : PION_WIN_OPS_E_OS;
+    } else {
+        *out_status = PION_WIN_OPS_OK;
+        s = narrow(w, wcslen(w), out_len, out_status, out, PION_WIN_OPS_STAGE_KNOWN_FOLDER);
+    }
+    if (w != NULL) {
+        CoTaskMemFree(w);
+    }
+    return s;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// Named mutexes
+// ---------------------------------------------------------------------------------------------
+
+int32_t pion_win_ops_mutex_try_acquire(const uint8_t *name, int64_t name_len, int64_t *out) {
+    clear_out(out);
+    int32_t kind = pion_win_ops_check_text(name, name_len, 1, PION_WIN_OPS_MAX_MUTEX_NAME);
+    if (kind != 0) {
+        return refuse(out, PION_WIN_OPS_FIELD_NAME, kind);
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *w = wide(name, name_len);
+    if (w == NULL) {
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    HANDLE h = CreateMutexW(NULL, FALSE, w);
+    DWORD err = GetLastError();
+    free(w);
+    if (h == NULL) {
+        return os_fail(out, err, PION_WIN_OPS_STAGE_CREATE_MUTEX);
+    }
+    DWORD wr = WaitForSingleObject(h, 0);
+    if (wr == WAIT_TIMEOUT) {
+        CloseHandle(h);
+        return PION_WIN_OPS_OK; // out[0] = 0: held by another owner
+    }
+    if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
+        err = wr == WAIT_FAILED ? GetLastError() : wr;
+        CloseHandle(h);
+        return os_fail(out, err, PION_WIN_OPS_STAGE_WAIT_MUTEX);
+    }
+    int64_t handle = mx_register((uintptr_t)h, (uint64_t)GetCurrentThreadId());
+    if (handle == 0) {
+        ReleaseMutex(h);
+        CloseHandle(h);
+        out[0] = ERROR_TOO_MANY_OPEN_FILES;
+        out[1] = PION_WIN_OPS_STAGE_TABLE_FULL;
+        return PION_WIN_OPS_E_OS;
+    }
+    out[0] = handle;
+    return PION_WIN_OPS_OK;
+#endif
+}
+
+int32_t pion_win_ops_mutex_release(int64_t handle, int64_t *out) {
+    clear_out(out);
+#if !defined(_WIN32)
+    (void)handle;
+    return PION_WIN_OPS_E_BAD_HANDLE; // no handle is ever issued off Windows
+#else
+    uint32_t idx = 0;
+    uintptr_t os = 0;
+    int32_t st = mx_begin_release(handle, (uint64_t)GetCurrentThreadId(), &idx, &os);
+    if (st == PION_WIN_OPS_E_WRONG_THREAD) {
+        out[0] = ERROR_NOT_OWNER;
+        out[1] = PION_WIN_OPS_STAGE_RELEASE_MUTEX;
+        return st;
+    }
+    if (st != PION_WIN_OPS_OK) {
+        return st;
+    }
+    // Outside every lock.
+    HANDLE h = (HANDLE)os;
+    DWORD err = 0;
+    if (!ReleaseMutex(h)) {
+        err = GetLastError();
+    }
+    CloseHandle(h);
+    mx_finish(idx);
+    if (err != 0) {
+        return os_fail(out, err, PION_WIN_OPS_STAGE_RELEASE_MUTEX);
+    }
+    return PION_WIN_OPS_OK;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// Path security
+// ---------------------------------------------------------------------------------------------
+
+#if defined(_WIN32)
+
+// A SID as a malloc'd ASCII string (`ConvertSidToStringSidW`, LocalFree'd). 0 or a Win32 error.
+static DWORD sid_string(PSID sid, char **out) {
+    *out = NULL;
+    LPWSTR w = NULL;
+    if (!ConvertSidToStringSidW(sid, &w)) {
+        return GetLastError();
+    }
+    size_t n = wcslen(w);
+    char *s = malloc(n + 1);
+    DWORD err = 0;
+    if (s == NULL) {
+        err = ERROR_NOT_ENOUGH_MEMORY;
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            if (w[i] == 0 || w[i] > 0x7F) {
+                err = ERROR_INVALID_DATA;
+                break;
+            }
+            s[i] = (char)w[i];
+        }
+        s[n] = 0;
+    }
+    LocalFree(w);
+    if (err != 0) {
+        free(s);
+        return err;
+    }
+    *out = s;
+    return 0;
+}
+
+static int32_t unsafe(int64_t *out, int32_t reason, int32_t stage) {
+    out[0] = reason;
+    out[1] = stage;
+    return PION_WIN_OPS_E_UNSAFE_ACL;
+}
+
+// Owner + DACL of the open handle against `policy`.
+static int32_t check_handle_acl(HANDLE h, int32_t policy, int64_t *out) {
+    PSID owner = NULL;
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD err = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner,
+                                NULL, &dacl, NULL, &sd);
+    if (err != ERROR_SUCCESS) {
+        if (sd != NULL) {
+            LocalFree(sd);
+        }
+        if (err == ERROR_ACCESS_DENIED) {
+            return unsafe(out, PION_WIN_OPS_ACL_ACCESS_DENIED, PION_WIN_OPS_STAGE_SECURITY_INFO);
+        }
+        return os_fail(out, err, PION_WIN_OPS_STAGE_SECURITY_INFO);
+    }
+    int32_t st = PION_WIN_OPS_OK;
+    char *owner_s = NULL;
+    pion_win_ops_ace_info_t *aces = NULL;
+    DWORD count = 0;
+    if (owner == NULL) {
+        st = unsafe(out, PION_WIN_OPS_ACL_OWNER, PION_WIN_OPS_STAGE_ACL);
+        goto done;
+    }
+    if (dacl == NULL) {
+        st = unsafe(out, PION_WIN_OPS_ACL_NO_DACL, PION_WIN_OPS_STAGE_ACL);
+        goto done;
+    }
+    err = sid_string(owner, &owner_s);
+    if (err != 0) {
+        st = os_fail(out, err, PION_WIN_OPS_STAGE_ACL);
+        goto done;
+    }
+    ACL_SIZE_INFORMATION asi;
+    memset(&asi, 0, sizeof asi);
+    if (!GetAclInformation(dacl, &asi, sizeof asi, AclSizeInformation)) {
+        st = os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_ACL);
+        goto done;
+    }
+    if (asi.AceCount > 0) {
+        aces = calloc(asi.AceCount, sizeof *aces);
+        if (aces == NULL) {
+            st = PION_WIN_OPS_E_NOMEM;
+            goto done;
+        }
+    }
+    for (DWORD i = 0; i < asi.AceCount; i++) {
+        void *p = NULL;
+        if (!GetAce(dacl, i, &p) || p == NULL) {
+            st = unsafe(out, PION_WIN_OPS_ACL_MALFORMED, PION_WIN_OPS_STAGE_ACL);
+            goto done;
+        }
+        const ACE_HEADER *hd = (const ACE_HEADER *)p;
+        if (hd->AceSize < sizeof(ACE_HEADER)) {
+            st = unsafe(out, PION_WIN_OPS_ACL_MALFORMED, PION_WIN_OPS_STAGE_ACL);
+            goto done;
+        }
+        pion_win_ops_ace_info_t *a = &aces[count++];
+        a->type = hd->AceType;
+        a->flags = hd->AceFlags;
+        if (hd->AceType == ACCESS_ALLOWED_ACE_TYPE || hd->AceType == ACCESS_DENIED_ACE_TYPE) {
+            // ACCESS_ALLOWED_ACE and ACCESS_DENIED_ACE share the layout: header, mask, SID.
+            size_t sid_off = offsetof(ACCESS_ALLOWED_ACE, SidStart);
+            if ((size_t)hd->AceSize < sid_off + 8) {
+                st = unsafe(out, PION_WIN_OPS_ACL_MALFORMED, PION_WIN_OPS_STAGE_ACL);
+                goto done;
+            }
+            const ACCESS_ALLOWED_ACE *ace = (const ACCESS_ALLOWED_ACE *)p;
+            a->mask = ace->Mask;
+            if (hd->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+                PSID sid = (PSID)&((ACCESS_ALLOWED_ACE *)p)->SidStart;
+                if (!IsValidSid(sid) || GetLengthSid(sid) > (DWORD)hd->AceSize - (DWORD)sid_off) {
+                    st = unsafe(out, PION_WIN_OPS_ACL_MALFORMED, PION_WIN_OPS_STAGE_ACL);
+                    goto done;
+                }
+                char *s = NULL;
+                err = sid_string(sid, &s);
+                if (err != 0) {
+                    st = os_fail(out, err, PION_WIN_OPS_STAGE_ACL);
+                    goto done;
+                }
+                a->sid = s;
+            }
+        }
+    }
+    int32_t reason = pion_win_ops_check_acl_policy(owner_s, aces, count, policy);
+    if (reason != 0) {
+        st = unsafe(out, reason, PION_WIN_OPS_STAGE_ACL);
+    }
+done:
+    for (DWORD i = 0; i < count; i++) {
+        free((void *)aces[i].sid);
+    }
+    free(aces);
+    free(owner_s);
+    LocalFree(sd);
+    return st;
+}
+
+// `GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)` grown until it fits, as
+// UTF-8. NULL with `*status` set.
+static uint8_t *final_path(HANDLE h, int64_t *len, int32_t *status, int64_t *out) {
+    DWORD cap = MAX_PATH + 1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        wchar_t *buf = malloc((size_t)cap * sizeof(wchar_t));
+        if (buf == NULL) {
+            *status = PION_WIN_OPS_E_NOMEM;
+            return NULL;
+        }
+        DWORD n = GetFinalPathNameByHandleW(h, buf, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n == 0) {
+            DWORD err = GetLastError();
+            free(buf);
+            *status = os_fail(out, err, PION_WIN_OPS_STAGE_FINAL_PATH);
+            return NULL;
+        }
+        if (n < cap) {
+            uint8_t *s = narrow(buf, n, len, status, out, PION_WIN_OPS_STAGE_FINAL_PATH);
+            free(buf);
+            return s;
+        }
+        free(buf);
+        cap = n + 1; // n is the size needed, terminator included; +1 guards a racing rename
+    }
+    *status = os_fail(out, ERROR_INSUFFICIENT_BUFFER, PION_WIN_OPS_STAGE_FINAL_PATH);
+    return NULL;
+}
+
+// The first string `QueryDosDeviceW("X:")` maps the drive to, as UTF-8 (grown until it fits).
+static uint8_t *dos_device(const char drive[4], int64_t *len, int32_t *status, int64_t *out) {
+    wchar_t dev[3] = {(wchar_t)drive[0], L':', 0};
+    DWORD cap = 512;
+    for (;;) {
+        wchar_t *buf = malloc((size_t)cap * sizeof(wchar_t));
+        if (buf == NULL) {
+            *status = PION_WIN_OPS_E_NOMEM;
+            return NULL;
+        }
+        DWORD n = QueryDosDeviceW(dev, buf, cap);
+        if (n == 0) {
+            DWORD err = GetLastError();
+            free(buf);
+            if (err == ERROR_INSUFFICIENT_BUFFER && cap < 65536) {
+                cap *= 2;
+                continue;
+            }
+            *status = os_fail(out, err, PION_WIN_OPS_STAGE_QUERY_DOS_DEVICE);
+            return NULL;
+        }
+        size_t first = 0;
+        while (first < n && buf[first] != 0) {
+            first++;
+        }
+        uint8_t *s = narrow(buf, first, len, status, out, PION_WIN_OPS_STAGE_QUERY_DOS_DEVICE);
+        free(buf);
+        return s;
+    }
+}
+
+static int32_t path_security(const wchar_t *w, int32_t require_dir, int32_t policy, int64_t *out) {
+    // One handle for every check. FILE_READ_ATTRIBUTES is what GetFileInformationByHandle needs
+    // besides READ_CONTROL for the security descriptor.
+    HANDLE h = CreateFileW(w, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+            return unsafe(out, PION_WIN_OPS_ACL_ACCESS_DENIED, PION_WIN_OPS_STAGE_OPEN_PATH);
+        }
+        return os_fail(out, err, PION_WIN_OPS_STAGE_OPEN_PATH);
+    }
+    int32_t st = PION_WIN_OPS_OK;
+    uint8_t *fin = NULL, *dev = NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    memset(&info, 0, sizeof info);
+    if (!GetFileInformationByHandle(h, &info)) {
+        st = os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_FILE_INFO);
+        goto done;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        out[0] = PION_WIN_OPS_REPARSE_LINK;
+        st = PION_WIN_OPS_E_REPARSE_POINT;
+        goto done;
+    }
+    if (require_dir && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        out[0] = PION_WIN_OPS_REPARSE_NOT_DIRECTORY;
+        st = PION_WIN_OPS_E_REPARSE_POINT;
+        goto done;
+    }
+    int64_t fin_len = 0, dev_len = 0;
+    fin = final_path(h, &fin_len, &st, out);
+    if (fin == NULL) {
+        goto done;
+    }
+    char drive[4];
+    if (!pion_win_ops_is_local_final_path(fin, fin_len, drive)) {
+        out[0] = PION_WIN_OPS_NONLOCAL_PATH;
+        st = PION_WIN_OPS_E_NON_LOCAL;
+        goto done;
+    }
+    wchar_t root[4] = {(wchar_t)drive[0], L':', L'\\', 0};
+    UINT type = GetDriveTypeW(root);
+    if (type != DRIVE_FIXED) {
+        out[0] = PION_WIN_OPS_NONLOCAL_DRIVE_TYPE;
+        out[1] = (int64_t)type;
+        st = PION_WIN_OPS_E_NON_LOCAL;
+        goto done;
+    }
+    dev = dos_device(drive, &dev_len, &st, out);
+    if (dev == NULL) {
+        goto done;
+    }
+    if (pion_win_ops_is_network_dos_device(dev, dev_len)) {
+        out[0] = PION_WIN_OPS_NONLOCAL_REDIRECTOR;
+        st = PION_WIN_OPS_E_NON_LOCAL;
+        goto done;
+    }
+    st = check_handle_acl(h, policy, out);
+done:
+    free(fin);
+    free(dev);
+    CloseHandle(h);
+    return st;
+}
+
+#endif // _WIN32
+
+static int32_t check_policy_code(int32_t policy) {
+    return policy == PION_WIN_OPS_POLICY_ADMIN_ONLY || policy == PION_WIN_OPS_POLICY_NON_ADMIN_READ_EXEC ||
+           policy == PION_WIN_OPS_POLICY_MANAGED_PARENT;
+}
+
+int32_t pion_win_ops_verify_path_security(const uint8_t *path, int64_t path_len, int32_t require_dir,
+                                          int32_t policy, int64_t *out) {
+    clear_out(out);
+    int32_t kind = pion_win_ops_check_text(path, path_len, 1, PION_WIN_OPS_MAX_UTF16);
+    if (kind != 0) {
+        return refuse(out, PION_WIN_OPS_FIELD_PATH, kind);
+    }
+    if (!check_policy_code(policy)) {
+        return refuse(out, PION_WIN_OPS_FIELD_OPTION, PION_WIN_OPS_BAD_RANGE);
+    }
+#if !defined(_WIN32)
+    (void)require_dir;
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *w = wide(path, path_len);
+    if (w == NULL) {
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    int32_t st = path_security(w, require_dir != 0, policy, out);
+    free(w);
+    return st;
+#endif
+}
+
+int32_t pion_win_ops_ensure_admin_only_dir(const uint8_t *path, int64_t path_len, int64_t *out) {
+    clear_out(out);
+    int32_t kind = pion_win_ops_check_text(path, path_len, 1, PION_WIN_OPS_MAX_UTF16);
+    if (kind != 0) {
+        return refuse(out, PION_WIN_OPS_FIELD_PATH, kind);
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *w = wide(path, path_len);
+    if (w == NULL) {
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    PSECURITY_DESCRIPTOR sd = NULL;
+    int32_t st = PION_WIN_OPS_OK;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+                                                              SDDL_REVISION_1, &sd, NULL)) {
+        st = os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_SECURITY_DESCRIPTOR);
+        goto done;
+    }
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    if (!CreateDirectoryW(w, &sa)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_ALREADY_EXISTS) {
+            st = os_fail(out, err, PION_WIN_OPS_STAGE_CREATE_DIRECTORY);
+            goto done;
+        }
+    }
+    // Created or already there: never trusted without the same check `verify_admin_only_dir` runs.
+    st = path_security(w, 1, PION_WIN_OPS_POLICY_ADMIN_ONLY, out);
+done:
+    if (sd != NULL) {
+        LocalFree(sd);
+    }
+    free(w);
+    return st;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// MoveFileExW
+// ---------------------------------------------------------------------------------------------
+
+int32_t pion_win_ops_move_file_ex(const uint8_t *src, int64_t src_len, const uint8_t *dst, int64_t dst_len,
+                                  int32_t replace_existing, int32_t delay_until_reboot, int64_t *out) {
+    clear_out(out);
+    int32_t kind = pion_win_ops_check_text(src, src_len, 1, PION_WIN_OPS_MAX_UTF16);
+    if (kind != 0) {
+        return refuse(out, PION_WIN_OPS_FIELD_SRC, kind);
+    }
+    kind = pion_win_ops_check_text(dst, dst_len, delay_until_reboot ? 0 : 1, PION_WIN_OPS_MAX_UTF16);
+    if (kind != 0) {
+        return refuse(out, PION_WIN_OPS_FIELD_DST, kind);
+    }
+    if (dst_len == 0 && replace_existing) {
+        // Deleting at reboot cannot replace anything.
+        return refuse(out, PION_WIN_OPS_FIELD_OPTION, PION_WIN_OPS_BAD_RANGE);
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *w_src = wide(src, src_len);
+    wchar_t *w_dst = dst_len > 0 ? wide(dst, dst_len) : NULL;
+    int32_t st = PION_WIN_OPS_OK;
+    if (w_src == NULL || (dst_len > 0 && w_dst == NULL)) {
+        st = PION_WIN_OPS_E_NOMEM;
+    } else {
+        DWORD flags = (delay_until_reboot ? MOVEFILE_DELAY_UNTIL_REBOOT : MOVEFILE_WRITE_THROUGH) |
+                      (replace_existing ? MOVEFILE_REPLACE_EXISTING : 0);
+        if (!MoveFileExW(w_src, w_dst, flags)) {
+            st = os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_MOVE_FILE);
+        }
+    }
+    free(w_src);
+    free(w_dst);
+    return st;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------------------------
+
+// Longest registry string written, in UTF-16 code units without the terminator, so that the
+// data (terminator included) stays within PION_WIN_OPS_MAX_REG_BYTES.
+#define REG_MAX_VALUE_UNITS (PION_WIN_OPS_MAX_REG_BYTES / 2 - 1)
+
+// hive, subkey (required, not only separators when `tree`), value name (optional).
+static int32_t reg_check(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                         int64_t name_len, int check_name, int tree, int64_t *out) {
+    clear_out(out);
+    if (hive != PION_WIN_OPS_HIVE_LOCAL_MACHINE && hive != PION_WIN_OPS_HIVE_CURRENT_USER) {
+        return refuse(out, PION_WIN_OPS_FIELD_OPTION, PION_WIN_OPS_BAD_RANGE);
+    }
+    int32_t kind = pion_win_ops_check_text(subkey, subkey_len, 1, PION_WIN_OPS_MAX_UTF16);
+    if (kind != 0) {
+        return refuse(out, PION_WIN_OPS_FIELD_SUBKEY, kind);
+    }
+    if (tree) {
+        // `RegDeleteTreeW(hive, "\\")` must never reach the hive root.
+        int64_t i = 0;
+        while (i < subkey_len && subkey[i] == '\\') {
+            i++;
+        }
+        if (i == subkey_len) {
+            return refuse(out, PION_WIN_OPS_FIELD_SUBKEY, PION_WIN_OPS_BAD_EMPTY);
+        }
+    }
+    if (check_name) {
+        kind = pion_win_ops_check_text(name, name_len, 0, PION_WIN_OPS_MAX_UTF16);
+        if (kind != 0) {
+            return refuse(out, PION_WIN_OPS_FIELD_VALUE, kind);
+        }
+    }
+    return PION_WIN_OPS_OK;
+}
+
+#if defined(_WIN32)
+// Opens `subkey` with `access` (KEY_QUERY_VALUE / KEY_SET_VALUE) or creates it (`create`).
+static int32_t reg_open(int32_t hive, const wchar_t *wsub, REGSAM access, int create, HKEY *k, int64_t *out) {
+    LSTATUS r;
+    if (create) {
+        r = RegCreateKeyExW(hive_root(hive), wsub, 0, NULL, REG_OPTION_NON_VOLATILE, access, NULL, k, NULL);
+    } else {
+        r = RegOpenKeyExW(hive_root(hive), wsub, 0, access, k);
+    }
+    if (r != ERROR_SUCCESS) {
+        return os_fail(out, (DWORD)r, PION_WIN_OPS_STAGE_REG_OPEN);
+    }
+    return PION_WIN_OPS_OK;
+}
+#endif
+
+uint8_t *pion_win_ops_reg_get_string(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                                     int64_t name_len, int64_t *out_len, int32_t *out_status, int64_t *out) {
+    *out_len = 0;
+    *out_status = reg_check(hive, subkey, subkey_len, name, name_len, 1, 0, out);
+    if (*out_status != PION_WIN_OPS_OK) {
+        return NULL;
+    }
+#if !defined(_WIN32)
+    *out_status = PION_WIN_OPS_E_UNSUPPORTED;
+    return NULL;
+#else
+    wchar_t *wsub = wide(subkey, subkey_len);
+    wchar_t *wname = name_len > 0 ? wide(name, name_len) : NULL;
+    uint8_t *result = NULL;
+    BYTE *buf = NULL;
+    HKEY k = NULL;
+    if (wsub == NULL || (name_len > 0 && wname == NULL)) {
+        *out_status = PION_WIN_OPS_E_NOMEM;
+        goto done;
+    }
+    *out_status = reg_open(hive, wsub, KEY_QUERY_VALUE, 0, &k, out);
+    if (*out_status != PION_WIN_OPS_OK) {
+        goto done;
+    }
+    DWORD cap = 512, type = 0, cb = 0;
+    LSTATUS r = ERROR_MORE_DATA;
+    for (int attempt = 0; attempt < 8 && r == ERROR_MORE_DATA; attempt++) {
+        free(buf);
+        buf = malloc((size_t)cap + 2);
+        if (buf == NULL) {
+            *out_status = PION_WIN_OPS_E_NOMEM;
+            goto done;
+        }
+        cb = cap;
+        r = RegQueryValueExW(k, wname, NULL, &type, buf, &cb);
+        if (r == ERROR_MORE_DATA) {
+            if (cb > PION_WIN_OPS_MAX_REG_BYTES) {
+                break; // refused, never truncated
+            }
+            cap = cb + 2; // the value may grow between calls
+        }
+    }
+    if (r != ERROR_SUCCESS) {
+        *out_status = os_fail(out, (DWORD)r, PION_WIN_OPS_STAGE_REG_QUERY);
+        goto done;
+    }
+    if (type != REG_SZ && type != REG_EXPAND_SZ) {
+        *out_status = os_fail(out, ERROR_INVALID_DATA, PION_WIN_OPS_STAGE_REG_QUERY);
+        goto done;
+    }
+    // An odd trailing byte is dropped, then every trailing NUL; an inner NUL is refused.
+    size_t units = cb / 2;
+    const wchar_t *wv = (const wchar_t *)buf;
+    while (units > 0 && wv[units - 1] == 0) {
+        units--;
+    }
+    result = narrow(wv, units, out_len, out_status, out, PION_WIN_OPS_STAGE_REG_QUERY);
+done:
+    if (k != NULL) {
+        RegCloseKey(k);
+    }
+    free(buf);
+    free(wsub);
+    free(wname);
+    return result;
+#endif
+}
+
+int32_t pion_win_ops_reg_set_string(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                                    int64_t name_len, const uint8_t *value, int64_t value_len, int64_t *out) {
+    int32_t st = reg_check(hive, subkey, subkey_len, name, name_len, 1, 0, out);
+    if (st != PION_WIN_OPS_OK) {
+        return st;
+    }
+    int32_t kind = pion_win_ops_check_text(value, value_len, 0, REG_MAX_VALUE_UNITS);
+    if (kind != 0) {
+        return refuse(out, PION_WIN_OPS_FIELD_DATA, kind);
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    int64_t units = 0;
+    int32_t k2 = 0;
+    wchar_t *wsub = wide(subkey, subkey_len);
+    wchar_t *wname = name_len > 0 ? wide(name, name_len) : NULL;
+    wchar_t *wval = (wchar_t *)pion_win_ops_utf8_to_utf16(value, value_len, &units, &k2);
+    HKEY k = NULL;
+    if (wsub == NULL || (name_len > 0 && wname == NULL) || wval == NULL) {
+        st = PION_WIN_OPS_E_NOMEM;
+        goto done;
+    }
+    uint64_t bytes = ((uint64_t)units + 1u) * 2u; // terminator included
+    if (bytes > 0xFFFFFFFFu) {
+        st = refuse(out, PION_WIN_OPS_FIELD_DATA, PION_WIN_OPS_BAD_TOO_LONG);
+        goto done;
+    }
+    st = reg_open(hive, wsub, KEY_SET_VALUE, 1, &k, out);
+    if (st != PION_WIN_OPS_OK) {
+        goto done;
+    }
+    LSTATUS r = RegSetValueExW(k, wname, 0, REG_SZ, (const BYTE *)wval, (DWORD)bytes);
+    if (r != ERROR_SUCCESS) {
+        st = os_fail(out, (DWORD)r, PION_WIN_OPS_STAGE_REG_SET);
+    }
+done:
+    if (k != NULL) {
+        RegCloseKey(k);
+    }
+    free(wsub);
+    free(wname);
+    free(wval);
+    return st;
+#endif
+}
+
+int32_t pion_win_ops_reg_get_dword(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                                   int64_t name_len, int64_t *out) {
+    int32_t st = reg_check(hive, subkey, subkey_len, name, name_len, 1, 0, out);
+    if (st != PION_WIN_OPS_OK) {
+        return st;
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *wsub = wide(subkey, subkey_len);
+    wchar_t *wname = name_len > 0 ? wide(name, name_len) : NULL;
+    HKEY k = NULL;
+    if (wsub == NULL || (name_len > 0 && wname == NULL)) {
+        st = PION_WIN_OPS_E_NOMEM;
+        goto done;
+    }
+    st = reg_open(hive, wsub, KEY_QUERY_VALUE, 0, &k, out);
+    if (st != PION_WIN_OPS_OK) {
+        goto done;
+    }
+    DWORD type = 0, v = 0, cb = sizeof v;
+    LSTATUS r = RegQueryValueExW(k, wname, NULL, &type, (BYTE *)&v, &cb);
+    if (r == ERROR_MORE_DATA) {
+        st = os_fail(out, ERROR_INVALID_DATA, PION_WIN_OPS_STAGE_REG_QUERY); // larger than a DWORD
+    } else if (r != ERROR_SUCCESS) {
+        st = os_fail(out, (DWORD)r, PION_WIN_OPS_STAGE_REG_QUERY);
+    } else if (type != REG_DWORD || cb != 4) {
+        st = os_fail(out, ERROR_INVALID_DATA, PION_WIN_OPS_STAGE_REG_QUERY);
+    } else {
+        out[0] = (int64_t)v;
+    }
+done:
+    if (k != NULL) {
+        RegCloseKey(k);
+    }
+    free(wsub);
+    free(wname);
+    return st;
+#endif
+}
+
+int32_t pion_win_ops_reg_set_dword(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                                   int64_t name_len, int64_t value, int64_t *out) {
+    int32_t st = reg_check(hive, subkey, subkey_len, name, name_len, 1, 0, out);
+    if (st != PION_WIN_OPS_OK) {
+        return st;
+    }
+    if (value < 0 || value > 0xFFFFFFFFLL) {
+        return refuse(out, PION_WIN_OPS_FIELD_DATA, PION_WIN_OPS_BAD_RANGE);
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *wsub = wide(subkey, subkey_len);
+    wchar_t *wname = name_len > 0 ? wide(name, name_len) : NULL;
+    HKEY k = NULL;
+    if (wsub == NULL || (name_len > 0 && wname == NULL)) {
+        st = PION_WIN_OPS_E_NOMEM;
+        goto done;
+    }
+    st = reg_open(hive, wsub, KEY_SET_VALUE, 1, &k, out);
+    if (st != PION_WIN_OPS_OK) {
+        goto done;
+    }
+    DWORD v = (DWORD)value;
+    LSTATUS r = RegSetValueExW(k, wname, 0, REG_DWORD, (const BYTE *)&v, sizeof v);
+    if (r != ERROR_SUCCESS) {
+        st = os_fail(out, (DWORD)r, PION_WIN_OPS_STAGE_REG_SET);
+    }
+done:
+    if (k != NULL) {
+        RegCloseKey(k);
+    }
+    free(wsub);
+    free(wname);
+    return st;
+#endif
+}
+
+int32_t pion_win_ops_reg_delete_value(int32_t hive, const uint8_t *subkey, int64_t subkey_len, const uint8_t *name,
+                                      int64_t name_len, int64_t *out) {
+    int32_t st = reg_check(hive, subkey, subkey_len, name, name_len, 1, 0, out);
+    if (st != PION_WIN_OPS_OK) {
+        return st;
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *wsub = wide(subkey, subkey_len);
+    wchar_t *wname = name_len > 0 ? wide(name, name_len) : NULL;
+    HKEY k = NULL;
+    if (wsub == NULL || (name_len > 0 && wname == NULL)) {
+        st = PION_WIN_OPS_E_NOMEM;
+        goto done;
+    }
+    st = reg_open(hive, wsub, KEY_SET_VALUE, 0, &k, out);
+    if (st != PION_WIN_OPS_OK) {
+        goto done;
+    }
+    LSTATUS r = RegDeleteValueW(k, wname);
+    if (r != ERROR_SUCCESS) {
+        st = os_fail(out, (DWORD)r, PION_WIN_OPS_STAGE_REG_DELETE);
+    }
+done:
+    if (k != NULL) {
+        RegCloseKey(k);
+    }
+    free(wsub);
+    free(wname);
+    return st;
+#endif
+}
+
+int32_t pion_win_ops_reg_delete_tree(int32_t hive, const uint8_t *subkey, int64_t subkey_len, int64_t *out) {
+    int32_t st = reg_check(hive, subkey, subkey_len, NULL, 0, 0, 1, out);
+    if (st != PION_WIN_OPS_OK) {
+        return st;
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *wsub = wide(subkey, subkey_len);
+    if (wsub == NULL) {
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    LSTATUS r = RegDeleteTreeW(hive_root(hive), wsub);
+    free(wsub);
+    if (r != ERROR_SUCCESS) {
+        return os_fail(out, (DWORD)r, PION_WIN_OPS_STAGE_REG_DELETE);
+    }
+    return PION_WIN_OPS_OK;
+#endif
+}
+
+int32_t pion_win_ops_shell_notify_assoc_changed(int64_t *out) {
+    clear_out(out);
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    return PION_WIN_OPS_OK;
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// Waiting for a process by id
+// ---------------------------------------------------------------------------------------------
+
+int32_t pion_win_ops_wait_pid_exit_code(int32_t pid, int64_t timeout_ms, int64_t *out) {
+    clear_out(out);
+    if (pid <= 0) {
+        return refuse(out, PION_WIN_OPS_FIELD_OPTION, PION_WIN_OPS_BAD_RANGE);
+    }
+#if !defined(_WIN32)
+    (void)timeout_ms;
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (h == NULL) {
+        DWORD err = GetLastError();
+        out[0] = (int64_t)err;
+        out[1] = PION_WIN_OPS_STAGE_OPEN_PROCESS;
+        return err == ERROR_INVALID_PARAMETER ? PION_WIN_OPS_E_NOT_FOUND : os_fail(out, err, PION_WIN_OPS_STAGE_OPEN_PROCESS);
+    }
+    int32_t st = PION_WIN_OPS_OK;
+    DWORD wr = wait_sliced(h, timeout_ms);
+    if (wr == WAIT_OBJECT_0) {
+        DWORD code = 0;
+        if (GetExitCodeProcess(h, &code)) {
+            out[0] = (int64_t)code;
+        } else {
+            st = os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_EXIT_CODE);
+        }
+    } else if (wr == WAIT_TIMEOUT) {
+        st = PION_WIN_OPS_E_TIMEOUT;
+    } else {
+        st = os_fail(out, wr == WAIT_FAILED ? GetLastError() : wr, PION_WIN_OPS_STAGE_WAIT);
+    }
+    CloseHandle(h);
+    return st;
 #endif
 }

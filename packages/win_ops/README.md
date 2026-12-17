@@ -1,6 +1,6 @@
 # `win_ops` — generic Windows OS primitives for Pion
 
-Two Windows operations that have no portable equivalent, behind a stateless C11 bridge
+Windows operations that have no portable equivalent, behind a C11 bridge
 (`native/pion_win_ops.{h,c}`), plus the quoting helper they rest on:
 
 | Function | Windows | Elsewhere |
@@ -8,9 +8,19 @@ Two Windows operations that have no portable equivalent, behind a stateless C11 
 | `verify_authenticode(path)` / `verify_authenticode_with_options(path, opts)` | `WinVerifyTrust(WINTRUST_ACTION_GENERIC_VERIFY_V2)`, no UI; the signer read from the verified state | `Err(Unsupported)` once `path` is valid |
 | `run_elevated(exe, args)` / `run_elevated_with_options(exe, args, opts)` | `ShellExecuteExW` `runas` (UAC), `WaitForSingleObject`, `GetExitCodeProcess` | `Err(Unsupported)` once every argument is valid |
 | `quote_windows_args(args)` | pure | pure (same result) |
+| `is_admin()` (v0.2) | `IsUserAnAdmin()` | `Err(Unsupported)` |
+| `known_folder(folder)` (v0.2) | `SHGetKnownFolderPath` (local GUID copies), `CoTaskMemFree` | `Err(Unsupported)` |
+| `NamedMutex::try_acquire(name)` / `.release()` (v0.2) | `CreateMutexW` + `WaitForSingleObject(0)` / `ReleaseMutex` + `CloseHandle` | `Err(Unsupported)` once `name` is valid |
+| `verify_path_security(path, require_dir, policy)`, `verify_dir_security`, `verify_admin_only_dir` (v0.2) | one `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` handle: attributes, final path, drive type, DOS device, owner + DACL | `Err(Unsupported)` once valid |
+| `ensure_admin_only_dir(path)` (v0.2) | `CreateDirectoryW` with an admin-only SDDL, then the `AdminOnly` check | `Err(Unsupported)` once valid |
+| `move_file_ex(src, dst, replace_existing, delay_until_reboot)` (v0.2) | `MoveFileExW` | `Err(Unsupported)` once valid |
+| `reg_get_string` / `reg_set_string` / `reg_get_dword` / `reg_set_dword` / `reg_delete_value` / `reg_delete_tree` (v0.2) | `RegOpenKeyExW` / `RegCreateKeyExW` / `RegQueryValueExW` / `RegSetValueExW` / `RegDeleteValueW` / `RegDeleteTreeW` on `HKLM` / `HKCU` | `Err(Unsupported)` once valid |
+| `shell_notify_assoc_changed()` (v0.2) | `SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL)` | `Err(Unsupported)` |
+| `wait_pid_exit_code(pid, timeout_ms)` (v0.2) | `OpenProcess(SYNCHRONIZE \| PROCESS_QUERY_LIMITED_INFORMATION)`, sliced wait, `GetExitCodeProcess` | `Err(Unsupported)` once `pid > 0` |
 
-`[link.windows]` links `wintrust`, `crypt32` and `shell32`; every other target compiles the same
-C source with no system library.
+`[link.windows]` links `wintrust`, `crypt32`, `shell32`, `advapi32` and `ole32`; every other
+target compiles the same C source with no system library (v0.2 adds none: off Windows the named
+mutex table is not even compiled outside the C test build).
 
 ## API
 
@@ -29,6 +39,20 @@ fn install(path : String) -> Result[Int, win_ops::WinOpsError] {
   let opts = win_ops::ElevateOptions::{ working_dir: "", timeout_ms: 600000L, show_window: false }
   win_ops::run_elevated_with_options(path, ["/quiet", "/log", "C:\\Temp\\install log.txt"], opts)
 }
+
+// One instance at a time, a private admin-only state directory, a file association.
+fn setup() -> Result[Unit, win_ops::WinOpsError] {
+  let lock = match win_ops::NamedMutex::try_acquire("Global\\example-setup")? {
+    Some(m) => m
+    None => return Err(win_ops::WinOpsError::InvalidInput("another setup is running"))
+  }
+  let data = win_ops::known_folder(win_ops::KnownFolder::ProgramData)?
+  win_ops::verify_dir_security(data, win_ops::AdminAclPolicy::ManagedParent)?
+  win_ops::ensure_admin_only_dir(data + "\\Example")?
+  win_ops::reg_set_string(win_ops::RegHive::CurrentUser, "Software\\Classes\\.example", "", "Example.Doc")?
+  win_ops::shell_notify_assoc_changed()?
+  lock.release() // on the thread that acquired it
+}
 ```
 
 - **`AuthenticodeOptions { check_revocation, allow_network }`**: `default()` checks revocation of
@@ -37,7 +61,9 @@ fn install(path : String) -> Result[Int, win_ops::WinOpsError] {
   (`WTD_CACHE_ONLY_URL_RETRIEVAL`), so a status missing from the cache is an `Untrusted` error
   (e.g. `CRYPT_E_REVOCATION_OFFLINE`) rather than a network fetch. Whatever CryptoAPI cannot
   determine is reported with its exact status, never treated as "not revoked".
-  `check_revocation: false` sets `WTD_REVOKE_NONE` / `WTD_REVOCATION_CHECK_NONE`.
+  `check_revocation: false` sets `WTD_REVOKE_NONE` / `WTD_REVOCATION_CHECK_NONE`;
+  `no_revocation()` (v0.2) is that with no network access
+  (`WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL`).
 - **`AuthenticodeSigner`** (all fields public, immutable) describes the **primary signer**:
   signer 0 of the verified state and its leaf certificate. Nested (dual) signatures of a PE file
   are not enumerated. Fields: `sha1_hex` / `sha256_hex` (lowercase hex digests of the leaf
@@ -45,7 +71,9 @@ fn install(path : String) -> Result[Int, win_ops::WinOpsError] {
   `organization`, `locality`, `country` (subject CN / O / L / C, `""` when absent), `subject`
   (the full DN, `CERT_X500_NAME_STR`), `timestamped` (a countersigner of type
   `SGNR_TYPE_TIMESTAMP` — Authenticode or RFC 3161 — verified with `dwError == 0` and a non-empty
-  chain; other countersigners do not count) and `trust_status` (the `WinVerifyTrust` status, `0`).
+  chain; other countersigners do not count), `trust_status` (the `WinVerifyTrust` status, `0`)
+  and, since v0.2, `issuer_sha256_hex` (SHA-256 of the DER encoding of chain element 1 of the
+  same verified state, the certificate that issued the leaf; `""` for a chain of one).
 - **`ElevateOptions { working_dir, timeout_ms, show_window }`**: `default()` is the shell's
   default directory, no timeout (`-1`) and `SW_HIDE`. `timeout_ms` bounds only the wait for the
   started program to exit, from the moment `ShellExecuteExW` returns: the time the user spends on
@@ -74,7 +102,72 @@ fn install(path : String) -> Result[Int, win_ops::WinOpsError] {
   (the exact sign-extended `WinVerifyTrust` `LONG`: bad digest, untrusted root, expired, revoked,
   revocation unavailable, explicit distrust, …) and `OsError(code, why)` (`GetLastError()` /
   `HRESULT` and the failing call). `message()`, and `#into to_string` so `?` reaches `String`
-  errors. `trust_status_text(status)` names a `WinVerifyTrust` status.
+  errors. `trust_status_text(status)` names a `WinVerifyTrust` status. v0.2 adds
+  `ReparsePoint(why)` (a symbolic link, junction or mount point, or a file where a directory was
+  required), `UnsafeAcl(why)` (owner / DACL against the policy, or an unreadable security
+  descriptor) and `NonLocalVolume(why)` (UNC / volume path, not `DRIVE_FIXED`, or a redirector).
+  Adding variants is the 0.2 breaking change: exhaustive `match`es need the three new arms.
+
+### v0.2.0
+
+- **`is_admin()`**: `IsUserAnAdmin()`, true only with an elevated administrator token.
+- **`known_folder(folder)`**: `KnownFolder::{ProgramFiles, ProgramFilesX64, ProgramData,
+  LocalAppData, Profile, Desktop, Programs, CommonPrograms, PublicDesktop}` through
+  `SHGetKnownFolderPath(id, 0)` (so the folder must exist; a missing one is `NotFound`), strict
+  UTF-16 → UTF-8, `CoTaskMemFree` on every exit. `ProgramFilesX64` is unavailable to 32-bit
+  processes.
+- **`NamedMutex`**: `try_acquire(name)` → `Ok(Some(mutex))` (also when the previous owner died
+  holding it: `WAIT_ABANDONED`), `Ok(None)` while someone else holds it (the OS handle is closed
+  again at once). `name`: 1..=260 UTF-16 code units, no NUL, `Global\` / `Local\` prefix
+  allowed. **Thread affinity**: a Win32 mutex is owned by the thread that acquired it, so only
+  that thread can `release()` it; any other thread gets `OsError(288, "ReleaseMutex: mutex is
+  owned by another thread")` and nothing changes (the owner can still release it). A second
+  `release()` (or one on any copy after the first) is
+  `InvalidInput("named mutex handle is invalid or already released")`. Win32 mutexes are
+  recursive: the owning thread acquiring the same name again gets a second handle that must be
+  released too. A mutex never released is released by Windows when its thread ends.
+- **`verify_path_security(path, require_dir, policy)`** (and `verify_dir_security(path, policy)`
+  = `require_dir: true`, `verify_admin_only_dir(path)` = `AdminOnly`): everything goes through one
+  handle opened without following links, so nothing can be swapped between the checks:
+  `ReparsePoint` for a reparse point (or a file when a directory is required), `NonLocalVolume`
+  unless the final path (`GetFinalPathNameByHandleW`, grown until it fits) is `\\?\X:\...` on a
+  `DRIVE_FIXED` drive whose `QueryDosDeviceW` target is no network redirector (`\Device\Mup`,
+  `\Device\LanmanRedirector`, `\Device\WebDavRedirector`, `\??\UNC\`), `UnsafeAcl` unless the owner is
+  SYSTEM, Administrators or TrustedInstaller and every allow ACE for another SID stays within
+  the `AdminAclPolicy`:
+
+  | Policy | Non-administrator allow mask | Inherit-only ACEs | CREATOR OWNER |
+  | --- | --- | --- | --- |
+  | `AdminOnly` | `0` (none) | checked | like any SID |
+  | `NonAdminReadExec` | `0xA01200A9` (read + execute) | checked | inherit-only only |
+  | `ManagedParent` | `0xA01201BF` (what `ProgramData` grants users: read, execute, create files / folders, write data / EA / attributes; never `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC`, `WRITE_OWNER`, `GENERIC_WRITE`, `GENERIC_ALL`) | ignored (children only) | like any SID |
+
+  Deny ACEs are skipped; any ACE type other than access-allowed / access-denied (object,
+  callback, unknown) is refused. Only `path` itself is checked, not its ancestors: check each
+  level that matters (e.g. `ManagedParent` on `ProgramData`, then `AdminOnly` below it).
+- **`ensure_admin_only_dir(path)`**: `CreateDirectoryW` with
+  `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` (owner Administrators, protected DACL: SYSTEM and
+  Administrators full control, inherited), then — created or already there — the same check as
+  `verify_admin_only_dir`, so an existing directory is never trusted unchecked. The parent must
+  exist; setting that owner needs an elevated administrator.
+- **`move_file_ex(src, dst, replace_existing, delay_until_reboot)`**: `MOVEFILE_WRITE_THROUGH`
+  for immediate moves, `MOVEFILE_DELAY_UNTIL_REBOOT` otherwise (administrator only), plus
+  `MOVEFILE_REPLACE_EXISTING`; with `delay_until_reboot`, `dst == ""` deletes `src` at reboot and
+  cannot be combined with `replace_existing`.
+- **Registry** (`RegHive::{LocalMachine, CurrentUser}`; `subkey` required, `name == ""` is the
+  default value; registry views are not redirected): `reg_get_string` reads `REG_SZ` /
+  `REG_EXPAND_SZ` (not expanded) up to 1 MiB, never truncated, trailing NULs dropped, anything
+  else `OsError(13)`; `reg_set_string` writes `REG_SZ` (key created when missing, value up to
+  524287 UTF-16 code units); `reg_get_dword` / `reg_set_dword` take exactly 4-byte `REG_DWORD`
+  values `0..=0xFFFFFFFF`; `reg_delete_value`; `reg_delete_tree` (`RegDeleteTreeW`) refuses an
+  empty subkey or one made only of separators, so a hive root is never deleted. A missing key or
+  value is `NotFound`.
+- **`shell_notify_assoc_changed()`**: `SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL,
+  NULL)` after association edits.
+- **`wait_pid_exit_code(pid, timeout_ms)`**: `pid > 0` (else `InvalidInput("pid must be
+  positive")`); `Ok(Some(code))` once it exited, `Ok(None)` while it runs past `timeout_ms`
+  (`< 0` forever, waits past `0xFFFFFFFE` ms in slices as in `run_elevated`), `NotFound` when no
+  such process can be opened. Pids are reused after a process ends and its last handle closes.
 
 ## Safety model
 
@@ -93,8 +186,22 @@ fn install(path : String) -> Result[Int, win_ops::WinOpsError] {
   `CertNameToStrW` (never truncated) and converted strictly to UTF-8 (lone surrogates and NUL
   refused, 64 KiB per field, longer names refused before conversion); the record crosses the FFI as `tag:u8 len:u32le value` entries,
   decoded strictly on the Pion side and freed with `pion_win_ops_free` right after the copy.
-- **Stateless**: no handle table and no global mutable state; every function is thread-safe and
-  every Pion value here is an immutable `Send` value.
+- **Stateless except named mutexes**: every function is thread-safe and every Pion value here is
+  an immutable `Send` value, except `NamedMutex`, whose `priv handle` is an entry of a 47-bit
+  generation-checked table (`generation << 17 | closing << 16 | inflight` per slot, as in
+  `fs_ops`; slots retired instead of wrapping its generation): it cannot be forged, a released or
+  stale copy is refused, and `release` checks the handle and the owning thread under the table
+  lock before setting `closing`, drains in-flight pins, then calls `ReleaseMutex` + `CloseHandle`
+  outside every lock.
+- **No TOCTOU in path checks**: one handle, opened with `FILE_FLAG_OPEN_REPARSE_POINT`, answers
+  every question; the path is never reopened. Every OS resource (`CloseHandle`, `LocalFree` of the
+  security descriptor and SID strings, `CoTaskMemFree`, `RegCloseKey`) is released on every exit.
+- **COM / security boundaries**: the bridge never initializes COM (`SHGetKnownFolderPath`,
+  `SHChangeNotify` and `IsUserAnAdmin` do not need it). Nothing here elevates by itself: writing
+  `HKLM`, `delay_until_reboot` moves and `ensure_admin_only_dir` need an elevated administrator and
+  fail with `OsError` (e.g. `ERROR_ACCESS_DENIED`) otherwise. `verify_path_security` answers for
+  the object it opened at that moment; it does not lock it against later changes by an
+  administrator.
 
 ## Testing
 
@@ -102,8 +209,16 @@ fn install(path : String) -> Result[Int, win_ops::WinOpsError] {
 checks the SHA-1 / SHA-256 vectors (FIPS 180-4 / RFC 3174 and every padding boundary), every
 Unicode scalar value through both converters plus overlong / surrogate / truncated / NUL input,
 quoting against a reference C runtime splitter on 20,000 random argument lists, the signer
-record encoder and TLV walker, every branch of the `WinVerifyTrust` classifier and the timestamp
-predicate, validation of both OS entry points, and 8 threads running all of it at once. `win_ops_test.pion` covers the Pion API, and `e2e/threads` races 8 threads of quoting
-round trips and validation. None of them verifies a real file or elevates anything; the Windows
-branch is compiled and linked with
-`x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror ... -lwintrust -lcrypt32 -lshell32`.
+record encoder (issuer digest included) and TLV walker, every branch of the `WinVerifyTrust`
+classifier and the timestamp predicate, the v0.2 pure decisions (final paths, DOS devices,
+administrator SIDs, every policy against every access bit, CREATOR OWNER, deny / unknown ACE
+types), validation of every OS entry point, the named mutex table through test hooks compiled
+only with `-DPION_WIN_OPS_TESTING` (forged, stale and double releases, a release from another
+thread that leaves the mutex releasable by its owner, a release waiting for in-flight pins, slot
+reuse with the next generation, retirement at the last generation, a full table, 8 owners racing
+under TSan), and 8 threads running the pure functions at once. `win_ops_test.pion` covers the Pion
+API and every new error message (all assertions hold under `--release`), and `e2e/threads` races 8
+threads of quoting round trips and v0.1 / v0.2 validation (on Windows each thread also takes and
+releases its own named mutex). None of them verifies a real file, elevates, takes a real mutex
+off Windows or touches the registry; the Windows branch is compiled and linked with
+`x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -shared ... -lwintrust -lcrypt32 -lshell32 -ladvapi32 -lole32 -Wl,--no-undefined`.

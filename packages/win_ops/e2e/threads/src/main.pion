@@ -7,7 +7,13 @@
 ///|   2. `verify_authenticode` / `run_elevated` argument validation (empty, NUL, invalid UTF-8)
 ///|      answering the exact `InvalidInput`;
 ///|   3. off Windows, valid calls answering `Unsupported` (on Windows only a missing file is
-///|      verified, `NotFound`, and nothing is ever elevated).
+///|      verified, `NotFound`, and nothing is ever elevated);
+///|   4. the v0.2.0 entry points: validation refusals (named mutex names, paths, registry
+///|      subkeys, DWORD range, pid, delete-at-reboot combinations) answering the exact
+///|      `InvalidInput`, then off Windows `Unsupported` for valid calls; on Windows each thread
+///|      takes and releases its own named mutex (a second release is refused, a second
+///|      `try_acquire` from the same thread while held succeeds as Win32 mutexes are recursive),
+///|      checks a missing path (`NotFound`) and reads `ProgramData`, without writing anything.
 ///| Exits 0 when every call answered as expected.
 ///|
 ///|   pionc run packages/win_ops/e2e/threads
@@ -128,11 +134,92 @@ fn expect_err[T](r : Result[T, win_ops::WinOpsError], want : win_ops::WinOpsErro
   }
 }
 
+fn invalid(why : String) -> win_ops::WinOpsError {
+  win_ops::WinOpsError::InvalidInput(why)
+}
+
+fn repeat(c : String, n : Int) -> String {
+  let sb = StringBuilder()
+  for _ in 0..<n {
+    sb.write_string(c)
+  }
+  sb.to_string()
+}
+
+// One v0.2.0 check per iteration (`it % 8`).
+fn v2_check(t : Int, it : Int, windows : Bool) -> Bool {
+  let unsupported = win_ops::WinOpsError::Unsupported
+  match it % 8 {
+    0 => expect_err(win_ops::NamedMutex::try_acquire(""), invalid("name is empty")) &&
+    expect_err(win_ops::NamedMutex::try_acquire(repeat("m", 261)), invalid("name is too long (over 260 UTF-16 code units)"))
+    1 =>
+    expect_err(
+      win_ops::verify_path_security(with_byte("C:\\", 0), true, win_ops::AdminAclPolicy::ManagedParent),
+      invalid("path contains a NUL byte"),
+    ) &&
+    expect_err(win_ops::ensure_admin_only_dir(""), invalid("path is empty"))
+    2 => expect_err(win_ops::reg_delete_tree(win_ops::RegHive::CurrentUser, "\\"), invalid("subkey is empty")) &&
+    expect_err(
+      win_ops::reg_set_dword(win_ops::RegHive::LocalMachine, "Software\\X", "v", 4294967296L),
+      invalid("value must be in 0..=0xFFFFFFFF"),
+    )
+    3 => expect_err(win_ops::wait_pid_exit_code(0, 0L), invalid("pid must be positive")) &&
+    expect_err(
+      win_ops::move_file_ex("C:\\a", "", true, true),
+      invalid("dst \"\" (delete at reboot) cannot be combined with replace_existing"),
+    )
+    4 => expect_err(win_ops::reg_get_string(win_ops::RegHive::CurrentUser, "", ""), invalid("subkey is empty")) &&
+    expect_err(win_ops::move_file_ex("", "b", false, false), invalid("src is empty"))
+    _ => {
+      if windows {
+        let name = "Local\\pion-win-ops-e2e-" + t.to_string() + "-" + it.to_string()
+        let held = match win_ops::NamedMutex::try_acquire(name) {
+          Ok(Some(m)) => m
+          _ => return false
+        }
+        // Win32 mutexes are recursive: the owner takes it again (and must release that too).
+        let again = match win_ops::NamedMutex::try_acquire(name) {
+          Ok(Some(m)) => m
+          _ => return false
+        }
+        let released = again.release() == Ok(()) && held.release() == Ok(())
+        let twice = expect_err(held.release(), invalid("named mutex handle is invalid or already released"))
+        let missing = "C:\\pion-win-ops-e2e-missing-" + t.to_string() + "\\d"
+        let not_found = expect_err(
+          win_ops::verify_dir_security(missing, win_ops::AdminAclPolicy::AdminOnly),
+          win_ops::WinOpsError::NotFound(missing),
+        )
+        let folder = match win_ops::known_folder(win_ops::KnownFolder::ProgramData) {
+          Ok(p) => p.length() > 3
+          Err(_) => false
+        }
+        let admin = match win_ops::is_admin() {
+          Ok(_) => true
+          Err(_) => false
+        }
+        released && twice && not_found && folder && admin
+      } else {
+        expect_err(win_ops::NamedMutex::try_acquire("Global\\pion-e2e"), unsupported) &&
+        expect_err(win_ops::is_admin(), unsupported) &&
+        expect_err(win_ops::known_folder(win_ops::KnownFolder::ProgramData), unsupported) &&
+        expect_err(win_ops::verify_admin_only_dir("C:\\ProgramData\\x"), unsupported) &&
+        expect_err(win_ops::ensure_admin_only_dir("C:\\ProgramData\\x"), unsupported) &&
+        expect_err(win_ops::move_file_ex("C:\\a", "", false, true), unsupported) &&
+        expect_err(win_ops::reg_get_dword(win_ops::RegHive::LocalMachine, "Software\\X", ""), unsupported) &&
+        expect_err(win_ops::reg_delete_tree(win_ops::RegHive::CurrentUser, "Software\\X"), unsupported) &&
+        expect_err(win_ops::shell_notify_assoc_changed(), unsupported) &&
+        expect_err(win_ops::wait_pid_exit_code(4, 0L), unsupported)
+      }
+    }
+  }
+}
+
 pub fn main(world : World) -> Int {
   let windows = win_ops::is_supported()
   let bad = AtomicInt::new(0)
   let quoted = AtomicInt::new(0)
   let refused = AtomicInt::new(0)
+  let v2 = AtomicInt::new(0)
   scope(world, fn(sc : Scope) -> Unit {
     for t in 0..<THREADS {
       spawn(sc, fn() -> Unit {
@@ -179,6 +266,11 @@ pub fn main(world : World) -> Int {
           } else {
             let _ = bad.fetch_add(1)
           }
+          if v2_check(t, it, windows) {
+            let _ = v2.fetch_add(1)
+          } else {
+            let _ = bad.fetch_add(1)
+          }
         }
       })
     }
@@ -186,10 +278,12 @@ pub fn main(world : World) -> Int {
   io_println(
     world,
     "win_ops e2e/threads: " + THREADS.to_string() + " threads, quoted round trips " + quoted.load().to_string() +
-    ", expected refusals " + refused.load().to_string() + ", bad " + bad.load().to_string() + " (windows: " +
+    ", expected refusals " + refused.load().to_string() + ", v0.2 checks " + v2.load().to_string() + ", bad " +
+    bad.load().to_string() + " (windows: " +
     windows.to_string() + ")",
   )
-  if bad.load() == 0 && quoted.load() == THREADS * ITERS && refused.load() == THREADS * ITERS {
+  if bad.load() == 0 && quoted.load() == THREADS * ITERS && refused.load() == THREADS * ITERS &&
+  v2.load() == THREADS * ITERS {
     0
   } else {
     1

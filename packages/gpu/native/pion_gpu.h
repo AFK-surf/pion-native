@@ -49,6 +49,8 @@ extern "C" {
 /* Four little-endian float32 (16 bytes per texel): sampled textures only, Nearest filters, no
  * mipmaps (not a render target or pipeline color format). */
 #define PION_GPU_FMT_RGBA32_FLOAT 6
+/* Host-wrapped textures and pipelines targeting them only (not uploaded or self-created). */
+#define PION_GPU_FMT_BGRA8_UNORM 7
 /* No color (or no depth) attachment, in `pion_gpu_rt_new_ex`. */
 #define PION_GPU_FMT_NONE (-1)
 

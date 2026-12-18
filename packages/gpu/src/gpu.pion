@@ -17,6 +17,7 @@
 // first data row, and `front_face` is the winding in clip space (NDC y = +1 is the top).
 
 extern "C" fn pion_gpu_backend_name() -> Ptr
+extern "C" fn pion_gpu_host_api_v1() -> Ptr
 extern "C" fn pion_gpu_free(p : Ptr) -> Unit
 extern "C" fn pion_gpu_device_new(err : Ptr) -> Int64
 extern "C" fn pion_gpu_device_close(dev : Int64) -> Unit
@@ -1334,4 +1335,12 @@ pub fn Device::read_rgba8(self : Device, target : RenderTarget) -> Result[Bytes,
     Ok(_) => Ok(out)
     Err(e) => Err(e)
   }
+}
+
+/// Returns the static read-only `pion_gpu_host_api` v1 function table (`native/pion_gpu_host.h`)
+/// so a native host renderer can adopt its own GPU device and render into host textures without
+/// linking `packages/gpu` directly. This is a pointer to static read-only metadata, not a GPU
+/// resource handle.
+pub fn host_api_v1() -> Ptr {
+  pion_gpu_host_api_v1()
 }

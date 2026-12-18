@@ -144,6 +144,51 @@ sqlite_link_modes() {
   fi
 }
 
+# gpu host adoption (macOS Metal): runs `pion_gpu_host_test.m` three ways (o2, asan, tsan) plus
+# a PION_GPU_HOST_ONLY build with mechanical nm/strings checks asserting that no self-created
+# device, queue or commit symbol/selector is emitted.
+gpu_host_variant() { # variant flags...
+  variant=$1
+  shift
+  bin="$WORK/gpu_host_$variant"
+  log="$bin.log"
+  src="$ROOT/packages/gpu/native"
+  # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
+  if $CC -std=c11 "$@" -Wall -Wextra -Werror -DPION_GPU_TESTING "$src/pion_gpu.c" "$src/pion_gpu_metal.m" \
+    "$src/pion_gpu_host_test.m" $GPU_FLAGS -framework IOSurface -lpthread -o "$bin" >"$log" 2>&1 && "$bin" >>"$log" 2>&1; then
+    echo "ok   gpu host-$variant: $(tail -n 1 "$log")"
+  else
+    echo "FAIL gpu host-$variant" >"$bin.failed"
+    echo "FAIL gpu host-$variant"
+  fi
+}
+
+gpu_host_only() {
+  bin="$WORK/gpu_host_only"
+  log="$bin.log"
+  src="$ROOT/packages/gpu/native"
+  # shellcheck disable=SC2086 # word-split flag lists on purpose
+  if {
+    $CC -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_HOST_ONLY -c "$src/pion_gpu.c" -o "$bin.core.o" &&
+      $CC -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_HOST_ONLY -fobjc-arc -c "$src/pion_gpu_metal.m" -o "$bin.metal.o" &&
+      if nm "$bin.core.o" "$bin.metal.o" 2>/dev/null | grep -E 'MTLCreateSystemDefaultDevice|newCommandQueue|commit'; then
+        echo "PION_GPU_HOST_ONLY object contains forbidden symbol"; false
+      fi &&
+      if strings "$bin.core.o" "$bin.metal.o" 2>/dev/null | grep -E 'MTLCreateSystemDefaultDevice|newCommandQueue|commit'; then
+        echo "PION_GPU_HOST_ONLY object contains forbidden string/selector"; false
+      fi &&
+      $CC -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_HOST_ONLY -fobjc-arc \
+        "$bin.core.o" "$bin.metal.o" "$src/pion_gpu_host_test.m" -framework Metal -framework Foundation \
+        -framework IOSurface -lpthread -o "$bin" &&
+      "$bin"
+  } >"$log" 2>&1; then
+    echo "ok   gpu host-only: $(tail -n 1 "$log") (0 forbidden symbols/strings)"
+  else
+    echo "FAIL gpu host-only" >"$bin.failed"
+    echo "FAIL gpu host-only"
+  fi
+}
+
 T0=$(date +%s)
 pids=""
 for pkg in $PKGS; do
@@ -160,6 +205,20 @@ case " $PKGS " in
     pids="$pids $!"
     ;;
 esac
+if [ "$OS" = Darwin ]; then
+  case " $PKGS " in
+    *" gpu "*)
+      gpu_host_variant o2 -O2 &
+      pids="$pids $!"
+      gpu_host_variant asan -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined &
+      pids="$pids $!"
+      gpu_host_variant tsan -O1 -g -fsanitize=thread &
+      pids="$pids $!"
+      gpu_host_only &
+      pids="$pids $!"
+      ;;
+  esac
+fi
 for p in $pids; do
   wait "$p"
 done

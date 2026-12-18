@@ -130,6 +130,69 @@ targets with raw and compare sampling, polygon offset on coplanar quads, all six
 generated mipmaps, HDR readback, a four-instance `mat4` stream, point coordinates and a vertex
 shader reading an `Rgba32Float` table.
 
+## Host adoption (`native/pion_gpu_host.h`)
+
+A native host renderer that already owns a GPU device can adopt it through the C ABI in
+`native/pion_gpu_host.h` instead of creating a second device, rendering directly into host
+textures without CPU readback. The Pion API intentionally does not wrap adopted devices (Pion
+`Device` values cannot adopt a host device); Pion exposes only `host_api_v1() -> Ptr`, a pointer
+to the static read-only v1 function table (not a resource handle), so a host renderer does not
+need a link-time dependency on `packages/gpu`.
+
+- **`pion_gpu_device_adopt` / `pion_gpu_device_caps`**: borrows the host's `id<MTLDevice>`
+  (Metal; D3D11 adoption pending the D3D11 backend; GLES3 host adoption is not implemented and
+  returns `Unsupported`) and returns a normal generation-checked `Device` handle.
+  `pion_gpu_device_caps` queries device limits and feature support (`max_texture_dim`, `msaa_4x`,
+  `float_targets`, `float_msaa`, `depth_resolve_4x`, `bgra8_targets`) so hosts can choose
+  fallbacks without probing. `pion_gpu_device_close` destroys bridge-owned objects and drops its
+  reference without tearing down the host device.
+- **Forward-compatible descriptors (fail-closed)**: `pion_gpu_host_device`,
+  `pion_gpu_host_texture`, and `pion_gpu_host_caps` accept `struct_size` in
+  `[PION_GPU_HOST_*_V1_SIZE, PION_GPU_HOST_MAX_STRUCT_SIZE]` (4096); new struct and function-table
+  fields are append-only with zero-value v1 compatibility. Input structs with non-zero trailing
+  bytes unknown to this version are rejected (`Unsupported`); output structs (`pion_gpu_host_caps`)
+  zero any trailing bytes in `[sizeof(*out), struct_size)`.
+- **`pion_gpu_rt_wrap` / `pion_gpu_texture_wrap`**: wrap single-sample 2D host textures (including
+  `PION_GPU_FMT_BGRA8_UNORM`) after validating the underlying texture's protocol, device, 2D
+  single-sample type, storage mode (refusing `MTLStorageModeMemoryless`), hazard tracking mode
+  (refusing `MTLHazardTrackingModeUntracked`), pixel format, dimensions, mip count and usage
+  bits. Wrapped render targets allocate and own their own MSAA and depth attachments (including
+  resolved 4x depth textures on Apple3+ / Mac2 GPUs). Self-sampling is refused by underlying
+  backing identity (`parentTexture` root, overlapping `buffer` byte ranges, and matching
+  `iosurface` + `iosurfacePlane`) even across texture views or distinct handles.
+  - **Internal attachment retention (enforced)**: bridge-allocated internal attachments on wrapped
+    targets (4x MSAA color and depth) are NOT preserved across passes. Every pass into a wrapped
+    target with `samples == 4` must set `clear_color`, and every pass into a wrapped target with
+    depth must set `clear_depth` (otherwise refused with `InvalidArgument` before encoding).
+    Single-sample color-only wrapped targets have no internal attachments and may omit
+    `clear_color` to draw over existing host texture contents. Pass outputs remain sampleable via
+    `rt_texture` / `rt_depth_texture` until the next pass. Self-created targets (`rt_new_ex`)
+    keep their normal preserve-when-not-cleared semantics.
+  - **Internal attachment memory budget (Metal)**: MSAA color (`samples == 4`) allocates
+    `w * h * 4 * bpp` bytes (`bpp` = 4 for `Rgba8Unorm`/`Rgba8UnormSrgb`/`Bgra8Unorm`/`Rg16Float`,
+    8 for `Rgba16Float`); depth (`depth_fmt != None`) allocates `w * h * samples * 4` bytes
+    (`Depth32Float`); resolved depth (`depth_fmt != None && samples == 4`, Apple3+ / Mac2 GPUs)
+    allocates `w * h * 4` bytes (`Depth32Float`).
+- **`pion_gpu_render_pass_host`**: validates and encodes a serialized pass into the host's own
+  `id<MTLCommandBuffer>` without committing or waiting (a refused or OOM pass encodes nothing).
+  `host_cmd` must belong to the adopted device, must retain its references (`retainedReferences`,
+  not `commandBufferWithUnretainedReferences`), and must have no encoder currently open on it.
+  If the host discards (does not commit) an encoded `host_cmd`, the target's contents are
+  undefined and the next pass must clear; sampling a self-created target before its first pass
+  also reads undefined contents.
+- **Buffer renaming & cost**: on adopted Metal devices, `buffer_update` renames a buffer after
+  it has been bound in a host pass so in-flight command buffers never race with CPU writes;
+  synchronous `render_pass`, `read_rgba8`, `read_rgba16f` and `generate_mipmaps` return
+  `Unsupported`. Because renaming allocates and copies the entire buffer even for a small partial
+  update, hosts doing small per-frame updates should split them into smaller buffers.
+- **`-DPION_GPU_HOST_ONLY`**: compiles out self-created devices, command queues, `commit` and
+  wait paths completely (verified by `nm` and `strings` in `scripts/c-suite.sh`). This macro only
+  applies when a host compiles the C/ObjC sources directly with `-DPION_GPU_HOST_ONLY`; packages
+  built through `pionc` do not receive this define and still link self-created device / queue /
+  `commit` symbols. `native/pion_gpu_host_test.m` acts as a Metal host and tests parity, no-wait
+  buffer renaming, rejections, lifetimes and concurrency under `-O2`, ASan+UBSan, TSan and
+  `PION_GPU_HOST_ONLY`.
+
 `bench/pipelines_bench.c` (Metal, not in CI) times N distinct, realistically sized shaders built
 one by one against one `pion_gpu_pipelines_new` batch, each on a cold shader cache (every source
 salted per run), then again with the device's library cache warm. On an 18-core Apple M5 Pro

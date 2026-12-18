@@ -15,6 +15,9 @@ typedef struct pgb_caps {
   int float_targets;    /* RG16F / RGBA16F render targets supported (GLES:
                            EXT_color_buffer_float or EXT_color_buffer_half_float) */
   int float_msaa;       /* ... also with 4 samples */
+  int msaa_4x;          /* 4x multisampled color/depth targets supported */
+  int depth_resolve_4x; /* 4x multisampled targets expose a resolved depth texture */
+  int bgra8_targets;    /* BGRA8_UNORM pipelines / wrapped host targets supported */
 } pgb_caps;
 
 typedef struct pgb_sampler_desc {
@@ -138,5 +141,16 @@ int pgb_read_rgba16f(void *dev, void *rt, int w, int h, unsigned char *out, char
 /* Shared helpers (defined in pion_gpu.c). */
 char *pgb_strdup(const char *s);
 void pgb_set_err(char **err, const char *msg);
+
+/* Host device adoption (backends without support return PION_GPU_E_UNSUPPORTED). */
+int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_caps *caps,
+                     char **err);
+int pgb_texture_wrap(void *dev, void *native_tex, int w, int h, int fmt, int levels, void **out,
+                     char **err);
+int pgb_rt_wrap(void *dev, void *native_color, int w, int h, int fmt, int levels, int depth_fmt,
+                int samples, void **out, void **color, void **depth, int *sampleable, char **err);
+int pgb_textures_alias(void *a, void *b);
+int pgb_render_pass_host(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *draws, int n,
+                         void *host_cmd, char **err);
 
 #endif

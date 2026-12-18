@@ -12,12 +12,20 @@
  * Every pass, upload and readback is committed and waited for before the call returns, so the
  * CPU never writes a buffer the GPU is still reading and no object is released while in use.
  * Backend objects are Objective-C objects handed to the core as retained `void *`
- * (`__bridge_retained`), released by the matching `*_free`. */
+ * (`__bridge_retained`), released by the matching `*_free`.
+ *
+ * Each device caches compiled MSL libraries by source (bounded, least recently used out), so
+ * pipelines that differ only in fixed-function state compile their source once.
+ * `pgb_pipelines_new` compiles a batch's uncached unique sources, then its pipeline states, on
+ * the global concurrent queue (`dispatch_apply`): `MTLDevice` creation methods are thread-safe,
+ * and each worker writes only its own result slot; the cache itself is only touched by the
+ * calling thread, which holds the device lock. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include "pion_gpu_backend.h"
 
+#include <dispatch/dispatch.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -29,14 +37,48 @@
 _Static_assert(PG_VERTEX_BUFFER_INDEX + PION_GPU_MAX_VERTEX_BUFFERS <= 31,
                "vertex buffer streams must fit Metal's 31 buffer slots");
 
+/* Library cache bounds: entries and source bytes. */
+#define PG_LIB_CACHE_MAX 256
+#define PG_LIB_CACHE_MAX_BYTES ((size_t)64 << 20)
+
+@interface PGLibEntry : NSObject {
+ @public
+  id<MTLLibrary> lib;
+  NSString *key;
+  size_t bytes;
+}
+@end
+@implementation PGLibEntry
+@end
+
 @interface PGDevice : NSObject {
  @public
   id<MTLDevice> dev;
   id<MTLCommandQueue> queue;
+  /* MSL source -> library; `lib_order` least recently used first. Device lock only. */
+  NSMutableDictionary<NSString *, PGLibEntry *> *libs;
+  NSMutableArray<PGLibEntry *> *lib_order;
+  size_t lib_bytes;
 }
 @end
 @implementation PGDevice
 @end
+
+#ifdef PION_GPU_TESTING
+/* Test hooks (C suite only): library compiles so far, and a smaller cache to reach eviction. */
+#include <stdatomic.h>
+static _Atomic long long g_test_msl_compiles;
+static _Atomic int g_test_cache_max = PG_LIB_CACHE_MAX;
+long long pion_gpu_test_msl_compiles(void) { return atomic_load(&g_test_msl_compiles); }
+void pion_gpu_test_set_lib_cache_max(int n) {
+  atomic_store(&g_test_cache_max, n > 0 && n <= PG_LIB_CACHE_MAX ? n : PG_LIB_CACHE_MAX);
+}
+#define PG_CACHE_MAX ((NSUInteger)atomic_load(&g_test_cache_max))
+#define PG_COUNT_COMPILE() ((void)atomic_fetch_add(&g_test_msl_compiles, 1))
+#else
+#define PG_CACHE_MAX ((NSUInteger)PG_LIB_CACHE_MAX)
+#define PG_COUNT_COMPILE() ((void)0)
+#endif
 
 @interface PGBuffer : NSObject {
  @public
@@ -158,6 +200,8 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
     }
     PGDevice *d = [PGDevice new];
     d->dev = dev;
+    d->libs = [NSMutableDictionary new];
+    d->lib_order = [NSMutableArray new];
     d->queue = [dev newCommandQueue];
     if (!d->queue) {
       pgb_set_err(err, "Metal unavailable: cannot create a command queue");
@@ -385,7 +429,12 @@ static MTLRenderPassDescriptor *pass_desc(PGRenderTarget *r, BOOL clear_color, M
  * ones keep their multisampled depth unresolved and `rt_depth_texture` refuses the target. */
 static BOOL depth_resolve_supported(id<MTLDevice> dev) {
   if (@available(macOS 10.15, iOS 13.0, *)) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    /* Mac2 is deprecated from the macOS 27 SDK on, but still names the non-Apple GPUs of older
+     * Macs that resolve depth. */
     return [dev supportsFamily:MTLGPUFamilyApple3] || [dev supportsFamily:MTLGPUFamilyMac2];
+#pragma clang diagnostic pop
   }
   return NO;
 }
@@ -558,25 +607,13 @@ static void record_arguments(NSArray<MTLArgument *> *args, int64_t *ub_min_size)
 }
 #pragma clang diagnostic pop
 
-int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t *ub_min_size,
-                     char **err) {
+/* Builds a pipeline from its compiled library: entry points, pipeline state with binding
+ * reflection, depth state. Thread-safe (only `MTLDevice` / `MTLLibrary` creation methods and the
+ * caller's own `out`, `ub_min_size` and `err`), so batches run it on worker threads. */
+static int build_pipeline(PGDevice *d, id<MTLLibrary> lib, const pgb_pipeline_desc *pd, void **out,
+                          int64_t *ub_min_size, char **err) {
   @autoreleasepool {
-    PGDevice *d = (__bridge PGDevice *)dev;
-    if (!pd->msl_source[0]) {
-      pgb_set_err(err, "the metal backend needs msl_source");
-      return PION_GPU_E_SHADER_COMPILE;
-    }
     NSError *e = nil;
-    NSString *src = [NSString stringWithUTF8String:pd->msl_source];
-    if (!src) {
-      pgb_set_err(err, "msl_source is not valid UTF-8");
-      return PION_GPU_E_SHADER_COMPILE;
-    }
-    id<MTLLibrary> lib = [d->dev newLibraryWithSource:src options:nil error:&e];
-    if (!lib) {
-      set_err_ns(err, "msl", e);
-      return PION_GPU_E_SHADER_COMPILE;
-    }
     NSString *vn = [NSString stringWithUTF8String:pd->msl_vertex_entry];
     NSString *fn = [NSString stringWithUTF8String:pd->msl_fragment_entry];
     id<MTLFunction> vf = vn.length ? [lib newFunctionWithName:vn] : nil;
@@ -683,6 +720,219 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
     p->slope = pd->polygon_offset ? pd->offset_factor : 0.0f;
     *out = (__bridge_retained void *)p;
     return PION_GPU_OK;
+  }
+}
+
+static void lib_cache_touch(PGDevice *d, PGLibEntry *en) {
+  [d->lib_order removeObjectIdenticalTo:en];
+  [d->lib_order addObject:en];
+}
+
+/* The cached library of `src` (most recently used now), or nil. Device lock held. */
+static id<MTLLibrary> lib_cache_get(PGDevice *d, NSString *src) {
+  PGLibEntry *en = d->libs[src];
+  if (!en) {
+    return nil;
+  }
+  lib_cache_touch(d, en);
+  return en->lib;
+}
+
+/* Caches `lib` for `src` (`bytes` long), evicting the least recently used entries past either
+ * bound; a source larger than the byte bound alone is not cached. Device lock held. */
+static void lib_cache_put(PGDevice *d, NSString *src, size_t bytes, id<MTLLibrary> lib) {
+  if (bytes > PG_LIB_CACHE_MAX_BYTES) {
+    return;
+  }
+  PGLibEntry *old = d->libs[src];
+  if (old) {
+    lib_cache_touch(d, old);
+    return;
+  }
+  PGLibEntry *en = [PGLibEntry new];
+  en->lib = lib;
+  en->key = [src copy];
+  en->bytes = bytes;
+  d->libs[en->key] = en;
+  [d->lib_order addObject:en];
+  d->lib_bytes += bytes;
+  while (d->lib_order.count > 0 &&
+         (d->lib_order.count > PG_CACHE_MAX || d->lib_bytes > PG_LIB_CACHE_MAX_BYTES)) {
+    PGLibEntry *victim = d->lib_order[0];
+    [d->lib_order removeObjectAtIndex:0];
+    [d->libs removeObjectForKey:victim->key];
+    d->lib_bytes -= victim->bytes;
+  }
+}
+
+/* The pipeline's MSL source as a string (nil: refused, `err` set). */
+static NSString *msl_string(const pgb_pipeline_desc *pd, char **err) {
+  if (!pd->msl_source[0]) {
+    pgb_set_err(err, "the metal backend needs msl_source");
+    return nil;
+  }
+  NSString *src = [NSString stringWithUTF8String:pd->msl_source];
+  if (!src) {
+    pgb_set_err(err, "msl_source is not valid UTF-8");
+  }
+  return src;
+}
+
+static id<MTLLibrary> compile_library(PGDevice *d, NSString *src, char **err) {
+  NSError *e = nil;
+  PG_COUNT_COMPILE();
+  id<MTLLibrary> lib = [d->dev newLibraryWithSource:src options:nil error:&e];
+  if (!lib) {
+    set_err_ns(err, "msl", e);
+  }
+  return lib;
+}
+
+int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t *ub_min_size,
+                     char **err) {
+  @autoreleasepool {
+    PGDevice *d = (__bridge PGDevice *)dev;
+    NSString *src = msl_string(pd, err);
+    if (!src) {
+      return PION_GPU_E_SHADER_COMPILE;
+    }
+    id<MTLLibrary> lib = lib_cache_get(d, src);
+    if (!lib) {
+      lib = compile_library(d, src, err);
+      if (!lib) {
+        return PION_GPU_E_SHADER_COMPILE;
+      }
+      lib_cache_put(d, src, strlen(pd->msl_source), lib);
+    }
+    return build_pipeline(d, lib, pd, out, ub_min_size, err);
+  }
+}
+
+/* One worker's result: a retained object (library or PGPipeline) or a status and message. */
+typedef struct pg_result {
+  int rc;
+  char *msg;
+  void *obj;
+} pg_result;
+
+int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *pds, int n, void **out, int64_t *ub_min_size,
+                      int *failed, char **err) {
+  @autoreleasepool {
+    PGDevice *d = (__bridge PGDevice *)dev;
+    *failed = -1;
+    for (int i = 0; i < n; i++) {
+      out[i] = NULL;
+    }
+    if (n <= 0 || n > PION_GPU_MAX_BATCH_PIPELINES) {
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
+    /* Unique sources, in first-use order; cached ones resolved here, the rest compiled below. */
+    int src_of[PION_GPU_MAX_BATCH_PIPELINES];
+    NSMutableDictionary<NSString *, NSNumber *> *uniq = [NSMutableDictionary dictionaryWithCapacity:(NSUInteger)n];
+    NSMutableArray<NSString *> *usrc = [NSMutableArray arrayWithCapacity:(NSUInteger)n];
+    size_t ubytes[PION_GPU_MAX_BATCH_PIPELINES];
+    for (int i = 0; i < n; i++) {
+      NSString *src = msl_string(&pds[i], err);
+      if (!src) {
+        *failed = i;
+        return PION_GPU_E_SHADER_COMPILE;
+      }
+      NSNumber *u = uniq[src];
+      if (!u) {
+        u = @(usrc.count);
+        uniq[src] = u;
+        ubytes[usrc.count] = strlen(pds[i].msl_source);
+        [usrc addObject:src];
+      }
+      src_of[i] = u.intValue;
+    }
+    const int nu = (int)usrc.count;
+    NSMutableArray *ulibs = [NSMutableArray arrayWithCapacity:(NSUInteger)nu];
+    int need[PION_GPU_MAX_BATCH_PIPELINES], nneed = 0;
+    for (int u = 0; u < nu; u++) {
+      id<MTLLibrary> lib = lib_cache_get(d, usrc[(NSUInteger)u]);
+      [ulibs addObject:lib ? (id)lib : (id)[NSNull null]];
+      if (!lib) {
+        need[nneed++] = u;
+      }
+    }
+    pg_result lres[PION_GPU_MAX_BATCH_PIPELINES];
+    memset(lres, 0, sizeof lres);
+    if (nneed > 0) {
+      NSArray<NSString *> *srcs = [usrc copy];
+      const int *needp = need;
+      pg_result *lp = lres;
+      dispatch_apply((size_t)nneed, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+        @autoreleasepool {
+          id<MTLLibrary> lib = compile_library(d, srcs[(NSUInteger)needp[k]], &lp[k].msg);
+          if (lib) {
+            lp[k].obj = (__bridge_retained void *)lib;
+          } else {
+            lp[k].rc = PION_GPU_E_SHADER_COMPILE;
+          }
+        }
+      });
+    }
+    /* Back on this thread: cache what compiled (also when another source failed) and find the
+     * first pipeline, by index, whose source did not compile. */
+    int lib_fail[PION_GPU_MAX_BATCH_PIPELINES]; /* per unique source: lres index + 1, or 0 */
+    memset(lib_fail, 0, sizeof lib_fail);
+    for (int k = 0; k < nneed; k++) {
+      int u = need[k];
+      if (lres[k].obj) {
+        id<MTLLibrary> lib = (__bridge_transfer id<MTLLibrary>)lres[k].obj;
+        lres[k].obj = NULL;
+        ulibs[(NSUInteger)u] = lib;
+        lib_cache_put(d, usrc[(NSUInteger)u], ubytes[u], lib);
+      } else {
+        lib_fail[u] = k + 1;
+      }
+    }
+    int rc = PION_GPU_OK;
+    for (int i = 0; i < n && rc == PION_GPU_OK; i++) {
+      int k = lib_fail[src_of[i]];
+      if (k) {
+        rc = lres[k - 1].rc;
+        *failed = i;
+        pgb_set_err(err, lres[k - 1].msg ? lres[k - 1].msg : "msl: compile failed");
+      }
+    }
+    for (int k = 0; k < nneed; k++) {
+      free(lres[k].msg);
+    }
+    if (rc != PION_GPU_OK) {
+      return rc;
+    }
+    /* Every source compiled: build the pipeline states concurrently. */
+    pg_result pres[PION_GPU_MAX_BATCH_PIPELINES];
+    memset(pres, 0, sizeof pres);
+    {
+      NSArray *libs = [ulibs copy];
+      const int *srcp = src_of;
+      pg_result *pp = pres;
+      dispatch_apply((size_t)n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        @autoreleasepool {
+          pp[i].rc = build_pipeline(d, (id<MTLLibrary>)libs[(NSUInteger)srcp[i]], &pds[i], &pp[i].obj,
+                                    ub_min_size + i * (PION_GPU_MAX_BINDING_SLOT + 1), &pp[i].msg);
+        }
+      });
+    }
+    for (int i = 0; i < n; i++) {
+      if (rc == PION_GPU_OK && pres[i].rc != PION_GPU_OK) {
+        rc = pres[i].rc;
+        *failed = i;
+        pgb_set_err(err, pres[i].msg ? pres[i].msg : "pipeline: creation failed");
+      }
+      free(pres[i].msg);
+    }
+    for (int i = 0; i < n; i++) {
+      if (rc == PION_GPU_OK) {
+        out[i] = pres[i].obj;
+      } else if (pres[i].obj) {
+        pgb_pipeline_free(dev, pres[i].obj);
+      }
+    }
+    return rc;
   }
 }
 

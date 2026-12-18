@@ -17,6 +17,7 @@
 #include "pion_gpu_backend.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1270,6 +1271,35 @@ bad:
   return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline descriptor");
 }
 
+/* Checks a parsed pipeline against the device and copies what the core keeps of it into `p`. */
+static int pipeline_meta(const pg_device *d, const pgb_pipeline_desc *pd, pg_pipeline *p, char **err) {
+  if (is_float_fmt(pd->color_format) &&
+      (!d->caps.float_targets || (pd->sample_count > 1 && !d->caps.float_msaa))) {
+    return fail(err, PION_GPU_E_UNSUPPORTED, "float render targets are not supported by this device");
+  }
+  p->color_format = pd->color_format;
+  p->has_depth = pd->has_depth;
+  p->sample_count = pd->sample_count;
+  p->n_streams = pd->n_streams;
+  for (int i = 0; i < pd->n_streams; i++) {
+    p->stream_stride[i] = pd->stream_stride[i];
+    p->stream_step[i] = pd->stream_step[i];
+  }
+  for (int i = 0; i < pd->n_attrs; i++) {
+    p->stream_used[pd->attrs[i].slot] = 1;
+  }
+  p->n_ub = pd->n_uniform_blocks;
+  for (int i = 0; i < pd->n_uniform_blocks; i++) {
+    p->ub_slot[i] = pd->uniform_blocks[i].slot;
+  }
+  p->n_tb = pd->n_texture_bindings;
+  for (int i = 0; i < pd->n_texture_bindings; i++) {
+    p->tb_tex[i] = pd->texture_bindings[i].slot;
+    p->tb_samp[i] = pd->texture_bindings[i].slot2;
+  }
+  return PION_GPU_OK;
+}
+
 int64_t pion_gpu_pipeline_new(int64_t dev, const void *desc, int64_t len, char **err) {
   if (!desc || len <= 0 || len > PION_GPU_MAX_DESC_BYTES) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline descriptor");
@@ -1291,31 +1321,10 @@ int64_t pion_gpu_pipeline_new(int64_t dev, const void *desc, int64_t len, char *
     rc = PION_GPU_E_OUT_OF_MEMORY;
     goto out;
   }
-  if (is_float_fmt(pd.color_format) &&
-      (!d->caps.float_targets || (pd.sample_count > 1 && !d->caps.float_msaa))) {
+  rc = pipeline_meta(d, &pd, p, err);
+  if (rc != PION_GPU_OK) {
     free(p);
-    rc = fail(err, PION_GPU_E_UNSUPPORTED, "float render targets are not supported by this device");
     goto out;
-  }
-  p->color_format = pd.color_format;
-  p->has_depth = pd.has_depth;
-  p->sample_count = pd.sample_count;
-  p->n_streams = pd.n_streams;
-  for (int i = 0; i < pd.n_streams; i++) {
-    p->stream_stride[i] = pd.stream_stride[i];
-    p->stream_step[i] = pd.stream_step[i];
-  }
-  for (int i = 0; i < pd.n_attrs; i++) {
-    p->stream_used[pd.attrs[i].slot] = 1;
-  }
-  p->n_ub = pd.n_uniform_blocks;
-  for (int i = 0; i < pd.n_uniform_blocks; i++) {
-    p->ub_slot[i] = pd.uniform_blocks[i].slot;
-  }
-  p->n_tb = pd.n_texture_bindings;
-  for (int i = 0; i < pd.n_texture_bindings; i++) {
-    p->tb_tex[i] = pd.texture_bindings[i].slot;
-    p->tb_samp[i] = pd.texture_bindings[i].slot2;
   }
   rc = dev_enter(d);
   if (rc == PION_GPU_OK) {
@@ -1338,6 +1347,207 @@ int64_t pion_gpu_pipeline_new(int64_t dev, const void *desc, int64_t len, char *
 out:
   free_pipeline_desc(&pd);
   unpin((uint32_t)di);
+  return rc;
+}
+
+/* Prefixes the message in `*err` (or, without one, the status) with `pipeline <index>: `. */
+static void prefix_err(char **err, int index, int status) {
+  if (!err) {
+    return;
+  }
+  char head[48];
+  snprintf(head, sizeof head, "pipeline %d: ", index);
+  const char *body = *err ? *err : status == PION_GPU_E_OUT_OF_MEMORY ? "out of memory" : "failed";
+  size_t hn = strlen(head), bn = strlen(body);
+  char *m = (char *)malloc(hn + bn + 1);
+  if (!m) {
+    return; /* keep the unprefixed message */
+  }
+  memcpy(m, head, hn);
+  memcpy(m + hn, body, bn + 1);
+  free(*err);
+  *err = m;
+}
+
+static uint32_t rd_u32_at(const unsigned char *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Frees a batch's core objects and the backend pipelines they hold (device lock not held). */
+static void discard_batch(pg_device *d, pg_pipeline **ps, int n) {
+  int any_bk = 0;
+  for (int i = 0; i < n; i++) {
+    any_bk |= ps[i] && ps[i]->bk;
+  }
+  if (any_bk) {
+    pg_lock(&d->lock);
+    int entered = pgb_enter(d->bk) == PION_GPU_OK;
+    for (int i = 0; i < n; i++) {
+      if (ps[i] && ps[i]->bk) {
+        pgb_pipeline_free(d->bk, ps[i]->bk);
+        ps[i]->bk = NULL;
+      }
+    }
+    if (entered) {
+      (void)pgb_leave(d->bk); /* teardown: see discard_obj */
+    }
+    pg_unlock(&d->lock);
+  }
+  for (int i = 0; i < n; i++) {
+    free(ps[i]);
+    ps[i] = NULL;
+  }
+}
+
+int pion_gpu_pipelines_new(int64_t dev, const void *descs, int64_t len, int64_t *out, int64_t cap,
+                           int32_t *failed_index, char **err) {
+  if (failed_index) {
+    *failed_index = -1;
+  }
+  if (!descs || len < 4 || len > PION_GPU_MAX_BATCH_BYTES) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline batch");
+  }
+  const unsigned char *bytes = (const unsigned char *)descs;
+  uint32_t count = rd_u32_at(bytes);
+  if (count > PION_GPU_MAX_BATCH_PIPELINES) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "too many pipelines in one batch (at most 256)");
+  }
+  if (count > 0 && (!out || cap < (int64_t)count)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "pipeline batch output too small");
+  }
+  /* Frame first (offsets only), so a malformed frame never parses any descriptor. */
+  int64_t off[PION_GPU_MAX_BATCH_PIPELINES], dlen[PION_GPU_MAX_BATCH_PIPELINES];
+  int64_t pos = 4;
+  for (uint32_t i = 0; i < count; i++) {
+    if (len - pos < 4) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline batch");
+    }
+    int64_t n = (int64_t)rd_u32_at(bytes + pos);
+    pos += 4;
+    if (n <= 0 || n > PION_GPU_MAX_DESC_BYTES || len - pos < n) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline batch");
+    }
+    off[i] = pos;
+    dlen[i] = n;
+    pos += n;
+  }
+  if (pos != len) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline batch");
+  }
+  if (count == 0) {
+    /* Still a device call: a closed or foreign device is refused like any other. */
+    int64_t di = pin_device(dev);
+    if (di < 0) {
+      return PION_GPU_E_INVALID_HANDLE;
+    }
+    unpin((uint32_t)di);
+    return 0;
+  }
+  const int n = (int)count;
+  const size_t ubn = PION_GPU_MAX_BINDING_SLOT + 1;
+  pgb_pipeline_desc *pds = (pgb_pipeline_desc *)calloc((size_t)n, sizeof *pds);
+  pg_pipeline **ps = (pg_pipeline **)calloc((size_t)n, sizeof *ps);
+  void **bks = (void **)calloc((size_t)n, sizeof *bks);
+  int64_t *ub = (int64_t *)calloc((size_t)n * ubn, sizeof *ub);
+  int parsed = 0, pinned = 0, bad = -1;
+  int64_t di = -1;
+  int rc = PION_GPU_OK;
+  pg_device *d = NULL;
+  if (!pds || !ps || !bks || !ub) {
+    rc = PION_GPU_E_OUT_OF_MEMORY;
+    goto out;
+  }
+  /* Every descriptor parses (outside every lock) before the device is touched. */
+  for (; parsed < n; parsed++) {
+    rc = parse_pipeline(bytes + off[parsed], dlen[parsed], &pds[parsed], err);
+    if (rc != PION_GPU_OK) {
+      bad = parsed;
+      parsed++; /* its partial strings are freed with the rest */
+      goto out;
+    }
+  }
+  di = pin_device(dev);
+  if (di < 0) {
+    rc = PION_GPU_E_INVALID_HANDLE;
+    goto out;
+  }
+  pinned = 1;
+  d = device_obj((uint32_t)di);
+  for (int i = 0; i < n; i++) {
+    ps[i] = (pg_pipeline *)calloc(1, sizeof **ps);
+    if (!ps[i]) {
+      rc = PION_GPU_E_OUT_OF_MEMORY;
+      goto out;
+    }
+    rc = pipeline_meta(d, &pds[i], ps[i], err);
+    if (rc != PION_GPU_OK) {
+      bad = i;
+      goto out;
+    }
+  }
+  rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    int bfail = -1;
+    rc = pgb_pipelines_new(d->bk, pds, n, bks, ub, &bfail, err);
+    if (rc == PION_GPU_OK) {
+      for (int i = 0; i < n; i++) {
+        ps[i]->bk = bks[i];
+        memcpy(ps[i]->ub_min, ub + (size_t)i * ubn, sizeof ps[i]->ub_min);
+      }
+    } else {
+      bad = bfail >= 0 && bfail < n ? bfail : -1;
+    }
+    rc = leave_with(d, rc);
+  }
+  if (rc != PION_GPU_OK) {
+    goto out;
+  }
+  /* Publish all or nothing: one g_table_lock hold, after checking there is room for every slot
+   * (a free slot always has a generation below the maximum, so none of these can fail). */
+  pg_lock(&g_table_lock);
+  if ((int64_t)g_nfree + (PION_GPU_MAX_SLOTS - (int64_t)g_used) < n) {
+    pg_unlock(&g_table_lock);
+    rc = fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+    goto out;
+  }
+  for (int i = 0; i < n; i++) {
+    out[i] = alloc_slot_locked(K_PIPELINE, ps[i], (uint32_t)di);
+  }
+  pg_unlock(&g_table_lock);
+  for (int i = 0; i < n; i++) {
+    ps[i] = NULL; /* owned by the table now */
+  }
+  rc = n;
+out:
+  if (rc < 0) {
+    if (ps) {
+      if (d) {
+        discard_batch(d, ps, n);
+      } else {
+        for (int i = 0; i < n; i++) {
+          free(ps[i]);
+        }
+      }
+    }
+    if (bad >= 0) {
+      prefix_err(err, bad, rc);
+      if (failed_index) {
+        *failed_index = bad;
+      }
+    }
+  }
+  if (pds) {
+    for (int i = 0; i < parsed; i++) {
+      free_pipeline_desc(&pds[i]);
+    }
+  }
+  free(pds);
+  free(ps);
+  free(bks);
+  free(ub);
+  if (pinned) {
+    unpin((uint32_t)di);
+  }
   return rc;
 }
 

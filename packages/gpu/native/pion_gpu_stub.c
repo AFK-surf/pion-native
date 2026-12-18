@@ -63,6 +63,12 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *d, void **out, int64_t 
   return PION_GPU_E_UNSUPPORTED;
 }
 void pgb_pipeline_free(void *dev, void *pipe) { (void)dev, (void)pipe; }
+int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out, int64_t *ub_min_size,
+                      int *failed, char **err) {
+  (void)dev, (void)d, (void)n, (void)out, (void)ub_min_size, (void)err;
+  *failed = -1;
+  return PION_GPU_E_UNSUPPORTED;
+}
 
 int pgb_render_pass(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *draws, int n,
                     char **err) {

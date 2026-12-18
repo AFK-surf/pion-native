@@ -120,6 +120,13 @@ void pgb_rt_free(void *dev, void *rt);
 int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *d, void **out, int64_t *ub_min_size,
                      char **err);
 void pgb_pipeline_free(void *dev, void *pipe);
+/* Creates `n` (1..PION_GPU_MAX_BATCH_PIPELINES) pipelines, all or nothing: on success `out[i]`
+ * receives pipeline i and `ub_min_size[i * (PION_GPU_MAX_BINDING_SLOT + 1) + slot]` its uniform
+ * sizes (zeroed by the caller); on failure every pipeline the call made is freed, `out` is all
+ * NULL, `*failed` receives the failing index (-1: not one descriptor's) and `err` its message
+ * (without the index). */
+int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out, int64_t *ub_min_size,
+                      int *failed, char **err);
 
 int pgb_render_pass(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *draws, int n,
                     char **err);

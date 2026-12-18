@@ -122,6 +122,8 @@ extern "C" {
 #define PION_GPU_MAX_TEXTURE_DIM 16384     /* also capped by the device's own limit */
 #define PION_GPU_MAX_DRAWS 65536           /* per render pass */
 #define PION_GPU_MAX_DESC_BYTES (64LL << 20)
+#define PION_GPU_MAX_BATCH_PIPELINES 256   /* per `pion_gpu_pipelines_new` call */
+#define PION_GPU_MAX_BATCH_BYTES (256LL << 20)
 
 /* The compiled-in backend: "gles3", "metal" or "unsupported" (static string). */
 const char *pion_gpu_backend_name(void);
@@ -187,6 +189,18 @@ void pion_gpu_rt_destroy(int64_t dev, int64_t rt);
 /* `desc` is the serialized `PipelineDesc` (see `src/gpu.pion`, `encode_pipeline`). */
 int64_t pion_gpu_pipeline_new(int64_t dev, const void *desc, int64_t len, char **err);
 void pion_gpu_pipeline_destroy(int64_t dev, int64_t pipe);
+/* Creates `count` pipelines in one call, all or nothing. `descs` frames them as
+ * `[u32 count][u32 len_0][desc_0 bytes][u32 len_1][desc_1 bytes]...` (each a serialized
+ * `PipelineDesc`, little-endian lengths), at most `PION_GPU_MAX_BATCH_PIPELINES` of them and
+ * `PION_GPU_MAX_BATCH_BYTES` in all. Every descriptor is validated before the device is touched;
+ * a backend may then compile the shaders concurrently (Metal: unique sources and pipeline states
+ * in parallel, sources cached per device). On success `out[0..count)` (`cap` >= count) receive
+ * the handles in order and the call returns `count` (0 for an empty batch); on failure it returns
+ * a status, no handle of the batch survives, `*failed_index` (may be NULL) receives the index of
+ * the failing descriptor (-1 when the failure is not one descriptor's) and `err` its message
+ * prefixed with `pipeline <index>: `. */
+int pion_gpu_pipelines_new(int64_t dev, const void *descs, int64_t len, int64_t *out, int64_t cap,
+                           int32_t *failed_index, char **err);
 
 /* `pass` is the serialized `RenderPassDesc` followed by its draw calls (`encode_pass`). The
  * pass completes on the GPU before the call returns. */

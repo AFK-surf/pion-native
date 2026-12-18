@@ -1,6 +1,6 @@
 /* Internal interface between the portable core (`pion_gpu.c`: handle table, locking, argument
  * validation, descriptor parsing) and one backend (`pion_gpu_gles3.c`, `pion_gpu_metal.m`,
- * `pion_gpu_stub.c`). Every `pgb_*` call except `pgb_device_new` runs with the device's lock
+ * `pion_gpu_d3d11.c`). Every `pgb_*` call except `pgb_device_new` runs with the device's lock
  * held, between `pgb_enter` and `pgb_leave`, on arguments the core has already validated:
  * handles resolved to live backend objects of the same device, formats and enums in range,
  * sizes within the documented limits and every draw's vertex / index range proven in bounds.
@@ -37,6 +37,7 @@ typedef struct pgb_name_slot {
 
 typedef struct pgb_pipeline_desc {
   const char *glsl_vertex, *glsl_fragment, *msl_source, *msl_vertex_entry, *msl_fragment_entry;
+  const char *hlsl_source, *hlsl_vertex_entry, *hlsl_fragment_entry; /* v0.4 optional, NULL when absent */
   int n_uniform_blocks;
   pgb_name_slot uniform_blocks[PION_GPU_MAX_BINDING_SLOT + 1];
   int n_texture_bindings;
@@ -86,7 +87,7 @@ typedef struct pgb_draw {
   int sx, sy, sw, sh;
 } pgb_draw;
 
-/* "gles3" / "metal" / "unsupported". */
+/* "gles3" / "metal" / "d3d11". */
 const char *pgb_backend_name(void);
 
 /* Creates a device (no lock held). On failure returns a status and may set `*err`. */

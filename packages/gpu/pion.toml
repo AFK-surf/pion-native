@@ -1,8 +1,8 @@
 [package]
 name = "gpu"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
-description = "Cross-platform offscreen 3D GPU access for Pion: buffers, textures, samplers, render targets (MSAA), pipelines (polygon offset, instanced multi-stream vertex input; all-or-nothing batches compiled concurrently on Metal, with a per-device MSL library cache) and render passes, depth-only shadow targets with sampleable depth and compare samplers, mipmap generation, over OpenGL ES 3.0 (Linux / Android, EGL loaded at run time) and Metal (macOS / iOS), behind generation-checked handles with every range and binding validated, and top-down RGBA8 / RGBA16F readback identical on every backend"
+description = "Cross-platform offscreen 3D GPU access for Pion: buffers, textures, samplers, render targets (MSAA), pipelines (polygon offset, instanced multi-stream vertex input, HLSL; all-or-nothing batches compiled concurrently on Metal, with a per-device MSL library cache) and render passes, depth-only shadow targets with sampleable depth and compare samplers, mipmap generation, over OpenGL ES 3.0 (Linux / Android, EGL loaded at run time), Metal (macOS / iOS) and Direct3D 11 (Windows), behind generation-checked handles with every range and binding validated, and top-down RGBA8 / RGBA16F readback identical on every backend"
 
 [dependencies]
 
@@ -25,4 +25,5 @@ cc_flags = ["-fobjc-arc", "-O2"]
 frameworks = ["Metal", "Foundation"]
 
 [link.windows]
-c_sources = ["native/pion_gpu.c", "native/pion_gpu_stub.c"]
+c_sources = ["native/pion_gpu.c", "native/pion_gpu_d3d11.c"]
+libs = ["d3d11"]

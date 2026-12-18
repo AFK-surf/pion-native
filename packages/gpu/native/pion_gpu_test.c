@@ -15,9 +15,49 @@
 #include "pion_gpu.h"
 #include "pion_gpu_host.h"
 
+#include <stdatomic.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef HANDLE t_thread;
+typedef struct t_start_arg {
+  void *(*fn)(void *);
+  void *arg;
+} t_start_arg;
+static DWORD WINAPI t_trampoline(LPVOID p) {
+  t_start_arg a = *(t_start_arg *)p;
+  free(p);
+  a.fn(a.arg);
+  return 0;
+}
+static void t_create(t_thread *th, void *(*fn)(void *), void *arg) {
+  t_start_arg *a = (t_start_arg *)malloc(sizeof *a);
+  if (!a) {
+    abort();
+  }
+  a->fn = fn;
+  a->arg = arg;
+  *th = CreateThread(NULL, 0, t_trampoline, a, 0, NULL);
+  if (!*th) {
+    free(a);
+    abort();
+  }
+}
+static void t_join(t_thread th) {
+  WaitForSingleObject(th, INFINITE);
+  CloseHandle(th);
+}
+static void t_yield(void) { SwitchToThread(); }
+#else
 #include <pthread.h>
 #include <sched.h>
-#include <stdatomic.h>
+typedef pthread_t t_thread;
+static void t_create(t_thread *th, void *(*fn)(void *), void *arg) {
+  pthread_create(th, NULL, fn, arg);
+}
+static void t_join(t_thread th) { pthread_join(th, NULL); }
+static void t_yield(void) { sched_yield(); }
+#endif
 #if defined(__linux__)
 #include <dlfcn.h>
 #endif
@@ -25,6 +65,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(_WIN32)
 /* Mesa / the system GL stack allocate process-lifetime state we never own (the EGL display is
  * kept for the life of the process by design). */
 const char *__lsan_default_suppressions(void);
@@ -32,6 +73,7 @@ const char *__lsan_default_suppressions(void) {
   return "leak:libEGL\nleak:libGLESv2\nleak:libgallium\nleak:_dri.so\nleak:libLLVM\nleak:libglapi\n"
          "leak:libexpat\nleak:libdrm\n";
 }
+#endif
 
 static int g_checks, g_failed;
 
@@ -103,6 +145,7 @@ static void wstr(wb *b, const char *s) {
 
 typedef struct tpipe {
   const char *vs, *fs, *msl, *msl_vs, *msl_fs;
+  const char *hlsl, *hlsl_vs, *hlsl_fs; /* v0.4 extension, written when `hlsl != NULL` */
   int n_ub;
   int ub_slot[4];
   const char *ub_name[4];
@@ -114,7 +157,7 @@ typedef struct tpipe {
   int color_format, has_depth, samples, topology, cull, front;
   int depth_test, depth_write, depth_cmp;
   int blend, src_rgb, dst_rgb, op_rgb, src_a, dst_a, op_a;
-  /* v0.2 extension, written when `ext`: polygon offset, vertex buffer streams. */
+  /* v0.2 extension, written when `ext` or `hlsl`: polygon offset, vertex buffer streams. */
   int ext, po;
   float po_factor, po_units;
   int n_streams; /* 0: one stream of `stride` */
@@ -152,7 +195,7 @@ static wb encode_pipe(const tpipe *p) {
   for (size_t i = 0; i < sizeof tail / sizeof tail[0]; i++) {
     w32(&b, tail[i]);
   }
-  if (p->ext) {
+  if (p->ext || p->hlsl) {
     w32(&b, p->po);
     wf(&b, p->po_factor);
     wf(&b, p->po_units);
@@ -164,6 +207,11 @@ static wb encode_pipe(const tpipe *p) {
     }
     for (int i = 0; i < p->n_attrs; i++) {
       w32(&b, p->attr[i][3]);
+    }
+    if (p->hlsl) {
+      wstr(&b, p->hlsl);
+      wstr(&b, p->hlsl_vs ? p->hlsl_vs : "");
+      wstr(&b, p->hlsl_fs ? p->hlsl_fs : "");
     }
   }
   return b;
@@ -265,6 +313,11 @@ static const char *MSL_COLOR =
     "struct VOut { float4 pos [[position]]; float4 col; };\n"
     "vertex VOut vs_color(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos, 1.0); o.col = v.col; return o; }\n"
     "fragment float4 fs_color(VOut v [[stage_in]]) { return v.col; }\n";
+static const char *HLSL_COLOR =
+    "struct VIn { float3 pos : ATTR0; float4 col : ATTR1; };\n"
+    "struct VOut { float4 pos : SV_Position; float4 col : COLOR0; };\n"
+    "VOut vs_color(VIn v) { VOut o; o.pos = float4(v.pos, 1.0); o.col = v.col; return o; }\n"
+    "float4 fs_color(VOut v) : SV_Target { return v.col; }\n";
 
 static const char *VS_TEX =
     "#version 300 es\n"
@@ -295,6 +348,17 @@ static const char *MSL_TEX =
     "  float4 c = t.sample(s, v.uv);\n"
     "  return u.mode.x > 0.5 ? float4(c.r, c.g, 0.0, 1.0) * u.tint : c * u.tint;\n"
     "}\n";
+static const char *HLSL_TEX =
+    "cbuffer _U_frame : register(b0) { float4 tint; float4 mode; };\n"
+    "Texture2D<float4> u_tex : register(t0);\n"
+    "SamplerState u_samp : register(s0);\n"
+    "struct VIn { float2 pos : ATTR0; float2 uv : ATTR1; };\n"
+    "struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "VOut vs_tex(VIn v) { VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.uv = v.uv; return o; }\n"
+    "float4 fs_tex(VOut v) : SV_Target {\n"
+    "  float4 c = u_tex.Sample(u_samp, v.uv);\n"
+    "  return mode.x > 0.5 ? float4(c.r, c.g, 0.0, 1.0) * tint : c * tint;\n"
+    "}\n";
 
 static tpipe color_pipe(void) {
   tpipe p;
@@ -304,6 +368,9 @@ static tpipe color_pipe(void) {
   p.msl = MSL_COLOR;
   p.msl_vs = "vs_color";
   p.msl_fs = "fs_color";
+  p.hlsl = HLSL_COLOR;
+  p.hlsl_vs = "vs_color";
+  p.hlsl_fs = "fs_color";
   p.stride = 28;
   p.n_attrs = 2;
   p.attr[0][0] = 0, p.attr[0][1] = PION_GPU_VF_FLOAT32X3, p.attr[0][2] = 0;
@@ -323,6 +390,9 @@ static tpipe tex_pipe(void) {
   p.msl = MSL_TEX;
   p.msl_vs = "vs_tex";
   p.msl_fs = "fs_tex";
+  p.hlsl = HLSL_TEX;
+  p.hlsl_vs = "vs_tex";
+  p.hlsl_fs = "fs_tex";
   p.n_ub = 1;
   p.ub_slot[0] = 0;
   p.ub_name[0] = "_U_frame";
@@ -532,8 +602,11 @@ static void test_args_before_device(void) {
 
 /* Every truncation of a valid descriptor, and a few corrupted fields, are refused cleanly. */
 static void test_malformed_descriptors(void) {
+  /* Pure v0.1 descriptor (no v0.2/v0.4 tail). */
   tpipe p = tex_pipe();
+  p.hlsl = NULL;
   wb b = encode_pipe(&p);
+  CHECK_EQ(pion_gpu_pipeline_new(0, b.p, (int64_t)b.n, NULL), PION_GPU_E_INVALID_HANDLE);
   for (size_t cut = 1; cut < b.n; cut += (cut < 64 ? 1 : 37)) {
     CHECK_EQ(pion_gpu_pipeline_new(0, b.p, (int64_t)cut, NULL), PION_GPU_E_INVALID_ARGUMENT);
   }
@@ -541,6 +614,26 @@ static void test_malformed_descriptors(void) {
   w32(&extra, 0);
   CHECK_EQ(pion_gpu_pipeline_new(0, extra.p, (int64_t)extra.n, NULL), PION_GPU_E_INVALID_ARGUMENT);
   free(extra.p);
+  /* v0.4 descriptor (HLSL tail): strided truncations across the full tail and trailing garbage
+   * are refused; full descriptor reaches the device check. */
+  tpipe p2 = tex_pipe();
+  p2.hlsl = NULL;
+  p2.ext = 1;
+  wb b2 = encode_pipe(&p2);
+  size_t v2_end = b2.n;
+  free(b2.p);
+  tpipe p3 = tex_pipe();
+  p3.ext = 1;
+  wb b3 = encode_pipe(&p3);
+  CHECK(b3.n > v2_end);
+  CHECK_EQ(pion_gpu_pipeline_new(0, b3.p, (int64_t)b3.n, NULL), PION_GPU_E_INVALID_HANDLE);
+  for (size_t cut = v2_end + 1; cut < b3.n;
+       cut += (cut < v2_end + 16 || cut + 16 >= b3.n) ? 1 : 13) {
+    CHECK_EQ(pion_gpu_pipeline_new(0, b3.p, (int64_t)cut, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  }
+  w32(&b3, 0);
+  CHECK_EQ(pion_gpu_pipeline_new(0, b3.p, (int64_t)b3.n, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  free(b3.p);
   /* A string length larger than the descriptor. */
   unsigned char save[4];
   memcpy(save, b.p, 4);
@@ -1217,6 +1310,7 @@ static void test_shader_errors(int64_t dev, const char *backend) {
   tpipe p = color_pipe();
   p.fs = "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = undefined_thing; }\n";
   p.msl = "#include <metal_stdlib>\nvertex float4 vs_color() { return undefined_thing; }\n";
+  p.hlsl = "float4 vs_color() : SV_Position { return undefined_thing; }\n";
   CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_SHADER_COMPILE);
   CHECK(err != NULL && strlen(err) > 0);
   pion_gpu_free(err);
@@ -1224,6 +1318,7 @@ static void test_shader_errors(int64_t dev, const char *backend) {
   p = color_pipe();
   p.vs = "#version 300 es\nvoid main() { gl_Position = vec4(0.0) +; }\n";
   p.msl_vs = "no_such_entry";
+  p.hlsl_vs = "no_such_entry";
   CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_SHADER_COMPILE);
   CHECK(err != NULL);
   pion_gpu_free(err);
@@ -1231,6 +1326,7 @@ static void test_shader_errors(int64_t dev, const char *backend) {
   p = color_pipe();
   p.vs = "void main() { gl_Position = vec4(0.0); }\n"; /* no #version */
   p.msl_fs = "";
+  p.hlsl_fs = "";
   CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_SHADER_COMPILE);
   pion_gpu_free(err);
   err = NULL;
@@ -1248,8 +1344,10 @@ static void test_shader_errors(int64_t dev, const char *backend) {
   p = color_pipe();
   p.vs = "#version 300 es\nvoid main() { gl_Position = vec4(0.0) +; }\n";
   p.msl_vs = "no_such_entry";
+  p.hlsl_vs = "no_such_entry";
   CHECK_EQ(make_pipe(dev, &p, NULL), PION_GPU_E_SHADER_COMPILE);
   p.vs = "void main() { gl_Position = vec4(0.0); }\n";
+  p.hlsl = NULL; /* missing hlsl_source on d3d11 */
   CHECK_EQ(make_pipe(dev, &p, NULL), PION_GPU_E_SHADER_COMPILE);
   if (!strcmp(backend, "gles3")) {
     p.vs = "#version 300 es /* never closed\nvoid main() { gl_Position = vec4(0.0); }\n";
@@ -1637,23 +1735,23 @@ static void test_threads(void) {
   quad(v, -1, -1, 1, 1, 0, BLUE);
   int64_t shared = vbuf(dev, v, 6 * 7);
   enum { N = 4 };
-  pthread_t th[N];
+  t_thread th[N];
   thr_ctx ctx[N];
   for (int i = 0; i < N; i++) {
     ctx[i] = (thr_ctx){dev, rt, pipe, shared, i, 1};
-    pthread_create(&th[i], NULL, worker, &ctx[i]);
+    t_create(&th[i], worker, &ctx[i]);
   }
   for (int i = 0; i < N; i++) {
-    pthread_join(th[i], NULL);
+    t_join(th[i]);
     CHECK(ctx[i].ok);
   }
   CHECK_EQ(pion_gpu_buffer_update(dev, shared, 0, v, 4, NULL), PION_GPU_E_INVALID_HANDLE);
   /* Close racing with a drawing thread. */
   closer_ctx cc = {dev, rt, 1};
-  pthread_t victim;
-  pthread_create(&victim, NULL, closer_victim, &cc);
+  t_thread victim;
+  t_create(&victim, closer_victim, &cc);
   pion_gpu_device_close(dev);
-  pthread_join(victim, NULL);
+  t_join(victim);
   CHECK(cc.ok);
   CHECK_EQ(pion_gpu_rt_size(dev, rt, NULL), PION_GPU_E_INVALID_HANDLE);
 }
@@ -1692,16 +1790,40 @@ static const char *MSL_DEPTH =
     "                          depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
     "  float r = t.sample_compare(s, v.uv, u.mode.x); return float4(r, r, r, 1.0) * u.tint;\n"
     "}\n";
+static const char *HLSL_DEPTH =
+    "cbuffer _U_frame : register(b0) { float4 tint; float4 mode; };\n"
+    "Texture2D<float> u_tex : register(t0);\n"
+    "SamplerState u_samp : register(s0);\n"
+    "struct VIn { float2 pos : ATTR0; float2 uv : ATTR1; };\n"
+    "struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "VOut vs_tex(VIn v) { VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.uv = v.uv; return o; }\n"
+    "float4 fs_depth(VOut v) : SV_Target {\n"
+    "  float d = u_tex.Sample(u_samp, v.uv);\n"
+    "  return float4(d, d, d, 1.0) * tint;\n"
+    "}\n";
+static const char *HLSL_SHADOW =
+    "cbuffer _U_frame : register(b0) { float4 tint; float4 mode; };\n"
+    "Texture2D<float> u_tex : register(t0);\n"
+    "SamplerComparisonState u_cmp : register(s0);\n"
+    "struct VIn { float2 pos : ATTR0; float2 uv : ATTR1; };\n"
+    "struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "VOut vs_tex(VIn v) { VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.uv = v.uv; return o; }\n"
+    "float4 fs_shadow(VOut v) : SV_Target {\n"
+    "  float r = u_tex.SampleCmp(u_cmp, v.uv, mode.x);\n"
+    "  return float4(r, r, r, 1.0) * tint;\n"
+    "}\n";
 
 static tpipe depth_sample_pipe(int shadow) {
   tpipe p = tex_pipe();
   p.fs = shadow ? FS_SHADOW : FS_DEPTH;
   p.msl = MSL_DEPTH;
   p.msl_fs = shadow ? "fs_shadow" : "fs_depth";
+  p.hlsl = shadow ? HLSL_SHADOW : HLSL_DEPTH;
+  p.hlsl_fs = shadow ? "fs_shadow" : "fs_depth";
   return p;
 }
 
-/* A depth-only pipeline (no fragment stage on Metal) for `depth_fmt` targets. */
+/* A depth-only pipeline (no fragment stage on Metal / D3D11) for `depth_fmt` targets. */
 static tpipe depth_only_pipe(int depth_fmt) {
   tpipe p = color_pipe();
   p.color_format = depth_fmt;
@@ -1710,6 +1832,7 @@ static tpipe depth_only_pipe(int depth_fmt) {
   p.depth_write = 1;
   p.depth_cmp = PION_GPU_CMP_LESS;
   p.msl_fs = "";
+  p.hlsl_fs = "";
   return p;
 }
 
@@ -1881,8 +2004,14 @@ static void test_depth_targets(int64_t dev, const char *backend) {
   CHECK_EQ(tex_pass(dev, rtc, W, H, self_pipe, vb_uv, ub_white, dtc, s_near, &err), PION_GPU_E_INVALID_ARGUMENT);
   CHECK(err != NULL && strstr(err, "own texture") != NULL);
   drop_err(&err);
-  /* 4x multisampled color + depth targets resolve their depth after every pass (RGBA8 with
-   * Depth24Stencil8; RGBA16F with Depth32Float where float MSAA is supported). */
+  /* 4x multisampled color + depth targets resolve their depth after every pass when the device
+   * supports 4x depth resolve (RGBA8 with Depth24Stencil8; RGBA16F with Depth32Float where float
+   * MSAA is supported). When `depth_resolve_4x == 0` (e.g. D3D11 FL 10_0), `rt_depth_texture`
+   * must refuse the 4x target rather than silently skipping. */
+  pion_gpu_host_caps dcaps;
+  memset(&dcaps, 0, sizeof dcaps);
+  dcaps.struct_size = PION_GPU_HOST_CAPS_V1_SIZE;
+  CHECK_EQ(pion_gpu_device_caps(dev, &dcaps, &err), PION_GPU_OK);
   const int ms_fmts[2][2] = {{PION_GPU_FMT_RGBA8_UNORM, PION_GPU_FMT_DEPTH24_STENCIL8},
                              {PION_GPU_FMT_RGBA16_FLOAT, PION_GPU_FMT_DEPTH32_FLOAT}};
   for (int f = 0; f < 2; f++) {
@@ -1892,6 +2021,12 @@ static void test_depth_targets(int64_t dev, const char *backend) {
       continue;
     }
     CHECK(ms > 0);
+    if (!dcaps.depth_resolve_4x) {
+      CHECK_EQ(pion_gpu_rt_depth_texture(dev, ms, &err), PION_GPU_E_INVALID_ARGUMENT);
+      drop_err(&err);
+      pion_gpu_rt_destroy(dev, ms);
+      continue;
+    }
     int64_t dtm = pion_gpu_rt_depth_texture(dev, ms, &err);
     if (err) {
       fprintf(stderr, "msaa depth texture: %s\n", err);
@@ -2283,6 +2418,11 @@ static const char *MSL_INST =
     "struct VOut { float4 pos [[position]]; float4 col; };\n"
     "vertex VOut vs_inst(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos + v.off, 0.0, 1.0); o.col = v.col; return o; }\n"
     "fragment float4 fs_color(VOut v [[stage_in]]) { return v.col; }\n";
+static const char *HLSL_INST =
+    "struct VIn { float2 pos : ATTR0; float2 off : ATTR1; float4 col : ATTR2; };\n"
+    "struct VOut { float4 pos : SV_Position; float4 col : COLOR0; };\n"
+    "VOut vs_inst(VIn v) { VOut o; o.pos = float4(v.pos + v.off, 0.0, 1.0); o.col = v.col; return o; }\n"
+    "float4 fs_color(VOut v) : SV_Target { return v.col; }\n";
 
 /* Two vertex buffer streams: stream 0 per vertex (a quad), stream 1 per instance (offset and
  * color); four instances land in the four quadrants. Bounds of both streams are checked. */
@@ -2292,6 +2432,8 @@ static void test_instancing(int64_t dev) {
   p.vs = VS_INST;
   p.msl = MSL_INST;
   p.msl_vs = "vs_inst";
+  p.hlsl = HLSL_INST;
+  p.hlsl_vs = "vs_inst";
   p.stride = 8;
   p.n_attrs = 3;
   p.attr[0][0] = 0, p.attr[0][1] = PION_GPU_VF_FLOAT32X2, p.attr[0][2] = 0, p.attr[0][3] = 0;
@@ -2403,8 +2545,8 @@ static const char *MSL_POINT =
     "fragment float4 fs_point(VOut v [[stage_in]], float2 pc [[point_coord]]) { return float4(pc.x, pc.y, 0.0, 1.0); }\n";
 
 /* An 8x8 point at the center: its size is honored and the point coordinate runs left to right
- * and top to bottom (y = 0 at the top) on both backends. */
-static void test_points(int64_t dev) {
+ * and top to bottom (y = 0 at the top) on GLES and Metal; D3D11 refuses PointList. */
+static void test_points(int64_t dev, const char *backend) {
   char *err = NULL;
   tpipe p = color_pipe();
   p.vs = VS_POINT;
@@ -2414,6 +2556,12 @@ static void test_points(int64_t dev) {
   p.msl_fs = "fs_point";
   p.topology = PION_GPU_TOPO_POINTS;
   int64_t pipe = make_pipe(dev, &p, &err);
+  if (!strcmp(backend, "d3d11")) {
+    CHECK_EQ(pipe, PION_GPU_E_UNSUPPORTED);
+    CHECK(err != NULL && strlen(err) > 0);
+    drop_err(&err);
+    return;
+  }
   if (err) {
     fprintf(stderr, "point pipeline: %s\n", err);
     drop_err(&err);
@@ -2459,6 +2607,16 @@ static const char *MSL_VTF =
     "  VOut r; r.pos = float4(v.pos.xy + o.xy, v.pos.z, 1.0); r.col = v.col; return r;\n"
     "}\n"
     "fragment float4 fs_color(VOut v [[stage_in]]) { return v.col; }\n";
+static const char *HLSL_VTF =
+    "Texture2D<float4> u_lut : register(t0);\n"
+    "SamplerState u_samp : register(s0);\n"
+    "struct VIn { float3 pos : ATTR0; float4 col : ATTR1; };\n"
+    "struct VOut { float4 pos : SV_Position; float4 col : COLOR0; };\n"
+    "VOut vs_vtf(VIn v) {\n"
+    "  float4 o = u_lut.SampleLevel(u_samp, float2(0.25, 0.5), 0);\n"
+    "  VOut r; r.pos = float4(v.pos.xy + o.xy, v.pos.z, 1.0); r.col = v.col; return r;\n"
+    "}\n"
+    "float4 fs_color(VOut v) : SV_Target { return v.col; }\n";
 
 /* An RGBA32F lookup texture read in the vertex stage moves a quad by an exact float offset. */
 static void test_vertex_texture_fetch(int64_t dev) {
@@ -2469,6 +2627,8 @@ static void test_vertex_texture_fetch(int64_t dev) {
   p.vs = VS_VTF;
   p.msl = MSL_VTF;
   p.msl_vs = "vs_vtf";
+  p.hlsl = HLSL_VTF;
+  p.hlsl_vs = "vs_vtf";
   p.n_tb = 1;
   p.tb_tex[0] = 0, p.tb_samp[0] = 0, p.tb_name[0] = "u_lut";
   int64_t pipe = make_pipe(dev, &p, &err);
@@ -2523,24 +2683,33 @@ static const char *MSL_TEX_S1 =
     "                       texture2d<float> t [[texture(0)]], sampler s [[sampler(1)]]) {\n"
     "  return t.sample(s, v.uv) * u.tint;\n"
     "}\n";
+static const char *HLSL_TEX_S1 =
+    "cbuffer _U_frame : register(b0) { float4 tint; float4 mode; };\n"
+    "Texture2D<float4> u_tex : register(t0);\n"
+    "SamplerState u_samp : register(s1);\n"
+    "struct VIn { float2 pos : ATTR0; float2 uv : ATTR1; };\n"
+    "struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "VOut vs_tex(VIn v) { VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.uv = v.uv; return o; }\n"
+    "float4 fs_tex(VOut v) : SV_Target { return u_tex.Sample(u_samp, v.uv) * tint; }\n";
 
 static void test_cross_pairs(int64_t dev) {
   char *err = NULL;
   tpipe tp = tex_pipe();
   tp.msl = MSL_TEX_S1;
+  tp.hlsl = HLSL_TEX_S1;
   tp.tb_samp[0] = 1;
   int64_t pipe = make_pipe(dev, &tp, &err);
   const float green32[4] = {0, 1, 0, 1};
   const unsigned char red8[4] = {255, 0, 0, 255};
   int64_t t32 = pion_gpu_texture_new(dev, 1, 1, PION_GPU_FMT_RGBA32_FLOAT, 0, green32, 16, &err);
   int64_t t8 = pion_gpu_texture_new(dev, 1, 1, PION_GPU_FMT_RGBA8_UNORM, 0, red8, 4, &err);
-  int64_t near = pion_gpu_sampler_new(dev, 0, 0, PION_GPU_FILTER_NEAREST, PION_GPU_FILTER_NEAREST, 0, &err);
+  int64_t snear = pion_gpu_sampler_new(dev, 0, 0, PION_GPU_FILTER_NEAREST, PION_GPU_FILTER_NEAREST, 0, &err);
   int64_t nmn = pion_gpu_sampler_new(dev, 0, 0, PION_GPU_FILTER_NEAREST,
                                      PION_GPU_FILTER_NEAREST_MIPMAP_NEAREST, 0, &err);
   int64_t lin = pion_gpu_sampler_new(dev, 0, 0, PION_GPU_FILTER_LINEAR, PION_GPU_FILTER_LINEAR, 0, &err);
   int64_t rt = pion_gpu_rt_new(dev, 2, 2, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
   int64_t vb = uv_quad(dev), ub = ubo(dev, 1, 1, 1, 1, 0);
-  CHECK(pipe > 0 && t32 > 0 && t8 > 0 && near > 0 && nmn > 0 && lin > 0 && rt > 0 && vb > 0 && ub > 0);
+  CHECK(pipe > 0 && t32 > 0 && t8 > 0 && snear > 0 && nmn > 0 && lin > 0 && rt > 0 && vb > 0 && ub > 0);
   CHECK(err == NULL);
   static const struct {
     int s0_linear, s1_linear, ok;
@@ -2557,9 +2726,9 @@ static void test_cross_pairs(int64_t dev) {
     d.pipe = pipe, d.vb = vb, d.count = 6;
     d.n_u = 1, d.u_slot[0] = 0, d.u_buf[0] = ub;
     d.n_t = 2;
-    d.t_slot[0] = 0, d.s_slot[0] = 0, d.tex[0] = t32, d.samp[0] = cases[c].s0_linear ? lin : near;
+    d.t_slot[0] = 0, d.s_slot[0] = 0, d.tex[0] = t32, d.samp[0] = cases[c].s0_linear ? lin : snear;
     d.t_slot[1] = 1, d.s_slot[1] = 1, d.tex[1] = t8;
-    d.samp[1] = cases[c].s1_linear == 1 ? lin : cases[c].s1_linear == 2 ? nmn : near;
+    d.samp[1] = cases[c].s1_linear == 1 ? lin : cases[c].s1_linear == 2 ? nmn : snear;
     int rc = run_pass(dev, rt, &ps, &d, 1, &err);
     if (!cases[c].ok) {
       CHECK_EQ(rc, PION_GPU_E_INVALID_ARGUMENT);
@@ -2587,7 +2756,7 @@ static void test_cross_pairs(int64_t dev) {
   d.pipe = pipe, d.vb = vb, d.count = 6;
   d.n_u = 1, d.u_slot[0] = 0, d.u_buf[0] = ub;
   d.n_t = 2;
-  d.t_slot[0] = 0, d.s_slot[0] = 0, d.tex[0] = dtex, d.samp[0] = near;
+  d.t_slot[0] = 0, d.s_slot[0] = 0, d.tex[0] = dtex, d.samp[0] = snear;
   d.t_slot[1] = 1, d.s_slot[1] = 1, d.tex[1] = t8, d.samp[1] = lin;
   CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
   CHECK(err != NULL && strstr(err, "without compare") != NULL);
@@ -2597,7 +2766,7 @@ static void test_cross_pairs(int64_t dev) {
   CHECK(err == NULL);
   pion_gpu_rt_destroy(dev, drt);
   pion_gpu_rt_destroy(dev, rt);
-  pion_gpu_sampler_destroy(dev, near);
+  pion_gpu_sampler_destroy(dev, snear);
   pion_gpu_sampler_destroy(dev, nmn);
   pion_gpu_sampler_destroy(dev, lin);
   pion_gpu_texture_destroy(dev, t32);
@@ -2636,7 +2805,7 @@ static void *view_sampler(void *arg) {
 static void *view_dropper(void *arg) {
   view_race *c = (view_race *)arg;
   while (!atomic_load(&c->sampled)) {
-    sched_yield();
+    t_yield();
   }
   atomic_store(&c->dropping, 1);
   pion_gpu_texture_destroy(c->dev, c->view);
@@ -2646,7 +2815,7 @@ static void *view_dropper(void *arg) {
 static void *view_getter(void *arg) {
   view_race *c = (view_race *)arg;
   while (!atomic_load(&c->dropping)) {
-    sched_yield();
+    t_yield();
   }
   for (;;) {
     int64_t h = pion_gpu_rt_texture(c->dev, c->rt, NULL);
@@ -2654,7 +2823,7 @@ static void *view_getter(void *arg) {
       c->got = h;
       return NULL;
     }
-    sched_yield();
+    t_yield();
   }
 }
 
@@ -2676,14 +2845,14 @@ static void test_view_race(void) {
     CHECK(c.rt > 0 && c.view > 0);
     atomic_init(&c.sampled, 0);
     atomic_init(&c.dropping, 0);
-    pthread_t ts, td, tg;
-    pthread_create(&ts, NULL, view_sampler, &c);
-    pthread_create(&td, NULL, view_dropper, &c);
-    pthread_create(&tg, NULL, view_getter, &c);
-    pthread_join(tg, NULL);
+    t_thread ts, td, tg;
+    t_create(&ts, view_sampler, &c);
+    t_create(&td, view_dropper, &c);
+    t_create(&tg, view_getter, &c);
+    t_join(tg);
     pion_gpu_rt_destroy(dev, c.rt);
-    pthread_join(td, NULL);
-    pthread_join(ts, NULL);
+    t_join(td);
+    t_join(ts);
     CHECK(c.ok);
     CHECK(c.got > 0 && c.got != c.view);
     CHECK_EQ(pion_gpu_rt_texture(dev, c.rt, NULL), PION_GPU_E_INVALID_HANDLE);
@@ -2874,6 +3043,8 @@ static int batch_cases(bcase *c) {
     p.vs = VS_INST;
     p.msl = MSL_INST;
     p.msl_vs = "vs_inst";
+    p.hlsl = HLSL_INST;
+    p.hlsl_vs = "vs_inst";
     p.stride = 8;
     p.n_attrs = 3;
     p.attr[0][0] = 0, p.attr[0][1] = PION_GPU_VF_FLOAT32X2, p.attr[0][2] = 0, p.attr[0][3] = 0;
@@ -3012,10 +3183,10 @@ static void test_batch_pipelines(void) {
       {15, 1, PION_GPU_E_SHADER_COMPILE},
       {5, 2, PION_GPU_E_SHADER_COMPILE},
   };
-  const int metal = !strcmp(pion_gpu_backend_name(), "metal");
+  const int has_entry = !strcmp(pion_gpu_backend_name(), "metal") || !strcmp(pion_gpu_backend_name(), "d3d11");
   for (size_t f = 0; f < sizeof fails / sizeof fails[0]; f++) {
-    if (fails[f].kind == 2 && !metal) {
-      continue; /* GLES reads no MSL */
+    if (fails[f].kind == 2 && !has_entry) {
+      continue; /* GLES reads no entry point name */
     }
     tpipe bad[16];
     memcpy(bad, ps, sizeof bad);
@@ -3025,8 +3196,10 @@ static void test_batch_pipelines(void) {
     } else if (fails[f].kind == 1) {
       b->fs = "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = vec4(1.0) }\n";
       b->msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_color( {\n";
+      b->hlsl = "float4 vs_color( {\n";
     } else {
       b->msl_vs = "no_such_entry";
+      b->hlsl_vs = "no_such_entry";
     }
     for (int i = 0; i < 16; i++) {
       out[i] = 0x7777;
@@ -3119,6 +3292,7 @@ static void *batch_worker(void *arg) {
     if (broken) {
       bad[3].fs = "#version 300 es\nvoid main() { syntax error }\n";
       bad[3].msl = "#include <metal_stdlib>\nsyntax error\n";
+      bad[3].hlsl = "syntax error\n";
     }
     int64_t out[4];
     int32_t failed = 0;
@@ -3153,23 +3327,354 @@ static void test_batch_race(void) {
   enum { N = 3 };
   atomic_int done;
   atomic_init(&done, 0);
-  pthread_t th[N];
+  t_thread th[N];
   batch_race ctx[N];
   for (int i = 0; i < N; i++) {
     ctx[i] = (batch_race){dev, i, 1, &done};
-    pthread_create(&th[i], NULL, batch_worker, &ctx[i]);
+    t_create(&th[i], batch_worker, &ctx[i]);
   }
   while (atomic_load(&done) < N) {
-    sched_yield();
+    t_yield();
   }
   pion_gpu_device_close(dev);
   for (int i = 0; i < N; i++) {
-    pthread_join(th[i], NULL);
+    t_join(th[i]);
     CHECK(ctx[i].ok);
   }
   int64_t out[1];
   tpipe one = color_pipe();
   CHECK_EQ(make_pipes(dev, &one, 1, out, NULL, NULL), PION_GPU_E_INVALID_HANDLE);
+}
+
+/* Uniform buffer partial updates (via CPU shadow on D3D11) and 64 KiB cap on D3D11. */
+static void test_uniform_updates_and_cap(int64_t dev, const char *backend) {
+  char *err = NULL;
+  int64_t rt = pion_gpu_rt_new(dev, 4, 4, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  int64_t pipe = make_pipe(dev, (tpipe[]){tex_pipe()}, &err);
+  int64_t vb = uv_quad(dev);
+  const unsigned char white[4] = {255, 255, 255, 255};
+  int64_t tex = pion_gpu_texture_new(dev, 1, 1, PION_GPU_FMT_RGBA8_UNORM, 0, white, 4, &err);
+  int64_t samp = pion_gpu_sampler_new(dev, 0, 0, PION_GPU_FILTER_NEAREST, PION_GPU_FILTER_NEAREST, 0, &err);
+  int64_t ub = ubo(dev, 1, 1, 1, 1, 0);
+  CHECK(rt > 0 && pipe > 0 && vb > 0 && tex > 0 && samp > 0 && ub > 0);
+  /* Partial update at offset 4 (green channel) from a stack buffer mutated right after. */
+  float g = 0.25f;
+  CHECK_EQ(pion_gpu_buffer_update(dev, ub, 4, &g, 4, &err), PION_GPU_OK);
+  g = 0.0f;
+  CHECK_EQ(tex_pass(dev, rt, 4, 4, pipe, vb, ub, tex, samp, &err), PION_GPU_OK);
+  unsigned char *px = read_rt(dev, rt, 4, 4);
+  CHECK(px_near(px, 4, 2, 2, 255, 64, 255, 255, 1));
+  free(px);
+  if (!strcmp(backend, "d3d11")) {
+    unsigned char *big = (unsigned char *)calloc(1, 65537);
+    CHECK(big != NULL);
+    if (big) {
+      CHECK_EQ(pion_gpu_buffer_new(dev, PION_GPU_BUF_UNIFORM, big, 65537, &err),
+               PION_GPU_E_UNSUPPORTED);
+      CHECK(err != NULL && strlen(err) > 0);
+      drop_err(&err);
+      int64_t max_u = pion_gpu_buffer_new(dev, PION_GPU_BUF_UNIFORM, big, 65536, &err);
+      CHECK(max_u > 0);
+      pion_gpu_buffer_destroy(dev, max_u);
+      free(big);
+    }
+  }
+  pion_gpu_buffer_destroy(dev, ub);
+  pion_gpu_sampler_destroy(dev, samp);
+  pion_gpu_texture_destroy(dev, tex);
+  pion_gpu_buffer_destroy(dev, vb);
+  pion_gpu_pipeline_destroy(dev, pipe);
+  pion_gpu_rt_destroy(dev, rt);
+}
+
+static void test_host_caps_and_unsupported(int64_t dev, const char *backend) {
+  char *err = NULL;
+  pion_gpu_host_caps caps;
+  memset(&caps, 0, sizeof caps);
+  caps.struct_size = PION_GPU_HOST_CAPS_V1_SIZE;
+  CHECK_EQ(pion_gpu_device_caps(dev, &caps, &err), PION_GPU_OK);
+  CHECK(caps.max_texture_dim >= 4096);
+  CHECK_EQ(caps.bgra8_targets, 0);
+  int dummy = 0;
+  pion_gpu_host_texture ht = {(uint32_t)sizeof ht, &dummy, 4, 4, PION_GPU_FMT_RGBA8_UNORM, 1};
+  CHECK_EQ(pion_gpu_texture_wrap(dev, &ht, &err), PION_GPU_E_UNSUPPORTED);
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_rt_wrap(dev, &ht, PION_GPU_FMT_NONE, 1, &err), PION_GPU_E_UNSUPPORTED);
+  drop_err(&err);
+  if (!strcmp(backend, "d3d11") || !strcmp(backend, "gles3")) {
+    pion_gpu_host_device hd = {(uint32_t)sizeof hd, PION_GPU_HOST_D3D11, &dummy, &dummy};
+    CHECK_EQ(pion_gpu_device_adopt(&hd, &err), PION_GPU_E_UNSUPPORTED);
+    CHECK(err != NULL && strlen(err) > 0);
+    drop_err(&err);
+  }
+}
+
+/* Cross-backend cbuffer 4x4 matrix packing check: uploads one column-major translation matrix
+ * (+0.5, +0.5 in NDC) and asserts GLSL `M * v`, MSL `M * v` and HLSL `mul(M, v)` land at the
+ * same top-right quadrant (fails immediately if D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR is dropped). */
+static void test_uniform_matrix_layout(int64_t dev) {
+  static const char *vs_glsl =
+      "#version 300 es\n"
+      "layout(location = 0) in vec2 a_pos;\n"
+      "layout(std140) uniform UMat { mat4 u_mvp; };\n"
+      "void main() { gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0); }\n";
+  static const char *fs_glsl =
+      "#version 300 es\n"
+      "precision highp float;\n"
+      "out vec4 o;\n"
+      "void main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+  static const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "struct VIn { float2 pos [[attribute(0)]]; };\n"
+      "struct UMat { float4x4 mvp; };\n"
+      "vertex float4 vs_mat(VIn in [[stage_in]], constant UMat &u [[buffer(0)]]) {\n"
+      "  return u.mvp * float4(in.pos, 0.0, 1.0);\n"
+      "}\n"
+      "fragment float4 fs_mat() { return float4(0.0, 1.0, 0.0, 1.0); }\n";
+  static const char *hlsl =
+      "cbuffer UMat : register(b0) { float4x4 u_mvp; };\n"
+      "struct VIn { float2 pos : ATTR0; };\n"
+      "float4 vs_mat(VIn v) : SV_Position { return mul(u_mvp, float4(v.pos, 0.0, 1.0)); }\n"
+      "float4 fs_mat() : SV_Target { return float4(0.0, 1.0, 0.0, 1.0); }\n";
+  char *err = NULL;
+  tpipe p;
+  memset(&p, 0, sizeof p);
+  p.vs = vs_glsl, p.fs = fs_glsl, p.msl = msl, p.msl_vs = "vs_mat", p.msl_fs = "fs_mat";
+  p.hlsl = hlsl, p.hlsl_vs = "vs_mat", p.hlsl_fs = "fs_mat";
+  p.n_ub = 1, p.ub_slot[0] = 0, p.ub_name[0] = "UMat";
+  p.stride = 8, p.n_attrs = 1;
+  p.attr[0][0] = 0, p.attr[0][1] = PION_GPU_VF_FLOAT32X2, p.attr[0][2] = 0;
+  p.color_format = PION_GPU_FMT_RGBA8_UNORM, p.samples = 1, p.topology = PION_GPU_TOPO_TRIANGLES;
+  p.cull = PION_GPU_CULL_NONE, p.front = PION_GPU_FRONT_CCW;
+  int64_t pipe = make_pipe(dev, &p, &err);
+  CHECK(pipe > 0);
+  int64_t rt = pion_gpu_rt_new(dev, 16, 16, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  CHECK(rt > 0);
+  /* Centered quad [-0.25, +0.25]^2; translated by (+0.5, +0.5) -> [0.25, 0.75]^2 (top-right). */
+  const float verts[12] = {-0.25f, -0.25f, 0.25f, -0.25f, 0.25f, 0.25f,
+                           -0.25f, -0.25f, 0.25f, 0.25f,  -0.25f, 0.25f};
+  int64_t vb = vbuf(dev, verts, 12);
+  /* Column-major 4x4 translation matrix: column 3 = (0.5, 0.5, 0, 1). */
+  const float mat[16] = {
+      1.0f, 0.0f, 0.0f, 0.0f,
+      0.0f, 1.0f, 0.0f, 0.0f,
+      0.0f, 0.0f, 1.0f, 0.0f,
+      0.5f, 0.5f, 0.0f, 1.0f,
+  };
+  int64_t ub = pion_gpu_buffer_new(dev, PION_GPU_BUF_UNIFORM, mat, sizeof mat, &err);
+  CHECK(vb > 0 && ub > 0);
+  tpass ps = full_pass(16, 16);
+  ps.has_cc = 1, ps.cc[3] = 1.0f;
+  tdraw d;
+  memset(&d, 0, sizeof d);
+  d.pipe = pipe, d.vb = vb, d.count = 6;
+  d.n_u = 1, d.u_slot[0] = 0, d.u_buf[0] = ub;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  unsigned char *px = read_rt(dev, rt, 16, 16);
+  /* Top-right pixel (12, 4) is green; center (8, 8) and bottom-left (4, 12) remain black. */
+  CHECK(px_near(px, 16, 12, 4, 0, 255, 0, 255, 0));
+  CHECK(px_near(px, 16, 8, 8, 0, 0, 0, 255, 0));
+  CHECK(px_near(px, 16, 4, 12, 0, 0, 0, 255, 0));
+  free(px);
+  pion_gpu_buffer_destroy(dev, ub);
+  pion_gpu_buffer_destroy(dev, vb);
+  pion_gpu_pipeline_destroy(dev, pipe);
+  pion_gpu_rt_destroy(dev, rt);
+}
+
+#if defined(PION_GPU_TESTING) && defined(_WIN32)
+int pion_gpu_test_d3d11_bound_objects(int64_t dev);
+int pion_gpu_test_d3d11_bind_stale(int64_t dev, int64_t buf);
+#endif
+
+/* D3D11-specific validation: cbuffer slot > 13 refused, undeclared b/t/s registers refused,
+ * unsupported resource types (tbuffer) refused, VS non-SV input with n_attrs == 0 refused,
+ * and pass-end ClearState drops COM buffer references on the immediate context. */
+static void test_d3d11_validation_and_clear_state(int64_t dev, const char *backend) {
+  if (strcmp(backend, "d3d11") != 0) {
+    return;
+  }
+  char *err = NULL;
+#if defined(PION_GPU_TESTING) && defined(_WIN32)
+  {
+    const char *max_fl = getenv("PION_GPU_D3D11_MAX_FL");
+    if (max_fl && !strcmp(max_fl, "10_0")) {
+      pion_gpu_host_caps caps;
+      memset(&caps, 0, sizeof caps);
+      caps.struct_size = PION_GPU_HOST_CAPS_V1_SIZE;
+      CHECK_EQ(pion_gpu_device_caps(dev, &caps, &err), PION_GPU_OK);
+      CHECK_EQ(caps.depth_resolve_4x, 0);
+    }
+  }
+#endif
+  /* 1. Uniform slot 14 is outside D3D11's 14 constant buffer slots (b0..b13). */
+  {
+    tpipe p = color_pipe();
+    p.n_ub = 1, p.ub_slot[0] = 14, p.ub_name[0] = "UBig";
+    CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_UNSUPPORTED);
+    CHECK(err != NULL && strstr(err, "b0..b13") != NULL);
+    drop_err(&err);
+  }
+  /* 2. Undeclared register(b1), register(t1), register(s1) are refused with InvalidArgument. */
+  {
+    tpipe p = color_pipe();
+    p.hlsl =
+        "cbuffer Extra : register(b1) { float4 tint; };\n"
+        "struct VIn { float3 p : ATTR0; float4 c : ATTR1; };\n"
+        "struct VOut { float4 p : SV_Position; float4 c : COLOR0; };\n"
+        "VOut vs_color(VIn v) { VOut o; o.p = float4(v.p, 1.0); o.c = v.c * tint; return o; }\n"
+        "float4 fs_color(VOut v) : SV_Target { return v.c; }\n";
+    CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_INVALID_ARGUMENT);
+    CHECK(err != NULL && strstr(err, "b1") != NULL);
+    drop_err(&err);
+  }
+  {
+    tpipe p = color_pipe();
+    p.n_tb = 1, p.tb_tex[0] = 0, p.tb_samp[0] = 0, p.tb_name[0] = "u_tex";
+    p.hlsl =
+        "Texture2D u_tex : register(t1);\n"
+        "SamplerState u_s : register(s0);\n"
+        "struct VIn { float3 p : ATTR0; float4 c : ATTR1; };\n"
+        "struct VOut { float4 p : SV_Position; };\n"
+        "VOut vs_color(VIn v) { VOut o; o.p = float4(v.p, 1.0); return o; }\n"
+        "float4 fs_color(VOut v) : SV_Target { return u_tex.Sample(u_s, float2(0.5, 0.5)); }\n";
+    CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_INVALID_ARGUMENT);
+    CHECK(err != NULL && strstr(err, "t1") != NULL);
+    drop_err(&err);
+  }
+  {
+    tpipe p = color_pipe();
+    p.n_tb = 1, p.tb_tex[0] = 0, p.tb_samp[0] = 0, p.tb_name[0] = "u_tex";
+    p.hlsl =
+        "Texture2D u_tex : register(t0);\n"
+        "SamplerState u_s : register(s1);\n"
+        "struct VIn { float3 p : ATTR0; float4 c : ATTR1; };\n"
+        "struct VOut { float4 p : SV_Position; };\n"
+        "VOut vs_color(VIn v) { VOut o; o.p = float4(v.p, 1.0); return o; }\n"
+        "float4 fs_color(VOut v) : SV_Target { return u_tex.Sample(u_s, float2(0.5, 0.5)); }\n";
+    CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_INVALID_ARGUMENT);
+    CHECK(err != NULL && strstr(err, "s1") != NULL);
+    drop_err(&err);
+  }
+  /* 2b. Unsupported shader resource type (tbuffer) is refused fail-closed with Unsupported. */
+  {
+    tpipe p = color_pipe();
+    p.n_tb = 1, p.tb_tex[0] = 0, p.tb_samp[0] = 0, p.tb_name[0] = "T";
+    p.hlsl =
+        "tbuffer T : register(t0) { float4 x; };\n"
+        "struct VIn { float3 p : ATTR0; float4 c : ATTR1; };\n"
+        "struct VOut { float4 p : SV_Position; float4 c : COLOR0; };\n"
+        "VOut vs_color(VIn v) { VOut o; o.p = float4(v.p, 1.0); o.c = v.c * x; return o; }\n"
+        "float4 fs_color(VOut v) : SV_Target { return v.c; }\n";
+    CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_UNSUPPORTED);
+    CHECK(err != NULL && strstr(err, "'T'") != NULL && strstr(err, "type 1") != NULL);
+    drop_err(&err);
+  }
+  /* 3. n_attrs == 0 with a VS declaring a non-SV input (ATTR0) is refused. */
+  {
+    tpipe p = color_pipe();
+    p.n_attrs = 0;
+    CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_PIPELINE_LINK);
+    CHECK(err != NULL && strstr(err, "ATTR0") != NULL);
+    drop_err(&err);
+  }
+  /* 4. Pass-end ClearState: draw with a uniform buffer, destroy it, then run a pass without b0. */
+  {
+    int64_t rt = pion_gpu_rt_new(dev, 8, 8, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+    int64_t tp = make_pipe(dev, (tpipe[]){tex_pipe()}, &err);
+    int64_t cp = make_pipe(dev, (tpipe[]){color_pipe()}, &err);
+    unsigned char white_px[4] = {255, 255, 255, 255};
+    int64_t tex = pion_gpu_texture_new(dev, 1, 1, PION_GPU_FMT_RGBA8_UNORM, 0, white_px, 4, &err);
+    int64_t samp = pion_gpu_sampler_new(dev, PION_GPU_ADDR_CLAMP, PION_GPU_ADDR_CLAMP,
+                                        PION_GPU_FILTER_NEAREST, PION_GPU_FILTER_NEAREST, 0, &err);
+    int64_t ub = ubo(dev, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+    int64_t ub_stale = ubo(dev, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+    int64_t tvb = uv_span_quad(dev, 0.0f, 1.0f);
+    float cv[6 * 7];
+    const float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    quad(cv, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, blue);
+    int64_t cvb = vbuf(dev, cv, 6 * 7);
+    CHECK(rt > 0 && tp > 0 && cp > 0 && tex > 0 && samp > 0 && ub > 0 && ub_stale > 0 &&
+          tvb > 0 && cvb > 0);
+#if defined(PION_GPU_TESTING) && defined(_WIN32)
+    /* Control probe: binding a stale cbuffer at slot 13 is visible before the pass, and
+     * tex_pass (which only touches slot 0) clears it via ClearState() at pass end. */
+    CHECK_EQ(pion_gpu_test_d3d11_bind_stale(dev, ub_stale), PION_GPU_OK);
+    CHECK(pion_gpu_test_d3d11_bound_objects(dev) >= 1);
+#endif
+    CHECK_EQ(tex_pass(dev, rt, 8, 8, tp, tvb, ub, tex, samp, &err), PION_GPU_OK);
+#if defined(PION_GPU_TESTING) && defined(_WIN32)
+    CHECK_EQ(pion_gpu_test_d3d11_bound_objects(dev), 0);
+#endif
+    pion_gpu_buffer_destroy(dev, ub_stale);
+    pion_gpu_buffer_destroy(dev, ub);
+    tpass ps = full_pass(8, 8);
+    ps.has_cc = 1, ps.cc[3] = 1.0f;
+    tdraw d;
+    memset(&d, 0, sizeof d);
+    d.pipe = cp, d.vb = cvb, d.count = 6;
+    CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+    unsigned char *px = read_rt(dev, rt, 8, 8);
+    CHECK(px_near(px, 8, 4, 4, 0, 0, 255, 255, 0));
+    free(px);
+#if defined(PION_GPU_TESTING) && defined(_WIN32)
+    CHECK_EQ(pion_gpu_test_d3d11_bound_objects(dev), 0);
+    /* Internal paths (4x color resolve, 4x depth resolve when supported, generate_mipmaps)
+     * must also leave 0 bound objects on the immediate context. */
+    {
+      int64_t rt4c = pion_gpu_rt_new(dev, 8, 8, PION_GPU_FMT_RGBA8_UNORM, 0, 4, &err);
+      tpipe p4c = color_pipe();
+      p4c.samples = 4;
+      int64_t cp4c = make_pipe(dev, &p4c, &err);
+      CHECK(rt4c > 0 && cp4c > 0);
+      tdraw d4;
+      memset(&d4, 0, sizeof d4);
+      d4.pipe = cp4c, d4.vb = cvb, d4.count = 6;
+      CHECK_EQ(run_pass(dev, rt4c, &ps, &d4, 1, &err), PION_GPU_OK);
+      CHECK_EQ(pion_gpu_test_d3d11_bound_objects(dev), 0);
+      pion_gpu_pipeline_destroy(dev, cp4c);
+      pion_gpu_rt_destroy(dev, rt4c);
+
+      pion_gpu_host_caps caps;
+      memset(&caps, 0, sizeof caps);
+      caps.struct_size = PION_GPU_HOST_CAPS_V1_SIZE;
+      CHECK_EQ(pion_gpu_device_caps(dev, &caps, &err), PION_GPU_OK);
+      if (caps.depth_resolve_4x) {
+        int64_t rt4d = pion_gpu_rt_new_ex(dev, 8, 8, PION_GPU_FMT_RGBA8_UNORM,
+                                          PION_GPU_FMT_DEPTH24_STENCIL8, 4, 0, &err);
+        tpipe p4d = color_pipe();
+        p4d.samples = 4, p4d.has_depth = 1, p4d.depth_test = 1, p4d.depth_write = 1;
+        int64_t cp4d = make_pipe(dev, &p4d, &err);
+        CHECK(rt4d > 0 && cp4d > 0);
+        memset(&d4, 0, sizeof d4);
+        d4.pipe = cp4d, d4.vb = cvb, d4.count = 6;
+        tpass psd = full_pass(8, 8);
+        psd.has_cc = 1, psd.cc[3] = 1.0f, psd.has_cd = 1, psd.cd = 1.0f;
+        CHECK_EQ(run_pass(dev, rt4d, &psd, &d4, 1, &err), PION_GPU_OK);
+        CHECK_EQ(pion_gpu_test_d3d11_bound_objects(dev), 0);
+        pion_gpu_pipeline_destroy(dev, cp4d);
+        pion_gpu_rt_destroy(dev, rt4d);
+      }
+
+      unsigned char mip_px[4 * 4 * 4];
+      memset(mip_px, 128, sizeof mip_px);
+      int64_t tmip =
+          pion_gpu_texture_new(dev, 4, 4, PION_GPU_FMT_RGBA8_UNORM, 1, mip_px, sizeof mip_px, &err);
+      CHECK(tmip > 0);
+      CHECK_EQ(pion_gpu_texture_generate_mipmaps(dev, tmip, &err), PION_GPU_OK);
+      CHECK_EQ(pion_gpu_test_d3d11_bound_objects(dev), 0);
+      pion_gpu_texture_destroy(dev, tmip);
+    }
+#endif
+    pion_gpu_buffer_destroy(dev, cvb);
+    pion_gpu_buffer_destroy(dev, tvb);
+    pion_gpu_sampler_destroy(dev, samp);
+    pion_gpu_texture_destroy(dev, tex);
+    pion_gpu_pipeline_destroy(dev, cp);
+    pion_gpu_pipeline_destroy(dev, tp);
+    pion_gpu_rt_destroy(dev, rt);
+  }
 }
 
 #if defined(__SANITIZE_THREAD__)
@@ -3180,12 +3685,82 @@ static void test_batch_race(void) {
 #endif
 #endif
 
+#if defined(PION_GPU_TESTING) && defined(_WIN32)
+static void test_d3d11_no_compiler(void) {
+  char *err = NULL;
+  int64_t dev = pion_gpu_device_new(&err);
+  CHECK(dev > 0);
+  if (dev <= 0) {
+    drop_err(&err);
+    return;
+  }
+  pion_gpu_host_caps caps;
+  memset(&caps, 0, sizeof caps);
+  caps.struct_size = PION_GPU_HOST_CAPS_V1_SIZE;
+  CHECK_EQ(pion_gpu_device_caps(dev, &caps, &err), PION_GPU_OK);
+  CHECK(caps.max_texture_dim >= 4096);
+  CHECK_EQ(caps.depth_resolve_4x, 0);
+  /* Pipeline creation returns Unsupported with a clear reason when d3dcompiler_47.dll is absent. */
+  tpipe p = color_pipe();
+  CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_UNSUPPORTED);
+  CHECK(err != NULL && strstr(err, "d3dcompiler_47.dll") != NULL);
+  drop_err(&err);
+  /* Device stays usable for buffers, textures, render targets, clear-only passes and readback. */
+  const float data[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  int64_t buf = pion_gpu_buffer_new(dev, PION_GPU_BUF_UNIFORM, data, sizeof data, &err);
+  CHECK(buf > 0);
+  CHECK_EQ(pion_gpu_buffer_update(dev, buf, 0, data, sizeof data, &err), PION_GPU_OK);
+  unsigned char px4[4] = {10, 20, 30, 255};
+  int64_t tex = pion_gpu_texture_new(dev, 1, 1, PION_GPU_FMT_RGBA8_UNORM, 0, px4, 4, &err);
+  CHECK(tex > 0);
+  /* GenerateMips uses fixed-function D3D11 and does not require d3dcompiler_47.dll. */
+  unsigned char mip_px[4 * 4 * 4];
+  memset(mip_px, 200, sizeof mip_px);
+  int64_t tmip =
+      pion_gpu_texture_new(dev, 4, 4, PION_GPU_FMT_RGBA8_UNORM, 1, mip_px, sizeof mip_px, &err);
+  CHECK(tmip > 0);
+  CHECK_EQ(pion_gpu_texture_generate_mipmaps(dev, tmip, &err), PION_GPU_OK);
+  pion_gpu_texture_destroy(dev, tmip);
+  int64_t rt = pion_gpu_rt_new(dev, 8, 8, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  CHECK(rt > 0);
+  int64_t rt4 = pion_gpu_rt_new_ex(dev, 8, 8, PION_GPU_FMT_RGBA8_UNORM,
+                                   PION_GPU_FMT_DEPTH24_STENCIL8, 4, 0, &err);
+  CHECK(rt4 > 0);
+  CHECK_EQ(pion_gpu_rt_depth_texture(dev, rt4, &err), PION_GPU_E_INVALID_ARGUMENT);
+  drop_err(&err);
+  tpass ps = full_pass(8, 8);
+  ps.has_cc = 1;
+  ps.cc[0] = 0.25f, ps.cc[1] = 0.5f, ps.cc[2] = 0.75f, ps.cc[3] = 1.0f;
+  CHECK_EQ(run_pass(dev, rt, &ps, NULL, 0, &err), PION_GPU_OK);
+  unsigned char *px = read_rt(dev, rt, 8, 8);
+  CHECK(px_near(px, 8, 4, 4, 64, 128, 191, 255, 1));
+  free(px);
+  pion_gpu_rt_destroy(dev, rt4);
+  pion_gpu_rt_destroy(dev, rt);
+  pion_gpu_texture_destroy(dev, tex);
+  pion_gpu_buffer_destroy(dev, buf);
+  pion_gpu_device_close(dev);
+}
+#endif
+
 int main(void) {
 #if defined(PG_TSAN) && !defined(_WIN32)
   /* Mesa's software rasterizer (llvmpipe) synchronizes its own worker threads inside the
    * uninstrumented driver, which TSan cannot see; rasterize on the calling threads instead.
    * Every call of this bridge still runs from several threads below. */
   setenv("LP_NUM_THREADS", "0", 0);
+#endif
+#if defined(PION_GPU_TESTING) && defined(_WIN32)
+  const char *no_comp = getenv("PION_GPU_D3D11_NO_COMPILER");
+  if (no_comp && !strcmp(no_comp, "1")) {
+    test_d3d11_no_compiler();
+    if (g_failed) {
+      fprintf(stderr, "gpu: %d of %d checks failed\n", g_failed, g_checks);
+      return 1;
+    }
+    printf("gpu (%s, no-compiler): %d checks ok\n", pion_gpu_backend_name(), g_checks);
+    return 0;
+  }
 #endif
   test_forged_handles();
   test_args_before_device();
@@ -3211,6 +3786,11 @@ int main(void) {
   }
   CHECK(dev > 0);
   if (dev > 0) {
+#if defined(PION_GPU_TESTING) && defined(_WIN32)
+    if (!strcmp(backend, "d3d11")) {
+      CHECK_EQ(pion_gpu_test_d3d11_bound_objects(dev), 0);
+    }
+#endif
     test_clear_and_orientation(dev);
     test_indexed_cull_depth_blend(dev);
     test_textures(dev);
@@ -3224,9 +3804,13 @@ int main(void) {
     test_filter_modes(dev);
     test_hdr(dev);
     test_instancing(dev);
-    test_points(dev);
+    test_points(dev, backend);
     test_vertex_texture_fetch(dev);
     test_cross_pairs(dev);
+    test_uniform_updates_and_cap(dev, backend);
+    test_uniform_matrix_layout(dev);
+    test_d3d11_validation_and_clear_state(dev, backend);
+    test_host_caps_and_unsupported(dev, backend);
     test_lifetimes(dev);
     pion_gpu_device_close(dev);
     pion_gpu_device_close(dev);

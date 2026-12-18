@@ -1262,6 +1262,30 @@ void pgb_pipeline_free(void *dev, void *pipe) {
   free(p);
 }
 
+/* One context, so the batch compiles in order; all or nothing like every backend. */
+int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out, int64_t *ub_min_size,
+                      int *failed, char **err) {
+  *failed = -1;
+  for (int i = 0; i < n; i++) {
+    out[i] = NULL;
+  }
+  for (int i = 0; i < n; i++) {
+    int rc = pgb_pipeline_new(dev, &d[i], &out[i], ub_min_size + (size_t)i * (PION_GPU_MAX_BINDING_SLOT + 1),
+                              err);
+    if (rc != PION_GPU_OK) {
+      for (int j = i; j >= 0; j--) {
+        if (out[j]) {
+          pgb_pipeline_free(dev, out[j]);
+          out[j] = NULL;
+        }
+      }
+      *failed = i;
+      return rc;
+    }
+  }
+  return PION_GPU_OK;
+}
+
 /* ---- Render pass ---- */
 
 static void apply_pipeline(const gb_pipeline *p) {

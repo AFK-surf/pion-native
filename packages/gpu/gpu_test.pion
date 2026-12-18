@@ -1050,3 +1050,144 @@ test "vertex_texture_fetch_rgba32f" {
   expect_invalid_argument(dev.render_pass(rt, full_pass(None, None), [DrawCall::{ ..d, textures: [(0, 0, lut, lin)] }]), "linear rgba32f")
   dev.close()
 }
+
+fn add_blend() -> BlendState {
+  BlendState::{ ..no_blend(), enabled: true, src_rgb: BlendFactor::One, dst_rgb: BlendFactor::One, src_alpha: BlendFactor::One, dst_alpha: BlendFactor::One }
+}
+
+// The error's message must name descriptor `index` first.
+fn expect_batch_error(r : Result[Array[Pipeline], GpuError], index : Int, compile : Bool, what : String) -> Unit {
+  let head = "pipeline " + index.to_string() + ": "
+  match r {
+    Ok(_) => panic(what + ": expected an error, got Ok")
+    Err(e) => {
+      match e {
+        ShaderCompile(m) => expect(compile && m.starts_with(head), what + ": " + e.message())
+        InvalidArgument(m) => expect(!compile && m.starts_with(head), what + ": " + e.message())
+        _ => panic(what + ": unexpected " + e.message())
+      }
+    }
+  }
+}
+
+test "batch_pipelines_all_or_nothing" {
+  let dev = match open_device() {
+    Some(d) => d
+    None => return ()
+  }
+  let empty = ok_or_panic(dev.create_pipelines([]), "empty batch")
+  expect(empty.length() == 0, "empty batch gives no pipelines")
+  // 16 descriptors over one source: cull, winding, blend and depth variants.
+  let descs : Array[PipelineDesc] = []
+  let wants : Array[(Int, Int, Int)] = []
+  for depth in 0..<2 {
+    let has_depth = depth == 1
+    let ds = if has_depth {
+      DepthState::{ test_enabled: true, write_enabled: true, compare: CompareFunc::Less }
+    } else {
+      no_depth()
+    }
+    let base = color_desc(has_depth, 1, ds, no_blend())
+    descs.push(base)
+    wants.push((0, 255, 0))
+    descs.push(PipelineDesc::{ ..base, cull_mode: CullMode::Back })
+    wants.push((0, 255, 0))
+    descs.push(PipelineDesc::{ ..base, cull_mode: CullMode::Front })
+    wants.push((255, 0, 0))
+    descs.push(PipelineDesc::{ ..base, cull_mode: CullMode::Back, front_face: FrontFace::Cw })
+    wants.push((255, 0, 0))
+    descs.push(PipelineDesc::{ ..base, blend_state: add_blend() })
+    wants.push((255, 255, 0))
+    descs.push(PipelineDesc::{ ..base, cull_mode: CullMode::Front, front_face: FrontFace::Cw })
+    wants.push((0, 255, 0))
+    descs.push(PipelineDesc::{ ..base, blend_state: add_blend(), cull_mode: CullMode::Back })
+    wants.push((255, 255, 0))
+    descs.push(PipelineDesc::{ ..base, topology: PrimitiveTopology::TriangleList })
+    wants.push((0, 255, 0))
+  }
+  let pipes = ok_or_panic(dev.create_pipelines(descs), "batch of 16")
+  expect(pipes.length() == 16, "16 pipelines")
+  let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rt")
+  let rtd = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, true, 1), "depth rt")
+  let v : Array[Float] = []
+  quad(v, -1.0, -1.0, 1.0, 1.0, 0.0, GREEN)
+  let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(v)), "vb")
+  for i, p in pipes {
+    let target = if i < 8 {
+      rt
+    } else {
+      rtd
+    }
+    ok_or_panic(dev.render_pass(target, full_pass(Some(RED), Some(1.0)), [draw(p, vb, 6)]), "batch draw " + i.to_string())
+    let (r, g, b) = wants[i]
+    expect_pixel(ok_or_panic(dev.read_rgba8(target), "read"), 8, 8, r, g, b, 255, 1, "batch pipeline " + i.to_string())
+  }
+  // All or nothing: a bad descriptor or a broken shader anywhere fails the whole batch, named.
+  let broken = PipelineDesc::{
+    ..descs[0],
+    glsl_fragment: "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = nope; }\n",
+    msl_source: "#include <metal_stdlib>\nfragment float4 fs_color() { return nope; }\n",
+  }
+  let bad_stride = PipelineDesc::{ ..descs[0], vertex_layout: VertexBufferLayout::{ stride: 18, attrs: descs[0].vertex_layout.attrs } }
+  for at in [0, 7, 15] {
+    let with_broken : Array[PipelineDesc] = []
+    let with_bad : Array[PipelineDesc] = []
+    for i, d in descs {
+      with_broken.push(if i == at { broken } else { d })
+      with_bad.push(if i == at { bad_stride } else { d })
+    }
+    expect_batch_error(dev.create_pipelines(with_broken), at, true, "broken shader at " + at.to_string())
+    expect_batch_error(dev.create_pipelines(with_bad), at, false, "bad descriptor at " + at.to_string())
+  }
+  let too_many : Array[PipelineDesc] = []
+  for _i in 0..<(MAX_BATCH_PIPELINES + 1) {
+    too_many.push(descs[0])
+  }
+  expect_invalid_argument(dev.create_pipelines(too_many), "batch past the limit")
+  // Per-item options: a plain pipeline and an instanced one in one batch.
+  let f4 = VertexFormat::Float32x4
+  let streams = [
+    VertexStream::{ stride: 8, step_mode: VertexStepMode::Vertex, attrs: [VertexAttr::{ location: 0, format: VertexFormat::Float32x2, offset: 0 }] },
+    VertexStream::{
+      stride: 80,
+      step_mode: VertexStepMode::Instance,
+      attrs: [
+        VertexAttr::{ location: 1, format: f4, offset: 0 },
+        VertexAttr::{ location: 2, format: f4, offset: 16 },
+        VertexAttr::{ location: 3, format: f4, offset: 32 },
+        VertexAttr::{ location: 4, format: f4, offset: 48 },
+        VertexAttr::{ location: 5, format: f4, offset: 64 },
+      ],
+    },
+  ]
+  let inst_desc = PipelineDesc::{ ..descs[0], glsl_vertex: VS_INST, msl_source: MSL_INST, msl_vertex_entry: "vs_inst" }
+  let pair = ok_or_panic(
+    dev.create_pipelines_with([(descs[0], PipelineOptions::default()), (inst_desc, PipelineOptions::{ ..PipelineOptions::default(), vertex_streams: streams })]),
+    "batch with options",
+  )
+  expect(pair.length() == 2, "two pipelines")
+  let geo = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats([-0.4, -0.4, 0.4, -0.4, 0.4, 0.4, -0.4, -0.4, 0.4, 0.4, -0.4, 0.4])), "geo")
+  let inst : Array[Float] = []
+  let spots : Array[(Float, Float, Float, Float, Float)] = [(-0.5, 0.5, 1.0, 0.0, 0.0), (0.5, 0.5, 0.0, 1.0, 0.0), (-0.5, -0.5, 0.0, 0.0, 1.0), (0.5, -0.5, 1.0, 1.0, 1.0)]
+  for s in spots {
+    let (x, y, r, g, b) = s
+    let m : Array[Float] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, 0.0, 1.0, r, g, b, 1.0]
+    for f in m {
+      inst.push(f)
+    }
+  }
+  let ib = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(inst)), "instances")
+  let d = InstancedDraw::{ call: draw(pair[1], geo, 6), extra_vertex_buffers: [ib], instance_count: 4 }
+  ok_or_panic(dev.render_pass_instanced(rt, full_pass(Some((0.0, 0.0, 0.0, 1.0)), None), [d]), "instanced pass")
+  let px = ok_or_panic(dev.read_rgba8(rt), "read instanced")
+  expect_pixel(px, 11, 4, 0, 255, 0, 255, 0, "instance 1 top-right")
+  expect_pixel(px, 4, 11, 0, 0, 255, 255, 0, "instance 2 bottom-left")
+  ok_or_panic(dev.render_pass(rt, full_pass(Some(RED), None), [draw(pair[0], vb, 6)]), "plain pass")
+  expect_pixel(ok_or_panic(dev.read_rgba8(rt), "read plain"), 8, 8, 0, 255, 0, 255, 0, "plain pipeline of the pair")
+  for p in pipes {
+    dev.destroy_pipeline(p)
+  }
+  dev.close()
+  expect_invalid_handle(dev.create_pipelines([descs[0]]), "batch after close")
+  expect_invalid_handle(dev.create_pipelines([]), "empty batch after close")
+}

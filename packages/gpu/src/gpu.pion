@@ -78,6 +78,15 @@ extern "C" fn pion_gpu_rt_size(dev : Int64, rt : Int64, out : Ptr) -> Int
 extern "C" fn pion_gpu_rt_destroy(dev : Int64, rt : Int64) -> Unit
 extern "C" fn pion_gpu_pipeline_new(dev : Int64, desc : Ptr, len : Int64, err : Ptr) -> Int64
 extern "C" fn pion_gpu_pipeline_destroy(dev : Int64, pipe : Int64) -> Unit
+extern "C" fn pion_gpu_pipelines_new(
+  dev : Int64,
+  descs : Ptr,
+  len : Int64,
+  out : Ptr,
+  cap : Int64,
+  failed_index : Ptr,
+  err : Ptr,
+) -> Int
 extern "C" fn pion_gpu_render_pass(dev : Int64, rt : Int64, pass : Ptr, len : Int64, err : Ptr) -> Int
 extern "C" fn pion_gpu_read_rgba8(dev : Int64, rt : Int64, out : Ptr, cap : Int64, err : Ptr) -> Int
 
@@ -1128,6 +1137,95 @@ pub fn Device::create_pipeline_with(
     return Err(error_from(h.to_int(), msg))
   }
   Ok(Pipeline::{ handle: h })
+}
+
+/// Most pipelines one `create_pipelines` / `create_pipelines_with` call creates.
+pub let MAX_BATCH_PIPELINES : Int = 256
+
+// Frames serialized descriptors for `pion_gpu_pipelines_new`: `[u32 count]` then
+// `[u32 len][bytes]` per descriptor.
+fn frame_pipelines(blobs : Array[Bytes]) -> Bytes {
+  let mut total = 4
+  for b in blobs {
+    total = total + 4 + b.length()
+  }
+  let out = Bytes::new(total)
+  out.write_i32_le(0, blobs.length())
+  let mut at = 4
+  for b in blobs {
+    out.write_i32_le(at, b.length())
+    b.blit_to(out, 0, at + 4, b.length())
+    at = at + 4 + b.length()
+  }
+  out
+}
+
+fn create_pipelines_framed(dev : Device, blobs : Array[Bytes]) -> Result[Array[Pipeline], GpuError] {
+  let n = blobs.length()
+  if n > MAX_BATCH_PIPELINES {
+    return Err(GpuError::InvalidArgument("too many pipelines in one batch (at most 256)"))
+  }
+  let frame = frame_pipelines(blobs)
+  let out = ptr_alloc((n * 8 + 8).to_int64())
+  let failed = ptr_alloc(8L)
+  let cell = ptr_alloc(8L)
+  let rc = pion_gpu_pipelines_new(
+    dev.handle,
+    bytes_data_ptr(frame),
+    frame.length().to_int64(),
+    out,
+    n.to_int64(),
+    failed,
+    cell,
+  )
+  let _ = frame.length()
+  ptr_free(failed)
+  let msg = take_err(cell)
+  if rc < 0 {
+    ptr_free(out)
+    return Err(error_from(rc, msg))
+  }
+  let pipes : Array[Pipeline] = []
+  for i in 0..<n {
+    pipes.push(Pipeline::{ handle: ptr_read_i64(out, (i * 8).to_int64()) })
+  }
+  ptr_free(out)
+  Ok(pipes)
+}
+
+/// Creates every pipeline of `descs` in one call, in order (at most `MAX_BATCH_PIPELINES`; an
+/// empty array gives `Ok([])`). All or nothing: when any descriptor is refused or does not
+/// compile, none of the batch is created and the error's message starts with
+/// `pipeline <index>: `. Metal compiles the batch's distinct sources, then its pipeline states, in
+/// parallel and caches compiled sources per device (pipelines differing only in fixed-function
+/// state compile their source once), so this is the fast way to build many pipelines up front;
+/// GLES 3 builds the batch in order on its one context.
+pub fn Device::create_pipelines(self : Device, descs : Array[PipelineDesc]) -> Result[Array[Pipeline], GpuError] {
+  if descs.length() > MAX_BATCH_PIPELINES {
+    return Err(GpuError::InvalidArgument("too many pipelines in one batch (at most 256)"))
+  }
+  let blobs : Array[Bytes] = []
+  for d in descs {
+    blobs.push(encode_pipeline(d))
+  }
+  create_pipelines_framed(self, blobs)
+}
+
+/// `create_pipelines` where each pipeline has its own `PipelineOptions` (as
+/// `create_pipeline_with`).
+pub fn Device::create_pipelines_with(
+  self : Device,
+  items : Array[(PipelineDesc, PipelineOptions)],
+) -> Result[Array[Pipeline], GpuError] {
+  if items.length() > MAX_BATCH_PIPELINES {
+    return Err(GpuError::InvalidArgument("too many pipelines in one batch (at most 256)"))
+  }
+  let blobs : Array[Bytes] = []
+  for it in items {
+    let (d, o) = it
+    blobs.push(encode_pipeline_with(d, Some(o)))
+  }
+  create_pipelines_framed(self, blobs)
 }
 
 pub fn Device::destroy_pipeline(self : Device, pipe : Pipeline) -> Unit {

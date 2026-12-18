@@ -64,6 +64,7 @@ libs_for() {
 defs_for() {
   case "$1" in
     fs_ops) echo "-DPION_FS_OPS_TESTING" ;;
+    gpu) echo "-DPION_GPU_TESTING" ;;
     win_ops) echo "-DPION_WIN_OPS_TESTING" ;;
   esac
 }

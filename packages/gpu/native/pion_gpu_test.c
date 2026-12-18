@@ -2648,6 +2648,483 @@ static void test_view_race(void) {
   pion_gpu_device_close(dev);
 }
 
+/* ---- v0.2.2: batched pipeline creation ---- */
+
+#if defined(__APPLE__) && defined(PION_GPU_TESTING)
+/* Metal test hooks (`pion_gpu_metal.m`, C suite only). */
+long long pion_gpu_test_msl_compiles(void);
+void pion_gpu_test_set_lib_cache_max(int n);
+#define PG_MSL_HOOKS 1
+#endif
+
+/* `[u32 count][u32 len][desc]...` over `n` descriptors. */
+static wb encode_batch(const tpipe *ps, int n) {
+  wb b = {0};
+  w32(&b, n);
+  for (int i = 0; i < n; i++) {
+    wb one = encode_pipe(&ps[i]);
+    w32(&b, (int32_t)one.n);
+    wb_put(&b, one.p, one.n);
+    free(one.p);
+  }
+  return b;
+}
+
+static int make_pipes(int64_t dev, const tpipe *ps, int n, int64_t *out, int32_t *failed, char **err) {
+  wb b = encode_batch(ps, n);
+  int rc = pion_gpu_pipelines_new(dev, b.p, (int64_t)b.n, out, n, failed, err);
+  free(b.p);
+  return rc;
+}
+
+/* Framing is checked before anything else, every descriptor before the device. */
+static void test_batch_frames(void) {
+  char *err = NULL;
+  int64_t out[4];
+  int32_t failed = 7;
+  unsigned char tiny[3] = {0};
+  CHECK_EQ(pion_gpu_pipelines_new(1, NULL, 4, out, 4, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(failed, -1);
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_pipelines_new(1, tiny, 3, out, 4, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  drop_err(&err);
+  /* Past the batch limit. */
+  wb b = {0};
+  w32(&b, PION_GPU_MAX_BATCH_PIPELINES + 1);
+  CHECK_EQ(pion_gpu_pipelines_new(1, b.p, (int64_t)b.n, out, 4, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK(err != NULL && strstr(err, "at most 256") != NULL);
+  drop_err(&err);
+  free(b.p);
+  /* Output too small, missing items, trailing bytes, empty items. */
+  tpipe two[2] = {color_pipe(), color_pipe()};
+  b = encode_batch(two, 2);
+  CHECK_EQ(pion_gpu_pipelines_new(1, b.p, (int64_t)b.n, out, 1, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_pipelines_new(1, b.p, (int64_t)b.n, NULL, 2, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_pipelines_new(1, b.p, (int64_t)b.n - 1, out, 2, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  drop_err(&err);
+  wb_put(&b, "x", 1);
+  CHECK_EQ(pion_gpu_pipelines_new(1, b.p, (int64_t)b.n, out, 2, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  drop_err(&err);
+  free(b.p);
+  b = (wb){0};
+  w32(&b, 1);
+  w32(&b, 0);
+  CHECK_EQ(pion_gpu_pipelines_new(1, b.p, (int64_t)b.n, out, 1, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  drop_err(&err);
+  free(b.p);
+  /* A bad descriptor is found (and named) before the device handle is looked at. */
+  tpipe bad3[3] = {color_pipe(), color_pipe(), color_pipe()};
+  bad3[1].color_format = 99;
+  failed = -5;
+  CHECK_EQ(make_pipes(12345, bad3, 3, out, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(failed, 1);
+  CHECK(err != NULL && !strncmp(err, "pipeline 1: ", 12));
+  drop_err(&err);
+  /* Valid descriptors, dead device; an empty batch still needs a live device. */
+  CHECK_EQ(make_pipes(12345, two, 2, out, &failed, &err), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(failed, -1);
+  CHECK_EQ(make_pipes(12345, two, 0, out, &failed, &err), PION_GPU_E_INVALID_HANDLE);
+  CHECK(err == NULL);
+}
+
+#ifdef PG_MSL_HOOKS
+/* Shaders with a per-call salt (a distinct source each time). */
+static char *salted_msl(int salt) {
+  static const char *fmt =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "// salt %d\n"
+      "struct VIn { float3 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\n"
+      "struct VOut { float4 pos [[position]]; float4 col; };\n"
+      "vertex VOut vs_color(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos, 1.0); o.col = v.col; return o; }\n"
+      "fragment float4 fs_color(VOut v [[stage_in]]) { return v.col * %d.0 / %d.0; }\n";
+  char *s = (char *)malloc(1024);
+  snprintf(s, 1024, fmt, salt, salt + 1, salt + 1);
+  return s;
+}
+
+static char *salted_fs(int salt) {
+  static const char *fmt =
+      "#version 300 es\n"
+      "precision highp float;\n"
+      "// salt %d\n"
+      "in vec4 v_col;\n"
+      "out vec4 o_col;\n"
+      "void main() { o_col = v_col * %d.0 / %d.0; }\n";
+  char *s = (char *)malloc(512);
+  snprintf(s, 512, fmt, salt, salt + 1, salt + 1);
+  return s;
+}
+#endif
+
+enum { BT_PLAIN, BT_DEPTH, BT_MSAA };
+
+typedef struct bcase {
+  tpipe p;
+  int target;  /* BT_* */
+  int inst;    /* instanced (four quadrants) */
+  int want[4]; /* RGBA at the probe: center, or the top-right quadrant when instanced */
+} bcase;
+
+/* 16 pipelines: six cull / winding / blend variants of one source, the same on a depth target,
+ * plain and blended 4x MSAA, and plain and blended two-stream instancing (a second source); each
+ * drawn over a red clear through the handle it got back. */
+static int batch_cases(bcase *c) {
+  int n = 0;
+  for (int depth = 0; depth < 2; depth++) {
+    for (int v = 0; v < 6; v++) {
+      bcase *b = &c[n++];
+      memset(b, 0, sizeof *b);
+      b->p = color_pipe();
+      b->target = depth ? BT_DEPTH : BT_PLAIN;
+      if (depth) {
+        b->p.has_depth = 1, b->p.depth_test = 1, b->p.depth_write = 1, b->p.depth_cmp = PION_GPU_CMP_LESS;
+      }
+      int green[4] = {0, 255, 0, 255}, red[4] = {255, 0, 0, 255}, yellow[4] = {255, 255, 0, 255};
+      const int *w = green;
+      switch (v) {
+        case 1:
+          b->p.cull = PION_GPU_CULL_BACK; /* CCW front: drawn */
+          break;
+        case 2:
+          b->p.cull = PION_GPU_CULL_FRONT; /* culled */
+          w = red;
+          break;
+        case 3:
+          b->p.cull = PION_GPU_CULL_BACK, b->p.front = PION_GPU_FRONT_CW; /* culled */
+          w = red;
+          break;
+        case 4:
+          b->p.blend = 1, b->p.src_rgb = b->p.dst_rgb = b->p.src_a = b->p.dst_a = PION_GPU_BLEND_ONE;
+          w = yellow;
+          break;
+        case 5:
+          b->p.blend = 1, b->p.src_rgb = b->p.src_a = PION_GPU_BLEND_ZERO;
+          b->p.dst_rgb = b->p.dst_a = PION_GPU_BLEND_ONE;
+          w = red;
+          break;
+        default:
+          break;
+      }
+      memcpy(b->want, w, sizeof b->want);
+    }
+  }
+  for (int blend = 0; blend < 2; blend++) {
+    bcase *b = &c[n++];
+    memset(b, 0, sizeof *b);
+    b->p = color_pipe();
+    b->p.samples = 4;
+    b->target = BT_MSAA;
+    if (blend) {
+      b->p.blend = 1, b->p.src_rgb = b->p.dst_rgb = b->p.src_a = b->p.dst_a = PION_GPU_BLEND_ONE;
+    }
+    int w[4] = {blend ? 255 : 0, 255, 0, 255};
+    memcpy(b->want, w, sizeof w);
+  }
+  for (int blend = 0; blend < 2; blend++) {
+    bcase *b = &c[n++];
+    memset(b, 0, sizeof *b);
+    tpipe p = color_pipe();
+    p.vs = VS_INST;
+    p.msl = MSL_INST;
+    p.msl_vs = "vs_inst";
+    p.stride = 8;
+    p.n_attrs = 3;
+    p.attr[0][0] = 0, p.attr[0][1] = PION_GPU_VF_FLOAT32X2, p.attr[0][2] = 0, p.attr[0][3] = 0;
+    p.attr[1][0] = 1, p.attr[1][1] = PION_GPU_VF_FLOAT32X2, p.attr[1][2] = 0, p.attr[1][3] = 1;
+    p.attr[2][0] = 2, p.attr[2][1] = PION_GPU_VF_FLOAT32X4, p.attr[2][2] = 8, p.attr[2][3] = 1;
+    p.ext = 1;
+    p.n_streams = 2;
+    p.stream_stride[0] = 8, p.stream_step[0] = PION_GPU_STEP_VERTEX;
+    p.stream_stride[1] = 24, p.stream_step[1] = PION_GPU_STEP_INSTANCE;
+    if (blend) {
+      p.blend = 1, p.src_rgb = p.dst_rgb = p.src_a = p.dst_a = PION_GPU_BLEND_ONE;
+    }
+    b->p = p;
+    b->inst = 1;
+    int w[4] = {blend ? 255 : 0, 255, 0, 255}; /* instance 1 is green */
+    memcpy(b->want, w, sizeof w);
+  }
+  return n;
+}
+
+/* Draws case `c` with `pipe` over a red clear and checks its probe pixel. */
+static int draw_case(int64_t dev, const bcase *c, int64_t pipe, const int64_t *rts, int64_t vq, int64_t vg,
+                     int64_t vi) {
+  tpass ps = full_pass(W, H);
+  ps.has_cc = 1, ps.cc[0] = 1, ps.cc[3] = 1;
+  ps.has_cd = 1, ps.cd = 1;
+  tdraw d;
+  memset(&d, 0, sizeof d);
+  d.pipe = pipe, d.vb = vq, d.count = 6;
+  int x = 8, y = 8;
+  if (c->inst) {
+    ps.ext = 1;
+    d.vb = vg, d.inst = 4, d.n_vb = 2, d.vbx[1] = vi;
+    x = 11, y = 4;
+  }
+  int64_t rt = rts[c->target];
+  char *err = NULL;
+  int rc = run_pass(dev, rt, &ps, &d, 1, &err);
+  if (rc != PION_GPU_OK) {
+    fprintf(stderr, "  batch draw: %d %s\n", rc, err ? err : "");
+    pion_gpu_free(err);
+    return 0;
+  }
+  unsigned char *px = read_rt(dev, rt, W, H);
+  int ok = px_near(px, W, x, y, c->want[0], c->want[1], c->want[2], c->want[3], 1);
+  free(px);
+  return ok;
+}
+
+static void test_batch_pipelines(void) {
+  char *err = NULL;
+  int64_t dev = pion_gpu_device_new(&err);
+  CHECK(dev > 0);
+  int64_t rts[3] = {pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err),
+                    pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 1, 1, &err),
+                    pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 4, &err)};
+  float q[6 * 7];
+  quad(q, -1, -1, 1, 1, 0, GREEN);
+  int64_t vq = vbuf(dev, q, 6 * 7);
+  const float geo[12] = {-0.4f, -0.4f, 0.4f, -0.4f, 0.4f, 0.4f, -0.4f, -0.4f, 0.4f, 0.4f, -0.4f, 0.4f};
+  const float inst[4 * 6] = {-0.5f, 0.5f, 1, 0, 0, 1, 0.5f, 0.5f, 0, 1, 0, 1,
+                             -0.5f, -0.5f, 0, 0, 1, 1, 0.5f, -0.5f, 1, 1, 1, 1};
+  int64_t vg = vbuf(dev, geo, 12), vi = vbuf(dev, inst, 24);
+  CHECK(rts[0] > 0 && rts[1] > 0 && rts[2] > 0 && vq > 0 && vg > 0 && vi > 0);
+  int32_t failed = 0;
+  int64_t out[32];
+  /* Empty batch on a live device. */
+  CHECK_EQ(make_pipes(dev, NULL, 0, out, &failed, &err), 0);
+  CHECK_EQ(failed, -1);
+  /* One. */
+  tpipe one = color_pipe();
+  CHECK_EQ(make_pipes(dev, &one, 1, out, &failed, &err), 1);
+  CHECK(out[0] > 0);
+  bcase c1;
+  memset(&c1, 0, sizeof c1);
+  c1.p = one;
+  int g4[4] = {0, 255, 0, 255};
+  memcpy(c1.want, g4, sizeof g4);
+  CHECK(draw_case(dev, &c1, out[0], rts, vq, vg, vi));
+  pion_gpu_pipeline_destroy(dev, out[0]);
+  /* 16 variants over two sources (repeated sources compile once on Metal). */
+  bcase cs[16];
+  int n = batch_cases(cs);
+  CHECK_EQ(n, 16);
+  tpipe ps[16];
+  for (int i = 0; i < n; i++) {
+    ps[i] = cs[i].p;
+  }
+#ifdef PG_MSL_HOOKS
+  long long c0 = pion_gpu_test_msl_compiles();
+#endif
+  int rc = make_pipes(dev, ps, n, out, &failed, &err);
+  CHECK_EQ(rc, n);
+  if (err) {
+    fprintf(stderr, "batch: %s\n", err);
+    drop_err(&err);
+  }
+#ifdef PG_MSL_HOOKS
+  /* MSL_COLOR was compiled (and cached) by the single pipeline above: only MSL_INST is new. */
+  CHECK_EQ(pion_gpu_test_msl_compiles() - c0, 1);
+#endif
+  for (int i = 0; rc == n && i < n; i++) {
+    CHECK(out[i] > 0);
+    for (int j = 0; j < i; j++) {
+      CHECK(out[i] != out[j]);
+    }
+    int ok = draw_case(dev, &cs[i], out[i], rts, vq, vg, vi);
+    CHECK(ok);
+    if (!ok) {
+      fprintf(stderr, "  batch case %d\n", i);
+    }
+  }
+  /* The same pipelines one by one agree with the batch. */
+  for (int i = 0; i < n; i += 5) {
+    int64_t s = make_pipe(dev, &ps[i], &err);
+    CHECK(s > 0);
+    CHECK(draw_case(dev, &cs[i], s, rts, vq, vg, vi));
+    pion_gpu_pipeline_destroy(dev, s);
+  }
+  for (int i = 0; rc == n && i < n; i++) {
+    pion_gpu_pipeline_destroy(dev, out[i]);
+  }
+
+  /* All or nothing. The slot freed last is the next one handed out, so a failed batch that
+   * consumed (or leaked) no slot leaves it on top. */
+  int64_t probe = make_pipe(dev, &one, &err);
+  CHECK(probe > 0);
+  pion_gpu_pipeline_destroy(dev, probe);
+  struct {
+    int at, kind; /* 0: bad descriptor, 1: shader syntax error, 2: missing MSL entry point */
+    int status;
+  } fails[] = {
+      {8, 0, PION_GPU_E_INVALID_ARGUMENT},
+      {0, 1, PION_GPU_E_SHADER_COMPILE},
+      {8, 1, PION_GPU_E_SHADER_COMPILE},
+      {15, 1, PION_GPU_E_SHADER_COMPILE},
+      {5, 2, PION_GPU_E_SHADER_COMPILE},
+  };
+  const int metal = !strcmp(pion_gpu_backend_name(), "metal");
+  for (size_t f = 0; f < sizeof fails / sizeof fails[0]; f++) {
+    if (fails[f].kind == 2 && !metal) {
+      continue; /* GLES reads no MSL */
+    }
+    tpipe bad[16];
+    memcpy(bad, ps, sizeof bad);
+    tpipe *b = &bad[fails[f].at];
+    if (fails[f].kind == 0) {
+      b->stride = 6; /* not a multiple of 4 */
+    } else if (fails[f].kind == 1) {
+      b->fs = "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = vec4(1.0) }\n";
+      b->msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_color( {\n";
+    } else {
+      b->msl_vs = "no_such_entry";
+    }
+    for (int i = 0; i < 16; i++) {
+      out[i] = 0x7777;
+    }
+    failed = -9;
+    rc = make_pipes(dev, bad, 16, out, &failed, &err);
+    CHECK_EQ(rc, fails[f].status);
+    CHECK_EQ(failed, fails[f].at);
+    char head[32];
+    snprintf(head, sizeof head, "pipeline %d: ", fails[f].at);
+    int named = err != NULL && !strncmp(err, head, strlen(head)) && strlen(err) > strlen(head);
+    CHECK(named);
+    if (!named) {
+      fprintf(stderr, "  batch failure %zu: %s\n", f, err ? err : "(none)");
+    }
+    drop_err(&err);
+    int64_t again = make_pipe(dev, &one, &err);
+    CHECK_EQ(again & 0xFFFF, probe & 0xFFFF);
+    pion_gpu_pipeline_destroy(dev, again);
+  }
+  /* The device still works for batches after the failures. */
+  CHECK_EQ(make_pipes(dev, ps, n, out, &failed, &err), n);
+  CHECK(draw_case(dev, &cs[4], out[4], rts, vq, vg, vi));
+
+#ifdef PG_MSL_HOOKS
+  /* Bounded cache: with room for 4 libraries, 10 distinct sources evict the oldest; pipelines
+   * keep working after their library left the cache, and an evicted source compiles again. */
+  pion_gpu_test_set_lib_cache_max(4);
+  int64_t dev2 = pion_gpu_device_new(&err);
+  int64_t rt2 = pion_gpu_rt_new(dev2, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  int64_t vq2 = vbuf(dev2, q, 6 * 7);
+  CHECK(dev2 > 0 && rt2 > 0 && vq2 > 0);
+  char *msl[10], *fs[10];
+  tpipe sp[10];
+  for (int i = 0; i < 10; i++) {
+    msl[i] = salted_msl(1000 + i);
+    fs[i] = salted_fs(1000 + i);
+    sp[i] = color_pipe();
+    sp[i].msl = msl[i];
+    sp[i].fs = fs[i];
+  }
+  long long k0 = pion_gpu_test_msl_compiles();
+  int64_t first = make_pipe(dev2, &sp[0], &err);
+  int64_t rest[9];
+  CHECK_EQ(make_pipes(dev2, sp + 1, 9, rest, &failed, &err), 9);
+  CHECK_EQ(pion_gpu_test_msl_compiles() - k0, 10);
+  int64_t rt2s[3] = {rt2, rt2, rt2};
+  bcase g;
+  memset(&g, 0, sizeof g);
+  memcpy(g.want, g4, sizeof g4);
+  CHECK(draw_case(dev2, &g, first, rt2s, vq2, 0, 0));
+  k0 = pion_gpu_test_msl_compiles();
+  int64_t again0 = make_pipe(dev2, &sp[0], &err); /* evicted: compiles again */
+  int64_t again9 = make_pipe(dev2, &sp[9], &err); /* most recent: cached */
+  CHECK(again0 > 0 && again9 > 0);
+  CHECK_EQ(pion_gpu_test_msl_compiles() - k0, 1);
+  CHECK(draw_case(dev2, &g, again0, rt2s, vq2, 0, 0));
+  pion_gpu_device_close(dev2);
+  pion_gpu_test_set_lib_cache_max(0);
+  for (int i = 0; i < 10; i++) {
+    free(msl[i]);
+    free(fs[i]);
+  }
+#endif
+  CHECK(err == NULL);
+  pion_gpu_device_close(dev); /* frees the last batch with the device */
+  CHECK_EQ(pion_gpu_rt_size(dev, rts[0], NULL), PION_GPU_E_INVALID_HANDLE);
+}
+
+/* Several threads create batches (some with a broken shader) on one device while it is closed
+ * under them: every call succeeds whole, fails whole, or reports the dead device. */
+typedef struct batch_race {
+  int64_t dev;
+  int id, ok;
+  atomic_int *done;
+} batch_race;
+
+static void *batch_worker(void *arg) {
+  batch_race *c = (batch_race *)arg;
+  tpipe ps[4] = {color_pipe(), color_pipe(), color_pipe(), color_pipe()};
+  ps[1].blend = 1;
+  ps[2].cull = PION_GPU_CULL_BACK;
+  for (int it = 0; it < 6; it++) {
+    tpipe bad[4];
+    memcpy(bad, ps, sizeof bad);
+    const int broken = (it + c->id) % 3 == 0;
+    if (broken) {
+      bad[3].fs = "#version 300 es\nvoid main() { syntax error }\n";
+      bad[3].msl = "#include <metal_stdlib>\nsyntax error\n";
+    }
+    int64_t out[4];
+    int32_t failed = 0;
+    char *err = NULL;
+    int rc = pion_gpu_pipelines_new(c->dev, NULL, 0, out, 4, &failed, NULL); /* refused frame */
+    if (rc != PION_GPU_E_INVALID_ARGUMENT) {
+      c->ok = 0;
+    }
+    rc = make_pipes(c->dev, bad, 4, out, &failed, &err);
+    pion_gpu_free(err);
+    if (rc == PION_GPU_E_INVALID_HANDLE) {
+      break;
+    }
+    if (broken ? (rc != PION_GPU_E_SHADER_COMPILE || failed != 3) : rc != 4) {
+      c->ok = 0;
+    }
+    if (rc == 4) {
+      for (int i = 0; i < 4; i += 2) {
+        pion_gpu_pipeline_destroy(c->dev, out[i]); /* the rest die with the device */
+      }
+    }
+    if (it == 1) {
+      atomic_fetch_add(c->done, 1);
+    }
+  }
+  return NULL;
+}
+
+static void test_batch_race(void) {
+  int64_t dev = pion_gpu_device_new(NULL);
+  CHECK(dev > 0);
+  enum { N = 3 };
+  atomic_int done;
+  atomic_init(&done, 0);
+  pthread_t th[N];
+  batch_race ctx[N];
+  for (int i = 0; i < N; i++) {
+    ctx[i] = (batch_race){dev, i, 1, &done};
+    pthread_create(&th[i], NULL, batch_worker, &ctx[i]);
+  }
+  while (atomic_load(&done) < N) {
+    sched_yield();
+  }
+  pion_gpu_device_close(dev);
+  for (int i = 0; i < N; i++) {
+    pthread_join(th[i], NULL);
+    CHECK(ctx[i].ok);
+  }
+  int64_t out[1];
+  tpipe one = color_pipe();
+  CHECK_EQ(make_pipes(dev, &one, 1, out, NULL, NULL), PION_GPU_E_INVALID_HANDLE);
+}
+
 #if defined(__SANITIZE_THREAD__)
 #define PG_TSAN 1
 #elif defined(__has_feature)
@@ -2666,6 +3143,7 @@ int main(void) {
   test_forged_handles();
   test_args_before_device();
   test_malformed_descriptors();
+  test_batch_frames();
   const char *backend = pion_gpu_backend_name();
   char *err = NULL;
   int64_t dev = pion_gpu_device_new(&err);
@@ -2708,6 +3186,8 @@ int main(void) {
     test_threads();
     test_view_race();
     test_close_many();
+    test_batch_pipelines();
+    test_batch_race();
 #if defined(__linux__)
     if (!strcmp(backend, "gles3")) {
       test_host_egl_context();

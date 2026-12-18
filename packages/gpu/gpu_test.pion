@@ -584,3 +584,448 @@ test "uniform_texture_srgb_and_render_to_texture" {
   dev.destroy_sampler(samp)
   dev.close()
 }
+
+// ---------------------------------------------------------------------------------------------
+// v0.2: depth targets and compare sampling, polygon offset, mipmap filters, HDR readback,
+// instancing, points, vertex texture fetch
+// ---------------------------------------------------------------------------------------------
+
+let FS_DEPTH : String = "#version 300 es\n" + "precision highp float;\n" + "uniform highp sampler2D u_tex;\n" +
+"layout(std140) uniform _U_frame { vec4 tint; };\n" + "in vec2 v_uv;\n" + "out vec4 o_col;\n" +
+"void main() { float d = texture(u_tex, v_uv).r; o_col = vec4(d, d, d, 1.0) * tint; }\n"
+
+let FS_SHADOW : String = "#version 300 es\n" + "precision highp float;\n" +
+"uniform highp sampler2DShadow u_tex;\n" + "layout(std140) uniform _U_frame { vec4 tint; };\n" +
+"in vec2 v_uv;\n" + "out vec4 o_col;\n" +
+"void main() { float r = texture(u_tex, vec3(v_uv, tint.a)); o_col = vec4(r, r, r, 1.0); }\n"
+
+let MSL_DEPTH : String = "#include <metal_stdlib>\n" + "using namespace metal;\n" +
+"struct VIn { float2 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; };\n" +
+"struct VOut { float4 pos [[position]]; float2 uv; };\n" + "struct U { float4 tint; };\n" +
+"vertex VOut vs_tex(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.uv = v.uv; return o; }\n" +
+"fragment float4 fs_depth(VOut v [[stage_in]], constant U& u [[buffer(0)]],\n" +
+"  depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { float d = t.sample(s, v.uv); return float4(d, d, d, 1.0) * u.tint; }\n" +
+"fragment float4 fs_shadow(VOut v [[stage_in]], constant U& u [[buffer(0)]],\n" +
+"  depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { float r = t.sample_compare(s, v.uv, u.tint.a); return float4(r, r, r, 1.0); }\n"
+
+fn sampler(min : FilterMode, mag : FilterMode, compare : CompareFunc) -> SamplerDesc {
+  SamplerDesc::{ wrap_s: AddressMode::Repeat, wrap_t: AddressMode::Repeat, mag_filter: mag, min_filter: min, compare: compare }
+}
+
+fn uv_vb(dev : Device) -> Buffer {
+  ok_or_panic(
+    dev.create_buffer(
+      BufferUsage::Vertex,
+      floats(
+        [
+          -1.0, 1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 1.0, 1.0,
+          1.0, 1.0, 0.0,
+        ],
+      ),
+    ),
+    "uv vb",
+  )
+}
+
+fn red_at(px : Bytes, w : Int, x : Int, y : Int) -> Int {
+  px[(y * w + x) * 4].to_int()
+}
+
+fn expect_near(got : Int, want : Int, tol : Int, what : String) -> Unit {
+  let d = got - want
+  expect(d <= tol && d >= 0 - tol, what + ": got " + got.to_string() + ", want " + want.to_string())
+}
+
+test "depth_render_target_and_compare_sampling" {
+  let dev = match open_device() {
+    Some(d) => d
+    None => return ()
+  }
+  // z_ndc 0.5 is stored as 0.75 on GLES (0.5 * z + 0.5) and 0.5 on Metal.
+  let dl : Float = if dev.backend_name() == "gles3" {
+    0.75
+  } else {
+    0.5
+  }
+  let dl8 = (dl * 255.0 + 0.5).to_int()
+  let shadow = ok_or_panic(dev.create_depth_render_target(SIZE, SIZE, TextureFormat::Depth32Float), "shadow map")
+  let depth = DepthState::{ test_enabled: true, write_enabled: true, compare: CompareFunc::Less }
+  let depth_only = PipelineDesc::{
+    ..color_desc(true, 1, depth, no_blend()),
+    color_format: TextureFormat::Depth32Float,
+    msl_fragment_entry: "",
+  }
+  let dp = ok_or_panic(dev.create_pipeline(depth_only), "depth-only pipeline")
+  let left : Array[Float] = []
+  quad(left, -1.0, -1.0, 0.0, 1.0, 0.5, RED)
+  let lvb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(left)), "left vb")
+  ok_or_panic(dev.render_pass(shadow, full_pass(Some((1.0, 1.0, 1.0, 1.0)), Some(1.0)), [draw(dp, lvb, 6)]), "shadow pass")
+  expect_invalid_argument(dev.render_target_texture(shadow), "no color texture")
+  match dev.read_rgba8(shadow) {
+    Err(Unsupported(_)) => ()
+    _ => panic("read_rgba8 of a depth-only target must be Unsupported")
+  }
+  let dt = ok_or_panic(dev.render_target_depth_texture(shadow), "depth texture")
+  expect(dt == ok_or_panic(dev.render_target_depth_texture(shadow), "again"), "same depth handle")
+  let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rt")
+  let raw = ok_or_panic(
+    dev.create_pipeline(PipelineDesc::{ ..tex_desc(), glsl_fragment: FS_DEPTH, msl_source: MSL_DEPTH, msl_fragment_entry: "fs_depth" }),
+    "raw depth pipeline",
+  )
+  let cmp = ok_or_panic(
+    dev.create_pipeline(PipelineDesc::{ ..tex_desc(), glsl_fragment: FS_SHADOW, msl_source: MSL_DEPTH, msl_fragment_entry: "fs_shadow" }),
+    "shadow pipeline",
+  )
+  let vb = uv_vb(dev)
+  let white = ok_or_panic(dev.create_buffer(BufferUsage::Uniform, floats([1.0, 1.0, 1.0, 1.0])), "white")
+  let reference = ok_or_panic(dev.create_buffer(BufferUsage::Uniform, floats([1.0, 1.0, 1.0, (dl + 1.0) / 2.0])), "ref")
+  let near = ok_or_panic(dev.create_sampler(sampler(FilterMode::Nearest, FilterMode::Nearest, CompareFunc::None)), "near")
+  let d = DrawCall::{ ..draw(raw, vb, 6), uniforms: [(0, white)], textures: [(0, 0, dt, near)] }
+  ok_or_panic(dev.render_pass(rt, full_pass(Some((0.0, 0.0, 0.0, 0.0)), None), [d]), "raw pass")
+  let px = ok_or_panic(dev.read_rgba8(rt), "read raw")
+  expect_near(red_at(px, SIZE, 3, 8), dl8, 1, "raw depth left")
+  expect_near(red_at(px, SIZE, 12, 8), 255, 0, "raw depth right")
+  // Compare: ref < depth passes only where the clear (1) remains; Greater the opposite.
+  let less = ok_or_panic(dev.create_sampler(sampler(FilterMode::Linear, FilterMode::Linear, CompareFunc::Less)), "pcf")
+  let greater = ok_or_panic(dev.create_sampler(sampler(FilterMode::Nearest, FilterMode::Nearest, CompareFunc::Greater)), "greater")
+  let c = DrawCall::{ ..draw(cmp, vb, 6), uniforms: [(0, reference)], textures: [(0, 0, dt, less)] }
+  ok_or_panic(dev.render_pass(rt, full_pass(Some((0.0, 0.0, 0.0, 0.0)), None), [c]), "compare less")
+  let lp = ok_or_panic(dev.read_rgba8(rt), "read less")
+  expect_near(red_at(lp, SIZE, 2, 8), 0, 0, "less left")
+  expect_near(red_at(lp, SIZE, 13, 8), 255, 0, "less right")
+  ok_or_panic(dev.render_pass(rt, full_pass(None, None), [DrawCall::{ ..c, textures: [(0, 0, dt, greater)] }]), "compare greater")
+  let gp = ok_or_panic(dev.read_rgba8(rt), "read greater")
+  expect_near(red_at(gp, SIZE, 2, 8), 255, 0, "greater left")
+  expect_near(red_at(gp, SIZE, 13, 8), 0, 0, "greater right")
+  // Refusals: filtered raw depth, compare on a color texture, sampling the target's own depth.
+  let lin = ok_or_panic(dev.create_sampler(sampler(FilterMode::Linear, FilterMode::Linear, CompareFunc::None)), "lin")
+  expect_invalid_argument(dev.render_pass(rt, full_pass(None, None), [DrawCall::{ ..d, textures: [(0, 0, dt, lin)] }]), "linear raw depth")
+  let ct = ok_or_panic(dev.create_texture_2d(2, 2, TextureFormat::Rgba8Unorm, false, Bytes::new(0)), "color tex")
+  expect_invalid_argument(dev.render_pass(rt, full_pass(None, None), [DrawCall::{ ..c, textures: [(0, 0, ct, less)] }]), "compare on color")
+  let rtc = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, true, 1), "rt with depth")
+  let own = ok_or_panic(dev.render_target_depth_texture(rtc), "own depth")
+  let selfp = ok_or_panic(
+    dev.create_pipeline(PipelineDesc::{ ..tex_desc(), glsl_fragment: FS_DEPTH, msl_source: MSL_DEPTH, msl_fragment_entry: "fs_depth", has_depth: true }),
+    "self pipeline",
+  )
+  expect_invalid_argument(dev.render_pass(rtc, full_pass(None, None), [DrawCall::{ ..d, pipeline: selfp, textures: [(0, 0, own, near)] }]), "own depth")
+  expect_invalid_argument(dev.render_pass(shadow, full_pass(None, None), [draw(ok_or_panic(dev.create_pipeline(color_desc(false, 1, no_depth(), no_blend())), "cp"), lvb, 6)]), "color pipeline on depth-only")
+  expect_invalid_argument(dev.create_pipeline(PipelineDesc::{ ..depth_only, has_depth: false }), "depth-only without depth")
+  let ms = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, true, 4), "msaa")
+  expect_invalid_argument(dev.render_target_depth_texture(ms), "msaa depth")
+  expect_invalid_argument(dev.render_target_depth_texture(rt), "no depth")
+  expect_invalid_argument(
+    dev.create_render_target_ex(
+      RenderTargetDesc::{ width: 4, height: 4, color_format: None, depth_format: Some(TextureFormat::Depth32Float), sample_count: 4, mipmaps: false },
+    ),
+    "msaa depth-only",
+  )
+  expect_invalid_argument(dev.create_depth_render_target(4, 4, TextureFormat::Rgba8Unorm), "color as depth")
+  // Lifetimes: dropping the handle keeps the target; destroying the target kills the handle.
+  dev.destroy_texture(dt)
+  expect_invalid_handle(dev.render_pass(rt, full_pass(None, None), [d]), "dropped depth handle")
+  let dt2 = ok_or_panic(dev.render_target_depth_texture(shadow), "depth texture again")
+  dev.destroy_render_target(shadow)
+  expect_invalid_handle(dev.render_pass(rt, full_pass(None, None), [DrawCall::{ ..d, textures: [(0, 0, dt2, near)] }]), "destroyed shadow")
+  dev.close()
+}
+
+test "polygon_offset_coplanar" {
+  let dev = match open_device() {
+    Some(d) => d
+    None => return ()
+  }
+  let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, true, 1), "rt")
+  let less = DepthState::{ test_enabled: true, write_enabled: true, compare: CompareFunc::Less }
+  let first = ok_or_panic(dev.create_pipeline(color_desc(true, 1, less, no_blend())), "first")
+  let r : Array[Float] = []
+  quad(r, -1.0, -1.0, 1.0, 1.0, 0.25, RED)
+  let g : Array[Float] = []
+  quad(g, -1.0, -1.0, 1.0, 1.0, 0.25, GREEN)
+  let rv = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(r)), "red")
+  let gv = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(g)), "green")
+  let cases : Array[(Bool, Float, Bool)] = [(false, 0.0, false), (true, -4.0, true), (true, 0.0, false), (true, 4.0, false)]
+  for case in cases {
+    let (enabled, units, want_green) = case
+    let opts = PipelineOptions::{ ..PipelineOptions::default(), polygon_offset_enabled: enabled, polygon_offset_units: units }
+    let second = ok_or_panic(dev.create_pipeline_with(color_desc(true, 1, less, no_blend()), opts), "second")
+    ok_or_panic(dev.render_pass(rt, full_pass(Some((0.0, 0.0, 0.0, 1.0)), Some(1.0)), [draw(first, rv, 6), draw(second, gv, 6)]), "pass")
+    let px = ok_or_panic(dev.read_rgba8(rt), "read")
+    if want_green {
+      expect_pixel(px, 8, 8, 0, 255, 0, 255, 0, "offset towards the viewer wins")
+    } else {
+      expect_pixel(px, 8, 8, 255, 0, 0, 255, 0, "coplanar or pushed back loses")
+    }
+    dev.destroy_pipeline(second)
+  }
+  let bad = PipelineOptions::{ ..PipelineOptions::default(), polygon_offset_enabled: true, polygon_offset_factor: 1.0 / 0.0 }
+  expect_invalid_argument(dev.create_pipeline_with(color_desc(true, 1, less, no_blend()), bad), "infinite factor")
+  dev.close()
+}
+
+// A full-target quad sampling uv (uc, uc) with a span giving lod log2(span * 4) in a 1x1 target.
+fn span_vb(dev : Device, uc : Float, span : Float) -> Buffer {
+  let a = uc - span / 2.0
+  let b = uc + span / 2.0
+  ok_or_panic(
+    dev.create_buffer(BufferUsage::Vertex, floats([-1.0, 1.0, a, a, -1.0, -1.0, a, b, 1.0, -1.0, b, b, -1.0, 1.0, a, a, 1.0, -1.0, b, b, 1.0, 1.0, b, a])),
+    "span vb",
+  )
+}
+
+test "filter_modes_and_generate_mipmaps" {
+  let dev = match open_device() {
+    Some(d) => d
+    None => return ()
+  }
+  // 4x4 columns 255 255 0 0: level 1 is 255 0, level 2 is 128.
+  let texels = Bytes::new(64)
+  for i in 0..<16 {
+    let v = if i % 4 < 2 {
+      255
+    } else {
+      0
+    }
+    texels[i * 4] = v.to_byte()
+    texels[i * 4 + 1] = v.to_byte()
+    texels[i * 4 + 2] = v.to_byte()
+    texels[i * 4 + 3] = 255.to_byte()
+  }
+  let tex = ok_or_panic(dev.create_texture_2d(4, 4, TextureFormat::Rgba8Unorm, true, texels), "mipmapped")
+  let rt = ok_or_panic(dev.create_render_target(1, 1, TextureFormat::Rgba8Unorm, false, 1), "1x1")
+  let pipe = ok_or_panic(dev.create_pipeline(tex_desc()), "tex pipeline")
+  let white = ok_or_panic(dev.create_buffer(BufferUsage::Uniform, floats([1.0, 1.0, 1.0, 1.0])), "white")
+  let qa = span_vb(dev, 0.4375, 0.6156) // lod 1.3
+  let qb = span_vb(dev, 0.25, 0.8123) // lod 1.7
+  let one = RenderPassDesc::{ ..full_pass(Some((0.0, 0.0, 0.0, 0.0)), None), viewport_w: 1, viewport_h: 1 }
+  let probe = fn(vb : Buffer, t : Texture, s : Sampler) -> Int {
+    let d = DrawCall::{ ..draw(pipe, vb, 6), uniforms: [(0, white)], textures: [(0, 0, t, s)] }
+    ok_or_panic(dev.render_pass(rt, one, [d]), "probe pass")
+    ok_or_panic(dev.read_rgba8(rt), "probe read")[0].to_int()
+  }
+  let want : Array[(FilterMode, Int, Int, Int)] = [
+    (FilterMode::Nearest, 255, 255, 3),
+    (FilterMode::Linear, 191, 255, 4),
+    (FilterMode::NearestMipmapNearest, 255, 128, 3),
+    (FilterMode::LinearMipmapNearest, 159, 128, 4),
+    (FilterMode::NearestMipmapLinear, 217, 166, 14),
+    (FilterMode::LinearMipmapLinear, 150, 166, 14),
+  ]
+  for w in want {
+    let (f, a, b, tol) = w
+    let s = ok_or_panic(dev.create_sampler(sampler(f, FilterMode::Nearest, CompareFunc::None)), "sampler")
+    expect_near(probe(qa, tex, s), a, tol, "lod 1.3")
+    expect_near(probe(qb, tex, s), b, tol, "lod 1.7")
+    dev.destroy_sampler(s)
+  }
+  // A mipmapped render target: lower levels change only through generate_mipmaps.
+  let rtm = ok_or_panic(
+    dev.create_render_target_ex(
+      RenderTargetDesc::{ width: 4, height: 4, color_format: Some(TextureFormat::Rgba8Unorm), depth_format: None, sample_count: 1, mipmaps: true },
+    ),
+    "mipmapped rt",
+  )
+  let cp = ok_or_panic(dev.create_pipeline(color_desc(false, 1, no_depth(), no_blend())), "color pipeline")
+  let half_white : Array[Float] = []
+  quad(half_white, -1.0, -1.0, 0.0, 1.0, 0.0, (1.0, 1.0, 1.0, 1.0))
+  let all_white : Array[Float] = []
+  quad(all_white, -1.0, -1.0, 1.0, 1.0, 0.0, (1.0, 1.0, 1.0, 1.0))
+  let hv = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(half_white)), "half")
+  let av = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(all_white)), "all")
+  let p4 = RenderPassDesc::{ ..full_pass(Some((0.0, 0.0, 0.0, 1.0)), None), viewport_w: 4, viewport_h: 4 }
+  ok_or_panic(dev.render_pass(rtm, p4, [draw(cp, hv, 6)]), "level 0")
+  let tm = ok_or_panic(dev.render_target_texture(rtm), "rt texture")
+  ok_or_panic(dev.generate_mipmaps(tm), "generate")
+  let nmn = ok_or_panic(dev.create_sampler(sampler(FilterMode::NearestMipmapNearest, FilterMode::Nearest, CompareFunc::None)), "nmn")
+  expect_near(probe(qb, tm, nmn), 128, 3, "generated level 2")
+  ok_or_panic(dev.render_pass(rtm, p4, [draw(cp, av, 6)]), "white level 0")
+  expect_near(probe(qb, tm, nmn), 128, 3, "stale level 2")
+  ok_or_panic(dev.generate_mipmaps(tm), "regenerate")
+  expect_near(probe(qb, tm, nmn), 255, 0, "regenerated level 2")
+  expect_invalid_argument(dev.generate_mipmaps(ok_or_panic(dev.render_target_texture(rt), "1x1 texture")), "single level")
+  dev.close()
+}
+
+fn half_at(b : Bytes, o : Int) -> Int {
+  b[o].to_int() + b[o + 1].to_int() * 256
+}
+
+test "hdr_rgba16f_readback" {
+  let dev = match open_device() {
+    Some(d) => d
+    None => return ()
+  }
+  let rtf = match dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba16Float, false, 1) {
+    Ok(t) => t
+    Err(Unsupported(_)) => {
+      dev.close()
+      return ()
+    }
+    Err(e) => panic("float target: " + e.message())
+  }
+  let pipe = ok_or_panic(dev.create_pipeline(PipelineDesc::{ ..color_desc(false, 1, no_depth(), no_blend()), color_format: TextureFormat::Rgba16Float }), "hdr pipeline")
+  let v : Array[Float] = []
+  quad(v, -1.0, 0.0, 1.0, 1.0, 0.0, (2.0, 0.5, -1.0, 1.0))
+  let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(v)), "vb")
+  ok_or_panic(dev.render_pass(rtf, full_pass(Some((0.25, 0.0, 0.0, 1.0)), None), [draw(pipe, vb, 6)]), "hdr pass")
+  let px = ok_or_panic(dev.read_rgba16f(rtf), "read_rgba16f")
+  expect(px.length() == SIZE * SIZE * 8, "8 bytes per pixel")
+  let top = (2 * SIZE + 3) * 8
+  let bottom = ((SIZE - 2) * SIZE + 3) * 8
+  expect(half_at(px, top) == 16384, "2.0") // 0x4000
+  expect(half_at(px, top + 2) == 14336, "0.5") // 0x3800
+  expect(half_at(px, top + 4) == 48128, "-1.0") // 0xBC00
+  expect(half_at(px, top + 6) == 15360, "1.0") // 0x3C00
+  expect(half_at(px, bottom) == 13312, "0.25 at the bottom") // 0x3400
+  let rt8 = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rgba8")
+  match dev.read_rgba16f(rt8) {
+    Err(Unsupported(_)) => ()
+    _ => panic("read_rgba16f of an RGBA8 target must be Unsupported")
+  }
+  dev.close()
+}
+
+let VS_INST : String = "#version 300 es\n" + "layout(location = 0) in vec2 a_pos;\n" +
+"layout(location = 1) in vec4 m0;\n" + "layout(location = 2) in vec4 m1;\n" + "layout(location = 3) in vec4 m2;\n" +
+"layout(location = 4) in vec4 m3;\n" + "layout(location = 5) in vec4 a_col;\n" + "out vec4 v_col;\n" +
+"void main() { v_col = a_col; gl_Position = mat4(m0, m1, m2, m3) * vec4(a_pos, 0.0, 1.0); }\n"
+
+let MSL_INST : String = "#include <metal_stdlib>\n" + "using namespace metal;\n" +
+"struct VIn { float2 pos [[attribute(0)]]; float4 m0 [[attribute(1)]]; float4 m1 [[attribute(2)]];\n" +
+"  float4 m2 [[attribute(3)]]; float4 m3 [[attribute(4)]]; float4 col [[attribute(5)]]; };\n" +
+"struct VOut { float4 pos [[position]]; float4 col; };\n" +
+"vertex VOut vs_inst(VIn v [[stage_in]]) { VOut o; o.pos = float4x4(v.m0, v.m1, v.m2, v.m3) * float4(v.pos, 0.0, 1.0); o.col = v.col; return o; }\n" +
+"fragment float4 fs_color(VOut v [[stage_in]]) { return v.col; }\n"
+
+test "instancing_mat4_stream" {
+  let dev = match open_device() {
+    Some(d) => d
+    None => return ()
+  }
+  let f4 = VertexFormat::Float32x4
+  let streams = [
+    VertexStream::{ stride: 8, step_mode: VertexStepMode::Vertex, attrs: [VertexAttr::{ location: 0, format: VertexFormat::Float32x2, offset: 0 }] },
+    VertexStream::{
+      stride: 80,
+      step_mode: VertexStepMode::Instance,
+      attrs: [
+        VertexAttr::{ location: 1, format: f4, offset: 0 },
+        VertexAttr::{ location: 2, format: f4, offset: 16 },
+        VertexAttr::{ location: 3, format: f4, offset: 32 },
+        VertexAttr::{ location: 4, format: f4, offset: 48 },
+        VertexAttr::{ location: 5, format: f4, offset: 64 },
+      ],
+    },
+  ]
+  let desc = PipelineDesc::{ ..color_desc(false, 1, no_depth(), no_blend()), glsl_vertex: VS_INST, msl_source: MSL_INST, msl_vertex_entry: "vs_inst" }
+  let pipe = ok_or_panic(dev.create_pipeline_with(desc, PipelineOptions::{ ..PipelineOptions::default(), vertex_streams: streams }), "instanced pipeline")
+  let geo = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats([-0.4, -0.4, 0.4, -0.4, 0.4, 0.4, -0.4, -0.4, 0.4, 0.4, -0.4, 0.4])), "geo")
+  // Column-major translation matrices to the four quadrants, then a color.
+  let inst : Array[Float] = []
+  let spots : Array[(Float, Float, Float, Float, Float)] = [(-0.5, 0.5, 1.0, 0.0, 0.0), (0.5, 0.5, 0.0, 1.0, 0.0), (-0.5, -0.5, 0.0, 0.0, 1.0), (0.5, -0.5, 1.0, 1.0, 1.0)]
+  for s in spots {
+    let (x, y, r, g, b) = s
+    let m : Array[Float] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, 0.0, 1.0, r, g, b, 1.0]
+    for f in m {
+      inst.push(f)
+    }
+  }
+  let ib = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(inst)), "instances")
+  let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rt")
+  let d = InstancedDraw::{ call: draw(pipe, geo, 6), extra_vertex_buffers: [ib], instance_count: 4 }
+  ok_or_panic(dev.render_pass_instanced(rt, full_pass(Some((0.0, 0.0, 0.0, 1.0)), None), [d]), "instanced pass")
+  let px = ok_or_panic(dev.read_rgba8(rt), "read")
+  expect_pixel(px, 4, 4, 255, 0, 0, 255, 0, "instance 0 top-left")
+  expect_pixel(px, 11, 4, 0, 255, 0, 255, 0, "instance 1 top-right")
+  expect_pixel(px, 4, 11, 0, 0, 255, 255, 0, "instance 2 bottom-left")
+  expect_pixel(px, 11, 11, 255, 255, 255, 255, 0, "instance 3 bottom-right")
+  expect_pixel(px, 8, 8, 0, 0, 0, 255, 0, "between instances")
+  expect_invalid_argument(dev.render_pass_instanced(rt, full_pass(None, None), [InstancedDraw::{ ..d, instance_count: 5 }]), "too many instances")
+  expect_invalid_argument(dev.render_pass_instanced(rt, full_pass(None, None), [InstancedDraw::{ ..d, instance_count: -1 }]), "negative instances")
+  expect_invalid_argument(dev.render_pass_instanced(rt, full_pass(None, None), [InstancedDraw::{ ..d, extra_vertex_buffers: [] }]), "missing stream")
+  expect_invalid_argument(dev.render_pass(rt, full_pass(None, None), [draw(pipe, geo, 6)]), "v0.1 draw of a two-stream pipeline")
+  let still = ok_or_panic(dev.read_rgba8(rt), "read after refusals")
+  expect_pixel(still, 11, 11, 255, 255, 255, 255, 0, "untouched")
+  ok_or_panic(dev.render_pass_instanced(rt, full_pass(Some((0.0, 0.0, 0.0, 1.0)), None), [InstancedDraw::{ ..d, instance_count: 0 }]), "zero instances")
+  expect_pixel(ok_or_panic(dev.read_rgba8(rt), "read zero"), 4, 4, 0, 0, 0, 255, 0, "nothing drawn")
+  dev.close()
+}
+
+let VS_POINT : String = "#version 300 es\n" + "layout(location = 0) in vec3 a_pos;\n" + "layout(location = 1) in vec4 a_col;\n" +
+"void main() { gl_Position = vec4(a_pos, 1.0); gl_PointSize = 8.0; }\n"
+
+let FS_POINT : String = "#version 300 es\n" + "precision highp float;\n" + "out vec4 o_col;\n" +
+"void main() { o_col = vec4(gl_PointCoord.x, gl_PointCoord.y, 0.0, 1.0); }\n"
+
+let MSL_POINT : String = "#include <metal_stdlib>\n" + "using namespace metal;\n" +
+"struct VIn { float3 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\n" +
+"struct VOut { float4 pos [[position]]; float size [[point_size]]; };\n" +
+"vertex VOut vs_point(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos, 1.0); o.size = 8.0; return o; }\n" +
+"fragment float4 fs_point(VOut v [[stage_in]], float2 pc [[point_coord]]) { return float4(pc.x, pc.y, 0.0, 1.0); }\n"
+
+test "points_size_and_top_down_point_coord" {
+  let dev = match open_device() {
+    Some(d) => d
+    None => return ()
+  }
+  let desc = PipelineDesc::{
+    ..color_desc(false, 1, no_depth(), no_blend()),
+    glsl_vertex: VS_POINT,
+    glsl_fragment: FS_POINT,
+    msl_source: MSL_POINT,
+    msl_vertex_entry: "vs_point",
+    msl_fragment_entry: "fs_point",
+    topology: PrimitiveTopology::PointList,
+  }
+  let pipe = ok_or_panic(dev.create_pipeline(desc), "point pipeline")
+  let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])), "point")
+  let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rt")
+  ok_or_panic(dev.render_pass(rt, full_pass(Some((0.0, 0.0, 0.0, 0.0)), None), [draw(pipe, vb, 1)]), "point pass")
+  let px = ok_or_panic(dev.read_rgba8(rt), "read")
+  expect_pixel(px, 4, 4, 16, 16, 0, 255, 2, "point top-left: coord (0, 0) side")
+  expect_pixel(px, 11, 4, 239, 16, 0, 255, 2, "point top-right")
+  expect_pixel(px, 4, 11, 16, 239, 0, 255, 2, "point bottom-left: y grows downwards")
+  expect_pixel(px, 3, 7, 0, 0, 0, 0, 0, "8 pixels wide")
+  dev.close()
+}
+
+let VS_VTF : String = "#version 300 es\n" + "layout(location = 0) in vec3 a_pos;\n" + "layout(location = 1) in vec4 a_col;\n" +
+"uniform highp sampler2D u_lut;\n" + "out vec4 v_col;\n" +
+"void main() { vec4 o = texture(u_lut, vec2(0.25, 0.5)); v_col = a_col; gl_Position = vec4(a_pos.xy + o.xy, a_pos.z, 1.0); }\n"
+
+let MSL_VTF : String = "#include <metal_stdlib>\n" + "using namespace metal;\n" +
+"struct VIn { float3 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\n" + "struct VOut { float4 pos [[position]]; float4 col; };\n" +
+"vertex VOut vs_vtf(VIn v [[stage_in]], texture2d<float> lut [[texture(0)]], sampler s [[sampler(0)]]) {\n" +
+"  float4 o = lut.sample(s, float2(0.25, 0.5), level(0)); VOut r; r.pos = float4(v.pos.xy + o.xy, v.pos.z, 1.0); r.col = v.col; return r; }\n" +
+"fragment float4 fs_color(VOut v [[stage_in]]) { return v.col; }\n"
+
+test "vertex_texture_fetch_rgba32f" {
+  let dev = match open_device() {
+    Some(d) => d
+    None => return ()
+  }
+  let lut = ok_or_panic(dev.create_texture_2d(2, 1, TextureFormat::Rgba32Float, false, floats([0.5, -0.25, 0.0, 1.0, -0.5, 0.25, 0.0, 1.0])), "lut")
+  expect_invalid_argument(dev.create_texture_2d(2, 1, TextureFormat::Rgba32Float, true, Bytes::new(0)), "mipmapped rgba32f")
+  expect_invalid_argument(dev.create_render_target(4, 4, TextureFormat::Rgba32Float, false, 1), "rgba32f target")
+  let desc = PipelineDesc::{
+    ..color_desc(false, 1, no_depth(), no_blend()),
+    glsl_vertex: VS_VTF,
+    msl_source: MSL_VTF,
+    msl_vertex_entry: "vs_vtf",
+    texture_bindings: [(0, 0, "u_lut")],
+  }
+  let pipe = ok_or_panic(dev.create_pipeline(desc), "vtf pipeline")
+  let v : Array[Float] = []
+  quad(v, -0.25, -0.25, 0.25, 0.25, 0.0, RED)
+  let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(v)), "vb")
+  let near = ok_or_panic(dev.create_sampler(sampler(FilterMode::Nearest, FilterMode::Nearest, CompareFunc::None)), "near")
+  let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rt")
+  let d = DrawCall::{ ..draw(pipe, vb, 6), textures: [(0, 0, lut, near)] }
+  ok_or_panic(dev.render_pass(rt, full_pass(Some((0.0, 0.0, 0.0, 1.0)), None), [d]), "vtf pass")
+  let px = ok_or_panic(dev.read_rgba8(rt), "read")
+  expect_pixel(px, 11, 9, 255, 0, 0, 255, 0, "moved by (0.5, -0.25)")
+  expect_pixel(px, 7, 7, 0, 0, 0, 255, 0, "not at the unmoved place")
+  let lin = ok_or_panic(dev.create_sampler(sampler(FilterMode::Nearest, FilterMode::Linear, CompareFunc::None)), "lin")
+  expect_invalid_argument(dev.render_pass(rt, full_pass(None, None), [DrawCall::{ ..d, textures: [(0, 0, lut, lin)] }]), "linear rgba32f")
+  dev.close()
+}

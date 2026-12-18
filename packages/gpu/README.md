@@ -47,9 +47,10 @@ dev.close()
   unused are skipped.
 - **Formats**: `Rgba8Unorm`, `Rgba8UnormSrgb` (decoded when sampled, encoded when rendered),
   `Rg16Float` / `Rgba16Float` (IEEE half floats, little-endian; float render targets need
-  `GL_EXT_color_buffer_float` on GLES). Depth formats are not color formats; a render target's
-  depth buffer comes from `has_depth` (GLES `DEPTH24_STENCIL8`, Metal `Depth32Float`).
-  `read_rgba8` reads `Rgba8Unorm` / `Rgba8UnormSrgb` targets.
+  `GL_EXT_color_buffer_float` or `GL_EXT_color_buffer_half_float` on GLES), `Rgba32Float`
+  (sampled only). Depth formats are not color formats; a render target's depth buffer comes from
+  `has_depth` (GLES `DEPTH24_STENCIL8`, Metal `Depth32Float`) or `RenderTargetDesc::depth_format`.
+  `read_rgba8` reads `Rgba8Unorm` / `Rgba8UnormSrgb` targets, `read_rgba16f` `Rgba16Float` ones.
 - **Ordering and completion**: calls on one device run one at a time, in the order they are
   made. Uploads (`buffer_new`, `update_buffer`, `texture_new`) have copied the caller's bytes
   when they return, so that memory can be reused at once, and report allocation failures
@@ -60,6 +61,47 @@ dev.close()
 - **Host contexts (GLES)**: whatever EGL state the calling thread had (bound API, display,
   draw / read surfaces, context, e.g. a UI toolkit's own context) is current again when a call
   returns; the device's context is only current during the call.
+
+## v0.2 additions
+
+All v0.1 calls and descriptors keep their meaning; the new features come through new types and
+methods.
+
+- **Depth textures and shadow maps**: `create_depth_render_target(w, h, depth_format)` (no color
+  attachment: draw into it with a depth-only pipeline, `color_format` = the same depth format)
+  and `create_render_target_ex(RenderTargetDesc)` (`color_format : Option[..]`,
+  `depth_format : Option[..]` `Depth24Stencil8` / `Depth32Float`, samples, `mipmaps`).
+  `render_target_depth_texture(rt)` returns the depth buffer of a single-sample target as a
+  texture owned by the target (v = 0 at its top row, GLES stores `0.5 * z_ndc + 0.5`, Metal
+  `z_ndc`). A sampler with `compare != None` is a hardware compare sampler (GLES
+  `GL_COMPARE_REF_TO_TEXTURE` + `sampler2DShadow`, Metal `compareFunction` + `sample_compare`;
+  `Linear` filters give 2x2 PCF); `compare = None` reads raw depth (mag `Nearest`, min `Nearest` or `NearestMipmapNearest`). Compare
+  samplers accept depth textures only, and a pass may not sample its own target's depth.
+- **Polygon offset**: `create_pipeline_with(desc, PipelineOptions)` with
+  `polygon_offset_enabled` / `_factor` / `_units` (GLES `glPolygonOffset(factor, units)`, Metal
+  `setDepthBias:units slopeScale:factor clamp:0`). `PipelineOptions::default()` changes nothing.
+- **Filters and mipmaps**: `FilterMode` has all six GL minification filters
+  (`Nearest`, `Linear`, `NearestMipmapNearest`, `LinearMipmapNearest`, `NearestMipmapLinear`,
+  `LinearMipmapLinear`; mipmap modes are minification only), mapped exactly on Metal
+  (`minFilter` + `mipFilter`). `generate_mipmaps(tex)` rebuilds levels 1.. of a mipmapped texture
+  or of a mipmapped render target's color texture after rendering.
+- **HDR**: `Rgba16Float` / `Rg16Float` render targets (GLES needs `GL_EXT_color_buffer_float`
+  or `GL_EXT_color_buffer_half_float`, else `Unsupported`) and `read_rgba16f(rt)`: top-down
+  `w * h * 8` bytes of little-endian half floats exactly as stored (values above 1 and negative
+  ones included).
+- **Instancing**: `PipelineOptions::vertex_streams` (up to 8 `VertexStream`s, each with its
+  stride, `VertexStepMode::Vertex` / `Instance` and attributes; a `mat4` is four `Float32x4`
+  attributes at offsets 0 / 16 / 32 / 48) and `render_pass_instanced` with `InstancedDraw`
+  (`call.vertex_buffer` = stream 0, `extra_vertex_buffers` = streams 1.., `instance_count`
+  0..2^24, 0 draws nothing). Every per-vertex stream is checked against the vertices the draw
+  reads and every per-instance stream against `instance_count`. GLES uses attribute divisors and
+  `glDraw*Instanced`, Metal `[[buffer(16 + k)]]` with a per-instance step function.
+- **Points**: `PointList` with `gl_PointSize` / `[[point_size]]`; `gl_PointCoord` /
+  `[[point_coord]]` is (0, 0) at the point's top-left on both backends (the GLES wrapper flips
+  its y to match the top-left framebuffer convention).
+- **`Rgba32Float`** sampled textures (16 bytes per texel, mag `Nearest` and min `Nearest` or `NearestMipmapNearest`, no mipmaps, never a
+  render target), e.g. lookup tables read in the vertex shader: Metal binds every texture and
+  sampler to the vertex stage as well as the fragment stage.
 
 ## Platforms
 
@@ -73,5 +115,8 @@ dev.close()
 ## Tests
 
 `native/pion_gpu_test.c` (C suite: `-O2`, ASan + UBSan, TSan) and `gpu_test.pion` render real
-frames (llvmpipe in Linux CI) and check them byte by byte, plus handle safety, malformed
-descriptors and multi-threaded destroy / close races.
+frames (llvmpipe in Linux CI, Metal on macOS) and check them byte by byte, plus handle safety,
+malformed descriptors and multi-threaded destroy / close races. The v0.2 tests cover depth
+targets with raw and compare sampling, polygon offset on coplanar quads, all six filters with
+generated mipmaps, HDR readback, a four-instance `mat4` stream, point coordinates and a vertex
+shader reading an `Rgba32Float` table.

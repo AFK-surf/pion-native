@@ -111,10 +111,18 @@ typedef intptr_t GLsizeiptr;
 #define GL_FLOAT 0x1406
 #define GL_HALF_FLOAT 0x140B
 #define GL_RGBA 0x1908
+#define GL_DEPTH_COMPONENT 0x1902
+#define GL_POLYGON_OFFSET_FILL 0x8037
+#define GL_DEPTH_STENCIL 0x84F9
+#define GL_UNSIGNED_INT_24_8 0x84FA
+#define GL_DEPTH_ATTACHMENT 0x8D00
 #define GL_VERSION 0x1F02
 #define GL_RENDERER 0x1F01
 #define GL_NEAREST 0x2600
 #define GL_LINEAR 0x2601
+#define GL_NEAREST_MIPMAP_NEAREST 0x2700
+#define GL_LINEAR_MIPMAP_NEAREST 0x2701
+#define GL_NEAREST_MIPMAP_LINEAR 0x2702
 #define GL_LINEAR_MIPMAP_LINEAR 0x2703
 #define GL_TEXTURE_MAG_FILTER 0x2800
 #define GL_TEXTURE_MIN_FILTER 0x2801
@@ -135,6 +143,7 @@ typedef intptr_t GLsizeiptr;
 #define GL_RG16F 0x822F
 #define GL_MIRRORED_REPEAT 0x8370
 #define GL_TEXTURE0 0x84C0
+#define GL_RGBA32F 0x8814
 #define GL_RGBA16F 0x881A
 #define GL_TEXTURE_COMPARE_MODE 0x884C
 #define GL_TEXTURE_COMPARE_FUNC 0x884D
@@ -241,6 +250,12 @@ typedef intptr_t GLsizeiptr;
   X(void, glDisableVertexAttribArray, (GLuint))                                           \
   X(void, glVertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *)) \
   X(void, glVertexAttribIPointer, (GLuint, GLint, GLenum, GLsizei, const void *))         \
+  X(void, glVertexAttribDivisor, (GLuint, GLuint))                                        \
+  X(void, glDrawArraysInstanced, (GLenum, GLint, GLsizei, GLsizei))                       \
+  X(void, glDrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei))      \
+  X(void, glDrawBuffers, (GLsizei, const GLenum *))                                       \
+  X(void, glReadBuffer, (GLenum))                                                         \
+  X(void, glPolygonOffset, (GLfloat, GLfloat))                                            \
   X(void, glDrawArrays, (GLenum, GLint, GLsizei))                                         \
   X(void, glDrawElements, (GLenum, GLsizei, GLenum, const void *))                        \
   X(void, glViewport, (GLint, GLint, GLsizei, GLsizei))                                   \
@@ -309,20 +324,26 @@ typedef struct gb_sampler {
 typedef struct gb_rt {
   GLuint fbo;       /* single-sample framebuffer: color texture (+ depth) */
   GLuint msaa_fbo;  /* samples > 1: multisampled renderbuffers, resolved into fbo */
-  GLuint msaa_color, depth;
-  int w, h, samples, has_depth;
+  GLuint msaa_color, depth; /* renderbuffers */
+  int w, h, samples, has_depth, has_color;
   gb_texture color;
+  gb_texture dtex;  /* single-sample depth: a sampleable depth texture */
 } gb_rt;
 
 typedef struct gb_pipeline {
   GLuint prog, vao;
-  int stride, n_attrs;
+  int n_attrs;
   pgb_attr attrs[PION_GPU_MAX_ATTRS];
+  int n_streams;
+  int stream_stride[PION_GPU_MAX_VERTEX_BUFFERS];
+  int stream_step[PION_GPU_MAX_VERTEX_BUFFERS];
   int n_tb;
   int tb_tex[PION_GPU_MAX_TEXTURE_BINDINGS], tb_samp[PION_GPU_MAX_TEXTURE_BINDINGS];
   GLenum mode;
   int cull_mode, front_face, depth_test, depth_write, depth_compare;
   int blend_enabled, src_rgb, dst_rgb, op_rgb, src_alpha, dst_alpha, op_alpha;
+  int polygon_offset;
+  float offset_factor, offset_units;
 } gb_pipeline;
 
 const char *pgb_backend_name(void) { return "gles3"; }
@@ -463,19 +484,29 @@ static void egl_save(egl_saved *sv) {
 }
 
 /* Puts back what `egl_save` saw: the host's context and surfaces when it had one (nothing
- * current otherwise, as before the call), then its bound API. */
-static void egl_restore(const egl_saved *sv) {
+ * current otherwise, as before the call), then its bound API. A failure is reported, never
+ * swallowed: when the host's context cannot be made current again, the device's context is
+ * released anyway (never left current on the thread) and the call fails `DEVICE_LOST`. */
+static int egl_restore(const egl_saved *sv) {
+  int ok = 1;
   if (sv->ctx) {
     if (sv->api) {
-      GL->eglBindAPI(sv->api);
+      ok = GL->eglBindAPI(sv->api) != EGL_FALSE;
     }
-    GL->eglMakeCurrent(sv->dpy, sv->draw, sv->read, sv->ctx);
+    if (!GL->eglMakeCurrent(sv->dpy, sv->draw, sv->read, sv->ctx)) {
+      ok = 0;
+      /* Do not leave the device's context bound to a thread whose host context is gone. */
+      if (GL->eglBindAPI(EGL_OPENGL_ES_API)) {
+        (void)GL->eglMakeCurrent(g_dpy, NULL, NULL, NULL); /* best effort; already failing */
+      }
+    }
   } else {
-    GL->eglMakeCurrent(g_dpy, NULL, NULL, NULL);
-    if (sv->api) {
-      GL->eglBindAPI(sv->api);
+    ok = GL->eglMakeCurrent(g_dpy, NULL, NULL, NULL) != EGL_FALSE;
+    if (sv->api && !GL->eglBindAPI(sv->api)) {
+      ok = 0;
     }
   }
+  return ok ? PION_GPU_OK : PION_GPU_E_DEVICE_LOST;
 }
 
 int pgb_device_new(void **out, pgb_caps *caps, char **err) {
@@ -506,8 +537,13 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
   EGLenum api = GL->eglQueryAPI();
   d->ctx = GL->eglBindAPI(EGL_OPENGL_ES_API) ? GL->eglCreateContext(g_dpy, d->cfg, NULL, ctx_attrs)
                                              : NULL;
-  if (api && api != EGL_OPENGL_ES_API) {
-    GL->eglBindAPI(api);
+  if (api && api != EGL_OPENGL_ES_API && !GL->eglBindAPI(api)) {
+    if (d->ctx) {
+      GL->eglDestroyContext(g_dpy, d->ctx);
+    }
+    free(d);
+    pgb_set_err(err, "OpenGL ES 3 unavailable: cannot restore the thread's bound EGL API");
+    return PION_GPU_E_UNSUPPORTED;
   }
   if (!d->ctx) {
     char buf[96];
@@ -534,7 +570,7 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
   }
   const char *ver = (const char *)GL->glGetString(GL_VERSION);
   if (!ver || strncmp(ver, "OpenGL ES 3", 11) != 0) {
-    pgb_leave(d);
+    (void)pgb_leave(d); /* failing already */
     pgb_device_free(d);
     pgb_set_err(err, "OpenGL ES 3 unavailable: context is not OpenGL ES 3.x");
     return PION_GPU_E_UNSUPPORTED;
@@ -542,11 +578,16 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
   GLint mt = 0;
   GL->glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mt);
   caps->max_texture_dim = mt;
-  caps->float_targets = ext_supported("GL_EXT_color_buffer_float");
+  caps->float_targets =
+      ext_supported("GL_EXT_color_buffer_float") || ext_supported("GL_EXT_color_buffer_half_float");
   caps->float_msaa = caps->float_targets && max_samples_for(GL_RG16F) >= 4 &&
                      max_samples_for(GL_RGBA16F) >= 4;
   drain_gl_errors();
-  pgb_leave(d);
+  if (pgb_leave(d) != PION_GPU_OK) {
+    pgb_device_free(d);
+    pgb_set_err(err, "OpenGL ES 3: cannot restore the thread's EGL bindings");
+    return PION_GPU_E_DEVICE_LOST;
+  }
   *out = d;
   return PION_GPU_OK;
 }
@@ -568,7 +609,7 @@ int pgb_enter(void *dev) {
   egl_save(&d->saved);
   if (!GL->eglBindAPI(EGL_OPENGL_ES_API) ||
       !GL->eglMakeCurrent(g_dpy, d->surf, d->surf, d->ctx)) {
-    egl_restore(&d->saved);
+    (void)egl_restore(&d->saved); /* the call fails DEVICE_LOST either way */
     return PION_GPU_E_DEVICE_LOST;
   }
   d->current = 1;
@@ -576,10 +617,10 @@ int pgb_enter(void *dev) {
   return PION_GPU_OK;
 }
 
-void pgb_leave(void *dev) {
+int pgb_leave(void *dev) {
   gb_device *d = (gb_device *)dev;
   d->current = 0;
-  egl_restore(&d->saved);
+  return egl_restore(&d->saved);
 }
 
 /* ---- Buffers ---- */
@@ -634,6 +675,15 @@ static void fmt_gl(int fmt, GLenum *ifmt, GLenum *f, GLenum *type, int *bpp) {
       break;
     case PION_GPU_FMT_RGBA16_FLOAT:
       *ifmt = GL_RGBA16F, *f = GL_RGBA, *type = GL_HALF_FLOAT, *bpp = 8;
+      break;
+    case PION_GPU_FMT_RGBA32_FLOAT:
+      *ifmt = GL_RGBA32F, *f = GL_RGBA, *type = GL_FLOAT, *bpp = 16;
+      break;
+    case PION_GPU_FMT_DEPTH24_STENCIL8:
+      *ifmt = GL_DEPTH24_STENCIL8, *f = GL_DEPTH_STENCIL, *type = GL_UNSIGNED_INT_24_8, *bpp = 4;
+      break;
+    case PION_GPU_FMT_DEPTH32_FLOAT:
+      *ifmt = GL_DEPTH_COMPONENT32F, *f = GL_DEPTH_COMPONENT, *type = GL_FLOAT, *bpp = 4;
       break;
     default:
       *ifmt = GL_RGBA8, *f = GL_RGBA, *type = GL_UNSIGNED_BYTE, *bpp = 4;
@@ -708,6 +758,24 @@ void pgb_texture_free(void *dev, void *tex) {
   free(t);
 }
 
+int pgb_texture_generate_mipmaps(void *dev, void *tex, char **err) {
+  (void)dev;
+  GL->glActiveTexture(GL_TEXTURE0);
+  GL->glBindTexture(GL_TEXTURE_2D, ((gb_texture *)tex)->id);
+  GL->glGenerateMipmap(GL_TEXTURE_2D);
+  GLenum e = GL->glGetError();
+  GL->glBindTexture(GL_TEXTURE_2D, 0);
+  if (e == GL_NO_ERROR) {
+    return PION_GPU_OK;
+  }
+  drain_gl_errors();
+  if (e == GL_OUT_OF_MEMORY) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  pgb_set_err(err, "mipmap generation is not supported for this format on this device");
+  return PION_GPU_E_UNSUPPORTED;
+}
+
 static GLint wrap_gl(int m) {
   return m == PION_GPU_ADDR_REPEAT ? GL_REPEAT : m == PION_GPU_ADDR_MIRROR ? GL_MIRRORED_REPEAT
                                                                           : GL_CLAMP_TO_EDGE;
@@ -721,6 +789,23 @@ static GLenum cmp_gl(int c) {
   return (GLenum)(GL_NEVER + (c - PION_GPU_CMP_NEVER));
 }
 
+static GLint min_filter_gl(int f) {
+  switch (f) {
+    case PION_GPU_FILTER_NEAREST:
+      return GL_NEAREST;
+    case PION_GPU_FILTER_LINEAR:
+      return GL_LINEAR;
+    case PION_GPU_FILTER_NEAREST_MIPMAP_NEAREST:
+      return GL_NEAREST_MIPMAP_NEAREST;
+    case PION_GPU_FILTER_LINEAR_MIPMAP_NEAREST:
+      return GL_LINEAR_MIPMAP_NEAREST;
+    case PION_GPU_FILTER_NEAREST_MIPMAP_LINEAR:
+      return GL_NEAREST_MIPMAP_LINEAR;
+    default:
+      return GL_LINEAR_MIPMAP_LINEAR;
+  }
+}
+
 int pgb_sampler_new(void *dev, const pgb_sampler_desc *sd, void **out) {
   (void)dev;
   gb_sampler *s = (gb_sampler *)calloc(1, sizeof *s);
@@ -732,10 +817,7 @@ int pgb_sampler_new(void *dev, const pgb_sampler_desc *sd, void **out) {
   GL->glSamplerParameteri(s->id, GL_TEXTURE_WRAP_T, wrap_gl(sd->wrap_t));
   GL->glSamplerParameteri(s->id, GL_TEXTURE_MAG_FILTER,
                           sd->mag == PION_GPU_FILTER_NEAREST ? GL_NEAREST : GL_LINEAR);
-  GL->glSamplerParameteri(s->id, GL_TEXTURE_MIN_FILTER,
-                          sd->min == PION_GPU_FILTER_NEAREST  ? GL_NEAREST
-                          : sd->min == PION_GPU_FILTER_LINEAR ? GL_LINEAR
-                                                              : GL_LINEAR_MIPMAP_LINEAR);
+  GL->glSamplerParameteri(s->id, GL_TEXTURE_MIN_FILTER, min_filter_gl(sd->min));
   if (sd->compare != PION_GPU_CMP_NONE) {
     GL->glSamplerParameteri(s->id, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
     GL->glSamplerParameteri(s->id, GL_TEXTURE_COMPARE_FUNC, (GLint)cmp_gl(sd->compare));
@@ -776,10 +858,21 @@ static void rt_delete(gb_rt *r) {
   if (r->color.id) {
     GL->glDeleteTextures(1, &r->color.id);
   }
+  if (r->dtex.id) {
+    GL->glDeleteTextures(1, &r->dtex.id);
+  }
 }
 
-int pgb_rt_new(void *dev, int w, int h, int fmt, int has_depth, int samples, void **out,
-               void **color, char **err) {
+static GLenum depth_attachment(int depth_fmt) {
+  return depth_fmt == PION_GPU_FMT_DEPTH32_FLOAT ? GL_DEPTH_ATTACHMENT : GL_DEPTH_STENCIL_ATTACHMENT;
+}
+
+/* Single-sample targets keep their color (with its mip chain) and depth in textures attached
+ * to `fbo`, so both can be sampled; multisampled targets render into renderbuffers of
+ * `msaa_fbo` and resolve the color into `fbo` after every pass. A depth-only target has no
+ * color attachment and draws into no color buffer. */
+int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int mipmaps, void **out,
+               void **color, void **depth, char **err) {
   (void)dev;
   gb_rt *r = (gb_rt *)calloc(1, sizeof *r);
   if (!r) {
@@ -788,38 +881,54 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int has_depth, int samples, voi
   r->w = w;
   r->h = h;
   r->samples = samples;
-  r->has_depth = has_depth;
-  GLenum ifmt, f, type;
+  r->has_depth = depth_fmt != PION_GPU_FMT_NONE;
+  r->has_color = fmt != PION_GPU_FMT_NONE;
+  GLenum ifmt = 0, f, type, difmt = 0;
   int bpp;
-  fmt_gl(fmt, &ifmt, &f, &type, &bpp);
-  GL->glGenTextures(1, &r->color.id);
+  if (r->has_color) {
+    fmt_gl(fmt, &ifmt, &f, &type, &bpp);
+  }
+  if (r->has_depth) {
+    fmt_gl(depth_fmt, &difmt, &f, &type, &bpp);
+  }
   GL->glActiveTexture(GL_TEXTURE0);
-  GL->glBindTexture(GL_TEXTURE_2D, r->color.id);
-  GL->glTexStorage2D(GL_TEXTURE_2D, 1, ifmt, w, h);
-  GL->glBindTexture(GL_TEXTURE_2D, 0);
   GL->glGenFramebuffers(1, &r->fbo);
   GL->glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
-  GL->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->color.id, 0);
-  if (has_depth) {
-    GL->glGenRenderbuffers(1, &r->depth);
-    GL->glBindRenderbuffer(GL_RENDERBUFFER, r->depth);
-    GL->glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples > 1 ? samples : 0,
-                                         GL_DEPTH24_STENCIL8, w, h);
+  if (r->has_color) {
+    GL->glGenTextures(1, &r->color.id);
+    GL->glBindTexture(GL_TEXTURE_2D, r->color.id);
+    GL->glTexStorage2D(GL_TEXTURE_2D, mipmaps ? mip_levels(w, h) : 1, ifmt, w, h);
+    GL->glBindTexture(GL_TEXTURE_2D, 0);
+    GL->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->color.id, 0);
+  } else {
+    const GLenum none = GL_NONE;
+    GL->glDrawBuffers(1, &none);
+    GL->glReadBuffer(GL_NONE);
   }
-  int ok = 1;
+  if (r->has_depth && samples == 1) {
+    GL->glGenTextures(1, &r->dtex.id);
+    GL->glBindTexture(GL_TEXTURE_2D, r->dtex.id);
+    GL->glTexStorage2D(GL_TEXTURE_2D, 1, difmt, w, h);
+    GL->glBindTexture(GL_TEXTURE_2D, 0);
+    GL->glFramebufferTexture2D(GL_FRAMEBUFFER, depth_attachment(depth_fmt), GL_TEXTURE_2D, r->dtex.id, 0);
+  }
+  int ok = GL->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
   if (samples > 1) {
-    ok = GL->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    /* Only targets with color are multisampled (the core refuses depth-only ones). */
     GL->glGenRenderbuffers(1, &r->msaa_color);
     GL->glBindRenderbuffer(GL_RENDERBUFFER, r->msaa_color);
     GL->glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, ifmt, w, h);
     GL->glGenFramebuffers(1, &r->msaa_fbo);
     GL->glBindFramebuffer(GL_FRAMEBUFFER, r->msaa_fbo);
     GL->glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, r->msaa_color);
+    if (r->has_depth) {
+      GL->glGenRenderbuffers(1, &r->depth);
+      GL->glBindRenderbuffer(GL_RENDERBUFFER, r->depth);
+      GL->glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, difmt, w, h);
+      GL->glFramebufferRenderbuffer(GL_FRAMEBUFFER, depth_attachment(depth_fmt), GL_RENDERBUFFER, r->depth);
+    }
+    ok = ok && GL->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
   }
-  if (has_depth) {
-    GL->glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, r->depth);
-  }
-  ok = ok && GL->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
   GL->glBindRenderbuffer(GL_RENDERBUFFER, 0);
   GL->glBindFramebuffer(GL_FRAMEBUFFER, 0);
   int rc = gl_status(err, "render target");
@@ -839,14 +948,16 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int has_depth, int samples, voi
   GL->glDepthMask(1);
   GL->glClearColor(0, 0, 0, 0);
   GL->glClearDepthf(1.0f);
-  GL->glClear(GL_COLOR_BUFFER_BIT | (has_depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : 0));
+  GL->glClear((r->has_color ? GL_COLOR_BUFFER_BIT : 0) |
+              (r->has_depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : 0));
   if (r->msaa_fbo) {
     GL->glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     GL->glClear(GL_COLOR_BUFFER_BIT);
   }
   GL->glBindFramebuffer(GL_FRAMEBUFFER, 0);
   *out = r;
-  *color = &r->color;
+  *color = r->has_color ? &r->color : NULL;
+  *depth = r->dtex.id ? &r->dtex : NULL;
   return PION_GPU_OK;
 }
 
@@ -894,29 +1005,32 @@ static char *shader_log(GLuint obj, int is_prog, const char *what) {
   return s;
 }
 
-/* The user's vertex shader with its `main` renamed and wrapped to flip clip-space y (see the
- * file comment). The `#define` must start a line outside any comment, so the scan goes past
- * the `#version` directive and any comment still open at its end (a block comment may run
- * over several lines); `#line N` then keeps compiler messages on the user's own line numbers.
- * NULL with `*rc` set on error (`*rc` is the status whether or not `err` is given). */
-static char *wrap_vertex(const char *src, char **err, int *rc) {
+/* Where a shader's own text may take extra lines: right after its `#version` directive's line,
+ * outside any comment (a block comment may run over several lines; then the insertion goes
+ * after it, on its last line). `*line` is the 1-based line number of the user's text that
+ * follows, for a `#line` directive keeping compiler messages on the user's own lines. NULL with
+ * `*rc` set on error (`*rc` is the status whether or not `err` is given). */
+static const char *insertion_point(const char *src, const char *what, unsigned long *line, char **err,
+                                   int *rc) {
+  char msg[96];
   const char *p = src;
   while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
     p++;
   }
   if (strncmp(p, "#version", 8) != 0) {
-    pgb_set_err(err, "vertex shader: GLSL source must start with `#version 300 es`");
+    snprintf(msg, sizeof msg, "%s: GLSL source must start with `#version 300 es`", what);
+    pgb_set_err(err, msg);
     *rc = PION_GPU_E_SHADER_COMPILE;
     return NULL;
   }
-  /* Find where the directive's line ends outside comments: `at` is the insertion point. */
   const char *q = p + 8, *at = NULL;
   int spanned = 0; /* a block comment carried the scan onto a later line */
   while (*q) {
     if (q[0] == '/' && q[1] == '*') {
       const char *end = strstr(q + 2, "*/");
       if (!end) {
-        pgb_set_err(err, "vertex shader: unterminated block comment after #version");
+        snprintf(msg, sizeof msg, "%s: unterminated block comment after #version", what);
+        pgb_set_err(err, msg);
         *rc = PION_GPU_E_SHADER_COMPILE;
         return NULL;
       }
@@ -939,31 +1053,69 @@ static char *wrap_vertex(const char *src, char **err, int *rc) {
     }
   }
   if (!at) {
-    pgb_set_err(err, "vertex shader: no code after the #version line");
+    snprintf(msg, sizeof msg, "%s: no code after the #version line", what);
+    pgb_set_err(err, msg);
     *rc = PION_GPU_E_SHADER_COMPILE;
     return NULL;
   }
-  /* Line number (1-based) of the user's text that follows the insertion point. */
-  unsigned long line = 1;
+  unsigned long n = 1;
   for (const char *c = src; c < at; c++) {
-    line += *c == '\n';
+    n += *c == '\n';
   }
-  char head[96];
-  int hl = snprintf(head, sizeof head, "%s#define main pion_gpu_user_main\n#line %lu\n",
-                    at[-1] == '\n' ? "" : "\n", line);
-  static const char tail[] =
-      "\n#undef main\nvoid main() {\n  pion_gpu_user_main();\n  gl_Position.y = -gl_Position.y;\n}\n";
-  size_t vl = (size_t)(at - src), rest = strlen(at);
-  char *s = (char *)malloc(vl + (size_t)hl + rest + sizeof tail);
+  *line = n;
+  return at;
+}
+
+/* `src` with `head` (followed by `#line N`) inserted at its insertion point and `tail`
+ * appended; NULL with `*rc` set on error. */
+static char *splice(const char *src, const char *what, const char *head, const char *tail, char **err,
+                    int *rc) {
+  unsigned long line = 0;
+  const char *at = insertion_point(src, what, &line, err, rc);
+  if (!at) {
+    return NULL;
+  }
+  char lbuf[48];
+  int ll = snprintf(lbuf, sizeof lbuf, "#line %lu\n", line);
+  const char *nl = at[-1] == '\n' ? "" : "\n";
+  size_t vl = (size_t)(at - src), hl = strlen(head), rest = strlen(at), tl = strlen(tail);
+  char *s = (char *)malloc(vl + strlen(nl) + hl + (size_t)ll + rest + tl + 1);
   if (!s) {
     *rc = PION_GPU_E_OUT_OF_MEMORY;
     return NULL;
   }
-  memcpy(s, src, vl);
-  memcpy(s + vl, head, (size_t)hl);
-  memcpy(s + vl + (size_t)hl, at, rest);
-  memcpy(s + vl + (size_t)hl + rest, tail, sizeof tail);
+  char *o = s;
+  memcpy(o, src, vl), o += vl;
+  memcpy(o, nl, strlen(nl)), o += strlen(nl);
+  memcpy(o, head, hl), o += hl;
+  memcpy(o, lbuf, (size_t)ll), o += ll;
+  memcpy(o, at, rest), o += rest;
+  memcpy(o, tail, tl + 1);
   return s;
+}
+
+/* The user's vertex shader with its `main` renamed and wrapped to flip clip-space y (see the
+ * file comment). */
+static char *wrap_vertex(const char *src, char **err, int *rc) {
+  return splice(src, "vertex shader", "#define main pion_gpu_user_main\n",
+                "\n#undef main\nvoid main() {\n  pion_gpu_user_main();\n  gl_Position.y = -gl_Position.y;\n}\n",
+                err, rc);
+}
+
+/* The user's fragment shader, with `gl_PointCoord` read top-down like Metal's `[[point_coord]]`
+ * when it uses it: GL's point sprite origin is the upper-left corner in window space, which the
+ * y flip turns into the bottom of the image. A macro is not expanded again inside its own
+ * expansion, so the right side reads the real built-in. */
+static char *wrap_fragment(const char *src, char **err, int *rc) {
+  if (!strstr(src, "gl_PointCoord")) {
+    char *s = pgb_strdup(src);
+    if (!s) {
+      *rc = PION_GPU_E_OUT_OF_MEMORY;
+    }
+    return s;
+  }
+  return splice(src, "fragment shader",
+                "#define gl_PointCoord vec2(gl_PointCoord.x, 1.0 - gl_PointCoord.y)\n", "", err, rc);
 }
 
 static GLuint compile(GLenum kind, const char *src, const char *what, char **err, int *rc) {
@@ -1012,7 +1164,13 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   if (!vs) {
     return rc;
   }
-  GLuint fs = compile(GL_FRAGMENT_SHADER, pd->glsl_fragment, "fragment shader", err, &rc);
+  char *fsrc = wrap_fragment(pd->glsl_fragment, err, &rc);
+  if (!fsrc) {
+    GL->glDeleteShader(vs);
+    return rc;
+  }
+  GLuint fs = compile(GL_FRAGMENT_SHADER, fsrc, "fragment shader", err, &rc);
+  free(fsrc);
   if (!fs) {
     GL->glDeleteShader(vs);
     return rc;
@@ -1060,9 +1218,14 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   GL->glUseProgram(0);
   p->n_tb = pd->n_texture_bindings;
   GL->glGenVertexArrays(1, &p->vao);
-  p->stride = pd->stride;
   p->n_attrs = pd->n_attrs;
   memcpy(p->attrs, pd->attrs, sizeof p->attrs);
+  p->n_streams = pd->n_streams;
+  memcpy(p->stream_stride, pd->stream_stride, sizeof p->stream_stride);
+  memcpy(p->stream_step, pd->stream_step, sizeof p->stream_step);
+  p->polygon_offset = pd->polygon_offset;
+  p->offset_factor = pd->offset_factor;
+  p->offset_units = pd->offset_units;
   p->mode = pd->topology == PION_GPU_TOPO_LINES    ? GL_LINES
             : pd->topology == PION_GPU_TOPO_POINTS ? GL_POINTS
                                                    : GL_TRIANGLES;
@@ -1119,6 +1282,12 @@ static void apply_pipeline(const gb_pipeline *p) {
     GL->glDisable(GL_DEPTH_TEST);
     GL->glDepthMask(0);
   }
+  if (p->polygon_offset) {
+    GL->glEnable(GL_POLYGON_OFFSET_FILL);
+    GL->glPolygonOffset(p->offset_factor, p->offset_units);
+  } else {
+    GL->glDisable(GL_POLYGON_OFFSET_FILL);
+  }
   if (p->blend_enabled) {
     GL->glEnable(GL_BLEND);
     GL->glBlendFuncSeparate(blend_gl(p->src_rgb), blend_gl(p->dst_rgb), blend_gl(p->src_alpha),
@@ -1138,7 +1307,7 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
   GL->glDisable(GL_SCISSOR_TEST);
   GL->glColorMask(1, 1, 1, 1);
   GLbitfield clear = 0;
-  if (pass->has_clear_color) {
+  if (pass->has_clear_color && rt->has_color) {
     GL->glClearColor(pass->clear_color[0], pass->clear_color[1], pass->clear_color[2],
                      pass->clear_color[3]);
     clear |= GL_COLOR_BUFFER_BIT;
@@ -1155,7 +1324,7 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
   const gb_pipeline *cur = NULL;
   for (int i = 0; i < n; i++) {
     const pgb_draw *d = &draws[i];
-    if (d->count == 0 || (d->has_scissor && (d->sw == 0 || d->sh == 0))) {
+    if (d->count == 0 || d->instance_count == 0 || (d->has_scissor && (d->sw == 0 || d->sh == 0))) {
       continue;
     }
     const gb_pipeline *p = (const gb_pipeline *)d->pipeline;
@@ -1169,17 +1338,20 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
     } else {
       GL->glDisable(GL_SCISSOR_TEST);
     }
-    GL->glBindBuffer(GL_ARRAY_BUFFER, ((const gb_buffer *)d->vertex_buffer)->id);
+    /* Each attribute reads its own stream; per-instance streams advance once per instance. */
     for (int a = 0; a < p->n_attrs; a++) {
       const pgb_attr *at = &p->attrs[a];
       GLuint loc = (GLuint)at->location;
+      int stride = p->stream_stride[at->slot];
       const void *off = (const void *)(intptr_t)at->offset;
+      GL->glBindBuffer(GL_ARRAY_BUFFER, ((const gb_buffer *)d->vertex_buffers[at->slot])->id);
       GL->glEnableVertexAttribArray(loc);
       if (at->format == PION_GPU_VF_UINT32) {
-        GL->glVertexAttribIPointer(loc, 1, GL_UNSIGNED_INT, p->stride, off);
+        GL->glVertexAttribIPointer(loc, 1, GL_UNSIGNED_INT, stride, off);
       } else {
-        GL->glVertexAttribPointer(loc, at->format + 1, GL_FLOAT, 0, p->stride, off);
+        GL->glVertexAttribPointer(loc, at->format + 1, GL_FLOAT, 0, stride, off);
       }
+      GL->glVertexAttribDivisor(loc, p->stream_step[at->slot] == PION_GPU_STEP_INSTANCE ? 1 : 0);
     }
     for (int u = 0; u < d->n_uniforms; u++) {
       GL->glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)d->uniform_slot[u],
@@ -1202,20 +1374,22 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
     if (d->index_buffer) {
       int isz = d->index_is_u32 ? 4 : 2;
       GL->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ((const gb_buffer *)d->index_buffer)->id);
-      GL->glDrawElements(cur->mode, d->count, d->index_is_u32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
-                         (const void *)((intptr_t)d->first * isz));
+      GL->glDrawElementsInstanced(cur->mode, d->count, d->index_is_u32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                                  (const void *)((intptr_t)d->first * isz), d->instance_count);
     } else {
-      GL->glDrawArrays(cur->mode, d->first, d->count);
+      GL->glDrawArraysInstanced(cur->mode, d->first, d->count, d->instance_count);
     }
   }
   if (cur) {
     for (int a = 0; a < cur->n_attrs; a++) {
+      GL->glVertexAttribDivisor((GLuint)cur->attrs[a].location, 0);
       GL->glDisableVertexAttribArray((GLuint)cur->attrs[a].location);
     }
   }
   GL->glBindVertexArray(0);
   GL->glUseProgram(0);
   GL->glDisable(GL_SCISSOR_TEST);
+  GL->glDisable(GL_POLYGON_OFFSET_FILL);
   if (rt->msaa_fbo) {
     GL->glBindFramebuffer(GL_READ_FRAMEBUFFER, rt->msaa_fbo);
     GL->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rt->fbo);
@@ -1235,6 +1409,67 @@ int pgb_read_rgba8(void *dev, void *rtp, int w, int h, unsigned char *out, char 
   GL->glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
   GL->glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
   return gl_status(err, "glReadPixels");
+}
+
+/* IEEE binary32 -> binary16, round to nearest even (exact for values a half holds). */
+static uint16_t f32_to_f16(float f) {
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  uint32_t sign = (u >> 16) & 0x8000u, exp = (u >> 23) & 0xFFu, man = u & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    return (uint16_t)(sign | 0x7C00u | (man ? 0x200u : 0u)); /* inf / NaN */
+  }
+  int e = (int)exp - 127 + 15;
+  if (e >= 31) {
+    return (uint16_t)(sign | 0x7C00u); /* overflow: inf */
+  }
+  if (e <= 0) {
+    if (e < -10) {
+      return (uint16_t)sign; /* underflow: signed zero */
+    }
+    man |= 0x800000u; /* subnormal half */
+    int shift = 14 - e;
+    uint32_t h = man >> shift, rem = man & ((1u << shift) - 1), half = 1u << (shift - 1);
+    if (rem > half || (rem == half && (h & 1u))) {
+      h++;
+    }
+    return (uint16_t)(sign | h);
+  }
+  uint32_t h = ((uint32_t)e << 10) | (man >> 13), rem = man & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) {
+    h++; /* may carry into the exponent, up to inf: still correct */
+  }
+  return (uint16_t)(sign | h);
+}
+
+/* GLES 3 guarantees RGBA / FLOAT reads of a float color buffer (half-float reads are optional),
+ * so the floats are read and narrowed here; the values come from a half-float buffer, so the
+ * conversion is exact. */
+int pgb_read_rgba16f(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
+  (void)dev;
+  gb_rt *rt = (gb_rt *)rtp;
+  if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 16 / (size_t)h) {
+    return PION_GPU_E_OUT_OF_MEMORY; /* w * h * 4 floats would not fit in size_t */
+  }
+  size_t n = (size_t)w * (size_t)h * 4;
+  float *tmp = (float *)malloc(n * sizeof *tmp);
+  if (!tmp) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  GL->glBindFramebuffer(GL_READ_FRAMEBUFFER, rt->fbo);
+  GL->glPixelStorei(GL_PACK_ALIGNMENT, 4);
+  GL->glReadPixels(0, 0, w, h, GL_RGBA, GL_FLOAT, tmp);
+  GL->glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+  int rc = gl_status(err, "glReadPixels");
+  if (rc == PION_GPU_OK) {
+    for (size_t i = 0; i < n; i++) {
+      uint16_t v = f32_to_f16(tmp[i]);
+      out[i * 2] = (unsigned char)(v & 0xFF);
+      out[i * 2 + 1] = (unsigned char)(v >> 8);
+    }
+  }
+  free(tmp);
+  return rc;
 }
 
 #else

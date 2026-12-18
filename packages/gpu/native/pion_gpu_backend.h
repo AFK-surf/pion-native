@@ -12,7 +12,8 @@
 
 typedef struct pgb_caps {
   int max_texture_dim;  /* largest texture / render target side */
-  int float_targets;    /* RG16F / RGBA16F render targets supported */
+  int float_targets;    /* RG16F / RGBA16F render targets supported (GLES:
+                           EXT_color_buffer_float or EXT_color_buffer_half_float) */
   int float_msaa;       /* ... also with 4 samples */
 } pgb_caps;
 
@@ -22,6 +23,7 @@ typedef struct pgb_sampler_desc {
 
 typedef struct pgb_attr {
   int location, format, offset;
+  int slot; /* vertex buffer stream 0..PION_GPU_MAX_VERTEX_BUFFERS-1 */
 } pgb_attr;
 
 typedef struct pgb_name_slot {
@@ -36,12 +38,18 @@ typedef struct pgb_pipeline_desc {
   pgb_name_slot uniform_blocks[PION_GPU_MAX_BINDING_SLOT + 1];
   int n_texture_bindings;
   pgb_name_slot texture_bindings[PION_GPU_MAX_TEXTURE_BINDINGS];
-  int stride;
+  int stride; /* stream 0's (v0.1 field) */
   int n_attrs;
   pgb_attr attrs[PION_GPU_MAX_ATTRS];
+  int n_streams; /* 1..PION_GPU_MAX_VERTEX_BUFFERS */
+  int stream_stride[PION_GPU_MAX_VERTEX_BUFFERS];
+  int stream_step[PION_GPU_MAX_VERTEX_BUFFERS]; /* PION_GPU_STEP_VERTEX / _INSTANCE */
   int color_format, has_depth, sample_count, topology, cull_mode, front_face;
+  int depth_only; /* color_format is a depth format: no color attachment */
   int depth_test, depth_write, depth_compare;
   int blend_enabled, src_rgb, dst_rgb, op_rgb, src_alpha, dst_alpha, op_alpha;
+  int polygon_offset;              /* depth bias on filled triangles */
+  float offset_factor, offset_units; /* GL glPolygonOffset(factor, units), Metal slopeScale / bias */
 } pgb_pipeline_desc;
 
 typedef struct pgb_pass {
@@ -60,10 +68,12 @@ typedef struct pgb_tex_bind {
 
 typedef struct pgb_draw {
   void *pipeline;
-  void *vertex_buffer;
+  int n_vertex_buffers; /* the pipeline's stream count */
+  void *vertex_buffers[PION_GPU_MAX_VERTEX_BUFFERS];
   void *index_buffer; /* NULL: non-indexed */
   int index_is_u32;
   int count, first;   /* indices (indexed) or vertices */
+  int instance_count; /* >= 1 (draws with 0 instances are skipped by the core) */
   int n_uniforms;
   int uniform_slot[PION_GPU_MAX_BINDING_SLOT + 1];
   void *uniform_buffer[PION_GPU_MAX_BINDING_SLOT + 1];
@@ -80,7 +90,8 @@ const char *pgb_backend_name(void);
 int pgb_device_new(void **dev, pgb_caps *caps, char **err);
 void pgb_device_free(void *dev); /* no other call can reach the device any more */
 int pgb_enter(void *dev);        /* e.g. make the GL context current on this thread */
-void pgb_leave(void *dev);
+/* Undoes `pgb_enter`; a status when the thread's previous bindings could not be restored. */
+int pgb_leave(void *dev);
 
 int pgb_buffer_new(void *dev, int usage, const void *data, size_t len, void **out);
 int pgb_buffer_write(void *dev, void *buf, size_t offset, const void *data, size_t len);
@@ -90,13 +101,18 @@ void pgb_buffer_free(void *dev, void *buf);
 int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *data, void **out,
                     char **err);
 void pgb_texture_free(void *dev, void *tex);
+/* Regenerates levels 1.. of a mipmapped color texture from level 0. */
+int pgb_texture_generate_mipmaps(void *dev, void *tex, char **err);
 
 int pgb_sampler_new(void *dev, const pgb_sampler_desc *d, void **out);
 void pgb_sampler_free(void *dev, void *samp);
 
-/* `*color` receives the render target's sampleable (resolved) color texture, owned by it. */
-int pgb_rt_new(void *dev, int w, int h, int fmt, int has_depth, int samples, void **out,
-               void **color, char **err);
+/* `fmt` / `depth_fmt` are a format or PION_GPU_FMT_NONE (not both none; no color: 1 sample, no
+ * mipmaps). `*color` receives the render target's sampleable (resolved) color texture (NULL
+ * without color) and `*depth` its sampleable depth texture (only single-sample targets with
+ * depth; NULL otherwise), both owned by it. */
+int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int mipmaps, void **out,
+               void **color, void **depth, char **err);
 void pgb_rt_free(void *dev, void *rt);
 
 /* `ub_min_size[slot]` receives the byte size the shaders need from the uniform buffer bound at
@@ -109,6 +125,8 @@ int pgb_render_pass(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *d
                     char **err);
 /* Top-down RGBA8, w * h * 4 bytes. */
 int pgb_read_rgba8(void *dev, void *rt, int w, int h, unsigned char *out, char **err);
+/* Top-down RGBA half floats of an RGBA16F target, w * h * 8 bytes. */
+int pgb_read_rgba16f(void *dev, void *rt, int w, int h, unsigned char *out, char **err);
 
 /* Shared helpers (defined in pion_gpu.c). */
 char *pgb_strdup(const char *s);

@@ -381,6 +381,35 @@ jobs:
           PION_GPU_REQUIRE_DEVICE=1 PION_GPU_D3D11_NO_COMPILER=1 "$BIN"
           rm -f "$BIN"
 
+          HBIN="$RUNNER_TEMP/pion_gpu_host_test_d3d11.exe"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_TESTING \
+            packages/gpu/native/pion_gpu.c \
+            packages/gpu/native/pion_gpu_d3d11.c \
+            packages/gpu/native/pion_gpu_host_test_d3d11.c \
+            -ld3d11 -o "$HBIN"
+
+          HO_CORE="$RUNNER_TEMP/pion_gpu.host.o"
+          HO_D3D="$RUNNER_TEMP/pion_gpu_d3d11.host.o"
+          HO_BIN="$RUNNER_TEMP/pion_gpu_host_only_d3d11.exe"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_HOST_ONLY -c \
+            packages/gpu/native/pion_gpu.c -o "$HO_CORE"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_HOST_ONLY -c \
+            packages/gpu/native/pion_gpu_d3d11.c -o "$HO_D3D"
+          if nm "$HO_CORE" "$HO_D3D" 2>/dev/null | grep -E 'D3D11CreateDevice'; then
+            echo "PION_GPU_HOST_ONLY object references D3D11CreateDevice"
+            exit 1
+          fi
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_HOST_ONLY \
+            "$HO_CORE" "$HO_D3D" packages/gpu/native/pion_gpu_host_test_d3d11.c \
+            -ld3d11 -o "$HO_BIN"
+
+          HOST_RC=0
+          "$HBIN" || HOST_RC=1
+          PION_GPU_D3D11_MAX_FL=10_0 "$HBIN" || HOST_RC=1
+          "$HO_BIN" || HOST_RC=1
+          rm -f "$HBIN" "$HO_CORE" "$HO_D3D" "$HO_BIN"
+          exit "$HOST_RC"
+
       - name: Clean worktree
         run: |
           DIRTY=$(git status --porcelain --ignored)

@@ -2367,6 +2367,8 @@ const pion_gpu_host_api *pion_gpu_host_api_v1(void) { return &g_host_api_v1; }
 #if defined(PION_GPU_TESTING) && defined(_WIN32)
 int pgb_test_d3d11_bound_objects(void *dev);
 int pgb_test_d3d11_bind_stale(void *dev, void *buf);
+int pgb_test_d3d11_adapter_info(void *dev, char *buf, size_t cap);
+int pgb_test_d3d11_last_init_clear(void *dev);
 
 int pion_gpu_test_d3d11_bound_objects(int64_t dev) {
   int64_t di = pin_device(dev);
@@ -2400,6 +2402,36 @@ int pion_gpu_test_d3d11_bind_stale(int64_t dev, int64_t buf) {
     rc = leave_with(d, rc);
   }
   unpin_pair(di, bi);
+  return rc;
+}
+
+int pion_gpu_test_d3d11_adapter_info(int64_t dev, char *buf, size_t cap) {
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  int rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_test_d3d11_adapter_info(d->bk, buf, cap);
+    rc = leave_with(d, rc);
+  }
+  unpin((uint32_t)di);
+  return rc;
+}
+
+int pion_gpu_test_d3d11_last_init_clear(int64_t dev) {
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return -1;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  int rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_test_d3d11_last_init_clear(d->bk);
+    rc = leave_with(d, rc);
+  }
+  unpin((uint32_t)di);
   return rc;
 }
 #endif

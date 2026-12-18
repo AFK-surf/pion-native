@@ -21,10 +21,11 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3dcompiler.h>
 
 #include "pion_gpu_backend.h"
+#include "pion_gpu_host.h"
 
 #include <limits.h>
 #include <math.h>
@@ -36,9 +37,39 @@
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
 
-/* Local copy of IID_ID3D11ShaderReflection (d3dcompiler_47) so `dxguid` / `uuid` is not linked. */
+/* Local copies of COM IIDs so `dxguid` / `uuid` are never linked. */
+static const GUID PG_IID_IUnknown = {
+    0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const GUID PG_IID_ID3D11Device = {
+    0xdb6f6ddb, 0xac77, 0x4e88, {0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40}};
+static const GUID PG_IID_ID3D11Device1 = {
+    0xa04bfb29, 0x08ef, 0x43d6, {0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86}};
+static const GUID PG_IID_ID3D11DeviceContext = {
+    0xc0bfa96c, 0xe089, 0x44fb, {0x8e, 0xaf, 0x26, 0xf8, 0x79, 0x61, 0x90, 0xda}};
+static const GUID PG_IID_ID3D11DeviceContext1 = {
+    0xbb2c6faa, 0xb5fb, 0x4082, {0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1}};
+static const GUID PG_IID_ID3D11Texture2D = {
+    0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
 static const GUID PG_IID_ID3D11ShaderReflection = {
     0x8d536ca1, 0x0cca, 0x4956, {0xa8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84}};
+
+static int com_same_object(IUnknown *a, IUnknown *b) {
+  if (!a || !b) {
+    return 0;
+  }
+  IUnknown *ua = NULL, *ub = NULL;
+  if (FAILED(IUnknown_QueryInterface(a, &PG_IID_IUnknown, (void **)&ua)) || !ua) {
+    return 0;
+  }
+  if (FAILED(IUnknown_QueryInterface(b, &PG_IID_IUnknown, (void **)&ub)) || !ub) {
+    IUnknown_Release(ua);
+    return 0;
+  }
+  int same = (ua == ub);
+  IUnknown_Release(ub);
+  IUnknown_Release(ua);
+  return same;
+}
 
 /* D3D11 constant buffer size cap (4096 float4 vectors = 64 KiB). */
 #define PG_D3D11_MAX_CBUFFER_BYTES 65536u
@@ -94,8 +125,15 @@ static int ensure_d3dcompiler(char **err) {
 typedef struct pg_d3d_dev {
   ID3D11Device *dev;
   ID3D11DeviceContext *ctx;
-  ID3D11Query *event_query;
+  ID3D11DeviceContext1 *ctx1;           /* adopted devices only: SwapDeviceContextState */
+  ID3DDeviceContextState *bridge_state; /* adopted devices only: isolated pass state */
+  ID3D11Query *event_query;             /* self-created devices only */
   D3D_FEATURE_LEVEL fl;
+  int adopted;
+#ifdef PION_GPU_TESTING
+  int ctx_allowed;          /* 1 only inside buffer_update / render_pass_host on adopted devices */
+  int last_pass_init_clear; /* 1 if the most recent render pass issued a deferred initial clear */
+#endif
   /* Lazy fullscreen pass that resolves a 4x MSAA depth buffer (sample 0) into a single-sample
    * depth texture on feature level 10_1+ (D3D11 ResolveSubresource does not support depth). */
   ID3D11VertexShader *dres_vs;
@@ -104,6 +142,20 @@ typedef struct pg_d3d_dev {
   ID3D11DepthStencilState *dres_dss;
   int dres_state; /* 0: uninit, 1: ready, -1: unavailable */
 } pg_d3d_dev;
+
+/* Single access point for `d->ctx`. Under PION_GPU_TESTING, aborts if any call other than
+ * `buffer_update` or `render_pass_host` touches the immediate context of an adopted device. */
+static ID3D11DeviceContext *d3d_ctx(pg_d3d_dev *d) {
+#ifdef PION_GPU_TESTING
+  if (d->adopted && !d->ctx_allowed) {
+    fprintf(stderr,
+            "pion_gpu_d3d11: immediate context accessed outside buffer_update/render_pass_host "
+            "on an adopted device\n");
+    abort();
+  }
+#endif
+  return d->ctx;
+}
 
 typedef struct pg_d3d_buf {
   ID3D11Buffer *buf;
@@ -137,6 +189,7 @@ typedef struct pg_d3d_rt {
   ID3D11DepthStencilView *depth_resolve_dsv;
   DXGI_FORMAT color_dxgi;
   int w, h, samples;
+  int needs_init_clear; /* adopted self-created target: clear lazily on first pass */
 } pg_d3d_rt;
 
 typedef struct pg_d3d_pipe {
@@ -201,6 +254,8 @@ static DXGI_FORMAT color_dxgi_format(int fmt) {
   switch (fmt) {
     case PION_GPU_FMT_RGBA8_UNORM_SRGB:
       return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    case PION_GPU_FMT_BGRA8_UNORM:
+      return DXGI_FORMAT_B8G8R8A8_UNORM;
     case PION_GPU_FMT_RG16_FLOAT:
       return DXGI_FORMAT_R16G16_FLOAT;
     case PION_GPU_FMT_RGBA16_FLOAT:
@@ -237,12 +292,14 @@ static D3D11_COMPARISON_FUNC d3d_compare(int c) {
   }
 }
 
+#ifndef PION_GPU_HOST_ONLY
 static int wait_gpu(pg_d3d_dev *d, char **err) {
-  ID3D11DeviceContext_End(d->ctx, (ID3D11Asynchronous *)d->event_query);
-  ID3D11DeviceContext_Flush(d->ctx);
+  ID3D11DeviceContext *ctx = d3d_ctx(d);
+  ID3D11DeviceContext_End(ctx, (ID3D11Asynchronous *)d->event_query);
+  ID3D11DeviceContext_Flush(ctx);
   for (;;) {
-    HRESULT hr = ID3D11DeviceContext_GetData(d->ctx, (ID3D11Asynchronous *)d->event_query, NULL, 0,
-                                             0);
+    HRESULT hr =
+        ID3D11DeviceContext_GetData(ctx, (ID3D11Asynchronous *)d->event_query, NULL, 0, 0);
     if (hr == S_OK) {
       return PION_GPU_OK;
     }
@@ -259,9 +316,11 @@ static int wait_gpu(pg_d3d_dev *d, char **err) {
     return hr_status(hr);
   }
 }
+#endif
 
 /* ---- Device ---- */
 
+#ifndef PION_GPU_HOST_ONLY
 static HRESULT try_create_device(D3D_DRIVER_TYPE drv, ID3D11Device **dev, ID3D11DeviceContext **ctx,
                                  D3D_FEATURE_LEVEL *fl) {
   static const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
@@ -278,6 +337,7 @@ static HRESULT try_create_device(D3D_DRIVER_TYPE drv, ID3D11Device **dev, ID3D11
   }
   return hr;
 }
+#endif
 
 static int fmt_supports_rt(ID3D11Device *dev, DXGI_FORMAT fmt) {
   UINT sup = 0;
@@ -288,23 +348,54 @@ static int fmt_supports_rt(ID3D11Device *dev, DXGI_FORMAT fmt) {
   return (sup & need) == need;
 }
 
+static int fmt_supports_rt_bind(ID3D11Device *dev, DXGI_FORMAT fmt) {
+  UINT sup = 0;
+  if (FAILED(ID3D11Device_CheckFormatSupport(dev, fmt, &sup))) {
+    return 0;
+  }
+  return (sup & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0;
+}
+
 static int fmt_supports_msaa4(ID3D11Device *dev, DXGI_FORMAT fmt) {
   UINT q = 0;
   return SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(dev, fmt, 4, &q)) && q > 0;
 }
 
+static void fill_caps(ID3D11Device *dev, D3D_FEATURE_LEVEL fl, int adopted, pgb_caps *caps) {
+  caps->max_texture_dim = fl >= D3D_FEATURE_LEVEL_11_0 ? D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+                                                       : D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+  caps->float_targets = fmt_supports_rt(dev, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+                        fmt_supports_rt(dev, DXGI_FORMAT_R16G16_FLOAT);
+  caps->float_msaa = caps->float_targets &&
+                     fmt_supports_msaa4(dev, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+                     fmt_supports_msaa4(dev, DXGI_FORMAT_R16G16_FLOAT);
+  caps->msaa_4x = fmt_supports_msaa4(dev, DXGI_FORMAT_R8G8B8A8_UNORM) &&
+                  fmt_supports_msaa4(dev, DXGI_FORMAT_D24_UNORM_S8_UINT);
+  caps->depth_resolve_4x =
+      caps->msaa_4x && fl >= D3D_FEATURE_LEVEL_10_1 && ensure_d3dcompiler(NULL) == PION_GPU_OK;
+  caps->bgra8_targets = adopted ? fmt_supports_rt_bind(dev, DXGI_FORMAT_B8G8R8A8_UNORM) : 0;
+}
+
 int pgb_device_new(void **out, pgb_caps *caps, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)out;
+  (void)caps;
+  pgb_set_err(err, "self-created Direct3D 11 devices are disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   ID3D11Device *dev = NULL;
   ID3D11DeviceContext *ctx = NULL;
   D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_10_0;
   HRESULT hr = E_FAIL;
 #ifdef PION_GPU_TESTING
   const char *force_warp = getenv("PION_GPU_D3D11_FORCE_WARP");
+  const char *no_warp = getenv("PION_GPU_D3D11_NO_WARP");
   int warp_only = force_warp && !strcmp(force_warp, "1");
+  int allow_warp = !(no_warp && !strcmp(no_warp, "1"));
   if (!warp_only) {
     hr = try_create_device(D3D_DRIVER_TYPE_HARDWARE, &dev, &ctx, &fl);
   }
-  if (warp_only || FAILED(hr)) {
+  if (warp_only || (FAILED(hr) && allow_warp)) {
     hr = try_create_device(D3D_DRIVER_TYPE_WARP, &dev, &ctx, &fl);
   }
 #else
@@ -345,20 +436,10 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
   d->ctx = ctx;
   d->event_query = eq;
   d->fl = fl;
-  caps->max_texture_dim = fl >= D3D_FEATURE_LEVEL_11_0 ? D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
-                                                       : D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
-  caps->float_targets = fmt_supports_rt(dev, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
-                        fmt_supports_rt(dev, DXGI_FORMAT_R16G16_FLOAT);
-  caps->float_msaa = caps->float_targets &&
-                     fmt_supports_msaa4(dev, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
-                     fmt_supports_msaa4(dev, DXGI_FORMAT_R16G16_FLOAT);
-  caps->msaa_4x = fmt_supports_msaa4(dev, DXGI_FORMAT_R8G8B8A8_UNORM) &&
-                  fmt_supports_msaa4(dev, DXGI_FORMAT_D24_UNORM_S8_UINT);
-  caps->depth_resolve_4x =
-      caps->msaa_4x && fl >= D3D_FEATURE_LEVEL_10_1 && ensure_d3dcompiler(NULL) == PION_GPU_OK;
-  caps->bgra8_targets = 0;
+  fill_caps(dev, fl, 0, caps);
   *out = d;
   return PION_GPU_OK;
+#endif
 }
 
 void pgb_device_free(void *dev) {
@@ -366,9 +447,17 @@ void pgb_device_free(void *dev) {
   if (!d) {
     return;
   }
-  if (d->ctx) {
-    ID3D11DeviceContext_ClearState(d->ctx);
-    ID3D11DeviceContext_Flush(d->ctx);
+  /* Adopted devices never touch the host context on close (only release retained references). */
+  if (!d->adopted && d->ctx) {
+    ID3D11DeviceContext *ctx = d3d_ctx(d);
+    ID3D11DeviceContext_ClearState(ctx);
+    ID3D11DeviceContext_Flush(ctx);
+  }
+  if (d->bridge_state) {
+    ID3DDeviceContextState_Release(d->bridge_state);
+  }
+  if (d->ctx1) {
+    ID3D11DeviceContext1_Release(d->ctx1);
   }
   if (d->dres_dss) {
     ID3D11DepthStencilState_Release(d->dres_dss);
@@ -451,12 +540,27 @@ int pgb_buffer_new(void *dev, int usage, const void *data, size_t len, void **ou
 int pgb_buffer_write(void *dev, void *buf, size_t offset, const void *data, size_t len) {
   pg_d3d_dev *d = (pg_d3d_dev *)dev;
   pg_d3d_buf *b = (pg_d3d_buf *)buf;
+#ifdef PION_GPU_TESTING
+  d->ctx_allowed = 1;
+#endif
+  ID3D11DeviceContext *ctx = d3d_ctx(d);
+  /* UpdateSubresource obeys D3D11 predication: suspend any active host predicate around the upload
+   * on adopted devices and restore it identically before returning. This is the only command
+   * issued directly on the host's active context state; any future command added here must guard
+   * predication the same way. */
+  ID3D11Predicate *saved_pred = NULL;
+  BOOL saved_pred_val = FALSE;
+  if (d->adopted) {
+    ID3D11DeviceContext_GetPredication(ctx, &saved_pred, &saved_pred_val);
+    if (saved_pred) {
+      ID3D11DeviceContext_SetPredication(ctx, NULL, FALSE);
+    }
+  }
   if (b->usage == PION_GPU_BUF_UNIFORM) {
     /* Copy caller bytes into the CPU shadow immediately, then upload the full 16-byte-aligned
      * cbuffer (D3D11.0 does not support partial constant buffer UpdateSubresource). */
     memcpy(b->shadow + offset, data, len);
-    ID3D11DeviceContext_UpdateSubresource(d->ctx, (ID3D11Resource *)b->buf, 0, NULL, b->shadow, 0,
-                                          0);
+    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)b->buf, 0, NULL, b->shadow, 0, 0);
   } else {
     D3D11_BOX box;
     box.left = (UINT)offset;
@@ -465,8 +569,15 @@ int pgb_buffer_write(void *dev, void *buf, size_t offset, const void *data, size
     box.right = (UINT)(offset + len);
     box.bottom = 1;
     box.back = 1;
-    ID3D11DeviceContext_UpdateSubresource(d->ctx, (ID3D11Resource *)b->buf, 0, &box, data, 0, 0);
+    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)b->buf, 0, &box, data, 0, 0);
   }
+  if (saved_pred) {
+    ID3D11DeviceContext_SetPredication(ctx, saved_pred, saved_pred_val);
+    ID3D11Predicate_Release(saved_pred);
+  }
+#ifdef PION_GPU_TESTING
+  d->ctx_allowed = 0;
+#endif
   HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d->dev);
   if (FAILED(reason)) {
     return PION_GPU_E_DEVICE_LOST;
@@ -492,6 +603,10 @@ void pgb_buffer_free(void *dev, void *buf) {
 int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *data, void **out,
                     char **err) {
   pg_d3d_dev *d = (pg_d3d_dev *)dev;
+  if (d->adopted && mipmaps) {
+    pgb_set_err(err, "mipmapped texture_new is not supported on adopted Direct3D 11 devices");
+    return PION_GPU_E_UNSUPPORTED;
+  }
   DXGI_FORMAT dfmt = color_dxgi_format(fmt);
   size_t row = (size_t)w * (size_t)texel_size(fmt);
   size_t total = row * (size_t)h;
@@ -552,9 +667,10 @@ int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *d
     return hr_status(hr);
   }
   if (mipmaps) {
-    ID3D11DeviceContext_UpdateSubresource(d->ctx, (ID3D11Resource *)t->tex, 0, NULL, data, (UINT)row,
+    ID3D11DeviceContext *ctx = d3d_ctx(d);
+    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)t->tex, 0, NULL, data, (UINT)row,
                                           (UINT)total);
-    ID3D11DeviceContext_GenerateMips(d->ctx, t->srv);
+    ID3D11DeviceContext_GenerateMips(ctx, t->srv);
   }
   free(zero);
   HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d->dev);
@@ -585,15 +701,22 @@ void pgb_texture_free(void *dev, void *tex) {
 }
 
 int pgb_texture_generate_mipmaps(void *dev, void *tex, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev;
+  (void)tex;
+  pgb_set_err(err, "generate_mipmaps is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   pg_d3d_dev *d = (pg_d3d_dev *)dev;
   pg_d3d_tex *t = (pg_d3d_tex *)tex;
-  ID3D11DeviceContext_GenerateMips(d->ctx, t->srv);
+  ID3D11DeviceContext_GenerateMips(d3d_ctx(d), t->srv);
   HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d->dev);
   if (FAILED(reason)) {
     set_hr_err(err, "Direct3D 11 device lost", reason);
     return PION_GPU_E_DEVICE_LOST;
   }
   return PION_GPU_OK;
+#endif
 }
 
 static D3D11_TEXTURE_ADDRESS_MODE address_mode(int m) {
@@ -1031,28 +1154,44 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int
     }
   }
 
-  /* Clear to transparent black (depth 1) so a new target never shows earlier memory. */
-  if (r->rtv) {
-    const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    ID3D11DeviceContext_ClearRenderTargetView(d->ctx, r->rtv, zero);
-    if (r->msaa) {
-      ID3D11DeviceContext_ResolveSubresource(d->ctx, (ID3D11Resource *)r->color.tex, 0,
-                                             (ID3D11Resource *)r->msaa, 0, r->color_dxgi);
+  /* Clear to transparent black (depth 1) so a new target never shows earlier memory.
+   * On adopted devices, defer the initial clear to the first render_pass_host so rt_new never
+   * touches the host immediate context or waits on the GPU. */
+  if (d->adopted) {
+    r->needs_init_clear = 1;
+    HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d->dev);
+    if (FAILED(reason)) {
+      free_rt_fields(r);
+      free(r);
+      set_hr_err(err, "Direct3D 11 device lost", reason);
+      return PION_GPU_E_DEVICE_LOST;
     }
-  }
-  if (r->dsv) {
-    ID3D11DeviceContext_ClearDepthStencilView(d->ctx, r->dsv,
-                                              D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
-  }
-  if (r->depth_resolve_dsv) {
-    ID3D11DeviceContext_ClearDepthStencilView(d->ctx, r->depth_resolve_dsv,
-                                              D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
-  }
-  int rc = wait_gpu(d, err);
-  if (rc != PION_GPU_OK) {
-    free_rt_fields(r);
-    free(r);
-    return rc;
+  } else {
+#ifndef PION_GPU_HOST_ONLY
+    ID3D11DeviceContext *ctx = d3d_ctx(d);
+    if (r->rtv) {
+      const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      ID3D11DeviceContext_ClearRenderTargetView(ctx, r->rtv, zero);
+      if (r->msaa) {
+        ID3D11DeviceContext_ResolveSubresource(ctx, (ID3D11Resource *)r->color.tex, 0,
+                                               (ID3D11Resource *)r->msaa, 0, r->color_dxgi);
+      }
+    }
+    if (r->dsv) {
+      ID3D11DeviceContext_ClearDepthStencilView(ctx, r->dsv,
+                                                D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    }
+    if (r->depth_resolve_dsv) {
+      ID3D11DeviceContext_ClearDepthStencilView(ctx, r->depth_resolve_dsv,
+                                                D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    }
+    int rc = wait_gpu(d, err);
+    if (rc != PION_GPU_OK) {
+      free_rt_fields(r);
+      free(r);
+      return rc;
+    }
+#endif
   }
   *color = r->color.tex ? &r->color : NULL;
   *depth = r->depth.srv ? &r->depth : NULL;
@@ -1202,9 +1341,10 @@ static int reflect_shader(ID3DBlob *blob, const pgb_pipeline_desc *pd, int is_vs
         UINT slot = bdesc.BindPoint + k;
         if (slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT ||
             !has_uniform_slot(pd, slot)) {
-          char msg[128];
+          char msg[160];
           snprintf(msg, sizeof msg,
-                   "pipeline: HLSL uses undeclared constant buffer register(b%u)", slot);
+                   "pipeline: HLSL uses undeclared constant buffer '%s' at register(b%u)",
+                   bdesc.Name ? bdesc.Name : "", slot);
           refl->lpVtbl->Release(refl);
           pgb_set_err(err, msg);
           return PION_GPU_E_INVALID_ARGUMENT;
@@ -1226,6 +1366,15 @@ static int reflect_shader(ID3DBlob *blob, const pgb_pipeline_desc *pd, int is_vs
         }
       }
     } else if (bdesc.Type == D3D_SIT_TEXTURE) {
+      if (bdesc.Dimension != D3D_SRV_DIMENSION_TEXTURE2D) {
+        char msg[160];
+        snprintf(msg, sizeof msg,
+                 "pipeline: HLSL texture '%s' at register(t%u) must be Texture2D (dim %u)",
+                 bdesc.Name ? bdesc.Name : "", bdesc.BindPoint, (unsigned)bdesc.Dimension);
+        refl->lpVtbl->Release(refl);
+        pgb_set_err(err, msg);
+        return PION_GPU_E_UNSUPPORTED;
+      }
       for (UINT k = 0; k < count; k++) {
         UINT slot = bdesc.BindPoint + k;
         if (!has_texture_slot(pd, slot)) {
@@ -1557,22 +1706,37 @@ static void unbind_srvs(ID3D11DeviceContext *ctx) {
   ID3D11DeviceContext_PSSetShaderResources(ctx, 0, PION_GPU_MAX_BINDING_SLOT + 1, nulls);
 }
 
-int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *draws, int n,
-                    char **err) {
-  pg_d3d_dev *d = (pg_d3d_dev *)dev;
-  pg_d3d_rt *r = (pg_d3d_rt *)rtp;
-
+static void encode_render_pass(pg_d3d_dev *d, ID3D11DeviceContext *ctx, pg_d3d_rt *r,
+                               const pgb_pass *pass, const pgb_draw *draws, int n) {
   /* Unbind SRVs before attaching RTV/DSV to avoid D3D11 read-after-write hazards across passes. */
-  unbind_srvs(d->ctx);
+  unbind_srvs(ctx);
+#ifdef PION_GPU_TESTING
+  d->last_pass_init_clear = r->needs_init_clear ? 1 : 0;
+#endif
+  if (r->needs_init_clear) {
+    if (r->rtv && !pass->has_clear_color) {
+      const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      ID3D11DeviceContext_ClearRenderTargetView(ctx, r->rtv, zero);
+    }
+    if (r->dsv && !pass->has_clear_depth) {
+      ID3D11DeviceContext_ClearDepthStencilView(ctx, r->dsv,
+                                                D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    }
+    if (r->depth_resolve_dsv) {
+      ID3D11DeviceContext_ClearDepthStencilView(ctx, r->depth_resolve_dsv,
+                                                D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    }
+    r->needs_init_clear = 0;
+  }
   if (pass->has_clear_color && r->rtv) {
-    ID3D11DeviceContext_ClearRenderTargetView(d->ctx, r->rtv, pass->clear_color);
+    ID3D11DeviceContext_ClearRenderTargetView(ctx, r->rtv, pass->clear_color);
   }
   if (pass->has_clear_depth && r->dsv) {
-    ID3D11DeviceContext_ClearDepthStencilView(d->ctx, r->dsv,
+    ID3D11DeviceContext_ClearDepthStencilView(ctx, r->dsv,
                                               D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL,
                                               pass->clear_depth, 0);
   }
-  ID3D11DeviceContext_OMSetRenderTargets(d->ctx, r->rtv ? 1u : 0u, r->rtv ? &r->rtv : NULL, r->dsv);
+  ID3D11DeviceContext_OMSetRenderTargets(ctx, r->rtv ? 1u : 0u, r->rtv ? &r->rtv : NULL, r->dsv);
   D3D11_VIEWPORT vp;
   vp.TopLeftX = (FLOAT)pass->vx;
   vp.TopLeftY = (FLOAT)pass->vy;
@@ -1580,7 +1744,7 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
   vp.Height = (FLOAT)pass->vh;
   vp.MinDepth = 0.0f;
   vp.MaxDepth = 1.0f;
-  ID3D11DeviceContext_RSSetViewports(d->ctx, 1, &vp);
+  ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
 
   const D3D11_RECT full = {0, 0, (LONG)r->w, (LONG)r->h};
   const float blend_zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1593,13 +1757,13 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
     }
     pg_d3d_pipe *p = (pg_d3d_pipe *)dr->pipeline;
     if (p != cur) {
-      ID3D11DeviceContext_IASetInputLayout(d->ctx, p->layout);
-      ID3D11DeviceContext_IASetPrimitiveTopology(d->ctx, p->prim);
-      ID3D11DeviceContext_VSSetShader(d->ctx, p->vs, NULL, 0);
-      ID3D11DeviceContext_PSSetShader(d->ctx, p->ps, NULL, 0);
-      ID3D11DeviceContext_RSSetState(d->ctx, p->rs);
-      ID3D11DeviceContext_OMSetDepthStencilState(d->ctx, p->dss, 0);
-      ID3D11DeviceContext_OMSetBlendState(d->ctx, p->bs, blend_zero, 0xFFFFFFFFu);
+      ID3D11DeviceContext_IASetInputLayout(ctx, p->layout);
+      ID3D11DeviceContext_IASetPrimitiveTopology(ctx, p->prim);
+      ID3D11DeviceContext_VSSetShader(ctx, p->vs, NULL, 0);
+      ID3D11DeviceContext_PSSetShader(ctx, p->ps, NULL, 0);
+      ID3D11DeviceContext_RSSetState(ctx, p->rs);
+      ID3D11DeviceContext_OMSetDepthStencilState(ctx, p->dss, 0);
+      ID3D11DeviceContext_OMSetBlendState(ctx, p->bs, blend_zero, 0xFFFFFFFFu);
       cur = p;
     }
     D3D11_RECT sc = full;
@@ -1609,7 +1773,7 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
       sc.right = (LONG)(dr->sx + dr->sw);
       sc.bottom = (LONG)(dr->sy + dr->sh);
     }
-    ID3D11DeviceContext_RSSetScissorRects(d->ctx, 1, &sc);
+    ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &sc);
 
     ID3D11Buffer *vbs[PION_GPU_MAX_VERTEX_BUFFERS];
     UINT offs[PION_GPU_MAX_VERTEX_BUFFERS] = {0};
@@ -1617,68 +1781,83 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
       vbs[k] = ((pg_d3d_buf *)dr->vertex_buffers[k])->buf;
     }
     if (dr->n_vertex_buffers > 0) {
-      ID3D11DeviceContext_IASetVertexBuffers(d->ctx, 0, (UINT)dr->n_vertex_buffers, vbs,
+      ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, (UINT)dr->n_vertex_buffers, vbs,
                                              p->stream_stride, offs);
     }
     for (int u = 0; u < dr->n_uniforms; u++) {
       ID3D11Buffer *cb = ((pg_d3d_buf *)dr->uniform_buffer[u])->buf;
       UINT slot = (UINT)dr->uniform_slot[u];
-      ID3D11DeviceContext_VSSetConstantBuffers(d->ctx, slot, 1, &cb);
-      ID3D11DeviceContext_PSSetConstantBuffers(d->ctx, slot, 1, &cb);
+      ID3D11DeviceContext_VSSetConstantBuffers(ctx, slot, 1, &cb);
+      ID3D11DeviceContext_PSSetConstantBuffers(ctx, slot, 1, &cb);
     }
     for (int t = 0; t < dr->n_textures; t++) {
       ID3D11ShaderResourceView *srv = ((pg_d3d_tex *)dr->textures[t].texture)->srv;
       ID3D11SamplerState *sm = ((pg_d3d_sampler *)dr->textures[t].sampler)->state;
       UINT tslot = (UINT)dr->textures[t].tex_slot;
       UINT sslot = (UINT)dr->textures[t].samp_slot;
-      ID3D11DeviceContext_VSSetShaderResources(d->ctx, tslot, 1, &srv);
-      ID3D11DeviceContext_PSSetShaderResources(d->ctx, tslot, 1, &srv);
-      ID3D11DeviceContext_VSSetSamplers(d->ctx, sslot, 1, &sm);
-      ID3D11DeviceContext_PSSetSamplers(d->ctx, sslot, 1, &sm);
+      ID3D11DeviceContext_VSSetShaderResources(ctx, tslot, 1, &srv);
+      ID3D11DeviceContext_PSSetShaderResources(ctx, tslot, 1, &srv);
+      ID3D11DeviceContext_VSSetSamplers(ctx, sslot, 1, &sm);
+      ID3D11DeviceContext_PSSetSamplers(ctx, sslot, 1, &sm);
     }
     if (dr->index_buffer) {
       ID3D11Buffer *ib = ((pg_d3d_buf *)dr->index_buffer)->buf;
       ID3D11DeviceContext_IASetIndexBuffer(
-          d->ctx, ib, dr->index_is_u32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
-      ID3D11DeviceContext_DrawIndexedInstanced(d->ctx, (UINT)dr->count, (UINT)dr->instance_count,
+          ctx, ib, dr->index_is_u32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
+      ID3D11DeviceContext_DrawIndexedInstanced(ctx, (UINT)dr->count, (UINT)dr->instance_count,
                                                (UINT)dr->first, 0, 0);
     } else {
-      ID3D11DeviceContext_DrawInstanced(d->ctx, (UINT)dr->count, (UINT)dr->instance_count,
+      ID3D11DeviceContext_DrawInstanced(ctx, (UINT)dr->count, (UINT)dr->instance_count,
                                         (UINT)dr->first, 0);
     }
   }
 
-  unbind_srvs(d->ctx);
-  ID3D11DeviceContext_OMSetRenderTargets(d->ctx, 0, NULL, NULL);
+  unbind_srvs(ctx);
+  ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);
   if (r->msaa) {
-    ID3D11DeviceContext_ResolveSubresource(d->ctx, (ID3D11Resource *)r->color.tex, 0,
+    ID3D11DeviceContext_ResolveSubresource(ctx, (ID3D11Resource *)r->color.tex, 0,
                                            (ID3D11Resource *)r->msaa, 0, r->color_dxgi);
   }
   if (r->msaa_depth_srv && r->depth_resolve_dsv) {
     D3D11_VIEWPORT rvp = {0.0f, 0.0f, (FLOAT)r->w, (FLOAT)r->h, 0.0f, 1.0f};
-    ID3D11DeviceContext_OMSetRenderTargets(d->ctx, 0, NULL, r->depth_resolve_dsv);
-    ID3D11DeviceContext_RSSetViewports(d->ctx, 1, &rvp);
-    ID3D11DeviceContext_IASetInputLayout(d->ctx, NULL);
-    ID3D11DeviceContext_IASetPrimitiveTopology(d->ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11DeviceContext_VSSetShader(d->ctx, d->dres_vs, NULL, 0);
-    ID3D11DeviceContext_PSSetShader(d->ctx, d->dres_ps, NULL, 0);
-    ID3D11DeviceContext_RSSetState(d->ctx, d->dres_rs);
-    ID3D11DeviceContext_OMSetDepthStencilState(d->ctx, d->dres_dss, 0);
-    ID3D11DeviceContext_OMSetBlendState(d->ctx, NULL, blend_zero, 0xFFFFFFFFu);
-    ID3D11DeviceContext_PSSetShaderResources(d->ctx, 0, 1, &r->msaa_depth_srv);
-    ID3D11DeviceContext_Draw(d->ctx, 3, 0);
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, r->depth_resolve_dsv);
+    ID3D11DeviceContext_RSSetViewports(ctx, 1, &rvp);
+    ID3D11DeviceContext_IASetInputLayout(ctx, NULL);
+    ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(ctx, d->dres_vs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(ctx, d->dres_ps, NULL, 0);
+    ID3D11DeviceContext_RSSetState(ctx, d->dres_rs);
+    ID3D11DeviceContext_OMSetDepthStencilState(ctx, d->dres_dss, 0);
+    ID3D11DeviceContext_OMSetBlendState(ctx, NULL, blend_zero, 0xFFFFFFFFu);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &r->msaa_depth_srv);
+    ID3D11DeviceContext_Draw(ctx, 3, 0);
   }
   /* Release every resource reference held by the immediate context so destroyed buffers/textures
    * free promptly and no stale bindings leak into a later pass. */
-  ID3D11DeviceContext_ClearState(d->ctx);
+  ID3D11DeviceContext_ClearState(ctx);
+}
+
+int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *draws, int n,
+                    char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)rtp, (void)pass, (void)draws, (void)n;
+  pgb_set_err(err, "synchronous render_pass is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
+  pg_d3d_dev *d = (pg_d3d_dev *)dev;
+  pg_d3d_rt *r = (pg_d3d_rt *)rtp;
+  encode_render_pass(d, d3d_ctx(d), r, pass, draws, n);
   return wait_gpu(d, err);
+#endif
 }
 
 /* ---- Readback ---- */
 
+#ifndef PION_GPU_HOST_ONLY
 static int read_color(void *dev, void *rtp, int w, int h, int bpp, unsigned char *out, char **err) {
   pg_d3d_dev *d = (pg_d3d_dev *)dev;
   pg_d3d_rt *r = (pg_d3d_rt *)rtp;
+  ID3D11DeviceContext *ctx = d3d_ctx(d);
   D3D11_TEXTURE2D_DESC sd;
   memset(&sd, 0, sizeof sd);
   sd.Width = (UINT)w;
@@ -1695,11 +1874,11 @@ static int read_color(void *dev, void *rtp, int w, int h, int bpp, unsigned char
     set_hr_err(err, "Direct3D 11 readback staging texture failed", hr);
     return hr_status(hr);
   }
-  ID3D11DeviceContext_CopySubresourceRegion(d->ctx, (ID3D11Resource *)staging, 0, 0, 0, 0,
+  ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)staging, 0, 0, 0, 0,
                                             (ID3D11Resource *)r->color.tex, 0, NULL);
   D3D11_MAPPED_SUBRESOURCE map;
   memset(&map, 0, sizeof map);
-  hr = ID3D11DeviceContext_Map(d->ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map);
+  hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map);
   if (FAILED(hr)) {
     ID3D11Texture2D_Release(staging);
     set_hr_err(err, "Direct3D 11 readback Map failed", hr);
@@ -1710,50 +1889,549 @@ static int read_color(void *dev, void *rtp, int w, int h, int bpp, unsigned char
   for (int y = 0; y < h; y++) {
     memcpy(out + (size_t)y * row, src + (size_t)y * map.RowPitch, row);
   }
-  ID3D11DeviceContext_Unmap(d->ctx, (ID3D11Resource *)staging, 0);
+  ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
   ID3D11Texture2D_Release(staging);
   return PION_GPU_OK;
 }
+#endif
 
 int pgb_read_rgba8(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)rtp, (void)w, (void)h, (void)out;
+  pgb_set_err(err, "readback is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   return read_color(dev, rtp, w, h, 4, out, err);
+#endif
 }
 
 int pgb_read_rgba16f(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)rtp, (void)w, (void)h, (void)out;
+  pgb_set_err(err, "readback is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   return read_color(dev, rtp, w, h, 8, out, err);
+#endif
 }
 
-/* ---- Host device adoption (not implemented for D3D11) ---- */
+/* ---- Host device adoption ---- */
 
 int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_caps *caps,
                      char **err) {
-  (void)backend, (void)device, (void)context, (void)out, (void)caps;
-  pgb_set_err(err, "host device adoption is not supported on the d3d11 backend");
-  return PION_GPU_E_UNSUPPORTED;
+  if (backend != PION_GPU_HOST_D3D11) {
+    pgb_set_err(err, "host device backend must be PION_GPU_HOST_D3D11 on Windows");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  if (!device || !context) {
+    pgb_set_err(err, "host device and immediate context must be non-NULL");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  ID3D11Device *dev = NULL;
+  if (FAILED(IUnknown_QueryInterface((IUnknown *)device, &PG_IID_ID3D11Device, (void **)&dev)) ||
+      !dev) {
+    pgb_set_err(err, "host device does not implement ID3D11Device");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  ID3D11DeviceContext *ctx = NULL;
+  if (FAILED(IUnknown_QueryInterface((IUnknown *)context, &PG_IID_ID3D11DeviceContext,
+                                     (void **)&ctx)) ||
+      !ctx) {
+    ID3D11Device_Release(dev);
+    pgb_set_err(err, "host context does not implement ID3D11DeviceContext");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if (ID3D11DeviceContext_GetType(ctx) != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+    ID3D11DeviceContext_Release(ctx);
+    ID3D11Device_Release(dev);
+    pgb_set_err(err, "host context must be an immediate ID3D11DeviceContext");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  ID3D11Device *ctx_dev = NULL;
+  ID3D11DeviceContext_GetDevice(ctx, &ctx_dev);
+  int same_dev = com_same_object((IUnknown *)dev, (IUnknown *)ctx_dev);
+  if (ctx_dev) {
+    ID3D11Device_Release(ctx_dev);
+  }
+  if (!same_dev) {
+    ID3D11DeviceContext_Release(ctx);
+    ID3D11Device_Release(dev);
+    pgb_set_err(err, "host context does not belong to the host device");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if (ID3D11Device_GetCreationFlags(dev) & D3D11_CREATE_DEVICE_SINGLETHREADED) {
+    ID3D11DeviceContext_Release(ctx);
+    ID3D11Device_Release(dev);
+    pgb_set_err(err, "host Direct3D 11 device must not be created with "
+                     "D3D11_CREATE_DEVICE_SINGLETHREADED");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  D3D_FEATURE_LEVEL fl = ID3D11Device_GetFeatureLevel(dev);
+  if (fl < D3D_FEATURE_LEVEL_10_0) {
+    ID3D11DeviceContext_Release(ctx);
+    ID3D11Device_Release(dev);
+    pgb_set_err(err, "host Direct3D 11 device feature level must be >= 10_0");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  ID3D11Device1 *dev1 = NULL;
+  ID3D11DeviceContext1 *ctx1 = NULL;
+  if (FAILED(IUnknown_QueryInterface((IUnknown *)dev, &PG_IID_ID3D11Device1, (void **)&dev1)) ||
+      !dev1 ||
+      FAILED(IUnknown_QueryInterface((IUnknown *)ctx, &PG_IID_ID3D11DeviceContext1,
+                                     (void **)&ctx1)) ||
+      !ctx1) {
+    if (ctx1) {
+      ID3D11DeviceContext1_Release(ctx1);
+    }
+    if (dev1) {
+      ID3D11Device1_Release(dev1);
+    }
+    ID3D11DeviceContext_Release(ctx);
+    ID3D11Device_Release(dev);
+    pgb_set_err(err, "Direct3D 11.1 (ID3D11Device1 / ID3D11DeviceContext1) is required for host "
+                     "device adoption");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  D3D_FEATURE_LEVEL state_fl = fl;
+  ID3DDeviceContextState *bstate = NULL;
+  HRESULT hr = ID3D11Device1_CreateDeviceContextState(dev1, 0, &state_fl, 1, D3D11_SDK_VERSION,
+                                                      &PG_IID_ID3D11Device, NULL, &bstate);
+  ID3D11Device1_Release(dev1);
+  if (FAILED(hr) || !bstate) {
+    ID3D11DeviceContext1_Release(ctx1);
+    ID3D11DeviceContext_Release(ctx);
+    ID3D11Device_Release(dev);
+    set_hr_err(err, "Direct3D 11.1 CreateDeviceContextState failed", hr);
+    return hr == E_OUTOFMEMORY ? PION_GPU_E_OUT_OF_MEMORY : PION_GPU_E_UNSUPPORTED;
+  }
+  pg_d3d_dev *d = (pg_d3d_dev *)calloc(1, sizeof *d);
+  if (!d) {
+    ID3DDeviceContextState_Release(bstate);
+    ID3D11DeviceContext1_Release(ctx1);
+    ID3D11DeviceContext_Release(ctx);
+    ID3D11Device_Release(dev);
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  d->dev = dev;
+  d->ctx = ctx;
+  d->ctx1 = ctx1;
+  d->bridge_state = bstate;
+  d->fl = fl;
+  d->adopted = 1;
+  fill_caps(dev, fl, 1, caps);
+  *out = d;
+  return PION_GPU_OK;
+}
+
+static int validate_host_texture(pg_d3d_dev *d, void *native_tex, int w, int h, int fmt, int levels,
+                                 UINT req_bind, ID3D11Texture2D **out_tex,
+                                 D3D11_TEXTURE2D_DESC *out_desc, char **err) {
+  if (!native_tex) {
+    pgb_set_err(err, "host texture must be non-NULL");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  ID3D11Texture2D *tex = NULL;
+  if (FAILED(IUnknown_QueryInterface((IUnknown *)native_tex, &PG_IID_ID3D11Texture2D,
+                                     (void **)&tex)) ||
+      !tex) {
+    pgb_set_err(err, "host texture does not implement ID3D11Texture2D");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  ID3D11Device *tdev = NULL;
+  ID3D11Texture2D_GetDevice(tex, &tdev);
+  int same_dev = com_same_object((IUnknown *)d->dev, (IUnknown *)tdev);
+  if (tdev) {
+    ID3D11Device_Release(tdev);
+  }
+  if (!same_dev) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host texture does not belong to the adopted device");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  D3D11_TEXTURE2D_DESC td;
+  memset(&td, 0, sizeof td);
+  ID3D11Texture2D_GetDesc(tex, &td);
+  if (td.ArraySize != 1) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host texture must have ArraySize == 1");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if (td.SampleDesc.Count != 1) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host texture must be single-sampled (SampleDesc.Count == 1)");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if (td.Width != (UINT)w || td.Height != (UINT)h) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host texture dimensions do not match descriptor");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if (td.MipLevels != (UINT)levels) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host texture MipLevels does not match descriptor");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  /* Allowlist of supported color formats (rejects TYPELESS, depth, YUV, etc.). */
+  DXGI_FORMAT want_fmt = DXGI_FORMAT_UNKNOWN;
+  if (fmt == PION_GPU_FMT_RGBA8_UNORM || fmt == PION_GPU_FMT_RGBA8_UNORM_SRGB ||
+      fmt == PION_GPU_FMT_BGRA8_UNORM || fmt == PION_GPU_FMT_RG16_FLOAT ||
+      fmt == PION_GPU_FMT_RGBA16_FLOAT ||
+      (fmt == PION_GPU_FMT_RGBA32_FLOAT && (req_bind & D3D11_BIND_RENDER_TARGET) == 0)) {
+    want_fmt = color_dxgi_format(fmt);
+  }
+  if (want_fmt == DXGI_FORMAT_UNKNOWN || td.Format != want_fmt) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host texture format does not match descriptor or is unsupported");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  const UINT allowed_misc = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
+                            D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                            D3D11_RESOURCE_MISC_GDI_COMPATIBLE | D3D11_RESOURCE_MISC_GENERATE_MIPS;
+  if (td.MiscFlags & ~allowed_misc) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host texture has unsupported MiscFlags (e.g. cube or tiled)");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if ((td.BindFlags & req_bind) != req_bind) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host texture is missing required bind flags");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  UINT sup = 0;
+  if (FAILED(ID3D11Device_CheckFormatSupport(d->dev, want_fmt, &sup))) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host texture format support query failed");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  if ((req_bind & D3D11_BIND_RENDER_TARGET) && !(sup & D3D11_FORMAT_SUPPORT_RENDER_TARGET)) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host device does not support render target usage for this format");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  if ((req_bind & D3D11_BIND_SHADER_RESOURCE) && !(sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) {
+    ID3D11Texture2D_Release(tex);
+    pgb_set_err(err, "host device does not support shader sampling for this format");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  *out_tex = tex;
+  *out_desc = td;
+  return PION_GPU_OK;
 }
 
 int pgb_texture_wrap(void *dev, void *native_tex, int w, int h, int fmt, int levels, void **out,
                      char **err) {
-  (void)dev, (void)native_tex, (void)w, (void)h, (void)fmt, (void)levels, (void)out;
-  pgb_set_err(err, "host texture wrapping is not supported on the d3d11 backend");
-  return PION_GPU_E_UNSUPPORTED;
+  pg_d3d_dev *d = (pg_d3d_dev *)dev;
+  ID3D11Texture2D *tex = NULL;
+  D3D11_TEXTURE2D_DESC td;
+  int rc = validate_host_texture(d, native_tex, w, h, fmt, levels, D3D11_BIND_SHADER_RESOURCE, &tex,
+                                 &td, err);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
+  pg_d3d_tex *t = (pg_d3d_tex *)calloc(1, sizeof *t);
+  if (!t) {
+    ID3D11Texture2D_Release(tex);
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+  memset(&sd, 0, sizeof sd);
+  sd.Format = td.Format;
+  sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  sd.Texture2D.MostDetailedMip = 0;
+  sd.Texture2D.MipLevels = td.MipLevels;
+  HRESULT hr = ID3D11Device_CreateShaderResourceView(d->dev, (ID3D11Resource *)tex, &sd, &t->srv);
+  if (FAILED(hr) || !t->srv) {
+    ID3D11Texture2D_Release(tex);
+    free(t);
+    set_hr_err(err, "Direct3D 11 wrapped texture SRV failed", hr);
+    return hr_status(hr);
+  }
+  t->tex = tex;
+  t->fmt = td.Format;
+  t->w = w;
+  t->h = h;
+  *out = t;
+  return PION_GPU_OK;
 }
 
 int pgb_rt_wrap(void *dev, void *native_color, int w, int h, int fmt, int levels, int depth_fmt,
                 int samples, void **out, void **color, void **depth, int *sampleable, char **err) {
-  (void)dev, (void)native_color, (void)w, (void)h, (void)fmt, (void)levels, (void)depth_fmt,
-      (void)samples, (void)out, (void)color, (void)depth, (void)sampleable;
-  pgb_set_err(err, "host render target wrapping is not supported on the d3d11 backend");
-  return PION_GPU_E_UNSUPPORTED;
+  pg_d3d_dev *d = (pg_d3d_dev *)dev;
+  ID3D11Texture2D *tex = NULL;
+  D3D11_TEXTURE2D_DESC td;
+  int rc = validate_host_texture(d, native_color, w, h, fmt, levels, D3D11_BIND_RENDER_TARGET, &tex,
+                                 &td, err);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
+  DXGI_FORMAT cfmt = td.Format;
+  DXGI_FORMAT dsv_fmt = depth_fmt == PION_GPU_FMT_DEPTH32_FLOAT ? DXGI_FORMAT_D32_FLOAT
+                                                                : DXGI_FORMAT_D24_UNORM_S8_UINT;
+  if (samples > 1) {
+    if (!fmt_supports_msaa4(d->dev, cfmt)) {
+      ID3D11Texture2D_Release(tex);
+      pgb_set_err(err, "host device does not support 4x multisampling for the color format");
+      return PION_GPU_E_UNSUPPORTED;
+    }
+    if (depth_fmt != PION_GPU_FMT_NONE && !fmt_supports_msaa4(d->dev, dsv_fmt)) {
+      ID3D11Texture2D_Release(tex);
+      pgb_set_err(err, "host device does not support 4x multisampling for the depth format");
+      return PION_GPU_E_UNSUPPORTED;
+    }
+  }
+  pg_d3d_rt *r = (pg_d3d_rt *)calloc(1, sizeof *r);
+  if (!r) {
+    ID3D11Texture2D_Release(tex);
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  r->w = w;
+  r->h = h;
+  r->samples = samples;
+  r->color_dxgi = cfmt;
+  r->color.tex = tex;
+  r->color.fmt = cfmt;
+  r->color.w = w;
+  r->color.h = h;
+
+  HRESULT hr = S_OK;
+  *sampleable = 0;
+  if (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) {
+    UINT sup = 0;
+    if (SUCCEEDED(ID3D11Device_CheckFormatSupport(d->dev, cfmt, &sup)) &&
+        (sup & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) {
+      D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+      memset(&sd, 0, sizeof sd);
+      sd.Format = cfmt;
+      sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      sd.Texture2D.MostDetailedMip = 0;
+      sd.Texture2D.MipLevels = td.MipLevels;
+      hr = ID3D11Device_CreateShaderResourceView(d->dev, (ID3D11Resource *)tex, &sd, &r->color.srv);
+      if (FAILED(hr) || !r->color.srv) {
+        set_hr_err(err, "Direct3D 11 wrapped render target color SRV failed", hr);
+        goto fail;
+      }
+      *sampleable = 1;
+    }
+  }
+  if (samples > 1) {
+    D3D11_TEXTURE2D_DESC md;
+    memset(&md, 0, sizeof md);
+    md.Width = (UINT)w;
+    md.Height = (UINT)h;
+    md.MipLevels = 1;
+    md.ArraySize = 1;
+    md.Format = cfmt;
+    md.SampleDesc.Count = (UINT)samples;
+    md.Usage = D3D11_USAGE_DEFAULT;
+    md.BindFlags = D3D11_BIND_RENDER_TARGET;
+    hr = ID3D11Device_CreateTexture2D(d->dev, &md, NULL, &r->msaa);
+    if (FAILED(hr) || !r->msaa) {
+      set_hr_err(err, "Direct3D 11 MSAA color texture failed", hr);
+      goto fail;
+    }
+    D3D11_RENDER_TARGET_VIEW_DESC rd;
+    memset(&rd, 0, sizeof rd);
+    rd.Format = cfmt;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+    hr = ID3D11Device_CreateRenderTargetView(d->dev, (ID3D11Resource *)r->msaa, &rd, &r->rtv);
+  } else {
+    D3D11_RENDER_TARGET_VIEW_DESC rd;
+    memset(&rd, 0, sizeof rd);
+    rd.Format = cfmt;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rd.Texture2D.MipSlice = 0;
+    hr = ID3D11Device_CreateRenderTargetView(d->dev, (ID3D11Resource *)tex, &rd, &r->rtv);
+  }
+  if (FAILED(hr) || !r->rtv) {
+    set_hr_err(err, "Direct3D 11 wrapped render target RTV failed", hr);
+    goto fail;
+  }
+
+  if (depth_fmt != PION_GPU_FMT_NONE) {
+    DXGI_FORMAT typeless_fmt =
+        depth_fmt == PION_GPU_FMT_DEPTH32_FLOAT ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
+    DXGI_FORMAT srv_fmt = depth_fmt == PION_GPU_FMT_DEPTH32_FLOAT ? DXGI_FORMAT_R32_FLOAT
+                                                                  : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    int msaa_resolve = samples > 1 && ensure_depth_resolve(d);
+    if (msaa_resolve) {
+      D3D11_TEXTURE2D_DESC md;
+      memset(&md, 0, sizeof md);
+      md.Width = (UINT)w;
+      md.Height = (UINT)h;
+      md.MipLevels = 1;
+      md.ArraySize = 1;
+      md.Format = typeless_fmt;
+      md.SampleDesc.Count = (UINT)samples;
+      md.Usage = D3D11_USAGE_DEFAULT;
+      md.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+      hr = ID3D11Device_CreateTexture2D(d->dev, &md, NULL, &r->msaa_depth);
+      if (FAILED(hr) || !r->msaa_depth) {
+        set_hr_err(err, "Direct3D 11 MSAA depth texture failed", hr);
+        goto fail;
+      }
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsvd;
+      memset(&dsvd, 0, sizeof dsvd);
+      dsvd.Format = dsv_fmt;
+      dsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+      hr = ID3D11Device_CreateDepthStencilView(d->dev, (ID3D11Resource *)r->msaa_depth, &dsvd,
+                                               &r->dsv);
+      if (FAILED(hr) || !r->dsv) {
+        set_hr_err(err, "Direct3D 11 MSAA CreateDepthStencilView failed", hr);
+        goto fail;
+      }
+      D3D11_SHADER_RESOURCE_VIEW_DESC msd;
+      memset(&msd, 0, sizeof msd);
+      msd.Format = srv_fmt;
+      msd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+      hr = ID3D11Device_CreateShaderResourceView(d->dev, (ID3D11Resource *)r->msaa_depth, &msd,
+                                                 &r->msaa_depth_srv);
+      if (FAILED(hr) || !r->msaa_depth_srv) {
+        set_hr_err(err, "Direct3D 11 MSAA depth SRV failed", hr);
+        goto fail;
+      }
+      D3D11_TEXTURE2D_DESC rd2;
+      memset(&rd2, 0, sizeof rd2);
+      rd2.Width = (UINT)w;
+      rd2.Height = (UINT)h;
+      rd2.MipLevels = 1;
+      rd2.ArraySize = 1;
+      rd2.Format = typeless_fmt;
+      rd2.SampleDesc.Count = 1;
+      rd2.Usage = D3D11_USAGE_DEFAULT;
+      rd2.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+      hr = ID3D11Device_CreateTexture2D(d->dev, &rd2, NULL, &r->depth.tex);
+      if (FAILED(hr) || !r->depth.tex) {
+        set_hr_err(err, "Direct3D 11 resolved depth texture failed", hr);
+        goto fail;
+      }
+      r->depth.fmt = srv_fmt;
+      r->depth.w = w;
+      r->depth.h = h;
+      D3D11_DEPTH_STENCIL_VIEW_DESC rdsvd;
+      memset(&rdsvd, 0, sizeof rdsvd);
+      rdsvd.Format = dsv_fmt;
+      rdsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+      hr = ID3D11Device_CreateDepthStencilView(d->dev, (ID3D11Resource *)r->depth.tex, &rdsvd,
+                                               &r->depth_resolve_dsv);
+      if (FAILED(hr) || !r->depth_resolve_dsv) {
+        set_hr_err(err, "Direct3D 11 resolved depth DSV failed", hr);
+        goto fail;
+      }
+      D3D11_SHADER_RESOURCE_VIEW_DESC dsd;
+      memset(&dsd, 0, sizeof dsd);
+      dsd.Format = srv_fmt;
+      dsd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      dsd.Texture2D.MostDetailedMip = 0;
+      dsd.Texture2D.MipLevels = 1;
+      hr = ID3D11Device_CreateShaderResourceView(d->dev, (ID3D11Resource *)r->depth.tex, &dsd,
+                                                 &r->depth.srv);
+      if (FAILED(hr) || !r->depth.srv) {
+        set_hr_err(err, "Direct3D 11 resolved depth SRV failed", hr);
+        goto fail;
+      }
+    } else {
+      D3D11_TEXTURE2D_DESC dd;
+      memset(&dd, 0, sizeof dd);
+      dd.Width = (UINT)w;
+      dd.Height = (UINT)h;
+      dd.MipLevels = 1;
+      dd.ArraySize = 1;
+      dd.Format = samples == 1 ? typeless_fmt : dsv_fmt;
+      dd.SampleDesc.Count = (UINT)samples;
+      dd.Usage = D3D11_USAGE_DEFAULT;
+      dd.BindFlags = D3D11_BIND_DEPTH_STENCIL | (samples == 1 ? D3D11_BIND_SHADER_RESOURCE : 0);
+      hr = ID3D11Device_CreateTexture2D(d->dev, &dd, NULL, &r->depth.tex);
+      if (FAILED(hr) || !r->depth.tex) {
+        set_hr_err(err, "Direct3D 11 depth texture failed", hr);
+        goto fail;
+      }
+      r->depth.fmt = srv_fmt;
+      r->depth.w = w;
+      r->depth.h = h;
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsvd;
+      memset(&dsvd, 0, sizeof dsvd);
+      dsvd.Format = dsv_fmt;
+      dsvd.ViewDimension =
+          samples > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+      hr = ID3D11Device_CreateDepthStencilView(d->dev, (ID3D11Resource *)r->depth.tex, &dsvd,
+                                               &r->dsv);
+      if (FAILED(hr) || !r->dsv) {
+        set_hr_err(err, "Direct3D 11 CreateDepthStencilView failed", hr);
+        goto fail;
+      }
+      if (samples == 1) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC dsd;
+        memset(&dsd, 0, sizeof dsd);
+        dsd.Format = srv_fmt;
+        dsd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        dsd.Texture2D.MostDetailedMip = 0;
+        dsd.Texture2D.MipLevels = 1;
+        hr = ID3D11Device_CreateShaderResourceView(d->dev, (ID3D11Resource *)r->depth.tex, &dsd,
+                                                   &r->depth.srv);
+        if (FAILED(hr) || !r->depth.srv) {
+          set_hr_err(err, "Direct3D 11 depth SRV failed", hr);
+          goto fail;
+        }
+      }
+    }
+  }
+
+  *out = r;
+  *color = &r->color;
+  *depth = r->depth.srv ? &r->depth : NULL;
+  return PION_GPU_OK;
+
+fail:
+  free_rt_fields(r);
+  free(r);
+  return hr_status(hr);
 }
 
-int pgb_textures_alias(void *a, void *b) { return a && a == b ? 1 : 0; }
+int pgb_textures_alias(void *a, void *b) {
+  if (!a || !b) {
+    return 0;
+  }
+  if (a == b) {
+    return 1;
+  }
+  pg_d3d_tex *ta = (pg_d3d_tex *)a;
+  pg_d3d_tex *tb = (pg_d3d_tex *)b;
+  if (!ta->tex || !tb->tex) {
+    return 0;
+  }
+  return com_same_object((IUnknown *)ta->tex, (IUnknown *)tb->tex);
+}
 
-int pgb_render_pass_host(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *draws, int n,
+int pgb_render_pass_host(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *draws, int n,
                          void *host_cmd, char **err) {
-  (void)dev, (void)rt, (void)pass, (void)draws, (void)n, (void)host_cmd;
-  pgb_set_err(err, "host render passes are not supported on the d3d11 backend");
-  return PION_GPU_E_UNSUPPORTED;
+  pg_d3d_dev *d = (pg_d3d_dev *)dev;
+  pg_d3d_rt *r = (pg_d3d_rt *)rtp;
+  if (!host_cmd || !com_same_object((IUnknown *)host_cmd, (IUnknown *)d->ctx)) {
+    pgb_set_err(err, "host_cmd must be the adopted immediate ID3D11DeviceContext");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+#ifdef PION_GPU_TESTING
+  d->ctx_allowed = 1;
+#endif
+  ID3D11DeviceContext *ctx = d3d_ctx(d);
+  ID3DDeviceContextState *prev_state = NULL;
+  ID3D11DeviceContext1_SwapDeviceContextState(d->ctx1, d->bridge_state, &prev_state);
+  /* Start from a clean bridge state and restore the host's exact state on return. */
+  ID3D11DeviceContext_ClearState(ctx);
+  encode_render_pass(d, ctx, r, pass, draws, n);
+  ID3D11DeviceContext1_SwapDeviceContextState(d->ctx1, prev_state, NULL);
+  if (prev_state) {
+    ID3DDeviceContextState_Release(prev_state);
+  }
+#ifdef PION_GPU_TESTING
+  d->ctx_allowed = 0;
+#endif
+  HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d->dev);
+  if (FAILED(reason)) {
+    set_hr_err(err, "Direct3D 11 device lost", reason);
+    return PION_GPU_E_DEVICE_LOST;
+  }
+  return PION_GPU_OK;
 }
 
 #ifdef PION_GPU_TESTING
@@ -1863,6 +2541,64 @@ int pgb_test_d3d11_bound_objects(void *dev) {
     n++;
     ID3D11InputLayout_Release(il);
   }
+  ID3D11RasterizerState *rs = NULL;
+  ID3D11DeviceContext_RSGetState(ctx, &rs);
+  if (rs) {
+    n++;
+    ID3D11RasterizerState_Release(rs);
+  }
+  ID3D11DepthStencilState *dss = NULL;
+  UINT sref = 0;
+  ID3D11DeviceContext_OMGetDepthStencilState(ctx, &dss, &sref);
+  if (dss) {
+    n++;
+    ID3D11DepthStencilState_Release(dss);
+  }
+  ID3D11BlendState *bs = NULL;
+  float bf[4] = {0};
+  UINT smask = 0;
+  ID3D11DeviceContext_OMGetBlendState(ctx, &bs, bf, &smask);
+  if (bs) {
+    n++;
+    ID3D11BlendState_Release(bs);
+  }
+  ID3D11GeometryShader *gs = NULL;
+  nci = 0;
+  ID3D11DeviceContext_GSGetShader(ctx, &gs, NULL, &nci);
+  if (gs) {
+    n++;
+    ID3D11GeometryShader_Release(gs);
+  }
+  ID3D11HullShader *hs = NULL;
+  nci = 0;
+  ID3D11DeviceContext_HSGetShader(ctx, &hs, NULL, &nci);
+  if (hs) {
+    n++;
+    ID3D11HullShader_Release(hs);
+  }
+  ID3D11DomainShader *ds = NULL;
+  nci = 0;
+  ID3D11DeviceContext_DSGetShader(ctx, &ds, NULL, &nci);
+  if (ds) {
+    n++;
+    ID3D11DomainShader_Release(ds);
+  }
+  ID3D11Buffer *sos[4];
+  memset(sos, 0, sizeof sos);
+  ID3D11DeviceContext_SOGetTargets(ctx, 4, sos);
+  for (int i = 0; i < 4; i++) {
+    if (sos[i]) {
+      n++;
+      ID3D11Buffer_Release(sos[i]);
+    }
+  }
+  ID3D11Predicate *pred = NULL;
+  BOOL pval = FALSE;
+  ID3D11DeviceContext_GetPredication(ctx, &pred, &pval);
+  if (pred) {
+    n++;
+    ID3D11Predicate_Release(pred);
+  }
   return n;
 }
 
@@ -1874,5 +2610,43 @@ int pgb_test_d3d11_bind_stale(void *dev, void *buf) {
   }
   ID3D11DeviceContext_VSSetConstantBuffers(d->ctx, 13, 1, &b->buf);
   return PION_GPU_OK;
+}
+
+int pgb_test_d3d11_adapter_info(void *dev, char *buf, size_t cap) {
+  static const GUID iid_dxgi_dev = {
+      0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+  pg_d3d_dev *d = (pg_d3d_dev *)dev;
+  if (!d || !d->dev || !buf || cap == 0) {
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  char name[256] = "?";
+  DXGI_ADAPTER_DESC desc;
+  memset(&desc, 0, sizeof desc);
+  IDXGIDevice *xd = NULL;
+  if (SUCCEEDED(ID3D11Device_QueryInterface(d->dev, &iid_dxgi_dev, (void **)&xd)) && xd) {
+    IDXGIAdapter *ad = NULL;
+    if (SUCCEEDED(IDXGIDevice_GetAdapter(xd, &ad)) && ad) {
+      if (SUCCEEDED(IDXGIAdapter_GetDesc(ad, &desc))) {
+        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, (int)sizeof name, NULL, NULL);
+      }
+      IDXGIAdapter_Release(ad);
+    }
+    IDXGIDevice_Release(xd);
+  }
+  const char *fl_str = d->fl == D3D_FEATURE_LEVEL_11_1   ? "11_1"
+                       : d->fl == D3D_FEATURE_LEVEL_11_0 ? "11_0"
+                       : d->fl == D3D_FEATURE_LEVEL_10_1 ? "10_1"
+                       : d->fl == D3D_FEATURE_LEVEL_10_0 ? "10_0"
+                                                         : "other";
+  /* Microsoft Basic Render Driver (WARP) uses vendor 0x1414, device 0x008c. */
+  int is_warp = (desc.VendorId == 0x1414u && desc.DeviceId == 0x008cu);
+  snprintf(buf, cap, "adapter \"%s\" vendor=0x%04x device=0x%04x driver=%s fl=%s", name,
+           (unsigned)desc.VendorId, (unsigned)desc.DeviceId, is_warp ? "warp" : "hardware", fl_str);
+  return PION_GPU_OK;
+}
+
+int pgb_test_d3d11_last_init_clear(void *dev) {
+  pg_d3d_dev *d = (pg_d3d_dev *)dev;
+  return d ? d->last_pass_init_clear : -1;
 }
 #endif

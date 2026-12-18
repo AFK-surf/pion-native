@@ -233,7 +233,7 @@ need a link-time dependency on `packages/gpu`.
 | Android | `libs = ["dl", "m"]` | `libEGL.so` + `libGLESv3.so` |
 | macOS / iOS | `frameworks = ["Metal", "Foundation"]`, `-fobjc-arc` | `MTLCreateSystemDefaultDevice` |
 | Windows | `libs = ["d3d11"]` | Direct3D 11 (`D3D11CreateDevice` hardware, fallback WARP, FL >= `10_0`); `d3dcompiler_47.dll` loaded from System32. `PointList` returns `Unsupported`; Uniform buffers capped at 64 KiB; fractional `polygon_offset_units` rounded to `INT` |
-| Web (`wasm32`) | ES module `web/pion_gpu_webgl2.mjs` (`attachGpuBridge(rt, opts)`) | Offscreen WebGL2 (`OffscreenCanvas` / `<canvas>`, `"webgl2"` backend); full GLES3 parity (47-bit handle table, top-left origin, 4x MSAA color + depth resolve, depth-only shadow targets + compare samplers, `Rgba16Float` / `Rgba32Float`, instancing, `PointList`, batched pipelines). `host_api_v1()` returns `0` |
+| Web (`wasm32`) | ES module `web/pion_gpu_webgl2.mjs` (`attachGpuBridge(rt, opts)`) | Offscreen WebGL2 (`OffscreenCanvas` / `<canvas>`, `"webgl2"` backend); shares one lazily created offscreen WebGL2 context per bridge (released on `bridge.dispose()`, never evicting host canvases); full GLES3 parity (47-bit handle table, top-left origin, 4x MSAA color + depth resolve, depth-only shadow targets + compare samplers, `Rgba16Float` / `Rgba32Float`, instancing, `PointList`, batched pipelines). Call `attachGpuBridge(rt)` before `rt.bindExports(...)` (or pass `opts.memory`); `opts.createContext` must return a dedicated context; wire-protocol changes in `src/gpu.pion` must be synced to `web/pion_gpu_webgl2.mjs`. `host_api_v1()` returns `0` |
 
 ## Tests
 

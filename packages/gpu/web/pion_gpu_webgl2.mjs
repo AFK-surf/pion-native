@@ -6,9 +6,20 @@
 //   import { createPionRuntime } from "./pion_wasm_rt_web.mjs";
 //   import { attachGpuBridge } from "./pion_gpu_webgl2.mjs";
 //   const rt = createPionRuntime();
-//   attachGpuBridge(rt);
+//   attachGpuBridge(rt); // MUST be called before rt.bindExports(...) (or pass opts.memory)
 //   const { instance } = await WebAssembly.instantiate(wasmBytes, rt.imports);
 //   rt.bindExports(instance.exports);
+//
+// Notes:
+// - `attachGpuBridge(rt)` must be called before `rt.bindExports(...)` so it can capture the
+//   wasm linear memory on ABI 5 runtimes (or pass `opts.memory` explicitly).
+// - By default a single offscreen WebGL2 context is lazily created and shared across all
+//   `Device` instances on the bridge (preventing host canvas context eviction); closing a
+//   device frees only its own GL resources, and `bridge.dispose()` releases the shared context.
+// - If `opts.createContext` is supplied, it must return a dedicated WebGL2 context (not one
+//   shared with a host canvas renderer).
+// - Wire-protocol changes in `packages/gpu/src/gpu.pion` (`encode_pipeline*` / `encode_pass*`)
+//   must be kept in sync with `parsePipeline` / `parsePass` in this file.
 
 const PION_GPU_OK = 0;
 const E_UNSUPPORTED = -1;
@@ -930,11 +941,51 @@ export function attachGpuBridge(rt, opts = {}) {
     return depthFmt === FMT_DEPTH32_FLOAT ? gl.DEPTH_ATTACHMENT : gl.DEPTH_STENCIL_ATTACHMENT;
   }
 
-  function createWebGL2Context() {
+  let sharedGl = null;
+  let sharedCaps = null;
+  let sharedExtCBF = false;
+
+  function initGlCaps(gl) {
+    const extCBF = gl.getExtension("EXT_color_buffer_float");
+    const extCBHF = gl.getExtension("EXT_color_buffer_half_float");
+    gl.getExtension("OES_texture_float_linear");
+
+    let maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) | 0;
+    if (maxTex <= 0 || maxTex > MAX_TEXTURE_DIM) maxTex = MAX_TEXTURE_DIM;
+    const floatTargets = Boolean(extCBF || extCBHF);
+    const floatMsaa =
+      floatTargets &&
+      maxSamplesFor(gl, gl.RG16F) >= 4 &&
+      maxSamplesFor(gl, gl.RGBA16F) >= 4;
+    const msaa4x = maxSamplesFor(gl, gl.RGBA8) >= 4;
+    drainGlErrors(gl);
+
+    return {
+      extCBF: Boolean(extCBF),
+      caps: {
+        max_texture_dim: maxTex,
+        float_targets: floatTargets,
+        float_msaa: floatMsaa,
+        msaa_4x: msaa4x,
+        depth_resolve_4x: msaa4x,
+        bgra8_targets: false,
+      },
+    };
+  }
+
+  function acquireWebGL2Context() {
     if (typeof opts.createContext === "function") {
       const gl = opts.createContext();
-      return { gl: gl || null, owned: false };
+      if (!gl || gl.isContextLost()) return null;
+      const { extCBF, caps } = initGlCaps(gl);
+      return { gl, shared: false, extCBF, caps };
     }
+    if (sharedGl && !sharedGl.isContextLost()) {
+      return { gl: sharedGl, shared: true, extCBF: sharedExtCBF, caps: sharedCaps };
+    }
+    sharedGl = null;
+    sharedCaps = null;
+    sharedExtCBF = false;
     const ctxAttrs = {
       alpha: true,
       depth: false,
@@ -953,10 +1004,15 @@ export function attachGpuBridge(rt, opts = {}) {
       canvas.height = 1;
     }
     if (!canvas || typeof canvas.getContext !== "function") {
-      return { gl: null, owned: false };
+      return null;
     }
     const gl = canvas.getContext("webgl2", ctxAttrs);
-    return { gl: gl || null, owned: true };
+    if (!gl || gl.isContextLost()) return null;
+    const { extCBF, caps } = initGlCaps(gl);
+    sharedGl = gl;
+    sharedCaps = caps;
+    sharedExtCBF = extCBF;
+    return { gl, shared: true, extCBF, caps };
   }
 
   // ---- Object teardown ----
@@ -1063,7 +1119,8 @@ export function attachGpuBridge(rt, opts = {}) {
   function buildGlPipeline(dev, pd, errPtr) {
     const gl = dev.gl;
     if (gl.isContextLost()) {
-      return { rc: E_DEVICE_LOST, msg: "WebGL2 context lost" };
+      setErr(errPtr, "WebGL2 context lost");
+      return { rc: E_DEVICE_LOST };
     }
     if (!pd.glsl_vertex || !pd.glsl_fragment) {
       setErr(errPtr, "the webgl2 backend needs glsl_vertex and glsl_fragment");
@@ -1233,42 +1290,18 @@ export function attachGpuBridge(rt, opts = {}) {
     },
 
     pion_gpu_device_new(errPtr) {
-      const { gl, owned } = createWebGL2Context();
-      if (!gl || gl.isContextLost()) {
+      const ctx = acquireWebGL2Context();
+      if (!ctx) {
         return fail64(errPtr, E_UNSUPPORTED, "WebGL2 unavailable: failed to create WebGL2 context");
       }
-      const extCBF = gl.getExtension("EXT_color_buffer_float");
-      const extCBHF = gl.getExtension("EXT_color_buffer_half_float");
-      gl.getExtension("OES_texture_float_linear");
-
-      let maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) | 0;
-      if (maxTex <= 0 || maxTex > MAX_TEXTURE_DIM) maxTex = MAX_TEXTURE_DIM;
-      const floatTargets = Boolean(extCBF || extCBHF);
-      const floatMsaa =
-        floatTargets &&
-        maxSamplesFor(gl, gl.RG16F) >= 4 &&
-        maxSamplesFor(gl, gl.RGBA16F) >= 4;
-      const msaa4x = maxSamplesFor(gl, gl.RGBA8) >= 4;
-      drainGlErrors(gl);
-
       const dev = {
-        gl,
-        owned,
-        caps: {
-          max_texture_dim: maxTex,
-          float_targets: floatTargets,
-          float_msaa: floatMsaa,
-          msaa_4x: msaa4x,
-          depth_resolve_4x: msaa4x,
-          bgra8_targets: false,
-        },
+        gl: ctx.gl,
+        shared: ctx.shared,
+        extCBF: ctx.extCBF,
+        caps: ctx.caps,
       };
       const h = allocSlot(K_DEVICE, dev, 0);
       if (h < 0n) {
-        if (owned) {
-          const lose = gl.getExtension("WEBGL_lose_context");
-          if (lose) lose.loseContext();
-        }
         return fail64(errPtr, E_OUT_OF_MEMORY, "too many live GPU objects");
       }
       return h;
@@ -1294,9 +1327,8 @@ export function attachGpuBridge(rt, opts = {}) {
         }
       }
       freeSlot(di);
-      if (dev.owned && dev.gl && !dev.gl.isContextLost()) {
-        const lose = dev.gl.getExtension("WEBGL_lose_context");
-        if (lose) lose.loseContext();
+      if (!dev.shared && typeof opts.destroyContext === "function" && dev.gl) {
+        opts.destroyContext(dev.gl);
       }
       dev.gl = null;
     },
@@ -1421,28 +1453,26 @@ export function attachGpuBridge(rt, opts = {}) {
 
       const info = fmtGl(gl, fmt);
       const levels = mipmaps ? mipLevels(w, h) : 1;
-      let rawBytes;
-      if (len === 0) {
-        rawBytes = new Uint8Array(need);
-      } else {
-        sync();
-        rawBytes = u8.slice(dp, dp + len);
-      }
-      let uploadView;
-      if (info.type === gl.HALF_FLOAT) {
-        uploadView = new Uint16Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength >>> 1);
-      } else if (info.type === gl.FLOAT) {
-        uploadView = new Float32Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength >>> 2);
-      } else {
-        uploadView = rawBytes;
-      }
 
       const glTex = gl.createTexture();
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, glTex);
+      // WebGL2 texStorage2D guarantees zero-initialized storage, so len === 0 skips allocation & upload.
       gl.texStorage2D(gl.TEXTURE_2D, levels, info.ifmt, w, h);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, info.f, info.type, uploadView);
+      if (len > 0) {
+        sync();
+        const rawBytes = u8.slice(dp, dp + len);
+        let uploadView;
+        if (info.type === gl.HALF_FLOAT) {
+          uploadView = new Uint16Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength >>> 1);
+        } else if (info.type === gl.FLOAT) {
+          uploadView = new Float32Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength >>> 2);
+        } else {
+          uploadView = rawBytes;
+        }
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, info.f, info.type, uploadView);
+      }
       let rc = glStatus(gl, errPtr, "texture upload");
       if (rc === PION_GPU_OK && mipmaps) {
         gl.generateMipmap(gl.TEXTURE_2D);
@@ -2262,7 +2292,6 @@ export function attachGpuBridge(rt, opts = {}) {
       }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.finish();
       return glStatus(gl, errPtr, "render pass");
     },
 
@@ -2277,25 +2306,26 @@ export function attachGpuBridge(rt, opts = {}) {
       }
       const need = rt.w * rt.h * 4;
       const op = pNum(outPtr);
-      if (!op || Number(capBig) < need) {
+      sync();
+      if (!op || op < 0 || Number(capBig) < need || op + need > u8.length) {
         return fail(errPtr, E_INVALID_ARGUMENT, "output buffer is smaller than w * h * 4");
       }
       const gl = dev.gl;
       if (gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
 
-      const tmp = new Uint8Array(need);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rt.fbo);
       gl.readBuffer(gl.COLOR_ATTACHMENT0);
       gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
-      // Row 0 of the framebuffer is the top of the image (vertex shader negates gl_Position.y).
-      gl.readPixels(0, 0, rt.w, rt.h, gl.RGBA, gl.UNSIGNED_BYTE, tmp);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-      const rc = glStatus(gl, errPtr, "glReadPixels");
-      if (rc === PION_GPU_OK) {
-        sync();
-        u8.set(tmp, op);
+      try {
+        // Row 0 of the framebuffer is the top of the image (vertex shader negates gl_Position.y).
+        // WebGL2 dstOffset overload reads directly into wasm linear memory without temporary copies.
+        gl.readPixels(0, 0, rt.w, rt.h, gl.RGBA, gl.UNSIGNED_BYTE, u8, op);
+      } catch (e) {
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+        return fail(errPtr, E_OUT_OF_MEMORY, String(e && e.message ? e.message : e));
       }
-      return rc;
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      return glStatus(gl, errPtr, "glReadPixels");
     },
 
     pion_gpu_read_rgba16f(devH, rtH, outPtr, capBig, errPtr) {
@@ -2309,23 +2339,49 @@ export function attachGpuBridge(rt, opts = {}) {
       }
       const need = rt.w * rt.h * 8;
       const op = pNum(outPtr);
-      if (!op || Number(capBig) < need) {
+      sync();
+      if (!op || op < 0 || Number(capBig) < need || op + need > u8.length) {
         return fail(errPtr, E_INVALID_ARGUMENT, "output buffer is smaller than w * h * 8");
       }
       const gl = dev.gl;
       if (gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
 
-      const nFloats = rt.w * rt.h * 4;
-      const tmp = new Float32Array(nFloats);
+      const nElems = rt.w * rt.h * 4;
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rt.fbo);
       gl.readBuffer(gl.COLOR_ATTACHMENT0);
       gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
-      gl.readPixels(0, 0, rt.w, rt.h, gl.RGBA, gl.FLOAT, tmp);
+      const implType = gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE);
+      if (implType === gl.HALF_FLOAT || !dev.extCBF) {
+        let tmp16;
+        try {
+          tmp16 = new Uint16Array(nElems);
+          gl.readPixels(0, 0, rt.w, rt.h, gl.RGBA, gl.HALF_FLOAT, tmp16);
+        } catch (e) {
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+          return fail(errPtr, E_OUT_OF_MEMORY, String(e && e.message ? e.message : e));
+        }
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+        const rc = glStatus(gl, errPtr, "glReadPixels");
+        if (rc === PION_GPU_OK) {
+          sync();
+          u8.set(new Uint8Array(tmp16.buffer, tmp16.byteOffset, tmp16.byteLength), op);
+        }
+        return rc;
+      }
+
+      let tmp;
+      try {
+        tmp = new Float32Array(nElems);
+        gl.readPixels(0, 0, rt.w, rt.h, gl.RGBA, gl.FLOAT, tmp);
+      } catch (e) {
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+        return fail(errPtr, E_OUT_OF_MEMORY, String(e && e.message ? e.message : e));
+      }
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
       const rc = glStatus(gl, errPtr, "glReadPixels");
       if (rc === PION_GPU_OK) {
         sync();
-        for (let i = 0; i < nFloats; i++) {
+        for (let i = 0; i < nElems; i++) {
           const h16 = f32ToF16(tmp[i]);
           u8[op + i * 2] = h16 & 0xff;
           u8[op + i * 2 + 1] = (h16 >>> 8) & 0xff;
@@ -2343,6 +2399,15 @@ export function attachGpuBridge(rt, opts = {}) {
         if (slots[i].kind === K_DEVICE) {
           fns.pion_gpu_device_close(makeHandle(i));
         }
+      }
+      if (sharedGl) {
+        if (!sharedGl.isContextLost()) {
+          const lose = sharedGl.getExtension("WEBGL_lose_context");
+          if (lose) lose.loseContext();
+        }
+        sharedGl = null;
+        sharedCaps = null;
+        sharedExtCBF = false;
       }
       if (backendNamePtr !== 0n) {
         rt.freePtr(backendNamePtr);

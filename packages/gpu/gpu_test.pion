@@ -1191,3 +1191,42 @@ test "batch_pipelines_all_or_nothing" {
   expect_invalid_handle(dev.create_pipelines([descs[0]]), "batch after close")
   expect_invalid_handle(dev.create_pipelines([]), "empty batch after close")
 }
+
+fn frame_err(r : Result[Int64, GpuError]) -> String {
+  match r {
+    Ok(t) => panic("expected a refusal, got " + t.to_string())
+    Err(e) => {
+      match e {
+        InvalidArgument(m) => m
+        _ => panic("expected InvalidArgument, got " + e.message())
+      }
+    }
+  }
+}
+
+test "batch_frame_budget_limits" {
+  let mib = 1048576L
+  // A descriptor of exactly 64 MiB is accepted, one byte more is refused (named).
+  expect(batch_frame_add(4L, 0, 64L * mib) == Ok(4L + 4L + 64L * mib), "64 MiB descriptor")
+  expect(frame_err(batch_frame_add(4L, 3, 64L * mib + 1L)).starts_with("pipeline 3: "), "64 MiB + 1")
+  // The frame may reach exactly 256 MiB, never one byte more.
+  let before = 256L * mib - 104L // room for one more 100-byte descriptor and its length
+  expect(batch_frame_add(before, 1, 100L) == Ok(256L * mib), "exactly 256 MiB")
+  expect(frame_err(batch_frame_add(before, 2, 101L)).starts_with("pipeline 2: "), "256 MiB + 1")
+  // Sums past 2^31 (what a 32-bit total would wrap) are refused, not wrapped.
+  let mut total = 4L
+  let mut refused = -1
+  for i in 0..<256 {
+    match batch_frame_add(total, i, 8L * mib) {
+      Ok(t) => total = t
+      Err(_) => {
+        refused = i
+        break
+      }
+    }
+  }
+  expect(refused == 31, "256 x 8 MiB refused at descriptor 31, got " + refused.to_string())
+  expect(total <= 256L * mib, "accepted total within the limit")
+  expect(frame_err(batch_frame_add(2147483647L, 0, 16L)).length() > 0, "2^31 - 1 total")
+  expect(frame_err(batch_frame_add(4L, 0, 2147483648L)).length() > 0, "2^31 descriptor")
+}

@@ -1142,14 +1142,28 @@ pub fn Device::create_pipeline_with(
 /// Most pipelines one `create_pipelines` / `create_pipelines_with` call creates.
 pub let MAX_BATCH_PIPELINES : Int = 256
 
-// Frames serialized descriptors for `pion_gpu_pipelines_new`: `[u32 count]` then
-// `[u32 len][bytes]` per descriptor.
-fn frame_pipelines(blobs : Array[Bytes]) -> Bytes {
-  let mut total = 4
-  for b in blobs {
-    total = total + 4 + b.length()
+let MAX_DESC_BYTES : Int64 = 67108864L // 64 MiB, PION_GPU_MAX_DESC_BYTES
+
+let MAX_BATCH_BYTES : Int64 = 268435456L // 256 MiB, PION_GPU_MAX_BATCH_BYTES
+
+// The frame size of a batch after descriptor `index` (`len` bytes) is added to `total` (4, the
+// count, for an empty frame), in 64-bit arithmetic; `InvalidArgument` past either limit, so a
+// batch is refused before its frame is allocated.
+fn batch_frame_add(total : Int64, index : Int, len : Int64) -> Result[Int64, GpuError] {
+  if len > MAX_DESC_BYTES {
+    return Err(GpuError::InvalidArgument("pipeline " + index.to_string() + ": descriptor larger than 64 MiB"))
   }
-  let out = Bytes::new(total)
+  let t = total + 4L + len
+  if t > MAX_BATCH_BYTES {
+    return Err(GpuError::InvalidArgument("pipeline " + index.to_string() + ": batch larger than 256 MiB"))
+  }
+  Ok(t)
+}
+
+// Frames serialized descriptors for `pion_gpu_pipelines_new`: `[u32 count]` then
+// `[u32 len][bytes]` per descriptor. `total` is the size `batch_frame_add` accepted.
+fn frame_pipelines(blobs : Array[Bytes], total : Int64) -> Bytes {
+  let out = Bytes::new(total.to_int())
   out.write_i32_le(0, blobs.length())
   let mut at = 4
   for b in blobs {
@@ -1160,12 +1174,9 @@ fn frame_pipelines(blobs : Array[Bytes]) -> Bytes {
   out
 }
 
-fn create_pipelines_framed(dev : Device, blobs : Array[Bytes]) -> Result[Array[Pipeline], GpuError] {
+fn create_pipelines_framed(dev : Device, blobs : Array[Bytes], total : Int64) -> Result[Array[Pipeline], GpuError] {
   let n = blobs.length()
-  if n > MAX_BATCH_PIPELINES {
-    return Err(GpuError::InvalidArgument("too many pipelines in one batch (at most 256)"))
-  }
-  let frame = frame_pipelines(blobs)
+  let frame = frame_pipelines(blobs, total)
   let out = ptr_alloc((n * 8 + 8).to_int64())
   let failed = ptr_alloc(8L)
   let cell = ptr_alloc(8L)
@@ -1205,10 +1216,13 @@ pub fn Device::create_pipelines(self : Device, descs : Array[PipelineDesc]) -> R
     return Err(GpuError::InvalidArgument("too many pipelines in one batch (at most 256)"))
   }
   let blobs : Array[Bytes] = []
-  for d in descs {
-    blobs.push(encode_pipeline(d))
+  let mut total = 4L
+  for i, d in descs {
+    let b = encode_pipeline(d)
+    total = batch_frame_add(total, i, b.length().to_int64())?
+    blobs.push(b)
   }
-  create_pipelines_framed(self, blobs)
+  create_pipelines_framed(self, blobs, total)
 }
 
 /// `create_pipelines` where each pipeline has its own `PipelineOptions` (as
@@ -1221,11 +1235,14 @@ pub fn Device::create_pipelines_with(
     return Err(GpuError::InvalidArgument("too many pipelines in one batch (at most 256)"))
   }
   let blobs : Array[Bytes] = []
-  for it in items {
+  let mut total = 4L
+  for i, it in items {
     let (d, o) = it
-    blobs.push(encode_pipeline_with(d, Some(o)))
+    let b = encode_pipeline_with(d, Some(o))
+    total = batch_frame_add(total, i, b.length().to_int64())?
+    blobs.push(b)
   }
-  create_pipelines_framed(self, blobs)
+  create_pipelines_framed(self, blobs, total)
 }
 
 pub fn Device::destroy_pipeline(self : Device, pipe : Pipeline) -> Unit {

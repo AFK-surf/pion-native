@@ -2991,6 +2991,9 @@ static void test_batch_pipelines(void) {
     rc = make_pipes(dev, bad, 16, out, &failed, &err);
     CHECK_EQ(rc, fails[f].status);
     CHECK_EQ(failed, fails[f].at);
+    for (int i = 0; i < 16; i++) {
+      CHECK_EQ(out[i], 0x7777); /* nothing written on failure */
+    }
     char head[32];
     snprintf(head, sizeof head, "pipeline %d: ", fails[f].at);
     int named = err != NULL && !strncmp(err, head, strlen(head)) && strlen(err) > strlen(head);

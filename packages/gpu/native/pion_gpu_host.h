@@ -260,7 +260,30 @@ int64_t pion_gpu_texture_wrap(int64_t dev, const pion_gpu_host_texture *tex, cha
  *   with that macro; packages built through `pionc` do not receive that define and still link
  *   self-created device/queue/commit symbols.
  *
- * D3D11: defined when D3D11 adoption lands; this version refuses the D3D11 backend. */
+ * D3D11: `host_cmd` is an `ID3D11DeviceContext*` of the adopted device. This version accepts only
+ * the immediate context registered at adoption (compared by `IUnknown` identity); any other
+ * context fails with `PION_GPU_E_INVALID_ARGUMENT` without being touched. Calls that touch the
+ * immediate context (`pion_gpu_buffer_update` and `pion_gpu_render_pass_host`) must run on the
+ * thread that owns the immediate context (unlike Metal, where `pion_gpu_buffer_update` is
+ * thread-safe); all other calls touch only `ID3D11Device` and may run on any thread (the host
+ * device must not be created with `D3D11_CREATE_DEVICE_SINGLETHREADED`). `pion_gpu_buffer_update`
+ * is unaffected by host predication and leaves the host context's predication unchanged on return.
+ * A pass refused by validation never touches `host_cmd`. An accepted pass records its draws and
+ * resolves on `host_cmd` and returns with the context's pipeline state exactly as it was before
+ * the call (saved and restored with `SwapDeviceContextState`; requires `ID3D11Device1` /
+ * `ID3D11DeviceContext1`, otherwise `pion_gpu_device_adopt` returns `PION_GPU_E_UNSUPPORTED`).
+ * Queries the host has begun are not ended and include this pass's work. The bridge never calls
+ * `Flush`, `Present`, `Begin`/`End`, or `AcquireSync`/`ReleaseSync`; textures with
+ * `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX` must be acquired by the host across the call.
+ * `texture_wrap` / `rt_wrap` validate `ID3D11Texture2D` identity, owning device, `ArraySize == 1`,
+ * single-sample, dimensions, mip levels, non-typeless format (`RGBA8_UNORM`, `RGBA8_UNORM_SRGB`,
+ * `BGRA8_UNORM`, `RG16_FLOAT`, `RGBA16_FLOAT`, and `RGBA32_FLOAT` for `texture_wrap`),
+ * allowlisted `MiscFlags` (cube / tiled refused), bind flags, and `CheckFormatSupport`. Aliasing
+ * is detected by `IUnknown` identity on `ID3D11Texture2D` (two separate openings of a shared
+ * handle on the same device cannot be detected as aliases). `texture_new(mipmaps = 1)`,
+ * `generate_mipmaps`, `read_*`, and non-host `render_pass` return `PION_GPU_E_UNSUPPORTED`.
+ * Under `-DPION_GPU_HOST_ONLY`, self-created device paths and `D3D11CreateDevice` references are
+ * compiled out. */
 int pion_gpu_render_pass_host(int64_t dev, int64_t rt, const void *pass, int64_t len, void *host_cmd,
                               char **err);
 

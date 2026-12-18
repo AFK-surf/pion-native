@@ -136,7 +136,10 @@ to the static read-only v1 function table (not a resource handle), so a host ren
 need a link-time dependency on `packages/gpu`.
 
 - **`pion_gpu_device_adopt` / `pion_gpu_device_caps`**: borrows the host's `id<MTLDevice>`
-  (Metal; D3D11 and GLES3 host adoption are not implemented and return `Unsupported`) and returns a normal generation-checked `Device` handle.
+  (Metal) or `ID3D11Device*` + immediate `ID3D11DeviceContext*` (Direct3D 11, requiring D3D11.1
+  `ID3D11Device1` / `ID3D11DeviceContext1` and rejecting `D3D11_CREATE_DEVICE_SINGLETHREADED`;
+  GLES3 host adoption is not implemented and returns `Unsupported`) and returns a normal
+  generation-checked `Device` handle.
   `pion_gpu_device_caps` queries device limits and feature support (`max_texture_dim`, `msaa_4x`,
   `float_targets`, `float_msaa`, `depth_resolve_4x`, `bgra8_targets`) so hosts can choose
   fallbacks without probing. `pion_gpu_device_close` destroys bridge-owned objects and drops its
@@ -169,8 +172,14 @@ need a link-time dependency on `packages/gpu`.
     (`Depth32Float`); resolved depth (`depth_fmt != None && samples == 4`, Apple3+ / Mac2 GPUs)
     allocates `w * h * 4` bytes (`Depth32Float`).
 - **`pion_gpu_render_pass_host`**: validates and encodes a serialized pass into the host's own
-  `id<MTLCommandBuffer>` without committing or waiting (a refused or OOM pass encodes nothing).
-  `host_cmd` must belong to the adopted device, must retain its references (`retainedReferences`,
+  `id<MTLCommandBuffer>` (Metal) or adopted immediate `ID3D11DeviceContext*` (D3D11) without
+  committing, flushing, or waiting (a refused pass touches nothing). On D3D11, `host_cmd` must
+  match the adopted immediate context by `IUnknown` identity (deferred or foreign contexts return
+  `InvalidArgument`), and pipeline state is isolated with `SwapDeviceContextState` so the host's
+  exact state is restored on return; unlike Metal (where `buffer_update` is thread-safe),
+  D3D11 `buffer_update` and `render_pass_host` must run on the thread owning the immediate
+  context (all other calls use `ID3D11Device` only). On Metal, `host_cmd` must belong to the
+  adopted device, must retain its references (`retainedReferences`,
   not `commandBufferWithUnretainedReferences`), and must have no encoder currently open on it.
   If the host discards (does not commit) an encoded `host_cmd`, the target's contents are
   undefined and the next pass must clear; sampling a self-created target before its first pass
@@ -214,7 +223,7 @@ need a link-time dependency on `packages/gpu`.
 - **D3D11 differences vs Metal / GLES 3**:
   - `PointList` returns `Unsupported`; uniform buffers are capped at 64 KiB and slots `0..13`;
     fractional `polygon_offset_units` rounds to `INT` (and depth bias is disabled on `LineList`).
-  - Under 4x MSAA (`MultisampleEnable = TRUE`), `LineList` on FL 10_1+ uses quadrilateral line
+  - Under 4x MSAA (`MultisampleEnable = TRUE`), `LineList` uses quadrilateral line
     rasterization (~1.4 px wide) rather than 1 px multisampled lines.
   - For `mag = Linear` + `min = NearestMipmap*`, D3D11 and Metal switch between mag and min at
     LOD `0.0` (OpenGL ES switches at `0.5`), which only affects LOD in `(0, 0.5]`.
@@ -239,8 +248,12 @@ need a link-time dependency on `packages/gpu`.
 
 `native/pion_gpu_test.c` runs in Linux CI (llvmpipe, `-O2` / ASan+UBSan / TSan), macOS CI (Metal,
 `-O2` / ASan+UBSan / TSan), and Windows CI (WARP, `-O2`, covering the default feature level,
-`PION_GPU_D3D11_MAX_FL=10_0`, and `PION_GPU_D3D11_NO_COMPILER=1`), checking rendered frames byte
-by byte alongside handle safety, malformed descriptors and multi-threaded destroy / close races.
+`PION_GPU_D3D11_MAX_FL=10_0`, and `PION_GPU_D3D11_NO_COMPILER=1`), alongside
+`native/pion_gpu_host_test_d3d11.c` on Windows (default FL, `PION_GPU_D3D11_MAX_FL=10_0`, and
+`-DPION_GPU_HOST_ONLY`). `PION_GPU_TESTING`-only Windows environment knobs:
+`PION_GPU_D3D11_FORCE_WARP=1` (skip hardware adapter), `PION_GPU_D3D11_NO_WARP=1` (forbid WARP
+fallback so hardware runs cannot silently fall back), `PION_GPU_D3D11_MAX_FL=10_0` (cap feature
+level at `10_0`), and `PION_GPU_D3D11_NO_COMPILER=1` (simulate missing `d3dcompiler_47.dll`).
 `gpu_test.pion` runs in Linux and macOS CI (`pionc test` is not run in the Windows CI job). The
 v0.2 / v0.3 / v0.4 tests cover depth targets with raw and compare sampling, 4x
 MSAA depth resolve, polygon offset on coplanar quads, all six filters with generated mipmaps, HDR

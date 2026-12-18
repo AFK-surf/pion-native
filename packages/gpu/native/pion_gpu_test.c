@@ -3401,8 +3401,13 @@ static void test_host_caps_and_unsupported(int64_t dev, const char *backend) {
   drop_err(&err);
   CHECK_EQ(pion_gpu_rt_wrap(dev, &ht, PION_GPU_FMT_NONE, 1, &err), PION_GPU_E_UNSUPPORTED);
   drop_err(&err);
-  if (!strcmp(backend, "d3d11") || !strcmp(backend, "gles3")) {
+  if (!strcmp(backend, "gles3")) {
     pion_gpu_host_device hd = {(uint32_t)sizeof hd, PION_GPU_HOST_D3D11, &dummy, &dummy};
+    CHECK_EQ(pion_gpu_device_adopt(&hd, &err), PION_GPU_E_UNSUPPORTED);
+    CHECK(err != NULL && strlen(err) > 0);
+    drop_err(&err);
+  } else if (!strcmp(backend, "d3d11")) {
+    pion_gpu_host_device hd = {(uint32_t)sizeof hd, PION_GPU_HOST_METAL, &dummy, NULL};
     CHECK_EQ(pion_gpu_device_adopt(&hd, &err), PION_GPU_E_UNSUPPORTED);
     CHECK(err != NULL && strlen(err) > 0);
     drop_err(&err);
@@ -3411,7 +3416,7 @@ static void test_host_caps_and_unsupported(int64_t dev, const char *backend) {
 
 /* Cross-backend cbuffer 4x4 matrix packing check: uploads one column-major translation matrix
  * (+0.5, +0.5 in NDC) and asserts GLSL `M * v`, MSL `M * v` and HLSL `mul(M, v)` land at the
- * same top-right quadrant (fails immediately if D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR is dropped). */
+ * same top-right quadrant (guards against row-major packing, `mul(v, M)`, or transposed upload). */
 static void test_uniform_matrix_layout(int64_t dev) {
   static const char *vs_glsl =
       "#version 300 es\n"
@@ -3486,6 +3491,7 @@ static void test_uniform_matrix_layout(int64_t dev) {
 #if defined(PION_GPU_TESTING) && defined(_WIN32)
 int pion_gpu_test_d3d11_bound_objects(int64_t dev);
 int pion_gpu_test_d3d11_bind_stale(int64_t dev, int64_t buf);
+int pion_gpu_test_d3d11_adapter_info(int64_t dev, char *buf, size_t cap);
 #endif
 
 /* D3D11-specific validation: cbuffer slot > 13 refused, undeclared b/t/s registers refused,
@@ -3526,7 +3532,7 @@ static void test_d3d11_validation_and_clear_state(int64_t dev, const char *backe
         "VOut vs_color(VIn v) { VOut o; o.p = float4(v.p, 1.0); o.c = v.c * tint; return o; }\n"
         "float4 fs_color(VOut v) : SV_Target { return v.c; }\n";
     CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_INVALID_ARGUMENT);
-    CHECK(err != NULL && strstr(err, "b1") != NULL);
+    CHECK(err != NULL && strstr(err, "b1") != NULL && strstr(err, "Extra") != NULL);
     drop_err(&err);
   }
   {
@@ -3735,6 +3741,12 @@ static void test_d3d11_no_compiler(void) {
   unsigned char *px = read_rt(dev, rt, 8, 8);
   CHECK(px_near(px, 8, 4, 4, 64, 128, 191, 255, 1));
   free(px);
+  /* 4x color+depth clear-only pass also works without d3dcompiler_47.dll. */
+  ps.has_cd = 1, ps.cd = 1.0f;
+  CHECK_EQ(run_pass(dev, rt4, &ps, NULL, 0, &err), PION_GPU_OK);
+  px = read_rt(dev, rt4, 8, 8);
+  CHECK(px_near(px, 8, 4, 4, 64, 128, 191, 255, 1));
+  free(px);
   pion_gpu_rt_destroy(dev, rt4);
   pion_gpu_rt_destroy(dev, rt);
   pion_gpu_texture_destroy(dev, tex);
@@ -3788,6 +3800,10 @@ int main(void) {
   if (dev > 0) {
 #if defined(PION_GPU_TESTING) && defined(_WIN32)
     if (!strcmp(backend, "d3d11")) {
+      char info[384];
+      if (pion_gpu_test_d3d11_adapter_info(dev, info, sizeof info) == PION_GPU_OK) {
+        printf("gpu (d3d11): %s\n", info);
+      }
       CHECK_EQ(pion_gpu_test_d3d11_bound_objects(dev), 0);
     }
 #endif

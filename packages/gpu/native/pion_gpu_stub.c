@@ -83,3 +83,31 @@ int pgb_read_rgba16f(void *dev, void *rt, int w, int h, unsigned char *out, char
   (void)dev, (void)rt, (void)w, (void)h, (void)out, (void)err;
   return PION_GPU_E_UNSUPPORTED;
 }
+
+int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_caps *caps,
+                     char **err) {
+  (void)backend, (void)device, (void)context, (void)out, (void)caps;
+  pgb_set_err(err, "windows backend pending");
+  return PION_GPU_E_UNSUPPORTED;
+}
+
+int pgb_texture_wrap(void *dev, void *native_tex, int w, int h, int fmt, int levels, void **out,
+                     char **err) {
+  (void)dev, (void)native_tex, (void)w, (void)h, (void)fmt, (void)levels, (void)out, (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}
+
+int pgb_rt_wrap(void *dev, void *native_color, int w, int h, int fmt, int levels, int depth_fmt,
+                int samples, void **out, void **color, void **depth, int *sampleable, char **err) {
+  (void)dev, (void)native_color, (void)w, (void)h, (void)fmt, (void)levels, (void)depth_fmt,
+      (void)samples, (void)out, (void)color, (void)depth, (void)sampleable, (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}
+
+int pgb_textures_alias(void *a, void *b) { return a && a == b ? 1 : 0; }
+
+int pgb_render_pass_host(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *draws, int n,
+                         void *host_cmd, char **err) {
+  (void)dev, (void)rt, (void)pass, (void)draws, (void)n, (void)host_cmd, (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}

@@ -22,8 +22,11 @@
  * calling thread, which holds the device lock. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
+#include <TargetConditionals.h>
 
 #include "pion_gpu_backend.h"
+#include "pion_gpu_host.h"
 
 #include <dispatch/dispatch.h>
 #include <stdlib.h>
@@ -54,11 +57,14 @@ _Static_assert(PG_VERTEX_BUFFER_INDEX + PION_GPU_MAX_VERTEX_BUFFERS <= 31,
 @interface PGDevice : NSObject {
  @public
   id<MTLDevice> dev;
+#ifndef PION_GPU_HOST_ONLY
   id<MTLCommandQueue> queue;
+#endif
   /* MSL source -> library; `lib_order` least recently used first. Device lock only. */
   NSMutableDictionary<NSString *, PGLibEntry *> *libs;
   NSMutableArray<PGLibEntry *> *lib_order;
   size_t lib_bytes;
+  BOOL adopted;
 }
 @end
 @implementation PGDevice
@@ -69,20 +75,46 @@ _Static_assert(PG_VERTEX_BUFFER_INDEX + PION_GPU_MAX_VERTEX_BUFFERS <= 31,
 #include <stdatomic.h>
 static _Atomic long long g_test_msl_compiles;
 static _Atomic int g_test_cache_max = PG_LIB_CACHE_MAX;
+static _Atomic int g_test_fail_index_copy;
+static _Atomic int g_test_force_dev_mismatch;
+static _Atomic int g_test_last_color_load;
+static _Atomic int g_test_last_depth_load;
 long long pion_gpu_test_msl_compiles(void) { return atomic_load(&g_test_msl_compiles); }
 void pion_gpu_test_set_lib_cache_max(int n) {
   atomic_store(&g_test_cache_max, n > 0 && n <= PG_LIB_CACHE_MAX ? n : PG_LIB_CACHE_MAX);
 }
+void pion_gpu_test_fail_next_index_copy(void) { atomic_store(&g_test_fail_index_copy, 1); }
+void pion_gpu_test_force_device_mismatch(void) { atomic_store(&g_test_force_dev_mismatch, 1); }
+void pion_gpu_test_last_load_actions(int *color_load, int *depth_load) {
+  if (color_load) {
+    *color_load = atomic_load(&g_test_last_color_load);
+  }
+  if (depth_load) {
+    *depth_load = atomic_load(&g_test_last_depth_load);
+  }
+}
 #define PG_CACHE_MAX ((NSUInteger)atomic_load(&g_test_cache_max))
 #define PG_COUNT_COMPILE() ((void)atomic_fetch_add(&g_test_msl_compiles, 1))
+#define PG_TAKE_FAIL_INDEX_COPY() (atomic_exchange(&g_test_fail_index_copy, 0) != 0)
+#define PG_TAKE_FORCE_DEV_MISMATCH() (atomic_exchange(&g_test_force_dev_mismatch, 0) != 0)
+#define PG_RECORD_LOAD_ACTIONS(c_has, c_clear, d_has, d_clear)               \
+  do {                                                                       \
+    atomic_store(&g_test_last_color_load, (c_has) ? ((c_clear) ? 2 : 1) : 0); \
+    atomic_store(&g_test_last_depth_load, (d_has) ? ((d_clear) ? 2 : 1) : 0); \
+  } while (0)
 #else
 #define PG_CACHE_MAX ((NSUInteger)PG_LIB_CACHE_MAX)
 #define PG_COUNT_COMPILE() ((void)0)
+#define PG_TAKE_FAIL_INDEX_COPY() (0)
+#define PG_TAKE_FORCE_DEV_MISMATCH() (0)
+#define PG_RECORD_LOAD_ACTIONS(c_has, c_clear, d_has, d_clear) ((void)0)
 #endif
 
 @interface PGBuffer : NSObject {
  @public
   id<MTLBuffer> buf;
+  size_t len;
+  BOOL dirty_inflight;
 }
 @end
 @implementation PGBuffer
@@ -112,6 +144,8 @@ void pion_gpu_test_set_lib_cache_max(int n) {
   id<MTLTexture> depth;
   PGTexture *dtex;  /* sampleable depth: `depth` itself (1 sample) or its resolve target (4) */
   int w, h, samples;
+  BOOL color_uninit;
+  BOOL depth_uninit;
 }
 @end
 @implementation PGRenderTarget
@@ -150,6 +184,8 @@ static MTLPixelFormat color_format(int fmt) {
       return MTLPixelFormatRGBA16Float;
     case PION_GPU_FMT_RGBA32_FLOAT:
       return MTLPixelFormatRGBA32Float;
+    case PION_GPU_FMT_BGRA8_UNORM:
+      return MTLPixelFormatBGRA8Unorm;
     default:
       return MTLPixelFormatRGBA8Unorm;
   }
@@ -180,7 +216,8 @@ static MTLCompareFunction compare_fn(int c) {
   }
 }
 
-/* Commits and waits; a failed command buffer is a lost device. */
+#ifndef PION_GPU_HOST_ONLY
+/* Submits and waits; a failed command buffer is a lost device. */
 static int finish(id<MTLCommandBuffer> cb, char **err) {
   [cb commit];
   [cb waitUntilCompleted];
@@ -190,8 +227,26 @@ static int finish(id<MTLCommandBuffer> cb, char **err) {
   }
   return PION_GPU_OK;
 }
+#endif
+
+static BOOL depth_resolve_supported(id<MTLDevice> dev);
+
+static void fill_caps(id<MTLDevice> dev, pgb_caps *caps, BOOL adopted) {
+  int msaa4 = [dev supportsTextureSampleCount:4] ? 1 : 0;
+  caps->max_texture_dim = 16384;
+  caps->msaa_4x = msaa4;
+  caps->float_targets = 1;
+  caps->float_msaa = msaa4;
+  caps->depth_resolve_4x = (msaa4 && depth_resolve_supported(dev)) ? 1 : 0;
+  caps->bgra8_targets = adopted ? 1 : 0;
+}
 
 int pgb_device_new(void **out, pgb_caps *caps, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)out, (void)caps;
+  pgb_set_err(err, "self-created Metal devices are disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) {
@@ -207,9 +262,41 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
       pgb_set_err(err, "Metal unavailable: cannot create a command queue");
       return PION_GPU_E_UNSUPPORTED;
     }
-    caps->max_texture_dim = 16384;
-    caps->float_targets = 1;
-    caps->float_msaa = [dev supportsTextureSampleCount:4] ? 1 : 0;
+    d->adopted = NO;
+    fill_caps(dev, caps, NO);
+    *out = (__bridge_retained void *)d;
+    return PION_GPU_OK;
+  }
+#endif
+}
+
+/* Runtime protocol lookup avoids emitting `@protocol(MTLDevice)` / `@protocol(MTLCommandBuffer)`
+ * method-name tables (which contain `newCommandQueue` / `commit` strings) into the object file. */
+static BOOL conforms_named(id obj, const char *proto_name) {
+  Protocol *p = objc_getProtocol(proto_name);
+  return p != nil && [obj conformsToProtocol:p];
+}
+
+int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_caps *caps,
+                     char **err) {
+  (void)context;
+  if (backend != PION_GPU_HOST_METAL) {
+    pgb_set_err(err, "this build uses the metal backend");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  @autoreleasepool {
+    id obj = (__bridge id)device;
+    if (!conforms_named(obj, "MTLDevice")) {
+      pgb_set_err(err, "host device does not conform to MTLDevice");
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
+    id<MTLDevice> dev = (id<MTLDevice>)obj;
+    PGDevice *d = [PGDevice new];
+    d->dev = dev;
+    d->libs = [NSMutableDictionary new];
+    d->lib_order = [NSMutableArray new];
+    d->adopted = YES;
+    fill_caps(dev, caps, YES);
     *out = (__bridge_retained void *)d;
     return PION_GPU_OK;
   }
@@ -243,15 +330,39 @@ int pgb_buffer_new(void *dev, int usage, const void *data, size_t len, void **ou
     if (!b->buf) {
       return PION_GPU_E_OUT_OF_MEMORY;
     }
+    b->len = len;
+    b->dirty_inflight = NO;
     *out = (__bridge_retained void *)b;
     return PION_GPU_OK;
   }
 }
 
 int pgb_buffer_write(void *dev, void *buf, size_t offset, const void *data, size_t len) {
-  (void)dev;
+  PGDevice *d = (__bridge PGDevice *)dev;
   PGBuffer *b = (__bridge PGBuffer *)buf;
-  /* No pass is in flight: every pass completes before its call returns. */
+  if (d->adopted && b->dirty_inflight) {
+    /* The current MTLBuffer was bound in a host pass that may still be in flight: allocate a
+     * fresh buffer so the GPU reads the old contents untouched (retained by its command buffer). */
+    @autoreleasepool {
+      id<MTLBuffer> nb = [d->dev newBufferWithLength:b->len options:MTLResourceStorageModeShared];
+      if (!nb) {
+        return PION_GPU_E_OUT_OF_MEMORY;
+      }
+      if (offset > 0) {
+        memcpy(nb.contents, b->buf.contents, offset);
+      }
+      memcpy((unsigned char *)nb.contents + offset, data, len);
+      if (offset + len < b->len) {
+        memcpy((unsigned char *)nb.contents + offset + len,
+               (const unsigned char *)b->buf.contents + offset + len,
+               b->len - (offset + len));
+      }
+      b->buf = nb;
+      b->dirty_inflight = NO;
+    }
+    return PION_GPU_OK;
+  }
+  /* No pass is in flight: every sync pass completes before its call returns. */
   memcpy((unsigned char *)b->buf.contents + offset, data, len);
   return PION_GPU_OK;
 }
@@ -270,6 +381,56 @@ int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *d
                     char **err) {
   @autoreleasepool {
     PGDevice *d = (__bridge PGDevice *)dev;
+    size_t row = (size_t)w * (size_t)texel_size(fmt), total = row * (size_t)h;
+    if (d->adopted) {
+      if (mipmaps) {
+        pgb_set_err(err, "mipmapped texture upload is not supported on adopted devices");
+        return PION_GPU_E_UNSUPPORTED;
+      }
+      MTLTextureDescriptor *td =
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color_format(fmt)
+                                                             width:(NSUInteger)w
+                                                            height:(NSUInteger)h
+                                                         mipmapped:NO];
+#if TARGET_OS_OSX
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      /* Managed storage is deprecated from the macOS 27 SDK on, but still needed for discrete
+       * non-unified GPUs on older Macs. */
+      if (@available(macOS 10.15, *)) {
+        td.storageMode = d->dev.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+      } else {
+        td.storageMode = MTLStorageModeManaged;
+      }
+#pragma clang diagnostic pop
+#else
+      td.storageMode = MTLStorageModeShared;
+#endif
+      td.usage = MTLTextureUsageShaderRead;
+      PGTexture *t = [PGTexture new];
+      t->tex = [d->dev newTextureWithDescriptor:td];
+      if (!t->tex) {
+        return PION_GPU_E_OUT_OF_MEMORY;
+      }
+      void *zero = NULL;
+      if (!data) {
+        zero = calloc(1, total);
+        if (!zero) {
+          return PION_GPU_E_OUT_OF_MEMORY;
+        }
+        data = zero;
+      }
+      [t->tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
+                mipmapLevel:0
+                  withBytes:data
+                bytesPerRow:row];
+      free(zero);
+      *out = (__bridge_retained void *)t;
+      return PION_GPU_OK;
+    }
+#ifdef PION_GPU_HOST_ONLY
+    return PION_GPU_E_UNSUPPORTED;
+#else
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color_format(fmt)
                                                                                   width:(NSUInteger)w
                                                                                  height:(NSUInteger)h
@@ -281,7 +442,6 @@ int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *d
     if (!t->tex) {
       return PION_GPU_E_OUT_OF_MEMORY;
     }
-    size_t row = (size_t)w * (size_t)texel_size(fmt), total = row * (size_t)h;
     void *zero = NULL;
     if (!data) {
       zero = calloc(1, total);
@@ -316,6 +476,7 @@ int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *d
     }
     *out = (__bridge_retained void *)t;
     return PION_GPU_OK;
+#endif
   }
 }
 
@@ -328,6 +489,11 @@ void pgb_texture_free(void *dev, void *tex) {
 }
 
 int pgb_texture_generate_mipmaps(void *dev, void *tex, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)tex;
+  pgb_set_err(err, "generate_mipmaps is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   @autoreleasepool {
     PGDevice *d = (__bridge PGDevice *)dev;
     PGTexture *t = (__bridge PGTexture *)tex;
@@ -337,6 +503,106 @@ int pgb_texture_generate_mipmaps(void *dev, void *tex, char **err) {
     [blit endEncoding];
     return finish(cb, err);
   }
+#endif
+}
+
+static int validate_host_texture(PGDevice *d, void *native_tex, int w, int h, int fmt, int levels,
+                                 MTLTextureUsage req_usage, id<MTLTexture> *out_tex, char **err) {
+  id obj = (__bridge id)native_tex;
+  if (!conforms_named(obj, "MTLTexture")) {
+    pgb_set_err(err, "host texture does not conform to MTLTexture");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  id<MTLTexture> mt = (id<MTLTexture>)obj;
+  if (PG_TAKE_FORCE_DEV_MISMATCH() || mt.device != d->dev) {
+    pgb_set_err(err, "host texture belongs to a different Metal device");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if (mt.textureType != MTLTextureType2D || mt.sampleCount != 1) {
+    pgb_set_err(err, "host texture must be a single-sample 2D texture");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if (mt.storageMode == MTLStorageModeMemoryless) {
+    pgb_set_err(err, "host texture cannot use MTLStorageModeMemoryless");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if (@available(macOS 10.15, iOS 13.0, *)) {
+    if (mt.hazardTrackingMode == MTLHazardTrackingModeUntracked) {
+      pgb_set_err(err, "host texture cannot use MTLHazardTrackingModeUntracked");
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
+  }
+  if (mt.pixelFormat != color_format(fmt)) {
+    pgb_set_err(err, "host texture pixelFormat does not match fmt");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if ((int)mt.width != w || (int)mt.height != h) {
+    pgb_set_err(err, "host texture dimensions do not match w/h");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if ((int)mt.mipmapLevelCount != levels) {
+    pgb_set_err(err, "host texture mipmapLevelCount does not match levels");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if ((mt.usage & req_usage) != req_usage) {
+    pgb_set_err(err, req_usage == MTLTextureUsageRenderTarget
+                         ? "host texture lacks MTLTextureUsageRenderTarget"
+                         : "host texture lacks MTLTextureUsageShaderRead");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  *out_tex = mt;
+  return PION_GPU_OK;
+}
+
+int pgb_texture_wrap(void *dev, void *native_tex, int w, int h, int fmt, int levels, void **out,
+                     char **err) {
+  @autoreleasepool {
+    PGDevice *d = (__bridge PGDevice *)dev;
+    id<MTLTexture> mt = nil;
+    int rc = validate_host_texture(d, native_tex, w, h, fmt, levels, MTLTextureUsageShaderRead,
+                                   &mt, err);
+    if (rc != PION_GPU_OK) {
+      return rc;
+    }
+    PGTexture *t = [PGTexture new];
+    t->tex = mt;
+    *out = (__bridge_retained void *)t;
+    return PION_GPU_OK;
+  }
+}
+
+static id<MTLTexture> root_texture(id<MTLTexture> t) {
+  while (t.parentTexture != nil) {
+    t = t.parentTexture;
+  }
+  return t;
+}
+
+int pgb_textures_alias(void *a, void *b) {
+  if (!a || !b) {
+    return 0;
+  }
+  id<MTLTexture> ta = root_texture(((__bridge PGTexture *)a)->tex);
+  id<MTLTexture> tb = root_texture(((__bridge PGTexture *)b)->tex);
+  if (ta == tb) {
+    return 1;
+  }
+  if (ta.buffer != nil && ta.buffer == tb.buffer) {
+    uint64_t a0 = (uint64_t)ta.bufferOffset;
+    uint64_t a1 = a0 + (uint64_t)ta.bufferBytesPerRow * (uint64_t)ta.height;
+    uint64_t b0 = (uint64_t)tb.bufferOffset;
+    uint64_t b1 = b0 + (uint64_t)tb.bufferBytesPerRow * (uint64_t)tb.height;
+    if (a0 < b1 && b0 < a1) {
+      return 1;
+    }
+  }
+#if TARGET_OS_OSX || TARGET_OS_IOS
+  if (ta.iosurface != NULL && ta.iosurface == tb.iosurface &&
+      ta.iosurfacePlane == tb.iosurfacePlane) {
+    return 1;
+  }
+#endif
+  return 0;
 }
 
 static MTLSamplerAddressMode address_mode(int m) {
@@ -439,6 +705,68 @@ static BOOL depth_resolve_supported(id<MTLDevice> dev) {
   return NO;
 }
 
+static int setup_rt_attachments(PGDevice *d, PGRenderTarget *r, int w, int h, int color_fmt,
+                                int depth_fmt, int samples, char **err) {
+  if (samples > 1 && ![d->dev supportsTextureSampleCount:(NSUInteger)samples]) {
+    pgb_set_err(err, "this device does not support 4x multisampling");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  if (color_fmt != PION_GPU_FMT_NONE && samples > 1) {
+    MTLTextureDescriptor *md =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color_format(color_fmt)
+                                                           width:(NSUInteger)w
+                                                          height:(NSUInteger)h
+                                                       mipmapped:NO];
+    md.storageMode = MTLStorageModePrivate;
+    md.textureType = MTLTextureType2DMultisample;
+    md.sampleCount = (NSUInteger)samples;
+    md.usage = MTLTextureUsageRenderTarget;
+    r->msaa = [d->dev newTextureWithDescriptor:md];
+    if (!r->msaa) {
+      return PION_GPU_E_OUT_OF_MEMORY;
+    }
+  }
+  if (depth_fmt != PION_GPU_FMT_NONE) {
+    /* Both depth formats are Depth32Float here (24-bit depth is not on every Apple GPU). */
+    MTLTextureDescriptor *dd =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                           width:(NSUInteger)w
+                                                          height:(NSUInteger)h
+                                                       mipmapped:NO];
+    dd.storageMode = MTLStorageModePrivate;
+    dd.usage = MTLTextureUsageRenderTarget;
+    if (samples > 1) {
+      dd.textureType = MTLTextureType2DMultisample;
+      dd.sampleCount = (NSUInteger)samples;
+    } else {
+      dd.usage |= MTLTextureUsageShaderRead;
+    }
+    r->depth = [d->dev newTextureWithDescriptor:dd];
+    if (!r->depth) {
+      return PION_GPU_E_OUT_OF_MEMORY;
+    }
+    if (samples == 1) {
+      r->dtex = [PGTexture new];
+      r->dtex->tex = r->depth;
+    } else if (depth_resolve_supported(d->dev)) {
+      /* A single-sample texture every pass resolves the multisampled depth into. */
+      MTLTextureDescriptor *rd =
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                             width:(NSUInteger)w
+                                                            height:(NSUInteger)h
+                                                         mipmapped:NO];
+      rd.storageMode = MTLStorageModePrivate;
+      rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      r->dtex = [PGTexture new];
+      r->dtex->tex = [d->dev newTextureWithDescriptor:rd];
+      if (!r->dtex->tex) {
+        return PION_GPU_E_OUT_OF_MEMORY;
+      }
+    }
+  }
+  return PION_GPU_OK;
+}
+
 int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int mipmaps, void **out,
                void **color, void **depth, char **err) {
   @autoreleasepool {
@@ -463,68 +791,62 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int
       if (!r->color->tex) {
         return PION_GPU_E_OUT_OF_MEMORY;
       }
-      if (samples > 1) {
-        MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color_format(fmt)
-                                                                                      width:(NSUInteger)w
-                                                                                     height:(NSUInteger)h
-                                                                                  mipmapped:NO];
-        md.storageMode = MTLStorageModePrivate;
-        md.textureType = MTLTextureType2DMultisample;
-        md.sampleCount = (NSUInteger)samples;
-        md.usage = MTLTextureUsageRenderTarget;
-        r->msaa = [d->dev newTextureWithDescriptor:md];
-        if (!r->msaa) {
-          return PION_GPU_E_OUT_OF_MEMORY;
-        }
-      }
     }
-    if (depth_fmt != PION_GPU_FMT_NONE) {
-      /* Both depth formats are Depth32Float here (24-bit depth is not on every Apple GPU). */
-      MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
-                                                                                    width:(NSUInteger)w
-                                                                                   height:(NSUInteger)h
-                                                                                mipmapped:NO];
-      dd.storageMode = MTLStorageModePrivate;
-      dd.usage = MTLTextureUsageRenderTarget;
-      if (samples > 1) {
-        dd.textureType = MTLTextureType2DMultisample;
-        dd.sampleCount = (NSUInteger)samples;
-      } else {
-        dd.usage |= MTLTextureUsageShaderRead;
-      }
-      r->depth = [d->dev newTextureWithDescriptor:dd];
-      if (!r->depth) {
-        return PION_GPU_E_OUT_OF_MEMORY;
-      }
-      if (samples == 1) {
-        r->dtex = [PGTexture new];
-        r->dtex->tex = r->depth;
-      } else if (depth_resolve_supported(d->dev)) {
-        /* A single-sample texture every pass resolves the multisampled depth into. */
-        MTLTextureDescriptor *rd =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
-                                                               width:(NSUInteger)w
-                                                              height:(NSUInteger)h
-                                                           mipmapped:NO];
-        rd.storageMode = MTLStorageModePrivate;
-        rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        r->dtex = [PGTexture new];
-        r->dtex->tex = [d->dev newTextureWithDescriptor:rd];
-        if (!r->dtex->tex) {
-          return PION_GPU_E_OUT_OF_MEMORY;
-        }
-      }
-    }
-    /* Clear to zero (depth to 1) so a new target never shows earlier memory. */
-    id<MTLCommandBuffer> cb = [d->queue commandBuffer];
-    id<MTLRenderCommandEncoder> enc =
-        [cb renderCommandEncoderWithDescriptor:pass_desc(r, YES, MTLClearColorMake(0, 0, 0, 0), YES, 1.0)];
-    [enc endEncoding];
-    int rc = finish(cb, err);
+    int rc = setup_rt_attachments(d, r, w, h, fmt, depth_fmt, samples, err);
     if (rc != PION_GPU_OK) {
       return rc;
     }
+    if (d->adopted) {
+      /* Adopted devices have no command queue: force a clear on the first pass instead. */
+      r->color_uninit = r->color != nil ? YES : NO;
+      r->depth_uninit = r->depth != nil ? YES : NO;
+    }
+#ifndef PION_GPU_HOST_ONLY
+    else {
+      /* Clear to zero (depth to 1) so a new target never shows earlier memory. */
+      id<MTLCommandBuffer> cb = [d->queue commandBuffer];
+      id<MTLRenderCommandEncoder> enc =
+          [cb renderCommandEncoderWithDescriptor:pass_desc(r, YES, MTLClearColorMake(0, 0, 0, 0), YES, 1.0)];
+      [enc endEncoding];
+      rc = finish(cb, err);
+      if (rc != PION_GPU_OK) {
+        return rc;
+      }
+    }
+#endif
     *color = r->color ? (__bridge void *)r->color : NULL; /* owned by the render target */
+    *depth = r->dtex ? (__bridge void *)r->dtex : NULL;
+    *out = (__bridge_retained void *)r;
+    return PION_GPU_OK;
+  }
+}
+
+int pgb_rt_wrap(void *dev, void *native_color, int w, int h, int fmt, int levels, int depth_fmt,
+                int samples, void **out, void **color, void **depth, int *sampleable, char **err) {
+  @autoreleasepool {
+    PGDevice *d = (__bridge PGDevice *)dev;
+    id<MTLTexture> mt = nil;
+    int rc = validate_host_texture(d, native_color, w, h, fmt, levels, MTLTextureUsageRenderTarget,
+                                   &mt, err);
+    if (rc != PION_GPU_OK) {
+      return rc;
+    }
+    PGRenderTarget *r = [PGRenderTarget new];
+    r->w = w;
+    r->h = h;
+    r->samples = samples;
+    r->color = [PGTexture new];
+    r->color->tex = mt;
+    rc = setup_rt_attachments(d, r, w, h, fmt, depth_fmt, samples, err);
+    if (rc != PION_GPU_OK) {
+      return rc;
+    }
+    /* Wrapped targets enforce explicit clears for any internal MSAA/depth attachments in the
+     * core, so `color_uninit` / `depth_uninit` apply only to self-created targets. */
+    r->color_uninit = NO;
+    r->depth_uninit = NO;
+    *sampleable = (mt.usage & MTLTextureUsageShaderRead) != 0 ? 1 : 0;
+    *color = (__bridge void *)r->color;
     *depth = r->dtex ? (__bridge void *)r->dtex : NULL;
     *out = (__bridge_retained void *)r;
     return PION_GPU_OK;
@@ -951,89 +1273,178 @@ void pgb_pipeline_free(void *dev, void *pipe) {
 
 /* ---- Render pass ---- */
 
+static int encode_render_pass(PGDevice *d, PGRenderTarget *r, id<MTLCommandBuffer> cb,
+                              const pgb_pass *pass, const pgb_draw *draws, int n,
+                              BOOL mark_inflight, char **err) {
+  /* First pass: build every 4-byte-aligned copy needed for misaligned u16 index ranges BEFORE
+   * opening the render encoder or mutating any state, so an OOM encodes nothing into `cb`. */
+  NSMutableDictionary<NSNumber *, id<MTLBuffer>> *aligned_ibs = nil;
+  for (int i = 0; i < n; i++) {
+    const pgb_draw *dr = &draws[i];
+    if (dr->count == 0 || dr->instance_count == 0 || (dr->has_scissor && (dr->sw == 0 || dr->sh == 0)) ||
+        !dr->index_buffer) {
+      continue;
+    }
+    NSUInteger isz = dr->index_is_u32 ? 4 : 2;
+    NSUInteger off = (NSUInteger)dr->first * isz;
+    if (off % 4 != 0) {
+      if (PG_TAKE_FAIL_INDEX_COPY()) {
+        return PION_GPU_E_OUT_OF_MEMORY;
+      }
+      id<MTLBuffer> src = ((__bridge PGBuffer *)dr->index_buffer)->buf;
+      id<MTLBuffer> copy = [d->dev newBufferWithBytes:(const unsigned char *)src.contents + off
+                                               length:(NSUInteger)dr->count * isz
+                                              options:MTLResourceStorageModeShared];
+      if (!copy) {
+        return PION_GPU_E_OUT_OF_MEMORY;
+      }
+      if (!aligned_ibs) {
+        aligned_ibs = [NSMutableDictionary new];
+      }
+      aligned_ibs[@(i)] = copy;
+    }
+  }
+
+  BOOL clear_c = pass->has_clear_color || r->color_uninit;
+  MTLClearColor cc = pass->has_clear_color
+                         ? MTLClearColorMake(pass->clear_color[0], pass->clear_color[1],
+                                             pass->clear_color[2], pass->clear_color[3])
+                         : MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+  BOOL clear_d = pass->has_clear_depth || r->depth_uninit;
+  double cd = pass->has_clear_depth ? pass->clear_depth : 1.0;
+  id<MTLRenderCommandEncoder> enc =
+      [cb renderCommandEncoderWithDescriptor:pass_desc(r, clear_c, cc, clear_d, cd)];
+  if (!enc) {
+    pgb_set_err(err, "failed to create Metal render command encoder (host_cmd may already have an active encoder)");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  PG_RECORD_LOAD_ACTIONS(r->color != nil, clear_c, r->depth != nil, clear_d);
+  [enc setViewport:(MTLViewport){pass->vx, pass->vy, pass->vw, pass->vh, 0.0, 1.0}];
+  MTLScissorRect full = {0, 0, (NSUInteger)r->w, (NSUInteger)r->h};
+  PGPipeline *cur = nil;
+  for (int i = 0; i < n; i++) {
+    const pgb_draw *dr = &draws[i];
+    if (dr->count == 0 || dr->instance_count == 0 || (dr->has_scissor && (dr->sw == 0 || dr->sh == 0))) {
+      continue;
+    }
+    PGPipeline *p = (__bridge PGPipeline *)dr->pipeline;
+    if (p != cur) {
+      [enc setRenderPipelineState:p->pso];
+      [enc setDepthStencilState:p->dss];
+      [enc setCullMode:p->cull];
+      [enc setFrontFacingWinding:p->winding];
+      [enc setDepthBias:p->bias slopeScale:p->slope clamp:0.0f];
+      cur = p;
+    }
+    [enc setScissorRect:dr->has_scissor ? (MTLScissorRect){(NSUInteger)dr->sx, (NSUInteger)dr->sy,
+                                                           (NSUInteger)dr->sw, (NSUInteger)dr->sh}
+                                        : full];
+    for (int k = 0; k < dr->n_vertex_buffers; k++) {
+      PGBuffer *vb = (__bridge PGBuffer *)dr->vertex_buffers[k];
+      if (mark_inflight) {
+        vb->dirty_inflight = YES;
+      }
+      [enc setVertexBuffer:vb->buf
+                    offset:0
+                   atIndex:(NSUInteger)(PG_VERTEX_BUFFER_INDEX + k)];
+    }
+    for (int u = 0; u < dr->n_uniforms; u++) {
+      PGBuffer *ub = (__bridge PGBuffer *)dr->uniform_buffer[u];
+      if (mark_inflight) {
+        ub->dirty_inflight = YES;
+      }
+      [enc setVertexBuffer:ub->buf offset:0 atIndex:(NSUInteger)dr->uniform_slot[u]];
+      [enc setFragmentBuffer:ub->buf offset:0 atIndex:(NSUInteger)dr->uniform_slot[u]];
+    }
+    for (int t = 0; t < dr->n_textures; t++) {
+      id<MTLTexture> tx = ((__bridge PGTexture *)dr->textures[t].texture)->tex;
+      id<MTLSamplerState> sm = ((__bridge PGSampler *)dr->textures[t].sampler)->state;
+      [enc setVertexTexture:tx atIndex:(NSUInteger)dr->textures[t].tex_slot];
+      [enc setFragmentTexture:tx atIndex:(NSUInteger)dr->textures[t].tex_slot];
+      [enc setVertexSamplerState:sm atIndex:(NSUInteger)dr->textures[t].samp_slot];
+      [enc setFragmentSamplerState:sm atIndex:(NSUInteger)dr->textures[t].samp_slot];
+    }
+    if (dr->index_buffer) {
+      PGBuffer *ib_obj = (__bridge PGBuffer *)dr->index_buffer;
+      id<MTLBuffer> copy = aligned_ibs ? aligned_ibs[@(i)] : nil;
+      id<MTLBuffer> ib = copy ? copy : ib_obj->buf;
+      NSUInteger isz = dr->index_is_u32 ? 4 : 2;
+      NSUInteger off = copy ? 0 : (NSUInteger)dr->first * isz;
+      if (!copy && mark_inflight) {
+        ib_obj->dirty_inflight = YES;
+      }
+      [enc drawIndexedPrimitives:cur->prim
+                      indexCount:(NSUInteger)dr->count
+                       indexType:dr->index_is_u32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+                     indexBuffer:ib
+               indexBufferOffset:off
+                   instanceCount:(NSUInteger)dr->instance_count];
+    } else {
+      [enc drawPrimitives:cur->prim
+              vertexStart:(NSUInteger)dr->first
+              vertexCount:(NSUInteger)dr->count
+            instanceCount:(NSUInteger)dr->instance_count];
+    }
+  }
+  [enc endEncoding];
+  r->color_uninit = NO;
+  r->depth_uninit = NO;
+  return PION_GPU_OK;
+}
+
 int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *draws, int n,
                     char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)rtp, (void)pass, (void)draws, (void)n;
+  pgb_set_err(err, "synchronous render_pass is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   @autoreleasepool {
     PGDevice *d = (__bridge PGDevice *)dev;
     PGRenderTarget *r = (__bridge PGRenderTarget *)rtp;
-    MTLClearColor cc = MTLClearColorMake(pass->clear_color[0], pass->clear_color[1],
-                                         pass->clear_color[2], pass->clear_color[3]);
     id<MTLCommandBuffer> cb = [d->queue commandBuffer];
-    id<MTLRenderCommandEncoder> enc =
-        [cb renderCommandEncoderWithDescriptor:pass_desc(r, pass->has_clear_color ? YES : NO, cc,
-                                                         pass->has_clear_depth ? YES : NO,
-                                                         pass->clear_depth)];
-    [enc setViewport:(MTLViewport){pass->vx, pass->vy, pass->vw, pass->vh, 0.0, 1.0}];
-    MTLScissorRect full = {0, 0, (NSUInteger)r->w, (NSUInteger)r->h};
-    PGPipeline *cur = nil;
-    for (int i = 0; i < n; i++) {
-      const pgb_draw *dr = &draws[i];
-      if (dr->count == 0 || dr->instance_count == 0 || (dr->has_scissor && (dr->sw == 0 || dr->sh == 0))) {
-        continue;
-      }
-      PGPipeline *p = (__bridge PGPipeline *)dr->pipeline;
-      if (p != cur) {
-        [enc setRenderPipelineState:p->pso];
-        [enc setDepthStencilState:p->dss];
-        [enc setCullMode:p->cull];
-        [enc setFrontFacingWinding:p->winding];
-        [enc setDepthBias:p->bias slopeScale:p->slope clamp:0.0f];
-        cur = p;
-      }
-      [enc setScissorRect:dr->has_scissor ? (MTLScissorRect){(NSUInteger)dr->sx, (NSUInteger)dr->sy,
-                                                             (NSUInteger)dr->sw, (NSUInteger)dr->sh}
-                                          : full];
-      for (int k = 0; k < dr->n_vertex_buffers; k++) {
-        [enc setVertexBuffer:((__bridge PGBuffer *)dr->vertex_buffers[k])->buf
-                      offset:0
-                     atIndex:(NSUInteger)(PG_VERTEX_BUFFER_INDEX + k)];
-      }
-      for (int u = 0; u < dr->n_uniforms; u++) {
-        id<MTLBuffer> b = ((__bridge PGBuffer *)dr->uniform_buffer[u])->buf;
-        [enc setVertexBuffer:b offset:0 atIndex:(NSUInteger)dr->uniform_slot[u]];
-        [enc setFragmentBuffer:b offset:0 atIndex:(NSUInteger)dr->uniform_slot[u]];
-      }
-      for (int t = 0; t < dr->n_textures; t++) {
-        id<MTLTexture> tx = ((__bridge PGTexture *)dr->textures[t].texture)->tex;
-        id<MTLSamplerState> sm = ((__bridge PGSampler *)dr->textures[t].sampler)->state;
-        [enc setVertexTexture:tx atIndex:(NSUInteger)dr->textures[t].tex_slot];
-        [enc setFragmentTexture:tx atIndex:(NSUInteger)dr->textures[t].tex_slot];
-        [enc setVertexSamplerState:sm atIndex:(NSUInteger)dr->textures[t].samp_slot];
-        [enc setFragmentSamplerState:sm atIndex:(NSUInteger)dr->textures[t].samp_slot];
-      }
-      if (dr->index_buffer) {
-        id<MTLBuffer> ib = ((__bridge PGBuffer *)dr->index_buffer)->buf;
-        NSUInteger isz = dr->index_is_u32 ? 4 : 2;
-        NSUInteger off = (NSUInteger)dr->first * isz;
-        if (off % 4 != 0) {
-          /* Index buffer offsets must be 4-byte aligned: draw from a copy of the range. */
-          ib = [d->dev newBufferWithBytes:(const unsigned char *)ib.contents + off
-                                   length:(NSUInteger)dr->count * isz
-                                  options:MTLResourceStorageModeShared];
-          if (!ib) {
-            [enc endEncoding];
-            return PION_GPU_E_OUT_OF_MEMORY;
-          }
-          off = 0;
-        }
-        [enc drawIndexedPrimitives:cur->prim
-                        indexCount:(NSUInteger)dr->count
-                         indexType:dr->index_is_u32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
-                       indexBuffer:ib
-                 indexBufferOffset:off
-                     instanceCount:(NSUInteger)dr->instance_count];
-      } else {
-        [enc drawPrimitives:cur->prim
-                vertexStart:(NSUInteger)dr->first
-                vertexCount:(NSUInteger)dr->count
-              instanceCount:(NSUInteger)dr->instance_count];
-      }
+    int rc = encode_render_pass(d, r, cb, pass, draws, n, NO, err);
+    if (rc != PION_GPU_OK) {
+      return rc;
     }
-    [enc endEncoding];
     return finish(cb, err);
+  }
+#endif
+}
+
+int pgb_render_pass_host(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *draws, int n,
+                         void *host_cmd, char **err) {
+  if (!host_cmd) {
+    pgb_set_err(err, "host_cmd must be a non-NULL MTLCommandBuffer");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  @autoreleasepool {
+    PGDevice *d = (__bridge PGDevice *)dev;
+    PGRenderTarget *r = (__bridge PGRenderTarget *)rtp;
+    id obj = (__bridge id)host_cmd;
+    if (!conforms_named(obj, "MTLCommandBuffer")) {
+      pgb_set_err(err, "host_cmd does not conform to MTLCommandBuffer");
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)obj;
+    if (PG_TAKE_FORCE_DEV_MISMATCH() || cb.device != d->dev) {
+      pgb_set_err(err, "host_cmd belongs to a different Metal device");
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
+    if (!cb.retainedReferences) {
+      pgb_set_err(err, "host_cmd must retain its references");
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
+    MTLCommandBufferStatus st = cb.status;
+    if (st != MTLCommandBufferStatusNotEnqueued && st != MTLCommandBufferStatusEnqueued) {
+      pgb_set_err(err, "host_cmd is not open for encoding");
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
+    return encode_render_pass(d, r, cb, pass, draws, n, YES, err);
   }
 }
 
+#ifndef PION_GPU_HOST_ONLY
 /* Top-down copy of the color texture's level 0, `bpp` bytes per pixel. */
 static int read_color(void *dev, void *rtp, int w, int h, int bpp, unsigned char *out, char **err) {
   @autoreleasepool {
@@ -1065,11 +1476,24 @@ static int read_color(void *dev, void *rtp, int w, int h, int bpp, unsigned char
     return PION_GPU_OK;
   }
 }
+#endif
 
 int pgb_read_rgba8(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)rtp, (void)w, (void)h, (void)out;
+  pgb_set_err(err, "readback is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   return read_color(dev, rtp, w, h, 4, out, err);
+#endif
 }
 
 int pgb_read_rgba16f(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)rtp, (void)w, (void)h, (void)out;
+  pgb_set_err(err, "readback is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   return read_color(dev, rtp, w, h, 8, out, err);
+#endif
 }

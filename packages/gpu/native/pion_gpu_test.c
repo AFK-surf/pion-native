@@ -13,6 +13,7 @@
 #endif
 
 #include "pion_gpu.h"
+#include "pion_gpu_host.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -468,6 +469,49 @@ static void test_args_before_device(void) {
            PION_GPU_E_INVALID_ARGUMENT);
   CHECK_EQ(pion_gpu_rt_new_ex(0, 4, 4, PION_GPU_FMT_RGBA32_FLOAT, PION_GPU_FMT_NONE, 1, 0, NULL),
            PION_GPU_E_INVALID_ARGUMENT);
+  /* BGRA8_UNORM is host-wrapped only (never uploaded or self-created). */
+  CHECK_EQ(pion_gpu_texture_new(0, 4, 4, PION_GPU_FMT_BGRA8_UNORM, 0, NULL, 0, NULL),
+           PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_rt_new(0, 4, 4, PION_GPU_FMT_BGRA8_UNORM, 0, 1, NULL),
+           PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_rt_new_ex(0, 4, 4, PION_GPU_FMT_BGRA8_UNORM, PION_GPU_FMT_NONE, 1, 0, NULL),
+           PION_GPU_E_INVALID_ARGUMENT);
+  /* Host adoption table & argument checks before device. */
+  const pion_gpu_host_api *api = pion_gpu_host_api_v1();
+  CHECK(api != NULL && api->struct_size == sizeof *api && api->version == PION_GPU_HOST_API_VERSION);
+  CHECK(api->backend_name && api->free && api->device_adopt && api->device_caps &&
+        api->device_close && api->buffer_new && api->buffer_update && api->buffer_destroy &&
+        api->texture_new && api->texture_wrap && api->texture_destroy && api->sampler_new &&
+        api->sampler_destroy && api->rt_new_ex && api->rt_wrap && api->rt_texture &&
+        api->rt_depth_texture && api->rt_size && api->rt_destroy && api->pipeline_new &&
+        api->pipelines_new && api->pipeline_destroy && api->render_pass_host);
+  CHECK_EQ(pion_gpu_device_caps(0, NULL, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_host_caps caps = {PION_GPU_HOST_CAPS_V1_SIZE - 1, 0, 0, 0, 0, 0, 0};
+  CHECK_EQ(pion_gpu_device_caps(0, &caps, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  caps.struct_size = PION_GPU_HOST_CAPS_V1_SIZE;
+  CHECK_EQ(pion_gpu_device_caps(0, &caps, NULL), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_device_adopt(NULL, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  int dummy = 0;
+  pion_gpu_host_device hd = {(uint32_t)sizeof hd - 1, PION_GPU_HOST_METAL, &dummy, NULL};
+  CHECK_EQ(pion_gpu_device_adopt(&hd, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  hd.struct_size = (uint32_t)sizeof hd;
+  hd.backend = 99;
+  CHECK_EQ(pion_gpu_device_adopt(&hd, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  hd.backend = PION_GPU_HOST_METAL;
+  hd.device = NULL;
+  CHECK_EQ(pion_gpu_device_adopt(&hd, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  hd.device = &dummy;
+  hd.context = &dummy;
+  CHECK_EQ(pion_gpu_device_adopt(&hd, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  hd.backend = PION_GPU_HOST_D3D11;
+  hd.context = NULL;
+  CHECK_EQ(pion_gpu_device_adopt(&hd, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_host_texture ht = {(uint32_t)sizeof ht, &dummy, 4, 4, PION_GPU_FMT_BGRA8_UNORM, 1};
+  CHECK_EQ(pion_gpu_texture_wrap(0, NULL, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_texture_wrap(0, &ht, NULL), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_rt_wrap(0, NULL, PION_GPU_FMT_NONE, 1, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_rt_wrap(0, &ht, PION_GPU_FMT_NONE, 1, NULL), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_render_pass_host(0, 0, NULL, 0, NULL, NULL), PION_GPU_E_INVALID_ARGUMENT);
   CHECK_EQ(pion_gpu_rt_new(0, 4, 4, PION_GPU_FMT_RGBA32_FLOAT, 0, 1, NULL), PION_GPU_E_INVALID_ARGUMENT);
   CHECK_EQ(pion_gpu_rt_new(0, 4, 4, PION_GPU_FMT_NONE, 1, 1, NULL), PION_GPU_E_INVALID_ARGUMENT);
   CHECK_EQ(pion_gpu_rt_new_ex(0, 4, 4, PION_GPU_FMT_NONE, PION_GPU_FMT_DEPTH24_STENCIL8, 1, 0, NULL),

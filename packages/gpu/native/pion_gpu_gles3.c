@@ -582,6 +582,9 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
       ext_supported("GL_EXT_color_buffer_float") || ext_supported("GL_EXT_color_buffer_half_float");
   caps->float_msaa = caps->float_targets && max_samples_for(GL_RG16F) >= 4 &&
                      max_samples_for(GL_RGBA16F) >= 4;
+  caps->msaa_4x = max_samples_for(GL_RGBA8) >= 4 ? 1 : 0;
+  caps->depth_resolve_4x = caps->msaa_4x;
+  caps->bgra8_targets = 0;
   drain_gl_errors();
   if (pgb_leave(d) != PION_GPU_OK) {
     pgb_device_free(d);
@@ -1501,6 +1504,39 @@ int pgb_read_rgba16f(void *dev, void *rtp, int w, int h, unsigned char *out, cha
   }
   free(tmp);
   return rc;
+}
+
+/* ---- Host device adoption (not implemented for GLES3) ---- */
+
+int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_caps *caps,
+                     char **err) {
+  (void)backend, (void)device, (void)context, (void)out, (void)caps;
+  pgb_set_err(err, "host device adoption is not supported on the gles3 backend");
+  return PION_GPU_E_UNSUPPORTED;
+}
+
+int pgb_texture_wrap(void *dev, void *native_tex, int w, int h, int fmt, int levels, void **out,
+                     char **err) {
+  (void)dev, (void)native_tex, (void)w, (void)h, (void)fmt, (void)levels, (void)out;
+  pgb_set_err(err, "host texture wrapping is not supported on the gles3 backend");
+  return PION_GPU_E_UNSUPPORTED;
+}
+
+int pgb_rt_wrap(void *dev, void *native_color, int w, int h, int fmt, int levels, int depth_fmt,
+                int samples, void **out, void **color, void **depth, int *sampleable, char **err) {
+  (void)dev, (void)native_color, (void)w, (void)h, (void)fmt, (void)levels, (void)depth_fmt,
+      (void)samples, (void)out, (void)color, (void)depth, (void)sampleable;
+  pgb_set_err(err, "host render target wrapping is not supported on the gles3 backend");
+  return PION_GPU_E_UNSUPPORTED;
+}
+
+int pgb_textures_alias(void *a, void *b) { return a && a == b ? 1 : 0; }
+
+int pgb_render_pass_host(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *draws, int n,
+                         void *host_cmd, char **err) {
+  (void)dev, (void)rt, (void)pass, (void)draws, (void)n, (void)host_cmd;
+  pgb_set_err(err, "host render passes are not supported on the gles3 backend");
+  return PION_GPU_E_UNSUPPORTED;
 }
 
 #else

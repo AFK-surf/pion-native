@@ -1230,3 +1230,11 @@ test "batch_frame_budget_limits" {
   expect(frame_err(batch_frame_add(2147483647L, 0, 16L)).length() > 0, "2^31 - 1 total")
   expect(frame_err(batch_frame_add(4L, 0, 2147483648L)).length() > 0, "2^31 descriptor")
 }
+
+test "host_api_v1_table" {
+  let api = host_api_v1()
+  let size = ptr_read_i32(api, 0L)
+  let version = ptr_read_i32(api, 4L)
+  expect(size >= 160, "host_api_v1 struct_size")
+  expect(version == 1, "host_api_v1 version")
+}

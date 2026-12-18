@@ -15,6 +15,7 @@
 #endif
 
 #include "pion_gpu_backend.h"
+#include "pion_gpu_host.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -55,6 +56,7 @@ typedef struct pg_device {
   pg_mutex lock;
   void *bk;
   pgb_caps caps;
+  int adopted;
 } pg_device;
 
 typedef struct pg_buffer {
@@ -87,6 +89,8 @@ typedef struct pg_rt {
   pg_texture color; /* bk NULL: no color (depth-only target) */
   pg_texture depth; /* bk NULL: no sampleable depth (none, or a multisampled depth the device
                        cannot resolve) */
+  int color_sampleable; /* 1 when `color` can be exposed by `pion_gpu_rt_texture` */
+  int wrapped;          /* 1 for `pion_gpu_rt_wrap`: internal MSAA/depth must clear every pass */
   int64_t view;     /* the handle `pion_gpu_rt_texture` gave out (0: none); g_table_lock */
   int64_t dview;    /* the handle `pion_gpu_rt_depth_texture` gave out (0: none); g_table_lock */
 } pg_rt;
@@ -169,6 +173,14 @@ static int texel_bytes(int fmt) {
 /* Color formats a render target / pipeline can draw into (RGBA32F is sample-only). */
 static int is_target_fmt(int fmt) {
   return texel_bytes(fmt) != 0 && fmt != PION_GPU_FMT_RGBA32_FLOAT;
+}
+
+static int is_host_target_fmt(int fmt) {
+  return is_target_fmt(fmt) || fmt == PION_GPU_FMT_BGRA8_UNORM;
+}
+
+static int is_host_tex_fmt(int fmt) {
+  return texel_bytes(fmt) != 0 || fmt == PION_GPU_FMT_BGRA8_UNORM;
 }
 
 static int is_float_fmt(int fmt) {
@@ -757,7 +769,9 @@ int pion_gpu_texture_generate_mipmaps(int64_t dev, int64_t tex, char **err) {
   pg_device *d = device_obj(di);
   pg_texture *t = (pg_texture *)g_slots[ti].obj; /* pinned (a render target's: the target too) */
   int rc;
-  if (is_depth_fmt(t->fmt)) {
+  if (d->adopted) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "generate_mipmaps is not supported on adopted devices");
+  } else if (is_depth_fmt(t->fmt)) {
     rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "depth textures have no mipmaps");
   } else if (t->levels <= 1) {
     rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "texture has no mip levels (create it with mipmaps)");
@@ -889,6 +903,7 @@ int64_t pion_gpu_rt_new_ex(int64_t dev, int w, int h, int color_fmt, int depth_f
   r->depth.fmt = depth_fmt;
   r->depth.levels = 1;
   r->color.rt = r->depth.rt = r;
+  r->color_sampleable = color_fmt != PION_GPU_FMT_NONE ? 1 : 0;
   rc = dev_enter(d);
   if (rc == PION_GPU_OK) {
     rc = pgb_rt_new(d->bk, w, h, color_fmt, depth_fmt, samples, mipmaps, &r->bk, &r->color.bk,
@@ -938,12 +953,14 @@ static int64_t rt_view(int64_t dev, int64_t rt, int depth, char **err) {
     pg_rt *r = (pg_rt *)g_slots[o].obj;
     pg_texture *t = depth ? &r->depth : &r->color;
     int64_t *viewp = depth ? &r->dview : &r->view;
-    if (!t->bk) {
+    if (!t->bk || (!depth && !r->color_sampleable)) {
       pg_unlock(&g_table_lock);
       return fail(err, PION_GPU_E_INVALID_ARGUMENT,
                   depth ? "render target has no sampleable depth (no depth buffer, or multisampled depth "
                           "this device cannot resolve)"
-                        : "a depth-only render target has no color texture");
+                        : r->color_fmt == PION_GPU_FMT_NONE
+                              ? "a depth-only render target has no color texture"
+                              : "wrapped host render target texture does not allow shader read");
     }
     h = *viewp;
     if (h != 0 && lookup_locked(h, K_TEXTURE, d) >= 0) {
@@ -1231,7 +1248,7 @@ static int parse_pipeline(const void *data, int64_t len, pgb_pipeline_desc *pd, 
     }
   }
   pd->depth_only = is_depth_fmt(pd->color_format);
-  if (!is_target_fmt(pd->color_format) && !pd->depth_only) {
+  if (!is_host_target_fmt(pd->color_format) && !pd->depth_only) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "pipeline color format must be a color format");
   }
   if (pd->depth_only && (pd->has_depth != 1 || pd->sample_count != 1)) {
@@ -1276,6 +1293,9 @@ static int pipeline_meta(const pg_device *d, const pgb_pipeline_desc *pd, pg_pip
   if (is_float_fmt(pd->color_format) &&
       (!d->caps.float_targets || (pd->sample_count > 1 && !d->caps.float_msaa))) {
     return fail(err, PION_GPU_E_UNSUPPORTED, "float render targets are not supported by this device");
+  }
+  if (pd->color_format == PION_GPU_FMT_BGRA8_UNORM && !d->caps.bgra8_targets) {
+    return fail(err, PION_GPU_E_UNSUPPORTED, "Bgra8Unorm pipelines are not supported by this device");
   }
   p->color_format = pd->color_format;
   p->has_depth = pd->has_depth;
@@ -1833,6 +1853,11 @@ static int check_draw(const pg_rt *rt, const raw_draw *raw, const draw_objs *o, 
     if (texs[k] == &rt->color || texs[k] == &rt->depth) {
       return fail(err, PION_GPU_E_INVALID_ARGUMENT, "the render target's own texture is bound");
     }
+    if ((rt->color.bk && pgb_textures_alias(texs[k]->bk, rt->color.bk)) ||
+        (rt->depth.bk && pgb_textures_alias(texs[k]->bk, rt->depth.bk))) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT,
+                  "sampled texture shares backing storage with the render target");
+    }
     out->textures[k].tex_slot = raw->t_slot[k];
     out->textures[k].samp_slot = raw->s_slot[k];
     out->textures[k].texture = texs[k]->bk;
@@ -1892,7 +1917,8 @@ static int check_draw(const pg_rt *rt, const raw_draw *raw, const draw_objs *o, 
   return PION_GPU_OK;
 }
 
-int pion_gpu_render_pass(int64_t dev, int64_t rt, const void *pass, int64_t len, char **err) {
+static int render_pass_common(int64_t dev, int64_t rt, const void *pass, int64_t len, int is_host,
+                              void *host_cmd, char **err) {
   if (!pass || len <= 0 || len > PION_GPU_MAX_DESC_BYTES) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed render pass descriptor");
   }
@@ -1963,8 +1989,18 @@ int pion_gpu_render_pass(int64_t dev, int64_t rt, const void *pass, int64_t len,
   pg_unlock(&g_table_lock);
 
   pgb_pass *p = &ps.pass;
-  if (p->vw <= 0 || p->vh <= 0 || p->vx < 0 || p->vy < 0 || p->vw > target->w - p->vx ||
-      p->vh > target->h - p->vy) {
+  if (!is_host && dv->adopted) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "adopted devices must use pion_gpu_render_pass_host");
+  } else if (is_host && !dv->adopted) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "pion_gpu_render_pass_host requires an adopted device");
+  } else if (target->wrapped && target->samples > 1 && !p->has_clear_color) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT,
+              "a multisampled wrapped render target requires clear_color on every pass");
+  } else if (target->wrapped && target->has_depth && !p->has_clear_depth) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT,
+              "a wrapped render target with depth requires clear_depth on every pass");
+  } else if (p->vw <= 0 || p->vh <= 0 || p->vx < 0 || p->vy < 0 || p->vw > target->w - p->vx ||
+             p->vh > target->h - p->vy) {
     rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "viewport must be non-empty and inside the target");
   } else {
     rc = dev_enter(dv);
@@ -1973,7 +2009,8 @@ int pion_gpu_render_pass(int64_t dev, int64_t rt, const void *pass, int64_t len,
         rc = check_draw(target, &ps.raw[i], &objs[i], &ps.draws[i], err);
       }
       if (rc == PION_GPU_OK) {
-        rc = pgb_render_pass(dv->bk, target->bk, p, ps.draws, ps.n, err);
+        rc = is_host ? pgb_render_pass_host(dv->bk, target->bk, p, ps.draws, ps.n, host_cmd, err)
+                     : pgb_render_pass(dv->bk, target->bk, p, ps.draws, ps.n, err);
       }
       rc = leave_with(dv, rc);
     }
@@ -1989,6 +2026,10 @@ done:
   return rc;
 }
 
+int pion_gpu_render_pass(int64_t dev, int64_t rt, const void *pass, int64_t len, char **err) {
+  return render_pass_common(dev, rt, pass, len, 0, NULL, err);
+}
+
 /* Reads a render target's color into `out` (`bpp` bytes per pixel) (`pgb_read_rgba8` / `pgb_read_rgba16f`). */
 static int read_color(int64_t dev, int64_t rt, void *out, int64_t cap, int bpp, char **err) {
   uint32_t di, ri;
@@ -1998,8 +2039,10 @@ static int read_color(int64_t dev, int64_t rt, void *out, int64_t cap, int bpp, 
   pg_device *d = device_obj(di);
   pg_rt *r = (pg_rt *)g_slots[ri].obj;
   int rc;
-  if (bpp == 4 && r->color_fmt != PION_GPU_FMT_RGBA8_UNORM &&
-      r->color_fmt != PION_GPU_FMT_RGBA8_UNORM_SRGB) {
+  if (d->adopted) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "readback is not supported on adopted devices");
+  } else if (bpp == 4 && r->color_fmt != PION_GPU_FMT_RGBA8_UNORM &&
+             r->color_fmt != PION_GPU_FMT_RGBA8_UNORM_SRGB) {
     rc = fail(err, PION_GPU_E_UNSUPPORTED, "read_rgba8 needs an Rgba8Unorm or Rgba8UnormSrgb target");
   } else if (bpp == 8 && r->color_fmt != PION_GPU_FMT_RGBA16_FLOAT) {
     rc = fail(err, PION_GPU_E_UNSUPPORTED, "read_rgba16f needs an Rgba16Float target");
@@ -2025,3 +2068,286 @@ int pion_gpu_read_rgba8(int64_t dev, int64_t rt, void *out, int64_t cap, char **
 int pion_gpu_read_rgba16f(int64_t dev, int64_t rt, void *out, int64_t cap, char **err) {
   return read_color(dev, rt, out, cap, 8, err);
 }
+
+/* ------------------------------------------------------------------------------------------ */
+/* Host device adoption (`pion_gpu_host.h`)                                                    */
+/* ------------------------------------------------------------------------------------------ */
+
+static int check_struct_in(const void *p, uint32_t size, uint32_t v1_size, uint32_t known_size,
+                           const char *what, char **err) {
+  if (!p || size < v1_size || size > PION_GPU_HOST_MAX_STRUCT_SIZE) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, what);
+  }
+  if (size > known_size) {
+    const unsigned char *tail = (const unsigned char *)p + known_size;
+    for (uint32_t i = 0; i < size - known_size; i++) {
+      if (tail[i] != 0) {
+        return fail(err, PION_GPU_E_UNSUPPORTED,
+                    "descriptor contains non-zero trailing fields unknown to this version");
+      }
+    }
+  }
+  return PION_GPU_OK;
+}
+
+int64_t pion_gpu_device_adopt(const pion_gpu_host_device *host, char **err) {
+  int src = check_struct_in(host, host ? host->struct_size : 0, PION_GPU_HOST_DEVICE_V1_SIZE,
+                            (uint32_t)sizeof *host, "invalid pion_gpu_host_device descriptor", err);
+  if (src != PION_GPU_OK) {
+    return src;
+  }
+  if (host->backend != PION_GPU_HOST_METAL && host->backend != PION_GPU_HOST_D3D11) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "unknown host backend");
+  }
+  if (!host->device) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "host device pointer is NULL");
+  }
+  if (host->backend == PION_GPU_HOST_METAL && host->context != NULL) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "Metal host device context must be NULL");
+  }
+  if (host->backend == PION_GPU_HOST_D3D11 && host->context == NULL) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "D3D11 host device context must be non-NULL");
+  }
+  pg_device *d = (pg_device *)calloc(1, sizeof *d);
+  if (!d) {
+    return fail(err, PION_GPU_E_OUT_OF_MEMORY, "out of memory");
+  }
+  int rc = pgb_device_adopt((int)host->backend, host->device, host->context, &d->bk, &d->caps, err);
+  if (rc != PION_GPU_OK) {
+    if (rc == PION_GPU_E_OUT_OF_MEMORY) {
+      pgb_set_err(err, "out of memory");
+    }
+    free(d);
+    return rc;
+  }
+  if (d->caps.max_texture_dim <= 0 || d->caps.max_texture_dim > PION_GPU_MAX_TEXTURE_DIM) {
+    d->caps.max_texture_dim = PION_GPU_MAX_TEXTURE_DIM;
+  }
+  d->adopted = 1;
+  pg_mutex_init(&d->lock);
+  pg_lock(&g_table_lock);
+  int64_t h = alloc_slot_locked(K_DEVICE, d, 0);
+  pg_unlock(&g_table_lock);
+  if (h < 0) {
+    pgb_device_free(d->bk);
+    pg_mutex_destroy(&d->lock);
+    free(d);
+    return fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+  return h;
+}
+
+int pion_gpu_device_caps(int64_t dev, pion_gpu_host_caps *out, char **err) {
+  if (!out || out->struct_size < PION_GPU_HOST_CAPS_V1_SIZE ||
+      out->struct_size > PION_GPU_HOST_MAX_STRUCT_SIZE) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "invalid pion_gpu_host_caps descriptor");
+  }
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  out->max_texture_dim = d->caps.max_texture_dim;
+  out->msaa_4x = d->caps.msaa_4x;
+  out->float_targets = d->caps.float_targets;
+  out->float_msaa = d->caps.float_msaa;
+  out->depth_resolve_4x = d->caps.depth_resolve_4x;
+  out->bgra8_targets = d->caps.bgra8_targets;
+  if (out->struct_size > (uint32_t)sizeof *out) {
+    memset((unsigned char *)out + sizeof *out, 0, out->struct_size - (uint32_t)sizeof *out);
+  }
+  unpin((uint32_t)di);
+  return PION_GPU_OK;
+}
+
+static int check_host_tex(const pion_gpu_host_texture *tex, int for_rt, char **err) {
+  int src = check_struct_in(tex, tex ? tex->struct_size : 0, PION_GPU_HOST_TEXTURE_V1_SIZE,
+                            (uint32_t)sizeof *tex, "invalid pion_gpu_host_texture descriptor", err);
+  if (src != PION_GPU_OK) {
+    return src;
+  }
+  if (!tex->texture) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "invalid pion_gpu_host_texture descriptor");
+  }
+  if (for_rt ? !is_host_target_fmt(tex->fmt) : !is_host_tex_fmt(tex->fmt)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT,
+                for_rt ? "host render target format must be a renderable color format"
+                       : "host texture format must be a color format");
+  }
+  if (tex->w <= 0 || tex->h <= 0 || tex->w > PION_GPU_MAX_TEXTURE_DIM ||
+      tex->h > PION_GPU_MAX_TEXTURE_DIM) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "host texture size must be 1..16384");
+  }
+  int max_lv = mip_levels(tex->w, tex->h);
+  if (tex->levels < 1 || tex->levels > max_lv) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "host texture mip level count out of range");
+  }
+  if (tex->fmt == PION_GPU_FMT_RGBA32_FLOAT && tex->levels != 1) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "Rgba32Float textures cannot be mipmapped");
+  }
+  return PION_GPU_OK;
+}
+
+int64_t pion_gpu_texture_wrap(int64_t dev, const pion_gpu_host_texture *tex, char **err) {
+  int vrc = check_host_tex(tex, 0, err);
+  if (vrc != PION_GPU_OK) {
+    return vrc;
+  }
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  int64_t rc;
+  if (!d->adopted) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "pion_gpu_texture_wrap requires an adopted device");
+    goto out;
+  }
+  if (tex->w > d->caps.max_texture_dim || tex->h > d->caps.max_texture_dim) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "host texture size exceeds the device limit");
+    goto out;
+  }
+  pg_texture *t = (pg_texture *)calloc(1, sizeof *t);
+  if (!t) {
+    rc = PION_GPU_E_OUT_OF_MEMORY;
+    goto out;
+  }
+  t->w = tex->w;
+  t->h = tex->h;
+  t->fmt = tex->fmt;
+  t->levels = tex->levels;
+  rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_texture_wrap(d->bk, tex->texture, tex->w, tex->h, tex->fmt, tex->levels, &t->bk, err);
+    rc = leave_with(d, (int)rc);
+  }
+  if (rc != PION_GPU_OK) {
+    if (t->bk) {
+      discard_obj(d, K_TEXTURE, t);
+    } else {
+      free(t);
+    }
+    goto out;
+  }
+  rc = register_obj((uint32_t)di, K_TEXTURE, t);
+  if (rc < 0) {
+    discard_obj(d, K_TEXTURE, t);
+    rc = fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+out:
+  unpin((uint32_t)di);
+  return rc;
+}
+
+int64_t pion_gpu_rt_wrap(int64_t dev, const pion_gpu_host_texture *color, int depth_fmt, int samples,
+                         char **err) {
+  int vrc = check_host_tex(color, 1, err);
+  if (vrc != PION_GPU_OK) {
+    return vrc;
+  }
+  if (depth_fmt != PION_GPU_FMT_NONE && !is_depth_fmt(depth_fmt)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "render target depth format must be a depth format");
+  }
+  if (samples != 1 && samples != 4) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "sample_count must be 1 or 4");
+  }
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  int64_t rc;
+  if (!d->adopted) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "pion_gpu_rt_wrap requires an adopted device");
+    goto out;
+  }
+  if (color->w > d->caps.max_texture_dim || color->h > d->caps.max_texture_dim) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "host render target size exceeds the device limit");
+    goto out;
+  }
+  if (is_float_fmt(color->fmt) && (!d->caps.float_targets || (samples > 1 && !d->caps.float_msaa))) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "float render targets are not supported by this device");
+    goto out;
+  }
+  if (color->fmt == PION_GPU_FMT_BGRA8_UNORM && !d->caps.bgra8_targets) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "Bgra8Unorm targets are not supported by this device");
+    goto out;
+  }
+  pg_rt *r = (pg_rt *)calloc(1, sizeof *r);
+  if (!r) {
+    rc = PION_GPU_E_OUT_OF_MEMORY;
+    goto out;
+  }
+  r->w = color->w;
+  r->h = color->h;
+  r->color_fmt = color->fmt;
+  r->depth_fmt = depth_fmt;
+  r->fmt = color->fmt;
+  r->has_depth = depth_fmt != PION_GPU_FMT_NONE;
+  r->samples = samples;
+  r->color.w = r->depth.w = color->w;
+  r->color.h = r->depth.h = color->h;
+  r->color.fmt = color->fmt;
+  r->color.levels = color->levels;
+  r->depth.fmt = depth_fmt;
+  r->depth.levels = 1;
+  r->color.rt = r->depth.rt = r;
+  r->wrapped = 1;
+  rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_rt_wrap(d->bk, color->texture, color->w, color->h, color->fmt, color->levels, depth_fmt,
+                     samples, &r->bk, &r->color.bk, &r->depth.bk, &r->color_sampleable, err);
+    rc = leave_with(d, (int)rc);
+  }
+  if (rc != PION_GPU_OK) {
+    if (r->bk) {
+      discard_obj(d, K_RT, r);
+    } else {
+      free(r);
+    }
+    goto out;
+  }
+  rc = register_obj((uint32_t)di, K_RT, r);
+  if (rc < 0) {
+    discard_obj(d, K_RT, r);
+    rc = fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+out:
+  unpin((uint32_t)di);
+  return rc;
+}
+
+int pion_gpu_render_pass_host(int64_t dev, int64_t rt, const void *pass, int64_t len, void *host_cmd,
+                              char **err) {
+  return render_pass_common(dev, rt, pass, len, 1, host_cmd, err);
+}
+
+static const pion_gpu_host_api g_host_api_v1 = {
+    (uint32_t)sizeof(pion_gpu_host_api),
+    PION_GPU_HOST_API_VERSION,
+    pion_gpu_backend_name,
+    pion_gpu_free,
+    pion_gpu_device_adopt,
+    pion_gpu_device_caps,
+    pion_gpu_device_close,
+    pion_gpu_buffer_new,
+    pion_gpu_buffer_update,
+    pion_gpu_buffer_destroy,
+    pion_gpu_texture_new,
+    pion_gpu_texture_wrap,
+    pion_gpu_texture_destroy,
+    pion_gpu_sampler_new,
+    pion_gpu_sampler_destroy,
+    pion_gpu_rt_new_ex,
+    pion_gpu_rt_wrap,
+    pion_gpu_rt_texture,
+    pion_gpu_rt_depth_texture,
+    pion_gpu_rt_size,
+    pion_gpu_rt_destroy,
+    pion_gpu_pipeline_new,
+    pion_gpu_pipelines_new,
+    pion_gpu_pipeline_destroy,
+    pion_gpu_render_pass_host,
+};
+
+const pion_gpu_host_api *pion_gpu_host_api_v1(void) { return &g_host_api_v1; }

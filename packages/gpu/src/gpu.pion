@@ -805,9 +805,11 @@ pub fn Device::create_depth_render_target(
   )
 }
 
-/// The target's depth buffer as a sampleable depth texture (single-sample targets with depth),
-/// owned by the target like `render_target_texture`: v = 0 at its top row, values as the depth
-/// test stored them (GLES `0.5 * z_ndc + 0.5`, Metal `z_ndc`). A pass drawing into the target
+/// The target's depth buffer as a sampleable depth texture (any target with depth), owned by
+/// the target like `render_target_texture`: v = 0 at its top row, values as the depth test
+/// stored them (GLES `0.5 * z_ndc + 0.5`, Metal `z_ndc`). A 4x target resolves its depth into
+/// it after every pass (one sample per pixel; depth 1 before the first); a device that cannot
+/// resolve multisampled depth refuses it (`InvalidArgument`). A pass drawing into the target
 /// cannot sample it.
 pub fn Device::render_target_depth_texture(self : Device, rt : RenderTarget) -> Result[Texture, GpuError] {
   let cell = ptr_alloc(8L)

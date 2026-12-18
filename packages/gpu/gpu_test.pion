@@ -711,8 +711,29 @@ test "depth_render_target_and_compare_sampling" {
   expect_invalid_argument(dev.render_pass(rtc, full_pass(None, None), [DrawCall::{ ..d, pipeline: selfp, textures: [(0, 0, own, near)] }]), "own depth")
   expect_invalid_argument(dev.render_pass(shadow, full_pass(None, None), [draw(ok_or_panic(dev.create_pipeline(color_desc(false, 1, no_depth(), no_blend())), "cp"), lvb, 6)]), "color pipeline on depth-only")
   expect_invalid_argument(dev.create_pipeline(PipelineDesc::{ ..depth_only, has_depth: false }), "depth-only without depth")
+  // A 4x target resolves its depth after every pass: 1 before any draw, then what the depth test stored.
   let ms = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, true, 4), "msaa")
-  expect_invalid_argument(dev.render_target_depth_texture(ms), "msaa depth")
+  let msd = ok_or_panic(dev.render_target_depth_texture(ms), "msaa depth")
+  expect(msd == ok_or_panic(dev.render_target_depth_texture(ms), "msaa again"), "same msaa depth handle")
+  ok_or_panic(dev.render_pass(rt, full_pass(None, None), [DrawCall::{ ..d, textures: [(0, 0, msd, near)] }]), "msaa initial pass")
+  let mi = ok_or_panic(dev.read_rgba8(rt), "read msaa initial")
+  expect_near(red_at(mi, SIZE, 3, 8), 255, 0, "msaa initial left")
+  expect_near(red_at(mi, SIZE, 12, 8), 255, 0, "msaa initial right")
+  let msp = ok_or_panic(dev.create_pipeline(color_desc(true, 4, depth, no_blend())), "msaa pipeline")
+  ok_or_panic(dev.render_pass(ms, full_pass(Some((0.0, 0.0, 0.0, 1.0)), Some(1.0)), [draw(msp, lvb, 6)]), "msaa depth pass")
+  ok_or_panic(dev.render_pass(rt, full_pass(None, None), [DrawCall::{ ..d, textures: [(0, 0, msd, near)] }]), "msaa sample pass")
+  let mp = ok_or_panic(dev.read_rgba8(rt), "read msaa depth")
+  expect_near(red_at(mp, SIZE, 3, 8), dl8, 1, "msaa depth left")
+  expect_near(red_at(mp, SIZE, 12, 8), 255, 0, "msaa depth right")
+  let mselfp = ok_or_panic(
+    dev.create_pipeline(
+      PipelineDesc::{ ..tex_desc(), glsl_fragment: FS_DEPTH, msl_source: MSL_DEPTH, msl_fragment_entry: "fs_depth", has_depth: true, sample_count: 4 },
+    ),
+    "msaa self pipeline",
+  )
+  expect_invalid_argument(dev.render_pass(ms, full_pass(None, None), [DrawCall::{ ..d, pipeline: mselfp, textures: [(0, 0, msd, near)] }]), "own msaa depth")
+  let msn = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 4), "msaa without depth")
+  expect_invalid_argument(dev.render_target_depth_texture(msn), "msaa no depth")
   expect_invalid_argument(dev.render_target_depth_texture(rt), "no depth")
   expect_invalid_argument(
     dev.create_render_target_ex(

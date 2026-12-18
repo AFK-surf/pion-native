@@ -71,9 +71,9 @@ methods.
   attachment: draw into it with a depth-only pipeline, `color_format` = the same depth format)
   and `create_render_target_ex(RenderTargetDesc)` (`color_format : Option[..]`,
   `depth_format : Option[..]` `Depth24Stencil8` / `Depth32Float`, samples, `mipmaps`).
-  `render_target_depth_texture(rt)` returns the depth buffer of a single-sample target as a
-  texture owned by the target (v = 0 at its top row, GLES stores `0.5 * z_ndc + 0.5`, Metal
-  `z_ndc`). A sampler with `compare != None` is a hardware compare sampler (GLES
+  `render_target_depth_texture(rt)` returns the depth buffer of a target as a texture owned by
+  the target (v = 0 at its top row, GLES stores `0.5 * z_ndc + 0.5`, Metal `z_ndc`); a 4x target
+  resolves its depth into it after every pass (one sample per pixel). A sampler with `compare != None` is a hardware compare sampler (GLES
   `GL_COMPARE_REF_TO_TEXTURE` + `sampler2DShadow`, Metal `compareFunction` + `sample_compare`;
   `Linear` filters give 2x2 PCF); `compare = None` reads raw depth (mag `Nearest`, min `Nearest` or `NearestMipmapNearest`). Compare
   samplers accept depth textures only, and a pass may not sample its own target's depth.

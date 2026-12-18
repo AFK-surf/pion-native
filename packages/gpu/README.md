@@ -1,9 +1,8 @@
 # gpu
 
 Cross-platform offscreen 3D GPU access for Pion: one small, safe hardware abstraction over
-**OpenGL ES 3.0** (Linux, Android) and **Metal** (macOS, iOS) for renderers, visualization and
-image tools that need real GPU rasterization without a window. Windows reports `Unsupported`
-for now (a Direct3D 11 backend is planned).
+**OpenGL ES 3.0** (Linux, Android), **Metal** (macOS, iOS) and **Direct3D 11** (Windows) for
+renderers, visualization and image tools that need real GPU rasterization without a window.
 
 ```pion
 let dev = Device::new_headless()?          // Err(Unsupported(..)) without a GPU backend
@@ -33,7 +32,7 @@ dev.close()
   count equal to the target's, vertex and index ranges, every index against the vertex count,
   uniform buffers at least as large as the shader's block, every uniform / texture binding of the
   pipeline bound, and no pass sampling its own target. A refused pass draws nothing.
-- **Coordinates (identical on both backends)**: framebuffer origin top-left; `read_rgba8` returns
+- **Coordinates (identical on all backends)**: framebuffer origin top-left; `read_rgba8` returns
   top-down `R, G, B, A` bytes; viewport and scissor are measured from the top-left; a render
   target sampled as a texture has v = 0 at its top row and an uploaded texture at its first data
   row; `front_face` is the clip-space winding (NDC y = +1 is the top). The GLES backend achieves
@@ -43,14 +42,23 @@ dev.close()
   texture unit per `texture_bindings` entry. Metal uses `msl_source` with the two entry points;
   vertex data is at `[[buffer(16)]]` (`[[stage_in]]` attributes at their locations), uniform
   buffers at `[[buffer(slot)]]`, textures and samplers at `[[texture(slot)]]` /
-  `[[sampler(slot)]]`, bound to both stages. Blocks or samplers the GLSL compiler dropped as
-  unused are skipped.
-- **Formats**: `Rgba8Unorm`, `Rgba8UnormSrgb` (decoded when sampled, encoded when rendered),
-  `Rg16Float` / `Rgba16Float` (IEEE half floats, little-endian; float render targets need
-  `GL_EXT_color_buffer_float` or `GL_EXT_color_buffer_half_float` on GLES), `Rgba32Float`
+  `[[sampler(slot)]]`, bound to both stages. Direct3D 11 uses `PipelineOptions::hlsl`
+  (`HlslShader { source, vertex_entry, fragment_entry }`, compiled as `vs_4_0` / `ps_4_0` with
+  column-major matrix packing): vertex attributes use `ATTR<location>` semantics, uniform buffers
+  `cbuffer ... : register(b<slot>)`, textures `register(t<tex_slot>)` and samplers
+  `register(s<samp_slot>)`, all bound to both vertex and pixel stages (depth-only pipelines may
+  leave `fragment_entry` empty). Blocks or samplers the compiler dropped as unused are skipped.
+- **Formats & Limits**: `Rgba8Unorm`, `Rgba8UnormSrgb` (decoded when sampled, encoded when
+  rendered), `Rg16Float` / `Rgba16Float` (IEEE half floats, little-endian; float render targets
+  need `GL_EXT_color_buffer_float` or `GL_EXT_color_buffer_half_float` on GLES), `Rgba32Float`
   (sampled only). Depth formats are not color formats; a render target's depth buffer comes from
-  `has_depth` (GLES `DEPTH24_STENCIL8`, Metal `Depth32Float`) or `RenderTargetDesc::depth_format`.
-  `read_rgba8` reads `Rgba8Unorm` / `Rgba8UnormSrgb` targets, `read_rgba16f` `Rgba16Float` ones.
+  `has_depth` (GLES `DEPTH24_STENCIL8`, Metal `Depth32Float`, D3D11 `D24_UNORM_S8_UINT`) or
+  `RenderTargetDesc::depth_format`. `read_rgba8` reads `Rgba8Unorm` / `Rgba8UnormSrgb` targets,
+  `read_rgba16f` `Rgba16Float` ones. On Direct3D 11, `BufferUsage::Uniform` buffers are capped at
+  **64 KiB (65536 bytes)** (larger sizes return `Unsupported`), internally rounded up to a 16-byte
+  multiple with a CPU shadow so partial `update_buffer` calls re-upload the whole cbuffer while
+  preserving the caller's logical size for `ub_min_size` validation (`D3DReflect` reports cbuffer
+  sizes rounded up to 16 bytes).
 - **Ordering and completion**: calls on one device run one at a time, in the order they are
   made. Uploads (`buffer_new`, `update_buffer`, `texture_new`) have copied the caller's bytes
   when they return, so that memory can be reused at once, and report allocation failures
@@ -72,14 +80,17 @@ methods.
   and `create_render_target_ex(RenderTargetDesc)` (`color_format : Option[..]`,
   `depth_format : Option[..]` `Depth24Stencil8` / `Depth32Float`, samples, `mipmaps`).
   `render_target_depth_texture(rt)` returns the depth buffer of a target as a texture owned by
-  the target (v = 0 at its top row, GLES stores `0.5 * z_ndc + 0.5`, Metal `z_ndc`); a 4x target
+  the target (v = 0 at its top row, GLES stores `0.5 * z_ndc + 0.5`, Metal and D3D11 store `z_ndc`); a 4x target
   resolves its depth into it after every pass (one sample per pixel). A sampler with `compare != None` is a hardware compare sampler (GLES
   `GL_COMPARE_REF_TO_TEXTURE` + `sampler2DShadow`, Metal `compareFunction` + `sample_compare`;
   `Linear` filters give 2x2 PCF); `compare = None` reads raw depth (mag `Nearest`, min `Nearest` or `NearestMipmapNearest`). Compare
   samplers accept depth textures only, and a pass may not sample its own target's depth.
 - **Polygon offset**: `create_pipeline_with(desc, PipelineOptions)` with
   `polygon_offset_enabled` / `_factor` / `_units` (GLES `glPolygonOffset(factor, units)`, Metal
-  `setDepthBias:units slopeScale:factor clamp:0`). `PipelineOptions::default()` changes nothing.
+  `setDepthBias:units slopeScale:factor clamp:0`, D3D11 `DepthBias` / `SlopeScaledDepthBias`).
+  On Direct3D 11, `DepthBias` is an integer, so fractional `polygon_offset_units` values are
+  rounded to the nearest integer (clamped to `INT` range). `PipelineOptions::default()` changes
+  nothing.
 - **Batches (v0.2.2)**: `create_pipelines(descs)` / `create_pipelines_with([(desc, options)])`
   create up to `MAX_BATCH_PIPELINES` (256) pipelines in one call, in order, all or nothing: any
   refused descriptor or shader that does not compile fails the whole batch (its message starts
@@ -106,31 +117,16 @@ methods.
   reads and every per-instance stream against `instance_count`. GLES uses attribute divisors and
   `glDraw*Instanced`, Metal `[[buffer(16 + k)]]` with a per-instance step function.
 - **Points**: `PointList` with `gl_PointSize` / `[[point_size]]`; `gl_PointCoord` /
-  `[[point_coord]]` is (0, 0) at the point's top-left on both backends (the GLES wrapper flips
-  its y to match the top-left framebuffer convention).
+  `[[point_coord]]` is (0, 0) at the point's top-left on GLES and Metal (the GLES wrapper flips
+  its y to match the top-left framebuffer convention). **Direct3D 11 does not support `PointList`**
+  (D3D11 has no variable point size or point coordinates; creating a `PointList` pipeline returns
+  `Unsupported`). Cross-platform variable-size point sprites should use `TriangleList` with
+  `VertexStepMode::Instance`.
 - **`Rgba32Float`** sampled textures (16 bytes per texel, mag `Nearest` and min `Nearest` or `NearestMipmapNearest`, no mipmaps, never a
   render target), e.g. lookup tables read in the vertex shader: Metal binds every texture and
   sampler to the vertex stage as well as the fragment stage.
 
-## Platforms
-
-| Target | Link config | Backend |
-| --- | --- | --- |
-| Linux | `libs = ["dl", "m", "pthread"]` | `dlopen("libEGL.so.1")` + `dlopen("libGLESv2.so.2")`, Mesa surfaceless EGL (else the default display); runtime packages only (`libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri`; llvmpipe without a GPU) |
-| Android | `libs = ["dl", "m"]` | `libEGL.so` + `libGLESv3.so` |
-| macOS / iOS | `frameworks = ["Metal", "Foundation"]`, `-fobjc-arc` | `MTLCreateSystemDefaultDevice` |
-| Windows | — | `Unsupported` |
-
-## Tests
-
-`native/pion_gpu_test.c` (C suite: `-O2`, ASan + UBSan, TSan) and `gpu_test.pion` render real
-frames (llvmpipe in Linux CI, Metal on macOS) and check them byte by byte, plus handle safety,
-malformed descriptors and multi-threaded destroy / close races. The v0.2 tests cover depth
-targets with raw and compare sampling, polygon offset on coplanar quads, all six filters with
-generated mipmaps, HDR readback, a four-instance `mat4` stream, point coordinates and a vertex
-shader reading an `Rgba32Float` table.
-
-## Host adoption (`native/pion_gpu_host.h`)
+## Host adoption (v0.3, `native/pion_gpu_host.h`)
 
 A native host renderer that already owns a GPU device can adopt it through the C ABI in
 `native/pion_gpu_host.h` instead of creating a second device, rendering directly into host
@@ -140,8 +136,7 @@ to the static read-only v1 function table (not a resource handle), so a host ren
 need a link-time dependency on `packages/gpu`.
 
 - **`pion_gpu_device_adopt` / `pion_gpu_device_caps`**: borrows the host's `id<MTLDevice>`
-  (Metal; D3D11 adoption pending the D3D11 backend; GLES3 host adoption is not implemented and
-  returns `Unsupported`) and returns a normal generation-checked `Device` handle.
+  (Metal; D3D11 and GLES3 host adoption are not implemented and return `Unsupported`) and returns a normal generation-checked `Device` handle.
   `pion_gpu_device_caps` queries device limits and feature support (`max_texture_dim`, `msaa_4x`,
   `float_targets`, `float_msaa`, `depth_resolve_4x`, `bgra8_targets`) so hosts can choose
   fallbacks without probing. `pion_gpu_device_close` destroys bridge-owned objects and drops its
@@ -192,6 +187,65 @@ need a link-time dependency on `packages/gpu`.
   `commit` symbols. `native/pion_gpu_host_test.m` acts as a Metal host and tests parity, no-wait
   buffer renaming, rejections, lifetimes and concurrency under `-O2`, ASan+UBSan, TSan and
   `PION_GPU_HOST_ONLY`.
+
+## v0.4 additions (Direct3D 11 / HLSL)
+
+- **Direct3D 11 backend (Windows)**: tries `D3D_DRIVER_TYPE_HARDWARE` first and falls back to
+  `D3D_DRIVER_TYPE_WARP` (feature level >= `10_0`). Links only `d3d11` (local `GUID` copies, no
+  `dxguid`/`uuid`); `d3dcompiler_47.dll` is loaded lazily from System32
+  (`LoadLibraryExA(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`). If `d3dcompiler_47.dll` is missing,
+  pipeline creation returns `Unsupported` while the device remains usable.
+- **HLSL via `PipelineOptions::hlsl`**: `HlslShader { source, vertex_entry, fragment_entry }` is
+  passed through `PipelineOptions::hlsl` (default `None`, encoded as an optional v0.4 trailing
+  extension after v0.2; v0.1 / v0.2 descriptors parse unchanged). Binding contract:
+  - Vertex attributes: `ATTR<location>` (`SemanticName = "ATTR"`, `SemanticIndex = location`);
+    when `n_attrs == 0`, a vertex shader declaring non-`SV_*` inputs is refused via reflection
+  - Uniform buffers: `cbuffer ... : register(b<slot>)` with slots **`0..13`** (`b0..b13`, D3D11
+    limit; slots 14–15 return `Unsupported`; max 64 KiB; `D3DReflect` reports 16-byte aligned
+    sizes; bound to both VS and PS)
+  - Textures & samplers: `register(t<tex_slot>)` and `register(s<samp_slot>)` (bound to both VS
+    and PS; compare samplers use `SamplerComparisonState` + `SampleCmp`); any `b` / `t` / `s`
+    register used by VS or PS without a matching descriptor binding is refused (`InvalidArgument`)
+  - Targets, strictness & matrix layout: compiled as `vs_4_0` / `ps_4_0` with
+    `D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR | D3DCOMPILE_ENABLE_STRICTNESS` (legacy `sampler2D` /
+    `tex2D` syntax is rejected). Under column-major packing, write `mul(M, v)` in HLSL to match
+    `M * v` in GLSL and MSL; only `float4`, `float4x4`, and `float4[N]` share identical cbuffer
+    layout with GLSL `std140` and MSL (other types such as `float; float2` or `float3x3` differ)
+- **D3D11 differences vs Metal / GLES 3**:
+  - `PointList` returns `Unsupported`; uniform buffers are capped at 64 KiB and slots `0..13`;
+    fractional `polygon_offset_units` rounds to `INT` (and depth bias is disabled on `LineList`).
+  - Under 4x MSAA (`MultisampleEnable = TRUE`), `LineList` on FL 10_1+ uses quadrilateral line
+    rasterization (~1.4 px wide) rather than 1 px multisampled lines.
+  - For `mag = Linear` + `min = NearestMipmap*`, D3D11 and Metal switch between mag and min at
+    LOD `0.0` (OpenGL ES switches at `0.5`), which only affects LOD in `(0, 0.5]`.
+  - Synchronous `render_pass` and `read_*` currently wait for GPU completion with a yielding
+    event-query poll (`Sleep(0)`).
+- **4x MSAA depth resolve**: on feature level `10_1+` (when `d3dcompiler_47.dll` is available),
+  4x MSAA color + depth targets resolve sample 0 into a single-sample depth texture via an internal
+  fullscreen pass (`Texture2DMS<float>::Load`, `ps_4_1`, `SV_Depth`); on feature level `10_0` (or
+  without `d3dcompiler_47.dll`), `render_target_depth_texture` refuses the 4x target.
+
+## Platforms
+
+| Target | Link config | Backend |
+| --- | --- | --- |
+| Linux | `libs = ["dl", "m", "pthread"]` | `dlopen("libEGL.so.1")` + `dlopen("libGLESv2.so.2")`, Mesa surfaceless EGL (else the default display); runtime packages only (`libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri`; llvmpipe without a GPU) |
+| Android | `libs = ["dl", "m"]` | `libEGL.so` + `libGLESv3.so` |
+| macOS / iOS | `frameworks = ["Metal", "Foundation"]`, `-fobjc-arc` | `MTLCreateSystemDefaultDevice` |
+| Windows | `libs = ["d3d11"]` | Direct3D 11 (`D3D11CreateDevice` hardware, fallback WARP, FL >= `10_0`); `d3dcompiler_47.dll` loaded from System32. `PointList` returns `Unsupported`; Uniform buffers capped at 64 KiB; fractional `polygon_offset_units` rounded to `INT` |
+
+## Tests
+
+`native/pion_gpu_test.c` runs in Linux CI (llvmpipe, `-O2` / ASan+UBSan / TSan), macOS CI (Metal,
+`-O2` / ASan+UBSan / TSan), and Windows CI (WARP, `-O2`, covering the default feature level,
+`PION_GPU_D3D11_MAX_FL=10_0`, and `PION_GPU_D3D11_NO_COMPILER=1`), checking rendered frames byte
+by byte alongside handle safety, malformed descriptors and multi-threaded destroy / close races.
+`gpu_test.pion` runs in Linux and macOS CI (`pionc test` is not run in the Windows CI job). The
+v0.2 / v0.3 / v0.4 tests cover depth targets with raw and compare sampling, 4x
+MSAA depth resolve, polygon offset on coplanar quads, all six filters with generated mipmaps, HDR
+readback, a four-instance `mat4` stream, point coordinates (or `Unsupported` on D3D11), a vertex
+shader reading an `Rgba32Float` table, uniform partial updates and the 64 KiB D3D11 cap, and
+batched pipeline creation.
 
 `bench/pipelines_bench.c` (Metal, not in CI) times N distinct, realistically sized shaders built
 one by one against one `pion_gpu_pipelines_new` batch, each on a cold shader cache (every source

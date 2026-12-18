@@ -648,6 +648,9 @@ int64_t pion_gpu_buffer_new(int64_t dev, int usage, const void *data, int64_t le
   rc = pgb_buffer_new(d->bk, usage, data, (size_t)len, &b->bk);
   rc = leave_with(d, (int)rc);
   if (rc != PION_GPU_OK) {
+    if (rc == PION_GPU_E_UNSUPPORTED) {
+      pgb_set_err(err, "buffer usage or size is not supported by this backend");
+    }
     if (b->bk) {
       discard_obj(d, K_BUFFER, b);
     } else {
@@ -1101,6 +1104,9 @@ static void free_pipeline_desc(pgb_pipeline_desc *pd) {
   free((void *)pd->msl_source);
   free((void *)pd->msl_vertex_entry);
   free((void *)pd->msl_fragment_entry);
+  free((void *)pd->hlsl_source);
+  free((void *)pd->hlsl_vertex_entry);
+  free((void *)pd->hlsl_fragment_entry);
   for (int i = 0; i < pd->n_uniform_blocks; i++) {
     free((void *)pd->uniform_blocks[i].name);
   }
@@ -1224,6 +1230,12 @@ static int parse_pipeline(const void *data, int64_t len, pgb_pipeline_desc *pd, 
     }
     if (pd->stream_stride[0] != pd->stride) {
       return fail(err, PION_GPU_E_INVALID_ARGUMENT, "stream 0 stride differs from the vertex layout stride");
+    }
+    /* v0.4 extension (optional, after v0.2): HLSL source and entry points for Direct3D 11. */
+    if (!r.bad && r.pos < r.len) {
+      pd->hlsl_source = rd_str(&r, src_max);
+      pd->hlsl_vertex_entry = rd_str(&r, 255);
+      pd->hlsl_fragment_entry = rd_str(&r, 255);
     }
   }
   if (r.bad || r.pos != r.len) {
@@ -2351,3 +2363,43 @@ static const pion_gpu_host_api g_host_api_v1 = {
 };
 
 const pion_gpu_host_api *pion_gpu_host_api_v1(void) { return &g_host_api_v1; }
+
+#if defined(PION_GPU_TESTING) && defined(_WIN32)
+int pgb_test_d3d11_bound_objects(void *dev);
+int pgb_test_d3d11_bind_stale(void *dev, void *buf);
+
+int pion_gpu_test_d3d11_bound_objects(int64_t dev) {
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  int rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_test_d3d11_bound_objects(d->bk);
+    int lrc = pgb_leave(d->bk);
+    pg_unlock(&d->lock);
+    if (lrc != PION_GPU_OK) {
+      rc = lrc;
+    }
+  }
+  unpin((uint32_t)di);
+  return rc;
+}
+
+int pion_gpu_test_d3d11_bind_stale(int64_t dev, int64_t buf) {
+  uint32_t di, bi;
+  if (pin_pair(dev, buf, K_BUFFER, &di, &bi) != PION_GPU_OK) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj(di);
+  pg_buffer *b = (pg_buffer *)g_slots[bi].obj;
+  int rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_test_d3d11_bind_stale(d->bk, b->bk);
+    rc = leave_with(d, rc);
+  }
+  unpin_pair(di, bi);
+  return rc;
+}
+#endif

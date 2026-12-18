@@ -127,7 +127,7 @@ extern "C" {
 #define PION_GPU_MAX_BATCH_PIPELINES 256   /* per `pion_gpu_pipelines_new` call */
 #define PION_GPU_MAX_BATCH_BYTES (256LL << 20)
 
-/* The compiled-in backend: "gles3", "metal" or "unsupported" (static string). */
+/* The compiled-in backend: "gles3", "metal", "d3d11" or "unsupported" (static string). */
 const char *pion_gpu_backend_name(void);
 void pion_gpu_free(void *p);
 

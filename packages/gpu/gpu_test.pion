@@ -66,6 +66,15 @@ let MSL_COLOR : String = "#include <metal_stdlib>\n" + "using namespace metal;\n
 "vertex VOut vs_color(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos, 1.0); o.col = v.col; return o; }\n" +
 "fragment float4 fs_color(VOut v [[stage_in]]) { return v.col; }\n"
 
+let HLSL_COLOR : String = "struct VIn { float3 pos : ATTR0; float4 col : ATTR1; };\n" +
+"struct VOut { float4 pos : SV_Position; float4 col : COLOR0; };\n" +
+"VOut vs_color(VIn v) { VOut o; o.pos = float4(v.pos, 1.0); o.col = v.col; return o; }\n" +
+"float4 fs_color(VOut v) : SV_Target { return v.col; }\n"
+
+fn hlsl_color() -> HlslShader {
+  HlslShader::{ source: HLSL_COLOR, vertex_entry: "vs_color", fragment_entry: "fs_color" }
+}
+
 let VS_TEX : String = "#version 300 es\n" + "layout(location = 0) in vec2 a_pos;\n" +
 "layout(location = 1) in vec2 a_uv;\n" + "out vec2 v_uv;\n" +
 "void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }\n"
@@ -80,6 +89,29 @@ let MSL_TEX : String = "#include <metal_stdlib>\n" + "using namespace metal;\n" 
 "vertex VOut vs_tex(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.uv = v.uv; return o; }\n" +
 "fragment float4 fs_tex(VOut v [[stage_in]], constant U& u [[buffer(0)]],\n" +
 "  texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, v.uv) * u.tint; }\n"
+
+let HLSL_TEX : String = "cbuffer _U_frame : register(b0) { float4 tint; };\n" +
+"Texture2D<float4> u_tex : register(t0);\n" + "SamplerState u_samp : register(s0);\n" +
+"struct VIn { float2 pos : ATTR0; float2 uv : ATTR1; };\n" +
+"struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n" +
+"VOut vs_tex(VIn v) { VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.uv = v.uv; return o; }\n" +
+"float4 fs_tex(VOut v) : SV_Target { return u_tex.Sample(u_samp, v.uv) * tint; }\n"
+
+fn hlsl_tex() -> HlslShader {
+  HlslShader::{ source: HLSL_TEX, vertex_entry: "vs_tex", fragment_entry: "fs_tex" }
+}
+
+fn pipe_opts(hlsl : HlslShader) -> PipelineOptions {
+  PipelineOptions::{ ..PipelineOptions::default(), hlsl: Some(hlsl) }
+}
+
+fn make_pipe(dev : Device, desc : PipelineDesc, hlsl : HlslShader) -> Result[Pipeline, GpuError] {
+  if dev.backend_name() == "d3d11" {
+    dev.create_pipeline_with(desc, pipe_opts(hlsl))
+  } else {
+    dev.create_pipeline(desc)
+  }
+}
 
 let SIZE : Int = 16
 
@@ -235,7 +267,7 @@ test "lifecycle_and_closed_handles" {
     None => return ()
   }
   let name = dev.backend_name()
-  expect(name == "gles3" || name == "metal", "backend " + name)
+  expect(name == "gles3" || name == "metal" || name == "d3d11", "backend " + name)
   let data = floats([1.0, 2.0, 3.0, 4.0])
   let buf = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, data), "buffer")
   ok_or_panic(dev.update_buffer(buf, 4, floats([5.0, 6.0])), "update")
@@ -277,7 +309,7 @@ test "lifecycle_and_closed_handles" {
   let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, true, 1), "render target")
   expect_invalid_argument(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 2), "2 samples")
   let rtt = ok_or_panic(dev.render_target_texture(rt), "rt texture")
-  let pipe = ok_or_panic(dev.create_pipeline(color_desc(true, 1, no_depth(), no_blend())), "pipeline")
+  let pipe = ok_or_panic(make_pipe(dev, color_desc(true, 1, no_depth(), no_blend()), hlsl_color()), "pipeline")
   let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, Bytes::new(28 * 3)), "vb")
   // Everything dies with the device.
   dev.close()
@@ -338,7 +370,7 @@ test "shader_compile_errors" {
   let fmt = PipelineDesc::{ ..bad, color_format: TextureFormat::Depth24Stencil8 }
   expect_invalid_argument(dev.create_pipeline(fmt), "depth color format")
   // The device still works.
-  let ok = ok_or_panic(dev.create_pipeline(bad), "good pipeline")
+  let ok = ok_or_panic(make_pipe(dev, bad, hlsl_color()), "good pipeline")
   dev.destroy_pipeline(ok)
   dev.close()
 }
@@ -352,7 +384,7 @@ test "triangles_rgba_order_and_top_left_origin" {
   let blank = ok_or_panic(dev.read_rgba8(rt), "read new")
   expect(blank.length() == SIZE * SIZE * 4, "read size")
   expect_pixel(blank, 3, 3, 0, 0, 0, 0, 0, "new target is zero")
-  let pipe = ok_or_panic(dev.create_pipeline(color_desc(false, 1, no_depth(), no_blend())), "pipeline")
+  let pipe = ok_or_panic(make_pipe(dev, color_desc(false, 1, no_depth(), no_blend()), hlsl_color()), "pipeline")
   let v : Array[Float] = []
   quad(v, -1.0, 0.0, 1.0, 1.0, 0.0, RED)
   quad(v, -1.0, -1.0, 1.0, 0.0, 0.0, GREEN)
@@ -392,7 +424,7 @@ test "triangles_rgba_order_and_top_left_origin" {
   let outside = RenderPassDesc::{ ..vp, viewport_x: SIZE }
   expect_invalid_argument(dev.render_pass(rt, outside, [draw(pipe, vg, 6)]), "viewport outside")
   expect_invalid_argument(dev.render_pass(rt, full_pass(None, None), [draw(pipe, vg, 7)]), "vertex range")
-  let deep = ok_or_panic(dev.create_pipeline(color_desc(true, 1, no_depth(), no_blend())), "depth pipeline")
+  let deep = ok_or_panic(make_pipe(dev, color_desc(true, 1, no_depth(), no_blend()), hlsl_color()), "depth pipeline")
   expect_invalid_argument(dev.render_pass(rt, full_pass(None, None), [draw(deep, vg, 6)]), "pipeline / target mismatch")
   dev.destroy_pipeline(deep)
   dev.destroy_buffer(vg)
@@ -409,7 +441,7 @@ test "depth_blend_and_indices" {
   }
   let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, true, 1), "rt")
   let depth = DepthState::{ test_enabled: true, write_enabled: true, compare: CompareFunc::Less }
-  let pipe = ok_or_panic(dev.create_pipeline(color_desc(true, 1, depth, no_blend())), "pipeline")
+  let pipe = ok_or_panic(make_pipe(dev, color_desc(true, 1, depth, no_blend()), hlsl_color()), "pipeline")
   // Corners 0..3 red at z 0.2 (near), 4..7 green at z 0.6 (far).
   let v : Array[Float] = []
   let xs : Array[Float] = [-1.0, 1.0, 1.0, -1.0]
@@ -470,7 +502,7 @@ test "depth_blend_and_indices" {
     dst_alpha: BlendFactor::Zero,
     op_alpha: BlendOp::Add,
   }
-  let bp = ok_or_panic(dev.create_pipeline(color_desc(true, 1, no_depth(), blend)), "blend pipeline")
+  let bp = ok_or_panic(make_pipe(dev, color_desc(true, 1, no_depth(), blend), hlsl_color()), "blend pipeline")
   let t : Array[Float] = []
   quad(t, -1.0, -1.0, 1.0, 1.0, 0.5, (1.0, 0.0, 0.0, 0.25))
   let tb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(t)), "tb")
@@ -478,7 +510,7 @@ test "depth_blend_and_indices" {
   expect_pixel(ok_or_panic(dev.read_rgba8(rt), "read"), 8, 8, 64, 0, 191, 64, 2, "blend")
   // 4x MSAA target with its own pipeline.
   let ms = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, true, 4), "msaa rt")
-  let mp = ok_or_panic(dev.create_pipeline(color_desc(true, 4, depth, no_blend())), "msaa pipeline")
+  let mp = ok_or_panic(make_pipe(dev, color_desc(true, 4, depth, no_blend()), hlsl_color()), "msaa pipeline")
   ok_or_panic(dev.render_pass(ms, pass, [DrawCall::{ ..near, pipeline: mp }]), "msaa pass")
   expect_pixel(ok_or_panic(dev.read_rgba8(ms), "read msaa"), 8, 8, 255, 0, 0, 255, 0, "msaa")
   expect_invalid_argument(dev.render_pass(ms, pass, [near]), "1x pipeline on 4x target")
@@ -491,7 +523,7 @@ test "uniform_texture_srgb_and_render_to_texture" {
     None => return ()
   }
   let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rt")
-  let pipe = ok_or_panic(dev.create_pipeline(tex_desc()), "tex pipeline")
+  let pipe = ok_or_panic(make_pipe(dev, tex_desc(), hlsl_tex()), "tex pipeline")
   // Full-screen quad, uv (0, 0) at the top-left.
   let vb = ok_or_panic(
     dev.create_buffer(
@@ -563,7 +595,7 @@ test "uniform_texture_srgb_and_render_to_texture" {
   expect_invalid_argument(dev.render_pass(rt, full_pass(None, None), [DrawCall::{ ..d, uniforms: [(0, tiny)] }]), "small uniform")
   // Render to texture: top half red into `src`; sampled into `rt`, the top stays on top.
   let src = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "src rt")
-  let cp = ok_or_panic(dev.create_pipeline(color_desc(false, 1, no_depth(), no_blend())), "color pipeline")
+  let cp = ok_or_panic(make_pipe(dev, color_desc(false, 1, no_depth(), no_blend()), hlsl_color()), "color pipeline")
   let top : Array[Float] = []
   quad(top, -1.0, 0.0, 1.0, 1.0, 0.0, RED)
   let tvb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(top)), "top vb")
@@ -607,6 +639,20 @@ let MSL_DEPTH : String = "#include <metal_stdlib>\n" + "using namespace metal;\n
 "  depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { float d = t.sample(s, v.uv); return float4(d, d, d, 1.0) * u.tint; }\n" +
 "fragment float4 fs_shadow(VOut v [[stage_in]], constant U& u [[buffer(0)]],\n" +
 "  depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { float r = t.sample_compare(s, v.uv, u.tint.a); return float4(r, r, r, 1.0); }\n"
+
+let HLSL_DEPTH : String = "cbuffer _U_frame : register(b0) { float4 tint; };\n" +
+"Texture2D<float> u_tex : register(t0);\n" + "SamplerState u_samp : register(s0);\n" +
+"struct VIn { float2 pos : ATTR0; float2 uv : ATTR1; };\n" +
+"struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n" +
+"VOut vs_tex(VIn v) { VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.uv = v.uv; return o; }\n" +
+"float4 fs_depth(VOut v) : SV_Target { float d = u_tex.Sample(u_samp, v.uv); return float4(d, d, d, 1.0) * tint; }\n"
+
+let HLSL_SHADOW : String = "cbuffer _U_frame : register(b0) { float4 tint; };\n" +
+"Texture2D<float> u_tex : register(t0);\n" + "SamplerComparisonState u_cmp : register(s0);\n" +
+"struct VIn { float2 pos : ATTR0; float2 uv : ATTR1; };\n" +
+"struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n" +
+"VOut vs_tex(VIn v) { VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.uv = v.uv; return o; }\n" +
+"float4 fs_shadow(VOut v) : SV_Target { float r = u_tex.SampleCmp(u_cmp, v.uv, tint.a); return float4(r, r, r, 1.0); }\n"
 
 fn sampler(min : FilterMode, mag : FilterMode, compare : CompareFunc) -> SamplerDesc {
   SamplerDesc::{ wrap_s: AddressMode::Repeat, wrap_t: AddressMode::Repeat, mag_filter: mag, min_filter: min, compare: compare }
@@ -655,7 +701,10 @@ test "depth_render_target_and_compare_sampling" {
     color_format: TextureFormat::Depth32Float,
     msl_fragment_entry: "",
   }
-  let dp = ok_or_panic(dev.create_pipeline(depth_only), "depth-only pipeline")
+  let dp = ok_or_panic(
+    make_pipe(dev, depth_only, HlslShader::{ source: HLSL_COLOR, vertex_entry: "vs_color", fragment_entry: "" }),
+    "depth-only pipeline",
+  )
   let left : Array[Float] = []
   quad(left, -1.0, -1.0, 0.0, 1.0, 0.5, RED)
   let lvb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(left)), "left vb")
@@ -669,11 +718,19 @@ test "depth_render_target_and_compare_sampling" {
   expect(dt == ok_or_panic(dev.render_target_depth_texture(shadow), "again"), "same depth handle")
   let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rt")
   let raw = ok_or_panic(
-    dev.create_pipeline(PipelineDesc::{ ..tex_desc(), glsl_fragment: FS_DEPTH, msl_source: MSL_DEPTH, msl_fragment_entry: "fs_depth" }),
+    make_pipe(
+      dev,
+      PipelineDesc::{ ..tex_desc(), glsl_fragment: FS_DEPTH, msl_source: MSL_DEPTH, msl_fragment_entry: "fs_depth" },
+      HlslShader::{ source: HLSL_DEPTH, vertex_entry: "vs_tex", fragment_entry: "fs_depth" },
+    ),
     "raw depth pipeline",
   )
   let cmp = ok_or_panic(
-    dev.create_pipeline(PipelineDesc::{ ..tex_desc(), glsl_fragment: FS_SHADOW, msl_source: MSL_DEPTH, msl_fragment_entry: "fs_shadow" }),
+    make_pipe(
+      dev,
+      PipelineDesc::{ ..tex_desc(), glsl_fragment: FS_SHADOW, msl_source: MSL_DEPTH, msl_fragment_entry: "fs_shadow" },
+      HlslShader::{ source: HLSL_SHADOW, vertex_entry: "vs_tex", fragment_entry: "fs_shadow" },
+    ),
     "shadow pipeline",
   )
   let vb = uv_vb(dev)
@@ -705,7 +762,11 @@ test "depth_render_target_and_compare_sampling" {
   let rtc = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, true, 1), "rt with depth")
   let own = ok_or_panic(dev.render_target_depth_texture(rtc), "own depth")
   let selfp = ok_or_panic(
-    dev.create_pipeline(PipelineDesc::{ ..tex_desc(), glsl_fragment: FS_DEPTH, msl_source: MSL_DEPTH, msl_fragment_entry: "fs_depth", has_depth: true }),
+    make_pipe(
+      dev,
+      PipelineDesc::{ ..tex_desc(), glsl_fragment: FS_DEPTH, msl_source: MSL_DEPTH, msl_fragment_entry: "fs_depth", has_depth: true },
+      HlslShader::{ source: HLSL_DEPTH, vertex_entry: "vs_tex", fragment_entry: "fs_depth" },
+    ),
     "self pipeline",
   )
   expect_invalid_argument(dev.render_pass(rtc, full_pass(None, None), [DrawCall::{ ..d, pipeline: selfp, textures: [(0, 0, own, near)] }]), "own depth")
@@ -758,7 +819,7 @@ test "polygon_offset_coplanar" {
   }
   let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, true, 1), "rt")
   let less = DepthState::{ test_enabled: true, write_enabled: true, compare: CompareFunc::Less }
-  let first = ok_or_panic(dev.create_pipeline(color_desc(true, 1, less, no_blend())), "first")
+  let first = ok_or_panic(make_pipe(dev, color_desc(true, 1, less, no_blend()), hlsl_color()), "first")
   let r : Array[Float] = []
   quad(r, -1.0, -1.0, 1.0, 1.0, 0.25, RED)
   let g : Array[Float] = []
@@ -768,7 +829,12 @@ test "polygon_offset_coplanar" {
   let cases : Array[(Bool, Float, Bool)] = [(false, 0.0, false), (true, -4.0, true), (true, 0.0, false), (true, 4.0, false)]
   for case in cases {
     let (enabled, units, want_green) = case
-    let opts = PipelineOptions::{ ..PipelineOptions::default(), polygon_offset_enabled: enabled, polygon_offset_units: units }
+    let opts = PipelineOptions::{
+      ..PipelineOptions::default(),
+      polygon_offset_enabled: enabled,
+      polygon_offset_units: units,
+      hlsl: Some(hlsl_color()),
+    }
     let second = ok_or_panic(dev.create_pipeline_with(color_desc(true, 1, less, no_blend()), opts), "second")
     ok_or_panic(dev.render_pass(rt, full_pass(Some((0.0, 0.0, 0.0, 1.0)), Some(1.0)), [draw(first, rv, 6), draw(second, gv, 6)]), "pass")
     let px = ok_or_panic(dev.read_rgba8(rt), "read")
@@ -814,7 +880,7 @@ test "filter_modes_and_generate_mipmaps" {
   }
   let tex = ok_or_panic(dev.create_texture_2d(4, 4, TextureFormat::Rgba8Unorm, true, texels), "mipmapped")
   let rt = ok_or_panic(dev.create_render_target(1, 1, TextureFormat::Rgba8Unorm, false, 1), "1x1")
-  let pipe = ok_or_panic(dev.create_pipeline(tex_desc()), "tex pipeline")
+  let pipe = ok_or_panic(make_pipe(dev, tex_desc(), hlsl_tex()), "tex pipeline")
   let white = ok_or_panic(dev.create_buffer(BufferUsage::Uniform, floats([1.0, 1.0, 1.0, 1.0])), "white")
   let qa = span_vb(dev, 0.4375, 0.6156) // lod 1.3
   let qb = span_vb(dev, 0.25, 0.8123) // lod 1.7
@@ -846,7 +912,7 @@ test "filter_modes_and_generate_mipmaps" {
     ),
     "mipmapped rt",
   )
-  let cp = ok_or_panic(dev.create_pipeline(color_desc(false, 1, no_depth(), no_blend())), "color pipeline")
+  let cp = ok_or_panic(make_pipe(dev, color_desc(false, 1, no_depth(), no_blend()), hlsl_color()), "color pipeline")
   let half_white : Array[Float] = []
   quad(half_white, -1.0, -1.0, 0.0, 1.0, 0.0, (1.0, 1.0, 1.0, 1.0))
   let all_white : Array[Float] = []
@@ -884,7 +950,10 @@ test "hdr_rgba16f_readback" {
     }
     Err(e) => panic("float target: " + e.message())
   }
-  let pipe = ok_or_panic(dev.create_pipeline(PipelineDesc::{ ..color_desc(false, 1, no_depth(), no_blend()), color_format: TextureFormat::Rgba16Float }), "hdr pipeline")
+  let pipe = ok_or_panic(
+    make_pipe(dev, PipelineDesc::{ ..color_desc(false, 1, no_depth(), no_blend()), color_format: TextureFormat::Rgba16Float }, hlsl_color()),
+    "hdr pipeline",
+  )
   let v : Array[Float] = []
   quad(v, -1.0, 0.0, 1.0, 1.0, 0.0, (2.0, 0.5, -1.0, 1.0))
   let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(v)), "vb")
@@ -918,6 +987,12 @@ let MSL_INST : String = "#include <metal_stdlib>\n" + "using namespace metal;\n"
 "vertex VOut vs_inst(VIn v [[stage_in]]) { VOut o; o.pos = float4x4(v.m0, v.m1, v.m2, v.m3) * float4(v.pos, 0.0, 1.0); o.col = v.col; return o; }\n" +
 "fragment float4 fs_color(VOut v [[stage_in]]) { return v.col; }\n"
 
+let HLSL_INST : String = "struct VIn { float2 pos : ATTR0; float4 m0 : ATTR1; float4 m1 : ATTR2;\n" +
+"  float4 m2 : ATTR3; float4 m3 : ATTR4; float4 col : ATTR5; };\n" +
+"struct VOut { float4 pos : SV_Position; float4 col : COLOR0; };\n" +
+"VOut vs_inst(VIn v) { VOut o; o.pos = mul(float4(v.pos, 0.0, 1.0), float4x4(v.m0, v.m1, v.m2, v.m3)); o.col = v.col; return o; }\n" +
+"float4 fs_color(VOut v) : SV_Target { return v.col; }\n"
+
 test "instancing_mat4_stream" {
   let dev = match open_device() {
     Some(d) => d
@@ -939,7 +1014,17 @@ test "instancing_mat4_stream" {
     },
   ]
   let desc = PipelineDesc::{ ..color_desc(false, 1, no_depth(), no_blend()), glsl_vertex: VS_INST, msl_source: MSL_INST, msl_vertex_entry: "vs_inst" }
-  let pipe = ok_or_panic(dev.create_pipeline_with(desc, PipelineOptions::{ ..PipelineOptions::default(), vertex_streams: streams }), "instanced pipeline")
+  let pipe = ok_or_panic(
+    dev.create_pipeline_with(
+      desc,
+      PipelineOptions::{
+        ..PipelineOptions::default(),
+        vertex_streams: streams,
+        hlsl: Some(HlslShader::{ source: HLSL_INST, vertex_entry: "vs_inst", fragment_entry: "fs_color" }),
+      },
+    ),
+    "instanced pipeline",
+  )
   let geo = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats([-0.4, -0.4, 0.4, -0.4, 0.4, 0.4, -0.4, -0.4, 0.4, 0.4, -0.4, 0.4])), "geo")
   // Column-major translation matrices to the four quadrants, then a color.
   let inst : Array[Float] = []
@@ -998,6 +1083,15 @@ test "points_size_and_top_down_point_coord" {
     msl_fragment_entry: "fs_point",
     topology: PrimitiveTopology::PointList,
   }
+  if dev.backend_name() == "d3d11" {
+    match dev.create_pipeline_with(desc, pipe_opts(hlsl_color())) {
+      Err(Unsupported(m)) => expect(m.length() > 0, "PointList Unsupported carries a reason")
+      Ok(_) => panic("D3D11 must refuse PointList")
+      Err(e) => panic("expected Unsupported for D3D11 PointList, got " + e.message())
+    }
+    dev.close()
+    return ()
+  }
   let pipe = ok_or_panic(dev.create_pipeline(desc), "point pipeline")
   let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])), "point")
   let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rt")
@@ -1020,6 +1114,13 @@ let MSL_VTF : String = "#include <metal_stdlib>\n" + "using namespace metal;\n" 
 "  float4 o = lut.sample(s, float2(0.25, 0.5), level(0)); VOut r; r.pos = float4(v.pos.xy + o.xy, v.pos.z, 1.0); r.col = v.col; return r; }\n" +
 "fragment float4 fs_color(VOut v [[stage_in]]) { return v.col; }\n"
 
+let HLSL_VTF : String = "Texture2D<float4> u_lut : register(t0);\n" + "SamplerState u_samp : register(s0);\n" +
+"struct VIn { float3 pos : ATTR0; float4 col : ATTR1; };\n" +
+"struct VOut { float4 pos : SV_Position; float4 col : COLOR0; };\n" +
+"VOut vs_vtf(VIn v) {\n" +
+"  float4 o = u_lut.SampleLevel(u_samp, float2(0.25, 0.5), 0); VOut r; r.pos = float4(v.pos.xy + o.xy, v.pos.z, 1.0); r.col = v.col; return r; }\n" +
+"float4 fs_color(VOut v) : SV_Target { return v.col; }\n"
+
 test "vertex_texture_fetch_rgba32f" {
   let dev = match open_device() {
     Some(d) => d
@@ -1035,7 +1136,10 @@ test "vertex_texture_fetch_rgba32f" {
     msl_vertex_entry: "vs_vtf",
     texture_bindings: [(0, 0, "u_lut")],
   }
-  let pipe = ok_or_panic(dev.create_pipeline(desc), "vtf pipeline")
+  let pipe = ok_or_panic(
+    make_pipe(dev, desc, HlslShader::{ source: HLSL_VTF, vertex_entry: "vs_vtf", fragment_entry: "fs_color" }),
+    "vtf pipeline",
+  )
   let v : Array[Float] = []
   quad(v, -0.25, -0.25, 0.25, 0.25, 0.0, RED)
   let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(v)), "vb")
@@ -1237,4 +1341,30 @@ test "host_api_v1_table" {
   let version = ptr_read_i32(api, 4L)
   expect(size >= 160, "host_api_v1 struct_size")
   expect(version == 1, "host_api_v1 version")
+}
+
+test "hlsl_pipeline_options_encoding" {
+  let dev = match open_device() {
+    Some(d) => d
+    None => return ()
+  }
+  let desc = color_desc(false, 1, no_depth(), no_blend())
+  // Default PipelineOptions carries no HLSL tail (byte-identical to v0.2); passing Some(HlslShader)
+  // appends the optional v0.4 tail, which every backend parses and renders cleanly.
+  let hlsl = hlsl_color()
+  let b_none = encode_pipeline_with(desc, Some(PipelineOptions::default()))
+  let b_hlsl = encode_pipeline_with(desc, Some(pipe_opts(hlsl)))
+  let expected_tail = 12 + hlsl.source.length() + hlsl.vertex_entry.length() + hlsl.fragment_entry.length()
+  expect(b_hlsl.length() == b_none.length() + expected_tail, "v0.4 HLSL tail exact length")
+  for i in 0..<b_none.length() {
+    expect(b_hlsl[i] == b_none[i], "hlsl: None bytes are exact prefix of hlsl: Some bytes")
+  }
+  let pipe = ok_or_panic(dev.create_pipeline_with(desc, pipe_opts(hlsl_color())), "hlsl pipeline")
+  let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rt")
+  let v : Array[Float] = []
+  quad(v, -1.0, -1.0, 1.0, 1.0, 0.0, GREEN)
+  let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(v)), "vb")
+  ok_or_panic(dev.render_pass(rt, full_pass(Some((0.0, 0.0, 0.0, 1.0)), None), [draw(pipe, vb, 6)]), "hlsl pass")
+  expect_pixel(ok_or_panic(dev.read_rgba8(rt), "read"), 8, 8, 0, 255, 0, 255, 0, "hlsl option renders")
+  dev.close()
 }

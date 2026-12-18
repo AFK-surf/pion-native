@@ -314,6 +314,64 @@ jobs:
             echo "::warning title=CI duration > 60s::macos took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
+  windows:
+    name: Windows x86_64
+    runs-on: windows-latest
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Build and run gpu C11 test suite (Direct3D 11 / WARP)
+        run: |
+          set -euo pipefail
+          CC=""
+          for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
+            if [ -x "$cand" ]; then
+              CC="$cand"
+              break
+            fi
+          done
+          if [ -z "$CC" ]; then
+            CC=$(command -v gcc)
+          fi
+          "$CC" --version
+          BIN="$RUNNER_TEMP/pion_gpu_test.exe"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_TESTING \
+            packages/gpu/native/pion_gpu.c \
+            packages/gpu/native/pion_gpu_d3d11.c \
+            packages/gpu/native/pion_gpu_test.c \
+            -ld3d11 -o "$BIN"
+          PION_GPU_REQUIRE_DEVICE=1 "$BIN"
+          PION_GPU_REQUIRE_DEVICE=1 PION_GPU_D3D11_MAX_FL=10_0 "$BIN"
+          PION_GPU_REQUIRE_DEVICE=1 PION_GPU_D3D11_NO_COMPILER=1 "$BIN"
+          rm -f "$BIN"
+
+      - name: Clean worktree
+        run: |
+          DIRTY=$(git status --porcelain --ignored)
+          if [ -n "$DIRTY" ]; then
+            echo "worktree is not clean:"
+            printf '%s\n' "$DIRTY"
+            exit 1
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job windows duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::windows took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
   ci-policy:
     uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@1c9c44f7d3a92360c327e982129c0a49d164cedf
     with:

@@ -1,6 +1,6 @@
 // Cross-platform offscreen 3D GPU access for Pion: one small, safe hardware abstraction over
-// OpenGL ES 3.0 (Linux, Android; EGL loaded at run time) and Metal (macOS, iOS). Windows
-// reports `Unsupported` for now.
+// OpenGL ES 3.0 (Linux, Android; EGL loaded at run time), Metal (macOS, iOS) and Direct3D 11
+// (Windows).
 //
 // Every object is a `priv handle` into the generation-checked table of `native/pion_gpu.c`:
 // callers can neither forge nor read it, objects are only accepted together with the device
@@ -498,26 +498,46 @@ pub struct PipelineDesc {
   pub blend_state : BlendState
 }
 
-/// What `Device::create_pipeline_with` adds to a `PipelineDesc` (v0.2).
+/// HLSL shader source and entry points for the Direct3D 11 backend (Windows, v0.4).
+/// Compiled as `vs_4_0` / `ps_4_0` with `D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR` and
+/// `D3DCOMPILE_ENABLE_STRICTNESS` (legacy `sampler2D`/`tex2D` syntax is rejected). Vertex
+/// attributes bind to `ATTR<location>` semantics, uniform buffers to `cbuffer ... : register(b<slot>)`
+/// with slots `0..13` (`b0..b13`), textures to `register(t<tex_slot>)` and samplers to
+/// `register(s<samp_slot>)` (bound to both vertex and pixel stages; undeclared registers are
+/// refused via reflection). Under column-major packing, write `mul(M, v)` in HLSL to match
+/// `M * v` in GLSL/MSL; only `float4`, `float4x4` and `float4[N]` share identical uniform
+/// layout across all three backends. Leave `fragment_entry` empty for a depth-only pipeline with
+/// no pixel shader.
+pub struct HlslShader {
+  pub source : String
+  pub vertex_entry : String
+  pub fragment_entry : String
+}
+
+/// What `Device::create_pipeline_with` adds to a `PipelineDesc` (v0.2 / v0.4).
 pub struct PipelineOptions {
   /// Depth bias on filled triangles: GLES `glPolygonOffset(factor, units)`, Metal
-  /// `setDepthBias(units, slopeScale: factor)`. Negative values pull geometry towards the viewer
-  /// (decals on a coplanar surface), positive ones push it away (shadow map acne).
+  /// `setDepthBias(units, slopeScale: factor)`, D3D11 `DepthBias` (rounded to integer) /
+  /// `SlopeScaledDepthBias`. Negative values pull geometry towards the viewer (decals on a
+  /// coplanar surface), positive ones push it away (shadow map acne).
   pub polygon_offset_enabled : Bool
   pub polygon_offset_factor : Float
   pub polygon_offset_units : Float
   /// Up to 8 vertex buffer streams, replacing `PipelineDesc::vertex_layout` when not empty
   /// (attribute locations unique across all streams).
   pub vertex_streams : Array[VertexStream]
+  /// Optional HLSL shader for the Direct3D 11 backend (Windows, v0.4).
+  pub hlsl : Option[HlslShader]
 }
 
-/// No polygon offset, the descriptor's own single vertex stream.
+/// No polygon offset, the descriptor's own single vertex stream, no HLSL shader.
 pub fn PipelineOptions::default() -> PipelineOptions {
   PipelineOptions::{
     polygon_offset_enabled: false,
     polygon_offset_factor: 0.0,
     polygon_offset_units: 0.0,
     vertex_streams: [],
+    hlsl: None,
   }
 }
 
@@ -621,7 +641,7 @@ fn b2i(b : Bool) -> Int {
 }
 
 /// Opens the platform's default GPU without any window: `Err(Unsupported(..))` where there is
-/// none (no OpenGL ES 3 driver, no Metal device, Windows).
+/// none (no OpenGL ES 3 driver, no Metal device, no Direct3D 11 device).
 pub fn Device::new_headless() -> Result[Device, GpuError] {
   let cell = ptr_alloc(8L)
   let h = pion_gpu_device_new(cell)
@@ -632,7 +652,7 @@ pub fn Device::new_headless() -> Result[Device, GpuError] {
   Ok(Device::{ handle: h })
 }
 
-/// The compiled-in backend: "gles3", "metal" or "unsupported".
+/// The compiled-in backend: "gles3", "metal", "d3d11" or "unsupported".
 pub fn Device::backend_name(self : Device) -> String {
   let _ = self.handle
   cstr_to_str(pion_gpu_backend_name())
@@ -817,7 +837,7 @@ pub fn Device::create_depth_render_target(
 
 /// The target's depth buffer as a sampleable depth texture (any target with depth), owned by
 /// the target like `render_target_texture`: v = 0 at its top row, values as the depth test
-/// stored them (GLES `0.5 * z_ndc + 0.5`, Metal `z_ndc`). A 4x target resolves its depth into
+/// stored them (GLES `0.5 * z_ndc + 0.5`, Metal and D3D11 `z_ndc`). A 4x target resolves its depth into
 /// it after every pass (one sample per pixel; depth 1 before the first); a device that cannot
 /// resolve multisampled depth refuses it (`InvalidArgument`). A pass drawing into the target
 /// cannot sample it.
@@ -909,11 +929,20 @@ fn encode_pipeline(d : PipelineDesc) -> Bytes {
   encode_pipeline_with(d, None)
 }
 
-// The v0.1 descriptor, then with `opts` the v0.2 extension: polygon offset, the streams
-// (stride, step) and each attribute's stream (attributes listed stream by stream).
+// The v0.1 descriptor, then with `opts` the v0.2 extension (polygon offset, streams and each
+// attribute's stream) and, when `opts.hlsl` is `Some`, the v0.4 HLSL shader tail.
 fn encode_pipeline_with(d : PipelineDesc, opts : Option[PipelineOptions]) -> Bytes {
+  let hlsl_extra = match opts {
+    Some(o) => {
+      match o.hlsl {
+        Some(h) => h.source.length() + h.vertex_entry.length() + h.fragment_entry.length() + 12
+        None => 0
+      }
+    }
+    None => 0
+  }
   let e = Enc::new(
-    256 + d.glsl_vertex.length() + d.glsl_fragment.length() + d.msl_source.length(),
+    256 + d.glsl_vertex.length() + d.glsl_fragment.length() + d.msl_source.length() + hlsl_extra,
   )
   e.str(d.glsl_vertex)
   e.str(d.glsl_fragment)
@@ -999,6 +1028,14 @@ fn encode_pipeline_with(d : PipelineDesc, opts : Option[PipelineOptions]) -> Byt
             e.i32(k)
           }
         }
+      }
+      match o.hlsl {
+        Some(h) => {
+          e.str(h.source)
+          e.str(h.vertex_entry)
+          e.str(h.fragment_entry)
+        }
+        None => ()
       }
     }
     None => ()
@@ -1123,7 +1160,8 @@ pub fn Device::create_pipeline(self : Device, desc : PipelineDesc) -> Result[Pip
   Ok(Pipeline::{ handle: h })
 }
 
-/// `create_pipeline` with polygon offset and several vertex buffer streams (instancing).
+/// `create_pipeline` with polygon offset, several vertex buffer streams (instancing) and / or
+/// HLSL shaders for Direct3D 11.
 pub fn Device::create_pipeline_with(
   self : Device,
   desc : PipelineDesc,

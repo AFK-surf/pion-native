@@ -17,7 +17,10 @@ int pgb_enter(void *dev) {
   (void)dev;
   return PION_GPU_E_UNSUPPORTED;
 }
-void pgb_leave(void *dev) { (void)dev; }
+int pgb_leave(void *dev) {
+  (void)dev;
+  return PION_GPU_OK;
+}
 
 int pgb_buffer_new(void *dev, int usage, const void *data, size_t len, void **out) {
   (void)dev, (void)usage, (void)data, (void)len, (void)out;
@@ -35,6 +38,10 @@ int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *d
   return PION_GPU_E_UNSUPPORTED;
 }
 void pgb_texture_free(void *dev, void *tex) { (void)dev, (void)tex; }
+int pgb_texture_generate_mipmaps(void *dev, void *tex, char **err) {
+  (void)dev, (void)tex, (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}
 
 int pgb_sampler_new(void *dev, const pgb_sampler_desc *d, void **out) {
   (void)dev, (void)d, (void)out;
@@ -42,10 +49,10 @@ int pgb_sampler_new(void *dev, const pgb_sampler_desc *d, void **out) {
 }
 void pgb_sampler_free(void *dev, void *samp) { (void)dev, (void)samp; }
 
-int pgb_rt_new(void *dev, int w, int h, int fmt, int has_depth, int samples, void **out,
-               void **color, char **err) {
-  (void)dev, (void)w, (void)h, (void)fmt, (void)has_depth, (void)samples, (void)out, (void)color,
-      (void)err;
+int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int mipmaps, void **out,
+               void **color, void **depth, char **err) {
+  (void)dev, (void)w, (void)h, (void)fmt, (void)depth_fmt, (void)samples, (void)mipmaps, (void)out,
+      (void)color, (void)depth, (void)err;
   return PION_GPU_E_UNSUPPORTED;
 }
 void pgb_rt_free(void *dev, void *rt) { (void)dev, (void)rt; }
@@ -63,6 +70,10 @@ int pgb_render_pass(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *d
   return PION_GPU_E_UNSUPPORTED;
 }
 int pgb_read_rgba8(void *dev, void *rt, int w, int h, unsigned char *out, char **err) {
+  (void)dev, (void)rt, (void)w, (void)h, (void)out, (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}
+int pgb_read_rgba16f(void *dev, void *rt, int w, int h, unsigned char *out, char **err) {
   (void)dev, (void)rt, (void)w, (void)h, (void)out, (void)err;
   return PION_GPU_E_UNSUPPORTED;
 }

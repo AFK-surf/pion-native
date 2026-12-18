@@ -46,6 +46,11 @@ extern "C" {
 #define PION_GPU_FMT_RGBA16_FLOAT 3
 #define PION_GPU_FMT_DEPTH24_STENCIL8 4
 #define PION_GPU_FMT_DEPTH32_FLOAT 5
+/* Four little-endian float32 (16 bytes per texel): sampled textures only, Nearest filters, no
+ * mipmaps (not a render target or pipeline color format). */
+#define PION_GPU_FMT_RGBA32_FLOAT 6
+/* No color (or no depth) attachment, in `pion_gpu_rt_new_ex`. */
+#define PION_GPU_FMT_NONE (-1)
 
 /* Buffer usages (`BufferUsage`). */
 #define PION_GPU_BUF_VERTEX 0
@@ -61,6 +66,9 @@ extern "C" {
 #define PION_GPU_FILTER_NEAREST 0
 #define PION_GPU_FILTER_LINEAR 1
 #define PION_GPU_FILTER_LINEAR_MIPMAP_LINEAR 2
+#define PION_GPU_FILTER_NEAREST_MIPMAP_NEAREST 3 /* v0.2: values kept, new ones appended */
+#define PION_GPU_FILTER_LINEAR_MIPMAP_NEAREST 4
+#define PION_GPU_FILTER_NEAREST_MIPMAP_LINEAR 5
 #define PION_GPU_CMP_NONE 0
 #define PION_GPU_CMP_NEVER 1
 #define PION_GPU_CMP_LESS 2
@@ -78,6 +86,9 @@ extern "C" {
 #define PION_GPU_TOPO_TRIANGLES 0
 #define PION_GPU_TOPO_LINES 1
 #define PION_GPU_TOPO_POINTS 2
+/* `VertexStepMode`: how a vertex buffer stream advances. */
+#define PION_GPU_STEP_VERTEX 0
+#define PION_GPU_STEP_INSTANCE 1
 #define PION_GPU_CULL_NONE 0
 #define PION_GPU_CULL_FRONT 1
 #define PION_GPU_CULL_BACK 2
@@ -105,6 +116,8 @@ extern "C" {
 #define PION_GPU_MAX_ATTRS 16              /* vertex attribute locations 0..15 */
 #define PION_GPU_MAX_TEXTURE_BINDINGS 16   /* per pipeline */
 #define PION_GPU_MAX_STRIDE 2048           /* vertex stride, a positive multiple of 4 */
+#define PION_GPU_MAX_VERTEX_BUFFERS 8      /* vertex buffer streams per pipeline / draw */
+#define PION_GPU_MAX_INSTANCES (1 << 24)   /* per draw */
 #define PION_GPU_MAX_BUFFER_BYTES (256LL << 20)
 #define PION_GPU_MAX_TEXTURE_DIM 16384     /* also capped by the device's own limit */
 #define PION_GPU_MAX_DRAWS 65536           /* per render pass */
@@ -124,22 +137,49 @@ int pion_gpu_buffer_update(int64_t dev, int64_t buf, int64_t offset, const void 
                            char **err);
 void pion_gpu_buffer_destroy(int64_t dev, int64_t buf);
 
-/* `len` is 0 (zero-filled texture) or exactly `w * h * bytes_per_texel` (4, or 8 for
- * RGBA16F; half floats as IEEE binary16 little-endian). Depth formats are refused. */
+/* `len` is 0 (zero-filled texture) or exactly `w * h * bytes_per_texel` (4, 8 for RGBA16F, 16
+ * for RGBA32F; half floats as IEEE binary16 little-endian). Depth formats are refused, as are
+ * mipmaps of RGBA32F. */
 int64_t pion_gpu_texture_new(int64_t dev, int w, int h, int fmt, int mipmaps, const void *data,
                              int64_t len, char **err);
 void pion_gpu_texture_destroy(int64_t dev, int64_t tex);
+/* Regenerates levels 1.. of a mipmapped color texture (uploaded with mipmaps, or a mipmapped
+ * render target's texture) from level 0. Float formats need float render target support. */
+int pion_gpu_texture_generate_mipmaps(int64_t dev, int64_t tex, char **err);
 
+/* `mag` is Nearest or Linear; `min` any filter (the mipmap ones read lower levels of mipmapped
+ * textures). `compare` other than None makes a depth-compare sampler: it may only sample depth
+ * textures (GLES `GL_COMPARE_REF_TO_TEXTURE`, Metal `compareFunction`; result = ref OP depth).
+ * A depth texture sampled without compare reads the raw depth and needs Nearest filters (GLES 3
+ * cannot filter it): mag Nearest, min Nearest or NearestMipmapNearest (one level, unfiltered); so
+ * do RGBA32F textures. These rules hold for each (texture slot, sampler slot) pair a pipeline
+ * declares, whichever draw rows bind the two. */
 int64_t pion_gpu_sampler_new(int64_t dev, int wrap_s, int wrap_t, int mag, int min, int compare,
                              char **err);
 void pion_gpu_sampler_destroy(int64_t dev, int64_t samp);
 
+/* `has_depth` gives the target a depth buffer (`PION_GPU_FMT_DEPTH24_STENCIL8`: GLES
+ * `DEPTH24_STENCIL8`, Metal `Depth32Float`). Same as `pion_gpu_rt_new_ex` with that depth format
+ * (or none) and no mipmaps. */
 int64_t pion_gpu_rt_new(int64_t dev, int w, int h, int color_fmt, int has_depth, int samples,
                         char **err);
+/* `color_fmt` a color format or `PION_GPU_FMT_NONE` (a depth-only target, e.g. a shadow map:
+ * passes write depth only, its pipelines use the depth format as `color_format`), `depth_fmt`
+ * `PION_GPU_FMT_DEPTH24_STENCIL8` / `PION_GPU_FMT_DEPTH32_FLOAT` (Metal stores both as
+ * `Depth32Float`) or `PION_GPU_FMT_NONE`; at least one of them. `mipmaps` gives the color texture
+ * a full mip chain (level 0 is rendered; `pion_gpu_texture_generate_mipmaps` fills the rest).
+ * Depth-only targets take 1 sample and no mipmaps. */
+int64_t pion_gpu_rt_new_ex(int64_t dev, int w, int h, int color_fmt, int depth_fmt, int samples,
+                           int mipmaps, char **err);
 /* The render target's (resolved) color texture as a texture handle owned by the render
  * target: the same handle on every call while it lives; destroying the render target
  * invalidates it, destroying the texture handle only drops the handle. */
 int64_t pion_gpu_rt_texture(int64_t dev, int64_t rt, char **err);
+/* The render target's depth buffer as a sampleable depth texture (single-sample targets with a
+ * depth buffer), owned by the render target like `pion_gpu_rt_texture`: v = 0 at its top row,
+ * values as the depth test stored them (GLES: `0.5 * z_ndc + 0.5`, Metal: `z_ndc`). A pass
+ * drawing into the target cannot sample it. */
+int64_t pion_gpu_rt_depth_texture(int64_t dev, int64_t rt, char **err);
 /* Width and height into out[0], out[1]. */
 int pion_gpu_rt_size(int64_t dev, int64_t rt, int64_t *out);
 void pion_gpu_rt_destroy(int64_t dev, int64_t rt);
@@ -155,6 +195,9 @@ int pion_gpu_render_pass(int64_t dev, int64_t rt, const void *pass, int64_t len,
 /* Copies the render target's color (RGBA8 / RGBA8 sRGB targets only) as top-down RGBA8 into
  * `out`, which must hold `w * h * 4` bytes (`cap`). */
 int pion_gpu_read_rgba8(int64_t dev, int64_t rt, void *out, int64_t cap, char **err);
+/* Copies an RGBA16F target's color as top-down RGBA half floats (IEEE binary16, little-endian,
+ * 8 bytes per pixel) into `out`, which must hold `w * h * 8` bytes. */
+int pion_gpu_read_rgba16f(int64_t dev, int64_t rt, void *out, int64_t cap, char **err);
 
 #ifdef __cplusplus
 }

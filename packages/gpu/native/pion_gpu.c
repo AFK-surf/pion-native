@@ -69,23 +69,33 @@ struct pg_rt;
 typedef struct pg_texture {
   void *bk;
   int w, h, fmt;
-  struct pg_rt *rt; /* non-NULL: a render target's color texture, owned by it */
+  int levels;       /* mip levels (1: not mipmapped) */
+  struct pg_rt *rt; /* non-NULL: a render target's color or depth texture, owned by it */
 } pg_texture;
 
 typedef struct pg_sampler {
   void *bk;
+  int mag, min, compare;
 } pg_sampler;
 
 typedef struct pg_rt {
   void *bk;
-  int w, h, fmt, has_depth, samples;
-  pg_texture color;
-  int64_t view; /* the handle `pion_gpu_rt_texture` gave out (0: none); g_table_lock */
+  int w, h, has_depth, samples;
+  int fmt;          /* the color format, or the depth format of a depth-only target */
+  int color_fmt, depth_fmt; /* PION_GPU_FMT_NONE when absent */
+  pg_texture color; /* bk NULL: no color (depth-only target) */
+  pg_texture depth; /* bk NULL: no sampleable depth (none, or multisampled) */
+  int64_t view;     /* the handle `pion_gpu_rt_texture` gave out (0: none); g_table_lock */
+  int64_t dview;    /* the handle `pion_gpu_rt_depth_texture` gave out (0: none); g_table_lock */
 } pg_rt;
 
 typedef struct pg_pipeline {
   void *bk;
-  int color_format, has_depth, sample_count, stride, n_attrs;
+  int color_format, has_depth, sample_count;
+  int n_streams;
+  int stream_stride[PION_GPU_MAX_VERTEX_BUFFERS];
+  int stream_step[PION_GPU_MAX_VERTEX_BUFFERS];
+  int stream_used[PION_GPU_MAX_VERTEX_BUFFERS]; /* the stream feeds at least one attribute */
   int n_ub;
   int ub_slot[PION_GPU_MAX_BINDING_SLOT + 1];
   int64_t ub_min[PION_GPU_MAX_BINDING_SLOT + 1];
@@ -147,13 +157,33 @@ static int texel_bytes(int fmt) {
       return 4;
     case PION_GPU_FMT_RGBA16_FLOAT:
       return 8;
+    case PION_GPU_FMT_RGBA32_FLOAT:
+      return 16;
     default:
       return 0; /* depth formats and unknown values are not color formats */
   }
 }
 
+/* Color formats a render target / pipeline can draw into (RGBA32F is sample-only). */
+static int is_target_fmt(int fmt) {
+  return texel_bytes(fmt) != 0 && fmt != PION_GPU_FMT_RGBA32_FLOAT;
+}
+
 static int is_float_fmt(int fmt) {
   return fmt == PION_GPU_FMT_RG16_FLOAT || fmt == PION_GPU_FMT_RGBA16_FLOAT;
+}
+
+static int is_depth_fmt(int fmt) {
+  return fmt == PION_GPU_FMT_DEPTH24_STENCIL8 || fmt == PION_GPU_FMT_DEPTH32_FLOAT;
+}
+
+static int mip_levels(int w, int h) {
+  int m = w > h ? w : h, n = 1;
+  while (m > 1) {
+    m >>= 1;
+    n++;
+  }
+  return n;
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -311,9 +341,17 @@ static int dev_enter(pg_device *d) {
   return rc;
 }
 
-static void dev_leave(pg_device *d) {
-  pgb_leave(d->bk);
+/* Leaves the backend and unlocks the device; a status when the backend could not restore the
+ * thread's previous bindings (the call's own result wins when it already failed). */
+static int dev_leave(pg_device *d) {
+  int rc = pgb_leave(d->bk);
   pg_unlock(&d->lock);
+  return rc;
+}
+
+static int leave_with(pg_device *d, int rc) {
+  int lrc = dev_leave(d);
+  return rc != PION_GPU_OK ? rc : lrc;
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -360,15 +398,33 @@ static void free_obj(pg_device *d, int kind, void *obj) {
   }
 }
 
-/* Frees an object the caller created but could not register (device lock not held). */
+/* Frees an object the caller created but could not register (device lock not held). Teardown
+ * cannot fail: a host binding that could not be restored afterwards is reported by the next
+ * call on that thread, so its status is dropped here on purpose. */
 static void discard_obj(pg_device *d, int kind, void *obj) {
   pg_lock(&d->lock);
   int entered = pgb_enter(d->bk) == PION_GPU_OK;
   free_obj(d, kind, obj);
   if (entered) {
-    pgb_leave(d->bk);
+    (void)pgb_leave(d->bk);
   }
   pg_unlock(&d->lock);
+}
+
+/* Drops a render target's texture handle `*viewp` (destroying the target): frees its slot after
+ * draining it, or waits for a concurrent `pion_gpu_texture_destroy` of it to finish. */
+static void drop_view_locked(int64_t *viewp) {
+  int64_t v = slot_of_locked(*viewp, K_TEXTURE);
+  if (v >= 0 && !g_slots[v].closing) {
+    g_slots[v].closing = 1;
+    drain_locked((uint32_t)v);
+    free_slot_locked((uint32_t)v);
+  } else {
+    while (v >= 0 && *viewp != 0 && slot_of_locked(*viewp, K_TEXTURE) == v) {
+      pg_wait(&g_cond, &g_table_lock);
+    }
+  }
+  *viewp = 0;
 }
 
 static void destroy_obj(int64_t dev, int64_t h, int kind) {
@@ -392,6 +448,9 @@ static void destroy_obj(int64_t dev, int64_t h, int kind) {
     if (r->view == h) {
       r->view = 0;
     }
+    if (r->dview == h) {
+      r->dview = 0;
+    }
     free_slot_locked((uint32_t)o);
     pg_broadcast(&g_cond);
     unpin_locked((uint32_t)d);
@@ -400,18 +459,8 @@ static void destroy_obj(int64_t dev, int64_t h, int kind) {
   }
   if (kind == K_RT) {
     pg_rt *r = (pg_rt *)obj;
-    int64_t v = slot_of_locked(r->view, K_TEXTURE);
-    if (v >= 0 && !g_slots[v].closing) {
-      g_slots[v].closing = 1;
-      drain_locked((uint32_t)v);
-      free_slot_locked((uint32_t)v);
-    } else {
-      /* Being dropped by `pion_gpu_texture_destroy` on another thread: wait until it is. */
-      while (v >= 0 && r->view != 0 && slot_of_locked(r->view, K_TEXTURE) == v) {
-        pg_wait(&g_cond, &g_table_lock);
-      }
-    }
-    r->view = 0;
+    drop_view_locked(&r->view);
+    drop_view_locked(&r->dview);
   }
   drain_locked((uint32_t)o);
   free_slot_locked((uint32_t)o);
@@ -504,7 +553,7 @@ void pion_gpu_device_close(int64_t dev) {
         free_obj(dv, batch[j].kind, batch[j].obj);
       }
       if (entered) {
-        pgb_leave(dv->bk);
+        (void)pgb_leave(dv->bk); /* teardown: see discard_obj */
       }
       pg_unlock(&dv->lock);
     }
@@ -583,10 +632,14 @@ int64_t pion_gpu_buffer_new(int64_t dev, int usage, const void *data, int64_t le
     goto out;
   }
   rc = pgb_buffer_new(d->bk, usage, data, (size_t)len, &b->bk);
-  dev_leave(d);
+  rc = leave_with(d, (int)rc);
   if (rc != PION_GPU_OK) {
-    free(b->shadow);
-    free(b);
+    if (b->bk) {
+      discard_obj(d, K_BUFFER, b);
+    } else {
+      free(b->shadow);
+      free(b);
+    }
     goto out;
   }
   rc = register_obj((uint32_t)di, K_BUFFER, b);
@@ -621,7 +674,7 @@ int pion_gpu_buffer_update(int64_t dev, int64_t buf, int64_t offset, const void 
         memcpy(b->shadow + offset, data, (size_t)len);
         b->max_index = max_index_of(b->shadow, isz, 0, b->size / isz);
       }
-      dev_leave(d);
+      rc = leave_with(d, rc);
     }
   }
   unpin_pair(di, bi);
@@ -642,6 +695,9 @@ int64_t pion_gpu_texture_new(int64_t dev, int w, int h, int fmt, int mipmaps, co
   }
   if (w <= 0 || h <= 0 || w > PION_GPU_MAX_TEXTURE_DIM || h > PION_GPU_MAX_TEXTURE_DIM) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "texture size must be 1..16384");
+  }
+  if (fmt == PION_GPU_FMT_RGBA32_FLOAT && mipmaps) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "Rgba32Float textures cannot be mipmapped");
   }
   int64_t need = (int64_t)w * h * bpp;
   if (len != 0 && (len != need || !data)) {
@@ -665,13 +721,18 @@ int64_t pion_gpu_texture_new(int64_t dev, int w, int h, int fmt, int mipmaps, co
   t->w = w;
   t->h = h;
   t->fmt = fmt;
+  t->levels = mipmaps ? mip_levels(w, h) : 1;
   rc = dev_enter(d);
   if (rc == PION_GPU_OK) {
     rc = pgb_texture_new(d->bk, w, h, fmt, mipmaps != 0, len ? data : NULL, &t->bk, err);
-    dev_leave(d);
+    rc = leave_with(d, (int)rc);
   }
   if (rc != PION_GPU_OK) {
-    free(t);
+    if (t->bk) {
+      discard_obj(d, K_TEXTURE, t);
+    } else {
+      free(t);
+    }
     goto out;
   }
   rc = register_obj((uint32_t)di, K_TEXTURE, t);
@@ -686,6 +747,31 @@ out:
 
 void pion_gpu_texture_destroy(int64_t dev, int64_t tex) { destroy_obj(dev, tex, K_TEXTURE); }
 
+int pion_gpu_texture_generate_mipmaps(int64_t dev, int64_t tex, char **err) {
+  uint32_t di, ti;
+  if (pin_pair(dev, tex, K_TEXTURE, &di, &ti) != PION_GPU_OK) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj(di);
+  pg_texture *t = (pg_texture *)g_slots[ti].obj; /* pinned (a render target's: the target too) */
+  int rc;
+  if (is_depth_fmt(t->fmt)) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "depth textures have no mipmaps");
+  } else if (t->levels <= 1) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "texture has no mip levels (create it with mipmaps)");
+  } else if (is_float_fmt(t->fmt) && !d->caps.float_targets) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "float mipmap generation is not supported by this device");
+  } else {
+    rc = dev_enter(d);
+    if (rc == PION_GPU_OK) {
+      rc = pgb_texture_generate_mipmaps(d->bk, t->bk, err);
+      rc = leave_with(d, rc);
+    }
+  }
+  unpin_pair(di, ti);
+  return rc;
+}
+
 int64_t pion_gpu_sampler_new(int64_t dev, int wrap_s, int wrap_t, int mag, int min, int compare,
                              char **err) {
   if (wrap_s < 0 || wrap_s > PION_GPU_ADDR_MIRROR || wrap_t < 0 || wrap_t > PION_GPU_ADDR_MIRROR) {
@@ -694,7 +780,7 @@ int64_t pion_gpu_sampler_new(int64_t dev, int wrap_s, int wrap_t, int mag, int m
   if (mag < 0 || mag > PION_GPU_FILTER_LINEAR) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "mag_filter must be Nearest or Linear");
   }
-  if (min < 0 || min > PION_GPU_FILTER_LINEAR_MIPMAP_LINEAR) {
+  if (min < 0 || min > PION_GPU_FILTER_NEAREST_MIPMAP_LINEAR) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "unknown min_filter");
   }
   if (compare < PION_GPU_CMP_NONE || compare > PION_GPU_CMP_ALWAYS) {
@@ -711,14 +797,21 @@ int64_t pion_gpu_sampler_new(int64_t dev, int wrap_s, int wrap_t, int mag, int m
     rc = PION_GPU_E_OUT_OF_MEMORY;
     goto out;
   }
+  s->mag = mag;
+  s->min = min;
+  s->compare = compare;
   pgb_sampler_desc sd = {wrap_s, wrap_t, mag, min, compare};
   rc = dev_enter(d);
   if (rc == PION_GPU_OK) {
     rc = pgb_sampler_new(d->bk, &sd, &s->bk);
-    dev_leave(d);
+    rc = leave_with(d, (int)rc);
   }
   if (rc != PION_GPU_OK) {
-    free(s);
+    if (s->bk) {
+      discard_obj(d, K_SAMPLER, s);
+    } else {
+      free(s);
+    }
     goto out;
   }
   rc = register_obj((uint32_t)di, K_SAMPLER, s);
@@ -737,16 +830,29 @@ void pion_gpu_sampler_destroy(int64_t dev, int64_t samp) { destroy_obj(dev, samp
 /* Render targets                                                                               */
 /* ------------------------------------------------------------------------------------------ */
 
-int64_t pion_gpu_rt_new(int64_t dev, int w, int h, int color_fmt, int has_depth, int samples,
-                        char **err) {
-  if (texel_bytes(color_fmt) == 0) {
-    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "render target color format must be a color format");
+int64_t pion_gpu_rt_new_ex(int64_t dev, int w, int h, int color_fmt, int depth_fmt, int samples,
+                           int mipmaps, char **err) {
+  if (color_fmt != PION_GPU_FMT_NONE && !is_target_fmt(color_fmt)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT,
+                "render target color format must be Rgba8Unorm, Rgba8UnormSrgb, Rg16Float or Rgba16Float");
+  }
+  if (depth_fmt != PION_GPU_FMT_NONE && !is_depth_fmt(depth_fmt)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "render target depth format must be a depth format");
+  }
+  if (color_fmt == PION_GPU_FMT_NONE && depth_fmt == PION_GPU_FMT_NONE) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "render target needs a color or a depth format");
   }
   if (w <= 0 || h <= 0 || w > PION_GPU_MAX_TEXTURE_DIM || h > PION_GPU_MAX_TEXTURE_DIM) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "render target size must be 1..16384");
   }
   if (samples != 1 && samples != 4) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "sample_count must be 1 or 4");
+  }
+  if (mipmaps != 0 && mipmaps != 1) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "mipmaps must be 0 or 1");
+  }
+  if (color_fmt == PION_GPU_FMT_NONE && (samples != 1 || mipmaps)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "a depth-only render target takes 1 sample and no mipmaps");
   }
   int64_t di = pin_device(dev);
   if (di < 0) {
@@ -769,20 +875,30 @@ int64_t pion_gpu_rt_new(int64_t dev, int w, int h, int color_fmt, int has_depth,
   }
   r->w = w;
   r->h = h;
-  r->fmt = color_fmt;
-  r->has_depth = has_depth != 0;
+  r->color_fmt = color_fmt;
+  r->depth_fmt = depth_fmt;
+  r->fmt = color_fmt != PION_GPU_FMT_NONE ? color_fmt : depth_fmt;
+  r->has_depth = depth_fmt != PION_GPU_FMT_NONE;
   r->samples = samples;
-  r->color.w = w;
-  r->color.h = h;
+  r->color.w = r->depth.w = w;
+  r->color.h = r->depth.h = h;
   r->color.fmt = color_fmt;
-  r->color.rt = r;
+  r->color.levels = mipmaps ? mip_levels(w, h) : 1;
+  r->depth.fmt = depth_fmt;
+  r->depth.levels = 1;
+  r->color.rt = r->depth.rt = r;
   rc = dev_enter(d);
   if (rc == PION_GPU_OK) {
-    rc = pgb_rt_new(d->bk, w, h, color_fmt, r->has_depth, samples, &r->bk, &r->color.bk, err);
-    dev_leave(d);
+    rc = pgb_rt_new(d->bk, w, h, color_fmt, depth_fmt, samples, mipmaps, &r->bk, &r->color.bk,
+                    &r->depth.bk, err);
+    rc = leave_with(d, (int)rc);
   }
   if (rc != PION_GPU_OK) {
-    free(r);
+    if (r->bk) {
+      discard_obj(d, K_RT, r);
+    } else {
+      free(r);
+    }
     goto out;
   }
   rc = register_obj((uint32_t)di, K_RT, r);
@@ -795,25 +911,65 @@ out:
   return rc;
 }
 
-int64_t pion_gpu_rt_texture(int64_t dev, int64_t rt, char **err) {
-  pg_lock(&g_table_lock);
-  int64_t d = lookup_locked(dev, K_DEVICE, -1);
-  int64_t o = d >= 0 ? lookup_locked(rt, K_RT, d) : -1;
-  if (o < 0) {
-    pg_unlock(&g_table_lock);
-    return PION_GPU_E_INVALID_HANDLE;
+int64_t pion_gpu_rt_new(int64_t dev, int w, int h, int color_fmt, int has_depth, int samples,
+                        char **err) {
+  if (color_fmt == PION_GPU_FMT_NONE) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "render target color format must be a color format");
   }
-  pg_rt *r = (pg_rt *)g_slots[o].obj;
-  int64_t h = r->view;
-  if (h == 0 || lookup_locked(h, K_TEXTURE, d) < 0) {
-    h = alloc_slot_locked(K_TEXTURE, &r->color, (uint32_t)d);
-    r->view = h > 0 ? h : 0;
+  return pion_gpu_rt_new_ex(dev, w, h, color_fmt,
+                            has_depth ? PION_GPU_FMT_DEPTH24_STENCIL8 : PION_GPU_FMT_NONE, samples, 0,
+                            err);
+}
+
+/* The handle of one of a render target's own textures (`depth`: its depth texture), allocated
+ * on first use and given out again while it lives. */
+static int64_t rt_view(int64_t dev, int64_t rt, int depth, char **err) {
+  pg_lock(&g_table_lock);
+  int64_t h;
+  for (;;) {
+    int64_t d = lookup_locked(dev, K_DEVICE, -1);
+    int64_t o = d >= 0 ? lookup_locked(rt, K_RT, d) : -1;
+    if (o < 0) {
+      pg_unlock(&g_table_lock);
+      return PION_GPU_E_INVALID_HANDLE;
+    }
+    pg_rt *r = (pg_rt *)g_slots[o].obj;
+    pg_texture *t = depth ? &r->depth : &r->color;
+    int64_t *viewp = depth ? &r->dview : &r->view;
+    if (!t->bk) {
+      pg_unlock(&g_table_lock);
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT,
+                  depth ? "render target has no sampleable depth (needs a depth buffer and 1 sample)"
+                        : "a depth-only render target has no color texture");
+    }
+    h = *viewp;
+    if (h != 0 && lookup_locked(h, K_TEXTURE, d) >= 0) {
+      break; /* the live handle: give it out again */
+    }
+    int64_t v = h != 0 ? slot_of_locked(h, K_TEXTURE) : -1;
+    if (v >= 0 && g_slots[v].closing) {
+      /* A `pion_gpu_texture_destroy` of the old handle is draining it; it clears `*viewp` and
+       * frees the slot before broadcasting. Replacing `*viewp` now would lose track of that
+       * retirement (the render target's destroy only waits for the handle it records), so wait
+       * for it, then look everything up again: the render target may be gone by then. */
+      pg_wait(&g_cond, &g_table_lock);
+      continue;
+    }
+    h = alloc_slot_locked(K_TEXTURE, t, (uint32_t)d);
+    *viewp = h > 0 ? h : 0;
+    break;
   }
   pg_unlock(&g_table_lock);
   if (h < 0) {
     return fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
   }
   return h;
+}
+
+int64_t pion_gpu_rt_texture(int64_t dev, int64_t rt, char **err) { return rt_view(dev, rt, 0, err); }
+
+int64_t pion_gpu_rt_depth_texture(int64_t dev, int64_t rt, char **err) {
+  return rt_view(dev, rt, 1, err);
 }
 
 int pion_gpu_rt_size(int64_t dev, int64_t rt, int64_t *out) {
@@ -987,19 +1143,17 @@ static int parse_pipeline(const void *data, int64_t len, pgb_pipeline_desc *pd, 
   if (r.bad || !in_range(na, 0, PION_GPU_MAX_ATTRS)) {
     goto bad;
   }
-  if (na > 0 && (!in_range(pd->stride, 4, PION_GPU_MAX_STRIDE) || pd->stride % 4 != 0)) {
-    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex stride must be a multiple of 4 in 4..2048");
-  }
   for (int i = 0; i < na; i++) {
     pgb_attr *a = &pd->attrs[i];
     a->location = rd_i32(&r);
     a->format = rd_i32(&r);
     a->offset = rd_i32(&r);
     pd->n_attrs = i + 1;
-    int sz = vf_bytes(a->format);
-    if (r.bad || !in_range(a->location, 0, PION_GPU_MAX_ATTRS - 1) || sz == 0 || a->offset < 0 ||
-        a->offset % 4 != 0 || a->offset > pd->stride - sz) {
-      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex attribute out of range of the stride");
+    if (r.bad) {
+      goto bad;
+    }
+    if (!in_range(a->location, 0, PION_GPU_MAX_ATTRS - 1) || vf_bytes(a->format) == 0) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex attribute location or format out of range");
     }
     for (int j = 0; j < i; j++) {
       if (pd->attrs[j].location == a->location) {
@@ -1023,11 +1177,67 @@ static int parse_pipeline(const void *data, int64_t len, pgb_pipeline_desc *pd, 
   pd->src_alpha = rd_i32(&r);
   pd->dst_alpha = rd_i32(&r);
   pd->op_alpha = rd_i32(&r);
+  /* v0.2 extension (optional, so v0.1 descriptors still parse): polygon offset, then the
+   * vertex buffer streams (stride, step mode) and each attribute's stream. Without it there is
+   * one per-vertex stream of `stride` holding every attribute. */
+  pd->n_streams = 1;
+  pd->stream_stride[0] = pd->stride;
+  pd->stream_step[0] = PION_GPU_STEP_VERTEX;
+  if (!r.bad && r.pos < r.len) {
+    pd->polygon_offset = rd_i32(&r);
+    pd->offset_factor = rd_f32(&r);
+    pd->offset_units = rd_f32(&r);
+    int ns = rd_i32(&r);
+    if (r.bad || !in_range(ns, 1, PION_GPU_MAX_VERTEX_BUFFERS)) {
+      goto bad;
+    }
+    pd->n_streams = ns;
+    for (int i = 0; i < ns; i++) {
+      pd->stream_stride[i] = rd_i32(&r);
+      pd->stream_step[i] = rd_i32(&r);
+    }
+    for (int i = 0; i < pd->n_attrs; i++) {
+      pd->attrs[i].slot = rd_i32(&r);
+    }
+    if (r.bad) {
+      goto bad;
+    }
+    if (pd->stream_stride[0] != pd->stride) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "stream 0 stride differs from the vertex layout stride");
+    }
+  }
   if (r.bad || r.pos != r.len) {
     goto bad;
   }
-  if (texel_bytes(pd->color_format) == 0) {
+  for (int s = 0; s < pd->n_streams; s++) {
+    if (!in_range(pd->stream_step[s], PION_GPU_STEP_VERTEX, PION_GPU_STEP_INSTANCE)) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "unknown vertex step mode");
+    }
+  }
+  for (int i = 0; i < pd->n_attrs; i++) {
+    pgb_attr *a = &pd->attrs[i];
+    if (!in_range(a->slot, 0, pd->n_streams - 1)) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex attribute stream out of range");
+    }
+    int st = pd->stream_stride[a->slot];
+    if (!in_range(st, 4, PION_GPU_MAX_STRIDE) || st % 4 != 0) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex stride must be a multiple of 4 in 4..2048");
+    }
+    if (a->offset < 0 || a->offset % 4 != 0 || a->offset > st - vf_bytes(a->format)) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex attribute out of range of the stride");
+    }
+  }
+  pd->depth_only = is_depth_fmt(pd->color_format);
+  if (!is_target_fmt(pd->color_format) && !pd->depth_only) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "pipeline color format must be a color format");
+  }
+  if (pd->depth_only && (pd->has_depth != 1 || pd->sample_count != 1)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT,
+                "a depth-only pipeline (depth color_format) needs has_depth and 1 sample");
+  }
+  if (!in_range(pd->polygon_offset, 0, 1) || !isfinite(pd->offset_factor) ||
+      !isfinite(pd->offset_units)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "polygon offset must be finite");
   }
   if (!in_range(pd->has_depth, 0, 1) || (pd->sample_count != 1 && pd->sample_count != 4) ||
       !in_range(pd->topology, 0, 2) || !in_range(pd->cull_mode, 0, 2) ||
@@ -1044,6 +1254,11 @@ static int parse_pipeline(const void *data, int64_t len, pgb_pipeline_desc *pd, 
   if (!pd->has_depth) {
     pd->depth_test = 0;
     pd->depth_write = 0;
+    pd->polygon_offset = 0;
+  }
+  if (!pd->polygon_offset) {
+    pd->offset_factor = 0.0f;
+    pd->offset_units = 0.0f;
   }
   return PION_GPU_OK;
 bad:
@@ -1083,8 +1298,14 @@ int64_t pion_gpu_pipeline_new(int64_t dev, const void *desc, int64_t len, char *
   p->color_format = pd.color_format;
   p->has_depth = pd.has_depth;
   p->sample_count = pd.sample_count;
-  p->stride = pd.stride;
-  p->n_attrs = pd.n_attrs;
+  p->n_streams = pd.n_streams;
+  for (int i = 0; i < pd.n_streams; i++) {
+    p->stream_stride[i] = pd.stream_stride[i];
+    p->stream_step[i] = pd.stream_step[i];
+  }
+  for (int i = 0; i < pd.n_attrs; i++) {
+    p->stream_used[pd.attrs[i].slot] = 1;
+  }
   p->n_ub = pd.n_uniform_blocks;
   for (int i = 0; i < pd.n_uniform_blocks; i++) {
     p->ub_slot[i] = pd.uniform_blocks[i].slot;
@@ -1097,10 +1318,14 @@ int64_t pion_gpu_pipeline_new(int64_t dev, const void *desc, int64_t len, char *
   rc = dev_enter(d);
   if (rc == PION_GPU_OK) {
     rc = pgb_pipeline_new(d->bk, &pd, &p->bk, p->ub_min, err);
-    dev_leave(d);
+    rc = leave_with(d, (int)rc);
   }
   if (rc != PION_GPU_OK) {
-    free(p);
+    if (p->bk) {
+      discard_obj(d, K_PIPELINE, p);
+    } else {
+      free(p);
+    }
     goto out;
   }
   rc = register_obj((uint32_t)di, K_PIPELINE, p);
@@ -1121,8 +1346,11 @@ void pion_gpu_pipeline_destroy(int64_t dev, int64_t pipe) { destroy_obj(dev, pip
 /* ------------------------------------------------------------------------------------------ */
 
 typedef struct raw_draw {
-  int64_t pipe, vb, ib;
+  int64_t pipe, ib;
+  int n_vb; /* vertex buffer streams (1 without the v0.2 extension) */
+  int64_t vb[PION_GPU_MAX_VERTEX_BUFFERS];
   int index_u32, count, first;
+  int instances;
   int n_u;
   int u_slot[PION_GPU_MAX_BINDING_SLOT + 1];
   int64_t u_buf[PION_GPU_MAX_BINDING_SLOT + 1];
@@ -1182,11 +1410,12 @@ static int parse_pass(const void *data, int64_t len, pass_state *ps, char **err)
   if (!ps->raw || !ps->draws) {
     return PION_GPU_E_OUT_OF_MEMORY;
   }
-  int64_t npins = 0;
   for (int i = 0; i < n; i++) {
     raw_draw *d = &ps->raw[i];
     d->pipe = rd_i64(&r);
-    d->vb = rd_i64(&r);
+    d->vb[0] = rd_i64(&r);
+    d->n_vb = 1;
+    d->instances = 1;
     d->ib = rd_i64(&r);
     d->index_u32 = rd_i32(&r);
     d->count = rd_i32(&r);
@@ -1217,10 +1446,29 @@ static int parse_pass(const void *data, int64_t len, pass_state *ps, char **err)
     if (r.bad || !in_range(d->index_u32, 0, 1) || !in_range(d->has_sc, 0, 1)) {
       goto bad;
     }
-    npins += 2 + (d->ib != 0) + d->n_u + 2 * d->n_t;
   }
-  if (r.pos != r.len) {
+  /* v0.2 extension (optional): per draw, the instance count and the vertex buffer streams (the
+   * first one is the draw's `vertex_buffer`, then the others' handles). */
+  if (r.pos < r.len) {
+    for (int i = 0; i < n; i++) {
+      raw_draw *d = &ps->raw[i];
+      d->instances = rd_i32(&r);
+      d->n_vb = rd_i32(&r);
+      if (r.bad || !in_range(d->n_vb, 1, PION_GPU_MAX_VERTEX_BUFFERS)) {
+        goto bad;
+      }
+      for (int k = 1; k < d->n_vb; k++) {
+        d->vb[k] = rd_i64(&r);
+      }
+    }
+  }
+  if (r.bad || r.pos != r.len) {
     goto bad;
+  }
+  int64_t npins = 0;
+  for (int i = 0; i < n; i++) {
+    const raw_draw *d = &ps->raw[i];
+    npins += 1 + d->n_vb + (d->ib != 0) + d->n_u + 2 * d->n_t;
   }
   /* + the device and the target */
   ps->pins = (uint32_t *)malloc((size_t)(npins + 2) * sizeof *ps->pins);
@@ -1254,7 +1502,7 @@ static void *pin_obj_locked(pass_state *ps, int64_t h, int kind, int64_t di) {
  * index buffer shadows are stable). */
 typedef struct draw_objs {
   pg_pipeline *pipe;
-  pg_buffer *vb, *ib;
+  pg_buffer *vb[PION_GPU_MAX_VERTEX_BUFFERS], *ib;
   pg_buffer *ub[PION_GPU_MAX_BINDING_SLOT + 1];
   pg_texture *tex[PION_GPU_MAX_TEXTURE_BINDINGS];
   pg_sampler *samp[PION_GPU_MAX_TEXTURE_BINDINGS];
@@ -1263,7 +1511,7 @@ typedef struct draw_objs {
 static int check_draw(const pg_rt *rt, const raw_draw *raw, const draw_objs *o, pgb_draw *out,
                       char **err) {
   pg_pipeline *pp = o->pipe;
-  pg_buffer *vb = o->vb, *ib = o->ib;
+  pg_buffer *ib = o->ib;
   pg_buffer *const *ubs = o->ub;
   pg_texture *const *texs = o->tex;
   pg_sampler *const *samps = o->samp;
@@ -1272,13 +1520,34 @@ static int check_draw(const pg_rt *rt, const raw_draw *raw, const draw_objs *o, 
     return fail(err, PION_GPU_E_INVALID_ARGUMENT,
                 "pipeline color format, depth or sample count does not match the target");
   }
-  if (vb->usage != PION_GPU_BUF_VERTEX) {
-    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex_buffer is not a Vertex buffer");
+  if (raw->n_vb != pp->n_streams) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT,
+                "the draw's vertex buffers do not match the pipeline's vertex streams");
+  }
+  for (int k = 0; k < raw->n_vb; k++) {
+    if (o->vb[k]->usage != PION_GPU_BUF_VERTEX) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex_buffer is not a Vertex buffer");
+    }
   }
   if (raw->count < 0 || raw->first < 0) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "draw count and first must be >= 0");
   }
-  int64_t nverts = pp->n_attrs > 0 ? vb->size / pp->stride : INT64_MAX;
+  if (raw->instances < 0 || raw->instances > PION_GPU_MAX_INSTANCES) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "instance_count must be in 0..16777216");
+  }
+  /* Vertices every per-vertex stream holds; every per-instance stream must hold all instances. */
+  int64_t nverts = INT64_MAX;
+  for (int k = 0; k < pp->n_streams; k++) {
+    if (!pp->stream_used[k]) {
+      continue;
+    }
+    int64_t held = o->vb[k]->size / pp->stream_stride[k];
+    if (pp->stream_step[k] == PION_GPU_STEP_VERTEX) {
+      nverts = held < nverts ? held : nverts;
+    } else if ((int64_t)raw->instances > held) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "instance range is outside an instance buffer");
+    }
+  }
   if (ib) {
     int isz = index_size(ib->usage);
     if (isz == 0 || (isz == 4) != (raw->index_u32 != 0)) {
@@ -1297,7 +1566,11 @@ static int check_draw(const pg_rt *rt, const raw_draw *raw, const draw_objs *o, 
   }
   memset(out, 0, sizeof *out);
   out->pipeline = pp->bk;
-  out->vertex_buffer = vb->bk;
+  out->n_vertex_buffers = raw->n_vb;
+  for (int k = 0; k < raw->n_vb; k++) {
+    out->vertex_buffers[k] = o->vb[k]->bk;
+  }
+  out->instance_count = raw->instances;
   out->index_buffer = ib ? ib->bk : NULL;
   out->index_is_u32 = raw->index_u32;
   out->count = raw->count;
@@ -1345,7 +1618,7 @@ static int check_draw(const pg_rt *rt, const raw_draw *raw, const draw_objs *o, 
         return fail(err, PION_GPU_E_INVALID_ARGUMENT, "one sampler slot bound to two samplers");
       }
     }
-    if (texs[k] == &rt->color) {
+    if (texs[k] == &rt->color || texs[k] == &rt->depth) {
       return fail(err, PION_GPU_E_INVALID_ARGUMENT, "the render target's own texture is bound");
     }
     out->textures[k].tex_slot = raw->t_slot[k];
@@ -1354,14 +1627,36 @@ static int check_draw(const pg_rt *rt, const raw_draw *raw, const draw_objs *o, 
     out->textures[k].sampler = samps[k]->bk;
   }
   out->n_textures = raw->n_t;
+  /* Backends pair textures and samplers the way the pipeline declares them (GLES3 binds unit i to
+   * the pipeline's (tex_slot, samp_slot) pair i; Metal binds every slot and the shader pairs
+   * them), not by draw row: format rules are checked on those pairs. */
   for (int i = 0; i < pp->n_tb; i++) {
-    int ft = 0, fs = 0;
+    int ft = -1, fs = -1;
     for (int k = 0; k < raw->n_t; k++) {
-      ft |= raw->t_slot[k] == pp->tb_tex[i];
-      fs |= raw->s_slot[k] == pp->tb_samp[i];
+      if (raw->t_slot[k] == pp->tb_tex[i]) {
+        ft = k;
+      }
+      if (raw->s_slot[k] == pp->tb_samp[i]) {
+        fs = k;
+      }
     }
-    if (!ft || !fs) {
+    if (ft < 0 || fs < 0) {
       return fail(err, PION_GPU_E_INVALID_ARGUMENT, "a texture binding of the pipeline is not bound");
+    }
+    const pg_texture *tx = texs[ft];
+    const pg_sampler *sm = samps[fs];
+    /* Single-level textures sample level 0 under NearestMipmapNearest, which stays unfiltered. */
+    int nearest = sm->mag == PION_GPU_FILTER_NEAREST &&
+                  (sm->min == PION_GPU_FILTER_NEAREST || sm->min == PION_GPU_FILTER_NEAREST_MIPMAP_NEAREST);
+    if (sm->compare != PION_GPU_CMP_NONE && !is_depth_fmt(tx->fmt)) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "a compare sampler can only sample a depth texture");
+    }
+    if (tx->fmt == PION_GPU_FMT_RGBA32_FLOAT && !nearest) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "an Rgba32Float texture needs Nearest filters");
+    }
+    if (sm->compare == PION_GPU_CMP_NONE && is_depth_fmt(tx->fmt) && !nearest) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT,
+                  "a depth texture sampled without compare needs Nearest filters");
     }
   }
   if (raw->has_sc) {
@@ -1429,9 +1724,13 @@ int pion_gpu_render_pass(int64_t dev, int64_t rt, const void *pass, int64_t len,
     raw_draw *r = &ps.raw[i];
     draw_objs *o = &objs[i];
     o->pipe = (pg_pipeline *)pin_obj_locked(&ps, r->pipe, K_PIPELINE, d);
-    o->vb = (pg_buffer *)pin_obj_locked(&ps, r->vb, K_BUFFER, d);
-    o->ib = r->ib ? (pg_buffer *)pin_obj_locked(&ps, r->ib, K_BUFFER, d) : NULL;
-    ok = o->pipe && o->vb && (o->ib || !r->ib);
+    ok = o->pipe != NULL;
+    for (int k = 0; ok && k < r->n_vb; k++) {
+      o->vb[k] = (pg_buffer *)pin_obj_locked(&ps, r->vb[k], K_BUFFER, d);
+      ok = o->vb[k] != NULL;
+    }
+    o->ib = ok && r->ib ? (pg_buffer *)pin_obj_locked(&ps, r->ib, K_BUFFER, d) : NULL;
+    ok = ok && (o->ib || !r->ib);
     for (int k = 0; ok && k < r->n_u; k++) {
       o->ub[k] = (pg_buffer *)pin_obj_locked(&ps, r->u_buf[k], K_BUFFER, d);
       ok = o->ub[k] != NULL;
@@ -1464,7 +1763,7 @@ int pion_gpu_render_pass(int64_t dev, int64_t rt, const void *pass, int64_t len,
       if (rc == PION_GPU_OK) {
         rc = pgb_render_pass(dv->bk, target->bk, p, ps.draws, ps.n, err);
       }
-      dev_leave(dv);
+      rc = leave_with(dv, rc);
     }
   }
   pg_lock(&g_table_lock);
@@ -1478,7 +1777,8 @@ done:
   return rc;
 }
 
-int pion_gpu_read_rgba8(int64_t dev, int64_t rt, void *out, int64_t cap, char **err) {
+/* Reads a render target's color into `out` (`bpp` bytes per pixel) (`pgb_read_rgba8` / `pgb_read_rgba16f`). */
+static int read_color(int64_t dev, int64_t rt, void *out, int64_t cap, int bpp, char **err) {
   uint32_t di, ri;
   if (pin_pair(dev, rt, K_RT, &di, &ri) != PION_GPU_OK) {
     return PION_GPU_E_INVALID_HANDLE;
@@ -1486,17 +1786,30 @@ int pion_gpu_read_rgba8(int64_t dev, int64_t rt, void *out, int64_t cap, char **
   pg_device *d = device_obj(di);
   pg_rt *r = (pg_rt *)g_slots[ri].obj;
   int rc;
-  if (r->fmt != PION_GPU_FMT_RGBA8_UNORM && r->fmt != PION_GPU_FMT_RGBA8_UNORM_SRGB) {
+  if (bpp == 4 && r->color_fmt != PION_GPU_FMT_RGBA8_UNORM &&
+      r->color_fmt != PION_GPU_FMT_RGBA8_UNORM_SRGB) {
     rc = fail(err, PION_GPU_E_UNSUPPORTED, "read_rgba8 needs an Rgba8Unorm or Rgba8UnormSrgb target");
-  } else if (!out || cap < (int64_t)r->w * r->h * 4) {
-    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "output buffer is smaller than w * h * 4");
+  } else if (bpp == 8 && r->color_fmt != PION_GPU_FMT_RGBA16_FLOAT) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "read_rgba16f needs an Rgba16Float target");
+  } else if (!out || cap < (int64_t)r->w * r->h * bpp) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT,
+              bpp == 4 ? "output buffer is smaller than w * h * 4" : "output buffer is smaller than w * h * 8");
   } else {
     rc = dev_enter(d);
     if (rc == PION_GPU_OK) {
-      rc = pgb_read_rgba8(d->bk, r->bk, r->w, r->h, (unsigned char *)out, err);
-      dev_leave(d);
+      rc = bpp == 4 ? pgb_read_rgba8(d->bk, r->bk, r->w, r->h, (unsigned char *)out, err)
+                    : pgb_read_rgba16f(d->bk, r->bk, r->w, r->h, (unsigned char *)out, err);
+      rc = leave_with(d, rc);
     }
   }
   unpin_pair(di, ri);
   return rc;
+}
+
+int pion_gpu_read_rgba8(int64_t dev, int64_t rt, void *out, int64_t cap, char **err) {
+  return read_color(dev, rt, out, cap, 4, err);
+}
+
+int pion_gpu_read_rgba16f(int64_t dev, int64_t rt, void *out, int64_t cap, char **err) {
+  return read_color(dev, rt, out, cap, 8, err);
 }

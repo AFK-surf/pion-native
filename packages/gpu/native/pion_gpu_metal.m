@@ -25,7 +25,9 @@
 #error "pion_gpu_metal.m must be compiled with -fobjc-arc"
 #endif
 
-#define PG_VERTEX_BUFFER_INDEX 16
+#define PG_VERTEX_BUFFER_INDEX 16 /* stream k at 16 + k */
+_Static_assert(PG_VERTEX_BUFFER_INDEX + PION_GPU_MAX_VERTEX_BUFFERS <= 31,
+               "vertex buffer streams must fit Metal's 31 buffer slots");
 
 @interface PGDevice : NSObject {
  @public
@@ -62,9 +64,11 @@
 
 @interface PGRenderTarget : NSObject {
  @public
-  PGTexture *color; /* single-sample, sampleable; the resolve target when multisampled */
+  PGTexture *color; /* single-sample, sampleable; the resolve target when multisampled; nil
+                       for a depth-only target */
   id<MTLTexture> msaa;
   id<MTLTexture> depth;
+  PGTexture *dtex;  /* `depth` as a sampleable texture (single-sample targets) */
   int w, h, samples;
 }
 @end
@@ -78,6 +82,7 @@
   MTLPrimitiveType prim;
   MTLCullMode cull;
   MTLWinding winding;
+  float bias, slope; /* depth bias (polygon offset units / factor), 0 when off */
 }
 @end
 @implementation PGPipeline
@@ -101,12 +106,16 @@ static MTLPixelFormat color_format(int fmt) {
       return MTLPixelFormatRG16Float;
     case PION_GPU_FMT_RGBA16_FLOAT:
       return MTLPixelFormatRGBA16Float;
+    case PION_GPU_FMT_RGBA32_FLOAT:
+      return MTLPixelFormatRGBA32Float;
     default:
       return MTLPixelFormatRGBA8Unorm;
   }
 }
 
-static int texel_size(int fmt) { return fmt == PION_GPU_FMT_RGBA16_FLOAT ? 8 : 4; }
+static int texel_size(int fmt) {
+  return fmt == PION_GPU_FMT_RGBA32_FLOAT ? 16 : fmt == PION_GPU_FMT_RGBA16_FLOAT ? 8 : 4;
+}
 
 static MTLCompareFunction compare_fn(int c) {
   switch (c) {
@@ -174,7 +183,10 @@ int pgb_enter(void *dev) {
   return PION_GPU_OK;
 }
 
-void pgb_leave(void *dev) { (void)dev; }
+int pgb_leave(void *dev) {
+  (void)dev;
+  return PION_GPU_OK;
+}
 
 /* ---- Buffers ---- */
 
@@ -271,6 +283,18 @@ void pgb_texture_free(void *dev, void *tex) {
   }
 }
 
+int pgb_texture_generate_mipmaps(void *dev, void *tex, char **err) {
+  @autoreleasepool {
+    PGDevice *d = (__bridge PGDevice *)dev;
+    PGTexture *t = (__bridge PGTexture *)tex;
+    id<MTLCommandBuffer> cb = [d->queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit generateMipmapsForTexture:t->tex];
+    [blit endEncoding];
+    return finish(cb, err);
+  }
+}
+
 static MTLSamplerAddressMode address_mode(int m) {
   return m == PION_GPU_ADDR_REPEAT   ? MTLSamplerAddressModeRepeat
          : m == PION_GPU_ADDR_MIRROR ? MTLSamplerAddressModeMirrorRepeat
@@ -284,10 +308,24 @@ int pgb_sampler_new(void *dev, const pgb_sampler_desc *sd, void **out) {
     desc.sAddressMode = address_mode(sd->wrap_s);
     desc.tAddressMode = address_mode(sd->wrap_t);
     desc.magFilter = sd->mag == PION_GPU_FILTER_NEAREST ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
-    desc.minFilter = sd->min == PION_GPU_FILTER_NEAREST ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
-    /* Like GL_NEAREST / GL_LINEAR minification: only LinearMipmapLinear reads other levels. */
-    desc.mipFilter = sd->min == PION_GPU_FILTER_LINEAR_MIPMAP_LINEAR ? MTLSamplerMipFilterLinear
-                                                                     : MTLSamplerMipFilterNotMipmapped;
+    /* GL's six minification filters: the filter within a level, then between levels
+     * (GL_NEAREST / GL_LINEAR read level 0 only). */
+    int min_linear = sd->min == PION_GPU_FILTER_LINEAR || sd->min == PION_GPU_FILTER_LINEAR_MIPMAP_NEAREST ||
+                     sd->min == PION_GPU_FILTER_LINEAR_MIPMAP_LINEAR;
+    desc.minFilter = min_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    switch (sd->min) {
+      case PION_GPU_FILTER_NEAREST_MIPMAP_NEAREST:
+      case PION_GPU_FILTER_LINEAR_MIPMAP_NEAREST:
+        desc.mipFilter = MTLSamplerMipFilterNearest;
+        break;
+      case PION_GPU_FILTER_NEAREST_MIPMAP_LINEAR:
+      case PION_GPU_FILTER_LINEAR_MIPMAP_LINEAR:
+        desc.mipFilter = MTLSamplerMipFilterLinear;
+        break;
+      default:
+        desc.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        break;
+    }
     if (sd->compare != PION_GPU_CMP_NONE) {
       desc.compareFunction = compare_fn(sd->compare);
     }
@@ -314,17 +352,19 @@ void pgb_sampler_free(void *dev, void *samp) {
 static MTLRenderPassDescriptor *pass_desc(PGRenderTarget *r, BOOL clear_color, MTLClearColor cc,
                                           BOOL clear_depth, double cd) {
   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-  MTLRenderPassColorAttachmentDescriptor *ca = rp.colorAttachments[0];
-  if (r->msaa) {
-    ca.texture = r->msaa;
-    ca.resolveTexture = r->color->tex;
-    ca.storeAction = MTLStoreActionStoreAndMultisampleResolve;
-  } else {
-    ca.texture = r->color->tex;
-    ca.storeAction = MTLStoreActionStore;
+  if (r->color) {
+    MTLRenderPassColorAttachmentDescriptor *ca = rp.colorAttachments[0];
+    if (r->msaa) {
+      ca.texture = r->msaa;
+      ca.resolveTexture = r->color->tex;
+      ca.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+    } else {
+      ca.texture = r->color->tex;
+      ca.storeAction = MTLStoreActionStore;
+    }
+    ca.loadAction = clear_color ? MTLLoadActionClear : MTLLoadActionLoad;
+    ca.clearColor = cc;
   }
-  ca.loadAction = clear_color ? MTLLoadActionClear : MTLLoadActionLoad;
-  ca.clearColor = cc;
   if (r->depth) {
     rp.depthAttachment.texture = r->depth;
     rp.depthAttachment.loadAction = clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
@@ -334,39 +374,47 @@ static MTLRenderPassDescriptor *pass_desc(PGRenderTarget *r, BOOL clear_color, M
   return rp;
 }
 
-int pgb_rt_new(void *dev, int w, int h, int fmt, int has_depth, int samples, void **out,
-               void **color, char **err) {
+int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int mipmaps, void **out,
+               void **color, void **depth, char **err) {
   @autoreleasepool {
     PGDevice *d = (__bridge PGDevice *)dev;
     PGRenderTarget *r = [PGRenderTarget new];
     r->w = w;
     r->h = h;
     r->samples = samples;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color_format(fmt)
-                                                                                  width:(NSUInteger)w
-                                                                                 height:(NSUInteger)h
-                                                                              mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    r->color = [PGTexture new];
-    r->color->tex = [d->dev newTextureWithDescriptor:td];
-    if (!r->color->tex) {
-      return PION_GPU_E_OUT_OF_MEMORY;
+    if (samples > 1 && ![d->dev supportsTextureSampleCount:(NSUInteger)samples]) {
+      pgb_set_err(err, "this device does not support 4x multisampling");
+      return PION_GPU_E_UNSUPPORTED;
     }
-    if (samples > 1) {
-      if (![d->dev supportsTextureSampleCount:(NSUInteger)samples]) {
-        pgb_set_err(err, "this device does not support 4x multisampling");
-        return PION_GPU_E_UNSUPPORTED;
-      }
-      td.textureType = MTLTextureType2DMultisample;
-      td.sampleCount = (NSUInteger)samples;
-      td.usage = MTLTextureUsageRenderTarget;
-      r->msaa = [d->dev newTextureWithDescriptor:td];
-      if (!r->msaa) {
+    if (fmt != PION_GPU_FMT_NONE) {
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color_format(fmt)
+                                                                                    width:(NSUInteger)w
+                                                                                   height:(NSUInteger)h
+                                                                                mipmapped:mipmaps ? YES : NO];
+      td.storageMode = MTLStorageModePrivate;
+      td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      r->color = [PGTexture new];
+      r->color->tex = [d->dev newTextureWithDescriptor:td];
+      if (!r->color->tex) {
         return PION_GPU_E_OUT_OF_MEMORY;
       }
+      if (samples > 1) {
+        MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color_format(fmt)
+                                                                                      width:(NSUInteger)w
+                                                                                     height:(NSUInteger)h
+                                                                                  mipmapped:NO];
+        md.storageMode = MTLStorageModePrivate;
+        md.textureType = MTLTextureType2DMultisample;
+        md.sampleCount = (NSUInteger)samples;
+        md.usage = MTLTextureUsageRenderTarget;
+        r->msaa = [d->dev newTextureWithDescriptor:md];
+        if (!r->msaa) {
+          return PION_GPU_E_OUT_OF_MEMORY;
+        }
+      }
     }
-    if (has_depth) {
+    if (depth_fmt != PION_GPU_FMT_NONE) {
+      /* Both depth formats are Depth32Float here (24-bit depth is not on every Apple GPU). */
       MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
                                                                                     width:(NSUInteger)w
                                                                                    height:(NSUInteger)h
@@ -376,10 +424,16 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int has_depth, int samples, voi
       if (samples > 1) {
         dd.textureType = MTLTextureType2DMultisample;
         dd.sampleCount = (NSUInteger)samples;
+      } else {
+        dd.usage |= MTLTextureUsageShaderRead;
       }
       r->depth = [d->dev newTextureWithDescriptor:dd];
       if (!r->depth) {
         return PION_GPU_E_OUT_OF_MEMORY;
+      }
+      if (samples == 1) {
+        r->dtex = [PGTexture new];
+        r->dtex->tex = r->depth;
       }
     }
     /* Clear to zero (depth to 1) so a new target never shows earlier memory. */
@@ -391,7 +445,8 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int has_depth, int samples, voi
     if (rc != PION_GPU_OK) {
       return rc;
     }
-    *color = (__bridge void *)r->color; /* owned by the render target */
+    *color = r->color ? (__bridge void *)r->color : NULL; /* owned by the render target */
+    *depth = r->dtex ? (__bridge void *)r->dtex : NULL;
     *out = (__bridge_retained void *)r;
     return PION_GPU_OK;
   }
@@ -496,7 +551,8 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
     NSString *fn = [NSString stringWithUTF8String:pd->msl_fragment_entry];
     id<MTLFunction> vf = vn.length ? [lib newFunctionWithName:vn] : nil;
     id<MTLFunction> ff = fn.length ? [lib newFunctionWithName:fn] : nil;
-    if (!vf || !ff) {
+    /* A depth-only pipeline may leave its fragment entry empty (no fragment stage). */
+    if (!vf || (!ff && (fn.length || !pd->depth_only))) {
       NSString *s = [NSString stringWithFormat:@"msl: entry point `%s` not found",
                                                !vf ? pd->msl_vertex_entry : pd->msl_fragment_entry];
       pgb_set_err(err, s.UTF8String);
@@ -507,8 +563,8 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
     rd.fragmentFunction = ff;
     rd.rasterSampleCount = (NSUInteger)pd->sample_count;
     MTLRenderPipelineColorAttachmentDescriptor *ca = rd.colorAttachments[0];
-    ca.pixelFormat = color_format(pd->color_format);
-    if (pd->blend_enabled) {
+    ca.pixelFormat = pd->depth_only ? MTLPixelFormatInvalid : color_format(pd->color_format);
+    if (pd->blend_enabled && !pd->depth_only) {
       ca.blendingEnabled = YES;
       ca.sourceRGBBlendFactor = blend_factor(pd->src_rgb);
       ca.destinationRGBBlendFactor = blend_factor(pd->dst_rgb);
@@ -522,14 +578,24 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
     }
     if (pd->n_attrs > 0) {
       MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+      int used[PION_GPU_MAX_VERTEX_BUFFERS] = {0};
       for (int i = 0; i < pd->n_attrs; i++) {
         MTLVertexAttributeDescriptor *a = vd.attributes[(NSUInteger)pd->attrs[i].location];
         a.format = vertex_format(pd->attrs[i].format);
         a.offset = (NSUInteger)pd->attrs[i].offset;
-        a.bufferIndex = PG_VERTEX_BUFFER_INDEX;
+        a.bufferIndex = (NSUInteger)(PG_VERTEX_BUFFER_INDEX + pd->attrs[i].slot);
+        used[pd->attrs[i].slot] = 1;
       }
-      vd.layouts[PG_VERTEX_BUFFER_INDEX].stride = (NSUInteger)pd->stride;
-      vd.layouts[PG_VERTEX_BUFFER_INDEX].stepFunction = MTLVertexStepFunctionPerVertex;
+      for (int k = 0; k < pd->n_streams; k++) {
+        if (!used[k]) {
+          continue;
+        }
+        MTLVertexBufferLayoutDescriptor *l = vd.layouts[(NSUInteger)(PG_VERTEX_BUFFER_INDEX + k)];
+        l.stride = (NSUInteger)pd->stream_stride[k];
+        l.stepFunction = pd->stream_step[k] == PION_GPU_STEP_INSTANCE ? MTLVertexStepFunctionPerInstance
+                                                                      : MTLVertexStepFunctionPerVertex;
+        l.stepRate = 1;
+      }
       rd.vertexDescriptor = vd;
     }
     PGPipeline *p = [PGPipeline new];
@@ -583,6 +649,8 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
               : pd->cull_mode == PION_GPU_CULL_BACK ? MTLCullModeBack
                                                     : MTLCullModeNone;
     p->winding = pd->front_face == PION_GPU_FRONT_CW ? MTLWindingClockwise : MTLWindingCounterClockwise;
+    p->bias = pd->polygon_offset ? pd->offset_units : 0.0f;
+    p->slope = pd->polygon_offset ? pd->offset_factor : 0.0f;
     *out = (__bridge_retained void *)p;
     return PION_GPU_OK;
   }
@@ -615,7 +683,7 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
     PGPipeline *cur = nil;
     for (int i = 0; i < n; i++) {
       const pgb_draw *dr = &draws[i];
-      if (dr->count == 0 || (dr->has_scissor && (dr->sw == 0 || dr->sh == 0))) {
+      if (dr->count == 0 || dr->instance_count == 0 || (dr->has_scissor && (dr->sw == 0 || dr->sh == 0))) {
         continue;
       }
       PGPipeline *p = (__bridge PGPipeline *)dr->pipeline;
@@ -624,12 +692,17 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
         [enc setDepthStencilState:p->dss];
         [enc setCullMode:p->cull];
         [enc setFrontFacingWinding:p->winding];
+        [enc setDepthBias:p->bias slopeScale:p->slope clamp:0.0f];
         cur = p;
       }
       [enc setScissorRect:dr->has_scissor ? (MTLScissorRect){(NSUInteger)dr->sx, (NSUInteger)dr->sy,
                                                              (NSUInteger)dr->sw, (NSUInteger)dr->sh}
                                           : full];
-      [enc setVertexBuffer:((__bridge PGBuffer *)dr->vertex_buffer)->buf offset:0 atIndex:PG_VERTEX_BUFFER_INDEX];
+      for (int k = 0; k < dr->n_vertex_buffers; k++) {
+        [enc setVertexBuffer:((__bridge PGBuffer *)dr->vertex_buffers[k])->buf
+                      offset:0
+                     atIndex:(NSUInteger)(PG_VERTEX_BUFFER_INDEX + k)];
+      }
       for (int u = 0; u < dr->n_uniforms; u++) {
         id<MTLBuffer> b = ((__bridge PGBuffer *)dr->uniform_buffer[u])->buf;
         [enc setVertexBuffer:b offset:0 atIndex:(NSUInteger)dr->uniform_slot[u]];
@@ -662,9 +735,13 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
                         indexCount:(NSUInteger)dr->count
                          indexType:dr->index_is_u32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                        indexBuffer:ib
-                 indexBufferOffset:off];
+                 indexBufferOffset:off
+                     instanceCount:(NSUInteger)dr->instance_count];
       } else {
-        [enc drawPrimitives:cur->prim vertexStart:(NSUInteger)dr->first vertexCount:(NSUInteger)dr->count];
+        [enc drawPrimitives:cur->prim
+                vertexStart:(NSUInteger)dr->first
+                vertexCount:(NSUInteger)dr->count
+              instanceCount:(NSUInteger)dr->instance_count];
       }
     }
     [enc endEncoding];
@@ -672,11 +749,12 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
   }
 }
 
-int pgb_read_rgba8(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
+/* Top-down copy of the color texture's level 0, `bpp` bytes per pixel. */
+static int read_color(void *dev, void *rtp, int w, int h, int bpp, unsigned char *out, char **err) {
   @autoreleasepool {
     PGDevice *d = (__bridge PGDevice *)dev;
     PGRenderTarget *r = (__bridge PGRenderTarget *)rtp;
-    NSUInteger row = (NSUInteger)w * 4, total = row * (NSUInteger)h;
+    NSUInteger row = (NSUInteger)w * (NSUInteger)bpp, total = row * (NSUInteger)h;
     id<MTLBuffer> staging = [d->dev newBufferWithLength:total options:MTLResourceStorageModeShared];
     if (!staging) {
       return PION_GPU_E_OUT_OF_MEMORY;
@@ -701,4 +779,12 @@ int pgb_read_rgba8(void *dev, void *rtp, int w, int h, unsigned char *out, char 
     memcpy(out, staging.contents, total);
     return PION_GPU_OK;
   }
+}
+
+int pgb_read_rgba8(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
+  return read_color(dev, rtp, w, h, 4, out, err);
+}
+
+int pgb_read_rgba16f(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
+  return read_color(dev, rtp, w, h, 8, out, err);
 }

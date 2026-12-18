@@ -60,7 +60,20 @@ extern "C" fn pion_gpu_rt_new(
   samples : Int,
   err : Ptr,
 ) -> Int64
+extern "C" fn pion_gpu_rt_new_ex(
+  dev : Int64,
+  w : Int,
+  h : Int,
+  color_fmt : Int,
+  depth_fmt : Int,
+  samples : Int,
+  mipmaps : Int,
+  err : Ptr,
+) -> Int64
 extern "C" fn pion_gpu_rt_texture(dev : Int64, rt : Int64, err : Ptr) -> Int64
+extern "C" fn pion_gpu_rt_depth_texture(dev : Int64, rt : Int64, err : Ptr) -> Int64
+extern "C" fn pion_gpu_texture_generate_mipmaps(dev : Int64, tex : Int64, err : Ptr) -> Int
+extern "C" fn pion_gpu_read_rgba16f(dev : Int64, rt : Int64, out : Ptr, cap : Int64, err : Ptr) -> Int
 extern "C" fn pion_gpu_rt_size(dev : Int64, rt : Int64, out : Ptr) -> Int
 extern "C" fn pion_gpu_rt_destroy(dev : Int64, rt : Int64) -> Unit
 extern "C" fn pion_gpu_pipeline_new(dev : Int64, desc : Ptr, len : Int64, err : Ptr) -> Int64
@@ -165,10 +178,17 @@ pub enum TextureFormat {
   Rg16Float
   /// Four half floats (8 bytes per texel).
   Rgba16Float
-  /// Depth formats are not color formats: textures, render target colors and pipeline colors
-  /// refuse them (a render target's own depth buffer is chosen by `has_depth`).
+  /// Depth formats are not color formats: textures and render target colors refuse them. A
+  /// render target's depth buffer is chosen by `has_depth` (`Depth24Stencil8`) or by
+  /// `RenderTargetDesc::depth_format`; a pipeline whose `color_format` is a depth format is a
+  /// depth-only pipeline (no color output, `has_depth` and 1 sample), drawing into depth-only
+  /// targets of that format. Metal stores both as 32-bit float depth.
   Depth24Stencil8
   Depth32Float
+  /// Four little-endian float32 (16 bytes per texel). Sampled textures only (lookup tables,
+  /// skinning matrices): Nearest filters (mag `Nearest`, min `Nearest` or `NearestMipmapNearest`,
+  /// which reads the single level unfiltered), no mipmaps, not a render target format.
+  Rgba32Float
 }
 
 fn format_code(f : TextureFormat) -> Int {
@@ -179,6 +199,7 @@ fn format_code(f : TextureFormat) -> Int {
     Rgba16Float => 3
     Depth24Stencil8 => 4
     Depth32Float => 5
+    Rgba32Float => 6
   }
 }
 
@@ -212,11 +233,17 @@ fn address_code(a : AddressMode) -> Int {
   }
 }
 
+/// Texture filtering. The `*Mipmap*` modes are minification only (`mag_filter` refuses them):
+/// the first word filters within a level, the second between levels (GL's six minification
+/// filters, identical on Metal). `Nearest` / `Linear` read level 0 only.
 pub enum FilterMode {
   Nearest
   Linear
-  /// Trilinear; minification only (`mag_filter` refuses it).
+  /// Trilinear.
   LinearMipmapLinear
+  NearestMipmapNearest
+  LinearMipmapNearest
+  NearestMipmapLinear
 }
 
 fn filter_code(f : FilterMode) -> Int {
@@ -224,6 +251,9 @@ fn filter_code(f : FilterMode) -> Int {
     Nearest => 0
     Linear => 1
     LinearMipmapLinear => 2
+    NearestMipmapNearest => 3
+    LinearMipmapNearest => 4
+    NearestMipmapLinear => 5
   }
 }
 
@@ -366,7 +396,13 @@ pub struct SamplerDesc {
   pub wrap_t : AddressMode
   pub mag_filter : FilterMode
   pub min_filter : FilterMode
-  /// `None`: an ordinary sampler; otherwise a depth-compare sampler.
+  /// `None`: an ordinary sampler; otherwise a depth-compare sampler, which samples depth
+  /// textures only and returns `ref OP depth` (1 or 0; `Linear` filters average the results,
+  /// hardware PCF): GLSL `sampler2DShadow` + `texture(s, vec3(uv, ref))`, MSL `depth2d<float>` +
+  /// `sample_compare`. A depth texture sampled with `None` reads the raw depth (GLSL `sampler2D`
+  /// `.r`, MSL `depth2d<float>::sample`) and needs `Nearest` filters (mag `Nearest`, min `Nearest`
+  /// or `NearestMipmapNearest`: depth textures have one level, read unfiltered). These rules apply
+  /// to each texture / sampler pair the pipeline declares, whatever draw rows bind them.
   pub compare : CompareFunc
 }
 
@@ -376,6 +412,30 @@ pub struct VertexAttr {
   pub format : VertexFormat
   /// Byte offset in the vertex, a multiple of 4, inside the stride.
   pub offset : Int
+}
+
+/// How a vertex buffer stream advances: once per vertex, or once per instance.
+pub enum VertexStepMode {
+  Vertex
+  Instance
+}
+
+fn step_code(m : VertexStepMode) -> Int {
+  match m {
+    Vertex => 0
+    Instance => 1
+  }
+}
+
+/// One vertex buffer stream of `PipelineOptions::vertex_streams`: the stream at index k is fed by
+/// the draw's k-th vertex buffer (GLES attribute divisor 0 / 1, Metal `[[buffer(16 + k)]]`
+/// with a per-vertex / per-instance step). A `mat4` per instance is four `Float32x4` attributes
+/// at consecutive locations and offsets 0, 16, 32, 48 of a 64-byte `Instance` stream.
+pub struct VertexStream {
+  /// Bytes per element, a multiple of 4 in 4..2048 (ignored without attributes).
+  pub stride : Int
+  pub step_mode : VertexStepMode
+  pub attrs : Array[VertexAttr]
 }
 
 pub struct VertexBufferLayout {
@@ -428,6 +488,44 @@ pub struct PipelineDesc {
   pub blend_state : BlendState
 }
 
+/// What `Device::create_pipeline_with` adds to a `PipelineDesc` (v0.2).
+pub struct PipelineOptions {
+  /// Depth bias on filled triangles: GLES `glPolygonOffset(factor, units)`, Metal
+  /// `setDepthBias(units, slopeScale: factor)`. Negative values pull geometry towards the viewer
+  /// (decals on a coplanar surface), positive ones push it away (shadow map acne).
+  pub polygon_offset_enabled : Bool
+  pub polygon_offset_factor : Float
+  pub polygon_offset_units : Float
+  /// Up to 8 vertex buffer streams, replacing `PipelineDesc::vertex_layout` when not empty
+  /// (attribute locations unique across all streams).
+  pub vertex_streams : Array[VertexStream]
+}
+
+/// No polygon offset, the descriptor's own single vertex stream.
+pub fn PipelineOptions::default() -> PipelineOptions {
+  PipelineOptions::{
+    polygon_offset_enabled: false,
+    polygon_offset_factor: 0.0,
+    polygon_offset_units: 0.0,
+    vertex_streams: [],
+  }
+}
+
+/// A render target (v0.2). `color_format` `None` makes a depth-only target (shadow maps:
+/// `depth_format` required, 1 sample, no mipmaps; draw into it with a depth-only pipeline whose
+/// `color_format` is the same depth format). `mipmaps` gives the color texture a full mip
+/// chain: passes render level 0, `Device::generate_mipmaps` fills the others.
+pub struct RenderTargetDesc {
+  pub width : Int
+  pub height : Int
+  pub color_format : Option[TextureFormat]
+  /// `Depth24Stencil8` or `Depth32Float`, or `None`.
+  pub depth_format : Option[TextureFormat]
+  /// 1 or 4.
+  pub sample_count : Int
+  pub mipmaps : Bool
+}
+
 pub struct RenderPassDesc {
   /// Clears the whole target first (RGBA, finite); `None` keeps its contents.
   pub clear_color : Option[(Float, Float, Float, Float)]
@@ -456,6 +554,16 @@ pub struct DrawCall {
   pub uniforms : Array[(Int, Buffer)]
   pub textures : Array[(Int, Int, Texture, Sampler)]
   pub scissor : Option[(Int, Int, Int, Int)]
+}
+
+/// A draw with instancing and extra vertex buffer streams (`Device::render_pass_instanced`):
+/// `call.vertex_buffer` feeds stream 0 and `extra_vertex_buffers` streams 1.. (as many as the
+/// pipeline has). `instance_count` 0 draws nothing; every per-vertex stream must hold the
+/// vertices the draw reads and every per-instance stream `instance_count` elements.
+pub struct InstancedDraw {
+  pub call : DrawCall
+  pub extra_vertex_buffers : Array[Buffer]
+  pub instance_count : Int
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -649,6 +757,76 @@ pub fn Device::render_target_texture(self : Device, rt : RenderTarget) -> Result
   Ok(Texture::{ handle: h })
 }
 
+fn opt_format(f : Option[TextureFormat]) -> Int {
+  match f {
+    Some(x) => format_code(x)
+    None => -1
+  }
+}
+
+/// A render target from a full description (depth-only targets, a chosen depth format,
+/// mipmapped color), cleared to transparent black (depth 1).
+pub fn Device::create_render_target_ex(self : Device, desc : RenderTargetDesc) -> Result[RenderTarget, GpuError] {
+  let cell = ptr_alloc(8L)
+  let h = pion_gpu_rt_new_ex(
+    self.handle,
+    desc.width,
+    desc.height,
+    opt_format(desc.color_format),
+    opt_format(desc.depth_format),
+    desc.sample_count,
+    b2i(desc.mipmaps),
+    cell,
+  )
+  let msg = take_err(cell)
+  if h <= 0L {
+    return Err(error_from(h.to_int(), msg))
+  }
+  Ok(RenderTarget::{ handle: h })
+}
+
+/// A depth-only target (a shadow map): `Depth24Stencil8` or `Depth32Float`, depth cleared to 1.
+/// Sample it later through `render_target_depth_texture`.
+pub fn Device::create_depth_render_target(
+  self : Device,
+  width : Int,
+  height : Int,
+  depth_format : TextureFormat,
+) -> Result[RenderTarget, GpuError] {
+  self.create_render_target_ex(
+    RenderTargetDesc::{
+      width: width,
+      height: height,
+      color_format: None,
+      depth_format: Some(depth_format),
+      sample_count: 1,
+      mipmaps: false,
+    },
+  )
+}
+
+/// The target's depth buffer as a sampleable depth texture (single-sample targets with depth),
+/// owned by the target like `render_target_texture`: v = 0 at its top row, values as the depth
+/// test stored them (GLES `0.5 * z_ndc + 0.5`, Metal `z_ndc`). A pass drawing into the target
+/// cannot sample it.
+pub fn Device::render_target_depth_texture(self : Device, rt : RenderTarget) -> Result[Texture, GpuError] {
+  let cell = ptr_alloc(8L)
+  let h = pion_gpu_rt_depth_texture(self.handle, rt.handle, cell)
+  let msg = take_err(cell)
+  if h <= 0L {
+    return Err(error_from(h.to_int(), msg))
+  }
+  Ok(Texture::{ handle: h })
+}
+
+/// Regenerates levels 1.. of a mipmapped color texture (created with `mipmaps`, or a mipmapped
+/// render target's `render_target_texture`) from level 0, e.g. after rendering into it.
+pub fn Device::generate_mipmaps(self : Device, tex : Texture) -> Result[Unit, GpuError] {
+  let cell = ptr_alloc(8L)
+  let rc = pion_gpu_texture_generate_mipmaps(self.handle, tex.handle, cell)
+  status_unit(rc, cell)
+}
+
 pub fn Device::destroy_render_target(self : Device, rt : RenderTarget) -> Unit {
   pion_gpu_rt_destroy(self.handle, rt.handle)
 }
@@ -716,6 +894,12 @@ fn Enc::finish(self : Enc) -> Bytes {
 }
 
 fn encode_pipeline(d : PipelineDesc) -> Bytes {
+  encode_pipeline_with(d, None)
+}
+
+// The v0.1 descriptor, then with `opts` the v0.2 extension: polygon offset, the streams
+// (stride, step) and each attribute's stream (attributes listed stream by stream).
+fn encode_pipeline_with(d : PipelineDesc, opts : Option[PipelineOptions]) -> Bytes {
   let e = Enc::new(
     256 + d.glsl_vertex.length() + d.glsl_fragment.length() + d.msl_source.length(),
   )
@@ -737,12 +921,32 @@ fn encode_pipeline(d : PipelineDesc) -> Bytes {
     e.i32(samp_slot)
     e.str(name)
   }
-  e.i32(d.vertex_layout.stride)
-  e.i32(d.vertex_layout.attrs.length())
-  for a in d.vertex_layout.attrs {
-    e.i32(a.location)
-    e.i32(vertex_format_code(a.format))
-    e.i32(a.offset)
+  let streams : Array[VertexStream] = match opts {
+    Some(o) => o.vertex_streams
+    None => []
+  }
+  if streams.length() == 0 {
+    e.i32(d.vertex_layout.stride)
+    e.i32(d.vertex_layout.attrs.length())
+    for a in d.vertex_layout.attrs {
+      e.i32(a.location)
+      e.i32(vertex_format_code(a.format))
+      e.i32(a.offset)
+    }
+  } else {
+    let mut n = 0
+    for st in streams {
+      n = n + st.attrs.length()
+    }
+    e.i32(streams[0].stride)
+    e.i32(n)
+    for st in streams {
+      for a in st.attrs {
+        e.i32(a.location)
+        e.i32(vertex_format_code(a.format))
+        e.i32(a.offset)
+      }
+    }
   }
   e.i32(format_code(d.color_format))
   e.bool(d.has_depth)
@@ -760,11 +964,37 @@ fn encode_pipeline(d : PipelineDesc) -> Bytes {
   e.i32(blend_code(d.blend_state.src_alpha))
   e.i32(blend_code(d.blend_state.dst_alpha))
   e.i32(blend_op_code(d.blend_state.op_alpha))
+  match opts {
+    Some(o) => {
+      e.bool(o.polygon_offset_enabled)
+      e.f32(o.polygon_offset_factor)
+      e.f32(o.polygon_offset_units)
+      if streams.length() == 0 {
+        e.i32(1)
+        e.i32(d.vertex_layout.stride)
+        e.i32(0)
+        for _a in d.vertex_layout.attrs {
+          e.i32(0)
+        }
+      } else {
+        e.i32(streams.length())
+        for st in streams {
+          e.i32(st.stride)
+          e.i32(step_code(st.step_mode))
+        }
+        for k, st in streams {
+          for _a in st.attrs {
+            e.i32(k)
+          }
+        }
+      }
+    }
+    None => ()
+  }
   e.finish()
 }
 
-fn encode_pass(pass : RenderPassDesc, draws : Array[DrawCall]) -> Bytes {
-  let e = Enc::new(64 + draws.length() * 96)
+fn encode_pass_head(e : Enc, pass : RenderPassDesc, n : Int) -> Unit {
   match pass.clear_color {
     Some(c) => {
       let (r, g, b, a) = c
@@ -796,47 +1026,73 @@ fn encode_pass(pass : RenderPassDesc, draws : Array[DrawCall]) -> Bytes {
   e.i32(pass.viewport_y)
   e.i32(pass.viewport_w)
   e.i32(pass.viewport_h)
-  e.i32(draws.length())
+  e.i32(n)
+}
+
+fn encode_draw(e : Enc, d : DrawCall) -> Unit {
+  e.i64(d.pipeline.handle)
+  e.i64(d.vertex_buffer.handle)
+  match d.index_buffer {
+    Some(ib) => e.i64(ib.handle)
+    None => e.i64(0L)
+  }
+  e.bool(d.index_is_u32)
+  e.i32(d.count)
+  e.i32(d.first)
+  e.i32(d.uniforms.length())
+  for u in d.uniforms {
+    let (slot, buf) = u
+    e.i32(slot)
+    e.i64(buf.handle)
+  }
+  e.i32(d.textures.length())
+  for t in d.textures {
+    let (tex_slot, samp_slot, tex, samp) = t
+    e.i32(tex_slot)
+    e.i32(samp_slot)
+    e.i64(tex.handle)
+    e.i64(samp.handle)
+  }
+  match d.scissor {
+    Some(s) => {
+      let (x, y, w, h) = s
+      e.i32(1)
+      e.i32(x)
+      e.i32(y)
+      e.i32(w)
+      e.i32(h)
+    }
+    None => {
+      e.i32(0)
+      e.i32(0)
+      e.i32(0)
+      e.i32(0)
+      e.i32(0)
+    }
+  }
+}
+
+fn encode_pass(pass : RenderPassDesc, draws : Array[DrawCall]) -> Bytes {
+  let e = Enc::new(64 + draws.length() * 96)
+  encode_pass_head(e, pass, draws.length())
   for d in draws {
-    e.i64(d.pipeline.handle)
-    e.i64(d.vertex_buffer.handle)
-    match d.index_buffer {
-      Some(ib) => e.i64(ib.handle)
-      None => e.i64(0L)
-    }
-    e.bool(d.index_is_u32)
-    e.i32(d.count)
-    e.i32(d.first)
-    e.i32(d.uniforms.length())
-    for u in d.uniforms {
-      let (slot, buf) = u
-      e.i32(slot)
-      e.i64(buf.handle)
-    }
-    e.i32(d.textures.length())
-    for t in d.textures {
-      let (tex_slot, samp_slot, tex, samp) = t
-      e.i32(tex_slot)
-      e.i32(samp_slot)
-      e.i64(tex.handle)
-      e.i64(samp.handle)
-    }
-    match d.scissor {
-      Some(s) => {
-        let (x, y, w, h) = s
-        e.i32(1)
-        e.i32(x)
-        e.i32(y)
-        e.i32(w)
-        e.i32(h)
-      }
-      None => {
-        e.i32(0)
-        e.i32(0)
-        e.i32(0)
-        e.i32(0)
-        e.i32(0)
-      }
+    encode_draw(e, d)
+  }
+  e.finish()
+}
+
+// The v0.1 pass, then the v0.2 extension: per draw its instance count and vertex buffers.
+fn encode_pass_instanced(pass : RenderPassDesc, draws : Array[InstancedDraw]) -> Bytes {
+  let e = Enc::new(64 + draws.length() * 128)
+  encode_pass_head(e, pass, draws.length())
+  for d in draws {
+    encode_draw(e, d.call)
+  }
+  for d in draws {
+    e.i32(d.instance_count)
+    e.i32(d.extra_vertex_buffers.length() + 1)
+    for b in d.extra_vertex_buffers {
+      e.i64(b.handle)
     }
   }
   e.finish()
@@ -845,6 +1101,23 @@ fn encode_pass(pass : RenderPassDesc, draws : Array[DrawCall]) -> Bytes {
 /// Compiles and links a pipeline (`ShaderCompile` / `PipelineLink` carry the compiler log).
 pub fn Device::create_pipeline(self : Device, desc : PipelineDesc) -> Result[Pipeline, GpuError] {
   let blob = encode_pipeline(desc)
+  let cell = ptr_alloc(8L)
+  let h = pion_gpu_pipeline_new(self.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell)
+  let _ = blob.length()
+  let msg = take_err(cell)
+  if h <= 0L {
+    return Err(error_from(h.to_int(), msg))
+  }
+  Ok(Pipeline::{ handle: h })
+}
+
+/// `create_pipeline` with polygon offset and several vertex buffer streams (instancing).
+pub fn Device::create_pipeline_with(
+  self : Device,
+  desc : PipelineDesc,
+  options : PipelineOptions,
+) -> Result[Pipeline, GpuError] {
+  let blob = encode_pipeline_with(desc, Some(options))
   let cell = ptr_alloc(8L)
   let h = pion_gpu_pipeline_new(self.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell)
   let _ = blob.length()
@@ -873,6 +1146,55 @@ pub fn Device::render_pass(
   let rc = pion_gpu_render_pass(self.handle, target.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell)
   let _ = blob.length()
   status_unit(rc, cell)
+}
+
+/// `render_pass` with instanced draws and several vertex buffer streams (checked the same way:
+/// every stream against the vertices or instances it must hold).
+pub fn Device::render_pass_instanced(
+  self : Device,
+  target : RenderTarget,
+  pass : RenderPassDesc,
+  draws : Array[InstancedDraw],
+) -> Result[Unit, GpuError] {
+  let blob = encode_pass_instanced(pass, draws)
+  let cell = ptr_alloc(8L)
+  let rc = pion_gpu_render_pass(self.handle, target.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell)
+  let _ = blob.length()
+  status_unit(rc, cell)
+}
+
+fn target_size(dev : Device, target : RenderTarget) -> Result[(Int, Int), GpuError] {
+  let size = ptr_alloc(16L)
+  let rc = pion_gpu_rt_size(dev.handle, target.handle, size)
+  let w = ptr_read_i64(size, 0L).to_int()
+  let h = ptr_read_i64(size, 8L).to_int()
+  ptr_free(size)
+  if rc != 0 {
+    return Err(error_from(rc, ""))
+  }
+  Ok((w, h))
+}
+
+/// The color of an `Rgba16Float` target as `width * height * 8` bytes: rows top to bottom, each
+/// pixel R, G, B, A as IEEE half floats (little-endian), exactly as stored (HDR values above 1
+/// and negative ones included). A target whose read-back exceeds 2^31 - 1 bytes (16384 x 16384
+/// is 2 GiB) is refused with `InvalidArgument`.
+pub fn Device::read_rgba16f(self : Device, target : RenderTarget) -> Result[Bytes, GpuError] {
+  let (w, h) = match target_size(self, target) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if w.to_int64() * h.to_int64() * 8L > 2147483647L {
+    return Err(GpuError::InvalidArgument("render target too large to read back as Rgba16Float bytes"))
+  }
+  let out = Bytes::new(w * h * 8)
+  let cell = ptr_alloc(8L)
+  let rc = pion_gpu_read_rgba16f(self.handle, target.handle, bytes_data_ptr(out), out.length().to_int64(), cell)
+  let _ = out.length()
+  match status_unit(rc, cell) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(e)
+  }
 }
 
 /// The target's color as `width * height * 4` bytes: rows top to bottom (row 0 is the top of

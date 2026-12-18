@@ -68,7 +68,7 @@ _Static_assert(PG_VERTEX_BUFFER_INDEX + PION_GPU_MAX_VERTEX_BUFFERS <= 31,
                        for a depth-only target */
   id<MTLTexture> msaa;
   id<MTLTexture> depth;
-  PGTexture *dtex;  /* `depth` as a sampleable texture (single-sample targets) */
+  PGTexture *dtex;  /* sampleable depth: `depth` itself (1 sample) or its resolve target (4) */
   int w, h, samples;
 }
 @end
@@ -369,9 +369,25 @@ static MTLRenderPassDescriptor *pass_desc(PGRenderTarget *r, BOOL clear_color, M
     rp.depthAttachment.texture = r->depth;
     rp.depthAttachment.loadAction = clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
     rp.depthAttachment.clearDepth = cd;
-    rp.depthAttachment.storeAction = MTLStoreActionStore;
+    if (r->samples > 1 && r->dtex) {
+      /* Like GLES's blit, the resolved depth is one sample of each pixel (sample 0). */
+      rp.depthAttachment.resolveTexture = r->dtex->tex;
+      rp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+      rp.depthAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+    } else {
+      rp.depthAttachment.storeAction = MTLStoreActionStore;
+    }
   }
   return rp;
+}
+
+/* Multisampled depth resolve (`depthAttachment.resolveTexture`): Apple3+ and Mac2 GPUs. Older
+ * ones keep their multisampled depth unresolved and `rt_depth_texture` refuses the target. */
+static BOOL depth_resolve_supported(id<MTLDevice> dev) {
+  if (@available(macOS 10.15, iOS 13.0, *)) {
+    return [dev supportsFamily:MTLGPUFamilyApple3] || [dev supportsFamily:MTLGPUFamilyMac2];
+  }
+  return NO;
 }
 
 int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int mipmaps, void **out,
@@ -434,6 +450,20 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int
       if (samples == 1) {
         r->dtex = [PGTexture new];
         r->dtex->tex = r->depth;
+      } else if (depth_resolve_supported(d->dev)) {
+        /* A single-sample texture every pass resolves the multisampled depth into. */
+        MTLTextureDescriptor *rd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                               width:(NSUInteger)w
+                                                              height:(NSUInteger)h
+                                                           mipmapped:NO];
+        rd.storageMode = MTLStorageModePrivate;
+        rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        r->dtex = [PGTexture new];
+        r->dtex->tex = [d->dev newTextureWithDescriptor:rd];
+        if (!r->dtex->tex) {
+          return PION_GPU_E_OUT_OF_MEMORY;
+        }
       }
     }
     /* Clear to zero (depth to 1) so a new target never shows earlier memory. */

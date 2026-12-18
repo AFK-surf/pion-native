@@ -1702,9 +1702,10 @@ static void drop_err(char **err) {
 }
 
 /* Shadow-map style depth-only targets of both formats, sampled raw and through hardware
- * compare (both directions, nearest and linear), a color target's own depth texture, and every
- * refusal: compare samplers on color textures, filtered raw depth reads, a pass sampling the depth
- * of its own target, pipeline / target mismatches, missing depth textures. */
+ * compare (both directions, nearest and linear), a color target's own depth texture (single-sample
+ * and 4x multisampled, resolved), and every refusal: compare samplers on color textures, filtered
+ * raw depth reads, a pass sampling the depth of its own target, pipeline / target mismatches,
+ * missing depth textures. */
 static void test_depth_targets(int64_t dev, const char *backend) {
   char *err = NULL;
   const int gles = !strcmp(backend, "gles3");
@@ -1836,7 +1837,65 @@ static void test_depth_targets(int64_t dev, const char *backend) {
   CHECK_EQ(tex_pass(dev, rtc, W, H, self_pipe, vb_uv, ub_white, dtc, s_near, &err), PION_GPU_E_INVALID_ARGUMENT);
   CHECK(err != NULL && strstr(err, "own texture") != NULL);
   drop_err(&err);
-  int64_t ms = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 1, 4, &err);
+  /* 4x multisampled color + depth targets resolve their depth after every pass (RGBA8 with
+   * Depth24Stencil8; RGBA16F with Depth32Float where float MSAA is supported). */
+  const int ms_fmts[2][2] = {{PION_GPU_FMT_RGBA8_UNORM, PION_GPU_FMT_DEPTH24_STENCIL8},
+                             {PION_GPU_FMT_RGBA16_FLOAT, PION_GPU_FMT_DEPTH32_FLOAT}};
+  for (int f = 0; f < 2; f++) {
+    int64_t ms = pion_gpu_rt_new_ex(dev, W, H, ms_fmts[f][0], ms_fmts[f][1], 4, 0, &err);
+    if (f == 1 && ms == PION_GPU_E_UNSUPPORTED) {
+      drop_err(&err);
+      continue;
+    }
+    CHECK(ms > 0);
+    int64_t dtm = pion_gpu_rt_depth_texture(dev, ms, &err);
+    if (err) {
+      fprintf(stderr, "msaa depth texture: %s\n", err);
+      drop_err(&err);
+    }
+    CHECK(dtm > 0);
+    CHECK_EQ(pion_gpu_rt_depth_texture(dev, ms, &err), dtm);
+    /* Before any pass the resolved depth is the initial clear, 1. */
+    CHECK_EQ(tex_pass(dev, rt, W, H, raw_pipe, vb_uv, ub_white, dtm, s_near, &err), PION_GPU_OK);
+    px = read_rt(dev, rt, W, H);
+    CHECK(near_i(px_r(px, W, 3, 3), 255, 0, "msaa depth initial left"));
+    CHECK(near_i(px_r(px, W, 12, 3), 255, 0, "msaa depth initial right"));
+    free(px);
+    tpipe mpd = color_pipe();
+    mpd.color_format = ms_fmts[f][0];
+    mpd.samples = 4;
+    mpd.has_depth = 1, mpd.depth_test = 1, mpd.depth_write = 1;
+    int64_t mdp = make_pipe(dev, &mpd, &err);
+    CHECK(mdp > 0);
+    memset(&d, 0, sizeof d);
+    d.pipe = mdp, d.vb = vb_left, d.count = 6;
+    CHECK_EQ(run_pass(dev, ms, &ps, &d, 1, &err), PION_GPU_OK);
+    CHECK_EQ(tex_pass(dev, rt, W, H, raw_pipe, vb_uv, ub_white, dtm, s_near, &err), PION_GPU_OK);
+    px = read_rt(dev, rt, W, H);
+    CHECK(near_i(px_r(px, W, 3, 3), dl8, 1, "msaa depth left"));
+    CHECK(near_i(px_r(px, W, 12, 3), 255, 0, "msaa depth right"));
+    free(px);
+    /* A pass drawing into the target still cannot sample its resolved depth. */
+    tpipe mself = depth_sample_pipe(0);
+    mself.color_format = ms_fmts[f][0];
+    mself.samples = 4;
+    mself.has_depth = 1;
+    int64_t mself_pipe = make_pipe(dev, &mself, &err);
+    CHECK(mself_pipe > 0);
+    CHECK_EQ(tex_pass(dev, ms, W, H, mself_pipe, vb_uv, ub_white, dtm, s_near, &err),
+             PION_GPU_E_INVALID_ARGUMENT);
+    CHECK(err != NULL && strstr(err, "own texture") != NULL);
+    drop_err(&err);
+    /* Destroying the target kills its depth texture handle. */
+    pion_gpu_rt_destroy(dev, ms);
+    CHECK_EQ(tex_pass(dev, rt, W, H, raw_pipe, vb_uv, ub_white, dtm, s_near, &err),
+             PION_GPU_E_INVALID_HANDLE);
+    drop_err(&err);
+    pion_gpu_pipeline_destroy(dev, mself_pipe);
+    pion_gpu_pipeline_destroy(dev, mdp);
+  }
+  /* Without a depth buffer there is no depth texture, multisampled or not. */
+  int64_t ms = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 4, &err);
   CHECK(ms > 0);
   CHECK_EQ(pion_gpu_rt_depth_texture(dev, ms, &err), PION_GPU_E_INVALID_ARGUMENT);
   drop_err(&err);

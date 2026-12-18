@@ -867,10 +867,10 @@ static GLenum depth_attachment(int depth_fmt) {
   return depth_fmt == PION_GPU_FMT_DEPTH32_FLOAT ? GL_DEPTH_ATTACHMENT : GL_DEPTH_STENCIL_ATTACHMENT;
 }
 
-/* Single-sample targets keep their color (with its mip chain) and depth in textures attached
- * to `fbo`, so both can be sampled; multisampled targets render into renderbuffers of
- * `msaa_fbo` and resolve the color into `fbo` after every pass. A depth-only target has no
- * color attachment and draws into no color buffer. */
+/* Every target keeps its color (with its mip chain) and depth in single-sample textures
+ * attached to `fbo`, so both can be sampled; multisampled targets render into renderbuffers of
+ * `msaa_fbo` and resolve the color and the depth into `fbo` after every pass. A depth-only
+ * target has no color attachment and draws into no color buffer. */
 int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int mipmaps, void **out,
                void **color, void **depth, char **err) {
   (void)dev;
@@ -905,7 +905,7 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int
     GL->glDrawBuffers(1, &none);
     GL->glReadBuffer(GL_NONE);
   }
-  if (r->has_depth && samples == 1) {
+  if (r->has_depth) {
     GL->glGenTextures(1, &r->dtex.id);
     GL->glBindTexture(GL_TEXTURE_2D, r->dtex.id);
     GL->glTexStorage2D(GL_TEXTURE_2D, 1, difmt, w, h);
@@ -951,8 +951,9 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int
   GL->glClear((r->has_color ? GL_COLOR_BUFFER_BIT : 0) |
               (r->has_depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : 0));
   if (r->msaa_fbo) {
+    /* The resolved textures too: depth sampled before any pass reads 1. */
     GL->glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
-    GL->glClear(GL_COLOR_BUFFER_BIT);
+    GL->glClear(GL_COLOR_BUFFER_BIT | (r->has_depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : 0));
   }
   GL->glBindFramebuffer(GL_FRAMEBUFFER, 0);
   *out = r;
@@ -1394,6 +1395,12 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
     GL->glBindFramebuffer(GL_READ_FRAMEBUFFER, rt->msaa_fbo);
     GL->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rt->fbo);
     GL->glBlitFramebuffer(0, 0, rt->w, rt->h, 0, 0, rt->w, rt->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    /* Depth (and stencil) resolve in their own blit: some drivers mishandle float color and
+     * depth in one call. GLES 3.0 resolves a multisampled depth by taking one sample. */
+    if (rt->dtex.id) {
+      GL->glBlitFramebuffer(0, 0, rt->w, rt->h, 0, 0, rt->w, rt->h,
+                            GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    }
   }
   GL->glBindFramebuffer(GL_FRAMEBUFFER, 0);
   GL->glFinish();

@@ -1,6 +1,6 @@
 [package]
 name = "gpu"
-version = "0.2.0"
+version = "0.2.1"
 license = "MIT"
 description = "Cross-platform offscreen 3D GPU access for Pion: buffers, textures, samplers, render targets (MSAA), pipelines (polygon offset, instanced multi-stream vertex input) and render passes, depth-only shadow targets with sampleable depth and compare samplers, mipmap generation, over OpenGL ES 3.0 (Linux / Android, EGL loaded at run time) and Metal (macOS / iOS), behind generation-checked handles with every range and binding validated, and top-down RGBA8 / RGBA16F readback identical on every backend"
 

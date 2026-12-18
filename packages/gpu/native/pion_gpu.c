@@ -84,7 +84,8 @@ typedef struct pg_rt {
   int fmt;          /* the color format, or the depth format of a depth-only target */
   int color_fmt, depth_fmt; /* PION_GPU_FMT_NONE when absent */
   pg_texture color; /* bk NULL: no color (depth-only target) */
-  pg_texture depth; /* bk NULL: no sampleable depth (none, or multisampled) */
+  pg_texture depth; /* bk NULL: no sampleable depth (none, or a multisampled depth the device
+                       cannot resolve) */
   int64_t view;     /* the handle `pion_gpu_rt_texture` gave out (0: none); g_table_lock */
   int64_t dview;    /* the handle `pion_gpu_rt_depth_texture` gave out (0: none); g_table_lock */
 } pg_rt;
@@ -939,7 +940,8 @@ static int64_t rt_view(int64_t dev, int64_t rt, int depth, char **err) {
     if (!t->bk) {
       pg_unlock(&g_table_lock);
       return fail(err, PION_GPU_E_INVALID_ARGUMENT,
-                  depth ? "render target has no sampleable depth (needs a depth buffer and 1 sample)"
+                  depth ? "render target has no sampleable depth (no depth buffer, or multisampled depth "
+                          "this device cannot resolve)"
                         : "a depth-only render target has no color texture");
     }
     h = *viewp;

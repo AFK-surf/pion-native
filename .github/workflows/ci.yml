@@ -124,6 +124,12 @@ jobs:
             OUT="$("$PIONC" check --json .)"
             printf '%s\n' "$OUT"
             printf '%s' "$OUT" | grep -q '"ok":true'
+            OUT_WASM="$("$PIONC" check --target wasm32 --json packages/gpu)"
+            printf '%s\n' "$OUT_WASM"
+            printf '%s' "$OUT_WASM" | grep -q '"ok":true'
+            OUT_SMOKE="$("$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke)"
+            printf '%s\n' "$OUT_SMOKE"
+            printf '%s' "$OUT_SMOKE" | grep -q '"ok":true'
           ) &
           pid_chk=$!
           PION_GPU_REQUIRE_DEVICE=1 sh scripts/c-suite.sh &
@@ -268,6 +274,12 @@ jobs:
             OUT="$("$PIONC" check --json .)"
             printf '%s\n' "$OUT"
             printf '%s' "$OUT" | grep -q '"ok":true'
+            OUT_WASM="$("$PIONC" check --target wasm32 --json packages/gpu)"
+            printf '%s\n' "$OUT_WASM"
+            printf '%s' "$OUT_WASM" | grep -q '"ok":true'
+            OUT_SMOKE="$("$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke)"
+            printf '%s\n' "$OUT_SMOKE"
+            printf '%s' "$OUT_SMOKE" | grep -q '"ok":true'
           ) &
           pid_chk=$!
           PION_GPU_REQUIRE_DEVICE=1 sh scripts/c-suite.sh &

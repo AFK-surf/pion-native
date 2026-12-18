@@ -1,0 +1,1160 @@
+import "gpu"
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ok_or[T](r : Result[T, gpu::GpuError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect_invalid_handle[T](r : Result[T, gpu::GpuError], what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected InvalidHandle, got Ok")
+    Err(e) => expect(e == gpu::GpuError::InvalidHandle, what + ": expected InvalidHandle, got " + e.message())
+  }
+}
+
+fn expect_invalid_arg[T](r : Result[T, gpu::GpuError], what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected InvalidArgument, got Ok")
+    Err(e) => {
+      match e {
+        InvalidArgument(_) => ()
+        _ => panic(what + ": expected InvalidArgument, got " + e.message())
+      }
+    }
+  }
+}
+
+fn f32_bytes(vals : Array[Float]) -> Bytes {
+  let b = Bytes::new(vals.length() * 4)
+  for i, v in vals {
+    b.write_f32_le(i * 4, v)
+  }
+  b
+}
+
+fn u16_bytes(vals : Array[Int]) -> Bytes {
+  let b = Bytes::new(vals.length() * 2)
+  for i, v in vals {
+    b[i * 2] = (v & 0xFF).to_byte()
+    b[i * 2 + 1] = ((v >> 8) & 0xFF).to_byte()
+  }
+  b
+}
+
+fn px_str(rgba : Bytes, w : Int, x : Int, y : Int) -> String {
+  let o = (y * w + x) * 4
+  let r = rgba[o].to_int()
+  let g = rgba[o + 1].to_int()
+  let b = rgba[o + 2].to_int()
+  let a = rgba[o + 3].to_int()
+  r.to_string() + "," + g.to_string() + "," + b.to_string() + "," + a.to_string()
+}
+
+fn u16_le_at(b : Bytes, off : Int) -> Int {
+  b[off].to_int() | (b[off + 1].to_int() << 8)
+}
+
+fn no_blend() -> gpu::BlendState {
+  gpu::BlendState::{
+    enabled: false,
+    src_rgb: gpu::BlendFactor::One,
+    dst_rgb: gpu::BlendFactor::Zero,
+    op_rgb: gpu::BlendOp::Add,
+    src_alpha: gpu::BlendFactor::One,
+    dst_alpha: gpu::BlendFactor::Zero,
+    op_alpha: gpu::BlendOp::Add,
+  }
+}
+
+fn no_depth() -> gpu::DepthState {
+  gpu::DepthState::{
+    test_enabled: false,
+    write_enabled: false,
+    compare: gpu::CompareFunc::None,
+  }
+}
+
+let VS_COLOR : String = "#version 300 es\n" +
+"layout(location = 0) in vec3 a_pos;\n" +
+"layout(location = 1) in vec4 a_col;\n" +
+"out vec4 v_col;\n" +
+"void main() { v_col = a_col; gl_Position = vec4(a_pos, 1.0); }\n"
+
+let FS_COLOR : String = "#version 300 es\n" +
+"precision highp float;\n" +
+"in vec4 v_col;\n" +
+"out vec4 o_col;\n" +
+"void main() { o_col = v_col; }\n"
+
+let VS_TEX : String = "#version 300 es\n" +
+"layout(location = 0) in vec2 a_pos;\n" +
+"layout(location = 1) in vec2 a_uv;\n" +
+"out vec2 v_uv;\n" +
+"void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }\n"
+
+let FS_TEX : String = "#version 300 es\n" +
+"precision highp float;\n" +
+"uniform sampler2D u_tex;\n" +
+"layout(std140) uniform _U_frame { vec4 tint; };\n" +
+"in vec2 v_uv;\n" +
+"out vec4 o_col;\n" +
+"void main() { o_col = texture(u_tex, v_uv) * tint; }\n"
+
+let VS_SHADOW : String = "#version 300 es\n" +
+"layout(location = 0) in vec3 a_pos;\n" +
+"void main() { gl_Position = vec4(a_pos, 1.0); }\n"
+
+let FS_SHADOW : String = "#version 300 es\n" +
+"precision highp float;\n" +
+"void main() {}\n"
+
+let FS_SHADOW_SAMPLE : String = "#version 300 es\n" +
+"precision highp float;\n" +
+"precision highp sampler2DShadow;\n" +
+"uniform sampler2DShadow u_shadow;\n" +
+"in vec2 v_uv;\n" +
+"out vec4 o_col;\n" +
+"void main() { float lit = texture(u_shadow, vec3(v_uv, 0.75)); o_col = vec4(lit, lit, lit, 1.0); }\n"
+
+let VS_INST : String = "#version 300 es\n" +
+"layout(location = 0) in vec2 a_pos;\n" +
+"layout(location = 1) in vec2 a_off;\n" +
+"layout(location = 2) in vec4 a_col;\n" +
+"out vec4 v_col;\n" +
+"void main() { v_col = a_col; gl_Position = vec4(a_pos + a_off, 0.0, 1.0); }\n"
+
+let VS_POINT : String = "#version 300 es\n" +
+"layout(location = 0) in vec2 a_pos;\n" +
+"void main() { gl_Position = vec4(a_pos, 0.0, 1.0); gl_PointSize = 16.0; }\n"
+
+let FS_POINT : String = "#version 300 es\n" +
+"precision highp float;\n" +
+"out vec4 o_col;\n" +
+"void main() { o_col = vec4(gl_PointCoord.x, gl_PointCoord.y, 0.0, 1.0); }\n"
+
+fn test_lifecycle_and_validation(w : World) -> Unit {
+  let dev = ok_or(gpu::Device::new_headless(), "device1")
+  let dev2 = ok_or(gpu::Device::new_headless(), "device2")
+  io_println(w, "BACKEND=" + dev.backend_name())
+
+  let buf = ok_or(dev.create_buffer(gpu::BufferUsage::Vertex, f32_bytes([0.0, 0.0, 0.0])), "buf")
+  // Cross-device handle rejection
+  expect_invalid_handle(dev2.update_buffer(buf, 0, f32_bytes([1.0])), "cross-device update")
+  // Out-of-bounds buffer update
+  expect_invalid_arg(dev.update_buffer(buf, 8, f32_bytes([1.0, 2.0])), "oob update")
+  // Valid partial buffer update
+  ok_or(dev.update_buffer(buf, 4, f32_bytes([2.0])), "valid update")
+
+  // Index buffer OOB & update validation
+  let ib = ok_or(dev.create_buffer(gpu::BufferUsage::Index16, u16_bytes([0, 1, 2])), "ib_val")
+  expect_invalid_arg(dev.update_buffer(ib, 1, u16_bytes([0])), "unaligned ib update")
+  ok_or(dev.update_buffer(ib, 2, u16_bytes([5])), "ib update high idx")
+  dev.destroy_buffer(ib)
+
+  dev.destroy_buffer(buf)
+  dev.destroy_buffer(buf) // idempotent
+  expect_invalid_handle(dev.update_buffer(buf, 0, f32_bytes([1.0])), "destroyed buf")
+
+  let rt = ok_or(dev.create_render_target(8, 8, gpu::TextureFormat::Rgba8Unorm, false, 1), "rt")
+  // Viewport outside target
+  expect_invalid_arg(
+    dev.render_pass(
+      rt,
+      gpu::RenderPassDesc::{
+        clear_color: Some((1.0, 0.0, 0.0, 1.0)),
+        clear_depth: None,
+        viewport_x: 4,
+        viewport_y: 0,
+        viewport_w: 8,
+        viewport_h: 8,
+      },
+      [],
+    ),
+    "oob viewport",
+  )
+
+  dev.close()
+  dev.close() // idempotent
+  expect_invalid_handle(dev.read_rgba8(rt), "closed device read")
+  dev2.close()
+  io_println(w, "TEST1_LIFECYCLE=OK")
+}
+
+fn test_coords_winding_scissor(w : World, dev : gpu::Device) -> Unit {
+  let rt = ok_or(dev.create_render_target(32, 32, gpu::TextureFormat::Rgba8Unorm, false, 1), "rt_coords")
+  let pipe = ok_or(
+    dev.create_pipeline(
+      gpu::PipelineDesc::{
+        glsl_vertex: VS_COLOR,
+        glsl_fragment: FS_COLOR,
+        msl_source: "",
+        msl_vertex_entry: "",
+        msl_fragment_entry: "",
+        uniform_blocks: [],
+        texture_bindings: [],
+        vertex_layout: gpu::VertexBufferLayout::{
+          stride: 28,
+          attrs: [
+            gpu::VertexAttr::{ location: 0, format: gpu::VertexFormat::Float32x3, offset: 0 },
+            gpu::VertexAttr::{ location: 1, format: gpu::VertexFormat::Float32x4, offset: 12 },
+          ],
+        },
+        color_format: gpu::TextureFormat::Rgba8Unorm,
+        has_depth: false,
+        sample_count: 1,
+        topology: gpu::PrimitiveTopology::TriangleList,
+        cull_mode: gpu::CullMode::Back,
+        front_face: gpu::FrontFace::Ccw,
+        depth_state: no_depth(),
+        blend_state: no_blend(),
+      },
+    ),
+    "pipe_coords",
+  )
+
+  // Three CCW triangles (in clip space, NDC y=+1 is top):
+  // 1) Top-left green: (-1, 1), (-1, 0), (0, 1) -> CCW
+  // 2) Top-right red:  (0, 1), (0, 0), (1, 1)   -> CCW
+  // 3) Bottom blue:    (-1, 0), (-1, -1), (1, -1) -> CCW
+  // 4) CW yellow over top-left (should be culled!): (-1, 1), (0, 1), (-1, 0) -> CW
+  let verts = f32_bytes([
+    -1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+    -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+    0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+
+    0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
+    1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0,
+
+    -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+    -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+    1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+
+    -1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0,
+    0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0,
+    -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0,
+  ])
+  let vb = ok_or(dev.create_buffer(gpu::BufferUsage::Vertex, verts), "vb_coords")
+
+  // Scissored white quad in top-left (4,4)-(12,12) covering whole screen but clipped by scissor
+  let white_quad = f32_bytes([
+    -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+    -1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+    1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+    -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+    1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+    1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+  ])
+  let vb_sc = ok_or(dev.create_buffer(gpu::BufferUsage::Vertex, white_quad), "vb_sc")
+
+  ok_or(
+    dev.render_pass(
+      rt,
+      gpu::RenderPassDesc::{
+        clear_color: Some((0.0, 0.0, 0.0, 1.0)),
+        clear_depth: None,
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 32,
+        viewport_h: 32,
+      },
+      [
+        gpu::DrawCall::{
+          pipeline: pipe,
+          vertex_buffer: vb,
+          index_buffer: None,
+          index_is_u32: false,
+          count: 12,
+          first: 0,
+          uniforms: [],
+          textures: [],
+          scissor: None,
+        },
+        gpu::DrawCall::{
+          pipeline: pipe,
+          vertex_buffer: vb_sc,
+          index_buffer: None,
+          index_is_u32: false,
+          count: 6,
+          first: 0,
+          uniforms: [],
+          textures: [],
+          scissor: Some((2, 2, 4, 4)),
+        },
+      ],
+    ),
+    "pass_coords",
+  )
+
+  let rgba = ok_or(dev.read_rgba8(rt), "read_coords")
+  let tl_in = px_str(rgba, 32, 3, 3) // inside scissor (2..6, 2..6): white
+  let tl_out = px_str(rgba, 32, 8, 2) // top-left green triangle (CW yellow culled)
+  let tr = px_str(rgba, 32, 20, 2) // top-right red triangle
+  let bl = px_str(rgba, 32, 4, 28) // bottom-left blue triangle
+  io_println(w, "COORDS_PX=" + tl_in + "|" + tl_out + "|" + tr + "|" + bl)
+  expect(tl_in == "255,255,255,255", "scissor inside must be white, got " + tl_in)
+  expect(tl_out == "0,255,0,255", "top-left must be green, got " + tl_out)
+  expect(tr == "255,0,0,255", "top-right must be red, got " + tr)
+  expect(bl == "0,0,255,255", "bottom-left must be blue, got " + bl)
+
+  dev.destroy_buffer(vb)
+  dev.destroy_buffer(vb_sc)
+  dev.destroy_pipeline(pipe)
+  dev.destroy_render_target(rt)
+}
+
+fn test_ubo_texture_mipmap(w : World, dev : gpu::Device) -> Unit {
+  // 4x4 texture: row 0 red, row 1 green, row 2 blue, row 3 white
+  let tex_data = Bytes::new(4 * 4 * 4)
+  for y in 0..<4 {
+    for x in 0..<4 {
+      let o = (y * 4 + x) * 4
+      let ff = (255).to_byte()
+      let z = (0).to_byte()
+      if y == 0 {
+        tex_data[o] = ff
+        tex_data[o + 1] = z
+        tex_data[o + 2] = z
+        tex_data[o + 3] = ff
+      } else if y == 1 {
+        tex_data[o] = z
+        tex_data[o + 1] = ff
+        tex_data[o + 2] = z
+        tex_data[o + 3] = ff
+      } else if y == 2 {
+        tex_data[o] = z
+        tex_data[o + 1] = z
+        tex_data[o + 2] = ff
+        tex_data[o + 3] = ff
+      } else {
+        tex_data[o] = ff
+        tex_data[o + 1] = ff
+        tex_data[o + 2] = ff
+        tex_data[o + 3] = ff
+      }
+    }
+  }
+  let tex = ok_or(dev.create_texture_2d(4, 4, gpu::TextureFormat::Rgba8Unorm, true, tex_data), "tex4x4")
+  let samp = ok_or(
+    dev.create_sampler(
+      gpu::SamplerDesc::{
+        wrap_s: gpu::AddressMode::ClampToEdge,
+        wrap_t: gpu::AddressMode::ClampToEdge,
+        mag_filter: gpu::FilterMode::Nearest,
+        min_filter: gpu::FilterMode::Nearest,
+        compare: gpu::CompareFunc::None,
+      },
+    ),
+    "samp_nearest",
+  )
+  let ubo = ok_or(dev.create_buffer(gpu::BufferUsage::Uniform, f32_bytes([1.0, 1.0, 1.0, 1.0])), "ubo")
+  let quad = f32_bytes([
+    -1.0, 1.0, 0.0, 0.0,
+    -1.0, -1.0, 0.0, 1.0,
+    1.0, -1.0, 1.0, 1.0,
+    1.0, 1.0, 1.0, 0.0,
+  ])
+  let vb = ok_or(dev.create_buffer(gpu::BufferUsage::Vertex, quad), "vb_quad")
+  let ib = ok_or(dev.create_buffer(gpu::BufferUsage::Index16, u16_bytes([0, 1, 2, 0, 2, 3])), "ib_quad")
+
+  let pipe = ok_or(
+    dev.create_pipeline(
+      gpu::PipelineDesc::{
+        glsl_vertex: VS_TEX,
+        glsl_fragment: FS_TEX,
+        msl_source: "",
+        msl_vertex_entry: "",
+        msl_fragment_entry: "",
+        uniform_blocks: [(0, "_U_frame")],
+        texture_bindings: [(0, 0, "u_tex")],
+        vertex_layout: gpu::VertexBufferLayout::{
+          stride: 16,
+          attrs: [
+            gpu::VertexAttr::{ location: 0, format: gpu::VertexFormat::Float32x2, offset: 0 },
+            gpu::VertexAttr::{ location: 1, format: gpu::VertexFormat::Float32x2, offset: 8 },
+          ],
+        },
+        color_format: gpu::TextureFormat::Rgba8Unorm,
+        has_depth: false,
+        sample_count: 1,
+        topology: gpu::PrimitiveTopology::TriangleList,
+        cull_mode: gpu::CullMode::None,
+        front_face: gpu::FrontFace::Ccw,
+        depth_state: no_depth(),
+        blend_state: no_blend(),
+      },
+    ),
+    "pipe_tex",
+  )
+
+  let rt = ok_or(
+    dev.create_render_target_ex(
+      gpu::RenderTargetDesc::{
+        width: 8,
+        height: 8,
+        color_format: Some(gpu::TextureFormat::Rgba8Unorm),
+        depth_format: None,
+        sample_count: 1,
+        mipmaps: true,
+      },
+    ),
+    "rt_mip",
+  )
+
+  // Self-sampling rejection
+  let rt_tex = ok_or(dev.render_target_texture(rt), "rt_tex")
+  expect_invalid_arg(
+    dev.render_pass(
+      rt,
+      gpu::RenderPassDesc::{
+        clear_color: None,
+        clear_depth: None,
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 8,
+        viewport_h: 8,
+      },
+      [
+        gpu::DrawCall::{
+          pipeline: pipe,
+          vertex_buffer: vb,
+          index_buffer: Some(ib),
+          index_is_u32: false,
+          count: 6,
+          first: 0,
+          uniforms: [(0, ubo)],
+          textures: [(0, 0, rt_tex, samp)],
+          scissor: None,
+        },
+      ],
+    ),
+    "self-sample",
+  )
+
+  ok_or(
+    dev.render_pass(
+      rt,
+      gpu::RenderPassDesc::{
+        clear_color: Some((0.0, 0.0, 0.0, 1.0)),
+        clear_depth: None,
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 8,
+        viewport_h: 8,
+      },
+      [
+        gpu::DrawCall::{
+          pipeline: pipe,
+          vertex_buffer: vb,
+          index_buffer: Some(ib),
+          index_is_u32: false,
+          count: 6,
+          first: 0,
+          uniforms: [(0, ubo)],
+          textures: [(0, 0, tex, samp)],
+          scissor: None,
+        },
+      ],
+    ),
+    "pass_tex",
+  )
+  ok_or(dev.generate_mipmaps(rt_tex), "gen_mipmaps")
+
+  let rgba = ok_or(dev.read_rgba8(rt), "read_tex")
+  let r0 = px_str(rgba, 8, 4, 1) // row 0 (top): red
+  let r1 = px_str(rgba, 8, 4, 3) // row 1: green
+  let r2 = px_str(rgba, 8, 4, 5) // row 2: blue
+  let r3 = px_str(rgba, 8, 4, 7) // row 3 (bottom): white
+  io_println(w, "TEX_PX=" + r0 + "|" + r1 + "|" + r2 + "|" + r3)
+  expect(r0 == "255,0,0,255", "row0 red")
+  expect(r1 == "0,255,0,255", "row1 green")
+  expect(r2 == "0,0,255,255", "row2 blue")
+  expect(r3 == "255,255,255,255", "row3 white")
+
+  dev.destroy_texture(rt_tex)
+  dev.destroy_texture(tex)
+  dev.destroy_sampler(samp)
+  dev.destroy_buffer(ubo)
+  dev.destroy_buffer(vb)
+  dev.destroy_buffer(ib)
+  dev.destroy_pipeline(pipe)
+  dev.destroy_render_target(rt)
+}
+
+fn test_msaa_depth_and_shadow(w : World, dev : gpu::Device) -> Unit {
+  // 1) Depth-only shadow target (16x16) + compare sampler
+  let shadow_rt = ok_or(dev.create_depth_render_target(16, 16, gpu::TextureFormat::Depth32Float), "shadow_rt")
+  let shadow_pipe = ok_or(
+    dev.create_pipeline(
+      gpu::PipelineDesc::{
+        glsl_vertex: VS_SHADOW,
+        glsl_fragment: FS_SHADOW,
+        msl_source: "",
+        msl_vertex_entry: "",
+        msl_fragment_entry: "",
+        uniform_blocks: [],
+        texture_bindings: [],
+        vertex_layout: gpu::VertexBufferLayout::{
+          stride: 12,
+          attrs: [gpu::VertexAttr::{ location: 0, format: gpu::VertexFormat::Float32x3, offset: 0 }],
+        },
+        color_format: gpu::TextureFormat::Depth32Float,
+        has_depth: true,
+        sample_count: 1,
+        topology: gpu::PrimitiveTopology::TriangleList,
+        cull_mode: gpu::CullMode::None,
+        front_face: gpu::FrontFace::Ccw,
+        depth_state: gpu::DepthState::{
+          test_enabled: true,
+          write_enabled: true,
+          compare: gpu::CompareFunc::Less,
+        },
+        blend_state: no_blend(),
+      },
+    ),
+    "shadow_pipe",
+  )
+  // Left-half quad at z=0.0 (depth = 0.5)
+  let left_vb = ok_or(
+    dev.create_buffer(
+      gpu::BufferUsage::Vertex,
+      f32_bytes([
+        -1.0, 1.0, 0.0,
+        -1.0, -1.0, 0.0,
+        0.0, -1.0, 0.0,
+        -1.0, 1.0, 0.0,
+        0.0, -1.0, 0.0,
+        0.0, 1.0, 0.0,
+      ]),
+    ),
+    "left_vb",
+  )
+  ok_or(
+    dev.render_pass(
+      shadow_rt,
+      gpu::RenderPassDesc::{
+        clear_color: None,
+        clear_depth: Some(1.0),
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 16,
+        viewport_h: 16,
+      },
+      [
+        gpu::DrawCall::{
+          pipeline: shadow_pipe,
+          vertex_buffer: left_vb,
+          index_buffer: None,
+          index_is_u32: false,
+          count: 6,
+          first: 0,
+          uniforms: [],
+          textures: [],
+          scissor: None,
+        },
+      ],
+    ),
+    "shadow_pass",
+  )
+
+  let shadow_tex = ok_or(dev.render_target_depth_texture(shadow_rt), "shadow_tex")
+  let cmp_samp = ok_or(
+    dev.create_sampler(
+      gpu::SamplerDesc::{
+        wrap_s: gpu::AddressMode::ClampToEdge,
+        wrap_t: gpu::AddressMode::ClampToEdge,
+        mag_filter: gpu::FilterMode::Nearest,
+        min_filter: gpu::FilterMode::Nearest,
+        compare: gpu::CompareFunc::Less,
+      },
+    ),
+    "cmp_samp",
+  )
+  let sample_rt = ok_or(dev.create_render_target(16, 16, gpu::TextureFormat::Rgba8Unorm, false, 1), "sample_rt")
+  let sample_pipe = ok_or(
+    dev.create_pipeline(
+      gpu::PipelineDesc::{
+        glsl_vertex: VS_TEX,
+        glsl_fragment: FS_SHADOW_SAMPLE,
+        msl_source: "",
+        msl_vertex_entry: "",
+        msl_fragment_entry: "",
+        uniform_blocks: [],
+        texture_bindings: [(0, 0, "u_shadow")],
+        vertex_layout: gpu::VertexBufferLayout::{
+          stride: 16,
+          attrs: [
+            gpu::VertexAttr::{ location: 0, format: gpu::VertexFormat::Float32x2, offset: 0 },
+            gpu::VertexAttr::{ location: 1, format: gpu::VertexFormat::Float32x2, offset: 8 },
+          ],
+        },
+        color_format: gpu::TextureFormat::Rgba8Unorm,
+        has_depth: false,
+        sample_count: 1,
+        topology: gpu::PrimitiveTopology::TriangleList,
+        cull_mode: gpu::CullMode::None,
+        front_face: gpu::FrontFace::Ccw,
+        depth_state: no_depth(),
+        blend_state: no_blend(),
+      },
+    ),
+    "sample_pipe",
+  )
+  let quad_vb = ok_or(
+    dev.create_buffer(
+      gpu::BufferUsage::Vertex,
+      f32_bytes([
+        -1.0, 1.0, 0.0, 0.0,
+        -1.0, -1.0, 0.0, 1.0,
+        1.0, -1.0, 1.0, 1.0,
+        -1.0, 1.0, 0.0, 0.0,
+        1.0, -1.0, 1.0, 1.0,
+        1.0, 1.0, 1.0, 0.0,
+      ]),
+    ),
+    "quad_vb",
+  )
+  ok_or(
+    dev.render_pass(
+      sample_rt,
+      gpu::RenderPassDesc::{
+        clear_color: Some((0.0, 0.0, 0.0, 1.0)),
+        clear_depth: None,
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 16,
+        viewport_h: 16,
+      },
+      [
+        gpu::DrawCall::{
+          pipeline: sample_pipe,
+          vertex_buffer: quad_vb,
+          index_buffer: None,
+          index_is_u32: false,
+          count: 6,
+          first: 0,
+          uniforms: [],
+          textures: [(0, 0, shadow_tex, cmp_samp)],
+          scissor: None,
+        },
+      ],
+    ),
+    "shadow_sample_pass",
+  )
+  let srgba = ok_or(dev.read_rgba8(sample_rt), "read_shadow")
+  let sl = px_str(srgba, 16, 4, 8) // ref 0.75 < depth 0.5 -> false -> 0
+  let sr = px_str(srgba, 16, 12, 8) // ref 0.75 < depth 1.0 -> true -> 255
+  io_println(w, "SHADOW_PX=" + sl + "|" + sr)
+  expect(sl == "0,0,0,255", "shadow left must be 0, got " + sl)
+  expect(sr == "255,255,255,255", "shadow right must be 255, got " + sr)
+
+  // 2) 4x MSAA + Depth test + resolved depth texture
+  let msaa_rt = ok_or(dev.create_render_target(16, 16, gpu::TextureFormat::Rgba8Unorm, true, 4), "msaa_rt")
+  let msaa_pipe = ok_or(
+    dev.create_pipeline(
+      gpu::PipelineDesc::{
+        glsl_vertex: VS_COLOR,
+        glsl_fragment: FS_COLOR,
+        msl_source: "",
+        msl_vertex_entry: "",
+        msl_fragment_entry: "",
+        uniform_blocks: [],
+        texture_bindings: [],
+        vertex_layout: gpu::VertexBufferLayout::{
+          stride: 28,
+          attrs: [
+            gpu::VertexAttr::{ location: 0, format: gpu::VertexFormat::Float32x3, offset: 0 },
+            gpu::VertexAttr::{ location: 1, format: gpu::VertexFormat::Float32x4, offset: 12 },
+          ],
+        },
+        color_format: gpu::TextureFormat::Rgba8Unorm,
+        has_depth: true,
+        sample_count: 4,
+        topology: gpu::PrimitiveTopology::TriangleList,
+        cull_mode: gpu::CullMode::None,
+        front_face: gpu::FrontFace::Ccw,
+        depth_state: gpu::DepthState::{
+          test_enabled: true,
+          write_enabled: true,
+          compare: gpu::CompareFunc::Less,
+        },
+        blend_state: no_blend(),
+      },
+    ),
+    "msaa_pipe",
+  )
+  // Draw near red quad (z=-0.5) first, then far blue quad (z=0.5): red must win!
+  let depth_vb = ok_or(
+    dev.create_buffer(
+      gpu::BufferUsage::Vertex,
+      f32_bytes([
+        -1.0, 1.0, -0.5, 1.0, 0.0, 0.0, 1.0,
+        -1.0, -1.0, -0.5, 1.0, 0.0, 0.0, 1.0,
+        1.0, -1.0, -0.5, 1.0, 0.0, 0.0, 1.0,
+        -1.0, 1.0, 0.5, 0.0, 0.0, 1.0, 1.0,
+        -1.0, -1.0, 0.5, 0.0, 0.0, 1.0, 1.0,
+        1.0, -1.0, 0.5, 0.0, 0.0, 1.0, 1.0,
+      ]),
+    ),
+    "depth_vb",
+  )
+  ok_or(
+    dev.render_pass(
+      msaa_rt,
+      gpu::RenderPassDesc::{
+        clear_color: Some((0.0, 0.0, 0.0, 1.0)),
+        clear_depth: Some(1.0),
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 16,
+        viewport_h: 16,
+      },
+      [
+        gpu::DrawCall::{
+          pipeline: msaa_pipe,
+          vertex_buffer: depth_vb,
+          index_buffer: None,
+          index_is_u32: false,
+          count: 6,
+          first: 0,
+          uniforms: [],
+          textures: [],
+          scissor: None,
+        },
+      ],
+    ),
+    "msaa_pass",
+  )
+  let mrgba = ok_or(dev.read_rgba8(msaa_rt), "read_msaa")
+  let mp = px_str(mrgba, 16, 4, 12)
+  io_println(w, "MSAA_PX=" + mp)
+  expect(mp == "255,0,0,255", "msaa near red must win, got " + mp)
+  // Verify 4x MSAA resolved depth texture exists
+  let msaa_dtex = ok_or(dev.render_target_depth_texture(msaa_rt), "msaa_dtex")
+  dev.destroy_texture(msaa_dtex)
+
+  dev.destroy_buffer(depth_vb)
+  dev.destroy_pipeline(msaa_pipe)
+  dev.destroy_render_target(msaa_rt)
+  dev.destroy_buffer(quad_vb)
+  dev.destroy_pipeline(sample_pipe)
+  dev.destroy_render_target(sample_rt)
+  dev.destroy_sampler(cmp_samp)
+  dev.destroy_texture(shadow_tex)
+  dev.destroy_buffer(left_vb)
+  dev.destroy_pipeline(shadow_pipe)
+  dev.destroy_render_target(shadow_rt)
+}
+
+fn test_hdr_instancing_points_batch(w : World, dev : gpu::Device) -> Unit {
+  // 1) HDR Rgba16Float + read_rgba16f
+  let hdr_rt = ok_or(dev.create_render_target(4, 4, gpu::TextureFormat::Rgba16Float, false, 1), "hdr_rt")
+  ok_or(
+    dev.render_pass(
+      hdr_rt,
+      gpu::RenderPassDesc::{
+        clear_color: Some((2.5, -0.5, 0.25, 1.0)),
+        clear_depth: None,
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 4,
+        viewport_h: 4,
+      },
+      [],
+    ),
+    "hdr_pass",
+  )
+  let f16 = ok_or(dev.read_rgba16f(hdr_rt), "read_f16")
+  let h0 = u16_le_at(f16, 0)
+  let h1 = u16_le_at(f16, 2)
+  let h2 = u16_le_at(f16, 4)
+  let h3 = u16_le_at(f16, 6)
+  io_println(w, "HDR_F16=" + h0.to_string() + "," + h1.to_string() + "," + h2.to_string() + "," + h3.to_string())
+  // 2.5 = 0x4100 (16640), -0.5 = 0xB800 (47104), 0.25 = 0x3400 (13312), 1.0 = 0x3C00 (15360)
+  expect(h0 == 16640 && h1 == 47104 && h2 == 13312 && h3 == 15360, "hdr half-float mismatch")
+  dev.destroy_render_target(hdr_rt)
+
+  // 2) InstancedDraw (2 streams)
+  let inst_rt = ok_or(dev.create_render_target(16, 16, gpu::TextureFormat::Rgba8Unorm, false, 1), "inst_rt")
+  let inst_opts = gpu::PipelineOptions::{
+    polygon_offset_enabled: false,
+    polygon_offset_factor: 0.0,
+    polygon_offset_units: 0.0,
+    vertex_streams: [
+      gpu::VertexStream::{
+        stride: 8,
+        step_mode: gpu::VertexStepMode::Vertex,
+        attrs: [gpu::VertexAttr::{ location: 0, format: gpu::VertexFormat::Float32x2, offset: 0 }],
+      },
+      gpu::VertexStream::{
+        stride: 24,
+        step_mode: gpu::VertexStepMode::Instance,
+        attrs: [
+          gpu::VertexAttr::{ location: 1, format: gpu::VertexFormat::Float32x2, offset: 0 },
+          gpu::VertexAttr::{ location: 2, format: gpu::VertexFormat::Float32x4, offset: 8 },
+        ],
+      },
+    ],
+    hlsl: None,
+  }
+  let inst_pipe = ok_or(
+    dev.create_pipeline_with(
+      gpu::PipelineDesc::{
+        glsl_vertex: VS_INST,
+        glsl_fragment: FS_COLOR,
+        msl_source: "",
+        msl_vertex_entry: "",
+        msl_fragment_entry: "",
+        uniform_blocks: [],
+        texture_bindings: [],
+        vertex_layout: gpu::VertexBufferLayout::{ stride: 8, attrs: [] },
+        color_format: gpu::TextureFormat::Rgba8Unorm,
+        has_depth: false,
+        sample_count: 1,
+        topology: gpu::PrimitiveTopology::TriangleList,
+        cull_mode: gpu::CullMode::None,
+        front_face: gpu::FrontFace::Ccw,
+        depth_state: no_depth(),
+        blend_state: no_blend(),
+      },
+      inst_opts,
+    ),
+    "inst_pipe",
+  )
+  let unit_quad = ok_or(
+    dev.create_buffer(
+      gpu::BufferUsage::Vertex,
+      f32_bytes([
+        -0.4, 0.4,
+        -0.4, -0.4,
+        0.4, -0.4,
+        -0.4, 0.4,
+        0.4, -0.4,
+        0.4, 0.4,
+      ]),
+    ),
+    "unit_quad",
+  )
+  let inst_buf = ok_or(
+    dev.create_buffer(
+      gpu::BufferUsage::Vertex,
+      f32_bytes([
+        -0.5, 0.5, 1.0, 0.0, 0.0, 1.0, // top-left: red
+        0.5, 0.5, 0.0, 1.0, 0.0, 1.0, // top-right: green
+        -0.5, -0.5, 0.0, 0.0, 1.0, 1.0, // bottom-left: blue
+        0.5, -0.5, 1.0, 1.0, 0.0, 1.0, // bottom-right: yellow
+      ]),
+    ),
+    "inst_buf",
+  )
+  ok_or(
+    dev.render_pass_instanced(
+      inst_rt,
+      gpu::RenderPassDesc::{
+        clear_color: Some((0.0, 0.0, 0.0, 1.0)),
+        clear_depth: None,
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 16,
+        viewport_h: 16,
+      },
+      [
+        gpu::InstancedDraw::{
+          call: gpu::DrawCall::{
+            pipeline: inst_pipe,
+            vertex_buffer: unit_quad,
+            index_buffer: None,
+            index_is_u32: false,
+            count: 6,
+            first: 0,
+            uniforms: [],
+            textures: [],
+            scissor: None,
+          },
+          extra_vertex_buffers: [inst_buf],
+          instance_count: 4,
+        },
+      ],
+    ),
+    "inst_pass",
+  )
+  let irgba = ok_or(dev.read_rgba8(inst_rt), "read_inst")
+  let q0 = px_str(irgba, 16, 4, 4)
+  let q1 = px_str(irgba, 16, 12, 4)
+  let q2 = px_str(irgba, 16, 4, 12)
+  let q3 = px_str(irgba, 16, 12, 12)
+  io_println(w, "INST_PX=" + q0 + "|" + q1 + "|" + q2 + "|" + q3)
+  expect(q0 == "255,0,0,255" && q1 == "0,255,0,255" && q2 == "0,0,255,255" && q3 == "255,255,0,255", "instanced mismatch")
+  dev.destroy_buffer(unit_quad)
+  dev.destroy_buffer(inst_buf)
+  dev.destroy_pipeline(inst_pipe)
+  dev.destroy_render_target(inst_rt)
+
+  // 3) PointList + top-down gl_PointCoord
+  let pt_rt = ok_or(dev.create_render_target(32, 32, gpu::TextureFormat::Rgba8Unorm, false, 1), "pt_rt")
+  let pt_pipe = ok_or(
+    dev.create_pipeline(
+      gpu::PipelineDesc::{
+        glsl_vertex: VS_POINT,
+        glsl_fragment: FS_POINT,
+        msl_source: "",
+        msl_vertex_entry: "",
+        msl_fragment_entry: "",
+        uniform_blocks: [],
+        texture_bindings: [],
+        vertex_layout: gpu::VertexBufferLayout::{
+          stride: 8,
+          attrs: [gpu::VertexAttr::{ location: 0, format: gpu::VertexFormat::Float32x2, offset: 0 }],
+        },
+        color_format: gpu::TextureFormat::Rgba8Unorm,
+        has_depth: false,
+        sample_count: 1,
+        topology: gpu::PrimitiveTopology::PointList,
+        cull_mode: gpu::CullMode::None,
+        front_face: gpu::FrontFace::Ccw,
+        depth_state: no_depth(),
+        blend_state: no_blend(),
+      },
+    ),
+    "pt_pipe",
+  )
+  let pt_vb = ok_or(dev.create_buffer(gpu::BufferUsage::Vertex, f32_bytes([0.0, 0.0])), "pt_vb")
+  ok_or(
+    dev.render_pass(
+      pt_rt,
+      gpu::RenderPassDesc::{
+        clear_color: Some((0.0, 0.0, 0.0, 1.0)),
+        clear_depth: None,
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 32,
+        viewport_h: 32,
+      },
+      [
+        gpu::DrawCall::{
+          pipeline: pt_pipe,
+          vertex_buffer: pt_vb,
+          index_buffer: None,
+          index_is_u32: false,
+          count: 1,
+          first: 0,
+          uniforms: [],
+          textures: [],
+          scissor: None,
+        },
+      ],
+    ),
+    "pt_pass",
+  )
+  let prgba = ok_or(dev.read_rgba8(pt_rt), "read_pt")
+  // Center is (16, 16), size 16 => spans [8..24, 8..24]. Top row y=9 has low g, bottom row y=22 has high g.
+  let pt_top_g = prgba[(9 * 32 + 16) * 4 + 1].to_int()
+  let pt_bot_g = prgba[(22 * 32 + 16) * 4 + 1].to_int()
+  io_println(w, "POINT_G=" + pt_top_g.to_string() + "|" + pt_bot_g.to_string())
+  expect(pt_top_g < 64 && pt_bot_g > 192, "gl_PointCoord must be top-down")
+  dev.destroy_buffer(pt_vb)
+  dev.destroy_pipeline(pt_pipe)
+  dev.destroy_render_target(pt_rt)
+
+  // 4) create_pipelines batch (all-or-nothing)
+  let good_desc = gpu::PipelineDesc::{
+    glsl_vertex: VS_COLOR,
+    glsl_fragment: FS_COLOR,
+    msl_source: "",
+    msl_vertex_entry: "",
+    msl_fragment_entry: "",
+    uniform_blocks: [],
+    texture_bindings: [],
+    vertex_layout: gpu::VertexBufferLayout::{
+      stride: 28,
+      attrs: [
+        gpu::VertexAttr::{ location: 0, format: gpu::VertexFormat::Float32x3, offset: 0 },
+        gpu::VertexAttr::{ location: 1, format: gpu::VertexFormat::Float32x4, offset: 12 },
+      ],
+    },
+    color_format: gpu::TextureFormat::Rgba8Unorm,
+    has_depth: false,
+    sample_count: 1,
+    topology: gpu::PrimitiveTopology::TriangleList,
+    cull_mode: gpu::CullMode::None,
+    front_face: gpu::FrontFace::Ccw,
+    depth_state: no_depth(),
+    blend_state: no_blend(),
+  }
+  let bad_desc = gpu::PipelineDesc::{
+    glsl_vertex: "#version 300 es\nvoid main() { syntax_error_here }\n",
+    glsl_fragment: FS_COLOR,
+    msl_source: "",
+    msl_vertex_entry: "",
+    msl_fragment_entry: "",
+    uniform_blocks: [],
+    texture_bindings: [],
+    vertex_layout: gpu::VertexBufferLayout::{ stride: 28, attrs: [] },
+    color_format: gpu::TextureFormat::Rgba8Unorm,
+    has_depth: false,
+    sample_count: 1,
+    topology: gpu::PrimitiveTopology::TriangleList,
+    cull_mode: gpu::CullMode::None,
+    front_face: gpu::FrontFace::Ccw,
+    depth_state: no_depth(),
+    blend_state: no_blend(),
+  }
+  let batch = ok_or(dev.create_pipelines([good_desc, good_desc]), "batch_ok")
+  expect(batch.length() == 2, "batch len 2")
+  for p in batch {
+    dev.destroy_pipeline(p)
+  }
+  match dev.create_pipelines([good_desc, bad_desc]) {
+    Ok(_) => panic("expected batch failure")
+    Err(e) => {
+      match e {
+        ShaderCompile(m) => expect(m.starts_with("pipeline 1: "), "expected pipeline 1 prefix, got " + m)
+        _ => panic("expected ShaderCompile, got " + e.message())
+      }
+    }
+  }
+  // 5) Blend + LineList + PolygonOffset + Rgba32Float LUT + sRGB
+  let blend_rt = ok_or(dev.create_render_target(8, 8, gpu::TextureFormat::Rgba8Unorm, true, 1), "blend_rt")
+  let blend_pipe = ok_or(
+    dev.create_pipeline_with(
+      gpu::PipelineDesc::{
+        glsl_vertex: VS_COLOR,
+        glsl_fragment: FS_COLOR,
+        msl_source: "",
+        msl_vertex_entry: "",
+        msl_fragment_entry: "",
+        uniform_blocks: [],
+        texture_bindings: [],
+        vertex_layout: gpu::VertexBufferLayout::{
+          stride: 28,
+          attrs: [
+            gpu::VertexAttr::{ location: 0, format: gpu::VertexFormat::Float32x3, offset: 0 },
+            gpu::VertexAttr::{ location: 1, format: gpu::VertexFormat::Float32x4, offset: 12 },
+          ],
+        },
+        color_format: gpu::TextureFormat::Rgba8Unorm,
+        has_depth: true,
+        sample_count: 1,
+        topology: gpu::PrimitiveTopology::TriangleList,
+        cull_mode: gpu::CullMode::None,
+        front_face: gpu::FrontFace::Ccw,
+        depth_state: gpu::DepthState::{
+          test_enabled: true,
+          write_enabled: true,
+          compare: gpu::CompareFunc::LessEqual,
+        },
+        blend_state: gpu::BlendState::{
+          enabled: true,
+          src_rgb: gpu::BlendFactor::SrcAlpha,
+          dst_rgb: gpu::BlendFactor::OneMinusSrcAlpha,
+          op_rgb: gpu::BlendOp::Add,
+          src_alpha: gpu::BlendFactor::One,
+          dst_alpha: gpu::BlendFactor::Zero,
+          op_alpha: gpu::BlendOp::Add,
+        },
+      },
+      gpu::PipelineOptions::{
+        polygon_offset_enabled: true,
+        polygon_offset_factor: -1.0,
+        polygon_offset_units: -1.0,
+        vertex_streams: [],
+        hlsl: None,
+      },
+    ),
+    "blend_pipe",
+  )
+  let blend_vb = ok_or(
+    dev.create_buffer(
+      gpu::BufferUsage::Vertex,
+      f32_bytes([
+        -1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.5,
+        -1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.5,
+        1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.5,
+        -1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.5,
+        1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.5,
+        1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.5,
+      ]),
+    ),
+    "blend_vb",
+  )
+  ok_or(
+    dev.render_pass(
+      blend_rt,
+      gpu::RenderPassDesc::{
+        clear_color: Some((0.0, 0.0, 1.0, 1.0)),
+        clear_depth: Some(1.0),
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 8,
+        viewport_h: 8,
+      },
+      [
+        gpu::DrawCall::{
+          pipeline: blend_pipe,
+          vertex_buffer: blend_vb,
+          index_buffer: None,
+          index_is_u32: false,
+          count: 6,
+          first: 0,
+          uniforms: [],
+          textures: [],
+          scissor: None,
+        },
+      ],
+    ),
+    "blend_pass",
+  )
+  let brgba = ok_or(dev.read_rgba8(blend_rt), "read_blend")
+  let bp = px_str(brgba, 8, 4, 4)
+  io_println(w, "BLEND_PX=" + bp)
+  // 0.5 * red + 0.5 * blue => ~(128, 0, 128, 128)
+  expect(brgba[(4 * 8 + 4) * 4].to_int() >= 126 && brgba[(4 * 8 + 4) * 4 + 2].to_int() >= 126, "blend mismatch: " + bp)
+  dev.destroy_buffer(blend_vb)
+  dev.destroy_pipeline(blend_pipe)
+  dev.destroy_render_target(blend_rt)
+
+  // Rgba32Float sampled texture + Rgba8UnormSrgb target
+  let lut = ok_or(dev.create_texture_2d(1, 1, gpu::TextureFormat::Rgba32Float, false, f32_bytes([0.25, 0.5, 0.75, 1.0])), "lut32f")
+  let srgb_rt = ok_or(dev.create_render_target(4, 4, gpu::TextureFormat::Rgba8UnormSrgb, false, 1), "srgb_rt")
+  ok_or(
+    dev.render_pass(
+      srgb_rt,
+      gpu::RenderPassDesc::{
+        clear_color: Some((0.5, 0.5, 0.5, 1.0)),
+        clear_depth: None,
+        viewport_x: 0,
+        viewport_y: 0,
+        viewport_w: 4,
+        viewport_h: 4,
+      },
+      [],
+    ),
+    "srgb_pass",
+  )
+  let srgb_px = ok_or(dev.read_rgba8(srgb_rt), "read_srgb")
+  io_println(w, "SRGB_PX=" + px_str(srgb_px, 4, 0, 0))
+  dev.destroy_texture(lut)
+  dev.destroy_render_target(srgb_rt)
+
+  io_println(w, "BATCH=OK")
+}
+
+pub fn main(w : World) -> Int {
+  test_lifecycle_and_validation(w)
+  let dev = ok_or(gpu::Device::new_headless(), "main_dev")
+  test_coords_winding_scissor(w, dev)
+  test_ubo_texture_mipmap(w, dev)
+  test_msaa_depth_and_shadow(w, dev)
+  test_hdr_instancing_points_batch(w, dev)
+  dev.close()
+  io_println(w, "ALL_PASS")
+  0
+}

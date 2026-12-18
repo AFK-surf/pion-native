@@ -1,0 +1,68 @@
+/* Placeholder backend for targets without one yet (Windows: a Direct3D 11 backend is planned).
+ * Every device creation reports `PION_GPU_E_UNSUPPORTED`, so no other backend call is ever
+ * reached; they exist so the portable core links unchanged. */
+#include "pion_gpu_backend.h"
+
+const char *pgb_backend_name(void) { return "unsupported"; }
+
+int pgb_device_new(void **dev, pgb_caps *caps, char **err) {
+  (void)dev;
+  (void)caps;
+  pgb_set_err(err, "windows backend pending");
+  return PION_GPU_E_UNSUPPORTED;
+}
+
+void pgb_device_free(void *dev) { (void)dev; }
+int pgb_enter(void *dev) {
+  (void)dev;
+  return PION_GPU_E_UNSUPPORTED;
+}
+void pgb_leave(void *dev) { (void)dev; }
+
+int pgb_buffer_new(void *dev, int usage, const void *data, size_t len, void **out) {
+  (void)dev, (void)usage, (void)data, (void)len, (void)out;
+  return PION_GPU_E_UNSUPPORTED;
+}
+int pgb_buffer_write(void *dev, void *buf, size_t offset, const void *data, size_t len) {
+  (void)dev, (void)buf, (void)offset, (void)data, (void)len;
+  return PION_GPU_E_UNSUPPORTED;
+}
+void pgb_buffer_free(void *dev, void *buf) { (void)dev, (void)buf; }
+
+int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *data, void **out,
+                    char **err) {
+  (void)dev, (void)w, (void)h, (void)fmt, (void)mipmaps, (void)data, (void)out, (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}
+void pgb_texture_free(void *dev, void *tex) { (void)dev, (void)tex; }
+
+int pgb_sampler_new(void *dev, const pgb_sampler_desc *d, void **out) {
+  (void)dev, (void)d, (void)out;
+  return PION_GPU_E_UNSUPPORTED;
+}
+void pgb_sampler_free(void *dev, void *samp) { (void)dev, (void)samp; }
+
+int pgb_rt_new(void *dev, int w, int h, int fmt, int has_depth, int samples, void **out,
+               void **color, char **err) {
+  (void)dev, (void)w, (void)h, (void)fmt, (void)has_depth, (void)samples, (void)out, (void)color,
+      (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}
+void pgb_rt_free(void *dev, void *rt) { (void)dev, (void)rt; }
+
+int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *d, void **out, int64_t *ub_min_size,
+                     char **err) {
+  (void)dev, (void)d, (void)out, (void)ub_min_size, (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}
+void pgb_pipeline_free(void *dev, void *pipe) { (void)dev, (void)pipe; }
+
+int pgb_render_pass(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *draws, int n,
+                    char **err) {
+  (void)dev, (void)rt, (void)pass, (void)draws, (void)n, (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}
+int pgb_read_rgba8(void *dev, void *rt, int w, int h, unsigned char *out, char **err) {
+  (void)dev, (void)rt, (void)w, (void)h, (void)out, (void)err;
+  return PION_GPU_E_UNSUPPORTED;
+}

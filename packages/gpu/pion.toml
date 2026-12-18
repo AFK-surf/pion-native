@@ -1,0 +1,28 @@
+[package]
+name = "gpu"
+version = "0.1.0"
+license = "MIT"
+description = "Cross-platform offscreen 3D GPU access for Pion: buffers, textures, samplers, render targets (MSAA), pipelines and render passes over OpenGL ES 3.0 (Linux / Android, EGL loaded at run time) and Metal (macOS / iOS), behind generation-checked handles with every range and binding validated, and top-down RGBA8 readback identical on every backend"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_gpu.c", "native/pion_gpu_gles3.c"]
+libs = ["dl", "m", "pthread"]
+
+[link.android]
+c_sources = ["native/pion_gpu.c", "native/pion_gpu_gles3.c"]
+libs = ["dl", "m"]
+
+[link.macos]
+c_sources = ["native/pion_gpu.c", "native/pion_gpu_metal.m"]
+cc_flags = ["-fobjc-arc", "-O2"]
+frameworks = ["Metal", "Foundation"]
+
+[link.ios]
+c_sources = ["native/pion_gpu.c", "native/pion_gpu_metal.m"]
+cc_flags = ["-fobjc-arc", "-O2"]
+frameworks = ["Metal", "Foundation"]
+
+[link.windows]
+c_sources = ["native/pion_gpu.c", "native/pion_gpu_stub.c"]

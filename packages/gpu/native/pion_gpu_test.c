@@ -1,0 +1,1542 @@
+/* Standalone C11 test of the GPU bridge: handle safety (forged / stale / foreign / closed
+ * handles, double destroy and close, generation reuse), argument validation before any backend
+ * call, and real rendering checked pixel by pixel through `pion_gpu_read_rgba8`: clears, RGBA
+ * channel order and top-left origin, winding and culling, depth test, alpha blending,
+ * viewport and scissor, indexed draws, RGBA8 / sRGB / RG16F textures, render-to-texture
+ * orientation, 4x MSAA, shader compile and link errors, and concurrent use of one device from
+ * several threads (destroy and close racing with draws).
+ *
+ * Without a usable GPU backend (no libEGL / GLES 3 driver, no Metal device, or Windows) the
+ * rendering part reports itself skipped, unless PION_GPU_REQUIRE_DEVICE=1. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "pion_gpu.h"
+
+#include <pthread.h>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Mesa / the system GL stack allocate process-lifetime state we never own (the EGL display is
+ * kept for the life of the process by design). */
+const char *__lsan_default_suppressions(void);
+const char *__lsan_default_suppressions(void) {
+  return "leak:libEGL\nleak:libGLESv2\nleak:libgallium\nleak:_dri.so\nleak:libLLVM\nleak:libglapi\n"
+         "leak:libexpat\nleak:libdrm\n";
+}
+
+static int g_checks, g_failed;
+
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    g_checks++;                                                              \
+    if (!(cond)) {                                                           \
+      g_failed++;                                                            \
+      fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+    }                                                                        \
+  } while (0)
+
+#define CHECK_EQ(a, b)                                                                          \
+  do {                                                                                          \
+    long long va_ = (long long)(a), vb_ = (long long)(b);                                       \
+    g_checks++;                                                                                 \
+    if (va_ != vb_) {                                                                           \
+      g_failed++;                                                                               \
+      fprintf(stderr, "%s:%d: CHECK_EQ failed: %s = %lld, %s = %lld\n", __FILE__, __LINE__, #a, \
+              va_, #b, vb_);                                                                    \
+    }                                                                                           \
+  } while (0)
+
+/* ---- Descriptor writer (the format `src/gpu.pion` produces) ---- */
+
+typedef struct wb {
+  unsigned char *p;
+  size_t n, cap;
+} wb;
+
+static void wb_put(wb *b, const void *src, size_t n) {
+  if (b->n + n > b->cap) {
+    size_t c = b->cap ? b->cap * 2 : 256;
+    while (c < b->n + n) {
+      c *= 2;
+    }
+    unsigned char *q = (unsigned char *)realloc(b->p, c);
+    if (!q) {
+      abort();
+    }
+    b->p = q;
+    b->cap = c;
+  }
+  memcpy(b->p + b->n, src, n);
+  b->n += n;
+}
+
+static void w32(wb *b, int32_t v) {
+  unsigned char q[4] = {(unsigned char)v, (unsigned char)(v >> 8), (unsigned char)(v >> 16),
+                        (unsigned char)((uint32_t)v >> 24)};
+  wb_put(b, q, 4);
+}
+
+static void w64(wb *b, int64_t v) {
+  w32(b, (int32_t)(uint32_t)((uint64_t)v & 0xFFFFFFFFu));
+  w32(b, (int32_t)(uint32_t)((uint64_t)v >> 32));
+}
+
+static void wf(wb *b, float f) {
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  w32(b, (int32_t)u);
+}
+
+static void wstr(wb *b, const char *s) {
+  w32(b, (int32_t)strlen(s));
+  wb_put(b, s, strlen(s));
+}
+
+typedef struct tpipe {
+  const char *vs, *fs, *msl, *msl_vs, *msl_fs;
+  int n_ub;
+  int ub_slot[4];
+  const char *ub_name[4];
+  int n_tb;
+  int tb_tex[4], tb_samp[4];
+  const char *tb_name[4];
+  int stride, n_attrs;
+  int attr[8][3];
+  int color_format, has_depth, samples, topology, cull, front;
+  int depth_test, depth_write, depth_cmp;
+  int blend, src_rgb, dst_rgb, op_rgb, src_a, dst_a, op_a;
+} tpipe;
+
+static wb encode_pipe(const tpipe *p) {
+  wb b = {0};
+  wstr(&b, p->vs);
+  wstr(&b, p->fs);
+  wstr(&b, p->msl);
+  wstr(&b, p->msl_vs);
+  wstr(&b, p->msl_fs);
+  w32(&b, p->n_ub);
+  for (int i = 0; i < p->n_ub; i++) {
+    w32(&b, p->ub_slot[i]);
+    wstr(&b, p->ub_name[i]);
+  }
+  w32(&b, p->n_tb);
+  for (int i = 0; i < p->n_tb; i++) {
+    w32(&b, p->tb_tex[i]);
+    w32(&b, p->tb_samp[i]);
+    wstr(&b, p->tb_name[i]);
+  }
+  w32(&b, p->stride);
+  w32(&b, p->n_attrs);
+  for (int i = 0; i < p->n_attrs; i++) {
+    w32(&b, p->attr[i][0]);
+    w32(&b, p->attr[i][1]);
+    w32(&b, p->attr[i][2]);
+  }
+  int tail[] = {p->color_format, p->has_depth, p->samples, p->topology, p->cull, p->front,
+                p->depth_test,   p->depth_write, p->depth_cmp, p->blend, p->src_rgb, p->dst_rgb,
+                p->op_rgb,       p->src_a,     p->dst_a,   p->op_a};
+  for (size_t i = 0; i < sizeof tail / sizeof tail[0]; i++) {
+    w32(&b, tail[i]);
+  }
+  return b;
+}
+
+typedef struct tdraw {
+  int64_t pipe, vb, ib;
+  int u32, count, first;
+  int n_u;
+  int u_slot[4];
+  int64_t u_buf[4];
+  int n_t;
+  int t_slot[4], s_slot[4];
+  int64_t tex[4], samp[4];
+  int sc, sx, sy, sw, sh;
+} tdraw;
+
+typedef struct tpass {
+  int has_cc;
+  float cc[4];
+  int has_cd;
+  float cd;
+  int vx, vy, vw, vh;
+} tpass;
+
+static wb encode_pass(const tpass *p, const tdraw *d, int n) {
+  wb b = {0};
+  w32(&b, p->has_cc);
+  for (int i = 0; i < 4; i++) {
+    wf(&b, p->cc[i]);
+  }
+  w32(&b, p->has_cd);
+  wf(&b, p->cd);
+  w32(&b, p->vx);
+  w32(&b, p->vy);
+  w32(&b, p->vw);
+  w32(&b, p->vh);
+  w32(&b, n);
+  for (int i = 0; i < n; i++) {
+    w64(&b, d[i].pipe);
+    w64(&b, d[i].vb);
+    w64(&b, d[i].ib);
+    w32(&b, d[i].u32);
+    w32(&b, d[i].count);
+    w32(&b, d[i].first);
+    w32(&b, d[i].n_u);
+    for (int k = 0; k < d[i].n_u; k++) {
+      w32(&b, d[i].u_slot[k]);
+      w64(&b, d[i].u_buf[k]);
+    }
+    w32(&b, d[i].n_t);
+    for (int k = 0; k < d[i].n_t; k++) {
+      w32(&b, d[i].t_slot[k]);
+      w32(&b, d[i].s_slot[k]);
+      w64(&b, d[i].tex[k]);
+      w64(&b, d[i].samp[k]);
+    }
+    w32(&b, d[i].sc);
+    w32(&b, d[i].sx);
+    w32(&b, d[i].sy);
+    w32(&b, d[i].sw);
+    w32(&b, d[i].sh);
+  }
+  return b;
+}
+
+/* ---- Shaders (GLSL ES 3.00 and the equivalent MSL) ---- */
+
+static const char *VS_COLOR =
+    "#version 300 es\n"
+    "layout(location = 0) in vec3 a_pos;\n"
+    "layout(location = 1) in vec4 a_col;\n"
+    "out vec4 v_col;\n"
+    "void main() { v_col = a_col; gl_Position = vec4(a_pos, 1.0); }\n";
+static const char *FS_COLOR =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec4 v_col;\n"
+    "out vec4 o_col;\n"
+    "void main() { o_col = v_col; }\n";
+static const char *MSL_COLOR =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct VIn { float3 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\n"
+    "struct VOut { float4 pos [[position]]; float4 col; };\n"
+    "vertex VOut vs_color(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos, 1.0); o.col = v.col; return o; }\n"
+    "fragment float4 fs_color(VOut v [[stage_in]]) { return v.col; }\n";
+
+static const char *VS_TEX =
+    "#version 300 es\n"
+    "layout(location = 0) in vec2 a_pos;\n"
+    "layout(location = 1) in vec2 a_uv;\n"
+    "out vec2 v_uv;\n"
+    "void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+static const char *FS_TEX =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform sampler2D u_tex;\n"
+    "layout(std140) uniform _U_frame { vec4 tint; vec4 mode; };\n"
+    "in vec2 v_uv;\n"
+    "out vec4 o_col;\n"
+    "void main() {\n"
+    "  vec4 t = texture(u_tex, v_uv);\n"
+    "  o_col = mode.x > 0.5 ? vec4(t.r, t.g, 0.0, 1.0) * tint : t * tint;\n"
+    "}\n";
+static const char *MSL_TEX =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct VIn { float2 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; };\n"
+    "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+    "struct U { float4 tint; float4 mode; };\n"
+    "vertex VOut vs_tex(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.uv = v.uv; return o; }\n"
+    "fragment float4 fs_tex(VOut v [[stage_in]], constant U& u [[buffer(0)]],\n"
+    "                       texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+    "  float4 c = t.sample(s, v.uv);\n"
+    "  return u.mode.x > 0.5 ? float4(c.r, c.g, 0.0, 1.0) * u.tint : c * u.tint;\n"
+    "}\n";
+
+static tpipe color_pipe(void) {
+  tpipe p;
+  memset(&p, 0, sizeof p);
+  p.vs = VS_COLOR;
+  p.fs = FS_COLOR;
+  p.msl = MSL_COLOR;
+  p.msl_vs = "vs_color";
+  p.msl_fs = "fs_color";
+  p.stride = 28;
+  p.n_attrs = 2;
+  p.attr[0][0] = 0, p.attr[0][1] = PION_GPU_VF_FLOAT32X3, p.attr[0][2] = 0;
+  p.attr[1][0] = 1, p.attr[1][1] = PION_GPU_VF_FLOAT32X4, p.attr[1][2] = 12;
+  p.color_format = PION_GPU_FMT_RGBA8_UNORM;
+  p.samples = 1;
+  p.depth_cmp = PION_GPU_CMP_LESS;
+  p.src_rgb = p.src_a = PION_GPU_BLEND_ONE;
+  return p;
+}
+
+static tpipe tex_pipe(void) {
+  tpipe p;
+  memset(&p, 0, sizeof p);
+  p.vs = VS_TEX;
+  p.fs = FS_TEX;
+  p.msl = MSL_TEX;
+  p.msl_vs = "vs_tex";
+  p.msl_fs = "fs_tex";
+  p.n_ub = 1;
+  p.ub_slot[0] = 0;
+  p.ub_name[0] = "_U_frame";
+  p.n_tb = 1;
+  p.tb_tex[0] = 0;
+  p.tb_samp[0] = 0;
+  p.tb_name[0] = "u_tex";
+  p.stride = 16;
+  p.n_attrs = 2;
+  p.attr[0][0] = 0, p.attr[0][1] = PION_GPU_VF_FLOAT32X2, p.attr[0][2] = 0;
+  p.attr[1][0] = 1, p.attr[1][1] = PION_GPU_VF_FLOAT32X2, p.attr[1][2] = 8;
+  p.color_format = PION_GPU_FMT_RGBA8_UNORM;
+  p.samples = 1;
+  p.depth_cmp = PION_GPU_CMP_LESS;
+  p.src_rgb = p.src_a = PION_GPU_BLEND_ONE;
+  return p;
+}
+
+static int64_t make_pipe(int64_t dev, const tpipe *p, char **err) {
+  wb b = encode_pipe(p);
+  int64_t h = pion_gpu_pipeline_new(dev, b.p, (int64_t)b.n, err);
+  free(b.p);
+  return h;
+}
+
+static int run_pass(int64_t dev, int64_t rt, const tpass *p, const tdraw *d, int n, char **err) {
+  wb b = encode_pass(p, d, n);
+  int rc = pion_gpu_render_pass(dev, rt, b.p, (int64_t)b.n, err);
+  free(b.p);
+  return rc;
+}
+
+/* Quad as two CCW triangles (x0, y0) .. (x1, y1) in NDC, one color, 6 vertices of 7 floats. */
+static void quad(float *v, float x0, float y0, float x1, float y1, float z, const float c[4]) {
+  const float pts[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
+  for (int i = 0; i < 6; i++) {
+    float *o = v + i * 7;
+    o[0] = pts[i][0], o[1] = pts[i][1], o[2] = z;
+    memcpy(o + 3, c, 4 * sizeof(float));
+  }
+}
+
+static const float RED[4] = {1, 0, 0, 1}, GREEN[4] = {0, 1, 0, 1}, BLUE[4] = {0, 0, 1, 1};
+
+static unsigned char *read_rt(int64_t dev, int64_t rt, int w, int h) {
+  unsigned char *px = (unsigned char *)malloc((size_t)w * h * 4);
+  char *err = NULL;
+  int rc = pion_gpu_read_rgba8(dev, rt, px, (int64_t)w * h * 4, &err);
+  CHECK_EQ(rc, PION_GPU_OK);
+  if (err) {
+    fprintf(stderr, "read: %s\n", err);
+  }
+  pion_gpu_free(err);
+  return px;
+}
+
+static int px_near(const unsigned char *px, int w, int x, int y, int r, int g, int b, int a, int tol) {
+  const unsigned char *p = px + ((size_t)y * w + x) * 4;
+  int ok = abs(p[0] - r) <= tol && abs(p[1] - g) <= tol && abs(p[2] - b) <= tol && abs(p[3] - a) <= tol;
+  if (!ok) {
+    fprintf(stderr, "  pixel (%d,%d) = %d %d %d %d, want %d %d %d %d\n", x, y, p[0], p[1], p[2], p[3],
+            r, g, b, a);
+  }
+  return ok;
+}
+
+static tpass full_pass(int w, int h) {
+  tpass p;
+  memset(&p, 0, sizeof p);
+  p.vw = w;
+  p.vh = h;
+  return p;
+}
+
+/* ---- Tests without a device ---- */
+
+static void test_forged_handles(void) {
+  char *err = NULL;
+  const int64_t bad[] = {0, -1, 1, 65535, 65536, (int64_t)1 << 62, INT64_MAX, INT64_MIN, 0x10000 | 16383};
+  unsigned char byte = 0;
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+    CHECK_EQ(pion_gpu_buffer_new(bad[i], PION_GPU_BUF_VERTEX, &byte, 1, &err), PION_GPU_E_INVALID_HANDLE);
+    CHECK_EQ(pion_gpu_texture_new(bad[i], 1, 1, 0, 0, NULL, 0, &err), PION_GPU_E_INVALID_HANDLE);
+    CHECK_EQ(pion_gpu_sampler_new(bad[i], 0, 0, 0, 0, 0, &err), PION_GPU_E_INVALID_HANDLE);
+    CHECK_EQ(pion_gpu_rt_new(bad[i], 4, 4, 0, 0, 1, &err), PION_GPU_E_INVALID_HANDLE);
+    CHECK_EQ(pion_gpu_rt_texture(bad[i], bad[i], &err), PION_GPU_E_INVALID_HANDLE);
+    int64_t wh[2];
+    CHECK_EQ(pion_gpu_rt_size(bad[i], bad[i], wh), PION_GPU_E_INVALID_HANDLE);
+    CHECK_EQ(pion_gpu_buffer_update(bad[i], bad[i], 0, &byte, 1, &err), PION_GPU_E_INVALID_HANDLE);
+    CHECK_EQ(pion_gpu_read_rgba8(bad[i], bad[i], &byte, 1, &err), PION_GPU_E_INVALID_HANDLE);
+    pion_gpu_buffer_destroy(bad[i], bad[i]);
+    pion_gpu_texture_destroy(bad[i], bad[i]);
+    pion_gpu_sampler_destroy(bad[i], bad[i]);
+    pion_gpu_rt_destroy(bad[i], bad[i]);
+    pion_gpu_pipeline_destroy(bad[i], bad[i]);
+    pion_gpu_device_close(bad[i]);
+  }
+  CHECK(err == NULL); /* handle errors carry no message */
+}
+
+static void test_args_before_device(void) {
+  char *err = NULL;
+  unsigned char d4[4] = {0};
+  /* Argument checks run before the device lookup. */
+  CHECK_EQ(pion_gpu_buffer_new(0, 9, d4, 4, &err), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK(err != NULL);
+  pion_gpu_free(err);
+  err = NULL;
+  CHECK_EQ(pion_gpu_buffer_new(0, PION_GPU_BUF_VERTEX, d4, 0, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_buffer_new(0, PION_GPU_BUF_VERTEX, NULL, 4, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_buffer_new(0, PION_GPU_BUF_INDEX32, d4, 2, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_buffer_new(0, PION_GPU_BUF_VERTEX, d4, PION_GPU_MAX_BUFFER_BYTES + 1, NULL),
+           PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_texture_new(0, 0, 1, 0, 0, NULL, 0, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_texture_new(0, 1, -3, 0, 0, NULL, 0, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_texture_new(0, 20000, 1, 0, 0, NULL, 0, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_texture_new(0, 1, 1, PION_GPU_FMT_DEPTH32_FLOAT, 0, NULL, 0, NULL),
+           PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_texture_new(0, 1, 1, 77, 0, NULL, 0, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_texture_new(0, 1, 1, 0, 0, d4, 3, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_texture_new(0, 1, 1, PION_GPU_FMT_RGBA16_FLOAT, 0, d4, 4, NULL),
+           PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_sampler_new(0, 3, 0, 0, 0, 0, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_sampler_new(0, 0, 0, PION_GPU_FILTER_LINEAR_MIPMAP_LINEAR, 0, 0, NULL),
+           PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_sampler_new(0, 0, 0, 0, 3, 0, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_sampler_new(0, 0, 0, 0, 0, 9, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_rt_new(0, 4, 4, 0, 0, 2, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_rt_new(0, 0, 4, 0, 0, 1, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_rt_new(0, 4, 4, PION_GPU_FMT_DEPTH24_STENCIL8, 0, 1, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_pipeline_new(0, NULL, 0, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(pion_gpu_render_pass(0, 0, NULL, 0, NULL), PION_GPU_E_INVALID_ARGUMENT);
+}
+
+/* Every truncation of a valid descriptor, and a few corrupted fields, are refused cleanly. */
+static void test_malformed_descriptors(void) {
+  tpipe p = tex_pipe();
+  wb b = encode_pipe(&p);
+  for (size_t cut = 1; cut < b.n; cut += (cut < 64 ? 1 : 37)) {
+    CHECK_EQ(pion_gpu_pipeline_new(0, b.p, (int64_t)cut, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  }
+  wb extra = encode_pipe(&p);
+  w32(&extra, 0);
+  CHECK_EQ(pion_gpu_pipeline_new(0, extra.p, (int64_t)extra.n, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  free(extra.p);
+  /* A string length larger than the descriptor. */
+  unsigned char save[4];
+  memcpy(save, b.p, 4);
+  b.p[0] = 0xFF, b.p[1] = 0xFF, b.p[2] = 0xFF, b.p[3] = 0x7F;
+  CHECK_EQ(pion_gpu_pipeline_new(0, b.p, (int64_t)b.n, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  b.p[3] = 0xFF; /* negative */
+  CHECK_EQ(pion_gpu_pipeline_new(0, b.p, (int64_t)b.n, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  memcpy(b.p, save, 4);
+  free(b.p);
+  struct {
+    int field;
+    int value;
+  } bad[] = {{0, 4}, {1, -1}, {2, 3}, {3, 2}, {4, 5}, {5, 1}, {6, 99}};
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+    tpipe q = tex_pipe();
+    switch (bad[i].field) {
+      case 0: q.color_format = PION_GPU_FMT_DEPTH24_STENCIL8; break;
+      case 1: q.stride = 0; break;
+      case 2: q.stride = 18; break;              /* not a multiple of 4 */
+      case 3: q.samples = bad[i].value; break;   /* 2 samples */
+      case 4: q.attr[1][2] = 12; break;          /* float2 at 12 overflows stride 16 */
+      case 5: q.attr[1][0] = 0; break;           /* duplicate location */
+      case 6: q.ub_slot[0] = 16; break;          /* slot out of range */
+    }
+    b = encode_pipe(&q);
+    CHECK_EQ(pion_gpu_pipeline_new(0, b.p, (int64_t)b.n, NULL), PION_GPU_E_INVALID_ARGUMENT);
+    free(b.p);
+  }
+  tpipe q = tex_pipe();
+  q.depth_test = 1;
+  q.has_depth = 1;
+  q.depth_cmp = PION_GPU_CMP_NONE;
+  b = encode_pipe(&q);
+  CHECK_EQ(pion_gpu_pipeline_new(0, b.p, (int64_t)b.n, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  free(b.p);
+  q = tex_pipe();
+  q.ub_name[0] = "bad name";
+  b = encode_pipe(&q);
+  CHECK_EQ(pion_gpu_pipeline_new(0, b.p, (int64_t)b.n, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  free(b.p);
+  /* Render pass descriptors: truncations and a huge draw count. */
+  tpass ps = full_pass(4, 4);
+  tdraw dr;
+  memset(&dr, 0, sizeof dr);
+  dr.n_u = 1;
+  dr.n_t = 1;
+  wb pb = encode_pass(&ps, &dr, 1);
+  for (size_t cut = 1; cut < pb.n; cut++) {
+    CHECK_EQ(pion_gpu_render_pass(0, 0, pb.p, (int64_t)cut, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  }
+  free(pb.p);
+  pb = encode_pass(&ps, NULL, 0);
+  pb.p[pb.n - 1] = 0x7F; /* n_draws = 0x7F000000 */
+  CHECK_EQ(pion_gpu_render_pass(0, 0, pb.p, (int64_t)pb.n, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  free(pb.p);
+  ps.cc[0] = 0.0f / 0.0f;
+  ps.has_cc = 1;
+  pb = encode_pass(&ps, NULL, 0);
+  CHECK_EQ(pion_gpu_render_pass(0, 0, pb.p, (int64_t)pb.n, NULL), PION_GPU_E_INVALID_ARGUMENT);
+  free(pb.p);
+  /* Well-formed but for a dead device. */
+  ps = full_pass(4, 4);
+  pb = encode_pass(&ps, NULL, 0);
+  CHECK_EQ(pion_gpu_render_pass(12345, 678, pb.p, (int64_t)pb.n, NULL), PION_GPU_E_INVALID_HANDLE);
+  free(pb.p);
+}
+
+/* ---- Rendering ---- */
+
+#define W 16
+#define H 16
+
+static int64_t vbuf(int64_t dev, const float *v, int nfloats) {
+  return pion_gpu_buffer_new(dev, PION_GPU_BUF_VERTEX, v, (int64_t)nfloats * 4, NULL);
+}
+
+static void test_clear_and_orientation(int64_t dev) {
+  char *err = NULL;
+  int64_t rt = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  CHECK(rt > 0);
+  int64_t wh[2] = {0, 0};
+  CHECK_EQ(pion_gpu_rt_size(dev, rt, wh), PION_GPU_OK);
+  CHECK_EQ(wh[0], W);
+  CHECK_EQ(wh[1], H);
+  /* A new target reads as zero. */
+  unsigned char *px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 5, 5, 0, 0, 0, 0, 0));
+  free(px);
+  tpass ps = full_pass(W, H);
+  ps.has_cc = 1;
+  ps.cc[0] = 0.2f, ps.cc[1] = 0.4f, ps.cc[2] = 0.6f, ps.cc[3] = 0.8f;
+  CHECK_EQ(run_pass(dev, rt, &ps, NULL, 0, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  int all = 1;
+  for (int y = 0; y < H; y++) {
+    for (int x = 0; x < W; x++) {
+      all &= px_near(px, W, x, y, 51, 102, 153, 204, 1);
+    }
+  }
+  CHECK(all);
+  free(px);
+
+  /* Top half red, bottom half green, top-left quadrant blue (drawn last). */
+  int64_t pipe = make_pipe(dev, (tpipe[]){color_pipe()}, &err);
+  if (err) {
+    fprintf(stderr, "pipeline: %s\n", err);
+    pion_gpu_free(err);
+    err = NULL;
+  }
+  CHECK(pipe > 0);
+  float v[18 * 7];
+  quad(v, -1, 0, 1, 1, 0, RED);
+  quad(v + 42, -1, -1, 1, 0, 0, GREEN);
+  quad(v + 84, -1, 0, 0, 1, 0, BLUE);
+  int64_t vb = vbuf(dev, v, 18 * 7);
+  CHECK(vb > 0);
+  tdraw d;
+  memset(&d, 0, sizeof d);
+  d.pipe = pipe, d.vb = vb, d.count = 18;
+  ps.cc[0] = 0, ps.cc[1] = 0, ps.cc[2] = 0, ps.cc[3] = 1;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 0, 0, 0, 0, 255, 255, 0));          /* top-left: blue */
+  CHECK(px_near(px, W, W - 1, 0, 255, 0, 0, 255, 0));      /* top-right: red */
+  CHECK(px_near(px, W, 0, H - 1, 0, 255, 0, 255, 0));      /* bottom-left: green */
+  CHECK(px_near(px, W, W - 1, H - 1, 0, 255, 0, 255, 0));  /* bottom-right: green */
+  CHECK(px_near(px, W, W / 2 - 1, H / 2 - 1, 0, 0, 255, 255, 0));
+  CHECK(px_near(px, W, W / 2, H / 2 - 1, 255, 0, 0, 255, 0));
+  free(px);
+
+  /* Viewport from the top-left: green over the top-left quadrant only. */
+  float g[6 * 7];
+  quad(g, -1, -1, 1, 1, 0, GREEN);
+  int64_t vg = vbuf(dev, g, 6 * 7);
+  tpass pv = full_pass(W, H);
+  pv.has_cc = 1;
+  pv.cc[3] = 1;
+  pv.vw = W / 2, pv.vh = H / 2;
+  d.vb = vg, d.count = 6;
+  CHECK_EQ(run_pass(dev, rt, &pv, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 0, 0, 0, 255, 0, 255, 0));
+  CHECK(px_near(px, W, W / 2 - 1, H / 2 - 1, 0, 255, 0, 255, 0));
+  CHECK(px_near(px, W, W / 2, 0, 0, 0, 0, 255, 0));
+  CHECK(px_near(px, W, 0, H / 2, 0, 0, 0, 255, 0));
+  free(px);
+  /* Viewport outside the target. */
+  pv.vx = W / 2 + 1;
+  CHECK_EQ(run_pass(dev, rt, &pv, &d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+
+  /* Scissor from the top-left (bottom-right quadrant), clipped to the target. */
+  tpass pf = full_pass(W, H);
+  pf.has_cc = 1;
+  pf.cc[3] = 1;
+  d.sc = 1, d.sx = W / 2, d.sy = H / 2, d.sw = W * 4, d.sh = H * 4;
+  CHECK_EQ(run_pass(dev, rt, &pf, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, W - 1, H - 1, 0, 255, 0, 255, 0));
+  CHECK(px_near(px, W, W / 2, H / 2, 0, 255, 0, 255, 0));
+  CHECK(px_near(px, W, W / 2 - 1, H / 2, 0, 0, 0, 255, 0));
+  CHECK(px_near(px, W, 0, 0, 0, 0, 0, 255, 0));
+  free(px);
+  /* An empty scissor draws nothing; a negative size is refused. */
+  d.sw = 0;
+  CHECK_EQ(run_pass(dev, rt, &pf, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, W - 1, H - 1, 0, 0, 0, 255, 0));
+  free(px);
+  d.sw = -1;
+  CHECK_EQ(run_pass(dev, rt, &pf, &d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+
+  /* Vertex range checks. */
+  d.sc = 0;
+  d.count = 7; /* 6 vertices in the buffer */
+  CHECK_EQ(run_pass(dev, rt, &pf, &d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  d.count = 6, d.first = 1;
+  CHECK_EQ(run_pass(dev, rt, &pf, &d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  d.first = -1;
+  CHECK_EQ(run_pass(dev, rt, &pf, &d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  d.first = 0, d.count = 0; /* nothing to draw: fine */
+  CHECK_EQ(run_pass(dev, rt, &pf, &d, 1, &err), PION_GPU_OK);
+
+  pion_gpu_buffer_destroy(dev, vg);
+  pion_gpu_buffer_destroy(dev, vb);
+  pion_gpu_pipeline_destroy(dev, pipe);
+  pion_gpu_rt_destroy(dev, rt);
+}
+
+static void test_indexed_cull_depth_blend(int64_t dev) {
+  char *err = NULL;
+  int64_t rt = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 1, 1, &err);
+  CHECK(rt > 0);
+  /* Four corners of a full-screen quad; red at z 0.2 (near) and green at z 0.6 (far). */
+  float v[8 * 7];
+  const float xy[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+  for (int i = 0; i < 8; i++) {
+    float *o = v + i * 7;
+    o[0] = xy[i % 4][0], o[1] = xy[i % 4][1], o[2] = i < 4 ? 0.2f : 0.6f;
+    memcpy(o + 3, i < 4 ? RED : GREEN, 16);
+  }
+  int64_t vb = vbuf(dev, v, 8 * 7);
+  const uint16_t i16[12] = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+  const uint32_t i32[12] = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+  int64_t ib16 = pion_gpu_buffer_new(dev, PION_GPU_BUF_INDEX16, i16, sizeof i16, &err);
+  int64_t ib32 = pion_gpu_buffer_new(dev, PION_GPU_BUF_INDEX32, i32, sizeof i32, &err);
+  CHECK(vb > 0 && ib16 > 0 && ib32 > 0);
+  tpipe p = color_pipe();
+  p.has_depth = 1;
+  p.depth_test = 1;
+  p.depth_write = 1;
+  p.depth_cmp = PION_GPU_CMP_LESS;
+  int64_t pdepth = make_pipe(dev, &p, &err);
+  CHECK(pdepth > 0);
+  tpass ps = full_pass(W, H);
+  ps.has_cc = 1;
+  ps.cc[3] = 1;
+  ps.has_cd = 1;
+  ps.cd = 1.0f;
+  /* Near red first, then far green: the depth test keeps red. */
+  tdraw d[2];
+  memset(d, 0, sizeof d);
+  d[0].pipe = pdepth, d[0].vb = vb, d[0].ib = ib16, d[0].count = 6, d[0].first = 0;
+  d[1] = d[0];
+  d[1].first = 6;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 2, &err), PION_GPU_OK);
+  unsigned char *px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+  free(px);
+  /* Same with 32-bit indices, far first: red wins too. */
+  d[0].ib = d[1].ib = ib32;
+  d[0].u32 = d[1].u32 = 1;
+  d[0].first = 6, d[1].first = 0;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 2, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+  free(px);
+  /* Depth test off: the last draw (red, near) still wins; reversed order makes it green. */
+  p.depth_test = 0;
+  p.depth_write = 0;
+  int64_t pnodepth = make_pipe(dev, &p, &err);
+  d[0].pipe = d[1].pipe = pnodepth;
+  d[0].first = 0, d[1].first = 6;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 2, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 3, 0, 255, 0, 255, 0));
+  free(px);
+  /* Index checks: wrong width, range past the index buffer, index past the vertex buffer. */
+  d[0].u32 = 0;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  d[0].u32 = 1;
+  d[0].first = 7;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  const uint32_t big[3] = {0, 1, 8};
+  int64_t ibad = pion_gpu_buffer_new(dev, PION_GPU_BUF_INDEX32, big, sizeof big, &err);
+  d[0].ib = ibad, d[0].first = 0, d[0].count = 3;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  d[0].count = 2; /* indices 0 and 1 only */
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_OK);
+  /* update_buffer keeps the range check current. */
+  const uint32_t fix = 3;
+  CHECK_EQ(pion_gpu_buffer_update(dev, ibad, 8, &fix, 4, &err), PION_GPU_OK);
+  d[0].count = 3;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_OK);
+  CHECK_EQ(pion_gpu_buffer_update(dev, ibad, 2, &fix, 4, &err), PION_GPU_E_INVALID_ARGUMENT); /* unaligned */
+  pion_gpu_free(err);
+  err = NULL;
+  CHECK_EQ(pion_gpu_buffer_update(dev, ibad, 12, &fix, 4, &err), PION_GPU_E_INVALID_ARGUMENT); /* past the end */
+  pion_gpu_free(err);
+  err = NULL;
+  const uint32_t over = 100;
+  CHECK_EQ(pion_gpu_buffer_update(dev, ibad, 4, &over, 4, &err), PION_GPU_OK);
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  /* The index buffer is not a vertex buffer and vice versa. */
+  d[0].vb = ib16;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+
+  /* Culling: the CCW quad with back-face culling is drawn when front is CCW, culled when CW. */
+  tpipe pc = color_pipe();
+  pc.has_depth = 1;
+  pc.cull = PION_GPU_CULL_BACK;
+  pc.front = PION_GPU_FRONT_CCW;
+  int64_t pccw = make_pipe(dev, &pc, &err);
+  pc.front = PION_GPU_FRONT_CW;
+  int64_t pcw = make_pipe(dev, &pc, &err);
+  CHECK(pccw > 0 && pcw > 0);
+  memset(d, 0, sizeof d);
+  d[0].pipe = pccw, d[0].vb = vb, d[0].ib = ib16, d[0].count = 6;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 8, 8, 255, 0, 0, 255, 0));
+  free(px);
+  d[0].pipe = pcw;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 8, 8, 0, 0, 0, 255, 0));
+  free(px);
+
+  /* Alpha blending: red at alpha 0.25 over blue. */
+  tpipe pb = color_pipe();
+  pb.has_depth = 1;
+  pb.blend = 1;
+  pb.src_rgb = PION_GPU_BLEND_SRC_ALPHA, pb.dst_rgb = PION_GPU_BLEND_ONE_MINUS_SRC_ALPHA;
+  pb.src_a = PION_GPU_BLEND_ONE, pb.dst_a = PION_GPU_BLEND_ZERO;
+  int64_t pblend = make_pipe(dev, &pb, &err);
+  float tv[6 * 7];
+  const float red_q[4] = {1, 0, 0, 0.25f};
+  quad(tv, -1, -1, 1, 1, 0.5f, red_q);
+  int64_t vt = vbuf(dev, tv, 6 * 7);
+  ps.cc[0] = 0, ps.cc[1] = 0, ps.cc[2] = 1, ps.cc[3] = 1;
+  memset(d, 0, sizeof d);
+  d[0].pipe = pblend, d[0].vb = vt, d[0].count = 6;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 5, 5, 64, 0, 191, 64, 2));
+  free(px);
+  /* Max blend op ignores factors. */
+  pb.op_rgb = PION_GPU_OP_MAX;
+  int64_t pmax = make_pipe(dev, &pb, &err);
+  d[0].pipe = pmax;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 5, 5, 255, 0, 255, 64, 2));
+  free(px);
+
+  /* A pipeline must match the target: depth / no depth, sample count, format. */
+  tpipe pm = color_pipe();
+  int64_t pnd = make_pipe(dev, &pm, &err); /* no depth */
+  d[0].pipe = pnd;
+  CHECK_EQ(run_pass(dev, rt, &ps, d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+
+  int64_t all[] = {pdepth, pnodepth, pccw, pcw, pblend, pmax, pnd};
+  for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+    pion_gpu_pipeline_destroy(dev, all[i]);
+  }
+  pion_gpu_buffer_destroy(dev, vb);
+  pion_gpu_buffer_destroy(dev, vt);
+  pion_gpu_buffer_destroy(dev, ib16);
+  pion_gpu_buffer_destroy(dev, ib32);
+  pion_gpu_buffer_destroy(dev, ibad);
+  pion_gpu_rt_destroy(dev, rt);
+}
+
+/* Full-screen quad with uv (0, 0) at the top-left of the image. */
+static int64_t uv_quad(int64_t dev) {
+  const float v[6 * 4] = {-1, 1, 0, 0, -1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, -1, 1, 1, 1, 1, 1, 0};
+  return vbuf(dev, v, 24);
+}
+
+static int64_t ubo(int64_t dev, float r, float g, float b, float a, float mode) {
+  const float u[8] = {r, g, b, a, mode, 0, 0, 0};
+  return pion_gpu_buffer_new(dev, PION_GPU_BUF_UNIFORM, u, sizeof u, NULL);
+}
+
+static uint16_t half(float f) {
+  /* Exact for the values used here (0, 0.25, 0.5, 1, 2). */
+  if (f == 0) return 0;
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  int e = (int)((u >> 23) & 0xFF) - 127 + 15;
+  return (uint16_t)(((u >> 16) & 0x8000) | (uint32_t)(e << 10) | ((u >> 13) & 0x3FF));
+}
+
+static void test_textures(int64_t dev) {
+  char *err = NULL;
+  int64_t rt = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  int64_t pipe = make_pipe(dev, (tpipe[]){tex_pipe()}, &err);
+  if (err) {
+    fprintf(stderr, "tex pipeline: %s\n", err);
+    pion_gpu_free(err);
+    err = NULL;
+  }
+  CHECK(rt > 0 && pipe > 0);
+  int64_t vb = uv_quad(dev);
+  int64_t u_white = ubo(dev, 1, 1, 1, 1, 0);
+  int64_t u_rg = ubo(dev, 1, 1, 1, 1, 1);
+  int64_t samp = pion_gpu_sampler_new(dev, PION_GPU_ADDR_CLAMP, PION_GPU_ADDR_CLAMP,
+                                      PION_GPU_FILTER_NEAREST, PION_GPU_FILTER_NEAREST, 0, &err);
+  CHECK(vb > 0 && u_white > 0 && u_rg > 0 && samp > 0);
+  /* 2x2 RGBA8: row 0 = red, green; row 1 = blue, white. */
+  const unsigned char texels[16] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255};
+  int64_t tex = pion_gpu_texture_new(dev, 2, 2, PION_GPU_FMT_RGBA8_UNORM, 0, texels, 16, &err);
+  CHECK(tex > 0);
+  tpass ps = full_pass(W, H);
+  ps.has_cc = 1;
+  tdraw d;
+  memset(&d, 0, sizeof d);
+  d.pipe = pipe, d.vb = vb, d.count = 6;
+  d.n_u = 1, d.u_slot[0] = 0, d.u_buf[0] = u_white;
+  d.n_t = 1, d.t_slot[0] = 0, d.s_slot[0] = 0, d.tex[0] = tex, d.samp[0] = samp;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  if (err) {
+    fprintf(stderr, "tex pass: %s\n", err);
+    pion_gpu_free(err);
+    err = NULL;
+  }
+  unsigned char *px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 0, 0, 255, 0, 0, 255, 0));           /* texel (0,0) at the top-left */
+  CHECK(px_near(px, W, W - 1, 0, 0, 255, 0, 255, 0));
+  CHECK(px_near(px, W, 0, H - 1, 0, 0, 255, 255, 0));
+  CHECK(px_near(px, W, W - 1, H - 1, 255, 255, 255, 255, 0));
+  free(px);
+  /* Mipmapped texture (generation must succeed). */
+  int64_t texm = pion_gpu_texture_new(dev, 2, 2, PION_GPU_FMT_RGBA8_UNORM, 1, texels, 16, &err);
+  CHECK(texm > 0);
+  pion_gpu_texture_destroy(dev, texm);
+
+  /* sRGB: 188 decodes to ((188 / 255 + 0.055) / 1.055)^2.4 = 0.503 linear -> 128 in a UNORM
+   * target (an undecoded read would give 188). */
+  unsigned char s4[4 * 4];
+  for (int i = 0; i < 4; i++) {
+    s4[i * 4] = 188, s4[i * 4 + 1] = 188, s4[i * 4 + 2] = 188, s4[i * 4 + 3] = 255;
+  }
+  int64_t ts = pion_gpu_texture_new(dev, 2, 2, PION_GPU_FMT_RGBA8_UNORM_SRGB, 0, s4, 16, &err);
+  CHECK(ts > 0);
+  d.tex[0] = ts;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 7, 7, 128, 128, 128, 255, 2));
+  free(px);
+
+  /* RG16F: (1.0, 0.5) per texel, shown as (r, g, 0, 1). */
+  uint16_t hf[4 * 2];
+  for (int i = 0; i < 4; i++) {
+    hf[i * 2] = half(1.0f), hf[i * 2 + 1] = half(0.5f);
+  }
+  int64_t trg = pion_gpu_texture_new(dev, 2, 2, PION_GPU_FMT_RG16_FLOAT, 0, hf, sizeof hf, &err);
+  CHECK(trg > 0);
+  d.tex[0] = trg;
+  d.u_buf[0] = u_rg;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 7, 7, 255, 128, 0, 255, 1));
+  free(px);
+  /* RGBA16F: (0.25, 0.5, 1, 1). */
+  uint16_t h4[4 * 4];
+  for (int i = 0; i < 4; i++) {
+    h4[i * 4] = half(0.25f), h4[i * 4 + 1] = half(0.5f), h4[i * 4 + 2] = half(1), h4[i * 4 + 3] = half(1);
+  }
+  int64_t t16 = pion_gpu_texture_new(dev, 2, 2, PION_GPU_FMT_RGBA16_FLOAT, 0, h4, sizeof h4, &err);
+  CHECK(t16 > 0);
+  d.tex[0] = t16;
+  d.u_buf[0] = u_white;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 7, 7, 64, 128, 255, 255, 1));
+  free(px);
+  /* An empty (zero-filled) texture samples as transparent black. */
+  int64_t tz = pion_gpu_texture_new(dev, 3, 5, PION_GPU_FMT_RGBA8_UNORM, 0, NULL, 0, &err);
+  CHECK(tz > 0);
+  d.tex[0] = tz;
+  ps.cc[0] = 1, ps.cc[3] = 1;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 7, 7, 0, 0, 0, 0, 0));
+  free(px);
+
+  /* Bindings: missing uniform slot, missing texture, too-small uniform buffer, wrong usage. */
+  tdraw bad = d;
+  bad.n_u = 0;
+  CHECK_EQ(run_pass(dev, rt, &ps, &bad, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  bad = d;
+  bad.n_t = 0;
+  CHECK_EQ(run_pass(dev, rt, &ps, &bad, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  const float small[4] = {1, 1, 1, 1};
+  int64_t u_small = pion_gpu_buffer_new(dev, PION_GPU_BUF_UNIFORM, small, sizeof small, &err);
+  bad = d;
+  bad.u_buf[0] = u_small;
+  CHECK_EQ(run_pass(dev, rt, &ps, &bad, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  bad = d;
+  bad.u_buf[0] = vb;
+  CHECK_EQ(run_pass(dev, rt, &ps, &bad, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  bad = d;
+  bad.tex[0] = samp; /* a sampler handle as a texture */
+  CHECK_EQ(run_pass(dev, rt, &ps, &bad, 1, &err), PION_GPU_E_INVALID_HANDLE);
+
+  /* Render to texture: top half red into rt_a, then rt_a sampled into rt: the top stays on top. */
+  int64_t rt_a = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  int64_t cpipe = make_pipe(dev, (tpipe[]){color_pipe()}, &err);
+  float qv[6 * 7];
+  quad(qv, -1, 0, 1, 1, 0, RED);
+  int64_t qb = vbuf(dev, qv, 6 * 7);
+  tdraw dq;
+  memset(&dq, 0, sizeof dq);
+  dq.pipe = cpipe, dq.vb = qb, dq.count = 6;
+  tpass pa = full_pass(W, H);
+  pa.has_cc = 1;
+  pa.cc[1] = 1, pa.cc[3] = 1; /* green background */
+  CHECK_EQ(run_pass(dev, rt_a, &pa, &dq, 1, &err), PION_GPU_OK);
+  int64_t ta = pion_gpu_rt_texture(dev, rt_a, &err);
+  CHECK(ta > 0);
+  CHECK_EQ(pion_gpu_rt_texture(dev, rt_a, &err), ta); /* the same handle */
+  d.tex[0] = ta;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 4, 0, 255, 0, 0, 255, 0));
+  CHECK(px_near(px, W, 4, H - 1, 0, 255, 0, 255, 0));
+  free(px);
+  /* A target cannot sample its own texture. */
+  CHECK_EQ(run_pass(dev, rt_a, &ps, &d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  /* Dropping the texture handle keeps the target; a new handle can be taken. */
+  pion_gpu_texture_destroy(dev, ta);
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_E_INVALID_HANDLE);
+  int64_t ta2 = pion_gpu_rt_texture(dev, rt_a, &err);
+  CHECK(ta2 > 0 && ta2 != ta);
+  /* Destroying the target invalidates its texture handle. */
+  pion_gpu_rt_destroy(dev, rt_a);
+  d.tex[0] = ta2;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_E_INVALID_HANDLE);
+  pion_gpu_texture_destroy(dev, ta2); /* no-op */
+  CHECK_EQ(pion_gpu_read_rgba8(dev, rt_a, NULL, 0, &err), PION_GPU_E_INVALID_HANDLE);
+
+  /* Float render target: rendering works, read_rgba8 refuses it. */
+  int64_t rtf = pion_gpu_rt_new(dev, 4, 4, PION_GPU_FMT_RGBA16_FLOAT, 0, 1, &err);
+  if (rtf > 0) {
+    unsigned char tiny[64];
+    CHECK_EQ(pion_gpu_read_rgba8(dev, rtf, tiny, sizeof tiny, &err), PION_GPU_E_UNSUPPORTED);
+    pion_gpu_free(err);
+    err = NULL;
+    pion_gpu_rt_destroy(dev, rtf);
+  } else {
+    CHECK_EQ(rtf, PION_GPU_E_UNSUPPORTED);
+    pion_gpu_free(err);
+    err = NULL;
+  }
+  /* read_rgba8 with a short buffer. */
+  unsigned char one[4];
+  CHECK_EQ(pion_gpu_read_rgba8(dev, rt, one, 4, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+
+  pion_gpu_buffer_destroy(dev, qb);
+  pion_gpu_pipeline_destroy(dev, cpipe);
+  int64_t texs[] = {tex, ts, trg, t16, tz};
+  for (size_t i = 0; i < sizeof texs / sizeof texs[0]; i++) {
+    pion_gpu_texture_destroy(dev, texs[i]);
+  }
+  pion_gpu_sampler_destroy(dev, samp);
+  pion_gpu_buffer_destroy(dev, u_small);
+  pion_gpu_buffer_destroy(dev, u_white);
+  pion_gpu_buffer_destroy(dev, u_rg);
+  pion_gpu_buffer_destroy(dev, vb);
+  pion_gpu_pipeline_destroy(dev, pipe);
+  pion_gpu_rt_destroy(dev, rt);
+}
+
+static void test_msaa(int64_t dev) {
+  char *err = NULL;
+  int64_t rt = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 1, 4, &err);
+  CHECK(rt > 0);
+  tpipe p = color_pipe();
+  p.samples = 4;
+  p.has_depth = 1;
+  p.depth_test = 1;
+  p.depth_write = 1;
+  int64_t pipe = make_pipe(dev, &p, &err);
+  CHECK(pipe > 0);
+  float v[6 * 7];
+  quad(v, -1, 0, 1, 1, 0.5f, BLUE);
+  int64_t vb = vbuf(dev, v, 6 * 7);
+  tpass ps = full_pass(W, H);
+  ps.has_cc = 1;
+  ps.cc[0] = 1, ps.cc[3] = 1;
+  ps.has_cd = 1;
+  ps.cd = 1;
+  tdraw d;
+  memset(&d, 0, sizeof d);
+  d.pipe = pipe, d.vb = vb, d.count = 6;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  unsigned char *px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 2, 0, 0, 255, 255, 0));
+  CHECK(px_near(px, W, 3, H - 2, 255, 0, 0, 255, 0));
+  free(px);
+  /* A second pass without clears keeps (loads) the multisampled contents. */
+  tpass keep = full_pass(W, H);
+  CHECK_EQ(run_pass(dev, rt, &keep, NULL, 0, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 2, 0, 0, 255, 255, 0));
+  CHECK(px_near(px, W, 3, H - 2, 255, 0, 0, 255, 0));
+  free(px);
+  /* A single-sample pipeline cannot draw into it. */
+  int64_t p1 = make_pipe(dev, (tpipe[]){color_pipe()}, &err);
+  d.pipe = p1;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  pion_gpu_pipeline_destroy(dev, p1);
+  pion_gpu_pipeline_destroy(dev, pipe);
+  pion_gpu_buffer_destroy(dev, vb);
+  pion_gpu_rt_destroy(dev, rt);
+}
+
+static void test_shader_errors(int64_t dev, const char *backend) {
+  char *err = NULL;
+  tpipe p = color_pipe();
+  p.fs = "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = undefined_thing; }\n";
+  p.msl = "#include <metal_stdlib>\nvertex float4 vs_color() { return undefined_thing; }\n";
+  CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_SHADER_COMPILE);
+  CHECK(err != NULL && strlen(err) > 0);
+  pion_gpu_free(err);
+  err = NULL;
+  p = color_pipe();
+  p.vs = "#version 300 es\nvoid main() { gl_Position = vec4(0.0) +; }\n";
+  p.msl_vs = "no_such_entry";
+  CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_SHADER_COMPILE);
+  CHECK(err != NULL);
+  pion_gpu_free(err);
+  err = NULL;
+  p = color_pipe();
+  p.vs = "void main() { gl_Position = vec4(0.0); }\n"; /* no #version */
+  p.msl_fs = "";
+  CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_SHADER_COMPILE);
+  pion_gpu_free(err);
+  err = NULL;
+  if (!strcmp(backend, "gles3")) {
+    /* Interface mismatch fails at link time. */
+    p = color_pipe();
+    p.fs = "#version 300 es\nprecision highp float;\nin vec3 v_other;\nout vec4 o;\n"
+           "void main() { o = vec4(v_other, 1.0); }\n";
+    CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_PIPELINE_LINK);
+    CHECK(err != NULL);
+    pion_gpu_free(err);
+    err = NULL;
+  }
+  /* Without an error string a refused shader is still a compile error, never OOM. */
+  p = color_pipe();
+  p.vs = "#version 300 es\nvoid main() { gl_Position = vec4(0.0) +; }\n";
+  p.msl_vs = "no_such_entry";
+  CHECK_EQ(make_pipe(dev, &p, NULL), PION_GPU_E_SHADER_COMPILE);
+  p.vs = "void main() { gl_Position = vec4(0.0); }\n";
+  CHECK_EQ(make_pipe(dev, &p, NULL), PION_GPU_E_SHADER_COMPILE);
+  if (!strcmp(backend, "gles3")) {
+    p.vs = "#version 300 es /* never closed\nvoid main() { gl_Position = vec4(0.0); }\n";
+    CHECK_EQ(make_pipe(dev, &p, NULL), PION_GPU_E_SHADER_COMPILE);
+    CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_SHADER_COMPILE);
+    CHECK(err != NULL);
+    pion_gpu_free(err);
+    err = NULL;
+    /* Compiler messages keep the user's line numbers (Mesa: "0:<line>(<column>)"). */
+    p.vs = "#version 300 es\nvoid main() { gl_Position = vec4(0.0) +; }\n";
+    CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_SHADER_COMPILE);
+    CHECK(err != NULL && strstr(err, "0:2") != NULL);
+    pion_gpu_free(err);
+    err = NULL;
+    p.vs = "#version 300 es /* a comment\nover lines */\n\nvoid main() { gl_Position = vec4(0.0) +; }\n";
+    CHECK_EQ(make_pipe(dev, &p, &err), PION_GPU_E_SHADER_COMPILE);
+    CHECK(err != NULL && strstr(err, "0:4") != NULL);
+    if (err && !strstr(err, "0:4")) {
+      fprintf(stderr, "  log: %s\n", err);
+    }
+    pion_gpu_free(err);
+    err = NULL;
+  }
+  /* The device still works afterwards. */
+  int64_t ok = make_pipe(dev, (tpipe[]){color_pipe()}, &err);
+  CHECK(ok > 0);
+  pion_gpu_pipeline_destroy(dev, ok);
+}
+
+/* A block comment opened on the `#version` line and closed on a later one, with code right
+ * after it: the wrapper's `#define` goes after the comment, and the y flip still applies. */
+static void test_version_line_comment(int64_t dev) {
+  static const char *vs[] = {
+      "#version 300 es /* multi\nline */ layout(location = 0) in vec3 a_pos;\n"
+      "layout(location = 1) in vec4 a_col;\nout vec4 v_col;\n"
+      "void main() { v_col = a_col; gl_Position = vec4(a_pos, 1.0); }\n",
+      "#version 300 es // a line comment\n/* and a block */ layout(location = 0) in vec3 a_pos;\n"
+      "layout(location = 1) in vec4 a_col;\nout vec4 v_col;\n"
+      "void main() { v_col = a_col; gl_Position = vec4(a_pos, 1.0); }\n",
+      "#version 300 es /* multi\nline */\n// then a line comment\nlayout(location = 0) in vec3 a_pos;\n"
+      "layout(location = 1) in vec4 a_col;\nout vec4 v_col; /* multi\nline */ void main() {\n"
+      "  v_col = a_col; gl_Position = vec4(a_pos, 1.0); }\n",
+  };
+  char *err = NULL;
+  int64_t rt = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  CHECK(rt > 0);
+  float v[6 * 7];
+  quad(v, -1, 0, 1, 1, 0, RED); /* top half */
+  int64_t vb = vbuf(dev, v, 6 * 7);
+  CHECK(vb > 0);
+  for (size_t i = 0; i < sizeof vs / sizeof vs[0]; i++) {
+    tpipe tp = color_pipe();
+    tp.vs = vs[i];
+    int64_t pipe = make_pipe(dev, &tp, &err);
+    CHECK(pipe > 0);
+    if (err) {
+      fprintf(stderr, "  shader %zu: %s\n", i, err);
+      pion_gpu_free(err);
+      err = NULL;
+    }
+    tpass ps = full_pass(W, H);
+    ps.has_cc = 1;
+    ps.cc[3] = 1;
+    tdraw d;
+    memset(&d, 0, sizeof d);
+    d.pipe = pipe, d.vb = vb, d.count = 6;
+    CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+    unsigned char *px = read_rt(dev, rt, W, H);
+    CHECK(px_near(px, W, 0, 0, 255, 0, 0, 255, 0));
+    CHECK(px_near(px, W, 0, H - 1, 0, 0, 0, 255, 0));
+    free(px);
+    pion_gpu_pipeline_destroy(dev, pipe);
+  }
+  pion_gpu_buffer_destroy(dev, vb);
+  pion_gpu_rt_destroy(dev, rt);
+}
+
+#if defined(__linux__)
+/* A host's own EGL context current on the calling thread (a UI toolkit drawing on it) stays
+ * current, with its display and surfaces, through device creation, uploads, passes, readback
+ * and close; a thread with nothing current is left with nothing current. */
+typedef void *(*t_getproc)(const char *);
+typedef void *(*t_getdpy)(void *);
+typedef void *(*t_getpdpy)(unsigned, void *, const int32_t *);
+typedef unsigned (*t_init)(void *, int32_t *, int32_t *);
+typedef unsigned (*t_choose)(void *, const int32_t *, void **, int32_t, int32_t *);
+typedef void *(*t_ctx)(void *, void *, void *, const int32_t *);
+typedef void *(*t_pbuf)(void *, void *, const int32_t *);
+typedef unsigned (*t_make)(void *, void *, void *, void *);
+typedef unsigned (*t_destroy)(void *, void *);
+typedef unsigned (*t_bind)(unsigned);
+typedef unsigned (*t_query_api)(void);
+typedef void *(*t_cur)(void);
+typedef void *(*t_cur_surf)(int32_t);
+
+static void host_check(int64_t dev, void *dpy, void *surf, void *ctx, t_cur cur_dpy, t_cur cur_ctx,
+                       t_cur_surf cur_surf, t_query_api query_api) {
+  char *err = NULL;
+  int ok = cur_ctx() == ctx && cur_dpy() == dpy && cur_surf(0x3059) == surf &&
+           cur_surf(0x305A) == surf && query_api() == 0x30A0;
+  CHECK(ok);
+  int64_t rt = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  CHECK(rt > 0);
+  CHECK(cur_ctx() == ctx && cur_dpy() == dpy && cur_surf(0x3059) == surf && cur_surf(0x305A) == surf);
+  float v[6 * 7];
+  quad(v, -1, -1, 1, 1, 0, GREEN);
+  int64_t vb = vbuf(dev, v, 6 * 7);
+  CHECK(vb > 0);
+  CHECK_EQ(pion_gpu_buffer_update(dev, vb, 0, v, 7 * 4, NULL), PION_GPU_OK);
+  CHECK(cur_ctx() == ctx && cur_surf(0x3059) == surf);
+  int64_t pipe = make_pipe(dev, (tpipe[]){color_pipe()}, &err);
+  CHECK(pipe > 0);
+  CHECK(cur_ctx() == ctx && cur_surf(0x3059) == surf);
+  tpass ps = full_pass(W, H);
+  tdraw d;
+  memset(&d, 0, sizeof d);
+  d.pipe = pipe, d.vb = vb, d.count = 6;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  CHECK(cur_ctx() == ctx && cur_dpy() == dpy && cur_surf(0x3059) == surf && cur_surf(0x305A) == surf);
+  unsigned char *px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 3, 0, 255, 0, 255, 0));
+  free(px);
+  CHECK(cur_ctx() == ctx && cur_dpy() == dpy && cur_surf(0x3059) == surf && cur_surf(0x305A) == surf);
+  CHECK(query_api() == 0x30A0);
+  pion_gpu_free(err);
+}
+
+static void test_host_egl_context(void) {
+  void *lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+  CHECK(lib != NULL);
+  if (!lib) {
+    return;
+  }
+  t_getproc getproc;
+  t_getdpy get_display;
+  t_init init;
+  t_choose choose;
+  t_ctx create_ctx;
+  t_pbuf create_pbuf;
+  t_make make;
+  t_destroy destroy_ctx, destroy_surf;
+  t_bind bind;
+  t_query_api query_api;
+  t_cur cur_dpy, cur_ctx;
+  t_cur_surf cur_surf;
+  *(void **)&getproc = dlsym(lib, "eglGetProcAddress");
+  *(void **)&get_display = dlsym(lib, "eglGetDisplay");
+  *(void **)&init = dlsym(lib, "eglInitialize");
+  *(void **)&choose = dlsym(lib, "eglChooseConfig");
+  *(void **)&create_ctx = dlsym(lib, "eglCreateContext");
+  *(void **)&create_pbuf = dlsym(lib, "eglCreatePbufferSurface");
+  *(void **)&make = dlsym(lib, "eglMakeCurrent");
+  *(void **)&destroy_ctx = dlsym(lib, "eglDestroyContext");
+  *(void **)&destroy_surf = dlsym(lib, "eglDestroySurface");
+  *(void **)&bind = dlsym(lib, "eglBindAPI");
+  *(void **)&query_api = dlsym(lib, "eglQueryAPI");
+  *(void **)&cur_dpy = dlsym(lib, "eglGetCurrentDisplay");
+  *(void **)&cur_ctx = dlsym(lib, "eglGetCurrentContext");
+  *(void **)&cur_surf = dlsym(lib, "eglGetCurrentSurface");
+  t_getpdpy get_pdpy = NULL;
+  if (getproc) {
+    *(void **)&get_pdpy = getproc("eglGetPlatformDisplayEXT");
+  }
+  void *dpy = get_pdpy ? get_pdpy(0x31DD /* EGL_PLATFORM_SURFACELESS_MESA */, NULL, NULL) : NULL;
+  if (!dpy || !init(dpy, NULL, NULL)) {
+    dpy = get_display(NULL);
+    CHECK(dpy != NULL && init(dpy, NULL, NULL));
+  }
+  const int32_t cfg_attrs[] = {0x3040 /* RENDERABLE_TYPE */, 0x40 /* ES3 */, 0x3033 /* SURFACE_TYPE */,
+                               0x1 /* PBUFFER */, 0x3038};
+  void *cfg = NULL;
+  int32_t n = 0;
+  CHECK(choose(dpy, cfg_attrs, &cfg, 1, &n) && n == 1);
+  CHECK(bind(0x30A0));
+  const int32_t ctx_attrs[] = {0x3098, 3, 0x3038};
+  void *ctx = create_ctx(dpy, cfg, NULL, ctx_attrs);
+  const int32_t pb[] = {0x3057, 4, 0x3056, 4, 0x3038};
+  void *surf = create_pbuf(dpy, cfg, pb);
+  CHECK(ctx != NULL && surf != NULL);
+  if (!ctx || !surf) {
+    return;
+  }
+  CHECK(make(dpy, surf, surf, ctx));
+
+  /* Device creation, use and close, all on the host's thread. */
+  char *err = NULL;
+  int64_t dev = pion_gpu_device_new(&err);
+  CHECK(dev > 0);
+  pion_gpu_free(err);
+  CHECK(cur_ctx() == ctx && cur_dpy() == dpy && cur_surf(0x3059) == surf && cur_surf(0x305A) == surf);
+  if (dev > 0) {
+    host_check(dev, dpy, surf, ctx, cur_dpy, cur_ctx, cur_surf, query_api);
+    pion_gpu_device_close(dev);
+  }
+  CHECK(cur_ctx() == ctx && cur_dpy() == dpy && cur_surf(0x3059) == surf && cur_surf(0x305A) == surf);
+
+  /* Nothing current before: nothing current after. */
+  CHECK(make(dpy, NULL, NULL, NULL));
+  dev = pion_gpu_device_new(NULL);
+  CHECK(dev > 0);
+  float zeros[16] = {0};
+  int64_t b = pion_gpu_buffer_new(dev, PION_GPU_BUF_VERTEX, zeros, sizeof zeros, NULL);
+  CHECK(b > 0);
+  CHECK(cur_ctx() == NULL && cur_dpy() == NULL);
+  pion_gpu_device_close(dev);
+  CHECK(cur_ctx() == NULL && cur_dpy() == NULL);
+  destroy_surf(dpy, surf);
+  destroy_ctx(dpy, ctx);
+  /* The library stays loaded and the display initialized: both are shared with the bridge. */
+}
+#endif
+
+/* Closing a device that owns more objects than one teardown batch (64) frees them all, render
+ * targets (and their texture handles) included; LSan (ASan build) sees any leaked wrapper. */
+static void test_close_many(void) {
+  int64_t dev = pion_gpu_device_new(NULL);
+  CHECK(dev > 0);
+  float v[16] = {0};
+  int bufs = 0, rts = 0;
+  for (int i = 0; i < 150; i++) {
+    bufs += pion_gpu_buffer_new(dev, PION_GPU_BUF_VERTEX, v, sizeof v, NULL) > 0;
+  }
+  for (int i = 0; i < 70; i++) {
+    int64_t rt = pion_gpu_rt_new(dev, 4, 4, PION_GPU_FMT_RGBA8_UNORM, i & 1, 1, NULL);
+    rts += rt > 0 && pion_gpu_rt_texture(dev, rt, NULL) > 0;
+  }
+  CHECK_EQ(bufs, 150);
+  CHECK_EQ(rts, 70);
+  pion_gpu_device_close(dev);
+  CHECK_EQ(pion_gpu_buffer_new(dev, PION_GPU_BUF_VERTEX, v, sizeof v, NULL), PION_GPU_E_INVALID_HANDLE);
+}
+
+static void test_lifetimes(int64_t dev) {
+  char *err = NULL;
+  const float v[4] = {1, 2, 3, 4};
+  int64_t b = pion_gpu_buffer_new(dev, PION_GPU_BUF_VERTEX, v, 16, &err);
+  CHECK(b > 0);
+  CHECK_EQ(pion_gpu_buffer_update(dev, b, 4, v, 12, &err), PION_GPU_OK);
+  CHECK_EQ(pion_gpu_buffer_update(dev, b, 8, v, 12, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  CHECK_EQ(pion_gpu_buffer_update(dev, b, -1, v, 4, &err), PION_GPU_E_INVALID_ARGUMENT);
+  pion_gpu_free(err);
+  err = NULL;
+  CHECK_EQ(pion_gpu_buffer_update(dev, b, 16, v, 0, &err), PION_GPU_OK);
+  /* Handles of other kinds are refused. */
+  CHECK_EQ(pion_gpu_rt_texture(dev, b, &err), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_buffer_update(dev, dev, 0, v, 4, &err), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_buffer_new(b, PION_GPU_BUF_VERTEX, v, 16, &err), PION_GPU_E_INVALID_HANDLE);
+  pion_gpu_device_close(b); /* not a device: ignored */
+  CHECK_EQ(pion_gpu_buffer_update(dev, b, 0, v, 4, &err), PION_GPU_OK);
+  /* Destroy twice; stale handle afterwards, also once the slot is reused. */
+  pion_gpu_buffer_destroy(dev, b);
+  pion_gpu_buffer_destroy(dev, b);
+  CHECK_EQ(pion_gpu_buffer_update(dev, b, 0, v, 4, &err), PION_GPU_E_INVALID_HANDLE);
+  int64_t b2 = pion_gpu_buffer_new(dev, PION_GPU_BUF_VERTEX, v, 16, &err);
+  CHECK(b2 > 0 && b2 != b);
+  CHECK_EQ(b2 & 0xFFFF, b & 0xFFFF); /* same slot, new generation */
+  CHECK_EQ(pion_gpu_buffer_update(dev, b, 0, v, 4, &err), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_buffer_update(dev, b2, 0, v, 4, &err), PION_GPU_OK);
+  /* A forged handle: right slot, generation + 1. */
+  CHECK_EQ(pion_gpu_buffer_update(dev, b2 + 0x10000, 0, v, 4, &err), PION_GPU_E_INVALID_HANDLE);
+
+  /* Objects of another device are refused. */
+  int64_t dev2 = pion_gpu_device_new(&err);
+  CHECK(dev2 > 0);
+  CHECK_EQ(pion_gpu_buffer_update(dev2, b2, 0, v, 4, &err), PION_GPU_E_INVALID_HANDLE);
+  pion_gpu_buffer_destroy(dev2, b2); /* ignored: not dev2's */
+  CHECK_EQ(pion_gpu_buffer_update(dev, b2, 0, v, 4, &err), PION_GPU_OK);
+  int64_t rt2 = pion_gpu_rt_new(dev2, 4, 4, 0, 0, 1, &err);
+  int64_t s2 = pion_gpu_sampler_new(dev2, 0, 0, 0, 0, 0, &err);
+  int64_t t2 = pion_gpu_texture_new(dev2, 1, 1, 0, 0, NULL, 0, &err);
+  int64_t p2 = make_pipe(dev2, (tpipe[]){color_pipe()}, &err);
+  int64_t vt2 = pion_gpu_rt_texture(dev2, rt2, &err);
+  CHECK(rt2 > 0 && s2 > 0 && t2 > 0 && p2 > 0 && vt2 > 0);
+  /* Closing the device destroys everything it owns; every handle dies. */
+  pion_gpu_device_close(dev2);
+  pion_gpu_device_close(dev2);
+  CHECK_EQ(pion_gpu_rt_size(dev2, rt2, NULL), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_rt_texture(dev2, rt2, &err), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_texture_new(dev2, 1, 1, 0, 0, NULL, 0, &err), PION_GPU_E_INVALID_HANDLE);
+  pion_gpu_texture_destroy(dev2, t2);
+  pion_gpu_rt_destroy(dev2, rt2);
+  /* The first device is untouched. */
+  CHECK_EQ(pion_gpu_buffer_update(dev, b2, 0, v, 4, &err), PION_GPU_OK);
+  pion_gpu_buffer_destroy(dev, b2);
+  CHECK(err == NULL);
+}
+
+/* ---- Threads ---- */
+
+typedef struct thr_ctx {
+  int64_t dev, rt, pipe, shared_vb;
+  int id, ok;
+} thr_ctx;
+
+static void *worker(void *arg) {
+  thr_ctx *c = (thr_ctx *)arg;
+  float v[6 * 7];
+  quad(v, -1, -1, 1, 1, 0, c->id & 1 ? RED : GREEN);
+  for (int i = 0; i < 30; i++) {
+    int64_t vb = vbuf(c->dev, v, 6 * 7);
+    if (vb <= 0) {
+      c->ok = 0;
+      continue;
+    }
+    pion_gpu_buffer_update(c->dev, vb, 0, v, 28, NULL);
+    tpass ps = full_pass(W, H);
+    tdraw d[2];
+    memset(d, 0, sizeof d);
+    d[0].pipe = c->pipe, d[0].vb = vb, d[0].count = 6;
+    d[1] = d[0];
+    d[1].vb = c->shared_vb; /* destroyed by thread 0 midway */
+    int rc = run_pass(c->dev, c->rt, &ps, d, 2, NULL);
+    if (rc != PION_GPU_OK && rc != PION_GPU_E_INVALID_HANDLE) {
+      c->ok = 0;
+    }
+    if (c->id == 0 && i == 10) {
+      pion_gpu_buffer_destroy(c->dev, c->shared_vb);
+    }
+    unsigned char *px = (unsigned char *)malloc(W * H * 4);
+    if (pion_gpu_read_rgba8(c->dev, c->rt, px, W * H * 4, NULL) != PION_GPU_OK) {
+      c->ok = 0;
+    }
+    free(px);
+    pion_gpu_buffer_destroy(c->dev, vb);
+  }
+  return NULL;
+}
+
+typedef struct closer_ctx {
+  int64_t dev, rt;
+  int ok;
+} closer_ctx;
+
+/* Keeps drawing on a device another thread closes: every call either works or reports a dead
+ * handle, and none crashes. */
+static void *closer_victim(void *arg) {
+  closer_ctx *c = (closer_ctx *)arg;
+  for (int i = 0; i < 200; i++) {
+    tpass ps = full_pass(W, H);
+    ps.has_cc = 1;
+    int rc = run_pass(c->dev, c->rt, &ps, NULL, 0, NULL);
+    if (rc == PION_GPU_E_INVALID_HANDLE) {
+      return NULL;
+    }
+    if (rc != PION_GPU_OK) {
+      c->ok = 0;
+    }
+  }
+  return NULL;
+}
+
+static void test_threads(void) {
+  char *err = NULL;
+  int64_t dev = pion_gpu_device_new(&err);
+  CHECK(dev > 0);
+  int64_t rt = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  int64_t pipe = make_pipe(dev, (tpipe[]){color_pipe()}, &err);
+  float v[6 * 7];
+  quad(v, -1, -1, 1, 1, 0, BLUE);
+  int64_t shared = vbuf(dev, v, 6 * 7);
+  enum { N = 4 };
+  pthread_t th[N];
+  thr_ctx ctx[N];
+  for (int i = 0; i < N; i++) {
+    ctx[i] = (thr_ctx){dev, rt, pipe, shared, i, 1};
+    pthread_create(&th[i], NULL, worker, &ctx[i]);
+  }
+  for (int i = 0; i < N; i++) {
+    pthread_join(th[i], NULL);
+    CHECK(ctx[i].ok);
+  }
+  CHECK_EQ(pion_gpu_buffer_update(dev, shared, 0, v, 4, NULL), PION_GPU_E_INVALID_HANDLE);
+  /* Close racing with a drawing thread. */
+  closer_ctx cc = {dev, rt, 1};
+  pthread_t victim;
+  pthread_create(&victim, NULL, closer_victim, &cc);
+  pion_gpu_device_close(dev);
+  pthread_join(victim, NULL);
+  CHECK(cc.ok);
+  CHECK_EQ(pion_gpu_rt_size(dev, rt, NULL), PION_GPU_E_INVALID_HANDLE);
+}
+
+#if defined(__SANITIZE_THREAD__)
+#define PG_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define PG_TSAN 1
+#endif
+#endif
+
+int main(void) {
+#if defined(PG_TSAN) && !defined(_WIN32)
+  /* Mesa's software rasterizer (llvmpipe) synchronizes its own worker threads inside the
+   * uninstrumented driver, which TSan cannot see; rasterize on the calling threads instead.
+   * Every call of this bridge still runs from several threads below. */
+  setenv("LP_NUM_THREADS", "0", 0);
+#endif
+  test_forged_handles();
+  test_args_before_device();
+  test_malformed_descriptors();
+  const char *backend = pion_gpu_backend_name();
+  char *err = NULL;
+  int64_t dev = pion_gpu_device_new(&err);
+  const char *req = getenv("PION_GPU_REQUIRE_DEVICE");
+  if (dev == PION_GPU_E_UNSUPPORTED) {
+    fprintf(stderr, "gpu: no device (%s)\n", err ? err : "unsupported");
+    pion_gpu_free(err);
+    if (req && !strcmp(req, "1")) {
+      fprintf(stderr, "gpu: PION_GPU_REQUIRE_DEVICE=1 but no device\n");
+      return 1;
+    }
+    if (g_failed) {
+      fprintf(stderr, "gpu: %d of %d checks failed\n", g_failed, g_checks);
+      return 1;
+    }
+    printf("gpu (%s): %d checks ok; rendering skipped (no device)\n", backend, g_checks);
+    return 0;
+  }
+  CHECK(dev > 0);
+  if (dev > 0) {
+    test_clear_and_orientation(dev);
+    test_indexed_cull_depth_blend(dev);
+    test_textures(dev);
+    test_msaa(dev);
+    test_shader_errors(dev, backend);
+    if (!strcmp(backend, "gles3")) {
+      test_version_line_comment(dev);
+    }
+    test_lifetimes(dev);
+    pion_gpu_device_close(dev);
+    pion_gpu_device_close(dev);
+    test_threads();
+    test_close_many();
+#if defined(__linux__)
+    if (!strcmp(backend, "gles3")) {
+      test_host_egl_context();
+    }
+#endif
+  }
+  if (g_failed) {
+    fprintf(stderr, "gpu: %d of %d checks failed\n", g_failed, g_checks);
+    return 1;
+  }
+  printf("gpu (%s): %d checks ok\n", backend, g_checks);
+  return 0;
+}

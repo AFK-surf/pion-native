@@ -33,13 +33,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Ensure libsqlite3-dev, libopus-dev, libzstd-dev and libpulse0 are installed
+      - name: Ensure libsqlite3-dev, libopus-dev, libzstd-dev, libpulse0 and Mesa EGL / GLES are installed
         run: |
           MISSING=""
           pkg-config --exists sqlite3 || MISSING="$MISSING libsqlite3-dev"
           pkg-config --exists opus || MISSING="$MISSING libopus-dev"
           pkg-config --exists libzstd || MISSING="$MISSING libzstd-dev"
           /sbin/ldconfig -p | grep -q 'libpulse\.so\.0 ' || MISSING="$MISSING libpulse0"
+          # gpu: runtime libraries only (loaded with dlopen), rendering on Mesa's llvmpipe.
+          /sbin/ldconfig -p | grep -q 'libEGL\.so\.1 ' || MISSING="$MISSING libegl1"
+          /sbin/ldconfig -p | grep -q 'libGLESv2\.so\.2 ' || MISSING="$MISSING libgles2"
+          ls /usr/share/glvnd/egl_vendor.d/*mesa*.json >/dev/null 2>&1 || MISSING="$MISSING libegl-mesa0"
+          ls /usr/lib/x86_64-linux-gnu/dri/swrast_dri.so >/dev/null 2>&1 || MISSING="$MISSING libgl1-mesa-dri"
           if [ -n "$MISSING" ]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends $MISSING
@@ -121,7 +126,7 @@ jobs:
             printf '%s' "$OUT" | grep -q '"ok":true'
           ) &
           pid_chk=$!
-          sh scripts/c-suite.sh &
+          PION_GPU_REQUIRE_DEVICE=1 sh scripts/c-suite.sh &
           pid_c=$!
 
           rc=0
@@ -265,7 +270,7 @@ jobs:
             printf '%s' "$OUT" | grep -q '"ok":true'
           ) &
           pid_chk=$!
-          sh scripts/c-suite.sh &
+          PION_GPU_REQUIRE_DEVICE=1 sh scripts/c-suite.sh &
           pid_c=$!
 
           rc=0

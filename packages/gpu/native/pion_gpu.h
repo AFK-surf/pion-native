@@ -9,7 +9,7 @@
  * for calls in flight on other threads before the backend object is freed.
  *
  * Functions returning `int64_t` give a handle (> 0) or a negative status; `int` functions give
- * 0 or a negative status. `err` (may be NULL) receives a `malloc`ed NUL-terminated message for
+ * 0 or a negative status, except `pion_gpu_pipelines_new`, which gives the pipeline count (>= 0). `err` (may be NULL) receives a `malloc`ed NUL-terminated message for
  * some failures (shader logs, unsupported features); release it with `pion_gpu_free`.
  *
  * Coordinate conventions (identical on every backend): framebuffer origin top-left, so row 0

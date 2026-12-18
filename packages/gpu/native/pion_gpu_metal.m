@@ -709,6 +709,11 @@ static int build_pipeline(PGDevice *d, id<MTLLibrary> lib, const pgb_pipeline_de
     dd.depthCompareFunction = pd->depth_test ? compare_fn(pd->depth_compare) : MTLCompareFunctionAlways;
     dd.depthWriteEnabled = pd->depth_write ? YES : NO;
     p->dss = [d->dev newDepthStencilStateWithDescriptor:dd];
+    if (!p->dss) {
+      p->pso = nil;
+      pgb_set_err(err, "pipeline: cannot create the depth stencil state");
+      return PION_GPU_E_OUT_OF_MEMORY;
+    }
     p->prim = pd->topology == PION_GPU_TOPO_LINES    ? MTLPrimitiveTypeLine
               : pd->topology == PION_GPU_TOPO_POINTS ? MTLPrimitiveTypePoint
                                                      : MTLPrimitiveTypeTriangle;

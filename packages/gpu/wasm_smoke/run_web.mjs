@@ -8,6 +8,8 @@
 
 import http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
 const [rtPath, gpuBridgePath, wasmPath] = process.argv.slice(2);
@@ -40,6 +42,8 @@ const html = `<!doctype html>
 <html><body><pre id="out"></pre><script type="module">
 import { createPionRuntime } from "/pion_wasm_rt_web.mjs";
 import { attachGpuBridge } from "/pion_gpu_webgl2.mjs";
+// Keep headless --dump-dom alive while async WebAssembly.instantiate / fetch("/done") complete.
+const keepAlive = setInterval(() => {}, 50);
 try {
   // 1. Create an external host WebGL2 canvas BEFORE initializing the bridge.
   const hostCanvas = document.createElement("canvas");
@@ -98,10 +102,14 @@ try {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ok: false, error: msg }),
   });
+} finally {
+  clearInterval(keepAlive);
 }
 </script></body></html>`;
 
+const seenReqs = [];
 const server = http.createServer((req, res) => {
+  seenReqs.push(`${req.method} ${req.url}`);
   if (req.url === "/") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(html);
@@ -131,6 +139,7 @@ const server = http.createServer((req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const { port } = server.address();
 const url = `http://127.0.0.1:${port}/`;
+const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pion-gpu-chrome-"));
 
 const chrome = spawn(
   chromeBin,
@@ -138,30 +147,54 @@ const chrome = spawn(
     "--headless=new",
     "--no-sandbox",
     "--disable-gpu-sandbox",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-dev-shm-usage",
     "--use-gl=angle",
     "--use-angle=swiftshader",
     "--enable-unsafe-swiftshader",
-    "--disable-dev-shm-usage",
+    `--user-data-dir=${userDataDir}`,
     "--virtual-time-budget=30000",
+    "--dump-dom",
     url,
   ],
   { stdio: ["ignore", "pipe", "pipe"] }
 );
 
+let chromeStdout = "";
 let chromeStderr = "";
+chrome.stdout.on("data", (d) => (chromeStdout += d.toString()));
 chrome.stderr.on("data", (d) => (chromeStderr += d.toString()));
 
+function cleanup() {
+  try { chrome.kill("SIGTERM"); } catch (_) {}
+  try { server.close(); } catch (_) {}
+  try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch (_) {}
+}
+
+chrome.on("exit", (code) => {
+  if (chromeStdout.includes("ALL_PASS") && chromeStdout.includes("HOST_CANVAS_SURVIVED_20_DEVICES=true")) {
+    resolveResult({ ok: true, exitCode: 0, stdout: chromeStdout, stderr: "" });
+  } else {
+    resolveResult({
+      ok: false,
+      error: `Chrome exited (${code}) without /done.\nRequests: ${seenReqs.join(", ")}\nDOM:\n${chromeStdout}\nStderr:\n${chromeStderr}`,
+    });
+  }
+});
+
 const timer = setTimeout(() => {
-  chrome.kill("SIGKILL");
-  server.close();
-  console.error("TIMEOUT waiting for WebGL2 smoke test.\nChrome stderr:\n" + chromeStderr);
+  try { chrome.kill("SIGKILL"); } catch (_) {}
+  cleanup();
+  console.error(`TIMEOUT waiting for WebGL2 smoke test.\nRequests: ${seenReqs.join(", ")}\nChrome stderr:\n${chromeStderr}`);
   process.exit(2);
 }, 30000);
 
 const res = await resultPromise;
 clearTimeout(timer);
-chrome.kill("SIGTERM");
-server.close();
+cleanup();
 
 if (!res.ok) {
   console.error("WEBGL2 SMOKE ERROR:\n" + res.error);

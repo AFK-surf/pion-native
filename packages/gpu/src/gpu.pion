@@ -1,0 +1,898 @@
+// Cross-platform offscreen 3D GPU access for Pion: one small, safe hardware abstraction over
+// OpenGL ES 3.0 (Linux, Android; EGL loaded at run time) and Metal (macOS, iOS). Windows
+// reports `Unsupported` for now.
+//
+// Every object is a `priv handle` into the generation-checked table of `native/pion_gpu.c`:
+// callers can neither forge nor read it, objects are only accepted together with the device
+// that created them, every call on one device is serialized natively, and `destroy_*` /
+// `close` wait for calls in flight on other threads; any later use returns
+// `Err(InvalidHandle)` (destroying or closing twice does nothing). Every size, range, enum and
+// binding is checked before the GPU sees it: draws never read past a vertex, index or uniform
+// buffer.
+//
+// Coordinates are the same on every backend: the framebuffer origin is the top-left corner
+// (row 0 of a render target is the top of the image), `read_rgba8` returns rows top-down as
+// R, G, B, A bytes, viewport and scissor rectangles are measured from the top-left, a render
+// target sampled as a texture has v = 0 at its top row, an uploaded texture has v = 0 at its
+// first data row, and `front_face` is the winding in clip space (NDC y = +1 is the top).
+
+extern "C" fn pion_gpu_backend_name() -> Ptr
+extern "C" fn pion_gpu_free(p : Ptr) -> Unit
+extern "C" fn pion_gpu_device_new(err : Ptr) -> Int64
+extern "C" fn pion_gpu_device_close(dev : Int64) -> Unit
+extern "C" fn pion_gpu_buffer_new(dev : Int64, usage : Int, data : Ptr, len : Int64, err : Ptr) -> Int64
+extern "C" fn pion_gpu_buffer_update(
+  dev : Int64,
+  buf : Int64,
+  offset : Int64,
+  data : Ptr,
+  len : Int64,
+  err : Ptr,
+) -> Int
+extern "C" fn pion_gpu_buffer_destroy(dev : Int64, buf : Int64) -> Unit
+extern "C" fn pion_gpu_texture_new(
+  dev : Int64,
+  w : Int,
+  h : Int,
+  fmt : Int,
+  mipmaps : Int,
+  data : Ptr,
+  len : Int64,
+  err : Ptr,
+) -> Int64
+extern "C" fn pion_gpu_texture_destroy(dev : Int64, tex : Int64) -> Unit
+extern "C" fn pion_gpu_sampler_new(
+  dev : Int64,
+  wrap_s : Int,
+  wrap_t : Int,
+  mag : Int,
+  min : Int,
+  compare : Int,
+  err : Ptr,
+) -> Int64
+extern "C" fn pion_gpu_sampler_destroy(dev : Int64, samp : Int64) -> Unit
+extern "C" fn pion_gpu_rt_new(
+  dev : Int64,
+  w : Int,
+  h : Int,
+  fmt : Int,
+  has_depth : Int,
+  samples : Int,
+  err : Ptr,
+) -> Int64
+extern "C" fn pion_gpu_rt_texture(dev : Int64, rt : Int64, err : Ptr) -> Int64
+extern "C" fn pion_gpu_rt_size(dev : Int64, rt : Int64, out : Ptr) -> Int
+extern "C" fn pion_gpu_rt_destroy(dev : Int64, rt : Int64) -> Unit
+extern "C" fn pion_gpu_pipeline_new(dev : Int64, desc : Ptr, len : Int64, err : Ptr) -> Int64
+extern "C" fn pion_gpu_pipeline_destroy(dev : Int64, pipe : Int64) -> Unit
+extern "C" fn pion_gpu_render_pass(dev : Int64, rt : Int64, pass : Ptr, len : Int64, err : Ptr) -> Int
+extern "C" fn pion_gpu_read_rgba8(dev : Int64, rt : Int64, out : Ptr, cap : Int64, err : Ptr) -> Int
+
+let E_UNSUPPORTED : Int = -1
+let E_DEVICE_LOST : Int = -2
+let E_INVALID_HANDLE : Int = -3
+let E_INVALID_ARGUMENT : Int = -4
+let E_SHADER_COMPILE : Int = -5
+let E_PIPELINE_LINK : Int = -6
+let E_OUT_OF_MEMORY : Int = -7
+let E_IO : Int = -8
+
+// ---------------------------------------------------------------------------------------------
+// Errors and enums
+// ---------------------------------------------------------------------------------------------
+
+/// A GPU operation failure. String payloads carry the backend's message (shader compiler and
+/// linker logs included).
+#derive(Eq)
+pub enum GpuError {
+  /// No usable backend or device here, or a feature this device lacks.
+  Unsupported(String)
+  /// The device stopped working (context lost, command buffer failed).
+  DeviceLost(String)
+  /// A closed, destroyed or foreign handle.
+  InvalidHandle
+  /// A size, range, enum value or binding the call does not accept.
+  InvalidArgument(String)
+  /// A shader did not compile (or its entry point is missing).
+  ShaderCompile(String)
+  /// The shaders compiled but the pipeline could not be built from them.
+  PipelineLink(String)
+  /// The device or the process ran out of memory (or of object handles).
+  OutOfMemory
+  /// Any other backend error.
+  IoError(String)
+}
+
+/// Human-readable description.
+pub fn GpuError::message(self : GpuError) -> String {
+  match self {
+    Unsupported(m) => "unsupported: " + m
+    DeviceLost(m) => "device lost: " + m
+    InvalidHandle => "closed or invalid GPU handle"
+    InvalidArgument(m) => "invalid argument: " + m
+    ShaderCompile(m) => "shader compile error: " + m
+    PipelineLink(m) => "pipeline link error: " + m
+    OutOfMemory => "out of GPU memory"
+    IoError(m) => "GPU error: " + m
+  }
+}
+
+fn error_from(rc : Int, msg : String) -> GpuError {
+  if rc == E_UNSUPPORTED {
+    GpuError::Unsupported(msg)
+  } else if rc == E_DEVICE_LOST {
+    GpuError::DeviceLost(msg)
+  } else if rc == E_INVALID_HANDLE {
+    GpuError::InvalidHandle
+  } else if rc == E_INVALID_ARGUMENT {
+    GpuError::InvalidArgument(msg)
+  } else if rc == E_SHADER_COMPILE {
+    GpuError::ShaderCompile(msg)
+  } else if rc == E_PIPELINE_LINK {
+    GpuError::PipelineLink(msg)
+  } else if rc == E_OUT_OF_MEMORY {
+    GpuError::OutOfMemory
+  } else if rc == E_IO {
+    GpuError::IoError(msg)
+  } else {
+    GpuError::IoError("status " + rc.to_string() + " " + msg)
+  }
+}
+
+// The message a call left in its error cell ("" when none), freeing both.
+fn take_err(cell : Ptr) -> String {
+  let p = ptr_read_ptr(cell, 0L)
+  ptr_free(cell)
+  let s = cstr_to_str(p)
+  pion_gpu_free(p)
+  s
+}
+
+fn status_unit(rc : Int, cell : Ptr) -> Result[Unit, GpuError] {
+  let msg = take_err(cell)
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from(rc, msg))
+  }
+}
+
+pub enum TextureFormat {
+  Rgba8Unorm
+  /// Decoded from sRGB when sampled, encoded when rendered to.
+  Rgba8UnormSrgb
+  /// Two half floats (IEEE binary16, little-endian in uploaded data).
+  Rg16Float
+  /// Four half floats (8 bytes per texel).
+  Rgba16Float
+  /// Depth formats are not color formats: textures, render target colors and pipeline colors
+  /// refuse them (a render target's own depth buffer is chosen by `has_depth`).
+  Depth24Stencil8
+  Depth32Float
+}
+
+fn format_code(f : TextureFormat) -> Int {
+  match f {
+    Rgba8Unorm => 0
+    Rgba8UnormSrgb => 1
+    Rg16Float => 2
+    Rgba16Float => 3
+    Depth24Stencil8 => 4
+    Depth32Float => 5
+  }
+}
+
+pub enum BufferUsage {
+  Vertex
+  Index16
+  Index32
+  Uniform
+}
+
+fn usage_code(u : BufferUsage) -> Int {
+  match u {
+    Vertex => 0
+    Index16 => 1
+    Index32 => 2
+    Uniform => 3
+  }
+}
+
+pub enum AddressMode {
+  ClampToEdge
+  Repeat
+  MirroredRepeat
+}
+
+fn address_code(a : AddressMode) -> Int {
+  match a {
+    ClampToEdge => 0
+    Repeat => 1
+    MirroredRepeat => 2
+  }
+}
+
+pub enum FilterMode {
+  Nearest
+  Linear
+  /// Trilinear; minification only (`mag_filter` refuses it).
+  LinearMipmapLinear
+}
+
+fn filter_code(f : FilterMode) -> Int {
+  match f {
+    Nearest => 0
+    Linear => 1
+    LinearMipmapLinear => 2
+  }
+}
+
+pub enum CompareFunc {
+  None
+  Never
+  Less
+  Equal
+  LessEqual
+  Greater
+  NotEqual
+  GreaterEqual
+  Always
+}
+
+fn compare_code(c : CompareFunc) -> Int {
+  match c {
+    None => 0
+    Never => 1
+    Less => 2
+    Equal => 3
+    LessEqual => 4
+    Greater => 5
+    NotEqual => 6
+    GreaterEqual => 7
+    Always => 8
+  }
+}
+
+pub enum VertexFormat {
+  Float32
+  Float32x2
+  Float32x3
+  Float32x4
+  Uint32
+}
+
+fn vertex_format_code(f : VertexFormat) -> Int {
+  match f {
+    Float32 => 0
+    Float32x2 => 1
+    Float32x3 => 2
+    Float32x4 => 3
+    Uint32 => 4
+  }
+}
+
+pub enum PrimitiveTopology {
+  TriangleList
+  LineList
+  PointList
+}
+
+fn topology_code(t : PrimitiveTopology) -> Int {
+  match t {
+    TriangleList => 0
+    LineList => 1
+    PointList => 2
+  }
+}
+
+pub enum CullMode {
+  None
+  Front
+  Back
+}
+
+fn cull_code(c : CullMode) -> Int {
+  match c {
+    None => 0
+    Front => 1
+    Back => 2
+  }
+}
+
+pub enum FrontFace {
+  Ccw
+  Cw
+}
+
+fn front_code(f : FrontFace) -> Int {
+  match f {
+    Ccw => 0
+    Cw => 1
+  }
+}
+
+pub enum BlendFactor {
+  Zero
+  One
+  SrcColor
+  OneMinusSrcColor
+  SrcAlpha
+  OneMinusSrcAlpha
+  DstColor
+  OneMinusDstColor
+  DstAlpha
+  OneMinusDstAlpha
+}
+
+fn blend_code(f : BlendFactor) -> Int {
+  match f {
+    Zero => 0
+    One => 1
+    SrcColor => 2
+    OneMinusSrcColor => 3
+    SrcAlpha => 4
+    OneMinusSrcAlpha => 5
+    DstColor => 6
+    OneMinusDstColor => 7
+    DstAlpha => 8
+    OneMinusDstAlpha => 9
+  }
+}
+
+pub enum BlendOp {
+  Add
+  Subtract
+  ReverseSubtract
+  Min
+  Max
+}
+
+fn blend_op_code(o : BlendOp) -> Int {
+  match o {
+    Add => 0
+    Subtract => 1
+    ReverseSubtract => 2
+    Min => 3
+    Max => 4
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Descriptors
+// ---------------------------------------------------------------------------------------------
+
+pub struct SamplerDesc {
+  pub wrap_s : AddressMode
+  pub wrap_t : AddressMode
+  pub mag_filter : FilterMode
+  pub min_filter : FilterMode
+  /// `None`: an ordinary sampler; otherwise a depth-compare sampler.
+  pub compare : CompareFunc
+}
+
+pub struct VertexAttr {
+  /// Shader input location (GLSL `layout(location = N)`, MSL `[[attribute(N)]]`), 0..15.
+  pub location : Int
+  pub format : VertexFormat
+  /// Byte offset in the vertex, a multiple of 4, inside the stride.
+  pub offset : Int
+}
+
+pub struct VertexBufferLayout {
+  /// Bytes per vertex, a multiple of 4 in 4..2048 (ignored without attributes).
+  pub stride : Int
+  pub attrs : Array[VertexAttr]
+}
+
+pub struct BlendState {
+  pub enabled : Bool
+  pub src_rgb : BlendFactor
+  pub dst_rgb : BlendFactor
+  pub op_rgb : BlendOp
+  pub src_alpha : BlendFactor
+  pub dst_alpha : BlendFactor
+  pub op_alpha : BlendOp
+}
+
+pub struct DepthState {
+  pub test_enabled : Bool
+  pub write_enabled : Bool
+  /// Required (not `None`) when `test_enabled`.
+  pub compare : CompareFunc
+}
+
+/// A render pipeline. Each backend reads only its own shader sources: GLES 3 the GLSL ES 3.00
+/// pair (`#version 300 es` first), Metal `msl_source` and its two entry points (vertex data
+/// arrives at `[[buffer(16)]]` through `[[stage_in]]`, so uniform slots 0..15 are free).
+pub struct PipelineDesc {
+  pub glsl_vertex : String
+  pub glsl_fragment : String
+  pub msl_source : String
+  pub msl_vertex_entry : String
+  pub msl_fragment_entry : String
+  /// (slot 0..15, GLSL uniform block name, e.g. "_U_frame"); MSL uses `[[buffer(slot)]]`.
+  pub uniform_blocks : Array[(Int, String)]
+  /// (texture slot, sampler slot, GLSL `sampler2D` uniform name); MSL uses
+  /// `[[texture(slot)]]` / `[[sampler(slot)]]`. At most 16.
+  pub texture_bindings : Array[(Int, Int, String)]
+  pub vertex_layout : VertexBufferLayout
+  /// Must match the render targets it draws into, as must `has_depth` and `sample_count`.
+  pub color_format : TextureFormat
+  pub has_depth : Bool
+  /// 1 or 4.
+  pub sample_count : Int
+  pub topology : PrimitiveTopology
+  pub cull_mode : CullMode
+  pub front_face : FrontFace
+  pub depth_state : DepthState
+  pub blend_state : BlendState
+}
+
+pub struct RenderPassDesc {
+  /// Clears the whole target first (RGBA, finite); `None` keeps its contents.
+  pub clear_color : Option[(Float, Float, Float, Float)]
+  /// Clears the depth buffer (0..1) when the target has one; `None` keeps it.
+  pub clear_depth : Option[Float]
+  /// Viewport from the top-left corner, non-empty and inside the target.
+  pub viewport_x : Int
+  pub viewport_y : Int
+  pub viewport_w : Int
+  pub viewport_h : Int
+}
+
+/// One draw. `count` indices (from index `first`) when `index_buffer` is set, else `count`
+/// vertices from vertex `first`. Every uniform slot and texture binding of the pipeline must be
+/// bound: `uniforms` are (slot, Uniform buffer at least as large as the shader's block),
+/// `textures` are (texture slot, sampler slot, texture, sampler). `scissor` is (x, y, w, h)
+/// from the top-left, clipped to the target (empty: nothing drawn).
+pub struct DrawCall {
+  pub pipeline : Pipeline
+  pub vertex_buffer : Buffer
+  pub index_buffer : Option[Buffer]
+  /// Must match the index buffer's usage (`Index32` / `Index16`).
+  pub index_is_u32 : Bool
+  pub count : Int
+  pub first : Int
+  pub uniforms : Array[(Int, Buffer)]
+  pub textures : Array[(Int, Int, Texture, Sampler)]
+  pub scissor : Option[(Int, Int, Int, Int)]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handles
+// ---------------------------------------------------------------------------------------------
+
+/// A GPU device with its own offscreen context. Copies share it; `close` destroys it and every
+/// object created from it. Handles compare equal when they name the same object.
+#derive(Eq)
+pub val struct Device {
+  priv handle : Int64
+}
+
+#derive(Eq)
+pub val struct Buffer {
+  priv handle : Int64
+}
+
+#derive(Eq)
+pub val struct Texture {
+  priv handle : Int64
+}
+
+#derive(Eq)
+pub val struct Sampler {
+  priv handle : Int64
+}
+
+#derive(Eq)
+pub val struct RenderTarget {
+  priv handle : Int64
+}
+
+#derive(Eq)
+pub val struct Pipeline {
+  priv handle : Int64
+}
+
+fn b2i(b : Bool) -> Int {
+  if b {
+    1
+  } else {
+    0
+  }
+}
+
+/// Opens the platform's default GPU without any window: `Err(Unsupported(..))` where there is
+/// none (no OpenGL ES 3 driver, no Metal device, Windows).
+pub fn Device::new_headless() -> Result[Device, GpuError] {
+  let cell = ptr_alloc(8L)
+  let h = pion_gpu_device_new(cell)
+  let msg = take_err(cell)
+  if h <= 0L {
+    return Err(error_from(h.to_int(), msg))
+  }
+  Ok(Device::{ handle: h })
+}
+
+/// The compiled-in backend: "gles3", "metal" or "unsupported".
+pub fn Device::backend_name(self : Device) -> String {
+  let _ = self.handle
+  cstr_to_str(pion_gpu_backend_name())
+}
+
+/// Destroys every object of the device, then the device (after calls in flight on other
+/// threads finish). Closing twice does nothing.
+pub fn Device::close(self : Device) -> Unit {
+  pion_gpu_device_close(self.handle)
+}
+
+/// A buffer holding `data` (1 byte .. 256 MiB; index buffers a whole number of indices).
+pub fn Device::create_buffer(self : Device, usage : BufferUsage, data : Bytes) -> Result[Buffer, GpuError] {
+  let cell = ptr_alloc(8L)
+  let h = pion_gpu_buffer_new(self.handle, usage_code(usage), bytes_data_ptr(data), data.length().to_int64(), cell)
+  let _ = data.length()
+  let msg = take_err(cell)
+  if h <= 0L {
+    return Err(error_from(h.to_int(), msg))
+  }
+  Ok(Buffer::{ handle: h })
+}
+
+/// Overwrites `buf[offset, offset + data.length())`, which must lie inside the buffer (index
+/// buffers: whole indices).
+pub fn Device::update_buffer(self : Device, buf : Buffer, offset : Int, data : Bytes) -> Result[Unit, GpuError] {
+  let cell = ptr_alloc(8L)
+  let rc = pion_gpu_buffer_update(
+    self.handle,
+    buf.handle,
+    offset.to_int64(),
+    bytes_data_ptr(data),
+    data.length().to_int64(),
+    cell,
+  )
+  let _ = data.length()
+  status_unit(rc, cell)
+}
+
+pub fn Device::destroy_buffer(self : Device, buf : Buffer) -> Unit {
+  pion_gpu_buffer_destroy(self.handle, buf.handle)
+}
+
+/// A `width` x `height` texture (1..16384, within the device limit) of a color format. `data`
+/// is empty (zero-filled) or exactly `width * height` texels, rows top to bottom (row 0 at
+/// v = 0). `mipmaps` generates the full chain from it.
+pub fn Device::create_texture_2d(
+  self : Device,
+  width : Int,
+  height : Int,
+  format : TextureFormat,
+  mipmaps : Bool,
+  data : Bytes,
+) -> Result[Texture, GpuError] {
+  let cell = ptr_alloc(8L)
+  let h = pion_gpu_texture_new(
+    self.handle,
+    width,
+    height,
+    format_code(format),
+    b2i(mipmaps),
+    bytes_data_ptr(data),
+    data.length().to_int64(),
+    cell,
+  )
+  let _ = data.length()
+  let msg = take_err(cell)
+  if h <= 0L {
+    return Err(error_from(h.to_int(), msg))
+  }
+  Ok(Texture::{ handle: h })
+}
+
+/// Destroys a texture; for a render target's texture (`render_target_texture`) only the handle
+/// is dropped.
+pub fn Device::destroy_texture(self : Device, tex : Texture) -> Unit {
+  pion_gpu_texture_destroy(self.handle, tex.handle)
+}
+
+pub fn Device::create_sampler(self : Device, desc : SamplerDesc) -> Result[Sampler, GpuError] {
+  let cell = ptr_alloc(8L)
+  let h = pion_gpu_sampler_new(
+    self.handle,
+    address_code(desc.wrap_s),
+    address_code(desc.wrap_t),
+    filter_code(desc.mag_filter),
+    filter_code(desc.min_filter),
+    compare_code(desc.compare),
+    cell,
+  )
+  let msg = take_err(cell)
+  if h <= 0L {
+    return Err(error_from(h.to_int(), msg))
+  }
+  Ok(Sampler::{ handle: h })
+}
+
+pub fn Device::destroy_sampler(self : Device, samp : Sampler) -> Unit {
+  pion_gpu_sampler_destroy(self.handle, samp.handle)
+}
+
+/// An offscreen target, cleared to transparent black (depth 1). `sample_count` 4 renders
+/// multisampled and resolves after every pass. Float formats need device support
+/// (`Unsupported` otherwise).
+pub fn Device::create_render_target(
+  self : Device,
+  width : Int,
+  height : Int,
+  color_format : TextureFormat,
+  has_depth : Bool,
+  sample_count : Int,
+) -> Result[RenderTarget, GpuError] {
+  let cell = ptr_alloc(8L)
+  let h = pion_gpu_rt_new(self.handle, width, height, format_code(color_format), b2i(has_depth), sample_count, cell)
+  let msg = take_err(cell)
+  if h <= 0L {
+    return Err(error_from(h.to_int(), msg))
+  }
+  Ok(RenderTarget::{ handle: h })
+}
+
+/// The target's (resolved) color as a texture for later passes, owned by the target: the same
+/// handle every time while it lives; destroying the target invalidates it. A pass cannot sample
+/// its own target.
+pub fn Device::render_target_texture(self : Device, rt : RenderTarget) -> Result[Texture, GpuError] {
+  let cell = ptr_alloc(8L)
+  let h = pion_gpu_rt_texture(self.handle, rt.handle, cell)
+  let msg = take_err(cell)
+  if h <= 0L {
+    return Err(error_from(h.to_int(), msg))
+  }
+  Ok(Texture::{ handle: h })
+}
+
+pub fn Device::destroy_render_target(self : Device, rt : RenderTarget) -> Unit {
+  pion_gpu_rt_destroy(self.handle, rt.handle)
+}
+
+// Growable little-endian writer for the descriptors `native/pion_gpu.c` parses.
+struct Enc {
+  mut buf : Bytes
+  mut len : Int
+}
+
+fn Enc::new(cap : Int) -> Enc {
+  Enc::{ buf: Bytes::new(cap), len: 0 }
+}
+
+fn Enc::reserve(self : Enc, n : Int) -> Unit {
+  let need = self.len + n
+  if need <= self.buf.length() {
+    return ()
+  }
+  let mut cap = self.buf.length() * 2
+  if cap < need {
+    cap = need
+  }
+  let nb = Bytes::new(cap)
+  self.buf.blit_to(nb, 0, 0, self.len)
+  self.buf = nb
+}
+
+fn Enc::i32(self : Enc, v : Int) -> Unit {
+  self.reserve(4)
+  self.buf.write_i32_le(self.len, v)
+  self.len = self.len + 4
+}
+
+fn Enc::i64(self : Enc, v : Int64) -> Unit {
+  self.reserve(8)
+  self.buf.write_i64_le(self.len, v)
+  self.len = self.len + 8
+}
+
+fn Enc::f32(self : Enc, v : Float) -> Unit {
+  self.reserve(4)
+  self.buf.write_f32_le(self.len, v)
+  self.len = self.len + 4
+}
+
+fn Enc::bool(self : Enc, v : Bool) -> Unit {
+  self.i32(b2i(v))
+}
+
+fn Enc::str(self : Enc, s : String) -> Unit {
+  let n = s.length()
+  self.i32(n)
+  self.reserve(n)
+  if n > 0 {
+    self.buf.copy_from_string(self.len, s, 0, n)
+  }
+  self.len = self.len + n
+}
+
+fn Enc::finish(self : Enc) -> Bytes {
+  let out = Bytes::new(self.len)
+  self.buf.blit_to(out, 0, 0, self.len)
+  out
+}
+
+fn encode_pipeline(d : PipelineDesc) -> Bytes {
+  let e = Enc::new(
+    256 + d.glsl_vertex.length() + d.glsl_fragment.length() + d.msl_source.length(),
+  )
+  e.str(d.glsl_vertex)
+  e.str(d.glsl_fragment)
+  e.str(d.msl_source)
+  e.str(d.msl_vertex_entry)
+  e.str(d.msl_fragment_entry)
+  e.i32(d.uniform_blocks.length())
+  for ub in d.uniform_blocks {
+    let (slot, name) = ub
+    e.i32(slot)
+    e.str(name)
+  }
+  e.i32(d.texture_bindings.length())
+  for tb in d.texture_bindings {
+    let (tex_slot, samp_slot, name) = tb
+    e.i32(tex_slot)
+    e.i32(samp_slot)
+    e.str(name)
+  }
+  e.i32(d.vertex_layout.stride)
+  e.i32(d.vertex_layout.attrs.length())
+  for a in d.vertex_layout.attrs {
+    e.i32(a.location)
+    e.i32(vertex_format_code(a.format))
+    e.i32(a.offset)
+  }
+  e.i32(format_code(d.color_format))
+  e.bool(d.has_depth)
+  e.i32(d.sample_count)
+  e.i32(topology_code(d.topology))
+  e.i32(cull_code(d.cull_mode))
+  e.i32(front_code(d.front_face))
+  e.bool(d.depth_state.test_enabled)
+  e.bool(d.depth_state.write_enabled)
+  e.i32(compare_code(d.depth_state.compare))
+  e.bool(d.blend_state.enabled)
+  e.i32(blend_code(d.blend_state.src_rgb))
+  e.i32(blend_code(d.blend_state.dst_rgb))
+  e.i32(blend_op_code(d.blend_state.op_rgb))
+  e.i32(blend_code(d.blend_state.src_alpha))
+  e.i32(blend_code(d.blend_state.dst_alpha))
+  e.i32(blend_op_code(d.blend_state.op_alpha))
+  e.finish()
+}
+
+fn encode_pass(pass : RenderPassDesc, draws : Array[DrawCall]) -> Bytes {
+  let e = Enc::new(64 + draws.length() * 96)
+  match pass.clear_color {
+    Some(c) => {
+      let (r, g, b, a) = c
+      e.i32(1)
+      e.f32(r)
+      e.f32(g)
+      e.f32(b)
+      e.f32(a)
+    }
+    None => {
+      e.i32(0)
+      e.f32(0.0)
+      e.f32(0.0)
+      e.f32(0.0)
+      e.f32(0.0)
+    }
+  }
+  match pass.clear_depth {
+    Some(z) => {
+      e.i32(1)
+      e.f32(z)
+    }
+    None => {
+      e.i32(0)
+      e.f32(1.0)
+    }
+  }
+  e.i32(pass.viewport_x)
+  e.i32(pass.viewport_y)
+  e.i32(pass.viewport_w)
+  e.i32(pass.viewport_h)
+  e.i32(draws.length())
+  for d in draws {
+    e.i64(d.pipeline.handle)
+    e.i64(d.vertex_buffer.handle)
+    match d.index_buffer {
+      Some(ib) => e.i64(ib.handle)
+      None => e.i64(0L)
+    }
+    e.bool(d.index_is_u32)
+    e.i32(d.count)
+    e.i32(d.first)
+    e.i32(d.uniforms.length())
+    for u in d.uniforms {
+      let (slot, buf) = u
+      e.i32(slot)
+      e.i64(buf.handle)
+    }
+    e.i32(d.textures.length())
+    for t in d.textures {
+      let (tex_slot, samp_slot, tex, samp) = t
+      e.i32(tex_slot)
+      e.i32(samp_slot)
+      e.i64(tex.handle)
+      e.i64(samp.handle)
+    }
+    match d.scissor {
+      Some(s) => {
+        let (x, y, w, h) = s
+        e.i32(1)
+        e.i32(x)
+        e.i32(y)
+        e.i32(w)
+        e.i32(h)
+      }
+      None => {
+        e.i32(0)
+        e.i32(0)
+        e.i32(0)
+        e.i32(0)
+        e.i32(0)
+      }
+    }
+  }
+  e.finish()
+}
+
+/// Compiles and links a pipeline (`ShaderCompile` / `PipelineLink` carry the compiler log).
+pub fn Device::create_pipeline(self : Device, desc : PipelineDesc) -> Result[Pipeline, GpuError] {
+  let blob = encode_pipeline(desc)
+  let cell = ptr_alloc(8L)
+  let h = pion_gpu_pipeline_new(self.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell)
+  let _ = blob.length()
+  let msg = take_err(cell)
+  if h <= 0L {
+    return Err(error_from(h.to_int(), msg))
+  }
+  Ok(Pipeline::{ handle: h })
+}
+
+pub fn Device::destroy_pipeline(self : Device, pipe : Pipeline) -> Unit {
+  pion_gpu_pipeline_destroy(self.handle, pipe.handle)
+}
+
+/// Runs one pass into `target`: optional clears, then `draws` in order. Everything is
+/// validated before anything is drawn (a refused draw leaves the target untouched), and the
+/// pass has completed on the GPU when this returns.
+pub fn Device::render_pass(
+  self : Device,
+  target : RenderTarget,
+  pass : RenderPassDesc,
+  draws : Array[DrawCall],
+) -> Result[Unit, GpuError] {
+  let blob = encode_pass(pass, draws)
+  let cell = ptr_alloc(8L)
+  let rc = pion_gpu_render_pass(self.handle, target.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell)
+  let _ = blob.length()
+  status_unit(rc, cell)
+}
+
+/// The target's color as `width * height * 4` bytes: rows top to bottom (row 0 is the top of
+/// the image), each pixel R, G, B, A. `Rgba8Unorm` / `Rgba8UnormSrgb` targets only (sRGB data
+/// is returned encoded, as stored).
+pub fn Device::read_rgba8(self : Device, target : RenderTarget) -> Result[Bytes, GpuError] {
+  let size = ptr_alloc(16L)
+  let rc = pion_gpu_rt_size(self.handle, target.handle, size)
+  let w = ptr_read_i64(size, 0L).to_int()
+  let h = ptr_read_i64(size, 8L).to_int()
+  ptr_free(size)
+  if rc != 0 {
+    return Err(error_from(rc, ""))
+  }
+  let out = Bytes::new(w * h * 4)
+  let cell = ptr_alloc(8L)
+  let rc2 = pion_gpu_read_rgba8(self.handle, target.handle, bytes_data_ptr(out), out.length().to_int64(), cell)
+  let _ = out.length()
+  match status_unit(rc2, cell) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(e)
+  }
+}

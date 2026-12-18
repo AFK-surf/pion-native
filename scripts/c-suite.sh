@@ -14,7 +14,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback zstd win_ops"}
+PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu"}
 
 OS=$(uname -s)
 if [ "$OS" = Darwin ]; then
@@ -32,7 +32,12 @@ NETWATCH_FLAGS=""
 # audio_loopback: Core Audio + the Objective-C runtime on macOS; `dlopen` (libpulse is
 # loaded at run time, never linked) elsewhere.
 AUDIO_LOOPBACK_FLAGS="-ldl"
+# gpu: the backend next to the portable core; libEGL / libGLESv2 are loaded at run time off Apple.
+GPU_SRCS="pion_gpu_gles3.c"
+GPU_FLAGS="-ldl -lm"
 if [ "$OS" = Darwin ]; then
+  GPU_SRCS="pion_gpu_metal.m"
+  GPU_FLAGS="-fobjc-arc -framework Metal -framework Foundation"
   KEYRING_FLAGS="-framework Security -framework CoreFoundation"
   NETWATCH_FLAGS="-lresolv"
   AUDIO_LOOPBACK_FLAGS="-framework CoreAudio -framework CoreFoundation -lobjc"
@@ -50,6 +55,7 @@ libs_for() {
     keyring) echo "$KEYRING_FLAGS -lpthread" ;;
     netwatch) echo "$NETWATCH_FLAGS -lpthread" ;;
     audio_loopback) echo "$AUDIO_LOOPBACK_FLAGS -lm -lpthread" ;;
+    gpu) echo "$GPU_FLAGS -lpthread" ;;
     *) echo "-lpthread" ;;
   esac
 }
@@ -62,6 +68,13 @@ defs_for() {
   esac
 }
 
+# Extra sources of a package's C test build, beside `pion_<pkg>.c` (relative to its `native/`).
+srcs_for() {
+  case "$1" in
+    gpu) echo "$GPU_SRCS" ;;
+  esac
+}
+
 run_one() { # pkg variant flags...
   pkg=$1
   variant=$2
@@ -69,12 +82,16 @@ run_one() { # pkg variant flags...
   bin="$WORK/${pkg}_$variant"
   log="$bin.log"
   src="$ROOT/packages/$pkg/native"
+  extra=""
+  for f in $(srcs_for "$pkg"); do
+    extra="$extra $src/$f"
+  done
   runner=""
   if [ "$variant" = tsan ]; then
     runner=$TSAN_RUN
   fi
   # shellcheck disable=SC2046 # word-split flag lists on purpose
-  if $CC -std=c11 "$@" -Wall -Wextra -Werror $(defs_for "$pkg") "$src/pion_$pkg.c" "$src/pion_${pkg}_test.c" \
+  if $CC -std=c11 "$@" -Wall -Wextra -Werror $(defs_for "$pkg") "$src/pion_$pkg.c" $extra "$src/pion_${pkg}_test.c" \
     $(libs_for "$pkg") -o "$bin" >"$log" 2>&1 && $runner "$bin" >>"$log" 2>&1; then
     echo "ok   $pkg $variant: $(tail -n 1 "$log")"
   else

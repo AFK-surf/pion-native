@@ -1,0 +1,1502 @@
+/* Portable core of the GPU bridge: the generation-checked handle table, per-device locking,
+ * in-flight draining, descriptor parsing and every argument check, in front of one backend
+ * (`pion_gpu_backend.h`). See `pion_gpu.h` for the contract.
+ *
+ * Locking: `g_table_lock` guards the slot table (generations, kinds, owners, pins, closing
+ * flags) and is never taken while a device lock is held. A call validates and pins (`inflight`)
+ * every handle it uses in one `g_table_lock` hold, releases it, then runs the backend under the
+ * device's own lock, then unpins. Destroying an object sets `closing` under `g_table_lock`,
+ * waits on `g_cond` until its pins drain, frees the slot (generation bump: every copy of the
+ * handle is dead from then on; a slot whose generation reaches 2^47 - 1 is retired, never
+ * reused), and frees the backend object under the device lock, outside `g_table_lock`.
+ * Closing a device does the same for the device itself, then for every object it owns. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "pion_gpu_backend.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+typedef SRWLOCK pg_mutex;
+typedef CONDITION_VARIABLE pg_cond;
+#define PG_MUTEX_INITIALIZER SRWLOCK_INIT
+#define PG_COND_INITIALIZER CONDITION_VARIABLE_INIT
+static void pg_mutex_init(pg_mutex *m) { InitializeSRWLock(m); }
+static void pg_mutex_destroy(pg_mutex *m) { (void)m; }
+static void pg_lock(pg_mutex *m) { AcquireSRWLockExclusive(m); }
+static void pg_unlock(pg_mutex *m) { ReleaseSRWLockExclusive(m); }
+static void pg_wait(pg_cond *c, pg_mutex *m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
+static void pg_broadcast(pg_cond *c) { WakeAllConditionVariable(c); }
+#else
+#include <pthread.h>
+typedef pthread_mutex_t pg_mutex;
+typedef pthread_cond_t pg_cond;
+#define PG_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#define PG_COND_INITIALIZER PTHREAD_COND_INITIALIZER
+static void pg_mutex_init(pg_mutex *m) { pthread_mutex_init(m, NULL); }
+static void pg_mutex_destroy(pg_mutex *m) { pthread_mutex_destroy(m); }
+static void pg_lock(pg_mutex *m) { pthread_mutex_lock(m); }
+static void pg_unlock(pg_mutex *m) { pthread_mutex_unlock(m); }
+static void pg_wait(pg_cond *c, pg_mutex *m) { pthread_cond_wait(c, m); }
+static void pg_broadcast(pg_cond *c) { pthread_cond_broadcast(c); }
+#endif
+
+#define GEN_MAX ((1ULL << 47) - 1)
+
+enum { K_FREE = 0, K_DEVICE, K_BUFFER, K_TEXTURE, K_SAMPLER, K_RT, K_PIPELINE };
+
+typedef struct pg_device {
+  pg_mutex lock;
+  void *bk;
+  pgb_caps caps;
+} pg_device;
+
+typedef struct pg_buffer {
+  void *bk;
+  int usage;
+  int64_t size;
+  unsigned char *shadow; /* index buffers: CPU copy, for range checks */
+  uint32_t max_index;    /* largest index in the whole buffer */
+} pg_buffer;
+
+struct pg_rt;
+
+typedef struct pg_texture {
+  void *bk;
+  int w, h, fmt;
+  struct pg_rt *rt; /* non-NULL: a render target's color texture, owned by it */
+} pg_texture;
+
+typedef struct pg_sampler {
+  void *bk;
+} pg_sampler;
+
+typedef struct pg_rt {
+  void *bk;
+  int w, h, fmt, has_depth, samples;
+  pg_texture color;
+  int64_t view; /* the handle `pion_gpu_rt_texture` gave out (0: none); g_table_lock */
+} pg_rt;
+
+typedef struct pg_pipeline {
+  void *bk;
+  int color_format, has_depth, sample_count, stride, n_attrs;
+  int n_ub;
+  int ub_slot[PION_GPU_MAX_BINDING_SLOT + 1];
+  int64_t ub_min[PION_GPU_MAX_BINDING_SLOT + 1];
+  int n_tb;
+  int tb_tex[PION_GPU_MAX_TEXTURE_BINDINGS];
+  int tb_samp[PION_GPU_MAX_TEXTURE_BINDINGS];
+} pg_pipeline;
+
+typedef struct pg_slot {
+  uint64_t gen; /* generation of the live object, or of the last one (0: never used) */
+  uint32_t inflight;
+  uint32_t dev_slot; /* owning device (resources) */
+  uint64_t dev_gen;
+  void *obj;
+  unsigned char kind;
+  unsigned char closing;
+} pg_slot;
+
+static pg_mutex g_table_lock = PG_MUTEX_INITIALIZER;
+static pg_cond g_cond = PG_COND_INITIALIZER;
+static pg_slot g_slots[PION_GPU_MAX_SLOTS];
+static uint32_t g_free[PION_GPU_MAX_SLOTS];
+static uint32_t g_nfree;
+static uint32_t g_used; /* slots [0, g_used) have been handed out at least once */
+
+/* ------------------------------------------------------------------------------------------ */
+/* Helpers                                                                                      */
+/* ------------------------------------------------------------------------------------------ */
+
+char *pgb_strdup(const char *s) {
+  size_t n = strlen(s);
+  char *p = (char *)malloc(n + 1);
+  if (p) {
+    memcpy(p, s, n + 1);
+  }
+  return p;
+}
+
+void pgb_set_err(char **err, const char *msg) {
+  if (err && !*err && msg) {
+    *err = pgb_strdup(msg);
+  }
+}
+
+void pion_gpu_free(void *p) { free(p); }
+
+const char *pion_gpu_backend_name(void) { return pgb_backend_name(); }
+
+static int fail(char **err, int status, const char *msg) {
+  pgb_set_err(err, msg);
+  return status;
+}
+
+static int texel_bytes(int fmt) {
+  switch (fmt) {
+    case PION_GPU_FMT_RGBA8_UNORM:
+    case PION_GPU_FMT_RGBA8_UNORM_SRGB:
+    case PION_GPU_FMT_RG16_FLOAT:
+      return 4;
+    case PION_GPU_FMT_RGBA16_FLOAT:
+      return 8;
+    default:
+      return 0; /* depth formats and unknown values are not color formats */
+  }
+}
+
+static int is_float_fmt(int fmt) {
+  return fmt == PION_GPU_FMT_RG16_FLOAT || fmt == PION_GPU_FMT_RGBA16_FLOAT;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Slot table (all with g_table_lock held)                                                      */
+/* ------------------------------------------------------------------------------------------ */
+
+static int64_t make_handle(uint32_t idx) { return (int64_t)((g_slots[idx].gen << 16) | idx); }
+
+/* The live slot `h` names, if it is of `kind`, not closing, and (resources) owned by the
+ * device slot `dev_idx`; -1 otherwise. */
+static int64_t lookup_locked(int64_t h, int kind, int64_t dev_idx) {
+  if (h <= 0) {
+    return -1;
+  }
+  uint64_t u = (uint64_t)h;
+  uint32_t idx = (uint32_t)(u & 0xFFFFu);
+  uint64_t gen = u >> 16;
+  if (idx >= PION_GPU_MAX_SLOTS || gen == 0 || gen > GEN_MAX) {
+    return -1;
+  }
+  pg_slot *s = &g_slots[idx];
+  if (s->kind != kind || s->gen != gen || s->closing) {
+    return -1;
+  }
+  if (kind != K_DEVICE) {
+    if (dev_idx < 0 || s->dev_slot != (uint32_t)dev_idx || s->dev_gen != g_slots[dev_idx].gen) {
+      return -1;
+    }
+  }
+  return idx;
+}
+
+/* The slot `h` names while that object lives (closing or not); -1 otherwise. */
+static int64_t slot_of_locked(int64_t h, int kind) {
+  if (h <= 0) {
+    return -1;
+  }
+  uint64_t u = (uint64_t)h;
+  uint32_t idx = (uint32_t)(u & 0xFFFFu);
+  uint64_t gen = u >> 16;
+  if (idx >= PION_GPU_MAX_SLOTS || g_slots[idx].kind != kind || g_slots[idx].gen != gen) {
+    return -1;
+  }
+  return idx;
+}
+
+static int64_t alloc_slot_locked(int kind, void *obj, uint32_t dev_idx) {
+  uint32_t idx;
+  if (g_nfree > 0) {
+    idx = g_free[--g_nfree];
+  } else if (g_used < PION_GPU_MAX_SLOTS) {
+    idx = g_used++;
+  } else {
+    return -1;
+  }
+  pg_slot *s = &g_slots[idx];
+  s->gen += 1; /* free slots always have gen < GEN_MAX */
+  s->kind = (unsigned char)kind;
+  s->closing = 0;
+  s->inflight = 0;
+  s->obj = obj;
+  if (kind == K_DEVICE) {
+    s->dev_slot = idx;
+    s->dev_gen = s->gen;
+  } else {
+    s->dev_slot = dev_idx;
+    s->dev_gen = g_slots[dev_idx].gen;
+  }
+  return make_handle(idx);
+}
+
+static void free_slot_locked(uint32_t idx) {
+  pg_slot *s = &g_slots[idx];
+  s->kind = K_FREE;
+  s->closing = 0;
+  s->inflight = 0;
+  s->obj = NULL;
+  if (s->gen < GEN_MAX) {
+    g_free[g_nfree++] = idx;
+  } /* else retired: the slot is never handed out again */
+}
+
+static void unpin_locked(uint32_t idx) {
+  pg_slot *s = &g_slots[idx];
+  s->inflight -= 1;
+  if (s->inflight == 0 && s->closing) {
+    pg_broadcast(&g_cond);
+  }
+}
+
+static void unpin(uint32_t idx) {
+  pg_lock(&g_table_lock);
+  unpin_locked(idx);
+  pg_unlock(&g_table_lock);
+}
+
+static void drain_locked(uint32_t idx) {
+  while (g_slots[idx].inflight > 0) {
+    pg_wait(&g_cond, &g_table_lock);
+  }
+}
+
+/* Pins the device `dev` (validated): its slot index, or -1. */
+static int64_t pin_device(int64_t dev) {
+  pg_lock(&g_table_lock);
+  int64_t idx = lookup_locked(dev, K_DEVICE, -1);
+  if (idx >= 0) {
+    g_slots[idx].inflight += 1;
+  }
+  pg_unlock(&g_table_lock);
+  return idx;
+}
+
+/* Pins the device and one of its objects in one hold. */
+static int pin_pair(int64_t dev, int64_t h, int kind, uint32_t *di, uint32_t *oi) {
+  pg_lock(&g_table_lock);
+  int64_t d = lookup_locked(dev, K_DEVICE, -1);
+  int64_t o = d >= 0 ? lookup_locked(h, kind, d) : -1;
+  if (o < 0) {
+    pg_unlock(&g_table_lock);
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  g_slots[d].inflight += 1;
+  g_slots[o].inflight += 1;
+  *di = (uint32_t)d;
+  *oi = (uint32_t)o;
+  pg_unlock(&g_table_lock);
+  return PION_GPU_OK;
+}
+
+static void unpin_pair(uint32_t di, uint32_t oi) {
+  pg_lock(&g_table_lock);
+  unpin_locked(oi);
+  unpin_locked(di);
+  pg_unlock(&g_table_lock);
+}
+
+static pg_device *device_obj(uint32_t di) { return (pg_device *)g_slots[di].obj; }
+
+/* Registers a new object of the pinned device `di`. */
+static int64_t register_obj(uint32_t di, int kind, void *obj) {
+  pg_lock(&g_table_lock);
+  int64_t h = alloc_slot_locked(kind, obj, di);
+  pg_unlock(&g_table_lock);
+  return h;
+}
+
+/* Runs with the device lock held and the backend entered. */
+static int dev_enter(pg_device *d) {
+  pg_lock(&d->lock);
+  int rc = pgb_enter(d->bk);
+  if (rc != PION_GPU_OK) {
+    pg_unlock(&d->lock);
+  }
+  return rc;
+}
+
+static void dev_leave(pg_device *d) {
+  pgb_leave(d->bk);
+  pg_unlock(&d->lock);
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Object teardown (outside g_table_lock)                                                       */
+/* ------------------------------------------------------------------------------------------ */
+
+static void free_obj(pg_device *d, int kind, void *obj) {
+  switch (kind) {
+    case K_BUFFER: {
+      pg_buffer *b = (pg_buffer *)obj;
+      pgb_buffer_free(d->bk, b->bk);
+      free(b->shadow);
+      free(b);
+      break;
+    }
+    case K_TEXTURE: {
+      pg_texture *t = (pg_texture *)obj;
+      if (!t->rt) {
+        pgb_texture_free(d->bk, t->bk);
+        free(t);
+      }
+      break;
+    }
+    case K_SAMPLER: {
+      pg_sampler *s = (pg_sampler *)obj;
+      pgb_sampler_free(d->bk, s->bk);
+      free(s);
+      break;
+    }
+    case K_RT: {
+      pg_rt *r = (pg_rt *)obj;
+      pgb_rt_free(d->bk, r->bk);
+      free(r);
+      break;
+    }
+    case K_PIPELINE: {
+      pg_pipeline *p = (pg_pipeline *)obj;
+      pgb_pipeline_free(d->bk, p->bk);
+      free(p);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+/* Frees an object the caller created but could not register (device lock not held). */
+static void discard_obj(pg_device *d, int kind, void *obj) {
+  pg_lock(&d->lock);
+  int entered = pgb_enter(d->bk) == PION_GPU_OK;
+  free_obj(d, kind, obj);
+  if (entered) {
+    pgb_leave(d->bk);
+  }
+  pg_unlock(&d->lock);
+}
+
+static void destroy_obj(int64_t dev, int64_t h, int kind) {
+  pg_lock(&g_table_lock);
+  int64_t d = lookup_locked(dev, K_DEVICE, -1);
+  int64_t o = d >= 0 ? lookup_locked(h, kind, d) : -1;
+  if (o < 0) {
+    pg_unlock(&g_table_lock);
+    return; /* closed, stale, foreign or already being destroyed: nothing to do */
+  }
+  pg_slot *s = &g_slots[o];
+  g_slots[d].inflight += 1;
+  s->closing = 1;
+  void *obj = s->obj;
+  if (kind == K_TEXTURE && ((pg_texture *)obj)->rt) {
+    /* A render target's texture handle: drop the handle only. The render target cannot be
+     * freed meanwhile: its destroy waits for this slot to be freed (below), and we pin the
+     * device. */
+    pg_rt *r = ((pg_texture *)obj)->rt;
+    drain_locked((uint32_t)o);
+    if (r->view == h) {
+      r->view = 0;
+    }
+    free_slot_locked((uint32_t)o);
+    pg_broadcast(&g_cond);
+    unpin_locked((uint32_t)d);
+    pg_unlock(&g_table_lock);
+    return;
+  }
+  if (kind == K_RT) {
+    pg_rt *r = (pg_rt *)obj;
+    int64_t v = slot_of_locked(r->view, K_TEXTURE);
+    if (v >= 0 && !g_slots[v].closing) {
+      g_slots[v].closing = 1;
+      drain_locked((uint32_t)v);
+      free_slot_locked((uint32_t)v);
+    } else {
+      /* Being dropped by `pion_gpu_texture_destroy` on another thread: wait until it is. */
+      while (v >= 0 && r->view != 0 && slot_of_locked(r->view, K_TEXTURE) == v) {
+        pg_wait(&g_cond, &g_table_lock);
+      }
+    }
+    r->view = 0;
+  }
+  drain_locked((uint32_t)o);
+  free_slot_locked((uint32_t)o);
+  pg_device *dv = device_obj((uint32_t)d);
+  pg_unlock(&g_table_lock);
+  discard_obj(dv, kind, obj);
+  unpin((uint32_t)d);
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Device                                                                                       */
+/* ------------------------------------------------------------------------------------------ */
+
+int64_t pion_gpu_device_new(char **err) {
+  pg_device *d = (pg_device *)calloc(1, sizeof *d);
+  if (!d) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  int rc = pgb_device_new(&d->bk, &d->caps, err);
+  if (rc != PION_GPU_OK) {
+    free(d);
+    return rc;
+  }
+  if (d->caps.max_texture_dim <= 0 || d->caps.max_texture_dim > PION_GPU_MAX_TEXTURE_DIM) {
+    d->caps.max_texture_dim = PION_GPU_MAX_TEXTURE_DIM;
+  }
+  pg_mutex_init(&d->lock);
+  pg_lock(&g_table_lock);
+  int64_t h = alloc_slot_locked(K_DEVICE, d, 0);
+  pg_unlock(&g_table_lock);
+  if (h < 0) {
+    pgb_device_free(d->bk);
+    pg_mutex_destroy(&d->lock);
+    free(d);
+    return fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+  return h;
+}
+
+/* Objects freed per device-lock hold by `pion_gpu_device_close` (on the stack). */
+#define PG_CLOSE_BATCH 64
+
+typedef struct pg_dead {
+  int kind;
+  void *obj;
+} pg_dead;
+
+void pion_gpu_device_close(int64_t dev) {
+  pg_lock(&g_table_lock);
+  int64_t d = lookup_locked(dev, K_DEVICE, -1);
+  if (d < 0) {
+    pg_unlock(&g_table_lock);
+    return;
+  }
+  g_slots[d].closing = 1;
+  drain_locked((uint32_t)d);
+  pg_device *dv = device_obj((uint32_t)d);
+  const uint64_t dgen = g_slots[d].gen;
+  pg_unlock(&g_table_lock);
+  /* No call holds the device any more and none can pin it (it is closing), so none can reach
+   * its objects either. Free them in fixed-size batches, no heap allocation: each batch is taken
+   * off the table under `g_table_lock`, then freed under the device lock outside it. Render
+   * targets go last (their color textures may be referenced by texture slots). A freed slot is
+   * never handed to this device again, so each pass resumes its scan where the last batch
+   * stopped. */
+  for (int pass = 0; pass < 2; pass++) {
+    uint32_t i = 0;
+    for (;;) {
+      pg_dead batch[PG_CLOSE_BATCH];
+      uint32_t k = 0;
+      pg_lock(&g_table_lock);
+      for (; i < g_used && k < PG_CLOSE_BATCH; i++) {
+        pg_slot *s = &g_slots[i];
+        if (s->kind == K_FREE || s->kind == K_DEVICE || s->dev_slot != (uint32_t)d ||
+            s->dev_gen != dgen || (pass == 0) == (s->kind == K_RT)) {
+          continue;
+        }
+        batch[k].kind = s->kind;
+        batch[k].obj = s->obj;
+        k++;
+        free_slot_locked(i);
+      }
+      pg_unlock(&g_table_lock);
+      if (k == 0) {
+        break;
+      }
+      pg_lock(&dv->lock);
+      int entered = pgb_enter(dv->bk) == PION_GPU_OK;
+      for (uint32_t j = 0; j < k; j++) {
+        free_obj(dv, batch[j].kind, batch[j].obj);
+      }
+      if (entered) {
+        pgb_leave(dv->bk);
+      }
+      pg_unlock(&dv->lock);
+    }
+  }
+  pg_lock(&g_table_lock);
+  free_slot_locked((uint32_t)d);
+  pg_unlock(&g_table_lock);
+  pgb_device_free(dv->bk);
+  pg_mutex_destroy(&dv->lock);
+  free(dv);
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Buffers                                                                                      */
+/* ------------------------------------------------------------------------------------------ */
+
+static int index_size(int usage) {
+  return usage == PION_GPU_BUF_INDEX16 ? 2 : usage == PION_GPU_BUF_INDEX32 ? 4 : 0;
+}
+
+static uint32_t read_index(const unsigned char *p, int isz, int64_t i) {
+  if (isz == 2) {
+    return (uint32_t)p[i * 2] | ((uint32_t)p[i * 2 + 1] << 8);
+  }
+  return (uint32_t)p[i * 4] | ((uint32_t)p[i * 4 + 1] << 8) | ((uint32_t)p[i * 4 + 2] << 16) |
+         ((uint32_t)p[i * 4 + 3] << 24);
+}
+
+static uint32_t max_index_of(const unsigned char *p, int isz, int64_t first, int64_t count) {
+  uint32_t m = 0;
+  for (int64_t i = first; i < first + count; i++) {
+    uint32_t v = read_index(p, isz, i);
+    if (v > m) {
+      m = v;
+    }
+  }
+  return m;
+}
+
+int64_t pion_gpu_buffer_new(int64_t dev, int usage, const void *data, int64_t len, char **err) {
+  if (usage < PION_GPU_BUF_VERTEX || usage > PION_GPU_BUF_UNIFORM) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "unknown buffer usage");
+  }
+  if (len <= 0 || len > PION_GPU_MAX_BUFFER_BYTES || !data) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "buffer size must be 1..256 MiB with data");
+  }
+  int isz = index_size(usage);
+  if (isz && len % isz != 0) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "index buffer size is not a multiple of the index size");
+  }
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  pg_buffer *b = (pg_buffer *)calloc(1, sizeof *b);
+  int64_t rc = PION_GPU_E_OUT_OF_MEMORY;
+  if (!b) {
+    goto out;
+  }
+  b->usage = usage;
+  b->size = len;
+  if (isz) {
+    b->shadow = (unsigned char *)malloc((size_t)len);
+    if (!b->shadow) {
+      free(b);
+      goto out;
+    }
+    memcpy(b->shadow, data, (size_t)len);
+    b->max_index = max_index_of(b->shadow, isz, 0, len / isz);
+  }
+  rc = dev_enter(d);
+  if (rc != PION_GPU_OK) {
+    free(b->shadow);
+    free(b);
+    goto out;
+  }
+  rc = pgb_buffer_new(d->bk, usage, data, (size_t)len, &b->bk);
+  dev_leave(d);
+  if (rc != PION_GPU_OK) {
+    free(b->shadow);
+    free(b);
+    goto out;
+  }
+  rc = register_obj((uint32_t)di, K_BUFFER, b);
+  if (rc < 0) {
+    discard_obj(d, K_BUFFER, b);
+    rc = fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+out:
+  unpin((uint32_t)di);
+  return rc;
+}
+
+int pion_gpu_buffer_update(int64_t dev, int64_t buf, int64_t offset, const void *data, int64_t len,
+                           char **err) {
+  uint32_t di, bi;
+  if (pin_pair(dev, buf, K_BUFFER, &di, &bi) != PION_GPU_OK) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj(di);
+  pg_buffer *b = (pg_buffer *)g_slots[bi].obj; /* pinned: stays valid */
+  int rc = PION_GPU_OK;
+  int isz = index_size(b->usage);
+  if (offset < 0 || len < 0 || offset > b->size || len > b->size - offset || (len > 0 && !data)) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "update range is outside the buffer");
+  } else if (isz && (offset % isz != 0 || len % isz != 0)) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "index buffer update is not index-aligned");
+  } else if (len > 0) {
+    rc = dev_enter(d);
+    if (rc == PION_GPU_OK) {
+      rc = pgb_buffer_write(d->bk, b->bk, (size_t)offset, data, (size_t)len);
+      if (rc == PION_GPU_OK && isz) {
+        memcpy(b->shadow + offset, data, (size_t)len);
+        b->max_index = max_index_of(b->shadow, isz, 0, b->size / isz);
+      }
+      dev_leave(d);
+    }
+  }
+  unpin_pair(di, bi);
+  return rc;
+}
+
+void pion_gpu_buffer_destroy(int64_t dev, int64_t buf) { destroy_obj(dev, buf, K_BUFFER); }
+
+/* ------------------------------------------------------------------------------------------ */
+/* Textures and samplers                                                                        */
+/* ------------------------------------------------------------------------------------------ */
+
+int64_t pion_gpu_texture_new(int64_t dev, int w, int h, int fmt, int mipmaps, const void *data,
+                             int64_t len, char **err) {
+  int bpp = texel_bytes(fmt);
+  if (bpp == 0) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "texture format must be a color format");
+  }
+  if (w <= 0 || h <= 0 || w > PION_GPU_MAX_TEXTURE_DIM || h > PION_GPU_MAX_TEXTURE_DIM) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "texture size must be 1..16384");
+  }
+  int64_t need = (int64_t)w * h * bpp;
+  if (len != 0 && (len != need || !data)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "texture data must be empty or exactly w * h * texel bytes");
+  }
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  int64_t rc;
+  if (w > d->caps.max_texture_dim || h > d->caps.max_texture_dim) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "texture size exceeds the device limit");
+    goto out;
+  }
+  pg_texture *t = (pg_texture *)calloc(1, sizeof *t);
+  if (!t) {
+    rc = PION_GPU_E_OUT_OF_MEMORY;
+    goto out;
+  }
+  t->w = w;
+  t->h = h;
+  t->fmt = fmt;
+  rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_texture_new(d->bk, w, h, fmt, mipmaps != 0, len ? data : NULL, &t->bk, err);
+    dev_leave(d);
+  }
+  if (rc != PION_GPU_OK) {
+    free(t);
+    goto out;
+  }
+  rc = register_obj((uint32_t)di, K_TEXTURE, t);
+  if (rc < 0) {
+    discard_obj(d, K_TEXTURE, t);
+    rc = fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+out:
+  unpin((uint32_t)di);
+  return rc;
+}
+
+void pion_gpu_texture_destroy(int64_t dev, int64_t tex) { destroy_obj(dev, tex, K_TEXTURE); }
+
+int64_t pion_gpu_sampler_new(int64_t dev, int wrap_s, int wrap_t, int mag, int min, int compare,
+                             char **err) {
+  if (wrap_s < 0 || wrap_s > PION_GPU_ADDR_MIRROR || wrap_t < 0 || wrap_t > PION_GPU_ADDR_MIRROR) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "unknown address mode");
+  }
+  if (mag < 0 || mag > PION_GPU_FILTER_LINEAR) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "mag_filter must be Nearest or Linear");
+  }
+  if (min < 0 || min > PION_GPU_FILTER_LINEAR_MIPMAP_LINEAR) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "unknown min_filter");
+  }
+  if (compare < PION_GPU_CMP_NONE || compare > PION_GPU_CMP_ALWAYS) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "unknown compare function");
+  }
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  int64_t rc;
+  pg_sampler *s = (pg_sampler *)calloc(1, sizeof *s);
+  if (!s) {
+    rc = PION_GPU_E_OUT_OF_MEMORY;
+    goto out;
+  }
+  pgb_sampler_desc sd = {wrap_s, wrap_t, mag, min, compare};
+  rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_sampler_new(d->bk, &sd, &s->bk);
+    dev_leave(d);
+  }
+  if (rc != PION_GPU_OK) {
+    free(s);
+    goto out;
+  }
+  rc = register_obj((uint32_t)di, K_SAMPLER, s);
+  if (rc < 0) {
+    discard_obj(d, K_SAMPLER, s);
+    rc = fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+out:
+  unpin((uint32_t)di);
+  return rc;
+}
+
+void pion_gpu_sampler_destroy(int64_t dev, int64_t samp) { destroy_obj(dev, samp, K_SAMPLER); }
+
+/* ------------------------------------------------------------------------------------------ */
+/* Render targets                                                                               */
+/* ------------------------------------------------------------------------------------------ */
+
+int64_t pion_gpu_rt_new(int64_t dev, int w, int h, int color_fmt, int has_depth, int samples,
+                        char **err) {
+  if (texel_bytes(color_fmt) == 0) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "render target color format must be a color format");
+  }
+  if (w <= 0 || h <= 0 || w > PION_GPU_MAX_TEXTURE_DIM || h > PION_GPU_MAX_TEXTURE_DIM) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "render target size must be 1..16384");
+  }
+  if (samples != 1 && samples != 4) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "sample_count must be 1 or 4");
+  }
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  int64_t rc;
+  if (w > d->caps.max_texture_dim || h > d->caps.max_texture_dim) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "render target size exceeds the device limit");
+    goto out;
+  }
+  if (is_float_fmt(color_fmt) && (!d->caps.float_targets || (samples > 1 && !d->caps.float_msaa))) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "float render targets are not supported by this device");
+    goto out;
+  }
+  pg_rt *r = (pg_rt *)calloc(1, sizeof *r);
+  if (!r) {
+    rc = PION_GPU_E_OUT_OF_MEMORY;
+    goto out;
+  }
+  r->w = w;
+  r->h = h;
+  r->fmt = color_fmt;
+  r->has_depth = has_depth != 0;
+  r->samples = samples;
+  r->color.w = w;
+  r->color.h = h;
+  r->color.fmt = color_fmt;
+  r->color.rt = r;
+  rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_rt_new(d->bk, w, h, color_fmt, r->has_depth, samples, &r->bk, &r->color.bk, err);
+    dev_leave(d);
+  }
+  if (rc != PION_GPU_OK) {
+    free(r);
+    goto out;
+  }
+  rc = register_obj((uint32_t)di, K_RT, r);
+  if (rc < 0) {
+    discard_obj(d, K_RT, r);
+    rc = fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+out:
+  unpin((uint32_t)di);
+  return rc;
+}
+
+int64_t pion_gpu_rt_texture(int64_t dev, int64_t rt, char **err) {
+  pg_lock(&g_table_lock);
+  int64_t d = lookup_locked(dev, K_DEVICE, -1);
+  int64_t o = d >= 0 ? lookup_locked(rt, K_RT, d) : -1;
+  if (o < 0) {
+    pg_unlock(&g_table_lock);
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_rt *r = (pg_rt *)g_slots[o].obj;
+  int64_t h = r->view;
+  if (h == 0 || lookup_locked(h, K_TEXTURE, d) < 0) {
+    h = alloc_slot_locked(K_TEXTURE, &r->color, (uint32_t)d);
+    r->view = h > 0 ? h : 0;
+  }
+  pg_unlock(&g_table_lock);
+  if (h < 0) {
+    return fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+  return h;
+}
+
+int pion_gpu_rt_size(int64_t dev, int64_t rt, int64_t *out) {
+  pg_lock(&g_table_lock);
+  int64_t d = lookup_locked(dev, K_DEVICE, -1);
+  int64_t o = d >= 0 ? lookup_locked(rt, K_RT, d) : -1;
+  if (o >= 0 && out) {
+    pg_rt *r = (pg_rt *)g_slots[o].obj;
+    out[0] = r->w;
+    out[1] = r->h;
+  }
+  pg_unlock(&g_table_lock);
+  return o >= 0 ? PION_GPU_OK : PION_GPU_E_INVALID_HANDLE;
+}
+
+void pion_gpu_rt_destroy(int64_t dev, int64_t rt) { destroy_obj(dev, rt, K_RT); }
+
+/* ------------------------------------------------------------------------------------------ */
+/* Descriptor reader                                                                            */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef struct rd {
+  const unsigned char *p;
+  int64_t len, pos;
+  int bad;
+} rd;
+
+static int32_t rd_i32(rd *r) {
+  if (r->bad || r->len - r->pos < 4) {
+    r->bad = 1;
+    return 0;
+  }
+  const unsigned char *q = r->p + r->pos;
+  r->pos += 4;
+  return (int32_t)((uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) |
+                   ((uint32_t)q[3] << 24));
+}
+
+static int64_t rd_i64(rd *r) {
+  uint32_t lo = (uint32_t)rd_i32(r);
+  uint32_t hi = (uint32_t)rd_i32(r);
+  return (int64_t)(((uint64_t)hi << 32) | lo);
+}
+
+static float rd_f32(rd *r) {
+  uint32_t u = (uint32_t)rd_i32(r);
+  float f;
+  memcpy(&f, &u, sizeof f);
+  return f;
+}
+
+/* A length-prefixed string copied with a NUL (no embedded NUL); NULL on error. */
+static char *rd_str(rd *r, int64_t max) {
+  int32_t n = rd_i32(r);
+  if (r->bad || n < 0 || n > max || r->len - r->pos < n) {
+    r->bad = 1;
+    return NULL;
+  }
+  if (memchr(r->p + r->pos, 0, (size_t)n)) {
+    r->bad = 1;
+    return NULL;
+  }
+  char *s = (char *)malloc((size_t)n + 1);
+  if (!s) {
+    r->bad = 2;
+    return NULL;
+  }
+  memcpy(s, r->p + r->pos, (size_t)n);
+  s[n] = 0;
+  r->pos += n;
+  return s;
+}
+
+static int is_ident(const char *s) {
+  if (!s || !s[0] || strlen(s) > 255) {
+    return 0;
+  }
+  for (const char *c = s; *c; c++) {
+    int ok = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '_' ||
+             (c != s && *c >= '0' && *c <= '9') || (c != s && (*c == '.' || *c == '[' || *c == ']'));
+    if (!ok) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int in_range(int v, int lo, int hi) { return v >= lo && v <= hi; }
+
+static int vf_bytes(int f) {
+  switch (f) {
+    case PION_GPU_VF_FLOAT32:
+    case PION_GPU_VF_UINT32:
+      return 4;
+    case PION_GPU_VF_FLOAT32X2:
+      return 8;
+    case PION_GPU_VF_FLOAT32X3:
+      return 12;
+    case PION_GPU_VF_FLOAT32X4:
+      return 16;
+    default:
+      return 0;
+  }
+}
+
+static void free_pipeline_desc(pgb_pipeline_desc *pd) {
+  free((void *)pd->glsl_vertex);
+  free((void *)pd->glsl_fragment);
+  free((void *)pd->msl_source);
+  free((void *)pd->msl_vertex_entry);
+  free((void *)pd->msl_fragment_entry);
+  for (int i = 0; i < pd->n_uniform_blocks; i++) {
+    free((void *)pd->uniform_blocks[i].name);
+  }
+  for (int i = 0; i < pd->n_texture_bindings; i++) {
+    free((void *)pd->texture_bindings[i].name);
+  }
+}
+
+/* Parses and validates a serialized PipelineDesc. */
+static int parse_pipeline(const void *data, int64_t len, pgb_pipeline_desc *pd, char **err) {
+  memset(pd, 0, sizeof *pd);
+  rd r = {(const unsigned char *)data, len, 0, 0};
+  const int64_t src_max = 16LL << 20;
+  pd->glsl_vertex = rd_str(&r, src_max);
+  pd->glsl_fragment = rd_str(&r, src_max);
+  pd->msl_source = rd_str(&r, src_max);
+  pd->msl_vertex_entry = rd_str(&r, 255);
+  pd->msl_fragment_entry = rd_str(&r, 255);
+  int nub = rd_i32(&r);
+  if (r.bad || !in_range(nub, 0, PION_GPU_MAX_BINDING_SLOT + 1)) {
+    goto bad;
+  }
+  for (int i = 0; i < nub; i++) {
+    pgb_name_slot *u = &pd->uniform_blocks[i];
+    u->slot = rd_i32(&r);
+    u->name = rd_str(&r, 255);
+    pd->n_uniform_blocks = i + 1;
+    if (r.bad || !in_range(u->slot, 0, PION_GPU_MAX_BINDING_SLOT) || !is_ident(u->name)) {
+      goto bad;
+    }
+    for (int j = 0; j < i; j++) {
+      if (pd->uniform_blocks[j].slot == u->slot || !strcmp(pd->uniform_blocks[j].name, u->name)) {
+        goto bad;
+      }
+    }
+  }
+  int ntb = rd_i32(&r);
+  if (r.bad || !in_range(ntb, 0, PION_GPU_MAX_TEXTURE_BINDINGS)) {
+    goto bad;
+  }
+  for (int i = 0; i < ntb; i++) {
+    pgb_name_slot *t = &pd->texture_bindings[i];
+    t->slot = rd_i32(&r);
+    t->slot2 = rd_i32(&r);
+    t->name = rd_str(&r, 255);
+    pd->n_texture_bindings = i + 1;
+    if (r.bad || !in_range(t->slot, 0, PION_GPU_MAX_BINDING_SLOT) ||
+        !in_range(t->slot2, 0, PION_GPU_MAX_BINDING_SLOT) || !is_ident(t->name)) {
+      goto bad;
+    }
+    for (int j = 0; j < i; j++) {
+      if (!strcmp(pd->texture_bindings[j].name, t->name) ||
+          (pd->texture_bindings[j].slot == t->slot && pd->texture_bindings[j].slot2 == t->slot2)) {
+        goto bad;
+      }
+    }
+  }
+  pd->stride = rd_i32(&r);
+  int na = rd_i32(&r);
+  if (r.bad || !in_range(na, 0, PION_GPU_MAX_ATTRS)) {
+    goto bad;
+  }
+  if (na > 0 && (!in_range(pd->stride, 4, PION_GPU_MAX_STRIDE) || pd->stride % 4 != 0)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex stride must be a multiple of 4 in 4..2048");
+  }
+  for (int i = 0; i < na; i++) {
+    pgb_attr *a = &pd->attrs[i];
+    a->location = rd_i32(&r);
+    a->format = rd_i32(&r);
+    a->offset = rd_i32(&r);
+    pd->n_attrs = i + 1;
+    int sz = vf_bytes(a->format);
+    if (r.bad || !in_range(a->location, 0, PION_GPU_MAX_ATTRS - 1) || sz == 0 || a->offset < 0 ||
+        a->offset % 4 != 0 || a->offset > pd->stride - sz) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex attribute out of range of the stride");
+    }
+    for (int j = 0; j < i; j++) {
+      if (pd->attrs[j].location == a->location) {
+        return fail(err, PION_GPU_E_INVALID_ARGUMENT, "duplicate vertex attribute location");
+      }
+    }
+  }
+  pd->color_format = rd_i32(&r);
+  pd->has_depth = rd_i32(&r);
+  pd->sample_count = rd_i32(&r);
+  pd->topology = rd_i32(&r);
+  pd->cull_mode = rd_i32(&r);
+  pd->front_face = rd_i32(&r);
+  pd->depth_test = rd_i32(&r);
+  pd->depth_write = rd_i32(&r);
+  pd->depth_compare = rd_i32(&r);
+  pd->blend_enabled = rd_i32(&r);
+  pd->src_rgb = rd_i32(&r);
+  pd->dst_rgb = rd_i32(&r);
+  pd->op_rgb = rd_i32(&r);
+  pd->src_alpha = rd_i32(&r);
+  pd->dst_alpha = rd_i32(&r);
+  pd->op_alpha = rd_i32(&r);
+  if (r.bad || r.pos != r.len) {
+    goto bad;
+  }
+  if (texel_bytes(pd->color_format) == 0) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "pipeline color format must be a color format");
+  }
+  if (!in_range(pd->has_depth, 0, 1) || (pd->sample_count != 1 && pd->sample_count != 4) ||
+      !in_range(pd->topology, 0, 2) || !in_range(pd->cull_mode, 0, 2) ||
+      !in_range(pd->front_face, 0, 1) || !in_range(pd->depth_test, 0, 1) ||
+      !in_range(pd->depth_write, 0, 1) || !in_range(pd->depth_compare, 0, 8) ||
+      !in_range(pd->blend_enabled, 0, 1) || !in_range(pd->src_rgb, 0, 9) ||
+      !in_range(pd->dst_rgb, 0, 9) || !in_range(pd->src_alpha, 0, 9) ||
+      !in_range(pd->dst_alpha, 0, 9) || !in_range(pd->op_rgb, 0, 4) || !in_range(pd->op_alpha, 0, 4)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "pipeline state value out of range");
+  }
+  if (pd->depth_test && pd->depth_compare == PION_GPU_CMP_NONE) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "depth test needs a compare function");
+  }
+  if (!pd->has_depth) {
+    pd->depth_test = 0;
+    pd->depth_write = 0;
+  }
+  return PION_GPU_OK;
+bad:
+  if (r.bad == 2) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline descriptor");
+}
+
+int64_t pion_gpu_pipeline_new(int64_t dev, const void *desc, int64_t len, char **err) {
+  if (!desc || len <= 0 || len > PION_GPU_MAX_DESC_BYTES) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline descriptor");
+  }
+  pgb_pipeline_desc pd;
+  int64_t rc = parse_pipeline(desc, len, &pd, err);
+  if (rc != PION_GPU_OK) {
+    free_pipeline_desc(&pd);
+    return rc;
+  }
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    free_pipeline_desc(&pd);
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  pg_pipeline *p = (pg_pipeline *)calloc(1, sizeof *p);
+  if (!p) {
+    rc = PION_GPU_E_OUT_OF_MEMORY;
+    goto out;
+  }
+  if (is_float_fmt(pd.color_format) &&
+      (!d->caps.float_targets || (pd.sample_count > 1 && !d->caps.float_msaa))) {
+    free(p);
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "float render targets are not supported by this device");
+    goto out;
+  }
+  p->color_format = pd.color_format;
+  p->has_depth = pd.has_depth;
+  p->sample_count = pd.sample_count;
+  p->stride = pd.stride;
+  p->n_attrs = pd.n_attrs;
+  p->n_ub = pd.n_uniform_blocks;
+  for (int i = 0; i < pd.n_uniform_blocks; i++) {
+    p->ub_slot[i] = pd.uniform_blocks[i].slot;
+  }
+  p->n_tb = pd.n_texture_bindings;
+  for (int i = 0; i < pd.n_texture_bindings; i++) {
+    p->tb_tex[i] = pd.texture_bindings[i].slot;
+    p->tb_samp[i] = pd.texture_bindings[i].slot2;
+  }
+  rc = dev_enter(d);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_pipeline_new(d->bk, &pd, &p->bk, p->ub_min, err);
+    dev_leave(d);
+  }
+  if (rc != PION_GPU_OK) {
+    free(p);
+    goto out;
+  }
+  rc = register_obj((uint32_t)di, K_PIPELINE, p);
+  if (rc < 0) {
+    discard_obj(d, K_PIPELINE, p);
+    rc = fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+out:
+  free_pipeline_desc(&pd);
+  unpin((uint32_t)di);
+  return rc;
+}
+
+void pion_gpu_pipeline_destroy(int64_t dev, int64_t pipe) { destroy_obj(dev, pipe, K_PIPELINE); }
+
+/* ------------------------------------------------------------------------------------------ */
+/* Render pass                                                                                  */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef struct raw_draw {
+  int64_t pipe, vb, ib;
+  int index_u32, count, first;
+  int n_u;
+  int u_slot[PION_GPU_MAX_BINDING_SLOT + 1];
+  int64_t u_buf[PION_GPU_MAX_BINDING_SLOT + 1];
+  int n_t;
+  int t_slot[PION_GPU_MAX_TEXTURE_BINDINGS], s_slot[PION_GPU_MAX_TEXTURE_BINDINGS];
+  int64_t t_tex[PION_GPU_MAX_TEXTURE_BINDINGS], t_samp[PION_GPU_MAX_TEXTURE_BINDINGS];
+  int has_sc, sx, sy, sw, sh;
+} raw_draw;
+
+typedef struct pass_state {
+  pgb_pass pass;
+  int n;
+  raw_draw *raw;
+  pgb_draw *draws;
+  uint32_t *pins;
+  int64_t npins;
+} pass_state;
+
+static int parse_pass(const void *data, int64_t len, pass_state *ps, char **err) {
+  rd r = {(const unsigned char *)data, len, 0, 0};
+  pgb_pass *p = &ps->pass;
+  p->has_clear_color = rd_i32(&r);
+  for (int i = 0; i < 4; i++) {
+    p->clear_color[i] = rd_f32(&r);
+  }
+  p->has_clear_depth = rd_i32(&r);
+  p->clear_depth = rd_f32(&r);
+  p->vx = rd_i32(&r);
+  p->vy = rd_i32(&r);
+  p->vw = rd_i32(&r);
+  p->vh = rd_i32(&r);
+  int n = rd_i32(&r);
+  if (r.bad || !in_range(p->has_clear_color, 0, 1) || !in_range(p->has_clear_depth, 0, 1) ||
+      !in_range(n, 0, PION_GPU_MAX_DRAWS)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed render pass descriptor");
+  }
+  for (int i = 0; i < 4; i++) {
+    if (!isfinite(p->clear_color[i])) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "clear color must be finite");
+    }
+  }
+  if (!isfinite(p->clear_depth) || p->clear_depth < 0.0f || p->clear_depth > 1.0f) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "clear depth must be in 0..1");
+  }
+  /* Every draw record is at least 52 bytes: refuse counts the input cannot hold before
+   * allocating for them. */
+  if ((int64_t)n * 52 > len - r.pos) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed render pass descriptor");
+  }
+  ps->n = n;
+  if (n == 0) {
+    return r.pos == r.len ? PION_GPU_OK
+                          : fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed render pass descriptor");
+  }
+  ps->raw = (raw_draw *)calloc((size_t)n, sizeof *ps->raw);
+  ps->draws = (pgb_draw *)calloc((size_t)n, sizeof *ps->draws);
+  if (!ps->raw || !ps->draws) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  int64_t npins = 0;
+  for (int i = 0; i < n; i++) {
+    raw_draw *d = &ps->raw[i];
+    d->pipe = rd_i64(&r);
+    d->vb = rd_i64(&r);
+    d->ib = rd_i64(&r);
+    d->index_u32 = rd_i32(&r);
+    d->count = rd_i32(&r);
+    d->first = rd_i32(&r);
+    d->n_u = rd_i32(&r);
+    if (r.bad || !in_range(d->n_u, 0, PION_GPU_MAX_BINDING_SLOT + 1)) {
+      goto bad;
+    }
+    for (int k = 0; k < d->n_u; k++) {
+      d->u_slot[k] = rd_i32(&r);
+      d->u_buf[k] = rd_i64(&r);
+    }
+    d->n_t = rd_i32(&r);
+    if (r.bad || !in_range(d->n_t, 0, PION_GPU_MAX_TEXTURE_BINDINGS)) {
+      goto bad;
+    }
+    for (int k = 0; k < d->n_t; k++) {
+      d->t_slot[k] = rd_i32(&r);
+      d->s_slot[k] = rd_i32(&r);
+      d->t_tex[k] = rd_i64(&r);
+      d->t_samp[k] = rd_i64(&r);
+    }
+    d->has_sc = rd_i32(&r);
+    d->sx = rd_i32(&r);
+    d->sy = rd_i32(&r);
+    d->sw = rd_i32(&r);
+    d->sh = rd_i32(&r);
+    if (r.bad || !in_range(d->index_u32, 0, 1) || !in_range(d->has_sc, 0, 1)) {
+      goto bad;
+    }
+    npins += 2 + (d->ib != 0) + d->n_u + 2 * d->n_t;
+  }
+  if (r.pos != r.len) {
+    goto bad;
+  }
+  /* + the device and the target */
+  ps->pins = (uint32_t *)malloc((size_t)(npins + 2) * sizeof *ps->pins);
+  if (!ps->pins) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  return PION_GPU_OK;
+bad:
+  return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed render pass descriptor");
+}
+
+static void unpin_all_locked(pass_state *ps) {
+  for (int64_t i = 0; i < ps->npins; i++) {
+    unpin_locked(ps->pins[i]);
+  }
+  ps->npins = 0;
+}
+
+/* Pins one object for the pass; its object pointer, or NULL. */
+static void *pin_obj_locked(pass_state *ps, int64_t h, int kind, int64_t di) {
+  int64_t idx = lookup_locked(h, kind, di);
+  if (idx < 0) {
+    return NULL;
+  }
+  g_slots[idx].inflight += 1;
+  ps->pins[ps->npins++] = (uint32_t)idx;
+  return g_slots[idx].obj;
+}
+
+/* Checks one draw against the target and resolves it to backend objects (device lock held:
+ * index buffer shadows are stable). */
+typedef struct draw_objs {
+  pg_pipeline *pipe;
+  pg_buffer *vb, *ib;
+  pg_buffer *ub[PION_GPU_MAX_BINDING_SLOT + 1];
+  pg_texture *tex[PION_GPU_MAX_TEXTURE_BINDINGS];
+  pg_sampler *samp[PION_GPU_MAX_TEXTURE_BINDINGS];
+} draw_objs;
+
+static int check_draw(const pg_rt *rt, const raw_draw *raw, const draw_objs *o, pgb_draw *out,
+                      char **err) {
+  pg_pipeline *pp = o->pipe;
+  pg_buffer *vb = o->vb, *ib = o->ib;
+  pg_buffer *const *ubs = o->ub;
+  pg_texture *const *texs = o->tex;
+  pg_sampler *const *samps = o->samp;
+  if (pp->color_format != rt->fmt || pp->has_depth != rt->has_depth ||
+      pp->sample_count != rt->samples) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT,
+                "pipeline color format, depth or sample count does not match the target");
+  }
+  if (vb->usage != PION_GPU_BUF_VERTEX) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex_buffer is not a Vertex buffer");
+  }
+  if (raw->count < 0 || raw->first < 0) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "draw count and first must be >= 0");
+  }
+  int64_t nverts = pp->n_attrs > 0 ? vb->size / pp->stride : INT64_MAX;
+  if (ib) {
+    int isz = index_size(ib->usage);
+    if (isz == 0 || (isz == 4) != (raw->index_u32 != 0)) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "index_buffer usage does not match index_is_u32");
+    }
+    int64_t nidx = ib->size / isz;
+    if ((int64_t)raw->first + raw->count > nidx) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "index range is outside the index buffer");
+    }
+    if (raw->count > 0 && (int64_t)ib->max_index >= nverts &&
+        (int64_t)max_index_of(ib->shadow, isz, raw->first, raw->count) >= nverts) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "an index points past the vertex buffer");
+    }
+  } else if ((int64_t)raw->first + raw->count > nverts) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "vertex range is outside the vertex buffer");
+  }
+  memset(out, 0, sizeof *out);
+  out->pipeline = pp->bk;
+  out->vertex_buffer = vb->bk;
+  out->index_buffer = ib ? ib->bk : NULL;
+  out->index_is_u32 = raw->index_u32;
+  out->count = raw->count;
+  out->first = raw->first;
+  for (int k = 0; k < raw->n_u; k++) {
+    if (!in_range(raw->u_slot[k], 0, PION_GPU_MAX_BINDING_SLOT)) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "uniform slot out of range");
+    }
+    if (ubs[k]->usage != PION_GPU_BUF_UNIFORM) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "uniform binding is not a Uniform buffer");
+    }
+    for (int j = 0; j < k; j++) {
+      if (raw->u_slot[j] == raw->u_slot[k]) {
+        return fail(err, PION_GPU_E_INVALID_ARGUMENT, "duplicate uniform slot");
+      }
+    }
+    out->uniform_slot[k] = raw->u_slot[k];
+    out->uniform_buffer[k] = ubs[k]->bk;
+  }
+  out->n_uniforms = raw->n_u;
+  for (int i = 0; i < pp->n_ub; i++) {
+    int found = -1;
+    for (int k = 0; k < raw->n_u; k++) {
+      if (raw->u_slot[k] == pp->ub_slot[i]) {
+        found = k;
+      }
+    }
+    if (found < 0) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "a uniform slot of the pipeline is not bound");
+    }
+    if (ubs[found]->size < pp->ub_min[pp->ub_slot[i]]) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "uniform buffer is smaller than the shader's block");
+    }
+  }
+  for (int k = 0; k < raw->n_t; k++) {
+    if (!in_range(raw->t_slot[k], 0, PION_GPU_MAX_BINDING_SLOT) ||
+        !in_range(raw->s_slot[k], 0, PION_GPU_MAX_BINDING_SLOT)) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "texture or sampler slot out of range");
+    }
+    for (int j = 0; j < k; j++) {
+      if (raw->t_slot[j] == raw->t_slot[k]) {
+        return fail(err, PION_GPU_E_INVALID_ARGUMENT, "duplicate texture slot");
+      }
+      if (raw->s_slot[j] == raw->s_slot[k] && samps[j] != samps[k]) {
+        return fail(err, PION_GPU_E_INVALID_ARGUMENT, "one sampler slot bound to two samplers");
+      }
+    }
+    if (texs[k] == &rt->color) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "the render target's own texture is bound");
+    }
+    out->textures[k].tex_slot = raw->t_slot[k];
+    out->textures[k].samp_slot = raw->s_slot[k];
+    out->textures[k].texture = texs[k]->bk;
+    out->textures[k].sampler = samps[k]->bk;
+  }
+  out->n_textures = raw->n_t;
+  for (int i = 0; i < pp->n_tb; i++) {
+    int ft = 0, fs = 0;
+    for (int k = 0; k < raw->n_t; k++) {
+      ft |= raw->t_slot[k] == pp->tb_tex[i];
+      fs |= raw->s_slot[k] == pp->tb_samp[i];
+    }
+    if (!ft || !fs) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "a texture binding of the pipeline is not bound");
+    }
+  }
+  if (raw->has_sc) {
+    if (raw->sw < 0 || raw->sh < 0) {
+      return fail(err, PION_GPU_E_INVALID_ARGUMENT, "scissor width and height must be >= 0");
+    }
+    int64_t x0 = raw->sx < 0 ? 0 : raw->sx, y0 = raw->sy < 0 ? 0 : raw->sy;
+    int64_t x1 = (int64_t)raw->sx + raw->sw, y1 = (int64_t)raw->sy + raw->sh;
+    if (x1 > rt->w) {
+      x1 = rt->w;
+    }
+    if (y1 > rt->h) {
+      y1 = rt->h;
+    }
+    out->has_scissor = 1;
+    out->sx = (int)x0;
+    out->sy = (int)y0;
+    out->sw = x1 > x0 ? (int)(x1 - x0) : 0;
+    out->sh = y1 > y0 ? (int)(y1 - y0) : 0;
+  }
+  return PION_GPU_OK;
+}
+
+int pion_gpu_render_pass(int64_t dev, int64_t rt, const void *pass, int64_t len, char **err) {
+  if (!pass || len <= 0 || len > PION_GPU_MAX_DESC_BYTES) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed render pass descriptor");
+  }
+  pass_state ps;
+  memset(&ps, 0, sizeof ps);
+  draw_objs *objs = NULL;
+  int rc = parse_pass(pass, len, &ps, err);
+  if (rc != PION_GPU_OK) {
+    goto done;
+  }
+  if (!ps.pins) {
+    ps.pins = (uint32_t *)malloc(2 * sizeof *ps.pins);
+    if (!ps.pins) {
+      rc = PION_GPU_E_OUT_OF_MEMORY;
+      goto done;
+    }
+  }
+  /* Object pointers per draw, filled under the table lock. */
+  if (ps.n) {
+    objs = (draw_objs *)calloc((size_t)ps.n, sizeof *objs);
+    if (!objs) {
+      rc = PION_GPU_E_OUT_OF_MEMORY;
+      goto done;
+    }
+  }
+  uint32_t di = 0;
+  pg_rt *target = NULL;
+  pg_lock(&g_table_lock);
+  int64_t d = lookup_locked(dev, K_DEVICE, -1);
+  if (d < 0) {
+    pg_unlock(&g_table_lock);
+    rc = PION_GPU_E_INVALID_HANDLE;
+    goto done;
+  }
+  di = (uint32_t)d;
+  g_slots[di].inflight += 1;
+  ps.pins[ps.npins++] = di;
+  target = (pg_rt *)pin_obj_locked(&ps, rt, K_RT, d);
+  int ok = target != NULL;
+  for (int i = 0; ok && i < ps.n; i++) {
+    raw_draw *r = &ps.raw[i];
+    draw_objs *o = &objs[i];
+    o->pipe = (pg_pipeline *)pin_obj_locked(&ps, r->pipe, K_PIPELINE, d);
+    o->vb = (pg_buffer *)pin_obj_locked(&ps, r->vb, K_BUFFER, d);
+    o->ib = r->ib ? (pg_buffer *)pin_obj_locked(&ps, r->ib, K_BUFFER, d) : NULL;
+    ok = o->pipe && o->vb && (o->ib || !r->ib);
+    for (int k = 0; ok && k < r->n_u; k++) {
+      o->ub[k] = (pg_buffer *)pin_obj_locked(&ps, r->u_buf[k], K_BUFFER, d);
+      ok = o->ub[k] != NULL;
+    }
+    for (int k = 0; ok && k < r->n_t; k++) {
+      o->tex[k] = (pg_texture *)pin_obj_locked(&ps, r->t_tex[k], K_TEXTURE, d);
+      o->samp[k] = (pg_sampler *)pin_obj_locked(&ps, r->t_samp[k], K_SAMPLER, d);
+      ok = o->tex[k] && o->samp[k];
+    }
+  }
+  if (!ok) {
+    unpin_all_locked(&ps);
+    pg_unlock(&g_table_lock);
+    rc = PION_GPU_E_INVALID_HANDLE;
+    goto done;
+  }
+  pg_device *dv = device_obj(di);
+  pg_unlock(&g_table_lock);
+
+  pgb_pass *p = &ps.pass;
+  if (p->vw <= 0 || p->vh <= 0 || p->vx < 0 || p->vy < 0 || p->vw > target->w - p->vx ||
+      p->vh > target->h - p->vy) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "viewport must be non-empty and inside the target");
+  } else {
+    rc = dev_enter(dv);
+    if (rc == PION_GPU_OK) {
+      for (int i = 0; rc == PION_GPU_OK && i < ps.n; i++) {
+        rc = check_draw(target, &ps.raw[i], &objs[i], &ps.draws[i], err);
+      }
+      if (rc == PION_GPU_OK) {
+        rc = pgb_render_pass(dv->bk, target->bk, p, ps.draws, ps.n, err);
+      }
+      dev_leave(dv);
+    }
+  }
+  pg_lock(&g_table_lock);
+  unpin_all_locked(&ps);
+  pg_unlock(&g_table_lock);
+done:
+  free(objs);
+  free(ps.raw);
+  free(ps.draws);
+  free(ps.pins);
+  return rc;
+}
+
+int pion_gpu_read_rgba8(int64_t dev, int64_t rt, void *out, int64_t cap, char **err) {
+  uint32_t di, ri;
+  if (pin_pair(dev, rt, K_RT, &di, &ri) != PION_GPU_OK) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj(di);
+  pg_rt *r = (pg_rt *)g_slots[ri].obj;
+  int rc;
+  if (r->fmt != PION_GPU_FMT_RGBA8_UNORM && r->fmt != PION_GPU_FMT_RGBA8_UNORM_SRGB) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "read_rgba8 needs an Rgba8Unorm or Rgba8UnormSrgb target");
+  } else if (!out || cap < (int64_t)r->w * r->h * 4) {
+    rc = fail(err, PION_GPU_E_INVALID_ARGUMENT, "output buffer is smaller than w * h * 4");
+  } else {
+    rc = dev_enter(d);
+    if (rc == PION_GPU_OK) {
+      rc = pgb_read_rgba8(d->bk, r->bk, r->w, r->h, (unsigned char *)out, err);
+      dev_leave(d);
+    }
+  }
+  unpin_pair(di, ri);
+  return rc;
+}

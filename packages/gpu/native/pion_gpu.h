@@ -1,0 +1,163 @@
+/* Cross-platform offscreen 3D GPU bridge for Pion: the C ABI of `packages/gpu`.
+ *
+ * Every object (device, buffer, texture, sampler, render target, pipeline) is an opaque
+ * 64-bit handle into one generation-checked slot table: `generation << 16 | slot`, the
+ * generation 47 bits wide and starting at 1, so a handle is always > 0 and a stale, forged or
+ * foreign handle never reaches the backend. Resources belong to the device that created them
+ * and are only accepted together with it. Every call on one device runs under that device's
+ * lock (backends are not thread-safe); `pion_gpu_device_close` and the `*_destroy` calls wait
+ * for calls in flight on other threads before the backend object is freed.
+ *
+ * Functions returning `int64_t` give a handle (> 0) or a negative status; `int` functions give
+ * 0 or a negative status. `err` (may be NULL) receives a `malloc`ed NUL-terminated message for
+ * some failures (shader logs, unsupported features); release it with `pion_gpu_free`.
+ *
+ * Coordinate conventions (identical on every backend): framebuffer origin top-left, so row 0
+ * of a render target is the top of the image, `pion_gpu_read_rgba8` returns rows top-down,
+ * viewport and scissor rectangles are measured from the top-left corner, a render target
+ * sampled as a texture has v = 0 at its top row, and an uploaded texture has v = 0 at its
+ * first data row. Clip space is the backend's own (NDC y = +1 is the top).
+ */
+#ifndef PION_GPU_H
+#define PION_GPU_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Status codes (mirrored by `GpuError` in `src/gpu.pion`). */
+#define PION_GPU_OK 0
+#define PION_GPU_E_UNSUPPORTED (-1)
+#define PION_GPU_E_DEVICE_LOST (-2)
+#define PION_GPU_E_INVALID_HANDLE (-3)
+#define PION_GPU_E_INVALID_ARGUMENT (-4)
+#define PION_GPU_E_SHADER_COMPILE (-5)
+#define PION_GPU_E_PIPELINE_LINK (-6)
+#define PION_GPU_E_OUT_OF_MEMORY (-7)
+#define PION_GPU_E_IO (-8)
+
+/* Texture formats (`TextureFormat`). */
+#define PION_GPU_FMT_RGBA8_UNORM 0
+#define PION_GPU_FMT_RGBA8_UNORM_SRGB 1
+#define PION_GPU_FMT_RG16_FLOAT 2
+#define PION_GPU_FMT_RGBA16_FLOAT 3
+#define PION_GPU_FMT_DEPTH24_STENCIL8 4
+#define PION_GPU_FMT_DEPTH32_FLOAT 5
+
+/* Buffer usages (`BufferUsage`). */
+#define PION_GPU_BUF_VERTEX 0
+#define PION_GPU_BUF_INDEX16 1
+#define PION_GPU_BUF_INDEX32 2
+#define PION_GPU_BUF_UNIFORM 3
+
+/* `AddressMode`, `FilterMode`, `CompareFunc`, `VertexFormat`, `PrimitiveTopology`, `CullMode`,
+ * `FrontFace`, `BlendFactor`, `BlendOp`: the enum's declaration order, from 0. */
+#define PION_GPU_ADDR_CLAMP 0
+#define PION_GPU_ADDR_REPEAT 1
+#define PION_GPU_ADDR_MIRROR 2
+#define PION_GPU_FILTER_NEAREST 0
+#define PION_GPU_FILTER_LINEAR 1
+#define PION_GPU_FILTER_LINEAR_MIPMAP_LINEAR 2
+#define PION_GPU_CMP_NONE 0
+#define PION_GPU_CMP_NEVER 1
+#define PION_GPU_CMP_LESS 2
+#define PION_GPU_CMP_EQUAL 3
+#define PION_GPU_CMP_LEQUAL 4
+#define PION_GPU_CMP_GREATER 5
+#define PION_GPU_CMP_NOTEQUAL 6
+#define PION_GPU_CMP_GEQUAL 7
+#define PION_GPU_CMP_ALWAYS 8
+#define PION_GPU_VF_FLOAT32 0
+#define PION_GPU_VF_FLOAT32X2 1
+#define PION_GPU_VF_FLOAT32X3 2
+#define PION_GPU_VF_FLOAT32X4 3
+#define PION_GPU_VF_UINT32 4
+#define PION_GPU_TOPO_TRIANGLES 0
+#define PION_GPU_TOPO_LINES 1
+#define PION_GPU_TOPO_POINTS 2
+#define PION_GPU_CULL_NONE 0
+#define PION_GPU_CULL_FRONT 1
+#define PION_GPU_CULL_BACK 2
+#define PION_GPU_FRONT_CCW 0
+#define PION_GPU_FRONT_CW 1
+#define PION_GPU_BLEND_ZERO 0
+#define PION_GPU_BLEND_ONE 1
+#define PION_GPU_BLEND_SRC_COLOR 2
+#define PION_GPU_BLEND_ONE_MINUS_SRC_COLOR 3
+#define PION_GPU_BLEND_SRC_ALPHA 4
+#define PION_GPU_BLEND_ONE_MINUS_SRC_ALPHA 5
+#define PION_GPU_BLEND_DST_COLOR 6
+#define PION_GPU_BLEND_ONE_MINUS_DST_COLOR 7
+#define PION_GPU_BLEND_DST_ALPHA 8
+#define PION_GPU_BLEND_ONE_MINUS_DST_ALPHA 9
+#define PION_GPU_OP_ADD 0
+#define PION_GPU_OP_SUBTRACT 1
+#define PION_GPU_OP_REVERSE_SUBTRACT 2
+#define PION_GPU_OP_MIN 3
+#define PION_GPU_OP_MAX 4
+
+/* Limits enforced before any backend call. */
+#define PION_GPU_MAX_SLOTS 16384           /* live objects of every kind, all devices */
+#define PION_GPU_MAX_BINDING_SLOT 15       /* uniform, texture and sampler slots 0..15 */
+#define PION_GPU_MAX_ATTRS 16              /* vertex attribute locations 0..15 */
+#define PION_GPU_MAX_TEXTURE_BINDINGS 16   /* per pipeline */
+#define PION_GPU_MAX_STRIDE 2048           /* vertex stride, a positive multiple of 4 */
+#define PION_GPU_MAX_BUFFER_BYTES (256LL << 20)
+#define PION_GPU_MAX_TEXTURE_DIM 16384     /* also capped by the device's own limit */
+#define PION_GPU_MAX_DRAWS 65536           /* per render pass */
+#define PION_GPU_MAX_DESC_BYTES (64LL << 20)
+
+/* The compiled-in backend: "gles3", "metal" or "unsupported" (static string). */
+const char *pion_gpu_backend_name(void);
+void pion_gpu_free(void *p);
+
+int64_t pion_gpu_device_new(char **err);
+/* Idempotent: a closed, stale or foreign handle is ignored. Destroys every object of the
+ * device after the calls in flight drain. */
+void pion_gpu_device_close(int64_t dev);
+
+int64_t pion_gpu_buffer_new(int64_t dev, int usage, const void *data, int64_t len, char **err);
+int pion_gpu_buffer_update(int64_t dev, int64_t buf, int64_t offset, const void *data, int64_t len,
+                           char **err);
+void pion_gpu_buffer_destroy(int64_t dev, int64_t buf);
+
+/* `len` is 0 (zero-filled texture) or exactly `w * h * bytes_per_texel` (4, or 8 for
+ * RGBA16F; half floats as IEEE binary16 little-endian). Depth formats are refused. */
+int64_t pion_gpu_texture_new(int64_t dev, int w, int h, int fmt, int mipmaps, const void *data,
+                             int64_t len, char **err);
+void pion_gpu_texture_destroy(int64_t dev, int64_t tex);
+
+int64_t pion_gpu_sampler_new(int64_t dev, int wrap_s, int wrap_t, int mag, int min, int compare,
+                             char **err);
+void pion_gpu_sampler_destroy(int64_t dev, int64_t samp);
+
+int64_t pion_gpu_rt_new(int64_t dev, int w, int h, int color_fmt, int has_depth, int samples,
+                        char **err);
+/* The render target's (resolved) color texture as a texture handle owned by the render
+ * target: the same handle on every call while it lives; destroying the render target
+ * invalidates it, destroying the texture handle only drops the handle. */
+int64_t pion_gpu_rt_texture(int64_t dev, int64_t rt, char **err);
+/* Width and height into out[0], out[1]. */
+int pion_gpu_rt_size(int64_t dev, int64_t rt, int64_t *out);
+void pion_gpu_rt_destroy(int64_t dev, int64_t rt);
+
+/* `desc` is the serialized `PipelineDesc` (see `src/gpu.pion`, `encode_pipeline`). */
+int64_t pion_gpu_pipeline_new(int64_t dev, const void *desc, int64_t len, char **err);
+void pion_gpu_pipeline_destroy(int64_t dev, int64_t pipe);
+
+/* `pass` is the serialized `RenderPassDesc` followed by its draw calls (`encode_pass`). The
+ * pass completes on the GPU before the call returns. */
+int pion_gpu_render_pass(int64_t dev, int64_t rt, const void *pass, int64_t len, char **err);
+
+/* Copies the render target's color (RGBA8 / RGBA8 sRGB targets only) as top-down RGBA8 into
+ * `out`, which must hold `w * h * 4` bytes (`cap`). */
+int pion_gpu_read_rgba8(int64_t dev, int64_t rt, void *out, int64_t cap, char **err);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

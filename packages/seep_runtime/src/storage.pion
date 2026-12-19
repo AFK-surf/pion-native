@@ -443,23 +443,48 @@ fn encode_sync_store_pages(
   Ok(pages)
 }
 
-fn current_sync_manifest_gen(root : String) -> Int64 {
-  match read_optional_under(root, "state/sync_snapshot.manifest", 1048576L) {
-    Ok(Some(data)) =>
-    if data.length() >= 17 &&
-    data[0] == b'S' &&
-    data[1] == b'P' &&
-    data[2] == b'G' &&
-    data[3] == b'1' &&
-    data[4].to_int() == 1 {
-      match read_i64_be_at(data, 5) {
-        Ok(g) => g
-        Err(_) => 0L
-      }
-    } else {
-      0L
+fn parse_sync_manifest_header(data : Bytes) -> Result[(Int64, Option[Int64], Int, Int), RuntimeError] {
+  if data.length() < 17 ||
+  data[0] != b'S' ||
+  data[1] != b'P' ||
+  data[2] != b'G' ||
+  data[3] != b'1' {
+    return Err(RuntimeError::Protocol("invalid sync_snapshot.manifest header"))
+  }
+  let ver = data[4].to_int()
+  if ver == 1 {
+    let gen = read_i64_be_at(data, 5)?
+    let count = read_u32_be_at(data, 13)?
+    if 17 + count * 32 != data.length() {
+      return Err(RuntimeError::Protocol("corrupt sync_snapshot.manifest length"))
     }
-    _ => 0L
+    Ok((gen, None, count, 17))
+  } else if ver == 2 {
+    if data.length() < 25 {
+      return Err(RuntimeError::Protocol("truncated sync_snapshot.manifest v2 header"))
+    }
+    let gen = read_i64_be_at(data, 5)?
+    let covered_seq = read_i64_be_at(data, 13)?
+    if covered_seq < 0L {
+      return Err(RuntimeError::Protocol("invalid negative covered_seq in sync_snapshot.manifest v2"))
+    }
+    let count = read_u32_be_at(data, 21)?
+    if 25 + count * 32 != data.length() {
+      return Err(RuntimeError::Protocol("corrupt sync_snapshot.manifest v2 length"))
+    }
+    Ok((gen, Some(covered_seq), count, 25))
+  } else {
+    Err(RuntimeError::Protocol("unsupported sync_snapshot.manifest version"))
+  }
+}
+
+fn read_sync_manifest_meta(root : String) -> Result[Option[(Int64, Option[Int64])], RuntimeError] {
+  match read_optional_under(root, "state/sync_snapshot.manifest", max_state_file_bytes)? {
+    Some(data) => {
+      let (gen, covered_seq, _, _) = parse_sync_manifest_header(data)?
+      Ok(Some((gen, covered_seq)))
+    }
+    None => Ok(None)
   }
 }
 
@@ -524,17 +549,38 @@ pub fn FileStorage::save_sync_snapshot_paged(
     Err(e) => return Err(RuntimeError::Fs(e))
   }
   let pages = encode_sync_store_pages(store, page_budget)?
-  let prev_gen = current_sync_manifest_gen(self.root)
+  let (prev_gen, prev_covered) = match read_sync_manifest_meta(self.root)? {
+    Some(v) => v
+    None => (0L, None)
+  }
   let gen = next_manifest_gen(prev_gen)
+  let new_covered = match covered_seq {
+    Some(seq) =>
+    match prev_covered {
+      Some(old) => if seq > old { Some(seq) } else { Some(old) }
+      None => Some(seq)
+    }
+    None => prev_covered
+  }
   let gen_prefix = "g" + fixed_decimal_19(gen) + "_"
   let manifest : Array[Byte] = []
   manifest.push(b'S')
   manifest.push(b'P')
   manifest.push(b'G')
   manifest.push(b'1')
-  manifest.push((1).to_byte())
-  write_i64_be_buf(manifest, gen)
-  write_u32_be_buf(manifest, pages.length())
+  match new_covered {
+    Some(cov) => {
+      manifest.push((2).to_byte())
+      write_i64_be_buf(manifest, gen)
+      write_i64_be_buf(manifest, cov)
+      write_u32_be_buf(manifest, pages.length())
+    }
+    None => {
+      manifest.push((1).to_byte())
+      write_i64_be_buf(manifest, gen)
+      write_u32_be_buf(manifest, pages.length())
+    }
+  }
   let mut i = 0
   while i < pages.length() {
     let rel = "state/sync_pages/" + gen_prefix + i.to_string() + ".page"
@@ -543,9 +589,12 @@ pub fn FileStorage::save_sync_snapshot_paged(
     append_bytes_to_arr(manifest, hash)
     i = i + 1
   }
+  // Sole atomic commit point: once `state/sync_snapshot.manifest` is durably replaced,
+  // post-commit cleanup (legacy snapshot removal, superseded pages, delta pruning) is
+  // strictly best-effort and MUST NEVER flip this committed snapshot into `Err`.
   write_atomic_under(self.root, "state/sync_snapshot.manifest", arr_to_bytes(manifest))?
   let _ = unlink_if_exists(self.root, "state/sync_snapshot.bin")
-  // Clean up superseded generation page files.
+  // Best-effort cleanup of superseded generation page files.
   match fs_ops::read_dir_under_nofollow(self.root, "state/sync_pages") {
     Ok(entries) => {
       let mut ei = 0
@@ -559,8 +608,9 @@ pub fn FileStorage::save_sync_snapshot_paged(
     }
     Err(_) => ()
   }
+  // Best-effort pruning of covered deltas (any unpruned `<= new_covered` files are skipped on reload).
   match covered_seq {
-    Some(seq) => prune_deltas_up_to(self.root, seq)?
+    Some(seq) => { let _ = prune_deltas_up_to(self.root, seq) }
     None => ()
   }
   Ok(pages.length())
@@ -586,13 +636,103 @@ pub fn FileStorage::save_sync_snapshot(
   Ok(())
 }
 
-///| Atomically persist an incremental `DeltaBatch` entry under `deltas/<seq>.delta`.
-///| Rejects overwriting an existing `seq` with different content (`RuntimeError::Conflict`).
-pub fn FileStorage::append_sync_delta(
+///| Return `(uncovered_delta_count, uncovered_delta_bytes, max_seq)` across both the committed
+///| snapshot manifest's `covered_seq` and existing `deltas/*.delta` files.
+///| `max_seq` is `None` only when neither a covered watermark nor any `.delta` file exists.
+///| Propagates corrupt manifest or non-`NotFound` directory I/O errors explicitly (never falls back to 1).
+pub fn FileStorage::sync_delta_stats(self : FileStorage) -> Result[(Int, Int64, Option[Int64]), RuntimeError] {
+  let manifest_covered = match read_sync_manifest_meta(self.root)? {
+    Some((_, covered)) => covered
+    None => None
+  }
+  let mut count = 0
+  let mut total_bytes = 0L
+  let mut max_seq = manifest_covered
+  match fs_ops::read_dir_under_nofollow(self.root, "deltas") {
+    Ok(entries) => {
+      let mut i = 0
+      while i < entries.length() {
+        let entry = entries[i]
+        if entry.kind == fs_ops::FileKind::File {
+          match parse_delta_filename_seq(entry.name) {
+            Some(seq) => {
+              max_seq = match max_seq {
+                Some(prev) => if seq > prev { Some(seq) } else { Some(prev) }
+                None => Some(seq)
+              }
+              let is_uncovered = match manifest_covered {
+                Some(c) => seq > c
+                None => true
+              }
+              if is_uncovered {
+                count = count + 1
+                match fs_ops::stat_under_nofollow(self.root, "deltas/" + entry.name) {
+                  Ok(st) => total_bytes = total_bytes + st.size
+                  Err(e) => return Err(RuntimeError::Fs(e))
+                }
+              }
+            }
+            None => ()
+          }
+        }
+        i = i + 1
+      }
+    }
+    Err(fs_ops::FsError::NotFound) => ()
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  Ok((count, total_bytes, max_seq))
+}
+
+///| Return the next strictly monotonic delta sequence number:
+///| `max(manifest.covered_seq, max_existing_delta_seq) + 1L`, or `1L` if neither exists.
+///| Propagates corrupt manifest or directory errors explicitly (never silently resets to 1).
+pub fn FileStorage::next_sync_delta_seq(self : FileStorage) -> Result[Int64, RuntimeError] {
+  let (_, _, max_seq_opt) = self.sync_delta_stats()?
+  match max_seq_opt {
+    Some(m) => Ok(m + 1L)
+    None => Ok(1L)
+  }
+}
+
+///| Count valid persisted incremental `.delta` files currently on disk under `deltas/`.
+pub fn FileStorage::sync_delta_count(self : FileStorage) -> Result[Int, RuntimeError] {
+  match fs_ops::read_dir_under_nofollow(self.root, "deltas") {
+    Ok(entries) => {
+      let mut count = 0
+      let mut i = 0
+      while i < entries.length() {
+        if entries[i].kind == fs_ops::FileKind::File && parse_delta_filename_seq(entries[i].name).is_some() {
+          count = count + 1
+        }
+        i = i + 1
+      }
+      Ok(count)
+    }
+    Err(fs_ops::FsError::NotFound) => Ok(0)
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}
+
+///| Return true if a paginated `state/sync_snapshot.manifest` (or legacy `state/sync_snapshot.bin`) exists.
+pub fn FileStorage::has_sync_snapshot(self : FileStorage) -> Bool {
+  match read_optional_under(self.root, "state/sync_snapshot.manifest", max_state_file_bytes) {
+    Ok(Some(_)) => true
+    _ =>
+    match read_optional_under(self.root, "state/sync_snapshot.bin", max_state_file_bytes) {
+      Ok(Some(_)) => true
+      _ => false
+    }
+  }
+}
+
+///| Atomically persist an incremental `DeltaBatch` entry under `deltas/<seq>.delta` and return
+///| the encoded byte size written. Rejects overwriting an existing `seq` with different content.
+pub fn FileStorage::append_sync_delta_measured(
   self : FileStorage,
   seq : Int64,
   batch : dstate_sync::DeltaBatch,
-) -> Result[Unit, RuntimeError] {
+) -> Result[Int64, RuntimeError] {
   if seq < 0L {
     return Err(RuntimeError::InvalidState("delta sequence must be non-negative"))
   }
@@ -604,13 +744,25 @@ pub fn FileStorage::append_sync_delta(
   match read_optional_under(self.root, rel, max_state_file_bytes)? {
     Some(existing) => {
       if existing == encoded {
-        return Ok(())
+        return Ok(encoded.length().to_int64())
       }
       return Err(RuntimeError::Conflict("delta sequence " + seq.to_string() + " already exists with different content"))
     }
     None => ()
   }
-  write_atomic_under(self.root, rel, encoded)
+  write_atomic_under(self.root, rel, encoded)?
+  Ok(encoded.length().to_int64())
+}
+
+///| Atomically persist an incremental `DeltaBatch` entry under `deltas/<seq>.delta`.
+///| Rejects overwriting an existing `seq` with different content (`RuntimeError::Conflict`).
+pub fn FileStorage::append_sync_delta(
+  self : FileStorage,
+  seq : Int64,
+  batch : dstate_sync::DeltaBatch,
+) -> Result[Unit, RuntimeError] {
+  let _ = self.append_sync_delta_measured(seq, batch)?
+  Ok(())
 }
 
 ///| Recover `SyncStore` from paginated `state/sync_snapshot.manifest` (or legacy
@@ -619,25 +771,15 @@ pub fn FileStorage::load_sync_store(
   self : FileStorage,
 ) -> Result[dstate_sync::SyncStore, RuntimeError] {
   let store = dstate_sync::SyncStore::new()
+  let mut manifest_covered_seq : Option[Int64] = None
   match read_optional_under(self.root, "state/sync_snapshot.manifest", max_state_file_bytes)? {
     Some(mdata) => {
-      if mdata.length() < 17 ||
-      mdata[0] != b'S' ||
-      mdata[1] != b'P' ||
-      mdata[2] != b'G' ||
-      mdata[3] != b'1' ||
-      mdata[4].to_int() != 1 {
-        return Err(RuntimeError::Protocol("invalid sync_snapshot.manifest header"))
-      }
-      let gen = read_i64_be_at(mdata, 5)?
-      let count = read_u32_be_at(mdata, 13)?
-      if 17 + count * 32 != mdata.length() {
-        return Err(RuntimeError::Protocol("corrupt sync_snapshot.manifest length"))
-      }
+      let (gen, covered_seq, count, hashes_off) = parse_sync_manifest_header(mdata)?
+      manifest_covered_seq = covered_seq
       let gen_prefix = "g" + fixed_decimal_19(gen) + "_"
       let mut i = 0
       while i < count {
-        let expected_hash = mdata.slice(17 + i * 32, 17 + (i + 1) * 32)
+        let expected_hash = mdata.slice(hashes_off + i * 32, hashes_off + (i + 1) * 32)
         let rel = "state/sync_pages/" + gen_prefix + i.to_string() + ".page"
         let page_bytes = match read_optional_under(self.root, rel, max_state_file_bytes)? {
           Some(b) => b
@@ -675,22 +817,52 @@ pub fn FileStorage::load_sync_store(
     Err(fs_ops::FsError::NotFound) => []
     Err(e) => return Err(RuntimeError::Fs(e))
   }
-  let mut i = 0
-  while i < entries.length() {
-    let entry = entries[i]
-    if entry.kind == fs_ops::FileKind::File && entry.name.ends_with(".delta") {
-      match read_optional_under(self.root, "deltas/" + entry.name, max_state_file_bytes)? {
-        Some(bytes) => {
-          let batch = match seep::decode_delta_batch(bytes) {
-            Ok(b) => b
-            Err(e) => return Err(RuntimeError::Seep(e))
+  // Collect valid `deltas/<seq>.delta` files not covered by `manifest_covered_seq` and sort ascending.
+  let deltas : Array[(Int64, String)] = []
+  let mut ei = 0
+  while ei < entries.length() {
+    let entry = entries[ei]
+    if entry.kind == fs_ops::FileKind::File {
+      match parse_delta_filename_seq(entry.name) {
+        Some(seq) => {
+          let keep = match manifest_covered_seq {
+            Some(c) => seq > c
+            None => true
           }
-          if store.apply_batch_checked(batch).is_err() {
-            return Err(RuntimeError::Protocol("failed to apply persisted delta " + entry.name))
+          if keep {
+            deltas.push((seq, entry.name))
           }
         }
         None => ()
       }
+    }
+    ei = ei + 1
+  }
+  let mut si = 1
+  while si < deltas.length() {
+    let cur = deltas[si]
+    let mut sj = si
+    while sj > 0 && deltas[sj - 1].0 > cur.0 {
+      deltas[sj] = deltas[sj - 1]
+      sj = sj - 1
+    }
+    deltas[sj] = cur
+    si = si + 1
+  }
+  let mut i = 0
+  while i < deltas.length() {
+    let (_, dname) = deltas[i]
+    match read_optional_under(self.root, "deltas/" + dname, max_state_file_bytes)? {
+      Some(bytes) => {
+        let batch = match seep::decode_delta_batch(bytes) {
+          Ok(b) => b
+          Err(e) => return Err(RuntimeError::Seep(e))
+        }
+        if store.apply_batch_checked(batch).is_err() {
+          return Err(RuntimeError::Protocol("failed to apply persisted delta " + dname))
+        }
+      }
+      None => ()
     }
     i = i + 1
   }

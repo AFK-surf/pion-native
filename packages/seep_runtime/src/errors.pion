@@ -1,0 +1,125 @@
+///| Unified error type and CSPRNG / time helpers for `seep_runtime`.
+
+import "fs_ops"
+import "seep"
+import "seep_s3"
+import "seep_webdav"
+
+///| Unified runtime error covering filesystem, protocol, HTTP, network, and policy failures.
+#derive(Eq)
+pub enum RuntimeError {
+  Fs(fs_ops::FsError)
+  Seep(seep::SeepError)
+  S3(seep_s3::S3Error)
+  WebDav(seep_webdav::WebDavError)
+  Http(String)
+  Network(String)
+  Protocol(String)
+  RedirectBlocked(String)
+  SsrfBlocked(String)
+  Conflict(String)
+  NotFound(String)
+  Closed
+  InvalidConfig(String)
+  InvalidState(String)
+}
+
+///| Convert `RuntimeError` to a human-readable string.
+pub fn RuntimeError::to_string(self : RuntimeError) -> String {
+  match self {
+    Fs(e) => "fs error: " + e.message()
+    Seep(e) => "seep protocol error: " + e.to_string()
+    S3(e) => "s3 error: " + e.to_string()
+    WebDav(e) => "webdav error: " + e.to_string()
+    Http(msg) => "http error: " + msg
+    Network(msg) => "network error: " + msg
+    Protocol(msg) => "protocol error: " + msg
+    RedirectBlocked(msg) => "redirect blocked: " + msg
+    SsrfBlocked(msg) => "ssrf blocked: " + msg
+    Conflict(msg) => "conflict: " + msg
+    NotFound(msg) => "not found: " + msg
+    Closed => "closed"
+    InvalidConfig(msg) => "invalid config: " + msg
+    InvalidState(msg) => "invalid state: " + msg
+  }
+}
+
+///| Generate `n` cryptographically secure random bytes via OS CSPRNG (`fs_ops::random_bytes`).
+pub fn random_bytes_exact(n : Int) -> Result[Bytes, RuntimeError] {
+  match fs_ops::random_bytes(n) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}
+
+///| Generate fresh `seep::ConnectionEntropy` from OS CSPRNG.
+pub fn generate_connection_entropy() -> Result[seep::ConnectionEntropy, RuntimeError] {
+  let random = random_bytes_exact(32)?
+  let client_seed = random_bytes_exact(64)?
+  let kem_randomness = random_bytes_exact(32)?
+  let signing_randomness = random_bytes_exact(32)?
+  Ok(
+    seep::ConnectionEntropy::{
+      random: random,
+      client_seed: client_seed,
+      kem_randomness: kem_randomness,
+      signing_randomness: signing_randomness,
+    },
+  )
+}
+
+///| Monotonic timestamp in milliseconds (`fs_ops::monotonic_ns() / 1_000_000`).
+pub fn monotonic_ms() -> Int64 {
+  fs_ops::monotonic_ns() / 1000000L
+}
+
+///| Format a non-negative integer as a 19-digit zero-padded decimal string.
+pub fn fixed_decimal_19(value : Int64) -> String {
+  let text = value.to_string()
+  if text.length() >= 19 {
+    text
+  } else {
+    "0000000000000000000".slice(0, 19 - text.length()) + text
+  }
+}
+
+///| Format a UTC Unix timestamp in milliseconds as AWS SigV4 `YYYYMMDDTHHMMSSZ`.
+pub fn format_amz_date(unix_ms : Int64) -> String {
+  let total_secs = if unix_ms < 0L { 0L } else { unix_ms / 1000L }
+  let secs_of_day = (total_secs % 86400L).to_int()
+  let mut z = total_secs / 86400L + 719468L
+  let era = if z >= 0L { z / 146097L } else { (z - 146096L) / 146097L }
+  let doe = (z - era * 146097L).to_int()
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let mut y = yoe.to_int64() + era * 400L
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = if mp < 10 { mp + 3 } else { mp - 9 }
+  if m <= 2 {
+    y = y + 1L
+  }
+  let hour = secs_of_day / 3600
+  let minute = (secs_of_day % 3600) / 60
+  let second = secs_of_day % 60
+  let sb = StringBuilder::with_capacity(16)
+  write_padded_int(sb, y.to_int(), 4)
+  write_padded_int(sb, m, 2)
+  write_padded_int(sb, d, 2)
+  sb.write_byte(b'T')
+  write_padded_int(sb, hour, 2)
+  write_padded_int(sb, minute, 2)
+  write_padded_int(sb, second, 2)
+  sb.write_byte(b'Z')
+  sb.to_string()
+}
+
+fn write_padded_int(sb : StringBuilder, value : Int, width : Int) -> Unit {
+  let s = value.to_string()
+  let mut pad = width - s.length()
+  while pad > 0 {
+    sb.write_byte(b'0')
+    pad = pad - 1
+  }
+  sb.write_string(s)
+}

@@ -1,0 +1,1479 @@
+///| Unified `HttpHop` Keep-Alive HTTP/1.1 + TLS client.
+///|
+///| Provides:
+///| - Persistent Keep-Alive connection pooling keyed by `(scheme, host, port)`
+///| - System-native TLS 1.2/1.3 via `std/tls` + DNS/timeout via `std/dial`
+///| - Interim `1xx` (`100`/`102`/`103`) response draining without desyncing Keep-Alive streams
+///| - Method-safe Keep-Alive reconnect (never blindly retries non-idempotent `MOVE`/`POST`/`PATCH`)
+///| - Incremental `max_response_bytes` enforcement while streaming chunked/Content-Length/EOF bodies
+///| - Automatic `429`/`503` retry with `Retry-After` (delta-seconds and RFC 9110 HTTP-date) + backoff
+///| - Redirect security guard (no HTTPS->HTTP downgrade, strips `Authorization` cross-origin)
+///| - Optional SSRF/private-network & DNS-rebinding guard (`allow_private_net = true` by default)
+
+import "dial"
+import "http"
+import "net"
+import "tls"
+import "tls13"
+import "url"
+
+///| Security, timeout, retry, and redirect policy for `HttpHop`.
+pub struct HttpHopPolicy {
+  pub allow_http : Bool
+  pub allow_private_net : Bool
+  pub allow_redirects : Bool
+  pub max_redirects : Int
+  pub connect_timeout_ms : Int
+  pub read_timeout_ms : Int
+  pub write_timeout_ms : Int
+  pub max_response_bytes : Int64
+  pub max_retries : Int
+  pub max_retry_delay_ms : Int64
+  pub verify_tls : Bool
+}
+
+///| Default `HttpHop` policy: HTTPS-only, allows LAN/private-net self-hosted servers
+///| (Synology/Nextcloud/MinIO), no redirects unless enabled, 3 retries on 429/503.
+pub fn HttpHopPolicy::default() -> HttpHopPolicy {
+  HttpHopPolicy::{
+    allow_http: false,
+    allow_private_net: true,
+    allow_redirects: false,
+    max_redirects: 5,
+    connect_timeout_ms: 10000,
+    read_timeout_ms: 30000,
+    write_timeout_ms: 30000,
+    max_response_bytes: 16777216L, // 16 MiB
+    max_retries: 3,
+    max_retry_delay_ms: 15000L,
+    verify_tls: true,
+  }
+}
+
+///| Strict public-cloud policy: HTTPS-only, blocks private/loopback/link-local SSRF targets.
+///| Fail-closed DNS-rebinding contract: for non-IP hostnames, callers MUST supply a numeric-IP
+///| resolver via `HttpHop::with_resolver(...)`; otherwise `send` fails before dialing with
+///| `RuntimeError::InvalidConfig`. Public numeric IP literals proceed without DNS lookup.
+pub fn HttpHopPolicy::strict_public() -> HttpHopPolicy {
+  HttpHopPolicy::{ ..HttpHopPolicy::default(), allow_private_net: false }
+}
+
+///| Local/LAN testing policy allowing plain HTTP and loopback/private addresses.
+pub fn HttpHopPolicy::local_http() -> HttpHopPolicy {
+  HttpHopPolicy::{ ..HttpHopPolicy::default(), allow_http: true, allow_private_net: true }
+}
+
+///| Outbound HTTP/1.1 request.
+pub struct HttpHopRequest {
+  pub method : String
+  pub url : String
+  pub headers : Array[(String, String)]
+  pub body : Bytes
+  pub allow_redirects : Bool
+}
+
+///| Inbound HTTP/1.1 response.
+pub struct HttpHopResponse {
+  pub status : Int
+  pub headers : Array[(String, String)]
+  pub body : Bytes
+}
+
+///| ASCII case-insensitive lookup of the first matching response header.
+pub fn HttpHopResponse::header(self : HttpHopResponse, name : String) -> Option[String] {
+  let mut i = 0
+  while i < self.headers.length() {
+    let (k, v) = self.headers[i]
+    if ascii_eq_icase(k, name) {
+      return Some(v)
+    }
+    i = i + 1
+  }
+  None
+}
+
+enum TransportConn {
+  Plain(Int)
+  Secure(tls::TlsConn)
+  PinnedTls13(Int, tls13::TlsClient)
+}
+
+struct PooledConn {
+  conn : TransportConn
+  mut leftover : Bytes
+}
+
+///| Reusable Keep-Alive HTTP/1.1 + TLS client shared by both S3 and WebDAV adapters.
+pub struct HttpHop {
+  priv policy : HttpHopPolicy
+  priv pool : Map[String, PooledConn]
+  priv mut connections_opened : Int
+  priv mut requests_sent : Int
+  priv mut resolver : Option[(String) -> Result[Array[String], String]]
+  priv mut tls_trust : WssTrustMode
+  priv mut last_dial_ip : Option[String]
+}
+
+///| Create a new `HttpHop` client with the given policy.
+///| Under `HttpHopPolicy::strict_public()` (`allow_private_net == false`), non-IP hostnames
+///| fail closed with `RuntimeError::InvalidConfig` before dialing unless `with_resolver(...)`
+///| is configured to return validated numeric IP literals.
+pub fn HttpHop::new(policy : HttpHopPolicy) -> HttpHop {
+  HttpHop::{
+    policy: policy,
+    pool: Map::new(),
+    connections_opened: 0,
+    requests_sent: 0,
+    resolver: None,
+    tls_trust: WssTrustMode::WebPki,
+    last_dial_ip: None,
+  }
+}
+
+///| Attach an optional host resolver used before connecting to pin the exact dialed IP
+///| (eliminating DNS-rebinding TOCTOU while preserving original hostname for TLS SNI and `Host`).
+pub fn HttpHop::with_resolver(
+  self : HttpHop,
+  resolver : (String) -> Result[Array[String], String],
+) -> HttpHop {
+  self.resolver = Some(resolver)
+  self
+}
+
+///| Override the `WssTrustMode` used when dialing a resolver-pinned HTTPS IP via pure Pion `tls13`.
+pub fn HttpHop::with_tls_trust(self : HttpHop, trust : WssTrustMode) -> HttpHop {
+  self.tls_trust = trust
+  self
+}
+
+///| Return the concrete TCP dial target (verified IP or host) used for the most recent connection.
+pub fn HttpHop::last_connected_host(self : HttpHop) -> Option[String] {
+  self.last_dial_ip
+}
+
+///| Alias for `last_connected_host`: concrete IP/host dialed on the most recent TCP connection.
+pub fn HttpHop::last_dial_ip(self : HttpHop) -> Option[String] {
+  self.last_dial_ip
+}
+
+///| Number of underlying TCP/TLS connections opened (useful for verifying Keep-Alive reuse).
+pub fn HttpHop::connections_opened(self : HttpHop) -> Int {
+  self.connections_opened
+}
+
+///| Number of HTTP requests completed by this client.
+pub fn HttpHop::requests_sent(self : HttpHop) -> Int {
+  self.requests_sent
+}
+
+///| Close all idle pooled connections.
+pub fn HttpHop::close(self : HttpHop, w : World) -> Unit {
+  for key in self.pool.keys() {
+    match self.pool.get(key) {
+      Some(pc) => close_transport(w, pc.conn)
+      None => ()
+    }
+    self.pool.remove(key)
+  }
+}
+
+fn close_transport(w : World, conn : TransportConn) -> Unit {
+  match conn {
+    Plain(fd) => tcp_close(w, fd)
+    Secure(tc) => tls::tls_close(w, tc)
+    PinnedTls13(fd, tc) => {
+      let alert = tc.close()
+      if alert.length() > 0 {
+        let _ = tcp_write(w, fd, bytes_to_raw_string(alert))
+      }
+      tcp_close(w, fd)
+    }
+  }
+}
+
+fn ascii_eq_icase(a : String, b : String) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    let mut ca = a.code_unit_at(i)
+    let mut cb = b.code_unit_at(i)
+    if ca >= 65 && ca <= 90 {
+      ca = ca + 32
+    }
+    if cb >= 65 && cb <= 90 {
+      cb = cb + 32
+    }
+    if ca != cb {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length())
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn trim_ascii(s : String) -> String {
+  let mut start = 0
+  let mut end = s.length()
+  while start < end {
+    let c = s.code_unit_at(start)
+    if c == 32 || c == 9 || c == 13 || c == 10 {
+      start = start + 1
+    } else {
+      break
+    }
+  }
+  while end > start {
+    let c = s.code_unit_at(end - 1)
+    if c == 32 || c == 9 || c == 13 || c == 10 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  s.slice(start, end)
+}
+
+fn parse_nonneg_i64(s : String) -> Option[Int64] {
+  let t = trim_ascii(s)
+  if t.length() == 0 || t.length() > 19 {
+    return None
+  }
+  let mut acc = 0L
+  let mut i = 0
+  while i < t.length() {
+    let c = t.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    let d = (c - 48).to_int64()
+    if acc > (9223372036854775807L - d) / 10L {
+      return None
+    }
+    acc = acc * 10L + d
+    i = i + 1
+  }
+  Some(acc)
+}
+
+///| Parse an RFC 9110 §5.6.7 IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`) into Unix seconds.
+pub fn parse_http_date_unix_secs(raw : String) -> Option[Int64] {
+  let s = trim_ascii(raw)
+  // Expected fixed length 29: "Sun, 06 Nov 1994 08:49:37 GMT"
+  if s.length() != 29 {
+    return None
+  }
+  if s.code_unit_at(3) != 44 ||
+  s.code_unit_at(4) != 32 ||
+  s.code_unit_at(7) != 32 ||
+  s.code_unit_at(11) != 32 ||
+  s.code_unit_at(16) != 32 ||
+  s.code_unit_at(19) != 58 ||
+  s.code_unit_at(22) != 58 ||
+  s.code_unit_at(25) != 32 ||
+  s.slice(26, 29) != "GMT" {
+    return None
+  }
+  let day = match parse_nonneg_i64(s.slice(5, 7)) {
+    Some(v) => v.to_int()
+    None => return None
+  }
+  let mon_str = s.slice(8, 11)
+  let month = if mon_str == "Jan" {
+    1
+  } else if mon_str == "Feb" {
+    2
+  } else if mon_str == "Mar" {
+    3
+  } else if mon_str == "Apr" {
+    4
+  } else if mon_str == "May" {
+    5
+  } else if mon_str == "Jun" {
+    6
+  } else if mon_str == "Jul" {
+    7
+  } else if mon_str == "Aug" {
+    8
+  } else if mon_str == "Sep" {
+    9
+  } else if mon_str == "Oct" {
+    10
+  } else if mon_str == "Nov" {
+    11
+  } else if mon_str == "Dec" {
+    12
+  } else {
+    return None
+  }
+  let year = match parse_nonneg_i64(s.slice(12, 16)) {
+    Some(v) => v.to_int()
+    None => return None
+  }
+  let hour = match parse_nonneg_i64(s.slice(17, 19)) {
+    Some(v) => v.to_int()
+    None => return None
+  }
+  let minute = match parse_nonneg_i64(s.slice(20, 22)) {
+    Some(v) => v.to_int()
+    None => return None
+  }
+  let second = match parse_nonneg_i64(s.slice(23, 25)) {
+    Some(v) => v.to_int()
+    None => return None
+  }
+  if day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 || year < 1970 {
+    return None
+  }
+  // Howard Hinnant's days_from_civil algorithm.
+  let y = if month <= 2 { year.to_int64() - 1L } else { year.to_int64() }
+  let era = if y >= 0L { y / 400L } else { (y - 399L) / 400L }
+  let yoe = (y - era * 400L).to_int()
+  let mp = if month > 2 { month - 3 } else { month + 9 }
+  let doy = (153 * mp + 2) / 5 + day - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  let days = era * 146097L + doe.to_int64() - 719468L
+  Some(days * 86400L + hour.to_int64() * 3600L + minute.to_int64() * 60L + second.to_int64())
+}
+
+///| Return true if `host` is a loopback, RFC 1918 private, link-local, CGNAT, ULA,
+///| multicast, reserved, or unspecified address that should be blocked when `allow_private_net == false`.
+pub fn is_private_or_special_host(host : String) -> Bool {
+  let h = ascii_lower(trim_ascii(host))
+  if h.length() == 0 {
+    return true
+  }
+  if h == "localhost" ||
+  h.ends_with(".localhost") ||
+  h.ends_with(".local") ||
+  h.ends_with(".internal") {
+    return true
+  }
+  let bare = if h.starts_with("[") && h.ends_with("]") && h.length() >= 2 {
+    h.slice(1, h.length() - 1)
+  } else {
+    h
+  }
+  if bare == "::1" || bare == "::" || bare == "0:0:0:0:0:0:0:1" || bare == "0:0:0:0:0:0:0:0" {
+    return true
+  }
+  if bare.starts_with("fe80:") ||
+  bare.starts_with("fe8") ||
+  bare.starts_with("fe9") ||
+  bare.starts_with("fea") ||
+  bare.starts_with("feb") ||
+  bare.starts_with("fc") ||
+  bare.starts_with("fd") ||
+  bare.starts_with("ff") ||
+  bare.starts_with("::ffff:") {
+    return true
+  }
+  match parse_ipv6_hextets(bare) {
+    Some(h) => {
+      let all_zero_6 = h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 && h[4] == 0 && h[5] == 0
+      // Unspecified `::` and loopback `::1` in any compressed/expanded/zero-padded form
+      if all_zero_6 && h[6] == 0 && (h[7] == 0 || h[7] == 1) {
+        return true
+      }
+      // IPv4-mapped IPv6 `::ffff:0:0/96` (including expanded `0:0:0:0:0:ffff:...`)
+      if h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 && h[4] == 0 && h[5] == 65535 {
+        return true
+      }
+      // Link-local `fe80::/10`, ULA `fc00::/7`, multicast `ff00::/8`
+      if (h[0] & 65472) == 65152 || (h[0] & 65024) == 64512 || (h[0] & 65280) == 65280 {
+        return true
+      }
+      return false
+    }
+    None => ()
+  }
+  // Reject integer-encoded IPv4 literals (e.g. `2130706433` or `0x7f000001`).
+  if bare.starts_with("0x") {
+    return true
+  }
+  match parse_nonneg_i64(bare) {
+    Some(_) => return true
+    None => ()
+  }
+  match parse_ipv4_octets(bare) {
+    Some((a, b, _, _)) => {
+      if a == 0 || a == 10 || a == 127 || a >= 224 {
+        return true
+      }
+      if a == 169 && b == 254 {
+        return true
+      }
+      if a == 172 && b >= 16 && b <= 31 {
+        return true
+      }
+      if a == 192 && b == 168 {
+        return true
+      }
+      if a == 100 && b >= 64 && b <= 127 {
+        return true
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn parse_ipv4_octets(s : String) -> Option[(Int, Int, Int, Int)] {
+  let parts : Array[Int] = []
+  let mut start = 0
+  let mut i = 0
+  while i <= s.length() {
+    if i == s.length() || s.code_unit_at(i) == 46 {
+      if i == start || i - start > 3 {
+        return None
+      }
+      // Reject leading-zero octal-ambiguous segments such as `010`.
+      if i - start > 1 && s.code_unit_at(start) == 48 {
+        return None
+      }
+      let mut octet = 0
+      let mut j = start
+      while j < i {
+        let c = s.code_unit_at(j)
+        if c < 48 || c > 57 {
+          return None
+        }
+        octet = octet * 10 + (c - 48)
+        j = j + 1
+      }
+      if octet > 255 {
+        return None
+      }
+      parts.push(octet)
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if parts.length() != 4 {
+    return None
+  }
+  Some((parts[0], parts[1], parts[2], parts[3]))
+}
+
+fn parse_ipv6_hextet(part : String) -> Option[Int] {
+  if part.length() == 0 || part.length() > 4 {
+    return None
+  }
+  let mut acc = 0
+  let mut i = 0
+  while i < part.length() {
+    let c = part.code_unit_at(i)
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else {
+      return None
+    }
+    acc = (acc << 4) | d
+    i = i + 1
+  }
+  Some(acc)
+}
+
+fn parse_ipv6_side(side : String, allow_trailing_ipv4 : Bool) -> Option[Array[Int]] {
+  let out : Array[Int] = []
+  if side.length() == 0 {
+    return Some(out)
+  }
+  let parts = side.split(":")
+  let mut i = 0
+  while i < parts.length() {
+    let p = parts[i]
+    if p.length() == 0 {
+      return None
+    }
+    if allow_trailing_ipv4 && i == parts.length() - 1 && p.contains(".") {
+      match parse_ipv4_octets(p) {
+        Some((a, b, c, d)) => {
+          out.push((a << 8) | b)
+          out.push((c << 8) | d)
+        }
+        None => return None
+      }
+    } else {
+      match parse_ipv6_hextet(p) {
+        Some(v) => out.push(v)
+        None => return None
+      }
+    }
+    i = i + 1
+  }
+  Some(out)
+}
+
+///| Strict RFC 3986 §3.2.2 / RFC 4291 unbracketed IPv6 literal parser returning 8 normalized 16-bit hextets.
+///| Rejects brackets, `%` zone IDs, leading/trailing single `:`, multiple `::`, >4-digit groups,
+///| embedded IPv4 outside the final segment, and invalid group counts.
+fn parse_ipv6_hextets(host : String) -> Option[Array[Int]] {
+  if host.length() < 2 {
+    return None
+  }
+  let mut dc_count = 0
+  let mut dc_pos = -1
+  let mut has_colon = false
+  let mut i = 0
+  while i < host.length() {
+    if host.code_unit_at(i) == 58 {
+      has_colon = true
+      if i + 1 < host.length() && host.code_unit_at(i + 1) == 58 {
+        dc_count = dc_count + 1
+        if dc_pos < 0 {
+          dc_pos = i
+        }
+      }
+    }
+    i = i + 1
+  }
+  if !has_colon || dc_count > 1 {
+    return None
+  }
+  let has_dc = dc_count == 1
+  if host.code_unit_at(0) == 58 && !(has_dc && dc_pos == 0) {
+    return None
+  }
+  if host.code_unit_at(host.length() - 1) == 58 && !(has_dc && dc_pos == host.length() - 2) {
+    return None
+  }
+  if has_dc {
+    let left_str = host.slice(0, dc_pos)
+    let right_str = host.slice(dc_pos + 2, host.length())
+    let left = match parse_ipv6_side(left_str, false) {
+      Some(v) => v
+      None => return None
+    }
+    let right = match parse_ipv6_side(right_str, true) {
+      Some(v) => v
+      None => return None
+    }
+    let total = left.length() + right.length()
+    if total >= 8 {
+      return None
+    }
+    let out : Array[Int] = []
+    let mut li = 0
+    while li < left.length() {
+      out.push(left[li])
+      li = li + 1
+    }
+    let mut zi = 0
+    while zi < 8 - total {
+      out.push(0)
+      zi = zi + 1
+    }
+    let mut ri = 0
+    while ri < right.length() {
+      out.push(right[ri])
+      ri = ri + 1
+    }
+    Some(out)
+  } else {
+    let all = match parse_ipv6_side(host, true) {
+      Some(v) => v
+      None => return None
+    }
+    if all.length() != 8 {
+      return None
+    }
+    Some(all)
+  }
+}
+
+///| Return true if `host` is a strict RFC 3986 §3.2.2 / RFC 4291 unbracketed numeric IPv6 literal.
+pub fn is_ipv6_literal(host : String) -> Bool {
+  parse_ipv6_hextets(host).is_some()
+}
+
+///| Return true if `host` is a strict numeric IPv4 literal (no leading-zero octal ambiguity)
+///| or a strict RFC 3986 §3.2.2 / RFC 4291 unbracketed numeric IPv6 literal (no `%` zone id).
+pub fn is_ip_literal(host : String) -> Bool {
+  if host.length() == 0 {
+    return false
+  }
+  match parse_ipv4_octets(host) {
+    Some(_) => true
+    None => is_ipv6_literal(host)
+  }
+}
+
+struct ParsedTarget {
+  scheme : String
+  host : String
+  connect_host : String
+  host_header : String
+  port : Int
+  request_target : String
+  pool_key : String
+  origin : String
+}
+
+fn parse_and_check_target(
+  raw_url : String,
+  policy : HttpHopPolicy,
+  resolver : Option[(String) -> Result[Array[String], String]],
+) -> Result[ParsedTarget, RuntimeError] {
+  let parsed = match url::Url::parse(raw_url) {
+    Ok(u) => u
+    Err(e) => return Err(RuntimeError::InvalidConfig("invalid url: " + e.to_string()))
+  }
+  let scheme = ascii_lower(parsed.scheme())
+  if scheme != "https" && scheme != "http" {
+    return Err(RuntimeError::InvalidConfig("unsupported url scheme: " + scheme))
+  }
+  if scheme == "http" && !policy.allow_http {
+    return Err(RuntimeError::InvalidConfig("plain http disallowed by HttpHopPolicy"))
+  }
+  let raw_host = parsed.hostname()
+  if raw_host.length() == 0 {
+    return Err(RuntimeError::InvalidConfig("url missing host"))
+  }
+  let host_for_connect = if raw_host.starts_with("[") && raw_host.ends_with("]") && raw_host.length() >= 2 {
+    raw_host.slice(1, raw_host.length() - 1)
+  } else {
+    raw_host
+  }
+  let mut connect_host = host_for_connect
+  if !policy.allow_private_net && is_private_or_special_host(raw_host) {
+    return Err(RuntimeError::SsrfBlocked("private/special host blocked: " + raw_host))
+  }
+  match resolver {
+    Some(resolve_fn) => {
+      let ips = match resolve_fn(host_for_connect) {
+        Ok(list) => list
+        Err(msg) => return Err(RuntimeError::Network("dns resolve failed: " + msg))
+      }
+      if ips.length() == 0 {
+        return Err(RuntimeError::Network("dns resolve returned no addresses"))
+      }
+      if !policy.allow_private_net {
+        let mut idx = 0
+        while idx < ips.length() {
+          if !is_ip_literal(ips[idx]) {
+            return Err(
+              RuntimeError::InvalidConfig(
+                "resolver must return numeric IP literals under strict_public policy",
+              ),
+            )
+          }
+          if is_private_or_special_host(ips[idx]) {
+            return Err(
+              RuntimeError::SsrfBlocked(
+                "dns rebinding blocked: " + raw_host + " resolved to private/special IP " + ips[idx],
+              ),
+            )
+          }
+          idx = idx + 1
+        }
+      }
+      // Pin the exact validated IP for TCP dial so no second DNS lookup can rebind (zero TOCTOU).
+      connect_host = ips[0]
+    }
+    None =>
+    if !policy.allow_private_net && !is_ip_literal(host_for_connect) {
+      return Err(
+        RuntimeError::InvalidConfig(
+          "strict_public policy requires HttpHop::with_resolver(...) for hostnames to prevent DNS rebinding",
+        ),
+      )
+    }
+  }
+  let default_port = if scheme == "https" { 443 } else { 80 }
+  let port = match parsed.port() {
+    Some(p) => p
+    None => default_port
+  }
+  if port <= 0 || port > 65535 {
+    return Err(RuntimeError::InvalidConfig("invalid port"))
+  }
+  let host_header = if port == default_port {
+    raw_host
+  } else {
+    raw_host + ":" + port.to_string()
+  }
+  let pathname = parsed.path()
+  let path_part = if pathname.length() == 0 { "/" } else { pathname }
+  let req_target = match parsed.query() {
+    Some(q) => path_part + "?" + q
+    None => path_part
+  }
+  let pool_key = scheme + "://" + raw_host + ":" + port.to_string()
+  Ok(
+    ParsedTarget::{
+      scheme: scheme,
+      host: host_for_connect,
+      connect_host: connect_host,
+      host_header: host_header,
+      port: port,
+      request_target: req_target,
+      pool_key: pool_key,
+      origin: pool_key,
+    },
+  )
+}
+
+fn contains_crlf(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 13 || c == 10 || c == 0 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn build_http11_request_bytes(
+  method : String,
+  target : ParsedTarget,
+  headers : Array[(String, String)],
+  body : Bytes,
+) -> Result[Bytes, RuntimeError] {
+  if contains_crlf(method) || contains_crlf(target.request_target) {
+    return Err(RuntimeError::InvalidConfig("CRLF injection in request line"))
+  }
+  let sb = StringBuilder::with_capacity(256 + body.length())
+  sb.write_string(method)
+  sb.write_byte(b' ')
+  sb.write_string(target.request_target)
+  sb.write_string(" HTTP/1.1\r\n")
+  let mut has_host = false
+  let mut has_conn = false
+  let mut has_cl = false
+  let mut i = 0
+  while i < headers.length() {
+    let (k, v) = headers[i]
+    if contains_crlf(k) || contains_crlf(v) {
+      return Err(RuntimeError::InvalidConfig("CRLF injection in header"))
+    }
+    if ascii_eq_icase(k, "host") {
+      has_host = true
+    } else if ascii_eq_icase(k, "connection") {
+      has_conn = true
+    } else if ascii_eq_icase(k, "content-length") {
+      has_cl = true
+    }
+    sb.write_string(k)
+    sb.write_string(": ")
+    sb.write_string(v)
+    sb.write_string("\r\n")
+    i = i + 1
+  }
+  if !has_host {
+    sb.write_string("Host: ")
+    sb.write_string(target.host_header)
+    sb.write_string("\r\n")
+  }
+  if !has_conn {
+    sb.write_string("Connection: keep-alive\r\n")
+  }
+  if !has_cl && (body.length() > 0 || method == "PUT" || method == "POST" || method == "PROPFIND") {
+    sb.write_string("Content-Length: ")
+    sb.write_string(body.length().to_string())
+    sb.write_string("\r\n")
+  }
+  sb.write_string("\r\n")
+  let head_bytes = sb.to_string().to_bytes()
+  if body.length() == 0 {
+    Ok(head_bytes)
+  } else {
+    Ok(head_bytes.concat(body))
+  }
+}
+
+fn write_all_transport(
+  w : World,
+  conn : TransportConn,
+  data : Bytes,
+  write_timeout_ms : Int,
+) -> Result[Unit, RuntimeError] {
+  match conn {
+    Plain(fd) => {
+      let deadline = if write_timeout_ms > 0 { monotonic_ms() + write_timeout_ms.to_int64() } else { 0L }
+      let p_opt = if write_timeout_ms > 0 {
+        match net::poller_new(w) {
+          Ok(p) => {
+            let _ = net::poller_add(w, p, fd, net::EV_WRITE)
+            Some(p)
+          }
+          Err(e) => return Err(RuntimeError::Network(e))
+        }
+      } else {
+        None
+      }
+      let mut off = 0
+      while off < data.length() {
+        match p_opt {
+          Some(p) => {
+            let rem = deadline - monotonic_ms()
+            if rem <= 0L {
+              net::poller_close(w, p)
+              return Err(RuntimeError::Network("http write timeout"))
+            }
+            match net::poller_wait_result(w, p, rem.to_int()) {
+              net::WaitResult::Timeout => {
+                net::poller_close(w, p)
+                return Err(RuntimeError::Network("http write timeout"))
+              }
+              net::WaitResult::Error => {
+                net::poller_close(w, p)
+                return Err(RuntimeError::Network("http write poll error"))
+              }
+              net::WaitResult::Ready(_) => ()
+            }
+          }
+          None => ()
+        }
+        let slice = if off == 0 { data } else { data.slice(off, data.length()) }
+        let s = bytes_to_raw_string(slice)
+        let n = tcp_write(w, fd, s)
+        if n <= 0 {
+          match p_opt {
+            Some(p) => net::poller_close(w, p)
+            None => ()
+          }
+          return Err(RuntimeError::Network("tcp_write failed"))
+        }
+        off = off + n
+      }
+      match p_opt {
+        Some(p) => net::poller_close(w, p)
+        None => ()
+      }
+      Ok(())
+    }
+    Secure(tc) => {
+      match tls::tls_write_bytes(w, tc, data) {
+        Ok(n) =>
+        if n == data.length() {
+          Ok(())
+        } else {
+          Err(RuntimeError::Network("short tls_write_bytes"))
+        }
+        Err(msg) => Err(RuntimeError::Network("tls_write_bytes failed: " + msg))
+      }
+    }
+    PinnedTls13(fd, tc) => {
+      let enc = match tc.write(data) {
+        Ok(b) => b
+        Err(fail) => return Err(RuntimeError::Network("tls13 write: " + tls13::tls_error_message(fail.error)))
+      }
+      write_all_transport(w, TransportConn::Plain(fd), enc, write_timeout_ms)
+    }
+  }
+}
+
+fn read_chunk_transport(
+  w : World,
+  conn : TransportConn,
+  max_bytes : Int,
+  read_timeout_ms : Int,
+) -> Result[Option[Bytes], RuntimeError] {
+  match conn {
+    Plain(fd) => {
+      if read_timeout_ms > 0 {
+        let p = match net::poller_new(w) {
+          Ok(v) => v
+          Err(e) => return Err(RuntimeError::Network(e))
+        }
+        let _ = net::poller_add(w, p, fd, net::EV_READ)
+        let wr = net::poller_wait_result(w, p, read_timeout_ms)
+        net::poller_close(w, p)
+        match wr {
+          net::WaitResult::Timeout => return Err(RuntimeError::Network("http read timeout"))
+          net::WaitResult::Error => return Err(RuntimeError::Network("http poll error"))
+          net::WaitResult::Ready(_) => ()
+        }
+      }
+      let s = tcp_read(w, fd, max_bytes)
+      if s.length() == 0 {
+        Ok(None)
+      } else {
+        Ok(Some(s.to_bytes()))
+      }
+    }
+    Secure(tc) => {
+      match tls::tls_read_bytes_result(w, tc, max_bytes, read_timeout_ms) {
+        tls::TlsReadResult::Data(b) => Ok(Some(b))
+        tls::TlsReadResult::Eof => Ok(None)
+        tls::TlsReadResult::Timeout => Err(RuntimeError::Network("tls read timeout"))
+        tls::TlsReadResult::Woken => Err(RuntimeError::Network("tls read interrupted"))
+        tls::TlsReadResult::Error(msg) => Err(RuntimeError::Network("tls read failed: " + msg))
+      }
+    }
+    PinnedTls13(fd, tc) => {
+      while true {
+        match read_chunk_transport(w, TransportConn::Plain(fd), max_bytes, read_timeout_ms)? {
+          None => return Ok(None)
+          Some(raw) => {
+            let outs = match tc.feed(raw) {
+              Ok(o) => o
+              Err(fail) => {
+                if fail.alert.length() > 0 {
+                  let _ = write_all_transport(w, TransportConn::Plain(fd), fail.alert, read_timeout_ms)
+                }
+                return Err(RuntimeError::Network("tls13 read: " + tls13::tls_error_message(fail.error)))
+              }
+            }
+            let mut acc = Bytes::new(0)
+            let mut oi = 0
+            let mut peer_closed = false
+            while oi < outs.length() {
+              match outs[oi] {
+                tls13::Output::Send(rec) => write_all_transport(w, TransportConn::Plain(fd), rec, read_timeout_ms)?
+                tls13::Output::AppData(b) => acc = if acc.length() == 0 { b } else { acc.concat(b) }
+                tls13::Output::PeerClosed => peer_closed = true
+                _ => ()
+              }
+              oi = oi + 1
+            }
+            if acc.length() > 0 {
+              return Ok(Some(acc))
+            }
+            if peer_closed {
+              return Ok(None)
+            }
+          }
+        }
+      }
+      Ok(None)
+    }
+  }
+}
+
+fn bytes_to_raw_string(b : Bytes) -> String {
+  let sb = StringBuilder::with_capacity(b.length())
+  sb.write_bytes(b)
+  sb.to_string()
+}
+
+fn find_header_end(buf : Bytes) -> Int {
+  let mut i = 0
+  while i + 3 < buf.length() {
+    if buf[i].to_int() == 13 &&
+    buf[i + 1].to_int() == 10 &&
+    buf[i + 2].to_int() == 13 &&
+    buf[i + 3].to_int() == 10 {
+      return i + 4
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn read_http11_response(
+  w : World,
+  pc : PooledConn,
+  method : String,
+  policy : HttpHopPolicy,
+) -> Result[(HttpHopResponse, Bool), RuntimeError] {
+  let mut buf = pc.leftover
+  pc.leftover = Bytes::new(0)
+  // Loop past any interim 1xx responses (100 Continue, 102 Processing, 103 Early Hints, etc.)
+  // except 101 Switching Protocols, preventing response desync on Keep-Alive connections.
+  let mut interim_count = 0
+  while true {
+    let mut head_end = find_header_end(buf)
+    while head_end < 0 {
+      if buf.length() > 262144 {
+        return Err(RuntimeError::Http("response header exceeded 256 KiB"))
+      }
+      match read_chunk_transport(w, pc.conn, 16384, policy.read_timeout_ms)? {
+        None =>
+        if buf.length() == 0 {
+          return Err(RuntimeError::Network("eof before response"))
+        } else {
+          return Err(RuntimeError::Http("truncated response header"))
+        }
+        Some(chunk) => {
+          buf = buf.concat(chunk)
+          head_end = find_header_end(buf)
+        }
+      }
+    }
+    let head_str = bytes_to_raw_string(buf.slice(0, head_end - 4))
+    let parsed = match http::parse_response_head(head_str) {
+      Ok(h) => h
+      Err(msg) => return Err(RuntimeError::Http("malformed response head: " + msg))
+    }
+    let mut rem = buf.slice(head_end, buf.length())
+    if parsed.status >= 100 && parsed.status < 200 && parsed.status != 101 {
+      interim_count = interim_count + 1
+      if interim_count > 8 {
+        return Err(RuntimeError::Http("too many interim 1xx responses"))
+      }
+      buf = rem
+      continue
+    }
+    let headers : Array[(String, String)] = []
+    let mut is_chunked = false
+    let mut content_length : Option[Int64] = None
+    let mut conn_close = false
+    let mut i = 0
+    while i < parsed.names.length() {
+      let k = parsed.names[i]
+      let v = parsed.values[i]
+      headers.push((k, v))
+      if ascii_eq_icase(k, "transfer-encoding") {
+        if ascii_lower(v).contains("chunked") {
+          is_chunked = true
+        }
+      } else if ascii_eq_icase(k, "content-length") {
+        match parse_nonneg_i64(v) {
+          Some(n) => content_length = Some(n)
+          None => return Err(RuntimeError::Http("invalid Content-Length"))
+        }
+      } else if ascii_eq_icase(k, "connection") {
+        if ascii_lower(v).contains("close") {
+          conn_close = true
+        }
+      }
+      i = i + 1
+    }
+    if parsed.version == "HTTP/1.0" {
+      conn_close = true
+    }
+    if method == "HEAD" || parsed.status == 101 || parsed.status == 204 || parsed.status == 304 {
+      pc.leftover = rem
+      return Ok((HttpHopResponse::{ status: parsed.status, headers: headers, body: Bytes::new(0) }, !conn_close))
+    }
+    if is_chunked {
+      let dec = http::chunked_decoder_new()
+      let out = StringBuilder::with_capacity(1024)
+      let mut done = false
+      while !done {
+        if rem.length() > 0 {
+          if rem.length().to_int64() > policy.max_response_bytes + 65536L {
+            return Err(RuntimeError::Http("chunked buffer exceeded max_response_bytes"))
+          }
+          let s = bytes_to_raw_string(rem)
+          let (rc, consumed) = http::chunked_decoder_feed(dec, s, 0, out)
+          if rc < 0 {
+            return Err(RuntimeError::Http("malformed chunked response body"))
+          }
+          if out.length().to_int64() > policy.max_response_bytes {
+            return Err(RuntimeError::Http("response body exceeded max_response_bytes"))
+          }
+          rem = if consumed >= rem.length() { Bytes::new(0) } else { rem.slice(consumed, rem.length()) }
+          if rc == 1 {
+            done = true
+            break
+          }
+        }
+        if !done {
+          match read_chunk_transport(w, pc.conn, 32768, policy.read_timeout_ms)? {
+            None => return Err(RuntimeError::Http("unexpected EOF in chunked body"))
+            Some(chunk) => rem = rem.concat(chunk)
+          }
+        }
+      }
+      pc.leftover = rem
+      return Ok((HttpHopResponse::{ status: parsed.status, headers: headers, body: out.to_string().to_bytes() }, !conn_close))
+    }
+    match content_length {
+      Some(cl) => {
+        if cl > policy.max_response_bytes {
+          return Err(RuntimeError::Http("Content-Length exceeded max_response_bytes"))
+        }
+        let want = cl.to_int()
+        let body_buf = StringBuilder::with_capacity(want)
+        if rem.length() >= want {
+          body_buf.write_bytes(rem.slice(0, want))
+          pc.leftover = rem.slice(want, rem.length())
+        } else {
+          body_buf.write_bytes(rem)
+          let mut have = rem.length()
+          while have < want {
+            let to_read = if want - have < 65536 { want - have } else { 65536 }
+            match read_chunk_transport(w, pc.conn, to_read, policy.read_timeout_ms)? {
+              None => return Err(RuntimeError::Http("truncated response body"))
+              Some(chunk) => {
+                if have + chunk.length() <= want {
+                  body_buf.write_bytes(chunk)
+                  have = have + chunk.length()
+                } else {
+                  let take = want - have
+                  body_buf.write_bytes(chunk.slice(0, take))
+                  pc.leftover = chunk.slice(take, chunk.length())
+                  have = want
+                }
+              }
+            }
+          }
+        }
+        return Ok((HttpHopResponse::{ status: parsed.status, headers: headers, body: body_buf.to_string().to_bytes() }, !conn_close))
+      }
+      None => {
+        // Read until EOF with incremental size cap; connection cannot be reused.
+        if rem.length().to_int64() > policy.max_response_bytes {
+          return Err(RuntimeError::Http("response body exceeded max_response_bytes"))
+        }
+        let body_buf = StringBuilder::with_capacity(rem.length())
+        body_buf.write_bytes(rem)
+        let mut have = rem.length().to_int64()
+        while true {
+          match read_chunk_transport(w, pc.conn, 32768, policy.read_timeout_ms)? {
+            None => break
+            Some(chunk) => {
+              have = have + chunk.length().to_int64()
+              if have > policy.max_response_bytes {
+                return Err(RuntimeError::Http("response body exceeded max_response_bytes"))
+              }
+              body_buf.write_bytes(chunk)
+            }
+          }
+        }
+        return Ok((HttpHopResponse::{ status: parsed.status, headers: headers, body: body_buf.to_string().to_bytes() }, false))
+      }
+    }
+  }
+  Err(RuntimeError::Http("unreachable"))
+}
+
+fn HttpHop::open_connection(
+  self : HttpHop,
+  w : World,
+  target : ParsedTarget,
+) -> Result[PooledConn, RuntimeError] {
+  self.last_dial_ip = Some(target.connect_host)
+  if target.scheme == "https" {
+    if target.connect_host != target.host {
+      // Connect strictly to the pre-validated IP while keeping original hostname for TLS SNI & cert SAN.
+      let fd = match dial::tcp_connect_timeout(w, target.connect_host, target.port, self.policy.connect_timeout_ms) {
+        Ok(f) => f
+        Err(e) => return Err(RuntimeError::Network("tcp connect to validated IP failed: " + e.message))
+      }
+      let tc = match build_wss_tls_client(w, target.host, self.tls_trust) {
+        Ok(c) => c
+        Err(e) => {
+          tcp_close(w, fd)
+          return Err(e)
+        }
+      }
+      let start_outs = match tc.start() {
+        Ok(o) => o
+        Err(fail) => {
+          tcp_close(w, fd)
+          return Err(RuntimeError::Network("tls13 start: " + tls13::tls_error_message(fail.error)))
+        }
+      }
+      let mut si = 0
+      while si < start_outs.length() {
+        match start_outs[si] {
+          tls13::Output::Send(rec) =>
+          match write_all_transport(w, TransportConn::Plain(fd), rec, self.policy.write_timeout_ms) {
+            Ok(_) => ()
+            Err(e) => {
+              tcp_close(w, fd)
+              return Err(e)
+            }
+          }
+          _ => ()
+        }
+        si = si + 1
+      }
+      while !tc.is_connected() {
+        let raw = match read_chunk_transport(w, TransportConn::Plain(fd), 16384, self.policy.read_timeout_ms) {
+          Ok(Some(b)) => b
+          Ok(None) => {
+            tcp_close(w, fd)
+            return Err(RuntimeError::Closed)
+          }
+          Err(e) => {
+            tcp_close(w, fd)
+            return Err(e)
+          }
+        }
+        let outs = match tc.feed(raw) {
+          Ok(o) => o
+          Err(fail) => {
+            if fail.alert.length() > 0 {
+              let _ = write_all_transport(w, TransportConn::Plain(fd), fail.alert, self.policy.write_timeout_ms)
+            }
+            tcp_close(w, fd)
+            return Err(RuntimeError::Network("tls13 handshake: " + tls13::tls_error_message(fail.error)))
+          }
+        }
+        let mut oi = 0
+        while oi < outs.length() {
+          match outs[oi] {
+            tls13::Output::Send(rec) =>
+            match write_all_transport(w, TransportConn::Plain(fd), rec, self.policy.write_timeout_ms) {
+              Ok(_) => ()
+              Err(e) => {
+                tcp_close(w, fd)
+                return Err(e)
+              }
+            }
+            tls13::Output::PeerClosed => {
+              tcp_close(w, fd)
+              return Err(RuntimeError::Closed)
+            }
+            _ => ()
+          }
+          oi = oi + 1
+        }
+      }
+      self.connections_opened = self.connections_opened + 1
+      return Ok(PooledConn::{ conn: TransportConn::PinnedTls13(fd, tc), leftover: Bytes::new(0) })
+    }
+    let cfg = tls::TlsConfig::{
+      verify_cert: self.policy.verify_tls,
+      connect_timeout_ms: self.policy.connect_timeout_ms,
+      read_timeout_ms: self.policy.read_timeout_ms,
+      write_timeout_ms: self.policy.write_timeout_ms,
+      alpn: ["http/1.1"],
+    }
+    match tls::tls_connect_with(w, target.connect_host, target.port, cfg) {
+      Ok(tc) => {
+        self.connections_opened = self.connections_opened + 1
+        Ok(PooledConn::{ conn: TransportConn::Secure(tc), leftover: Bytes::new(0) })
+      }
+      Err(msg) => Err(RuntimeError::Network("tls connect failed: " + msg))
+    }
+  } else {
+    match dial::tcp_connect_timeout(w, target.connect_host, target.port, self.policy.connect_timeout_ms) {
+      Ok(fd) => {
+        self.connections_opened = self.connections_opened + 1
+        Ok(PooledConn::{ conn: TransportConn::Plain(fd), leftover: Bytes::new(0) })
+      }
+      Err(e) => Err(RuntimeError::Network("tcp connect failed: " + e.message))
+    }
+  }
+}
+
+///| Only safe/idempotent methods may be automatically retried on a stale Keep-Alive error.
+///| `MOVE`, `POST`, `PATCH`, `MKCOL` are NEVER blindly retried after an ambiguous transport error.
+pub fn is_safe_keepalive_retry_method(method : String) -> Bool {
+  method == "GET" ||
+  method == "HEAD" ||
+  method == "PROPFIND" ||
+  method == "OPTIONS" ||
+  method == "PUT" ||
+  method == "DELETE"
+}
+
+fn HttpHop::send_once(
+  self : HttpHop,
+  w : World,
+  method : String,
+  target : ParsedTarget,
+  headers : Array[(String, String)],
+  body : Bytes,
+) -> Result[HttpHopResponse, RuntimeError] {
+  let wire = build_http11_request_bytes(method, target, headers, body)?
+  let mut reused = false
+  let pc = match self.pool.get(target.pool_key) {
+    Some(existing) => {
+      self.pool.remove(target.pool_key)
+      reused = true
+      existing
+    }
+    None => self.open_connection(w, target)?
+  }
+  let res = match write_all_transport(w, pc.conn, wire, self.policy.write_timeout_ms) {
+    Ok(_) => read_http11_response(w, pc, method, self.policy)
+    Err(e) => Err(e)
+  }
+  match res {
+    Ok((resp, keep_alive)) => {
+      self.requests_sent = self.requests_sent + 1
+      if keep_alive {
+        self.pool.set(target.pool_key, pc)
+      } else {
+        close_transport(w, pc.conn)
+      }
+      Ok(resp)
+    }
+    Err(err) => {
+      close_transport(w, pc.conn)
+      if reused && is_safe_keepalive_retry_method(method) {
+        // Stale pooled Keep-Alive connection on a safe/idempotent method: reconnect once.
+        let fresh = self.open_connection(w, target)?
+        let res2 = match write_all_transport(w, fresh.conn, wire, self.policy.write_timeout_ms) {
+          Ok(_) => read_http11_response(w, fresh, method, self.policy)
+          Err(e) => Err(e)
+        }
+        match res2 {
+          Ok((resp, keep_alive)) => {
+            self.requests_sent = self.requests_sent + 1
+            if keep_alive {
+              self.pool.set(target.pool_key, fresh)
+            } else {
+              close_transport(w, fresh.conn)
+            }
+            Ok(resp)
+          }
+          Err(err2) => {
+            close_transport(w, fresh.conn)
+            Err(err2)
+          }
+        }
+      } else {
+        Err(err)
+      }
+    }
+  }
+}
+
+fn strip_auth_headers(headers : Array[(String, String)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let mut i = 0
+  while i < headers.length() {
+    let (k, v) = headers[i]
+    if !ascii_eq_icase(k, "authorization") && !ascii_eq_icase(k, "host") {
+      out.push((k, v))
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn strip_host_header(headers : Array[(String, String)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let mut i = 0
+  while i < headers.length() {
+    let (k, v) = headers[i]
+    if !ascii_eq_icase(k, "host") {
+      out.push((k, v))
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn retry_delay_ms(w : World, resp : HttpHopResponse, attempt : Int, max_delay : Int64) -> Int64 {
+  match resp.header("retry-after") {
+    Some(raw) =>
+    match parse_nonneg_i64(raw) {
+      Some(secs) => {
+        let ms = if secs > 3600L { 3600000L } else { secs * 1000L }
+        if ms > max_delay { max_delay } else { ms }
+      }
+      None =>
+      match parse_http_date_unix_secs(raw) {
+        Some(target_secs) => {
+          let now_secs = clock_now_ms(w) / 1000L
+          let delta_secs = target_secs - now_secs
+          if delta_secs <= 0L {
+            0L
+          } else {
+            let ms = if delta_secs > 3600L { 3600000L } else { delta_secs * 1000L }
+            if ms > max_delay { max_delay } else { ms }
+          }
+        }
+        None => backoff_ms(attempt, max_delay)
+      }
+    }
+    None => backoff_ms(attempt, max_delay)
+  }
+}
+
+fn backoff_ms(attempt : Int, max_delay : Int64) -> Int64 {
+  let base = 100L << (if attempt > 6 { 6 } else { attempt })
+  if base > max_delay { max_delay } else { base }
+}
+
+///| Execute an HTTP request with Keep-Alive connection reuse, `429`/`503` Retry-After backoff,
+///| SSRF policy enforcement, and redirect security guard.
+pub fn HttpHop::send(
+  self : HttpHop,
+  w : World,
+  req : HttpHopRequest,
+) -> Result[HttpHopResponse, RuntimeError] {
+  let mut cur_url = req.url
+  let mut cur_method = req.method
+  let mut cur_headers = req.headers
+  let mut cur_body = req.body
+  let allow_redir = req.allow_redirects && self.policy.allow_redirects
+  let mut redirects = 0
+  while true {
+    let target = parse_and_check_target(cur_url, self.policy, self.resolver)?
+    let mut attempt = 0
+    let mut resp : Option[HttpHopResponse] = None
+    while true {
+      let r = self.send_once(w, cur_method, target, cur_headers, cur_body)?
+      if (r.status == 429 || r.status == 503) && attempt < self.policy.max_retries {
+        let delay = retry_delay_ms(w, r, attempt, self.policy.max_retry_delay_ms)
+        if delay > 0L {
+          sleep_ms(w, delay.to_int())
+        }
+        attempt = attempt + 1
+        continue
+      }
+      resp = Some(r)
+      break
+    }
+    let final_resp = match resp {
+      Some(r) => r
+      None => return Err(RuntimeError::Http("no response"))
+    }
+    let is_redir = final_resp.status == 301 ||
+    final_resp.status == 302 ||
+    final_resp.status == 303 ||
+    final_resp.status == 307 ||
+    final_resp.status == 308
+    if is_redir {
+      if !allow_redir {
+        return Err(RuntimeError::RedirectBlocked("redirects disabled (status " + final_resp.status.to_string() + ")"))
+      }
+      if redirects >= self.policy.max_redirects {
+        return Err(RuntimeError::RedirectBlocked("max_redirects exceeded"))
+      }
+      let loc = match final_resp.header("location") {
+        Some(l) => l
+        None => return Err(RuntimeError::RedirectBlocked("redirect missing Location header"))
+      }
+      let base_parsed = match url::Url::parse(cur_url) {
+        Ok(u) => u
+        Err(e) => return Err(RuntimeError::RedirectBlocked(e.to_string()))
+      }
+      let next_parsed = match base_parsed.join(loc) {
+        Ok(u) => u
+        Err(e) => return Err(RuntimeError::RedirectBlocked(e.to_string()))
+      }
+      let next_url = next_parsed.as_str()
+      let next_target = parse_and_check_target(next_url, self.policy, self.resolver)?
+      if target.scheme == "https" && next_target.scheme != "https" {
+        return Err(RuntimeError::RedirectBlocked("HTTPS->HTTP downgrade blocked"))
+      }
+      if next_target.origin != target.origin {
+        cur_headers = strip_auth_headers(cur_headers)
+      } else {
+        cur_headers = strip_host_header(cur_headers)
+      }
+      if final_resp.status == 303 {
+        cur_method = "GET"
+        cur_body = Bytes::new(0)
+      }
+      cur_url = next_url
+      redirects = redirects + 1
+      continue
+    }
+    return Ok(final_resp)
+  }
+  Err(RuntimeError::Http("unreachable"))
+}

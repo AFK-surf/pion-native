@@ -1,0 +1,18 @@
+[package]
+name = "seep_runtime_e2e_threads"
+version = "0.1.0"
+
+[dependencies]
+seep_runtime = { path = "../.." }
+fs_ops = { path = "../../../fs_ops" }
+dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "0aec02990a6117085d8c68e1bfa380232b0c215a", subdir = "packages/dstate_sync" }
+seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "0aec02990a6117085d8c68e1bfa380232b0c215a", subdir = "packages/seep" }
+seep_s3 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "0aec02990a6117085d8c68e1bfa380232b0c215a", subdir = "packages/seep_s3" }
+seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "0aec02990a6117085d8c68e1bfa380232b0c215a", subdir = "packages/seep_webdav" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "0aec02990a6117085d8c68e1bfa380232b0c215a", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "0aec02990a6117085d8c68e1bfa380232b0c215a", subdir = "packages/crypto" }
+tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "0aec02990a6117085d8c68e1bfa380232b0c215a", subdir = "packages/tls13" }
+websocket = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "0aec02990a6117085d8c68e1bfa380232b0c215a", subdir = "packages/websocket" }
+http = { std = true }
+dial = { std = true }
+net = { std = true }

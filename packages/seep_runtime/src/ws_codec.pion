@@ -1,0 +1,286 @@
+///| Pure RFC 6455 WebSocket handshake and binary framing codec for `seep_runtime`.
+///| Used by both `serve_relay` (server) and `dial_meet_ws` / `SeepHost` (client).
+
+import "base64"
+import "crypto"
+
+let ws_magic_guid : String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub let ws_opcode_binary : Int = 2
+pub let ws_opcode_close : Int = 8
+pub let ws_opcode_ping : Int = 9
+pub let ws_opcode_pong : Int = 10
+
+///| Compute RFC 6455 `Sec-WebSocket-Accept` from `Sec-WebSocket-Key`.
+pub fn ws_accept_key(sec_key : String) -> String {
+  let digest = crypto::sha1((sec_key + ws_magic_guid).to_bytes())
+  base64::encode(digest)
+}
+
+///| Encode a single RFC 6455 WebSocket frame (`masked = true` for client->server).
+pub fn ws_encode_frame(opcode : Int, payload : Bytes, masked : Bool, mask_key : Bytes) -> Bytes {
+  let len = payload.length()
+  let extra_len = if len <= 125 { 0 } else if len <= 65535 { 2 } else { 8 }
+  let mask_len = if masked { 4 } else { 0 }
+  let out = Bytes::new(2 + extra_len + mask_len + len)
+  out[0] = (0x80 | (opcode & 0x0f)).to_byte()
+  let mask_bit = if masked { 0x80 } else { 0 }
+  let mut pos = 2
+  if len <= 125 {
+    out[1] = (mask_bit | len).to_byte()
+  } else if len <= 65535 {
+    out[1] = (mask_bit | 126).to_byte()
+    out[2] = ((len >> 8) & 255).to_byte()
+    out[3] = (len & 255).to_byte()
+    pos = 4
+  } else {
+    out[1] = (mask_bit | 127).to_byte()
+    let len64 = len.to_int64()
+    out[2] = ((len64 >> 56) & 255L).to_int().to_byte()
+    out[3] = ((len64 >> 48) & 255L).to_int().to_byte()
+    out[4] = ((len64 >> 40) & 255L).to_int().to_byte()
+    out[5] = ((len64 >> 32) & 255L).to_int().to_byte()
+    out[6] = ((len64 >> 24) & 255L).to_int().to_byte()
+    out[7] = ((len64 >> 16) & 255L).to_int().to_byte()
+    out[8] = ((len64 >> 8) & 255L).to_int().to_byte()
+    out[9] = (len64 & 255L).to_int().to_byte()
+    pos = 10
+  }
+  if masked {
+    let k0 = if mask_key.length() >= 4 { mask_key[0] } else { (0x5a).to_byte() }
+    let k1 = if mask_key.length() >= 4 { mask_key[1] } else { (0xa5).to_byte() }
+    let k2 = if mask_key.length() >= 4 { mask_key[2] } else { (0x3c).to_byte() }
+    let k3 = if mask_key.length() >= 4 { mask_key[3] } else { (0xc3).to_byte() }
+    out[pos] = k0
+    out[pos + 1] = k1
+    out[pos + 2] = k2
+    out[pos + 3] = k3
+    pos = pos + 4
+    let mut i = 0
+    while i < len {
+      let m = match i & 3 {
+        0 => k0.to_int()
+        1 => k1.to_int()
+        2 => k2.to_int()
+        _ => k3.to_int()
+      }
+      out[pos + i] = (payload[i].to_int() ^ m).to_byte()
+      i = i + 1
+    }
+  } else {
+    payload.blit_to(out, 0, pos, len)
+  }
+  out
+}
+
+///| Decoded RFC 6455 WebSocket frame.
+pub struct WsFrame {
+  pub opcode : Int
+  pub payload : Bytes
+}
+
+///| Incremental RFC 6455 WebSocket frame decoder with bounded payload limit.
+pub struct WsFrameDecoder {
+  priv mut buf : Bytes
+  priv max_payload : Int
+  priv require_masked : Bool
+}
+
+///| Create a decoder (`require_masked = true` on server, `false` on client).
+pub fn WsFrameDecoder::new(max_payload : Int, require_masked : Bool) -> WsFrameDecoder {
+  WsFrameDecoder::{ buf: Bytes::new(0), max_payload: max_payload, require_masked: require_masked }
+}
+
+///| Feed newly received wire bytes and decode all complete frames currently buffered.
+pub fn WsFrameDecoder::push(
+  self : WsFrameDecoder,
+  data : Bytes,
+) -> Result[Array[WsFrame], RuntimeError] {
+  if data.length() > 0 {
+    self.buf = if self.buf.length() == 0 { data } else { self.buf.concat(data) }
+  }
+  let frames : Array[WsFrame] = []
+  let mut off = 0
+  while off + 2 <= self.buf.length() {
+    let b0 = self.buf[off].to_int()
+    let b1 = self.buf[off + 1].to_int()
+    let opcode = b0 & 0x0f
+    let masked = (b1 & 0x80) != 0
+    if self.require_masked && !masked {
+      return Err(RuntimeError::Protocol("unmasked client websocket frame"))
+    }
+    let mut plen = (b1 & 0x7f).to_int64()
+    let mut hdr = 2
+    if plen == 126L {
+      if off + 4 > self.buf.length() {
+        break
+      }
+      plen = ((self.buf[off + 2].to_int() << 8) | self.buf[off + 3].to_int()).to_int64()
+      hdr = 4
+    } else if plen == 127L {
+      if off + 10 > self.buf.length() {
+        break
+      }
+      let mut v = 0L
+      let mut k = 0
+      while k < 8 {
+        v = (v << 8) | self.buf[off + 2 + k].to_int().to_int64()
+        k = k + 1
+      }
+      if v < 0L {
+        return Err(RuntimeError::Protocol("invalid 64-bit websocket frame length"))
+      }
+      plen = v
+      hdr = 10
+    }
+    if plen > self.max_payload.to_int64() {
+      return Err(RuntimeError::Protocol("websocket frame exceeds max_payload"))
+    }
+    let mask_bytes = if masked { 4 } else { 0 }
+    let total = hdr + mask_bytes + plen.to_int()
+    if off + total > self.buf.length() {
+      break
+    }
+    let payload_len = plen.to_int()
+    let payload = Bytes::new(payload_len)
+    if masked {
+      let m0 = self.buf[off + hdr].to_int()
+      let m1 = self.buf[off + hdr + 1].to_int()
+      let m2 = self.buf[off + hdr + 2].to_int()
+      let m3 = self.buf[off + hdr + 3].to_int()
+      let pstart = off + hdr + 4
+      let mut i = 0
+      while i < payload_len {
+        let m = match i & 3 {
+          0 => m0
+          1 => m1
+          2 => m2
+          _ => m3
+        }
+        payload[i] = (self.buf[pstart + i].to_int() ^ m).to_byte()
+        i = i + 1
+      }
+    } else {
+      self.buf.blit_to(payload, off + hdr, 0, payload_len)
+    }
+    frames.push(WsFrame::{ opcode: opcode, payload: payload })
+    off = off + total
+  }
+  if off > 0 {
+    self.buf = if off >= self.buf.length() { Bytes::new(0) } else { self.buf.slice(off, self.buf.length()) }
+  }
+  Ok(frames)
+}
+
+///| Build an HTTP/1.1 WebSocket upgrade request for `/v1/meet/...`.
+pub fn ws_build_client_upgrade(host_header : String, ws_path : String, sec_key : String) -> Bytes {
+  let sb = StringBuilder::with_capacity(256)
+  sb.write_string("GET ")
+  sb.write_string(ws_path)
+  sb.write_string(" HTTP/1.1\r\nHost: ")
+  sb.write_string(host_header)
+  sb.write_string("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+  sb.write_string(sec_key)
+  sb.write_string("\r\nSec-WebSocket-Version: 13\r\n\r\n")
+  sb.to_string().to_bytes()
+}
+
+///| Parsed HTTP/1.1 WebSocket upgrade request on the relay server.
+pub struct WsUpgradeRequest {
+  pub path : String
+  pub sec_key : String
+}
+
+///| Parse an HTTP/1.1 `GET /v1/meet/...` WebSocket upgrade request header block.
+pub fn ws_parse_server_upgrade(head : String) -> Result[WsUpgradeRequest, RuntimeError] {
+  let lines = split_crlf(head)
+  if lines.length() == 0 {
+    return Err(RuntimeError::Protocol("empty websocket upgrade request"))
+  }
+  let req_line = lines[0]
+  if !req_line.starts_with("GET ") {
+    return Err(RuntimeError::Protocol("expected GET for websocket upgrade"))
+  }
+  let rest = req_line.slice(4, req_line.length())
+  let mut sp = -1
+  let mut i = 0
+  while i < rest.length() {
+    if rest.code_unit_at(i) == 32 {
+      sp = i
+      break
+    }
+    i = i + 1
+  }
+  if sp <= 0 {
+    return Err(RuntimeError::Protocol("malformed GET request line"))
+  }
+  let path = rest.slice(0, sp)
+  let mut sec_key = ""
+  let mut li = 1
+  while li < lines.length() {
+    let line = lines[li]
+    let mut colon = -1
+    let mut j = 0
+    while j < line.length() {
+      if line.code_unit_at(j) == 58 {
+        colon = j
+        break
+      }
+      j = j + 1
+    }
+    if colon > 0 {
+      let name = trim_ascii(line.slice(0, colon))
+      let hval = trim_ascii(line.slice(colon + 1, line.length()))
+      if ascii_eq_icase(name, "sec-websocket-key") {
+        sec_key = hval
+      }
+    }
+    li = li + 1
+  }
+  if sec_key.length() == 0 {
+    return Err(RuntimeError::Protocol("missing Sec-WebSocket-Key"))
+  }
+  Ok(WsUpgradeRequest::{ path: path, sec_key: sec_key })
+}
+
+fn split_crlf(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  while i < s.length() {
+    if i + 1 < s.length() && s.code_unit_at(i) == 13 && s.code_unit_at(i + 1) == 10 {
+      out.push(s.slice(start, i))
+      start = i + 2
+      i = i + 2
+    } else {
+      i = i + 1
+    }
+  }
+  if start < s.length() {
+    out.push(s.slice(start, s.length()))
+  }
+  out
+}
+
+///| Format a `101 Switching Protocols` WebSocket upgrade response.
+pub fn ws_build_101_response(sec_key : String) -> Bytes {
+  let accept = ws_accept_key(sec_key)
+  let s = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+  accept +
+  "\r\n\r\n"
+  s.to_bytes()
+}
+
+///| Format a plain HTTP error status response (e.g. 403/404/409/429) for rejected WS meet dials.
+pub fn ws_build_http_error(status : Int) -> Bytes {
+  let reason = match status {
+    400 => "Bad Request"
+    403 => "Forbidden"
+    404 => "Not Found"
+    409 => "Conflict"
+    429 => "Too Many Requests"
+    _ => "Error"
+  }
+  let s = "HTTP/1.1 " + status.to_string() + " " + reason + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+  s.to_bytes()
+}

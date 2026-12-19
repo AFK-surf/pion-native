@@ -55,7 +55,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/pion-out
-          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v2
 
       - name: Check out AFK-surf/pion
         if: steps.toolchain.outputs.cache-hit != 'true'
@@ -85,6 +85,7 @@ jobs:
           PION_CACHE_DIR="$W/cas1" "$W/pionc0" build -o "$O/pionc1" compiler/src/core compiler/src/cli/*.pion
           mkdir -p "$PION_OUT"
           cp "$O/pionc1" "$O/qbe" "$O/libpionrt.a" "$PION_OUT/"
+          cp -R "$P/std" "$PION_OUT/std"
           cd "$GITHUB_WORKSPACE"
           rm -rf "$P" "$W"
 
@@ -93,7 +94,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/pion-out
-          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v2
 
       - name: Restore Pion CAS
         id: cas
@@ -110,6 +111,7 @@ jobs:
           export PIONC="$PION_OUT/pionc1"
           export PION_QBE="$PION_OUT/qbe"
           export PION_RT_LIB="$PION_OUT/libpionrt.a"
+          export PION_SRC="$PION_OUT"
           "$PIONC" --version
 
           (
@@ -149,6 +151,7 @@ jobs:
           printf '%s' "$OUT" | grep -q '"failed":0'
 
           "$PIONC" run packages/win_ops/e2e/threads
+          "$PIONC" run packages/seep_runtime/e2e/threads
 
       - name: WebGL2 (wasm32) smoke test in headless Chrome
         run: |
@@ -156,6 +159,7 @@ jobs:
           export PIONC="$PION_OUT/pionc1"
           export PION_QBE="$PION_OUT/qbe"
           export PION_RT_LIB="$PION_OUT/libpionrt.a"
+          export PION_SRC="$PION_OUT"
           node --check packages/gpu/web/pion_gpu_webgl2.mjs
           node --check packages/gpu/wasm_smoke/run_web.mjs
           WASM_OUT="$RUNNER_TEMP/gpu_wasm_smoke.wasm"
@@ -220,7 +224,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/pion-out
-          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v2
 
       - name: Check out AFK-surf/pion
         if: steps.toolchain.outputs.cache-hit != 'true'
@@ -250,6 +254,7 @@ jobs:
           PION_CACHE_DIR="$W/cas1" "$W/pionc0" build -o "$O/pionc1" compiler/src/core compiler/src/cli/*.pion
           mkdir -p "$PION_OUT"
           cp "$O/pionc1" "$O/qbe" "$O/libpionrt.a" "$PION_OUT/"
+          cp -R "$P/std" "$PION_OUT/std"
           cd "$GITHUB_WORKSPACE"
           rm -rf "$P" "$W"
 
@@ -258,7 +263,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/pion-out
-          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v2
 
       - name: Restore Pion CAS
         id: cas
@@ -275,6 +280,7 @@ jobs:
           export PIONC="$PION_OUT/pionc1"
           export PION_QBE="$PION_OUT/qbe"
           export PION_RT_LIB="$PION_OUT/libpionrt.a"
+          export PION_SRC="$PION_OUT"
           "$PIONC" --version
 
           (
@@ -314,6 +320,7 @@ jobs:
           printf '%s' "$OUT" | grep -q '"failed":0'
 
           "$PIONC" run packages/win_ops/e2e/threads
+          "$PIONC" run packages/seep_runtime/e2e/threads
 
       - name: Clean worktree
         run: |

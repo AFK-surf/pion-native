@@ -2619,6 +2619,921 @@ fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
   io_println(w, "ok   E2E-10: SeepEffect::PersistDelta crash-reopen + compaction + cross-restart seq/threshold + non-blocking notifs + fail-fast")
 }
 
+// ---------------------------------------------------------------------------------------------
+// E2E 11: Real WS relay large-file regression (>= 1 MiB, 4 x 256 KiB chunks, all WS frames <= 16 KiB)
+// ---------------------------------------------------------------------------------------------
+
+fn find_http_header_end(buf : Bytes) -> Int {
+  let n = buf.length()
+  let mut i = 0
+  while i + 3 < n {
+    if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+      return i + 4
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn write_all_blocking(w : World, fd : Int, data : Bytes) -> Bool {
+  let total = data.length()
+  let mut off = 0
+  while off < total {
+    match net::tcp_write_bytes_nb_result(w, fd, data, off) {
+      net::IoResult::Bytes(n) =>
+      if n > 0 {
+        off = off + n
+      } else {
+        return false
+      }
+      net::IoResult::WouldBlock => sleep_ms(w, 1)
+      net::IoResult::Eof | net::IoResult::Error => return false
+    }
+  }
+  true
+}
+
+fn run_ws_frame_audit_pipe(
+  w : World,
+  src_fd : Int,
+  dst_fd : Int,
+  role : websocket::Role,
+  stop_flag : AtomicInt,
+  max_frame_seen : AtomicInt,
+  binary_frames_seen : AtomicInt,
+  decode_errors : AtomicInt,
+) -> Unit {
+  let mut upgraded = false
+  let mut hdr_buf = Bytes::new(0)
+  // Hard cap 16,384 B: any single frame OR FIN=0 continuation reassembly > 16 KiB fails immediately.
+  let dec = websocket::Decoder::new(role, 16384)
+  while stop_flag.load() == 0 {
+    let sb = StringBuilder::with_capacity(16384)
+    match net::tcp_read_nb_result(w, src_fd, sb, 32768) {
+      net::IoResult::Bytes(_) => {
+        let chunk = sb.to_string().to_bytes()
+        if !write_all_blocking(w, dst_fd, chunk) {
+          break
+        }
+        if !upgraded {
+          hdr_buf = hdr_buf.concat(chunk)
+          let end = find_http_header_end(hdr_buf)
+          if end >= 0 {
+            upgraded = true
+            if end < hdr_buf.length() {
+              dec.feed(hdr_buf.slice(end, hdr_buf.length()))
+            }
+            hdr_buf = Bytes::new(0)
+          }
+        } else {
+          dec.feed(chunk)
+        }
+        if upgraded {
+          while true {
+            match dec.next_message() {
+              Ok(Some(websocket::Message::Binary(payload))) => {
+                let plen = payload.length()
+                let _ = binary_frames_seen.fetch_add(1)
+                let cur = max_frame_seen.load()
+                if plen > cur {
+                  max_frame_seen.store(plen)
+                }
+              }
+              Ok(Some(_)) => ()
+              Ok(None) => break
+              Err(_) => {
+                let _ = decode_errors.fetch_add(1)
+                return
+              }
+            }
+          }
+        }
+      }
+      net::IoResult::WouldBlock => sleep_ms(w, 1)
+      net::IoResult::Eof | net::IoResult::Error => break
+    }
+  }
+}
+
+fn test_ws_relay_large_blob_1mib_chunked_frames(w : World) -> Unit {
+  let root_a = temp_dir("e2e11-a")
+  let root_b = temp_dir("e2e11-b")
+  let store_a = match seep_runtime::FileStorage::open(root_a) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  let store_b = match seep_runtime::FileStorage::open(root_b) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+
+  let domain = make_domain()
+  let id_a = make_identity(domain)
+  let id_b = make_identity(domain)
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) {
+    Ok(o) => o
+    Err(_) => panic("op")
+  }
+  expect(roster.apply(op).is_ok(), "e2e11 apply op")
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+
+  // 1 MiB blob = 4 x 256 KiB chunks (triggers 65,624 B inner TLS records on every piece)
+  let blob_len = seep::chunk_size * 4
+  let blob_bytes = Bytes::new(blob_len)
+  let mut bi = 0
+  while bi < blob_len {
+    blob_bytes[bi] = ((bi * 29 + 11) & 255).to_byte()
+    bi = bi + 1
+  }
+  let src_blob = root_a + "/large_1mib.bin"
+  expect(fs_ops::write_file_atomic(src_blob, blob_bytes, 384, false).is_ok(), "e2e11 write 1MiB blob")
+  let manifest = match store_a.ingest_file_streaming(src_blob) { Ok(m) => m; Err(e) => panic(e.to_string()) }
+  expect(manifest.chunks.length() == 4, "e2e11 expected 4 chunks")
+  let bits_a_imm = store_a.blob_bitfield(manifest).to_imm()
+  let bits_b_empty_imm = Bytes::new(1).to_imm()
+  let man_dig_imm = manifest.digest.to_imm()
+  let man_total = manifest.total_bytes
+  let man_csize = manifest.chunk_size
+  let man_chunks_arr : Array[ImmBytes] = []
+  let mut mci = 0
+  while mci < manifest.chunks.length() {
+    man_chunks_arr.push(manifest.chunks[mci].to_imm())
+    mci = mci + 1
+  }
+  let man_chunks_imm = ImmArray::from_array(man_chunks_arr)
+
+  let (rlfd, rwk, rhandle) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let relay_port = rhandle.port
+  // Transparent auditing TCP proxy in front of serve_relay to assert every WS frame <= 16,384 B
+  let proxy_lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(proxy_lfd >= 0, "e2e11 proxy tcp_listen")
+  let _ = tcp_set_nonblock(w, proxy_lfd, true)
+  let proxy_port = tcp_local_port(w, proxy_lfd)
+  let proxy_url = "ws://127.0.0.1:" + proxy_port.to_string()
+  let proxy_stop = AtomicInt::new(0)
+  let max_frame_seen = AtomicInt::new(0)
+  let binary_frames_seen = AtomicInt::new(0)
+  let decode_errors = AtomicInt::new(0)
+
+  let (la, wa, ca, ha) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let (lb, wb, cb, hb) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+
+  let id_a_sec = id_a.encode_secret().to_imm()
+  let id_b_sec = id_b.encode_secret().to_imm()
+  let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid_imm = roster.group_id().to_imm()
+  let ek_imm = epoch_key.to_imm()
+  let fp_a_imm = id_a.device_card().fingerprint().to_imm()
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+          seep_runtime::serve_relay_loop(w, rlfd, rwk, rhandle, core)
+        }
+      )
+      // Auditing proxy accepts the 2 WS connections (A listen, B dial) and audits both directions.
+      spawn(
+        s,
+        fn() -> Unit {
+          scope(
+            w,
+            fn(ps : Scope) -> Unit {
+              let mut accepted = 0
+              while proxy_stop.load() == 0 && accepted < 2 {
+                let cfd = tcp_accept_nb(w, proxy_lfd)
+                if cfd < 0 {
+                  sleep_ms(w, 2)
+                  continue
+                }
+                accepted = accepted + 1
+                let _ = tcp_set_nonblock(w, cfd, true)
+                let ufd = match dial::tcp_connect_timeout(w, "127.0.0.1", relay_port, 3000) {
+                  Ok(f) => f
+                  Err(_) => panic("e2e11 proxy connect relay")
+                }
+                let _ = tcp_set_nonblock(w, ufd, true)
+                spawn(
+                  ps,
+                  fn() -> Unit {
+                    run_ws_frame_audit_pipe(
+                      w, cfd, ufd, websocket::Role::Server, proxy_stop, max_frame_seen, binary_frames_seen, decode_errors,
+                    )
+                  }
+                )
+                spawn(
+                  ps,
+                  fn() -> Unit {
+                    run_ws_frame_audit_pipe(
+                      w, ufd, cfd, websocket::Role::Client, proxy_stop, max_frame_seen, binary_frames_seen, decode_errors,
+                    )
+                    tcp_close(w, cfd)
+                    tcp_close(w, ufd)
+                  }
+                )
+              }
+            }
+          )
+          tcp_close(w, proxy_lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("ida") }
+          let ra = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
+          let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, ida, ra, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("ea") }
+          seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idb") }
+          let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+          let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eb") }
+          seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let chunks_vec : Array[Bytes] = []
+          let mut ci = 0
+          while ci < man_chunks_imm.length() {
+            chunks_vec.push(man_chunks_imm[ci].to_bytes())
+            ci = ci + 1
+          }
+          let man = match dstate_sync::BlobManifest::new(man_dig_imm.to_bytes(), man_total, man_csize, chunks_vec) {
+            Ok(m) => m
+            Err(_) => panic("man")
+          }
+          expect(ha.register_blob(w, man, bits_a_imm.to_bytes(), true).is_ok(), "e2e11 reg blob a")
+          expect(hb.register_blob(w, man, bits_b_empty_imm.to_bytes(), false).is_ok(), "e2e11 reg blob b")
+
+          let slot = crypto::sha256("e2e11-ws-1mib-slot".to_bytes())
+          let sid_a = match ha.dial_relay_ws(
+            w,
+            proxy_url,
+            seep::MeetRequest::{ role: seep::MeetRole::Listen, slot: slot, mac: None },
+            seep_runtime::MeetSlotKind::MeshInbox,
+            5000,
+            seep_runtime::WssTrustMode::WebPki,
+            None,
+          ) {
+            Ok(id) => id
+            Err(e) => panic("e2e11 listen ws: " + e.to_string())
+          }
+          let sid_b = match hb.dial_relay_ws(
+            w,
+            proxy_url,
+            seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot, mac: None },
+            seep_runtime::MeetSlotKind::MeshInbox,
+            5000,
+            seep_runtime::WssTrustMode::WebPki,
+            Some(fp_a_imm.to_bytes()),
+          ) {
+            Ok(id) => id
+            Err(e) => panic("e2e11 dial ws: " + e.to_string())
+          }
+          let _ = sid_a
+          let mut waited = 0
+          while waited < 20000 {
+            let has_all = stb.has_blob_chunk(man.digest, 0) &&
+            stb.has_blob_chunk(man.digest, 1) &&
+            stb.has_blob_chunk(man.digest, 2) &&
+            stb.has_blob_chunk(man.digest, 3)
+            if has_all && hb.is_synchronized(w, sid_b) {
+              break
+            }
+            sleep_ms(w, 25)
+            waited = waited + 25
+          }
+          expect(
+            stb.has_blob_chunk(man.digest, 0) &&
+            stb.has_blob_chunk(man.digest, 1) &&
+            stb.has_blob_chunk(man.digest, 2) &&
+            stb.has_blob_chunk(man.digest, 3),
+            "e2e11 Node B did not receive all 4/4 chunks over WS relay",
+          )
+          expect(hb.is_synchronized(w, sid_b), "e2e11 Node B stream should stay synchronized without disconnect")
+          ha.stop(w)
+          hb.stop(w)
+          proxy_stop.store(1)
+          rhandle.stop(w)
+        }
+      )
+    }
+  )
+
+  expect(decode_errors.load() == 0, "e2e11 WS audit proxy observed frame > 16,384 B or decode error")
+  expect(max_frame_seen.load() > 0 && max_frame_seen.load() <= 16384, "e2e11 max WS frame must be <= 16,384 B, got " + max_frame_seen.load().to_string())
+  expect(binary_frames_seen.load() >= 64, "e2e11 expected >= 64 WS binary frames for 1 MiB transfer")
+  let chunks_b = match store_b.read_blob_pack_chunks(manifest, 0) { Ok(cs) => cs; Err(e) => panic(e.to_string()) }
+  expect(chunks_b.length() == 4, "e2e11 expected 4 verified chunks on Node B")
+
+  remove_dir(root_a)
+  remove_dir(root_b)
+  io_println(
+    w,
+    "ok   E2E-11: WS relay 1 MiB (4x256 KiB) blob transfer zero-disconnect (max_ws_frame=" +
+    max_frame_seen.load().to_string() +
+    "B, frames=" +
+    binary_frames_seen.load().to_string() +
+    ")",
+  )
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 12: HostNotification::StreamClosed(id, Some(fp)) emitted immediately on relay/peer close
+// ---------------------------------------------------------------------------------------------
+
+fn test_stream_closed_notification(w : World) -> Unit {
+  let root_a = temp_dir("e2e12-a")
+  let root_b = temp_dir("e2e12-b")
+  let domain = make_domain()
+  let id_a = make_identity(domain)
+  let id_b = make_identity(domain)
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) {
+    Ok(o) => o
+    Err(_) => panic("op")
+  }
+  expect(roster.apply(op).is_ok(), "e2e12 apply op")
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+
+  let (rlfd, rwk, rhandle) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let relay_url = "ws://127.0.0.1:" + rhandle.port.to_string()
+  let (la, wa, ca, ha) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let (lb, wb, cb, hb) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+
+  let id_a_sec = id_a.encode_secret().to_imm()
+  let id_b_sec = id_b.encode_secret().to_imm()
+  let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid_imm = roster.group_id().to_imm()
+  let ek_imm = epoch_key.to_imm()
+  let fp_a_imm = id_a.device_card().fingerprint().to_imm()
+  let fp_b_imm = id_b.device_card().fingerprint().to_imm()
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+          seep_runtime::serve_relay_loop(w, rlfd, rwk, rhandle, core)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("ida") }
+          let ra = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
+          let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, ida, ra, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("ea") }
+          seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idb") }
+          let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+          let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eb") }
+          seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let slot = crypto::sha256("e2e12-stream-closed-slot".to_bytes())
+          let sid_a = match ha.dial_relay_ws(
+            w,
+            relay_url,
+            seep::MeetRequest::{ role: seep::MeetRole::Listen, slot: slot, mac: None },
+            seep_runtime::MeetSlotKind::MeshInbox,
+            5000,
+            seep_runtime::WssTrustMode::WebPki,
+            None,
+          ) {
+            Ok(id) => id
+            Err(e) => panic("e2e12 listen: " + e.to_string())
+          }
+          let sid_b = match hb.dial_relay_ws(
+            w,
+            relay_url,
+            seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot, mac: None },
+            seep_runtime::MeetSlotKind::MeshInbox,
+            5000,
+            seep_runtime::WssTrustMode::WebPki,
+            Some(fp_a_imm.to_bytes()),
+          ) {
+            Ok(id) => id
+            Err(e) => panic("e2e12 dial: " + e.to_string())
+          }
+          let mut waited = 0
+          while waited < 8000 && (!ha.is_synchronized(w, sid_a) || !hb.is_synchronized(w, sid_b)) {
+            sleep_ms(w, 20)
+            waited = waited + 20
+          }
+          expect(ha.is_synchronized(w, sid_a) && hb.is_synchronized(w, sid_b), "e2e12 initial sync")
+
+          // Drain pre-close notifications, then close relay to simulate 128 MiB rotation disconnect.
+          while hb.try_recv_notification().is_some() {}
+          while ha.try_recv_notification().is_some() {}
+          rhandle.stop(w)
+
+          let mut got_b_closed = false
+          let mut got_a_closed = false
+          let mut cw = 0
+          while cw < 5000 && (!got_b_closed || !got_a_closed) {
+            match hb.try_recv_notification() {
+              Some(seep_runtime::HostNotification::StreamClosed(cid, Some(cfp))) =>
+              if cid == sid_b && cfp.to_bytes() == fp_a_imm.to_bytes() {
+                got_b_closed = true
+              }
+              _ => ()
+            }
+            match ha.try_recv_notification() {
+              Some(seep_runtime::HostNotification::StreamClosed(cid, Some(cfp))) =>
+              if cid == sid_a && cfp.to_bytes() == fp_b_imm.to_bytes() {
+                got_a_closed = true
+              }
+              _ => ()
+            }
+            if !got_b_closed || !got_a_closed {
+              sleep_ms(w, 15)
+              cw = cw + 15
+            }
+          }
+          expect(got_b_closed, "e2e12 Node B must receive HostNotification::StreamClosed(sid_b, Some(fp_a))")
+          expect(got_a_closed, "e2e12 Node A must receive HostNotification::StreamClosed(sid_a, Some(fp_b))")
+          ha.stop(w)
+          hb.stop(w)
+        }
+      )
+    }
+  )
+
+  remove_dir(root_a)
+  remove_dir(root_b)
+  io_println(w, "ok   E2E-12: HostNotification::StreamClosed(id, Some(fp)) emitted immediately on relay close")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 13: serve_relay 32 concurrent full-backpressure pairs -> zero loss + full drain
+// ---------------------------------------------------------------------------------------------
+
+fn test_relay_32_pairs_full_backpressure(w : World) -> Unit {
+  let (rlfd, rwk, rhandle) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let relay_port = rhandle.port
+  let pair_count = 32
+  let msg_bytes = 65536
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+          seep_runtime::serve_relay_loop(w, rlfd, rwk, rhandle, core)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let rx_fds : Array[Int] = []
+          let tx_fds : Array[Int] = []
+          let tx_payloads : Array[Bytes] = []
+          let tx_sent : Array[Int] = []
+          let rx_bufs : Array[Bytes] = []
+
+          // Open 32 paired TCP meet/1 connections and consume `[0x01]` ready bytes.
+          let mut p = 0
+          while p < pair_count {
+            let slot = crypto::sha256(("e2e13-bp-slot-" + p.to_string()).to_bytes())
+            let lst = match seep_runtime::dial_meet_tcp(
+              w,
+              "127.0.0.1",
+              relay_port,
+              seep::MeetRequest::{ role: seep::MeetRole::Listen, slot: slot, mac: None },
+              seep_runtime::MeetSlotKind::MeshInbox,
+              5000,
+            ) {
+              Ok(st) => st
+              Err(e) => panic("e2e13 listen " + p.to_string() + ": " + e.to_string())
+            }
+            let dlr = match seep_runtime::dial_meet_tcp(
+              w,
+              "127.0.0.1",
+              relay_port,
+              seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot, mac: None },
+              seep_runtime::MeetSlotKind::MeshInbox,
+              5000,
+            ) {
+              Ok(st) => st
+              Err(e) => panic("e2e13 dial " + p.to_string() + ": " + e.to_string())
+            }
+            let _ = tcp_set_nonblock(w, lst.fd, true)
+            let _ = tcp_set_nonblock(w, dlr.fd, true)
+            // Consume listener's 1-byte `[0x01]` readiness marker before pausing reads.
+            let mut got_ready = lst.initial_data.length() > 0
+            let mut ready_tail = if lst.initial_data.length() > 1 {
+              lst.initial_data.slice(1, lst.initial_data.length())
+            } else {
+              Bytes::new(0)
+            }
+            let mut rw = 0
+            while !got_ready && rw < 3000 {
+              let sb = StringBuilder::with_capacity(64)
+              match net::tcp_read_nb_result(w, lst.fd, sb, 64) {
+                net::IoResult::Bytes(_) => {
+                  let b = sb.to_string().to_bytes()
+                  if b.length() > 0 && b[0] == seep::meet_ready_byte {
+                    got_ready = true
+                    if b.length() > 1 {
+                      ready_tail = b.slice(1, b.length())
+                    }
+                  }
+                }
+                net::IoResult::WouldBlock => {
+                  sleep_ms(w, 2)
+                  rw = rw + 2
+                }
+                net::IoResult::Eof | net::IoResult::Error => panic("e2e13 ready eof")
+              }
+            }
+            expect(got_ready, "e2e13 listener did not receive ready byte for pair " + p.to_string())
+
+            let payload = Bytes::new(msg_bytes)
+            let mut bi = 0
+            while bi < msg_bytes {
+              payload[bi] = (((bi + p * 13) * 7 + 3) & 255).to_byte()
+              bi = bi + 1
+            }
+            rx_fds.push(lst.fd)
+            tx_fds.push(dlr.fd)
+            tx_payloads.push(payload)
+            tx_sent.push(0)
+            rx_bufs.push(ready_tail)
+            p = p + 1
+          }
+
+          // Phase 1: Receivers stay silent (full backpressure); all 32 senders push until WouldBlock or done.
+          let mut push_rounds = 0
+          while push_rounds < 8 {
+            let mut any_progress = false
+            let mut i = 0
+            while i < pair_count {
+              while tx_sent[i] < msg_bytes {
+                match net::tcp_write_bytes_nb_result(w, tx_fds[i], tx_payloads[i], tx_sent[i]) {
+                  net::IoResult::Bytes(n) =>
+                  if n > 0 {
+                    tx_sent[i] = tx_sent[i] + n
+                    any_progress = true
+                  } else {
+                    break
+                  }
+                  net::IoResult::WouldBlock => break
+                  net::IoResult::Eof | net::IoResult::Error => panic("e2e13 tx error on pair " + i.to_string())
+                }
+              }
+              i = i + 1
+            }
+            if !any_progress {
+              break
+            }
+            sleep_ms(w, 5)
+            push_rounds = push_rounds + 1
+          }
+          // Hold full backpressure briefly so serve_relay engages its 24 KiB high-water gate.
+          sleep_ms(w, 60)
+
+          // Phase 2: Resume reading on all 32 receivers while finishing any remaining sends -> zero loss!
+          let mut drain_ms = 0
+          while drain_ms < 15000 {
+            let mut all_done = true
+            let mut progressed = false
+            let mut i = 0
+            while i < pair_count {
+              while tx_sent[i] < msg_bytes {
+                match net::tcp_write_bytes_nb_result(w, tx_fds[i], tx_payloads[i], tx_sent[i]) {
+                  net::IoResult::Bytes(n) =>
+                  if n > 0 {
+                    tx_sent[i] = tx_sent[i] + n
+                    progressed = true
+                  } else {
+                    break
+                  }
+                  net::IoResult::WouldBlock => break
+                  net::IoResult::Eof | net::IoResult::Error => panic("e2e13 tx drain error on pair " + i.to_string())
+                }
+              }
+              while rx_bufs[i].length() < msg_bytes {
+                let sb = StringBuilder::with_capacity(16384)
+                match net::tcp_read_nb_result(w, rx_fds[i], sb, 32768) {
+                  net::IoResult::Bytes(_) => {
+                    let b = sb.to_string().to_bytes()
+                    if b.length() > 0 {
+                      rx_bufs[i] = if rx_bufs[i].length() == 0 { b } else { rx_bufs[i].concat(b) }
+                      progressed = true
+                    } else {
+                      break
+                    }
+                  }
+                  net::IoResult::WouldBlock => break
+                  net::IoResult::Eof | net::IoResult::Error => panic("e2e13 rx eof on pair " + i.to_string())
+                }
+              }
+              if tx_sent[i] < msg_bytes || rx_bufs[i].length() < msg_bytes {
+                all_done = false
+              }
+              i = i + 1
+            }
+            if all_done {
+              break
+            }
+            if !progressed {
+              sleep_ms(w, 5)
+              drain_ms = drain_ms + 5
+            }
+          }
+
+          let mut vi = 0
+          while vi < pair_count {
+            expect(tx_sent[vi] == msg_bytes, "e2e13 pair " + vi.to_string() + " incomplete tx")
+            expect(rx_bufs[vi].length() == msg_bytes, "e2e13 pair " + vi.to_string() + " incomplete rx: " + rx_bufs[vi].length().to_string())
+            expect(rx_bufs[vi] == tx_payloads[vi], "e2e13 pair " + vi.to_string() + " byte mismatch after backpressure drain")
+            tcp_close(w, tx_fds[vi])
+            tcp_close(w, rx_fds[vi])
+            vi = vi + 1
+          }
+          rhandle.stop(w)
+        }
+      )
+    }
+  )
+
+  io_println(w, "ok   E2E-13: serve_relay 32 concurrent full-backpressure pairs zero-loss full drain (32 x 64 KiB)")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 14: HostNotification::PeerSynchronized rising edge on 0-write connect + subsequent write
+// ---------------------------------------------------------------------------------------------
+
+fn test_peer_synchronized_rising_edge(w : World) -> Unit {
+  let root_a = temp_dir("e2e14-a")
+  let root_b = temp_dir("e2e14-b")
+  let domain = make_domain()
+  let id_a = make_identity(domain)
+  let id_b = make_identity(domain)
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) {
+    Ok(o) => o
+    Err(_) => panic("op")
+  }
+  expect(roster.apply(op).is_ok(), "e2e14 apply op")
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+
+  let (la, wa, ca, ha) = match seep_runtime::seep_host_prepare(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let (lb, wb, cb, hb) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+
+  let id_a_sec = id_a.encode_secret().to_imm()
+  let id_b_sec = id_b.encode_secret().to_imm()
+  let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid_imm = roster.group_id().to_imm()
+  let ek_imm = epoch_key.to_imm()
+  let fp_a_imm = id_a.device_card().fingerprint().to_imm()
+  let fp_b_imm = id_b.device_card().fingerprint().to_imm()
+  let act_a_imm = id_a.device_card().actor_id().to_imm()
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("ida") }
+          let ra = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
+          let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, ida, ra, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("ea") }
+          seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idb") }
+          let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+          let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eb") }
+          seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          // Phase 1: Both nodes have identical empty state (0 writes); connect and assert PeerSynchronized on BOTH ends.
+          let sid_b = match hb.dial_direct(w, "127.0.0.1", ha.listen_port, fp_a_imm.to_bytes()) {
+            Ok(id) => id
+            Err(e) => panic("e2e14 dial_direct: " + e.to_string())
+          }
+          let mut sync_a_1 = false
+          let mut sync_b_1 = false
+          let mut sid_a = 0
+          let mut w1 = 0
+          while w1 < 8000 && (!sync_a_1 || !sync_b_1) {
+            match ha.try_recv_notification() {
+              Some(seep_runtime::HostNotification::PeerSynchronized(cid, cfp)) =>
+              if cfp.to_bytes() == fp_b_imm.to_bytes() {
+                sid_a = cid
+                sync_a_1 = true
+              }
+              _ => ()
+            }
+            match hb.try_recv_notification() {
+              Some(seep_runtime::HostNotification::PeerSynchronized(cid, cfp)) =>
+              if cid == sid_b && cfp.to_bytes() == fp_a_imm.to_bytes() {
+                sync_b_1 = true
+              }
+              _ => ()
+            }
+            if !sync_a_1 || !sync_b_1 {
+              sleep_ms(w, 15)
+              w1 = w1 + 15
+            }
+          }
+          expect(sync_a_1 && sid_a > 0, "e2e14 Node A must emit PeerSynchronized on 0-write connect")
+          expect(sync_b_1, "e2e14 Node B must emit PeerSynchronized on 0-write connect")
+
+          // Drain any remaining notifications before Phase 2.
+          while ha.try_recv_notification().is_some() {}
+          while hb.try_recv_notification().is_some() {}
+
+          // Phase 2: Node A writes a new delta -> stream leaves synchronized state, then re-converges -> rising edge fires again!
+          let delta = make_note_delta(act_a_imm.to_bytes(), 1L, "note/sync-edge", "title", "Second Rising Edge")
+          expect(ha.apply_local_delta(w, delta).is_ok(), "e2e14 apply_local_delta")
+
+          let mut sync_a_2 = false
+          let mut sync_b_2 = false
+          let mut w2 = 0
+          while w2 < 8000 && (!sync_a_2 || !sync_b_2) {
+            match ha.try_recv_notification() {
+              Some(seep_runtime::HostNotification::PeerSynchronized(cid, cfp)) =>
+              if cid == sid_a && cfp.to_bytes() == fp_b_imm.to_bytes() {
+                sync_a_2 = true
+              }
+              _ => ()
+            }
+            match hb.try_recv_notification() {
+              Some(seep_runtime::HostNotification::PeerSynchronized(cid, cfp)) =>
+              if cid == sid_b && cfp.to_bytes() == fp_a_imm.to_bytes() {
+                sync_b_2 = true
+              }
+              _ => ()
+            }
+            if !sync_a_2 || !sync_b_2 {
+              sleep_ms(w, 15)
+              w2 = w2 + 15
+            }
+          }
+          expect(sync_a_2, "e2e14 Node A must re-emit PeerSynchronized after new delta converges")
+          expect(sync_b_2, "e2e14 Node B must re-emit PeerSynchronized after new delta converges")
+          let snap_b = match hb.snapshot(w) { Ok(st) => st; Err(e) => panic(e.to_string()) }
+          expect(snap_b.live_entity_count() == 1, "e2e14 Node B should have 1 synced entity")
+
+          ha.stop(w)
+          hb.stop(w)
+        }
+      )
+    }
+  )
+
+  remove_dir(root_a)
+  remove_dir(root_b)
+  io_println(w, "ok   E2E-14: HostNotification::PeerSynchronized rising edge on 0-write connect + post-write re-convergence")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 15: ReadOnly SeepHost rejects apply_local_delta, accepts apply_blind_delta (with unregistered
+//         BlobRef) + persists across restart + no-op duplicate apply_blind_delta returns Ok(()) without hang
+// ---------------------------------------------------------------------------------------------
+
+fn test_readonly_apply_blind_delta_and_noop(w : World) -> Unit {
+  let root_ro = temp_dir("e2e15-ro")
+  let domain = make_domain()
+  let id_rw = make_identity(domain)
+  let id_ro = make_identity(domain)
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_rw, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op = match roster.sign_change(id_rw, seep::RosterChange::Admit(id_ro.device_card(), seep::MemberRole::ReadOnly, inv_id), op_rnd) {
+    Ok(o) => o
+    Err(_) => panic("op")
+  }
+  expect(roster.apply(op).is_ok(), "e2e15 apply op")
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+
+  // Build a valid remote DeltaBatch authored by RW member containing an unregistered BlobRef.
+  let act_rw = id_rw.device_card().actor_id()
+  let act_ro = id_ro.device_card().actor_id()
+  let chunk_hash = crypto::sha256("e2e15-unregistered-blob-chunk".to_bytes())
+  let blob_digest = crypto::sha256("e2e15-unregistered-blob-digest".to_bytes())
+  let man = match dstate_sync::BlobManifest::new(blob_digest, 4096L, seep::chunk_size, [chunk_hash]) {
+    Ok(m) => m
+    Err(_) => panic("e2e15 man")
+  }
+  let bref = match man.blob_ref() { Ok(br) => br; Err(_) => panic("e2e15 bref") }
+  let remote_store = dstate_sync::SyncStore::new()
+  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2000L, 1L, act_rw)
+  let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2001L, 2L, act_rw)
+  let _ = remote_store.apply_local_entity("doc/blind-1", dstate_sync::EntityLifecycle::live(c1))
+  let _ = remote_store.apply_local_cell(dstate_sync::Cell::new("doc/blind-1", "blob", c1, c2, dstate_sync::CellValue::BlobRef(bref)))
+  let expected_proj = remote_store.canonical_projection()
+  let remote_batch = dstate_sync::extract_delta_ctx(remote_store, dstate_sync::DotContext::new())
+  let remote_batch_enc = match seep::encode_delta_batch(remote_batch) { Ok(b) => b.to_imm(); Err(_) => panic("enc remote") }
+
+  let local_batch = make_note_delta(act_ro, 1L, "doc/local-denied", "title", "Should Fail")
+  let local_batch_enc = match seep::encode_delta_batch(local_batch) { Ok(b) => b.to_imm(); Err(_) => panic("enc local") }
+
+  let (lfd, wk, cmds, handle) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let id_ro_sec = id_ro.encode_secret().to_imm()
+  let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid_imm = roster.group_id().to_imm()
+  let ek_imm = epoch_key.to_imm()
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_ro_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idro") }
+          let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+          let st = match seep_runtime::FileStorage::open(root_ro) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng ro") }
+          seep_runtime::run_seep_host(w, lfd, wk, cmds, handle, eng, st)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let lb = match seep::decode_delta_batch(local_batch_enc.to_bytes()) { Ok(b) => b; Err(_) => panic("dec lb") }
+          let rb1 = match seep::decode_delta_batch(remote_batch_enc.to_bytes()) { Ok(b) => b; Err(_) => panic("dec rb1") }
+          let rb2 = match seep::decode_delta_batch(remote_batch_enc.to_bytes()) { Ok(b) => b; Err(_) => panic("dec rb2") }
+
+          // 1. ReadOnly member MUST reject apply_local_delta
+          expect(handle.apply_local_delta(w, lb).is_err(), "e2e15 ReadOnly host must reject apply_local_delta")
+
+          // 2. ReadOnly member MUST accept apply_blind_delta with unregistered BlobRef
+          expect(handle.apply_blind_delta(w, rb1).is_ok(), "e2e15 ReadOnly host must accept apply_blind_delta")
+
+          // 3. Re-applying identical duplicate batch (zero-change early return) MUST return Ok(()) immediately without hanging
+          expect(handle.apply_blind_delta(w, rb2).is_ok(), "e2e15 duplicate no-op apply_blind_delta must return Ok(()) without hanging")
+
+          let snap = match handle.snapshot(w) { Ok(st) => st; Err(e) => panic(e.to_string()) }
+          expect(snap.live_entity_count() == 1, "e2e15 live snapshot must have 1 entity")
+          handle.stop(w)
+        }
+      )
+    }
+  )
+
+  // 4. Restart recovery from disk confirms blind delta persisted durably
+  let reopen = match seep_runtime::FileStorage::open(root_ro) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  let loaded = match reopen.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  expect(loaded.live_entity_count() == 1, "e2e15 restarted store must have 1 live entity")
+  expect(loaded.canonical_projection() == expected_proj, "e2e15 restarted store projection must match remote BlobRef batch")
+
+  remove_dir(root_ro)
+  io_println(w, "ok   E2E-15: ReadOnly apply_local_delta rejected, apply_blind_delta (unregistered BlobRef) persisted + duplicate no-op instant Ok(())")
+}
+
 pub fn main(w : World) -> Int {
   test_direct_tcp_pairing_sync_blob_restart(w)
   test_relay_tcp_and_ws(w)
@@ -2629,6 +3544,11 @@ pub fn main(w : World) -> Int {
   test_r2_s3_webdav_and_httphop_edges(w)
   test_https_pinned_ip_preserves_sni_and_host(w)
   test_persist_delta_crash_reopen_and_compaction(w)
-  io_println(w, "ALL seep_runtime E2E tests passed (9/9)")
+  test_ws_relay_large_blob_1mib_chunked_frames(w)
+  test_stream_closed_notification(w)
+  test_relay_32_pairs_full_backpressure(w)
+  test_peer_synchronized_rising_edge(w)
+  test_readonly_apply_blind_delta_and_noop(w)
+  io_println(w, "ALL seep_runtime E2E tests passed (14/14)")
   0
 }

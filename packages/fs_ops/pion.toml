@@ -1,6 +1,6 @@
 [package]
 name = "fs_ops"
-version = "0.3.1"
+version = "0.3.2"
 license = "MIT"
 description = "Cross-platform OS filesystem primitives for Pion: root-confined no-follow I/O, atomic writes, no-replace publish, advisory locks, copy-on-write clones, streaming handles, user and standard directories, environment expansion, writability probes"
 
@@ -9,6 +9,9 @@ description = "Cross-platform OS filesystem primitives for Pion: root-confined n
 [link.linux]
 c_sources = ["native/pion_fs_ops.c"]
 libs = ["pthread"]
+
+[link.android]
+c_sources = ["native/pion_fs_ops.c"]
 
 [link.macos]
 c_sources = ["native/pion_fs_ops.c"]

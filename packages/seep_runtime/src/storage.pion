@@ -1,0 +1,1321 @@
+///| Default atomic file persistence (zero SQLite dependency) built on `fs_ops`.
+///|
+///| All state lives under a single confined root directory accessed via `fs_ops` no-follow
+///| primitives (`temp + fsync + rename`), with advisory-locked clone-and-persist roster
+///| updates, paginated `SyncStore` and `BlindReplicaState` snapshots (`> 16 MiB` safe),
+///| streaming 256 KiB blob chunk storage, `.part` (`fsync`) + `.part.meta` intra-chunk
+///| byte-offset resume, and constant-memory (`<= 8 MiB`) 4 MiB offline pack slicing.
+
+import "base64"
+import "crypto"
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+
+let mode_dir_private : Int = 448 // 0o700
+let mode_file_private : Int = 384 // 0o600
+let max_state_file_bytes : Int64 = 33554432L // 32 MiB
+let default_sync_page_budget : Int = 8388608 // 8 MiB per page (well below 16 MiB wire cap)
+
+///| Root-confined atomic file store for a single Seep node.
+pub struct FileStorage {
+  priv root : String
+}
+
+///| Open (creating if absent) a private root directory for Seep state and streaming blobs.
+pub fn FileStorage::open(root : String) -> Result[FileStorage, RuntimeError] {
+  match fs_ops::mkdir_p(root, mode_dir_private) {
+    Ok(_) => ()
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  let subdirs = ["state", "state/sync_pages", "state/blind_pages", "deltas", "blobs", "parts"]
+  let mut i = 0
+  while i < subdirs.length() {
+    match fs_ops::ensure_dir_mode_under_nofollow(root, subdirs[i], mode_dir_private) {
+      Ok(_) => ()
+      Err(e) => return Err(RuntimeError::Fs(e))
+    }
+    i = i + 1
+  }
+  Ok(FileStorage::{ root: root })
+}
+
+///| Return the root directory path.
+pub fn FileStorage::root_dir(self : FileStorage) -> String {
+  self.root
+}
+
+fn read_optional_under(root : String, rel : String, max_bytes : Int64) -> Result[Option[Bytes], RuntimeError] {
+  match fs_ops::read_under_nofollow(root, rel, 0L, max_bytes) {
+    Ok(r) => Ok(Some(r.data))
+    Err(fs_ops::FsError::NotFound) => Ok(None)
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}
+
+fn write_atomic_under(root : String, rel : String, data : Bytes) -> Result[Unit, RuntimeError] {
+  match fs_ops::write_atomic_under_nofollow(root, rel, data, mode_file_private) {
+    Ok(_) => Ok(())
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}
+
+fn unlink_if_exists(root : String, rel : String) -> Result[Unit, RuntimeError] {
+  match fs_ops::unlink_under_nofollow(root, rel) {
+    Ok(_) => Ok(())
+    Err(fs_ops::FsError::NotFound) => Ok(())
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Binary encoding helpers
+// ---------------------------------------------------------------------------------------------
+
+fn write_u32_be_buf(out : Array[Byte], v : Int) -> Unit {
+  out.push(((v >> 24) & 255).to_byte())
+  out.push(((v >> 16) & 255).to_byte())
+  out.push(((v >> 8) & 255).to_byte())
+  out.push((v & 255).to_byte())
+}
+
+fn write_i64_be_buf(out : Array[Byte], v : Int64) -> Unit {
+  let mut shift = 56
+  while shift >= 0 {
+    out.push(((v >> shift.to_int64()) & 255L).to_int().to_byte())
+    shift = shift - 8
+  }
+}
+
+fn append_bytes_to_arr(out : Array[Byte], data : Bytes) -> Unit {
+  let mut i = 0
+  while i < data.length() {
+    out.push(data[i])
+    i = i + 1
+  }
+}
+
+fn arr_to_bytes(arr : Array[Byte]) -> Bytes {
+  let b = Bytes::new(arr.length())
+  let mut i = 0
+  while i < arr.length() {
+    b[i] = arr[i]
+    i = i + 1
+  }
+  b
+}
+
+fn read_u32_be_at(data : Bytes, off : Int) -> Result[Int, RuntimeError] {
+  if off < 0 || off + 4 > data.length() {
+    return Err(RuntimeError::Protocol("truncated binary record"))
+  }
+  let v = (data[off].to_int() << 24) |
+  (data[off + 1].to_int() << 16) |
+  (data[off + 2].to_int() << 8) |
+  data[off + 3].to_int()
+  if v < 0 {
+    return Err(RuntimeError::Protocol("negative length in binary record"))
+  }
+  Ok(v)
+}
+
+fn read_i64_be_at(data : Bytes, off : Int) -> Result[Int64, RuntimeError] {
+  if off < 0 || off + 8 > data.length() {
+    return Err(RuntimeError::Protocol("truncated 64-bit integer"))
+  }
+  let mut v = 0L
+  let mut i = 0
+  while i < 8 {
+    v = (v << 8L) | (data[off + i].to_int().to_int64() & 255L)
+    i = i + 1
+  }
+  Ok(v)
+}
+
+fn next_manifest_gen(prev_gen : Int64) -> Int64 {
+  let now = monotonic_ms()
+  if now > prev_gen {
+    now
+  } else {
+    prev_gen + 1L
+  }
+}
+
+fn parse_delta_filename_seq(name : String) -> Option[Int64] {
+  if !name.ends_with(".delta") {
+    return None
+  }
+  let stem = name.slice(0, name.length() - 6)
+  if stem.length() == 0 {
+    return None
+  }
+  let mut acc = 0L
+  let mut i = 0
+  while i < stem.length() {
+    let c = stem.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    acc = acc * 10L + (c - 48).to_int64()
+    i = i + 1
+  }
+  Some(acc)
+}
+
+// ---------------------------------------------------------------------------------------------
+// DeviceIdentity
+// ---------------------------------------------------------------------------------------------
+
+///| Atomically persist `DeviceIdentity` secret encoding (`0600`).
+pub fn FileStorage::save_identity(
+  self : FileStorage,
+  identity : seep::DeviceIdentity,
+) -> Result[Unit, RuntimeError] {
+  write_atomic_under(self.root, "state/identity.bin", identity.encode_secret())
+}
+
+///| Load and decode `DeviceIdentity` from `state/identity.bin` (`Ok(None)` if not yet created).
+pub fn FileStorage::load_identity(
+  self : FileStorage,
+  domain : seep::AppDomain,
+) -> Result[Option[seep::DeviceIdentity], RuntimeError] {
+  match read_optional_under(self.root, "state/identity.bin", 1024L)? {
+    None => Ok(None)
+    Some(bytes) =>
+    match seep::DeviceIdentity::decode_secret(domain, bytes) {
+      Ok(id) => Ok(Some(id))
+      Err(e) => Err(RuntimeError::Seep(e))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// SignedRoster (advisory lock + tip check + clone-and-persist anti-self-fork)
+// ---------------------------------------------------------------------------------------------
+
+///| Atomically persist `SignedRoster`.
+pub fn FileStorage::save_roster(
+  self : FileStorage,
+  roster : seep::SignedRoster,
+) -> Result[Unit, RuntimeError] {
+  let encoded = match roster.encode() {
+    Ok(b) => b
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  write_atomic_under(self.root, "state/roster.bin", encoded)
+}
+
+///| Load and verify `SignedRoster` for `domain` and `expected_group_id`.
+pub fn FileStorage::load_roster(
+  self : FileStorage,
+  domain : seep::AppDomain,
+  expected_group_id : Bytes,
+) -> Result[Option[seep::SignedRoster], RuntimeError] {
+  match read_optional_under(self.root, "state/roster.bin", max_state_file_bytes)? {
+    None => Ok(None)
+    Some(bytes) =>
+    match seep::SignedRoster::decode(domain, expected_group_id, bytes) {
+      Ok(r) => Ok(Some(r))
+      Err(e) => Err(RuntimeError::Seep(e))
+    }
+  }
+}
+
+fn FileStorage::acquire_roster_lock(self : FileStorage) -> Result[fs_ops::FileLock, RuntimeError] {
+  let lock_path = self.root + "/state/roster.lock"
+  match fs_ops::flock_try_exclusive(lock_path, true, true) {
+    Ok(Some(lk)) => Ok(lk)
+    Ok(None) => Err(RuntimeError::Conflict("roster lock is held by another writer"))
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}
+
+fn FileStorage::verify_disk_roster_tip_and_clone(
+  self : FileStorage,
+  domain : seep::AppDomain,
+  roster : seep::SignedRoster,
+) -> Result[seep::SignedRoster, RuntimeError] {
+  let group_id = roster.group_id()
+  match self.load_roster(domain, group_id)? {
+    Some(disk) =>
+    if disk.tip() != roster.tip() {
+      return Err(RuntimeError::Conflict("stale roster tip: disk roster advanced beyond in-memory state"))
+    }
+    None => ()
+  }
+  let encoded = match roster.encode() {
+    Ok(b) => b
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  match seep::SignedRoster::decode(domain, group_id, encoded) {
+    Ok(cloned) => Ok(cloned)
+    Err(e) => Err(RuntimeError::Seep(e))
+  }
+}
+
+///| Sign a `RosterChange` inside an exclusive advisory lock, verify the on-disk roster tip
+///| matches `roster.tip()`, apply to a **cloned** copy, atomically persist to disk, and only
+///| after persistence succeeds advance the caller's live `roster`. Zero mutation on disk failure
+///| and zero self-fork across stale handles.
+pub fn FileStorage::sign_apply_persist_roster_change(
+  self : FileStorage,
+  domain : seep::AppDomain,
+  roster : seep::SignedRoster,
+  signer : seep::DeviceIdentity,
+  change : seep::RosterChange,
+) -> Result[seep::SignedRosterOp, RuntimeError] {
+  let lock = self.acquire_roster_lock()?
+  let res = self.sign_apply_persist_roster_change_locked(domain, roster, signer, change)
+  let _ = lock.unlock()
+  res
+}
+
+fn FileStorage::sign_apply_persist_roster_change_locked(
+  self : FileStorage,
+  domain : seep::AppDomain,
+  roster : seep::SignedRoster,
+  signer : seep::DeviceIdentity,
+  change : seep::RosterChange,
+) -> Result[seep::SignedRosterOp, RuntimeError] {
+  let cloned = self.verify_disk_roster_tip_and_clone(domain, roster)?
+  let rnd = random_bytes_exact(32)?
+  let op = match cloned.sign_change(signer, change, rnd) {
+    Ok(v) => v
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  match cloned.apply(op) {
+    Ok(_) => ()
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  self.save_roster(cloned)?
+  match roster.apply(op) {
+    Ok(_) => Ok(op)
+    Err(e) => Err(RuntimeError::Seep(e))
+  }
+}
+
+///| Approve a pairing invite proof under the exclusive roster lock, verify on-disk tip,
+///| apply to a cloned roster, atomically persist, and only then advance caller's `roster`.
+pub fn FileStorage::approve_invite_and_persist(
+  self : FileStorage,
+  domain : seep::AppDomain,
+  roster : seep::SignedRoster,
+  owner : seep::DeviceIdentity,
+  proof : seep::PairingProof,
+  next_epoch : Bool,
+) -> Result[seep::SignedRosterOp, RuntimeError] {
+  let lock = self.acquire_roster_lock()?
+  let res = self.approve_invite_and_persist_locked(domain, roster, owner, proof, next_epoch)
+  let _ = lock.unlock()
+  res
+}
+
+fn FileStorage::approve_invite_and_persist_locked(
+  self : FileStorage,
+  domain : seep::AppDomain,
+  roster : seep::SignedRoster,
+  owner : seep::DeviceIdentity,
+  proof : seep::PairingProof,
+  next_epoch : Bool,
+) -> Result[seep::SignedRosterOp, RuntimeError] {
+  let cloned = self.verify_disk_roster_tip_and_clone(domain, roster)?
+  let rnd = random_bytes_exact(32)?
+  let op = match cloned.approve_invite(owner, proof, next_epoch, rnd) {
+    Ok(v) => v
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  match cloned.apply(op) {
+    Ok(_) => ()
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  self.save_roster(cloned)?
+  match roster.apply(op) {
+    Ok(_) => Ok(op)
+    Err(e) => Err(RuntimeError::Seep(e))
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paginated dstate_sync::SyncStore snapshot + incremental delta log
+// ---------------------------------------------------------------------------------------------
+
+fn collect_context_ranges(ctx : dstate_sync::DotContext) -> Array[(Bytes, Int64, Int64)] {
+  let out : Array[(Bytes, Int64, Int64)] = []
+  let keys : Array[String] = []
+  for k in ctx.floor.entries.keys() {
+    keys.push(k)
+  }
+  for k in ctx.intervals.keys() {
+    if ctx.floor.entries.get(k).is_none() {
+      keys.push(k)
+    }
+  }
+  keys.sort()
+  let mut ki = 0
+  while ki < keys.length() {
+    let k = keys[ki]
+    let actor_opt = match ctx.actors.get(k) {
+      Some(a) => Some(a)
+      None => ctx.floor.actors.get(k)
+    }
+    match actor_opt {
+      Some(actor) => {
+        match ctx.floor.entries.get(k) {
+          Some(f) => if f > 0L { out.push((actor, 1L, f)) }
+          None => ()
+        }
+        match ctx.intervals.get(k) {
+          Some(ivs) => {
+            let mut ii = 0
+            while ii < ivs.length() {
+              let (lo, hi) = ivs[ii]
+              if lo <= hi {
+                out.push((actor, lo, hi))
+              }
+              ii = ii + 1
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+    ki = ki + 1
+  }
+  out
+}
+
+fn encode_sync_store_pages(
+  store : dstate_sync::SyncStore,
+  page_budget : Int,
+) -> Result[Array[Bytes], RuntimeError] {
+  let budget = if page_budget < 65536 { 65536 } else { page_budget }
+  let full = dstate_sync::extract_delta_ctx(store, dstate_sync::DotContext::new())
+  match seep::encode_delta_batch(full) {
+    Ok(b) => if b.length() <= budget { return Ok([b]) }
+    Err(_) => ()
+  }
+  let ranges = collect_context_ranges(full.ctx)
+  if ranges.length() == 0 {
+    let encoded = match seep::encode_delta_batch(full) {
+      Ok(b) => b
+      Err(e) => return Err(RuntimeError::Seep(e))
+    }
+    return Ok([encoded])
+  }
+  let pages : Array[Bytes] = []
+  let mut ri = 0
+  while ri < ranges.length() {
+    let (actor, r_lo, r_hi) = ranges[ri]
+    let mut lo = r_lo
+    while lo <= r_hi {
+      let mut hi = r_hi
+      let mut picked : Option[(Int64, Bytes)] = None
+      while true {
+        let slice = match dstate_sync::extract_range_delta(store, actor, lo, hi) {
+          Ok(s) => s
+          Err(_) => return Err(RuntimeError::Protocol("extract_range_delta failed during snapshot paging"))
+        }
+        match seep::encode_delta_batch(slice.batch) {
+          Ok(encoded) =>
+          if encoded.length() <= budget {
+            picked = Some((hi, encoded))
+            break
+          }
+          Err(_) => ()
+        }
+        if hi <= lo {
+          return Err(RuntimeError::Seep(seep::SeepError::Limit))
+        }
+        let mid = lo + (hi - lo) / 2L
+        hi = if mid < lo { lo } else { mid }
+      }
+      match picked {
+        Some((used_hi, page_bytes)) => {
+          pages.push(page_bytes)
+          lo = used_hi + 1L
+        }
+        None => return Err(RuntimeError::Seep(seep::SeepError::Limit))
+      }
+    }
+    ri = ri + 1
+  }
+  Ok(pages)
+}
+
+fn current_sync_manifest_gen(root : String) -> Int64 {
+  match read_optional_under(root, "state/sync_snapshot.manifest", 1048576L) {
+    Ok(Some(data)) =>
+    if data.length() >= 17 &&
+    data[0] == b'S' &&
+    data[1] == b'P' &&
+    data[2] == b'G' &&
+    data[3] == b'1' &&
+    data[4].to_int() == 1 {
+      match read_i64_be_at(data, 5) {
+        Ok(g) => g
+        Err(_) => 0L
+      }
+    } else {
+      0L
+    }
+    _ => 0L
+  }
+}
+
+fn max_existing_delta_seq(root : String) -> Result[Option[Int64], RuntimeError] {
+  match fs_ops::read_dir_under_nofollow(root, "deltas") {
+    Ok(entries) => {
+      let mut max_seq : Option[Int64] = None
+      let mut i = 0
+      while i < entries.length() {
+        if entries[i].kind == fs_ops::FileKind::File {
+          match parse_delta_filename_seq(entries[i].name) {
+            Some(seq) =>
+            match max_seq {
+              None => max_seq = Some(seq)
+              Some(prev) => if seq > prev { max_seq = Some(seq) }
+            }
+            None => ()
+          }
+        }
+        i = i + 1
+      }
+      Ok(max_seq)
+    }
+    Err(fs_ops::FsError::NotFound) => Ok(None)
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}
+
+fn prune_deltas_up_to(root : String, covered_seq : Int64) -> Result[Unit, RuntimeError] {
+  match fs_ops::read_dir_under_nofollow(root, "deltas") {
+    Ok(entries) => {
+      let mut i = 0
+      while i < entries.length() {
+        if entries[i].kind == fs_ops::FileKind::File {
+          match parse_delta_filename_seq(entries[i].name) {
+            Some(seq) =>
+            if seq <= covered_seq {
+              let _ = unlink_if_exists(root, "deltas/" + entries[i].name)
+            }
+            None => ()
+          }
+        }
+        i = i + 1
+      }
+      Ok(())
+    }
+    Err(fs_ops::FsError::NotFound) => Ok(())
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}
+
+///| Atomically persist a paginated `SyncStore` snapshot (breaking the 16 MiB single-batch cap),
+///| pruning only `.delta` files with `seq <= covered_seq` when `covered_seq` is `Some(seq)`.
+pub fn FileStorage::save_sync_snapshot_paged(
+  self : FileStorage,
+  store : dstate_sync::SyncStore,
+  covered_seq : Option[Int64],
+  page_budget : Int,
+) -> Result[Int, RuntimeError] {
+  match fs_ops::ensure_dir_mode_under_nofollow(self.root, "state/sync_pages", mode_dir_private) {
+    Ok(_) => ()
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  let pages = encode_sync_store_pages(store, page_budget)?
+  let prev_gen = current_sync_manifest_gen(self.root)
+  let gen = next_manifest_gen(prev_gen)
+  let gen_prefix = "g" + fixed_decimal_19(gen) + "_"
+  let manifest : Array[Byte] = []
+  manifest.push(b'S')
+  manifest.push(b'P')
+  manifest.push(b'G')
+  manifest.push(b'1')
+  manifest.push((1).to_byte())
+  write_i64_be_buf(manifest, gen)
+  write_u32_be_buf(manifest, pages.length())
+  let mut i = 0
+  while i < pages.length() {
+    let rel = "state/sync_pages/" + gen_prefix + i.to_string() + ".page"
+    write_atomic_under(self.root, rel, pages[i])?
+    let hash = crypto::blake3(pages[i])
+    append_bytes_to_arr(manifest, hash)
+    i = i + 1
+  }
+  write_atomic_under(self.root, "state/sync_snapshot.manifest", arr_to_bytes(manifest))?
+  let _ = unlink_if_exists(self.root, "state/sync_snapshot.bin")
+  // Clean up superseded generation page files.
+  match fs_ops::read_dir_under_nofollow(self.root, "state/sync_pages") {
+    Ok(entries) => {
+      let mut ei = 0
+      while ei < entries.length() {
+        let name = entries[ei].name
+        if entries[ei].kind == fs_ops::FileKind::File && !name.starts_with(gen_prefix) {
+          let _ = unlink_if_exists(self.root, "state/sync_pages/" + name)
+        }
+        ei = ei + 1
+      }
+    }
+    Err(_) => ()
+  }
+  match covered_seq {
+    Some(seq) => prune_deltas_up_to(self.root, seq)?
+    None => ()
+  }
+  Ok(pages.length())
+}
+
+///| Atomically write a paginated `SyncStore` snapshot and prune only deltas covered up to `covered_seq`.
+pub fn FileStorage::save_sync_snapshot_up_to(
+  self : FileStorage,
+  store : dstate_sync::SyncStore,
+  covered_seq : Int64,
+) -> Result[Unit, RuntimeError] {
+  let _ = self.save_sync_snapshot_paged(store, Some(covered_seq), default_sync_page_budget)?
+  Ok(())
+}
+
+///| Atomically write a paginated `SyncStore` snapshot without deleting incremental `.delta` files.
+///| Use `save_sync_snapshot_up_to(store, covered_seq)` when the caller knows the exact covered delta sequence.
+pub fn FileStorage::save_sync_snapshot(
+  self : FileStorage,
+  store : dstate_sync::SyncStore,
+) -> Result[Unit, RuntimeError] {
+  let _ = self.save_sync_snapshot_paged(store, None, default_sync_page_budget)?
+  Ok(())
+}
+
+///| Atomically persist an incremental `DeltaBatch` entry under `deltas/<seq>.delta`.
+///| Rejects overwriting an existing `seq` with different content (`RuntimeError::Conflict`).
+pub fn FileStorage::append_sync_delta(
+  self : FileStorage,
+  seq : Int64,
+  batch : dstate_sync::DeltaBatch,
+) -> Result[Unit, RuntimeError] {
+  if seq < 0L {
+    return Err(RuntimeError::InvalidState("delta sequence must be non-negative"))
+  }
+  let encoded = match seep::encode_delta_batch(batch) {
+    Ok(b) => b
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  let rel = "deltas/" + fixed_decimal_19(seq) + ".delta"
+  match read_optional_under(self.root, rel, max_state_file_bytes)? {
+    Some(existing) => {
+      if existing == encoded {
+        return Ok(())
+      }
+      return Err(RuntimeError::Conflict("delta sequence " + seq.to_string() + " already exists with different content"))
+    }
+    None => ()
+  }
+  write_atomic_under(self.root, rel, encoded)
+}
+
+///| Recover `SyncStore` from paginated `state/sync_snapshot.manifest` (or legacy
+///| `state/sync_snapshot.bin`) plus all sorted `deltas/*.delta` files.
+pub fn FileStorage::load_sync_store(
+  self : FileStorage,
+) -> Result[dstate_sync::SyncStore, RuntimeError] {
+  let store = dstate_sync::SyncStore::new()
+  match read_optional_under(self.root, "state/sync_snapshot.manifest", max_state_file_bytes)? {
+    Some(mdata) => {
+      if mdata.length() < 17 ||
+      mdata[0] != b'S' ||
+      mdata[1] != b'P' ||
+      mdata[2] != b'G' ||
+      mdata[3] != b'1' ||
+      mdata[4].to_int() != 1 {
+        return Err(RuntimeError::Protocol("invalid sync_snapshot.manifest header"))
+      }
+      let gen = read_i64_be_at(mdata, 5)?
+      let count = read_u32_be_at(mdata, 13)?
+      if 17 + count * 32 != mdata.length() {
+        return Err(RuntimeError::Protocol("corrupt sync_snapshot.manifest length"))
+      }
+      let gen_prefix = "g" + fixed_decimal_19(gen) + "_"
+      let mut i = 0
+      while i < count {
+        let expected_hash = mdata.slice(17 + i * 32, 17 + (i + 1) * 32)
+        let rel = "state/sync_pages/" + gen_prefix + i.to_string() + ".page"
+        let page_bytes = match read_optional_under(self.root, rel, max_state_file_bytes)? {
+          Some(b) => b
+          None => return Err(RuntimeError::Protocol("missing sync snapshot page " + rel))
+        }
+        if crypto::blake3(page_bytes) != expected_hash {
+          return Err(RuntimeError::Protocol("sync snapshot page hash mismatch: " + rel))
+        }
+        let batch = match seep::decode_delta_batch(page_bytes) {
+          Ok(b) => b
+          Err(e) => return Err(RuntimeError::Seep(e))
+        }
+        if store.apply_batch_checked(batch).is_err() {
+          return Err(RuntimeError::Protocol("failed to apply persisted sync snapshot page"))
+        }
+        i = i + 1
+      }
+    }
+    None =>
+    match read_optional_under(self.root, "state/sync_snapshot.bin", max_state_file_bytes)? {
+      Some(bytes) => {
+        let batch = match seep::decode_delta_batch(bytes) {
+          Ok(b) => b
+          Err(e) => return Err(RuntimeError::Seep(e))
+        }
+        if store.apply_batch_checked(batch).is_err() {
+          return Err(RuntimeError::Protocol("failed to apply persisted sync snapshot"))
+        }
+      }
+      None => ()
+    }
+  }
+  let entries = match fs_ops::read_dir_under_nofollow(self.root, "deltas") {
+    Ok(es) => es
+    Err(fs_ops::FsError::NotFound) => []
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  let mut i = 0
+  while i < entries.length() {
+    let entry = entries[i]
+    if entry.kind == fs_ops::FileKind::File && entry.name.ends_with(".delta") {
+      match read_optional_under(self.root, "deltas/" + entry.name, max_state_file_bytes)? {
+        Some(bytes) => {
+          let batch = match seep::decode_delta_batch(bytes) {
+            Ok(b) => b
+            Err(e) => return Err(RuntimeError::Seep(e))
+          }
+          if store.apply_batch_checked(batch).is_err() {
+            return Err(RuntimeError::Protocol("failed to apply persisted delta " + entry.name))
+          }
+        }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  Ok(store)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paginated BlindReplicaState & SeepGcPlanner persistence
+// ---------------------------------------------------------------------------------------------
+
+fn current_blind_manifest_gen(root : String) -> Int64 {
+  match read_optional_under(root, "state/blind_replica.manifest", max_state_file_bytes) {
+    Ok(Some(data)) =>
+    if data.length() >= 13 &&
+    data[0] == b'B' &&
+    data[1] == b'P' &&
+    data[2] == b'G' &&
+    data[3] == b'1' &&
+    data[4].to_int() == 1 {
+      match read_i64_be_at(data, 5) {
+        Ok(g) => g
+        Err(_) => 0L
+      }
+    } else {
+      0L
+    }
+    _ => 0L
+  }
+}
+
+///| Atomically persist `BlindReplicaState` using per-page files (`known_pages` / `published_pages`)
+///| and an atomic manifest, avoiding single-file size ceilings for large state stores.
+pub fn FileStorage::save_blind_replica_state(
+  self : FileStorage,
+  state : seep::BlindReplicaState,
+) -> Result[Unit, RuntimeError] {
+  match fs_ops::ensure_dir_mode_under_nofollow(self.root, "state/blind_pages", mode_dir_private) {
+    Ok(_) => ()
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  let header = state.header()
+  let auth = state.authentication()
+  let known = state.known_pages()
+  let published = state.published_pages()
+  let prev_gen = current_blind_manifest_gen(self.root)
+  let gen = next_manifest_gen(prev_gen)
+  let gen_prefix = "g" + fixed_decimal_19(gen) + "_"
+
+  let out : Array[Byte] = []
+  out.push(b'B')
+  out.push(b'P')
+  out.push(b'G')
+  out.push(b'1')
+  out.push((1).to_byte())
+  write_i64_be_buf(out, gen)
+  write_u32_be_buf(out, header.length())
+  append_bytes_to_arr(out, header)
+  write_u32_be_buf(out, auth.length())
+  append_bytes_to_arr(out, auth)
+  write_u32_be_buf(out, known.length())
+  let mut i = 0
+  while i < known.length() {
+    let rel = "state/blind_pages/" + gen_prefix + "k_" + i.to_string() + ".page"
+    write_atomic_under(self.root, rel, known[i])?
+    append_bytes_to_arr(out, crypto::blake3(known[i]))
+    i = i + 1
+  }
+  write_u32_be_buf(out, published.length())
+  let mut j = 0
+  while j < published.length() {
+    let rel = "state/blind_pages/" + gen_prefix + "p_" + j.to_string() + ".page"
+    write_atomic_under(self.root, rel, published[j])?
+    append_bytes_to_arr(out, crypto::blake3(published[j]))
+    j = j + 1
+  }
+  write_atomic_under(self.root, "state/blind_replica.manifest", arr_to_bytes(out))?
+  let _ = unlink_if_exists(self.root, "state/blind_replica.bin")
+  match fs_ops::read_dir_under_nofollow(self.root, "state/blind_pages") {
+    Ok(entries) => {
+      let mut ei = 0
+      while ei < entries.length() {
+        let name = entries[ei].name
+        if entries[ei].kind == fs_ops::FileKind::File && !name.starts_with(gen_prefix) {
+          let _ = unlink_if_exists(self.root, "state/blind_pages/" + name)
+        }
+        ei = ei + 1
+      }
+    }
+    Err(_) => ()
+  }
+  Ok(())
+}
+
+///| Load persisted `BlindReplicaState` from paginated `state/blind_replica.manifest`
+///| (or legacy `state/blind_replica.bin`), suitable for `seep::BlindReplica::restore`.
+pub fn FileStorage::load_blind_replica_state(
+  self : FileStorage,
+) -> Result[Option[seep::BlindReplicaState], RuntimeError] {
+  match read_optional_under(self.root, "state/blind_replica.manifest", max_state_file_bytes)? {
+    Some(data) => {
+      if data.length() < 29 ||
+      data[0] != b'B' ||
+      data[1] != b'P' ||
+      data[2] != b'G' ||
+      data[3] != b'1' ||
+      data[4].to_int() != 1 {
+        return Err(RuntimeError::Protocol("invalid blind_replica.manifest format"))
+      }
+      let gen = read_i64_be_at(data, 5)?
+      let gen_prefix = "g" + fixed_decimal_19(gen) + "_"
+      let mut off = 13
+      let hlen = read_u32_be_at(data, off)?
+      off = off + 4
+      if off + hlen > data.length() {
+        return Err(RuntimeError::Protocol("truncated blind_replica manifest header"))
+      }
+      let header = data.slice(off, off + hlen)
+      off = off + hlen
+      let alen = read_u32_be_at(data, off)?
+      off = off + 4
+      if off + alen > data.length() {
+        return Err(RuntimeError::Protocol("truncated blind_replica manifest auth"))
+      }
+      let auth = data.slice(off, off + alen)
+      off = off + alen
+      let kcount = read_u32_be_at(data, off)?
+      off = off + 4
+      let known : Array[Bytes] = []
+      let mut i = 0
+      while i < kcount {
+        if off + 32 > data.length() {
+          return Err(RuntimeError::Protocol("truncated blind_replica known hash"))
+        }
+        let expected_hash = data.slice(off, off + 32)
+        off = off + 32
+        let rel = "state/blind_pages/" + gen_prefix + "k_" + i.to_string() + ".page"
+        let page = match read_optional_under(self.root, rel, max_state_file_bytes)? {
+          Some(b) => b
+          None => return Err(RuntimeError::Protocol("missing blind_replica known page " + rel))
+        }
+        if crypto::blake3(page) != expected_hash {
+          return Err(RuntimeError::Protocol("blind_replica known page hash mismatch"))
+        }
+        known.push(page)
+        i = i + 1
+      }
+      let pcount = read_u32_be_at(data, off)?
+      off = off + 4
+      let published : Array[Bytes] = []
+      let mut j = 0
+      while j < pcount {
+        if off + 32 > data.length() {
+          return Err(RuntimeError::Protocol("truncated blind_replica published hash"))
+        }
+        let expected_hash = data.slice(off, off + 32)
+        off = off + 32
+        let rel = "state/blind_pages/" + gen_prefix + "p_" + j.to_string() + ".page"
+        let page = match read_optional_under(self.root, rel, max_state_file_bytes)? {
+          Some(b) => b
+          None => return Err(RuntimeError::Protocol("missing blind_replica published page " + rel))
+        }
+        if crypto::blake3(page) != expected_hash {
+          return Err(RuntimeError::Protocol("blind_replica published page hash mismatch"))
+        }
+        published.push(page)
+        j = j + 1
+      }
+      if off != data.length() {
+        return Err(RuntimeError::Protocol("trailing bytes in blind_replica.manifest"))
+      }
+      return Ok(Some(seep::BlindReplicaState::from_pages(header, known, published, auth)))
+    }
+    None => ()
+  }
+  match read_optional_under(self.root, "state/blind_replica.bin", max_state_file_bytes)? {
+    None => Ok(None)
+    Some(data) => {
+      if data.length() < 17 || data[0].to_int() != 1 {
+        return Err(RuntimeError::Protocol("invalid blind_replica.bin format"))
+      }
+      let mut off = 1
+      let hlen = read_u32_be_at(data, off)?
+      off = off + 4
+      if off + hlen > data.length() {
+        return Err(RuntimeError::Protocol("truncated blind_replica header"))
+      }
+      let header = data.slice(off, off + hlen)
+      off = off + hlen
+      let alen = read_u32_be_at(data, off)?
+      off = off + 4
+      if off + alen > data.length() {
+        return Err(RuntimeError::Protocol("truncated blind_replica auth"))
+      }
+      let auth = data.slice(off, off + alen)
+      off = off + alen
+      let kcount = read_u32_be_at(data, off)?
+      off = off + 4
+      let known : Array[Bytes] = []
+      let mut i = 0
+      while i < kcount {
+        let plen = read_u32_be_at(data, off)?
+        off = off + 4
+        if off + plen > data.length() {
+          return Err(RuntimeError::Protocol("truncated blind_replica known page"))
+        }
+        known.push(data.slice(off, off + plen))
+        off = off + plen
+        i = i + 1
+      }
+      let pcount = read_u32_be_at(data, off)?
+      off = off + 4
+      let published : Array[Bytes] = []
+      let mut j = 0
+      while j < pcount {
+        let plen = read_u32_be_at(data, off)?
+        off = off + 4
+        if off + plen > data.length() {
+          return Err(RuntimeError::Protocol("truncated blind_replica published page"))
+        }
+        published.push(data.slice(off, off + plen))
+        off = off + plen
+        j = j + 1
+      }
+      if off != data.length() {
+        return Err(RuntimeError::Protocol("trailing bytes in blind_replica.bin"))
+      }
+      Ok(Some(seep::BlindReplicaState::from_pages(header, known, published, auth)))
+    }
+  }
+}
+
+///| Atomically persist `SeepGcPlanner` state.
+pub fn FileStorage::save_gc_state(
+  self : FileStorage,
+  planner : seep::SeepGcPlanner,
+) -> Result[Unit, RuntimeError] {
+  let encoded = match planner.export_state() {
+    Ok(b) => b
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  write_atomic_under(self.root, "state/gc_planner.bin", encoded)
+}
+
+///| Restore `SeepGcPlanner` from `state/gc_planner.bin`.
+pub fn FileStorage::load_gc_state(
+  self : FileStorage,
+  keys : seep::BlindKeys,
+) -> Result[Option[seep::SeepGcPlanner], RuntimeError] {
+  match read_optional_under(self.root, "state/gc_planner.bin", max_state_file_bytes)? {
+    None => Ok(None)
+    Some(data) =>
+    match seep::SeepGcPlanner::restore(keys, data) {
+      Ok(p) => Ok(Some(p))
+      Err(e) => Err(RuntimeError::Seep(e))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streaming 256 KiB Blob chunk storage + .part (fsync) / .part.meta resume + 4 MiB pack slicing
+// ---------------------------------------------------------------------------------------------
+
+fn blob_dir_rel(digest : Bytes) -> Result[(String, String), RuntimeError] {
+  if digest.length() != 32 {
+    return Err(RuntimeError::InvalidState("blob digest must be 32 bytes"))
+  }
+  let hex = base64::hex_encode(digest)
+  let bucket = "blobs/" + hex.slice(0, 2)
+  let dir = bucket + "/" + hex
+  Ok((bucket, dir))
+}
+
+fn blob_chunk_rel(digest : Bytes, index : Int) -> Result[String, RuntimeError] {
+  if index < 0 {
+    return Err(RuntimeError::InvalidState("chunk index must be non-negative"))
+  }
+  let (_, dir) = blob_dir_rel(digest)?
+  Ok(dir + "/" + index.to_string() + ".chunk")
+}
+
+fn part_data_rel(digest : Bytes, index : Int) -> Result[String, RuntimeError] {
+  if digest.length() != 32 || index < 0 {
+    return Err(RuntimeError::InvalidState("invalid part chunk coordinates"))
+  }
+  Ok("parts/" + base64::hex_encode(digest) + "_" + index.to_string() + ".part")
+}
+
+fn part_meta_rel(digest : Bytes, index : Int) -> Result[String, RuntimeError] {
+  if digest.length() != 32 || index < 0 {
+    return Err(RuntimeError::InvalidState("invalid part chunk coordinates"))
+  }
+  Ok("parts/" + base64::hex_encode(digest) + "_" + index.to_string() + ".part.meta")
+}
+
+///| Atomically persist a verified 256 KiB blob chunk and remove any leftover `.part` files.
+pub fn FileStorage::write_blob_chunk(
+  self : FileStorage,
+  digest : Bytes,
+  index : Int,
+  data : Bytes,
+) -> Result[Unit, RuntimeError] {
+  if data.length() > seep::chunk_size {
+    return Err(RuntimeError::InvalidState("chunk exceeds 256 KiB"))
+  }
+  let (bucket, dir) = blob_dir_rel(digest)?
+  match fs_ops::ensure_dir_mode_under_nofollow(self.root, bucket, mode_dir_private) {
+    Ok(_) => ()
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  match fs_ops::ensure_dir_mode_under_nofollow(self.root, dir, mode_dir_private) {
+    Ok(_) => ()
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  let rel = dir + "/" + index.to_string() + ".chunk"
+  write_atomic_under(self.root, rel, data)?
+  let _ = self.clear_partial_chunk(digest, index)
+  Ok(())
+}
+
+///| Read up to `max_len` bytes starting at `offset` from a stored 256 KiB chunk using a
+///| streaming positional file handle (never loads an entire multi-GB blob into memory).
+pub fn FileStorage::read_blob_chunk(
+  self : FileStorage,
+  digest : Bytes,
+  index : Int,
+  offset : Int,
+  max_len : Int,
+) -> Result[Bytes, RuntimeError] {
+  if offset < 0 || max_len < 0 {
+    return Err(RuntimeError::InvalidState("negative offset or max_len"))
+  }
+  let rel = blob_chunk_rel(digest, index)?
+  let file = match fs_ops::open_ro_under_nofollow(self.root, rel) {
+    Ok(f) => f
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  let res = file.read_at(offset.to_int64(), max_len)
+  let _ = file.close()
+  match res {
+    Ok(b) => Ok(b)
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}
+
+///| Check whether chunk `index` of `digest` is durably stored on disk.
+pub fn FileStorage::has_blob_chunk(self : FileStorage, digest : Bytes, index : Int) -> Bool {
+  match blob_chunk_rel(digest, index) {
+    Ok(rel) =>
+    match fs_ops::stat_under_nofollow(self.root, rel) {
+      Ok(st) => st.kind == fs_ops::FileKind::File
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+///| Build the compact chunk bitfield for `manifest` by probing stored chunk files on disk.
+pub fn FileStorage::blob_bitfield(self : FileStorage, manifest : dstate_sync::BlobManifest) -> Bytes {
+  let n = manifest.chunks.length()
+  let byte_len = if n == 0 { 0 } else { 1 + (n - 1) / 8 }
+  let bits = Bytes::new(byte_len)
+  let mut i = 0
+  while i < n {
+    if self.has_blob_chunk(manifest.digest, i) {
+      let idx = i / 8
+      bits[idx] = (bits[idx].to_int() | (1 << (i % 8))).to_byte()
+    }
+    i = i + 1
+  }
+  bits
+}
+
+///| Persist an intra-chunk partial receive slice to `.part` with explicit `fsync`,
+///| and ONLY AFTER `.part` is synced to stable storage atomically write `.part.meta`.
+pub fn FileStorage::write_partial_chunk(
+  self : FileStorage,
+  req : seep::ChunkRequest,
+  data : Bytes,
+) -> Result[Unit, RuntimeError] {
+  if req.offset < 0 || req.offset + data.length() > seep::chunk_size {
+    return Err(RuntimeError::InvalidState("partial chunk write out of 256 KiB bounds"))
+  }
+  let data_path = part_data_rel(req.digest, req.index)?
+  let meta_path = part_meta_rel(req.digest, req.index)?
+  if req.offset == 0 {
+    match fs_ops::create_excl_under_nofollow(self.root, data_path, mode_file_private) {
+      Ok(_) => ()
+      Err(fs_ops::FsError::AlreadyExists) => ()
+      Err(e) => return Err(RuntimeError::Fs(e))
+    }
+  }
+  // Write data at offset and fsync `.part` BEFORE persisting `.part.meta`.
+  match fs_ops::write_at_under_nofollow(self.root, data_path, data, req.offset.to_int64(), true) {
+    Ok(_) => ()
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  let committed = req.offset + data.length()
+  let meta = Bytes::new(8)
+  meta.write_u32_be(0, req.index.to_uint())
+  meta.write_u32_be(4, committed.to_uint())
+  write_atomic_under(self.root, meta_path, meta)
+}
+
+///| Recover a durably recorded partial chunk prefix (`.part` truncated to `.part.meta` length).
+pub fn FileStorage::load_partial_chunk(
+  self : FileStorage,
+  digest : Bytes,
+  index : Int,
+) -> Result[Option[Bytes], RuntimeError] {
+  let meta_path = part_meta_rel(digest, index)?
+  let meta = match read_optional_under(self.root, meta_path, 64L)? {
+    None => return Ok(None)
+    Some(m) => m
+  }
+  if meta.length() != 8 {
+    return Err(RuntimeError::Protocol("corrupt .part.meta"))
+  }
+  let recorded_idx = meta.read_u32_be(0).to_int()
+  let committed = meta.read_u32_be(4).to_int()
+  if recorded_idx != index || committed < 0 || committed > seep::chunk_size {
+    return Err(RuntimeError::Protocol("invalid .part.meta bounds"))
+  }
+  let data_path = part_data_rel(digest, index)?
+  let file = match fs_ops::open_ro_under_nofollow(self.root, data_path) {
+    Ok(f) => f
+    Err(fs_ops::FsError::NotFound) => return Ok(None)
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  let res = file.read_at(0L, committed)
+  let _ = file.close()
+  match res {
+    Ok(b) =>
+    if b.length() == committed {
+      Ok(Some(b))
+    } else {
+      Ok(None)
+    }
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}
+
+///| Scan all durable `.part.meta` / `.part` prefixes stored for `digest`, returning `(chunk_index, prefix_bytes)`.
+pub fn FileStorage::scan_partial_chunks(
+  self : FileStorage,
+  digest : Bytes,
+) -> Result[Array[(Int, Bytes)], RuntimeError] {
+  if digest.length() != 32 {
+    return Err(RuntimeError::InvalidState("blob digest must be 32 bytes"))
+  }
+  let prefix = base64::hex_encode(digest) + "_"
+  let entries = match fs_ops::read_dir_under_nofollow(self.root, "parts") {
+    Ok(es) => es
+    Err(fs_ops::FsError::NotFound) => []
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  let out : Array[(Int, Bytes)] = []
+  let mut i = 0
+  while i < entries.length() {
+    let name = entries[i].name
+    if entries[i].kind == fs_ops::FileKind::File &&
+    name.starts_with(prefix) &&
+    name.ends_with(".part.meta") {
+      let idx_str = name.slice(prefix.length(), name.length() - 10)
+      match parse_nonneg_int_str(idx_str) {
+        Some(idx) =>
+        if !self.has_blob_chunk(digest, idx) {
+          match self.load_partial_chunk(digest, idx)? {
+            Some(bytes) => if bytes.length() > 0 { out.push((idx, bytes)) }
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  Ok(out)
+}
+
+fn parse_nonneg_int_str(s : String) -> Option[Int] {
+  if s.length() == 0 {
+    return None
+  }
+  let mut acc = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  Some(acc)
+}
+
+///| Remove `.part` and `.part.meta` for `(digest, index)` if present.
+pub fn FileStorage::clear_partial_chunk(
+  self : FileStorage,
+  digest : Bytes,
+  index : Int,
+) -> Result[Unit, RuntimeError] {
+  let _ = unlink_if_exists(self.root, part_data_rel(digest, index)?)
+  let _ = unlink_if_exists(self.root, part_meta_rel(digest, index)?)
+  Ok(())
+}
+
+///| Stream a single 4 MiB offline pack (`<= 16` chunks) from disk without loading the full blob.
+///| Peak memory stays `<= 8 MiB` even for multi-GiB files.
+pub fn FileStorage::read_blob_pack_chunks(
+  self : FileStorage,
+  manifest : dstate_sync::BlobManifest,
+  pack_index : Int,
+) -> Result[Array[Bytes], RuntimeError] {
+  let first = pack_index * seep::pack_chunks
+  if pack_index < 0 || first >= manifest.chunks.length() {
+    return Err(RuntimeError::InvalidState("pack index out of range"))
+  }
+  let rem = manifest.chunks.length() - first
+  let count = if rem < seep::pack_chunks { rem } else { seep::pack_chunks }
+  let out : Array[Bytes] = []
+  let mut i = 0
+  while i < count {
+    let chunk_idx = first + i
+    let chunk = self.read_blob_chunk(manifest.digest, chunk_idx, 0, seep::chunk_size)?
+    if manifest.verify_chunk(chunk_idx, chunk).is_err() {
+      return Err(RuntimeError::Protocol("stored blob chunk failed BLAKE3 verification"))
+    }
+    out.push(chunk)
+    i = i + 1
+  }
+  Ok(out)
+}
+
+///| Stream a local file into 256 KiB content-addressed chunks on disk in constant memory (`<= 1 MiB`),
+///| returning its verified `dstate_sync::BlobManifest`.
+pub fn FileStorage::ingest_file_streaming(
+  self : FileStorage,
+  source_path : String,
+) -> Result[dstate_sync::BlobManifest, RuntimeError] {
+  let file = match fs_ops::open_ro(source_path, true) {
+    Ok(f) => f
+    Err(e) => return Err(RuntimeError::Fs(e))
+  }
+  let total_size = file.size_at_open()
+  let whole_hasher = crypto::Blake3Hasher::new()
+  let chunk_hashes : Array[Bytes] = []
+  let buf = Bytes::new(seep::chunk_size)
+  let mut offset = 0L
+  while offset < total_size {
+    let want = if total_size - offset < seep::chunk_size.to_int64() {
+      (total_size - offset).to_int()
+    } else {
+      seep::chunk_size
+    }
+    let n = match file.pread(buf, offset, len=want) {
+      Ok(k) => k
+      Err(e) => {
+        let _ = file.close()
+        return Err(RuntimeError::Fs(e))
+      }
+    }
+    if n <= 0 {
+      break
+    }
+    let slice = if n == seep::chunk_size { buf.slice(0, seep::chunk_size) } else { buf.slice(0, n) }
+    whole_hasher.update(slice)
+    chunk_hashes.push(crypto::blake3(slice))
+    offset = offset + n.to_int64()
+  }
+  let digest = whole_hasher.finalize()
+  let manifest = match dstate_sync::BlobManifest::new(digest, offset, seep::chunk_size, chunk_hashes) {
+    Ok(m) => m
+    Err(_) => {
+      let _ = file.close()
+      return Err(RuntimeError::Protocol("failed to construct BlobManifest"))
+    }
+  }
+  let mut write_off = 0L
+  let mut idx = 0
+  while idx < chunk_hashes.length() {
+    let want = if offset - write_off < seep::chunk_size.to_int64() {
+      (offset - write_off).to_int()
+    } else {
+      seep::chunk_size
+    }
+    let chunk = match file.read_at(write_off, want) {
+      Ok(b) => b
+      Err(e) => {
+        let _ = file.close()
+        return Err(RuntimeError::Fs(e))
+      }
+    }
+    if manifest.verify_chunk(idx, chunk).is_err() {
+      let _ = file.close()
+      return Err(RuntimeError::Protocol("source file changed during streaming ingest"))
+    }
+    match self.write_blob_chunk(digest, idx, chunk) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = file.close()
+        return Err(e)
+      }
+    }
+    write_off = write_off + want.to_int64()
+    idx = idx + 1
+  }
+  let _ = file.close()
+  Ok(manifest)
+}
+
+///| Delete all stored chunks for a blob digest (for local GC after `SeepGcPlanner::local_candidates`).
+pub fn FileStorage::delete_blob(self : FileStorage, digest : Bytes) -> Result[Unit, RuntimeError] {
+  let (_, dir) = blob_dir_rel(digest)?
+  match fs_ops::read_dir_under_nofollow(self.root, dir) {
+    Ok(entries) => {
+      let mut i = 0
+      while i < entries.length() {
+        let _ = unlink_if_exists(self.root, dir + "/" + entries[i].name)
+        i = i + 1
+      }
+      let _ = fs_ops::rmdir_under_nofollow(self.root, dir)
+      Ok(())
+    }
+    Err(fs_ops::FsError::NotFound) => Ok(())
+    Err(e) => Err(RuntimeError::Fs(e))
+  }
+}

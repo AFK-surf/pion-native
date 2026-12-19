@@ -297,7 +297,102 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
   let delta1 = dstate_sync::extract_delta_ctx(store2, store.causal_context())
   expect(storage.append_sync_delta(1L, delta1).is_ok(), "append_sync_delta seq 1")
   // Same seq with identical content is idempotent
+  expect(storage.has_sync_snapshot(), "snapshot should exist after save_sync_snapshot")
+  expect(storage.next_sync_delta_seq() == Ok(2L), "next_sync_delta_seq should advance past seq 1")
+  expect(storage.sync_delta_count() == Ok(1), "sync_delta_count should report 1 delta")
   expect(storage.append_sync_delta(1L, delta1).is_ok(), "idempotent same seq")
+
+  // PR #53 R2/R3 [P1-1] & [P1-3]:
+  // 1. Post-commit prune failure must NEVER turn committed save_sync_snapshot_up_to into Err,
+  //    and stale unpruned deltas with seq <= manifest.covered_seq must be skipped on reload.
+  //    Use distinct `store3` (extra cell not in `delta1`) to prove reload comes uniquely from new snapshot.
+  let store3 = store2.clone()
+  let c3 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 3000L, 3L, actor)
+  let _ = store3.apply_local_cell(
+    dstate_sync::Cell::new("note/1", "extra", c1, c3, dstate_sync::CellValue::Str("SnapshotOnlyCell")),
+  )
+  let p1_root = make_temp_root("p1-prune-fail")
+  let p1_st = match FileStorage::open(p1_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  expect(p1_st.save_sync_snapshot(store).is_ok(), "p1 seed snapshot")
+  expect(p1_st.append_sync_delta(1L, delta1).is_ok(), "p1 seed delta 1")
+  // Replace `deltas` dir with a regular file so `prune_deltas_up_to` hits NotDir I/O error
+  let _ = fs_ops::remove(p1_root + "/deltas", true)
+  expect(fs_ops::write_file_atomic(p1_root + "/deltas", "not-a-dir".to_bytes(), 384, false).is_ok(), "block deltas dir")
+  expect(
+    p1_st.save_sync_snapshot_up_to(store3, 4L).is_ok(),
+    "P1-1: save_sync_snapshot_up_to must return Ok(()) even if post-commit prune fails",
+  )
+  // P1-3: broken deltas dir must return Err from next_sync_delta_seq() & sync_delta_stats() (never 1L!)
+  expect(p1_st.next_sync_delta_seq().is_err(), "P1-3: next_sync_delta_seq must Err on non-dir deltas")
+  expect(p1_st.sync_delta_stats().is_err(), "P1-3: sync_delta_stats must Err on non-dir deltas")
+  // Restore `deltas/` with a stale seq=1 delta (<= covered_seq=4) -> reload skips it & matches store3
+  let _ = fs_ops::remove(p1_root + "/deltas", false)
+  expect(fs_ops::mkdir_p(p1_root + "/deltas", 448).is_ok(), "restore deltas dir")
+  let p1_reopen = match FileStorage::open(p1_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  expect(p1_reopen.next_sync_delta_seq() == Ok(5L), "P1-3: next_sync_delta_seq must be 5L after covered_seq=4")
+  match p1_reopen.sync_delta_stats() {
+    Ok((cnt, bytes, max_s)) => expect(cnt == 0 && bytes == 0L && max_s == Some(4L), "P1-3: stats after covered_seq=4")
+    Err(e) => panic("P1-3 stats: " + e.to_string())
+  }
+  expect(p1_reopen.append_sync_delta(1L, delta1).is_ok(), "plant stale covered delta 1")
+  let p1_loaded = match p1_reopen.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  expect(p1_loaded.canonical_projection() == store3.canonical_projection(), "P1-1 reload projection mismatch")
+  expect(p1_loaded.causal_context().equals(store3.causal_context()), "P1-1 reload causal_context mismatch")
+  // R3 #2: corrupt manifest must cause save_sync_snapshot to return Err and leave manifest bytes untouched
+  let corrupt_bytes = "CORRUPT-MANIFEST-PAYLOAD".to_bytes()
+  expect(
+    fs_ops::write_file_atomic(p1_root + "/state/sync_snapshot.manifest", corrupt_bytes, 384, false).is_ok(),
+    "plant corrupt manifest",
+  )
+  expect(p1_reopen.save_sync_snapshot(store3).is_err(), "R3 #2: save_sync_snapshot must Err on corrupt manifest")
+  expect(
+    read_optional_under(p1_root, "state/sync_snapshot.manifest", 4096L) == Ok(Some(corrupt_bytes)),
+    "R3 #2: corrupt manifest bytes must remain untouched on Err",
+  )
+  cleanup_root(p1_root)
+
+  // R3 #1: seq=0 (`0.delta`) must be replayed on empty store (no manifest) AND on v1 manifest (no covered_seq)
+  let z1_root = make_temp_root("r3-zero-empty")
+  let z1_st = match FileStorage::open(z1_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  let empty_ctx = dstate_sync::SyncStore::new().causal_context()
+  let d0_full = dstate_sync::extract_delta_ctx(store, empty_ctx)
+  expect(z1_st.append_sync_delta(0L, d0_full).is_ok(), "R3 #1 empty: append seq 0")
+  expect(z1_st.next_sync_delta_seq() == Ok(1L), "R3 #1 empty: next_sync_delta_seq after 0.delta is 1L")
+  let z1_loaded = match z1_st.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  expect(z1_loaded.canonical_projection() == store.canonical_projection(), "R3 #1 empty: 0.delta projection")
+  expect(z1_loaded.causal_context().equals(store.causal_context()), "R3 #1 empty: 0.delta causal_context")
+  cleanup_root(z1_root)
+
+  let z2_root = make_temp_root("r3-zero-v1")
+  let z2_st = match FileStorage::open(z2_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  // save_sync_snapshot without prior covered_seq writes v1 manifest (no covered_seq)
+  expect(z2_st.save_sync_snapshot(store).is_ok(), "R3 #1 v1: save v1 snapshot")
+  expect(z2_st.append_sync_delta(0L, delta1).is_ok(), "R3 #1 v1: append seq 0")
+  let z2_loaded = match z2_st.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  expect(z2_loaded.canonical_projection() == store2.canonical_projection(), "R3 #1 v1: 0.delta projection")
+  expect(z2_loaded.causal_context().equals(store2.causal_context()), "R3 #1 v1: 0.delta causal_context")
+  cleanup_root(z2_root)
+
+  // PR #53 R2 [P1-2]: emit_notif on full default 4096-cap channel is strictly non-blocking (4200 emits)
+  let nch : Channel[HostNotification] = Channel::new(4096)
+  let nq = AtomicInt::new(0)
+  let mut ni = 0
+  while ni < 4200 {
+    emit_notif(nch, nq, 4095, HostNotification::StateCommitted)
+    ni = ni + 1
+  }
+  expect(nq.load() == 4095, "P1-2: queued count should cap at 4095 without blocking")
+  let mut drained = 0
+  while true {
+    match nch.try_recv() {
+      Ok(Some(_)) => {
+        let _ = nq.fetch_add(-1)
+        drained = drained + 1
+      }
+      _ => break
+    }
+  }
+  expect(drained == 4095 && nq.load() == 0, "P1-2: drain should recover all 4095 queued notifications")
   // Same seq with DIFFERENT content must be rejected with Conflict!
   let store3 = store2.clone()
   let c3 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 3000L, 3L, actor)

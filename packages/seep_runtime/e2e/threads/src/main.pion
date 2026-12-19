@@ -2198,6 +2198,427 @@ fn test_https_pinned_ip_preserves_sni_and_host(w : World) -> Unit {
   io_println(w, "ok   E2E-9: real loopback HTTPS pinned-IP dial preserves TLS ClientHello SNI + HTTP Host + SingleCaDer SAN")
 }
 
+// ---------------------------------------------------------------------------------------------
+// E2E 10: SeepEffect::PersistDelta crash-reopen + periodic compaction (seep 0.1.1)
+// ---------------------------------------------------------------------------------------------
+
+fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
+  let root_a = temp_dir("e2e10-delta-a")
+  let root_b = temp_dir("e2e10-delta-b")
+  let root_c = temp_dir("e2e10-compact-c")
+  let root_d = temp_dir("e2e10-compact-d")
+
+  let domain = make_domain()
+  let id_a = make_identity(domain)
+  let id_b = make_identity(domain)
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) {
+    Ok(o) => o
+    Err(_) => panic("op")
+  }
+  expect(roster.apply(op).is_ok(), "apply op")
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+
+  let id_a_sec = id_a.encode_secret().to_imm()
+  let id_b_sec = id_b.encode_secret().to_imm()
+  let fp_a_imm = id_a.device_card().fingerprint().to_imm()
+  let act_a_imm = id_a.device_card().actor_id().to_imm()
+  let ros_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid_imm = roster.group_id().to_imm()
+  let ek_imm = epoch_key.to_imm()
+
+  // Part A: Online 2-node sync triggers PersistDelta (NOT PersistState) -> crash reopen without stop()
+  let (lfd_a, wk_a, cmds_a, handle_a) = match seep_runtime::seep_host_prepare(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let (lfd_b, wk_b, cmds_b, handle_b) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("ida") }
+          let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
+          let st = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, ida, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng a") }
+          seep_runtime::run_seep_host(w, lfd_a, wk_a, cmds_a, handle_a, eng, st)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idb") }
+          let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
+          let st = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng b") }
+          seep_runtime::run_seep_host(w, lfd_b, wk_b, cmds_b, handle_b, eng, st)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let sid = match handle_b.dial_direct(w, "127.0.0.1", handle_a.listen_port, fp_a_imm.to_bytes()) {
+            Ok(id) => id
+            Err(e) => panic("e2e10a dial: " + e.to_string())
+          }
+          let mut waited = 0
+          while waited < 5000 && !handle_b.is_synchronized(w, sid) {
+            sleep_ms(w, 20)
+            waited = waited + 20
+          }
+          expect(handle_b.is_synchronized(w, sid), "e2e10a initial empty sync")
+
+          // Apply 2 online deltas on Node A -> Node B persists via PersistDelta (no snapshot rewrite!)
+          let d1 = make_note_delta(act_a_imm.to_bytes(), 1L, "note/delta-1", "title", "Incremental One")
+          let d2 = make_note_delta(act_a_imm.to_bytes(), 2L, "note/delta-2", "title", "Incremental Two")
+          expect(handle_a.apply_local_delta(w, d1).is_ok(), "e2e10a delta 1")
+          expect(handle_a.apply_local_delta(w, d2).is_ok(), "e2e10a delta 2")
+
+          let mut mem_snap_b = dstate_sync::SyncStore::new()
+          waited = 0
+          while waited < 5000 {
+            match handle_b.snapshot(w) {
+              Ok(st) => {
+                mem_snap_b = st
+                if mem_snap_b.live_entity_count() == 2 {
+                  break
+                }
+              }
+              Err(_) => ()
+            }
+            sleep_ms(w, 20)
+            waited = waited + 20
+          }
+          expect(mem_snap_b.live_entity_count() == 2, "e2e10a Node B should have 2 live entities")
+
+          // Crash-reopen directly from disk WITHOUT calling handle_b.stop(w) first!
+          let crash_st = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          expect(!crash_st.has_sync_snapshot(), "e2e10a PersistDelta must NOT write full snapshot before compact threshold")
+          let dcount = match crash_st.sync_delta_count() { Ok(n) => n; Err(e) => panic(e.to_string()) }
+          expect(dcount >= 1, "e2e10a expected >= 1 incremental .delta file on disk, got " + dcount.to_string())
+          let reopened_b = match crash_st.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
+          expect(
+            reopened_b.canonical_projection() == mem_snap_b.canonical_projection(),
+            "e2e10a crash-reopened canonical_projection must match in-memory byte-for-byte",
+          )
+          expect(
+            reopened_b.causal_context().equals(mem_snap_b.causal_context()),
+            "e2e10a crash-reopened causal_context must match in-memory",
+          )
+
+          handle_a.stop(w)
+          handle_b.stop(w)
+        }
+      )
+    }
+  )
+
+  // Part B: Periodic compaction with compact_delta_limit = 4 across 5 online writes
+  let (lfd_c, wk_c, cmds_c, handle_c) = match seep_runtime::seep_host_prepare(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let (lfd_d, wk_d, cmds_d, handle_d) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idc") }
+          let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
+          let st = match seep_runtime::FileStorage::open(root_c) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, ida, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng c") }
+          seep_runtime::run_seep_host(w, lfd_c, wk_c, cmds_c, handle_c, eng, st)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idd") }
+          let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
+          let st = match seep_runtime::FileStorage::open(root_d) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng d") }
+          let cfg = seep_runtime::SeepHostConfig::{ compact_delta_limit: 4, compact_byte_limit: 4194304L }
+          seep_runtime::run_seep_host_with_config(w, lfd_d, wk_d, cmds_d, handle_d, eng, st, cfg)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let sid = match handle_d.dial_direct(w, "127.0.0.1", handle_c.listen_port, fp_a_imm.to_bytes()) {
+            Ok(id) => id
+            Err(e) => panic("e2e10b dial: " + e.to_string())
+          }
+          let mut waited = 0
+          while waited < 5000 && !handle_d.is_synchronized(w, sid) {
+            sleep_ms(w, 20)
+            waited = waited + 20
+          }
+          expect(handle_d.is_synchronized(w, sid), "e2e10b initial sync")
+
+          let std_disk = match seep_runtime::FileStorage::open(root_d) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let mut wi = 1
+          while wi <= 5 {
+            let delta = make_note_delta(
+              act_a_imm.to_bytes(),
+              wi.to_int64(),
+              "note/c-" + wi.to_string(),
+              "title",
+              "Compact " + wi.to_string(),
+            )
+            expect(handle_c.apply_local_delta(w, delta).is_ok(), "e2e10b apply " + wi.to_string())
+            let mut wms = 0
+            while wms < 5000 {
+              match handle_d.snapshot(w) {
+                Ok(st) => if st.live_entity_count() >= wi { break }
+                Err(_) => ()
+              }
+              sleep_ms(w, 20)
+              wms = wms + 20
+            }
+            if wi == 4 {
+              // Compaction must have triggered at delta #4: snapshot written and all 4 deltas pruned!
+              expect(std_disk.has_sync_snapshot(), "e2e10b snapshot should exist after 4th delta")
+              let rem4 = match std_disk.sync_delta_count() { Ok(n) => n; Err(e) => panic(e.to_string()) }
+              expect(rem4 == 0, "e2e10b expected 0 deltas after compaction at #4, got " + rem4.to_string())
+              // Stop after #4 to verify post-compaction monotonic seq across restart!
+              break
+            }
+            wi = wi + 1
+          }
+          handle_c.stop(w)
+          handle_d.stop(w)
+        }
+      )
+    }
+  )
+
+  // PR #53 R2 [P1-3]: Restart fresh FileStorage & SeepHost after #4 compaction -> next seq must be 5L!
+  let std_post4 = match seep_runtime::FileStorage::open(root_d) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  expect(
+    std_post4.next_sync_delta_seq() == Ok(5L),
+    "e2e10b P1-3: next_sync_delta_seq after compaction at #4 must be 5L",
+  )
+  let (lfd_d2, wk_d2, cmds_d2, handle_d2) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idd2") }
+          let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
+          let st = match seep_runtime::FileStorage::open(root_d) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let loaded = match st.load_sync_store() { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, ros, ek_imm.to_bytes(), loaded) { Ok(e) => e; Err(_) => panic("eng d2") }
+          let cfg = seep_runtime::SeepHostConfig::{ compact_delta_limit: 4, compact_byte_limit: 4194304L }
+          seep_runtime::run_seep_host_with_config(w, lfd_d2, wk_d2, cmds_d2, handle_d2, eng, st, cfg)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let d5 = make_note_delta(act_a_imm.to_bytes(), 5L, "note/c-5", "title", "Compact 5")
+          expect(handle_d2.apply_local_delta(w, d5).is_ok(), "e2e10b apply #5 after restart")
+          let mut wms = 0
+          while wms < 5000 {
+            match handle_d2.snapshot(w) {
+              Ok(st) => if st.live_entity_count() >= 5 { break }
+              Err(_) => ()
+            }
+            sleep_ms(w, 20)
+            wms = wms + 20
+          }
+          // Must have created `deltas/0000000000000000005.delta` (NOT 1.delta!)
+          expect(
+            fs_ops::stat_under_nofollow(root_d, "deltas/0000000000000000005.delta").is_ok(),
+            "e2e10b P1-3: write #5 after restart must create 0000000000000000005.delta",
+          )
+          let mem_snap_d = match handle_d2.snapshot(w) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+          expect(mem_snap_d.live_entity_count() == 5, "e2e10b mem_snap_d should have 5 entities")
+          let reopened_d = match std_post4.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
+          expect(reopened_d.live_entity_count() == 5, "e2e10b reopened_d should preserve all 5 writes")
+          expect(
+            reopened_d.canonical_projection() == mem_snap_d.canonical_projection(),
+            "e2e10b reopened canonical_projection mismatch",
+          )
+          expect(
+            reopened_d.causal_context().equals(mem_snap_d.causal_context()),
+            "e2e10b reopened causal_context mismatch",
+          )
+          handle_d2.stop(w)
+        }
+      )
+    }
+  )
+
+  // Part C (PR #53 R2 [P1-3]): Cross-restart cumulative compaction threshold (2 writes -> restart -> 2 writes -> compact!)
+  let root_e = temp_dir("e2e10-cumul-e")
+  let mut run_idx = 0
+  while run_idx < 2 {
+    let (lfd_e, wk_e, cmds_e, handle_e) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+    let base_seq = run_idx * 2
+    scope(
+      w,
+      fn(s : Scope) -> Unit {
+        spawn(
+          s,
+          fn() -> Unit {
+            let dom = make_domain()
+            let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("ide") }
+            let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
+            let st = match seep_runtime::FileStorage::open(root_e) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+            let loaded = match st.load_sync_store() { Ok(v) => v; Err(e) => panic(e.to_string()) }
+            let eng = match seep::SeepEngine::new(dom, ida, ros, ek_imm.to_bytes(), loaded) { Ok(e) => e; Err(_) => panic("eng e") }
+            let cfg = seep_runtime::SeepHostConfig::{ compact_delta_limit: 4, compact_byte_limit: 4194304L }
+            seep_runtime::run_seep_host_with_config(w, lfd_e, wk_e, cmds_e, handle_e, eng, st, cfg)
+          }
+        )
+        spawn(
+          s,
+          fn() -> Unit {
+            let mut k = 1
+            while k <= 2 {
+              let n = base_seq + k
+              let delta = make_note_delta(
+                act_a_imm.to_bytes(),
+                n.to_int64(),
+                "note/cumul-" + n.to_string(),
+                "title",
+                "Cumul " + n.to_string(),
+              )
+              expect(handle_e.apply_local_delta(w, delta).is_ok(), "e2e10c apply " + n.to_string())
+              let mut wms = 0
+              while wms < 5000 {
+                match handle_e.snapshot(w) {
+                  Ok(st) => if st.live_entity_count() >= n { break }
+                  Err(_) => ()
+                }
+                sleep_ms(w, 15)
+                wms = wms + 15
+              }
+              k = k + 1
+            }
+            handle_e.stop(w)
+          }
+        )
+      }
+    )
+    let st_e = match seep_runtime::FileStorage::open(root_e) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+    if run_idx == 0 {
+      expect(!st_e.has_sync_snapshot(), "e2e10c should NOT compact after only 2 deltas")
+      expect(st_e.sync_delta_count() == Ok(2), "e2e10c should have 2 deltas before restart")
+    } else {
+      expect(st_e.has_sync_snapshot(), "e2e10c MUST compact at 4th cumulative delta across restart")
+      expect(st_e.sync_delta_count() == Ok(0), "e2e10c deltas must be pruned to 0 after cumulative compaction")
+      let rec_e = match st_e.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
+      expect(rec_e.live_entity_count() == 4, "e2e10c reopened store must contain all 4 cumulative writes")
+    }
+    run_idx = run_idx + 1
+  }
+
+  // Part D (PR #53 R2 [P1-2]): Non-blocking HostNotification under full channel (zero consumer, > cap writes)
+  let root_f = temp_dir("e2e10-notif-f")
+  let (lfd_f, wk_f, cmds_f, handle_f) = match seep_runtime::seep_host_prepare_with_notif_cap(w, "", 0, 8) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idf") }
+          let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
+          let st = match seep_runtime::FileStorage::open(root_f) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, ida, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng f") }
+          seep_runtime::run_seep_host(w, lfd_f, wk_f, cmds_f, handle_f, eng, st)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          // Write 24 deltas (> 3x notif_cap=8) without draining ANY notification -> zero deadlock!
+          let mut fi = 1
+          while fi <= 24 {
+            let delta = make_note_delta(
+              act_a_imm.to_bytes(),
+              fi.to_int64(),
+              "note/nf-" + fi.to_string(),
+              "title",
+              "NoDeadlock " + fi.to_string(),
+            )
+            expect(handle_f.apply_local_delta(w, delta).is_ok(), "e2e10d apply " + fi.to_string())
+            fi = fi + 1
+          }
+          let snap_f = match handle_f.snapshot(w) { Ok(st) => st; Err(e) => panic(e.to_string()) }
+          expect(snap_f.live_entity_count() == 24, "e2e10d all 24 writes committed without notification deadlock")
+          handle_f.stop(w)
+        }
+      )
+    }
+  )
+
+  // Part E (PR #53 R3): Host startup scan failure (deltas is regular file) must fail fast with Closed, 0 hang!
+  let root_g = temp_dir("e2e10-failfast-g")
+  let (lfd_g, wk_g, cmds_g, handle_g) = match seep_runtime::seep_host_prepare(w, "", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idg") }
+          let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
+          let st = match seep_runtime::FileStorage::open(root_g) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let _ = fs_ops::remove(root_g + "/deltas", true)
+          expect(fs_ops::write_file_atomic(root_g + "/deltas", "not-a-dir".to_bytes(), 384, false).is_ok(), "e2e10e block deltas")
+          let eng = match seep::SeepEngine::new(dom, ida, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng g") }
+          seep_runtime::run_seep_host_with_config(w, lfd_g, wk_g, cmds_g, handle_g, eng, st, seep_runtime::SeepHostConfig::default())
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dg = make_note_delta(act_a_imm.to_bytes(), 1L, "note/g-1", "title", "FailFast")
+          match handle_g.apply_local_delta(w, dg) {
+            Err(seep_runtime::RuntimeError::Closed) => ()
+            other => panic("e2e10e apply_local_delta should fail fast with Closed")
+          }
+          match handle_g.snapshot(w) {
+            Err(seep_runtime::RuntimeError::Closed) => ()
+            _ => panic("e2e10e snapshot should fail fast with Closed")
+          }
+          handle_g.stop(w)
+        }
+      )
+    }
+  )
+
+  let _ = fs_ops::remove(root_a, true)
+  let _ = fs_ops::remove(root_b, true)
+  let _ = fs_ops::remove(root_c, true)
+  let _ = fs_ops::remove(root_d, true)
+  let _ = fs_ops::remove(root_e, true)
+  let _ = fs_ops::remove(root_f, true)
+  let _ = fs_ops::remove(root_g, true)
+  io_println(w, "ok   E2E-10: SeepEffect::PersistDelta crash-reopen + compaction + cross-restart seq/threshold + non-blocking notifs + fail-fast")
+}
+
 pub fn main(w : World) -> Int {
   test_direct_tcp_pairing_sync_blob_restart(w)
   test_relay_tcp_and_ws(w)
@@ -2207,6 +2628,7 @@ pub fn main(w : World) -> Int {
   test_relay_fragmented_ws_and_many_listeners(w)
   test_r2_s3_webdav_and_httphop_edges(w)
   test_https_pinned_ip_preserves_sni_and_host(w)
-  io_println(w, "ALL seep_runtime E2E tests passed (8/8)")
+  test_persist_delta_crash_reopen_and_compaction(w)
+  io_println(w, "ALL seep_runtime E2E tests passed (9/9)")
   0
 }

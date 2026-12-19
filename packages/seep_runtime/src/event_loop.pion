@@ -55,11 +55,39 @@ enum HostCommand {
   Stop
 }
 
+///| Configuration for the single-writer `SeepHost` event loop (including incremental delta compaction).
+pub struct SeepHostConfig {
+  pub compact_delta_limit : Int
+  pub compact_byte_limit : Int64
+}
+
+///| Default `SeepHostConfig`: compact incremental `.delta` files into a paginated snapshot
+///| after 64 committed deltas or 4 MiB of incremental delta bytes.
+pub fn SeepHostConfig::default() -> SeepHostConfig {
+  SeepHostConfig::{
+    compact_delta_limit: 64,
+    compact_byte_limit: 4194304L,
+  }
+}
+
+struct HostPersistState {
+  mut next_delta_seq : Int64
+  mut deltas_since_snapshot : Int
+  mut delta_bytes_since_snapshot : Int64
+  mut last_committed_delta_seq : Option[Int64]
+  compact_delta_limit : Int
+  compact_byte_limit : Int64
+  notif_queued : AtomicInt
+  notif_cap_limit : Int
+}
+
 ///| Thread-safe handle to a running single-writer `SeepHost` loop.
 pub struct SeepHostHandle {
   pub listen_port : Int
   priv cmds : Channel[HostCommand]
   priv notifs : Channel[HostNotification]
+  priv notif_queued : AtomicInt
+  priv notif_cap_limit : Int
   priv waker : net::WakeHandle
   priv wakeups : AtomicInt
   priv stopped : AtomicInt
@@ -73,19 +101,69 @@ pub fn SeepHostHandle::poll_wakeups(self : SeepHostHandle) -> Int {
 ///| Non-blocking pop of the next `HostNotification` (returns `None` if empty).
 pub fn SeepHostHandle::try_recv_notification(self : SeepHostHandle) -> Option[HostNotification] {
   match self.notifs.try_recv() {
-    Ok(v) => v
-    Err(_) => None
+    Ok(Some(v)) => {
+      let _ = self.notif_queued.fetch_add(-1)
+      Some(v)
+    }
+    _ => None
   }
 }
 
 ///| Blocking wait for the next `HostNotification` (zero polling; returns `None` when closed).
 pub fn SeepHostHandle::recv_notification(self : SeepHostHandle) -> Option[HostNotification] {
-  self.notifs.recv()
+  match self.notifs.recv() {
+    Some(v) => {
+      let _ = self.notif_queued.fetch_add(-1)
+      Some(v)
+    }
+    None => None
+  }
 }
 
-fn SeepHostHandle::send_cmd(self : SeepHostHandle, w : World, cmd : HostCommand) -> Unit {
+fn SeepHostHandle::send_cmd(self : SeepHostHandle, w : World, cmd : HostCommand) -> Bool {
+  if self.stopped.load() != 0 {
+    return false
+  }
   self.cmds.send(cmd)
   let _ = net::waker_wake(w, self.waker)
+  true
+}
+
+fn wait_reply[T](stopped : AtomicInt, reply : Channel[T]) -> Option[T] {
+  match reply.try_recv() {
+    Ok(Some(v)) => return Some(v)
+    _ => ()
+  }
+  if stopped.load() != 0 {
+    match reply.try_recv() {
+      Ok(Some(v)) => return Some(v)
+      _ => return None
+    }
+  }
+  reply.recv()
+}
+
+fn drain_pending_cmds_closed(cmds : Channel[HostCommand]) -> Unit {
+  cmds.close()
+  while true {
+    match cmds.try_recv() {
+      Ok(Some(cmd)) =>
+      match cmd {
+        HostCommand::DialDirect(_, _, _, r) => r.close()
+        HostCommand::AttachStream(_, _, _, _, _, _, r) => r.close()
+        HostCommand::DialRelayWs(_, _, _, _, _, _, _, _, _, _, r) => r.close()
+        HostCommand::LocalDelta(_, r) => r.close()
+        HostCommand::RegisterBlob(_, _, _, _, _, _, r) => r.close()
+        HostCommand::RestorePartials(_, r) => r.close()
+        HostCommand::UpdateRoster(_, _, _, _, _, _, _, r) => r.close()
+        HostCommand::QuerySnapshot(r) => r.close()
+        HostCommand::QuerySynchronized(_, r) => r.close()
+        HostCommand::QueryAuthenticatedCount(r) => r.close()
+        HostCommand::Stop => ()
+      }
+      _ => break
+    }
+  }
 }
 
 ///| Dial a peer directly over TCP (first wire byte is TLS 1.3 ClientHello, SNI="seep.local", ALPN="seep/1").
@@ -97,8 +175,10 @@ pub fn SeepHostHandle::dial_direct(
   peer_fingerprint : Bytes,
 ) -> Result[Int, RuntimeError] {
   let reply : Channel[Int] = Channel::new(1)
-  self.send_cmd(w, HostCommand::DialDirect(host, port, peer_fingerprint.to_imm(), reply))
-  match reply.recv() {
+  if !self.send_cmd(w, HostCommand::DialDirect(host, port, peer_fingerprint.to_imm(), reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
     Some(id) =>
     if id > 0 {
       Ok(id)
@@ -142,7 +222,7 @@ pub fn SeepHostHandle::attach_relay_stream(
     Some(b) => Some(b.to_imm())
     None => None
   }
-  self.send_cmd(
+  if !self.send_cmd(
     w,
     HostCommand::AttachStream(
       stream.fd,
@@ -153,8 +233,10 @@ pub fn SeepHostHandle::attach_relay_stream(
       stream.raw_ws_tail.to_imm(),
       reply,
     ),
-  )
-  match reply.recv() {
+  ) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
     Some(id) =>
     if id > 0 {
       Ok(id)
@@ -196,7 +278,7 @@ pub fn SeepHostHandle::dial_relay_ws(
     None => None
   }
   let reply : Channel[Int] = Channel::new(1)
-  self.send_cmd(
+  if !self.send_cmd(
     w,
     HostCommand::DialRelayWs(
       relay_url,
@@ -211,8 +293,10 @@ pub fn SeepHostHandle::dial_relay_ws(
       fp_imm,
       reply,
     ),
-  )
-  match reply.recv() {
+  ) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
     Some(id) =>
     if id > 0 {
       Ok(id)
@@ -236,7 +320,7 @@ pub fn SeepHostHandle::update_roster(
     Err(e) => return Err(RuntimeError::Seep(e))
   }
   let reply : Channel[Bool] = Channel::new(1)
-  self.send_cmd(
+  if !self.send_cmd(
     w,
     HostCommand::UpdateRoster(
       profile.app_id,
@@ -248,8 +332,10 @@ pub fn SeepHostHandle::update_roster(
       epoch_key.to_imm(),
       reply,
     ),
-  )
-  match reply.recv() {
+  ) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
     Some(true) => Ok(())
     Some(false) => Err(RuntimeError::InvalidState("RosterChanged rejected by engine"))
     None => Err(RuntimeError::Closed)
@@ -267,8 +353,10 @@ pub fn SeepHostHandle::apply_local_delta(
     Err(e) => return Err(RuntimeError::Seep(e))
   }
   let reply : Channel[Bool] = Channel::new(1)
-  self.send_cmd(w, HostCommand::LocalDelta(encoded.to_imm(), reply))
-  match reply.recv() {
+  if !self.send_cmd(w, HostCommand::LocalDelta(encoded.to_imm(), reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
     Some(true) => Ok(())
     Some(false) => Err(RuntimeError::InvalidState("LocalDelta rejected"))
     None => Err(RuntimeError::Closed)
@@ -292,7 +380,7 @@ pub fn SeepHostHandle::register_blob(
     i = i + 1
   }
   let reply : Channel[Bool] = Channel::new(1)
-  self.send_cmd(
+  if !self.send_cmd(
     w,
     HostCommand::RegisterBlob(
       manifest.digest.to_imm(),
@@ -303,8 +391,10 @@ pub fn SeepHostHandle::register_blob(
       originated,
       reply,
     ),
-  )
-  match reply.recv() {
+  ) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
     Some(true) => Ok(())
     Some(false) => Err(RuntimeError::InvalidState("RegisterBlob rejected"))
     None => Err(RuntimeError::Closed)
@@ -319,8 +409,10 @@ pub fn SeepHostHandle::restore_partial_chunks(
   digest : Bytes,
 ) -> Result[Int, RuntimeError] {
   let reply : Channel[Int] = Channel::new(1)
-  self.send_cmd(w, HostCommand::RestorePartials(digest.to_imm(), reply))
-  match reply.recv() {
+  if !self.send_cmd(w, HostCommand::RestorePartials(digest.to_imm(), reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
     Some(n) => if n >= 0 { Ok(n) } else { Err(RuntimeError::InvalidState("restore_partial_chunks failed")) }
     None => Err(RuntimeError::Closed)
   }
@@ -332,8 +424,10 @@ pub fn SeepHostHandle::snapshot(
   w : World,
 ) -> Result[dstate_sync::SyncStore, RuntimeError] {
   let reply : Channel[ImmBytes] = Channel::new(1)
-  self.send_cmd(w, HostCommand::QuerySnapshot(reply))
-  match reply.recv() {
+  if !self.send_cmd(w, HostCommand::QuerySnapshot(reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
     Some(encoded) => {
       let batch = match seep::decode_delta_batch(encoded.to_bytes()) {
         Ok(b) => b
@@ -352,8 +446,10 @@ pub fn SeepHostHandle::snapshot(
 ///| Check whether `stream_id` is currently synchronized with its peer.
 pub fn SeepHostHandle::is_synchronized(self : SeepHostHandle, w : World, stream_id : Int) -> Bool {
   let reply : Channel[Bool] = Channel::new(1)
-  self.send_cmd(w, HostCommand::QuerySynchronized(stream_id, reply))
-  match reply.recv() {
+  if !self.send_cmd(w, HostCommand::QuerySynchronized(stream_id, reply)) {
+    return false
+  }
+  match wait_reply(self.stopped, reply) {
     Some(v) => v
     None => false
   }
@@ -362,8 +458,10 @@ pub fn SeepHostHandle::is_synchronized(self : SeepHostHandle, w : World, stream_
 ///| Number of authenticated peer streams seen so far.
 pub fn SeepHostHandle::authenticated_count(self : SeepHostHandle, w : World) -> Int {
   let reply : Channel[Int] = Channel::new(1)
-  self.send_cmd(w, HostCommand::QueryAuthenticatedCount(reply))
-  match reply.recv() {
+  if !self.send_cmd(w, HostCommand::QueryAuthenticatedCount(reply)) {
+    return 0
+  }
+  match wait_reply(self.stopped, reply) {
     Some(v) => v
     None => 0
   }
@@ -372,8 +470,9 @@ pub fn SeepHostHandle::authenticated_count(self : SeepHostHandle, w : World) -> 
 ///| Stop the single-writer event loop cleanly.
 pub fn SeepHostHandle::stop(self : SeepHostHandle, w : World) -> Unit {
   if self.stopped.load() == 0 {
+    self.cmds.send(HostCommand::Stop)
+    let _ = net::waker_wake(w, self.waker)
     self.stopped.store(1)
-    self.send_cmd(w, HostCommand::Stop)
   }
 }
 
@@ -400,6 +499,17 @@ pub fn seep_host_prepare(
   listen_host : String,
   listen_port : Int,
 ) -> Result[(Int, net::WakeHandle, Channel[HostCommand], SeepHostHandle), RuntimeError] {
+  seep_host_prepare_with_notif_cap(w, listen_host, listen_port, 4096)
+}
+
+///| Like `seep_host_prepare`, with an explicit bounded `HostNotification` channel capacity (>= 2).
+pub fn seep_host_prepare_with_notif_cap(
+  w : World,
+  listen_host : String,
+  listen_port : Int,
+  notif_cap : Int,
+) -> Result[(Int, net::WakeHandle, Channel[HostCommand], SeepHostHandle), RuntimeError] {
+  let cap = if notif_cap < 2 { 2 } else { notif_cap }
   let waker = match net::waker_new(w) {
     Ok(wk) => wk
     Err(e) => return Err(RuntimeError::Network(e))
@@ -416,11 +526,13 @@ pub fn seep_host_prepare(
     bound_port = tcp_local_port(w, lfd)
   }
   let cmds : Channel[HostCommand] = Channel::new(64)
-  let notifs : Channel[HostNotification] = Channel::new(4096)
+  let notifs : Channel[HostNotification] = Channel::new(cap)
   let handle = SeepHostHandle::{
     listen_port: bound_port,
     cmds: cmds,
     notifs: notifs,
+    notif_queued: AtomicInt::new(0),
+    notif_cap_limit: cap - 1,
     waker: waker,
     wakeups: AtomicInt::new(0),
     stopped: AtomicInt::new(0),
@@ -428,7 +540,18 @@ pub fn seep_host_prepare(
   Ok((lfd, waker, cmds, handle))
 }
 
-fn emit_notif(notifs : Channel[HostNotification], n : HostNotification) -> Unit {
+///| Strictly non-blocking notification emit: drops when the bounded channel is full so the
+///| single-writer `SeepHost` event loop can NEVER deadlock if callers do not drain notifications.
+fn emit_notif(
+  notifs : Channel[HostNotification],
+  queued : AtomicInt,
+  cap_limit : Int,
+  n : HostNotification,
+) -> Unit {
+  if queued.load() >= cap_limit {
+    return
+  }
+  let _ = queued.fetch_add(1)
   notifs.send(n)
 }
 
@@ -499,6 +622,7 @@ fn host_process_effects(
   poller : net::Poller,
   engine : seep::SeepEngine,
   storage : FileStorage,
+  pstate : HostPersistState,
   streams : Map[Int, HostStream],
   fd_to_id : Map[Int, Int],
   auth_count : Array[Int],
@@ -537,33 +661,76 @@ fn host_process_effects(
         None => ()
       }
       seep::SeepEffect::Close(id) => host_close_stream(w, poller, streams, fd_to_id, id)
-      seep::SeepEffect::FallbackDial(fp) => emit_notif(notifs, HostNotification::FallbackDial(fp.to_imm()))
+      seep::SeepEffect::FallbackDial(fp) => emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::FallbackDial(fp.to_imm()))
       seep::SeepEffect::Authenticated(id, fp) => {
         auth_count[0] = auth_count[0] + 1
-        emit_notif(notifs, HostNotification::PeerAuthenticated(id, fp.to_imm()))
+        emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::PeerAuthenticated(id, fp.to_imm()))
       }
       seep::SeepEffect::PersistState(token, store) => {
-        let ok = storage.save_sync_snapshot(store).is_ok()
-        if ok {
-          emit_notif(notifs, HostNotification::StateCommitted)
+        let ok = match pstate.last_committed_delta_seq {
+          Some(covered_seq) => storage.save_sync_snapshot_up_to(store, covered_seq).is_ok()
+          None => storage.save_sync_snapshot(store).is_ok()
         }
         let next = engine.step(seep::SeepEvent::DurableAck(token, ok), now)
         let mut i = 0
         while i < next.length() {
           pending.push(next[i])
           i = i + 1
+        }
+        if ok {
+          pstate.deltas_since_snapshot = 0
+          pstate.delta_bytes_since_snapshot = 0L
+          emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::StateCommitted)
+        }
+      }
+      seep::SeepEffect::PersistDelta(token, batch) => {
+        let seq = pstate.next_delta_seq
+        let (ok, written_bytes) = match storage.append_sync_delta_measured(seq, batch) {
+          Ok(sz) => (true, sz)
+          Err(_) => (false, 0L)
+        }
+        if ok {
+          pstate.next_delta_seq = seq + 1L
+        }
+        let next = engine.step(seep::SeepEvent::DurableAck(token, ok), now)
+        let mut i = 0
+        while i < next.length() {
+          pending.push(next[i])
+          i = i + 1
+        }
+        if ok {
+          // Only after `DurableAck(token, true)` has been consumed by `engine.step`
+          // is `engine.snapshot()` guaranteed to include `seq`.
+          pstate.deltas_since_snapshot = pstate.deltas_since_snapshot + 1
+          pstate.delta_bytes_since_snapshot = pstate.delta_bytes_since_snapshot + written_bytes
+          pstate.last_committed_delta_seq = Some(seq)
+          emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::StateCommitted)
+          let hit_count = pstate.compact_delta_limit > 0 &&
+          pstate.deltas_since_snapshot >= pstate.compact_delta_limit
+          let hit_bytes = pstate.compact_byte_limit > 0L &&
+          pstate.delta_bytes_since_snapshot >= pstate.compact_byte_limit
+          if hit_count || hit_bytes {
+            match pstate.last_committed_delta_seq {
+              Some(covered_seq) =>
+              if storage.save_sync_snapshot_up_to(engine.snapshot(), covered_seq).is_ok() {
+                pstate.deltas_since_snapshot = 0
+                pstate.delta_bytes_since_snapshot = 0L
+              }
+              None => ()
+            }
+          }
         }
       }
       seep::SeepEffect::PersistChunk(token, req, data) => {
         let ok = storage.write_blob_chunk(req.digest, req.index, data).is_ok()
-        if ok {
-          emit_notif(notifs, HostNotification::ChunkCompleted(req.digest.to_imm(), req.index))
-        }
         let next = engine.step(seep::SeepEvent::DurableAck(token, ok), now)
         let mut i = 0
         while i < next.length() {
           pending.push(next[i])
           i = i + 1
+        }
+        if ok {
+          emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::ChunkCompleted(req.digest.to_imm(), req.index))
         }
       }
       seep::SeepEffect::PersistPartial(token, req, data) => {
@@ -596,10 +763,10 @@ fn host_process_effects(
           i = i + 1
         }
       }
-      seep::SeepEffect::RosterUpdated(tip) => emit_notif(notifs, HostNotification::RosterUpdated(tip.to_imm()))
+      seep::SeepEffect::RosterUpdated(tip) => emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::RosterUpdated(tip.to_imm()))
       seep::SeepEffect::Fault(sid, err) => {
         saw_fault = true
-        emit_notif(notifs, HostNotification::Fault(sid, err.to_string()))
+        emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::Fault(sid, err.to_string()))
       }
     }
   }
@@ -611,6 +778,7 @@ fn host_feed_app_bytes(
   poller : net::Poller,
   engine : seep::SeepEngine,
   storage : FileStorage,
+  pstate : HostPersistState,
   streams : Map[Int, HostStream],
   fd_to_id : Map[Int, Int],
   auth_count : Array[Int],
@@ -644,7 +812,7 @@ fn host_feed_app_bytes(
           None => seep::SeepEvent::Accepted(st.id, ent)
         }
         let effs = engine.step(ev, now)
-        let fault = host_process_effects(w, poller, engine, storage, streams, fd_to_id, auth_count, notifs, effs, now)
+        let fault = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now)
         if fault {
           host_close_stream(w, poller, streams, fd_to_id, st.id)
           return
@@ -658,12 +826,12 @@ fn host_feed_app_bytes(
     let tail = if off + 1 < payload.length() { payload.slice(off + 1, payload.length()) } else { Bytes::new(0) }
     if tail.length() > 0 && streams.get(st.id).is_some() {
       let effs2 = engine.step(seep::SeepEvent::BytesReceived(st.id, tail), now)
-      let _ = host_process_effects(w, poller, engine, storage, streams, fd_to_id, auth_count, notifs, effs2, now)
+      let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs2, now)
     }
     return
   }
   let effs = engine.step(seep::SeepEvent::BytesReceived(st.id, payload), now)
-  let _ = host_process_effects(w, poller, engine, storage, streams, fd_to_id, auth_count, notifs, effs, now)
+  let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now)
 }
 
 fn host_drain_ws_decoder(
@@ -671,6 +839,7 @@ fn host_drain_ws_decoder(
   poller : net::Poller,
   engine : seep::SeepEngine,
   storage : FileStorage,
+  pstate : HostPersistState,
   streams : Map[Int, HostStream],
   fd_to_id : Map[Int, Int],
   auth_count : Array[Int],
@@ -682,7 +851,7 @@ fn host_drain_ws_decoder(
     match st.ws_decoder.next_message() {
       Err(_) => {
         let effs = engine.step(seep::SeepEvent::StreamClosed(st.id), now)
-        let _ = host_process_effects(w, poller, engine, storage, streams, fd_to_id, auth_count, notifs, effs, now)
+        let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now)
         host_close_stream(w, poller, streams, fd_to_id, st.id)
         return
       }
@@ -690,7 +859,7 @@ fn host_drain_ws_decoder(
       Ok(Some(msg)) =>
       match msg {
         websocket::Message::Binary(payload) =>
-        host_feed_app_bytes(w, poller, engine, storage, streams, fd_to_id, auth_count, notifs, st, payload, now)
+        host_feed_app_bytes(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, st, payload, now)
         websocket::Message::Ping(p) => {
           let pong = websocket::encode_frame(websocket::Frame::pong(p, Some(random_ws_mask_key())))
           if host_queue_wire_plain(st, pong) {
@@ -701,7 +870,7 @@ fn host_drain_ws_decoder(
         websocket::Message::Pong(_) => ()
         websocket::Message::Close(_) | websocket::Message::Text(_) => {
           let effs = engine.step(seep::SeepEvent::StreamClosed(st.id), now)
-          let _ = host_process_effects(w, poller, engine, storage, streams, fd_to_id, auth_count, notifs, effs, now)
+          let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now)
           host_close_stream(w, poller, streams, fd_to_id, st.id)
           return
         }
@@ -715,6 +884,7 @@ fn host_feed_plain_transport(
   poller : net::Poller,
   engine : seep::SeepEngine,
   storage : FileStorage,
+  pstate : HostPersistState,
   streams : Map[Int, HostStream],
   fd_to_id : Map[Int, Int],
   auth_count : Array[Int],
@@ -725,9 +895,9 @@ fn host_feed_plain_transport(
 ) -> Unit {
   if st.is_ws {
     st.ws_decoder.feed(plain)
-    host_drain_ws_decoder(w, poller, engine, storage, streams, fd_to_id, auth_count, notifs, st, now)
+    host_drain_ws_decoder(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, st, now)
   } else {
-    host_feed_app_bytes(w, poller, engine, storage, streams, fd_to_id, auth_count, notifs, st, plain, now)
+    host_feed_app_bytes(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, st, plain, now)
   }
 }
 
@@ -736,6 +906,7 @@ fn host_restore_partials_for_digest(
   poller : net::Poller,
   engine : seep::SeepEngine,
   storage : FileStorage,
+  pstate : HostPersistState,
   streams : Map[Int, HostStream],
   fd_to_id : Map[Int, Int],
   auth_count : Array[Int],
@@ -752,7 +923,7 @@ fn host_restore_partials_for_digest(
         let req = seep::ChunkRequest::{ digest: digest, index: idx, offset: prefix_bytes.length() }
         let effs = engine.step(seep::SeepEvent::RestorePartial(req, prefix_bytes), now)
         let fault = host_process_effects(
-          w, poller, engine, storage, streams, fd_to_id, auth_count, notifs, effs, now,
+          w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now,
         )
         if !fault {
           restored = restored + 1
@@ -765,7 +936,7 @@ fn host_restore_partials_for_digest(
   }
 }
 
-///| Run the single-writer `SeepHost` event loop until `handle.stop(w)` is called.
+///| Run the single-writer `SeepHost` event loop with default `SeepHostConfig` until `handle.stop(w)` is called.
 pub fn run_seep_host(
   w : World,
   listen_fd : Int,
@@ -775,9 +946,26 @@ pub fn run_seep_host(
   engine : seep::SeepEngine,
   storage : FileStorage,
 ) -> Unit {
+  run_seep_host_with_config(w, listen_fd, waker, cmds, handle, engine, storage, SeepHostConfig::default())
+}
+
+///| Run the single-writer `SeepHost` event loop with explicit `SeepHostConfig` until `handle.stop(w)` is called.
+pub fn run_seep_host_with_config(
+  w : World,
+  listen_fd : Int,
+  waker : net::WakeHandle,
+  cmds : Channel[HostCommand],
+  handle : SeepHostHandle,
+  engine : seep::SeepEngine,
+  storage : FileStorage,
+  cfg : SeepHostConfig,
+) -> Unit {
   let poller = match net::poller_new(w) {
     Ok(p) => p
     Err(_) => {
+      handle.stopped.store(1)
+      drain_pending_cmds_closed(cmds)
+      handle.notifs.close()
       if listen_fd >= 0 { tcp_close(w, listen_fd) }
       net::waker_close_unattached(w, waker)
       return
@@ -790,6 +978,34 @@ pub fn run_seep_host(
   let streams : Map[Int, HostStream] = Map::new()
   let fd_to_id : Map[Int, Int] = Map::new()
   let auth_count : Array[Int] = [0]
+  let (init_count, init_bytes, init_max_seq_opt) = match storage.sync_delta_stats() {
+    Ok(stats) => stats
+    Err(e) => {
+      emit_notif(
+        handle.notifs,
+        handle.notif_queued,
+        handle.notif_cap_limit,
+        HostNotification::Fault(None, "storage scan failed: " + e.to_string()),
+      )
+      handle.stopped.store(1)
+      drain_pending_cmds_closed(cmds)
+      handle.notifs.close()
+      if listen_fd >= 0 { tcp_close(w, listen_fd) }
+      net::waker_close(w, poller, waker)
+      net::poller_close(w, poller)
+      return
+    }
+  }
+  let pstate = HostPersistState::{
+    next_delta_seq: match init_max_seq_opt { Some(m) => m + 1L; None => 1L },
+    deltas_since_snapshot: init_count,
+    delta_bytes_since_snapshot: init_bytes,
+    last_committed_delta_seq: init_max_seq_opt,
+    compact_delta_limit: cfg.compact_delta_limit,
+    compact_byte_limit: cfg.compact_byte_limit,
+    notif_queued: handle.notif_queued,
+    notif_cap_limit: handle.notif_cap_limit,
+  }
   let mut next_stream_id = 1
   let waker_fd_num = net::waker_fd(waker)
   let mut running = true
@@ -868,7 +1084,7 @@ pub fn run_seep_host(
                             Ok(ent) => {
                               let effs = engine.step(seep::SeepEvent::Dialed(id, peer_imm.to_bytes(), ent), ev_now)
                               let fault = host_process_effects(
-                                w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                                w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                               )
                               if fault || streams.get(id).is_none() {
                                 host_close_stream(w, poller, streams, fd_to_id, id)
@@ -922,7 +1138,7 @@ pub fn run_seep_host(
                             }
                             let effs = engine.step(ev, ev_now)
                             let fault = host_process_effects(
-                              w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                              w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                             )
                             if fault || streams.get(id).is_none() {
                               rejected = true
@@ -938,7 +1154,7 @@ pub fn run_seep_host(
                         let init_data = init_imm.to_bytes()
                         if init_data.length() > 0 && streams.get(id).is_some() {
                           host_feed_app_bytes(
-                            w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs,
+                            w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
                             st, init_data, ev_now,
                           )
                         }
@@ -946,7 +1162,7 @@ pub fn run_seep_host(
                         if is_ws && raw_tail.length() > 0 && streams.get(id).is_some() {
                           st.ws_decoder.feed(raw_tail)
                           host_drain_ws_decoder(
-                            w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs,
+                            w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
                             st, ev_now,
                           )
                         }
@@ -1033,7 +1249,7 @@ pub fn run_seep_host(
                                 }
                                 let effs = engine.step(ev, ev_now)
                                 let fault = host_process_effects(
-                                  w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                                  w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                                 )
                                 if fault || streams.get(id).is_none() {
                                   rejected = true
@@ -1048,7 +1264,7 @@ pub fn run_seep_host(
                           } else {
                             if rstream.initial_data.length() > 0 && streams.get(id).is_some() {
                               host_feed_app_bytes(
-                                w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs,
+                                w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
                                 st, rstream.initial_data, ev_now,
                               )
                             }
@@ -1057,7 +1273,7 @@ pub fn run_seep_host(
                             }
                             if st.is_ws && st.ws_decoder.buffered_len() > 0 && streams.get(id).is_some() {
                               host_drain_ws_decoder(
-                                w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs,
+                                w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
                                 st, ev_now,
                               )
                             }
@@ -1089,7 +1305,7 @@ pub fn run_seep_host(
                             ev_now,
                           )
                           let fault = host_process_effects(
-                            w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                            w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                           )
                           reply.send(!fault)
                         }
@@ -1101,7 +1317,7 @@ pub fn run_seep_host(
                       Ok(batch) => {
                         let effs = engine.step(seep::SeepEvent::LocalDelta(batch), ev_now)
                         let fault = host_process_effects(
-                          w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                          w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                         )
                         reply.send(!fault)
                       }
@@ -1123,11 +1339,11 @@ pub fn run_seep_host(
                           ev_now,
                         )
                         let fault = host_process_effects(
-                          w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                          w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                         )
                         if !fault {
                           let _ = host_restore_partials_for_digest(
-                            w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs,
+                            w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
                             dig_bytes, ev_now,
                           )
                         }
@@ -1138,7 +1354,7 @@ pub fn run_seep_host(
                   }
                   HostCommand::RestorePartials(dig_imm, reply) => {
                     let count = host_restore_partials_for_digest(
-                      w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs,
+                      w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
                       dig_imm.to_bytes(), ev_now,
                     )
                     reply.send(count)
@@ -1182,7 +1398,7 @@ pub fn run_seep_host(
                       Ok(ent) => {
                         let effs = engine.step(seep::SeepEvent::Accepted(id, ent), ev_now)
                         let fault = host_process_effects(
-                          w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                          w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                         )
                         if fault {
                           host_close_stream(w, poller, streams, fd_to_id, id)
@@ -1208,7 +1424,7 @@ pub fn run_seep_host(
                         net::FlushResult::Error => {
                           let effs = engine.step(seep::SeepEvent::StreamClosed(id), ev_now)
                           let _ = host_process_effects(
-                            w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                            w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                           )
                           host_close_stream(w, poller, streams, fd_to_id, id)
                         }
@@ -1239,7 +1455,7 @@ pub fn run_seep_host(
                                     }
                                     tls13::Output::AppData(plain) =>
                                     host_feed_plain_transport(
-                                      w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs,
+                                      w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
                                       st, plain, ev_now,
                                     )
                                     tls13::Output::PeerClosed => {
@@ -1253,7 +1469,7 @@ pub fn run_seep_host(
                                 if peer_closed && streams.get(id).is_some() {
                                   let effs = engine.step(seep::SeepEvent::StreamClosed(id), ev_now)
                                   let _ = host_process_effects(
-                                    w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                                    w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                                   )
                                   host_close_stream(w, poller, streams, fd_to_id, id)
                                 }
@@ -1265,14 +1481,14 @@ pub fn run_seep_host(
                                 }
                                 let effs = engine.step(seep::SeepEvent::StreamClosed(id), ev_now)
                                 let _ = host_process_effects(
-                                  w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                                  w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                                 )
                                 host_close_stream(w, poller, streams, fd_to_id, id)
                               }
                             }
                             None =>
                             host_feed_plain_transport(
-                              w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs,
+                              w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
                               st, raw, ev_now,
                             )
                           }
@@ -1281,7 +1497,7 @@ pub fn run_seep_host(
                         net::IoResult::Eof | net::IoResult::Error => {
                           let effs = engine.step(seep::SeepEvent::StreamClosed(id), ev_now)
                           let _ = host_process_effects(
-                            w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                            w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                           )
                           host_close_stream(w, poller, streams, fd_to_id, id)
                         }
@@ -1306,7 +1522,7 @@ pub fn run_seep_host(
         if after >= dl {
           let effs = engine.step(seep::SeepEvent::Timer, after)
           let _ = host_process_effects(
-            w, poller, engine, storage, streams, fd_to_id, auth_count, handle.notifs, effs, after,
+            w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, after,
           )
         }
         None => ()
@@ -1329,6 +1545,9 @@ pub fn run_seep_host(
     }
   }
 
+  handle.stopped.store(1)
+  drain_pending_cmds_closed(cmds)
+  handle.notifs.close()
   for id in streams.keys() {
     host_close_stream(w, poller, streams, fd_to_id, id)
   }

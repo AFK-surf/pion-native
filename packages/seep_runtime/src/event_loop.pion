@@ -22,6 +22,8 @@ pub enum HostNotification {
   RosterUpdated(ImmBytes)
   FallbackDial(ImmBytes)
   PeerAuthenticated(Int, ImmBytes)
+  PeerSynchronized(Int, ImmBytes)
+  StreamClosed(Int, Option[ImmBytes])
   Fault(Option[Int], String)
 }
 
@@ -46,6 +48,7 @@ enum HostCommand {
     Channel[Int],
   )
   LocalDelta(ImmBytes, Channel[Bool])
+  BlindDelta(ImmBytes, Channel[Bool])
   RegisterBlob(ImmBytes, Int64, Int, ImmArray[ImmBytes], ImmBytes, Bool, Channel[Bool])
   RestorePartials(ImmBytes, Channel[Int])
   UpdateRoster(String, Int, String, String, ImmBytes, ImmBytes, ImmBytes, Channel[Bool])
@@ -153,6 +156,7 @@ fn drain_pending_cmds_closed(cmds : Channel[HostCommand]) -> Unit {
         HostCommand::AttachStream(_, _, _, _, _, _, r) => r.close()
         HostCommand::DialRelayWs(_, _, _, _, _, _, _, _, _, _, r) => r.close()
         HostCommand::LocalDelta(_, r) => r.close()
+        HostCommand::BlindDelta(_, r) => r.close()
         HostCommand::RegisterBlob(_, _, _, _, _, _, r) => r.close()
         HostCommand::RestorePartials(_, r) => r.close()
         HostCommand::UpdateRoster(_, _, _, _, _, _, _, r) => r.close()
@@ -363,6 +367,28 @@ pub fn SeepHostHandle::apply_local_delta(
   }
 }
 
+///| Submit a verified remote `DeltaBatch` (e.g. pulled from a blind store) to the single-writer engine.
+///| Succeeds on `ReadOnly` members and returns `Ok(())` immediately on no-op (zero-change) batches.
+pub fn SeepHostHandle::apply_blind_delta(
+  self : SeepHostHandle,
+  w : World,
+  batch : dstate_sync::DeltaBatch,
+) -> Result[Unit, RuntimeError] {
+  let encoded = match seep::encode_delta_batch(batch) {
+    Ok(b) => b
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  let reply : Channel[Bool] = Channel::new(1)
+  if !self.send_cmd(w, HostCommand::BlindDelta(encoded.to_imm(), reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
+    Some(true) => Ok(())
+    Some(false) => Err(RuntimeError::InvalidState("BlindDelta rejected"))
+    None => Err(RuntimeError::Closed)
+  }
+}
+
 ///| Register a blob manifest and local bitfield with the single-writer engine.
 ///| Automatically scans disk for any durable `.part`/`.part.meta` prefixes and injects
 ///| `SeepEvent::RestorePartial` into `SeepEngine` so downloads resume at `offset > 0`.
@@ -490,6 +516,8 @@ struct HostStream {
   mut waiting_ready : Bool
   mut next_keepalive_ms : Int64
   expected_peer : Option[Bytes]
+  mut authenticated_peer : Option[ImmBytes]
+  mut was_synchronized : Bool
 }
 
 ///| Bind a `SeepHost` listener (optional when `listen_host == ""`) and return
@@ -580,9 +608,11 @@ fn host_queue_wire_plain(st : HostStream, plain : Bytes) -> Bool {
   }
 }
 
+let host_max_feed_chunk_bytes : Int = 32768
+
 fn host_queue_payload(st : HostStream, data : Bytes) -> Bool {
   let plain = if st.is_ws {
-    websocket::encode_frame(websocket::Frame::binary(data, Some(random_ws_mask_key())))
+    encode_ws_binary_frames(data, true)
   } else {
     data
   }
@@ -592,12 +622,15 @@ fn host_queue_payload(st : HostStream, data : Bytes) -> Bool {
 fn host_close_stream(
   w : World,
   poller : net::Poller,
+  pstate : HostPersistState,
+  notifs : Channel[HostNotification],
   streams : Map[Int, HostStream],
   fd_to_id : Map[Int, Int],
   id : Int,
 ) -> Unit {
   match streams.get(id) {
     Some(st) => {
+      let peer_fp = st.authenticated_peer
       match st.outer_tls {
         Some(tc) => {
           let alert = tc.close()
@@ -612,8 +645,43 @@ fn host_close_stream(
       tcp_close(w, st.fd)
       fd_to_id.remove(st.fd)
       streams.remove(id)
+      emit_notif(
+        notifs,
+        pstate.notif_queued,
+        pstate.notif_cap_limit,
+        HostNotification::StreamClosed(id, peer_fp),
+      )
     }
     None => ()
+  }
+}
+
+fn host_sync_notifications(
+  engine : seep::SeepEngine,
+  pstate : HostPersistState,
+  notifs : Channel[HostNotification],
+  streams : Map[Int, HostStream],
+) -> Unit {
+  for id in streams.keys() {
+    match streams.get(id) {
+      Some(st) => {
+        let now_sync = engine.is_synchronized(st.id)
+        if now_sync && !st.was_synchronized {
+          match st.authenticated_peer {
+            Some(fp) =>
+            emit_notif(
+              notifs,
+              pstate.notif_queued,
+              pstate.notif_cap_limit,
+              HostNotification::PeerSynchronized(st.id, fp),
+            )
+            None => ()
+          }
+        }
+        st.was_synchronized = now_sync
+      }
+      None => ()
+    }
   }
 }
 
@@ -652,7 +720,7 @@ fn host_process_effects(
               pending.push(next[ni])
               ni = ni + 1
             }
-            host_close_stream(w, poller, streams, fd_to_id, id)
+            host_close_stream(w, poller, pstate, notifs, streams, fd_to_id, id)
           } else {
             let _ = net::wq_flush_result(w, st.fd, st.wq)
             host_update_interest(w, poller, st)
@@ -660,11 +728,16 @@ fn host_process_effects(
         }
         None => ()
       }
-      seep::SeepEffect::Close(id) => host_close_stream(w, poller, streams, fd_to_id, id)
+      seep::SeepEffect::Close(id) => host_close_stream(w, poller, pstate, notifs, streams, fd_to_id, id)
       seep::SeepEffect::FallbackDial(fp) => emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::FallbackDial(fp.to_imm()))
       seep::SeepEffect::Authenticated(id, fp) => {
         auth_count[0] = auth_count[0] + 1
-        emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::PeerAuthenticated(id, fp.to_imm()))
+        let fp_imm = fp.to_imm()
+        match streams.get(id) {
+          Some(st) => st.authenticated_peer = Some(fp_imm)
+          None => ()
+        }
+        emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::PeerAuthenticated(id, fp_imm))
       }
       seep::SeepEffect::PersistState(token, store) => {
         let ok = match pstate.last_committed_delta_seq {
@@ -770,7 +843,47 @@ fn host_process_effects(
       }
     }
   }
+  host_sync_notifications(engine, pstate, notifs, streams)
   saw_fault
+}
+
+fn host_feed_engine_bytes(
+  w : World,
+  poller : net::Poller,
+  engine : seep::SeepEngine,
+  storage : FileStorage,
+  pstate : HostPersistState,
+  streams : Map[Int, HostStream],
+  fd_to_id : Map[Int, Int],
+  auth_count : Array[Int],
+  notifs : Channel[HostNotification],
+  stream_id : Int,
+  data : Bytes,
+  now : Int64,
+) -> Unit {
+  let total = data.length()
+  if total == 0 {
+    return
+  }
+  if total <= host_max_feed_chunk_bytes {
+    if streams.get(stream_id).is_some() {
+      let effs = engine.step(seep::SeepEvent::BytesReceived(stream_id, data), now)
+      let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now)
+    }
+    return
+  }
+  let mut off = 0
+  while off < total && streams.get(stream_id).is_some() {
+    let end = if off + host_max_feed_chunk_bytes < total {
+      off + host_max_feed_chunk_bytes
+    } else {
+      total
+    }
+    let chunk = data.slice(off, end)
+    let effs = engine.step(seep::SeepEvent::BytesReceived(stream_id, chunk), now)
+    let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now)
+    off = end
+  }
 }
 
 fn host_feed_app_bytes(
@@ -800,7 +913,7 @@ fn host_feed_app_bytes(
       return
     }
     if payload[off] != seep::meet_ready_byte {
-      host_close_stream(w, poller, streams, fd_to_id, st.id)
+      host_close_stream(w, poller, pstate, notifs, streams, fd_to_id, st.id)
       return
     }
     st.waiting_ready = false
@@ -814,24 +927,22 @@ fn host_feed_app_bytes(
         let effs = engine.step(ev, now)
         let fault = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now)
         if fault {
-          host_close_stream(w, poller, streams, fd_to_id, st.id)
+          host_close_stream(w, poller, pstate, notifs, streams, fd_to_id, st.id)
           return
         }
       }
       Err(_) => {
-        host_close_stream(w, poller, streams, fd_to_id, st.id)
+        host_close_stream(w, poller, pstate, notifs, streams, fd_to_id, st.id)
         return
       }
     }
     let tail = if off + 1 < payload.length() { payload.slice(off + 1, payload.length()) } else { Bytes::new(0) }
     if tail.length() > 0 && streams.get(st.id).is_some() {
-      let effs2 = engine.step(seep::SeepEvent::BytesReceived(st.id, tail), now)
-      let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs2, now)
+      host_feed_engine_bytes(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, st.id, tail, now)
     }
     return
   }
-  let effs = engine.step(seep::SeepEvent::BytesReceived(st.id, payload), now)
-  let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now)
+  host_feed_engine_bytes(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, st.id, payload, now)
 }
 
 fn host_drain_ws_decoder(
@@ -852,7 +963,7 @@ fn host_drain_ws_decoder(
       Err(_) => {
         let effs = engine.step(seep::SeepEvent::StreamClosed(st.id), now)
         let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now)
-        host_close_stream(w, poller, streams, fd_to_id, st.id)
+        host_close_stream(w, poller, pstate, notifs, streams, fd_to_id, st.id)
         return
       }
       Ok(None) => break
@@ -871,7 +982,7 @@ fn host_drain_ws_decoder(
         websocket::Message::Close(_) | websocket::Message::Text(_) => {
           let effs = engine.step(seep::SeepEvent::StreamClosed(st.id), now)
           let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, now)
-          host_close_stream(w, poller, streams, fd_to_id, st.id)
+          host_close_stream(w, poller, pstate, notifs, streams, fd_to_id, st.id)
           return
         }
       }
@@ -1077,6 +1188,8 @@ pub fn run_seep_host_with_config(
                             waiting_ready: false,
                             next_keepalive_ms: 0L,
                             expected_peer: Some(peer_imm.to_bytes()),
+                            authenticated_peer: None,
+                            was_synchronized: false,
                           }
                           streams.set(id, st)
                           fd_to_id.set(cfd, id)
@@ -1087,14 +1200,14 @@ pub fn run_seep_host_with_config(
                                 w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                               )
                               if fault || streams.get(id).is_none() {
-                                host_close_stream(w, poller, streams, fd_to_id, id)
+                                host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
                                 reply.send(-1)
                               } else {
                                 reply.send(id)
                               }
                             }
                             Err(_) => {
-                              host_close_stream(w, poller, streams, fd_to_id, id)
+                              host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
                               reply.send(-1)
                             }
                           }
@@ -1125,6 +1238,8 @@ pub fn run_seep_host_with_config(
                         waiting_ready: waiting_ready,
                         next_keepalive_ms: if waiting_ready { ev_now + seep::meet_keepalive_ms } else { 0L },
                         expected_peer: peer_bytes,
+                        authenticated_peer: None,
+                        was_synchronized: false,
                       }
                       streams.set(id, st)
                       fd_to_id.set(cfd, id)
@@ -1148,7 +1263,7 @@ pub fn run_seep_host_with_config(
                         }
                       }
                       if rejected {
-                        host_close_stream(w, poller, streams, fd_to_id, id)
+                        host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
                         reply.send(-1)
                       } else {
                         let init_data = init_imm.to_bytes()
@@ -1236,6 +1351,8 @@ pub fn run_seep_host_with_config(
                             waiting_ready: rstream.waiting_ready,
                             next_keepalive_ms: if rstream.waiting_ready { ev_now + seep::meet_keepalive_ms } else { 0L },
                             expected_peer: peer_bytes,
+                            authenticated_peer: None,
+                            was_synchronized: false,
                           }
                           streams.set(id, st)
                           fd_to_id.set(cfd, id)
@@ -1259,7 +1376,7 @@ pub fn run_seep_host_with_config(
                             }
                           }
                           if rejected {
-                            host_close_stream(w, poller, streams, fd_to_id, id)
+                            host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
                             reply.send(-1)
                           } else {
                             if rstream.initial_data.length() > 0 && streams.get(id).is_some() {
@@ -1316,6 +1433,18 @@ pub fn run_seep_host_with_config(
                     match seep::decode_delta_batch(enc_imm.to_bytes()) {
                       Ok(batch) => {
                         let effs = engine.step(seep::SeepEvent::LocalDelta(batch), ev_now)
+                        let fault = host_process_effects(
+                          w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                        )
+                        reply.send(!fault)
+                      }
+                      Err(_) => reply.send(false)
+                    }
+                  }
+                  HostCommand::BlindDelta(enc_imm, reply) => {
+                    match seep::decode_delta_batch(enc_imm.to_bytes()) {
+                      Ok(batch) => {
+                        let effs = engine.step(seep::SeepEvent::BlindDelta(batch), ev_now)
                         let fault = host_process_effects(
                           w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                         )
@@ -1391,6 +1520,8 @@ pub fn run_seep_host_with_config(
                       waiting_ready: false,
                       next_keepalive_ms: 0L,
                       expected_peer: None,
+                      authenticated_peer: None,
+                      was_synchronized: false,
                     }
                     streams.set(id, st)
                     fd_to_id.set(cfd, id)
@@ -1401,10 +1532,10 @@ pub fn run_seep_host_with_config(
                           w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                         )
                         if fault {
-                          host_close_stream(w, poller, streams, fd_to_id, id)
+                          host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
                         }
                       }
-                      Err(_) => host_close_stream(w, poller, streams, fd_to_id, id)
+                      Err(_) => host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
                     }
                   }
                 }
@@ -1426,7 +1557,7 @@ pub fn run_seep_host_with_config(
                           let _ = host_process_effects(
                             w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                           )
-                          host_close_stream(w, poller, streams, fd_to_id, id)
+                          host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
                         }
                       }
                     }
@@ -1471,7 +1602,7 @@ pub fn run_seep_host_with_config(
                                   let _ = host_process_effects(
                                     w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                                   )
-                                  host_close_stream(w, poller, streams, fd_to_id, id)
+                                  host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
                                 }
                               }
                               Err(fail) => {
@@ -1483,7 +1614,7 @@ pub fn run_seep_host_with_config(
                                 let _ = host_process_effects(
                                   w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                                 )
-                                host_close_stream(w, poller, streams, fd_to_id, id)
+                                host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
                               }
                             }
                             None =>
@@ -1499,7 +1630,7 @@ pub fn run_seep_host_with_config(
                           let _ = host_process_effects(
                             w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
                           )
-                          host_close_stream(w, poller, streams, fd_to_id, id)
+                          host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
                         }
                       }
                     }
@@ -1547,10 +1678,10 @@ pub fn run_seep_host_with_config(
 
   handle.stopped.store(1)
   drain_pending_cmds_closed(cmds)
-  handle.notifs.close()
   for id in streams.keys() {
-    host_close_stream(w, poller, streams, fd_to_id, id)
+    host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
   }
+  handle.notifs.close()
   if listen_fd >= 0 {
     let _ = net::poller_del(w, poller, listen_fd)
     tcp_close(w, listen_fd)
@@ -1674,7 +1805,7 @@ fn pairing_io_write_plain(w : World, io : PairingIo, plain : Bytes) -> Result[Un
 
 fn pairing_io_write_app(w : World, io : PairingIo, payload : Bytes) -> Result[Unit, RuntimeError] {
   let plain = if io.is_ws {
-    websocket::encode_frame(websocket::Frame::binary(payload, Some(random_ws_mask_key())))
+    encode_ws_binary_frames(payload, true)
   } else {
     payload
   }

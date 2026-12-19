@@ -609,3 +609,54 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
 
   cleanup_root(root)
 }
+
+test "encode_ws_binary_frames splits >16KiB payloads into independent FIN=1 frames" {
+  // Exact max Seep inner TLS record size (65,624 B = 4 * 16,384 + 88)
+  let payload = Bytes::new(65624)
+  let mut i = 0
+  while i < 65624 {
+    payload[i] = ((i * 31 + 7) & 255).to_byte()
+    i = i + 1
+  }
+
+  // Test both masked (client -> relay) and unmasked (relay -> client)
+  let mut pass = 0
+  while pass < 2 {
+    let masked = pass == 0
+    let wire = encode_ws_binary_frames(payload, masked)
+    let role = if masked { websocket::Role::Server } else { websocket::Role::Client }
+    // Hard cap decoder at 16,384 B: any single frame or FIN=0 reassembled message > 16 KiB fails.
+    let dec = websocket::Decoder::new(role, 16384)
+    dec.feed(wire)
+    let mut frames = 0
+    let mut reassembled = Bytes::new(0)
+    while true {
+      match dec.next_message() {
+        Ok(Some(websocket::Message::Binary(chunk))) => {
+          expect(chunk.length() <= 16384, "WS binary frame exceeded 16 KiB")
+          frames = frames + 1
+          reassembled = reassembled.concat(chunk)
+        }
+        Ok(Some(_)) => panic("unexpected non-binary WS message")
+        Ok(None) => break
+        Err(e) => panic("WS decode failed: " + websocket::ws_error_string(e))
+      }
+    }
+    expect(frames == 5, "expected 5 independent FIN=1 frames for 65,624 B, got " + frames.to_string())
+    expect(reassembled == payload, "reassembled 65,624 B payload mismatch")
+    pass = pass + 1
+  }
+
+  // Boundary sizes: 0 B, 1 B, 16,384 B -> exactly 1 frame
+  let exact = Bytes::new(16384)
+  let dec1 = websocket::Decoder::new(websocket::Role::Server, 16384)
+  dec1.feed(encode_ws_binary_frames(exact, true))
+  match dec1.next_message() {
+    Ok(Some(websocket::Message::Binary(c))) => expect(c.length() == 16384, "exact 16 KiB frame")
+    _ => panic("expected single 16 KiB frame")
+  }
+  match dec1.next_message() {
+    Ok(None) => ()
+    _ => panic("expected no trailing frame")
+  }
+}

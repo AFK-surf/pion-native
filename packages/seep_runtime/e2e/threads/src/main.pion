@@ -1,0 +1,1148 @@
+///| Real loopback multi-threaded E2E verification suite for `seep_runtime`:
+///|   1. Direct TCP 5-step pairing + state sync + 256 KiB multi-chunk blob transfer + restart recovery
+///|   2. Loopback `serve_relay` (TCP `meet/1` + WS `/v1/meet/...`) + absent 404 + concurrent same-slot + bidirectional sync
+///|   3. Loopback HTTP/1.1 Keep-Alive mock server (S3 SigV4 + WebDAV) driving unified `HttpHop` + `BlindReplica`
+///|      zero-online-node CRDT merge + pure deletion + conflict generation bump + Range + GC safe reclamation
+///|   4. Idle event-loop 2-second block verifying `poll_wakeups == 0`
+
+import "base64"
+import "crypto"
+import "dial"
+import "dstate_sync"
+import "fs_ops"
+import "http"
+import "net"
+import "seep"
+import "seep_runtime"
+import "seep_s3"
+import "seep_webdav"
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("E2E FAIL: " + msg)
+  }
+}
+
+fn make_domain() -> seep::AppDomain {
+  match seep::AppDomain::new(
+    seep::SeepAppProfile::{
+      app_id: "example-notes",
+      major_version: 1,
+      invite_prefix_rw: "EXRW",
+      invite_prefix_ro: "EXRO",
+    }
+  ) {
+    Ok(d) => d
+    Err(_) => panic("domain")
+  }
+}
+
+fn make_identity(domain : seep::AppDomain) -> seep::DeviceIdentity {
+  let s1 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let s2 = match fs_ops::random_bytes(64) { Ok(b) => b; Err(_) => panic("rng") }
+  let s3 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  match seep::DeviceIdentity::generate(domain, s1, s2, s3) {
+    Ok(id) => id
+    Err(_) => panic("identity")
+  }
+}
+
+fn temp_dir(tag : String) -> String {
+  let base = match fs_ops::known_dir(fs_ops::KnownDir::Temp) {
+    Ok(d) => d
+    Err(_) => "/tmp"
+  }
+  let rnd = match fs_ops::random_bytes(8) {
+    Ok(b) => base64::hex_encode(b)
+    Err(_) => "0000000000000000"
+  }
+  base + "/seep-rt-e2e-" + tag + "-" + rnd
+}
+
+fn remove_dir(path : String) -> Unit {
+  let _ = fs_ops::remove(path, true)
+}
+
+fn make_note_delta(actor : Bytes, seq : Int64, entity : String, field : String, text : String) -> dstate_sync::DeltaBatch {
+  let store = dstate_sync::SyncStore::new()
+  let c = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 100L, seq, actor)
+  let _ = store.apply_local_entity(entity, dstate_sync::EntityLifecycle::live(c))
+  let _ = store.apply_local_cell(dstate_sync::Cell::new(entity, field, c, c, dstate_sync::CellValue::Str(text)))
+  dstate_sync::extract_delta_ctx(store, dstate_sync::DotContext::new())
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 1: Direct TCP 5-step pairing + state sync + 256 KiB multi-chunk blob + restart recovery
+// ---------------------------------------------------------------------------------------------
+
+fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
+  let root_a = temp_dir("e2e1-a")
+  let root_b = temp_dir("e2e1-b")
+  let store_a = match seep_runtime::FileStorage::open(root_a) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  let store_b = match seep_runtime::FileStorage::open(root_b) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+
+  let domain = make_domain()
+  let id_a = make_identity(domain)
+  let id_b = make_identity(domain)
+  expect(store_a.save_identity(id_a).is_ok(), "save id_a")
+  expect(store_b.save_identity(id_b).is_ok(), "save id_b")
+
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster_a = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  expect(store_a.save_roster(roster_a).is_ok(), "save initial roster_a")
+
+  // 5-step real TCP pairing
+  let pair_lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(pair_lfd >= 0, "pair tcp_listen")
+  let pair_port = tcp_local_port(w, pair_lfd)
+  let inv_secret = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let ip4 = Bytes::new(4)
+  ip4[0] = (127).to_byte()
+  ip4[3] = (1).to_byte()
+  let invite = match seep::InviteCode::new(
+    seep::MemberRole::ReadWrite,
+    inv_secret,
+    seep::InviteEndpoint::Direct(ip4, pair_port),
+  ) {
+    Ok(c) => c
+    Err(_) => panic("invite")
+  }
+  let invite_str = invite.encode(domain)
+  let sas_a_ch : Channel[String] = Channel::new(1)
+  let sas_b_ch : Channel[String] = Channel::new(1)
+  let admitted_roster_ch : Channel[ImmBytes] = Channel::new(1)
+  let admitted_key_ch : Channel[ImmBytes] = Channel::new(1)
+
+  let id_a_sec = id_a.encode_secret().to_imm()
+  let id_b_sec = id_b.encode_secret().to_imm()
+  let roster_a_enc = match roster_a.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc roster") }
+  let group_id_imm = roster_a.group_id().to_imm()
+  let epoch_key_imm = epoch_key.to_imm()
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("ida") }
+          let ra = match seep::SignedRoster::decode(dom, group_id_imm.to_bytes(), roster_a_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
+          let inv = match seep::InviteCode::decode(invite_str, dom) { Ok(v) => v; Err(_) => panic("inv a") }
+          let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let cfd = tcp_accept(w, pair_lfd)
+          expect(cfd >= 0, "pair accept")
+          let res = seep_runtime::run_pairing_responder(
+            w,
+            cfd,
+            dom,
+            ida,
+            ra,
+            epoch_key_imm.to_bytes(),
+            sta,
+            inv,
+            fn(sas : String) -> Bool {
+              sas_a_ch.send(sas)
+              true
+            }
+          )
+          tcp_close(w, cfd)
+          tcp_close(w, pair_lfd)
+          expect(res.is_ok(), "pairing responder failed")
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idb") }
+          let inv = match seep::InviteCode::decode(invite_str, dom) { Ok(v) => v; Err(_) => panic("inv b") }
+          let cfd = match dial::tcp_connect_timeout(w, "127.0.0.1", pair_port, 5000) { Ok(f) => f; Err(_) => panic("pair connect") }
+          let res = seep_runtime::run_pairing_initiator(
+            w,
+            cfd,
+            dom,
+            idb,
+            inv,
+            fn(sas : String) -> Bool {
+              sas_b_ch.send(sas)
+              true
+            }
+          )
+          tcp_close(w, cfd)
+          match res {
+            Ok((rb, ek)) => {
+              let enc = match rb.encode() { Ok(b) => b; Err(_) => panic("enc rb") }
+              admitted_roster_ch.send(enc.to_imm())
+              admitted_key_ch.send(ek.to_imm())
+            }
+            Err(e) => panic("pairing initiator failed: " + e.to_string())
+          }
+        }
+      )
+    }
+  )
+
+  let sas_a = match sas_a_ch.recv() { Some(v) => v; None => panic("sas_a") }
+  let sas_b = match sas_b_ch.recv() { Some(v) => v; None => panic("sas_b") }
+  expect(sas_a == sas_b && sas_a.length() == 6, "SAS mismatch: " + sas_a + " vs " + sas_b)
+  let rb_enc = match admitted_roster_ch.recv() { Some(v) => v; None => panic("rb") }
+  let ek_b = match admitted_key_ch.recv() { Some(v) => v; None => panic("ek") }
+  expect(ek_b.to_bytes() == epoch_key, "epoch key mismatch after pairing")
+  let roster_b = match seep::SignedRoster::decode(domain, roster_a.group_id(), rb_enc.to_bytes()) { Ok(r) => r; Err(_) => panic("dec rb") }
+  expect(store_b.save_roster(roster_b).is_ok(), "save roster_b")
+  let roster_a_reloaded = match store_a.load_roster(domain, roster_a.group_id()) { Ok(Some(r)) => r; _ => panic("reload roster_a") }
+  expect(roster_a_reloaded.tip() == roster_b.tip(), "paired roster tips match")
+
+  // Prepare 540 KiB (3 x 256 KiB chunks) blob on Node A
+  let blob_len = seep::chunk_size * 2 + 16384
+  let blob_bytes = Bytes::new(blob_len)
+  let mut bi = 0
+  while bi < blob_len {
+    blob_bytes[bi] = ((bi * 17 + 3) & 255).to_byte()
+    bi = bi + 1
+  }
+  let src_blob = root_a + "/doc.bin"
+  expect(fs_ops::write_file_atomic(src_blob, blob_bytes, 384, false).is_ok(), "write doc.bin")
+  let manifest = match store_a.ingest_file_streaming(src_blob) { Ok(m) => m; Err(e) => panic(e.to_string()) }
+  expect(manifest.chunks.length() == 3, "3 chunks")
+  let bits_a_imm = store_a.blob_bitfield(manifest).to_imm()
+  let bits_b_empty_imm = Bytes::new(1).to_imm()
+  let man_dig_imm = manifest.digest.to_imm()
+  let man_total = manifest.total_bytes
+  let man_csize = manifest.chunk_size
+  let man_chunks_arr : Array[ImmBytes] = []
+  let mut mci = 0
+  while mci < manifest.chunks.length() {
+    man_chunks_arr.push(manifest.chunks[mci].to_imm())
+    mci = mci + 1
+  }
+  let man_chunks_imm = ImmArray::from_array(man_chunks_arr)
+
+  // Start both SeepHost event loops and sync state + 3-chunk blob over direct TCP
+  let (lfd_a, wk_a, cmds_a, handle_a) = match seep_runtime::seep_host_prepare(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let (lfd_b, wk_b, cmds_b, handle_b) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let ra_final_imm = match roster_a_reloaded.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let fp_a_imm = id_a.device_card().fingerprint().to_imm()
+  let act_a_imm = id_a.device_card().actor_id().to_imm()
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("ida") }
+          let ra = match seep::SignedRoster::decode(dom, group_id_imm.to_bytes(), ra_final_imm.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
+          let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, ida, ra, epoch_key_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng a") }
+          seep_runtime::run_seep_host(w, lfd_a, wk_a, cmds_a, handle_a, eng, sta)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idb") }
+          let rb = match seep::SignedRoster::decode(dom, group_id_imm.to_bytes(), rb_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+          let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, rb, epoch_key_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng b") }
+          seep_runtime::run_seep_host(w, lfd_b, wk_b, cmds_b, handle_b, eng, stb)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let chunks_vec : Array[Bytes] = []
+          let mut ci = 0
+          while ci < man_chunks_imm.length() {
+            chunks_vec.push(man_chunks_imm[ci].to_bytes())
+            ci = ci + 1
+          }
+          let man = match dstate_sync::BlobManifest::new(man_dig_imm.to_bytes(), man_total, man_csize, chunks_vec) { Ok(m) => m; Err(_) => panic("man") }
+          let delta_a = make_note_delta(act_a_imm.to_bytes(), 1L, "note/alpha", "title", "Synced Direct")
+          expect(handle_a.apply_local_delta(w, delta_a).is_ok(), "apply delta a")
+          expect(handle_a.register_blob(w, man, bits_a_imm.to_bytes(), true).is_ok(), "reg blob a")
+          expect(handle_b.register_blob(w, man, bits_b_empty_imm.to_bytes(), false).is_ok(), "reg blob b")
+          let sid = match handle_b.dial_direct(w, "127.0.0.1", handle_a.listen_port, fp_a_imm.to_bytes()) {
+            Ok(id) => id
+            Err(e) => panic("dial_direct: " + e.to_string())
+          }
+          let mut waited = 0
+          while waited < 10000 {
+            let synced = handle_b.is_synchronized(w, sid)
+            let has_all = stb.has_blob_chunk(man.digest, 0) &&
+            stb.has_blob_chunk(man.digest, 1) &&
+            stb.has_blob_chunk(man.digest, 2)
+            if synced && has_all {
+              break
+            }
+            sleep_ms(w, 25)
+            waited = waited + 25
+          }
+          expect(handle_b.is_synchronized(w, sid), "Node B did not synchronize in time")
+          expect(
+            stb.has_blob_chunk(man.digest, 0) &&
+            stb.has_blob_chunk(man.digest, 1) &&
+            stb.has_blob_chunk(man.digest, 2),
+            "Node B did not receive all 3 blob chunks",
+          )
+          handle_a.stop(w)
+          handle_b.stop(w)
+        }
+      )
+    }
+  )
+
+  // Restart recovery verification directly from FileStorage on disk
+  let rec_store_b = match store_b.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  let rec_store_a = match store_a.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  expect(rec_store_b.canonical_projection() == rec_store_a.canonical_projection(), "restarted SyncStore projections differ")
+  expect(rec_store_b.live_entity_count() == 1, "expected 1 live entity after restart")
+  let chunks_b = match store_b.read_blob_pack_chunks(manifest, 0) { Ok(cs) => cs; Err(e) => panic(e.to_string()) }
+  expect(chunks_b.length() == 3, "3 verified chunks on Node B after restart")
+
+  remove_dir(root_a)
+  remove_dir(root_b)
+  io_println(w, "ok   E2E-1: direct TCP 5-step pairing + state sync + 3-chunk 540 KiB blob + restart recovery")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 2: Real loopback `serve_relay` (TCP + WS) + 404 + concurrent same-slot + bidirectional sync
+// ---------------------------------------------------------------------------------------------
+
+fn test_relay_tcp_and_ws(w : World) -> Unit {
+  let root_a = temp_dir("e2e2-a")
+  let root_b = temp_dir("e2e2-b")
+  let domain = make_domain()
+  let id_a = make_identity(domain)
+  let id_b = make_identity(domain)
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) { Ok(o) => o; Err(_) => panic("op") }
+  expect(roster.apply(op).is_ok(), "apply op")
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+
+  let (rlfd, rwk, rhandle) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let relay_port = rhandle.port
+  let relay_url = "ws://127.0.0.1:" + relay_port.to_string()
+
+  let id_a_sec = id_a.encode_secret().to_imm()
+  let id_b_sec = id_b.encode_secret().to_imm()
+  let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid_imm = roster.group_id().to_imm()
+  let ek_imm = epoch_key.to_imm()
+  let fp_a_imm = id_a.device_card().fingerprint().to_imm()
+  let act_a_imm = id_a.device_card().actor_id().to_imm()
+  let act_b_imm = id_b.device_card().actor_id().to_imm()
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+          seep_runtime::serve_relay_loop(w, rlfd, rwk, rhandle, core)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          // 1. Absent listener -> instant 404 on both TCP and WS
+          let absent_slot = crypto::sha256("nobody-listening".to_bytes())
+          let req_absent = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: absent_slot, mac: None }
+          match seep_runtime::dial_meet_tcp(w, "127.0.0.1", relay_port, req_absent, seep_runtime::MeetSlotKind::MeshInbox, 3000) {
+            Err(seep_runtime::RuntimeError::NotFound(_)) => ()
+            _ => panic("expected TCP 404 NotFound for absent slot")
+          }
+          match seep_runtime::dial_meet_ws(w, relay_url, req_absent, seep_runtime::MeetSlotKind::MeshInbox, 3000) {
+            Err(seep_runtime::RuntimeError::NotFound(_)) => ()
+            _ => panic("expected WS 404 NotFound for absent slot")
+          }
+
+          // 2. Concurrent same-slot sessions over WS: splice pair 1, then splice pair 2 on the SAME slot
+          let shared_slot = crypto::sha256("concurrent-slot".to_bytes())
+          let l1 = match seep_runtime::dial_meet_ws(
+            w,
+            relay_url,
+            seep::MeetRequest::{ role: seep::MeetRole::Listen, slot: shared_slot, mac: None },
+            seep_runtime::MeetSlotKind::MeshInbox,
+            3000,
+          ) { Ok(st) => st; Err(e) => panic("l1: " + e.to_string()) }
+          let d1 = match seep_runtime::dial_meet_ws(
+            w,
+            relay_url,
+            seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: shared_slot, mac: None },
+            seep_runtime::MeetSlotKind::MeshInbox,
+            3000,
+          ) { Ok(st) => st; Err(e) => panic("d1: " + e.to_string()) }
+          // Pair 1 is now active; a second listener + dialer on the SAME slot must also succeed!
+          let l2 = match seep_runtime::dial_meet_ws(
+            w,
+            relay_url,
+            seep::MeetRequest::{ role: seep::MeetRole::Listen, slot: shared_slot, mac: None },
+            seep_runtime::MeetSlotKind::MeshInbox,
+            3000,
+          ) { Ok(st) => st; Err(e) => panic("l2: " + e.to_string()) }
+          let d2 = match seep_runtime::dial_meet_ws(
+            w,
+            relay_url,
+            seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: shared_slot, mac: None },
+            seep_runtime::MeetSlotKind::MeshInbox,
+            3000,
+          ) { Ok(st) => st; Err(e) => panic("d2: " + e.to_string()) }
+          tcp_close(w, l1.fd)
+          tcp_close(w, d1.fd)
+          tcp_close(w, l2.fd)
+          tcp_close(w, d2.fd)
+
+          // 3. Bidirectional SeepHost sync over bare TCP `meet/1` AND over WS `/v1/meet/...`
+          let (la, wa, ca, ha) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let (lb, wb, cb, hb) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+
+          scope(
+            w,
+            fn(s2 : Scope) -> Unit {
+              spawn(
+                s2,
+                fn() -> Unit {
+                  let dom = make_domain()
+                  let ida = match seep::DeviceIdentity::decode_secret(dom, id_a_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("ida") }
+                  let ra = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
+                  let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+                  let eng = match seep::SeepEngine::new(dom, ida, ra, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("ea") }
+                  seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta)
+                }
+              )
+              spawn(
+                s2,
+                fn() -> Unit {
+                  let dom = make_domain()
+                  let idb = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("idb") }
+                  let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+                  let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+                  let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eb") }
+                  seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb)
+                }
+              )
+              spawn(
+                s2,
+                fn() -> Unit {
+                  // Round A: bare TCP meet/1 bidirectional sync
+                  let tcp_slot = crypto::sha256("tcp-sync-slot".to_bytes())
+                  expect(ha.apply_local_delta(w, make_note_delta(act_a_imm.to_bytes(), 1L, "note/tcp-a", "v", "from-a")).is_ok(), "delta a")
+                  expect(hb.apply_local_delta(w, make_note_delta(act_b_imm.to_bytes(), 1L, "note/tcp-b", "v", "from-b")).is_ok(), "delta b")
+                  let lst = match seep_runtime::dial_meet_tcp(
+                    w,
+                    "127.0.0.1",
+                    relay_port,
+                    seep::MeetRequest::{ role: seep::MeetRole::Listen, slot: tcp_slot, mac: None },
+                    seep_runtime::MeetSlotKind::MeshInbox,
+                    3000,
+                  ) { Ok(st) => st; Err(e) => panic("tcp listen: " + e.to_string()) }
+                  expect(ha.attach_relay_stream(w, lst, true, None).is_ok(), "attach tcp listen")
+                  let dlr = match seep_runtime::dial_meet_tcp(
+                    w,
+                    "127.0.0.1",
+                    relay_port,
+                    seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: tcp_slot, mac: None },
+                    seep_runtime::MeetSlotKind::MeshInbox,
+                    3000,
+                  ) { Ok(st) => st; Err(e) => panic("tcp dial: " + e.to_string()) }
+                  let sid_tcp = match hb.attach_relay_stream(w, dlr, false, Some(fp_a_imm.to_bytes())) { Ok(id) => id; Err(e) => panic(e.to_string()) }
+                  let mut waited = 0
+                  while waited < 8000 && !hb.is_synchronized(w, sid_tcp) {
+                    sleep_ms(w, 25)
+                    waited = waited + 25
+                  }
+                  expect(hb.is_synchronized(w, sid_tcp), "TCP relay sync timeout")
+
+                  // Round B: WS /v1/meet/... bidirectional sync
+                  let ws_slot = crypto::sha256("ws-sync-slot".to_bytes())
+                  expect(ha.apply_local_delta(w, make_note_delta(act_a_imm.to_bytes(), 2L, "note/ws-a", "v", "ws-from-a")).is_ok(), "ws delta a")
+                  expect(hb.apply_local_delta(w, make_note_delta(act_b_imm.to_bytes(), 2L, "note/ws-b", "v", "ws-from-b")).is_ok(), "ws delta b")
+                  let wlst = match seep_runtime::dial_meet_ws(
+                    w,
+                    relay_url,
+                    seep::MeetRequest::{ role: seep::MeetRole::Listen, slot: ws_slot, mac: None },
+                    seep_runtime::MeetSlotKind::MeshInbox,
+                    3000,
+                  ) { Ok(st) => st; Err(e) => panic("ws listen: " + e.to_string()) }
+                  expect(ha.attach_relay_stream(w, wlst, true, None).is_ok(), "attach ws listen")
+                  let wdlr = match seep_runtime::dial_meet_ws(
+                    w,
+                    relay_url,
+                    seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: ws_slot, mac: None },
+                    seep_runtime::MeetSlotKind::MeshInbox,
+                    3000,
+                  ) { Ok(st) => st; Err(e) => panic("ws dial: " + e.to_string()) }
+                  let sid_ws = match hb.attach_relay_stream(w, wdlr, false, Some(fp_a_imm.to_bytes())) { Ok(id) => id; Err(e) => panic(e.to_string()) }
+                  let mut waited2 = 0
+                  while waited2 < 8000 {
+                    let sa = match ha.snapshot(w) { Ok(st) => st; Err(_) => panic("snap a") }
+                    let sb = match hb.snapshot(w) { Ok(st) => st; Err(_) => panic("snap b") }
+                    if sa.live_entity_count() == 4 && sb.live_entity_count() == 4 &&
+                    sa.canonical_projection() == sb.canonical_projection() {
+                      break
+                    }
+                    sleep_ms(w, 25)
+                    waited2 = waited2 + 25
+                  }
+                  let sa_final = match ha.snapshot(w) { Ok(st) => st; Err(_) => panic("snap a") }
+                  let sb_final = match hb.snapshot(w) { Ok(st) => st; Err(_) => panic("snap b") }
+                  expect(sa_final.live_entity_count() == 4 && sb_final.live_entity_count() == 4, "expected 4 merged entities across TCP+WS relay")
+                  expect(sa_final.canonical_projection() == sb_final.canonical_projection(), "TCP+WS relay projections mismatch")
+                  let _ = sid_ws
+                  ha.stop(w)
+                  hb.stop(w)
+                }
+              )
+            }
+          )
+          rhandle.stop(w)
+        }
+      )
+    }
+  )
+
+  remove_dir(root_a)
+  remove_dir(root_b)
+  io_println(w, "ok   E2E-2: loopback serve_relay (TCP + WS) + 404 + concurrent same-slot + bidirectional sync")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 3: Local loopback HTTP/1.1 Keep-Alive mock server (S3 SigV4 + WebDAV) + HttpHop + BlindReplica + GC
+// ---------------------------------------------------------------------------------------------
+
+fn xml_escape(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length())
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 38 { sb.write_string("&amp;") }
+    else if c == 60 { sb.write_string("&lt;") }
+    else if c == 62 { sb.write_string("&gt;") }
+    else { sb.write_byte(c.to_byte()) }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn parse_range_header(raw : String) -> Option[(Int, Int)] {
+  if !raw.starts_with("bytes=") {
+    return None
+  }
+  let rest = raw.slice(6, raw.length())
+  let mut dash = -1
+  let mut i = 0
+  while i < rest.length() {
+    if rest.code_unit_at(i) == 45 {
+      dash = i
+      break
+    }
+    i = i + 1
+  }
+  if dash <= 0 || dash >= rest.length() - 1 {
+    return None
+  }
+  let s_str = rest.slice(0, dash)
+  let e_str = rest.slice(dash + 1, rest.length())
+  match (parse_int_simple(s_str), parse_int_simple(e_str)) {
+    (Some(s), Some(e)) => Some((s, e))
+    _ => None
+  }
+}
+
+fn parse_int_simple(s : String) -> Option[Int] {
+  if s.length() == 0 { return None }
+  let mut acc = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  Some(acc)
+}
+
+fn url_decode_simple(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length())
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) == 37 && i + 2 < s.length() {
+      let hi = hex_val(s.code_unit_at(i + 1))
+      let lo = hex_val(s.code_unit_at(i + 2))
+      if hi >= 0 && lo >= 0 {
+        sb.write_byte(((hi << 4) | lo).to_byte())
+        i = i + 3
+        continue
+      }
+    }
+    sb.write_byte(s.code_unit_at(i).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 { c - 48 }
+  else if c >= 65 && c <= 70 { c - 55 }
+  else if c >= 97 && c <= 102 { c - 87 }
+  else { -1 }
+}
+
+fn extract_query_param(query : String, name : String) -> Option[String] {
+  let mut start = 0
+  let mut i = 0
+  while i <= query.length() {
+    if i == query.length() || query.code_unit_at(i) == 38 {
+      let part = query.slice(start, i)
+      let mut eq = -1
+      let mut j = 0
+      while j < part.length() {
+        if part.code_unit_at(j) == 61 { eq = j; break }
+        j = j + 1
+      }
+      if eq > 0 && part.slice(0, eq) == name {
+        return Some(url_decode_simple(part.slice(eq + 1, part.length())))
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn build_http_resp(status : Int, reason : String, extra_headers : Array[(String, String)], body : Bytes) -> Bytes {
+  let sb = StringBuilder::with_capacity(256 + body.length())
+  sb.write_string("HTTP/1.1 ")
+  sb.write_string(status.to_string())
+  sb.write_byte(b' ')
+  sb.write_string(reason)
+  sb.write_string("\r\nContent-Length: ")
+  sb.write_string(body.length().to_string())
+  sb.write_string("\r\nConnection: keep-alive\r\n")
+  let mut i = 0
+  while i < extra_headers.length() {
+    let (k, v) = extra_headers[i]
+    sb.write_string(k)
+    sb.write_string(": ")
+    sb.write_string(v)
+    sb.write_string("\r\n")
+    i = i + 1
+  }
+  sb.write_string("\r\n")
+  let head = sb.to_string().to_bytes()
+  if body.length() == 0 { head } else { head.concat(body) }
+}
+
+fn bytes_to_str(b : Bytes) -> String {
+  let sb = StringBuilder::with_capacity(b.length())
+  sb.write_bytes(b)
+  sb.to_string()
+}
+
+fn run_mock_s3_and_webdav_server(w : World, lfd : Int, stop_flag : AtomicInt) -> Unit {
+  let s3_objects : Map[String, Bytes] = Map::new()
+  let dav_dirs : Map[String, Bool] = Map::new()
+  dav_dirs.set("", true)
+  let dav_files : Map[String, Bytes] = Map::new()
+
+  let _ = tcp_set_nonblock(w, lfd, true)
+  while stop_flag.load() == 0 {
+    let cfd = tcp_accept_nb(w, lfd)
+    if cfd < 0 {
+      sleep_ms(w, 5)
+      continue
+    }
+    let _ = tcp_set_nonblock(w, cfd, false)
+    let conn = http::new_conn(cfd)
+    while stop_flag.load() == 0 {
+      let req = match http::conn_read_request(w, conn) {
+        Ok(Some(r)) => r
+        _ => break
+      }
+      let resp = handle_mock_request(req, s3_objects, dav_dirs, dav_files)
+      let wn = tcp_write(w, cfd, bytes_to_str(resp))
+      if wn <= 0 {
+        break
+      }
+    }
+    tcp_close(w, cfd)
+  }
+  tcp_close(w, lfd)
+}
+
+fn handle_mock_request(
+  req : http::HttpRequest,
+  s3_objects : Map[String, Bytes],
+  dav_dirs : Map[String, Bool],
+  dav_files : Map[String, Bytes],
+) -> Bytes {
+  let mut path = req.path
+  let mut query = req.query
+  let mut qpos = -1
+  let mut i = 0
+  while i < path.length() {
+    if path.code_unit_at(i) == 63 { qpos = i; break }
+    i = i + 1
+  }
+  if qpos >= 0 {
+    query = path.slice(qpos + 1, path.length())
+    path = path.slice(0, qpos)
+  }
+
+  // Route 1: S3 mock under /s3/test-bucket
+  if path == "/s3/test-bucket" || path.starts_with("/s3/test-bucket/") {
+    // Verify SigV4 Authorization header is present
+    match http::header(req, "authorization") {
+      Some(a) =>
+      if !a.starts_with("AWS4-HMAC-SHA256 ") {
+        return build_http_resp(403, "Forbidden", [], "".to_bytes())
+      }
+      None => return build_http_resp(403, "Forbidden", [], "".to_bytes())
+    }
+    if req.method == "GET" && path == "/s3/test-bucket" {
+      let prefix = match extract_query_param(query, "prefix") { Some(p) => p; None => "" }
+      let keys : Array[String] = []
+      for k in s3_objects.keys() {
+        if k.starts_with(prefix) { keys.push(k) }
+      }
+      keys.sort()
+      let sb = StringBuilder::with_capacity(512)
+      sb.write_string("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>test-bucket</Name><Prefix>")
+      sb.write_string(xml_escape(prefix))
+      sb.write_string("</Prefix><KeyCount>")
+      sb.write_string(keys.length().to_string())
+      sb.write_string("</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>")
+      let mut ki = 0
+      while ki < keys.length() {
+        let k = keys[ki]
+        let sz = match s3_objects.get(k) { Some(b) => b.length(); None => 0 }
+        sb.write_string("<Contents><Key>")
+        sb.write_string(xml_escape(k))
+        sb.write_string("</Key><Size>")
+        sb.write_string(sz.to_string())
+        sb.write_string("</Size></Contents>")
+        ki = ki + 1
+      }
+      sb.write_string("</ListBucketResult>")
+      return build_http_resp(200, "OK", [("Content-Type", "application/xml")], sb.to_string().to_bytes())
+    }
+    let key = if path.length() > 16 { url_decode_simple(path.slice(16, path.length())) } else { "" }
+    if req.method == "PUT" {
+      let if_none_match = http::header(req, "if-none-match")
+      if if_none_match == Some("*") && s3_objects.get(key).is_some() {
+        return build_http_resp(412, "Precondition Failed", [], "".to_bytes())
+      }
+      s3_objects.set(key, req.body.to_bytes())
+      return build_http_resp(200, "OK", [("ETag", "\"mock-etag\"")], "".to_bytes())
+    }
+    if req.method == "GET" {
+      match s3_objects.get(key) {
+        None => return build_http_resp(404, "Not Found", [], "".to_bytes())
+        Some(data) =>
+        match http::header(req, "range") {
+          Some(rh) =>
+          match parse_range_header(rh) {
+            Some((s, e)) => {
+              let end_clamped = if e >= data.length() { data.length() - 1 } else { e }
+              let slice = data.slice(s, end_clamped + 1)
+              let cr = "bytes " + s.to_string() + "-" + end_clamped.to_string() + "/" + data.length().to_string()
+              return build_http_resp(206, "Partial Content", [("Content-Range", cr)], slice)
+            }
+            None => return build_http_resp(416, "Range Not Satisfiable", [], "".to_bytes())
+          }
+          None => return build_http_resp(200, "OK", [("ETag", "\"mock-etag\"")], data)
+        }
+      }
+    }
+    if req.method == "DELETE" {
+      s3_objects.remove(key)
+      return build_http_resp(204, "No Content", [], "".to_bytes())
+    }
+    return build_http_resp(405, "Method Not Allowed", [], "".to_bytes())
+  }
+
+  // Route 2: WebDAV mock under /dav/
+  if path == "/dav" || path.starts_with("/dav/") {
+    let raw_rel = if path.length() > 5 { url_decode_simple(path.slice(5, path.length())) } else { "" }
+    let rel = if raw_rel.ends_with("/") && raw_rel.length() > 0 { raw_rel.slice(0, raw_rel.length() - 1) } else { raw_rel }
+    if req.method == "MKCOL" {
+      if dav_dirs.get(rel).is_some() || dav_files.get(rel).is_some() {
+        return build_http_resp(405, "Method Not Allowed", [], "".to_bytes())
+      }
+      dav_dirs.set(rel, true)
+      return build_http_resp(201, "Created", [], "".to_bytes())
+    }
+    if req.method == "PROPFIND" {
+      let depth = match http::header(req, "depth") { Some(d) => d; None => "1" }
+      let is_dir = dav_dirs.get(rel).is_some()
+      let is_file = dav_files.get(rel).is_some()
+      if !is_dir && !is_file {
+        return build_http_resp(404, "Not Found", [], "".to_bytes())
+      }
+      let sb = StringBuilder::with_capacity(512)
+      sb.write_string("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">")
+      let self_href = if rel.length() == 0 { "/dav/" } else if is_dir { "/dav/" + rel + "/" } else { "/dav/" + rel }
+      sb.write_string("<D:response><D:href>")
+      sb.write_string(xml_escape(self_href))
+      sb.write_string("</D:href><D:propstat><D:prop><D:resourcetype>")
+      if is_dir { sb.write_string("<D:collection/>") }
+      sb.write_string("</D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+      if depth == "1" && is_dir {
+        let prefix = if rel.length() == 0 { "" } else { rel + "/" }
+        for d in dav_dirs.keys() {
+          if d.length() > 0 && d.starts_with(prefix) {
+            let tail = d.slice(prefix.length(), d.length())
+            if tail.length() > 0 && !tail.contains("/") {
+              sb.write_string("<D:response><D:href>/dav/")
+              sb.write_string(xml_escape(d))
+              sb.write_string("/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+            }
+          }
+        }
+        for f in dav_files.keys() {
+          if f.starts_with(prefix) {
+            let tail = f.slice(prefix.length(), f.length())
+            if tail.length() > 0 && !tail.contains("/") {
+              let sz = match dav_files.get(f) { Some(b) => b.length(); None => 0 }
+              sb.write_string("<D:response><D:href>/dav/")
+              sb.write_string(xml_escape(f))
+              sb.write_string("</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>")
+              sb.write_string(sz.to_string())
+              sb.write_string("</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+            }
+          }
+        }
+      }
+      sb.write_string("</D:multistatus>")
+      return build_http_resp(207, "Multi-Status", [("Content-Type", "application/xml")], sb.to_string().to_bytes())
+    }
+    if req.method == "PUT" {
+      dav_files.set(rel, req.body.to_bytes())
+      return build_http_resp(201, "Created", [("ETag", "\"dav-etag\"")], "".to_bytes())
+    }
+    if req.method == "MOVE" {
+      let dest_hdr = match http::header(req, "destination") { Some(d) => d; None => return build_http_resp(400, "Bad Request", [], "".to_bytes()) }
+      let overwrite = match http::header(req, "overwrite") { Some(o) => o; None => "T" }
+      // Extract path after "/dav/"
+      let mut idx = -1
+      let mut k = 0
+      while k + 5 <= dest_hdr.length() {
+        if dest_hdr.slice(k, k + 5) == "/dav/" { idx = k + 5; break }
+        k = k + 1
+      }
+      if idx < 0 { return build_http_resp(400, "Bad Request", [], "".to_bytes()) }
+      let dest_rel = url_decode_simple(dest_hdr.slice(idx, dest_hdr.length()))
+      if overwrite == "F" && dav_files.get(dest_rel).is_some() {
+        return build_http_resp(412, "Precondition Failed", [], "".to_bytes())
+      }
+      match dav_files.get(rel) {
+        None => return build_http_resp(404, "Not Found", [], "".to_bytes())
+        Some(data) => {
+          dav_files.remove(rel)
+          dav_files.set(dest_rel, data)
+          return build_http_resp(201, "Created", [], "".to_bytes())
+        }
+      }
+    }
+    if req.method == "GET" {
+      match dav_files.get(rel) {
+        None => return build_http_resp(404, "Not Found", [], "".to_bytes())
+        Some(data) =>
+        match http::header(req, "range") {
+          Some(rh) =>
+          match parse_range_header(rh) {
+            Some((s, e)) => {
+              let end_clamped = if e >= data.length() { data.length() - 1 } else { e }
+              let slice = data.slice(s, end_clamped + 1)
+              let cr = "bytes " + s.to_string() + "-" + end_clamped.to_string() + "/" + data.length().to_string()
+              return build_http_resp(206, "Partial Content", [("Content-Range", cr)], slice)
+            }
+            None => return build_http_resp(416, "Range Not Satisfiable", [], "".to_bytes())
+          }
+          None => return build_http_resp(200, "OK", [("ETag", "\"dav-etag\"")], data)
+        }
+      }
+    }
+    if req.method == "DELETE" {
+      dav_files.remove(rel)
+      return build_http_resp(204, "No Content", [], "".to_bytes())
+    }
+  }
+  build_http_resp(404, "Not Found", [], "".to_bytes())
+}
+
+fn exercise_blind_backend[S : seep::BlindStore](
+  label : String,
+  store : S,
+  domain : seep::AppDomain,
+  id_a : seep::DeviceIdentity,
+  id_b : seep::DeviceIdentity,
+  roster : seep::SignedRoster,
+  keys : seep::BlindKeys,
+  blob_manifest : dstate_sync::BlobManifest,
+  blob_bytes : Bytes,
+) -> Unit {
+  let rep_a = match seep::BlindReplica::new(keys, roster, id_a) { Ok(r) => r; Err(_) => panic("rep_a") }
+  let rep_b = match seep::BlindReplica::new(keys, roster, id_b) { Ok(r) => r; Err(_) => panic("rep_b") }
+  let load_manifest = fn(_d : Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError] { Ok(blob_manifest) }
+  let load_pack = fn(_d : Bytes, p : Int) -> Result[seep::BlindPack, seep::SeepError] {
+    keys.seal_pack(blob_manifest, p, [blob_bytes])
+  }
+
+  // 1. Node A writes note/1 with a BlobRef + note/2, publishes offline (zero online peers)
+  let st_a = dstate_sync::SyncStore::new()
+  let act_a = id_a.device_card().actor_id()
+  let ca1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L, 1L, act_a)
+  let ca1_c = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1001L, 2L, act_a)
+  let ca2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1002L, 3L, act_a)
+  let ca2_c = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1003L, 4L, act_a)
+  let bref = match blob_manifest.blob_ref() { Ok(br) => br; Err(_) => panic("blob_ref") }
+  let _ = st_a.apply_local_entity("note/1", dstate_sync::EntityLifecycle::live(ca1))
+  let _ = st_a.apply_local_cell(dstate_sync::Cell::new("note/1", "attach", ca1, ca1_c, dstate_sync::CellValue::BlobRef(bref)))
+  let _ = st_a.apply_local_entity("note/2", dstate_sync::EntityLifecycle::live(ca2))
+  let _ = st_a.apply_local_cell(dstate_sync::Cell::new("note/2", "title", ca2, ca2_c, dstate_sync::CellValue::Str("Keep")))
+
+  // First publish triggers NeedBlob -> uploads blob pack & manifest, then second publish writes segment 1
+  let n1 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("rng") }
+  let r1 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let _ = match seep_runtime::drive_blind_replica(rep_a, store, [seep::BlindEvent::Publish(st_a, n1, r1)], load_manifest, load_pack) {
+    Ok(v) => v
+    Err(e) => panic(label + " pub1: " + e.to_string())
+  }
+  let n2 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("rng") }
+  let r2 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let _ = match seep_runtime::drive_blind_replica(rep_a, store, [seep::BlindEvent::Publish(st_a, n2, r2)], load_manifest, load_pack) {
+    Ok(v) => v
+    Err(e) => panic(label + " pub2: " + e.to_string())
+  }
+
+  // 2. Node B scans A's writer dir, pulls state, performs a PURE DELETION of note/1 (retiring blob!), and publishes
+  let dir_a1 = match keys.writer_generation_dir(id_a.device_card().fingerprint(), 1L) { Ok(d) => d; Err(_) => panic("dir_a1") }
+  let ch_b = match seep_runtime::drive_blind_replica(rep_b, store, [seep::BlindEvent::Scan(dir_a1)], load_manifest, load_pack) {
+    Ok(v) => v
+    Err(e) => {
+      let extra = match store.list(dir_a1, None, 16) {
+        Ok(p) => " (list ok len=" + p.names.length().to_string() + ")"
+        Err(le) => " (list err=" + le.to_string() + ")"
+      }
+      panic(label + " scan b: " + e.to_string() + extra)
+    }
+  }
+  expect(ch_b, label + " Node B should observe change")
+  let st_b = rep_b.snapshot()
+  expect(st_b.live_entity_count() == 2, label + " Node B should see 2 entities")
+
+  // Pure deletion of note/1 on Node B
+  let act_b = id_b.device_card().actor_id()
+  let cb1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2000L, 1L, act_b)
+  let _ = st_b.apply_local_entity("note/1", dstate_sync::EntityLifecycle::dead(ca1, cb1))
+  let n3 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("rng") }
+  let r3 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let _ = match seep_runtime::drive_blind_replica(rep_b, store, [seep::BlindEvent::Publish(st_b, n3, r3)], load_manifest, load_pack) {
+    Ok(v) => v
+    Err(e) => panic(label + " pub b del: " + e.to_string())
+  }
+
+  // 3. Node A scans B's writer dir -> pure deletion propagates!
+  let dir_b1 = match keys.writer_generation_dir(id_b.device_card().fingerprint(), 1L) { Ok(d) => d; Err(_) => panic("dir_b1") }
+  let ch_a = match seep_runtime::drive_blind_replica(rep_a, store, [seep::BlindEvent::Scan(dir_b1)], load_manifest, load_pack) {
+    Ok(v) => v
+    Err(e) => panic(label + " scan a: " + e.to_string())
+  }
+  expect(ch_a, label + " Node A should receive pure deletion")
+  let merged_a = rep_a.snapshot()
+  expect(!merged_a.is_live("note/1") && merged_a.is_live("note/2"), label + " pure deletion failed to propagate")
+
+  // 4. Conflict generation bump: pre-create a conflicting object at Node A's next seq (gen=1, seq=2)
+  let conflict_path = match keys.segment_path(id_a.device_card().fingerprint(), 1L, 2L) { Ok(p) => p; Err(_) => panic("seg path") }
+  expect(store.create(conflict_path, "corrupt-conflict-object".to_bytes()).is_ok(), label + " plant conflict")
+  let st_a2 = merged_a.clone()
+  let ca3 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 3000L, 5L, act_a)
+  let ca3_c = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 3001L, 6L, act_a)
+  let _ = st_a2.apply_local_entity("note/3", dstate_sync::EntityLifecycle::live(ca3))
+  let _ = st_a2.apply_local_cell(dstate_sync::Cell::new("note/3", "title", ca3, ca3_c, dstate_sync::CellValue::Str("After Conflict")))
+  let n4 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("rng") }
+  let r4 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let _ = match seep_runtime::drive_blind_replica(rep_a, store, [seep::BlindEvent::Publish(st_a2, n4, r4)], load_manifest, load_pack) {
+    Ok(v) => v
+    Err(e) => panic(label + " conflict pub: " + e.to_string())
+  }
+  expect(rep_a.generation() == 2L, label + " expected conflict generation bump to 2")
+
+  // 5. GC safe reclamation (I1-I5): observe initial live blob, then observe deleted state, sweep after grace
+  let gc = match seep::SeepGcPlanner::with_grace(keys, 1000L) { Ok(g) => g; Err(_) => panic("gc") }
+  gc.observe_committed(st_a, 100L)
+  gc.observe_committed(merged_a, 200L)
+  let blob_prefix = keys.blob_dir(blob_manifest.digest)
+  let listed_blobs = match store.list(blob_prefix, None, 256) { Ok(p) => p.names; Err(_) => panic("list blobs") }
+  expect(listed_blobs.length() >= 2, label + " expected manifest + pack before GC")
+  // Before grace: 0 retired
+  expect(gc.sweep_due(listed_blobs, 500L).paths().length() == 0, label + " must not retire before grace")
+  // After grace: retire and delete via BlindEvent::Retire
+  let retired = gc.sweep_due(listed_blobs, 5000L)
+  expect(retired.paths().length() >= 2, label + " expected retired blob objects after grace")
+  let _ = match seep_runtime::drive_blind_replica(rep_a, store, [seep::BlindEvent::Retire(retired)], load_manifest, load_pack) {
+    Ok(v) => v
+    Err(e) => panic(label + " retire: " + e.to_string())
+  }
+  let after_gc = match store.list(blob_prefix, None, 256) { Ok(p) => p.names; Err(_) => panic("list after gc") }
+  expect(after_gc.length() == 0, label + " blob objects should be reclaimed after GC")
+
+  // 6. SealedGen multi-writer verification
+  let ckpt = crypto::sha256("gen2-checkpoint".to_bytes())
+  let r_sa = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let r_sb = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let app_a = match seep::sign_seal(keys, roster, id_a, 1L, ckpt, r_sa) { Ok(a) => a; Err(_) => panic("seal a") }
+  let app_b = match seep::sign_seal(keys, roster, id_b, 1L, ckpt, r_sb) { Ok(b) => b; Err(_) => panic("seal b") }
+  let sealed = match seep::SealedGen::verify(keys, roster, 1L, ckpt, [app_a, app_b]) { Ok(sg) => sg; Err(_) => panic("verify SealedGen") }
+  let old_objs = [conflict_path]
+  expect(sealed.retire(old_objs).paths().length() == 1, label + " SealedGen::retire should cover old gen object")
+}
+
+fn test_http_hop_s3_and_webdav_blind_store(w : World) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "mock http tcp_listen")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { run_mock_s3_and_webdav_server(w, lfd, stop_flag) })
+      spawn(
+        s,
+        fn() -> Unit {
+          let domain = make_domain()
+          let id_a = make_identity(domain)
+          let id_b = make_identity(domain)
+          let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+          let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+          let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+          let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+          let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+          let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) { Ok(o) => o; Err(_) => panic("op") }
+          expect(roster.apply(op).is_ok(), "apply op")
+          let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+          let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), epoch_key) { Ok(k) => k; Err(_) => panic("keys") }
+
+          let blob_bytes = "example-blob-payload-for-blind-store-and-range-resume-0123456789".to_bytes()
+          let blob_manifest = match dstate_sync::BlobManifest::from_bytes(blob_bytes, seep::chunk_size) { Ok(m) => m; Err(_) => panic("manifest") }
+
+          // Single unified HttpHop shared across BOTH S3BlindStore and WebDavBlindStore!
+          let hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::local_http())
+
+          // S3 adapter test
+          let s3_cfg = seep_s3::S3Config::new(
+            "http://127.0.0.1:" + port.to_string() + "/s3",
+            "us-east-1",
+            "test-bucket",
+            "AKIAEXAMPLEKEY",
+            "examplesecretkey0123456789",
+          ).with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+          let s3_store = seep_runtime::S3BlindStore::new(w, hop, s3_cfg)
+          exercise_blind_backend("S3", s3_store, domain, id_a, id_b, roster, keys, blob_manifest, blob_bytes)
+
+          // Verify S3 ranged GET (206 Partial Content)
+          expect(s3_store.create("range-probe", blob_bytes).is_ok(), "s3 range-probe put")
+          let r_s3 = match s3_store.get_range("range-probe", 8L, 19L, 4096L) { Ok(Some(r)) => r; _ => panic("s3 get_range") }
+          expect(r_s3.body == blob_bytes.slice(8, 20), "s3 range slice mismatch")
+
+          // WebDAV adapter test (reusing the EXACT same HttpHop & Keep-Alive TCP connection!)
+          let dav_cfg = seep_webdav::WebDavConfig::new(
+            "http://127.0.0.1:" + port.to_string() + "/dav/",
+            seep_webdav::WebDavAuth::Basic("lin@example.com", "example-pass"),
+          ).with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+          let dav_store = seep_runtime::WebDavBlindStore::new(w, hop, dav_cfg)
+          exercise_blind_backend("WebDAV", dav_store, domain, id_a, id_b, roster, keys, blob_manifest, blob_bytes)
+
+          // Verify WebDAV ranged GET (206 Partial Content)
+          expect(dav_store.create("range-probe-dav", blob_bytes).is_ok(), "dav range-probe put")
+          let r_dav = match dav_store.get_range("range-probe-dav", 8L, 19L, 4096L) { Ok(Some(r)) => r; _ => panic("dav get_range") }
+          expect(r_dav.body == blob_bytes.slice(8, 20), "dav range slice mismatch")
+
+          // Verify Keep-Alive connection reuse across BOTH S3 and WebDAV!
+          expect(hop.connections_opened() == 1, "expected 1 reused Keep-Alive TCP conn, got " + hop.connections_opened().to_string())
+          expect(hop.requests_sent() >= 20, "expected >= 20 requests over Keep-Alive conn")
+
+          hop.close(w)
+          stop_flag.store(1)
+        }
+      )
+    }
+  )
+
+  io_println(w, "ok   E2E-3: unified HttpHop Keep-Alive + S3 SigV4 & WebDAV BlindReplica merge/delete/conflict/Range/GC")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 4: Idle event loop blocks 2 seconds with ZERO wakeups
+// ---------------------------------------------------------------------------------------------
+
+fn test_idle_event_loop_zero_wakeups(w : World) -> Unit {
+  let root = temp_dir("e2e4-idle")
+  let domain = make_domain()
+  let id = make_identity(domain)
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+
+  let (lfd, wk, cmds, handle) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let id_sec = id.encode_secret().to_imm()
+  let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid_imm = roster.group_id().to_imm()
+  let ek_imm = epoch_key.to_imm()
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let dev = match seep::DeviceIdentity::decode_secret(dom, id_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("dev") }
+          let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
+          let st = match seep_runtime::FileStorage::open(root) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, dev, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng") }
+          seep_runtime::run_seep_host(w, lfd, wk, cmds, handle, eng, st)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          // Wait briefly for the host loop to enter poller_wait_result(..., -1)
+          sleep_ms(w, 100)
+          let w0 = handle.poll_wakeups()
+          sleep_ms(w, 2000)
+          let w1 = handle.poll_wakeups()
+          expect(w1 == w0, "idle event loop woke up " + (w1 - w0).to_string() + " times in 2s (must be 0)")
+          handle.stop(w)
+        }
+      )
+    }
+  )
+
+  remove_dir(root)
+  io_println(w, "ok   E2E-4: idle event loop blocked 2000 ms with 0 wakeups")
+}
+
+pub fn main(w : World) -> Int {
+  test_direct_tcp_pairing_sync_blob_restart(w)
+  test_relay_tcp_and_ws(w)
+  test_http_hop_s3_and_webdav_blind_store(w)
+  test_idle_event_loop_zero_wakeups(w)
+  io_println(w, "ALL seep_runtime E2E tests passed (4/4)")
+  0
+}

@@ -1,0 +1,927 @@
+///| Reusable `serve_relay` host shell wrapping `seep::RelayCore::step` (both bare TCP `meet/1`
+///| and HTTP/WebSocket `/v1/meet/<64hex>?r=l|d[&m=<32hex>]`), plus `meet/1` TCP and WS/WSS
+///| relay client dialers with `404` instant-offline, `409` mesh jitter retry vs pairing fail-fast,
+///| `[0x01]` readiness consumption, and 45s `[0x00]` listening keepalive.
+
+import "base64"
+import "dial"
+import "http"
+import "net"
+import "seep"
+import "tls"
+import "url"
+
+// ---------------------------------------------------------------------------------------------
+// Reusable `serve_relay` host shell (zero disk writes, zero slot/payload logging)
+// ---------------------------------------------------------------------------------------------
+
+enum RelayConnMode {
+  Detecting
+  TcpMeet
+  WsHandshake
+  WsFrames
+}
+
+struct RelayClientConn {
+  id : Int
+  fd : Int
+  mut mode : RelayConnMode
+  mut read_buf : Bytes
+  mut ws_decoder : WsFrameDecoder
+  mut ws_upgraded : Bool
+  mut sec_key : String
+  wq : net::WriteQueue
+  mut read_credit : Int
+  mut pending_forwarded : Array[Int]
+  mut closing : Bool
+}
+
+///| Handle to control a running `serve_relay` instance from another thread.
+pub struct RelayHandle {
+  pub port : Int
+  priv stop_flag : AtomicInt
+  priv waker : net::WakeHandle
+}
+
+///| Request graceful shutdown of the relay server and wake its poller immediately.
+pub fn RelayHandle::stop(self : RelayHandle, w : World) -> Unit {
+  self.stop_flag.store(1)
+  let _ = net::waker_wake(w, self.waker)
+}
+
+///| Bind a non-blocking TCP relay listener and return `(listen_fd, waker, handle)` (all `Send`).
+pub fn relay_bind(
+  w : World,
+  host : String,
+  port : Int,
+) -> Result[(Int, net::WakeHandle, RelayHandle), RuntimeError] {
+  let listen_fd = tcp_listen(w, host, port)
+  if listen_fd < 0 {
+    return Err(RuntimeError::Network("relay tcp_listen failed"))
+  }
+  let _ = tcp_set_nonblock(w, listen_fd, true)
+  let bound_port = tcp_local_port(w, listen_fd)
+  let waker = match net::waker_new(w) {
+    Ok(wk) => wk
+    Err(e) => {
+      tcp_close(w, listen_fd)
+      return Err(RuntimeError::Network(e))
+    }
+  }
+  let handle = RelayHandle::{ port: bound_port, stop_flag: AtomicInt::new(0), waker: waker }
+  Ok((listen_fd, waker, handle))
+}
+
+fn relay_loopback_ip() -> Bytes {
+  let ip = Bytes::new(4)
+  ip[0] = (127).to_byte()
+  ip[1] = (0).to_byte()
+  ip[2] = (0).to_byte()
+  ip[3] = (1).to_byte()
+  ip
+}
+
+fn relay_update_interest(w : World, poller : net::Poller, c : RelayClientConn) -> Unit {
+  let want_read = !c.closing &&
+  (match c.mode {
+    RelayConnMode::Detecting | RelayConnMode::WsHandshake => true
+    RelayConnMode::TcpMeet | RelayConnMode::WsFrames => c.read_credit > 0
+  })
+  let want_write = !net::wq_is_empty(c.wq)
+  let mask = net::interest(want_read, want_write)
+  let _ = net::poller_mod(w, poller, c.fd, mask)
+}
+
+fn relay_queue_raw(c : RelayClientConn, data : Bytes) -> Unit {
+  net::wq_push_bytes(c.wq, data)
+}
+
+fn relay_queue_ws_binary(c : RelayClientConn, data : Bytes) -> Unit {
+  let frame = ws_encode_frame(ws_opcode_binary, data, false, Bytes::new(0))
+  net::wq_push_bytes(c.wq, frame)
+}
+
+fn relay_close_conn(
+  w : World,
+  poller : net::Poller,
+  conns : Map[Int, RelayClientConn],
+  fd_to_id : Map[Int, Int],
+  id : Int,
+) -> Unit {
+  match conns.get(id) {
+    Some(c) => {
+      let _ = net::poller_del(w, poller, c.fd)
+      tcp_close(w, c.fd)
+      fd_to_id.remove(c.fd)
+      conns.remove(id)
+    }
+    None => ()
+  }
+}
+
+fn relay_apply_actions(
+  w : World,
+  poller : net::Poller,
+  conns : Map[Int, RelayClientConn],
+  fd_to_id : Map[Int, Int],
+  actions : Array[seep::RelayAction],
+) -> Unit {
+  let mut i = 0
+  while i < actions.length() {
+    match actions[i] {
+      seep::RelayAction::Listening(id) =>
+      match conns.get(id) {
+        Some(c) => {
+          if c.mode is RelayConnMode::WsFrames && !c.ws_upgraded {
+            relay_queue_raw(c, ws_build_101_response(c.sec_key))
+            c.ws_upgraded = true
+          }
+          // Allow reading 1-byte [0x00] keepalives while listening.
+          c.read_credit = 16
+          relay_update_interest(w, poller, c)
+        }
+        None => ()
+      }
+      seep::RelayAction::Reply(id, reply) =>
+      match conns.get(id) {
+        Some(c) => {
+          match reply {
+            seep::RelayReply::Matched => {
+              let ready = Bytes::new(1)
+              ready[0] = seep::meet_ready_byte
+              if c.mode is RelayConnMode::WsFrames {
+                if !c.ws_upgraded {
+                  relay_queue_raw(c, ws_build_101_response(c.sec_key))
+                  c.ws_upgraded = true
+                }
+                relay_queue_ws_binary(c, ready)
+              } else {
+                relay_queue_raw(c, ready)
+              }
+            }
+            _ => {
+              if c.mode is RelayConnMode::WsFrames {
+                relay_queue_raw(c, ws_build_http_error(reply.http_status()))
+              } else {
+                let code = Bytes::new(1)
+                code[0] = reply.tcp_code().to_byte()
+                relay_queue_raw(c, code)
+              }
+              c.closing = true
+            }
+          }
+          relay_update_interest(w, poller, c)
+        }
+        None => ()
+      }
+      seep::RelayAction::ReadLimit(id, credit) =>
+      match conns.get(id) {
+        Some(c) => {
+          c.read_credit = credit
+          relay_update_interest(w, poller, c)
+        }
+        None => ()
+      }
+      seep::RelayAction::Forward(peer_id, data) =>
+      match conns.get(peer_id) {
+        Some(c) => {
+          if c.mode is RelayConnMode::WsFrames {
+            relay_queue_ws_binary(c, data)
+          } else {
+            relay_queue_raw(c, data)
+          }
+          c.pending_forwarded.push(data.length())
+          relay_update_interest(w, poller, c)
+        }
+        None => ()
+      }
+      seep::RelayAction::Keepalive(id) =>
+      match conns.get(id) {
+        Some(c) => {
+          if c.mode is RelayConnMode::WsFrames {
+            let ping = ws_encode_frame(ws_opcode_ping, Bytes::new(0), false, Bytes::new(0))
+            relay_queue_raw(c, ping)
+          } else {
+            let ka = Bytes::new(1)
+            ka[0] = seep::meet_keepalive_byte
+            relay_queue_raw(c, ka)
+          }
+          relay_update_interest(w, poller, c)
+        }
+        None => ()
+      }
+      seep::RelayAction::Rotate(_) => ()
+      seep::RelayAction::Close(id) =>
+      match conns.get(id) {
+        Some(c) => {
+          c.closing = true
+          // Flush any queued error reply before closing.
+          if net::wq_is_empty(c.wq) {
+            relay_close_conn(w, poller, conns, fd_to_id, id)
+          } else {
+            let _ = net::wq_flush_result(w, c.fd, c.wq)
+            if net::wq_is_empty(c.wq) {
+              relay_close_conn(w, poller, conns, fd_to_id, id)
+            } else {
+              relay_update_interest(w, poller, c)
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+}
+
+///| Run the reusable `serve_relay` event loop until `handle.stop(w)` is called.
+///| Zero disk writes, zero slot/payload logging, zero idle wakeups (blocks on `next_deadline_ms`).
+pub fn serve_relay_loop(
+  w : World,
+  listen_fd : Int,
+  waker : net::WakeHandle,
+  handle : RelayHandle,
+  core : seep::RelayCore,
+) -> Unit {
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(_) => {
+      tcp_close(w, listen_fd)
+      net::waker_close_unattached(w, waker)
+      return
+    }
+  }
+  let _ = net::poller_attach_waker(w, poller, waker)
+  let _ = net::poller_add(w, poller, listen_fd, net::EV_READ)
+  let conns : Map[Int, RelayClientConn] = Map::new()
+  let fd_to_id : Map[Int, Int] = Map::new()
+  let mut next_id = 1
+  let waker_fd_num = net::waker_fd(waker)
+  let peer_ip = relay_loopback_ip()
+
+  while handle.stop_flag.load() == 0 {
+    let now = monotonic_ms()
+    let timeout_ms = match core.next_deadline_ms() {
+      None => -1
+      Some(dl) => {
+        let diff = dl - now
+        if diff <= 0L {
+          0
+        } else if diff > 2147483647L {
+          2147483647
+        } else {
+          diff.to_int()
+        }
+      }
+    }
+    match net::poller_wait_result(w, poller, timeout_ms) {
+      net::WaitResult::Timeout => {
+        let acts = core.step(seep::RelayEvent::Timer, monotonic_ms())
+        relay_apply_actions(w, poller, conns, fd_to_id, acts)
+      }
+      net::WaitResult::Error => break
+      net::WaitResult::Ready(n) => {
+        let ev_time = monotonic_ms()
+        let mut idx = 0
+        while idx < n {
+          let fd = poller.fds[idx]
+          let mask = poller.events[idx]
+          if fd == waker_fd_num {
+            let _ = net::waker_drain(w, waker)
+          } else if fd == listen_fd {
+            while true {
+              match net::tcp_accept_nb_result(w, listen_fd) {
+                net::AcceptResult::Accepted(cfd) => {
+                  let id = next_id
+                  next_id = next_id + 1
+                  let conn = RelayClientConn::{
+                    id: id,
+                    fd: cfd,
+                    mode: RelayConnMode::Detecting,
+                    read_buf: Bytes::new(0),
+                    ws_decoder: WsFrameDecoder::new(seep::meet_buffer_bytes + 1024, true),
+                    ws_upgraded: false,
+                    sec_key: "",
+                    wq: net::write_queue_new(),
+                    read_credit: 4096,
+                    pending_forwarded: [],
+                    closing: false,
+                  }
+                  conns.set(id, conn)
+                  fd_to_id.set(cfd, id)
+                  let _ = net::poller_add(w, poller, cfd, net::EV_READ)
+                }
+                net::AcceptResult::WouldBlock => break
+                net::AcceptResult::Error => break
+              }
+            }
+          } else {
+            match fd_to_id.get(fd) {
+              None => ()
+              Some(id) => {
+                if net::has_event(mask, net::EV_WRITE) {
+                  match conns.get(id) {
+                    Some(c) => {
+                      match net::wq_flush_result(w, c.fd, c.wq) {
+                        net::FlushResult::Flushed => {
+                          if c.pending_forwarded.length() > 0 {
+                            let mut total_written = 0
+                            let mut k = 0
+                            while k < c.pending_forwarded.length() {
+                              total_written = total_written + c.pending_forwarded[k]
+                              k = k + 1
+                            }
+                            c.pending_forwarded.clear()
+                            if total_written > 0 {
+                              let acts = core.step(seep::RelayEvent::Written(id, total_written), ev_time)
+                              relay_apply_actions(w, poller, conns, fd_to_id, acts)
+                            }
+                          }
+                          if c.closing {
+                            relay_close_conn(w, poller, conns, fd_to_id, id)
+                          } else {
+                            relay_update_interest(w, poller, c)
+                          }
+                        }
+                        net::FlushResult::WouldBlock => relay_update_interest(w, poller, c)
+                        net::FlushResult::Error => {
+                          let acts = core.step(seep::RelayEvent::Closed(id), ev_time)
+                          relay_apply_actions(w, poller, conns, fd_to_id, acts)
+                          relay_close_conn(w, poller, conns, fd_to_id, id)
+                        }
+                      }
+                    }
+                    None => ()
+                  }
+                }
+                if net::has_event(mask, net::EV_READ) || net::has_event(mask, net::EV_ERR) {
+                  match conns.get(id) {
+                    Some(c) => {
+                      let max_r = match c.mode {
+                        RelayConnMode::Detecting | RelayConnMode::WsHandshake => 4096
+                        RelayConnMode::TcpMeet => if c.read_credit > 0 { c.read_credit } else { 0 }
+                        RelayConnMode::WsFrames => if c.read_credit > 0 { c.read_credit + 14 } else { 0 }
+                      }
+                      if max_r > 0 {
+                        let sb = StringBuilder::with_capacity(if max_r < 4096 { max_r } else { 4096 })
+                        match net::tcp_read_nb_result(w, c.fd, sb, max_r) {
+                          net::IoResult::Bytes(_) => {
+                            let chunk = sb.to_string().to_bytes()
+                            handle_relay_read(w, poller, conns, fd_to_id, core, c, peer_ip, chunk, ev_time)
+                          }
+                          net::IoResult::WouldBlock => ()
+                          net::IoResult::Eof | net::IoResult::Error => {
+                            let acts = core.step(seep::RelayEvent::Closed(id), ev_time)
+                            relay_apply_actions(w, poller, conns, fd_to_id, acts)
+                            relay_close_conn(w, poller, conns, fd_to_id, id)
+                          }
+                        }
+                      }
+                    }
+                    None => ()
+                  }
+                }
+              }
+            }
+          }
+          idx = idx + 1
+        }
+      }
+    }
+  }
+
+  for id in conns.keys() {
+    relay_close_conn(w, poller, conns, fd_to_id, id)
+  }
+  let _ = net::poller_del(w, poller, listen_fd)
+  tcp_close(w, listen_fd)
+  net::waker_close(w, poller, waker)
+  net::poller_close(w, poller)
+}
+
+fn handle_relay_read(
+  w : World,
+  poller : net::Poller,
+  conns : Map[Int, RelayClientConn],
+  fd_to_id : Map[Int, Int],
+  core : seep::RelayCore,
+  c : RelayClientConn,
+  peer_ip : Bytes,
+  chunk : Bytes,
+  now : Int64,
+) -> Unit {
+  match c.mode {
+    RelayConnMode::Detecting => {
+      c.read_buf = if c.read_buf.length() == 0 { chunk } else { c.read_buf.concat(chunk) }
+      if c.read_buf.length() < 4 {
+        return
+      }
+      if c.read_buf.slice(0, 4) == "SEEP".to_bytes() {
+        c.mode = RelayConnMode::TcpMeet
+        try_parse_tcp_meet_header(w, poller, conns, fd_to_id, core, c, peer_ip, now)
+      } else if c.read_buf.slice(0, 4) == "GET ".to_bytes() {
+        c.mode = RelayConnMode::WsHandshake
+        try_parse_ws_handshake(w, poller, conns, fd_to_id, core, c, peer_ip, now)
+      } else {
+        relay_close_conn(w, poller, conns, fd_to_id, c.id)
+      }
+    }
+    RelayConnMode::TcpMeet => {
+      if c.read_buf.length() > 0 {
+        c.read_buf = c.read_buf.concat(chunk)
+        try_parse_tcp_meet_header(w, poller, conns, fd_to_id, core, c, peer_ip, now)
+      } else {
+        let acts = core.step(seep::RelayEvent::Received(c.id, chunk), now)
+        relay_apply_actions(w, poller, conns, fd_to_id, acts)
+      }
+    }
+    RelayConnMode::WsHandshake => {
+      c.read_buf = c.read_buf.concat(chunk)
+      try_parse_ws_handshake(w, poller, conns, fd_to_id, core, c, peer_ip, now)
+    }
+    RelayConnMode::WsFrames => {
+      match c.ws_decoder.push(chunk) {
+        Err(_) => {
+          let acts = core.step(seep::RelayEvent::Closed(c.id), now)
+          relay_apply_actions(w, poller, conns, fd_to_id, acts)
+          relay_close_conn(w, poller, conns, fd_to_id, c.id)
+        }
+        Ok(frames) => {
+          let mut fi = 0
+          while fi < frames.length() {
+            let f = frames[fi]
+            if f.opcode == ws_opcode_binary {
+              if f.payload.length() > 0 {
+                let acts = core.step(seep::RelayEvent::Received(c.id, f.payload), now)
+                relay_apply_actions(w, poller, conns, fd_to_id, acts)
+              }
+            } else if f.opcode == ws_opcode_pong {
+              let acts = core.step(seep::RelayEvent::Pong(c.id), now)
+              relay_apply_actions(w, poller, conns, fd_to_id, acts)
+            } else if f.opcode == ws_opcode_ping {
+              let pong = ws_encode_frame(ws_opcode_pong, f.payload, false, Bytes::new(0))
+              relay_queue_raw(c, pong)
+              relay_update_interest(w, poller, c)
+            } else if f.opcode == ws_opcode_close {
+              let acts = core.step(seep::RelayEvent::Closed(c.id), now)
+              relay_apply_actions(w, poller, conns, fd_to_id, acts)
+              relay_close_conn(w, poller, conns, fd_to_id, c.id)
+              return
+            }
+            fi = fi + 1
+          }
+        }
+      }
+    }
+  }
+}
+
+fn try_parse_tcp_meet_header(
+  w : World,
+  poller : net::Poller,
+  conns : Map[Int, RelayClientConn],
+  fd_to_id : Map[Int, Int],
+  core : seep::RelayCore,
+  c : RelayClientConn,
+  peer_ip : Bytes,
+  now : Int64,
+) -> Unit {
+  if c.read_buf.length() < 8 {
+    return
+  }
+  let flags = c.read_buf[6].to_int()
+  let need = if flags == 1 { 56 } else { 40 }
+  if c.read_buf.length() < need {
+    return
+  }
+  let hdr = c.read_buf.slice(0, need)
+  let tail = if c.read_buf.length() > need { c.read_buf.slice(need, c.read_buf.length()) } else { Bytes::new(0) }
+  c.read_buf = Bytes::new(0)
+  match seep::MeetRequest::decode_tcp(hdr) {
+    Err(_) => relay_close_conn(w, poller, conns, fd_to_id, c.id)
+    Ok(req) => {
+      let acts = core.step(seep::RelayEvent::Open(c.id, peer_ip, req), now)
+      relay_apply_actions(w, poller, conns, fd_to_id, acts)
+      if tail.length() > 0 && conns.get(c.id).is_some() {
+        let acts2 = core.step(seep::RelayEvent::Received(c.id, tail), now)
+        relay_apply_actions(w, poller, conns, fd_to_id, acts2)
+      }
+    }
+  }
+}
+
+fn try_parse_ws_handshake(
+  w : World,
+  poller : net::Poller,
+  conns : Map[Int, RelayClientConn],
+  fd_to_id : Map[Int, Int],
+  core : seep::RelayCore,
+  c : RelayClientConn,
+  peer_ip : Bytes,
+  now : Int64,
+) -> Unit {
+  let end = find_header_end(c.read_buf)
+  if end < 0 {
+    if c.read_buf.length() > 8192 {
+      relay_close_conn(w, poller, conns, fd_to_id, c.id)
+    }
+    return
+  }
+  let head_str = bytes_to_raw_string(c.read_buf.slice(0, end))
+  let tail = if c.read_buf.length() > end { c.read_buf.slice(end, c.read_buf.length()) } else { Bytes::new(0) }
+  c.read_buf = Bytes::new(0)
+  let up = match ws_parse_server_upgrade(head_str) {
+    Ok(u) => u
+    Err(_) => {
+      relay_queue_raw(c, ws_build_http_error(400))
+      c.closing = true
+      relay_update_interest(w, poller, c)
+      return
+    }
+  }
+  c.sec_key = up.sec_key
+  c.mode = RelayConnMode::WsFrames
+  match seep::MeetRequest::decode_ws_path(up.path) {
+    Err(_) => {
+      relay_queue_raw(c, ws_build_http_error(400))
+      c.closing = true
+      relay_update_interest(w, poller, c)
+    }
+    Ok(req) => {
+      let acts = core.step(seep::RelayEvent::Open(c.id, peer_ip, req), now)
+      relay_apply_actions(w, poller, conns, fd_to_id, acts)
+      if tail.length() > 0 && conns.get(c.id).is_some() {
+        handle_relay_read(w, poller, conns, fd_to_id, core, c, peer_ip, tail, now)
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Relay Client Dialers (bare TCP `meet/1` and `ws://` / `wss://` WebSocket)
+// ---------------------------------------------------------------------------------------------
+
+///| Kind of rendezvous slot: determines HTTP `409 Conflict` retry behavior.
+#derive(Eq)
+pub enum MeetSlotKind {
+  /// Mesh inbox slot: `404` -> instant offline; `409` -> 150-400 ms jitter retry (1-2 attempts).
+  MeshInbox
+  /// One-shot pairing slot: `409` -> immediate error without retry.
+  PairingSlot
+}
+
+///| Ready-to-use relay stream (after `[0x01]` readiness byte has been consumed for `Dial`,
+///| or in waiting state for `Listen`).
+pub struct RelayStream {
+  pub fd : Int
+  pub is_ws : Bool
+  pub initial_data : Bytes
+}
+
+fn jitter_150_400_ms() -> Int {
+  match random_bytes_exact(2) {
+    Ok(b) => {
+      let v = (b[0].to_int() << 8) | b[1].to_int()
+      150 + (v % 251)
+    }
+    Err(_) => 250
+  }
+}
+
+fn read_exact_tcp(w : World, fd : Int, n : Int, timeout_ms : Int) -> Result[Bytes, RuntimeError] {
+  let mut buf = Bytes::new(0)
+  while buf.length() < n {
+    if timeout_ms > 0 {
+      let p = match net::poller_new(w) {
+        Ok(v) => v
+        Err(e) => return Err(RuntimeError::Network(e))
+      }
+      let _ = net::poller_add(w, p, fd, net::EV_READ)
+      let wr = net::poller_wait_result(w, p, timeout_ms)
+      net::poller_close(w, p)
+      match wr {
+        net::WaitResult::Timeout => return Err(RuntimeError::Network("relay read timeout"))
+        net::WaitResult::Error => return Err(RuntimeError::Network("relay poll error"))
+        net::WaitResult::Ready(_) => ()
+      }
+    }
+    let s = tcp_read(w, fd, n - buf.length())
+    if s.length() == 0 {
+      return Err(RuntimeError::Closed)
+    }
+    buf = buf.concat(s.to_bytes())
+  }
+  Ok(buf)
+}
+
+fn dial_meet_tcp_once(
+  w : World,
+  host : String,
+  port : Int,
+  req : seep::MeetRequest,
+  timeout_ms : Int,
+) -> Result[RelayStream, RuntimeError] {
+  let wire = match req.encode_tcp() {
+    Ok(b) => b
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  let fd = match dial::tcp_connect_timeout(w, host, port, timeout_ms) {
+    Ok(f) => f
+    Err(e) => return Err(RuntimeError::Network("meet tcp connect: " + e.message))
+  }
+  let wn = tcp_write(w, fd, bytes_to_raw_string(wire))
+  if wn != wire.length() {
+    tcp_close(w, fd)
+    return Err(RuntimeError::Network("meet tcp write failed"))
+  }
+  match req.role {
+    seep::MeetRole::Listen => {
+      // Caller will wait for `[0x01]` while sending `[0x00]` keepalives every 45s.
+      Ok(RelayStream::{ fd: fd, is_ws: false, initial_data: Bytes::new(0) })
+    }
+    seep::MeetRole::Dial => {
+      let resp = match read_exact_tcp(w, fd, 1, timeout_ms) {
+        Ok(b) => b
+        Err(e) => {
+          tcp_close(w, fd)
+          return Err(e)
+        }
+      }
+      let code = resp[0].to_int()
+      if code == seep::meet_ready_byte.to_int() {
+        Ok(RelayStream::{ fd: fd, is_ws: false, initial_data: Bytes::new(0) })
+      } else {
+        tcp_close(w, fd)
+        if code == seep::RelayReply::Absent.tcp_code() {
+          Err(RuntimeError::NotFound("relay slot absent (404)"))
+        } else if code == seep::RelayReply::Conflict.tcp_code() {
+          Err(RuntimeError::Conflict("relay slot conflict (409)"))
+        } else {
+          Err(RuntimeError::Protocol("relay rejected with code " + code.to_string()))
+        }
+      }
+    }
+  }
+}
+
+///| Dial or listen on a bare TCP `meet/1` relay.
+///| For `Dial`: consumes `[0x01]` before returning; `MeshInbox` retries `409` 1-2 times with
+///| `150-400 ms` jitter and never retries `404`; `PairingSlot` fails immediately on `409`.
+pub fn dial_meet_tcp(
+  w : World,
+  host : String,
+  port : Int,
+  req : seep::MeetRequest,
+  slot_kind : MeetSlotKind,
+  timeout_ms : Int,
+) -> Result[RelayStream, RuntimeError] {
+  let max_attempts = match (req.role, slot_kind) {
+    (seep::MeetRole::Dial, MeetSlotKind::MeshInbox) => 3
+    _ => 1
+  }
+  let mut attempt = 0
+  while attempt < max_attempts {
+    match dial_meet_tcp_once(w, host, port, req, timeout_ms) {
+      Ok(stream) => return Ok(stream)
+      Err(RuntimeError::Conflict(msg)) => {
+        attempt = attempt + 1
+        if attempt >= max_attempts {
+          return Err(RuntimeError::Conflict(msg))
+        }
+        sleep_ms(w, jitter_150_400_ms())
+      }
+      Err(other) => return Err(other)
+    }
+  }
+  Err(RuntimeError::Conflict("relay conflict"))
+}
+
+fn dial_meet_ws_once(
+  w : World,
+  relay_url : String,
+  req : seep::MeetRequest,
+  timeout_ms : Int,
+) -> Result[RelayStream, RuntimeError] {
+  let parsed = match url::Url::parse(relay_url) {
+    Ok(u) => u
+    Err(e) => return Err(RuntimeError::InvalidConfig("invalid relay url: " + e.to_string()))
+  }
+  let scheme = ascii_lower(parsed.scheme())
+  if scheme != "ws" && scheme != "wss" {
+    return Err(RuntimeError::InvalidConfig("relay url must be ws:// or wss://"))
+  }
+  let host = parsed.hostname()
+  let default_port = if scheme == "wss" { 443 } else { 80 }
+  let port = match parsed.port() {
+    Some(p) => p
+    None => default_port
+  }
+  let host_hdr = if port == default_port { host } else { host + ":" + port.to_string() }
+  let ws_path = match req.encode_ws_path() {
+    Ok(p) => p
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  let key_bytes = random_bytes_exact(16)?
+  let sec_key = base64::encode(key_bytes)
+  let expected_accept = ws_accept_key(sec_key)
+  let up_wire = ws_build_client_upgrade(host_hdr, ws_path, sec_key)
+
+  let fd = match dial::tcp_connect_timeout(w, host, port, timeout_ms) {
+    Ok(f) => f
+    Err(e) => return Err(RuntimeError::Network("meet ws connect: " + e.message))
+  }
+  if scheme == "wss" {
+    // For wss://, validate TLS handshake via std/tls.
+    let cfg = tls::TlsConfig::{
+      verify_cert: true,
+      connect_timeout_ms: timeout_ms,
+      read_timeout_ms: timeout_ms,
+      write_timeout_ms: timeout_ms,
+      alpn: ["http/1.1"],
+    }
+    match tls::tls_wrap_fd_with(w, fd, host, port, cfg) {
+      Ok(tc) => {
+        // Perform WS upgrade over TLS; note non-blocking Poller integration on wss requires
+        // a pump thread or blocking wrapper. Close and return Network error if upgrade fails.
+        match tls::tls_write_bytes(w, tc, up_wire) {
+          Ok(_) => ()
+          Err(msg) => {
+            tls::tls_close(w, tc)
+            return Err(RuntimeError::Network("wss upgrade write: " + msg))
+          }
+        }
+        let mut hbuf = Bytes::new(0)
+        let mut hend = -1
+        while hend < 0 {
+          match tls::tls_read_bytes_result(w, tc, 4096, timeout_ms) {
+            tls::TlsReadResult::Data(b) => {
+              hbuf = hbuf.concat(b)
+              hend = find_header_end(hbuf)
+            }
+            _ => {
+              tls::tls_close(w, tc)
+              return Err(RuntimeError::Network("wss upgrade read failed"))
+            }
+          }
+        }
+        let head = match http::parse_response_head(bytes_to_raw_string(hbuf.slice(0, hend - 4))) {
+          Ok(h) => h
+          Err(m) => {
+            tls::tls_close(w, tc)
+            return Err(RuntimeError::Protocol("wss head: " + m))
+          }
+        }
+        tls::tls_close(w, tc)
+        if head.status == 404 {
+          return Err(RuntimeError::NotFound("relay slot absent (404)"))
+        } else if head.status == 409 {
+          return Err(RuntimeError::Conflict("relay slot conflict (409)"))
+        } else if head.status != 101 {
+          return Err(RuntimeError::Protocol("wss relay status " + head.status.to_string()))
+        }
+        return Err(RuntimeError::Network("wss nonblocking fd pump requires bridge"))
+      }
+      Err(msg) => {
+        tcp_close(w, fd)
+        return Err(RuntimeError::Network("wss tls wrap: " + msg))
+      }
+    }
+  }
+
+  let wn = tcp_write(w, fd, bytes_to_raw_string(up_wire))
+  if wn != up_wire.length() {
+    tcp_close(w, fd)
+    return Err(RuntimeError::Network("ws upgrade write failed"))
+  }
+  let mut hbuf = Bytes::new(0)
+  let mut hend = -1
+  while hend < 0 {
+    if hbuf.length() > 8192 {
+      tcp_close(w, fd)
+      return Err(RuntimeError::Protocol("ws upgrade header too large"))
+    }
+    let chunk = match read_exact_tcp(w, fd, 1, timeout_ms) {
+      Ok(b) => b
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(e)
+      }
+    }
+    hbuf = hbuf.concat(chunk)
+    hend = find_header_end(hbuf)
+  }
+  let head = match http::parse_response_head(bytes_to_raw_string(hbuf.slice(0, hend - 4))) {
+    Ok(h) => h
+    Err(m) => {
+      tcp_close(w, fd)
+      return Err(RuntimeError::Protocol("ws response head: " + m))
+    }
+  }
+  if head.status == 404 {
+    tcp_close(w, fd)
+    return Err(RuntimeError::NotFound("relay slot absent (404)"))
+  }
+  if head.status == 409 {
+    tcp_close(w, fd)
+    return Err(RuntimeError::Conflict("relay slot conflict (409)"))
+  }
+  if head.status != 101 {
+    tcp_close(w, fd)
+    return Err(RuntimeError::Protocol("ws upgrade failed with status " + head.status.to_string()))
+  }
+  let mut accept_ok = false
+  let mut hi = 0
+  while hi < head.names.length() {
+    if ascii_eq_icase(head.names[hi], "sec-websocket-accept") && head.values[hi] == expected_accept {
+      accept_ok = true
+      break
+    }
+    hi = hi + 1
+  }
+  if !accept_ok {
+    tcp_close(w, fd)
+    return Err(RuntimeError::Protocol("invalid Sec-WebSocket-Accept"))
+  }
+  let rem = if hbuf.length() > hend { hbuf.slice(hend, hbuf.length()) } else { Bytes::new(0) }
+  match req.role {
+    seep::MeetRole::Listen => Ok(RelayStream::{ fd: fd, is_ws: true, initial_data: rem })
+    seep::MeetRole::Dial => {
+      // Consume `[0x01]` readiness binary WS frame before returning.
+      let dec = WsFrameDecoder::new(seep::meet_buffer_bytes + 1024, false)
+      let mut got_ready = false
+      let mut extra = Bytes::new(0)
+      let mut pending = rem
+      while !got_ready {
+        if pending.length() > 0 {
+          let frames = match dec.push(pending) {
+            Ok(fs) => fs
+            Err(e) => {
+              tcp_close(w, fd)
+              return Err(e)
+            }
+          }
+          pending = Bytes::new(0)
+          let mut fi = 0
+          while fi < frames.length() {
+            let f = frames[fi]
+            if f.opcode == ws_opcode_binary && f.payload.length() > 0 {
+              if !got_ready {
+                if f.payload[0] == seep::meet_ready_byte {
+                  got_ready = true
+                  if f.payload.length() > 1 {
+                    extra = extra.concat(f.payload.slice(1, f.payload.length()))
+                  }
+                } else {
+                  tcp_close(w, fd)
+                  return Err(RuntimeError::Protocol("unexpected first ws byte"))
+                }
+              } else {
+                extra = extra.concat(f.payload)
+              }
+            }
+            fi = fi + 1
+          }
+        }
+        if !got_ready {
+          match read_exact_tcp(w, fd, 1, timeout_ms) {
+            Ok(b) => pending = b
+            Err(e) => {
+              tcp_close(w, fd)
+              return Err(e)
+            }
+          }
+        }
+      }
+      Ok(RelayStream::{ fd: fd, is_ws: true, initial_data: extra })
+    }
+  }
+}
+
+///| Dial or listen on a WebSocket `ws://` / `wss://` relay with `404`/`409` policy enforcement.
+pub fn dial_meet_ws(
+  w : World,
+  relay_url : String,
+  req : seep::MeetRequest,
+  slot_kind : MeetSlotKind,
+  timeout_ms : Int,
+) -> Result[RelayStream, RuntimeError] {
+  let max_attempts = match (req.role, slot_kind) {
+    (seep::MeetRole::Dial, MeetSlotKind::MeshInbox) => 3
+    _ => 1
+  }
+  let mut attempt = 0
+  while attempt < max_attempts {
+    match dial_meet_ws_once(w, relay_url, req, timeout_ms) {
+      Ok(stream) => return Ok(stream)
+      Err(RuntimeError::Conflict(msg)) => {
+        attempt = attempt + 1
+        if attempt >= max_attempts {
+          return Err(RuntimeError::Conflict(msg))
+        }
+        sleep_ms(w, jitter_150_400_ms())
+      }
+      Err(other) => return Err(other)
+    }
+  }
+  Err(RuntimeError::Conflict("relay conflict"))
+}

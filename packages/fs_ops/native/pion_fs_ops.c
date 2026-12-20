@@ -1236,7 +1236,25 @@ static int32_t append_stat(dir_list_t *l, int dfd, const char *name) {
 }
 
 #if defined(__APPLE__)
+#if defined(__has_include)
+#if __has_include(<sys/vnode.h>)
 #include <sys/vnode.h>
+#define PION_FS_OPS_HAS_VNODE_H 1
+#endif
+#elif !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#include <sys/vnode.h>
+#define PION_FS_OPS_HAS_VNODE_H 1
+#endif
+
+#if defined(PION_FS_OPS_HAS_VNODE_H)
+// Verify the macOS header matches the iOS fallback constant below.
+_Static_assert(VREG == 1, "Darwin VREG ABI constant must be 1");
+#define PION_FS_OPS_VREG VREG
+#else
+// iOS SDKs omit <sys/vnode.h> even though getattrlistbulk and ATTR_CMN_OBJTYPE
+// are part of the public SDK; VREG == 1 is the fixed XNU enum vtype ABI value.
+#define PION_FS_OPS_VREG 1
+#endif
 
 // Darwin packs attributes in bitmap order at four-byte alignment. NAME is the
 // first variable reference even when later attributes are missing.
@@ -1316,7 +1334,7 @@ static int32_t list_bulk(int dfd, dir_list_t *list) {
             // Directories (including mount points), links and special files
             // always use the descriptor-relative no-follow lookup.
             if (off < sizeof(e) || e.returned.commonattr != attrs.commonattr ||
-                e.returned.fileattr != attrs.fileattr || e.type != VREG ||
+                e.returned.fileattr != attrs.fileattr || e.type != PION_FS_OPS_VREG ||
                 e.dev != parent.st_dev || (e.flags & UF_COMPRESSED)) {
                 int32_t rc = append_stat(list, dfd, name);
                 if (rc != 0) {

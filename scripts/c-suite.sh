@@ -189,6 +189,53 @@ gpu_host_only() {
   fi
 }
 
+# iOS SDK compile gate (macOS with Xcode): verify every system-SDK [link.ios]
+# C / Objective-C source builds cleanly under -Wall -Wextra -Werror against both
+# iPhoneSimulator and iPhoneOS SDKs so macOS-only headers like <sys/vnode.h>
+# cannot regress iOS targets.
+ios_sdk_compile() {
+  bin="$WORK/ios_sdk"
+  log="$bin.log"
+  sim_sdk=$(xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null || true)
+  ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)
+  if [ -z "$sim_sdk" ] || [ -z "$ios_sdk" ]; then
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+      echo "missing iphonesimulator or iphoneos SDK on macOS CI" >"$log"
+      echo "FAIL ios-sdk compile" >"$bin.failed"
+      echo "FAIL ios-sdk compile"
+    else
+      echo "skip ios-sdk compile: Xcode iOS SDK not installed"
+    fi
+    return
+  fi
+  ios_cc=$(xcrun --sdk iphonesimulator -f clang)
+  if (
+    count=0
+    for pkg in $PKGS; do
+      case "$pkg" in
+        fs_ops|audio_loopback|keyring|netwatch|sqlite|udp|win_ops|gpu)
+          src="$ROOT/packages/$pkg/native/pion_$pkg.c"
+          "$ios_cc" -isysroot "$sim_sdk" -target arm64-apple-ios16.0-simulator -std=c11 -O2 -Wall -Wextra -Werror -c "$src" -o "$bin.${pkg}.sim.o" || exit 1
+          "$ios_cc" -isysroot "$ios_sdk" -target arm64-apple-ios16.0 -std=c11 -O2 -Wall -Wextra -Werror -c "$src" -o "$bin.${pkg}.ios.o" || exit 1
+          count=$((count + 1))
+          if [ "$pkg" = gpu ]; then
+            msrc="$ROOT/packages/gpu/native/pion_gpu_metal.m"
+            "$ios_cc" -isysroot "$sim_sdk" -target arm64-apple-ios16.0-simulator -fobjc-arc -O2 -Wall -Wextra -Werror -c "$msrc" -o "$bin.gpu_metal.sim.o" || exit 1
+            "$ios_cc" -isysroot "$ios_sdk" -target arm64-apple-ios16.0 -fobjc-arc -O2 -Wall -Wextra -Werror -c "$msrc" -o "$bin.gpu_metal.ios.o" || exit 1
+            count=$((count + 1))
+          fi
+          ;;
+      esac
+    done
+    echo "compiled $count source(s) x 2 iOS SDKs"
+  ) >"$log" 2>&1; then
+    echo "ok   ios-sdk compile: $(tail -n 1 "$log")"
+  else
+    echo "FAIL ios-sdk compile" >"$bin.failed"
+    echo "FAIL ios-sdk compile"
+  fi
+}
+
 T0=$(date +%s)
 pids=""
 for pkg in $PKGS; do
@@ -206,6 +253,8 @@ case " $PKGS " in
     ;;
 esac
 if [ "$OS" = Darwin ]; then
+  ios_sdk_compile &
+  pids="$pids $!"
   case " $PKGS " in
     *" gpu "*)
       gpu_host_variant o2 -O2 &

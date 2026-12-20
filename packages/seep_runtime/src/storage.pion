@@ -418,7 +418,7 @@ fn encode_sync_store_pages(
         }
         match seep::encode_delta_batch(slice.batch) {
           Ok(encoded) =>
-          if encoded.length() <= budget {
+          if encoded.length() <= budget || hi <= lo {
             picked = Some((hi, encoded))
             break
           }

@@ -3778,6 +3778,110 @@ fn test_wait_ready_ok_and_init_failure(w : World) -> Unit {
   io_println(w, "ok   E2E-18: SeepHostHandle::wait_ready returns Ok(()) when ready and Err(Closed) on storage startup failure")
 }
 
+fn snapshot_test_engine(store : dstate_sync::SyncStore) -> seep::SeepEngine {
+  let domain = make_domain()
+  let id = make_identity(domain)
+  let seed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, seed, id, rnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  match seep::SeepEngine::new(domain, id, roster, key, store) { Ok(e) => e; Err(_) => panic("engine") }
+}
+
+// Inline values are capped at 16 KiB. Grow the field key to exercise the wire
+// limit on one indivisible cell without violating the inline value limit.
+fn large_field(size : Int) -> String {
+  let b = Bytes::new(size)
+  let mut i = 0
+  while i < size {
+    b[i] = (97 + i % 26).to_byte()
+    i = i + 1
+  }
+  bytes_to_str(b)
+}
+
+fn test_single_cell_snapshot(w : World, size : Int) -> Unit {
+  let root = temp_dir("single-cell")
+  let (lfd, wk, cmds, handle) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let st = match seep_runtime::FileStorage::open(root) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let store = dstate_sync::SyncStore::new()
+          let actor = make_identity(make_domain()).device_card().actor_id()
+          let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, actor)
+          let clock = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, actor)
+          let _ = store.apply_local_entity("one", dstate_sync::EntityLifecycle::live(birth))
+          let value = dstate_sync::CellValue::Bytes(make_sized_payload(1, seep::inline_max_bytes))
+          let _ = store.apply_local_cell(dstate_sync::Cell::new("one", large_field(size), birth, clock, value))
+          expect(store.total_cell_count() == 1, "expected one source cell")
+          seep_runtime::run_seep_host(w, lfd, wk, cmds, handle, snapshot_test_engine(store), st)
+        }
+      )
+      expect(handle.wait_ready(w).is_ok(), "single-cell host startup")
+      let result = handle.snapshot(w)
+      handle.stop(w)
+      if size > 16777216 {
+        match result {
+          Err(seep_runtime::RuntimeError::Protocol("snapshot encode failed")) => ()
+          _ => panic("single cell over 16 MiB must fail encoding")
+        }
+      } else {
+        let snap = match result { Ok(v) => v; Err(e) => panic(e.to_string()) }
+        expect(snap.total_cell_count() == 1, "expected one restored cell")
+        let field = large_field(size)
+        match snap.get_cell("one", field) {
+          Some(cell) => {
+            expect(cell.field_key.to_bytes() == field.to_bytes(), "large field mismatch")
+            match cell.value {
+              dstate_sync::CellValue::Bytes(b) => expect(b == make_sized_payload(1, seep::inline_max_bytes), "cell bytes mismatch")
+              _ => panic("unexpected cell value")
+            }
+          }
+          None => panic("missing large cell")
+        }
+      }
+    }
+  )
+  remove_dir(root)
+}
+
+fn test_registration_failure(w : World, closed_waker : Bool) -> Unit {
+  let root = temp_dir("registration")
+  let (real_lfd, wk, cmds, handle) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  if real_lfd >= 0 { tcp_close(w, real_lfd) }
+  if closed_waker { net::waker_close_unattached(w, wk) }
+  // A recently closed listener descriptor could be reused by poller_new.
+  let fd = if closed_waker { -1 } else { 2147483647 }
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let st = match seep_runtime::FileStorage::open(root) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = snapshot_test_engine(dstate_sync::SyncStore::new())
+          seep_runtime::run_seep_host(w, fd, wk, cmds, handle, eng, st)
+        }
+      )
+      match handle.wait_ready(w) {
+        Err(seep_runtime::RuntimeError::Closed) => ()
+        _ => panic("registration failure must close wait_ready")
+      }
+      let reason = if closed_waker { "poller_attach_waker failed" } else { "poller_add(listen_fd) failed" }
+      match handle.recv_notification() {
+        Some(seep_runtime::HostNotification::Fault(None, msg)) => expect(msg == reason, "unexpected startup fault")
+        _ => panic("missing registration fault")
+      }
+      expect(handle.recv_notification().is_none(), "notification channel should be closed")
+    }
+  )
+  remove_dir(root)
+}
+
 pub fn main(w : World) -> Int {
   test_direct_tcp_pairing_sync_blob_restart(w)
   test_relay_tcp_and_ws(w)
@@ -3796,6 +3900,12 @@ pub fn main(w : World) -> Int {
   test_paged_snapshot_over_16mib(w)
   test_abort_prepared_releases_port(w)
   test_wait_ready_ok_and_init_failure(w)
-  io_println(w, "ALL seep_runtime E2E tests passed (17/17)")
+  test_single_cell_snapshot(w, 5242880)
+  test_single_cell_snapshot(w, 16777217)
+  io_println(w, "ok   E2E-19: single-cell snapshot above page budget and above wire limit")
+  test_registration_failure(w, false)
+  test_registration_failure(w, true)
+  io_println(w, "ok   E2E-20: listener and waker registration failures close wait_ready and emit Fault")
+  io_println(w, "ALL seep_runtime E2E tests passed (19/19)")
   0
 }

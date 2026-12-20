@@ -447,7 +447,7 @@ pub fn SeepHostHandle::restore_partial_chunks(
 }
 
 ///| Fetch a point-in-time snapshot of the engine's `dstate_sync::SyncStore`.
-///| Transfers pages bounded to 4 MiB each so stores larger than the 16 MiB single-batch wire cap succeed.
+///| Targets 4 MiB pages. A single indivisible record can use the full 16 MiB wire limit.
 pub fn SeepHostHandle::snapshot(
   self : SeepHostHandle,
   w : World,
@@ -477,7 +477,7 @@ pub fn SeepHostHandle::snapshot(
   }
 }
 
-///| Block until the single-writer `SeepHost` loop has completed startup (`poller_new` and
+///| Block until the single-writer `SeepHost` loop has completed startup (poller setup, waker and listener registration, and
 ///| initial `storage.sync_delta_stats()`) and entered its main event loop.
 ///| Returns `Err(RuntimeError::Closed)` if startup failed or the host stopped before ready.
 pub fn SeepHostHandle::wait_ready(
@@ -1090,6 +1090,29 @@ fn host_restore_partials_for_digest(
   }
 }
 
+fn fail_host_startup(
+  w : World,
+  poller : net::Poller,
+  listen_fd : Int,
+  waker : net::WakeHandle,
+  cmds : Channel[HostCommand],
+  handle : SeepHostHandle,
+  waker_attached : Bool,
+  reason : String,
+) -> Unit {
+  emit_notif(handle.notifs, handle.notif_queued, handle.notif_cap_limit, HostNotification::Fault(None, reason))
+  handle.stopped.store(1)
+  drain_pending_cmds_closed(cmds)
+  handle.notifs.close()
+  if listen_fd >= 0 { tcp_close(w, listen_fd) }
+  if waker_attached {
+    net::waker_close(w, poller, waker)
+  } else {
+    net::waker_close_unattached(w, waker)
+  }
+  net::poller_close(w, poller)
+}
+
 ///| Run the single-writer `SeepHost` event loop with default `SeepHostConfig` until `handle.stop(w)` is called.
 pub fn run_seep_host(
   w : World,
@@ -1121,9 +1144,13 @@ pub fn run_seep_host_with_config(
       return
     }
   }
-  let _ = net::poller_attach_waker(w, poller, waker)
-  if listen_fd >= 0 {
-    let _ = net::poller_add(w, poller, listen_fd, net::EV_READ)
+  if !net::poller_attach_waker(w, poller, waker) {
+    fail_host_startup(w, poller, listen_fd, waker, cmds, handle, false, "poller_attach_waker failed")
+    return
+  }
+  if listen_fd >= 0 && !net::poller_add(w, poller, listen_fd, net::EV_READ) {
+    fail_host_startup(w, poller, listen_fd, waker, cmds, handle, true, "poller_add(listen_fd) failed")
+    return
   }
   let streams : Map[Int, HostStream] = Map::new()
   let fd_to_id : Map[Int, Int] = Map::new()
@@ -1131,18 +1158,7 @@ pub fn run_seep_host_with_config(
   let (init_count, init_bytes, init_max_seq_opt) = match storage.sync_delta_stats() {
     Ok(stats) => stats
     Err(e) => {
-      emit_notif(
-        handle.notifs,
-        handle.notif_queued,
-        handle.notif_cap_limit,
-        HostNotification::Fault(None, "storage scan failed: " + e.to_string()),
-      )
-      handle.stopped.store(1)
-      drain_pending_cmds_closed(cmds)
-      handle.notifs.close()
-      if listen_fd >= 0 { tcp_close(w, listen_fd) }
-      net::waker_close(w, poller, waker)
-      net::poller_close(w, poller)
+      fail_host_startup(w, poller, listen_fd, waker, cmds, handle, true, "storage scan failed: " + e.to_string())
       return
     }
   }

@@ -29,8 +29,8 @@ Windows operations that have no portable equivalent, behind a C11 bridge
 `[link.windows]` links `wintrust`, `crypt32`, `shell32`, `advapi32`, `ole32` and (v0.3, for
 `MessageBoxW`) `user32` — never `uuid` or `propsys`: every CLSID, IID and `PROPERTYKEY` is a local
 copy and `PropVariantClear` / `CoTaskMemAlloc` / `CoInitializeEx` come from `ole32`. Every other
-target compiles the same C source with no system library (v0.2 and v0.3 add none: off Windows the
-named mutex table is not even compiled outside the C test build).
+target compiles the same C source with no system library (off Windows the
+handle table is not even compiled outside the C test build).
 
 ## API
 
@@ -296,6 +296,53 @@ fn install_to(path : String) -> Result[Int, win_ops::WinOpsError] {
   `NotFound(exe_path)`, the exit code and the process handle closed on every exit — is the same
   code path as `run_elevated_with_options`. No new library.
 
+### v0.4.0
+
+Service names are required, contain neither slash nor backslash and take at most
+`MAX_SERVICE_NAME` (256) UTF-16 units. Display names have the same length limit.
+All strings must be valid UTF-8 without NUL. Off Windows these calls validate text
+and return `Unsupported` before any system call.
+
+- `service_install_or_update(cfg: ServiceConfig)` creates a standalone LocalSystem service
+  or reconfigures an existing service to use LocalSystem without stopping it. Supply
+  `name`, `display_name`, `description`, `bin_path`, `dacl_sddl` and `demand_start`.
+  The required `bin_path` is the entire command line (up to 32766 units). Use a trusted
+  executable and quote its absolute path if it contains spaces. Set `demand_start` for
+  manual start, otherwise startup is automatic. Empty display name, description and
+  DACL leave existing values unchanged or use defaults on creation. Description and
+  SDDL each take up to 32767 units. Windows parses nonempty SDDL and rejects an absent
+  or null DACL before opening SCM. Only the DACL is applied. Choose permissions appropriate
+  for a privileged service. A new service receives its DACL before its description.
+  Failure of either step triggers deletion. Updates apply configuration, description,
+  then permissions and can leave earlier changes in effect on error.
+- `service_query_status(name)` reads one `ServiceWaitResult`. Its `state` is a Win32
+  service state (`SERVICE_STOPPED`, `SERVICE_START_PENDING`, `SERVICE_STOP_PENDING`,
+  `SERVICE_RUNNING`, `SERVICE_CONTINUE_PENDING`, `SERVICE_PAUSE_PENDING` or `SERVICE_PAUSED`).
+  `win32_exit_code` and `service_exit_code` retain the signed 32-bit bit patterns.
+  `completed` means the service has stopped.
+- `service_start_and_wait(name, timeout_ms)` starts the service or joins one already
+  running. It queries immediately and waits for completion in slices of at most 50 ms.
+  Zero queries once, negative waits indefinitely, and expiry returns the last status
+  with `completed` false. `service_delete(name, stop_timeout_ms)` requests stop, waits
+  with the same limits and marks the service for deletion even on timeout. These limits
+  bound polling, not the duration of individual SCM calls. Missing services return
+  `NotFound(name)` on query, start and delete.
+- `ServiceSession::start(name)` hosts one service per process. The native dispatcher
+  and its callbacks stay in C. Startup waits for either the running report or dispatcher
+  exit. A launch outside SCM returns `OsError(1063, ..)`. Poll `.stop_requested()`
+  for STOP or SHUTDOWN and call `.finish(service_exit_code)` once, including on errors.
+  The first stop reports STOP_PENDING with a 15 s hint. Finish drains readers, signals
+  completion and joins outside the locks. A nonzero exit reports Win32 code 1066 and
+  the supplied service code. The status lock prevents STOP_PENDING after STOPPED.
+  The private handle uses one generation-checked slot with the same 47-bit generation,
+  closing flag and in-flight count as a named mutex. Exhaustion retires the slot.
+  A finished handle reads false and a second finish returns `InvalidInput`.
+- `ensure_managed_parent_dir(path)` creates a directory with
+  `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;AU)(A;OICIIO;FA;;;CO)`.
+  SYSTEM and Administrators inherit full access, Authenticated Users can create children
+  without delete rights, and CREATOR OWNER applies only to descendants. New and existing
+  directories both undergo the single-handle `ManagedParent` check.
+
 ## Safety model
 
 - **Verified identity, no TOCTOU**: the signer certificate is taken from the `WinVerifyTrust`
@@ -313,8 +360,7 @@ fn install_to(path : String) -> Result[Int, win_ops::WinOpsError] {
   `CertNameToStrW` (never truncated) and converted strictly to UTF-8 (lone surrogates and NUL
   refused, 64 KiB per field, longer names refused before conversion); the record crosses the FFI as `tag:u8 len:u32le value` entries,
   decoded strictly on the Pion side and freed with `pion_win_ops_free` right after the copy.
-- **Stateless except named mutexes**: every function is thread-safe and every Pion value here is
-  an immutable `Send` value, except `NamedMutex`, whose `priv handle` is an entry of a 47-bit
+- **Named mutexes**: a mutex has a `priv handle` pointing to an entry of a 47-bit
   generation-checked table (`generation << 17 | closing << 16 | inflight` per slot, as in
   `fs_ops`; slots retired instead of wrapping its generation): it cannot be forged, a released or
   stale copy is refused, and `release` checks the handle and the owning thread under the table
@@ -336,6 +382,11 @@ fn install_to(path : String) -> Result[Int, win_ops::WinOpsError] {
   administrator.
 
 ## Testing
+
+Service tests never contact SCM or start a real dispatcher. The POSIX C test build
+uses a pthread dispatcher to exercise startup failure, concurrent readers, STOP and
+SHUTDOWN racing finish, exit reports, handle reuse and retirement. Production builds
+off Windows carry no dispatcher, handle table or pthread dependency.
 
 `native/pion_win_ops_test.c` (`sh scripts/c-suite.sh win_ops`: `-O2 -Werror`, ASan + UBSan, TSan)
 checks the SHA-1 / SHA-256 vectors (FIPS 180-4 / RFC 3174 and every padding boundary), every
@@ -361,10 +412,9 @@ with full-table sweeps under TSan), the v0.3 pure pieces (`pion_win_ops_is_missi
 the v0.3.1 `run_elevated_raw` refusals (empty / NUL / invalid UTF-8 / one unit over the limit, ASCII
 and surrogate pairs, checked in the order `exe`, parameters, `dir`) with valid parameter strings —
 empty, raw quotes, spaces and backslashes, exactly 32766 units — answering `Unsupported` off
-Windows only,
-and 8 threads running the pure functions at once. `win_ops_test.pion` covers the Pion
+Windows only, the managed parent ACE masks, and 8 threads running the pure functions at once. `win_ops_test.pion` covers the Pion
 API and every new error message (all assertions hold under `--release`), and `e2e/threads` races 8
-threads of quoting round trips and v0.1 / v0.2 / v0.3 / v0.3.1 validation (on Windows each thread also
+threads of quoting round trips and v0.1 through v0.4 validation (on Windows each thread also
 takes and releases its own named mutex and makes only harmless v0.3 reads: the raw command line,
 the system directory and a missing shortcut; `spawn_raw_cmdline` is only called with arguments
 it refuses before any OS call, never with a valid path a placed file could turn into a process,

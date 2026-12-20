@@ -23,7 +23,7 @@
 // v0.3.1 adds `run_elevated_raw_with_options` (a raw `lpParameters` string instead of a list).
 //
 // Every other platform validates the arguments exactly as Windows does and returns
-// `Err(Unsupported)` with no side effect. Everything but `NamedMutex` is stateless: no handle, no
+// `Err(Unsupported)` with no side effect. Only named mutexes and service sessions retain state. Other calls are stateless: no handle, no
 // global state, every value here is an immutable `Send` value, and every function is safe to call
 // from any number of threads at once. A `NamedMutex` is owned by the thread that acquired it and
 // only that thread can release it (Win32 mutex ownership is per thread).
@@ -217,6 +217,11 @@ let FIELD_DESCRIPTION : Int = 20
 let FIELD_TITLE : Int = 21
 let FIELD_BODY : Int = 22
 let FIELD_PARAMETERS : Int = 23
+let FIELD_SERVICE_NAME : Int = 24
+let FIELD_DISPLAY_NAME : Int = 25
+let FIELD_BIN_PATH : Int = 26
+let FIELD_DACL_SDDL : Int = 27
+let FIELD_SESSION : Int = 28
 
 /// Longest `spawn_raw_cmdline` command line and `run_elevated_raw_with_options` parameter string,
 /// in UTF-16 code units (`CreateProcessW` takes at most 32767 `wchar_t` with the terminator).
@@ -330,6 +335,14 @@ fn field_name(field : Int) -> String {
     "title"
   } else if field == FIELD_BODY {
     "body"
+  } else if field == FIELD_SERVICE_NAME {
+    "name"
+  } else if field == FIELD_DISPLAY_NAME {
+    "display_name"
+  } else if field == FIELD_BIN_PATH {
+    "bin_path"
+  } else if field == FIELD_DACL_SDDL {
+    "dacl_sddl"
   } else if field == FIELD_PARAMETERS {
     "parameters"
   } else {
@@ -342,7 +355,9 @@ fn field_limit(field : Int) -> Int {
     MAX_MUTEX_NAME
   } else if field == FIELD_DATA {
     MAX_REG_STRING
-  } else if field == FIELD_CMDLINE || field == FIELD_PARAMETERS {
+  } else if field == FIELD_SERVICE_NAME || field == FIELD_DISPLAY_NAME {
+    MAX_SERVICE_NAME
+  } else if field == FIELD_CMDLINE || field == FIELD_PARAMETERS || field == FIELD_BIN_PATH {
     MAX_CMDLINE
   } else {
     MAX_UTF16
@@ -368,6 +383,16 @@ fn kind_text(kind : Int, limit : Int) -> String {
 fn reason_error(reason : Int64) -> WinOpsError {
   let field = (reason / 16L).to_int()
   let kind = (reason % 16L).to_int()
+  if field == FIELD_SERVICE_NAME && kind == 5 {
+    return WinOpsError::InvalidInput("name contains a path separator")
+  }
+  if field == FIELD_SESSION {
+    return WinOpsError::InvalidInput(match kind {
+      6 => "a service session is already active"
+      4 => "service session generations exhausted"
+      _ => "service session handle is invalid or already finished"
+    })
+  }
   if field == FIELD_RECORD && kind == 4 {
     return WinOpsError::OsError(OS_INVALID_DATA, field_name(field) + " is too long (over 64 KiB of UTF-8)")
   }
@@ -513,6 +538,12 @@ fn stage_name(stage : Int64) -> String {
     "GetSystemDirectoryW"
   } else if stage == 43L {
     "GetCommandLineW"
+  } else if stage == 44L {
+    "Service Control Manager"
+  } else if stage == 45L {
+    "service dispatcher startup"
+  } else if stage == 46L {
+    "service status reporting"
   } else {
     "win_ops"
   }
@@ -1674,4 +1705,141 @@ pub fn set_default_dll_directories_system32() -> Result[Unit, WinOpsError] {
 /// separator). Off Windows `Err(Unsupported)`.
 pub fn system_directory() -> Result[String, WinOpsError] {
   string_call(fn(len : Ptr, st : Ptr, out : Ptr) -> Ptr { pion_win_ops_system_directory(len, st, out) }, "")
+}
+
+// Windows service control and hosting (v0.4).
+extern "C" fn pion_win_ops_ensure_managed_parent_dir(path : Ptr, len : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_service_install_or_update(
+  name : Ptr, len : Int64, display : Ptr, display_len : Int64, description : Ptr, desc_len : Int64,
+  bin : Ptr, bin_len : Int64, sddl : Ptr, sddl_len : Int64, demand : Int, out : Ptr,
+) -> Int
+extern "C" fn pion_win_ops_service_delete(name : Ptr, len : Int64, timeout : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_service_query_status(name : Ptr, len : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_service_start_and_wait(name : Ptr, len : Int64, timeout : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_service_session_start(name : Ptr, len : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_service_session_stop_requested(handle : Int64) -> Int
+extern "C" fn pion_win_ops_service_session_finish(handle : Int64, code : Int, out : Ptr) -> Int
+
+pub let MAX_SERVICE_NAME : Int = 256
+pub let SERVICE_STOPPED : Int = 1
+pub let SERVICE_START_PENDING : Int = 2
+pub let SERVICE_STOP_PENDING : Int = 3
+pub let SERVICE_RUNNING : Int = 4
+pub let SERVICE_CONTINUE_PENDING : Int = 5
+pub let SERVICE_PAUSE_PENDING : Int = 6
+pub let SERVICE_PAUSED : Int = 7
+
+/// Create a managed parent if missing, then check its security through one directory handle.
+pub fn ensure_managed_parent_dir(path : String) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_ensure_managed_parent_dir(str_data_ptr(path), path.length().to_int64(), outs)
+  let _ = path.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, path)
+}
+
+#derive(Eq)
+pub val struct ServiceConfig {
+  pub name : String
+  pub display_name : String
+  pub description : String
+  pub bin_path : String
+  pub dacl_sddl : String
+  pub demand_start : Bool
+}
+
+/// Install or reconfigure a LocalSystem service without stopping it. The caller supplies
+/// the complete command line, including any required quotes around the executable path.
+pub fn service_install_or_update(cfg : ServiceConfig) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_service_install_or_update(
+    str_data_ptr(cfg.name), cfg.name.length().to_int64(),
+    str_data_ptr(cfg.display_name), cfg.display_name.length().to_int64(),
+    str_data_ptr(cfg.description), cfg.description.length().to_int64(),
+    str_data_ptr(cfg.bin_path), cfg.bin_path.length().to_int64(),
+    str_data_ptr(cfg.dacl_sddl), cfg.dacl_sddl.length().to_int64(),
+    if cfg.demand_start { 1 } else { 0 }, outs,
+  )
+  let _ = cfg.name.length() + cfg.display_name.length() + cfg.description.length() + cfg.bin_path.length() + cfg.dacl_sddl.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, cfg.name)
+}
+
+/// Request stop, wait up to stop_timeout_ms (negative waits indefinitely), then mark for deletion.
+pub fn service_delete(name : String, stop_timeout_ms : Int64) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_service_delete(str_data_ptr(name), name.length().to_int64(), stop_timeout_ms, outs)
+  let _ = name.length()
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, name)
+}
+
+#derive(Eq)
+pub struct ServiceWaitResult {
+  pub state : Int
+  pub win32_exit_code : Int
+  pub service_exit_code : Int
+  pub completed : Bool
+}
+
+fn service_status(name : String, start : Bool, timeout : Int64) -> Result[ServiceWaitResult, WinOpsError] {
+  let outs = ptr_alloc(32L)
+  let st = if start {
+    pion_win_ops_service_start_and_wait(str_data_ptr(name), name.length().to_int64(), timeout, outs)
+  } else {
+    pion_win_ops_service_query_status(str_data_ptr(name), name.length().to_int64(), outs)
+  }
+  let _ = name.length()
+  if st != 0 {
+    let (code, stage) = take2(outs)
+    return Err(error_from(st, code, stage, name))
+  }
+  let value = ServiceWaitResult::{
+    state: ptr_read_i64(outs, 0L).to_int(),
+    win32_exit_code: ptr_read_i64(outs, 8L).to_int(),
+    service_exit_code: ptr_read_i64(outs, 16L).to_int(),
+    completed: ptr_read_i64(outs, 24L) != 0L,
+  }
+  ptr_free(outs)
+  Ok(value)
+}
+
+/// Read one status. Only SERVICE_STOPPED means completed.
+pub fn service_query_status(name : String) -> Result[ServiceWaitResult, WinOpsError] {
+  service_status(name, false, 0L)
+}
+
+/// Start or observe an active service. Zero queries once, negative waits indefinitely.
+/// On timeout the last observed status is returned with completed false.
+pub fn service_start_and_wait(name : String, timeout_ms : Int64) -> Result[ServiceWaitResult, WinOpsError] {
+  service_status(name, true, timeout_ms)
+}
+
+pub struct ServiceSession {
+  priv handle : Int64
+}
+
+/// Start the process's sole native SCM dispatcher. Call finish once after work ends.
+pub fn ServiceSession::start(name : String) -> Result[ServiceSession, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_service_session_start(str_data_ptr(name), name.length().to_int64(), outs)
+  let _ = name.length()
+  let (v, stage) = take2(outs)
+  if st != 0 {
+    return Err(error_from(st, v, stage, name))
+  }
+  Ok(ServiceSession::{ handle: v })
+}
+
+/// True after STOP or SHUTDOWN while the session is live.
+pub fn ServiceSession::stop_requested(self : ServiceSession) -> Bool {
+  pion_win_ops_service_session_stop_requested(self.handle) != 0
+}
+
+/// Drain readers, report the exit code and join the native dispatcher.
+pub fn ServiceSession::finish(self : ServiceSession, service_exit_code : Int) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = pion_win_ops_service_session_finish(self.handle, service_exit_code, outs)
+  let (code, stage) = take2(outs)
+  unit_result(st, code, stage, "")
 }

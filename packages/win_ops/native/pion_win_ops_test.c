@@ -1132,6 +1132,18 @@ static void test_acl(void) {
     const int32_t MANAGED = PION_WIN_OPS_POLICY_MANAGED_PARENT;
     const int32_t policies[3] = {ADMIN, READ, MANAGED};
 
+    pion_win_ops_ace_info_t parent[] = {
+        {"S-1-5-18", PION_WIN_OPS_ACE_ALLOWED, OI_CI, 0x1F01FF},
+        {"S-1-5-32-544", PION_WIN_OPS_ACE_ALLOWED, OI_CI, 0x1F01FF},
+        {AUTH_USERS, PION_WIN_OPS_ACE_ALLOWED, 0, 0x1200af},
+        {CREATOR, PION_WIN_OPS_ACE_ALLOWED, OI_CI | IO, 0x1F01FF},
+    };
+    CHECK_EQ(acl("S-1-5-32-544", parent, 4, MANAGED), 0);
+    parent[2].mask = 0x1200af | 0x40; // FILE_DELETE_CHILD
+    CHECK_EQ(acl("S-1-5-32-544", parent, 4, MANAGED), PION_WIN_OPS_ACL_NON_ADMIN_MASK);
+    parent[2].mask = 0x1200af | 0x10000; // DELETE
+    CHECK_EQ(acl("S-1-5-32-544", parent, 4, MANAGED), PION_WIN_OPS_ACL_NON_ADMIN_MASK);
+
     // What `ensure_admin_only_dir` creates passes every policy.
     const pion_win_ops_ace_info_t admin_only[] = {
         {"S-1-5-18", PION_WIN_OPS_ACE_ALLOWED, OI_CI, 0x1F01FF},
@@ -2151,7 +2163,112 @@ static void test_threads(void) {
     CHECK_EQ(failures, 0);
 }
 
+static void test_service_inputs(void) {
+    int64_t out[4];
+    const uint8_t n[] = "svc";
+    const uint8_t bad[] = "s/x";
+    CHECK_EQ(pion_win_ops_check_service_name(n, 3), 0);
+    CHECK_EQ(pion_win_ops_check_service_name(NULL, 0), PION_WIN_OPS_BAD_EMPTY);
+    CHECK_EQ(pion_win_ops_check_service_name((const uint8_t *)"\\", 1), PION_WIN_OPS_BAD_FORMAT);
+    CHECK_EQ(pion_win_ops_service_delete(bad, 3, -1, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_win_ops_service_start_and_wait(bad, 3, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_win_ops_service_query_status(bad, 3, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_win_ops_service_session_start(bad, 3, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_win_ops_service_install_or_update(n, 3, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 1, out),
+             PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_win_ops_ensure_managed_parent_dir(NULL, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+#if !defined(_WIN32)
+    CHECK_EQ(pion_win_ops_service_delete(n, 3, -1, out), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_service_start_and_wait(n, 3, 0, out), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_service_query_status(n, 3, out), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_service_session_start(n, 3, out), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_service_install_or_update(n, 3, NULL, 0, NULL, 0, n, 3, NULL, 0, 1, out),
+             PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_ensure_managed_parent_dir(n, 3, out), PION_WIN_OPS_E_UNSUPPORTED);
+#endif
+}
+
+#if defined(PION_WIN_OPS_TESTING) && !defined(_WIN32)
+typedef struct {
+    int64_t handle;
+    int ready, go;
+} session_race_t;
+
+static void *session_racer(void *arg) {
+    session_race_t *r = arg;
+    __atomic_add_fetch(&r->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&r->go, __ATOMIC_ACQUIRE)) {}
+    for (int i = 0; i < 500; ++i) {
+        pion_win_ops_service_session_stop_requested(r->handle);
+        pion_win_ops_test_service_control(1);
+    }
+    return NULL;
+}
+
+static void test_service_session(void) {
+    int64_t out[2], stale = 0;
+    CHECK_EQ(pion_win_ops_test_service_start(1063, out), PION_WIN_OPS_E_OS);
+    CHECK_EQ(out[0], 1063);
+    for (int i = 0; i < 18; ++i) {
+        CHECK_EQ(pion_win_ops_test_service_start(0, out), 0);
+        int64_t h = out[0];
+        CHECK(h > 0 && h != stale);
+        CHECK_EQ(pion_win_ops_test_service_start(0, out), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(pion_win_ops_service_session_finish(stale, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK_EQ(pion_win_ops_service_session_finish(h ^ 1, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+        CHECK(!pion_win_ops_service_session_stop_requested(h));
+        CHECK_EQ(pion_win_ops_test_service_control(4), 0);
+        CHECK_EQ(pion_win_ops_test_service_control(99), 120);
+        CHECK(!pion_win_ops_service_session_stop_requested(h));
+        if (i < 2) {
+            CHECK_EQ(pion_win_ops_test_service_control(i ? 5 : 1), 0);
+            CHECK_EQ(pion_win_ops_test_service_control(1), 0);
+            CHECK(pion_win_ops_service_session_stop_requested(h));
+            CHECK(!pion_win_ops_service_session_stop_requested(stale));
+            CHECK_EQ(pion_win_ops_service_session_finish(h, -i, out), 0);
+        } else {
+            session_race_t r = {h, 0, 0};
+            pthread_t threads[2];
+            for (int j = 0; j < 2; ++j) {
+                CHECK_EQ(pthread_create(&threads[j], NULL, session_racer, &r), 0);
+            }
+            while (__atomic_load_n(&r.ready, __ATOMIC_ACQUIRE) < 2) {}
+            __atomic_store_n(&r.go, 1, __ATOMIC_RELEASE);
+            CHECK_EQ(pion_win_ops_service_session_finish(h, -i, out), 0);
+            for (int j = 0; j < 2; ++j) {
+                CHECK_EQ(pthread_join(threads[j], NULL), 0);
+            }
+        }
+        pion_win_ops_test_service_report_t reports[3];
+        int count = pion_win_ops_test_service_reports(reports);
+        CHECK(count == 3 || (i >= 2 && count == 2));
+        CHECK_EQ(reports[0].state, 4);
+        CHECK_EQ(reports[0].accepted, 5);
+        // A finish that wins the race can go straight from RUNNING to STOPPED.
+        CHECK(count == 2 || (reports[1].state == 3 && reports[1].hint == 15000 &&
+                             reports[1].checkpoint == 1 && reports[1].accepted == 0));
+        pion_win_ops_test_service_report_t last = reports[count == 2 ? 1 : 2];
+        CHECK_EQ(last.state, 1);
+        CHECK_EQ(last.accepted, 0);
+        CHECK_EQ(last.win32, i ? 1066 : 0);
+        CHECK_EQ(last.code, (uint32_t)-i);
+        CHECK(!pion_win_ops_service_session_stop_requested(h));
+        CHECK_EQ(pion_win_ops_service_session_finish(h, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+        stale = h;
+    }
+    pion_win_ops_test_service_last_generation();
+    CHECK_EQ(pion_win_ops_test_service_start(0, out), 0);
+    CHECK_EQ(out[0] >> 16, (INT64_MAX >> 16));
+    CHECK_EQ(pion_win_ops_service_session_finish(out[0], 0, out), 0);
+    CHECK_EQ(pion_win_ops_test_service_start(0, out), PION_WIN_OPS_E_INVALID_INPUT);
+}
+#endif
+
 int main(void) {
+    test_service_inputs();
+#if defined(PION_WIN_OPS_TESTING) && !defined(_WIN32)
+    test_service_session();
+#endif
     test_sha();
     test_utf();
     test_quote();

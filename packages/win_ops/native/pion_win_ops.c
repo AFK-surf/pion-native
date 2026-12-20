@@ -6,7 +6,7 @@
 // notification and waiting for a process by id; v0.3.0 adds the raw command line, `CreateProcessW`
 // with a verbatim command line, `.lnk` shortcuts (COM, balanced STA), `ShellExecuteW` open, error
 // message boxes, the DLL search order and the system directory. Every buffer is owned by exactly one call; the
-// only global mutable state is the named mutex handle table (`g_table_lock`, Windows and C test
+// global handle tables cover named mutexes and one SCM session (`g_table_lock`, Windows and C test
 // builds only).
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
@@ -2188,13 +2188,16 @@ int32_t pion_win_ops_verify_path_security(const uint8_t *path, int64_t path_len,
 #endif
 }
 
-int32_t pion_win_ops_ensure_admin_only_dir(const uint8_t *path, int64_t path_len, int64_t *out) {
+static int32_t ensure_dir_with_sddl(const uint8_t *path, int64_t path_len, const wchar_t *sddl,
+                                    int32_t policy, int64_t *out) {
     clear_out(out);
     int32_t kind = pion_win_ops_check_text(path, path_len, 1, PION_WIN_OPS_MAX_UTF16);
     if (kind != 0) {
         return refuse(out, PION_WIN_OPS_FIELD_PATH, kind);
     }
 #if !defined(_WIN32)
+    (void)sddl;
+    (void)policy;
     return PION_WIN_OPS_E_UNSUPPORTED;
 #else
     wchar_t *w = wide(path, path_len);
@@ -2203,8 +2206,7 @@ int32_t pion_win_ops_ensure_admin_only_dir(const uint8_t *path, int64_t path_len
     }
     PSECURITY_DESCRIPTOR sd = NULL;
     int32_t st = PION_WIN_OPS_OK;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
-                                                              SDDL_REVISION_1, &sd, NULL)) {
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) {
         st = os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_SECURITY_DESCRIPTOR);
         goto done;
     }
@@ -2220,8 +2222,8 @@ int32_t pion_win_ops_ensure_admin_only_dir(const uint8_t *path, int64_t path_len
             goto done;
         }
     }
-    // Created or already there: never trusted without the same check `verify_admin_only_dir` runs.
-    st = path_security(w, 1, PION_WIN_OPS_POLICY_ADMIN_ONLY, out);
+    // Created or already there: never trusted without checking the selected policy.
+    st = path_security(w, 1, policy, out);
 done:
     if (sd != NULL) {
         LocalFree(sd);
@@ -2229,6 +2231,16 @@ done:
     free(w);
     return st;
 #endif
+}
+
+int32_t pion_win_ops_ensure_admin_only_dir(const uint8_t *path, int64_t path_len, int64_t *out) {
+    return ensure_dir_with_sddl(path, path_len, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+                                PION_WIN_OPS_POLICY_ADMIN_ONLY, out);
+}
+
+int32_t pion_win_ops_ensure_managed_parent_dir(const uint8_t *path, int64_t path_len, int64_t *out) {
+    return ensure_dir_with_sddl(path, path_len, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;AU)(A;OICIIO;FA;;;CO)",
+                                PION_WIN_OPS_POLICY_MANAGED_PARENT, out);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3367,5 +3379,482 @@ uint8_t *pion_win_ops_system_directory(int64_t *out_len, int32_t *out_status, in
     }
     *out_status = os_fail(out, ERROR_INSUFFICIENT_BUFFER, PION_WIN_OPS_STAGE_SYSTEM_DIRECTORY);
     return NULL;
+#endif
+}
+
+// Service Control Manager. Complete the portable checks before allocating or entering Win32.
+int32_t pion_win_ops_check_service_name(const uint8_t *name, int64_t len) {
+    int32_t kind = pion_win_ops_check_text(name, len, 1, PION_WIN_OPS_MAX_SERVICE_NAME);
+    if (kind) return kind;
+    return memchr(name, '/', (size_t)len) || memchr(name, '\\', (size_t)len) ? PION_WIN_OPS_BAD_FORMAT : 0;
+}
+
+static int32_t service_name(const uint8_t *name, int64_t len, int64_t *out) {
+    clear_out(out);
+    int32_t kind = pion_win_ops_check_service_name(name, len);
+    return kind ? refuse(out, PION_WIN_OPS_FIELD_SERVICE_NAME, kind) : 0;
+}
+
+#if defined(_WIN32) || defined(PION_WIN_OPS_TESTING)
+static int32_t service_error(int64_t *out, uint32_t err, int32_t stage) {
+    out[0] = err;
+    out[1] = stage;
+    return PION_WIN_OPS_E_OS;
+}
+#endif
+
+int32_t pion_win_ops_service_install_or_update(const uint8_t *name, int64_t len, const uint8_t *display,
+                                              int64_t display_len, const uint8_t *description, int64_t desc_len,
+                                              const uint8_t *bin, int64_t bin_len, const uint8_t *sddl,
+                                              int64_t sddl_len, int32_t demand, int64_t *out) {
+    if (service_name(name, len, out) ||
+        check_field(display, display_len, 0, PION_WIN_OPS_MAX_SERVICE_NAME, PION_WIN_OPS_FIELD_DISPLAY_NAME, out) ||
+        check_field(bin, bin_len, 1, PION_WIN_OPS_MAX_CMDLINE, PION_WIN_OPS_FIELD_BIN_PATH, out) ||
+        check_field(description, desc_len, 0, PION_WIN_OPS_MAX_UTF16, PION_WIN_OPS_FIELD_DESCRIPTION, out) ||
+        check_field(sddl, sddl_len, 0, PION_WIN_OPS_MAX_UTF16, PION_WIN_OPS_FIELD_DACL_SDDL, out)) {
+        return PION_WIN_OPS_E_INVALID_INPUT;
+    }
+#if !defined(_WIN32)
+    (void)demand;
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *n = wide(name, len), *b = wide(bin, bin_len);
+    wchar_t *d = display_len ? wide(display, display_len) : NULL;
+    wchar_t *acl = sddl_len ? wide(sddl, sddl_len) : NULL;
+    SERVICE_DESCRIPTIONW desc = {desc_len ? wide(description, desc_len) : NULL};
+    PSECURITY_DESCRIPTOR sd = NULL;
+    SC_HANDLE scm = NULL, svc = NULL;
+    DWORD start = demand ? SERVICE_DEMAND_START : SERVICE_AUTO_START;
+    int created = 0;
+    int32_t st = PION_WIN_OPS_E_NOMEM;
+    if (!n || !b || (display_len && !d) || (desc_len && !desc.lpDescription) || (sddl_len && !acl)) goto done;
+    if (acl) {
+        PACL dacl = NULL;
+        BOOL present, defaulted;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, SDDL_REVISION_1, &sd, NULL) ||
+            !GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || !dacl) {
+            st = refuse(out, PION_WIN_OPS_FIELD_DACL_SDDL, PION_WIN_OPS_BAD_FORMAT);
+            goto done;
+        }
+    }
+    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+    if (!scm) goto failed;
+    svc = CreateServiceW(scm, n, d, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, start, SERVICE_ERROR_NORMAL,
+                         b, NULL, NULL, NULL, NULL, NULL);
+    if (svc) {
+        created = 1;
+        if (sd && !SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, sd)) goto failed;
+    } else {
+        if (GetLastError() != ERROR_SERVICE_EXISTS) goto failed;
+        svc = OpenServiceW(scm, n, SERVICE_CHANGE_CONFIG | (sd ? WRITE_DAC : 0));
+        if (!svc || !ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, start, SERVICE_ERROR_NORMAL,
+                                           b, NULL, NULL, NULL, L"LocalSystem", L"", d)) goto failed;
+    }
+    if (desc.lpDescription && !ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc)) goto failed;
+    if (!created && sd && !SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, sd)) goto failed;
+    st = PION_WIN_OPS_OK;
+    goto done;
+failed:
+    st = service_error(out, GetLastError(), PION_WIN_OPS_STAGE_SCM);
+    if (created && !DeleteService(svc)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_SERVICE_MARKED_FOR_DELETE) st = service_error(out, err, PION_WIN_OPS_STAGE_SCM);
+    }
+done:
+    if (svc) CloseServiceHandle(svc);
+    if (scm) CloseServiceHandle(scm);
+    if (sd) LocalFree(sd);
+    free(n);
+    free(d);
+    free(b);
+    free(acl);
+    free(desc.lpDescription);
+    return st;
+#endif
+}
+
+typedef enum { SVC_QUERY, SVC_START, SVC_DELETE } svc_op_t;
+
+#if defined(_WIN32)
+static DWORD service_poll(SC_HANDLE svc, svc_op_t op, int64_t timeout, int64_t *out) {
+    if (op == SVC_START && !StartServiceW(svc, 0, NULL)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_SERVICE_ALREADY_RUNNING) return err;
+    }
+    ULONGLONG begin = GetTickCount64();
+    int send_stop = op == SVC_DELETE;
+    for (;;) {
+        SERVICE_STATUS_PROCESS s;
+        DWORD bytes;
+        if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&s, sizeof s, &bytes)) return GetLastError();
+        if (op != SVC_DELETE) {
+            out[0] = (int32_t)s.dwCurrentState;
+            out[1] = (int32_t)s.dwWin32ExitCode;
+            out[2] = (int32_t)s.dwServiceSpecificExitCode;
+            out[3] = s.dwCurrentState == SERVICE_STOPPED;
+        }
+        if (s.dwCurrentState == SERVICE_STOPPED || op == SVC_QUERY) break;
+        if (send_stop && s.dwCurrentState != SERVICE_STOP_PENDING) {
+            SERVICE_STATUS ss;
+            if (ControlService(svc, SERVICE_CONTROL_STOP, &ss)) {
+                send_stop = 0;
+            } else {
+                DWORD err = GetLastError();
+                if (err == ERROR_SERVICE_NOT_ACTIVE) break;
+                if (err != ERROR_SERVICE_CANNOT_ACCEPT_CTRL) return err;
+            }
+        }
+        DWORD slice = 50;
+        if (timeout >= 0) {
+            ULONGLONG elapsed = GetTickCount64() - begin;
+            if (elapsed >= (ULONGLONG)timeout) break;
+            ULONGLONG left = (ULONGLONG)timeout - elapsed;
+            if (left < slice) slice = (DWORD)left;
+        }
+        Sleep(slice);
+    }
+    if (op == SVC_DELETE && !DeleteService(svc)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_SERVICE_MARKED_FOR_DELETE) return err;
+    }
+    return 0;
+}
+#endif
+
+static int32_t service_action(const uint8_t *name, int64_t len, svc_op_t op, int64_t timeout, int64_t *out) {
+    int32_t st = service_name(name, len, out);
+    if (st) return st;
+#if !defined(_WIN32)
+    (void)op;
+    (void)timeout;
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *n = wide(name, len);
+    if (!n) return PION_WIN_OPS_E_NOMEM;
+    DWORD access = SERVICE_QUERY_STATUS;
+    if (op == SVC_DELETE) access |= DELETE | SERVICE_STOP;
+    if (op == SVC_START) access |= SERVICE_START;
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    SC_HANDLE svc = scm ? OpenServiceW(scm, n, access) : NULL;
+    DWORD err = svc ? service_poll(svc, op, timeout, out) : GetLastError();
+    if (svc) CloseServiceHandle(svc);
+    if (scm) CloseServiceHandle(scm);
+    free(n);
+    if (err == ERROR_SERVICE_DOES_NOT_EXIST) return PION_WIN_OPS_E_NOT_FOUND;
+    if (op == SVC_DELETE && err == ERROR_SERVICE_MARKED_FOR_DELETE) return 0;
+    return err ? service_error(out, err, PION_WIN_OPS_STAGE_SCM) : 0;
+#endif
+}
+
+int32_t pion_win_ops_service_query_status(const uint8_t *name, int64_t len, int64_t *out) {
+    return service_action(name, len, SVC_QUERY, 0, out);
+}
+
+int32_t pion_win_ops_service_start_and_wait(const uint8_t *name, int64_t len, int64_t timeout, int64_t *out) {
+    return service_action(name, len, SVC_START, timeout, out);
+}
+
+int32_t pion_win_ops_service_delete(const uint8_t *name, int64_t len, int64_t timeout, int64_t *out) {
+    return service_action(name, len, SVC_DELETE, timeout, out);
+}
+
+// One dispatcher per process. Reserve a slot number outside the named mutex range.
+// Under g_table_lock, busy covers startup through join. The atomic word is zero until
+// startup succeeds, so even a guessed handle cannot finish a half-built session.
+#if defined(_WIN32) || defined(PION_WIN_OPS_TESTING)
+#define SVC_SLOT 0xffffu
+static uint64_t svc_generation;
+static int svc_busy;
+static volatile uint64_t svc_word, svc_stop;
+static mx_lock_t svc_status_lock = MX_LOCK_INIT;
+
+#if defined(_WIN32)
+static HANDLE ev_started, ev_done, svc_thread;
+static wchar_t *svc_name;
+static SERVICE_STATUS_HANDLE svc_status;
+#else
+enum {
+    SERVICE_RUNNING = 4, SERVICE_STOP_PENDING = 3, SERVICE_STOPPED = 1,
+    SERVICE_CONTROL_STOP = 1, SERVICE_CONTROL_SHUTDOWN = 5, SERVICE_CONTROL_INTERROGATE = 4,
+    SERVICE_ACCEPT_STOP = 1, SERVICE_ACCEPT_SHUTDOWN = 4,
+    ERROR_SERVICE_SPECIFIC_ERROR = 1066, ERROR_CALL_NOT_IMPLEMENTED = 120
+};
+static pthread_t svc_thread;
+static mx_cond_t svc_changed = MX_COND_INIT;
+static int fake_done, fake_failure, report_count;
+static pion_win_ops_test_service_report_t history[3];
+#endif
+static uint32_t current_state, dispatcher_err, start_err, finish_err, exit_code;
+static int started_ok;
+
+// Caller holds svc_status_lock. The fake records exactly the fields sent by ServiceMain.
+static uint32_t svc_report(uint32_t state) {
+    uint32_t accepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
+    uint32_t pending = state == SERVICE_STOP_PENDING;
+    uint32_t code = state == SERVICE_STOPPED ? exit_code : 0;
+    uint32_t win32 = code ? ERROR_SERVICE_SPECIFIC_ERROR : 0;
+    current_state = state;
+#if defined(_WIN32)
+    SERVICE_STATUS status = {SERVICE_WIN32_OWN_PROCESS, state, accepted, win32, code, pending, pending ? 15000 : 0};
+    return SetServiceStatus(svc_status, &status) ? 0 : GetLastError();
+#else
+    if (report_count < 3) {
+        history[report_count] = (pion_win_ops_test_service_report_t){
+            state, accepted, pending ? 15000u : 0u, pending, win32, code};
+    }
+    report_count++;
+    return 0;
+#endif
+}
+
+static uint32_t svc_control(uint32_t control) {
+    if (control == SERVICE_CONTROL_INTERROGATE) return 0;
+    if (control != SERVICE_CONTROL_STOP && control != SERVICE_CONTROL_SHUTDOWN) return ERROR_CALL_NOT_IMPLEMENTED;
+    mx_store(&svc_stop, 1);
+    mx_lock(&svc_status_lock);
+    if (current_state != SERVICE_STOPPED && current_state != SERVICE_STOP_PENDING) {
+        svc_report(SERVICE_STOP_PENDING);
+    }
+    mx_unlock(&svc_status_lock);
+    return 0;
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI ctrl_handler(DWORD control, DWORD type, void *data, void *context) {
+    (void)type;
+    (void)data;
+    (void)context;
+    return svc_control(control);
+}
+
+static void WINAPI service_main(DWORD argc, LPWSTR *argv) {
+    (void)argc;
+    (void)argv;
+    mx_lock(&svc_status_lock);
+    svc_status = RegisterServiceCtrlHandlerExW(svc_name, ctrl_handler, NULL);
+    start_err = svc_status ? svc_report(SERVICE_RUNNING) : GetLastError();
+    started_ok = start_err == 0;
+    if (!started_ok && svc_status) {
+        exit_code = start_err;
+        svc_report(SERVICE_STOPPED);
+    }
+    int running = started_ok;
+    SetEvent(ev_started);
+    mx_unlock(&svc_status_lock);
+    if (!running) return;
+    WaitForSingleObject(ev_done, INFINITE);
+    mx_lock(&svc_status_lock);
+    finish_err = svc_report(SERVICE_STOPPED);
+    mx_unlock(&svc_status_lock);
+}
+
+static DWORD WINAPI svc_dispatch(void *unused) {
+    (void)unused;
+    SERVICE_TABLE_ENTRYW table[] = {{svc_name, service_main}, {NULL, NULL}};
+    if (!StartServiceCtrlDispatcherW(table)) dispatcher_err = GetLastError();
+    return 0;
+}
+
+static void svc_join(void) {
+    if (svc_thread) {
+        WaitForSingleObject(svc_thread, INFINITE);
+        CloseHandle(svc_thread);
+        // STOPPED can release the dispatcher while ServiceMain still holds this lock.
+        mx_lock(&svc_status_lock);
+        mx_unlock(&svc_status_lock);
+    }
+    if (ev_started) CloseHandle(ev_started);
+    if (ev_done) CloseHandle(ev_done);
+    free(svc_name);
+    svc_thread = ev_started = ev_done = NULL;
+    svc_name = NULL;
+}
+
+static uint32_t svc_launch(void) {
+    ev_started = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ev_started) return GetLastError();
+    ev_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ev_done) return GetLastError();
+    svc_thread = CreateThread(NULL, 0, svc_dispatch, NULL, 0, NULL);
+    if (!svc_thread) return GetLastError();
+    HANDLE waiters[] = {ev_started, svc_thread};
+    DWORD result = WaitForMultipleObjects(2, waiters, FALSE, INFINITE);
+    if (result == WAIT_OBJECT_0) return started_ok ? 0 : start_err;
+    if (result == WAIT_OBJECT_0 + 1) return dispatcher_err ? dispatcher_err : ERROR_SERVICE_NOT_ACTIVE;
+    DWORD err = GetLastError();
+    SetEvent(ev_done);
+    return err;
+}
+#else
+static void *svc_dispatch(void *unused) {
+    (void)unused;
+    mx_lock(&svc_status_lock);
+    if (fake_failure) {
+        dispatcher_err = (uint32_t)fake_failure;
+    } else {
+        svc_report(SERVICE_RUNNING);
+        started_ok = 1;
+    }
+    mx_cond_broadcast(&svc_changed);
+    if (started_ok) {
+        while (!fake_done) mx_cond_wait(&svc_changed, &svc_status_lock);
+        finish_err = svc_report(SERVICE_STOPPED);
+    }
+    mx_unlock(&svc_status_lock);
+    return NULL;
+}
+
+static uint32_t svc_launch(void) {
+    fake_done = report_count = 0;
+    int err = pthread_create(&svc_thread, NULL, svc_dispatch, NULL);
+    if (err) return (uint32_t)err;
+    mx_lock(&svc_status_lock);
+    while (!started_ok && !dispatcher_err) mx_cond_wait(&svc_changed, &svc_status_lock);
+    mx_unlock(&svc_status_lock);
+    if (dispatcher_err) pthread_join(svc_thread, NULL);
+    return dispatcher_err;
+}
+
+int32_t pion_win_ops_test_service_control(uint32_t control) {
+    return (int32_t)svc_control(control);
+}
+
+int32_t pion_win_ops_test_service_reports(pion_win_ops_test_service_report_t reports[3]) {
+    mx_lock(&svc_status_lock);
+    memcpy(reports, history, sizeof history);
+    int count = report_count;
+    mx_unlock(&svc_status_lock);
+    return count;
+}
+
+void pion_win_ops_test_service_last_generation(void) {
+    mx_lock(&g_table_lock);
+    if (!svc_busy) svc_generation = MX_MAX_GEN - 1;
+    mx_unlock(&g_table_lock);
+}
+#endif
+
+static void svc_release(void) {
+    mx_lock(&g_table_lock);
+    mx_store(&svc_word, 0);
+    svc_busy = 0;
+    mx_unlock(&g_table_lock);
+}
+
+static int32_t svc_begin(const uint8_t *name, int64_t len, int failure, int64_t *out) {
+    mx_lock(&g_table_lock);
+    if (svc_busy || svc_generation == MX_MAX_GEN) {
+        int kind = svc_busy ? PION_WIN_OPS_BAD_RANGE : PION_WIN_OPS_BAD_TOO_LONG;
+        mx_unlock(&g_table_lock);
+        return refuse(out, PION_WIN_OPS_FIELD_SESSION, kind);
+    }
+    svc_busy = 1;
+    uint64_t gen = ++svc_generation;
+    mx_unlock(&g_table_lock);
+
+    mx_store(&svc_stop, 0);
+    started_ok = 0;
+    dispatcher_err = start_err = finish_err = exit_code = 0;
+    current_state = SERVICE_STOPPED;
+#if defined(_WIN32)
+    (void)failure;
+    svc_name = wide(name, len);
+    if (!svc_name) {
+        svc_release();
+        return PION_WIN_OPS_E_NOMEM;
+    }
+#else
+    (void)name;
+    (void)len;
+    fake_failure = failure;
+#endif
+    uint32_t err = svc_launch();
+    if (err) {
+#if defined(_WIN32)
+        svc_join();
+#endif
+        svc_release();
+        return service_error(out, err, PION_WIN_OPS_STAGE_SERVICE_DISPATCH);
+    }
+    out[0] = (int64_t)((gen << 16) | SVC_SLOT);
+    mx_store(&svc_word, gen << MX_GEN_SHIFT);
+    return 0;
+}
+
+#if !defined(_WIN32)
+int32_t pion_win_ops_test_service_start(int32_t failure, int64_t *out) {
+    clear_out(out);
+    return svc_begin(NULL, 0, failure, out);
+}
+#endif
+
+static int svc_claim(int64_t handle, int closing) {
+    uint64_t gen = (uint64_t)handle >> 16;
+    if (handle <= 0 || !gen || (handle & 0xffff) != SVC_SLOT) return 0;
+    uint64_t word = mx_load(&svc_word);
+    while ((word >> MX_GEN_SHIFT) == gen && !(word & MX_CLOSING)) {
+        if (!closing && (word & MX_INFLIGHT) == MX_INFLIGHT) return 0;
+        if (mx_cas(&svc_word, &word, closing ? word | MX_CLOSING : word + 1)) return 1;
+    }
+    return 0;
+}
+#endif
+
+int32_t pion_win_ops_service_session_start(const uint8_t *name, int64_t len, int64_t *out) {
+    int32_t st = service_name(name, len, out);
+    if (st) return st;
+#if defined(_WIN32)
+    return svc_begin(name, len, 0, out);
+#else
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#endif
+}
+
+int32_t pion_win_ops_service_session_stop_requested(int64_t handle) {
+#if defined(_WIN32) || defined(PION_WIN_OPS_TESTING)
+    if (!svc_claim(handle, 0)) return 0;
+    int requested = (int)mx_load(&svc_stop);
+    uint64_t prev = mx_fetch_sub(&svc_word, 1);
+    if ((prev & MX_CLOSING) && (prev & MX_INFLIGHT) == 1) {
+        mx_lock(&g_table_lock);
+        mx_cond_broadcast(&g_table_cond);
+        mx_unlock(&g_table_lock);
+    }
+    return requested;
+#else
+    (void)handle;
+    return 0;
+#endif
+}
+
+int32_t pion_win_ops_service_session_finish(int64_t handle, int32_t code, int64_t *out) {
+    clear_out(out);
+#if defined(_WIN32) || defined(PION_WIN_OPS_TESTING)
+    mx_lock(&g_table_lock);
+    if (!svc_claim(handle, 1)) {
+        mx_unlock(&g_table_lock);
+        return refuse(out, PION_WIN_OPS_FIELD_SESSION, PION_WIN_OPS_BAD_FORMAT);
+    }
+    while (mx_load(&svc_word) & MX_INFLIGHT) mx_cond_wait(&g_table_cond, &g_table_lock);
+    mx_unlock(&g_table_lock);
+    mx_lock(&svc_status_lock);
+    exit_code = (uint32_t)code;
+#if defined(_WIN32)
+    SetEvent(ev_done);
+    mx_unlock(&svc_status_lock);
+    svc_join();
+#else
+    fake_done = 1;
+    mx_cond_broadcast(&svc_changed);
+    mx_unlock(&svc_status_lock);
+    pthread_join(svc_thread, NULL);
+#endif
+    uint32_t err = finish_err ? finish_err : dispatcher_err;
+    svc_release();
+    return err ? service_error(out, err, PION_WIN_OPS_STAGE_SERVICE_STATUS) : 0;
+#else
+    (void)handle;
+    (void)code;
+    return refuse(out, PION_WIN_OPS_FIELD_SESSION, PION_WIN_OPS_BAD_FORMAT);
 #endif
 }

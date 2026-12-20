@@ -325,6 +325,26 @@ fn v2_check(t : Int, it : Int, windows : Bool) -> Bool {
   }
 }
 
+fn v4_check(windows : Bool) -> Bool {
+  let e = invalid("name contains a path separator")
+  if !expect_err(win_ops::ServiceSession::start("a/b"), e) ||
+  !expect_err(win_ops::service_delete("a\\b", 0L), e) ||
+  !expect_err(win_ops::ensure_managed_parent_dir(""), invalid("path is empty")) {
+    return false
+  }
+  if windows {
+    return true
+  }
+  let u = win_ops::WinOpsError::Unsupported
+  let cfg = win_ops::ServiceConfig::{ name: "s", display_name: "", description: "", bin_path: "a", dacl_sddl: "", demand_start: false }
+  expect_err(win_ops::service_install_or_update(cfg), u) &&
+  expect_err(win_ops::service_query_status("s"), u) &&
+  expect_err(win_ops::service_start_and_wait("s", -1L), u) &&
+  expect_err(win_ops::service_delete("s", 1L), u) &&
+  expect_err(win_ops::ServiceSession::start("s"), u) &&
+  expect_err(win_ops::ensure_managed_parent_dir("x"), u)
+}
+
 pub fn main(world : World) -> Int {
   let windows = win_ops::is_supported()
   let bad = AtomicInt::new(0)
@@ -332,6 +352,7 @@ pub fn main(world : World) -> Int {
   let refused = AtomicInt::new(0)
   let v2 = AtomicInt::new(0)
   let v3 = AtomicInt::new(0)
+  let v4 = AtomicInt::new(0)
   let v31 = AtomicInt::new(0)
   scope(world, fn(sc : Scope) -> Unit {
     for t in 0..<THREADS {
@@ -389,6 +410,11 @@ pub fn main(world : World) -> Int {
           } else {
             let _ = bad.fetch_add(1)
           }
+          if v4_check(windows) {
+            let _ = v4.fetch_add(1)
+          } else {
+            let _ = bad.fetch_add(1)
+          }
           if v31_check(t, it, windows) {
             let _ = v31.fetch_add(1)
           } else {
@@ -402,12 +428,12 @@ pub fn main(world : World) -> Int {
     world,
     "win_ops e2e/threads: " + THREADS.to_string() + " threads, quoted round trips " + quoted.load().to_string() +
     ", expected refusals " + refused.load().to_string() + ", v0.2 checks " + v2.load().to_string() + ", v0.3 checks " +
-    v3.load().to_string() + ", v0.3.1 checks " + v31.load().to_string() + ", bad " +
+    v3.load().to_string() + ", v0.3.1 checks " + v31.load().to_string() + ", v0.4 checks " + v4.load().to_string() + ", bad " +
     bad.load().to_string() + " (windows: " +
     windows.to_string() + ")",
   )
   if bad.load() == 0 && quoted.load() == THREADS * ITERS && refused.load() == THREADS * ITERS &&
-  v2.load() == THREADS * ITERS && v3.load() == THREADS * ITERS && v31.load() == THREADS * ITERS {
+  v2.load() == THREADS * ITERS && v3.load() == THREADS * ITERS && v31.load() == THREADS * ITERS && v4.load() == THREADS * ITERS {
     0
   } else {
     1

@@ -129,7 +129,9 @@ fn SeepHostHandle::send_cmd(self : SeepHostHandle, w : World, cmd : HostCommand)
     return false
   }
   self.cmds.send(cmd)
-  let _ = net::waker_wake(w, self.waker)
+  if !net::waker_wake(w, self.waker) {
+    return false
+  }
   true
 }
 
@@ -1121,9 +1123,25 @@ pub fn run_seep_host_with_config(
       return
     }
   }
-  let _ = net::poller_attach_waker(w, poller, waker)
-  if listen_fd >= 0 {
-    let _ = net::poller_add(w, poller, listen_fd, net::EV_READ)
+  if !net::poller_attach_waker(w, poller, waker) {
+    handle.stopped.store(1)
+    drain_pending_cmds_closed(cmds)
+    handle.notifs.close()
+    if listen_fd >= 0 {
+      tcp_close(w, listen_fd)
+    }
+    net::waker_close_unattached(w, waker)
+    net::poller_close(w, poller)
+    return
+  }
+  if listen_fd >= 0 && !net::poller_add(w, poller, listen_fd, net::EV_READ) {
+    handle.stopped.store(1)
+    drain_pending_cmds_closed(cmds)
+    handle.notifs.close()
+    tcp_close(w, listen_fd)
+    net::waker_close(w, poller, waker)
+    net::poller_close(w, poller)
+    return
   }
   let streams : Map[Int, HostStream] = Map::new()
   let fd_to_id : Map[Int, Int] = Map::new()

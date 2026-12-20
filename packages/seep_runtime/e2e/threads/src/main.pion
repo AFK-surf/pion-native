@@ -3778,6 +3778,89 @@ fn test_wait_ready_ok_and_init_failure(w : World) -> Unit {
   io_println(w, "ok   E2E-18: SeepHostHandle::wait_ready returns Ok(()) when ready and Err(Closed) on storage startup failure")
 }
 
+// ---------------------------------------------------------------------------------------------
+// E2E 19: QuerySnapshot causal equivalence with deleted entities (tombstones) & sparse context
+// ---------------------------------------------------------------------------------------------
+
+fn test_snapshot_deleted_entities_and_sparse_context(w : World) -> Unit {
+  let root = temp_dir("e2e19-sparse-tomb")
+  let domain = make_domain()
+  let id_a = make_identity(domain)
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let actor = id_a.device_card().actor_id()
+
+  // Build a store with non-contiguous (sparse) sequence numbers and a deleted entity (tombstone).
+  let expected = dstate_sync::SyncStore::new()
+  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1001L, 1L, actor)
+  let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1002L, 2L, actor)
+  let _ = expected.apply_local_entity("doc/keep-1", dstate_sync::EntityLifecycle::live(c1))
+  let _ = expected.apply_local_cell(dstate_sync::Cell::new("doc/keep-1", "title", c1, c2, dstate_sync::CellValue::Str("Kept 1")))
+
+  // Gap in seqs (3..9 omitted) -> sparse interval [10, 12]
+  let c10 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1010L, 10L, actor)
+  let c11 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1011L, 11L, actor)
+  let c12 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1012L, 12L, actor)
+  let _ = expected.apply_local_entity("doc/deleted", dstate_sync::EntityLifecycle::live(c10))
+  let _ = expected.apply_local_cell(dstate_sync::Cell::new("doc/deleted", "title", c10, c11, dstate_sync::CellValue::Str("Gone")))
+  let _ = expected.remove_local_entity("doc/deleted", c12.dot())
+
+  // Second gap -> sparse interval [50, 51]
+  let c50 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1050L, 50L, actor)
+  let c51 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1051L, 51L, actor)
+  let _ = expected.apply_local_entity("doc/keep-2", dstate_sync::EntityLifecycle::live(c50))
+  let _ = expected.apply_local_cell(dstate_sync::Cell::new("doc/keep-2", "title", c50, c51, dstate_sync::CellValue::Str("Kept 2")))
+
+  let expected_proj_imm = expected.canonical_projection().to_imm()
+  let init_batch = dstate_sync::extract_delta_ctx(expected, dstate_sync::DotContext::new())
+  let init_batch_enc = match seep::encode_delta_batch(init_batch) { Ok(b) => b.to_imm(); Err(_) => panic("e2e19 enc") }
+
+  let (lfd, wk, cmds, handle) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let id_sec = id_a.encode_secret().to_imm()
+  let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid_imm = roster.group_id().to_imm()
+  let ek_imm = epoch_key.to_imm()
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("id") }
+          let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+          let st = match seep_runtime::FileStorage::open(root) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng") }
+          seep_runtime::run_seep_host(w, lfd, wk, cmds, handle, eng, st)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          expect(handle.wait_ready(w).is_ok(), "e2e19 wait_ready")
+          let batch = match seep::decode_delta_batch(init_batch_enc.to_bytes()) { Ok(b) => b; Err(_) => panic("dec") }
+          expect(handle.apply_blind_delta(w, batch).is_ok(), "e2e19 apply_blind_delta")
+          let snap = match handle.snapshot(w) { Ok(st) => st; Err(e) => panic("e2e19 snapshot: " + e.to_string()) }
+          expect(snap.live_entity_count() == 2, "e2e19 expected 2 live entities (1 deleted)")
+          expect(!snap.is_live("doc/deleted"), "e2e19 deleted entity must remain tombstoned")
+          expect(snap.canonical_projection() == expected_proj_imm.to_bytes(), "e2e19 canonical_projection mismatch")
+          let exp_rebuilt = dstate_sync::SyncStore::new()
+          let exp_b = match seep::decode_delta_batch(init_batch_enc.to_bytes()) { Ok(b) => b; Err(_) => panic("dec2") }
+          expect(exp_rebuilt.apply_batch_checked(exp_b).is_ok(), "e2e19 rebuild expected")
+          expect(snap.causal_context().equals(exp_rebuilt.causal_context()), "e2e19 sparse causal_context mismatch")
+          handle.stop(w)
+        }
+      )
+    }
+  )
+
+  remove_dir(root)
+  io_println(w, "ok   E2E-19: QuerySnapshot preserves tombstones and sparse causal context exactly")
+}
+
 pub fn main(w : World) -> Int {
   test_direct_tcp_pairing_sync_blob_restart(w)
   test_relay_tcp_and_ws(w)
@@ -3796,6 +3879,7 @@ pub fn main(w : World) -> Int {
   test_paged_snapshot_over_16mib(w)
   test_abort_prepared_releases_port(w)
   test_wait_ready_ok_and_init_failure(w)
-  io_println(w, "ALL seep_runtime E2E tests passed (17/17)")
+  test_snapshot_deleted_entities_and_sparse_context(w)
+  io_println(w, "ALL seep_runtime E2E tests passed (18/18)")
   0
 }

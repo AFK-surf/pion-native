@@ -660,3 +660,44 @@ test "encode_ws_binary_frames splits >16KiB payloads into independent FIN=1 fram
     _ => panic("expected no trailing frame")
   }
 }
+
+test "encode_sync_store_pages allows single-dot over page_budget and guards Int64::MAX" {
+  let domain = test_domain()
+  let actor = make_identity(domain).device_card().actor_id()
+  let store = dstate_sync::SyncStore::new()
+
+  // Single dot exceeding the 64 KiB page budget (while still under 16 MiB wire limit)
+  // plus a dot at Int64::MAX to verify `used_hi + 1L` never overflows.
+  let big_key_bytes = Bytes::new(80000)
+  let mut bi = 0
+  while bi < 80000 {
+    big_key_bytes[bi] = (65 + (bi % 26)).to_byte()
+    bi = bi + 1
+  }
+  let big_key = "big/" + big_key_bytes.to_string()
+  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L, 1L, actor)
+  let _ = store.apply_local_entity(big_key, dstate_sync::EntityLifecycle::live(c1))
+
+  let max_seq = 9223372036854775807L
+  let c_max = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2000L, max_seq, actor)
+  let _ = store.apply_local_entity("tail/max", dstate_sync::EntityLifecycle::live(c_max))
+
+  let pages = match encode_sync_store_pages(store, 65536) {
+    Ok(ps) => ps
+    Err(e) => panic("encode_sync_store_pages failed on single-dot > budget + Int64::MAX: " + e.to_string())
+  }
+  expect(pages.length() >= 2, "expected >= 2 pages, got " + pages.length().to_string())
+
+  let rebuilt = dstate_sync::SyncStore::new()
+  let mut pi = 0
+  while pi < pages.length() {
+    let batch = match seep::decode_delta_batch(pages[pi]) {
+      Ok(b) => b
+      Err(_) => panic("decode paged batch failed")
+    }
+    expect(rebuilt.apply_batch_checked(batch).is_ok(), "apply paged batch failed")
+    pi = pi + 1
+  }
+  expect(rebuilt.canonical_projection() == store.canonical_projection(), "projection mismatch")
+  expect(rebuilt.causal_context().equals(store.causal_context()), "causal_context mismatch")
+}

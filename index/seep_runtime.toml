@@ -1,5 +1,5 @@
 name = "seep_runtime"
-version = "0.1.3"
+version = "0.1.4"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "seep_runtime-v0.1.3"
+tag = "seep_runtime-v0.1.4"
 subdir = "packages/seep_runtime"

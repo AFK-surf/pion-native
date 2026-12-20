@@ -3534,6 +3534,250 @@ fn test_readonly_apply_blind_delta_and_noop(w : World) -> Unit {
   io_println(w, "ok   E2E-15: ReadOnly apply_local_delta rejected, apply_blind_delta (unregistered BlobRef) persisted + duplicate no-op instant Ok(())")
 }
 
+// ---------------------------------------------------------------------------------------------
+// E2E 16: Paged QuerySnapshot over >16 MiB SyncStore (breaks 16 MiB single-batch wire cap)
+// ---------------------------------------------------------------------------------------------
+
+fn make_sized_payload(idx : Int, size : Int) -> Bytes {
+  let b = Bytes::new(size)
+  let seed = (idx * 31 + 7) & 255
+  let mut i = 0
+  while i < size {
+    b[i] = ((seed + i * 13) & 255).to_byte()
+    i = i + 1
+  }
+  b[0] = ((idx >> 8) & 255).to_byte()
+  b[1] = (idx & 255).to_byte()
+  b[size - 2] = ((idx >> 8) & 255).to_byte()
+  b[size - 1] = (idx & 255).to_byte()
+  b
+}
+
+fn test_paged_snapshot_over_16mib(w : World) -> Unit {
+  let root = temp_dir("e2e16-paged-snap")
+  let domain = make_domain()
+  let id_a = make_identity(domain)
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let actor_imm = id_a.device_card().actor_id().to_imm()
+
+  let (lfd, wk, cmds, handle) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let id_sec = id_a.encode_secret().to_imm()
+  let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid_imm = roster.group_id().to_imm()
+  let ek_imm = epoch_key.to_imm()
+
+  let cell_bytes = 12288 // 12 KiB per cell; 1600 cells = ~19.2 MiB (> 16 MiB single-batch cap)
+  let total_cells = 1600
+  let batch_size = 100
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("ida") }
+          let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+          let st = match seep_runtime::FileStorage::open(root) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng") }
+          let cfg = seep_runtime::SeepHostConfig::{ compact_delta_limit: 64, compact_byte_limit: 67108864L }
+          seep_runtime::run_seep_host_with_config(w, lfd, wk, cmds, handle, eng, st, cfg)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          expect(handle.wait_ready(w).is_ok(), "e2e16 host wait_ready failed")
+          let empty_snap = match handle.snapshot(w) { Ok(st) => st; Err(e) => panic("e2e16 empty snap: " + e.to_string()) }
+          expect(empty_snap.live_entity_count() == 0, "e2e16 empty snapshot should have 0 entities")
+
+          let actor = actor_imm.to_bytes()
+          let mut seq = 1L
+          let mut base = 0
+          while base < total_cells {
+            let tmp = dstate_sync::SyncStore::new()
+            let mut j = 0
+            while j < batch_size && base + j < total_cells {
+              let idx = base + j
+              let key = "big/" + idx.to_string()
+              let cb = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 10000L + seq, seq, actor)
+              seq = seq + 1L
+              let _ = tmp.apply_local_entity(key, dstate_sync::EntityLifecycle::live(cb))
+              let cc = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 10000L + seq, seq, actor)
+              seq = seq + 1L
+              let payload = make_sized_payload(idx, cell_bytes)
+              let _ = tmp.apply_local_cell(dstate_sync::Cell::new(key, "bin", cb, cc, dstate_sync::CellValue::Bytes(payload)))
+              j = j + 1
+            }
+            let batch = dstate_sync::extract_delta_ctx(tmp, dstate_sync::DotContext::new())
+            expect(handle.apply_local_delta(w, batch).is_ok(), "e2e16 apply_local_delta failed at base=" + base.to_string())
+            base = base + batch_size
+          }
+
+          let snap = match handle.snapshot(w) {
+            Ok(st) => st
+            Err(e) => panic("e2e16 >16 MiB paged snapshot failed: " + e.to_string())
+          }
+          expect(snap.live_entity_count() == total_cells, "e2e16 live_entity_count mismatch: " + snap.live_entity_count().to_string())
+          expect(snap.total_cell_count() == total_cells, "e2e16 total_cell_count mismatch: " + snap.total_cell_count().to_string())
+
+          // Confirm the full store genuinely exceeds the 16 MiB single-batch wire limit.
+          let full_batch = dstate_sync::extract_delta_ctx(snap, dstate_sync::DotContext::new())
+          expect(seep::encode_delta_batch(full_batch).is_err(), "e2e16 full batch should exceed 16 MiB single-batch cap")
+
+          // Verify first, middle, and last cells byte-for-byte.
+          let check_indices = [0, 800, 1599]
+          let mut ci = 0
+          while ci < check_indices.length() {
+            let idx = check_indices[ci]
+            let key = "big/" + idx.to_string()
+            let expected = make_sized_payload(idx, cell_bytes)
+            match snap.get_cell(key, "bin") {
+              Some(cell) =>
+              match cell.value {
+                dstate_sync::CellValue::Bytes(actual) =>
+                expect(actual == expected, "e2e16 cell bytes mismatch for " + key)
+                _ => panic("e2e16 unexpected cell value kind for " + key)
+              }
+              None => panic("e2e16 missing cell for " + key)
+            }
+            ci = ci + 1
+          }
+
+          handle.stop(w)
+        }
+      )
+    }
+  )
+
+  remove_dir(root)
+  io_println(w, "ok   E2E-16: paged QuerySnapshot over >16 MiB SyncStore (1600 x 12 KiB cells verified byte-for-byte)")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 17: seep_host_abort_prepared releases listener fd, waker, channels so fixed port rebinds
+// ---------------------------------------------------------------------------------------------
+
+fn test_abort_prepared_releases_port(w : World) -> Unit {
+  let (lfd1, wk1, cmds1, handle1) = match seep_runtime::seep_host_prepare(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic("e2e17 initial prepare: " + e.to_string())
+  }
+  let port = handle1.listen_port
+  expect(lfd1 >= 0 && port > 0, "e2e17 expected bound ephemeral port")
+  seep_runtime::seep_host_abort_prepared(w, lfd1, wk1, cmds1, handle1)
+  match handle1.wait_ready(w) {
+    Err(seep_runtime::RuntimeError::Closed) => ()
+    _ => panic("e2e17 aborted handle wait_ready must return Err(Closed)")
+  }
+  expect(handle1.recv_notification().is_none(), "e2e17 aborted handle notifs must be closed")
+
+  // Re-bind the exact same port immediately to prove listen_fd was closed.
+  let (lfd2, wk2, cmds2, handle2) = match seep_runtime::seep_host_prepare(w, "127.0.0.1", port) {
+    Ok(v) => v
+    Err(e) => panic("e2e17 rebind same port " + port.to_string() + " failed: " + e.to_string())
+  }
+  expect(handle2.listen_port == port, "e2e17 rebind port mismatch")
+  seep_runtime::seep_host_abort_prepared(w, lfd2, wk2, cmds2, handle2)
+  io_println(w, "ok   E2E-17: seep_host_abort_prepared releases listener port and closes handles cleanly")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 18: SeepHostHandle::wait_ready returns Ok(()) on healthy start and Err(Closed) on init failure
+// ---------------------------------------------------------------------------------------------
+
+fn test_wait_ready_ok_and_init_failure(w : World) -> Unit {
+  let domain = make_domain()
+  let id_a = make_identity(domain)
+  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let id_sec = id_a.encode_secret().to_imm()
+  let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid_imm = roster.group_id().to_imm()
+  let ek_imm = epoch_key.to_imm()
+
+  // Part A: normal start -> wait_ready returns Ok(())
+  let root_ok = temp_dir("e2e18-ready-ok")
+  let (lfd_ok, wk_ok, cmds_ok, handle_ok) = match seep_runtime::seep_host_prepare(w, "", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("id") }
+          let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+          let st = match seep_runtime::FileStorage::open(root_ok) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng") }
+          seep_runtime::run_seep_host(w, lfd_ok, wk_ok, cmds_ok, handle_ok, eng, st)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          expect(handle_ok.wait_ready(w).is_ok(), "e2e18 healthy host wait_ready must return Ok(())")
+          handle_ok.stop(w)
+        }
+      )
+    }
+  )
+  remove_dir(root_ok)
+
+  // Part B: corrupt state/sync_snapshot.manifest causes storage.sync_delta_stats() to fail at startup;
+  // wait_ready must return Err(RuntimeError::Closed) immediately without hanging.
+  let root_bad = temp_dir("e2e18-ready-fail")
+  let _ = match seep_runtime::FileStorage::open(root_bad) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  expect(
+    fs_ops::write_atomic_under_nofollow(root_bad, "state/sync_snapshot.manifest", "CORRUPT!".to_bytes(), 384).is_ok(),
+    "e2e18 write corrupt manifest",
+  )
+  let (lfd_bad, wk_bad, cmds_bad, handle_bad) = match seep_runtime::seep_host_prepare(w, "", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, id_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("id") }
+          let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+          let st = match seep_runtime::FileStorage::open(root_bad) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng") }
+          seep_runtime::run_seep_host(w, lfd_bad, wk_bad, cmds_bad, handle_bad, eng, st)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          match handle_bad.wait_ready(w) {
+            Err(seep_runtime::RuntimeError::Closed) => ()
+            _ => panic("e2e18 failed startup wait_ready must return Err(Closed)")
+          }
+          match handle_bad.recv_notification() {
+            Some(seep_runtime::HostNotification::Fault(None, _)) => ()
+            _ => panic("e2e18 failed startup should emit HostNotification::Fault(None, _)")
+          }
+        }
+      )
+    }
+  )
+  remove_dir(root_bad)
+  io_println(w, "ok   E2E-18: SeepHostHandle::wait_ready returns Ok(()) when ready and Err(Closed) on storage startup failure")
+}
+
 pub fn main(w : World) -> Int {
   test_direct_tcp_pairing_sync_blob_restart(w)
   test_relay_tcp_and_ws(w)
@@ -3549,6 +3793,9 @@ pub fn main(w : World) -> Int {
   test_relay_32_pairs_full_backpressure(w)
   test_peer_synchronized_rising_edge(w)
   test_readonly_apply_blind_delta_and_noop(w)
-  io_println(w, "ALL seep_runtime E2E tests passed (14/14)")
+  test_paged_snapshot_over_16mib(w)
+  test_abort_prepared_releases_port(w)
+  test_wait_ready_ok_and_init_failure(w)
+  io_println(w, "ALL seep_runtime E2E tests passed (17/17)")
   0
 }

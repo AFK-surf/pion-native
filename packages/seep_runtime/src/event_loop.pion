@@ -52,7 +52,8 @@ enum HostCommand {
   RegisterBlob(ImmBytes, Int64, Int, ImmArray[ImmBytes], ImmBytes, Bool, Channel[Bool])
   RestorePartials(ImmBytes, Channel[Int])
   UpdateRoster(String, Int, String, String, ImmBytes, ImmBytes, ImmBytes, Channel[Bool])
-  QuerySnapshot(Channel[ImmBytes])
+  QuerySnapshot(Channel[Option[ImmArray[ImmBytes]]])
+  QueryReady(Channel[Bool])
   QuerySynchronized(Int, Channel[Bool])
   QueryAuthenticatedCount(Channel[Int])
   Stop
@@ -161,6 +162,7 @@ fn drain_pending_cmds_closed(cmds : Channel[HostCommand]) -> Unit {
         HostCommand::RestorePartials(_, r) => r.close()
         HostCommand::UpdateRoster(_, _, _, _, _, _, _, r) => r.close()
         HostCommand::QuerySnapshot(r) => r.close()
+        HostCommand::QueryReady(r) => r.close()
         HostCommand::QuerySynchronized(_, r) => r.close()
         HostCommand::QueryAuthenticatedCount(r) => r.close()
         HostCommand::Stop => ()
@@ -445,27 +447,50 @@ pub fn SeepHostHandle::restore_partial_chunks(
 }
 
 ///| Fetch a point-in-time snapshot of the engine's `dstate_sync::SyncStore`.
+///| Transfers pages bounded to 4 MiB each so stores larger than the 16 MiB single-batch wire cap succeed.
 pub fn SeepHostHandle::snapshot(
   self : SeepHostHandle,
   w : World,
 ) -> Result[dstate_sync::SyncStore, RuntimeError] {
-  let reply : Channel[ImmBytes] = Channel::new(1)
+  let reply : Channel[Option[ImmArray[ImmBytes]]] = Channel::new(1)
   if !self.send_cmd(w, HostCommand::QuerySnapshot(reply)) {
     return Err(RuntimeError::Closed)
   }
   match wait_reply(self.stopped, reply) {
-    Some(encoded) => {
-      let batch = match seep::decode_delta_batch(encoded.to_bytes()) {
-        Ok(b) => b
-        Err(e) => return Err(RuntimeError::Seep(e))
-      }
+    Some(Some(pages)) => {
       let store = dstate_sync::SyncStore::new()
-      if store.apply_batch_checked(batch).is_err() {
-        return Err(RuntimeError::Protocol("snapshot decode failed"))
+      let mut i = 0
+      while i < pages.length() {
+        let batch = match seep::decode_delta_batch(pages[i].to_bytes()) {
+          Ok(b) => b
+          Err(e) => return Err(RuntimeError::Seep(e))
+        }
+        if store.apply_batch_checked(batch).is_err() {
+          return Err(RuntimeError::Protocol("snapshot decode failed"))
+        }
+        i = i + 1
       }
       Ok(store)
     }
+    Some(None) => Err(RuntimeError::Protocol("snapshot encode failed"))
     None => Err(RuntimeError::Closed)
+  }
+}
+
+///| Block until the single-writer `SeepHost` loop has completed startup (`poller_new` and
+///| initial `storage.sync_delta_stats()`) and entered its main event loop.
+///| Returns `Err(RuntimeError::Closed)` if startup failed or the host stopped before ready.
+pub fn SeepHostHandle::wait_ready(
+  self : SeepHostHandle,
+  w : World,
+) -> Result[Unit, RuntimeError] {
+  let reply : Channel[Bool] = Channel::new(1)
+  if !self.send_cmd(w, HostCommand::QueryReady(reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
+    Some(true) => Ok(())
+    _ => Err(RuntimeError::Closed)
   }
 }
 
@@ -566,6 +591,24 @@ pub fn seep_host_prepare_with_notif_cap(
     stopped: AtomicInt::new(0),
   }
   Ok((lfd, waker, cmds, handle))
+}
+
+///| Release all resources allocated by `seep_host_prepare` if the caller aborts before
+///| starting `run_seep_host` (or `run_seep_host_with_config`).
+pub fn seep_host_abort_prepared(
+  w : World,
+  listen_fd : Int,
+  waker : net::WakeHandle,
+  cmds : Channel[HostCommand],
+  handle : SeepHostHandle,
+) -> Unit {
+  handle.stopped.store(1)
+  drain_pending_cmds_closed(cmds)
+  handle.notifs.close()
+  if listen_fd >= 0 {
+    tcp_close(w, listen_fd)
+  }
+  net::waker_close_unattached(w, waker)
 }
 
 ///| Strictly non-blocking notification emit: drops when the bounded channel is full so the
@@ -1074,11 +1117,7 @@ pub fn run_seep_host_with_config(
   let poller = match net::poller_new(w) {
     Ok(p) => p
     Err(_) => {
-      handle.stopped.store(1)
-      drain_pending_cmds_closed(cmds)
-      handle.notifs.close()
-      if listen_fd >= 0 { tcp_close(w, listen_fd) }
-      net::waker_close_unattached(w, waker)
+      seep_host_abort_prepared(w, listen_fd, waker, cmds, handle)
       return
     }
   }
@@ -1488,13 +1527,20 @@ pub fn run_seep_host_with_config(
                     )
                     reply.send(count)
                   }
-                  HostCommand::QuerySnapshot(reply) => {
-                    let batch = dstate_sync::extract_delta_ctx(engine.snapshot(), dstate_sync::DotContext::new())
-                    match seep::encode_delta_batch(batch) {
-                      Ok(b) => reply.send(b.to_imm())
-                      Err(_) => reply.send(Bytes::new(0).to_imm())
+                  HostCommand::QuerySnapshot(reply) =>
+                  match encode_sync_store_pages(engine.snapshot(), 4194304) {
+                    Ok(raw_pages) => {
+                      let imm_pages : Array[ImmBytes] = []
+                      let mut pi = 0
+                      while pi < raw_pages.length() {
+                        imm_pages.push(raw_pages[pi].to_imm())
+                        pi = pi + 1
+                      }
+                      reply.send(Some(ImmArray::from_array(imm_pages)))
                     }
+                    Err(_) => reply.send(None)
                   }
+                  HostCommand::QueryReady(reply) => reply.send(true)
                   HostCommand::QuerySynchronized(sid, reply) => reply.send(engine.is_synchronized(sid))
                   HostCommand::QueryAuthenticatedCount(reply) => reply.send(auth_count[0])
                 }

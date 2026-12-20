@@ -1,6 +1,6 @@
 [package]
 name = "sqlite"
-version = "0.5.0"
+version = "0.5.1"
 license = "MIT"
 description = "Safe cross-platform SQLite 3 native runtime binding for Pion"
 
@@ -18,10 +18,12 @@ libs = ["sqlite3"]
 c_sources = ["native/pion_sqlite.c"]
 libs = ["sqlite3"]
 
-# Android ships no public libsqlite3 for apps: compile the vendored public-domain amalgamation
-# (SQLite 3.55.0, native/vendor/, through native/pion_sqlite_amalgamation.c) into the package.
-# Other targets keep the system library. A host build that already links its own SQLite adds
-# -DPION_SQLITE_EXTERNAL: the amalgamation unit is then empty (see that file and README).
+# Android ships no public libsqlite3 for apps, and Windows builds (MinGW or older system
+# winsqlite3.dll < 3.37) lack required headers/APIs (RETURNING, sqlite3_changes64): compile the
+# vendored public-domain amalgamation (SQLite 3.55.0, native/vendor/, through
+# native/pion_sqlite_amalgamation.c) into the package on Android and Windows.
+# Linux, macOS and iOS keep the system library. A host build that already links its own SQLite
+# adds -DPION_SQLITE_EXTERNAL: the amalgamation unit is then empty (see that file and README).
 [link.android]
 c_sources = ["native/pion_sqlite.c", "native/pion_sqlite_amalgamation.c"]
 cc_flags = [
@@ -38,8 +40,17 @@ cc_flags = [
 libs = ["m"]
 
 [link.windows]
-c_sources = ["native/pion_sqlite.c"]
-libs = ["winsqlite3"]
+c_sources = ["native/pion_sqlite.c", "native/pion_sqlite_amalgamation.c"]
+cc_flags = [
+  "-DPION_SQLITE_BUNDLED",
+  "-DSQLITE_THREADSAFE=1",
+  "-DSQLITE_DQS=0",
+  "-DSQLITE_DEFAULT_MEMSTATUS=0",
+  "-DSQLITE_OMIT_LOAD_EXTENSION",
+  "-DSQLITE_ENABLE_FTS5",
+  "-DSQLITE_ENABLE_JSON1",
+  "-DSQLITE_TEMP_STORE=3",
+]
 
 [link.test]
 c_sources = ["native/test_tmp.c"]

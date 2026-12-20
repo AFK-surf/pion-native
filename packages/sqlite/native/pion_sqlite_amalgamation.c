@@ -1,8 +1,9 @@
 // The vendored public-domain SQLite amalgamation (`vendor/sqlite3.c`) as one translation unit of
-// the package, compiled only where `[link.android]` (or a host build) lists this file.
+// the package, compiled where `[link.android]`, `[link.windows]` (or a host build) lists this file.
 //
-// Link modes (v0.4.0):
-// - embedded (default): the amalgamation is compiled here and provides every `sqlite3_*` symbol.
+// Link modes (v0.4.0; Windows bundled since v0.5.1):
+// - embedded (default on Android and Windows): the amalgamation is compiled here and provides
+//   every `sqlite3_*` symbol.
 // - external (`-DPION_SQLITE_EXTERNAL`): this unit is empty, so it defines no symbol at all; the
 //   process (a host binary that already links its own SQLite, e.g. a bundled copy of another
 //   runtime) provides `sqlite3_*`. `pion_sqlite.c` still compiles against `vendor/sqlite3.h`

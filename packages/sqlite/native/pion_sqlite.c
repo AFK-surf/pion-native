@@ -16,10 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Bundled mode (Android always; elsewhere opt-in with -DPION_SQLITE_BUNDLED) compiles against the
-// vendored public-domain amalgamation header (`vendor/sqlite3.h`) instead of the system one. The
-// amalgamation itself is compiled by `pion_sqlite_amalgamation.c`, which is empty under
-// `-DPION_SQLITE_EXTERNAL` (the host process provides the `sqlite3_*` symbols).
+// Bundled mode (default on Android and Windows via -DPION_SQLITE_BUNDLED; opt-in elsewhere)
+// compiles against the vendored public-domain amalgamation header (`vendor/sqlite3.h`) instead of
+// the system one. The amalgamation itself is compiled by `pion_sqlite_amalgamation.c`, which is
+// empty under `-DPION_SQLITE_EXTERNAL` (the host process provides the `sqlite3_*` symbols).
 #if defined(PION_SQLITE_BUNDLED) || defined(__ANDROID__)
 #define PION_SQLITE_USE_VENDOR 1
 #endif

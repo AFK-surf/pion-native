@@ -1,8 +1,9 @@
 # `sqlite` — safe SQLite 3 binding for Pion
 
 A safe, cross-platform binding over the system SQLite library (`libsqlite3` on Linux / macOS /
-iOS, `winsqlite3` on Windows; SQLite >= 3.37.0), or over a bundled SQLite on Android (see
-[Android](#android-bundled-sqlite)). Every native handle goes through generation-checked slot
+iOS; SQLite >= 3.37.0), or over the vendored SQLite 3.55.0 amalgamation on Android and Windows (see
+[Bundled SQLite (Android and Windows)](#bundled-sqlite-android-and-windows)). Every native handle
+goes through generation-checked slot
 tables and a per-connection lock (see the repository `AGENTS.md`), so a `Db` / `Stmt` shared
 across threads can never reach freed memory.
 
@@ -66,15 +67,20 @@ match sqlite::Db::open_in_memory() {
 }
 ```
 
-## Android (bundled SQLite)
+## Bundled SQLite (Android and Windows)
 
-`[link.android]` (`android_arm64`, `android_x64`) compiles `native/vendor/sqlite3.c` together with
-the bridge, with `-DPION_SQLITE_BUNDLED -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0
--DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5
--DSQLITE_ENABLE_JSON1 -DSQLITE_TEMP_STORE=3 -DHAVE_USLEEP=1`. Temporary tables stay in memory
-because apps have no writable `/tmp`, and `HAVE_USLEEP` keeps busy-handler sleeps under a second.
-The only extra library is `libm`. No other target compiles the 9.8 MB amalgamation: Linux, macOS,
-iOS and Windows link the system library, and CI's C suite never builds it.
+`[link.android]` (`android_arm64`, `android_x64`) and `[link.windows]` (since v0.5.1) compile
+`native/vendor/sqlite3.c` (via `native/pion_sqlite_amalgamation.c`) together with the bridge, with
+`-DPION_SQLITE_BUNDLED -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0
+-DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -DSQLITE_TEMP_STORE=3`
+(Android also adds `-DHAVE_USLEEP=1` and `libs = ["m"]`; Windows omits `-DHAVE_USLEEP=1` and needs
+no `winsqlite3` import library). Temporary tables stay in memory because apps may have no writable
+`/tmp`, and bundling avoids missing MinGW `sqlite3.h` headers and older Windows `winsqlite3.dll`
+(< 3.37, lacking `RETURNING` and `sqlite3_changes64`). On both Android and Windows, a host binary
+that already links its own SQLite can pass `-DPION_SQLITE_EXTERNAL` to keep
+`pion_sqlite_amalgamation.c` empty so only one SQLite copy exists in the process. Linux, macOS and
+iOS keep linking the system `libsqlite3`, and `scripts/c-suite.sh` stays on the system library
+(plus `sqlite link-modes` for embedded/external/conflict checks).
 
 - Source: `sqlite-amalgamation-3550000.zip`, unmodified, SHA3-256 as published
   (`d1ae05ff…b824214`); SHA-256 `sqlite3.c` `d16663a4…1df5a`, `sqlite3.h` `40f64c42…5ed6`. SQLite

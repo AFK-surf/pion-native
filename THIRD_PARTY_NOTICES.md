@@ -21,6 +21,6 @@ Everything in this repository is MIT-licensed (see [`LICENSE`](LICENSE)) except 
   > May you find forgiveness for yourself and forgive others.
   > May you share freely, never taking more than you give.
 
-- Use: compiled only for Android targets (`[link.android]` in
+- Use: compiled for Android and Windows targets (`[link.android]` and `[link.windows]` in
   [`packages/sqlite/pion.toml`](packages/sqlite/pion.toml)), or wherever a build defines
-  `PION_SQLITE_BUNDLED`. Every other target links the platform's system SQLite.
+  `PION_SQLITE_BUNDLED`. Linux, macOS and iOS link the platform's system SQLite.

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-// Cross-platform C11 bridge to generic Windows OS primitives. Everything but named mutexes is
+// Cross-platform C11 bridge to generic Windows OS primitives. Everything but named mutexes and service sessions is
 // stateless (no global state: every call acquires what it needs and releases it before
 // returning); named mutexes (v0.2.0) live in a 47-bit generation-checked handle table (see
 // `pion_win_ops_mutex_try_acquire`).
@@ -547,6 +547,42 @@ uint8_t *pion_win_ops_system_directory(int64_t *out_len, int32_t *out_status, in
 int32_t pion_win_ops_run_elevated_raw(const uint8_t *exe, int64_t exe_len, const uint8_t *params,
                                       int64_t params_len, const uint8_t *dir, int64_t dir_len, int64_t timeout_ms,
                                       int32_t show_window, int64_t *out);
+
+// v0.4: Service Control Manager and managed directories.
+#define PION_WIN_OPS_MAX_SERVICE_NAME 256
+#define PION_WIN_OPS_FIELD_SERVICE_NAME 24
+#define PION_WIN_OPS_FIELD_DISPLAY_NAME 25
+#define PION_WIN_OPS_FIELD_BIN_PATH 26
+#define PION_WIN_OPS_FIELD_DACL_SDDL 27
+#define PION_WIN_OPS_FIELD_SESSION 28
+#define PION_WIN_OPS_STAGE_SCM 44
+#define PION_WIN_OPS_STAGE_SERVICE_DISPATCH 45
+#define PION_WIN_OPS_STAGE_SERVICE_STATUS 46
+
+int32_t pion_win_ops_ensure_managed_parent_dir(const uint8_t *path, int64_t path_len, int64_t *out);
+// Pure. Returns 0 or BAD_*.
+int32_t pion_win_ops_check_service_name(const uint8_t *name, int64_t len);
+int32_t pion_win_ops_service_install_or_update(const uint8_t *name, int64_t len, const uint8_t *display,
+                                              int64_t display_len, const uint8_t *description, int64_t desc_len,
+                                              const uint8_t *bin, int64_t bin_len, const uint8_t *sddl,
+                                              int64_t sddl_len, int32_t demand, int64_t *out);
+int32_t pion_win_ops_service_delete(const uint8_t *name, int64_t len, int64_t timeout, int64_t *out);
+// These two take four output words: state, Win32 exit, service exit, stopped.
+int32_t pion_win_ops_service_query_status(const uint8_t *name, int64_t len, int64_t *out);
+int32_t pion_win_ops_service_start_and_wait(const uint8_t *name, int64_t len, int64_t timeout, int64_t *out);
+int32_t pion_win_ops_service_session_start(const uint8_t *name, int64_t len, int64_t *out);
+int32_t pion_win_ops_service_session_stop_requested(int64_t handle);
+int32_t pion_win_ops_service_session_finish(int64_t handle, int32_t code, int64_t *out);
+
+#if defined(PION_WIN_OPS_TESTING) && !defined(_WIN32)
+typedef struct {
+    uint32_t state, accepted, hint, checkpoint, win32, code;
+} pion_win_ops_test_service_report_t;
+int32_t pion_win_ops_test_service_start(int32_t failure, int64_t *out);
+int32_t pion_win_ops_test_service_control(uint32_t control);
+int32_t pion_win_ops_test_service_reports(pion_win_ops_test_service_report_t reports[3]);
+void pion_win_ops_test_service_last_generation(void);
+#endif
 
 #ifdef PION_WIN_OPS_TESTING
 // Test builds only (`scripts/c-suite.sh`): the named mutex handle table on every platform, with

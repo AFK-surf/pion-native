@@ -825,3 +825,55 @@ test "shortcut_record_from_c_bridge" {
   let (_, st3, reason3) = c_pack(["t", "", big + "x", "", "", ""], 0)
   expect(st3 == -2 && reason3 == (5 * 16 + 4).to_int64(), "over the limit refused by the bridge")
 }
+
+fn service_cfg(n : String, d : String, desc : String, bin : String, acl : String) -> ServiceConfig {
+  ServiceConfig::{ name: n, display_name: d, description: desc, bin_path: bin, dacl_sddl: acl, demand_start: true }
+}
+
+test "service validation precedes dispatch" {
+  expect(MAX_SERVICE_NAME == 256 && SERVICE_STOPPED == 1 && SERVICE_START_PENDING == 2 && SERVICE_STOP_PENDING == 3 &&
+    SERVICE_RUNNING == 4 && SERVICE_CONTINUE_PENDING == 5 && SERVICE_PAUSE_PENDING == 6 && SERVICE_PAUSED == 7, "states")
+  let limit = repeat("😀", 128)
+  let nul = with_bytes("", [0], "")
+  let bad = with_bytes("", [255], "")
+  let names = ["", "a/b", "b\\c", nul, bad, limit + "a"]
+  let reasons = ["is empty", "contains a path separator", "contains a path separator", "contains a NUL byte",
+    "is not valid Unicode text", "is too long (over 256 UTF-16 code units)"]
+  for i in 0..<names.length() {
+    let n = names[i]
+    let e = invalid("name " + reasons[i])
+    expect_err(service_install_or_update(service_cfg(n, "", "", "a", "")), e, "install")
+    expect_err(service_query_status(n), e, "query")
+    expect_err(service_start_and_wait(n, 0L), e, "start")
+    expect_err(service_delete(n, -1L), e, "delete")
+    expect_err(ServiceSession::start(n), e, "dispatch")
+  }
+  expect_err(ensure_managed_parent_dir(""), invalid("path is empty"), "parent")
+  let big = repeat("x", 32768)
+  let configs = [service_cfg("s", limit + "a", "", "b", ""), service_cfg("s", "", "", "", ""),
+    service_cfg("s", "", "", repeat("x", 32767), ""), service_cfg("s", "", big, "b", ""),
+    service_cfg("s", "", "", "b", big), service_cfg("s", nul, "", "b", ""),
+    service_cfg("s", "", bad, "b", ""), service_cfg("s", "", "", nul, ""), service_cfg("s", "", "", "b", bad)]
+  let why = ["display_name is too long (over 256 UTF-16 code units)", "bin_path is empty",
+    "bin_path is too long (over 32766 UTF-16 code units)", "description is too long (over 32767 UTF-16 code units)",
+    "dacl_sddl is too long (over 32767 UTF-16 code units)", "display_name contains a NUL byte",
+    "description is not valid Unicode text", "bin_path contains a NUL byte", "dacl_sddl is not valid Unicode text"]
+  for i in 0..<configs.length() {
+    expect_err(service_install_or_update(configs[i]), invalid(why[i]), "config")
+  }
+}
+
+test "services off Windows" {
+  if !is_supported() {
+    let n = repeat("😀", 128)
+    let max = repeat("é", 32767)
+    let u = WinOpsError::Unsupported
+    expect_err(service_install_or_update(service_cfg(n, n, max, repeat("x", 32766), max)), u, "limits")
+    expect_err(service_install_or_update(service_cfg(n, "", "", "a", "")), u, "optional")
+    expect_err(service_query_status(n), u, "query")
+    expect_err(service_start_and_wait(n, -1L), u, "start")
+    expect_err(service_delete(n, 1L), u, "delete")
+    expect_err(ServiceSession::start(n), u, "dispatch")
+    expect_err(ensure_managed_parent_dir("x"), u, "parent")
+  }
+}

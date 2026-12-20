@@ -12,7 +12,7 @@ Official cross-platform native/FFI runtime bridge packages for [Pion](https://gi
 
 | Package | Version | License | Description |
 | --- | --- | --- | --- |
-| [`sqlite`](packages/sqlite) | `0.5.0` | MIT | Safe cross-platform SQLite 3 runtime binding (`Db`, `Stmt`, prepared statements, transactions, nested savepoints, WAL checkpoints, busy timeout) plus one-call binary row frames (`query_all_binary`, `execute`), a bounded statement cache, reusable column buffers, throttled WAL checkpoints, memory release and sampling, native commit / page-cache / statement counters, progress-handler budgets, cross-thread `interrupt`, deadlock-free online backup (`backup_to`, hot WAL snapshots), `db_filename`, and a bundled SQLite on Android that a host already linking its own SQLite can leave out (`PION_SQLITE_EXTERNAL`) |
+| [`sqlite`](packages/sqlite) | `0.5.1` | MIT | Safe cross-platform SQLite 3 runtime binding (`Db`, `Stmt`, prepared statements, transactions, nested savepoints, WAL checkpoints, busy timeout) plus one-call binary row frames (`query_all_binary`, `execute`), a bounded statement cache, reusable column buffers, throttled WAL checkpoints, memory release and sampling, native commit / page-cache / statement counters, progress-handler budgets, cross-thread `interrupt`, deadlock-free online backup (`backup_to`, hot WAL snapshots), `db_filename`, and a bundled SQLite 3.55.0 amalgamation on Android and Windows that a host already linking its own SQLite can leave out (`PION_SQLITE_EXTERNAL`) |
 | [`udp`](packages/udp) | `0.1.1` | MIT | QUIC-grade non-blocking UDP sockets: ECN, DSCP, destination address / interface reporting, source address selection, Linux GSO/GRO + `recvmmsg`/`sendmmsg`, Apple `sendmsg_x`/`recvmsg_x`, Windows `WSASendMsg`/`WSARecvMsg` |
 | [`netwatch`](packages/netwatch) | `0.2.0` | MIT | Network interface snapshots (flags, MAC, IPv4/IPv6 prefixes, IPv6 scope ids and address flags), default route and gateway, handle-based change monitoring (Linux netlink, BSD/Darwin `getifaddrs` + `PF_ROUTE`, Windows IP Helper, no WMI), and the system DNS servers of the active network on five platforms (Android `ConnectivityManager` over JNI, Linux/BSD `resolv.conf`, macOS/iOS libresolv, Windows IP Helper) |
 | [`fs_ops`](packages/fs_ops) | `0.3.1` | MIT | OS filesystem primitives: root-confined no-follow I/O (`openat` + `O_NOFOLLOW`), crash-safe atomic writes, no-replace publish (`renameatx_np` / `renameat2`), `flock` / `LockFileEx` locks, copy-on-write clones (`clonefile` / `FICLONE`), positional streaming handles, in-place log rotation, nanosecond timestamps and allocation counts, directory listings with no-follow metadata, links, timestamps, OS random bytes, the user's home and standard directories (XDG / `~/Library` / Known Folders), Windows environment expansion and residue-free writability probes |
@@ -35,7 +35,7 @@ Or depend on it by path/git in `pion.toml`:
 
 ```toml
 [dependencies]
-sqlite = { git = "https://github.com/AFK-surf/pion-native.git", tag = "sqlite-v0.5.0", subdir = "packages/sqlite" }
+sqlite = { git = "https://github.com/AFK-surf/pion-native.git", tag = "sqlite-v0.5.1", subdir = "packages/sqlite" }
 ```
 
 ### Example
@@ -68,22 +68,22 @@ fn run_example() -> Result[Int64, sqlite::SqliteError] {
 
 ## Platform Linking & System Requirements
 
-`packages/sqlite` requires **SQLite >= 3.37.0** (for 64-bit `sqlite3_changes64` / `sqlite3_total_changes64`, enforced at compile time) and links against the platform's system SQLite library via `[link.<target>]` in `packages/sqlite/pion.toml`, except on Android, where it compiles the vendored SQLite amalgamation into the package:
+`packages/sqlite` requires **SQLite >= 3.37.0** (for 64-bit `sqlite3_changes64` / `sqlite3_total_changes64`, enforced at compile time). Linux, macOS and iOS link against the platform's system SQLite library via `[link.<target>]` in `packages/sqlite/pion.toml`, while Android and Windows compile the vendored SQLite 3.55.0 amalgamation into the package:
 
 | Target | Link config | System requirement |
 | --- | --- | --- |
 | **Linux** (`[link.linux]`) | `libs = ["sqlite3"]` | System `libsqlite3` development library (`apt install libsqlite3-dev` / `dnf install sqlite-devel` / `apk add sqlite-dev`) |
 | **macOS** (`[link.macos]`) | `libs = ["sqlite3"]` | Built-in macOS SDK `libsqlite3` (no extra install required) |
 | **iOS** (`[link.ios]`) | `libs = ["sqlite3"]` | Built-in iOS SDK `libsqlite3.tbd` (no extra install required) |
-| **Windows** (`[link.windows]`) | `libs = ["winsqlite3"]` | Built-in `winsqlite3.dll` (Windows 10+) and Windows SDK import library (Windows CI verification still planned) |
-| **Android** (`[link.android]`, v0.3.0) | `c_sources` += `native/pion_sqlite_amalgamation.c` (the vendored `native/vendor/sqlite3.c`), `-DPION_SQLITE_BUNDLED` + SQLite compile options, `libs = ["m"]` | Nothing: the NDK ships no public `libsqlite3` for apps, so the public-domain SQLite 3.55.0 amalgamation is compiled in (`android_arm64`, `android_x64`). Other targets never compile it. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). |
+| **Windows** (`[link.windows]`, v0.5.1) | `c_sources` += `native/pion_sqlite_amalgamation.c` (the vendored `native/vendor/sqlite3.c`), `-DPION_SQLITE_BUNDLED` + SQLite compile options (no `-DHAVE_USLEEP=1`, no `winsqlite3`) | Nothing: MinGW lacks `sqlite3.h` and older Windows `winsqlite3.dll` (< 3.37) lacks `RETURNING` / `sqlite3_changes64`, so the public-domain SQLite 3.55.0 amalgamation is compiled in (verified in Windows x86_64 CI). Supports `-DPION_SQLITE_EXTERNAL` when a host provides its own SQLite. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). |
+| **Android** (`[link.android]`, v0.3.0) | `c_sources` += `native/pion_sqlite_amalgamation.c` (the vendored `native/vendor/sqlite3.c`), `-DPION_SQLITE_BUNDLED` + SQLite compile options, `libs = ["m"]` | Nothing: the NDK ships no public `libsqlite3` for apps, so the public-domain SQLite 3.55.0 amalgamation is compiled in (`android_arm64`, `android_x64`). Supports `-DPION_SQLITE_EXTERNAL` when a host provides its own SQLite. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). |
 
-**Android link modes (v0.4.0).** The amalgamation is one translation unit,
+**Bundled link modes (Android and Windows; v0.4.0 / v0.5.1).** The amalgamation is one translation unit,
 `native/pion_sqlite_amalgamation.c`, so a build picks exactly one SQLite copy for the process:
 
 | Mode | How | Who provides `sqlite3_*` |
 | --- | --- | --- |
-| embedded (default) | `[link.android]` as shipped | the amalgamation compiled into the package |
+| embedded (default) | `[link.android]` and `[link.windows]` as shipped | the amalgamation compiled into the package |
 | external | add `-DPION_SQLITE_EXTERNAL` to the flags of both C sources (a host build that compiles `native/*.c` itself, or a fork of the manifest) | the host process (e.g. a binary that already links its own SQLite); `pion_sqlite_amalgamation.c` then defines no symbol, and `pion_sqlite.c` still compiles against `vendor/sqlite3.h` and refuses to open a connection when the provided library is older than 3.37.0 or built with `SQLITE_THREADSAFE=0` |
 
 Two copies in one process would collide at link time (duplicate `sqlite3_*`) or, if one were
@@ -151,7 +151,7 @@ a define to a dependency's C sources yet, so choosing the external mode from a c
 Use one SQLite library per process. A second statically linked copy can keep a separate POSIX
 file lock table, which risks corruption when both copies access the same file.
 
-Android amalgamation support landed in **v0.3.0** (`[link.android]`); **v0.4.0** adds the external link mode (`-DPION_SQLITE_EXTERNAL`, see above) for hosts that already export `sqlite3_*`. Selecting it from a consumer's `pion.toml` (rather than a host build) and Windows CI verification are still open.
+Android amalgamation support landed in **v0.3.0** (`[link.android]`), **v0.4.0** added the external link mode (`-DPION_SQLITE_EXTERNAL`, see above) for hosts that already export `sqlite3_*`, and **v0.5.1** switched `[link.windows]` to the same bundled amalgamation (with Windows x86_64 CI coverage). Selecting `-DPION_SQLITE_EXTERNAL` from a consumer's `pion.toml` (rather than a host build) is still open.
 
 ## Safety Model
 

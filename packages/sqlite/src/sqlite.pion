@@ -1,5 +1,6 @@
 // Cross-platform safe SQLite 3 runtime binding for Pion.
-// Calls system `sqlite3_*` (libsqlite3 / winsqlite3) through 47-bit generation-checked,
+// Calls `sqlite3_*` (system libsqlite3 on Linux/macOS/iOS, vendored SQLite 3.55.0 amalgamation on
+// Android/Windows) through 47-bit generation-checked,
 // per-connection-locked C handle tables (`native/pion_sqlite.c`). Internal `handle` fields
 // on `Db` and `Stmt` are `priv` so external callers cannot forge handles or trigger C-side UAF.
 

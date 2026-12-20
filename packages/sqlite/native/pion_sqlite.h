@@ -7,9 +7,9 @@
 extern "C" {
 #endif
 
-// Cross-platform C11 bridge over system `sqlite3_*` (libsqlite3 on Linux/macOS/iOS,
-// winsqlite3 on Windows), or over the vendored amalgamation (`vendor/sqlite3.c`) on Android and
-// wherever `PION_SQLITE_BUNDLED` is defined.
+// Cross-platform C11 bridge over system `sqlite3_*` (libsqlite3 on Linux/macOS/iOS), or over the
+// vendored amalgamation (`vendor/sqlite3.c`) on Android, Windows, and wherever
+// `PION_SQLITE_BUNDLED` is defined (supports `-DPION_SQLITE_EXTERNAL` for host-provided SQLite).
 //
 // Concurrency & lifetime safety:
 // - Handles encode a 16-bit slot index and a 47-bit monotonic generation (never raw pointers).

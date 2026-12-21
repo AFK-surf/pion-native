@@ -871,7 +871,7 @@ fn host_process_effects(
         }
       }
       seep::SeepEffect::PersistRoster(token, roster) => {
-        let ok = storage.save_roster(roster).is_ok()
+        let ok = storage.persist_received_roster(roster).is_ok()
         let next = engine.step(seep::SeepEvent::DurableAck(token, ok), now)
         let mut i = 0
         while i < next.length() {
@@ -1775,6 +1775,23 @@ pub fn PairingOptions::default() -> PairingOptions {
   PairingOptions::{ timeout_ms: 30000, cancel: None }
 }
 
+///| Independent budgets with an optional absolute monotonic expiry for an invitation.
+pub struct PairingTimeouts {
+  pub handshake_ms : Int
+  pub confirmation_ms : Int
+  pub welcome_ms : Int
+  pub expires_ms : Option[Int64]
+  pub cancel : Option[AtomicInt]
+}
+
+fn PairingOptions::legacy_timeouts(self : PairingOptions) -> PairingTimeouts {
+  let total = if self.timeout_ms > 0 { self.timeout_ms } else { 30000 }
+  PairingTimeouts::{
+    handshake_ms: total, confirmation_ms: total, welcome_ms: total,
+    expires_ms: Some(monotonic_ms() + total.to_int64()), cancel: self.cancel,
+  }
+}
+
 struct PairingIo {
   fd : Int
   is_ws : Bool
@@ -1784,17 +1801,24 @@ struct PairingIo {
   mut waiting_ready : Bool
   mut next_keepalive_ms : Int64
   mut pending_app : Bytes
-  deadline_ms : Int64
+  mut peer_closed : Bool
+  mut deadline_ms : Int64
+  timeouts : PairingTimeouts
   cancel : Option[AtomicInt]
+}
+
+fn pairing_phase_deadline(now : Int64, timeout_ms : Int, expires_ms : Option[Int64]) -> Int64 {
+  let deadline = now + timeout_ms.max(1).to_int64()
+  deadline.min(expires_ms.unwrap_or(deadline))
 }
 
 fn pairing_io_open(
   w : World,
   transport : PairingTransport,
-  opts : PairingOptions,
+  opts : PairingTimeouts,
 ) -> Result[PairingIo, RuntimeError] {
   let now = monotonic_ms()
-  let deadline = now + (if opts.timeout_ms > 0 { opts.timeout_ms.to_int64() } else { 30000L })
+  let deadline = pairing_phase_deadline(now, opts.handshake_ms, opts.expires_ms)
   let (fd, is_ws, outer_tls, ws_dec, waiting_ready, init_data) = match transport {
     PairingTransport::DirectTcp(raw_fd) =>
     (
@@ -1835,7 +1859,9 @@ fn pairing_io_open(
       waiting_ready: waiting_ready,
       next_keepalive_ms: if waiting_ready { now + seep::meet_keepalive_ms } else { 0L },
       pending_app: init_data,
+      peer_closed: false,
       deadline_ms: deadline,
+      timeouts: opts,
       cancel: opts.cancel,
     },
   )
@@ -1862,7 +1888,8 @@ fn pairing_io_write_plain(w : World, io : PairingIo, plain : Bytes) -> Result[Un
     }
     None => plain
   }
-  write_all_nb_poller(w, io.poller, io.fd, wire, io.deadline_ms)
+  let diag = relay_dial_diag_new(seep::MeetRole::Dial, MeetSlotKind::PairingSlot, monotonic_ms(), io.deadline_ms)
+  write_all_nb_poller_diag(w, io.poller, io.fd, wire, diag, io.cancel)
 }
 
 fn pairing_io_write_app(w : World, io : PairingIo, payload : Bytes) -> Result[Unit, RuntimeError] {
@@ -1911,6 +1938,7 @@ fn pairing_io_read_app_until(w : World, io : PairingIo, until_ms : Int64) -> Res
         Ok(None) => ()
       }
     }
+    if io.peer_closed { return Err(RuntimeError::Closed) }
     let now = monotonic_ms()
     if tried_read && now >= until_ms { return Ok(None) }
     if io.waiting_ready && io.next_keepalive_ms > 0L && now >= io.next_keepalive_ms {
@@ -1947,7 +1975,7 @@ fn pairing_io_read_app_until(w : World, io : PairingIo, until_ms : Int64) -> Res
               match outs[oi] {
                 tls13::Output::Send(rec) => write_all_nb_poller(w, io.poller, io.fd, rec, io.deadline_ms)?
                 tls13::Output::AppData(b) => acc = if acc.length() == 0 { b } else { acc.concat(b) }
-                tls13::Output::PeerClosed => return Err(RuntimeError::Closed)
+                tls13::Output::PeerClosed => io.peer_closed = true
                 _ => ()
               }
               oi = oi + 1
@@ -2012,7 +2040,22 @@ pub fn run_pairing_initiator_transport(
   confirm_sas : (String) -> Bool,
   opts : PairingOptions,
 ) -> Result[(seep::SignedRoster, Bytes), RuntimeError] {
-  let io = pairing_io_open(w, transport, opts)?
+  run_pairing_initiator_with_confirm(w, transport, domain, identity, invite, .Immediate(confirm_sas), opts.legacy_timeouts())
+}
+
+///| Poll the transport for rejection or an early Welcome during local confirmation.
+pub fn run_pairing_initiator_transport_pending_sas(
+  w : World, transport : PairingTransport, domain : seep::AppDomain, identity : seep::DeviceIdentity,
+  invite : seep::InviteCode, request_sas : (String) -> Option[PairingSasWait], timeouts : PairingTimeouts,
+) -> Result[(seep::SignedRoster, Bytes), RuntimeError] {
+  run_pairing_initiator_with_confirm(w, transport, domain, identity, invite, .Pending(request_sas), timeouts)
+}
+
+fn run_pairing_initiator_with_confirm(
+  w : World, transport : PairingTransport, domain : seep::AppDomain, identity : seep::DeviceIdentity,
+  invite : seep::InviteCode, confirm_sas : PairingConfirm, timeouts : PairingTimeouts,
+) -> Result[(seep::SignedRoster, Bytes), RuntimeError] {
+  let io = pairing_io_open(w, transport, timeouts)?
   let res = run_pairing_initiator_inner(w, io, domain, identity, invite, confirm_sas)
   net::poller_close(w, io.poller)
   res
@@ -2024,7 +2067,7 @@ fn run_pairing_initiator_inner(
   domain : seep::AppDomain,
   identity : seep::DeviceIdentity,
   invite : seep::InviteCode,
-  confirm_sas : (String) -> Bool,
+  confirm_sas : PairingConfirm,
 ) -> Result[(seep::SignedRoster, Bytes), RuntimeError] {
   pairing_io_wait_ready(w, io)?
   let ent = generate_connection_entropy()?
@@ -2052,20 +2095,16 @@ fn run_pairing_initiator_inner(
       match queue[head] {
         seep::PairingEffect::Write(b) => pairing_io_write_app(w, io, b)?
         seep::PairingEffect::ReadyToConfirm(sas) => {
-          if !confirm_sas(sas) {
+          if pairing_wait_sas(w, io, session, sas, confirm_sas)? != Some(true) {
             return Err(RuntimeError::Protocol("SAS rejected by initiator"))
           }
-          let next = session.step(seep::PairingEvent::Confirm(sas))
-          let mut j = 0
-          while j < next.length() {
-            queue.push(next[j])
-            j = j + 1
-          }
+          io.deadline_ms = pairing_phase_deadline(monotonic_ms(), io.timeouts.welcome_ms, io.timeouts.expires_ms)
+          for effect in session.step(seep::PairingEvent::Confirm(sas)) { queue.push(effect) }
         }
         seep::PairingEffect::Confirmed(_) => ()
         seep::PairingEffect::Admitted(roster, key) => admitted = Some((roster, key))
-        seep::PairingEffect::Close => break
-        seep::PairingEffect::Fault(e) => return Err(RuntimeError::Seep(e))
+        seep::PairingEffect::Close => if admitted.is_none() { return Err(RuntimeError::Closed) }
+        seep::PairingEffect::Fault(e) => return Err(pairing_runtime_error(e))
       }
       head = head + 1
     }
@@ -2091,7 +2130,10 @@ pub fn run_pairing_responder_transport(
   confirm_sas : (String) -> Bool,
   opts : PairingOptions,
 ) -> Result[seep::SignedRoster, RuntimeError] {
-  run_pairing_responder_with_confirm(w, transport, domain, owner, roster, epoch_key, storage, invite, .Immediate(confirm_sas), opts)
+  let completed = run_pairing_responder_with_confirm(
+    w, transport, domain, owner, roster, epoch_key, storage, invite, .Immediate(confirm_sas), opts.legacy_timeouts(),
+  )?
+  Ok(completed.roster)
 }
 
 ///| A local SAS decision with a separate timeout, bounded by the pairing deadline.
@@ -2100,7 +2142,7 @@ pub struct PairingSasWait {
   pub timeout_ms : Int
 }
 
-enum PairingResponderConfirm {
+enum PairingConfirm {
   Immediate((String) -> Bool)
   Pending((String) -> Option[PairingSasWait])
 }
@@ -2119,7 +2161,30 @@ pub fn run_pairing_responder_transport_pending_sas(
   request_sas : (String) -> Option[PairingSasWait],
   opts : PairingOptions,
 ) -> Result[seep::SignedRoster, RuntimeError] {
-  run_pairing_responder_with_confirm(w, transport, domain, owner, roster, epoch_key, storage, invite, .Pending(request_sas), opts)
+  let completed = run_pairing_responder_with_confirm(
+    w, transport, domain, owner, roster, epoch_key, storage, invite, .Pending(request_sas), opts.legacy_timeouts(),
+  )?
+  Ok(completed.roster)
+}
+
+pub enum PairingResponderOutcome {
+  Admitted
+  Reissued
+}
+
+pub struct PairingResponderResult {
+  pub outcome : PairingResponderOutcome
+  pub roster : seep::SignedRoster
+  pub applicant : Bytes
+}
+
+///| Accept a confirmed applicant with independent handshake, confirmation and Welcome deadlines.
+pub fn run_pairing_responder_transport_staged(
+  w : World, transport : PairingTransport, domain : seep::AppDomain, owner : seep::DeviceIdentity,
+  roster : seep::SignedRoster, epoch_key : Bytes, storage : FileStorage, invite : seep::InviteCode,
+  request_sas : (String) -> Option[PairingSasWait], timeouts : PairingTimeouts,
+) -> Result[PairingResponderResult, RuntimeError] {
+  run_pairing_responder_with_confirm(w, transport, domain, owner, roster, epoch_key, storage, invite, .Pending(request_sas), timeouts)
 }
 
 fn run_pairing_responder_with_confirm(
@@ -2131,43 +2196,70 @@ fn run_pairing_responder_with_confirm(
   epoch_key : Bytes,
   storage : FileStorage,
   invite : seep::InviteCode,
-  confirm_sas : PairingResponderConfirm,
-  opts : PairingOptions,
-) -> Result[seep::SignedRoster, RuntimeError] {
+  confirm_sas : PairingConfirm,
+  opts : PairingTimeouts,
+) -> Result[PairingResponderResult, RuntimeError] {
   let io = pairing_io_open(w, transport, opts)?
   let res = run_pairing_responder_inner(w, io, domain, owner, roster, epoch_key, storage, invite, confirm_sas)
   net::poller_close(w, io.poller)
   res
 }
 
-fn pairing_responder_sas(
-  w : World, io : PairingIo, session : seep::PairingSession, sas : String, confirm : PairingResponderConfirm,
-) -> Result[Bool, RuntimeError] {
+fn pairing_runtime_error(error : seep::SeepError) -> RuntimeError {
+  if error is seep::SeepError::PairingRejected(reason) { RuntimeError::PairingRejected(reason) }
+  else { RuntimeError::Seep(error) }
+}
+
+fn pairing_wait_sas(
+  w : World, io : PairingIo, session : seep::PairingSession, sas : String, confirm : PairingConfirm,
+) -> Result[Option[Bool], RuntimeError] {
+  let now = monotonic_ms()
+  io.deadline_ms = pairing_phase_deadline(now, io.timeouts.confirmation_ms, io.timeouts.expires_ms)
   let request = match confirm {
-    Immediate(callback) => return Ok(callback(sas))
+    Immediate(callback) => return Ok(Some(callback(sas)))
     Pending(callback) => callback(sas)
   }
-  guard request is Some(pending) else { return Ok(false) }
-  let deadline = io.deadline_ms.min(monotonic_ms() + pending.timeout_ms.to_int64())
+  guard request is Some(pending) else { return Ok(None) }
+  let deadline = io.deadline_ms.min(now + pending.timeout_ms.to_int64())
   while monotonic_ms() < deadline {
     let now = monotonic_ms()
+    pairing_io_check_cancel(io)?
+    if session.has_pending_welcome() {
+      // The peer can finish and close while the applicant is still deciding.
+      if pending.decision.recv_timeout((deadline - now).min(50L)) is Ok(choice) { return Ok(choice) }
+      continue
+    }
     let decision = pending.decision.try_recv()
     // While the prompt is open only this driver owns the transport decoder.
     // Check for a queued close before acting on a local decision.
     let until = if decision.is_ok() { now } else { (now + 50L).min(deadline) }
-    if pairing_io_read_app_until(w, io, until)? is Some(data) {
+    let received = match pairing_io_read_app_until(w, io, until) {
+      Ok(data) => data
+      Err(RuntimeError::Network("pairing timeout")) => break
+      Err(e) => return Err(e)
+    }
+    if received is Some(data) {
       for effect in session.step(seep::PairingEvent::BytesReceived(data)) {
         match effect {
           seep::PairingEffect::Write(b) => pairing_io_write_app(w, io, b)?
           seep::PairingEffect::Close => return Err(RuntimeError::Closed)
-          seep::PairingEffect::Fault(e) => return Err(RuntimeError::Seep(e))
+          seep::PairingEffect::Fault(e) => return Err(pairing_runtime_error(e))
           _ => ()
         }
       }
     }
-    if decision is Ok(choice) { return Ok(choice == Some(true)) }
+    if decision is Ok(choice) { return Ok(choice) }
   }
   Err(RuntimeError::Network("pairing confirmation timeout"))
+}
+
+fn pairing_send_rejection(
+  w : World, io : PairingIo, session : seep::PairingSession, reason : seep::PairingReject,
+) -> Unit {
+  io.deadline_ms = monotonic_ms() + 1000L
+  for effect in session.step(seep::PairingEvent::Reject(reason)) {
+    if effect is seep::PairingEffect::Write(data) { let _ = pairing_io_write_app(w, io, data) }
+  }
 }
 
 fn run_pairing_responder_inner(
@@ -2179,8 +2271,8 @@ fn run_pairing_responder_inner(
   epoch_key : Bytes,
   storage : FileStorage,
   invite : seep::InviteCode,
-  confirm_sas : PairingResponderConfirm,
-) -> Result[seep::SignedRoster, RuntimeError] {
+  confirm_sas : PairingConfirm,
+) -> Result[PairingResponderResult, RuntimeError] {
   // Strictly consume `[0x01]` (sending 45s `[0x00]` keepalives while listening) before feeding PairingSession!
   pairing_io_wait_ready(w, io)?
   let ent = generate_connection_entropy()?
@@ -2189,9 +2281,9 @@ fn run_pairing_responder_inner(
     Ok(s) => s
     Err(e) => return Err(RuntimeError::Seep(e))
   }
-  let mut done = false
+  let mut admitted : Option[PairingResponderResult] = None
   let _ = session.step(seep::PairingEvent::Begin)
-  while !done {
+  while true {
     let data = pairing_io_read_app(w, io)?
     let queue : Array[seep::PairingEffect] = session.step(seep::PairingEvent::BytesReceived(data))
     let mut head = 0
@@ -2199,34 +2291,53 @@ fn run_pairing_responder_inner(
       match queue[head] {
         seep::PairingEffect::Write(b) => pairing_io_write_app(w, io, b)?
         seep::PairingEffect::ReadyToConfirm(sas) => {
-          if !pairing_responder_sas(w, io, session, sas, confirm_sas)? {
-            return Err(RuntimeError::Protocol("SAS rejected by responder"))
+          match pairing_wait_sas(w, io, session, sas, confirm_sas) {
+            Ok(Some(true)) => ()
+            Ok(Some(false)) => {
+              pairing_send_rejection(w, io, session, seep::PairingReject::UserRejected)
+              return Err(RuntimeError::PairingRejected(seep::PairingReject::UserRejected))
+            }
+            Ok(None) => return Err(RuntimeError::Closed)
+            Err(RuntimeError::Network("pairing confirmation timeout")) => {
+              pairing_send_rejection(w, io, session, seep::PairingReject::Timeout)
+              return Err(RuntimeError::PairingRejected(seep::PairingReject::Timeout))
+            }
+            Err(e) => return Err(e)
           }
-          let next = session.step(seep::PairingEvent::Confirm(sas))
-          let mut j = 0
-          while j < next.length() {
-            queue.push(next[j])
-            j = j + 1
-          }
+          io.deadline_ms = pairing_phase_deadline(monotonic_ms(), io.timeouts.welcome_ms, io.timeouts.expires_ms)
+          for effect in session.step(seep::PairingEvent::Confirm(sas)) { queue.push(effect) }
         }
         seep::PairingEffect::Confirmed(proof) => {
-          // Strict anti-self-fork invariant: lock -> tip verify -> clone -> sign -> apply -> atomic persist BEFORE Admit!
-          let _ = storage.approve_invite_and_persist(domain, roster, owner, proof, false)?
-          let next = session.step(seep::PairingEvent::Admit(roster, epoch_key))
-          let mut j = 0
-          while j < next.length() {
-            queue.push(next[j])
-            j = j + 1
+          let (current, kind) = match storage.commit_pairing(w, domain, roster, owner, proof, epoch_key, io.deadline_ms, io.cancel) {
+            Ok(pair) => pair
+            Err(RuntimeError::PairingRejected(reason)) => {
+              pairing_send_rejection(w, io, session, reason)
+              return Err(RuntimeError::PairingRejected(reason))
+            }
+            Err(e) => return Err(e)
           }
+          let event = match kind {
+            seep::PairingAdmission::ExistingMember => seep::PairingEvent::ResumeMembership(current, epoch_key)
+            _ => seep::PairingEvent::Admit(current, epoch_key)
+          }
+          let outcome = match kind {
+            seep::PairingAdmission::NewMember => PairingResponderOutcome::Admitted
+            _ => PairingResponderOutcome::Reissued
+          }
+          admitted = Some(PairingResponderResult::{outcome, roster: current, applicant: proof.applicant_fingerprint()})
+          for effect in session.step(event) { queue.push(effect) }
         }
-        seep::PairingEffect::Admitted(_, _) => done = true
-        seep::PairingEffect::Close => break
-        seep::PairingEffect::Fault(e) => return Err(RuntimeError::Seep(e))
+        seep::PairingEffect::Admitted(_, _) => {
+          guard admitted is Some(completed) else { return Err(RuntimeError::InvalidState("pairing admission missing")) }
+          return Ok(completed)
+        }
+        seep::PairingEffect::Close => return Err(RuntimeError::Closed)
+        seep::PairingEffect::Fault(e) => return Err(pairing_runtime_error(e))
       }
       head = head + 1
     }
   }
-  Ok(roster)
+  Err(RuntimeError::Closed)
 }
 
 ///| Backwards-compatible wrapper for direct-TCP initiator pairing with default 30s timeout.

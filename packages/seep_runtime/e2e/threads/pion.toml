@@ -6,7 +6,7 @@ version = "0.1.2"
 seep_runtime = { path = "../.." }
 fs_ops = { path = "../../../fs_ops" }
 dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "eb51359e4f273a49553643dd373558c8b8edd21d", subdir = "packages/dstate_sync" }
-seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "eb51359e4f273a49553643dd373558c8b8edd21d", subdir = "packages/seep" }
+seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "767f960b7011d5cd2c71f02f7227e21dddf4a079", subdir = "packages/seep" }
 seep_s3 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "eb51359e4f273a49553643dd373558c8b8edd21d", subdir = "packages/seep_s3" }
 seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "eb51359e4f273a49553643dd373558c8b8edd21d", subdir = "packages/seep_webdav" }
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "eb51359e4f273a49553643dd373558c8b8edd21d", subdir = "packages/base64" }

@@ -25,8 +25,8 @@ subdir = "packages/dstate_sync"
 [[package]]
 name = "seep"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:eb51359e4f273a49553643dd373558c8b8edd21d"
-rev = "eb51359e4f273a49553643dd373558c8b8edd21d"
+ref = "rev:767f960b7011d5cd2c71f02f7227e21dddf4a079"
+rev = "767f960b7011d5cd2c71f02f7227e21dddf4a079"
 subdir = "packages/seep"
 
 [[package]]

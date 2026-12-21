@@ -15,6 +15,7 @@ pub enum RuntimeError {
   Http(String)
   Network(String)
   Protocol(String)
+  PairingRejected(seep::PairingReject)
   RedirectBlocked(String)
   SsrfBlocked(String)
   Conflict(String)
@@ -34,6 +35,7 @@ pub fn RuntimeError::to_string(self : RuntimeError) -> String {
     Http(msg) => "http error: " + msg
     Network(msg) => "network error: " + msg
     Protocol(msg) => "protocol error: " + msg
+    PairingRejected(reason) => "pairing rejected: " + reason.code()
     RedirectBlocked(msg) => "redirect blocked: " + msg
     SsrfBlocked(msg) => "ssrf blocked: " + msg
     Conflict(msg) => "conflict: " + msg

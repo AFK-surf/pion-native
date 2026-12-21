@@ -1,0 +1,169 @@
+enum PairingTestCase {
+  ActiveMember
+  NonOwner
+  Rotating
+  SlowConfirmation
+  RosterAdvanced
+  WelcomeBeforeConfirmation
+  UserRejects
+  LargeWelcome
+}
+
+fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
+  let root = make_temp_root("pairing-welcome")
+  let domain = test_domain()
+  let owner = make_identity(domain)
+  let fd = tcp_listen(w, "127.0.0.1", 0)
+  expect(fd >= 0, "open pairing listener")
+  let port = tcp_local_port(w, fd)
+  let ip = Bytes::new(4)
+  ip[0] = 127.to_byte()
+  ip[3] = 1.to_byte()
+  guard FileStorage::open(root) is Ok(storage) &&
+  seep::SignedRoster::create(domain, Bytes::new(32), owner, Bytes::new(32)) is Ok(roster) &&
+  storage.save_identity(owner).is_ok() && storage.save_roster(roster).is_ok() &&
+  seep::InviteCode::new(.ReadWrite, Bytes::new(32), .Direct(ip, port)) is Ok(invite) &&
+  dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(join_fd) else { panic("fixture setup") }
+  let group = roster.group_id().to_imm()
+  let count = if scenario is LargeWelcome { 25 } else { 3 }
+  for n in 1..<count {
+    let member = make_identity(domain)
+    let redemption = Bytes::new(32)
+    redemption[0] = n.to_byte()
+    expect(storage.sign_apply_persist_roster_change(domain, roster, owner, .Admit(member.device_card(), .ReadWrite, redemption)).is_ok(),
+      "persist existing member")
+  }
+  let applicant = make_identity(domain)
+  let applicant_secret = applicant.encode_secret().to_imm()
+  let member = make_identity(domain)
+  let redemption = Bytes::new(32)
+  redemption[0] = 3.to_byte()
+  let to_add = if scenario is ActiveMember { applicant } else { member }
+  if scenario is ActiveMember || scenario is NonOwner || scenario is Rotating {
+    expect(storage.sign_apply_persist_roster_change(domain, roster, owner, .Admit(to_add.device_card(), .ReadWrite, redemption)).is_ok(),
+      "persist a pre-existing member")
+  }
+  if scenario is NonOwner {
+    expect(storage.save_identity(member).is_ok(), "use a non-owner responder identity")
+  }
+  if scenario is Rotating {
+    expect(storage.sign_apply_persist_roster_change(domain, roster, owner, .Revoke(member.device_card().fingerprint())).is_ok(),
+      "leave the roster awaiting epoch rotation")
+  }
+  let owner_fd = tcp_accept(w, fd)
+  expect(owner_fd >= 0, "accept pairing socket")
+  tcp_close(w, fd)
+  let ticket = invite.encode(domain)
+  if scenario is LargeWelcome {
+    guard roster.encode() is Ok(encoded) && encoded.length() > 300000 else { panic("large Welcome fixture") }
+  }
+  let owner_ready : Channel[String] = Channel::new(1)
+  let join_ready : Channel[String] = Channel::new(1)
+  let owner_decision : Channel[Bool] = Channel::new(1)
+  let join_decision : Channel[Bool] = Channel::new(1)
+  let owner_result : Channel[String] = Channel::new(1)
+  let join_result : Channel[String] = Channel::new(1)
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let dom = test_domain()
+      guard FileStorage::open(root) is Ok(st) && st.load_identity(dom) is Ok(Some(id)) &&
+      st.load_roster(dom, group.to_bytes()) is Ok(Some(snapshot)) && seep::InviteCode::decode(ticket, dom) is Ok(code) else {
+        panic("owner fixture")
+      }
+      let result = run_pairing_responder_transport_staged(
+        w, .DirectTcp(owner_fd), dom, id, snapshot, Bytes::new(32), st, code,
+        fn(sas) {
+          let _ = owner_ready.send(sas)
+          Some(PairingSasWait::{decision: owner_decision, timeout_ms: 6000})
+        }, PairingTimeouts::{handshake_ms: if (scenario is SlowConfirmation || scenario is LargeWelcome) { 1500 } else { 8000 }, confirmation_ms: 6000, welcome_ms: 4000, expires_ms: None, cancel: None},
+      )
+      tcp_close(w, owner_fd)
+      let summary = match result {
+        Ok(done) => "ok roster_bytes=" + done.roster.encode().unwrap_or(Bytes::new(0)).length().to_string()
+        Err(e) => e.to_string()
+      }
+      let _ = owner_result.send(summary)
+    })
+    let _ = spawn(s, fn() {
+      let dom = test_domain()
+      guard seep::DeviceIdentity::decode_secret(dom, applicant_secret.to_bytes()) is Ok(id) else { panic("joiner identity") }
+      guard seep::InviteCode::decode(ticket, dom) is Ok(code) else { panic("joiner fixture") }
+      let result = run_pairing_initiator_transport_pending_sas(
+        w, .DirectTcp(join_fd), dom, id, code,
+        fn(sas) {
+          let _ = join_ready.send(sas)
+          Some(PairingSasWait::{decision: join_decision, timeout_ms: 6000})
+        }, PairingTimeouts::{handshake_ms: if (scenario is SlowConfirmation || scenario is LargeWelcome) { 1500 } else { 8000 }, confirmation_ms: 6000, welcome_ms: 4000, expires_ms: None, cancel: None},
+      )
+      tcp_close(w, join_fd)
+      let summary = match result {
+        Ok((final_roster, _)) => "ok roster_bytes=" + final_roster.encode().unwrap_or(Bytes::new(0)).length().to_string()
+        Err(e) => e.to_string()
+      }
+      let _ = join_result.send(summary)
+    })
+    let a = owner_ready.recv_timeout(3000L)
+    let b = join_ready.recv_timeout(3000L)
+    expect(a is Ok(Some(digits)) && b == Ok(Some(digits)), "both peers reached identical SAS")
+    if scenario is RosterAdvanced {
+      let other = make_identity(domain)
+      let redemption = Bytes::new(32)
+      redemption[0] = 3.to_byte()
+      expect(storage.sign_apply_persist_roster_change(domain, roster, owner, .Admit(other.device_card(), .ReadWrite, redemption)).is_ok(),
+        "persist independent membership update while the prompts are open")
+    }
+    if scenario is UserRejects {
+      let _ = owner_decision.send(false)
+    } else if !(scenario is WelcomeBeforeConfirmation) {
+      let _ = join_decision.send(true)
+      if (scenario is SlowConfirmation || scenario is LargeWelcome) { sleep_ms(w, 1700) }
+      let _ = owner_decision.send(true)
+    } else {
+      if (scenario is SlowConfirmation || scenario is LargeWelcome) { sleep_ms(w, 1700) }
+      let _ = owner_decision.send(true)
+    }
+    let owner_out = match owner_result.recv_timeout(4000L) { Ok(Some(v)) => v; _ => "no owner result" }
+    if scenario is WelcomeBeforeConfirmation { let _ = join_decision.send(true) }
+    let join_out = match join_result.recv_timeout(4000L) { Ok(Some(v)) => v; _ => "no joiner result" }
+    let expected = match scenario {
+      NonOwner => join_out == "pairing rejected: not_owner"
+      Rotating => join_out == "pairing rejected: roster_rotating"
+      UserRejects => join_out == "pairing rejected: user_rejected" && owner_out == join_out
+      _ => owner_out.starts_with("ok roster_bytes=") && join_out == owner_out
+    }
+    expect(expected, "owner=" + owner_out + " joiner=" + join_out)
+  })
+  cleanup_root(root)
+}
+
+test "pairing: active existing identity recovers a Welcome over LAN"(w : World) {
+  test_pairing_case(w, ActiveMember)
+}
+
+test "pairing: non-owner rejection reaches the LAN applicant"(w : World) {
+  test_pairing_case(w, NonOwner)
+}
+
+test "pairing: rotating roster rejection reaches the LAN applicant"(w : World) {
+  test_pairing_case(w, Rotating)
+}
+
+test "pairing: human confirmation is independent of the LAN handshake deadline"(w : World) {
+  test_pairing_case(w, SlowConfirmation)
+}
+
+test "pairing: accepts a current same-epoch roster advanced while SAS is pending"(w : World) {
+  test_pairing_case(w, RosterAdvanced)
+}
+
+test "pairing: applicant confirms successfully after the owner sends Welcome and closes"(w : World) {
+  test_pairing_case(w, WelcomeBeforeConfirmation)
+}
+
+test "pairing: applicant receives rejection while its confirmation prompt is still open"(w : World) {
+  test_pairing_case(w, UserRejects)
+}
+
+test "pairing: delayed confirmation can deliver a multi-record Welcome above 300 KB"(w : World) {
+  test_pairing_case(w, LargeWelcome)
+}

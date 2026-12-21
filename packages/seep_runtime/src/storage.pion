@@ -230,6 +230,38 @@ fn FileStorage::acquire_roster_lock(self : FileStorage) -> Result[fs_ops::FileLo
   }
 }
 
+fn FileStorage::persist_received_roster(
+  self : FileStorage, roster : seep::SignedRoster,
+) -> Result[Unit, RuntimeError] {
+  let lock = self.acquire_roster_lock()?
+  let result = self.persist_received_roster_locked(roster)
+  let _ = lock.unlock()
+  result
+}
+
+fn FileStorage::persist_received_roster_locked(
+  self : FileStorage, roster : seep::SignedRoster,
+) -> Result[Unit, RuntimeError] {
+  if read_optional_under(self.root, "state/roster.bin", max_state_file_bytes)? is Some(bytes) {
+    guard roster.decode_snapshot(bytes) is Ok(disk) else {
+      return Err(RuntimeError::Conflict("stored roster cannot be verified"))
+    }
+    if disk.is_forked() {
+      return Err(RuntimeError::Conflict("stored roster is already forked"))
+    }
+    // A verified fork freezes the common prefix. Ordinary updates must extend
+    // the durable tip, including admissions written by the pairing driver.
+    if roster.is_forked() {
+      if disk.suffix(roster.tip()).is_none() {
+        return Err(RuntimeError::Conflict("fork does not match the stored roster"))
+      }
+    } else if roster.suffix(disk.tip()).is_none() {
+      return Err(RuntimeError::Conflict("received roster is behind the stored tip"))
+    }
+  }
+  self.save_roster(roster)
+}
+
 fn FileStorage::verify_disk_roster_tip_and_clone(
   self : FileStorage,
   domain : seep::AppDomain,
@@ -333,6 +365,78 @@ fn FileStorage::approve_invite_and_persist_locked(
     Ok(_) => Ok(op)
     Err(e) => Err(RuntimeError::Seep(e))
   }
+}
+
+fn FileStorage::commit_pairing(
+  self : FileStorage, w : World, domain : seep::AppDomain, snapshot : seep::SignedRoster,
+  owner : seep::DeviceIdentity, proof : seep::PairingProof, epoch_key : Bytes,
+  deadline : Int64, cancel : Option[AtomicInt],
+) -> Result[(seep::SignedRoster, seep::PairingAdmission), RuntimeError] {
+  let lock_deadline = deadline.min(monotonic_ms() + 1500L)
+  while monotonic_ms() < lock_deadline {
+    if cancel is Some(flag) && flag.load() != 0 { return Err(RuntimeError::Closed) }
+    match self.acquire_roster_lock() {
+      Ok(lock) => {
+        let result = self.commit_pairing_locked(domain, snapshot, owner, proof, epoch_key)
+        let _ = lock.unlock()
+        return result
+      }
+      Err(RuntimeError::Conflict(_)) => sleep_ms(w, (lock_deadline - monotonic_ms()).max(0L).min(15L).to_int())
+      Err(e) => return Err(e)
+    }
+  }
+  Err(RuntimeError::Conflict("roster lock wait expired"))
+}
+
+fn FileStorage::commit_pairing_locked(
+  self : FileStorage, domain : seep::AppDomain, snapshot : seep::SignedRoster,
+  owner : seep::DeviceIdentity, proof : seep::PairingProof, epoch_key : Bytes,
+) -> Result[(seep::SignedRoster, seep::PairingAdmission), RuntimeError] {
+  let group = snapshot.group_id()
+  let roster = match self.load_roster(domain, group)? {
+    Some(current) => current
+    None => self.verify_disk_roster_tip_and_clone(domain, snapshot)?
+  }
+  if roster.is_forked() { return Err(RuntimeError::PairingRejected(seep::PairingReject::RosterForked)) }
+  if roster.epoch_id() != snapshot.epoch_id() { return Err(RuntimeError::PairingRejected(seep::PairingReject::EpochChanged)) }
+  let original_tip = snapshot.tip()
+  if roster.suffix(original_tip).is_none() { return Err(RuntimeError::Conflict("roster history changed during pairing")) }
+  let kind = match roster.pairing_admission(owner, proof) {
+    Ok(kind) => kind
+    Err(reason) => return Err(RuntimeError::PairingRejected(reason))
+  }
+  if epoch_key.length() != 32 { return Err(RuntimeError::PairingRejected(seep::PairingReject::Internal)) }
+  match roster.open_epoch(owner) {
+    Ok(current_key) =>
+    if !crypto::ct_eq_slices(epoch_key, 0, current_key, 0, 32) {
+      return Err(RuntimeError::PairingRejected(seep::PairingReject::EpochChanged))
+    }
+    Err(seep::SeepError::State) => ()
+    Err(_) => return Err(RuntimeError::PairingRejected(seep::PairingReject::Internal))
+  }
+  let rel = "state/pairing-rejoin-" + base64::hex_encode(proof.invite_id())
+  let prior_applicant = read_optional_under(self.root, rel, 32L)?
+  if prior_applicant is Some(prior) &&
+  (!(kind is seep::PairingAdmission::ExistingMember) || prior != proof.applicant_fingerprint()) {
+    return Err(RuntimeError::PairingRejected(seep::PairingReject::InviteUsed))
+  }
+  match kind {
+    seep::PairingAdmission::NewMember => {
+      let rnd = random_bytes_exact(32)?
+      guard roster.approve_invite(owner, proof, false, rnd) is Ok(op) && roster.apply(op) is Ok(true) else {
+        return Err(RuntimeError::PairingRejected(seep::PairingReject::Internal))
+      }
+      self.save_roster(roster)?
+    }
+    seep::PairingAdmission::ExistingMember =>
+    if prior_applicant.is_none() { write_atomic_under(self.root, rel, proof.applicant_fingerprint())? }
+    seep::PairingAdmission::RedeemedInvite => ()
+  }
+  if roster.suffix(original_tip) is Some(suffix) {
+    // Preserve the live handle contract for callers of the original runtime API.
+    let _ = snapshot.reconcile(original_tip, suffix)
+  }
+  Ok((roster, kind))
 }
 
 // ---------------------------------------------------------------------------------------------

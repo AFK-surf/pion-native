@@ -25,6 +25,73 @@ pub enum HostNotification {
   PeerSynchronized(Int, ImmBytes)
   StreamClosed(Int, Option[ImmBytes])
   Fault(Option[Int], String)
+  ///| A v2 membership event (roster outcome, control-only stream, upgrade, healing).
+  Membership(MembershipEvent)
+}
+
+///| Membership events of the v2 equal-member roster, reported once per change.
+pub enum MembershipEvent {
+  ///| Two devices revoked each other with no third party: each pinned side keeps its own group.
+  MutualRevokeSplit
+  ///| An unresolved mutual-revocation dispute waits for a `ForkVote` (dispute id).
+  PendingDispute(ImmBytes)
+  ///| A strict majority picked this epoch; the pin followed it.
+  DisputeResolved(ImmBytes)
+  ///| The stream is a `HistoricalRosterOnly` control stream (roster paging only, no data).
+  HistoricalRosterOnly(Int)
+  ///| The peer negotiated `seep/1` and must upgrade before it can sync.
+  PeerUpgradeRequired(Option[Int])
+  ///| Two consecutive bad epochs by this signer: stop healing and warn the user.
+  SuspectEpochSigner(ImmBytes)
+  ///| A bad epoch envelope was healed by a fresh `EpochAdvance` (new epoch id).
+  EpochHealed(ImmBytes)
+  ///| `KeyShare` operations were signed for members that missed the current key.
+  KeysShared(Int)
+  ///| The current epoch key is not open for this device yet (waiting for a `KeyShare`).
+  EpochKeyPending(ImmBytes)
+  ///| Blind writes need a new epoch first (`needs_epoch_for_blind_write`).
+  NeedsEpochForBlindWrite(ImmBytes)
+}
+
+///| Identity and application domain of the device a `SeepHost` loop runs for. The loop
+///| uses them for durable roster merges and for the local membership duties (KeyShare
+///| for members that missed a key, rate-limited self-healing of bad epochs).
+pub struct HostMembership {
+  priv domain : seep::AppDomain
+  priv identity : seep::DeviceIdentity
+  priv healer : seep::EpochHealer
+  priv mut heal_pending : Bool
+  priv mut review_pending : Bool
+  priv mut last_outcome : String
+  priv mut last_epoch : Bytes
+  priv mut last_flags : String
+  priv shared : Map[String, Bool]
+}
+
+pub fn HostMembership::new(domain : seep::AppDomain, identity : seep::DeviceIdentity) -> HostMembership {
+  HostMembership::{
+    domain: domain,
+    identity: identity,
+    healer: seep::EpochHealer::new(),
+    // A device restarted on a bad epoch gets no new EpochConfirmation fault: check once
+    // at startup (the review only heals when this device's own envelope fails confirm32).
+    heal_pending: true,
+    review_pending: true,
+    last_outcome: "",
+    last_epoch: Bytes::new(0),
+    last_flags: "",
+    shared: Map::new(),
+  }
+}
+
+///| Membership operation run by the single-writer loop (one durable roster transaction).
+enum MembershipCommand {
+  Remove(ImmBytes)
+  Rotate
+  Leave
+  Promote(ImmBytes)
+  ForkVote(ImmBytes, ImmBytes)
+  ShareKeys
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -52,6 +119,8 @@ enum HostCommand {
   RegisterBlob(ImmBytes, Int64, Int, ImmArray[ImmBytes], ImmBytes, Bool, Channel[Bool])
   RestorePartials(ImmBytes, Channel[Int])
   UpdateRoster(String, Int, String, String, ImmBytes, ImmBytes, ImmBytes, Channel[Bool])
+  Membership(MembershipCommand, Channel[Option[String]])
+  QueryRoster(Channel[Option[ImmBytes]])
   QuerySnapshot(Channel[Option[ImmArray[ImmBytes]]])
   CommittedSnapshot(Bool, Int, Int64, Channel[Option[ImmArray[ImmBytes]]])
   ReadCommitted(ImmBytes, Int, Int64, Channel[ImmArray[ImmBytes]])
@@ -88,6 +157,7 @@ struct HostPersistState {
   compact_byte_limit : Int64
   notif_queued : AtomicInt
   notif_cap_limit : Int
+  membership : HostMembership
 }
 
 ///| Thread-safe handle to a running single-writer `SeepHost` loop.
@@ -166,6 +236,8 @@ fn drain_pending_cmds_closed(cmds : Channel[HostCommand]) -> Unit {
         HostCommand::RegisterBlob(_, _, _, _, _, _, r) => r.close()
         HostCommand::RestorePartials(_, r) => r.close()
         HostCommand::UpdateRoster(_, _, _, _, _, _, _, r) => r.close()
+        HostCommand::Membership(_, r) => r.close()
+        HostCommand::QueryRoster(r) => r.close()
         HostCommand::QuerySnapshot(r) => r.close()
         HostCommand::CommittedSnapshot(_, _, _, r) => r.close()
         HostCommand::ReadCommitted(_, _, _, r) => r.close()
@@ -340,8 +412,8 @@ pub fn SeepHostHandle::update_roster(
     HostCommand::UpdateRoster(
       profile.app_id,
       profile.major_version,
-      profile.invite_prefix_rw,
-      profile.invite_prefix_ro,
+      profile.invite_prefix,
+      join_prefixes(profile.legacy_invite_prefixes),
       roster.group_id().to_imm(),
       encoded.to_imm(),
       epoch_key.to_imm(),
@@ -354,6 +426,82 @@ pub fn SeepHostHandle::update_roster(
     Some(true) => Ok(())
     Some(false) => Err(RuntimeError::InvalidState("RosterChanged rejected by engine"))
     None => Err(RuntimeError::Closed)
+  }
+}
+
+// Legacy prefixes are validated 4-character codes, carried joined across the channel.
+fn join_prefixes(prefixes : Array[String]) -> String {
+  let mut out = ""
+  for p in prefixes { out = out + p }
+  out
+}
+
+fn split_prefixes(joined : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i + 4 <= joined.length() {
+    out.push(joined.slice(i, i + 4))
+    i = i + 4
+  }
+  out
+}
+
+fn SeepHostHandle::membership_cmd(self : SeepHostHandle, w : World, cmd : MembershipCommand) -> Result[Unit, RuntimeError] {
+  let reply : Channel[Option[String]] = Channel::new(1)
+  if !self.send_cmd(w, HostCommand::Membership(cmd, reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
+    Some(None) => Ok(())
+    Some(Some(msg)) => Err(RuntimeError::InvalidState(msg))
+    None => Err(RuntimeError::Closed)
+  }
+}
+
+///| Remove the current tenure of `target_fp`. Any active member may remove any other
+///| (the founder included). The loop re-asserts local exclusions (`reassert_targets`),
+///| signs `Revoke` + `EpochAdvance` in one durable roster transaction and hot-swaps the
+///| engine onto the new epoch.
+pub fn SeepHostHandle::remove_member(self : SeepHostHandle, w : World, target_fp : Bytes) -> Result[Unit, RuntimeError] {
+  self.membership_cmd(w, MembershipCommand::Remove(target_fp.to_imm()))
+}
+
+///| Rotate to a fresh epoch key (re-asserting local exclusions first).
+pub fn SeepHostHandle::rotate_epoch(self : SeepHostHandle, w : World) -> Result[Unit, RuntimeError] {
+  self.membership_cmd(w, MembershipCommand::Rotate)
+}
+
+///| Leave the group with this device's own tenure.
+pub fn SeepHostHandle::leave_group(self : SeepHostHandle, w : World) -> Result[Unit, RuntimeError] {
+  self.membership_cmd(w, MembershipCommand::Leave)
+}
+
+///| Promote a legacy v1 read-only member to an equal full member.
+pub fn SeepHostHandle::promote_member(self : SeepHostHandle, w : World, target_fp : Bytes) -> Result[Unit, RuntimeError] {
+  self.membership_cmd(w, MembershipCommand::Promote(target_fp.to_imm()))
+}
+
+///| Vote for `chosen_epoch` in the dispute `dispute_id` (`MembershipEvent::PendingDispute`).
+pub fn SeepHostHandle::vote_fork(
+  self : SeepHostHandle, w : World, dispute_id : Bytes, chosen_epoch : Bytes,
+) -> Result[Unit, RuntimeError] {
+  self.membership_cmd(w, MembershipCommand::ForkVote(dispute_id.to_imm(), chosen_epoch.to_imm()))
+}
+
+///| Sign `KeyShare` operations for every member that missed the current epoch key.
+pub fn SeepHostHandle::share_missing_keys(self : SeepHostHandle, w : World) -> Result[Unit, RuntimeError] {
+  self.membership_cmd(w, MembershipCommand::ShareKeys)
+}
+
+///| Encoded roster the engine currently runs on (`SignedRoster::encode`).
+pub fn SeepHostHandle::roster_bytes(self : SeepHostHandle, w : World) -> Option[Bytes] {
+  let reply : Channel[Option[ImmBytes]] = Channel::new(1)
+  if !self.send_cmd(w, HostCommand::QueryRoster(reply)) {
+    return None
+  }
+  match wait_reply(self.stopped, reply) {
+    Some(Some(b)) => Some(b.to_bytes())
+    _ => None
   }
 }
 
@@ -653,6 +801,7 @@ struct HostStream {
   expected_peer : Option[Bytes]
   mut authenticated_peer : Option[ImmBytes]
   mut was_synchronized : Bool
+  mut reported_control : Bool
 }
 
 ///| Bind a `SeepHost` listener (optional when `listen_host == ""`) and return
@@ -818,6 +967,11 @@ fn host_sync_notifications(
   for id in streams.keys() {
     match streams.get(id) {
       Some(st) => {
+        // Control-only streams (`HistoricalRosterOnly`) page the roster and never authenticate for data.
+        if !st.reported_control && engine.is_control_only(st.id) {
+          st.reported_control = true
+          emit_membership(notifs, pstate, MembershipEvent::HistoricalRosterOnly(st.id))
+        }
         let now_sync = engine.is_synchronized(st.id)
         if now_sync && !st.was_synchronized {
           match st.authenticated_peer {
@@ -1013,7 +1167,7 @@ fn host_process_effects(
         }
       }
       seep::SeepEffect::PersistRoster(token, roster) => {
-        let ok = storage.persist_received_roster(roster).is_ok()
+        let ok = storage.persist_received_roster(pstate.membership.domain, roster).is_ok()
         let next = engine.step(seep::SeepEvent::DurableAck(token, ok), now)
         let mut i = 0
         while i < next.length() {
@@ -1021,15 +1175,219 @@ fn host_process_effects(
           i = i + 1
         }
       }
-      seep::SeepEffect::RosterUpdated(tip) => emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::RosterUpdated(tip.to_imm()))
+      seep::SeepEffect::RosterUpdated(tip) => {
+        pstate.membership.review_pending = true
+        emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::RosterUpdated(tip.to_imm()))
+      }
       seep::SeepEffect::Fault(sid, err) => {
         saw_fault = true
+        if membership_event_for_fault(sid, err) is Some(ev) { emit_membership(notifs, pstate, ev) }
+        // A received epoch whose envelope or `confirm32` failed: heal after the roster is durable.
+        if fault_needs_heal(sid, err) { pstate.membership.heal_pending = true }
         emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::Fault(sid, err.to_string()))
       }
+    }
+    if head == pending.length() && pstate.membership.review_pending {
+      pstate.membership.review_pending = false
+      for e in host_membership_review(storage, pstate, notifs, engine, now) { pending.push(e) }
+    }
+  }
+  if pending.length() == 0 && pstate.membership.review_pending {
+    // Startup (or an empty batch): review once, then process what it produced.
+    pstate.membership.review_pending = false
+    let produced = host_membership_review(storage, pstate, notifs, engine, now)
+    if produced.length() > 0 {
+      let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, produced, now)
     }
   }
   host_sync_notifications(engine, pstate, notifs, streams)
   saw_fault
+}
+
+///| Membership event reported for an engine fault (`seep/1` peer: upgrade required).
+fn membership_event_for_fault(sid : Option[Int], err : seep::SeepError) -> Option[MembershipEvent] {
+  match err {
+    seep::SeepError::PeerUpgradeRequired => Some(MembershipEvent::PeerUpgradeRequired(sid))
+    _ => None
+  }
+}
+
+///| A roster-level `EpochConfirmation` (no stream) is a bad epoch envelope to heal.
+fn fault_needs_heal(sid : Option[Int], err : seep::SeepError) -> Bool {
+  sid.is_none() && err is seep::SeepError::EpochConfirmation
+}
+
+fn emit_membership(notifs : Channel[HostNotification], pstate : HostPersistState, ev : MembershipEvent) -> Unit {
+  emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::Membership(ev))
+}
+
+///| Hot-swap the engine onto a durable roster commit (`RosterChanged`): `key` is the new
+///| epoch key, else the key this device opens from the committed roster, else `fallback`.
+fn host_adopt_commit(
+  engine : seep::SeepEngine, membership : HostMembership, commit : RosterCommit, fallback : Option[Bytes], now : Int64,
+) -> Result[Array[seep::SeepEffect], String] {
+  let key = match commit.epoch_key {
+    Some(k) => k
+    None =>
+    match commit.roster.open_epoch(membership.identity) {
+      Ok(k) => k
+      Err(_) =>
+      match fallback {
+        Some(k) => k
+        None => return Err("no epoch key for the committed roster")
+      }
+    }
+  }
+  Ok(engine.step(seep::SeepEvent::RosterChanged(commit.roster, key), now))
+}
+
+fn host_membership_command(
+  storage : FileStorage, pstate : HostPersistState, engine : seep::SeepEngine, cmd : MembershipCommand, now : Int64,
+) -> (Option[String], Array[seep::SeepEffect]) {
+  let m = pstate.membership
+  let roster = engine.roster()
+  let current = match roster.open_epoch(m.identity) {
+    Ok(k) => Some(k)
+    Err(_) => None
+  }
+  let committed = match cmd {
+    MembershipCommand::Remove(fp) => storage.remove_member_and_persist(m.domain, roster, m.identity, fp.to_bytes())
+    MembershipCommand::Rotate => storage.advance_epoch_and_persist(m.domain, roster, m.identity)
+    MembershipCommand::Leave => storage.leave_and_persist(m.domain, roster, m.identity)
+    MembershipCommand::Promote(fp) => storage.promote_and_persist(m.domain, roster, m.identity, fp.to_bytes())
+    MembershipCommand::ForkVote(d, e) => storage.fork_vote_and_persist(m.domain, roster, m.identity, d.to_bytes(), e.to_bytes())
+    MembershipCommand::ShareKeys =>
+    match current {
+      Some(k) => storage.share_missing_keys_and_persist(m.domain, roster, m.identity, k)
+      None => Err(RuntimeError::Seep(seep::SeepError::State))
+    }
+  }
+  match committed {
+    Err(e) => (Some(e.to_string()), [])
+    Ok(commit) =>
+    match host_adopt_commit(engine, m, commit, current, now) {
+      Ok(effs) => {
+        m.review_pending = true
+        (None, effs)
+      }
+      Err(msg) => (Some(msg), [])
+    }
+  }
+}
+
+fn outcome_key(roster : seep::SignedRoster) -> (String, Option[MembershipEvent]) {
+  match roster.outcome() {
+    seep::RosterOutcome::Settled => ("settled", None)
+    seep::RosterOutcome::MutualRevokeSplit => ("split", Some(MembershipEvent::MutualRevokeSplit))
+    seep::RosterOutcome::PendingDispute => {
+      for d in roster.disputes() {
+        if d.resolved.is_none() {
+          return ("pending:" + base64::hex_encode(d.dispute_id), Some(MembershipEvent::PendingDispute(d.dispute_id.to_imm())))
+        }
+      }
+      ("pending", None)
+    }
+    seep::RosterOutcome::DisputeResolved(e) => ("resolved:" + base64::hex_encode(e), Some(MembershipEvent::DisputeResolved(e.to_imm())))
+  }
+}
+
+///| Membership duties after a durable roster change: report the outcome once, heal a
+///| bad epoch (`EpochHealer`: one `EpochAdvance` per bad epoch, `SuspectEpochSigner`
+///| after two faults by one signer) and share the current key with members that missed
+///| it. Nothing is signed while a dispute waits for a vote.
+fn host_membership_review(
+  storage : FileStorage, pstate : HostPersistState, notifs : Channel[HostNotification], engine : seep::SeepEngine,
+  now : Int64,
+) -> Array[seep::SeepEffect] {
+  let m = pstate.membership
+  let roster = engine.roster()
+  let (okey, oevent) = outcome_key(roster)
+  if okey != m.last_outcome {
+    m.last_outcome = okey
+    if oevent is Some(ev) { emit_membership(notifs, pstate, ev) }
+  }
+  let epoch = roster.epoch_id()
+  let heal = m.heal_pending
+  m.heal_pending = false
+  if roster.outcome() is seep::RosterOutcome::PendingDispute {
+    return []
+  }
+  let me = m.identity.device_card().fingerprint()
+  let opened = roster.open_epoch(m.identity)
+  let flags = base64::hex_encode(epoch) + (if roster.needs_epoch() { "n" } else { "" }) +
+  (if opened.is_err() { "k" } else { "" })
+  if flags != m.last_flags {
+    m.last_flags = flags
+    if roster.needs_epoch() { emit_membership(notifs, pstate, MembershipEvent::NeedsEpochForBlindWrite(epoch.to_imm())) }
+    if opened.is_err() && roster.is_reader(me) { emit_membership(notifs, pstate, MembershipEvent::EpochKeyPending(epoch.to_imm())) }
+  }
+  if !roster.is_active(me) {
+    return []
+  }
+  let signer = match roster.epoch_signer() {
+    Some(fp) => fp
+    None => Bytes::new(0)
+  }
+  if heal && opened is Err(seep::SeepError::EpochConfirmation) {
+    match m.healer.on_open_failure(epoch, signer) {
+      seep::HealAction::SignNewEpoch =>
+      match storage.advance_epoch_and_persist(m.domain, roster, m.identity) {
+        Ok(commit) =>
+        match host_adopt_commit(engine, m, commit, None, now) {
+          Ok(effs) => {
+            m.review_pending = true
+            emit_membership(notifs, pstate, MembershipEvent::EpochHealed(commit.roster.epoch_id().to_imm()))
+            return effs
+          }
+          Err(msg) => emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::Fault(None, msg))
+        }
+        Err(e) => emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::Fault(None, e.to_string()))
+      }
+      seep::HealAction::SuspectEpochSigner => emit_membership(notifs, pstate, MembershipEvent::SuspectEpochSigner(signer.to_imm()))
+      seep::HealAction::AlreadyHealed => ()
+    }
+    return []
+  }
+  guard opened is Ok(key) else { return [] }
+  if epoch != m.last_epoch {
+    m.last_epoch = epoch
+    if signer.length() == 32 { m.healer.on_open_success(signer) }
+  }
+  // KeyShare each missing (tenure, epoch) once; a concurrent sharer only adds a duplicate grant.
+  let mut fresh = 0
+  for t in roster.missing_keyshare_targets() {
+    let k = base64::hex_encode(epoch) + base64::hex_encode(t.fp) + base64::hex_encode(t.grant)
+    if m.shared.get(k).is_none() {
+      m.shared.set(k, true)
+      fresh = fresh + 1
+    }
+  }
+  if fresh == 0 {
+    return []
+  }
+  match storage.share_missing_keys_and_persist(m.domain, roster, m.identity, key) {
+    Ok(commit) => {
+      let n = commit.ops.length()
+      if n == 0 {
+        return []
+      }
+      match host_adopt_commit(engine, m, commit, Some(key), now) {
+        Ok(effs) => {
+          m.review_pending = true
+          emit_membership(notifs, pstate, MembershipEvent::KeysShared(n))
+          effs
+        }
+        Err(msg) => {
+          emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::Fault(None, msg))
+          []
+        }
+      }
+    }
+    Err(e) => {
+      emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::Fault(None, e.to_string()))
+      []
+    }
+  }
 }
 
 fn host_feed_engine_bytes(
@@ -1264,8 +1622,9 @@ pub fn run_seep_host(
   handle : SeepHostHandle,
   engine : seep::SeepEngine,
   storage : FileStorage,
+  membership : HostMembership,
 ) -> Unit {
-  run_seep_host_with_config(w, listen_fd, waker, cmds, handle, engine, storage, SeepHostConfig::default())
+  run_seep_host_with_config(w, listen_fd, waker, cmds, handle, engine, storage, SeepHostConfig::default(), membership)
 }
 
 ///| Run the single-writer `SeepHost` event loop with explicit `SeepHostConfig` until `handle.stop(w)` is called.
@@ -1278,6 +1637,7 @@ pub fn run_seep_host_with_config(
   engine : seep::SeepEngine,
   storage : FileStorage,
   cfg : SeepHostConfig,
+  membership : HostMembership,
 ) -> Unit {
   let poller = match net::poller_new(w) {
     Ok(p) => p
@@ -1314,7 +1674,10 @@ pub fn run_seep_host_with_config(
     compact_byte_limit: cfg.compact_byte_limit,
     notif_queued: handle.notif_queued,
     notif_cap_limit: handle.notif_cap_limit,
+    membership: membership,
   }
+  // Membership duties for the roster the engine starts with (KeyShare, notices).
+  let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, [], monotonic_ms())
   let mut next_stream_id = 1
   let waker_fd_num = net::waker_fd(waker)
   let mut running = true
@@ -1388,6 +1751,7 @@ pub fn run_seep_host_with_config(
                             expected_peer: Some(peer_imm.to_bytes()),
                             authenticated_peer: None,
                             was_synchronized: false,
+                            reported_control: false,
                           }
                           streams.set(id, st)
                           fd_to_id.set(cfd, id)
@@ -1438,6 +1802,7 @@ pub fn run_seep_host_with_config(
                         expected_peer: peer_bytes,
                         authenticated_peer: None,
                         was_synchronized: false,
+                        reported_control: false,
                       }
                       streams.set(id, st)
                       fd_to_id.set(cfd, id)
@@ -1551,6 +1916,7 @@ pub fn run_seep_host_with_config(
                             expected_peer: peer_bytes,
                             authenticated_peer: None,
                             was_synchronized: false,
+                            reported_control: false,
                           }
                           streams.set(id, st)
                           fd_to_id.set(cfd, id)
@@ -1602,12 +1968,12 @@ pub fn run_seep_host_with_config(
                       }
                     }
                   }
-                  HostCommand::UpdateRoster(app_id, major, p_rw, p_ro, gid_imm, ros_imm, epoch_key_imm, reply) => {
+                  HostCommand::UpdateRoster(app_id, major, prefix, legacy, gid_imm, ros_imm, epoch_key_imm, reply) => {
                     let prof = seep::SeepAppProfile::{
                       app_id: app_id,
                       major_version: major,
-                      invite_prefix_rw: p_rw,
-                      invite_prefix_ro: p_ro,
+                      invite_prefix: prefix,
+                      legacy_invite_prefixes: split_prefixes(legacy),
                     }
                     match seep::AppDomain::new(prof) {
                       Err(_) => reply.send(false)
@@ -1762,6 +2128,18 @@ pub fn run_seep_host_with_config(
                   HostCommand::QueryReady(reply) => reply.send(true)
                   HostCommand::QuerySynchronized(sid, reply) => reply.send(engine.is_synchronized(sid))
                   HostCommand::QueryAuthenticatedCount(reply) => reply.send(auth_count[0])
+                  HostCommand::QueryRoster(reply) =>
+                  match engine.roster().encode() {
+                    Ok(b) => reply.send(Some(b.to_imm()))
+                    Err(_) => reply.send(None)
+                  }
+                  HostCommand::Membership(mcmd, reply) => {
+                    let (result, effs) = host_membership_command(storage, pstate, engine, mcmd, ev_now)
+                    let _ = host_process_effects(
+                      w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
+                    )
+                    reply.send(result)
+                  }
                 }
                 _ => break
               }
@@ -1787,6 +2165,7 @@ pub fn run_seep_host_with_config(
                       expected_peer: None,
                       authenticated_peer: None,
                       was_synchronized: false,
+                      reported_control: false,
                     }
                     streams.set(id, st)
                     fd_to_id.set(cfd, id)
@@ -2242,7 +2621,7 @@ pub fn run_pairing_initiator_transport(
   invite : seep::InviteCode,
   confirm_sas : (String) -> Bool,
   opts : PairingOptions,
-) -> Result[(seep::SignedRoster, Bytes), RuntimeError] {
+) -> Result[(seep::SignedRoster, Option[Bytes]), RuntimeError] {
   run_pairing_initiator_with_confirm(w, transport, domain, identity, invite, .Immediate(confirm_sas), opts.legacy_timeouts())
 }
 
@@ -2250,14 +2629,14 @@ pub fn run_pairing_initiator_transport(
 pub fn run_pairing_initiator_transport_pending_sas(
   w : World, transport : PairingTransport, domain : seep::AppDomain, identity : seep::DeviceIdentity,
   invite : seep::InviteCode, request_sas : (String) -> Option[PairingSasWait], timeouts : PairingTimeouts,
-) -> Result[(seep::SignedRoster, Bytes), RuntimeError] {
+) -> Result[(seep::SignedRoster, Option[Bytes]), RuntimeError] {
   run_pairing_initiator_with_confirm(w, transport, domain, identity, invite, .Pending(request_sas), timeouts)
 }
 
 fn run_pairing_initiator_with_confirm(
   w : World, transport : PairingTransport, domain : seep::AppDomain, identity : seep::DeviceIdentity,
   invite : seep::InviteCode, confirm_sas : PairingConfirm, timeouts : PairingTimeouts,
-) -> Result[(seep::SignedRoster, Bytes), RuntimeError] {
+) -> Result[(seep::SignedRoster, Option[Bytes]), RuntimeError] {
   let io = pairing_io_open(w, transport, timeouts)?
   let res = run_pairing_initiator_inner(w, io, domain, identity, invite, confirm_sas)
   net::poller_close(w, io.poller)
@@ -2271,7 +2650,7 @@ fn run_pairing_initiator_inner(
   identity : seep::DeviceIdentity,
   invite : seep::InviteCode,
   confirm_sas : PairingConfirm,
-) -> Result[(seep::SignedRoster, Bytes), RuntimeError] {
+) -> Result[(seep::SignedRoster, Option[Bytes]), RuntimeError] {
   pairing_io_wait_ready(w, io)?
   let ent = generate_connection_entropy()?
   let nonce = random_bytes_exact(32)?
@@ -2279,7 +2658,7 @@ fn run_pairing_initiator_inner(
     Ok(s) => s
     Err(e) => return Err(RuntimeError::Seep(e))
   }
-  let mut admitted : Option[(seep::SignedRoster, Bytes)] = None
+  let mut admitted : Option[(seep::SignedRoster, Option[Bytes])] = None
   let start_effs = session.step(seep::PairingEvent::Begin)
   let mut i = 0
   while i < start_effs.length() {
@@ -2318,14 +2697,14 @@ fn run_pairing_initiator_inner(
   }
 }
 
-///| Drive the responder (owner) side of `seep::PairingSession` over `DirectTcp` or `Relay` (TCP/WS/WSS),
+///| Drive the responder (issuing member) side of `seep::PairingSession` over `DirectTcp` or `Relay` (TCP/WS/WSS),
 ///| sending 45s `[0x00]` keepalives while listening, strictly consuming `[0x01]` before `TlsServer`,
 ///| and enforcing `FileStorage::approve_invite_and_persist` BEFORE transmitting `Welcome`.
 pub fn run_pairing_responder_transport(
   w : World,
   transport : PairingTransport,
   domain : seep::AppDomain,
-  owner : seep::DeviceIdentity,
+  issuer : seep::DeviceIdentity,
   roster : seep::SignedRoster,
   epoch_key : Bytes,
   storage : FileStorage,
@@ -2334,7 +2713,7 @@ pub fn run_pairing_responder_transport(
   opts : PairingOptions,
 ) -> Result[seep::SignedRoster, RuntimeError] {
   let completed = run_pairing_responder_with_confirm(
-    w, transport, domain, owner, roster, epoch_key, storage, invite, .Immediate(confirm_sas), opts.legacy_timeouts(),
+    w, transport, domain, issuer, roster, epoch_key, storage, invite, .Immediate(confirm_sas), opts.legacy_timeouts(),
   )?
   Ok(completed.roster)
 }
@@ -2356,7 +2735,7 @@ pub fn run_pairing_responder_transport_pending_sas(
   w : World,
   transport : PairingTransport,
   domain : seep::AppDomain,
-  owner : seep::DeviceIdentity,
+  issuer : seep::DeviceIdentity,
   roster : seep::SignedRoster,
   epoch_key : Bytes,
   storage : FileStorage,
@@ -2365,7 +2744,7 @@ pub fn run_pairing_responder_transport_pending_sas(
   opts : PairingOptions,
 ) -> Result[seep::SignedRoster, RuntimeError] {
   let completed = run_pairing_responder_with_confirm(
-    w, transport, domain, owner, roster, epoch_key, storage, invite, .Pending(request_sas), opts.legacy_timeouts(),
+    w, transport, domain, issuer, roster, epoch_key, storage, invite, .Pending(request_sas), opts.legacy_timeouts(),
   )?
   Ok(completed.roster)
 }
@@ -2383,18 +2762,18 @@ pub struct PairingResponderResult {
 
 ///| Accept a confirmed applicant with independent handshake, confirmation and Welcome deadlines.
 pub fn run_pairing_responder_transport_staged(
-  w : World, transport : PairingTransport, domain : seep::AppDomain, owner : seep::DeviceIdentity,
+  w : World, transport : PairingTransport, domain : seep::AppDomain, issuer : seep::DeviceIdentity,
   roster : seep::SignedRoster, epoch_key : Bytes, storage : FileStorage, invite : seep::InviteCode,
   request_sas : (String) -> Option[PairingSasWait], timeouts : PairingTimeouts,
 ) -> Result[PairingResponderResult, RuntimeError] {
-  run_pairing_responder_with_confirm(w, transport, domain, owner, roster, epoch_key, storage, invite, .Pending(request_sas), timeouts)
+  run_pairing_responder_with_confirm(w, transport, domain, issuer, roster, epoch_key, storage, invite, .Pending(request_sas), timeouts)
 }
 
 fn run_pairing_responder_with_confirm(
   w : World,
   transport : PairingTransport,
   domain : seep::AppDomain,
-  owner : seep::DeviceIdentity,
+  issuer : seep::DeviceIdentity,
   roster : seep::SignedRoster,
   epoch_key : Bytes,
   storage : FileStorage,
@@ -2403,7 +2782,7 @@ fn run_pairing_responder_with_confirm(
   opts : PairingTimeouts,
 ) -> Result[PairingResponderResult, RuntimeError] {
   let io = pairing_io_open(w, transport, opts)?
-  let res = run_pairing_responder_inner(w, io, domain, owner, roster, epoch_key, storage, invite, confirm_sas)
+  let res = run_pairing_responder_inner(w, io, domain, issuer, roster, epoch_key, storage, invite, confirm_sas)
   net::poller_close(w, io.poller)
   res
 }
@@ -2469,7 +2848,7 @@ fn run_pairing_responder_inner(
   w : World,
   io : PairingIo,
   domain : seep::AppDomain,
-  owner : seep::DeviceIdentity,
+  issuer : seep::DeviceIdentity,
   roster : seep::SignedRoster,
   epoch_key : Bytes,
   storage : FileStorage,
@@ -2480,7 +2859,12 @@ fn run_pairing_responder_inner(
   pairing_io_wait_ready(w, io)?
   let ent = generate_connection_entropy()?
   let nonce = random_bytes_exact(32)?
-  let session = match seep::PairingSession::new(domain, owner, invite, seep::InviteSide::Responder, ent, nonce) {
+  // Pre-SAS binding: the group and this issuer's own tenure (any active member may issue).
+  let issuer_scope = match roster.issuer_scope(issuer) {
+    Ok(sc) => sc
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  let session = match seep::PairingSession::new(domain, issuer, invite, seep::InviteSide::Responder, ent, nonce, Some(issuer_scope)) {
     Ok(s) => s
     Err(e) => return Err(RuntimeError::Seep(e))
   }
@@ -2511,7 +2895,7 @@ fn run_pairing_responder_inner(
           for effect in session.step(seep::PairingEvent::Confirm(sas)) { queue.push(effect) }
         }
         seep::PairingEffect::Confirmed(proof) => {
-          let (current, kind) = match storage.commit_pairing(w, domain, roster, owner, proof, epoch_key, io.deadline_ms, io.cancel) {
+          let (current, kind) = match storage.commit_pairing(w, domain, roster, issuer, proof, epoch_key, io.deadline_ms, io.cancel) {
             Ok(pair) => pair
             Err(RuntimeError::PairingRejected(reason)) => {
               pairing_send_rejection(w, io, session, reason)
@@ -2520,8 +2904,8 @@ fn run_pairing_responder_inner(
             Err(e) => return Err(e)
           }
           let event = match kind {
-            seep::PairingAdmission::ExistingMember => seep::PairingEvent::ResumeMembership(current, epoch_key)
-            _ => seep::PairingEvent::Admit(current, epoch_key)
+            seep::PairingAdmission::ExistingMember => seep::PairingEvent::ResumeMembership(current)
+            _ => seep::PairingEvent::Admit(current)
           }
           let outcome = match kind {
             seep::PairingAdmission::NewMember => PairingResponderOutcome::Admitted
@@ -2551,7 +2935,7 @@ pub fn run_pairing_initiator(
   identity : seep::DeviceIdentity,
   invite : seep::InviteCode,
   confirm_sas : (String) -> Bool,
-) -> Result[(seep::SignedRoster, Bytes), RuntimeError] {
+) -> Result[(seep::SignedRoster, Option[Bytes]), RuntimeError] {
   run_pairing_initiator_transport(
     w,
     PairingTransport::DirectTcp(fd),
@@ -2568,7 +2952,7 @@ pub fn run_pairing_responder(
   w : World,
   fd : Int,
   domain : seep::AppDomain,
-  owner : seep::DeviceIdentity,
+  issuer : seep::DeviceIdentity,
   roster : seep::SignedRoster,
   epoch_key : Bytes,
   storage : FileStorage,
@@ -2579,7 +2963,7 @@ pub fn run_pairing_responder(
     w,
     PairingTransport::DirectTcp(fd),
     domain,
-    owner,
+    issuer,
     roster,
     epoch_key,
     storage,

@@ -30,12 +30,19 @@ fn make_domain() -> seep::AppDomain {
     seep::SeepAppProfile::{
       app_id: "example-notes",
       major_version: 1,
-      invite_prefix_rw: "EXRW",
-      invite_prefix_ro: "EXRO",
+      invite_prefix: "EXM2",
+      legacy_invite_prefixes: ["EXRW", "EXRO"],
     }
   ) {
     Ok(d) => d
     Err(_) => panic("domain")
+  }
+}
+
+fn e2e_rand32() -> Bytes {
+  match fs_ops::random_bytes(32) {
+    Ok(b) => b
+    Err(_) => panic("rng")
   }
 }
 
@@ -91,8 +98,8 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
 
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster_a = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster_a = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
+  let epoch_key = grnd
   expect(store_a.save_roster(roster_a).is_ok(), "save initial roster_a")
 
   // 5-step real TCP pairing
@@ -104,7 +111,6 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
   ip4[0] = (127).to_byte()
   ip4[3] = (1).to_byte()
   let invite = match seep::InviteCode::new(
-    seep::MemberRole::ReadWrite,
     inv_secret,
     seep::InviteEndpoint::Direct(ip4, pair_port),
   ) {
@@ -175,11 +181,12 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
           )
           tcp_close(w, cfd)
           match res {
-            Ok((rb, ek)) => {
+            Ok((rb, Some(ek))) => {
               let enc = match rb.encode() { Ok(b) => b; Err(_) => panic("enc rb") }
               admitted_roster_ch.send(enc.to_imm())
               admitted_key_ch.send(ek.to_imm())
             }
+            Ok((_, None)) => panic("pairing initiator admitted without the current key")
             Err(e) => panic("pairing initiator failed: " + e.to_string())
           }
         }
@@ -242,7 +249,7 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
           let ra = match seep::SignedRoster::decode(dom, group_id_imm.to_bytes(), ra_final_imm.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
           let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, ida, ra, epoch_key_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng a") }
-          seep_runtime::run_seep_host(w, lfd_a, wk_a, cmds_a, handle_a, eng, sta)
+          seep_runtime::run_seep_host(w, lfd_a, wk_a, cmds_a, handle_a, eng, sta, seep_runtime::HostMembership::new(dom, ida))
         }
       )
       spawn(
@@ -253,7 +260,7 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
           let rb = match seep::SignedRoster::decode(dom, group_id_imm.to_bytes(), rb_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
           let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, rb, epoch_key_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng b") }
-          seep_runtime::run_seep_host(w, lfd_b, wk_b, cmds_b, handle_b, eng, stb)
+          seep_runtime::run_seep_host(w, lfd_b, wk_b, cmds_b, handle_b, eng, stb, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -338,12 +345,12 @@ fn test_relay_tcp_and_ws(w : World) -> Unit {
   let id_b = make_identity(domain)
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
   let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) { Ok(o) => o; Err(_) => panic("op") }
+  let op = match roster.sign_admit(id_a, id_b.device_card(), inv_id, grnd, e2e_rand32(), op_rnd) { Ok(o) => o; Err(_) => panic("op") }
   expect(roster.apply(op).is_ok(), "apply op")
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let epoch_key = grnd
 
   let (rlfd, rwk, rhandle) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
   let relay_port = rhandle.port
@@ -434,7 +441,7 @@ fn test_relay_tcp_and_ws(w : World) -> Unit {
                   let ra = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
                   let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
                   let eng = match seep::SeepEngine::new(dom, ida, ra, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("ea") }
-                  seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta)
+                  seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta, seep_runtime::HostMembership::new(dom, ida))
                 }
               )
               spawn(
@@ -445,7 +452,7 @@ fn test_relay_tcp_and_ws(w : World) -> Unit {
                   let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
                   let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
                   let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eb") }
-                  seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb)
+                  seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb, seep_runtime::HostMembership::new(dom, idb))
                 }
               )
               spawn(
@@ -1046,12 +1053,12 @@ fn test_http_hop_s3_and_webdav_blind_store(w : World) -> Unit {
           let id_b = make_identity(domain)
           let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
           let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-          let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+          let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
           let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
           let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-          let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) { Ok(o) => o; Err(_) => panic("op") }
+          let op = match roster.sign_admit(id_a, id_b.device_card(), inv_id, grnd, e2e_rand32(), op_rnd) { Ok(o) => o; Err(_) => panic("op") }
           expect(roster.apply(op).is_ok(), "apply op")
-          let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+          let epoch_key = grnd
           let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), epoch_key) { Ok(k) => k; Err(_) => panic("keys") }
 
           let blob_bytes = "example-blob-payload-for-blind-store-and-range-resume-0123456789".to_bytes()
@@ -1113,8 +1120,8 @@ fn test_idle_event_loop_zero_wakeups(w : World) -> Unit {
   let id = make_identity(domain)
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster = match seep::SignedRoster::create(domain, gseed, id, grnd) { Ok(r) => r; Err(_) => panic("roster") }
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
+  let epoch_key = grnd
 
   let (lfd, wk, cmds, handle) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
   let id_sec = id.encode_secret().to_imm()
@@ -1133,7 +1140,7 @@ fn test_idle_event_loop_zero_wakeups(w : World) -> Unit {
           let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
           let st = match seep_runtime::FileStorage::open(root) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, dev, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng") }
-          seep_runtime::run_seep_host(w, lfd, wk, cmds, handle, eng, st)
+          seep_runtime::run_seep_host(w, lfd, wk, cmds, handle, eng, st, seep_runtime::HostMembership::new(dom, dev))
         }
       )
       spawn(
@@ -1191,13 +1198,13 @@ fn test_wss_blind_relay_pairing_and_sync(w : World) -> Unit {
   let id_b = make_identity(domain)
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster_a = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster_a = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
+  let epoch_key = grnd
   let secret = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let ip4 = Bytes::new(4)
   ip4[0] = (127).to_byte()
   ip4[3] = (1).to_byte()
-  let invite = match seep::InviteCode::new(seep::MemberRole::ReadWrite, secret, seep::InviteEndpoint::Direct(ip4, rport)) { Ok(i) => i; Err(_) => panic("invite") }
+  let invite = match seep::InviteCode::new(secret, seep::InviteEndpoint::Direct(ip4, rport)) { Ok(i) => i; Err(_) => panic("invite") }
   let inv_text = invite.encode(domain)
   let pair_slot = crypto::sha256("wss-pair-slot".to_bytes())
   let sync_slot = crypto::sha256("wss-sync-slot".to_bytes())
@@ -1274,7 +1281,7 @@ fn test_wss_blind_relay_pairing_and_sync(w : World) -> Unit {
           rs.close(w)
           paired_ok.send(true)
           let eng = match seep::SeepEngine::new(dom, dev, updated, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng a") }
-          seep_runtime::run_seep_host(w, lfd_a, wk_a, cmds_a, handle_a, eng, st)
+          seep_runtime::run_seep_host(w, lfd_a, wk_a, cmds_a, handle_a, eng, st, seep_runtime::HostMembership::new(dom, dev))
         }
       )
 
@@ -1302,14 +1309,15 @@ fn test_wss_blind_relay_pairing_and_sync(w : World) -> Unit {
             fn(_sas : String) -> Bool { true },
             seep_runtime::PairingOptions::default(),
           ) {
-            Ok(v) => v
+            Ok((r, Some(k))) => (r, k)
+            Ok((_, None)) => panic("wss pair initiator: no key")
             Err(e) => panic("wss pair initiator: " + e.to_string())
           }
           rs.close(w)
           expect(st.save_roster(ros_b).is_ok(), "save ros b")
           paired_ok.send(true)
           let eng = match seep::SeepEngine::new(dom, dev, ros_b, ek_b, dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng b") }
-          seep_runtime::run_seep_host(w, lfd_b, wk_b, cmds_b, handle_b, eng, st)
+          seep_runtime::run_seep_host(w, lfd_b, wk_b, cmds_b, handle_b, eng, st, seep_runtime::HostMembership::new(dom, dev))
         }
       )
 
@@ -1815,15 +1823,15 @@ fn test_r2_s3_webdav_and_httphop_edges(w : World) -> Unit {
           let fid_b = make_identity(fdom)
           let fgseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("fgseed") }
           let fgrnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("fgrnd") }
-          let froster = match seep::SignedRoster::create(fdom, fgseed, fid_a, fgrnd) { Ok(r) => r; Err(_) => panic("froster") }
+          let froster = match seep::SignedRoster::create(fdom, fgseed, fid_a, fgrnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("froster") }
           let finv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("finv_id") }
           let fop_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("fop_rnd") }
-          let fop = match froster.sign_change(fid_a, seep::RosterChange::Admit(fid_b.device_card(), seep::MemberRole::ReadWrite, finv_id), fop_rnd) {
+          let fop = match froster.sign_admit(fid_a, fid_b.device_card(), finv_id, fgrnd, e2e_rand32(), fop_rnd) {
             Ok(o) => o
             Err(_) => panic("fop")
           }
           expect(froster.apply(fop).is_ok(), "apply fop")
-          let fkey = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("fkey") }
+          let fkey = fgrnd
           let fbkeys = match seep::BlindKeys::new(fdom, froster.epoch_id(), fkey) { Ok(k) => k; Err(_) => panic("fbkeys") }
           let frep_a = match seep::BlindReplica::new(fbkeys, froster, fid_a) { Ok(r) => r; Err(_) => panic("frep_a") }
           let frep_b = match seep::BlindReplica::new(fbkeys, froster, fid_b) { Ok(r) => r; Err(_) => panic("frep_b") }
@@ -2213,15 +2221,15 @@ fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
   let id_b = make_identity(domain)
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
   let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) {
+  let op = match roster.sign_admit(id_a, id_b.device_card(), inv_id, grnd, e2e_rand32(), op_rnd) {
     Ok(o) => o
     Err(_) => panic("op")
   }
   expect(roster.apply(op).is_ok(), "apply op")
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let epoch_key = grnd
 
   let id_a_sec = id_a.encode_secret().to_imm()
   let id_b_sec = id_b.encode_secret().to_imm()
@@ -2246,7 +2254,7 @@ fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
           let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
           let st = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, ida, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng a") }
-          seep_runtime::run_seep_host(w, lfd_a, wk_a, cmds_a, handle_a, eng, st)
+          seep_runtime::run_seep_host(w, lfd_a, wk_a, cmds_a, handle_a, eng, st, seep_runtime::HostMembership::new(dom, ida))
         }
       )
       spawn(
@@ -2257,7 +2265,7 @@ fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
           let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
           let st = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng b") }
-          seep_runtime::run_seep_host(w, lfd_b, wk_b, cmds_b, handle_b, eng, st)
+          seep_runtime::run_seep_host(w, lfd_b, wk_b, cmds_b, handle_b, eng, st, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -2334,7 +2342,7 @@ fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
           let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
           let st = match seep_runtime::FileStorage::open(root_c) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, ida, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng c") }
-          seep_runtime::run_seep_host(w, lfd_c, wk_c, cmds_c, handle_c, eng, st)
+          seep_runtime::run_seep_host(w, lfd_c, wk_c, cmds_c, handle_c, eng, st, seep_runtime::HostMembership::new(dom, ida))
         }
       )
       spawn(
@@ -2346,7 +2354,7 @@ fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
           let st = match seep_runtime::FileStorage::open(root_d) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng d") }
           let cfg = seep_runtime::SeepHostConfig::{ compact_delta_limit: 4, compact_byte_limit: 4194304L }
-          seep_runtime::run_seep_host_with_config(w, lfd_d, wk_d, cmds_d, handle_d, eng, st, cfg)
+          seep_runtime::run_seep_host_with_config(w, lfd_d, wk_d, cmds_d, handle_d, eng, st, cfg, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -2420,7 +2428,7 @@ fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
           let loaded = match st.load_sync_store() { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, ros, ek_imm.to_bytes(), loaded) { Ok(e) => e; Err(_) => panic("eng d2") }
           let cfg = seep_runtime::SeepHostConfig::{ compact_delta_limit: 4, compact_byte_limit: 4194304L }
-          seep_runtime::run_seep_host_with_config(w, lfd_d2, wk_d2, cmds_d2, handle_d2, eng, st, cfg)
+          seep_runtime::run_seep_host_with_config(w, lfd_d2, wk_d2, cmds_d2, handle_d2, eng, st, cfg, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -2479,7 +2487,7 @@ fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
             let loaded = match st.load_sync_store() { Ok(v) => v; Err(e) => panic(e.to_string()) }
             let eng = match seep::SeepEngine::new(dom, ida, ros, ek_imm.to_bytes(), loaded) { Ok(e) => e; Err(_) => panic("eng e") }
             let cfg = seep_runtime::SeepHostConfig::{ compact_delta_limit: 4, compact_byte_limit: 4194304L }
-            seep_runtime::run_seep_host_with_config(w, lfd_e, wk_e, cmds_e, handle_e, eng, st, cfg)
+            seep_runtime::run_seep_host_with_config(w, lfd_e, wk_e, cmds_e, handle_e, eng, st, cfg, seep_runtime::HostMembership::new(dom, ida))
           }
         )
         spawn(
@@ -2542,7 +2550,7 @@ fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
           let ros = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), ros_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ros") }
           let st = match seep_runtime::FileStorage::open(root_f) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, ida, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng f") }
-          seep_runtime::run_seep_host(w, lfd_f, wk_f, cmds_f, handle_f, eng, st)
+          seep_runtime::run_seep_host(w, lfd_f, wk_f, cmds_f, handle_f, eng, st, seep_runtime::HostMembership::new(dom, ida))
         }
       )
       spawn(
@@ -2588,7 +2596,7 @@ fn test_persist_delta_crash_reopen_and_compaction(w : World) -> Unit {
           let _ = fs_ops::remove(root_g + "/deltas", true)
           expect(fs_ops::write_file_atomic(root_g + "/deltas", "not-a-dir".to_bytes(), 384, false).is_ok(), "e2e10e block deltas")
           let eng = match seep::SeepEngine::new(dom, ida, ros, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng g") }
-          seep_runtime::run_seep_host_with_config(w, lfd_g, wk_g, cmds_g, handle_g, eng, st, seep_runtime::SeepHostConfig::default())
+          seep_runtime::run_seep_host_with_config(w, lfd_g, wk_g, cmds_g, handle_g, eng, st, seep_runtime::SeepHostConfig::default(), seep_runtime::HostMembership::new(dom, ida))
         }
       )
       spawn(
@@ -2726,15 +2734,15 @@ fn test_ws_relay_large_blob_1mib_chunked_frames(w : World) -> Unit {
   let id_b = make_identity(domain)
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
   let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) {
+  let op = match roster.sign_admit(id_a, id_b.device_card(), inv_id, grnd, e2e_rand32(), op_rnd) {
     Ok(o) => o
     Err(_) => panic("op")
   }
   expect(roster.apply(op).is_ok(), "e2e11 apply op")
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let epoch_key = grnd
 
   // 1 MiB blob = 4 x 256 KiB chunks (triggers 65,624 B inner TLS records on every piece)
   let blob_len = seep::chunk_size * 4
@@ -2847,7 +2855,7 @@ fn test_ws_relay_large_blob_1mib_chunked_frames(w : World) -> Unit {
           let ra = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
           let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, ida, ra, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("ea") }
-          seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta)
+          seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta, seep_runtime::HostMembership::new(dom, ida))
         }
       )
       spawn(
@@ -2858,7 +2866,7 @@ fn test_ws_relay_large_blob_1mib_chunked_frames(w : World) -> Unit {
           let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
           let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eb") }
-          seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb)
+          seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -2963,15 +2971,15 @@ fn test_stream_closed_notification(w : World) -> Unit {
   let id_b = make_identity(domain)
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
   let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) {
+  let op = match roster.sign_admit(id_a, id_b.device_card(), inv_id, grnd, e2e_rand32(), op_rnd) {
     Ok(o) => o
     Err(_) => panic("op")
   }
   expect(roster.apply(op).is_ok(), "e2e12 apply op")
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let epoch_key = grnd
 
   let (rlfd, rwk, rhandle) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
   let relay_url = "ws://127.0.0.1:" + rhandle.port.to_string()
@@ -3004,7 +3012,7 @@ fn test_stream_closed_notification(w : World) -> Unit {
           let ra = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
           let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, ida, ra, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("ea") }
-          seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta)
+          seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta, seep_runtime::HostMembership::new(dom, ida))
         }
       )
       spawn(
@@ -3015,7 +3023,7 @@ fn test_stream_closed_notification(w : World) -> Unit {
           let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
           let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eb") }
-          seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb)
+          seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -3305,15 +3313,15 @@ fn test_peer_synchronized_rising_edge(w : World) -> Unit {
   let id_b = make_identity(domain)
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
   let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let op = match roster.sign_change(id_a, seep::RosterChange::Admit(id_b.device_card(), seep::MemberRole::ReadWrite, inv_id), op_rnd) {
+  let op = match roster.sign_admit(id_a, id_b.device_card(), inv_id, grnd, e2e_rand32(), op_rnd) {
     Ok(o) => o
     Err(_) => panic("op")
   }
   expect(roster.apply(op).is_ok(), "e2e14 apply op")
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let epoch_key = grnd
 
   let (la, wa, ca, ha) = match seep_runtime::seep_host_prepare(w, "127.0.0.1", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
   let (lb, wb, cb, hb) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
@@ -3338,7 +3346,7 @@ fn test_peer_synchronized_rising_edge(w : World) -> Unit {
           let ra = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("ra") }
           let sta = match seep_runtime::FileStorage::open(root_a) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, ida, ra, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("ea") }
-          seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta)
+          seep_runtime::run_seep_host(w, la, wa, ca, ha, eng, sta, seep_runtime::HostMembership::new(dom, ida))
         }
       )
       spawn(
@@ -3349,7 +3357,7 @@ fn test_peer_synchronized_rising_edge(w : World) -> Unit {
           let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
           let stb = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eb") }
-          seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb)
+          seep_runtime::run_seep_host(w, lb, wb, cb, hb, eng, stb, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -3448,15 +3456,22 @@ fn test_readonly_apply_blind_delta_and_noop(w : World) -> Unit {
   let id_ro = make_identity(domain)
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster = match seep::SignedRoster::create(domain, gseed, id_rw, grnd) { Ok(r) => r; Err(_) => panic("roster") }
+  // v2 has no read-only invitation: a v1 read-only device becomes `LegacyReadOnly` when its
+  // v1 roster is migrated, and keeps reading (blind deltas) without writing.
+  let v1 = match seep::V1Roster::create(domain, gseed, id_rw, grnd) { Ok(r) => r; Err(_) => panic("v1 roster") }
   let inv_id = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let op_rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let op = match roster.sign_change(id_rw, seep::RosterChange::Admit(id_ro.device_card(), seep::MemberRole::ReadOnly, inv_id), op_rnd) {
+  let op = match v1.sign_change(id_rw, seep::V1Change::Admit(id_ro.device_card(), seep::V1Role::ReadOnly, inv_id), op_rnd) {
     Ok(o) => o
     Err(_) => panic("op")
   }
-  expect(roster.apply(op).is_ok(), "e2e15 apply op")
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  expect(v1.apply(op).is_ok(), "e2e15 apply op")
+  let roster = match seep::SignedRoster::migrate_v1(domain, v1) { Ok(r) => r; Err(_) => panic("e2e15 migrate") }
+  match roster.member(id_ro.device_card().fingerprint()) {
+    Some(m) => expect(m.status is seep::MemberStatus::LegacyReadOnly, "e2e15 migrated read-only stays LegacyReadOnly")
+    None => panic("e2e15 read-only member")
+  }
+  let epoch_key = e2e_rand32()
 
   // Build a valid remote DeltaBatch authored by RW member containing an unregistered BlobRef.
   let act_rw = id_rw.device_card().actor_id()
@@ -3497,7 +3512,7 @@ fn test_readonly_apply_blind_delta_and_noop(w : World) -> Unit {
           let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
           let st = match seep_runtime::FileStorage::open(root_ro) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng ro") }
-          seep_runtime::run_seep_host(w, lfd, wk, cmds, handle, eng, st)
+          seep_runtime::run_seep_host(w, lfd, wk, cmds, handle, eng, st, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -3531,7 +3546,127 @@ fn test_readonly_apply_blind_delta_and_noop(w : World) -> Unit {
   expect(loaded.canonical_projection() == expected_proj, "e2e15 restarted store projection must match remote BlobRef batch")
 
   remove_dir(root_ro)
-  io_println(w, "ok   E2E-15: ReadOnly apply_local_delta rejected, apply_blind_delta (unregistered BlobRef) persisted + duplicate no-op instant Ok(())")
+  io_println(w, "ok   E2E-15: migrated v1 LegacyReadOnly apply_local_delta rejected, apply_blind_delta (unregistered BlobRef) persisted + duplicate no-op instant Ok(())")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 15b: v2 equal members: a non-founder removes a member over the host handle; the removed
+//         device still connects, gets a HistoricalRosterOnly control stream and learns its removal
+// ---------------------------------------------------------------------------------------------
+
+fn wait_membership(handle : seep_runtime::SeepHostHandle, w : World, want : (seep_runtime::MembershipEvent) -> Bool) -> Bool {
+  let mut waited = 0
+  while waited < 10000 {
+    match handle.try_recv_notification() {
+      Some(seep_runtime::HostNotification::Membership(ev)) => if want(ev) { return true }
+      Some(_) => ()
+      None => {
+        sleep_ms(w, 20)
+        waited = waited + 20
+      }
+    }
+  }
+  false
+}
+
+fn test_v2_removal_and_historical_roster(w : World) -> Unit {
+  let root_b = temp_dir("e2e17-b")
+  let root_c = temp_dir("e2e17-c")
+  let domain = make_domain()
+  let id_a = make_identity(domain)
+  let id_b = make_identity(domain)
+  let id_c = make_identity(domain)
+  let key = e2e_rand32()
+  let roster = match seep::SignedRoster::create(domain, e2e_rand32(), id_a, key, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
+  // A admits B, then B (an equal member, not the founder) admits C.
+  match roster.sign_admit(id_a, id_b.device_card(), e2e_rand32(), key, e2e_rand32(), e2e_rand32()) { Ok(_) => (); Err(_) => panic("admit b") }
+  match roster.sign_admit(id_b, id_c.device_card(), e2e_rand32(), key, e2e_rand32(), e2e_rand32()) { Ok(_) => (); Err(_) => panic("admit c") }
+  let st_b = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let st_c = match seep_runtime::FileStorage::open(root_c) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  expect(st_b.save_roster(roster).is_ok() && st_c.save_roster(roster).is_ok(), "e2e17 seed rosters")
+  let (lfd_c, wk_c, cmds_c, handle_c) = match seep_runtime::seep_host_prepare_with_notif_cap(w, "127.0.0.1", 0, 512) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let (lfd_b, wk_b, cmds_b, handle_b) = match seep_runtime::seep_host_prepare_with_notif_cap(w, "", 0, 512) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+  let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
+  let gid = roster.group_id().to_imm()
+  let key_imm = key.to_imm()
+  let sec_b = id_b.encode_secret().to_imm()
+  let sec_c = id_c.encode_secret().to_imm()
+  let fp_b = id_b.device_card().fingerprint().to_imm()
+  let fp_c = id_c.device_card().fingerprint().to_imm()
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idc = match seep::DeviceIdentity::decode_secret(dom, sec_c.to_bytes()) { Ok(v) => v; Err(_) => panic("idc") }
+          let rc = match seep::SignedRoster::decode(dom, gid.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rc") }
+          let st = match seep_runtime::FileStorage::open(root_c) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idc, rc, key_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng c") }
+          seep_runtime::run_seep_host(w, lfd_c, wk_c, cmds_c, handle_c, eng, st, seep_runtime::HostMembership::new(dom, idc))
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let idb = match seep::DeviceIdentity::decode_secret(dom, sec_b.to_bytes()) { Ok(v) => v; Err(_) => panic("idb") }
+          let rb = match seep::SignedRoster::decode(dom, gid.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
+          let st = match seep_runtime::FileStorage::open(root_b) { Ok(v) => v; Err(e) => panic(e.to_string()) }
+          let eng = match seep::SeepEngine::new(dom, idb, rb, key_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng b") }
+          seep_runtime::run_seep_host(w, lfd_b, wk_b, cmds_b, handle_b, eng, st, seep_runtime::HostMembership::new(dom, idb))
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          expect(handle_c.wait_ready(w).is_ok() && handle_b.wait_ready(w).is_ok(), "e2e17 hosts ready")
+          // C (admitted by B, not the founder) removes B: Revoke + EpochAdvance in one durable write.
+          expect(handle_c.remove_member(w, fp_b.to_bytes()).is_ok(), "e2e17 C removes B")
+          let rc = match handle_c.roster_bytes(w) {
+            Some(b) => match seep::SignedRoster::decode(dom, gid.to_bytes(), b) { Ok(r) => r; Err(_) => panic("rc dec") }
+            None => panic("rc bytes")
+          }
+          expect(rc.member(fp_b.to_bytes()).is_none() && rc.epoch_id() != rc.root_id(), "e2e17 B out, new epoch")
+          // B, still on the old epoch, dials C: C serves it a HistoricalRosterOnly control stream.
+          let sid = match handle_b.dial_direct(w, "127.0.0.1", handle_c.listen_port, fp_c.to_bytes()) {
+            Ok(id) => id
+            Err(e) => panic("e2e17 dial: " + e.to_string())
+          }
+          expect(sid > 0, "e2e17 stream")
+          expect(wait_membership(handle_c, w, fn(ev) { ev is seep_runtime::MembershipEvent::HistoricalRosterOnly(_) }),
+            "e2e17 C reports the control-only stream")
+          let mut waited = 0
+          let mut learned = false
+          while waited < 10000 && !learned {
+            match handle_b.roster_bytes(w) {
+              Some(b) => match seep::SignedRoster::decode(dom, gid.to_bytes(), b) {
+                Ok(r) => learned = r.member(fp_b.to_bytes()).is_none()
+                Err(_) => ()
+              }
+              None => ()
+            }
+            if !learned {
+              sleep_ms(w, 25)
+              waited = waited + 25
+            }
+          }
+          expect(learned, "e2e17 B paged the roster and learned its removal")
+          handle_b.stop(w)
+          handle_c.stop(w)
+        }
+      )
+    }
+  )
+  let durable_b = match st_b.load_roster(domain, gid.to_bytes()) { Ok(Some(r)) => r; _ => panic("e2e17 reload b") }
+  expect(durable_b.member(fp_b.to_bytes()).is_none() && !durable_b.is_reader(fp_b.to_bytes()), "e2e17 B's durable roster shows the removal")
+  let durable_c = match st_c.load_roster(domain, gid.to_bytes()) { Ok(Some(r)) => r; _ => panic("e2e17 reload c") }
+  expect(durable_c.tip() == durable_b.tip(), "e2e17 both durable rosters agree")
+  remove_dir(root_b)
+  remove_dir(root_c)
+  io_println(w, "ok   E2E-15b: v2 non-founder removal over the handle + HistoricalRosterOnly control stream teaches the removed device")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3559,8 +3694,8 @@ fn test_paged_snapshot_over_16mib(w : World) -> Unit {
   let id_a = make_identity(domain)
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
+  let epoch_key = grnd
   let actor_imm = id_a.device_card().actor_id().to_imm()
 
   let (lfd, wk, cmds, handle) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
@@ -3585,7 +3720,7 @@ fn test_paged_snapshot_over_16mib(w : World) -> Unit {
           let st = match seep_runtime::FileStorage::open(root) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng") }
           let cfg = seep_runtime::SeepHostConfig::{ compact_delta_limit: 64, compact_byte_limit: 67108864L }
-          seep_runtime::run_seep_host_with_config(w, lfd, wk, cmds, handle, eng, st, cfg)
+          seep_runtime::run_seep_host_with_config(w, lfd, wk, cmds, handle, eng, st, cfg, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -3695,8 +3830,8 @@ fn test_wait_ready_ok_and_init_failure(w : World) -> Unit {
   let id_a = make_identity(domain)
   let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd) { Ok(r) => r; Err(_) => panic("roster") }
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let roster = match seep::SignedRoster::create(domain, gseed, id_a, grnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
+  let epoch_key = grnd
   let id_sec = id_a.encode_secret().to_imm()
   let roster_enc = match roster.encode() { Ok(b) => b.to_imm(); Err(_) => panic("enc") }
   let gid_imm = roster.group_id().to_imm()
@@ -3719,7 +3854,7 @@ fn test_wait_ready_ok_and_init_failure(w : World) -> Unit {
           let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
           let st = match seep_runtime::FileStorage::open(root_ok) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng") }
-          seep_runtime::run_seep_host(w, lfd_ok, wk_ok, cmds_ok, handle_ok, eng, st)
+          seep_runtime::run_seep_host(w, lfd_ok, wk_ok, cmds_ok, handle_ok, eng, st, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -3756,7 +3891,7 @@ fn test_wait_ready_ok_and_init_failure(w : World) -> Unit {
           let rb = match seep::SignedRoster::decode(dom, gid_imm.to_bytes(), roster_enc.to_bytes()) { Ok(v) => v; Err(_) => panic("rb") }
           let st = match seep_runtime::FileStorage::open(root_bad) { Ok(v) => v; Err(e) => panic(e.to_string()) }
           let eng = match seep::SeepEngine::new(dom, idb, rb, ek_imm.to_bytes(), dstate_sync::SyncStore::new()) { Ok(e) => e; Err(_) => panic("eng") }
-          seep_runtime::run_seep_host(w, lfd_bad, wk_bad, cmds_bad, handle_bad, eng, st)
+          seep_runtime::run_seep_host(w, lfd_bad, wk_bad, cmds_bad, handle_bad, eng, st, seep_runtime::HostMembership::new(dom, idb))
         }
       )
       spawn(
@@ -3778,14 +3913,17 @@ fn test_wait_ready_ok_and_init_failure(w : World) -> Unit {
   io_println(w, "ok   E2E-18: SeepHostHandle::wait_ready returns Ok(()) when ready and Err(Closed) on storage startup failure")
 }
 
-fn snapshot_test_engine(store : dstate_sync::SyncStore) -> seep::SeepEngine {
+fn snapshot_test_engine(store : dstate_sync::SyncStore) -> (seep::SeepEngine, seep_runtime::HostMembership) {
   let domain = make_domain()
   let id = make_identity(domain)
   let seed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
   let rnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster = match seep::SignedRoster::create(domain, seed, id, rnd) { Ok(r) => r; Err(_) => panic("roster") }
-  let key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  match seep::SeepEngine::new(domain, id, roster, key, store) { Ok(e) => e; Err(_) => panic("engine") }
+  let roster = match seep::SignedRoster::create(domain, seed, id, rnd, e2e_rand32(), e2e_rand32()) { Ok(r) => r; Err(_) => panic("roster") }
+  let key = rnd
+  match seep::SeepEngine::new(domain, id, roster, key, store) {
+    Ok(e) => (e, seep_runtime::HostMembership::new(domain, id))
+    Err(_) => panic("engine")
+  }
 }
 
 // Inline values are capped at 16 KiB. Grow the field key to exercise the wire
@@ -3818,7 +3956,8 @@ fn test_single_cell_snapshot(w : World, size : Int) -> Unit {
           let value = dstate_sync::CellValue::Bytes(make_sized_payload(1, seep::inline_max_bytes))
           let _ = store.apply_local_cell(dstate_sync::Cell::new("one", large_field(size), birth, clock, value))
           expect(store.total_cell_count() == 1, "expected one source cell")
-          seep_runtime::run_seep_host(w, lfd, wk, cmds, handle, snapshot_test_engine(store), st)
+          let (eng, membership) = snapshot_test_engine(store)
+          seep_runtime::run_seep_host(w, lfd, wk, cmds, handle, eng, st, membership)
         }
       )
       expect(handle.wait_ready(w).is_ok(), "single-cell host startup")
@@ -3863,8 +4002,8 @@ fn test_registration_failure(w : World, closed_waker : Bool) -> Unit {
         s,
         fn() -> Unit {
           let st = match seep_runtime::FileStorage::open(root) { Ok(v) => v; Err(e) => panic(e.to_string()) }
-          let eng = snapshot_test_engine(dstate_sync::SyncStore::new())
-          seep_runtime::run_seep_host(w, fd, wk, cmds, handle, eng, st)
+          let (eng, membership) = snapshot_test_engine(dstate_sync::SyncStore::new())
+          seep_runtime::run_seep_host(w, fd, wk, cmds, handle, eng, st, membership)
         }
       )
       match handle.wait_ready(w) {
@@ -4390,6 +4529,7 @@ pub fn main(w : World) -> Int {
   test_relay_32_pairs_full_backpressure(w)
   test_peer_synchronized_rising_edge(w)
   test_readonly_apply_blind_delta_and_noop(w)
+  test_v2_removal_and_historical_roster(w)
   test_paged_snapshot_over_16mib(w)
   test_abort_prepared_releases_port(w)
   test_wait_ready_ok_and_init_failure(w)
@@ -4401,6 +4541,6 @@ pub fn main(w : World) -> Int {
   io_println(w, "ok   E2E-20: listener and waker registration failures close wait_ready and emit Fault")
   test_relay_phase_diagnostics_and_cancel(w)
   io_println(w, "ok   E2E-21: relay phase diagnostics, timeout/cancel/early-close and 101+ready framing")
-  io_println(w, "ALL seep_runtime E2E tests passed (21/21)")
+  io_println(w, "ALL seep_runtime E2E tests passed (22/22)")
   0
 }

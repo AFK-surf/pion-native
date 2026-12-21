@@ -18,8 +18,8 @@ fn test_domain() -> seep::AppDomain {
     seep::SeepAppProfile::{
       app_id: "example-notes",
       major_version: 1,
-      invite_prefix_rw: "EXRW",
-      invite_prefix_ro: "EXRO",
+      invite_prefix: "EXM2",
+      legacy_invite_prefixes: ["EXRW", "EXRO"],
     },
   ) {
     Ok(d) => d
@@ -54,6 +54,34 @@ fn make_identity(domain : seep::AppDomain) -> seep::DeviceIdentity {
   }
 }
 
+fn rand_bytes(n : Int) -> Bytes {
+  match fs_ops::random_bytes(n) {
+    Ok(b) => b
+    Err(_) => panic("rng")
+  }
+}
+
+///| New v2 group founded by `founder` whose first epoch key is `epoch_key`.
+fn test_roster(domain : seep::AppDomain, founder : seep::DeviceIdentity, epoch_key : Bytes) -> seep::SignedRoster {
+  match seep::SignedRoster::create(domain, rand_bytes(32), founder, epoch_key, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("roster create")
+  }
+}
+
+///| Admit `card` (signed by `issuer`, Welcome sealing `epoch_key`) in one durable roster transaction.
+fn persist_admit(
+  storage : FileStorage, domain : seep::AppDomain, roster : seep::SignedRoster, issuer : seep::DeviceIdentity,
+  card : seep::DeviceCard, epoch_key : Bytes,
+) -> Result[RosterCommit, RuntimeError] {
+  storage.roster_transaction(domain, roster, issuer, fn(work) {
+    match work.sign_admit(issuer, card, rand_bytes(32), epoch_key, rand_bytes(32), rand_bytes(32)) {
+      Ok(op) => Ok(([op], None))
+      Err(e) => Err(RuntimeError::Seep(e))
+    }
+  })
+}
+
 fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
   let root = make_temp_root("sas")
   let fd = tcp_listen(w, "127.0.0.1", 0)
@@ -63,7 +91,7 @@ fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
   let ip = Bytes::new(4)
   ip[0] = 127.to_byte()
   ip[3] = 1.to_byte()
-  guard seep::InviteCode::new(.ReadWrite, Bytes::new(32), .Direct(ip, port)) is Ok(invite) &&
+  guard seep::InviteCode::new(Bytes::new(32), .Direct(ip, port)) is Ok(invite) &&
   dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(join_fd) else {
     panic("pairing invite")
   }
@@ -81,8 +109,8 @@ fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
     let _ = spawn(s, fn() {
       let domain = test_domain()
       let owner = make_identity(domain)
+      let roster = test_roster(domain, owner, Bytes::new(32))
       guard seep::InviteCode::decode(ticket, domain) is Ok(code) &&
-      seep::SignedRoster::create(domain, Bytes::new(32), owner, Bytes::new(32)) is Ok(roster) &&
       FileStorage::open(root) is Ok(storage) && storage.save_roster(roster).is_ok() else {
         panic("owner fixture")
       }
@@ -96,7 +124,11 @@ fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
       )
       tcp_close(w, owner_fd)
       let used = match storage.load_roster(domain, roster.group_id()) {
-        Ok(Some(current)) => current.invite_used(code.id(domain))
+        Ok(Some(current)) =>
+        match current.member(owner.device_card().fingerprint()) {
+          Some(me) => current.invite_used(code.id(domain, current.group_id(), owner.device_card().fingerprint(), me.grant))
+          None => false
+        }
         _ => panic("read durable pairing result")
       }
       let _ = owner_result.send(if result is Err(RuntimeError::Closed) && !used { 0 } else if result.is_ok() && used { 1 } else { 2 })
@@ -296,13 +328,9 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
     "identity fingerprint mismatch",
   )
 
-  // 2. Roster q3: stale-tip rejection across two loaded copies
-  let gseed = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let grnd = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let roster_a = match seep::SignedRoster::create(domain, gseed, founder, grnd) {
-    Ok(r) => r
-    Err(_) => panic("roster create")
-  }
+  // 2. Roster v2: a stale handle merges (causal union) instead of overwriting newer operations
+  let roster_a = test_roster(domain, founder, rand_bytes(32))
+  let group_key = match roster_a.open_epoch(founder) { Ok(k) => k; Err(_) => panic("founder key") }
   expect(storage.save_roster(roster_a).is_ok(), "save_roster")
   // Load a second stale copy at the same tip
   let roster_stale = match storage.load_roster(domain, roster_a.group_id()) {
@@ -312,36 +340,23 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
       panic("load_roster stale")
     }
   }
-  let inv2 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let op = match storage.sign_apply_persist_roster_change(
-    domain,
-    roster_a,
-    founder,
-    seep::RosterChange::Admit(member2.device_card(), seep::MemberRole::ReadWrite, inv2),
-  ) {
-    Ok(o) => o
+  let commit = match persist_admit(storage, domain, roster_a, founder, member2.device_card(), group_key) {
+    Ok(c) => c
     Err(e) => {
       cleanup_root(root)
-      panic("sign_apply_persist: " + e.to_string())
+      panic("admit member2: " + e.to_string())
     }
   }
-  expect(roster_a.tip() == op.operation_id(), "tip must advance immediately")
-  // Stale copy must be rejected with Conflict and must NOT overwrite disk or pollute itself!
-  let stale_tip_before = roster_stale.tip()
-  let inv3 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  match storage.sign_apply_persist_roster_change(
-    domain,
-    roster_stale,
-    founder,
-    seep::RosterChange::Admit(member3.device_card(), seep::MemberRole::ReadWrite, inv3),
-  ) {
-    Err(RuntimeError::Conflict(_)) => ()
-    _ => {
+  expect(commit.ops.length() == 1 && roster_a.tip() == commit.ops[0].operation_id(), "tip must advance immediately")
+  // The stale copy signs on the union of disk and its own operations: member2 survives.
+  match persist_admit(storage, domain, roster_stale, founder, member3.device_card(), group_key) {
+    Ok(c) => expect(c.roster.member(member2.device_card().fingerprint()).is_some(), "union keeps member2")
+    Err(e) => {
       cleanup_root(root)
-      panic("stale roster handle should be rejected with Conflict")
+      panic("stale handle must merge, not fail: " + e.to_string())
     }
   }
-  expect(roster_stale.tip() == stale_tip_before, "stale roster must remain unpolluted")
+  expect(roster_stale.member(member2.device_card().fingerprint()).is_some(), "stale handle advanced to the union")
   let loaded_roster = match storage.load_roster(domain, roster_a.group_id()) {
     Ok(Some(r)) => r
     _ => {
@@ -349,24 +364,24 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
       panic("load_roster")
     }
   }
-  expect(loaded_roster.tip() == roster_a.tip(), "disk roster must remain at roster_a tip")
   expect(loaded_roster.member(member2.device_card().fingerprint()).is_some(), "member2 persisted")
+  expect(loaded_roster.member(member3.device_card().fingerprint()).is_some(), "member3 persisted")
+  expect(loaded_roster.tip() == roster_stale.tip(), "disk roster equals the merged handle")
+  // An older snapshot written by the engine path never drops newer durable operations.
+  expect(storage.persist_received_roster(domain, roster_a).is_ok(), "persist older engine roster")
+  match storage.load_roster(domain, roster_a.group_id()) {
+    Ok(Some(r)) => expect(r.member(member3.device_card().fingerprint()).is_some(), "older snapshot merged, not overwritten")
+    _ => panic("reload after older snapshot")
+  }
 
-  // 3. Roster q3: disk persistence failure leaves live roster unpolluted (zero pollution)
+  // 3. Roster v2: disk persistence failure leaves live roster unpolluted (zero pollution)
   let ro_root = make_temp_root("ro-fail")
   let ro_storage = match FileStorage::open(ro_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
   expect(ro_storage.save_roster(loaded_roster).is_ok(), "seed ro_storage")
-  // Replace state/roster.bin with a directory or chmod state/ read-only (works on POSIX; on Windows/root fallback check)
   let tip_before_fail = loaded_roster.tip()
   let _ = fs_ops::remove(ro_root + "/state/roster.bin", false)
   let _ = fs_ops::mkdir_p(ro_root + "/state/roster.bin", 448)
-  let inv4 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let fail_res = ro_storage.sign_apply_persist_roster_change(
-    domain,
-    loaded_roster,
-    founder,
-    seep::RosterChange::Admit(member3.device_card(), seep::MemberRole::ReadWrite, inv4),
-  )
+  let fail_res = persist_admit(ro_storage, domain, loaded_roster, founder, make_identity(domain).device_card(), group_key)
   expect(fail_res.is_err(), "persisting over directory path must fail")
   expect(loaded_roster.tip() == tip_before_fail, "live roster tip must remain unpolluted after persist failure")
   cleanup_root(ro_root)

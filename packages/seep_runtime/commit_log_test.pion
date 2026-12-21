@@ -250,6 +250,7 @@ test "committed log: full-state replacement bumps the epoch before the snapshot"
     compact_byte_limit: 4194304L,
     notif_queued: AtomicInt::new(0),
     notif_cap_limit: 4,
+    membership: cl_membership(),
   }
   cl_expect(host_persist_replaced_state(st, pstate, store), "replacement persisted")
   match st.read_committed_deltas(c0, 16, 16777216L) {
@@ -276,10 +277,18 @@ test "committed log: full-state replacement bumps the epoch before the snapshot"
 
 fn cl_domain() -> seep::AppDomain {
   match seep::AppDomain::new(
-    seep::SeepAppProfile::{ app_id: "example-commit-log", major_version: 1, invite_prefix_rw: "EXCW", invite_prefix_ro: "EXCR" },
+    seep::SeepAppProfile::{ app_id: "example-commit-log", major_version: 1, invite_prefix: "EXC2", legacy_invite_prefixes: [] },
   ) {
     Ok(d) => d
     Err(_) => panic("domain")
+  }
+}
+
+fn cl_membership() -> HostMembership {
+  let domain = cl_domain()
+  match seep::DeviceIdentity::generate(domain, cl_rng(32), cl_rng(64), cl_rng(32)) {
+    Ok(id) => HostMembership::new(domain, id)
+    Err(_) => panic("identity")
   }
 }
 
@@ -297,7 +306,7 @@ test "committed log: host exposes only durable commits, survives lost notificati
     Ok(id) => id
     Err(_) => panic("identity")
   }
-  let roster = match seep::SignedRoster::create(domain, cl_rng(32), identity, cl_rng(32)) {
+  let roster = match seep::SignedRoster::create(domain, cl_rng(32), identity, cl_rng(32), cl_rng(32), cl_rng(32)) {
     Ok(r) => r
     Err(_) => panic("roster")
   }
@@ -324,7 +333,7 @@ test "committed log: host exposes only durable commits, survives lost notificati
         panic("host fixture")
       }
       let cfg = SeepHostConfig::{ compact_delta_limit: 2, compact_byte_limit: 4194304L }
-      run_seep_host_with_config(w, lfd, waker, cmds, handle, engine, cl_open(root), cfg)
+      run_seep_host_with_config(w, lfd, waker, cmds, handle, engine, cl_open(root), cfg, HostMembership::new(dom, id))
     })
     cl_expect(handle.wait_ready(w).is_ok(), "host ready")
     let (base, c0) = match handle.committed_snapshot(w, Some(CommitRetention::default())) {
@@ -552,6 +561,7 @@ test "committed log: blocked persistence refuses delta and full-state writes unt
     compact_byte_limit: 4194304L,
     notif_queued: AtomicInt::new(0),
     notif_cap_limit: 4,
+    membership: cl_membership(),
   }
   let d1 = cl_delta(cl_actor(), 1L, "blocked")
   let (blocked_ok, _) = host_persist_delta(st, pstate, 1L, d1)
@@ -572,6 +582,7 @@ test "committed log: blocked persistence refuses delta and full-state writes unt
     compact_byte_limit: 4194304L,
     notif_queued: AtomicInt::new(0),
     notif_cap_limit: 4,
+    membership: cl_membership(),
   }
   let (ok, _) = host_persist_delta(cl_open(root), fresh, 1L, d1)
   cl_expect(ok, "write after restart")

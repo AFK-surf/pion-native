@@ -1,0 +1,296 @@
+import "base64"
+import "crypto"
+import "dstate_sync"
+import "seep"
+
+fn share_result[T](result : Result[T, RuntimeError]) -> T {
+  match result {
+    Ok(value) => value
+    Err(error) => panic(error.to_string())
+  }
+}
+
+fn share_manifest(data : Bytes) -> dstate_sync::BlobManifest {
+  guard dstate_sync::BlobManifest::from_bytes(data, seep::share_block_bytes) is Ok(manifest) else { panic("manifest") }
+  manifest
+}
+
+fn share_fixture_offer(
+  cap : seep::ShareCapability, signing_seed : Bytes, manifests : Array[dstate_sync::BlobManifest],
+) -> ShareOffer {
+  guard seep::ShareTable::new(manifests) is Ok(table) &&
+  seep::ShareHead::sign(cap, signing_seed, 1L, 0L, table) is Ok(head) else { panic("offer") }
+  ShareOffer::{head, table}
+}
+
+fn share_fixture_root(objects : Array[dstate_sync::BlobManifest]) -> dstate_sync::SyncStore {
+  let state = dstate_sync::SyncStore::new()
+  let actor = Bytes::new(16)
+  actor[0] = (1).to_byte()
+  let live = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, actor)
+  let _ = state.apply_local_entity("page", dstate_sync::EntityLifecycle::live(live))
+  for i, manifest in objects {
+    guard manifest.blob_ref() is Ok(blob) else { panic("blob reference") }
+    let seq = i.to_int64() + 2L
+    let event = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, actor)
+    let _ = state.apply_local_cell(dstate_sync::Cell::new("page", i.to_string(), live, event, .BlobRef(blob)))
+  }
+  state
+}
+
+fn run_share_pair(w : World, via_relay : Bool) -> Unit {
+  let root_a = make_temp_root("share-a")
+  let root_b = make_temp_root("share-b")
+  let signing_seed = rand_bytes(32).to_imm()
+  let capability = match seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), signing_seed.to_bytes()) {
+    Ok(value) => value.encode_link()
+    Err(_) => panic("share link")
+  }
+  let listener = if via_relay { -1 } else { tcp_listen(w, "127.0.0.1", 0) }
+  let direct_port = if via_relay { 0 } else { tcp_local_port(w, listener) }
+  let relay = if via_relay { Some(share_result(relay_bind(w, "127.0.0.1", 0))) } else { None }
+  let announcement : Channel[ImmBytes] = Channel::new(1)
+  let remote_closed : Channel[Bool] = Channel::new(1)
+  scope(w, fn(s) {
+    if relay is Some((fd, waker, server)) {
+      let _ = spawn(s, fn() {
+        guard seep::RelayCore::new(None) is Ok(core) else { panic("relay") }
+        serve_relay_loop(w, fd, waker, server, core)
+      })
+    }
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let data = Bytes::new(seep::share_block_bytes)
+      let source = share_manifest(data)
+      let incoming = share_manifest("block held by the guest".to_bytes())
+      let foreign = share_manifest("unsigned application root".to_bytes())
+      let roots = share_fixture_root([source, incoming])
+      let store = share_result(FileStorage::open(root_a))
+      let role = if via_relay { seep::SharePeerRole::Guest } else { seep::SharePeerRole::Main }
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), role,
+        committed=Some(fn() { roots }), manifest=Some(fn(digest) {
+          if digest == incoming.digest { Some(incoming) } else if digest == foreign.digest { Some(foreign) } else { None }
+      })))
+      let offer = share_fixture_offer(cap, signing_seed.to_bytes(), [source, incoming, foreign])
+      expect(share_result(host.install_offer(w, offer)), "publish initial offer")
+      share_result(store.write_blob_chunk(source.digest, 0, data))
+      share_result(store.delete_blob(source.digest))
+      expect(store.has_blob_chunk(source.digest, 0), "live offer pins the shared object")
+      let peer = if relay is Some((_, _, server)) {
+        share_result(host.relay_bootstrap(w, "127.0.0.1", server.port))
+      } else {
+        let _ = announcement.send(share_result(host.lan_announcement(w, direct_port)).to_imm())
+        let fd = tcp_accept(w, listener)
+        tcp_close(w, listener)
+        expect(fd >= 0, "accept direct share socket")
+        share_result(host.connect(w, .DirectTcp(fd), false))
+      }
+      expect(share_relay_listener_count() <= 2, "maximum two active sharing relay slots")
+      expect(share_result(host.receive(w, peer)) is Served, "serve first verified block")
+      let incoming_block = seep::ShareBlockRef::{digest: incoming.digest, index: 0}
+      if !via_relay {
+        let unauthorized = seep::ShareBlockRef::{digest: foreign.digest, index: 0}
+        expect(host.request_block(w, peer, unauthorized).is_err() && !store.has_blob_chunk(foreign.digest, 0),
+          "a signed share listing alone cannot authorize a main-group write")
+      }
+      expect(!store.has_blob_chunk(incoming.digest, 0), "the host starts without the incoming block")
+      share_result(host.request_block(w, peer, incoming_block))
+      expect(share_result(host.receive(w, peer)) is BlockStored(_), "store a verified block from the guest")
+      expect(share_result(store.read_blob_chunk(incoming.digest, 0, 0, 40)) == "block held by the guest".to_bytes(),
+        "guest-to-host data survives the native file write")
+      expect(share_result(host.receive(w, peer)) is IgnoredOffer, "an unchanged offer emits no head update")
+      expect(share_result(host.receive(w, peer)) is PeersDiscovered(entries) && entries.length() == 1,
+        "receive encrypted peer exchange")
+      // A valid TLS record containing a damaged application block must still be rejected.
+      share_result(host.request_block(w, peer, incoming_block))
+      expect(host.receive(w, peer).is_err() && host.is_blacklisted(peer), "corrupted block disconnects and bans its pseudonym")
+      share_result(host.revoke(w, signing_seed.to_bytes()))
+      share_result(store.delete_blob(source.digest))
+      expect(!store.has_blob_chunk(source.digest, 0), "revocation releases the shared object for GC")
+      let _ = remote_closed.send(true)
+    })
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let storage = share_result(FileStorage::open(root_b))
+      let host = share_result(ShareHost::new(storage, cap, rand_bytes(32), seep::SharePeerRole::Guest))
+      let source = share_manifest(Bytes::new(seep::share_block_bytes))
+      let data = "block held by the guest".to_bytes()
+      let outgoing = share_manifest(data)
+      share_result(storage.write_blob_chunk(outgoing.digest, 0, data))
+      let peer = if relay is Some((_, _, server)) {
+        share_result(host.relay_bootstrap(w, "127.0.0.1", server.port))
+      } else {
+        guard announcement.recv() is Some(packet) else { panic("announcement") }
+        share_result(host.dial_lan(w, "127.0.0.1", packet.to_bytes()))
+      }
+      share_result(host.request_block(w, peer, seep::ShareBlockRef::{digest: source.digest, index: 0}))
+      expect(share_result(host.receive(w, peer)) is BlockStored(_), "guest receives a full 256 KiB block")
+      expect(share_result(storage.read_blob_chunk(source.digest, 0, 0, seep::share_block_bytes)) == Bytes::new(seep::share_block_bytes),
+        "the complete first block is durable")
+      expect(share_result(host.receive(w, peer)) is Served, "guest can seed the other direction")
+      let addr = Bytes::new(16)
+      addr[10] = (255).to_byte()
+      addr[11] = (255).to_byte()
+      addr[12] = (127).to_byte()
+      addr[15] = (1).to_byte()
+      let conn = share_result(host.connection(peer, 5000))
+      guard host.current_offer(w) is Some(current) else { panic("current offer") }
+      share_result(conn.write_packet(w, share_protocol_offer, current.encode()))
+      share_result(host.send_pex(w, peer, [seep::SharePexEntry::{peer: host.public_key(), address: addr, port: 8000}]))
+      let (tag, request) = share_result(conn.read_packet(w))
+      expect(tag == share_protocol_frame && seep::ShareFrame::decode(request) is Ok(Request(block)) &&
+        block.digest == outgoing.digest, "request is for the seeded object")
+      let damaged = "block held by the guest".to_bytes()
+      damaged[0] = (damaged[0].to_int() ^ 1).to_byte()
+      guard seep::ShareFrame::Block(seep::ShareBlockRef::{digest: outgoing.digest, index: 0}, damaged).encode() is Ok(frame) else {
+        panic("corrupted block frame")
+      }
+      share_result(conn.write_packet(w, share_protocol_frame, frame))
+      expect(remote_closed.recv() == Some(true), "other peer verifies the failure")
+      host.close(w)
+      if relay is Some((_, _, server)) { server.stop(w) }
+    })
+  })
+  expect(share_relay_listener_count() == 0, "relay listener budget released")
+  cleanup_root(root_a)
+  cleanup_root(root_b)
+}
+
+test "share host exchanges blocks between main and guest over native TCP and TLS" (w : World) {
+  run_share_pair(w, false)
+}
+
+test "share host exchanges blocks between guests over native meet relay and TLS" (w : World) {
+  run_share_pair(w, true)
+}
+
+test "share host remembers a revoked or expired offer across restart" (w : World) {
+  let root = make_temp_root("share-revoked")
+  let storage = share_result(FileStorage::open(root))
+  let signing_seed = rand_bytes(32)
+  guard seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), signing_seed) is Ok(cap) else { panic("capability") }
+  let local = rand_bytes(32)
+  let host = share_result(ShareHost::new(storage, cap, local, seep::SharePeerRole::Main))
+  let item = share_manifest("test content".to_bytes())
+  let offer = share_fixture_offer(cap, signing_seed, [item])
+  expect(share_result(host.install_offer(w, offer)), "initial offer accepted")
+  share_result(host.revoke(w, signing_seed))
+  let restarted = share_result(ShareHost::new(storage, cap, local, seep::SharePeerRole::Main))
+  expect(!share_result(restarted.install_offer(w, offer)), "stale head cannot reopen a revoked link")
+  expect(restarted.lan_announcement(w, 8080).is_err(), "revoked share is not discoverable")
+  expect(!restarted.active(clock_now_ms(w)), "soft expiry stops the share after restart")
+  cleanup_root(root)
+}
+
+test "share host enforces a combined bootstrap and callback listening budget" {
+  expect(share_take_listener(share_bootstrap_listener), "first bootstrap lease")
+  expect(share_take_listener(share_callback_listener), "one temporary callback lease")
+  let extra_bootstrap = share_take_listener(share_bootstrap_listener)
+  let extra_callback = share_take_listener(share_callback_listener)
+  let count = share_relay_listener_count()
+  share_release_listener(share_bootstrap_listener)
+  share_release_listener(share_callback_listener)
+  expect(!extra_bootstrap && !extra_callback && count == 2, "additional listeners cannot take a slot")
+}
+
+test "share GC ignores an empty atomic-write temporary file" {
+  let root = make_temp_root("empty-share-temporary")
+  let storage = share_result(FileStorage::open(root))
+  let blob = share_manifest("orphan".to_bytes())
+  share_result(storage.write_blob_chunk(blob.digest, 0, "orphan".to_bytes()))
+  share_result(write_atomic_under(root, "state/share_pins/.pion-fs-atom-empty", Bytes::new(0)))
+  share_result(storage.delete_blob(blob.digest))
+  expect(!storage.has_blob_chunk(blob.digest, 0), "temporary file cannot block GC")
+  cleanup_root(root)
+}
+
+test "share GC ignores a complete atomic-write temporary file" (w : World) {
+  let root = make_temp_root("complete-share-temporary")
+  let storage = share_result(FileStorage::open(root))
+  let blob = share_manifest("orphan".to_bytes())
+  share_result(storage.write_blob_chunk(blob.digest, 0, "orphan".to_bytes()))
+  let seed = rand_bytes(32)
+  guard seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), seed) is Ok(cap) else { panic("capability") }
+  let host = share_result(ShareHost::new(storage, cap, rand_bytes(32), seep::SharePeerRole::Main))
+  expect(share_result(host.install_offer(w, share_fixture_offer(cap, seed, [blob]))), "valid share checkpoint")
+  let path = "state/share_pins/" + base64::hex_encode(cap.id())
+  guard share_result(read_optional_under(root, path, 1024L)) is Some(checkpoint) else { panic("checkpoint") }
+  share_result(write_atomic_under(root, "state/share_pins/.pion-fs-atom-complete", checkpoint))
+  share_result(unlink_if_exists(root, path))
+  share_result(storage.delete_blob(blob.digest))
+  expect(!storage.has_blob_chunk(blob.digest, 0), "complete temporary file cannot pin the blob")
+  cleanup_root(root)
+}
+
+test "share GC keeps a blob referenced by a committed share checkpoint" (w : World) {
+  let root = make_temp_root("valid-share-checkpoint")
+  let storage = share_result(FileStorage::open(root))
+  let blob = share_manifest("shared".to_bytes())
+  share_result(storage.write_blob_chunk(blob.digest, 0, "shared".to_bytes()))
+  let seed = rand_bytes(32)
+  guard seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), seed) is Ok(cap) else { panic("capability") }
+  let host = share_result(ShareHost::new(storage, cap, rand_bytes(32), seep::SharePeerRole::Main))
+  expect(share_result(host.install_offer(w, share_fixture_offer(cap, seed, [blob]))), "valid share checkpoint")
+  share_result(storage.delete_blob(blob.digest))
+  expect(storage.has_blob_chunk(blob.digest, 0), "the committed checkpoint pins the blob")
+  cleanup_root(root)
+}
+
+test "share GC fails closed on a truncated committed checkpoint" {
+  let root = make_temp_root("truncated-share-checkpoint")
+  let storage = share_result(FileStorage::open(root))
+  let blob = share_manifest("shared".to_bytes())
+  share_result(storage.write_blob_chunk(blob.digest, 0, "shared".to_bytes()))
+  let path = "state/share_pins/" + base64::hex_encode(rand_bytes(32))
+  share_result(write_atomic_under(root, path, Bytes::new(3)))
+  expect(storage.delete_blob(blob.digest).is_err() && storage.has_blob_chunk(blob.digest, 0),
+    "a malformed committed checkpoint prevents GC")
+  cleanup_root(root)
+}
+
+test "leaving an unexpired share releases locally downloaded GC roots" (w : World) {
+  let root = make_temp_root("leave-share")
+  let storage = share_result(FileStorage::open(root))
+  let item = share_manifest("download".to_bytes())
+  share_result(storage.write_blob_chunk(item.digest, 0, "download".to_bytes()))
+  let seed = rand_bytes(32)
+  guard seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), seed) is Ok(cap) else { panic("capability") }
+  let guest = share_result(ShareHost::new(storage, cap, rand_bytes(32), seep::SharePeerRole::Guest))
+  expect(share_result(guest.install_offer(w, share_fixture_offer(cap, seed, [item]))), "non-expiring share installed")
+  share_result(storage.delete_blob(item.digest))
+  expect(storage.has_blob_chunk(item.digest, 0), "share pins the download")
+  share_result(guest.leave_share(w))
+  expect(guest.current_offer(w).is_none(), "no local offer after leaving")
+  share_result(storage.delete_blob(item.digest))
+  expect(!storage.has_blob_chunk(item.digest, 0), "an unreferenced download is reclaimable")
+  cleanup_root(root)
+}
+
+test "share PEX requires explicit permission for local addresses" (w : World) {
+  let address = Bytes::new(16)
+  address[10] = (255).to_byte()
+  address[11] = (255).to_byte()
+  address[12] = (127).to_byte()
+  address[15] = (1).to_byte()
+  expect(share_pex_host(address, false).is_err() && share_pex_host(address, true) is Ok(("127.0.0.1", _)),
+    "IPv4-mapped loopback requires opt-in")
+  address[12] = (10).to_byte()
+  expect(share_pex_host(address, false).is_err() && share_pex_host(address, true).is_ok(),
+    "private peers require opt-in")
+  expect(share_pex_host(Bytes::new(16), true).is_err(), "unspecified IPv6 is always refused")
+  address[12] = (0).to_byte()
+  address[15] = (0).to_byte()
+  expect(share_pex_host(address, true).is_err(), "mapped unspecified IPv4 is always refused")
+  let root = make_temp_root("pex-filter")
+  let storage = share_result(FileStorage::open(root))
+  let seed = rand_bytes(32)
+  guard seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), seed) is Ok(cap) else { panic("capability") }
+  let host = share_result(ShareHost::new(storage, cap, rand_bytes(32), seep::SharePeerRole::Guest))
+  let loop = Bytes::new(16)
+  loop[15] = (1).to_byte()
+  expect(host.dial_pex(w, seep::SharePexEntry::{peer: rand_bytes(32), address: loop, port: 0}, allow_private_net=true).is_err(),
+    "port zero is refused")
+  expect(host.dial_pex(w, seep::SharePexEntry::{peer: host.public_key(), address: loop, port: 8000}, allow_private_net=true).is_err(),
+    "the local pseudonym is refused even with opt-in")
+  cleanup_root(root)
+}

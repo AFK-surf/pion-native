@@ -59,13 +59,13 @@ pub fn generate_connection_entropy() -> Result[seep::ConnectionEntropy, RuntimeE
   let random = random_bytes_exact(32)?
   let client_seed = random_bytes_exact(64)?
   let kem_randomness = random_bytes_exact(32)?
-  let signing_randomness = random_bytes_exact(32)?
+  let ephemeral_randomness = random_bytes_exact(32)?
   Ok(
     seep::ConnectionEntropy::{
       random: random,
       client_seed: client_seed,
       kem_randomness: kem_randomness,
-      signing_randomness: signing_randomness,
+      ephemeral_randomness: ephemeral_randomness,
     },
   )
 }

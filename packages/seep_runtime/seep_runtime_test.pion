@@ -46,8 +46,8 @@ fn cleanup_root(root : String) -> Unit {
 
 fn make_identity(domain : seep::AppDomain) -> seep::DeviceIdentity {
   let s1 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let s2 = match fs_ops::random_bytes(64) { Ok(b) => b; Err(_) => panic("rng") }
-  let s3 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let s2 = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  let s3 = match fs_ops::random_bytes(64) { Ok(b) => b; Err(_) => panic("rng") }
   match seep::DeviceIdentity::generate(domain, s1, s2, s3) {
     Ok(id) => id
     Err(_) => panic("identity generate")
@@ -61,7 +61,7 @@ fn rand_bytes(n : Int) -> Bytes {
   }
 }
 
-///| New v2 group founded by `founder` whose first epoch key is `epoch_key`.
+///| New v3 group founded by `founder` whose first epoch key is `epoch_key`.
 fn test_roster(domain : seep::AppDomain, founder : seep::DeviceIdentity, epoch_key : Bytes) -> seep::SignedRoster {
   match seep::SignedRoster::create(domain, rand_bytes(32), founder, epoch_key, rand_bytes(32), rand_bytes(32)) {
     Ok(r) => r
@@ -328,9 +328,9 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
     "identity fingerprint mismatch",
   )
 
-  // 2. Roster v2: a stale handle merges (causal union) instead of overwriting newer operations
+  // 2. Roster v3: a stale handle merges (causal union) instead of overwriting newer operations
   let roster_a = test_roster(domain, founder, rand_bytes(32))
-  let group_key = match roster_a.open_epoch(founder) { Ok(k) => k; Err(_) => panic("founder key") }
+  guard open_write_key(roster_a, founder) is Some(group_key) else { panic("founder key") }
   expect(storage.save_roster(roster_a).is_ok(), "save_roster")
   // Load a second stale copy at the same tip
   let roster_stale = match storage.load_roster(domain, roster_a.group_id()) {
@@ -374,7 +374,7 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
     _ => panic("reload after older snapshot")
   }
 
-  // 3. Roster v2: disk persistence failure leaves live roster unpolluted (zero pollution)
+  // 3. Roster v3: disk persistence failure leaves live roster unpolluted (zero pollution)
   let ro_root = make_temp_root("ro-fail")
   let ro_storage = match FileStorage::open(ro_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
   expect(ro_storage.save_roster(loaded_roster).is_ok(), "seed ro_storage")
@@ -588,8 +588,8 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
   cleanup_root(big_root)
 
   // 6. Paginated BlindReplicaState & SeepGcPlanner persistence round-trip
-  let epoch_key = match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  let keys = match seep::BlindKeys::new(domain, roster_a.epoch_id(), epoch_key) {
+  guard open_write_key(roster_a, founder) is Some(epoch_key) else { panic("founder epoch key") }
+  let keys = match seep::BlindKeys::new(domain, roster_a.epoch_id(), seep::EpochKeys::from_rw(roster_a.group_id(), epoch_key)) {
     Ok(k) => k
     Err(_) => panic("blind keys")
   }
@@ -672,8 +672,8 @@ test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated
   }
   expect(scanned.length() == 1 && scanned[0].0 == 0 && scanned[0].1 == p1.concat(p2), "scanned partial mismatch")
 
-  // R3 Astra #3 & Carbon [R2-3]: RestorePartial with offset == prefix.length() succeeds with 0 Fault (offset == 0 faults)
-  let eng_p = match seep::SeepEngine::new(domain, founder, roster_a, epoch_key, dstate_sync::SyncStore::new()) {
+  // RestorePartial accepts the stored prefix length and rejects offset zero.
+  let eng_p = match seep::SeepEngine::new(domain, founder, roster_a, seep::EpochKeys::from_rw(roster_a.group_id(), epoch_key), dstate_sync::SyncStore::new()) {
     Ok(e) => e
     Err(_) => panic("eng_p")
   }

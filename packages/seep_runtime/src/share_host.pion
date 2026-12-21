@@ -1,0 +1,566 @@
+import "base64"
+import "dstate_sync"
+import "net"
+import "seep"
+import "tls13"
+
+let share_transport_limit : Int = 16 * 1048576 + 157
+let share_protocol_offer : Int = 1
+let share_protocol_frame : Int = 2
+
+enum ShareTls {
+  Client(tls13::TlsClient)
+  Server(tls13::TlsServer)
+}
+
+///| A transport with a proven share pseudonym and capability.
+struct ShareConnection {
+  io : PairingIo
+  tls : ShareTls
+  identity : seep::ShareIdentity
+  expected : Option[Bytes]
+  mut peer : Option[Bytes]
+  mut pending : Bytes
+  mut closed : Bool
+}
+
+fn ShareConnection::close(self : ShareConnection, w : World) -> Unit {
+  if self.closed { return }
+  self.closed = true
+  let alert = match self.tls {
+    Client(client) => client.close()
+    Server(server) => server.close()
+  }
+  if alert.length() > 0 {
+    self.io.deadline_ms = monotonic_ms() + 100L
+    let _ = pairing_io_write_app(w, self.io, alert)
+  }
+  net::poller_close(w, self.io.poller)
+  close_relay_transport(w, self.io.fd, self.io.outer_tls)
+}
+
+fn ShareConnection::write(self : ShareConnection, w : World, bytes : Bytes) -> Result[Unit, RuntimeError] {
+  let result = match self.tls {
+    Client(client) => client.write(bytes)
+    Server(server) => server.write(bytes)
+  }
+  guard result is Ok(wire) else { return Err(seep_err(seep::SeepError::Authentication)) }
+  pairing_io_write_app(w, self.io, wire)
+}
+
+fn ShareConnection::consume_outputs(
+  self : ShareConnection, w : World, outputs : Array[tls13::Output],
+) -> Result[Unit, RuntimeError] {
+  let queue = outputs
+  let mut i = 0
+  while i < queue.length() {
+    match queue[i] {
+      Send(wire) => pairing_io_write_app(w, self.io, wire)?
+      VerifyChain(request) => {
+        let candidate = match seep::share_tls_candidate_key(request) {
+          Ok(key) => key
+          Err(error) => return Err(seep_err(error))
+        }
+        if candidate == self.identity.public_key() || self.expected.is_some() && self.expected != Some(candidate) {
+          return Err(seep_err(seep::SeepError::Authentication))
+        }
+        let verified = match self.tls {
+          Client(client) => client.resume_verify(Ok(()))
+          Server(server) => server.resume_verify(Ok(()))
+        }
+        guard verified is Ok(next) else { return Err(seep_err(seep::SeepError::Authentication)) }
+        for effect in next { queue.push(effect) }
+      }
+      SignClientVerify(request) => {
+        guard self.tls is Client(client) && self.identity.resume_tls_client_signature(client, request) is Ok(next) else {
+          return Err(seep_err(seep::SeepError::Authentication))
+        }
+        for effect in next { queue.push(effect) }
+      }
+      Connected(info) => {
+        guard seep::share_tls_peer_key(info) is Ok(peer) && peer != self.identity.public_key() &&
+        (self.expected.is_none() || self.expected == Some(peer)) else {
+          return Err(seep_err(seep::SeepError::Authentication))
+        }
+        self.peer = Some(peer)
+      }
+      AppData(bytes) => self.pending = self.pending.concat(bytes)
+      PeerClosed => return Err(RuntimeError::Closed)
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn ShareConnection::read_tls(self : ShareConnection, w : World) -> Result[Unit, RuntimeError] {
+  let bytes = pairing_io_read_app(w, self.io)?
+  let result = match self.tls {
+    Client(client) => client.feed(bytes)
+    Server(server) => server.feed(bytes)
+  }
+  guard result is Ok(outputs) else { return Err(seep_err(seep::SeepError::Authentication)) }
+  self.consume_outputs(w, outputs)
+}
+
+fn ShareConnection::read_exact(self : ShareConnection, w : World, size : Int) -> Result[Bytes, RuntimeError] {
+  let out = StringBuilder::with_capacity(size)
+  let mut left = size
+  while left > 0 {
+    if self.pending.length() == 0 {
+      self.read_tls(w)?
+      continue
+    }
+    let take = left.min(self.pending.length())
+    out.write_bytes(self.pending.slice(0, take))
+    self.pending = self.pending.slice(take, self.pending.length())
+    left = left - take
+  }
+  Ok(out.to_bytes())
+}
+
+fn ShareConnection::write_packet(self : ShareConnection, w : World, tag : Int, data : Bytes) -> Result[Unit, RuntimeError] {
+  if data.length() > share_transport_limit { return Err(seep_err(seep::SeepError::Limit)) }
+  let header : Array[Byte] = [tag.to_byte()]
+  write_u32_be_buf(header, data.length())
+  self.write(w, arr_to_bytes(header))?
+  self.write(w, data)
+}
+
+fn ShareConnection::read_packet(self : ShareConnection, w : World) -> Result[(Int, Bytes), RuntimeError] {
+  let header = self.read_exact(w, 5)?
+  let tag = header[0].to_int()
+  let length = read_u32_be_at(header, 1)?
+  let limit = if tag == share_protocol_offer { share_transport_limit } else { seep::share_block_bytes + 37 }
+  if (tag != share_protocol_offer && tag != share_protocol_frame) || length < 0 || length > limit {
+    return Err(seep_err(seep::SeepError::InvalidFrame))
+  }
+  Ok((tag, self.read_exact(w, length)?))
+}
+
+fn ShareConnection::authenticate(
+  self : ShareConnection, w : World, capability : seep::ShareCapability,
+) -> Result[Bytes, RuntimeError] {
+  pairing_io_wait_ready(w, self.io)?
+  if self.tls is Client(client) {
+    guard client.start() is Ok(outputs) else { return Err(seep_err(seep::SeepError::Authentication)) }
+    self.consume_outputs(w, outputs)?
+  }
+  while self.peer.is_none() { self.read_tls(w)? }
+  guard self.peer is Some(peer) else { return Err(seep_err(seep::SeepError::Authentication)) }
+  let label = seep::share_tls_exporter_label.to_bytes()
+  let exported = match self.tls {
+    Client(client) => client.export_keying_material(label, None, 32)
+    Server(server) => server.export_keying_material(label, None, 32)
+  }
+  guard exported is Ok(exporter) && capability.tls_proof(exporter, self.identity.public_key()) is Ok(proof) else {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  if self.tls is Client(_) { self.write(w, proof)? }
+  let received = self.read_exact(w, 32)?
+  if !capability.verify_tls_proof(exporter, peer, received) {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  if self.tls is Server(_) { self.write(w, proof)? }
+  Ok(peer)
+}
+
+pub struct ShareOffer {
+  pub head : seep::ShareHead
+  pub table : seep::ShareTable
+}
+
+///| Read every object and its per-block hashes from the signed offer's canonical table.
+pub fn ShareOffer::manifests(self : ShareOffer) -> Result[Array[dstate_sync::BlobManifest], RuntimeError] {
+  let data = self.table.encode()
+  let count = read_u32_be_at(data, 0)?
+  if count < 0 || count > (data.length() - 4) / 40 { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+  let out : Array[dstate_sync::BlobManifest] = []
+  let mut pos = 4
+  let size = seep::share_block_bytes.to_int64()
+  for _ in 0..<count {
+    let total = read_i64_be_at(data, pos + 32)?
+    if total < 0L { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+    let digest = data.slice(pos, pos + 32)
+    pos = pos + 40
+    let blocks = if total == 0L { 0L } else { 1L + (total - 1L) / size }
+    if blocks > ((data.length() - pos) / 32).to_int64() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+    let chunks : Array[Bytes] = []
+    for _ in 0..<blocks.to_int() {
+      chunks.push(data.slice(pos, pos + 32))
+      pos = pos + 32
+    }
+    out.push(dstate_sync::BlobManifest::{digest, total_bytes: total, chunk_size: seep::share_block_bytes, chunks})
+  }
+  if pos != data.length() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+  Ok(out)
+}
+
+fn ShareOffer::encode(self : ShareOffer) -> Bytes { self.head.encode().concat(self.table.encode()) }
+
+fn share_offer_decode(capability : seep::ShareCapability, wire : Bytes) -> Result[ShareOffer, RuntimeError] {
+  if wire.length() < seep::share_head_bytes { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+  guard seep::ShareTable::decode(wire.slice(seep::share_head_bytes, wire.length())) is Ok(table) &&
+  seep::ShareHead::decode(capability, wire.slice(0, seep::share_head_bytes), table) is Ok(head) else {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  Ok(ShareOffer::{head, table})
+}
+
+pub enum ShareHostEvent {
+  BlockStored(seep::ShareBlockRef)
+  PeersDiscovered(Array[seep::SharePexEntry])
+  HeadChanged
+  IgnoredOffer
+  Served
+}
+
+///| One active share and its native connections. Serialize operations on an
+///| instance. Application callbacks supply the current trusted state and
+///| manifest for a main-group host. An unclassified peer has guest limits.
+pub struct ShareHost {
+  priv storage : FileStorage
+  priv capability : seep::ShareCapability
+  priv identity : seep::ShareIdentity
+  priv role : seep::SharePeerRole
+  priv business_root : Option[(Bytes, Int64, Int, Bytes) -> Bool]
+  priv classify : (Bytes) -> seep::SharePeerRole
+  priv peers : Map[String, ShareConnection]
+  priv mut offer : Option[ShareOffer]
+  priv mut swarm : Option[seep::ShareSwarm]
+  priv mut local_listen_port : Option[Int]
+}
+
+///| Restore the latest durable signed offer if one exists. The caller drives
+///| expire at startup and when the active offer's soft-expiry deadline arrives.
+pub fn ShareHost::new(
+  storage : FileStorage, capability : seep::ShareCapability, local_seed : Bytes, role : seep::SharePeerRole,
+  committed : Option[() -> dstate_sync::SyncStore] = None,
+  manifest : Option[(Bytes) -> Option[dstate_sync::BlobManifest]] = None,
+  classify : (Bytes) -> seep::SharePeerRole = fn(_) { seep::SharePeerRole::Guest },
+) -> Result[ShareHost, RuntimeError] {
+  guard seep::ShareIdentity::derive(capability, local_seed) is Ok(identity) else {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  let business_root = if committed is Some(snapshot) && manifest is Some(lookup) {
+    Some(fn(digest : Bytes, length : Int64, index : Int, hash : Bytes) -> Bool {
+      guard lookup(digest) is Some(known) && known.digest == digest && known.total_bytes == length &&
+      known.chunk_size == seep::share_block_bytes && index >= 0 && index < known.chunks.length() &&
+      known.chunks[index] == hash else { return false }
+      let root = digest.to_imm()
+      for live in snapshot().live_blob_digests() { if live == root { return true } }
+      false
+    })
+  } else { None }
+  let host = ShareHost::{storage, capability, identity, role, business_root, classify, peers: Map::new(), offer: None, swarm: None, local_listen_port: None}
+  if storage.load_share_checkpoint(capability.id())? is Some(wire) {
+    let offer = share_offer_decode(capability, wire)?
+    host.swarm = Some(host.offer_swarm(offer)?)
+    host.offer = Some(offer)
+  }
+  Ok(host)
+}
+
+pub fn ShareHost::public_key(self : ShareHost) -> Bytes { self.identity.public_key() }
+
+///| Take a read-only snapshot of the current active offer. A newly connected
+///| guest can use its manifests to request the first missing block.
+pub fn ShareHost::current_offer(self : ShareHost, w : World) -> Option[ShareOffer] {
+  if self.active(clock_now_ms(w)) { self.offer } else { None }
+}
+
+fn ShareHost::active(self : ShareHost, now : Int64) -> Bool {
+  guard self.offer is Some(offer) else { return false }
+  let expiry = offer.head.expires_unix_ms()
+  now >= 0L && (expiry == 0L || now < expiry)
+}
+
+fn ShareOffer::supersedes(self : ShareOffer, current : ShareOffer) -> Bool {
+  if self.head.version() != current.head.version() { return self.head.version() > current.head.version() }
+  let left = self.head.digest()
+  let right = current.head.digest()
+  for i in 0..<32 {
+    if left[i] != right[i] { return left[i].to_int() > right[i].to_int() }
+  }
+  false
+}
+
+fn ShareHost::offer_swarm(self : ShareHost, offer : ShareOffer) -> Result[seep::ShareSwarm, RuntimeError] {
+  // Validate even an expired signed head so a revoked link keeps its version after restart.
+  match seep::ShareSwarm::new(self.capability, self.identity, self.role, offer.head, offer.table, 0L,
+    business_root=self.business_root) {
+    Ok(candidate) => Ok(candidate)
+    Err(error) => Err(seep_err(error))
+  }
+}
+
+fn ShareHost::commit_offer(self : ShareHost, offer : ShareOffer, now : Int64) -> Result[Bool, RuntimeError] {
+  if now < 0L { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+  let previous = if self.offer is Some(current) {
+    if !offer.supersedes(current) { return Ok(false) }
+    Some(current.encode())
+  } else { None }
+  let candidate = self.offer_swarm(offer)?
+  self.storage.save_share_checkpoint(self.capability.id(), candidate.pinned_roots(now), offer.encode(), previous)?
+  if self.swarm is Some(active) {
+    if active.install_head(offer.head, offer.table, now) is Err(error) { return Err(seep_err(error)) }
+  } else {
+    self.swarm = Some(candidate)
+  }
+  self.offer = Some(offer)
+  Ok(true)
+}
+
+///| Durably apply a publisher-signed offer and its local GC roots in one write.
+pub fn ShareHost::install_offer(self : ShareHost, w : World, offer : ShareOffer) -> Result[Bool, RuntimeError] {
+  let now = clock_now_ms(w)
+  let changed = self.commit_offer(offer, now)?
+  if !self.active(now) { self.close(w) }
+  Ok(changed)
+}
+
+///| Close expired sessions and release their local GC roots.
+pub fn ShareHost::expire(self : ShareHost, w : World) -> Result[Unit, RuntimeError] {
+  let now = clock_now_ms(w)
+  if !self.active(now) {
+    self.close(w)
+    if self.offer is Some(offer) {
+      let wire = offer.encode()
+      self.storage.save_share_checkpoint(self.capability.id(), [], wire, Some(wire))?
+    }
+  }
+  Ok(())
+}
+
+///| Leave this share locally. Release the GC pins without publishing a
+///| revocation or removing an already-expired signed head.
+pub fn ShareHost::leave_share(self : ShareHost, w : World) -> Result[Unit, RuntimeError] {
+  if !self.active(clock_now_ms(w)) { return self.expire(w) }
+  self.close(w)
+  if self.offer is Some(offer) {
+    self.storage.remove_share_checkpoint(self.capability.id(), offer.encode())?
+  }
+  self.offer = None
+  self.swarm = None
+  self.local_listen_port = None
+  Ok(())
+}
+
+///| Stop serving the share on this host; the current signed offer remains available for reconnects.
+pub fn ShareHost::close(self : ShareHost, w : World) -> Unit {
+  for key in self.peers.keys() {
+    if self.peers.get(key) is Some(peer) {
+      if peer.peer is Some(pseudonym) { self.disconnect(w, pseudonym) }
+    }
+  }
+}
+
+pub fn ShareHost::disconnect(self : ShareHost, w : World, peer : Bytes) -> Unit {
+  let key = base64::hex_encode(peer)
+  if self.peers.get(key) is Some(connection) {
+    self.peers.remove(key)
+    if self.swarm is Some(swarm) { swarm.close_peer(peer) }
+    connection.close(w)
+  }
+}
+
+fn ShareHost::write_current_offer(self : ShareHost, w : World, connection : ShareConnection) -> Result[Unit, RuntimeError] {
+  let wire = if self.offer is Some(offer) { offer.encode() } else { Bytes::new(0) }
+  connection.write_packet(w, share_protocol_offer, wire)
+}
+
+fn ShareHost::exchange_offer(self : ShareHost, w : World, connection : ShareConnection) -> Result[Unit, RuntimeError] {
+  if connection.tls is Client(_) { self.write_current_offer(w, connection)? }
+  let (tag, wire) = connection.read_packet(w)?
+  if tag != share_protocol_offer { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+  if wire.length() > 0 {
+    let offer = share_offer_decode(self.capability, wire)?
+    let now = clock_now_ms(w)
+    if self.commit_offer(offer, now)? {
+      self.send_offer(w, offer, connection.peer, 5000)
+      if !self.active(now) { self.close(w) }
+    }
+  }
+  if connection.tls is Server(_) { self.write_current_offer(w, connection)? }
+  Ok(())
+}
+
+///| Take ownership of a connected TCP socket or relay stream. Both peers prove
+///| their pseudonym and knowledge of the share link before exchanging offers.
+pub fn ShareHost::connect(
+  self : ShareHost, w : World, transport : PairingTransport, dialer : Bool,
+  expected : Option[Bytes] = None, timeout_ms : Int = 5000,
+) -> Result[Bytes, RuntimeError] {
+  let deadline = monotonic_ms() + timeout_ms.max(1).to_int64()
+  match self.open_transport(w, transport, dialer, expected, deadline) {
+    Ok(connection) => {
+      let result = self.finish_peer(w, connection)
+      if result.is_err() { connection.close(w) }
+      result
+    }
+    Err(error) => {
+      match transport {
+        DirectTcp(fd) => tcp_close(w, fd)
+        Relay(stream) => stream.close(w)
+      }
+      Err(error)
+    }
+  }
+}
+
+fn ShareHost::open_transport(
+  self : ShareHost, w : World, transport : PairingTransport, dialer : Bool, expected : Option[Bytes], deadline : Int64,
+) -> Result[ShareConnection, RuntimeError] {
+  let entropy = generate_connection_entropy()?
+  let tls = if dialer {
+    guard self.identity.tls_client(entropy, expected_peer=expected) is Ok(client) else {
+      return Err(seep_err(seep::SeepError::Authentication))
+    }
+    ShareTls::Client(client)
+  } else {
+    guard self.identity.tls_server(entropy) is Ok(server) else { return Err(seep_err(seep::SeepError::Authentication)) }
+    ShareTls::Server(server)
+  }
+  let ms = (deadline - monotonic_ms()).max(1L).to_int()
+  let io = pairing_io_open(w, transport, PairingTimeouts::{
+    handshake_ms: ms, confirmation_ms: ms, welcome_ms: ms, expires_ms: Some(deadline), cancel: None,
+  })?
+  Ok(ShareConnection::{io, tls, identity: self.identity, expected, peer: None, pending: Bytes::new(0), closed: false})
+}
+
+fn ShareHost::finish_peer(self : ShareHost, w : World, connection : ShareConnection) -> Result[Bytes, RuntimeError] {
+  let peer = connection.authenticate(w, self.capability)?
+  let key = base64::hex_encode(peer)
+  if self.peers.get(key).is_some() { return Err(seep_err(seep::SeepError::State)) }
+  self.exchange_offer(w, connection)?
+  guard self.swarm is Some(swarm) && swarm.attach_peer(peer, self.classify(peer), clock_now_ms(w)).is_ok() else {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  self.peers.set(key, connection)
+  Ok(peer)
+}
+
+fn ShareHost::connection(self : ShareHost, peer : Bytes, timeout_ms : Int) -> Result[ShareConnection, RuntimeError] {
+  guard self.peers.get(base64::hex_encode(peer)) is Some(connection) else { return Err(RuntimeError::Closed) }
+  connection.io.deadline_ms = monotonic_ms() + timeout_ms.max(1).to_int64()
+  Ok(connection)
+}
+
+pub fn ShareHost::request_block(
+  self : ShareHost, w : World, peer : Bytes, block : seep::ShareBlockRef, timeout_ms : Int = 5000,
+) -> Result[Unit, RuntimeError] {
+  let connection = self.connection(peer, timeout_ms)?
+  guard self.swarm is Some(swarm) else { return Err(RuntimeError::Closed) }
+  let request = match swarm.request_block(peer, block, clock_now_ms(w)) {
+    Ok(frame) => frame
+    Err(error) => return Err(seep_err(error))
+  }
+  let result = connection.write_packet(w, share_protocol_frame, request)
+  if result.is_err() { self.disconnect(w, peer) }
+  result
+}
+
+pub fn ShareHost::send_pex(
+  self : ShareHost, w : World, peer : Bytes, peers : Array[seep::SharePexEntry], timeout_ms : Int = 5000,
+) -> Result[Unit, RuntimeError] {
+  let connection = self.connection(peer, timeout_ms)?
+  guard self.swarm is Some(swarm) else { return Err(RuntimeError::Closed) }
+  let packet = match swarm.send_pex(peer, peers, random_bytes_exact(12)?, clock_now_ms(w)) {
+    Ok(frame) => frame
+    Err(error) => return Err(seep_err(error))
+  }
+  let result = connection.write_packet(w, share_protocol_frame, packet)
+  if result.is_err() { self.disconnect(w, peer) }
+  result
+}
+
+///| Read one authenticated packet, serve requests or commit a verified block.
+pub fn ShareHost::receive(
+  self : ShareHost, w : World, peer : Bytes, timeout_ms : Int = 5000,
+) -> Result[ShareHostEvent, RuntimeError] {
+  let connection = self.connection(peer, timeout_ms)?
+  let result = self.receive_packet(w, connection, peer)
+  if result.is_err() { self.disconnect(w, peer) }
+  result
+}
+
+fn ShareHost::receive_packet(self : ShareHost, w : World, connection : ShareConnection, peer : Bytes) -> Result[ShareHostEvent, RuntimeError] {
+  let now = clock_now_ms(w)
+  if !self.active(now) {
+    self.expire(w)?
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  let (tag, bytes) = connection.read_packet(w)?
+  if tag == share_protocol_offer {
+    let offer = share_offer_decode(self.capability, bytes)?
+    let now = clock_now_ms(w)
+    if !self.commit_offer(offer, now)? { return Ok(ShareHostEvent::IgnoredOffer) }
+    self.send_offer(w, offer, Some(peer), 5000)
+    if !self.active(now) { self.close(w) }
+    return Ok(ShareHostEvent::HeadChanged)
+  }
+  guard self.swarm is Some(swarm) else { return Err(RuntimeError::Closed) }
+  let event = match swarm.receive(peer, bytes, clock_now_ms(w)) {
+    Ok(event) => event
+    Err(error) => return Err(seep_err(error))
+  }
+  match event {
+    ServeBlock(block) => {
+      let data = self.storage.read_blob_chunk(block.digest, block.index, 0, seep::share_block_bytes)?
+      guard swarm.send_block(peer, block, data, clock_now_ms(w)) is Ok(reply) else {
+        return Err(seep_err(seep::SeepError::Authentication))
+      }
+      connection.write_packet(w, share_protocol_frame, reply)?
+      Ok(ShareHostEvent::Served)
+    }
+    VerifiedBlock(block, data) => {
+      let stored = self.storage.write_blob_chunk(block.digest, block.index, data)
+      let _ = swarm.complete_block(peer, block)
+      stored?
+      Ok(ShareHostEvent::BlockStored(block))
+    }
+    DiscoveredPeers(peers) => Ok(ShareHostEvent::PeersDiscovered(peers))
+    IgnoredBlock => Ok(ShareHostEvent::Served)
+    Disconnect => Err(seep_err(seep::SeepError::Authentication))
+  }
+}
+
+pub fn ShareHost::is_blacklisted(self : ShareHost, peer : Bytes) -> Bool {
+  if self.swarm is Some(swarm) { swarm.is_blacklisted(peer) } else { false }
+}
+
+fn ShareHost::send_offer(
+  self : ShareHost, w : World, offer : ShareOffer, except : Option[Bytes], timeout_ms : Int,
+) -> Unit {
+  let wire = offer.encode()
+  let deadline = monotonic_ms() + timeout_ms.max(1).to_int64()
+  for key in self.peers.keys() {
+    if self.peers.get(key) is Some(connection) && connection.peer != except {
+      connection.io.deadline_ms = deadline
+      if connection.write_packet(w, share_protocol_offer, wire).is_err() && connection.peer is Some(peer) {
+        self.disconnect(w, peer)
+      }
+    }
+  }
+}
+
+///| Announce a durable publisher-signed update to existing peers.
+pub fn ShareHost::publish_offer(
+  self : ShareHost, w : World, offer : ShareOffer, timeout_ms : Int = 5000,
+) -> Result[Bool, RuntimeError] {
+  let now = clock_now_ms(w)
+  let changed = self.commit_offer(offer, now)?
+  if changed { self.send_offer(w, offer, None, timeout_ms) }
+  if !self.active(now) { self.close(w) }
+  Ok(changed)
+}
+
+///| Record and propagate whole-link revocation before closing local connections.
+pub fn ShareHost::revoke(self : ShareHost, w : World, signing_seed : Bytes, timeout_ms : Int = 5000) -> Result[Unit, RuntimeError] {
+  guard self.offer is Some(current) && current.head.version() < 9223372036854775807L &&
+  seep::ShareTable::new([]) is Ok(table) &&
+  seep::ShareHead::sign(self.capability, signing_seed, current.head.version() + 1L, clock_now_ms(w), table) is Ok(head) else {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  let _ = self.publish_offer(w, ShareOffer::{head, table}, timeout_ms=timeout_ms)?
+  Ok(())
+}

@@ -53,6 +53,10 @@ enum HostCommand {
   RestorePartials(ImmBytes, Channel[Int])
   UpdateRoster(String, Int, String, String, ImmBytes, ImmBytes, ImmBytes, Channel[Bool])
   QuerySnapshot(Channel[Option[ImmArray[ImmBytes]]])
+  CommittedSnapshot(Bool, Int, Int64, Channel[Option[ImmArray[ImmBytes]]])
+  ReadCommitted(ImmBytes, Int, Int64, Channel[ImmArray[ImmBytes]])
+  AckCommitted(ImmBytes, Channel[Int])
+  ReleaseCommitted(Channel[Int])
   QueryReady(Channel[Bool])
   QuerySynchronized(Int, Channel[Bool])
   QueryAuthenticatedCount(Channel[Int])
@@ -79,6 +83,7 @@ struct HostPersistState {
   mut deltas_since_snapshot : Int
   mut delta_bytes_since_snapshot : Int64
   mut last_committed_delta_seq : Option[Int64]
+  mut persist_blocked : Bool
   compact_delta_limit : Int
   compact_byte_limit : Int64
   notif_queued : AtomicInt
@@ -162,6 +167,10 @@ fn drain_pending_cmds_closed(cmds : Channel[HostCommand]) -> Unit {
         HostCommand::RestorePartials(_, r) => r.close()
         HostCommand::UpdateRoster(_, _, _, _, _, _, _, r) => r.close()
         HostCommand::QuerySnapshot(r) => r.close()
+        HostCommand::CommittedSnapshot(_, _, _, r) => r.close()
+        HostCommand::ReadCommitted(_, _, _, r) => r.close()
+        HostCommand::AckCommitted(_, r) => r.close()
+        HostCommand::ReleaseCommitted(r) => r.close()
         HostCommand::QueryReady(r) => r.close()
         HostCommand::QuerySynchronized(_, r) => r.close()
         HostCommand::QueryAuthenticatedCount(r) => r.close()
@@ -477,6 +486,107 @@ pub fn SeepHostHandle::snapshot(
   }
 }
 
+fn decode_store_pages(pages : ImmArray[ImmBytes], count : Int) -> Result[dstate_sync::SyncStore, RuntimeError] {
+  let store = dstate_sync::SyncStore::new()
+  let mut i = 0
+  while i < count {
+    let batch = match seep::decode_delta_batch(pages[i].to_bytes()) {
+      Ok(b) => b
+      Err(e) => return Err(RuntimeError::Seep(e))
+    }
+    if store.apply_batch_checked(batch).is_err() {
+      return Err(RuntimeError::Protocol("snapshot decode failed"))
+    }
+    i = i + 1
+  }
+  Ok(store)
+}
+
+///| Point-in-time snapshot of the committed `SyncStore` together with the `CommittedCursor` it
+///| corresponds to (read both in one host step, so no committed record is missed or applied
+///| twice). With `register = Some(retention)` the single committed-log consumer is registered at
+///| that cursor in the same step; an already registered consumer keeps its older watermark until
+///| it calls `ack_committed_cursor` (after persisting what it rebuilt). Use it to start following
+///| the log and to rebuild after `Gap` or `SnapshotReplaced`.
+pub fn SeepHostHandle::committed_snapshot(
+  self : SeepHostHandle,
+  w : World,
+  register : Option[CommitRetention],
+) -> Result[(dstate_sync::SyncStore, CommittedCursor), RuntimeError] {
+  let reply : Channel[Option[ImmArray[ImmBytes]]] = Channel::new(1)
+  let (reg, max_deltas, max_bytes) = match register {
+    Some(r) => (true, r.max_deltas, r.max_bytes)
+    None => (false, 0, 0L)
+  }
+  if !self.send_cmd(w, HostCommand::CommittedSnapshot(reg, max_deltas, max_bytes, reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
+    Some(Some(arr)) => {
+      if arr.length() < 2 {
+        return Err(decode_commit_error(arr))
+      }
+      let store = decode_store_pages(arr, arr.length() - 1)?
+      let cursor = CommittedCursor::decode(arr[arr.length() - 1].to_bytes())?
+      Ok((store, cursor))
+    }
+    Some(None) => Err(RuntimeError::Protocol("snapshot encode failed"))
+    None => Err(RuntimeError::Closed)
+  }
+}
+
+///| Read the next bounded page of durably committed delta records after `cursor`: at most
+///| `max_entries` records and `max_bytes` payload bytes (a single larger record is returned
+///| alone). Only records whose `DurableAck` succeeded are visible. `StateCommitted`
+///| notifications are only a wake-up: a consumer that missed them (or restarted) resumes from
+///| its last persisted cursor and still receives every record, or an explicit `Gap` /
+///| `SnapshotReplaced`.
+pub fn SeepHostHandle::read_committed_deltas(
+  self : SeepHostHandle,
+  w : World,
+  cursor : CommittedCursor,
+  max_entries : Int,
+  max_bytes : Int64,
+) -> Result[CommittedRead, RuntimeError] {
+  let reply : Channel[ImmArray[ImmBytes]] = Channel::new(1)
+  if !self.send_cmd(w, HostCommand::ReadCommitted(cursor.encode().to_imm(), max_entries, max_bytes, reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
+    Some(arr) => decode_committed_read_reply(arr)
+    None => Err(RuntimeError::Closed)
+  }
+}
+
+///| Durably acknowledge consumption up to `cursor` for the registered consumer; covered
+///| records at or below it become eligible for compaction.
+pub fn SeepHostHandle::ack_committed_cursor(
+  self : SeepHostHandle,
+  w : World,
+  cursor : CommittedCursor,
+) -> Result[Unit, RuntimeError] {
+  let reply : Channel[Int] = Channel::new(1)
+  if !self.send_cmd(w, HostCommand::AckCommitted(cursor.encode().to_imm(), reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
+    Some(code) => if code == 0 { Ok(()) } else { Err(commit_error_from_code(code)) }
+    None => Err(RuntimeError::Closed)
+  }
+}
+
+///| Unregister the committed-log consumer so compaction prunes every covered record again.
+pub fn SeepHostHandle::release_committed_consumer(self : SeepHostHandle, w : World) -> Result[Unit, RuntimeError] {
+  let reply : Channel[Int] = Channel::new(1)
+  if !self.send_cmd(w, HostCommand::ReleaseCommitted(reply)) {
+    return Err(RuntimeError::Closed)
+  }
+  match wait_reply(self.stopped, reply) {
+    Some(code) => if code == 0 { Ok(()) } else { Err(commit_error_from_code(code)) }
+    None => Err(RuntimeError::Closed)
+  }
+}
+
 ///| Block until the single-writer `SeepHost` loop has completed startup (poller setup, waker and listener registration, and
 ///| initial `storage.sync_delta_stats()`) and entered its main event loop.
 ///| Returns `Err(RuntimeError::Closed)` if startup failed or the host stopped before ready.
@@ -728,6 +838,44 @@ fn host_sync_notifications(
   }
 }
 
+fn host_committed_head(pstate : HostPersistState) -> Int64 {
+  match pstate.last_committed_delta_seq {
+    Some(s) => s
+    None => 0L
+  }
+}
+
+///| Persist a full-state replacement: first move committed-log readers to a new epoch (so a
+///| crash after the snapshot can never let them continue incrementally over it), then write the
+///| snapshot covering every committed delta.
+fn host_persist_replaced_state(storage : FileStorage, pstate : HostPersistState, store : dstate_sync::SyncStore) -> Bool {
+  if pstate.persist_blocked || storage.mark_state_replaced(host_committed_head(pstate)).is_err() {
+    return false
+  }
+  storage.write_sync_snapshot_pages(store, pstate.last_committed_delta_seq, default_sync_page_budget).is_ok()
+}
+
+///| Write the committed record at `seq`. Once a write ends with an unknown on-disk outcome,
+///| every later delta (and full-state) write is refused until a restart recovers from disk.
+fn host_persist_delta(
+  storage : FileStorage,
+  pstate : HostPersistState,
+  seq : Int64,
+  batch : dstate_sync::DeltaBatch,
+) -> (Bool, Int64) {
+  if pstate.persist_blocked {
+    return (false, 0L)
+  }
+  match storage.append_host_delta(seq, batch) {
+    Ok(sz) => (true, sz)
+    Err(HostAppendFailure::NotWritten) => (false, 0L)
+    Err(HostAppendFailure::Unknown) => {
+      pstate.persist_blocked = true
+      (false, 0L)
+    }
+  }
+}
+
 fn host_process_effects(
   w : World,
   poller : net::Poller,
@@ -783,10 +931,7 @@ fn host_process_effects(
         emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::PeerAuthenticated(id, fp_imm))
       }
       seep::SeepEffect::PersistState(token, store) => {
-        let ok = match pstate.last_committed_delta_seq {
-          Some(covered_seq) => storage.save_sync_snapshot_up_to(store, covered_seq).is_ok()
-          None => storage.save_sync_snapshot(store).is_ok()
-        }
+        let ok = host_persist_replaced_state(storage, pstate, store)
         let next = engine.step(seep::SeepEvent::DurableAck(token, ok), now)
         let mut i = 0
         while i < next.length() {
@@ -801,10 +946,7 @@ fn host_process_effects(
       }
       seep::SeepEffect::PersistDelta(token, batch) => {
         let seq = pstate.next_delta_seq
-        let (ok, written_bytes) = match storage.append_sync_delta_measured(seq, batch) {
-          Ok(sz) => (true, sz)
-          Err(_) => (false, 0L)
-        }
+        let (ok, written_bytes) = host_persist_delta(storage, pstate, seq, batch)
         if ok {
           pstate.next_delta_seq = seq + 1L
         }
@@ -828,7 +970,7 @@ fn host_process_effects(
           if hit_count || hit_bytes {
             match pstate.last_committed_delta_seq {
               Some(covered_seq) =>
-              if storage.save_sync_snapshot_up_to(engine.snapshot(), covered_seq).is_ok() {
+              if storage.write_sync_snapshot_pages(engine.snapshot(), Some(covered_seq), default_sync_page_budget).is_ok() {
                 pstate.deltas_since_snapshot = 0
                 pstate.delta_bytes_since_snapshot = 0L
               }
@@ -1167,6 +1309,7 @@ pub fn run_seep_host_with_config(
     deltas_since_snapshot: init_count,
     delta_bytes_since_snapshot: init_bytes,
     last_committed_delta_seq: init_max_seq_opt,
+    persist_blocked: false,
     compact_delta_limit: cfg.compact_delta_limit,
     compact_byte_limit: cfg.compact_byte_limit,
     notif_queued: handle.notif_queued,
@@ -1555,6 +1698,66 @@ pub fn run_seep_host_with_config(
                       reply.send(Some(ImmArray::from_array(imm_pages)))
                     }
                     Err(_) => reply.send(None)
+                  }
+                  HostCommand::CommittedSnapshot(reg, max_deltas, max_bytes, reply) =>
+                  // Encode first: a failed snapshot must not touch any durable watermark.
+                  match encode_sync_store_pages(engine.snapshot(), 4194304) {
+                    Err(_) => reply.send(None)
+                    Ok(raw_pages) => {
+                      let head = host_committed_head(pstate)
+                      let prepared = match storage.committed_cursor_upto(head) {
+                        Err(e) => Err(e)
+                        Ok(cursor) =>
+                        if reg {
+                          match storage.register_committed_upto(
+                            cursor,
+                            CommitRetention::{ max_deltas: max_deltas, max_bytes: max_bytes },
+                            head,
+                          ) {
+                            Ok(_) => Ok(cursor)
+                            Err(e) => Err(e)
+                          }
+                        } else {
+                          Ok(cursor)
+                        }
+                      }
+                      match prepared {
+                        Err(e) => reply.send(Some(encode_commit_error(e)))
+                        Ok(cursor) => {
+                          let imm_pages : Array[ImmBytes] = []
+                          let mut pi = 0
+                          while pi < raw_pages.length() {
+                            imm_pages.push(raw_pages[pi].to_imm())
+                            pi = pi + 1
+                          }
+                          imm_pages.push(cursor.encode().to_imm())
+                          reply.send(Some(ImmArray::from_array(imm_pages)))
+                        }
+                      }
+                    }
+                  }
+                  HostCommand::ReadCommitted(cur_imm, max_entries, max_bytes, reply) =>
+                  match CommittedCursor::decode(cur_imm.to_bytes()) {
+                    Err(e) => reply.send(encode_commit_error(e))
+                    Ok(cursor) =>
+                    match storage.read_committed_upto(cursor, host_committed_head(pstate), max_entries, max_bytes) {
+                      Ok(r) => reply.send(encode_committed_read_reply(r))
+                      Err(e) => reply.send(encode_commit_error(e))
+                    }
+                  }
+                  HostCommand::AckCommitted(cur_imm, reply) =>
+                  match CommittedCursor::decode(cur_imm.to_bytes()) {
+                    Err(e) => reply.send(commit_error_code(e))
+                    Ok(cursor) =>
+                    match storage.ack_committed_upto(cursor, host_committed_head(pstate)) {
+                      Ok(_) => reply.send(0)
+                      Err(e) => reply.send(commit_error_code(e))
+                    }
+                  }
+                  HostCommand::ReleaseCommitted(reply) =>
+                  match storage.release_committed_consumer() {
+                    Ok(_) => reply.send(0)
+                    Err(e) => reply.send(commit_error_code(e))
                   }
                   HostCommand::QueryReady(reply) => reply.send(true)
                   HostCommand::QuerySynchronized(sid, reply) => reply.send(engine.is_synchronized(sid))

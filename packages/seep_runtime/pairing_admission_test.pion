@@ -9,6 +9,7 @@ enum PairingTestCase {
   WelcomeBeforeConfirmation
   UserRejects
   LargeWelcome
+  ReadOnlyApplicant
 }
 
 fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
@@ -27,7 +28,7 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
   seep::InviteCode::new(Bytes::new(32), .Direct(ip, port)) is Ok(invite) &&
   dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(join_fd) else { panic("fixture setup") }
   let group = roster.group_id().to_imm()
-  let count = if scenario is LargeWelcome { 25 } else { 3 }
+  let count = if scenario is LargeWelcome { 40 } else { 3 }
   for n in 1..<count {
     let _ = n
     expect(persist_admit(storage, domain, roster, owner, make_identity(domain).device_card(), Bytes::new(32)).is_ok(),
@@ -83,6 +84,7 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
           let _ = owner_ready.send(sas)
           Some(PairingSasWait::{decision: owner_decision, timeout_ms: 6000})
         }, PairingTimeouts::{handshake_ms: if (scenario is SlowConfirmation || scenario is LargeWelcome) { 1500 } else { 8000 }, confirmation_ms: 6000, welcome_ms: 4000, expires_ms: None, cancel: None},
+        role=if scenario is ReadOnlyApplicant { seep::MemberRole::ReadOnly } else { seep::MemberRole::ReadWrite },
       )
       tcp_close(w, owner_fd)
       let summary = match result {
@@ -104,7 +106,15 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
       )
       tcp_close(w, join_fd)
       let summary = match result {
-        Ok((final_roster, _)) => "ok tip=" + base64::hex_encode(final_roster.tip())
+        Ok((final_roster, Some(keys))) => {
+          if scenario is ReadOnlyApplicant {
+            let fp = id.device_card().fingerprint()
+            expect(final_roster.is_reader(fp) && !final_roster.can_write(fp) && !keys.can_write(),
+              "a paired reader gets only the read key")
+          }
+          "ok tip=" + base64::hex_encode(final_roster.tip())
+        }
+        Ok((_, None)) => "key delivery is pending"
         Err(e) => e.to_string()
       }
       let _ = join_result.send(summary)
@@ -168,4 +178,8 @@ test "pairing: applicant receives rejection while its confirmation prompt is sti
 
 test "pairing: delayed confirmation can deliver a multi-record Welcome above 300 KB"(w : World) {
   test_pairing_case(w, LargeWelcome)
+}
+
+test "pairing: a read-only applicant receives the read key over native TCP" (w : World) {
+  test_pairing_case(w, ReadOnlyApplicant)
 }

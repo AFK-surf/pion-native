@@ -246,6 +246,7 @@ test "committed log: full-state replacement bumps the epoch before the snapshot"
     delta_bytes_since_snapshot: 0L,
     last_committed_delta_seq: Some(3L),
     persist_blocked: false,
+    roster_reload_required: false,
     compact_delta_limit: 64,
     compact_byte_limit: 4194304L,
     notif_queued: AtomicInt::new(0),
@@ -286,7 +287,7 @@ fn cl_domain() -> seep::AppDomain {
 
 fn cl_membership() -> HostMembership {
   let domain = cl_domain()
-  match seep::DeviceIdentity::generate(domain, cl_rng(32), cl_rng(64), cl_rng(32)) {
+  match seep::DeviceIdentity::generate(domain, cl_rng(32), cl_rng(32), cl_rng(64)) {
     Ok(id) => HostMembership::new(domain, id)
     Err(_) => panic("identity")
   }
@@ -302,11 +303,12 @@ fn cl_rng(n : Int) -> Bytes {
 test "committed log: host exposes only durable commits, survives lost notifications and restart" (w : World) {
   let root = cl_root("host")
   let domain = cl_domain()
-  let identity = match seep::DeviceIdentity::generate(domain, cl_rng(32), cl_rng(64), cl_rng(32)) {
+  let identity = match seep::DeviceIdentity::generate(domain, cl_rng(32), cl_rng(32), cl_rng(64)) {
     Ok(id) => id
     Err(_) => panic("identity")
   }
-  let roster = match seep::SignedRoster::create(domain, cl_rng(32), identity, cl_rng(32), cl_rng(32), cl_rng(32)) {
+  let key = cl_rng(32)
+  let roster = match seep::SignedRoster::create(domain, cl_rng(32), identity, key, cl_rng(32), cl_rng(32)) {
     Ok(r) => r
     Err(_) => panic("roster")
   }
@@ -316,7 +318,7 @@ test "committed log: host exposes only durable commits, survives lost notificati
     Err(_) => panic("roster encode")
   }
   let gid = roster.group_id().to_imm()
-  let epoch_key = cl_rng(32).to_imm()
+  let epoch_key = key.to_imm()
   let actor = identity.device_card().actor_id()
   // Notification capacity 2: almost every StateCommitted is dropped and never drained.
   let (lfd, waker, cmds, handle) = match seep_host_prepare_with_notif_cap(w, "", 0, 2) {
@@ -329,7 +331,7 @@ test "committed log: host exposes only durable commits, survives lost notificati
       let dom = cl_domain()
       guard seep::DeviceIdentity::decode_secret(dom, secret.to_bytes()) is Ok(id) &&
       seep::SignedRoster::decode(dom, gid.to_bytes(), roster_enc.to_bytes()) is Ok(ros) &&
-      seep::SeepEngine::new(dom, id, ros, epoch_key.to_bytes(), dstate_sync::SyncStore::new()) is Ok(engine) else {
+      seep::SeepEngine::new(dom, id, ros, seep::EpochKeys::from_rw(ros.group_id(), epoch_key.to_bytes()), dstate_sync::SyncStore::new()) is Ok(engine) else {
         panic("host fixture")
       }
       let cfg = SeepHostConfig::{ compact_delta_limit: 2, compact_byte_limit: 4194304L }
@@ -557,6 +559,7 @@ test "committed log: blocked persistence refuses delta and full-state writes unt
     delta_bytes_since_snapshot: 0L,
     last_committed_delta_seq: None,
     persist_blocked: true,
+    roster_reload_required: false,
     compact_delta_limit: 64,
     compact_byte_limit: 4194304L,
     notif_queued: AtomicInt::new(0),
@@ -578,6 +581,7 @@ test "committed log: blocked persistence refuses delta and full-state writes unt
     delta_bytes_since_snapshot: 0L,
     last_committed_delta_seq: None,
     persist_blocked: false,
+    roster_reload_required: false,
     compact_delta_limit: 64,
     compact_byte_limit: 4194304L,
     notif_queued: AtomicInt::new(0),

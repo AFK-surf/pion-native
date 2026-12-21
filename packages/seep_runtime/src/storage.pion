@@ -2,7 +2,7 @@
 ///|
 ///| All state lives under a single confined root directory accessed via `fs_ops` no-follow
 ///| primitives (`temp + fsync + rename`), with advisory-locked causal-union roster
-///| transactions (v2 single file, v1 migrated on load), paginated `SyncStore` and `BlindReplicaState` snapshots (`> 16 MiB` safe),
+///| transactions, paginated `SyncStore` and `BlindReplicaState` snapshots (`> 16 MiB` safe),
 ///| streaming 256 KiB blob chunk storage, `.part` (`fsync`) + `.part.meta` intra-chunk
 ///| byte-offset resume, and constant-memory (`<= 8 MiB`) 4 MiB offline pack slicing.
 
@@ -28,7 +28,7 @@ pub fn FileStorage::open(root : String) -> Result[FileStorage, RuntimeError] {
     Ok(_) => ()
     Err(e) => return Err(RuntimeError::Fs(e))
   }
-  let subdirs = ["state", "state/sync_pages", "state/blind_pages", "deltas", "blobs", "parts"]
+  let subdirs = ["state", "state/sync_pages", "state/blind_pages", "state/share_pins", "deltas", "blobs", "parts"]
   let mut i = 0
   while i < subdirs.length() {
     match fs_ops::ensure_dir_mode_under_nofollow(root, subdirs[i], mode_dir_private) {
@@ -190,17 +190,12 @@ pub fn FileStorage::load_identity(
 }
 
 // ---------------------------------------------------------------------------------------------
-// SignedRoster v2 (advisory lock + causal union merge + sticky pin, one atomic file)
+// Signed roster transactions and durable local epoch selection
 // ---------------------------------------------------------------------------------------------
 
 fn seep_err(e : seep::SeepError) -> RuntimeError { RuntimeError::Seep(e) }
 
-///| Byte 32 of a v1 `roster.bin` is its fork flag (0 or 1); v2 files carry `0x02` there.
-fn roster_file_is_v1(bytes : Bytes) -> Bool {
-  bytes.length() > 32 && (bytes[32].to_int() == 0 || bytes[32].to_int() == 1)
-}
-
-///| Atomically persist `SignedRoster` as one v2 file (operations and the local sticky pin).
+///| Atomically persist `SignedRoster` as one v3 file (operations and the local sticky pin).
 pub fn FileStorage::save_roster(
   self : FileStorage,
   roster : seep::SignedRoster,
@@ -212,59 +207,33 @@ pub fn FileStorage::save_roster(
   write_atomic_under(self.root, "state/roster.bin", encoded)
 }
 
-///| Read and verify the stored roster without taking the roster lock. A v1 file is
-///| replayed by the v1 verifier and migrated with zero signatures; the flag reports it.
-fn FileStorage::read_roster(
-  self : FileStorage, domain : seep::AppDomain, expected_group_id : Bytes,
-) -> Result[Option[(seep::SignedRoster, Bool)], RuntimeError] {
-  match read_optional_under(self.root, "state/roster.bin", max_state_file_bytes)? {
-    None => Ok(None)
-    Some(bytes) =>
-    match seep::SignedRoster::decode(domain, expected_group_id, bytes) {
-      Ok(r) => Ok(Some((r, roster_file_is_v1(bytes))))
-      Err(e) => Err(RuntimeError::Seep(e))
-    }
-  }
-}
-
-///| Load and verify `SignedRoster` for `domain` and `expected_group_id`. A v1
-///| `roster.bin` is migrated (`SignedRoster::migrate_v1`) and rewritten as a v2 file
-///| under the roster lock; when another writer holds the lock the migrated roster is
-///| still returned and the next locked write stores it.
+///| Load and verify the stored v3 roster. Failed decodes leave the file intact.
 pub fn FileStorage::load_roster(
-  self : FileStorage,
-  domain : seep::AppDomain,
-  expected_group_id : Bytes,
+  self : FileStorage, domain : seep::AppDomain, expected_group_id : Bytes,
 ) -> Result[Option[seep::SignedRoster], RuntimeError] {
-  match self.read_roster(domain, expected_group_id)? {
-    None => Ok(None)
-    Some((roster, false)) => Ok(Some(roster))
-    Some((roster, true)) => {
-      match self.acquire_roster_lock() {
-        Ok(lock) => {
-          let res = self.migrate_roster_locked(domain, expected_group_id)
-          let _ = lock.unlock()
-          match res? {
-            Some(migrated) => Ok(Some(migrated))
-            None => Ok(Some(roster))
-          }
-        }
-        Err(RuntimeError::Conflict(_)) => Ok(Some(roster))
-        Err(e) => Err(e)
-      }
-    }
+  guard read_optional_under(self.root, "state/roster.bin", max_state_file_bytes)? is Some(bytes) else { return Ok(None) }
+  match seep::SignedRoster::decode(domain, expected_group_id, bytes) {
+    Ok(roster) => Ok(Some(roster))
+    Err(error) => Err(seep_err(error))
   }
 }
 
-fn FileStorage::migrate_roster_locked(
-  self : FileStorage, domain : seep::AppDomain, expected_group_id : Bytes,
-) -> Result[Option[seep::SignedRoster], RuntimeError] {
-  match self.read_roster(domain, expected_group_id)? {
-    None => Ok(None)
-    Some((roster, was_v1)) => {
-      if was_v1 { self.save_roster(roster)? }
-      Ok(Some(roster))
-    }
+///| Restore a durable roster and sync snapshot after pairing or restart.
+pub fn FileStorage::restore_seep_engine(
+  self : FileStorage, domain : seep::AppDomain, group_id : Bytes, identity : seep::DeviceIdentity,
+  held : Option[(Bytes, seep::EpochKeys)] = None,
+) -> Result[seep::SeepEngine, RuntimeError] {
+  guard self.load_roster(domain, group_id)? is Some(roster) else {
+    return Err(RuntimeError::InvalidState("roster is missing"))
+  }
+  let store = self.load_sync_store()?
+  let engine = match held {
+    Some((epoch, keys)) => seep::SeepEngine::new_with_epoch(domain, identity, roster, epoch, keys, store)
+    None => seep::SeepEngine::new_awaiting_keys(domain, identity, roster, store)
+  }
+  match engine {
+    Ok(value) => Ok(value)
+    Err(error) => Err(seep_err(error))
   }
 }
 
@@ -304,21 +273,31 @@ pub fn merge_roster_into(into : seep::SignedRoster, from : seep::SignedRoster) -
   Ok(into.operation_count() != count || into.tip() != tip)
 }
 
-///| Union of two copies of this device's own roster (live handle and stored file): the
-///| operations of both, and `into`'s sticky pin unless `from`'s pin is where `into`'s
-///| own evaluation moves it (`pin_can_move_to`; never while a dispute waits for a vote).
-fn merge_device_roster(into : seep::SignedRoster, from : seep::SignedRoster) -> Result[Bool, RuntimeError] {
-  let gained = merge_roster_into(into, from)?
-  match from.pinned_epoch() {
-    Some(p) =>
-    if !same_pin(into.pinned_epoch(), Some(p)) && !(into.outcome() is seep::RosterOutcome::PendingDispute) {
-      if into.pinned_epoch().is_none() || into.pin_can_move_to(p) {
-        let _ = into.pin_epoch(p)
+///| Merge operations into the durable local view. An incoming pin may seed
+///| an unpinned, settled view only when that view selects the same epoch.
+fn FileStorage::roster_under_lock(
+  self : FileStorage, domain : seep::AppDomain, incoming : seep::SignedRoster,
+  staged_from : Option[seep::SignedRoster] = None,
+) -> Result[seep::SignedRoster, RuntimeError] {
+  match self.load_roster(domain, incoming.group_id()) {
+    Ok(Some(disk)) => {
+      // A receive fence has already checked key delivery and updated its pin.
+      // Keep that exact snapshot if it includes all durable operations and no
+      // concurrent local pin superseded the fence's starting pin.
+      if staged_from is Some(base) && incoming.contains_all(disk) &&
+      (disk.pinned_epoch().is_none() || same_pin(disk.pinned_epoch(), base.pinned_epoch())) {
+        return Ok(incoming.copy())
       }
+      if merge_roster_into(disk, incoming).is_err() { return Err(RuntimeError::Conflict("incoming roster cannot be merged")) }
+      if disk.pinned_epoch().is_none() && !(disk.outcome() is seep::RosterOutcome::PendingDispute) &&
+      incoming.pinned_epoch() is Some(pin) && disk.pin_can_move_to(pin) {
+        if disk.pin_epoch(pin) is Err(_) { return Err(RuntimeError::Conflict("cannot verify incoming roster pin")) }
+      }
+      Ok(disk)
     }
-    None => ()
+    Ok(None) => Ok(incoming.copy())
+    Err(_) => Err(RuntimeError::Conflict("stored roster cannot be verified"))
   }
-  Ok(gained)
 }
 
 ///| Make the caller's live roster equal to the durable one (union, then the same pin).
@@ -330,28 +309,28 @@ fn sync_live_roster(live : seep::SignedRoster, durable : seep::SignedRoster) -> 
   }
 }
 
-///| Persist a roster the engine received (`SeepEffect::PersistRoster`): union it with
-///| the stored roster under the lock so a concurrent writer's operations survive. The
-///| engine already moved its pin (`adopt_anchor`) before emitting it.
+///| Return the roster actually committed under the file lock.
 fn FileStorage::persist_received_roster(
   self : FileStorage, domain : seep::AppDomain, roster : seep::SignedRoster,
-) -> Result[Unit, RuntimeError] {
+  identity : Option[seep::DeviceIdentity] = None, staged_from : Option[seep::SignedRoster] = None,
+) -> Result[seep::SignedRoster, RuntimeError] {
   let lock = self.acquire_roster_lock()?
-  let result = self.persist_received_roster_locked(domain, roster)
+  let result = self.persist_received_roster_locked(domain, roster, identity, staged_from)
   let _ = lock.unlock()
   result
 }
 
 fn FileStorage::persist_received_roster_locked(
-  self : FileStorage, domain : seep::AppDomain, roster : seep::SignedRoster,
-) -> Result[Unit, RuntimeError] {
-  let merged = roster.copy()
-  match self.read_roster(domain, roster.group_id()) {
-    Ok(Some((disk, _))) => { let _ = merge_device_roster(merged, disk)? }
-    Ok(None) => ()
-    Err(_) => return Err(RuntimeError::Conflict("stored roster cannot be verified"))
+  self : FileStorage, domain : seep::AppDomain, roster : seep::SignedRoster, identity : Option[seep::DeviceIdentity],
+  staged_from : Option[seep::SignedRoster],
+) -> Result[seep::SignedRoster, RuntimeError] {
+  let merged = self.roster_under_lock(domain, roster, staged_from~)?
+  if !same_roster_revision(merged, roster) && identity is Some(device) &&
+  merged.is_reader(device.device_card().fingerprint()) && !(merged.outcome() is seep::RosterOutcome::PendingDispute) {
+    let _ = merged.adopt_anchor(device)
   }
-  self.save_roster(merged)
+  self.save_roster(merged)?
+  Ok(merged)
 }
 
 ///| Durable result of a local roster transaction.
@@ -368,7 +347,7 @@ pub struct RosterCommit {
 ///| exclusive roster lock, write the result as one atomic file, and only then advance
 ///| the caller's live `roster` (same operations, same pin). Nothing is written and the
 ///| live roster is untouched when `body` fails. The anchor is re-evaluated
-///| (`adopt_anchor`, forward only) unless a dispute waits for a vote.
+///| (`adopt_anchor`, forward only) unless the local branch is unresolved.
 pub fn FileStorage::roster_transaction(
   self : FileStorage,
   domain : seep::AppDomain,
@@ -389,11 +368,7 @@ fn FileStorage::roster_transaction_locked(
   identity : seep::DeviceIdentity,
   body : (seep::SignedRoster) -> Result[(Array[seep::RosterOp], Option[Bytes]), RuntimeError],
 ) -> Result[RosterCommit, RuntimeError] {
-  let work = roster.copy()
-  match self.read_roster(domain, roster.group_id())? {
-    Some((disk, _)) => { let _ = merge_device_roster(work, disk)? }
-    None => ()
-  }
+  let work = self.roster_under_lock(domain, roster)?
   // The caller may have merged operations itself (peer, handoff, hot update), so the
   // anchor is re-evaluated on every transaction, not only when the disk added some:
   // a lagging pin would make `reassert_targets` revoke innocent tenures.
@@ -418,13 +393,12 @@ fn random_list(count : Int) -> Result[Array[Bytes], RuntimeError] {
 
 ///| Rotation step shared by removal, self-healing and manual rotation: first revoke
 ///| every tenure `reassert_targets` returns (an exclusion only the local pin knows),
-///| then seal a fresh key for exactly the active full members of this device's view.
+///| then seal a fresh key for the active readers and writers of this device's view.
 ///| Appends the signed operations to `ops` and returns the new key. Refused while a
-///| dispute waits for a vote.
+///| dispute is unresolved.
 pub fn sign_rotation(
   roster : seep::SignedRoster, identity : seep::DeviceIdentity, ops : Array[seep::RosterOp],
 ) -> Result[Bytes, RuntimeError] {
-  // A pending mutual-revocation dispute is settled by a ForkVote, never by a rotation.
   if roster.outcome() is seep::RosterOutcome::PendingDispute {
     return Err(RuntimeError::PairingRejected(seep::PairingReject::RosterForked))
   }
@@ -433,7 +407,7 @@ pub fn sign_rotation(
     Err(e) => return Err(seep_err(e))
   }
   for t in targets {
-    match roster.sign_revoke(identity, t.fp, random_bytes_exact(32)?) {
+    match roster.sign_reassert(identity, t, random_bytes_exact(32)?) {
       Ok(op) => ops.push(op)
       Err(e) => return Err(seep_err(e))
     }
@@ -492,29 +466,46 @@ pub fn FileStorage::leave_and_persist(
   })
 }
 
-///| Promote a legacy v1 read-only member to an equal full member (any active member).
+///| Deliver the current write key to a read-only member without rotating the epoch.
 pub fn FileStorage::promote_and_persist(
   self : FileStorage, domain : seep::AppDomain, roster : seep::SignedRoster, identity : seep::DeviceIdentity,
   target_fp : Bytes,
 ) -> Result[RosterCommit, RuntimeError] {
   self.roster_transaction(domain, roster, identity, fn(work) {
-    match work.sign_promote(identity, target_fp, random_bytes_exact(32)?) {
+    let key = roster_write_key(work, identity)?
+    match work.sign_promote(identity, target_fp, key, random_bytes_exact(32)?, random_bytes_exact(32)?) {
       Ok(op) => Ok(([op], None))
       Err(e) => Err(seep_err(e))
     }
   })
 }
 
-///| Vote for `chosen_epoch` in an unresolved mutual-revocation dispute and pin it.
-pub fn FileStorage::fork_vote_and_persist(
+fn roster_write_key(roster : seep::SignedRoster, identity : seep::DeviceIdentity) -> Result[Bytes, RuntimeError] {
+  match roster.open_epoch(identity) {
+    Ok(keys) => {
+      guard keys.rw_key() is Some(key) else { return Err(seep_err(seep::SeepError::Authentication)) }
+      Ok(key)
+    }
+    Err(error) => Err(seep_err(error))
+  }
+}
+
+///| Choose a local roster branch without generating a signed operation.
+pub fn FileStorage::pin_epoch_and_persist(
   self : FileStorage, domain : seep::AppDomain, roster : seep::SignedRoster, identity : seep::DeviceIdentity,
-  dispute_id : Bytes, chosen_epoch : Bytes,
+  epoch : Bytes,
 ) -> Result[RosterCommit, RuntimeError] {
   self.roster_transaction(domain, roster, identity, fn(work) {
-    match work.sign_fork_vote(identity, dispute_id, chosen_epoch, random_bytes_exact(32)?) {
-      Ok(op) => Ok(([op], None))
-      Err(e) => Err(seep_err(e))
+    if !same_pin(work.pinned_epoch(), roster.pinned_epoch()) ||
+    !(work.outcome() is seep::RosterOutcome::PendingDispute) {
+      return Err(RuntimeError::Conflict("the pending roster selection changed"))
     }
+    let mut candidate = false
+    for dispute in work.disputes() { if dispute.has_epoch(epoch) { candidate = true; break } }
+    if !candidate { return Err(RuntimeError::Conflict("epoch is not a candidate for the pending dispute")) }
+    if work.pin_epoch(epoch) is Err(error) { return Err(seep_err(error)) }
+    if work.open_epoch(identity) is Err(error) { return Err(seep_err(error)) }
+    Ok(([], None))
   })
 }
 
@@ -523,11 +514,13 @@ pub fn FileStorage::fork_vote_and_persist(
 ///| `epoch_key` must be the key of the roster's current epoch.
 pub fn FileStorage::share_missing_keys_and_persist(
   self : FileStorage, domain : seep::AppDomain, roster : seep::SignedRoster, identity : seep::DeviceIdentity,
-  epoch_key : Bytes,
+  epoch_key : Bytes, already_shared : (Bytes, seep::InstanceRef) -> Bool = fn(_, _) { false },
 ) -> Result[RosterCommit, RuntimeError] {
   self.roster_transaction(domain, roster, identity, fn(work) {
     let ops : Array[seep::RosterOp] = []
+    let epoch = work.epoch_id()
     for t in work.missing_keyshare_targets() {
+      if already_shared(epoch, t) { continue }
       match work.sign_keyshare(identity, t.fp, epoch_key, random_bytes_exact(32)?, random_bytes_exact(32)?) {
         Ok(op) => ops.push(op)
         Err(e) => return Err(seep_err(e))
@@ -546,7 +539,7 @@ pub fn FileStorage::merge_and_persist_roster(
 
 fn FileStorage::commit_pairing(
   self : FileStorage, w : World, domain : seep::AppDomain, snapshot : seep::SignedRoster,
-  issuer : seep::DeviceIdentity, proof : seep::PairingProof, epoch_key : Bytes,
+  issuer : seep::DeviceIdentity, proof : seep::PairingProof, epoch_key : Bytes, role : seep::MemberRole,
   deadline : Int64, cancel : Option[AtomicInt],
 ) -> Result[(seep::SignedRoster, seep::PairingAdmission), RuntimeError] {
   let lock_deadline = deadline.min(monotonic_ms() + 1500L)
@@ -554,7 +547,7 @@ fn FileStorage::commit_pairing(
     if cancel is Some(flag) && flag.load() != 0 { return Err(RuntimeError::Closed) }
     match self.acquire_roster_lock() {
       Ok(lock) => {
-        let result = self.commit_pairing_locked(domain, snapshot, issuer, proof, epoch_key)
+        let result = self.commit_pairing_locked(domain, snapshot, issuer, proof, epoch_key, role)
         let _ = lock.unlock()
         return result
       }
@@ -571,13 +564,9 @@ fn FileStorage::commit_pairing(
 ///| before the Welcome is streamed.
 fn FileStorage::commit_pairing_locked(
   self : FileStorage, domain : seep::AppDomain, snapshot : seep::SignedRoster,
-  issuer : seep::DeviceIdentity, proof : seep::PairingProof, epoch_key : Bytes,
+  issuer : seep::DeviceIdentity, proof : seep::PairingProof, epoch_key : Bytes, role : seep::MemberRole,
 ) -> Result[(seep::SignedRoster, seep::PairingAdmission), RuntimeError] {
-  let roster = snapshot.copy()
-  match self.read_roster(domain, snapshot.group_id())? {
-    Some((disk, _)) => { let _ = merge_device_roster(roster, disk)? }
-    None => ()
-  }
+  let roster = self.roster_under_lock(domain, snapshot)?
   if !(roster.outcome() is seep::RosterOutcome::PendingDispute) {
     let _ = roster.adopt_anchor(issuer)
   }
@@ -590,12 +579,8 @@ fn FileStorage::commit_pairing_locked(
     Err(reason) => return Err(RuntimeError::PairingRejected(reason))
   }
   if epoch_key.length() != 32 { return Err(RuntimeError::PairingRejected(seep::PairingReject::Internal)) }
-  match roster.open_epoch(issuer) {
-    Ok(current_key) =>
-    if !crypto::ct_eq_slices(epoch_key, 0, current_key, 0, 32) {
-      return Err(RuntimeError::PairingRejected(seep::PairingReject::EpochChanged))
-    }
-    Err(_) => return Err(RuntimeError::PairingRejected(seep::PairingReject::EpochChanged))
+  guard roster_write_key(roster, issuer) is Ok(current_key) && crypto::ct_eq_slices(epoch_key, 0, current_key, 0, 32) else {
+    return Err(RuntimeError::PairingRejected(seep::PairingReject::EpochChanged))
   }
   let rel = "state/pairing-rejoin-" + base64::hex_encode(proof.invite_id())
   let prior_applicant = read_optional_under(self.root, rel, 32L)?
@@ -607,7 +592,7 @@ fn FileStorage::commit_pairing_locked(
     seep::PairingAdmission::NewMember => {
       let kem = random_bytes_exact(32)?
       let rnd = random_bytes_exact(32)?
-      guard roster.approve_invite(issuer, proof, epoch_key, kem, rnd) is Ok(_) else {
+      guard roster.approve_invite(issuer, proof, epoch_key, kem, rnd, role=role) is Ok(_) else {
         return Err(RuntimeError::PairingRejected(seep::PairingReject::Internal))
       }
       self.save_roster(roster)?
@@ -1806,9 +1791,109 @@ pub fn FileStorage::ingest_file_streaming(
   Ok(manifest)
 }
 
-///| Delete all stored chunks for a blob digest (for local GC after `SeepGcPlanner::local_candidates`).
+fn FileStorage::acquire_share_gc_lock(self : FileStorage) -> Result[fs_ops::FileLock, RuntimeError] {
+  match fs_ops::flock_try_exclusive(self.root + "/state/share-gc.lock", true, true) {
+    Ok(Some(lock)) => Ok(lock)
+    Ok(None) => Err(RuntimeError::Conflict("share roots are being updated"))
+    Err(error) => Err(RuntimeError::Fs(error))
+  }
+}
+
+fn FileStorage::save_share_checkpoint(
+  self : FileStorage, share_id : Bytes, roots : Array[Bytes], offer : Bytes, expected : Option[Bytes],
+) -> Result[Unit, RuntimeError] {
+  if share_id.length() != 32 { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+  let size = 4L + roots.length().to_int64() * 32L + offer.length().to_int64()
+  if size > max_state_file_bytes { return Err(seep_err(seep::SeepError::Limit)) }
+  let rel = "state/share_pins/" + base64::hex_encode(share_id)
+  let encoded = StringBuilder::with_capacity(size.to_int())
+  let header : Array[Byte] = []
+  write_u32_be_buf(header, roots.length())
+  encoded.write_bytes(arr_to_bytes(header))
+  for digest in roots {
+    if digest.length() != 32 { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+    encoded.write_bytes(digest)
+  }
+  encoded.write_bytes(offer)
+  let lock = self.acquire_share_gc_lock()?
+  let result = match self.load_share_checkpoint(share_id) {
+    Ok(disk) => if disk == expected {
+      write_atomic_under(self.root, rel, encoded.to_bytes())
+    } else {
+      Err(RuntimeError::Conflict("another host updated this share"))
+    }
+    Err(error) => Err(error)
+  }
+  let _ = lock.unlock()
+  result
+}
+
+fn share_checkpoint_end_of_roots(data : Bytes) -> Result[Int, RuntimeError] {
+  let count = read_u32_be_at(data, 0)?
+  if count < 0 || count > (data.length() - 4) / 32 {
+    return Err(RuntimeError::Protocol("invalid share checkpoint roots"))
+  }
+  Ok(4 + count * 32)
+}
+
+fn FileStorage::load_share_checkpoint(self : FileStorage, share_id : Bytes) -> Result[Option[Bytes], RuntimeError] {
+  let rel = "state/share_pins/" + base64::hex_encode(share_id)
+  guard read_optional_under(self.root, rel, max_state_file_bytes)? is Some(data) else { return Ok(None) }
+  let offset = share_checkpoint_end_of_roots(data)?
+  Ok(Some(data.slice(offset, data.length())))
+}
+
+fn FileStorage::remove_share_checkpoint(self : FileStorage, share_id : Bytes, expected : Bytes) -> Result[Unit, RuntimeError] {
+  let lock = self.acquire_share_gc_lock()?
+  let result = match self.load_share_checkpoint(share_id) {
+    Ok(Some(disk)) => if disk == expected {
+      unlink_if_exists(self.root, "state/share_pins/" + base64::hex_encode(share_id))
+    } else {
+      Err(RuntimeError::Conflict("another host updated this share"))
+    }
+    Ok(None) => Ok(())
+    Err(error) => Err(error)
+  }
+  let _ = lock.unlock()
+  result
+}
+
+fn FileStorage::shared_blob_pinned(self : FileStorage, digest : Bytes) -> Result[Bool, RuntimeError] {
+  let dir = "state/share_pins"
+  let entries = match fs_ops::read_dir_under_nofollow(self.root, dir) {
+    Ok(entries) => entries
+    Err(error) => return Err(RuntimeError::Fs(error))
+  }
+  for entry in entries {
+    let name = entry.name
+    guard name.length() == 64 && base64::hex_decode(name) is Ok(id) && base64::hex_encode(id) == name else { continue }
+    guard read_optional_under(self.root, dir + "/" + name, max_state_file_bytes)? is Some(pins) else {
+      return Err(RuntimeError::Conflict("share checkpoint disappeared during garbage collection"))
+    }
+    let end = share_checkpoint_end_of_roots(pins)?
+    if pins.length() - end < seep::share_head_bytes + 4 {
+      return Err(RuntimeError::Protocol("truncated committed share checkpoint"))
+    }
+    let mut offset = 4
+    while offset < end {
+      if pins.slice(offset, offset + 32) == digest { return Ok(true) }
+      offset = offset + 32
+    }
+  }
+  Ok(false)
+}
+
+///| Delete a local blob only when no active share pins it.
 pub fn FileStorage::delete_blob(self : FileStorage, digest : Bytes) -> Result[Unit, RuntimeError] {
+  let lock = self.acquire_share_gc_lock()?
+  let result = self.delete_unpinned_blob(digest)
+  let _ = lock.unlock()
+  result
+}
+
+fn FileStorage::delete_unpinned_blob(self : FileStorage, digest : Bytes) -> Result[Unit, RuntimeError] {
   let (_, dir) = blob_dir_rel(digest)?
+  if self.shared_blob_pinned(digest)? { return Ok(()) }
   match fs_ops::read_dir_under_nofollow(self.root, dir) {
     Ok(entries) => {
       let mut i = 0

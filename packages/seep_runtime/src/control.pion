@@ -1,7 +1,7 @@
-///| Group-fixed control discovery for the v2 equal-member roster. Every device that was
+///| Group-fixed control discovery for the v3 roster. Every device that was
 ///| ever admitted keeps its own control relay slot, independent of the epoch, so a
 ///| removed, forked or lagging device can still reach the group, page the roster over a
-///| `HistoricalRosterOnly` stream and see `MutualRevokeSplit` / `PendingDispute`.
+///| `HistoricalRosterOnly` stream and recover a missing epoch key.
 ///| Listen on your own `control_slot`; dial the slots `control_peer_slots` returns. The
 ///| relay path is the mesh-inbox one (`dial_relay_ws` / `attach_relay_stream` with
 ///| `is_mesh = true`).

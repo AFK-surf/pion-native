@@ -1141,16 +1141,20 @@ pub struct RelayStream {
 
 ///| Close a `RelayStream` cleanly (emitting TLS `close_notify` when `outer_tls` is active).
 pub fn RelayStream::close(self : RelayStream, w : World) -> Unit {
-  match self.outer_tls {
+  close_relay_transport(w, self.fd, self.outer_tls)
+}
+
+fn close_relay_transport(w : World, fd : Int, outer_tls : Option[tls13::TlsClient]) -> Unit {
+  match outer_tls {
     Some(tc) => {
       let alert = tc.close()
       if alert.length() > 0 {
-        let _ = tcp_write(w, self.fd, bytes_to_raw_string(alert))
+        let _ = tcp_write(w, fd, bytes_to_raw_string(alert))
       }
     }
     None => ()
   }
-  tcp_close(w, self.fd)
+  tcp_close(w, fd)
 }
 
 fn jitter_150_400_ms() -> Int {

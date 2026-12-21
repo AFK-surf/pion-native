@@ -1,0 +1,169 @@
+import "base64"
+import "dial"
+import "netwatch"
+import "seep"
+
+let share_bootstrap_listener : Mutex[Bool] = Mutex::new(false)
+let share_callback_listener : Mutex[Bool] = Mutex::new(false)
+let share_lan_packet_bytes : Int = 50
+
+pub fn share_relay_listener_count() -> Int {
+  let boot = share_bootstrap_listener.with_lock(fn(held) { held })
+  let callback = share_callback_listener.with_lock(fn(held) { held })
+  (if boot { 1 } else { 0 }) + (if callback { 1 } else { 0 })
+}
+
+fn share_take_listener(slot : Mutex[Bool]) -> Bool {
+  if slot.lock() {
+    slot.unlock()
+    false
+  } else {
+    slot.unlock(true)
+    true
+  }
+}
+
+fn share_release_listener(slot : Mutex[Bool]) -> Unit {
+  let _ = slot.lock()
+  slot.unlock(false)
+}
+
+fn ShareHost::relay_dial(
+  self : ShareHost, w : World, host : String, port : Int, slot : Bytes, timeout_ms : Int,
+) -> Result[Bytes, RuntimeError] {
+  let request = seep::MeetRequest::{role: seep::MeetRole::Dial, slot, mac: None}
+  let transport = dial_meet_tcp(w, host, port, request, MeetSlotKind::PairingSlot, timeout_ms)?
+  self.connect(w, PairingTransport::Relay(transport), true, timeout_ms=timeout_ms)
+}
+
+fn ShareHost::relay_listen(
+  self : ShareHost, w : World, host : String, port : Int, slot : Bytes, timeout_ms : Int,
+  budget : Mutex[Bool], on_listening : () -> Unit,
+) -> Result[Bytes, RuntimeError] {
+  if !share_take_listener(budget) { return Err(seep_err(seep::SeepError::Limit)) }
+  let request = seep::MeetRequest::{role: seep::MeetRole::Listen, slot, mac: None}
+  let opened = match dial_meet_tcp(w, host, port, request, MeetSlotKind::PairingSlot, timeout_ms) {
+    Ok(transport) => {
+      on_listening()
+      self.connect(w, PairingTransport::Relay(transport), false, timeout_ms=timeout_ms)
+    }
+    Err(error) => Err(error)
+  }
+  share_release_listener(budget)
+  opened
+}
+
+///| Dial the share's independent rendezvous slot first. When it is absent,
+///| listen briefly. On listener replacement or timeout, dial once more.
+pub fn ShareHost::relay_bootstrap(
+  self : ShareHost, w : World, host : String, port : Int, timeout_ms : Int = 3000,
+) -> Result[Bytes, RuntimeError] {
+  let slot = self.capability.bootstrap_slot()
+  match self.relay_dial(w, host, port, slot, timeout_ms) {
+    Err(RuntimeError::NotFound(_)) => ()
+    result => return result
+  }
+  match self.relay_listen(w, host, port, slot, timeout_ms.min(3000), share_bootstrap_listener, fn() { () }) {
+    Err(RuntimeError::Closed) | Err(RuntimeError::Network(_)) => self.relay_dial(w, host, port, slot, timeout_ms)
+    result => result
+  }
+}
+
+///| Use the one process-wide temporary listener for an already authenticated
+///| peer callback. Advertise its fresh slot over the existing secure channel.
+pub fn ShareHost::relay_callback_listen(
+  self : ShareHost, w : World, host : String, port : Int, advertise : (Bytes) -> Unit, timeout_ms : Int = 3000,
+) -> Result[Bytes, RuntimeError] {
+  let slot = random_bytes_exact(32)?
+  self.relay_listen(w, host, port, slot, timeout_ms, share_callback_listener, fn() { advertise(slot) })
+}
+
+pub fn ShareHost::relay_callback_dial(
+  self : ShareHost, w : World, host : String, port : Int, slot : Bytes, timeout_ms : Int = 3000,
+) -> Result[Bytes, RuntimeError] {
+  self.relay_dial(w, host, port, slot, timeout_ms)
+}
+
+///| Encode a LAN announcement using the current five-minute privacy tag.
+pub fn ShareHost::lan_announcement(self : ShareHost, w : World, port : Int) -> Result[Bytes, RuntimeError] {
+  let now = clock_now_ms(w)
+  if !self.active(now) || port <= 0 || port > 65535 { return Err(seep_err(seep::SeepError::State)) }
+  guard self.capability.lan_tag(now) is Ok(tag) else { return Err(seep_err(seep::SeepError::Authentication)) }
+  self.local_listen_port = Some(port)
+  let endpoint = arr_to_bytes([(port >> 8).to_byte(), (port & 255).to_byte()])
+  Ok(tag.concat(self.public_key()).concat(endpoint))
+}
+
+///| Dial a LAN peer by its announcement and pin the announced pseudonym in TLS.
+///| The transport address is the source of the announcement, supplied by the host.
+pub fn ShareHost::dial_lan(
+  self : ShareHost, w : World, source_host : String, announcement : Bytes, timeout_ms : Int = 5000,
+) -> Result[Bytes, RuntimeError] {
+  let now = clock_now_ms(w)
+  guard announcement.length() == share_lan_packet_bytes && self.capability.lan_tag(now) is Ok(tag) &&
+  announcement.slice(0, 16) == tag else { return Err(seep_err(seep::SeepError::Authentication)) }
+  let port = announcement[48].to_int() * 256 + announcement[49].to_int()
+  self.dial_share_peer(w, source_host, port, announcement.slice(16, 48), timeout_ms)
+}
+
+fn share_pex_host(address : Bytes, allow_private_net : Bool) -> Result[(String, netwatch::IpAddr), RuntimeError] {
+  if address.length() != 16 { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+  let mut mapped = true
+  for i in 0..<10 { if address[i].to_int() != 0 { mapped = false } }
+  let host = if mapped && address[10].to_int() == 255 && address[11].to_int() == 255 {
+    address[12].to_int().to_string() + "." + address[13].to_int().to_string() +
+    "." + address[14].to_int().to_string() + "." + address[15].to_int().to_string()
+  } else {
+    let raw = base64::hex_encode(address)
+    let out = StringBuilder::new()
+    for i in 0..<8 {
+      if i != 0 { out.write_string(":") }
+      out.write_string(raw.slice(i * 4, i * 4 + 4))
+    }
+    out.to_string()
+  }
+  guard netwatch::IpAddr::parse(host) is Some(ip) && !ip.is_unspecified() && !ip.is_multicast() &&
+  (ip.is_global() && !is_private_or_special_host(host) ||
+    allow_private_net && (ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_shared())) else {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  Ok((host, ip))
+}
+
+fn pex_address_is_local(ip : netwatch::IpAddr) -> Result[Bool, RuntimeError] {
+  guard netwatch::snapshot() is Ok(network) else { return Err(RuntimeError::Network("local interface discovery failed")) }
+  for interface in network.interfaces {
+    for address in interface.addrs {
+      if address.addr.compare(ip) == 0 { return Ok(true) }
+    }
+  }
+  Ok(false)
+}
+
+///| Dial an encrypted peer-exchange endpoint. Enable private addresses only
+///| when the application explicitly allows LAN or loopback candidates.
+pub fn ShareHost::dial_pex(
+  self : ShareHost, w : World, peer : seep::SharePexEntry, timeout_ms : Int = 5000, allow_private_net : Bool = false,
+) -> Result[Bytes, RuntimeError] {
+  if peer.port <= 0 || peer.port > 65535 || peer.peer == self.public_key() {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  let (host, ip) = share_pex_host(peer.address, allow_private_net)?
+  if pex_address_is_local(ip)? &&
+  !(allow_private_net && ip.is_loopback() && self.local_listen_port != Some(peer.port)) {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  self.dial_share_peer(w, host, peer.port, peer.peer, timeout_ms)
+}
+
+fn ShareHost::dial_share_peer(
+  self : ShareHost, w : World, host : String, port : Int, peer : Bytes, timeout_ms : Int,
+) -> Result[Bytes, RuntimeError] {
+  if peer.length() != 32 || peer == self.public_key() || port <= 0 || port > 65535 {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
+  guard dial::tcp_connect_timeout(w, host, port, timeout_ms) is Ok(fd) else {
+    return Err(RuntimeError::Network("share TCP dial failed"))
+  }
+  self.connect(w, PairingTransport::DirectTcp(fd), true, expected=Some(peer), timeout_ms=timeout_ms)
+}

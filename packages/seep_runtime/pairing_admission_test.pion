@@ -1,7 +1,9 @@
+import "base64"
+
 enum PairingTestCase {
   ActiveMember
-  NonOwner
-  Rotating
+  NonFounderIssuer
+  PendingRotation
   SlowConfirmation
   RosterAdvanced
   WelcomeBeforeConfirmation
@@ -19,36 +21,41 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
   let ip = Bytes::new(4)
   ip[0] = 127.to_byte()
   ip[3] = 1.to_byte()
+  let roster = test_roster(domain, owner, Bytes::new(32))
   guard FileStorage::open(root) is Ok(storage) &&
-  seep::SignedRoster::create(domain, Bytes::new(32), owner, Bytes::new(32)) is Ok(roster) &&
   storage.save_identity(owner).is_ok() && storage.save_roster(roster).is_ok() &&
-  seep::InviteCode::new(.ReadWrite, Bytes::new(32), .Direct(ip, port)) is Ok(invite) &&
+  seep::InviteCode::new(Bytes::new(32), .Direct(ip, port)) is Ok(invite) &&
   dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(join_fd) else { panic("fixture setup") }
   let group = roster.group_id().to_imm()
   let count = if scenario is LargeWelcome { 25 } else { 3 }
   for n in 1..<count {
-    let member = make_identity(domain)
-    let redemption = Bytes::new(32)
-    redemption[0] = n.to_byte()
-    expect(storage.sign_apply_persist_roster_change(domain, roster, owner, .Admit(member.device_card(), .ReadWrite, redemption)).is_ok(),
+    let _ = n
+    expect(persist_admit(storage, domain, roster, owner, make_identity(domain).device_card(), Bytes::new(32)).is_ok(),
       "persist existing member")
   }
   let applicant = make_identity(domain)
   let applicant_secret = applicant.encode_secret().to_imm()
   let member = make_identity(domain)
-  let redemption = Bytes::new(32)
-  redemption[0] = 3.to_byte()
   let to_add = if scenario is ActiveMember { applicant } else { member }
-  if scenario is ActiveMember || scenario is NonOwner || scenario is Rotating {
-    expect(storage.sign_apply_persist_roster_change(domain, roster, owner, .Admit(to_add.device_card(), .ReadWrite, redemption)).is_ok(),
+  if scenario is ActiveMember || scenario is NonFounderIssuer || scenario is PendingRotation {
+    expect(persist_admit(storage, domain, roster, owner, to_add.device_card(), Bytes::new(32)).is_ok(),
       "persist a pre-existing member")
   }
-  if scenario is NonOwner {
-    expect(storage.save_identity(member).is_ok(), "use a non-owner responder identity")
+  if scenario is NonFounderIssuer {
+    // Equal members: the device the founder admitted issues the invitation itself.
+    expect(storage.save_identity(member).is_ok(), "use a non-founder responder identity")
   }
-  if scenario is Rotating {
-    expect(storage.sign_apply_persist_roster_change(domain, roster, owner, .Revoke(member.device_card().fingerprint())).is_ok(),
-      "leave the roster awaiting epoch rotation")
+  if scenario is PendingRotation {
+    // A removal without its rotation sets `needs_epoch_for_blind_write`; admission still
+    // seals the current key in the Welcome (no rotation is needed to admit).
+    let target = member.device_card().fingerprint()
+    expect(storage.roster_transaction(domain, roster, owner, fn(work) {
+      match work.sign_revoke(owner, target, rand_bytes(32)) {
+        Ok(op) => Ok(([op], None))
+        Err(e) => Err(RuntimeError::Seep(e))
+      }
+    }).is_ok(), "leave the roster awaiting epoch rotation")
+    expect(roster.needs_epoch(), "revocation without rotation needs an epoch for blind writes")
   }
   let owner_fd = tcp_accept(w, fd)
   expect(owner_fd >= 0, "accept pairing socket")
@@ -79,7 +86,7 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
       )
       tcp_close(w, owner_fd)
       let summary = match result {
-        Ok(done) => "ok roster_bytes=" + done.roster.encode().unwrap_or(Bytes::new(0)).length().to_string()
+        Ok(done) => "ok tip=" + base64::hex_encode(done.roster.tip())
         Err(e) => e.to_string()
       }
       let _ = owner_result.send(summary)
@@ -97,7 +104,7 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
       )
       tcp_close(w, join_fd)
       let summary = match result {
-        Ok((final_roster, _)) => "ok roster_bytes=" + final_roster.encode().unwrap_or(Bytes::new(0)).length().to_string()
+        Ok((final_roster, _)) => "ok tip=" + base64::hex_encode(final_roster.tip())
         Err(e) => e.to_string()
       }
       let _ = join_result.send(summary)
@@ -106,10 +113,7 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
     let b = join_ready.recv_timeout(3000L)
     expect(a is Ok(Some(digits)) && b == Ok(Some(digits)), "both peers reached identical SAS")
     if scenario is RosterAdvanced {
-      let other = make_identity(domain)
-      let redemption = Bytes::new(32)
-      redemption[0] = 3.to_byte()
-      expect(storage.sign_apply_persist_roster_change(domain, roster, owner, .Admit(other.device_card(), .ReadWrite, redemption)).is_ok(),
+      expect(persist_admit(storage, domain, roster, owner, make_identity(domain).device_card(), Bytes::new(32)).is_ok(),
         "persist independent membership update while the prompts are open")
     }
     if scenario is UserRejects {
@@ -126,10 +130,8 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
     if scenario is WelcomeBeforeConfirmation { let _ = join_decision.send(true) }
     let join_out = match join_result.recv_timeout(4000L) { Ok(Some(v)) => v; _ => "no joiner result" }
     let expected = match scenario {
-      NonOwner => join_out == "pairing rejected: not_owner"
-      Rotating => join_out == "pairing rejected: roster_rotating"
       UserRejects => join_out == "pairing rejected: user_rejected" && owner_out == join_out
-      _ => owner_out.starts_with("ok roster_bytes=") && join_out == owner_out
+      _ => owner_out.starts_with("ok tip=") && join_out == owner_out
     }
     expect(expected, "owner=" + owner_out + " joiner=" + join_out)
   })
@@ -140,12 +142,12 @@ test "pairing: active existing identity recovers a Welcome over LAN"(w : World) 
   test_pairing_case(w, ActiveMember)
 }
 
-test "pairing: non-owner rejection reaches the LAN applicant"(w : World) {
-  test_pairing_case(w, NonOwner)
+test "pairing: a non-founder member admits the LAN applicant (equal members)"(w : World) {
+  test_pairing_case(w, NonFounderIssuer)
 }
 
-test "pairing: rotating roster rejection reaches the LAN applicant"(w : World) {
-  test_pairing_case(w, Rotating)
+test "pairing: admission seals the current key while a rotation is pending"(w : World) {
+  test_pairing_case(w, PendingRotation)
 }
 
 test "pairing: human confirmation is independent of the LAN handshake deadline"(w : World) {

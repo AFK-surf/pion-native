@@ -1094,3 +1094,120 @@ pub fn drive_blind_replica[S : seep::BlindStore](
   }
   Ok(out.changed)
 }
+
+// ---------------------------------------------------------------------------------------------
+// v2 epoch guard and offline cross-epoch handoff (`h/`)
+// ---------------------------------------------------------------------------------------------
+
+///| Whether this roster may publish new blind segments: never while
+///| `needs_epoch_for_blind_write` is set (a settled revocation is not covered by the
+///| current epoch, so a new segment in the old epoch's mailbox would reach a removed
+///| device) and never while a dispute waits for a vote. Rotate first
+///| (`FileStorage::advance_epoch_and_persist` / `SeepHostHandle::rotate_epoch`).
+pub fn blind_write_allowed(roster : seep::SignedRoster) -> Bool {
+  !roster.needs_epoch() && !(roster.outcome() is seep::RosterOutcome::PendingDispute)
+}
+
+///| `Err(SeepError::State)` when `blind_write_allowed` is false.
+pub fn check_blind_write(roster : seep::SignedRoster) -> Result[Unit, seep::SeepError] {
+  if blind_write_allowed(roster) { Ok(()) } else { Err(seep::SeepError::State) }
+}
+
+///| Drive a `BlindEvent::Publish` only when `check_blind_write(roster)` passes.
+pub fn publish_blind_checked[S : seep::BlindStore](
+  replica : seep::BlindReplica,
+  roster : seep::SignedRoster,
+  store : S,
+  publish : seep::BlindEvent,
+  load_manifest : (Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError],
+  load_pack : (Bytes, Int) -> Result[seep::BlindPack, seep::SeepError],
+) -> Result[BlindDriveOutcome, RuntimeError] {
+  match check_blind_write(roster) {
+    Ok(_) => ()
+    Err(e) => return Err(RuntimeError::Seep(e))
+  }
+  guard publish is seep::BlindEvent::Publish(_, _, _) else { return Err(RuntimeError::Seep(seep::SeepError::State)) }
+  drive_blind_replica_detailed(replica, store, [publish], load_manifest, load_pack)
+}
+
+///| Publish the offline handoff from `old_keys`' epoch to the roster's current epoch in
+///| the superseded epoch's `h/` directory, so an offline member can authenticate the change
+///| and open its own new envelope. The record holds signed operations only (never a key
+///| or credential in clear). `Ok(true)` when created, `Ok(false)` when it already existed.
+pub fn publish_epoch_handoff[S : seep::BlindStore](
+  store : S, old_keys : seep::BlindKeys, roster : seep::SignedRoster,
+) -> Result[Bool, seep::SeepError] {
+  let nonce = match random_bytes_exact(12) {
+    Ok(n) => n
+    Err(_) => return Err(seep::SeepError::Storage)
+  }
+  let obj = old_keys.seal_handoff(roster, nonce)?
+  match store.create(obj.name, obj.bytes)? {
+    seep::BlindCreate::Created => Ok(true)
+    seep::BlindCreate::Exists => Ok(false)
+  }
+}
+
+fn handoff_dir(keys : seep::BlindKeys) -> String {
+  let path = keys.handoff_path(Bytes::new(32))
+  let mut cut = 0
+  let mut i = 0
+  while i < path.length() {
+    if path.slice(i, i + 1) == "/" { cut = i + 1 }
+    i = i + 1
+  }
+  path.slice(0, cut)
+}
+
+///| Result of following offline handoffs: the roster, keys and epoch key of the newest
+///| epoch reached (unchanged when there was no handoff to follow).
+pub struct HandoffFollow {
+  pub roster : seep::SignedRoster
+  pub keys : seep::BlindKeys
+  pub epoch_key : Bytes
+  pub hops : Int
+}
+
+///| Follow offline handoffs from `keys`' epoch: read the `h/` directory, open each
+///| record, verify one hop (`SignedRoster::apply_handoff`: the evaluated winner must be
+///| the declared epoch), open this device's envelope of the new epoch and continue in
+///| the next epoch's namespace, at most `max_hops` times. A record this device cannot
+///| verify or whose key it cannot open is skipped.
+pub fn follow_epoch_handoffs[S : seep::BlindStore](
+  store : S, domain : seep::AppDomain, keys : seep::BlindKeys, epoch_key : Bytes, roster : seep::SignedRoster,
+  identity : seep::DeviceIdentity, max_hops : Int,
+) -> Result[HandoffFollow, seep::SeepError] {
+  let mut cur_roster = roster
+  let mut cur_keys = keys
+  let mut cur_key = epoch_key
+  let mut hops = 0
+  while hops < max_hops {
+    let dir = handoff_dir(cur_keys)
+    let mut advanced = false
+    let mut cursor : Option[String] = None
+    let mut more = true
+    while more && !advanced {
+      let page = store.list(dir, cursor, seep::blind_list_limit)?
+      for name in page.names {
+        if advanced { break }
+        guard store.get(name)? is Some(content) else { continue }
+        guard cur_keys.open_handoff(name, content) is Ok(record) else { continue }
+        guard cur_roster.apply_handoff(record) is Ok(next) else { continue }
+        guard next.open_epoch(identity) is Ok(next_key) else { continue }
+        // Pin the epoch whose key was opened (as the online engine does), so a tenure it
+        // excluded cannot drag this device back into a dispute with a late Revoke.
+        let _ = next.pin_epoch(next.epoch_id())
+        let next_keys = seep::BlindKeys::new(domain, next.epoch_id(), next_key)?
+        cur_roster = next
+        cur_keys = next_keys
+        cur_key = next_key
+        advanced = true
+      }
+      cursor = page.next
+      more = cursor.is_some()
+    }
+    if !advanced { break }
+    hops = hops + 1
+  }
+  Ok(HandoffFollow::{ roster: cur_roster, keys: cur_keys, epoch_key: cur_key, hops: hops })
+}

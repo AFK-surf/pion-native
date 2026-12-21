@@ -641,8 +641,33 @@ fn prune_deltas_up_to(root : String, covered_seq : Int64) -> Result[Unit, Runtim
 }
 
 ///| Atomically persist a paginated `SyncStore` snapshot (breaking the 16 MiB single-batch cap),
-///| pruning only `.delta` files with `seq <= covered_seq` when `covered_seq` is `Some(seq)`.
+///| pruning `.delta` files with `seq <= covered_seq` when `covered_seq` is `Some(seq)` (a registered
+///| committed-log consumer keeps covered records after its watermark, see `CommitRetention`).
+///| Without `covered_seq` the snapshot is not known to equal the committed delta log, so once a
+///| committed-log cursor has been issued the epoch is durably bumped first (readers rebuild).
 pub fn FileStorage::save_sync_snapshot_paged(
+  self : FileStorage,
+  store : dstate_sync::SyncStore,
+  covered_seq : Option[Int64],
+  page_budget : Int,
+) -> Result[Int, RuntimeError] {
+  if covered_seq.is_none() {
+    self.mark_state_replaced_on_disk()?
+  }
+  self.write_sync_snapshot_pages(store, covered_seq, page_budget)
+}
+
+///| Replace the persisted state as a whole (e.g. a state restored or rebuilt outside the host):
+///| committed-log readers are moved to a new epoch first, then the snapshot covers every delta.
+///| Use only while no `SeepHost` runs on this root.
+pub fn FileStorage::replace_sync_state(self : FileStorage, store : dstate_sync::SyncStore) -> Result[Unit, RuntimeError] {
+  let head = self.committed_head_seq_on_disk()?
+  self.mark_state_replaced(head)?
+  let _ = self.write_sync_snapshot_pages(store, Some(head), default_sync_page_budget)?
+  Ok(())
+}
+
+fn FileStorage::write_sync_snapshot_pages(
   self : FileStorage,
   store : dstate_sync::SyncStore,
   covered_seq : Option[Int64],
@@ -652,11 +677,20 @@ pub fn FileStorage::save_sync_snapshot_paged(
     Ok(_) => ()
     Err(e) => return Err(RuntimeError::Fs(e))
   }
-  let pages = encode_sync_store_pages(store, page_budget)?
   let (prev_gen, prev_covered) = match read_sync_manifest_meta(self.root)? {
     Some(v) => v
     None => (0L, None)
   }
+  // A snapshot covering an older log prefix than the committed one would roll back state that
+  // later deltas (skipped on reload as covered) no longer restore.
+  if covered_seq is Some(seq) && prev_covered is Some(old) && seq < old {
+    return Err(
+      RuntimeError::Conflict(
+        "snapshot covers seq " + seq.to_string() + " but the stored snapshot already covers " + old.to_string(),
+      ),
+    )
+  }
+  let pages = encode_sync_store_pages(store, page_budget)?
   let gen = next_manifest_gen(prev_gen)
   let new_covered = match covered_seq {
     Some(seq) =>
@@ -713,14 +747,17 @@ pub fn FileStorage::save_sync_snapshot_paged(
     Err(_) => ()
   }
   // Best-effort pruning of covered deltas (any unpruned `<= new_covered` files are skipped on reload).
+  // A registered committed-log consumer keeps covered records past its watermark (bounded).
   match covered_seq {
-    Some(seq) => { let _ = prune_deltas_up_to(self.root, seq) }
+    Some(seq) => self.prune_covered_deltas(seq)
     None => ()
   }
   Ok(pages.length())
 }
 
 ///| Atomically write a paginated `SyncStore` snapshot and prune only deltas covered up to `covered_seq`.
+///| `store` must be the state recovered from the committed log up to `covered_seq` (compaction);
+///| use `replace_sync_state` for any other state.
 pub fn FileStorage::save_sync_snapshot_up_to(
   self : FileStorage,
   store : dstate_sync::SyncStore,
@@ -853,6 +890,15 @@ pub fn FileStorage::append_sync_delta_measured(
       return Err(RuntimeError::Conflict("delta sequence " + seq.to_string() + " already exists with different content"))
     }
     None => ()
+  }
+  // Once committed-log cursors exist, records must stay contiguous: only `head + 1` may be added.
+  if read_commit_meta(self.root)? is Some(_) {
+    let head = self.committed_head_seq_on_disk()?
+    if seq != head + 1L {
+      return Err(
+        RuntimeError::Conflict("committed log is active: next delta sequence must be " + (head + 1L).to_string()),
+      )
+    }
   }
   write_atomic_under(self.root, rel, encoded)?
   Ok(encoded.length().to_int64())

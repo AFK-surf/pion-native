@@ -2430,7 +2430,7 @@ struct PairingIo {
   mut peer_closed : Bool
   mut deadline_ms : Int64
   timeouts : PairingTimeouts
-  cancel : Option[AtomicInt]
+  mut cancel : Option[AtomicInt]
 }
 
 fn pairing_phase_deadline(now : Int64, timeout_ms : Int, expires_ms : Option[Int64]) -> Int64 {
@@ -2590,7 +2590,8 @@ fn pairing_io_read_app_until(w : World, io : PairingIo, until_ms : Int64) -> Res
               Ok(o) => o
               Err(fail) => {
                 if fail.alert.length() > 0 {
-                  let _ = write_all_nb_poller(w, io.poller, io.fd, fail.alert, io.deadline_ms)
+                  let diag = relay_dial_diag_new(seep::MeetRole::Dial, MeetSlotKind::PairingSlot, monotonic_ms(), io.deadline_ms)
+                  let _ = write_all_nb_poller_diag(w, io.poller, io.fd, fail.alert, diag, io.cancel)
                 }
                 return Err(RuntimeError::Protocol("pairing wss read: " + tls13::tls_error_message(fail.error)))
               }
@@ -2599,7 +2600,10 @@ fn pairing_io_read_app_until(w : World, io : PairingIo, until_ms : Int64) -> Res
             let mut oi = 0
             while oi < outs.length() {
               match outs[oi] {
-                tls13::Output::Send(rec) => write_all_nb_poller(w, io.poller, io.fd, rec, io.deadline_ms)?
+                tls13::Output::Send(rec) => {
+                  let diag = relay_dial_diag_new(seep::MeetRole::Dial, MeetSlotKind::PairingSlot, monotonic_ms(), io.deadline_ms)
+                  write_all_nb_poller_diag(w, io.poller, io.fd, rec, diag, io.cancel)?
+                }
                 tls13::Output::AppData(b) => acc = if acc.length() == 0 { b } else { acc.concat(b) }
                 tls13::Output::PeerClosed => io.peer_closed = true
                 _ => ()

@@ -294,3 +294,346 @@ test "share PEX requires explicit permission for local addresses" (w : World) {
     "the local pseudonym is refused even with opt-in")
   cleanup_root(root)
 }
+
+test "share host idle receive preserves connection for subsequent block request" (w : World) {
+  let root_a = make_temp_root("share-idle-a")
+  let root_b = make_temp_root("share-idle-b")
+  let signing_seed = rand_bytes(32).to_imm()
+  let capability = match seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), signing_seed.to_bytes()) {
+    Ok(value) => value.encode_link()
+    Err(_) => panic("share link")
+  }
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, listener)
+  let announcement : Channel[ImmBytes] = Channel::new(1)
+  let done : Channel[Bool] = Channel::new(1)
+  let payload = "idle connection block".to_bytes().to_imm()
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_a))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Main))
+      let manifest = share_manifest(payload.to_bytes())
+      let offer = share_fixture_offer(cap, signing_seed.to_bytes(), [manifest])
+      expect(share_result(host.install_offer(w, offer)), "install offer")
+      share_result(store.write_blob_chunk(manifest.digest, 0, payload.to_bytes()))
+      let _ = announcement.send(share_result(host.lan_announcement(w, port)).to_imm())
+      let fd = tcp_accept(w, listener)
+      tcp_close(w, listener)
+      let peer = share_result(host.connect(w, .DirectTcp(fd), false))
+      expect(share_result(host.receive(w, peer)) is Served, "serve requested block after guest idle waits")
+      expect(done.recv() == Some(true), "guest finished")
+      host.close(w)
+    })
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_b))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Guest))
+      guard announcement.recv() is Some(packet) else { panic("announcement") }
+      let peer = share_result(host.dial_lan(w, "127.0.0.1", packet.to_bytes()))
+      expect(share_result(host.receive(w, peer, timeout_ms=80)) is Idle, "first idle receive")
+      expect(share_result(host.receive(w, peer, timeout_ms=80)) is Idle, "second idle receive")
+      let manifest = share_manifest(payload.to_bytes())
+      share_result(host.request_block(w, peer, seep::ShareBlockRef::{digest: manifest.digest, index: 0}))
+      expect(share_result(host.receive(w, peer, timeout_ms=2000)) is BlockStored(_), "receive block on same connection")
+      expect(share_result(store.read_blob_chunk(manifest.digest, 0, 0, 64)) == payload.to_bytes(), "block contents match")
+      let _ = done.send(true)
+      host.close(w)
+    })
+  })
+  cleanup_root(root_a)
+  cleanup_root(root_b)
+}
+
+fn run_share_partial_packet_timeout(w : World, partial_header : Bool) -> Unit {
+  let root_a = make_temp_root("share-partial-a")
+  let root_b = make_temp_root("share-partial-b")
+  let signing_seed = rand_bytes(32).to_imm()
+  let capability = match seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), signing_seed.to_bytes()) {
+    Ok(value) => value.encode_link()
+    Err(_) => panic("share link")
+  }
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, listener)
+  let announcement : Channel[ImmBytes] = Channel::new(1)
+  let sent : Channel[Bool] = Channel::new(1)
+  let done : Channel[Bool] = Channel::new(1)
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_a))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Main))
+      let manifest = share_manifest("partial".to_bytes())
+      let offer = share_fixture_offer(cap, signing_seed.to_bytes(), [manifest])
+      expect(share_result(host.install_offer(w, offer)), "install offer")
+      let _ = announcement.send(share_result(host.lan_announcement(w, port)).to_imm())
+      let fd = tcp_accept(w, listener)
+      tcp_close(w, listener)
+      let peer = share_result(host.connect(w, .DirectTcp(fd), false))
+      let conn = share_result(host.connection(peer, 1000))
+      if partial_header {
+        let half : Array[Byte] = [share_protocol_frame.to_byte(), (0).to_byte()]
+        share_result(conn.write(w, arr_to_bytes(half)))
+      } else {
+        let hdr : Array[Byte] = [share_protocol_frame.to_byte()]
+        write_u32_be_buf(hdr, 20)
+        share_result(conn.write(w, arr_to_bytes(hdr)))
+        share_result(conn.write(w, Bytes::new(4)))
+      }
+      let _ = sent.send(true)
+      expect(done.recv() == Some(true), "guest verified timeout disconnect")
+      host.close(w)
+    })
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_b))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Guest))
+      guard announcement.recv() is Some(packet) else { panic("announcement") }
+      let peer = share_result(host.dial_lan(w, "127.0.0.1", packet.to_bytes()))
+      expect(sent.recv() == Some(true), "server wrote partial packet")
+      expect(host.receive(w, peer, timeout_ms=100).is_err(), "partial packet timeout returns Err")
+      expect(host.receive(w, peer, timeout_ms=100) is Err(Closed), "peer disconnected after partial packet timeout")
+      let _ = done.send(true)
+    })
+  })
+  cleanup_root(root_a)
+  cleanup_root(root_b)
+}
+
+test "share host disconnects on partial header timeout" (w : World) {
+  run_share_partial_packet_timeout(w, true)
+}
+
+test "share host disconnects on partial body timeout" (w : World) {
+  run_share_partial_packet_timeout(w, false)
+}
+
+test "share host receive exits promptly when cancel token is set" (w : World) {
+  let root_a = make_temp_root("share-cancel-a")
+  let root_b = make_temp_root("share-cancel-b")
+  let signing_seed = rand_bytes(32).to_imm()
+  let capability = match seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), signing_seed.to_bytes()) {
+    Ok(value) => value.encode_link()
+    Err(_) => panic("share link")
+  }
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, listener)
+  let announcement : Channel[ImmBytes] = Channel::new(1)
+  let cancel = AtomicInt::new(0)
+  let done : Channel[Bool] = Channel::new(1)
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_a))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Main))
+      let manifest = share_manifest("cancel".to_bytes())
+      let offer = share_fixture_offer(cap, signing_seed.to_bytes(), [manifest])
+      expect(share_result(host.install_offer(w, offer)), "install offer")
+      let _ = announcement.send(share_result(host.lan_announcement(w, port)).to_imm())
+      let fd = tcp_accept(w, listener)
+      tcp_close(w, listener)
+      let _ = share_result(host.connect(w, .DirectTcp(fd), false))
+      expect(done.recv() == Some(true), "guest cancelled")
+      host.close(w)
+    })
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_b))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Guest))
+      guard announcement.recv() is Some(packet) else { panic("announcement") }
+      let peer = share_result(host.dial_lan(w, "127.0.0.1", packet.to_bytes()))
+      let _ = spawn(s, fn() {
+        sleep_ms(w, 50)
+        cancel.store(1)
+      })
+      let started = monotonic_ms()
+      let result = host.receive(w, peer, timeout_ms=5000, cancel=Some(cancel))
+      let elapsed = monotonic_ms() - started
+      expect(result is Err(Closed), "cancelled receive returns Closed")
+      expect(elapsed < 2000L, "cancelled receive exits without waiting full timeout")
+      let _ = done.send(true)
+    })
+  })
+  cleanup_root(root_a)
+  cleanup_root(root_b)
+}
+
+test "share host has_expired_offer distinguishes absent, active, and revoked offers" (w : World) {
+  let root = make_temp_root("share-has-expired")
+  let storage = share_result(FileStorage::open(root))
+  let signing_seed = rand_bytes(32)
+  guard seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), signing_seed) is Ok(cap) else { panic("capability") }
+  let local = rand_bytes(32)
+  let host = share_result(ShareHost::new(storage, cap, local, seep::SharePeerRole::Main))
+  expect(!host.has_expired_offer(w), "no offer yet")
+  let item = share_manifest("offer state".to_bytes())
+  let offer = share_fixture_offer(cap, signing_seed, [item])
+  expect(share_result(host.install_offer(w, offer)), "install active offer")
+  expect(!host.has_expired_offer(w), "active offer is not expired")
+  share_result(host.revoke(w, signing_seed))
+  expect(host.has_expired_offer(w), "revoked offer reports expired")
+  let reopened = share_result(ShareHost::new(storage, cap, local, seep::SharePeerRole::Main))
+  expect(reopened.has_expired_offer(w), "reopened host still reports expired offer")
+  cleanup_root(root)
+}
+
+test "ingest_file_streaming aborts when cancel token is set without disturbing existing blobs" {
+  let root = make_temp_root("ingest-cancel")
+  let storage = share_result(FileStorage::open(root))
+  let existing = share_manifest("existing blob".to_bytes())
+  share_result(storage.write_blob_chunk(existing.digest, 0, "existing blob".to_bytes()))
+  let source_data = Bytes::new(seep::chunk_size + 32)
+  source_data[0] = (42).to_byte()
+  share_result(write_atomic_under(root, "source.bin", source_data))
+  let source_manifest = share_manifest(source_data)
+  let cancel = AtomicInt::new(1)
+  expect(storage.ingest_file_streaming(root + "/source.bin", cancel=Some(cancel)) is Err(Closed),
+    "cancelled streaming ingest returns Closed")
+  expect(!storage.has_blob_chunk(source_manifest.digest, 0), "cancelled ingest writes no new chunk")
+  expect(share_result(storage.read_blob_chunk(existing.digest, 0, 0, 64)) == "existing blob".to_bytes(),
+    "existing blob remains intact")
+  cleanup_root(root)
+}
+
+test "share host does not leak connect or receive cancel tokens to later calls" (w : World) {
+  let root_a = make_temp_root("share-noleak-a")
+  let root_b = make_temp_root("share-noleak-b")
+  let signing_seed = rand_bytes(32).to_imm()
+  let capability = match seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), signing_seed.to_bytes()) {
+    Ok(value) => value.encode_link()
+    Err(_) => panic("share link")
+  }
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, listener)
+  let ready : Channel[Bool] = Channel::new(1)
+  let done : Channel[Bool] = Channel::new(1)
+  let payload = "no leaked cancel token".to_bytes().to_imm()
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_a))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Main))
+      let manifest = share_manifest(payload.to_bytes())
+      let offer = share_fixture_offer(cap, signing_seed.to_bytes(), [manifest])
+      expect(share_result(host.install_offer(w, offer)), "install offer")
+      share_result(store.write_blob_chunk(manifest.digest, 0, payload.to_bytes()))
+      let _ = ready.send(true)
+      let fd = tcp_accept(w, listener)
+      tcp_close(w, listener)
+      let peer = share_result(host.connect(w, .DirectTcp(fd), false))
+      expect(share_result(host.receive(w, peer)) is Served, "serve block to guest")
+      expect(share_result(host.receive(w, peer)) is Served, "serve second request to guest")
+      expect(done.recv() == Some(true), "guest verified no token leak")
+      host.close(w)
+    })
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_b))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Guest))
+      expect(ready.recv() == Some(true), "server listening")
+      let fd = tcp_connect(w, "127.0.0.1", port)
+      let cancel_a = AtomicInt::new(0)
+      let peer = share_result(host.connect(w, .DirectTcp(fd), true, cancel=Some(cancel_a)))
+      cancel_a.store(1)
+      let manifest = share_manifest(payload.to_bytes())
+      // Must succeed without calling receive first.
+      share_result(host.request_block(w, peer, seep::ShareBlockRef::{digest: manifest.digest, index: 0}))
+      expect(share_result(host.receive(w, peer, timeout_ms=2000)) is BlockStored(_),
+        "request_block and receive succeed after connect cancel token fires")
+      let cancel_b = AtomicInt::new(0)
+      expect(share_result(host.receive(w, peer, timeout_ms=80, cancel=Some(cancel_b))) is Idle,
+        "idle receive succeeds with cancel token")
+      cancel_b.store(1)
+      share_result(host.request_block(w, peer, seep::ShareBlockRef::{digest: manifest.digest, index: 0}))
+      expect(share_result(host.receive(w, peer, timeout_ms=2000)) is BlockStored(_),
+        "request_block succeeds after idle receive cancel token fires")
+      let _ = done.send(true)
+      host.close(w)
+    })
+  })
+  cleanup_root(root_a)
+  cleanup_root(root_b)
+}
+
+test "share host send_offer defers exhausted peers without disconnecting them" (w : World) {
+  let root_m = make_temp_root("share-defer-m")
+  let root_b = make_temp_root("share-defer-b")
+  let root_c = make_temp_root("share-defer-c")
+  let signing_seed = rand_bytes(32).to_imm()
+  let capability = match seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), signing_seed.to_bytes()) {
+    Ok(value) => value.encode_link()
+    Err(_) => panic("share link")
+  }
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, listener)
+  let ready_b : Channel[Bool] = Channel::new(1)
+  let ready_c : Channel[Bool] = Channel::new(1)
+  let flush_b : Channel[Bool] = Channel::new(1)
+  let flush_c : Channel[Bool] = Channel::new(1)
+  let done_b : Channel[Bool] = Channel::new(1)
+  let done_c : Channel[Bool] = Channel::new(1)
+  let data_v1 = "offer v1".to_bytes().to_imm()
+  let data_v2 = "offer v2".to_bytes().to_imm()
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_m))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Main))
+      let m1 = share_manifest(data_v1.to_bytes())
+      let v1 = share_fixture_offer(cap, signing_seed.to_bytes(), [m1])
+      expect(share_result(host.install_offer(w, v1)), "install v1")
+      let _ = ready_b.send(true)
+      let _ = ready_c.send(true)
+      let fd1 = tcp_accept(w, listener)
+      let peer1 = share_result(host.connect(w, .DirectTcp(fd1), false))
+      let fd2 = tcp_accept(w, listener)
+      tcp_close(w, listener)
+      let peer2 = share_result(host.connect(w, .DirectTcp(fd2), false))
+      // Commit v2 and forward with a pre-cancelled token: neither peer should be disconnected.
+      let m2 = share_manifest(data_v2.to_bytes())
+      guard seep::ShareTable::new([m2]) is Ok(table2) &&
+      seep::ShareHead::sign(cap, signing_seed.to_bytes(), 2L, 0L, table2) is Ok(head2) else { panic("v2") }
+      let v2 = ShareOffer::{head: head2, table: table2}
+      expect(share_result(host.install_offer(w, v2)), "commit v2")
+      let cancelled = AtomicInt::new(1)
+      host.send_offer(w, v2, None, 5000, cancel=Some(cancelled))
+      expect(host.peers.get(base64::hex_encode(peer1)).is_some(), "peer1 remains connected")
+      expect(host.peers.get(base64::hex_encode(peer2)).is_some(), "peer2 remains connected")
+      // Next receive on each peer flushes the pending offer before reading.
+      expect(share_result(host.receive(w, peer1, timeout_ms=80)) is Idle, "peer1 flushed pending offer on receive")
+      expect(share_result(host.receive(w, peer2, timeout_ms=80)) is Idle, "peer2 flushed pending offer on receive")
+      let _ = flush_b.send(true)
+      let _ = flush_c.send(true)
+      expect(done_b.recv() == Some(true), "guest b received v2")
+      expect(done_c.recv() == Some(true), "guest c received v2")
+      host.close(w)
+    })
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_b))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Guest))
+      expect(ready_b.recv() == Some(true), "server ready")
+      let fd = tcp_connect(w, "127.0.0.1", port)
+      let peer = share_result(host.connect(w, .DirectTcp(fd), true))
+      expect(flush_b.recv() == Some(true), "main flushed offers")
+      expect(share_result(host.receive(w, peer, timeout_ms=2000)) is HeadChanged, "guest b sees HeadChanged")
+      let _ = done_b.send(true)
+      host.close(w)
+    })
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(capability) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_c))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Guest))
+      expect(ready_c.recv() == Some(true), "server ready")
+      let fd = tcp_connect(w, "127.0.0.1", port)
+      let peer = share_result(host.connect(w, .DirectTcp(fd), true))
+      expect(flush_c.recv() == Some(true), "main flushed offers")
+      expect(share_result(host.receive(w, peer, timeout_ms=2000)) is HeadChanged, "guest c sees HeadChanged")
+      let _ = done_c.send(true)
+      host.close(w)
+    })
+  })
+  cleanup_root(root_m)
+  cleanup_root(root_b)
+  cleanup_root(root_c)
+}

@@ -21,19 +21,22 @@ struct ShareConnection {
   expected : Option[Bytes]
   mut peer : Option[Bytes]
   mut pending : Bytes
+  mut offer_pending : Bool
   mut closed : Bool
 }
 
-fn ShareConnection::close(self : ShareConnection, w : World) -> Unit {
+fn ShareConnection::close(self : ShareConnection, w : World, send_alert : Bool = true) -> Unit {
   if self.closed { return }
   self.closed = true
-  let alert = match self.tls {
-    Client(client) => client.close()
-    Server(server) => server.close()
-  }
-  if alert.length() > 0 {
-    self.io.deadline_ms = monotonic_ms() + 100L
-    let _ = pairing_io_write_app(w, self.io, alert)
+  if send_alert {
+    let alert = match self.tls {
+      Client(client) => client.close()
+      Server(server) => server.close()
+    }
+    if alert.length() > 0 {
+      self.io.deadline_ms = monotonic_ms() + 100L
+      let _ = pairing_io_write_app(w, self.io, alert)
+    }
   }
   net::poller_close(w, self.io.poller)
   close_relay_transport(w, self.io.fd, self.io.outer_tls)
@@ -137,6 +140,23 @@ fn ShareConnection::read_packet(self : ShareConnection, w : World) -> Result[(In
   Ok((tag, self.read_exact(w, length)?))
 }
 
+fn ShareConnection::read_packet_idle(self : ShareConnection, w : World) -> Result[Option[(Int, Bytes)], RuntimeError] {
+  while self.pending.length() == 0 {
+    let chunk = match pairing_io_read_app_until(w, self.io, self.io.deadline_ms) {
+      Ok(Some(bytes)) => bytes
+      Ok(None) | Err(RuntimeError::Network("pairing timeout")) => return Ok(None)
+      Err(error) => return Err(error)
+    }
+    let result = match self.tls {
+      Client(client) => client.feed(chunk)
+      Server(server) => server.feed(chunk)
+    }
+    guard result is Ok(outputs) else { return Err(seep_err(seep::SeepError::Authentication)) }
+    self.consume_outputs(w, outputs)?
+  }
+  Ok(Some(self.read_packet(w)?))
+}
+
 fn ShareConnection::authenticate(
   self : ShareConnection, w : World, capability : seep::ShareCapability,
 ) -> Result[Bytes, RuntimeError] {
@@ -212,6 +232,7 @@ pub enum ShareHostEvent {
   HeadChanged
   IgnoredOffer
   Served
+  Idle
 }
 
 ///| One active share and its native connections. Serialize operations on an
@@ -266,6 +287,14 @@ pub fn ShareHost::public_key(self : ShareHost) -> Bytes { self.identity.public_k
 ///| guest can use its manifests to request the first missing block.
 pub fn ShareHost::current_offer(self : ShareHost, w : World) -> Option[ShareOffer] {
   if self.active(clock_now_ms(w)) { self.offer } else { None }
+}
+
+///| Report whether a durable signed offer is present but no longer active
+///| (soft-expired or revoked).
+pub fn ShareHost::has_expired_offer(self : ShareHost, w : World) -> Bool {
+  guard self.offer is Some(offer) else { return false }
+  let expiry = offer.head.expires_unix_ms()
+  expiry > 0L && clock_now_ms(w) >= expiry
 }
 
 fn ShareHost::active(self : ShareHost, now : Int64) -> Bool {
@@ -355,12 +384,23 @@ pub fn ShareHost::close(self : ShareHost, w : World) -> Unit {
 }
 
 pub fn ShareHost::disconnect(self : ShareHost, w : World, peer : Bytes) -> Unit {
+  self.disconnect_peer(w, peer, true)
+}
+
+fn ShareHost::disconnect_peer(self : ShareHost, w : World, peer : Bytes, send_alert : Bool) -> Unit {
   let key = base64::hex_encode(peer)
   if self.peers.get(key) is Some(connection) {
     self.peers.remove(key)
     if self.swarm is Some(swarm) { swarm.close_peer(peer) }
-    connection.close(w)
+    connection.close(w, send_alert=send_alert)
   }
+}
+
+fn ShareHost::flush_pending_offer(self : ShareHost, w : World, connection : ShareConnection) -> Result[Unit, RuntimeError] {
+  if !connection.offer_pending { return Ok(()) }
+  self.write_current_offer(w, connection)?
+  connection.offer_pending = false
+  Ok(())
 }
 
 fn ShareHost::write_current_offer(self : ShareHost, w : World, connection : ShareConnection) -> Result[Unit, RuntimeError] {
@@ -376,7 +416,7 @@ fn ShareHost::exchange_offer(self : ShareHost, w : World, connection : ShareConn
     let offer = share_offer_decode(self.capability, wire)?
     let now = clock_now_ms(w)
     if self.commit_offer(offer, now)? {
-      self.send_offer(w, offer, connection.peer, 5000)
+      self.send_offer(w, offer, connection.peer, 5000, deadline_ms=Some(connection.io.deadline_ms), cancel=connection.io.cancel)
       if !self.active(now) { self.close(w) }
     }
   }
@@ -389,11 +429,13 @@ fn ShareHost::exchange_offer(self : ShareHost, w : World, connection : ShareConn
 pub fn ShareHost::connect(
   self : ShareHost, w : World, transport : PairingTransport, dialer : Bool,
   expected : Option[Bytes] = None, timeout_ms : Int = 5000,
+  cancel : Option[AtomicInt] = None,
 ) -> Result[Bytes, RuntimeError] {
   let deadline = monotonic_ms() + timeout_ms.max(1).to_int64()
-  match self.open_transport(w, transport, dialer, expected, deadline) {
+  match self.open_transport(w, transport, dialer, expected, deadline, cancel=cancel) {
     Ok(connection) => {
       let result = self.finish_peer(w, connection)
+      connection.io.cancel = None
       if result.is_err() { connection.close(w) }
       result
     }
@@ -409,6 +451,7 @@ pub fn ShareHost::connect(
 
 fn ShareHost::open_transport(
   self : ShareHost, w : World, transport : PairingTransport, dialer : Bool, expected : Option[Bytes], deadline : Int64,
+  cancel : Option[AtomicInt] = None,
 ) -> Result[ShareConnection, RuntimeError] {
   let entropy = generate_connection_entropy()?
   let tls = if dialer {
@@ -424,7 +467,8 @@ fn ShareHost::open_transport(
   let io = pairing_io_open(w, transport, PairingTimeouts::{
     handshake_ms: ms, confirmation_ms: ms, welcome_ms: ms, expires_ms: Some(deadline), cancel: None,
   })?
-  Ok(ShareConnection::{io, tls, identity: self.identity, expected, peer: None, pending: Bytes::new(0), closed: false})
+  io.cancel = cancel
+  Ok(ShareConnection::{io, tls, identity: self.identity, expected, peer: None, pending: Bytes::new(0), offer_pending: false, closed: false})
 }
 
 fn ShareHost::finish_peer(self : ShareHost, w : World, connection : ShareConnection) -> Result[Bytes, RuntimeError] {
@@ -454,7 +498,10 @@ pub fn ShareHost::request_block(
     Ok(frame) => frame
     Err(error) => return Err(seep_err(error))
   }
-  let result = connection.write_packet(w, share_protocol_frame, request)
+  let result = match self.flush_pending_offer(w, connection) {
+    Ok(_) => connection.write_packet(w, share_protocol_frame, request)
+    Err(error) => Err(error)
+  }
   if result.is_err() { self.disconnect(w, peer) }
   result
 }
@@ -468,7 +515,10 @@ pub fn ShareHost::send_pex(
     Ok(frame) => frame
     Err(error) => return Err(seep_err(error))
   }
-  let result = connection.write_packet(w, share_protocol_frame, packet)
+  let result = match self.flush_pending_offer(w, connection) {
+    Ok(_) => connection.write_packet(w, share_protocol_frame, packet)
+    Err(error) => Err(error)
+  }
   if result.is_err() { self.disconnect(w, peer) }
   result
 }
@@ -476,9 +526,12 @@ pub fn ShareHost::send_pex(
 ///| Read one authenticated packet, serve requests or commit a verified block.
 pub fn ShareHost::receive(
   self : ShareHost, w : World, peer : Bytes, timeout_ms : Int = 5000,
+  cancel : Option[AtomicInt] = None,
 ) -> Result[ShareHostEvent, RuntimeError] {
   let connection = self.connection(peer, timeout_ms)?
+  connection.io.cancel = cancel
   let result = self.receive_packet(w, connection, peer)
+  connection.io.cancel = None
   if result.is_err() { self.disconnect(w, peer) }
   result
 }
@@ -489,12 +542,17 @@ fn ShareHost::receive_packet(self : ShareHost, w : World, connection : ShareConn
     self.expire(w)?
     return Err(seep_err(seep::SeepError::Authentication))
   }
-  let (tag, bytes) = connection.read_packet(w)?
+  if connection.io.cancel is Some(flag) && flag.load() != 0 { return Err(RuntimeError::Closed) }
+  self.flush_pending_offer(w, connection)?
+  let (tag, bytes) = match connection.read_packet_idle(w)? {
+    Some(packet) => packet
+    None => return Ok(ShareHostEvent::Idle)
+  }
   if tag == share_protocol_offer {
     let offer = share_offer_decode(self.capability, bytes)?
     let now = clock_now_ms(w)
     if !self.commit_offer(offer, now)? { return Ok(ShareHostEvent::IgnoredOffer) }
-    self.send_offer(w, offer, Some(peer), 5000)
+    self.send_offer(w, offer, Some(peer), 5000, deadline_ms=Some(connection.io.deadline_ms), cancel=connection.io.cancel)
     if !self.active(now) { self.close(w) }
     return Ok(ShareHostEvent::HeadChanged)
   }
@@ -530,14 +588,30 @@ pub fn ShareHost::is_blacklisted(self : ShareHost, peer : Bytes) -> Bool {
 
 fn ShareHost::send_offer(
   self : ShareHost, w : World, offer : ShareOffer, except : Option[Bytes], timeout_ms : Int,
+  deadline_ms : Option[Int64] = None, cancel : Option[AtomicInt] = None,
 ) -> Unit {
   let wire = offer.encode()
-  let deadline = monotonic_ms() + timeout_ms.max(1).to_int64()
+  let fallback = monotonic_ms() + timeout_ms.max(1).to_int64()
+  let deadline = match deadline_ms {
+    Some(dl) => dl.min(fallback)
+    None => fallback
+  }
   for key in self.peers.keys() {
     if self.peers.get(key) is Some(connection) && connection.peer != except {
+      let exhausted = (cancel is Some(flag) && flag.load() != 0) || monotonic_ms() >= deadline
+      if exhausted {
+        connection.offer_pending = true
+        continue
+      }
       connection.io.deadline_ms = deadline
-      if connection.write_packet(w, share_protocol_offer, wire).is_err() && connection.peer is Some(peer) {
-        self.disconnect(w, peer)
+      connection.io.cancel = cancel
+      let res = connection.write_packet(w, share_protocol_offer, wire)
+      connection.io.cancel = None
+      if res.is_ok() {
+        connection.offer_pending = false
+      } else if connection.peer is Some(peer) {
+        let now_exhausted = (cancel is Some(flag) && flag.load() != 0) || monotonic_ms() >= deadline
+        self.disconnect_peer(w, peer, !now_exhausted)
       }
     }
   }

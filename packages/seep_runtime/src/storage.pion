@@ -1719,7 +1719,11 @@ pub fn FileStorage::read_blob_pack_chunks(
 pub fn FileStorage::ingest_file_streaming(
   self : FileStorage,
   source_path : String,
+  cancel : Option[AtomicInt] = None,
 ) -> Result[dstate_sync::BlobManifest, RuntimeError] {
+  if cancel is Some(flag) && flag.load() != 0 {
+    return Err(RuntimeError::Closed)
+  }
   let file = match fs_ops::open_ro(source_path, true) {
     Ok(f) => f
     Err(e) => return Err(RuntimeError::Fs(e))
@@ -1730,6 +1734,10 @@ pub fn FileStorage::ingest_file_streaming(
   let buf = Bytes::new(seep::chunk_size)
   let mut offset = 0L
   while offset < total_size {
+    if cancel is Some(flag) && flag.load() != 0 {
+      let _ = file.close()
+      return Err(RuntimeError::Closed)
+    }
     let want = if total_size - offset < seep::chunk_size.to_int64() {
       (total_size - offset).to_int()
     } else {
@@ -1761,6 +1769,10 @@ pub fn FileStorage::ingest_file_streaming(
   let mut write_off = 0L
   let mut idx = 0
   while idx < chunk_hashes.length() {
+    if cancel is Some(flag) && flag.load() != 0 {
+      let _ = file.close()
+      return Err(RuntimeError::Closed)
+    }
     let want = if offset - write_off < seep::chunk_size.to_int64() {
       (offset - write_off).to_int()
     } else {

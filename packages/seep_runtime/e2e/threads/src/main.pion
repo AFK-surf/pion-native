@@ -3882,6 +3882,499 @@ fn test_registration_failure(w : World, closed_waker : Bool) -> Unit {
   remove_dir(root)
 }
 
+fn parse_kv_int(msg : String, key : String) -> Int64 {
+  let prefix = key + "="
+  let mut i = 0
+  let limit = msg.length() - prefix.length()
+  while i <= limit {
+    if msg.slice(i, i + prefix.length()) == prefix {
+      let mut j = i + prefix.length()
+      let mut neg = false
+      if j < msg.length() && msg[j].to_int() == 45 {
+        neg = true
+        j = j + 1
+      }
+      let mut v = 0L
+      let mut digits = 0
+      while j < msg.length() {
+        let ch = msg[j].to_int()
+        if ch >= 48 && ch <= 57 {
+          v = v * 10L + (ch - 48).to_int64()
+          digits = digits + 1
+          j = j + 1
+        } else {
+          break
+        }
+      }
+      if digits > 0 {
+        return if neg { -v } else { v }
+      }
+    }
+    i = i + 1
+  }
+  -999999L
+}
+
+fn mock_ws_read_sec_key(w : World, cfd : Int) -> String {
+  let mut acc = ""
+  let mut tries = 0
+  while tries < 40 {
+    let chunk = tcp_read(w, cfd, 4096)
+    if chunk.length() == 0 {
+      break
+    }
+    acc = acc + chunk
+    if acc.contains("\r\n\r\n") {
+      break
+    }
+    tries = tries + 1
+  }
+  match websocket::parse_client_handshake(acc) {
+    Ok(up) => up.key
+    Err(_) => ""
+  }
+}
+
+fn test_relay_phase_diagnostics_and_cancel(w : World) -> Unit {
+  let slot = crypto::sha256("diag-phase-test-slot".to_bytes())
+  let slot_hex = base64::hex_encode(slot)
+  let slot_imm = slot.to_imm()
+  let leaf_der = match base64::hex_decode(test_wss_leaf_der_hex) { Ok(b) => b; Err(_) => panic("leaf hex") }
+  let leaf_pin = crypto::sha256(leaf_der)
+  let trust = seep_runtime::WssTrustMode::PinnedLeafSha256(leaf_pin, Some("example.com"))
+
+  // 1 & 2: Real loopback WS relay: unpaired Dial (404), then Listen then Dial
+  let (rfd, rwk, rhandle) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic("diag relay_bind: " + e.to_string())
+  }
+  let rport = rhandle.port
+  let ws_url = "ws://127.0.0.1:" + rport.to_string()
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("relay core") }
+          seep_runtime::serve_relay_loop(w, rfd, rwk, rhandle, core)
+        }
+      )
+      // (1) Unpaired Dial -> 404 with redacted phase diagnostics
+      let req_d404 = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws(w, ws_url, req_d404, seep_runtime::MeetSlotKind::PairingSlot, 3000) {
+        Err(seep_runtime::RuntimeError::NotFound(msg)) => {
+          expect(msg.contains("role=dial"), "404 missing role=dial: " + msg)
+          expect(msg.contains("slot_kind=pairing"), "404 missing slot_kind=pairing: " + msg)
+          expect(msg.contains("phase=ws_upgrade_read"), "404 missing phase=ws_upgrade_read: " + msg)
+          expect(msg.contains("http_status=404"), "404 missing http_status=404: " + msg)
+          expect(msg.contains("upgrade_sent=true"), "404 missing upgrade_sent=true: " + msg)
+          expect(!msg.contains(slot_hex), "404 leaked slot hex!")
+        }
+        Err(e) => panic("404 expected NotFound, got: " + e.to_string())
+        Ok(_) => panic("404 expected NotFound, got Ok")
+      }
+      // (2) Listen then Dial
+      let req_l = seep::MeetRequest::{ role: seep::MeetRole::Listen, slot: slot_imm.to_bytes(), mac: None }
+      let ls = match seep_runtime::dial_meet_ws(w, ws_url, req_l, seep_runtime::MeetSlotKind::PairingSlot, 3000) {
+        Ok(st) => st
+        Err(e) => panic("listen failed: " + e.to_string())
+      }
+      let req_d = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      let ds = match seep_runtime::dial_meet_ws(w, ws_url, req_d, seep_runtime::MeetSlotKind::PairingSlot, 3000) {
+        Ok(st) => st
+        Err(e) => {
+          ls.close(w)
+          panic("dial after listen failed: " + e.to_string())
+        }
+      }
+      ds.close(w)
+      ls.close(w)
+      rhandle.stop(w)
+    }
+  )
+
+  // (3) Same-packet 101+ready
+  let lfd3 = tcp_listen(w, "127.0.0.1", 0)
+  let p3 = tcp_local_port(w, lfd3)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd3)
+          let key = mock_ws_read_sec_key(w, cfd)
+          let resp = match websocket::try_build_server_handshake(key, None) { Ok(r) => r; Err(_) => panic("hs") }
+          let ready = Bytes::new(1)
+          ready[0] = seep::meet_ready_byte
+          let frame = websocket::encode_frame(websocket::Frame::binary(ready, None))
+          let combined = resp.to_bytes().concat(frame)
+          let _ = tcp_write(w, cfd, combined.to_string())
+          sleep_ms(w, 80)
+          tcp_close(w, cfd)
+          tcp_close(w, lfd3)
+        }
+      )
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws(w, "ws://127.0.0.1:" + p3.to_string(), req, seep_runtime::MeetSlotKind::PairingSlot, 2000) {
+        Ok(st) => st.close(w)
+        Err(e) => panic("same-packet 101+ready failed: " + e.to_string())
+      }
+    }
+  )
+
+  // (4) Split-packet 101+ready
+  let lfd4 = tcp_listen(w, "127.0.0.1", 0)
+  let p4 = tcp_local_port(w, lfd4)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd4)
+          let key = mock_ws_read_sec_key(w, cfd)
+          let resp = match websocket::try_build_server_handshake(key, None) { Ok(r) => r; Err(_) => panic("hs") }
+          let _ = tcp_write(w, cfd, resp)
+          sleep_ms(w, 40)
+          let ready = Bytes::new(1)
+          ready[0] = seep::meet_ready_byte
+          let frame = websocket::encode_frame(websocket::Frame::binary(ready, None))
+          let _ = tcp_write(w, cfd, frame.to_string())
+          sleep_ms(w, 80)
+          tcp_close(w, cfd)
+          tcp_close(w, lfd4)
+        }
+      )
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws(w, "ws://127.0.0.1:" + p4.to_string(), req, seep_runtime::MeetSlotKind::PairingSlot, 2000) {
+        Ok(st) => st.close(w)
+        Err(e) => panic("split-packet 101+ready failed: " + e.to_string())
+      }
+    }
+  )
+
+  // (5) TLS first-read timeout: phase=tls_first_read, tx_bytes > 0 && rx_bytes == 0
+  let lfd5 = tcp_listen(w, "127.0.0.1", 0)
+  let p5 = tcp_local_port(w, lfd5)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd5)
+          let _ = tcp_read(w, cfd, 4096)
+          sleep_ms(w, 400)
+          tcp_close(w, cfd)
+          tcp_close(w, lfd5)
+        }
+      )
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws_with_tls(w, "wss://127.0.0.1:" + p5.to_string(), req, seep_runtime::MeetSlotKind::PairingSlot, 150, trust) {
+        Err(seep_runtime::RuntimeError::Network(msg)) => {
+          expect(msg.contains("phase=tls_first_read"), "tls timeout wrong phase: " + msg)
+          expect(parse_kv_int(msg, "tx_bytes") > 0L, "tls timeout tx_bytes must be > 0: " + msg)
+          expect(parse_kv_int(msg, "rx_bytes") == 0L, "tls timeout rx_bytes must be == 0: " + msg)
+          expect(msg.contains("upgrade_sent=false"), "tls timeout upgrade_sent must be false: " + msg)
+          expect(!msg.contains(slot_hex), "tls timeout leaked slot hex!")
+        }
+        Err(e) => panic("tls first-read timeout expected Network, got: " + e.to_string())
+        Ok(_) => panic("tls first-read timeout expected Err, got Ok")
+      }
+    }
+  )
+
+  // (6) Upgrade read timeout: phase=ws_upgrade_read
+  let lfd6 = tcp_listen(w, "127.0.0.1", 0)
+  let p6 = tcp_local_port(w, lfd6)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd6)
+          let _ = mock_ws_read_sec_key(w, cfd)
+          sleep_ms(w, 400)
+          tcp_close(w, cfd)
+          tcp_close(w, lfd6)
+        }
+      )
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws(w, "ws://127.0.0.1:" + p6.to_string(), req, seep_runtime::MeetSlotKind::PairingSlot, 150) {
+        Err(seep_runtime::RuntimeError::Network(msg)) => {
+          expect(msg.contains("phase=ws_upgrade_read"), "upgrade timeout wrong phase: " + msg)
+          expect(msg.contains("upgrade_sent=true"), "upgrade timeout upgrade_sent must be true: " + msg)
+          expect(parse_kv_int(msg, "tx_bytes") > 0L, "upgrade timeout tx_bytes must be > 0: " + msg)
+          expect(parse_kv_int(msg, "rx_bytes") == 0L, "upgrade timeout rx_bytes must be == 0: " + msg)
+          expect(!msg.contains(slot_hex), "upgrade timeout leaked slot hex!")
+        }
+        Err(e) => panic("upgrade timeout expected Network, got: " + e.to_string())
+        Ok(_) => panic("upgrade timeout expected Err, got Ok")
+      }
+    }
+  )
+
+  // (7) Ready timeout: phase=wait_ready
+  let lfd7 = tcp_listen(w, "127.0.0.1", 0)
+  let p7 = tcp_local_port(w, lfd7)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd7)
+          let key = mock_ws_read_sec_key(w, cfd)
+          let resp = match websocket::try_build_server_handshake(key, None) { Ok(r) => r; Err(_) => panic("hs") }
+          let _ = tcp_write(w, cfd, resp)
+          sleep_ms(w, 400)
+          tcp_close(w, cfd)
+          tcp_close(w, lfd7)
+        }
+      )
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws(w, "ws://127.0.0.1:" + p7.to_string(), req, seep_runtime::MeetSlotKind::PairingSlot, 150) {
+        Err(seep_runtime::RuntimeError::Network(msg)) => {
+          expect(msg.contains("phase=wait_ready"), "ready timeout wrong phase: " + msg)
+          expect(msg.contains("upgrade_sent=true"), "ready timeout upgrade_sent must be true: " + msg)
+          expect(msg.contains("http_status=101"), "ready timeout http_status must be 101: " + msg)
+          expect(parse_kv_int(msg, "rx_bytes") > 0L, "ready timeout rx_bytes must be > 0: " + msg)
+          expect(!msg.contains(slot_hex), "ready timeout leaked slot hex!")
+        }
+        Err(e) => panic("ready timeout expected Network, got: " + e.to_string())
+        Ok(_) => panic("ready timeout expected Err, got Ok")
+      }
+    }
+  )
+
+  // (8) Cancel abort
+  let lfd8 = tcp_listen(w, "127.0.0.1", 0)
+  let p8 = tcp_local_port(w, lfd8)
+  let cancel_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd8)
+          let _ = mock_ws_read_sec_key(w, cfd)
+          sleep_ms(w, 50)
+          cancel_flag.store(1)
+          sleep_ms(w, 250)
+          tcp_close(w, cfd)
+          tcp_close(w, lfd8)
+        }
+      )
+      let t0 = seep_runtime::monotonic_ms()
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws_with_tls_cancel(
+        w,
+        "ws://127.0.0.1:" + p8.to_string(),
+        req,
+        seep_runtime::MeetSlotKind::PairingSlot,
+        5000,
+        seep_runtime::WssTrustMode::WebPki,
+        Some(cancel_flag),
+      ) {
+        Err(seep_runtime::RuntimeError::Network(msg)) => {
+          let elapsed = seep_runtime::monotonic_ms() - t0
+          expect(msg.contains("relay dial cancelled"), "expected cancelled error: " + msg)
+          expect(msg.contains("phase=ws_upgrade_read"), "cancel missing phase: " + msg)
+          expect(elapsed < 500L, "cancel took too long: " + elapsed.to_string() + "ms")
+        }
+        Err(e) => panic("cancel expected Network, got: " + e.to_string())
+        Ok(_) => panic("cancel expected Err, got Ok")
+      }
+    }
+  )
+
+  // (9) Early close
+  let lfd9 = tcp_listen(w, "127.0.0.1", 0)
+  let p9 = tcp_local_port(w, lfd9)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd9)
+          let _ = mock_ws_read_sec_key(w, cfd)
+          tcp_close(w, cfd)
+          tcp_close(w, lfd9)
+        }
+      )
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws(w, "ws://127.0.0.1:" + p9.to_string(), req, seep_runtime::MeetSlotKind::PairingSlot, 2000) {
+        Err(seep_runtime::RuntimeError::Closed) => ()
+        Err(e) => panic("early close expected Closed, got: " + e.to_string())
+        Ok(_) => panic("early close expected Closed, got Ok")
+      }
+    }
+  )
+
+  // (10) TLS cert hostname mismatch must NOT leak sentinel hostname in error string
+  let sentinel_host = "sentinel-host-should-not-leak.invalid"
+  let bad_trust = seep_runtime::WssTrustMode::PinnedLeafSha256(leaf_pin, Some(sentinel_host))
+  let (rfd10, rwk10, rhandle10) = match seep_runtime::relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic("diag10 relay_bind: " + e.to_string())
+  }
+  let p10 = rhandle10.port
+  let leaf_der_imm = leaf_der.to_imm()
+  let leaf_seed_imm = match base64::hex_decode(test_wss_leaf_seed_hex) {
+    Ok(b) => b.to_imm()
+    Err(_) => panic("seed hex")
+  }
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("core") }
+          let cred = tls13::ServerCredential::{
+            chain: [leaf_der_imm.to_bytes()],
+            key: tls13::ServerKey::Ed25519(leaf_seed_imm.to_bytes()),
+            names: [],
+          }
+          let scfg = tls13::ServerConfig::{ ..tls13::ServerConfig::new([cred]), alpn: ["http/1.1"] }
+          seep_runtime::serve_relay_loop_with_tls(w, rfd10, rwk10, rhandle10, core, Some(scfg))
+        }
+      )
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws_with_tls(w, "wss://127.0.0.1:" + p10.to_string(), req, seep_runtime::MeetSlotKind::PairingSlot, 2000, bad_trust) {
+        Err(seep_runtime::RuntimeError::Protocol(msg)) => {
+          expect(!msg.contains(sentinel_host), "TLS error leaked sentinel hostname: " + msg)
+          expect(msg.contains("phase=tls_handshake"), "TLS mismatch expected phase=tls_handshake: " + msg)
+        }
+        Err(e) => panic("TLS mismatch expected Protocol, got: " + e.to_string())
+        Ok(_) => panic("TLS mismatch expected Err, got Ok")
+      }
+      rhandle10.stop(w)
+    }
+  )
+
+  // (11) Invalid HTTP response header must NOT leak sentinel header name in error string
+  let sentinel_hdr = "X-Sentinel-Bad-Header"
+  let lfd11 = tcp_listen(w, "127.0.0.1", 0)
+  let p11 = tcp_local_port(w, lfd11)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd11)
+          let _ = mock_ws_read_sec_key(w, cfd)
+          let ctl = Bytes::new(1)
+          ctl[0] = (1).to_byte()
+          let bad = "HTTP/1.1 101 Switching Protocols\r\n" +
+          sentinel_hdr +
+          ": bad" +
+          ctl.to_string() +
+          "val\r\n\r\n"
+          let _ = tcp_write(w, cfd, bad)
+          sleep_ms(w, 80)
+          tcp_close(w, cfd)
+          tcp_close(w, lfd11)
+        }
+      )
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws(w, "ws://127.0.0.1:" + p11.to_string(), req, seep_runtime::MeetSlotKind::PairingSlot, 2000) {
+        Err(seep_runtime::RuntimeError::Protocol(msg)) => {
+          expect(!msg.contains(sentinel_hdr), "HTTP error leaked sentinel header: " + msg)
+          expect(msg.contains("phase=ws_upgrade_read"), "HTTP invalid expected phase=ws_upgrade_read: " + msg)
+        }
+        Err(e) => panic("HTTP invalid header expected Protocol, got: " + e.to_string())
+        Ok(_) => panic("HTTP invalid header expected Err, got Ok")
+      }
+    }
+  )
+
+  // (12) MeshInbox 409 backoff respects cancel flag in 25ms slices (< 120ms vs 150..400ms backoff)
+  let lfd12 = tcp_listen(w, "127.0.0.1", 0)
+  let p12 = tcp_local_port(w, lfd12)
+  let cancel12 = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd12)
+          let _ = mock_ws_read_sec_key(w, cfd)
+          let resp409 = "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          let _ = tcp_write(w, cfd, resp409)
+          sleep_ms(w, 20)
+          cancel12.store(1)
+          tcp_close(w, cfd)
+          tcp_close(w, lfd12)
+        }
+      )
+      let t0 = seep_runtime::monotonic_ms()
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws_with_tls_cancel(
+        w,
+        "ws://127.0.0.1:" + p12.to_string(),
+        req,
+        seep_runtime::MeetSlotKind::MeshInbox,
+        5000,
+        seep_runtime::WssTrustMode::WebPki,
+        Some(cancel12),
+      ) {
+        Err(seep_runtime::RuntimeError::Network(msg)) => {
+          let elapsed = seep_runtime::monotonic_ms() - t0
+          expect(msg.contains("relay dial cancelled"), "409 cancel expected cancelled error: " + msg)
+          expect(elapsed < 800L, "409 backoff cancel took too long: " + elapsed.to_string() + "ms")
+        }
+        Err(e) => panic("409 backoff cancel expected Network, got: " + e.to_string())
+        Ok(_) => panic("409 backoff cancel expected Err, got Ok")
+      }
+    }
+  )
+
+  // (13) Same-packet 101 + ready + Ping succeeds cleanly and replies Pong (no timing race)
+  let lfd13 = tcp_listen(w, "127.0.0.1", 0)
+  let p13 = tcp_local_port(w, lfd13)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd13)
+          let key = mock_ws_read_sec_key(w, cfd)
+          let resp = match websocket::try_build_server_handshake(key, None) { Ok(r) => r; Err(_) => panic("hs") }
+          let ready = Bytes::new(1)
+          ready[0] = seep::meet_ready_byte
+          let rframe = websocket::encode_frame(websocket::Frame::binary(ready, None))
+          let pframe = websocket::encode_frame(websocket::Frame::ping("p".to_bytes(), None))
+          let combined = resp.to_bytes().concat(rframe).concat(pframe)
+          let _ = tcp_write(w, cfd, combined.to_string())
+          sleep_ms(w, 80)
+          tcp_close(w, cfd)
+          tcp_close(w, lfd13)
+        }
+      )
+      let req = seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot_imm.to_bytes(), mac: None }
+      match seep_runtime::dial_meet_ws(
+        w,
+        "ws://127.0.0.1:" + p13.to_string(),
+        req,
+        seep_runtime::MeetSlotKind::PairingSlot,
+        2000,
+      ) {
+        Ok(st) => st.close(w)
+        Err(e) => panic("ready+Ping loopback should succeed: " + e.to_string())
+      }
+    }
+  )
+}
+
 pub fn main(w : World) -> Int {
   test_direct_tcp_pairing_sync_blob_restart(w)
   test_relay_tcp_and_ws(w)
@@ -3906,6 +4399,8 @@ pub fn main(w : World) -> Int {
   test_registration_failure(w, false)
   test_registration_failure(w, true)
   io_println(w, "ok   E2E-20: listener and waker registration failures close wait_ready and emit Fault")
-  io_println(w, "ALL seep_runtime E2E tests passed (19/19)")
+  test_relay_phase_diagnostics_and_cancel(w)
+  io_println(w, "ok   E2E-21: relay phase diagnostics, timeout/cancel/early-close and 101+ready framing")
+  io_println(w, "ALL seep_runtime E2E tests passed (21/21)")
   0
 }

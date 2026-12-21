@@ -660,3 +660,95 @@ test "encode_ws_binary_frames splits >16KiB payloads into independent FIN=1 fram
     _ => panic("expected no trailing frame")
   }
 }
+
+test "RelayDialDiag tracks phases, bytes, first_read_ms, and redacts sensitive fields" {
+  let diag = relay_dial_diag_new(seep::MeetRole::Dial, MeetSlotKind::PairingSlot, 100L, 1100L)
+  diag.finish_phase(120L)
+  diag.first_read_origin_ms = 120L
+  diag.enter_phase("tls_first_read", 120L)
+  diag.record_tx(1442L)
+  let s1 = diag.format_context(250L)
+  expect(s1.contains("role=dial"), "role=dial")
+  expect(s1.contains("slot_kind=pairing"), "slot_kind=pairing")
+  expect(s1.contains("phase=tls_first_read"), "phase=tls_first_read")
+  expect(s1.contains("tx_bytes=1442"), "tx_bytes=1442")
+  expect(s1.contains("rx_bytes=0"), "rx_bytes=0")
+  expect(s1.contains("first_read_ms=-1"), "first_read_ms=-1")
+  expect(s1.contains("rem_ms=850"), "rem_ms=850")
+  expect(s1.contains("connect_ms=20"), "connect_ms=20")
+  expect(s1.contains("tls_first_read_ms=130"), "tls_first_read_ms=130")
+  expect(s1.contains("upgrade_sent=false"), "upgrade_sent=false")
+  expect(s1.contains("http_status=0"), "http_status=0")
+
+  diag.record_rx(3952L, 300L)
+  diag.enter_phase("tls_handshake", 300L)
+  diag.enter_phase("ws_upgrade_write", 340L)
+  diag.record_tx(256L)
+  diag.upgrade_sent = true
+  diag.enter_phase("ws_upgrade_read", 350L)
+  diag.http_status = 101
+  diag.enter_phase("wait_ready", 420L)
+  diag.os_err = "poller_mod_failed(errno_unavailable)"
+  let s2 = diag.format_context(500L)
+  expect(s2.contains("phase=wait_ready"), "phase=wait_ready")
+  expect(s2.contains("tx_bytes=1698"), "tx_bytes=1698")
+  expect(s2.contains("rx_bytes=3952"), "rx_bytes=3952")
+  expect(s2.contains("first_read_ms=180"), "first_read_ms=180")
+  expect(s2.contains("upgrade_sent=true"), "upgrade_sent=true")
+  expect(s2.contains("http_status=101"), "http_status=101")
+  expect(s2.contains("os_err=poller_mod_failed(errno_unavailable)"), "os_err")
+  expect(s2.contains("rem_ms=600"), "rem_ms=600")
+}
+
+test "relay_wait_slice_ms clamps to 25ms when cancelable" {
+  let flag = AtomicInt::new(0)
+  expect(relay_wait_slice_ms(500L, None) == 500, "uncanceled keeps full remaining budget")
+  expect(relay_wait_slice_ms(500L, Some(flag)) == 25, "cancelable clamps to 25ms slice")
+  expect(relay_wait_slice_ms(10L, Some(flag)) == 10, "cancelable preserves smaller remaining budget")
+  expect(relay_wait_slice_ms(0L, Some(flag)) == 0, "zero remaining stays zero")
+  expect(relay_wait_slice_ms(-5L, Some(flag)) == 0, "negative remaining clamps to zero")
+}
+
+test "relay_resolve_connect_cancel prioritizes cancel over connect Err" {
+  let diag = relay_dial_diag_new(seep::MeetRole::Dial, MeetSlotKind::PairingSlot, 0L, 1000L)
+  let cancelled = AtomicInt::new(1)
+  let not_cancelled = AtomicInt::new(0)
+  match relay_resolve_connect_cancel(false, diag, Some(cancelled)) {
+    Err(RuntimeError::Network(msg)) =>
+    expect(msg.contains("relay dial cancelled"), "Err + cancel=1 must report cancelled: " + msg)
+    _ => panic("expected cancelled error")
+  }
+  match relay_resolve_connect_cancel(false, diag, Some(not_cancelled)) {
+    Err(RuntimeError::Network(msg)) =>
+    expect(msg.contains("meet ws connect failed"), "Err + cancel=0 must report connect failed: " + msg)
+    _ => panic("expected connect failed error")
+  }
+  match relay_resolve_connect_cancel(true, diag, Some(cancelled)) {
+    Err(RuntimeError::Network(msg)) =>
+    expect(msg.contains("relay dial cancelled"), "Ok + cancel=1 must report cancelled: " + msg)
+    _ => panic("expected cancelled error on Ok+cancel")
+  }
+  expect(relay_resolve_connect_cancel(true, diag, Some(not_cancelled)).is_ok(), "Ok + cancel=0 succeeds")
+}
+
+test "drain_trailing_ws_messages propagates Pong send failure deterministically" {
+  let dec = websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes)
+  let pframe = websocket::encode_frame(websocket::Frame::ping("p".to_bytes(), None))
+  let tframe = websocket::encode_frame(websocket::Frame::binary("tail".to_bytes(), None))
+  dec.feed(pframe.concat(tframe))
+  let calls = AtomicInt::new(0)
+  let res = drain_trailing_ws_messages(
+    dec,
+    Bytes::new(0),
+    fn(_pong : Bytes) -> Result[Unit, RuntimeError] {
+      let _ = calls.fetch_add(1)
+      Err(RuntimeError::Network("injected pong write failure"))
+    },
+  )
+  expect(calls.load() == 1, "send_pong must be called exactly once, got " + calls.load().to_string())
+  match res {
+    Err(RuntimeError::Network(msg)) =>
+    expect(msg == "injected pong write failure", "expected injected error, got: " + msg)
+    _ => panic("expected injected Pong write failure to propagate")
+  }
+}

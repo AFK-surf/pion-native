@@ -54,6 +54,98 @@ fn make_identity(domain : seep::AppDomain) -> seep::DeviceIdentity {
   }
 }
 
+fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
+  let root = make_temp_root("sas")
+  let fd = tcp_listen(w, "127.0.0.1", 0)
+  expect(fd >= 0, "open pairing listener")
+  let port = tcp_local_port(w, fd)
+  let domain = test_domain()
+  let ip = Bytes::new(4)
+  ip[0] = 127.to_byte()
+  ip[3] = 1.to_byte()
+  guard seep::InviteCode::new(.ReadWrite, Bytes::new(32), .Direct(ip, port)) is Ok(invite) &&
+  dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(join_fd) else {
+    panic("pairing invite")
+  }
+  let owner_fd = tcp_accept(w, fd)
+  expect(owner_fd >= 0, "accept pairing socket")
+  tcp_close(w, fd)
+  let ticket = invite.encode(domain)
+  let owner_ready : Channel[String] = Channel::new(1)
+  let join_ready : Channel[String] = Channel::new(1)
+  let owner_decision : Channel[Bool] = Channel::new(1)
+  let join_decision : Channel[Bool] = Channel::new(1)
+  let owner_result : Channel[Int] = Channel::new(1)
+  let join_result : Channel[Bool] = Channel::new(1)
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let domain = test_domain()
+      let owner = make_identity(domain)
+      guard seep::InviteCode::decode(ticket, domain) is Ok(code) &&
+      seep::SignedRoster::create(domain, Bytes::new(32), owner, Bytes::new(32)) is Ok(roster) &&
+      FileStorage::open(root) is Ok(storage) && storage.save_roster(roster).is_ok() else {
+        panic("owner fixture")
+      }
+      let result = run_pairing_responder_transport_pending_sas(
+        w, .DirectTcp(owner_fd), domain, owner, roster, Bytes::new(32), storage, code,
+        fn(sas) {
+          let _ = owner_ready.send(sas)
+          Some(PairingSasWait::{decision: owner_decision, timeout_ms: 4000})
+        },
+        PairingOptions::{timeout_ms: 5000, cancel: None},
+      )
+      tcp_close(w, owner_fd)
+      let used = match storage.load_roster(domain, roster.group_id()) {
+        Ok(Some(current)) => current.invite_used(code.id(domain))
+        _ => panic("read durable pairing result")
+      }
+      let _ = owner_result.send(if result is Err(RuntimeError::Closed) && !used { 0 } else if result.is_ok() && used { 1 } else { 2 })
+    })
+    let _ = spawn(s, fn() {
+      let domain = test_domain()
+      let joining = make_identity(domain)
+      guard seep::InviteCode::decode(ticket, domain) is Ok(code) else {
+        panic("joiner fixture")
+      }
+      let result = run_pairing_initiator_transport(
+        w, .DirectTcp(join_fd), domain, joining, code,
+        fn(sas) {
+          let _ = join_ready.send(sas)
+          join_decision.recv_timeout(4000L) is Ok(Some(true))
+        },
+        PairingOptions::{timeout_ms: 5000, cancel: None},
+      )
+      tcp_close(w, join_fd)
+      let _ = join_result.send(result.is_ok())
+    })
+    let a = owner_ready.recv_timeout(2500L)
+    let b = join_ready.recv_timeout(2500L)
+    expect(a is Ok(Some(digits)) && b == Ok(Some(digits)), "both peers reached the same SAS")
+    if disconnect {
+      let _ = join_decision.send(false)
+      expect(join_result.recv_timeout(1000L) is Ok(Some(false)), "the applicant closed its connection")
+      let outcome = owner_result.recv_timeout(1000L)
+      owner_decision.close()
+      expect(outcome is Ok(Some(0)), "peer EOF finishes the undecided SAS without admitting the device")
+    } else {
+      expect(owner_result.recv_timeout(150L).is_err(), "an idle connected peer keeps the SAS open")
+      let _ = join_decision.send(true)
+      let _ = owner_decision.send(true)
+      expect(owner_result.recv_timeout(2000L) is Ok(Some(1)), "approval is persisted on the live connection")
+      expect(join_result.recv_timeout(2000L) is Ok(Some(true)), "the live applicant receives the admission")
+    }
+  })
+  cleanup_root(root)
+}
+
+test "pending responder SAS ends when the applicant disconnects" (w : World) {
+  test_pending_sas(w, true)
+}
+
+test "pending responder SAS stays open on an idle connection" (w : World) {
+  test_pending_sas(w, false)
+}
+
 test "format_amz_date and parse_http_date_unix_secs round-trip" {
   expect(format_amz_date(0L) == "19700101T000000Z", "epoch mismatch: " + format_amz_date(0L))
   expect(

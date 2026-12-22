@@ -4,69 +4,69 @@ version = 1
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:96287e48ae61395774c92522e254c2ef3f790443"
-rev = "96287e48ae61395774c92522e254c2ef3f790443"
+ref = "rev:847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
+rev = "847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
 subdir = "packages/base64"
 
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:96287e48ae61395774c92522e254c2ef3f790443"
-rev = "96287e48ae61395774c92522e254c2ef3f790443"
+ref = "rev:847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
+rev = "847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
 subdir = "packages/crypto"
 
 [[package]]
 name = "dstate_sync"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:96287e48ae61395774c92522e254c2ef3f790443"
-rev = "96287e48ae61395774c92522e254c2ef3f790443"
+ref = "rev:847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
+rev = "847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
 subdir = "packages/dstate_sync"
 
 [[package]]
 name = "seep"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:96287e48ae61395774c92522e254c2ef3f790443"
-rev = "96287e48ae61395774c92522e254c2ef3f790443"
+ref = "rev:847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
+rev = "847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
 subdir = "packages/seep"
 
 [[package]]
 name = "seep_s3"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:96287e48ae61395774c92522e254c2ef3f790443"
-rev = "96287e48ae61395774c92522e254c2ef3f790443"
+ref = "rev:847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
+rev = "847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
 subdir = "packages/seep_s3"
 
 [[package]]
 name = "seep_webdav"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:96287e48ae61395774c92522e254c2ef3f790443"
-rev = "96287e48ae61395774c92522e254c2ef3f790443"
+ref = "rev:847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
+rev = "847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
 subdir = "packages/seep_webdav"
 
 [[package]]
 name = "tls13"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:96287e48ae61395774c92522e254c2ef3f790443"
-rev = "96287e48ae61395774c92522e254c2ef3f790443"
+ref = "rev:847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
+rev = "847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
 subdir = "packages/tls13"
 
 [[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:96287e48ae61395774c92522e254c2ef3f790443"
-rev = "96287e48ae61395774c92522e254c2ef3f790443"
+ref = "rev:847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
+rev = "847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
 subdir = "packages/url"
 
 [[package]]
 name = "webpki_roots"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:96287e48ae61395774c92522e254c2ef3f790443"
-rev = "96287e48ae61395774c92522e254c2ef3f790443"
+ref = "rev:847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
+rev = "847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
 subdir = "packages/webpki_roots"
 
 [[package]]
 name = "websocket"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:96287e48ae61395774c92522e254c2ef3f790443"
-rev = "96287e48ae61395774c92522e254c2ef3f790443"
+ref = "rev:847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
+rev = "847360b2c7ed61f78c8697d132b6aa9d3e9d22d5"
 subdir = "packages/websocket"

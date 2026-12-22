@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # Pinned AFK-surf/pion compiler revision used to build and test packages.
-  PION_REV: 1830784ca55fddefc0e8bac4a7ccdb9784c5372b
+  PION_REV: ad7ef8e33706a26537716b6cec6e76bf8cbf8cf0
 
 jobs:
   linux:
@@ -66,8 +66,8 @@ jobs:
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 ae12d773807419933826578952718844dfee6cbaa456169d024fd6f9cf7a25cb
-            darwin-arm64 877ff6c8630ae76e93495d840c94b15eba9b52eb6db006f88c5e13a4ae13b8e1
+            linux-x86_64 cbe8e46024ecfcc85bf8d7a7459d3cea785075dc7200945c7d956feb64348784
+            darwin-arm64 eb67f69b423751c3db56966affe2aa64805a061ac835bac8ef7203b27f08436c
 
       - name: Check out AFK-surf/pion
         if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
@@ -94,7 +94,7 @@ jobs:
           cc "$W/pionc0.o" "$O/libpionrt_cli.a" -lm -lpthread -o "$W/pionc0"
           export PION_QBE="$O/qbe" PION_RT_LIB="$O/libpionrt_cli.a"
           cd "$P"
-          PION_CACHE_DIR="$W/cas1" "$W/pionc0" build -o "$O/pionc1" compiler/src/core compiler/src/cli/*.pion
+          PION_CACHE_DIR="$W/cas1" "$W/pionc0" build -o "$O/pionc1" compiler/src/core compiler/src/cli
           mkdir -p "$PION_OUT/bin" "$PION_OUT/lib"
           cp "$O/pionc1" "$PION_OUT/bin/pionc"
           cp "$O/qbe" "$PION_OUT/bin/qbe"
@@ -275,8 +275,8 @@ jobs:
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 ae12d773807419933826578952718844dfee6cbaa456169d024fd6f9cf7a25cb
-            darwin-arm64 877ff6c8630ae76e93495d840c94b15eba9b52eb6db006f88c5e13a4ae13b8e1
+            linux-x86_64 cbe8e46024ecfcc85bf8d7a7459d3cea785075dc7200945c7d956feb64348784
+            darwin-arm64 eb67f69b423751c3db56966affe2aa64805a061ac835bac8ef7203b27f08436c
 
       - name: Check out AFK-surf/pion
         if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
@@ -303,7 +303,7 @@ jobs:
           cc "$W/pionc0.o" "$O/libpionrt_cli.a" -lm -lpthread -o "$W/pionc0"
           export PION_QBE="$O/qbe" PION_RT_LIB="$O/libpionrt_cli.a"
           cd "$P"
-          PION_CACHE_DIR="$W/cas1" "$W/pionc0" build -o "$O/pionc1" compiler/src/core compiler/src/cli/*.pion
+          PION_CACHE_DIR="$W/cas1" "$W/pionc0" build -o "$O/pionc1" compiler/src/core compiler/src/cli
           mkdir -p "$PION_OUT/bin" "$PION_OUT/lib"
           cp "$O/pionc1" "$PION_OUT/bin/pionc"
           cp "$O/qbe" "$PION_OUT/bin/qbe"

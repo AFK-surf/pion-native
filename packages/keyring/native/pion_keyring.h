@@ -110,6 +110,18 @@ int32_t pion_keyring_set(int32_t backend, const char *root, int64_t root_len, co
                          const char *account, int64_t account_len, const uint8_t *secret, int64_t secret_len,
                          int32_t policy, const char *prompt, int64_t prompt_len);
 
+// 0 keeps the original cleanup behavior. KEEP leaves the login copy alone after a
+// macOS data-protection write and acts like 0 on other stores. MIRROR requires the
+// macOS system backend, both keychains and DEFAULT policy. If the login write fails
+// after the data-protection write, the error is returned and the new DP value stays.
+#define PION_KEYRING_SET_KEEP_LEGACY   1
+#define PION_KEYRING_SET_MIRROR_LEGACY 2
+
+int32_t pion_keyring_set_with_flags(int32_t backend, const char *root, int64_t root_len, const char *service,
+                                    int64_t service_len, const char *account, int64_t account_len,
+                                    const uint8_t *secret, int64_t secret_len, int32_t policy,
+                                    const char *prompt, int64_t prompt_len, int32_t flags);
+
 // The secret as a malloc'd buffer (non-NULL even when empty) with its length in `*out_len`,
 // `*out_status = 0`; NULL with `*out_status = PION_KEYRING_E_NOT_FOUND` when there is no entry,
 // or NULL with another negative status. `prompt` is shown by a biometric / user-presence
@@ -185,12 +197,20 @@ int32_t pion_keyring_android_set_data_dir(const char *dir, int64_t dir_len);
 //       Keystore alias and its `AES/GCM/NoPadding` ciphertext in a file: `alias`, `path`
 //       (absolute; `iv (12 bytes) || ciphertext || tag (16 bytes)`), `aad` (optional).
 //
+//   PION_KEYRING_LEGACY_WINDOWS_CREDENTIAL (Windows) a generic Credential Manager entry:
+//       exactly one key, `target`, containing the raw TargetName (1..=1024 UTF-8 bytes, no NUL).
+//       A valid locator on another platform is BACKEND_UNAVAILABLE. An invalid locator is
+//       INVALID_ARG everywhere. A target matching the system destination, ignoring case,
+//       is INVALID_ARG for migration.
+//
 // A source a platform does not have is BACKEND_UNAVAILABLE. Reading never modifies the source.
 #define PION_KEYRING_LEGACY_KEYRING              0
 #define PION_KEYRING_LEGACY_LIBSECRET            1
 #define PION_KEYRING_LEGACY_DPAPI_FILE           2
 #define PION_KEYRING_LEGACY_MACOS_LOGIN_KEYCHAIN 3
-#define PION_KEYRING_LEGACY_ANDROID_KEYSTORE     4
+#define PION_KEYRING_LEGACY_ANDROID_KEYSTORE    4
+#define PION_KEYRING_LEGACY_WINDOWS_CREDENTIAL  5
+#define PION_KEYRING_MAX_LEGACY_TARGET 1024
 
 // `pion_keyring_migrate` flags.
 #define PION_KEYRING_MIGRATE_DELETE_SOURCE 1 // remove the legacy credential once the copy verified
@@ -234,7 +254,8 @@ int32_t pion_keyring_migrate(int32_t source, const uint8_t *loc, int64_t loc_len
 // Test hook: arms migration step `step` on the calling thread to fail once (1 read, 2 decode,
 // 3 write, 4 verify, 5 removal of the source, 6 the rollback of the destination, 7 the source
 // found changed at removal, 8 (keychain test double, until disarmed) every data-protection
-// removal reports no data-protection keychain; several may be armed; 0 disarms all).
+// removal reports no data-protection keychain, 9 a fake login-keychain write;
+// several may be armed; 0 disarms all).
 void pion_keyring_test_inject_fault(int32_t step);
 // Test hook: `fn(arg)` runs once on the calling thread right before the next migration removes
 // its source (to change the source in between, as a concurrent writer would); NULL disarms.
@@ -243,9 +264,9 @@ void pion_keyring_test_set_release_hook(void (*fn)(void *), void *arg);
 // attempt failed).
 int32_t pion_keyring_test_restore_attempts(void);
 // Test double of the two macOS keychains a migration keeps apart (every platform; tests only,
-// not thread-safe): mode 1 = a data-protection and a login keychain, 2 = a login keychain only
+// calling thread only): mode 1 = a data-protection and a login keychain, 2 = a login keychain only
 // (an unentitled process), 0 = off (the real keychains on macOS, none elsewhere). While on, a
-// system-backend migration destination and PION_KEYRING_LEGACY_MACOS_LOGIN_KEYCHAIN use it.
+// system set, system migration destination and PION_KEYRING_LEGACY_MACOS_LOGIN_KEYCHAIN use it.
 int32_t pion_keyring_test_fake_keychain(int32_t mode);
 // Puts / reads an item of the double (`dp` 1 data-protection, 0 login). `get`: 1 found, 0 absent.
 int32_t pion_keyring_test_fake_keychain_put(int32_t dp, const char *svc, int64_t sl, const char *acct, int64_t al,

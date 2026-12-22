@@ -1388,12 +1388,7 @@ static int32_t cred_set(const char *svc, size_t sl, const char *acct, size_t al,
     return rc;
 }
 
-static int32_t cred_get(const char *svc, size_t sl, const char *acct, size_t al, uint8_t **out, size_t *out_len,
-                        int probe) {
-    wchar_t *target = cred_target(svc, sl, acct, al);
-    if (target == NULL) {
-        return PION_KEYRING_E_NOMEM;
-    }
+static int32_t cred_get_target(const wchar_t *target, uint8_t **out, size_t *out_len, int probe) {
     PCREDENTIALW c = NULL;
     int32_t rc = 0;
     if (!CredReadW(target, CRED_TYPE_GENERIC, 0, &c)) {
@@ -1411,8 +1406,26 @@ static int32_t cred_get(const char *svc, size_t sl, const char *acct, size_t al,
         }
         CredFree(c);
     }
+    return rc;
+}
+
+static int32_t cred_get(const char *svc, size_t sl, const char *acct, size_t al, uint8_t **out, size_t *out_len,
+                        int probe) {
+    wchar_t *target = cred_target(svc, sl, acct, al);
+    if (target == NULL) {
+        return PION_KEYRING_E_NOMEM;
+    }
+    int32_t rc = cred_get_target(target, out, out_len, probe);
     free(target);
     return rc;
+}
+
+static int32_t cred_delete_target(const wchar_t *target) {
+    if (CredDeleteW(target, CRED_TYPE_GENERIC, 0)) {
+        return 1;
+    }
+    DWORD e = GetLastError();
+    return e == ERROR_NOT_FOUND ? 0 : map_win(e);
 }
 
 static int32_t cred_delete(const char *svc, size_t sl, const char *acct, size_t al) {
@@ -1420,10 +1433,7 @@ static int32_t cred_delete(const char *svc, size_t sl, const char *acct, size_t 
     if (target == NULL) {
         return PION_KEYRING_E_NOMEM;
     }
-    int32_t rc = 1;
-    if (!CredDeleteW(target, CRED_TYPE_GENERIC, 0)) {
-        rc = GetLastError() == ERROR_NOT_FOUND ? 0 : last_win();
-    }
+    int32_t rc = cred_delete_target(target);
     free(target);
     return rc;
 }
@@ -1433,6 +1443,8 @@ static int32_t cred_delete(const char *svc, size_t sl, const char *acct, size_t 
 // =============================================================================================
 // 4. Apple: Security.framework keychain
 // =============================================================================================
+
+#define KCS_NO_DP 101
 
 #if defined(__APPLE__)
 
@@ -1618,52 +1630,47 @@ static int32_t kc_names(const char *svc, size_t sl, const char *acct, size_t al,
     return 0;
 }
 
-static int32_t kc_set(const char *svc, size_t sl, const char *acct, size_t al, const uint8_t *sec, size_t n,
-                      int32_t policy) {
+static int32_t kc_write_store(int dp, const char *svc, size_t sl, const char *acct, size_t al,
+                              const uint8_t *sec, size_t n, int32_t policy) {
+#if KC_HAS_LEGACY
+    if (dp && kc_dp_missing()) {
+        return KCS_NO_DP;
+    }
+#endif
     CFStringRef cs, ca;
     int32_t rc = kc_names(svc, sl, acct, al, &cs, &ca);
     if (rc != 0) {
         return rc;
     }
-    // No copy of the secret on our side: CF borrows the caller's bytes for this call.
-    static const uint8_t empty = 0;
-    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, n > 0 ? sec : &empty, (CFIndex)n, kCFAllocatorNull);
+    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, sec, (CFIndex)n, kCFAllocatorNull);
     if (data == NULL) {
-        CFRelease(cs);
-        CFRelease(ca);
-        return PION_KEYRING_E_NOMEM;
-    }
-    int32_t prot = 0;
-    OSStatus st;
+        rc = PION_KEYRING_E_NOMEM;
+    } else {
+        int32_t prot = 0;
+        OSStatus st = kc_put(cs, ca, data, policy, dp, &prot);
+        rc = prot != 0 ? prot : kc_map(st);
 #if KC_HAS_LEGACY
-    st = kc_dp_missing() ? errSecMissingEntitlement : kc_dp_note(kc_put(cs, ca, data, policy, 1, &prot));
-#else
-    st = kc_put(cs, ca, data, policy, 1, &prot);
+        if (dp && prot == 0 && kc_dp_note(st) == errSecMissingEntitlement) {
+            rc = KCS_NO_DP;
+        }
 #endif
-    if (prot != 0) {
-        rc = prot;
-    } else if (st == errSecSuccess) {
-#if KC_HAS_LEGACY
-        (void)kc_delete_store(cs, ca, 0); // drop a stale login-keychain copy
-#endif
-        rc = 0;
+        CFRelease(data);
     }
-#if KC_HAS_LEGACY
-    else if (st == errSecMissingEntitlement && policy == PION_KEYRING_POLICY_DEFAULT) {
-        // Unentitled process: the login keychain (encrypted, per-user, never synced) is the
-        // platform store for DEFAULT. Stronger policies are not downgraded to it.
-        st = kc_put(cs, ca, data, policy, 0, &prot);
-        rc = kc_map(st);
-    }
-#endif
-    else {
-        rc = kc_map(st);
-    }
-    CFRelease(data);
     CFRelease(cs);
     CFRelease(ca);
     return rc;
 }
+
+#if KC_HAS_LEGACY
+static void kc_cleanup_login(const char *svc, size_t sl, const char *acct, size_t al) {
+    CFStringRef cs, ca;
+    if (kc_names(svc, sl, acct, al, &cs, &ca) == 0) {
+        (void)kc_delete_store(cs, ca, 0);
+        CFRelease(cs);
+        CFRelease(ca);
+    }
+}
+#endif
 
 static OSStatus kc_copy(CFStringRef cs, CFStringRef ca, int dp, int want_data, CFStringRef prompt, CFTypeRef *res) {
     CFMutableDictionaryRef q = kc_query(cs, ca, dp);
@@ -2455,26 +2462,52 @@ static int32_t check_args(int32_t backend, const char *root, int64_t root_len, c
     return 0;
 }
 
+static int32_t kc_system_set(const char *svc, size_t sl, const char *acct, size_t al,
+                             const uint8_t *sec, size_t n, int32_t policy, int32_t flags, int *handled);
+
 int32_t pion_keyring_set(int32_t backend, const char *root, int64_t root_len, const char *service, int64_t service_len,
                          const char *account, int64_t account_len, const uint8_t *secret, int64_t secret_len,
                          int32_t policy, const char *prompt, int64_t prompt_len) {
+    return pion_keyring_set_with_flags(backend, root, root_len, service, service_len, account, account_len,
+                                       secret, secret_len, policy, prompt, prompt_len, 0);
+}
+
+int32_t pion_keyring_set_with_flags(int32_t backend, const char *root, int64_t root_len, const char *service,
+                                    int64_t service_len, const char *account, int64_t account_len,
+                                    const uint8_t *secret, int64_t secret_len, int32_t policy,
+                                    const char *prompt, int64_t prompt_len, int32_t flags) {
     int32_t rc = check_args(backend, root, root_len, service, service_len, account, account_len);
     if (rc != 0) {
         return rc;
     }
-    if (secret_len < 0 || (secret == NULL && secret_len > 0) || !prompt_ok(prompt, prompt_len)) {
+    if (secret_len < 0 || (secret == NULL && secret_len > 0) || !prompt_ok(prompt, prompt_len) ||
+        !policy_known(policy) ||
+        (flags != 0 && flags != PION_KEYRING_SET_KEEP_LEGACY && flags != PION_KEYRING_SET_MIRROR_LEGACY)) {
         return PION_KEYRING_E_INVALID_ARG;
+    }
+    if (flags == PION_KEYRING_SET_MIRROR_LEGACY && policy != PION_KEYRING_POLICY_DEFAULT) {
+        return PION_KEYRING_E_UNSUPPORTED_POLICY;
     }
     if (secret_len > PION_KEYRING_MAX_SECRET) {
         return PION_KEYRING_E_QUOTA_EXCEEDED;
+    }
+    static const uint8_t empty = 0;
+    const uint8_t *sec = secret_len > 0 ? secret : &empty;
+    size_t sl = (size_t)service_len, al = (size_t)account_len, n = (size_t)secret_len;
+    if (backend == PION_KEYRING_BACKEND_SYSTEM) {
+        int handled;
+        rc = kc_system_set(service, sl, account, al, sec, n, policy, flags, &handled);
+        if (handled) {
+            return rc;
+        }
+    }
+    if (flags == PION_KEYRING_SET_MIRROR_LEGACY) {
+        return PION_KEYRING_E_BACKEND_UNAVAILABLE;
     }
     rc = pion_keyring_policy_status(backend, policy);
     if (rc != 0) {
         return rc;
     }
-    static const uint8_t empty = 0;
-    const uint8_t *sec = secret_len > 0 ? secret : &empty;
-    size_t sl = (size_t)service_len, al = (size_t)account_len, n = (size_t)secret_len;
     if (backend == PION_KEYRING_BACKEND_FILE) {
 #if defined(_WIN32)
         return wfile_set(root, (size_t)root_len, service, sl, account, al, sec, n);
@@ -2483,7 +2516,7 @@ int32_t pion_keyring_set(int32_t backend, const char *root, int64_t root_len, co
 #endif
     }
 #if defined(__APPLE__)
-    return kc_set(service, sl, account, al, sec, n, policy);
+    return kc_write_store(1, service, sl, account, al, sec, n, policy);
 #elif defined(_WIN32)
     return cred_set(service, sl, account, al, sec, n);
 #elif defined(__ANDROID__)
@@ -3322,8 +3355,6 @@ static int32_t ak_delete(const uint8_t *loc, size_t n) {
 // `dp` 0 the file-based login keychain only. A test double with the same semantics
 // (`pion_keyring_test_fake_keychain`) stands in for both on every platform.
 
-#define KCS_NO_DP 101
-
 typedef struct {
     int32_t (*read)(int dp, const char *svc, size_t sl, const char *acct, size_t al, uint8_t **out, size_t *n);
     int32_t (*write)(int dp, const char *svc, size_t sl, const char *acct, size_t al, const uint8_t *sec, size_t n,
@@ -3331,7 +3362,7 @@ typedef struct {
     int32_t (*remove)(int dp, const char *svc, size_t sl, const char *acct, size_t al); // 1 / 0
 } kcs_t;
 
-// Test double: two tiny in-memory stores (tests only; not thread-safe).
+// Test double: two tiny in-memory stores (tests only, on the calling thread).
 #define FKC_SLOTS 16
 typedef struct {
     int used;
@@ -3340,8 +3371,13 @@ typedef struct {
     uint8_t sec[512];
     size_t n;
 } fkc_item_t;
-static int g_fkc_mode; // 0 off, 1 both keychains, 2 login keychain only (unentitled process)
-static fkc_item_t g_fkc[2][FKC_SLOTS];
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) int g_fkc_mode;
+static __declspec(thread) fkc_item_t (*g_fkc)[FKC_SLOTS];
+#else
+static _Thread_local int g_fkc_mode;
+static _Thread_local fkc_item_t (*g_fkc)[FKC_SLOTS];
+#endif
 
 static fkc_item_t *fkc_find(int dp, const char *svc, size_t sl, const char *acct, size_t al) {
     for (int i = 0; i < FKC_SLOTS; i++) {
@@ -3377,6 +3413,9 @@ static int32_t fkc_write(int dp, const char *svc, size_t sl, const char *acct, s
     }
     if (!dp && policy != PION_KEYRING_POLICY_DEFAULT) {
         return PION_KEYRING_E_UNSUPPORTED_POLICY;
+    }
+    if (!dp && fault_fires(9)) {
+        return io_error(5);
     }
     if (sl > 255 || al > 255 || n > sizeof g_fkc[0][0].sec) {
         return PION_KEYRING_E_QUOTA_EXCEEDED;
@@ -3419,7 +3458,18 @@ int32_t pion_keyring_test_fake_keychain(int32_t mode) {
     if (mode < 0 || mode > 2) {
         return PION_KEYRING_E_INVALID_ARG;
     }
-    memset(g_fkc, 0, sizeof g_fkc);
+    if (mode != 0 && g_fkc == NULL) {
+        g_fkc = calloc(2, sizeof *g_fkc);
+        if (g_fkc == NULL) {
+            return PION_KEYRING_E_NOMEM;
+        }
+    } else if (g_fkc != NULL) {
+        pion_keyring_secure_zero(g_fkc, 2 * sizeof *g_fkc);
+        if (mode == 0) {
+            free(g_fkc);
+            g_fkc = NULL;
+        }
+    }
     g_fkc_mode = mode;
     return 0;
 }
@@ -3594,6 +3644,46 @@ static const kcs_t *kcs_get(void) {
 #else
     return NULL;
 #endif
+}
+
+// Ordinary writes preserve the login fallback and cleanup. Mirror requires DP and uses
+// the single-store write on both keychains, so a failed update cannot delete the old item.
+static int32_t kc_system_set(const char *svc, size_t sl, const char *acct, size_t al,
+                             const uint8_t *sec, size_t n, int32_t policy, int32_t flags, int *handled) {
+    const kcs_t *k = kcs_get();
+    *handled = k != NULL;
+    if (k == NULL) {
+        return 0;
+    }
+    int mirror = flags == PION_KEYRING_SET_MIRROR_LEGACY;
+    int32_t (*write_store)(int, const char *, size_t, const char *, size_t, const uint8_t *, size_t, int32_t) =
+        k->write;
+#if defined(__APPLE__) && KC_HAS_LEGACY
+    if (!mirror && k == &g_akc_ops) {
+        write_store = kc_write_store;
+    }
+#endif
+    int32_t rc = write_store(1, svc, sl, acct, al, sec, n, policy);
+    if (rc == KCS_NO_DP) {
+        if (!mirror && policy == PION_KEYRING_POLICY_DEFAULT) {
+            return write_store(0, svc, sl, acct, al, sec, n, policy);
+        }
+        return PION_KEYRING_E_BACKEND_UNAVAILABLE;
+    }
+    if (rc != 0 || flags == PION_KEYRING_SET_KEEP_LEGACY) {
+        return rc;
+    }
+    if (mirror) {
+        return k->write(0, svc, sl, acct, al, sec, n, policy);
+    }
+#if defined(__APPLE__) && KC_HAS_LEGACY
+    if (k == &g_akc_ops) {
+        kc_cleanup_login(svc, sl, acct, al);
+        return 0;
+    }
+#endif
+    (void)k->remove(0, svc, sl, acct, al);
+    return 0;
 }
 
 // The login-keychain source's names (`service`, `account`: 1..=255 bytes each here).
@@ -4028,6 +4118,25 @@ static int32_t kr_release(const kr_loc_t *k, int32_t backend, const char *root, 
 #endif
 }
 
+// A Windows locator is exactly one record with a UTF-8 target.
+static int legacy_loc_valid(int32_t source, const uint8_t *loc, int64_t len) {
+    if (source != PION_KEYRING_LEGACY_WINDOWS_CREDENTIAL) {
+        return loc_valid(loc, len);
+    }
+    const uint8_t *key, *target;
+    size_t kl, tl, next;
+    return loc != NULL && len >= 0 && len <= 14 + PION_KEYRING_MAX_LEGACY_TARGET &&
+           loc_walk(loc, (size_t)len, 0, &key, &kl, &target, &tl, &next) &&
+           next == (size_t)len && kl == 6 && memcmp(key, "target", 6) == 0 && tl > 0 && utf8_ok(target, tl);
+}
+
+#if defined(_WIN32)
+static wchar_t *legacy_cred_target(const uint8_t *loc) {
+    // The locator was validated before dispatch: u32 key length, "target", u32 value length.
+    return widen((const char *)loc + 14, rd_le32(loc + 10));
+}
+#endif
+
 // ---- dispatch ------------------------------------------------------------------------------------------
 
 static int32_t legacy_fetch(int32_t source, const uint8_t *loc, size_t n, uint8_t **out, size_t *out_len) {
@@ -4081,6 +4190,18 @@ static int32_t legacy_fetch(int32_t source, const uint8_t *loc, size_t n, uint8_
         rc = PION_KEYRING_E_BACKEND_UNAVAILABLE;
 #endif
         break;
+    case PION_KEYRING_LEGACY_WINDOWS_CREDENTIAL:
+#if defined(_WIN32)
+    {
+        wchar_t *target = legacy_cred_target(loc);
+        rc = target != NULL ? cred_get_target(target, out, out_len, 0) : PION_KEYRING_E_NOMEM;
+        free(target);
+        break;
+    }
+#else
+        rc = PION_KEYRING_E_BACKEND_UNAVAILABLE;
+        break;
+#endif
     default:
         rc = PION_KEYRING_E_INVALID_ARG;
     }
@@ -4129,6 +4250,17 @@ static int32_t legacy_remove(int32_t source, const uint8_t *loc, size_t n) {
 #else
         return PION_KEYRING_E_BACKEND_UNAVAILABLE;
 #endif
+    case PION_KEYRING_LEGACY_WINDOWS_CREDENTIAL:
+#if defined(_WIN32)
+    {
+        wchar_t *target = legacy_cred_target(loc);
+        int32_t rc = target != NULL ? cred_delete_target(target) : PION_KEYRING_E_NOMEM;
+        free(target);
+        return rc;
+    }
+#else
+        return PION_KEYRING_E_BACKEND_UNAVAILABLE;
+#endif
     default:
         return PION_KEYRING_E_INVALID_ARG;
     }
@@ -4144,6 +4276,7 @@ int32_t pion_keyring_legacy_available(int32_t source) {
 #else
         return PION_KEYRING_E_BACKEND_UNAVAILABLE;
 #endif
+    case PION_KEYRING_LEGACY_WINDOWS_CREDENTIAL:
     case PION_KEYRING_LEGACY_DPAPI_FILE:
 #if defined(_WIN32)
         return 0;
@@ -4170,7 +4303,7 @@ void *pion_keyring_legacy_read(int32_t source, const uint8_t *loc, int64_t loc_l
         set32(out_status, PION_KEYRING_E_INVALID_ARG);
         return NULL;
     }
-    if (!loc_valid(loc, loc_len)) {
+    if (!legacy_loc_valid(source, loc, loc_len)) {
         *out_status = PION_KEYRING_E_INVALID_ARG;
         return NULL;
     }
@@ -4186,7 +4319,7 @@ void *pion_keyring_legacy_read(int32_t source, const uint8_t *loc, int64_t loc_l
 }
 
 int32_t pion_keyring_legacy_delete(int32_t source, const uint8_t *loc, int64_t loc_len) {
-    if (!loc_valid(loc, loc_len)) {
+    if (!legacy_loc_valid(source, loc, loc_len)) {
         return PION_KEYRING_E_INVALID_ARG;
     }
     return legacy_remove(source, loc, (size_t)loc_len);
@@ -4231,8 +4364,31 @@ int32_t pion_keyring_migrate(int32_t source, const uint8_t *loc, int64_t loc_len
         return rc;
     }
     if ((flags & ~(PION_KEYRING_MIGRATE_DELETE_SOURCE | PION_KEYRING_MIGRATE_OVERWRITE)) != 0 ||
-        !loc_valid(loc, loc_len) || !policy_known(policy)) {
+        !legacy_loc_valid(source, loc, loc_len) || !policy_known(policy)) {
         return PION_KEYRING_E_INVALID_ARG;
+    }
+    if (source == PION_KEYRING_LEGACY_WINDOWS_CREDENTIAL) {
+#if defined(_WIN32)
+        if (backend == PION_KEYRING_BACKEND_SYSTEM) {
+            wchar_t *from = legacy_cred_target(loc);
+            wchar_t *to = cred_target(service, (size_t)service_len, account, (size_t)account_len);
+            if (from == NULL || to == NULL) {
+                free(from);
+                free(to);
+                return PION_KEYRING_E_NOMEM;
+            }
+            // Credential Manager target names are case-insensitive.
+            int cmp = CompareStringOrdinal(from, -1, to, -1, TRUE);
+            rc = cmp == 0 ? last_win() : 0;
+            free(from);
+            free(to);
+            if (cmp == 0 || cmp == CSTR_EQUAL) {
+                return rc != 0 ? rc : PION_KEYRING_E_INVALID_ARG;
+            }
+        }
+#else
+        return PION_KEYRING_E_BACKEND_UNAVAILABLE;
+#endif
     }
     // A migration reads its result back to verify it: a policy that needs a person for every
     // read cannot be verified without UI, so it is refused rather than written unverified.

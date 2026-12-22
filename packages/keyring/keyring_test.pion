@@ -20,6 +20,30 @@ extern "C" fn pion_keyring_test_write(path : Ptr, data : Ptr, len : Int64, mode 
 extern "C" fn pion_keyring_test_inject_fault(step : Int) -> Unit
 extern "C" fn pion_keyring_test_restore_attempts() -> Int
 
+extern "C" fn pion_keyring_test_fake_keychain(mode : Int) -> Int
+extern "C" fn pion_keyring_test_fake_keychain_get(
+  dp : Int,
+  service : Ptr,
+  service_len : Int64,
+  account : Ptr,
+  account_len : Int64,
+  out : Ptr,
+  cap : Int64,
+  len : Ptr,
+) -> Int
+
+fn expect_dp(want : Bytes) -> Unit {
+  let secret = Bytes::new(want.length())
+  let len = ptr_alloc(8L)
+  ptr_write_i64(len, 0L, 0L)
+  let rc = pion_keyring_test_fake_keychain_get(
+    1, str_data_ptr("svc"), 3L, str_data_ptr("acct"), 4L, bytes_data_ptr(secret), want.length().to_int64(), len,
+  )
+  let n = ptr_read_i64(len, 0L)
+  ptr_free(len)
+  expect(rc == 1 && n == want.length().to_int64() && secret == want, "data-protection copy")
+}
+
 fn expect(cond : Bool, msg : String) -> Unit {
   if !cond {
     panic(msg)
@@ -620,4 +644,54 @@ test "legacy migration keeps the original on every failure (v0.2.0)" {
   )
   expect(ok_or_panic(current.exists("x", "y"), "x/y") == false, "nothing written")
   cleanup(dir)
+}
+
+test "legacy write modes on the keychain double" {
+  expect(pion_keyring_test_fake_keychain(1) == 0, "enable test double")
+  let keyring = Keyring::system()
+  let login = LegacySource::MacLoginKeychain("svc", "acct")
+  ok_or_panic(set_string("svc", "acct", "old", legacy=LegacyWriteMode::Mirror), "mirror")
+  expect_dp(b("old"))
+  expect(ok_or_panic(login.read(), "mirrored copy") == Some(b("old")), "login copy")
+  ok_or_panic(keyring.set("svc", "acct", b("new"), legacy=LegacyWriteMode::Keep), "keep")
+  expect_dp(b("new"))
+  expect(ok_or_panic(login.read(), "kept copy") == Some(b("old")), "login still holds old value")
+  expect_err(
+    keyring.set("svc", "acct", b("refused"), policy=AccessPolicy::UserPresence, legacy=LegacyWriteMode::Mirror),
+    KeyringError::UnsupportedPolicy,
+    "strong policy",
+  )
+  expect(keyring.set_status_with_flags("svc", "acct", b("refused"), AccessPolicy::Default, "", 3) == -2, "conflicting flags")
+  expect_dp(b("new"))
+  expect(ok_or_panic(login.read(), "unchanged copy") == Some(b("old")), "login still holds old value")
+  pion_keyring_test_inject_fault(9)
+  expect_err(
+    keyring.set_string("svc", "acct", "partial", legacy=LegacyWriteMode::Mirror),
+    KeyringError::IoError(5),
+    "failed login write",
+  )
+  expect_dp(b("partial"))
+  expect(ok_or_panic(login.read(), "partial write") == Some(b("old")), "login still holds old value")
+  ok_or_panic(set("svc", "acct", b("clean")), "default cleanup")
+  expect_dp(b("clean"))
+  expect(ok_or_panic(login.read(), "cleanup") == None, "login copy removed")
+  expect(pion_keyring_test_fake_keychain(0) == 0, "disable test double")
+}
+
+test "Windows credential locator validation" {
+  let bad = LegacySource::WindowsCredential("")
+  expect_err(bad.read(), KeyringError::InvalidArg, "empty target read")
+  expect_err(bad.delete(), KeyringError::InvalidArg, "empty target delete")
+  expect_migrate_err(Keyring::system().migrate_from(bad, "svc", "acct"), MigrateError::Failed(KeyringError::InvalidArg), "empty target migration")
+  if pion_keyring_test_platform() != 3 {
+    let source = LegacySource::WindowsCredential("raw/目标")
+    expect_err(source.available(), KeyringError::BackendUnavailable, "availability outside Windows")
+    expect_err(source.read(), KeyringError::BackendUnavailable, "read outside Windows")
+    expect_err(source.delete(), KeyringError::BackendUnavailable, "delete outside Windows")
+    expect_migrate_err(
+      Keyring::system().migrate_from(source, "svc", "acct", delete_source=false),
+      MigrateError::Failed(KeyringError::BackendUnavailable),
+      "migration outside Windows",
+    )
+  }
 }

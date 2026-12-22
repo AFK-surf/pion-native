@@ -62,6 +62,38 @@ fn headless_store(dir : String, key : Bytes) -> Result[Unit, keyring::KeyringErr
   `pion_keyring_android_set_data_dir` (or `keyring::android_set_data_dir`); until both happened
   the system store is `BackendUnavailable`. No package name or alias prefix is hard-coded.
 
+## Keeping legacy credentials during a rollout
+
+On macOS, `Keyring::system().set` and `set_string` take an optional
+`legacy=LegacyWriteMode::…` argument. The top-level functions take the same argument.
+C callers use `pion_keyring_set_with_flags` with one of these values.
+
+| Mode | C flags | Behavior |
+| --- | --- | --- |
+| `Cleanup` | `0` | Default. A successful data-protection write attempts to remove the login-keychain copy. |
+| `Keep` | `PION_KEYRING_SET_KEEP_LEGACY` (1) | A successful data-protection write leaves the login copy as it was. After rotating a token, the login copy still holds the old token. |
+| `Mirror` | `PION_KEYRING_SET_MIRROR_LEGACY` (2) | Writes the data-protection entry first, then writes the same bytes to the login keychain. Requires `AccessPolicy::Default`. |
+
+`Keep` uses the ordinary single-store write on other platforms, with `Keyring::file`,
+and when macOS only has the login keychain. `Mirror` returns `BackendUnavailable`
+when either store is unavailable. A stronger policy returns `UnsupportedPolicy` before either write,
+and combining flags returns `InvalidArg`. If the login write fails after DP succeeds, the call
+returns that error and the DP store keeps the new value. The caller can retry with the same bytes
+after resolving the error. Serialize writes and deletes for a credential across processes while
+mirroring, since the two keychains have separate transactions. A system delete on macOS still
+attempts both stores.
+
+On Windows, `LegacySource::WindowsCredential(target)` uses the original generic
+Credential Manager `TargetName`, including any separators the caller used. Supply 1–1024 UTF-8
+bytes with no NUL. The C locator contains the single key `target` and has source kind
+`PION_KEYRING_LEGACY_WINDOWS_CREDENTIAL`. Read, delete and migrate reject an invalid locator
+with `InvalidArg` on every platform. A valid locator outside Windows returns `BackendUnavailable`.
+`available()` reports platform support for the source kind. A zero-byte credential reads as
+`Some` empty bytes. Migration keeps the original by default and rejects a source whose target
+matches the canonical Windows system destination case-insensitively. Standard system reads and
+writes continue to address `<len>:<service>:<account>`.
+
+
 ## File backend
 
 `root` is created `0700` when missing (its parent must exist) and must be a directory owned by

@@ -107,6 +107,11 @@ int32_t pion_fs_ops_mkdir(const char *path, int64_t path_len, int32_t mode, int3
 // Removes a file, link or empty directory; `recursive` removes a tree without following links.
 // Nothing there is success.
 int32_t pion_fs_ops_remove(const char *path, int64_t path_len, int32_t recursive);
+// Compares two existing paths' volumes, following symbolic links. Returns 1, 0, or a negative error.
+int32_t pion_fs_ops_same_volume(const char *a, int64_t a_len, const char *b, int64_t b_len);
+// Exchanges two existing directory entries atomically, or returns UNSUPPORTED if unavailable.
+int32_t pion_fs_ops_swap_paths(const char *a, int64_t a_len, const char *b, int64_t b_len);
+
 // `sync_dir` fsyncs the destination (and source) parent directories after the rename.
 int32_t pion_fs_ops_rename(const char *from, int64_t from_len, const char *to, int64_t to_len, int32_t sync_dir);
 

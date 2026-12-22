@@ -1,0 +1,95 @@
+extern "C" fn pion_sysproxy_read(out : Ptr, os_error : Ptr) -> Int64
+extern "C" fn pion_sysproxy_free(out : Ptr) -> Unit
+
+/// Active system proxy configuration. These values describe settings before any per-URL
+/// decision. A host and port supplied separately by the OS are joined without a scheme.
+pub struct SystemProxySnapshot {
+  pub http_proxy : Option[String]
+  pub https_proxy : Option[String]
+  pub socks_proxy : Option[String]
+  pub ftp_proxy : Option[String]
+  /// An unqualified Windows proxy entry.
+  pub default_proxy : Option[String]
+  /// The complete Windows proxy string, including any protocol entries.
+  pub proxy_spec : Option[String]
+  pub bypass_list : Array[String]
+  pub pac_url : Option[String]
+  pub auto_detect : Bool
+  pub exclude_simple_hostnames : Bool
+  pub reverse_bypass : Bool
+  /// In KDE environment mode, proxy fields and bypass entries name environment variables.
+  pub environment_variable_names : Bool
+  pub use_http_for_all : Bool
+}
+
+pub enum SystemProxyResult {
+  Unconfigured
+  Unsupported
+  ReadError(String)
+  Configured(SystemProxySnapshot)
+}
+
+fn decode_snapshot(data : Bytes) -> SystemProxyResult {
+  let fields : Array[Option[String]] = Array::make(14, None)
+  let bypass_list : Array[String] = []
+  let mut at = 0
+  while at < data.length() {
+    if data.length() - at < 5 {
+      return SystemProxyResult::ReadError("incomplete proxy record")
+    }
+    let tag = data[at].to_int()
+    let len = data.read_i32_le(at + 1)
+    at = at + 5
+    if tag < 1 || tag >= fields.length() || len < 0 || len > data.length() - at {
+      return SystemProxyResult::ReadError("invalid proxy record")
+    }
+    let value = data.slice(at, at + len).to_string()
+    if tag == 4 {
+      bypass_list.push(value)
+    } else {
+      fields[tag] = Some(value)
+    }
+    at = at + len
+  }
+  SystemProxyResult::Configured(SystemProxySnapshot::{
+    http_proxy: fields[1],
+    https_proxy: fields[2],
+    socks_proxy: fields[3],
+    ftp_proxy: fields[13],
+    default_proxy: fields[6],
+    proxy_spec: fields[7],
+    bypass_list,
+    pac_url: fields[5],
+    auto_detect: fields[8].is_some(),
+    exclude_simple_hostnames: fields[9].is_some(),
+    reverse_bypass: fields[10].is_some(),
+    environment_variable_names: fields[11].is_some(),
+    use_http_for_all: fields[12].is_some(),
+  })
+}
+
+/// Reads one configuration snapshot. PAC URLs and auto-discovery settings are returned as data.
+pub fn snapshot() -> SystemProxyResult {
+  let out = ptr_alloc(16L)
+  let n = pion_sysproxy_read(out, ptr_offset(out, 8L))
+  let p = ptr_read_ptr(out, 0L)
+  let os_error = ptr_read_i64(out, 8L)
+  ptr_free(out)
+  if n == 0L {
+    return SystemProxyResult::Unconfigured
+  }
+  if n == -1L {
+    return SystemProxyResult::Unsupported
+  }
+  if n < 0L {
+    let message = if os_error == 0L {
+      "could not read system proxy settings"
+    } else {
+      "could not read system proxy settings (OS error " + os_error.to_string() + ")"
+    }
+    return SystemProxyResult::ReadError(message)
+  }
+  let data = bytes_from_ptr(p, n.to_int())
+  pion_sysproxy_free(p)
+  decode_snapshot(data)
+}

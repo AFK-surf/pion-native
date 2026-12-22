@@ -1,0 +1,35 @@
+test "snapshot record preserves bypass entries and automatic configuration" {
+  let buf = Bytes::new(17)
+  buf[0] = 4.to_byte()
+  buf[1] = 1.to_byte()
+  buf[5] = 97.to_byte()
+  buf[6] = 4.to_byte()
+  buf[7] = 1.to_byte()
+  buf[11] = 98.to_byte()
+  buf[12] = 8.to_byte()
+  match decode_snapshot(buf) {
+    Configured(s) => {
+      if !s.auto_detect || s.bypass_list.length() != 2 || s.bypass_list[0] != "a" || s.bypass_list[1] != "b" {
+        panic("incorrect proxy snapshot fields")
+      }
+    }
+    _ => panic("expected configured proxy")
+  }
+  match decode_snapshot(buf.slice(0, 16)) {
+    ReadError(_) => ()
+    _ => panic("incomplete record should fail")
+  }
+}
+
+test "system proxy snapshot has coherent status" {
+  match snapshot() {
+    Configured(s) => {
+      if !s.auto_detect && s.http_proxy.is_none() && s.https_proxy.is_none() && s.socks_proxy.is_none() &&
+      s.ftp_proxy.is_none() && s.proxy_spec.is_none() && s.pac_url.is_none() {
+        panic("configured status requires an active proxy setting")
+      }
+    }
+    ReadError(message) => if message.length() == 0 { panic("missing read error message") }
+    _ => ()
+  }
+}

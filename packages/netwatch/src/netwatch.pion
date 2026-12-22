@@ -27,6 +27,7 @@ extern "C" fn pion_netwatch_route_parse_addrs(
 extern "C" fn pion_netwatch_parse_ip_route(text : Ptr, len : Int64, name_off : Ptr, name_len : Ptr) -> Int
 extern "C" fn pion_netwatch_platform() -> Int
 extern "C" fn pion_netwatch_is_interesting_interface(name : Ptr, len : Int64) -> Int
+extern "C" fn pion_netwatch_friendly_name(name : Ptr, len : Int64, out : Ptr, cap : Int64) -> Int64
 extern "C" fn pion_netwatch_is_physical_interface(name : Ptr, len : Int64) -> Int
 extern "C" fn pion_netwatch_monotonic_ns() -> Int64
 extern "C" fn pion_netwatch_strerror(code : Int, out_len : Ptr) -> Ptr
@@ -648,6 +649,29 @@ pub struct Interface {
   pub mac : Option[Int64]
   /// The IP networks of the interface: IPv4 first, then IPv6, each sorted by address.
   pub addrs : Array[IpNet]
+}
+
+/// Looks up the current Windows display name by its stable `AdapterName` / GUID, as
+/// returned in `Interface.name`. Returns `None` on other platforms or if the name is absent.
+pub fn friendly_name(adapter_name : String) -> Result[Option[String], NetwatchError] {
+  let name = adapter_name.to_bytes()
+  let mut cap = 256
+  for _ in 0..<4 {
+    let out = Bytes::new(cap)
+    let n = pion_netwatch_friendly_name(bytes_data_ptr(name), name.length().to_int64(), bytes_data_ptr(out), cap.to_int64())
+    let _ = name.length() + out.length()
+    if n < 0L {
+      return Err(error_from_status(n.to_int()))
+    }
+    if n == 0L {
+      return Ok(None)
+    }
+    if n <= cap.to_int64() {
+      return Ok(Some(out.slice(0, n.to_int() - 1).to_string()))
+    }
+    cap = n.to_int()
+  }
+  Err(NetwatchError::Protocol)
 }
 
 pub fn Interface::is_up(self : Interface) -> Bool {

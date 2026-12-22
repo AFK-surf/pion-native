@@ -14,7 +14,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu"}
+PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu sysproxy"}
 
 trap 'wait; rm -rf "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -100,6 +100,7 @@ fi
 KEYRING_FLAGS="-ldl"
 # netwatch: libresolv (system DNS servers) on macOS.
 NETWATCH_FLAGS=""
+SYSPROXY_FLAGS="-ldl"
 # audio_loopback: Core Audio + the Objective-C runtime on macOS; `dlopen` (libpulse is
 # loaded at run time, never linked) elsewhere.
 AUDIO_LOOPBACK_FLAGS="-ldl"
@@ -111,6 +112,7 @@ if [ "$OS" = Darwin ]; then
   GPU_FLAGS="-fobjc-arc -framework Metal -framework Foundation"
   KEYRING_FLAGS="-framework Security -framework CoreFoundation"
   NETWATCH_FLAGS="-lresolv"
+  SYSPROXY_FLAGS="-framework CFNetwork -framework CoreFoundation"
   AUDIO_LOOPBACK_FLAGS="-framework CoreAudio -framework CoreFoundation -lobjc"
 fi
 TSAN_RUN=""
@@ -125,6 +127,7 @@ libs_for() {
     zstd) echo "$ZSTD_FLAGS -lpthread" ;;
     keyring) echo "$KEYRING_FLAGS -lpthread" ;;
     netwatch) echo "$NETWATCH_FLAGS -lpthread" ;;
+    sysproxy) echo "$SYSPROXY_FLAGS" ;;
     audio_loopback) echo "$AUDIO_LOOPBACK_FLAGS -lm -lpthread" ;;
     gpu) echo "$GPU_FLAGS -lpthread" ;;
     *) echo "-lpthread" ;;
@@ -316,7 +319,7 @@ ios_sdk_compile() {
   fi
   for pkg in $PKGS; do
     case "$pkg" in
-      fs_ops|audio_loopback|keyring|netwatch|sqlite|udp|win_ops|gpu)
+      fs_ops|audio_loopback|keyring|netwatch|sqlite|udp|win_ops|gpu|sysproxy)
         ios_source "$pkg" "$ROOT/packages/$pkg/native/pion_$pkg.c" -std=c11 ;;
     esac
   done

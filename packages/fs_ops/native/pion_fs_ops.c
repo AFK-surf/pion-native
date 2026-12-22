@@ -1603,6 +1603,17 @@ int32_t pion_fs_ops_remove(const char *path, int64_t path_len, int32_t recursive
     return (rmdir(path) == 0 || errno == ENOENT) ? 0 : map_errno(errno);
 }
 
+int32_t pion_fs_ops_same_volume(const char *a, int64_t a_len, const char *b, int64_t b_len) {
+    if (!path_ok(a, a_len) || !path_ok(b, b_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    struct stat left, right;
+    if (stat(a, &left) != 0 || stat(b, &right) != 0) {
+        return map_errno(errno);
+    }
+    return left.st_dev == right.st_dev;
+}
+
 // fsync of `path`'s parent directory after a rename; permission / unsupported errors from
 // write-only or virtual mounts are ignored (the rename already happened), real storage errors
 // (EIO, ENOSPC, EDQUOT, ...) are returned.
@@ -4041,6 +4052,54 @@ int32_t pion_fs_ops_rename(const char *from, int64_t from_len, const char *to, i
     return rc;
 }
 
+// Use a resolved, absolute path: GetVolumePathNameW alone accepts missing paths and can
+// return the boot volume for relative paths. Use a GUID root for local drive/mount aliases.
+static int32_t volume_root(const char *path, int64_t len, wchar_t *root, DWORD cap) {
+    int64_t resolved_len = 0;
+    int32_t rc = 0;
+    char *resolved = pion_fs_ops_realpath(path, len, &resolved_len, &rc);
+    if (resolved == NULL) {
+        return rc;
+    }
+    wchar_t *wide = widen(resolved, resolved_len, &rc);
+    free(resolved);
+    if (wide == NULL) {
+        return rc;
+    }
+    if (!GetVolumePathNameW(wide, root, cap)) {
+        rc = last_win();
+    }
+    free(wide);
+    if (rc == 0 && GetDriveTypeW(root) != DRIVE_REMOTE) {
+        wchar_t guid[50];
+        if (!GetVolumeNameForVolumeMountPointW(root, guid, 50)) {
+            return last_win();
+        }
+        wcscpy(root, guid);
+    }
+    return rc;
+}
+
+int32_t pion_fs_ops_same_volume(const char *a, int64_t a_len, const char *b, int64_t b_len) {
+    if (!path_ok(a, a_len) || !path_ok(b, b_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    const DWORD cap = 32768;
+    wchar_t *roots = (wchar_t *)malloc(2 * cap * sizeof(wchar_t));
+    if (roots == NULL) {
+        return PION_FS_OPS_E_NOMEM;
+    }
+    int32_t rc = volume_root(a, a_len, roots, cap);
+    if (rc == 0) {
+        rc = volume_root(b, b_len, roots + cap, cap);
+    }
+    if (rc == 0) {
+        rc = CompareStringOrdinal(roots, -1, roots + cap, -1, TRUE) == CSTR_EQUAL;
+    }
+    free(roots);
+    return rc;
+}
+
 static int64_t file_size_h(HANDLE h) {
     LARGE_INTEGER sz;
     return GetFileSizeEx(h, &sz) ? (int64_t)sz.QuadPart : -1;
@@ -5553,3 +5612,25 @@ void pion_fs_ops_free(void *ptr) { free(ptr); }
 int64_t pion_fs_ops_test_blocks_512(int64_t bytes) { return blocks_512(bytes); }
 int64_t pion_fs_ops_test_bulk_records(void) { return t_bulk_records; }
 #endif
+
+int32_t pion_fs_ops_swap_paths(const char *a, int64_t a_len, const char *b, int64_t b_len) {
+    if (!path_ok(a, a_len) || !path_ok(b, b_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+#if defined(__APPLE__) && TARGET_OS_OSX
+    if (renamex_np(a, b, RENAME_SWAP) == 0) {
+        return 0;
+    }
+    int e = errno;
+    return e == ENOTSUP || e == EOPNOTSUPP || e == ENOSYS ? PION_FS_OPS_E_UNSUPPORTED : map_errno(e);
+#elif defined(__linux__) && defined(SYS_renameat2)
+    if (syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 2 /* RENAME_EXCHANGE */) == 0) {
+        return 0;
+    }
+    // Linux also uses EINVAL for an exchange between a directory and its descendant.
+    int e = errno;
+    return e == EINVAL || e == ENOSYS || e == EOPNOTSUPP ? PION_FS_OPS_E_UNSUPPORTED : map_errno(e);
+#else
+    return PION_FS_OPS_E_UNSUPPORTED;
+#endif
+}

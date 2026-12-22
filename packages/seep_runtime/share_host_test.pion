@@ -38,7 +38,26 @@ fn share_fixture_root(objects : Array[dstate_sync::BlobManifest]) -> dstate_sync
   state
 }
 
-fn run_share_pair(w : World, via_relay : Bool) -> Unit {
+let share_listener_tests : Mutex[Bool] = Mutex::new(false)
+
+// Synchronize after both real dials miss, before either peer can register.
+// The normal fixture also exercises the public entry point without a barrier.
+fn share_pair_bootstrap(
+  w : World, host : ShareHost, port : Int, force_miss : Bool,
+  ready : Channel[Bool], other : Channel[Bool],
+) -> Bytes {
+  if !force_miss { return share_result(host.relay_bootstrap(w, "127.0.0.1", port)) }
+  let slot = host.capability.bootstrap_slot()
+  let deadline = monotonic_ms() + 3000L
+  expect(host.relay_dial(w, "127.0.0.1", port, slot, deadline) is Err(RuntimeError::NotFound(_)), "fresh slot")
+  let _ = ready.send(true)
+  expect(other.recv() == Some(true), "both peers missed")
+  share_result(host.bootstrap_after_miss(w, "127.0.0.1", port, slot, deadline))
+}
+
+fn run_share_pair(w : World, via_relay : Bool, force_miss : Bool = false) -> Unit {
+  let ready_a : Channel[Bool] = Channel::new(1)
+  let ready_b : Channel[Bool] = Channel::new(1)
   let root_a = make_temp_root("share-a")
   let root_b = make_temp_root("share-b")
   let signing_seed = rand_bytes(32).to_imm()
@@ -77,7 +96,7 @@ fn run_share_pair(w : World, via_relay : Bool) -> Unit {
       share_result(store.delete_blob(source.digest))
       expect(store.has_blob_chunk(source.digest, 0), "live offer pins the shared object")
       let peer = if relay is Some((_, _, server)) {
-        share_result(host.relay_bootstrap(w, "127.0.0.1", server.port))
+        share_pair_bootstrap(w, host, server.port, force_miss, ready_a, ready_b)
       } else {
         let _ = announcement.send(share_result(host.lan_announcement(w, direct_port)).to_imm())
         let fd = tcp_accept(w, listener)
@@ -118,7 +137,7 @@ fn run_share_pair(w : World, via_relay : Bool) -> Unit {
       let outgoing = share_manifest(data)
       share_result(storage.write_blob_chunk(outgoing.digest, 0, data))
       let peer = if relay is Some((_, _, server)) {
-        share_result(host.relay_bootstrap(w, "127.0.0.1", server.port))
+        share_pair_bootstrap(w, host, server.port, force_miss, ready_b, ready_a)
       } else {
         guard announcement.recv() is Some(packet) else { panic("announcement") }
         share_result(host.dial_lan(w, "127.0.0.1", packet.to_bytes()))
@@ -151,7 +170,13 @@ fn run_share_pair(w : World, via_relay : Bool) -> Unit {
       if relay is Some((_, _, server)) { server.stop(w) }
     })
   })
-  expect(share_relay_listener_count() == 0, "relay listener budget released")
+  if via_relay {
+    expect(share_relay_listener_count() == 0, "relay listener budget released")
+  } else {
+    share_listener_tests.with_lock(fn(_) {
+      expect(share_relay_listener_count() == 0, "no relay listeners after direct exchange")
+    })
+  }
   cleanup_root(root_a)
   cleanup_root(root_b)
 }
@@ -161,7 +186,39 @@ test "share host exchanges blocks between main and guest over native TCP and TLS
 }
 
 test "share host exchanges blocks between guests over native meet relay and TLS" (w : World) {
-  run_share_pair(w, true)
+  share_listener_tests.with_lock(fn(_) { run_share_pair(w, true) })
+}
+
+test "share peers pair when both initial relay dials miss" (w : World) {
+  share_listener_tests.with_lock(fn(_) {
+    for i in 0..<5 { run_share_pair(w, true, force_miss=true) }
+  })
+}
+
+test "another share cannot borrow an occupied bootstrap listener" (w : World) {
+  share_listener_tests.with_lock(fn(_) {
+    let root = make_temp_root("share-budget")
+    guard seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), rand_bytes(32)) is Ok(first) &&
+    seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), rand_bytes(32)) is Ok(second) else { panic("share links") }
+    let host = share_result(ShareHost::new(share_result(FileStorage::open(root)), second, rand_bytes(32), seep::SharePeerRole::Guest))
+    let (fd, waker, server) = share_result(relay_bind(w, "127.0.0.1", 0))
+    let key = share_bootstrap_key("127.0.0.1", server.port, first.bootstrap_slot())
+    expect(share_claim_listener(share_bootstrap_listener, key).is_none(), "first share owns bootstrap")
+    scope(w, fn(s) {
+      let _ = spawn(s, fn() {
+        guard seep::RelayCore::new(None) is Ok(core) else { panic("relay") }
+        serve_relay_loop(w, fd, waker, server, core)
+      })
+      let result = host.relay_bootstrap(w, "127.0.0.1", server.port)
+      server.stop(w)
+      expect(result is Err(RuntimeError::Seep(seep::SeepError::Limit)), "different slot rejected")
+    })
+    expect(share_relay_listener_count() == 1, "first lease remains held")
+    share_release_listener(share_bootstrap_listener)
+    expect(share_relay_listener_count() == 0, "first lease released")
+    host.close(w)
+    cleanup_root(root)
+  })
 }
 
 test "share host remembers a revoked or expired offer across restart" (w : World) {
@@ -183,14 +240,16 @@ test "share host remembers a revoked or expired offer across restart" (w : World
 }
 
 test "share host enforces a combined bootstrap and callback listening budget" {
-  expect(share_take_listener(share_bootstrap_listener), "first bootstrap lease")
-  expect(share_take_listener(share_callback_listener), "one temporary callback lease")
-  let extra_bootstrap = share_take_listener(share_bootstrap_listener)
-  let extra_callback = share_take_listener(share_callback_listener)
-  let count = share_relay_listener_count()
-  share_release_listener(share_bootstrap_listener)
-  share_release_listener(share_callback_listener)
-  expect(!extra_bootstrap && !extra_callback && count == 2, "additional listeners cannot take a slot")
+  share_listener_tests.with_lock(fn(_) {
+    expect(share_take_listener(share_bootstrap_listener), "first bootstrap lease")
+    expect(share_take_listener(share_callback_listener), "one temporary callback lease")
+    let extra_bootstrap = share_take_listener(share_bootstrap_listener)
+    let extra_callback = share_take_listener(share_callback_listener)
+    let count = share_relay_listener_count()
+    share_release_listener(share_bootstrap_listener)
+    share_release_listener(share_callback_listener)
+    expect(!extra_bootstrap && !extra_callback && count == 2, "additional listeners cannot take a slot")
+  })
 }
 
 test "share GC ignores an empty atomic-write temporary file" {

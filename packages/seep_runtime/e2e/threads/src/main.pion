@@ -1247,6 +1247,7 @@ fn test_wss_blind_relay_pairing_and_sync(w : World) -> Unit {
   let conflict_slot_imm = conflict_slot.to_imm()
   let pin_imm = leaf_pin.to_imm()
 
+  let pair_listening : Channel[Bool] = Channel::new(1)
   let paired_ok : Channel[Bool] = Channel::new(2)
   let (lfd_a, wk_a, cmds_a, handle_a) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
   let (lfd_b, wk_b, cmds_b, handle_b) = match seep_runtime::seep_host_prepare(w, "", 0) { Ok(v) => v; Err(e) => panic(e.to_string()) }
@@ -1288,6 +1289,8 @@ fn test_wss_blind_relay_pairing_and_sync(w : World) -> Unit {
             Ok(v) => v
             Err(e) => panic("wss pair listen: " + e.to_string())
           }
+          // The relay sends the 101 response only after registering the listener.
+          let _ = pair_listening.send(true)
           let updated = match seep_runtime::run_pairing_responder_transport(
             w,
             seep_runtime::PairingTransport::Relay(rs),
@@ -1314,7 +1317,7 @@ fn test_wss_blind_relay_pairing_and_sync(w : World) -> Unit {
       spawn(
         s,
         fn() -> Unit {
-          sleep_ms(w, 120)
+          expect(pair_listening.recv() == Some(true), "WSS pairing slot registered")
           let dom = make_domain()
           let dev = match seep::DeviceIdentity::decode_secret(dom, id_b_sec.to_bytes()) { Ok(v) => v; Err(_) => panic("dev b") }
           let inv = match seep::InviteCode::decode(inv_text, dom) { Ok(v) => v; Err(_) => panic("inv b") }

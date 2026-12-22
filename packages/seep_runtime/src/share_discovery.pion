@@ -3,70 +3,104 @@ import "dial"
 import "netwatch"
 import "seep"
 
-let share_bootstrap_listener : Mutex[Bool] = Mutex::new(false)
-let share_callback_listener : Mutex[Bool] = Mutex::new(false)
+// None is free. Anonymous claims (including callbacks) never match a bootstrap key.
+let share_bootstrap_listener : Mutex[Option[String]] = Mutex::new(None)
+let share_callback_listener : Mutex[Option[String]] = Mutex::new(None)
 let share_lan_packet_bytes : Int = 50
 
 pub fn share_relay_listener_count() -> Int {
-  let boot = share_bootstrap_listener.with_lock(fn(held) { held })
-  let callback = share_callback_listener.with_lock(fn(held) { held })
+  let boot = share_bootstrap_listener.with_lock(fn(held) { held.is_some() })
+  let callback = share_callback_listener.with_lock(fn(held) { held.is_some() })
   (if boot { 1 } else { 0 }) + (if callback { 1 } else { 0 })
 }
 
-fn share_take_listener(slot : Mutex[Bool]) -> Bool {
-  if slot.lock() {
-    slot.unlock()
-    false
-  } else {
-    slot.unlock(true)
-    true
-  }
+// Observe the incumbent and claim a free slot in one critical section.
+fn share_claim_listener(slot : Mutex[Option[String]], key : String) -> Option[String] {
+  let held = slot.lock()
+  if held.is_none() { slot.unlock(Some(key)) } else { slot.unlock() }
+  held
 }
 
-fn share_release_listener(slot : Mutex[Bool]) -> Unit {
+fn share_take_listener(slot : Mutex[Option[String]]) -> Bool {
+  share_claim_listener(slot, "").is_none()
+}
+
+fn share_release_listener(slot : Mutex[Option[String]]) -> Unit {
   let _ = slot.lock()
-  slot.unlock(false)
+  slot.unlock(None)
+}
+
+fn share_bootstrap_key(host : String, port : Int, slot : Bytes) -> String {
+  // Neither suffix contains a colon, even for an IPv6 host.
+  host + ":" + port.to_string() + ":" + base64::hex_encode(slot)
+}
+
+fn ShareHost::relay_open(
+  self : ShareHost, w : World, host : String, port : Int, slot : Bytes, deadline : Int64,
+  role : seep::MeetRole, on_listening : () -> Unit,
+) -> Result[Bytes, RuntimeError] {
+  let request = seep::MeetRequest::{role, slot, mac: None}
+  let remaining = deadline - monotonic_ms()
+  if remaining <= 0L { return Err(RuntimeError::Network("share relay timeout")) }
+  let transport = dial_meet_tcp(w, host, port, request, MeetSlotKind::PairingSlot, remaining.to_int())?
+  if role is Listen { on_listening() }
+  let handshake = deadline - monotonic_ms()
+  if handshake <= 0L {
+    transport.close(w)
+    return Err(RuntimeError::Network("share relay timeout"))
+  }
+  self.connect(w, PairingTransport::Relay(transport), role is Dial, timeout_ms=handshake.to_int())
 }
 
 fn ShareHost::relay_dial(
-  self : ShareHost, w : World, host : String, port : Int, slot : Bytes, timeout_ms : Int,
+  self : ShareHost, w : World, host : String, port : Int, slot : Bytes, deadline : Int64,
 ) -> Result[Bytes, RuntimeError] {
-  let request = seep::MeetRequest::{role: seep::MeetRole::Dial, slot, mac: None}
-  let transport = dial_meet_tcp(w, host, port, request, MeetSlotKind::PairingSlot, timeout_ms)?
-  self.connect(w, PairingTransport::Relay(transport), true, timeout_ms=timeout_ms)
+  self.relay_open(w, host, port, slot, deadline, seep::MeetRole::Dial, fn() { () })
 }
 
-fn ShareHost::relay_listen(
-  self : ShareHost, w : World, host : String, port : Int, slot : Bytes, timeout_ms : Int,
-  budget : Mutex[Bool], on_listening : () -> Unit,
-) -> Result[Bytes, RuntimeError] {
-  if !share_take_listener(budget) { return Err(seep_err(seep::SeepError::Limit)) }
-  let request = seep::MeetRequest::{role: seep::MeetRole::Listen, slot, mac: None}
-  let opened = match dial_meet_tcp(w, host, port, request, MeetSlotKind::PairingSlot, timeout_ms) {
-    Ok(transport) => {
-      on_listening()
-      self.connect(w, PairingTransport::Relay(transport), false, timeout_ms=timeout_ms)
-    }
-    Err(error) => Err(error)
-  }
-  share_release_listener(budget)
-  opened
-}
-
-///| Dial the share's independent rendezvous slot first. When it is absent,
-///| listen briefly. On listener replacement or timeout, dial once more.
+///| Dial first. If two local peers both miss, only one listens and the other
+///| redials while the relay registers that listener.
 pub fn ShareHost::relay_bootstrap(
   self : ShareHost, w : World, host : String, port : Int, timeout_ms : Int = 3000,
 ) -> Result[Bytes, RuntimeError] {
+  let deadline = monotonic_ms() + timeout_ms.to_int64()
   let slot = self.capability.bootstrap_slot()
-  match self.relay_dial(w, host, port, slot, timeout_ms) {
-    Err(RuntimeError::NotFound(_)) => ()
-    result => return result
-  }
-  match self.relay_listen(w, host, port, slot, timeout_ms.min(3000), share_bootstrap_listener, fn() { () }) {
-    Err(RuntimeError::Closed) | Err(RuntimeError::Network(_)) => self.relay_dial(w, host, port, slot, timeout_ms)
+  match self.relay_dial(w, host, port, slot, deadline) {
+    Err(RuntimeError::NotFound(_)) => self.bootstrap_after_miss(w, host, port, slot, deadline)
     result => result
   }
+}
+
+fn ShareHost::bootstrap_after_miss(
+  self : ShareHost, w : World, host : String, port : Int, slot : Bytes, deadline : Int64,
+) -> Result[Bytes, RuntimeError] {
+  let key = share_bootstrap_key(host, port, slot)
+  let mut delay = 5L
+  while monotonic_ms() < deadline {
+    match share_claim_listener(share_bootstrap_listener, key) {
+      None => {
+        let listen_until = deadline.min(monotonic_ms() + 3000L)
+        let opened = self.relay_open(w, host, port, slot, listen_until, seep::MeetRole::Listen, fn() { () })
+        share_release_listener(share_bootstrap_listener)
+        // A listener in another process may have replaced ours.
+        match opened {
+          Err(RuntimeError::Closed) | Err(RuntimeError::Network(_)) =>
+          return self.relay_dial(w, host, port, slot, deadline)
+          result => return result
+        }
+      }
+      Some(owner) => {
+        if owner != key { return Err(seep_err(seep::SeepError::Limit)) }
+        sleep_ms(w, delay.min((deadline - monotonic_ms()).max(0L)).to_int())
+        delay = (delay * 2L).min(20L)
+        match self.relay_dial(w, host, port, slot, deadline) {
+          Err(RuntimeError::NotFound(_)) => ()
+          result => return result
+        }
+      }
+    }
+  }
+  Err(RuntimeError::Network("share relay timeout"))
 }
 
 ///| Use the one process-wide temporary listener for an already authenticated
@@ -75,13 +109,17 @@ pub fn ShareHost::relay_callback_listen(
   self : ShareHost, w : World, host : String, port : Int, advertise : (Bytes) -> Unit, timeout_ms : Int = 3000,
 ) -> Result[Bytes, RuntimeError] {
   let slot = random_bytes_exact(32)?
-  self.relay_listen(w, host, port, slot, timeout_ms, share_callback_listener, fn() { advertise(slot) })
+  if !share_take_listener(share_callback_listener) { return Err(seep_err(seep::SeepError::Limit)) }
+  let deadline = monotonic_ms() + timeout_ms.to_int64()
+  let opened = self.relay_open(w, host, port, slot, deadline, seep::MeetRole::Listen, fn() { advertise(slot) })
+  share_release_listener(share_callback_listener)
+  opened
 }
 
 pub fn ShareHost::relay_callback_dial(
   self : ShareHost, w : World, host : String, port : Int, slot : Bytes, timeout_ms : Int = 3000,
 ) -> Result[Bytes, RuntimeError] {
-  self.relay_dial(w, host, port, slot, timeout_ms)
+  self.relay_dial(w, host, port, slot, monotonic_ms() + timeout_ms.to_int64())
 }
 
 ///| Encode a LAN announcement using the current five-minute privacy tag.

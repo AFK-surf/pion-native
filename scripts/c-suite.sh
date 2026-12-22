@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds and runs every package's standalone C11 test (`packages/<pkg>/native/pion_<pkg>_test.c`)
-# three ways, all in parallel: `-O2 -Wall -Wextra -Werror`, ASan+UBSan
+# three ways, bounding compilation only: `-O2 -Wall -Wextra -Werror`, ASan+UBSan
 # (`-fno-sanitize-recover=undefined`) and TSan. Exits non-zero if any build or run fails and
 # prints the log of each failure.
 #
@@ -8,7 +8,7 @@
 #
 # libopus and libzstd are found with pkg-config (Linux) or under `brew --prefix` (macOS). On Linux, TSan runs
 # under `setarch -R` when available (high mmap ASLR entropy breaks TSan's shadow mapping).
-# Binaries and logs live in a fresh temporary directory, removed on success.
+# Binaries and logs live in a fresh temporary directory, removed on exit.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -16,7 +16,78 @@ CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
 PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu"}
 
+trap 'wait; rm -rf "$WORK"' EXIT
+trap 'exit 1' HUP INT TERM
 OS=$(uname -s)
+JOBS=${C_SUITE_JOBS:-}
+if [ -z "$JOBS" ]; then
+  case "$OS" in
+    Darwin) JOBS=$(sysctl -n hw.ncpu || echo 4) ;;
+    *) JOBS=$(nproc || echo 4) ;;
+  esac
+fi
+case "$JOBS" in
+  0*|*[!0-9]*|'') echo "expected a positive C_SUITE_JOBS" >&2; exit 2 ;;
+esac
+
+# Only the parent consumes tokens. Issue the first JOBS lazily so even a
+# very large override cannot fill the pipe before the first reader starts.
+mkfifo "$WORK/slots"
+exec 3<>"$WORK/slots"
+
+# Tests can spend most of their time waiting on I/O or timers. Return the
+# compiler slot before running them and keep their PIDs for the final join.
+release_slot() {
+  if [ "${slot_released:-1}" = 0 ]; then
+    slot_released=1
+    echo >&3
+    exec 3>&-
+  fi
+}
+
+submit() {
+  if [ "$JOBS" -gt 0 ]; then
+    JOBS=$((JOBS - 1))
+  else
+    read -r _ <&3
+  fi
+  (
+    slot_released=0
+    trap 'release_slot' EXIT
+    "$@"
+  ) &
+  pids="$pids $!"
+}
+
+join_jobs() {
+  for pid in $1; do
+    wait "$pid" || rc=1
+  done
+}
+
+# Each piece has its own diagnostics. Report the original single gate
+# only once all its workers have finished.
+piece() {
+  part=$1
+  shift
+  if ! "$@" >"$part.log" 2>&1; then
+    touch "$part.error"
+  fi
+}
+
+summarize() {
+  if ls "$1".*.error >/dev/null 2>&1; then
+    echo "FAIL $2" >"$1.failed"
+    cat "$1.failed"
+    for err in "$1".*.error; do
+      echo "== ${err##*/}"
+      cat "${err%.error}.log"
+    done >"$1.log"
+  else
+    echo "ok   $2: $3"
+  fi
+}
+
 if [ "$OS" = Darwin ]; then
   BREW=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
   OPUS_FLAGS="-I$BREW/include -L$BREW/lib -lopus"
@@ -83,17 +154,22 @@ run_one() { # pkg variant flags...
   bin="$WORK/${pkg}_$variant"
   log="$bin.log"
   src="$ROOT/packages/$pkg/native"
-  extra=""
-  for f in $(srcs_for "$pkg"); do
-    extra="$extra $src/$f"
-  done
+  if [ "$pkg" = gpu ] && [ "$OS" = Darwin ]; then
+    set -- "$@" "$bin.core.o" "$bin.metal.o"
+  else
+    set -- "$@" "$src/pion_$pkg.c"
+    for f in $(srcs_for "$pkg"); do
+      set -- "$@" "$src/$f"
+    done
+  fi
   runner=""
   if [ "$variant" = tsan ]; then
     runner=$TSAN_RUN
   fi
   # shellcheck disable=SC2046 # word-split flag lists on purpose
-  if $CC -std=c11 "$@" -Wall -Wextra -Werror $(defs_for "$pkg") "$src/pion_$pkg.c" $extra "$src/pion_${pkg}_test.c" \
-    $(libs_for "$pkg") -o "$bin" >"$log" 2>&1 && $runner "$bin" >>"$log" 2>&1; then
+  if $CC -std=c11 "$@" -Wall -Wextra -Werror $(defs_for "$pkg") "$src/pion_${pkg}_test.c" \
+    $(libs_for "$pkg") -o "$bin" >"$log" 2>&1 &&
+    release_slot && $runner "$bin" >>"$log" 2>&1; then
     echo "ok   $pkg $variant: $(tail -n 1 "$log")"
   else
     echo "FAIL $pkg $variant" >"$bin.failed"
@@ -107,40 +183,63 @@ run_one() { # pkg variant flags...
 # built with `-DPION_SQLITE_EXTERNAL` must define no symbol, and the bridge runs against a copy the
 # "host" provides (that object) and against the system library. conflict: two copies in one link
 # must fail, which is what the external mode exists to avoid.
-sqlite_link_modes() {
-  bin="$WORK/sqlite_link"
-  log="$bin.log"
+sqlite_compile() {
   src="$ROOT/packages/sqlite/native"
   defs="-DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5 -DSQLITE_TEMP_STORE=3 -DHAVE_USLEEP=1"
+  strict="-std=c11 -O2 -Wall -Wextra -Werror"
+  case "$1" in
+    copy) $CC -std=c11 -O0 -w $defs -c "$src/pion_sqlite_amalgamation.c" -o "$sql.copy.o" ;;
+    ext)
+      $CC $strict -DPION_SQLITE_BUNDLED -DPION_SQLITE_EXTERNAL -c "$src/pion_sqlite_amalgamation.c" -o "$sql.ext.o" || return 1
+      nm "$sql.ext.o" >"$sql.symbols" || return 1
+      if grep -q sqlite3_ "$sql.symbols"; then
+        echo "external unit defines sqlite3_ symbols"; return 1
+      fi ;;
+    bridge) $CC $strict -DPION_SQLITE_BUNDLED -c "$src/pion_sqlite.c" -o "$sql.bridge.o" ;;
+    bridge_ext) $CC $strict -DPION_SQLITE_BUNDLED -DPION_SQLITE_EXTERNAL -c "$src/pion_sqlite.c" -o "$sql.bridge_ext.o" ;;
+    test) $CC $strict -c "$src/pion_sqlite_test.c" -o "$sql.test.o" ;;
+  esac
+}
+
+sqlite_link() {
+  bin="$sql.$1"
   extra="-lm -lpthread"
   if [ "$OS" != Darwin ]; then
     extra="$extra -ldl"
   fi
-  strict="-std=c11 -O2 -Wall -Wextra -Werror"
-  # shellcheck disable=SC2086 # word-split flag lists on purpose
-  if {
-    $CC -std=c11 -O0 -w $defs -c "$src/pion_sqlite_amalgamation.c" -o "$bin.copy.o" &&
-      $CC $strict -DPION_SQLITE_BUNDLED -DPION_SQLITE_EXTERNAL -c "$src/pion_sqlite_amalgamation.c" -o "$bin.ext.o" &&
-      if nm "$bin.ext.o" 2>/dev/null | grep -q sqlite3_; then echo "external unit defines sqlite3_ symbols"; false; fi &&
-      $CC $strict -DPION_SQLITE_BUNDLED -c "$src/pion_sqlite.c" -o "$bin.bridge.o" &&
-      $CC $strict -DPION_SQLITE_BUNDLED -DPION_SQLITE_EXTERNAL -c "$src/pion_sqlite.c" -o "$bin.bridge_ext.o" &&
-      $CC $strict -c "$src/pion_sqlite_test.c" -o "$bin.test.o" &&
-      echo "== embedded" && $CC "$bin.bridge.o" "$bin.test.o" "$bin.copy.o" $extra -o "$bin.embedded" &&
-      "$bin.embedded" &&
-      echo "== external, host copy" && $CC "$bin.bridge_ext.o" "$bin.ext.o" "$bin.test.o" "$bin.copy.o" $extra -o "$bin.external" &&
-      "$bin.external" &&
-      echo "== external, system library" && $CC "$bin.bridge_ext.o" "$bin.ext.o" "$bin.test.o" -lsqlite3 $extra -o "$bin.external_sys" &&
-      "$bin.external_sys" &&
-      echo "== conflict" && if $CC "$bin.bridge.o" "$bin.test.o" "$bin.copy.o" "$bin.copy.o" $extra -o "$bin.dup" 2>"$bin.dup.log"; then
-        echo "two SQLite copies linked without a duplicate-symbol error"; false
-      else
-        grep -c sqlite3_ "$bin.dup.log" | sed 's/^/duplicate-symbol lines: /'
+  case "$1" in
+    embedded) set -- "$sql.bridge.o" "$sql.test.o" "$sql.copy.o" ;;
+    external) set -- "$sql.bridge_ext.o" "$sql.ext.o" "$sql.test.o" "$sql.copy.o" ;;
+    external_sys) set -- "$sql.bridge_ext.o" "$sql.ext.o" "$sql.test.o" -lsqlite3 ;;
+    conflict)
+      if $CC "$sql.bridge.o" "$sql.test.o" "$sql.copy.o" "$sql.copy.o" $extra -o "$bin" 2>"$sql.dup.log"; then
+        echo "two SQLite copies linked without a duplicate-symbol error"; return 1
       fi
-  } >"$log" 2>&1; then
-    echo "ok   sqlite link-modes: embedded + external (host copy, system) + conflict refused"
+      grep -q sqlite3_ "$sql.dup.log" || { cat "$sql.dup.log"; return 1; }
+      return 0 ;;
+  esac
+  $CC "$@" $extra -o "$bin" && release_slot && "$bin"
+}
+
+gpu_objects() {
+  bin="$WORK/gpu_$1"
+  shift
+  src="$ROOT/packages/gpu/native"
+  set -- -std=c11 "$@" -Wall -Wextra -Werror -DPION_GPU_TESTING
+  submit piece "$bin.core" $CC "$@" -c "$src/pion_gpu.c" -o "$bin.core.o"
+  submit piece "$bin.metal" $CC "$@" -fobjc-arc -c "$src/pion_gpu_metal.m" -o "$bin.metal.o"
+}
+
+gpu_tests() {
+  bin="$WORK/gpu_$1"
+  if [ -f "$bin.core.error" ] || [ -f "$bin.metal.error" ]; then
+    echo "FAIL gpu $1" >"$bin.failed"
+    echo "FAIL gpu host-$1" >"$WORK/gpu_host_$1.failed"
+    cat "$bin.core.log" "$bin.metal.log" >"$bin.log"
+    cp "$bin.log" "$WORK/gpu_host_$1.log"
   else
-    echo "FAIL sqlite link-modes" >"$bin.failed"
-    echo "FAIL sqlite link-modes"
+    submit run_one gpu "$@"
+    submit gpu_host_variant "$@"
   fi
 }
 
@@ -154,8 +253,9 @@ gpu_host_variant() { # variant flags...
   log="$bin.log"
   src="$ROOT/packages/gpu/native"
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
-  if $CC -std=c11 "$@" -Wall -Wextra -Werror -DPION_GPU_TESTING "$src/pion_gpu.c" "$src/pion_gpu_metal.m" \
-    "$src/pion_gpu_host_test.m" $GPU_FLAGS -framework IOSurface -lpthread -o "$bin" >"$log" 2>&1 && "$bin" >>"$log" 2>&1; then
+  if $CC -std=c11 "$@" -Wall -Wextra -Werror -DPION_GPU_TESTING "$WORK/gpu_$variant.core.o" "$WORK/gpu_$variant.metal.o" \
+    "$src/pion_gpu_host_test.m" $GPU_FLAGS -framework IOSurface -lpthread -o "$bin" >"$log" 2>&1 &&
+    release_slot && "$bin" >>"$log" 2>&1; then
     echo "ok   gpu host-$variant: $(tail -n 1 "$log")"
   else
     echo "FAIL gpu host-$variant" >"$bin.failed"
@@ -180,7 +280,7 @@ gpu_host_only() {
       $CC -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_HOST_ONLY -fobjc-arc \
         "$bin.core.o" "$bin.metal.o" "$src/pion_gpu_host_test.m" -framework Metal -framework Foundation \
         -framework IOSurface -lpthread -o "$bin" &&
-      "$bin"
+      release_slot && "$bin"
   } >"$log" 2>&1; then
     echo "ok   gpu host-only: $(tail -n 1 "$log") (0 forbidden symbols/strings)"
   else
@@ -209,75 +309,108 @@ ios_sdk_compile() {
     return
   fi
   ios_cc=$(xcrun --sdk iphonesimulator -f clang)
-  if (
-    count=0
-    for pkg in $PKGS; do
-      case "$pkg" in
-        fs_ops|audio_loopback|keyring|netwatch|sqlite|udp|win_ops|gpu)
-          src="$ROOT/packages/$pkg/native/pion_$pkg.c"
-          "$ios_cc" -isysroot "$sim_sdk" -target arm64-apple-ios16.0-simulator -std=c11 -O2 -Wall -Wextra -Werror -c "$src" -o "$bin.${pkg}.sim.o" || exit 1
-          "$ios_cc" -isysroot "$ios_sdk" -target arm64-apple-ios16.0 -std=c11 -O2 -Wall -Wextra -Werror -c "$src" -o "$bin.${pkg}.ios.o" || exit 1
-          count=$((count + 1))
-          if [ "$pkg" = gpu ]; then
-            msrc="$ROOT/packages/gpu/native/pion_gpu_metal.m"
-            "$ios_cc" -isysroot "$sim_sdk" -target arm64-apple-ios16.0-simulator -fobjc-arc -O2 -Wall -Wextra -Werror -c "$msrc" -o "$bin.gpu_metal.sim.o" || exit 1
-            "$ios_cc" -isysroot "$ios_sdk" -target arm64-apple-ios16.0 -fobjc-arc -O2 -Wall -Wextra -Werror -c "$msrc" -o "$bin.gpu_metal.ios.o" || exit 1
-            count=$((count + 1))
-          fi
-          ;;
-      esac
-    done
-    echo "compiled $count source(s) x 2 iOS SDKs"
-  ) >"$log" 2>&1; then
-    echo "ok   ios-sdk compile: $(tail -n 1 "$log")"
-  else
-    echo "FAIL ios-sdk compile" >"$bin.failed"
-    echo "FAIL ios-sdk compile"
+  ios_count=0
+  if has gpu; then
+    ios_source gpu_metal "$ROOT/packages/gpu/native/pion_gpu_metal.m" -fobjc-arc
   fi
+  for pkg in $PKGS; do
+    case "$pkg" in
+      fs_ops|audio_loopback|keyring|netwatch|sqlite|udp|win_ops|gpu)
+        ios_source "$pkg" "$ROOT/packages/$pkg/native/pion_$pkg.c" -std=c11 ;;
+    esac
+  done
+}
+
+ios_source() {
+  ios_count=$((ios_count + 1))
+  submit piece "$bin.$1.sim" "$ios_cc" -isysroot "$sim_sdk" -target arm64-apple-ios16.0-simulator "$3" -O2 -Wall -Wextra -Werror -c "$2" -o "$bin.$1.sim.o"
+  submit piece "$bin.$1.ios" "$ios_cc" -isysroot "$ios_sdk" -target arm64-apple-ios16.0 "$3" -O2 -Wall -Wextra -Werror -c "$2" -o "$bin.$1.ios.o"
+}
+
+has() {
+  case " $PKGS " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+variants() {
+  "$@" tsan -O1 -g -fsanitize=thread
+  "$@" asan -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined
+  "$@" o2 -O2
 }
 
 T0=$(date +%s)
+rc=0
 pids=""
-for pkg in $PKGS; do
-  run_one "$pkg" o2 -O2 &
-  pids="$pids $!"
-  run_one "$pkg" asan -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined &
-  pids="$pids $!"
-  run_one "$pkg" tsan -O1 -g -fsanitize=thread &
-  pids="$pids $!"
-done
-case " $PKGS " in
-  *" sqlite "*)
-    sqlite_link_modes &
-    pids="$pids $!"
-    ;;
-esac
-if [ "$OS" = Darwin ]; then
-  ios_sdk_compile &
-  pids="$pids $!"
-  case " $PKGS " in
-    *" gpu "*)
-      gpu_host_variant o2 -O2 &
-      pids="$pids $!"
-      gpu_host_variant asan -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined &
-      pids="$pids $!"
-      gpu_host_variant tsan -O1 -g -fsanitize=thread &
-      pids="$pids $!"
-      gpu_host_only &
-      pids="$pids $!"
-      ;;
-  esac
+sql="$WORK/sqlite_link"
+# Collect prerequisite PIDs separately so linking never waits for tests.
+if has sqlite; then
+  submit run_one sqlite tsan -O1 -g -fsanitize=thread
 fi
-for p in $pids; do
-  wait "$p"
+# Start the fsync-heavy file backend early so it overlaps later builds.
+if [ "$OS" != Darwin ] && has keyring; then
+  variants submit run_one keyring
+fi
+if has sqlite; then
+  tests=$pids
+  pids=""
+  for obj in copy ext bridge bridge_ext test; do
+    submit piece "$sql.$obj" sqlite_compile "$obj"
+  done
+  sql_objs=$pids
+  pids=$tests
+fi
+if has gpu; then
+  if [ "$OS" = Darwin ]; then
+    tests=$pids
+    pids=""
+    variants gpu_objects
+    gpu_objs=$pids
+    pids=$tests
+    submit gpu_host_only
+  else
+    variants submit run_one gpu
+  fi
+fi
+if has sqlite; then
+  submit run_one sqlite asan -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined
+  submit run_one sqlite o2 -O2
+  join_jobs "$sql_objs"
+  if ! ls "$sql".*.error >/dev/null 2>&1; then
+    for mode in embedded external external_sys conflict; do
+      submit piece "$sql.$mode" sqlite_link "$mode"
+    done
+  fi
+fi
+if [ "$OS" = Darwin ] && has gpu; then
+  join_jobs "$gpu_objs"
+  variants gpu_tests
+fi
+for pkg in $PKGS; do
+  case "$pkg" in
+    sqlite|gpu) continue ;;
+    keyring) if [ "$OS" != Darwin ]; then continue; fi ;;
+  esac
+  variants submit run_one "$pkg"
 done
+# Compile-only checks can overlap the final native test runs.
+if [ "$OS" = Darwin ]; then
+  ios_sdk_compile
+fi
+join_jobs "$pids"
+if has sqlite; then
+  summarize "$sql" "sqlite link-modes" "embedded + external (host copy, system) + conflict refused"
+fi
+if [ -n "${ios_count:-}" ]; then
+  summarize "$WORK/ios_sdk" "ios-sdk compile" "compiled $ios_count source(s) x 2 iOS SDKs"
+fi
 echo "C suite: $(( $(date +%s) - T0 ))s"
 if ls "$WORK"/*.failed >/dev/null 2>&1; then
   for f in "$WORK"/*.failed; do
     echo "==== $(cat "$f") ===="
     cat "${f%.failed}.log"
   done
-  rm -rf "$WORK"
   exit 1
 fi
-rm -rf "$WORK"
+exit "$rc"

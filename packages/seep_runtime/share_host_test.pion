@@ -696,3 +696,85 @@ test "share host send_offer defers exhausted peers without disconnecting them" (
   cleanup_root(root_b)
   cleanup_root(root_c)
 }
+
+fn run_share_tls_close(w : World, split : Bool, truncated : Bool, partial_header : Bool = false) -> Unit {
+  let root_a = make_temp_root("share-close-a")
+  let root_b = make_temp_root("share-close-b")
+  let link = match seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), rand_bytes(32)) {
+    Ok(cap) => cap.encode_link()
+    Err(_) => panic("share link")
+  }
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, listener)
+  let prefix : Channel[ImmBytes] = Channel::new(1)
+  let batch : Channel[ImmBytes] = Channel::new(1)
+  let payload = "final offer".to_bytes().to_imm()
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(link) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_a))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Main))
+      let fd = tcp_accept(w, listener)
+      tcp_close(w, listener)
+      let conn = share_result(host.open_transport(w, .DirectTcp(fd), false, None, monotonic_ms() + 5000L))
+      let _ = share_result(conn.authenticate(w, cap))
+      guard conn.tls is Server(server) else { panic("TLS server") }
+      let header : Array[Byte] = [share_protocol_offer.to_byte()]
+      write_u32_be_buf(header, payload.to_bytes().length())
+      let packet = arr_to_bytes(header).concat(payload.to_bytes())
+      let cut = if split { 7 } else { 0 }
+      let end = if truncated { if partial_header { 2 } else { 7 } } else { packet.length() }
+      if split {
+        guard server.write(packet.slice(0, cut)) is Ok(first) else { panic("TLS prefix") }
+        let _ = prefix.send(first.to_imm())
+      }
+      guard server.write(packet.slice(cut, end)) is Ok(last) else { panic("TLS app data") }
+      // One feed must see both records regardless of TCP segmentation.
+      let _ = batch.send(last.concat(server.close()).to_imm())
+      conn.close(w, send_alert=false)
+    })
+    let _ = spawn(s, fn() {
+      guard seep::ShareCapability::decode_link(link) is Ok(cap) else { panic("cap") }
+      let store = share_result(FileStorage::open(root_b))
+      let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Guest))
+      let fd = tcp_connect(w, "127.0.0.1", port)
+      let conn = share_result(host.open_transport(w, .DirectTcp(fd), true, None, monotonic_ms() + 5000L))
+      let _ = share_result(conn.authenticate(w, cap))
+      if split {
+        guard prefix.recv() is Some(first) else { panic("TLS prefix") }
+        conn.io.pending_app = first.to_bytes()
+        share_result(conn.read_tls(w))
+      }
+      guard batch.recv() is Some(last) else { panic("TLS close batch") }
+      conn.io.pending_app = last.to_bytes()
+      let received = conn.read_packet_idle(w)
+      let eof = if received.is_ok() { conn.read_packet_idle(w) } else { received }
+      conn.close(w, send_alert=false)
+      if truncated {
+        expect(received is Err(RuntimeError::Seep(seep::SeepError::InvalidFrame)), "reject truncated packet at TLS EOF")
+      } else {
+        expect(received is Ok(Some((tag, data))) && tag == share_protocol_offer && data == payload.to_bytes(),
+          "deliver authenticated offer before TLS EOF")
+        expect(eof is Err(RuntimeError::Closed), "report EOF after delivering the offer")
+      }
+    })
+  })
+  cleanup_root(root_a)
+  cleanup_root(root_b)
+}
+
+test "share TLS close delivers a complete offer" (w : World) {
+  run_share_tls_close(w, false, false)
+}
+
+test "share TLS close delivers an offer split across feeds" (w : World) {
+  run_share_tls_close(w, true, false)
+}
+
+test "share TLS close rejects a truncated body" (w : World) {
+  run_share_tls_close(w, false, true)
+}
+
+test "share TLS close rejects a truncated header" (w : World) {
+  run_share_tls_close(w, false, true, partial_header=true)
+}

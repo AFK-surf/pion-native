@@ -21,6 +21,7 @@ struct ShareConnection {
   expected : Option[Bytes]
   mut peer : Option[Bytes]
   mut pending : Bytes
+  mut read_eof : Bool
   mut offer_pending : Bool
   mut closed : Bool
 }
@@ -88,7 +89,10 @@ fn ShareConnection::consume_outputs(
         self.peer = Some(peer)
       }
       AppData(bytes) => self.pending = self.pending.concat(bytes)
-      PeerClosed => return Err(RuntimeError::Closed)
+      PeerClosed => {
+        self.read_eof = true
+        return Ok(())
+      }
     }
     i = i + 1
   }
@@ -96,6 +100,7 @@ fn ShareConnection::consume_outputs(
 }
 
 fn ShareConnection::read_tls(self : ShareConnection, w : World) -> Result[Unit, RuntimeError] {
+  if self.read_eof { return Err(RuntimeError::Closed) }
   let bytes = pairing_io_read_app(w, self.io)?
   let result = match self.tls {
     Client(client) => client.feed(bytes)
@@ -105,11 +110,17 @@ fn ShareConnection::read_tls(self : ShareConnection, w : World) -> Result[Unit, 
   self.consume_outputs(w, outputs)
 }
 
-fn ShareConnection::read_exact(self : ShareConnection, w : World, size : Int) -> Result[Bytes, RuntimeError] {
+fn ShareConnection::read_exact(
+  self : ShareConnection, w : World, size : Int, allow_eof : Bool = true,
+) -> Result[Bytes, RuntimeError] {
   let out = StringBuilder::with_capacity(size)
   let mut left = size
   while left > 0 {
     if self.pending.length() == 0 {
+      if self.read_eof {
+        if allow_eof && left == size { return Err(RuntimeError::Closed) }
+        return Err(seep_err(seep::SeepError::InvalidFrame))
+      }
       self.read_tls(w)?
       continue
     }
@@ -137,11 +148,11 @@ fn ShareConnection::read_packet(self : ShareConnection, w : World) -> Result[(In
   if (tag != share_protocol_offer && tag != share_protocol_frame) || length < 0 || length > limit {
     return Err(seep_err(seep::SeepError::InvalidFrame))
   }
-  Ok((tag, self.read_exact(w, length)?))
+  Ok((tag, self.read_exact(w, length, allow_eof=false)?))
 }
 
 fn ShareConnection::read_packet_idle(self : ShareConnection, w : World) -> Result[Option[(Int, Bytes)], RuntimeError] {
-  while self.pending.length() == 0 {
+  while self.pending.length() == 0 && !self.read_eof {
     let chunk = match pairing_io_read_app_until(w, self.io, self.io.deadline_ms) {
       Ok(Some(bytes)) => bytes
       Ok(None) | Err(RuntimeError::Network("pairing timeout")) => return Ok(None)
@@ -468,7 +479,7 @@ fn ShareHost::open_transport(
     handshake_ms: ms, confirmation_ms: ms, welcome_ms: ms, expires_ms: Some(deadline), cancel: None,
   })?
   io.cancel = cancel
-  Ok(ShareConnection::{io, tls, identity: self.identity, expected, peer: None, pending: Bytes::new(0), offer_pending: false, closed: false})
+  Ok(ShareConnection::{io, tls, identity: self.identity, expected, peer: None, pending: Bytes::new(0), read_eof: false, offer_pending: false, closed: false})
 }
 
 fn ShareHost::finish_peer(self : ShareHost, w : World, connection : ShareConnection) -> Result[Bytes, RuntimeError] {

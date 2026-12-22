@@ -7,6 +7,7 @@
 // can neither forge nor read it, and every use after `close` returns `NetwatchError::BadHandle`.
 
 extern "C" fn pion_netwatch_snapshot(out : Ptr, cap : Int64) -> Int64
+extern "C" fn pion_netwatch_detailed_snapshot(out : Ptr, cap : Int64) -> Int64
 extern "C" fn pion_netwatch_default_route(out : Ptr, cap : Int64) -> Int
 extern "C" fn pion_netwatch_monitor_open() -> Int64
 extern "C" fn pion_netwatch_monitor_poll(mon : Int64, timeout_ms : Int) -> Int
@@ -26,6 +27,7 @@ extern "C" fn pion_netwatch_route_parse_addrs(
 extern "C" fn pion_netwatch_parse_ip_route(text : Ptr, len : Int64, name_off : Ptr, name_len : Ptr) -> Int
 extern "C" fn pion_netwatch_platform() -> Int
 extern "C" fn pion_netwatch_is_interesting_interface(name : Ptr, len : Int64) -> Int
+extern "C" fn pion_netwatch_is_physical_interface(name : Ptr, len : Int64) -> Int
 extern "C" fn pion_netwatch_monotonic_ns() -> Int64
 extern "C" fn pion_netwatch_strerror(code : Int, out_len : Ptr) -> Ptr
 extern "C" fn pion_netwatch_free(ptr : Ptr) -> Unit
@@ -44,6 +46,7 @@ let E_OS_BASE : Int = -1000
 
 let HEADER_SIZE : Int = 56
 let IFACE_SIZE : Int = 32
+let DETAILED_IFACE_SIZE : Int = 48
 let ADDR_SIZE : Int = 32
 let ROUTE_SIZE : Int = 40
 let ROUTE_NAME_MAX : Int = 256
@@ -723,6 +726,108 @@ pub fn is_interesting_interface(name : String) -> Bool {
   rc != 0
 }
 
+/// Tri-state physical hardware interface classification:
+/// - `Some(true)`: physical hardware NIC (Linux `/sys/class/net/<if>/device`, macOS `enN` +
+///   `IFT_ETHER`, Windows `MIB_IF_ROW2.HardwareInterface`);
+/// - `Some(false)`: virtual, loopback, tunnel or non-physical interface;
+/// - `None`: platform cannot determine (Android, iOS, BSD, restricted sysfs) or invalid name.
+pub fn is_physical_interface(name : String) -> Option[Bool] {
+  let b = name.to_bytes()
+  let rc = pion_netwatch_is_physical_interface(bytes_data_ptr(b), b.length().to_int64())
+  let _ = b.length()
+  if rc == 1 {
+    Some(true)
+  } else if rc == 0 {
+    Some(false)
+  } else {
+    None
+  }
+}
+
+/// Extended interface metadata returned by `detailed_snapshot()`. Keeps `Interface` unchanged for
+/// backwards compatibility while adding tri-state physical hardware classification and per-family
+/// interface indices (distinct on Windows).
+pub struct DetailedInterface {
+  /// Base interface snapshot (same fields as in `NetworkState`).
+  pub iface : Interface
+  /// `Some(true)` physical hardware NIC, `Some(false)` virtual/non-physical, `None` unknown.
+  pub is_physical : Option[Bool]
+  /// IPv4 interface index (Windows: `IP_ADAPTER_ADDRESSES::IfIndex`, 0 if none; POSIX: `iface.index`).
+  pub ipv4_index : Int
+  /// IPv6 interface index (Windows: `IP_ADAPTER_ADDRESSES::Ipv6IfIndex`, 0 if none; POSIX: `iface.index`).
+  pub ipv6_index : Int
+}
+
+/// Extended network snapshot returned by `detailed_snapshot()`.
+pub struct DetailedSnapshot {
+  /// Base network state (100% compatible with `snapshot()`).
+  pub state : NetworkState
+  /// Per-interface extended metadata in the same order as `state.interfaces`.
+  pub interfaces : Array[DetailedInterface]
+}
+
+/// Looks up a `DetailedInterface` by name.
+pub fn DetailedSnapshot::interface(self : DetailedSnapshot, name : String) -> Option[DetailedInterface] {
+  for i in 0..<self.interfaces.length() {
+    if self.interfaces[i].iface.name == name {
+      return Some(self.interfaces[i])
+    }
+  }
+  None
+}
+
+fn insert_sorted_unique(a : Array[IpAddr], ip : IpAddr) -> Unit {
+  for i in 0..<a.length() {
+    if a[i] == ip {
+      return
+    }
+  }
+  insert_sorted(a, ip)
+}
+
+/// Filters a `DetailedSnapshot` for routable private / ULA LAN addresses (RFC 1918 IPv4 and
+/// RFC 4193 IPv6 `fc00::/7`), excluding interfaces that are down, loopback or point-to-point, and
+/// excluding loopback, link-local, multicast, unspecified, deprecated, temporary, tentative and
+/// duplicated addresses.
+///
+/// When `physical_only` is `true` (default), interfaces classified as non-physical
+/// (`is_physical == Some(false)`) are excluded; interfaces where the platform cannot classify
+/// hardware (`is_physical == None`, e.g. Android/iOS) are retained.
+///
+/// Results are deduplicated and sorted by `IpAddr::compare` (IPv4 first, then IPv6).
+pub fn lan_addrs(snap : DetailedSnapshot, physical_only : Bool = true) -> Array[IpAddr] {
+  let out : Array[IpAddr] = []
+  for i in 0..<snap.interfaces.length() {
+    let d = snap.interfaces[i]
+    let f = d.iface
+    if !f.is_up() || f.is_loopback() || f.is_point_to_point() {
+      continue
+    }
+    if physical_only {
+      match d.is_physical {
+        Some(false) => continue
+        _ => ()
+      }
+    }
+    for k in 0..<f.addrs.length() {
+      let net = f.addrs[k]
+      if net.flags.deprecated || net.flags.temporary || net.flags.tentative || net.flags.duplicated {
+        continue
+      }
+      let ip = net.addr
+      if !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast() && !ip.is_unspecified() && ip.is_private() {
+        insert_sorted_unique(out, ip)
+      }
+    }
+  }
+  out
+}
+
+/// Method wrapper for `lan_addrs(self, physical_only)`.
+pub fn DetailedSnapshot::lan_addrs(self : DetailedSnapshot, physical_only : Bool = true) -> Array[IpAddr] {
+  lan_addrs(self, physical_only)
+}
+
 /// The machine's local IP addresses (upstream `LocalAddresses`), each list sorted.
 #derive(Eq)
 pub struct LocalAddresses {
@@ -1143,6 +1248,79 @@ fn decode_snapshot(b : Bytes) -> NetworkState {
     ifaces.push(Interface::{ name, index, flags, mac, addrs })
   }
   NetworkState::from_interfaces(ifaces, decode_route(b, 8, dname))
+}
+
+fn decode_detailed_snapshot(b : Bytes) -> DetailedSnapshot {
+  let n = b.read_i32_le(4)
+  let dlen = b.read_i32_le(8 + 32)
+  let mut off = HEADER_SIZE
+  let dname = b.slice(off, off + dlen).to_string()
+  off = off + pad8(dlen)
+  let ifaces : Array[Interface] = []
+  let detailed : Array[DetailedInterface] = []
+  for _ in 0..<n {
+    let index = b.read_i32_le(off)
+    let flags = b.read_i32_le(off + 4)
+    let nlen = b.read_i32_le(off + 8)
+    let na = b.read_i32_le(off + 12)
+    let mac = if b.read_i32_le(off + 16) != 0 {
+      let mut m = 0L
+      for k in 0..<6 {
+        m = (m << 8) | (b[off + 20 + k].to_int() & 0xFF).to_int64()
+      }
+      Some(m)
+    } else {
+      None
+    }
+    let phys_raw = b.read_i32_le(off + 32)
+    let is_physical = if phys_raw == 1 {
+      Some(true)
+    } else if phys_raw == 0 {
+      Some(false)
+    } else {
+      None
+    }
+    let ipv4_index = b.read_i32_le(off + 36)
+    let ipv6_index = b.read_i32_le(off + 40)
+    off = off + DETAILED_IFACE_SIZE
+    let name = b.slice(off, off + nlen).to_string()
+    off = off + pad8(nlen)
+    let addrs : Array[IpNet] = []
+    for _ in 0..<na {
+      let fam = b.read_i32_le(off)
+      let ip = ip_from_parts(fam, b.read_i64_le(off + 8), b.read_i64_le(off + 16))
+      let prefix = b.read_i32_le(off + 4)
+      if fam == 4 {
+        addrs.push(IpNet::v4(ip, prefix))
+      } else {
+        addrs.push(IpNet::v6(ip, prefix, b.read_i32_le(off + 24), flags6_from_bits(b.read_i32_le(off + 28))))
+      }
+      off = off + ADDR_SIZE
+    }
+    let iface = Interface::{ name, index, flags, mac, addrs }
+    ifaces.push(iface)
+    detailed.push(DetailedInterface::{ iface, is_physical, ipv4_index, ipv6_index })
+  }
+  DetailedSnapshot::{ state: NetworkState::from_interfaces(ifaces, decode_route(b, 8, dname)), interfaces: detailed }
+}
+
+/// Returns an extended snapshot with tri-state physical hardware classification and per-family
+/// interface indices (`ipv4_index`, `ipv6_index`) alongside the standard `NetworkState`.
+pub fn detailed_snapshot() -> Result[DetailedSnapshot, NetwatchError] {
+  let mut cap = 4096
+  while true {
+    let buf = Bytes::new(cap)
+    let n = pion_netwatch_detailed_snapshot(bytes_data_ptr(buf), cap.to_int64())
+    let _ = buf.length()
+    if n < 0L {
+      return Err(error_from_status(n.to_int()))
+    }
+    if n <= cap.to_int64() {
+      return Ok(decode_detailed_snapshot(buf))
+    }
+    cap = n.to_int() + 1024
+  }
+  Err(NetwatchError::Protocol)
 }
 
 /// Returns the state of all the machine's network interfaces and its default route

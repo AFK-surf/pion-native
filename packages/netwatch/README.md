@@ -8,7 +8,8 @@ talks to the kernel directly, with no framework or WMI dependency:
 | --- | --- | --- | --- |
 | Interfaces (name, index, flags, MAC) | `NETLINK_ROUTE` `RTM_GETLINK` dump | `getifaddrs` (`AF_LINK` entries) | `GetAdaptersAddresses` |
 | Addresses + prefix + IPv6 scope id | `RTM_GETADDR` dump (`IFA_LOCAL` / `IFA_ADDRESS`) | `getifaddrs` | `IP_ADAPTER_UNICAST_ADDRESS` |
-| IPv6 address flags | `IFA_FLAGS` (`IFA_F_DEPRECATED` / `TEMPORARY` / `TENTATIVE` / `DADFAILED` / `PERMANENT`) | `SIOCGIFAFLAG_IN6` (`IN6_IFF_*`) | `NL_DAD_STATE`, `NL_SUFFIX_ORIGIN` |
+| IPv6 address flags | `IFA_FLAGS` (`IFA_F_DEPRECATED` / `TEMPORARY` / `TENTATIVE` / `DADFAILED` / `PERMANENT`) | `SIOCGIFAFLAG_IN6` (`IN6_IFF_*`) | `NL_DAD_STATE`, `NL_SUFFIX_ORIGIN`, `IP_ADAPTER_ADDRESS_DNS_ELIGIBLE`, `PreferredLifetime` |
+| Physical NIC classification (0.3) | Linux: `/sys/class/net/<if>/device` (no `/proc`); Android: `None` (unknown) | macOS: `enN` + `IFT_ETHER` (non-loopback/non-P2P); iOS/BSD: `None` (unknown) | `MIB_IF_ROW2.HardwareInterface` (plus separate `ipv4_index` / `ipv6_index`) |
 | Default route (interface, index, gateway) | `RTM_GETROUTE` dumps + `RTM_GETLINK` | `sysctl(CTL_NET, PF_ROUTE, …, NET_RT_DUMP[2])` | `GetIpForwardTable2` |
 | Change monitor | `NETLINK_ROUTE` multicast groups (link, IPv4/IPv6 address, route, rule) + `eventfd` | `PF_ROUTE` socket + self-pipe | `NotifyRouteChange2` + `NotifyUnicastIpAddressChange` + events |
 | System DNS servers (0.2) | Linux: `/etc/resolv.conf` `nameserver` lines; Android: `ConnectivityManager` → `LinkProperties.getDnsServers()` (JNI) | macOS / iOS: libresolv `res_ninit` + `res_getservers` (fallback `/etc/resolv.conf`); BSD: `/etc/resolv.conf` | `GetAdaptersAddresses` DNS servers of adapters that are up, by interface metric |
@@ -51,7 +52,10 @@ fn show() -> Result[Unit, netwatch::NetwatchError] {
   `is_private`, `is_unique_local`, `is_shared` (CGNAT), `is_global`, `is_multicast`),
   `IpNet`, `Ipv6AddrFlags`, `Interface`, `LocalAddresses`, `DefaultRoute`, `HomeRouter`,
   `NetworkState`, `StateDiff`, `NetwatchError`.
-- `snapshot()` / `default_route()` / `default_route_interface()`.
+- `snapshot()` / `detailed_snapshot()` / `default_route()` / `default_route_interface()`.
+- `is_physical_interface(name) -> Option[Bool]` (0.3): tri-state physical hardware NIC check (`Some(true)`, `Some(false)`, or `None` when the platform cannot determine it).
+- `DetailedInterface` / `DetailedSnapshot` (0.3): keeps `Interface` and `NetworkState` unchanged while adding `is_physical : Option[Bool]`, `ipv4_index : Int`, and `ipv6_index : Int`.
+- `lan_addrs(snapshot, physical_only = true) -> Array[IpAddr]` (0.3): pure helper filtering routable private / ULA LAN addresses (RFC 1918 + `fc00::/7`), excluding down/loopback/point-to-point interfaces and loopback/link-local/deprecated/temporary/tentative/duplicated addresses.
 - `NetworkState::equals` (upstream `State: PartialEq`), `is_major_change`, `diff`, `home_router`.
 - `NetMonitor::{open, poll_change, poll_status, wake, close}`: the raw change subscription.
   `NetMonitor` is `Send` (a `priv` handle): share copies across threads; `close` immediately wakes

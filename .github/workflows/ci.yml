@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # Pinned AFK-surf/pion compiler revision used to build and test packages.
-  PION_REV: 1c9c44f7d3a92360c327e982129c0a49d164cedf
+  PION_REV: 1830784ca55fddefc0e8bac4a7ccdb9784c5372b
 
 jobs:
   linux:
@@ -27,7 +27,6 @@ jobs:
         run: |
           echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
           echo "PION_OUT=$RUNNER_TEMP/pion-out" >> "$GITHUB_ENV"
-          echo "PION_CACHE_DIR=$RUNNER_TEMP/pion-cas" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -55,10 +54,23 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/pion-out
-          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v2
+          key: pionc-prebuilt-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+
+      - name: Fetch prebuilt Pion toolchain
+        id: fetch
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: AFK-surf/pion/.github/actions/setup-pion@1830784ca55fddefc0e8bac4a7ccdb9784c5372b
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          toolchain-dir: ${{ runner.temp }}/pion-out
+          self-test: version
+          toolchain-sha256: |
+            linux-x86_64 ae12d773807419933826578952718844dfee6cbaa456169d024fd6f9cf7a25cb
+            darwin-arm64 877ff6c8630ae76e93495d840c94b15eba9b52eb6db006f88c5e13a4ae13b8e1
 
       - name: Check out AFK-surf/pion
-        if: steps.toolchain.outputs.cache-hit != 'true'
+        if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AFK-surf/pion
@@ -67,7 +79,7 @@ jobs:
           persist-credentials: false
 
       - name: Bootstrap pionc (seed -> Stage 1)
-        if: steps.toolchain.outputs.cache-hit != 'true'
+        if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
         run: |
           set -eu
           P="$GITHUB_WORKSPACE/.pion"
@@ -83,36 +95,55 @@ jobs:
           export PION_QBE="$O/qbe" PION_RT_LIB="$O/libpionrt_cli.a"
           cd "$P"
           PION_CACHE_DIR="$W/cas1" "$W/pionc0" build -o "$O/pionc1" compiler/src/core compiler/src/cli/*.pion
-          mkdir -p "$PION_OUT"
-          cp "$O/pionc1" "$O/qbe" "$O/libpionrt.a" "$PION_OUT/"
-          cp -R "$P/std" "$PION_OUT/std"
+          mkdir -p "$PION_OUT/bin" "$PION_OUT/lib"
+          cp "$O/pionc1" "$PION_OUT/bin/pionc"
+          cp "$O/qbe" "$PION_OUT/bin/qbe"
+          cp "$O/libpionrt.a" "$O/libpionrt_simd.a" "$PION_OUT/lib/"
+          sh "$P/scripts/stage-std.sh" "$P/std" "$PION_OUT/std"
           cd "$GITHUB_WORKSPACE"
           rm -rf "$P" "$W"
 
+      - name: Set up pionc
+        run: |
+          set -eu
+          test -f "$PION_OUT/bin/pionc"
+          test -f "$PION_OUT/bin/qbe"
+          test -f "$PION_OUT/lib/libpionrt.a"
+          test -f "$PION_OUT/lib/libpionrt_simd.a"
+          test -d "$PION_OUT/std" || test -d "$PION_OUT/share/pion/std"
+          "$PION_OUT/bin/pionc" --version
+          {
+            echo "PIONC=$PION_OUT/bin/pionc"
+            echo "PION_QBE=$PION_OUT/bin/qbe"
+            echo "PION_RT_LIB=$PION_OUT/lib/libpionrt.a"
+            echo "PION_RT_SIMD_LIB=$PION_OUT/lib/libpionrt_simd.a"
+            echo "PION_SRC=$PION_OUT"
+          } >> "$GITHUB_ENV"
+
       - name: Save Pion toolchain
-        if: steps.toolchain.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/pion-out
-          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v2
+          key: pionc-prebuilt-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
 
       - name: Restore Pion CAS
-        id: cas
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: pion-cache
+        uses: AFK-surf/pion/.github/actions/setup-pion@1830784ca55fddefc0e8bac4a7ccdb9784c5372b
         with:
-          path: ${{ runner.temp }}/pion-cas
-          key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.toml', 'packages/**/pion.toml', 'packages/**/*.pion', 'packages/**/*.c', 'packages/**/*.h') }}
-          restore-keys: |
-            pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
+          mode: restore
+          pionc: ${{ env.PIONC }}
+          rt-lib: ${{ env.PION_RT_LIB }}
+          slot: linux
+          prefix: pion-native
+          refresh-hours: '4'
+          locks: pion.lock
+          cas-dir: ${{ runner.temp }}/pion-cas
+          git-dir: ${{ runner.temp }}/pion-git
 
       - name: Format, check, test, and C sanitizer suite
         run: |
           set -euo pipefail
-          export PIONC="$PION_OUT/pionc1"
-          export PION_QBE="$PION_OUT/qbe"
-          export PION_RT_LIB="$PION_OUT/libpionrt.a"
-          export PION_SRC="$PION_OUT"
-          "$PIONC" --version
 
           (
             set -euo pipefail
@@ -145,21 +176,26 @@ jobs:
             exit "$rc"
           fi
 
-          OUT="$("$PIONC" test --json .)"
-          printf '%s\n' "$OUT"
-          printf '%s' "$OUT" | grep -q '"ok":true'
-          printf '%s' "$OUT" | grep -q '"failed":0'
-
-          "$PIONC" run packages/win_ops/e2e/threads
-          "$PIONC" run packages/seep_runtime/e2e/threads
+          (
+            "$PIONC" test --json . >"$RUNNER_TEMP/test.json"
+            grep -q '"ok":true' "$RUNNER_TEMP/test.json"
+            grep -q '"failed":0' "$RUNNER_TEMP/test.json"
+          ) 2>"$RUNNER_TEMP/test.err" &
+          pid_test=$!
+          (
+            "$PIONC" run packages/win_ops/e2e/threads &&
+              "$PIONC" run packages/seep_runtime/e2e/threads
+          ) >"$RUNNER_TEMP/threads.log" 2>&1 &
+          pid_e2e=$!
+          rc=0
+          wait "$pid_test" || rc=1
+          wait "$pid_e2e" || rc=1
+          cat "$RUNNER_TEMP/test.json" "$RUNNER_TEMP/test.err" "$RUNNER_TEMP/threads.log"
+          exit "$rc"
 
       - name: WebGL2 (wasm32) smoke test in headless Chrome
         run: |
           set -euo pipefail
-          export PIONC="$PION_OUT/pionc1"
-          export PION_QBE="$PION_OUT/qbe"
-          export PION_RT_LIB="$PION_OUT/libpionrt.a"
-          export PION_SRC="$PION_OUT"
           node --check packages/gpu/web/pion_gpu_webgl2.mjs
           node --check packages/gpu/wasm_smoke/run_web.mjs
           WASM_OUT="$RUNNER_TEMP/gpu_wasm_smoke.wasm"
@@ -180,11 +216,15 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        if: github.ref == 'refs/heads/main' && steps.cas.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: AFK-surf/pion/.github/actions/setup-pion@1830784ca55fddefc0e8bac4a7ccdb9784c5372b
         with:
-          path: ${{ runner.temp }}/pion-cas
-          key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.toml', 'packages/**/pion.toml', 'packages/**/*.pion', 'packages/**/*.c', 'packages/**/*.h') }}
+          mode: save
+          pionc: ${{ env.PIONC }}
+          default-branch: main
+          job-timeout-s: '180'
+          save-reserve-s: '25'
+          drop-bin: 'true'
+          working-set: 'true'
 
       - name: Check 60s duration target
         if: always()
@@ -204,7 +244,6 @@ jobs:
         run: |
           echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
           echo "PION_OUT=$RUNNER_TEMP/pion-out" >> "$GITHUB_ENV"
-          echo "PION_CACHE_DIR=$RUNNER_TEMP/pion-cas" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -224,10 +263,23 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/pion-out
-          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v2
+          key: pionc-prebuilt-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+
+      - name: Fetch prebuilt Pion toolchain
+        id: fetch
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: AFK-surf/pion/.github/actions/setup-pion@1830784ca55fddefc0e8bac4a7ccdb9784c5372b
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          toolchain-dir: ${{ runner.temp }}/pion-out
+          self-test: version
+          toolchain-sha256: |
+            linux-x86_64 ae12d773807419933826578952718844dfee6cbaa456169d024fd6f9cf7a25cb
+            darwin-arm64 877ff6c8630ae76e93495d840c94b15eba9b52eb6db006f88c5e13a4ae13b8e1
 
       - name: Check out AFK-surf/pion
-        if: steps.toolchain.outputs.cache-hit != 'true'
+        if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AFK-surf/pion
@@ -236,7 +288,7 @@ jobs:
           persist-credentials: false
 
       - name: Bootstrap pionc (seed -> Stage 1)
-        if: steps.toolchain.outputs.cache-hit != 'true'
+        if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
         run: |
           set -eu
           P="$GITHUB_WORKSPACE/.pion"
@@ -252,36 +304,55 @@ jobs:
           export PION_QBE="$O/qbe" PION_RT_LIB="$O/libpionrt_cli.a"
           cd "$P"
           PION_CACHE_DIR="$W/cas1" "$W/pionc0" build -o "$O/pionc1" compiler/src/core compiler/src/cli/*.pion
-          mkdir -p "$PION_OUT"
-          cp "$O/pionc1" "$O/qbe" "$O/libpionrt.a" "$PION_OUT/"
-          cp -R "$P/std" "$PION_OUT/std"
+          mkdir -p "$PION_OUT/bin" "$PION_OUT/lib"
+          cp "$O/pionc1" "$PION_OUT/bin/pionc"
+          cp "$O/qbe" "$PION_OUT/bin/qbe"
+          cp "$O/libpionrt.a" "$O/libpionrt_simd.a" "$PION_OUT/lib/"
+          sh "$P/scripts/stage-std.sh" "$P/std" "$PION_OUT/std"
           cd "$GITHUB_WORKSPACE"
           rm -rf "$P" "$W"
 
+      - name: Set up pionc
+        run: |
+          set -eu
+          test -f "$PION_OUT/bin/pionc"
+          test -f "$PION_OUT/bin/qbe"
+          test -f "$PION_OUT/lib/libpionrt.a"
+          test -f "$PION_OUT/lib/libpionrt_simd.a"
+          test -d "$PION_OUT/std" || test -d "$PION_OUT/share/pion/std"
+          "$PION_OUT/bin/pionc" --version
+          {
+            echo "PIONC=$PION_OUT/bin/pionc"
+            echo "PION_QBE=$PION_OUT/bin/qbe"
+            echo "PION_RT_LIB=$PION_OUT/lib/libpionrt.a"
+            echo "PION_RT_SIMD_LIB=$PION_OUT/lib/libpionrt_simd.a"
+            echo "PION_SRC=$PION_OUT"
+          } >> "$GITHUB_ENV"
+
       - name: Save Pion toolchain
-        if: steps.toolchain.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/pion-out
-          key: pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v2
+          key: pionc-prebuilt-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
 
       - name: Restore Pion CAS
-        id: cas
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: pion-cache
+        uses: AFK-surf/pion/.github/actions/setup-pion@1830784ca55fddefc0e8bac4a7ccdb9784c5372b
         with:
-          path: ${{ runner.temp }}/pion-cas
-          key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.toml', 'packages/**/pion.toml', 'packages/**/*.pion', 'packages/**/*.c', 'packages/**/*.h') }}
-          restore-keys: |
-            pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
+          mode: restore
+          pionc: ${{ env.PIONC }}
+          rt-lib: ${{ env.PION_RT_LIB }}
+          slot: macos
+          prefix: pion-native
+          refresh-hours: '4'
+          locks: pion.lock
+          cas-dir: ${{ runner.temp }}/pion-cas
+          git-dir: ${{ runner.temp }}/pion-git
 
       - name: Format, check, test, and C sanitizer suite
         run: |
           set -euo pipefail
-          export PIONC="$PION_OUT/pionc1"
-          export PION_QBE="$PION_OUT/qbe"
-          export PION_RT_LIB="$PION_OUT/libpionrt.a"
-          export PION_SRC="$PION_OUT"
-          "$PIONC" --version
 
           (
             set -euo pipefail
@@ -314,13 +385,22 @@ jobs:
             exit "$rc"
           fi
 
-          OUT="$("$PIONC" test --json .)"
-          printf '%s\n' "$OUT"
-          printf '%s' "$OUT" | grep -q '"ok":true'
-          printf '%s' "$OUT" | grep -q '"failed":0'
-
-          "$PIONC" run packages/win_ops/e2e/threads
-          "$PIONC" run packages/seep_runtime/e2e/threads
+          (
+            "$PIONC" test --json . >"$RUNNER_TEMP/test.json"
+            grep -q '"ok":true' "$RUNNER_TEMP/test.json"
+            grep -q '"failed":0' "$RUNNER_TEMP/test.json"
+          ) 2>"$RUNNER_TEMP/test.err" &
+          pid_test=$!
+          (
+            "$PIONC" run packages/win_ops/e2e/threads &&
+              "$PIONC" run packages/seep_runtime/e2e/threads
+          ) >"$RUNNER_TEMP/threads.log" 2>&1 &
+          pid_e2e=$!
+          rc=0
+          wait "$pid_test" || rc=1
+          wait "$pid_e2e" || rc=1
+          cat "$RUNNER_TEMP/test.json" "$RUNNER_TEMP/test.err" "$RUNNER_TEMP/threads.log"
+          exit "$rc"
 
       - name: Clean worktree
         run: |
@@ -333,11 +413,15 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        if: github.ref == 'refs/heads/main' && steps.cas.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: AFK-surf/pion/.github/actions/setup-pion@1830784ca55fddefc0e8bac4a7ccdb9784c5372b
         with:
-          path: ${{ runner.temp }}/pion-cas
-          key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.toml', 'packages/**/pion.toml', 'packages/**/*.pion', 'packages/**/*.c', 'packages/**/*.h') }}
+          mode: save
+          pionc: ${{ env.PIONC }}
+          default-branch: main
+          job-timeout-s: '180'
+          save-reserve-s: '25'
+          drop-bin: 'true'
+          working-set: 'true'
 
       - name: Check 60s duration target
         if: always()
@@ -468,9 +552,9 @@ jobs:
           fi
 
   ci-policy:
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@1c9c44f7d3a92360c327e982129c0a49d164cedf
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@1830784ca55fddefc0e8bac4a7ccdb9784c5372b
     with:
-      policy-ref: 1c9c44f7d3a92360c327e982129c0a49d164cedf
+      policy-ref: 1830784ca55fddefc0e8bac4a7ccdb9784c5372b
       default-branch: main
       max-timeout: 3
       forbid-pr-cache-save: true

@@ -691,3 +691,140 @@ test "android_register refuses NULL / other platforms" {
     Err(e) => expect(e == NetwatchError::Unsupported || e == NetwatchError::InvalidInput, "android_register: " + e.message())
   }
 }
+
+// --- detailed snapshot, physical classification and lan_addrs ----------------------------------
+
+test "detailed_snapshot matches snapshot interfaces and reports indices" {
+  let det = ok_or_panic(detailed_snapshot(), "detailed_snapshot")
+  expect(det.interfaces.length() == det.state.interfaces.length(), "same interface count")
+  expect(det.interfaces.length() >= 1, "at least one interface")
+  let mut saw_lo = false
+  for i in 0..<det.interfaces.length() {
+    let d = det.interfaces[i]
+    let b = det.state.interfaces[i]
+    expect(d.iface.equals(b), "iface matches base state")
+    if platform() != 4 {
+      expect(d.ipv4_index == d.iface.index && d.ipv6_index == d.iface.index, "POSIX indices match")
+    }
+    if d.iface.is_loopback() {
+      saw_lo = true
+      expect(is_physical_interface(d.iface.name) == d.is_physical, "is_physical_interface matches detailed")
+    }
+  }
+  expect(saw_lo, "saw loopback in detailed_snapshot")
+  expect(is_physical_interface("").is_none(), "empty name is None")
+  expect(is_physical_interface("../etc").is_none(), "traversal name is None")
+}
+
+test "lan_addrs filters loopback, link-local, public, deprecated, temporary and virtual interfaces" {
+  let v4_priv = IpAddr::v4(192, 168, 1, 10)
+  let v4_priv2 = IpAddr::v4(10, 0, 0, 5)
+  let v4_pub = IpAddr::v4(8, 8, 8, 8)
+  let v4_ll = IpAddr::v4(169, 254, 1, 1)
+  let v4_lo = IpAddr::v4(127, 0, 0, 1)
+  let v4_cgnat = IpAddr::v4(100, 64, 0, 1)
+  let v6_ula = ip("fd12:3456::1")
+  let v6_ula_dep = ip("fd12:3456::2")
+  let v6_ula_tmp = ip("fd12:3456::3")
+  let v6_ula_tent = ip("fd12:3456::4")
+  let v6_ula_dup = ip("fd12:3456::5")
+  let v6_ll = ip("fe80::1")
+  let v6_pub = ip("2001:4860:4860::8888")
+
+  let dep_flags = Ipv6AddrFlags::{ deprecated: true, temporary: false, tentative: false, duplicated: false, permanent: false }
+  let tmp_flags = Ipv6AddrFlags::{ deprecated: false, temporary: true, tentative: false, duplicated: false, permanent: false }
+  let tent_flags = Ipv6AddrFlags::{ deprecated: false, temporary: false, tentative: true, duplicated: false, permanent: false }
+  let dup_flags = Ipv6AddrFlags::{ deprecated: false, temporary: false, tentative: false, duplicated: true, permanent: false }
+
+  let eth0 = Interface::{
+    name: "eth0",
+    index: 2,
+    flags: IFF_UP | IFF_RUNNING | IFF_BROADCAST,
+    mac: Some(0x020304050607L),
+    addrs: [
+      IpNet::v4(v4_priv, 24),
+      IpNet::v4(v4_pub, 24),
+      IpNet::v4(v4_ll, 16),
+      IpNet::v4(v4_cgnat, 10),
+      IpNet::v6(v6_ula, 64, 0, Ipv6AddrFlags::none()),
+      IpNet::v6(v6_ula_dep, 64, 0, dep_flags),
+      IpNet::v6(v6_ula_tmp, 64, 0, tmp_flags),
+      IpNet::v6(v6_ula_tent, 64, 0, tent_flags),
+      IpNet::v6(v6_ula_dup, 64, 0, dup_flags),
+      IpNet::v6(v6_ll, 64, 2, Ipv6AddrFlags::none()),
+      IpNet::v6(v6_pub, 64, 0, Ipv6AddrFlags::none()),
+    ],
+  }
+  let docker0 = Interface::{
+    name: "docker0",
+    index: 3,
+    flags: IFF_UP | IFF_RUNNING | IFF_BROADCAST,
+    mac: None,
+    addrs: [IpNet::v4(IpAddr::v4(172, 17, 0, 1), 16)],
+  }
+  let lo0 = Interface::{
+    name: "lo",
+    index: 1,
+    flags: IFF_UP | IFF_LOOPBACK,
+    mac: None,
+    addrs: [IpNet::v4(v4_lo, 8), IpNet::v4(IpAddr::v4(10, 99, 0, 1), 8)],
+  }
+  let tun0 = Interface::{
+    name: "utun0",
+    index: 4,
+    flags: IFF_UP | IFF_POINTOPOINT,
+    mac: None,
+    addrs: [IpNet::v4(IpAddr::v4(10, 88, 0, 1), 24)],
+  }
+  let down0 = Interface::{
+    name: "eth1",
+    index: 5,
+    flags: IFF_BROADCAST,
+    mac: None,
+    addrs: [IpNet::v4(IpAddr::v4(192, 168, 99, 1), 24)],
+  }
+  let mobile_wlan = Interface::{
+    name: "wlan0",
+    index: 6,
+    flags: IFF_UP | IFF_RUNNING | IFF_BROADCAST,
+    mac: None,
+    addrs: [IpNet::v4(v4_priv2, 24)],
+  }
+
+  let st = NetworkState::from_interfaces([lo0, eth0, docker0, tun0, down0, mobile_wlan], None)
+  let det = DetailedSnapshot::{
+    state: st,
+    interfaces: [
+      DetailedInterface::{ iface: lo0, is_physical: Some(false), ipv4_index: 1, ipv6_index: 1 },
+      DetailedInterface::{ iface: eth0, is_physical: Some(true), ipv4_index: 2, ipv6_index: 20 },
+      DetailedInterface::{ iface: docker0, is_physical: Some(false), ipv4_index: 3, ipv6_index: 3 },
+      DetailedInterface::{ iface: tun0, is_physical: Some(false), ipv4_index: 4, ipv6_index: 4 },
+      DetailedInterface::{ iface: down0, is_physical: Some(true), ipv4_index: 5, ipv6_index: 5 },
+      DetailedInterface::{ iface: mobile_wlan, is_physical: None, ipv4_index: 6, ipv6_index: 6 },
+    ],
+  }
+
+  // Default physical_only=true keeps physical (eth0) and unknown (wlan0), excludes docker0/lo/utun/down.
+  let phys = lan_addrs(det)
+  expect(phys.length() == 3, "physical_only count: " + phys.length().to_string())
+  expect(phys[0] == v4_priv2 && phys[1] == v4_priv && phys[2] == v6_ula, "physical_only sorted addrs")
+  expect(det.lan_addrs().length() == 3, "method wrapper matches")
+
+  // physical_only=false also includes docker0 (172.17.0.1), still excluding lo/utun/down/non-LAN.
+  let all = lan_addrs(det, false)
+  expect(all.length() == 4, "physical_only=false count: " + all.length().to_string())
+  expect(
+    all[0] == v4_priv2 &&
+    all[1] == IpAddr::v4(172, 17, 0, 1) &&
+    all[2] == v4_priv &&
+    all[3] == v6_ula,
+    "physical_only=false sorted addrs",
+  )
+
+  // DetailedSnapshot::interface lookup + dual-stack indices preserved.
+  match det.interface("eth0") {
+    Some(d) => expect(d.ipv4_index == 2 && d.ipv6_index == 20 && d.is_physical == Some(true), "eth0 detailed")
+    None => panic("missing eth0")
+  }
+  expect(det.interface("missing").is_none(), "missing interface")
+}

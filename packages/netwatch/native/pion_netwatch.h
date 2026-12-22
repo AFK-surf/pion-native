@@ -53,6 +53,14 @@ extern "C" {
 #define PION_NETWATCH_V6_DUPLICATED 0x8
 #define PION_NETWATCH_V6_PERMANENT  0x10
 
+// Tri-state physical hardware interface classification:
+//   PION_NETWATCH_PHYSICAL_TRUE    (1)  physical hardware interface
+//   PION_NETWATCH_PHYSICAL_FALSE   (0)  virtual / loopback / tunnel / non-physical interface
+//   PION_NETWATCH_PHYSICAL_UNKNOWN (-1) unknown / platform cannot determine (Android, iOS, BSD)
+#define PION_NETWATCH_PHYSICAL_UNKNOWN (-1)
+#define PION_NETWATCH_PHYSICAL_FALSE   0
+#define PION_NETWATCH_PHYSICAL_TRUE    1
+
 // Route record (PION_NETWATCH_ROUTE_SIZE bytes, then `name_len` name bytes):
 //   0 i32 present (0/1)   4 u32 interface_index   8 i32 gateway_family (0 none, 4, 6)
 //   12 u32 gateway_scope_id   16 i64 gateway_hi   24 i64 gateway_lo   32 i32 name_len  36 i32 0
@@ -68,14 +76,29 @@ extern "C" {
 //             0 i32 family  4 i32 prefix_len  8 i64 hi  16 i64 lo  24 u32 scope_id  28 u32 v6 flags
 // Interfaces are sorted by index; each interface's addresses are IPv4 first, then IPv6, each
 // sorted by address bytes.
-#define PION_NETWATCH_HEADER_SIZE 56
-#define PION_NETWATCH_IFACE_SIZE  32
-#define PION_NETWATCH_ADDR_SIZE   32
+#define PION_NETWATCH_HEADER_SIZE         56
+#define PION_NETWATCH_IFACE_SIZE          32
+#define PION_NETWATCH_DETAILED_IFACE_SIZE 48
+#define PION_NETWATCH_ADDR_SIZE           32
+
+// Detailed snapshot layout written by `pion_netwatch_detailed_snapshot`:
+//   header  : same 56-byte header as `pion_netwatch_snapshot`, with version = 2
+//   per interface (PION_NETWATCH_DETAILED_IFACE_SIZE = 48 bytes, then name padded to 8,
+//   then the addresses):
+//             0..31 same 32-byte layout as `pion_netwatch_snapshot`
+//             32 i32 is_physical (PION_NETWATCH_PHYSICAL_*)
+//             36 u32 ipv4_index (Windows: IfIndex; POSIX: index)
+//             40 u32 ipv6_index (Windows: Ipv6IfIndex; POSIX: index)
+//             44 i32 reserved (0)
 
 // Writes the snapshot into `out[0, cap)` and returns its total size. When the result exceeds `cap`
 // nothing usable was written: grow the buffer to at least the returned size and call again.
 // Returns a negative status on failure.
 int64_t pion_netwatch_snapshot(uint8_t *out, int64_t cap);
+
+// Writes the version-2 detailed snapshot (base snapshot plus per-interface physical classification
+// and IPv4/IPv6 indices) into `out[0, cap)` and returns its total size.
+int64_t pion_netwatch_detailed_snapshot(uint8_t *out, int64_t cap);
 
 // Looks up the default route (IPv4 first, then IPv6). Writes a route record plus the interface
 // name into `out` (`cap` must be at least PION_NETWATCH_ROUTE_SIZE + 256) and returns 1, returns 0
@@ -168,6 +191,42 @@ int32_t pion_netwatch_platform(void);
 // `is_interesting_interface`: 0 for interfaces whose churn is ignored (Darwin/BSD `awdl*`,
 // `llw*`, `ipsec*`), else 1.
 int32_t pion_netwatch_is_interesting_interface(const uint8_t *name, int64_t len);
+
+// Tri-state physical hardware interface classification for `name[0, len)`:
+//   Linux (non-Android)  `/sys/class/net/<name>/device` exists (never reads `/proc`)
+//   macOS                `enN` name, non-loopback, non-point-to-point, `IFT_ETHER`
+//   Windows              `MIB_IF_ROW2.InterfaceAndOperStatusFlags.HardwareInterface`
+//   Android / iOS / BSD  returns `PION_NETWATCH_PHYSICAL_UNKNOWN` (-1)
+// Returns `PION_NETWATCH_E_INVALID_INPUT` on invalid input (NULL, len <= 0, embedded NUL,
+// path separators, or "." / "..") on every platform.
+int32_t pion_netwatch_is_physical_interface(const uint8_t *name, int64_t len);
+
+#if defined(PION_NETWATCH_TESTING)
+// Pure Windows IPv6 unicast address flag classifier (NL_DAD_STATE, NL_SUFFIX_ORIGIN,
+// IP_ADAPTER_ADDRESS_DNS_ELIGIBLE, PreferredLifetime).
+uint32_t pion_netwatch_test_classify_win_v6_flags(
+    uint32_t dad_state,
+    uint32_t suffix_origin,
+    uint32_t adapter_addr_flags,
+    uint32_t preferred_lifetime);
+
+// Pure macOS physical interface classifier (enN name + non-loopback/non-p2p + IFT_ETHER).
+int32_t pion_netwatch_test_classify_darwin_physical(
+    const uint8_t *name,
+    int64_t len,
+    uint32_t ifa_flags,
+    uint32_t ifi_type);
+
+// Pure Windows physical interface classifier (GetIfEntry2 success + HardwareInterface bit).
+int32_t pion_netwatch_test_classify_win_physical(int32_t get_if_entry_ok, uint32_t hardware_interface);
+
+// Linux sysfs physical classifier against a caller-supplied root directory (replaces
+// `/sys/class/net` for deterministic tests without host NIC assumptions).
+int32_t pion_netwatch_test_is_physical_with_sysfs(
+    const char *sysfs_root,
+    const uint8_t *name,
+    int64_t len);
+#endif
 
 // Monotonic clock in nanoseconds.
 int64_t pion_netwatch_monotonic_ns(void);

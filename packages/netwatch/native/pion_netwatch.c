@@ -114,6 +114,12 @@ static void nw_lock_destroy(pion_nw_lock_t *l) { pthread_mutex_destroy(l); }
 #include <net/if_dl.h>
 #include <sys/sysctl.h>
 #endif
+#if defined(PION_NW_APPLE)
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
+#include <net/if_types.h>
+#endif
+#endif
 #if defined(PION_NW_BSD)
 #include <net/route.h>
 #include <netinet6/in6_var.h>
@@ -231,6 +237,9 @@ typedef struct nw_iface {
     char name[NW_NAME_MAX];
     int32_t addr_start;
     int32_t addr_count;
+    int32_t is_physical;
+    uint32_t ipv4_index;
+    uint32_t ipv6_index;
 } nw_iface;
 
 typedef struct nw_addr {
@@ -313,6 +322,7 @@ static nw_iface *list_add_iface(nw_list *l) {
     }
     nw_iface *f = &l->ifs[l->nifs++];
     memset(f, 0, sizeof(*f));
+    f->is_physical = PION_NETWATCH_PHYSICAL_UNKNOWN;
     return f;
 }
 
@@ -422,7 +432,7 @@ static void write_route(uint8_t *p, const nw_route *r, int32_t name_len) {
 }
 
 
-static int64_t serialize(const nw_list *l, const nw_route *r, uint8_t *out, int64_t cap) {
+static int64_t serialize(const nw_list *l, const nw_route *r, uint8_t *out, int64_t cap, int detailed) {
     const char *dname = "";
     int32_t dlen = 0;
     nw_route none;
@@ -440,16 +450,17 @@ static int64_t serialize(const nw_list *l, const nw_route *r, uint8_t *out, int6
             r = &none;
         }
     }
+    int64_t iface_rec_size = detailed ? PION_NETWATCH_DETAILED_IFACE_SIZE : PION_NETWATCH_IFACE_SIZE;
     int64_t size = PION_NETWATCH_HEADER_SIZE + pad8(dlen);
     for (int32_t i = 0; i < l->nifs; i++) {
-        size += PION_NETWATCH_IFACE_SIZE + pad8(l->ifs[i].name_len) +
+        size += iface_rec_size + pad8(l->ifs[i].name_len) +
                 (int64_t)l->ifs[i].addr_count * PION_NETWATCH_ADDR_SIZE;
     }
     if (out == NULL || size > cap) {
         return size;
     }
     memset(out, 0, (size_t)size);
-    put_le32(out, 1);
+    put_le32(out, detailed ? 2u : 1u);
     put_le32(out + 4, (uint32_t)l->nifs);
     write_route(out + 8, r, dlen);
     int64_t off = PION_NETWATCH_HEADER_SIZE;
@@ -464,7 +475,13 @@ static int64_t serialize(const nw_list *l, const nw_route *r, uint8_t *out, int6
         put_le32(p + 12, (uint32_t)f->addr_count);
         put_le32(p + 16, (uint32_t)f->has_mac);
         memcpy(p + 20, f->mac, 6);
-        off += PION_NETWATCH_IFACE_SIZE;
+        if (detailed) {
+            put_le32(p + 32, (uint32_t)f->is_physical);
+            put_le32(p + 36, f->ipv4_index);
+            put_le32(p + 40, f->ipv6_index);
+            put_le32(p + 44, 0u);
+        }
+        off += iface_rec_size;
         memcpy(out + off, f->name, (size_t)f->name_len);
         off += pad8(f->name_len);
         for (int32_t k = 0; k < f->addr_count; k++) {
@@ -483,6 +500,118 @@ static int64_t serialize(const nw_list *l, const nw_route *r, uint8_t *out, int6
     }
     return size;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Interface name validation and pure physical / Windows IPv6 flag classifiers
+// ---------------------------------------------------------------------------------------------
+
+static int nw_validate_ifname(const uint8_t *name, int64_t len) {
+    if (name == NULL || len <= 0 || len >= NW_NAME_MAX) {
+        return 0;
+    }
+    if ((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.')) {
+        return 0;
+    }
+    for (int64_t i = 0; i < len; i++) {
+        uint8_t c = name[i];
+        if (c == '\0' || c == '/' || c == '\\') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+#if defined(PION_NW_WINDOWS) || defined(PION_NETWATCH_TESTING)
+#define NW_WIN_DAD_TENTATIVE     1u
+#define NW_WIN_DAD_DUPLICATE     2u
+#define NW_WIN_DAD_DEPRECATED    3u
+#define NW_WIN_SUFFIX_RANDOM     5u
+#define NW_WIN_ADDR_DNS_ELIGIBLE 0x01u
+
+#if defined(PION_NW_WINDOWS)
+_Static_assert(IpDadStateTentative == NW_WIN_DAD_TENTATIVE, "IpDadStateTentative");
+_Static_assert(IpDadStateDuplicate == NW_WIN_DAD_DUPLICATE, "IpDadStateDuplicate");
+_Static_assert(IpDadStateDeprecated == NW_WIN_DAD_DEPRECATED, "IpDadStateDeprecated");
+_Static_assert(IpSuffixOriginRandom == NW_WIN_SUFFIX_RANDOM, "IpSuffixOriginRandom");
+_Static_assert(IP_ADAPTER_ADDRESS_DNS_ELIGIBLE == NW_WIN_ADDR_DNS_ELIGIBLE, "IP_ADAPTER_ADDRESS_DNS_ELIGIBLE");
+#endif
+
+static uint32_t win_classify_v6_flags(
+    uint32_t dad_state,
+    uint32_t suffix_origin,
+    uint32_t adapter_addr_flags,
+    uint32_t preferred_lifetime) {
+    uint32_t out = 0;
+    if (dad_state == NW_WIN_DAD_DEPRECATED || preferred_lifetime == 0u) {
+        out |= PION_NETWATCH_V6_DEPRECATED;
+    }
+    if (dad_state == NW_WIN_DAD_TENTATIVE) {
+        out |= PION_NETWATCH_V6_TENTATIVE;
+    } else if (dad_state == NW_WIN_DAD_DUPLICATE) {
+        out |= PION_NETWATCH_V6_DUPLICATED;
+    }
+    if (suffix_origin == NW_WIN_SUFFIX_RANDOM && (adapter_addr_flags & NW_WIN_ADDR_DNS_ELIGIBLE) == 0u) {
+        out |= PION_NETWATCH_V6_TEMPORARY;
+    }
+    return out;
+}
+
+static int32_t win_classify_physical(int32_t get_if_entry_ok, uint32_t hardware_interface) {
+    if (!get_if_entry_ok) {
+        return PION_NETWATCH_PHYSICAL_UNKNOWN;
+    }
+    return hardware_interface != 0u ? PION_NETWATCH_PHYSICAL_TRUE : PION_NETWATCH_PHYSICAL_FALSE;
+}
+#endif
+
+#if (defined(PION_NW_APPLE) && !TARGET_OS_IPHONE) || defined(PION_NETWATCH_TESTING)
+#define NW_DARWIN_IFT_ETHER 6u
+#if defined(PION_NW_APPLE) && !TARGET_OS_IPHONE
+_Static_assert(IFT_ETHER == NW_DARWIN_IFT_ETHER, "IFT_ETHER");
+#endif
+
+static int darwin_is_en_name(const uint8_t *name, int64_t len) {
+    if (len < 3 || name[0] != 'e' || name[1] != 'n') {
+        return 0;
+    }
+    for (int64_t i = 2; i < len; i++) {
+        if (name[i] < '0' || name[i] > '9') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int32_t darwin_classify_physical(const uint8_t *name, int64_t len, uint32_t ifa_flags, uint32_t ifi_type) {
+    if (!nw_validate_ifname(name, len)) {
+        return PION_NETWATCH_E_INVALID_INPUT;
+    }
+    if (!darwin_is_en_name(name, len)) {
+        return PION_NETWATCH_PHYSICAL_FALSE;
+    }
+    if ((ifa_flags & (PION_NETWATCH_IFF_LOOPBACK | PION_NETWATCH_IFF_POINTOPOINT)) != 0u) {
+        return PION_NETWATCH_PHYSICAL_FALSE;
+    }
+    return ifi_type == NW_DARWIN_IFT_ETHER ? PION_NETWATCH_PHYSICAL_TRUE : PION_NETWATCH_PHYSICAL_FALSE;
+}
+#endif
+
+#if (defined(PION_NW_LINUX) && !defined(__ANDROID__)) || (defined(PION_NETWATCH_TESTING) && !defined(PION_NW_WINDOWS))
+static int32_t linux_is_physical_under(const char *sysfs_root, const uint8_t *name, int64_t len) {
+    if (sysfs_root == NULL || sysfs_root[0] == '\0' || !nw_validate_ifname(name, len)) {
+        return PION_NETWATCH_E_INVALID_INPUT;
+    }
+    if (access(sysfs_root, F_OK) != 0) {
+        return PION_NETWATCH_PHYSICAL_UNKNOWN;
+    }
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/%.*s/device", sysfs_root, (int)len, (const char *)name);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return PION_NETWATCH_E_INVALID_INPUT;
+    }
+    return access(path, F_OK) == 0 ? PION_NETWATCH_PHYSICAL_TRUE : PION_NETWATCH_PHYSICAL_FALSE;
+}
+#endif
 
 static int32_t write_route_out(const nw_route *r, uint8_t *out, int64_t cap) {
     if (!r->present) {
@@ -1371,7 +1500,10 @@ static void mask_bytes(const struct sockaddr *m, size_t off, size_t n, uint8_t *
     }
 }
 
-static int32_t collect_interfaces(nw_list *l) {
+static int32_t collect_interfaces(nw_list *l, int detailed) {
+#if !(defined(PION_NW_APPLE) && !TARGET_OS_IPHONE)
+    (void)detailed;
+#endif
     struct ifaddrs *head = NULL;
     if (getifaddrs(&head) != 0) {
         return errno_status();
@@ -1404,7 +1536,23 @@ static int32_t collect_interfaces(nw_list *l) {
             const struct sockaddr_dl *dl = (const struct sockaddr_dl *)(const void *)sa;
             nw_iface *f = &l->ifs[pos];
             f->index = dl->sdl_index;
+            f->ipv4_index = f->index;
+            f->ipv6_index = f->index;
             f->flags = it->ifa_flags;
+#if defined(PION_NW_APPLE) && !TARGET_OS_IPHONE
+            if (detailed) {
+                uint32_t nw_f = 0;
+                if (it->ifa_flags & IFF_LOOPBACK) {
+                    nw_f |= PION_NETWATCH_IFF_LOOPBACK;
+                }
+                if (it->ifa_flags & IFF_POINTOPOINT) {
+                    nw_f |= PION_NETWATCH_IFF_POINTOPOINT;
+                }
+                uint32_t itype =
+                    it->ifa_data != NULL ? (uint32_t)((const struct if_data *)it->ifa_data)->ifi_type : 0u;
+                f->is_physical = darwin_classify_physical((const uint8_t *)f->name, f->name_len, nw_f, itype);
+            }
+#endif
             if (dl->sdl_alen == 6) {
                 const uint8_t *mac = (const uint8_t *)LLADDR(dl);
                 if (!zero_bytes(mac, 6)) {
@@ -1452,13 +1600,15 @@ static int32_t collect_interfaces(nw_list *l) {
             if (l->ifs[i].index == 0) {
                 l->ifs[i].index = if_nametoindex(l->ifs[i].name);
             }
+            l->ifs[i].ipv4_index = l->ifs[i].index;
+            l->ifs[i].ipv6_index = l->ifs[i].index;
         }
     }
     return rc;
 }
 
-static int32_t platform_snapshot(nw_list *l, nw_route *r) {
-    int32_t rc = collect_interfaces(l);
+static int32_t platform_snapshot(nw_list *l, nw_route *r, int detailed) {
+    int32_t rc = collect_interfaces(l, detailed);
     if (rc != 0) {
         return rc;
     }
@@ -1603,6 +1753,8 @@ static int nl_link_cb(void *ctx, uint16_t type, const uint8_t *pl, size_t plen) 
         return PION_NETWATCH_E_NOMEM;
     }
     f->index = rd32(pl + 4);
+    f->ipv4_index = f->index;
+    f->ipv6_index = f->index;
     f->flags = rd32(pl + 8);
     set_name(f, (const char *)name, nlen);
     size_t alen = 0;
@@ -1771,7 +1923,10 @@ static int nl_name_cb(void *ctx, uint16_t type, const uint8_t *pl, size_t plen) 
     return 0;
 }
 
-static int32_t platform_snapshot(nw_list *l, nw_route *r) {
+static int32_t platform_snapshot(nw_list *l, nw_route *r, int detailed) {
+#if defined(__ANDROID__)
+    (void)detailed;
+#endif
     int fd = nl_socket(0);
     if (fd < 0) {
         return errno_status();
@@ -1801,6 +1956,14 @@ static int32_t platform_snapshot(nw_list *l, nw_route *r) {
     }
     free(buf);
     close(fd);
+#if !defined(__ANDROID__)
+    if (rc == 0 && detailed) {
+        for (int32_t i = 0; i < l->nifs; i++) {
+            l->ifs[i].is_physical =
+                linux_is_physical_under("/sys/class/net", (const uint8_t *)l->ifs[i].name, l->ifs[i].name_len);
+        }
+    }
+#endif
     return rc;
 }
 
@@ -1894,7 +2057,7 @@ static IP_ADAPTER_ADDRESSES *win_adapters(int32_t *status) {
         GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME, status);
 }
 
-static int32_t collect_interfaces(nw_list *l) {
+static int32_t collect_interfaces(nw_list *l, int detailed) {
     int32_t status = 0;
     IP_ADAPTER_ADDRESSES *head = win_adapters(&status);
     if (head == NULL) {
@@ -1910,13 +2073,22 @@ static int32_t collect_interfaces(nw_list *l) {
         int32_t pos = l->nifs - 1;
         set_name(f, a->AdapterName != NULL ? a->AdapterName : "", a->AdapterName != NULL ? strlen(a->AdapterName) : 0);
         f->index = a->IfIndex != 0 ? a->IfIndex : a->Ipv6IfIndex;
+        f->ipv4_index = a->IfIndex;
+        f->ipv6_index = a->Ipv6IfIndex;
+        if (detailed) {
+            MIB_IF_ROW2 row;
+            memset(&row, 0, sizeof(row));
+            row.InterfaceLuid = a->Luid;
+            int ok = (GetIfEntry2(&row) == NO_ERROR);
+            f->is_physical = win_classify_physical(ok, ok ? (uint32_t)row.InterfaceAndOperStatusFlags.HardwareInterface : 0u);
+        }
         uint32_t flags = 0;
         if (a->OperStatus == IfOperStatusUp) {
             flags |= PION_NETWATCH_IFF_UP | PION_NETWATCH_IFF_RUNNING;
         }
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
             flags |= PION_NETWATCH_IFF_LOOPBACK;
-        } else if (a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_TUNNEL) {
+        } else if (a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_TUNNEL || a->IfType == IF_TYPE_PROP_VIRTUAL) {
             flags |= PION_NETWATCH_IFF_POINTOPOINT;
         } else {
             flags |= PION_NETWATCH_IFF_BROADCAST;
@@ -1949,16 +2121,11 @@ static int32_t collect_interfaces(nw_list *l) {
                 x->family = 6;
                 memcpy(x->ip, &s6->sin6_addr, 16);
                 x->scope = s6->sin6_scope_id;
-                if (u->DadState == IpDadStateDeprecated) {
-                    x->flags6 |= PION_NETWATCH_V6_DEPRECATED;
-                } else if (u->DadState == IpDadStateTentative) {
-                    x->flags6 |= PION_NETWATCH_V6_TENTATIVE;
-                } else if (u->DadState == IpDadStateDuplicate) {
-                    x->flags6 |= PION_NETWATCH_V6_DUPLICATED;
-                }
-                if (u->SuffixOrigin == IpSuffixOriginRandom) {
-                    x->flags6 |= PION_NETWATCH_V6_TEMPORARY;
-                }
+                x->flags6 = win_classify_v6_flags(
+                    (uint32_t)u->DadState,
+                    (uint32_t)u->SuffixOrigin,
+                    (uint32_t)u->Flags,
+                    (uint32_t)u->PreferredLifetime);
             }
         }
     }
@@ -2010,8 +2177,8 @@ static int32_t win_default_route(nw_route *r) {
     return 0;
 }
 
-static int32_t platform_snapshot(nw_list *l, nw_route *r) {
-    int32_t rc = collect_interfaces(l);
+static int32_t platform_snapshot(nw_list *l, nw_route *r, int detailed) {
+    int32_t rc = collect_interfaces(l, detailed);
     if (rc != 0) {
         return rc;
     }
@@ -2043,9 +2210,10 @@ static int32_t platform_default_route(nw_route *r) {
 #endif // PION_NW_WINDOWS
 
 #if !defined(PION_NW_LINUX) && !defined(PION_NW_ROUTE) && !defined(PION_NW_WINDOWS)
-static int32_t platform_snapshot(nw_list *l, nw_route *r) {
+static int32_t platform_snapshot(nw_list *l, nw_route *r, int detailed) {
     (void)l;
     (void)r;
+    (void)detailed;
     return PION_NETWATCH_E_UNSUPPORTED;
 }
 static int32_t platform_default_route(nw_route *r) {
@@ -2058,7 +2226,7 @@ static int32_t platform_default_route(nw_route *r) {
 // Snapshot / default route entry points
 // ---------------------------------------------------------------------------------------------
 
-int64_t pion_netwatch_snapshot(uint8_t *out, int64_t cap) {
+static int64_t snapshot_impl(uint8_t *out, int64_t cap, int detailed) {
     if (cap < 0 || (out == NULL && cap > 0)) {
         return PION_NETWATCH_E_INVALID_INPUT;
     }
@@ -2066,16 +2234,20 @@ int64_t pion_netwatch_snapshot(uint8_t *out, int64_t cap) {
     nw_route r;
     list_init(&l);
     memset(&r, 0, sizeof(r));
-    int32_t rc = platform_snapshot(&l, &r);
+    int32_t rc = platform_snapshot(&l, &r, detailed);
     if (rc != 0) {
         list_free(&l);
         return rc;
     }
     list_finish(&l);
-    int64_t size = serialize(&l, &r, out, cap);
+    int64_t size = serialize(&l, &r, out, cap, detailed);
     list_free(&l);
     return size;
 }
+
+int64_t pion_netwatch_snapshot(uint8_t *out, int64_t cap) { return snapshot_impl(out, cap, 0); }
+
+int64_t pion_netwatch_detailed_snapshot(uint8_t *out, int64_t cap) { return snapshot_impl(out, cap, 1); }
 
 int32_t pion_netwatch_default_route(uint8_t *out, int64_t cap) {
     if (out == NULL || cap < PION_NETWATCH_ROUTE_SIZE) {
@@ -2679,6 +2851,113 @@ int32_t pion_netwatch_is_interesting_interface(const uint8_t *name, int64_t len)
     }
     return interesting_interface((const char *)name, (size_t)len);
 }
+
+int32_t pion_netwatch_is_physical_interface(const uint8_t *name, int64_t len) {
+    if (!nw_validate_ifname(name, len)) {
+        return PION_NETWATCH_E_INVALID_INPUT;
+    }
+#if defined(PION_NW_LINUX) && !defined(__ANDROID__)
+    return linux_is_physical_under("/sys/class/net", name, len);
+#elif defined(PION_NW_APPLE) && !TARGET_OS_IPHONE
+    if (!darwin_is_en_name(name, len)) {
+        return PION_NETWATCH_PHYSICAL_FALSE;
+    }
+    char nbuf[NW_NAME_MAX];
+    memcpy(nbuf, name, (size_t)len);
+    nbuf[len] = '\0';
+    struct ifaddrs *head = NULL;
+    if (getifaddrs(&head) != 0) {
+        return PION_NETWATCH_PHYSICAL_UNKNOWN;
+    }
+    int32_t res = PION_NETWATCH_PHYSICAL_FALSE;
+    for (struct ifaddrs *it = head; it != NULL; it = it->ifa_next) {
+        if (it->ifa_name == NULL || it->ifa_addr == NULL || it->ifa_addr->sa_family != AF_LINK) {
+            continue;
+        }
+        if (strcmp(it->ifa_name, nbuf) != 0) {
+            continue;
+        }
+        uint32_t nw_f = 0;
+        if (it->ifa_flags & IFF_LOOPBACK) {
+            nw_f |= PION_NETWATCH_IFF_LOOPBACK;
+        }
+        if (it->ifa_flags & IFF_POINTOPOINT) {
+            nw_f |= PION_NETWATCH_IFF_POINTOPOINT;
+        }
+        uint32_t itype = it->ifa_data != NULL ? (uint32_t)((const struct if_data *)it->ifa_data)->ifi_type : 0u;
+        res = darwin_classify_physical(name, len, nw_f, itype);
+        break;
+    }
+    freeifaddrs(head);
+    return res;
+#elif defined(PION_NW_WINDOWS)
+    char nbuf[NW_NAME_MAX];
+    memcpy(nbuf, name, (size_t)len);
+    nbuf[len] = '\0';
+    int32_t status = 0;
+    IP_ADAPTER_ADDRESSES *head = win_adapters(&status);
+    if (status != 0) {
+        return PION_NETWATCH_PHYSICAL_UNKNOWN;
+    }
+    int found = 0;
+    NET_LUID luid;
+    memset(&luid, 0, sizeof(luid));
+    for (IP_ADAPTER_ADDRESSES *a = head; a != NULL; a = a->Next) {
+        if (a->AdapterName != NULL && strcmp(a->AdapterName, nbuf) == 0) {
+            luid = a->Luid;
+            found = 1;
+            break;
+        }
+    }
+    free(head);
+    if (!found && ConvertInterfaceNameToLuidA(nbuf, &luid) == NO_ERROR) {
+        found = 1;
+    }
+    if (!found) {
+        return PION_NETWATCH_PHYSICAL_FALSE;
+    }
+    MIB_IF_ROW2 row;
+    memset(&row, 0, sizeof(row));
+    row.InterfaceLuid = luid;
+    int ok = (GetIfEntry2(&row) == NO_ERROR);
+    return win_classify_physical(ok, ok ? (uint32_t)row.InterfaceAndOperStatusFlags.HardwareInterface : 0u);
+#else
+    return PION_NETWATCH_PHYSICAL_UNKNOWN;
+#endif
+}
+
+#if defined(PION_NETWATCH_TESTING)
+uint32_t pion_netwatch_test_classify_win_v6_flags(
+    uint32_t dad_state,
+    uint32_t suffix_origin,
+    uint32_t adapter_addr_flags,
+    uint32_t preferred_lifetime) {
+    return win_classify_v6_flags(dad_state, suffix_origin, adapter_addr_flags, preferred_lifetime);
+}
+
+int32_t pion_netwatch_test_classify_darwin_physical(
+    const uint8_t *name,
+    int64_t len,
+    uint32_t ifa_flags,
+    uint32_t ifi_type) {
+    return darwin_classify_physical(name, len, ifa_flags, ifi_type);
+}
+
+int32_t pion_netwatch_test_classify_win_physical(int32_t get_if_entry_ok, uint32_t hardware_interface) {
+    return win_classify_physical(get_if_entry_ok, hardware_interface);
+}
+
+int32_t pion_netwatch_test_is_physical_with_sysfs(const char *sysfs_root, const uint8_t *name, int64_t len) {
+#if defined(PION_NW_WINDOWS)
+    (void)sysfs_root;
+    (void)name;
+    (void)len;
+    return PION_NETWATCH_E_UNSUPPORTED;
+#else
+    return linux_is_physical_under(sysfs_root, name, len);
+#endif
+}
+#endif
 
 static int is_space(uint8_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v'; }
 

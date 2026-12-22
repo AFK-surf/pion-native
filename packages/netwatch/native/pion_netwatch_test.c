@@ -12,6 +12,9 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #include "pion_netwatch.h"
 
@@ -20,6 +23,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 static int g_failed = 0;
 static int g_checks = 0;
@@ -947,9 +954,197 @@ static void test_strerror(void) {
     pion_netwatch_free(p);
 }
 
+static void test_detailed_snapshot(void) {
+    int64_t need = pion_netwatch_detailed_snapshot(NULL, 0);
+    CHECK(need >= PION_NETWATCH_HEADER_SIZE);
+    uint8_t tiny[8];
+    CHECK(pion_netwatch_detailed_snapshot(tiny, sizeof(tiny)) >= PION_NETWATCH_HEADER_SIZE);
+    CHECK(pion_netwatch_detailed_snapshot(NULL, 16) == PION_NETWATCH_E_INVALID_INPUT);
+    CHECK(pion_netwatch_detailed_snapshot(tiny, -1) == PION_NETWATCH_E_INVALID_INPUT);
+
+    int64_t cap = need + 4096;
+    uint8_t *buf = (uint8_t *)malloc((size_t)cap);
+    CHECK(buf != NULL);
+    int64_t n = pion_netwatch_detailed_snapshot(buf, cap);
+    CHECK(n > 0 && n <= cap);
+    if (n <= 0 || n > cap) {
+        free(buf);
+        return;
+    }
+    CHECK(r32(buf) == 2); // version 2
+    uint32_t nifs = r32(buf + 4);
+    CHECK(nifs >= 1);
+    uint32_t dlen = r32(buf + 8 + 32);
+    int64_t off = PION_NETWATCH_HEADER_SIZE + pad8(dlen);
+    int saw_loopback = 0;
+    for (uint32_t i = 0; i < nifs; i++) {
+        CHECK(off + PION_NETWATCH_DETAILED_IFACE_SIZE <= n);
+        uint32_t idx = r32(buf + off);
+        uint32_t flags = r32(buf + off + 4);
+        uint32_t nlen = r32(buf + off + 8);
+        uint32_t na = r32(buf + off + 12);
+        int32_t is_phys = (int32_t)r32(buf + off + 32);
+        uint32_t v4_idx = r32(buf + off + 36);
+        uint32_t v6_idx = r32(buf + off + 40);
+        uint32_t rsv = r32(buf + off + 44);
+        CHECK(is_phys == PION_NETWATCH_PHYSICAL_UNKNOWN ||
+              is_phys == PION_NETWATCH_PHYSICAL_FALSE ||
+              is_phys == PION_NETWATCH_PHYSICAL_TRUE);
+        CHECK(rsv == 0);
+        if (pion_netwatch_platform() != 4) {
+            CHECK(v4_idx == idx && v6_idx == idx);
+        }
+        off += PION_NETWATCH_DETAILED_IFACE_SIZE;
+        CHECK(off + pad8(nlen) <= n);
+        char name[128];
+        size_t cp = nlen < sizeof(name) - 1 ? nlen : sizeof(name) - 1;
+        memcpy(name, buf + off, cp);
+        name[cp] = '\0';
+        off += pad8(nlen);
+        if ((flags & PION_NETWATCH_IFF_LOOPBACK) != 0) {
+            saw_loopback = 1;
+            int32_t direct = pion_netwatch_is_physical_interface((const uint8_t *)name, (int64_t)nlen);
+            CHECK(direct == is_phys);
+            // On Linux (non-Android) and macOS, loopback is definitely non-physical (0).
+#if (defined(__linux__) && !defined(__ANDROID__)) || (defined(__APPLE__) && !TARGET_OS_IPHONE)
+            CHECK(is_phys == PION_NETWATCH_PHYSICAL_FALSE);
+#endif
+        }
+        CHECK(off + (int64_t)na * PION_NETWATCH_ADDR_SIZE <= n);
+        off += (int64_t)na * PION_NETWATCH_ADDR_SIZE;
+    }
+    CHECK(off == n);
+    CHECK(saw_loopback);
+    free(buf);
+}
+
+static void test_is_physical_interface(void) {
+    // Input validation must reject bad inputs on EVERY platform (including unsupported ones).
+    CHECK(pion_netwatch_is_physical_interface(NULL, 0) == PION_NETWATCH_E_INVALID_INPUT);
+    CHECK(pion_netwatch_is_physical_interface(NULL, 4) == PION_NETWATCH_E_INVALID_INPUT);
+    static const uint8_t empty[] = "";
+    CHECK(pion_netwatch_is_physical_interface(empty, 0) == PION_NETWATCH_E_INVALID_INPUT);
+    CHECK(pion_netwatch_is_physical_interface(empty, -1) == PION_NETWATCH_E_INVALID_INPUT);
+    static const uint8_t nul_inside[] = {'e', 't', 'h', '\0', '0'};
+    CHECK(pion_netwatch_is_physical_interface(nul_inside, 5) == PION_NETWATCH_E_INVALID_INPUT);
+    static const uint8_t slash[] = "a/b";
+    CHECK(pion_netwatch_is_physical_interface(slash, 3) == PION_NETWATCH_E_INVALID_INPUT);
+    static const uint8_t bslash[] = "a\\b";
+    CHECK(pion_netwatch_is_physical_interface(bslash, 3) == PION_NETWATCH_E_INVALID_INPUT);
+    static const uint8_t dot[] = ".";
+    CHECK(pion_netwatch_is_physical_interface(dot, 1) == PION_NETWATCH_E_INVALID_INPUT);
+    static const uint8_t dotdot[] = "..";
+    CHECK(pion_netwatch_is_physical_interface(dotdot, 2) == PION_NETWATCH_E_INVALID_INPUT);
+    // Overlong name (>= NW_NAME_MAX = 64) rejected.
+    uint8_t long_name[80];
+    memset(long_name, 'a', sizeof(long_name));
+    CHECK(pion_netwatch_is_physical_interface(long_name, 64) == PION_NETWATCH_E_INVALID_INPUT);
+
+    // Valid name on unsupported platforms returns UNKNOWN (-1); on Linux/macOS returns 0 or 1 (or -1 if no sysfs).
+    static const uint8_t lo[] = "lo";
+    int32_t lo_rc = pion_netwatch_is_physical_interface(lo, 2);
+    CHECK(lo_rc == PION_NETWATCH_PHYSICAL_FALSE || lo_rc == PION_NETWATCH_PHYSICAL_UNKNOWN);
+    static const uint8_t fake[] = "nonexistent_if99";
+    int32_t fake_rc = pion_netwatch_is_physical_interface(fake, 16);
+    CHECK(fake_rc == PION_NETWATCH_PHYSICAL_FALSE || fake_rc == PION_NETWATCH_PHYSICAL_UNKNOWN);
+}
+
+#if defined(PION_NETWATCH_TESTING)
+static void test_physical_classifiers_and_win_v6_flags(void) {
+    // --- Windows IPv6 unicast address flag classifier ---
+    // Constants: IpDadStateTentative=1, Duplicate=2, Deprecated=3, Preferred=4;
+    // IpSuffixOriginRandom=5; IP_ADAPTER_ADDRESS_DNS_ELIGIBLE=0x01.
+    CHECK(pion_netwatch_test_classify_win_v6_flags(4, 2, 0x01, 3600) == 0);
+    // PreferredLifetime == 0 marks deprecated even when DadState == Preferred (4).
+    CHECK(pion_netwatch_test_classify_win_v6_flags(4, 2, 0x01, 0) == PION_NETWATCH_V6_DEPRECATED);
+    // DadState == Deprecated (3) marks deprecated even with positive PreferredLifetime.
+    CHECK(pion_netwatch_test_classify_win_v6_flags(3, 2, 0x01, 100) == PION_NETWATCH_V6_DEPRECATED);
+    // Tentative & Duplicate.
+    CHECK(pion_netwatch_test_classify_win_v6_flags(1, 2, 0x01, 3600) == PION_NETWATCH_V6_TENTATIVE);
+    CHECK(pion_netwatch_test_classify_win_v6_flags(2, 2, 0x01, 3600) == PION_NETWATCH_V6_DUPLICATED);
+    // SuffixOrigin == Random WITHOUT DNS_ELIGIBLE -> RFC 4941 temporary address.
+    CHECK(pion_netwatch_test_classify_win_v6_flags(4, 5, 0x00, 3600) == PION_NETWATCH_V6_TEMPORARY);
+    // SuffixOrigin == Random WITH DNS_ELIGIBLE -> RFC 7217 stable privacy address (NOT temporary!).
+    CHECK(pion_netwatch_test_classify_win_v6_flags(4, 5, 0x01, 3600) == 0);
+    // Combined: Random without DNS_ELIGIBLE AND PreferredLifetime == 0 -> temporary | deprecated.
+    CHECK(pion_netwatch_test_classify_win_v6_flags(4, 5, 0x00, 0) ==
+          (PION_NETWATCH_V6_TEMPORARY | PION_NETWATCH_V6_DEPRECATED));
+
+    // --- macOS physical interface classifier (enN + non-loopback/non-p2p + IFT_ETHER=6) ---
+    CHECK(pion_netwatch_test_classify_darwin_physical((const uint8_t *)"en0", 3, PION_NETWATCH_IFF_UP, 6) ==
+          PION_NETWATCH_PHYSICAL_TRUE);
+    CHECK(pion_netwatch_test_classify_darwin_physical((const uint8_t *)"en12", 4, PION_NETWATCH_IFF_BROADCAST, 6) ==
+          PION_NETWATCH_PHYSICAL_TRUE);
+    // Wrong ifi_type (not IFT_ETHER).
+    CHECK(pion_netwatch_test_classify_darwin_physical((const uint8_t *)"en0", 3, PION_NETWATCH_IFF_UP, 24) ==
+          PION_NETWATCH_PHYSICAL_FALSE);
+    // Loopback or point-to-point flags rejected even for en0.
+    CHECK(pion_netwatch_test_classify_darwin_physical((const uint8_t *)"en0", 3, PION_NETWATCH_IFF_LOOPBACK, 6) ==
+          PION_NETWATCH_PHYSICAL_FALSE);
+    CHECK(pion_netwatch_test_classify_darwin_physical((const uint8_t *)"en0", 3, PION_NETWATCH_IFF_POINTOPOINT, 6) ==
+          PION_NETWATCH_PHYSICAL_FALSE);
+    // Virtual / non-enN names rejected.
+    static const char *const non_en[] = {"awdl0", "utun0", "llw0", "bridge0", "lo0", "anpi0", "en", "en0a", "eth0"};
+    for (size_t i = 0; i < sizeof(non_en) / sizeof(non_en[0]); i++) {
+        CHECK(pion_netwatch_test_classify_darwin_physical(
+                  (const uint8_t *)non_en[i], (int64_t)strlen(non_en[i]), PION_NETWATCH_IFF_UP, 6) ==
+              PION_NETWATCH_PHYSICAL_FALSE);
+    }
+    // Invalid input rejected.
+    CHECK(pion_netwatch_test_classify_darwin_physical(NULL, 3, 0, 6) == PION_NETWATCH_E_INVALID_INPUT);
+    CHECK(pion_netwatch_test_classify_darwin_physical((const uint8_t *)"", 0, 0, 6) == PION_NETWATCH_E_INVALID_INPUT);
+
+    // --- Windows physical interface classifier ---
+    CHECK(pion_netwatch_test_classify_win_physical(1, 1) == PION_NETWATCH_PHYSICAL_TRUE);
+    CHECK(pion_netwatch_test_classify_win_physical(1, 0) == PION_NETWATCH_PHYSICAL_FALSE);
+    CHECK(pion_netwatch_test_classify_win_physical(0, 1) == PION_NETWATCH_PHYSICAL_UNKNOWN);
+    CHECK(pion_netwatch_test_classify_win_physical(0, 0) == PION_NETWATCH_PHYSICAL_UNKNOWN);
+
+    // --- Linux sysfs physical classifier with mock temp directory ---
+#if !defined(_WIN32)
+    char tmpl[] = "/tmp/pion-nw-sysfs-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    CHECK(root != NULL);
+    if (root != NULL) {
+        char p_eth[256], p_eth_dev[256], p_lo[256];
+        snprintf(p_eth, sizeof(p_eth), "%s/eth0", root);
+        snprintf(p_eth_dev, sizeof(p_eth_dev), "%s/eth0/device", root);
+        snprintf(p_lo, sizeof(p_lo), "%s/lo", root);
+        CHECK(mkdir(p_eth, 0700) == 0);
+        CHECK(mkdir(p_eth_dev, 0700) == 0);
+        CHECK(mkdir(p_lo, 0700) == 0);
+
+        CHECK(pion_netwatch_test_is_physical_with_sysfs(root, (const uint8_t *)"eth0", 4) ==
+              PION_NETWATCH_PHYSICAL_TRUE);
+        CHECK(pion_netwatch_test_is_physical_with_sysfs(root, (const uint8_t *)"lo", 2) ==
+              PION_NETWATCH_PHYSICAL_FALSE);
+        CHECK(pion_netwatch_test_is_physical_with_sysfs(root, (const uint8_t *)"veth0", 5) ==
+              PION_NETWATCH_PHYSICAL_FALSE);
+        // Traversal rejected.
+        CHECK(pion_netwatch_test_is_physical_with_sysfs(root, (const uint8_t *)"../eth0", 7) ==
+              PION_NETWATCH_E_INVALID_INPUT);
+        // Missing sysfs root returns UNKNOWN (-1), not false!
+        CHECK(pion_netwatch_test_is_physical_with_sysfs("/tmp/pion-nw-nonexistent-root-999999",
+                                                       (const uint8_t *)"eth0", 4) ==
+              PION_NETWATCH_PHYSICAL_UNKNOWN);
+
+        rmdir(p_eth_dev);
+        rmdir(p_eth);
+        rmdir(p_lo);
+        rmdir(root);
+    }
+#endif
+}
+#endif
+
 int main(void) {
     printf("netwatch C bridge test (platform %d)\n", pion_netwatch_platform());
     test_snapshot();
+    test_detailed_snapshot();
+    test_is_physical_interface();
+#if defined(PION_NETWATCH_TESTING)
+    test_physical_classifiers_and_win_v6_flags();
+#endif
     test_default_route();
     test_parse_ip_route();
     test_parse_addrs();

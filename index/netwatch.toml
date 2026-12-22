@@ -1,5 +1,5 @@
 name = "netwatch"
-version = "0.3.0"
+version = "0.3.1"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "netwatch-v0.3.0"
+tag = "netwatch-v0.3.1"
 subdir = "packages/netwatch"

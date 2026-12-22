@@ -2852,6 +2852,44 @@ int32_t pion_netwatch_is_interesting_interface(const uint8_t *name, int64_t len)
     return interesting_interface((const char *)name, (size_t)len);
 }
 
+int64_t pion_netwatch_friendly_name(const uint8_t *name, int64_t len, uint8_t *out, int64_t cap) {
+    if (!nw_validate_ifname(name, len) || cap < 0 || (cap > 0 && out == NULL)) {
+        return PION_NETWATCH_E_INVALID_INPUT;
+    }
+#if defined(PION_NW_WINDOWS)
+    int32_t status = 0;
+    IP_ADAPTER_ADDRESSES *head = win_adapters_flags(
+        GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, &status);
+    if (status != 0) {
+        return status;
+    }
+    int64_t size = 0;
+    for (IP_ADAPTER_ADDRESSES *a = head; a != NULL; a = a->Next) {
+        if (a->AdapterName == NULL || strlen(a->AdapterName) != (size_t)len ||
+            memcmp(a->AdapterName, name, (size_t)len) != 0) {
+            continue;
+        }
+        if (a->FriendlyName != NULL && a->FriendlyName[0] != L'\0') {
+            int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, a->FriendlyName, -1, NULL, 0, NULL, NULL);
+            if (need == 0) {
+                size = win_status(GetLastError());
+            } else if (cap >= need &&
+                       WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, a->FriendlyName, -1,
+                                           (char *)out, need, NULL, NULL) != need) {
+                size = win_status(GetLastError());
+            } else {
+                size = need;
+            }
+        }
+        break;
+    }
+    free(head);
+    return size;
+#else
+    return 0;
+#endif
+}
+
 int32_t pion_netwatch_is_physical_interface(const uint8_t *name, int64_t len) {
     if (!nw_validate_ifname(name, len)) {
         return PION_NETWATCH_E_INVALID_INPUT;

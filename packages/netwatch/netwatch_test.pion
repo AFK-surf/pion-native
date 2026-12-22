@@ -828,3 +828,18 @@ test "lan_addrs filters loopback, link-local, public, deprecated, temporary and 
   }
   expect(det.interface("missing").is_none(), "missing interface")
 }
+
+test "friendly names use stable adapter names" {
+  expect_err(friendly_name(""), NetwatchError::InvalidInput, "bad adapter name")
+  if platform() != 4 {
+    let name = ok_or_panic(friendly_name("missing-adapter"), "friendly-name availability")
+    expect(name.is_none(), "friendly names are Windows metadata")
+  } else {
+    for iface in ok_or_panic(snapshot(), "adapter snapshot").interfaces {
+      match ok_or_panic(friendly_name(iface.name), "friendly name by AdapterName") {
+        Some(name) => expect(name.length() > 0, "a present friendly name is nonempty")
+        None => ()
+      }
+    }
+  }
+}

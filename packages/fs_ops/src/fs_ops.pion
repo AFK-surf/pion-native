@@ -31,6 +31,8 @@ extern "C" fn pion_fs_ops_read_dir(path : Ptr, path_len : Int64, sorted : Int, o
 extern "C" fn pion_fs_ops_read_dir_stat(path : Ptr, path_len : Int64, sorted : Int, out_len : Ptr, out_status : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_mkdir(path : Ptr, path_len : Int64, mode : Int, flags : Int) -> Int
 extern "C" fn pion_fs_ops_remove(path : Ptr, path_len : Int64, recursive : Int) -> Int
+extern "C" fn pion_fs_ops_same_volume(a : Ptr, a_len : Int64, b : Ptr, b_len : Int64) -> Int
+extern "C" fn pion_fs_ops_swap_paths(a : Ptr, a_len : Int64, b : Ptr, b_len : Int64) -> Int
 extern "C" fn pion_fs_ops_rename(from : Ptr, from_len : Int64, to : Ptr, to_len : Int64, sync_dir : Int) -> Int
 extern "C" fn pion_fs_ops_read_file(path : Ptr, path_len : Int64, max_bytes : Int64, out_len : Ptr, out_status : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_write_file_atomic(
@@ -881,6 +883,25 @@ pub fn mkdir_mode(path : String, mode : Int) -> Result[Unit, FsError] {
 pub fn remove(path : String, recursive : Bool = false) -> Result[Unit, FsError] {
   let rc = pion_fs_ops_remove(str_data_ptr(path), plen(path), flag(recursive))
   let _ = path.length()
+  status_unit(rc)
+}
+
+/// Compares the volumes of two existing paths, following symbolic links.
+pub fn same_volume(a : String, b : String) -> Result[Bool, FsError] {
+  let rc = pion_fs_ops_same_volume(str_data_ptr(a), plen(a), str_data_ptr(b), plen(b))
+  let _ = a.length() + b.length()
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(rc == 1)
+  }
+}
+
+/// Atomically exchanges two existing directory entries. Returns `Unsupported` when the OS or
+/// filesystem lacks an exchange primitive. This operation does not sync the parent directories.
+pub fn swap_paths(a : String, b : String) -> Result[Unit, FsError] {
+  let rc = pion_fs_ops_swap_paths(str_data_ptr(a), plen(a), str_data_ptr(b), plen(b))
+  let _ = a.length() + b.length()
   status_unit(rc)
 }
 

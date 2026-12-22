@@ -201,6 +201,10 @@ int32_t pion_netwatch_is_interesting_interface(const uint8_t *name, int64_t len)
 // path separators, or "." / "..") on every platform.
 int32_t pion_netwatch_is_physical_interface(const uint8_t *name, int64_t len);
 
+// Windows display name keyed by the stable AdapterName. Returns the byte count (including NUL)
+// and writes only if it fits, 0 when missing or on other platforms, or a negative error.
+int64_t pion_netwatch_friendly_name(const uint8_t *name, int64_t len, uint8_t *out, int64_t cap);
+
 #if defined(PION_NETWATCH_TESTING)
 // Pure Windows IPv6 unicast address flag classifier (NL_DAD_STATE, NL_SUFFIX_ORIGIN,
 // IP_ADAPTER_ADDRESS_DNS_ELIGIBLE, PreferredLifetime).

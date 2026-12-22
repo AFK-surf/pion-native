@@ -997,3 +997,27 @@ test "exact stat and directory metadata" {
   }
   cleanup(root)
 }
+
+test "volume comparison and atomic path exchange" {
+  let dir = tmp_dir()
+  let a = dir + "/left"
+  let b_path = dir + "/right"
+  ok_or_panic(write_file_atomic(a, b("left")), "write left")
+  ok_or_panic(write_file_atomic(b_path, b("right")), "write right")
+  expect(ok_or_panic(same_volume(a, b_path), "same volume"), "temporary siblings share a volume")
+  expect_err(same_volume(a, dir + "/missing"), FsError::NotFound, "missing volume path")
+  expect_err(swap_paths("", b_path), FsError::InvalidInput, "empty exchange path")
+  match swap_paths(a, b_path) {
+    Ok(_) => {
+      expect(ok_or_panic(read_file(a), "left after exchange").to_string() == "right", "exchanged left")
+      expect(ok_or_panic(read_file(b_path), "right after exchange").to_string() == "left", "exchanged right")
+      expect_err(swap_paths(a, dir + "/missing"), FsError::NotFound, "missing exchange path")
+    }
+    Err(FsError::Unsupported) => {
+      expect(ok_or_panic(read_file(a), "left after refusal").to_string() == "left", "left entry is preserved")
+      expect(ok_or_panic(read_file(b_path), "right after refusal").to_string() == "right", "right entry is preserved")
+    }
+    Err(e) => panic(e.message())
+  }
+  cleanup(dir)
+}

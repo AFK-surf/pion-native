@@ -1,0 +1,25 @@
+[package]
+name = "sysproxy"
+version = "0.1.0"
+license = "MIT"
+description = "Read-only system proxy configuration snapshots on macOS, Windows and Linux"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_sysproxy.c"]
+libs = ["dl"]
+
+[link.macos]
+c_sources = ["native/pion_sysproxy.c"]
+frameworks = ["CFNetwork", "CoreFoundation"]
+
+[link.windows]
+c_sources = ["native/pion_sysproxy.c"]
+libs = ["winhttp"]
+
+[link.android]
+c_sources = ["native/pion_sysproxy.c"]
+
+[link.ios]
+c_sources = ["native/pion_sysproxy.c"]

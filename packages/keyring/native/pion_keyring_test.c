@@ -1282,6 +1282,101 @@ static void test_macos_keychains_double(void) {
 #endif
 }
 
+static void test_legacy_write_modes(void) {
+    const char *svc = "write", *acct = "a";
+    const uint8_t *value = (const uint8_t *)"new";
+    CHECK_EQ(pion_keyring_test_fake_keychain(1), 0);
+    fkc_put(0, svc, acct, "old");
+    CHECK_EQ(pion_keyring_set_with_flags(SYS_BE, NULL, 0, svc, 5, acct, 1, value, 3,
+                                         PION_KEYRING_POLICY_DEFAULT, NULL, 0, PION_KEYRING_SET_KEEP_LEGACY), 0);
+    CHECK(fkc_has(1, svc, acct, "new"));
+    CHECK(fkc_has(0, svc, acct, "old"));
+
+    for (int32_t policy = PION_KEYRING_POLICY_WHEN_UNLOCKED_THIS_DEVICE_ONLY;
+         policy <= PION_KEYRING_POLICY_USER_PRESENCE; ++policy) {
+        CHECK_EQ(pion_keyring_set_with_flags(SYS_BE, NULL, 0, svc, 5, acct, 1, NULL, 0, policy, NULL, 0,
+                                             PION_KEYRING_SET_MIRROR_LEGACY), PION_KEYRING_E_UNSUPPORTED_POLICY);
+    }
+    CHECK_EQ(pion_keyring_set_with_flags(SYS_BE, NULL, 0, svc, 5, acct, 1, NULL, 0,
+                                         PION_KEYRING_POLICY_DEFAULT, NULL, 0,
+                                         PION_KEYRING_SET_KEEP_LEGACY | PION_KEYRING_SET_MIRROR_LEGACY),
+             PION_KEYRING_E_INVALID_ARG);
+    CHECK(fkc_has(1, svc, acct, "new"));
+    CHECK(fkc_has(0, svc, acct, "old"));
+
+    pion_keyring_test_inject_fault(9);
+    CHECK_EQ(pion_keyring_set_with_flags(SYS_BE, NULL, 0, svc, 5, acct, 1, NULL, 0,
+                                         PION_KEYRING_POLICY_DEFAULT, NULL, 0, PION_KEYRING_SET_MIRROR_LEGACY),
+             PION_KEYRING_E_IO);
+    CHECK(fkc_has(1, svc, acct, ""));
+    CHECK(fkc_has(0, svc, acct, "old"));
+    CHECK_EQ(pion_keyring_set_with_flags(SYS_BE, NULL, 0, svc, 5, acct, 1, value, 3,
+                                         PION_KEYRING_POLICY_DEFAULT, NULL, 0, PION_KEYRING_SET_MIRROR_LEGACY), 0);
+    CHECK(fkc_has(1, svc, acct, "new"));
+    CHECK(fkc_has(0, svc, acct, "new"));
+
+    CHECK_EQ(pion_keyring_set(SYS_BE, NULL, 0, svc, 5, acct, 1, NULL, 0,
+                              PION_KEYRING_POLICY_DEFAULT, NULL, 0), 0);
+    CHECK(fkc_has(1, svc, acct, ""));
+    CHECK(fkc_has(0, svc, acct, NULL));
+    CHECK_EQ(pion_keyring_test_fake_keychain(2), 0);
+    fkc_put(0, svc, acct, "old");
+    CHECK_EQ(pion_keyring_set_with_flags(SYS_BE, NULL, 0, svc, 5, acct, 1, value, 3,
+                                         PION_KEYRING_POLICY_DEFAULT, NULL, 0, PION_KEYRING_SET_MIRROR_LEGACY),
+             PION_KEYRING_E_BACKEND_UNAVAILABLE);
+    CHECK(fkc_has(0, svc, acct, "old"));
+    CHECK_EQ(pion_keyring_set_with_flags(SYS_BE, NULL, 0, svc, 5, acct, 1, value, 3,
+                                         PION_KEYRING_POLICY_DEFAULT, NULL, 0, PION_KEYRING_SET_KEEP_LEGACY), 0);
+    CHECK(fkc_has(0, svc, acct, "new"));
+    CHECK_EQ(pion_keyring_test_fake_keychain(0), 0);
+
+    CHECK_EQ(pion_keyring_set_with_flags(FILE_BE, g_root, (int64_t)strlen(g_root), svc, 5, acct, 1, value, 3,
+                                         PION_KEYRING_POLICY_DEFAULT, NULL, 0, PION_KEYRING_SET_KEEP_LEGACY), 0);
+    CHECK_EQ(pion_keyring_set_with_flags(FILE_BE, g_root, (int64_t)strlen(g_root), svc, 5, acct, 1, NULL, 0,
+                                         PION_KEYRING_POLICY_DEFAULT, NULL, 0, PION_KEYRING_SET_MIRROR_LEGACY),
+             PION_KEYRING_E_BACKEND_UNAVAILABLE);
+}
+
+static void check_credman_locator(const loc_t *l, int32_t want) {
+    int64_t n = -1;
+    int32_t st = 0;
+    const int32_t source = PION_KEYRING_LEGACY_WINDOWS_CREDENTIAL;
+    CHECK(pion_keyring_legacy_read(source, l->b, (int64_t)l->n, &n, &st) == NULL);
+    CHECK_EQ(st, want);
+    CHECK_EQ(n, 0);
+    CHECK_EQ(pion_keyring_legacy_delete(source, l->b, (int64_t)l->n), want);
+    CHECK_EQ(pion_keyring_migrate(source, l->b, (int64_t)l->n, SYS_BE, NULL, 0, "s", 1, "a", 1,
+                                  PION_KEYRING_POLICY_DEFAULT, 0), want);
+}
+
+static void test_credman_locators(void) {
+    CHECK_EQ(pion_keyring_legacy_available(PION_KEYRING_LEGACY_WINDOWS_CREDENTIAL),
+             PION_KEYRING_E_BACKEND_UNAVAILABLE);
+    loc_t loc = { .n = 0 };
+    check_credman_locator(&loc, PION_KEYRING_E_INVALID_ARG);
+    loc_str(&loc, "target", "");
+    check_credman_locator(&loc, PION_KEYRING_E_INVALID_ARG);
+    loc.n = 0;
+    loc_put(&loc, "target", "a\0b", 3);
+    check_credman_locator(&loc, PION_KEYRING_E_INVALID_ARG);
+    loc.n = 0;
+    loc_str(&loc, "target", "\xc0\xaf");
+    check_credman_locator(&loc, PION_KEYRING_E_INVALID_ARG);
+    loc.n = 0;
+    loc_str(&loc, "target", "raw/目标");
+    check_credman_locator(&loc, PION_KEYRING_E_BACKEND_UNAVAILABLE);
+    loc_str(&loc, "extra", "field");
+    check_credman_locator(&loc, PION_KEYRING_E_INVALID_ARG);
+    uint8_t target[PION_KEYRING_MAX_LEGACY_TARGET + 1];
+    memset(target, 'x', sizeof target);
+    loc.n = 0;
+    loc_put(&loc, "target", target, sizeof target - 1);
+    check_credman_locator(&loc, PION_KEYRING_E_BACKEND_UNAVAILABLE);
+    loc.n = 0;
+    loc_put(&loc, "target", target, sizeof target);
+    check_credman_locator(&loc, PION_KEYRING_E_INVALID_ARG);
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR");
     if (tmp == NULL || tmp[0] == 0) {
@@ -1310,6 +1405,8 @@ int main(void) {
     test_threads();
     test_migration();
     test_macos_keychains_double();
+    test_legacy_write_modes();
+    test_credman_locators();
     const char *probe = getenv("PION_KEYRING_SYSTEM_PROBE");
     if (probe != NULL && strcmp(probe, "1") == 0) {
         probe_system();

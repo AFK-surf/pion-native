@@ -501,6 +501,24 @@ jobs:
           rm -f "$HBIN" "$HO_CORE" "$HO_D3D" "$HO_BIN"
           exit "$HOST_RC"
 
+      - name: Build and run keyring Credential Manager stub
+        run: |
+          set -euo pipefail
+          CC=""
+          for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
+            if [ -x "$cand" ]; then
+              CC="$cand"
+              break
+            fi
+          done
+          if [ -z "$CC" ]; then
+            CC=$(command -v gcc)
+          fi
+          BIN="$RUNNER_TEMP/pion_keyring_win_test.exe"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror packages/keyring/native/pion_keyring_win_test.c \
+            -lcrypt32 -o "$BIN"
+          "$BIN"
+
       - name: Build and run sqlite C11 bundled test suite
         run: |
           set -euo pipefail

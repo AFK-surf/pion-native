@@ -10,7 +10,7 @@
 // secret ever appears in an error. A `Keyring` holds no native handle (just the backend kind and
 // the file root), so it is a plain immutable, `Send` value.
 
-extern "C" fn pion_keyring_set(
+extern "C" fn pion_keyring_set_with_flags(
   backend : Int,
   root : Ptr,
   root_len : Int64,
@@ -23,6 +23,7 @@ extern "C" fn pion_keyring_set(
   policy : Int,
   prompt : Ptr,
   prompt_len : Int64,
+  flags : Int,
 ) -> Int
 extern "C" fn pion_keyring_get(
   backend : Int,
@@ -335,6 +336,22 @@ pub fn Keyring::supports(self : Keyring, policy : AccessPolicy) -> Result[Unit, 
   status_unit(pion_keyring_policy_status(self.kind, policy_code(policy)))
 }
 
+/// Controls writes to the legacy login keychain on macOS.
+#derive(Eq)
+pub enum LegacyWriteMode {
+  Cleanup
+  Keep
+  Mirror
+}
+
+fn legacy_write_flags(legacy : LegacyWriteMode) -> Int {
+  match legacy {
+    Cleanup => 0
+    Keep => 1
+    Mirror => 2
+  }
+}
+
 /// Stores `secret` under (`service`, `account`) with `policy`, replacing any previous value and
 /// its policy. A policy the backend cannot enforce is `Err(UnsupportedPolicy)` (or
 /// `Err(BackendUnavailable)`), and nothing is stored.
@@ -345,8 +362,9 @@ pub fn Keyring::set(
   secret : Bytes,
   policy : AccessPolicy = AccessPolicy::Default,
   prompt : String = "",
+  legacy~ : LegacyWriteMode = LegacyWriteMode::Cleanup,
 ) -> Result[Unit, KeyringError] {
-  status_unit(self.set_status(service, account, secret, policy, prompt))
+  status_unit(self.set_status_with_flags(service, account, secret, policy, prompt, legacy_write_flags(legacy)))
 }
 
 /// `set` returning the raw status (0 or a negative `KeyringError::status`).
@@ -358,7 +376,20 @@ pub fn Keyring::set_status(
   policy : AccessPolicy,
   prompt : String,
 ) -> Int {
-  let rc = pion_keyring_set(
+  self.set_status_with_flags(service, account, secret, policy, prompt, 0)
+}
+
+/// Raw status with C flags (0 = cleanup, 1 = keep, 2 = mirror).
+pub fn Keyring::set_status_with_flags(
+  self : Keyring,
+  service : String,
+  account : String,
+  secret : Bytes,
+  policy : AccessPolicy,
+  prompt : String,
+  flags : Int,
+) -> Int {
+  let rc = pion_keyring_set_with_flags(
     self.kind,
     str_data_ptr(self.root),
     self.root.length().to_int64(),
@@ -371,6 +402,7 @@ pub fn Keyring::set_status(
     policy_code(policy),
     str_data_ptr(prompt),
     prompt.length().to_int64(),
+    flags,
   )
   let _ = self.root.length() + service.length() + account.length() + secret.length() + prompt.length()
   rc
@@ -385,9 +417,10 @@ pub fn Keyring::set_string(
   secret : String,
   policy : AccessPolicy = AccessPolicy::Default,
   prompt : String = "",
+  legacy~ : LegacyWriteMode = LegacyWriteMode::Cleanup,
 ) -> Result[Unit, KeyringError] {
   let b = secret.to_bytes()
-  let rc = self.set_status(service, account, b, policy, prompt)
+  let rc = self.set_status_with_flags(service, account, b, policy, prompt, legacy_write_flags(legacy))
   zeroize(b)
   status_unit(rc)
 }
@@ -504,8 +537,9 @@ pub fn set(
   secret : Bytes,
   policy : AccessPolicy = AccessPolicy::Default,
   prompt : String = "",
+  legacy~ : LegacyWriteMode = LegacyWriteMode::Cleanup,
 ) -> Result[Unit, KeyringError] {
-  Keyring::system().set(service, account, secret, policy=policy, prompt=prompt)
+  Keyring::system().set(service, account, secret, policy=policy, prompt=prompt, legacy=legacy)
 }
 
 /// `Keyring::system().set_string(...)`.
@@ -515,8 +549,9 @@ pub fn set_string(
   secret : String,
   policy : AccessPolicy = AccessPolicy::Default,
   prompt : String = "",
+  legacy~ : LegacyWriteMode = LegacyWriteMode::Cleanup,
 ) -> Result[Unit, KeyringError] {
-  Keyring::system().set_string(service, account, secret, policy=policy, prompt=prompt)
+  Keyring::system().set_string(service, account, secret, policy=policy, prompt=prompt, legacy=legacy)
 }
 
 /// `Keyring::system().get(...)`.
@@ -655,6 +690,8 @@ pub enum LegacySource {
   /// its `AES/GCM/NoPadding` ciphertext file (`iv (12 bytes) || ciphertext || tag (16 bytes)`) and
   /// the additional authenticated data (empty for none).
   AndroidKeystore(String, String, Bytes)
+  /// Windows: a generic credential by its original TargetName (1..=1024 UTF-8 bytes, no NUL).
+  WindowsCredential(String)
 }
 
 /// How a migration ended (the copy was written and read back equal in every case).
@@ -729,6 +766,7 @@ fn source_code(src : LegacySource) -> Int {
     DpapiFile(_, _) => 2
     MacLoginKeychain(_, _) => 3
     AndroidKeystore(_, _, _) => 4
+    WindowsCredential(_) => 5
   }
 }
 
@@ -769,6 +807,7 @@ fn source_locator(src : LegacySource) -> Bytes {
       encode_locator(kv)
     }
     MacLoginKeychain(service, account) => encode_locator([("service", service.to_bytes()), ("account", account.to_bytes())])
+    WindowsCredential(target) => encode_locator([("target", target.to_bytes())])
     AndroidKeystore(alias, path, aad) => {
       let kv : Array[(String, Bytes)] = [("alias", alias.to_bytes()), ("path", path.to_bytes())]
       if aad.length() > 0 {

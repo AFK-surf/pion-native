@@ -99,6 +99,7 @@ pub let MAX_SECRET : Int = 65536
 
 let BACKEND_SYSTEM : Int = 0
 let BACKEND_FILE : Int = 1
+let BACKEND_APPLE_DATA_PROTECTION : Int = 2
 
 let E_NOT_FOUND : Int = -1
 let E_INVALID_ARG : Int = -2
@@ -288,8 +289,7 @@ pub struct Capabilities {
 // Keyring
 // ---------------------------------------------------------------------------------------------
 
-/// A secret store: the platform's (`system`) or a private directory (`file`). Every method
-/// is thread-safe; a `Keyring` is an immutable `Send` value.
+/// A thread-safe secret store. A `Keyring` is an immutable `Send` value.
 pub struct Keyring {
   priv kind : Int
   priv root : String
@@ -299,6 +299,12 @@ pub struct Keyring {
 /// backend under `$XDG_DATA_HOME/pion-keyring` or `~/.local/share/pion-keyring`).
 pub fn Keyring::system() -> Keyring {
   Keyring::{ kind: BACKEND_SYSTEM, root: "" }
+}
+
+/// The data-protection keychain on macOS and iOS. Operations use only that keychain.
+/// Missing entitlements and other platforms return `BackendUnavailable`.
+pub fn Keyring::apple_data_protection() -> Keyring {
+  Keyring::{ kind: BACKEND_APPLE_DATA_PROTECTION, root: "" }
 }
 
 /// The file backend rooted at `root` (created `0700` when missing; it must be a directory
@@ -313,7 +319,7 @@ pub fn Keyring::is_file(self : Keyring) -> Bool {
   self.kind == BACKEND_FILE
 }
 
-/// The file backend's root directory ("" for the system store).
+/// The file backend's root directory ("" for platform stores).
 pub fn Keyring::root_dir(self : Keyring) -> String {
   self.root
 }
@@ -330,8 +336,7 @@ pub fn Keyring::capabilities(self : Keyring) -> Capabilities {
   }
 }
 
-/// `Ok` when this backend can enforce `policy` here, else `UnsupportedPolicy` (static: whether
-/// this process has the entitlement it needs shows only when storing).
+/// Checks platform support for `policy`. Entitlement checks happen when accessing the store.
 pub fn Keyring::supports(self : Keyring, policy : AccessPolicy) -> Result[Unit, KeyringError] {
   status_unit(pion_keyring_policy_status(self.kind, policy_code(policy)))
 }
@@ -773,13 +778,8 @@ fn source_code(src : LegacySource) -> Int {
 fn source_locator(src : LegacySource) -> Bytes {
   match src {
     Keyring(k, service, account) => {
-      let backend = if k.kind == BACKEND_FILE {
-        "1"
-      } else {
-        "0"
-      }
       let kv : Array[(String, Bytes)] = [
-        ("backend", backend.to_bytes()),
+        ("backend", k.kind.to_string().to_bytes()),
         ("service", service.to_bytes()),
         ("account", account.to_bytes()),
       ]

@@ -1677,6 +1677,11 @@ static OSStatus kc_copy(CFStringRef cs, CFStringRef ca, int dp, int want_data, C
     if (q == NULL) {
         return errSecAllocate;
     }
+#if !KC_HAS_LEGACY
+    if (dp) {
+        CFDictionarySetValue(q, kSecUseDataProtectionKeychain, kCFBooleanTrue);
+    }
+#endif
     CFDictionarySetValue(q, kSecMatchLimit, kSecMatchLimitOne);
     if (want_data) {
         CFDictionarySetValue(q, kSecReturnData, kCFBooleanTrue);
@@ -1709,14 +1714,14 @@ static OSStatus kc_lookup(CFStringRef cs, CFStringRef ca, int want_data, CFStrin
         }
     }
 #else
-    OSStatus st = kc_copy(cs, ca, 1, want_data, prompt, res);
+    OSStatus st = kc_copy(cs, ca, 0, want_data, prompt, res);
 #endif
     return st;
 }
 
 // `noui`: refuse any authentication UI (migration reads).
 static int32_t kc_get(const char *svc, size_t sl, const char *acct, size_t al, const char *prompt, size_t pl,
-                      uint8_t **out, size_t *out_len, int noui) {
+                      uint8_t **out, size_t *out_len, int noui, int dp_only) {
     CFStringRef cs, ca, cp = NULL;
     int32_t rc = kc_names(svc, sl, acct, al, &cs, &ca);
     if (rc != 0) {
@@ -1726,7 +1731,9 @@ static int32_t kc_get(const char *svc, size_t sl, const char *acct, size_t al, c
         cp = cf_str(prompt, pl);
     }
     CFTypeRef res = NULL;
-    OSStatus st = kc_lookup(cs, ca, noui ? 2 : 1, cp, &res);
+    int want_data = noui ? 2 : 1;
+    OSStatus st = dp_only ? kc_copy(cs, ca, 1, want_data, cp, &res)
+                          : kc_lookup(cs, ca, want_data, cp, &res);
     if (st == errSecSuccess && (res == NULL || CFGetTypeID(res) != CFDataGetTypeID())) {
         rc = PION_KEYRING_E_INTERNAL;
     } else if (st == errSecSuccess) {
@@ -1754,14 +1761,14 @@ static int32_t kc_get(const char *svc, size_t sl, const char *acct, size_t al, c
     return rc;
 }
 
-static int32_t kc_exists(const char *svc, size_t sl, const char *acct, size_t al) {
+static int32_t kc_exists(const char *svc, size_t sl, const char *acct, size_t al, int dp_only) {
     CFStringRef cs, ca;
     int32_t rc = kc_names(svc, sl, acct, al, &cs, &ca);
     if (rc != 0) {
         return rc;
     }
     CFTypeRef res = NULL;
-    OSStatus st = kc_lookup(cs, ca, 0, NULL, &res);
+    OSStatus st = dp_only ? kc_copy(cs, ca, 1, 0, NULL, &res) : kc_lookup(cs, ca, 0, NULL, &res);
     rc = st == errSecSuccess ? 1 : st == errSecItemNotFound ? 0 : kc_map(st);
     if (res != NULL) {
         CFRelease(res);
@@ -2381,12 +2388,23 @@ int32_t pion_keyring_android_set_data_dir(const char *dir, int64_t dir_len) {
 // 6. Public entry points
 // =============================================================================================
 
+static int dp_available(void);
+static int32_t dp_read(const char *svc, size_t sl, const char *acct, size_t al, const char *prompt, size_t pl,
+                       uint8_t **out, size_t *n, int noui);
+static int32_t dp_write(const char *svc, size_t sl, const char *acct, size_t al, const uint8_t *sec, size_t n,
+                        int32_t policy);
+static int32_t dp_remove(const char *svc, size_t sl, const char *acct, size_t al);
+static int32_t dp_exists(const char *svc, size_t sl, const char *acct, size_t al);
+
 int32_t pion_keyring_policy_status(int32_t backend, int32_t policy) {
     if (!policy_known(policy)) {
         return PION_KEYRING_E_INVALID_ARG;
     }
     if (backend == PION_KEYRING_BACKEND_FILE) {
         return policy == PION_KEYRING_POLICY_DEFAULT ? 0 : PION_KEYRING_E_UNSUPPORTED_POLICY;
+    }
+    if (backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        return dp_available() ? 0 : PION_KEYRING_E_BACKEND_UNAVAILABLE;
     }
     if (backend != PION_KEYRING_BACKEND_SYSTEM) {
         return PION_KEYRING_E_INVALID_ARG;
@@ -2403,6 +2421,13 @@ int32_t pion_keyring_policy_status(int32_t backend, int32_t policy) {
 int32_t pion_keyring_capabilities(int32_t backend) {
     if (backend == PION_KEYRING_BACKEND_FILE) {
         return PION_KEYRING_CAP_AVAILABLE | PION_KEYRING_CAP_PERSISTENT;
+    }
+    if (backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        if (!dp_available()) {
+            return 0;
+        }
+        return PION_KEYRING_CAP_AVAILABLE | PION_KEYRING_CAP_BIOMETRY | PION_KEYRING_CAP_HARDWARE_ISOLATION |
+               PION_KEYRING_CAP_PERSISTENT;
     }
     if (backend != PION_KEYRING_BACKEND_SYSTEM) {
         return PION_KEYRING_E_INVALID_ARG;
@@ -2432,6 +2457,9 @@ const char *pion_keyring_backend_name(int32_t backend) {
         return "file";
 #endif
     }
+    if (backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        return "apple-data-protection";
+    }
     if (backend != PION_KEYRING_BACKEND_SYSTEM) {
         return "";
     }
@@ -2453,7 +2481,7 @@ static int32_t check_args(int32_t backend, const char *root, int64_t root_len, c
         if (!path_ok(root, root_len)) {
             return PION_KEYRING_E_INVALID_ARG;
         }
-    } else if (backend != PION_KEYRING_BACKEND_SYSTEM) {
+    } else if (backend != PION_KEYRING_BACKEND_SYSTEM && backend != PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
         return PION_KEYRING_E_INVALID_ARG;
     }
     if (!name_ok(svc, sl) || !name_ok(acct, al)) {
@@ -2485,6 +2513,9 @@ int32_t pion_keyring_set_with_flags(int32_t backend, const char *root, int64_t r
         (flags != 0 && flags != PION_KEYRING_SET_KEEP_LEGACY && flags != PION_KEYRING_SET_MIRROR_LEGACY)) {
         return PION_KEYRING_E_INVALID_ARG;
     }
+    if (flags == PION_KEYRING_SET_MIRROR_LEGACY && backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        return PION_KEYRING_E_BACKEND_UNAVAILABLE;
+    }
     if (flags == PION_KEYRING_SET_MIRROR_LEGACY && policy != PION_KEYRING_POLICY_DEFAULT) {
         return PION_KEYRING_E_UNSUPPORTED_POLICY;
     }
@@ -2494,6 +2525,9 @@ int32_t pion_keyring_set_with_flags(int32_t backend, const char *root, int64_t r
     static const uint8_t empty = 0;
     const uint8_t *sec = secret_len > 0 ? secret : &empty;
     size_t sl = (size_t)service_len, al = (size_t)account_len, n = (size_t)secret_len;
+    if (backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        return dp_write(service, sl, account, al, sec, n, policy);
+    }
     if (backend == PION_KEYRING_BACKEND_SYSTEM) {
         int handled;
         rc = kc_system_set(service, sl, account, al, sec, n, policy, flags, &handled);
@@ -2557,9 +2591,11 @@ void *pion_keyring_get(int32_t backend, const char *root, int64_t root_len, cons
 #else
         rc = file_get(root, (size_t)root_len, service, sl, account, al, &out, &n);
 #endif
+    } else if (backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        rc = dp_read(service, sl, account, al, prompt, (size_t)prompt_len, &out, &n, 0);
     } else {
 #if defined(__APPLE__)
-        rc = kc_get(service, sl, account, al, prompt, (size_t)prompt_len, &out, &n, 0);
+        rc = kc_get(service, sl, account, al, prompt, (size_t)prompt_len, &out, &n, 0, 0);
 #elif defined(_WIN32)
         (void)prompt;
         rc = cred_get(service, sl, account, al, &out, &n, 0);
@@ -2604,6 +2640,9 @@ int32_t pion_keyring_delete(int32_t backend, const char *root, int64_t root_len,
         return file_delete(root, (size_t)root_len, service, sl, account, al);
 #endif
     }
+    if (backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        return dp_remove(service, sl, account, al);
+    }
 #if defined(__APPLE__)
     return kc_delete(service, sl, account, al);
 #elif defined(_WIN32)
@@ -2635,8 +2674,11 @@ int32_t pion_keyring_exists(int32_t backend, const char *root, int64_t root_len,
         return file_exists(root, (size_t)root_len, service, sl, account, al);
 #endif
     }
+    if (backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        return dp_exists(service, sl, account, al);
+    }
 #if defined(__APPLE__)
-    return kc_exists(service, sl, account, al);
+    return kc_exists(service, sl, account, al, 0);
 #elif defined(_WIN32)
     uint8_t *unused = NULL;
     size_t unused_len = 0;
@@ -2826,10 +2868,10 @@ static int32_t kr_loc_parse(const uint8_t *loc, size_t n, kr_loc_t *k) {
     memset(k, 0, sizeof *k);
     const uint8_t *v;
     size_t vl;
-    if (!loc_get(loc, n, "backend", &v, &vl) || vl != 1 || (v[0] != '0' && v[0] != '1')) {
+    if (!loc_get(loc, n, "backend", &v, &vl) || vl != 1 || v[0] < '0' || v[0] > '2') {
         return PION_KEYRING_E_INVALID_ARG;
     }
-    k->backend = v[0] == '1' ? PION_KEYRING_BACKEND_FILE : PION_KEYRING_BACKEND_SYSTEM;
+    k->backend = v[0] - '0';
     k->svc = loc_text(loc, n, "service", PION_KEYRING_MAX_NAME, &k->sl);
     k->acct = loc_text(loc, n, "account", PION_KEYRING_MAX_NAME, &k->al);
     if (k->backend == PION_KEYRING_BACKEND_FILE) {
@@ -2845,9 +2887,12 @@ static int32_t kr_loc_parse(const uint8_t *loc, size_t n, kr_loc_t *k) {
 // Reads an entry of this keyring without ever showing UI (Apple: authentication UI refused).
 static int32_t kr_read_noui(int32_t backend, const char *root, size_t rl, const char *svc, size_t sl, const char *acct,
                             size_t al, uint8_t **out, size_t *out_len) {
+    if (backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        return dp_read(svc, sl, acct, al, NULL, 0, out, out_len, 1);
+    }
 #if defined(__APPLE__)
     if (backend == PION_KEYRING_BACKEND_SYSTEM) {
-        int32_t rc = kc_get(svc, sl, acct, al, NULL, 0, out, out_len, 1);
+        int32_t rc = kc_get(svc, sl, acct, al, NULL, 0, out, out_len, 1, 0);
         if (rc == 0 && *out == NULL) {
             rc = PION_KEYRING_E_NOMEM;
         }
@@ -3421,6 +3466,9 @@ static int32_t fkc_write(int dp, const char *svc, size_t sl, const char *acct, s
         return PION_KEYRING_E_QUOTA_EXCEEDED;
     }
     fkc_item_t *it = fkc_find(dp, svc, sl, acct, al);
+    if (dp && it != NULL && fault_fires(10)) {
+        return io_error(5);
+    }
     for (int i = 0; it == NULL && i < FKC_SLOTS; i++) {
         if (!g_fkc[dp ? 1 : 0][i].used) {
             it = &g_fkc[dp ? 1 : 0][i];
@@ -3501,7 +3549,7 @@ int32_t pion_keyring_test_fake_keychain_get(int32_t dp, const char *svc, int64_t
     return 1;
 }
 
-#if defined(__APPLE__) && KC_HAS_LEGACY
+#if defined(__APPLE__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 static int32_t akc_read(int dp, const char *svc, size_t sl, const char *acct, size_t al, uint8_t **out, size_t *n) {
@@ -3646,6 +3694,57 @@ static const kcs_t *kcs_get(void) {
 #endif
 }
 
+static int32_t kcs_status(int32_t rc) { return rc == KCS_NO_DP ? PION_KEYRING_E_BACKEND_UNAVAILABLE : rc; }
+
+static const kcs_t *dp_ops(void) {
+#if defined(__APPLE__)
+    return g_fkc_mode != 0 ? &g_fkc_ops : &g_akc_ops;
+#else
+    return kcs_get();
+#endif
+}
+
+static int dp_available(void) { return dp_ops() != NULL; }
+
+static int32_t dp_read(const char *svc, size_t sl, const char *acct, size_t al, const char *prompt, size_t pl,
+                       uint8_t **out, size_t *n, int noui) {
+    if (g_fkc_mode != 0) {
+        return kcs_status(g_fkc_ops.read(1, svc, sl, acct, al, out, n));
+    }
+#if defined(__APPLE__)
+    return kc_get(svc, sl, acct, al, prompt, pl, out, n, noui, 1);
+#else
+    (void)prompt;
+    (void)pl;
+    (void)noui;
+    return PION_KEYRING_E_BACKEND_UNAVAILABLE;
+#endif
+}
+
+static int32_t dp_write(const char *svc, size_t sl, const char *acct, size_t al, const uint8_t *sec, size_t n,
+                        int32_t policy) {
+    const kcs_t *k = dp_ops();
+    return k == NULL ? PION_KEYRING_E_BACKEND_UNAVAILABLE : kcs_status(k->write(1, svc, sl, acct, al, sec, n, policy));
+}
+
+static int32_t dp_remove(const char *svc, size_t sl, const char *acct, size_t al) {
+    const kcs_t *k = dp_ops();
+    return k == NULL ? PION_KEYRING_E_BACKEND_UNAVAILABLE : kcs_status(k->remove(1, svc, sl, acct, al));
+}
+
+static int32_t dp_exists(const char *svc, size_t sl, const char *acct, size_t al) {
+#if defined(__APPLE__)
+    if (g_fkc_mode == 0) {
+        return kc_exists(svc, sl, acct, al, 1);
+    }
+#endif
+    uint8_t *value = NULL;
+    size_t n = 0;
+    int32_t rc = dp_read(svc, sl, acct, al, NULL, 0, &value, &n, 1);
+    wipe_free(value, n);
+    return rc == 0 ? 1 : rc == PION_KEYRING_E_NOT_FOUND ? 0 : rc;
+}
+
 // Ordinary writes preserve the login fallback and cleanup. Mirror requires DP and uses
 // the single-store write on both keychains, so a failed update cannot delete the old item.
 static int32_t kc_system_set(const char *svc, size_t sl, const char *acct, size_t al,
@@ -3764,8 +3863,6 @@ typedef struct {
 // The keychain is chosen once, by the destination snapshot (`dest_open`), and every later
 // write / verify / rollback goes to that one keychain only: a KCS_NO_DP then is an error,
 // never a switch to the other keychain.
-static int32_t kcs_status(int32_t rc) { return rc == KCS_NO_DP ? PION_KEYRING_E_BACKEND_UNAVAILABLE : rc; }
-
 // The snapshot read that also locks the keychain (`login`).
 static int32_t dest_open(dest_t *d, uint8_t **out, size_t *n) {
     *out = NULL;
@@ -3774,7 +3871,7 @@ static int32_t dest_open(dest_t *d, uint8_t **out, size_t *n) {
         return kr_read_noui(d->backend, d->root, d->rl, d->svc, d->sl, d->acct, d->al, out, n);
     }
     int32_t rc = d->kc->read(1, d->svc, d->sl, d->acct, d->al, out, n);
-    d->login = rc == KCS_NO_DP; // no data-protection keychain in this process: the login one
+    d->login = d->backend == PION_KEYRING_BACKEND_SYSTEM && rc == KCS_NO_DP;
     if (d->login) {
         rc = d->kc->read(0, d->svc, d->sl, d->acct, d->al, out, n);
     }
@@ -4051,6 +4148,10 @@ static int kr_same_entry(const kr_loc_t *k, int32_t backend, const char *root, s
     if (k->sl != sl || k->al != al || memcmp(k->svc, svc, sl) != 0 || memcmp(k->acct, acct, al) != 0) {
         return 0; // entries are keyed by (service, account) in every store
     }
+    if (k->backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION || backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        // A system keyring can address the same data-protection entry.
+        return k->backend != PION_KEYRING_BACKEND_FILE && backend != PION_KEYRING_BACKEND_FILE;
+    }
     char *a = NULL, *b = NULL;
     size_t an = 0, bn = 0;
     int32_t ka = kr_file_root(k->backend, k->root, k->rl, &a, &an);
@@ -4080,6 +4181,18 @@ static int32_t kr_release(const kr_loc_t *k, int32_t backend, const char *root, 
                           const char *acct, size_t al, const uint8_t *sec, size_t secl) {
     if (kr_same_entry(k, backend, root, rl, svc, sl, acct, al) != 0) {
         return KR_KEPT;
+    }
+    if (k->backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION) {
+        uint8_t *cur = NULL;
+        size_t cl = 0;
+        int32_t rc = dp_read(k->svc, k->sl, k->acct, k->al, NULL, 0, &cur, &cl, 1);
+        if (rc == 0) {
+            rc = (fault_fires(7) || !ct_equal(cur, cl, sec, secl))
+                     ? KR_KEPT
+                     : dp_remove(k->svc, k->sl, k->acct, k->al);
+        }
+        wipe_free(cur, cl);
+        return rc == PION_KEYRING_E_NOT_FOUND ? 0 : rc;
     }
     if (k->backend == PION_KEYRING_BACKEND_FILE) {
 #if defined(_WIN32)
@@ -4412,7 +4525,7 @@ int32_t pion_keyring_migrate(int32_t source, const uint8_t *loc, int64_t loc_len
         // and keep the source, below.)
         int same = k.backend == backend && k.sl == sl && k.al == al && memcmp(k.svc, service, sl) == 0 &&
                    memcmp(k.acct, account, al) == 0 &&
-                   (backend == PION_KEYRING_BACKEND_SYSTEM || (k.rl == rl && memcmp(k.root, root, rl) == 0));
+                   (backend != PION_KEYRING_BACKEND_FILE || (k.rl == rl && memcmp(k.root, root, rl) == 0));
         kr_loc_free(&k);
         if (same) {
             return PION_KEYRING_E_INVALID_ARG;
@@ -4437,7 +4550,9 @@ int32_t pion_keyring_migrate(int32_t source, const uint8_t *loc, int64_t loc_len
     d.sl = sl;
     d.acct = account;
     d.al = al;
-    d.kc = backend == PION_KEYRING_BACKEND_SYSTEM ? kcs_get() : NULL;
+    d.kc = backend == PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION ? dp_ops()
+           : backend == PION_KEYRING_BACKEND_SYSTEM                ? kcs_get()
+                                                                  : NULL;
     d.login = 0;
     uint8_t *prev = NULL;
     size_t prevl = 0;

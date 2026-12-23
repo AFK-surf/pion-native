@@ -695,3 +695,69 @@ test "Windows credential locator validation" {
     )
   }
 }
+
+fn expect_dp_unavailable(k : Keyring) -> Unit {
+  expect_err(k.get("svc", "acct"), KeyringError::BackendUnavailable, "DP get unavailable")
+  expect_err(k.set_string("svc", "acct", "refused"), KeyringError::BackendUnavailable, "DP set unavailable")
+  expect_err(k.delete("svc", "acct"), KeyringError::BackendUnavailable, "DP delete unavailable")
+  expect_err(k.exists("svc", "acct"), KeyringError::BackendUnavailable, "DP exists unavailable")
+}
+
+test "Apple data-protection backend capabilities" {
+  let k = Keyring::apple_data_protection()
+  let caps = k.capabilities()
+  expect(!k.is_file() && k.root_dir() == "", "DP kind")
+  expect(caps.backend == "apple-data-protection" && caps.available == is_apple(), "DP capabilities")
+  if !is_apple() {
+    expect_err(k.supports(AccessPolicy::Default), KeyringError::BackendUnavailable, "DP policy unavailable")
+    expect_dp_unavailable(k)
+  }
+}
+
+test "Apple data-protection backend uses only the DP store" {
+  let k = Keyring::apple_data_protection()
+  let login = LegacySource::MacLoginKeychain("svc", "acct")
+  expect(pion_keyring_test_fake_keychain(1) == 0, "enable keychain double")
+  ok_or_panic(Keyring::system().set_string("svc", "acct", "login", legacy=LegacyWriteMode::Mirror), "seed login")
+  expect(ok_or_panic(k.delete("svc", "acct"), "delete DP seed"), "DP seed deleted")
+  expect(ok_or_panic(k.get("svc", "acct"), "login-only get") == None, "login entry hidden")
+  expect(!ok_or_panic(k.exists("svc", "acct"), "login-only exists"), "login entry absent from DP")
+  expect(!ok_or_panic(k.delete("svc", "acct"), "login-only delete"), "no DP entry deleted")
+  expect(ok_or_panic(login.read(), "read login") == Some(b("login")), "login entry retained")
+
+  ok_or_panic(k.set_string("svc", "acct", "old"), "DP add")
+  expect(ok_or_panic(k.exists("svc", "acct"), "DP exists"), "DP entry present")
+  pion_keyring_test_inject_fault(10)
+  expect_err(k.set_string("svc", "acct", "refused"), KeyringError::IoError(5), "DP update failed")
+  expect(ok_or_panic(k.get("svc", "acct", prompt="Read secret"), "DP get") == Some(b("old")), "old DP value retained")
+  ok_or_panic(k.set_string("svc", "acct", "new", legacy=LegacyWriteMode::Keep), "DP update")
+  expect_err(
+    k.set_string("svc", "acct", "refused", legacy=LegacyWriteMode::Mirror),
+    KeyringError::BackendUnavailable,
+    "DP mirror refused",
+  )
+  expect(ok_or_panic(k.get("svc", "acct"), "DP after refused mirror") == Some(b("new")), "DP value unchanged")
+  expect(ok_or_panic(login.read(), "login after DP writes") == Some(b("login")), "DP writes leave login intact")
+
+  let src = LegacySource::Keyring(k, "svc", "acct")
+  expect(ok_or_panic(src.read(), "read DP locator") == Some(b("new")), "locator selects DP")
+  expect(
+    migrated(k.migrate_from(src, "migrated", "acct", delete_source=true), "DP migration") ==
+    MigrateOutcome::CopiedSourceRemoved,
+    "DP migration removed source",
+  )
+  expect(ok_or_panic(k.get("migrated", "acct"), "migrated get") == Some(b("new")), "DP migration wrote destination")
+  expect(ok_or_panic(k.get("svc", "acct"), "migrated source get") == None, "DP source removed")
+  expect(ok_or_panic(login.read(), "login after DP migration") == Some(b("login")), "DP migration leaves login intact")
+
+  expect(pion_keyring_test_fake_keychain(2) == 0, "simulate missing entitlement")
+  ok_or_panic(Keyring::system().set_string("svc", "acct", "login"), "seed login without entitlement")
+  expect_dp_unavailable(k)
+  expect(ok_or_panic(login.read(), "login without entitlement") == Some(b("login")), "missing entitlement leaves login intact")
+  expect_migrate_err(
+    k.migrate_from(login, "svc", "acct", delete_source=true),
+    MigrateError::Failed(KeyringError::BackendUnavailable),
+    "DP migration missing entitlement",
+  )
+  expect(pion_keyring_test_fake_keychain(0) == 0, "disable keychain double")
+}

@@ -28,6 +28,8 @@ extern "C" {
 //       (absolute `XDG_DATA_HOME` only), else `$HOME/.local/share/pion-keyring`.
 //   PION_KEYRING_BACKEND_FILE    the file backend rooted at an explicit directory (every
 //       platform; deterministic, never touches the host keychain, used by tests and CI).
+//   PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION  the Apple data-protection keychain only
+//       (macOS / iOS; BACKEND_UNAVAILABLE on other platforms or without the entitlement).
 //
 // File backend: `root` is created `0700` when missing and must be a directory owned by the
 // effective user with no group / other permission bits, opened `O_DIRECTORY | O_NOFOLLOW`
@@ -69,6 +71,7 @@ extern "C" {
 
 #define PION_KEYRING_BACKEND_SYSTEM 0
 #define PION_KEYRING_BACKEND_FILE   1
+#define PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION 2
 
 #define PION_KEYRING_POLICY_DEFAULT                        0
 #define PION_KEYRING_POLICY_WHEN_UNLOCKED_THIS_DEVICE_ONLY 1
@@ -254,7 +257,8 @@ int32_t pion_keyring_migrate(int32_t source, const uint8_t *loc, int64_t loc_len
 // Test hook: arms migration step `step` on the calling thread to fail once (1 read, 2 decode,
 // 3 write, 4 verify, 5 removal of the source, 6 the rollback of the destination, 7 the source
 // found changed at removal, 8 (keychain test double, until disarmed) every data-protection
-// removal reports no data-protection keychain, 9 a fake login-keychain write;
+// removal reports no data-protection keychain, 9 a fake login-keychain write,
+// 10 a fake data-protection update of an existing item;
 // several may be armed; 0 disarms all).
 void pion_keyring_test_inject_fault(int32_t step);
 // Test hook: `fn(arg)` runs once on the calling thread right before the next migration removes

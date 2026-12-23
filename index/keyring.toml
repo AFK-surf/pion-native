@@ -1,5 +1,5 @@
 name = "keyring"
-version = "0.3.0"
+version = "0.3.1"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "keyring-v0.3.0"
+tag = "keyring-v0.3.1"
 subdir = "packages/keyring"

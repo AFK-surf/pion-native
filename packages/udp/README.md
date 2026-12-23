@@ -8,6 +8,8 @@ kernel, behind a safe Pion API. The native layer (`native/pion_udp.{h,c}`, C11) 
 | --- | --- | --- | --- | --- |
 | ECN send / receive | `IP_TOS` / `IPV6_TCLASS` cmsg, `IP_RECVTOS` / `IPV6_RECVTCLASS` | same (1-byte `IPV6_TCLASS` ABI quirk handled) | same (`IP_TOS` as `u8` on FreeBSD; NetBSD sends none) | `IP_ECN` / `IPV6_ECN` |
 | DSCP (process-wide or per send) | DSCP << 2 \| ECN in the same cmsg; `EINVAL` latch for kernels rejecting `IP_TOS` (committed only after the retry succeeds) | same | same | — (no effect) |
+| Strict DSCP (`try_set_dscp`) | yes | macOS yes; iOS `Unsupported` | yes; NetBSD `Unsupported` | `Unsupported` |
+| Waiting on many sockets (`UdpPoller`) + cross-thread wake (`UdpWaker`) | `poll(2)` + pipe | `poll(2)` + pipe | `poll(2)` + pipe | `WSAPoll` + loopback TCP connection |
 | Destination address / interface (`dst_ip`, `interface_index`) | `IP_PKTINFO`, `IPV6_PKTINFO` | `IP_RECVDSTADDR`, `IPV6_PKTINFO` | `IP_RECVDSTADDR`, `IPV6_PKTINFO` | `IP_PKTINFO`, `IPV6_PKTINFO` |
 | Explicit source address (`src_ip`) | `IP_PKTINFO` / `IPV6_PKTINFO` | `IP_PKTINFO` (`sendmsg`), `IP_RECVDSTADDR` (`sendmsg_x`) / `IPV6_PKTINFO` | `IP_SENDSRCADDR` (FreeBSD: only when bound to `0.0.0.0`) | `IP_PKTINFO` / `IPV6_PKTINFO` |
 | No IP fragmentation (`may_fragment`) | `IP_PMTUDISC_PROBE`, `IPV6_PMTUDISC_PROBE`, `IPV6_DONTFRAG` | `IP_DONTFRAG`, `IPV6_DONTFRAG` | `IP_DONTFRAG` (FreeBSD), `IPV6_DONTFRAG` | `IP_DONTFRAGMENT`, `IPV6_DONTFRAG` |
@@ -52,6 +54,15 @@ in-flight operations drain, and only then closes the descriptor — a racing ope
 touch a reused fd. Closed, stale (slot reused) and forged handles return `UdpError::BadHandle`;
 slots retire instead of wrapping their generation.
 
+`UdpPoller` and `UdpWaker` (0.1.4) hold the same kind of handle into a table of 256 pollers. A
+poller wait has no 50 ms slices: it sleeps in one `poll(2)` / `WSAPoll` until a socket is ready, its
+timeout ends, or its wake channel is signalled by `wake`, by a registration change, by the close of
+a registered socket, or by its own close. A socket stays pinned only while a wait is using it, so
+`UdpSocket::close` never waits for more than that wakeup. If the OS keeps refusing the wake signal,
+a close or `wake` closes the channel instead, which ends the wait just as well; the poller then no
+longer blocks and returns `OsError` once nothing is due. `UdpPoller` is not `Send`: its thread
+adds, modifies, removes, waits and closes. `UdpWaker` and `UdpSocket` are `Send`.
+
 ## Usage
 
 ```pion
@@ -77,6 +88,35 @@ fn echo_once() -> Result[Int, udp::UdpError] {
 }
 ```
 
+One thread can wait on many sockets, and other threads can interrupt it (0.1.4):
+
+```pion
+fn serve(a : udp::UdpSocket, b : udp::UdpSocket) -> Result[Unit, udp::UdpError] {
+  let poller = udp::UdpPoller::new()?
+  poller.add(a, 0, udp::EVENT_READ)?
+  poller.add(b, 1, udp::EVENT_READ | udp::EVENT_WRITE)?
+  let waker = poller.waker() // Send: hand it to other threads, which call `waker.wake()`
+  let _ = waker
+  let events : Array[udp::UdpEvent] = []
+  let mut open = 2
+  while open > 0 {
+    let n = poller.wait_into(events, -1)?
+    for i in 0..<n {
+      let e = events[i]
+      if e.events == udp::EVENT_WAKE {
+        // Another thread has work for this one (token -1).
+      } else if e.events == udp::EVENT_CLOSED {
+        open = open - 1 // socket `e.token` was closed and is no longer registered
+      } else {
+        // Drain socket `e.token`, or lower its interest with `modify`.
+      }
+    }
+  }
+  poller.close()
+  Ok(())
+}
+```
+
 - `UdpSocket::bind(addr, v6only?)` — `v6only=false` with `IpAddr::unspecified_v6()` gives a
   dual-stack socket; IPv4 peers are then addressed as `ip.to_ipv6_mapped()`.
 - `try_send` reports every error; `send` returns only `WouldBlock` / `BadHandle` / argument
@@ -87,6 +127,18 @@ fn echo_once() -> Result[Int, udp::UdpError] {
 - `set_apple_fast_path(true)` opts into `sendmsg_x` / `recvmsg_x` (off by default, like upstream;
   `Unsupported` off Apple or when the OS lacks the calls).
 - `set_dscp(d)` marks every datagram of the process; `try_send_with_dscp` overrides per call.
+- `try_set_dscp(d)` (0.1.4) is the strict form: `InvalidInput` outside `1..=63` on every platform,
+  then `Unsupported` where the mark cannot be sent (Windows, iOS, NetBSD); an error changes nothing.
+  `clear_dscp()` stops marking. `set_dscp` keeps its behaviour. `Ok` means the mark is requested for
+  every datagram whose send does not name its own (`try_send_with_dscp`); networks may still rewrite
+  it, and a kernel that rejects `IP_TOS` drops it.
+- `UdpPoller` (0.1.4) watches up to `POLLER_MAX_SOCKETS` (64) sockets. Readiness is level-triggered,
+  so drain the socket or lower its interest with `modify`; interest 0 reports only the close.
+  Closing a registered socket gives one `EVENT_CLOSED` and unregisters it. Wakes sent before a wait
+  are kept and merged into one `EVENT_WAKE`; edits and closes never appear as `EVENT_WAKE`. One wait
+  runs at a time per poller. `add` returns `BadHandle` for a closed socket, `InvalidInput` for one
+  already registered, `TableFull` when full; `remove` succeeds even if not registered. After
+  `close`, the poller and its wakers return `BadHandle`.
 - Allocation-free hot-path variants return raw status codes instead of `Result`:
   `recv_status`, `send_to_status`, `send_segments_status`, `poll_status` (`STATUS_WOULD_BLOCK`,
   `UdpError::from_status`).
@@ -120,22 +172,29 @@ fn echo_once() -> Result[Int, udp::UdpError] {
   `effective_segment_size`) plus handle safety, invalid input, DSCP, `dst_ip`, `send_batch`,
   `may_fragment`, no-`SIGPIPE`, EINVAL-keeps-GSO, zero-length datagrams (also over `sendmsg_x`,
   plus the 32-segment limit), bounded poll deadlines and event validation, a 3-sender /
-  3-receiver / 2-closer race and close-wakes-infinite-poll (exactly `BadHandle`). 26 tests on
-  macOS, 24 on Linux (two are Apple-only).
+  3-receiver / 2-closer race and close-wakes-infinite-poll (exactly `BadHandle`), strict DSCP, and the poller: masks and interest 0,
+  invalid input, table limits, wake before an unlimited wait, one OS poll for a 200 ms idle wait,
+  fair turns with room for one event, wake signals that are refused once, for good or lost,
+  socket and poller closes ending an unlimited wait, edits during a wait, one socket in several
+  pollers, and a wait / wake / modify / close stress. 42 tests on macOS, 39 on Linux
+  (three are Apple-only). Windows CI runs the 13 poller tests.
   Green under `-O2 -Wall -Wextra -Werror`, ASan + UBSan and TSan on macOS arm64 and Linux x86_64;
   compiles warning-free for iOS, Android (NDK r27), FreeBSD, NetBSD, OpenBSD and Windows (MinGW).
-- `udp_test.pion` (27 tests): the same suite through the Pion API plus address parsing /
-  formatting, the allocation-free `*_status` API, a compile-time `UdpSocket: Send` check
+- `udp_test.pion` (33 tests): the same suite through the Pion API plus address parsing /
+  formatting, the allocation-free `*_status` API, compile-time `UdpSocket: Send` and `UdpWaker: Send` checks
   (`pionc test` type-checks a `scope` / `spawn` helper) and the `meta` memo: every field of the
   record changed one at a time against a fresh decode (length, stride, source family / address /
   port / flow label / scope, ECN, traffic class, destination family / high and low 64 bits,
   interface flag and index, truncation; a changed record never returns the memoized value, and
   returning to an older record decodes it again), and real batches (empty, partial, two peers
   alternating over 4 rounds, a 65,507-byte datagram followed by a 5-byte one from the same peer;
-  9,000 bytes on Darwin, which caps a datagram at `net.inet.udp.maxdgram`, 9,216 B by default).
+  9,000 bytes on Darwin, which caps a datagram at `net.inet.udp.maxdgram`, 9,216 B by default),
+  plus strict DSCP and the single-threaded `UdpPoller` / `UdpWaker` contract.
 - `e2e/threads` (`pionc run packages/udp/e2e/threads`; tests have no `World`): 4 threads share one
   sending socket while a fifth receives 8,000 datagrams intact, then 3 threads blocked in an
-  infinite poll all wake with `BadHandle` when a fourth closes the socket.
+  infinite poll all wake with `BadHandle` when a fourth closes the socket. Then 200 rounds in which
+  a `UdpPoller` waits without a timeout and edits its registrations while 3 threads wake it and
+  another sends to one of its sockets and closes the other; a lost event fails the round after 30 s.
 - The upstream `KernelVersion` parser unit tests have no public surface here; the parser accepts
   `major.minor[.patch][-suffix]` and GSO is gated on `>= 4.18` the same way.
 

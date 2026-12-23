@@ -1,7 +1,9 @@
 ///| Multi-threaded end-to-end check for `packages/udp` (tests have no `World`, so this runs as a
 ///| program): 4 threads share one sending `UdpSocket`, 1 thread receives on another, then a
-///| closer races 3 pollers blocked forever on a third socket. Exits 0 when every datagram arrived
-///| intact and every poller observed the close as `BadHandle`.
+///| closer races 3 pollers blocked forever on a third socket, then other threads wake a
+///| `UdpPoller`, send to its sockets and close them while its owner waits without a timeout and
+///| edits its registrations. Exits 0 when every datagram arrived intact, every poller observed the
+///| close as `BadHandle`, and the `UdpPoller` lost no wake, datagram or close.
 ///|
 ///|   pionc run packages/udp/e2e/threads
 
@@ -23,6 +25,116 @@ fn payload(sender : Int, i : Int) -> Bytes {
     b[j] = ((sender * 31 + i + j) & 0xFF).to_byte()
   }
   b
+}
+
+let POLLER_ROUNDS : Int = 200
+let WAKERS : Int = 3
+let WAKES : Int = 50
+let ROUND_LIMIT_NS : Int64 = 30000000000L
+
+// One round: the owner waits (-1) on two sockets while WAKERS threads wake it, one thread sends to
+// `data` and then closes `victim`. A watchdog ends a round that lost an event. Returns "" or what
+// went wrong.
+fn poller_round(world : World, round : Int) -> Result[String, udp::UdpError] {
+  let localhost = udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)
+  let p = udp::UdpPoller::new()?
+  let data = udp::UdpSocket::bind(localhost)?
+  let victim = udp::UdpSocket::bind(localhost)?
+  let dst = data.local_addr()?
+  let waker = p.waker()
+  p.add(data, 1, udp::EVENT_READ)?
+  p.add(victim, 2, if round % 2 == 0 { udp::EVENT_READ } else { 0 })?
+  let failures = AtomicInt::new(0)
+  let wakers_done = AtomicInt::new(0)
+  let owner_done = AtomicInt::new(0)
+  let expired = AtomicInt::new(0)
+  let idle = udp::UdpSocket::bind(localhost)?
+  let out : Array[udp::UdpEvent] = []
+  let mut problem = ""
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<WAKERS {
+      spawn(sc, fn() -> Unit {
+        for _ in 0..<WAKES {
+          if waker.wake().is_err() {
+            let _ = failures.fetch_add(1)
+          }
+        }
+        // The last wake comes after the count, so the owner always sees the final count.
+        let _ = wakers_done.fetch_add(1)
+        if waker.wake().is_err() {
+          let _ = failures.fetch_add(1)
+        }
+      })
+    }
+    spawn(sc, fn() -> Unit {
+      let sent = victim.send_to_status(dst, payload(0, round), 0, 8)
+      let closed = victim.close()
+      if sent != 0 || closed.is_err() {
+        let _ = failures.fetch_add(1)
+        let _ = waker.wake()
+      }
+    })
+    spawn(sc, fn() -> Unit {
+      let limit = udp::monotonic_ns() + ROUND_LIMIT_NS
+      while owner_done.load() == 0 && expired.load() == 0 {
+        let _ = idle.poll_status(1, 2) // a 2 ms nap: nothing is sent to `idle`
+        if udp::monotonic_ns() > limit {
+          let _ = expired.fetch_add(1)
+          let _ = waker.wake()
+        }
+      }
+    })
+    let mut got_data = false
+    let mut got_close = false
+    let mut edits = 0
+    while problem == "" && failures.load() == 0 && !(got_data && got_close && wakers_done.load() == WAKERS) {
+      match p.wait_into(out, -1) {
+        Ok(n) => {
+          if n == 0 {
+            problem = "an unlimited wait returned no event"
+          }
+        }
+        Err(e) => problem = "wait: " + e.message()
+      }
+      for i in 0..<out.length() {
+        let e = out[i]
+        if e.token == -1 && e.events == udp::EVENT_WAKE {
+          // Counted by the wakers.
+        } else if e.token == 1 && e.events == udp::EVENT_READ {
+          got_data = true
+          // Silence it instead of reading it: level-triggered readiness would spin.
+          if p.modify(data, 0).is_err() {
+            problem = "modify"
+          }
+        } else if e.token == 2 && e.events == udp::EVENT_CLOSED && !got_close {
+          got_close = true
+        } else {
+          problem = "unexpected event token=" + e.token.to_string() + " events=" + e.events.to_string()
+        }
+      }
+      if expired.load() != 0 {
+        problem = "timed out: data=" + got_data.to_string() + " close=" + got_close.to_string() + " wakers=" +
+        wakers_done.load().to_string()
+      }
+      edits = edits + 1
+      if edits % 3 == 0 && !got_data {
+        if p.remove(data).is_err() || p.add(data, 1, udp::EVENT_READ).is_err() {
+          problem = "remove and add"
+        }
+      }
+    }
+    let _ = owner_done.fetch_add(1)
+  })
+  p.close()
+  if waker.wake().is_ok() {
+    problem = "a waker outlived its poller"
+  }
+  data.close()?
+  idle.close()?
+  if failures.load() != 0 {
+    problem = "a wake, send or close failed"
+  }
+  Ok(problem)
 }
 
 pub fn main(world : World) -> Int {
@@ -152,8 +264,25 @@ pub fn main(world : World) -> Int {
     })
   })
   io_println(world, "close race: pollers woken with BadHandle=" + bad_handle.load().to_string() + "/3")
+  let mut poller_ok = 0
+  for round in 0..<POLLER_ROUNDS {
+    match poller_round(world, round) {
+      Ok(problem) => {
+        if problem == "" {
+          poller_ok = poller_ok + 1
+        } else {
+          io_eprintln(world, "poller round " + round.to_string() + ": " + problem)
+        }
+      }
+      Err(e) => io_eprintln(world, "poller round " + round.to_string() + ": " + e.message())
+    }
+  }
+  io_println(
+    world,
+    "UdpPoller wait x wake x edit x close: rounds=" + poller_ok.to_string() + "/" + POLLER_ROUNDS.to_string(),
+  )
   let ok = got == SENDERS * PER_SENDER && corrupt.load() == 0 && send_errors.load() == 0 &&
-  bad_handle.load() == 3
+  bad_handle.load() == 3 && poller_ok == POLLER_ROUNDS
   if ok {
     0
   } else {

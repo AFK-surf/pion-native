@@ -551,6 +551,25 @@ jobs:
           "$TEST_BIN"
           rm -f "$AMAL_OBJ" "$EXT_OBJ" "$BRIDGE_OBJ" "$TEST_BIN"
 
+      - name: Build and run udp poller C11 tests
+        run: |
+          set -euo pipefail
+          CC=""
+          for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
+            if [ -x "$cand" ]; then
+              CC="$cand"
+              break
+            fi
+          done
+          if [ -z "$CC" ]; then
+            CC=$(command -v gcc)
+          fi
+          BIN="$RUNNER_TEMP/pion_udp_test.exe"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -static -DPION_UDP_TESTING \
+            packages/udp/native/pion_udp.c packages/udp/native/pion_udp_test.c -lws2_32 -lpthread -o "$BIN"
+          "$BIN" poller
+          rm -f "$BIN"
+
       - name: Clean worktree
         run: |
           DIRTY=$(git status --porcelain --ignored)

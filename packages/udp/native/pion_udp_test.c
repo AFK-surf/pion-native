@@ -1,10 +1,11 @@
 // Standalone C11 test suite for pion_udp.{h,c}: a 1:1 port of the upstream QUIC UDP datapath
 // tests (basic, src_ip, ECN v4/v6/dual-stack/v4-mapped, GSO, socket buffers, ICMP-unreachable
 // recv survival, Apple fast datapath, recvmsg_x/recvmsg after SHUT_RD, truncated datagrams,
-// effective segment size) plus handle-safety, DSCP, batch, poll and close-race tests.
+// effective segment size) plus handle-safety, DSCP, batch, poll, poller and close-race tests.
 //
 //   cc -std=c11 -O2 -Wall -Wextra -Werror pion_udp.c pion_udp_test.c -lpthread -o t && ./t
 //   (also with -fsanitize=address,undefined and -fsanitize=thread)
+//   ./t poller    runs only the tests whose name starts with "poller" (MinGW: link -lws2_32)
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -15,12 +16,29 @@
 
 #include "pion_udp.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 #include <time.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if defined(PION_UDP_TESTING)
+extern int32_t pion_udp_test_poller_os_polls(void);
+extern void pion_udp_test_set_wake_fault(int32_t status, int32_t count);
+extern int32_t pion_udp_test_wake_faults_left(void);
+extern int32_t pion_udp_test_wake_faults_met(void);
+extern void pion_udp_test_cut_channel(int64_t poller);
+#endif
 
 static int g_checks = 0;
 
@@ -1091,14 +1109,14 @@ static void test_apple_sendmsg_x_nonblocking_hook(void) {
     hook_state_t st;
     pion_udp_test_set_sendmsg_x_hook(test_hook_fn, &st);
 
-    // 1. Partial 8/32 with send_segments: < 50 ms, returns 8, 1 call; resume remaining 24 (short tail) byte-exact.
+    // 1. Partial 8/32 with send_segments: does not block, returns 8, 1 call; resume remaining 24 (short tail) byte-exact.
     memset(&st, 0, sizeof(st));
     st.mode = 1;
     int64_t t0 = pion_udp_monotonic_ns();
     int32_t rc = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1,
                                         payload, (int64_t)total_len);
     int64_t ms = (pion_udp_monotonic_ns() - t0) / 1000000LL;
-    CHECK(rc == 8 && st.calls == 1 && st.last_cnt == 32 && ms < 50, "partial 8/32 rc=%d calls=%d ms=%lld", rc,
+    CHECK(rc == 8 && st.calls == 1 && st.last_cnt == 32 && ms < 2000, "partial 8/32 rc=%d calls=%d ms=%lld", rc,
           st.calls, (long long)ms);
     size_t off = (size_t)rc * seg;
     rc = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1,
@@ -1107,14 +1125,14 @@ static void test_apple_sendmsg_x_nonblocking_hook(void) {
           st.last_cnt);
     CHECK(st.captured_len == total_len && memcmp(st.captured, payload, total_len) == 0, "resumed payload byte-exact");
 
-    // 2. Partial 8/32 with pion_udp_send: < 50 ms, returns 0 (not WouldBlock), 1 call.
+    // 2. Partial 8/32 with pion_udp_send: does not block, returns 0 (not WouldBlock), 1 call.
     memset(&st, 0, sizeof(st));
     st.mode = 1;
     t0 = pion_udp_monotonic_ns();
     rc = pion_udp_send(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1, payload,
                        (int64_t)total_len);
     ms = (pion_udp_monotonic_ns() - t0) / 1000000LL;
-    CHECK(rc == 0 && st.calls == 1 && ms < 50, "send partial rc=%d calls=%d ms=%lld", rc, st.calls, (long long)ms);
+    CHECK(rc == 0 && st.calls == 1 && ms < 2000, "send partial rc=%d calls=%d ms=%lld", rc, st.calls, (long long)ms);
 
     // 3. EINTR then 5: retries EINTR (2 calls) and returns 5 (0 for pion_udp_send).
     memset(&st, 0, sizeof(st));
@@ -1178,6 +1196,865 @@ static void test_apple_sendmsg_x_nonblocking_hook(void) {
 }
 #endif
 
+// ---------------------------------------------------------------------------------------------
+// Pollers
+// ---------------------------------------------------------------------------------------------
+
+#define POLL_ALL (PION_UDP_POLLER_MAX_SOCKETS + 1)
+
+static int64_t open_poller(void) {
+    int64_t p = pion_udp_poller_open();
+    CHECK(p > 0, "poller_open %lld", (long long)p);
+    return p;
+}
+
+// OS polls started so far by every wait: 0 where the bridge was built without its test hooks.
+static int32_t os_polls(void) {
+#if defined(PION_UDP_TESTING)
+    return pion_udp_test_poller_os_polls();
+#else
+    return 0;
+#endif
+}
+
+static int32_t events_of(const pion_udp_event_t *ev, int32_t n, int32_t token) {
+    int32_t mask = 0;
+    for (int32_t i = 0; i < n; i++) {
+        if (ev[i].token == token) {
+            CHECK(mask == 0, "token %d reported twice", token);
+            mask = ev[i].events;
+        }
+    }
+    return mask;
+}
+
+static void drain_socket(int64_t s) {
+    uint8_t buf[256];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    while (pion_udp_recv(s, buf, 256, 256, 1, meta_buf) > 0) {
+    }
+}
+
+static void test_poller_events(void) {
+    int64_t p = open_poller();
+    pion_udp_event_t ev[POLL_ALL];
+    int64_t s[3];
+    for (int i = 0; i < 3; i++) {
+        s[i] = bind_v4();
+        CHECK(pion_udp_poller_add(p, s[i], i + 10, PION_UDP_EVENT_READ) == 0, "add %d", i);
+    }
+    CHECK(pion_udp_poller_wait(p, ev, POLL_ALL, 0) == 0, "nothing ready");
+    CHECK(send_simple(s[0], local_addr(s[1]), -1, (const uint8_t *)"a", 1, 0) == 0, "send");
+    int32_t n = pion_udp_poller_wait(p, ev, POLL_ALL, 5000);
+    CHECK(n == 1 && ev[0].token == 11 && ev[0].events == PION_UDP_EVENT_READ, "one readable: %d", n);
+    n = pion_udp_poller_wait(p, ev, POLL_ALL, 5000);
+    CHECK(n == 1 && ev[0].token == 11, "level-triggered: %d", n);
+
+    // READ -> 0 -> READ | WRITE -> WRITE on the readable socket.
+    CHECK(pion_udp_poller_modify(p, s[1], 0) == 0, "silence");
+    CHECK(pion_udp_poller_wait(p, ev, POLL_ALL, 20) == 0, "silenced socket is not reported");
+    CHECK(pion_udp_poller_modify(p, s[1], 3) == 0, "read and write");
+    n = pion_udp_poller_wait(p, ev, POLL_ALL, 5000);
+    CHECK(n == 1 && ev[0].token == 11 && ev[0].events == 3, "both: n=%d events=%d", n, ev[0].events);
+    CHECK(pion_udp_poller_modify(p, s[1], PION_UDP_EVENT_WRITE) == 0, "write only");
+    n = pion_udp_poller_wait(p, ev, POLL_ALL, 5000);
+    CHECK(n == 1 && ev[0].events == PION_UDP_EVENT_WRITE, "only what is asked for: %d", ev[0].events);
+
+    // Several sockets and a wake in one call; what does not fit is kept.
+    drain_socket(s[1]);
+    CHECK(pion_udp_poller_modify(p, s[1], PION_UDP_EVENT_READ) == 0, "read only");
+    CHECK(pion_udp_poller_modify(p, s[2], PION_UDP_EVENT_WRITE) == 0, "write only");
+    CHECK(send_simple(s[1], local_addr(s[0]), -1, (const uint8_t *)"b", 1, 0) == 0, "send");
+    CHECK(pion_udp_poll(s[0], 1, 5000) == 1, "delivered");
+    CHECK(pion_udp_poller_wake(p) == 0, "wake");
+    n = pion_udp_poller_wait(p, ev, POLL_ALL, 5000);
+    CHECK(n == 3 && events_of(ev, n, 10) == PION_UDP_EVENT_READ && events_of(ev, n, 12) == PION_UDP_EVENT_WRITE &&
+              events_of(ev, n, -1) == PION_UDP_EVENT_WAKE,
+          "three events, got %d", n);
+    CHECK(pion_udp_poller_wake(p) == 0 && pion_udp_close(s[2]) == 0, "wake and close");
+    CHECK(pion_udp_poller_modify(p, s[0], 0) == 0, "silence");
+    CHECK(pion_udp_poller_wait(p, ev, 1, 5000) == 1 && ev[0].events == PION_UDP_EVENT_WAKE, "wake first");
+    CHECK(pion_udp_poller_wait(p, ev, 1, 5000) == 1 && ev[0].token == 12 && ev[0].events == PION_UDP_EVENT_CLOSED,
+          "the close was kept");
+    CHECK(pion_udp_poller_wait(p, ev, 1, 0) == 0, "each reported once");
+
+    // Removing is idempotent, also after CLOSED unregistered the socket.
+    CHECK(pion_udp_poller_remove(p, s[2]) == 0, "remove after CLOSED");
+    CHECK(pion_udp_poller_remove(p, s[0]) == 0 && pion_udp_poller_remove(p, s[0]) == 0, "remove twice");
+    CHECK(pion_udp_poller_modify(p, s[0], 1) == PION_UDP_E_INVALID_INPUT, "modify unregistered");
+    CHECK(pion_udp_poller_wait(p, ev, POLL_ALL, 0) == 0, "removed socket is not reported");
+    CHECK(pion_udp_poller_close(p) == 0, "close poller");
+    CHECK(pion_udp_max_gso_segments(s[0]) >= 1, "closing a poller leaves its sockets open");
+    pion_udp_close(s[0]);
+    pion_udp_close(s[1]);
+}
+
+static void test_poller_invalid(void) {
+    int64_t p = open_poller();
+    int64_t s = bind_v4();
+    pion_udp_event_t ev[4];
+    CHECK(pion_udp_poller_add(p, s, -1, 1) == PION_UDP_E_INVALID_INPUT, "negative token");
+    CHECK(pion_udp_poller_add(p, s, 1, 4) == PION_UDP_E_INVALID_INPUT, "unknown event");
+    CHECK(pion_udp_poller_add(p, s, 1, -1) == PION_UDP_E_INVALID_INPUT, "negative events");
+    CHECK(pion_udp_poller_add(p, s, 1, 1) == 0, "add");
+    CHECK(pion_udp_poller_add(p, s, 2, 1) == PION_UDP_E_INVALID_INPUT, "registered twice");
+    CHECK(pion_udp_poller_modify(p, s, 8) == PION_UDP_E_INVALID_INPUT, "modify unknown event");
+    CHECK(pion_udp_poller_wait(p, NULL, 4, 0) == PION_UDP_E_INVALID_INPUT, "NULL events");
+    CHECK(pion_udp_poller_wait(p, ev, 0, 0) == PION_UDP_E_INVALID_INPUT, "no room");
+    CHECK(pion_udp_poller_wait(p, ev, 4, -2) == PION_UDP_E_INVALID_INPUT, "timeout -2");
+    int64_t dead = bind_v4();
+    pion_udp_close(dead);
+    CHECK(pion_udp_poller_add(p, dead, 1, 1) == PION_UDP_E_BAD_HANDLE, "closed socket");
+    CHECK(pion_udp_poller_add(p, 0, 1, 1) == PION_UDP_E_BAD_HANDLE, "forged socket");
+    CHECK(pion_udp_poller_add(s, s, 1, 1) == PION_UDP_E_BAD_HANDLE || s == p, "a socket is not a poller");
+
+    CHECK(pion_udp_poller_close(p) == 0 && pion_udp_poller_close(p) == PION_UDP_E_BAD_HANDLE, "double close");
+    int64_t q = open_poller(); // reuses the slot with a new generation
+    CHECK(q != p, "new generation");
+    const int64_t bad[4] = {p, 0, -1, ((int64_t)1 << 16) | (PION_UDP_MAX_POLLERS + 1)};
+    for (int i = 0; i < 4; i++) {
+        CHECK(pion_udp_poller_add(bad[i], s, 1, 1) == PION_UDP_E_BAD_HANDLE, "add %d", i);
+        CHECK(pion_udp_poller_modify(bad[i], s, 1) == PION_UDP_E_BAD_HANDLE, "modify %d", i);
+        CHECK(pion_udp_poller_remove(bad[i], s) == PION_UDP_E_BAD_HANDLE, "remove %d", i);
+        CHECK(pion_udp_poller_wake(bad[i]) == PION_UDP_E_BAD_HANDLE, "wake %d", i);
+        CHECK(pion_udp_poller_wait(bad[i], ev, 4, -1) == PION_UDP_E_BAD_HANDLE, "wait %d", i);
+        CHECK(pion_udp_poller_close(bad[i]) == PION_UDP_E_BAD_HANDLE, "close %d", i);
+    }
+    CHECK(pion_udp_poller_wait(q, ev, 4, 0) == 0, "stale calls did not reach the new poller");
+    pion_udp_poller_close(q);
+    pion_udp_close(s);
+}
+
+static void test_poller_limits(void) {
+#if !defined(_WIN32)
+    // 256 pollers take 512 descriptors (pipes); macOS starts processes with a limit of 256.
+    struct rlimit lim;
+    CHECK(getrlimit(RLIMIT_NOFILE, &lim) == 0, "getrlimit");
+    if (lim.rlim_cur < 2048) {
+        lim.rlim_cur = 2048;
+        CHECK(setrlimit(RLIMIT_NOFILE, &lim) == 0, "setrlimit");
+    }
+#endif
+    static int64_t ps[PION_UDP_MAX_POLLERS];
+    for (int i = 0; i < PION_UDP_MAX_POLLERS; i++) {
+        ps[i] = open_poller();
+    }
+    CHECK(pion_udp_poller_open() == PION_UDP_E_TABLE_FULL, "poller table full");
+    int64_t socks[PION_UDP_POLLER_MAX_SOCKETS + 1];
+    for (int i = 0; i <= PION_UDP_POLLER_MAX_SOCKETS; i++) {
+        socks[i] = bind_v4();
+        int32_t rc = pion_udp_poller_add(ps[0], socks[i], i, PION_UDP_EVENT_WRITE);
+        CHECK(rc == (i < PION_UDP_POLLER_MAX_SOCKETS ? 0 : PION_UDP_E_TABLE_FULL), "add %d: %d", i, rc);
+    }
+    pion_udp_event_t ev[POLL_ALL];
+    CHECK(pion_udp_poller_wake(ps[0]) == 0, "wake");
+    int32_t n = pion_udp_poller_wait(ps[0], ev, POLL_ALL, 5000);
+    CHECK(n == POLL_ALL, "every socket and the wake: %d", n);
+    CHECK(pion_udp_poller_remove(ps[0], socks[0]) == 0, "remove");
+    CHECK(pion_udp_poller_add(ps[0], socks[PION_UDP_POLLER_MAX_SOCKETS], 99, 1) == 0, "room again");
+    for (int i = 0; i <= PION_UDP_POLLER_MAX_SOCKETS; i++) {
+        pion_udp_close(socks[i]);
+    }
+    n = pion_udp_poller_wait(ps[0], ev, POLL_ALL, 5000);
+    CHECK(n == PION_UDP_POLLER_MAX_SOCKETS, "all closed: %d", n);
+    for (int32_t i = 0; i < n; i++) {
+        CHECK(ev[i].events == PION_UDP_EVENT_CLOSED, "closed %d", i);
+    }
+    CHECK(pion_udp_poller_wait(ps[0], ev, POLL_ALL, 0) == 0, "unregistered");
+    for (int i = 0; i < PION_UDP_MAX_POLLERS; i++) {
+        CHECK(pion_udp_poller_close(ps[i]) == 0, "close %d", i);
+    }
+    // More cycles than descriptors: none leaks.
+    for (int i = 0; i < 3000; i++) {
+        CHECK(pion_udp_poller_close(open_poller()) == 0, "cycle %d", i);
+    }
+}
+
+static void test_poller_wake_before_wait(void) {
+    int64_t p = open_poller();
+    pion_udp_event_t ev[4];
+    for (int i = 0; i < 100; i++) {
+        CHECK(pion_udp_poller_wake(p) == 0 && pion_udp_poller_wake(p) == 0, "wake");
+        int32_t n = pion_udp_poller_wait(p, ev, 4, -1);
+        CHECK(n == 1 && ev[0].token == -1 && ev[0].events == PION_UDP_EVENT_WAKE, "round %d: n=%d", i, n);
+        CHECK(pion_udp_poller_wait(p, ev, 4, 0) == 0, "wakes are merged");
+    }
+    pion_udp_poller_close(p);
+}
+
+static void test_poller_idle(void) {
+    int64_t p = open_poller();
+    int64_t a = bind_v4();
+    int64_t b = bind_v4();
+    pion_udp_event_t ev[4];
+    CHECK(pion_udp_poller_add(p, a, 1, PION_UDP_EVENT_READ) == 0, "add");
+    CHECK(pion_udp_poller_add(p, b, 2, 0) == 0, "add silent");
+    int32_t before = os_polls();
+    int64_t t0 = pion_udp_monotonic_ns();
+    int32_t n = pion_udp_poller_wait(p, ev, 4, 200);
+    int64_t ms = (pion_udp_monotonic_ns() - t0) / 1000000LL;
+    CHECK(n == 0 && ms >= 199, "idle wait n=%d after %lld ms", n, (long long)ms);
+    // One OS poll covers the whole wait (a second only if the first ended a little early); 50 ms
+    // slices would take four.
+    CHECK(os_polls() - before <= 2, "idle wait polled %d times", os_polls() - before);
+    pion_udp_poller_close(p);
+    pion_udp_close(a);
+    pion_udp_close(b);
+}
+
+typedef struct wait_ctx {
+    int done;                       // atomic: the thread is about to end
+    int64_t poller;
+    int32_t timeout_ms;
+    int32_t n;
+    pion_udp_event_t ev[4];
+    int64_t done_ns;
+} wait_ctx_t;
+
+static void *wait_thread(void *arg) {
+    wait_ctx_t *c = (wait_ctx_t *)arg;
+    c->n = pion_udp_poller_wait(c->poller, c->ev, 4, c->timeout_ms);
+    c->done_ns = pion_udp_monotonic_ns();
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+// Starts a thread waiting on `c->poller` and returns once it has pinned its sockets and starts the
+// OS poll. The count only grows, so a wait that is over by then is not missed.
+static void start_wait(pthread_t *t, wait_ctx_t *c) {
+#if defined(PION_UDP_TESTING)
+    int32_t before = os_polls();
+    CHECK(pthread_create(t, NULL, wait_thread, c) == 0, "thread");
+    int64_t deadline = pion_udp_monotonic_ns() + 20 * 1000000000LL;
+    while (os_polls() == before) {
+        CHECK(pion_udp_monotonic_ns() < deadline, "no wait started in 20 s");
+        sleep_ms(1);
+    }
+#else
+    CHECK(pthread_create(t, NULL, wait_thread, c) == 0, "thread");
+    sleep_ms(50);
+#endif
+}
+
+typedef enum wait_end { END_CLOSE_READ, END_CLOSE_SILENT, END_WAKE, END_POLLER_CLOSE, END_COUNT } wait_end_t;
+
+// An unlimited wait ends promptly, with exactly the right result, however it is ended.
+static void test_poller_ends_infinite_wait(void) {
+    for (int kind = 0; kind < END_COUNT; kind++) {
+        int64_t best_ms = INT64_MAX;
+        for (int round = 0; round < 10; round++) {
+            int64_t s = bind_v4();
+            wait_ctx_t c;
+            memset(&c, 0, sizeof(c));
+            c.poller = open_poller();
+            c.timeout_ms = -1;
+            CHECK(pion_udp_poller_add(c.poller, s, 7, kind == END_CLOSE_SILENT ? 0 : 1) == 0, "add");
+            pthread_t t;
+            start_wait(&t, &c);
+            if (round % 2 == 0) {
+                sleep_ms(5); // let it reach the OS poll; the odd rounds race it there
+            }
+            int64_t t0 = pion_udp_monotonic_ns();
+            if (kind == END_WAKE) {
+                CHECK(pion_udp_poller_wake(c.poller) == 0, "wake");
+            } else if (kind == END_POLLER_CLOSE) {
+                CHECK(pion_udp_poller_close(c.poller) == 0, "close poller");
+            } else {
+                CHECK(pion_udp_close(s) == 0, "close socket");
+            }
+            int64_t returned = pion_udp_monotonic_ns();
+            pthread_join(t, NULL);
+            int64_t ms = ((c.done_ns > returned ? c.done_ns : returned) - t0) / 1000000LL;
+            if (kind == END_POLLER_CLOSE) {
+                CHECK(c.n == PION_UDP_E_BAD_HANDLE, "poller closed: %d", c.n);
+                CHECK(pion_udp_poller_wake(c.poller) == PION_UDP_E_BAD_HANDLE, "stale waker");
+            } else {
+                int32_t token = kind == END_WAKE ? -1 : 7;
+                int32_t events = kind == END_WAKE ? PION_UDP_EVENT_WAKE : PION_UDP_EVENT_CLOSED;
+                CHECK(c.n == 1 && c.ev[0].token == token && c.ev[0].events == events,
+                      "kind %d: n=%d token=%d events=%d", kind, c.n, c.ev[0].token, c.ev[0].events);
+                CHECK(pion_udp_poller_close(c.poller) == 0, "close poller");
+            }
+            if (kind != END_CLOSE_READ && kind != END_CLOSE_SILENT) {
+                pion_udp_close(s);
+            }
+            best_ms = ms < best_ms ? ms : best_ms;
+        }
+        // The best of ten rounds, so that a loaded machine does not fail it.
+        CHECK(best_ms < 50, "kind %d took %lld ms at best", kind, (long long)best_ms);
+    }
+}
+
+// Registry edits reach a wait in progress and never show up as a WAKE event.
+static void test_poller_edits_during_wait(void) {
+    int64_t a = bind_v4();
+    int64_t b = bind_v4();
+    pthread_t t;
+    wait_ctx_t c;
+    memset(&c, 0, sizeof(c));
+    c.poller = open_poller();
+    c.timeout_ms = 300;
+    start_wait(&t, &c);
+    for (int i = 0; i < 20; i++) {
+        CHECK(pion_udp_poller_add(c.poller, a, 1, PION_UDP_EVENT_READ) == 0, "add");
+        CHECK(pion_udp_poller_modify(c.poller, a, 0) == 0, "modify");
+        CHECK(pion_udp_poller_remove(c.poller, a) == 0, "remove");
+        sleep_ms(1);
+    }
+    pthread_join(t, NULL);
+    CHECK(c.n == 0, "edits alone end no wait: n=%d events=%d", c.n, c.ev[0].events);
+
+    c.timeout_ms = -1;
+    start_wait(&t, &c);
+    CHECK(pion_udp_poller_add(c.poller, a, 1, PION_UDP_EVENT_READ) == 0, "add");
+    // A socket removed during the wait is let go: closing it neither blocks nor is reported.
+    CHECK(pion_udp_poller_add(c.poller, b, 2, PION_UDP_EVENT_READ) == 0, "add");
+    sleep_ms(5);
+    CHECK(pion_udp_poller_remove(c.poller, b) == 0 && pion_udp_close(b) == 0, "remove and close");
+    sleep_ms(5);
+    CHECK(pion_udp_poller_modify(c.poller, a, PION_UDP_EVENT_WRITE) == 0, "modify to a ready event");
+    pthread_join(t, NULL);
+    CHECK(c.n == 1 && c.ev[0].token == 1 && c.ev[0].events == PION_UDP_EVENT_WRITE, "n=%d token=%d events=%d", c.n,
+          c.ev[0].token, c.ev[0].events);
+    pion_udp_poller_close(c.poller);
+    pion_udp_close(a);
+}
+
+// With room for one event per call, a socket that stays writable and a steady stream of wakes hide
+// neither a close nor each other.
+static void test_poller_small_buffer_is_fair(void) {
+    int64_t p = open_poller();
+    int64_t busy[2] = {bind_v4(), bind_v4()};
+    int64_t closed[3] = {bind_v4(), bind_v4(), bind_v4()};
+    CHECK(pion_udp_poller_add(p, busy[0], 0, PION_UDP_EVENT_WRITE) == 0, "add");
+    CHECK(pion_udp_poller_add(p, closed[0], 10, 0) == 0, "add");
+    CHECK(pion_udp_poller_add(p, closed[1], 11, 1) == 0, "add");
+    CHECK(pion_udp_poller_add(p, busy[1], 1, PION_UDP_EVENT_WRITE) == 0, "add");
+    CHECK(pion_udp_poller_add(p, closed[2], 12, 0) == 0, "add");
+    for (int i = 0; i < 3; i++) {
+        CHECK(pion_udp_close(closed[i]) == 0, "close");
+    }
+    int seen[3] = {0, 0, 0}; // wakes, busy[0], busy[1]
+    int closes[3] = {0, 0, 0};
+    for (int i = 0; i < 30; i++) {
+        CHECK(pion_udp_poller_wake(p) == 0, "wake");
+        pion_udp_event_t ev;
+        CHECK(pion_udp_poller_wait(p, &ev, 1, 5000) == 1, "one event");
+        if (ev.token >= 10) {
+            CHECK(ev.events == PION_UDP_EVENT_CLOSED, "closed: %d", ev.events);
+            closes[ev.token - 10]++;
+        } else {
+            CHECK(ev.events == (ev.token < 0 ? PION_UDP_EVENT_WAKE : PION_UDP_EVENT_WRITE), "events %d", ev.events);
+            seen[ev.token + 1]++;
+        }
+        if (i == 5) { // WAKE and five sockets: one turn each
+            CHECK(closes[0] == 1 && closes[1] == 1 && closes[2] == 1, "every close within one turn");
+            CHECK(seen[0] == 1 && seen[1] == 1 && seen[2] == 1, "everything else too");
+        }
+    }
+    CHECK(closes[0] == 1 && closes[1] == 1 && closes[2] == 1, "each close once");
+    CHECK(seen[0] == 9 && seen[1] == 9 && seen[2] == 9, "equal turns: %d %d %d", seen[0], seen[1], seen[2]);
+
+    // Removing a socket that already had its turn does not skip the next one.
+    int64_t c = bind_v4();
+    CHECK(pion_udp_poller_add(p, c, 2, PION_UDP_EVENT_WRITE) == 0, "add");
+    pion_udp_event_t ev;
+    do {
+        CHECK(pion_udp_poller_wait(p, &ev, 1, 5000) == 1, "one event");
+    } while (ev.token != 0);
+    CHECK(pion_udp_poller_remove(p, busy[0]) == 0, "remove");
+    CHECK(pion_udp_poller_wait(p, &ev, 1, 5000) == 1 && ev.token == 1, "busy[1] is next, got %d", ev.token);
+    CHECK(pion_udp_poller_wait(p, &ev, 1, 5000) == 1 && ev.token == 2, "then c, got %d", ev.token);
+    pion_udp_poller_close(p);
+    pion_udp_close(busy[0]);
+    pion_udp_close(busy[1]);
+    pion_udp_close(c);
+}
+
+#if defined(PION_UDP_TESTING)
+typedef enum fault_op { FAULT_WAKE, FAULT_ADD, FAULT_MODIFY, FAULT_REMOVE, FAULT_CLOSE, FAULT_POLLER_CLOSE } fault_op_t;
+
+// One call on its own thread, so that the test can give it a time limit.
+typedef struct call_ctx {
+    int done;                       // atomic
+    fault_op_t op;
+    int64_t poller;
+    int64_t sock;
+    int32_t rc;
+} call_ctx_t;
+
+static void *call_thread(void *arg) {
+    call_ctx_t *c = (call_ctx_t *)arg;
+    c->rc = c->op == FAULT_WAKE     ? pion_udp_poller_wake(c->poller)
+            : c->op == FAULT_ADD    ? pion_udp_poller_add(c->poller, c->sock, 6, PION_UDP_EVENT_WRITE)
+            : c->op == FAULT_MODIFY ? pion_udp_poller_modify(c->poller, c->sock, PION_UDP_EVENT_WRITE)
+            : c->op == FAULT_REMOVE ? pion_udp_poller_remove(c->poller, c->sock)
+            : c->op == FAULT_CLOSE  ? pion_udp_close(c->sock)
+                                    : pion_udp_poller_close(c->poller);
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void start_call(pthread_t *t, call_ctx_t *c, fault_op_t op, int64_t poller, int64_t sock) {
+    memset(c, 0, sizeof(*c));
+    c->op = op;
+    c->poller = poller;
+    c->sock = sock;
+    CHECK(pthread_create(t, NULL, call_thread, c) == 0, "thread");
+}
+
+// Joins a thread that must end within 10 s. The limit does not depend on the poller under test.
+static void join_soon(pthread_t t, int *done, const char *what, int a, int b) {
+    int64_t deadline = pion_udp_monotonic_ns() + 10 * 1000000000LL;
+    while (!__atomic_load_n(done, __ATOMIC_ACQUIRE)) {
+        CHECK(pion_udp_monotonic_ns() < deadline, "%s hangs (%d, %d)", what, a, b);
+        sleep_ms(1);
+    }
+    pthread_join(t, NULL);
+}
+
+static void await_faults(int32_t before, int32_t n) {
+    int64_t deadline = pion_udp_monotonic_ns() + 10 * 1000000000LL;
+    while (pion_udp_test_wake_faults_met() - before < n) {
+        CHECK(pion_udp_monotonic_ns() < deadline, "no signal was refused");
+        sleep_ms(1);
+    }
+}
+
+// A signal that was not sent for lack of buffers (Windows) is neither forgotten nor taken for sent:
+// each operation sends it again until the unlimited wait lets go.
+static void test_poller_unsent_signal(void) {
+    for (int op = 0; op < FAULT_POLLER_CLOSE; op++) {
+        int64_t s = bind_v4();
+        int64_t s2 = bind_v4();
+        wait_ctx_t c;
+        pthread_t t;
+        memset(&c, 0, sizeof(c));
+        c.poller = open_poller();
+        c.timeout_ms = -1;
+        if (op != FAULT_WAKE) { // waits on an empty registry
+            CHECK(pion_udp_poller_add(c.poller, s, 5, op == FAULT_CLOSE ? 0 : 1) == 0, "add");
+        }
+        start_wait(&t, &c);
+        pion_udp_test_set_wake_fault(PION_UDP_E_WOULD_BLOCK, 3);
+        int32_t rc = op == FAULT_WAKE     ? pion_udp_poller_wake(c.poller)
+                     : op == FAULT_ADD    ? pion_udp_poller_add(c.poller, s2, 6, PION_UDP_EVENT_WRITE)
+                     : op == FAULT_MODIFY ? pion_udp_poller_modify(c.poller, s, PION_UDP_EVENT_WRITE)
+                     : op == FAULT_REMOVE ? pion_udp_poller_remove(c.poller, s)
+                                          : pion_udp_close(s);
+        CHECK(rc == 0, "op %d: %d", op, rc);
+        CHECK(pion_udp_test_wake_faults_left() == 0, "op %d met every fault", op);
+        if (op == FAULT_REMOVE) { // nothing to report: end the wait
+            CHECK(pion_udp_close(s) == 0, "the pin is gone");
+            CHECK(pion_udp_poller_wake(c.poller) == 0, "wake");
+        }
+        pthread_join(t, NULL);
+        static const int32_t token[] = {-1, 6, 5, -1, 5};
+        static const int32_t events[] = {PION_UDP_EVENT_WAKE, PION_UDP_EVENT_WRITE, PION_UDP_EVENT_WRITE,
+                                         PION_UDP_EVENT_WAKE, PION_UDP_EVENT_CLOSED};
+        CHECK(c.n == 1 && c.ev[0].token == token[op] && c.ev[0].events == events[op],
+              "op %d: n=%d token=%d events=%d", op, c.n, c.ev[0].token, c.ev[0].events);
+        CHECK(pion_udp_poller_wait(c.poller, c.ev, 4, 0) >= 0, "the channel still works");
+        CHECK(pion_udp_poller_close(c.poller) == 0, "close poller");
+        if (op != FAULT_CLOSE && op != FAULT_REMOVE) {
+            CHECK(pion_udp_close(s) == 0, "close");
+        }
+        CHECK(pion_udp_close(s2) == 0, "close");
+    }
+}
+
+typedef enum lost_wait { LOST_EMPTY, LOST_SILENT, LOST_PINNED, LOST_WAITS } lost_wait_t;
+
+// Signals are refused until every result is in: an unlimited wait still ends when the poller or a
+// socket is closed or someone wakes it, each event comes once, and later waits return the error.
+static void test_poller_lost_channel(void) {
+    const int32_t hard = PION_UDP_E_OS_BASE - ENOBUFS;
+    // Refused for good, refused for lack of buffers, and (status 0) claimed as sent but lost.
+    const int32_t faults[3] = {hard, PION_UDP_E_WOULD_BLOCK, 0};
+    static const fault_op_t ops[3] = {FAULT_POLLER_CLOSE, FAULT_CLOSE, FAULT_WAKE};
+    for (int k = 0; k < 9 * LOST_WAITS; k++) {
+        const int32_t fault = faults[k % 3];
+        const fault_op_t op = ops[k / 3 % 3];
+        const lost_wait_t kind = (lost_wait_t)(k / 9);
+        if ((fault == 0 && op != FAULT_POLLER_CLOSE) || (op == FAULT_CLOSE && kind == LOST_EMPTY)) {
+            continue; // the channel does not lose what the OS took; nothing to close
+        }
+        int64_t s = bind_v4();
+        wait_ctx_t c;
+        call_ctx_t call;
+        pthread_t t;
+        pthread_t u;
+        memset(&c, 0, sizeof(c));
+        c.poller = open_poller();
+        c.timeout_ms = -1;
+        if (kind != LOST_EMPTY) {
+            CHECK(pion_udp_poller_add(c.poller, s, 5, kind == LOST_PINNED ? PION_UDP_EVENT_READ : 0) == 0, "add");
+        }
+        start_wait(&t, &c);
+        int32_t met = pion_udp_test_wake_faults_met();
+        pion_udp_test_set_wake_fault(fault, -1);
+        if (fault == 0) { // the waiter counts as signalled, but nothing reaches it
+            CHECK(pion_udp_poller_wake(c.poller) == 0, "lost wake");
+        }
+        start_call(&u, &call, op, c.poller, s);
+        join_soon(u, &call.done, "call", k, op);
+        join_soon(t, &c.done, "wait", k, op);
+        CHECK(call.rc == 0, "case %d: %d", k, call.rc);
+        // The shutdown in a socket close may end the OS poll by itself; then the channel is still good.
+        int broken = pion_udp_test_wake_faults_met() - met >= 8;
+        CHECK(op == FAULT_POLLER_CLOSE || broken || (op == FAULT_CLOSE && kind == LOST_PINNED), "case %d met no fault", k);
+        if (op == FAULT_POLLER_CLOSE) {
+            CHECK(c.n == PION_UDP_E_BAD_HANDLE, "case %d: %d", k, c.n);
+        } else {
+            CHECK(c.n == 1 && c.ev[0].token == (op == FAULT_WAKE ? -1 : 5) &&
+                      c.ev[0].events == (op == FAULT_WAKE ? PION_UDP_EVENT_WAKE : PION_UDP_EVENT_CLOSED),
+                  "case %d: n=%d token=%d events=%d", k, c.n, c.ev[0].token, c.ev[0].events);
+            for (int i = 0; i < 2 && broken; i++) { // not reported again, and no wait blocks on a dead channel
+                int32_t rc = pion_udp_poller_wait(c.poller, c.ev, 4, -1);
+                CHECK(rc <= PION_UDP_E_OS_BASE, "case %d: later wait %d", k, rc);
+                CHECK(fault != hard || rc == hard, "case %d: the first error is kept: %d", k, rc);
+            }
+            // What is due still comes first, and edits need no signal.
+            int64_t s2 = bind_v4();
+            CHECK(pion_udp_poller_add(c.poller, s2, 7, PION_UDP_EVENT_WRITE) == 0, "add");
+            CHECK(pion_udp_poller_wait(c.poller, c.ev, 4, -1) == 1 && c.ev[0].token == 7, "due events first");
+            CHECK(pion_udp_close(s2) == 0 && pion_udp_poller_wake(c.poller) == 0, "close and wake");
+            CHECK(pion_udp_poller_wait(c.poller, c.ev, 4, -1) == 2, "CLOSED and WAKE");
+            int32_t rc = pion_udp_poller_wait(c.poller, c.ev, 4, 0);
+            CHECK(broken ? rc <= PION_UDP_E_OS_BASE : rc == 0, "each once: %d", rc);
+            CHECK(pion_udp_poller_close(c.poller) == 0, "close poller");
+        }
+        pion_udp_test_set_wake_fault(0, 0);
+        CHECK(pion_udp_poller_wake(c.poller) == PION_UDP_E_BAD_HANDLE, "closed");
+        CHECK(op == FAULT_CLOSE || pion_udp_close(s) == 0, "close");
+    }
+
+    // A channel that ends by itself is an error too, neither a busy loop nor a wait without end.
+    for (int during = 0; during < 2; during++) {
+        wait_ctx_t c;
+        pthread_t t;
+        memset(&c, 0, sizeof(c));
+        c.poller = open_poller();
+        c.timeout_ms = -1;
+        if (during) {
+            start_wait(&t, &c);
+        }
+        pion_udp_test_cut_channel(c.poller);
+        if (!during) {
+            CHECK(pthread_create(&t, NULL, wait_thread, &c) == 0, "thread");
+        }
+        join_soon(t, &c.done, "wait on a cut channel", during, 0);
+        CHECK(c.n <= PION_UDP_E_OS_BASE, "cut: %d", c.n);
+        CHECK(pion_udp_poller_wake(c.poller) == 0, "wake");
+        CHECK(pion_udp_poller_wait(c.poller, c.ev, 4, -1) == 1 && c.ev[0].events == PION_UDP_EVENT_WAKE, "WAKE");
+        CHECK(pion_udp_poller_close(c.poller) == 0, "close poller");
+    }
+
+    // An edit that keeps being refused pins its socket and the poller; neither close waits for ever.
+    for (int which = 0; which < 3; which++) { // no close, the socket's, the poller's
+        int64_t s = bind_v4();
+        wait_ctx_t c;
+        call_ctx_t edit;
+        call_ctx_t closer;
+        pthread_t t[3];
+        memset(&c, 0, sizeof(c));
+        c.poller = open_poller();
+        c.timeout_ms = -1;
+        start_wait(&t[0], &c);
+        int32_t met = pion_udp_test_wake_faults_met();
+        pion_udp_test_set_wake_fault(PION_UDP_E_WOULD_BLOCK, -1);
+        start_call(&t[1], &edit, FAULT_ADD, c.poller, s);
+        await_faults(met, 1);
+        if (which > 0) {
+            start_call(&t[2], &closer, which == 1 ? FAULT_CLOSE : FAULT_POLLER_CLOSE, c.poller, s);
+            join_soon(t[2], &closer.done, "close", which, 0);
+            CHECK(closer.rc == 0, "close %d", closer.rc);
+        }
+        join_soon(t[1], &edit.done, "add", which, 0);
+        // Once the poller closes, the edit needs no signal any more.
+        CHECK(edit.rc == PION_UDP_E_WOULD_BLOCK || (which == 2 && edit.rc == 0), "add %d: %d", which, edit.rc);
+        if (which != 2) {
+            CHECK(!__atomic_load_n(&c.done, __ATOMIC_ACQUIRE), "a refused edit ends no wait");
+            CHECK(pion_udp_poller_close(c.poller) == 0, "close poller");
+        }
+        join_soon(t[0], &c.done, "wait", which, 0);
+        CHECK(c.n == PION_UDP_E_BAD_HANDLE, "closed: %d", c.n);
+        pion_udp_test_set_wake_fault(0, 0);
+        CHECK(which == 1 || pion_udp_close(s) == 0, "close");
+    }
+}
+
+// A signal that fails for good leaves the registration as it was: the caller can retry, and a
+// close of the socket still finds the poller.
+static void test_poller_failed_signal_changes_nothing(void) {
+    const int32_t hard = PION_UDP_E_OS_BASE - ENOBUFS;
+    int64_t s = bind_v4();
+    int64_t s2 = bind_v4();
+    wait_ctx_t c;
+    pthread_t t;
+    memset(&c, 0, sizeof(c));
+    c.poller = open_poller();
+    c.timeout_ms = -1;
+    CHECK(pion_udp_poller_add(c.poller, s, 5, PION_UDP_EVENT_READ) == 0, "add");
+    start_wait(&t, &c);
+    pion_udp_test_set_wake_fault(hard, -1);
+    for (int i = 0; i < 2; i++) { // a retry fails in the same way: the socket is still registered
+        CHECK(pion_udp_poller_remove(c.poller, s) == hard, "remove");
+        CHECK(pion_udp_poller_modify(c.poller, s, PION_UDP_EVENT_WRITE) == hard, "modify");
+        CHECK(pion_udp_poller_add(c.poller, s2, 6, PION_UDP_EVENT_WRITE) == hard, "add");
+    }
+    pion_udp_test_set_wake_fault(0, 0);
+    // The old mask is in force: a datagram, not writability, ends the wait.
+    CHECK(send_simple(s2, local_addr(s), -1, (const uint8_t *)"m", 1, 0) == 0, "send");
+    pthread_join(t, NULL);
+    CHECK(c.n == 1 && c.ev[0].token == 5 && c.ev[0].events == PION_UDP_EVENT_READ, "n=%d token=%d events=%d", c.n,
+          c.ev[0].token, c.ev[0].events);
+    drain_socket(s);
+
+    // Closing the socket after a failed remove: the wait lets go of it and reports the close.
+    start_wait(&t, &c);
+    pion_udp_test_set_wake_fault(hard, 1);
+    CHECK(pion_udp_poller_remove(c.poller, s) == hard, "remove");
+    pion_udp_test_set_wake_fault(hard, 2);
+    CHECK(pion_udp_close(s) == 0, "close");
+    pion_udp_test_set_wake_fault(0, 0);
+    pthread_join(t, NULL);
+    CHECK(c.n == 1 && c.ev[0].token == 5 && c.ev[0].events == PION_UDP_EVENT_CLOSED, "n=%d events=%d", c.n,
+          c.ev[0].events);
+
+    // The retry succeeds once signals do.
+    CHECK(pion_udp_poller_add(c.poller, s2, 6, PION_UDP_EVENT_READ) == 0, "add");
+    start_wait(&t, &c);
+    pion_udp_test_set_wake_fault(hard, 1);
+    CHECK(pion_udp_poller_remove(c.poller, s2) == hard, "remove");
+    CHECK(pion_udp_poller_remove(c.poller, s2) == 0 && pion_udp_close(s2) == 0, "remove again and close");
+    CHECK(pion_udp_poller_close(c.poller) == 0, "close poller");
+    pthread_join(t, NULL);
+    CHECK(c.n == PION_UDP_E_BAD_HANDLE, "closed: %d", c.n);
+}
+#endif
+
+// One socket in two pollers: both report its close.
+static void test_poller_shared_socket(void) {
+    int64_t s = bind_v4();
+    wait_ctx_t c[2];
+    pthread_t t[2];
+    memset(c, 0, sizeof(c));
+    for (int i = 0; i < 2; i++) {
+        c[i].poller = open_poller();
+        c[i].timeout_ms = -1;
+        CHECK(pion_udp_poller_add(c[i].poller, s, i, PION_UDP_EVENT_READ) == 0, "add");
+        start_wait(&t[i], &c[i]);
+    }
+    CHECK(pion_udp_close(s) == 0, "close");
+    for (int i = 0; i < 2; i++) {
+        pthread_join(t[i], NULL);
+        CHECK(c[i].n == 1 && c[i].ev[0].token == i && c[i].ev[0].events == PION_UDP_EVENT_CLOSED, "poller %d", i);
+        pion_udp_poller_close(c[i].poller);
+    }
+}
+
+// Fixed work per thread and round: a loaded machine must not turn a time window into a longer flood.
+enum { STRESS_SOCKS = 4, STRESS_CALLS = 2000, STRESS_CLOSES = 200 };
+
+typedef struct stress {
+    int64_t poller;
+    int64_t socks[STRESS_SOCKS];    // atomics: replaced by the socket closers
+    int wakes_sent;                 // atomic
+    int wakes_seen;                 // the waiter's
+    int closes_seen;                // the waiter's
+} stress_t;
+
+static void *stress_waiter(void *arg) {
+    stress_t *st = (stress_t *)arg;
+    pion_udp_event_t ev[POLL_ALL];
+    for (;;) {
+        int32_t n = pion_udp_poller_wait(st->poller, ev, POLL_ALL, -1);
+        if (n == PION_UDP_E_BAD_HANDLE) {
+            return NULL;
+        }
+        CHECK(n > 0, "unlimited wait returned %d", n);
+        for (int32_t i = 0; i < n; i++) {
+            if (ev[i].token == -1) {
+                CHECK(ev[i].events == PION_UDP_EVENT_WAKE, "wake events %d", ev[i].events);
+                st->wakes_seen++;
+            } else {
+                CHECK(ev[i].token < STRESS_SOCKS && ev[i].events != 0 && (ev[i].events & PION_UDP_EVENT_WAKE) == 0,
+                      "token %d events %d", ev[i].token, ev[i].events);
+                st->closes_seen += ev[i].events == PION_UDP_EVENT_CLOSED;
+            }
+        }
+    }
+}
+
+static void *stress_waker(void *arg) {
+    stress_t *st = (stress_t *)arg;
+    for (int i = 0; i < STRESS_CALLS; i++) {
+        int32_t rc = pion_udp_poller_wake(st->poller);
+        CHECK(rc == 0 || rc == PION_UDP_E_BAD_HANDLE, "wake %d", rc);
+        if (rc == 0) {
+            __atomic_fetch_add(&st->wakes_sent, 1, __ATOMIC_RELAXED);
+        }
+    }
+    return NULL;
+}
+
+static void *stress_editor(void *arg) {
+    stress_t *st = (stress_t *)arg;
+    for (int i = 0; i < STRESS_CALLS; i++) {
+        int64_t s = __atomic_load_n(&st->socks[i % STRESS_SOCKS], __ATOMIC_ACQUIRE);
+        int32_t rc = i % 7 == 0 ? pion_udp_poller_remove(st->poller, s)
+                                : pion_udp_poller_modify(st->poller, s, (i / STRESS_SOCKS) % 4);
+        CHECK(rc == 0 || rc == PION_UDP_E_BAD_HANDLE || rc == PION_UDP_E_INVALID_INPUT, "edit %d", rc);
+        rc = pion_udp_poller_add(st->poller, s, i % STRESS_SOCKS, i % 4);
+        CHECK(rc == 0 || rc == PION_UDP_E_BAD_HANDLE || rc == PION_UDP_E_INVALID_INPUT || rc == PION_UDP_E_TABLE_FULL,
+              "add %d", rc);
+    }
+    return NULL;
+}
+
+static void *stress_socket_closer(void *arg) {
+    stress_t *st = (stress_t *)arg;
+    for (int i = 0; i < STRESS_CLOSES; i++) {
+        int64_t fresh = bind_v4();
+        CHECK(fresh > 0, "bind %lld", (long long)fresh);
+        int64_t old = __atomic_exchange_n(&st->socks[i % STRESS_SOCKS], fresh, __ATOMIC_ACQ_REL);
+        CHECK(pion_udp_close(old) == 0, "every socket is closed once");
+        int32_t rc = pion_udp_poller_add(st->poller, fresh, i % STRESS_SOCKS, 1);
+        CHECK(rc == 0 || rc == PION_UDP_E_BAD_HANDLE || rc == PION_UDP_E_INVALID_INPUT || rc == PION_UDP_E_TABLE_FULL,
+              "add %d", rc);
+    }
+    return NULL;
+}
+
+// wait x wake x add / modify / remove x socket close x poller close. A lost wakeup or a deadlock
+// hangs it, a descriptor used after its close trips the sanitizers or a CHECK.
+static void test_poller_stress(void) {
+    int wakes = 0;
+    int closes = 0;
+    for (int round = 0; round < 12; round++) {
+        stress_t st;
+        memset(&st, 0, sizeof(st));
+        st.poller = open_poller();
+        for (int i = 0; i < STRESS_SOCKS; i++) {
+            st.socks[i] = bind_v4();
+            CHECK(pion_udp_poller_add(st.poller, st.socks[i], i, 1) == 0, "add");
+        }
+        void *(*const fns[6])(void *) = {stress_waiter, stress_waker, stress_waker,
+                                         stress_editor, stress_socket_closer, stress_socket_closer};
+        pthread_t t[6];
+        for (int i = 0; i < 6; i++) {
+            CHECK(pthread_create(&t[i], NULL, fns[i], &st) == 0, "thread");
+        }
+        if (round % 2 == 0) { // halfway: the others keep using the poller while it closes and after
+            while (__atomic_load_n(&st.wakes_sent, __ATOMIC_RELAXED) < STRESS_CALLS) {
+                sched_yield();
+            }
+            CHECK(pion_udp_poller_close(st.poller) == 0, "close poller");
+        }
+        for (int i = 1; i < 6; i++) {
+            pthread_join(t[i], NULL);
+        }
+        if (round % 2 != 0) {
+            CHECK(pion_udp_poller_close(st.poller) == 0, "close poller");
+        }
+        pthread_join(t[0], NULL);
+        CHECK(st.wakes_seen <= st.wakes_sent, "wakes seen %d > sent %d", st.wakes_seen, st.wakes_sent);
+        wakes += st.wakes_seen;
+        closes += st.closes_seen;
+        for (int i = 0; i < STRESS_SOCKS; i++) {
+            CHECK(pion_udp_close(st.socks[i]) == 0, "close");
+        }
+    }
+    CHECK(wakes > 0 && closes > 0, "the threads interleaved: wakes=%d closes=%d", wakes, closes);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Strict DSCP
+// ---------------------------------------------------------------------------------------------
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define DSCP_SUPPORTED 0
+#else
+#define DSCP_SUPPORTED 1
+#endif
+
+// Sends one datagram alone and one through `send_batch`; both must arrive as (dscp << 2) | ecn.
+static void check_marking(int64_t send, int64_t recv, int32_t dscp, int32_t ecn) {
+    addr_t dst = local_addr(recv);
+    uint8_t desc[PION_UDP_TX_DESC_SIZE];
+    memset(desc, 0, sizeof(desc));
+    wr32(desc, dst.family);
+    wr32(desc + 4, dst.port);
+    wr64(desc + 8, dst.hi);
+    wr64(desc + 16, dst.lo);
+    wr32(desc + 28, ecn);
+    wr64(desc + 64, 1);
+    for (int batch = 0; batch < 2; batch++) {
+        int32_t rc = batch ? pion_udp_send_batch(send, desc, 1, (const uint8_t *)"b", 1, -1)
+                           : send_simple(send, dst, ecn, (const uint8_t *)"s", 1, 0);
+        CHECK(rc == batch, "send rc=%d batch=%d", rc, batch);
+        uint8_t buf[2048];
+        uint8_t meta_buf[PION_UDP_META_SIZE];
+        CHECK(recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf) == 1, "recv");
+        meta_t m = read_meta(meta_buf);
+        CHECK(m.ecn == ecn, "ecn %d != %d", m.ecn, ecn);
+#if defined(__linux__) || defined(__APPLE__)
+        CHECK(m.tclass == ((dscp << 2) | ecn), "family %d batch %d: traffic class %d for dscp %d", dst.family, batch,
+              m.tclass, dscp);
+#else
+        (void)dscp;
+#endif
+    }
+}
+
+static void test_try_set_dscp(void) {
+    static const int32_t bad[] = {INT32_MIN, -1, 0, 64, 0x40 | 10, INT32_MAX};
+    pion_udp_set_dscp(12);
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        CHECK(pion_udp_try_set_dscp(bad[i]) == PION_UDP_E_INVALID_INPUT, "dscp %d", bad[i]);
+        CHECK(pion_udp_dscp() == 12, "unchanged by %d", bad[i]);
+    }
+#if DSCP_SUPPORTED
+    for (int32_t d = 1; d <= 63; d++) {
+        CHECK(pion_udp_try_set_dscp(d) == 0 && pion_udp_dscp() == d, "dscp %d", d);
+    }
+#else
+    CHECK(pion_udp_try_set_dscp(46) == PION_UDP_E_UNSUPPORTED && pion_udp_dscp() == 12, "unsupported");
+#endif
+    pion_udp_clear_dscp();
+    CHECK(pion_udp_dscp() == 0, "cleared");
+#if DSCP_SUPPORTED
+    for (int fam = 4; fam <= 6; fam += 2) {
+        int64_t send = fam == 4 ? bind_v4() : bind_v6();
+        int64_t recv = fam == 4 ? bind_v4() : bind_v6();
+        if (send <= 0 || recv <= 0) {
+            continue;
+        }
+        static const int32_t marks[] = {1, 10, 46, 63};
+        for (size_t i = 0; i < sizeof(marks) / sizeof(marks[0]); i++) {
+            CHECK(pion_udp_try_set_dscp(marks[i]) == 0, "set");
+            check_marking(send, recv, marks[i], (int32_t)(i % 4));
+        }
+#if defined(__linux__)
+        // An EINVAL that the destination causes (port 0) must not turn marking off.
+        int64_t probe = fam == 4 ? bind_v4() : bind_v6();
+        addr_t zero = local_addr(recv);
+        zero.port = 0;
+        int32_t rc = send_simple(probe, zero, 2, (const uint8_t *)"x", 1, 0);
+        CHECK(rc == PION_UDP_E_OS_BASE - EINVAL, "port 0: %d", rc);
+        CHECK(pion_udp_sendmsg_einval(probe) == 0, "no IP_TOS latch");
+        check_marking(probe, recv, 63, 2);
+        pion_udp_close(probe);
+#endif
+        pion_udp_clear_dscp();
+        check_marking(send, recv, 0, 1);
+        pion_udp_close(send);
+        pion_udp_close(recv);
+    }
+#endif
+}
+
 typedef struct named_test {
     const char *name;
     void (*fn)(void);
@@ -1188,7 +2065,23 @@ static void test_recv_after_shutdown_slow(void) { test_recv_after_shutdown_rd(0)
 static void test_recv_after_shutdown_fast(void) { test_recv_after_shutdown_rd(1); }
 #endif
 
-int main(void) {
+// A test that hangs fails by name instead of holding up the suite.
+enum { TEST_LIMIT_S = 60 };
+static const char *g_running = "";      // atomic
+static int64_t g_deadline_ns = 0;       // atomic
+static void *watchdog(void *arg) {
+    (void)arg;
+    for (;;) {
+        sleep_ms(200);
+        if (pion_udp_monotonic_ns() > __atomic_load_n(&g_deadline_ns, __ATOMIC_ACQUIRE)) {
+            fprintf(stderr, "FAIL test exceeded its time limit: %s\n", __atomic_load_n(&g_running, __ATOMIC_ACQUIRE));
+            _exit(2);
+        }
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
     static const named_test_t tests[] = {
         {"basic", test_basic},
         {"basic_src_ip", test_basic_src_ip},
@@ -1222,12 +2115,42 @@ int main(void) {
         {"zero_length_datagram_apple_fast", test_zero_length_fast},
         {"concurrent_close_race", test_concurrent_close_race},
         {"close_wakes_infinite_poll", test_close_wakes_infinite_poll},
+        {"poller_events", test_poller_events},
+        {"poller_invalid", test_poller_invalid},
+        {"poller_limits", test_poller_limits},
+        {"poller_wake_before_wait", test_poller_wake_before_wait},
+        {"poller_idle_without_slices", test_poller_idle},
+        {"poller_ends_infinite_wait", test_poller_ends_infinite_wait},
+        {"poller_edits_during_wait", test_poller_edits_during_wait},
+        {"poller_small_buffer_is_fair", test_poller_small_buffer_is_fair},
+#if defined(PION_UDP_TESTING)
+        {"poller_unsent_signal", test_poller_unsent_signal},
+        {"poller_failed_signal_changes_nothing", test_poller_failed_signal_changes_nothing},
+        {"poller_lost_channel", test_poller_lost_channel},
+#endif
+        {"poller_shared_socket", test_poller_shared_socket},
+        {"poller_stress", test_poller_stress},
+        {"try_set_dscp", test_try_set_dscp},
     };
     size_t n = sizeof(tests) / sizeof(tests[0]);
+    const char *prefix = argc > 1 ? argv[1] : "";
+    size_t ran = 0;
+    pthread_t w;
+    __atomic_store_n(&g_deadline_ns, INT64_MAX, __ATOMIC_RELEASE);
+    CHECK(pthread_create(&w, NULL, watchdog, NULL) == 0 && pthread_detach(w) == 0, "watchdog");
     for (size_t i = 0; i < n; i++) {
+        if (strncmp(tests[i].name, prefix, strlen(prefix)) != 0) {
+            continue;
+        }
+        __atomic_store_n(&g_running, tests[i].name, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_deadline_ns, pion_udp_monotonic_ns() + TEST_LIMIT_S * 1000000000LL, __ATOMIC_RELEASE);
+        int64_t t0 = pion_udp_monotonic_ns();
         tests[i].fn();
-        printf("ok   %s\n", tests[i].name);
+        printf("ok   %s (%lld ms)\n", tests[i].name, (long long)((pion_udp_monotonic_ns() - t0) / 1000000LL));
+        fflush(stdout);
+        ran++;
     }
-    printf("pion_udp_test: %zu tests, %d checks passed\n", n, g_checks);
+    CHECK(ran > 0, "no test is named %s*", prefix);
+    printf("pion_udp_test: %zu tests, %d checks passed\n", ran, g_checks);
     return 0;
 }

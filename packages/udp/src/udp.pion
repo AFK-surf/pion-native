@@ -40,6 +40,8 @@ extern "C" fn pion_udp_set_apple_fast_path(sock : Int64, enable : Int) -> Int
 extern "C" fn pion_udp_apple_fast_path(sock : Int64) -> Int
 extern "C" fn pion_udp_set_dscp(dscp : Int) -> Unit
 extern "C" fn pion_udp_dscp() -> Int
+extern "C" fn pion_udp_try_set_dscp(dscp : Int) -> Int
+extern "C" fn pion_udp_clear_dscp() -> Unit
 extern "C" fn pion_udp_send(
   sock : Int64,
   family : Int,
@@ -89,6 +91,13 @@ extern "C" fn pion_udp_recv(
   meta : Ptr,
 ) -> Int
 extern "C" fn pion_udp_poll(sock : Int64, events : Int, timeout_ms : Int) -> Int
+extern "C" fn pion_udp_poller_open() -> Int64
+extern "C" fn pion_udp_poller_add(poller : Int64, sock : Int64, token : Int, events : Int) -> Int
+extern "C" fn pion_udp_poller_modify(poller : Int64, sock : Int64, events : Int) -> Int
+extern "C" fn pion_udp_poller_remove(poller : Int64, sock : Int64) -> Int
+extern "C" fn pion_udp_poller_wait(poller : Int64, out_events : Ptr, max_events : Int, timeout_ms : Int) -> Int
+extern "C" fn pion_udp_poller_wake(poller : Int64) -> Int
+extern "C" fn pion_udp_poller_close(poller : Int64) -> Int
 extern "C" fn pion_udp_monotonic_ns() -> Int64
 extern "C" fn pion_udp_strerror(code : Int, out_len : Ptr) -> Ptr
 extern "C" fn pion_udp_free(ptr : Ptr) -> Unit
@@ -1380,6 +1389,139 @@ pub fn set_dscp(dscp : Int) -> Unit {
 
 pub fn dscp() -> Int {
   pion_udp_dscp()
+}
+
+/// Strict `set_dscp`: `Ok` when this process will request DSCP `dscp` for every later datagram whose
+/// send does not name its own (`try_send_with_dscp`). Networks may still rewrite the mark, and a
+/// kernel that rejects `IP_TOS` drops it.
+/// `Err(InvalidInput)` outside `1..=63` on every platform (use `clear_dscp` to stop marking), then
+/// `Err(Unsupported)` on Windows, iOS and NetBSD. An error leaves the current DSCP unchanged.
+pub fn try_set_dscp(dscp : Int) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_try_set_dscp(dscp))
+}
+
+/// Stops marking datagrams with a DSCP, on every platform. The ECN bits are unaffected.
+pub fn clear_dscp() -> Unit {
+  pion_udp_clear_dscp()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Poller
+// ---------------------------------------------------------------------------------------------
+
+/// The socket is readable (or has a pending error, which the next `recv` returns).
+pub let EVENT_READ : Int = 1
+
+/// The socket is writable (or has a pending error, which the next send returns).
+pub let EVENT_WRITE : Int = 2
+
+/// The socket was closed; the poller has unregistered it.
+pub let EVENT_CLOSED : Int = 4
+
+/// `UdpWaker::wake` or `UdpPoller::wake` was called (`token` is -1).
+pub let EVENT_WAKE : Int = 8
+
+/// Sockets one `UdpPoller` can watch.
+pub let POLLER_MAX_SOCKETS : Int = 64
+
+let POLL_EVENT_SIZE : Int = 8
+
+/// One event of `UdpPoller::wait_into`: the token given to `add` and a mask of `EVENT_*` bits.
+#derive(Eq)
+pub val struct UdpEvent {
+  pub token : Int
+  pub events : Int
+}
+
+/// Waits on several sockets and a cross-thread wake at once, with no periodic wakeup. It belongs
+/// to one thread (it is not `Send`): other threads reach it through its `UdpWaker` or by closing
+/// a registered socket.
+pub struct UdpPoller {
+  priv handle : Int64
+  priv scratch : Bytes
+}
+
+/// Wakes a `UdpPoller` from any thread. After the poller is closed, `wake` returns
+/// `Err(BadHandle)`.
+pub val struct UdpWaker {
+  priv handle : Int64
+}
+
+/// Opens a poller; `Err(TableFull)` when the process already has 256.
+pub fn UdpPoller::new() -> Result[UdpPoller, UdpError] {
+  let h = pion_udp_poller_open()
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(UdpPoller::{ handle: h, scratch: Bytes::new((POLLER_MAX_SOCKETS + 1) * POLL_EVENT_SIZE) })
+}
+
+pub fn UdpPoller::waker(self : UdpPoller) -> UdpWaker {
+  UdpWaker::{ handle: self.handle }
+}
+
+/// Watches `sock` for `events` (`EVENT_READ | EVENT_WRITE`; 0 reports only its close), reported
+/// with `token` (>= 0). `Err(BadHandle)` for a closed socket, `Err(InvalidInput)` when it is
+/// already registered here, `Err(TableFull)` past `POLLER_MAX_SOCKETS`.
+pub fn UdpPoller::add(self : UdpPoller, sock : UdpSocket, token : Int, events : Int) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_poller_add(self.handle, sock.handle, token, events))
+}
+
+/// Replaces the events of a registered socket; `Err(InvalidInput)` when it is not registered.
+/// A closed socket stays registered until a wait reports `EVENT_CLOSED` or `remove` drops it.
+pub fn UdpPoller::modify(self : UdpPoller, sock : UdpSocket, events : Int) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_poller_modify(self.handle, sock.handle, events))
+}
+
+/// Stops watching `sock`; also `Ok` when it was not registered.
+pub fn UdpPoller::remove(self : UdpPoller, sock : UdpSocket) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_poller_remove(self.handle, sock.handle))
+}
+
+/// Clears `out`, waits up to `timeout_ms` (-1: no limit) and fills `out` with the events, returning
+/// their number (0 on timeout). Readiness is level-triggered: a socket is reported again until it
+/// is drained. Allocates nothing once `out` has grown to its working size. `Err(OsError(_))` means that
+/// the OS poll failed or that other threads can no longer wake this poller: close it.
+pub fn UdpPoller::wait_into(
+  self : UdpPoller,
+  out : Array[UdpEvent],
+  timeout_ms : Int,
+) -> Result[Int, UdpError] {
+  out.clear()
+  let n = pion_udp_poller_wait(self.handle, bytes_data_ptr(self.scratch), POLLER_MAX_SOCKETS + 1, timeout_ms)
+  let _ = self.scratch.length()
+  for i in 0..<n {
+    let base = i * POLL_EVENT_SIZE
+    out.push(
+      UdpEvent::{ token: self.scratch.read_i32_le(base), events: self.scratch.read_i32_le(base + 4) },
+    )
+  }
+  status_int(n)
+}
+
+/// `wait_into` with a new array.
+pub fn UdpPoller::wait(self : UdpPoller, timeout_ms : Int) -> Result[Array[UdpEvent], UdpError] {
+  let out : Array[UdpEvent] = []
+  match self.wait_into(out, timeout_ms) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(e)
+  }
+}
+
+/// Makes the next `wait` return an `EVENT_WAKE` event at once.
+pub fn UdpPoller::wake(self : UdpPoller) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_poller_wake(self.handle))
+}
+
+/// Closes the poller; registered sockets stay open. Closing it again does nothing.
+pub fn UdpPoller::close(self : UdpPoller) -> Unit {
+  let _ = pion_udp_poller_close(self.handle)
+}
+
+/// Makes the wait in progress, or the next one, return an `EVENT_WAKE` event (`token` -1). Wakes
+/// that come before that event is returned are merged into it.
+pub fn UdpWaker::wake(self : UdpWaker) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_poller_wake(self.handle))
 }
 
 /// Monotonic clock in nanoseconds.

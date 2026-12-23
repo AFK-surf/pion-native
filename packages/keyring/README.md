@@ -62,6 +62,15 @@ fn headless_store(dir : String, key : Bytes) -> Result[Unit, keyring::KeyringErr
   `pion_keyring_android_set_data_dir` (or `keyring::android_set_data_dir`); until both happened
   the system store is `BackendUnavailable`. No package name or alias prefix is hard-coded.
 
+## Apple data-protection keychain
+
+`Keyring::apple_data_protection()` selects only the data-protection keychain on macOS and iOS.
+Reads support an authentication prompt, and existence checks suppress authentication UI.
+Writes update existing items in place and return any update error without deleting the old item.
+`Cleanup` and `Keep` both write only to this keychain. `Mirror` returns `BackendUnavailable`.
+A missing entitlement returns `BackendUnavailable` for reads, writes, deletes and existence checks.
+On other platforms, capabilities report `available: false` and operations return `BackendUnavailable`.
+
 ## Keeping legacy credentials during a rollout
 
 On macOS, `Keyring::system().set` and `set_string` take an optional

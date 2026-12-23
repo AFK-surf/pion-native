@@ -1114,7 +1114,7 @@ static void test_migration(void) {
     loc_str(&bad, "service", "again"); // a key twice
     CHECK_EQ(migrate(&bad, new_root, "x", "y", PION_KEYRING_POLICY_DEFAULT, 0), PION_KEYRING_E_INVALID_ARG);
     bad.n = 0;
-    loc_str(&bad, "backend", "2");
+    loc_str(&bad, "backend", "3");
     loc_str(&bad, "service", "s");
     loc_str(&bad, "account", "a");
     CHECK_EQ(migrate(&bad, new_root, "x", "y", PION_KEYRING_POLICY_DEFAULT, 0), PION_KEYRING_E_INVALID_ARG);
@@ -1211,6 +1211,57 @@ static void fkc_put(int dp, const char *svc, const char *acct, const char *v) {
     CHECK_EQ(pion_keyring_test_fake_keychain_put(dp, svc, (int64_t)strlen(svc), acct, (int64_t)strlen(acct),
                                                  (const uint8_t *)v, (int64_t)strlen(v)),
              0);
+}
+
+static void check_dp_unavailable(void) {
+    const int32_t dp = PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION;
+    const int32_t unavailable = PION_KEYRING_E_BACKEND_UNAVAILABLE;
+    int64_t len = -1;
+    int32_t st = 0;
+    void *p = pion_keyring_get(dp, NULL, 0, "s", 1, "a", 1, "", 0, &len, &st);
+    CHECK(p == NULL);
+    pion_keyring_free(p, len);
+    CHECK_EQ(len, 0);
+    CHECK_EQ(st, unavailable);
+    CHECK_EQ(pion_keyring_set(dp, NULL, 0, "s", 1, "a", 1, (const uint8_t *)"v", 1, 0, "", 0), unavailable);
+    CHECK_EQ(pion_keyring_exists(dp, NULL, 0, "s", 1, "a", 1), unavailable);
+    CHECK_EQ(pion_keyring_delete(dp, NULL, 0, "s", 1, "a", 1), unavailable);
+}
+
+static void test_apple_data_protection(void) {
+    const int32_t dp = PION_KEYRING_BACKEND_APPLE_DATA_PROTECTION;
+    CHECK(strcmp(pion_keyring_backend_name(dp), "apple-data-protection") == 0);
+#if !defined(__APPLE__)
+    CHECK_EQ(pion_keyring_capabilities(dp), 0);
+    CHECK_EQ(pion_keyring_policy_status(dp, PION_KEYRING_POLICY_DEFAULT), PION_KEYRING_E_BACKEND_UNAVAILABLE);
+    check_dp_unavailable();
+#endif
+    CHECK_EQ(pion_keyring_test_fake_keychain(1), 0);
+    CHECK((pion_keyring_capabilities(dp) & PION_KEYRING_CAP_AVAILABLE) != 0);
+    fkc_put(0, "s", "a", "login");
+    CHECK_EQ(pion_keyring_exists(dp, NULL, 0, "s", 1, "a", 1), 0);
+    CHECK_EQ(pion_keyring_delete(dp, NULL, 0, "s", 1, "a", 1), 0);
+
+    CHECK_EQ(pion_keyring_set(dp, NULL, 0, "s", 1, "a", 1, (const uint8_t *)"old", 3, 0, "", 0), 0);
+    pion_keyring_test_inject_fault(10);
+    CHECK_EQ(pion_keyring_set(dp, NULL, 0, "s", 1, "a", 1, (const uint8_t *)"new", 3, 0, "", 0), PION_KEYRING_E_IO);
+    CHECK_EQ(pion_keyring_set_with_flags(dp, NULL, 0, "s", 1, "a", 1, (const uint8_t *)"new", 3,
+                                        0, "", 0, PION_KEYRING_SET_MIRROR_LEGACY), PION_KEYRING_E_BACKEND_UNAVAILABLE);
+    int64_t len = 0;
+    int32_t st = 0;
+    void *p = pion_keyring_get(dp, NULL, 0, "s", 1, "a", 1, "Read secret", 11, &len, &st);
+    CHECK_EQ(st, 0);
+    CHECK(p != NULL && len == 3 && memcmp(p, "old", 3) == 0);
+    pion_keyring_free(p, len);
+    CHECK_EQ(pion_keyring_exists(dp, NULL, 0, "s", 1, "a", 1), 1);
+    CHECK_EQ(pion_keyring_delete(dp, NULL, 0, "s", 1, "a", 1), 1);
+    CHECK(fkc_has(0, "s", "a", "login"));
+
+    CHECK_EQ(pion_keyring_test_fake_keychain(2), 0);
+    fkc_put(0, "s", "a", "login");
+    check_dp_unavailable();
+    CHECK(fkc_has(0, "s", "a", "login"));
+    CHECK_EQ(pion_keyring_test_fake_keychain(0), 0);
 }
 
 static int32_t migrate_login(const char *src_svc, const char *dst_svc, const char *acct, int32_t flags) {
@@ -1404,6 +1455,7 @@ int main(void) {
     test_default_root();
     test_threads();
     test_migration();
+    test_apple_data_protection();
     test_macos_keychains_double();
     test_legacy_write_modes();
     test_credman_locators();

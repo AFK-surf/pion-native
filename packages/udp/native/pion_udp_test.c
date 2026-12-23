@@ -925,6 +925,259 @@ static void test_zero_length_datagram(int fast) {
 static void test_zero_length_slow(void) { test_zero_length_datagram(0); }
 static void test_zero_length_fast(void) { test_zero_length_datagram(1); }
 
+static void test_send_segments(void) {
+    int64_t send = bind_v4();
+    int64_t recv = bind_v4();
+    addr_t dst = local_addr(recv);
+    static uint8_t buf[2048];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    // Single packet: seg=0, seg>=len, zero-length.
+    const uint8_t *msg = (const uint8_t *)"hello";
+    CHECK(pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 0, -1, msg, 5) == 1,
+          "single seg=0");
+    CHECK(pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 10, -1, msg, 5) == 1,
+          "single seg>len");
+    CHECK(pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 5, -1, msg, 5) == 1,
+          "single seg==len");
+    CHECK(pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 0, -1, NULL, 0) == 1,
+          "single empty");
+    CHECK(pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 1200, -1, NULL, 0) == 1,
+          "single empty with seg");
+    for (int i = 0; i < 5; i++) {
+        CHECK(recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf) == 1, "recv single");
+        meta_t m = read_meta(meta_buf);
+        if (i < 3) {
+            CHECK(m.len == 5 && memcmp(buf, "hello", 5) == 0, "single payload");
+        } else {
+            CHECK(m.len == 0, "empty payload");
+        }
+    }
+    // Invalid input & bad handle.
+    CHECK(pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 0, -1, NULL, 4) ==
+              PION_UDP_E_INVALID_INPUT,
+          "NULL data with len");
+    CHECK(pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 70000, -1, msg, 5) ==
+              PION_UDP_E_INVALID_INPUT,
+          "seg > u16");
+    CHECK(pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 0, 64, msg, 5) ==
+              PION_UDP_E_INVALID_INPUT,
+          "bad dscp");
+    CHECK(pion_udp_send_segments(0, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 0, -1, msg, 5) ==
+              PION_UDP_E_BAD_HANDLE,
+          "bad handle");
+    // Multi-segment behavior depends on max_gso_segments.
+    uint8_t multi[10 * 5 + 3];
+    for (size_t i = 0; i < sizeof(multi); i++) {
+        multi[i] = (uint8_t)(i + 1);
+    }
+    int32_t max_gso = pion_udp_max_gso_segments(send);
+    if (max_gso <= 1) {
+        CHECK(pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 10, -1, multi,
+                                     (int64_t)sizeof(multi)) == PION_UDP_E_INVALID_INPUT,
+              "multi-segment refused when max_gso_segments <= 1");
+    } else {
+        // Exact multiple (5 * 10 = 50)
+        int32_t sent = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 10, -1,
+                                              multi, 50);
+        CHECK(sent == 5, "exact multi sent %d", sent);
+        int32_t got_bytes = 0;
+        while (got_bytes < 50) {
+            CHECK(recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf) == 1, "recv exact");
+            meta_t m = read_meta(meta_buf);
+            CHECK(memcmp(buf, multi + got_bytes, (size_t)m.len) == 0, "exact payload");
+            got_bytes += m.len;
+        }
+        // Short trailing segment (5 * 10 + 3 = 53 -> 6 segments)
+        sent = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, 10, -1, multi,
+                                      (int64_t)sizeof(multi));
+        CHECK(sent == 6, "short-tail multi sent %d", sent);
+        got_bytes = 0;
+        while (got_bytes < (int32_t)sizeof(multi)) {
+            CHECK(recv_wait(recv, buf, (int64_t)sizeof(buf), 1, meta_buf) == 1, "recv short tail");
+            meta_t m = read_meta(meta_buf);
+            CHECK(memcmp(buf, multi + got_bytes, (size_t)m.len) == 0, "short-tail payload");
+            got_bytes += m.len;
+        }
+    }
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+
+#if defined(__APPLE__) && defined(PION_UDP_TESTING)
+#include <errno.h>
+
+typedef struct pion_udp_test_msg {
+    const uint8_t *data;
+    size_t len;
+} pion_udp_test_msg_t;
+
+typedef ssize_t (*pion_udp_test_sendmsg_x_hook_fn)(
+    int fd,
+    const pion_udp_test_msg_t *msgs,
+    unsigned int cnt,
+    int flags,
+    void *ctx);
+
+extern void pion_udp_test_set_sendmsg_x_hook(pion_udp_test_sendmsg_x_hook_fn fn, void *ctx);
+
+typedef struct hook_state {
+    int calls;
+    int mode;
+    uint8_t captured[32 * 100];
+    size_t captured_len;
+    unsigned int last_cnt;
+} hook_state_t;
+
+static ssize_t test_hook_fn(int fd, const pion_udp_test_msg_t *msgs, unsigned int cnt, int flags, void *ctx) {
+    (void)fd;
+    (void)flags;
+    hook_state_t *st = (hook_state_t *)ctx;
+    st->calls++;
+    st->last_cnt = cnt;
+    switch (st->mode) {
+    case 1: // partial 8/32, then second call captures remaining 24 (short tail)
+        if (st->calls == 1) {
+            for (unsigned int i = 0; i < 8 && i < cnt; i++) {
+                memcpy(st->captured + st->captured_len, msgs[i].data, msgs[i].len);
+                st->captured_len += msgs[i].len;
+            }
+            return 8;
+        }
+        if (st->calls == 2) {
+            for (unsigned int i = 0; i < cnt; i++) {
+                memcpy(st->captured + st->captured_len, msgs[i].data, msgs[i].len);
+                st->captured_len += msgs[i].len;
+            }
+            return (ssize_t)cnt;
+        }
+        errno = EAGAIN;
+        return -1;
+    case 2: // EINTR then 5
+        if (st->calls == 1) {
+            errno = EINTR;
+            return -1;
+        }
+        return 5;
+    case 3: // return 0
+        return 0;
+    case 4: // return -1 / EAGAIN
+        errno = EAGAIN;
+        return -1;
+    case 5: // return -1 / ENOBUFS
+        errno = ENOBUFS;
+        return -1;
+    case 6: // over-range cnt + 5
+        return (ssize_t)(cnt + 5);
+    case 7: // batch partial 8
+        return 8;
+    default:
+        errno = EAGAIN;
+        return -1;
+    }
+}
+
+static void test_apple_sendmsg_x_nonblocking_hook(void) {
+    int64_t send = bind_v4();
+    int64_t recv = bind_v4();
+    CHECK(pion_udp_set_apple_fast_path(send, 1) == 0, "enable apple fast path");
+    addr_t dst = local_addr(recv);
+    const size_t seg = 100;
+    const size_t total_len = 31 * seg + 37; // 32 segments, last is short (37 bytes)
+    uint8_t payload[31 * 100 + 37];
+    for (size_t i = 0; i < total_len; i++) {
+        payload[i] = (uint8_t)((i * 13 + 7) & 0xFF);
+    }
+
+    hook_state_t st;
+    pion_udp_test_set_sendmsg_x_hook(test_hook_fn, &st);
+
+    // 1. Partial 8/32 with send_segments: < 50 ms, returns 8, 1 call; resume remaining 24 (short tail) byte-exact.
+    memset(&st, 0, sizeof(st));
+    st.mode = 1;
+    int64_t t0 = pion_udp_monotonic_ns();
+    int32_t rc = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1,
+                                        payload, (int64_t)total_len);
+    int64_t ms = (pion_udp_monotonic_ns() - t0) / 1000000LL;
+    CHECK(rc == 8 && st.calls == 1 && st.last_cnt == 32 && ms < 50, "partial 8/32 rc=%d calls=%d ms=%lld", rc,
+          st.calls, (long long)ms);
+    size_t off = (size_t)rc * seg;
+    rc = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1,
+                                payload + off, (int64_t)(total_len - off));
+    CHECK(rc == 24 && st.calls == 2 && st.last_cnt == 24, "resume 24 rc=%d calls=%d last_cnt=%u", rc, st.calls,
+          st.last_cnt);
+    CHECK(st.captured_len == total_len && memcmp(st.captured, payload, total_len) == 0, "resumed payload byte-exact");
+
+    // 2. Partial 8/32 with pion_udp_send: < 50 ms, returns 0 (not WouldBlock), 1 call.
+    memset(&st, 0, sizeof(st));
+    st.mode = 1;
+    t0 = pion_udp_monotonic_ns();
+    rc = pion_udp_send(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1, payload,
+                       (int64_t)total_len);
+    ms = (pion_udp_monotonic_ns() - t0) / 1000000LL;
+    CHECK(rc == 0 && st.calls == 1 && ms < 50, "send partial rc=%d calls=%d ms=%lld", rc, st.calls, (long long)ms);
+
+    // 3. EINTR then 5: retries EINTR (2 calls) and returns 5 (0 for pion_udp_send).
+    memset(&st, 0, sizeof(st));
+    st.mode = 2;
+    rc = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1, payload,
+                                (int64_t)total_len);
+    CHECK(rc == 5 && st.calls == 2, "EINTR then 5 (segments) rc=%d calls=%d", rc, st.calls);
+    memset(&st, 0, sizeof(st));
+    st.mode = 2;
+    rc = pion_udp_send(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1, payload,
+                       (int64_t)total_len);
+    CHECK(rc == 0 && st.calls == 2, "EINTR then 5 (send) rc=%d calls=%d", rc, st.calls);
+
+    // 4. Return 0 and -1/EAGAIN map to WouldBlock immediately.
+    memset(&st, 0, sizeof(st));
+    st.mode = 3;
+    rc = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1, payload,
+                                (int64_t)total_len);
+    CHECK(rc == PION_UDP_E_WOULD_BLOCK && st.calls == 1, "return 0 -> WouldBlock");
+    memset(&st, 0, sizeof(st));
+    st.mode = 4;
+    rc = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1, payload,
+                                (int64_t)total_len);
+    CHECK(rc == PION_UDP_E_WOULD_BLOCK && st.calls == 1, "EAGAIN -> WouldBlock");
+
+    // 5. Return -1/ENOBUFS maps to PION_UDP_E_OS_BASE - ENOBUFS.
+    memset(&st, 0, sizeof(st));
+    st.mode = 5;
+    rc = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1, payload,
+                                (int64_t)total_len);
+    CHECK(rc == PION_UDP_E_OS_BASE - ENOBUFS && st.calls == 1, "ENOBUFS rc=%d", rc);
+
+    // 6. Over-range return (cnt + 5) clamped defensively to cnt.
+    memset(&st, 0, sizeof(st));
+    st.mode = 6;
+    rc = pion_udp_send_segments(send, dst.family, dst.hi, dst.lo, dst.port, 0, -1, 0, 0, 0, (int32_t)seg, -1, payload,
+                                (int64_t)total_len);
+    CHECK(rc == 32 && st.calls == 1, "over-range clamped rc=%d", rc);
+
+    // 7. pion_udp_send_batch partial return 8 returns 8 immediately.
+    uint8_t descs[PION_UDP_BATCH_MAX * PION_UDP_TX_DESC_SIZE];
+    memset(descs, 0, sizeof(descs));
+    for (int i = 0; i < PION_UDP_BATCH_MAX; i++) {
+        uint8_t *d = descs + i * PION_UDP_TX_DESC_SIZE;
+        wr32(d, 4);
+        wr32(d + 4, dst.port);
+        wr64(d + 16, V4_LOCALHOST);
+        wr32(d + 28, -1);
+        wr64(d + 56, 0);
+        wr64(d + 64, 16);
+    }
+    memset(&st, 0, sizeof(st));
+    st.mode = 7;
+    rc = pion_udp_send_batch(send, descs, PION_UDP_BATCH_MAX, payload, (int64_t)total_len, -1);
+    CHECK(rc == 8 && st.calls == 1, "send_batch partial rc=%d calls=%d", rc, st.calls);
+
+    // 8. Reset hook to NULL before subsequent real-kernel Apple fast path tests.
+    pion_udp_test_set_sendmsg_x_hook(NULL, NULL);
+    pion_udp_close(send);
+    pion_udp_close(recv);
+}
+#endif
+
 typedef struct named_test {
     const char *name;
     void (*fn)(void);
@@ -948,6 +1201,9 @@ int main(void) {
         {"recv_survives_icmp_unreachable_from_prior_send", test_recv_survives_icmp_unreachable},
         {"recv_single_truncation", test_truncation},
         {"recv_single_after_shutdown_rd_returns_would_block", test_recv_after_shutdown_slow},
+#if defined(__APPLE__) && defined(PION_UDP_TESTING)
+        {"apple_sendmsg_x_nonblocking_hook", test_apple_sendmsg_x_nonblocking_hook},
+#endif
 #if defined(__APPLE__)
         {"apple_fast_datapath", test_apple_fast_datapath},
         {"apple_fast_recv_after_shutdown_rd_returns_would_block", test_recv_after_shutdown_fast},
@@ -958,6 +1214,7 @@ int main(void) {
         {"dscp", test_dscp},
         {"dst_ip_and_ifindex", test_dst_ip_and_ifindex},
         {"send_batch", test_send_batch},
+        {"send_segments", test_send_segments},
         {"may_fragment", test_may_fragment},
         {"send_after_shutdown_wr_no_sigpipe", test_send_after_shutdown_wr},
         {"einval_keeps_gso", test_einval_keeps_gso},

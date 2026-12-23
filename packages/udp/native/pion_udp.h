@@ -96,10 +96,34 @@ void pion_udp_set_dscp(int32_t dscp);
 int32_t pion_udp_dscp(void);
 
 // Sends one transmit (`0 < segment_size <= 65535` asks for segmentation offload; on the Apple fast
-// path at most PION_UDP_BATCH_MAX segments, else PION_UDP_E_INVALID_INPUT). `ecn` is -1 for none
+// path at most PION_UDP_BATCH_MAX segments, else PION_UDP_E_INVALID_INPUT). On the Apple fast path
+// a single non-blocking `sendmsg_x` call is made (only `EINTR` is retried); a partial send returns
+// 0 so callers never treat it as `WouldBlock` and duplicate segments. Use `pion_udp_send_segments`
+// when you need the exact sent segment count to resume sending the tail. `ecn` is -1 for none
 // or the two ECN bits; `src_family` 0 means no explicit source; `dscp` is -1 for the process
 // DSCP or 0..63 to override it for this call. Returns 0 or a negative status.
 int32_t pion_udp_send(
+    int64_t sock,
+    int32_t family,
+    int64_t ip_hi,
+    int64_t ip_lo,
+    int32_t port,
+    uint32_t scope_id,
+    int32_t ecn,
+    int32_t src_family,
+    int64_t src_hi,
+    int64_t src_lo,
+    int32_t segment_size,
+    int32_t dscp,
+    const uint8_t *data,
+    int64_t len);
+
+// Sends one transmit without blocking and reports the number of segments handed to the kernel
+// (> 0) or a negative status. Multi-segment transmits (`0 < segment_size < len`) require
+// `max_gso_segments > 1`, otherwise PION_UDP_E_INVALID_INPUT is returned. On the Apple fast path
+// a single non-blocking `sendmsg_x` call is made (only `EINTR` is retried); if the return value is
+// less than the segment count, advance `offset` by `sent * segment_size` and retry the remainder.
+int32_t pion_udp_send_segments(
     int64_t sock,
     int32_t family,
     int64_t ip_hi,

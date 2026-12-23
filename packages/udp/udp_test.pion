@@ -919,3 +919,140 @@ test "meta over real batches: empty, partial, large and alternating peers" {
   close(p2)
   close(recv)
 }
+
+test "try_send_segments, with_dscp and send_segments_status" {
+  let send = bind_v4()
+  let recv = bind_v4()
+  let dst = local(recv)
+  let bufs = RecvBuffers::new(BATCH_SIZE, 2048)
+
+  // Single datagram variants: None, >= len, and empty payload.
+  let hello = text("hello")
+  expect(ok_or_panic(send.try_send_segments(transmit(dst, hello)), "single None") == 1, "single None == 1")
+  let t_eq = Transmit::{ ..transmit(dst, hello), segment_size: Some(5) }
+  expect(ok_or_panic(send.try_send_segments_with_dscp(t_eq, 46), "single eq len dscp") == 1, "single eq len == 1")
+  let t_gt = Transmit::{ ..transmit(dst, hello), segment_size: Some(10) }
+  expect(send.send_segments_status(t_gt) == 1, "single gt len status == 1")
+  let t_empty = Transmit::{ ..transmit(dst, Bytes::new(0)), segment_size: None }
+  expect(ok_or_panic(send.try_send_segments(t_empty), "single empty") == 1, "single empty == 1")
+  let mut got_single = 0
+  while got_single < 4 {
+    let n = recv_wait(recv, bufs)
+    expect(n >= 1 && got_single + n <= 4, "recv single")
+    for k in 0..<n {
+      let m = bufs.meta(k)
+      let idx = got_single + k
+      if idx < 3 {
+        expect(m.len == 5, "single len 5")
+      } else {
+        expect(m.len == 0, "empty len 0")
+      }
+    }
+    got_single = got_single + n
+  }
+
+  // Multi-segment transmit: exact multiple + short trailing segment, or InvalidInput if max_gso == 1.
+  let max_gso = ok_or_panic(send.max_gso_segments(), "max_gso_segments")
+  let multi = Bytes::new(53)
+  for i in 0..<53 {
+    multi[i] = (i + 1).to_byte()
+  }
+  let t_multi = Transmit::{ ..transmit(dst, multi), segment_size: Some(10) }
+  if max_gso <= 1 {
+    expect_err(send.try_send_segments(t_multi), E_INVALID_INPUT, "multi refused when max_gso == 1")
+    expect(send.send_segments_status(t_multi) == E_INVALID_INPUT, "multi status refused")
+  } else {
+    let mut off = 0
+    while off < multi.length() {
+      let rem = multi.length() - off
+      let t = Transmit::{
+        ..transmit(dst, multi),
+        offset: off,
+        length: rem,
+        segment_size: Some(10),
+      }
+      let sent = ok_or_panic(send.try_send_segments(t), "multi send_segments")
+      expect(sent >= 1, "sent >= 1")
+      off = off + sent * 10
+    }
+    let mut got_bytes = 0
+    while got_bytes < multi.length() {
+      let n = recv_wait(recv, bufs)
+      for k in 0..<n {
+        let m = bufs.meta(k)
+        expect(same_bytes(bufs.data(), k * bufs.slot_size(), multi, got_bytes, m.len), "multi payload")
+        got_bytes = got_bytes + m.len
+      }
+    }
+    expect(got_bytes == multi.length(), "all multi bytes received")
+  }
+
+  // Invalid offset/len/segment_size and closed handle.
+  expect_err(
+    send.try_send_segments(Transmit::{ ..transmit(dst, hello), offset: -1 }),
+    E_INVALID_INPUT,
+    "negative offset",
+  )
+  expect_err(
+    send.try_send_segments(Transmit::{ ..transmit(dst, hello), length: 99 }),
+    E_INVALID_INPUT,
+    "length past end",
+  )
+  expect_err(
+    send.try_send_segments(Transmit::{ ..transmit(dst, hello), segment_size: Some(70000) }),
+    E_INVALID_INPUT,
+    "segment_size > u16",
+  )
+  expect(send.send_segments_status(Transmit::{ ..transmit(dst, hello), offset: 10 }) == E_INVALID_INPUT, "bad off status")
+
+  close(send)
+  expect_err(send.try_send_segments(transmit(dst, hello)), E_BAD_HANDLE, "closed try_send_segments")
+  expect(send.send_segments_status(transmit(dst, hello)) == E_BAD_HANDLE, "closed send_segments_status")
+  close(recv)
+}
+
+test "try_send_segments on Apple fast path" {
+  let send = bind_v4()
+  let recv = bind_v4()
+  match send.set_apple_fast_path(true) {
+    Ok(_) => {
+      let dst = local(recv)
+      let bufs = RecvBuffers::new(BATCH_SIZE, 2048)
+      // Multi-segment with short tail (25 B, segment_size = 10 -> 3 segments: 10, 10, 5).
+      let payload = Bytes::new(25)
+      for i in 0..<25 {
+        payload[i] = (i * 3 + 5).to_byte()
+      }
+      let mut off = 0
+      while off < payload.length() {
+        let t = Transmit::{
+          ..transmit(dst, payload),
+          offset: off,
+          length: payload.length() - off,
+          segment_size: Some(10),
+        }
+        let sent = ok_or_panic(send.try_send_segments(t), "apple fast try_send_segments")
+        expect(sent >= 1 && sent <= 3, "apple fast sent count")
+        off = off + sent * 10
+      }
+      let mut got_bytes = 0
+      while got_bytes < payload.length() {
+        let n = recv_wait(recv, bufs)
+        for k in 0..<n {
+          let m = bufs.meta(k)
+          expect(same_bytes(bufs.data(), k * bufs.slot_size(), payload, got_bytes, m.len), "apple fast payload")
+          got_bytes = got_bytes + m.len
+        }
+      }
+      expect(got_bytes == payload.length(), "apple fast all bytes received")
+      // More than BATCH_SIZE segments (33 * 10 = 330 B) is rejected with InvalidInput.
+      let too_big = fill(330, 0x33)
+      let t_big = Transmit::{ ..transmit(dst, too_big), segment_size: Some(10) }
+      expect_err(send.try_send_segments(t_big), E_INVALID_INPUT, "apple fast > BATCH_SIZE refused")
+      expect(send.send_segments_status(t_big) == E_INVALID_INPUT, "apple fast > BATCH_SIZE status refused")
+    }
+    Err(e) => expect(e.status() == E_UNSUPPORTED, "set_apple_fast_path off Apple is Unsupported")
+  }
+  close(send)
+  close(recv)
+}

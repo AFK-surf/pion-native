@@ -1317,7 +1317,64 @@ static void apple_resolve_once(void) {
 
 static void apple_resolve(void) { (void)pthread_once(&g_apple_once, apple_resolve_once); }
 
+#if defined(PION_UDP_TESTING)
+typedef struct pion_udp_test_msg {
+    const uint8_t *data;
+    size_t len;
+} pion_udp_test_msg_t;
+
+typedef ssize_t (*pion_udp_test_sendmsg_x_hook_fn)(
+    int fd,
+    const pion_udp_test_msg_t *msgs,
+    unsigned int cnt,
+    int flags,
+    void *ctx);
+
+static void *g_test_sendmsg_x_hook = NULL;
+static void *g_test_sendmsg_x_ctx = NULL;
+
+void pion_udp_test_set_sendmsg_x_hook(pion_udp_test_sendmsg_x_hook_fn fn, void *ctx) {
+    if (fn == NULL) {
+        __atomic_store_n(&g_test_sendmsg_x_hook, (void *)NULL, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_test_sendmsg_x_ctx, (void *)NULL, __ATOMIC_SEQ_CST);
+        return;
+    }
+    void *p = NULL;
+    memcpy(&p, &fn, sizeof(p));
+    __atomic_store_n(&g_test_sendmsg_x_ctx, ctx, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_test_sendmsg_x_hook, p, __ATOMIC_SEQ_CST);
+}
+
+static ssize_t test_sendmsg_x_trampoline(int fd, const struct pion_msghdr_x *hdrs, unsigned int cnt, int flags) {
+    void *p = __atomic_load_n(&g_test_sendmsg_x_hook, __ATOMIC_SEQ_CST);
+    void *ctx = __atomic_load_n(&g_test_sendmsg_x_ctx, __ATOMIC_SEQ_CST);
+    pion_udp_test_sendmsg_x_hook_fn hook = NULL;
+    memcpy(&hook, &p, sizeof(hook));
+    if (hook == NULL) {
+        errno = EAGAIN;
+        return -1;
+    }
+    pion_udp_test_msg_t msgs[PION_UDP_BATCH_MAX];
+    unsigned int n = cnt < PION_UDP_BATCH_MAX ? cnt : PION_UDP_BATCH_MAX;
+    for (unsigned int i = 0; i < n; i++) {
+        if (hdrs[i].msg_iov != NULL && hdrs[i].msg_iovlen > 0) {
+            msgs[i].data = (const uint8_t *)hdrs[i].msg_iov[0].iov_base;
+            msgs[i].len = hdrs[i].msg_iov[0].iov_len;
+        } else {
+            msgs[i].data = NULL;
+            msgs[i].len = 0;
+        }
+    }
+    return hook(fd, msgs, n, flags, ctx);
+}
+#endif
+
 static pion_sendmsg_x_fn apple_sendmsg_x(void) {
+#if defined(PION_UDP_TESTING)
+    if (__atomic_load_n(&g_test_sendmsg_x_hook, __ATOMIC_SEQ_CST) != NULL) {
+        return test_sendmsg_x_trampoline;
+    }
+#endif
     apple_resolve();
     void *p = g_sendmsg_x;
     pion_sendmsg_x_fn fn;
@@ -1726,30 +1783,17 @@ static int32_t send_linux_like(pion_udp_slot_t *s, const pion_udp_tx_t *tx) {
 #endif
 
 #if defined(PION_UDP_APPLE)
-// Waits up to `ms` for writability after a partial batch (bounded; never spins).
-static int wait_writable(int fd, int ms) {
-    struct pollfd pfd;
-    pfd.fd = fd;
-    pfd.events = POLLOUT;
-    pfd.revents = 0;
-    for (;;) {
-        int rc = poll(&pfd, 1, ms);
-        if (rc >= 0 || !is_interrupted(errno)) {
-            return rc > 0;
-        }
-    }
-}
-
 // Upstream segments `contents` into <= BATCH_SIZE `msghdr_x` entries and ignores the count
 // `sendmsg_x` returns. Here a transmit needing more segments than one call carries is rejected,
-// 0 sent maps to WouldBlock, and a partial send finishes the remaining segments, so the tail is
-// never silently dropped.
-static int32_t send_sendmsg_x(pion_udp_slot_t *s, const pion_udp_tx_t *tx, pion_sendmsg_x_fn fn) {
+// a single non-blocking `sendmsg_x` call is made (retrying only `EINTR`), `0` maps to
+// `WouldBlock`, and a positive count returns the exact number of segments sent (clamped to `cnt`)
+// without blocking or losing progress.
+static int32_t send_sendmsg_x_n(pion_udp_slot_t *s, const pion_udp_tx_t *tx, pion_sendmsg_x_fn fn) {
     struct pion_msghdr_x hdrs[PION_UDP_BATCH_MAX];
     struct iovec iovs[PION_UDP_BATCH_MAX];
     pion_udp_cbuf_t ctrls[PION_UDP_BATCH_MAX];
     size_t seg = tx->segment_size > 0 ? (size_t)tx->segment_size : tx->len;
-    if (seg > 0 && (tx->len + seg - 1) / seg > PION_UDP_BATCH_MAX) {
+    if (tx->len > 0 && seg > 0 && (tx->len - 1) / seg + 1 > PION_UDP_BATCH_MAX) {
         return PION_UDP_E_INVALID_INPUT;
     }
     int einval = a_load32(&s->sendmsg_einval);
@@ -1772,30 +1816,19 @@ static int32_t send_sendmsg_x(pion_udp_slot_t *s, const pion_udp_tx_t *tx, pion_
         cnt++;
         off += chunk;
     } while (off < tx->len && cnt < PION_UDP_BATCH_MAX);
-    unsigned int done = 0;
-    while (done < cnt) {
-        ssize_t n = fn(s->fd, hdrs + done, cnt - done, 0);
+    for (;;) {
+        ssize_t n = fn(s->fd, hdrs, cnt, 0);
         if (n > 0) {
-            done += (unsigned int)n;
+            return n > (ssize_t)cnt ? (int32_t)cnt : (int32_t)n;
+        }
+        if (n == 0) {
+            return PION_UDP_E_WOULD_BLOCK;
+        }
+        if (is_interrupted(errno)) {
             continue;
         }
-        int e = n == 0 ? EAGAIN : errno;
-        if (n < 0 && is_interrupted(e)) {
-            continue;
-        }
-        if (is_would_block(e)) {
-            if (done == 0) {
-                return PION_UDP_E_WOULD_BLOCK;
-            }
-            // Part of the train is on the wire: finish it rather than report a resendable failure.
-            if (slot_closing(s) || !wait_writable(s->fd, 1000)) {
-                return PION_UDP_E_WOULD_BLOCK;
-            }
-            continue;
-        }
-        return os_status(e);
+        return os_status(errno);
     }
-    return 0;
 }
 #endif
 
@@ -1804,7 +1837,8 @@ static int32_t send_tx(pion_udp_slot_t *s, const pion_udp_tx_t *tx) {
     if (a_load32(&s->apple_fast)) {
         pion_sendmsg_x_fn fn = apple_sendmsg_x();
         if (fn != NULL) {
-            return send_sendmsg_x(s, tx, fn);
+            int32_t rc = send_sendmsg_x_n(s, tx, fn);
+            return rc > 0 ? 0 : rc;
         }
         apple_disable_fast(s);
     }
@@ -2163,6 +2197,52 @@ static int32_t recv_single(pion_udp_slot_t *s, uint8_t *buf, size_t slot, uint8_
 // Public send / recv
 // ---------------------------------------------------------------------------------------------
 
+#if !defined(PION_UDP_APPLE) && !defined(__OpenBSD__) && !defined(__NetBSD__)
+static int32_t tx_segment_count(const pion_udp_tx_t *tx) {
+    if (tx->segment_size <= 0 || tx->len == 0) {
+        return 1;
+    }
+    size_t seg = (size_t)tx->segment_size;
+    size_t cnt = (tx->len - 1) / seg + 1;
+    return cnt > (size_t)INT32_MAX ? INT32_MAX : (int32_t)cnt;
+}
+#endif
+
+static int32_t send_tx_segments(pion_udp_slot_t *s, const pion_udp_tx_t *tx) {
+    if (tx->segment_size > 0 && a_load32(&s->max_gso_segments) <= 1) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+#if defined(PION_UDP_APPLE)
+    if (a_load32(&s->apple_fast)) {
+        pion_sendmsg_x_fn fn = apple_sendmsg_x();
+        if (fn != NULL) {
+            return send_sendmsg_x_n(s, tx, fn);
+        }
+        apple_disable_fast(s);
+    }
+    if (tx->segment_size > 0) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    int32_t rc = send_single(s, tx);
+    return rc == 0 ? 1 : rc;
+#elif defined(__OpenBSD__) || defined(__NetBSD__)
+    if (tx->segment_size > 0) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    int32_t rc = send_single(s, tx);
+    return rc == 0 ? 1 : rc;
+#elif defined(PION_UDP_LINUX)
+    int32_t rc = send_linux_like(s, tx);
+    return rc == 0 ? tx_segment_count(tx) : rc;
+#elif defined(_WIN32)
+    int32_t rc = send_tx(s, tx);
+    return rc == 0 ? tx_segment_count(tx) : rc;
+#else
+    int32_t rc = send_linux_like(s, tx);
+    return rc == 0 ? tx_segment_count(tx) : rc;
+#endif
+}
+
 int32_t pion_udp_send(
     int64_t sock,
     int32_t family,
@@ -2189,6 +2269,36 @@ int32_t pion_udp_send(
         return PION_UDP_E_BAD_HANDLE;
     }
     rc = send_tx(s, &tx);
+    release(s);
+    return rc;
+}
+
+int32_t pion_udp_send_segments(
+    int64_t sock,
+    int32_t family,
+    int64_t ip_hi,
+    int64_t ip_lo,
+    int32_t port,
+    uint32_t scope_id,
+    int32_t ecn,
+    int32_t src_family,
+    int64_t src_hi,
+    int64_t src_lo,
+    int32_t segment_size,
+    int32_t dscp,
+    const uint8_t *data,
+    int64_t len) {
+    pion_udp_tx_t tx;
+    int32_t rc = fill_tx(&tx, family, ip_hi, ip_lo, port, scope_id, ecn, src_family, src_hi, src_lo,
+                         segment_size, dscp, data, len);
+    if (rc != 0) {
+        return rc;
+    }
+    pion_udp_slot_t *s = acquire(sock);
+    if (s == NULL) {
+        return PION_UDP_E_BAD_HANDLE;
+    }
+    rc = send_tx_segments(s, &tx);
     release(s);
     return rc;
 }
@@ -2295,7 +2405,7 @@ int32_t pion_udp_send_batch(
         for (;;) {
             ssize_t r = fn(s->fd, hdrs, (unsigned int)count, 0);
             if (r > 0) {
-                result = (int32_t)r;
+                result = r > (ssize_t)count ? count : (int32_t)r;
                 break;
             }
             int e = r == 0 ? EAGAIN : errno;

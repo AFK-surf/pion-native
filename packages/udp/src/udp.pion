@@ -56,6 +56,22 @@ extern "C" fn pion_udp_send(
   data : Ptr,
   len : Int64,
 ) -> Int
+extern "C" fn pion_udp_send_segments(
+  sock : Int64,
+  family : Int,
+  ip_hi : Int64,
+  ip_lo : Int64,
+  port : Int,
+  scope_id : Int,
+  ecn : Int,
+  src_family : Int,
+  src_hi : Int64,
+  src_lo : Int64,
+  segment_size : Int,
+  dscp : Int,
+  data : Ptr,
+  len : Int64,
+) -> Int
 extern "C" fn pion_udp_send_batch(
   sock : Int64,
   descs : Ptr,
@@ -1130,7 +1146,74 @@ fn send_impl(sock : UdpSocket, t : Transmit, dscp : Int) -> Result[Unit, UdpErro
   status_unit(rc)
 }
 
-/// Sends a transmit and reports every error (`try_send` upstream).
+fn send_segments_impl(sock : UdpSocket, t : Transmit, dscp : Int) -> Int {
+  let c = t.contents
+  if t.offset < 0 || t.length < 0 || t.offset > c.length() || t.length > c.length() - t.offset {
+    return E_INVALID_INPUT
+  }
+  let seg = match t.segment_size {
+    Some(s) => {
+      if s < 0 || s > 65535 {
+        return E_INVALID_INPUT
+      }
+      s
+    }
+    None => 0
+  }
+  let (sfam, shi, slo) = match t.src_ip {
+    Some(ip) => (ip_family(ip), ip_hi(ip), ip_lo(ip))
+    None => (0, 0L, 0L)
+  }
+  let d = t.destination
+  let rc = pion_udp_send_segments(
+    sock.handle,
+    ip_family(d.ip),
+    ip_hi(d.ip),
+    ip_lo(d.ip),
+    d.port,
+    d.scope_id,
+    ecn_arg(t.ecn),
+    sfam,
+    shi,
+    slo,
+    seg,
+    dscp,
+    ptr_offset(bytes_data_ptr(c), t.offset.to_int64()),
+    t.length.to_int64(),
+  )
+  let _ = c.length()
+  rc
+}
+
+/// Sends a transmit without blocking and reports the number of segments handed to the kernel
+/// (> 0). Multi-segment transmits (`0 < segment_size < length`) require `max_gso_segments() > 1`
+/// (otherwise `Err(InvalidInput)`). On the Apple fast path, a partial `sendmsg_x` returns the
+/// exact sent segment count so the caller can advance `offset` by `sent * segment_size` and
+/// resume sending the tail without losing progress or duplicating segments.
+pub fn UdpSocket::try_send_segments(self : UdpSocket, transmit : Transmit) -> Result[Int, UdpError] {
+  status_int(send_segments_impl(self, transmit, -1))
+}
+
+/// `try_send_segments` with this call's DSCP (0..63) instead of the process-wide one.
+pub fn UdpSocket::try_send_segments_with_dscp(
+  self : UdpSocket,
+  transmit : Transmit,
+  dscp : Int,
+) -> Result[Int, UdpError] {
+  status_int(send_segments_impl(self, transmit, dscp & 0x3F))
+}
+
+/// Allocation-free `try_send_segments` for hot loops: returns the number of segments handed to
+/// the kernel (> 0), or a negative status (`STATUS_WOULD_BLOCK` when the send buffer is full;
+/// `UdpError::from_status` decodes the rest).
+pub fn UdpSocket::send_segments_status(self : UdpSocket, transmit : Transmit) -> Int {
+  send_segments_impl(self, transmit, -1)
+}
+
+/// Sends a transmit and reports every error (`try_send` upstream). On the Apple fast path a
+/// single non-blocking `sendmsg_x` call is made (only `EINTR` is retried); a partial send returns
+/// `Ok(())` so callers never duplicate already-sent segments. Use `try_send_segments` when you
+/// need the exact sent segment count to resume sending the tail.
 pub fn UdpSocket::try_send(self : UdpSocket, transmit : Transmit) -> Result[Unit, UdpError] {
   send_impl(self, transmit, -1)
 }

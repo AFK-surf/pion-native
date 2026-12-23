@@ -31,8 +31,11 @@ received address against the returned name length before it is decoded. GSO is o
 *segmented* send's `EIO` / `EINVAL` (after the `IP_TOS` retry), so a plain datagram's `EINVAL`
 (port 0, route mismatch) never turns it off, and IPv6 destinations skip the pointless `IP_TOS`
 retry. On the Apple fast path a transmit needing more than 32 segments is rejected
-(`InvalidInput`) instead of silently losing its tail, `sendmsg_x` returning 0 is `WouldBlock`,
-and a partial `sendmsg_x` finishes the remaining segments.
+(`InvalidInput`) instead of silently losing its tail, `sendmsg_x` makes a single non-blocking call
+(retrying only `EINTR`), returning 0 maps to `WouldBlock`, `send`/`try_send` return `Ok` on a
+partial send so callers never treat it as `WouldBlock` and duplicate segments, and
+`try_send_segments`/`send_segments_status`/`send_batch` return the exact count handed to the kernel
+so callers can advance `offset` and resume the tail without blocking or losing progress.
 
 ## Safety model
 
@@ -85,7 +88,14 @@ fn echo_once() -> Result[Int, udp::UdpError] {
   `Unsupported` off Apple or when the OS lacks the calls).
 - `set_dscp(d)` marks every datagram of the process; `try_send_with_dscp` overrides per call.
 - Allocation-free hot-path variants return raw status codes instead of `Result`:
-  `recv_status`, `send_to_status`, `poll_status` (`STATUS_WOULD_BLOCK`, `UdpError::from_status`).
+  `recv_status`, `send_to_status`, `send_segments_status`, `poll_status` (`STATUS_WOULD_BLOCK`,
+  `UdpError::from_status`).
+- `try_send_segments` / `try_send_segments_with_dscp` / `send_segments_status` (0.1.2) send a
+  `Transmit` without blocking and return the exact number of segments handed to the kernel (`> 0`).
+  On the Apple fast path, if `sendmsg_x` returns fewer segments than requested, advance `offset` by
+  `sent * segment_size` and retry the remainder; multi-segment transmits require
+  `max_gso_segments() > 1` (otherwise `InvalidInput`). `send_batch` likewise returns the exact
+  datagram count sent.
 - `RecvBuffers::meta(i)` (0.1.1) does not allocate for a datagram whose metadata record is
   byte-identical to the one it decoded last (same peer, length, ECN, destination, interface and
   flags): it returns that same immutable `RecvMeta`. Otherwise it allocates the `RecvMeta`, and

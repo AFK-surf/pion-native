@@ -140,6 +140,7 @@ defs_for() {
     fs_ops) echo "-DPION_FS_OPS_TESTING" ;;
     gpu) echo "-DPION_GPU_TESTING" ;;
     netwatch) echo "-DPION_NETWATCH_TESTING" ;;
+    udp) echo "-DPION_UDP_TESTING" ;;
     win_ops) echo "-DPION_WIN_OPS_TESTING" ;;
   esac
 }

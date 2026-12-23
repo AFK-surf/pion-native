@@ -1056,3 +1056,147 @@ test "try_send_segments on Apple fast path" {
   close(send)
   close(recv)
 }
+
+// ---------------------------------------------------------------------------------------------
+// UdpPoller / UdpWaker (0.1.4). Waits that another thread ends live in `e2e/threads`.
+// ---------------------------------------------------------------------------------------------
+
+fn events_for(events : Array[UdpEvent], token : Int) -> Int {
+  let mut mask = 0
+  for i in 0..<events.length() {
+    if events[i].token == token {
+      mask = mask | events[i].events
+    }
+  }
+  mask
+}
+
+test "UdpPoller reports several sockets and follows modify and remove" {
+  let p = ok_or_panic(UdpPoller::new(), "poller")
+  let a = bind_v4()
+  let b = bind_v4()
+  let out : Array[UdpEvent] = []
+  ok_or_panic(p.add(a, 1, EVENT_READ), "add a")
+  ok_or_panic(p.add(b, 2, EVENT_READ), "add b")
+  expect(ok_or_panic(p.wait_into(out, 0), "idle") == 0, "nothing ready")
+  let msg = text("x")
+  ok_or_panic(a.send_to(local(b), msg, 0, 1), "send")
+  expect(ok_or_panic(p.wait_into(out, 5000), "wait") == 1, "one event")
+  expect(out[0] == UdpEvent::{ token: 2, events: EVENT_READ }, "b is readable")
+  ok_or_panic(p.modify(a, EVENT_WRITE), "modify a")
+  ok_or_panic(p.modify(b, EVENT_READ | EVENT_WRITE), "modify b")
+  expect(ok_or_panic(p.wait_into(out, 5000), "wait") == 2 && out.length() == 2, "out holds only this wait's events")
+  expect(events_for(out, 1) == EVENT_WRITE && events_for(out, 2) == (EVENT_READ | EVENT_WRITE), "masks")
+  // Interest 0 silences readiness and still reports the close.
+  ok_or_panic(p.modify(a, 0), "silence a")
+  ok_or_panic(p.modify(b, 0), "silence b")
+  expect(ok_or_panic(p.wait(0), "wait").length() == 0, "silenced")
+  close(b)
+  expect(ok_or_panic(p.wait_into(out, 5000), "wait") == 1, "one close")
+  expect(out[0] == UdpEvent::{ token: 2, events: EVENT_CLOSED }, "b closed")
+  ok_or_panic(p.remove(b), "remove after EVENT_CLOSED")
+  ok_or_panic(p.remove(a), "remove a")
+  ok_or_panic(p.remove(a), "remove twice")
+  expect_err(p.modify(a, EVENT_READ), E_INVALID_INPUT, "modify unregistered")
+  p.close()
+  close(a)
+}
+
+test "UdpWaker wakes a later unlimited wait once and dies with its poller" {
+  let p = ok_or_panic(UdpPoller::new(), "poller")
+  let waker = p.waker()
+  let out : Array[UdpEvent] = []
+  ok_or_panic(waker.wake(), "wake")
+  ok_or_panic(p.wake(), "wake")
+  expect(ok_or_panic(p.wait_into(out, -1), "wait") == 1, "one event")
+  expect(out[0] == UdpEvent::{ token: -1, events: EVENT_WAKE }, "wake event")
+  let t0 = monotonic_ns()
+  expect(ok_or_panic(p.wait_into(out, 200), "idle") == 0 && out.length() == 0, "wakes are merged")
+  expect(monotonic_ns() - t0 >= 199000000L, "idle wait lasts its whole timeout")
+  p.close()
+  p.close()
+  expect_err(waker.wake(), E_BAD_HANDLE, "stale waker")
+  out.push(UdpEvent::{ token: 5, events: 5 })
+  expect_err(p.wait_into(out, -1), E_BAD_HANDLE, "wait on a closed poller")
+  expect(out.length() == 0, "out is cleared on errors too")
+  let q = ok_or_panic(UdpPoller::new(), "poller")
+  expect_err(waker.wake(), E_BAD_HANDLE, "stale waker after the slot is reused")
+  expect(ok_or_panic(q.wait(0), "wait").length() == 0, "the new poller was not woken")
+  q.close()
+}
+
+test "UdpPoller rejects invalid registrations" {
+  let p = ok_or_panic(UdpPoller::new(), "poller")
+  let s = bind_v4()
+  expect_err(p.add(s, -1, EVENT_READ), E_INVALID_INPUT, "negative token")
+  expect_err(p.add(s, 1, EVENT_CLOSED), E_INVALID_INPUT, "unknown interest")
+  expect_err(p.wait(-2), E_INVALID_INPUT, "timeout")
+  ok_or_panic(p.add(s, 1, EVENT_READ), "add")
+  expect_err(p.add(s, 2, EVENT_READ), E_INVALID_INPUT, "registered twice")
+  expect_err(p.modify(s, EVENT_WAKE), E_INVALID_INPUT, "modify unknown interest")
+  let more : Array[UdpSocket] = []
+  for i in 1..<POLLER_MAX_SOCKETS {
+    let m = bind_v4()
+    ok_or_panic(p.add(m, i + 1, 0), "add up to the limit")
+    more.push(m)
+  }
+  let extra = bind_v4()
+  expect_err(p.add(extra, 99, 0), E_TABLE_FULL, "more than POLLER_MAX_SOCKETS")
+  close(extra)
+  expect_err(p.add(extra, 99, 0), E_BAD_HANDLE, "closed socket")
+  for i in 0..<more.length() {
+    close(more[i])
+  }
+  expect(ok_or_panic(p.wait(5000), "wait").length() == POLLER_MAX_SOCKETS - 1, "every close is reported")
+  p.close()
+  expect_err(p.add(s, 1, EVENT_READ), E_BAD_HANDLE, "add to a closed poller")
+  expect_err(p.modify(s, 0), E_BAD_HANDLE, "modify on a closed poller")
+  expect_err(p.remove(s), E_BAD_HANDLE, "remove from a closed poller")
+  expect_err(p.wake(), E_BAD_HANDLE, "wake a closed poller")
+  close(s)
+}
+
+test "try_set_dscp is strict and clear_dscp keeps the ECN bits" {
+  set_dscp(12)
+  for bad in [-2147483647 - 1, -1, 0, 64, 0x40 | 10, 2147483647] {
+    expect_err(try_set_dscp(bad), E_INVALID_INPUT, "dscp " + bad.to_string())
+    expect(dscp() == 12, "an invalid value changes nothing")
+  }
+  clear_dscp()
+  expect(dscp() == 0, "cleared")
+  match try_set_dscp(46) {
+    Err(e) => {
+      expect(e.status() == E_UNSUPPORTED, "only Unsupported for a valid value")
+      expect(dscp() == 0, "an unsupported platform changes nothing")
+    }
+    Ok(_) => {
+      expect(dscp() == 46, "set")
+      let send = bind_v4()
+      let recv = bind_v4()
+      let bufs = RecvBuffers::new(1, 2048)
+      for want in [(46 << 2) | 2, 2] {
+        ok_or_panic(
+          send.try_send(Transmit::{ ..transmit(local(recv), text("d")), ecn: Some(EcnCodepoint::Ect0) }),
+          "send",
+        )
+        expect(recv_wait(recv, bufs) == 1, "recv")
+        match bufs.meta(0).tclass {
+          Some(tc) => expect(tc == want, "traffic class " + tc.to_string())
+          None => ()
+        }
+        clear_dscp()
+      }
+      close(send)
+      close(recv)
+    }
+  }
+}
+
+// Compile-time proof that `UdpWaker` is `Send`, like `udp_socket_is_send` above.
+fn udp_waker_is_send(world : World, w : UdpWaker) -> Unit {
+  scope(world, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let _ = w.wake()
+    })
+  })
+}

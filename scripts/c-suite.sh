@@ -45,6 +45,27 @@ release_slot() {
   fi
 }
 
+# The udp close-race test floods the loopback interface, and macOS then silently drops datagrams of
+# other processes (their sends succeed). So only one udp test binary runs at a time; its token is a
+# single byte, which any number of waiting readers can share.
+mkfifo "$WORK/loopback"
+exec 4<>"$WORK/loopback"
+echo >&4
+
+run_test() { # pkg command...
+  if [ "$1" != udp ]; then
+    shift
+    "$@"
+    return
+  fi
+  shift
+  read -r _ <&4
+  test_rc=0
+  "$@" || test_rc=$?
+  echo >&4
+  return "$test_rc"
+}
+
 submit() {
   if [ "$JOBS" -gt 0 ]; then
     JOBS=$((JOBS - 1))
@@ -174,7 +195,7 @@ run_one() { # pkg variant flags...
   # shellcheck disable=SC2046 # word-split flag lists on purpose
   if $CC -std=c11 "$@" -Wall -Wextra -Werror $(defs_for "$pkg") "$src/pion_${pkg}_test.c" \
     $(libs_for "$pkg") -o "$bin" >"$log" 2>&1 &&
-    release_slot && $runner "$bin" >>"$log" 2>&1; then
+    release_slot && run_test "$pkg" $runner "$bin" >>"$log" 2>&1; then
     echo "ok   $pkg $variant: $(tail -n 1 "$log")"
   else
     echo "FAIL $pkg $variant" >"$bin.failed"

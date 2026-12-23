@@ -94,6 +94,12 @@ int32_t pion_udp_apple_fast_path(int64_t sock);
 // Process-wide DSCP (six low bits taken) for every datagram sent from now on; 0 marks none.
 void pion_udp_set_dscp(int32_t dscp);
 int32_t pion_udp_dscp(void);
+// Strict form of `pion_udp_set_dscp`: 0 once `1 <= dscp <= 63` marks every datagram, else
+// PION_UDP_E_INVALID_INPUT (any other value, checked first on every platform) or
+// PION_UDP_E_UNSUPPORTED (Windows, iOS, NetBSD), leaving the current DSCP unchanged.
+int32_t pion_udp_try_set_dscp(int32_t dscp);
+// Stops marking datagrams (DSCP 0) on every platform; the ECN bits are unaffected.
+void pion_udp_clear_dscp(void);
 
 // Sends one transmit (`0 < segment_size <= 65535` asks for segmentation offload; on the Apple fast
 // path at most PION_UDP_BATCH_MAX segments, else PION_UDP_E_INVALID_INPUT). On the Apple fast path
@@ -165,6 +171,49 @@ int32_t pion_udp_recv(
 // Returns the ready mask (a pending error / hang-up counts as ready), 0 on timeout, or a negative
 // status (PION_UDP_E_BAD_HANDLE once a concurrent close starts, even if data also arrived).
 int32_t pion_udp_poll(int64_t sock, int32_t events, int32_t timeout_ms);
+
+// Pollers wait on up to PION_UDP_POLLER_MAX_SOCKETS sockets and a cross-thread wake at once, with
+// no periodic wakeup. Handles are generation-checked like socket handles, from a table of
+// PION_UDP_MAX_POLLERS. Every call may run on any thread, but only one thread may wait at a time.
+#define PION_UDP_EVENT_READ         1
+#define PION_UDP_EVENT_WRITE        2
+#define PION_UDP_EVENT_CLOSED       4
+#define PION_UDP_EVENT_WAKE         8
+#define PION_UDP_MAX_POLLERS        256
+#define PION_UDP_POLLER_MAX_SOCKETS 64
+
+typedef struct pion_udp_event {
+    int32_t token;  // the token given to `pion_udp_poller_add`; -1 for PION_UDP_EVENT_WAKE
+    int32_t events; // PION_UDP_EVENT_* bits
+} pion_udp_event_t;
+
+// Returns a handle (> 0) or a negative status (PION_UDP_E_TABLE_FULL past PION_UDP_MAX_POLLERS).
+int64_t pion_udp_poller_open(void);
+// Registers `sock` with `token` (>= 0) for `events` (READ | WRITE bits; 0 only reports CLOSED).
+// PION_UDP_E_BAD_HANDLE for a closed poller or socket, PION_UDP_E_INVALID_INPUT when `sock` is
+// already registered here, PION_UDP_E_TABLE_FULL past PION_UDP_POLLER_MAX_SOCKETS.
+int32_t pion_udp_poller_add(int64_t poller, int64_t sock, int32_t token, int32_t events);
+// Replaces the events of a registered socket (PION_UDP_E_INVALID_INPUT when it is not registered).
+// A closed socket stays registered until a wait reports PION_UDP_EVENT_CLOSED or it is removed.
+// On any error of add, modify or remove the registration is as before, and the call can be retried
+// (PION_UDP_E_WOULD_BLOCK: Windows kept refusing the wake signal for lack of buffers).
+int32_t pion_udp_poller_modify(int64_t poller, int64_t sock, int32_t events);
+// Unregisters `sock`; 0 as well when it was not registered (or a CLOSED event unregistered it).
+int32_t pion_udp_poller_remove(int64_t poller, int64_t sock);
+// Waits until an event or `timeout_ms` (-1: no limit) and returns the number of events written
+// (0 on timeout) or a negative status: PION_UDP_E_BAD_HANDLE once the poller is closed,
+// PION_UDP_E_INVALID_INPUT while another thread waits on it. Readiness is level-triggered; a
+// closed socket is reported once as CLOSED and unregistered; wakes since the last WAKE event
+// are merged into one. Events that do not fit in `max_events` are kept and come first in the next
+// call; PION_UDP_POLLER_MAX_SOCKETS + 1 always fits everything. Should the OS keep refusing to wake a
+// wait that a close or a wake must end, the poller stops blocking: the wait still reports that event,
+// and from then on a wait with nothing due returns the OS error at once. Close such a poller.
+int32_t pion_udp_poller_wait(int64_t poller, pion_udp_event_t *out_events, int32_t max_events, int32_t timeout_ms);
+// Makes the current or the next `pion_udp_poller_wait` return a WAKE event.
+int32_t pion_udp_poller_wake(int64_t poller);
+// Closes the poller (its sockets stay open); a wait in progress returns PION_UDP_E_BAD_HANDLE.
+// PION_UDP_E_BAD_HANDLE when it is already closed.
+int32_t pion_udp_poller_close(int64_t poller);
 
 // Monotonic clock in nanoseconds (timers and benchmarks).
 int64_t pion_udp_monotonic_ns(void);

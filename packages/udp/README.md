@@ -106,7 +106,8 @@ fn echo_once() -> Result[Int, udp::UdpError] {
 
 | Target | `pion.toml` | Requirement |
 | --- | --- | --- |
-| Linux / Android | `[link.linux]` `libs = ["pthread"]` | glibc or musl; Android NDK (API ≥ 21) |
+| Linux | `[link.linux]` `libs = ["pthread"]` | glibc or musl |
+| Android | `[link.android]` | Android NDK (API ≥ 21) |
 | macOS / iOS | `[link.macos]` / `[link.ios]` | system SDK (`sendmsg_x` / `recvmsg_x` resolved with `dlsym` at run time) |
 | Windows | `[link.windows]` `libs = ["ws2_32"]` | Windows 10+ (`WSARecvMsg` via `SIO_GET_EXTENSION_FUNCTION_POINTER`) |
 

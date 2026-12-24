@@ -958,7 +958,7 @@ test "transport traffic counters ignore queued bytes and split LAN vs Relay" {
   expect(snap1.relay_sent_bytes == 512L && snap1.relay_received_bytes == 1024L, "Relay counters mismatch")
 }
 
-test "seep d5074c5a BlindReplica blob_available, missing_blobs, BlindBlobVerifier, and b/ Exists zero-readback" {
+test "seep BlindReplica blob_available, missing_blobs, BlindBlobVerifier, and b/ Exists zero-readback" {
   let domain = test_domain()
   let rand32 = fn() -> Bytes {
     match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
@@ -1151,4 +1151,98 @@ test "http hop zero-byte dead pooled fd does not inflate request_count or retry_
     }
   )
   expect(ok_flag.load() == 1, "dead-pool test did not complete")
+}
+
+///| The linear scan `slice_list_page` used before its binary search.
+fn slice_list_page_linear(all : Array[String], prefix : String, cursor : Option[String], limit : Int) -> seep::BlindPage {
+  let names : Array[String] = []
+  for name in all {
+    let after = match cursor { Some(c) => name > c; None => true }
+    if name.starts_with(prefix) && after {
+      if names.length() == limit {
+        return seep::BlindPage::{ names: names, next: Some(names[limit - 1]) }
+      }
+      names.push(name)
+    }
+  }
+  seep::BlindPage::{ names: names, next: None }
+}
+
+test "slice_list_page binary search equals the linear scan" {
+  let all = ["a", "w/a-/x", "w/a-b", "w/a.txt", "w/a/1", "w/a/2", "w/a/3", "w/a0", "w/b/1", "w/\u{4e2d}", "z/1"]
+  all.sort()
+  let cursors : Array[Option[String]] = [None, Some(""), Some("w/a/"), Some("w/a/15"), Some("w/zz"), Some("zzz")]
+  for name in all {
+    cursors.push(Some(name))
+  }
+  for list in [all, ["w/a/1"], []] {
+    for prefix in ["", "a", "w/", "w/a", "w/a/", "w/c/", "z/", "zz"] {
+      for cursor in cursors {
+        for limit in [1, 2, 3, 100] {
+          let page = slice_list_page(list, prefix, cursor, limit)
+          let want = slice_list_page_linear(list, prefix, cursor, limit)
+          expect(page.names == want.names && page.next == want.next, "page differs for prefix '" + prefix + "'")
+        }
+      }
+    }
+  }
+}
+
+test "known directories imply their ancestors and are forgotten as a tree" {
+  let known : Map[String, Bool] = Map::new()
+  mark_dir_known(known, "")
+  expect(known.length() == 0, "the root is not recorded")
+  mark_dir_known(known, "w/a/1")
+  mark_dir_known(known, "w/ab")
+  expect(known.length() == 4 && known.get("w").is_some() && known.get("w/a").is_some(), "ancestors are recorded")
+  forget_dir_tree(known, "w/a/1/object")
+  expect(known.length() == 4, "deleting an object keeps its directory")
+  forget_dir_tree(known, "w/a/")
+  expect(known.length() == 2 && known.get("w/ab").is_some(), "only w/a and w/a/1 are forgotten")
+}
+
+test "ingest_file_streaming keeps intact chunks and repairs missing or damaged ones" {
+  let root = make_temp_root("reingest")
+  let storage = match FileStorage::open(root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
+  let data = rand_bytes(seep::chunk_size * 4 + 777)
+  let source = root + "/source.bin"
+  expect(fs_ops::write_file_atomic(source, data, 384, false).is_ok(), "write source")
+  let ingest = fn() -> dstate_sync::BlobManifest {
+    match storage.ingest_file_streaming(source) { Ok(m) => m; Err(e) => panic(e.to_string()) }
+  }
+  let first = ingest()
+  let path = fn(index : Int) -> String {
+    match blob_chunk_rel(first.digest, index) { Ok(rel) => root + "/" + rel; Err(e) => panic(e.to_string()) }
+  }
+  // Every write goes through a new temporary and a rename, so an unchanged inode means no rewrite.
+  let inodes = fn() -> Array[Int64] {
+    let out : Array[Int64] = []
+    for i in 0..<5 {
+      match fs_ops::stat(path(i)) { Ok(st) => out.push(st.ino); Err(_) => panic("stat chunk") }
+    }
+    out
+  }
+  let before = inodes()
+  let second = ingest()
+  expect(second.digest == first.digest && second.total_bytes == first.total_bytes && second.chunks == first.chunks, "same manifest")
+  expect(inodes() == before, "a repeated ingest must not rewrite any chunk")
+
+  // 0 missing, 1 short, 2 damaged with the right length, 3 with extra bytes, 4 intact.
+  let chunk = fn(i : Int) -> Bytes { data.slice(i * seep::chunk_size, (i + 1) * seep::chunk_size) }
+  let damaged = chunk(2)
+  damaged[100] = (damaged[100].to_int() ^ 1).to_byte()
+  expect(fs_ops::remove(path(0), false).is_ok(), "remove chunk 0")
+  expect(fs_ops::write_file_atomic(path(1), chunk(1).slice(0, 1000), 384, false).is_ok(), "shorten chunk 1")
+  expect(fs_ops::write_file_atomic(path(2), damaged, 384, false).is_ok(), "damage chunk 2")
+  expect(fs_ops::write_file_atomic(path(3), chunk(3).concat("x".to_bytes()), 384, false).is_ok(), "extend chunk 3")
+  expect(ingest().digest == first.digest, "same manifest after repair")
+  expect(inodes()[4] == before[4], "the intact chunk must not be rewritten")
+  for i in 0..<5 {
+    let stored = match storage.read_blob_chunk(first.digest, i, 0, seep::chunk_size + 1) {
+      Ok(b) => b
+      Err(e) => panic(e.to_string())
+    }
+    expect(first.verify_chunk(i, stored).is_ok(), "chunk " + i.to_string() + " must be intact again")
+  }
+  cleanup_root(root)
 }

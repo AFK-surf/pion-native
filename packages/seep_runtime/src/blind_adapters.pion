@@ -122,6 +122,9 @@ fn record_blind_attempts(
 
 struct S3ListCursor {
   prefix : String
+  ///| Resume point of a listing that began at a key. Names at or before it are never returned, so a
+  ///| server that ignores `start-after` stays correct (it only costs more pages).
+  start_after : Option[String]
   mut token : Option[String]
   mut pending : Array[String]
   mut pending_head : Int
@@ -363,6 +366,8 @@ pub fn S3BlindStore::delete_checked(
 }
 
 impl seep::BlindStore for S3BlindStore {
+  ///| List every name below `prefix`. A `cursor` that is itself a name below `prefix` resumes right
+  ///| after it through `start-after`, without paging over the earlier names.
   fn list(
     self : S3BlindStore,
     prefix : String,
@@ -372,7 +377,7 @@ impl seep::BlindStore for S3BlindStore {
     let amz_date = format_amz_date(clock_now_ms(self.w))
     let max_keys = if limit <= 0 { 1 } else if limit > 1000 { 1000 } else { limit }
     let mut state : Option[S3ListCursor] = None
-    let mut name_filter : Option[String] = None
+    let mut start_after : Option[String] = None
     match cursor {
       Some(c) =>
       match self.list_cursors.get(c) {
@@ -384,13 +389,14 @@ impl seep::BlindStore for S3BlindStore {
         }
         None =>
         if c.starts_with(prefix) {
-          name_filter = Some(c)
+          start_after = Some(c)
         } else {
           let seen : Map[String, Bool] = Map::new()
           seen.set(c, true)
           state = Some(
             S3ListCursor::{
               prefix: prefix,
+              start_after: None,
               token: Some(c),
               pending: [],
               pending_head: 0,
@@ -408,6 +414,7 @@ impl seep::BlindStore for S3BlindStore {
       None =>
       S3ListCursor::{
         prefix: prefix,
+        start_after: start_after,
         token: None,
         pending: [],
         pending_head: 0,
@@ -433,7 +440,17 @@ impl seep::BlindStore for S3BlindStore {
         return Err(seep::SeepError::Storage)
       }
       cur.pages_fetched = cur.pages_fetched + 1
-      let spec = match seep_s3::list_objects_v2_request(self.cfg, prefix, cur.token, Some(max_keys), amz_date) {
+      // S3 ignores `start-after` next to a continuation token, so only the first page sends it.
+      // No `delimiter`: `BlindStore::list` returns every name below `prefix`, not one level.
+      let page_start = if cur.token.is_none() { cur.start_after } else { None }
+      let spec = match seep_s3::list_objects_v2_request(
+        self.cfg,
+        prefix,
+        cur.token,
+        Some(max_keys),
+        amz_date,
+        start_after=page_start,
+      ) {
         Ok(s) => s
         Err(e) => return Err(map_s3_err(e))
       }
@@ -451,6 +468,10 @@ impl seep::BlindStore for S3BlindStore {
           return Err(map_s3_err(e))
         }
       }
+      if page.common_prefixes.length() > 0 {
+        self.last_err = Some("s3 list: server grouped keys without a requested delimiter")
+        return Err(seep::SeepError::Storage)
+      }
       if page.keys.length() == 0 && page.is_truncated {
         empty_pages = empty_pages + 1
         if empty_pages >= 4 {
@@ -463,7 +484,7 @@ impl seep::BlindStore for S3BlindStore {
       let mut i = 0
       while i < page.keys.length() {
         let k = page.keys[i].key
-        let include = match name_filter {
+        let include = match cur.start_after {
           Some(c) => k > c
           None => true
         }
@@ -667,7 +688,20 @@ pub fn WebDavBlindStore::with_list_cache_limits(
   self
 }
 
+///| Set how long a directory listing snapshot may answer later `list` calls (default 30 000 ms).
+///| `0L` (or less) disables reuse: every `list` call scans the server again, including each page of
+///| one paginated listing. To refresh once per sync round but keep paging cheap, keep a positive
+///| TTL and call `invalidate_list_cache()` at the start of the round.
+pub fn WebDavBlindStore::with_list_cache_ttl_ms(self : WebDavBlindStore, ttl_ms : Int64) -> WebDavBlindStore {
+  self.list_cache_ttl_ms = if ttl_ms < 0L { 0L } else { ttl_ms }
+  if self.list_cache_ttl_ms == 0L {
+    self.list_cache = []
+  }
+  self
+}
+
 ///| Clear all cached directory listing snapshots so the next `list` fetches a fresh remote view.
+///| A store kept across sync rounds should call this at the start of each round (see `list`).
 pub fn WebDavBlindStore::invalidate_list_cache(self : WebDavBlindStore) -> Unit {
   self.list_cache = []
 }
@@ -769,12 +803,67 @@ fn WebDavBlindStore::ensure_parents(
           Err(e) => return Err(map_dav_err(e))
         }
       }
-      Ok(seep_webdav::MkcolOutcome::NeedsParent) => return Err(seep::SeepError::Storage)
+      Ok(seep_webdav::MkcolOutcome::NeedsParent) => {
+        self.forget_dir_branch(dir_path)
+        return Err(seep::SeepError::Storage)
+      }
       Err(e) => return Err(map_dav_err(e))
     }
     i = i + 1
   }
   Ok(())
+}
+
+///| Record a collection the server has shown to exist, with its ancestors (RFC 4918 §5.1: every
+///| ancestor of a member is a collection). A known directory therefore always has known ancestors.
+fn mark_dir_known(known_dirs : Map[String, Bool], dir : String) -> Unit {
+  let mut cur = dir
+  while cur.length() > 0 && known_dirs.get(cur).is_none() {
+    known_dirs.set(cur, true)
+    let mut slash = cur.length() - 1
+    while slash > 0 && cur.code_unit_at(slash) != 47 {
+      slash = slash - 1
+    }
+    cur = cur.slice(0, slash)
+  }
+}
+
+///| Forget `path` and every directory below it, so the next `create` there runs `MKCOL` again.
+fn forget_dir_tree(known_dirs : Map[String, Bool], path : String) -> Unit {
+  let dir = strip_trailing_slash(path)
+  // Known directories have known ancestors: when `dir` is unknown, so is everything below it.
+  if known_dirs.get(dir).is_none() {
+    return
+  }
+  let below = dir + "/"
+  let stale : Array[String] = [dir]
+  for known in known_dirs.keys() {
+    if known.starts_with(below) {
+      stale.push(known)
+    }
+  }
+  for known in stale {
+    known_dirs.remove(known)
+  }
+}
+
+///| Forget the whole top-level branch of `path`: the server says one of its parents is gone (another
+///| client removed it) but not which, so a retry must create or verify all of them again.
+fn WebDavBlindStore::forget_dir_branch(self : WebDavBlindStore, path : String) -> Unit {
+  let slash = path.index_of("/")
+  forget_dir_tree(self.known_dirs, if slash < 0 { path } else { path.slice(0, slash) })
+}
+
+///| `PUT` / `MOVE` answer 404 / 409 when a parent collection is missing.
+fn WebDavBlindStore::forget_missing_parents(
+  self : WebDavBlindStore,
+  err : seep_webdav::WebDavError,
+  path : String,
+) -> Unit {
+  match err {
+    seep_webdav::WebDavError::NotFound(_, _) | seep_webdav::WebDavError::Conflict(_) => self.forget_dir_branch(path)
+    _ => ()
+  }
 }
 
 fn strip_trailing_slash(s : String) -> String {
@@ -831,7 +920,7 @@ fn WebDavBlindStore::find_cached_list(
   query_prefix : String,
   now_ms : Int64,
 ) -> Option[Array[String]] {
-  if self.list_cache.length() == 0 {
+  if self.list_cache.length() == 0 || self.list_cache_ttl_ms <= 0L {
     return None
   }
   let live : Array[WebDavListSnapshot] = []
@@ -839,7 +928,7 @@ fn WebDavBlindStore::find_cached_list(
   let mut i = 0
   while i < self.list_cache.length() {
     let snap = self.list_cache[i]
-    let expired = self.list_cache_ttl_ms > 0L && (now_ms - snap.captured_ms) > self.list_cache_ttl_ms
+    let expired = now_ms - snap.captured_ms > self.list_cache_ttl_ms
     if !expired {
       if snapshot_covers_query(snap, query_prefix) {
         hit_idx = live.length()
@@ -876,7 +965,7 @@ fn WebDavBlindStore::store_cached_list(
   files : Array[String],
   now_ms : Int64,
 ) -> Unit {
-  if self.list_cache_max_snapshots <= 0 || self.list_cache_max_entries <= 0 {
+  if self.list_cache_max_snapshots <= 0 || self.list_cache_max_entries <= 0 || self.list_cache_ttl_ms <= 0L {
     return
   }
   if files.length() > self.list_cache_max_entries {
@@ -886,7 +975,7 @@ fn WebDavBlindStore::store_cached_list(
   let mut i = 0
   while i < self.list_cache.length() {
     let snap = self.list_cache[i]
-    let expired = self.list_cache_ttl_ms > 0L && (now_ms - snap.captured_ms) > self.list_cache_ttl_ms
+    let expired = now_ms - snap.captured_ms > self.list_cache_ttl_ms
     if !expired && snap.scope_prefix != scope_prefix {
       next.push(snap)
     }
@@ -934,6 +1023,7 @@ fn WebDavBlindStore::collect_files_recursive_inner(
   }
   let view = self.exec_spec(req, BlindOpKind::DirList)?
   if view.status == 404 || view.status == 410 {
+    forget_dir_tree(self.known_dirs, dir_rel)
     return Ok(false)
   }
   let parsed = match seep_webdav::parse_propfind_response(
@@ -963,6 +1053,17 @@ fn WebDavBlindStore::collect_files_recursive_inner(
       ")",
     )
     return Err(seep::SeepError::Storage)
+  }
+  // Seed `known_dirs` so that a later `create` skips `MKCOL` (405) + `PROPFIND` for these. The parser
+  // drops the target's own entry, so the target counts as a collection only when it has members:
+  // `Depth: 1` on a plain file also succeeds, with none.
+  if parsed.entries.length() > 0 {
+    mark_dir_known(self.known_dirs, dir_rel)
+  }
+  for entry in parsed.entries {
+    if entry.is_collection {
+      mark_dir_known(self.known_dirs, strip_trailing_slash(entry.rel_path))
+    }
   }
   if stop_after > 0 {
     // Merge direct matching files and relevant child collections into one list ordered by exact
@@ -1087,6 +1188,22 @@ fn is_seep_blob_object_path(name : String) -> Bool {
   name.starts_with("b/") || name.contains("/b/")
 }
 
+///| First index in the ascending `all` whose name is `>= key`, or `> key` when `after`.
+fn list_lower_bound(all : Array[String], key : String, after : Bool) -> Int {
+  let mut lo = 0
+  let mut hi = all.length()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if all[mid] < key || (after && all[mid] == key) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+}
+
+///| One page of the names in `all` (ascending) that start with `prefix` and sort after `cursor`.
 fn slice_list_page(
   all : Array[String],
   prefix : String,
@@ -1096,23 +1213,17 @@ fn slice_list_page(
   let max_items = if limit <= 0 { 1 } else { limit }
   let names : Array[String] = []
   let mut next : Option[String] = None
-  let mut i = 0
-  while i < all.length() {
-    let name = all[i]
-    if name.starts_with(prefix) {
-      let after_cursor = match cursor {
-        Some(c) => name > c
-        None => true
-      }
-      if after_cursor {
-        if names.length() < max_items {
-          names.push(name)
-        } else {
-          next = Some(names[names.length() - 1])
-          break
-        }
-      }
+  // Names sharing a prefix are contiguous in sorted order and none sorts before the prefix itself.
+  let mut i = match cursor {
+    Some(c) if c >= prefix => list_lower_bound(all, c, true)
+    _ => list_lower_bound(all, prefix, false)
+  }
+  while i < all.length() && all[i].starts_with(prefix) {
+    if names.length() == max_items {
+      next = Some(names[max_items - 1])
+      break
     }
+    names.push(all[i])
     i = i + 1
   }
   seep::BlindPage::{ names: names, next: next }
@@ -1235,6 +1346,7 @@ pub fn WebDavBlindStore::delete_checked(
     allow_redirects: spec.allow_redirects,
   }
   self.invalidate_list_cache_for_path(name)
+  forget_dir_tree(self.known_dirs, name)
   let (send_res, attempts) = self.hop.send_with_attempts(self.w, req)
   record_blind_attempts(self.traffic, BlindOpKind::Control, attempts)
   let resp = send_res?
@@ -1249,6 +1361,10 @@ pub fn WebDavBlindStore::delete_checked(
 }
 
 impl seep::BlindStore for WebDavBlindStore {
+  ///| List every name below `prefix`. A snapshot of the scanned tree answers later pages and
+  ///| sub-prefixes for up to `with_list_cache_ttl_ms`, and this store's own writes invalidate it, but
+  ///| other devices' writes stay unseen meanwhile: a store reused across sync rounds must call
+  ///| `invalidate_list_cache()` at the start of each round.
   fn list(
     self : WebDavBlindStore,
     prefix : String,
@@ -1315,7 +1431,10 @@ impl seep::BlindStore for WebDavBlindStore {
     let put_view = self.exec_spec(plan.put_request, BlindOpKind::Payload)?
     match seep_webdav::parse_put_response(put_view) {
       Ok(_) => ()
-      Err(e) => return Err(map_dav_err(e))
+      Err(e) => {
+        self.forget_missing_parents(e, plan.temp_rel_path)
+        return Err(map_dav_err(e))
+      }
     }
     self.invalidate_list_cache_for_path(name)
     match self.exec_spec(plan.move_request, BlindOpKind::Control) {
@@ -1329,6 +1448,7 @@ impl seep::BlindStore for WebDavBlindStore {
         }
         Err(e) => {
           let _ = self.delete(plan.temp_rel_path)
+          self.forget_missing_parents(e, name)
           Err(map_dav_err(e))
         }
       }
@@ -1362,6 +1482,7 @@ impl seep::BlindStore for WebDavBlindStore {
       Err(e) => return Err(map_dav_err(e))
     }
     self.invalidate_list_cache_for_path(name)
+    forget_dir_tree(self.known_dirs, name)
     let view = self.exec_spec(spec, BlindOpKind::Control)?
     match seep_webdav::parse_delete_response(view) {
       Ok(seep_webdav::DeleteOutcome::Deleted) => Ok(())

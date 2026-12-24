@@ -45,8 +45,9 @@ case "$OS" in
     HW_ENCODERS="h264_vaapi hevc_vaapi libopenh264" ;;
   windows)
     CC="${CROSS}gcc-win32" CXX="${CROSS}g++-win32" SO=dll
+    CFLAGS_OS="-D_FORTIFY_SOURCE=0" # MinGW keeps the checked memcpy in a DLL of its own; opus asks for it
     LDFLAGS_OS="-static-libgcc"
-    FF_OS="--target-os=mingw32 --enable-w32threads --enable-mediafoundation --enable-d3d11va --enable-dxva2"
+    FF_OS="--target-os=mingw32 --cross-prefix=$CROSS --enable-w32threads --enable-mediafoundation --enable-d3d11va --enable-dxva2"
     HW_ENCODERS="h264_mf hevc_mf" ;;
   macos)
     apple=arm64
@@ -137,8 +138,6 @@ build_dav1d() {
 build_opus() {
   s=$(source_of opus); mkdir -p "$WORK/opus"; cd "$WORK/opus"
   set -- --host="$HOST" --prefix="$D" --disable-shared --disable-doc --disable-extra-programs
-  # MinGW keeps the checked memcpy of _FORTIFY_SOURCE in a DLL of its own.
-  [ "$OS" != windows ] || set -- "$@" --disable-hardening
   "$s/configure" "$@"
   make -j"$JOBS" install
 }
@@ -232,8 +231,7 @@ B="$WORK/stage/ffmpeg"
 for lib in avutil swresample swscale avcodec avformat avfilter; do
   case "$OS" in
     windows)
-      cp "$B/bin/$lib"-*.dll "$P/lib/"
-      cp "$B/lib/lib$lib.dll.a" "$P/lib/"
+      cp "$B/lib/$lib"-*.dll "$B/lib/$lib.lib" "$B/lib/lib$lib.dll.a" "$P/lib/" # the linkers of MSVC and of MinGW
       "$STRIP" --strip-unneeded "$P/lib/$lib"-*.dll ;;
     macos)
       real=$(readlink -f "$B/lib/lib$lib.dylib")

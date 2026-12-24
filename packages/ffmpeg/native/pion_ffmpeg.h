@@ -8,10 +8,10 @@ extern "C" {
 #endif
 
 // Cross-platform C11 bridge over the system FFmpeg libraries (libavformat, libavcodec, libavutil,
-// libswscale, libswresample), FFmpeg 5.1 or later.
+// libswscale, libswresample, libavfilter), FFmpeg 5.1 or later.
 //
 // Concurrency & lifetime safety:
-// - Readers and writers live in one table of 16-bit slot + 47-bit generation handles (never raw
+// - Readers, writers and filters live in one table of 16-bit slot + 47-bit generation handles (never raw
 //   pointers). Each slot packs `generation << 17 | closing << 16 | inflight` into one atomic word,
 //   so an operation validates and pins its handle with a single compare-and-swap, then serializes
 //   on the slot's own `conn_lock` (FFmpeg contexts are not thread-safe). `conn_lock` is never held
@@ -32,6 +32,12 @@ extern "C" {
 #define PION_FFMPEG_E_STATE       (-10007) // a writer that is finished or that failed before
 #define PION_FFMPEG_E_BAD_OPTION  (-10008) // an encoder option the encoder does not have
 #define PION_FFMPEG_E_NOMEM       (-10009)
+
+// Filter graphs.
+#define PION_FFMPEG_E_FILTER_REFUSED (-10020) // a filter or an option that reaches outside the graph
+#define PION_FFMPEG_E_NO_FILTER      (-10021) // this FFmpeg build has no such filter
+#define PION_FFMPEG_E_FILTER_OPTION  (-10022) // the filter has no such option
+#define PION_FFMPEG_E_BAD_GRAPH      (-10023) // malformed, or its open ends are not the inputs and one output
 
 #define PION_FFMPEG_MAX_SIDE      65535
 #define PION_FFMPEG_MAX_PIXELS    ((int64_t)1 << 28) // 1 GiB of RGBA
@@ -119,6 +125,53 @@ int32_t pion_ffmpeg_writer_audio(int64_t h, const uint8_t *pcm, int64_t len);
 int32_t pion_ffmpeg_writer_finish(int64_t h);
 // Frees the writer. A file that was not finished is left incomplete.
 int32_t pion_ffmpeg_writer_close(int64_t h);
+
+// Filter configuration cells: how many inputs, threads (0 = automatic), how many files, then FIN_CELLS
+// for each input.
+#define PION_FFMPEG_FCFG_INPUTS  0
+#define PION_FFMPEG_FCFG_THREADS 1
+#define PION_FFMPEG_FCFG_FILES   2
+#define PION_FFMPEG_FCFG_CELLS   3
+#define PION_FFMPEG_FIN_KIND     0 // KIND_VIDEO or KIND_AUDIO
+#define PION_FFMPEG_FIN_WIDTH    1
+#define PION_FFMPEG_FIN_HEIGHT   2
+#define PION_FFMPEG_FIN_FPS_NUM  3
+#define PION_FFMPEG_FIN_FPS_DEN  4
+#define PION_FFMPEG_FIN_RATE     5
+#define PION_FFMPEG_FIN_CHANNELS 6
+#define PION_FFMPEG_FIN_CELLS    7
+
+#define PION_FFMPEG_MAX_INPUTS   64
+#define PION_FFMPEG_MAX_FILES    1024
+#define PION_FFMPEG_MAX_GRAPH    65536 // bytes of a graph description
+#define PION_FFMPEG_MAX_FILTERS  1024  // filters in one
+
+// Builds a filter graph from FFmpeg's description language. `names` holds NUL-terminated strings one
+// after another: the description, the label of each input ("in" is `[in]` in the description), then the
+// absolute path of each file the graph may read, or of a folder for `fontsdir`. Anything else there (a pipe,
+// a device) is E_BAD_ARG.
+// Open inputs of the graph without a label take the inputs no label names, in order. The graph must
+// use every input once and leave exactly one output open. Only filters that reach nothing outside
+// the graph are allowed (see `ALLOWED` in the source), and those in `READERS` when files are listed. An
+// option that names a file to read must name a listed one, however it is written; one that names a file
+// to write, or a codec, never may. The rest is E_FILTER_REFUSED before any of the filter's own code runs.
+int64_t pion_ffmpeg_filter_open(const char *names, int64_t names_len, const int64_t *cfg);
+// info[7]: what comes out: kind, width, height, frame rate num / den (0 = not constant), sample rate,
+// channels.
+int32_t pion_ffmpeg_filter_output(int64_t h, int64_t *info);
+// Give one RGBA picture (width * height * 4 bytes) / one PCM16 block to input `index`. Its size, or rate
+// and channels, must be the configured ones. `pts_us` UNKNOWN = it follows the one before. Returns 1,
+// or 0 when the graph takes nothing more from that input (dropped).
+int32_t pion_ffmpeg_filter_video(int64_t h, int32_t index, const uint8_t *rgba, int64_t len, int32_t width,
+                                 int32_t height, int64_t pts_us);
+int32_t pion_ffmpeg_filter_audio(int64_t h, int32_t index, const uint8_t *pcm, int64_t len, int32_t rate,
+                                 int32_t channels, int64_t pts_us);
+// No more comes to input `index`.
+int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index);
+// The next frame out, as pion_ffmpeg_reader_next gives it. 0 with info[0] = 0 at the end, or with
+// info[0] = -1 when the graph first needs input info[1].
+int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info);
+int32_t pion_ffmpeg_filter_close(int64_t h);
 
 #ifdef __cplusplus
 }

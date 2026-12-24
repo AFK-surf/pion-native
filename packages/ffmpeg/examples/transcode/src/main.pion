@@ -1,0 +1,134 @@
+///| Transcodes a video through filter graphs: scaled, graded, with a picture as watermark, faster.
+///|
+///|   pionc run packages/ffmpeg/examples/transcode -- IN LOGO OUT.mp4 [WIDTH [SPEED [ENCODER]]]
+///|
+///| LOGO is any picture FFmpeg reads (a PNG with alpha). WIDTH is 1280, SPEED 1.25 (0.5 to 2) unless
+///| given, ENCODER the usual one for the container.
+
+import "ffmpeg"
+
+fn some[T](o : Option[T], what : String) -> T {
+  match o {
+    Some(v) => v
+    None => panic(what)
+  }
+}
+
+// Writes everything a graph gives now. Whether it has ended.
+fn drain(f : ffmpeg::Filter, w : ffmpeg::Writer) -> Result[Bool, ffmpeg::FfmpegError] {
+  while true {
+    match f.receive()? {
+      Out(Video(v)) => {
+        let _ = w.write_video_at(v.rgba, v.pts_us)?
+      }
+      Out(Audio(a)) => w.write_audio(a.pcm)?
+      Needs(_) => return Ok(false)
+      End => return Ok(true)
+    }
+  }
+  Ok(true)
+}
+
+fn transcode(
+  from : String,
+  logo : String,
+  to : String,
+  width : Int,
+  speed : String,
+  encoder : String,
+) -> Result[String, ffmpeg::FfmpegError] {
+  let r = ffmpeg::Reader::open(from, ffmpeg::read_options())?
+  let info = r.info()?
+  let v = info.streams[some(info.video, "no video in " + from)]
+  let mark = some(ffmpeg::picture_at(logo, 0L)?, "no picture in " + logo)
+
+  let graph = "[in]scale=\{width}:-2:flags=lanczos,curves=all='0/0 0.25/0.33 0.6/0.72 1/1',hue=s=1.25[graded];"
+  + "[graded][logo]overlay=x=W-w-32:y=32,setpts=PTS/\{speed},fps=\{v.fps_num}/\{v.fps_den}"
+  let picture = ffmpeg::Filter::open(
+    graph,
+    [
+      ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den),
+      ffmpeg::video_input(mark.width, mark.height, v.fps_num, fps_den=v.fps_den, label="logo"),
+    ],
+  )?
+  // One picture is enough: `overlay` goes on with the last one of an input that ended.
+  let _ = picture.send(ffmpeg::Frame::Video(mark), input=1)?
+  picture.end(input=1)?
+  let out = picture.output()?
+  let video = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(out.width, out.height, 0),
+    fps_num: out.fps_num,
+    fps_den: out.fps_den,
+    encoder,
+    bit_rate: 4000000L,
+  }
+
+  let mut sound : Option[ffmpeg::Filter] = None
+  let mut audio : Option[ffmpeg::AudioConfig] = None
+  match info.audio {
+    Some(i) => {
+      let s = info.streams[i]
+      let f = ffmpeg::Filter::open("atempo=\{speed}", [ffmpeg::audio_input(s.sample_rate, s.channels)])?
+      let o = f.output()?
+      sound = Some(f)
+      audio = Some(
+        ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(o.sample_rate, o.channels), encoder: "aac", bit_rate: 160000L },
+      )
+    }
+    None => ()
+  }
+
+  let w = ffmpeg::Writer::create(to, Some(video), audio)?
+  let mut open = true
+  while open {
+    match r.read_frame()? {
+      Some(frame) => {
+        let f = match frame {
+          Video(_) => picture
+          Audio(_) => some(sound, "a sound without a stream")
+        }
+        let _ = f.send(frame)?
+        let _ = drain(f, w)?
+      }
+      None => {
+        open = false
+      }
+    }
+  }
+  picture.end()?
+  let _ = drain(picture, w)?
+  match sound {
+    Some(f) => {
+      f.end()?
+      let _ = drain(f, w)?
+      f.close()?
+    }
+    None => ()
+  }
+  w.finish()?
+  w.close()?
+  picture.close()?
+  r.close()?
+  Ok("\{to}: \{out.width}x\{out.height}, \{out.fps_num}/\{out.fps_den} fps")
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() < 4 {
+    io_eprintln(world, "usage: transcode IN LOGO OUT.mp4 [WIDTH [SPEED [ENCODER]]]")
+    return 2
+  }
+  let width = if args.length() > 4 { some(args[4].to_int(), "WIDTH is a number") } else { 1280 }
+  let speed = if args.length() > 5 { args[5] } else { "1.25" }
+  let encoder = if args.length() > 6 { args[6] } else { "" }
+  match transcode(args[1], args[2], args[3], width, speed, encoder) {
+    Ok(done) => {
+      io_println(world, done)
+      0
+    }
+    Err(e) => {
+      io_eprintln(world, "failed: " + e.message())
+      1
+    }
+  }
+}

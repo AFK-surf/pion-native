@@ -77,7 +77,10 @@ check() {
   ok_json "$PIONC" check --json . &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke || return 1
-  if with_ffmpeg; then ok_json "$PIONC" check --json packages/ffmpeg; fi
+  if with_ffmpeg; then
+    ok_json "$PIONC" check --json packages/ffmpeg &&
+      ok_json "$PIONC" check --json packages/ffmpeg/examples/transcode
+  fi
 }
 
 build_rest() {

@@ -1137,6 +1137,8 @@ pub struct RelayStream {
   pub outer_tls : Option[tls13::TlsClient]
   pub ws_decoder : Option[websocket::Decoder]
   pub waiting_ready : Bool
+  pub wire_sent_bytes : Int64
+  pub wire_received_bytes : Int64
 }
 
 ///| Close a `RelayStream` cleanly (emitting TLS `close_notify` when `outer_tls` is active).
@@ -1710,6 +1712,8 @@ fn dial_meet_tcp_once(
           outer_tls: None,
           ws_decoder: None,
           waiting_ready: true,
+          wire_sent_bytes: diag.tx_bytes,
+          wire_received_bytes: diag.rx_bytes,
         },
       )
     }
@@ -1736,6 +1740,8 @@ fn dial_meet_tcp_once(
             outer_tls: None,
             ws_decoder: None,
             waiting_ready: false,
+            wire_sent_bytes: diag.tx_bytes,
+            wire_received_bytes: diag.rx_bytes,
           },
         )
       } else {
@@ -2147,6 +2153,8 @@ fn dial_meet_ws_once(
           outer_tls: outer_tls,
           ws_decoder: Some(dec),
           waiting_ready: true,
+          wire_sent_bytes: diag.tx_bytes,
+          wire_received_bytes: diag.rx_bytes,
         },
       )
     }
@@ -2260,6 +2268,8 @@ fn dial_meet_ws_once(
           outer_tls: outer_tls,
           ws_decoder: Some(dec),
           waiting_ready: false,
+          wire_sent_bytes: diag.tx_bytes,
+          wire_received_bytes: diag.rx_bytes,
         },
       )
     }

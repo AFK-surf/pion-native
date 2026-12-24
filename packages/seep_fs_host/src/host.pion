@@ -117,7 +117,21 @@ fn Host::start(self : Host) -> Result[Array[seep::SeepEffect], String] {
   self.sweep_orphan_stages(".seep-tmp", "publish-")?
   let output : Array[seep::SeepEffect] = []
   for pending in self.index.pending()? {
-    if self.matches(pending) { self.save_file(IndexChange::Save(pending))? }
+    let parts = pending.path.split("/")
+    let archive = parts.length() >= 4 && parts[0] == ".seep-trash"
+    if self.matches(pending) {
+      self.save_file(IndexChange::Save(pending))?
+      if archive {
+        let prefix = parts[0].length() + parts[1].length() + parts[2].length() + 3
+        let source = pending.path.slice(prefix, pending.path.length())
+        if self.entries.get(source) is Some(old) && same_stamp(old.stamp, pending.stamp) && !self.matches(old) {
+          self.save_file(IndexChange::Remove(source))?
+        }
+      }
+    } else if archive {
+      self.index.cancel_archive(pending.path)?
+      continue
+    }
     self.index.finish_publication(pending.path)?
   }
   for key in self.stages.keys() {

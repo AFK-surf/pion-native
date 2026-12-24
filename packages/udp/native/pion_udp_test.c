@@ -30,6 +30,7 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <fcntl.h>
 #endif
 
 #if defined(PION_UDP_TESTING)
@@ -2063,6 +2064,278 @@ typedef struct named_test {
 static void test_recv_after_shutdown_slow(void) { test_recv_after_shutdown_rd(0); }
 #if defined(__APPLE__)
 static void test_recv_after_shutdown_fast(void) { test_recv_after_shutdown_rd(1); }
+
+static size_t apple_raise_nofile_for_bind_test(void) {
+    struct rlimit rl;
+    size_t cur = 256;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        if (rl.rlim_cur < 2048 && rl.rlim_max > rl.rlim_cur) {
+            rlim_t target = rl.rlim_max < 2048 ? rl.rlim_max : 2048;
+            struct rlimit next = {target, rl.rlim_max};
+            if (setrlimit(RLIMIT_NOFILE, &next) == 0) {
+                rl.rlim_cur = target;
+            }
+        }
+        if (rl.rlim_cur > 0) {
+            cur = (size_t)rl.rlim_cur;
+        }
+    }
+    return cur;
+}
+
+static int apple_default_is_dual_stack(void) {
+    int64_t s = pion_udp_bind(6, 0, 0, 0, 0, -1);
+    CHECK(s > 0, "default [::]:0 bind probe failed: %lld", (long long)s);
+    int dual = (pion_udp_only_v6(s) == 0);
+    CHECK(pion_udp_close(s) == 0, "close default [::]:0 probe");
+    return dual;
+}
+
+static int apple_count_open_fds(void) {
+    struct rlimit rl;
+    int limit = 4096;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < (rlim_t)limit) {
+        limit = (int)rl.rlim_cur;
+    }
+    int count = 0;
+    for (int fd = 0; fd < limit; fd++) {
+        if (fcntl(fd, F_GETFD) != -1) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static void check_v4_loopback_echo(int64_t sender, int64_t recv, int32_t port, uint32_t tag) {
+    uint8_t tx[8];
+    uint8_t rx[64];
+    uint8_t meta_buf[PION_UDP_META_SIZE];
+    wr32(tx, (int32_t)tag);
+    wr32(tx + 4, port);
+    int32_t rc = pion_udp_send(sender, 4, 0, V4_LOCALHOST, port, 0, -1, 0, 0, 0, 0, -1, tx, (int64_t)sizeof(tx));
+    CHECK(rc == 0, "send v4 to 127.0.0.1:%d failed: %d", port, rc);
+    int32_t n = recv_wait(recv, rx, (int64_t)sizeof(rx), 1, meta_buf);
+    CHECK(n == 1, "recv v4 on dual-stack port %d returned %d", port, n);
+    meta_t m = read_meta(meta_buf);
+    CHECK(m.len == (int32_t)sizeof(tx) && memcmp(rx, tx, sizeof(tx)) == 0,
+          "payload mismatch on port %d (tag=%u)", port, tag);
+}
+
+static void check_v4_port_blocked(int32_t port) {
+    int64_t probe_any = pion_udp_bind(4, 0, 0, port, 0, -1);
+    if (probe_any > 0) {
+        pion_udp_close(probe_any);
+    }
+    CHECK(probe_any == PION_UDP_E_OS_BASE - EADDRINUSE,
+          "0.0.0.0:%d bind should fail with EADDRINUSE, got %lld", port, (long long)probe_any);
+    int64_t probe_lo = pion_udp_bind(4, 0, V4_LOCALHOST, port, 0, -1);
+    if (probe_lo > 0) {
+        pion_udp_close(probe_lo);
+    }
+    CHECK(probe_lo == PION_UDP_E_OS_BASE - EADDRINUSE,
+          "127.0.0.1:%d bind should fail with EADDRINUSE, got %lld", port, (long long)probe_lo);
+}
+
+static void test_apple_dual_stack_ephemeral_no_v4_collision(void) {
+    size_t nofile = apple_raise_nofile_for_bind_test();
+    size_t n_occ = nofile / 3;
+    if (n_occ > 512) {
+        n_occ = 512;
+    }
+    CHECK(n_occ >= 16, "RLIMIT_NOFILE too small: %zu", nofile);
+
+    int64_t occ[512];
+    uint8_t occupied[65536];
+    memset(occupied, 0, sizeof(occupied));
+    for (size_t i = 0; i < n_occ; i++) {
+        int64_t ip_lo = (i % 2 == 0) ? 0 : V4_LOCALHOST;
+        int64_t s = pion_udp_bind(4, 0, ip_lo, 0, 0, -1);
+        CHECK(s > 0, "occupy v4 socket %zu failed: %lld", i, (long long)s);
+        occ[i] = s;
+        int32_t port = local_addr(s).port;
+        CHECK(port > 0 && port < 65536, "occupied port out of range: %d", port);
+        occupied[port] = (i % 2 == 0) ? 1 : 2;
+    }
+
+    int64_t sender = bind_v4();
+    CHECK(sender > 0, "bind sender");
+
+    int default_dual = apple_default_is_dual_stack();
+    int total_collisions = 0;
+    for (int mode = 0; mode < 2; mode++) {
+        int32_t v6only = (mode == 0) ? 0 : -1;
+        int iters = (mode == 0) ? 512 : 256;
+        if (mode == 1 && !default_dual) {
+            continue;
+        }
+        int mode_collisions = 0;
+        for (int i = 0; i < iters; i++) {
+            int64_t s = pion_udp_bind(6, 0, 0, 0, 0, v6only);
+            CHECK(s > 0, "dual-stack bind mode=%d iter=%d failed: %lld", v6only, i, (long long)s);
+            CHECK(pion_udp_only_v6(s) == 0, "dual-stack bind mode=%d iter=%d has only_v6=1", v6only, i);
+            int32_t port = local_addr(s).port;
+            CHECK(port > 0 && port < 65536, "dual-stack port out of range: %d", port);
+            if (occupied[port] != 0) {
+                mode_collisions++;
+                if (mode_collisions <= 5) {
+                    fprintf(stderr, "collision mode=%d iter=%d port=%d kind=%s\n", v6only, i, port,
+                            occupied[port] == 1 ? "0.0.0.0" : "127.0.0.1");
+                }
+            } else {
+                check_v4_loopback_echo(sender, s, port, (uint32_t)((mode << 16) | i));
+                check_v4_port_blocked(port);
+            }
+            CHECK(pion_udp_close(s) == 0, "close dual-stack");
+        }
+        if (mode_collisions > 0) {
+            fprintf(stderr, "SUMMARY v6only=%d: %d/%d collisions (n_occ=%zu)\n", v6only, mode_collisions, iters,
+                    n_occ);
+        }
+        total_collisions += mode_collisions;
+    }
+
+    pion_udp_close(sender);
+    for (size_t i = 0; i < n_occ; i++) {
+        pion_udp_close(occ[i]);
+    }
+    CHECK(total_collisions == 0, "apple dual-stack ephemeral bind collided %d times with %zu occupied IPv4 sockets",
+          total_collisions, n_occ);
+}
+
+static void test_apple_dual_stack_bind_boundaries(void) {
+    // 1. v6only=1 on [::]:0 stays v6-only.
+    int64_t v6_only = pion_udp_bind(6, 0, 0, 0, 0, 1);
+    CHECK(v6_only > 0, "bind [::]:0 v6only=1 failed: %lld", (long long)v6_only);
+    CHECK(pion_udp_only_v6(v6_only) == 1, "expected only_v6=1");
+    addr_t a6 = local_addr(v6_only);
+    CHECK(a6.family == 6 && a6.port > 0, "v6only=1 local_addr");
+    pion_udp_close(v6_only);
+
+    // 2. Explicit non-zero port on [::]:P binds P directly and receives IPv4 traffic.
+    int64_t explicit_sock = -1;
+    int32_t target_port = 0;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        int64_t tmp = pion_udp_bind(6, 0, 0, 0, 0, 0);
+        CHECK(tmp > 0, "pick free port");
+        target_port = local_addr(tmp).port;
+        pion_udp_close(tmp);
+        explicit_sock = pion_udp_bind(6, 0, 0, target_port, 0, 0);
+        if (explicit_sock > 0) {
+            break;
+        }
+        CHECK(explicit_sock == PION_UDP_E_OS_BASE - EADDRINUSE, "explicit bind failed: %lld",
+              (long long)explicit_sock);
+    }
+    CHECK(explicit_sock > 0, "explicit [::]:%d bind failed", target_port);
+    CHECK(local_addr(explicit_sock).port == target_port, "explicit port mismatch");
+    CHECK(pion_udp_only_v6(explicit_sock) == 0, "explicit dual-stack only_v6");
+    int64_t sender_v4 = bind_v4();
+    check_v4_loopback_echo(sender_v4, explicit_sock, target_port, 0xE701u);
+    pion_udp_close(sender_v4);
+    pion_udp_close(explicit_sock);
+
+    // 3. Non-wildcard [::1]:0 is unaffected.
+    int64_t sender_v6 = bind_v6();
+    for (int mode = 0; mode < 2; mode++) {
+        int32_t v6only = (mode == 0) ? 0 : -1;
+        int64_t lo6 = pion_udp_bind(6, 0, V6_LOCALHOST_LO, 0, 0, v6only);
+        CHECK(lo6 > 0, "bind [::1]:0 v6only=%d failed: %lld", v6only, (long long)lo6);
+        addr_t al = local_addr(lo6);
+        CHECK(al.family == 6 && al.hi == 0 && al.lo == V6_LOCALHOST_LO && al.port > 0, "loopback v6 local_addr");
+        test_send_recv(sender_v6, lo6, al, -1, (const uint8_t *)"lo6", 3, 0, 0, 0, 0);
+        pion_udp_close(lo6);
+    }
+    pion_udp_close(sender_v6);
+}
+
+static void test_apple_dual_stack_bind_no_fd_leak(void) {
+    int before = apple_count_open_fds();
+    // Self-check that the fd counter actually detects an open descriptor.
+    int64_t probe = pion_udp_bind(6, 0, 0, 0, 0, 0);
+    CHECK(probe > 0, "fd leak probe bind failed: %lld", (long long)probe);
+    CHECK(apple_count_open_fds() == before + 1, "open fd count did not increment by 1");
+    CHECK(pion_udp_close(probe) == 0, "fd leak probe close failed");
+    CHECK(apple_count_open_fds() == before, "open fd count did not return to baseline");
+
+    for (int i = 0; i < 64; i++) {
+        int64_t s = pion_udp_bind(6, 0, 0, 0, 0, (i % 2 == 0) ? 0 : -1);
+        CHECK(s > 0, "bind %d failed: %lld", i, (long long)s);
+        CHECK(pion_udp_close(s) == 0, "close %d failed", i);
+    }
+    int after = apple_count_open_fds();
+    CHECK(after == before, "fd leak: before=%d after=%d", before, after);
+}
+
+typedef struct bind_race_arg {
+    const uint8_t *occupied;
+    int default_dual;
+    int id;
+    int collisions;
+} bind_race_arg_t;
+
+static void *bind_race_worker(void *raw) {
+    bind_race_arg_t *arg = (bind_race_arg_t *)raw;
+    for (int i = 0; i < 64; i++) {
+        int32_t v6only = (i % 2 == 0) ? 0 : -1;
+        if (v6only == -1 && !arg->default_dual) {
+            v6only = 0;
+        }
+        int64_t s = pion_udp_bind(6, 0, 0, 0, 0, v6only);
+        CHECK(s > 0, "thread %d iter %d bind failed: %lld", arg->id, i, (long long)s);
+        CHECK(pion_udp_only_v6(s) == 0, "thread %d iter %d only_v6=1", arg->id, i);
+        int32_t port = local_addr(s).port;
+        CHECK(port > 0 && port < 65536, "thread %d iter %d bad port %d", arg->id, i, port);
+        if (arg->occupied[port] != 0) {
+            arg->collisions++;
+        } else {
+            check_v4_port_blocked(port);
+        }
+        CHECK(pion_udp_close(s) == 0, "thread %d iter %d close failed", arg->id, i);
+    }
+    return NULL;
+}
+
+static void test_apple_dual_stack_bind_concurrent(void) {
+    size_t nofile = apple_raise_nofile_for_bind_test();
+    size_t n_occ = nofile / 4;
+    if (n_occ > 128) {
+        n_occ = 128;
+    }
+    CHECK(n_occ >= 16, "RLIMIT_NOFILE too small: %zu", nofile);
+
+    int64_t occ[128];
+    uint8_t occupied[65536];
+    memset(occupied, 0, sizeof(occupied));
+    for (size_t i = 0; i < n_occ; i++) {
+        int64_t ip_lo = (i % 2 == 0) ? 0 : V4_LOCALHOST;
+        int64_t s = pion_udp_bind(4, 0, ip_lo, 0, 0, -1);
+        CHECK(s > 0, "occupy v4 %zu failed: %lld", i, (long long)s);
+        occ[i] = s;
+        int32_t port = local_addr(s).port;
+        CHECK(port > 0 && port < 65536, "occupied port out of range: %d", port);
+        occupied[port] = 1;
+    }
+
+    int default_dual = apple_default_is_dual_stack();
+    pthread_t th[4];
+    bind_race_arg_t args[4];
+    for (int t = 0; t < 4; t++) {
+        args[t].occupied = occupied;
+        args[t].default_dual = default_dual;
+        args[t].id = t;
+        args[t].collisions = 0;
+        CHECK(pthread_create(&th[t], NULL, bind_race_worker, &args[t]) == 0, "pthread_create %d", t);
+    }
+    int total_collisions = 0;
+    for (int t = 0; t < 4; t++) {
+        pthread_join(th[t], NULL);
+        total_collisions += args[t].collisions;
+    }
+    for (size_t i = 0; i < n_occ; i++) {
+        pion_udp_close(occ[i]);
+    }
+    CHECK(total_collisions == 0, "concurrent dual-stack bind collided %d times", total_collisions);
+}
 #endif
 
 // A test that hangs fails by name instead of holding up the suite.
@@ -2100,6 +2373,10 @@ int main(int argc, char **argv) {
 #if defined(__APPLE__)
         {"apple_fast_datapath", test_apple_fast_datapath},
         {"apple_fast_recv_after_shutdown_rd_returns_would_block", test_recv_after_shutdown_fast},
+        {"apple_dual_stack_ephemeral_no_v4_collision", test_apple_dual_stack_ephemeral_no_v4_collision},
+        {"apple_dual_stack_bind_boundaries", test_apple_dual_stack_bind_boundaries},
+        {"apple_dual_stack_bind_no_fd_leak", test_apple_dual_stack_bind_no_fd_leak},
+        {"apple_dual_stack_bind_concurrent", test_apple_dual_stack_bind_concurrent},
 #endif
         {"effective_segment_size", test_effective_segment_size},
         {"handles", test_handles},

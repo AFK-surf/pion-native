@@ -1787,6 +1787,58 @@ int32_t pion_udp_poller_wait(int64_t poller, pion_udp_event_t *out_events, int32
     return result;
 }
 
+#if defined(__APPLE__)
+// On XNU, binding a dual-stack [::]:0 socket ignores ports already held by IPv4 UDP sockets,
+// causing IPv4 traffic to land on the older socket. Reserve an unused ephemeral port with a
+// temporary IPv4 socket kept open across the IPv6 bind so XNU avoids every bound IPv4 port
+// without a TOCTOU window.
+static int apple_bind_dual_stack_ephemeral(int fd, const struct sockaddr_storage *ss, socklen_t ss_len) {
+    for (int attempt = 0; attempt < 16; attempt++) {
+        int v4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (v4 < 0) {
+            break;
+        }
+        if (fcntl(v4, F_SETFD, FD_CLOEXEC) != 0) {
+            close(v4);
+            break;
+        }
+        struct sockaddr_in v4_addr;
+        memset(&v4_addr, 0, sizeof(v4_addr));
+        v4_addr.sin_family = AF_INET;
+        v4_addr.sin_port = 0;
+        v4_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        v4_addr.sin_len = (uint8_t)sizeof(v4_addr);
+        if (bind(v4, (const struct sockaddr *)&v4_addr, (socklen_t)sizeof(v4_addr)) != 0) {
+            close(v4);
+            break;
+        }
+        socklen_t v4_len = (socklen_t)sizeof(v4_addr);
+        if (getsockname(v4, (struct sockaddr *)&v4_addr, &v4_len) != 0 ||
+            v4_len < (socklen_t)sizeof(v4_addr) ||
+            v4_addr.sin_family != AF_INET ||
+            v4_addr.sin_port == 0) {
+            close(v4);
+            break;
+        }
+        struct sockaddr_in6 candidate;
+        memcpy(&candidate, ss, sizeof(candidate));
+        candidate.sin6_port = v4_addr.sin_port;
+        // Keep v4 open during bind(fd) so no IPv4 socket can claim this port in between.
+        int rc = bind(fd, (const struct sockaddr *)&candidate, ss_len);
+        int e = rc == 0 ? 0 : last_error();
+        close(v4);
+        if (rc == 0) {
+            return 0;
+        }
+        if (e != EADDRINUSE) {
+            errno = e;
+            return -1;
+        }
+    }
+    return bind(fd, (const struct sockaddr *)ss, ss_len);
+}
+#endif
+
 int64_t pion_udp_bind(
     int32_t family,
     int64_t ip_hi,
@@ -1845,7 +1897,26 @@ int64_t pion_udp_bind(
             return os_status(e);
         }
     }
-    if (bind(fd, (const struct sockaddr *)&ss, ss_len) != 0) {
+    int bind_rc;
+#if defined(__APPLE__)
+    int dual_stack_ephemeral = 0;
+    if (family == 6 && port == 0 && ip_hi == 0 && ip_lo == 0 && scope_id == 0) {
+        if (v6only == 0) {
+            dual_stack_ephemeral = 1;
+        } else if (v6only == -1) {
+            int opt = 1;
+            if (get_opt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt) == 0 && opt == 0) {
+                dual_stack_ephemeral = 1;
+            }
+        }
+    }
+    bind_rc = dual_stack_ephemeral
+                  ? apple_bind_dual_stack_ephemeral(fd, &ss, ss_len)
+                  : bind(fd, (const struct sockaddr *)&ss, ss_len);
+#else
+    bind_rc = bind(fd, (const struct sockaddr *)&ss, ss_len);
+#endif
+    if (bind_rc != 0) {
         int e = last_error();
         close_fd(fd);
         return os_status(e);

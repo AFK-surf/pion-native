@@ -70,11 +70,11 @@ fn decode_snapshot(data : Bytes) -> SystemProxyResult {
 
 /// Reads one configuration snapshot. PAC URLs and auto-discovery settings are returned as data.
 pub fn snapshot() -> SystemProxyResult {
-  let out = ptr_alloc(16L)
-  let n = pion_sysproxy_read(out, ptr_offset(out, 8L))
-  let p = ptr_read_ptr(out, 0L)
-  let os_error = ptr_read_i64(out, 8L)
-  ptr_free(out)
+  let out = unsafe { ptr_alloc(16L) }
+  let n = unsafe { pion_sysproxy_read(out, ptr_offset(out, 8L)) }
+  let p = unsafe { ptr_read_ptr(out, 0L) }
+  let os_error = unsafe { ptr_read_i64(out, 8L) }
+  unsafe { ptr_free(out) }
   if n == 0L {
     return SystemProxyResult::Unconfigured
   }
@@ -89,7 +89,7 @@ pub fn snapshot() -> SystemProxyResult {
     }
     return SystemProxyResult::ReadError(message)
   }
-  let data = bytes_from_ptr(p, n.to_int())
-  pion_sysproxy_free(p)
+  let data = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { pion_sysproxy_free(p) }
   decode_snapshot(data)
 }

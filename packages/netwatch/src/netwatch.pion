@@ -145,19 +145,19 @@ pub fn NetwatchError::os_code(self : NetwatchError) -> Option[Int] {
 
 /// Human-readable description (OS errors include the system message).
 pub fn NetwatchError::message(self : NetwatchError) -> String {
-  let out_len = ptr_alloc(8L)
-  ptr_write_i64(out_len, 0L, 0L)
-  let p = pion_netwatch_strerror(self.status(), out_len)
-  let n = ptr_read_i64(out_len, 0L)
-  ptr_free(out_len)
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_netwatch_strerror(self.status(), out_len) }
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
   if ptr_is_null(p) || n <= 0L {
     if !ptr_is_null(p) {
-      pion_netwatch_free(p)
+      unsafe { pion_netwatch_free(p) }
     }
     return "netwatch error"
   }
-  let b = bytes_from_ptr(p, n.to_int())
-  pion_netwatch_free(p)
+  let b = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { pion_netwatch_free(p) }
   b.to_string()
 }
 
@@ -660,7 +660,7 @@ pub fn friendly_name(adapter_name : String) -> Result[Option[String], NetwatchEr
   let mut cap = 256
   for _ in 0..<4 {
     let out = Bytes::new(cap)
-    let n = pion_netwatch_friendly_name(bytes_data_ptr(name), name.length().to_int64(), bytes_data_ptr(out), cap.to_int64())
+    let n = unsafe { pion_netwatch_friendly_name(bytes_data_ptr(name), name.length().to_int64(), bytes_data_ptr(out), cap.to_int64()) }
     let _ = name.length() + out.length()
     if n < 0L {
       return Err(error_from_status(n.to_int()))
@@ -694,7 +694,7 @@ pub fn Interface::is_point_to_point(self : Interface) -> Bool {
 
 /// Whether this interface supports multicast on the current platform.
 pub fn Interface::is_multicast(self : Interface) -> Bool {
-  pion_netwatch_interface_is_multicast(self.flags.to_uint()) != 0
+  unsafe { pion_netwatch_interface_is_multicast(self.flags.to_uint()) } != 0
 }
 
 /// The MAC address as `aa:bb:cc:dd:ee:ff`.
@@ -752,7 +752,7 @@ pub fn Interface::fake() -> Interface {
 /// and BSD `awdl*`, `llw*`, `ipsec*`; every interface is interesting elsewhere).
 pub fn is_interesting_interface(name : String) -> Bool {
   let b = name.to_bytes()
-  let rc = pion_netwatch_is_interesting_interface(bytes_data_ptr(b), b.length().to_int64())
+  let rc = unsafe { pion_netwatch_is_interesting_interface(bytes_data_ptr(b), b.length().to_int64()) }
   let _ = b.length()
   rc != 0
 }
@@ -764,7 +764,7 @@ pub fn is_interesting_interface(name : String) -> Bool {
 /// - `None`: platform cannot determine (Android, iOS, BSD, restricted sysfs) or invalid name.
 pub fn is_physical_interface(name : String) -> Option[Bool] {
   let b = name.to_bytes()
-  let rc = pion_netwatch_is_physical_interface(bytes_data_ptr(b), b.length().to_int64())
+  let rc = unsafe { pion_netwatch_is_physical_interface(bytes_data_ptr(b), b.length().to_int64()) }
   let _ = b.length()
   if rc == 1 {
     Some(true)
@@ -1341,7 +1341,7 @@ pub fn detailed_snapshot() -> Result[DetailedSnapshot, NetwatchError] {
   let mut cap = 4096
   while true {
     let buf = Bytes::new(cap)
-    let n = pion_netwatch_detailed_snapshot(bytes_data_ptr(buf), cap.to_int64())
+    let n = unsafe { pion_netwatch_detailed_snapshot(bytes_data_ptr(buf), cap.to_int64()) }
     let _ = buf.length()
     if n < 0L {
       return Err(error_from_status(n.to_int()))
@@ -1360,7 +1360,7 @@ pub fn snapshot() -> Result[NetworkState, NetwatchError] {
   let mut cap = 4096
   while true {
     let buf = Bytes::new(cap)
-    let n = pion_netwatch_snapshot(bytes_data_ptr(buf), cap.to_int64())
+    let n = unsafe { pion_netwatch_snapshot(bytes_data_ptr(buf), cap.to_int64()) }
     let _ = buf.length()
     if n < 0L {
       return Err(error_from_status(n.to_int()))
@@ -1379,7 +1379,7 @@ pub fn snapshot() -> Result[NetworkState, NetwatchError] {
 /// first unscoped default gateway route; on Windows the lowest-metric default route.
 pub fn default_route() -> Result[Option[DefaultRoute], NetwatchError] {
   let buf = Bytes::new(ROUTE_SIZE + ROUTE_NAME_MAX)
-  let rc = pion_netwatch_default_route(bytes_data_ptr(buf), (ROUTE_SIZE + ROUTE_NAME_MAX).to_int64())
+  let rc = unsafe { pion_netwatch_default_route(bytes_data_ptr(buf), (ROUTE_SIZE + ROUTE_NAME_MAX).to_int64()) }
   let _ = buf.length()
   if rc < 0 {
     return Err(error_from_status(rc))
@@ -1435,24 +1435,38 @@ pub fn NetworkState::home_router(self : NetworkState) -> Option[HomeRouter] {
 
 /// 1 Linux/Android, 2 macOS/iOS, 3 FreeBSD/OpenBSD/NetBSD/DragonFly, 4 Windows, 0 other.
 pub fn platform() -> Int {
-  pion_netwatch_platform()
+  unsafe { pion_netwatch_platform() }
 }
 
 /// Monotonic clock in nanoseconds.
 pub fn monotonic_ns() -> Int64 {
-  pion_netwatch_monotonic_ns()
+  unsafe { pion_netwatch_monotonic_ns() }
 }
 
 // ---------------------------------------------------------------------------------------------
 // System DNS servers
 // ---------------------------------------------------------------------------------------------
 
-/// Calls `f(out, cap)` with a growing buffer until the `text\n`-per-entry list fits.
-fn read_text_list(f : (Ptr, Int64) -> Int64) -> Result[Array[String], NetwatchError] {
+enum TextListSource {
+  SystemDns
+  ResolvConf(Bytes)
+}
+
+/// Calls the selected native list producer with a growing buffer until the `text\n`-per-entry list fits.
+fn read_text_list(src : TextListSource) -> Result[Array[String], NetwatchError] {
   let mut cap = 1024
   for _ in 0..<4 {
     let buf = Bytes::new(cap)
-    let n = f(bytes_data_ptr(buf), cap.to_int64())
+    let n = match src {
+      SystemDns => unsafe { pion_netwatch_system_dns(bytes_data_ptr(buf), cap.to_int64()) }
+      ResolvConf(text) => {
+        let r = unsafe {
+          pion_netwatch_parse_resolv_conf(bytes_data_ptr(text), text.length().to_int64(), bytes_data_ptr(buf), cap.to_int64())
+        }
+        let _ = text.length()
+        r
+      }
+    }
     let _ = buf.length()
     if n < 0L {
       return Err(error_from_status(n.to_int()))
@@ -1490,23 +1504,19 @@ fn read_text_list(f : (Ptr, Int64) -> Int64) -> Result[Array[String], NetwatchEr
 ///
 /// Never a made-up public resolver: a failure is an error. Needs no `World`; any thread.
 pub fn system_dns_servers() -> Result[Array[String], NetwatchError] {
-  read_text_list(fn(out : Ptr, cap : Int64) -> Int64 { pion_netwatch_system_dns(out, cap) })
+  read_text_list(SystemDns)
 }
 
 /// The resolv.conf parser behind the Linux / BSD source (`nameserver` lines, comments, blanks,
 /// invalid and over-long addresses, NUL bytes, duplicates, at most 16), for tests.
 pub fn parse_resolv_conf(text : Bytes) -> Result[Array[String], NetwatchError] {
-  let r = read_text_list(fn(out : Ptr, cap : Int64) -> Int64 {
-    pion_netwatch_parse_resolv_conf(bytes_data_ptr(text), text.length().to_int64(), out, cap)
-  })
-  let _ = text.length()
-  r
+  read_text_list(ResolvConf(text))
 }
 
 /// Android host registration from Pion code that holds the process `JavaVM *` and an
 /// `android.content.Context` reference (valid on the calling thread); hosts written in C call
 /// `pion_netwatch_android_register` instead. `Err(Unsupported)` on every other platform.
-pub fn android_register(java_vm : Ptr, app_context : Ptr) -> Result[Unit, NetwatchError] {
+pub unsafe fn android_register(java_vm : Ptr, app_context : Ptr) -> Result[Unit, NetwatchError] {
   let rc = pion_netwatch_android_register(java_vm, app_context)
   if rc == 0 {
     Ok(())
@@ -1544,7 +1554,7 @@ pub struct NetMonitor {
 }
 
 pub fn NetMonitor::open() -> Result[NetMonitor, NetwatchError] {
-  let h = pion_netwatch_monitor_open()
+  let h = unsafe { pion_netwatch_monitor_open() }
   if h <= 0L {
     return Err(error_from_status(h.to_int()))
   }
@@ -1554,38 +1564,38 @@ pub fn NetMonitor::open() -> Result[NetMonitor, NetwatchError] {
 /// Waits up to `timeout_ms` (-1: until a change or close; 0: just checks) for an interesting
 /// change. `Ok(true)` on change, `Ok(false)` on timeout.
 pub fn NetMonitor::poll_change(self : NetMonitor, timeout_ms : Int) -> Result[Bool, NetwatchError] {
-  status_bool(pion_netwatch_monitor_poll(self.handle, timeout_ms))
+  status_bool(unsafe { pion_netwatch_monitor_poll(self.handle, timeout_ms) })
 }
 
 /// Allocation-free `poll_change`: 1 change, 0 timeout, or a negative status
 /// (`STATUS_BAD_HANDLE` once closed).
 pub fn NetMonitor::poll_status(self : NetMonitor, timeout_ms : Int) -> Int {
-  pion_netwatch_monitor_poll(self.handle, timeout_ms)
+  unsafe { pion_netwatch_monitor_poll(self.handle, timeout_ms) }
 }
 
 /// Reports a potential change detected elsewhere (upstream `Monitor::network_change`): the next
 /// or a currently blocked `poll_change` returns `Ok(true)`.
 pub fn NetMonitor::wake(self : NetMonitor) -> Result[Unit, NetwatchError] {
-  status_unit(pion_netwatch_monitor_wake(self.handle))
+  status_unit(unsafe { pion_netwatch_monitor_wake(self.handle) })
 }
 
 /// Closes the monitor after in-flight polls on other threads return `Err(BadHandle)`.
 pub fn NetMonitor::close(self : NetMonitor) -> Result[Unit, NetwatchError] {
-  status_unit(pion_netwatch_monitor_close(self.handle))
+  status_unit(unsafe { pion_netwatch_monitor_close(self.handle) })
 }
 
 /// Classifies raw kernel change messages with this monitor's filter state as if they had been
 /// read from its socket (Linux netlink / BSD routing messages): `Ok(true)` when one of them is an
 /// interesting change. `Err(Unsupported)` on Windows.
 pub fn NetMonitor::feed(self : NetMonitor, msgs : Bytes) -> Result[Bool, NetwatchError] {
-  let rc = pion_netwatch_monitor_feed(self.handle, bytes_data_ptr(msgs), msgs.length().to_int64())
+  let rc = unsafe { pion_netwatch_monitor_feed(self.handle, bytes_data_ptr(msgs), msgs.length().to_int64()) }
   let _ = msgs.length()
   status_bool(rc)
 }
 
 /// `feed` for Linux netlink messages on every platform (the netlink filter and its address cache).
 pub fn NetMonitor::feed_netlink(self : NetMonitor, msgs : Bytes) -> Result[Bool, NetwatchError] {
-  let rc = pion_netwatch_monitor_feed_netlink(self.handle, bytes_data_ptr(msgs), msgs.length().to_int64())
+  let rc = unsafe { pion_netwatch_monitor_feed_netlink(self.handle, bytes_data_ptr(msgs), msgs.length().to_int64()) }
   let _ = msgs.length()
   status_bool(rc)
 }
@@ -1710,7 +1720,7 @@ pub enum RouteAddr {
 /// Darwin's kernel-form filler rule.
 pub fn route_parse_addrs(attrs : Int, align : Int, darwin : Bool, data : Bytes) -> Result[Array[RouteAddr], NetwatchError] {
   let out = Bytes::new(8 * RTADDR_SIZE)
-  let n = pion_netwatch_route_parse_addrs(
+  let n = unsafe { pion_netwatch_route_parse_addrs(
     attrs,
     align,
     if darwin { 1 } else { 0 },
@@ -1718,7 +1728,7 @@ pub fn route_parse_addrs(attrs : Int, align : Int, darwin : Bool, data : Bytes) 
     data.length().to_int64(),
     bytes_data_ptr(out),
     8,
-  )
+  ) }
   let _ = data.length()
   let _ = out.length()
   if n < 0 {
@@ -1764,14 +1774,14 @@ fn be64_at(b : Bytes, off : Int) -> Int64 {
 /// The interface of the first `default via ... dev <name>` line of `ip route` output (Android).
 pub fn parse_ip_route(text : String) -> Option[String] {
   let b = text.to_bytes()
-  let p = ptr_alloc(16L)
-  ptr_write_i64(p, 0L, 0L)
-  ptr_write_i64(p, 8L, 0L)
-  let rc = pion_netwatch_parse_ip_route(bytes_data_ptr(b), b.length().to_int64(), p, ptr_offset(p, 8L))
+  let p = unsafe { ptr_alloc(16L) }
+  unsafe { ptr_write_i64(p, 0L, 0L) }
+  unsafe { ptr_write_i64(p, 8L, 0L) }
+  let rc = unsafe { pion_netwatch_parse_ip_route(bytes_data_ptr(b), b.length().to_int64(), p, ptr_offset(p, 8L)) }
   let _ = b.length()
-  let off = ptr_read_i64(p, 0L).to_int()
-  let len = ptr_read_i64(p, 8L).to_int()
-  ptr_free(p)
+  let off = unsafe { ptr_read_i64(p, 0L) }.to_int()
+  let len = unsafe { ptr_read_i64(p, 8L) }.to_int()
+  unsafe { ptr_free(p) }
   if rc != 1 {
     return None
   }

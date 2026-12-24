@@ -51,19 +51,19 @@ struct Pair {
 }
 
 fn connect(p : TcpPoller) -> Pair {
-  let server = pion_tcpio_test_server_open()
-  let port = pion_tcpio_test_server_port(server)
+  let server = unsafe { pion_tcpio_test_server_open() }
+  let port = unsafe { pion_tcpio_test_server_port(server) }
   let d = ok_or_panic(TcpDial::start("127.0.0.1", port, 10000, waker=p.waker()), "dial")
   let stream = ok_or_panic(finish(p, d), "connect")
-  let peer = pion_tcpio_test_server_accept(server)
+  let peer = unsafe { pion_tcpio_test_server_accept(server) }
   expect(peer >= 0L, "accept")
   Pair::{ server, peer, port, stream }
 }
 
 fn Pair::end(self : Pair) -> Unit {
   let _ = self.stream.close()
-  pion_tcpio_test_server_close(self.peer)
-  pion_tcpio_test_server_close(self.server)
+  unsafe { pion_tcpio_test_server_close(self.peer) }
+  unsafe { pion_tcpio_test_server_close(self.server) }
 }
 
 test "a dial wakes its poller and gives a stream that echoes" {
@@ -84,7 +84,7 @@ test "a dial wakes its poller and gives a stream that echoes" {
   expect(ok_or_panic(p.wait_into(out, 0), "wait") == 0, "a silent stream is not ready")
   let msg = "xxhello".to_bytes()
   expect(ok_or_panic(s.try_write(msg, 2, 5), "write") == 5, "all of it")
-  expect(pion_tcpio_test_server_echo(c.peer, 5) == 1, "echo")
+  expect(unsafe { pion_tcpio_test_server_echo(c.peer, 5) } == 1, "echo")
   expect(ok_or_panic(p.wait_into_us(out, 5000000L), "wait") == 1, "one event")
   expect(out[0] == TcpEvent::{ token: 5, events: EVENT_READ }, "readable")
   expect(ok_or_panic(s.try_read_into(buf, 3, 13), "read") == 5, "five bytes")
@@ -93,7 +93,7 @@ test "a dial wakes its poller and gives a stream that echoes" {
   }
   expect(buf[2].to_int() == 0 && buf[8].to_int() == 0, "nothing beside them")
 
-  pion_tcpio_test_server_close(c.peer)
+  unsafe { pion_tcpio_test_server_close(c.peer) }
   expect(ok_or_panic(p.wait_into(out, 5000), "wait") == 1 && out[0].events == EVENT_READ, "the end is ready to be read")
   expect(ok_or_panic(s.try_read_into(buf, 0, 16), "read") == 0, "end of stream")
   ok_or_panic(p.modify(s, 0), "silence")
@@ -105,7 +105,7 @@ test "a dial wakes its poller and gives a stream that echoes" {
   expect_err(s.try_write(buf, 0, 16), TcpError::BadHandle, "write after close")
   expect_err(s.local_addr(), TcpError::BadHandle, "local_addr after close")
   expect_err(s.is_local_addr_gone(), TcpError::BadHandle, "gone after close")
-  pion_tcpio_test_server_close(c.server)
+  unsafe { pion_tcpio_test_server_close(c.server) }
   p.close()
 }
 
@@ -132,8 +132,8 @@ test "a dial that fails says why, and only the stream's first taker gets it" {
   expect_err(d.try_take(), TcpError::BadHandle, "a closed dial")
   d.close()
 
-  let server = pion_tcpio_test_server_open()
-  let again = ok_or_panic(TcpDial::start("localhost", pion_tcpio_test_server_port(server), 10000, waker=p.waker()), "dial")
+  let server = unsafe { pion_tcpio_test_server_open() }
+  let again = ok_or_panic(TcpDial::start("localhost", unsafe { pion_tcpio_test_server_port(server) }, 10000, waker=p.waker()), "dial")
   let out : Array[TcpEvent] = []
   let mut taken = again.try_take()
   while taken.is_err() {
@@ -146,7 +146,7 @@ test "a dial that fails says why, and only the stream's first taker gets it" {
   let s = ok_or_panic(taken, "stream")
   expect(ok_or_panic(s.peer_addr(), "peer").ip.is_ipv4(), "the stream outlives its dial")
   ok_or_panic(s.close(), "close")
-  pion_tcpio_test_server_close(server)
+  unsafe { pion_tcpio_test_server_close(server) }
   p.close()
 }
 

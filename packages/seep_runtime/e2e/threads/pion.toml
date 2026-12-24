@@ -2,6 +2,9 @@
 name = "seep_runtime_e2e_threads"
 version = "0.1.2"
 
+[native]
+allow_deps = ["crypto_accel"]
+
 [dependencies]
 seep_runtime = { path = "../.." }
 fs_ops = { path = "../../../fs_ops" }

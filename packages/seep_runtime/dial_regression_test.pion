@@ -262,9 +262,9 @@ fn test_wss_family_fallback(w : World, silent : Bool, use_host : Bool) -> Unit {
   let v4 = tcp_listen(w, "127.0.0.1", 0)
   expect(v4 >= 0, "bind IPv4 test listener")
   let port = tcp_local_port(w, v4)
-  let v6 = test_listen_ipv6(port)
+  let v6 = unsafe { test_listen_ipv6(port) }
   if v6 < 0 { tcp_close(w, v4); panic("bind IPv6 test listener") }
-  expect(test_ipv6_port(v6) == port, "both listeners use the same test port")
+  expect(unsafe { test_ipv6_port(v6) } == port, "both listeners use the same test port")
   let bad = if prefer_v6 { v6 } else { v4 }
   let good = if prefer_v6 { v4 } else { v6 }
   guard net::tcp_set_nonblock_result(w, good, true).is_ok() &&
@@ -340,12 +340,12 @@ test "IPv6 literal relay URL dials without brackets and sends one bracket pair i
   let v4 = tcp_listen(w, "127.0.0.1", 0)
   expect(v4 >= 0, "initialize TCP")
   tcp_close(w, v4)
-  let listen = test_listen_ipv6(0)
+  let listen = unsafe { test_listen_ipv6(0) }
   if listen < 0 {
     io_println(w, "skip IPv6 literal relay fixture: no IPv6 loopback")
     return
   }
-  let port = test_ipv6_port(listen)
+  let port = unsafe { test_ipv6_port(listen) }
   let authority = "[::1]:" + port.to_string()
   scope(w, fn(s) {
     spawn(s, fn() {

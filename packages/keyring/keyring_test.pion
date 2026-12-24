@@ -34,13 +34,13 @@ extern "C" fn pion_keyring_test_fake_keychain_get(
 
 fn expect_dp(want : Bytes) -> Unit {
   let secret = Bytes::new(want.length())
-  let len = ptr_alloc(8L)
-  ptr_write_i64(len, 0L, 0L)
-  let rc = pion_keyring_test_fake_keychain_get(
+  let len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(len, 0L, 0L) }
+  let rc = unsafe { pion_keyring_test_fake_keychain_get(
     1, str_data_ptr("svc"), 3L, str_data_ptr("acct"), 4L, bytes_data_ptr(secret), want.length().to_int64(), len,
-  )
-  let n = ptr_read_i64(len, 0L)
-  ptr_free(len)
+  ) }
+  let n = unsafe { ptr_read_i64(len, 0L) }
+  unsafe { ptr_free(len) }
   expect(rc == 1 && n == want.length().to_int64() && secret == want, "data-protection copy")
 }
 
@@ -83,27 +83,27 @@ fn b(s : String) -> Bytes {
 }
 
 fn is_windows() -> Bool {
-  pion_keyring_test_platform() == 3
+  unsafe { pion_keyring_test_platform() } == 3
 }
 
 fn is_apple() -> Bool {
-  let p = pion_keyring_test_platform()
+  let p = unsafe { pion_keyring_test_platform() }
   p == 2 || p == 5
 }
 
 fn tmp_dir() -> String {
-  let p = pion_keyring_test_tmp_dir()
+  let p = unsafe { pion_keyring_test_tmp_dir() }
   if ptr_is_null(p) {
     panic("tmp dir")
   }
-  let s = cstr_to_str(p)
-  pion_keyring_test_free(p)
+  let s = unsafe { cstr_to_str(p) }
+  unsafe { pion_keyring_test_free(p) }
   s
 }
 
 fn cleanup(dir : String) -> Unit {
   let c = cstr(dir)
-  let _ = pion_keyring_test_rm_tree(bytes_data_ptr(c))
+  unsafe { let _ = pion_keyring_test_rm_tree(bytes_data_ptr(c)) }
   let _ = c.length()
   expect(mode_of(dir) == -1, "cleanup left " + dir)
 }
@@ -111,49 +111,49 @@ fn cleanup(dir : String) -> Unit {
 fn symlink(target : String, link : String) -> Unit {
   let t = cstr(target)
   let l = cstr(link)
-  let rc = pion_keyring_test_symlink(bytes_data_ptr(t), bytes_data_ptr(l))
+  let rc = unsafe { pion_keyring_test_symlink(bytes_data_ptr(t), bytes_data_ptr(l)) }
   let _ = t.length() + l.length()
   expect(rc == 0, "symlink " + link)
 }
 
 fn mkfifo(path : String) -> Unit {
   let c = cstr(path)
-  let rc = pion_keyring_test_mkfifo(bytes_data_ptr(c))
+  let rc = unsafe { pion_keyring_test_mkfifo(bytes_data_ptr(c)) }
   let _ = c.length()
   expect(rc == 0, "mkfifo " + path)
 }
 
 fn mkdir(path : String, mode : Int) -> Unit {
   let c = cstr(path)
-  let rc = pion_keyring_test_mkdir(bytes_data_ptr(c), mode)
+  let rc = unsafe { pion_keyring_test_mkdir(bytes_data_ptr(c), mode) }
   let _ = c.length()
   expect(rc == 0, "mkdir " + path)
 }
 
 fn chmod(path : String, mode : Int) -> Unit {
   let c = cstr(path)
-  let rc = pion_keyring_test_chmod(bytes_data_ptr(c), mode)
+  let rc = unsafe { pion_keyring_test_chmod(bytes_data_ptr(c), mode) }
   let _ = c.length()
   expect(rc == 0, "chmod " + path)
 }
 
 fn mode_of(path : String) -> Int {
   let c = cstr(path)
-  let m = pion_keyring_test_mode(bytes_data_ptr(c))
+  let m = unsafe { pion_keyring_test_mode(bytes_data_ptr(c)) }
   let _ = c.length()
   m
 }
 
 fn count(path : String) -> Int {
   let c = cstr(path)
-  let n = pion_keyring_test_count(bytes_data_ptr(c))
+  let n = unsafe { pion_keyring_test_count(bytes_data_ptr(c)) }
   let _ = c.length()
   n
 }
 
 fn write_raw(path : String, data : Bytes, mode : Int) -> Unit {
   let c = cstr(path)
-  let rc = pion_keyring_test_write(bytes_data_ptr(c), bytes_data_ptr(data), data.length().to_int64(), mode)
+  let rc = unsafe { pion_keyring_test_write(bytes_data_ptr(c), bytes_data_ptr(data), data.length().to_int64(), mode) }
   let _ = c.length() + data.length()
   expect(rc == 0, "write " + path)
 }
@@ -532,7 +532,7 @@ test "legacy migration keeps the original on every failure (v0.2.0)" {
   // A failure at each step (read, decode, write, verify), with delete_source asked: the
   // legacy entry stays, nothing is left at the destination.
   for step in 1..=4 {
-    pion_keyring_test_inject_fault(step)
+    unsafe { pion_keyring_test_inject_fault(step) }
     match current.migrate_from(src, "svc", "acct", delete_source=true) {
       Ok(_) => panic("migration with an injected fault succeeded")
       Err(_) => ()
@@ -540,12 +540,12 @@ test "legacy migration keeps the original on every failure (v0.2.0)" {
     expect(get_some(legacy, "old-svc", "old-acct") == secret, "legacy intact after a failed step")
     expect(ok_or_panic(current.exists("svc", "acct"), "exists") == false, "no destination left")
   }
-  pion_keyring_test_inject_fault(4)
+  unsafe { pion_keyring_test_inject_fault(4) }
   expect_migrate_err(current.migrate_from(src, "svc", "acct", delete_source=true), MigrateError::VerifyFailed, "verify")
   // A different destination is not replaced unless asked; a failed overwrite restores it.
   ok_or_panic(current.set("svc", "acct", b("previous")), "previous")
   expect_migrate_err(current.migrate_from(src, "svc", "acct"), MigrateError::DestinationDiffers, "differs")
-  pion_keyring_test_inject_fault(3)
+  unsafe { pion_keyring_test_inject_fault(3) }
   match current.migrate_from(src, "svc", "acct", overwrite=true, delete_source=true) {
     Ok(_) => panic("write fault ignored")
     Err(e) => expect(e != MigrateError::DestinationDiffers, "write failure")
@@ -555,7 +555,7 @@ test "legacy migration keeps the original on every failure (v0.2.0)" {
   // Copy, copy again (harmless), then a removal that fails, then the real move.
   expect(migrated(current.migrate_from(src, "svc", "acct", overwrite=true), "copy") == MigrateOutcome::Copied, "copied")
   expect(migrated(current.migrate_from(src, "svc", "acct"), "again") == MigrateOutcome::Copied, "idempotent")
-  pion_keyring_test_inject_fault(5)
+  unsafe { pion_keyring_test_inject_fault(5) }
   expect(
     migrated(current.migrate_from(src, "svc", "acct", delete_source=true), "removal fails") ==
     MigrateOutcome::CopiedSourceNotRemoved,
@@ -584,7 +584,7 @@ test "legacy migration keeps the original on every failure (v0.2.0)" {
   // A source changed while the migration ran is kept (forced through the step-7 hook here; the
   // C suite rewrites it for real), and its newer value is never deleted.
   ok_or_panic(legacy.set("chg", "acct", b("orig")), "chg")
-  pion_keyring_test_inject_fault(7)
+  unsafe { pion_keyring_test_inject_fault(7) }
   expect(
     migrated(current.migrate_from(LegacySource::Keyring(legacy, "chg", "acct"), "chg", "acct", delete_source=true), "chg") ==
     MigrateOutcome::CopiedSourceKept,
@@ -603,15 +603,15 @@ test "legacy migration keeps the original on every failure (v0.2.0)" {
   expect(get_some(legacy, "chg", "acct") == b("orig"), "alias intact")
   // A failed rollback is reported, not swallowed.
   ok_or_panic(current.set("chg", "acct", b("dest-old")), "dest-old")
-  pion_keyring_test_inject_fault(4)
-  pion_keyring_test_inject_fault(6)
+  unsafe { pion_keyring_test_inject_fault(4) }
+  unsafe { pion_keyring_test_inject_fault(6) }
   expect_migrate_err(
     current.migrate_from(LegacySource::Keyring(legacy, "chg", "acct"), "chg", "acct", overwrite=true, delete_source=true),
     MigrateError::RollbackFailed,
     "rollback failed",
   )
-  pion_keyring_test_inject_fault(0)
-  expect(pion_keyring_test_restore_attempts() == 3, "every restore attempt made")
+  unsafe { pion_keyring_test_inject_fault(0) }
+  expect(unsafe { pion_keyring_test_restore_attempts() } == 3, "every restore attempt made")
   expect(get_some(legacy, "chg", "acct") == b("orig"), "source intact after a failed rollback")
   // The same entry as source and destination is refused.
   expect_migrate_err(
@@ -647,7 +647,7 @@ test "legacy migration keeps the original on every failure (v0.2.0)" {
 }
 
 test "legacy write modes on the keychain double" {
-  expect(pion_keyring_test_fake_keychain(1) == 0, "enable test double")
+  expect(unsafe { pion_keyring_test_fake_keychain(1) } == 0, "enable test double")
   let keyring = Keyring::system()
   let login = LegacySource::MacLoginKeychain("svc", "acct")
   ok_or_panic(set_string("svc", "acct", "old", legacy=LegacyWriteMode::Mirror), "mirror")
@@ -664,7 +664,7 @@ test "legacy write modes on the keychain double" {
   expect(keyring.set_status_with_flags("svc", "acct", b("refused"), AccessPolicy::Default, "", 3) == -2, "conflicting flags")
   expect_dp(b("new"))
   expect(ok_or_panic(login.read(), "unchanged copy") == Some(b("old")), "login still holds old value")
-  pion_keyring_test_inject_fault(9)
+  unsafe { pion_keyring_test_inject_fault(9) }
   expect_err(
     keyring.set_string("svc", "acct", "partial", legacy=LegacyWriteMode::Mirror),
     KeyringError::IoError(5),
@@ -675,7 +675,7 @@ test "legacy write modes on the keychain double" {
   ok_or_panic(set("svc", "acct", b("clean")), "default cleanup")
   expect_dp(b("clean"))
   expect(ok_or_panic(login.read(), "cleanup") == None, "login copy removed")
-  expect(pion_keyring_test_fake_keychain(0) == 0, "disable test double")
+  expect(unsafe { pion_keyring_test_fake_keychain(0) } == 0, "disable test double")
 }
 
 test "Windows credential locator validation" {
@@ -683,7 +683,7 @@ test "Windows credential locator validation" {
   expect_err(bad.read(), KeyringError::InvalidArg, "empty target read")
   expect_err(bad.delete(), KeyringError::InvalidArg, "empty target delete")
   expect_migrate_err(Keyring::system().migrate_from(bad, "svc", "acct"), MigrateError::Failed(KeyringError::InvalidArg), "empty target migration")
-  if pion_keyring_test_platform() != 3 {
+  if (unsafe { pion_keyring_test_platform() }) != 3 {
     let source = LegacySource::WindowsCredential("raw/目标")
     expect_err(source.available(), KeyringError::BackendUnavailable, "availability outside Windows")
     expect_err(source.read(), KeyringError::BackendUnavailable, "read outside Windows")
@@ -717,7 +717,7 @@ test "Apple data-protection backend capabilities" {
 test "Apple data-protection backend uses only the DP store" {
   let k = Keyring::apple_data_protection()
   let login = LegacySource::MacLoginKeychain("svc", "acct")
-  expect(pion_keyring_test_fake_keychain(1) == 0, "enable keychain double")
+  expect(unsafe { pion_keyring_test_fake_keychain(1) } == 0, "enable keychain double")
   ok_or_panic(Keyring::system().set_string("svc", "acct", "login", legacy=LegacyWriteMode::Mirror), "seed login")
   expect(ok_or_panic(k.delete("svc", "acct"), "delete DP seed"), "DP seed deleted")
   expect(ok_or_panic(k.get("svc", "acct"), "login-only get") == None, "login entry hidden")
@@ -727,7 +727,7 @@ test "Apple data-protection backend uses only the DP store" {
 
   ok_or_panic(k.set_string("svc", "acct", "old"), "DP add")
   expect(ok_or_panic(k.exists("svc", "acct"), "DP exists"), "DP entry present")
-  pion_keyring_test_inject_fault(10)
+  unsafe { pion_keyring_test_inject_fault(10) }
   expect_err(k.set_string("svc", "acct", "refused"), KeyringError::IoError(5), "DP update failed")
   expect(ok_or_panic(k.get("svc", "acct", prompt="Read secret"), "DP get") == Some(b("old")), "old DP value retained")
   ok_or_panic(k.set_string("svc", "acct", "new", legacy=LegacyWriteMode::Keep), "DP update")
@@ -750,7 +750,7 @@ test "Apple data-protection backend uses only the DP store" {
   expect(ok_or_panic(k.get("svc", "acct"), "migrated source get") == None, "DP source removed")
   expect(ok_or_panic(login.read(), "login after DP migration") == Some(b("login")), "DP migration leaves login intact")
 
-  expect(pion_keyring_test_fake_keychain(2) == 0, "simulate missing entitlement")
+  expect(unsafe { pion_keyring_test_fake_keychain(2) } == 0, "simulate missing entitlement")
   ok_or_panic(Keyring::system().set_string("svc", "acct", "login"), "seed login without entitlement")
   expect_dp_unavailable(k)
   expect(ok_or_panic(login.read(), "login without entitlement") == Some(b("login")), "missing entitlement leaves login intact")
@@ -759,5 +759,5 @@ test "Apple data-protection backend uses only the DP store" {
     MigrateError::Failed(KeyringError::BackendUnavailable),
     "DP migration missing entitlement",
   )
-  expect(pion_keyring_test_fake_keychain(0) == 0, "disable keychain double")
+  expect(unsafe { pion_keyring_test_fake_keychain(0) } == 0, "disable keychain double")
 }

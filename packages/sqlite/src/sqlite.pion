@@ -222,7 +222,7 @@ fn bytes_to_str(b : Bytes) -> String {
   b.as_view().to_string()
 }
 
-fn take_c_bytes(p : Ptr, out_len : Bytes) -> Bytes {
+unsafe fn take_c_bytes(p : Ptr, out_len : Bytes) -> Bytes {
   let n = out_len.read_i64_le(0)
   if ptr_is_null(p) || n <= 0L {
     if !ptr_is_null(p) {
@@ -237,8 +237,8 @@ fn take_c_bytes(p : Ptr, out_len : Bytes) -> Bytes {
 
 pub fn errstr_bytes(rc : Int) -> Bytes {
   let out_len = Bytes::new(8)
-  let p = pion_sqlite_errstr(rc, bytes_data_ptr(out_len))
-  take_c_bytes(p, out_len)
+  let p = unsafe { pion_sqlite_errstr(rc, bytes_data_ptr(out_len)) }
+  unsafe { take_c_bytes(p, out_len) }
 }
 
 pub fn errstr(rc : Int) -> String {
@@ -247,8 +247,8 @@ pub fn errstr(rc : Int) -> String {
 
 fn stmt_errmsg(stmt_h : Int64) -> String {
   let out_len = Bytes::new(8)
-  let p = pion_sqlite_stmt_errmsg(stmt_h, bytes_data_ptr(out_len))
-  bytes_to_str(take_c_bytes(p, out_len))
+  let p = unsafe { pion_sqlite_stmt_errmsg(stmt_h, bytes_data_ptr(out_len)) }
+  bytes_to_str(unsafe { take_c_bytes(p, out_len) })
 }
 
 fn quote_savepoint_name(name : String) -> Result[String, SqliteError] {
@@ -284,7 +284,7 @@ pub fn Db::open_with_flags(
   if has_nul_byte(path) {
     return Err(SqliteError::{ code: SQLITE_MISUSE, message: "path must not contain NUL byte" })
   }
-  let h = pion_sqlite_open(path.as_cstr(), flags, busy_timeout_ms)
+  let h = unsafe { pion_sqlite_open(path.as_cstr(), flags, busy_timeout_ms) }
   let _ = path.length()
   if h <= 0L {
     let rc = (0L - h).to_int()
@@ -302,7 +302,7 @@ pub fn Db::open_in_memory(busy_timeout_ms : Int = 5000) -> Result[Db, SqliteErro
 }
 
 pub fn Db::close(self : Db) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_close(self.handle)
+  let rc = unsafe { pion_sqlite_close(self.handle) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
   }
@@ -310,7 +310,7 @@ pub fn Db::close(self : Db) -> Result[Unit, SqliteError] {
 }
 
 pub fn Db::set_busy_timeout(self : Db, ms : Int) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_busy_timeout(self.handle, ms)
+  let rc = unsafe { pion_sqlite_busy_timeout(self.handle, ms) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
   }
@@ -319,8 +319,8 @@ pub fn Db::set_busy_timeout(self : Db, ms : Int) -> Result[Unit, SqliteError] {
 
 pub fn Db::errmsg_bytes(self : Db) -> Bytes {
   let out_len = Bytes::new(8)
-  let p = pion_sqlite_errmsg(self.handle, bytes_data_ptr(out_len))
-  take_c_bytes(p, out_len)
+  let p = unsafe { pion_sqlite_errmsg(self.handle, bytes_data_ptr(out_len)) }
+  unsafe { take_c_bytes(p, out_len) }
 }
 
 pub fn Db::errmsg(self : Db) -> String {
@@ -329,7 +329,7 @@ pub fn Db::errmsg(self : Db) -> String {
 
 pub fn Db::extended_errcode(self : Db) -> Result[Int, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let code = pion_sqlite_extended_errcode(self.handle, bytes_data_ptr(rc_buf))
+  let code = unsafe { pion_sqlite_extended_errcode(self.handle, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
@@ -341,7 +341,7 @@ pub fn Db::exec(self : Db, sql : String) -> Result[Unit, SqliteError] {
   if has_nul_byte(sql) {
     return Err(SqliteError::{ code: SQLITE_MISUSE, message: "SQL must not contain NUL byte" })
   }
-  let rc = pion_sqlite_exec(self.handle, sql.as_cstr())
+  let rc = unsafe { pion_sqlite_exec(self.handle, sql.as_cstr()) }
   let _ = sql.length()
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
@@ -351,7 +351,7 @@ pub fn Db::exec(self : Db, sql : String) -> Result[Unit, SqliteError] {
 
 pub fn Db::changes(self : Db) -> Result[Int64, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let n = pion_sqlite_changes64(self.handle, bytes_data_ptr(rc_buf))
+  let n = unsafe { pion_sqlite_changes64(self.handle, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
@@ -361,7 +361,7 @@ pub fn Db::changes(self : Db) -> Result[Int64, SqliteError] {
 
 pub fn Db::total_changes(self : Db) -> Result[Int64, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let n = pion_sqlite_total_changes64(self.handle, bytes_data_ptr(rc_buf))
+  let n = unsafe { pion_sqlite_total_changes64(self.handle, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
@@ -371,7 +371,7 @@ pub fn Db::total_changes(self : Db) -> Result[Int64, SqliteError] {
 
 pub fn Db::last_insert_rowid(self : Db) -> Result[Int64, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let id = pion_sqlite_last_insert_rowid(self.handle, bytes_data_ptr(rc_buf))
+  let id = unsafe { pion_sqlite_last_insert_rowid(self.handle, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
@@ -390,23 +390,23 @@ pub fn Db::db_filename(self : Db, schema : String = "main") -> Option[String] {
   }
   let out_len = Bytes::new(8)
   let rc_buf = Bytes::new(4)
-  let p = pion_sqlite_db_filename(
+  let p = unsafe { pion_sqlite_db_filename(
     self.handle,
     schema.as_cstr(),
     sbytes.length(),
     bytes_data_ptr(out_len),
     bytes_data_ptr(rc_buf),
-  )
+  ) }
   let _ = schema.length()
   if ptr_is_null(p) {
     return None
   }
-  Some(bytes_to_str(take_c_bytes(p, out_len)))
+  Some(bytes_to_str(unsafe { take_c_bytes(p, out_len) }))
 }
 
 pub fn Db::autocommit(self : Db) -> Result[Bool, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let v = pion_sqlite_autocommit(self.handle, bytes_data_ptr(rc_buf))
+  let v = unsafe { pion_sqlite_autocommit(self.handle, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: self.errmsg() })
@@ -425,9 +425,9 @@ pub fn Db::wal_checkpoint(
   }
   let log_buf = Bytes::new(4)
   let ckpt_buf = Bytes::new(4)
-  ptr_write_i32(bytes_data_ptr(log_buf), 0L, -1)
-  ptr_write_i32(bytes_data_ptr(ckpt_buf), 0L, -1)
-  let rc = pion_sqlite_wal_checkpoint(self.handle, mode, bytes_data_ptr(log_buf), bytes_data_ptr(ckpt_buf))
+  unsafe { ptr_write_i32(bytes_data_ptr(log_buf), 0L, -1) }
+  unsafe { ptr_write_i32(bytes_data_ptr(ckpt_buf), 0L, -1) }
+  let rc = unsafe { pion_sqlite_wal_checkpoint(self.handle, mode, bytes_data_ptr(log_buf), bytes_data_ptr(ckpt_buf)) }
   let log_frames = log_buf.read_i32_le(0)
   let ckpt_frames = ckpt_buf.read_i32_le(0)
   if rc != SQLITE_OK && rc != SQLITE_BUSY {
@@ -454,9 +454,9 @@ pub fn Db::wal_checkpoint_hard(
   }
   let log_buf = Bytes::new(4)
   let ckpt_buf = Bytes::new(4)
-  ptr_write_i32(bytes_data_ptr(log_buf), 0L, -1)
-  ptr_write_i32(bytes_data_ptr(ckpt_buf), 0L, -1)
-  let rc = pion_sqlite_wal_checkpoint_hard(self.handle, mode, temp_busy_ms, bytes_data_ptr(log_buf), bytes_data_ptr(ckpt_buf))
+  unsafe { ptr_write_i32(bytes_data_ptr(log_buf), 0L, -1) }
+  unsafe { ptr_write_i32(bytes_data_ptr(ckpt_buf), 0L, -1) }
+  let rc = unsafe { pion_sqlite_wal_checkpoint_hard(self.handle, mode, temp_busy_ms, bytes_data_ptr(log_buf), bytes_data_ptr(ckpt_buf)) }
   let log_frames = log_buf.read_i32_le(0)
   let ckpt_frames = ckpt_buf.read_i32_le(0)
   if rc != SQLITE_OK && rc != SQLITE_BUSY {
@@ -477,7 +477,7 @@ pub fn Db::prepare(self : Db, sql : String) -> Result[Stmt, SqliteError] {
     return Err(SqliteError::{ code: SQLITE_MISUSE, message: "SQL must not contain NUL byte" })
   }
   let rc_buf = Bytes::new(4)
-  let h = pion_sqlite_prepare(self.handle, bytes_data_ptr(sbytes), sbytes.length(), bytes_data_ptr(rc_buf))
+  let h = unsafe { pion_sqlite_prepare(self.handle, bytes_data_ptr(sbytes), sbytes.length(), bytes_data_ptr(rc_buf)) }
   let _ = sbytes.length()
   let rc = rc_buf.read_i32_le(0)
   if h == 0L {
@@ -575,7 +575,7 @@ pub fn Db::savepoint[T](
 }
 
 pub fn Stmt::finalize(self : Stmt) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_finalize(self.handle)
+  let rc = unsafe { pion_sqlite_finalize(self.handle) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
   }
@@ -585,7 +585,7 @@ pub fn Stmt::finalize(self : Stmt) -> Result[Unit, SqliteError] {
 /// Reset prepared statement state (preserves parameter bindings; call `clear_bindings` explicitly).
 /// Note: per SQLite semantics, if the most recent `step` failed, `reset` also returns that error code.
 pub fn Stmt::reset(self : Stmt) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_reset(self.handle)
+  let rc = unsafe { pion_sqlite_reset(self.handle) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
   }
@@ -593,7 +593,7 @@ pub fn Stmt::reset(self : Stmt) -> Result[Unit, SqliteError] {
 }
 
 pub fn Stmt::clear_bindings(self : Stmt) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_clear_bindings(self.handle)
+  let rc = unsafe { pion_sqlite_clear_bindings(self.handle) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
   }
@@ -601,7 +601,7 @@ pub fn Stmt::clear_bindings(self : Stmt) -> Result[Unit, SqliteError] {
 }
 
 pub fn Stmt::step(self : Stmt) -> Result[StepResult, SqliteError] {
-  let rc = pion_sqlite_step(self.handle)
+  let rc = unsafe { pion_sqlite_step(self.handle) }
   if rc == SQLITE_ROW {
     return Ok(StepResult::Row)
   }
@@ -613,7 +613,7 @@ pub fn Stmt::step(self : Stmt) -> Result[StepResult, SqliteError] {
 
 pub fn Stmt::readonly(self : Stmt) -> Result[Bool, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let v = pion_sqlite_stmt_readonly(self.handle, bytes_data_ptr(rc_buf))
+  let v = unsafe { pion_sqlite_stmt_readonly(self.handle, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
@@ -623,7 +623,7 @@ pub fn Stmt::readonly(self : Stmt) -> Result[Bool, SqliteError] {
 
 pub fn Stmt::bind_parameter_count(self : Stmt) -> Result[Int, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let n = pion_sqlite_bind_parameter_count(self.handle, bytes_data_ptr(rc_buf))
+  let n = unsafe { pion_sqlite_bind_parameter_count(self.handle, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
@@ -632,7 +632,7 @@ pub fn Stmt::bind_parameter_count(self : Stmt) -> Result[Int, SqliteError] {
 }
 
 pub fn Stmt::bind_null(self : Stmt, index : Int) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_bind_null(self.handle, index)
+  let rc = unsafe { pion_sqlite_bind_null(self.handle, index) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
   }
@@ -640,7 +640,7 @@ pub fn Stmt::bind_null(self : Stmt, index : Int) -> Result[Unit, SqliteError] {
 }
 
 pub fn Stmt::bind_int64(self : Stmt, index : Int, value : Int64) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_bind_int64(self.handle, index, value)
+  let rc = unsafe { pion_sqlite_bind_int64(self.handle, index, value) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
   }
@@ -648,7 +648,7 @@ pub fn Stmt::bind_int64(self : Stmt, index : Int, value : Int64) -> Result[Unit,
 }
 
 pub fn Stmt::bind_double(self : Stmt, index : Int, value : Double) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_bind_double(self.handle, index, value)
+  let rc = unsafe { pion_sqlite_bind_double(self.handle, index, value) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
   }
@@ -657,7 +657,7 @@ pub fn Stmt::bind_double(self : Stmt, index : Int, value : Double) -> Result[Uni
 
 pub fn Stmt::bind_text(self : Stmt, index : Int, value : String) -> Result[Unit, SqliteError] {
   let b = value.to_bytes()
-  let rc = pion_sqlite_bind_text(self.handle, index, bytes_data_ptr(b), b.length())
+  let rc = unsafe { pion_sqlite_bind_text(self.handle, index, bytes_data_ptr(b), b.length()) }
   let _ = b.length()
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
@@ -666,7 +666,7 @@ pub fn Stmt::bind_text(self : Stmt, index : Int, value : String) -> Result[Unit,
 }
 
 pub fn Stmt::bind_text_bytes(self : Stmt, index : Int, value : Bytes) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_bind_text(self.handle, index, bytes_data_ptr(value), value.length())
+  let rc = unsafe { pion_sqlite_bind_text(self.handle, index, bytes_data_ptr(value), value.length()) }
   let _ = value.length()
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
@@ -675,7 +675,7 @@ pub fn Stmt::bind_text_bytes(self : Stmt, index : Int, value : Bytes) -> Result[
 }
 
 pub fn Stmt::bind_blob(self : Stmt, index : Int, value : Bytes) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_bind_blob(self.handle, index, bytes_data_ptr(value), value.length())
+  let rc = unsafe { pion_sqlite_bind_blob(self.handle, index, bytes_data_ptr(value), value.length()) }
   let _ = value.length()
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
@@ -685,7 +685,7 @@ pub fn Stmt::bind_blob(self : Stmt, index : Int, value : Bytes) -> Result[Unit, 
 
 pub fn Stmt::column_count(self : Stmt) -> Result[Int, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let n = pion_sqlite_column_count(self.handle, bytes_data_ptr(rc_buf))
+  let n = unsafe { pion_sqlite_column_count(self.handle, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: stmt_errmsg(self.handle) })
@@ -696,9 +696,9 @@ pub fn Stmt::column_count(self : Stmt) -> Result[Int, SqliteError] {
 pub fn Stmt::column_name(self : Stmt, index : Int) -> Result[String, SqliteError] {
   let out_len = Bytes::new(8)
   let rc_buf = Bytes::new(4)
-  let p = pion_sqlite_column_name(self.handle, index, bytes_data_ptr(out_len), bytes_data_ptr(rc_buf))
+  let p = unsafe { pion_sqlite_column_name(self.handle, index, bytes_data_ptr(out_len), bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
-  let b = take_c_bytes(p, out_len)
+  let b = unsafe { take_c_bytes(p, out_len) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
   }
@@ -707,7 +707,7 @@ pub fn Stmt::column_name(self : Stmt, index : Int) -> Result[String, SqliteError
 
 pub fn Stmt::column_type(self : Stmt, index : Int) -> Result[ColumnType, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let ty = pion_sqlite_column_type(self.handle, index, bytes_data_ptr(rc_buf))
+  let ty = unsafe { pion_sqlite_column_type(self.handle, index, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
@@ -727,7 +727,7 @@ pub fn Stmt::column_type(self : Stmt, index : Int) -> Result[ColumnType, SqliteE
 
 pub fn Stmt::column_int64(self : Stmt, index : Int) -> Result[Int64, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let v = pion_sqlite_column_int64(self.handle, index, bytes_data_ptr(rc_buf))
+  let v = unsafe { pion_sqlite_column_int64(self.handle, index, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
@@ -737,7 +737,7 @@ pub fn Stmt::column_int64(self : Stmt, index : Int) -> Result[Int64, SqliteError
 
 pub fn Stmt::column_double(self : Stmt, index : Int) -> Result[Double, SqliteError] {
   let rc_buf = Bytes::new(4)
-  let v = pion_sqlite_column_double(self.handle, index, bytes_data_ptr(rc_buf))
+  let v = unsafe { pion_sqlite_column_double(self.handle, index, bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
@@ -748,9 +748,9 @@ pub fn Stmt::column_double(self : Stmt, index : Int) -> Result[Double, SqliteErr
 pub fn Stmt::column_text_bytes(self : Stmt, index : Int) -> Result[Bytes, SqliteError] {
   let out_len = Bytes::new(8)
   let rc_buf = Bytes::new(4)
-  let p = pion_sqlite_column_text(self.handle, index, bytes_data_ptr(out_len), bytes_data_ptr(rc_buf))
+  let p = unsafe { pion_sqlite_column_text(self.handle, index, bytes_data_ptr(out_len), bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
-  let b = take_c_bytes(p, out_len)
+  let b = unsafe { take_c_bytes(p, out_len) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
   }
@@ -767,9 +767,9 @@ pub fn Stmt::column_text(self : Stmt, index : Int) -> Result[String, SqliteError
 pub fn Stmt::column_blob(self : Stmt, index : Int) -> Result[Bytes, SqliteError] {
   let out_len = Bytes::new(8)
   let rc_buf = Bytes::new(4)
-  let p = pion_sqlite_column_blob(self.handle, index, bytes_data_ptr(out_len), bytes_data_ptr(rc_buf))
+  let p = unsafe { pion_sqlite_column_blob(self.handle, index, bytes_data_ptr(out_len), bytes_data_ptr(rc_buf)) }
   let rc = rc_buf.read_i32_le(0)
-  let b = take_c_bytes(p, out_len)
+  let b = unsafe { take_c_bytes(p, out_len) }
   if rc != SQLITE_OK {
     return Err(SqliteError::{ code: rc, message: errstr(rc) })
   }
@@ -824,27 +824,27 @@ let OWN_ERROR_BIT : Int = 1073741824
 /// Version of the linked SQLite library (e.g. `"3.45.1"`).
 pub fn sqlite_libversion() -> String {
   let out_len = Bytes::new(8)
-  let p = pion_sqlite_libversion(bytes_data_ptr(out_len))
+  let p = unsafe { pion_sqlite_libversion(bytes_data_ptr(out_len)) }
   let n = out_len.read_i64_le(0)
   if ptr_is_null(p) || n <= 0L {
     if !ptr_is_null(p) {
-      pion_sqlite_free(p)
+      unsafe { pion_sqlite_free(p) }
     }
     return ""
   }
-  let b = bytes_from_ptr(p, n.to_int())
-  pion_sqlite_free(p)
+  let b = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { pion_sqlite_free(p) }
   b.as_view().to_string()
 }
 
 /// `SQLITE_VERSION_NUMBER` of the linked library (e.g. `3045001`).
 pub fn sqlite_libversion_number() -> Int {
-  pion_sqlite_libversion_number()
+  unsafe { pion_sqlite_libversion_number() }
 }
 
 /// Monotonic clock in nanoseconds (the clock `Budget::deadline_ns` is measured against).
 pub fn monotonic_ns() -> Int64 {
-  pion_sqlite_monotonic_ns()
+  unsafe { pion_sqlite_monotonic_ns() }
 }
 
 /// `true` when `e` is `SQLITE_INTERRUPT` (a budget preemption or `Db::interrupt`).
@@ -962,7 +962,7 @@ fn rc_error(code : Int, message : String) -> SqliteError {
 /// Interrupts the statement running on this connection now (from any thread). It does not wait
 /// for the connection's lock, so it reaches a long statement another thread is running.
 pub fn Db::interrupt(self : Db) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_interrupt(self.handle)
+  let rc = unsafe { pion_sqlite_interrupt(self.handle) }
   if rc != SQLITE_OK {
     return Err(rc_error(rc, errstr(rc)))
   }
@@ -972,7 +972,7 @@ pub fn Db::interrupt(self : Db) -> Result[Unit, SqliteError] {
 /// Raises (or lowers) the connection's yield flag: a budget with `give_way` preempts its
 /// statement at the next look while it is raised. Callable from any thread.
 pub fn Db::set_yield(self : Db, waiting : Bool) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_set_yield(self.handle, if waiting { 1 } else { 0 })
+  let rc = unsafe { pion_sqlite_set_yield(self.handle, if waiting { 1 } else { 0 }) }
   if rc != SQLITE_OK {
     return Err(rc_error(rc, errstr(rc)))
   }
@@ -983,7 +983,7 @@ pub fn Db::set_yield(self : Db, waiting : Bool) -> Result[Unit, SqliteError] {
 /// Rolled-back transactions and read-only statements never count.
 pub fn Db::drain_commits(self : Db) -> Result[Int64, SqliteError] {
   let rc_box = Bytes::new(4)
-  let n = pion_sqlite_drain_commits(self.handle, bytes_data_ptr(rc_box))
+  let n = unsafe { pion_sqlite_drain_commits(self.handle, bytes_data_ptr(rc_box)) }
   let rc = rc_box.read_i32_le(0)
   if rc != SQLITE_OK {
     return Err(rc_error(rc, errstr(rc)))
@@ -994,13 +994,13 @@ pub fn Db::drain_commits(self : Db) -> Result[Int64, SqliteError] {
 /// Arms `budget` on the connection until `budget_disarm`: every statement run meanwhile counts
 /// against the same steps and deadline.
 pub fn Db::budget_arm(self : Db, budget : Budget) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_budget_arm(
+  let rc = unsafe { pion_sqlite_budget_arm(
     self.handle,
     budget.every,
     budget.max_steps,
     budget.deadline_ns,
     if budget.give_way { 1 } else { 0 },
-  )
+  ) }
   if rc != SQLITE_OK {
     return Err(rc_error(rc, errstr(rc)))
   }
@@ -1010,7 +1010,7 @@ pub fn Db::budget_arm(self : Db, budget : Budget) -> Result[Unit, SqliteError] {
 /// Disarms the connection's budget and tells what it saw.
 pub fn Db::budget_disarm(self : Db) -> Result[BudgetOutcome, SqliteError] {
   let steps = Bytes::new(8)
-  let by = pion_sqlite_budget_disarm(self.handle, bytes_data_ptr(steps))
+  let by = unsafe { pion_sqlite_budget_disarm(self.handle, bytes_data_ptr(steps)) }
   if by < 0 {
     return Err(rc_error(0 - by, errstr(0 - by)))
   }
@@ -1020,7 +1020,7 @@ pub fn Db::budget_disarm(self : Db) -> Result[BudgetOutcome, SqliteError] {
 /// Raw `sqlite3_db_status(op)`: `(current, highwater)`.
 pub fn Db::db_status(self : Db, op : Int, reset : Bool = false) -> Result[(Int64, Int64), SqliteError] {
   let out = Bytes::new(16)
-  let rc = pion_sqlite_db_status(self.handle, op, if reset { 1 } else { 0 }, bytes_data_ptr(out))
+  let rc = unsafe { pion_sqlite_db_status(self.handle, op, if reset { 1 } else { 0 }, bytes_data_ptr(out)) }
   if rc != SQLITE_OK {
     return Err(rc_error(rc, errstr(rc)))
   }
@@ -1031,7 +1031,7 @@ pub fn Db::db_status(self : Db, op : Int, reset : Bool = false) -> Result[(Int64
 /// three counters after reading them.
 pub fn Db::cache_status(self : Db, reset : Bool = false) -> Result[CacheStatus, SqliteError] {
   let out = Bytes::new(32)
-  let rc = pion_sqlite_db_cache_status(self.handle, if reset { 1 } else { 0 }, bytes_data_ptr(out))
+  let rc = unsafe { pion_sqlite_db_cache_status(self.handle, if reset { 1 } else { 0 }, bytes_data_ptr(out)) }
   if rc != SQLITE_OK {
     return Err(rc_error(rc, errstr(rc)))
   }
@@ -1054,26 +1054,26 @@ pub fn Db::exec_all(self : Db, sql : String) -> Result[Unit, SqliteError] {
     return Err(rc_error(SQLITE_MISUSE, "SQL must not contain NUL byte"))
   }
   let out = Bytes::new(24)
-  let rc = pion_sqlite_exec_all(
+  let rc = unsafe { pion_sqlite_exec_all(
     self.handle,
     sql.as_cstr(),
     sbytes.length(),
     bytes_data_ptr(out),
     ptr_offset(bytes_data_ptr(out), 8L),
     ptr_offset(bytes_data_ptr(out), 16L),
-  )
+  ) }
   let _ = sql.length()
   if rc == SQLITE_OK {
     return Ok(())
   }
   let ext = out.read_i32_le(0)
-  let p = ptr_read_ptr(bytes_data_ptr(out), 8L)
+  let p = unsafe { ptr_read_ptr(bytes_data_ptr(out), 8L) }
   let n = out.read_i64_le(16)
   let msg = if ptr_is_null(p) {
     errstr(rc)
   } else {
-    let b = bytes_from_ptr(p, n.to_int())
-    pion_sqlite_free(p)
+    let b = unsafe { bytes_from_ptr(p, n.to_int()) }
+    unsafe { pion_sqlite_free(p) }
     b.as_view().to_string()
   }
   Err(rc_error(if ext != 0 { ext } else { rc }, msg))
@@ -1172,7 +1172,7 @@ pub fn Db::pragma_set(self : Db, name : String, value : String) -> Result[Unit, 
 /// The statement's counters in one call (`reset` zeroes them after reading).
 pub fn Stmt::status(self : Stmt, reset : Bool = false) -> Result[StmtStatus, SqliteError] {
   let out = Bytes::new(64)
-  let rc = pion_sqlite_stmt_status(self.handle, if reset { 1 } else { 0 }, bytes_data_ptr(out))
+  let rc = unsafe { pion_sqlite_stmt_status(self.handle, if reset { 1 } else { 0 }, bytes_data_ptr(out)) }
   if rc != SQLITE_OK {
     return Err(rc_error(rc, errstr(rc)))
   }
@@ -1192,17 +1192,17 @@ pub fn Stmt::status(self : Stmt, reset : Bool = false) -> Result[StmtStatus, Sql
 
 /// Allocation-free `step`: the raw SQLite code (`SQLITE_ROW`, `SQLITE_DONE`, or an error).
 pub fn Stmt::step_status(self : Stmt) -> Int {
-  pion_sqlite_step(self.handle)
+  unsafe { pion_sqlite_step(self.handle) }
 }
 
 /// Allocation-free `reset`: the raw SQLite code.
 pub fn Stmt::reset_status(self : Stmt) -> Int {
-  pion_sqlite_reset(self.handle)
+  unsafe { pion_sqlite_reset(self.handle) }
 }
 
 /// Allocation-free `bind_int64`: the raw SQLite code.
 pub fn Stmt::bind_int64_status(self : Stmt, index : Int, value : Int64) -> Int {
-  pion_sqlite_bind_int64(self.handle, index, value)
+  unsafe { pion_sqlite_bind_int64(self.handle, index, value) }
 }
 
 // --- Parameter frames ---
@@ -1260,7 +1260,7 @@ pub fn Params::push_null(self : Params) -> Params {
 pub fn Params::push_int64(self : Params, v : Int64) -> Params {
   self.reserve(9)
   self.tag(CELL_INT64)
-  ptr_write_i64(bytes_data_ptr(self.buf), self.len.to_int64(), v)
+  unsafe { ptr_write_i64(bytes_data_ptr(self.buf), self.len.to_int64(), v) }
   self.len = self.len + 8
   self
 }
@@ -1272,7 +1272,7 @@ pub fn Params::push_int(self : Params, v : Int) -> Params {
 pub fn Params::push_double(self : Params, v : Double) -> Params {
   self.reserve(9)
   self.tag(CELL_FLOAT64)
-  ptr_write_i64(bytes_data_ptr(self.buf), self.len.to_int64(), v.to_bits())
+  unsafe { ptr_write_i64(bytes_data_ptr(self.buf), self.len.to_int64(), v.to_bits()) }
   self.len = self.len + 8
   self
 }
@@ -1281,7 +1281,7 @@ pub fn Params::push_text(self : Params, v : String) -> Params {
   let n = v.length()
   self.reserve(5 + n)
   self.tag(CELL_TEXT)
-  ptr_write_i32(bytes_data_ptr(self.buf), self.len.to_int64(), n)
+  unsafe { ptr_write_i32(bytes_data_ptr(self.buf), self.len.to_int64(), n) }
   self.len = self.len + 4
   if n > 0 {
     self.buf.copy_from_string(self.len, v, 0, n)
@@ -1294,7 +1294,7 @@ fn Params::push_bytes(self : Params, tag : Int, v : BytesView) -> Params {
   let n = v.length()
   self.reserve(5 + n)
   self.tag(tag)
-  ptr_write_i32(bytes_data_ptr(self.buf), self.len.to_int64(), n)
+  unsafe { ptr_write_i32(bytes_data_ptr(self.buf), self.len.to_int64(), n) }
   self.len = self.len + 4
   if n > 0 {
     v.blit_to(self.buf, 0, self.len, n)
@@ -1313,7 +1313,7 @@ pub fn Params::push_blob(self : Params, v : BytesView) -> Params {
 }
 
 fn Params::seal(self : Params) -> Unit {
-  ptr_write_i32(bytes_data_ptr(self.buf), 0L, self.count)
+  unsafe { ptr_write_i32(bytes_data_ptr(self.buf), 0L, self.count) }
 }
 
 // --- Binary row frames ---
@@ -1686,19 +1686,19 @@ pub fn Stmt::query_all_binary_into(
   reset_status : Bool = true,
   budget? : Budget,
 ) -> Result[BinaryRows, SqliteError] {
-  let mut pptr = bytes_data_ptr(out.heap)
+  let mut pptr = unsafe { bytes_data_ptr(out.heap) }
   let mut plen = -1
   let mut pkeep = out.heap
   match params {
     Some(p) => {
       p.seal()
-      pptr = bytes_data_ptr(p.buf)
+      pptr = unsafe { bytes_data_ptr(p.buf) }
       plen = p.len
       pkeep = p.buf
     }
     None => ()
   }
-  let rc = pion_sqlite_query_all_binary(
+  let rc = unsafe { pion_sqlite_query_all_binary(
     self.handle,
     pptr,
     plen,
@@ -1711,7 +1711,7 @@ pub fn Stmt::query_all_binary_into(
     budget_every_arg(budget),
     bytes_data_ptr(out.info),
     bytes_data_ptr(out.heap),
-  )
+  ) }
   let _ = pkeep.length()
   if rc != SQLITE_OK {
     out.clear_view() // never a stale frame after a failure
@@ -1733,7 +1733,7 @@ pub fn Stmt::query_all_binary_status(
   budget? : Budget,
 ) -> Int {
   params.seal()
-  let rc = pion_sqlite_query_all_binary(
+  let rc = unsafe { pion_sqlite_query_all_binary(
     self.handle,
     bytes_data_ptr(params.buf),
     params.len,
@@ -1746,7 +1746,7 @@ pub fn Stmt::query_all_binary_status(
     budget_every_arg(budget),
     bytes_data_ptr(out.info),
     bytes_data_ptr(out.heap),
-  )
+  ) }
   let _ = params.buf.length()
   if rc == SQLITE_OK {
     out.refresh()
@@ -1766,10 +1766,10 @@ fn QueryBuffer::clear_view(self : QueryBuffer) -> Unit {
 
 fn QueryBuffer::refresh(self : QueryBuffer) -> Unit {
   let n = self.info.read_i64_le(INFO_LEN_BYTES * 8).to_int()
-  let heap = ptr_read_ptr(bytes_data_ptr(self.heap), 0L)
+  let heap = unsafe { ptr_read_ptr(bytes_data_ptr(self.heap), 0L) }
   if !ptr_is_null(heap) {
-    self.data = bytes_from_ptr(heap, n)
-    pion_sqlite_free(heap)
+    self.data = unsafe { bytes_from_ptr(heap, n) }
+    unsafe { pion_sqlite_free(heap) }
   }
   let d = self.data
   let v = self.view
@@ -1795,7 +1795,7 @@ pub fn QueryBuffer::error(self : QueryBuffer, stmt : Stmt, rc : Int) -> SqliteEr
 /// `execute` instead when the error's message matters).
 pub fn Stmt::execute_status(self : Stmt, params : Params) -> Int64 {
   params.seal()
-  let r = pion_sqlite_execute_changes(self.handle, bytes_data_ptr(params.buf), params.len)
+  let r = unsafe { pion_sqlite_execute_changes(self.handle, bytes_data_ptr(params.buf), params.len) }
   let _ = params.buf.length()
   r
 }
@@ -1847,13 +1847,13 @@ pub fn Stmt::execute(
     let r = match params {
       Some(p) => {
         p.seal()
-        let v = pion_sqlite_execute_changes(self.handle, bytes_data_ptr(p.buf), p.len)
+        let v = unsafe { pion_sqlite_execute_changes(self.handle, bytes_data_ptr(p.buf), p.len) }
         let _ = p.buf.length()
         v
       }
       None => {
         let none = Bytes::new(0)
-        pion_sqlite_execute_changes(self.handle, bytes_data_ptr(none), -1)
+        unsafe { pion_sqlite_execute_changes(self.handle, bytes_data_ptr(none), -1) }
       }
     }
     if r < 0L {
@@ -1877,7 +1877,7 @@ pub fn Stmt::execute(
   let rc = match params {
     Some(p) => {
       p.seal()
-      let r = pion_sqlite_execute(
+      let r = unsafe { pion_sqlite_execute(
         self.handle,
         bytes_data_ptr(p.buf),
         p.len,
@@ -1886,12 +1886,12 @@ pub fn Stmt::execute(
         budget_deadline_arg(budget),
         budget_every_arg(budget),
         bytes_data_ptr(ibuf),
-      )
+      ) }
       let _ = p.buf.length()
       r
     }
     None => {
-      pion_sqlite_execute(
+      unsafe { pion_sqlite_execute(
         self.handle,
         bytes_data_ptr(ibuf),
         -1,
@@ -1900,7 +1900,7 @@ pub fn Stmt::execute(
         budget_deadline_arg(budget),
         budget_every_arg(budget),
         bytes_data_ptr(ibuf),
-      )
+      ) }
     }
   }
   if rc != SQLITE_OK {
@@ -2055,7 +2055,7 @@ pub fn Db::backup_to_report(
     None => ()
   }
   let info = Bytes::new(40)
-  let rc = pion_sqlite_backup(
+  let rc = unsafe { pion_sqlite_backup(
     self.handle,
     src_name.as_cstr(),
     dst.handle,
@@ -2065,7 +2065,7 @@ pub fn Db::backup_to_report(
     backup_deadline_ns(deadline_ms),
     if give_way { 1 } else { 0 },
     bytes_data_ptr(info),
-  )
+  ) }
   let _ = src_name.length()
   let _ = dst_name.length()
   backup_progress(rc, info)
@@ -2187,7 +2187,7 @@ extern "C" fn pion_sqlite_column_bytes_into(
 
 /// Ask SQLite to release unused memory and refresh this connection's sample.
 pub fn Db::release_memory(self : Db) -> Result[Unit, SqliteError] {
-  let rc = pion_sqlite_db_release_memory(self.handle)
+  let rc = unsafe { pion_sqlite_db_release_memory(self.handle) }
   if rc != SQLITE_OK {
     return Err(rc_error(rc, errstr(rc)))
   }
@@ -2196,20 +2196,20 @@ pub fn Db::release_memory(self : Db) -> Result[Unit, SqliteError] {
 
 /// SQLite allocator statistics can be zero with memory tracking disabled.
 pub fn memory_used() -> Int64 {
-  pion_sqlite_memory_used()
+  unsafe { pion_sqlite_memory_used() }
 }
 
 pub fn memory_highwater(reset : Bool = false) -> Int64 {
-  pion_sqlite_memory_highwater(if reset { 1 } else { 0 })
+  unsafe { pion_sqlite_memory_highwater(if reset { 1 } else { 0 }) }
 }
 
 /// Sampled cache, schema and statement bytes across all open bridge connections.
 pub fn db_memory_used() -> Int64 {
-  pion_sqlite_db_memory_used()
+  unsafe { pion_sqlite_db_memory_used() }
 }
 
 pub fn db_memory_highwater(reset : Bool = false) -> Int64 {
-  pion_sqlite_db_memory_highwater(if reset { 1 } else { 0 })
+  unsafe { pion_sqlite_db_memory_highwater(if reset { 1 } else { 0 }) }
 }
 
 /// Reuse one buffer across reads. Views are valid until the next read into this buffer.
@@ -2229,7 +2229,7 @@ pub fn ColumnBuffer::capacity(self : ColumnBuffer) -> Int {
 fn Stmt::column_into(self : Stmt, index : Int, out : ColumnBuffer, blob : Int) -> Result[BytesView, SqliteError] {
   for attempt in 0..<2 {
     let data = out.data
-    let rc = pion_sqlite_column_bytes_into(self.handle, index, blob, bytes_data_ptr(data), data.length(), bytes_data_ptr(out.size))
+    let rc = unsafe { pion_sqlite_column_bytes_into(self.handle, index, blob, bytes_data_ptr(data), data.length(), bytes_data_ptr(out.size)) }
     let n = out.size.read_i32_le(0)
     let cap = data.length()
     if rc != SQLITE_OK {

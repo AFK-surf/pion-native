@@ -47,12 +47,14 @@ How far each target is proven:
 
 | Target | |
 | --- | --- |
-| Linux x86_64 | the package's C and Pion tests, and the example in a container without FFmpeg |
+| Linux x86_64 | the package's C and Pion tests, and the example in a container without FFmpeg; `libopenh264` with Cisco's library |
 | macOS arm64 | the same tests, and the example encoding H.264 with VideoToolbox |
-| iOS simulator arm64 (iOS 27) | the C tests and the example, the same way |
+| macOS x86_64 | the C tests of `full` under Rosetta; not on an Intel Mac |
+| iOS simulator arm64 (iOS 27) | the C tests and the example, encoding H.264 with VideoToolbox |
 | Android arm64 | the C tests and the example on an emulator (Android 15), encoding H.264 with its software codec; no real device |
 | iOS arm64 | the tests and the example link; not run |
-| VAAPI encoding, and every other target `build.sh` names | not run yet |
+| Linux arm64, Windows x86_64 | built; not run |
+| VAAPI encoding | not verified |
 
 libva is loaded when it is first used, so a Linux program starts without it. `libopenh264` is there for Linux machines without such a device; see below. The Linux libraries need glibc 2.31 or later.
 
@@ -77,13 +79,13 @@ ANDROID_NDK=... sh bundled/build.sh android-arm64 full out
 PIONC=... sh bundled/test.sh linux-x86_64 full out/ffmpeg-linux-x86_64-full.tar.xz
 ```
 
-`sources.tsv` pins every source by SHA-256, `Containerfile` the compilers. Each archive holds the headers, the libraries, the licences, `sources.tsv` and `BUILD.txt` with the compiler and the configure line. `build.sh` fails when FFmpeg's configure does not report LGPL 2.1.
+`sources.tsv` pins every source by SHA-256, `Containerfile` the compilers. Each archive holds the headers, the libraries, and in `licenses/` the licences, `SOURCE.txt`, `sources.tsv` and `BUILD.txt` with the compiler and the configure line. `build.sh` fails when FFmpeg's configure does not report LGPL 2.1, or when a library needs one that is not part of the system.
 
 ## What a program that ships them has to do
 
 The licence is LGPL 2.1 ([text](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)); FFmpeg's own checklist is at <https://ffmpeg.org/legal.html>. The form chosen here is section 6(b): shared libraries that the user can replace. Linking them statically would oblige every program to hand out its object files (section 6(a)).
 
-1. Say that the program uses FFmpeg under the LGPL 2.1, and ship the files in `licenses/`. Where the program shows copyright notices, show FFmpeg's among them.
+1. Say that the program uses FFmpeg under the LGPL 2.1, and ship the files in `licenses/`, which also say where the source is. Where the program shows copyright notices, show FFmpeg's among them.
 2. Offer the exact sources where the program is offered: the archives of `sources.tsv` and this directory (`build.sh`, `shims/`, `Containerfile`).
 3. Allow in the terms of use that users modify the program for their own use, and reverse engineer it to debug such changes.
 4. Leave the libraries as separate files under their names, and do not stop a user's own build of them from loading. On macOS the hardened runtime does stop it: such a program needs the `com.apple.security.cs.disable-library-validation` entitlement.

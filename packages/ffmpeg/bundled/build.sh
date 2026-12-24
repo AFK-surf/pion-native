@@ -74,6 +74,8 @@ case "$OS" in
     HW_ENCODERS="h264_mediacodec hevc_mediacodec" ;;
 esac
 export CC CXX AR RANLIB STRIP NM
+READELF="${CROSS}readelf"
+[ "$OS" != android ] || READELF=llvm-readelf
 PIC=-fPIC
 [ "$OS" != windows ] || PIC=""
 # No build directory in the libraries, wherever they are built.
@@ -241,11 +243,15 @@ B="$WORK/stage/ffmpeg"
 for lib in avutil swresample swscale avcodec avformat avfilter; do
   case "$OS" in
     windows)
-      cp "$B/lib/$lib"-*.dll "$B/lib/$lib.lib" "$B/lib/lib$lib.dll.a" "$P/lib/" # the linkers of MSVC and of MinGW
+      cp "$B/lib/$lib"-*.dll "$B/lib/lib$lib.dll.a" "$P/lib/"
       "$STRIP" --strip-unneeded "$P/lib/$lib"-*.dll
-      "${CROSS}objdump" -p "$P/lib/$lib"-*.dll | sed -n 's/.*DLL Name: //p' |
-        grep -viE '^(kernel32|msvcrt|ole32|user32|bcrypt|(av|sw)[a-z]*-[0-9]+)\.dll$' &&
-        { echo "$lib: needs a DLL that Windows does not have" >&2; exit 1; } ;;
+      # For MSVC. FFmpeg makes the same file, but names its members after the process that wrote it.
+      def=$(echo "$WORK/ffmpeg/lib$lib/$lib"-*.def)
+      "${CROSS}dlltool" -m i386:x86-64 -t "$lib" -d "$def" -l "$P/lib/$lib.lib" -D "$(basename "$def" .def).dll"
+      # dlltool puts the time into the archive; pack its members again without it.
+      mkdir -p "$WORK/implib/$lib"
+      (cd "$WORK/implib/$lib" && "${CROSS}ar" x "$P/lib/$lib.lib" && members=$("${CROSS}ar" t "$P/lib/$lib.lib") &&
+        rm "$P/lib/$lib.lib" && "${CROSS}ar" rcsD "$P/lib/$lib.lib" $members) ;;
     macos)
       real=$(readlink -f "$B/lib/lib$lib.dylib")
       name=$(otool -D "$real" | sed -n '$s,.*/,,p')
@@ -274,13 +280,31 @@ for lib in avutil swresample swscale avcodec avformat avfilter; do
       "$STRIP" --strip-unneeded "$P/lib/lib$lib.so" ;;
     linux)
       real=$(readlink -f "$B/lib/lib$lib.so")
-      name=$("${CROSS}readelf" -d "$real" | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p')
+      name=$("$READELF" -d "$real" | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p')
       cp "$real" "$P/lib/$name"
       "$STRIP" --strip-unneeded "$P/lib/$name"
-      "${CROSS}readelf" -d "$P/lib/$name" | grep -q '\[$ORIGIN\]' || { echo "$name: no \$ORIGIN" >&2; exit 1; }
+      "$READELF" -d "$P/lib/$name" | grep -q '\[$ORIGIN\]' || { echo "$name: no \$ORIGIN" >&2; exit 1; }
       ln -s "$name" "$P/lib/lib$lib.so" ;;
   esac
 done
+# What the libraries need beside each other has to be part of every such system.
+needs() {
+  case "$OS" in
+    windows) "${CROSS}objdump" -p "$P"/lib/*.dll | sed -n 's/.*DLL Name: //p' | tr '[:upper:]' '[:lower:]' ;;
+    macos) for f in "$P"/lib/*.dylib; do otool -L "$f" | sed -n '2,$s/^[[:space:]]*\([^ ]*\) .*/\1/p'; done ;;
+    ios*) for f in "$P"/lib/*.framework/lib*; do otool -L "$f" | sed -n '2,$s/^[[:space:]]*\([^ ]*\) .*/\1/p'; done ;;
+    *) for f in "$P"/lib/*.so*; do "$READELF" -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p'; done ;;
+  esac
+}
+case "$OS" in
+  windows) have='(kernel32|msvcrt|ole32|user32|bcrypt|(av|sw)[a-z]*-[0-9]+)\.dll' ;;
+  macos|ios*) have='/usr/lib/libSystem\.B\.dylib|/System/Library/Frameworks/[A-Za-z]+\.framework/.*|@rpath/lib(av|sw)[a-z]*\.[a-z0-9/.]*' ;;
+  android) have='lib(c|m|dl|android|mediandk|(av|sw)[a-z]*)\.so' ;;
+  linux) have='lib(c|m|dl|pthread)\.so\.6|lib(dl|pthread)\.so\.[02]|ld-linux-[a-z0-9-]+\.so\.[12]|lib(av|sw)[a-z]*\.so\.[0-9]+' ;;
+esac
+needs | LC_ALL=C sort -u >"$WORK/needs"
+grep -q . "$WORK/needs" || { echo "FAIL: cannot read what the libraries need" >&2; exit 1; }
+if grep -vxE "$have" "$WORK/needs" >&2; then echo "FAIL: the libraries need these, which not every such system has" >&2; exit 1; fi
 if grep -rqF "$WORK" "$P/lib"; then echo "FAIL: a library names the build directory" >&2; exit 1; fi
 S="$WORK/src"
 cp "$S/ffmpeg/COPYING.LGPLv2.1" "$S/ffmpeg/LICENSE.md" "$P/licenses/"
@@ -295,12 +319,14 @@ if [ "$OS" = linux ]; then
   cp "$S/libva/COPYING" "$P/licenses/libva.txt"
   cp "$S/openh264/LICENSE" "$P/licenses/openh264-headers.txt"
 fi
-cp "$HERE/sources.tsv" "$P/"
+# Where the source is: with the licences, since a program ships those.
+cp "$HERE/sources.tsv" "$P/licenses/"
+sed "s/@VERSION@/$(row ffmpeg | cut -f 2)/g" "$HERE/SOURCE.txt" >"$P/licenses/SOURCE.txt"
 {
   echo "target: $TARGET $FLAVOR"
   echo "compiler: $($CC --version | head -1)"
   sed -n 's/^#define FFMPEG_CONFIGURATION "\(.*\)"$/configure: \1/p' "$WORK/ffmpeg/config.h"
-} >"$P/BUILD.txt"
+} >"$P/licenses/BUILD.txt"
 cd "$OUT/pkg"
 find "ffmpeg-$TARGET-$FLAVOR" \( -type f -o -type l \) | LC_ALL=C sort >"$WORK/files"
 if tar --version | grep -q GNU; then

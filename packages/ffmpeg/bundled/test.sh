@@ -1,7 +1,8 @@
 #!/bin/sh
 # Tests an archive on its own system, with pionc and a C compiler (Linux: and podman):
 #   PIONC=.. sh test.sh <target> <full|slim> <archive>
-# PION_FFMPEG_TEST_OPENH264: Cisco's OpenH264 library, to test that encoder too.
+# PION_FFMPEG_TEST_OPENH264: Cisco's OpenH264 library, to test that encoder too; `fetch` (Linux x86_64) takes
+# it from FFMPEG_SOURCES, or downloads it there once. Exit code 3: that download failed, nothing was tested.
 # The package's C and Pion tests run on the bundled libraries; the example program is built, checked for
 # libraries from elsewhere and run, on Linux in CLEAN_IMAGE, which has no FFmpeg.
 set -eu
@@ -11,6 +12,15 @@ E2E="$PKG/e2e/bundled"
 L="$E2E/ffmpeg-libs"
 rm -rf "$L" "$E2E/dist"
 FFMPEG_ARCHIVE="$ARCHIVE" sh "$PKG/bundled/fetch.sh" "$TARGET" "$FLAVOR" "$L"
+if [ "${PION_FFMPEG_TEST_OPENH264:-}" = fetch ]; then
+  name=libopenh264-2.7.0-linux64.8.so
+  file="${FFMPEG_SOURCES:?where to keep it}/$name.bz2"
+  [ -f "$file" ] || { curl -fsSL --retry 5 --retry-all-errors --max-time 120 -o "$file.part" "https://ciscobinary.openh264.org/$name.bz2" && mv "$file.part" "$file"; } ||
+    { echo "NOT TESTED: could not download $name.bz2" >&2; exit 3; }
+  echo "44ad0dd2c5af2bac84d26f89f2eb4e268708b8739323d15d33837f7221ce4980  $file" | sha256sum -c --quiet
+  bunzip2 -kc "$file" >"$FFMPEG_SOURCES/$name"
+  export PION_FFMPEG_TEST_OPENH264="$FFMPEG_SOURCES/$name"
+fi
 W=$(mktemp -d)
 trap 'rm -rf "$W" "$L" "$E2E/dist"' EXIT
 trap 'exit 1' HUP INT TERM

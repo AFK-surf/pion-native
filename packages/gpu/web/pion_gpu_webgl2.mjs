@@ -858,12 +858,14 @@ export function attachGpuBridge(rt, opts = {}) {
   //   dirty  commands were sent since `fence`
   //   fence  a sync object the GPU process has not passed yet
   //   rtOk   float attachment formats known to make a complete framebuffer
+  //   batch  what was sent since the last `getError` (`openBatch`), always one device's
   const PIPE_COMPILING = 1;
+  const BAD_OBJECT = "the device ran out of memory in the calls that made an object used here";
   const ctxStates = new WeakMap();
   function ctxState(gl) {
     let st = ctxStates.get(gl);
     if (!st) {
-      st = { ext: gl.getExtension("KHR_parallel_shader_compile"), dirty: false, fence: null, rtOk: new Set() };
+      st = { ext: gl.getExtension("KHR_parallel_shader_compile"), dirty: false, fence: null, rtOk: new Set(), batch: null };
       ctxStates.set(gl, st);
     }
     return st;
@@ -871,14 +873,87 @@ export function attachGpuBridge(rt, opts = {}) {
 
   // `gl.getError` waits until the GPU process has run everything sent before it, the first draw's shader
   // translation too. Calls that only send commands leave it to the next one that waits anyway (a read) or knows
-  // that nothing is left to wait for (`pion_gpu_device_idle`): the error is reported there.
-  function sent(gl, errPtr, what) {
-    if (gl.isContextLost()) {
+  // that nothing is left to wait for (`pion_gpu_device_idle`): the error of everything sent in between, the batch,
+  // is reported there, and its message names the calls of the batch.
+  //
+  // The error is the context's, and devices share one: a batch is closed before another device sends anything, and
+  // its error is kept for the device it belongs to (`dev.late`).
+  //
+  // Which call of a batch ran out of memory is unknown then, so everything the batch made is `bad`: a pass that uses
+  // it is refused, as if it had not been made. Without that a texture with no storage samples black and is no error.
+  function openBatch(dev) {
+    const st = ctxState(dev.gl);
+    if (st.batch && st.batch.dev !== dev) closeBatch(dev.gl);
+    if (!st.batch) st.batch = { dev, calls: new Set(), made: new Set() };
+    return st.batch;
+  }
+
+  // Its error, if any. Waits for the GPU process.
+  function endBatch(gl) {
+    const st = ctxState(gl);
+    const { batch } = st;
+    st.batch = null;
+    const errs = [];
+    for (let e = gl.getError(); e !== gl.NO_ERROR && errs.length < 32; e = gl.getError()) errs.push(e);
+    if (!errs.length || !batch) return null;
+    const calls = [...batch.calls].join(", ");
+    if (errs.includes(gl.OUT_OF_MEMORY)) {
+      // (a draw with what has no storage is an error of its own beside it)
+      for (const o of batch.made) o.bad = true;
+      return { dev: batch.dev, rc: E_OUT_OF_MEMORY, msg: `out of GPU memory in one of: ${calls}` };
+    }
+    return { dev: batch.dev, rc: E_IO, msg: `GL error 0x${errs[0].toString(16).padStart(4, "0")} in one of: ${calls}` };
+  }
+
+  function closeBatch(gl) {
+    const e = endBatch(gl);
+    if (e && (!e.dev.late || e.rc === E_OUT_OF_MEMORY)) e.dev.late = e;
+  }
+
+  // (a target's attachment is as good as its target)
+  const isBad = (o) => Boolean(o && (o.bad || o.rt?.bad));
+
+  // The error of what this device sent before, told once. Waits for the GPU process.
+  function lateStatus(dev, errPtr, what) {
+    if (dev.gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, `WebGL2 context lost in ${what}`);
+    openBatch(dev).calls.add(what);
+    closeBatch(dev.gl);
+    return takeLate(dev, errPtr);
+  }
+
+  function takeLate(dev, errPtr) {
+    const late = dev.late;
+    dev.late = null;
+    return late ? fail(errPtr, late.rc, late.msg) : PION_GPU_OK;
+  }
+
+  // `made`: what the call gave storage to.
+  function sent(dev, errPtr, what, made) {
+    if (dev.gl.isContextLost()) {
       setErr(errPtr, `WebGL2 context lost in ${what}`);
       return E_DEVICE_LOST;
     }
-    ctxState(gl).dirty = true;
+    const batch = openBatch(dev);
+    batch.calls.add(what);
+    if (made) batch.made.add(made);
+    ctxState(dev.gl).dirty = true;
     return PION_GPU_OK;
+  }
+
+  // Makes the levels of the bound texture. Only a float format may be refused, and says so at once: what was sent
+  // before is settled first, so that its error is not taken for the refusal.
+  function makeMipmaps(dev, t, errPtr) {
+    const gl = dev.gl;
+    if (!isFloatFmt(t.fmt)) {
+      gl.generateMipmap(gl.TEXTURE_2D);
+      return sent(dev, errPtr, "generateMipmap");
+    }
+    closeBatch(gl);
+    if (t.bad) return takeLate(dev, errPtr);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    const rc = glStatus(gl, null, "generateMipmap");
+    if (rc !== E_IO) return rc;
+    return fail(errPtr, E_UNSUPPORTED, "mipmap generation is not supported for this format on this device");
   }
 
   function maxSamplesFor(gl, internalFmt) {
@@ -1010,8 +1085,8 @@ export function attachGpuBridge(rt, opts = {}) {
       return { gl, shared: false, extCBF, caps };
     }
     if (sharedGl && !sharedGl.isContextLost()) {
-      // (an error of a device closed before is not this one's)
-      drainGlErrors(sharedGl);
+      // (an error from before is not this device's)
+      closeBatch(sharedGl);
       return { gl: sharedGl, shared: true, extCBF: sharedExtCBF, caps: sharedCaps };
     }
     sharedGl = null;
@@ -1050,6 +1125,7 @@ export function attachGpuBridge(rt, opts = {}) {
   function freeObj(dev, kind, obj) {
     const gl = dev.gl;
     const alive = gl && !gl.isContextLost();
+    if (gl) ctxState(gl).batch?.made.delete(obj);
     switch (kind) {
       case K_BUFFER:
         if (alive && obj.glBuf) gl.deleteBuffer(obj.glBuf);
@@ -1471,6 +1547,7 @@ export function attachGpuBridge(rt, opts = {}) {
         shared: ctx.shared,
         extCBF: ctx.extCBF,
         caps: ctx.caps,
+        late: null,
       };
       const h = allocSlot(K_DEVICE, dev, 0);
       if (h < 0n) {
@@ -1525,6 +1602,7 @@ export function attachGpuBridge(rt, opts = {}) {
       const gl = dev.gl;
       if (gl.isContextLost()) return fail64(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
 
+      openBatch(dev);
       sync();
       const copy = u8.slice(dp, dp + len);
       const target = bufTargetGl(gl, usage);
@@ -1533,19 +1611,19 @@ export function attachGpuBridge(rt, opts = {}) {
       gl.bindBuffer(target, glBuf);
       gl.bufferData(target, copy, usage === BUF_UNIFORM ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
       gl.bindBuffer(target, null);
-      const rc = sent(gl, errPtr, "glBufferData");
-      if (rc !== PION_GPU_OK) {
-        if (glBuf) gl.deleteBuffer(glBuf);
-        return BigInt(rc);
-      }
-
       const bufObj = {
         glBuf,
         usage,
         size: len,
         shadow: isz ? copy : null,
         maxIndex: isz ? maxIndexOf(copy, isz, 0, len / isz) : 0,
+        bad: false,
       };
+      const rc = sent(dev, errPtr, "glBufferData", bufObj);
+      if (rc !== PION_GPU_OK) {
+        freeObj(dev, K_BUFFER, bufObj);
+        return BigInt(rc);
+      }
       const h = allocSlot(K_BUFFER, bufObj, di);
       if (h < 0n) {
         freeObj(dev, K_BUFFER, bufObj);
@@ -1574,6 +1652,7 @@ export function attachGpuBridge(rt, opts = {}) {
       const gl = dev.gl;
       if (gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
 
+      openBatch(dev);
       sync();
       const copy = u8.slice(dp, dp + len);
       const target = bufTargetGl(gl, b.usage);
@@ -1581,7 +1660,7 @@ export function attachGpuBridge(rt, opts = {}) {
       gl.bindBuffer(target, b.glBuf);
       gl.bufferSubData(target, offset, copy);
       gl.bindBuffer(target, null);
-      const rc = sent(gl, errPtr, "glBufferSubData");
+      const rc = sent(dev, errPtr, "glBufferSubData");
       if (rc === PION_GPU_OK && isz) {
         b.shadow.set(copy, offset);
         b.maxIndex = maxIndexOf(b.shadow, isz, 0, b.size / isz);
@@ -1626,7 +1705,9 @@ export function attachGpuBridge(rt, opts = {}) {
       const info = fmtGl(gl, fmt);
       const levels = mipmaps ? mipLevels(w, h) : 1;
 
+      openBatch(dev);
       const glTex = gl.createTexture();
+      const texObj = { glTex, w, h, fmt, levels, rt: null, bad: false };
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, glTex);
       // WebGL2 texStorage2D guarantees zero-initialized storage, so len === 0 skips allocation & upload.
@@ -1645,27 +1726,13 @@ export function attachGpuBridge(rt, opts = {}) {
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, info.f, info.type, uploadView);
       }
-      let rc = sent(gl, errPtr, "texture upload");
-      if (rc === PION_GPU_OK && mipmaps) {
-        gl.generateMipmap(gl.TEXTURE_2D);
-        // (only a float format may be refused here)
-        const e = isFloatFmt(fmt) ? gl.getError() : gl.NO_ERROR;
-        if (e !== gl.NO_ERROR) {
-          drainGlErrors(gl);
-          if (e === gl.OUT_OF_MEMORY) {
-            rc = E_OUT_OF_MEMORY;
-          } else {
-            setErr(errPtr, "mipmap generation is not supported for this format on this device");
-            rc = E_UNSUPPORTED;
-          }
-        }
-      }
+      let rc = sent(dev, errPtr, "texture upload", texObj);
+      if (rc === PION_GPU_OK && mipmaps) rc = makeMipmaps(dev, texObj, errPtr);
       gl.bindTexture(gl.TEXTURE_2D, null);
       if (rc !== PION_GPU_OK) {
-        if (glTex) gl.deleteTexture(glTex);
+        freeObj(dev, K_TEXTURE, texObj);
         return BigInt(rc);
       }
-      const texObj = { glTex, w, h, fmt, levels, rt: null };
       const handle = allocSlot(K_TEXTURE, texObj, di);
       if (handle < 0n) {
         freeObj(dev, K_TEXTURE, texObj);
@@ -1695,15 +1762,13 @@ export function attachGpuBridge(rt, opts = {}) {
       }
       const gl = dev.gl;
       if (gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
+      if (isBad(t)) return fail(errPtr, E_OUT_OF_MEMORY, BAD_OBJECT);
+      openBatch(dev);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, t.glTex);
-      gl.generateMipmap(gl.TEXTURE_2D);
-      const e = isFloatFmt(t.fmt) ? gl.getError() : gl.NO_ERROR;
+      const rc = makeMipmaps(dev, t, errPtr);
       gl.bindTexture(gl.TEXTURE_2D, null);
-      if (e === gl.NO_ERROR) return sent(gl, errPtr, "generateMipmap");
-      drainGlErrors(gl);
-      if (e === gl.OUT_OF_MEMORY) return E_OUT_OF_MEMORY;
-      return fail(errPtr, E_UNSUPPORTED, "mipmap generation is not supported for this format on this device");
+      return rc;
     },
 
     pion_gpu_sampler_new(devH, wrapS, wrapT, mag, min, compare, errPtr) {
@@ -1730,6 +1795,7 @@ export function attachGpuBridge(rt, opts = {}) {
       const gl = dev.gl;
       if (gl.isContextLost()) return fail64(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
 
+      openBatch(dev);
       const glSamp = gl.createSampler();
       gl.samplerParameteri(glSamp, gl.TEXTURE_WRAP_S, wrapGl(gl, wrapS));
       gl.samplerParameteri(glSamp, gl.TEXTURE_WRAP_T, wrapGl(gl, wrapT));
@@ -1739,7 +1805,7 @@ export function attachGpuBridge(rt, opts = {}) {
         gl.samplerParameteri(glSamp, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
         gl.samplerParameteri(glSamp, gl.TEXTURE_COMPARE_FUNC, cmpGl(gl, compare));
       }
-      const rc = sent(gl, errPtr, "sampler");
+      const rc = sent(dev, errPtr, "sampler");
       if (rc !== PION_GPU_OK) {
         if (glSamp) gl.deleteSampler(glSamp);
         return BigInt(rc);
@@ -1823,10 +1889,18 @@ export function attachGpuBridge(rt, opts = {}) {
         depth: { glTex: null, w, h, fmt: depthFmt, levels: 1, rt: null },
         view: 0n,
         dview: 0n,
+        bad: false,
       };
       rt.color.rt = rt;
       rt.depth.rt = rt;
 
+      // Every combination of the other formats is complete by the specification (OpenGL ES 3.0, 4.4.4). A float one is
+      // asked once, since the question waits; it gets a batch of its own, so that its answer is this target's alone.
+      const st = ctxState(gl);
+      const rtKey = `${colorFmt}:${depthFmt}:${samples}`;
+      const known = !isFloatFmt(colorFmt) || st.rtOk.has(rtKey);
+      if (!known) closeBatch(gl);
+      openBatch(dev);
       gl.activeTexture(gl.TEXTURE0);
       rt.fbo = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, rt.fbo);
@@ -1847,11 +1921,6 @@ export function attachGpuBridge(rt, opts = {}) {
         gl.bindTexture(gl.TEXTURE_2D, null);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, depthAttachmentGl(gl, depthFmt), gl.TEXTURE_2D, rt.depth.glTex, 0);
       }
-      // Every combination of the other formats is complete by the specification (OpenGL ES 3.0, 4.4.4). A float one is
-      // asked once, since the question waits.
-      const st = ctxState(gl);
-      const rtKey = `${colorFmt}:${depthFmt}:${samples}`;
-      const known = !isFloatFmt(colorFmt) || st.rtOk.has(rtKey);
       let ok = known || gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
       if (samples > 1) {
         rt.msaaColor = gl.createRenderbuffer();
@@ -1876,7 +1945,11 @@ export function attachGpuBridge(rt, opts = {}) {
       gl.bindRenderbuffer(gl.RENDERBUFFER, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-      let rc = known ? sent(gl, errPtr, "render target") : glStatus(gl, errPtr, "render target");
+      let rc = sent(dev, errPtr, "render target", rt);
+      if (rc === PION_GPU_OK && !known) {
+        const e = endBatch(gl);
+        if (e) rc = fail(errPtr, e.rc, e.msg);
+      }
       if (rc === PION_GPU_OK && !ok) {
         setErr(errPtr, "render target configuration is not supported by this device");
         rc = E_UNSUPPORTED;
@@ -1887,6 +1960,7 @@ export function attachGpuBridge(rt, opts = {}) {
       }
 
       st.rtOk.add(rtKey);
+      openBatch(dev).made.add(rt);
 
       // Clear target to transparent black (depth 1).
       const clearMask =
@@ -2036,15 +2110,18 @@ export function attachGpuBridge(rt, opts = {}) {
     pion_gpu_device_idle(devH, errPtr) {
       const di = lookup(devH, K_DEVICE, -1);
       if (di < 0) return E_INVALID_HANDLE;
-      const gl = slots[di].obj.gl;
+      const dev = slots[di].obj;
+      const gl = dev.gl;
       if (gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
+      if (dev.late) return takeLate(dev, errPtr);
       const st = ctxState(gl);
       if (st.fence) {
         if (gl.getSyncParameter(st.fence, gl.SYNC_STATUS) !== gl.SIGNALED) return 0;
         gl.deleteSync(st.fence);
         st.fence = null;
         if (!st.dirty) {
-          const rc = glStatus(gl, errPtr, "commands sent before");
+          closeBatch(gl);
+          const rc = takeLate(dev, errPtr);
           return rc === PION_GPU_OK ? 1 : rc;
         }
       }
@@ -2116,8 +2193,12 @@ export function attachGpuBridge(rt, opts = {}) {
           texs[k] = slots[ti].obj;
           samps[k] = slots[si].obj;
         }
+        if (vbs.some(isBad) || isBad(ib) || ubs.some(isBad) || texs.some(isBad)) {
+          return fail(errPtr, E_OUT_OF_MEMORY, BAD_OBJECT);
+        }
         resolved[i] = { pipe: slots[pi].obj, vbs, ib, ubs, texs, samps };
       }
+      if (rt.bad) return fail(errPtr, E_OUT_OF_MEMORY, BAD_OBJECT);
 
       // Validate viewport.
       if (
@@ -2272,6 +2353,7 @@ export function attachGpuBridge(rt, opts = {}) {
       const gl = dev.gl;
       if (gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
 
+      openBatch(dev);
       gl.bindFramebuffer(gl.FRAMEBUFFER, rt.msaaFbo || rt.fbo);
       gl.disable(gl.DITHER);
       gl.disable(gl.SCISSOR_TEST);
@@ -2398,7 +2480,7 @@ export function attachGpuBridge(rt, opts = {}) {
       }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      return sent(gl, errPtr, "render pass");
+      return sent(dev, errPtr, "render pass");
     },
 
     pion_gpu_read_rgba8(devH, rtH, outPtr, capBig, errPtr) {
@@ -2413,12 +2495,14 @@ export function attachGpuBridge(rt, opts = {}) {
       const need = rt.w * rt.h * 4;
       const op = pNum(outPtr);
       sync();
+      if (rt.bad) return fail(errPtr, E_OUT_OF_MEMORY, BAD_OBJECT);
       if (!op || op < 0 || Number(capBig) < need || op + need > u8.length) {
         return fail(errPtr, E_INVALID_ARGUMENT, "output buffer is smaller than w * h * 4");
       }
       const gl = dev.gl;
       if (gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
 
+      openBatch(dev);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rt.fbo);
       gl.readBuffer(gl.COLOR_ATTACHMENT0);
       gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
@@ -2431,7 +2515,7 @@ export function attachGpuBridge(rt, opts = {}) {
         return fail(errPtr, E_OUT_OF_MEMORY, String(e && e.message ? e.message : e));
       }
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-      return glStatus(gl, errPtr, "glReadPixels");
+      return lateStatus(dev, errPtr, "glReadPixels");
     },
 
     pion_gpu_read_rgba16f(devH, rtH, outPtr, capBig, errPtr) {
@@ -2446,6 +2530,7 @@ export function attachGpuBridge(rt, opts = {}) {
       const need = rt.w * rt.h * 8;
       const op = pNum(outPtr);
       sync();
+      if (rt.bad) return fail(errPtr, E_OUT_OF_MEMORY, BAD_OBJECT);
       if (!op || op < 0 || Number(capBig) < need || op + need > u8.length) {
         return fail(errPtr, E_INVALID_ARGUMENT, "output buffer is smaller than w * h * 8");
       }
@@ -2453,6 +2538,7 @@ export function attachGpuBridge(rt, opts = {}) {
       if (gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
 
       const nElems = rt.w * rt.h * 4;
+      openBatch(dev);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, rt.fbo);
       gl.readBuffer(gl.COLOR_ATTACHMENT0);
       gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
@@ -2467,7 +2553,7 @@ export function attachGpuBridge(rt, opts = {}) {
           return fail(errPtr, E_OUT_OF_MEMORY, String(e && e.message ? e.message : e));
         }
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-        const rc = glStatus(gl, errPtr, "glReadPixels");
+        const rc = lateStatus(dev, errPtr, "glReadPixels");
         if (rc === PION_GPU_OK) {
           sync();
           u8.set(new Uint8Array(tmp16.buffer, tmp16.byteOffset, tmp16.byteLength), op);
@@ -2484,7 +2570,7 @@ export function attachGpuBridge(rt, opts = {}) {
         return fail(errPtr, E_OUT_OF_MEMORY, String(e && e.message ? e.message : e));
       }
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-      const rc = glStatus(gl, errPtr, "glReadPixels");
+      const rc = lateStatus(dev, errPtr, "glReadPixels");
       if (rc === PION_GPU_OK) {
         sync();
         for (let i = 0; i < nElems; i++) {

@@ -54,7 +54,8 @@ dev.close()
   (sampled only). Depth formats are not color formats; a render target's depth buffer comes from
   `has_depth` (GLES `DEPTH24_STENCIL8`, Metal `Depth32Float`, D3D11 `D24_UNORM_S8_UINT`) or
   `RenderTargetDesc::depth_format`. `read_rgba8` reads `Rgba8Unorm` / `Rgba8UnormSrgb` targets,
-  `read_rgba16f` `Rgba16Float` ones. On Direct3D 11, `BufferUsage::Uniform` buffers are capped at
+  `read_rgba16f` `Rgba16Float` ones; `read_rgba8_into` / `read_rgba16f_into` (v0.9.3) read into a
+  buffer of the caller, so that one serves every frame. On Direct3D 11, `BufferUsage::Uniform` buffers are capped at
   **64 KiB (65536 bytes)** (larger sizes return `Unsupported`), internally rounded up to a 16-byte
   multiple with a CPU shadow so partial `update_buffer` calls re-upload the whole cbuffer while
   preserving the caller's logical size for `ub_min_size` validation (`D3DReflect` reports cbuffer

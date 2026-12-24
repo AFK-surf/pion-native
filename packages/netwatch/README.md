@@ -52,6 +52,7 @@ fn show() -> Result[Unit, netwatch::NetwatchError] {
   `is_private`, `is_unique_local`, `is_shared` (CGNAT), `is_global`, `is_multicast`),
   `IpNet`, `Ipv6AddrFlags`, `Interface`, `LocalAddresses`, `DefaultRoute`, `HomeRouter`,
   `NetworkState`, `StateDiff`, `NetwatchError`.
+- `Interface::is_multicast()` (0.3.2) reports multicast capability across platforms with the original snapshot flag bits preserved.
 - `snapshot()` / `detailed_snapshot()` / `default_route()` / `default_route_interface()`.
 - `is_physical_interface(name) -> Option[Bool]` (0.3): tri-state physical hardware NIC check (`Some(true)`, `Some(false)`, or `None` when the platform cannot determine it).
 - `DetailedInterface` / `DetailedSnapshot` (0.3): keeps `Interface` and `NetworkState` unchanged while adding `is_physical : Option[Bool]`, `ipv4_index : Int`, and `ipv6_index : Int`.

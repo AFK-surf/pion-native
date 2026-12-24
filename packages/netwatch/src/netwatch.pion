@@ -26,6 +26,7 @@ extern "C" fn pion_netwatch_route_parse_addrs(
 ) -> Int
 extern "C" fn pion_netwatch_parse_ip_route(text : Ptr, len : Int64, name_off : Ptr, name_len : Ptr) -> Int
 extern "C" fn pion_netwatch_platform() -> Int
+extern "C" fn pion_netwatch_interface_is_multicast(flags : UInt) -> Int
 extern "C" fn pion_netwatch_is_interesting_interface(name : Ptr, len : Int64) -> Int
 extern "C" fn pion_netwatch_friendly_name(name : Ptr, len : Int64, out : Ptr, cap : Int64) -> Int64
 extern "C" fn pion_netwatch_is_physical_interface(name : Ptr, len : Int64) -> Int
@@ -63,7 +64,8 @@ pub let IFF_LOOPBACK : Int = 0x8
 pub let IFF_POINTOPOINT : Int = 0x10
 /// `IFF_RUNNING`.
 pub let IFF_RUNNING : Int = 0x40
-/// `IFF_MULTICAST` (Darwin/BSD value; Linux reports 0x1000 in its own flags word).
+/// Darwin/BSD and synthetic Windows `IFF_MULTICAST` value. Use
+/// `Interface::is_multicast` for the platform's flags word.
 pub let IFF_MULTICAST : Int = 0x8000
 
 /// Status `NetMonitor::poll_status` returns when the monitor was closed (also concurrently).
@@ -636,8 +638,8 @@ pub fn IpNet::to_string(self : IpNet) -> String {
   }
 }
 
-/// A network interface. `flags` are BSD-style interface flags (`IFF_*`); on Windows they are
-/// derived from the adapter state.
+/// A network interface. `flags` hold native POSIX interface flags or synthetic Windows flags
+/// derived from adapter state.
 pub struct Interface {
   /// The interface name (`eth0`, `en0`; the adapter GUID name on Windows).
   pub name : String
@@ -688,6 +690,11 @@ pub fn Interface::is_running(self : Interface) -> Bool {
 
 pub fn Interface::is_point_to_point(self : Interface) -> Bool {
   (self.flags & IFF_POINTOPOINT) != 0
+}
+
+/// Whether this interface supports multicast on the current platform.
+pub fn Interface::is_multicast(self : Interface) -> Bool {
+  pion_netwatch_interface_is_multicast(self.flags.to_uint()) != 0
 }
 
 /// The MAC address as `aa:bb:cc:dd:ee:ff`.

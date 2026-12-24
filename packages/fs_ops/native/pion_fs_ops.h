@@ -287,6 +287,9 @@ int32_t pion_fs_ops_watch_close(int64_t handle);
 
 // ---- Misc ------------------------------------------------------------------------------------
 int64_t pion_fs_ops_monotonic_ns(void);
+// Wall clock: nanoseconds since 1970-01-01 UTC. The system can step it either way. Times that do not
+// fit saturate at INT64_MIN / INT64_MAX. 0 when the system cannot read its clock.
+int64_t pion_fs_ops_unix_time_ns(void);
 // Human-readable message for a status code (malloc'd, free with pion_fs_ops_free).
 void *pion_fs_ops_strerror(int32_t code, int64_t *out_len);
 void pion_fs_ops_free(void *ptr);
@@ -295,6 +298,13 @@ void pion_fs_ops_free(void *ptr);
 // ---- Test hooks (C test builds only, -DPION_FS_OPS_TESTING; not part of the Pion API) -------
 // st_blocks for `bytes` of allocation, rounded up to whole 512-byte blocks (0 for bytes <= 0).
 int64_t pion_fs_ops_test_blocks_512(int64_t bytes);
+// The conversions behind pion_fs_ops_unix_time_ns, POSIX and Windows, on every platform.
+int64_t pion_fs_ops_test_unix_ns_from_timespec(int64_t sec, int64_t nsec);
+int64_t pion_fs_ops_test_unix_ns_from_filetime(uint64_t ticks);
+#if !defined(_WIN32)
+// pion_fs_ops_unix_time_ns read from another clock id.
+int64_t pion_fs_ops_test_unix_ns_of_clock(int32_t clock);
+#endif
 // Entries this thread's Darwin listings described from bulk attributes without a per-entry
 // lookup (always 0 elsewhere).
 int64_t pion_fs_ops_test_bulk_records(void);

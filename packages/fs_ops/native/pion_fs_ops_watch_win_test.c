@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "pion_fs_ops.h"
 
@@ -181,6 +182,12 @@ int main(void) {
     CHECK(pion_fs_ops_watch_poll(wh, 0, &n, &st) == NULL && st == PION_FS_OPS_E_BAD_HANDLE);
 
     CHECK_EQ(pion_fs_ops_remove(L(root), 1), 0);
+
+    // Wall clock: nanoseconds from the Unix epoch, agreeing with time() to the second.
+    int64_t before = (int64_t)time(NULL);
+    int64_t wall = pion_fs_ops_unix_time_ns();
+    int64_t after = (int64_t)time(NULL);
+    CHECK(wall / 1000000000LL >= before - 1 && wall / 1000000000LL <= after + 1);
     if (g_failures != 0) {
         fprintf(stderr, "%d of %d checks failed\n", g_failures, g_checks);
         return 1;

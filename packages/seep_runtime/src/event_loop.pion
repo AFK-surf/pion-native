@@ -98,7 +98,7 @@ enum MembershipCommand {
 
 enum HostCommand {
   DialDirect(String, Int, ImmBytes, Channel[Int])
-  AttachStream(Int, Bool, Bool, Option[ImmBytes], ImmBytes, ImmBytes, Channel[Int])
+  AttachStream(Int, Bool, Bool, Option[ImmBytes], ImmBytes, ImmBytes, Int64, Int64, Channel[Int])
   DialRelayWs(
     String,
     Bool,
@@ -145,6 +145,59 @@ pub fn SeepHostConfig::default() -> SeepHostConfig {
   }
 }
 
+///| Monotonic cumulative transport byte snapshot for `SeepHostHandle`.
+///| Counts raw wire bytes actually written to / read from peer TCP sockets (including handshake
+///| and framing, matching `wq_flush_result` consumption and `tcp_read_nb_result`, never
+///| queued-but-unsent lengths), split between direct LAN TCP and Relay streams.
+pub struct TransportTrafficStats {
+  pub lan_sent_bytes : Int64
+  pub lan_received_bytes : Int64
+  pub relay_sent_bytes : Int64
+  pub relay_received_bytes : Int64
+}
+
+struct TransportTrafficCounters {
+  mut lan_sent_bytes : Int64
+  mut lan_received_bytes : Int64
+  mut relay_sent_bytes : Int64
+  mut relay_received_bytes : Int64
+}
+
+fn transport_traffic_counters_new() -> TransportTrafficCounters {
+  TransportTrafficCounters::{
+    lan_sent_bytes: 0L,
+    lan_received_bytes: 0L,
+    relay_sent_bytes: 0L,
+    relay_received_bytes: 0L,
+  }
+}
+
+fn record_transport_sent(traffic : Mutex[TransportTrafficCounters], is_relay : Bool, bytes : Int64) -> Unit {
+  if bytes <= 0L {
+    return
+  }
+  traffic.with_lock(fn(c : TransportTrafficCounters) -> Unit {
+    if is_relay {
+      c.relay_sent_bytes = c.relay_sent_bytes + bytes
+    } else {
+      c.lan_sent_bytes = c.lan_sent_bytes + bytes
+    }
+  })
+}
+
+fn record_transport_received(traffic : Mutex[TransportTrafficCounters], is_relay : Bool, bytes : Int64) -> Unit {
+  if bytes <= 0L {
+    return
+  }
+  traffic.with_lock(fn(c : TransportTrafficCounters) -> Unit {
+    if is_relay {
+      c.relay_received_bytes = c.relay_received_bytes + bytes
+    } else {
+      c.lan_received_bytes = c.lan_received_bytes + bytes
+    }
+  })
+}
+
 struct HostPersistState {
   mut next_delta_seq : Int64
   mut deltas_since_snapshot : Int
@@ -157,6 +210,7 @@ struct HostPersistState {
   notif_queued : AtomicInt
   notif_cap_limit : Int
   membership : HostMembership
+  traffic : Mutex[TransportTrafficCounters]
 }
 
 ///| Thread-safe handle to a running single-writer `SeepHost` loop.
@@ -169,11 +223,24 @@ pub struct SeepHostHandle {
   priv waker : net::WakeHandle
   priv wakeups : AtomicInt
   priv stopped : AtomicInt
+  priv traffic : Mutex[TransportTrafficCounters]
 }
 
 ///| Total number of times `poller_wait_result` returned (for verifying 0 idle wakeups).
 pub fn SeepHostHandle::poll_wakeups(self : SeepHostHandle) -> Int {
   self.wakeups.load()
+}
+
+///| Return a monotonic snapshot of real transport bytes written to and read from LAN/Relay sockets.
+pub fn SeepHostHandle::transport_traffic_stats(self : SeepHostHandle) -> TransportTrafficStats {
+  self.traffic.with_lock(fn(c : TransportTrafficCounters) -> TransportTrafficStats {
+    TransportTrafficStats::{
+      lan_sent_bytes: c.lan_sent_bytes,
+      lan_received_bytes: c.lan_received_bytes,
+      relay_sent_bytes: c.relay_sent_bytes,
+      relay_received_bytes: c.relay_received_bytes,
+    }
+  })
 }
 
 ///| Non-blocking pop of the next `HostNotification` (returns `None` if empty).
@@ -228,7 +295,7 @@ fn drain_pending_cmds_closed(cmds : Channel[HostCommand]) -> Unit {
       Ok(Some(cmd)) =>
       match cmd {
         HostCommand::DialDirect(_, _, _, r) => r.close()
-        HostCommand::AttachStream(_, _, _, _, _, _, r) => r.close()
+        HostCommand::AttachStream(_, _, _, _, _, _, _, _, r) => r.close()
         HostCommand::DialRelayWs(_, _, _, _, _, _, _, _, _, _, r) => r.close()
         HostCommand::LocalDelta(_, r) => r.close()
         HostCommand::BlindDelta(_, r) => r.close()
@@ -317,6 +384,8 @@ pub fn SeepHostHandle::attach_relay_stream(
       fp_imm,
       stream.initial_data.to_imm(),
       stream.raw_ws_tail.to_imm(),
+      stream.wire_sent_bytes,
+      stream.wire_received_bytes,
       reply,
     ),
   ) {
@@ -792,6 +861,7 @@ struct HostStream {
   id : Int
   fd : Int
   is_ws : Bool
+  is_relay : Bool
   outer_tls : Option[tls13::TlsClient]
   ws_decoder : websocket::Decoder
   wq : net::WriteQueue
@@ -847,6 +917,7 @@ pub fn seep_host_prepare_with_notif_cap(
     waker: waker,
     wakeups: AtomicInt::new(0),
     stopped: AtomicInt::new(0),
+    traffic: Mutex::new(transport_traffic_counters_new()),
   }
   Ok((lfd, waker, cmds, handle))
 }
@@ -887,6 +958,21 @@ fn emit_notif(
 fn host_update_interest(w : World, poller : net::Poller, st : HostStream) -> Unit {
   let mask = net::interest(true, !net::wq_is_empty(st.wq))
   let _ = net::poller_mod(w, poller, st.fd, mask)
+}
+
+fn host_flush_stream(
+  w : World,
+  st : HostStream,
+  traffic : Mutex[TransportTrafficCounters],
+) -> net::FlushResult {
+  let before = net::wq_pending(st.wq)
+  let res = net::wq_flush_result(w, st.fd, st.wq)
+  let after = net::wq_pending(st.wq)
+  let written = before - after
+  if written > 0 {
+    record_transport_sent(traffic, st.is_relay, written.to_int64())
+  }
+  res
 }
 
 fn host_queue_wire_plain(st : HostStream, plain : Bytes) -> Bool {
@@ -937,7 +1023,7 @@ fn host_close_stream(
           let alert = tc.close()
           if alert.length() > 0 {
             net::wq_push_bytes(st.wq, alert)
-            let _ = net::wq_flush_result(w, st.fd, st.wq)
+            let _ = host_flush_stream(w, st, pstate.traffic)
           }
         }
         None => ()
@@ -1067,7 +1153,7 @@ fn host_process_effects(
             }
             host_close_stream(w, poller, pstate, notifs, streams, fd_to_id, id)
           } else {
-            let _ = net::wq_flush_result(w, st.fd, st.wq)
+            let _ = host_flush_stream(w, st, pstate.traffic)
             host_update_interest(w, poller, st)
           }
         }
@@ -1553,7 +1639,7 @@ fn host_drain_ws_decoder(
         websocket::Message::Ping(p) => {
           let pong = websocket::encode_frame(websocket::Frame::pong(p, Some(random_ws_mask_key())))
           if host_queue_wire_plain(st, pong) {
-            let _ = net::wq_flush_result(w, st.fd, st.wq)
+            let _ = host_flush_stream(w, st, pstate.traffic)
             host_update_interest(w, poller, st)
           }
         }
@@ -1712,6 +1798,7 @@ pub fn run_seep_host_with_config(
     notif_queued: handle.notif_queued,
     notif_cap_limit: handle.notif_cap_limit,
     membership: membership,
+    traffic: handle.traffic,
   }
   // Membership duties for the roster the engine starts with (KeyShare, notices).
   let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, [], monotonic_ms())
@@ -1780,6 +1867,7 @@ pub fn run_seep_host_with_config(
                             id: id,
                             fd: cfd,
                             is_ws: false,
+                            is_relay: false,
                             outer_tls: None,
                             ws_decoder: websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes),
                             wq: net::write_queue_new(),
@@ -1815,7 +1903,19 @@ pub fn run_seep_host_with_config(
                       Err(_) => reply.send(-1)
                     }
                   }
-                  HostCommand::AttachStream(cfd, is_ws, waiting_ready, peer_opt, init_imm, raw_ws_tail_imm, reply) => {
+                  HostCommand::AttachStream(
+                    cfd,
+                    is_ws,
+                    waiting_ready,
+                    peer_opt,
+                    init_imm,
+                    raw_ws_tail_imm,
+                    wire_sent,
+                    wire_recv,
+                    reply,
+                  ) => {
+                    record_transport_sent(handle.traffic, true, wire_sent)
+                    record_transport_received(handle.traffic, true, wire_recv)
                     let _ = tcp_set_nonblock(w, cfd, true)
                     if !net::poller_add(w, poller, cfd, net::EV_READ) {
                       tcp_close(w, cfd)
@@ -1831,6 +1931,7 @@ pub fn run_seep_host_with_config(
                         id: id,
                         fd: cfd,
                         is_ws: is_ws,
+                        is_relay: true,
                         outer_tls: None,
                         ws_decoder: websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes),
                         wq: net::write_queue_new(),
@@ -1925,6 +2026,8 @@ pub fn run_seep_host_with_config(
                     match dial_meet_ws_with_tls(w, relay_url, mreq, slot_kind, timeout_ms, trust) {
                       Err(_) => reply.send(-1)
                       Ok(rstream) => {
+                        record_transport_sent(handle.traffic, true, rstream.wire_sent_bytes)
+                        record_transport_received(handle.traffic, true, rstream.wire_received_bytes)
                         let cfd = rstream.fd
                         let _ = tcp_set_nonblock(w, cfd, true)
                         if !net::poller_add(w, poller, cfd, net::EV_READ) {
@@ -1945,6 +2048,7 @@ pub fn run_seep_host_with_config(
                             id: id,
                             fd: cfd,
                             is_ws: rstream.is_ws,
+                            is_relay: true,
                             outer_tls: rstream.outer_tls,
                             ws_decoder: ws_dec,
                             wq: net::write_queue_new(),
@@ -2201,6 +2305,7 @@ pub fn run_seep_host_with_config(
                       id: id,
                       fd: cfd,
                       is_ws: false,
+                      is_relay: false,
                       outer_tls: None,
                       ws_decoder: websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes),
                       wq: net::write_queue_new(),
@@ -2238,7 +2343,7 @@ pub fn run_seep_host_with_config(
                 if net::has_event(mask, net::EV_WRITE) {
                   match streams.get(id) {
                     Some(st) => {
-                      match net::wq_flush_result(w, st.fd, st.wq) {
+                      match host_flush_stream(w, st, handle.traffic) {
                         net::FlushResult::Flushed | net::FlushResult::WouldBlock => host_update_interest(w, poller, st)
                         net::FlushResult::Error => {
                           let effs = engine.step(seep::SeepEvent::StreamClosed(id), ev_now)
@@ -2259,6 +2364,9 @@ pub fn run_seep_host_with_config(
                       match net::tcp_read_nb_result(w, st.fd, sb, 32768) {
                         net::IoResult::Bytes(_) => {
                           let raw = sb.to_string().to_bytes()
+                          if raw.length() > 0 {
+                            record_transport_received(handle.traffic, st.is_relay, raw.length().to_int64())
+                          }
                           match st.outer_tls {
                             Some(tc) =>
                             match tc.feed(raw) {
@@ -2269,7 +2377,7 @@ pub fn run_seep_host_with_config(
                                   match outs[oi] {
                                     tls13::Output::Send(rec) => {
                                       net::wq_push_bytes(st.wq, rec)
-                                      let _ = net::wq_flush_result(w, st.fd, st.wq)
+                                      let _ = host_flush_stream(w, st, handle.traffic)
                                       host_update_interest(w, poller, st)
                                     }
                                     tls13::Output::AppData(plain) =>
@@ -2296,7 +2404,7 @@ pub fn run_seep_host_with_config(
                               Err(fail) => {
                                 if fail.alert.length() > 0 {
                                   net::wq_push_bytes(st.wq, fail.alert)
-                                  let _ = net::wq_flush_result(w, st.fd, st.wq)
+                                  let _ = host_flush_stream(w, st, handle.traffic)
                                 }
                                 let effs = engine.step(seep::SeepEvent::StreamClosed(id), ev_now)
                                 let _ = host_process_effects(
@@ -2353,7 +2461,7 @@ pub fn run_seep_host_with_config(
             let ka = Bytes::new(1)
             ka[0] = seep::meet_keepalive_byte
             if host_queue_payload(st, ka) {
-              let _ = net::wq_flush_result(w, st.fd, st.wq)
+              let _ = host_flush_stream(w, st, handle.traffic)
               host_update_interest(w, poller, st)
             }
             st.next_keepalive_ms = after + seep::meet_keepalive_ms

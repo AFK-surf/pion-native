@@ -859,3 +859,296 @@ test "drain_trailing_ws_messages propagates Pong send failure deterministically"
     _ => panic("expected injected Pong write failure to propagate")
   }
 }
+
+struct CountingMemBlindStore {
+  objects : Map[String, Bytes]
+  mut blob_gets : Int
+  mut writer_gets : Int
+}
+
+impl seep::BlindStore for CountingMemBlindStore {
+  fn list(
+    self : CountingMemBlindStore,
+    prefix : String,
+    cursor : Option[String],
+    limit : Int,
+  ) -> Result[seep::BlindPage, seep::SeepError] {
+    let all : Array[String] = []
+    for k in self.objects.keys() {
+      if k.starts_with(prefix) {
+        all.push(k)
+      }
+    }
+    all.sort()
+    Ok(slice_list_page(all, prefix, cursor, limit))
+  }
+
+  fn get(self : CountingMemBlindStore, name : String) -> Result[Option[Bytes], seep::SeepError] {
+    if name.contains("/b/") || name.starts_with("b/") {
+      self.blob_gets = self.blob_gets + 1
+    } else if name.contains("/w/") || name.starts_with("w/") {
+      self.writer_gets = self.writer_gets + 1
+    }
+    Ok(self.objects.get(name))
+  }
+
+  fn create(
+    self : CountingMemBlindStore,
+    name : String,
+    data : Bytes,
+  ) -> Result[seep::BlindCreate, seep::SeepError] {
+    if self.objects.get(name).is_some() {
+      return Ok(seep::BlindCreate::Exists)
+    }
+    self.objects.set(name, data)
+    Ok(seep::BlindCreate::Created)
+  }
+
+  fn delete(self : CountingMemBlindStore, name : String) -> Result[Unit, seep::SeepError] {
+    self.objects.remove(name)
+    Ok(())
+  }
+}
+
+test "transport traffic counters ignore queued bytes and split LAN vs Relay" {
+  let traffic = Mutex::new(transport_traffic_counters_new())
+  let st = HostStream::{
+    id: 1,
+    fd: -1,
+    is_ws: false,
+    is_relay: false,
+    outer_tls: None,
+    ws_decoder: websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes),
+    wq: net::write_queue_new(),
+    waiting_ready: false,
+    next_keepalive_ms: 0L,
+    expected_peer: None,
+    authenticated_peer: None,
+    was_synchronized: false,
+    reported_control: false,
+  }
+  expect(host_queue_payload(st, "queued-only-not-flushed".to_bytes()), "queue payload")
+  expect(net::wq_pending(st.wq) == 23, "write queue holds 23 pending bytes")
+  let snap0 = traffic.with_lock(fn(c : TransportTrafficCounters) -> TransportTrafficStats {
+    TransportTrafficStats::{
+      lan_sent_bytes: c.lan_sent_bytes,
+      lan_received_bytes: c.lan_received_bytes,
+      relay_sent_bytes: c.relay_sent_bytes,
+      relay_received_bytes: c.relay_received_bytes,
+    }
+  })
+  expect(
+    snap0.lan_sent_bytes == 0L && snap0.lan_received_bytes == 0L &&
+    snap0.relay_sent_bytes == 0L && snap0.relay_received_bytes == 0L,
+    "enqueueing into write queue must never inflate sent_bytes",
+  )
+  record_transport_sent(traffic, false, 128L)
+  record_transport_received(traffic, false, 256L)
+  record_transport_sent(traffic, true, 512L)
+  record_transport_received(traffic, true, 1024L)
+  let snap1 = traffic.with_lock(fn(c : TransportTrafficCounters) -> TransportTrafficStats {
+    TransportTrafficStats::{
+      lan_sent_bytes: c.lan_sent_bytes,
+      lan_received_bytes: c.lan_received_bytes,
+      relay_sent_bytes: c.relay_sent_bytes,
+      relay_received_bytes: c.relay_received_bytes,
+    }
+  })
+  expect(snap1.lan_sent_bytes == 128L && snap1.lan_received_bytes == 256L, "LAN counters mismatch")
+  expect(snap1.relay_sent_bytes == 512L && snap1.relay_received_bytes == 1024L, "Relay counters mismatch")
+}
+
+test "seep d5074c5a BlindReplica blob_available, missing_blobs, BlindBlobVerifier, and b/ Exists zero-readback" {
+  let domain = test_domain()
+  let rand32 = fn() -> Bytes {
+    match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
+  }
+  let id_a = make_identity(domain)
+  let epoch_key = rand32()
+  let roster = match seep::SignedRoster::create(domain, rand32(), id_a, epoch_key, rand32(), rand32()) {
+    Ok(r) => r
+    Err(_) => panic("roster")
+  }
+  let keys = match seep::BlindKeys::new(
+    domain,
+    roster.epoch_id(),
+    seep::EpochKeys::from_rw(roster.group_id(), epoch_key),
+  ) {
+    Ok(k) => k
+    Err(_) => panic("keys")
+  }
+  let rep_seed = match seep::BlindReplica::new(keys, roster, id_a) { Ok(r) => r; Err(_) => panic("rep_seed") }
+  let rep_a = match seep::BlindReplica::new(keys, roster, id_a) { Ok(r) => r; Err(_) => panic("rep_a") }
+  let rep_b = match seep::BlindReplica::new(keys, roster, id_a) { Ok(r) => r; Err(_) => panic("rep_b") }
+
+  let blob_bytes = "verified-attachment-payload-bytes".to_bytes()
+  let digest = crypto::blake3(blob_bytes)
+  let manifest = match dstate_sync::BlobManifest::new(digest, blob_bytes.length().to_int64(), seep::chunk_size, [digest]) {
+    Ok(m) => m
+    Err(_) => panic("manifest")
+  }
+  let bref = match manifest.blob_ref() { Ok(br) => br; Err(_) => panic("blob_ref") }
+  let load_manifest = fn(_d : Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError] { Ok(manifest) }
+  let load_pack = fn(_d : Bytes, p : Int) -> Result[seep::BlindPack, seep::SeepError] {
+    keys.seal_pack(manifest, p, [blob_bytes])
+  }
+
+  let store = CountingMemBlindStore::{ objects: Map::new(), blob_gets: 0, writer_gets: 0 }
+  let sync_store = dstate_sync::SyncStore::new()
+  let actor = id_a.device_card().actor_id()
+  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L, 1L, actor)
+  let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1001L, 2L, actor)
+  let _ = sync_store.apply_local_entity("note/blob", dstate_sync::EntityLifecycle::live(c1))
+  let _ = sync_store.apply_local_cell(
+    dstate_sync::Cell::new("note/blob", "file", c1, c2, dstate_sync::CellValue::BlobRef(bref)),
+  )
+  let n0 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("n0") }
+  expect(
+    drive_blind_replica(rep_seed, store, [seep::BlindEvent::Publish(sync_store, n0, rand32())], load_manifest, load_pack).is_ok(),
+    "seed blob upload",
+  )
+
+  // 1. Streaming BlindBlobVerifier -> VerifiedBlob -> confirm_verified_blob -> blob_available / missing_blobs
+  expect(!rep_b.blob_available(digest), "blob should not be available initially")
+  let miss1 = rep_b.missing_blobs([digest, digest])
+  expect(miss1.length() == 1 && miss1[0] == digest, "missing_blobs should deduplicate and report missing digest")
+
+  let manifest_bytes = match store.objects.get(keys.blob_manifest_path(digest)) {
+    Some(b) => b
+    None => panic("missing seeded manifest in store")
+  }
+  let pack_path = match keys.blob_pack_path(digest, 0) {
+    Ok(p) => p
+    Err(_) => panic("blob_pack_path")
+  }
+  let pack_bytes = match store.objects.get(pack_path) {
+    Some(b) => b
+    None => panic("missing seeded pack in store")
+  }
+  let verifier = match rep_b.begin_blob_verify(digest, manifest_bytes) {
+    Ok(v) => v
+    Err(_) => panic("begin_blob_verify")
+  }
+  expect(verifier.pack_count() == 1 && !verifier.is_complete(), "verifier pack_count == 1")
+  let opened_chunks = match verifier.verify_pack(0, pack_bytes) {
+    Ok(cs) => cs
+    Err(_) => panic("verify_pack")
+  }
+  expect(opened_chunks.length() == 1 && opened_chunks[0] == blob_bytes, "verified pack chunk mismatch")
+  expect(verifier.is_complete(), "verifier complete after pack 0")
+  let verified = match verifier.finish() { Ok(v) => v; Err(_) => panic("verifier.finish") }
+  expect(verified.digest() == digest, "verified digest mismatch")
+  expect(rep_b.confirm_verified_blob(verified).is_ok(), "confirm_verified_blob")
+  expect(rep_b.blob_available(digest), "blob should now be available")
+  expect(rep_b.missing_blobs([digest]).length() == 0, "missing_blobs should now be empty")
+
+  // 2. Content-addressed b/... Exists must NOT trigger a redundant GET readback,
+  //    while w/... segment Exists MUST still trigger a GET fork check.
+  store.blob_gets = 0
+  store.writer_gets = 0
+  let n1 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("n1") }
+  expect(
+    drive_blind_replica(rep_a, store, [seep::BlindEvent::Publish(sync_store, n1, rand32())], load_manifest, load_pack).is_ok(),
+    "publish with pre-existing b/... objects",
+  )
+  expect(store.blob_gets == 0, "b/... Exists must trigger 0 GET readbacks, got " + store.blob_gets.to_string())
+  expect(rep_a.blob_available(digest), "rep_a marks blob available after Exists without GET")
+
+  // Now plant a colliding w/... segment at gen=1, seq=1 -> Publish MUST trigger GET on w/...
+  let seg_path = match keys.segment_path(id_a.device_card().fingerprint(), 1L, 1L) {
+    Ok(p) => p
+    Err(_) => panic("seg_path")
+  }
+  store.objects.set(seg_path, "conflicting-segment".to_bytes())
+  let n2 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("n2") }
+  let out = match drive_blind_replica_detailed(
+    rep_a,
+    store,
+    [seep::BlindEvent::Publish(sync_store, n2, rand32())],
+    load_manifest,
+    load_pack,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("publish with w/... conflict: " + e.to_string())
+  }
+  expect(store.writer_gets == 1, "w/... Exists must preserve GET fork check, got " + store.writer_gets.to_string())
+  expect(
+    out.faults.length() == 1 && out.faults[0] == seep::SeepError::BlindRescanRequired,
+    "w/... corrupt conflict must report BlindRescanRequired",
+  )
+}
+
+test "webdav scan item sort order and blob path helper" {
+  let items = [
+    WebDavScanItem::{ sort_key: "r/a0", path: "r/a0", is_dir: false },
+    WebDavScanItem::{ sort_key: "r/a/", path: "r/a", is_dir: true },
+    WebDavScanItem::{ sort_key: "r/a.txt", path: "r/a.txt", is_dir: false },
+    WebDavScanItem::{ sort_key: "r/a-b", path: "r/a-b", is_dir: false },
+    WebDavScanItem::{ sort_key: "r/a-/", path: "r/a-", is_dir: true },
+  ]
+  sort_webdav_scan_items(items)
+  expect(items[0].sort_key == "r/a-/", "expected r/a-/ first, got " + items[0].sort_key)
+  expect(items[1].sort_key == "r/a-b", "expected r/a-b second, got " + items[1].sort_key)
+  expect(items[2].sort_key == "r/a.txt", "expected r/a.txt third, got " + items[2].sort_key)
+  expect(items[3].sort_key == "r/a/", "expected r/a/ fourth, got " + items[3].sort_key)
+  expect(items[4].sort_key == "r/a0", "expected r/a0 fifth, got " + items[4].sort_key)
+  expect(is_seep_blob_object_path("b/deadbeef/pack/0"), "b/ prefix is blob path")
+  expect(is_seep_blob_object_path("g/group1/b/deadbeef/manifest"), "/b/ segment is blob path")
+  expect(!is_seep_blob_object_path("w/writer/1/000001"), "w/ is not blob path")
+  expect(!is_seep_blob_object_path("mv/diff"), "mv/diff is not blob path")
+}
+
+test "http hop zero-byte dead pooled fd does not inflate request_count or retry_count" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen dead-pool server")
+  let port = tcp_local_port(w, lfd)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd)
+          if cfd >= 0 {
+            let _ = tcp_read(w, cfd, 4096)
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            let _ = tcp_write(w, cfd, resp)
+            tcp_close(w, cfd)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let hop = HttpHop::new(HttpHopPolicy::local_http())
+          // Seed pool with an already-dead fd (-1) so the first write fails with 0 bytes written.
+          let pool_key = "http://127.0.0.1:" + port.to_string()
+          hop.pool.set(pool_key, PooledConn::{ conn: TransportConn::Plain(-1), leftover: Bytes::new(0) })
+          let resp = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: pool_key + "/ping",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("dead-pool reconnect failed: " + e.to_string())
+          }
+          expect(resp.status == 200 && resp.body == "ok".to_bytes(), "expected 200 ok")
+          let st = hop.traffic_stats()
+          expect(st.request_count == 1L, "expected request_count == 1, got " + st.request_count.to_string())
+          expect(st.retry_count == 0L, "expected retry_count == 0, got " + st.retry_count.to_string())
+          expect(st.body_received_bytes == 2L, "expected body_received_bytes == 2")
+          hop.close(w)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "dead-pool test did not complete")
+}

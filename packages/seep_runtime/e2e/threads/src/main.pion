@@ -314,6 +314,18 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
             stb.has_blob_chunk(man.digest, 2),
             "Node B did not receive all 3 blob chunks",
           )
+          let stats_a = handle_a.transport_traffic_stats()
+          let stats_b = handle_b.transport_traffic_stats()
+          expect(
+            stats_a.lan_sent_bytes >= 540000L && stats_a.lan_received_bytes > 0L &&
+            stats_a.relay_sent_bytes == 0L && stats_a.relay_received_bytes == 0L,
+            "E2E-1 LAN stats_a mismatch",
+          )
+          expect(
+            stats_b.lan_received_bytes >= 540000L && stats_b.lan_sent_bytes > 0L &&
+            stats_b.relay_sent_bytes == 0L && stats_b.relay_received_bytes == 0L,
+            "E2E-1 LAN stats_b mismatch",
+          )
           handle_a.stop(w)
           handle_b.stop(w)
         }
@@ -524,6 +536,18 @@ fn test_relay_tcp_and_ws(w : World) -> Unit {
                   expect(sa_final.live_entity_count() == 4 && sb_final.live_entity_count() == 4, "expected 4 merged entities across TCP+WS relay")
                   expect(sa_final.canonical_projection() == sb_final.canonical_projection(), "TCP+WS relay projections mismatch")
                   let _ = sid_ws
+                  let rstats_a = ha.transport_traffic_stats()
+                  let rstats_b = hb.transport_traffic_stats()
+                  expect(
+                    rstats_a.relay_sent_bytes > 0L && rstats_a.relay_received_bytes > 0L &&
+                    rstats_a.lan_sent_bytes == 0L && rstats_a.lan_received_bytes == 0L,
+                    "E2E-2 Relay stats_a mismatch",
+                  )
+                  expect(
+                    rstats_b.relay_sent_bytes > 0L && rstats_b.relay_received_bytes > 0L &&
+                    rstats_b.lan_sent_bytes == 0L && rstats_b.lan_received_bytes == 0L,
+                    "E2E-2 Relay stats_b mismatch",
+                  )
                   ha.stop(w)
                   hb.stop(w)
                 }
@@ -1003,7 +1027,9 @@ fn exercise_blind_backend[S : seep::BlindStore](
     Err(e) => panic(label + " conflict pub: " + e.to_string())
   }
   expect(conflict_out.faults.length() >= 1, label + " expected unswallowed Fault on corrupt conflict object")
+  expect(conflict_out.faults[0] == seep::SeepError::BlindRescanRequired, label + " expected BlindRescanRequired on corrupt conflict object")
   expect(conflict_out.max_live_queue_len <= 4, label + " expected bounded queue memory")
+  expect(rep_a.abandon_unreachable_generation(st_a2).is_ok(), label + " abandon unreachable generation after corrupt conflict")
   expect(rep_a.generation() == 2L, label + " expected conflict generation bump to 2")
 
   // 5. GC safe reclamation (I1-I5): observe initial live blob, then observe deleted state, sweep after grace
@@ -4591,6 +4617,1182 @@ fn test_share_link_first_block(w : World) -> Unit {
   io_println(w, "ok   E2E-22: bearer link discovers signed offer and downloads its first block via meet relay")
 }
 
+// ---------------------------------------------------------------------------------------------
+// E2E 23: WebDAV bounded directory list snapshot cache, early-stop probe, and zero-temp-GET MOVE
+// ---------------------------------------------------------------------------------------------
+
+fn dav_propfind_xml(dir_href : String, child_dirs : Array[String], child_files : Array[String]) -> Bytes {
+  let sb = StringBuilder::with_capacity(512)
+  sb.write_string("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\">")
+  sb.write_string("<d:response><d:href>")
+  sb.write_string(xml_escape(dir_href))
+  sb.write_string("</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
+  let mut di = 0
+  while di < child_dirs.length() {
+    sb.write_string("<d:response><d:href>")
+    sb.write_string(xml_escape(child_dirs[di]))
+    sb.write_string("</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
+    di = di + 1
+  }
+  let mut fi = 0
+  while fi < child_files.length() {
+    sb.write_string("<d:response><d:href>")
+    sb.write_string(xml_escape(child_files[fi]))
+    sb.write_string("</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
+    fi = fi + 1
+  }
+  sb.write_string("</d:multistatus>")
+  sb.to_string().to_bytes()
+}
+
+fn run_sync_opt_mock_server(
+  w : World,
+  lfd : Int,
+  stop_flag : AtomicInt,
+  propfind_total : AtomicInt,
+  propfind_rb : AtomicInt,
+  propfind_lex2_zskip : AtomicInt,
+  temp_get_count : AtomicInt,
+  temp_delete_count : AtomicInt,
+  s3_put_503_once : AtomicInt,
+  s3_get_503_once : AtomicInt,
+) -> Unit {
+  let _ = tcp_set_nonblock(w, lfd, true)
+  let files : Map[String, Bytes] = Map::new()
+  // Seed WebDAV tree: w/a/1/{s1,s2,s3}, w/b/1/s1, r/a/{f1,f2}, r/b/f3, p1/f1, p2/f1, p3/f1, cap/{f1,f2,f3}
+  files.set("/dav/w/a/1/s1", "seg-a1".to_bytes())
+  files.set("/dav/w/a/1/s2", "seg-a2".to_bytes())
+  files.set("/dav/w/a/1/s3", "seg-a3".to_bytes())
+  files.set("/dav/w/b/1/s1", "seg-b1".to_bytes())
+  files.set("/dav/r/a/f1", "r1".to_bytes())
+  files.set("/dav/r/a/f2", "r2".to_bytes())
+  files.set("/dav/r/b/f3", "r3".to_bytes())
+  // Lexicographic early-stop test trees:
+  // lex1: mixed direct files + earlier subdirectory (`lex1/a/f` < `lex1/y` < `lex1/z`)
+  files.set("/dav/lex1/y", "ly".to_bytes())
+  files.set("/dav/lex1/z", "lz".to_bytes())
+  files.set("/dav/lex1/a/f", "laf".to_bytes())
+  // lex2: tricky ASCII ordering (`a-/x` < `a-b` < `a.txt` < `a/f` < `a0` < `z_skip/q`)
+  files.set("/dav/lex2/a-b", "l1".to_bytes())
+  files.set("/dav/lex2/a.txt", "l2".to_bytes())
+  files.set("/dav/lex2/a-/x", "l3".to_bytes())
+  files.set("/dav/lex2/a/f", "l4".to_bytes())
+  files.set("/dav/lex2/a0", "l5".to_bytes())
+  files.set("/dav/lex2/z_skip/q", "l6".to_bytes())
+  files.set("/dav/delchk/x", "dx".to_bytes())
+  files.set("/dav/p1/f1", "p1".to_bytes())
+  files.set("/dav/p2/f1", "p2".to_bytes())
+  files.set("/dav/p3/f1", "p3".to_bytes())
+  files.set("/dav/cap/f1", "c1".to_bytes())
+  files.set("/dav/cap/f2", "c2".to_bytes())
+  files.set("/dav/cap/f3", "c3".to_bytes())
+  files.set("/dav/mv/diff", "other-writer-bytes".to_bytes())
+  files.set("/dav/b/tampered/pack/0", "corrupt-blob-bytes".to_bytes())
+  // Seed S3 objects
+  let s3_objs : Map[String, Bytes] = Map::new()
+  s3_objs.set("exists-key", "already-there".to_bytes())
+
+  while stop_flag.load() == 0 {
+    match net::tcp_accept_nb_result(w, lfd) {
+      net::AcceptResult::Accepted(cfd) => {
+        let _ = tcp_set_nonblock(w, cfd, false)
+        let conn = http::new_conn(cfd)
+        while stop_flag.load() == 0 {
+          let req = match http::conn_read_request(w, conn) {
+            Ok(Some(r)) => r
+            _ => break
+          }
+          let dest_hdr = match http::header(req, "destination") { Some(v) => v; None => "" }
+          let if_none_match = match http::header(req, "if-none-match") { Some(v) => v; None => "" }
+          let body = req.body.to_bytes()
+          let path = req.path
+          let query = req.query
+
+          if path.starts_with("/dav/") {
+            if req.method == "MKCOL" {
+              let resp = build_http_resp(201, "Created", [], Bytes::new(0))
+              let _ = tcp_write(w, cfd, bytes_to_str(resp))
+            } else if req.method == "PROPFIND" {
+              let _ = propfind_total.fetch_add(1)
+              let norm = if path.ends_with("/") { path } else { path + "/" }
+              if norm == "/dav/r/b/" {
+                let _ = propfind_rb.fetch_add(1)
+              }
+              if norm == "/dav/lex2/z_skip/" {
+                let _ = propfind_lex2_zskip.fetch_add(1)
+              }
+              if norm == "/dav/trunc207/" {
+                // 207 response truncated after 17 body bytes (declared Content-Length: 100)
+                let raw = "HTTP/1.1 207 Multi-Status\r\nContent-Length: 100\r\nConnection: close\r\n\r\n<d:multistatus/>x"
+                let _ = tcp_write(w, cfd, raw)
+                break
+              } else if norm == "/dav/trunc/" {
+                // 6 total responses (1 dir + 5 files) triggers server_item_limit: Some(6)
+                let xml = dav_propfind_xml(
+                  norm,
+                  [],
+                  ["/dav/trunc/f1", "/dav/trunc/f2", "/dav/trunc/f3", "/dav/trunc/f4", "/dav/trunc/f5"],
+                )
+                let resp = build_http_resp(207, "Multi-Status", [("Content-Type", "application/xml")], xml)
+                let _ = tcp_write(w, cfd, bytes_to_str(resp))
+              } else {
+                // Collect immediate child dirs and child files under `norm`
+                let cdirs_map : Map[String, Bool] = Map::new()
+                let cdirs : Array[String] = []
+                let cfiles : Array[String] = []
+                for k in files.keys() {
+                  if k.starts_with(norm) {
+                    let rest = k.slice(norm.length(), k.length())
+                    let mut slash = -1
+                    let mut si = 0
+                    while si < rest.length() {
+                      if rest.code_unit_at(si) == 47 {
+                        slash = si
+                        break
+                      }
+                      si = si + 1
+                    }
+                    if slash < 0 {
+                      cfiles.push(k)
+                    } else {
+                      let sub = norm + rest.slice(0, slash + 1)
+                      if cdirs_map.get(sub).is_none() {
+                        cdirs_map.set(sub, true)
+                        cdirs.push(sub)
+                      }
+                    }
+                  }
+                }
+                cdirs.sort()
+                cfiles.sort()
+                let xml = dav_propfind_xml(norm, cdirs, cfiles)
+                let resp = build_http_resp(207, "Multi-Status", [("Content-Type", "application/xml")], xml)
+                let _ = tcp_write(w, cfd, bytes_to_str(resp))
+              }
+            } else if req.method == "PUT" {
+              files.set(path, body)
+              let resp = build_http_resp(201, "Created", [], Bytes::new(0))
+              let _ = tcp_write(w, cfd, bytes_to_str(resp))
+            } else if req.method == "MOVE" {
+              // Extract destination path after host:port
+              let mut dest_path = dest_hdr
+              let mut di = 0
+              let mut slashes = 0
+              while di < dest_hdr.length() {
+                if dest_hdr.code_unit_at(di) == 47 {
+                  slashes = slashes + 1
+                  if slashes == 3 {
+                    dest_path = dest_hdr.slice(di, dest_hdr.length())
+                    break
+                  }
+                }
+                di = di + 1
+              }
+              if dest_path == "/dav/mv/same" {
+                // Commit MOVE then drop connection before sending HTTP response!
+                match files.get(path) {
+                  Some(b) => {
+                    files.set(dest_path, b)
+                    files.remove(path)
+                  }
+                  None => ()
+                }
+                break
+              } else if dest_path == "/dav/mv/diff" || dest_path == "/dav/b/tampered/pack/0" {
+                // Destination already has different bytes; drop connection before response!
+                break
+              } else if dest_path == "/dav/mv/missing" || dest_path == "/dav/mv/get500" {
+                // MOVE never happened; drop connection before response!
+                break
+              } else {
+                if files.get(dest_path).is_some() {
+                  let err_xml = "<error>precondition-failed</error>".to_bytes()
+                  let resp = build_http_resp(412, "Precondition Failed", [], err_xml)
+                  let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                } else {
+                  match files.get(path) {
+                    Some(b) => {
+                      files.set(dest_path, b)
+                      files.remove(path)
+                      let resp = build_http_resp(201, "Created", [], Bytes::new(0))
+                      let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                    }
+                    None => {
+                      let resp = build_http_resp(404, "Not Found", [], Bytes::new(0))
+                      let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                    }
+                  }
+                }
+              }
+            } else if req.method == "GET" {
+              if path.starts_with("/dav/tmp/") {
+                let _ = temp_get_count.fetch_add(1)
+              }
+              if path == "/dav/mv/get500" {
+                let resp = build_http_resp(500, "Internal Server Error", [], "boom".to_bytes())
+                let _ = tcp_write(w, cfd, bytes_to_str(resp))
+              } else {
+                match files.get(path) {
+                  Some(b) => {
+                    let resp = build_http_resp(200, "OK", [], b)
+                    let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                  }
+                  None => {
+                    let resp = build_http_resp(404, "Not Found", [], "not-found".to_bytes())
+                    let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                  }
+                }
+              }
+            } else if req.method == "DELETE" {
+              if path.starts_with("/dav/tmp/") {
+                let _ = temp_delete_count.fetch_add(1)
+              }
+              files.remove(path)
+              if path == "/dav/delchk/x" {
+                // Server deleted the object, then dropped the connection before responding!
+                break
+              }
+              let resp = build_http_resp(204, "No Content", [], Bytes::new(0))
+              let _ = tcp_write(w, cfd, bytes_to_str(resp))
+            } else {
+              let resp = build_http_resp(405, "Method Not Allowed", [], Bytes::new(0))
+              let _ = tcp_write(w, cfd, bytes_to_str(resp))
+            }
+          } else if path.starts_with("/s3/") {
+            // Path format: /s3/<bucket>/<key> or /s3/<bucket>?list-type=2&prefix=...
+            let rest = path.slice(4, path.length())
+            let mut key = ""
+            let mut si = 0
+            while si < rest.length() {
+              if rest.code_unit_at(si) == 47 {
+                key = rest.slice(si + 1, rest.length())
+                break
+              }
+              si = si + 1
+            }
+            if req.method == "GET" && query.contains("list-type=2") {
+              let pref = match extract_query_param(query, "prefix") {
+                Some(p) => url_decode_simple(p)
+                None => ""
+              }
+              let ks : Array[String] = []
+              for k in s3_objs.keys() {
+                if k.starts_with(pref) {
+                  ks.push(k)
+                }
+              }
+              ks.sort()
+              let sb = StringBuilder::with_capacity(256)
+              sb.write_string("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>")
+              let mut ki = 0
+              while ki < ks.length() {
+                sb.write_string("<Contents><Key>")
+                sb.write_string(xml_escape(ks[ki]))
+                sb.write_string("</Key><Size>10</Size></Contents>")
+                ki = ki + 1
+              }
+              sb.write_string("</ListBucketResult>")
+              let resp = build_http_resp(200, "OK", [("Content-Type", "application/xml")], sb.to_string().to_bytes())
+              let _ = tcp_write(w, cfd, bytes_to_str(resp))
+            } else if req.method == "PUT" {
+              if key == "conflict-key" {
+                let resp = build_http_resp(409, "Conflict", [], "<Error>Conflict</Error>".to_bytes())
+                let _ = tcp_write(w, cfd, bytes_to_str(resp))
+              } else if key == "retry-put" && s3_put_503_once.fetch_add(1) == 0 {
+                let resp = build_http_resp(503, "Service Unavailable", [("Retry-After", "0")], "busy-put".to_bytes())
+                let _ = tcp_write(w, cfd, bytes_to_str(resp))
+              } else if if_none_match == "*" && s3_objs.get(key).is_some() {
+                let resp = build_http_resp(412, "Precondition Failed", [], "<Error>Exists</Error>".to_bytes())
+                let _ = tcp_write(w, cfd, bytes_to_str(resp))
+              } else {
+                s3_objs.set(key, body)
+                let resp = build_http_resp(200, "OK", [("ETag", "\"ok\"")], Bytes::new(0))
+                let _ = tcp_write(w, cfd, bytes_to_str(resp))
+              }
+            } else if req.method == "GET" {
+              if key == "trunc-200" {
+                // 200 OK declaring Content-Length: 10, sending only 3 bytes then closing!
+                let raw = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc"
+                let _ = tcp_write(w, cfd, raw)
+                break
+              } else if key == "retry-put" && s3_get_503_once.fetch_add(1) == 0 {
+                let resp = build_http_resp(503, "Service Unavailable", [("Retry-After", "0")], "busy-get".to_bytes())
+                let _ = tcp_write(w, cfd, bytes_to_str(resp))
+              } else {
+                match s3_objs.get(key) {
+                  Some(b) => {
+                    let resp = build_http_resp(200, "OK", [("ETag", "\"ok\"")], b)
+                    let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                  }
+                  None => {
+                    let resp = build_http_resp(404, "Not Found", [], "<Error>NoSuchKey</Error>".to_bytes())
+                    let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                  }
+                }
+              }
+            } else {
+              let resp = build_http_resp(405, "Method Not Allowed", [], Bytes::new(0))
+              let _ = tcp_write(w, cfd, bytes_to_str(resp))
+            }
+          } else if path == "/overcap" {
+            let raw = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\nxyz"
+            let _ = tcp_write(w, cfd, raw)
+            break
+          } else {
+            let resp = build_http_resp(404, "Not Found", [], Bytes::new(0))
+            let _ = tcp_write(w, cfd, bytes_to_str(resp))
+          }
+        }
+        tcp_close(w, cfd)
+      }
+      net::AcceptResult::WouldBlock => sleep_ms(w, 5)
+      net::AcceptResult::Error => break
+    }
+  }
+  tcp_close(w, lfd)
+}
+
+fn test_webdav_list_cache_move_and_traffic_stats(w : World) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "sync opt mock listen")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let propfind_total = AtomicInt::new(0)
+  let propfind_rb = AtomicInt::new(0)
+  let propfind_lex2_zskip = AtomicInt::new(0)
+  let temp_get_count = AtomicInt::new(0)
+  let temp_delete_count = AtomicInt::new(0)
+  let s3_put_503_once = AtomicInt::new(0)
+  let s3_get_503_once = AtomicInt::new(0)
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          run_sync_opt_mock_server(
+            w,
+            lfd,
+            stop_flag,
+            propfind_total,
+            propfind_rb,
+            propfind_lex2_zskip,
+            temp_get_count,
+            temp_delete_count,
+            s3_put_503_once,
+            s3_get_503_once,
+          )
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let base = "http://127.0.0.1:" + port.to_string()
+          let hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::local_http())
+          let dav_cfg = seep_webdav::WebDavConfig::new(
+            base + "/dav/",
+            seep_webdav::WebDavAuth::Basic("lin@example.com", "example-pass"),
+          ).with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+          let dav_limits = seep_webdav::PropfindLimits::{
+            ..seep_webdav::PropfindLimits::default(),
+            server_item_limit: Some(6),
+          }
+          let dav = seep_runtime::WebDavBlindStore::new(w, hop, dav_cfg).with_limits(dav_limits)
+
+          // 1. Pagination + sub-prefix reuse: single tree scan on `w/`, zero extra PROPFINDs!
+          let p1 = match dav.list("w/", None, 2) { Ok(p) => p; Err(e) => panic("w/ p1: " + e.to_string()) }
+          expect(p1.names.length() == 2 && p1.next.is_some(), "w/ p1 should have 2 items + cursor")
+          let pf_after_w = propfind_total.load()
+          expect(pf_after_w > 0, "initial w/ scan should issue PROPFIND")
+          let p2 = match dav.list("w/", p1.next, 2) { Ok(p) => p; Err(e) => panic("w/ p2: " + e.to_string()) }
+          expect(p2.names.length() == 2 && p2.next.is_none(), "w/ p2 should have remaining 2 items")
+          expect(propfind_total.load() == pf_after_w, "paginated w/ continuation must issue 0 extra PROPFINDs")
+
+          let sub_a = match dav.list("w/a/1/", None, 10) { Ok(p) => p; Err(e) => panic("w/a/1/: " + e.to_string()) }
+          expect(sub_a.names.length() == 3, "sub-prefix w/a/1/ should return 3 files")
+          let sub_b = match dav.list("w/b/1/", None, 10) { Ok(p) => p; Err(e) => panic("w/b/1/: " + e.to_string()) }
+          expect(sub_b.names.length() == 1, "sub-prefix w/b/1/ should return 1 file")
+          expect(propfind_total.load() == pf_after_w, "sub-prefix queries must issue 0 extra PROPFINDs")
+
+          // 2. Mutation (`create` / `delete`) and explicit `invalidate_list_cache()` immediately invalidate!
+          expect(dav.create("w/a/1/s4", "seg-a4".to_bytes()) == Ok(seep::BlindCreate::Created), "create w/a/1/s4")
+          let sub_a2 = match dav.list("w/a/1/", None, 10) { Ok(p) => p; Err(e) => panic("w/a/1/ after create: " + e.to_string()) }
+          expect(sub_a2.names.length() == 4, "list after create must see newly created s4")
+          let pf_after_create = propfind_total.load()
+          expect(pf_after_create == pf_after_w + 1, "single-dir re-list after create should issue 1 PROPFIND")
+
+          expect(dav.delete("w/a/1/s4").is_ok(), "delete w/a/1/s4")
+          let sub_a3 = match dav.list("w/a/1/", None, 10) { Ok(p) => p; Err(e) => panic("w/a/1/ after delete: " + e.to_string()) }
+          expect(sub_a3.names.length() == 3, "list after delete must see s4 removed")
+          let pf_after_delete = propfind_total.load()
+          expect(pf_after_delete == pf_after_create + 1, "single-dir re-list after delete should issue 1 PROPFIND")
+
+          dav.invalidate_list_cache()
+          let _ = match dav.list("w/a/1/", None, 10) { Ok(p) => p; Err(e) => panic("w/a/1/ after invalidate: " + e.to_string()) }
+          expect(propfind_total.load() == pf_after_delete + 1, "explicit invalidate_list_cache must force fresh PROPFIND")
+
+          // 3. Truncated 207 fails closed and is NEVER cached!
+          let pf_before_trunc = propfind_total.load()
+          expect(dav.list("trunc/", None, 10).is_err(), "truncated 207 must fail closed")
+          expect(dav.list("trunc/", None, 10).is_err(), "second truncated 207 must still fail closed")
+          expect(propfind_total.load() == pf_before_trunc + 2, "truncated listing must never be cached")
+
+          // 4. `limit == 1` probe stops early (never visits `r/b/`) and is NEVER cached!
+          let pf_before_probe = propfind_total.load()
+          let probe = match dav.list("r/", None, 1) { Ok(p) => p; Err(e) => panic("r/ probe: " + e.to_string()) }
+          expect(probe.names.length() == 1 && probe.next.is_some(), "r/ limit=1 probe should return 1 item + next")
+          expect(propfind_rb.load() == 0, "r/ limit=1 early-stop probe must NOT descend into r/b/")
+          expect(propfind_total.load() == pf_before_probe + 2, "r/ probe should only PROPFIND r/ and r/a/")
+          // Follow-up full list on `r/` must NOT reuse the partial probe!
+          let full_r = match dav.list("r/", None, 10) { Ok(p) => p; Err(e) => panic("r/ full: " + e.to_string()) }
+          expect(full_r.names.length() == 3, "full r/ list must return all 3 files including r/b/f3")
+          expect(propfind_rb.load() == 1, "full r/ list must descend into r/b/")
+
+          // 4b. Cold-cache `limit == 1` early-stop preserves global lexicographic order (P1 #1)
+          let dav_lex = seep_runtime::WebDavBlindStore::new(w, hop, dav_cfg)
+          let lex1_p1 = match dav_lex.list("lex1/", None, 1) { Ok(p) => p; Err(e) => panic("lex1 p1: " + e.to_string()) }
+          expect(
+            lex1_p1.names.length() == 1 && lex1_p1.names[0] == "lex1/a/f" && lex1_p1.next == Some("lex1/a/f"),
+            "lex1 cold limit=1 must return lex1/a/f first, got " + lex1_p1.names[0],
+          )
+          // Paginate lex1/ with limit=1 and compare item-by-item against limit=256 full list
+          let lex1_paged : Array[String] = [lex1_p1.names[0]]
+          let mut cur1 = lex1_p1.next
+          while cur1 is Some(_) {
+            let pg = match dav_lex.list("lex1/", cur1, 1) { Ok(p) => p; Err(e) => panic("lex1 next: " + e.to_string()) }
+            let mut k = 0
+            while k < pg.names.length() {
+              lex1_paged.push(pg.names[k])
+              k = k + 1
+            }
+            cur1 = pg.next
+          }
+          dav_lex.invalidate_list_cache()
+          let lex1_full = match dav_lex.list("lex1/", None, 256) { Ok(p) => p; Err(e) => panic("lex1 full: " + e.to_string()) }
+          expect(lex1_paged == lex1_full.names && lex1_full.names.length() == 3, "lex1 limit=1 pagination must equal full list")
+
+          // Tricky ASCII path ordering (`a-/x` < `a-b` < `a.txt` < `a/f` < `a0` < `z_skip/q`) + early-stop skips z_skip/
+          let lex2_p1 = match dav_lex.list("lex2/", None, 1) { Ok(p) => p; Err(e) => panic("lex2 p1: " + e.to_string()) }
+          expect(
+            lex2_p1.names.length() == 1 && lex2_p1.names[0] == "lex2/a-/x" && lex2_p1.next == Some("lex2/a-/x"),
+            "lex2 cold limit=1 must return lex2/a-/x first, got " + lex2_p1.names[0],
+          )
+          expect(propfind_lex2_zskip.load() == 0, "lex2 limit=1 early-stop must NOT PROPFIND lex2/z_skip/")
+          let lex2_paged : Array[String] = [lex2_p1.names[0]]
+          let mut cur2 = lex2_p1.next
+          while cur2 is Some(_) {
+            let pg = match dav_lex.list("lex2/", cur2, 1) { Ok(p) => p; Err(e) => panic("lex2 next: " + e.to_string()) }
+            let mut k = 0
+            while k < pg.names.length() {
+              lex2_paged.push(pg.names[k])
+              k = k + 1
+            }
+            cur2 = pg.next
+          }
+          expect(propfind_lex2_zskip.load() == 1, "lex2 follow-up full scan must descend into lex2/z_skip/ (probe not cached)")
+          dav_lex.invalidate_list_cache()
+          let lex2_full = match dav_lex.list("lex2/", None, 256) { Ok(p) => p; Err(e) => panic("lex2 full: " + e.to_string()) }
+          expect(lex2_paged == lex2_full.names && lex2_full.names.length() == 6, "lex2 limit=1 pagination must equal full list")
+
+          // 4c. `delete_checked` invalidates cache BEFORE send even on transport drop (P2 #4)
+          let dav_dc = seep_runtime::WebDavBlindStore::new(w, hop, dav_cfg)
+          let dc1 = match dav_dc.list("delchk/", None, 10) { Ok(p) => p; Err(e) => panic("delchk1: " + e.to_string()) }
+          expect(dc1.names.length() == 1 && dc1.names[0] == "delchk/x", "delchk/x initially cached")
+          expect(dav_dc.delete_checked("delchk/x").is_err(), "delchk/x server drops after delete -> Err")
+          let dc2 = match dav_dc.list("delchk/", None, 10) { Ok(p) => p; Err(e) => panic("delchk2: " + e.to_string()) }
+          expect(dc2.names.length() == 0, "delete_checked error must not leave stale delchk/x in cache")
+
+          // 5. Bounded eviction + `with_limits` / `with_list_cache_limits` existing snapshot governance (P2 #5)
+          let dav_evict = seep_runtime::WebDavBlindStore::new(w, hop, dav_cfg).with_list_cache_limits(2, 100)
+          let pf0 = propfind_total.load()
+          expect(dav_evict.list("p1/", None, 10).is_ok(), "p1")
+          expect(dav_evict.list("p2/", None, 10).is_ok(), "p2")
+          expect(dav_evict.list("p3/", None, 10).is_ok(), "p3 evicts p1")
+          expect(propfind_total.load() == pf0 + 3, "3 distinct prefixes")
+          expect(dav_evict.list("p2/", None, 10).is_ok(), "p2 still cached")
+          expect(propfind_total.load() == pf0 + 3, "p2 hit cache")
+          expect(dav_evict.list("p1/", None, 10).is_ok(), "p1 evicted -> refetches")
+          expect(propfind_total.load() == pf0 + 4, "p1 eviction verified")
+
+          // Existing snapshot governance on `with_limits` & `with_list_cache_limits`
+          let dav_gov = seep_runtime::WebDavBlindStore::new(w, hop, dav_cfg)
+          expect(dav_gov.list("cap/", None, 10).is_ok(), "gov cap1")
+          let pf_gov0 = propfind_total.load()
+          let _ = dav_gov.with_limits(dav_limits)
+          expect(dav_gov.list("cap/", None, 10).is_ok(), "gov cap after with_limits")
+          expect(propfind_total.load() == pf_gov0 + 1, "with_limits must clear existing list_cache")
+          expect(dav_gov.list("p1/", None, 10).is_ok(), "gov p1 (1 entry)")
+          let pf_gov1 = propfind_total.load()
+          let _ = dav_gov.with_list_cache_limits(4, 2)
+          expect(dav_gov.list("p1/", None, 10).is_ok(), "gov p1 kept (1 <= 2)")
+          expect(propfind_total.load() == pf_gov1, "p1 should remain cached after narrowing max_entries to 2")
+          expect(dav_gov.list("cap/", None, 10).is_ok(), "gov cap evicted (3 > 2)")
+          expect(propfind_total.load() == pf_gov1 + 1, "cap/ (3 entries) must be evicted when max_entries lowered to 2")
+
+          let dav_cap = seep_runtime::WebDavBlindStore::new(w, hop, dav_cfg).with_list_cache_limits(16, 2)
+          let pf_cap0 = propfind_total.load()
+          let cap1 = match dav_cap.list("cap/", None, 10) { Ok(p) => p; Err(e) => panic("cap1: " + e.to_string()) }
+          expect(cap1.names.length() == 3, "entry cap still returns all 3 items")
+          let cap2 = match dav_cap.list("cap/", None, 10) { Ok(p) => p; Err(e) => panic("cap2: " + e.to_string()) }
+          expect(cap2.names.length() == 3, "entry cap second call returns all 3 items")
+          expect(propfind_total.load() == pf_cap0 + 2, "oversized directory (>max_entries) must not be cached")
+
+          // 6. Ambiguous MOVE recovery: zero temp GETs across all 5 outcomes + temp cleanup (P1 #3 + P2 #6)
+          let dav_mv = seep_runtime::WebDavBlindStore::new(w, hop, dav_cfg)
+          expect(
+            dav_mv.create("mv/same", "exact-same-payload".to_bytes()) == Ok(seep::BlindCreate::Created),
+            "MOVE ambiguous + dest == body must return Created",
+          )
+          expect(
+            dav_mv.create("mv/diff", "my-new-payload".to_bytes()) == Ok(seep::BlindCreate::Exists),
+            "MOVE ambiguous + non-blob dest != body must return Exists",
+          )
+          expect(
+            dav_mv.create("mv/missing", "missing-dest-payload".to_bytes()).is_err(),
+            "MOVE ambiguous + dest 404 must return Err",
+          )
+          expect(
+            dav_mv.create("mv/get500", "dest-500-payload".to_bytes()).is_err(),
+            "MOVE ambiguous + dest GET 500 must propagate Err",
+          )
+          expect(
+            dav_mv.create("b/tampered/pack/0", "expected-blob-bytes".to_bytes()) == Err(seep::SeepError::Authentication),
+            "MOVE ambiguous + b/... dest != body must return Authentication (never Exists)",
+          )
+          expect(temp_get_count.load() == 0, "MOVE ambiguous recovery must issue 0 GETs on temp object")
+          expect(temp_delete_count.load() == 5, "MOVE ambiguous recovery must attempt DELETE temp in all 5 cases")
+          let dav_mv_stats = dav_mv.traffic_stats()
+          expect(dav_mv_stats.exists_count == 1L, "WebDAV MOVE diff must increment exists_count only for non-blob path")
+          expect(dav_mv_stats.payload_sent_bytes > 0L && dav_mv_stats.payload_received_bytes > 0L, "WebDAV payload traffic")
+          let dav_list_stats = dav.traffic_stats()
+          expect(dav_list_stats.dir_list_received_bytes > 0L, "WebDAV dir_list_received_bytes must count PROPFIND XML")
+          hop.close(w)
+
+          // 6b. Truncated 207 PROPFIND on fresh connection preserves parsed status 207 -> dir_list_received_bytes == 17 (P2 #8)
+          let t207_hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::local_http())
+          let dav_t207 = seep_runtime::WebDavBlindStore::new(w, t207_hop, dav_cfg)
+          expect(dav_t207.list("trunc207/", None, 10).is_err(), "truncated 207 must Err")
+          let t207_stats = dav_t207.traffic_stats()
+          expect(
+            t207_stats.dir_list_received_bytes == 17L && t207_stats.control_received_bytes == 0L,
+            "truncated 207 must credit 17B to dir_list_received_bytes and 0B to control_received_bytes, got dir=" +
+            t207_stats.dir_list_received_bytes.to_string() +
+            ", ctrl=" +
+            t207_stats.control_received_bytes.to_string(),
+          )
+          t207_hop.close(w)
+
+          // 7. S3 + HttpHop real body byte counting: PUT, GET, List, 412 Exists, 503 retry, and failed-unsent!
+          let s3_hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::local_http())
+          let s3_cfg = seep_s3::S3Config::new(
+            base + "/s3", "us-east-1", "b", "AKIAEXAMPLEKEY", "examplesecretkey0123456789",
+          ).with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+          let s3 = seep_runtime::S3BlindStore::new(w, s3_hop, s3_cfg)
+
+          // 7a. 412 Exists on PUT
+          let dup_body = "duplicate-payload-20".to_bytes()
+          expect(s3.create("exists-key", dup_body) == Ok(seep::BlindCreate::Exists), "S3 412 Exists")
+          // 7b. 503 once then 200 on PUT
+          let retry_body = "retried-put-payload-25b!!".to_bytes()
+          expect(s3.create("retry-put", retry_body) == Ok(seep::BlindCreate::Created), "S3 PUT 503->200")
+          // 7c. 503 once then 200 on GET
+          expect(s3.get("retry-put") == Ok(Some(retry_body)), "S3 GET 503->200")
+          // 7d. ListObjectsV2
+          let s3_list = match s3.list("", None, 100) { Ok(p) => p; Err(e) => panic("s3 list: " + e.to_string()) }
+          expect(s3_list.names.length() == 2, "s3 list should see 2 keys")
+
+          let s3s = s3.traffic_stats()
+          let hops = s3_hop.traffic_stats()
+          let want_sent = dup_body.length().to_int64() + retry_body.length().to_int64() * 2L
+          expect(s3s.payload_sent_bytes == want_sent, "S3 payload_sent_bytes mismatch")
+          expect(s3s.retry_sent_bytes == retry_body.length().to_int64(), "S3 retry_sent_bytes mismatch")
+          expect(s3s.payload_received_bytes == retry_body.length().to_int64(), "S3 payload_received_bytes mismatch")
+          expect(s3s.retry_received_bytes == retry_body.length().to_int64(), "S3 retry_received_bytes mismatch")
+          expect(s3s.dir_list_received_bytes > 0L, "S3 dir_list_received_bytes must count ListObjectsV2 XML")
+          expect(
+            s3s.control_received_bytes == "<Error>Exists</Error>".to_bytes().length().to_int64() +
+            "busy-put".to_bytes().length().to_int64() + "busy-get".to_bytes().length().to_int64(),
+            "S3 control_received_bytes must count 412 + 503 error bodies",
+          )
+          expect(s3s.exists_count == 1L, "S3 exists_count == 1")
+          expect(s3s.retry_count == 2L, "S3 retry_count == 2 (1 PUT retry + 1 GET retry)")
+          expect(s3s.request_count == 6L, "S3 request_count == 6 (1 412 + 2 PUT + 2 GET + 1 LIST)")
+          expect(
+            hops.body_sent_bytes == s3s.payload_sent_bytes + s3s.dir_list_sent_bytes + s3s.control_sent_bytes &&
+            hops.body_received_bytes == s3s.payload_received_bytes + s3s.dir_list_received_bytes + s3s.control_received_bytes &&
+            hops.retry_sent_bytes == s3s.retry_sent_bytes &&
+            hops.retry_received_bytes == s3s.retry_received_bytes &&
+            hops.retry_count == s3s.retry_count &&
+            hops.request_count == s3s.request_count,
+            "HttpHop traffic_stats must match S3BlindStore totals exactly",
+          )
+
+          // 7e. S3 409 Conflict must NOT map to Exists or increment exists_count (P1 #2)
+          let c409_before = s3.traffic_stats()
+          expect(
+            s3.create("conflict-key", "conflict-body".to_bytes()) == Err(seep::SeepError::Storage),
+            "S3 409 Conflict must return Err(Storage), never Exists",
+          )
+          let c409_after = s3.traffic_stats()
+          expect(c409_after.exists_count == c409_before.exists_count, "S3 409 Conflict must not increment exists_count")
+
+          s3_hop.close(w)
+
+          // 7f. Truncated 200 GET on fresh connection preserves parsed status 200 -> payload_received_bytes == 3, control == 0 (P2 #8)
+          let t200_hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::local_http())
+          let s3_t200 = seep_runtime::S3BlindStore::new(w, t200_hop, s3_cfg)
+          expect(s3_t200.get("trunc-200").is_err(), "truncated 200 GET must Err")
+          let t200_stats = s3_t200.traffic_stats()
+          expect(
+            t200_stats.payload_received_bytes == 3L && t200_stats.control_received_bytes == 0L,
+            "truncated 200 GET must credit 3B to payload_received_bytes and 0B to control_received_bytes, got payload=" +
+            t200_stats.payload_received_bytes.to_string() +
+            ", ctrl=" +
+            t200_stats.control_received_bytes.to_string(),
+          )
+          t200_hop.close(w)
+
+          // 7g. Over max_response_bytes with 3 pre-read body bytes credits body_received_bytes == 3 (P2 #8)
+          let small_pol = seep_runtime::HttpHopPolicy::{
+            ..seep_runtime::HttpHopPolicy::local_http(),
+            max_response_bytes: 64L,
+          }
+          let over_hop = seep_runtime::HttpHop::new(small_pol)
+          expect(
+            over_hop.send(w, seep_runtime::HttpHopRequest::{
+              method: "GET",
+              url: base + "/overcap",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            }).is_err(),
+            "overcap response must Err",
+          )
+          expect(
+            over_hop.traffic_stats().body_received_bytes == 3L,
+            "overcap response with 3 pre-read bytes must credit body_received_bytes == 3",
+          )
+          over_hop.close(w)
+
+          // 7h. Failed/blocked request before sending must NOT inflate body_sent_bytes!
+          let blocked_hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::strict_public())
+          expect(
+            blocked_hop.send(w, seep_runtime::HttpHopRequest::{
+              method: "PUT",
+              url: "https://127.0.0.1:1/never-sent",
+              headers: [],
+              body: "must-not-be-counted-as-sent".to_bytes(),
+              allow_redirects: false,
+            }).is_err(),
+            "blocked request must Err",
+          )
+          let bs = blocked_hop.traffic_stats()
+          expect(
+            bs.body_sent_bytes == 0L && bs.body_received_bytes == 0L && bs.request_count == 0L,
+            "unsent blocked request must count 0 bytes",
+          )
+
+          stop_flag.store(1)
+        }
+      )
+    }
+  )
+
+  io_println(w, "ok   E2E-23: WebDAV list cache (pagination/sub-prefix/lex-probe/invalidate/trunc/evict) + zero-temp-GET MOVE + HTTP/S3/WebDAV traffic stats")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 24: PinnedTls13 multi-chunk write mid-disconnect preserves completed chunk progress (P2 #7)
+// ---------------------------------------------------------------------------------------------
+
+fn test_https_pinned_tls13_partial_write_progress(w : World) -> Unit {
+  let cert_der = match base64::hex_decode(test_storage_example_cert_hex) { Ok(b) => b; Err(_) => panic("cert hex") }
+  let seed = match base64::hex_decode(test_storage_example_seed_hex) { Ok(b) => b; Err(_) => panic("seed hex") }
+  let cert_imm = cert_der.to_imm()
+  let seed_imm = seed.to_imm()
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "e2e24 listen")
+  let port = tcp_local_port(w, lfd)
+  let body_len = 4194304 // 4 MiB (256 x 16 KiB TLS records) so mid-body disconnect is deterministic
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd)
+          if cfd >= 0 {
+            let cred = tls13::ServerCredential::{
+              chain: [cert_imm.to_bytes()],
+              key: tls13::ServerKey::Ed25519(seed_imm.to_bytes()),
+              names: ["storage.example"],
+            }
+            let scfg = tls13::ServerConfig::{
+              ..tls13::ServerConfig::new([cred]),
+              alpn: ["http/1.1"],
+            }
+            let ent = tls13::ServerEntropy::{
+              random: match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") },
+              x25519_secret: match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") },
+              p256_secret: match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") },
+              p384_secret: match fs_ops::random_bytes(48) { Ok(b) => b; Err(_) => panic("rng") },
+              mlkem_m: match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") },
+              signature_rnd: match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") },
+            }
+            let ts = match tls13::TlsServer::new(scfg, ent) {
+              Ok(srv) => srv
+              Err(e) => panic("e2e24 tls server: " + tls13::tls_error_message(e))
+            }
+            let mut app_received = 0
+            while app_received < 20000 {
+              let chunk = tcp_read(w, cfd, 16384)
+              if chunk.length() == 0 {
+                break
+              }
+              match ts.feed(chunk.to_bytes()) {
+                Ok(outs) => {
+                  let mut oi = 0
+                  while oi < outs.length() {
+                    match outs[oi] {
+                      tls13::Output::Send(rec) => { let _ = tcp_write(w, cfd, bytes_to_str(rec)) }
+                      tls13::Output::AppData(d) => app_received = app_received + d.length()
+                      _ => ()
+                    }
+                    oi = oi + 1
+                  }
+                }
+                Err(_) => break
+              }
+            }
+            // Drop connection mid-body after receiving >16 KiB plaintext!
+            tcp_close(w, cfd)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let pol = seep_runtime::HttpHopPolicy::{
+            ..seep_runtime::HttpHopPolicy::local_http(),
+            verify_tls: true,
+          }
+          let hop = seep_runtime::HttpHop::new(pol)
+          .with_resolver(fn(_h : String) -> Result[Array[String], String] { Ok(["127.0.0.1"]) })
+          .with_tls_trust(seep_runtime::WssTrustMode::SingleCaDer(cert_imm.to_bytes()))
+          let big_body = Bytes::new(body_len)
+          let res = hop.send(
+            w,
+            seep_runtime::HttpHopRequest::{
+              method: "PUT",
+              url: "https://storage.example:" + port.to_string() + "/big",
+              headers: [],
+              body: big_body,
+              allow_redirects: false,
+            },
+          )
+          expect(res.is_err(), "e2e24 mid-body disconnect must Err")
+          let st = hop.traffic_stats()
+          expect(
+            st.body_sent_bytes > 0L && st.body_sent_bytes < body_len.to_int64(),
+            "e2e24 PinnedTls13 partial write must preserve >0 and <total body_sent_bytes, got " +
+            st.body_sent_bytes.to_string(),
+          )
+          hop.close(w)
+        }
+      )
+    }
+  )
+
+  io_println(w, "ok   E2E-24: PinnedTls13 multi-chunk write mid-disconnect preserves completed chunk progress")
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 25: WS relay raw wire received bytes parity (coalesced ready+frame vs split half-frame) (P2 #9)
+// ---------------------------------------------------------------------------------------------
+
+fn run_ws_parity_case(w : World, split_frame : Bool) -> Int64 {
+  let root = temp_dir(if split_frame { "ws-parity-split" } else { "ws-parity-coal" })
+  let st_path = root + "/state"
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "e2e25 listen")
+  let port = tcp_local_port(w, lfd)
+  let recv_out = AtomicInt::new(0)
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd)
+          if cfd >= 0 {
+            let req_str = tcp_read(w, cfd, 8192)
+            let req_bytes = req_str.to_bytes()
+            // Extract Sec-WebSocket-Key header
+            let mut key_val = ""
+            let head_end = req_str.length()
+            let mut pos = 0
+            while pos < head_end {
+              let mut nl = pos
+              while nl < head_end && req_bytes[nl].to_int() != 10 {
+                nl = nl + 1
+              }
+              let line_end = if nl > pos && req_bytes[nl - 1].to_int() == 13 { nl - 1 } else { nl }
+              let line = req_str.slice(pos, line_end)
+              if line.starts_with("Sec-WebSocket-Key: ") || line.starts_with("sec-websocket-key: ") {
+                key_val = line.slice(19, line.length())
+              }
+              pos = nl + 1
+            }
+            let accept_resp = websocket::build_server_handshake(key_val, None).to_bytes()
+            let ready_b = Bytes::new(1)
+            ready_b[0] = seep::meet_ready_byte
+            let ready_frame = websocket::encode_frame(websocket::Frame::binary(ready_b, None))
+            // Build a 64-byte binary WS frame (will be split across TCP writes in split_frame=true)
+            let payload = Bytes::new(64)
+            let mut pi = 0
+            while pi < 64 {
+              payload[pi] = ((pi + 1) & 255).to_byte()
+              pi = pi + 1
+            }
+            let data_frame = websocket::encode_frame(websocket::Frame::binary(payload, None))
+            if split_frame {
+              let half = data_frame.length() / 2
+              let part1 = accept_resp.concat(ready_frame).concat(data_frame.slice(0, half))
+              let part2 = data_frame.slice(half, data_frame.length())
+              let _ = tcp_write(w, cfd, bytes_to_str(part1))
+              sleep_ms(w, 30)
+              let _ = tcp_write(w, cfd, bytes_to_str(part2))
+            } else {
+              let whole = accept_resp.concat(ready_frame).concat(data_frame)
+              let _ = tcp_write(w, cfd, bytes_to_str(whole))
+            }
+            sleep_ms(w, 80)
+            tcp_close(w, cfd)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let (lfd_h, wk_h, cmds_h, handle) = match seep_runtime::seep_host_prepare(w, "", 0) {
+            Ok(v) => v
+            Err(e) => panic("e2e25 prepare: " + e.to_string())
+          }
+          scope(
+            w,
+            fn(hs : Scope) -> Unit {
+              spawn(
+                hs,
+                fn() -> Unit {
+                  let dom = make_domain()
+                  let id = make_identity(dom)
+                  let ek = e2e_rand32()
+                  let roster = match seep::SignedRoster::create(dom, e2e_rand32(), id, ek, e2e_rand32(), e2e_rand32()) {
+                    Ok(r) => r
+                    Err(_) => panic("e2e25 roster")
+                  }
+                  let sta = match seep_runtime::FileStorage::open(st_path) {
+                    Ok(v) => v
+                    Err(e) => panic("e2e25 storage: " + e.to_string())
+                  }
+                  let eng = match seep::SeepEngine::new(
+                    dom,
+                    id,
+                    roster,
+                    seep::EpochKeys::from_rw(roster.group_id(), ek),
+                    dstate_sync::SyncStore::new(),
+                  ) {
+                    Ok(e) => e
+                    Err(_) => panic("e2e25 engine")
+                  }
+                  seep_runtime::run_seep_host(w, lfd_h, wk_h, cmds_h, handle, eng, sta, seep_runtime::HostMembership::new(dom, id))
+                }
+              )
+              spawn(
+                hs,
+                fn() -> Unit {
+                  expect(handle.wait_ready(w).is_ok(), "e2e25 host ready")
+                  let slot = crypto::sha256("e2e25-ws-parity-slot".to_bytes())
+                  let url = "ws://127.0.0.1:" + port.to_string()
+                  let _ = handle.dial_relay_ws(
+                    w,
+                    url,
+                    seep::MeetRequest::{ role: seep::MeetRole::Dial, slot: slot, mac: None },
+                    seep_runtime::MeetSlotKind::PairingSlot,
+                    5000,
+                    seep_runtime::WssTrustMode::WebPki,
+                    None,
+                  )
+                  // Wait for the stream to receive all server wire bytes and close
+                  sleep_ms(w, 150)
+                  let stats = handle.transport_traffic_stats()
+                  recv_out.store(stats.relay_received_bytes.to_int())
+                  handle.stop(w)
+                }
+              )
+            }
+          )
+        }
+      )
+    }
+  )
+
+  remove_dir(root)
+  recv_out.load().to_int64()
+}
+
+fn test_ws_relay_wire_received_bytes_coalesced_vs_split_frame(w : World) -> Unit {
+  let coal = run_ws_parity_case(w, false)
+  let split = run_ws_parity_case(w, true)
+  expect(coal > 0L, "e2e25 coalesced relay_received_bytes must be > 0")
+  expect(
+    coal == split,
+    "e2e25 coalesced vs split-frame relay_received_bytes must match exactly (coal=" +
+    coal.to_string() +
+    ", split=" +
+    split.to_string() +
+    ")",
+  )
+  io_println(
+    w,
+    "ok   E2E-25: WS relay raw wire received_bytes exact parity (coalesced=" +
+    coal.to_string() +
+    " == split=" +
+    split.to_string() +
+    ")",
+  )
+}
+
+// ---------------------------------------------------------------------------------------------
+// E2E 26: Real BlindReplica + S3 409 Conflict & WebDAV ambiguous MOVE (b/... vs w/...) (P1 #2, #3)
+// ---------------------------------------------------------------------------------------------
+
+fn test_blind_replica_s3_409_and_webdav_ambiguous_move_e2e(w : World) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "e2e26 listen")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let temp_get_count = AtomicInt::new(0)
+  let temp_delete_count = AtomicInt::new(0)
+
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let _ = tcp_set_nonblock(w, lfd, true)
+          let dav_files : Map[String, Bytes] = Map::new()
+          while stop_flag.load() == 0 {
+            match net::tcp_accept_nb_result(w, lfd) {
+              net::AcceptResult::Accepted(cfd) => {
+                let _ = tcp_set_nonblock(w, cfd, false)
+                let conn = http::new_conn(cfd)
+                while stop_flag.load() == 0 {
+                  let req = match http::conn_read_request(w, conn) {
+                    Ok(Some(r)) => r
+                    _ => break
+                  }
+                  let dest_hdr = match http::header(req, "destination") { Some(v) => v; None => "" }
+                  let path = req.path
+                  if path.starts_with("/s3/") {
+                    if req.method == "PUT" {
+                      // Always return 409 Conflict without creating the object!
+                      let resp = build_http_resp(409, "Conflict", [], "<Error>Conflict</Error>".to_bytes())
+                      let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                    } else {
+                      let resp = build_http_resp(404, "Not Found", [], "<Error>NoSuchKey</Error>".to_bytes())
+                      let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                    }
+                  } else if path.starts_with("/dav/") {
+                    if req.method == "MKCOL" {
+                      let resp = build_http_resp(201, "Created", [], Bytes::new(0))
+                      let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                    } else if req.method == "PUT" {
+                      dav_files.set(path, req.body.to_bytes())
+                      let resp = build_http_resp(201, "Created", [], Bytes::new(0))
+                      let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                    } else if req.method == "MOVE" {
+                      let mut dest_path = dest_hdr
+                      let mut di = 0
+                      let mut slashes = 0
+                      while di < dest_hdr.length() {
+                        if dest_hdr.code_unit_at(di) == 47 {
+                          slashes = slashes + 1
+                          if slashes == 3 {
+                            dest_path = dest_hdr.slice(di, dest_hdr.length())
+                            break
+                          }
+                        }
+                        di = di + 1
+                      }
+                      // Plant tampered/different bytes at destination and drop connection (ambiguous MOVE)!
+                      dav_files.set(dest_path, "tampered-remote-object-bytes".to_bytes())
+                      break
+                    } else if req.method == "GET" {
+                      if path.starts_with("/dav/tmp/") {
+                        let _ = temp_get_count.fetch_add(1)
+                      }
+                      match dav_files.get(path) {
+                        Some(b) => {
+                          let resp = build_http_resp(200, "OK", [], b)
+                          let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                        }
+                        None => {
+                          let resp = build_http_resp(404, "Not Found", [], "not-found".to_bytes())
+                          let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                        }
+                      }
+                    } else if req.method == "DELETE" {
+                      if path.starts_with("/dav/tmp/") {
+                        let _ = temp_delete_count.fetch_add(1)
+                      }
+                      dav_files.remove(path)
+                      let resp = build_http_resp(204, "No Content", [], Bytes::new(0))
+                      let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                    } else {
+                      let resp = build_http_resp(405, "Method Not Allowed", [], Bytes::new(0))
+                      let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                    }
+                  } else {
+                    let resp = build_http_resp(404, "Not Found", [], Bytes::new(0))
+                    let _ = tcp_write(w, cfd, bytes_to_str(resp))
+                  }
+                }
+                tcp_close(w, cfd)
+              }
+              net::AcceptResult::WouldBlock => sleep_ms(w, 5)
+              net::AcceptResult::Error => break
+            }
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let dom = make_domain()
+          let id = make_identity(dom)
+          let ek = e2e_rand32()
+          let roster = match seep::SignedRoster::create(dom, e2e_rand32(), id, ek, e2e_rand32(), e2e_rand32()) {
+            Ok(r) => r
+            Err(_) => panic("e2e26 roster")
+          }
+          let keys = match seep::BlindKeys::new(
+            dom,
+            roster.epoch_id(),
+            seep::EpochKeys::from_rw(roster.group_id(), ek),
+          ) {
+            Ok(k) => k
+            Err(_) => panic("e2e26 keys")
+          }
+          let base = "http://127.0.0.1:" + port.to_string()
+
+          // Build a valid 1-pack blob manifest
+          let payload = "real-blind-replica-blob-payload".to_bytes()
+          let digest = crypto::blake3(payload)
+          let manifest = match dstate_sync::BlobManifest::new(digest, payload.length().to_int64(), seep::chunk_size, [digest]) {
+            Ok(m) => m
+            Err(_) => panic("e2e26 manifest")
+          }
+          let load_manifest = fn(_d : Bytes) -> Result[dstate_sync::BlobManifest, seep::SeepError] { Ok(manifest) }
+          let load_pack = fn(_d : Bytes, p : Int) -> Result[seep::BlindPack, seep::SeepError] {
+            keys.seal_pack(manifest, p, [payload])
+          }
+
+          // (a) S3 409 Conflict during BeginBlob -> Err(Storage), exists_count == 0, blob_available == false!
+          let s3_hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::local_http())
+          let s3_cfg = seep_s3::S3Config::new(
+            base + "/s3", "us-east-1", "b", "AKIAEXAMPLEKEY", "examplesecretkey0123456789",
+          ).with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+          let s3 = seep_runtime::S3BlindStore::new(w, s3_hop, s3_cfg)
+          let rep_s3 = match seep::BlindReplica::new(keys, roster, id) {
+            Ok(r) => r
+            Err(_) => panic("e2e26 rep_s3")
+          }
+          let s3_res = seep_runtime::drive_blind_replica_detailed(
+            rep_s3,
+            s3,
+            [seep::BlindEvent::BeginBlob(manifest)],
+            load_manifest,
+            load_pack,
+          )
+          match s3_res {
+            Err(seep_runtime::RuntimeError::Seep(seep::SeepError::Storage)) => ()
+            _ => panic("e2e26 S3 409 BeginBlob must return Err(Seep(Storage))")
+          }
+          expect(!rep_s3.blob_available(digest), "e2e26 S3 409 must leave blob_available == false")
+          expect(s3.traffic_stats().exists_count == 0L, "e2e26 S3 409 must keep exists_count == 0")
+          s3_hop.close(w)
+
+          // (b) WebDAV BeginBlob b/.../pack/0 ambiguous MOVE with tampered dest -> Err(Authentication),
+          //     blob_available == false, tmp/ 0 GET + 1 DELETE!
+          let dav_hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::local_http())
+          let dav_cfg = seep_webdav::WebDavConfig::new(
+            base + "/dav/",
+            seep_webdav::WebDavAuth::Basic("lin@example.com", "example-pass"),
+          ).with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+          let dav = seep_runtime::WebDavBlindStore::new(w, dav_hop, dav_cfg)
+          let rep_blob = match seep::BlindReplica::new(keys, roster, id) {
+            Ok(r) => r
+            Err(_) => panic("e2e26 rep_blob")
+          }
+          let blob_res = seep_runtime::drive_blind_replica_detailed(
+            rep_blob,
+            dav,
+            [seep::BlindEvent::BeginBlob(manifest)],
+            load_manifest,
+            load_pack,
+          )
+          match blob_res {
+            Err(seep_runtime::RuntimeError::Seep(seep::SeepError::Authentication)) => ()
+            _ => panic("e2e26 WebDAV tampered b/... ambiguous MOVE must return Err(Seep(Authentication))")
+          }
+          expect(!rep_blob.blob_available(digest), "e2e26 tampered b/... must leave blob_available == false")
+          expect(temp_get_count.load() == 0, "e2e26 tampered b/... must issue 0 GETs on tmp/")
+          expect(temp_delete_count.load() == 1, "e2e26 tampered b/... must issue 1 DELETE on tmp/")
+
+          // (c) WebDAV Publish w/... ambiguous MOVE with conflicting remote bytes -> Exists ->
+          //     BlindReplica readback + fork collision check (`BlindRescanRequired`)!
+          let rep_w = match seep::BlindReplica::new(keys, roster, id) {
+            Ok(r) => r
+            Err(_) => panic("e2e26 rep_w")
+          }
+          let ss = dstate_sync::SyncStore::new()
+          let n_w = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("rng") }
+          let r32 = e2e_rand32()
+          let w_out = match seep_runtime::drive_blind_replica_detailed(
+            rep_w,
+            dav,
+            [seep::BlindEvent::Publish(ss, n_w, r32)],
+            load_manifest,
+            load_pack,
+          ) {
+            Ok(o) => o
+            Err(e) => panic("e2e26 WebDAV Publish w/... ambiguous MOVE failed: " + e.to_string())
+          }
+          expect(
+            w_out.faults.length() == 1 && w_out.faults[0] == seep::SeepError::BlindRescanRequired,
+            "e2e26 WebDAV w/... ambiguous MOVE mismatch must trigger Exists -> BlindRescanRequired",
+          )
+          expect(temp_get_count.load() == 0, "e2e26 w/... ambiguous MOVE must issue 0 GETs on tmp/")
+          expect(temp_delete_count.load() == 2, "e2e26 w/... ambiguous MOVE must issue 1 more DELETE on tmp/")
+          dav_hop.close(w)
+          stop_flag.store(1)
+        }
+      )
+    }
+  )
+
+  io_println(w, "ok   E2E-26: BlindReplica S3 409 Conflict + WebDAV ambiguous MOVE (b/... Authentication vs w/... BlindRescanRequired)")
+}
+
 pub fn main(w : World) -> Int {
   test_direct_tcp_pairing_sync_blob_restart(w)
   test_relay_tcp_and_ws(w)
@@ -4619,6 +5821,10 @@ pub fn main(w : World) -> Int {
   test_relay_phase_diagnostics_and_cancel(w)
   io_println(w, "ok   E2E-21: relay phase diagnostics, timeout/cancel/early-close and 101+ready framing")
   test_share_link_first_block(w)
-  io_println(w, "ALL seep_runtime E2E tests passed (23/23)")
+  test_webdav_list_cache_move_and_traffic_stats(w)
+  test_https_pinned_tls13_partial_write_progress(w)
+  test_ws_relay_wire_received_bytes_coalesced_vs_split_frame(w)
+  test_blind_replica_s3_409_and_webdav_ambiguous_move_e2e(w)
+  io_println(w, "ALL seep_runtime E2E tests passed (27/27)")
   0
 }

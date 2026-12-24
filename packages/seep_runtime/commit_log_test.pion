@@ -252,6 +252,7 @@ test "committed log: full-state replacement bumps the epoch before the snapshot"
     notif_queued: AtomicInt::new(0),
     notif_cap_limit: 4,
     membership: cl_membership(),
+    traffic: Mutex::new(transport_traffic_counters_new()),
   }
   cl_expect(host_persist_replaced_state(st, pstate, store), "replacement persisted")
   match st.read_committed_deltas(c0, 16, 16777216L) {
@@ -565,6 +566,7 @@ test "committed log: blocked persistence refuses delta and full-state writes unt
     notif_queued: AtomicInt::new(0),
     notif_cap_limit: 4,
     membership: cl_membership(),
+    traffic: Mutex::new(transport_traffic_counters_new()),
   }
   let d1 = cl_delta(cl_actor(), 1L, "blocked")
   let (blocked_ok, _) = host_persist_delta(st, pstate, 1L, d1)
@@ -587,6 +589,7 @@ test "committed log: blocked persistence refuses delta and full-state writes unt
     notif_queued: AtomicInt::new(0),
     notif_cap_limit: 4,
     membership: cl_membership(),
+    traffic: Mutex::new(transport_traffic_counters_new()),
   }
   let (ok, _) = host_persist_delta(cl_open(root), fresh, 1L, d1)
   cl_expect(ok, "write after restart")

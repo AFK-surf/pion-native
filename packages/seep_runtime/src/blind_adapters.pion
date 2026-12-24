@@ -9,6 +9,112 @@ import "seep_webdav"
 
 let max_range_segments : Int = 64
 let max_s3_list_pages : Int = 256
+let default_webdav_list_cache_max_snapshots : Int = 16
+let default_webdav_list_cache_max_entries : Int = 65536
+let default_webdav_list_cache_ttl_ms : Int64 = 30000L
+
+///| Monotonic cumulative HTTP body traffic snapshot for `S3BlindStore` and `WebDavBlindStore`.
+///| Separates object payload transfers from directory listings, control/error bodies, and
+///| retry attempts (`retry_*` is the subset sent/received on retry attempts, `attempt > 1` or
+///| stale Keep-Alive reconnects).
+pub struct BlindTrafficStats {
+  pub payload_sent_bytes : Int64
+  pub payload_received_bytes : Int64
+  pub dir_list_sent_bytes : Int64
+  pub dir_list_received_bytes : Int64
+  pub control_sent_bytes : Int64
+  pub control_received_bytes : Int64
+  pub retry_sent_bytes : Int64
+  pub retry_received_bytes : Int64
+  pub request_count : Int64
+  pub retry_count : Int64
+  pub exists_count : Int64
+}
+
+enum BlindOpKind {
+  Payload
+  DirList
+  Control
+}
+
+struct BlindTrafficCounters {
+  mut payload_sent_bytes : Int64
+  mut payload_received_bytes : Int64
+  mut dir_list_sent_bytes : Int64
+  mut dir_list_received_bytes : Int64
+  mut control_sent_bytes : Int64
+  mut control_received_bytes : Int64
+  mut retry_sent_bytes : Int64
+  mut retry_received_bytes : Int64
+  mut request_count : Int64
+  mut retry_count : Int64
+  mut exists_count : Int64
+}
+
+fn blind_traffic_counters_new() -> BlindTrafficCounters {
+  BlindTrafficCounters::{
+    payload_sent_bytes: 0L,
+    payload_received_bytes: 0L,
+    dir_list_sent_bytes: 0L,
+    dir_list_received_bytes: 0L,
+    control_sent_bytes: 0L,
+    control_received_bytes: 0L,
+    retry_sent_bytes: 0L,
+    retry_received_bytes: 0L,
+    request_count: 0L,
+    retry_count: 0L,
+    exists_count: 0L,
+  }
+}
+
+fn blind_traffic_snapshot(c : BlindTrafficCounters) -> BlindTrafficStats {
+  BlindTrafficStats::{
+    payload_sent_bytes: c.payload_sent_bytes,
+    payload_received_bytes: c.payload_received_bytes,
+    dir_list_sent_bytes: c.dir_list_sent_bytes,
+    dir_list_received_bytes: c.dir_list_received_bytes,
+    control_sent_bytes: c.control_sent_bytes,
+    control_received_bytes: c.control_received_bytes,
+    retry_sent_bytes: c.retry_sent_bytes,
+    retry_received_bytes: c.retry_received_bytes,
+    request_count: c.request_count,
+    retry_count: c.retry_count,
+    exists_count: c.exists_count,
+  }
+}
+
+fn record_blind_attempts(
+  c : BlindTrafficCounters,
+  kind : BlindOpKind,
+  attempts : Array[HttpAttemptTraffic],
+) -> Unit {
+  let mut i = 0
+  while i < attempts.length() {
+    let att = attempts[i]
+    c.request_count = c.request_count + 1L
+    if att.is_retry {
+      c.retry_count = c.retry_count + 1L
+      c.retry_sent_bytes = c.retry_sent_bytes + att.body_sent_bytes
+      c.retry_received_bytes = c.retry_received_bytes + att.body_received_bytes
+    }
+    match kind {
+      BlindOpKind::Payload => c.payload_sent_bytes = c.payload_sent_bytes + att.body_sent_bytes
+      BlindOpKind::DirList => c.dir_list_sent_bytes = c.dir_list_sent_bytes + att.body_sent_bytes
+      BlindOpKind::Control => c.control_sent_bytes = c.control_sent_bytes + att.body_sent_bytes
+    }
+    let is_2xx = att.status >= 200 && att.status < 300
+    if is_2xx {
+      match kind {
+        BlindOpKind::Payload => c.payload_received_bytes = c.payload_received_bytes + att.body_received_bytes
+        BlindOpKind::DirList => c.dir_list_received_bytes = c.dir_list_received_bytes + att.body_received_bytes
+        BlindOpKind::Control => c.control_received_bytes = c.control_received_bytes + att.body_received_bytes
+      }
+    } else {
+      c.control_received_bytes = c.control_received_bytes + att.body_received_bytes
+    }
+    i = i + 1
+  }
+}
 
 // ---------------------------------------------------------------------------------------------
 // S3BlindStore (AWS SigV4 via seep_s3 + HttpHop)
@@ -34,6 +140,7 @@ pub struct S3BlindStore {
   priv mut next_cursor_id : Int64
   priv pending_deletes_list : Array[String]
   priv mut last_err : Option[String]
+  priv traffic : BlindTrafficCounters
 }
 
 ///| Create an `S3BlindStore` sharing the provided `HttpHop` Keep-Alive client.
@@ -47,7 +154,13 @@ pub fn S3BlindStore::new(w : World, hop : HttpHop, cfg : seep_s3::S3Config) -> S
     next_cursor_id: 1L,
     pending_deletes_list: [],
     last_err: None,
+    traffic: blind_traffic_counters_new(),
   }
+}
+
+///| Return a monotonic snapshot of real HTTP body traffic executed by this `S3BlindStore`.
+pub fn S3BlindStore::traffic_stats(self : S3BlindStore) -> BlindTrafficStats {
+  blind_traffic_snapshot(self.traffic)
 }
 
 ///| Return the last detailed HTTP/S3 error message, if any.
@@ -97,6 +210,7 @@ fn map_s3_err(e : seep_s3::S3Error) -> seep::SeepError {
 fn S3BlindStore::exec_spec(
   self : S3BlindStore,
   spec : seep_s3::HttpRequestSpec,
+  kind : BlindOpKind,
 ) -> Result[seep_s3::HttpResponseView, seep::SeepError] {
   let req = HttpHopRequest::{
     method: spec.method,
@@ -105,7 +219,9 @@ fn S3BlindStore::exec_spec(
     body: spec.body,
     allow_redirects: spec.allow_redirects,
   }
-  match self.hop.send(self.w, req) {
+  let (res, attempts) = self.hop.send_with_attempts(self.w, req)
+  record_blind_attempts(self.traffic, kind, attempts)
+  match res {
     Ok(resp) => Ok(hop_resp_to_s3_view(resp))
     Err(e) => {
       self.last_err = Some("hop: " + e.to_string())
@@ -152,7 +268,9 @@ pub fn S3BlindStore::get_range(
       body: spec.body,
       allow_redirects: spec.allow_redirects,
     }
-    let resp = self.hop.send(self.w, req)?
+    let (send_res, attempts) = self.hop.send_with_attempts(self.w, req)
+    record_blind_attempts(self.traffic, BlindOpKind::Payload, attempts)
+    let resp = send_res?
     let remaining_budget = max_bytes - combined.length().to_int64()
     if remaining_budget < 0L {
       return Err(RuntimeError::Http("S3 get_range exceeded max_bytes"))
@@ -231,7 +349,9 @@ pub fn S3BlindStore::delete_checked(
     body: spec.body,
     allow_redirects: spec.allow_redirects,
   }
-  let resp = self.hop.send(self.w, req)?
+  let (send_res, attempts) = self.hop.send_with_attempts(self.w, req)
+  record_blind_attempts(self.traffic, BlindOpKind::Control, attempts)
+  let resp = send_res?
   match seep_s3::parse_delete_object_response(hop_resp_to_s3_view(resp)) {
     Ok(seep_s3::DeleteOutcome::AcceptedPending) => {
       self.pending_deletes_list.push(name)
@@ -317,7 +437,7 @@ impl seep::BlindStore for S3BlindStore {
         Ok(s) => s
         Err(e) => return Err(map_s3_err(e))
       }
-      let view = self.exec_spec(spec)?
+      let view = self.exec_spec(spec, BlindOpKind::DirList)?
       let page = match seep_s3::parse_list_objects_v2_response(
         view,
         prefix,
@@ -394,7 +514,7 @@ impl seep::BlindStore for S3BlindStore {
       Ok(s) => s
       Err(e) => return Err(map_s3_err(e))
     }
-    let view = self.exec_spec(spec)?
+    let view = self.exec_spec(spec, BlindOpKind::Payload)?
     match seep_s3::parse_get_object_response(view, None, 16777216L) {
       Ok(res) => Ok(Some(res.body))
       Err(seep_s3::S3Error::NotFound(_, _)) => Ok(None)
@@ -415,12 +535,17 @@ impl seep::BlindStore for S3BlindStore {
       Ok(s) => s
       Err(e) => return Err(map_s3_err(e))
     }
-    let view = self.exec_spec(spec)?
+    let view = self.exec_spec(spec, BlindOpKind::Payload)?
     match seep_s3::parse_put_object_response(view) {
       Ok(_) => Ok(seep::BlindCreate::Created)
-      Err(seep_s3::S3Error::PreconditionFailed(_)) => Ok(seep::BlindCreate::Exists)
-      Err(seep_s3::S3Error::Conflict(_)) => Ok(seep::BlindCreate::Exists)
-      Err(e) => Err(map_s3_err(e))
+      Err(seep_s3::S3Error::PreconditionFailed(_)) => {
+        self.traffic.exists_count = self.traffic.exists_count + 1L
+        Ok(seep::BlindCreate::Exists)
+      }
+      Err(e) => {
+        self.last_err = Some("s3 create: " + e.to_string())
+        Err(map_s3_err(e))
+      }
     }
   }
 
@@ -430,7 +555,7 @@ impl seep::BlindStore for S3BlindStore {
       Ok(s) => s
       Err(e) => return Err(map_s3_err(e))
     }
-    let view = self.exec_spec(spec)?
+    let view = self.exec_spec(spec, BlindOpKind::Control)?
     match seep_s3::parse_delete_object_response(view) {
       Ok(seep_s3::DeleteOutcome::Deleted) => Ok(())
       Ok(seep_s3::DeleteOutcome::AcceptedPending) => {
@@ -447,6 +572,13 @@ impl seep::BlindStore for S3BlindStore {
 // WebDavBlindStore (RFC 4918 PROPFIND/MKCOL/PUT/MOVE/DELETE/Range via seep_webdav + HttpHop)
 // ---------------------------------------------------------------------------------------------
 
+struct WebDavListSnapshot {
+  prefix : String
+  scope_prefix : String
+  files : Array[String]
+  captured_ms : Int64
+}
+
 ///| `seep::BlindStore` backed by a WebDAV server via `seep_webdav` and the same `HttpHop`.
 pub struct WebDavBlindStore {
   priv w : World
@@ -457,6 +589,11 @@ pub struct WebDavBlindStore {
   priv temp_dir : String
   priv pending_deletes_list : Array[String]
   priv mut last_err : Option[String]
+  priv mut list_cache : Array[WebDavListSnapshot]
+  priv mut list_cache_max_snapshots : Int
+  priv mut list_cache_max_entries : Int
+  priv mut list_cache_ttl_ms : Int64
+  priv traffic : BlindTrafficCounters
 }
 
 ///| Create a `WebDavBlindStore` sharing the provided `HttpHop` Keep-Alive client.
@@ -474,16 +611,70 @@ pub fn WebDavBlindStore::new(
     temp_dir: "tmp",
     pending_deletes_list: [],
     last_err: None,
+    list_cache: [],
+    list_cache_max_snapshots: default_webdav_list_cache_max_snapshots,
+    list_cache_max_entries: default_webdav_list_cache_max_entries,
+    list_cache_ttl_ms: default_webdav_list_cache_ttl_ms,
+    traffic: blind_traffic_counters_new(),
   }
 }
 
 ///| Override `PropfindLimits` (e.g. `server_item_limit: Some(750)` for capped WebDAV servers).
+///| Clears any cached directory snapshots captured under the previous limits.
 pub fn WebDavBlindStore::with_limits(
   self : WebDavBlindStore,
   limits : seep_webdav::PropfindLimits,
 ) -> WebDavBlindStore {
   self.limits = limits
+  self.list_cache = []
   self
+}
+
+///| Configure bounded memory limits for the directory listing snapshot cache.
+///| Setting `max_snapshots <= 0` or `max_entries <= 0` disables caching.
+pub fn WebDavBlindStore::with_list_cache_limits(
+  self : WebDavBlindStore,
+  max_snapshots : Int,
+  max_entries : Int,
+) -> WebDavBlindStore {
+  self.list_cache_max_snapshots = if max_snapshots < 0 { 0 } else { max_snapshots }
+  self.list_cache_max_entries = if max_entries < 0 { 0 } else { max_entries }
+  if self.list_cache_max_snapshots == 0 || self.list_cache_max_entries == 0 {
+    self.list_cache = []
+  } else {
+    let filtered : Array[WebDavListSnapshot] = []
+    let mut i = 0
+    while i < self.list_cache.length() {
+      let snap = self.list_cache[i]
+      if snap.files.length() <= self.list_cache_max_entries {
+        filtered.push(snap)
+      }
+      i = i + 1
+    }
+    if filtered.length() > self.list_cache_max_snapshots {
+      let start = filtered.length() - self.list_cache_max_snapshots
+      let trimmed : Array[WebDavListSnapshot] = []
+      let mut j = start
+      while j < filtered.length() {
+        trimmed.push(filtered[j])
+        j = j + 1
+      }
+      self.list_cache = trimmed
+    } else {
+      self.list_cache = filtered
+    }
+  }
+  self
+}
+
+///| Clear all cached directory listing snapshots so the next `list` fetches a fresh remote view.
+pub fn WebDavBlindStore::invalidate_list_cache(self : WebDavBlindStore) -> Unit {
+  self.list_cache = []
+}
+
+///| Return a monotonic snapshot of real HTTP body traffic executed by this `WebDavBlindStore`.
+pub fn WebDavBlindStore::traffic_stats(self : WebDavBlindStore) -> BlindTrafficStats {
+  blind_traffic_snapshot(self.traffic)
 }
 
 ///| Return the last detailed HTTP/WebDAV error message, if any.
@@ -533,6 +724,7 @@ fn map_dav_err(e : seep_webdav::WebDavError) -> seep::SeepError {
 fn WebDavBlindStore::exec_spec(
   self : WebDavBlindStore,
   spec : seep_webdav::HttpRequestSpec,
+  kind : BlindOpKind,
 ) -> Result[seep_webdav::HttpResponseView, seep::SeepError] {
   let req = HttpHopRequest::{
     method: spec.method,
@@ -541,7 +733,9 @@ fn WebDavBlindStore::exec_spec(
     body: spec.body,
     allow_redirects: spec.allow_redirects,
   }
-  match self.hop.send(self.w, req) {
+  let (res, attempts) = self.hop.send_with_attempts(self.w, req)
+  record_blind_attempts(self.traffic, kind, attempts)
+  match res {
     Ok(resp) => Ok(hop_resp_to_dav_view(resp))
     Err(e) => {
       self.last_err = Some("hop: " + e.to_string())
@@ -561,7 +755,7 @@ fn WebDavBlindStore::ensure_parents(
   let mut i = 0
   while i < plan.length() {
     let (dir_path, req) = plan[i]
-    let view = self.exec_spec(req)?
+    let view = self.exec_spec(req, BlindOpKind::Control)?
     match seep_webdav::parse_mkcol_response(view) {
       Ok(seep_webdav::MkcolOutcome::Ready) => self.known_dirs.set(dir_path, true)
       Ok(seep_webdav::MkcolOutcome::VerifyExisting) => {
@@ -569,7 +763,7 @@ fn WebDavBlindStore::ensure_parents(
           Ok(r) => r
           Err(e) => return Err(map_dav_err(e))
         }
-        let pf_view = self.exec_spec(pf_req)?
+        let pf_view = self.exec_spec(pf_req, BlindOpKind::Control)?
         match seep_webdav::verify_collection_depth0(self.cfg, dir_path, pf_view, self.limits) {
           Ok(_) => self.known_dirs.set(dir_path, true)
           Err(e) => return Err(map_dav_err(e))
@@ -591,18 +785,156 @@ fn strip_trailing_slash(s : String) -> String {
   }
 }
 
-fn WebDavBlindStore::collect_files_recursive(
+fn dir_scope_prefix(dir_rel : String) -> String {
+  if dir_rel.length() == 0 {
+    ""
+  } else {
+    dir_rel + "/"
+  }
+}
+
+fn snapshot_covers_query(snap : WebDavListSnapshot, query_prefix : String) -> Bool {
+  if query_prefix == snap.prefix {
+    return true
+  }
+  if snap.scope_prefix.length() == 0 {
+    return query_prefix.length() == 0 || query_prefix.ends_with("/")
+  }
+  query_prefix.starts_with(snap.scope_prefix) && query_prefix.ends_with("/")
+}
+
+fn snapshot_affected_by_path(snap : WebDavListSnapshot, path : String) -> Bool {
+  if snap.scope_prefix.length() == 0 {
+    return true
+  }
+  path == snap.prefix || path.starts_with(snap.scope_prefix) || snap.scope_prefix.starts_with(path)
+}
+
+fn WebDavBlindStore::invalidate_list_cache_for_path(self : WebDavBlindStore, path : String) -> Unit {
+  if self.list_cache.length() == 0 {
+    return
+  }
+  let kept : Array[WebDavListSnapshot] = []
+  let mut i = 0
+  while i < self.list_cache.length() {
+    let snap = self.list_cache[i]
+    if !snapshot_affected_by_path(snap, path) {
+      kept.push(snap)
+    }
+    i = i + 1
+  }
+  self.list_cache = kept
+}
+
+fn WebDavBlindStore::find_cached_list(
+  self : WebDavBlindStore,
+  query_prefix : String,
+  now_ms : Int64,
+) -> Option[Array[String]] {
+  if self.list_cache.length() == 0 {
+    return None
+  }
+  let live : Array[WebDavListSnapshot] = []
+  let mut hit_idx = -1
+  let mut i = 0
+  while i < self.list_cache.length() {
+    let snap = self.list_cache[i]
+    let expired = self.list_cache_ttl_ms > 0L && (now_ms - snap.captured_ms) > self.list_cache_ttl_ms
+    if !expired {
+      if snapshot_covers_query(snap, query_prefix) {
+        hit_idx = live.length()
+      }
+      live.push(snap)
+    }
+    i = i + 1
+  }
+  self.list_cache = live
+  if hit_idx < 0 {
+    return None
+  }
+  let hit = self.list_cache[hit_idx]
+  // Move hit to back (LRU) so active snapshots stay hot.
+  if hit_idx + 1 < self.list_cache.length() {
+    let reordered : Array[WebDavListSnapshot] = []
+    let mut j = 0
+    while j < self.list_cache.length() {
+      if j != hit_idx {
+        reordered.push(self.list_cache[j])
+      }
+      j = j + 1
+    }
+    reordered.push(hit)
+    self.list_cache = reordered
+  }
+  Some(hit.files)
+}
+
+fn WebDavBlindStore::store_cached_list(
+  self : WebDavBlindStore,
+  prefix : String,
+  scope_prefix : String,
+  files : Array[String],
+  now_ms : Int64,
+) -> Unit {
+  if self.list_cache_max_snapshots <= 0 || self.list_cache_max_entries <= 0 {
+    return
+  }
+  if files.length() > self.list_cache_max_entries {
+    return
+  }
+  let next : Array[WebDavListSnapshot] = []
+  let mut i = 0
+  while i < self.list_cache.length() {
+    let snap = self.list_cache[i]
+    let expired = self.list_cache_ttl_ms > 0L && (now_ms - snap.captured_ms) > self.list_cache_ttl_ms
+    if !expired && snap.scope_prefix != scope_prefix {
+      next.push(snap)
+    }
+    i = i + 1
+  }
+  while next.length() >= self.list_cache_max_snapshots {
+    let shifted : Array[WebDavListSnapshot] = []
+    let mut j = 1
+    while j < next.length() {
+      shifted.push(next[j])
+      j = j + 1
+    }
+    self.list_cache = shifted
+    self.list_cache.push(
+      WebDavListSnapshot::{
+        prefix: prefix,
+        scope_prefix: scope_prefix,
+        files: files,
+        captured_ms: now_ms,
+      },
+    )
+    return
+  }
+  next.push(
+    WebDavListSnapshot::{
+      prefix: prefix,
+      scope_prefix: scope_prefix,
+      files: files,
+      captured_ms: now_ms,
+    },
+  )
+  self.list_cache = next
+}
+
+fn WebDavBlindStore::collect_files_recursive_inner(
   self : WebDavBlindStore,
   dir_rel : String,
+  filter_prefix : String,
   out : Array[String],
-) -> Result[Unit, seep::SeepError] {
+  stop_after : Int,
+) -> Result[Bool, seep::SeepError] {
   let req = match seep_webdav::propfind_request(self.cfg, dir_rel, seep_webdav::DavDepth::One) {
     Ok(r) => r
     Err(e) => return Err(map_dav_err(e))
   }
-  let view = self.exec_spec(req)?
+  let view = self.exec_spec(req, BlindOpKind::DirList)?
   if view.status == 404 || view.status == 410 {
-    return Ok(())
+    return Ok(false)
   }
   let parsed = match seep_webdav::parse_propfind_response(
     self.cfg,
@@ -632,17 +964,158 @@ fn WebDavBlindStore::collect_files_recursive(
     )
     return Err(seep::SeepError::Storage)
   }
+  if stop_after > 0 {
+    // Merge direct matching files and relevant child collections into one list ordered by exact
+    // full-path lexicographic key (`rel_path` for files, `dir_clean + "/"` for directories) so
+    // early-stop probing strictly preserves global lexicographic order (e.g. `a-/x < a-b < a.txt < a/f < a0`).
+    let items : Array[WebDavScanItem] = []
+    let mut i = 0
+    while i < parsed.entries.length() {
+      let entry = parsed.entries[i]
+      if entry.is_collection {
+        let dir_clean = strip_trailing_slash(entry.rel_path)
+        let dir_key = dir_clean + "/"
+        if filter_prefix.length() == 0 ||
+        dir_key.starts_with(filter_prefix) ||
+        filter_prefix.starts_with(dir_key) {
+          items.push(WebDavScanItem::{ sort_key: dir_key, path: dir_clean, is_dir: true })
+        }
+      } else if entry.kind == seep_webdav::ResourceKind::File {
+        if entry.rel_path.starts_with(filter_prefix) {
+          items.push(WebDavScanItem::{ sort_key: entry.rel_path, path: entry.rel_path, is_dir: false })
+        }
+      }
+      i = i + 1
+    }
+    sort_webdav_scan_items(items)
+    let mut idx = 0
+    while idx < items.length() {
+      let item = items[idx]
+      if item.is_dir {
+        let child_stopped = self.collect_files_recursive_inner(item.path, filter_prefix, out, stop_after)?
+        if out.length() >= stop_after {
+          return Ok(child_stopped || idx + 1 < items.length())
+        }
+      } else {
+        out.push(item.path)
+        if out.length() >= stop_after {
+          return Ok(idx + 1 < items.length())
+        }
+      }
+      idx = idx + 1
+    }
+    return Ok(false)
+  }
+  let child_dirs : Array[String] = []
   let mut i = 0
   while i < parsed.entries.length() {
     let entry = parsed.entries[i]
     if entry.is_collection {
-      self.collect_files_recursive(strip_trailing_slash(entry.rel_path), out)?
+      child_dirs.push(strip_trailing_slash(entry.rel_path))
     } else if entry.kind == seep_webdav::ResourceKind::File {
       out.push(entry.rel_path)
     }
     i = i + 1
   }
-  Ok(())
+  let mut ci = 0
+  while ci < child_dirs.length() {
+    let _ = self.collect_files_recursive_inner(child_dirs[ci], filter_prefix, out, stop_after)?
+    ci = ci + 1
+  }
+  Ok(false)
+}
+
+struct WebDavScanItem {
+  sort_key : String
+  path : String
+  is_dir : Bool
+}
+
+fn sort_webdav_scan_items(items : Array[WebDavScanItem]) -> Unit {
+  let n = items.length()
+  if n <= 1 {
+    return
+  }
+  // Bottom-up merge sort: O(n log n) worst-case, zero recursion stack growth.
+  let mut aux : Array[WebDavScanItem] = []
+  let mut k = 0
+  while k < n {
+    aux.push(items[k])
+    k = k + 1
+  }
+  let mut width = 1
+  while width < n {
+    let mut left = 0
+    while left < n {
+      let mid = if left + width < n { left + width } else { n }
+      let right = if left + width * 2 < n { left + width * 2 } else { n }
+      let mut i = left
+      let mut j = mid
+      let mut out_idx = left
+      while i < mid && j < right {
+        if items[i].sort_key <= items[j].sort_key {
+          aux[out_idx] = items[i]
+          i = i + 1
+        } else {
+          aux[out_idx] = items[j]
+          j = j + 1
+        }
+        out_idx = out_idx + 1
+      }
+      while i < mid {
+        aux[out_idx] = items[i]
+        i = i + 1
+        out_idx = out_idx + 1
+      }
+      while j < right {
+        aux[out_idx] = items[j]
+        j = j + 1
+        out_idx = out_idx + 1
+      }
+      let mut c = left
+      while c < right {
+        items[c] = aux[c]
+        c = c + 1
+      }
+      left = left + width * 2
+    }
+    width = width * 2
+  }
+}
+
+fn is_seep_blob_object_path(name : String) -> Bool {
+  name.starts_with("b/") || name.contains("/b/")
+}
+
+fn slice_list_page(
+  all : Array[String],
+  prefix : String,
+  cursor : Option[String],
+  limit : Int,
+) -> seep::BlindPage {
+  let max_items = if limit <= 0 { 1 } else { limit }
+  let names : Array[String] = []
+  let mut next : Option[String] = None
+  let mut i = 0
+  while i < all.length() {
+    let name = all[i]
+    if name.starts_with(prefix) {
+      let after_cursor = match cursor {
+        Some(c) => name > c
+        None => true
+      }
+      if after_cursor {
+        if names.length() < max_items {
+          names.push(name)
+        } else {
+          next = Some(names[names.length() - 1])
+          break
+        }
+      }
+    }
+    i = i + 1
+  }
+  seep::BlindPage::{ names: names, next: next }
 }
 
 ///| Ranged byte read (`[start, end_inclusive]`) for resumable blob pack downloads.
@@ -681,7 +1154,9 @@ pub fn WebDavBlindStore::get_range(
       body: spec.body,
       allow_redirects: spec.allow_redirects,
     }
-    let resp = self.hop.send(self.w, req)?
+    let (send_res, attempts) = self.hop.send_with_attempts(self.w, req)
+    record_blind_attempts(self.traffic, BlindOpKind::Payload, attempts)
+    let resp = send_res?
     let remaining_budget = max_bytes - combined.length().to_int64()
     if remaining_budget < 0L {
       return Err(RuntimeError::Http("WebDAV get_range exceeded max_bytes"))
@@ -759,7 +1234,10 @@ pub fn WebDavBlindStore::delete_checked(
     body: spec.body,
     allow_redirects: spec.allow_redirects,
   }
-  let resp = self.hop.send(self.w, req)?
+  self.invalidate_list_cache_for_path(name)
+  let (send_res, attempts) = self.hop.send_with_attempts(self.w, req)
+  record_blind_attempts(self.traffic, BlindOpKind::Control, attempts)
+  let resp = send_res?
   match seep_webdav::parse_delete_response(hop_resp_to_dav_view(resp)) {
     Ok(seep_webdav::DeleteOutcome::AcceptedPending) => {
       self.pending_deletes_list.push(name)
@@ -777,33 +1255,23 @@ impl seep::BlindStore for WebDavBlindStore {
     cursor : Option[String],
     limit : Int,
   ) -> Result[seep::BlindPage, seep::SeepError] {
+    let now_ms = monotonic_ms()
+    match self.find_cached_list(prefix, now_ms) {
+      Some(cached) => return Ok(slice_list_page(cached, prefix, cursor, limit))
+      None => ()
+    }
     let dir_rel = strip_trailing_slash(prefix)
     let all : Array[String] = []
-    self.collect_files_recursive(dir_rel, all)?
+    // Lightweight probe for `limit == 1` with no cursor (e.g. connection Test on `r/`):
+    // stop as soon as 2 matching files are observed and NEVER cache an early-stopped scan.
+    let probe_only = limit == 1 && cursor.is_none()
+    let stop_after = if probe_only { 2 } else { 0 }
+    let stopped_early = self.collect_files_recursive_inner(dir_rel, prefix, all, stop_after)?
     all.sort()
-    let max_items = if limit <= 0 { 1 } else { limit }
-    let names : Array[String] = []
-    let mut next : Option[String] = None
-    let mut i = 0
-    while i < all.length() {
-      let name = all[i]
-      if name.starts_with(prefix) {
-        let after_cursor = match cursor {
-          Some(c) => name > c
-          None => true
-        }
-        if after_cursor {
-          if names.length() < max_items {
-            names.push(name)
-          } else {
-            next = Some(names[names.length() - 1])
-            break
-          }
-        }
-      }
-      i = i + 1
+    if !probe_only && !stopped_early {
+      self.store_cached_list(prefix, dir_scope_prefix(dir_rel), all, now_ms)
     }
-    Ok(seep::BlindPage::{ names: names, next: next })
+    Ok(slice_list_page(all, prefix, cursor, limit))
   }
 
   fn get(self : WebDavBlindStore, name : String) -> Result[Option[Bytes], seep::SeepError] {
@@ -811,7 +1279,7 @@ impl seep::BlindStore for WebDavBlindStore {
       Ok(s) => s
       Err(e) => return Err(map_dav_err(e))
     }
-    let view = self.exec_spec(spec)?
+    let view = self.exec_spec(spec, BlindOpKind::Payload)?
     match seep_webdav::parse_get_response(view, None, 16777216L) {
       Ok(res) => Ok(Some(res.body))
       Err(seep_webdav::WebDavError::NotFound(_, _)) => Ok(None)
@@ -843,17 +1311,20 @@ impl seep::BlindStore for WebDavBlindStore {
       Ok(p) => p
       Err(e) => return Err(map_dav_err(e))
     }
-    let put_view = self.exec_spec(plan.put_request)?
+    self.invalidate_list_cache_for_path(plan.temp_rel_path)
+    let put_view = self.exec_spec(plan.put_request, BlindOpKind::Payload)?
     match seep_webdav::parse_put_response(put_view) {
       Ok(_) => ()
       Err(e) => return Err(map_dav_err(e))
     }
-    match self.exec_spec(plan.move_request) {
+    self.invalidate_list_cache_for_path(name)
+    match self.exec_spec(plan.move_request, BlindOpKind::Control) {
       Ok(move_view) =>
       match seep_webdav::parse_move_response(move_view) {
         Ok(_) => Ok(seep::BlindCreate::Created)
         Err(seep_webdav::WebDavError::PreconditionFailed(_)) => {
           let _ = self.delete(plan.temp_rel_path)
+          self.traffic.exists_count = self.traffic.exists_count + 1L
           Ok(seep::BlindCreate::Exists)
         }
         Err(e) => {
@@ -863,31 +1334,23 @@ impl seep::BlindStore for WebDavBlindStore {
       }
       Err(_) => {
         // MOVE transport outcome is ambiguous (HttpHop never blindly retries MOVE).
-        // Probe destination + temp before deciding whether MOVE committed or already existed.
-        let dest_opt = self.get(name)?
+        // Compare destination directly against our in-memory `data` without re-downloading `temp`,
+        // and always best-effort clean up `temp` even if destination GET fails.
+        let dest_res = self.get(name)
+        let _ = self.delete(plan.temp_rel_path)
+        let dest_opt = dest_res?
         match dest_opt {
-          Some(existing_bytes) => {
-            let temp_opt = self.get(plan.temp_rel_path)?
-            match temp_opt {
-              None =>
-              // Temp vanished and dest holds our exact bytes -> MOVE committed before connection dropped.
-              if existing_bytes == data {
-                Ok(seep::BlindCreate::Created)
-              } else {
-                Ok(seep::BlindCreate::Exists)
-              }
-              Some(_) => {
-                // Dest already existed (from another writer); clean up our temp.
-                let _ = self.delete(plan.temp_rel_path)
-                Ok(seep::BlindCreate::Exists)
-              }
-            }
+          Some(existing_bytes) =>
+          if existing_bytes == data {
+            Ok(seep::BlindCreate::Created)
+          } else if is_seep_blob_object_path(name) {
+            self.last_err = Some("webdav move recovery: content-addressed blob digest mismatch at " + name)
+            Err(seep::SeepError::Authentication)
+          } else {
+            self.traffic.exists_count = self.traffic.exists_count + 1L
+            Ok(seep::BlindCreate::Exists)
           }
-          None => {
-            // Destination still absent: safe to clean up or return storage error for caller retry.
-            let _ = self.delete(plan.temp_rel_path)
-            Err(seep::SeepError::Storage)
-          }
+          None => Err(seep::SeepError::Storage)
         }
       }
     }
@@ -898,7 +1361,8 @@ impl seep::BlindStore for WebDavBlindStore {
       Ok(s) => s
       Err(e) => return Err(map_dav_err(e))
     }
-    let view = self.exec_spec(spec)?
+    self.invalidate_list_cache_for_path(name)
+    let view = self.exec_spec(spec, BlindOpKind::Control)?
     match seep_webdav::parse_delete_response(view) {
       Ok(seep_webdav::DeleteOutcome::Deleted) => Ok(())
       Ok(seep_webdav::DeleteOutcome::AcceptedPending) => {

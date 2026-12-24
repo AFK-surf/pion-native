@@ -514,7 +514,14 @@ pub struct HlslShader {
   pub fragment_entry : String
 }
 
-/// What `Device::create_pipeline_with` adds to a `PipelineDesc` (v0.2 / v0.4).
+/// One WGSL module for an external backend, with its two entry points.
+pub struct WgslShader {
+  pub source : String
+  pub vertex_entry : String
+  pub fragment_entry : String
+}
+
+/// What `Device::create_pipeline_with` adds to a `PipelineDesc`.
 pub struct PipelineOptions {
   /// Depth bias on filled triangles: GLES `glPolygonOffset(factor, units)`, Metal
   /// `setDepthBias(units, slopeScale: factor)`, D3D11 `DepthBias` (rounded to integer) /
@@ -528,9 +535,11 @@ pub struct PipelineOptions {
   pub vertex_streams : Array[VertexStream]
   /// Optional HLSL shader for the Direct3D 11 backend (Windows, v0.4).
   pub hlsl : Option[HlslShader]
+  /// External backends only. Native and WebGL2 descriptors omit this module.
+  pub wgsl : Option[WgslShader]
 }
 
-/// No polygon offset, the descriptor's own single vertex stream, no HLSL shader.
+/// No polygon offset, the descriptor's own single vertex stream, no HLSL or WGSL shader.
 pub fn PipelineOptions::default() -> PipelineOptions {
   PipelineOptions::{
     polygon_offset_enabled: false,
@@ -538,6 +547,7 @@ pub fn PipelineOptions::default() -> PipelineOptions {
     polygon_offset_units: 0.0,
     vertex_streams: [],
     hlsl: None,
+    wgsl: None,
   }
 }
 

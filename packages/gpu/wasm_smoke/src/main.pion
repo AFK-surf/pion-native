@@ -804,6 +804,7 @@ fn test_hdr_instancing_points_batch(w : World, dev : gpu::Device) -> Unit {
       },
     ],
     hlsl: None,
+    wgsl: None,
   }
   let inst_pipe = ok_or(
     dev.create_pipeline_with(
@@ -1067,6 +1068,7 @@ fn test_hdr_instancing_points_batch(w : World, dev : gpu::Device) -> Unit {
         polygon_offset_units: -1.0,
         vertex_streams: [],
         hlsl: None,
+        wgsl: None,
       },
     ),
     "blend_pipe",

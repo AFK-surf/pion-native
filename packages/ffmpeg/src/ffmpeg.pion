@@ -1,0 +1,671 @@
+// Audio and video files for Pion over the system FFmpeg libraries (5.1 or later).
+//
+// A `Reader` opens a file or bytes, describes its streams and decodes them to RGBA pictures and
+// interleaved little-endian `i16` samples, in the order the file holds them, from any position. A
+// `Writer` encodes the same two into any container this FFmpeg build knows.
+//
+// Both are FFmpeg contexts behind the generation-checked handle table in `native/pion_ffmpeg.c`:
+// the handle is `priv` (callers can neither forge nor read it), every call on one handle is
+// serialized natively, `close` drains calls in flight on other threads first, and every later use
+// returns `FfmpegError::BadHandle`. Neither is closed by itself: call `close`.
+//
+// A reader opens local files only, never a URL, and one over bytes opens nothing at all, whatever
+// the input refers to.
+
+extern "C" fn pion_ffmpeg_version() -> Ptr
+extern "C" fn pion_ffmpeg_license() -> Ptr
+extern "C" fn pion_ffmpeg_set_log_level(level : Int) -> Unit
+extern "C" fn pion_ffmpeg_strerror(code : Int, buf : Ptr, cap : Int64) -> Unit
+extern "C" fn pion_ffmpeg_has_codec(name : Ptr, len : Int64, encoder : Int) -> Int
+extern "C" fn pion_ffmpeg_free(p : Ptr) -> Unit
+extern "C" fn pion_ffmpeg_reader_open(path : Ptr, path_len : Int64, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_open_bytes(data : Ptr, len : Int64, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_close(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_reader_info(h : Int64, info : Ptr, format : Ptr) -> Int
+extern "C" fn pion_ffmpeg_reader_stream(h : Int64, index : Int, info : Ptr, codec : Ptr, pixel_format : Ptr) -> Int
+extern "C" fn pion_ffmpeg_reader_next(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_seek(h : Int64, pos_us : Int64) -> Int
+extern "C" fn pion_ffmpeg_writer_open(path : Ptr, path_len : Int64, names : Ptr, names_len : Int64, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_writer_video(h : Int64, rgba : Ptr, len : Int64, pts_us : Int64) -> Int
+extern "C" fn pion_ffmpeg_writer_audio(h : Int64, pcm : Ptr, len : Int64) -> Int
+extern "C" fn pion_ffmpeg_writer_finish(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_writer_close(h : Int64) -> Int
+
+let E_BAD_HANDLE : Int = -10001
+let E_TABLE_FULL : Int = -10002
+let E_BAD_ARG : Int = -10003
+let E_NO_STREAM : Int = -10004
+let E_NO_CODEC : Int = -10005
+let E_LIMIT : Int = -10006
+let E_STATE : Int = -10007
+let E_BAD_OPTION : Int = -10008
+let E_NOMEM : Int = -10009
+
+// AVERROR(ENOENT) and AVERROR_INVALIDDATA.
+let E_NOENT : Int = -2
+let E_INVALID_DATA : Int = -1094995529
+
+let NAME_CAP : Int64 = 64L
+let UNKNOWN : Int64 = -9223372036854775807L - 1L
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// Why a call failed. `Other` carries FFmpeg's own code (`AVERROR`), which `message` describes.
+#derive(Eq)
+pub enum FfmpegError {
+  /// The handle is closed.
+  BadHandle
+  /// 1,024 readers and writers are open.
+  TableFull
+  BadArg
+  /// The input has none of the requested streams, or the writer was opened without that one.
+  NoStream
+  /// This FFmpeg build has no such decoder or encoder.
+  NoCodec
+  /// A picture above 2^28 pixels or 65,535 on a side.
+  Limit
+  /// The writer is finished, or an earlier call on it failed.
+  Finished
+  /// An encoder option that the encoder does not have.
+  BadOption
+  NoMemory
+  NotFound
+  /// The input is damaged or no media file. After `read_frame`, the next call goes on behind it.
+  InvalidData
+  Other(Int)
+}
+
+fn error_from_status(rc : Int) -> FfmpegError {
+  if rc == E_BAD_HANDLE {
+    FfmpegError::BadHandle
+  } else if rc == E_TABLE_FULL {
+    FfmpegError::TableFull
+  } else if rc == E_BAD_ARG {
+    FfmpegError::BadArg
+  } else if rc == E_NO_STREAM {
+    FfmpegError::NoStream
+  } else if rc == E_NO_CODEC {
+    FfmpegError::NoCodec
+  } else if rc == E_LIMIT {
+    FfmpegError::Limit
+  } else if rc == E_STATE {
+    FfmpegError::Finished
+  } else if rc == E_BAD_OPTION {
+    FfmpegError::BadOption
+  } else if rc == E_NOMEM {
+    FfmpegError::NoMemory
+  } else if rc == E_NOENT {
+    FfmpegError::NotFound
+  } else if rc == E_INVALID_DATA {
+    FfmpegError::InvalidData
+  } else {
+    FfmpegError::Other(rc)
+  }
+}
+
+/// The native status code of this error.
+pub fn FfmpegError::status(self : FfmpegError) -> Int {
+  match self {
+    BadHandle => E_BAD_HANDLE
+    TableFull => E_TABLE_FULL
+    BadArg => E_BAD_ARG
+    NoStream => E_NO_STREAM
+    NoCodec => E_NO_CODEC
+    Limit => E_LIMIT
+    Finished => E_STATE
+    BadOption => E_BAD_OPTION
+    NoMemory => E_NOMEM
+    NotFound => E_NOENT
+    InvalidData => E_INVALID_DATA
+    Other(code) => code
+  }
+}
+
+/// Human-readable description.
+pub fn FfmpegError::message(self : FfmpegError) -> String {
+  let buf = ptr_alloc(256L)
+  pion_ffmpeg_strerror(self.status(), buf, 256L)
+  let s = cstr_to_str(buf)
+  ptr_free(buf)
+  s
+}
+
+fn status_unit(rc : Int) -> Result[Unit, FfmpegError] {
+  if rc >= 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+fn flag(b : Bool) -> Int64 {
+  if b {
+    1L
+  } else {
+    0L
+  }
+}
+
+fn known(v : Int64) -> Option[Int64] {
+  if v == UNKNOWN {
+    None
+  } else {
+    Some(v)
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The FFmpeg build
+// ---------------------------------------------------------------------------------------------
+
+/// Version of the linked FFmpeg (for example `7.1.1`).
+pub fn version() -> String {
+  cstr_to_str(pion_ffmpeg_version())
+}
+
+/// Licence of the linked FFmpeg build (for example `GPL version 2 or later`), which a program
+/// shipped with it has to keep.
+pub fn license() -> String {
+  cstr_to_str(pion_ffmpeg_license())
+}
+
+/// Whether this FFmpeg build has the encoder of that name (`libx264`, `h264_videotoolbox`, `aac`).
+pub fn has_encoder(name : String) -> Bool {
+  let rc = pion_ffmpeg_has_codec(str_data_ptr(name), name.length().to_int64(), 1)
+  let _ = name.length()
+  rc == 1
+}
+
+/// Whether this FFmpeg build has the decoder of that name (`h264`, `libdav1d`).
+pub fn has_decoder(name : String) -> Bool {
+  let rc = pion_ffmpeg_has_codec(str_data_ptr(name), name.length().to_int64(), 0)
+  let _ = name.length()
+  rc == 1
+}
+
+/// What FFmpeg prints to stderr.
+#derive(Eq)
+pub enum LogLevel {
+  Quiet
+  Error
+  Warning
+  Info
+  Debug
+}
+
+/// Sets what FFmpeg prints to stderr, for the whole process. Until the first call, opening a reader
+/// or a writer sets `Error`.
+pub fn set_log_level(level : LogLevel) -> Unit {
+  pion_ffmpeg_set_log_level(
+    match level {
+      Quiet => -8
+      Error => 16
+      Warning => 24
+      Info => 32
+      Debug => 48
+    },
+  )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reader
+// ---------------------------------------------------------------------------------------------
+
+/// What a reader decodes, and into what.
+pub val struct ReadOptions {
+  /// Decode the best video stream.
+  pub video : Bool
+  /// Decode the best audio stream.
+  pub audio : Bool
+  /// Picture size. 0 is the source's own; with one of them 0, that one keeps the aspect ratio.
+  pub width : Int
+  pub height : Int
+  /// Sample rate (Hz) and channels. 0 is the source's own.
+  pub sample_rate : Int
+  pub channels : Int
+  /// Decoder threads. 0 is automatic.
+  pub threads : Int
+}
+
+/// Both streams, pictures and samples as the source has them.
+pub fn read_options() -> ReadOptions {
+  ReadOptions::{ video: true, audio: true, width: 0, height: 0, sample_rate: 0, channels: 0, threads: 0 }
+}
+
+#derive(Eq)
+pub enum StreamKind {
+  Video
+  Audio
+  Subtitle
+  Other
+}
+
+/// One stream of the input. What does not apply to its kind, or is not known, is 0 or empty.
+pub val struct StreamInfo {
+  pub index : Int
+  pub kind : StreamKind
+  /// FFmpeg's codec name (`h264`, `aac`).
+  pub codec : String
+  pub duration_us : Option[Int64]
+  pub bit_rate : Int64
+  /// Size of the coded picture, before `rotation`.
+  pub width : Int
+  pub height : Int
+  pub pixel_format : String
+  /// Frames per second as a fraction.
+  pub fps_num : Int
+  pub fps_den : Int
+  /// Shape of one pixel as a fraction (1 / 1 for square ones).
+  pub sar_num : Int
+  pub sar_den : Int
+  /// Clockwise degrees (0..359) to turn the decoded pictures by; phones record this way.
+  pub rotation : Int
+  pub sample_rate : Int
+  pub channels : Int
+  /// A cover picture, not a video. It is never decoded by `read_frame`.
+  pub attached_picture : Bool
+  pub is_default : Bool
+}
+
+/// What the input is.
+pub struct MediaInfo {
+  /// FFmpeg's names of the container (`mov,mp4,m4a,3gp,3g2,mj2`).
+  pub format : String
+  pub duration_us : Option[Int64]
+  pub bit_rate : Int64
+  pub streams : Array[StreamInfo]
+  /// Index of the streams `read_frame` decodes.
+  pub video : Option[Int]
+  pub audio : Option[Int]
+}
+
+/// A decoded picture: `width * height * 4` bytes, rows top-down without padding, alpha 255 where
+/// the source has none.
+pub struct VideoFrame {
+  /// When it is shown, from the start of the input.
+  pub pts_us : Int64
+  /// 0 = unknown.
+  pub duration_us : Int64
+  pub width : Int
+  pub height : Int
+  pub rgba : Bytes
+}
+
+/// Decoded sound: interleaved little-endian `i16`, `samples * channels * 2` bytes.
+pub struct AudioFrame {
+  pub pts_us : Int64
+  pub duration_us : Int64
+  pub sample_rate : Int
+  pub channels : Int
+  /// Samples per channel.
+  pub samples : Int
+  pub pcm : Bytes
+}
+
+pub enum Frame {
+  Video(VideoFrame)
+  Audio(AudioFrame)
+}
+
+/// An open input. Copies share one native reader.
+pub val struct Reader {
+  priv handle : Int64
+}
+
+fn cells(values : Array[Int64]) -> Ptr {
+  let p = ptr_alloc((values.length() * 8).to_int64())
+  for i in 0..<values.length() {
+    ptr_write_i64(p, (i * 8).to_int64(), values[i])
+  }
+  p
+}
+
+fn read_cells(o : ReadOptions) -> Ptr {
+  cells([
+    flag(o.video),
+    flag(o.audio),
+    o.width.to_int64(),
+    o.height.to_int64(),
+    o.sample_rate.to_int64(),
+    o.channels.to_int64(),
+    o.threads.to_int64(),
+  ])
+}
+
+fn reader_from(h : Int64) -> Result[Reader, FfmpegError] {
+  if h > 0L {
+    Ok(Reader::{ handle: h })
+  } else {
+    Err(error_from_status(h.to_int()))
+  }
+}
+
+/// Opens the file at `path` and the decoders `options` asks for. A stream that the file does not
+/// have is left out; `NoStream` when it has none of them.
+pub fn Reader::open(path : String, options : ReadOptions) -> Result[Reader, FfmpegError] {
+  let cfg = read_cells(options)
+  let h = pion_ffmpeg_reader_open(str_data_ptr(path), path.length().to_int64(), cfg)
+  let _ = path.length()
+  ptr_free(cfg)
+  reader_from(h)
+}
+
+/// `open` on a copy of `data`.
+pub fn Reader::open_bytes(data : Bytes, options : ReadOptions) -> Result[Reader, FfmpegError] {
+  let cfg = read_cells(options)
+  let h = pion_ffmpeg_reader_open_bytes(bytes_data_ptr(data), data.length().to_int64(), cfg)
+  let _ = data.length()
+  ptr_free(cfg)
+  reader_from(h)
+}
+
+fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError] {
+  let info = ptr_alloc(112L + 2L * NAME_CAP)
+  let codec = ptr_offset(info, 112L)
+  let pixel_format = ptr_offset(info, 112L + NAME_CAP)
+  let rc = pion_ffmpeg_reader_stream(self.handle, index, info, codec, pixel_format)
+  let out = if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    let at = fn(i : Int) -> Int { ptr_read_i64(info, (i * 8).to_int64()).to_int() }
+    Ok(
+      StreamInfo::{
+        index,
+        kind: match at(0) {
+          1 => StreamKind::Video
+          2 => StreamKind::Audio
+          3 => StreamKind::Subtitle
+          _ => StreamKind::Other
+        },
+        codec: cstr_to_str(codec),
+        duration_us: known(ptr_read_i64(info, 80L)),
+        bit_rate: ptr_read_i64(info, 88L),
+        width: at(1),
+        height: at(2),
+        pixel_format: cstr_to_str(pixel_format),
+        fps_num: at(3),
+        fps_den: at(4),
+        sar_num: at(5),
+        sar_den: at(6),
+        rotation: at(7),
+        sample_rate: at(8),
+        channels: at(9),
+        attached_picture: at(12) == 1,
+        is_default: at(13) == 1,
+      },
+    )
+  }
+  ptr_free(info)
+  out
+}
+
+/// Describes the container and every stream of it.
+pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError] {
+  let cell = ptr_alloc(32L + NAME_CAP)
+  let n = pion_ffmpeg_reader_info(self.handle, cell, ptr_offset(cell, 32L))
+  if n < 0 {
+    ptr_free(cell)
+    return Err(error_from_status(n))
+  }
+  let format = cstr_to_str(ptr_offset(cell, 32L))
+  let duration_us = known(ptr_read_i64(cell, 0L))
+  let bit_rate = ptr_read_i64(cell, 8L)
+  let video = ptr_read_i64(cell, 16L).to_int()
+  let audio = ptr_read_i64(cell, 24L).to_int()
+  ptr_free(cell)
+  let streams : Array[StreamInfo] = []
+  for i in 0..<n {
+    streams.push(self.stream(i)?)
+  }
+  Ok(
+    MediaInfo::{
+      format,
+      duration_us,
+      bit_rate,
+      streams,
+      video: if video < 0 { None } else { Some(video) },
+      audio: if audio < 0 { None } else { Some(audio) },
+    },
+  )
+}
+
+/// Decodes the next frame, video and audio as they come in the input; `None` at the end. After
+/// `InvalidData` the next call goes on behind the damage.
+pub fn Reader::read_frame(self : Reader) -> Result[Option[Frame], FfmpegError] {
+  let cell = ptr_alloc(72L)
+  let n = pion_ffmpeg_reader_next(self.handle, cell, ptr_offset(cell, 8L))
+  if n <= 0L {
+    ptr_free(cell)
+    return if n == 0L { Ok(None) } else { Err(error_from_status(n.to_int())) }
+  }
+  let data = ptr_read_ptr(cell, 0L)
+  let bytes = bytes_from_ptr(data, n.to_int())
+  pion_ffmpeg_free(data)
+  let at = fn(i : Int) -> Int { ptr_read_i64(cell, (8 + i * 8).to_int64()).to_int() }
+  let pts_us = ptr_read_i64(cell, 16L)
+  let duration_us = ptr_read_i64(cell, 24L)
+  let frame = if at(0) == 1 {
+    Frame::Video(VideoFrame::{ pts_us, duration_us, width: at(3), height: at(4), rgba: bytes })
+  } else {
+    Frame::Audio(
+      AudioFrame::{ pts_us, duration_us, sample_rate: at(5), channels: at(6), samples: at(7), pcm: bytes },
+    )
+  }
+  ptr_free(cell)
+  Ok(Some(frame))
+}
+
+/// Moves to `pos_us` from the start. The next picture is the one shown at that time, wherever the
+/// keyframes are, and the next sound is the block that holds it. Past the end nothing is left.
+pub fn Reader::seek(self : Reader, pos_us : Int64) -> Result[Unit, FfmpegError] {
+  status_unit(pion_ffmpeg_reader_seek(self.handle, pos_us))
+}
+
+/// Closes the reader; later calls on any copy return `Err(BadHandle)`.
+pub fn Reader::close(self : Reader) -> Result[Unit, FfmpegError] {
+  status_unit(pion_ffmpeg_reader_close(self.handle))
+}
+
+/// Describes the file at `path` without decoding it.
+pub fn probe(path : String) -> Result[MediaInfo, FfmpegError] {
+  let r = Reader::open(path, ReadOptions::{ ..read_options(), video: false, audio: false })?
+  let info = r.info()
+  let _ = r.close()
+  info
+}
+
+/// The picture shown at `pos_us`; with a size, scaled to it (see `ReadOptions`). `None` past the
+/// end of the video. To take many from one file, keep a `Reader` and `seek`.
+pub fn picture_at(
+  path : String,
+  pos_us : Int64,
+  width : Int = 0,
+  height : Int = 0,
+) -> Result[Option[VideoFrame], FfmpegError] {
+  let r = Reader::open(path, ReadOptions::{ ..read_options(), audio: false, width, height })?
+  let out = match r.seek(pos_us) {
+    Ok(_) =>
+    match r.read_frame() {
+      Ok(Some(Video(f))) => Ok(Some(f))
+      Ok(_) => Ok(None)
+      Err(e) => Err(e)
+    }
+    Err(e) => Err(e)
+  }
+  let _ = r.close()
+  out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------------------------
+
+/// How to encode the pictures. Make one with `video_config`.
+pub struct VideoConfig {
+  pub width : Int
+  pub height : Int
+  /// Frames per second as a fraction (30000 / 1001 for 29.97).
+  pub fps_num : Int
+  pub fps_den : Int
+  /// Encoder name (`libx264`, `h264_videotoolbox`). Empty: the container's usual one.
+  pub encoder : String
+  /// `yuv420p` and the like. Empty: 4:2:0 where the encoder has it, else its first one.
+  pub pixel_format : String
+  /// Bits per second. 0 is the encoder's own default, very low for some (`mpeg4`: 200,000).
+  pub bit_rate : Int64
+  /// Options of the encoder: `[("crf", "20"), ("preset", "fast")]` for `libx264`.
+  pub options : Array[(String, String)]
+}
+
+/// How to encode the sound. Make one with `audio_config`.
+pub struct AudioConfig {
+  /// Rate (Hz) and channels of the samples given to `write_audio` (`ReadOptions` can ask for them). A rate the encoder does not take
+  /// is resampled to the next one it does.
+  pub sample_rate : Int
+  pub channels : Int
+  pub encoder : String
+  pub bit_rate : Int64
+  pub options : Array[(String, String)]
+}
+
+pub fn video_config(width : Int, height : Int, fps : Int) -> VideoConfig {
+  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, encoder: "", pixel_format: "", bit_rate: 0L, options: [] }
+}
+
+pub fn audio_config(sample_rate : Int, channels : Int) -> AudioConfig {
+  AudioConfig::{ sample_rate, channels, encoder: "", bit_rate: 0L, options: [] }
+}
+
+/// An output file being written. Copies share one native writer.
+pub val struct Writer {
+  priv handle : Int64
+}
+
+fn option_lines(options : Array[(String, String)]) -> Option[String] {
+  let mut out = ""
+  for pair in options {
+    let (key, value) = pair
+    if key.length() == 0 || key.contains("=") || key.contains("\n") || value.contains("\n") {
+      return None
+    }
+    out = out + key + "=" + value + "\n"
+  }
+  Some(out)
+}
+
+fn joined(names : Array[String]) -> Bytes {
+  let mut n = 0
+  for s in names {
+    n = n + s.length() + 1
+  }
+  let out = Bytes::new(n) // zeros: the terminators are there already
+  let mut at = 0
+  for s in names {
+    let b = s.to_bytes()
+    for i in 0..<b.length() {
+      out[at + i] = b[i]
+    }
+    at = at + b.length() + 1
+  }
+  out
+}
+
+/// Creates the file at `path`, replacing one that is there. `format` names the container (`mp4`,
+/// `matroska`); empty, the file name decides. Nothing is created or replaced when the configuration
+/// is refused.
+pub fn Writer::create(
+  path : String,
+  video : Option[VideoConfig],
+  audio : Option[AudioConfig],
+  format : String = "",
+  threads : Int = 0,
+) -> Result[Writer, FfmpegError] {
+  let v = match video {
+    Some(c) => c
+    None => video_config(0, 0, 0)
+  }
+  let a = match audio {
+    Some(c) => c
+    None => audio_config(0, 0)
+  }
+  let video_options = match option_lines(v.options) {
+    Some(s) => s
+    None => return Err(FfmpegError::BadArg)
+  }
+  let audio_options = match option_lines(a.options) {
+    Some(s) => s
+    None => return Err(FfmpegError::BadArg)
+  }
+  let names = joined([format, v.encoder, v.pixel_format, a.encoder, video_options, audio_options])
+  let cfg = cells([
+    flag(video.is_some()),
+    v.width.to_int64(),
+    v.height.to_int64(),
+    v.fps_num.to_int64(),
+    v.fps_den.to_int64(),
+    v.bit_rate,
+    flag(audio.is_some()),
+    a.sample_rate.to_int64(),
+    a.channels.to_int64(),
+    a.bit_rate,
+    threads.to_int64(),
+  ])
+  let h = pion_ffmpeg_writer_open(
+    str_data_ptr(path),
+    path.length().to_int64(),
+    bytes_data_ptr(names),
+    names.length().to_int64(),
+    cfg,
+  )
+  let _ = path.length()
+  let _ = names.length()
+  ptr_free(cfg)
+  if h > 0L {
+    Ok(Writer::{ handle: h })
+  } else {
+    Err(error_from_status(h.to_int()))
+  }
+}
+
+/// Encodes the next picture (`width * height * 4` bytes, rows top-down) one frame after the last.
+pub fn Writer::write_video(self : Writer, rgba : Bytes) -> Result[Unit, FfmpegError] {
+  let rc = pion_ffmpeg_writer_video(self.handle, bytes_data_ptr(rgba), rgba.length().to_int64(), -1L)
+  let _ = rgba.length()
+  status_unit(rc)
+}
+
+/// Encodes a picture shown from `pts_us` on, at the nearest frame of the configured rate. Returns
+/// `false`, and drops it, when that frame is already written.
+pub fn Writer::write_video_at(self : Writer, rgba : Bytes, pts_us : Int64) -> Result[Bool, FfmpegError] {
+  if pts_us < 0L {
+    return Err(FfmpegError::BadArg)
+  }
+  let rc = pion_ffmpeg_writer_video(self.handle, bytes_data_ptr(rgba), rgba.length().to_int64(), pts_us)
+  let _ = rgba.length()
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(rc == 1)
+  }
+}
+
+/// Encodes interleaved little-endian `i16` samples that follow those before them. With pictures too,
+/// write both in step: the file interleaves them, and holds back what is ahead.
+pub fn Writer::write_audio(self : Writer, pcm : Bytes) -> Result[Unit, FfmpegError] {
+  let rc = pion_ffmpeg_writer_audio(self.handle, bytes_data_ptr(pcm), pcm.length().to_int64())
+  let _ = pcm.length()
+  status_unit(rc)
+}
+
+/// Writes what the encoders still hold and completes the file. Then `close`.
+pub fn Writer::finish(self : Writer) -> Result[Unit, FfmpegError] {
+  status_unit(pion_ffmpeg_writer_finish(self.handle))
+}
+
+/// Closes the writer; later calls on any copy return `Err(BadHandle)`. Without `finish` before it,
+/// the file is left incomplete.
+pub fn Writer::close(self : Writer) -> Result[Unit, FfmpegError] {
+  status_unit(pion_ffmpeg_writer_close(self.handle))
+}

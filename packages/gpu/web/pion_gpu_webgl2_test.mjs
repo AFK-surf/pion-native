@@ -99,6 +99,7 @@ function desc() {
   return out;
 }
 const FMT_RGBA8 = 0;
+const FMT_DEPTH24 = 4;
 
 function batch(t, n, call) {
   const d = desc();
@@ -188,14 +189,12 @@ const tests = {
     assert.match(t.takeErr(), /context lost/);
     assert.ok(t.fns.pion_gpu_device_idle(t.dev, t.err) < 0);
   },
-  "samplers and known render targets, which a first draw makes, ask nothing"() {
+  "samplers and render targets, which come before a first draw, ask nothing"() {
     const t = open();
     const sampler = () => t.fns.pion_gpu_sampler_new(t.dev, 0, 0, 0, 0, 0, t.err);
-    const target = () => t.fns.pion_gpu_rt_new_ex(t.dev, 8, 8, FMT_RGBA8, -1, 1, 0, t.err);
+    const target = () => t.fns.pion_gpu_rt_new_ex(t.dev, 8, 8, FMT_RGBA8, FMT_DEPTH24, 4, 0, t.err);
     assert.ok(target() > 0n, t.takeErr());
-    t.s.calls.length = 0;
     assert.ok(sampler() > 0n, t.takeErr());
-    assert.ok(target() > 0n, t.takeErr());
     assert.deepEqual(waits(t.s.calls), []);
   },
   "idle polls a fence and then reports an error of the commands before it"() {

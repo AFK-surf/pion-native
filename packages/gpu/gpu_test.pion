@@ -1343,6 +1343,21 @@ test "host_api_v1_table" {
   expect(version == 1, "host_api_v1 version")
 }
 
+test "wgsl_is_external_pipeline_metadata" {
+  let desc = color_desc(false, 1, no_depth(), no_blend())
+  let shader = WgslShader::{ source: "external module", vertex_entry: "vs_main", fragment_entry: "fs_main" }
+  for base in [PipelineOptions::default(), pipe_opts(hlsl_color())] {
+    expect(!base.wgsl.is_some(), "WGSL defaults to None")
+    let options = PipelineOptions::{ ..base, wgsl: Some(shader) }
+    let plain = encode_pipeline_with(desc, Some(base))
+    let with_source = encode_pipeline_with(desc, Some(options))
+    expect(plain.length() == with_source.length(), "WGSL adds no descriptor bytes")
+    for i in 0..<plain.length() {
+      expect(plain[i] == with_source[i], "WGSL leaves descriptor bytes unchanged")
+    }
+  }
+}
+
 test "hlsl_pipeline_options_encoding" {
   let dev = match open_device() {
     Some(d) => d

@@ -204,6 +204,11 @@ need a link-time dependency on `packages/gpu`.
   `dxguid`/`uuid`); `d3dcompiler_47.dll` is loaded lazily from System32
   (`LoadLibraryExA(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`). If `d3dcompiler_47.dll` is missing,
   pipeline creation returns `Unsupported` while the device remains usable.
+- **WGSL for external backends (v0.8)**: `PipelineOptions::wgsl` defaults to `None`.
+  An external renderer can consume `WgslShader { source, vertex_entry, fragment_entry }`
+  directly from the options. The native and WebGL2 implementations neither compile
+  WGSL nor encode it in pipeline descriptors. Supply their usual shader sources too.
+  For explicit options literals, add `wgsl: None` or use `..PipelineOptions::default()`.
 - **HLSL via `PipelineOptions::hlsl`**: `HlslShader { source, vertex_entry, fragment_entry }` is
   passed through `PipelineOptions::hlsl` (default `None`, encoded as an optional v0.4 trailing
   extension after v0.2; v0.1 / v0.2 descriptors parse unchanged). Binding contract:

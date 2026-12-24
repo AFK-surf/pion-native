@@ -7,12 +7,16 @@
 #include "pion_ffmpeg.h"
 
 #include <errno.h>
+#include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avstring.h>
+#include <libavutil/display.h>
 #include <libavutil/opt.h>
 
+#include <dirent.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,13 +29,15 @@
 #define rmdir _rmdir
 static int make_dir(char *path) { return _mkdir(path); }
 #else
+#include <sys/resource.h>
 static int make_dir(char *path) { return mkdtemp(path) != NULL ? 0 : -1; }
 #endif
 
-static void sleep_ms(int ms) {
-    struct timespec t = {0, ms * 1000000L};
+static void sleep_us(int us) {
+    struct timespec t = {0, us * 1000L};
     nanosleep(&t, NULL);
 }
+static void sleep_ms(int ms) { sleep_us(ms * 1000); }
 
 #define CHECK(c)                                                                                                       \
     do {                                                                                                               \
@@ -1103,6 +1109,1950 @@ static void test_race(void) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Remuxer
+// ---------------------------------------------------------------------------------------------
+
+// What FFmpeg itself reads from a file, to compare with.
+typedef struct pkt {
+    int stream, size, key;
+    int64_t pts, dts, dur; // us; UNKNOWN = none
+    uint64_t sum;
+} pkt_t;
+typedef struct media {
+    pkt_t p[4096];
+    int n;
+    AVFormatContext *f;
+} media_t;
+
+static uint64_t sum_of(const uint8_t *p, int n) {
+    uint64_t h = 1469598103934665603u;
+    for (int i = 0; i < n; i++) {
+        h = (h ^ p[i]) * 1099511628211u;
+    }
+    return h;
+}
+
+static media_t *load(const char *path) {
+    media_t *m = calloc(1, sizeof(*m));
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(m != NULL && pkt != NULL);
+    EQ(avformat_open_input(&m->f, path, NULL, NULL), 0);
+    CHECK(avformat_find_stream_info(m->f, NULL) >= 0);
+    while (av_read_frame(m->f, pkt) >= 0) {
+        CHECK(m->n < 4096);
+        const AVRational us = {1, 1000000}, tb = m->f->streams[pkt->stream_index]->time_base;
+        pkt_t *o = &m->p[m->n++];
+        o->stream = pkt->stream_index;
+        const uint8_t *data = pkt->data;
+        o->size = pkt->size;
+        if (m->f->streams[pkt->stream_index]->codecpar->codec_id == AV_CODEC_ID_AAC && pkt->size > 7 && data[0] == 0xFF &&
+            (data[1] & 0xF7) == 0xF1) { // MPEG-TS wraps every AAC packet in an ADTS header
+            data += 7;
+            o->size -= 7;
+        }
+        const AVCodecParameters *par = m->f->streams[pkt->stream_index]->codecpar;
+        if (par->codec_id == AV_CODEC_ID_MPEG4 && par->extradata_size > 0 && pkt->size > par->extradata_size &&
+            memcmp(data, par->extradata, (size_t)par->extradata_size) == 0) { // and has MPEG-4's headers in the packets
+            data += par->extradata_size;
+            o->size -= par->extradata_size;
+        }
+        o->key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        o->pts = pkt->pts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : av_rescale_q(pkt->pts, tb, us);
+        o->dts = pkt->dts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : av_rescale_q(pkt->dts, tb, us);
+        o->dur = av_rescale_q(pkt->duration, tb, us);
+        o->sum = sum_of(data, o->size);
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    return m;
+}
+
+static void unload(media_t *m) {
+    avformat_close_input(&m->f);
+    free(m);
+}
+
+static int nth(const media_t *m, int stream, int i) {
+    for (int k = 0; k < m->n; k++) {
+        if (m->p[k].stream == stream && i-- == 0) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+static int count(const media_t *m, int stream) {
+    int n = 0;
+    while (nth(m, stream, n) >= 0) {
+        n++;
+    }
+    return n;
+}
+
+enum { OFFSET = 1, DRESSED = 2, SECOND_AUDIO = 4, COVER = 8, TURNED = 16, TAGGED = 32, LIVE = 64 };
+
+// Copies `from` with plain libavformat calls, and adds what the bridge's writer does not make.
+static void dress(const char *from, const char *to, const char *format, int how, int64_t offset_us) {
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    const AVRational us = {1, 1000000};
+    int audio = 0;
+    EQ(avformat_open_input(&in, from, NULL, NULL), 0);
+    CHECK(avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(avformat_alloc_output_context2(&out, NULL, format, to) >= 0);
+    int streams = (int)in->nb_streams;
+    for (int i = 0; i < streams + ((how & SECOND_AUDIO) != 0) + ((how & COVER) != 0); i++) {
+        int from_i = i < streams ? i : (how & SECOND_AUDIO) != 0 && i == streams ? 1 : 0;
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[from_i]->codecpar) >= 0);
+        st->codecpar->codec_tag = 0;
+        st->time_base = in->streams[from_i]->time_base;
+        st->avg_frame_rate = in->streams[from_i]->avg_frame_rate;
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            audio = i;
+            av_dict_set(&st->metadata, "language", i < streams ? "fra" : "deu", 0);
+        } else if (i >= streams) {
+            st->disposition = AV_DISPOSITION_ATTACHED_PIC;
+            st->codecpar->codec_id = AV_CODEC_ID_PNG;
+            st->codecpar->extradata_size = 0;
+        } else {
+            if ((how & TAGGED) != 0) {
+                st->codecpar->color_primaries = AVCOL_PRI_BT2020;
+                st->codecpar->color_trc = AVCOL_TRC_ARIB_STD_B67;
+                st->codecpar->color_space = AVCOL_SPC_BT2020_NCL;
+                st->codecpar->color_range = AVCOL_RANGE_MPEG;
+            }
+            if ((how & TURNED) != 0) {
+                int32_t matrix[9];
+                av_display_rotation_set(matrix, 90);
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 31, 0)
+                AVPacketSideData *sd = av_packet_side_data_new(&st->codecpar->coded_side_data,
+                                                               &st->codecpar->nb_coded_side_data,
+                                                               AV_PKT_DATA_DISPLAYMATRIX, sizeof(matrix), 0);
+                CHECK(sd != NULL);
+                memcpy(sd->data, matrix, sizeof(matrix));
+#else
+                uint8_t *sd = av_stream_new_side_data(st, AV_PKT_DATA_DISPLAYMATRIX, sizeof(matrix));
+                CHECK(sd != NULL);
+                memcpy(sd, matrix, sizeof(matrix));
+#endif
+            }
+        }
+    }
+    if ((how & DRESSED) != 0) {
+        av_dict_set(&out->metadata, "title", "a title", 0);
+        out->chapters = av_calloc(2, sizeof(*out->chapters));
+        CHECK(out->chapters != NULL);
+        for (int i = 0; i < 2; i++) {
+            AVChapter *c = av_mallocz(sizeof(*c));
+            CHECK(c != NULL);
+            c->id = i + 1;
+            c->time_base = (AVRational){1, 1000};
+            c->start = i * 1000;
+            c->end = (i + 1) * 1000;
+            av_dict_set(&c->metadata, "title", i == 0 ? "one" : "two", 0);
+            out->chapters[out->nb_chapters++] = c;
+        }
+    }
+    AVDictionary *opts = NULL;
+    if (strcmp(format, "mpegts") == 0) {
+        av_dict_set(&opts, "mpegts_copyts", "1", 0);
+    }
+    if ((how & LIVE) != 0) { // Matroska that does not say how long it is
+        av_dict_set(&opts, "live", "1", 0);
+    }
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0);
+    CHECK(avformat_write_header(out, &opts) >= 0);
+    av_dict_free(&opts);
+    if ((how & COVER) != 0) {
+        static const uint8_t png[] = { // one red pixel
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+        CHECK(av_new_packet(pkt, sizeof(png)) >= 0);
+        memcpy(pkt->data, png, sizeof(png));
+        pkt->stream_index = (int)out->nb_streams - 1;
+        pkt->pts = pkt->dts = 0;
+        pkt->flags = AV_PKT_FLAG_KEY;
+        CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+    }
+    while (av_read_frame(in, pkt) >= 0) {
+        AVPacket *twice = (how & SECOND_AUDIO) != 0 && pkt->stream_index == 1 ? av_packet_clone(pkt) : NULL;
+        for (AVPacket *p = pkt; p != NULL; p = p == pkt ? twice : NULL) {
+            AVRational tb = in->streams[p->stream_index]->time_base;
+            if (p == twice) {
+                p->stream_index = streams;
+            }
+            AVRational to_tb = out->streams[p->stream_index]->time_base;
+            av_packet_rescale_ts(p, tb, to_tb);
+            p->pts += av_rescale_q(offset_us, us, to_tb);
+            p->dts += av_rescale_q(offset_us, us, to_tb);
+            p->pos = -1;
+            CHECK(av_interleaved_write_frame(out, p) >= 0);
+        }
+        av_packet_free(&twice);
+    }
+    (void)audio;
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+}
+
+static int64_t remuxer(const char *path, int which) {
+    int64_t h = pion_ffmpeg_remux_open(path, (int64_t)strlen(path), "", 0, which, NULL, 0, 0);
+    if (h <= 0) {
+        EQ(h, 1);
+    }
+    return h;
+}
+
+static int32_t add(int64_t h, const char *path, int64_t start, int64_t end, int64_t *actual) {
+    return pion_ffmpeg_remux_add(h, path, (int64_t)strlen(path), NULL, 0, start, end, 0, actual);
+}
+
+static int32_t run(int64_t h) {
+    int64_t info[3], last = 0;
+    int32_t rc = pion_ffmpeg_remux_start(h);
+    if (rc == 0) {
+        while ((rc = pion_ffmpeg_remux_step(h, 0, info)) == 1) {
+            CHECK(info[0] >= last && info[0] <= info[1]);
+            last = info[0];
+        }
+        if (rc == 0) {
+            CHECK(info[0] == info[1] && info[2] > 0);
+            EQ(pion_ffmpeg_remux_step(h, 0, info), 0);
+        } else {
+            EQ(pion_ffmpeg_remux_step(h, 0, info), PION_FFMPEG_E_STATE);
+        }
+    }
+    return rc;
+}
+
+static int32_t copy(const char *from, const char *to, int64_t start, int64_t end, int64_t *actual) {
+    if (strcmp(from, to) != 0 && strstr(to, "kept") == NULL) {
+        unlink(to); // replacing a file makes some file systems write it out first
+    }
+    int64_t h = remuxer(to, PION_FFMPEG_COPY_ALL);
+    int32_t rc = add(h, from, start, end, actual);
+    rc = rc == 0 ? run(h) : rc;
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    return rc;
+}
+
+// Nothing is left of a copy that did not end well: neither its file nor a temporary one.
+static void no_trace(const char *name) {
+    DIR *d = opendir(g_dir);
+    CHECK(d != NULL);
+    for (struct dirent *e = readdir(d); e != NULL; e = readdir(d)) {
+        CHECK(strstr(e->d_name, ".part") == NULL && strcmp(e->d_name, name) != 0);
+    }
+    closedir(d);
+}
+
+static int by_pts(const void *a, const void *b) {
+    int64_t x = ((const pkt_t *)a)->pts, y = ((const pkt_t *)b)->pts;
+    return (x > y) - (x < y);
+}
+
+// Packets of one stream decode in order, and each is shown where the one before it ends.
+static void check_times_at(const media_t *m, int stream, int64_t slack, int line) {
+    int n = count(m, stream);
+    pkt_t *all = calloc((size_t)n + 1u, sizeof(*all));
+    CHECK(all != NULL);
+    for (int i = 0; i < n; i++) {
+        all[i] = m->p[nth(m, stream, i)];
+        CHECK(all[i].pts >= all[i].dts && (i == 0 || all[i].dts > all[i - 1].dts));
+    }
+    qsort(all, (size_t)n, sizeof(*all), by_pts);
+    // FFmpeg 8 takes a picture's duration from the decode times, which are pushed together at a join.
+    int video = m->f->streams[stream]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+    for (int i = 0; i < n && video; i++) {
+        all[i].dur = 1000000 / FPS;
+    }
+    for (int i = 1; i < n; i++) {
+        int64_t gap = all[i].pts - all[i - 1].pts - all[i].dur; // a first or last packet may be cut short
+        if (llabs(gap) > slack && llabs(all[i].pts - all[i - 1].pts - all[i - 1].dur) > slack) {
+            fprintf(stderr, "line %d: stream %d: %lld us at %lld\n", line, stream, (long long)gap, (long long)all[i].pts);
+            exit(1);
+        }
+    }
+    free(all);
+}
+#define check_times(m, stream, slack) check_times_at(m, stream, slack, __LINE__)
+
+static void test_copy_whole(void) {
+    char a[512], b[512], c[512], d[512];
+    int64_t actual = -1;
+    make(at(a, "v.mp4"), NAMES("\0mpeg4\0\0aac\0g=12\nbf=2\nsc_threshold=1000000000\n\0"), 1000000);
+    EQ(copy(a, at(b, "w.mkv"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(actual, 0);
+    EQ(copy(b, at(c, "x.mp4"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    media_t *m = load(a), *back = load(c);
+    for (int s = 0; s < 2; s++) {
+        EQ(count(back, s), count(m, s));
+        for (int i = 0; i < count(m, s); i++) {
+            const pkt_t *x = &m->p[nth(m, s, i)], *y = &back->p[nth(back, s, i)];
+            CHECK(x->sum == y->sum && x->size == y->size && x->key == y->key);
+            CHECK(llabs((x->pts - m->p[nth(m, 0, 0)].pts) - (y->pts - back->p[nth(back, 0, 0)].pts)) <= 1001); // ms in mkv
+        }
+        check_times(back, s, 2000);
+    }
+    unload(back);
+
+    // From memory, only the sound, and in the list's streams.
+    int64_t len = 0;
+    uint8_t *data = slurp(a, &len);
+    int64_t h = remuxer(at(d, "s.m4a"), PION_FFMPEG_COPY_AUDIO);
+    EQ(pion_ffmpeg_remux_add(h, NULL, 0, data, len, 0, PION_FFMPEG_UNKNOWN, 0, &actual), 0);
+    memset(data, 0, (size_t)len); // it holds its own copy
+    free(data);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_stream(h, 0), 1);
+    EQ(pion_ffmpeg_remux_stream(h, 1), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    back = load(d);
+    EQ(back->f->nb_streams, 1);
+    EQ(back->n, count(m, 1));
+    unload(back);
+    // An input may be its own output: it is replaced once the copy is whole.
+    EQ(copy(d, d, 500000, PION_FFMPEG_UNKNOWN, &actual), 0);
+    CHECK(actual > 470000 && actual <= 500000);
+    back = load(d);
+    CHECK(near(back->n, count(m, 1) - 23, 2) && back->p[0].sum == m->p[nth(m, 1, count(m, 1) - back->n)].sum);
+    unload(back);
+    unload(m);
+}
+
+// Cuts `from` (FRAMES pictures from `first` on, a keyframe every 12) and compares with what is there.
+static void cut(const char *from, const char *to, int start, int end) {
+    char path[512];
+    int64_t actual = -1, info[14];
+    media_t *m = load(from);
+    int64_t origin = m->f->start_time, first = INT64_MAX;
+    for (int i = 0; i < count(m, 0); i++) {
+        const pkt_t *p = &m->p[nth(m, 0, i)];
+        first = p->pts < first ? p->pts : first;
+    }
+    first -= origin;
+    int64_t from_us = first + start * 40000 + 15000, to_us = first + end * 40000;
+    EQ(copy(from, at(path, to), from_us, to_us, &actual), 0);
+    int key = -1; // the last keyframe shown by then
+    int64_t key_at = 0;
+    for (int i = 0; i < count(m, 0); i++) {
+        const pkt_t *p = &m->p[nth(m, 0, i)];
+        if (p->key && p->pts - origin <= from_us) {
+            key = i;
+            key_at = p->pts - origin;
+        }
+    }
+    CHECK(key >= 0 && llabs(actual - key_at) <= 1);
+    int64_t *keys = NULL;
+    EQ(pion_ffmpeg_keyframes(from, (int64_t)strlen(from), NULL, 0, from_us, PION_FFMPEG_UNKNOWN, 1, &keys), 1);
+    EQ(keys[0], actual);
+    pion_ffmpeg_free(keys);
+
+    media_t *o = load(path);
+    int n = count(o, 0), k = key, shown = 0;
+    CHECK(o->p[nth(o, 0, 0)].key);
+    int64_t zero = o->p[nth(o, 0, 0)].pts;
+    for (int i = 0; i < n; i++, k++) {
+        const pkt_t *p = &m->p[nth(m, 0, k)];
+        while (p->pts - origin < key_at) { // shown before the keyframe: left out
+            p = &m->p[nth(m, 0, ++k)];
+        }
+        const pkt_t *q = &o->p[nth(o, 0, i)];
+        CHECK(p->sum == q->sum && p->size == q->size);
+        CHECK(llabs((p->pts - origin - key_at) - (q->pts - zero)) <= 1001);
+        shown += p->pts - origin < to_us - 1000;
+    }
+    EQ(shown, end - (int)((key_at - first + 1000) / 40000)); // every picture before the end
+    CHECK(n - shown <= 2); // and at most up to the next P-frame, which B-frames there need
+    for (int i = 0; i < n; i++) { // sound: byte for byte a run of the input's, in step with the pictures
+        int at_a = nth(o, 1, i);
+        if (at_a < 0) {
+            break;
+        }
+        static int base;
+        const pkt_t *q = &o->p[at_a];
+        for (int j = 0; i == 0; j++) {
+            CHECK(nth(m, 1, j) >= 0);
+            if (m->p[nth(m, 1, j)].sum == q->sum) {
+                base = j;
+                break;
+            }
+        }
+        const pkt_t *p = &m->p[nth(m, 1, base + i)];
+        CHECK(p->sum == q->sum && llabs((p->pts - origin - key_at) - (q->pts - zero)) <= 2002);
+        CHECK(i > 0 || p->pts - origin <= key_at + 1000);
+    }
+    for (int s = 0; s < 2; s++) {
+        check_times(o, s, 3000);
+    }
+    unload(o);
+    unload(m);
+
+    // Every picture decodes to what it was.
+    int64_t r = reader(path, 1, 0);
+    CHECK(r > 0);
+    int grey = 0, i = (int)((key_at - first + 1000) / 40000);
+    uint8_t red[4];
+    for (; picture(r, info, &grey, red); i++) {
+        CHECK(near(grey, 20 + i * 4, 8));
+    }
+    CHECK(i >= end);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
+static void test_cut(void) {
+    char ts[512], mkv[512], mp4[512], v[512];
+    int64_t actual = 0;
+    // mpeg2video with B-frames makes open GOPs: pictures after a keyframe are shown before it.
+    make(at(ts, "m.ts"), NAMES("mpegts\0mpeg2video\0\0mp2\0g=12\nbf=2\nqmax=4\n\0"), 4000000);
+    EQ(copy(ts, at(mkv, "m.mkv"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(copy(ts, at(mp4, "m.mp4"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    const char *const from[] = {ts, mkv, mp4, at(v, "v.mp4")};
+    static const char *const to[] = {"n.mp4", "n.mkv", "n.ts"};
+    for (int i = 0; i < 4; i++) {
+        for (int k = 0; k < 3; k++) {
+            cut(from[i], to[k], 5 + 11 * k, 20 + 9 * k + i);
+        }
+    }
+    media_t *m = load(v);
+    static const int64_t ranges[][2] = {{0, PION_FFMPEG_UNKNOWN}, {480000, 1440000}, {490000, 500000}, {1000000, 1900000}};
+    for (int k = 0; k < 4; k++) {
+        int64_t lo = ranges[k][0], hi = ranges[k][1], *keys = NULL;
+        int64_t n = pion_ffmpeg_keyframes(v, (int64_t)strlen(v), NULL, 0, lo, hi, 0, &keys), want = 0;
+        for (int i = 0; i < count(m, 0); i++) {
+            const pkt_t *p = &m->p[nth(m, 0, i)];
+            if (p->key && p->pts >= lo && (hi == PION_FFMPEG_UNKNOWN || p->pts < hi)) {
+                CHECK(want < n && keys[want] == p->pts);
+                want++;
+            }
+        }
+        EQ(n, want);
+        CHECK((k == 2) == (n == 0) && (n > 0) == (keys != NULL));
+        pion_ffmpeg_free(keys);
+    }
+    unload(m);
+    static const int64_t odd[] = {500000, 499999, 0, -100};
+    for (int k = 0; k < 4; k++) {
+        int64_t *keys = NULL;
+        EQ(pion_ffmpeg_keyframes(v, (int64_t)strlen(v), NULL, 0, 500000, odd[k], 0, &keys), PION_FFMPEG_E_BAD_ARG);
+        CHECK(keys == NULL);
+    }
+    EQ(copy(v, at(ts, "none.mp4"), 9000000, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_EMPTY);
+    no_trace("none.mp4");
+}
+
+// The 33-bit clock of MPEG-TS starts again in the middle of the file.
+static void test_wrap(void) {
+    char v[512], ts[512], out[512];
+    int64_t actual = 0;
+    dress(at(v, "m.mp4"), at(ts, "wrap.ts"), "mpegts", OFFSET, 95443717689 - 1000000);
+    media_t *m = load(ts);
+    CHECK(m->f->start_time < 0); // how FFmpeg shows a clock about to start again
+    unload(m);
+    EQ(copy(ts, at(out, "wrap.mp4"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    media_t *o = load(out);
+    EQ(count(o, 0), FRAMES);
+    check_times(o, 0, 1000);
+    check_times(o, 1, 1000);
+    CHECK(o->f->duration > 1950000 && o->f->duration < 2150000);
+    unload(o);
+    cut(ts, "wrap.mp4", 30, 45);
+    cut(ts, "wrap.mp4", 5, 40);
+}
+
+static void test_join(void) {
+    char v[512], out[512], other[512];
+    int64_t actual = 0;
+    static const char *const kinds[] = {"j.mp4", "j.mkv", "j.ts"};
+    at(v, "v.mp4");
+    media_t *m = load(v);
+    for (int k = 0; k < 3; k++) {
+        int64_t h = remuxer(at(out, kinds[k]), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, v, 500000, 960000, &actual), 0);
+        EQ(actual, 480000);
+        EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(actual, 0);
+        EQ(add(h, v, 1440000, 1800000, &actual), 0);
+        EQ(actual, 1440000);
+        EQ(run(h), 0);
+        EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_STATE);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        media_t *o = load(out);
+        int n = count(o, 0);
+        CHECK(n >= 12 + FRAMES + 9 && n <= 12 + FRAMES + 9 + 4);
+        check_times(o, 0, 3000);
+        check_times(o, 1, 3000); // the sound has neither gap nor overlap where two clips meet
+        // The second clip is all there, and its sound in step with its pictures.
+        int second = 0;
+        while (o->p[nth(o, 0, second)].sum != m->p[nth(m, 0, 0)].sum) {
+            CHECK(++second < n);
+        }
+        int64_t shift = o->p[nth(o, 0, second)].pts - m->p[nth(m, 0, 0)].pts;
+        for (int i = 0; i < FRAMES; i++) {
+            const pkt_t *p = &m->p[nth(m, 0, i)], *q = &o->p[nth(o, 0, second + i)];
+            CHECK(p->sum == q->sum && llabs(q->pts - p->pts - shift) <= 1001);
+        }
+        int probe = nth(m, 1, 20), found = 0;
+        for (int i = 0; i < count(o, 1); i++) {
+            const pkt_t *q = &o->p[nth(o, 1, i)];
+            found |= q->sum == m->p[probe].sum && llabs(q->pts - m->p[probe].pts - shift) <= 12000;
+        }
+        CHECK(found);
+        unload(o);
+        int64_t r = reader(out, 1, 1), info[8]; // and everything decodes
+        CHECK(r > 0);
+        uint8_t *data = NULL;
+        int64_t got = 0;
+        while ((got = pion_ffmpeg_reader_next(r, &data, info)) > 0) {
+            pion_ffmpeg_free(data);
+        }
+        EQ(got, 0);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
+    unload(m);
+
+    // What does not fit is refused before anything is written.
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W * 2, H, FPS, 1, 0, 1, RATE, 2, 0, 1};
+    static uint8_t rgba[W * 2 * H * 4], pcm[PER * 4];
+    static const struct {
+        int width, audio, rate;
+        const char *names;
+        int64_t len;
+        int32_t want;
+    } odd[] = {
+        {W * 2, 1, RATE, NAMES("\0mpeg4\0\0aac\0g=12\nbf=2\n\0"), PION_FFMPEG_E_JOIN_VIDEO},
+        {W, 0, RATE, NAMES("\0mpeg4\0\0aac\0g=12\nbf=2\n\0"), PION_FFMPEG_E_JOIN_STREAM},
+        {W, 1, 44100, NAMES("\0mpeg4\0\0aac\0g=12\nbf=2\n\0"), PION_FFMPEG_E_JOIN_AUDIO},
+        {W, 1, RATE, NAMES("\0mpeg2video\0\0aac\0g=12\nbf=2\n\0"), PION_FFMPEG_E_JOIN_CODEC},
+        {W, 1, RATE, NAMES("\0mpeg4\0\0aac\0g=12\nbf=2\n\0"), PION_FFMPEG_E_JOIN_HEADER}, // 30 a second, see below
+    };
+    at(other, "odd.mp4");
+    for (int i = 0; i < 5; i++) {
+        cfg[PION_FFMPEG_WCFG_WIDTH] = odd[i].width;
+        cfg[PION_FFMPEG_WCFG_AUDIO] = odd[i].audio;
+        cfg[PION_FFMPEG_WCFG_RATE] = odd[i].rate;
+        cfg[PION_FFMPEG_WCFG_FPS_NUM] = i == 4 ? 30 : FPS;
+        int64_t w = writer(other, odd[i].names, odd[i].len, cfg);
+        CHECK(w > 0);
+        for (int f = 0; f < 5; f++) {
+            EQ(pion_ffmpeg_writer_video(w, rgba, (int64_t)odd[i].width * H * 4, -1), 1);
+            if (odd[i].audio) {
+                EQ(pion_ffmpeg_writer_audio(w, pcm, sizeof(pcm)), 0);
+            }
+        }
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        int64_t h = remuxer(at(out, "never.mp4"), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(add(h, other, 0, PION_FFMPEG_UNKNOWN, &actual), odd[i].want);
+        EQ(pion_ffmpeg_remux_start(h), PION_FFMPEG_E_STATE);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        no_trace("never.mp4");
+    }
+    static const int looks[] = {TURNED, TAGGED};
+    for (int i = 0; i < 2; i++) {
+        dress(v, other, "mp4", looks[i], 0);
+        int64_t h = remuxer(out, PION_FFMPEG_COPY_ALL);
+        EQ(add(h, i == 0 ? v : other, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        int64_t g = 0;
+        if (i == 1) { // tags on one side only are no contradiction
+            g = add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual);
+            CHECK(g == 0 || g == PION_FFMPEG_E_JOIN_COLOR);
+        } else {
+            EQ(add(h, other, 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_JOIN_TURN);
+        }
+        EQ(pion_ffmpeg_remux_close(h), 0);
+    }
+    unlink(other);
+}
+
+static const char *tag(const AVDictionary *d, const char *key) {
+    const AVDictionaryEntry *e = av_dict_get(d, key, NULL, 0);
+    return e == NULL ? "" : e->value;
+}
+
+static void test_carried(void) {
+    char v[512], full[512], out[512];
+    int64_t actual = 0, info[14];
+    char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
+    dress(at(v, "v.mp4"), at(full, "full.mp4"), "mp4", DRESSED | SECOND_AUDIO | COVER | TURNED | TAGGED, 0);
+    for (int k = 0; k < 2; k++) {
+        EQ(copy(full, at(out, k == 0 ? "carried.mp4" : "carried.mkv"), 500000, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(actual, 480000);
+        int64_t r = reader(out, 0, 0);
+        EQ(pion_ffmpeg_reader_stream(r, 0, info, codec, pix), 0);
+        // FFmpeg 5.1 writes no rotation into Matroska.
+        EQ(info[7], k == 1 && LIBAVFORMAT_VERSION_MAJOR < 60 ? 0 : 90);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        media_t *o = load(out);
+        const AVCodecParameters *p = o->f->streams[0]->codecpar;
+        CHECK(p->color_primaries == AVCOL_PRI_BT2020 && p->color_trc == AVCOL_TRC_ARIB_STD_B67);
+        CHECK(p->color_space == AVCOL_SPC_BT2020_NCL);
+        CHECK(strcmp(tag(o->f->metadata, "title"), "a title") == 0);
+        CHECK(strcmp(tag(o->f->streams[1]->metadata, "language"), "fra") == 0);
+        CHECK(strcmp(tag(o->f->streams[2]->metadata, "language"), "deu") == 0);
+        EQ(o->f->nb_chapters, 2); // the first one cut short, the second moved
+        const AVChapter *c = o->f->chapters[1];
+        CHECK(strcmp(tag(c->metadata, "title"), "two") == 0);
+        CHECK(llabs(av_rescale_q(c->start, c->time_base, (AVRational){1, 1000000}) - 520000) <= 25000);
+        int covers = 0;
+        for (unsigned i = 0; i < o->f->nb_streams; i++) {
+            covers += (o->f->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
+        }
+        EQ(covers, k == 0);
+        unload(o);
+    }
+    // One of two sounds; and a container that does not take what must be there.
+    static const int64_t only[] = {0, 2};
+    int64_t h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "mp4", 3, PION_FFMPEG_COPY_ONLY, only, 2, 0);
+    EQ(add(h, full, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_stream(h, 1), 2);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    media_t *o = load(out);
+    EQ(o->f->nb_streams, 3); // the last one is what MP4 keeps chapters in
+    EQ(o->f->streams[2]->codecpar->codec_type, AVMEDIA_TYPE_DATA);
+    CHECK(strcmp(tag(o->f->streams[1]->metadata, "language"), "deu") == 0);
+    unload(o);
+    EQ(copy(at(v, "a.mkv"), at(out, "never.webm"), 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_CONTAINER);
+    no_trace("never.webm");
+    // PCM from a container that names no speakers: newer versions take it in MP4, older ones do not.
+    h = remuxer(at(out, "pcm.mp4"), PION_FFMPEG_COPY_AUDIO);
+    int32_t rc = add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual);
+    if (rc != PION_FFMPEG_E_CONTAINER) {
+        EQ(rc, 0);
+        EQ(run(h), 0);
+    }
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    if (rc != 0) {
+        no_trace("pcm.mp4");
+    }
+}
+
+typedef struct cancel {
+    int64_t handle;
+    int32_t rc;
+} cancel_t;
+
+static void *cancel_step(void *arg) {
+    cancel_t *x = arg;
+    int64_t info[3];
+    x->rc = pion_ffmpeg_remux_step(x->handle, 60000, info); // much longer than it takes
+    return NULL;
+}
+
+static void put_old(const char *path) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fputs("old", f) >= 0 && fclose(f) == 0);
+}
+
+static void test_cancel(void) {
+    char v[512], out[512];
+    int64_t actual = 0, info[3], len = 0;
+    at(v, "v.mp4");
+    at(out, "kept.mp4");
+    put_old(out);
+    uint8_t *data = NULL;
+    // Closed in the middle, by this thread and by another one; an existing file stays as it was.
+    for (int round = 0; round < 12; round++) {
+        int64_t h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ALL, NULL, 0,
+                                           round % 2 != 0 ? PION_FFMPEG_INDEX_FIRST : 0);
+        CHECK(h > 0);
+        for (int i = 0; i < 40; i++) {
+            EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        }
+        EQ(pion_ffmpeg_remux_start(h), 0);
+        if (round == 0) {
+            for (int i = 0; i < 150; i++) {
+                EQ(pion_ffmpeg_remux_step(h, 0, info), 1);
+            }
+            CHECK(info[0] > 0 && info[0] < info[1]);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+        } else {
+            cancel_t x = {h, 0};
+            pthread_t t;
+            CHECK(pthread_create(&t, NULL, cancel_step, &x) == 0);
+            sleep_us(100 * round);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            pthread_join(t, NULL);
+            if (x.rc == 0) { // it was complete before the `close`
+                data = slurp(out, &len);
+                CHECK(len > 1000);
+                free(data);
+                put_old(out);
+                continue;
+            }
+            EQ(x.rc, PION_FFMPEG_E_BAD_HANDLE);
+        }
+        no_trace("none");
+        data = slurp(out, &len);
+        CHECK(len == 3 && memcmp(data, "old", 3) == 0);
+        free(data);
+    }
+
+#if !defined(_WIN32)
+    // A full disk, as near as a test gets to one; also while the index is moved to the front.
+    media_t *m = load(v);
+    int64_t whole = avio_size(m->f->pb);
+    unload(m);
+    for (int k = 0; k < 2; k++) {
+        struct rlimit old, small;
+        CHECK(getrlimit(RLIMIT_FSIZE, &old) == 0);
+        small = old;
+        small.rlim_cur = k == 0 ? 20000 : (rlim_t)whole - 1000;
+        signal(SIGXFSZ, SIG_IGN);
+        int64_t h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ALL, NULL, 0, k);
+        EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        CHECK(setrlimit(RLIMIT_FSIZE, &small) == 0);
+        int32_t rc = run(h);
+        CHECK(setrlimit(RLIMIT_FSIZE, &old) == 0);
+        EQ(rc, AVERROR(EFBIG));
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        no_trace("none");
+        data = slurp(out, &len);
+        EQ(len, 3);
+        free(data);
+    }
+
+    // A link at the path gives way to the file; what it points to stays. One to a directory is refused.
+    char link[512];
+    at(link, "link.mp4");
+    CHECK(symlink(out, link) == 0);
+    int64_t l = remuxer(link, PION_FFMPEG_COPY_ALL);
+    EQ(add(l, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(l), 0);
+    EQ(pion_ffmpeg_remux_close(l), 0);
+    struct stat st;
+    CHECK(lstat(link, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 1000);
+    data = slurp(out, &len);
+    EQ(len, 3);
+    free(data);
+    CHECK(unlink(link) == 0 && symlink(g_dir, link) == 0);
+    EQ(pion_ffmpeg_remux_open(link, (int64_t)strlen(link), "", 0, 0, NULL, 0, 0), PION_FFMPEG_E_BAD_ARG);
+    CHECK(unlink(link) == 0);
+#endif
+
+    // Refusals.
+    int64_t h = remuxer(out, PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_start(h), PION_FFMPEG_E_BAD_ARG); // nothing to copy
+    EQ(pion_ffmpeg_remux_step(h, 0, info), PION_FFMPEG_E_STATE);
+    EQ(add(h, v, 500000, 500000, &actual), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_seek(h, 0), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_writer_finish(h), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(add(h, "/nonexistent/x.mp4", 0, PION_FFMPEG_UNKNOWN, &actual), -2);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(copy(v, "/nonexistent/x.mp4", 0, PION_FFMPEG_UNKNOWN, &actual), -2);
+    EQ(pion_ffmpeg_remux_open(g_dir, (int64_t)strlen(g_dir), "mp4", 3, 0, NULL, 0, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_remux_open("x.m3u8", 6, "", 0, 0, NULL, 0, 0), PION_FFMPEG_E_BAD_ARG); // many files
+    CHECK(pion_ffmpeg_remux_open("x.unknown", 9, "", 0, 0, NULL, 0, 0) < 0);
+    // A playlist in memory reaches no file, here neither.
+    char list[1200];
+    snprintf(list, sizeof(list), "ffconcat version 1.0\nfile '%s'\n", v);
+    h = remuxer(out, PION_FFMPEG_COPY_ALL);
+    CHECK(pion_ffmpeg_remux_add(h, NULL, 0, (const uint8_t *)list, (int64_t)strlen(list), 0, PION_FFMPEG_UNKNOWN,
+                                0, &actual) < 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+}
+
+// Sound alone starts at the packet heard at the start, and lossless formats prove every sample of it.
+static void test_copy_sound(void) {
+    static const char *const from[] = {"p.wav", "p.mka"};
+    char path[512], out[512];
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, RATE, 2, 0, 1};
+    static int16_t pcm[PER * 2];
+    for (int k = 0; k < 2; k++) {
+        int64_t w = k == 0 ? writer(at(path, from[k]), NAMES("\0\0\0pcm_s16le\0\0"), cfg)
+                           : writer(at(path, from[k]), NAMES("\0\0\0flac\0\0"), cfg);
+        CHECK(w > 0);
+        for (int i = 0; i < 100; i++) {
+            sound(pcm, i * PER, PER);
+            EQ(pion_ffmpeg_writer_audio(w, (uint8_t *)pcm, sizeof(pcm)), 0);
+        }
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        int64_t a = 0, b = 0, info[8];
+        int64_t h = remuxer(at(out, k == 0 ? "q.wav" : "q.mka"), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, path, 300000, 1500000, &a), 0); // from less than a second in
+        EQ(add(h, path, 2500000, 3000000, &b), 0);
+        CHECK(a >= 0 && a <= 300000 && b > 2300000 && b <= 2500000);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        int64_t r = reader(out, 0, 1), next = (a * RATE + 500000) / 1000000, second = (b * RATE + 500000) / 1000000;
+        CHECK(r > 0);
+        uint8_t *data = NULL;
+        while (pion_ffmpeg_reader_next(r, &data, info) > 0) {
+            const int16_t *p = (const int16_t *)(const void *)data;
+            for (int i = 0; i < info[7]; i++, next++) {
+                if (next >= 1500000 * (int64_t)RATE / 1000000 && next < second && p[2 * i] == sample((int)second, 0) &&
+                    p[2 * i + 1] == sample((int)second, 1)) {
+                    next = second;
+                }
+                EQ(p[2 * i], sample((int)next, 0));
+            }
+            pion_ffmpeg_free(data);
+        }
+        CHECK(next >= 3 * RATE && next < 3 * RATE + 5000);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
+    int64_t actual = 0;
+    at(path, "p.mka");
+    EQ(copy(path, at(out, "q.flac"), 300000, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_CONTAINER);
+    no_trace("q.flac");
+    EQ(copy(path, out, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+}
+
+// Damaged input fails or is copied as it is; never a crash, an endless loop or a file left behind.
+static void test_copy_damaged(void) {
+    static const char *const from[] = {"v.mp4", "m.ts", "m.mkv"};
+    char path[512], out[512];
+    uint32_t seed = 11;
+    at(out, "damaged.mkv");
+    for (int k = 0; k < 3; k++) {
+        int64_t len = 0, actual = 0;
+        uint8_t *data = slurp(at(path, from[k]), &len);
+        uint8_t *bad = malloc((size_t)len);
+        CHECK(bad != NULL);
+        for (int round = 0; round < 16; round++) {
+            memcpy(bad, data, (size_t)len);
+            int64_t n = round % 4 == 0 ? len * (round + 1) / 17 : len;
+            for (int i = 0; i < round * 4; i++) {
+                seed = seed * 1103515245u + 12345u;
+                bad[(seed >> 8) % (uint32_t)n] = (uint8_t)(seed >> 3);
+            }
+            int64_t h = remuxer(out, PION_FFMPEG_COPY_ALL);
+            int32_t rc = pion_ffmpeg_remux_add(h, NULL, 0, bad, n, round % 3 * 400000, PION_FFMPEG_UNKNOWN, 0, &actual);
+            rc = rc == 0 ? run(h) : rc;
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            CHECK((access(out, F_OK) == 0) == (rc == 0));
+            unlink(out);
+            no_trace("damaged.mkv");
+        }
+        free(bad);
+        free(data);
+    }
+}
+
+static int64_t add_hidden(const char *path, int which, int flags, const char *from, int64_t start, int64_t end,
+                          int64_t *actual) {
+    int64_t h = pion_ffmpeg_remux_open(path, (int64_t)strlen(path), "", 0, which, NULL, 0, flags);
+    CHECK(h > 0);
+    EQ(pion_ffmpeg_remux_add(h, from, (int64_t)strlen(from), NULL, 0, start, end, PION_FFMPEG_CLIP_HIDE, actual), 0);
+    return h;
+}
+
+static int64_t offset_of(const uint8_t *data, int64_t len, const char *box) {
+    for (int64_t i = 0; i + 4 <= len; i++) {
+        if (memcmp(data + i, box, 4) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// A beginning between two keyframes, hidden by an edit list; and the index in front.
+static void test_hidden(void) {
+    char v[512], out[512];
+    int64_t actual = 0, info[14], len = 0;
+    at(v, "v.mp4");
+    media_t *m = load(v);
+    static const int64_t asked[] = {700000, 680000, 480000, 960001, 20000};
+    for (int k = 0; k < 5; k++) {
+        int first = (int)(asked[k] / 40000), key = first / 12 * 12;
+        int64_t h = add_hidden(at(out, "hidden.mp4"), PION_FFMPEG_COPY_ALL, PION_FFMPEG_INDEX_FIRST, v, asked[k], 1500000,
+                               &actual);
+        EQ(actual, first * 40000); // the picture that is on then
+        if (k == 1) { // and another clip behind it
+            EQ(add(h, v, 0, 400000, &actual), 0);
+        }
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        int64_t r = reader(out, 1, 0);
+        CHECK(r > 0);
+        int grey = 0, n = 0;
+        uint8_t red[4];
+        for (; picture(r, info, &grey, red); n++) {
+            if (n == 0) {
+                CHECK(llabs(info[1]) <= 1000);
+            }
+            if (first + n < 37) {
+                CHECK(near(grey, 20 + (first + n) * 4, 8));
+            }
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        int own = 38 - first; // 1500 ms is in the middle of picture 37
+        CHECK(n >= own + (k == 1 ? 10 : 0) && n <= own + 2 + (k == 1 ? 12 : 0));
+        media_t *o = load(out);
+        if (k != 1) {
+            CHECK(o->f->duration >= own * 40000 - 21000 && o->f->duration <= (own + 2) * 40000 + 22000);
+        }
+        int from_key = 0; // the keyframe is in the file, before the beginning
+        while (m->p[nth(m, 0, from_key)].pts < key * 40000 || !m->p[nth(m, 0, from_key)].key) {
+            from_key++;
+        }
+        const pkt_t *p = &m->p[nth(m, 0, from_key)], *q = &o->p[nth(o, 0, 0)];
+        CHECK(q->key && q->sum == p->sum);
+        // The sound moved as far as the picture; at most one whole packet of it lies before the beginning.
+        q = &o->p[nth(o, 1, 1)];
+        int at_a = 0;
+        while (m->p[nth(m, 1, at_a)].sum != q->sum) {
+            CHECK(nth(m, 1, ++at_a) >= 0);
+        }
+        p = &m->p[nth(m, 1, at_a)];
+        CHECK(llabs(p->pts - q->pts - first * 40000) <= 1000);
+        CHECK(first == 0 || (q->pts > -22000 && q->pts <= 1000));
+        unload(o);
+        uint8_t *data = slurp(out, &len);
+        CHECK(offset_of(data, len, "moov") > 0 && offset_of(data, len, "moov") < offset_of(data, len, "mdat"));
+        free(data);
+    }
+    // Sound alone starts at the very sample.
+    int64_t h = add_hidden(at(out, "hidden.m4a"), PION_FFMPEG_COPY_AUDIO, 0, v, 777777, PION_FFMPEG_UNKNOWN, &actual);
+    EQ(actual, 777777);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    media_t *o = load(out);
+    CHECK(o->f->duration > 1222223 - 2000 && o->f->duration < 1222223 + 45000);
+    unload(o);
+    unload(m);
+
+    h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, 0, NULL, 0, 2);
+    EQ(h, PION_FFMPEG_E_BAD_ARG);
+    // Where it cannot be done it is refused, never done differently.
+    static const char *const others[] = {"never.mkv", "never.ts", "never.mov"};
+    for (int k = 0; k < 3; k++) {
+        h = remuxer(at(out, others[k]), PION_FFMPEG_COPY_ALL);
+        if (k == 2) {
+            EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        }
+        EQ(pion_ffmpeg_remux_add(h, v, (int64_t)strlen(v), NULL, 0, 700000, PION_FFMPEG_UNKNOWN, PION_FFMPEG_CLIP_HIDE,
+                                 &actual),
+           k == 2 ? PION_FFMPEG_E_HIDE_LATER : PION_FFMPEG_E_MP4_ONLY);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        no_trace(others[k]);
+        h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, 0, NULL, 0, PION_FFMPEG_INDEX_FIRST);
+        CHECK(k == 2 ? h > 0 : h == PION_FFMPEG_E_MP4_ONLY);
+        if (h > 0) {
+            EQ(pion_ffmpeg_remux_add(h, v, (int64_t)strlen(v), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 2, &actual),
+               PION_FFMPEG_E_BAD_ARG);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+        }
+    }
+}
+
+// Muxers change the parameters of the streams they write (AAC's ADTS headers become codec headers in MP4):
+// the next clip is compared with what the first one had.
+static void test_join_ts(void) {
+    char v[512], ts[512], out[512];
+    int64_t actual = 0;
+    EQ(copy(at(v, "v.mp4"), at(ts, "adts.ts"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    int64_t h = remuxer(at(out, "adts.mp4"), PION_FFMPEG_COPY_ALL);
+    for (int i = 0; i < 3; i++) {
+        EQ(add(h, ts, i == 1 ? 600000 : 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    }
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    media_t *o = load(out);
+    EQ(count(o, 0), FRAMES * 3 - 12);
+    check_times(o, 0, 1000);
+    check_times(o, 1, 1000);
+    CHECK(o->f->streams[1]->codecpar->extradata_size >= 2);
+    unload(o);
+}
+
+// A file of the pictures (and the sound) of `v`, changed as asked, and one stream more.
+enum { MADE_SOUND = 1, MADE_CUE = 2, MADE_ENDLESS_CUE = 4, MADE_H264 = 8, MADE_FLOOD = 16, MADE_LONG_CUES = 32, MADE_SHORT_PICTURE = 64,
+       MADE_GAP = 128,        // nothing but subtitles from 5.04 s to 12 s
+       MADE_OVERHANG = 256,   // but the last B-frames before that need a picture shown after it
+       MADE_GAP_CUE = 512,    // from 5.52 s to 9.52 s
+       MADE_LATE_CUE = 1024,  // from 9 s to 9.8 s
+       MADE_NO_PICTURE = 2048, // a video stream without a packet, and much sound
+       MADE_LIVE = 4096,      // does not say how long it is
+       MADE_CUES = MADE_CUE | MADE_ENDLESS_CUE | MADE_LONG_CUES | MADE_GAP_CUE | MADE_LATE_CUE };
+
+static void craft(const char *v, const char *to, int how) {
+    static const uint8_t avcc[] = {1, 66, 0, 30, 0xFF, 0xE0, 0}; // four bytes of length before every NAL unit
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc(), *more = av_packet_alloc();
+    const AVRational us = {1, 1000000};
+    CHECK(pkt != NULL && more != NULL);
+    EQ(avformat_open_input(&in, v, NULL, NULL), 0);
+    CHECK(avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(avformat_alloc_output_context2(&out, NULL, "matroska", to) >= 0);
+    int sound = (how & MADE_SOUND) != 0;
+    int extra = (how & (MADE_CUES | MADE_H264 | MADE_FLOOD)) != 0;
+    for (int i = 0; i < 1 + sound + extra; i++) {
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(st != NULL);
+        AVCodecParameters *par = st->codecpar;
+        if (i <= sound) {
+            CHECK(avcodec_parameters_copy(par, in->streams[i]->codecpar) >= 0);
+            par->codec_tag = 0;
+        } else if ((how & MADE_H264) != 0) {
+            par->codec_type = AVMEDIA_TYPE_VIDEO;
+            par->codec_id = AV_CODEC_ID_H264;
+            par->width = par->height = 64;
+            par->extradata = av_mallocz(sizeof(avcc) + AV_INPUT_BUFFER_PADDING_SIZE);
+            CHECK(par->extradata != NULL);
+            memcpy(par->extradata, avcc, sizeof(avcc));
+            par->extradata_size = sizeof(avcc);
+        } else if ((how & MADE_FLOOD) != 0) {
+            par->codec_type = AVMEDIA_TYPE_AUDIO;
+            par->codec_id = AV_CODEC_ID_PCM_S16LE;
+            par->sample_rate = 48000;
+            par->bits_per_coded_sample = 16;
+            par->block_align = 4;
+            av_channel_layout_default(&par->ch_layout, 2);
+        } else {
+            par->codec_type = AVMEDIA_TYPE_SUBTITLE;
+            par->codec_id = AV_CODEC_ID_SUBRIP;
+        }
+    }
+    AVDictionary *opts = NULL;
+    CHECK((how & MADE_LIVE) == 0 || av_dict_set(&opts, "live", "1", 0) >= 0);
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &opts) >= 0);
+    av_dict_free(&opts);
+    const AVRational tb = {1, 1000};
+    int moved = 0;
+    for (int n = 0; av_read_frame(in, pkt) >= 0;) {
+        int video = pkt->stream_index == 0;
+        if (!video && !sound) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        av_packet_rescale_ts(pkt, in->streams[pkt->stream_index]->time_base, tb);
+        int index = 1 + sound;
+        int times = !video || !extra ? 0 : (how & MADE_H264) != 0 ? 1 : n != 12 ? 0 : (how & MADE_FLOOD) != 0 ? 5 : 1;
+        if (video && (how & MADE_LONG_CUES) != 0) {
+            times = n == 25 || n == 75;
+        } else if (video && (how & (MADE_GAP_CUE | MADE_LATE_CUE)) != 0) {
+            times = n == ((how & MADE_GAP_CUE) != 0 ? 138 : 225);
+        }
+        for (int k = 0; k < times; k++) {
+            int size = (how & MADE_FLOOD) != 0 ? 16 << 20 : 32;
+            CHECK(av_new_packet(more, size) >= 0);
+            memset(more->data, 0, (size_t)size);
+            memcpy(more->data, "hello", 5);
+            if ((how & MADE_CUES) != 0) {
+                av_shrink_packet(more, 5);
+            }
+            more->pts = more->dts = av_rescale_q(n * 40000, us, tb);
+            more->duration = 40;
+            more->flags = AV_PKT_FLAG_KEY;
+            if ((how & MADE_CUE) != 0) {
+                more->duration = 5500;
+            } else if ((how & MADE_LONG_CUES) != 0) { // from 1 s to 25 s and from 3 s to 4 s
+                more->duration = n == 25 ? 24000 : 1000;
+            } else if ((how & (MADE_GAP_CUE | MADE_LATE_CUE)) != 0) {
+                more->duration = (how & MADE_GAP_CUE) != 0 ? 4000 : 800;
+            } else if ((how & MADE_ENDLESS_CUE) != 0) {
+                more->duration = INT64_C(1) << 57;
+            } else if ((how & MADE_FLOOD) != 0) {
+                more->pts = more->dts = 1100 + k; // 80 MiB past 1.1 s, among the pictures at 0.5 s
+            } else { // the first is an IDR picture; every 12th can be begun at, but is none
+                static const uint8_t first[] = {0, 0, 0, 4, 0x65, 0x88, 0x80, 0x80}, later[] = {0, 0, 0, 4, 0x41, 0x88, 0x80, 0x80};
+                static const uint8_t open[] = {0, 0, 0, 5, 6, 6, 1, 0x84, 0x80, 0, 0, 0, 4, 0x41, 0x88, 0x80, 0x80};
+                const uint8_t *nal = n == 0 ? first : n % 12 == 0 ? open : later;
+                size = n > 0 && n % 12 == 0 ? (int)sizeof(open) : (int)sizeof(later);
+                memcpy(more->data, nal, (size_t)size);
+                av_shrink_packet(more, size);
+                more->flags = n % 12 == 0 ? AV_PKT_FLAG_KEY : 0;
+            }
+            more->stream_index = index;
+            CHECK(av_write_frame(out, more) >= 0);
+            av_packet_unref(more);
+        }
+        n += video;
+        pkt->pos = -1;
+        int keep = !video || (how & (MADE_SHORT_PICTURE | MADE_NO_PICTURE)) == 0 || (n <= 60 && (how & MADE_NO_PICTURE) == 0); // the sound goes on
+        if ((how & MADE_GAP) != 0 && pkt->pts >= 5040 && pkt->pts < 12000) {
+            keep = 0;
+            if (video && (how & MADE_OVERHANG) != 0 && !moved) {
+                pkt->pts = 11900;
+                moved = keep = 1;
+            }
+        }
+        if (!video && (how & MADE_NO_PICTURE) != 0) {
+            CHECK(av_grow_packet(pkt, 16384) >= 0);
+        }
+        if (keep) {
+            CHECK(av_write_frame(out, pkt) >= 0);
+        }
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    av_packet_free(&more);
+}
+
+// Subtitles last as long as the clip they are in, and never move the next one.
+static void test_subtitles(void) {
+    char v[512], subs[512], out[512];
+    int64_t actual = 0;
+    craft(at(v, "v.mp4"), at(subs, "subs.mkv"), MADE_SOUND | MADE_CUE); // from 0.48 s to 5.98 s
+    static const int64_t ends[] = {1000000, PION_FFMPEG_UNKNOWN};
+    for (int k = 0; k < 2; k++) {
+        int64_t h = remuxer(at(out, "sub2.mkv"), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, subs, 0, ends[k], &actual), 0);
+        EQ(add(h, subs, 0, ends[k], &actual), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        media_t *o = load(out);
+        EQ(o->f->nb_streams, 3);
+        check_times(o, 0, 3000);
+        check_times(o, 1, 3000);
+        EQ(count(o, 2), 2);
+        int64_t length = k == 0 ? 1000000 : FRAMES * 40000; // of the first clip
+        const pkt_t *a = &o->p[nth(o, 2, 0)], *b = &o->p[nth(o, 2, 1)];
+        CHECK(llabs(a->pts + a->dur - length) <= 130000); // up to the next P-frame, see the README
+        CHECK(near((int)(b->pts - a->pts), (int)length, 130000));
+        CHECK(k == 0 ? llabs(b->pts + b->dur - 2 * length) <= 250000 : near((int)b->dur, 5500000, 2000));
+        unload(o);
+    }
+    // MPEG-TS has no place for them: left out, and refused when asked for.
+    EQ(copy(subs, at(out, "sub.ts"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    media_t *o = load(out);
+    EQ(o->f->nb_streams, 2);
+    unload(o);
+    static const int64_t only[] = {0, 2};
+    at(out, "never.ts");
+    int64_t h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ONLY, only, 2, 0);
+    EQ(add(h, subs, 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_CONTAINER);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    no_trace("never.ts");
+
+    // One whose length is no number a clip can have.
+    craft(v, subs, MADE_SOUND | MADE_ENDLESS_CUE);
+    int64_t len = 0;
+    uint8_t *data = slurp(subs, &len);
+    int64_t at_dur = offset_of(data, len, "\x9b\x88\x02");
+    CHECK(at_dur > 0);
+    for (int k = 0; k < 2; k++) {
+        data[at_dur + 2] = k == 0 ? 0x80 : 0x02;
+        for (int from = 0; from < 2; from++) {
+            h = remuxer(at(out, "damaged.mkv"), PION_FFMPEG_COPY_ALL);
+            int32_t rc = pion_ffmpeg_remux_add(h, NULL, 0, data, len, from * 700000, 1500000, 0, &actual);
+            rc = rc == 0 ? run(h) : rc;
+            CHECK(rc == 0 || rc == AVERROR_INVALIDDATA);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            unlink(out);
+        }
+    }
+    free(data);
+    unlink(subs);
+    unlink(at(out, "sub2.mkv"));
+    unlink(at(out, "sub.ts"));
+}
+
+// H.264 written by hand, since FFmpeg's own encoders never reorder by more than one picture: 16x16 pixels, a grey
+// macroblock and pictures that repeat it.
+typedef struct {
+    uint8_t at[512];
+    int bits;
+} bits_t;
+
+static void put_bits(bits_t *b, int n, uint32_t v) {
+    for (int i = n - 1; i >= 0; i--, b->bits++) {
+        b->at[b->bits / 8] |= (uint8_t)((v >> i & 1) << (7 - b->bits % 8));
+    }
+}
+
+static void put_ue(bits_t *b, uint32_t v) {
+    int n = 0;
+    while ((v + 1) >> (n + 1) != 0) {
+        n++;
+    }
+    put_bits(b, n, 0);
+    put_bits(b, n + 1, v + 1);
+}
+
+static int end_bits(bits_t *b) {
+    put_bits(b, 1, 1);
+    return (b->bits + 7) / 8;
+}
+
+static int put_avcc(uint8_t *to) {
+    bits_t sps = {{0x67, 77, 0, 30}, 32}, pps = {{0x68}, 8};
+    static const uint8_t sizes[] = {0, 0, 0, 0, 4}; // ids, 4 bits of number and of order, four references
+    for (int i = 0; i < 5; i++) {
+        put_ue(&sps, sizes[i]);
+    }
+    put_bits(&sps, 1, 0);
+    put_ue(&sps, 0); // one macroblock wide and high
+    put_ue(&sps, 0);
+    put_bits(&sps, 4, 13);       // whole frames, no cropping, and more:
+    put_bits(&sps, 10, 3);       // nothing but the limits, vectors may leave the picture
+    static const uint8_t limits[] = {0, 0, 0, 0, 2, 4}; // two pictures out of order
+    for (int i = 0; i < 6; i++) {
+        put_ue(&sps, limits[i]);
+    }
+    put_ue(&pps, 0);
+    put_ue(&pps, 0);
+    put_bits(&pps, 2, 0);
+    for (int i = 0; i < 3; i++) {
+        put_ue(&pps, 0);
+    }
+    put_bits(&pps, 3, 0);
+    for (int i = 0; i < 3; i++) {
+        put_ue(&pps, 0);
+    }
+    put_bits(&pps, 3, 0);
+    int a = end_bits(&sps), b = end_bits(&pps), n = 0;
+    const uint8_t head[] = {1, 77, 0, 30, 0xFF, 0xE1, 0, (uint8_t)a};
+    memcpy(to, head, sizeof(head));
+    n = (int)sizeof(head);
+    memcpy(to + n, sps.at, (size_t)a);
+    n += a;
+    to[n++] = 1;
+    to[n++] = 0;
+    to[n++] = (uint8_t)b;
+    memcpy(to + n, pps.at, (size_t)b);
+    return n + b;
+}
+
+// Four groups of 13 pictures, stored 0 4 2 1 3 8 6 5 7 12 10 9 11: 40 ms each, but the very first `first_ms`.
+static void make_reordered(const char *to, int64_t first_ms) {
+    static const int shown[] = {0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11};
+    AVFormatContext *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "matroska", to) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL);
+    AVCodecParameters *par = st->codecpar;
+    par->codec_type = AVMEDIA_TYPE_VIDEO;
+    par->codec_id = AV_CODEC_ID_H264;
+    par->width = par->height = 16;
+    par->extradata = av_mallocz(128 + AV_INPUT_BUFFER_PADDING_SIZE);
+    CHECK(par->extradata != NULL);
+    par->extradata_size = put_avcc(par->extradata);
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    for (int n = 0, number = 0; n < 52; n++) {
+        int at = shown[n % 13], key = at == 0, used = at % 2 == 0;
+        number = key ? 0 : number;
+        bits_t b = {{0, 0, 0, 0, (uint8_t)(key ? 0x65 : used ? 0x41 : 0x01)}, 40};
+        put_ue(&b, 0);
+        put_ue(&b, key ? 7 : 5);
+        put_ue(&b, 0);
+        put_bits(&b, 4, (uint32_t)number % 16);
+        if (key) {
+            put_ue(&b, (uint32_t)(n / 13) % 2);
+        }
+        put_bits(&b, 4, (uint32_t)(2 * at) % 16);
+        put_bits(&b, key || !used ? 2 : 3, 0); // nothing special about the references
+        put_ue(&b, 0);
+        put_ue(&b, key ? 25 : 1); // samples as they are, or the picture before
+        if (key) {
+            b.bits = (b.bits + 7) / 8 * 8;
+            memset(b.at + b.bits / 8, 128, 384);
+            b.bits += 384 * 8;
+        }
+        number += used;
+        int size = end_bits(&b);
+        b.at[2] = (uint8_t)((size - 4) >> 8);
+        b.at[3] = (uint8_t)(size - 4);
+        CHECK(av_new_packet(pkt, size) >= 0);
+        memcpy(pkt->data, b.at, (size_t)size);
+        int place = n / 13 * 13 + at;
+        pkt->pts = place * 40 + (place > 0 ? first_ms - 40 : 0);
+        pkt->dts = n < 1 ? -80 : (n - 2) * 40 + (n > 2 ? first_ms - 40 : 0);
+        pkt->duration = place == 0 ? first_ms : 40;
+        pkt->flags = key ? AV_PKT_FLAG_KEY : 0;
+        CHECK(av_write_frame(out, pkt) >= 0);
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    av_packet_free(&pkt);
+}
+
+// Matroska gives the first pictures after a seek no decode time.
+static void test_undated(void) {
+    char even[512], slow[512], out[512];
+    int64_t actual = 0;
+    make_reordered(at(even, "even.mkv"), 40);
+    make_reordered(at(slow, "slow.mkv"), 2040);
+    media_t *m = load(even);
+    EQ(m->f->streams[0]->codecpar->video_delay, 2);
+    for (int i = 0; i < 40; i++) { // the picture shown at a hidden start, though later ones are stored before it
+        int64_t h = add_hidden(at(out, "undated.mp4"), PION_FFMPEG_COPY_ALL, 0, even, i * 40000 + 20000, PION_FFMPEG_UNKNOWN, &actual);
+        EQ(actual, i * 40000);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+    }
+    unload(m);
+    // A long first picture must not move the decode times of the ones after it far back.
+    int64_t h = remuxer(out, PION_FFMPEG_COPY_VIDEO);
+    EQ(add(h, even, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(add(h, slow, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    media_t *o = load(out);
+    EQ(count(o, 0), 104);
+    for (int i = 0; i < 104; i++) { // each shown when it was
+        const pkt_t *p = &o->p[nth(o, 0, i)];
+        int n = i % 52, place = n / 13 * 13 + (int[]){0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11}[n % 13];
+        int64_t want = i < 52 ? place * 40000 : 52 * 40000 + place * 40000 + (place > 0 ? 2000000 : 0);
+        CHECK(llabs(p->pts - o->p[nth(o, 0, 0)].pts - want) <= 1001);
+        CHECK(p->dts <= p->pts && (i == 0 || p->dts > o->p[nth(o, 0, i - 1)].dts));
+    }
+    unload(o);
+    unlink(even);
+    unlink(slow);
+    unlink(out);
+}
+
+// Pictures that the first input hides come out where the output cannot hide them, and all times say so.
+static void test_unhidden(void) {
+    char full[512], hid[512], out[512];
+    int64_t actual = 0, info[3];
+    static const char *const to[] = {"un.mkv", "un.ts", "un.mp4"};
+    int64_t h = add_hidden(at(hid, "hid.mp4"), PION_FFMPEG_COPY_ALL, 0, at(full, "full.mp4"), 700000, PION_FFMPEG_UNKNOWN, &actual);
+    EQ(actual, 680000); // the keyframe is at 480 ms
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    for (int k = 0; k < 3; k++) {
+        h = remuxer(at(out, to[k]), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, hid, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        CHECK(k == 2 ? actual == 0 : near((int)actual, -200000, 1000));
+        EQ(pion_ffmpeg_remux_start(h), 0);
+        EQ(pion_ffmpeg_remux_step(h, 0, info), 1);
+        CHECK(near((int)info[1], k == 2 ? 1320000 : 1520000, 45000)); // the length, before it is known for sure
+        int32_t rc = 1;
+        while ((rc = pion_ffmpeg_remux_step(h, 1000, info)) == 1) {
+        }
+        EQ(rc, 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        media_t *o = load(out);
+        if (k != 1) { // the second chapter began at 1 s, 520 ms after the keyframe
+            EQ(o->f->nb_chapters, 2);
+            const AVChapter *c = o->f->chapters[1];
+            CHECK(near((int)av_rescale_q(c->start, c->time_base, (AVRational){1, 1000000}), k == 2 ? 320000 : 520000, 25000));
+        }
+        unload(o);
+        unlink(out);
+    }
+    unlink(hid);
+}
+
+// A container that does not say how long it is: the chapters of the first clip are certain, no others.
+static void test_no_length(void) {
+    char v[512], live[512], out[512];
+    int64_t actual = 0;
+    dress(at(v, "v.mp4"), at(live, "live.mkv"), "matroska", DRESSED | LIVE, 0);
+    media_t *m = load(live);
+    EQ(m->f->nb_chapters, 2);
+    CHECK(m->f->duration == AV_NOPTS_VALUE);
+    unload(m);
+    for (int k = 1; k <= 2; k++) {
+        int64_t h = remuxer(at(out, "len.mkv"), PION_FFMPEG_COPY_ALL);
+        for (int i = 0; i < k; i++) {
+            EQ(add(h, live, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        }
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        media_t *o = load(out);
+        EQ(o->f->nb_chapters, 2);
+        CHECK(av_rescale_q(o->f->chapters[1]->start, o->f->chapters[1]->time_base, (AVRational){1, 1000}) == 1000);
+        unload(o);
+    }
+    unlink(live);
+    unlink(out);
+}
+
+// A later clip has to start cleanly in every video, or is refused before anything is written.
+static void test_two_videos(void) {
+    char v[512], two[512], out[512];
+    int64_t actual = 0;
+    craft(at(v, "v.mp4"), at(two, "two.mkv"), MADE_H264);
+    for (int k = 0; k < 3; k++) {
+        int64_t h = remuxer(at(out, "never.mkv"), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, two, 0, 960000, &actual), 0);
+        EQ(add(h, two, k == 0 ? 0 : 500000, k == 2 ? 900000 : PION_FFMPEG_UNKNOWN, &actual), k == 0 ? 0 : PION_FFMPEG_E_JOIN_OPEN);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        no_trace("never.mkv");
+    }
+    unlink(two);
+}
+
+// What is held back until the picture ends has a limit.
+// Subtitles lie in the file where they are shown, however long one of them is, and end with their clip.
+enum { TIMES = 8, LENGTH = TIMES * FRAMES * 40000 };
+
+static void make_long(char *whole) {
+    char v[512];
+    int64_t actual = 0;
+    int64_t h = remuxer(at(whole, "long.mp4"), PION_FFMPEG_COPY_ALL);
+    for (int i = 0; i < TIMES; i++) {
+        EQ(add(h, at(v, "v.mp4"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    }
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+}
+
+static void test_long_subtitles(void) {
+    char whole[512], subs[512], out[512];
+    int64_t actual = 0, h;
+    make_long(whole);
+
+    // To the input's end, to one behind its picture but not its subtitles, to one inside, and to the end of
+    // sound that goes on without a picture.
+    static const int64_t ends[] = {PION_FFMPEG_UNKNOWN, 20000000, 13000000, PION_FFMPEG_UNKNOWN};
+    for (int k = 3; k >= 0; k--) {
+        craft(whole, at(subs, "long.mkv"), MADE_SOUND | MADE_LONG_CUES | (k == 3 ? MADE_SHORT_PICTURE : 0));
+        h = remuxer(at(out, "long2.mkv"), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, subs, 0, ends[k], &actual), 0);
+        EQ(add(h, subs, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        media_t *o = load(out);
+        int64_t length = k == 2 ? ends[k] : LENGTH; // of the first clip
+        EQ(count(o, 2), 4);
+        for (int i = 0; i < 4; i++) {
+            int at_sub = nth(o, 2, i);
+            const pkt_t *p = &o->p[at_sub];
+            CHECK(near((int)p->pts, (int)((i < 2 ? 0 : length) + (i % 2 == 0 ? 1000000 : 3000000)), 130000));
+            // The most that sound on the wrong side of it lies away. FFmpeg's parser gives the last picture
+            // before a gap only when the next one comes, wherever it lies.
+            int64_t off = 0;
+            for (int j = 0; j < o->n; j++) {
+                int64_t by = (j < at_sub ? 1 : -1) * (o->p[j].dts - p->pts);
+                off = o->p[j].stream == 1 && by > off ? by : off;
+            }
+            if (off > 500000) {
+                fprintf(stderr, "case %d: subtitle %d at %lld us lies %lld us off\n", k, i, (long long)p->pts, (long long)off);
+                exit(1);
+            }
+        }
+        const pkt_t *cut = &o->p[nth(o, 2, 0)];
+        CHECK(near((int)(cut->pts + cut->dur), (int)length, 130000));
+        CHECK(near((int)o->p[nth(o, 2, 1)].dur, 1000000, 2000));
+        CHECK(near((int)o->p[nth(o, 2, 2)].dur, 24000000, 2000)); // nothing follows
+        if (k != 3) {
+            check_times(o, 0, 3000);
+        }
+        unload(o);
+    }
+
+    // Subtitles alone are trimmed too.
+    static const int64_t only[] = {2};
+    at(out, "long2.mkv");
+    h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ONLY, only, 1, 0);
+    EQ(add(h, subs, 0, 2000000, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    media_t *o = load(out);
+    EQ(count(o, 0), 1);
+    CHECK(near((int)(o->p[0].pts + o->p[0].dur), 2000000, 30000));
+    unload(o);
+    unlink(out);
+    unlink(subs);
+    unlink(whole);
+}
+
+// Joins `a` up to `a_end` and `next`, whose first subtitle lies at 1 s. `kept`: how long a subtitle of `a` has
+// to be, 0 = `a` was over before it; `length`: of `a`.
+static void join_gap(const char *a, int64_t a_end, const char *next, int sound_only, int64_t length, int64_t kept, const char *what) {
+    static const int64_t only[] = {1, 2};
+    char out[512];
+    int64_t actual = 0;
+    at(out, "gap.mkv");
+    int64_t h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, sound_only ? PION_FFMPEG_COPY_ONLY : PION_FFMPEG_COPY_ALL,
+                                       sound_only ? only : NULL, sound_only ? 2 : 0, 0);
+    EQ(add(h, a, 0, a_end, &actual), 0);
+    EQ(add(h, next, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    int32_t rc = run(h);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    if (rc != 0) {
+        fprintf(stderr, "%s: %d\n", what, rc);
+        exit(1);
+    }
+    media_t *o = load(out);
+    int subs = (int)o->f->nb_streams - 1;
+    int n = count(o, subs);
+    const pkt_t *p = &o->p[nth(o, subs, 0)];
+    int64_t at_next = o->p[nth(o, subs, n - 2)].pts; // it has two
+    if (n != 2 + (kept > 0) || !near((int)at_next, (int)length + 1000000, 60000) || (kept > 0 && !near((int)p->dur, (int)kept, 60000))) {
+        fprintf(stderr, "%s: %d subtitles, the first from %lld us for %lld us, the next clip's at %lld us\n", what, n, (long long)p->pts,
+                (long long)p->dur, (long long)at_next);
+        exit(1);
+    }
+    unload(o);
+    unlink(out);
+}
+
+// A clip that ends where nothing is shown, or whose file does not say how long it is: its subtitles end with
+// its picture and sound all the same.
+static void test_gaps(void) {
+    char whole[512], a[512], next[512];
+    make_long(whole);
+    static const int cues[] = {MADE_GAP_CUE, MADE_LATE_CUE};
+    for (int k = 0; k < 2; k++) {
+        craft(whole, at(next, "next.mkv"), MADE_LONG_CUES);
+        craft(whole, at(a, "gap_in.mkv"), MADE_GAP | cues[k]);
+        join_gap(a, 10000000, next, 0, 5040000, 0, k == 0 ? "gap, early subtitle" : "gap, late subtitle");
+        craft(whole, a, MADE_GAP | MADE_OVERHANG | cues[k]);
+        join_gap(a, 10000000, next, 0, 11940000, k == 0 ? 4000000 : 800000, "B-frames before a gap");
+        craft(whole, a, MADE_SHORT_PICTURE | MADE_LIVE | cues[k]);
+        join_gap(a, PION_FFMPEG_UNKNOWN, next, 0, 2400000, 0, "no length, no end");
+        join_gap(a, 12000000, next, 0, 2400000, 0, "no length, end behind the picture");
+        craft(whole, next, MADE_SOUND | MADE_LONG_CUES);
+        craft(whole, a, MADE_SOUND | MADE_GAP | cues[k]);
+        join_gap(a, 10000000, next, 0, 5040000, 0, "gap in both");
+        join_gap(a, 10000000, next, 1, 5040000, 0, "gap in the sound alone");
+    }
+    unlink(a);
+    unlink(next);
+    unlink(whole);
+}
+
+// Kinds of sound that `make_sound` puts beside the pictures of `whole`.
+enum { SOUND_AAC, SOUND_HE_AAC, SOUND_OPUS, SOUND_AMR, SOUND_IMA, SOUND_PCM, SOUND_KINDS };
+static const char *const SOUND_FILES[][2] = {{"gs.mp4", "gs_out.mp4"}, {"gs.mp4", "gs_out.mp4"}, {"gs.mp4", "gs_out.mp4"},
+                                             {"gs.3gp", "gs_out.3gp"}, {"gs.mov", "gs_out.mov"}, {"gs.mov", "gs_out.mov"}};
+
+// The next packet of a kind: its length in samples and its bytes. The packets of Opus and AMR vary.
+static int next_sound(int kind, int i, uint8_t *to, int *size) {
+    static const struct { uint8_t toc, frames; int samples; } opus[] = {
+        {0x80, 0, 120}, {0x98, 0, 960}, {0x10, 0, 1920}, {0x18, 0, 2880}, {0x1B, 2, 5760}, {0x9B, 6, 5760}, {0x90, 0, 480}, {0x99, 0, 1920}};
+    memset(to, 0, 8192);
+    int n = i % 8;
+    if (kind == SOUND_OPUS) {
+        *size = (opus[n].toc & 3) == 1 ? 63 : 62; // two frames are of one size
+        to[0] = opus[n].toc;
+        to[1] = opus[n].frames;
+        to[61] = (uint8_t)i;
+        return opus[n].samples;
+    } else if (kind == SOUND_AMR) { // up to 10 frames of 23.85 kbit/s
+        n = n < 4 ? 10 : n;
+        *size = n * 61;
+        for (int k = 0; k < n; k++) {
+            to[k * 61] = 0x44;
+        }
+        to[60] = (uint8_t)i;
+        return n * 320;
+    }
+    *size = kind == SOUND_IMA ? 16 * 34 * 2 : 4096;
+    to[33] = (uint8_t)i;
+    return 1024;
+}
+
+// The pictures of `whole`, and sound that has a gap of `gap` ms from 4 s on.
+static void make_sound(const char *whole, const char *to, int kind, int gap) {
+    static const int codecs[] = {AV_CODEC_ID_AAC, AV_CODEC_ID_AAC, AV_CODEC_ID_OPUS, AV_CODEC_ID_AMR_WB, AV_CODEC_ID_ADPCM_IMA_QT, AV_CODEC_ID_PCM_S16LE};
+    static const uint8_t he_aac[] = {0x29, 0x90, 0x10}; // SBR over 48 kHz: twice the samples at twice the rate
+    static const uint8_t head[] = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0};
+    static uint8_t bytes[8192];
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc(), *more = av_packet_alloc();
+    CHECK(pkt != NULL && more != NULL);
+    EQ(avformat_open_input(&in, whole, NULL, NULL), 0);
+    CHECK(avformat_find_stream_info(in, NULL) >= 0 && avformat_alloc_output_context2(&out, NULL, NULL, to) >= 0);
+    out->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+    int aac = kind <= SOUND_HE_AAC;
+    for (int i = 0; i < 2; i++) {
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(st != NULL);
+        AVCodecParameters *par = st->codecpar;
+        if (i == 0 || aac) {
+            CHECK(avcodec_parameters_copy(par, in->streams[i]->codecpar) >= 0);
+            par->codec_tag = 0;
+            st->time_base = in->streams[i]->time_base;
+        }
+        const uint8_t *extra = kind == SOUND_OPUS ? head : he_aac;
+        size_t len = kind == SOUND_OPUS ? sizeof(head) : sizeof(he_aac);
+        if (i == 1 && (kind == SOUND_HE_AAC || kind == SOUND_OPUS)) {
+            av_freep(&par->extradata);
+            par->extradata = av_mallocz(len + AV_INPUT_BUFFER_PADDING_SIZE);
+            CHECK(par->extradata != NULL);
+            memcpy(par->extradata, extra, len);
+            par->extradata_size = (int)len;
+        }
+        if (i == 1 && kind == SOUND_HE_AAC) {
+            par->sample_rate *= 2;
+            par->frame_size = 2048;
+        } else if (i == 1 && !aac) {
+            par->codec_type = AVMEDIA_TYPE_AUDIO;
+            par->codec_id = (enum AVCodecID)codecs[kind];
+            par->sample_rate = kind == SOUND_AMR ? 16000 : RATE;
+            av_channel_layout_default(&par->ch_layout, kind == SOUND_AMR ? 1 : 2);
+            par->frame_size = kind == SOUND_AMR ? 320 : kind == SOUND_IMA ? 64 : kind == SOUND_OPUS ? 960 : 0;
+            par->block_align = kind == SOUND_IMA ? 68 : kind == SOUND_PCM ? 4 : 0;
+            par->bits_per_coded_sample = kind == SOUND_IMA ? 4 : 16;
+            st->time_base = (AVRational){1, par->sample_rate};
+        }
+    }
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    const AVRational ms = {1, 1000}, own = {1, kind == SOUND_AMR ? 16000 : RATE};
+    int64_t from = av_rescale_q(4000, ms, own), until = av_rescale_q(4000 + gap, ms, own), now = 0;
+    for (int n = 0; av_read_frame(in, pkt) >= 0;) {
+        int s = pkt->stream_index;
+        const AVRational tb = in->streams[s]->time_base;
+        while (s == 0 && !aac && av_compare_ts(now, own, pkt->dts, tb) <= 0) { // the sound up to this picture
+            int size = 0;
+            int samples = next_sound(kind, n++, bytes, &size);
+            if (now < from || now >= until) {
+                CHECK(av_new_packet(more, size) >= 0);
+                memcpy(more->data, bytes, (size_t)size);
+                more->stream_index = 1;
+                more->flags = AV_PKT_FLAG_KEY;
+                more->pts = more->dts = av_rescale_q(now, own, out->streams[1]->time_base);
+                more->duration = av_rescale_q(samples, own, out->streams[1]->time_base);
+                CHECK(av_interleaved_write_frame(out, more) >= 0);
+            }
+            now += samples;
+        }
+        int64_t t = av_rescale_q(pkt->pts, tb, own);
+        if (s == 0 || (aac && (t < from || t >= until))) {
+            av_packet_rescale_ts(pkt, tb, out->streams[s]->time_base);
+            pkt->pos = -1;
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    av_packet_free(&more);
+}
+
+// When picture `n` of those of `m` is shown.
+static int64_t shown(const media_t *m, int n) {
+    int all = count(m, 0);
+    pkt_t *p = calloc((size_t)all + 1u, sizeof(*p));
+    CHECK(p != NULL && n < all);
+    for (int i = 0; i < all; i++) {
+        p[i] = m->p[nth(m, 0, i)];
+    }
+    qsort(p, (size_t)all, sizeof(*p), by_pts);
+    int64_t t = p[n].pts;
+    free(p);
+    return t;
+}
+
+// Copies 0 .. `end` (0: nothing) and `start` .. 14 s of `path`. All sound of a clip has to be there and to lie
+// beside the pictures it lay beside: all by the same, at most half the first packet off. `longest`:
+// what a packet lasts at most, whatever the file says.
+static void keeps_sync(const char *path, const char *to, int64_t end, int64_t start, int64_t longest, const char *what) {
+    char out[512];
+    int64_t actual = 0, none = 0;
+    int64_t h = remuxer(at(out, to), PION_FFMPEG_COPY_ALL);
+    if (end > 0) {
+        EQ(add(h, path, 0, end, &none), 0);
+    }
+    EQ(add(h, path, start, 14000000, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    media_t *m = load(path), *o = load(out);
+    int64_t from = shown(m, 0), join = shown(o, (int)(end / (1000000 / FPS)));
+    int64_t by = shown(o, 0) - from, off = 0, most = 0; // from a time in `m` to the one in `o`
+    if (join - shown(o, 0) - end > 200000) { // more than the sound of the first can go on
+        fprintf(stderr, "%s: the next clip is %lld us late\n", what, (long long)(join - shown(o, 0) - end));
+        exit(1);
+    }
+    int n = count(o, 1), all = count(m, 1), k = 0, second = 0;
+    for (int i = 0; i < n; i++) {
+        const pkt_t *p = &o->p[nth(o, 1, i)];
+        // The second clip begins where its picture does, or with a packet that is on then if no other is near.
+        int alone = i == 0 ? end == 0 : p->pts - o->p[nth(o, 1, i - 1)].pts > 500000;
+        int begins = !second && p->pts >= join - (alone ? 130000 : 1000);
+        if (begins) { // which packet is this?
+            second = 1;
+            by = join - from - actual;
+            int best = -1;
+            for (k = 0; k < all; k++) {
+                const pkt_t *q = &m->p[nth(m, 1, k)];
+                if (q->sum == p->sum && (best < 0 || llabs(q->pts + by - p->pts) < llabs(m->p[nth(m, 1, best)].pts + by - p->pts))) {
+                    best = k;
+                }
+            }
+            CHECK(best >= 0);
+            k = best;
+        }
+        CHECK(k < all);
+        const pkt_t *q = &m->p[nth(m, 1, k++)];
+        int64_t now = p->pts - q->pts - by;
+        if (begins || i == 0) {
+            off = now;
+            most = (p->dur < longest ? p->dur : longest) / 2 + 1100; // Matroska counts in ms
+        }
+        if (p->sum != q->sum || llabs(now - off) > 1100 || llabs(now) > most) {
+            fprintf(stderr, "%s: the sound at %lld us is %lld us late\n", what, (long long)p->pts, (long long)now);
+            exit(1);
+        }
+    }
+    if (!second || m->p[nth(m, 1, k - 1)].pts - from < 13800000) {
+        fprintf(stderr, "%s: sound is missing\n", what);
+        exit(1);
+    }
+    unload(m);
+    unload(o);
+    unlink(out);
+}
+
+// MP4 counts a gap in the sound as part of the packet before it: that must not move the sound of the next clip,
+// nor count as sound at the start of one. And no packet is taken for shorter than it is.
+static void test_sound_gaps(void) {
+    static const char *const names[] = {"AAC", "HE-AAC", "Opus", "AMR", "IMA ADPCM", "PCM"};
+    char whole[512], path[512], what[64];
+    make_long(whole);
+    for (int kind = 0; kind < SOUND_KINDS; kind++) {
+        int64_t longest = kind == SOUND_OPUS ? 120000 : kind == SOUND_AMR ? 200000 : 21334;
+        for (int gap = 0; gap <= (kind == SOUND_PCM ? 0 : 7500); gap += 7500) { // FFmpeg reads over one in PCM
+            make_sound(whole, at(path, SOUND_FILES[kind][0]), kind, gap);
+            static const int64_t clips[][2] = {{2000000, 5000000}, {2000000, 10000000}, {6000000, 12500000}, {0, 5000000}, {0, 10000000}};
+            for (int i = 0; i < 5; i++) {
+                snprintf(what, sizeof(what), "%s, gap %d ms, 0..%d and %d..14000 ms", names[kind], gap, (int)(clips[i][0] / 1000), (int)(clips[i][1] / 1000));
+                keeps_sync(path, clips[i][0] == 0 && kind != SOUND_AMR && kind != SOUND_IMA ? "gs_out.mkv" : SOUND_FILES[kind][1], clips[i][0], clips[i][1], longest, what);
+            }
+            unlink(path);
+        }
+    }
+    unlink(whole);
+}
+
+#if defined(__linux__)
+// What this process has read from files so far; -1 where the system does not say.
+static int64_t bytes_read(void) {
+    long long n = -1;
+    FILE *f = fopen("/proc/self/io", "r");
+    if (f != NULL) {
+        if (fscanf(f, "rchar: %lld", &n) != 1) {
+            n = -1;
+        }
+        fclose(f);
+    }
+    return n;
+}
+#endif
+
+static void *close_later(void *arg) {
+    const cancel_t *x = arg;
+    sleep_ms(x->rc);
+    EQ(pion_ffmpeg_remux_close(x->handle), 0);
+    return NULL;
+}
+
+// A video stream that never comes does not make a join read the file over and over.
+static void test_no_picture(void) {
+    char whole[512], a[512], out[512];
+    int64_t len = 0;
+    make_long(whole);
+    craft(whole, at(a, "empty.mkv"), MADE_SOUND | MADE_LONG_CUES | MADE_NO_PICTURE);
+    for (int k = 0; k < 2; k++) {
+        uint8_t *data = slurp(a, &len);
+        if (k == 1) { // it says that it is 11 days long
+            static const uint8_t days[] = {0x44, 0x89, 0x88, 0x41, 0xCD, 0xCD, 0x65, 0, 0, 0, 0};
+            int i = 0;
+            while (i < 4096 && memcmp(data + i, days, 3) != 0) {
+                i++;
+            }
+            CHECK(i < 4096);
+            memcpy(data + i, days, sizeof(days));
+            FILE *f = fopen(a, "wb");
+            CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+        }
+        free(data);
+        int64_t actual = 0;
+        int64_t h = remuxer(at(out, "empty_out.mkv"), PION_FFMPEG_COPY_ALL);
+#if defined(__linux__)
+        int64_t before = bytes_read();
+#endif
+        EQ(add(h, a, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(add(h, a, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+#if defined(__linux__)
+        int64_t n = bytes_read() - before;
+        if (before >= 0 && getenv("PION_FFMPEG_VERBOSE") != NULL) {
+            fprintf(stderr, "no picture %d: read %lld of %lld bytes\n", k, (long long)n, (long long)len);
+        }
+        if (before >= 0 && n > len * 8) {
+            fprintf(stderr, "no picture %d: read %lld bytes to join files of %lld\n", k, (long long)n, (long long)len);
+            exit(1);
+        }
+#endif
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        media_t *o = load(out);
+        CHECK(near((int)(o->p[nth(o, 2, 0)].pts + o->p[nth(o, 2, 0)].dur), LENGTH, 130000)); // cut where the sound ends
+        unload(o);
+        unlink(out);
+    }
+    // A `close` ends the reading too.
+    for (int ms = 0; ms < 40; ms += 5) {
+        int64_t actual = 0;
+        cancel_t x = {remuxer(at(out, "empty_out.mkv"), PION_FFMPEG_COPY_ALL), ms};
+        EQ(add(x.handle, a, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        pthread_t t;
+        CHECK(pthread_create(&t, NULL, close_later, &x) == 0);
+        int32_t rc = add(x.handle, a, 0, PION_FFMPEG_UNKNOWN, &actual);
+        CHECK(rc == 0 || rc == PION_FFMPEG_E_BAD_HANDLE);
+        pthread_join(t, NULL);
+        no_trace("empty_out.mkv");
+    }
+    unlink(a);
+    unlink(whole);
+}
+
+// Pictures decoded decades before they are shown: a MOV counting in seconds.
+static void test_early_dts(void) {
+    char v[512], early[512], out[512];
+    AVFormatContext *in = NULL, *to = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    AVDictionary *opts = NULL;
+    int64_t actual = 0;
+    CHECK(pkt != NULL);
+    EQ(avformat_open_input(&in, at(v, "v.mp4"), NULL, NULL), 0);
+    CHECK(avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(avformat_alloc_output_context2(&to, NULL, "mov", at(early, "early.mov")) >= 0);
+    AVStream *st = avformat_new_stream(to, NULL);
+    CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[0]->codecpar) >= 0);
+    st->codecpar->codec_tag = 0;
+    CHECK(av_dict_set(&opts, "video_track_timescale", "1", 0) >= 0 && av_dict_set(&opts, "use_editlist", "0", 0) >= 0);
+    CHECK(avio_open(&to->pb, early, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(to, &opts) >= 0);
+    av_dict_free(&opts);
+    for (int n = 0; av_read_frame(in, pkt) >= 0;) {
+        if (pkt->stream_index == 0) {
+            pkt->dts = n++;
+            pkt->pts = pkt->dts + 2000000000;
+            pkt->duration = 1;
+            pkt->pos = -1;
+            CHECK(av_write_frame(to, pkt) >= 0);
+        }
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(to) >= 0);
+    avio_closep(&to->pb);
+    avformat_free_context(to);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    static const char *const outs[] = {"never.mp4", "never.mkv", "never.ts"};
+    for (int i = 0; i < 3; i++) {
+        EQ(copy(early, at(out, outs[i]), 0, PION_FFMPEG_UNKNOWN, &actual), AVERROR_INVALIDDATA);
+        no_trace(outs[i]);
+    }
+    unlink(early);
+}
+
+static void test_flood(void) {
+    char v[512], flood[512], out[512];
+    int64_t actual = 0;
+    craft(at(v, "v.mp4"), at(flood, "flood.mkv"), MADE_FLOOD);
+    EQ(copy(flood, at(out, "never.mkv"), 0, 1080000, &actual), PION_FFMPEG_E_LIMIT);
+    no_trace("never.mkv");
+    unlink(flood);
+}
+
+// Four channels are not always the same four.
+static void test_speakers(void) {
+    char a[512], b[512], out[512];
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, RATE, 4, 0, 1}, actual = 0, len = 0;
+    static uint8_t pcm[PER * 8];
+    int64_t w = writer(at(a, "four.wav"), NAMES("\0\0\0pcm_s16le\0\0"), cfg);
+    CHECK(w > 0);
+    EQ(pion_ffmpeg_writer_audio(w, pcm, sizeof(pcm)), 0);
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    uint8_t *data = slurp(a, &len);
+    CHECK(len > 44 && data[40] == 0x07 && data[41] == 0x01); // front three and back centre
+    static const uint8_t masks[][2] = {{0x33, 0}, {0, 0}, {0x07, 0x01}}; // front and back two; not told; the same
+    for (int k = 0; k < 3; k++) {
+        memcpy(data + 40, masks[k], 2);
+        FILE *f = fopen(at(b, "other.wav"), "wb");
+        CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+        int64_t h = remuxer(at(out, "never.wav"), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, a, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(add(h, b, 0, PION_FFMPEG_UNKNOWN, &actual), k == 0 ? PION_FFMPEG_E_JOIN_AUDIO : 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+    }
+    free(data);
+    unlink(a);
+    unlink(b);
+}
+
+// Times no calculation may overflow with: from packet `from` on they are `far` ticks later.
+static void test_copy_far_times(void) {
+    static const int64_t far[] = {INT64_MAX - (INT64_C(1) << 40), INT64_MIN + (INT64_C(1) << 40), INT64_C(1) << 61, -(INT64_C(1) << 61),
+                                  INT64_C(9300000000000000), INT64_C(1) << 53};
+    static const char *const formats[] = {"nut", "matroska"};
+    char v[512], path[512], out[512];
+    at(v, "v.mp4");
+    at(out, "damaged.mkv");
+    int made = 0;
+    for (int k = 0; k < 6 * 2 * 2; k++) {
+        int from = k % 2 * 40;
+        AVFormatContext *in = NULL, *to = NULL;
+        AVPacket *pkt = av_packet_alloc();
+        unlink(at(path, "far.bin"));
+        EQ(avformat_open_input(&in, v, NULL, NULL), 0);
+        CHECK(avformat_find_stream_info(in, NULL) >= 0);
+        CHECK(avformat_alloc_output_context2(&to, NULL, formats[k / 2 % 2], path) >= 0);
+        for (int i = 0; i < 2; i++) {
+            AVStream *st = avformat_new_stream(to, NULL);
+            CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[i]->codecpar) >= 0);
+            st->codecpar->codec_tag = 0;
+            st->time_base = in->streams[i]->time_base;
+        }
+        to->avoid_negative_ts = 0;
+        CHECK(avio_open(&to->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(to, NULL) >= 0);
+        for (int i = 0; av_read_frame(in, pkt) >= 0; i++) {
+            av_packet_rescale_ts(pkt, in->streams[pkt->stream_index]->time_base, to->streams[pkt->stream_index]->time_base);
+            if (i >= from) {
+                pkt->pts += far[k / 4] / (k % 4 < 2 ? 4 : 1); // its muxer aborts beyond that
+                pkt->dts += far[k / 4] / (k % 4 < 2 ? 4 : 1);
+            }
+            pkt->pos = -1;
+            if (av_write_frame(to, pkt) < 0) { // FFmpeg's own limit
+                av_packet_unref(pkt);
+                break;
+            }
+            av_packet_unref(pkt);
+        }
+        av_write_trailer(to);
+        avio_closep(&to->pb);
+        avformat_free_context(to);
+        avformat_close_input(&in);
+        av_packet_free(&pkt);
+        static const int64_t starts[] = {0, 500000, 1500000, INT64_C(1) << 58};
+        for (int i = 0; i < 4; i++) {
+            for (int twice = 0; twice < (i == 0 ? 2 : 1); twice++) {
+                int64_t actual = 0;
+                int64_t h = remuxer(out, PION_FFMPEG_COPY_ALL);
+                int32_t rc = add(h, path, starts[i], i == 1 ? INT64_C(1) << 58 : PION_FFMPEG_UNKNOWN, &actual);
+                if (rc == 0 && twice == 1) {
+                    rc = add(h, path, 0, PION_FFMPEG_UNKNOWN, &actual);
+                }
+                if (rc == 0) {
+                    int64_t info[3];
+                    rc = pion_ffmpeg_remux_start(h);
+                    do {
+                        rc = rc < 0 ? rc : pion_ffmpeg_remux_step(h, 0, info);
+                    } while (rc == 1);
+                    made += rc == 0;
+                }
+                EQ(pion_ffmpeg_remux_close(h), 0);
+                unlink(out);
+                no_trace("damaged.mkv");
+            }
+            int64_t *keys = NULL;
+            pion_ffmpeg_keyframes(path, (int64_t)strlen(path), NULL, 0, starts[i], PION_FFMPEG_UNKNOWN, i % 2, &keys);
+            pion_ffmpeg_free(keys);
+        }
+    }
+    CHECK(made > 0); // where only some of the times are far, or all are moved together
+}
+
 int main(void) {
 #if defined(_WIN32)
     snprintf(g_dir, sizeof(g_dir), "%s\\pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
@@ -1129,9 +3079,36 @@ int main(void) {
     test_filter_chain();
     test_filter_damaged();
     test_filter_race();
-    static const char *const made[] = {"a.mkv", "b.mp4", "c.ts", "t.mkv", "s.wav", "far.bin"};
+    test_copy_whole();
+    test_cut();
+    test_wrap();
+    test_join();
+    test_carried();
+    test_cancel();
+    test_copy_sound();
+    test_copy_damaged();
+    test_hidden();
+    test_join_ts();
+    test_subtitles();
+    test_long_subtitles();
+    test_gaps();
+    test_sound_gaps();
+    test_no_picture();
+    test_early_dts();
+    test_undated();
+    test_unhidden();
+    test_no_length();
+    test_two_videos();
+    test_flood();
+    test_speakers();
+    test_copy_far_times();
+    static const char *const made[] = {"a.mkv", "b.mp4", "c.ts", "t.mkv", "s.wav", "v.mp4", "w.mkv", "x.mp4", "s.m4a",
+                                       "m.ts", "m.mkv", "m.mp4", "n.mp4", "n.mkv", "n.ts", "wrap.ts", "wrap.mp4",
+                                       "j.mp4", "j.mkv", "j.ts", "full.mp4", "carried.mp4", "carried.mkv", "kept.mp4",
+                                       "p.wav", "p.mka", "q.wav", "q.mka", "q.flac", "pcm.mp4",
+                                       "hidden.mp4", "hidden.m4a", "adts.ts", "adts.mp4", "far.bin"};
     char path[512];
-    for (int i = 0; i < 6; i++) {
+    for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
         unlink(at(path, made[i]));
     }
     CHECK(rmdir(g_dir) == 0);

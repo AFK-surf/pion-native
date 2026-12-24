@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -63,4 +64,20 @@ int32_t pion_ffmpeg_test_link(const char *target, const char *path) {
 #else
     return symlink(target, path);
 #endif
+}
+
+// Size of what is at `path` (a directory counts), -1 when nothing is.
+int64_t pion_ffmpeg_test_size(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? (int64_t)st.st_size : -1;
+}
+
+int32_t pion_ffmpeg_test_read(const char *path, uint8_t *out, int64_t len) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return -1;
+    }
+    size_t n = fread(out, 1, (size_t)len, f);
+    fclose(f);
+    return n == (size_t)len ? 0 : -1;
 }

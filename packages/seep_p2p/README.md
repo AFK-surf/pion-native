@@ -16,7 +16,9 @@ separate. Pairing supplies both to the host.
    direct candidates, including paths observed after authentication.
 3. Call nonblocking `poll(now_us)` from the host event loop. Perform the
    returned persistence and chunk effects and feed their results back through
-   `submit`. Call `close(now_us)` to release sockets and the network monitor.
+   `submit`. Poll also reclaims QUIC sessions that fail to authenticate within
+   10 seconds or spend 2 seconds closing. Call `close(now_us)` to release
+   sockets and the network monitor.
 
 Set `discovery=true` to advertise and discover endpoints over IPv4 mDNS.
 Port mapping is opt-in with `mapping=true`. The adapter performs the UDP

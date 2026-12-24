@@ -86,7 +86,7 @@ fn relay_frames(server : iroh_relay::RelayServer, transport : Transport, id : In
   }
 }
 
-fn synchronize(payload : Bytes, blob : Bool, use_relay : Bool = false, rate : Int = 0, rebind : Bool = false) -> Unit {
+fn devices() -> (seep::AppDomain, seep::DeviceIdentity, seep::DeviceIdentity, seep::SignedRoster) {
   let profile = seep::SeepAppProfile::{app_id: "example-notes", major_version: 1, invite_prefix: "EXM3", legacy_invite_prefixes: []}
   let domain = require(seep::AppDomain::new(profile), "domain")
   let writer = device(domain, 1)
@@ -94,6 +94,11 @@ fn synchronize(payload : Bytes, blob : Bool, use_relay : Bool = false, rate : In
   let key = fixture_bytes(32, 194)
   let roster = require(seep::SignedRoster::create(domain, fixture_bytes(32, 99), writer, key, fixture_bytes(32, 87), fixture_bytes(32, 88)), "roster")
   let _ = require(roster.sign_admit(writer, reader.device_card(), fixture_bytes(32, 15), key, fixture_bytes(32, 16), fixture_bytes(32, 17)), "admit")
+  (domain, writer, reader, roster)
+}
+
+fn synchronize(payload : Bytes, blob : Bool, use_relay : Bool = false, rate : Int = 0, rebind : Bool = false, close_stream : Bool = false) -> Unit {
+  let (domain, writer, reader, roster) = devices()
   let manifest = require(seep::build_blob_manifest(payload), "manifest")
   let value = if blob {
     dstate_sync::CellValue::BlobRef(require(manifest.blob_ref(), "blob ref"))
@@ -183,8 +188,12 @@ fn synchronize(payload : Bytes, blob : Bool, use_relay : Bool = false, rate : In
     let _ = require(target.remember(done_at, direct.with_addrs([other])), "replace pairing candidate")
     if target.peer_addrs(direct.id).length() != 2 { panic("pairing refresh dropped the cached path") }
   }
-  source.close(30000000L)
-  target.close(30000000L)
+  if close_stream {
+    close_rounds(source, target, writer.device_card().fingerprint(), payload, written, stream, done_at)
+  } else {
+    source.close(30000000L)
+    target.close(30000000L)
+  }
   if blob {
     for index in 0..<3 {
       let start = index * seep::chunk_size
@@ -225,4 +234,138 @@ test "token bucket refills monotonically and preserves fractional credit" {
   bucket.spend(1)
   if bucket.allow(4096, 9223372036854775807L) != 1 { panic("uncapped burst") }
   if Bucket::new(0, 0L).allow(4096, 0L) != 4096 { panic("zero must be unlimited") }
+}
+
+fn close_rounds(source : Transport, target : Transport, fingerprint : Bytes, payload : Bytes, written : Map[Int, Bytes], first_stream : Int, done_at : Int64) -> Unit {
+  let empty = Bytes::new(0)
+  let source_chunks : Map[Int, Bytes] = Map::new()
+  let mut stream = first_stream
+  let mut now = done_at
+  for round in 0..<3 {
+    if round > 0 {
+      stream = require(target.connect(now, source.addr(), fingerprint), "redial on the same endpoints")
+      for _ in 0..<1000 {
+        now = now + 1000L
+        storage(target, now, empty, written)
+        storage(source, now, payload, source_chunks)
+        if target.engine.is_stream_quiescent(stream) { break }
+      }
+      if !target.engine.is_stream_quiescent(stream) { panic("redial did not synchronize") }
+    }
+    // Emit the engine's Close effect while keeping both endpoints and sockets alive.
+    target.step_engine(now, seep::SeepEvent::StreamClosed(stream))
+    for _ in 0..<1000 {
+      now = now + 1000L
+      storage(target, now, empty, written)
+      storage(source, now, payload, source_chunks)
+      if source.endpoint.connection_count() == 0 && target.endpoint.connection_count() == 0 { break }
+    }
+    assert_reclaimed(source)
+    assert_reclaimed(target)
+  }
+  target.close(now)
+  source.close(now)
+}
+
+fn assert_reclaimed(node : Transport) -> Unit {
+  if node.endpoint.connection_count() != 0 || node.sessions.length() != 0 || node.streams.length() != 0 {
+    panic("connection or stream retained")
+  }
+}
+
+fn empty_pair() -> (Transport, Transport, Bytes) {
+  let (domain, writer, reader, roster) = devices()
+  let source = require(seep::SeepEngine::new(domain, writer, roster, require(roster.open_epoch(writer), "writer epoch"), dstate_sync::SyncStore::new()), "source engine")
+  let target = require(seep::SeepEngine::new(domain, reader, roster, require(roster.open_epoch(reader), "reader epoch"), dstate_sync::SyncStore::new()), "target engine")
+  (loopback(source, 51, None, 0), loopback(target, 71, None, 0), writer.device_card().fingerprint())
+}
+
+test "Seep bilateral FIN reclaims the QUIC connection after each sync" {
+  synchronize("theme=dark".to_bytes(), false, close_stream=true)
+}
+
+test "QUIC peers that never open the Seep stream are reclaimed after ten seconds" {
+  let (receiver, peer, _) = empty_pair()
+  let _ = require(peer.endpoint.connect(0L, receiver.addr(), alpn), "dial only QUIC")
+  for tick in 0..<100 {
+    let now = tick.to_int64() * 100000L
+    let _ = require(peer.poll(now), "poll QUIC peer")
+    let _ = require(receiver.poll(now), "poll unopened connection")
+  }
+  guard receiver.sessions.keys().length() == 1 && receiver.sessions.get(receiver.sessions.keys()[0]) is Some(session) else {
+    panic("unopened QUIC session was not established")
+  }
+  if session.opened || session.authenticated { panic("unexpected Seep stream") }
+  let _ = require(receiver.poll(9999999L), "poll just before deadline")
+  if receiver.endpoint.connection_count() != 1 { panic("closed before deadline") }
+  let _ = require(receiver.poll(10500000L), "poll after deadline")
+  assert_reclaimed(receiver)
+  receiver.close(10500000L)
+  peer.close(10500000L)
+}
+
+test "a peer that withholds FIN cannot hold a closing Seep connection" {
+  let (source, target, fingerprint) = empty_pair()
+  let stream = require(target.connect(0L, source.addr(), fingerprint), "dial")
+  let mut ready_at = -1L
+  for tick in 0..<1000 {
+    let now = tick.to_int64() * 1000L
+    let _ = require(target.poll(now), "poll target")
+    let _ = require(source.poll(now), "poll source")
+    if target.streams.get(stream) is Some(handle) && target.sessions.get(handle) is Some(session) && session.authenticated {
+      ready_at = now
+      break
+    }
+  }
+  if ready_at < 0L { panic("session not authenticated") }
+  target.step_engine(ready_at, seep::SeepEvent::StreamClosed(stream))
+  let _ = require(target.poll(ready_at), "send FIN")
+  let _ = require(target.poll(ready_at + 1999999L), "poll while lingering")
+  if target.endpoint.connection_count() != 1 { panic("closed before FIN deadline") }
+  let _ = require(target.poll(ready_at + 2000000L), "poll at FIN deadline")
+  assert_reclaimed(target)
+  target.close(ready_at + 2000000L)
+  source.close(ready_at + 2000000L)
+}
+
+test "a Seep engine stream refusal closes the inbound QUIC handle immediately" {
+  let (source, target, fingerprint) = empty_pair()
+  for id in 100..<116 {
+    let effects = source.engine.step(seep::SeepEvent::Accepted(id, source.connection_entropy()), 0L)
+    for effect in effects {
+      if effect is seep::SeepEffect::Fault(_, _) { panic("could not fill engine admission slots") }
+    }
+  }
+  let _ = require(target.connect(0L, source.addr(), fingerprint), "dial")
+  for tick in 0..<1000 {
+    let now = tick.to_int64() * 1000L
+    let _ = require(target.poll(now), "poll target")
+    for effect in require(source.poll(now), "poll source") {
+      if effect is seep::SeepEffect::Fault(_, seep::SeepError::Limit) {
+        assert_reclaimed(source)
+        target.close(now)
+        source.close(now)
+        return
+      }
+    }
+  }
+  panic("engine refusal was not observed")
+}
+
+test "an outbound dial refused by the Seep engine releases its QUIC handle immediately" {
+  let (source, target, _) = empty_pair()
+  let _ = require(target.connect(0L, source.addr(), Bytes::new(32)), "dial with unknown Seep fingerprint")
+  for tick in 0..<1000 {
+    let now = tick.to_int64() * 1000L
+    let _ = require(source.poll(now), "poll source")
+    for effect in require(target.poll(now), "poll target") {
+      if effect is seep::SeepEffect::Fault(_, seep::SeepError::Authentication) {
+        assert_reclaimed(target)
+        target.close(now)
+        source.close(now)
+        return
+      }
+    }
+  }
+  panic("engine refusal was not observed")
 }

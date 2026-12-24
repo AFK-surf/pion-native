@@ -314,23 +314,25 @@ fn test_direct_tcp_pairing_sync_blob_restart(w : World) -> Unit {
             stb.has_blob_chunk(man.digest, 2),
             "Node B did not receive all 3 blob chunks",
           )
-          let stats_a = handle_a.transport_traffic_stats()
-          let stats_b = handle_b.transport_traffic_stats()
-          expect(
-            stats_a.lan_sent_bytes >= 540000L && stats_a.lan_received_bytes > 0L &&
-            stats_a.relay_sent_bytes == 0L && stats_a.relay_received_bytes == 0L,
-            "E2E-1 LAN stats_a mismatch",
-          )
-          expect(
-            stats_b.lan_received_bytes >= 540000L && stats_b.lan_sent_bytes > 0L &&
-            stats_b.relay_sent_bytes == 0L && stats_b.relay_received_bytes == 0L,
-            "E2E-1 LAN stats_b mismatch",
-          )
           handle_a.stop(w)
           handle_b.stop(w)
         }
       )
     }
+  )
+
+  // The hosts have ended: until then the bytes of a write that arrived may not be counted yet.
+  let stats_a = handle_a.transport_traffic_stats()
+  let stats_b = handle_b.transport_traffic_stats()
+  expect(
+    stats_a.lan_sent_bytes >= 540000L && stats_a.lan_received_bytes > 0L &&
+    stats_a.relay_sent_bytes == 0L && stats_a.relay_received_bytes == 0L,
+    "E2E-1 LAN stats_a mismatch",
+  )
+  expect(
+    stats_b.lan_received_bytes >= 540000L && stats_b.lan_sent_bytes > 0L &&
+    stats_b.relay_sent_bytes == 0L && stats_b.relay_received_bytes == 0L,
+    "E2E-1 LAN stats_b mismatch",
   )
 
   // Restart recovery verification directly from FileStorage on disk
@@ -536,23 +538,23 @@ fn test_relay_tcp_and_ws(w : World) -> Unit {
                   expect(sa_final.live_entity_count() == 4 && sb_final.live_entity_count() == 4, "expected 4 merged entities across TCP+WS relay")
                   expect(sa_final.canonical_projection() == sb_final.canonical_projection(), "TCP+WS relay projections mismatch")
                   let _ = sid_ws
-                  let rstats_a = ha.transport_traffic_stats()
-                  let rstats_b = hb.transport_traffic_stats()
-                  expect(
-                    rstats_a.relay_sent_bytes > 0L && rstats_a.relay_received_bytes > 0L &&
-                    rstats_a.lan_sent_bytes == 0L && rstats_a.lan_received_bytes == 0L,
-                    "E2E-2 Relay stats_a mismatch",
-                  )
-                  expect(
-                    rstats_b.relay_sent_bytes > 0L && rstats_b.relay_received_bytes > 0L &&
-                    rstats_b.lan_sent_bytes == 0L && rstats_b.lan_received_bytes == 0L,
-                    "E2E-2 Relay stats_b mismatch",
-                  )
                   ha.stop(w)
                   hb.stop(w)
                 }
               )
             }
+          )
+          let rstats_a = ha.transport_traffic_stats()
+          let rstats_b = hb.transport_traffic_stats()
+          expect(
+            rstats_a.relay_sent_bytes > 0L && rstats_a.relay_received_bytes > 0L &&
+            rstats_a.lan_sent_bytes == 0L && rstats_a.lan_received_bytes == 0L,
+            "E2E-2 Relay stats_a mismatch",
+          )
+          expect(
+            rstats_b.relay_sent_bytes > 0L && rstats_b.relay_received_bytes > 0L &&
+            rstats_b.lan_sent_bytes == 0L && rstats_b.lan_received_bytes == 0L,
+            "E2E-2 Relay stats_b mismatch",
           )
           rhandle.stop(w)
         }
@@ -5421,6 +5423,7 @@ fn run_ws_parity_case(w : World, split_frame : Bool) -> Int64 {
   expect(lfd >= 0, "e2e25 listen")
   let port = tcp_local_port(w, lfd)
   let recv_out = AtomicInt::new(0)
+  let sent = AtomicInt::new(0)
 
   scope(
     w,
@@ -5460,6 +5463,7 @@ fn run_ws_parity_case(w : World, split_frame : Bool) -> Int64 {
               pi = pi + 1
             }
             let data_frame = websocket::encode_frame(websocket::Frame::binary(payload, None))
+            sent.store(accept_resp.length() + ready_frame.length() + data_frame.length())
             if split_frame {
               let half = data_frame.length() / 2
               let part1 = accept_resp.concat(ready_frame).concat(data_frame.slice(0, half))
@@ -5471,7 +5475,8 @@ fn run_ws_parity_case(w : World, split_frame : Bool) -> Int64 {
               let whole = accept_resp.concat(ready_frame).concat(data_frame)
               let _ = tcp_write(w, cfd, bytes_to_str(whole))
             }
-            sleep_ms(w, 80)
+            // Until the host hangs up: closing first, with its bytes unread, would reset what it has yet to read.
+            while tcp_read(w, cfd, 8192).length() > 0 {}
             tcp_close(w, cfd)
           }
           tcp_close(w, lfd)
@@ -5529,15 +5534,23 @@ fn run_ws_parity_case(w : World, split_frame : Bool) -> Int64 {
                     seep_runtime::WssTrustMode::WebPki,
                     None,
                   )
-                  // Wait for the stream to receive all server wire bytes and close
-                  sleep_ms(w, 150)
-                  let stats = handle.transport_traffic_stats()
-                  recv_out.store(stats.relay_received_bytes.to_int())
+                  let mut waited = 0
+                  while waited < 5000 &&
+                  (sent.load() == 0 || handle.transport_traffic_stats().relay_received_bytes < sent.load().to_int64()) {
+                    sleep_ms(w, 5)
+                    waited = waited + 5
+                  }
                   handle.stop(w)
                 }
               )
             }
           )
+          let received = handle.transport_traffic_stats().relay_received_bytes
+          expect(
+            received == sent.load().to_int64(),
+            "e2e25 relay_received_bytes " + received.to_string() + " != " + sent.load().to_string() + " sent",
+          )
+          recv_out.store(received.to_int())
         }
       )
     }

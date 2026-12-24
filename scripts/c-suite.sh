@@ -424,6 +424,11 @@ T0=$(date +%s)
 rc=0
 pids=""
 sql="$WORK/sqlite_link"
+# The udp test binaries run one at a time (see `run_test`), so their runs form the longest chain of the suite.
+# Build them first: that chain then overlaps the other packages' builds and is not left alone at the end.
+if has udp; then
+  variants submit run_one udp
+fi
 # Collect prerequisite PIDs separately so linking never waits for tests.
 if has sqlite; then
   submit run_one sqlite tsan -O1 -g -fsanitize=thread
@@ -471,7 +476,7 @@ if [ "$OS" = Darwin ] && has gpu; then
 fi
 for pkg in $PKGS; do
   case "$pkg" in
-    sqlite|gpu) continue ;;
+    udp|sqlite|gpu) continue ;;
     keyring) if [ "$OS" != Darwin ]; then continue; fi ;;
   esac
   variants submit run_one "$pkg"

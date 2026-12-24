@@ -1,6 +1,6 @@
 [package]
 name = "netwatch"
-version = "0.3.2"
+version = "0.3.3"
 license = "MIT"
 description = "Cross-platform network interface snapshots, default route, network change monitoring and system DNS servers for Pion"
 

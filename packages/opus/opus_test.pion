@@ -63,7 +63,7 @@ fn set_i16(b : Bytes, i : Int, v : Int) -> Unit {
 }
 
 fn f32_at(b : Bytes, i : Int) -> Double {
-  let v = ptr_read_f32(bytes_data_ptr(b), (4 * i).to_int64())
+  let v = unsafe { ptr_read_f32(bytes_data_ptr(b), (4 * i).to_int64()) }
   let _ = b.length()
   v
 }

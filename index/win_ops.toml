@@ -1,5 +1,5 @@
 name = "win_ops"
-version = "0.4.0"
+version = "0.4.1"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "win_ops-v0.4.0"
+tag = "win_ops-v0.4.1"
 subdir = "packages/win_ops"

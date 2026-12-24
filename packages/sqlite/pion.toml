@@ -1,6 +1,6 @@
 [package]
 name = "sqlite"
-version = "0.5.1"
+version = "0.5.2"
 license = "MIT"
 description = "Safe cross-platform SQLite 3 native runtime binding for Pion"
 

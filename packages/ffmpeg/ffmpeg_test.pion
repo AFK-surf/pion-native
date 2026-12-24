@@ -36,33 +36,33 @@ fn expect_err[T](r : Result[T, FfmpegError], want : FfmpegError, what : String) 
 }
 
 fn tmp_dir() -> String {
-  let buf = ptr_alloc(256L)
-  if pion_ffmpeg_test_tmp_dir(buf, 256L) != 0 {
+  let buf = unsafe { ptr_alloc(256L) }
+  if (unsafe { pion_ffmpeg_test_tmp_dir(buf, 256L) }) != 0 {
     panic("no temporary directory")
   }
-  let s = cstr_to_str(buf)
-  ptr_free(buf)
+  let s = unsafe { cstr_to_str(buf) }
+  unsafe { ptr_free(buf) }
   s
 }
 
 fn clean(dir : String, names : Array[String]) -> Unit {
   for name in names {
     let path = dir + "/" + name
-    pion_ffmpeg_test_remove(str_data_ptr(path))
+    unsafe { pion_ffmpeg_test_remove(str_data_ptr(path)) }
     let _ = path.length()
   }
-  pion_ffmpeg_test_remove(str_data_ptr(dir))
+  unsafe { pion_ffmpeg_test_remove(str_data_ptr(dir)) }
   let _ = dir.length()
 }
 
 fn write_text(path : String, text : String) -> Unit {
-  expect(pion_ffmpeg_test_write(str_data_ptr(path), str_data_ptr(text), text.length().to_int64()) == 0, "write " + path)
+  expect(unsafe { pion_ffmpeg_test_write(str_data_ptr(path), str_data_ptr(text), text.length().to_int64()) } == 0, "write " + path)
   let _ = path.length() + text.length()
 }
 
 // Whether there are symbolic links here.
 fn link_to(target : String, path : String) -> Bool {
-  let rc = pion_ffmpeg_test_link(str_data_ptr(target), str_data_ptr(path))
+  let rc = unsafe { pion_ffmpeg_test_link(str_data_ptr(target), str_data_ptr(path)) }
   let _ = target.length() + path.length()
   rc == 0
 }

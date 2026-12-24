@@ -176,7 +176,7 @@ fn error_from_status(rc : Int) -> KeyringError {
     KeyringError::NoMemory
   } else if rc == E_IO {
     // Read on the thread that got the status, right after the call.
-    KeyringError::IoError(pion_keyring_last_os_error().to_int())
+    KeyringError::IoError(unsafe { pion_keyring_last_os_error() }.to_int())
   } else {
     KeyringError::Internal
   }
@@ -326,9 +326,9 @@ pub fn Keyring::root_dir(self : Keyring) -> String {
 
 /// The backend's capabilities on this platform.
 pub fn Keyring::capabilities(self : Keyring) -> Capabilities {
-  let caps = pion_keyring_capabilities(self.kind)
+  let caps = unsafe { pion_keyring_capabilities(self.kind) }
   Capabilities::{
-    backend: cstr_to_str(pion_keyring_backend_name(self.kind)),
+    backend: unsafe { cstr_to_str(pion_keyring_backend_name(self.kind)) },
     available: (caps & CAP_AVAILABLE) != 0,
     biometry: (caps & CAP_BIOMETRY) != 0,
     hardware_isolation: (caps & CAP_HARDWARE_ISOLATION) != 0,
@@ -338,7 +338,7 @@ pub fn Keyring::capabilities(self : Keyring) -> Capabilities {
 
 /// Checks platform support for `policy`. Entitlement checks happen when accessing the store.
 pub fn Keyring::supports(self : Keyring, policy : AccessPolicy) -> Result[Unit, KeyringError] {
-  status_unit(pion_keyring_policy_status(self.kind, policy_code(policy)))
+  status_unit(unsafe { pion_keyring_policy_status(self.kind, policy_code(policy)) })
 }
 
 /// Controls writes to the legacy login keychain on macOS.
@@ -394,7 +394,7 @@ pub fn Keyring::set_status_with_flags(
   prompt : String,
   flags : Int,
 ) -> Int {
-  let rc = pion_keyring_set_with_flags(
+  let rc = unsafe { pion_keyring_set_with_flags(
     self.kind,
     str_data_ptr(self.root),
     self.root.length().to_int64(),
@@ -408,7 +408,7 @@ pub fn Keyring::set_status_with_flags(
     str_data_ptr(prompt),
     prompt.length().to_int64(),
     flags,
-  )
+  ) }
   let _ = self.root.length() + service.length() + account.length() + secret.length() + prompt.length()
   rc
 }
@@ -439,10 +439,10 @@ pub fn Keyring::get(
   account : String,
   prompt : String = "",
 ) -> Result[Option[Bytes], KeyringError] {
-  let outs = ptr_alloc(16L)
-  ptr_write_i64(outs, 0L, 0L)
-  ptr_write_i64(outs, 8L, 0L)
-  let p = pion_keyring_get(
+  let outs = unsafe { ptr_alloc(16L) }
+  unsafe { ptr_write_i64(outs, 0L, 0L) }
+  unsafe { ptr_write_i64(outs, 8L, 0L) }
+  let p = unsafe { pion_keyring_get(
     self.kind,
     str_data_ptr(self.root),
     self.root.length().to_int64(),
@@ -454,11 +454,11 @@ pub fn Keyring::get(
     prompt.length().to_int64(),
     outs,
     ptr_offset(outs, 8L),
-  )
+  ) }
   let _ = self.root.length() + service.length() + account.length() + prompt.length()
-  let n = ptr_read_i64(outs, 0L)
-  let st = ptr_read_i32(outs, 8L)
-  ptr_free(outs)
+  let n = unsafe { ptr_read_i64(outs, 0L) }
+  let st = unsafe { ptr_read_i32(outs, 8L) }
+  unsafe { ptr_free(outs) }
   if ptr_is_null(p) {
     if st == E_NOT_FOUND {
       return Ok(None)
@@ -466,11 +466,11 @@ pub fn Keyring::get(
     return Err(error_from_status(if st < 0 { st } else { E_INTERNAL }))
   }
   let b = if n > 0L {
-    bytes_from_ptr(p, n.to_int())
+    unsafe { bytes_from_ptr(p, n.to_int()) }
   } else {
     Bytes::new(0)
   }
-  pion_keyring_free(p, n)
+  unsafe { pion_keyring_free(p, n) }
   Ok(Some(b))
 }
 
@@ -501,7 +501,7 @@ pub fn Keyring::get_string(
 /// Removes the entry: `Ok(true)` when one was removed, `Ok(false)` when there was none.
 /// Never prompts. The file backend zeroes the record after unlinking it.
 pub fn Keyring::delete(self : Keyring, service : String, account : String) -> Result[Bool, KeyringError] {
-  let rc = pion_keyring_delete(
+  let rc = unsafe { pion_keyring_delete(
     self.kind,
     str_data_ptr(self.root),
     self.root.length().to_int64(),
@@ -509,7 +509,7 @@ pub fn Keyring::delete(self : Keyring, service : String, account : String) -> Re
     service.length().to_int64(),
     str_data_ptr(account),
     account.length().to_int64(),
-  )
+  ) }
   let _ = self.root.length() + service.length() + account.length()
   status_bool(rc)
 }
@@ -518,7 +518,7 @@ pub fn Keyring::delete(self : Keyring, service : String, account : String) -> Re
 /// with authentication UI refused; file backend and Android: `fstatat`; Windows reads the
 /// credential without UI).
 pub fn Keyring::exists(self : Keyring, service : String, account : String) -> Result[Bool, KeyringError] {
-  let rc = pion_keyring_exists(
+  let rc = unsafe { pion_keyring_exists(
     self.kind,
     str_data_ptr(self.root),
     self.root.length().to_int64(),
@@ -526,7 +526,7 @@ pub fn Keyring::exists(self : Keyring, service : String, account : String) -> Re
     service.length().to_int64(),
     str_data_ptr(account),
     account.length().to_int64(),
-  )
+  ) }
   let _ = self.root.length() + service.length() + account.length()
   status_bool(rc)
 }
@@ -591,7 +591,7 @@ pub fn capabilities() -> Capabilities {
 /// Overwrites `b` with zeros in a way the C compiler may not elide (`memset_s` /
 /// `explicit_bzero` / `SecureZeroMemory`).
 pub fn zeroize(b : Bytes) -> Unit {
-  pion_keyring_secure_zero(bytes_data_ptr(b), b.length().to_int64())
+  unsafe { pion_keyring_secure_zero(bytes_data_ptr(b), b.length().to_int64()) }
   let _ = b.length()
 }
 
@@ -599,7 +599,7 @@ pub fn zeroize(b : Bytes) -> Unit {
 /// `pion-keyring/` holds the encrypted records. The host must also hand the `JavaVM` to
 /// `pion_keyring_android_register_vm` from C. `Err(InvalidArg)` on other platforms.
 pub fn android_set_data_dir(dir : String) -> Result[Unit, KeyringError] {
-  let rc = pion_keyring_android_set_data_dir(str_data_ptr(dir), dir.length().to_int64())
+  let rc = unsafe { pion_keyring_android_set_data_dir(str_data_ptr(dir), dir.length().to_int64()) }
   let _ = dir.length()
   status_unit(rc)
 }
@@ -607,21 +607,21 @@ pub fn android_set_data_dir(dir : String) -> Result[Unit, KeyringError] {
 /// The 64-character hex name of the file-backend record of (`service`, `account`): the
 /// SHA-256 of the length-prefixed pair, so no name can reach outside the root.
 pub fn entry_name(service : String, account : String) -> Result[String, KeyringError] {
-  let out = ptr_alloc(65L)
-  let rc = pion_keyring_entry_name(
+  let out = unsafe { ptr_alloc(65L) }
+  let rc = unsafe { pion_keyring_entry_name(
     str_data_ptr(service),
     service.length().to_int64(),
     str_data_ptr(account),
     account.length().to_int64(),
     out,
-  )
+  ) }
   let _ = service.length() + account.length()
   if rc != 0 {
-    ptr_free(out)
+    unsafe { ptr_free(out) }
     return Err(error_from_status(rc))
   }
-  let s = cstr_to_str(out)
-  ptr_free(out)
+  let s = unsafe { cstr_to_str(out) }
+  unsafe { ptr_free(out) }
   Ok(s)
 }
 
@@ -820,22 +820,22 @@ fn source_locator(src : LegacySource) -> Bytes {
 
 /// `Ok` when this kind of legacy credential can be read on this platform now.
 pub fn LegacySource::available(self : LegacySource) -> Result[Unit, KeyringError] {
-  status_unit(pion_keyring_legacy_available(source_code(self)))
+  status_unit(unsafe { pion_keyring_legacy_available(source_code(self)) })
 }
 
 /// The legacy credential, `Ok(None)` when there is none. Never modifies it and never shows UI
 /// (except a Secret Service unlock prompt for a locked collection).
 pub fn LegacySource::read(self : LegacySource) -> Result[Option[Bytes], KeyringError] {
   let loc = source_locator(self)
-  let outs = ptr_alloc(16L)
-  ptr_write_i64(outs, 0L, 0L)
-  ptr_write_i64(outs, 8L, 0L)
-  let p = pion_keyring_legacy_read(source_code(self), bytes_data_ptr(loc), loc.length().to_int64(), outs, ptr_offset(outs, 8L))
+  let outs = unsafe { ptr_alloc(16L) }
+  unsafe { ptr_write_i64(outs, 0L, 0L) }
+  unsafe { ptr_write_i64(outs, 8L, 0L) }
+  let p = unsafe { pion_keyring_legacy_read(source_code(self), bytes_data_ptr(loc), loc.length().to_int64(), outs, ptr_offset(outs, 8L)) }
   let _ = loc.length()
   zeroize(loc)
-  let n = ptr_read_i64(outs, 0L)
-  let st = ptr_read_i32(outs, 8L)
-  ptr_free(outs)
+  let n = unsafe { ptr_read_i64(outs, 0L) }
+  let st = unsafe { ptr_read_i32(outs, 8L) }
+  unsafe { ptr_free(outs) }
   if ptr_is_null(p) {
     if st == E_NOT_FOUND {
       return Ok(None)
@@ -843,11 +843,11 @@ pub fn LegacySource::read(self : LegacySource) -> Result[Option[Bytes], KeyringE
     return Err(error_from_status(if st < 0 { st } else { E_INTERNAL }))
   }
   let b = if n > 0L {
-    bytes_from_ptr(p, n.to_int())
+    unsafe { bytes_from_ptr(p, n.to_int()) }
   } else {
     Bytes::new(0)
   }
-  pion_keyring_free(p, n)
+  unsafe { pion_keyring_free(p, n) }
   Ok(Some(b))
 }
 
@@ -856,7 +856,7 @@ pub fn LegacySource::read(self : LegacySource) -> Result[Option[Bytes], KeyringE
 /// copy was verified.
 pub fn LegacySource::delete(self : LegacySource) -> Result[Bool, KeyringError] {
   let loc = source_locator(self)
-  let rc = pion_keyring_legacy_delete(source_code(self), bytes_data_ptr(loc), loc.length().to_int64())
+  let rc = unsafe { pion_keyring_legacy_delete(source_code(self), bytes_data_ptr(loc), loc.length().to_int64()) }
   let _ = loc.length()
   zeroize(loc)
   status_bool(rc)
@@ -882,7 +882,7 @@ pub fn Keyring::migrate_from(
 ) -> Result[MigrateOutcome, MigrateError] {
   let loc = source_locator(source)
   let flags = (if delete_source { 1 } else { 0 }) | (if overwrite { 2 } else { 0 })
-  let rc = pion_keyring_migrate(
+  let rc = unsafe { pion_keyring_migrate(
     source_code(source),
     bytes_data_ptr(loc),
     loc.length().to_int64(),
@@ -895,7 +895,7 @@ pub fn Keyring::migrate_from(
     account.length().to_int64(),
     policy_code(policy),
     flags,
-  )
+  ) }
   let _ = loc.length() + self.root.length() + service.length() + account.length()
   zeroize(loc)
   if rc == 1 {

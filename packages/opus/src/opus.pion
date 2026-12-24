@@ -202,7 +202,7 @@ fn flag(b : Bool) -> Int {
 
 /// Version string of the linked libopus (for example `libopus 1.6.1`).
 pub fn version() -> String {
-  cstr_to_str(pion_opus_version())
+  unsafe { cstr_to_str(pion_opus_version()) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -297,28 +297,28 @@ fn signal_code(s : Signal) -> Int {
 
 /// The bandwidth a packet was coded at (from its TOC byte).
 pub fn packet_get_bandwidth(packet : Bytes) -> Result[Bandwidth, OpusError] {
-  let rc = pion_opus_packet_bandwidth(bytes_data_ptr(packet), packet.length().to_int64())
+  let rc = unsafe { pion_opus_packet_bandwidth(bytes_data_ptr(packet), packet.length().to_int64()) }
   let _ = packet.length()
   bandwidth_from_code(rc)
 }
 
 /// The number of channels a packet codes (1 or 2).
 pub fn packet_get_nb_channels(packet : Bytes) -> Result[Int, OpusError] {
-  let rc = pion_opus_packet_nb_channels(bytes_data_ptr(packet), packet.length().to_int64())
+  let rc = unsafe { pion_opus_packet_nb_channels(bytes_data_ptr(packet), packet.length().to_int64()) }
   let _ = packet.length()
   status_int(rc)
 }
 
 /// The number of frames in a packet.
 pub fn packet_get_nb_frames(packet : Bytes) -> Result[Int, OpusError] {
-  let rc = pion_opus_packet_nb_frames(bytes_data_ptr(packet), packet.length().to_int64())
+  let rc = unsafe { pion_opus_packet_nb_frames(bytes_data_ptr(packet), packet.length().to_int64()) }
   let _ = packet.length()
   status_int(rc)
 }
 
 /// The number of samples per channel a packet decodes to at `sample_rate`.
 pub fn packet_get_nb_samples(packet : Bytes, sample_rate : Int) -> Result[Int, OpusError] {
-  let rc = pion_opus_packet_nb_samples(bytes_data_ptr(packet), packet.length().to_int64(), sample_rate)
+  let rc = unsafe { pion_opus_packet_nb_samples(bytes_data_ptr(packet), packet.length().to_int64(), sample_rate) }
   let _ = packet.length()
   status_int(rc)
 }
@@ -338,7 +338,7 @@ pub val struct OpusDecoder {
 /// Creates a decoder for `sample_rate` (8000, 12000, 16000, 24000 or 48000 Hz) and `channels`
 /// (1 or 2); anything else is `BadArg`.
 pub fn OpusDecoder::new(sample_rate : Int, channels : Int) -> Result[OpusDecoder, OpusError] {
-  let h = pion_opus_decoder_new(sample_rate, channels)
+  let h = unsafe { pion_opus_decoder_new(sample_rate, channels) }
   if h <= 0L {
     return Err(error_from_status(h.to_int()))
   }
@@ -387,9 +387,9 @@ fn OpusDecoder::decode_raw(
   if frame_size <= 0 {
     return E_BUFFER_TOO_SMALL
   }
-  let src = ptr_offset(bytes_data_ptr(packet), offset.to_int64())
+  let src = unsafe { ptr_offset(bytes_data_ptr(packet), offset.to_int64()) }
   let rc = if width == 2 {
-    pion_opus_decode_pcm16(
+    unsafe { pion_opus_decode_pcm16(
       self.handle,
       src,
       len.to_int64(),
@@ -397,9 +397,9 @@ fn OpusDecoder::decode_raw(
       out.length().to_int64(),
       frame_size,
       flag(fec),
-    )
+    ) }
   } else {
-    pion_opus_decode_float(
+    unsafe { pion_opus_decode_float(
       self.handle,
       src,
       len.to_int64(),
@@ -407,7 +407,7 @@ fn OpusDecoder::decode_raw(
       out.length().to_int64(),
       frame_size,
       flag(fec),
-    )
+    ) }
   }
   let _ = packet.length()
   let _ = out.length()
@@ -497,14 +497,14 @@ pub fn OpusDecoder::decode_float(self : OpusDecoder, packet : Bytes, fec : Bool 
 /// Conceals `frame_size` lost samples per channel (a multiple of 2.5 ms) into the start of
 /// `out` (interleaved `i16`). Returns samples per channel or a negative status.
 pub fn OpusDecoder::decode_plc_pcm16_status(self : OpusDecoder, out : Bytes, frame_size : Int) -> Int {
-  let rc = pion_opus_decode_plc_pcm16(self.handle, bytes_data_ptr(out), out.length().to_int64(), frame_size)
+  let rc = unsafe { pion_opus_decode_plc_pcm16(self.handle, bytes_data_ptr(out), out.length().to_int64(), frame_size) }
   let _ = out.length()
   rc
 }
 
 /// `decode_plc_pcm16_status` with `f32` samples.
 pub fn OpusDecoder::decode_plc_float_status(self : OpusDecoder, out : Bytes, frame_size : Int) -> Int {
-  let rc = pion_opus_decode_plc_float(self.handle, bytes_data_ptr(out), out.length().to_int64(), frame_size)
+  let rc = unsafe { pion_opus_decode_plc_float(self.handle, bytes_data_ptr(out), out.length().to_int64(), frame_size) }
   let _ = out.length()
   rc
 }
@@ -538,15 +538,15 @@ pub fn OpusDecoder::decode_plc_float(self : OpusDecoder, frame_size : Int) -> Re
 
 /// Restarts the decoder (`OPUS_RESET_STATE`) after a break in the stream, keeping the handle.
 pub fn OpusDecoder::reset(self : OpusDecoder) -> Result[Unit, OpusError] {
-  status_unit(pion_opus_decoder_reset(self.handle))
+  status_unit(unsafe { pion_opus_decoder_reset(self.handle) })
 }
 
 /// Closes the decoder; later calls on any copy return `Err(BadHandle)`.
 pub fn OpusDecoder::close(self : OpusDecoder) -> Result[Unit, OpusError] {
-  status_unit(pion_opus_decoder_close(self.handle))
+  status_unit(unsafe { pion_opus_decoder_close(self.handle) })
 }
 
-fn get_i64(rc : Int, cell : Ptr) -> Result[Int64, OpusError] {
+unsafe fn get_i64(rc : Int, cell : Ptr) -> Result[Int64, OpusError] {
   let v = ptr_read_i64(cell, 0L)
   ptr_free(cell)
   if rc == 0 {
@@ -559,14 +559,14 @@ fn get_i64(rc : Int, cell : Ptr) -> Result[Int64, OpusError] {
 /// The range coder's final state after the last decode (equal to the encoder's for a packet
 /// decoded intact: the RFC 6716 conformance check).
 pub fn OpusDecoder::final_range(self : OpusDecoder) -> Result[Int64, OpusError] {
-  let cell = ptr_alloc(8L)
-  get_i64(pion_opus_decoder_final_range(self.handle, cell), cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  unsafe { get_i64(pion_opus_decoder_final_range(self.handle, cell), cell) }
 }
 
 /// Samples per channel of the last decoded (or concealed) packet.
 pub fn OpusDecoder::last_packet_duration(self : OpusDecoder) -> Result[Int, OpusError] {
-  let cell = ptr_alloc(8L)
-  match get_i64(pion_opus_decoder_last_packet_duration(self.handle, cell), cell) {
+  let cell = unsafe { ptr_alloc(8L) }
+  match (unsafe { get_i64(pion_opus_decoder_last_packet_duration(self.handle, cell), cell) }) {
     Ok(v) => Ok(v.to_int())
     Err(e) => Err(e)
   }
@@ -586,7 +586,7 @@ pub val struct OpusEncoder {
 /// Creates an encoder for `sample_rate` (8000, 12000, 16000, 24000 or 48000 Hz), `channels`
 /// (1 or 2) and `application`.
 pub fn OpusEncoder::new(sample_rate : Int, channels : Int, application : Application) -> Result[OpusEncoder, OpusError] {
-  let h = pion_opus_encoder_new(sample_rate, channels, application_code(application))
+  let h = unsafe { pion_opus_encoder_new(sample_rate, channels, application_code(application)) }
   if h <= 0L {
     return Err(error_from_status(h.to_int()))
   }
@@ -616,14 +616,14 @@ pub fn OpusEncoder::encode_pcm16_status(
   if offset < 0 || offset > pcm.length() {
     return E_BAD_ARG
   }
-  let rc = pion_opus_encode_pcm16(
+  let rc = unsafe { pion_opus_encode_pcm16(
     self.handle,
     ptr_offset(bytes_data_ptr(pcm), offset.to_int64()),
     (pcm.length() - offset).to_int64(),
     frame_size,
     bytes_data_ptr(out),
     out.length().to_int64(),
-  )
+  ) }
   let _ = pcm.length()
   let _ = out.length()
   rc
@@ -640,12 +640,12 @@ pub fn OpusEncoder::encode_pcm16(self : OpusEncoder, pcm : Bytes, frame_size : I
 }
 
 fn OpusEncoder::set(self : OpusEncoder, key : Int, value : Int) -> Result[Unit, OpusError] {
-  status_unit(pion_opus_encoder_set(self.handle, key, value))
+  status_unit(unsafe { pion_opus_encoder_set(self.handle, key, value) })
 }
 
 fn OpusEncoder::get(self : OpusEncoder, key : Int) -> Result[Int64, OpusError] {
-  let cell = ptr_alloc(8L)
-  get_i64(pion_opus_encoder_get(self.handle, key, cell), cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  unsafe { get_i64(pion_opus_encoder_get(self.handle, key, cell), cell) }
 }
 
 fn OpusEncoder::get_int(self : OpusEncoder, key : Int) -> Result[Int, OpusError] {
@@ -717,10 +717,10 @@ pub fn OpusEncoder::final_range(self : OpusEncoder) -> Result[Int64, OpusError] 
 
 /// Restarts the encoder (`OPUS_RESET_STATE`), keeping the handle and settings.
 pub fn OpusEncoder::reset(self : OpusEncoder) -> Result[Unit, OpusError] {
-  status_unit(pion_opus_encoder_reset(self.handle))
+  status_unit(unsafe { pion_opus_encoder_reset(self.handle) })
 }
 
 /// Closes the encoder; later calls on any copy return `Err(BadHandle)`.
 pub fn OpusEncoder::close(self : OpusEncoder) -> Result[Unit, OpusError] {
-  status_unit(pion_opus_encoder_close(self.handle))
+  status_unit(unsafe { pion_opus_encoder_close(self.handle) })
 }

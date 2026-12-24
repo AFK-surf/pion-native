@@ -686,7 +686,7 @@ test "system_dns_servers: valid canonical addresses or an explicit error" {
 }
 
 test "android_register refuses NULL / other platforms" {
-  match android_register(ptr_null(), ptr_null()) {
+  match (unsafe { android_register(ptr_null(), ptr_null()) }) {
     Ok(_) => panic("registered NULL")
     Err(e) => expect(e == NetwatchError::Unsupported || e == NetwatchError::InvalidInput, "android_register: " + e.message())
   }

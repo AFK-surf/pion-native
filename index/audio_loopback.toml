@@ -1,5 +1,5 @@
 name = "audio_loopback"
-version = "0.2.0"
+version = "0.2.1"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "audio_loopback-v0.2.0"
+tag = "audio_loopback-v0.2.1"
 subdir = "packages/audio_loopback"

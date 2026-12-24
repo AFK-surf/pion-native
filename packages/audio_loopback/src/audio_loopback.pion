@@ -325,15 +325,15 @@ pub struct Capabilities {
 
 /// The backend of this platform and whether it can be used.
 pub fn capabilities() -> Capabilities {
-  let backend = cstr_to_str(pion_audio_loopback_backend())
-  let rc = pion_audio_loopback_probe()
+  let backend = unsafe { cstr_to_str(pion_audio_loopback_backend()) }
+  let rc = unsafe { pion_audio_loopback_probe() }
   let available = rc == 0
   Capabilities::{
     backend,
     available,
     unavailable_reason: LoopbackError::from_status(rc),
     process_tap: available && backend == "coreaudio-process-tap",
-    can_exclude_self: pion_audio_loopback_can_exclude_self() == 1,
+    can_exclude_self: unsafe { pion_audio_loopback_can_exclude_self() } == 1,
   }
 }
 
@@ -389,13 +389,13 @@ fn stream_from(h : Int64, config : LoopbackConfig) -> Result[LoopbackStream, Loo
 /// cannot be found gets `Other(E_SELF_UNAVAILABLE)`, never a capture that includes it. Since
 /// v0.2.0 the backend gets `OPEN_TIMEOUT_MS` to become ready (`open_with` to choose).
 pub fn LoopbackStream::open(config : LoopbackConfig) -> Result[LoopbackStream, LoopbackError] {
-  let h = pion_audio_loopback_open(
+  let h = unsafe { pion_audio_loopback_open(
     config.sample_rate,
     config.channels,
     config.frame_ms,
     config.ring_capacity_ms,
     flag(config.exclude_self_pid),
-  )
+  ) }
   stream_from(h, config)
 }
 
@@ -408,7 +408,7 @@ pub val struct OpenCancel {
 
 /// A fresh, not yet cancelled token (`TableFull` when 256 are in use).
 pub fn OpenCancel::new() -> Result[OpenCancel, LoopbackError] {
-  let t = pion_audio_loopback_cancel_new()
+  let t = unsafe { pion_audio_loopback_cancel_new() }
   if t <= 0L {
     return Err(error_from_status(t.to_int()))
   }
@@ -418,7 +418,7 @@ pub fn OpenCancel::new() -> Result[OpenCancel, LoopbackError] {
 /// Cancels the token: an open using it returns `Other(E_CANCELLED)` within one 10 ms wait slice,
 /// after releasing everything it created. Idempotent.
 pub fn OpenCancel::cancel(self : OpenCancel) -> Result[Unit, LoopbackError] {
-  let rc = pion_audio_loopback_cancel(self.token)
+  let rc = unsafe { pion_audio_loopback_cancel(self.token) }
   if rc == 0 {
     Ok(())
   } else {
@@ -428,7 +428,7 @@ pub fn OpenCancel::cancel(self : OpenCancel) -> Result[Unit, LoopbackError] {
 
 /// Whether `cancel` was called (`BadHandle` once freed).
 pub fn OpenCancel::is_cancelled(self : OpenCancel) -> Result[Bool, LoopbackError] {
-  let rc = pion_audio_loopback_cancel_state(self.token)
+  let rc = unsafe { pion_audio_loopback_cancel_state(self.token) }
   if rc < 0 {
     return Err(error_from_status(rc))
   }
@@ -437,7 +437,7 @@ pub fn OpenCancel::is_cancelled(self : OpenCancel) -> Result[Bool, LoopbackError
 
 /// Releases the token (later uses: `BadHandle`).
 pub fn OpenCancel::free(self : OpenCancel) -> Result[Unit, LoopbackError] {
-  let rc = pion_audio_loopback_cancel_free(self.token)
+  let rc = unsafe { pion_audio_loopback_cancel_free(self.token) }
   if rc == 0 {
     Ok(())
   } else {
@@ -461,7 +461,7 @@ pub fn LoopbackStream::open_with(
     Some(c) => c.token
     None => 0L
   }
-  let h = pion_audio_loopback_open_ex(
+  let h = unsafe { pion_audio_loopback_open_ex(
     config.sample_rate,
     config.channels,
     config.frame_ms,
@@ -469,7 +469,7 @@ pub fn LoopbackStream::open_with(
     flag(config.exclude_self_pid),
     timeout_ms,
     token,
-  )
+  ) }
   stream_from(h, config)
 }
 
@@ -479,7 +479,7 @@ pub fn LoopbackStream::open_synthetic(
   config : LoopbackConfig,
   source : SyntheticSource,
 ) -> Result[LoopbackStream, LoopbackError] {
-  let h = pion_audio_loopback_open_synthetic(
+  let h = unsafe { pion_audio_loopback_open_synthetic(
     config.sample_rate,
     config.channels,
     config.frame_ms,
@@ -488,7 +488,7 @@ pub fn LoopbackStream::open_synthetic(
     source.source_channels,
     source.tone_hz,
     source.speed_pct,
-  )
+  ) }
   stream_from(h, config)
 }
 
@@ -522,14 +522,14 @@ pub fn LoopbackStream::i16_block_bytes(self : LoopbackStream) -> Int {
 /// block arrives or the stream closes. Returns the sample frames per channel written (one
 /// block) or a negative status; allocates nothing.
 pub fn LoopbackStream::read_f32_status(self : LoopbackStream, buf : Bytes, timeout_ms : Int) -> Int {
-  let rc = pion_audio_loopback_read_f32(self.handle, bytes_data_ptr(buf), buf.length().to_int64(), timeout_ms)
+  let rc = unsafe { pion_audio_loopback_read_f32(self.handle, bytes_data_ptr(buf), buf.length().to_int64(), timeout_ms) }
   let _ = buf.length()
   rc
 }
 
 /// `read_f32_status` with `i16` samples (`round_half_even(x * 32768)`, saturated).
 pub fn LoopbackStream::read_i16_status(self : LoopbackStream, buf : Bytes, timeout_ms : Int) -> Int {
-  let rc = pion_audio_loopback_read_i16(self.handle, bytes_data_ptr(buf), buf.length().to_int64(), timeout_ms)
+  let rc = unsafe { pion_audio_loopback_read_i16(self.handle, bytes_data_ptr(buf), buf.length().to_int64(), timeout_ms) }
   let _ = buf.length()
   rc
 }
@@ -575,13 +575,13 @@ pub fn LoopbackStream::read_i16(self : LoopbackStream, timeout_ms : Int = 0) -> 
 /// Produces the next `frames` source frames of a fed (`speed_pct` 0) synthetic stream on this
 /// thread. `InvalidArg` on any other stream.
 pub fn LoopbackStream::synthetic_feed(self : LoopbackStream, frames : Int) -> Result[Int, LoopbackError] {
-  status_int(pion_audio_loopback_synthetic_feed(self.handle, frames))
+  status_int(unsafe { pion_audio_loopback_synthetic_feed(self.handle, frames) })
 }
 
 /// Feeds `frames` caller-supplied interleaved little-endian `f32` source frames (at the
 /// synthetic source's rate and channel count) into a fed synthetic stream instead of its tone.
 pub fn LoopbackStream::inject_f32(self : LoopbackStream, data : Bytes, frames : Int) -> Result[Int, LoopbackError] {
-  let rc = pion_audio_loopback_inject_f32(self.handle, bytes_data_ptr(data), data.length().to_int64(), frames)
+  let rc = unsafe { pion_audio_loopback_inject_f32(self.handle, bytes_data_ptr(data), data.length().to_int64(), frames) }
   let _ = data.length()
   status_int(rc)
 }
@@ -617,57 +617,57 @@ pub fn LoopbackStream::inject_pcm(
     I16 => 2
     I32 => 3
   }
-  let ptrs = ptr_alloc((n * 8).to_int64())
-  let chs = ptr_alloc((n * 4).to_int64())
-  let lens = ptr_alloc((n * 4).to_int64())
+  let ptrs = unsafe { ptr_alloc((n * 8).to_int64()) }
+  let chs = unsafe { ptr_alloc((n * 4).to_int64()) }
+  let lens = unsafe { ptr_alloc((n * 4).to_int64()) }
   for i in 0..<n {
     let c = channels[i]
     if c < 0 {
-      ptr_free(ptrs)
-      ptr_free(chs)
-      ptr_free(lens)
+      unsafe { ptr_free(ptrs) }
+      unsafe { ptr_free(chs) }
+      unsafe { ptr_free(lens) }
       return Err(LoopbackError::InvalidArg)
     }
     // `buffers` keeps every element alive until after the native call below.
     let buf = buffers[i]
-    ptr_write_ptr(ptrs, (i * 8).to_int64(), bytes_data_ptr(buf))
-    ptr_write_i32(chs, (i * 4).to_int64(), c)
-    ptr_write_i32(lens, (i * 4).to_int64(), buf.length())
+    unsafe { ptr_write_ptr(ptrs, (i * 8).to_int64(), bytes_data_ptr(buf)) }
+    unsafe { ptr_write_i32(chs, (i * 4).to_int64(), c) }
+    unsafe { ptr_write_i32(lens, (i * 4).to_int64(), buf.length()) }
   }
-  let rc = pion_audio_loopback_inject_buffers(self.handle, fmt, n, ptrs, chs, lens)
+  let rc = unsafe { pion_audio_loopback_inject_buffers(self.handle, fmt, n, ptrs, chs, lens) }
   let _ = buffers.length()
-  ptr_free(ptrs)
-  ptr_free(chs)
-  ptr_free(lens)
+  unsafe { ptr_free(ptrs) }
+  unsafe { ptr_free(chs) }
+  unsafe { ptr_free(lens) }
   status_int(rc)
 }
 
 /// Current counters.
 pub fn LoopbackStream::stats(self : LoopbackStream) -> Result[LoopbackStats, LoopbackError] {
-  let cells = ptr_alloc((STATS_LEN * 8).to_int64())
-  let rc = pion_audio_loopback_stats(self.handle, cells)
+  let cells = unsafe { ptr_alloc((STATS_LEN * 8).to_int64()) }
+  let rc = unsafe { pion_audio_loopback_stats(self.handle, cells) }
   if rc != 0 {
-    ptr_free(cells)
+    unsafe { ptr_free(cells) }
     return Err(error_from_status(rc))
   }
   let s = LoopbackStats::{
-    frames_captured: ptr_read_i64(cells, 0L),
-    frames_read: ptr_read_i64(cells, 8L),
-    frames_dropped: ptr_read_i64(cells, 16L),
-    sample_rate: ptr_read_i64(cells, 24L).to_int(),
-    channels: ptr_read_i64(cells, 32L).to_int(),
-    frame_samples: ptr_read_i64(cells, 40L).to_int(),
-    excludes_self: ptr_read_i64(cells, 48L) == 1L,
-    source_rate: ptr_read_i64(cells, 56L).to_int(),
+    frames_captured: unsafe { ptr_read_i64(cells, 0L) },
+    frames_read: unsafe { ptr_read_i64(cells, 8L) },
+    frames_dropped: unsafe { ptr_read_i64(cells, 16L) },
+    sample_rate: unsafe { ptr_read_i64(cells, 24L) }.to_int(),
+    channels: unsafe { ptr_read_i64(cells, 32L) }.to_int(),
+    frame_samples: unsafe { ptr_read_i64(cells, 40L) }.to_int(),
+    excludes_self: unsafe { ptr_read_i64(cells, 48L) } == 1L,
+    source_rate: unsafe { ptr_read_i64(cells, 56L) }.to_int(),
   }
-  ptr_free(cells)
+  unsafe { ptr_free(cells) }
   Ok(s)
 }
 
 /// Stops the capture and frees it. Idempotent: closing a closed stream (or one another thread
 /// is closing, after waiting for it) is `Ok`.
 pub fn LoopbackStream::close(self : LoopbackStream) -> Result[Unit, LoopbackError] {
-  let rc = pion_audio_loopback_close(self.handle)
+  let rc = unsafe { pion_audio_loopback_close(self.handle) }
   if rc == 0 {
     Ok(())
   } else {

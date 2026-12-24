@@ -3,8 +3,8 @@ extern "C" fn pion_sqlite_test_cleanup_db(dir : Ptr, db_path : Ptr) -> Unit
 
 fn make_tmp_db(name : String) -> (String, String) {
   let out_len = Bytes::new(8)
-  let p = pion_sqlite_test_tmp_dir(bytes_data_ptr(out_len))
-  let b = take_c_bytes(p, out_len)
+  let p = unsafe { pion_sqlite_test_tmp_dir(bytes_data_ptr(out_len)) }
+  let b = unsafe { take_c_bytes(p, out_len) }
   let dir = bytes_to_str(b)
   if dir.length() == 0 {
     panic("failed to create temp dir")
@@ -13,7 +13,7 @@ fn make_tmp_db(name : String) -> (String, String) {
 }
 
 fn cleanup_tmp_db(dir : String, path : String) -> Unit {
-  pion_sqlite_test_cleanup_db(dir.as_cstr(), path.as_cstr())
+  unsafe { pion_sqlite_test_cleanup_db(dir.as_cstr(), path.as_cstr()) }
   let _ = dir.length()
   let _ = path.length()
 }

@@ -758,39 +758,39 @@ test "shortcut_record_refusals" {
 // Packs six UTF-8 strings through the C bridge (`pion_win_ops_utf8_to_utf16` +
 // `pion_win_ops_pack_shortcut`): (record, status, reason).
 fn c_pack(texts : Array[String], icon : Int) -> (Bytes, Int, Int64) {
-  let fields = ptr_alloc(48L)
-  let units = ptr_alloc(48L)
-  let scratch = ptr_alloc(16L)
+  let fields = unsafe { ptr_alloc(48L) }
+  let units = unsafe { ptr_alloc(48L) }
+  let scratch = unsafe { ptr_alloc(16L) }
   for i in 0..<6 {
     let t = texts[i]
-    let w = pion_win_ops_utf8_to_utf16(str_data_ptr(t), t.length().to_int64(), scratch, ptr_offset(scratch, 8L))
+    let w = unsafe { pion_win_ops_utf8_to_utf16(str_data_ptr(t), t.length().to_int64(), scratch, ptr_offset(scratch, 8L)) }
     let _ = t.length()
     expect(!ptr_is_null(w), "utf16 " + i.to_string())
-    ptr_write_ptr(fields, (8 * i).to_int64(), w)
-    ptr_write_i64(units, (8 * i).to_int64(), ptr_read_i64(scratch, 0L))
+    unsafe { ptr_write_ptr(fields, (8 * i).to_int64(), w) }
+    unsafe { ptr_write_i64(units, (8 * i).to_int64(), ptr_read_i64(scratch, 0L)) }
   }
-  ptr_write_i64(scratch, 0L, 0L)
-  ptr_write_i64(scratch, 8L, 0L)
-  let outs = ptr_alloc(24L)
-  ptr_write_i64(outs, 0L, 0L)
-  ptr_write_i64(outs, 8L, 0L)
-  ptr_write_i64(outs, 16L, 0L)
-  let p = pion_win_ops_pack_shortcut(fields, units, icon, outs, ptr_offset(outs, 8L), ptr_offset(outs, 16L))
-  let n = ptr_read_i64(outs, 0L)
-  let st = ptr_read_i32(outs, 8L)
-  let reason = ptr_read_i64(outs, 16L)
-  ptr_free(outs)
+  unsafe { ptr_write_i64(scratch, 0L, 0L) }
+  unsafe { ptr_write_i64(scratch, 8L, 0L) }
+  let outs = unsafe { ptr_alloc(24L) }
+  unsafe { ptr_write_i64(outs, 0L, 0L) }
+  unsafe { ptr_write_i64(outs, 8L, 0L) }
+  unsafe { ptr_write_i64(outs, 16L, 0L) }
+  let p = unsafe { pion_win_ops_pack_shortcut(fields, units, icon, outs, ptr_offset(outs, 8L), ptr_offset(outs, 16L)) }
+  let n = unsafe { ptr_read_i64(outs, 0L) }
+  let st = unsafe { ptr_read_i32(outs, 8L) }
+  let reason = unsafe { ptr_read_i64(outs, 16L) }
+  unsafe { ptr_free(outs) }
   for i in 0..<6 {
-    pion_win_ops_free(ptr_read_ptr(fields, (8 * i).to_int64()))
+    unsafe { pion_win_ops_free(ptr_read_ptr(fields, (8 * i).to_int64())) }
   }
-  ptr_free(fields)
-  ptr_free(units)
-  ptr_free(scratch)
+  unsafe { ptr_free(fields) }
+  unsafe { ptr_free(units) }
+  unsafe { ptr_free(scratch) }
   if ptr_is_null(p) {
     return (Bytes::new(0), st, reason)
   }
-  let rec = bytes_from_ptr(p, n.to_int())
-  pion_win_ops_free(p)
+  let rec = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { pion_win_ops_free(p) }
   (rec, st, reason)
 }
 

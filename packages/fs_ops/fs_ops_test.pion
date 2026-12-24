@@ -36,13 +36,13 @@ fn expect_err[T](r : Result[T, FsError], want : FsError, what : String) -> Unit 
 
 fn tmp_dir() -> String {
   let out_len = Bytes::new(8)
-  let p = pion_fs_ops_test_tmp_dir(bytes_data_ptr(out_len))
+  let p = unsafe { pion_fs_ops_test_tmp_dir(bytes_data_ptr(out_len)) }
   let n = out_len.read_i64_le(0)
   if ptr_is_null(p) || n <= 0L {
     panic("tmp dir")
   }
-  let b = bytes_from_ptr(p, n.to_int())
-  pion_fs_ops_test_free(p)
+  let b = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { pion_fs_ops_test_free(p) }
   let sb = StringBuilder::with_capacity(b.length())
   sb.write_bytes(b)
   sb.to_string()
@@ -54,19 +54,19 @@ fn cleanup(dir : String) -> Unit {
 }
 
 fn is_macos() -> Bool {
-  pion_fs_ops_test_platform() == 0
+  unsafe { pion_fs_ops_test_platform() } == 0
 }
 
 fn is_linux() -> Bool {
-  pion_fs_ops_test_platform() == 1
+  unsafe { pion_fs_ops_test_platform() } == 1
 }
 
 fn is_windows() -> Bool {
-  pion_fs_ops_test_platform() == 2
+  unsafe { pion_fs_ops_test_platform() } == 2
 }
 
 fn mkfifo(path : String) -> Bool {
-  let rc = pion_fs_ops_test_mkfifo(str_data_ptr(path))
+  let rc = unsafe { pion_fs_ops_test_mkfifo(str_data_ptr(path)) }
   let _ = path.length()
   rc == 0
 }
@@ -321,9 +321,9 @@ test "atomic write, strict capped read, long names" {
   if !is_windows() {
     expect(ok_or_panic(lstat(sec), "lstat").mode == 384, "0600")
     // fchmod is explicit: the mode is exact whatever the umask.
-    let old = pion_fs_ops_test_umask(63)
+    let old = unsafe { pion_fs_ops_test_umask(63) }
     ok_or_panic(write_file_atomic(sec, payload, mode=420), "write 0644 under umask 077")
-    let _ = pion_fs_ops_test_umask(old)
+    unsafe { let _ = pion_fs_ops_test_umask(old) }
     expect(ok_or_panic(lstat(sec), "lstat").mode == 420, "0644 despite umask")
     for blen in [240, 255] {
       let sb = StringBuilder()
@@ -667,7 +667,7 @@ test "sparse file past 4 GiB and EACCES vs ENOENT" {
   expect(g.size_at_open() == big + 7L, "size at open")
   ok_or_panic(g.close(), "close g")
 
-  if !is_windows() && pion_fs_ops_test_geteuid() != 0 {
+  if !is_windows() && (unsafe { pion_fs_ops_test_geteuid() }) != 0 {
     let locked = dir + "/locked"
     let child = locked + "/secret.txt"
     ok_or_panic(mkdir_mode(locked, 448), "mkdir")
@@ -687,9 +687,9 @@ test "sparse file past 4 GiB and EACCES vs ENOENT" {
 test "mkdir_p mode, recursive remove never follows links" {
   let dir = tmp_dir()
   let mp = dir + "/mp_a/mp_b"
-  let old = pion_fs_ops_test_umask(0)
+  let old = unsafe { pion_fs_ops_test_umask(0) }
   ok_or_panic(mkdir_p(mp), "mkdir -p")
-  let _ = pion_fs_ops_test_umask(old)
+  unsafe { let _ = pion_fs_ops_test_umask(old) }
   if !is_windows() {
     expect((ok_or_panic(lstat(mp), "lstat").mode & 18) == 0, "never group/other writable")
   }
@@ -866,18 +866,18 @@ test "review regressions: trailing separators, ghost writes, planted rotation li
 
 fn getenv_opt(name : String) -> Option[String] {
   let out_len = Bytes::new(8)
-  let p = pion_fs_ops_test_getenv(str_data_ptr(name), bytes_data_ptr(out_len))
+  let p = unsafe { pion_fs_ops_test_getenv(str_data_ptr(name), bytes_data_ptr(out_len)) }
   let _ = name.length()
   if ptr_is_null(p) {
     return None
   }
   let n = out_len.read_i64_le(0)
   let v = if n > 0L {
-    bytes_from_ptr(p, n.to_int())
+    unsafe { bytes_from_ptr(p, n.to_int()) }
   } else {
     Bytes::new(0)
   }
-  pion_fs_ops_test_free(p)
+  unsafe { pion_fs_ops_test_free(p) }
   let sb = StringBuilder::with_capacity(v.length())
   sb.write_bytes(v)
   Some(sb.to_string())
@@ -957,7 +957,7 @@ test "probe_writable leaves nothing and refuses links" {
     expect_err(probe_writable(dir + "/link/"), FsError::SymlinkLoop, "link/")
     ok_or_panic(mkdir_mode(dir + "/ro", 448), "mkdir ro")
     ok_or_panic(chmod(dir + "/ro", 320), "chmod 0500")
-    if pion_fs_ops_test_geteuid() != 0 {
+    if (unsafe { pion_fs_ops_test_geteuid() }) != 0 {
       expect_err(probe_writable(dir + "/ro"), FsError::PermissionDenied, "read-only dir")
     }
     expect(ok_or_panic(read_dir(dir + "/ro"), "list ro").length() == 0, "nothing in ro")

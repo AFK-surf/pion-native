@@ -298,6 +298,8 @@ int64_t pion_fs_ops_test_blocks_512(int64_t bytes);
 // Entries this thread's Darwin listings described from bulk attributes without a per-entry
 // lookup (always 0 elsewhere).
 int64_t pion_fs_ops_test_bulk_records(void);
+// Injects a synthetic queue overflow + watch-tree rescan into a live watcher (test builds only).
+int32_t pion_fs_ops_test_watch_inject_overflow(int64_t handle);
 #endif
 
 #ifdef __cplusplus

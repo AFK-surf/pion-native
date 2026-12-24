@@ -1858,6 +1858,17 @@ static int watch_frame_has_path(const uint8_t *buf, int64_t len, const char *wan
     return 0;
 }
 
+static void *watch_block_poll_worker(void *arg) {
+    watch_race_arg_t *a = (watch_race_arg_t *)arg;
+    int64_t len = 0;
+    int32_t st = 0;
+    void *p = pion_fs_ops_watch_poll(a->handle, 5000, &len, &st);
+    if (p != NULL) {
+        pion_fs_ops_free(p);
+    }
+    return NULL;
+}
+
 static void test_watch(void) {
     char d[600], real_dir[700], link_dir[700], file_p[700], sub_p[700], nested_p[700];
     tmpdir(d, sizeof d);
@@ -1911,6 +1922,62 @@ static void test_watch(void) {
         }
     }
     CHECK(found);
+
+    // Regression 1 (P2-2): concurrent poll() honors timeout_ms (poll(0) and poll(50) do not block
+    // behind an in-flight poll(5000)).
+    watch_race_arg_t block_arg = { wh };
+    pthread_t blocker;
+    CHECK_EQ(pthread_create(&blocker, NULL, watch_block_poll_worker, &block_arg), 0);
+    struct timespec pause_ts = { 0, 40 * 1000000L };
+    nanosleep(&pause_ts, NULL);
+    int64_t t0 = pion_fs_ops_monotonic_ns();
+    uint8_t *nb = (uint8_t *)pion_fs_ops_watch_poll(wh, 0, &wlen, &wst);
+    int64_t dt0_ms = (pion_fs_ops_monotonic_ns() - t0) / 1000000LL;
+    CHECK(nb != NULL && wst == 0 && dt0_ms < 500);
+    pion_fs_ops_free(nb);
+
+    int64_t t1 = pion_fs_ops_monotonic_ns();
+    uint8_t *tb = (uint8_t *)pion_fs_ops_watch_poll(wh, 50, &wlen, &wst);
+    int64_t dt1_ms = (pion_fs_ops_monotonic_ns() - t1) / 1000000LL;
+    CHECK(tb != NULL && wst == 0 && dt1_ms < 800);
+    pion_fs_ops_free(tb);
+
+    CHECK_EQ(pion_fs_ops_watch_wake(wh), 0);
+    pthread_join(blocker, NULL);
+
+    // Regression 2 (P1-2): after an overflow + watch-tree rescan, writes in a nested subdir still
+    // deliver events.
+    char rdir[700], rdeep[720], rfile[760];
+    join(rdir, sizeof rdir, real_dir, "rescan");
+    join(rdeep, sizeof rdeep, rdir, "deep");
+    CHECK_EQ(pion_fs_ops_mkdir(L(rdeep), 0700, 1), 0);
+    CHECK_EQ(pion_fs_ops_test_watch_inject_overflow(wh), 0);
+    int saw_ov = 0;
+    int64_t ov_deadline = pion_fs_ops_monotonic_ns() + 2000LL * 1000000LL;
+    while (!saw_ov && pion_fs_ops_monotonic_ns() < ov_deadline) {
+        uint8_t *buf = (uint8_t *)pion_fs_ops_watch_poll(wh, 150, &wlen, &wst);
+        CHECK(buf != NULL && wst == 0);
+        if (buf != NULL) {
+            (void)watch_frame_has_path(buf, wlen, NULL, &saw_ov);
+            pion_fs_ops_free(buf);
+        }
+    }
+    CHECK(saw_ov);
+    join(rfile, sizeof rfile, rdeep, "after_ov.txt");
+    CHECK_EQ(write_plain(rfile, "ok", 2, 0600), 0);
+    int found_after_ov = 0;
+    int64_t after_deadline = pion_fs_ops_monotonic_ns() + 3000LL * 1000000LL;
+    while (!found_after_ov && pion_fs_ops_monotonic_ns() < after_deadline) {
+        uint8_t *buf = (uint8_t *)pion_fs_ops_watch_poll(wh, 150, &wlen, &wst);
+        CHECK(buf != NULL && wst == 0);
+        if (buf != NULL) {
+            if (watch_frame_has_path(buf, wlen, "rescan/deep/after_ov.txt", NULL)) {
+                found_after_ov = 1;
+            }
+            pion_fs_ops_free(buf);
+        }
+    }
+    CHECK(found_after_ov);
 
     // Concurrent poll + concurrent idempotent close race (TSan/ASan stress).
     watch_race_arg_t arg = { wh };

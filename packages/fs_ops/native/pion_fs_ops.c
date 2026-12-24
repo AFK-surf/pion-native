@@ -5603,6 +5603,7 @@ static int watch_buf_push(watch_buf_t *b, int32_t kind, const char *rel, size_t 
         }
         watch_ev_rec_t *n = (watch_ev_rec_t *)realloc(b->items, cap * sizeof(*n));
         if (n == NULL) {
+            b->overflow = 1;
             return 0;
         }
         b->items = n;
@@ -5612,12 +5613,14 @@ static int watch_buf_push(watch_buf_t *b, int32_t kind, const char *rel, size_t 
         size_t cap = b->arena_cap == 0 ? 1024u : b->arena_cap;
         while (cap < b->arena_len + rel_len) {
             if (cap > SIZE_MAX / 2u) {
+                b->overflow = 1;
                 return 0;
             }
             cap *= 2u;
         }
         char *n = (char *)realloc(b->arena, cap);
         if (n == NULL) {
+            b->overflow = 1;
             return 0;
         }
         b->arena = n;
@@ -5747,6 +5750,23 @@ static void watch_pipe_drain(int rfd) {
         }
         break;
     }
+}
+
+// Timed condvar wait capped at 1s per slice so wall-clock jumps cannot hang a monotonic deadline.
+static void watch_cond_timedwait_ns(pion_fs_ops_cond_t *c, pion_fs_ops_lock_t *l, int64_t rem_ns) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t slice = rem_ns > 1000000000LL ? 1000000000LL : rem_ns;
+    if (slice < 1000LL) {
+        slice = 1000LL;
+    }
+    ts.tv_sec += (time_t)(slice / 1000000000LL);
+    ts.tv_nsec += (long)(slice % 1000000000LL);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    (void)pthread_cond_timedwait(c, l, &ts);
 }
 #endif
 
@@ -5903,8 +5923,8 @@ static void wd_map_del(wd_map_t *m, int wd) {
 }
 
 typedef struct pion_fs_watch {
-    pion_fs_ops_lock_t state_lock; // guards closed, woken, wake_pipe
-    pion_fs_ops_lock_t poll_lock;  // serializes poll() and wd_map / pending_overflow
+    pion_fs_ops_lock_t state_lock; // guards closed, woken, poll_busy, wake_pipe, pending_overflow, pending_rescan
+    pion_fs_ops_cond_t poll_cond;  // signalled when poll_busy clears or closed is set
     int ifd;
     int root_fd;
     int wake_pipe[2];
@@ -5912,6 +5932,11 @@ typedef struct pion_fs_watch {
     size_t root_len;
     wd_map_t map;
     int pending_overflow;
+    int pending_rescan;
+#ifdef PION_FS_OPS_TESTING
+    int pending_drop_subwatches;
+#endif
+    int poll_busy;
     int woken;
     int closed;
 } pion_fs_watch_t;
@@ -5951,13 +5976,19 @@ static int open_dir_rel_nofollow(int root_fd, const char *rel, size_t rel_len) {
     return cur;
 }
 
+static void watch_linux_mark_overflow(pion_fs_watch_t *w) {
+    pion_fs_ops_lock(&w->state_lock);
+    w->pending_overflow = 1;
+    pion_fs_ops_unlock(&w->state_lock);
+}
+
 static int32_t watch_linux_add_dir(pion_fs_watch_t *w, int dfd, const char *rel, size_t rel_len, int depth,
                                    int emit_children, watch_buf_t *out_buf) {
     size_t full_len = rel_len == 0 ? w->root_len : (w->root_len + 1u + rel_len);
     char small[512];
     char *full = full_len < sizeof(small) ? small : (char *)malloc(full_len + 1u);
     if (full == NULL) {
-        w->pending_overflow = 1;
+        watch_linux_mark_overflow(w);
         return depth == 0 ? PION_FS_OPS_E_NOMEM : 0;
     }
     memcpy(full, w->root_path, w->root_len);
@@ -5977,22 +6008,23 @@ static int32_t watch_linux_add_dir(pion_fs_watch_t *w, int dfd, const char *rel,
             return map_errno(add_err);
         }
         if (add_err == ENOSPC || add_err == EMFILE || add_err == ENOMEM) {
-            w->pending_overflow = 1;
+            watch_linux_mark_overflow(w);
         }
         return 0;
     }
     if (!wd_map_put(&w->map, wd, rel, rel_len)) {
-        w->pending_overflow = 1;
+        watch_linux_mark_overflow(w);
         return depth == 0 ? PION_FS_OPS_E_NOMEM : 0;
     }
     if (depth >= PION_FS_OPS_MAX_DEPTH) {
+        watch_linux_mark_overflow(w);
         return 0;
     }
 
     int dup_fd = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
     if (dup_fd < 0) {
         if (errno == EMFILE || errno == ENFILE) {
-            w->pending_overflow = 1;
+            watch_linux_mark_overflow(w);
         }
         return 0;
     }
@@ -6001,10 +6033,11 @@ static int32_t watch_linux_add_dir(pion_fs_watch_t *w, int dfd, const char *rel,
         int e = errno;
         close(dup_fd);
         if (e == ENOMEM || e == EMFILE) {
-            w->pending_overflow = 1;
+            watch_linux_mark_overflow(w);
         }
         return 0;
     }
+    rewinddir(d);
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         const char *nm = ent->d_name;
@@ -6016,7 +6049,7 @@ static int32_t watch_linux_add_dir(pion_fs_watch_t *w, int dfd, const char *rel,
         char csmall[512];
         char *crel = clen < sizeof(csmall) ? csmall : (char *)malloc(clen + 1u);
         if (crel == NULL) {
-            w->pending_overflow = 1;
+            watch_linux_mark_overflow(w);
             break;
         }
         if (rel_len == 0) {
@@ -6070,8 +6103,8 @@ static void watch_destroy_platform(pion_fs_watch_t *w) {
     }
     wd_map_free(&w->map);
     free(w->root_path);
+    pthread_cond_destroy(&w->poll_cond);
     pthread_mutex_destroy(&w->state_lock);
-    pthread_mutex_destroy(&w->poll_lock);
     free(w);
 }
 
@@ -6093,7 +6126,7 @@ static int64_t watch_open_platform(const char *root, int64_t root_len,
         return PION_FS_OPS_E_NOMEM;
     }
     pthread_mutex_init(&w->state_lock, NULL);
-    pthread_mutex_init(&w->poll_lock, NULL);
+    pthread_cond_init(&w->poll_cond, NULL);
     w->ifd = -1;
     w->root_fd = rfd;
     w->wake_pipe[0] = -1;
@@ -6139,6 +6172,7 @@ static void watch_signal_wake(pion_fs_watch_t *w, int is_close) {
     pion_fs_ops_lock(&w->state_lock);
     if (is_close) {
         w->closed = 1;
+        pion_fs_ops_cond_broadcast(&w->poll_cond);
     } else {
         w->woken = 1;
     }
@@ -6146,7 +6180,41 @@ static void watch_signal_wake(pion_fs_watch_t *w, int is_close) {
     pion_fs_ops_unlock(&w->state_lock);
 }
 
-static void watch_linux_drain_inotify(pion_fs_watch_t *w, watch_buf_t *out, int *out_overflow) {
+static int watch_linux_poll_enter(pion_fs_watch_t *w, int32_t timeout_ms, int64_t deadline_ns) {
+    pion_fs_ops_lock(&w->state_lock);
+    while (w->poll_busy && !w->closed) {
+        if (timeout_ms == 0) {
+            pion_fs_ops_unlock(&w->state_lock);
+            return 0;
+        }
+        if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - pion_fs_ops_monotonic_ns();
+            if (rem_ns <= 0) {
+                pion_fs_ops_unlock(&w->state_lock);
+                return 0;
+            }
+            watch_cond_timedwait_ns(&w->poll_cond, &w->state_lock, rem_ns);
+        } else {
+            pion_fs_ops_cond_wait(&w->poll_cond, &w->state_lock);
+        }
+    }
+    if (w->closed) {
+        pion_fs_ops_unlock(&w->state_lock);
+        return -1;
+    }
+    w->poll_busy = 1;
+    pion_fs_ops_unlock(&w->state_lock);
+    return 1;
+}
+
+static void watch_linux_poll_leave(pion_fs_watch_t *w) {
+    pion_fs_ops_lock(&w->state_lock);
+    w->poll_busy = 0;
+    pion_fs_ops_cond_broadcast(&w->poll_cond);
+    pion_fs_ops_unlock(&w->state_lock);
+}
+
+static void watch_linux_drain_inotify(pion_fs_watch_t *w, watch_buf_t *out, int *out_overflow, int *out_rescan) {
     union {
         struct inotify_event ev;
         char raw[16384];
@@ -6180,6 +6248,7 @@ static void watch_linux_drain_inotify(pion_fs_watch_t *w, watch_buf_t *out, int 
 
             if ((ev.mask & IN_Q_OVERFLOW) != 0) {
                 *out_overflow = 1;
+                *out_rescan = 1;
                 (void)watch_buf_push(out, PION_FS_OPS_WATCH_OVERFLOW, "", 0);
                 continue;
             }
@@ -6250,17 +6319,32 @@ static void watch_linux_drain_inotify(pion_fs_watch_t *w, watch_buf_t *out, int 
 }
 
 static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t *out_len, int32_t *out_status) {
-    pion_fs_ops_lock(&w->poll_lock);
+    int64_t deadline_ns = timeout_ms > 0 ? pion_fs_ops_monotonic_ns() + (int64_t)timeout_ms * 1000000LL : 0;
+    int entered = watch_linux_poll_enter(w, timeout_ms, deadline_ns);
+    if (entered < 0) {
+        set64(out_len, 0);
+        set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
+        return NULL;
+    }
     watch_buf_t out;
     memset(&out, 0, sizeof(out));
+    if (entered == 0) {
+        return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
+    }
+
     int overflow = 0;
-
-    int64_t deadline_ns = timeout_ms > 0 ? pion_fs_ops_monotonic_ns() + (int64_t)timeout_ms * 1000000LL : 0;
-
     for (;;) {
         pion_fs_ops_lock(&w->state_lock);
         int closed = w->closed;
         int woken = w->woken;
+        int rescan = w->pending_rescan;
+        int pend_ov = w->pending_overflow;
+#ifdef PION_FS_OPS_TESTING
+        int drop_sub = w->pending_drop_subwatches;
+        w->pending_drop_subwatches = 0;
+#endif
+        w->pending_rescan = 0;
+        w->pending_overflow = 0;
         if (woken) {
             w->woken = 0;
             watch_pipe_drain(w->wake_pipe[0]);
@@ -6268,35 +6352,55 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
         pion_fs_ops_unlock(&w->state_lock);
 
         if (closed) {
-            pion_fs_ops_unlock(&w->poll_lock);
+            watch_linux_poll_leave(w);
             watch_buf_free(&out);
             set64(out_len, 0);
             set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
             return NULL;
         }
 
+        if (pend_ov) {
+            overflow = 1;
+        }
+        watch_linux_drain_inotify(w, &out, &overflow, &rescan);
+        if (rescan) {
+#ifdef PION_FS_OPS_TESTING
+            if (drop_sub && w->map.slots != NULL) {
+                for (size_t i = 0; i < w->map.cap; i++) {
+                    if (w->map.slots[i].state == 1 && w->map.slots[i].rel_len > 0) {
+                        (void)inotify_rm_watch(w->ifd, w->map.slots[i].wd);
+                        free(w->map.slots[i].rel);
+                        w->map.slots[i].rel = NULL;
+                        w->map.slots[i].rel_len = 0;
+                        w->map.slots[i].state = 2;
+                        w->map.count--;
+                    }
+                }
+            }
+#endif
+            // Re-walk the root tree so subdirectories created during an IN_Q_OVERFLOW gap
+            // regain active inotify watches.
+            (void)watch_linux_add_dir(w, w->root_fd, "", 0, 0, 0, NULL);
+        }
+        pion_fs_ops_lock(&w->state_lock);
         if (w->pending_overflow) {
             overflow = 1;
             w->pending_overflow = 0;
         }
-        watch_linux_drain_inotify(w, &out, &overflow);
-        if (w->pending_overflow) {
-            overflow = 1;
-            w->pending_overflow = 0;
-        }
-        if (out.count > 0 || overflow || woken) {
-            pion_fs_ops_unlock(&w->poll_lock);
+        pion_fs_ops_unlock(&w->state_lock);
+        if (out.count > 0 || out.overflow || overflow || woken) {
+            watch_linux_poll_leave(w);
             return watch_buf_finish(&out, overflow, NULL, 0, out_len, out_status);
         }
 
         int wait_ms = -1;
         if (timeout_ms == 0) {
-            pion_fs_ops_unlock(&w->poll_lock);
+            watch_linux_poll_leave(w);
             return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
         } else if (timeout_ms > 0) {
             int64_t rem_ns = deadline_ns - pion_fs_ops_monotonic_ns();
             if (rem_ns <= 0) {
-                pion_fs_ops_unlock(&w->poll_lock);
+                watch_linux_poll_leave(w);
                 return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
             }
             int64_t ms = (rem_ns + 999999LL) / 1000000LL;
@@ -6317,14 +6421,14 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
                 continue;
             }
             int e = errno;
-            pion_fs_ops_unlock(&w->poll_lock);
+            watch_linux_poll_leave(w);
             watch_buf_free(&out);
             set64(out_len, 0);
             set32(out_status, map_errno(e));
             return NULL;
         }
         if (pr == 0) {
-            pion_fs_ops_unlock(&w->poll_lock);
+            watch_linux_poll_leave(w);
             return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
         }
     }
@@ -6338,8 +6442,8 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
 static void watch_noop_cb(void *ctx) { (void)ctx; }
 
 typedef struct pion_fs_watch {
-    pion_fs_ops_lock_t state_lock; // guards closed, woken, pending, pending_overflow, last_event_id, wake_pipe
-    pion_fs_ops_lock_t poll_lock;  // serializes poll()
+    pion_fs_ops_lock_t state_lock; // guards closed, woken, poll_busy, pending, pending_overflow, last_event_id, wake_pipe
+    pion_fs_ops_cond_t poll_cond;  // signalled when poll_busy clears or closed is set
     int wake_pipe[2];
     FSEventStreamRef stream;
     dispatch_queue_t queue;
@@ -6349,9 +6453,24 @@ typedef struct pion_fs_watch {
     uint64_t last_event_id;
     watch_buf_t pending;
     int pending_overflow;
+    int poll_busy;
     int woken;
     int closed;
 } pion_fs_watch_t;
+
+static void watch_put_u64_le(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+    }
+}
+
+static uint64_t watch_get_u64_le(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) {
+        v |= ((uint64_t)p[i]) << (i * 8);
+    }
+    return v;
+}
 
 static void watch_encode_macos_token(const uint8_t vol_uuid[16], uint64_t event_id, uint8_t out[WATCH_MACOS_TOKEN_LEN]) {
     out[0] = 'F';
@@ -6359,7 +6478,7 @@ static void watch_encode_macos_token(const uint8_t vol_uuid[16], uint64_t event_
     out[2] = 'W';
     out[3] = '1';
     memcpy(out + 4, vol_uuid, 16);
-    put_u64(out + 20, event_id);
+    watch_put_u64_le(out + 20, event_id);
 }
 
 static void watch_fsevents_cb(ConstFSEventStreamRef streamRef, void *clientCallBackInfo, size_t numEvents,
@@ -6385,7 +6504,9 @@ static void watch_fsevents_cb(ConstFSEventStreamRef streamRef, void *clientCallB
             continue;
         }
         if ((f & (kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
-                  kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagEventIdsWrapped)) != 0) {
+                  kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagEventIdsWrapped |
+                  kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMount |
+                  kFSEventStreamEventFlagUnmount)) != 0) {
             w->pending_overflow = 1;
             any = 1;
         }
@@ -6416,27 +6537,37 @@ static void watch_fsevents_cb(ConstFSEventStreamRef streamRef, void *clientCallB
 
         int emitted = 0;
         if ((f & kFSEventStreamEventFlagItemRenamed) != 0) {
-            (void)watch_buf_push(&w->pending, PION_FS_OPS_WATCH_RENAMED, rel, rel_len);
+            if (!watch_buf_push(&w->pending, PION_FS_OPS_WATCH_RENAMED, rel, rel_len)) {
+                w->pending_overflow = 1;
+            }
             emitted = 1;
         }
         if ((f & kFSEventStreamEventFlagItemCreated) != 0) {
-            (void)watch_buf_push(&w->pending, PION_FS_OPS_WATCH_CREATED, rel, rel_len);
+            if (!watch_buf_push(&w->pending, PION_FS_OPS_WATCH_CREATED, rel, rel_len)) {
+                w->pending_overflow = 1;
+            }
             emitted = 1;
         }
         if ((f & kFSEventStreamEventFlagItemModified) != 0) {
-            (void)watch_buf_push(&w->pending, PION_FS_OPS_WATCH_MODIFIED, rel, rel_len);
+            if (!watch_buf_push(&w->pending, PION_FS_OPS_WATCH_MODIFIED, rel, rel_len)) {
+                w->pending_overflow = 1;
+            }
             emitted = 1;
         }
         if ((f & kFSEventStreamEventFlagItemRemoved) != 0) {
-            (void)watch_buf_push(&w->pending, PION_FS_OPS_WATCH_REMOVED, rel, rel_len);
+            if (!watch_buf_push(&w->pending, PION_FS_OPS_WATCH_REMOVED, rel, rel_len)) {
+                w->pending_overflow = 1;
+            }
             emitted = 1;
         }
         if (!emitted && (f & (kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemChangeOwner |
                               kFSEventStreamEventFlagItemXattrMod | kFSEventStreamEventFlagItemFinderInfoMod)) != 0) {
-            (void)watch_buf_push(&w->pending, PION_FS_OPS_WATCH_METADATA, rel, rel_len);
+            if (!watch_buf_push(&w->pending, PION_FS_OPS_WATCH_METADATA, rel, rel_len)) {
+                w->pending_overflow = 1;
+            }
             emitted = 1;
         }
-        if (emitted) {
+        if (emitted || w->pending.overflow) {
             any = 1;
         }
     }
@@ -6466,8 +6597,8 @@ static void watch_destroy_platform(pion_fs_watch_t *w) {
     }
     watch_buf_free(&w->pending);
     free(w->real_root);
+    pthread_cond_destroy(&w->poll_cond);
     pthread_mutex_destroy(&w->state_lock);
-    pthread_mutex_destroy(&w->poll_lock);
     free(w);
 }
 
@@ -6517,7 +6648,7 @@ static int64_t watch_open_platform(const char *root, int64_t root_len,
         return PION_FS_OPS_E_NOMEM;
     }
     pthread_mutex_init(&w->state_lock, NULL);
-    pthread_mutex_init(&w->poll_lock, NULL);
+    pthread_cond_init(&w->poll_cond, NULL);
     w->wake_pipe[0] = -1;
     w->wake_pipe[1] = -1;
     memcpy(w->vol_uuid, vol_uuid, 16);
@@ -6542,8 +6673,7 @@ static int64_t watch_open_platform(const char *root, int64_t root_len,
         if ((size_t)since_token_len == WATCH_MACOS_TOKEN_LEN &&
             memcmp(since_token, "FSW1", 4) == 0 &&
             memcmp(since_token + 4, vol_uuid, 16) == 0) {
-            uint64_t decoded_id = 0;
-            memcpy(&decoded_id, since_token + 20, 8);
+            uint64_t decoded_id = watch_get_u64_le(since_token + 20);
             if (decoded_id <= (uint64_t)cur_id) {
                 since_id = (FSEventStreamEventId)decoded_id;
                 w->last_event_id = decoded_id;
@@ -6604,6 +6734,7 @@ static void watch_signal_wake(pion_fs_watch_t *w, int is_close) {
     pion_fs_ops_lock(&w->state_lock);
     if (is_close) {
         w->closed = 1;
+        pion_fs_ops_cond_broadcast(&w->poll_cond);
     } else {
         w->woken = 1;
     }
@@ -6611,18 +6742,64 @@ static void watch_signal_wake(pion_fs_watch_t *w, int is_close) {
     pion_fs_ops_unlock(&w->state_lock);
 }
 
+static int watch_macos_poll_enter(pion_fs_watch_t *w, int32_t timeout_ms, int64_t deadline_ns) {
+    pion_fs_ops_lock(&w->state_lock);
+    while (w->poll_busy && !w->closed) {
+        if (timeout_ms == 0) {
+            pion_fs_ops_unlock(&w->state_lock);
+            return 0;
+        }
+        if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - pion_fs_ops_monotonic_ns();
+            if (rem_ns <= 0) {
+                pion_fs_ops_unlock(&w->state_lock);
+                return 0;
+            }
+            watch_cond_timedwait_ns(&w->poll_cond, &w->state_lock, rem_ns);
+        } else {
+            pion_fs_ops_cond_wait(&w->poll_cond, &w->state_lock);
+        }
+    }
+    if (w->closed) {
+        pion_fs_ops_unlock(&w->state_lock);
+        return -1;
+    }
+    w->poll_busy = 1;
+    pion_fs_ops_unlock(&w->state_lock);
+    return 1;
+}
+
+static void watch_macos_poll_leave(pion_fs_watch_t *w) {
+    pion_fs_ops_lock(&w->state_lock);
+    w->poll_busy = 0;
+    pion_fs_ops_cond_broadcast(&w->poll_cond);
+    pion_fs_ops_unlock(&w->state_lock);
+}
+
 static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t *out_len, int32_t *out_status) {
-    pion_fs_ops_lock(&w->poll_lock);
     int64_t deadline_ns = timeout_ms > 0 ? pion_fs_ops_monotonic_ns() + (int64_t)timeout_ms * 1000000LL : 0;
+    int entered = watch_macos_poll_enter(w, timeout_ms, deadline_ns);
+    if (entered < 0) {
+        set64(out_len, 0);
+        set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
+        return NULL;
+    }
+    if (entered == 0) {
+        // Another poll() holds ownership: return an empty batch without advancing next_token.
+        watch_buf_t empty;
+        memset(&empty, 0, sizeof(empty));
+        return watch_buf_finish(&empty, 0, NULL, 0, out_len, out_status);
+    }
 
     for (;;) {
         pion_fs_ops_lock(&w->state_lock);
         int closed = w->closed;
         int woken = w->woken;
-        int has_work = w->pending.count > 0 || w->pending_overflow || woken;
+        int has_work = w->pending.count > 0 || w->pending.overflow || w->pending_overflow || woken;
         if (closed) {
+            w->poll_busy = 0;
+            pion_fs_ops_cond_broadcast(&w->poll_cond);
             pion_fs_ops_unlock(&w->state_lock);
-            pion_fs_ops_unlock(&w->poll_lock);
             set64(out_len, 0);
             set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
             return NULL;
@@ -6636,34 +6813,37 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
             watch_pipe_drain(w->wake_pipe[0]);
             uint8_t tok[WATCH_MACOS_TOKEN_LEN];
             watch_encode_macos_token(w->vol_uuid, w->last_event_id, tok);
+            w->poll_busy = 0;
+            pion_fs_ops_cond_broadcast(&w->poll_cond);
             pion_fs_ops_unlock(&w->state_lock);
-            pion_fs_ops_unlock(&w->poll_lock);
             return watch_buf_finish(&out, ov, tok, WATCH_MACOS_TOKEN_LEN, out_len, out_status);
         }
-        uint64_t cur_eid = w->last_event_id;
-        pion_fs_ops_unlock(&w->state_lock);
 
         int wait_ms = -1;
+        int timed_out = 0;
         if (timeout_ms == 0) {
-            watch_buf_t empty;
-            memset(&empty, 0, sizeof(empty));
-            uint8_t tok[WATCH_MACOS_TOKEN_LEN];
-            watch_encode_macos_token(w->vol_uuid, cur_eid, tok);
-            pion_fs_ops_unlock(&w->poll_lock);
-            return watch_buf_finish(&empty, 0, tok, WATCH_MACOS_TOKEN_LEN, out_len, out_status);
+            timed_out = 1;
         } else if (timeout_ms > 0) {
             int64_t rem_ns = deadline_ns - pion_fs_ops_monotonic_ns();
             if (rem_ns <= 0) {
-                watch_buf_t empty;
-                memset(&empty, 0, sizeof(empty));
-                uint8_t tok[WATCH_MACOS_TOKEN_LEN];
-                watch_encode_macos_token(w->vol_uuid, cur_eid, tok);
-                pion_fs_ops_unlock(&w->poll_lock);
-                return watch_buf_finish(&empty, 0, tok, WATCH_MACOS_TOKEN_LEN, out_len, out_status);
+                timed_out = 1;
+            } else {
+                int64_t ms = (rem_ns + 999999LL) / 1000000LL;
+                wait_ms = ms > INT32_MAX ? INT32_MAX : (int)ms;
             }
-            int64_t ms = (rem_ns + 999999LL) / 1000000LL;
-            wait_ms = ms > INT32_MAX ? INT32_MAX : (int)ms;
         }
+        if (timed_out) {
+            // Queue is verified empty under state_lock, so last_event_id cannot skip any pending event.
+            uint8_t tok[WATCH_MACOS_TOKEN_LEN];
+            watch_encode_macos_token(w->vol_uuid, w->last_event_id, tok);
+            w->poll_busy = 0;
+            pion_fs_ops_cond_broadcast(&w->poll_cond);
+            pion_fs_ops_unlock(&w->state_lock);
+            watch_buf_t empty;
+            memset(&empty, 0, sizeof(empty));
+            return watch_buf_finish(&empty, 0, tok, WATCH_MACOS_TOKEN_LEN, out_len, out_status);
+        }
+        pion_fs_ops_unlock(&w->state_lock);
 
         struct pollfd pfd;
         pfd.fd = w->wake_pipe[0];
@@ -6675,22 +6855,12 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
                 continue;
             }
             int e = errno;
-            pion_fs_ops_unlock(&w->poll_lock);
+            watch_macos_poll_leave(w);
             set64(out_len, 0);
             set32(out_status, map_errno(e));
             return NULL;
         }
-        if (pr == 0) {
-            pion_fs_ops_lock(&w->state_lock);
-            cur_eid = w->last_event_id;
-            pion_fs_ops_unlock(&w->state_lock);
-            watch_buf_t empty;
-            memset(&empty, 0, sizeof(empty));
-            uint8_t tok[WATCH_MACOS_TOKEN_LEN];
-            watch_encode_macos_token(w->vol_uuid, cur_eid, tok);
-            pion_fs_ops_unlock(&w->poll_lock);
-            return watch_buf_finish(&empty, 0, tok, WATCH_MACOS_TOKEN_LEN, out_len, out_status);
-        }
+        // On pr == 0 (timeout) or pr > 0, loop back to re-check pending/overflow/closed under state_lock.
     }
 }
 
@@ -6703,8 +6873,8 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
      FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES)
 
 typedef struct pion_fs_watch {
-    pion_fs_ops_lock_t state_lock; // guards closed, woken, wake_event
-    pion_fs_ops_lock_t poll_lock;  // serializes poll() and overlapped I/O
+    pion_fs_ops_lock_t state_lock; // guards closed, woken, poll_busy, wake_event, pending_overflow
+    pion_fs_ops_cond_t poll_cond;  // signalled when poll_busy clears or closed is set
     HANDLE dir_h;
     HANDLE io_event;
     HANDLE wake_event;
@@ -6713,6 +6883,7 @@ typedef struct pion_fs_watch {
     DWORD buf_cap;
     int io_pending;
     int pending_overflow;
+    int poll_busy;
     int woken;
     int closed;
 } pion_fs_watch_t;
@@ -6797,7 +6968,7 @@ static int64_t watch_open_platform(const char *root, int64_t root_len,
         return PION_FS_OPS_E_NOMEM;
     }
     InitializeSRWLock(&w->state_lock);
-    InitializeSRWLock(&w->poll_lock);
+    InitializeConditionVariable(&w->poll_cond);
     w->dir_h = dh;
     w->buf_cap = WATCH_WIN_BUF_CAP;
     w->buf = (uint8_t *)malloc(w->buf_cap);
@@ -6831,25 +7002,74 @@ static void watch_signal_wake(pion_fs_watch_t *w, int is_close) {
     pion_fs_ops_lock(&w->state_lock);
     if (is_close) {
         w->closed = 1;
+        pion_fs_ops_cond_broadcast(&w->poll_cond);
     } else {
         w->woken = 1;
     }
     SetEvent(w->wake_event);
     pion_fs_ops_unlock(&w->state_lock);
     if (is_close) {
-        (void)CancelIoEx(w->dir_h, &w->ov);
+        // Cancel all pending I/O on dir_h without reading w->ov outside poll ownership.
+        (void)CancelIoEx(w->dir_h, NULL);
     }
 }
 
+static int watch_win_poll_enter(pion_fs_watch_t *w, int32_t timeout_ms, int64_t deadline_ns) {
+    pion_fs_ops_lock(&w->state_lock);
+    while (w->poll_busy && !w->closed) {
+        if (timeout_ms == 0) {
+            pion_fs_ops_unlock(&w->state_lock);
+            return 0;
+        }
+        if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - pion_fs_ops_monotonic_ns();
+            if (rem_ns <= 0) {
+                pion_fs_ops_unlock(&w->state_lock);
+                return 0;
+            }
+            int64_t ms = (rem_ns + 999999LL) / 1000000LL;
+            DWORD dms = ms > 0x7FFFFFFFLL ? 0x7FFFFFFFu : (DWORD)ms;
+            SleepConditionVariableSRW(&w->poll_cond, &w->state_lock, dms, 0);
+        } else {
+            pion_fs_ops_cond_wait(&w->poll_cond, &w->state_lock);
+        }
+    }
+    if (w->closed) {
+        pion_fs_ops_unlock(&w->state_lock);
+        return -1;
+    }
+    w->poll_busy = 1;
+    pion_fs_ops_unlock(&w->state_lock);
+    return 1;
+}
+
+static void watch_win_poll_leave(pion_fs_watch_t *w) {
+    pion_fs_ops_lock(&w->state_lock);
+    w->poll_busy = 0;
+    pion_fs_ops_cond_broadcast(&w->poll_cond);
+    pion_fs_ops_unlock(&w->state_lock);
+}
+
 static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t *out_len, int32_t *out_status) {
-    pion_fs_ops_lock(&w->poll_lock);
+    int64_t deadline_ns = timeout_ms > 0 ? pion_fs_ops_monotonic_ns() + (int64_t)timeout_ms * 1000000LL : 0;
+    int entered = watch_win_poll_enter(w, timeout_ms, deadline_ns);
+    if (entered < 0) {
+        set64(out_len, 0);
+        set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
+        return NULL;
+    }
     watch_buf_t out;
     memset(&out, 0, sizeof(out));
+    if (entered == 0) {
+        return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
+    }
     int overflow = 0;
 
     pion_fs_ops_lock(&w->state_lock);
     int closed = w->closed;
     int woken = w->woken;
+    int pend_ov = w->pending_overflow;
+    w->pending_overflow = 0;
     if (woken) {
         w->woken = 0;
         ResetEvent(w->wake_event);
@@ -6857,38 +7077,49 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
     pion_fs_ops_unlock(&w->state_lock);
 
     if (closed) {
-        pion_fs_ops_unlock(&w->poll_lock);
+        watch_win_poll_leave(w);
         set64(out_len, 0);
         set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
         return NULL;
     }
-    if (w->pending_overflow) {
+    if (pend_ov) {
         overflow = 1;
-        w->pending_overflow = 0;
     }
     if (overflow || woken) {
-        pion_fs_ops_unlock(&w->poll_lock);
+        watch_win_poll_leave(w);
         return watch_buf_finish(&out, overflow, NULL, 0, out_len, out_status);
     }
     if (!w->io_pending) {
         int32_t rc = watch_win_arm(w, &overflow);
         if (rc != 0) {
-            pion_fs_ops_unlock(&w->poll_lock);
+            watch_win_poll_leave(w);
             set64(out_len, 0);
             set32(out_status, rc);
             return NULL;
         }
         if (overflow) {
-            pion_fs_ops_unlock(&w->poll_lock);
+            watch_win_poll_leave(w);
             return watch_buf_finish(&out, 1, NULL, 0, out_len, out_status);
         }
     }
 
+    DWORD wait_ms = INFINITE;
+    if (timeout_ms == 0) {
+        wait_ms = 0;
+    } else if (timeout_ms > 0) {
+        int64_t rem_ns = deadline_ns - pion_fs_ops_monotonic_ns();
+        if (rem_ns <= 0) {
+            wait_ms = 0;
+        } else {
+            int64_t ms = (rem_ns + 999999LL) / 1000000LL;
+            wait_ms = ms > 0x7FFFFFFFLL ? 0x7FFFFFFFu : (DWORD)ms;
+        }
+    }
+
     HANDLE handles[2] = { w->io_event, w->wake_event };
-    DWORD wait_ms = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
     DWORD wr = WaitForMultipleObjects(2, handles, FALSE, wait_ms);
     if (wr == WAIT_TIMEOUT) {
-        pion_fs_ops_unlock(&w->poll_lock);
+        watch_win_poll_leave(w);
         return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
     }
     if (wr == WAIT_OBJECT_0 + 1) {
@@ -6897,7 +7128,7 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
         w->woken = 0;
         ResetEvent(w->wake_event);
         pion_fs_ops_unlock(&w->state_lock);
-        pion_fs_ops_unlock(&w->poll_lock);
+        watch_win_poll_leave(w);
         if (closed) {
             set64(out_len, 0);
             set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
@@ -6907,7 +7138,7 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
     }
     if (wr != WAIT_OBJECT_0) {
         int32_t err = last_win();
-        pion_fs_ops_unlock(&w->poll_lock);
+        watch_win_poll_leave(w);
         set64(out_len, 0);
         set32(out_status, err);
         return NULL;
@@ -6915,15 +7146,15 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
 
     DWORD bytes = 0;
     BOOL ok = GetOverlappedResult(w->dir_h, &w->ov, &bytes, FALSE);
+    DWORD err = ok ? 0 : GetLastError();
     w->io_pending = 0;
     ResetEvent(w->io_event);
     if (!ok) {
-        DWORD err = GetLastError();
         if (err == ERROR_OPERATION_ABORTED) {
             pion_fs_ops_lock(&w->state_lock);
             closed = w->closed;
             pion_fs_ops_unlock(&w->state_lock);
-            pion_fs_ops_unlock(&w->poll_lock);
+            watch_win_poll_leave(w);
             set64(out_len, 0);
             set32(out_status, closed ? PION_FS_OPS_E_BAD_HANDLE : map_win(err));
             return NULL;
@@ -6931,7 +7162,7 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
         if (err == ERROR_NOTIFY_ENUM_DIR) {
             overflow = 1;
         } else {
-            pion_fs_ops_unlock(&w->poll_lock);
+            watch_win_poll_leave(w);
             set64(out_len, 0);
             set32(out_status, map_win(err));
             return NULL;
@@ -6996,10 +7227,12 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
         int re_ov = 0;
         int32_t rc = watch_win_arm(w, &re_ov);
         if (rc != 0 || re_ov) {
+            pion_fs_ops_lock(&w->state_lock);
             w->pending_overflow = 1;
+            pion_fs_ops_unlock(&w->state_lock);
         }
     }
-    pion_fs_ops_unlock(&w->poll_lock);
+    watch_win_poll_leave(w);
     return watch_buf_finish(&out, overflow, NULL, 0, out_len, out_status);
 }
 
@@ -7223,6 +7456,29 @@ void pion_fs_ops_free(void *ptr) { free(ptr); }
 #ifdef PION_FS_OPS_TESTING
 int64_t pion_fs_ops_test_blocks_512(int64_t bytes) { return blocks_512(bytes); }
 int64_t pion_fs_ops_test_bulk_records(void) { return t_bulk_records; }
+int32_t pion_fs_ops_test_watch_inject_overflow(int64_t handle) {
+    pion_fs_ops_slot_t *s = acquire(handle, 1 << KIND_WATCH);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+#if PION_FS_OPS_HAS_WATCH
+    pion_fs_watch_t *w = (pion_fs_watch_t *)s->watch;
+    pion_fs_ops_lock(&w->state_lock);
+    w->pending_overflow = 1;
+#if defined(__linux__)
+    w->pending_rescan = 1;
+    w->pending_drop_subwatches = 1;
+    watch_pipe_signal(w->wake_pipe[1]);
+#elif defined(__APPLE__) && TARGET_OS_OSX
+    watch_pipe_signal(w->wake_pipe[1]);
+#elif defined(_WIN32)
+    SetEvent(w->wake_event);
+#endif
+    pion_fs_ops_unlock(&w->state_lock);
+#endif
+    release(s);
+    return 0;
+}
 #endif
 
 int32_t pion_fs_ops_swap_paths(const char *a, int64_t a_len, const char *b, int64_t b_len) {

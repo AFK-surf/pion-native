@@ -78,6 +78,17 @@ static DWORD WINAPI wake_thread(LPVOID p) {
     return 0;
 }
 
+static DWORD WINAPI block_poll_thread(LPVOID p) {
+    int64_t h = *(int64_t *)p;
+    int64_t n = 0;
+    int32_t st = 0;
+    void *fb = pion_fs_ops_watch_poll(h, 5000, &n, &st);
+    if (fb != NULL) {
+        pion_fs_ops_free(fb);
+    }
+    return 0;
+}
+
 int main(void) {
     char tmp[MAX_PATH];
     DWORD tn = GetTempPathA((DWORD)sizeof(tmp), tmp);
@@ -150,6 +161,19 @@ int main(void) {
     WaitForSingleObject(thr, INFINITE);
     CloseHandle(thr);
     CHECK(elapsed_ms < 2000);
+
+    // Concurrent poll timeout contract: poll(0) must return immediately while another thread blocks in poll(5000).
+    HANDLE bthr = CreateThread(NULL, 0, block_poll_thread, &wh, 0, NULL);
+    CHECK(bthr != NULL);
+    Sleep(40);
+    int64_t tp0 = pion_fs_ops_monotonic_ns();
+    fb = (uint8_t *)pion_fs_ops_watch_poll(wh, 0, &n, &st);
+    int64_t dp0_ms = (pion_fs_ops_monotonic_ns() - tp0) / 1000000LL;
+    CHECK(fb != NULL && st == 0 && dp0_ms < 500);
+    pion_fs_ops_free(fb);
+    CHECK_EQ(pion_fs_ops_watch_wake(wh), 0);
+    WaitForSingleObject(bthr, INFINITE);
+    CloseHandle(bthr);
 
     // Idempotent close + post-close BAD_HANDLE.
     CHECK_EQ(pion_fs_ops_watch_close(wh), 0);

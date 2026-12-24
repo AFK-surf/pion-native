@@ -107,9 +107,12 @@ fn Index::restore(self : Index) -> Result[dstate_sync::SyncStore, String] {
 
 fn Index::commit(self : Index, batch : dstate_sync::DeltaBatch, replace : Bool, edits : Array[IndexChange]) -> Result[Unit, String] {
   let wire = convert_error(seep::encode_delta_batch(batch), fn(e) { e.to_string() })?
+  self.transaction(fn() { self.commit_rows(wire, replace, edits) })
+}
+
+fn Index::transaction(self : Index, apply : () -> Result[Unit, String]) -> Result[Unit, String] {
   sql_result(self.db.exec("BEGIN IMMEDIATE"))?
-  let result = self.commit_rows(wire, replace, edits)
-  match result {
+  match apply() {
     Ok(_) => {
       let committed = sql_result(self.db.exec("COMMIT"))
       if committed.is_err() { let _ = self.db.exec("ROLLBACK") }

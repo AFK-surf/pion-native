@@ -226,3 +226,15 @@ fn Host::flush(self : Host, writes : Array[ChunkWrite]) -> Result[Unit, String] 
   }
   Ok(())
 }
+
+fn Host::sweep_orphan_stages(self : Host, dir : String, prefix : String) -> Result[Unit, String] {
+  for entry in fs_result(fs_ops::read_dir_under_nofollow(self.root, dir), dir)? {
+    if entry.kind != fs_ops::FileKind::File || !entry.name.starts_with(prefix) { continue }
+    let path = child_path(dir, entry.name)
+    match fs_ops::unlink_under_nofollow(self.root, path) {
+      Ok(_) | Err(NotFound) => ()
+      Err(e) => return Err(path + ": " + e.message())
+    }
+  }
+  Ok(())
+}

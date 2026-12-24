@@ -1125,6 +1125,32 @@ test "UdpWaker wakes a later unlimited wait once and dies with its poller" {
   q.close()
 }
 
+test "UdpPoller waits by the microsecond, never early, and hears packets and wakes meanwhile" {
+  let p = ok_or_panic(UdpPoller::new(), "poller")
+  let a = bind_v4()
+  let b = bind_v4()
+  let out : Array[UdpEvent] = []
+  ok_or_panic(p.add(b, 7, EVENT_READ), "add")
+  for us in [1L, 350L, 1000L, 2750L, 21300L] {
+    let t0 = monotonic_ns()
+    expect(ok_or_panic(p.wait_into_us(out, us), "idle") == 0, "nothing came")
+    expect(monotonic_ns() - t0 >= us * 1000L, "never early")
+  }
+  ok_or_panic(a.send_to(local(b), text("x"), 0, 1), "send")
+  expect(ok_or_panic(p.wait_into_us(out, 19999L), "wait") == 1 && out[0] == UdpEvent::{ token: 7, events: EVENT_READ }, "a packet")
+  ok_or_panic(p.modify(b, EVENT_WRITE), "modify")
+  expect(ok_or_panic(p.wait_into_us(out, 19999L), "wait") == 1 && out[0] == UdpEvent::{ token: 7, events: EVENT_WRITE }, "room to send")
+  ok_or_panic(p.modify(b, 0), "silence")
+  ok_or_panic(p.wake(), "wake")
+  expect(ok_or_panic(p.wait_into_us(out, 19999L), "wait") == 1 && out[0].events == EVENT_WAKE, "a wake")
+  expect(ok_or_panic(p.wait_into_us(out, 0L), "idle") == 0, "0 does not wait")
+  expect_err(p.wait_into_us(out, -2L), E_INVALID_INPUT, "timeout")
+  close(b)
+  expect(ok_or_panic(p.wait_into_us(out, -1L), "wait") == 1 && out[0].events == EVENT_CLOSED, "the close")
+  p.close()
+  close(a)
+}
+
 test "UdpPoller rejects invalid registrations" {
   let p = ok_or_panic(UdpPoller::new(), "poller")
   let s = bind_v4()

@@ -1403,10 +1403,56 @@ static void test_poller_idle(void) {
     pion_udp_close(b);
 }
 
+// Waits by the microsecond: bad limits, none too early, none that spins, and what ends one.
+static void test_poller_wait_us(void) {
+    int64_t p = open_poller();
+    int64_t a = bind_v4();
+    pion_udp_event_t ev[4];
+    CHECK(pion_udp_poller_add(p, a, 1, PION_UDP_EVENT_READ) == 0, "add");
+    CHECK(pion_udp_poller_wait_us(p, ev, 4, -2) == PION_UDP_E_INVALID_INPUT, "timeout -2");
+    CHECK(pion_udp_poller_wait_us(p, ev, 4, INT64_MIN) == PION_UDP_E_INVALID_INPUT, "timeout INT64_MIN");
+    CHECK(pion_udp_poller_wait_us(p, NULL, 4, 5) == PION_UDP_E_INVALID_INPUT, "NULL events");
+    int32_t before = os_polls();
+    CHECK(pion_udp_poller_wait_us(p, ev, 4, 0) == 0, "0 does not wait");
+#if defined(PION_UDP_TESTING)
+    CHECK(os_polls() - before == 1, "0 polled %d times", os_polls() - before);
+#endif
+    static const int64_t limits[] = {1, 50, 350, 999, 1000, 2750, 19999, 20001, 21300};
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+        for (int round = 0; round < 10; round++) {
+            before = os_polls();
+            int64_t t0 = pion_udp_monotonic_ns();
+            int32_t n = pion_udp_poller_wait_us(p, ev, 4, limits[i]);
+            int64_t ns = pion_udp_monotonic_ns() - t0;
+            CHECK(n == 0 && ns >= limits[i] * 1000, "%lld us: n=%d after %lld ns", (long long)limits[i], n, (long long)ns);
+            // (a second or third only where the system ended the one before a little early)
+            CHECK(os_polls() - before <= 3, "%lld us polled %d times", (long long)limits[i], os_polls() - before);
+        }
+    }
+    static const int64_t longest[] = {-1, 15000, INT64_MAX / 1000, INT64_MAX / 1000 + 1, INT64_MAX};
+    for (size_t i = 0; i < sizeof(longest) / sizeof(longest[0]); i++) {
+        CHECK(pion_udp_poller_wake(p) == 0, "wake");
+        int32_t n = pion_udp_poller_wait_us(p, ev, 4, longest[i]);
+        CHECK(n == 1 && ev[0].events == PION_UDP_EVENT_WAKE, "wake, limit %lld: n=%d", (long long)longest[i], n);
+    }
+    // Readiness is said alike however long the limit, below 20 ms and beyond.
+    CHECK(pion_udp_poller_modify(p, a, PION_UDP_EVENT_READ | PION_UDP_EVENT_WRITE) == 0, "modify");
+    for (int64_t us = 5000; us <= 50000; us *= 10) {
+        int32_t n = pion_udp_poller_wait_us(p, ev, 4, us);
+        CHECK(n == 1 && ev[0].token == 1 && ev[0].events == PION_UDP_EVENT_WRITE, "room to send: n=%d events=%d", n, ev[0].events);
+    }
+    CHECK(pion_udp_close(a) == 0, "close");
+    int32_t n = pion_udp_poller_wait_us(p, ev, 4, 15000);
+    CHECK(n == 1 && ev[0].token == 1 && ev[0].events == PION_UDP_EVENT_CLOSED, "closed: n=%d", n);
+    pion_udp_poller_close(p);
+    CHECK(pion_udp_poller_wait_us(p, ev, 4, 1000) == PION_UDP_E_BAD_HANDLE, "closed poller");
+}
+
 typedef struct wait_ctx {
     int done;                       // atomic: the thread is about to end
     int64_t poller;
     int32_t timeout_ms;
+    int64_t timeout_us;             // not 0: waits by this instead
     int32_t n;
     pion_udp_event_t ev[4];
     int64_t done_ns;
@@ -1414,7 +1460,8 @@ typedef struct wait_ctx {
 
 static void *wait_thread(void *arg) {
     wait_ctx_t *c = (wait_ctx_t *)arg;
-    c->n = pion_udp_poller_wait(c->poller, c->ev, 4, c->timeout_ms);
+    c->n = c->timeout_us != 0 ? pion_udp_poller_wait_us(c->poller, c->ev, 4, c->timeout_us)
+                              : pion_udp_poller_wait(c->poller, c->ev, 4, c->timeout_ms);
     c->done_ns = pion_udp_monotonic_ns();
     __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
     return NULL;
@@ -1483,6 +1530,52 @@ static void test_poller_ends_infinite_wait(void) {
         }
         // The best of ten rounds, so that a loaded machine does not fail it.
         CHECK(best_ms < 50, "kind %d took %lld ms at best", kind, (long long)best_ms);
+    }
+}
+
+// A close or a wake from another thread during a wait below 20 ms is heard by it, or by the next at once.
+static void test_poller_wait_us_ends(void) {
+    for (int round = 0; round < 60; round++) {
+        int wake = round % 2;
+        int64_t s = bind_v4();
+        wait_ctx_t c;
+        memset(&c, 0, sizeof(c));
+        c.poller = open_poller();
+        c.timeout_us = 19000;
+        CHECK(pion_udp_poller_add(c.poller, s, 7, 1) == 0, "add");
+        pthread_t t;
+        start_wait(&t, &c);
+        CHECK((wake ? pion_udp_poller_wake(c.poller) : pion_udp_close(s)) == 0, "end it");
+        pthread_join(t, NULL);
+        if (c.n == 0) { // (a loaded machine: it ran out first)
+            c.n = pion_udp_poller_wait_us(c.poller, c.ev, 4, 19000);
+        }
+        int32_t events = wake ? PION_UDP_EVENT_WAKE : PION_UDP_EVENT_CLOSED;
+        CHECK(c.n == 1 && c.ev[0].token == (wake ? -1 : 7) && c.ev[0].events == events, "n=%d events=%d", c.n, c.ev[0].events);
+        pion_udp_poller_close(c.poller);
+        if (wake) {
+            pion_udp_close(s);
+        }
+    }
+}
+
+// A limit of more seconds than 32 bits hold blocks like any other, with nothing due when it starts, until a wake.
+static void test_poller_wait_us_longest(void) {
+    static const int64_t limits[] = {2147483647999999LL, 2147483648000000LL, 4294967296000000LL, INT64_MAX};
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+        wait_ctx_t c;
+        memset(&c, 0, sizeof(c));
+        c.poller = open_poller();
+        c.timeout_us = limits[i];
+        pthread_t t;
+        start_wait(&t, &c);
+        sleep_ms(20);
+        CHECK(!__atomic_load_n(&c.done, __ATOMIC_ACQUIRE), "limit %lld ended by itself: n=%d", (long long)limits[i], c.n);
+        CHECK(pion_udp_poller_wake(c.poller) == 0, "wake");
+        pthread_join(t, NULL);
+        CHECK(c.n == 1 && c.ev[0].token == -1 && c.ev[0].events == PION_UDP_EVENT_WAKE, "limit %lld: n=%d events=%d",
+              (long long)limits[i], c.n, c.ev[0].events);
+        pion_udp_poller_close(c.poller);
     }
 }
 
@@ -2397,7 +2490,10 @@ int main(int argc, char **argv) {
         {"poller_limits", test_poller_limits},
         {"poller_wake_before_wait", test_poller_wake_before_wait},
         {"poller_idle_without_slices", test_poller_idle},
+        {"poller_wait_us", test_poller_wait_us},
         {"poller_ends_infinite_wait", test_poller_ends_infinite_wait},
+        {"poller_wait_us_ends", test_poller_wait_us_ends},
+        {"poller_wait_us_longest", test_poller_wait_us_longest},
         {"poller_edits_during_wait", test_poller_edits_during_wait},
         {"poller_small_buffer_is_fair", test_poller_small_buffer_is_fair},
 #if defined(PION_UDP_TESTING)

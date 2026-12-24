@@ -96,6 +96,7 @@ extern "C" fn pion_udp_poller_add(poller : Int64, sock : Int64, token : Int, eve
 extern "C" fn pion_udp_poller_modify(poller : Int64, sock : Int64, events : Int) -> Int
 extern "C" fn pion_udp_poller_remove(poller : Int64, sock : Int64) -> Int
 extern "C" fn pion_udp_poller_wait(poller : Int64, out_events : Ptr, max_events : Int, timeout_ms : Int) -> Int
+extern "C" fn pion_udp_poller_wait_us(poller : Int64, out_events : Ptr, max_events : Int, timeout_us : Int64) -> Int
 extern "C" fn pion_udp_poller_wake(poller : Int64) -> Int
 extern "C" fn pion_udp_poller_close(poller : Int64) -> Int
 extern "C" fn pion_udp_monotonic_ns() -> Int64
@@ -1493,6 +1494,24 @@ pub fn UdpPoller::wait_into(
   out.clear()
   let n = pion_udp_poller_wait(self.handle, bytes_data_ptr(self.scratch), POLLER_MAX_SOCKETS + 1, timeout_ms)
   let _ = self.scratch.length()
+  self.take_events(out, n)
+}
+
+/// `wait_into` with the limit in microseconds (-1: none), never early. Linux and Android keep it by `ppoll`, Apple's
+/// systems by `select` below 20 ms (`poll` beyond); Windows rounds it up to whole milliseconds, so a wait there takes at
+/// least about 1 ms.
+pub fn UdpPoller::wait_into_us(
+  self : UdpPoller,
+  out : Array[UdpEvent],
+  timeout_us : Int64,
+) -> Result[Int, UdpError] {
+  out.clear()
+  let n = pion_udp_poller_wait_us(self.handle, bytes_data_ptr(self.scratch), POLLER_MAX_SOCKETS + 1, timeout_us)
+  let _ = self.scratch.length()
+  self.take_events(out, n)
+}
+
+fn UdpPoller::take_events(self : UdpPoller, out : Array[UdpEvent], n : Int) -> Result[Int, UdpError] {
   for i in 0..<n {
     let base = i * POLL_EVENT_SIZE
     out.push(
@@ -1506,6 +1525,15 @@ pub fn UdpPoller::wait_into(
 pub fn UdpPoller::wait(self : UdpPoller, timeout_ms : Int) -> Result[Array[UdpEvent], UdpError] {
   let out : Array[UdpEvent] = []
   match self.wait_into(out, timeout_ms) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(e)
+  }
+}
+
+/// `wait_into_us` with a new array.
+pub fn UdpPoller::wait_us(self : UdpPoller, timeout_us : Int64) -> Result[Array[UdpEvent], UdpError] {
+  let out : Array[UdpEvent] = []
+  match self.wait_into_us(out, timeout_us) {
     Ok(_) => Ok(out)
     Err(e) => Err(e)
   }

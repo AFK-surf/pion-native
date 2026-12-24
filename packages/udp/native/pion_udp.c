@@ -125,6 +125,7 @@ static void pion_udp_cond_broadcast(pion_udp_cond_t *c) { WakeAllConditionVariab
 #include <netinet/udp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -600,6 +601,76 @@ typedef struct pollfd pion_udp_pollfd_t;
 static int os_poll(pion_udp_pollfd_t *fds, int n, int timeout_ms) { return poll(fds, (nfds_t)n, timeout_ms); }
 #endif
 
+// os_poll for `left_ns` nanoseconds (0 or less: does not wait), as finely as the system can: `ppoll`, or on systems
+// without it `select` for what is left below 20 ms when every descriptor fits its set. Otherwise whole milliseconds,
+// rounded up. `forever` ignores `left_ns`.
+static int os_poll_ns(pion_udp_pollfd_t *fds, int n, int64_t left_ns, int forever) {
+    if (forever) {
+        return os_poll(fds, n, -1);
+    }
+    if (left_ns <= 0) {
+        return os_poll(fds, n, 0);
+    }
+#if defined(__linux__)
+    struct timespec ts;
+    int64_t secs = left_ns / 1000000000LL;
+    if (secs > INT32_MAX) { // (`time_t` has 32 bits on 32-bit Android; the caller waits again for the rest)
+        ts.tv_sec = (time_t)INT32_MAX;
+        ts.tv_nsec = 0;
+    } else {
+        ts.tv_sec = (time_t)secs;
+        ts.tv_nsec = (long)(left_ns % 1000000000LL);
+    }
+    return ppoll(fds, (nfds_t)n, &ts, NULL);
+#else
+#if !defined(_WIN32)
+    int fits = left_ns < 20000000LL;
+    for (int i = 0; fits && i < n; i++) {
+        fits = fds[i].fd >= 0 && fds[i].fd < FD_SETSIZE;
+    }
+    if (fits) {
+        fd_set in;
+        fd_set out;
+        fd_set err;
+        int top = -1;
+        FD_ZERO(&in);
+        FD_ZERO(&out);
+        FD_ZERO(&err);
+        for (int i = 0; i < n; i++) {
+            fds[i].revents = 0;
+            if (fds[i].events & POLLIN) {
+                FD_SET(fds[i].fd, &in);
+            }
+            if (fds[i].events & POLLOUT) {
+                FD_SET(fds[i].fd, &out);
+            }
+            FD_SET(fds[i].fd, &err);
+            top = fds[i].fd > top ? fds[i].fd : top;
+        }
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = (suseconds_t)((left_ns + 999LL) / 1000LL);
+        int rc = select(top + 1, &in, &out, &err, &tv);
+        if (rc < 0 && errno == EBADF) {
+            return os_poll(fds, n, 0); // it says which one (POLLNVAL)
+        }
+        if (rc <= 0) {
+            return rc;
+        }
+        int hits = 0;
+        for (int i = 0; i < n; i++) {
+            fds[i].revents = (short)((FD_ISSET(fds[i].fd, &in) ? POLLIN : 0) | (FD_ISSET(fds[i].fd, &out) ? POLLOUT : 0) |
+                                     (FD_ISSET(fds[i].fd, &err) ? POLLERR : 0));
+            hits += fds[i].revents != 0;
+        }
+        return hits;
+    }
+#endif
+    int64_t ms = left_ns / 1000000LL + (left_ns % 1000000LL != 0);
+    return os_poll(fds, n, ms > INT_MAX ? INT_MAX : (int)ms);
+#endif
+}
+
 // `events`: bit 0 readable, bit 1 writable.
 static void set_pollfd(pion_udp_pollfd_t *pfd, pion_udp_fd_t fd, int32_t events) {
     memset(pfd, 0, sizeof(*pfd));
@@ -621,12 +692,6 @@ static int32_t ready_mask(const pion_udp_pollfd_t *pfd, int32_t events) {
         mask |= 3;
     }
     return mask & events;
-}
-
-// Milliseconds left until `deadline` (rounded up, 0 once it passed).
-static int ms_until(int64_t deadline) {
-    int64_t left = deadline - pion_udp_monotonic_ns();
-    return left <= 0 ? 0 : (int)((left + 999999LL) / 1000000LL);
 }
 
 // Longest single wait before re-checking for a concurrent close.
@@ -1641,8 +1706,9 @@ int32_t pion_udp_test_poller_os_polls(void);
 int32_t pion_udp_test_poller_os_polls(void) { return a_load32(&g_test_poller_os_polls); }
 #endif
 
-int32_t pion_udp_poller_wait(int64_t poller, pion_udp_event_t *out_events, int32_t max_events, int32_t timeout_ms) {
-    if (out_events == NULL || max_events <= 0 || timeout_ms < -1) {
+// Both waits. `timeout_ns` -1: no limit.
+static int32_t poller_wait_ns(int64_t poller, pion_udp_event_t *out_events, int32_t max_events, int64_t timeout_ns) {
+    if (out_events == NULL || max_events <= 0 || timeout_ns < -1) {
         return PION_UDP_E_INVALID_INPUT;
     }
     pion_udp_poller_t *p = acquire_poller(poller);
@@ -1658,12 +1724,14 @@ int32_t pion_udp_poller_wait(int64_t poller, pion_udp_event_t *out_events, int32
         return PION_UDP_E_INVALID_INPUT;
     }
 
-    int64_t deadline = timeout_ms >= 0 ? pion_udp_monotonic_ns() + (int64_t)timeout_ms * 1000000LL : 0;
+    int forever = timeout_ns < 0;
+    int64_t start = pion_udp_monotonic_ns();
+    int64_t deadline = timeout_ns > INT64_MAX - start ? INT64_MAX : start + timeout_ns; // (unused when `forever`)
     pion_udp_pollfd_t fds[PION_UDP_POLLER_MAX_SOCKETS + 1]; // the wake channel, then `pins`
     pion_udp_slot_t *pins[PION_UDP_POLLER_MAX_SOCKETS];
     int64_t socks[PION_UDP_POLLER_MAX_SOCKETS];
     int wake_ready = 0;
-    int32_t left = timeout_ms;
+    int64_t left = timeout_ns;
     int32_t result = 0;
     for (;;) {
         int32_t n = 0;    // events written
@@ -1711,7 +1779,7 @@ int32_t pion_udp_poller_wait(int64_t poller, pion_udp_event_t *out_events, int32
 #if defined(PION_UDP_TESTING)
             (void)__atomic_fetch_add(&g_test_poller_os_polls, 1, __ATOMIC_SEQ_CST);
 #endif
-            rc = os_poll(fds, npin + 1, ready ? 0 : left);
+            rc = os_poll_ns(fds, npin + 1, ready ? 0 : left, forever && !ready);
             e = rc < 0 ? last_error() : 0;
         }
         wake_ready = rc > 0 && fds[0].revents != 0;
@@ -1773,9 +1841,9 @@ int32_t pion_udp_poller_wait(int64_t poller, pion_udp_event_t *out_events, int32
             result = os_status(e);
             break;
         }
-        if (timeout_ms >= 0) {
-            left = ms_until(deadline);
-            if (left == 0) {
+        if (!forever) {
+            left = deadline - pion_udp_monotonic_ns();
+            if (left <= 0) {
                 break;
             }
         }
@@ -1785,6 +1853,15 @@ int32_t pion_udp_poller_wait(int64_t poller, pion_udp_event_t *out_events, int32
     pion_udp_unlock(&p->lock);
     release_poller(p);
     return result;
+}
+
+int32_t pion_udp_poller_wait(int64_t poller, pion_udp_event_t *out_events, int32_t max_events, int32_t timeout_ms) {
+    return poller_wait_ns(poller, out_events, max_events, timeout_ms > 0 ? (int64_t)timeout_ms * 1000000LL : timeout_ms);
+}
+
+int32_t pion_udp_poller_wait_us(int64_t poller, pion_udp_event_t *out_events, int32_t max_events, int64_t timeout_us) {
+    int64_t ns = timeout_us <= 0 ? timeout_us : timeout_us > INT64_MAX / 1000 ? INT64_MAX : timeout_us * 1000LL;
+    return poller_wait_ns(poller, out_events, max_events, ns);
 }
 
 #if defined(__APPLE__)

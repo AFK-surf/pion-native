@@ -142,6 +142,11 @@ fn serve(a : udp::UdpSocket, b : udp::UdpSocket) -> Result[Unit, udp::UdpError] 
   runs at a time per poller. `add` returns `BadHandle` for a closed socket, `InvalidInput` for one
   already registered, `TableFull` when full; `remove` succeeds even if not registered. After
   `close`, the poller and its wakers return `BadHandle`.
+- `wait_us(timeout_us)` / `wait_into_us(events, timeout_us)` (0.1.6) are `wait` / `wait_into` with the
+  limit in microseconds (`-1`: none, `0`: does not wait), never early. Linux and Android keep it with
+  `ppoll`; Apple's systems with `select` below 20 ms, with `poll` in whole milliseconds beyond;
+  Windows rounds it up to whole milliseconds, so there a wait takes at least about 1 ms. How late a
+  wait ends is up to the system: some virtual machines end every wait below 1 ms after about 1 ms.
 - Allocation-free hot-path variants return raw status codes instead of `Result`:
   `recv_status`, `send_to_status`, `send_segments_status`, `poll_status` (`STATUS_WOULD_BLOCK`,
   `UdpError::from_status`).
@@ -183,7 +188,7 @@ fn serve(a : udp::UdpSocket, b : udp::UdpSocket) -> Result[Unit, udp::UdpError] 
   (seven are Apple-only). Windows CI runs the 13 poller tests.
   Green under `-O2 -Wall -Wextra -Werror`, ASan + UBSan and TSan on macOS arm64 and Linux x86_64;
   compiles warning-free for iOS, Android (NDK r27), FreeBSD, NetBSD, OpenBSD and Windows (MinGW).
-- `udp_test.pion` (34 tests): the same suite through the Pion API plus address parsing /
+- `udp_test.pion` (35 tests): the same suite through the Pion API plus address parsing /
   formatting, the allocation-free `*_status` API, compile-time `UdpSocket: Send` and `UdpWaker: Send` checks
   (`pionc test` type-checks a `scope` / `spawn` helper) and the `meta` memo: every field of the
   record changed one at a time against a fresh decode (length, stride, source family / address /

@@ -1,0 +1,136 @@
+#!/bin/sh
+# The checks of the Linux and macOS CI jobs, overlapped with a C suite that is already running (`scripts/c-suite.sh`,
+# started by an earlier step so that it also uses the time in which the job downloads its toolchain).
+#
+#   sh scripts/ci-tests.sh <dir>
+#
+# <dir>/c-suite.log is the output of the C suite and <dir>/c-suite.rc its exit status, written once it has ended.
+# PIONC is the compiler. Exits non-zero if anything fails, the C suite included, and prints every log.
+#
+# Some runs wait for the end of the C suite, and only their builds overlap it. Then they run one after the other, since
+# they disturb each other too (together they take about 10 s, nearly all of it the seep_runtime e2e waiting):
+# - what sends UDP datagrams (UDP_PKGS, `packages/tcp/e2e/threads`): the udp C test floods the loopback interface, and
+#   macOS then silently drops datagrams of other processes (see `run_test` in c-suite.sh). The tests of the UDP_PKGS
+#   disturb one another in the same way;
+# - `packages/seep_runtime/e2e/threads`: its relays give up after 2 to 3 s, which a starved process can miss.
+set -eu
+
+DIR=$1
+UDP_PKGS="udp seep_p2p"
+LATE_E2E="tcp seep_runtime"
+T0=$(date +%s)
+
+say() {
+  echo "[$(($(date +%s) - T0))s] $*"
+}
+
+ok_json() { # command...
+  out=$("$@") || { printf '%s\n' "$out"; return 1; }
+  printf '%s\n' "$out"
+  case "$out" in *'"ok":true'*) ;; *) return 1 ;; esac
+}
+
+no_failed() { # command...
+  out=$(ok_json "$@") || { printf '%s\n' "$out"; return 1; }
+  printf '%s\n' "$out"
+  case "$out" in *'"failed":0'*) ;; *) return 1 ;; esac
+}
+
+# Runs a command in the background with a log of its own; `finish` waits for all of them and prints the logs.
+start() { # name command...
+  name=$1
+  shift
+  (
+    began=$(date +%s)
+    status=0
+    "$@" || status=$?
+    echo "$name: $(($(date +%s) - began))s"
+    exit "$status"
+  ) >"$DIR/$name.log" 2>&1 &
+  jobs="$jobs $name:$!"
+}
+
+finish() {
+  failed=""
+  for job in $jobs; do
+    wait "${job#*:}" || failed="$failed ${job%:*}"
+  done
+  for job in $jobs; do
+    echo "== ${job%:*}"
+    cat "$DIR/${job%:*}.log"
+  done
+  jobs=""
+  if [ -n "$failed" ]; then
+    say "FAIL:$failed"
+    rc=1
+  fi
+}
+
+check() {
+  ok_json "$PIONC" check --json . &&
+    ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
+    ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke
+}
+
+build_rest() {
+  # shellcheck disable=SC2046 # word-split package lists on purpose
+  ok_json "$PIONC" test --no-run --json $(flags --package) . || return 1
+  for pkg in $LATE_E2E; do
+    "$PIONC" build -o "$DIR/e2e-$pkg" "packages/$pkg/e2e/threads" || return 1
+  done
+  "$PIONC" run packages/win_ops/e2e/threads
+}
+
+flags() { # option: once for every package of UDP_PKGS
+  for pkg in $UDP_PKGS; do
+    printf ' %s %s' "$1" "$pkg"
+  done
+}
+
+rc=0
+jobs=""
+start fmt ok_json "$PIONC" fmt --check --json .
+start check check
+finish
+if [ "$rc" -ne 0 ]; then
+  exit 1
+fi
+say "formatted and checked"
+
+# shellcheck disable=SC2046 # word-split package lists on purpose
+start test no_failed "$PIONC" test --json $(flags --exclude) .
+start build build_rest
+finish
+say "tests and e2e without UDP or tight limits run, the others built"
+
+echo "== C suite"
+shown=0
+while :; do
+  ended=$(ls "$DIR/c-suite.rc" 2>/dev/null || true)
+  size=$(($(wc -c <"$DIR/c-suite.log")))
+  if [ "$size" -gt "$shown" ]; then
+    tail -c "+$((shown + 1))" "$DIR/c-suite.log" | head -c "$((size - shown))"
+    shown=$size
+  fi
+  if [ -n "$ended" ]; then break; fi
+  sleep 0.2
+done
+if [ "$(cat "$DIR/c-suite.rc")" != 0 ]; then
+  say "FAIL: C suite"
+  rc=1
+fi
+if [ "$rc" -ne 0 ]; then
+  exit 1
+fi
+say "C suite ended"
+
+for pkg in $UDP_PKGS; do
+  start "test-$pkg" no_failed "$PIONC" test --json --package "$pkg" .
+  finish
+done
+for pkg in $LATE_E2E; do
+  start "run-$pkg" "$DIR/e2e-$pkg"
+  finish
+done
+say "all done"
+exit "$rc"

@@ -11,15 +11,21 @@
 # Binaries and logs live in a fresh temporary directory, removed on exit.
 #
 # C_SUITE_PASSED=<dir> (CI) skips a package whose whole suite already passed on the same inputs: a package's native
-# directory is self-contained, so its key covers that directory, this script, the compiler, the runner image and the
-# libraries it links. A pass is recorded only when the whole run passes, and is taken for at most 14 days. Its record
-# says which key passed, when and in which run; a record that does not is dropped.
+# directory is self-contained, so its key covers that directory, this script without what belongs to other packages, the
+# compiler, the runner image and the libraries it links. A pass is recorded as soon as all of the package's own checks
+# have passed, and is taken for at most 14 days. Its record says which key passed, when and in which run; a record that
+# does not is dropped.
+#
+# What belongs to a package `x`: the lines from `# {{{ x` to `# }}}`, and case arms of one line, `x) ... ;;`. They may
+# only set and use what is `x`'s own, since a change there reruns `x` alone. Everything else is shared: a change there
+# reruns every package.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-PKGS=${*:-"sqlite udp tcp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu sysproxy"}
+ALL_PKGS="sqlite udp tcp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu sysproxy"
+PKGS=${*:-$ALL_PKGS}
 
 trap 'wait; rm -rf "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -71,7 +77,15 @@ run_test() { # pkg command...
   return "$test_rc"
 }
 
-submit() {
+# The worker of a package holds a file in $WORK/todo until it has succeeded, so a package is done once it has none.
+# $WORK/todo/all stands for the workers still to come.
+mkdir "$WORK/todo"
+: >"$WORK/todo/all"
+workers=0
+
+submit() { # pkg command...
+  workers=$((workers + 1))
+  : >"$WORK/todo/$1.$workers"
   if [ "$JOBS" -gt 0 ]; then
     JOBS=$((JOBS - 1))
   else
@@ -80,7 +94,11 @@ submit() {
   (
     slot_released=0
     trap 'release_slot' EXIT
+    owner=$1
+    shift
     "$@"
+    rm "$WORK/todo/$owner.$workers"
+    record_passed "$owner"
   ) &
   pids="$pids $!"
 }
@@ -98,6 +116,7 @@ piece() {
   shift
   if ! "$@" >"$part.log" 2>&1; then
     touch "$part.error"
+    return 1
   fi
 }
 
@@ -114,56 +133,53 @@ summarize() {
   fi
 }
 
+on_darwin() { # value on macOS, value elsewhere
+  if [ "$OS" = Darwin ]; then echo "$1"; else echo "$2"; fi
+}
 if [ "$OS" = Darwin ]; then
   BREW=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
-  OPUS_SYS=""
-  if [ -f "$BREW/lib/libopus.dylib" ]; then OPUS_SYS="-L$BREW/lib -lopus"; fi
+fi
+# {{{ zstd
+if [ "$OS" = Darwin ]; then
   ZSTD_FLAGS="-I$BREW/include -L$BREW/lib -lzstd"
 else
-  OPUS_SYS=$(pkg-config --libs opus 2>/dev/null || true)
   ZSTD_FLAGS=$(pkg-config --cflags --libs libzstd 2>/dev/null || echo "-lzstd")
 fi
-# opus: the vendored libopus is compiled into the package. OPUS_SYS is a system copy, if there happens to be
-# one (nothing installs it), for the `external_sys` link mode only.
+# }}}
+# {{{ opus
+# The vendored libopus is compiled into the package. OPUS_SYS is a system copy, if there happens to be one
+# (nothing installs it), for the `external_sys` link mode only.
+OPUS_SYS=""
+if [ "$OS" != Darwin ]; then
+  OPUS_SYS=$(pkg-config --libs opus 2>/dev/null || true)
+elif [ -f "$BREW/lib/libopus.dylib" ]; then
+  OPUS_SYS="-L$BREW/lib -lopus"
+fi
 OPUS_INC="-I$ROOT/packages/opus/native/vendor/include -I$ROOT/packages/opus/native/vendor/celt"
 OPUS_INC="$OPUS_INC -I$ROOT/packages/opus/native/vendor/silk -I$ROOT/packages/opus/native/vendor/silk/float"
-# keyring: `dlopen` (libsecret for legacy migration, loaded at run time) off Apple.
-KEYRING_FLAGS="-ldl"
-# fs_ops: CoreServices (FSEvents) + CoreFoundation on macOS.
-FS_OPS_FLAGS=""
-# netwatch: libresolv (system DNS servers) on macOS.
-NETWATCH_FLAGS=""
-SYSPROXY_FLAGS="-ldl"
-# audio_loopback: Core Audio + the Objective-C runtime on macOS; `dlopen` (libpulse is
-# loaded at run time, never linked) elsewhere.
-AUDIO_LOOPBACK_FLAGS="-ldl"
-# gpu: the backend next to the portable core; libEGL / libGLESv2 are loaded at run time off Apple.
-GPU_SRCS="pion_gpu_gles3.c"
-GPU_FLAGS="-ldl -lm"
-if [ "$OS" = Darwin ]; then
-  GPU_SRCS="pion_gpu_metal.m"
-  GPU_FLAGS="-fobjc-arc -framework Metal -framework Foundation"
-  FS_OPS_FLAGS="-framework CoreServices -framework CoreFoundation"
-  KEYRING_FLAGS="-framework Security -framework CoreFoundation"
-  NETWATCH_FLAGS="-lresolv"
-  SYSPROXY_FLAGS="-framework CFNetwork -framework CoreFoundation"
-  AUDIO_LOOPBACK_FLAGS="-framework CoreAudio -framework CoreFoundation -lobjc"
-fi
+# }}}
+# {{{ gpu
+# The backend next to the portable core; libEGL / libGLESv2 are loaded at run time off Apple.
+GPU_SRCS=$(on_darwin pion_gpu_metal.m pion_gpu_gles3.c)
+GPU_FLAGS=$(on_darwin "-fobjc-arc -framework Metal -framework Foundation" "-ldl -lm")
+# }}}
 TSAN_RUN=""
 if [ "$OS" = Linux ] && command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
   TSAN_RUN="setarch $(uname -m) -R"
 fi
 
+# keyring, audio_loopback: `dlopen` off Apple (libsecret for legacy migration, libpulse), never linked.
+# fs_ops: FSEvents on macOS. netwatch: libresolv (system DNS servers) on macOS.
 libs_for() {
   case "$1" in
     sqlite) echo "-lsqlite3 -lpthread" ;;
     opus) echo "-lm -lpthread" ;;
     zstd) echo "$ZSTD_FLAGS -lpthread" ;;
-    keyring) echo "$KEYRING_FLAGS -lpthread" ;;
-    fs_ops) echo "$FS_OPS_FLAGS -lpthread" ;;
-    netwatch) echo "$NETWATCH_FLAGS -lpthread" ;;
-    sysproxy) echo "$SYSPROXY_FLAGS" ;;
-    audio_loopback) echo "$AUDIO_LOOPBACK_FLAGS -lm -lpthread" ;;
+    keyring) echo "$(on_darwin "-framework Security -framework CoreFoundation" -ldl) -lpthread" ;;
+    fs_ops) echo "$(on_darwin "-framework CoreServices -framework CoreFoundation" "") -lpthread" ;;
+    netwatch) echo "$(on_darwin -lresolv "") -lpthread" ;;
+    sysproxy) on_darwin "-framework CFNetwork -framework CoreFoundation" -ldl ;;
+    audio_loopback) echo "$(on_darwin "-framework CoreAudio -framework CoreFoundation -lobjc" -ldl) -lm -lpthread" ;;
     gpu) echo "$GPU_FLAGS -lpthread" ;;
     *) echo "-lpthread" ;;
   esac
@@ -204,9 +220,11 @@ run_one() { # pkg variant flags...
       set -- "$@" "$src/$f"
     done
   fi
+  # {{{ opus
   if [ "$pkg" = opus ]; then
     set -- "$@" "$opus.$variant.celt.o" "$opus.$variant.silk.o" "$opus.$variant.opus.o"
   fi
+  # }}}
   runner=""
   if [ "$variant" = tsan ]; then
     runner=$TSAN_RUN
@@ -219,9 +237,11 @@ run_one() { # pkg variant flags...
   else
     echo "FAIL $pkg $variant" >"$bin.failed"
     echo "FAIL $pkg $variant"
+    return 1
   fi
 }
 
+# {{{ sqlite
 # sqlite link modes (v0.4.0). `native/pion_sqlite_amalgamation.c` is compiled once at -O0 (with the
 # Android flags of `[link.android]`) as "the" SQLite copy of the process. embedded: the bridge
 # (`PION_SQLITE_BUNDLED`) links that copy and no system library. external: the amalgamation unit
@@ -265,18 +285,17 @@ sqlite_link() {
   esac
   $CC "$@" $extra -o "$bin" && release_slot && "$bin"
 }
+# }}}
 
+# {{{ opus
 # opus: the three units of the vendored libopus are compiled once per variant, each its own object; the o2 ones
 # are also "the" host copy of the link modes.
 opus_units() { # variant flags...
   variant=$1
   shift
-  if [ "$variant" != o2 ]; then
-    set -- "$@" -g1 # line tables are all a sanitizer report needs: a third less compile time than -g
-  fi
   for unit in celt silk opus; do
     # shellcheck disable=SC2086 # word-split flag lists on purpose
-    submit piece "$opus.$variant.$unit" $CC -std=c11 "$@" $OPUS_INC \
+    submit opus piece "$opus.$variant.$unit" $CC -std=c11 "$@" $OPUS_INC \
       -c "$ROOT/packages/opus/native/pion_opus_$unit.c" -o "$opus.$variant.$unit.o"
   done
 }
@@ -323,14 +342,16 @@ opus_link() {
     *) "$bin" ;;
   esac
 }
+# }}}
 
+# {{{ gpu
 gpu_objects() {
   bin="$WORK/gpu_$1"
   shift
   src="$ROOT/packages/gpu/native"
   set -- -std=c11 "$@" -Wall -Wextra -Werror -DPION_GPU_TESTING
-  submit piece "$bin.core" $CC "$@" -c "$src/pion_gpu.c" -o "$bin.core.o"
-  submit piece "$bin.metal" $CC "$@" -fobjc-arc -c "$src/pion_gpu_metal.m" -o "$bin.metal.o"
+  submit gpu piece "$bin.core" $CC "$@" -c "$src/pion_gpu.c" -o "$bin.core.o"
+  submit gpu piece "$bin.metal" $CC "$@" -fobjc-arc -c "$src/pion_gpu_metal.m" -o "$bin.metal.o"
 }
 
 gpu_tests() {
@@ -341,8 +362,8 @@ gpu_tests() {
     cat "$bin.core.log" "$bin.metal.log" >"$bin.log"
     cp "$bin.log" "$WORK/gpu_host_$1.log"
   else
-    submit run_one gpu "$@"
-    submit gpu_host_variant "$@"
+    submit gpu run_one gpu "$@"
+    submit gpu gpu_host_variant "$@"
   fi
 }
 
@@ -363,6 +384,7 @@ gpu_host_variant() { # variant flags...
   else
     echo "FAIL gpu host-$variant" >"$bin.failed"
     echo "FAIL gpu host-$variant"
+    return 1
   fi
 }
 
@@ -389,6 +411,7 @@ gpu_host_only() {
   else
     echo "FAIL gpu host-only" >"$bin.failed"
     echo "FAIL gpu host-only"
+    return 1
   fi
 }
 
@@ -414,6 +437,7 @@ gpu_host_gles3_variant() { # variant flags...
   else
     echo "FAIL gpu host-gles3-$variant" >"$bin.failed"
     echo "FAIL gpu host-gles3-$variant"
+    return 1
   fi
 }
 
@@ -439,8 +463,10 @@ gpu_host_only_gles3() {
   else
     echo "FAIL gpu host-only-gles3" >"$bin.failed"
     echo "FAIL gpu host-only-gles3"
+    return 1
   fi
 }
+# }}}
 
 # iOS SDK compile gate (macOS with Xcode): verify every system-SDK [link.ios]
 # C / Objective-C source builds cleanly under -Wall -Wextra -Werror against both
@@ -463,39 +489,59 @@ ios_sdk_compile() {
   fi
   ios_cc=$(xcrun --sdk iphonesimulator -f clang)
   ios_count=0
+  # {{{ gpu
   if has gpu; then
-    ios_source gpu_metal "$ROOT/packages/gpu/native/pion_gpu_metal.m" -fobjc-arc
+    ios_source gpu gpu_metal "$ROOT/packages/gpu/native/pion_gpu_metal.m" -fobjc-arc
   fi
+  # }}}
   for pkg in $PKGS; do
     case "$pkg" in
+      # {{{ opus
       opus)
-        ios_source opus "$ROOT/packages/opus/native/pion_opus.c" -std=c11 -DPION_OPUS_BUNDLED
+        ios_source opus opus "$ROOT/packages/opus/native/pion_opus.c" -std=c11 -DPION_OPUS_BUNDLED
         # The vendored units: the headers and declarations they meet in the iOS SDKs (their code is the macOS one).
         for unit in celt silk opus; do
           # shellcheck disable=SC2086 # word-split flag lists on purpose
-          ios_source "opus_$unit" "$ROOT/packages/opus/native/pion_opus_$unit.c" -std=c11 -w -fsyntax-only $OPUS_INC
+          ios_source opus "opus_$unit" "$ROOT/packages/opus/native/pion_opus_$unit.c" -std=c11 -w -fsyntax-only $OPUS_INC
         done ;;
-      fs_ops|audio_loopback|keyring|netwatch|sqlite|tcp|udp|win_ops|gpu|sysproxy)
-        ios_source "$pkg" "$ROOT/packages/$pkg/native/pion_$pkg.c" -std=c11 ;;
+      # }}}
+      zstd) ;; # its library is not in the iOS SDK
+      *)
+        ios_source "$pkg" "$pkg" "$ROOT/packages/$pkg/native/pion_$pkg.c" -std=c11 ;;
     esac
   done
 }
 
-ios_source() { # name source flags...
+ios_source() { # pkg name source flags...
   ios_count=$((ios_count + 1))
-  ios_out=$bin.$1
-  ios_src=$2
-  shift 2
-  submit piece "$ios_out.sim" "$ios_cc" -isysroot "$sim_sdk" -target arm64-apple-ios16.0-simulator "$@" -O2 -Wall -Wextra -Werror -c "$ios_src" -o "$ios_out.sim.o"
-  submit piece "$ios_out.ios" "$ios_cc" -isysroot "$ios_sdk" -target arm64-apple-ios16.0 "$@" -O2 -Wall -Wextra -Werror -c "$ios_src" -o "$ios_out.ios.o"
+  ios_pkg=$1
+  ios_out=$bin.$2
+  ios_src=$3
+  shift 3
+  submit "$ios_pkg" piece "$ios_out.sim" "$ios_cc" -isysroot "$sim_sdk" -target arm64-apple-ios16.0-simulator "$@" -O2 -Wall -Wextra -Werror -c "$ios_src" -o "$ios_out.sim.o"
+  submit "$ios_pkg" piece "$ios_out.ios" "$ios_cc" -isysroot "$ios_sdk" -target arm64-apple-ios16.0 "$@" -O2 -Wall -Wextra -Werror -c "$ios_src" -o "$ios_out.ios.o"
 }
 
-# What the result of every package depends on beside its own sources.
+# This script as package $1 sees it: without what belongs to other packages (see the top). A marker that is not
+# closed, not opened or names no package is an error.
+script_for() {
+  awk -v self="$1" -v all="$ALL_PKGS" '
+    BEGIN { n = split(all, names, " "); for (i = 1; i <= n; i++) known[names[i]] = 1 }
+    function bad(why) { print FILENAME ":" FNR ": " why >"/dev/stderr"; failed = 1; exit 1 }
+    /^ *# [{][{][{]/ { if (owner != "" || NF != 3 || !($3 in known)) bad("bad package marker"); owner = $3; next }
+    /^ *# [}][}][}]/ { if (owner == "") bad("no package part to close"); owner = ""; next }
+    owner != "" && owner != self { next }
+    /^ALL_PKGS=/ { next } # another package in the list changes nothing for this one
+    /^ *[a-z_0-9]+[)] .*;;( #.*)?$/ { name = $1; sub(/[)].*/, "", name); if (name in known && name != self) next }
+    { print }
+    END { if (!failed && owner != "") bad("package part is not closed") }
+  ' "$ROOT/scripts/c-suite.sh"
+}
+
+# What the result of every package depends on beside its own sources and this script.
 suite_env() {
-  cat "$ROOT/scripts/c-suite.sh"
   uname -srm
   $CC --version
-  echo "opus=$OPUS_SYS zstd=$ZSTD_FLAGS"
   echo "gpu=${PION_GPU_REQUIRE_DEVICE:-}"
   if [ "$OS" = Darwin ]; then
     # Not the runner image's own version: it changes every week, mostly for tools the suites never meet. The build of
@@ -514,10 +560,19 @@ suite_env() {
   fi
 }
 
+# What it depends on for package $1 alone: the libraries found for it.
+pkg_env() {
+  case "$1" in
+    opus) echo "opus=$OPUS_SYS" ;;
+    zstd) echo "zstd=$ZSTD_FLAGS" ;;
+  esac
+}
+
 passed_key() { # pkg
   (
     cd "$ROOT/packages/$1"
-    cat "$WORK/env.sum"
+    cat "$WORK/env.sum" "$WORK/script"
+    pkg_env "$1"
     find native -type f | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256
   ) | shasum -a 256 | cut -d ' ' -f 1
 }
@@ -542,6 +597,7 @@ reuse_passed() {
   : >"$WORK/keys"
   left=""
   for pkg in $PKGS; do
+    script_for "$pkg" >"$WORK/script" || exit 2
     key="$pkg-$(passed_key "$pkg")"
     if [ -f "$C_SUITE_PASSED/$key" ]; then
       echo "same $pkg: passed before on the same inputs ($(cut -d ' ' -f 3- "$C_SUITE_PASSED/$key"))"
@@ -553,9 +609,24 @@ reuse_passed() {
   PKGS=$left
 }
 
+# Records the pass of package $1 once all its workers have succeeded: whichever ends last does it, so that a run that is
+# cut short, or fails in another package, keeps it.
 record_passed() {
+  if [ -z "${C_SUITE_PASSED:-}" ] || [ -e "$WORK/todo/all" ]; then
+    return 0
+  fi
+  for left in "$WORK/todo/$1".*; do
+    if [ -e "$left" ]; then return 0; fi
+  done
   while read -r key; do
-    echo "$key $(date +%s) run ${GITHUB_RUN_ID:-local}" >"$C_SUITE_PASSED/$key"
+    case "$key" in
+      "$1"-*)
+        # Whole or not at all: CI may pack the directory while the suite still runs. The new file is beside it, not in
+        # it, and on the same file system.
+        record=$(mktemp "${C_SUITE_PASSED%/}.XXXXXX")
+        echo "$key $(date +%s) run ${GITHUB_RUN_ID:-local}" >"$record"
+        mv -f "$record" "$C_SUITE_PASSED/$key" ;;
+    esac
   done <"$WORK/keys"
 }
 
@@ -566,52 +637,68 @@ has() {
   esac
 }
 
+# -g1: line tables are all a sanitizer report needs, and take less compile and link time than -g.
 variants() {
-  "$@" tsan -O1 -g -fsanitize=thread
-  "$@" asan -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined
+  "$@" tsan -O1 -g1 -fsanitize=thread
+  "$@" asan -O1 -g1 -fsanitize=address,undefined -fno-sanitize-recover=undefined
   "$@" o2 -O2
 }
 
 T0=$(date +%s)
 rc=0
 pids=""
+# {{{ sqlite
 sql="$WORK/sqlite_link"
+# }}}
+# {{{ opus
 opus="$WORK/opus_link"
+# }}}
 if [ -n "${C_SUITE_PASSED:-}" ]; then
   reuse_passed
 fi
+# {{{ udp
 # The udp test binaries run one at a time (see `run_test`), so their runs form the longest chain of the suite.
 # Build them first: that chain then overlaps the other packages' builds and is not left alone at the end.
 if has udp; then
-  variants submit run_one udp
+  variants submit udp run_one udp
 fi
+# }}}
 # Collect prerequisite PIDs separately so linking never waits for tests.
+# {{{ opus
 if has opus; then
   tests=$pids
   pids=""
   variants opus_units
   for obj in ext bridge test; do
-    submit piece "$opus.$obj" opus_compile "$obj"
+    submit opus piece "$opus.$obj" opus_compile "$obj"
   done
   opus_objs=$pids
   pids=$tests
 fi
+# }}}
+# {{{ sqlite
 if has sqlite; then
-  submit run_one sqlite tsan -O1 -g -fsanitize=thread
+  submit sqlite run_one sqlite tsan -O1 -g1 -fsanitize=thread
 fi
+# }}}
+# {{{ keyring
 # Start the fsync-heavy file backend early so it overlaps later builds.
 if [ "$OS" != Darwin ] && has keyring; then
-  variants submit run_one keyring
+  variants submit keyring run_one keyring
 fi
+# }}}
+# {{{ sqlite
 if has sqlite; then
   tests=$pids
   pids=""
   for obj in copy ext bridge bridge_ext test; do
-    submit piece "$sql.$obj" sqlite_compile "$obj"
+    submit sqlite piece "$sql.$obj" sqlite_compile "$obj"
   done
   sql_objs=$pids
   pids=$tests
 fi
+# }}}
+# {{{ gpu
 if has gpu; then
   if [ "$OS" = Darwin ]; then
     tests=$pids
@@ -619,54 +706,73 @@ if has gpu; then
     variants gpu_objects
     gpu_objs=$pids
     pids=$tests
-    submit gpu_host_only
+    submit gpu gpu_host_only
   else
-    variants submit run_one gpu
-    variants submit gpu_host_gles3_variant
-    submit gpu_host_only_gles3
+    variants submit gpu run_one gpu
+    variants submit gpu gpu_host_gles3_variant
+    submit gpu gpu_host_only_gles3
   fi
 fi
+# }}}
+# {{{ sqlite
 if has sqlite; then
-  submit run_one sqlite asan -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined
-  submit run_one sqlite o2 -O2
+  submit sqlite run_one sqlite asan -O1 -g1 -fsanitize=address,undefined -fno-sanitize-recover=undefined
+  submit sqlite run_one sqlite o2 -O2
   join_jobs "$sql_objs"
   if ! ls "$sql".*.error >/dev/null 2>&1; then
     for mode in embedded external external_sys conflict; do
-      submit piece "$sql.$mode" sqlite_link "$mode"
+      submit sqlite piece "$sql.$mode" sqlite_link "$mode"
     done
   fi
 fi
+# }}}
+# {{{ opus
 if has opus; then
   join_jobs "$opus_objs"
   if ! ls "$opus".*.error >/dev/null 2>&1; then
-    variants submit run_one opus
+    variants submit opus run_one opus
     for mode in external ${OPUS_SYS:+external_sys} conflict; do
-      submit piece "$opus.$mode" opus_link "$mode"
+      submit opus piece "$opus.$mode" opus_link "$mode"
     done
   fi
 fi
+# }}}
+# {{{ gpu
 if [ "$OS" = Darwin ] && has gpu; then
   join_jobs "$gpu_objs"
   variants gpu_tests
 fi
+# }}}
 for pkg in $PKGS; do
   case "$pkg" in
     udp|sqlite|opus|gpu) continue ;;
     keyring) if [ "$OS" != Darwin ]; then continue; fi ;;
   esac
-  variants submit run_one "$pkg"
+  variants submit "$pkg" run_one "$pkg"
 done
 # Compile-only checks can overlap the final native test runs.
 if [ "$OS" = Darwin ]; then
   ios_sdk_compile
 fi
+# Every package has all its workers now, unless there was no iOS SDK to compile them for. (Where a compile failed, its
+# own file stays.)
+if [ ! -e "$WORK/ios_sdk.failed" ]; then
+  rm "$WORK/todo/all"
+  for pkg in $PKGS; do
+    record_passed "$pkg"
+  done
+fi
 join_jobs "$pids"
+# {{{ sqlite
 if has sqlite; then
   summarize "$sql" "sqlite link-modes" "embedded + external (host copy, system) + conflict refused"
 fi
+# }}}
+# {{{ opus
 if has opus; then
   summarize "$opus" "opus link-modes" "embedded (o2) + external (host copy${OPUS_SYS:+, system}) + conflict refused"
 fi
+# }}}
 if [ -n "${ios_count:-}" ]; then
   summarize "$WORK/ios_sdk" "ios-sdk compile" "compiled $ios_count source(s) x 2 iOS SDKs"
 fi
@@ -677,8 +783,5 @@ if ls "$WORK"/*.failed >/dev/null 2>&1; then
     cat "${f%.failed}.log"
   done
   exit 1
-fi
-if [ "$rc" -eq 0 ] && [ -n "${C_SUITE_PASSED:-}" ]; then
-  record_passed
 fi
 exit "$rc"

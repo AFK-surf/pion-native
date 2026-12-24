@@ -86,15 +86,14 @@ fn run_example() -> Result[Int64, sqlite::SqliteError] {
 | Mode | How | Who provides `sqlite3_*` |
 | --- | --- | --- |
 | embedded (default) | `[link.android]` and `[link.windows]` as shipped | the amalgamation compiled into the package |
-| external | add `-DPION_SQLITE_EXTERNAL` to the flags of both C sources (a host build that compiles `native/*.c` itself, or a fork of the manifest) | the host process (e.g. a binary that already links its own SQLite); `pion_sqlite_amalgamation.c` then defines no symbol, and `pion_sqlite.c` still compiles against `vendor/sqlite3.h` and refuses to open a connection when the provided library is older than 3.37.0 or built with `SQLITE_THREADSAFE=0` |
+| external | `[link.dep.sqlite]` `cc_flags = ["-DPION_SQLITE_EXTERNAL"]` in the consumer's `pion.toml`; a host build that compiles `native/*.c` itself passes the define to both C sources | the host process (e.g. a binary that already links its own SQLite); `pion_sqlite_amalgamation.c` then defines no symbol, and `pion_sqlite.c` still compiles against `vendor/sqlite3.h` and refuses to open a connection when the provided library is older than 3.37.0 or built with `SQLITE_THREADSAFE=0` |
 
 Two copies in one process would collide at link time (duplicate `sqlite3_*`) or, if one were
 hidden, keep two lock tables for one file. `scripts/c-suite.sh` checks the three cases on every
 CI host: embedded (the amalgamation is the only copy, no `-lsqlite3`), external (the
 amalgamation unit has no `sqlite3_*` symbol; the C tests pass against a host-provided copy and
-against the system library) and conflict (two copies fail to link). A Pion manifest cannot pass
-a define to a dependency's C sources yet, so choosing the external mode from a consumer's
-`pion.toml` needs a `pionc` link-option feature; until then it is a host-build switch.
+against the system library) and conflict (two copies fail to link). A consumer's `pion.toml`
+chooses the external mode with `[link.dep.sqlite]` `cc_flags = ["-DPION_SQLITE_EXTERNAL"]`.
 
 `packages/opus` has libopus 1.6.1 built in (v0.2.0; `native/vendor/`, unmodified) and needs no
 third-party library:
@@ -156,7 +155,7 @@ A host that links its own libopus leaves the built-in one out with `[link.dep.op
 Use one SQLite library per process. A second statically linked copy can keep a separate POSIX
 file lock table, which risks corruption when both copies access the same file.
 
-Android amalgamation support landed in **v0.3.0** (`[link.android]`), **v0.4.0** added the external link mode (`-DPION_SQLITE_EXTERNAL`, see above) for hosts that already export `sqlite3_*`, and **v0.5.1** switched `[link.windows]` to the same bundled amalgamation (with Windows x86_64 CI coverage). Selecting `-DPION_SQLITE_EXTERNAL` from a consumer's `pion.toml` (rather than a host build) is still open.
+Android amalgamation support landed in **v0.3.0** (`[link.android]`), **v0.4.0** added the external link mode (`-DPION_SQLITE_EXTERNAL`, see above) for hosts that already export `sqlite3_*`, and **v0.5.1** switched `[link.windows]` to the same bundled amalgamation (with Windows x86_64 CI coverage).
 
 ## Safety Model
 

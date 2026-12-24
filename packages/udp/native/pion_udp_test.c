@@ -24,7 +24,13 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
+#include <net/if.h>
 #include <sys/resource.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
 #endif
 #include <time.h>
 #include <unistd.h>
@@ -2431,6 +2437,392 @@ static void test_apple_dual_stack_bind_concurrent(void) {
 }
 #endif
 
+#if defined(_WIN32)
+#define TEST_EADDRINUSE WSAEADDRINUSE
+#define TEST_EBADF WSAEBADF
+#define TEST_ENOTSOCK WSAENOTSOCK
+static int is_mcast_env_unavailable(int32_t rc) {
+    return rc == PION_UDP_E_OS_BASE - WSAENETUNREACH ||
+           rc == PION_UDP_E_OS_BASE - WSAEHOSTUNREACH ||
+           rc == PION_UDP_E_OS_BASE - WSAEADDRNOTAVAIL;
+}
+#else
+#define TEST_EADDRINUSE EADDRINUSE
+#define TEST_EBADF EBADF
+#define TEST_ENOTSOCK ENOTSOCK
+static int is_mcast_env_unavailable(int32_t rc) {
+    return rc == PION_UDP_E_OS_BASE - ENODEV ||
+           rc == PION_UDP_E_OS_BASE - ENETUNREACH ||
+           rc == PION_UDP_E_OS_BASE - EHOSTUNREACH ||
+           rc == PION_UDP_E_OS_BASE - EADDRNOTAVAIL;
+}
+#endif
+
+static int is_v6_unavailable(int32_t rc) {
+#if defined(_WIN32)
+    return rc == PION_UDP_E_OS_BASE - WSAEAFNOSUPPORT ||
+           rc == PION_UDP_E_OS_BASE - WSAEPROTONOSUPPORT ||
+           rc == PION_UDP_E_OS_BASE - WSAEADDRNOTAVAIL;
+#else
+    return rc == PION_UDP_E_OS_BASE - EAFNOSUPPORT ||
+           rc == PION_UDP_E_OS_BASE - EPROTONOSUPPORT ||
+           rc == PION_UDP_E_OS_BASE - EADDRNOTAVAIL;
+#endif
+}
+
+static void check_all_v4_ops(int64_t s, int32_t want, const char *label) {
+    const int64_t group = (int64_t)0xEFFF2A63ULL; // 239.255.42.99
+    CHECK(pion_udp_join_multicast_v4(s, group, V4_LOCALHOST) == want, "%s join_v4", label);
+    CHECK(pion_udp_leave_multicast_v4(s, group, V4_LOCALHOST) == want, "%s leave_v4", label);
+    CHECK(pion_udp_set_multicast_if_v4(s, 0) == want, "%s if_v4", label);
+    CHECK(pion_udp_set_multicast_ttl_v4(s, 1) == want, "%s ttl_v4", label);
+    CHECK(pion_udp_set_multicast_loop_v4(s, 1) == want, "%s loop_v4", label);
+}
+
+static void check_all_v6_ops(int64_t s, int32_t want, const char *label) {
+    const int64_t group_hi = (int64_t)0xFF02000000000000ULL; // ff02::1
+    const int64_t group_lo = 1;
+    CHECK(pion_udp_join_multicast_v6(s, group_hi, group_lo, 0) == want, "%s join_v6", label);
+    CHECK(pion_udp_leave_multicast_v6(s, group_hi, group_lo, 0) == want, "%s leave_v6", label);
+    CHECK(pion_udp_set_multicast_if_v6(s, 0) == want, "%s if_v6", label);
+    CHECK(pion_udp_set_multicast_hops_v6(s, 1) == want, "%s hops_v6", label);
+    CHECK(pion_udp_set_multicast_loop_v6(s, 1) == want, "%s loop_v6", label);
+}
+
+static int64_t bind_multicast_pair(int32_t family, int64_t *out_second, int32_t *out_port) {
+    for (int attempt = 0; attempt < 8; attempt++) {
+        int64_t tmp = pion_udp_bind_multicast(family, 0);
+        if (tmp <= 0) {
+            return tmp;
+        }
+        int32_t port = local_addr(tmp).port;
+        pion_udp_close(tmp);
+        int64_t s1 = pion_udp_bind_multicast(family, port);
+        if (s1 <= 0) {
+            if (s1 == PION_UDP_E_OS_BASE - TEST_EADDRINUSE) {
+                continue;
+            }
+            return s1;
+        }
+        int64_t s2 = pion_udp_bind_multicast(family, port);
+        if (s2 <= 0) {
+            pion_udp_close(s1);
+            if (s2 == PION_UDP_E_OS_BASE - TEST_EADDRINUSE) {
+                continue;
+            }
+            return s2;
+        }
+        *out_second = s2;
+        *out_port = port;
+        return s1;
+    }
+    return PION_UDP_E_OS_BASE - TEST_EADDRINUSE;
+}
+
+static void test_multicast_bind_and_validation(void) {
+    const int64_t group_v4 = (int64_t)0xEFFF2A63ULL; // 239.255.42.99
+    const int64_t group_v6_hi = (int64_t)0xFF02000000000000ULL;
+    const int64_t group_v6_lo = 1;
+
+    // 1. Invalid bind parameters.
+    CHECK(pion_udp_bind_multicast(0, 0) == PION_UDP_E_INVALID_INPUT, "family 0");
+    CHECK(pion_udp_bind_multicast(5, 0) == PION_UDP_E_INVALID_INPUT, "family 5");
+    CHECK(pion_udp_bind_multicast(-4, 0) == PION_UDP_E_INVALID_INPUT, "family -4");
+    CHECK(pion_udp_bind_multicast(4, -1) == PION_UDP_E_INVALID_INPUT, "port -1");
+    CHECK(pion_udp_bind_multicast(4, 65536) == PION_UDP_E_INVALID_INPUT, "port 65536");
+    CHECK(pion_udp_bind_multicast(6, 70000) == PION_UDP_E_INVALID_INPUT, "v6 port 70000");
+
+    // 2. IPv4 shared-port dual bind + unicast exclusivity invariant.
+    int64_t r2 = 0;
+    int32_t mport = 0;
+    int64_t r1 = bind_multicast_pair(4, &r2, &mport);
+    CHECK(r1 > 0 && r2 > 0, "v4 multicast dual bind failed: %lld / %lld", (long long)r1, (long long)r2);
+    addr_t a1 = local_addr(r1);
+    addr_t a2 = local_addr(r2);
+    CHECK(a1.family == 4 && a1.hi == 0 && a1.lo == 0 && a1.port == mport, "r1 addr");
+    CHECK(a2.family == 4 && a2.hi == 0 && a2.lo == 0 && a2.port == mport, "r2 addr");
+    printf("note multicast_dual_bind_v4: ok port=%d\n", mport);
+
+    // Unicast bind remains exclusive on its own port and on a multicast-held port.
+    int64_t u1 = pion_udp_bind(4, 0, 0, 0, 0, -1);
+    CHECK(u1 > 0, "unicast bind failed");
+    int32_t uport = local_addr(u1).port;
+    CHECK(pion_udp_bind(4, 0, 0, uport, 0, -1) == PION_UDP_E_OS_BASE - TEST_EADDRINUSE,
+          "unicast duplicate port must return EADDRINUSE");
+    CHECK(pion_udp_bind(4, 0, 0, mport, 0, -1) == PION_UDP_E_OS_BASE - TEST_EADDRINUSE,
+          "unicast bind on multicast port must return EADDRINUSE");
+    pion_udp_close(u1);
+
+    // 3. Cross-family and scalar validation on IPv4 socket.
+    check_all_v6_ops(r1, PION_UDP_E_INVALID_INPUT, "v4 socket rejects");
+
+    CHECK(pion_udp_join_multicast_v4(r1, V4_LOCALHOST, 0) == PION_UDP_E_INVALID_INPUT, "127.0.0.1");
+    CHECK(pion_udp_join_multicast_v4(r1, (int64_t)0xDFFFFFFFULL, 0) == PION_UDP_E_INVALID_INPUT, "223.255.255.255");
+    CHECK(pion_udp_join_multicast_v4(r1, (int64_t)0xF0000001ULL, 0) == PION_UDP_E_INVALID_INPUT, "240.0.0.1");
+    CHECK(pion_udp_join_multicast_v4(r1, ((int64_t)1 << 32) | group_v4, 0) == PION_UDP_E_INVALID_INPUT,
+          "high bits group_lo");
+    CHECK(pion_udp_join_multicast_v4(r1, -1, 0) == PION_UDP_E_INVALID_INPUT, "negative group_lo");
+    CHECK(pion_udp_join_multicast_v4(r1, group_v4, ((int64_t)1 << 32) | V4_LOCALHOST) == PION_UDP_E_INVALID_INPUT,
+          "high bits iface_lo");
+    CHECK(pion_udp_leave_multicast_v4(r1, V4_LOCALHOST, 0) == PION_UDP_E_INVALID_INPUT, "leave non-mcast");
+    CHECK(pion_udp_set_multicast_if_v4(r1, ((int64_t)1 << 32) | V4_LOCALHOST) == PION_UDP_E_INVALID_INPUT,
+          "if high bits");
+    CHECK(pion_udp_set_multicast_if_v4(r1, -1) == PION_UDP_E_INVALID_INPUT, "if negative");
+
+    CHECK(pion_udp_set_multicast_ttl_v4(r1, -1) == PION_UDP_E_INVALID_INPUT, "ttl -1");
+    CHECK(pion_udp_set_multicast_ttl_v4(r1, 256) == PION_UDP_E_INVALID_INPUT, "ttl 256");
+    CHECK(pion_udp_set_multicast_loop_v4(r1, -1) == PION_UDP_E_INVALID_INPUT, "loop -1");
+    CHECK(pion_udp_set_multicast_loop_v4(r1, 2) == PION_UDP_E_INVALID_INPUT, "loop 2");
+
+    CHECK(pion_udp_set_multicast_ttl_v4(r1, 0) == 0, "ttl 0");
+    CHECK(pion_udp_set_multicast_ttl_v4(r1, 1) == 0, "ttl 1");
+    CHECK(pion_udp_set_multicast_ttl_v4(r1, 255) == 0, "ttl 255");
+    CHECK(pion_udp_set_multicast_loop_v4(r1, 0) == 0, "loop 0");
+    CHECK(pion_udp_set_multicast_loop_v4(r1, 1) == 0, "loop 1");
+    CHECK(pion_udp_set_multicast_if_v4(r1, 0) == 0, "if 0");
+    CHECK(pion_udp_set_multicast_if_v4(r1, V4_LOCALHOST) == 0, "if 127.0.0.1");
+
+    // 4. Loopback IPv4 multicast send/recv check (gracefully skipped only if host lacks multicast
+    // route/device; EINVAL is never ignored). Set loop=1 on both sockets because Windows applies
+    // IP_MULTICAST_LOOP on the receiver while POSIX applies it on the sender.
+    CHECK(pion_udp_set_multicast_if_v4(r2, V4_LOCALHOST) == 0, "r2 if");
+    CHECK(pion_udp_set_multicast_ttl_v4(r1, 1) == 0, "r1 ttl");
+    CHECK(pion_udp_set_multicast_loop_v4(r1, 1) == 0, "r1 loop");
+    CHECK(pion_udp_set_multicast_loop_v4(r2, 1) == 0, "r2 loop");
+    int32_t j1 = pion_udp_join_multicast_v4(r1, group_v4, V4_LOCALHOST);
+    int32_t j2 = j1 == 0 ? pion_udp_join_multicast_v4(r2, group_v4, V4_LOCALHOST) : j1;
+    if (is_mcast_env_unavailable(j1) || is_mcast_env_unavailable(j2)) {
+        printf("note multicast_loopback_v4: skipped join j1=%d j2=%d\n", j1, j2);
+        if (j1 == 0) {
+            CHECK(pion_udp_leave_multicast_v4(r1, group_v4, V4_LOCALHOST) == 0, "leave r1");
+        }
+    } else {
+        CHECK(j1 == 0 && j2 == 0, "join v4 failed: j1=%d j2=%d", j1, j2);
+        const uint8_t payload[] = "mcast-v4";
+        int32_t src = pion_udp_send(r1, 4, 0, group_v4, mport, 0, -1, 0, 0, 0, 0, -1, payload, 8);
+        if (is_mcast_env_unavailable(src)) {
+            printf("note multicast_loopback_v4: skipped send rc=%d\n", src);
+        } else {
+            CHECK(src == 0, "multicast send failed: %d", src);
+            int got[2] = {0, 0};
+            int64_t socks[2] = {r1, r2};
+            int64_t deadline = pion_udp_monotonic_ns() + 1500LL * 1000000LL;
+            while (!(got[0] && got[1])) {
+                int64_t now = pion_udp_monotonic_ns();
+                if (now >= deadline) {
+                    break;
+                }
+                int32_t wait_ms = (int32_t)((deadline - now + 999999LL) / 1000000LL);
+                if (wait_ms > 100) {
+                    wait_ms = 100;
+                }
+                int progressed = 0;
+                for (int i = 0; i < 2; i++) {
+                    if (got[i]) {
+                        continue;
+                    }
+                    int32_t ready = pion_udp_poll(socks[i], 1, wait_ms);
+                    CHECK(ready >= 0, "mcast poll rc=%d", ready);
+                    if (ready > 0) {
+                        uint8_t buf[64];
+                        uint8_t meta_buf[PION_UDP_META_SIZE];
+                        int32_t n = pion_udp_recv(socks[i], buf, (int64_t)sizeof(buf), (int64_t)sizeof(buf), 1, meta_buf);
+                        if (n == PION_UDP_E_WOULD_BLOCK) {
+                            continue;
+                        }
+                        CHECK(n == 1, "mcast recv %d returned %d", i, n);
+                        meta_t m = read_meta(meta_buf);
+                        CHECK(m.len == 8 && memcmp(buf, payload, 8) == 0, "mcast payload mismatch on %d", i);
+                        got[i] = 1;
+                        progressed = 1;
+                    }
+                }
+                if (!progressed && !(got[0] && got[1])) {
+                    sched_yield();
+                }
+            }
+            CHECK(got[0] && got[1], "expected 2/2 multicast loopback delivery, got r1=%d r2=%d", got[0], got[1]);
+            printf("note multicast_loopback_v4: delivered=2/2 port=%d\n", mport);
+        }
+        CHECK(pion_udp_leave_multicast_v4(r1, group_v4, V4_LOCALHOST) == 0, "leave r1");
+        CHECK(pion_udp_leave_multicast_v4(r2, group_v4, V4_LOCALHOST) == 0, "leave r2");
+    }
+
+    // 5. Closed handle returns BAD_HANDLE for all 10 calls.
+    pion_udp_close(r2);
+    check_all_v4_ops(r2, PION_UDP_E_BAD_HANDLE, "closed socket");
+    check_all_v6_ops(r2, PION_UDP_E_BAD_HANDLE, "closed socket");
+    pion_udp_close(r1);
+
+    // 6. IPv6 bind (mandatory IPV6_V6ONLY = 1), dual bind, cross-family and scalar validation.
+    int64_t v6_2 = 0;
+    int32_t v6_port = 0;
+    int64_t v6_1 = bind_multicast_pair(6, &v6_2, &v6_port);
+    if (v6_1 <= 0 && is_v6_unavailable((int32_t)v6_1)) {
+        printf("note multicast_dual_bind_v6: skipped unavailable rc=%lld\n", (long long)v6_1);
+    } else {
+        CHECK(v6_1 > 0 && v6_2 > 0, "v6 multicast dual bind failed: %lld / %lld", (long long)v6_1, (long long)v6_2);
+        CHECK(pion_udp_only_v6(v6_1) == 1, "v6_1 must enforce IPV6_V6ONLY=1");
+        CHECK(pion_udp_only_v6(v6_2) == 1, "v6_2 must enforce IPV6_V6ONLY=1");
+        addr_t av6 = local_addr(v6_1);
+        CHECK(av6.family == 6 && av6.hi == 0 && av6.lo == 0 && av6.port == v6_port, "v6_1 addr");
+        printf("note multicast_dual_bind_v6: ok port=%d only_v6=1\n", v6_port);
+
+        check_all_v4_ops(v6_1, PION_UDP_E_INVALID_INPUT, "v6 socket rejects");
+        CHECK(pion_udp_join_multicast_v6(v6_1, 0, 1, 0) == PION_UDP_E_INVALID_INPUT, "::1");
+        CHECK(pion_udp_join_multicast_v6(v6_1, (int64_t)0xFE80000000000000ULL, 1, 0) == PION_UDP_E_INVALID_INPUT,
+              "fe80::1");
+        CHECK(pion_udp_join_multicast_v6(v6_1, 0, 0, 0) == PION_UDP_E_INVALID_INPUT, "::");
+        CHECK(pion_udp_leave_multicast_v6(
+                  v6_1,
+                  (int64_t)((uint64_t)group_v6_hi & ~(0xFFULL << 56)),
+                  group_v6_lo,
+                  0) == PION_UDP_E_INVALID_INPUT,
+              "leave non-mcast v6");
+        CHECK(pion_udp_set_multicast_hops_v6(v6_1, -1) == PION_UDP_E_INVALID_INPUT, "hops -1");
+        CHECK(pion_udp_set_multicast_hops_v6(v6_1, 256) == PION_UDP_E_INVALID_INPUT, "hops 256");
+        CHECK(pion_udp_set_multicast_loop_v6(v6_1, -1) == PION_UDP_E_INVALID_INPUT, "v6 loop -1");
+        CHECK(pion_udp_set_multicast_loop_v6(v6_1, 2) == PION_UDP_E_INVALID_INPUT, "v6 loop 2");
+
+        CHECK(pion_udp_set_multicast_hops_v6(v6_1, 0) == 0, "hops 0");
+        CHECK(pion_udp_set_multicast_hops_v6(v6_1, 1) == 0, "hops 1");
+        CHECK(pion_udp_set_multicast_hops_v6(v6_1, 255) == 0, "hops 255");
+        CHECK(pion_udp_set_multicast_loop_v6(v6_1, 0) == 0, "v6 loop 0");
+        CHECK(pion_udp_set_multicast_loop_v6(v6_1, 1) == 0, "v6 loop 1");
+        int32_t if0_rc = pion_udp_set_multicast_if_v6(v6_1, 0);
+        unsigned int join_idx = 0;
+#if defined(__APPLE__)
+        // Darwin/XNU rejects interface index 0 on IPV6_MULTICAST_IF with EINVAL.
+        CHECK(if0_rc == 0 || if0_rc == PION_UDP_E_OS_BASE - EINVAL, "v6 if 0 rc=%d", if0_rc);
+        unsigned int lo_idx = if_nametoindex("lo0");
+        if (lo_idx != 0) {
+            CHECK(pion_udp_set_multicast_if_v6(v6_1, lo_idx) == 0, "v6 if lo0 (%u)", lo_idx);
+            join_idx = lo_idx;
+        }
+        printf("note multicast_if_v6: idx0_rc=%d lo0_idx=%u\n", if0_rc, lo_idx);
+#else
+        CHECK(if0_rc == 0, "v6 if 0 rc=%d", if0_rc);
+#if !defined(_WIN32)
+        unsigned int lo_idx = if_nametoindex("lo");
+        if (lo_idx != 0) {
+            CHECK(pion_udp_set_multicast_if_v6(v6_1, lo_idx) == 0, "v6 if lo (%u)", lo_idx);
+            join_idx = lo_idx;
+        }
+        printf("note multicast_if_v6: idx0_rc=%d lo_idx=%u\n", if0_rc, lo_idx);
+#else
+        printf("note multicast_if_v6: idx0_rc=%d\n", if0_rc);
+#endif
+#endif
+
+        // Exercise legal IPv6 join/leave on a link-local test group (ff02::4299).
+        const int64_t test_v6_group_lo = 0x4299;
+        int32_t j6 = pion_udp_join_multicast_v6(v6_1, group_v6_hi, test_v6_group_lo, join_idx);
+        if (is_mcast_env_unavailable(j6)) {
+            printf("note multicast_join_v6: skipped rc=%d if_index=%u\n", j6, join_idx);
+        } else {
+            CHECK(j6 == 0, "join_multicast_v6 failed: rc=%d if_index=%u", j6, join_idx);
+            int32_t l6 = pion_udp_leave_multicast_v6(v6_1, group_v6_hi, test_v6_group_lo, join_idx);
+            CHECK(l6 == 0, "leave_multicast_v6 failed: rc=%d if_index=%u", l6, join_idx);
+            printf("note multicast_join_v6: ok if_index=%u\n", join_idx);
+        }
+
+        pion_udp_close(v6_1);
+        pion_udp_close(v6_2);
+    }
+}
+
+typedef struct mcast_race_shared {
+    volatile int64_t sock;
+    volatile int stop;
+    volatile int ready;
+    volatile int32_t port;
+} mcast_race_shared_t;
+
+typedef struct mcast_race_ctx {
+    mcast_race_shared_t *shared;
+    int64_t ops;
+    int id;
+} mcast_race_ctx_t;
+
+static void *mcast_race_worker(void *raw) {
+    mcast_race_ctx_t *ctx = (mcast_race_ctx_t *)raw;
+    mcast_race_shared_t *sh = ctx->shared;
+    const int64_t group = (int64_t)0xEFFF2A63ULL;
+    const uint8_t msg[] = "r";
+    __atomic_fetch_add(&sh->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&sh->stop, __ATOMIC_ACQUIRE)) {
+        int64_t s = __atomic_load_n(&sh->sock, __ATOMIC_ACQUIRE);
+        if (s <= 0) {
+            sched_yield();
+            continue;
+        }
+        int32_t port = __atomic_load_n(&sh->port, __ATOMIC_ACQUIRE);
+        int32_t rc = 0;
+        switch (ctx->id % 5) {
+        case 0:
+            rc = pion_udp_join_multicast_v4(s, group, V4_LOCALHOST);
+            break;
+        case 1:
+            rc = pion_udp_leave_multicast_v4(s, group, V4_LOCALHOST);
+            break;
+        case 2:
+            rc = pion_udp_set_multicast_ttl_v4(s, 1);
+            break;
+        case 3:
+            rc = pion_udp_set_multicast_loop_v4(s, 0);
+            break;
+        default:
+            rc = pion_udp_send(s, 4, 0, group, port, 0, -1, 0, 0, 0, 0, -1, msg, 1);
+            break;
+        }
+        ctx->ops++;
+        CHECK(rc != PION_UDP_E_OS_BASE - TEST_EBADF && rc != PION_UDP_E_OS_BASE - TEST_ENOTSOCK,
+              "unexpected fd-reuse/close race rc=%d (worker=%d)", rc, ctx->id);
+        CHECK(rc == 0 || rc == PION_UDP_E_BAD_HANDLE || rc == PION_UDP_E_WOULD_BLOCK || rc <= PION_UDP_E_OS_BASE,
+              "unexpected mcast race rc=%d (worker=%d)", rc, ctx->id);
+    }
+    return NULL;
+}
+
+static void test_multicast_concurrent_close(void) {
+    mcast_race_shared_t sh;
+    __atomic_store_n(&sh.sock, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&sh.stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&sh.ready, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&sh.port, 9999, __ATOMIC_RELEASE);
+
+    pthread_t th[5];
+    mcast_race_ctx_t ctxs[5];
+    for (int i = 0; i < 5; i++) {
+        ctxs[i].shared = &sh;
+        ctxs[i].ops = 0;
+        ctxs[i].id = i;
+        CHECK(pthread_create(&th[i], NULL, mcast_race_worker, &ctxs[i]) == 0, "pthread_create %d", i);
+    }
+    while (__atomic_load_n(&sh.ready, __ATOMIC_ACQUIRE) < 5) {
+        sched_yield();
+    }
+    for (int iter = 0; iter < 200; iter++) {
+        int64_t s = pion_udp_bind_multicast(4, 0);
+        CHECK(s > 0, "race bind_multicast failed: %lld", (long long)s);
+        // Pin outgoing traffic to loopback with loop disabled before publishing to workers.
+        CHECK(pion_udp_set_multicast_if_v4(s, V4_LOCALHOST) == 0, "race set_if failed");
+        CHECK(pion_udp_set_multicast_loop_v4(s, 0) == 0, "race set_loop failed");
+        __atomic_store_n(&sh.port, local_addr(s).port, __ATOMIC_RELEASE);
+        __atomic_store_n(&sh.sock, s, __ATOMIC_RELEASE);
+        for (int y = 0; y < 8; y++) {
+            sched_yield();
+        }
+        __atomic_store_n(&sh.sock, 0, __ATOMIC_RELEASE);
+        CHECK(pion_udp_close(s) == 0, "race close failed");
+    }
+    __atomic_store_n(&sh.stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 5; i++) {
+        pthread_join(th[i], NULL);
+        CHECK(ctxs[i].ops > 0, "race worker %d executed 0 operations", i);
+    }
+}
+
 // A test that hangs fails by name instead of holding up the suite.
 enum { TEST_LIMIT_S = 60 };
 static const char *g_running = "";      // atomic
@@ -2504,6 +2896,8 @@ int main(int argc, char **argv) {
         {"poller_shared_socket", test_poller_shared_socket},
         {"poller_stress", test_poller_stress},
         {"try_set_dscp", test_try_set_dscp},
+        {"multicast_bind_and_validation", test_multicast_bind_and_validation},
+        {"multicast_concurrent_close", test_multicast_concurrent_close},
     };
     size_t n = sizeof(tests) / sizeof(tests[0]);
     const char *prefix = argc > 1 ? argv[1] : "";

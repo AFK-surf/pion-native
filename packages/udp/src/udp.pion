@@ -14,6 +14,27 @@ extern "C" fn pion_udp_bind(
   scope_id : Int,
   v6only : Int,
 ) -> Int64
+extern "C" fn pion_udp_bind_multicast(family : Int, port : Int) -> Int64
+extern "C" fn pion_udp_join_multicast_v4(sock : Int64, group_lo : Int64, iface_lo : Int64) -> Int
+extern "C" fn pion_udp_leave_multicast_v4(sock : Int64, group_lo : Int64, iface_lo : Int64) -> Int
+extern "C" fn pion_udp_join_multicast_v6(
+  sock : Int64,
+  group_hi : Int64,
+  group_lo : Int64,
+  if_index : Int,
+) -> Int
+extern "C" fn pion_udp_leave_multicast_v6(
+  sock : Int64,
+  group_hi : Int64,
+  group_lo : Int64,
+  if_index : Int,
+) -> Int
+extern "C" fn pion_udp_set_multicast_if_v4(sock : Int64, iface_lo : Int64) -> Int
+extern "C" fn pion_udp_set_multicast_ttl_v4(sock : Int64, ttl : Int) -> Int
+extern "C" fn pion_udp_set_multicast_loop_v4(sock : Int64, enable : Int) -> Int
+extern "C" fn pion_udp_set_multicast_if_v6(sock : Int64, if_index : Int) -> Int
+extern "C" fn pion_udp_set_multicast_hops_v6(sock : Int64, hops : Int) -> Int
+extern "C" fn pion_udp_set_multicast_loop_v6(sock : Int64, enable : Int) -> Int
 extern "C" fn pion_udp_close(sock : Int64) -> Int
 extern "C" fn pion_udp_local_addr(sock : Int64, out : Ptr) -> Int
 extern "C" fn pion_udp_connect(
@@ -998,6 +1019,111 @@ pub fn UdpSocket::bind(addr : SocketAddr, v6only? : Bool) -> Result[UdpSocket, U
     return Err(error_from_status(h.to_int()))
   }
   Ok(UdpSocket::{ handle: h })
+}
+
+/// Binds a shared-port IPv4 multicast UDP socket on `0.0.0.0:port`.
+/// Sets `SO_REUSEADDR` (and `SO_REUSEPORT` on POSIX systems that define it). Unicast
+/// `UdpSocket::bind` stays exclusive.
+pub fn UdpSocket::bind_multicast_v4(port : Int) -> Result[UdpSocket, UdpError] {
+  let h = pion_udp_bind_multicast(4, port)
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(UdpSocket::{ handle: h })
+}
+
+/// Binds a shared-port IPv6-only multicast UDP socket on `[::]:port` (`IPV6_V6ONLY = 1`).
+/// Sets `SO_REUSEADDR` (and `SO_REUSEPORT` on POSIX systems that define it). Unicast
+/// `UdpSocket::bind` stays exclusive.
+pub fn UdpSocket::bind_multicast_v6(port : Int) -> Result[UdpSocket, UdpError] {
+  let h = pion_udp_bind_multicast(6, port)
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(UdpSocket::{ handle: h })
+}
+
+/// Joins an IPv4 multicast `group` (`224.0.0.0/4`) on interface `iface` (`0.0.0.0` picks the
+/// system default). Returns `Err(InvalidInput)` for IPv6 addresses or an IPv6 socket.
+pub fn UdpSocket::join_multicast_v4(self : UdpSocket, group : IpAddr, iface : IpAddr) -> Result[Unit, UdpError] {
+  match (group, iface) {
+    (V4(g), V4(i)) => status_unit(pion_udp_join_multicast_v4(self.handle, g, i))
+    _ => Err(UdpError::InvalidInput)
+  }
+}
+
+/// Leaves an IPv4 multicast `group` (`224.0.0.0/4`) on interface `iface`.
+pub fn UdpSocket::leave_multicast_v4(self : UdpSocket, group : IpAddr, iface : IpAddr) -> Result[Unit, UdpError] {
+  match (group, iface) {
+    (V4(g), V4(i)) => status_unit(pion_udp_leave_multicast_v4(self.handle, g, i))
+    _ => Err(UdpError::InvalidInput)
+  }
+}
+
+/// Joins an IPv6 multicast `group` (`ff00::/8`) on interface index `if_index` (0 picks the
+/// system default). Returns `Err(InvalidInput)` for IPv4 addresses, negative `if_index`, or an
+/// IPv4 socket.
+pub fn UdpSocket::join_multicast_v6(self : UdpSocket, group : IpAddr, if_index : Int) -> Result[Unit, UdpError] {
+  if if_index < 0 {
+    return Err(UdpError::InvalidInput)
+  }
+  match group {
+    V6(hi, lo) => status_unit(pion_udp_join_multicast_v6(self.handle, hi, lo, if_index))
+    V4(_) => Err(UdpError::InvalidInput)
+  }
+}
+
+/// Leaves an IPv6 multicast `group` (`ff00::/8`) on interface index `if_index`.
+/// Note: on Darwin/XNU, leaving a link-local group (`ff02::/16`) with `if_index == 0` fails with
+/// `EADDRNOTAVAIL`; pass the concrete interface index used to join.
+pub fn UdpSocket::leave_multicast_v6(self : UdpSocket, group : IpAddr, if_index : Int) -> Result[Unit, UdpError] {
+  if if_index < 0 {
+    return Err(UdpError::InvalidInput)
+  }
+  match group {
+    V6(hi, lo) => status_unit(pion_udp_leave_multicast_v6(self.handle, hi, lo, if_index))
+    V4(_) => Err(UdpError::InvalidInput)
+  }
+}
+
+/// Selects the outgoing interface for IPv4 multicast traffic (`0.0.0.0` picks the default).
+pub fn UdpSocket::set_multicast_if_v4(self : UdpSocket, iface : IpAddr) -> Result[Unit, UdpError] {
+  match iface {
+    V4(i) => status_unit(pion_udp_set_multicast_if_v4(self.handle, i))
+    V6(_, _) => Err(UdpError::InvalidInput)
+  }
+}
+
+/// Sets the IPv4 multicast TTL (`0..=255`).
+pub fn UdpSocket::set_multicast_ttl_v4(self : UdpSocket, ttl : Int) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_set_multicast_ttl_v4(self.handle, ttl))
+}
+
+/// Enables or disables loopback of outgoing IPv4 multicast packets.
+/// Note: on Windows `IP_MULTICAST_LOOP` controls the receiving socket, whereas on POSIX it
+/// controls the sending socket.
+pub fn UdpSocket::set_multicast_loop_v4(self : UdpSocket, enable : Bool) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_set_multicast_loop_v4(self.handle, if enable { 1 } else { 0 }))
+}
+
+/// Selects the outgoing interface index for IPv6 multicast traffic (0 picks the default).
+/// Note: Darwin/XNU rejects `if_index == 0` with `EINVAL`; pass an explicit interface index or
+/// omit this call to keep the default route.
+pub fn UdpSocket::set_multicast_if_v6(self : UdpSocket, if_index : Int) -> Result[Unit, UdpError] {
+  if if_index < 0 {
+    return Err(UdpError::InvalidInput)
+  }
+  status_unit(pion_udp_set_multicast_if_v6(self.handle, if_index))
+}
+
+/// Sets the IPv6 multicast hop limit (`0..=255`).
+pub fn UdpSocket::set_multicast_hops_v6(self : UdpSocket, hops : Int) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_set_multicast_hops_v6(self.handle, hops))
+}
+
+/// Enables or disables loopback of outgoing IPv6 multicast packets.
+pub fn UdpSocket::set_multicast_loop_v6(self : UdpSocket, enable : Bool) -> Result[Unit, UdpError] {
+  status_unit(pion_udp_set_multicast_loop_v6(self.handle, if enable { 1 } else { 0 }))
 }
 
 /// Closes the socket after in-flight operations on other threads finish; pending `poll_*` calls

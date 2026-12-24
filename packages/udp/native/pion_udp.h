@@ -64,7 +64,30 @@ int64_t pion_udp_bind(
     int32_t port,
     uint32_t scope_id,
     int32_t v6only);
+// Binds a shared-port multicast UDP socket on `0.0.0.0:port` (`family == 4`) or `[::]:port`
+// (`family == 6`, forcing `IPV6_V6ONLY = 1`). Sets `SO_REUSEADDR = 1`, and `SO_REUSEPORT = 1` on
+// POSIX systems that define it (never on Windows). Unicast `pion_udp_bind` stays exclusive.
+int64_t pion_udp_bind_multicast(int32_t family, int32_t port);
 int32_t pion_udp_close(int64_t sock);
+
+// Multicast membership and transmission options. Every call validates arguments before pinning
+// the socket, enforces the bound socket family (`AF_INET` for `*_v4`, `AF_INET6` for `*_v6`),
+// executes without holding the handle table lock, and leaves socket state untouched on error.
+// IPv4 addresses require `0 <= lo <= 0xffffffff` and `group_lo` in `224.0.0.0/4`; `iface_lo == 0`
+// selects `INADDR_ANY`. IPv6 groups require `ff00::/8` (`(group_hi >> 56) == 0xff`); `if_index`
+// is in host byte order (0 selects the system default interface on platforms that accept it;
+// Darwin/XNU rejects `if_index == 0` in `IPV6_MULTICAST_IF` with `EINVAL`). `ttl`/`hops` are in
+// `0..=255`; `enable` is `0` or `1`.
+int32_t pion_udp_join_multicast_v4(int64_t sock, int64_t group_lo, int64_t iface_lo);
+int32_t pion_udp_leave_multicast_v4(int64_t sock, int64_t group_lo, int64_t iface_lo);
+int32_t pion_udp_join_multicast_v6(int64_t sock, int64_t group_hi, int64_t group_lo, uint32_t if_index);
+int32_t pion_udp_leave_multicast_v6(int64_t sock, int64_t group_hi, int64_t group_lo, uint32_t if_index);
+int32_t pion_udp_set_multicast_if_v4(int64_t sock, int64_t iface_lo);
+int32_t pion_udp_set_multicast_ttl_v4(int64_t sock, int32_t ttl);
+int32_t pion_udp_set_multicast_loop_v4(int64_t sock, int32_t enable);
+int32_t pion_udp_set_multicast_if_v6(int64_t sock, uint32_t if_index);
+int32_t pion_udp_set_multicast_hops_v6(int64_t sock, int32_t hops);
+int32_t pion_udp_set_multicast_loop_v6(int64_t sock, int32_t enable);
 
 // Writes the bound address as a PION_UDP_ADDR_SIZE record.
 int32_t pion_udp_local_addr(int64_t sock, uint8_t *out);

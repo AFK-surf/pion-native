@@ -147,6 +147,22 @@ fn serve(a : udp::UdpSocket, b : udp::UdpSocket) -> Result[Unit, udp::UdpError] 
   `ppoll`; Apple's systems with `select` below 20 ms, with `poll` in whole milliseconds beyond;
   Windows rounds it up to whole milliseconds, so there a wait takes at least about 1 ms. How late a
   wait ends is up to the system: some virtual machines end every wait below 1 ms after about 1 ms.
+- Shared-port multicast (0.1.7): `UdpSocket::bind_multicast_v4(port)` and
+  `UdpSocket::bind_multicast_v6(port)` bind `0.0.0.0:port` or `[::]:port` (forcing
+  `IPV6_V6ONLY = 1`) with `SO_REUSEADDR = 1` and, on POSIX systems defining it, `SO_REUSEPORT = 1`
+  (never on Windows). Unicast `UdpSocket::bind` stays exclusive and never sets either option.
+  Membership and send options (`join_multicast_v4`, `leave_multicast_v4`, `join_multicast_v6`,
+  `leave_multicast_v6`, `set_multicast_if_v4`, `set_multicast_ttl_v4`, `set_multicast_loop_v4`,
+  `set_multicast_if_v6`, `set_multicast_hops_v6`, `set_multicast_loop_v6`) validate address
+  ranges (`224.0.0.0/4`, `ff00::/8`), numeric bounds (`0..=255` for TTL/hops, `if_index >= 0`), and
+  the bound socket family (`AF_INET` vs `AF_INET6`) under the handle pin without touching socket
+  state on error. Cross-platform `setsockopt` widths follow OS contracts: `IP_MULTICAST_TTL` and
+  `IP_MULTICAST_LOOP` pass `unsigned char` on POSIX and `DWORD` on Windows; `IP_MULTICAST_IF`
+  passes `struct in_addr` (network byte order); `IPV6_MULTICAST_IF` passes `unsigned int` on POSIX
+  and `DWORD` on Windows, both in host byte order (note: Darwin/XNU rejects `if_index == 0` with
+  `EINVAL`, so callers targeting Apple platforms should pass an explicit interface index or omit
+  the call to keep the default route); `IPV6_MULTICAST_HOPS` and `IPV6_MULTICAST_LOOP` pass `int`
+  on POSIX and `DWORD` on Windows.
 - Allocation-free hot-path variants return raw status codes instead of `Result`:
   `recv_status`, `send_to_status`, `send_segments_status`, `poll_status` (`STATUS_WOULD_BLOCK`,
   `UdpError::from_status`).
@@ -184,11 +200,13 @@ fn serve(a : udp::UdpSocket, b : udp::UdpSocket) -> Result[Unit, udp::UdpError] 
   invalid input, table limits, wake before an unlimited wait, one OS poll for a 200 ms idle wait,
   fair turns with room for one event, wake signals that are refused once, for good or lost,
   socket and poller closes ending an unlimited wait, edits during a wait, one socket in several
-  pollers, and a wait / wake / modify / close stress. 46 tests on macOS, 39 on Linux
-  (seven are Apple-only). Windows CI runs the 13 poller tests.
+  pollers, a wait / wake / modify / close stress, and shared-port multicast (bind validation,
+  IPv4/IPv6 dual bind with unicast exclusivity intact, `IPV6_V6ONLY = 1`, cross-family and range
+  rejection, loopback delivery where available, and concurrent close race). 51 tests on macOS, 44 on
+  Linux (seven are Apple-only). Windows CI runs the 18 tests (16 poller + 2 multicast).
   Green under `-O2 -Wall -Wextra -Werror`, ASan + UBSan and TSan on macOS arm64 and Linux x86_64;
   compiles warning-free for iOS, Android (NDK r27), FreeBSD, NetBSD, OpenBSD and Windows (MinGW).
-- `udp_test.pion` (35 tests): the same suite through the Pion API plus address parsing /
+- `udp_test.pion` (36 tests): the same suite through the Pion API plus address parsing /
   formatting, the allocation-free `*_status` API, compile-time `UdpSocket: Send` and `UdpWaker: Send` checks
   (`pionc test` type-checks a `scope` / `spawn` helper) and the `meta` memo: every field of the
   record changed one at a time against a fresh decode (length, stride, source family / address /

@@ -551,7 +551,7 @@ jobs:
           "$TEST_BIN"
           rm -f "$AMAL_OBJ" "$EXT_OBJ" "$BRIDGE_OBJ" "$TEST_BIN"
 
-      - name: Build and run udp poller C11 tests
+      - name: Build and run udp poller & multicast C11 tests
         run: |
           set -euo pipefail
           CC=""
@@ -568,6 +568,7 @@ jobs:
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -static -DPION_UDP_TESTING \
             packages/udp/native/pion_udp.c packages/udp/native/pion_udp_test.c -lws2_32 -lpthread -o "$BIN"
           "$BIN" poller
+          "$BIN" multicast
           rm -f "$BIN"
 
       - name: Clean worktree

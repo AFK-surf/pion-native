@@ -1916,21 +1916,7 @@ static int apple_bind_dual_stack_ephemeral(int fd, const struct sockaddr_storage
 }
 #endif
 
-int64_t pion_udp_bind(
-    int32_t family,
-    int64_t ip_hi,
-    int64_t ip_lo,
-    int32_t port,
-    uint32_t scope_id,
-    int32_t v6only) {
-    struct sockaddr_storage ss;
-    socklen_t ss_len = 0;
-    if (!make_sockaddr(family, ip_hi, ip_lo, port, scope_id, &ss, &ss_len)) {
-        return PION_UDP_E_BAD_ADDRESS;
-    }
-    if (v6only < -1 || v6only > 1 || (v6only != -1 && family != 6)) {
-        return PION_UDP_E_INVALID_INPUT;
-    }
+static int32_t create_udp_socket(int32_t family, pion_udp_fd_t *out_fd) {
 #if defined(_WIN32)
     InitOnceExecuteOnce(&g_wsa_once, pion_udp_wsa_init, NULL, NULL);
     SOCKET fd = WSASocketW(family == 4 ? AF_INET : AF_INET6, SOCK_DGRAM, IPPROTO_UDP, NULL, 0,
@@ -1967,37 +1953,11 @@ int64_t pion_udp_bind(
     (void)set_opt_int(fd, SOL_SOCKET, SO_NOSIGPIPE, 1);
 #endif
 #endif
-    if (v6only != -1) {
-        int e = set_opt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, v6only);
-        if (e != 0) {
-            close_fd(fd);
-            return os_status(e);
-        }
-    }
-    int bind_rc;
-#if defined(__APPLE__)
-    int dual_stack_ephemeral = 0;
-    if (family == 6 && port == 0 && ip_hi == 0 && ip_lo == 0 && scope_id == 0) {
-        if (v6only == 0) {
-            dual_stack_ephemeral = 1;
-        } else if (v6only == -1) {
-            int opt = 1;
-            if (get_opt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt) == 0 && opt == 0) {
-                dual_stack_ephemeral = 1;
-            }
-        }
-    }
-    bind_rc = dual_stack_ephemeral
-                  ? apple_bind_dual_stack_ephemeral(fd, &ss, ss_len)
-                  : bind(fd, (const struct sockaddr *)&ss, ss_len);
-#else
-    bind_rc = bind(fd, (const struct sockaddr *)&ss, ss_len);
-#endif
-    if (bind_rc != 0) {
-        int e = last_error();
-        close_fd(fd);
-        return os_status(e);
-    }
+    *out_fd = fd;
+    return 0;
+}
+
+static int64_t publish_socket(pion_udp_fd_t fd) {
     pion_udp_slot_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     int32_t rc = configure_socket(fd, &cfg);
@@ -2039,6 +1999,327 @@ int64_t pion_udp_bind(
         close_fd(fd);
     }
     return handle;
+}
+
+int64_t pion_udp_bind(
+    int32_t family,
+    int64_t ip_hi,
+    int64_t ip_lo,
+    int32_t port,
+    uint32_t scope_id,
+    int32_t v6only) {
+    struct sockaddr_storage ss;
+    socklen_t ss_len = 0;
+    if (!make_sockaddr(family, ip_hi, ip_lo, port, scope_id, &ss, &ss_len)) {
+        return PION_UDP_E_BAD_ADDRESS;
+    }
+    if (v6only < -1 || v6only > 1 || (v6only != -1 && family != 6)) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    pion_udp_fd_t fd = PION_UDP_BAD_FD;
+    int32_t create_rc = create_udp_socket(family, &fd);
+    if (create_rc != 0) {
+        return create_rc;
+    }
+    if (v6only != -1) {
+        int e = set_opt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, v6only);
+        if (e != 0) {
+            close_fd(fd);
+            return os_status(e);
+        }
+    }
+    int bind_rc;
+#if defined(__APPLE__)
+    int dual_stack_ephemeral = 0;
+    if (family == 6 && port == 0 && ip_hi == 0 && ip_lo == 0 && scope_id == 0) {
+        if (v6only == 0) {
+            dual_stack_ephemeral = 1;
+        } else if (v6only == -1) {
+            int opt = 1;
+            if (get_opt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt) == 0 && opt == 0) {
+                dual_stack_ephemeral = 1;
+            }
+        }
+    }
+    bind_rc = dual_stack_ephemeral
+                  ? apple_bind_dual_stack_ephemeral(fd, &ss, ss_len)
+                  : bind(fd, (const struct sockaddr *)&ss, ss_len);
+#else
+    bind_rc = bind(fd, (const struct sockaddr *)&ss, ss_len);
+#endif
+    if (bind_rc != 0) {
+        int e = last_error();
+        close_fd(fd);
+        return os_status(e);
+    }
+    return publish_socket(fd);
+}
+
+int64_t pion_udp_bind_multicast(int32_t family, int32_t port) {
+    if ((family != 4 && family != 6) || port < 0 || port > 65535) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    struct sockaddr_storage ss;
+    socklen_t ss_len = 0;
+    if (!make_sockaddr(family, 0, 0, port, 0, &ss, &ss_len)) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    pion_udp_fd_t fd = PION_UDP_BAD_FD;
+    int32_t create_rc = create_udp_socket(family, &fd);
+    if (create_rc != 0) {
+        return create_rc;
+    }
+    int e = 0;
+    if (family == 6) {
+        // Force IPv6-only so multicast sockets never collide with IPv4 binds or enter Apple's
+        // dual-stack ephemeral reservation path.
+        e = set_opt_int(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1);
+        if (e != 0) {
+            close_fd(fd);
+            return os_status(e);
+        }
+    }
+    e = set_opt_int(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+    if (e != 0) {
+        close_fd(fd);
+        return os_status(e);
+    }
+#if !defined(_WIN32) && defined(SO_REUSEPORT)
+    e = set_opt_int(fd, SOL_SOCKET, SO_REUSEPORT, 1);
+    if (e != 0) {
+        close_fd(fd);
+        return os_status(e);
+    }
+#endif
+    if (bind(fd, (const struct sockaddr *)&ss, ss_len) != 0) {
+        e = last_error();
+        close_fd(fd);
+        return os_status(e);
+    }
+    return publish_socket(fd);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Multicast membership and options
+// ---------------------------------------------------------------------------------------------
+
+#if defined(_WIN32) && defined(IPV6_ADD_MEMBERSHIP)
+#define PION_UDP_IPV6_JOIN_GROUP IPV6_ADD_MEMBERSHIP
+#elif defined(IPV6_JOIN_GROUP)
+#define PION_UDP_IPV6_JOIN_GROUP IPV6_JOIN_GROUP
+#else
+#define PION_UDP_IPV6_JOIN_GROUP IPV6_ADD_MEMBERSHIP
+#endif
+
+#if defined(_WIN32) && defined(IPV6_DROP_MEMBERSHIP)
+#define PION_UDP_IPV6_LEAVE_GROUP IPV6_DROP_MEMBERSHIP
+#elif defined(IPV6_LEAVE_GROUP)
+#define PION_UDP_IPV6_LEAVE_GROUP IPV6_LEAVE_GROUP
+#else
+#define PION_UDP_IPV6_LEAVE_GROUP IPV6_DROP_MEMBERSHIP
+#endif
+
+static int valid_v4_scalar(int64_t lo) {
+    return ((uint64_t)lo >> 32) == 0;
+}
+
+static int valid_v4_multicast(int64_t group_lo) {
+    if (!valid_v4_scalar(group_lo)) {
+        return 0;
+    }
+    uint32_t first = (uint32_t)group_lo >> 24;
+    return first >= 224u && first <= 239u;
+}
+
+static int valid_v6_multicast(int64_t group_hi) {
+    return (((uint64_t)group_hi) >> 56) == 0xFFu;
+}
+
+static int32_t acquire_with_family(int64_t sock, int32_t expected_family, pion_udp_slot_t **out_slot) {
+    pion_udp_slot_t *s = acquire(sock);
+    if (s == NULL) {
+        return PION_UDP_E_BAD_HANDLE;
+    }
+    if (s->family != expected_family) {
+        release(s);
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    *out_slot = s;
+    return 0;
+}
+
+static int set_opt_raw(pion_udp_fd_t fd, int level, int name, const void *val, size_t len) {
+#if defined(_WIN32)
+    return setsockopt(fd, level, name, (const char *)val, (int)len) == 0 ? 0 : last_error();
+#else
+    return setsockopt(fd, level, name, val, (socklen_t)len) == 0 ? 0 : last_error();
+#endif
+}
+
+static int set_opt_mcast_v4_byte(pion_udp_fd_t fd, int name, int32_t value) {
+#if defined(_WIN32)
+    // Winsock documents IP_MULTICAST_TTL and IP_MULTICAST_LOOP as DWORD options.
+    DWORD v = (DWORD)value;
+    return set_opt_raw(fd, IPPROTO_IP, name, &v, sizeof(v));
+#else
+    // POSIX (Linux, Android, macOS, iOS, BSD) uses unsigned char for these options.
+    unsigned char v = (unsigned char)value;
+    return set_opt_raw(fd, IPPROTO_IP, name, &v, sizeof(v));
+#endif
+}
+
+static int32_t multicast_membership_v4(int64_t sock, int optname, int64_t group_lo, int64_t iface_lo) {
+    if (!valid_v4_multicast(group_lo) || !valid_v4_scalar(iface_lo)) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    pion_udp_slot_t *s = NULL;
+    int32_t rc = acquire_with_family(sock, AF_INET, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    struct ip_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.imr_multiaddr.s_addr = htonl((uint32_t)group_lo);
+    mreq.imr_interface.s_addr = htonl((uint32_t)iface_lo);
+    int e = set_opt_raw(s->fd, IPPROTO_IP, optname, &mreq, sizeof(mreq));
+    release(s);
+    return e == 0 ? 0 : os_status(e);
+}
+
+static int32_t multicast_membership_v6(
+    int64_t sock,
+    int optname,
+    int64_t group_hi,
+    int64_t group_lo,
+    uint32_t if_index) {
+    if (!valid_v6_multicast(group_hi)) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    pion_udp_slot_t *s = NULL;
+    int32_t rc = acquire_with_family(sock, AF_INET6, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    struct ipv6_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    uint8_t b[16];
+    put_be64(b, (uint64_t)group_hi);
+    put_be64(b + 8, (uint64_t)group_lo);
+    memcpy(&mreq.ipv6mr_multiaddr, b, 16);
+    mreq.ipv6mr_interface = if_index;
+    int e = set_opt_raw(s->fd, IPPROTO_IPV6, optname, &mreq, sizeof(mreq));
+    release(s);
+    return e == 0 ? 0 : os_status(e);
+}
+
+int32_t pion_udp_join_multicast_v4(int64_t sock, int64_t group_lo, int64_t iface_lo) {
+    return multicast_membership_v4(sock, IP_ADD_MEMBERSHIP, group_lo, iface_lo);
+}
+
+int32_t pion_udp_leave_multicast_v4(int64_t sock, int64_t group_lo, int64_t iface_lo) {
+    return multicast_membership_v4(sock, IP_DROP_MEMBERSHIP, group_lo, iface_lo);
+}
+
+int32_t pion_udp_join_multicast_v6(int64_t sock, int64_t group_hi, int64_t group_lo, uint32_t if_index) {
+    return multicast_membership_v6(sock, PION_UDP_IPV6_JOIN_GROUP, group_hi, group_lo, if_index);
+}
+
+int32_t pion_udp_leave_multicast_v6(int64_t sock, int64_t group_hi, int64_t group_lo, uint32_t if_index) {
+    return multicast_membership_v6(sock, PION_UDP_IPV6_LEAVE_GROUP, group_hi, group_lo, if_index);
+}
+
+int32_t pion_udp_set_multicast_if_v4(int64_t sock, int64_t iface_lo) {
+    if (!valid_v4_scalar(iface_lo)) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    pion_udp_slot_t *s = NULL;
+    int32_t rc = acquire_with_family(sock, AF_INET, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    struct in_addr addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.s_addr = htonl((uint32_t)iface_lo);
+    int e = set_opt_raw(s->fd, IPPROTO_IP, IP_MULTICAST_IF, &addr, sizeof(addr));
+    release(s);
+    return e == 0 ? 0 : os_status(e);
+}
+
+int32_t pion_udp_set_multicast_ttl_v4(int64_t sock, int32_t ttl) {
+    if (ttl < 0 || ttl > 255) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    pion_udp_slot_t *s = NULL;
+    int32_t rc = acquire_with_family(sock, AF_INET, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    int e = set_opt_mcast_v4_byte(s->fd, IP_MULTICAST_TTL, ttl);
+    release(s);
+    return e == 0 ? 0 : os_status(e);
+}
+
+int32_t pion_udp_set_multicast_loop_v4(int64_t sock, int32_t enable) {
+    if (enable != 0 && enable != 1) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    pion_udp_slot_t *s = NULL;
+    int32_t rc = acquire_with_family(sock, AF_INET, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    int e = set_opt_mcast_v4_byte(s->fd, IP_MULTICAST_LOOP, enable);
+    release(s);
+    return e == 0 ? 0 : os_status(e);
+}
+
+int32_t pion_udp_set_multicast_if_v6(int64_t sock, uint32_t if_index) {
+    pion_udp_slot_t *s = NULL;
+    int32_t rc = acquire_with_family(sock, AF_INET6, &s);
+    if (rc != 0) {
+        return rc;
+    }
+#if defined(_WIN32)
+    // Per Microsoft Learn (IPPROTO_IPV6 socket options), IPV6_MULTICAST_IF takes a DWORD
+    // interface index in host byte order (unlike IP_MULTICAST_IF, which is network byte order).
+    DWORD v = (DWORD)if_index;
+    int e = set_opt_raw(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &v, sizeof(v));
+#else
+    unsigned int v = (unsigned int)if_index;
+    int e = set_opt_raw(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &v, sizeof(v));
+#endif
+    release(s);
+    return e == 0 ? 0 : os_status(e);
+}
+
+int32_t pion_udp_set_multicast_hops_v6(int64_t sock, int32_t hops) {
+    if (hops < 0 || hops > 255) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    pion_udp_slot_t *s = NULL;
+    int32_t rc = acquire_with_family(sock, AF_INET6, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    // Windows expects DWORD and POSIX expects int; set_opt_int matches both.
+    int e = set_opt_int(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, hops);
+    release(s);
+    return e == 0 ? 0 : os_status(e);
+}
+
+int32_t pion_udp_set_multicast_loop_v6(int64_t sock, int32_t enable) {
+    if (enable != 0 && enable != 1) {
+        return PION_UDP_E_INVALID_INPUT;
+    }
+    pion_udp_slot_t *s = NULL;
+    int32_t rc = acquire_with_family(sock, AF_INET6, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    // Windows expects DWORD and POSIX expects int; set_opt_int matches both.
+    int e = set_opt_int(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, enable);
+    release(s);
+    return e == 0 ? 0 : os_status(e);
 }
 
 int32_t pion_udp_close(int64_t sock) {

@@ -1276,3 +1276,184 @@ test "dual-stack [::]:0 avoids occupied IPv4 UDP ports" {
     close(occ[i])
   }
 }
+
+fn is_v6_unavailable(e : UdpError) -> Bool {
+  match e.os_code() {
+    Some(code) => code == 47 || code == 97 || code == 43 || code == 93 || code == 49 || code == 99 || code == 10047 || code == 10043 || code == 10049
+    None => false
+  }
+}
+
+fn is_mcast_unavailable(e : UdpError) -> Bool {
+  match e.os_code() {
+    Some(code) => code == 19 || code == 49 || code == 51 || code == 65 || code == 99 || code == 101 || code == 113 || code == 10049 || code == 10051 || code == 10065
+    None => false
+  }
+}
+
+fn bind_multicast_v4_pair() -> (UdpSocket, UdpSocket, Int) {
+  let mut attempt = 0
+  while attempt < 8 {
+    let tmp = ok_or_panic(UdpSocket::bind_multicast_v4(0), "bind_multicast_v4(0)")
+    let port = local(tmp).port
+    close(tmp)
+    match UdpSocket::bind_multicast_v4(port) {
+      Ok(s1) => {
+        match UdpSocket::bind_multicast_v4(port) {
+          Ok(s2) => return (s1, s2, port)
+          Err(_) => close(s1)
+        }
+      }
+      Err(_) => ()
+    }
+    attempt = attempt + 1
+  }
+  panic("failed to dual-bind IPv4 multicast sockets on a free port")
+}
+
+test "multicast bind, poller, validation and close safety" {
+  let group_v4 = IpAddr::v4(239, 255, 42, 99)
+  let group_v6 = match IpAddr::parse("ff02::1") {
+    Some(ip) => ip
+    None => panic("parse ff02::1")
+  }
+  let lo4 = IpAddr::localhost_v4()
+  let lo6 = IpAddr::localhost_v6()
+
+  // Invalid ports.
+  expect_err(UdpSocket::bind_multicast_v4(-1), E_INVALID_INPUT, "v4 port -1")
+  expect_err(UdpSocket::bind_multicast_v4(65536), E_INVALID_INPUT, "v4 port 65536")
+  expect_err(UdpSocket::bind_multicast_v6(-1), E_INVALID_INPUT, "v6 port -1")
+  expect_err(UdpSocket::bind_multicast_v6(65536), E_INVALID_INPUT, "v6 port 65536")
+
+  // Dual bind on the same port + UdpPoller registration.
+  let (r1, r2, port) = bind_multicast_v4_pair()
+  expect(local(r1).port == port && local(r2).port == port, "shared port")
+  let poller = ok_or_panic(UdpPoller::new(), "poller")
+  ok_or_panic(poller.add(r1, 1, EVENT_READ), "add r1")
+  ok_or_panic(poller.add(r2, 2, EVENT_READ), "add r2")
+
+  // Wrong address family and invalid arguments.
+  expect_err(r1.join_multicast_v4(group_v6, lo4), E_INVALID_INPUT, "join_v4 with v6 group")
+  expect_err(r1.join_multicast_v4(group_v4, lo6), E_INVALID_INPUT, "join_v4 with v6 iface")
+  expect_err(r1.leave_multicast_v4(group_v6, lo4), E_INVALID_INPUT, "leave_v4 with v6 group")
+  expect_err(r1.set_multicast_if_v4(lo6), E_INVALID_INPUT, "if_v4 with v6 iface")
+  expect_err(r1.join_multicast_v6(group_v6, 0), E_INVALID_INPUT, "join_v6 on v4 socket")
+  expect_err(r1.leave_multicast_v6(group_v6, 0), E_INVALID_INPUT, "leave_v6 on v4 socket")
+  expect_err(r1.set_multicast_if_v6(0), E_INVALID_INPUT, "if_v6 on v4 socket")
+  expect_err(r1.set_multicast_hops_v6(1), E_INVALID_INPUT, "hops_v6 on v4 socket")
+  expect_err(r1.set_multicast_loop_v6(true), E_INVALID_INPUT, "loop_v6 on v4 socket")
+
+  expect_err(r1.join_multicast_v4(lo4, lo4), E_INVALID_INPUT, "non-multicast v4 group")
+  expect_err(r1.join_multicast_v4(IpAddr::v4(223, 255, 255, 255), lo4), E_INVALID_INPUT, "below 224/4")
+  expect_err(r1.join_multicast_v4(IpAddr::v4(240, 0, 0, 1), lo4), E_INVALID_INPUT, "above 239/4")
+  expect_err(r1.set_multicast_ttl_v4(-1), E_INVALID_INPUT, "ttl -1")
+  expect_err(r1.set_multicast_ttl_v4(256), E_INVALID_INPUT, "ttl 256")
+  expect_err(r1.join_multicast_v6(group_v6, -1), E_INVALID_INPUT, "join_v6 if_index -1")
+  expect_err(r1.leave_multicast_v6(group_v6, -1), E_INVALID_INPUT, "leave_v6 if_index -1")
+  expect_err(r1.set_multicast_if_v6(-1), E_INVALID_INPUT, "if_v6 if_index -1")
+  expect_err(r1.set_multicast_hops_v6(-1), E_INVALID_INPUT, "hops -1")
+  expect_err(r1.set_multicast_hops_v6(256), E_INVALID_INPUT, "hops 256")
+
+  ok_or_panic(r1.set_multicast_ttl_v4(1), "ttl 1")
+  // Set loop=true on both sockets: Windows applies IP_MULTICAST_LOOP on the receiver, POSIX on the sender.
+  ok_or_panic(r1.set_multicast_loop_v4(true), "loop r1 true")
+  ok_or_panic(r2.set_multicast_loop_v4(true), "loop r2 true")
+  ok_or_panic(r1.set_multicast_if_v4(lo4), "if_v4 lo4")
+  ok_or_panic(r2.set_multicast_if_v4(lo4), "r2 if_v4 lo4")
+
+  match r1.join_multicast_v4(group_v4, lo4) {
+    Ok(_) => {
+      match r2.join_multicast_v4(group_v4, lo4) {
+        Ok(_) => {
+          let payload = text("mcast")
+          match r1.try_send(transmit(SocketAddr::new(group_v4, port), payload)) {
+            Ok(_) => {
+              let bufs = RecvBuffers::new(1, 64)
+              let mut got1 = false
+              let mut got2 = false
+              let deadline = monotonic_ns() + 1500L * 1000000L
+              while !(got1 && got2) {
+                let now = monotonic_ns()
+                if now >= deadline {
+                  break
+                }
+                let left_ms = ((deadline - now + 999999L) / 1000000L).to_int()
+                let events = ok_or_panic(poller.wait(left_ms), "poller wait multicast")
+                for i in 0..<events.length() {
+                  let tok = events[i].token
+                  let target = if tok == 1 { r1 } else { r2 }
+                  if (events[i].events & EVENT_READ) != 0 {
+                    match target.recv(bufs) {
+                      Ok(n) => {
+                        expect(n == 1 && bufs.len(0) == 5 && same_bytes(bufs.data(), 0, payload, 0, 5), "mcast payload")
+                        if tok == 1 {
+                          got1 = true
+                        } else if tok == 2 {
+                          got2 = true
+                        }
+                      }
+                      Err(e) => expect(e.is_would_block(), "unexpected mcast recv error: " + e.message())
+                    }
+                  }
+                }
+              }
+              expect(got1 && got2, "expected 2/2 multicast loopback delivery")
+            }
+            Err(e) => expect(is_mcast_unavailable(e), "unexpected multicast send error: " + e.message())
+          }
+          ok_or_panic(r2.leave_multicast_v4(group_v4, lo4), "leave r2")
+        }
+        Err(e) => expect(is_mcast_unavailable(e), "unexpected r2 join error: " + e.message())
+      }
+      ok_or_panic(r1.leave_multicast_v4(group_v4, lo4), "leave r1")
+    }
+    Err(e) => expect(is_mcast_unavailable(e), "unexpected r1 join error: " + e.message())
+  }
+
+  poller.close()
+  close(r2)
+  expect_err(r2.join_multicast_v4(group_v4, lo4), E_BAD_HANDLE, "closed join_v4")
+  expect_err(r2.leave_multicast_v4(group_v4, lo4), E_BAD_HANDLE, "closed leave_v4")
+  expect_err(r2.set_multicast_if_v4(IpAddr::unspecified_v4()), E_BAD_HANDLE, "closed if_v4")
+  expect_err(r2.set_multicast_ttl_v4(1), E_BAD_HANDLE, "closed ttl_v4")
+  expect_err(r2.set_multicast_loop_v4(false), E_BAD_HANDLE, "closed loop_v4")
+  expect_err(r2.join_multicast_v6(group_v6, 0), E_BAD_HANDLE, "closed join_v6")
+  expect_err(r2.leave_multicast_v6(group_v6, 0), E_BAD_HANDLE, "closed leave_v6")
+  expect_err(r2.set_multicast_if_v6(0), E_BAD_HANDLE, "closed if_v6")
+  expect_err(r2.set_multicast_hops_v6(1), E_BAD_HANDLE, "closed hops_v6")
+  expect_err(r2.set_multicast_loop_v6(false), E_BAD_HANDLE, "closed loop_v6")
+  close(r1)
+
+  // IPv6 multicast socket checks (skip only when the host has no IPv6 stack).
+  match UdpSocket::bind_multicast_v6(0) {
+    Err(e) => expect(is_v6_unavailable(e), "unexpected v6 multicast bind error: " + e.message())
+    Ok(v6) => {
+      expect(ok_or_panic(v6.only_v6(), "v6 only_v6"), "v6 multicast must enforce IPV6_V6ONLY")
+      expect_err(v6.join_multicast_v6(lo6, 0), E_INVALID_INPUT, "non-multicast v6 group")
+      expect_err(v6.join_multicast_v6(group_v4, 0), E_INVALID_INPUT, "join_v6 with v4 group")
+      expect_err(v6.leave_multicast_v6(group_v4, 0), E_INVALID_INPUT, "leave_v6 with v4 group")
+      expect_err(v6.join_multicast_v6(group_v6, -1), E_INVALID_INPUT, "v6 join_v6 if_index -1")
+      expect_err(v6.leave_multicast_v6(group_v6, -1), E_INVALID_INPUT, "v6 leave_v6 if_index -1")
+      expect_err(v6.set_multicast_if_v6(-1), E_INVALID_INPUT, "v6 set_multicast_if_v6 if_index -1")
+      expect_err(v6.join_multicast_v4(group_v4, lo4), E_INVALID_INPUT, "join_v4 on v6 socket")
+      ok_or_panic(v6.set_multicast_hops_v6(1), "hops 1")
+      ok_or_panic(v6.set_multicast_loop_v6(true), "loop v6 true")
+      match v6.set_multicast_if_v6(0) {
+        Ok(_) => ()
+        // Darwin/XNU rejects interface index 0 on IPV6_MULTICAST_IF with EINVAL (22).
+        Err(e) => expect(e.os_code() == Some(22), "unexpected v6 if 0 error: " + e.message())
+      }
+      match IpAddr::parse("ff05::4299") {
+        Some(test_group_v6) => {
+          match v6.join_multicast_v6(test_group_v6, 0) {
+            Ok(_) => ok_or_panic(v6.leave_multicast_v6(test_group_v6, 0), "leave v6")
+            Err(e) => expect(is_mcast_unavailable(e), "unexpected v6 join error: " + e.message())
+          }
+        }
+        None => panic("parse ff05::4299")
+      }
+      close(v6)
+    }
+  }
+}

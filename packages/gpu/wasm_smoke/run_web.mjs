@@ -42,8 +42,6 @@ const html = `<!doctype html>
 <html><body><pre id="out"></pre><script type="module">
 import { createPionRuntime } from "/pion_wasm_rt_web.mjs";
 import { attachGpuBridge } from "/pion_gpu_webgl2.mjs";
-// Keep headless --dump-dom alive while async WebAssembly.instantiate / fetch("/done") complete.
-const keepAlive = setInterval(() => {}, 50);
 try {
   // 1. Create an external host WebGL2 canvas BEFORE initializing the bridge.
   const hostCanvas = document.createElement("canvas");
@@ -102,8 +100,6 @@ try {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ok: false, error: msg }),
   });
-} finally {
-  clearInterval(keepAlive);
 }
 </script></body></html>`;
 
@@ -156,8 +152,6 @@ const chrome = spawn(
     "--use-angle=swiftshader",
     "--enable-unsafe-swiftshader",
     `--user-data-dir=${userDataDir}`,
-    "--virtual-time-budget=30000",
-    "--dump-dom",
     url,
   ],
   { stdio: ["ignore", "pipe", "pipe"] }
@@ -168,33 +162,56 @@ let chromeStderr = "";
 chrome.stdout.on("data", (d) => (chromeStdout += d.toString()));
 chrome.stderr.on("data", (d) => (chromeStderr += d.toString()));
 
-function cleanup() {
-  try { chrome.kill("SIGTERM"); } catch (_) {}
-  try { server.close(); } catch (_) {}
-  try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch (_) {}
-}
+let chromeExited = false;
+let resolveChromeExit;
+const chromeExitPromise = new Promise((r) => (resolveChromeExit = r));
 
-chrome.on("exit", (code) => {
-  if (chromeStdout.includes("ALL_PASS") && chromeStdout.includes("HOST_CANVAS_SURVIVED_20_DEVICES=true")) {
-    resolveResult({ ok: true, exitCode: 0, stdout: chromeStdout, stderr: "" });
-  } else {
-    resolveResult({
-      ok: false,
-      error: `Chrome exited (${code}) without /done.\nRequests: ${seenReqs.join(", ")}\nDOM:\n${chromeStdout}\nStderr:\n${chromeStderr}`,
-    });
-  }
+chrome.on("error", (err) => {
+  chromeExited = true;
+  resolveChromeExit();
+  resolveResult({
+    ok: false,
+    error: `Failed to spawn Chrome: ${err}`,
+  });
 });
 
-const timer = setTimeout(() => {
-  try { chrome.kill("SIGKILL"); } catch (_) {}
-  cleanup();
+chrome.on("exit", (code, signal) => {
+  chromeExited = true;
+  resolveChromeExit();
+  resolveResult({
+    ok: false,
+    error: `Chrome exited (${code ?? signal}) without /done.\nRequests: ${seenReqs.join(", ")}\nStdout:\n${chromeStdout}\nStderr:\n${chromeStderr}`,
+  });
+});
+
+async function cleanup(force = false) {
+  try { server.close(); } catch (_) {}
+  if (!chromeExited) {
+    try { chrome.kill(force ? "SIGKILL" : "SIGTERM"); } catch (_) {}
+    await Promise.race([
+      chromeExitPromise,
+      new Promise((r) => setTimeout(r, 2000)),
+    ]);
+    if (!chromeExited) {
+      try { chrome.kill("SIGKILL"); } catch (_) {}
+      await Promise.race([
+        chromeExitPromise,
+        new Promise((r) => setTimeout(r, 1000)),
+      ]);
+    }
+  }
+  try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
+}
+
+const timer = setTimeout(async () => {
+  await cleanup(true);
   console.error(`TIMEOUT waiting for WebGL2 smoke test.\nRequests: ${seenReqs.join(", ")}\nChrome stderr:\n${chromeStderr}`);
   process.exit(2);
 }, 30000);
 
 const res = await resultPromise;
 clearTimeout(timer);
-cleanup();
+await cleanup();
 
 if (!res.ok) {
   console.error("WEBGL2 SMOKE ERROR:\n" + res.error);

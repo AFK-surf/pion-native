@@ -1,0 +1,356 @@
+import "iroh_endpoint"
+import "iroh_relay"
+import "netaddr"
+import "quic"
+import "seep"
+import "udp"
+
+pub let alpn : String = "seep/3.1"
+let seep_stream : UInt64 = 0UL
+
+fn engine_input_size(size : Int) -> Int {
+  if size > 65536 { 65536 } else { size }
+}
+
+struct ByteQueue {
+  chunks : Array[Bytes]
+  mut offset : Int
+}
+
+fn ByteQueue::new() -> ByteQueue { ByteQueue::{chunks: [], offset: 0} }
+
+fn ByteQueue::consume(self : ByteQueue, size : Int) -> Unit {
+  self.offset = self.offset + size
+  if self.offset == self.chunks[0].length() {
+    let _ = self.chunks.remove(0)
+    self.offset = 0
+  }
+}
+
+struct Session {
+  id : Int
+  peer : iroh_relay::EndpointId
+  expected : Option[Bytes]
+  input : ByteQueue
+  output : ByteQueue
+  mut pre_auth_bytes : Int
+  mut opened : Bool
+  mut fin : Bool
+  mut closing : Bool
+  mut sent_fin : Bool
+  mut authenticated : Bool
+}
+
+fn Session::new(id : Int, peer : iroh_relay::EndpointId, expected : Option[Bytes]) -> Session {
+  Session::{id, peer, expected, input: ByteQueue::new(), output: ByteQueue::new(),
+    pre_auth_bytes: 0, opened: false, fin: false, closing: false, sent_fin: false, authenticated: false}
+}
+
+///| Drive from one event loop. Timestamps are monotonic microseconds.
+pub struct Transport {
+  priv engine : seep::SeepEngine
+  priv endpoint : iroh_endpoint::IrohEndpoint
+  priv entropy : dyn quic::EntropySource
+  priv mut socket : udp::UdpSocket
+  priv bind_address : udp::SocketAddr
+  priv recv : udp::RecvBuffers
+  priv sessions : Map[UInt64, Session]
+  priv streams : Map[Int, UInt64]
+  priv mut next_stream : Int
+  priv mut service_start : Int
+  priv mut effects : Array[seep::SeepEffect]
+  priv upload : Bucket
+  priv download : Bucket
+  priv network : Network
+  priv mut closed : Bool
+}
+
+pub fn Transport::bind(engine : seep::SeepEngine, config : iroh_endpoint::EndpointConfig, entropy : dyn quic::EntropySource, bind : udp::SocketAddr, now_us : Int64, upload : Int = 0, download : Int = 0, discovery : Bool = false, mapping : Bool = false) -> Result[Transport, String] {
+  if upload < 0 || download < 0 { return Err("negative stream rate") }
+  let made = iroh_endpoint::IrohEndpoint::new(iroh_endpoint::EndpointConfig::{
+    ..config, alpns: [alpn], defer_receive_credit: true,
+  }, entropy)
+  let endpoint = endpoint_error(made)?
+  if engine.set_alpn([alpn]) is Err(e) { return Err(e.to_string()) }
+  guard udp::UdpSocket::bind(bind) is Ok(socket) else { return Err("bind QUIC UDP socket") }
+  let network = match Network::open(config, endpoint, entropy, discovery, mapping, now_us) {
+    Ok(n) => n
+    Err(e) => { let _ = socket.close(); return Err(e) }
+  }
+  let transport = Transport::{
+    engine, endpoint, entropy, socket, bind_address: bind, recv: udp::RecvBuffers::new(8, 65536),
+    sessions: Map::new(), streams: Map::new(), next_stream: 1, service_start: 0, effects: [],
+    upload: Bucket::new(upload, now_us), download: Bucket::new(download, now_us),
+    network, closed: false,
+  }
+  if transport.refresh_local_addrs(now_us) is Err(e) {
+    transport.close(now_us)
+    return Err(e)
+  }
+  Ok(transport)
+}
+
+pub fn Transport::addr(self : Transport) -> iroh_endpoint::EndpointAddr { self.endpoint.addr() }
+
+fn Transport::new_session(self : Transport, handle : UInt64, peer : iroh_relay::EndpointId, expected : Option[Bytes]) -> Session {
+  let id = self.next_stream
+  self.next_stream = id + 1
+  let session = Session::new(id, peer, expected)
+  self.sessions.set(handle, session)
+  self.streams.set(id, handle)
+  session
+}
+
+///| Replace the addresses supplied by pairing, keeping discovery and validated paths.
+pub fn Transport::remember(self : Transport, now_us : Int64, addr : iroh_endpoint::EndpointAddr) -> Result[Unit, String] {
+  endpoint_error(self.endpoint.add_peer_addr(now_us, addr, iroh_endpoint::AddrSource::Manual))
+}
+
+pub fn Transport::peer_addrs(self : Transport, id : iroh_relay::EndpointId) -> Array[netaddr::SocketAddr] {
+  self.endpoint.peer_addrs(id)
+}
+
+///| Dial by endpoint identity and pin the expected Seep device fingerprint.
+pub fn Transport::connect(self : Transport, now_us : Int64, addr : iroh_endpoint::EndpointAddr, fingerprint : Bytes) -> Result[Int, String] {
+  if self.closed { return Err("transport closed") }
+  if fingerprint.length() != 32 { return Err("invalid Seep peer fingerprint") }
+  if addr.custom_addrs.length() != 0 { return Err("custom QUIC transports are unsupported") }
+  let handle = endpoint_error(self.endpoint.connect(now_us, addr, alpn))?
+  Ok(self.new_session(handle, addr.id, Some(fingerprint.slice(0, 32))).id)
+}
+
+fn Transport::step_engine(self : Transport, now_us : Int64, event : seep::SeepEvent) -> Unit {
+  for effect in self.engine.step(event, now_us / 1000L) {
+    match effect {
+      seep::SeepEffect::Write(id, bytes) => {
+        if self.streams.get(id) is Some(handle) && self.sessions.get(handle) is Some(session) &&
+        !session.closing && bytes.length() > 0 {
+          session.output.chunks.push(bytes)
+          if !session.authenticated { session.pre_auth_bytes = session.pre_auth_bytes + bytes.length() }
+        }
+      }
+      seep::SeepEffect::Close(id) => {
+        if self.streams.get(id) is Some(handle) && self.sessions.get(handle) is Some(session) {
+          session.closing = true
+        }
+      }
+      seep::SeepEffect::Authenticated(id, _) => {
+        if self.streams.get(id) is Some(handle) && self.sessions.get(handle) is Some(session) {
+          session.authenticated = true
+          self.cache_path(now_us, handle, session)
+        }
+        self.effects.push(effect)
+      }
+      _ => self.effects.push(effect)
+    }
+  }
+}
+
+///| Submit storage or application events. Stream lifecycle events belong to the transport.
+pub fn Transport::submit(self : Transport, now_us : Int64, event : seep::SeepEvent) -> Unit {
+  if self.closed { return }
+  match event {
+    seep::SeepEvent::Dialed(_, _, _) | seep::SeepEvent::Accepted(_, _) |
+    seep::SeepEvent::BytesReceived(_, _) | seep::SeepEvent::StreamClosed(_) => ()
+    _ => self.step_engine(now_us, event)
+  }
+}
+
+fn Transport::connection_entropy(self : Transport) -> seep::ConnectionEntropy {
+  seep::ConnectionEntropy::{
+    random: self.entropy.random_bytes(32),
+    client_seed: self.entropy.random_bytes(64),
+    kem_randomness: self.entropy.random_bytes(32),
+    ephemeral_randomness: self.entropy.random_bytes(32),
+  }
+}
+
+fn Transport::cache_path(self : Transport, now_us : Int64, handle : UInt64, session : Session) -> Unit {
+  if session.authenticated && self.endpoint.connection_path(handle) is Some(iroh_endpoint::PathKind::Direct(addr)) {
+    let _ = self.endpoint.add_peer_addr(now_us, iroh_endpoint::EndpointAddr::new(session.peer).with_addrs([addr]), iroh_endpoint::AddrSource::Incoming)
+  }
+}
+
+fn Transport::forget(self : Transport, now_us : Int64, handle : UInt64) -> Unit {
+  if self.sessions.get(handle) is Some(session) {
+    self.sessions.remove(handle)
+    self.streams.remove(session.id)
+    if session.opened { self.step_engine(now_us, seep::SeepEvent::StreamClosed(session.id)) }
+  }
+}
+
+fn Transport::feed_event(self : Transport, now_us : Int64, event : iroh_endpoint::Event) -> Unit {
+  match event {
+    iroh_endpoint::Event::Connected(handle, peer, _) => {
+      match self.sessions.get(handle) {
+        Some(session) => {
+          if self.endpoint.open_stream(handle, true) is Ok(stream) && stream == seep_stream && session.expected is Some(fingerprint) {
+            session.opened = true
+            self.step_engine(now_us, seep::SeepEvent::Dialed(session.id, fingerprint, self.connection_entropy()))
+          } else {
+            self.endpoint.close(now_us, handle, 1UL, "Seep stream unavailable")
+            self.forget(now_us, handle)
+          }
+        }
+        None => { let _ = self.new_session(handle, peer, None) }
+      }
+    }
+    iroh_endpoint::Event::StreamData(handle, stream, bytes, fin) => {
+      guard self.sessions.get(handle) is Some(session) else { return }
+      if stream != seep_stream {
+        let _ = self.endpoint.stop_sending(handle, stream, 1UL)
+        return
+      }
+      if !session.opened {
+        session.opened = true
+        self.step_engine(now_us, seep::SeepEvent::Accepted(session.id, self.connection_entropy()))
+      }
+      if bytes.length() > 0 { session.input.chunks.push(bytes) }
+      session.fin = session.fin || fin
+    }
+    iroh_endpoint::Event::ConnectionPath(handle, _) => {
+      if self.sessions.get(handle) is Some(session) { self.cache_path(now_us, handle, session) }
+    }
+    iroh_endpoint::Event::ConnectFailed(handle, _) | iroh_endpoint::Event::Closed(handle, _, _) => self.forget(now_us, handle)
+    iroh_endpoint::Event::StreamReset(handle, stream, _) | iroh_endpoint::Event::StopSending(handle, stream, _) => {
+      if stream == seep_stream {
+        self.endpoint.close(now_us, handle, 1UL, "Seep stream interrupted")
+        self.forget(now_us, handle)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn Transport::service_stream(self : Transport, now_us : Int64, handle : UInt64, session : Session) -> Unit {
+  let input = session.input
+  while !session.closing && input.chunks.length() > 0 {
+    let data = input.chunks[0]
+    let limit = engine_input_size(data.length() - input.offset)
+    let throttle = session.authenticated && !self.engine.is_control_only(session.id)
+    let size = if throttle { self.download.allow(limit, now_us) } else { limit }
+    if size == 0 { break }
+    let bytes = if size == data.length() { data } else { data.slice(input.offset, input.offset + size) }
+    self.step_engine(now_us, seep::SeepEvent::BytesReceived(session.id, bytes))
+    input.consume(size)
+    if throttle { self.download.spend(size) }
+    let _ = self.endpoint.release_stream_credit(handle, seep_stream, size)
+  }
+  let output = session.output
+  while output.chunks.length() > 0 {
+    let data = output.chunks[0]
+    let limit = data.length() - output.offset
+    let throttle = session.pre_auth_bytes == 0 && session.authenticated && !self.engine.is_control_only(session.id)
+    let size = if throttle { self.upload.allow(limit, now_us) } else { limit }
+    if size == 0 { return }
+    match self.endpoint.write_stream_slice(handle, seep_stream, data, output.offset, size, false) {
+      Ok(n) => {
+        if n == 0 { return }
+        output.consume(n)
+        if session.pre_auth_bytes > 0 { session.pre_auth_bytes = session.pre_auth_bytes - n }
+        if throttle { self.upload.spend(n) }
+        if n < size { return }
+      }
+      Err(_) => {
+        self.endpoint.close(now_us, handle, 1UL, "Seep write failed")
+        self.forget(now_us, handle)
+        return
+      }
+    }
+  }
+  if !session.sent_fin && (session.closing || (session.fin && input.chunks.length() == 0)) {
+    // Finish behind already queued bytes so a final Seep record is not discarded.
+    match self.endpoint.write_stream(handle, seep_stream, Bytes::new(0), true) {
+      Ok(_) => session.sent_fin = true
+      Err(_) => {
+        self.endpoint.close(now_us, handle, 1UL, "Seep FIN failed")
+        self.forget(now_us, handle)
+      }
+    }
+  }
+  if session.sent_fin && session.fin { self.forget(now_us, handle) }
+}
+
+pub fn Transport::poll(self : Transport, now_us : Int64) -> Result[Array[seep::SeepEffect], String] {
+  if self.closed { return Err("transport closed") }
+  self.poll_network(now_us)?
+  for _ in 0..<8 {
+    let n = match self.socket.recv(self.recv) {
+      Ok(count) => count
+      Err(udp::UdpError::WouldBlock) => break
+      Err(_) => return Err("receive QUIC UDP datagram")
+    }
+    if n == 0 { break }
+    for i in 0..<n {
+      let meta = self.recv.meta(i)
+      if !meta.truncated && meta.stride > 0 && netaddr::SocketAddr::parse(meta.addr.to_string()) is Some(source) {
+        let payload = self.recv.payload_bytes(i)
+        let ecn = match meta.ecn { Some(code) => code.to_bits(); None => 0 }
+        let mut start = 0
+        while start < payload.length() {
+          let end = if start + meta.stride < payload.length() { start + meta.stride } else { payload.length() }
+          let packet = if end - start == payload.length() { payload } else { payload.slice(start, end) }
+          self.endpoint.ingest_udp_owned(now_us, source, ecn, packet)
+          start = end
+        }
+      }
+    }
+  }
+  self.endpoint.handle_timeout(now_us)
+  self.drain_endpoint(now_us)?
+  if self.engine.next_deadline_ms() is Some(deadline) && deadline <= now_us / 1000L {
+    self.step_engine(now_us, seep::SeepEvent::Timer)
+  }
+  let handles = self.sessions.keys()
+  let count = handles.length()
+  if count > 0 {
+    let first = self.service_start % count
+    for i in 0..<count {
+      let handle = handles[(first + i) % count]
+      if self.sessions.get(handle) is Some(session) { self.service_stream(now_us, handle, session) }
+    }
+    self.service_start = (first + 1) % count
+  }
+  self.endpoint.flush(now_us)
+  self.drain_endpoint(now_us)?
+  let effects = self.effects
+  self.effects = []
+  Ok(effects)
+}
+
+fn Transport::drain_endpoint(self : Transport, now_us : Int64) -> Result[Unit, String] {
+  while self.endpoint.poll_output() is Some(output) {
+    match output {
+      iroh_endpoint::Output::Udp(dest, ecn, bytes) => {
+        if udp::SocketAddr::parse(dest.to_string()) is Some(addr) {
+          if udp::EcnCodepoint::from_bits(ecn) is Some(code) {
+            let _ = self.socket.send_to(addr, bytes, 0, bytes.length(), ecn=code)
+          } else {
+            let _ = self.socket.send_to(addr, bytes, 0, bytes.length())
+          }
+        }
+      }
+      iroh_endpoint::Output::Event(event) => self.feed_event(now_us, event)
+      iroh_endpoint::Output::Relay(url, peer, ecn, bytes) => self.network.send_relay(url, now_us, peer, ecn, bytes)
+      iroh_endpoint::Output::Custom(_, _, _) => ()
+    }
+  }
+  Ok(())
+}
+
+pub fn Transport::close(self : Transport, now_us : Int64) -> Unit {
+  if self.closed { return }
+  for handle in self.sessions.keys() {
+    self.endpoint.close(now_us, handle, 0UL, "Seep transport closed")
+    self.forget(now_us, handle)
+  }
+  let _ = self.drain_endpoint(now_us)
+  self.stop_mapping(now_us)
+  self.network.close()
+  let _ = self.socket.close()
+  self.closed = true
+}
+
+fn endpoint_error[T](result : Result[T, iroh_endpoint::EndpointError]) -> Result[T, String] {
+  match result { Ok(value) => Ok(value); Err(error) => Err(error.to_string()) }
+}

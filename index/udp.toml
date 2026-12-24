@@ -1,5 +1,5 @@
 name = "udp"
-version = "0.1.6"
+version = "0.1.7"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "udp-v0.1.6"
+tag = "udp-v0.1.7"
 subdir = "packages/udp"

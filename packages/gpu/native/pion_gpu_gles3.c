@@ -25,9 +25,11 @@
 #define _GNU_SOURCE 1
 
 #include "pion_gpu_backend.h"
+#include "pion_gpu_host.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,6 +74,8 @@ typedef char GLchar;
 typedef intptr_t GLintptr;
 typedef intptr_t GLsizeiptr;
 
+#define GL_FALSE 0
+#define GL_TRUE 1
 #define GL_NO_ERROR 0
 #define GL_NONE 0
 #define GL_ZERO 0
@@ -97,10 +101,27 @@ typedef intptr_t GLsizeiptr;
 #define GL_CW 0x0900
 #define GL_CCW 0x0901
 #define GL_CULL_FACE 0x0B44
+#define GL_CULL_FACE_MODE 0x0B45
+#define GL_FRONT_FACE 0x0B46
+#define GL_LINE_WIDTH 0x0B21
+#define GL_DEPTH_RANGE 0x0B70
 #define GL_DEPTH_TEST 0x0B71
+#define GL_DEPTH_WRITEMASK 0x0B72
+#define GL_DEPTH_CLEAR_VALUE 0x0B73
+#define GL_DEPTH_FUNC 0x0B74
+#define GL_STENCIL_TEST 0x0B90
+#define GL_STENCIL_CLEAR_VALUE 0x0B91
+#define GL_STENCIL_WRITEMASK 0x0B98
+#define GL_VIEWPORT 0x0BA2
 #define GL_DITHER 0x0BD0
 #define GL_BLEND 0x0BE2
+#define GL_SCISSOR_BOX 0x0C10
 #define GL_SCISSOR_TEST 0x0C11
+#define GL_COLOR_CLEAR_VALUE 0x0C22
+#define GL_COLOR_WRITEMASK 0x0C23
+#define GL_UNPACK_ROW_LENGTH 0x0CF2
+#define GL_UNPACK_SKIP_ROWS 0x0CF3
+#define GL_UNPACK_SKIP_PIXELS 0x0CF4
 #define GL_UNPACK_ALIGNMENT 0x0CF5
 #define GL_PACK_ALIGNMENT 0x0D05
 #define GL_MAX_TEXTURE_SIZE 0x0D33
@@ -112,7 +133,13 @@ typedef intptr_t GLsizeiptr;
 #define GL_HALF_FLOAT 0x140B
 #define GL_RGBA 0x1908
 #define GL_DEPTH_COMPONENT 0x1902
+#define GL_POLYGON_OFFSET_UNITS 0x2A00
 #define GL_POLYGON_OFFSET_FILL 0x8037
+#define GL_POLYGON_OFFSET_FACTOR 0x8038
+#define GL_SAMPLE_ALPHA_TO_COVERAGE 0x809E
+#define GL_SAMPLE_COVERAGE 0x80A0
+#define GL_SAMPLE_MASK 0x8E51
+#define GL_PRIMITIVE_RESTART_FIXED_INDEX 0x8D69
 #define GL_DEPTH_STENCIL 0x84F9
 #define GL_UNSIGNED_INT_24_8 0x84FA
 #define GL_DEPTH_ATTACHMENT 0x8D00
@@ -132,10 +159,16 @@ typedef intptr_t GLsizeiptr;
 #define GL_FUNC_ADD 0x8006
 #define GL_MIN 0x8007
 #define GL_MAX 0x8008
+#define GL_BLEND_EQUATION_RGB 0x8009
 #define GL_FUNC_SUBTRACT 0x800A
 #define GL_FUNC_REVERSE_SUBTRACT 0x800B
 #define GL_RGBA8 0x8058
+#define GL_TEXTURE_BINDING_2D 0x8069
 #define GL_SAMPLES 0x80A9
+#define GL_BLEND_DST_RGB 0x80C8
+#define GL_BLEND_SRC_RGB 0x80C9
+#define GL_BLEND_DST_ALPHA 0x80CA
+#define GL_BLEND_SRC_ALPHA 0x80CB
 #define GL_CLAMP_TO_EDGE 0x812F
 #define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
 #define GL_NUM_EXTENSIONS 0x821D
@@ -143,58 +176,98 @@ typedef intptr_t GLsizeiptr;
 #define GL_RG16F 0x822F
 #define GL_MIRRORED_REPEAT 0x8370
 #define GL_TEXTURE0 0x84C0
+#define GL_ACTIVE_TEXTURE 0x84E0
+#define GL_VERTEX_ARRAY_BINDING 0x85B5
 #define GL_RGBA32F 0x8814
 #define GL_RGBA16F 0x881A
+#define GL_BLEND_EQUATION_ALPHA 0x883D
 #define GL_TEXTURE_COMPARE_MODE 0x884C
 #define GL_TEXTURE_COMPARE_FUNC 0x884D
 #define GL_COMPARE_REF_TO_TEXTURE 0x884E
 #define GL_ARRAY_BUFFER 0x8892
 #define GL_ELEMENT_ARRAY_BUFFER 0x8893
+#define GL_ARRAY_BUFFER_BINDING 0x8894
 #define GL_STATIC_DRAW 0x88E4
 #define GL_DYNAMIC_DRAW 0x88E8
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#define GL_PIXEL_UNPACK_BUFFER_BINDING 0x88EF
 #define GL_DEPTH24_STENCIL8 0x88F0
+#define GL_SAMPLER_BINDING 0x8919
 #define GL_UNIFORM_BUFFER 0x8A11
+#define GL_UNIFORM_BUFFER_BINDING 0x8A28
+#define GL_UNIFORM_BUFFER_START 0x8A29
+#define GL_UNIFORM_BUFFER_SIZE 0x8A2A
+#define GL_MAX_UNIFORM_BUFFER_BINDINGS 0x8A2F
 #define GL_UNIFORM_BLOCK_DATA_SIZE 0x8A40
 #define GL_FRAGMENT_SHADER 0x8B30
 #define GL_VERTEX_SHADER 0x8B31
+#define GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS 0x8B4D
+#define GL_DELETE_STATUS 0x8B80
 #define GL_COMPILE_STATUS 0x8B81
 #define GL_LINK_STATUS 0x8B82
 #define GL_INFO_LOG_LENGTH 0x8B84
+#define GL_CURRENT_PROGRAM 0x8B8D
 #define GL_SRGB8_ALPHA8 0x8C43
+#define GL_RASTERIZER_DISCARD 0x8C89
+#define GL_STENCIL_BACK_WRITEMASK 0x8CA5
+#define GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
+#define GL_RENDERBUFFER_BINDING 0x8CA7
 #define GL_READ_FRAMEBUFFER 0x8CA8
 #define GL_DRAW_FRAMEBUFFER 0x8CA9
+#define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
 #define GL_DEPTH_COMPONENT32F 0x8CAC
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #define GL_FRAMEBUFFER 0x8D40
 #define GL_RENDERBUFFER 0x8D41
+#define GL_TRANSFORM_FEEDBACK_PAUSED 0x8E23
+#define GL_TRANSFORM_FEEDBACK_ACTIVE 0x8E24
 #define GL_COPY_WRITE_BUFFER 0x8F37
 #define GL_INVALID_INDEX 0xFFFFFFFFu
+#define GL_INVALID_OPERATION 0x0502
 
 /* ---- Loaded entry points ---- */
-#define PG_EGL_FUNCS(X)                                                                   \
-  X(EGLDisplay, eglGetDisplay, (void *))                                                  \
-  X(EGLBoolean, eglInitialize, (EGLDisplay, EGLint *, EGLint *))                          \
-  X(const char *, eglQueryString, (EGLDisplay, EGLint))                                   \
-  X(EGLBoolean, eglBindAPI, (EGLenum))                                                    \
+#ifndef PION_GPU_HOST_ONLY
+#define PG_EGL_SELF_FUNCS(X)                                                                  \
+  X(EGLDisplay, eglGetDisplay, (void *))                                                      \
+  X(EGLBoolean, eglInitialize, (EGLDisplay, EGLint *, EGLint *))                              \
+  X(const char *, eglQueryString, (EGLDisplay, EGLint))                                       \
+  X(EGLBoolean, eglBindAPI, (EGLenum))                                                        \
   X(EGLBoolean, eglChooseConfig, (EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *)) \
-  X(EGLContext, eglCreateContext, (EGLDisplay, EGLConfig, EGLContext, const EGLint *))    \
-  X(EGLBoolean, eglDestroyContext, (EGLDisplay, EGLContext))                              \
-  X(EGLSurface, eglCreatePbufferSurface, (EGLDisplay, EGLConfig, const EGLint *))         \
-  X(EGLBoolean, eglDestroySurface, (EGLDisplay, EGLSurface))                              \
-  X(EGLBoolean, eglMakeCurrent, (EGLDisplay, EGLSurface, EGLSurface, EGLContext))         \
-  X(EGLint, eglGetError, (void))                                                          \
-  X(EGLenum, eglQueryAPI, (void))                                                         \
-  X(EGLDisplay, eglGetCurrentDisplay, (void))                                             \
-  X(EGLSurface, eglGetCurrentSurface, (EGLint))                                           \
-  X(EGLContext, eglGetCurrentContext, (void))                                             \
+  X(EGLContext, eglCreateContext, (EGLDisplay, EGLConfig, EGLContext, const EGLint *))        \
+  X(EGLBoolean, eglDestroyContext, (EGLDisplay, EGLContext))                                  \
+  X(EGLSurface, eglCreatePbufferSurface, (EGLDisplay, EGLConfig, const EGLint *))             \
+  X(EGLBoolean, eglDestroySurface, (EGLDisplay, EGLSurface))                                  \
+  X(EGLBoolean, eglMakeCurrent, (EGLDisplay, EGLSurface, EGLSurface, EGLContext))             \
+  X(EGLint, eglGetError, (void))                                                              \
+  X(EGLenum, eglQueryAPI, (void))                                                             \
+  X(EGLSurface, eglGetCurrentSurface, (EGLint))
+#endif
+
+#define PG_EGL_HOST_FUNCS(X)                                                                  \
+  X(EGLDisplay, eglGetCurrentDisplay, (void))                                                 \
+  X(EGLContext, eglGetCurrentContext, (void))                                                 \
   X(void *, eglGetProcAddress, (const char *))
+
+#ifndef PION_GPU_HOST_ONLY
+#define PG_GL_SELF_FUNCS(X)                                                                   \
+  X(void, glReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *))             \
+  X(void, glFinish, (void))
+#endif
+
+typedef int64_t GLint64;
 
 #define PG_GL_FUNCS(X)                                                                    \
   X(GLenum, glGetError, (void))                                                           \
   X(const GLubyte *, glGetString, (GLenum))                                               \
   X(const GLubyte *, glGetStringi, (GLenum, GLuint))                                      \
   X(void, glGetIntegerv, (GLenum, GLint *))                                               \
+  X(void, glGetIntegeri_v, (GLenum, GLuint, GLint *))                                     \
+  X(void, glGetInteger64i_v, (GLenum, GLuint, GLint64 *))                                 \
+  X(void, glGetBooleanv, (GLenum, GLboolean *))                                           \
+  X(void, glGetFloatv, (GLenum, GLfloat *))                                               \
+  X(GLboolean, glIsEnabled, (GLenum))                                                     \
+  X(GLboolean, glIsTexture, (GLuint))                                                     \
   X(void, glGetInternalformativ, (GLenum, GLenum, GLenum, GLsizei, GLint *))              \
   X(void, glGenBuffers, (GLsizei, GLuint *))                                              \
   X(void, glDeleteBuffers, (GLsizei, const GLuint *))                                     \
@@ -202,6 +275,7 @@ typedef intptr_t GLsizeiptr;
   X(void, glBufferData, (GLenum, GLsizeiptr, const void *, GLenum))                       \
   X(void, glBufferSubData, (GLenum, GLintptr, GLsizeiptr, const void *))                  \
   X(void, glBindBufferBase, (GLenum, GLuint, GLuint))                                     \
+  X(void, glBindBufferRange, (GLenum, GLuint, GLuint, GLintptr, GLsizeiptr))              \
   X(void, glGenTextures, (GLsizei, GLuint *))                                             \
   X(void, glDeleteTextures, (GLsizei, const GLuint *))                                    \
   X(void, glBindTexture, (GLenum, GLuint))                                                \
@@ -266,29 +340,59 @@ typedef intptr_t GLsizeiptr;
   X(void, glFrontFace, (GLenum))                                                          \
   X(void, glDepthFunc, (GLenum))                                                          \
   X(void, glDepthMask, (GLboolean))                                                       \
+  X(void, glLineWidth, (GLfloat))                                                         \
+  X(void, glDepthRangef, (GLfloat, GLfloat))                                              \
+  X(void, glStencilMask, (GLuint))                                                        \
+  X(void, glStencilMaskSeparate, (GLenum, GLuint))                                        \
+  X(void, glClearStencil, (GLint))                                                        \
   X(void, glColorMask, (GLboolean, GLboolean, GLboolean, GLboolean))                      \
   X(void, glBlendFuncSeparate, (GLenum, GLenum, GLenum, GLenum))                          \
+  X(void, glBlendEquation, (GLenum))                                                      \
   X(void, glBlendEquationSeparate, (GLenum, GLenum))                                      \
   X(void, glClearColor, (GLfloat, GLfloat, GLfloat, GLfloat))                             \
   X(void, glClearDepthf, (GLfloat))                                                       \
-  X(void, glClear, (GLbitfield))                                                          \
-  X(void, glReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *))         \
-  X(void, glFinish, (void))
+  X(void, glClear, (GLbitfield))
+
+#define PG_GL_INDEXED_FUNCS(X)                                                            \
+  X(void, glEnablei, (GLenum, GLuint))                                                    \
+  X(void, glDisablei, (GLenum, GLuint))                                                   \
+  X(void, glColorMaski, (GLuint, GLboolean, GLboolean, GLboolean, GLboolean))             \
+  X(void, glBlendFuncSeparatei, (GLuint, GLenum, GLenum, GLenum, GLenum))                 \
+  X(void, glBlendEquationi, (GLuint, GLenum))                                             \
+  X(void, glBlendEquationSeparatei, (GLuint, GLenum, GLenum))
+
+#define PG_FIELD(ret, name, args) ret(*name) args;
+typedef struct {
+  PG_GL_INDEXED_FUNCS(PG_FIELD)
+  int ready;
+} pg_indexed;
 
 typedef struct pg_gl {
-#define PG_FIELD(ret, name, args) ret(*name) args;
-  PG_EGL_FUNCS(PG_FIELD)
+#ifndef PION_GPU_HOST_ONLY
+  PG_EGL_SELF_FUNCS(PG_FIELD)
+  PG_GL_SELF_FUNCS(PG_FIELD)
+#endif
+  PG_EGL_HOST_FUNCS(PG_FIELD)
   PG_GL_FUNCS(PG_FIELD)
 #undef PG_FIELD
+  pg_indexed indexed_core, indexed_ext, indexed_oes;
+#ifndef PION_GPU_HOST_ONLY
   EGLDisplay (*eglGetPlatformDisplayEXT)(EGLenum, void *, const EGLint *);
+#endif
 } pg_gl;
 
 static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_gl_state;   /* 0: not tried, 1: ready, -1: failed */
+static char g_gl_err[256];
+static void *g_egl_lib;
+static void *g_gles_lib;
+static pg_gl g_gl;
+#ifndef PION_GPU_HOST_ONLY
 static int g_init_state; /* 0: not tried, 1: ready, -1: failed */
 static char g_init_err[256];
-static pg_gl g_gl;
 static EGLDisplay g_dpy;
 static int g_surfaceless_ctx; /* EGL_KHR_surfaceless_context */
+#endif
 
 #define GL (&g_gl)
 
@@ -306,6 +410,13 @@ typedef struct gb_device {
   EGLSurface surf; /* 1x1 pbuffer, or NULL when surfaceless */
   EGLConfig cfg;
   int current;     /* between pgb_enter and pgb_leave */
+  int adopted;
+  void *host_dpy;
+  void *host_ctx;
+  int es_minor;
+  int n_tex_slots;
+  int n_ubo_slots;
+  const pg_indexed *idx;
   egl_saved saved; /* the thread's bindings at pgb_enter (calls on a device are serialized) */
 } gb_device;
 
@@ -315,6 +426,7 @@ typedef struct gb_buffer {
 
 typedef struct gb_texture {
   GLuint id;
+  int owned; /* 1: delete on free; 0: borrowed host texture */
 } gb_texture;
 
 typedef struct gb_sampler {
@@ -326,6 +438,7 @@ typedef struct gb_rt {
   GLuint msaa_fbo;  /* samples > 1: multisampled renderbuffers, resolved into fbo */
   GLuint msaa_color, depth; /* renderbuffers */
   int w, h, samples, has_depth, has_color;
+  int color_owned;  /* 1: delete color.id on free; 0: borrowed host texture */
   gb_texture color;
   gb_texture dtex;  /* single-sample depth: a sampleable depth texture */
 } gb_rt;
@@ -348,6 +461,7 @@ typedef struct gb_pipeline {
 
 const char *pgb_backend_name(void) { return "gles3"; }
 
+#ifndef PION_GPU_HOST_ONLY
 static int has_ext(const char *list, const char *name) {
   if (!list) {
     return 0;
@@ -360,9 +474,13 @@ static int has_ext(const char *list, const char *name) {
   }
   return 0;
 }
+#endif
 
-static int load_sym(void *lib, const char *name, void *slot) {
+static int load_sym_any(void *lib, const char *name, void *slot) {
   void *p = lib ? dlsym(lib, name) : NULL;
+  if (!p) {
+    p = dlsym(RTLD_DEFAULT, name);
+  }
   if (!p && g_gl.eglGetProcAddress) {
     p = g_gl.eglGetProcAddress(name);
   }
@@ -370,7 +488,23 @@ static int load_sym(void *lib, const char *name, void *slot) {
   return p != NULL;
 }
 
-static void init_once(void) {
+static void load_indexed_gl(pg_indexed *idx, const char *suffix) {
+  char sym[64];
+  idx->ready = 1;
+#define PG_LOAD_GL_IDX(ret, name, args)                                         \
+  do {                                                                          \
+    snprintf(sym, sizeof sym, "%s%s", #name, suffix);                            \
+    if (!load_sym_any(g_gles_lib, sym, &idx->name)) idx->ready = 0;              \
+  } while (0);
+  PG_GL_INDEXED_FUNCS(PG_LOAD_GL_IDX)
+#undef PG_LOAD_GL_IDX
+}
+
+static void init_gl_once_locked(void) {
+  /* Guard against re-running under device_new() while an adopted device thread is reading g_gl. */
+  if (g_gl_state != 0) {
+    return;
+  }
 #if defined(__ANDROID__)
   const char *egl_names[] = {"libEGL.so", NULL};
   const char *gles_names[] = {"libGLESv3.so", "libGLESv2.so", NULL};
@@ -378,29 +512,63 @@ static void init_once(void) {
   const char *egl_names[] = {"libEGL.so.1", "libEGL.so", NULL};
   const char *gles_names[] = {"libGLESv2.so.2", "libGLESv2.so", NULL};
 #endif
-  void *egl = NULL, *gles = NULL;
-  for (int i = 0; !egl && egl_names[i]; i++) {
-    egl = dlopen(egl_names[i], RTLD_NOW | RTLD_LOCAL);
+  if (!g_egl_lib) {
+    for (int i = 0; !g_egl_lib && egl_names[i]; i++) {
+      g_egl_lib = dlopen(egl_names[i], RTLD_NOW | RTLD_LOCAL);
+    }
   }
-  for (int i = 0; !gles && gles_names[i]; i++) {
-    gles = dlopen(gles_names[i], RTLD_NOW | RTLD_LOCAL);
+  if (!g_gles_lib) {
+    for (int i = 0; !g_gles_lib && gles_names[i]; i++) {
+      g_gles_lib = dlopen(gles_names[i], RTLD_NOW | RTLD_LOCAL);
+    }
   }
-  if (!egl || !gles) {
-    snprintf(g_init_err, sizeof g_init_err, "OpenGL ES 3 unavailable: cannot load %s",
-             !egl ? "libEGL" : "libGLESv2");
+  /* Load optional EGL query helpers first so eglGetProcAddress can resolve GLES symbols too. */
+#define PG_LOAD_EGL_HOST(ret, name, args) (void)load_sym_any(g_egl_lib, #name, &g_gl.name);
+  PG_EGL_HOST_FUNCS(PG_LOAD_EGL_HOST)
+#undef PG_LOAD_EGL_HOST
+  const char *missing = NULL;
+#define PG_LOAD_GL(ret, name, args) \
+  if (!load_sym_any(g_gles_lib, #name, &g_gl.name) && !missing) missing = #name;
+  PG_GL_FUNCS(PG_LOAD_GL)
+#undef PG_LOAD_GL
+  if (missing) {
+    snprintf(g_gl_err, sizeof g_gl_err, "OpenGL ES 3 unavailable: missing %s", missing);
+    g_gl_state = -1;
+    return;
+  }
+  load_indexed_gl(&g_gl.indexed_core, "");
+  load_indexed_gl(&g_gl.indexed_ext, "EXT");
+  load_indexed_gl(&g_gl.indexed_oes, "OES");
+  g_gl_state = 1;
+}
+
+#ifndef PION_GPU_HOST_ONLY
+static void init_once(void) {
+  init_gl_once_locked();
+  if (g_gl_state < 0) {
+    snprintf(g_init_err, sizeof g_init_err, "%s", g_gl_err);
     g_init_state = -1;
     return;
   }
-  /* Both stay loaded for the life of the process. */
+  if (!g_egl_lib) {
+    snprintf(g_init_err, sizeof g_init_err, "OpenGL ES 3 unavailable: cannot load libEGL");
+    g_init_state = -1;
+    return;
+  }
+  /* Both libraries stay loaded for the life of the process. */
   const char *missing = NULL;
-#define PG_LOAD_EGL(ret, name, args) \
-  if (!load_sym(egl, #name, &g_gl.name) && !missing) missing = #name;
-  PG_EGL_FUNCS(PG_LOAD_EGL)
-#undef PG_LOAD_EGL
-#define PG_LOAD_GL(ret, name, args) \
-  if (!load_sym(gles, #name, &g_gl.name) && !missing) missing = #name;
-  PG_GL_FUNCS(PG_LOAD_GL)
-#undef PG_LOAD_GL
+#define PG_LOAD_EGL_SELF(ret, name, args) \
+  if (!load_sym_any(g_egl_lib, #name, &g_gl.name) && !missing) missing = #name;
+  PG_EGL_SELF_FUNCS(PG_LOAD_EGL_SELF)
+#undef PG_LOAD_EGL_SELF
+#define PG_LOAD_EGL_HOST_REQ(ret, name, args) \
+  if (!g_gl.name && !missing) missing = #name;
+  PG_EGL_HOST_FUNCS(PG_LOAD_EGL_HOST_REQ)
+#undef PG_LOAD_EGL_HOST_REQ
+#define PG_LOAD_GL_SELF(ret, name, args) \
+  if (!load_sym_any(g_gles_lib, #name, &g_gl.name) && !missing) missing = #name;
+  PG_GL_SELF_FUNCS(PG_LOAD_GL_SELF)
+#undef PG_LOAD_GL_SELF
   if (missing) {
     snprintf(g_init_err, sizeof g_init_err, "OpenGL ES 3 unavailable: missing %s", missing);
     g_init_state = -1;
@@ -410,7 +578,7 @@ static void init_once(void) {
   g_dpy = NULL;
   if (has_ext(client, "EGL_MESA_platform_surfaceless") &&
       (has_ext(client, "EGL_EXT_platform_base") || has_ext(client, "EGL_KHR_platform_base"))) {
-    load_sym(NULL, "eglGetPlatformDisplayEXT", &g_gl.eglGetPlatformDisplayEXT);
+    load_sym_any(NULL, "eglGetPlatformDisplayEXT", &g_gl.eglGetPlatformDisplayEXT);
     if (g_gl.eglGetPlatformDisplayEXT) {
       g_dpy = g_gl.eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
       if (g_dpy && !g_gl.eglInitialize(g_dpy, NULL, NULL)) {
@@ -433,6 +601,7 @@ static void init_once(void) {
   g_surfaceless_ctx = has_ext(g_gl.eglQueryString(g_dpy, EGL_EXTENSIONS), "EGL_KHR_surfaceless_context");
   g_init_state = 1;
 }
+#endif
 
 static void drain_gl_errors(void) {
   for (int i = 0; i < 32 && GL->glGetError() != GL_NO_ERROR; i++) {
@@ -474,6 +643,341 @@ static int max_samples_for(GLenum fmt) {
   return s[0];
 }
 
+/* ---- Host GL state save / restore (adopted devices, scoped per entry point) ---- */
+
+enum {
+  GL_SAVE_BUF = 1 << 0,       /* GL_COPY_WRITE_BUFFER only */
+  GL_SAVE_TEX_SLOT0 = 1 << 1, /* GL_ACTIVE_TEXTURE, unit 0 tex2d, PBO, unpack params */
+  GL_SAVE_PIPE = 1 << 2,      /* GL_CURRENT_PROGRAM only */
+  GL_SAVE_PASS = 1 << 3,      /* full render pass */
+  GL_SAVE_RT = 1 << 4,        /* target allocation and clear, no program change */
+};
+
+typedef struct gl_host_state {
+  int flags;
+  int n_tex;
+  int n_ubo;
+  const pg_indexed *idx;
+  GLint copy_write_buf;
+  GLint active_tex;
+  GLint tex2d[PION_GPU_MAX_TEXTURE_BINDINGS];
+  GLint sampler[PION_GPU_MAX_TEXTURE_BINDINGS];
+  GLint draw_fbo;
+  GLint read_fbo;
+  GLint rbo;
+  GLint vao;
+  GLint vbo;
+  GLint ubo;
+  GLint pbo;
+  GLint prog;
+  GLint ubo_idx[PION_GPU_MAX_BINDING_SLOT + 1];
+  GLint64 ubo_start[PION_GPU_MAX_BINDING_SLOT + 1];
+  GLint64 ubo_size[PION_GPU_MAX_BINDING_SLOT + 1];
+  GLint unpack_align;
+  GLint unpack_row_len;
+  GLint unpack_skip_rows;
+  GLint unpack_skip_pixels;
+  GLint viewport[4];
+  GLboolean scissor_test;
+  GLint scissor_box[4];
+  GLboolean blend;
+  GLint blend_src_rgb, blend_dst_rgb, blend_src_alpha, blend_dst_alpha;
+  GLint blend_eq_rgb, blend_eq_alpha;
+  GLboolean color_writemask[4];
+  GLboolean depth_test;
+  GLboolean depth_writemask;
+  GLint depth_func;
+  GLfloat depth_range[2];
+  GLfloat line_width;
+  GLboolean stencil_test;
+  GLint stencil_writemask;
+  GLint stencil_back_writemask;
+  GLint stencil_clear;
+  GLboolean rasterizer_discard;
+  GLboolean sample_coverage;
+  GLboolean primitive_restart;
+  GLboolean sample_mask;
+  GLboolean sample_alpha_to_coverage;
+  GLboolean cull_face;
+  GLint cull_face_mode;
+  GLint front_face;
+  GLboolean polygon_offset_fill;
+  GLfloat polygon_offset_factor;
+  GLfloat polygon_offset_units;
+  GLboolean dither;
+  GLfloat color_clear[4];
+  GLfloat depth_clear;
+} gl_host_state;
+
+static int check_host_preconditions(const gb_device *d, char **err) {
+  if (!d->adopted) {
+    return PION_GPU_OK;
+  }
+  GLint cur_prog = 0;
+  GL->glGetIntegerv(GL_CURRENT_PROGRAM, &cur_prog);
+  if (cur_prog != 0) {
+    GLint del_status = GL_FALSE;
+    GL->glGetProgramiv((GLuint)cur_prog, GL_DELETE_STATUS, &del_status);
+    if (del_status == GL_TRUE) {
+      drain_gl_errors();
+      pgb_set_err(err, "host current GL program is flagged for deletion");
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
+    GLint link_status = GL_FALSE;
+    GL->glGetProgramiv((GLuint)cur_prog, GL_LINK_STATUS, &link_status);
+    if (link_status != GL_TRUE) {
+      drain_gl_errors();
+      pgb_set_err(err, "host current GL program failed to relink");
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
+  }
+  GLint tf_active = 0, tf_paused = 0;
+  GL->glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &tf_active);
+  GL->glGetIntegerv(GL_TRANSFORM_FEEDBACK_PAUSED, &tf_paused);
+  if (tf_active && !tf_paused) {
+    drain_gl_errors();
+    pgb_set_err(err, "host GL transform feedback is currently active");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  return PION_GPU_OK;
+}
+
+static void gl_state_save(const gb_device *d, gl_host_state *st, int flags) {
+  memset(st, 0, sizeof *st);
+  if (!d->adopted || !flags) {
+    return;
+  }
+  st->flags = flags;
+  if (flags & GL_SAVE_BUF) {
+    GL->glGetIntegerv(GL_COPY_WRITE_BUFFER, &st->copy_write_buf);
+  }
+  if (flags & (GL_SAVE_TEX_SLOT0 | GL_SAVE_RT)) {
+    GL->glGetIntegerv(GL_ACTIVE_TEXTURE, &st->active_tex);
+    GL->glActiveTexture(GL_TEXTURE0);
+    GL->glGetIntegerv(GL_TEXTURE_BINDING_2D, &st->tex2d[0]);
+    GL->glActiveTexture((GLenum)st->active_tex);
+  }
+  if (flags & GL_SAVE_TEX_SLOT0) {
+    GL->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &st->pbo);
+    GL->glGetIntegerv(GL_UNPACK_ALIGNMENT, &st->unpack_align);
+    GL->glGetIntegerv(GL_UNPACK_ROW_LENGTH, &st->unpack_row_len);
+    GL->glGetIntegerv(GL_UNPACK_SKIP_ROWS, &st->unpack_skip_rows);
+    GL->glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &st->unpack_skip_pixels);
+  }
+  if (flags & GL_SAVE_PIPE) {
+    GL->glGetIntegerv(GL_CURRENT_PROGRAM, &st->prog);
+  }
+  if (flags & (GL_SAVE_RT | GL_SAVE_PASS)) {
+    st->idx = d->idx;
+    GL->glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &st->draw_fbo);
+    GL->glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &st->read_fbo);
+    GL->glGetIntegerv(GL_RENDERBUFFER_BINDING, &st->rbo);
+    st->scissor_test = GL->glIsEnabled(GL_SCISSOR_TEST);
+    GL->glGetBooleanv(GL_COLOR_WRITEMASK, st->color_writemask);
+    GL->glGetBooleanv(GL_DEPTH_WRITEMASK, &st->depth_writemask);
+    GL->glGetIntegerv(GL_STENCIL_WRITEMASK, &st->stencil_writemask);
+    GL->glGetIntegerv(GL_STENCIL_BACK_WRITEMASK, &st->stencil_back_writemask);
+    GL->glGetIntegerv(GL_STENCIL_CLEAR_VALUE, &st->stencil_clear);
+    st->rasterizer_discard = GL->glIsEnabled(GL_RASTERIZER_DISCARD);
+    GL->glGetFloatv(GL_COLOR_CLEAR_VALUE, st->color_clear);
+    GL->glGetFloatv(GL_DEPTH_CLEAR_VALUE, &st->depth_clear);
+  }
+  if (flags & GL_SAVE_PASS) {
+    st->n_tex = d->n_tex_slots;
+    st->n_ubo = d->n_ubo_slots;
+    GL->glGetIntegerv(GL_ACTIVE_TEXTURE, &st->active_tex);
+    for (int i = 0; i < st->n_tex; i++) {
+      GL->glActiveTexture(GL_TEXTURE0 + (GLenum)i);
+      GL->glGetIntegerv(GL_TEXTURE_BINDING_2D, &st->tex2d[i]);
+      GL->glGetIntegerv(GL_SAMPLER_BINDING, &st->sampler[i]);
+    }
+    GL->glActiveTexture((GLenum)st->active_tex);
+    GL->glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &st->vao);
+    GL->glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &st->vbo);
+    GL->glGetIntegerv(GL_UNIFORM_BUFFER_BINDING, &st->ubo);
+    GL->glGetIntegerv(GL_CURRENT_PROGRAM, &st->prog);
+    for (int i = 0; i < st->n_ubo; i++) {
+      GL->glGetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, (GLuint)i, &st->ubo_idx[i]);
+      GL->glGetInteger64i_v(GL_UNIFORM_BUFFER_START, (GLuint)i, &st->ubo_start[i]);
+      GL->glGetInteger64i_v(GL_UNIFORM_BUFFER_SIZE, (GLuint)i, &st->ubo_size[i]);
+    }
+    GL->glGetIntegerv(GL_VIEWPORT, st->viewport);
+    GL->glGetIntegerv(GL_SCISSOR_BOX, st->scissor_box);
+    st->blend = GL->glIsEnabled(GL_BLEND);
+    GL->glGetIntegerv(GL_BLEND_SRC_RGB, &st->blend_src_rgb);
+    GL->glGetIntegerv(GL_BLEND_DST_RGB, &st->blend_dst_rgb);
+    GL->glGetIntegerv(GL_BLEND_SRC_ALPHA, &st->blend_src_alpha);
+    GL->glGetIntegerv(GL_BLEND_DST_ALPHA, &st->blend_dst_alpha);
+    GL->glGetIntegerv(GL_BLEND_EQUATION_RGB, &st->blend_eq_rgb);
+    GL->glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &st->blend_eq_alpha);
+    st->depth_test = GL->glIsEnabled(GL_DEPTH_TEST);
+    GL->glGetIntegerv(GL_DEPTH_FUNC, &st->depth_func);
+    GL->glGetFloatv(GL_LINE_WIDTH, &st->line_width);
+    GL->glGetFloatv(GL_DEPTH_RANGE, st->depth_range);
+    st->stencil_test = GL->glIsEnabled(GL_STENCIL_TEST);
+    st->primitive_restart = GL->glIsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    if (d->es_minor >= 1) {
+      st->sample_mask = GL->glIsEnabled(GL_SAMPLE_MASK);
+    }
+    st->sample_coverage = GL->glIsEnabled(GL_SAMPLE_COVERAGE);
+    st->sample_alpha_to_coverage = GL->glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    st->cull_face = GL->glIsEnabled(GL_CULL_FACE);
+    GL->glGetIntegerv(GL_CULL_FACE_MODE, &st->cull_face_mode);
+    GL->glGetIntegerv(GL_FRONT_FACE, &st->front_face);
+    st->polygon_offset_fill = GL->glIsEnabled(GL_POLYGON_OFFSET_FILL);
+    GL->glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &st->polygon_offset_factor);
+    GL->glGetFloatv(GL_POLYGON_OFFSET_UNITS, &st->polygon_offset_units);
+    st->dither = GL->glIsEnabled(GL_DITHER);
+  }
+}
+
+static void set_enabled(GLenum cap, GLboolean on) {
+  if (on) {
+    GL->glEnable(cap);
+  } else {
+    GL->glDisable(cap);
+  }
+}
+
+/* All bridge FBOs use only color attachment zero. Global setters would overwrite
+ * the host's other draw buffers on contexts with independent blend state. */
+static void color_mask(const pg_indexed *idx, GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+  if (idx) {
+    idx->glColorMaski(0, r, g, b, a);
+  } else {
+    GL->glColorMask(r, g, b, a);
+  }
+}
+
+static void blend_enable(const pg_indexed *idx, GLboolean on) {
+  if (!idx) {
+    set_enabled(GL_BLEND, on);
+  } else if (on) {
+    idx->glEnablei(GL_BLEND, 0);
+  } else {
+    idx->glDisablei(GL_BLEND, 0);
+  }
+}
+
+static void blend_params(const pg_indexed *idx, GLenum sr, GLenum dr, GLenum sa, GLenum da,
+                         GLenum rgb, GLenum alpha) {
+  /* Advanced blend equations are only legal with the single-equation setters. */
+  if (idx) {
+    idx->glBlendFuncSeparatei(0, sr, dr, sa, da);
+    if (rgb == alpha) {
+      idx->glBlendEquationi(0, rgb);
+    } else {
+      idx->glBlendEquationSeparatei(0, rgb, alpha);
+    }
+  } else {
+    GL->glBlendFuncSeparate(sr, dr, sa, da);
+    if (rgb == alpha) {
+      GL->glBlendEquation(rgb);
+    } else {
+      GL->glBlendEquationSeparate(rgb, alpha);
+    }
+  }
+}
+
+static void gl_state_restore(const gl_host_state *st) {
+  if (!st->flags) {
+    return;
+  }
+  if (st->flags & GL_SAVE_BUF) {
+    GL->glBindBuffer(GL_COPY_WRITE_BUFFER, (GLuint)st->copy_write_buf);
+  }
+  if (st->flags & (GL_SAVE_TEX_SLOT0 | GL_SAVE_RT)) {
+    GL->glActiveTexture(GL_TEXTURE0);
+    GL->glBindTexture(GL_TEXTURE_2D, (GLuint)st->tex2d[0]);
+    GL->glActiveTexture((GLenum)st->active_tex);
+  }
+  if (st->flags & GL_SAVE_TEX_SLOT0) {
+    GL->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)st->pbo);
+    GL->glPixelStorei(GL_UNPACK_ALIGNMENT, st->unpack_align);
+    GL->glPixelStorei(GL_UNPACK_ROW_LENGTH, st->unpack_row_len);
+    GL->glPixelStorei(GL_UNPACK_SKIP_ROWS, st->unpack_skip_rows);
+    GL->glPixelStorei(GL_UNPACK_SKIP_PIXELS, st->unpack_skip_pixels);
+  }
+  if ((st->flags & GL_SAVE_PIPE) && !(st->flags & GL_SAVE_PASS)) {
+    GL->glUseProgram((GLuint)st->prog);
+  }
+  if (st->flags & (GL_SAVE_RT | GL_SAVE_PASS)) {
+    GL->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)st->draw_fbo);
+    GL->glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)st->read_fbo);
+    GL->glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)st->rbo);
+    set_enabled(GL_SCISSOR_TEST, st->scissor_test);
+    color_mask(st->idx, st->color_writemask[0], st->color_writemask[1],
+               st->color_writemask[2], st->color_writemask[3]);
+    GL->glDepthMask(st->depth_writemask);
+    GL->glStencilMaskSeparate(GL_FRONT, (GLuint)st->stencil_writemask);
+    GL->glStencilMaskSeparate(GL_BACK, (GLuint)st->stencil_back_writemask);
+    GL->glClearStencil(st->stencil_clear);
+    set_enabled(GL_RASTERIZER_DISCARD, st->rasterizer_discard);
+    GL->glClearColor(st->color_clear[0], st->color_clear[1], st->color_clear[2], st->color_clear[3]);
+    GL->glClearDepthf(st->depth_clear);
+  }
+  if (st->flags & GL_SAVE_PASS) {
+    GL->glUseProgram((GLuint)st->prog);
+    /* The VAO retains its element buffer even after the buffer name is deleted. */
+    GL->glBindVertexArray((GLuint)st->vao);
+    GL->glBindBuffer(GL_ARRAY_BUFFER, (GLuint)st->vbo);
+    for (int i = 0; i < st->n_ubo; i++) {
+      GLuint id = (GLuint)st->ubo_idx[i];
+      if (id && st->ubo_size[i] > 0) {
+        GL->glBindBufferRange(GL_UNIFORM_BUFFER, (GLuint)i, id, (GLintptr)st->ubo_start[i],
+                              (GLsizeiptr)st->ubo_size[i]);
+      } else {
+        GL->glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)i, id);
+      }
+    }
+    /* Restore generic UBO binding after indexed slots, which also update it. */
+    GL->glBindBuffer(GL_UNIFORM_BUFFER, (GLuint)st->ubo);
+    for (int i = 0; i < st->n_tex; i++) {
+      GL->glActiveTexture(GL_TEXTURE0 + (GLenum)i);
+      GL->glBindTexture(GL_TEXTURE_2D, (GLuint)st->tex2d[i]);
+      GL->glBindSampler((GLuint)i, (GLuint)st->sampler[i]);
+    }
+    GL->glActiveTexture((GLenum)st->active_tex);
+    GL->glViewport(st->viewport[0], st->viewport[1], st->viewport[2], st->viewport[3]);
+    GL->glScissor(st->scissor_box[0], st->scissor_box[1], st->scissor_box[2], st->scissor_box[3]);
+    blend_enable(st->idx, st->blend);
+    blend_params(st->idx, st->blend_src_rgb, st->blend_dst_rgb, st->blend_src_alpha,
+                 st->blend_dst_alpha, st->blend_eq_rgb, st->blend_eq_alpha);
+    set_enabled(GL_DEPTH_TEST, st->depth_test);
+    GL->glDepthFunc((GLenum)st->depth_func);
+    GL->glLineWidth(st->line_width);
+    GL->glDepthRangef(st->depth_range[0], st->depth_range[1]);
+    set_enabled(GL_STENCIL_TEST, st->stencil_test);
+    set_enabled(GL_PRIMITIVE_RESTART_FIXED_INDEX, st->primitive_restart);
+    /* The pass only disables the mask. A false snapshot also covers ES 3.0. */
+    if (st->sample_mask) {
+      GL->glEnable(GL_SAMPLE_MASK);
+    }
+    set_enabled(GL_SAMPLE_COVERAGE, st->sample_coverage);
+    set_enabled(GL_SAMPLE_ALPHA_TO_COVERAGE, st->sample_alpha_to_coverage);
+    set_enabled(GL_CULL_FACE, st->cull_face);
+    GL->glCullFace((GLenum)st->cull_face_mode);
+    GL->glFrontFace((GLenum)st->front_face);
+    set_enabled(GL_POLYGON_OFFSET_FILL, st->polygon_offset_fill);
+    GL->glPolygonOffset(st->polygon_offset_factor, st->polygon_offset_units);
+    set_enabled(GL_DITHER, st->dither);
+  }
+}
+
+static void fill_caps(pgb_caps *caps) {
+  GLint mt = 0;
+  GL->glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mt);
+  caps->max_texture_dim = mt;
+  caps->float_targets =
+      ext_supported("GL_EXT_color_buffer_float") || ext_supported("GL_EXT_color_buffer_half_float");
+  caps->float_msaa = caps->float_targets && max_samples_for(GL_RG16F) >= 4 &&
+                     max_samples_for(GL_RGBA16F) >= 4;
+  caps->msaa_4x = max_samples_for(GL_RGBA8) >= 4 ? 1 : 0;
+  caps->depth_resolve_4x = caps->msaa_4x;
+  caps->bgra8_targets = 0;
+}
+
+#ifndef PION_GPU_HOST_ONLY
 /* The calling thread's current API and bindings (`eglGetCurrent*` answer for the bound API). */
 static void egl_save(egl_saved *sv) {
   sv->api = GL->eglQueryAPI();
@@ -508,8 +1012,14 @@ static int egl_restore(const egl_saved *sv) {
   }
   return ok ? PION_GPU_OK : PION_GPU_E_DEVICE_LOST;
 }
+#endif
 
 int pgb_device_new(void **out, pgb_caps *caps, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)out, (void)caps;
+  pgb_set_err(err, "self-created GLES3 devices are disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   pthread_mutex_lock(&g_init_lock);
   if (g_init_state == 0) {
     init_once();
@@ -575,16 +1085,7 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
     pgb_set_err(err, "OpenGL ES 3 unavailable: context is not OpenGL ES 3.x");
     return PION_GPU_E_UNSUPPORTED;
   }
-  GLint mt = 0;
-  GL->glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mt);
-  caps->max_texture_dim = mt;
-  caps->float_targets =
-      ext_supported("GL_EXT_color_buffer_float") || ext_supported("GL_EXT_color_buffer_half_float");
-  caps->float_msaa = caps->float_targets && max_samples_for(GL_RG16F) >= 4 &&
-                     max_samples_for(GL_RGBA16F) >= 4;
-  caps->msaa_4x = max_samples_for(GL_RGBA8) >= 4 ? 1 : 0;
-  caps->depth_resolve_4x = caps->msaa_4x;
-  caps->bgra8_targets = 0;
+  fill_caps(caps);
   drain_gl_errors();
   if (pgb_leave(d) != PION_GPU_OK) {
     pgb_device_free(d);
@@ -593,22 +1094,45 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
   }
   *out = d;
   return PION_GPU_OK;
+#endif
 }
 
 void pgb_device_free(void *dev) {
   gb_device *d = (gb_device *)dev;
-  if (d->surf) {
-    GL->eglDestroySurface(g_dpy, d->surf);
+  if (!d) {
+    return;
   }
-  GL->eglDestroyContext(g_dpy, d->ctx);
+#ifndef PION_GPU_HOST_ONLY
+  if (!d->adopted) {
+    if (d->surf) {
+      GL->eglDestroySurface(g_dpy, d->surf);
+    }
+    GL->eglDestroyContext(g_dpy, d->ctx);
+  }
+#endif
   free(d);
 }
 
 /* Saves the calling thread's EGL bindings, then makes this device's context current; the
- * bindings are restored by `pgb_leave`, or here when the switch fails. A host context on the
- * thread is never left unbound (switching contexts flushes it, as EGL specifies). */
+ * bindings are restored by `pgb_leave`, or here when the switch fails. Adopted devices never
+ * switch contexts and only verify the host context is still current. */
 int pgb_enter(void *dev) {
   gb_device *d = (gb_device *)dev;
+  if (d->adopted) {
+    if (!GL->eglGetCurrentContext || GL->eglGetCurrentContext() != (EGLContext)d->host_ctx) {
+      return PION_GPU_E_DEVICE_LOST;
+    }
+    if (d->host_dpy &&
+        (!GL->eglGetCurrentDisplay || GL->eglGetCurrentDisplay() != (EGLDisplay)d->host_dpy)) {
+      return PION_GPU_E_DEVICE_LOST;
+    }
+    d->current = 1;
+    drain_gl_errors();
+    return PION_GPU_OK;
+  }
+#ifdef PION_GPU_HOST_ONLY
+  return PION_GPU_E_UNSUPPORTED;
+#else
   egl_save(&d->saved);
   if (!GL->eglBindAPI(EGL_OPENGL_ES_API) ||
       !GL->eglMakeCurrent(g_dpy, d->surf, d->surf, d->ctx)) {
@@ -618,22 +1142,32 @@ int pgb_enter(void *dev) {
   d->current = 1;
   drain_gl_errors();
   return PION_GPU_OK;
+#endif
 }
 
 int pgb_leave(void *dev) {
   gb_device *d = (gb_device *)dev;
   d->current = 0;
+  if (d->adopted) {
+    return PION_GPU_OK;
+  }
+#ifdef PION_GPU_HOST_ONLY
+  return PION_GPU_OK;
+#else
   return egl_restore(&d->saved);
+#endif
 }
 
 /* ---- Buffers ---- */
 
 int pgb_buffer_new(void *dev, int usage, const void *data, size_t len, void **out) {
-  (void)dev;
+  gb_device *d = (gb_device *)dev;
   gb_buffer *b = (gb_buffer *)calloc(1, sizeof *b);
   if (!b) {
     return PION_GPU_E_OUT_OF_MEMORY;
   }
+  gl_host_state st;
+  gl_state_save(d, &st, GL_SAVE_BUF);
   GL->glGenBuffers(1, &b->id);
   GL->glBindBuffer(GL_COPY_WRITE_BUFFER, b->id);
   GL->glBufferData(GL_COPY_WRITE_BUFFER, (GLsizeiptr)len, data,
@@ -642,25 +1176,32 @@ int pgb_buffer_new(void *dev, int usage, const void *data, size_t len, void **ou
   int rc = gl_status(NULL, "glBufferData");
   if (rc != PION_GPU_OK) {
     GL->glDeleteBuffers(1, &b->id);
+    gl_state_restore(&st);
     free(b);
     return rc;
   }
+  gl_state_restore(&st);
   *out = b;
   return PION_GPU_OK;
 }
 
 int pgb_buffer_write(void *dev, void *buf, size_t offset, const void *data, size_t len) {
-  (void)dev;
+  gb_device *d = (gb_device *)dev;
   gb_buffer *b = (gb_buffer *)buf;
+  gl_host_state st;
+  gl_state_save(d, &st, GL_SAVE_BUF);
   GL->glBindBuffer(GL_COPY_WRITE_BUFFER, b->id);
   GL->glBufferSubData(GL_COPY_WRITE_BUFFER, (GLintptr)offset, (GLsizeiptr)len, data);
   GL->glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-  return gl_status(NULL, "glBufferSubData");
+  int rc = gl_status(NULL, "glBufferSubData");
+  gl_state_restore(&st);
+  return rc;
 }
 
 void pgb_buffer_free(void *dev, void *buf) {
+  gb_device *d = (gb_device *)dev;
   gb_buffer *b = (gb_buffer *)buf;
-  if (((gb_device *)dev)->current) {
+  if (d->current) {
     GL->glDeleteBuffers(1, &b->id);
   }
   free(b);
@@ -705,7 +1246,11 @@ static int mip_levels(int w, int h) {
 
 int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *data, void **out,
                     char **err) {
-  (void)dev;
+  gb_device *d = (gb_device *)dev;
+  if (d->adopted && mipmaps) {
+    pgb_set_err(err, "mipmapped texture_new is not supported on adopted GLES3 devices");
+    return PION_GPU_E_UNSUPPORTED;
+  }
   GLenum ifmt, f, type;
   int bpp;
   fmt_gl(fmt, &ifmt, &f, &type, &bpp);
@@ -722,10 +1267,19 @@ int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *d
     free(zero);
     return PION_GPU_E_OUT_OF_MEMORY;
   }
+  t->owned = 1;
+  gl_host_state st;
+  gl_state_save(d, &st, GL_SAVE_TEX_SLOT0);
   GL->glGenTextures(1, &t->id);
   GL->glActiveTexture(GL_TEXTURE0);
   GL->glBindTexture(GL_TEXTURE_2D, t->id);
   GL->glTexStorage2D(GL_TEXTURE_2D, mipmaps ? mip_levels(w, h) : 1, ifmt, w, h);
+  if (d->adopted) {
+    GL->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    GL->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    GL->glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    GL->glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+  }
   GL->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
   GL->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, f, type, data);
   int rc = gl_status(err, "texture upload");
@@ -746,23 +1300,35 @@ int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *d
   free(zero);
   if (rc != PION_GPU_OK) {
     GL->glDeleteTextures(1, &t->id);
+    gl_state_restore(&st);
     free(t);
     return rc;
   }
+  gl_state_restore(&st);
   *out = t;
   return PION_GPU_OK;
 }
 
 void pgb_texture_free(void *dev, void *tex) {
+  gb_device *d = (gb_device *)dev;
   gb_texture *t = (gb_texture *)tex;
-  if (((gb_device *)dev)->current) {
+  if (d->current && t->owned) {
     GL->glDeleteTextures(1, &t->id);
   }
   free(t);
 }
 
 int pgb_texture_generate_mipmaps(void *dev, void *tex, char **err) {
-  (void)dev;
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)tex;
+  pgb_set_err(err, "generate_mipmaps is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
+  gb_device *d = (gb_device *)dev;
+  if (d->adopted) {
+    pgb_set_err(err, "generate_mipmaps is not supported on adopted GLES3 devices");
+    return PION_GPU_E_UNSUPPORTED;
+  }
   GL->glActiveTexture(GL_TEXTURE0);
   GL->glBindTexture(GL_TEXTURE_2D, ((gb_texture *)tex)->id);
   GL->glGenerateMipmap(GL_TEXTURE_2D);
@@ -777,6 +1343,7 @@ int pgb_texture_generate_mipmaps(void *dev, void *tex, char **err) {
   }
   pgb_set_err(err, "mipmap generation is not supported for this format on this device");
   return PION_GPU_E_UNSUPPORTED;
+#endif
 }
 
 static GLint wrap_gl(int m) {
@@ -836,8 +1403,9 @@ int pgb_sampler_new(void *dev, const pgb_sampler_desc *sd, void **out) {
 }
 
 void pgb_sampler_free(void *dev, void *samp) {
+  gb_device *d = (gb_device *)dev;
   gb_sampler *s = (gb_sampler *)samp;
-  if (((gb_device *)dev)->current) {
+  if (d->current) {
     GL->glDeleteSamplers(1, &s->id);
   }
   free(s);
@@ -858,7 +1426,7 @@ static void rt_delete(gb_rt *r) {
   if (r->depth) {
     GL->glDeleteRenderbuffers(1, &r->depth);
   }
-  if (r->color.id) {
+  if (r->color_owned && r->color.id) {
     GL->glDeleteTextures(1, &r->color.id);
   }
   if (r->dtex.id) {
@@ -876,7 +1444,7 @@ static GLenum depth_attachment(int depth_fmt) {
  * target has no color attachment and draws into no color buffer. */
 int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int mipmaps, void **out,
                void **color, void **depth, char **err) {
-  (void)dev;
+  gb_device *d = (gb_device *)dev;
   gb_rt *r = (gb_rt *)calloc(1, sizeof *r);
   if (!r) {
     return PION_GPU_E_OUT_OF_MEMORY;
@@ -886,6 +1454,9 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int
   r->samples = samples;
   r->has_depth = depth_fmt != PION_GPU_FMT_NONE;
   r->has_color = fmt != PION_GPU_FMT_NONE;
+  r->color_owned = r->has_color;
+  r->color.owned = r->has_color;
+  r->dtex.owned = r->has_depth;
   GLenum ifmt = 0, f, type, difmt = 0;
   int bpp;
   if (r->has_color) {
@@ -894,6 +1465,8 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int
   if (r->has_depth) {
     fmt_gl(depth_fmt, &difmt, &f, &type, &bpp);
   }
+  gl_host_state st;
+  gl_state_save(d, &st, GL_SAVE_RT);
   GL->glActiveTexture(GL_TEXTURE0);
   GL->glGenFramebuffers(1, &r->fbo);
   GL->glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
@@ -941,16 +1514,20 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int
   }
   if (rc != PION_GPU_OK) {
     rt_delete(r);
+    gl_state_restore(&st);
     free(r);
     return rc;
   }
   /* Zero the new target (and its depth to 1) so it never shows earlier memory. */
   GL->glBindFramebuffer(GL_FRAMEBUFFER, r->msaa_fbo ? r->msaa_fbo : r->fbo);
+  GL->glDisable(GL_RASTERIZER_DISCARD);
   GL->glDisable(GL_SCISSOR_TEST);
-  GL->glColorMask(1, 1, 1, 1);
+  color_mask(d->idx, 1, 1, 1, 1);
   GL->glDepthMask(1);
+  GL->glStencilMask(0xFFu);
   GL->glClearColor(0, 0, 0, 0);
   GL->glClearDepthf(1.0f);
+  GL->glClearStencil(0);
   GL->glClear((r->has_color ? GL_COLOR_BUFFER_BIT : 0) |
               (r->has_depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : 0));
   if (r->msaa_fbo) {
@@ -958,7 +1535,10 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int
     GL->glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
     GL->glClear(GL_COLOR_BUFFER_BIT | (r->has_depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : 0));
   }
-  GL->glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (!d->adopted) {
+    GL->glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  }
+  gl_state_restore(&st);
   *out = r;
   *color = r->has_color ? &r->color : NULL;
   *depth = r->dtex.id ? &r->dtex : NULL;
@@ -966,8 +1546,9 @@ int pgb_rt_new(void *dev, int w, int h, int fmt, int depth_fmt, int samples, int
 }
 
 void pgb_rt_free(void *dev, void *rt) {
+  gb_device *d = (gb_device *)dev;
   gb_rt *r = (gb_rt *)rt;
-  if (((gb_device *)dev)->current) {
+  if (d->current) {
     rt_delete(r);
   }
   free(r);
@@ -1153,30 +1734,38 @@ static GLenum op_gl(int o) {
 
 int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t *ub_min_size,
                      char **err) {
-  (void)dev;
+  gb_device *d = (gb_device *)dev;
   if (!pd->glsl_vertex[0] || !pd->glsl_fragment[0]) {
     pgb_set_err(err, "the gles3 backend needs glsl_vertex and glsl_fragment");
     return PION_GPU_E_SHADER_COMPILE;
   }
-  int rc = PION_GPU_OK;
+  int rc = check_host_preconditions(d, err);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
   char *vsrc = wrap_vertex(pd->glsl_vertex, err, &rc);
   if (!vsrc) {
     return rc;
   }
+  char *fsrc = wrap_fragment(pd->glsl_fragment, err, &rc);
+  if (!fsrc) {
+    free(vsrc);
+    return rc;
+  }
+  gl_host_state st;
+  gl_state_save(d, &st, GL_SAVE_PIPE);
   GLuint vs = compile(GL_VERTEX_SHADER, vsrc, "vertex shader", err, &rc);
   free(vsrc);
   if (!vs) {
-    return rc;
-  }
-  char *fsrc = wrap_fragment(pd->glsl_fragment, err, &rc);
-  if (!fsrc) {
-    GL->glDeleteShader(vs);
+    free(fsrc);
+    gl_state_restore(&st);
     return rc;
   }
   GLuint fs = compile(GL_FRAGMENT_SHADER, fsrc, "fragment shader", err, &rc);
   free(fsrc);
   if (!fs) {
     GL->glDeleteShader(vs);
+    gl_state_restore(&st);
     return rc;
   }
   GLuint prog = GL->glCreateProgram();
@@ -1192,11 +1781,13 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
       *err = shader_log(prog, 1, "link");
     }
     GL->glDeleteProgram(prog);
+    gl_state_restore(&st);
     return PION_GPU_E_PIPELINE_LINK;
   }
   gb_pipeline *p = (gb_pipeline *)calloc(1, sizeof *p);
   if (!p) {
     GL->glDeleteProgram(prog);
+    gl_state_restore(&st);
     return PION_GPU_E_OUT_OF_MEMORY;
   }
   p->prog = prog;
@@ -1249,16 +1840,19 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   if (rc != PION_GPU_OK) {
     GL->glDeleteVertexArrays(1, &p->vao);
     GL->glDeleteProgram(prog);
+    gl_state_restore(&st);
     free(p);
     return rc;
   }
+  gl_state_restore(&st);
   *out = p;
   return PION_GPU_OK;
 }
 
 void pgb_pipeline_free(void *dev, void *pipe) {
+  gb_device *d = (gb_device *)dev;
   gb_pipeline *p = (gb_pipeline *)pipe;
-  if (((gb_device *)dev)->current) {
+  if (d->current) {
     GL->glDeleteVertexArrays(1, &p->vao);
     GL->glDeleteProgram(p->prog);
   }
@@ -1291,7 +1885,7 @@ int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out, 
 
 /* ---- Render pass ---- */
 
-static void apply_pipeline(const gb_pipeline *p) {
+static void apply_pipeline(const gb_device *d, const gb_pipeline *p) {
   GL->glUseProgram(p->prog);
   GL->glBindVertexArray(p->vao);
   if (p->cull_mode == PION_GPU_CULL_NONE) {
@@ -1316,24 +1910,35 @@ static void apply_pipeline(const gb_pipeline *p) {
   } else {
     GL->glDisable(GL_POLYGON_OFFSET_FILL);
   }
+  blend_enable(d->idx, p->blend_enabled);
   if (p->blend_enabled) {
-    GL->glEnable(GL_BLEND);
-    GL->glBlendFuncSeparate(blend_gl(p->src_rgb), blend_gl(p->dst_rgb), blend_gl(p->src_alpha),
-                            blend_gl(p->dst_alpha));
-    GL->glBlendEquationSeparate(op_gl(p->op_rgb), op_gl(p->op_alpha));
-  } else {
-    GL->glDisable(GL_BLEND);
+    blend_params(d->idx, blend_gl(p->src_rgb), blend_gl(p->dst_rgb), blend_gl(p->src_alpha),
+                 blend_gl(p->dst_alpha), op_gl(p->op_rgb), op_gl(p->op_alpha));
   }
 }
 
-int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *draws, int n,
-                    char **err) {
-  (void)dev;
-  gb_rt *rt = (gb_rt *)rtp;
+static int render_pass_core(gb_device *d, gb_rt *rt, const pgb_pass *pass, const pgb_draw *draws,
+                            int n, int is_host, char **err) {
+  int pre = check_host_preconditions(d, err);
+  if (pre != PION_GPU_OK) {
+    return pre;
+  }
+  gl_host_state st;
+  gl_state_save(d, &st, GL_SAVE_PASS);
   GL->glBindFramebuffer(GL_FRAMEBUFFER, rt->msaa_fbo ? rt->msaa_fbo : rt->fbo);
+  GL->glDisable(GL_RASTERIZER_DISCARD);
+  GL->glDisable(GL_STENCIL_TEST);
+  GL->glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+  if (d->es_minor >= 1) {
+    GL->glDisable(GL_SAMPLE_MASK);
+  }
+  GL->glDisable(GL_SAMPLE_COVERAGE);
+  GL->glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
   GL->glDisable(GL_DITHER);
   GL->glDisable(GL_SCISSOR_TEST);
-  GL->glColorMask(1, 1, 1, 1);
+  color_mask(d->idx, 1, 1, 1, 1);
+  GL->glLineWidth(1.0f);
+  GL->glDepthRangef(0.0f, 1.0f);
   GLbitfield clear = 0;
   if (pass->has_clear_color && rt->has_color) {
     GL->glClearColor(pass->clear_color[0], pass->clear_color[1], pass->clear_color[2],
@@ -1351,18 +1956,18 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
   GL->glViewport(pass->vx, pass->vy, pass->vw, pass->vh);
   const gb_pipeline *cur = NULL;
   for (int i = 0; i < n; i++) {
-    const pgb_draw *d = &draws[i];
-    if (d->count == 0 || d->instance_count == 0 || (d->has_scissor && (d->sw == 0 || d->sh == 0))) {
+    const pgb_draw *dr = &draws[i];
+    if (dr->count == 0 || dr->instance_count == 0 || (dr->has_scissor && (dr->sw == 0 || dr->sh == 0))) {
       continue;
     }
-    const gb_pipeline *p = (const gb_pipeline *)d->pipeline;
+    const gb_pipeline *p = (const gb_pipeline *)dr->pipeline;
     if (p != cur) {
-      apply_pipeline(p);
+      apply_pipeline(d, p);
       cur = p;
     }
-    if (d->has_scissor) {
+    if (dr->has_scissor) {
       GL->glEnable(GL_SCISSOR_TEST);
-      GL->glScissor(d->sx, d->sy, d->sw, d->sh);
+      GL->glScissor(dr->sx, dr->sy, dr->sw, dr->sh);
     } else {
       GL->glDisable(GL_SCISSOR_TEST);
     }
@@ -1372,7 +1977,7 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
       GLuint loc = (GLuint)at->location;
       int stride = p->stream_stride[at->slot];
       const void *off = (const void *)(intptr_t)at->offset;
-      GL->glBindBuffer(GL_ARRAY_BUFFER, ((const gb_buffer *)d->vertex_buffers[at->slot])->id);
+      GL->glBindBuffer(GL_ARRAY_BUFFER, ((const gb_buffer *)dr->vertex_buffers[at->slot])->id);
       GL->glEnableVertexAttribArray(loc);
       if (at->format == PION_GPU_VF_UINT32) {
         GL->glVertexAttribIPointer(loc, 1, GL_UNSIGNED_INT, stride, off);
@@ -1381,31 +1986,31 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
       }
       GL->glVertexAttribDivisor(loc, p->stream_step[at->slot] == PION_GPU_STEP_INSTANCE ? 1 : 0);
     }
-    for (int u = 0; u < d->n_uniforms; u++) {
-      GL->glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)d->uniform_slot[u],
-                           ((const gb_buffer *)d->uniform_buffer[u])->id);
+    for (int u = 0; u < dr->n_uniforms; u++) {
+      GL->glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)dr->uniform_slot[u],
+                           ((const gb_buffer *)dr->uniform_buffer[u])->id);
     }
     for (int t = 0; t < p->n_tb; t++) {
       GLuint tex = 0, samp = 0;
-      for (int k = 0; k < d->n_textures; k++) {
-        if (d->textures[k].tex_slot == p->tb_tex[t]) {
-          tex = ((const gb_texture *)d->textures[k].texture)->id;
+      for (int k = 0; k < dr->n_textures; k++) {
+        if (dr->textures[k].tex_slot == p->tb_tex[t]) {
+          tex = ((const gb_texture *)dr->textures[k].texture)->id;
         }
-        if (d->textures[k].samp_slot == p->tb_samp[t]) {
-          samp = ((const gb_sampler *)d->textures[k].sampler)->id;
+        if (dr->textures[k].samp_slot == p->tb_samp[t]) {
+          samp = ((const gb_sampler *)dr->textures[k].sampler)->id;
         }
       }
       GL->glActiveTexture(GL_TEXTURE0 + (GLenum)t);
       GL->glBindTexture(GL_TEXTURE_2D, tex);
       GL->glBindSampler((GLuint)t, samp);
     }
-    if (d->index_buffer) {
-      int isz = d->index_is_u32 ? 4 : 2;
-      GL->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ((const gb_buffer *)d->index_buffer)->id);
-      GL->glDrawElementsInstanced(cur->mode, d->count, d->index_is_u32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
-                                  (const void *)((intptr_t)d->first * isz), d->instance_count);
+    if (dr->index_buffer) {
+      int isz = dr->index_is_u32 ? 4 : 2;
+      GL->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ((const gb_buffer *)dr->index_buffer)->id);
+      GL->glDrawElementsInstanced(cur->mode, dr->count, dr->index_is_u32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                                  (const void *)((intptr_t)dr->first * isz), dr->instance_count);
     } else {
-      GL->glDrawArraysInstanced(cur->mode, d->first, d->count, d->instance_count);
+      GL->glDrawArraysInstanced(cur->mode, dr->first, dr->count, dr->instance_count);
     }
   }
   if (cur) {
@@ -1429,22 +2034,36 @@ int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *
                             GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
     }
   }
-  GL->glBindFramebuffer(GL_FRAMEBUFFER, 0);
-  GL->glFinish();
-  return gl_status(err, "render pass");
+#ifndef PION_GPU_HOST_ONLY
+  if (!is_host) {
+    GL->glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    GL->glFinish();
+  }
+#else
+  (void)is_host;
+#endif
+  int rc = gl_status(err, "render pass");
+  gl_state_restore(&st);
+  return rc;
 }
 
-int pgb_read_rgba8(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
-  (void)dev;
-  gb_rt *rt = (gb_rt *)rtp;
-  GL->glBindFramebuffer(GL_READ_FRAMEBUFFER, rt->fbo);
-  GL->glPixelStorei(GL_PACK_ALIGNMENT, 4);
-  /* Row 0 of the framebuffer is the top of the image (see the file comment). */
-  GL->glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
-  GL->glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-  return gl_status(err, "glReadPixels");
+int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *draws, int n,
+                    char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)rtp, (void)pass, (void)draws, (void)n;
+  pgb_set_err(err, "synchronous render_pass is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
+  gb_device *d = (gb_device *)dev;
+  if (d->adopted) {
+    pgb_set_err(err, "adopted devices must use pion_gpu_render_pass_host");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  return render_pass_core(d, (gb_rt *)rtp, pass, draws, n, 0, err);
+#endif
 }
 
+#ifndef PION_GPU_HOST_ONLY
 /* IEEE binary32 -> binary16, round to nearest even (exact for values a half holds). */
 static uint16_t f32_to_f16(float f) {
   uint32_t u;
@@ -1475,11 +2094,34 @@ static uint16_t f32_to_f16(float f) {
   }
   return (uint16_t)(sign | h);
 }
+#endif
+
+int pgb_read_rgba8(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)rtp, (void)w, (void)h, (void)out;
+  pgb_set_err(err, "readback is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
+  (void)dev;
+  gb_rt *rt = (gb_rt *)rtp;
+  GL->glBindFramebuffer(GL_READ_FRAMEBUFFER, rt->fbo);
+  GL->glPixelStorei(GL_PACK_ALIGNMENT, 4);
+  /* Row 0 of the framebuffer is the top of the image (see the file comment). */
+  GL->glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
+  GL->glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+  return gl_status(err, "glReadPixels");
+#endif
+}
 
 /* GLES 3 guarantees RGBA / FLOAT reads of a float color buffer (half-float reads are optional),
  * so the floats are read and narrowed here; the values come from a half-float buffer, so the
  * conversion is exact. */
 int pgb_read_rgba16f(void *dev, void *rtp, int w, int h, unsigned char *out, char **err) {
+#ifdef PION_GPU_HOST_ONLY
+  (void)dev, (void)rtp, (void)w, (void)h, (void)out;
+  pgb_set_err(err, "readback is disabled under PION_GPU_HOST_ONLY");
+  return PION_GPU_E_UNSUPPORTED;
+#else
   (void)dev;
   gb_rt *rt = (gb_rt *)rtp;
   if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 16 / (size_t)h) {
@@ -1504,39 +2146,300 @@ int pgb_read_rgba16f(void *dev, void *rtp, int w, int h, unsigned char *out, cha
   }
   free(tmp);
   return rc;
+#endif
 }
 
-/* ---- Host device adoption (not implemented for GLES3) ---- */
+/* ---- Host device adoption (GLES3) ---- */
+
+static int parse_host_tex_id(void *native_tex, GLuint *out_id, char **err) {
+  uintptr_t raw = (uintptr_t)native_tex;
+  if (raw == 0 || raw > UINT32_MAX) {
+    pgb_set_err(err, "host GL texture id must be a non-zero GLuint");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  GLuint id = (GLuint)raw;
+  if (GL->glIsTexture(id) != GL_TRUE) {
+    pgb_set_err(err, "host handle is not a valid GL texture");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  *out_id = id;
+  return PION_GPU_OK;
+}
 
 int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_caps *caps,
                      char **err) {
-  (void)backend, (void)device, (void)context, (void)out, (void)caps;
-  pgb_set_err(err, "host device adoption is not supported on the gles3 backend");
-  return PION_GPU_E_UNSUPPORTED;
+  if (backend != PION_GPU_HOST_GLES3) {
+    pgb_set_err(err, "this build uses the gles3 backend");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  if (!context) {
+    pgb_set_err(err, "GLES3 host context must be non-NULL");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  pthread_mutex_lock(&g_init_lock);
+  if (g_gl_state == 0) {
+    init_gl_once_locked();
+  }
+  int st = g_gl_state;
+  pthread_mutex_unlock(&g_init_lock);
+  if (st < 0) {
+    pgb_set_err(err, g_gl_err);
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  if (!GL->eglGetCurrentContext) {
+    pgb_set_err(err, "OpenGL ES 3 unavailable: missing eglGetCurrentContext");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  if (GL->eglGetCurrentContext() != (EGLContext)context) {
+    pgb_set_err(err, "host EGLContext is not current on this thread");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  if (device) {
+    if (!GL->eglGetCurrentDisplay) {
+      pgb_set_err(err, "OpenGL ES 3 unavailable: missing eglGetCurrentDisplay");
+      return PION_GPU_E_UNSUPPORTED;
+    }
+    if (GL->eglGetCurrentDisplay() != (EGLDisplay)device) {
+      pgb_set_err(err, "host EGLDisplay does not match the current display");
+      return PION_GPU_E_INVALID_ARGUMENT;
+    }
+  }
+  const char *ver = (const char *)GL->glGetString(GL_VERSION);
+  if (!ver || strncmp(ver, "OpenGL ES 3", 11) != 0) {
+    drain_gl_errors();
+    pgb_set_err(err, "OpenGL ES 3 unavailable: current context is not OpenGL ES 3.x");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  int minor = (ver[11] == '.' && ver[12] >= '0' && ver[12] <= '9') ? (ver[12] - '0') : 0;
+  gb_device *d = (gb_device *)calloc(1, sizeof *d);
+  if (!d) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  d->adopted = 1;
+  d->host_dpy = device;
+  d->host_ctx = context;
+  d->es_minor = minor;
+  GLint max_tex = 0, max_ubo = 0;
+  GL->glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_tex);
+  GL->glGetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &max_ubo);
+  if (max_tex < 0) {
+    max_tex = 0;
+  }
+  if (max_tex > PION_GPU_MAX_TEXTURE_BINDINGS) {
+    max_tex = PION_GPU_MAX_TEXTURE_BINDINGS;
+  }
+  if (max_ubo < 0) {
+    max_ubo = 0;
+  }
+  if (max_ubo > PION_GPU_MAX_BINDING_SLOT + 1) {
+    max_ubo = PION_GPU_MAX_BINDING_SLOT + 1;
+  }
+  d->n_tex_slots = max_tex;
+  d->n_ubo_slots = max_ubo;
+  if (minor >= 2) {
+    d->idx = &g_gl.indexed_core;
+  } else if (ext_supported("GL_EXT_draw_buffers_indexed")) {
+    d->idx = &g_gl.indexed_ext;
+  } else if (ext_supported("GL_OES_draw_buffers_indexed")) {
+    d->idx = &g_gl.indexed_oes;
+  }
+  if (d->idx && !d->idx->ready) {
+    free(d);
+    pgb_set_err(err, "missing indexed draw buffer entry points");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  fill_caps(caps);
+  drain_gl_errors();
+  *out = d;
+  return PION_GPU_OK;
 }
 
 int pgb_texture_wrap(void *dev, void *native_tex, int w, int h, int fmt, int levels, void **out,
                      char **err) {
-  (void)dev, (void)native_tex, (void)w, (void)h, (void)fmt, (void)levels, (void)out;
-  pgb_set_err(err, "host texture wrapping is not supported on the gles3 backend");
-  return PION_GPU_E_UNSUPPORTED;
+  (void)w, (void)h, (void)levels;
+  gb_device *d = (gb_device *)dev;
+  if (fmt == PION_GPU_FMT_BGRA8_UNORM) {
+    pgb_set_err(err, "Bgra8Unorm textures are not supported on the gles3 backend");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  GLuint id = 0;
+  int rc = parse_host_tex_id(native_tex, &id, err);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
+  gl_host_state st;
+  gl_state_save(d, &st, GL_SAVE_TEX_SLOT0);
+  drain_gl_errors();
+  GL->glActiveTexture(GL_TEXTURE0);
+  GL->glBindTexture(GL_TEXTURE_2D, id);
+  GLenum bind_err = GL->glGetError();
+  gl_state_restore(&st);
+  if (bind_err != GL_NO_ERROR) {
+    drain_gl_errors();
+    pgb_set_err(err, "host texture is not a GL_TEXTURE_2D texture");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  gb_texture *t = (gb_texture *)calloc(1, sizeof *t);
+  if (!t) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  t->id = id;
+  t->owned = 0;
+  *out = t;
+  return PION_GPU_OK;
 }
 
 int pgb_rt_wrap(void *dev, void *native_color, int w, int h, int fmt, int levels, int depth_fmt,
                 int samples, void **out, void **color, void **depth, int *sampleable, char **err) {
-  (void)dev, (void)native_color, (void)w, (void)h, (void)fmt, (void)levels, (void)depth_fmt,
-      (void)samples, (void)out, (void)color, (void)depth, (void)sampleable;
-  pgb_set_err(err, "host render target wrapping is not supported on the gles3 backend");
-  return PION_GPU_E_UNSUPPORTED;
+  (void)levels;
+  gb_device *d = (gb_device *)dev;
+  *sampleable = 0;
+  if (fmt == PION_GPU_FMT_BGRA8_UNORM) {
+    pgb_set_err(err, "Bgra8Unorm render targets are not supported on the gles3 backend");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  GLuint color_id = 0;
+  int rc = parse_host_tex_id(native_color, &color_id, err);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
+  GLenum ifmt = 0, f, type, difmt = 0;
+  int bpp;
+  fmt_gl(fmt, &ifmt, &f, &type, &bpp);
+  if (depth_fmt != PION_GPU_FMT_NONE) {
+    fmt_gl(depth_fmt, &difmt, &f, &type, &bpp);
+  }
+  if (samples > 1) {
+    if (max_samples_for(ifmt) < samples) {
+      pgb_set_err(err, "host device does not support multisampling for the color format");
+      return PION_GPU_E_UNSUPPORTED;
+    }
+    if (depth_fmt != PION_GPU_FMT_NONE && max_samples_for(difmt) < samples) {
+      pgb_set_err(err, "host device does not support multisampling for the depth format");
+      return PION_GPU_E_UNSUPPORTED;
+    }
+  }
+  gb_rt *r = (gb_rt *)calloc(1, sizeof *r);
+  if (!r) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  r->w = w;
+  r->h = h;
+  r->samples = samples;
+  r->has_depth = depth_fmt != PION_GPU_FMT_NONE;
+  r->has_color = 1;
+  r->color_owned = 0;
+  r->color.id = color_id;
+  r->color.owned = 0;
+  r->dtex.owned = r->has_depth;
+
+  gl_host_state st;
+  gl_state_save(d, &st, GL_SAVE_RT);
+  drain_gl_errors();
+  GL->glActiveTexture(GL_TEXTURE0);
+  GL->glBindTexture(GL_TEXTURE_2D, color_id);
+  if (GL->glGetError() != GL_NO_ERROR) {
+    drain_gl_errors();
+    gl_state_restore(&st);
+    free(r);
+    pgb_set_err(err, "host render target texture is not a GL_TEXTURE_2D texture");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  GL->glBindTexture(GL_TEXTURE_2D, 0);
+
+  GL->glGenFramebuffers(1, &r->fbo);
+  GL->glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
+  GL->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_id, 0);
+  if (r->has_depth) {
+    GL->glGenTextures(1, &r->dtex.id);
+    GL->glBindTexture(GL_TEXTURE_2D, r->dtex.id);
+    GL->glTexStorage2D(GL_TEXTURE_2D, 1, difmt, w, h);
+    GL->glBindTexture(GL_TEXTURE_2D, 0);
+    GL->glFramebufferTexture2D(GL_FRAMEBUFFER, depth_attachment(depth_fmt), GL_TEXTURE_2D, r->dtex.id, 0);
+  }
+  int ok = GL->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  if (ok && samples > 1) {
+    GL->glGenRenderbuffers(1, &r->msaa_color);
+    GL->glBindRenderbuffer(GL_RENDERBUFFER, r->msaa_color);
+    GL->glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, ifmt, w, h);
+    GL->glGenFramebuffers(1, &r->msaa_fbo);
+    GL->glBindFramebuffer(GL_FRAMEBUFFER, r->msaa_fbo);
+    GL->glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, r->msaa_color);
+    if (r->has_depth) {
+      GL->glGenRenderbuffers(1, &r->depth);
+      GL->glBindRenderbuffer(GL_RENDERBUFFER, r->depth);
+      GL->glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, difmt, w, h);
+      GL->glFramebufferRenderbuffer(GL_FRAMEBUFFER, depth_attachment(depth_fmt), GL_RENDERBUFFER, r->depth);
+    }
+    ok = ok && GL->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  }
+  rc = gl_status(err, "wrapped render target");
+  if (rc == PION_GPU_OK && !ok) {
+    pgb_set_err(err, "wrapped render target configuration is not supported by this device");
+    rc = PION_GPU_E_UNSUPPORTED;
+  }
+  if (rc != PION_GPU_OK) {
+    rt_delete(r);
+    gl_state_restore(&st);
+    free(r);
+    return rc;
+  }
+  /* Initialize only bridge-owned attachments; never clear the borrowed color texture. */
+  GLbitfield dmask =
+      depth_fmt == PION_GPU_FMT_DEPTH24_STENCIL8 ? (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)
+                                                 : GL_DEPTH_BUFFER_BIT;
+  if (r->has_depth) {
+    GL->glBindFramebuffer(GL_FRAMEBUFFER, r->fbo);
+    GL->glDisable(GL_RASTERIZER_DISCARD);
+    GL->glDisable(GL_SCISSOR_TEST);
+    color_mask(d->idx, 0, 0, 0, 0);
+    GL->glDepthMask(1);
+    GL->glStencilMask(0xFFu);
+    GL->glClearDepthf(1.0f);
+    GL->glClearStencil(0);
+    GL->glClear(dmask);
+  }
+  if (r->msaa_fbo) {
+    GL->glBindFramebuffer(GL_FRAMEBUFFER, r->msaa_fbo);
+    GL->glDisable(GL_RASTERIZER_DISCARD);
+    GL->glDisable(GL_SCISSOR_TEST);
+    color_mask(d->idx, 1, 1, 1, 1);
+    GL->glDepthMask(1);
+    GL->glStencilMask(0xFFu);
+    GL->glClearColor(0, 0, 0, 0);
+    GL->glClearDepthf(1.0f);
+    GL->glClearStencil(0);
+    GL->glClear(GL_COLOR_BUFFER_BIT | (r->has_depth ? dmask : 0));
+  }
+  gl_state_restore(&st);
+  *out = r;
+  *color = &r->color;
+  *depth = r->dtex.id ? &r->dtex : NULL;
+  *sampleable = 1;
+  return PION_GPU_OK;
 }
 
-int pgb_textures_alias(void *a, void *b) { return a && a == b ? 1 : 0; }
+int pgb_textures_alias(void *a, void *b) {
+  if (!a || !b) {
+    return 0;
+  }
+  GLuint ia = ((const gb_texture *)a)->id;
+  GLuint ib = ((const gb_texture *)b)->id;
+  return ia != 0 && ia == ib ? 1 : 0;
+}
 
 int pgb_render_pass_host(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *draws, int n,
                          void *host_cmd, char **err) {
-  (void)dev, (void)rt, (void)pass, (void)draws, (void)n, (void)host_cmd;
-  pgb_set_err(err, "host render passes are not supported on the gles3 backend");
-  return PION_GPU_E_UNSUPPORTED;
+  gb_device *d = (gb_device *)dev;
+  if (!d->adopted) {
+    pgb_set_err(err, "pion_gpu_render_pass_host requires an adopted device");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  if (host_cmd != NULL) {
+    pgb_set_err(err, "GLES3 host_cmd must be NULL");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  return render_pass_core(d, (gb_rt *)rt, pass, draws, n, 1, err);
 }
 
 #else

@@ -450,13 +450,39 @@ static void destroy_obj(int64_t dev, int64_t h, int kind) {
     return; /* closed, stale, foreign or already being destroyed: nothing to do */
   }
   pg_slot *s = &g_slots[o];
-  g_slots[d].inflight += 1;
-  s->closing = 1;
   void *obj = s->obj;
+  uint32_t di = (uint32_t)d;
+  pg_device *dv = device_obj(di);
+  g_slots[di].inflight += 1;
+  if (dv->adopted) {
+    /* Verify the backend context can be entered before retiring the handle so a wrong-context
+     * destroy leaves the object live and retryable without leaking backend resources. Never hold
+     * `g_table_lock` and `dv->lock` together. */
+    pg_unlock(&g_table_lock);
+    int entered = dev_enter(dv);
+    if (entered == PION_GPU_OK) {
+      entered = dev_leave(dv);
+    }
+    if (entered != PION_GPU_OK) {
+      unpin(di);
+      return;
+    }
+    pg_lock(&g_table_lock);
+    d = lookup_locked(dev, K_DEVICE, -1);
+    o = d >= 0 ? lookup_locked(h, kind, d) : -1;
+    if (o < 0) {
+      unpin_locked(di);
+      pg_unlock(&g_table_lock);
+      return;
+    }
+    s = &g_slots[o];
+    obj = s->obj;
+  }
   if (kind == K_TEXTURE && ((pg_texture *)obj)->rt) {
     /* A render target's texture handle: drop the handle only. The render target cannot be
      * freed meanwhile: its destroy waits for this slot to be freed (below), and we pin the
      * device. */
+    s->closing = 1;
     pg_rt *r = ((pg_texture *)obj)->rt;
     drain_locked((uint32_t)o);
     if (r->view == h) {
@@ -467,10 +493,11 @@ static void destroy_obj(int64_t dev, int64_t h, int kind) {
     }
     free_slot_locked((uint32_t)o);
     pg_broadcast(&g_cond);
-    unpin_locked((uint32_t)d);
+    unpin_locked(di);
     pg_unlock(&g_table_lock);
     return;
   }
+  s->closing = 1;
   if (kind == K_RT) {
     pg_rt *r = (pg_rt *)obj;
     drop_view_locked(&r->view);
@@ -478,10 +505,9 @@ static void destroy_obj(int64_t dev, int64_t h, int kind) {
   }
   drain_locked((uint32_t)o);
   free_slot_locked((uint32_t)o);
-  pg_device *dv = device_obj((uint32_t)d);
   pg_unlock(&g_table_lock);
   discard_obj(dv, kind, obj);
-  unpin((uint32_t)d);
+  unpin(di);
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -2108,10 +2134,11 @@ int64_t pion_gpu_device_adopt(const pion_gpu_host_device *host, char **err) {
   if (src != PION_GPU_OK) {
     return src;
   }
-  if (host->backend != PION_GPU_HOST_METAL && host->backend != PION_GPU_HOST_D3D11) {
+  if (host->backend != PION_GPU_HOST_METAL && host->backend != PION_GPU_HOST_D3D11 &&
+      host->backend != PION_GPU_HOST_GLES3) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "unknown host backend");
   }
-  if (!host->device) {
+  if (host->backend != PION_GPU_HOST_GLES3 && !host->device) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "host device pointer is NULL");
   }
   if (host->backend == PION_GPU_HOST_METAL && host->context != NULL) {
@@ -2119,6 +2146,9 @@ int64_t pion_gpu_device_adopt(const pion_gpu_host_device *host, char **err) {
   }
   if (host->backend == PION_GPU_HOST_D3D11 && host->context == NULL) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "D3D11 host device context must be non-NULL");
+  }
+  if (host->backend == PION_GPU_HOST_GLES3 && host->context == NULL) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "GLES3 host device context must be non-NULL");
   }
   pg_device *d = (pg_device *)calloc(1, sizeof *d);
   if (!d) {

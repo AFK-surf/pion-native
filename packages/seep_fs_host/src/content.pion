@@ -1,0 +1,228 @@
+import "crypto"
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+import "seep_fs"
+
+struct ChunkWrite {
+  token : Int
+  chunk : seep::ChunkRequest
+  data : Bytes
+}
+
+fn stamp(stat : fs_ops::StatEx) -> FileStamp {
+  FileStamp::{mtime_ns: stat.mtime_ns(), size: stat.size, dev: stat.dev, inode: stat.ino}
+}
+
+fn same_stamp(a : FileStamp, b : FileStamp) -> Bool {
+  a.mtime_ns == b.mtime_ns && a.size == b.size && a.dev == b.dev && a.inode == b.inode
+}
+
+fn Host::matches(self : Host, file : IndexedFile) -> Bool {
+  fs_ops::stat_ex_under(self.root, file.path) is Ok(current) &&
+  current.kind == fs_ops::FileKind::File && same_stamp(file.stamp, stamp(current))
+}
+
+fn manifest_at(root : String, path : String, meta : FileStamp) -> Result[dstate_sync::BlobManifest, String] {
+  let file = fs_result(fs_ops::open_ro_under_nofollow(root, path), path)?
+  let result = fingerprint(file, path, meta.size)
+  let closed = fs_result(file.close(), path)
+  let manifest = result?
+  closed?
+  let after = fs_result(fs_ops::stat_ex_under(root, path), path)?
+  if !same_stamp(meta, stamp(after)) || after.kind != fs_ops::FileKind::File {
+    return Err(path + ": changed while reading")
+  }
+  Ok(manifest)
+}
+
+fn fingerprint(file : fs_ops::File, path : String, size : Int64) -> Result[dstate_sync::BlobManifest, String] {
+  let full = crypto::Blake3Hasher::new()
+  let blocks : Array[Bytes] = []
+  let mut pos = 0L
+  while pos < size {
+    let len = chunk_bytes(size, pos)
+    let data = fs_result(file.read_at(pos, len), path)?
+    if data.length() != len { return Err(path + ": file was truncated while reading") }
+    full.update(data)
+    blocks.push(crypto::blake3(data))
+    pos = pos + len.to_int64()
+  }
+  if fs_result(file.size(), path)? != size { return Err(path + ": file size changed while reading") }
+  convert_error(dstate_sync::BlobManifest::new(full.finalize(), size, seep::chunk_size, blocks),
+    fn(e) { e.to_string() })
+}
+
+fn chunk_bytes(size : Int64, offset : Int64) -> Int {
+  let left = size - offset
+  if left > seep::chunk_size.to_int64() { seep::chunk_size } else { left.to_int() }
+}
+
+fn chunk_offset(index : Int) -> Int64 { index.to_int64() * seep::chunk_size.to_int64() }
+
+fn bit_bytes(manifest : dstate_sync::BlobManifest) -> Bytes { Bytes::new((manifest.chunks.length() + 7) / 8) }
+
+fn has_bit(bits : Bytes, index : Int) -> Bool {
+  (bits[index / 8].to_int() & (1 << (index % 8))) != 0
+}
+
+fn set_bit(bits : Bytes, index : Int) -> Unit {
+  bits[index / 8] = (bits[index / 8].to_int() | (1 << (index % 8))).to_byte()
+}
+
+fn all_bits(manifest : dstate_sync::BlobManifest) -> Bytes {
+  let bits = bit_bytes(manifest)
+  for i in 0..<manifest.chunks.length() { set_bit(bits, i) }
+  bits
+}
+
+fn stage_path(digest : Bytes) -> String { ".seep-tmp/" + hex(digest) }
+
+fn checked_block(file : fs_ops::File, manifest : dstate_sync::BlobManifest, index : Int) -> Option[Bytes] {
+  if index < 0 || index >= manifest.chunks.length() { return None }
+  let offset = chunk_offset(index)
+  if file.read_at(offset, chunk_bytes(manifest.total_bytes, offset)) is Ok(data) &&
+  manifest.verify_chunk(index, data).is_ok() {
+    return Some(data)
+  }
+  None
+}
+
+fn read_block(root : String, path : String, manifest : dstate_sync::BlobManifest, index : Int) -> Option[Bytes] {
+  guard fs_ops::open_ro_under_nofollow(root, path) is Ok(file) else { return None }
+  let bytes = checked_block(file, manifest, index)
+  let _ = file.close()
+  bytes
+}
+
+fn Host::verify_stage(self : Host, stage : Stage) -> Stage {
+  let bits = bit_bytes(stage.manifest)
+  if fs_ops::open_ro_under_nofollow(self.root, stage_path(stage.manifest.digest)) is Ok(file) {
+    for i in 0..<stage.manifest.chunks.length() {
+      if has_bit(stage.bits, i) && checked_block(file, stage.manifest, i).is_some() { set_bit(bits, i) }
+    }
+    let _ = file.close()
+  }
+  Stage::{manifest: stage.manifest, bits}
+}
+
+fn Host::load_blob(self : Host, digest : Bytes) -> Result[seep::SeepEvent, String] {
+  for entry in self.index.sources(digest)? {
+    if self.matches(entry) && manifest_at(self.root, entry.path, entry.stamp) is Ok(verified) &&
+    verified == entry.manifest {
+      return Ok(seep::SeepEvent::RegisterBlob(entry.manifest, all_bits(entry.manifest), false))
+    }
+  }
+  if self.stages.get(hex(digest)) is Some(stage) {
+    let verified = self.verify_stage(stage)
+    return Ok(seep::SeepEvent::RegisterBlob(verified.manifest, verified.bits, false))
+  }
+  Ok(seep::SeepEvent::BlobUnavailable(digest))
+}
+
+fn Host::read_chunk(self : Host, request : seep::ChunkRequest, count : Int) -> Result[Bytes, String] {
+  for entry in self.index.sources(request.digest)? {
+    if self.matches(entry) && read_block(self.root, entry.path, entry.manifest, request.index) is Some(bytes) &&
+    self.matches(entry) {
+      return Ok(chunk_slice(bytes, request.offset, count))
+    }
+  }
+  if self.stages.get(hex(request.digest)) is Some(stage) &&
+  request.index >= 0 && request.index < stage.manifest.chunks.length() && has_bit(stage.bits, request.index) &&
+  read_block(self.root, stage_path(request.digest), stage.manifest, request.index) is Some(bytes) {
+    return Ok(chunk_slice(bytes, request.offset, count))
+  }
+  Ok(Bytes::new(0))
+}
+
+fn chunk_slice(bytes : Bytes, offset : Int, count : Int) -> Bytes {
+  if offset < 0 || offset > bytes.length() || count <= 0 || count > bytes.length() - offset {
+    return Bytes::new(0)
+  }
+  if offset == 0 && count == bytes.length() { return bytes }
+  bytes.slice(offset, offset + count)
+}
+
+fn Host::stage_for(self : Host, manifest : dstate_sync::BlobManifest) -> Result[Stage, String] {
+  let path = stage_path(manifest.digest)
+  if self.stages.get(hex(manifest.digest)) is Some(stage) {
+    if stage.manifest != manifest { return Err("staged manifest changed") }
+    if fs_ops::stat_ex_under(self.root, path) is Ok(stat) && stat.kind == fs_ops::FileKind::File {
+      return Ok(stage)
+    }
+  }
+  match fs_ops::unlink_under_nofollow(self.root, path) {
+    Ok(_) | Err(NotFound) => ()
+    Err(e) => return Err(path + ": " + e.message())
+  }
+  let stage = Stage::{manifest, bits: bit_bytes(manifest)}
+  if !self.clone_basis(manifest, path)? {
+    fs_result(fs_ops::create_excl_under_nofollow(self.root, path), path)?
+  }
+  Ok(stage)
+}
+
+fn Host::clone_basis(self : Host, manifest : dstate_sync::BlobManifest, path : String) -> Result[Bool, String] {
+  let store = self.engine.snapshot()
+  for entity in store.sorted_entity_keys() {
+    guard self.entries.get(entity) is Some(file) && !file.path.contains("/") && self.matches(file) &&
+    file.manifest.total_bytes == manifest.total_bytes &&
+    fs_ops::stat_ex_under(self.root, file.path) is Ok(stat) && (stat.mode & 128) != 0 else { continue }
+    let projection = seep_fs::project(store, entity, [])
+    guard projection.winner is Some(version) && version.meta.blob_ref is Some(ref) &&
+    ref.digest.to_bytes() == manifest.digest else { continue }
+    for i in 0..<manifest.chunks.length() {
+      if file.manifest.chunks[i] != manifest.chunks[i] { continue }
+      // clone_file takes paths. Keep both operands as immediate children of the
+      // validated root, then move the clone into staging with a confined rename.
+      let nonce = fs_result(fs_ops::random_bytes(16), "clone randomness")?
+      let temp = ".seep-tmp-clone-" + hex(nonce)
+      match fs_ops::clone_file(self.root + "/" + file.path, self.root + "/" + temp,
+        excl=true, allow_copy_fallback=false) {
+        Ok(_) => {
+          let moved = fs_ops::publish_noreplace_under_nofollow(self.root, temp, path)
+          if moved.is_err() { let _ = fs_ops::unlink_under_nofollow(self.root, temp) }
+          fs_result(moved, path)?
+          return Ok(true)
+        }
+        Err(Unsupported) | Err(NotFound) | Err(PermissionDenied) => return Ok(false)
+        Err(e) => return Err(path + ": clone: " + e.message())
+      }
+    }
+  }
+  Ok(false)
+}
+
+fn Host::flush(self : Host, writes : Array[ChunkWrite]) -> Result[Unit, String] {
+  let touched : Map[String, Stage] = Map::new()
+  for write in writes {
+    let request = write.chunk
+    let key = hex(request.digest)
+    let stage = match touched.get(key) {
+      Some(current) => current
+      None => {
+        guard self.engine.blob_manifest(request.digest) is Some(manifest) else { return Err("chunk has no verified manifest") }
+        let prior = self.stage_for(manifest)?
+        // Keep the published availability bits unchanged until fsync and SQL commit.
+        Stage::{manifest: prior.manifest, bits: prior.bits.slice(0, prior.bits.length())}
+      }
+    }
+    if request.offset != 0 || stage.manifest.verify_chunk(request.index, write.data).is_err() {
+      return Err("invalid complete chunk from engine")
+    }
+    let path = stage_path(request.digest)
+    if read_block(self.root, path, stage.manifest, request.index).is_none() {
+      fs_result(fs_ops::write_at_under_nofollow(self.root, path, write.data, chunk_offset(request.index)), path)?
+    }
+    set_bit(stage.bits, request.index)
+    touched.set(key, stage)
+  }
+  for key in touched.keys() {
+    guard touched.get(key) is Some(stage) else { continue }
+    let path = stage_path(stage.manifest.digest)
+    fs_result(fs_ops::write_at_under_nofollow(self.root, path, Bytes::new(0), 0L, sync=true), path)?
+    self.index.save_stage(stage)?
+    self.stages.set(key, stage)
+  }
+  Ok(())
+}

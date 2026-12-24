@@ -11,9 +11,23 @@ subdir = "packages/base64"
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/crypto"
+
+[[package]]
+name = "crypto"
+git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:72ef632f2107aecb6ab2705a54390efc1c5b82aa"
 rev = "72ef632f2107aecb6ab2705a54390efc1c5b82aa"
 subdir = "packages/crypto"
+
+[[package]]
+name = "dstate_sync"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/dstate_sync"
 
 [[package]]
 name = "dstate_sync"
@@ -25,9 +39,23 @@ subdir = "packages/dstate_sync"
 [[package]]
 name = "seep"
 git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/seep"
+
+[[package]]
+name = "seep"
+git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:72ef632f2107aecb6ab2705a54390efc1c5b82aa"
 rev = "72ef632f2107aecb6ab2705a54390efc1c5b82aa"
 subdir = "packages/seep"
+
+[[package]]
+name = "seep_fs"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/seep_fs"
 
 [[package]]
 name = "seep_s3"
@@ -42,6 +70,13 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:72ef632f2107aecb6ab2705a54390efc1c5b82aa"
 rev = "72ef632f2107aecb6ab2705a54390efc1c5b82aa"
 subdir = "packages/seep_webdav"
+
+[[package]]
+name = "tls13"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/tls13"
 
 [[package]]
 name = "tls13"

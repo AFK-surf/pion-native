@@ -1,0 +1,222 @@
+import "dstate_sync"
+import "seep"
+import "sqlite"
+
+struct Index {
+  db : sqlite::Db
+  stmts : sqlite::StmtCache
+}
+
+struct FileStamp {
+  mtime_ns : Int64
+  size : Int64
+  dev : Int64
+  inode : Int64
+}
+
+struct IndexedFile {
+  path : String
+  entity : String
+  stamp : FileStamp
+  manifest : dstate_sync::BlobManifest
+  birth : dstate_sync::Dot
+}
+
+enum IndexChange {
+  Save(IndexedFile)
+  Remove(String)
+}
+
+fn convert_error[T, E](result : Result[T, E], describe : (E) -> String) -> Result[T, String] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(error) => Err(describe(error))
+  }
+}
+
+fn sql_result[T](result : Result[T, sqlite::SqliteError]) -> Result[T, String] {
+  convert_error(result, fn(e) { "SQLite: " + e.message })
+}
+
+fn Index::open(path : String) -> Result[Index, String] {
+  let db = sql_result(sqlite::Db::open(path))?
+  let index = Index::{db, stmts: sqlite::StmtCache::new(db)}
+  let setup = sql_result(db.exec_all(
+    "PRAGMA synchronous=FULL; " +
+    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value BLOB NOT NULL); " +
+    "CREATE TABLE IF NOT EXISTS delta_log (id INTEGER PRIMARY KEY, batch BLOB NOT NULL); " +
+    "CREATE TABLE IF NOT EXISTS files ( " +
+    "rel_path TEXT PRIMARY KEY, entity TEXT NOT NULL, mtime_ns INTEGER NOT NULL, " +
+    "size INTEGER NOT NULL, dev INTEGER NOT NULL, inode INTEGER NOT NULL, " +
+    "digest BLOB NOT NULL, manifest_root BLOB NOT NULL, manifest_bytes BLOB NOT NULL, " +
+    "birth_actor BLOB NOT NULL, birth_seq INTEGER NOT NULL); " +
+    "CREATE INDEX IF NOT EXISTS files_by_digest ON files(digest); " +
+    "CREATE TABLE IF NOT EXISTS pending_publication AS SELECT * FROM files WHERE 0; " +
+    "CREATE UNIQUE INDEX IF NOT EXISTS pending_by_path ON pending_publication(rel_path); " +
+    "CREATE TABLE IF NOT EXISTS stages ( " +
+    "digest BLOB PRIMARY KEY, size INTEGER NOT NULL, manifest_bytes BLOB NOT NULL, bits BLOB NOT NULL); " +
+    "CREATE TABLE IF NOT EXISTS trash (path TEXT PRIMARY KEY, archived_ms INTEGER NOT NULL);",
+  ))
+  if setup is Err(e) {
+    let _ = db.close()
+    return Err(e)
+  }
+  Ok(index)
+}
+
+fn Index::close(self : Index) -> Result[Unit, String] {
+  let closed = sql_result(self.stmts.close())
+  let db_closed = sql_result(self.db.close())
+  closed?
+  db_closed
+}
+
+fn Index::exec(self : Index, sql : String, params : sqlite::Params) -> Result[Unit, String] {
+  let _ = sql_result(self.stmts.execute(sql, params))?
+  Ok(())
+}
+
+fn Index::query(self : Index, sql : String, params : sqlite::Params) -> Result[sqlite::BinaryRows, String] {
+  sql_result(self.stmts.query_all_binary(sql, params))
+}
+
+fn Index::setting(self : Index, key : String) -> Result[Option[Bytes], String] {
+  let rows = self.query("SELECT value FROM settings WHERE key=?", sqlite::Params::new().push_text(key))?
+  if rows.rows() == 0 { Ok(None) } else { Ok(rows.bytes(0, 0)) }
+}
+
+fn Index::set_setting(self : Index, key : String, value : Bytes) -> Result[Unit, String] {
+  self.exec("INSERT OR REPLACE INTO settings VALUES (?,?)",
+    sqlite::Params::new().push_text(key).push_blob(value.as_view()))
+}
+
+fn Index::restore(self : Index) -> Result[dstate_sync::SyncStore, String] {
+  let store = dstate_sync::SyncStore::new()
+  let mut last = 0L
+  while true {
+    let rows = self.query("SELECT id,batch FROM delta_log WHERE id>? ORDER BY id LIMIT 1",
+      sqlite::Params::new().push_int64(last))?
+    if rows.rows() == 0 { return Ok(store) }
+    guard rows.int64(0, 0) is Some(id) && rows.bytes(0, 1) is Some(bytes) else { return Err("invalid delta log row") }
+    let batch = convert_error(seep::decode_delta_batch(bytes), fn(e) { e.to_string() })?
+    let _ = convert_error(store.apply_batch_checked(batch), fn(_) { "invalid delta log batch" })?
+    last = id
+  }
+  Ok(store)
+}
+
+fn Index::commit(self : Index, batch : dstate_sync::DeltaBatch, replace : Bool, edits : Array[IndexChange]) -> Result[Unit, String] {
+  let wire = convert_error(seep::encode_delta_batch(batch), fn(e) { e.to_string() })?
+  sql_result(self.db.exec("BEGIN IMMEDIATE"))?
+  let result = self.commit_rows(wire, replace, edits)
+  match result {
+    Ok(_) => {
+      let committed = sql_result(self.db.exec("COMMIT"))
+      if committed.is_err() { let _ = self.db.exec("ROLLBACK") }
+      committed
+    }
+    Err(e) => { let _ = self.db.exec("ROLLBACK"); Err(e) }
+  }
+}
+
+fn Index::commit_rows(self : Index, wire : Bytes, replace : Bool, edits : Array[IndexChange]) -> Result[Unit, String] {
+  if replace { sql_result(self.db.exec("DELETE FROM delta_log"))? }
+  self.exec("INSERT INTO delta_log(batch) VALUES (?)", sqlite::Params::new().push_blob(wire.as_view()))?
+  for edit in edits { self.edit(edit)? }
+  Ok(())
+}
+
+fn pack_hashes(manifest : dstate_sync::BlobManifest) -> Bytes {
+  let bytes = Bytes::new(manifest.chunks.length() * 32)
+  for i, hash in manifest.chunks { hash.blit_to(bytes, 0, i * 32, 32) }
+  bytes
+}
+
+fn unpack_manifest(digest : Bytes, size : Int64, hashes : Bytes) -> Result[dstate_sync::BlobManifest, String] {
+  if hashes.length() % 32 != 0 { return Err("invalid packed manifest") }
+  let chunks : Array[Bytes] = []
+  for i in 0..<(hashes.length() / 32) { chunks.push(hashes.slice(i * 32, (i + 1) * 32)) }
+  convert_error(dstate_sync::BlobManifest::new(digest, size, seep::chunk_size, chunks), fn(_) { "invalid manifest" })
+}
+
+fn Index::edit(self : Index, edit : IndexChange) -> Result[Unit, String] {
+  match edit {
+    Remove(path) => self.exec("DELETE FROM files WHERE rel_path=?", sqlite::Params::new().push_text(path))
+    Save(entry) => self.put_file("files", entry)
+  }
+}
+
+fn Index::put_file(self : Index, table : String, entry : IndexedFile) -> Result[Unit, String] {
+  let reference = convert_error(entry.manifest.blob_ref(), fn(_) { "invalid file manifest" })?
+  let root = reference.manifest_root.to_bytes()
+  let hashes = pack_hashes(entry.manifest)
+  self.exec("INSERT OR REPLACE INTO " + table + " VALUES (?,?,?,?,?,?,?,?,?,?,?)", sqlite::Params::new()
+    .push_text(entry.path).push_text(entry.entity).push_int64(entry.stamp.mtime_ns).push_int64(entry.stamp.size)
+    .push_int64(entry.stamp.dev).push_int64(entry.stamp.inode).push_blob(entry.manifest.digest.as_view())
+    .push_blob(root.as_view()).push_blob(hashes.as_view()).push_blob(entry.birth.actor_id.as_view())
+    .push_int64(entry.birth.seq))
+}
+
+fn Index::pending(self : Index) -> Result[Array[IndexedFile], String] {
+  decode_files(self.query("SELECT * FROM pending_publication", sqlite::Params::new())?)
+}
+
+fn Index::finish_publication(self : Index, path : String) -> Result[Unit, String] {
+  self.exec("DELETE FROM pending_publication WHERE rel_path=?", sqlite::Params::new().push_text(path))
+}
+
+fn decode_files(rows : sqlite::BinaryRows) -> Result[Array[IndexedFile], String] {
+  let files : Array[IndexedFile] = []
+  for i in 0..<rows.rows() {
+    guard rows.string(i, 0) is Some(path) && rows.string(i, 1) is Some(entity) &&
+    rows.int64(i, 2) is Some(mtime_ns) && rows.int64(i, 3) is Some(size) &&
+    rows.int64(i, 4) is Some(dev) && rows.int64(i, 5) is Some(inode) &&
+    rows.bytes(i, 6) is Some(digest) && rows.bytes(i, 7) is Some(root) &&
+    rows.bytes(i, 8) is Some(hashes) && rows.bytes(i, 9) is Some(actor) &&
+    rows.int64(i, 10) is Some(seq) else { return Err("invalid file index row") }
+    let manifest = unpack_manifest(digest, size, hashes)?
+    let reference = convert_error(manifest.blob_ref(), fn(_) { "invalid file manifest" })?
+    if reference.manifest_root.to_bytes() != root { return Err("incorrect manifest root in index") }
+    files.push(IndexedFile::{path, entity, stamp: FileStamp::{mtime_ns, size, dev, inode},
+      manifest, birth: dstate_sync::Dot::new(actor, seq)})
+  }
+  Ok(files)
+}
+
+fn Index::files(self : Index) -> Result[Array[IndexedFile], String] {
+  decode_files(self.query("SELECT * FROM files ORDER BY rel_path", sqlite::Params::new())?)
+}
+
+fn Index::sources(self : Index, digest : Bytes) -> Result[Array[IndexedFile], String] {
+  decode_files(self.query("SELECT * FROM files WHERE digest=? ORDER BY rel_path",
+    sqlite::Params::new().push_blob(digest.as_view()))?)
+}
+
+struct Stage {
+  manifest : dstate_sync::BlobManifest
+  bits : Bytes
+}
+
+fn Index::stages(self : Index) -> Result[Array[Stage], String] {
+  let rows = self.query("SELECT digest,size,manifest_bytes,bits FROM stages", sqlite::Params::new())?
+  let stages : Array[Stage] = []
+  for i in 0..<rows.rows() {
+    guard rows.bytes(i, 0) is Some(digest) && rows.int64(i, 1) is Some(size) &&
+    rows.bytes(i, 2) is Some(hashes) && rows.bytes(i, 3) is Some(bits) else { return Err("invalid stage row") }
+    let manifest = unpack_manifest(digest, size, hashes)?
+    let _ = convert_error(seep::Bitfield::new(digest, manifest.chunks.length(), bits), fn(e) { e.to_string() })?
+    stages.push(Stage::{manifest, bits})
+  }
+  Ok(stages)
+}
+
+fn Index::save_stage(self : Index, stage : Stage) -> Result[Unit, String] {
+  let hashes = pack_hashes(stage.manifest)
+  self.exec("INSERT OR REPLACE INTO stages VALUES (?,?,?,?)", sqlite::Params::new()
+    .push_blob(stage.manifest.digest.as_view()).push_int64(stage.manifest.total_bytes)
+    .push_blob(hashes.as_view()).push_blob(stage.bits.as_view()))
+}
+
+fn Index::drop_stage(self : Index, digest : Bytes) -> Result[Unit, String] {
+  self.exec("DELETE FROM stages WHERE digest=?", sqlite::Params::new().push_blob(digest.as_view()))
+}

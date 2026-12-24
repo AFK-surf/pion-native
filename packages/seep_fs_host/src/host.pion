@@ -1,0 +1,302 @@
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+import "seep_fs"
+
+/// Owns one working tree and its private SQLite index. Serialize calls on the
+/// owner thread. Store the database outside the synchronized directory.
+pub struct Host {
+  priv root : String
+  priv index : Index
+  priv engine : seep::SeepEngine
+  priv actor : Bytes
+  priv fingerprint : Bytes
+  priv lock : fs_ops::FileLock
+  priv watch : fs_ops::FsWatch
+  priv entries : Map[String, IndexedFile]
+  priv stages : Map[String, Stage]
+  priv occupied : Map[String, Bool]
+  priv mut rules : seep_fs::IgnoreRules
+  priv mut closed : Bool
+  priv mut dirty : Bool
+  priv mut next_sequence : Int64
+  priv mut now : Int64
+}
+
+fn fs_result[T](result : Result[T, fs_ops::FsError], path : String) -> Result[T, String] {
+  convert_error(result, fn(e) { path + ": " + e.message() })
+}
+
+fn protocol[T](result : Result[T, seep::SeepError]) -> Result[T, String] {
+  convert_error(result, fn(e) { e.to_string() })
+}
+
+fn hex(data : Bytes) -> String {
+  let alphabet = "0123456789abcdef"
+  let output = StringBuilder::with_capacity(data.length() * 2)
+  for i in 0..<data.length() {
+    let byte = data[i].to_int()
+    let high = byte >> 4
+    let low = byte & 15
+    output.write_string(alphabet.slice(high, high + 1))
+    output.write_string(alphabet.slice(low, low + 1))
+  }
+  output.to_string()
+}
+
+pub fn Host::open(
+  root : String, index_path : String, domain : seep::AppDomain,
+  identity : seep::DeviceIdentity, roster : seep::SignedRoster,
+  keys : seep::EpochKeys, now_ms : Int64,
+) -> Result[(Host, Array[seep::SeepEffect]), String] {
+  if now_ms < 0L { return Err("invalid initial sync time") }
+  let absolute = fs_result(fs_ops::realpath(root), root)?
+  let stat = fs_result(fs_ops::stat_ex_under(root, ""), root)?
+  if stat.kind != fs_ops::FileKind::Dir { return Err("sync root is not a directory") }
+  fs_result(fs_ops::ensure_dir_mode_under_nofollow(absolute, ".seep-tmp", 448), ".seep-tmp")?
+  let lock_path = absolute + "/.seep-tmp/host.lock"
+  guard fs_result(fs_ops::flock_try_exclusive(lock_path, create=true), lock_path)? is Some(lock) else {
+    return Err("working tree already has an open sync host")
+  }
+  let index = match Index::open(index_path) {
+    Ok(index) => index
+    Err(error) => {
+      let _ = lock.unlock()
+      return Err(error)
+    }
+  }
+  match start_host(absolute, index, lock, domain, identity, roster, keys, now_ms) {
+    Ok(value) => Ok(value)
+    Err(error) => { let _ = index.close(); let _ = lock.unlock(); Err(error) }
+  }
+}
+
+fn start_host(
+  root : String, index : Index, lock : fs_ops::FileLock, domain : seep::AppDomain, identity : seep::DeviceIdentity,
+  roster : seep::SignedRoster, keys : seep::EpochKeys, now : Int64,
+) -> Result[(Host, Array[seep::SeepEffect]), String] {
+  let actor = identity.device_card().actor_id()
+  let owner = roster.group_id().concat(actor)
+  if index.setting("owner")? is Some(bound) {
+    if bound != owner { return Err("index belongs to a different group or identity") }
+  } else {
+    index.set_setting("owner", owner)?
+  }
+  let roster = match index.setting("roster")? {
+    Some(wire) => {
+      let saved = protocol(seep::SignedRoster::decode(domain, roster.group_id(), wire))?
+      if roster.contains_all(saved) { roster } else { saved }
+    }
+    None => roster
+  }
+  let engine = protocol(seep::SeepEngine::new(domain, identity, roster, keys, index.restore()?))?
+  let token = index.setting("watch_since")?
+  let entries : Map[String, IndexedFile] = Map::new()
+  for file in index.files()? { entries.set(file.path, file) }
+  let stages : Map[String, Stage] = Map::new()
+  for stage in index.stages()? { stages.set(hex(stage.manifest.digest), stage) }
+  let rules = seep_fs::compile_ignore([])?
+  let next_sequence = match index.setting("sequence")? {
+    Some(value) if value.length() == 8 => value.read_i64_le(0)
+    Some(_) => return Err("invalid local sequence")
+    None => 1L
+  }
+  // Set up the watcher before scanning so writes during startup stay observable.
+  let watch = fs_result(fs_ops::FsWatch::open(root, since_token=token), root)?
+  let host = Host::{root, index, engine, actor, fingerprint: identity.device_card().fingerprint(), lock, watch, entries, stages, occupied: Map::new(), rules, closed: false,
+    dirty: true, next_sequence, now}
+  match host.start() {
+    Ok(effects) => Ok((host, effects))
+    Err(e) => { watch.close(); Err(e) }
+  }
+}
+
+fn Host::start(self : Host) -> Result[Array[seep::SeepEffect], String] {
+  let output : Array[seep::SeepEffect] = []
+  for pending in self.index.pending()? {
+    if self.matches(pending) { self.save_file(IndexChange::Save(pending))? }
+    self.index.finish_publication(pending.path)?
+  }
+  for key in self.stages.keys() {
+    guard self.stages.get(key) is Some(stage) else { continue }
+    if fs_ops::stat_ex_under(self.root, stage_path(stage.manifest.digest)) is Err(NotFound) {
+      self.index.drop_stage(stage.manifest.digest)?
+      self.stages.remove(key)
+      continue
+    }
+    let checked = self.verify_stage(stage)
+    self.index.save_stage(checked)?
+    self.stages.set(key, checked)
+    self.deliver(seep::SeepEvent::RegisterBlob(checked.manifest, checked.bits, false), [], output)?
+  }
+  for path in self.entries.keys() {
+    guard self.entries.get(path) is Some(entry) && self.matches(entry) else { continue }
+    self.deliver(seep::SeepEvent::RegisterBlob(entry.manifest, all_bits(entry.manifest), false), [], output)?
+  }
+  self.scan_all(output)?
+  self.project()?
+  self.purge_trash(self.now)?
+  Ok(output)
+}
+
+fn Host::clock(self : Host) -> Result[dstate_sync::RecordClock, String] {
+  let seq = self.next_sequence
+  if seq <= 0L || seq > 9223372036854775802L { return Err("local sequence exhausted") }
+  let next = seq + 5L
+  let wire = Bytes::new(8)
+  wire.write_i64_le(0, next)
+  self.index.set_setting("sequence", wire)?
+  self.next_sequence = next
+  Ok(dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, self.now, seq, self.actor))
+}
+
+fn Host::enter(self : Host, now : Int64) -> Result[Unit, String] {
+  if self.closed { return Err("sync host is closed") }
+  if now < self.now || now < 0L { return Err("sync time moved backwards") }
+  self.now = now
+  Ok(())
+}
+
+pub fn Host::close(self : Host) -> Result[Unit, String] {
+  if self.closed { return Ok(()) }
+  self.closed = true
+  self.watch.close()
+  let index = self.index.close()
+  let unlocked = fs_result(self.lock.unlock(), self.root)
+  index?
+  unlocked
+}
+
+fn Host::can_author(self : Host) -> Bool {
+  self.engine.roster().can_write(self.fingerprint) && self.engine.epoch_keys().can_write()
+}
+
+/// Feeds one transport event and runs its durable storage effects before
+/// returning the remaining transport effects in their original order.
+pub fn Host::step(self : Host, event : seep::SeepEvent, now_ms : Int64) -> Result[Array[seep::SeepEffect], String] {
+  self.enter(now_ms)?
+  let output : Array[seep::SeepEffect] = []
+  self.deliver(event, [], output)?
+  self.project()?
+  if event is Timer { self.purge_trash(now_ms)? }
+  Ok(output)
+}
+
+/// The next time at which the transport owner should deliver a timer event.
+pub fn Host::next_deadline_ms(self : Host) -> Option[Int64] {
+  self.engine.next_deadline_ms()
+}
+
+pub fn Host::scan(self : Host, now_ms : Int64) -> Result[Array[seep::SeepEffect], String] {
+  self.enter(now_ms)?
+  let output : Array[seep::SeepEffect] = []
+  self.scan_all(output)?
+  self.project()?
+  Ok(output)
+}
+
+/// Waits for a native watcher batch. The cursor is committed after the scan.
+pub fn Host::poll(self : Host, timeout_ms : Int, now_ms : Int64) -> Result[Array[seep::SeepEffect], String] {
+  self.enter(now_ms)?
+  let batch = fs_result(self.watch.poll(timeout_ms), self.root)?
+  let output : Array[seep::SeepEffect] = []
+  self.scan_watch(batch, output)?
+  self.project()?
+  if batch.next_token is Some(token) { self.index.set_setting("watch_since", token)? }
+  Ok(output)
+}
+
+fn append_effects(target : Array[seep::SeepEffect], source : Array[seep::SeepEffect]) -> Unit {
+  for effect in source { target.push(effect) }
+}
+
+fn Host::deliver(
+  self : Host, event : seep::SeepEvent, edits : Array[IndexChange], output : Array[seep::SeepEffect],
+) -> Result[Unit, String] {
+  self.drain(self.engine.step(event, self.now), edits, output)
+}
+
+/// Processes ready transport input together so multiple received chunks can
+/// share one file flush before their acknowledgements.
+pub fn Host::receive(self : Host, stream : Int, buffers : Array[Bytes], now_ms : Int64) -> Result[Array[seep::SeepEffect], String] {
+  self.enter(now_ms)?
+  let effects : Array[seep::SeepEffect] = []
+  for data in buffers {
+    append_effects(effects, self.engine.step(seep::SeepEvent::BytesReceived(stream, data), self.now))
+  }
+  let output : Array[seep::SeepEffect] = []
+  self.drain(effects, [], output)?
+  self.project()?
+  Ok(output)
+}
+
+fn Host::drain(
+  self : Host, queue : Array[seep::SeepEffect], edits : Array[IndexChange], output : Array[seep::SeepEffect],
+) -> Result[Unit, String] {
+  let mut i = 0
+  let mut local_committed = false
+  while i < queue.length() {
+    let writes : Array[ChunkWrite] = []
+    let end = queue.length()
+    while i < end {
+      let effect = queue[i]
+      i = i + 1
+      match effect {
+        PersistState(token, store) => {
+          let batch = dstate_sync::extract_delta_ctx(store, dstate_sync::DotContext::new())
+          self.index.commit(batch, true, [])?
+          self.dirty = true
+          append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, true), self.now))
+        }
+        PersistDelta(token, batch) => {
+          let changes = if !local_committed { edits } else { [] }
+          self.index.commit(batch, false, changes)?
+          for edit in changes { self.record(edit) }
+          local_committed = true
+          self.dirty = true
+          append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, true), self.now))
+        }
+        PersistRoster(token, roster) => {
+          self.index.set_setting("roster", protocol(roster.encode())?)?
+          append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, true), self.now))
+        }
+        PersistChunk(token, chunk, data) => writes.push(ChunkWrite::{token, chunk, data})
+        PersistPartial(token, _, _) => {
+          append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, false), self.now))
+        }
+        ReadChunk(token, chunk, count) => {
+          let bytes = self.read_chunk(chunk, count)?
+          append_effects(queue, self.engine.step(seep::SeepEvent::ChunkRead(token, bytes), self.now))
+        }
+        LoadBlob(digest) => {
+          let reply = self.load_blob(digest)?
+          append_effects(queue, self.engine.step(reply, self.now))
+        }
+        Fault(_, error) if edits.length() != 0 => return Err(error.to_string())
+        _ => output.push(effect)
+      }
+    }
+    if writes.length() != 0 {
+      self.flush(writes)?
+      self.dirty = true
+      for write in writes {
+        append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(write.token, true), self.now))
+      }
+    }
+  }
+  if edits.length() != 0 && !local_committed { return Err("engine did not persist local file changes") }
+  Ok(())
+}
+
+fn Host::record(self : Host, edit : IndexChange) -> Unit {
+  match edit {
+    Save(file) => self.entries.set(file.path, file)
+    Remove(path) => self.entries.remove(path)
+  }
+}
+
+fn Host::save_file(self : Host, edit : IndexChange) -> Result[Unit, String] {
+  self.index.edit(edit)?
+  self.record(edit)
+  Ok(())
+}

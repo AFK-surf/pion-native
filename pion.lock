@@ -37,6 +37,48 @@ rev = "72ef632f2107aecb6ab2705a54390efc1c5b82aa"
 subdir = "packages/dstate_sync"
 
 [[package]]
+name = "iroh_endpoint"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/iroh_endpoint"
+
+[[package]]
+name = "iroh_relay"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/iroh_relay"
+
+[[package]]
+name = "mdns"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/mdns"
+
+[[package]]
+name = "netaddr"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/netaddr"
+
+[[package]]
+name = "portmapper"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/portmapper"
+
+[[package]]
+name = "quic"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+rev = "0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"
+subdir = "packages/quic"
+
+[[package]]
 name = "seep"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:0083cc69ee38c3ff9cb5e6360cd5b615c4f6a5e1"

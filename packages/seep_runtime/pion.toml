@@ -21,3 +21,22 @@ net = { std = true }
 tls = { std = true }
 http = { std = true }
 dial = { std = true }
+
+[link.linux]
+c_sources = ["native/pion_seep_relay_socket.c"]
+
+[link.macos]
+c_sources = ["native/pion_seep_relay_socket.c"]
+
+[link.ios]
+c_sources = ["native/pion_seep_relay_socket.c"]
+
+[link.android]
+c_sources = ["native/pion_seep_relay_socket.c"]
+
+[link.windows]
+c_sources = ["native/pion_seep_relay_socket.c"]
+libs = ["ws2_32"]
+
+[link.test]
+c_sources = ["native/test_ipv6_loopback.c"]

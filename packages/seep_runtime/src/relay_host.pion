@@ -1177,6 +1177,7 @@ struct RelayDialDiag {
   mut phase : String
   mut phase_start_ms : Int64
   mut first_read_origin_ms : Int64
+  started_ms : Int64
   deadline_ms : Int64
   mut connect_ms : Int64
   mut tls_first_read_ms : Int64
@@ -1219,6 +1220,7 @@ fn relay_dial_diag_new(
     phase: "tcp_connect",
     phase_start_ms: start_ms,
     first_read_origin_ms: start_ms,
+    started_ms: start_ms,
     deadline_ms: deadline_ms,
     connect_ms: 0L,
     tls_first_read_ms: 0L,
@@ -1315,6 +1317,8 @@ fn RelayDialDiag::format_context(self : RelayDialDiag, now : Int64) -> String {
   self.slot_kind +
   " phase=" +
   self.phase +
+  " elapsed_ms=" +
+  (now - self.started_ms).to_string() +
   " rem_ms=" +
   rem.to_string() +
   " tx_bytes=" +
@@ -1795,496 +1799,29 @@ pub fn dial_meet_tcp(
   Err(RuntimeError::Conflict("relay conflict"))
 }
 
-fn write_ws_or_wss_nb(
-  w : World,
-  poller : net::Poller,
-  fd : Int,
-  outer_tls : Option[tls13::TlsClient],
-  plain : Bytes,
-  diag : RelayDialDiag,
-  cancel : Option[AtomicInt],
-) -> Result[Unit, RuntimeError] {
-  let wire = match outer_tls {
-    Some(tc) =>
-    match tc.write(plain) {
-      Ok(enc) => enc
-      Err(_) =>
-      return Err(
-        RuntimeError::Protocol("wss write failed (" + diag.format_context(monotonic_ms()) + ")"),
-      )
-    }
-    None => plain
-  }
-  write_all_nb_poller_diag(w, poller, fd, wire, diag, cancel)
-}
-
-fn read_ws_or_wss_nb(
-  w : World,
-  poller : net::Poller,
-  fd : Int,
-  outer_tls : Option[tls13::TlsClient],
-  diag : RelayDialDiag,
-  cancel : Option[AtomicInt],
-) -> Result[Bytes, RuntimeError] {
-  match outer_tls {
-    None => read_chunk_nb_poller(w, poller, fd, 16384, diag, cancel)
-    Some(tc) => {
-      while true {
-        let raw = read_chunk_nb_poller(w, poller, fd, 16384, diag, cancel)?
-        let outs = match tc.feed(raw) {
-          Ok(o) => o
-          Err(fail) => {
-            if fail.alert.length() > 0 {
-              let _ = write_all_nb_poller_diag(w, poller, fd, fail.alert, diag, cancel)
-            }
-            return Err(
-              RuntimeError::Protocol("wss read failed (" + diag.format_context(monotonic_ms()) + ")"),
-            )
-          }
-        }
-        let mut plain = Bytes::new(0)
-        let mut i = 0
-        while i < outs.length() {
-          match outs[i] {
-            tls13::Output::Send(rec) => write_all_nb_poller_diag(w, poller, fd, rec, diag, cancel)?
-            tls13::Output::AppData(b) => plain = if plain.length() == 0 { b } else { plain.concat(b) }
-            tls13::Output::PeerClosed => return Err(RuntimeError::Closed)
-            _ => ()
-          }
-          i = i + 1
-        }
-        if plain.length() > 0 {
-          return Ok(plain)
-        }
-      }
-      Err(RuntimeError::Closed)
-    }
-  }
-}
-
-fn dial_meet_ws_once(
-  w : World,
-  relay_url : String,
-  req : seep::MeetRequest,
-  slot_kind : MeetSlotKind,
-  timeout_ms : Int,
-  trust : WssTrustMode,
-  cancel : Option[AtomicInt],
+fn relay_ws_poll(
+  w : World, poller : net::Poller, attempt : RelayWsAttempt, cancel : Option[AtomicInt],
 ) -> Result[RelayStream, RuntimeError] {
-  let start = monotonic_ms()
-  let effective_timeout_ms = if timeout_ms > 0 { timeout_ms } else { 10000 }
-  let deadline = start + effective_timeout_ms.to_int64()
-  let diag = relay_dial_diag_new(req.role, slot_kind, start, deadline)
-  if relay_dial_cancelled(cancel) {
-    return Err(
-      RuntimeError::Network("relay dial cancelled: " + diag.format_context(monotonic_ms())),
-    )
+  if !net::poller_add(w, poller, attempt.fd, attempt.interest()) {
+    return Err(RuntimeError::Network("relay poller registration failed"))
   }
-  let parsed = match url::Url::parse(relay_url) {
-    Ok(u) => u
-    Err(_) => return Err(RuntimeError::InvalidConfig("invalid relay url"))
-  }
-  let scheme = ascii_lower(parsed.scheme())
-  if scheme != "ws" && scheme != "wss" {
-    return Err(RuntimeError::InvalidConfig("relay url must be ws:// or wss://"))
-  }
-  let host = parsed.hostname()
-  let default_port = if scheme == "wss" { 443 } else { 80 }
-  let port = match parsed.port() {
-    Some(p) => p
-    None => default_port
-  }
-  let host_hdr = if port == default_port { host } else { host + ":" + port.to_string() }
-  let ws_path = match req.encode_ws_path() {
-    Ok(p) => p
-    Err(e) => return Err(RuntimeError::Seep(e))
-  }
-  let key_bytes = random_bytes_exact(16)?
-  let sec_key = base64::encode(key_bytes)
-  let up_str = match websocket::try_build_client_handshake(host_hdr, ws_path, sec_key, []) {
-    Ok(s) => s
-    Err(_) => return Err(RuntimeError::Protocol("ws client handshake build failed"))
-  }
-  let up_wire = up_str.to_bytes()
-
-  if relay_dial_cancelled(cancel) {
-    return Err(
-      RuntimeError::Network("relay dial cancelled: " + diag.format_context(monotonic_ms())),
-    )
-  }
-  let conn_res = dial::tcp_connect_timeout(w, host, port, effective_timeout_ms)
-  let now_conn = monotonic_ms()
-  diag.finish_phase(now_conn)
-  diag.first_read_origin_ms = now_conn
-  let fd = match conn_res {
-    Ok(f) => f
-    Err(_) => -1
-  }
-  match relay_resolve_connect_cancel(fd >= 0, diag, cancel) {
-    Ok(_) => ()
-    Err(e) => {
-      if fd >= 0 {
-        tcp_close(w, fd)
-      }
-      return Err(e)
+  let mut mask = 0
+  while !relay_dial_cancelled(cancel) {
+    if attempt.advance(w, mask)? { return Ok(attempt.stream()) }
+    if !net::poller_mod(w, poller, attempt.fd, attempt.interest()) {
+      return Err(RuntimeError::Network("relay poller interest failed"))
+    }
+    match net::poller_wait_result(w, poller, relay_wait_slice_ms(attempt.deadline() - monotonic_ms(), cancel)) {
+      net::WaitResult::Ready(_) => mask = poller.events[0]
+      net::WaitResult::Timeout => mask = net::EV_READ
+      net::WaitResult::Error => return Err(RuntimeError::Network("relay poll failed"))
     }
   }
-  match relay_set_nonblock_checked(w, fd, diag) {
-    Ok(_) => ()
-    Err(e) => {
-      tcp_close(w, fd)
-      return Err(e)
-    }
-  }
-  let poller = match net::poller_new(w) {
-    Ok(p) => p
-    Err(_) => {
-      tcp_close(w, fd)
-      diag.os_err = "poller_new_failed(errno_unavailable)"
-      return Err(
-        RuntimeError::Network("relay poller_new failed: " + diag.format_context(monotonic_ms())),
-      )
-    }
-  }
-  match relay_poller_add_checked(w, poller, fd, net::EV_READ, diag) {
-    Ok(_) => ()
-    Err(e) => {
-      net::poller_close(w, poller)
-      tcp_close(w, fd)
-      return Err(e)
-    }
-  }
-
-  // Optional outer TLS 1.3 handshake for `wss://` on the same non-blocking fd + Poller.
-  let mut outer_tls : Option[tls13::TlsClient] = None
-  if scheme == "wss" {
-    diag.enter_phase("tls_first_read", monotonic_ms())
-    let tc = match build_wss_tls_client(w, host, trust) {
-      Ok(c) => c
-      Err(e) => {
-        net::poller_close(w, poller)
-        tcp_close(w, fd)
-        return Err(e)
-      }
-    }
-    let start_outs = match tc.start() {
-      Ok(o) => o
-      Err(_) => {
-        net::poller_close(w, poller)
-        tcp_close(w, fd)
-        return Err(
-          RuntimeError::Protocol("wss start failed (" + diag.format_context(monotonic_ms()) + ")"),
-        )
-      }
-    }
-    let mut si = 0
-    while si < start_outs.length() {
-      match start_outs[si] {
-        tls13::Output::Send(rec) =>
-        match write_all_nb_poller_diag(w, poller, fd, rec, diag, cancel) {
-          Ok(_) => ()
-          Err(e) => {
-            net::poller_close(w, poller)
-            tcp_close(w, fd)
-            return Err(e)
-          }
-        }
-        _ => ()
-      }
-      si = si + 1
-    }
-    while !tc.is_connected() {
-      let raw = match read_chunk_nb_poller(w, poller, fd, 16384, diag, cancel) {
-        Ok(b) => b
-        Err(e) => {
-          net::poller_close(w, poller)
-          tcp_close(w, fd)
-          return Err(e)
-        }
-      }
-      if diag.phase == "tls_first_read" && diag.rx_bytes > 0L {
-        diag.enter_phase("tls_handshake", monotonic_ms())
-      }
-      let outs = match tc.feed(raw) {
-        Ok(o) => o
-        Err(fail) => {
-          if fail.alert.length() > 0 {
-            let _ = write_all_nb_poller_diag(w, poller, fd, fail.alert, diag, cancel)
-          }
-          net::poller_close(w, poller)
-          tcp_close(w, fd)
-          return Err(
-            RuntimeError::Protocol("wss handshake failed (" + diag.format_context(monotonic_ms()) + ")"),
-          )
-        }
-      }
-      let mut oi = 0
-      while oi < outs.length() {
-        match outs[oi] {
-          tls13::Output::Send(rec) =>
-          match write_all_nb_poller_diag(w, poller, fd, rec, diag, cancel) {
-            Ok(_) => ()
-            Err(e) => {
-              net::poller_close(w, poller)
-              tcp_close(w, fd)
-              return Err(e)
-            }
-          }
-          tls13::Output::PeerClosed => {
-            net::poller_close(w, poller)
-            tcp_close(w, fd)
-            return Err(RuntimeError::Closed)
-          }
-          _ => ()
-        }
-        oi = oi + 1
-      }
-    }
-    diag.finish_phase(monotonic_ms())
-    outer_tls = Some(tc)
-  }
-
-  // Send HTTP/1.1 WebSocket Upgrade request.
-  diag.enter_phase("ws_upgrade_write", monotonic_ms())
-  match write_ws_or_wss_nb(w, poller, fd, outer_tls, up_wire, diag, cancel) {
-    Ok(_) => diag.upgrade_sent = true
-    Err(e) => {
-      net::poller_close(w, poller)
-      tcp_close(w, fd)
-      return Err(e)
-    }
-  }
-
-  // Read HTTP Upgrade response using the same single Poller with total deadline.
-  diag.enter_phase("ws_upgrade_read", monotonic_ms())
-  let mut hbuf = Bytes::new(0)
-  let mut hend = -1
-  while hend < 0 {
-    if hbuf.length() > 8192 {
-      net::poller_close(w, poller)
-      tcp_close(w, fd)
-      return Err(
-        RuntimeError::Protocol(
-          "ws upgrade header too large: " + diag.format_context(monotonic_ms()),
-        ),
-      )
-    }
-    let chunk = match read_ws_or_wss_nb(w, poller, fd, outer_tls, diag, cancel) {
-      Ok(b) => b
-      Err(e) => {
-        net::poller_close(w, poller)
-        tcp_close(w, fd)
-        return Err(e)
-      }
-    }
-    hbuf = if hbuf.length() == 0 { chunk } else { hbuf.concat(chunk) }
-    hend = find_header_end(hbuf)
-  }
-  let head_raw = bytes_to_raw_string(hbuf.slice(0, hend))
-  let head = match http::parse_response_head(bytes_to_raw_string(hbuf.slice(0, hend - 4))) {
-    Ok(h) => h
-    Err(_) => {
-      net::poller_close(w, poller)
-      tcp_close(w, fd)
-      return Err(
-        RuntimeError::Protocol("ws response head invalid (" + diag.format_context(monotonic_ms()) + ")"),
-      )
-    }
-  }
-  diag.http_status = head.status
-  if head.status == 404 {
-    net::poller_close(w, poller)
-    tcp_close(w, fd)
-    return Err(
-      RuntimeError::NotFound("relay slot absent (404): " + diag.format_context(monotonic_ms())),
-    )
-  }
-  if head.status == 409 {
-    net::poller_close(w, poller)
-    tcp_close(w, fd)
-    return Err(
-      RuntimeError::Conflict("relay slot conflict (409): " + diag.format_context(monotonic_ms())),
-    )
-  }
-  if head.status != 101 {
-    net::poller_close(w, poller)
-    tcp_close(w, fd)
-    return Err(
-      RuntimeError::Protocol(
-        "ws upgrade failed with status " +
-        head.status.to_string() +
-        ": " +
-        diag.format_context(monotonic_ms()),
-      ),
-    )
-  }
-  match websocket::verify_server_handshake(head_raw, sec_key, []) {
-    Ok(_) => ()
-    Err(_) => {
-      net::poller_close(w, poller)
-      tcp_close(w, fd)
-      return Err(
-        RuntimeError::Protocol("ws handshake verify failed (" + diag.format_context(monotonic_ms()) + ")"),
-      )
-    }
-  }
-
-  let rem = if hbuf.length() > hend { hbuf.slice(hend, hbuf.length()) } else { Bytes::new(0) }
-  let dec = websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes)
-  match req.role {
-    seep::MeetRole::Listen => {
-      if relay_dial_cancelled(cancel) {
-        net::poller_close(w, poller)
-        tcp_close(w, fd)
-        return Err(
-          RuntimeError::Network("relay dial cancelled: " + diag.format_context(monotonic_ms())),
-        )
-      }
-      diag.finish_phase(monotonic_ms())
-      net::poller_close(w, poller)
-      // Preserve `rem` verbatim in `raw_ws_tail` (do not pre-feed `dec`) so `AttachStream`
-      // on another thread can feed it directly into its own `ws_decoder` without losing bytes.
-      Ok(
-        RelayStream::{
-          fd: fd,
-          is_ws: true,
-          initial_data: Bytes::new(0),
-          raw_ws_tail: rem,
-          outer_tls: outer_tls,
-          ws_decoder: Some(dec),
-          waiting_ready: true,
-          wire_sent_bytes: diag.tx_bytes,
-          wire_received_bytes: diag.rx_bytes,
-        },
-      )
-    }
-    seep::MeetRole::Dial => {
-      diag.enter_phase("wait_ready", monotonic_ms())
-      if rem.length() > 0 {
-        dec.feed(rem)
-      }
-      // Strictly consume the 1-byte `[0x01]` readiness binary message while keeping `dec` intact
-      // so any trailing bytes/frames (e.g. peer ClientHello) are never lost.
-      let mut got_ready = false
-      let mut extra = Bytes::new(0)
-      while !got_ready {
-        match dec.next_message() {
-          Err(_) => {
-            net::poller_close(w, poller)
-            tcp_close(w, fd)
-            return Err(
-              RuntimeError::Protocol("ws frame decode failed (" + diag.format_context(monotonic_ms()) + ")"),
-            )
-          }
-          Ok(Some(msg)) =>
-          match msg {
-            websocket::Message::Binary(payload) =>
-            if payload.length() > 0 {
-              if payload[0] == seep::meet_ready_byte {
-                got_ready = true
-                if payload.length() > 1 {
-                  extra = payload.slice(1, payload.length())
-                }
-              } else {
-                net::poller_close(w, poller)
-                tcp_close(w, fd)
-                return Err(
-                  RuntimeError::Protocol(
-                    "unexpected first ws byte: " + diag.format_context(monotonic_ms()),
-                  ),
-                )
-              }
-            }
-            websocket::Message::Ping(p) => {
-              let pong = websocket::encode_frame(websocket::Frame::pong(p, Some(random_ws_mask_key())))
-              match write_ws_or_wss_nb(w, poller, fd, outer_tls, pong, diag, cancel) {
-                Ok(_) => ()
-                Err(e) => {
-                  net::poller_close(w, poller)
-                  tcp_close(w, fd)
-                  return Err(e)
-                }
-              }
-            }
-            websocket::Message::Pong(_) => ()
-            websocket::Message::Close(_) => {
-              net::poller_close(w, poller)
-              tcp_close(w, fd)
-              return Err(RuntimeError::Closed)
-            }
-            websocket::Message::Text(_) => {
-              net::poller_close(w, poller)
-              tcp_close(w, fd)
-              return Err(
-                RuntimeError::Protocol(
-                  "unexpected text ws frame on meet/1: " + diag.format_context(monotonic_ms()),
-                ),
-              )
-            }
-          }
-          Ok(None) => {
-            let chunk = match read_ws_or_wss_nb(w, poller, fd, outer_tls, diag, cancel) {
-              Ok(b) => b
-              Err(e) => {
-                net::poller_close(w, poller)
-                tcp_close(w, fd)
-                return Err(e)
-              }
-            }
-            dec.feed(chunk)
-          }
-        }
-      }
-      // Drain any already-complete trailing Binary messages into `extra` so `AttachStream` receives them.
-      extra = match drain_trailing_ws_messages(
-        dec,
-        extra,
-        fn(pong : Bytes) -> Result[Unit, RuntimeError] {
-          write_ws_or_wss_nb(w, poller, fd, outer_tls, pong, diag, cancel)
-        },
-      ) {
-        Ok(b) => b
-        Err(e) => {
-          net::poller_close(w, poller)
-          tcp_close(w, fd)
-          return Err(e)
-        }
-      }
-      if relay_dial_cancelled(cancel) {
-        net::poller_close(w, poller)
-        tcp_close(w, fd)
-        return Err(
-          RuntimeError::Network("relay dial cancelled: " + diag.format_context(monotonic_ms())),
-        )
-      }
-      diag.finish_phase(monotonic_ms())
-      net::poller_close(w, poller)
-      Ok(
-        RelayStream::{
-          fd: fd,
-          is_ws: true,
-          initial_data: extra,
-          raw_ws_tail: Bytes::new(0),
-          outer_tls: outer_tls,
-          ws_decoder: Some(dec),
-          waiting_ready: false,
-          wire_sent_bytes: diag.tx_bytes,
-          wire_received_bytes: diag.rx_bytes,
-        },
-      )
-    }
-  }
+  Err(RuntimeError::Network("relay dial cancelled: " + attempt.diag.format_context(monotonic_ms())))
 }
 
-///| Dial or listen on a WebSocket `ws://` / `wss://` relay with an explicit `WssTrustMode`
-///| and an optional cancellation flag (`cancel.load() != 0` aborts promptly).
-///|
-///| Cancellation contract: `cancel` is checked immediately before and after
-///| `std/dial::tcp_connect_timeout`, polled in 25 ms slices during all post-connect phases
-///| (TLS, WS Upgrade, `wait_ready`) and during `MeshInbox` HTTP 409 retry backoff. Because
-///| `std/dial::tcp_connect_timeout` is synchronous (DNS + TCP connect), callers requiring
-///| zero-wait abort when a LAN path wins should run relay dialing on a dedicated thread
-///| instead of blocking on a pending TCP connect return.
+///| Dial a WebSocket relay with a single deadline across transport and slot retries.
+///| Cancellation is checked between resolver/connect calls and during the readiness waits.
 pub fn dial_meet_ws_with_tls_cancel(
   w : World,
   relay_url : String,
@@ -2294,36 +1831,53 @@ pub fn dial_meet_ws_with_tls_cancel(
   trust : WssTrustMode,
   cancel : Option[AtomicInt],
 ) -> Result[RelayStream, RuntimeError] {
-  let max_attempts = match (req.role, slot_kind) {
-    (seep::MeetRole::Dial, MeetSlotKind::MeshInbox) => 3
-    _ => 1
-  }
-  let mut attempt = 0
-  while attempt < max_attempts {
-    if relay_dial_cancelled(cancel) {
-      let diag = relay_dial_diag_new(req.role, slot_kind, monotonic_ms(), monotonic_ms())
-      return Err(
-        RuntimeError::Network("relay dial cancelled: " + diag.format_context(monotonic_ms())),
-      )
+  let plan = relay_ws_plan(relay_url, req, slot_kind, DialBudget::new(timeout_ms), trust)?
+  let stop = cancel.unwrap_or(AtomicInt::new(0))
+  let mut prior_failure : Option[RuntimeError] = None
+  while true {
+    let socket = match relay_connect(w, plan.host, plan.port, plan.family, plan.secure, plan.deadline, stop) {
+      Ok(connected) => connected
+      Err(err) => return Err(relay_connect_error(plan, err, prior_failure, stop.load() != 0))
     }
-    match dial_meet_ws_once(w, relay_url, req, slot_kind, timeout_ms, trust, cancel) {
-      Ok(stream) => return Ok(stream)
-      Err(RuntimeError::Conflict(msg)) => {
-        attempt = attempt + 1
-        if attempt >= max_attempts {
-          return Err(RuntimeError::Conflict(msg))
+    let fd = socket.fd
+    let result = net::tcp_set_nonblock_result(w, fd, true)
+    if result.is_err() {
+      tcp_close(w, fd)
+      return Err(RuntimeError::Network("relay socket could not be made nonblocking"))
+    }
+    let attempt = match RelayWsAttempt::new(w, plan, socket) {
+      Ok(transfer) => transfer
+      Err(err) => { tcp_close(w, fd); return Err(err) }
+    }
+    let poller = match net::poller_new(w) {
+      Ok(p) => p
+      Err(_) => { tcp_close(w, fd); return Err(RuntimeError::Network("relay poller creation failed")) }
+    }
+    let outcome = relay_ws_poll(w, poller, attempt, cancel)
+    net::poller_close(w, poller)
+    match outcome {
+      Ok(stream) => {
+        if stop.load() == 0 { return Ok(stream) }
+        stream.close(w)
+        return Err(RuntimeError::Network("relay dial cancelled: " + attempt.diag.format_context(monotonic_ms())))
+      }
+      Err(err) => {
+        if stop.load() != 0 {
+          tcp_close(w, fd)
+          return Err(RuntimeError::Network("relay dial cancelled: " + attempt.diag.format_context(monotonic_ms())))
         }
-        if relay_sleep_cancelable(w, jitter_150_400_ms(), cancel) {
-          let diag = relay_dial_diag_new(req.role, slot_kind, monotonic_ms(), monotonic_ms())
-          return Err(
-            RuntimeError::Network("relay dial cancelled: " + diag.format_context(monotonic_ms())),
-          )
+        let retry = relay_retry(plan, attempt, err, monotonic_ms())
+        tcp_close(w, fd)
+        guard retry is Some(retry_at) else { return Err(err) }
+        prior_failure = relay_retry_prior(attempt, err, prior_failure)
+        let delay = retry_at - monotonic_ms()
+        if delay > 0L && relay_sleep_cancelable(w, delay.to_int(), cancel) {
+          return Err(RuntimeError::Network("relay dial cancelled: " + attempt.diag.format_context(monotonic_ms())))
         }
       }
-      Err(other) => return Err(other)
     }
   }
-  Err(RuntimeError::Conflict("relay conflict"))
+  Err(RuntimeError::Closed)
 }
 
 ///| Dial or listen on a WebSocket `ws://` / `wss://` relay with an explicit `WssTrustMode`.

@@ -1,0 +1,401 @@
+///| Socket readiness drives this handshake on the thread that owns its poller.
+import "dial"
+import "http"
+import "net"
+import "seep"
+import "tls13"
+import "url"
+import "websocket"
+import "base64"
+
+extern "C" fn relay_socket_family(fd : Int) -> Int = "pion_seep_relay_socket_family"
+
+struct DialBudget {
+  started : Int64
+  deadline : Int64
+}
+
+fn DialBudget::new(timeout_ms : Int) -> DialBudget {
+  let started = monotonic_ms()
+  DialBudget::{ started: started, deadline: started + (if timeout_ms > 0 { timeout_ms } else { 10000 }).to_int64() }
+}
+
+fn DialBudget::timeout(self : DialBudget) -> RuntimeError {
+  RuntimeError::Network("dial timed out: phase=tcp_connect kind=timeout elapsed_ms=" + (monotonic_ms() - self.started).to_string())
+}
+
+struct DialSocket {
+  fd : Int
+  has_alt_family : Bool
+}
+
+struct RelayWsPlan {
+  host : String
+  host_header : String
+  port : Int
+  secure : Bool
+  path : String
+  role : seep::MeetRole
+  slot_kind : MeetSlotKind
+  trust : WssTrustMode
+  started : Int64
+  deadline : Int64
+  mut conflicts : Int
+  mut family : Int
+}
+
+fn relay_ws_plan(
+  relay_url : String, req : seep::MeetRequest, slot_kind : MeetSlotKind, budget : DialBudget, trust : WssTrustMode,
+) -> Result[RelayWsPlan, RuntimeError] {
+  guard url::Url::parse(relay_url) is Ok(parsed) else {
+    return Err(RuntimeError::InvalidConfig("invalid relay url"))
+  }
+  let scheme = ascii_lower(parsed.scheme())
+  if scheme != "ws" && scheme != "wss" {
+    return Err(RuntimeError::InvalidConfig("relay url must be ws:// or wss://"))
+  }
+  let hostname = parsed.hostname()
+  let host = if hostname.starts_with("[") && hostname.ends_with("]") {
+    hostname.slice(1, hostname.length() - 1)
+  } else { hostname }
+  let secure = scheme == "wss"
+  let default_port = if secure { 443 } else { 80 }
+  let port = parsed.port().unwrap_or(default_port)
+  let authority = if host.contains(":") { "[" + host + "]" } else { host }
+  let host_header = if port == default_port { authority } else { authority + ":" + port.to_string() }
+  guard req.encode_ws_path() is Ok(path) else {
+    return Err(RuntimeError::InvalidConfig("invalid relay rendezvous request"))
+  }
+  Ok(RelayWsPlan::{
+    host: host, host_header: host_header, port: port, secure: secure, path: path,
+    role: req.role, slot_kind: slot_kind, trust: trust, started: budget.started, deadline: budget.deadline,
+    conflicts: 0, family: 0,
+  })
+}
+
+// A zero family uses std/dial's Happy Eyeballs. A retry after a transport
+// failure uses only the opposite family and keeps the original TLS/HTTP name.
+fn relay_connect(
+  w : World, host : String, port : Int, family : Int, secure : Bool, deadline : Int64, cancel : AtomicInt,
+) -> Result[DialSocket, RuntimeError] {
+  if cancel.load() != 0 || monotonic_ms() >= deadline {
+    return Err(relay_connect_failure(deadline, cancel))
+  }
+  let candidates : Array[String] = if family == 0 {
+    [host]
+  } else {
+    match dial::resolve_host(w, host) {
+      Ok(addresses) => addresses
+      Err(_) => []
+    }
+  }
+  for address in candidates {
+    let remaining = deadline - monotonic_ms()
+    if remaining <= 0L || cancel.load() != 0 { break }
+    if family != 0 && (address.contains(":") != (family == 6)) { continue }
+    if dial::tcp_connect_timeout(w, address, port, remaining.to_int()) is Ok(fd) {
+      if monotonic_ms() < deadline && cancel.load() == 0 {
+        let has_alt_family = secure && family == 0 && !is_ip_literal(host) && relay_has_alternate(w, host, fd)
+        if monotonic_ms() < deadline && cancel.load() == 0 {
+          return Ok(DialSocket::{ fd: fd, has_alt_family: has_alt_family })
+        }
+      }
+      tcp_close(w, fd)
+      break
+    }
+  }
+  Err(relay_connect_failure(deadline, cancel))
+}
+
+fn relay_connect_failure(deadline : Int64, cancel : AtomicInt) -> RuntimeError {
+  if cancel.load() != 0 {
+    return RuntimeError::Network("relay dial cancelled: phase=tcp_connect kind=cancelled")
+  }
+  let kind = if monotonic_ms() >= deadline { "timeout" } else { "connect" }
+  RuntimeError::Network("relay dial failed: phase=tcp_connect kind=" + kind)
+}
+
+fn relay_connect_error(
+  plan : RelayWsPlan, err : RuntimeError, prior : Option[RuntimeError], cancelled : Bool,
+) -> RuntimeError {
+  let elapsed = " elapsed_ms=" + (monotonic_ms() - plan.started).to_string()
+  if cancelled { return RuntimeError::Network("relay dial cancelled: phase=tcp_connect" + elapsed) }
+  prior.unwrap_or(match err {
+    RuntimeError::Network(message) => RuntimeError::Network(message + elapsed)
+    _ => err
+  })
+}
+
+fn relay_has_alternate(w : World, host : String, fd : Int) -> Bool {
+  let connected_family = relay_socket_family(fd)
+  if connected_family != 4 && connected_family != 6 { return false }
+  guard dial::resolve_host(w, host) is Ok(addresses) else { return false }
+  for address in addresses {
+    if address.contains(":") == (connected_family == 4) { return true }
+  }
+  false
+}
+
+// Once an alternate attempt has a valid HTTP response, TCP failures on later
+// retries must no longer resurrect the first family's TLS error.
+fn relay_retry_prior(attempt : RelayWsAttempt, err : RuntimeError, prior : Option[RuntimeError]) -> Option[RuntimeError] {
+  if attempt.selected_family == 0 && attempt.plan.family != 0 { return Some(err) }
+  if attempt.diag.http_status != 0 { return None }
+  prior
+}
+
+struct RelayWsAttempt {
+  fd : Int
+  plan : RelayWsPlan
+  has_alt_family : Bool
+  selected_family : Int
+  attempt_deadline : Int64
+  diag : RelayDialDiag
+  tls_client : Option[tls13::TlsClient]
+  wq : net::WriteQueue
+  decoder : websocket::Decoder
+  key : String
+  upgrade : Bytes
+  mut header : Bytes
+  mut upgraded : Bool
+  mut ready : Bool
+  mut initial : Bytes
+  mut tail : Bytes
+}
+
+fn RelayWsAttempt::failure(self : RelayWsAttempt, reason : String) -> RuntimeError {
+  RuntimeError::Protocol(reason + ": " + self.diag.format_context(monotonic_ms()))
+}
+
+fn RelayWsAttempt::new(w : World, plan : RelayWsPlan, socket : DialSocket) -> Result[RelayWsAttempt, RuntimeError] {
+  let now = monotonic_ms()
+  let attempt_deadline = if socket.has_alt_family { now + (plan.deadline - now) / 2L } else { plan.deadline }
+  let diag = relay_dial_diag_new(plan.role, plan.slot_kind, plan.started, plan.deadline)
+  diag.first_read_origin_ms = now
+  let key = base64::encode(random_bytes_exact(16)?)
+  guard websocket::try_build_client_handshake(plan.host_header, plan.path, key, []) is Ok(upgrade) else {
+    return Err(RuntimeError::Protocol("ws client handshake build failed"))
+  }
+  let tls_client = if plan.secure {
+    diag.enter_phase("tls_first_read", now)
+    match build_wss_tls_client(w, plan.host, plan.trust) {
+      Ok(client) => Some(client)
+      Err(_) => return Err(RuntimeError::Protocol("wss client init failed: " + diag.format_context(monotonic_ms())))
+    }
+  } else {
+    None
+  }
+  let state = RelayWsAttempt::{
+    fd: socket.fd, plan: plan, has_alt_family: socket.has_alt_family, selected_family: plan.family, attempt_deadline: attempt_deadline, diag: diag, tls_client: tls_client, wq: net::write_queue_new(),
+    decoder: websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes),
+    key: key, upgrade: upgrade.to_bytes(), header: Bytes::new(0), upgraded: false,
+    ready: false, initial: Bytes::new(0), tail: Bytes::new(0),
+  }
+  match tls_client {
+    Some(client) => {
+      guard client.start() is Ok(outputs) else { return Err(state.failure("wss start failed")) }
+      for output in outputs {
+        if output is tls13::Output::Send(record) { state.queue_wire(record)? }
+      }
+    }
+    None => state.send_upgrade()?
+  }
+  Ok(state)
+}
+
+let relay_handshake_write_limit : Int = 65536
+
+fn RelayWsAttempt::deadline(self : RelayWsAttempt) -> Int64 {
+  if self.upgraded { self.plan.deadline } else { self.attempt_deadline }
+}
+
+fn RelayWsAttempt::can_read(self : RelayWsAttempt) -> Bool {
+  !self.ready && net::wq_pending(self.wq) < relay_handshake_write_limit / 2
+}
+
+fn RelayWsAttempt::interest(self : RelayWsAttempt) -> Int {
+  net::interest(self.can_read(), !net::wq_is_empty(self.wq))
+}
+
+fn RelayWsAttempt::queue_wire(self : RelayWsAttempt, wire : Bytes) -> Result[Unit, RuntimeError] {
+  if wire.length() > relay_handshake_write_limit - net::wq_pending(self.wq) {
+    return Err(self.failure("relay handshake write queue full"))
+  }
+  net::wq_push_bytes(self.wq, wire)
+  Ok(())
+}
+
+fn RelayWsAttempt::queue(self : RelayWsAttempt, plain : Bytes) -> Result[Unit, RuntimeError] {
+  match self.tls_client {
+    Some(client) => {
+      guard client.write(plain) is Ok(wire) else { return Err(self.failure("wss write failed")) }
+      self.queue_wire(wire)
+    }
+    None => self.queue_wire(plain)
+  }
+}
+
+fn RelayWsAttempt::send_upgrade(self : RelayWsAttempt) -> Result[Unit, RuntimeError] {
+  self.diag.enter_phase("ws_upgrade_write", monotonic_ms())
+  self.queue(self.upgrade)
+}
+
+fn RelayWsAttempt::flush(self : RelayWsAttempt, w : World) -> Result[Unit, RuntimeError] {
+  let before = net::wq_pending(self.wq)
+  let result = net::wq_flush_result(w, self.fd, self.wq)
+  self.diag.record_tx((before - net::wq_pending(self.wq)).to_int64())
+  if result is net::FlushResult::Error {
+    return Err(RuntimeError::Network("relay write failed: " + self.diag.format_context(monotonic_ms())))
+  }
+  if self.diag.phase == "ws_upgrade_write" && net::wq_is_empty(self.wq) {
+    self.diag.upgrade_sent = true
+    self.diag.enter_phase("ws_upgrade_read", monotonic_ms())
+  }
+  Ok(())
+}
+
+fn RelayWsAttempt::feed_plain(self : RelayWsAttempt, data : Bytes) -> Result[Unit, RuntimeError] {
+  let mut chunk = data
+  if !self.upgraded {
+    let header = self.header.concat(data)
+    let end = find_header_end(header)
+    if end < 0 {
+      if header.length() > 8192 { return Err(self.failure("ws upgrade header too large")) }
+      self.header = header
+      return Ok(())
+    }
+    if end > 8192 { return Err(self.failure("ws upgrade header too large")) }
+    guard http::parse_response_head(bytes_to_raw_string(header.slice(0, end - 4))) is Ok(response) else {
+      return Err(self.failure("ws response head invalid"))
+    }
+    self.diag.http_status = response.status
+    if response.status == 404 {
+      return Err(RuntimeError::NotFound("relay slot absent (404): " + self.diag.format_context(monotonic_ms())))
+    }
+    if response.status == 409 {
+      return Err(RuntimeError::Conflict("relay slot conflict (409): " + self.diag.format_context(monotonic_ms())))
+    }
+    if response.status != 101 { return Err(self.failure("ws upgrade failed")) }
+    if websocket::verify_server_handshake(bytes_to_raw_string(header.slice(0, end)), self.key, []).is_err() {
+      return Err(self.failure("ws handshake verify failed"))
+    }
+    self.upgraded = true
+    self.header = Bytes::new(0)
+    chunk = header.slice(end, header.length())
+    if self.plan.role is seep::MeetRole::Listen { self.ready = true }
+    else { self.diag.enter_phase("wait_ready", monotonic_ms()) }
+  }
+  if self.plan.role is seep::MeetRole::Listen {
+    self.tail = self.tail.concat(chunk)
+    return Ok(())
+  }
+  self.decoder.feed(chunk)
+  if self.ready { return Ok(()) }
+  while true {
+    match self.decoder.next_message() {
+      Err(_) => return Err(self.failure("ws frame decode failed"))
+      Ok(None) => return Ok(())
+      Ok(Some(websocket::Message::Binary(payload))) => {
+        if payload.length() == 0 { continue }
+        if payload[0] != seep::meet_ready_byte { return Err(self.failure("unexpected first ws byte")) }
+        self.ready = true
+        self.initial = drain_trailing_ws_messages(
+          self.decoder, payload.slice(1, payload.length()), fn(pong) { self.queue(pong) },
+        )?
+        return Ok(())
+      }
+      Ok(Some(websocket::Message::Ping(payload))) => {
+        self.queue(websocket::encode_frame(websocket::Frame::pong(payload, Some(random_ws_mask_key()))))?
+      }
+      Ok(Some(websocket::Message::Pong(_))) => ()
+      Ok(Some(websocket::Message::Close(_))) => return Err(RuntimeError::Closed)
+      _ => return Err(self.failure("unexpected ws frame while waiting for READY"))
+    }
+  }
+  Ok(())
+}
+
+fn RelayWsAttempt::feed(self : RelayWsAttempt, wire : Bytes) -> Result[Unit, RuntimeError] {
+  self.diag.record_rx(wire.length().to_int64(), monotonic_ms())
+  match self.tls_client {
+    None => self.feed_plain(wire)
+    Some(client) => {
+      let was_connected = client.is_connected()
+      if self.diag.phase == "tls_first_read" { self.diag.enter_phase("tls_handshake", monotonic_ms()) }
+      let outputs = match client.feed(wire) {
+        Ok(values) => values
+        Err(failed) => {
+          if failed.alert.length() > 0 { let _ = self.queue_wire(failed.alert) }
+          return Err(self.failure("wss handshake or read failed"))
+        }
+      }
+      for output in outputs {
+        match output {
+          tls13::Output::Send(record) => self.queue_wire(record)?
+          tls13::Output::AppData(plain) => self.feed_plain(plain)?
+          tls13::Output::PeerClosed => return Err(self.failure("wss peer closed"))
+          _ => ()
+        }
+      }
+      if !was_connected && client.is_connected() { self.send_upgrade()? }
+      Ok(())
+    }
+  }
+}
+
+fn RelayWsAttempt::advance(self : RelayWsAttempt, w : World, mask : Int) -> Result[Bool, RuntimeError] {
+  if monotonic_ms() >= self.deadline() {
+    return Err(RuntimeError::Network("relay read timeout: " + self.diag.format_context(monotonic_ms())))
+  }
+  if self.can_read() && (net::has_event(mask, net::EV_READ) || net::has_event(mask, net::EV_ERR)) {
+    let buf = StringBuilder::with_capacity(4096)
+    match net::tcp_read_nb_result(w, self.fd, buf, 16384) {
+      net::IoResult::Bytes(_) =>
+      match self.feed(buf.to_string().to_bytes()) {
+        Ok(_) => ()
+        Err(err) => {
+          let _ = self.flush(w)
+          return Err(err)
+        }
+      }
+      net::IoResult::WouldBlock => ()
+      net::IoResult::Eof => return Err(RuntimeError::Closed)
+      net::IoResult::Error => return Err(RuntimeError::Network("relay read error: " + self.diag.format_context(monotonic_ms())))
+    }
+  }
+  self.flush(w)?
+  if self.ready && net::wq_is_empty(self.wq) {
+    if monotonic_ms() < self.plan.deadline { return Ok(true) }
+    return Err(RuntimeError::Network("relay read timeout: " + self.diag.format_context(monotonic_ms())))
+  }
+  Ok(false)
+}
+
+fn RelayWsAttempt::stream(self : RelayWsAttempt) -> RelayStream {
+  RelayStream::{
+    fd: self.fd, is_ws: true, initial_data: self.initial, raw_ws_tail: self.tail,
+    outer_tls: self.tls_client, ws_decoder: Some(self.decoder),
+    waiting_ready: self.plan.role is seep::MeetRole::Listen,
+    wire_sent_bytes: self.diag.tx_bytes, wire_received_bytes: self.diag.rx_bytes,
+  }
+}
+
+// Returns an absolute retry time. A definitive relay status is handled by the
+// rendezvous protocol, while a failed TLS or incomplete/invalid Upgrade can
+// use the other address family.
+fn relay_retry(plan : RelayWsPlan, attempt : RelayWsAttempt, err : RuntimeError, now : Int64) -> Option[Int64] {
+  if now >= plan.deadline { return None }
+  if err is RuntimeError::Conflict(_) && plan.role is seep::MeetRole::Dial && plan.slot_kind == MeetSlotKind::MeshInbox {
+    plan.conflicts = plan.conflicts + 1
+    let retry_at = now + jitter_150_400_ms().to_int64()
+    if plan.conflicts < 3 && retry_at < plan.deadline { return Some(retry_at) }
+  } else if attempt.has_alt_family && plan.family == 0 && !attempt.upgraded &&
+  (attempt.diag.http_status == 0 || attempt.diag.http_status == 101 || attempt.diag.http_status >= 500) {
+    match relay_socket_family(attempt.fd) {
+      4 => { plan.family = 6; return Some(now) }
+      6 => { plan.family = 4; return Some(now) }
+      _ => ()
+    }
+  }
+  None
+}

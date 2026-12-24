@@ -28,6 +28,7 @@
 #include <libavutil/avstring.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/display.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -1122,6 +1123,7 @@ typedef struct writer {
     AVPacket *pkt;
     encoder_t video;
     encoder_t audio;
+    AVFrame *surface; // the picture in the device's memory, for encoders that take no other
     struct SwsContext *sws;
     SwrContext *swr;
     AVAudioFifo *fifo;
@@ -1139,6 +1141,7 @@ static void writer_free(writer_t *w) {
     avcodec_free_context(&w->audio.ctx);
     av_frame_free(&w->video.frame);
     av_frame_free(&w->audio.frame);
+    av_frame_free(&w->surface);
     av_packet_free(&w->pkt);
     sws_freeContext(w->sws);
     swr_free(&w->swr);
@@ -1203,6 +1206,42 @@ static int32_t pick_pixel_format(const AVCodecContext *ctx, const AVCodec *codec
     }
     *out = nv12 != AV_PIX_FMT_NONE ? nv12 : first;
     return want == AV_PIX_FMT_NONE && *out != AV_PIX_FMT_NONE ? 0 : PION_FFMPEG_E_BAD_ARG;
+}
+
+// How to give `codec` pictures in a device's memory: as the format `name`, or as any when it is empty.
+static const AVCodecHWConfig *device_config(const AVCodec *codec, const char *name) {
+    const AVCodecHWConfig *hw = NULL;
+    for (int i = 0; (hw = avcodec_get_hw_config(codec, i)) != NULL; i++) {
+        if ((hw->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX) != 0 &&
+            (name[0] == 0 || av_get_pix_fmt(name) == hw->pix_fmt)) {
+            return hw;
+        }
+    }
+    return NULL;
+}
+
+// Opens the system's default device of that kind and makes `c` take its surfaces, filled from pictures in
+// the format `c` has so far.
+static int32_t use_device(writer_t *w, AVCodecContext *c, const AVCodecHWConfig *hw) {
+    AVBufferRef *device = NULL;
+    int rc = av_hwdevice_ctx_create(&device, hw->device_type, NULL, NULL, 0);
+    if (rc < 0) {
+        return status_of(rc);
+    }
+    c->hw_frames_ctx = av_hwframe_ctx_alloc(device);
+    av_buffer_unref(&device);
+    w->surface = av_frame_alloc();
+    if (c->hw_frames_ctx == NULL || w->surface == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    AVHWFramesContext *frames = (AVHWFramesContext *)(void *)c->hw_frames_ctx->data;
+    frames->format = hw->pix_fmt;
+    frames->sw_format = c->pix_fmt;
+    frames->width = c->width;
+    frames->height = c->height;
+    c->pix_fmt = hw->pix_fmt;
+    rc = av_hwframe_ctx_init(c->hw_frames_ctx);
+    return rc < 0 ? status_of(rc) : 0;
 }
 
 // The encoder's rate for `rate`: itself, else the next higher, else the highest.
@@ -1319,11 +1358,17 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         return st;
     }
     AVCodecContext *c = e->ctx;
+    const AVCodecHWConfig *hw = NULL;
     st = pick_pixel_format(c, codec, pixel_format, &c->pix_fmt);
     if (st != 0) {
-        return st;
+        hw = device_config(codec, pixel_format);
+        if (hw == NULL) {
+            return st;
+        }
+        c->pix_fmt = AV_PIX_FMT_NV12; // what every video device takes
     }
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->pix_fmt);
+    enum AVPixelFormat format = c->pix_fmt;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(format);
     c->width = (int)cfg[PION_FFMPEG_WCFG_WIDTH];
     c->height = (int)cfg[PION_FFMPEG_WCFG_HEIGHT];
     if (desc == NULL || (c->width & ((1 << desc->log2_chroma_w) - 1)) != 0 ||
@@ -1338,7 +1383,7 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         c->bit_rate = cfg[PION_FFMPEG_WCFG_VBITRATE];
     }
     int full = 0;
-    enum AVPixelFormat plain = plain_format(c->pix_fmt, &full);
+    enum AVPixelFormat plain = plain_format(format, &full);
     enum AVColorSpace matrix = matrix_or_default(AVCOL_SPC_UNSPECIFIED, c->height);
     if (is_yuv(plain)) {
         c->colorspace = matrix;
@@ -1346,12 +1391,15 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         c->color_primaries = matrix == AVCOL_SPC_BT709 ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
         c->color_trc = matrix == AVCOL_SPC_BT709 ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M;
     }
-    st = open_encoder(e, codec, options);
+    st = hw != NULL ? use_device(w, c, hw) : 0;
+    if (st == 0) {
+        st = open_encoder(e, codec, options);
+    }
     if (st != 0) {
         return st;
     }
     e->st->avg_frame_rate = c->framerate;
-    e->frame->format = c->pix_fmt;
+    e->frame->format = format;
     e->frame->width = c->width;
     e->frame->height = c->height;
     e->frame->colorspace = c->colorspace;
@@ -1543,7 +1591,21 @@ static int32_t write_video(writer_t *w, const uint8_t *rgba, int64_t len, int64_
     }
     e->frame->pts = pts;
     e->next_pts = pts + 1;
-    rc = encode(w, e, e->frame);
+    if (w->surface == NULL) {
+        rc = encode(w, e, e->frame);
+    } else {
+        rc = av_hwframe_get_buffer(e->ctx->hw_frames_ctx, w->surface, 0);
+        if (rc >= 0) {
+            rc = av_hwframe_transfer_data(w->surface, e->frame, 0);
+        }
+        if (rc >= 0) {
+            rc = av_frame_copy_props(w->surface, e->frame);
+        }
+        if (rc >= 0) {
+            rc = encode(w, e, w->surface);
+        }
+        av_frame_unref(w->surface); // the encoder holds what it still needs
+    }
     return rc < 0 ? status_of(rc) : 1;
 }
 

@@ -174,6 +174,51 @@ static void test_lossless(void) {
     EQ(pion_ffmpeg_reader_next(r, &out, info), PION_FFMPEG_E_BAD_HANDLE);
 }
 
+static int near(int a, int b, int by) { return abs(a - b) <= by; }
+
+// Pictures that go through a device's memory: where the system has such an encoder and a device for it.
+static void test_device(const char *encoder, const char *format) {
+    enum { DW = 320, DH = 240 };
+    char path[512], names[128];
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 0, 0, 0, 0, 1};
+    if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
+        return;
+    }
+    int len = snprintf(names, sizeof(names), "%c%s%c%s%c%c%c", 0, encoder, 0, format, 0, 0, 0);
+    int64_t w = writer(at(path, "d.mp4"), names, len + 1, cfg);
+    if (w < 0) {
+        char why[128];
+        pion_ffmpeg_strerror((int32_t)w, why, sizeof(why));
+        printf("skipped: %s cannot run here (%s)\n", encoder, why);
+        FILE *f = fopen(path, "rb");
+        CHECK(f == NULL);
+        return;
+    }
+    static uint8_t rgba[DW * DH * 4];
+    for (int i = 0; i < FRAMES; i++) {
+        memset(rgba, 20 + i * 4, sizeof(rgba));
+        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    int64_t r = reader(path, 1, 0);
+    CHECK(r > 0);
+    int n = 0;
+    int64_t info[14], got = 0;
+    uint8_t *out = NULL;
+    for (; (got = pion_ffmpeg_reader_next(r, &out, info)) > 0; n++) {
+        EQ(got, sizeof(rgba));
+        EQ(info[1], n * 40000);
+        CHECK(near(out[(DH / 2 * DW + DW / 2) * 4 + 1], 20 + n * 4, 8));
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    EQ(n, FRAMES);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(path) == 0);
+    printf("ok %s from device memory\n", encoder);
+}
+
 static uint8_t *slurp(const char *path, int64_t *len) {
     FILE *f = fopen(path, "rb");
     CHECK(f != NULL && fseek(f, 0, SEEK_END) == 0);
@@ -184,8 +229,6 @@ static uint8_t *slurp(const char *path, int64_t *len) {
     fclose(f);
     return data;
 }
-
-static int near(int a, int b, int by) { return abs(a - b) <= by; }
 
 // The next picture; 0 at the end. `grey` is taken from its middle, `red` from its corner.
 static int picture(int64_t r, int64_t *info, int *grey, uint8_t red[4]) {
@@ -1119,6 +1162,8 @@ int main(void) {
     test_lossy();
     test_no_index();
     test_damaged();
+    test_device("h264_vaapi", "");
+    test_device("h264_videotoolbox", "videotoolbox_vld");
     test_refusals();
     test_times();
     test_far_times();

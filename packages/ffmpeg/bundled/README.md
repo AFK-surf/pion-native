@@ -39,7 +39,7 @@ FFmpeg has no H.264 or H.265 encoder of its own, and the usual ones are GPL. The
 | macOS, iOS | `h264_videotoolbox`, `hevc_videotoolbox` |
 | Windows | `h264_mf`, `hevc_mf` |
 | Android | `h264_mediacodec`, `hevc_mediacodec` |
-| Linux | `h264_vaapi`, `hevc_vaapi` are built in, but take hardware frames only, which this package cannot give them yet |
+| Linux | `h264_vaapi`, `hevc_vaapi`, where the machine has libva, a driver and a device for it (not tried on one yet) |
 
 `has_encoder` says whether a build contains an encoder, not whether this machine can run it: only `Writer::create` tells.
 

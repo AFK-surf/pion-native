@@ -66,6 +66,7 @@ scripts/c-suite.sh               # All packages' C11 tests: -O2 -Werror, ASan+UB
 
 - Every CI job enforces `timeout-minutes: 3`, records `JOB_START_EPOCH`, warms caches on `push: branches: [main]`, and emits a `::warning` if duration exceeds 60s. Never split jobs or add matrix shards to duck timeouts.
 - Only `main` pushes write heavy caches: the Pion CAS uses split `actions/cache/restore` + `actions/cache/save` (`if: github.ref == 'refs/heads/main'`), and `concurrency.cancel-in-progress` never cancels `main`. The `ci-policy` job runs the org gate `AFK-surf/pion` `reusable-ci-policy.yml` (pinned SHA, `max-timeout: 3`, `forbid-pr-cache-save: true`); check locally with `sh <pion>/scripts/check-ci-policy.sh --default-branch main --max-timeout 3 --forbid-pr-cache-save .`.
+- On Linux and macOS, `scripts/c-suite.sh` skips a package whose suite already passed on `main` with the same inputs (`C_SUITE_PASSED`): its `native/` directory, the script, the compiler, the runner image and the installed libraries. So a package's `native/` must stay self-contained: a C source or test that reads anything else must add it to `suite_env` or `passed_key`. A pass is taken for at most 14 days; `pionc test` and the e2e runs are never skipped.
 - Zero worktree pollution: never commit binaries, temporary `.db`/`.db-wal`/`.db-shm` files, or build artifacts. `git status --porcelain --ignored` must be clean after tests.
 - Before pushing or opening a PR, run:
   ```sh

@@ -141,6 +141,15 @@ jobs:
           cas-dir: ${{ runner.temp }}/pion-cas
           git-dir: ${{ runner.temp }}/pion-git
 
+      # Which packages' C suites already passed on main, and on which inputs (see scripts/c-suite.sh).
+      - name: Restore C suite passes
+        id: c-passed
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/c-suite-passed
+          key: c-suite-passed-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: c-suite-passed-v1-${{ runner.os }}-
+
       - name: Format, check, test, and C sanitizer suite
         run: |
           set -euo pipefail
@@ -165,7 +174,7 @@ jobs:
             printf '%s' "$OUT_SMOKE" | grep -q '"ok":true'
           ) &
           pid_chk=$!
-          PION_GPU_REQUIRE_DEVICE=1 sh scripts/c-suite.sh &
+          PION_GPU_REQUIRE_DEVICE=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/c-suite.sh &
           pid_c=$!
 
           rc=0
@@ -192,6 +201,18 @@ jobs:
           wait "$pid_e2e" || rc=1
           cat "$RUNNER_TEMP/test.json" "$RUNNER_TEMP/test.err" "$RUNNER_TEMP/threads.log"
           exit "$rc"
+
+      # Named by the passes and the runs that made them, so a run that adds none saves nothing.
+      - name: Name the C suite passes
+        if: github.ref == 'refs/heads/main'
+        run: echo "C_PASSED_KEY=c-suite-passed-v1-$RUNNER_OS-$(cd "$RUNNER_TEMP/c-suite-passed" && grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16)" >> "$GITHUB_ENV"
+
+      - name: Save C suite passes
+        if: github.ref == 'refs/heads/main' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/c-suite-passed
+          key: ${{ env.C_PASSED_KEY }}
 
       - name: WebGL2 (wasm32) smoke test in headless Chrome
         run: |
@@ -350,6 +371,15 @@ jobs:
           cas-dir: ${{ runner.temp }}/pion-cas
           git-dir: ${{ runner.temp }}/pion-git
 
+      # Which packages' C suites already passed on main, and on which inputs (see scripts/c-suite.sh).
+      - name: Restore C suite passes
+        id: c-passed
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/c-suite-passed
+          key: c-suite-passed-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: c-suite-passed-v1-${{ runner.os }}-
+
       - name: Format, check, test, and C sanitizer suite
         run: |
           set -euo pipefail
@@ -374,7 +404,7 @@ jobs:
             printf '%s' "$OUT_SMOKE" | grep -q '"ok":true'
           ) &
           pid_chk=$!
-          PION_GPU_REQUIRE_DEVICE=1 sh scripts/c-suite.sh &
+          PION_GPU_REQUIRE_DEVICE=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/c-suite.sh &
           pid_c=$!
 
           rc=0
@@ -401,6 +431,18 @@ jobs:
           wait "$pid_e2e" || rc=1
           cat "$RUNNER_TEMP/test.json" "$RUNNER_TEMP/test.err" "$RUNNER_TEMP/threads.log"
           exit "$rc"
+
+      # Named by the passes and the runs that made them, so a run that adds none saves nothing.
+      - name: Name the C suite passes
+        if: github.ref == 'refs/heads/main'
+        run: echo "C_PASSED_KEY=c-suite-passed-v1-$RUNNER_OS-$(cd "$RUNNER_TEMP/c-suite-passed" && grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16)" >> "$GITHUB_ENV"
+
+      - name: Save C suite passes
+        if: github.ref == 'refs/heads/main' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/c-suite-passed
+          key: ${{ env.C_PASSED_KEY }}
 
       - name: Clean worktree
         run: |

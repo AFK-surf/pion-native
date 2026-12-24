@@ -9,6 +9,10 @@
 # libopus and libzstd are found with pkg-config (Linux) or under `brew --prefix` (macOS). On Linux, TSan runs
 # under `setarch -R` when available (high mmap ASLR entropy breaks TSan's shadow mapping).
 # Binaries and logs live in a fresh temporary directory, removed on exit.
+#
+# C_SUITE_PASSED=<dir> (CI) skips a package whose whole suite already passed on the same inputs: a package's native
+# directory is self-contained, so its key covers that directory, this script, the compiler, the runner image and the
+# libraries it links. A pass is recorded only when the whole run passes, and is taken for at most 14 days.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -407,6 +411,52 @@ ios_source() {
   submit piece "$bin.$1.ios" "$ios_cc" -isysroot "$ios_sdk" -target arm64-apple-ios16.0 "$3" -O2 -Wall -Wextra -Werror -c "$2" -o "$bin.$1.ios.o"
 }
 
+# What the result of every package depends on beside its own sources.
+suite_env() {
+  cat "$ROOT/scripts/c-suite.sh"
+  uname -srm
+  $CC --version
+  echo "image=${ImageOS:-} ${ImageVersion:-} gpu=${PION_GPU_REQUIRE_DEVICE:-}"
+  if [ "$OS" = Darwin ]; then
+    ls "$BREW/Cellar/opus" "$BREW/Cellar/zstd" 2>/dev/null || true
+  else
+    dpkg-query -W 2>/dev/null || true
+  fi
+}
+
+passed_key() { # pkg
+  (
+    cd "$ROOT/packages/$1"
+    cat "$WORK/env.sum"
+    find native -type f | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256
+  ) | shasum -a 256 | cut -d ' ' -f 1
+}
+
+# Drops from PKGS every package with a recorded pass, and lists the keys to record in $WORK/keys.
+reuse_passed() {
+  mkdir -p "$C_SUITE_PASSED"
+  find "$C_SUITE_PASSED" -type f -mtime +13 -exec rm -f {} +
+  suite_env | shasum -a 256 >"$WORK/env.sum"
+  : >"$WORK/keys"
+  left=""
+  for pkg in $PKGS; do
+    key="$pkg-$(passed_key "$pkg")"
+    if [ -f "$C_SUITE_PASSED/$key" ]; then
+      echo "same $pkg: passed before on the same inputs ($(cat "$C_SUITE_PASSED/$key"))"
+    else
+      echo "$key" >>"$WORK/keys"
+      left="$left $pkg"
+    fi
+  done
+  PKGS=$left
+}
+
+record_passed() {
+  while read -r key; do
+    echo "run ${GITHUB_RUN_ID:-local}" >"$C_SUITE_PASSED/$key"
+  done <"$WORK/keys"
+}
+
 has() {
   case " $PKGS " in
     *" $1 "*) return 0 ;;
@@ -424,6 +474,9 @@ T0=$(date +%s)
 rc=0
 pids=""
 sql="$WORK/sqlite_link"
+if [ -n "${C_SUITE_PASSED:-}" ]; then
+  reuse_passed
+fi
 # The udp test binaries run one at a time (see `run_test`), so their runs form the longest chain of the suite.
 # Build them first: that chain then overlaps the other packages' builds and is not left alone at the end.
 if has udp; then
@@ -499,5 +552,8 @@ if ls "$WORK"/*.failed >/dev/null 2>&1; then
     cat "${f%.failed}.log"
   done
   exit 1
+fi
+if [ "$rc" -eq 0 ] && [ -n "${C_SUITE_PASSED:-}" ]; then
+  record_passed
 fi
 exit "$rc"

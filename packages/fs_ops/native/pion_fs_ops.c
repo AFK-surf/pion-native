@@ -277,6 +277,13 @@ static int64_t publish(pion_fs_ops_fd_t fd, int32_t kind, int64_t opened_size) {
     return handle;
 }
 
+#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+#define PION_FS_OPS_HAS_WATCH 1
+#else
+#define PION_FS_OPS_HAS_WATCH 0
+#endif
+
+#if PION_FS_OPS_HAS_WATCH
 static int64_t publish_watch(void *watch) {
     int64_t handle = PION_FS_OPS_E_TABLE_FULL;
     pion_fs_ops_lock(&g_table_lock);
@@ -301,6 +308,7 @@ static int64_t publish_watch(void *watch) {
     pion_fs_ops_unlock(&g_table_lock);
     return handle;
 }
+#endif
 
 // Marks the slot closing, drains in-flight operations and detaches its descriptor.
 static int32_t retire_handle(int64_t h, int kinds, pion_fs_ops_fd_t *out_fd) {
@@ -5554,6 +5562,7 @@ void *pion_fs_ops_read_dir_stat_under(const char *root, int64_t root_len, const 
 // Recursive root-confined filesystem watcher (FsWatch)
 // ---------------------------------------------------------------------------------------------
 
+#if PION_FS_OPS_HAS_WATCH
 #define PION_FS_OPS_WATCH_MAX_EVENTS 16384u
 
 typedef struct watch_ev_rec {
@@ -5690,8 +5699,9 @@ static void *watch_buf_finish(watch_buf_t *b, int overflow, const uint8_t *token
     set32(out_status, 0);
     return out;
 }
+#endif // PION_FS_OPS_HAS_WATCH
 
-#if !defined(_WIN32)
+#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)
 static int watch_make_pipe(int fds[2]) {
     if (pipe(fds) != 0) {
         return -1;

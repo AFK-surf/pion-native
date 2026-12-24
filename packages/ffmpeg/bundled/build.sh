@@ -149,6 +149,13 @@ build_lame() {
 build_libvpx() {
   s=$(source_of libvpx); mkdir -p "$WORK/libvpx"; cd "$WORK/libvpx"
   if [ "$ARCH" = x86_64 ]; then export AS=nasm; else export AS="$CC"; fi
+  if [ "$OS" = windows ]; then
+    # With MinGW's pthread.h it would need libwinpthread-1.dll; without one it uses the system's threads.
+    mkdir no-pthread; echo '#error not used' >no-pthread/pthread.h
+    v="-I$PWD/no-pthread -D_WIN32_WINNT=0x0601 -include errno.h" # its wrapper needs EBUSY and does not ask for it
+    CFLAGS="$CFLAGS $v" CXXFLAGS="${CXXFLAGS:-} $v"
+    export CFLAGS CXXFLAGS
+  fi
   LD="$CC" CROSS="$CROSS" "$s/configure" --target="$VPX" --prefix=/deps --enable-pic --disable-examples --disable-tools \
     --disable-docs --disable-unit-tests --enable-vp9-highbitdepth --enable-runtime-cpu-detect
   make -j"$JOBS" DIST_DIR="$D" install # its configure line, which it records, names no directory of this machine
@@ -235,7 +242,10 @@ for lib in avutil swresample swscale avcodec avformat avfilter; do
   case "$OS" in
     windows)
       cp "$B/lib/$lib"-*.dll "$B/lib/$lib.lib" "$B/lib/lib$lib.dll.a" "$P/lib/" # the linkers of MSVC and of MinGW
-      "$STRIP" --strip-unneeded "$P/lib/$lib"-*.dll ;;
+      "$STRIP" --strip-unneeded "$P/lib/$lib"-*.dll
+      "${CROSS}objdump" -p "$P/lib/$lib"-*.dll | sed -n 's/.*DLL Name: //p' |
+        grep -viE '^(kernel32|msvcrt|ole32|user32|bcrypt|(av|sw)[a-z]*-[0-9]+)\.dll$' &&
+        { echo "$lib: needs a DLL that Windows does not have" >&2; exit 1; } ;;
     macos)
       real=$(readlink -f "$B/lib/lib$lib.dylib")
       name=$(otool -D "$real" | sed -n '$s,.*/,,p')

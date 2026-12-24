@@ -30,7 +30,7 @@ and copy the libraries next to the program, into the directory that `rpaths` nam
 | Decoders | all of FFmpeg's, and AV1 through dav1d | H.264, H.265, AV1, VP8, VP9, MPEG-2, MPEG-4, AAC, MP3, Opus, Vorbis, FLAC, ALAC, AC-3, PCM, common images |
 | Encoders without hardware | FFmpeg's own, VP8 / VP9 (libvpx), Opus (libopus), MP3 (LAME) | MPEG-4, MPEG-2, FFV1, AAC, MP2, FLAC, PCM, images |
 | Files | all | mp4, mov, mkv, webm, ts, mp3, wav, flac, ogg, gif, avi, images |
-| Filters | all that LGPL allows | about 60 common ones |
+| Filters | all that LGPL allows | about 110 common ones |
 
 FFmpeg has no H.264 or H.265 encoder of its own, and the usual ones are GPL. The system's encoder does it instead:
 

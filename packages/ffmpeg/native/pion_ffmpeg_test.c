@@ -586,6 +586,92 @@ static int64_t graph(const char *text, const char *labels, int64_t labels_len, c
 
 static int64_t graph1(const char *text) { return graph(text, NAMES("in"), ONE_VIDEO); }
 
+// PION_FFMPEG_TEST_ENCODER: an H.264 encoder that has to work here. A file is decoded, filtered and encoded
+// with it into an MP4, which is then read back; where that cannot be done the test fails, it never skips.
+static void test_transcode(void) {
+    enum { DW = 320, DH = 240 };
+    const char *encoder = getenv("PION_FFMPEG_TEST_ENCODER");
+    if (encoder == NULL || *encoder == 0) {
+        return;
+    }
+    char from[512], to[512], names[256], codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 0, 0, 0, 0, 1};
+    const char *options = strcmp(encoder, "h264_mf") == 0 ? "hw_encoding=0" : "";
+    if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
+        fprintf(stderr, "this FFmpeg has no encoder %s\n", encoder);
+        exit(1);
+    }
+    make(at(from, "a.mkv"), NAMES("matroska\0ffv1\0bgr0\0pcm_s16le\0\0"), 0);
+    int64_t r = reader(from, 1, 0);
+    CHECK(r > 0);
+    int64_t f = graph1("hflip,scale=320:240");
+    CHECK(f > 0);
+    int len = snprintf(names, sizeof(names), "mp4%c%s%c%c%c%s%c", 0, encoder, 0, 0, 0, options, 0);
+    pion_ffmpeg_set_log_level(40); // names the system's encoder in the output
+    int64_t w = writer(at(to, "h.mp4"), names, len + 1, cfg);
+    pion_ffmpeg_set_log_level(-8);
+    if (w <= 0) {
+        EQ(w, 1);
+    }
+    int64_t info[14], got = 0;
+    uint8_t *out = NULL;
+    int sent = 0, ended = 0;
+    for (;;) {
+        got = pion_ffmpeg_filter_next(f, &out, info);
+        if (got > 0) {
+            EQ(got, DW * DH * 4);
+            EQ(pion_ffmpeg_writer_video(w, out, got, info[1]), 1);
+            pion_ffmpeg_free(out);
+            sent++;
+            continue;
+        }
+        EQ(got, 0);
+        if (info[0] == 0) {
+            break;
+        }
+        CHECK(!ended);
+        got = pion_ffmpeg_reader_next(r, &out, info);
+        if (got == 0) {
+            EQ(pion_ffmpeg_filter_end(f, 0), 0);
+            ended = 1;
+            continue;
+        }
+        EQ(got, W * H * 4);
+        EQ(pion_ffmpeg_filter_video(f, 0, out, got, W, H, info[1]), 1);
+        pion_ffmpeg_free(out);
+    }
+    EQ(sent, FRAMES);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+
+    r = reader(to, 1, 0);
+    CHECK(r > 0);
+    EQ(pion_ffmpeg_reader_info(r, info, codec), 1);
+    int64_t duration = info[0];
+    CHECK(near((int)duration, 2000000, 40000));
+    EQ(pion_ffmpeg_reader_stream(r, 0, info, codec, pix), 0);
+    CHECK(strcmp(codec, "h264") == 0);
+    EQ(info[1], DW);
+    EQ(info[2], DH);
+    int n = 0;
+    for (; (got = pion_ffmpeg_reader_next(r, &out, info)) > 0; n++) {
+        EQ(got, DW * DH * 4);
+        EQ(info[1], n * 40000);
+        CHECK(near(out[(DH / 2 * DW + DW / 2) * 4 + 1], 20 + n * 4, 8));
+        const uint8_t *corner = out + (10 * DW + DW - 10) * 4; // the red one, mirrored
+        CHECK(corner[0] > 150 && corner[1] < 80);
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    EQ(n, FRAMES);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(to) == 0);
+    printf("ok decode, filter, %s, MP4 and back: %d frames of %dx%d, %.2f s, %s\n", encoder, n, DW, DH,
+           (double)duration / 1e6, codec);
+}
+
 static void test_filter(void) {
     static uint8_t rgba[W * H * 4];
     static const int64_t two[] = {2, 1, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0,
@@ -815,14 +901,24 @@ static void test_filter_listed(void) {
     EQ(with_file("null", "//./pipe/none"), PION_FFMPEG_E_BAD_ARG);
     EQ(with_file("null", "\\\\?\\GLOBALROOT\\Device\\Null"), PION_FFMPEG_E_BAD_ARG);
 #else
-    CHECK(mkfifo(at(path, "pipe.cube"), 0600) == 0);
-    const char *const wrong[] = {path, "/dev/null", "/dev/zero"};
-    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+    at(path, "pipe.cube");
+#if defined(__ANDROID__) // its shell may not make pipes in /data/local/tmp
+    int piped = mkfifo(path, 0600) == 0;
+    if (!piped) {
+        CHECK(errno == EACCES || errno == EPERM);
+        puts("skipped: no pipe can be made here");
+    }
+#else
+    int piped = 1;
+    CHECK(mkfifo(path, 0600) == 0);
+#endif
+    const char *const wrong[] = {"/dev/null", "/dev/zero", path};
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]) - !piped; i++) {
         EQ(with_file("null", wrong[i]), PION_FFMPEG_E_BAD_ARG);
         snprintf(text, sizeof(text), "lut3d=%s", wrong[i]);
         EQ(with_file(text, wrong[i]), PION_FFMPEG_E_BAD_ARG);
     }
-    CHECK(remove(path) == 0);
+    CHECK(!piped || remove(path) == 0);
 #endif
     // A folder is for `fontsdir` (which `ffmpeg_test.pion` opens), a file for everything else.
     int64_t f = with_file("null", g_dir);
@@ -1184,6 +1280,7 @@ int main(void) {
     test_far_times();
     test_race();
     test_filter();
+    test_transcode();
     test_filter_files();
     test_filter_listed();
     test_filter_model();

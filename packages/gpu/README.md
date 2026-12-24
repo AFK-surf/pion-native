@@ -259,7 +259,7 @@ need a link-time dependency on `packages/gpu`.
   state the host must keep at its defaults, the queries that may not be active and the two
   restoration limits are listed under "GLES3" in `native/pion_gpu_host.h`.
 
-## Pipeline jobs (compiling off the render thread, host ABI)
+## Pipeline jobs (v0.9, compiling off the render thread, host ABI)
 
 `pion_gpu_pipelines_new` compiles inside the call, so a host that draws waits for the driver's
 compiler. A pipeline job is the same batch with the compile on a thread of the host's choice:

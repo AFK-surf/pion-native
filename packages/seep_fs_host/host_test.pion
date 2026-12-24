@@ -351,3 +351,201 @@ test "incoming projection preserves a file that appeared before a watcher event"
   if seep_fs::project(store, "occupied.txt", []).conflicts.length() != 1 { panic("untracked local edit was not preserved as a version") }
   g.close()
 }
+
+fn two_conflicting_editors() -> (Group, String) {
+  let g = Group::new(2)
+  g.write(0, "shared.txt", "base".to_bytes())
+  g.start()
+  let link = g.connect(0, 1)
+  g.settle()
+  g.disconnect(link)
+  g.settle()
+  for node in 0..<2 {
+    g.write(node, "shared.txt", ("offline edit " + node.to_string()).to_bytes())
+    g.scan(node)
+  }
+  let _ = g.connect(0, 1)
+  g.settle()
+  let view = seep_fs::project(g.hosts[0].engine.snapshot(), "shared.txt", [])
+  if view.conflicts.length() != 1 { panic("expected one conflict") }
+  (g, view.conflicts[0].rel_path)
+}
+
+test "deleting a conflict copy retires its birth on both peers and after reopen" {
+  let (g, conflict) = two_conflicting_editors()
+  require_ok(fs_ops::unlink_under_nofollow(g.tree(0), conflict), "delete local conflict copy")
+  g.scan(0)
+  g.settle()
+  for node in 0..<2 {
+    g.expect_missing(node, conflict)
+    host_result(g.hosts[node].close())
+    g.hosts[node] = g.open(node)
+    g.expect_missing(node, conflict)
+  }
+  g.close()
+}
+
+test "editing a conflict consumes the original conflict and syncs the ordinary file once" {
+  let (g, conflict) = two_conflicting_editors()
+  let new = "kept and edited".to_bytes()
+  g.write(0, conflict, new)
+  g.scan(0)
+  g.settle()
+  g.scan(0)
+  g.settle()
+  for node in 0..<2 {
+    g.expect(node, conflict, new)
+    let store = g.hosts[node].engine.snapshot()
+    if !store.is_live(conflict) || seep_fs::project(store, "shared.txt", []).conflicts.length() != 0 {
+      panic("edited conflict was recreated as a second copy")
+    }
+  }
+  g.close()
+}
+
+test "remote projection switches between a file and a populated directory" {
+  let g = Group::new(2)
+  g.write(0, "foo", "first file".to_bytes())
+  g.start()
+  let _ = g.connect(0, 1)
+  g.settle()
+  require_ok(fs_ops::unlink_under_nofollow(g.tree(0), "foo"), "clear source filename")
+  g.write(0, "foo/bar.txt", "nested file".to_bytes())
+  g.scan(0)
+  g.settle()
+  g.expect(1, "foo/bar.txt", "nested file".to_bytes())
+
+  require_ok(fs_ops::unlink_under_nofollow(g.tree(0), "foo/bar.txt"), "clear nested source")
+  require_ok(fs_ops::rmdir_under_nofollow(g.tree(0), "foo"), "clear empty source directory")
+  g.write(0, "foo", "final file".to_bytes())
+  g.scan(0)
+  g.settle()
+  g.expect(1, "foo", "final file".to_bytes())
+  g.close()
+}
+
+test "a case-only rename releases the former name before projection" {
+  let g = Group::new(2)
+  g.write(0, "README.md", "same bytes".to_bytes())
+  g.start()
+  let _ = g.connect(0, 1)
+  g.settle()
+  require_ok(fs_ops::publish_noreplace_under_nofollow(g.tree(0), "README.md", ".seep-tmp/rename-case"), "park source")
+  require_ok(fs_ops::publish_noreplace_under_nofollow(g.tree(0), ".seep-tmp/rename-case", "Readme.md"), "rename case")
+  g.scan(0)
+  g.settle()
+  let names = require_ok(fs_ops::read_dir_under_nofollow(g.tree(1), ""), "read exact directory names")
+  let mut found = false
+  for entry in names {
+    if entry.name == "README.md" { panic("previous spelling survived") }
+    if entry.name == "Readme.md" { found = true }
+  }
+  if !found { panic("new spelling was not published") }
+  g.expect(1, "Readme.md", "same bytes".to_bytes())
+  g.close()
+}
+
+test "unlinking an ignore file in an empty tree projects already downloaded bytes" {
+  let g = Group::new(2)
+  g.write(0, "remote.txt", "kept remotely".to_bytes())
+  g.write(1, ".seepignore", "*.txt\n".to_bytes())
+  g.start()
+  let _ = g.connect(0, 1)
+  g.settle()
+  g.expect_missing(1, "remote.txt")
+  require_ok(fs_ops::unlink_under_nofollow(g.tree(1), ".seepignore"), "remove receiver ignore")
+  g.scan(1)
+  g.expect(1, "remote.txt", "kept remotely".to_bytes())
+  g.close()
+}
+
+test "failed archive clears pending and trash rows" {
+  let g = Group::new(1)
+  g.write(0, "item.txt", "tracked bytes".to_bytes())
+  g.start()
+  let host = g.hosts[0]
+  guard host.entries.get("item.txt") is Some(file) else { panic("missing file row") }
+  let dest = ".seep-trash/0/" + host.next_sequence.to_string() + "/item.txt"
+  g.write(0, dest, "already archived bytes".to_bytes())
+  let moved = host.archive(file, None)
+  if moved == Ok(true) { panic("archive unexpectedly replaced its destination") }
+  if host_result(host.index.pending()).length() != 0 { panic("archive left a pending row") }
+  let rows = host_result(host.index.query("SELECT path FROM trash", sqlite::Params::new()))
+  if rows.rows() != 0 { panic("archive left a trash row") }
+  g.expect(0, "item.txt", "tracked bytes".to_bytes())
+  g.expect(0, dest, "already archived bytes".to_bytes())
+  g.close()
+}
+
+test "startup sweeps orphan publication files and preserves staged block files and ignore negation" {
+  let g = Group::new(1)
+  g.write(0, ".seep-tmp/publish-old", "orphan".to_bytes())
+  g.write(0, ".seep-tmp-clone-old", "orphan clone".to_bytes())
+  g.write(0, ".seep-tmp/host-other", "reserved file".to_bytes())
+  g.write(0, ".seepignore", "sub/*\n!sub/keep.txt\n".to_bytes())
+  g.write(0, "sub/drop/inner.txt", "ignored nested file".to_bytes())
+  g.write(0, "sub/keep.txt", "negation".to_bytes())
+  g.start()
+  g.expect_missing(0, ".seep-tmp/publish-old")
+  g.expect_missing(0, ".seep-tmp-clone-old")
+  g.expect(0, ".seep-tmp/host-other", "reserved file".to_bytes())
+  let store = g.hosts[0].engine.snapshot()
+  if !store.is_live("sub/keep.txt") || store.is_live("sub/drop/inner.txt") ||
+  g.hosts[0].occupied.get("sub/drop/inner.txt").is_some() {
+    panic("ignore expansion did not prune the ignored subtree")
+  }
+  g.close()
+}
+
+test "filesystem host rejects a peer advertising only seep 3" {
+  let g = Group::new(2)
+  g.start()
+  require_ok(g.hosts[1].engine.set_alpn(["seep/3"]), "configure the legacy-only peer")
+  let stream = g.connect(0, 1)
+  let mut refused = false
+  while g.cursor < g.queue.length() {
+    let (node, effect) = g.queue[g.cursor]
+    g.cursor = g.cursor + 1
+    match effect {
+      Write(id, bytes) => g.event(1 - node, seep::SeepEvent::BytesReceived(id, bytes))
+      Close(_) => { refused = true; break }
+      Fault(_, _) => ()
+      Authenticated(_, _) => panic("legacy peer was authenticated")
+      _ => ()
+    }
+  }
+  if !refused || g.hosts[0].engine.protocol_version(stream).is_some() { panic("expected ALPN refusal") }
+  g.close()
+}
+
+test "archive rollback keeps a competing file and only records bytes still in trash" {
+  for occupied in [false, true] {
+    let g = Group::new(1)
+    g.write(0, "item.txt", "indexed bytes".to_bytes())
+    g.start()
+    let host = g.hosts[0]
+    guard host.entries.get("item.txt") is Some(file) else { panic("missing file row") }
+    let dest = ".seep-trash/0/1/item.txt"
+    let pending = IndexedFile::{..file, path: dest}
+    host_result(host.index.put_file("pending_publication", pending))
+    host_result(host.index.exec("INSERT INTO trash VALUES (?,0)", sqlite::Params::new().push_text(dest)))
+
+    let replacement = "bytes replaced before rename".to_bytes()
+    g.write(0, "item.txt", replacement)
+    require_ok(fs_ops::publish_noreplace_under_nofollow(g.tree(0), "item.txt", dest), "interleave a local edit with archive")
+    if occupied { g.write(0, "item.txt", "new occupant".to_bytes()) }
+    if host_result(host.confirm_archive(file, pending)) { panic("archive confirmed an unrecognized inode") }
+    if host_result(host.index.pending()).length() != 0 { panic("rollback leaked a pending row") }
+    let rows = host_result(host.index.query("SELECT path FROM trash", sqlite::Params::new()))
+    if occupied {
+      g.expect(0, "item.txt", "new occupant".to_bytes())
+      g.expect(0, dest, replacement)
+      if rows.rows() != 1 || rows.string(0, 0) != Some(dest) { panic("archive safety copy was not indexed for retention") }
+    } else {
+      g.expect(0, "item.txt", replacement)
+      g.expect_missing(0, dest)
+      if rows.rows() != 0 { panic("rollback leaked a trash row") }
+    }
+    g.close()
+  }
+}

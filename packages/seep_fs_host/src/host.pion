@@ -90,6 +90,7 @@ fn start_host(
     None => roster
   }
   let engine = protocol(seep::SeepEngine::new(domain, identity, roster, keys, index.restore()?))?
+  protocol(engine.set_alpn(["seep/3.1"]))?
   let token = index.setting("watch_since")?
   let entries : Map[String, IndexedFile] = Map::new()
   for file in index.files()? { entries.set(file.path, file) }
@@ -112,6 +113,8 @@ fn start_host(
 }
 
 fn Host::start(self : Host) -> Result[Array[seep::SeepEffect], String] {
+  self.sweep_orphan_stages("", ".seep-tmp-clone-")?
+  self.sweep_orphan_stages(".seep-tmp", "publish-")?
   let output : Array[seep::SeepEffect] = []
   for pending in self.index.pending()? {
     if self.matches(pending) { self.save_file(IndexChange::Save(pending))? }
@@ -261,9 +264,7 @@ fn Host::drain(
           append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, true), self.now))
         }
         PersistChunk(token, chunk, data) => writes.push(ChunkWrite::{token, chunk, data})
-        PersistPartial(token, _, _) => {
-          append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, false), self.now))
-        }
+        PersistPartial(_, _, _) => return Err("seep/3.1 host received a partial-chunk effect")
         ReadChunk(token, chunk, count) => {
           let bytes = self.read_chunk(chunk, count)?
           append_effects(queue, self.engine.step(seep::SeepEvent::ChunkRead(token, bytes), self.now))

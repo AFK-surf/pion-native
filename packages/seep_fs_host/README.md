@@ -5,6 +5,7 @@ tree, and the Seep domain, identity, roster and epoch keys. Use one host per tre
 Pass Unix milliseconds to the host methods and keep time nondecreasing. The
 initial scan and each subsequent call return Seep transport effects.
 
+The host negotiates only the `seep/3.1` ALPN, which acknowledges complete chunks.
 Feed connection events to `Host::step` and stream data to `Host::receive`. Keep
 each input buffer at or below `seep::max_frame_bytes`. Ready buffers can share
 one call so completed chunks can share a file flush. Handle the returned writes,
@@ -19,7 +20,9 @@ An update to a root-level file can use a CoW clone when the old and new versions
 have equal lengths and share a block. Other updates use positional writes into
 a new stage. The host archives remote replacements and deletions in
 `.seep-trash/` with 30-day retention. Conflict filenames and ignore rules are
-provided by `seep_fs`.
+provided by `seep_fs`. Deleting a conflict copy retires its version throughout
+the share. Editing a copy makes it an ordinary file and retires the original
+conflict version in the same update.
 
 SQLite records completed chunks after the stage is flushed. Startup rechecks
 those chunks before advertising availability and resumes the watcher journal on

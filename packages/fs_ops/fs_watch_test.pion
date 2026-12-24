@@ -1,0 +1,259 @@
+// Cross-platform FsWatch tests (Linux/Android inotify, macOS FSEvents, Windows ReadDirectoryChangesW).
+
+extern "C" fn pion_fs_ops_test_spawn_wake(handle : Int64, delay_ms : Int) -> Ptr
+extern "C" fn pion_fs_ops_test_join_wake(job : Ptr) -> Unit
+
+fn collect_until(
+  w : FsWatch,
+  budget_ms : Int,
+  pred : (Array[WatchEvent], Bool) -> Bool,
+) -> (Array[WatchEvent], Bool, Option[Bytes]) {
+  let all : Array[WatchEvent] = []
+  let mut overflow = false
+  let mut last_tok : Option[Bytes] = None
+  let deadline = monotonic_ns() + budget_ms.to_int64() * 1000000L
+  while true {
+    if pred(all, overflow) {
+      return (all, overflow, last_tok)
+    }
+    let rem_ns = deadline - monotonic_ns()
+    if rem_ns <= 0L {
+      return (all, overflow, last_tok)
+    }
+    let rem_ms = ((rem_ns + 999999L) / 1000000L).to_int()
+    let slice = if rem_ms > 200 { 200 } else { rem_ms }
+    let batch = ok_or_panic(w.poll(slice), "watch poll")
+    if batch.overflow {
+      overflow = true
+    }
+    match batch.next_token {
+      Some(t) => last_tok = Some(t)
+      None => ()
+    }
+    for ev in batch.events {
+      all.push(ev)
+    }
+  }
+  (all, overflow, last_tok)
+}
+
+fn has_path(evs : Array[WatchEvent], rel : String) -> Bool {
+  for ev in evs {
+    if ev.rel_path == rel {
+      return true
+    }
+  }
+  false
+}
+
+fn has_event(evs : Array[WatchEvent], rel : String, kind : WatchEventKind) -> Bool {
+  for ev in evs {
+    if ev.rel_path == rel && ev.kind == kind {
+      return true
+    }
+  }
+  false
+}
+
+test "watch open validation: symlink root, file root, missing root, invalid input" {
+  let base = tmp_dir()
+  let real_dir = base + "/real"
+  let link_dir = base + "/link_root"
+  let file_path = base + "/file.txt"
+  ok_or_panic(mkdir_mode(real_dir, 448), "mkdir real")
+  ok_or_panic(write_file_atomic(file_path, b("hi")), "write file")
+  ok_or_panic(symlink(real_dir, link_dir, is_dir=true), "symlink root")
+
+  expect_err(FsWatch::open(link_dir, None), FsError::SymlinkLoop, "symlink root")
+  expect_err(FsWatch::open(link_dir + "/", None), FsError::SymlinkLoop, "symlink root trailing /")
+  expect_err(FsWatch::open(file_path, None), FsError::NotDirectory, "file root")
+  expect_err(FsWatch::open(base + "/missing", None), FsError::NotFound, "missing root")
+  expect_err(FsWatch::open("", None), FsError::InvalidInput, "empty root")
+
+  // Valid directory with trailing slash succeeds.
+  let w = ok_or_panic(FsWatch::open(real_dir + "/", None), "open valid trailing /")
+  w.close()
+  cleanup(base)
+}
+
+test "watch create, modify, rename, remove and metadata" {
+  let root = tmp_dir()
+  let w = ok_or_panic(FsWatch::open(root, None), "open watch")
+
+  // 1. Create + write-close a file.
+  let f = ok_or_panic(create_excl_open_under_nofollow(root, "a.txt"), "create a.txt")
+  ok_or_panic(f.pwrite(b("hello"), 0L), "pwrite a.txt")
+  ok_or_panic(f.close(), "close a.txt")
+
+  let (evs1, _, _) = collect_until(w, 3000, fn(es : Array[WatchEvent], _ov : Bool) -> Bool {
+    has_event(es, "a.txt", WatchEventKind::Created) && has_event(es, "a.txt", WatchEventKind::Modified)
+  })
+  expect(has_event(evs1, "a.txt", WatchEventKind::Created), "expected Created for a.txt")
+  expect(has_event(evs1, "a.txt", WatchEventKind::Modified), "expected Modified for a.txt")
+
+  // 2. Rename a.txt -> b.txt.
+  ok_or_panic(rename(root + "/a.txt", root + "/b.txt"), "rename a->b")
+  let (evs2, _, _) = collect_until(w, 3000, fn(es : Array[WatchEvent], _ov : Bool) -> Bool {
+    has_event(es, "b.txt", WatchEventKind::Renamed) || has_event(es, "a.txt", WatchEventKind::Renamed)
+  })
+  expect(
+    has_event(evs2, "b.txt", WatchEventKind::Renamed) || has_event(evs2, "a.txt", WatchEventKind::Renamed),
+    "expected Renamed for a.txt/b.txt",
+  )
+
+  // 3. Metadata change (chmod) on POSIX.
+  if !is_windows() {
+    ok_or_panic(chmod(root + "/b.txt", 420), "chmod b.txt")
+    let (evs3, _, _) = collect_until(w, 3000, fn(es : Array[WatchEvent], _ov : Bool) -> Bool {
+      has_event(es, "b.txt", WatchEventKind::Metadata) || has_path(es, "b.txt")
+    })
+    expect(has_path(evs3, "b.txt"), "expected metadata event for b.txt")
+  }
+
+  // 4. Remove b.txt.
+  ok_or_panic(unlink_under_nofollow(root, "b.txt"), "unlink b.txt")
+  let (evs4, _, _) = collect_until(w, 3000, fn(es : Array[WatchEvent], _ov : Bool) -> Bool {
+    has_event(es, "b.txt", WatchEventKind::Removed)
+  })
+  expect(has_event(evs4, "b.txt", WatchEventKind::Removed), "expected Removed for b.txt")
+
+  w.close()
+  cleanup(root)
+}
+
+test "watch recursive subdirectory creation and nested files" {
+  let root = tmp_dir()
+  let w = ok_or_panic(FsWatch::open(root, None), "open watch")
+
+  ok_or_panic(mkdir_p(root + "/sub/deep", 448), "mkdir_p sub/deep")
+  // Wait briefly on Linux so inotify attaches the new subdir watches, or rely on subdir scan.
+  let f = ok_or_panic(create_excl_open_under_nofollow(root, "sub/deep/nested.txt"), "create nested")
+  ok_or_panic(f.pwrite(b("nested"), 0L), "pwrite nested")
+  ok_or_panic(f.close(), "close nested")
+
+  let (evs, _, _) = collect_until(w, 3000, fn(es : Array[WatchEvent], _ov : Bool) -> Bool {
+    has_path(es, "sub/deep/nested.txt")
+  })
+  expect(has_path(evs, "sub/deep/nested.txt"), "expected relative path sub/deep/nested.txt")
+
+  // Ensure no event leaks the root prefix or leading slash.
+  for ev in evs {
+    expect(!ev.rel_path.starts_with("/"), "rel_path must not start with /")
+    expect(!ev.rel_path.starts_with(root), "rel_path must not include root")
+  }
+
+  w.close()
+  cleanup(root)
+}
+
+test "watch ignores outside root paths and symlinked directories" {
+  let base = tmp_dir()
+  let root = base + "/watched"
+  let outside = base + "/outside"
+  ok_or_panic(mkdir_mode(root, 448), "mkdir watched")
+  ok_or_panic(mkdir_mode(outside, 448), "mkdir outside")
+  ok_or_panic(symlink(outside, root + "/link_out", is_dir=true), "symlink outside")
+
+  let w = ok_or_panic(FsWatch::open(root, None), "open watch")
+  // Drain any initial noise.
+  let _ = ok_or_panic(w.poll(50), "initial drain")
+
+  // Modify files strictly outside root (and inside the symlink target).
+  ok_or_panic(write_file_atomic(outside + "/secret.txt", b("outside")), "write outside")
+  let batch = ok_or_panic(w.poll(150), "poll outside")
+  for ev in batch.events {
+    expect(ev.rel_path != "secret.txt", "outside file must not be reported")
+    expect(ev.rel_path != "link_out/secret.txt", "symlink target file must not be reported")
+  }
+
+  w.close()
+  cleanup(base)
+}
+
+test "watch cross-thread wake interrupts blocking poll cleanly" {
+  let root = tmp_dir()
+  let w = ok_or_panic(FsWatch::open(root, None), "open watch")
+
+  // 1. Pre-wake before poll: must return immediately without waiting for timeout.
+  w.wake()
+  let t0 = monotonic_ns()
+  let b0 = ok_or_panic(w.poll(5000), "pre-woken poll")
+  let elapsed0_ms = (monotonic_ns() - t0) / 1000000L
+  expect(elapsed0_ms < 1500L, "pre-wake should return immediately")
+  expect(!b0.overflow, "pre-wake should not overflow")
+
+  // 2. Cross-thread wake while poll is blocking.
+  let job = pion_fs_ops_test_spawn_wake(w.handle, 60)
+  expect(!ptr_is_null(job), "spawn wake thread")
+  let t1 = monotonic_ns()
+  let _ = ok_or_panic(w.poll(5000), "blocking poll woken from another thread")
+  let elapsed1_ms = (monotonic_ns() - t1) / 1000000L
+  pion_fs_ops_test_join_wake(job)
+  expect(elapsed1_ms < 2000L, "cross-thread wake should interrupt 5000ms poll")
+
+  w.close()
+  cleanup(root)
+}
+
+test "watch idempotent close and post-close BadHandle" {
+  let root = tmp_dir()
+  let w = ok_or_panic(FsWatch::open(root, None), "open watch")
+  w.close()
+  w.close()
+  w.close()
+  w.wake()
+  expect_err(w.poll(0), FsError::BadHandle, "poll after close")
+  cleanup(root)
+}
+
+test "watch burst concurrency reports events or overflow without crashing" {
+  let root = tmp_dir()
+  let w = ok_or_panic(FsWatch::open(root, None), "open watch")
+
+  let mut i = 0
+  while i < 120 {
+    let name = "f_" + i.to_string() + ".dat"
+    ok_or_panic(write_under_nofollow(root, name, b("payload"), 0L, 384, true), "burst write " + name)
+    i = i + 1
+  }
+
+  let (evs, ov, _) = collect_until(w, 3000, fn(es : Array[WatchEvent], overflow : Bool) -> Bool {
+    overflow || es.length() >= 40
+  })
+  expect(ov || evs.length() > 0, "burst must report events or overflow")
+
+  w.close()
+  cleanup(root)
+}
+
+test "watch since_token mismatch reports overflow and macOS token resumes" {
+  let root = tmp_dir()
+  // Passing a bogus non-empty token should trigger overflow=true on first poll.
+  let bogus = b("invalid-token-bytes")
+  let w0 = ok_or_panic(FsWatch::open(root, Some(bogus)), "open with bogus token")
+  let b0 = ok_or_panic(w0.poll(200), "poll bogus token")
+  expect(b0.overflow, "bogus since_token must report overflow=true")
+  w0.close()
+
+  if is_macos() {
+    let w1 = ok_or_panic(FsWatch::open(root, None), "open macos watch 1")
+    let b1 = ok_or_panic(w1.poll(50), "poll macos token")
+    let tok = match b1.next_token {
+      Some(t) => t
+      None => panic("macOS watch must return next_token")
+    }
+    expect(tok.length() == 28, "macOS token must be 28 bytes")
+    w1.close()
+
+    ok_or_panic(write_under_nofollow(root, "while_closed.txt", b("missed"), 0L, 384, true), "write while closed")
+
+    let w2 = ok_or_panic(FsWatch::open(root, Some(tok)), "reopen macos watch with since_token")
+    let (evs, ov, _) = collect_until(w2, 3000, fn(es : Array[WatchEvent], overflow : Bool) -> Bool {
+      overflow || has_path(es, "while_closed.txt")
+    })
+    expect(ov || has_path(evs, "while_closed.txt"), "macOS since_token must deliver missed event or overflow")
+    w2.close()
+  }
+
+  cleanup(root)
+}

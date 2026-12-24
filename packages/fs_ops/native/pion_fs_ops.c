@@ -64,6 +64,7 @@ static void pion_fs_ops_cond_broadcast(pion_fs_ops_cond_t *c) { WakeAllCondition
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <sys/file.h>
@@ -76,8 +77,15 @@ static void pion_fs_ops_cond_broadcast(pion_fs_ops_cond_t *c) { WakeAllCondition
 #include <TargetConditionals.h>
 #include <sys/attr.h>
 #include <sys/clonefile.h>
+#if TARGET_OS_OSX
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
+#include <sys/param.h>
+#endif
 #endif
 #if defined(__linux__)
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #endif
@@ -151,13 +159,15 @@ static _Thread_local int64_t t_bulk_records = 0;
 #define PION_FS_OPS_ST_INFLIGHT  ((uint64_t)0xFFFFu)
 #define PION_FS_OPS_ST_GEN_SHIFT 17
 
-#define KIND_RO   1
-#define KIND_RW   2
-#define KIND_LOCK 3
+#define KIND_RO    1
+#define KIND_RW    2
+#define KIND_LOCK  3
+#define KIND_WATCH 4
 
 typedef struct pion_fs_ops_slot {
     volatile uint64_t state; // generation << 17 | closing << 16 | inflight
     pion_fs_ops_fd_t fd;
+    void *watch;             // non-NULL for KIND_WATCH
     int32_t kind;            // KIND_*
     int64_t opened_size;     // size when opened (files)
     uint64_t gen;            // last generation handed out (g_table_lock)
@@ -254,8 +264,34 @@ static int64_t publish(pion_fs_ops_fd_t fd, int32_t kind, int64_t opened_size) {
         uint64_t gen = s->gen + 1u;
         s->gen = gen;
         s->fd = fd;
+        s->watch = NULL;
         s->kind = kind;
         s->opened_size = opened_size;
+        s->in_use = 1;
+        a_store64(&s->state, gen << PION_FS_OPS_ST_GEN_SHIFT);
+        handle = encode_handle(i, gen);
+        g_free_hint = (i + 1u) % PION_FS_OPS_MAX_HANDLES;
+        break;
+    }
+    pion_fs_ops_unlock(&g_table_lock);
+    return handle;
+}
+
+static int64_t publish_watch(void *watch) {
+    int64_t handle = PION_FS_OPS_E_TABLE_FULL;
+    pion_fs_ops_lock(&g_table_lock);
+    for (uint32_t n = 0; n < PION_FS_OPS_MAX_HANDLES; n++) {
+        uint32_t i = (g_free_hint + n) % PION_FS_OPS_MAX_HANDLES;
+        pion_fs_ops_slot_t *s = &g_slots[i];
+        if (s->in_use || s->retired) {
+            continue;
+        }
+        uint64_t gen = s->gen + 1u;
+        s->gen = gen;
+        s->fd = PION_FS_OPS_BAD_FD;
+        s->watch = watch;
+        s->kind = KIND_WATCH;
+        s->opened_size = 0;
         s->in_use = 1;
         a_store64(&s->state, gen << PION_FS_OPS_ST_GEN_SHIFT);
         handle = encode_handle(i, gen);
@@ -5513,6 +5549,1572 @@ void *pion_fs_ops_read_dir_stat_under(const char *root, int64_t root_len, const 
     return read_dir_under_impl(root, root_len, rel, rel_len, sorted, out_len, out_status, 1);
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Recursive root-confined filesystem watcher (FsWatch)
+// ---------------------------------------------------------------------------------------------
+
+#define PION_FS_OPS_WATCH_MAX_EVENTS 16384u
+
+typedef struct watch_ev_rec {
+    int32_t kind;
+    size_t path_off;
+    int32_t path_len;
+} watch_ev_rec_t;
+
+typedef struct watch_buf {
+    watch_ev_rec_t *items;
+    size_t count;
+    size_t cap;
+    char *arena;
+    size_t arena_len;
+    size_t arena_cap;
+    int overflow;
+} watch_buf_t;
+
+static void watch_buf_free(watch_buf_t *b) {
+    free(b->items);
+    free(b->arena);
+    memset(b, 0, sizeof(*b));
+}
+
+static int watch_buf_push(watch_buf_t *b, int32_t kind, const char *rel, size_t rel_len) {
+    if (b->count >= PION_FS_OPS_WATCH_MAX_EVENTS) {
+        b->overflow = 1;
+        return 1;
+    }
+    if (rel_len > (size_t)(INT32_MAX - 16) || b->arena_len > SIZE_MAX - rel_len - 1u) {
+        b->overflow = 1;
+        return 1;
+    }
+    if (b->count == b->cap) {
+        size_t cap = b->cap == 0 ? 32u : b->cap * 2u;
+        if (cap > PION_FS_OPS_WATCH_MAX_EVENTS) {
+            cap = PION_FS_OPS_WATCH_MAX_EVENTS;
+        }
+        watch_ev_rec_t *n = (watch_ev_rec_t *)realloc(b->items, cap * sizeof(*n));
+        if (n == NULL) {
+            return 0;
+        }
+        b->items = n;
+        b->cap = cap;
+    }
+    if (b->arena_len + rel_len > b->arena_cap) {
+        size_t cap = b->arena_cap == 0 ? 1024u : b->arena_cap;
+        while (cap < b->arena_len + rel_len) {
+            if (cap > SIZE_MAX / 2u) {
+                return 0;
+            }
+            cap *= 2u;
+        }
+        char *n = (char *)realloc(b->arena, cap);
+        if (n == NULL) {
+            return 0;
+        }
+        b->arena = n;
+        b->arena_cap = cap;
+    }
+    if (rel_len > 0) {
+        memcpy(b->arena + b->arena_len, rel, rel_len);
+    }
+    b->items[b->count].kind = kind;
+    b->items[b->count].path_off = b->arena_len;
+    b->items[b->count].path_len = (int32_t)rel_len;
+    b->arena_len += rel_len;
+    b->count++;
+    return 1;
+}
+
+static void *watch_buf_finish(watch_buf_t *b, int overflow, const uint8_t *token, size_t token_len,
+                              int64_t *out_len, int32_t *out_status) {
+    int ov = overflow || b->overflow;
+    if (ov) {
+        int has_ov = 0;
+        for (size_t i = 0; i < b->count; i++) {
+            if (b->items[i].kind == PION_FS_OPS_WATCH_OVERFLOW) {
+                has_ov = 1;
+                break;
+            }
+        }
+        if (!has_ov && b->count < PION_FS_OPS_WATCH_MAX_EVENTS) {
+            (void)watch_buf_push(b, PION_FS_OPS_WATCH_OVERFLOW, "", 0);
+        }
+    }
+    if (token_len > (size_t)UINT32_MAX || b->count > (size_t)UINT32_MAX) {
+        watch_buf_free(b);
+        set64(out_len, 0);
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    size_t total = PION_FS_OPS_WATCH_FRAME_HEADER + token_len;
+    for (size_t i = 0; i < b->count; i++) {
+        size_t rec = 8u + (size_t)b->items[i].path_len + 1u;
+        if (total > SIZE_MAX - rec) {
+            watch_buf_free(b);
+            set64(out_len, 0);
+            set32(out_status, PION_FS_OPS_E_NOMEM);
+            return NULL;
+        }
+        total += rec;
+    }
+    uint8_t *out = (uint8_t *)malloc(total);
+    if (out == NULL) {
+        watch_buf_free(b);
+        set64(out_len, 0);
+        set32(out_status, PION_FS_OPS_E_NOMEM);
+        return NULL;
+    }
+    uint32_t flags = (ov ? PION_FS_OPS_WATCH_FLAG_OVERFLOW : 0u) |
+                     (token != NULL ? PION_FS_OPS_WATCH_FLAG_TOKEN : 0u);
+    put_u32(out + 0, flags);
+    put_u32(out + 4, (uint32_t)token_len);
+    put_u32(out + 8, (uint32_t)b->count);
+    size_t at = PION_FS_OPS_WATCH_FRAME_HEADER;
+    if (token != NULL && token_len > 0) {
+        memcpy(out + at, token, token_len);
+        at += token_len;
+    }
+    for (size_t i = 0; i < b->count; i++) {
+        watch_ev_rec_t *e = &b->items[i];
+        put_i32(out + at, e->kind);
+        put_i32(out + at + 4, e->path_len);
+        at += 8u;
+        if (e->path_len > 0) {
+            memcpy(out + at, b->arena + e->path_off, (size_t)e->path_len);
+            at += (size_t)e->path_len;
+        }
+        out[at++] = 0;
+    }
+    watch_buf_free(b);
+    set64(out_len, (int64_t)at);
+    set32(out_status, 0);
+    return out;
+}
+
+#if !defined(_WIN32)
+static int watch_make_pipe(int fds[2]) {
+    if (pipe(fds) != 0) {
+        return -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(fds[i], F_GETFL, 0);
+        int fdfl = fcntl(fds[i], F_GETFD, 0);
+        if (fl < 0 || fdfl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) != 0 ||
+            fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC) != 0) {
+            close(fds[0]);
+            close(fds[1]);
+            fds[0] = -1;
+            fds[1] = -1;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void watch_pipe_signal(int wfd) {
+    if (wfd < 0) {
+        return;
+    }
+    uint8_t byte = 1;
+    ssize_t r;
+    do {
+        r = write(wfd, &byte, 1);
+    } while (r < 0 && errno == EINTR);
+}
+
+static void watch_pipe_drain(int rfd) {
+    if (rfd < 0) {
+        return;
+    }
+    uint8_t drain[64];
+    for (;;) {
+        ssize_t r = read(rfd, drain, sizeof(drain));
+        if (r > 0) {
+            continue;
+        }
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+#endif
+
+#if defined(__linux__)
+// ---- Linux / Android inotify backend --------------------------------------------------------
+
+#define WATCH_INOTIFY_MASK                                                                                             \
+    (IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE | IN_ATTRIB | IN_DELETE_SELF |               \
+     IN_DONT_FOLLOW | IN_EXCL_UNLINK)
+
+typedef struct wd_slot {
+    int wd;
+    uint8_t state; // 0 = empty, 1 = occupied, 2 = tombstone
+    char *rel;
+    size_t rel_len;
+} wd_slot_t;
+
+typedef struct wd_map {
+    wd_slot_t *slots;
+    size_t cap;
+    size_t count;
+    size_t used; // occupied + tombstones
+} wd_map_t;
+
+static uint32_t wd_hash(int wd) {
+    uint32_t x = (uint32_t)wd;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static void wd_map_free(wd_map_t *m) {
+    if (m->slots != NULL) {
+        for (size_t i = 0; i < m->cap; i++) {
+            if (m->slots[i].state == 1) {
+                free(m->slots[i].rel);
+            }
+        }
+        free(m->slots);
+    }
+    memset(m, 0, sizeof(*m));
+}
+
+static int wd_map_rehash(wd_map_t *m, size_t new_cap) {
+    wd_slot_t *ns = (wd_slot_t *)calloc(new_cap, sizeof(*ns));
+    if (ns == NULL) {
+        return 0;
+    }
+    size_t mask = new_cap - 1u;
+    size_t cnt = 0;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            size_t idx = (size_t)wd_hash(m->slots[i].wd) & mask;
+            while (ns[idx].state == 1) {
+                idx = (idx + 1u) & mask;
+            }
+            ns[idx] = m->slots[i];
+            cnt++;
+        }
+    }
+    free(m->slots);
+    m->slots = ns;
+    m->cap = new_cap;
+    m->count = cnt;
+    m->used = cnt;
+    return 1;
+}
+
+static const wd_slot_t *wd_map_find(const wd_map_t *m, int wd) {
+    if (m->cap == 0) {
+        return NULL;
+    }
+    size_t mask = m->cap - 1u;
+    size_t idx = (size_t)wd_hash(wd) & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) {
+            return NULL;
+        }
+        if (m->slots[idx].state == 1 && m->slots[idx].wd == wd) {
+            return &m->slots[idx];
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static int wd_map_put(wd_map_t *m, int wd, const char *rel, size_t rel_len) {
+    if (m->cap == 0 || (m->used + 1u) * 10u >= m->cap * 7u) {
+        size_t ncap = m->cap == 0 ? 64u : (m->count * 2u < m->cap ? m->cap : m->cap * 2u);
+        if (!wd_map_rehash(m, ncap)) {
+            return 0;
+        }
+    }
+    char *copy = (char *)malloc(rel_len + 1u);
+    if (copy == NULL) {
+        return 0;
+    }
+    if (rel_len > 0) {
+        memcpy(copy, rel, rel_len);
+    }
+    copy[rel_len] = 0;
+
+    size_t mask = m->cap - 1u;
+    size_t idx = (size_t)wd_hash(wd) & mask;
+    size_t first_tomb = SIZE_MAX;
+    for (;;) {
+        if (m->slots[idx].state == 0) {
+            size_t dst = first_tomb != SIZE_MAX ? first_tomb : idx;
+            if (m->slots[dst].state == 0) {
+                m->used++;
+            }
+            m->slots[dst].wd = wd;
+            m->slots[dst].state = 1;
+            m->slots[dst].rel = copy;
+            m->slots[dst].rel_len = rel_len;
+            m->count++;
+            return 1;
+        }
+        if (m->slots[idx].state == 1 && m->slots[idx].wd == wd) {
+            free(m->slots[idx].rel);
+            m->slots[idx].rel = copy;
+            m->slots[idx].rel_len = rel_len;
+            return 1;
+        }
+        if (m->slots[idx].state == 2 && first_tomb == SIZE_MAX) {
+            first_tomb = idx;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static void wd_map_del(wd_map_t *m, int wd) {
+    if (m->cap == 0) {
+        return;
+    }
+    size_t mask = m->cap - 1u;
+    size_t idx = (size_t)wd_hash(wd) & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) {
+            return;
+        }
+        if (m->slots[idx].state == 1 && m->slots[idx].wd == wd) {
+            free(m->slots[idx].rel);
+            m->slots[idx].rel = NULL;
+            m->slots[idx].rel_len = 0;
+            m->slots[idx].state = 2;
+            m->count--;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+typedef struct pion_fs_watch {
+    pion_fs_ops_lock_t state_lock; // guards closed, woken, wake_pipe
+    pion_fs_ops_lock_t poll_lock;  // serializes poll() and wd_map / pending_overflow
+    int ifd;
+    int root_fd;
+    int wake_pipe[2];
+    char *root_path;
+    size_t root_len;
+    wd_map_t map;
+    int pending_overflow;
+    int woken;
+    int closed;
+} pion_fs_watch_t;
+
+static int open_dir_rel_nofollow(int root_fd, const char *rel, size_t rel_len) {
+    if (rel_len == 0) {
+        return fcntl(root_fd, F_DUPFD_CLOEXEC, 0);
+    }
+    int cur = fcntl(root_fd, F_DUPFD_CLOEXEC, 0);
+    if (cur < 0) {
+        return -1;
+    }
+    size_t i = 0;
+    while (i < rel_len) {
+        size_t s = i;
+        while (i < rel_len && rel[i] != '/') {
+            i++;
+        }
+        size_t l = i - s;
+        if (l == 0 || l > 255u) {
+            close(cur);
+            return -1;
+        }
+        char comp[256];
+        memcpy(comp, rel + s, l);
+        comp[l] = 0;
+        int next = retry_openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+        close(cur);
+        if (next < 0) {
+            return -1;
+        }
+        cur = next;
+        if (i < rel_len) {
+            i++;
+        }
+    }
+    return cur;
+}
+
+static int32_t watch_linux_add_dir(pion_fs_watch_t *w, int dfd, const char *rel, size_t rel_len, int depth,
+                                   int emit_children, watch_buf_t *out_buf) {
+    size_t full_len = rel_len == 0 ? w->root_len : (w->root_len + 1u + rel_len);
+    char small[512];
+    char *full = full_len < sizeof(small) ? small : (char *)malloc(full_len + 1u);
+    if (full == NULL) {
+        w->pending_overflow = 1;
+        return depth == 0 ? PION_FS_OPS_E_NOMEM : 0;
+    }
+    memcpy(full, w->root_path, w->root_len);
+    if (rel_len > 0) {
+        full[w->root_len] = '/';
+        memcpy(full + w->root_len + 1u, rel, rel_len);
+    }
+    full[full_len] = 0;
+
+    int wd = inotify_add_watch(w->ifd, full, WATCH_INOTIFY_MASK);
+    int add_err = errno;
+    if (full != small) {
+        free(full);
+    }
+    if (wd < 0) {
+        if (depth == 0) {
+            return map_errno(add_err);
+        }
+        if (add_err == ENOSPC || add_err == EMFILE || add_err == ENOMEM) {
+            w->pending_overflow = 1;
+        }
+        return 0;
+    }
+    if (!wd_map_put(&w->map, wd, rel, rel_len)) {
+        w->pending_overflow = 1;
+        return depth == 0 ? PION_FS_OPS_E_NOMEM : 0;
+    }
+    if (depth >= PION_FS_OPS_MAX_DEPTH) {
+        return 0;
+    }
+
+    int dup_fd = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) {
+        if (errno == EMFILE || errno == ENFILE) {
+            w->pending_overflow = 1;
+        }
+        return 0;
+    }
+    DIR *d = fdopendir(dup_fd);
+    if (d == NULL) {
+        int e = errno;
+        close(dup_fd);
+        if (e == ENOMEM || e == EMFILE) {
+            w->pending_overflow = 1;
+        }
+        return 0;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) {
+            continue;
+        }
+        size_t nlen = strlen(nm);
+        size_t clen = rel_len == 0 ? nlen : (rel_len + 1u + nlen);
+        char csmall[512];
+        char *crel = clen < sizeof(csmall) ? csmall : (char *)malloc(clen + 1u);
+        if (crel == NULL) {
+            w->pending_overflow = 1;
+            break;
+        }
+        if (rel_len == 0) {
+            memcpy(crel, nm, nlen);
+        } else {
+            memcpy(crel, rel, rel_len);
+            crel[rel_len] = '/';
+            memcpy(crel + rel_len + 1u, nm, nlen);
+        }
+        crel[clen] = 0;
+
+        int try_dir = 1;
+#ifdef DT_UNKNOWN
+        if (ent->d_type != DT_UNKNOWN && ent->d_type != DT_DIR) {
+            try_dir = 0;
+        }
+#endif
+        int cfd = try_dir ? retry_openat(dfd, nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) : -1;
+        if (cfd >= 0) {
+            if (emit_children && out_buf != NULL) {
+                (void)watch_buf_push(out_buf, PION_FS_OPS_WATCH_CREATED, crel, clen);
+            }
+            (void)watch_linux_add_dir(w, cfd, crel, clen, depth + 1, emit_children, out_buf);
+            close(cfd);
+        } else if (emit_children && out_buf != NULL) {
+            struct stat st;
+            if (fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                (void)watch_buf_push(out_buf, PION_FS_OPS_WATCH_CREATED, crel, clen);
+            }
+        }
+        if (crel != csmall) {
+            free(crel);
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+static void watch_destroy_platform(pion_fs_watch_t *w) {
+    if (w->ifd >= 0) {
+        close(w->ifd);
+    }
+    if (w->root_fd >= 0) {
+        close(w->root_fd);
+    }
+    if (w->wake_pipe[0] >= 0) {
+        close(w->wake_pipe[0]);
+    }
+    if (w->wake_pipe[1] >= 0) {
+        close(w->wake_pipe[1]);
+    }
+    wd_map_free(&w->map);
+    free(w->root_path);
+    pthread_mutex_destroy(&w->state_lock);
+    pthread_mutex_destroy(&w->poll_lock);
+    free(w);
+}
+
+static int64_t watch_open_platform(const char *root, int64_t root_len,
+                                   const uint8_t *since_token, int64_t since_token_len) {
+    (void)since_token;
+    int32_t st = 0;
+    int rfd = open_root(root, root_len, &st);
+    if (rfd < 0) {
+        return st;
+    }
+    int64_t n = root_len;
+    while (n > 1 && root[n - 1] == '/') {
+        n--;
+    }
+    pion_fs_watch_t *w = (pion_fs_watch_t *)calloc(1, sizeof(*w));
+    if (w == NULL) {
+        close(rfd);
+        return PION_FS_OPS_E_NOMEM;
+    }
+    pthread_mutex_init(&w->state_lock, NULL);
+    pthread_mutex_init(&w->poll_lock, NULL);
+    w->ifd = -1;
+    w->root_fd = rfd;
+    w->wake_pipe[0] = -1;
+    w->wake_pipe[1] = -1;
+    w->root_path = (char *)malloc((size_t)n + 1u);
+    if (w->root_path == NULL) {
+        watch_destroy_platform(w);
+        return PION_FS_OPS_E_NOMEM;
+    }
+    memcpy(w->root_path, root, (size_t)n);
+    w->root_path[n] = 0;
+    w->root_len = (size_t)n;
+
+    if (watch_make_pipe(w->wake_pipe) != 0) {
+        int e = errno;
+        watch_destroy_platform(w);
+        return map_errno(e);
+    }
+    w->ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (w->ifd < 0) {
+        int e = errno;
+        watch_destroy_platform(w);
+        return map_errno(e);
+    }
+    if (since_token_len > 0) {
+        // inotify has no persistent journal across restarts: ask caller to rescan.
+        w->pending_overflow = 1;
+    }
+    int32_t rc = watch_linux_add_dir(w, w->root_fd, "", 0, 0, 0, NULL);
+    if (rc != 0) {
+        watch_destroy_platform(w);
+        return rc;
+    }
+    int64_t h = publish_watch(w);
+    if (h < 0) {
+        watch_destroy_platform(w);
+        return h;
+    }
+    return h;
+}
+
+static void watch_signal_wake(pion_fs_watch_t *w, int is_close) {
+    pion_fs_ops_lock(&w->state_lock);
+    if (is_close) {
+        w->closed = 1;
+    } else {
+        w->woken = 1;
+    }
+    watch_pipe_signal(w->wake_pipe[1]);
+    pion_fs_ops_unlock(&w->state_lock);
+}
+
+static void watch_linux_drain_inotify(pion_fs_watch_t *w, watch_buf_t *out, int *out_overflow) {
+    union {
+        struct inotify_event ev;
+        char raw[16384];
+    } buf;
+    for (;;) {
+        ssize_t n = read(w->ifd, buf.raw, sizeof(buf.raw));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break; // EAGAIN / EWOULDBLOCK
+        }
+        if (n == 0) {
+            break;
+        }
+        size_t off = 0;
+        while (off + sizeof(struct inotify_event) <= (size_t)n) {
+            struct inotify_event ev;
+            memcpy(&ev, buf.raw + off, sizeof(ev));
+            size_t step = sizeof(struct inotify_event) + (size_t)ev.len;
+            if (off + step > (size_t)n) {
+                break;
+            }
+            const char *name = ev.len > 0 ? (buf.raw + off + sizeof(struct inotify_event)) : "";
+            size_t name_len = 0;
+            if (ev.len > 0) {
+                const void *z = memchr(name, 0, ev.len);
+                name_len = z != NULL ? (size_t)((const char *)z - name) : (size_t)ev.len;
+            }
+            off += step;
+
+            if ((ev.mask & IN_Q_OVERFLOW) != 0) {
+                *out_overflow = 1;
+                (void)watch_buf_push(out, PION_FS_OPS_WATCH_OVERFLOW, "", 0);
+                continue;
+            }
+            if ((ev.mask & IN_IGNORED) != 0) {
+                wd_map_del(&w->map, ev.wd);
+                continue;
+            }
+            const wd_slot_t *slot = wd_map_find(&w->map, ev.wd);
+            if (slot == NULL) {
+                continue;
+            }
+            // Copy rel_path because watch_linux_add_dir may rehash w->map.
+            size_t rlen = slot->rel_len + (name_len > 0 ? (slot->rel_len > 0 ? 1u + name_len : name_len) : 0u);
+            char rsmall[512];
+            char *rpath = rlen < sizeof(rsmall) ? rsmall : (char *)malloc(rlen + 1u);
+            if (rpath == NULL) {
+                *out_overflow = 1;
+                continue;
+            }
+            if (slot->rel_len > 0) {
+                memcpy(rpath, slot->rel, slot->rel_len);
+                if (name_len > 0) {
+                    rpath[slot->rel_len] = '/';
+                    memcpy(rpath + slot->rel_len + 1u, name, name_len);
+                }
+            } else if (name_len > 0) {
+                memcpy(rpath, name, name_len);
+            }
+            rpath[rlen] = 0;
+
+            if ((ev.mask & IN_DELETE_SELF) != 0) {
+                (void)watch_buf_push(out, PION_FS_OPS_WATCH_REMOVED, rpath, rlen);
+                if (rlen == 0) {
+                    *out_overflow = 1;
+                }
+            }
+            if ((ev.mask & IN_CREATE) != 0) {
+                (void)watch_buf_push(out, PION_FS_OPS_WATCH_CREATED, rpath, rlen);
+            }
+            if ((ev.mask & IN_CLOSE_WRITE) != 0) {
+                (void)watch_buf_push(out, PION_FS_OPS_WATCH_MODIFIED, rpath, rlen);
+            }
+            if ((ev.mask & (IN_MOVED_FROM | IN_MOVED_TO)) != 0) {
+                (void)watch_buf_push(out, PION_FS_OPS_WATCH_RENAMED, rpath, rlen);
+            }
+            if ((ev.mask & IN_DELETE) != 0) {
+                (void)watch_buf_push(out, PION_FS_OPS_WATCH_REMOVED, rpath, rlen);
+            }
+            if ((ev.mask & IN_ATTRIB) != 0) {
+                (void)watch_buf_push(out, PION_FS_OPS_WATCH_METADATA, rpath, rlen);
+            }
+
+            if ((ev.mask & IN_ISDIR) != 0 && (ev.mask & (IN_CREATE | IN_MOVED_TO)) != 0 && rlen > 0) {
+                int sub_fd = open_dir_rel_nofollow(w->root_fd, rpath, rlen);
+                if (sub_fd >= 0) {
+                    (void)watch_linux_add_dir(w, sub_fd, rpath, rlen, 1, 1, out);
+                    close(sub_fd);
+                }
+            }
+            if (rpath != rsmall) {
+                free(rpath);
+            }
+        }
+        if (out->count >= PION_FS_OPS_WATCH_MAX_EVENTS) {
+            break;
+        }
+    }
+}
+
+static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t *out_len, int32_t *out_status) {
+    pion_fs_ops_lock(&w->poll_lock);
+    watch_buf_t out;
+    memset(&out, 0, sizeof(out));
+    int overflow = 0;
+
+    int64_t deadline_ns = timeout_ms > 0 ? pion_fs_ops_monotonic_ns() + (int64_t)timeout_ms * 1000000LL : 0;
+
+    for (;;) {
+        pion_fs_ops_lock(&w->state_lock);
+        int closed = w->closed;
+        int woken = w->woken;
+        if (woken) {
+            w->woken = 0;
+            watch_pipe_drain(w->wake_pipe[0]);
+        }
+        pion_fs_ops_unlock(&w->state_lock);
+
+        if (closed) {
+            pion_fs_ops_unlock(&w->poll_lock);
+            watch_buf_free(&out);
+            set64(out_len, 0);
+            set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
+            return NULL;
+        }
+
+        if (w->pending_overflow) {
+            overflow = 1;
+            w->pending_overflow = 0;
+        }
+        watch_linux_drain_inotify(w, &out, &overflow);
+        if (w->pending_overflow) {
+            overflow = 1;
+            w->pending_overflow = 0;
+        }
+        if (out.count > 0 || overflow || woken) {
+            pion_fs_ops_unlock(&w->poll_lock);
+            return watch_buf_finish(&out, overflow, NULL, 0, out_len, out_status);
+        }
+
+        int wait_ms = -1;
+        if (timeout_ms == 0) {
+            pion_fs_ops_unlock(&w->poll_lock);
+            return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
+        } else if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - pion_fs_ops_monotonic_ns();
+            if (rem_ns <= 0) {
+                pion_fs_ops_unlock(&w->poll_lock);
+                return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
+            }
+            int64_t ms = (rem_ns + 999999LL) / 1000000LL;
+            wait_ms = ms > INT32_MAX ? INT32_MAX : (int)ms;
+        }
+
+        struct pollfd pfds[2];
+        pfds[0].fd = w->ifd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = w->wake_pipe[0];
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+
+        int pr = poll(pfds, 2, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int e = errno;
+            pion_fs_ops_unlock(&w->poll_lock);
+            watch_buf_free(&out);
+            set64(out_len, 0);
+            set32(out_status, map_errno(e));
+            return NULL;
+        }
+        if (pr == 0) {
+            pion_fs_ops_unlock(&w->poll_lock);
+            return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
+        }
+    }
+}
+
+#elif defined(__APPLE__) && TARGET_OS_OSX
+// ---- macOS FSEvents backend -----------------------------------------------------------------
+
+#define WATCH_MACOS_TOKEN_LEN 28u
+
+static void watch_noop_cb(void *ctx) { (void)ctx; }
+
+typedef struct pion_fs_watch {
+    pion_fs_ops_lock_t state_lock; // guards closed, woken, pending, pending_overflow, last_event_id, wake_pipe
+    pion_fs_ops_lock_t poll_lock;  // serializes poll()
+    int wake_pipe[2];
+    FSEventStreamRef stream;
+    dispatch_queue_t queue;
+    char *real_root;
+    size_t real_root_len;
+    uint8_t vol_uuid[16];
+    uint64_t last_event_id;
+    watch_buf_t pending;
+    int pending_overflow;
+    int woken;
+    int closed;
+} pion_fs_watch_t;
+
+static void watch_encode_macos_token(const uint8_t vol_uuid[16], uint64_t event_id, uint8_t out[WATCH_MACOS_TOKEN_LEN]) {
+    out[0] = 'F';
+    out[1] = 'S';
+    out[2] = 'W';
+    out[3] = '1';
+    memcpy(out + 4, vol_uuid, 16);
+    put_u64(out + 20, event_id);
+}
+
+static void watch_fsevents_cb(ConstFSEventStreamRef streamRef, void *clientCallBackInfo, size_t numEvents,
+                              void *eventPaths, const FSEventStreamEventFlags eventFlags[],
+                              const FSEventStreamEventId eventIds[]) {
+    (void)streamRef;
+    pion_fs_watch_t *w = (pion_fs_watch_t *)clientCallBackInfo;
+    char **paths = (char **)eventPaths;
+
+    pion_fs_ops_lock(&w->state_lock);
+    if (w->closed) {
+        pion_fs_ops_unlock(&w->state_lock);
+        return;
+    }
+    int any = 0;
+    for (size_t i = 0; i < numEvents; i++) {
+        FSEventStreamEventFlags f = eventFlags[i];
+        FSEventStreamEventId eid = eventIds[i];
+        if (eid != kFSEventStreamEventIdSinceNow && (uint64_t)eid > w->last_event_id) {
+            w->last_event_id = (uint64_t)eid;
+        }
+        if ((f & kFSEventStreamEventFlagHistoryDone) != 0) {
+            continue;
+        }
+        if ((f & (kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
+                  kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagEventIdsWrapped)) != 0) {
+            w->pending_overflow = 1;
+            any = 1;
+        }
+        const char *p = paths[i];
+        if (p == NULL) {
+            continue;
+        }
+        const char *rel = NULL;
+        if (w->real_root_len == 1 && w->real_root[0] == '/') {
+            if (p[0] != '/') {
+                continue;
+            }
+            rel = p + 1;
+        } else {
+            if (strncmp(p, w->real_root, w->real_root_len) != 0) {
+                continue;
+            }
+            char next = p[w->real_root_len];
+            if (next != '\0' && next != '/') {
+                continue;
+            }
+            rel = p + w->real_root_len + (next == '/' ? 1 : 0);
+        }
+        size_t rel_len = strlen(rel);
+        while (rel_len > 0 && rel[rel_len - 1] == '/') {
+            rel_len--;
+        }
+
+        int emitted = 0;
+        if ((f & kFSEventStreamEventFlagItemRenamed) != 0) {
+            (void)watch_buf_push(&w->pending, PION_FS_OPS_WATCH_RENAMED, rel, rel_len);
+            emitted = 1;
+        }
+        if ((f & kFSEventStreamEventFlagItemCreated) != 0) {
+            (void)watch_buf_push(&w->pending, PION_FS_OPS_WATCH_CREATED, rel, rel_len);
+            emitted = 1;
+        }
+        if ((f & kFSEventStreamEventFlagItemModified) != 0) {
+            (void)watch_buf_push(&w->pending, PION_FS_OPS_WATCH_MODIFIED, rel, rel_len);
+            emitted = 1;
+        }
+        if ((f & kFSEventStreamEventFlagItemRemoved) != 0) {
+            (void)watch_buf_push(&w->pending, PION_FS_OPS_WATCH_REMOVED, rel, rel_len);
+            emitted = 1;
+        }
+        if (!emitted && (f & (kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemChangeOwner |
+                              kFSEventStreamEventFlagItemXattrMod | kFSEventStreamEventFlagItemFinderInfoMod)) != 0) {
+            (void)watch_buf_push(&w->pending, PION_FS_OPS_WATCH_METADATA, rel, rel_len);
+            emitted = 1;
+        }
+        if (emitted) {
+            any = 1;
+        }
+    }
+    if (any) {
+        watch_pipe_signal(w->wake_pipe[1]);
+    }
+    pion_fs_ops_unlock(&w->state_lock);
+}
+
+static void watch_destroy_platform(pion_fs_watch_t *w) {
+    if (w->stream != NULL) {
+        FSEventStreamStop(w->stream);
+        FSEventStreamInvalidate(w->stream);
+        FSEventStreamRelease(w->stream);
+        w->stream = NULL;
+    }
+    if (w->queue != NULL) {
+        dispatch_sync_f(w->queue, NULL, watch_noop_cb);
+        dispatch_release(w->queue);
+        w->queue = NULL;
+    }
+    if (w->wake_pipe[0] >= 0) {
+        close(w->wake_pipe[0]);
+    }
+    if (w->wake_pipe[1] >= 0) {
+        close(w->wake_pipe[1]);
+    }
+    watch_buf_free(&w->pending);
+    free(w->real_root);
+    pthread_mutex_destroy(&w->state_lock);
+    pthread_mutex_destroy(&w->poll_lock);
+    free(w);
+}
+
+static int64_t watch_open_platform(const char *root, int64_t root_len,
+                                   const uint8_t *since_token, int64_t since_token_len) {
+    int32_t st = 0;
+    int dfd = open_root(root, root_len, &st);
+    if (dfd < 0) {
+        return st;
+    }
+    char real_buf[MAXPATHLEN];
+    if (fcntl(dfd, F_GETPATH, real_buf) != 0) {
+        int e = errno;
+        close(dfd);
+        return map_errno(e);
+    }
+    size_t rlen = strlen(real_buf);
+    while (rlen > 1 && real_buf[rlen - 1] == '/') {
+        rlen--;
+    }
+    real_buf[rlen] = 0;
+
+    uint8_t vol_uuid[16];
+    memset(vol_uuid, 0, sizeof(vol_uuid));
+    struct attrlist al;
+    memset(&al, 0, sizeof(al));
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.volattr = ATTR_VOL_INFO | ATTR_VOL_UUID;
+    struct {
+        uint32_t len;
+        uint8_t uuid[16];
+    } vbuf;
+    memset(&vbuf, 0, sizeof(vbuf));
+    if (fgetattrlist(dfd, &al, &vbuf, sizeof(vbuf), 0) == 0 && vbuf.len >= sizeof(vbuf)) {
+        memcpy(vol_uuid, vbuf.uuid, 16);
+    } else {
+        struct stat fst;
+        if (fstat(dfd, &fst) == 0) {
+            uint64_t dev = (uint64_t)fst.st_dev;
+            memcpy(vol_uuid, &dev, sizeof(dev));
+        }
+    }
+    close(dfd);
+
+    pion_fs_watch_t *w = (pion_fs_watch_t *)calloc(1, sizeof(*w));
+    if (w == NULL) {
+        return PION_FS_OPS_E_NOMEM;
+    }
+    pthread_mutex_init(&w->state_lock, NULL);
+    pthread_mutex_init(&w->poll_lock, NULL);
+    w->wake_pipe[0] = -1;
+    w->wake_pipe[1] = -1;
+    memcpy(w->vol_uuid, vol_uuid, 16);
+    w->real_root = (char *)malloc(rlen + 1u);
+    if (w->real_root == NULL) {
+        watch_destroy_platform(w);
+        return PION_FS_OPS_E_NOMEM;
+    }
+    memcpy(w->real_root, real_buf, rlen + 1u);
+    w->real_root_len = rlen;
+
+    if (watch_make_pipe(w->wake_pipe) != 0) {
+        int e = errno;
+        watch_destroy_platform(w);
+        return map_errno(e);
+    }
+
+    FSEventStreamEventId cur_id = FSEventsGetCurrentEventId();
+    FSEventStreamEventId since_id = kFSEventStreamEventIdSinceNow;
+    w->last_event_id = (uint64_t)cur_id;
+    if (since_token != NULL && since_token_len > 0) {
+        if ((size_t)since_token_len == WATCH_MACOS_TOKEN_LEN &&
+            memcmp(since_token, "FSW1", 4) == 0 &&
+            memcmp(since_token + 4, vol_uuid, 16) == 0) {
+            uint64_t decoded_id = 0;
+            memcpy(&decoded_id, since_token + 20, 8);
+            if (decoded_id <= (uint64_t)cur_id) {
+                since_id = (FSEventStreamEventId)decoded_id;
+                w->last_event_id = decoded_id;
+            } else {
+                w->pending_overflow = 1;
+            }
+        } else {
+            w->pending_overflow = 1;
+        }
+    }
+
+    CFStringRef cf_path = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8 *)w->real_root,
+                                                  (CFIndex)w->real_root_len, kCFStringEncodingUTF8, false);
+    if (cf_path == NULL) {
+        watch_destroy_platform(w);
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    const void *arr[1] = { cf_path };
+    CFArrayRef cf_paths = CFArrayCreate(kCFAllocatorDefault, arr, 1, &kCFTypeArrayCallBacks);
+    CFRelease(cf_path);
+    if (cf_paths == NULL) {
+        watch_destroy_platform(w);
+        return PION_FS_OPS_E_NOMEM;
+    }
+
+    w->queue = dispatch_queue_create("pion.fs_ops.watch", DISPATCH_QUEUE_SERIAL);
+    if (w->queue == NULL) {
+        CFRelease(cf_paths);
+        watch_destroy_platform(w);
+        return PION_FS_OPS_E_NOMEM;
+    }
+
+    FSEventStreamContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.info = w;
+    FSEventStreamCreateFlags flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer;
+    w->stream = FSEventStreamCreate(kCFAllocatorDefault, watch_fsevents_cb, &ctx, cf_paths, since_id, 0.01, flags);
+    CFRelease(cf_paths);
+    if (w->stream == NULL) {
+        watch_destroy_platform(w);
+        return PION_FS_OPS_E_OS_BASE - 5;
+    }
+    FSEventStreamSetDispatchQueue(w->stream, w->queue);
+    if (!FSEventStreamStart(w->stream)) {
+        watch_destroy_platform(w);
+        return PION_FS_OPS_E_OS_BASE - 5;
+    }
+
+    int64_t h = publish_watch(w);
+    if (h < 0) {
+        watch_destroy_platform(w);
+        return h;
+    }
+    return h;
+}
+
+static void watch_signal_wake(pion_fs_watch_t *w, int is_close) {
+    pion_fs_ops_lock(&w->state_lock);
+    if (is_close) {
+        w->closed = 1;
+    } else {
+        w->woken = 1;
+    }
+    watch_pipe_signal(w->wake_pipe[1]);
+    pion_fs_ops_unlock(&w->state_lock);
+}
+
+static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t *out_len, int32_t *out_status) {
+    pion_fs_ops_lock(&w->poll_lock);
+    int64_t deadline_ns = timeout_ms > 0 ? pion_fs_ops_monotonic_ns() + (int64_t)timeout_ms * 1000000LL : 0;
+
+    for (;;) {
+        pion_fs_ops_lock(&w->state_lock);
+        int closed = w->closed;
+        int woken = w->woken;
+        int has_work = w->pending.count > 0 || w->pending_overflow || woken;
+        if (closed) {
+            pion_fs_ops_unlock(&w->state_lock);
+            pion_fs_ops_unlock(&w->poll_lock);
+            set64(out_len, 0);
+            set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
+            return NULL;
+        }
+        if (has_work) {
+            watch_buf_t out = w->pending;
+            memset(&w->pending, 0, sizeof(w->pending));
+            int ov = w->pending_overflow;
+            w->pending_overflow = 0;
+            w->woken = 0;
+            watch_pipe_drain(w->wake_pipe[0]);
+            uint8_t tok[WATCH_MACOS_TOKEN_LEN];
+            watch_encode_macos_token(w->vol_uuid, w->last_event_id, tok);
+            pion_fs_ops_unlock(&w->state_lock);
+            pion_fs_ops_unlock(&w->poll_lock);
+            return watch_buf_finish(&out, ov, tok, WATCH_MACOS_TOKEN_LEN, out_len, out_status);
+        }
+        uint64_t cur_eid = w->last_event_id;
+        pion_fs_ops_unlock(&w->state_lock);
+
+        int wait_ms = -1;
+        if (timeout_ms == 0) {
+            watch_buf_t empty;
+            memset(&empty, 0, sizeof(empty));
+            uint8_t tok[WATCH_MACOS_TOKEN_LEN];
+            watch_encode_macos_token(w->vol_uuid, cur_eid, tok);
+            pion_fs_ops_unlock(&w->poll_lock);
+            return watch_buf_finish(&empty, 0, tok, WATCH_MACOS_TOKEN_LEN, out_len, out_status);
+        } else if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - pion_fs_ops_monotonic_ns();
+            if (rem_ns <= 0) {
+                watch_buf_t empty;
+                memset(&empty, 0, sizeof(empty));
+                uint8_t tok[WATCH_MACOS_TOKEN_LEN];
+                watch_encode_macos_token(w->vol_uuid, cur_eid, tok);
+                pion_fs_ops_unlock(&w->poll_lock);
+                return watch_buf_finish(&empty, 0, tok, WATCH_MACOS_TOKEN_LEN, out_len, out_status);
+            }
+            int64_t ms = (rem_ns + 999999LL) / 1000000LL;
+            wait_ms = ms > INT32_MAX ? INT32_MAX : (int)ms;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = w->wake_pipe[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int e = errno;
+            pion_fs_ops_unlock(&w->poll_lock);
+            set64(out_len, 0);
+            set32(out_status, map_errno(e));
+            return NULL;
+        }
+        if (pr == 0) {
+            pion_fs_ops_lock(&w->state_lock);
+            cur_eid = w->last_event_id;
+            pion_fs_ops_unlock(&w->state_lock);
+            watch_buf_t empty;
+            memset(&empty, 0, sizeof(empty));
+            uint8_t tok[WATCH_MACOS_TOKEN_LEN];
+            watch_encode_macos_token(w->vol_uuid, cur_eid, tok);
+            pion_fs_ops_unlock(&w->poll_lock);
+            return watch_buf_finish(&empty, 0, tok, WATCH_MACOS_TOKEN_LEN, out_len, out_status);
+        }
+    }
+}
+
+#elif defined(_WIN32)
+// ---- Windows ReadDirectoryChangesW backend --------------------------------------------------
+
+#define WATCH_WIN_BUF_CAP 65536u
+#define WATCH_WIN_FILTER                                                                                               \
+    (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE |                            \
+     FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES)
+
+typedef struct pion_fs_watch {
+    pion_fs_ops_lock_t state_lock; // guards closed, woken, wake_event
+    pion_fs_ops_lock_t poll_lock;  // serializes poll() and overlapped I/O
+    HANDLE dir_h;
+    HANDLE io_event;
+    HANDLE wake_event;
+    OVERLAPPED ov;
+    uint8_t *buf;
+    DWORD buf_cap;
+    int io_pending;
+    int pending_overflow;
+    int woken;
+    int closed;
+} pion_fs_watch_t;
+
+static int32_t watch_win_arm(pion_fs_watch_t *w, int *out_overflow) {
+    memset(&w->ov, 0, sizeof(w->ov));
+    w->ov.hEvent = w->io_event;
+    ResetEvent(w->io_event);
+    BOOL ok = ReadDirectoryChangesW(w->dir_h, w->buf, w->buf_cap, TRUE, WATCH_WIN_FILTER, NULL, &w->ov, NULL);
+    if (!ok) {
+        DWORD err = GetLastError();
+        if (err != ERROR_IO_PENDING) {
+            if (err == ERROR_NOTIFY_ENUM_DIR) {
+                *out_overflow = 1;
+                return 0;
+            }
+            return map_win(err);
+        }
+    }
+    w->io_pending = 1;
+    return 0;
+}
+
+static void watch_destroy_platform(pion_fs_watch_t *w) {
+    if (w->dir_h != INVALID_HANDLE_VALUE) {
+        if (w->io_pending) {
+            (void)CancelIoEx(w->dir_h, &w->ov);
+            DWORD dummy = 0;
+            (void)GetOverlappedResult(w->dir_h, &w->ov, &dummy, TRUE);
+            w->io_pending = 0;
+        }
+        CloseHandle(w->dir_h);
+    }
+    if (w->io_event != NULL) {
+        CloseHandle(w->io_event);
+    }
+    if (w->wake_event != NULL) {
+        CloseHandle(w->wake_event);
+    }
+    free(w->buf);
+    free(w);
+}
+
+static int64_t watch_open_platform(const char *root, int64_t root_len,
+                                   const uint8_t *since_token, int64_t since_token_len) {
+    (void)since_token;
+    int32_t st = 0;
+    wchar_t *wr = widen(root, root_len, &st);
+    if (wr == NULL) {
+        return st;
+    }
+    size_t rl = wcslen(wr);
+    while (rl > 1 && (wr[rl - 1] == L'\\' || wr[rl - 1] == L'/') && wr[rl - 2] != L':') {
+        rl--;
+    }
+    wr[rl] = 0;
+
+    HANDLE dh = CreateFileW(wr, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, SH_ALL, NULL, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED, NULL);
+    free(wr);
+    if (dh == INVALID_HANDLE_VALUE) {
+        return last_win();
+    }
+    FILE_ATTRIBUTE_TAG_INFO tag;
+    if (!get_tag(dh, &tag)) {
+        int32_t err = last_win();
+        CloseHandle(dh);
+        return err;
+    }
+    if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(dh);
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    }
+    if ((tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        CloseHandle(dh);
+        return PION_FS_OPS_E_NOT_DIR;
+    }
+
+    pion_fs_watch_t *w = (pion_fs_watch_t *)calloc(1, sizeof(*w));
+    if (w == NULL) {
+        CloseHandle(dh);
+        return PION_FS_OPS_E_NOMEM;
+    }
+    InitializeSRWLock(&w->state_lock);
+    InitializeSRWLock(&w->poll_lock);
+    w->dir_h = dh;
+    w->buf_cap = WATCH_WIN_BUF_CAP;
+    w->buf = (uint8_t *)malloc(w->buf_cap);
+    w->io_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    w->wake_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (w->buf == NULL || w->io_event == NULL || w->wake_event == NULL) {
+        watch_destroy_platform(w);
+        return PION_FS_OPS_E_NOMEM;
+    }
+    if (since_token_len > 0) {
+        w->pending_overflow = 1;
+    }
+    int ov = 0;
+    int32_t rc = watch_win_arm(w, &ov);
+    if (rc != 0) {
+        watch_destroy_platform(w);
+        return rc;
+    }
+    if (ov) {
+        w->pending_overflow = 1;
+    }
+    int64_t h = publish_watch(w);
+    if (h < 0) {
+        watch_destroy_platform(w);
+        return h;
+    }
+    return h;
+}
+
+static void watch_signal_wake(pion_fs_watch_t *w, int is_close) {
+    pion_fs_ops_lock(&w->state_lock);
+    if (is_close) {
+        w->closed = 1;
+    } else {
+        w->woken = 1;
+    }
+    SetEvent(w->wake_event);
+    pion_fs_ops_unlock(&w->state_lock);
+    if (is_close) {
+        (void)CancelIoEx(w->dir_h, &w->ov);
+    }
+}
+
+static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t *out_len, int32_t *out_status) {
+    pion_fs_ops_lock(&w->poll_lock);
+    watch_buf_t out;
+    memset(&out, 0, sizeof(out));
+    int overflow = 0;
+
+    pion_fs_ops_lock(&w->state_lock);
+    int closed = w->closed;
+    int woken = w->woken;
+    if (woken) {
+        w->woken = 0;
+        ResetEvent(w->wake_event);
+    }
+    pion_fs_ops_unlock(&w->state_lock);
+
+    if (closed) {
+        pion_fs_ops_unlock(&w->poll_lock);
+        set64(out_len, 0);
+        set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
+        return NULL;
+    }
+    if (w->pending_overflow) {
+        overflow = 1;
+        w->pending_overflow = 0;
+    }
+    if (overflow || woken) {
+        pion_fs_ops_unlock(&w->poll_lock);
+        return watch_buf_finish(&out, overflow, NULL, 0, out_len, out_status);
+    }
+    if (!w->io_pending) {
+        int32_t rc = watch_win_arm(w, &overflow);
+        if (rc != 0) {
+            pion_fs_ops_unlock(&w->poll_lock);
+            set64(out_len, 0);
+            set32(out_status, rc);
+            return NULL;
+        }
+        if (overflow) {
+            pion_fs_ops_unlock(&w->poll_lock);
+            return watch_buf_finish(&out, 1, NULL, 0, out_len, out_status);
+        }
+    }
+
+    HANDLE handles[2] = { w->io_event, w->wake_event };
+    DWORD wait_ms = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
+    DWORD wr = WaitForMultipleObjects(2, handles, FALSE, wait_ms);
+    if (wr == WAIT_TIMEOUT) {
+        pion_fs_ops_unlock(&w->poll_lock);
+        return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
+    }
+    if (wr == WAIT_OBJECT_0 + 1) {
+        pion_fs_ops_lock(&w->state_lock);
+        closed = w->closed;
+        w->woken = 0;
+        ResetEvent(w->wake_event);
+        pion_fs_ops_unlock(&w->state_lock);
+        pion_fs_ops_unlock(&w->poll_lock);
+        if (closed) {
+            set64(out_len, 0);
+            set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
+            return NULL;
+        }
+        return watch_buf_finish(&out, 0, NULL, 0, out_len, out_status);
+    }
+    if (wr != WAIT_OBJECT_0) {
+        int32_t err = last_win();
+        pion_fs_ops_unlock(&w->poll_lock);
+        set64(out_len, 0);
+        set32(out_status, err);
+        return NULL;
+    }
+
+    DWORD bytes = 0;
+    BOOL ok = GetOverlappedResult(w->dir_h, &w->ov, &bytes, FALSE);
+    w->io_pending = 0;
+    ResetEvent(w->io_event);
+    if (!ok) {
+        DWORD err = GetLastError();
+        if (err == ERROR_OPERATION_ABORTED) {
+            pion_fs_ops_lock(&w->state_lock);
+            closed = w->closed;
+            pion_fs_ops_unlock(&w->state_lock);
+            pion_fs_ops_unlock(&w->poll_lock);
+            set64(out_len, 0);
+            set32(out_status, closed ? PION_FS_OPS_E_BAD_HANDLE : map_win(err));
+            return NULL;
+        }
+        if (err == ERROR_NOTIFY_ENUM_DIR) {
+            overflow = 1;
+        } else {
+            pion_fs_ops_unlock(&w->poll_lock);
+            set64(out_len, 0);
+            set32(out_status, map_win(err));
+            return NULL;
+        }
+    } else if (bytes == 0) {
+        overflow = 1;
+    } else {
+        DWORD off = 0;
+        while (off + 12u <= bytes) {
+            DWORD next_off = 0, action = 0, name_bytes = 0;
+            memcpy(&next_off, w->buf + off + 0, 4);
+            memcpy(&action, w->buf + off + 4, 4);
+            memcpy(&name_bytes, w->buf + off + 8, 4);
+            if ((name_bytes & 1u) != 0 || name_bytes > bytes - off - 12u) {
+                break;
+            }
+            int wlen = (int)(name_bytes / 2u);
+            wchar_t wsmall[260];
+            wchar_t *wname = wlen < 260 ? wsmall : (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+            if (wname != NULL) {
+                if (name_bytes > 0) {
+                    memcpy(wname, w->buf + off + 12u, name_bytes);
+                }
+                int64_t ulen = 0;
+                char *utf8 = narrow(wname, wlen, &ulen);
+                if (wname != wsmall) {
+                    free(wname);
+                }
+                if (utf8 != NULL) {
+                    for (int64_t j = 0; j < ulen; j++) {
+                        if (utf8[j] == '\\') {
+                            utf8[j] = '/';
+                        }
+                    }
+                    int32_t kind = PION_FS_OPS_WATCH_MODIFIED;
+                    if (action == FILE_ACTION_ADDED) {
+                        kind = PION_FS_OPS_WATCH_CREATED;
+                    } else if (action == FILE_ACTION_REMOVED) {
+                        kind = PION_FS_OPS_WATCH_REMOVED;
+                    } else if (action == FILE_ACTION_RENAMED_OLD_NAME || action == FILE_ACTION_RENAMED_NEW_NAME) {
+                        kind = PION_FS_OPS_WATCH_RENAMED;
+                    }
+                    (void)watch_buf_push(&out, kind, utf8, (size_t)ulen);
+                    free(utf8);
+                } else {
+                    overflow = 1;
+                }
+            } else {
+                overflow = 1;
+            }
+            if (next_off == 0 || next_off > bytes - off) {
+                break;
+            }
+            off += next_off;
+        }
+    }
+
+    pion_fs_ops_lock(&w->state_lock);
+    closed = w->closed;
+    pion_fs_ops_unlock(&w->state_lock);
+    if (!closed) {
+        int re_ov = 0;
+        int32_t rc = watch_win_arm(w, &re_ov);
+        if (rc != 0 || re_ov) {
+            w->pending_overflow = 1;
+        }
+    }
+    pion_fs_ops_unlock(&w->poll_lock);
+    return watch_buf_finish(&out, overflow, NULL, 0, out_len, out_status);
+}
+
+#else
+// ---- Fallback (iOS / other POSIX without inotify or FSEvents) -------------------------------
+
+typedef struct pion_fs_watch {
+    int dummy;
+} pion_fs_watch_t;
+
+static void watch_destroy_platform(pion_fs_watch_t *w) { free(w); }
+
+static int64_t watch_open_platform(const char *root, int64_t root_len,
+                                   const uint8_t *since_token, int64_t since_token_len) {
+    (void)root;
+    (void)root_len;
+    (void)since_token;
+    (void)since_token_len;
+    return PION_FS_OPS_E_UNSUPPORTED;
+}
+
+static void watch_signal_wake(pion_fs_watch_t *w, int is_close) {
+    (void)w;
+    (void)is_close;
+}
+
+static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t *out_len, int32_t *out_status) {
+    (void)w;
+    (void)timeout_ms;
+    set64(out_len, 0);
+    set32(out_status, PION_FS_OPS_E_UNSUPPORTED);
+    return NULL;
+}
+
+#endif
+
+int64_t pion_fs_ops_watch_open(const char *root, int64_t root_len,
+                               const uint8_t *since_token, int64_t since_token_len) {
+    if (!path_ok(root, root_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    if (since_token_len < 0 || (since_token_len > 0 && since_token == NULL)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    return watch_open_platform(root, root_len, since_token, since_token_len);
+}
+
+void *pion_fs_ops_watch_poll(int64_t handle, int32_t timeout_ms, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    pion_fs_ops_slot_t *s = acquire(handle, 1 << KIND_WATCH);
+    if (s == NULL) {
+        set32(out_status, PION_FS_OPS_E_BAD_HANDLE);
+        return NULL;
+    }
+    pion_fs_watch_t *w = (pion_fs_watch_t *)s->watch;
+    void *res = watch_poll_platform(w, timeout_ms, out_len, out_status);
+    release(s);
+    return res;
+}
+
+int32_t pion_fs_ops_watch_wake(int64_t handle) {
+    pion_fs_ops_slot_t *s = acquire(handle, 1 << KIND_WATCH);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    pion_fs_watch_t *w = (pion_fs_watch_t *)s->watch;
+    watch_signal_wake(w, 0);
+    release(s);
+    return 0;
+}
+
+int32_t pion_fs_ops_watch_close(int64_t handle) {
+    uint32_t idx = 0;
+    uint64_t gen = 0;
+    if (!decode_handle(handle, &idx, &gen)) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    pion_fs_ops_slot_t *s = &g_slots[idx];
+    pion_fs_ops_lock(&g_table_lock);
+    uint64_t st = a_load64(&s->state);
+    for (;;) {
+        if (!s->in_use || (st >> PION_FS_OPS_ST_GEN_SHIFT) != gen) {
+            // Already closed (idempotent) or unissued generation.
+            pion_fs_ops_unlock(&g_table_lock);
+            return 0;
+        }
+        if (s->kind != KIND_WATCH) {
+            pion_fs_ops_unlock(&g_table_lock);
+            return PION_FS_OPS_E_BAD_HANDLE;
+        }
+        if ((st & PION_FS_OPS_ST_CLOSING) != 0) {
+            // Another thread is closing this handle: wait until teardown completes.
+            while (s->in_use && (a_load64(&s->state) >> PION_FS_OPS_ST_GEN_SHIFT) == gen) {
+                pion_fs_ops_cond_wait(&g_table_cond, &g_table_lock);
+            }
+            pion_fs_ops_unlock(&g_table_lock);
+            return 0;
+        }
+        if (a_cas64(&s->state, &st, st | PION_FS_OPS_ST_CLOSING)) {
+            break;
+        }
+    }
+    pion_fs_watch_t *w = (pion_fs_watch_t *)s->watch;
+    pion_fs_ops_unlock(&g_table_lock);
+
+    // Signal outside g_table_lock so we never nest w->state_lock inside g_table_lock.
+    watch_signal_wake(w, 1);
+
+    pion_fs_ops_lock(&g_table_lock);
+    while ((a_load64(&s->state) & PION_FS_OPS_ST_INFLIGHT) != 0) {
+        pion_fs_ops_cond_wait(&g_table_cond, &g_table_lock);
+    }
+    s->watch = NULL;
+    s->in_use = 0;
+    if (gen >= PION_FS_OPS_MAX_GEN) {
+        s->retired = 1;
+    } else if (idx < g_free_hint) {
+        g_free_hint = idx;
+    }
+    pion_fs_ops_cond_broadcast(&g_table_cond);
+    pion_fs_ops_unlock(&g_table_lock);
+
+    watch_destroy_platform(w);
+    return 0;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Messages

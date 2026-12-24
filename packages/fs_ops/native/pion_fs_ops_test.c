@@ -1801,6 +1801,134 @@ static void test_probe_writable(void) {
     CHECK_EQ(count_entries(d), 4); // w, link, file, ro: no probe left anywhere
 }
 
+typedef struct watch_race_arg {
+    int64_t handle;
+} watch_race_arg_t;
+
+static void *watch_poll_worker(void *arg) {
+    watch_race_arg_t *a = (watch_race_arg_t *)arg;
+    for (int i = 0; i < 8; i++) {
+        int64_t len = 0;
+        int32_t st = 0;
+        void *p = pion_fs_ops_watch_poll(a->handle, 200, &len, &st);
+        if (p != NULL) {
+            pion_fs_ops_free(p);
+        } else if (st == PION_FS_OPS_E_BAD_HANDLE) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void *watch_close_worker(void *arg) {
+    watch_race_arg_t *a = (watch_race_arg_t *)arg;
+    struct timespec ts = { 0, 20 * 1000000L };
+    nanosleep(&ts, NULL);
+    (void)pion_fs_ops_watch_close(a->handle);
+    return NULL;
+}
+
+static int watch_frame_has_path(const uint8_t *buf, int64_t len, const char *want_rel, int *out_overflow) {
+    if (buf == NULL || len < PION_FS_OPS_WATCH_FRAME_HEADER) {
+        return 0;
+    }
+    uint32_t flags = 0, tok_len = 0, count = 0;
+    memcpy(&flags, buf + 0, 4);
+    memcpy(&tok_len, buf + 4, 4);
+    memcpy(&count, buf + 8, 4);
+    if (out_overflow && (flags & PION_FS_OPS_WATCH_FLAG_OVERFLOW) != 0) {
+        *out_overflow = 1;
+    }
+    size_t off = (size_t)PION_FS_OPS_WATCH_FRAME_HEADER + (size_t)tok_len;
+    for (uint32_t i = 0; i < count; i++) {
+        if (off + 8 > (size_t)len) {
+            break;
+        }
+        int32_t plen = 0;
+        memcpy(&plen, buf + off + 4, 4);
+        off += 8;
+        if (plen < 0 || off + (size_t)plen + 1 > (size_t)len) {
+            break;
+        }
+        if (want_rel != NULL && strlen(want_rel) == (size_t)plen && memcmp(buf + off, want_rel, (size_t)plen) == 0) {
+            return 1;
+        }
+        off += (size_t)plen + 1;
+    }
+    return 0;
+}
+
+static void test_watch(void) {
+    char d[600], real_dir[700], link_dir[700], file_p[700], sub_p[700], nested_p[700];
+    tmpdir(d, sizeof d);
+    join(real_dir, sizeof real_dir, d, "root");
+    join(link_dir, sizeof link_dir, d, "link");
+    join(file_p, sizeof file_p, d, "plain.txt");
+    CHECK_EQ(pion_fs_ops_mkdir(L(real_dir), 0700, 0), 0);
+    CHECK_EQ(write_plain(file_p, "x", 1, 0600), 0);
+    CHECK_EQ(pion_fs_ops_symlink(L(real_dir), L(link_dir), 1), 0);
+
+    // Validation & no-follow confinement.
+    CHECK_EQ(pion_fs_ops_watch_open(L(link_dir), NULL, 0), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_watch_open(L(file_p), NULL, 0), PION_FS_OPS_E_NOT_DIR);
+    CHECK_EQ(pion_fs_ops_watch_open(L(""), NULL, 0), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_watch_open(L(real_dir), NULL, 4), PION_FS_OPS_E_INVALID_INPUT);
+
+    // Handle kind isolation: a File handle is rejected by watch_*, and a Watch handle by file_*.
+    int64_t fsz = 0;
+    int64_t fh = pion_fs_ops_open_ro(L(file_p), 1, &fsz);
+    CHECK(fh > 0);
+    int64_t wlen = 0;
+    int32_t wst = 0;
+    CHECK(pion_fs_ops_watch_poll(fh, 0, &wlen, &wst) == NULL && wst == PION_FS_OPS_E_BAD_HANDLE);
+    CHECK_EQ(pion_fs_ops_watch_wake(fh), PION_FS_OPS_E_BAD_HANDLE);
+    CHECK_EQ(pion_fs_ops_watch_close(fh), PION_FS_OPS_E_BAD_HANDLE);
+    CHECK_EQ(pion_fs_ops_file_close(fh), 0);
+
+    int64_t wh = pion_fs_ops_watch_open(L(real_dir), NULL, 0);
+    CHECK(wh > 0);
+    CHECK_EQ(pion_fs_ops_file_close(wh), PION_FS_OPS_E_BAD_HANDLE);
+    CHECK_EQ(pion_fs_ops_flock_unlock(wh), PION_FS_OPS_E_BAD_HANDLE);
+
+    // Recursive create + write.
+    join(sub_p, sizeof sub_p, real_dir, "sub");
+    CHECK_EQ(pion_fs_ops_mkdir(L(sub_p), 0700, 0), 0);
+    join(nested_p, sizeof nested_p, sub_p, "item.txt");
+    CHECK_EQ(write_plain(nested_p, "hello", 5, 0600), 0);
+
+    int found = 0, ov = 0;
+    int64_t deadline = pion_fs_ops_monotonic_ns() + 3000LL * 1000000LL;
+    while (!found && pion_fs_ops_monotonic_ns() < deadline) {
+        int64_t len = 0;
+        int32_t st = 0;
+        uint8_t *buf = (uint8_t *)pion_fs_ops_watch_poll(wh, 150, &len, &st);
+        CHECK(buf != NULL && st == 0);
+        if (buf != NULL) {
+            if (watch_frame_has_path(buf, len, "sub/item.txt", &ov)) {
+                found = 1;
+            }
+            pion_fs_ops_free(buf);
+        }
+    }
+    CHECK(found);
+
+    // Concurrent poll + concurrent idempotent close race (TSan/ASan stress).
+    watch_race_arg_t arg = { wh };
+    pthread_t p1, p2, c1, c2;
+    CHECK_EQ(pthread_create(&p1, NULL, watch_poll_worker, &arg), 0);
+    CHECK_EQ(pthread_create(&p2, NULL, watch_poll_worker, &arg), 0);
+    CHECK_EQ(pthread_create(&c1, NULL, watch_close_worker, &arg), 0);
+    CHECK_EQ(pthread_create(&c2, NULL, watch_close_worker, &arg), 0);
+    pthread_join(p1, NULL);
+    pthread_join(p2, NULL);
+    pthread_join(c1, NULL);
+    pthread_join(c2, NULL);
+
+    CHECK_EQ(pion_fs_ops_watch_close(wh), 0);
+    CHECK(pion_fs_ops_watch_poll(wh, 0, &wlen, &wst) == NULL && wst == PION_FS_OPS_E_BAD_HANDLE);
+    CHECK_EQ(pion_fs_ops_remove(L(d), 1), 0);
+}
+
 int main(void) {
     const char *t = getenv("TMPDIR");
     char tmpl[sizeof g_base];
@@ -1846,6 +1974,7 @@ int main(void) {
     test_user_dirs();
     test_expand_env();
     test_probe_writable();
+    test_watch();
 
     CHECK_EQ(pion_fs_ops_remove(L(g_base), 1), 0);
     if (g_failures != 0) {

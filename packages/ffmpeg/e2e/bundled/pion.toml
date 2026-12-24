@@ -15,6 +15,14 @@ rpaths = ["$ORIGIN/lib"]
 search_paths = ["ffmpeg-libs/lib"]
 rpaths = ["@executable_path/lib"]
 
+[link.ios]
+search_paths = ["ffmpeg-libs/lib"]
+rpaths = ["@executable_path/Frameworks"]
+
+[link.android]
+search_paths = ["ffmpeg-libs/lib"]
+rpaths = ["$ORIGIN"]
+
 [link.windows]
 search_paths = ["ffmpeg-libs/lib"]
 

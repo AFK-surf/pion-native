@@ -49,6 +49,9 @@ How far each target is proven:
 | --- | --- |
 | Linux x86_64 | the package's C and Pion tests, and the example in a container without FFmpeg |
 | macOS arm64 | the same tests, and the example encoding H.264 with VideoToolbox |
+| iOS simulator arm64 (iOS 27) | the C tests and the example, the same way |
+| Android arm64 | the C tests and the example on an emulator (Android 15), encoding H.264 with its software codec; no real device |
+| iOS arm64 | the tests and the example link; not run |
 | VAAPI encoding, and every other target `build.sh` names | not run yet |
 
 libva is loaded when it is first used, so a Linux program starts without it. `libopenh264` is there for Linux machines without such a device; see below. The Linux libraries need glibc 2.31 or later.

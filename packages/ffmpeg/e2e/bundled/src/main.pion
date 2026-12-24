@@ -72,7 +72,7 @@ pub fn main(world : World) -> Unit {
   if license != "LGPL version 2.1 or later" {
     panic("not the bundled FFmpeg: " + license)
   }
-  let video = first_encoder(["h264_videotoolbox", "h264_mf", "libvpx-vp9", "mpeg2video"])
+  let video = first_encoder(["h264_videotoolbox", "h264_mf", "h264_mediacodec", "libvpx-vp9", "mpeg2video"])
   let audio = first_encoder(["libopus", "flac"])
   make("in.mp4")
   transcode("in.mp4", "out.mkv", video, audio)

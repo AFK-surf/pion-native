@@ -1372,12 +1372,11 @@ static int32_t new_encoder(writer_t *w, encoder_t *e, enum AVMediaType type, con
     return 0;
 }
 
-// Opens the encoder with the caller's options and gives its parameters to the stream.
-static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *options) {
+static int32_t open_context(AVCodecContext *c, const AVCodec *codec, const char *options) {
     AVDictionary *dict = NULL;
     int32_t st = parse_options(options, &dict);
     if (st == 0) {
-        int rc = avcodec_open2(e->ctx, codec, &dict);
+        int rc = avcodec_open2(c, codec, &dict);
         if (rc == AVERROR_OPTION_NOT_FOUND || (rc >= 0 && av_dict_count(dict) != 0)) {
             st = PION_FFMPEG_E_BAD_OPTION;
         } else if (rc < 0) {
@@ -1385,9 +1384,36 @@ static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *opti
         }
     }
     av_dict_free(&dict);
+    return st;
+}
+
+// FFmpeg learns a MediaCodec encoder's global header from a picture it encodes, ends the stream with and
+// flushes. Android's own H.264 encoder stays at that end, so another one of the same settings does the work.
+static int32_t reopen_mediacodec(encoder_t *e, const AVCodec *codec, const char *options) {
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    if (c == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int rc = avcodec_parameters_to_context(c, e->st->codecpar);
+    av_freep(&c->extradata);
+    c->extradata_size = 0;
+    c->time_base = e->ctx->time_base;
+    c->framerate = e->ctx->framerate;
+    c->thread_count = e->ctx->thread_count;
+    avcodec_free_context(&e->ctx); // first: a device may run only a few at a time
+    e->ctx = c;
+    return rc < 0 ? status_of(rc) : open_context(c, codec, options);
+}
+
+// Opens the encoder with the caller's options and gives its parameters to the stream.
+static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *options) {
+    int32_t st = open_context(e->ctx, codec, options);
     if (st == 0) {
         e->st->time_base = e->ctx->time_base;
         st = status_of(avcodec_parameters_from_context(e->st->codecpar, e->ctx));
+    }
+    if (st >= 0 && (e->ctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) != 0 && strstr(codec->name, "_mediacodec") != NULL) {
+        st = reopen_mediacodec(e, codec, options);
     }
     return st < 0 ? st : 0;
 }
@@ -1437,6 +1463,7 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     st = hw != NULL ? use_device(w, c, hw) : 0;
     if (st == 0) {
         st = open_encoder(e, codec, options);
+        c = e->ctx;
     }
     if (st != 0) {
         return st;
@@ -1482,6 +1509,7 @@ static int32_t open_audio(writer_t *w, const int64_t *cfg, const char *name, con
         c->bit_rate = cfg[PION_FFMPEG_WCFG_ABITRATE];
     }
     st = open_encoder(e, codec, options);
+    c = e->ctx;
     if (st != 0) {
         return st;
     }

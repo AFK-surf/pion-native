@@ -1177,6 +1177,7 @@ int main(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
     test_encoder("h264_videotoolbox", "videotoolbox_vld");
     test_encoder("h264_mf", "");
+    test_encoder("h264_mediacodec", "");
     test_openh264();
     test_refusals();
     test_times();

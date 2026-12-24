@@ -1,0 +1,203 @@
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+import "seep_fs"
+
+fn ascii_lower(s : String) -> String {
+  let data = s.to_bytes()
+  let lower = StringBuilder::with_capacity(data.length())
+  for i in 0..<data.length() {
+    let c = data[i].to_int()
+    lower.write_byte((if c >= 65 && c <= 90 { c + 32 } else { c }).to_byte())
+  }
+  lower.to_string()
+}
+
+fn valid_path(path : String) -> Bool {
+  if !seep_fs::valid_rel_path(path) { return false }
+  for part in path.split("/") {
+    let name = ascii_lower(part)
+    if name == ".seepignore" || name == ".seep-trash" || name == ".seep-tmp" ||
+    name.starts_with(".seep-tmp-") || name.ends_with(".") || name.ends_with(" ") {
+      return false
+    }
+    let stem = name.split(".")[0]
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+    (stem.starts_with("com") || stem.starts_with("lpt")) && stem.length() == 4 &&
+    stem.code_unit_at(3) >= 49 && stem.code_unit_at(3) <= 57 { return false }
+    for i in 0..<name.length() {
+      let c = name.code_unit_at(i)
+      if c < 32 || c == 34 || c == 42 || c == 60 || c == 62 || c == 63 || c == 124 { return false }
+    }
+  }
+  true
+}
+
+fn child_path(parent : String, name : String) -> String {
+  if parent == "" { name } else { parent + "/" + name }
+}
+
+fn fs_text(bytes : Bytes) -> String {
+  let text = StringBuilder::with_capacity(bytes.length())
+  text.write_bytes(bytes)
+  text.to_string()
+}
+
+fn Host::collect(
+  self : Host, parent : String, paths : Map[String, fs_ops::StatEx], layers : Array[seep_fs::IgnoreLayer],
+) -> Result[Unit, String] {
+  let children = match fs_ops::read_dir_stat_under(self.root, parent) {
+    Ok(entries) => entries
+    Err(NotFound) if parent != "" => return Ok(())
+    Err(e) => return Err(parent + ": " + e.message())
+  }
+  for child in children {
+    let path = child_path(parent, child.name)
+    if child.name == ".seepignore" && child.stat.kind == fs_ops::FileKind::File {
+      match fs_ops::read_under_nofollow(self.root, path) {
+        Ok(read) => layers.push(seep_fs::IgnoreLayer::{root: parent, content: fs_text(read.data)})
+        Err(NotFound) => ()
+        Err(e) => return Err(path + ": " + e.message())
+      }
+    }
+    if !valid_path(path) { continue }
+    paths.set(path, child.stat)
+    if child.stat.kind == fs_ops::FileKind::Dir { self.collect(path, paths, layers)? }
+  }
+  Ok(())
+}
+
+fn Host::scan_all(self : Host, output : Array[seep::SeepEffect]) -> Result[Unit, String] {
+  let paths : Map[String, fs_ops::StatEx] = Map::new()
+  let layers : Array[seep_fs::IgnoreLayer] = []
+  self.collect("", paths, layers)?
+  self.rules = seep_fs::compile_ignore(layers)?
+  let visited : Map[String, Bool] = Map::new()
+  for key in self.occupied.keys() { self.occupied.remove(key) }
+  for path in paths.keys() {
+    guard paths.get(path) is Some(stat) else { continue }
+    visited.set(path, true)
+    self.occupied.set(path, stat.kind == fs_ops::FileKind::Dir)
+  }
+  for path in self.entries.keys() {
+    if valid_path(path) { visited.set(path, true) }
+  }
+  self.scan_paths(paths, visited.keys(), output)
+}
+
+fn Host::scan_watch(self : Host, batch : fs_ops::WatchBatch, output : Array[seep::SeepEffect]) -> Result[Unit, String] {
+  if batch.overflow { return self.scan_all(output) }
+  let paths : Map[String, fs_ops::StatEx] = Map::new()
+  let visited : Map[String, Bool] = Map::new()
+  for event in batch.events {
+    let path = event.rel_path
+    if path == "" || event.kind == fs_ops::WatchEventKind::Overflow ||
+    path == ".seepignore" || path.ends_with("/.seepignore") { return self.scan_all(output) }
+    if !valid_path(path) { continue }
+    if event.kind == fs_ops::WatchEventKind::Renamed { return self.scan_all(output) }
+    if self.occupied.get(path) == Some(true) { return self.scan_all(output) }
+    match fs_ops::stat_ex_under(self.root, path) {
+      Ok(stat) => {
+        if stat.kind == fs_ops::FileKind::Dir { return self.scan_all(output) }
+        paths.set(path, stat)
+        self.occupied.set(path, false)
+      }
+      Err(NotFound) | Err(NotDirectory) => self.occupied.remove(path)
+      Err(e) => return Err(path + ": " + e.message())
+    }
+    visited.set(path, true)
+  }
+  self.scan_paths(paths, visited.keys(), output)
+}
+
+fn Host::scan_paths(
+  self : Host, paths : Map[String, fs_ops::StatEx], visited : Array[String], output : Array[seep::SeepEffect],
+) -> Result[Unit, String] {
+  if visited.length() == 0 { return Ok(()) }
+  self.dirty = true
+  if !self.can_author() { return Ok(()) }
+  let ordered = visited
+  ordered.sort()
+  let removed : Array[IndexedFile] = []
+  for path in ordered {
+    if self.rules.is_ignored(path, false) { continue }
+    if paths.get(path).is_none() && self.entries.get(path) is Some(old) {
+      removed.push(old)
+    }
+  }
+  // Publish local creations first so a moved file can retire the observed birth
+  // and claim its new name in a single delta.
+  for path in ordered {
+    guard paths.get(path) is Some(stat) && stat.kind == fs_ops::FileKind::File &&
+    !self.rules.is_ignored(path, false) else { continue }
+    self.scan_file(path, stat, removed, output)?
+  }
+  for old in removed {
+    if self.entries.get(old.path).is_some() {
+      self.scan_removal(old, output)?
+    }
+  }
+  Ok(())
+}
+
+fn Host::scan_file(
+  self : Host, path : String, stat : fs_ops::StatEx, removed : Array[IndexedFile],
+  output : Array[seep::SeepEffect],
+) -> Result[Unit, String] {
+  let current = stamp(stat)
+  let old = self.entries.get(path)
+  if old is Some(file) {
+    if same_stamp(file.stamp, current) { return Ok(()) }
+    // A conflict copy is a view of a birth. User edits remain on disk and take
+    // the path out of the projection's managed set.
+    if file.entity != path { return self.save_file(IndexChange::Remove(path)) }
+  }
+  let manifest = manifest_at(self.root, path, current)?
+  let store = self.engine.snapshot()
+  let reference = convert_error(manifest.blob_ref(), fn(e) { e.to_string() })?
+  let projection = seep_fs::project(store, path, [])
+  // If a process stopped between rename and the SQLite update, the content
+  // already on disk can be reattached to the same signed birth.
+  if projection.winner is Some(version) && version.meta.blob_ref == Some(reference) {
+    let indexed = IndexedFile::{path, entity: path, stamp: current, manifest, birth: version.birth.dot()}
+    self.save_file(IndexChange::Save(indexed))?
+    return self.deliver(seep::SeepEvent::RegisterBlob(manifest, all_bits(manifest), false), [], output)
+  }
+  let clock = self.clock()?
+  let next = IndexedFile::{path, entity: path, stamp: current, manifest, birth: clock.dot()}
+  let base = match old { Some(file) => Some(file.birth); None => None }
+  let edits : Array[IndexChange] = [IndexChange::Save(next)]
+  let mut batch : Option[dstate_sync::DeltaBatch] = None
+  if old.is_none() && current.inode != 0L {
+    for source in removed {
+      guard source.path == source.entity && source.manifest == manifest && same_stamp(source.stamp, current) &&
+      self.entries.get(source.path).is_some() else { continue }
+      if seep_fs::rename(store, source.path, source.birth, path, clock) is Ok(rename) {
+        batch = Some(rename)
+        edits.push(IndexChange::Remove(source.path))
+        break
+      }
+    }
+  }
+  if batch.is_none() {
+    let meta = seep_fs::FileMeta::{kind: seep_fs::Kind::File, size: current.size, mtime_ns: current.mtime_ns,
+      executable: false, symlink_target: None, blob_ref: Some(reference)}
+    batch = Some(seep_fs::put(store, path, base, meta, clock)?)
+  }
+  guard batch is Some(delta) else { return Err("missing file delta") }
+  self.deliver(seep::SeepEvent::RegisterBlob(manifest, all_bits(manifest), true), [], output)?
+  self.deliver(seep::SeepEvent::LocalDelta(delta), edits, output)
+}
+
+fn Host::scan_removal(
+  self : Host, file : IndexedFile, output : Array[seep::SeepEffect],
+) -> Result[Unit, String] {
+  if file.entity != file.path { return self.save_file(IndexChange::Remove(file.path)) }
+  let store = self.engine.snapshot()
+  let projection = seep_fs::project(store, file.path, [])
+  if projection.winner is Some(version) && version.birth.dot() == file.birth {
+    let delta = seep_fs::delete(store, file.path, file.birth)?
+    return self.deliver(seep::SeepEvent::LocalDelta(delta), [IndexChange::Remove(file.path)], output)
+  }
+  self.save_file(IndexChange::Remove(file.path))
+}

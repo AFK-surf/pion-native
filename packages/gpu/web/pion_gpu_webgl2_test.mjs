@@ -13,7 +13,7 @@ const WAITS = new Set(["getError", "getShaderParameter", "getProgramParameter", 
   "checkFramebufferStatus", "readPixels", "getUniformLocation", "getUniformBlockIndex", "getActiveUniformBlockParameter"]);
 
 function fakeGl({ parallel = true } = {}) {
-  const s = { calls: [], live: new Set(), compiled: false, broken: null, lost: false, signaled: false, error: 0, refuse: null };
+  const s = { calls: [], live: new Set(), compiled: false, broken: null, lost: false, signaled: false, error: 0, refuse: null, fences: 0, passed: 0 };
   const consts = new Map();
   const make = (kind) => () => { const o = { kind }; s.live.add(o); return o; };
   const drop = (o) => s.live.delete(o);
@@ -33,8 +33,9 @@ function fakeGl({ parallel = true } = {}) {
     getProgramParameter: (_p, what) => (what === COMPLETION ? s.compiled : !s.broken),
     getShaderInfoLog: () => "nope", getProgramInfoLog: () => "no link",
     getUniformBlockIndex: () => 0, getActiveUniformBlockParameter: () => 16, getUniformLocation: () => ({}),
-    fenceSync: make("sync"),
-    getSyncParameter: () => (s.signaled ? gl.SIGNALED : gl.UNSIGNALED),
+    // (`s.passed`: the fences up to here are passed; `s.signaled`: all are)
+    fenceSync: () => { const o = { kind: "sync", n: ++s.fences }; s.live.add(o); return o; },
+    getSyncParameter: (f) => (s.signaled || f.n <= s.passed ? gl.SIGNALED : gl.UNSIGNALED),
   };
   const gl = new Proxy({}, {
     get(_t, name) {
@@ -321,6 +322,43 @@ const tests = {
       assert.equal(b.read(rtB), 0, t.takeErr());
       assert.equal(a.read(rtA), 0, t.takeErr());
     }
+  },
+  "a device that waits is told in time while another one draws every frame, and is not made to wait for it"() {
+    const t = open({ shared: true });
+    const other = t.fns.pion_gpu_device_new(t.err);
+    const b = kit(t, other);
+    const rtB = b.target();
+    const idle = (dev) => t.fns.pion_gpu_device_idle(dev, t.err);
+    for (const error of [0, t.gl.OUT_OF_MEMORY]) {
+      if (error) t.s.refuse = ["texStorage2D", error];
+      kit(t).texture();
+      assert.equal(idle(t.dev), 0);
+      assert.equal(pass(t, other, rtB), 0, t.takeErr()); // (the change of turn settles A's own calls)
+      if (!error) assert.equal(idle(t.dev), 0, "its own commands are not through yet");
+      t.s.calls.length = 0;
+      let said = 0;
+      for (let frame = 0; frame < 5 && said === 0; frame++) {
+        t.s.passed = t.s.fences;
+        assert.equal(pass(t, other, rtB), 0, t.takeErr());
+        said = idle(t.dev);
+      }
+      assert.equal(said, error ? E_OOM : 1, "told once its own fence is passed");
+      assert.deepEqual(waits(t.s.calls), [], "nobody waited for B's commands");
+      if (error) assert.match(t.takeErr(), /one of: texture upload$/);
+      // B's commands of the last frame are still on their way, and B is told so.
+      assert.equal(idle(other), 0);
+      assert.equal(idle(other), 0);
+      t.s.passed = t.s.fences;
+      assert.equal(idle(other), 1);
+      assert.equal(idle(t.dev), 1);
+    }
+    // Closing lets go of a fence nobody asks about any more.
+    kit(t).texture();
+    assert.equal(idle(t.dev), 0);
+    const syncs = () => kinds(t.s).filter((k) => k === "sync").length;
+    const before = syncs();
+    t.fns.pion_gpu_device_close(t.dev);
+    assert.equal(syncs(), before - 1);
   },
   "a float format refused at once is not blamed for what was sent before"() {
     const t = open();

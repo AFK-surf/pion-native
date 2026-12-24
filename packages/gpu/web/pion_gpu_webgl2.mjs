@@ -855,8 +855,6 @@ export function attachGpuBridge(rt, opts = {}) {
 
   // What one WebGL2 context has open: devices may share it.
   //   ext    KHR_parallel_shader_compile, whose COMPLETION_STATUS_KHR never waits for the compiler
-  //   dirty  commands were sent since `fence`
-  //   fence  a sync object the GPU process has not passed yet
   //   rtOk   float attachment formats known to make a complete framebuffer
   //   batch  what was sent since the last `getError` (`openBatch`), always one device's
   const PIPE_COMPILING = 1;
@@ -865,7 +863,7 @@ export function attachGpuBridge(rt, opts = {}) {
   function ctxState(gl) {
     let st = ctxStates.get(gl);
     if (!st) {
-      st = { ext: gl.getExtension("KHR_parallel_shader_compile"), dirty: false, fence: null, rtOk: new Set(), batch: null };
+      st = { ext: gl.getExtension("KHR_parallel_shader_compile"), rtOk: new Set(), batch: null };
       ctxStates.set(gl, st);
     }
     return st;
@@ -936,7 +934,7 @@ export function attachGpuBridge(rt, opts = {}) {
     const batch = openBatch(dev);
     batch.calls.add(what);
     if (made) batch.made.add(made);
-    ctxState(dev.gl).dirty = true;
+    dev.dirty = true;
     return PION_GPU_OK;
   }
 
@@ -1548,6 +1546,10 @@ export function attachGpuBridge(rt, opts = {}) {
         extCBF: ctx.extCBF,
         caps: ctx.caps,
         late: null,
+        // Commands were sent since `fence`, a sync object the GPU process has not passed yet. Each device has its own:
+        // one that draws every frame would otherwise put off for ever the answer to another that waits.
+        dirty: false,
+        fence: null,
       };
       const h = allocSlot(K_DEVICE, dev, 0);
       if (h < 0n) {
@@ -1576,6 +1578,8 @@ export function attachGpuBridge(rt, opts = {}) {
         }
       }
       freeSlot(di);
+      if (dev.fence && !dev.gl.isContextLost()) dev.gl.deleteSync(dev.fence);
+      dev.fence = null;
       if (!dev.shared && typeof opts.destroyContext === "function" && dev.gl) {
         opts.destroyContext(dev.gl);
       }
@@ -2114,22 +2118,22 @@ export function attachGpuBridge(rt, opts = {}) {
       const gl = dev.gl;
       if (gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
       if (dev.late) return takeLate(dev, errPtr);
-      const st = ctxState(gl);
-      if (st.fence) {
-        if (gl.getSyncParameter(st.fence, gl.SYNC_STATUS) !== gl.SIGNALED) return 0;
-        gl.deleteSync(st.fence);
-        st.fence = null;
-        if (!st.dirty) {
-          closeBatch(gl);
+      if (dev.fence) {
+        if (gl.getSyncParameter(dev.fence, gl.SYNC_STATUS) !== gl.SIGNALED) return 0;
+        gl.deleteSync(dev.fence);
+        dev.fence = null;
+        if (!dev.dirty) {
+          // (another device's batch is not through yet, and this device's was closed before it: `dev.late`)
+          if (ctxState(gl).batch?.dev === dev) closeBatch(gl);
           const rc = takeLate(dev, errPtr);
           return rc === PION_GPU_OK ? 1 : rc;
         }
       }
-      if (!st.dirty) return 1;
-      st.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      if (!dev.dirty) return 1;
+      dev.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
-      st.dirty = false;
-      return st.fence ? 0 : 1;
+      dev.dirty = false;
+      return dev.fence ? 0 : 1;
     },
 
     pion_gpu_pipeline_destroy(devH, pipeH) {

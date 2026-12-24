@@ -380,7 +380,8 @@ later call. Everything the bridge checks itself is still refused at once.
   `OutOfMemory`, instead of drawing it black. Objects from before, and those made again, are fine.
 - A caller that draws and neither reads back nor asks `is_idle` never learns of an error. Ask
   `is_idle` in such a loop.
-- Two devices that send by turns wait at each change of turn, as every call did before v0.10.
+- Two devices that send by turns wait at each change of turn, as every call did before v0.10. Asking
+  `is_idle` is no turn: it answers for the device's own commands, whatever the others send.
 
 ## Platforms
 

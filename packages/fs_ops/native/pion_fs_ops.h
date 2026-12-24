@@ -249,6 +249,42 @@ void *pion_fs_ops_expand_env(const char *s, int64_t len, int64_t *out_len, int32
 // A read-only directory or filesystem is PION_FS_OPS_E_PERMISSION.
 int32_t pion_fs_ops_probe_writable(const char *dir, int64_t dir_len);
 
+// ---- Recursive root-confined filesystem watcher --------------------------------------------
+// Watch event kinds in `pion_fs_ops_watch_poll` frames.
+#define PION_FS_OPS_WATCH_MODIFIED  0
+#define PION_FS_OPS_WATCH_CREATED   1
+#define PION_FS_OPS_WATCH_REMOVED   2
+#define PION_FS_OPS_WATCH_RENAMED   3
+#define PION_FS_OPS_WATCH_METADATA  4
+#define PION_FS_OPS_WATCH_OVERFLOW  5
+
+// `pion_fs_ops_watch_poll` returns a malloc'd frame (free with `pion_fs_ops_free`):
+//   0  u32 flags       (bit 0: overflow, bit 1: has_token)
+//   4  u32 token_len   (0 when !has_token)
+//   8  u32 event_count
+//   12 token_len bytes of next_token
+//   then `event_count` records, each:
+//     0  i32 kind (PION_FS_OPS_WATCH_*)
+//     4  i32 path_len
+//     8  path_len bytes of rel_path (unified `/` separator, relative to root), then one NUL
+#define PION_FS_OPS_WATCH_FRAME_HEADER 12
+#define PION_FS_OPS_WATCH_FLAG_OVERFLOW 1u
+#define PION_FS_OPS_WATCH_FLAG_TOKEN    2u
+
+// Opens a recursive watcher confined to directory `root` (no-follow: a symlink/reparse root is
+// PION_FS_OPS_E_SYMLINK_LOOP, a non-directory PION_FS_OPS_E_NOT_DIR). `since_token` may be NULL
+// with `since_token_len == 0`. Returns a handle (> 0) or a negative status.
+int64_t pion_fs_ops_watch_open(const char *root, int64_t root_len,
+                               const uint8_t *since_token, int64_t since_token_len);
+// Blocks up to `timeout_ms` (< 0: until event, wake or close; 0: non-blocking check) and returns
+// a malloc'd event batch frame (`*out_status == 0`), or NULL with `*out_status < 0`.
+void *pion_fs_ops_watch_poll(int64_t handle, int32_t timeout_ms, int64_t *out_len, int32_t *out_status);
+// Wakes a thread blocked in `pion_fs_ops_watch_poll` (thread-safe; returns 0 or BAD_HANDLE).
+int32_t pion_fs_ops_watch_wake(int64_t handle);
+// Idempotently closes a watcher, waking any blocked `poll` and draining in-flight calls before
+// releasing OS handles and background queues/threads. Returns 0 (or BAD_HANDLE for wrong kind).
+int32_t pion_fs_ops_watch_close(int64_t handle);
+
 // ---- Misc ------------------------------------------------------------------------------------
 int64_t pion_fs_ops_monotonic_ns(void);
 // Human-readable message for a status code (malloc'd, free with pion_fs_ops_free).

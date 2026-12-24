@@ -15,6 +15,7 @@ c_sources = ["native/pion_fs_ops.c"]
 
 [link.macos]
 c_sources = ["native/pion_fs_ops.c"]
+frameworks = ["CoreServices", "CoreFoundation"]
 
 [link.ios]
 c_sources = ["native/pion_fs_ops.c"]

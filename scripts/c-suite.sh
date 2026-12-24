@@ -119,6 +119,8 @@ else
 fi
 # keyring: `dlopen` (libsecret for legacy migration, loaded at run time) off Apple.
 KEYRING_FLAGS="-ldl"
+# fs_ops: CoreServices (FSEvents) + CoreFoundation on macOS.
+FS_OPS_FLAGS=""
 # netwatch: libresolv (system DNS servers) on macOS.
 NETWATCH_FLAGS=""
 SYSPROXY_FLAGS="-ldl"
@@ -131,6 +133,7 @@ GPU_FLAGS="-ldl -lm"
 if [ "$OS" = Darwin ]; then
   GPU_SRCS="pion_gpu_metal.m"
   GPU_FLAGS="-fobjc-arc -framework Metal -framework Foundation"
+  FS_OPS_FLAGS="-framework CoreServices -framework CoreFoundation"
   KEYRING_FLAGS="-framework Security -framework CoreFoundation"
   NETWATCH_FLAGS="-lresolv"
   SYSPROXY_FLAGS="-framework CFNetwork -framework CoreFoundation"
@@ -147,6 +150,7 @@ libs_for() {
     opus) echo "$OPUS_FLAGS -lm -lpthread" ;;
     zstd) echo "$ZSTD_FLAGS -lpthread" ;;
     keyring) echo "$KEYRING_FLAGS -lpthread" ;;
+    fs_ops) echo "$FS_OPS_FLAGS -lpthread" ;;
     netwatch) echo "$NETWATCH_FLAGS -lpthread" ;;
     sysproxy) echo "$SYSPROXY_FLAGS" ;;
     audio_loopback) echo "$AUDIO_LOOPBACK_FLAGS -lm -lpthread" ;;

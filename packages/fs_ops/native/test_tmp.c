@@ -18,10 +18,14 @@
 #include <windows.h>
 #include <direct.h>
 #else
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 #endif
+
+extern int32_t pion_fs_ops_watch_wake(int64_t handle);
 
 void *pion_fs_ops_test_tmp_dir(int64_t *out_len) {
     char buf[600];
@@ -122,4 +126,73 @@ void *pion_fs_ops_test_getenv(const char *name, int64_t *out_len) {
     memcpy(out, v, n + 1);
     if (out_len) *out_len = (int64_t)n;
     return out;
+}
+
+typedef struct wake_job {
+    int64_t handle;
+    int32_t delay_ms;
+#if defined(_WIN32)
+    HANDLE thr;
+#else
+    pthread_t thr;
+#endif
+} wake_job_t;
+
+#if defined(_WIN32)
+static DWORD WINAPI wake_job_run(LPVOID arg) {
+    wake_job_t *j = (wake_job_t *)arg;
+    if (j->delay_ms > 0) {
+        Sleep((DWORD)j->delay_ms);
+    }
+    (void)pion_fs_ops_watch_wake(j->handle);
+    return 0;
+}
+#else
+static void *wake_job_run(void *arg) {
+    wake_job_t *j = (wake_job_t *)arg;
+    if (j->delay_ms > 0) {
+        struct timespec ts;
+        ts.tv_sec = j->delay_ms / 1000;
+        ts.tv_nsec = (long)(j->delay_ms % 1000) * 1000000L;
+        nanosleep(&ts, NULL);
+    }
+    (void)pion_fs_ops_watch_wake(j->handle);
+    return NULL;
+}
+#endif
+
+void *pion_fs_ops_test_spawn_wake(int64_t handle, int32_t delay_ms) {
+    wake_job_t *j = (wake_job_t *)malloc(sizeof(*j));
+    if (j == NULL) {
+        return NULL;
+    }
+    j->handle = handle;
+    j->delay_ms = delay_ms;
+#if defined(_WIN32)
+    j->thr = CreateThread(NULL, 0, wake_job_run, j, 0, NULL);
+    if (j->thr == NULL) {
+        free(j);
+        return NULL;
+    }
+#else
+    if (pthread_create(&j->thr, NULL, wake_job_run, j) != 0) {
+        free(j);
+        return NULL;
+    }
+#endif
+    return j;
+}
+
+void pion_fs_ops_test_join_wake(void *job) {
+    if (job == NULL) {
+        return;
+    }
+    wake_job_t *j = (wake_job_t *)job;
+#if defined(_WIN32)
+    WaitForSingleObject(j->thr, INFINITE);
+    CloseHandle(j->thr);
+#else
+    pthread_join(j->thr, NULL);
+#endif
+    free(j);
 }

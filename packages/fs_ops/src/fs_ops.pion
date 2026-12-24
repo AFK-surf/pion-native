@@ -149,6 +149,15 @@ extern "C" fn pion_fs_ops_home_dir(out_len : Ptr, out_status : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_known_dir(which : Int, out_len : Ptr, out_status : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_expand_env(s : Ptr, len : Int64, out_len : Ptr, out_status : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_probe_writable(dir : Ptr, dir_len : Int64) -> Int
+extern "C" fn pion_fs_ops_watch_open(
+  root : Ptr,
+  root_len : Int64,
+  since_token : Ptr,
+  since_token_len : Int64,
+) -> Int64
+extern "C" fn pion_fs_ops_watch_poll(handle : Int64, timeout_ms : Int, out_len : Ptr, out_status : Ptr) -> Ptr
+extern "C" fn pion_fs_ops_watch_wake(handle : Int64) -> Int
+extern "C" fn pion_fs_ops_watch_close(handle : Int64) -> Int
 extern "C" fn pion_fs_ops_monotonic_ns() -> Int64
 extern "C" fn pion_fs_ops_strerror(code : Int, out_len : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_free(ptr : Ptr) -> Unit
@@ -1452,6 +1461,175 @@ pub fn probe_writable(dir : String) -> Result[Unit, FsError] {
   let rc = pion_fs_ops_probe_writable(str_data_ptr(dir), plen(dir))
   let _ = dir.length()
   status_unit(rc)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recursive root-confined filesystem watcher (FsWatch)
+// ---------------------------------------------------------------------------------------------
+
+/// Kind of filesystem change reported by `FsWatch::poll`.
+#derive(Eq)
+pub enum WatchEventKind {
+  Modified
+  Created
+  Removed
+  Renamed
+  Metadata
+  Overflow
+}
+
+/// One filesystem event under a watched root. `rel_path` uses `/` separators relative to the
+/// root (without a leading `/`); empty string denotes the root itself or a global overflow.
+#derive(Eq)
+pub struct WatchEvent {
+  pub rel_path : String
+  pub kind : WatchEventKind
+}
+
+/// One batch returned by `FsWatch::poll`.
+#derive(Eq)
+pub struct WatchBatch {
+  pub events : Array[WatchEvent]
+  pub overflow : Bool
+  pub next_token : Option[Bytes]
+}
+
+/// A cross-platform, root-confined recursive filesystem watcher (`inotify` on Linux/Android,
+/// `FSEvents` on macOS, `ReadDirectoryChangesW` on Windows). Copies share the same native
+/// handle; `wake` safely interrupts a blocking `poll` from another thread, and `close` is
+/// idempotent and drains in-flight calls before releasing OS resources.
+pub val struct FsWatch {
+  priv handle : Int64
+}
+
+fn watch_kind_from_int(k : Int) -> WatchEventKind {
+  if k == 0 {
+    WatchEventKind::Modified
+  } else if k == 1 {
+    WatchEventKind::Created
+  } else if k == 2 {
+    WatchEventKind::Removed
+  } else if k == 3 {
+    WatchEventKind::Renamed
+  } else if k == 4 {
+    WatchEventKind::Metadata
+  } else {
+    WatchEventKind::Overflow
+  }
+}
+
+fn decode_watch_batch(p : Ptr, n : Int64) -> Result[WatchBatch, FsError] {
+  let len = n.to_int()
+  if len < 12 {
+    pion_fs_ops_free(p)
+    return Err(FsError::InvalidInput)
+  }
+  let flags = ptr_read_i32(p, 0L)
+  let token_len = ptr_read_i32(p, 4L)
+  let count = ptr_read_i32(p, 8L)
+  if token_len < 0 || count < 0 || 12 + token_len > len {
+    pion_fs_ops_free(p)
+    return Err(FsError::InvalidInput)
+  }
+  let overflow = (flags & 1) != 0
+  let has_token = (flags & 2) != 0
+  let mut off = 12
+  let next_token = if has_token {
+    let tb = if token_len > 0 {
+      bytes_from_ptr(ptr_offset(p, off.to_int64()), token_len)
+    } else {
+      Bytes::new(0)
+    }
+    off = off + token_len
+    Some(tb)
+  } else {
+    off = off + token_len
+    None
+  }
+  let events : Array[WatchEvent] = []
+  let mut i = 0
+  while i < count {
+    if off + 8 > len {
+      pion_fs_ops_free(p)
+      return Err(FsError::InvalidInput)
+    }
+    let kind_i = ptr_read_i32(p, off.to_int64())
+    let path_len = ptr_read_i32(p, (off + 4).to_int64())
+    off = off + 8
+    if path_len < 0 || off + path_len + 1 > len {
+      pion_fs_ops_free(p)
+      return Err(FsError::InvalidInput)
+    }
+    let rel_path = if path_len > 0 {
+      let pb = bytes_from_ptr(ptr_offset(p, off.to_int64()), path_len)
+      let sb = StringBuilder::with_capacity(path_len)
+      sb.write_bytes(pb)
+      sb.to_string()
+    } else {
+      ""
+    }
+    off = off + path_len + 1
+    events.push(WatchEvent::{ rel_path, kind: watch_kind_from_int(kind_i) })
+    i = i + 1
+  }
+  pion_fs_ops_free(p)
+  Ok(WatchBatch::{ events, overflow, next_token })
+}
+
+/// Opens a recursive watcher rooted at `root`. `root` is opened no-follow (a symbolic link or
+/// reparse point is `SymlinkLoop`, a non-directory `NotDirectory`). When `since_token` is
+/// supplied, platforms with persistent journals (macOS `FSEvents`) resume from it and report
+/// `overflow = true` on volume mismatch or history loss; platforms without persistent journals
+/// (Linux `inotify`, Windows `ReadDirectoryChangesW`) report `overflow = true` on the first
+/// `poll` when a non-empty token is passed.
+pub fn FsWatch::open(root : String, since_token : Option[Bytes] = None) -> Result[FsWatch, FsError] {
+  let h = match since_token {
+    Some(tok) => {
+      let r = pion_fs_ops_watch_open(
+        str_data_ptr(root),
+        plen(root),
+        bytes_data_ptr(tok),
+        tok.length().to_int64(),
+      )
+      let _ = root.length() + tok.length()
+      r
+    }
+    None => {
+      let r = pion_fs_ops_watch_open(str_data_ptr(root), plen(root), ptr_null(), 0L)
+      let _ = root.length()
+      r
+    }
+  }
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(FsWatch::{ handle: h })
+}
+
+/// Blocks until filesystem events arrive, `wake` is called, or `timeout_ms` expires
+/// (`timeout_ms < 0`: wait indefinitely; `0`: non-blocking check). Returns `Err(BadHandle)`
+/// once the watcher has been closed.
+pub fn FsWatch::poll(self : FsWatch, timeout_ms : Int) -> Result[WatchBatch, FsError] {
+  let o = Outs::new()
+  let p = pion_fs_ops_watch_poll(self.handle, timeout_ms, o.len(), o.status())
+  let n = ptr_read_i64(o.p, 0L)
+  let st = ptr_read_i32(o.p, 16L)
+  ptr_free(o.p)
+  if ptr_is_null(p) {
+    return Err(error_from_status(if st < 0 { st } else { E_NOMEM }))
+  }
+  decode_watch_batch(p, n)
+}
+
+/// Wakes a thread blocked in `poll` (thread-safe; no-op if already closed).
+pub fn FsWatch::wake(self : FsWatch) -> Unit {
+  let _ = pion_fs_ops_watch_wake(self.handle)
+}
+
+/// Idempotently closes the watcher, waking any blocked `poll`, draining in-flight calls and
+/// releasing all OS handles and background threads/queues.
+pub fn FsWatch::close(self : FsWatch) -> Unit {
+  let _ = pion_fs_ops_watch_close(self.handle)
 }
 
 // ---------------------------------------------------------------------------------------------

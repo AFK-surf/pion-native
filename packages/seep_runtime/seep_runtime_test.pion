@@ -1098,6 +1098,13 @@ test "webdav scan item sort order and blob path helper" {
   expect(!is_seep_blob_object_path("mv/diff"), "mv/diff is not blob path")
 }
 
+test "http hop gives a dead connection up at once instead of after its timeout" (w : World) {
+  let dead = TransportConn::Plain(-1)
+  let (written, sent) = write_all_transport_counted(w, dead, "x".to_bytes(), 30000)
+  expect(written is Err(RuntimeError::Network("http write poll error")) && sent == 0, "write to a dead connection")
+  expect(read_chunk_transport(w, dead, 1, 30000) is Err(RuntimeError::Network("http poll error")), "read from a dead connection")
+}
+
 test "http hop zero-byte dead pooled fd does not inflate request_count or retry_count" (w : World) {
   let lfd = tcp_listen(w, "127.0.0.1", 0)
   expect(lfd >= 0, "listen dead-pool server")

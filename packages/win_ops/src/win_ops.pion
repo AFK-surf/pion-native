@@ -644,7 +644,7 @@ pub fn WinOpsError::to_string(self : WinOpsError) -> String {
 
 /// True on Windows, where the OS entry points do something.
 pub fn is_supported() -> Bool {
-  pion_win_ops_supported() == 1
+  unsafe { pion_win_ops_supported() } == 1
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -754,7 +754,7 @@ fn decode_signer(rec : Bytes, trust_status : Int64) -> Result[AuthenticodeSigner
     } else {
       let piece = rec.slice(start, end)
       // The bridge's own validator: UTF-8, no NUL.
-      let kind = pion_win_ops_check_text(bytes_data_ptr(piece), piece.length().to_int64(), 0, 1099511627776L)
+      let kind = unsafe { pion_win_ops_check_text(bytes_data_ptr(piece), piece.length().to_int64(), 0, 1099511627776L) }
       let _ = piece.length()
       if kind != 0 {
         return Err(bad)
@@ -797,12 +797,12 @@ pub fn verify_authenticode_with_options(
   path : String,
   opts : AuthenticodeOptions,
 ) -> Result[AuthenticodeSigner, WinOpsError] {
-  let outs = ptr_alloc(32L)
-  ptr_write_i64(outs, 0L, 0L)
-  ptr_write_i64(outs, 8L, 0L)
-  ptr_write_i64(outs, 16L, 0L)
-  ptr_write_i64(outs, 24L, 0L)
-  let p = pion_win_ops_verify_authenticode(
+  let outs = unsafe { ptr_alloc(32L) }
+  unsafe { ptr_write_i64(outs, 0L, 0L) }
+  unsafe { ptr_write_i64(outs, 8L, 0L) }
+  unsafe { ptr_write_i64(outs, 16L, 0L) }
+  unsafe { ptr_write_i64(outs, 24L, 0L) }
+  let p = unsafe { pion_win_ops_verify_authenticode(
     str_data_ptr(path),
     path.length().to_int64(),
     if opts.check_revocation { 1 } else { 0 },
@@ -810,18 +810,18 @@ pub fn verify_authenticode_with_options(
     outs,
     ptr_offset(outs, 8L),
     ptr_offset(outs, 16L),
-  )
+  ) }
   let _ = path.length()
-  let n = ptr_read_i64(outs, 0L)
-  let st = ptr_read_i32(outs, 8L)
-  let code = ptr_read_i64(outs, 16L)
-  let stage = ptr_read_i64(outs, 24L)
-  ptr_free(outs)
+  let n = unsafe { ptr_read_i64(outs, 0L) }
+  let st = unsafe { ptr_read_i32(outs, 8L) }
+  let code = unsafe { ptr_read_i64(outs, 16L) }
+  let stage = unsafe { ptr_read_i64(outs, 24L) }
+  unsafe { ptr_free(outs) }
   if ptr_is_null(p) {
     return Err(error_from(if st < 0 { st } else { E_OS }, code, stage, path))
   }
-  let rec = bytes_from_ptr(p, n.to_int())
-  pion_win_ops_free(p)
+  let rec = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { pion_win_ops_free(p) }
   decode_signer(rec, code)
 }
 
@@ -897,21 +897,21 @@ fn encode_args(args : Array[String]) -> Result[Bytes, WinOpsError] {
 /// `MAX_UTF16` UTF-16 code units. Pure: the same on every platform.
 pub fn quote_windows_args(args : Array[String]) -> Result[String, WinOpsError] {
   let blob = encode_args(args)?
-  let outs = ptr_alloc(24L)
-  ptr_write_i64(outs, 0L, 0L)
-  ptr_write_i64(outs, 8L, 0L)
-  ptr_write_i64(outs, 16L, 0L)
-  let p = pion_win_ops_quote_args(bytes_data_ptr(blob), blob.length().to_int64(), outs, ptr_offset(outs, 8L), ptr_offset(outs, 16L))
+  let outs = unsafe { ptr_alloc(24L) }
+  unsafe { ptr_write_i64(outs, 0L, 0L) }
+  unsafe { ptr_write_i64(outs, 8L, 0L) }
+  unsafe { ptr_write_i64(outs, 16L, 0L) }
+  let p = unsafe { pion_win_ops_quote_args(bytes_data_ptr(blob), blob.length().to_int64(), outs, ptr_offset(outs, 8L), ptr_offset(outs, 16L)) }
   let _ = blob.length()
-  let n = ptr_read_i64(outs, 0L)
-  let st = ptr_read_i32(outs, 8L)
-  let reason = ptr_read_i64(outs, 16L)
-  ptr_free(outs)
+  let n = unsafe { ptr_read_i64(outs, 0L) }
+  let st = unsafe { ptr_read_i32(outs, 8L) }
+  let reason = unsafe { ptr_read_i64(outs, 16L) }
+  unsafe { ptr_free(outs) }
   if ptr_is_null(p) {
     return Err(error_from(if st < 0 { st } else { E_OS }, reason, 0L, ""))
   }
-  let b = bytes_from_ptr(p, n.to_int())
-  pion_win_ops_free(p)
+  let b = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { pion_win_ops_free(p) }
   let sb = StringBuilder::with_capacity(b.length())
   sb.write_bytes(b)
   Ok(sb.to_string())
@@ -935,10 +935,10 @@ pub fn run_elevated_with_options(
 ) -> Result[Int, WinOpsError] {
   let blob = encode_args(args)?
   let dir = opts.working_dir
-  let outs = ptr_alloc(16L)
-  ptr_write_i64(outs, 0L, 0L)
-  ptr_write_i64(outs, 8L, 0L)
-  let st = pion_win_ops_run_elevated(
+  let outs = unsafe { ptr_alloc(16L) }
+  unsafe { ptr_write_i64(outs, 0L, 0L) }
+  unsafe { ptr_write_i64(outs, 8L, 0L) }
+  let st = unsafe { pion_win_ops_run_elevated(
     str_data_ptr(exe_path),
     exe_path.length().to_int64(),
     bytes_data_ptr(blob),
@@ -948,11 +948,11 @@ pub fn run_elevated_with_options(
     opts.timeout_ms,
     if opts.show_window { 1 } else { 0 },
     outs,
-  )
+  ) }
   let _ = exe_path.length() + blob.length() + dir.length()
-  let code = ptr_read_i64(outs, 0L)
-  let stage = ptr_read_i64(outs, 8L)
-  ptr_free(outs)
+  let code = unsafe { ptr_read_i64(outs, 0L) }
+  let stage = unsafe { ptr_read_i64(outs, 8L) }
+  unsafe { ptr_free(outs) }
   if st == 0 {
     return Ok(code.to_int())
   }
@@ -974,10 +974,10 @@ pub fn run_elevated_raw_with_options(
   opts : ElevateOptions,
 ) -> Result[Int, WinOpsError] {
   let dir = opts.working_dir
-  let outs = ptr_alloc(16L)
-  ptr_write_i64(outs, 0L, 0L)
-  ptr_write_i64(outs, 8L, 0L)
-  let st = pion_win_ops_run_elevated_raw(
+  let outs = unsafe { ptr_alloc(16L) }
+  unsafe { ptr_write_i64(outs, 0L, 0L) }
+  unsafe { ptr_write_i64(outs, 8L, 0L) }
+  let st = unsafe { pion_win_ops_run_elevated_raw(
     str_data_ptr(exe_path),
     exe_path.length().to_int64(),
     str_data_ptr(parameters),
@@ -987,11 +987,11 @@ pub fn run_elevated_raw_with_options(
     opts.timeout_ms,
     if opts.show_window { 1 } else { 0 },
     outs,
-  )
+  ) }
   let _ = exe_path.length() + parameters.length() + dir.length()
-  let code = ptr_read_i64(outs, 0L)
-  let stage = ptr_read_i64(outs, 8L)
-  ptr_free(outs)
+  let code = unsafe { ptr_read_i64(outs, 0L) }
+  let stage = unsafe { ptr_read_i64(outs, 8L) }
+  unsafe { ptr_free(outs) }
   if st == 0 {
     return Ok(code.to_int())
   }
@@ -1004,14 +1004,14 @@ pub fn run_elevated_raw_with_options(
 
 // Two `Int64` outputs (`out[0]` = value / code / reason, `out[1]` = stage), zeroed.
 fn outs2() -> Ptr {
-  let outs = ptr_alloc(16L)
-  ptr_write_i64(outs, 0L, 0L)
-  ptr_write_i64(outs, 8L, 0L)
+  let outs = unsafe { ptr_alloc(16L) }
+  unsafe { ptr_write_i64(outs, 0L, 0L) }
+  unsafe { ptr_write_i64(outs, 8L, 0L) }
   outs
 }
 
 // Reads and frees `outs2`: (value / code, stage).
-fn take2(outs : Ptr) -> (Int64, Int64) {
+unsafe fn take2(outs : Ptr) -> (Int64, Int64) {
   let a = ptr_read_i64(outs, 0L)
   let b = ptr_read_i64(outs, 8L)
   ptr_free(outs)
@@ -1032,17 +1032,21 @@ fn bytes_text(b : Bytes) -> String {
   sb.to_string()
 }
 
-// A malloc'd UTF-8 string returned with `(out_len, out_status, out[2])`.
-fn string_call(
-  call : (Ptr, Ptr, Ptr) -> Ptr,
-  what : String,
-) -> Result[String, WinOpsError] {
+// Scratch `(out_len, out_status, out[2])` for a malloc'd UTF-8 string result.
+unsafe fn alloc_string_outs() -> Ptr {
   let outs = ptr_alloc(32L)
   ptr_write_i64(outs, 0L, 0L)
   ptr_write_i64(outs, 8L, 0L)
   ptr_write_i64(outs, 16L, 0L)
   ptr_write_i64(outs, 24L, 0L)
-  let p = call(outs, ptr_offset(outs, 8L), ptr_offset(outs, 16L))
+  outs
+}
+
+unsafe fn finish_string_call(
+  outs : Ptr,
+  p : Ptr,
+  what : String,
+) -> Result[String, WinOpsError] {
   let n = ptr_read_i64(outs, 0L)
   let st = ptr_read_i32(outs, 8L)
   let code = ptr_read_i64(outs, 16L)
@@ -1064,8 +1068,8 @@ fn string_call(
 /// token of a member of Administrators; a filtered UAC token answers false).
 pub fn is_admin() -> Result[Bool, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_is_admin(outs)
-  let (v, stage) = take2(outs)
+  let st = unsafe { pion_win_ops_is_admin(outs) }
+  let (v, stage) = unsafe { take2(outs) }
   if st != 0 {
     return Err(error_from(st, v, stage, ""))
   }
@@ -1131,7 +1135,11 @@ fn folder_name(folder : KnownFolder) -> String {
 /// trailing separator). `Err(NotFound(name))` when Windows reports it missing.
 pub fn known_folder(folder : KnownFolder) -> Result[String, WinOpsError] {
   let code = folder_code(folder)
-  string_call(fn(len : Ptr, st : Ptr, out : Ptr) -> Ptr { pion_win_ops_known_folder(code, len, st, out) }, folder_name(folder))
+  unsafe {
+    let outs = alloc_string_outs()
+    let p = pion_win_ops_known_folder(code, outs, ptr_offset(outs, 8L), ptr_offset(outs, 16L))
+    finish_string_call(outs, p, folder_name(folder))
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1158,9 +1166,9 @@ pub struct NamedMutex {
 /// picks the namespace (`Local\\` by default). Off Windows `Err(Unsupported)` once `name` is valid.
 pub fn NamedMutex::try_acquire(name : String) -> Result[Option[NamedMutex], WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_mutex_try_acquire(str_data_ptr(name), name.length().to_int64(), outs)
+  let st = unsafe { pion_win_ops_mutex_try_acquire(str_data_ptr(name), name.length().to_int64(), outs) }
   let _ = name.length()
-  let (v, stage) = take2(outs)
+  let (v, stage) = unsafe { take2(outs) }
   if st != 0 {
     return Err(error_from(st, v, stage, name))
   }
@@ -1176,8 +1184,8 @@ pub fn NamedMutex::try_acquire(name : String) -> Result[Option[NamedMutex], WinO
 /// thread (nothing changes: the owner can still release it).
 pub fn NamedMutex::release(self : NamedMutex) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_mutex_release(self.handle, outs)
-  let (code, stage) = take2(outs)
+  let st = unsafe { pion_win_ops_mutex_release(self.handle, outs) }
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, "")
 }
 
@@ -1221,15 +1229,15 @@ fn policy_code(policy : AdminAclPolicy) -> Int {
 /// is checked, not its ancestors. Off Windows `Err(Unsupported)` once `path` is valid.
 pub fn verify_path_security(path : String, require_dir : Bool, policy : AdminAclPolicy) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_verify_path_security(
+  let st = unsafe { pion_win_ops_verify_path_security(
     str_data_ptr(path),
     path.length().to_int64(),
     if require_dir { 1 } else { 0 },
     policy_code(policy),
     outs,
-  )
+  ) }
   let _ = path.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, path)
 }
 
@@ -1250,9 +1258,9 @@ pub fn verify_admin_only_dir(path : String) -> Result[Unit, WinOpsError] {
 /// (setting that owner otherwise fails with `OsError`).
 pub fn ensure_admin_only_dir(path : String) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_ensure_admin_only_dir(str_data_ptr(path), path.length().to_int64(), outs)
+  let st = unsafe { pion_win_ops_ensure_admin_only_dir(str_data_ptr(path), path.length().to_int64(), outs) }
   let _ = path.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, path)
 }
 
@@ -1270,7 +1278,7 @@ pub fn move_file_ex(src : String, dst : String, replace_existing : Bool, delay_u
     return Err(WinOpsError::InvalidInput("dst \"\" (delete at reboot) cannot be combined with replace_existing"))
   }
   let outs = outs2()
-  let st = pion_win_ops_move_file_ex(
+  let st = unsafe { pion_win_ops_move_file_ex(
     str_data_ptr(src),
     src.length().to_int64(),
     str_data_ptr(dst),
@@ -1278,9 +1286,9 @@ pub fn move_file_ex(src : String, dst : String, replace_existing : Bool, delay_u
     if replace_existing { 1 } else { 0 },
     if delay_until_reboot { 1 } else { 0 },
     outs,
-  )
+  ) }
   let _ = src.length() + dst.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, src)
 }
 
@@ -1328,21 +1336,20 @@ fn reg_what(hive : RegHive, subkey : String, name : String) -> String {
 /// 32-bit WOW64 process the 32-bit view; no `KEY_WOW64_*` view is selected explicitly).
 pub fn reg_get_string(hive : RegHive, subkey : String, name : String) -> Result[String, WinOpsError] {
   let h = hive_code(hive)
-  let r = string_call(
-    fn(len : Ptr, st : Ptr, out : Ptr) -> Ptr {
-      pion_win_ops_reg_get_string(
-        h,
-        str_data_ptr(subkey),
-        subkey.length().to_int64(),
-        str_data_ptr(name),
-        name.length().to_int64(),
-        len,
-        st,
-        out,
-      )
-    },
-    reg_what(hive, subkey, name),
-  )
+  let r = unsafe {
+    let outs = alloc_string_outs()
+    let p = pion_win_ops_reg_get_string(
+      h,
+      str_data_ptr(subkey),
+      subkey.length().to_int64(),
+      str_data_ptr(name),
+      name.length().to_int64(),
+      outs,
+      ptr_offset(outs, 8L),
+      ptr_offset(outs, 16L),
+    )
+    finish_string_call(outs, p, reg_what(hive, subkey, name))
+  }
   let _ = subkey.length() + name.length()
   r
 }
@@ -1351,7 +1358,7 @@ pub fn reg_get_string(hive : RegHive, subkey : String, name : String) -> Result[
 /// writes the default value. `value` may be empty, at most `MAX_REG_STRING` UTF-16 code units.
 pub fn reg_set_string(hive : RegHive, subkey : String, name : String, value : String) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_reg_set_string(
+  let st = unsafe { pion_win_ops_reg_set_string(
     hive_code(hive),
     str_data_ptr(subkey),
     subkey.length().to_int64(),
@@ -1360,9 +1367,9 @@ pub fn reg_set_string(hive : RegHive, subkey : String, name : String, value : St
     str_data_ptr(value),
     value.length().to_int64(),
     outs,
-  )
+  ) }
   let _ = subkey.length() + name.length() + value.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, reg_what(hive, subkey, name))
 }
 
@@ -1370,16 +1377,16 @@ pub fn reg_set_string(hive : RegHive, subkey : String, name : String, value : St
 /// `Err(OsError(13, ..))`; a missing key or value `Err(NotFound(..))`.
 pub fn reg_get_dword(hive : RegHive, subkey : String, name : String) -> Result[Int64, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_reg_get_dword(
+  let st = unsafe { pion_win_ops_reg_get_dword(
     hive_code(hive),
     str_data_ptr(subkey),
     subkey.length().to_int64(),
     str_data_ptr(name),
     name.length().to_int64(),
     outs,
-  )
+  ) }
   let _ = subkey.length() + name.length()
-  let (v, stage) = take2(outs)
+  let (v, stage) = unsafe { take2(outs) }
   if st != 0 {
     return Err(error_from(st, v, stage, reg_what(hive, subkey, name)))
   }
@@ -1392,7 +1399,7 @@ pub fn reg_set_dword(hive : RegHive, subkey : String, name : String, value : Int
     return Err(WinOpsError::InvalidInput("value must be in 0..=0xFFFFFFFF"))
   }
   let outs = outs2()
-  let st = pion_win_ops_reg_set_dword(
+  let st = unsafe { pion_win_ops_reg_set_dword(
     hive_code(hive),
     str_data_ptr(subkey),
     subkey.length().to_int64(),
@@ -1400,9 +1407,9 @@ pub fn reg_set_dword(hive : RegHive, subkey : String, name : String, value : Int
     name.length().to_int64(),
     value,
     outs,
-  )
+  ) }
   let _ = subkey.length() + name.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, reg_what(hive, subkey, name))
 }
 
@@ -1410,16 +1417,16 @@ pub fn reg_set_dword(hive : RegHive, subkey : String, name : String, value : Int
 /// key or value does not exist.
 pub fn reg_delete_value(hive : RegHive, subkey : String, name : String) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_reg_delete_value(
+  let st = unsafe { pion_win_ops_reg_delete_value(
     hive_code(hive),
     str_data_ptr(subkey),
     subkey.length().to_int64(),
     str_data_ptr(name),
     name.length().to_int64(),
     outs,
-  )
+  ) }
   let _ = subkey.length() + name.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, reg_what(hive, subkey, name))
 }
 
@@ -1428,9 +1435,9 @@ pub fn reg_delete_value(hive : RegHive, subkey : String, name : String) -> Resul
 /// deleted. `Err(NotFound(..))` when it does not exist.
 pub fn reg_delete_tree(hive : RegHive, subkey : String) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_reg_delete_tree(hive_code(hive), str_data_ptr(subkey), subkey.length().to_int64(), outs)
+  let st = unsafe { pion_win_ops_reg_delete_tree(hive_code(hive), str_data_ptr(subkey), subkey.length().to_int64(), outs) }
   let _ = subkey.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, hive_name(hive) + "\\" + subkey)
 }
 
@@ -1438,8 +1445,8 @@ pub fn reg_delete_tree(hive : RegHive, subkey : String) -> Result[Unit, WinOpsEr
 /// SHCNF_IDLIST, NULL, NULL)`), e.g. after writing a `ProgId` / extension key.
 pub fn shell_notify_assoc_changed() -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_shell_notify_assoc_changed(outs)
-  let (code, stage) = take2(outs)
+  let st = unsafe { pion_win_ops_shell_notify_assoc_changed(outs) }
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, "")
 }
 
@@ -1457,8 +1464,8 @@ pub fn wait_pid_exit_code(pid : Int, timeout_ms : Int64) -> Result[Option[Int], 
     return Err(WinOpsError::InvalidInput("pid must be positive"))
   }
   let outs = outs2()
-  let st = pion_win_ops_wait_pid_exit_code(pid, timeout_ms, outs)
-  let (code, stage) = take2(outs)
+  let st = unsafe { pion_win_ops_wait_pid_exit_code(pid, timeout_ms, outs) }
+  let (code, stage) = unsafe { take2(outs) }
   if st == 0 {
     return Ok(Some(code.to_int()))
   }
@@ -1475,7 +1482,11 @@ pub fn wait_pid_exit_code(pid : Int, timeout_ms : Int64) -> Result[Option[Int], 
 /// This process's command line exactly as Windows holds it (`GetCommandLineW()`, strict UTF-16 to
 /// UTF-8, never truncated), before any splitting into arguments. Off Windows `Err(Unsupported)`.
 pub fn raw_command_line() -> Result[String, WinOpsError] {
-  string_call(fn(len : Ptr, st : Ptr, out : Ptr) -> Ptr { pion_win_ops_raw_command_line(len, st, out) }, "")
+  unsafe {
+    let outs = alloc_string_outs()
+    let p = pion_win_ops_raw_command_line(outs, ptr_offset(outs, 8L), ptr_offset(outs, 16L))
+    finish_string_call(outs, p, "")
+  }
 }
 
 /// Starts `exe` with the command line `cmdline` exactly as given (`CreateProcessW(exe, cmdline,
@@ -1489,23 +1500,23 @@ pub fn raw_command_line() -> Result[String, WinOpsError] {
 /// running). `Err(NotFound(exe))` when the program does not exist. Off Windows `Err(Unsupported)`
 /// once the arguments are valid.
 pub fn spawn_raw_cmdline(exe : String, cmdline : String, wait_ms : Int64) -> Result[(Int, Option[Int]), WinOpsError] {
-  let outs = ptr_alloc(24L)
-  ptr_write_i64(outs, 0L, 0L)
-  ptr_write_i64(outs, 8L, 0L)
-  ptr_write_i64(outs, 16L, 0L)
-  let st = pion_win_ops_spawn_raw_cmdline(
+  let outs = unsafe { ptr_alloc(24L) }
+  unsafe { ptr_write_i64(outs, 0L, 0L) }
+  unsafe { ptr_write_i64(outs, 8L, 0L) }
+  unsafe { ptr_write_i64(outs, 16L, 0L) }
+  let st = unsafe { pion_win_ops_spawn_raw_cmdline(
     str_data_ptr(exe),
     exe.length().to_int64(),
     str_data_ptr(cmdline),
     cmdline.length().to_int64(),
     wait_ms,
     outs,
-  )
+  ) }
   let _ = exe.length() + cmdline.length()
-  let a = ptr_read_i64(outs, 0L)
-  let b = ptr_read_i64(outs, 8L)
-  let c = ptr_read_i64(outs, 16L)
-  ptr_free(outs)
+  let a = unsafe { ptr_read_i64(outs, 0L) }
+  let b = unsafe { ptr_read_i64(outs, 8L) }
+  let c = unsafe { ptr_read_i64(outs, 16L) }
+  unsafe { ptr_free(outs) }
   if st != 0 {
     return Err(error_from(st, a, b, exe))
   }
@@ -1564,7 +1575,7 @@ fn decode_shortcut(rec : Bytes) -> Result[ShortcutInfo, WinOpsError] {
       icon = (if v >= 0x80000000L { v - 0x100000000L } else { v }).to_int()
     } else {
       let piece = rec.slice(start, end)
-      let kind = pion_win_ops_check_text(bytes_data_ptr(piece), piece.length().to_int64(), 0, MAX_UTF16.to_int64())
+      let kind = unsafe { pion_win_ops_check_text(bytes_data_ptr(piece), piece.length().to_int64(), 0, MAX_UTF16.to_int64()) }
       let _ = piece.length()
       if kind != 0 {
         return Err(bad)
@@ -1606,7 +1617,7 @@ pub fn create_shortcut(
   description : String,
 ) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_create_shortcut(
+  let st = unsafe { pion_win_ops_create_shortcut(
     str_data_ptr(lnk_path),
     lnk_path.length().to_int64(),
     str_data_ptr(target),
@@ -1623,10 +1634,10 @@ pub fn create_shortcut(
     str_data_ptr(description),
     description.length().to_int64(),
     outs,
-  )
+  ) }
   let _ = lnk_path.length() + target.length() + work_dir.length() + args.length() + icon_path.length() +
   app_user_model_id.length() + description.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, lnk_path)
 }
 
@@ -1637,29 +1648,29 @@ pub fn create_shortcut(
 /// `create_shortcut`. `Err(NotFound(lnk_path))` when it does not exist.
 /// Off Windows `Err(Unsupported)` once `lnk_path` is valid.
 pub fn read_shortcut(lnk_path : String) -> Result[ShortcutInfo, WinOpsError] {
-  let outs = ptr_alloc(32L)
-  ptr_write_i64(outs, 0L, 0L)
-  ptr_write_i64(outs, 8L, 0L)
-  ptr_write_i64(outs, 16L, 0L)
-  ptr_write_i64(outs, 24L, 0L)
-  let p = pion_win_ops_read_shortcut(
+  let outs = unsafe { ptr_alloc(32L) }
+  unsafe { ptr_write_i64(outs, 0L, 0L) }
+  unsafe { ptr_write_i64(outs, 8L, 0L) }
+  unsafe { ptr_write_i64(outs, 16L, 0L) }
+  unsafe { ptr_write_i64(outs, 24L, 0L) }
+  let p = unsafe { pion_win_ops_read_shortcut(
     str_data_ptr(lnk_path),
     lnk_path.length().to_int64(),
     outs,
     ptr_offset(outs, 8L),
     ptr_offset(outs, 16L),
-  )
+  ) }
   let _ = lnk_path.length()
-  let n = ptr_read_i64(outs, 0L)
-  let st = ptr_read_i32(outs, 8L)
-  let code = ptr_read_i64(outs, 16L)
-  let stage = ptr_read_i64(outs, 24L)
-  ptr_free(outs)
+  let n = unsafe { ptr_read_i64(outs, 0L) }
+  let st = unsafe { ptr_read_i32(outs, 8L) }
+  let code = unsafe { ptr_read_i64(outs, 16L) }
+  let stage = unsafe { ptr_read_i64(outs, 24L) }
+  unsafe { ptr_free(outs) }
   if ptr_is_null(p) {
     return Err(error_from(if st < 0 { st } else { E_OS }, code, stage, lnk_path))
   }
-  let rec = bytes_from_ptr(p, n.to_int())
-  pion_win_ops_free(p)
+  let rec = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { pion_win_ops_free(p) }
   decode_shortcut(rec)
 }
 
@@ -1673,9 +1684,9 @@ pub fn read_shortcut(lnk_path : String) -> Result[ShortcutInfo, WinOpsError] {
 /// `OsError(result, ..)`. Off Windows `Err(Unsupported)` once `target` is valid.
 pub fn shell_open(target : String) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_shell_open(str_data_ptr(target), target.length().to_int64(), outs)
+  let st = unsafe { pion_win_ops_shell_open(str_data_ptr(target), target.length().to_int64(), outs) }
   let _ = target.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, target)
 }
 
@@ -1684,9 +1695,9 @@ pub fn shell_open(target : String) -> Result[Unit, WinOpsError] {
 /// both are valid.
 pub fn message_box_error(title : String, body : String) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_message_box_error(str_data_ptr(title), title.length().to_int64(), str_data_ptr(body), body.length().to_int64(), outs)
+  let st = unsafe { pion_win_ops_message_box_error(str_data_ptr(title), title.length().to_int64(), str_data_ptr(body), body.length().to_int64(), outs) }
   let _ = title.length() + body.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, "")
 }
 
@@ -1696,15 +1707,19 @@ pub fn message_box_error(title : String, body : String) -> Result[Unit, WinOpsEr
 /// Off Windows `Err(Unsupported)`.
 pub fn set_default_dll_directories_system32() -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_set_default_dll_directories_system32(outs)
-  let (code, stage) = take2(outs)
+  let st = unsafe { pion_win_ops_set_default_dll_directories_system32(outs) }
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, "")
 }
 
 /// The Windows system directory (`GetSystemDirectoryW`, e.g. `C:\Windows\system32`; no trailing
 /// separator). Off Windows `Err(Unsupported)`.
 pub fn system_directory() -> Result[String, WinOpsError] {
-  string_call(fn(len : Ptr, st : Ptr, out : Ptr) -> Ptr { pion_win_ops_system_directory(len, st, out) }, "")
+  unsafe {
+    let outs = alloc_string_outs()
+    let p = pion_win_ops_system_directory(outs, ptr_offset(outs, 8L), ptr_offset(outs, 16L))
+    finish_string_call(outs, p, "")
+  }
 }
 
 // Windows service control and hosting (v0.4).
@@ -1732,9 +1747,9 @@ pub let SERVICE_PAUSED : Int = 7
 /// Create a managed parent if missing, then check its security through one directory handle.
 pub fn ensure_managed_parent_dir(path : String) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_ensure_managed_parent_dir(str_data_ptr(path), path.length().to_int64(), outs)
+  let st = unsafe { pion_win_ops_ensure_managed_parent_dir(str_data_ptr(path), path.length().to_int64(), outs) }
   let _ = path.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, path)
 }
 
@@ -1752,25 +1767,25 @@ pub val struct ServiceConfig {
 /// the complete command line, including any required quotes around the executable path.
 pub fn service_install_or_update(cfg : ServiceConfig) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_service_install_or_update(
+  let st = unsafe { pion_win_ops_service_install_or_update(
     str_data_ptr(cfg.name), cfg.name.length().to_int64(),
     str_data_ptr(cfg.display_name), cfg.display_name.length().to_int64(),
     str_data_ptr(cfg.description), cfg.description.length().to_int64(),
     str_data_ptr(cfg.bin_path), cfg.bin_path.length().to_int64(),
     str_data_ptr(cfg.dacl_sddl), cfg.dacl_sddl.length().to_int64(),
     if cfg.demand_start { 1 } else { 0 }, outs,
-  )
+  ) }
   let _ = cfg.name.length() + cfg.display_name.length() + cfg.description.length() + cfg.bin_path.length() + cfg.dacl_sddl.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, cfg.name)
 }
 
 /// Request stop, wait up to stop_timeout_ms (negative waits indefinitely), then mark for deletion.
 pub fn service_delete(name : String, stop_timeout_ms : Int64) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_service_delete(str_data_ptr(name), name.length().to_int64(), stop_timeout_ms, outs)
+  let st = unsafe { pion_win_ops_service_delete(str_data_ptr(name), name.length().to_int64(), stop_timeout_ms, outs) }
   let _ = name.length()
-  let (code, stage) = take2(outs)
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, name)
 }
 
@@ -1783,24 +1798,24 @@ pub struct ServiceWaitResult {
 }
 
 fn service_status(name : String, start : Bool, timeout : Int64) -> Result[ServiceWaitResult, WinOpsError] {
-  let outs = ptr_alloc(32L)
+  let outs = unsafe { ptr_alloc(32L) }
   let st = if start {
-    pion_win_ops_service_start_and_wait(str_data_ptr(name), name.length().to_int64(), timeout, outs)
+    unsafe { pion_win_ops_service_start_and_wait(str_data_ptr(name), name.length().to_int64(), timeout, outs) }
   } else {
-    pion_win_ops_service_query_status(str_data_ptr(name), name.length().to_int64(), outs)
+    unsafe { pion_win_ops_service_query_status(str_data_ptr(name), name.length().to_int64(), outs) }
   }
   let _ = name.length()
   if st != 0 {
-    let (code, stage) = take2(outs)
+    let (code, stage) = unsafe { take2(outs) }
     return Err(error_from(st, code, stage, name))
   }
   let value = ServiceWaitResult::{
-    state: ptr_read_i64(outs, 0L).to_int(),
-    win32_exit_code: ptr_read_i64(outs, 8L).to_int(),
-    service_exit_code: ptr_read_i64(outs, 16L).to_int(),
-    completed: ptr_read_i64(outs, 24L) != 0L,
+    state: unsafe { ptr_read_i64(outs, 0L) }.to_int(),
+    win32_exit_code: unsafe { ptr_read_i64(outs, 8L) }.to_int(),
+    service_exit_code: unsafe { ptr_read_i64(outs, 16L) }.to_int(),
+    completed: unsafe { ptr_read_i64(outs, 24L) } != 0L,
   }
-  ptr_free(outs)
+  unsafe { ptr_free(outs) }
   Ok(value)
 }
 
@@ -1822,9 +1837,9 @@ pub struct ServiceSession {
 /// Start the process's sole native SCM dispatcher. Call finish once after work ends.
 pub fn ServiceSession::start(name : String) -> Result[ServiceSession, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_service_session_start(str_data_ptr(name), name.length().to_int64(), outs)
+  let st = unsafe { pion_win_ops_service_session_start(str_data_ptr(name), name.length().to_int64(), outs) }
   let _ = name.length()
-  let (v, stage) = take2(outs)
+  let (v, stage) = unsafe { take2(outs) }
   if st != 0 {
     return Err(error_from(st, v, stage, name))
   }
@@ -1833,13 +1848,13 @@ pub fn ServiceSession::start(name : String) -> Result[ServiceSession, WinOpsErro
 
 /// True after STOP or SHUTDOWN while the session is live.
 pub fn ServiceSession::stop_requested(self : ServiceSession) -> Bool {
-  pion_win_ops_service_session_stop_requested(self.handle) != 0
+  unsafe { pion_win_ops_service_session_stop_requested(self.handle) } != 0
 }
 
 /// Drain readers, report the exit code and join the native dispatcher.
 pub fn ServiceSession::finish(self : ServiceSession, service_exit_code : Int) -> Result[Unit, WinOpsError] {
   let outs = outs2()
-  let st = pion_win_ops_service_session_finish(self.handle, service_exit_code, outs)
-  let (code, stage) = take2(outs)
+  let st = unsafe { pion_win_ops_service_session_finish(self.handle, service_exit_code, outs) }
+  let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, "")
 }

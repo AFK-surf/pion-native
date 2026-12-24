@@ -30,13 +30,13 @@ fn expect_err[T](r : Result[T, LoopbackError], want : LoopbackError, what : Stri
 }
 
 fn f32_at(b : Bytes, i : Int) -> Double {
-  let v = ptr_read_f32(bytes_data_ptr(b), (4 * i).to_int64())
+  let v = unsafe { ptr_read_f32(bytes_data_ptr(b), (4 * i).to_int64()) }
   let _ = b.length()
   v
 }
 
 fn set_f32(b : Bytes, i : Int, v : Double) -> Unit {
-  ptr_write_f32(bytes_data_ptr(b), (4 * i).to_int64(), v)
+  unsafe { ptr_write_f32(bytes_data_ptr(b), (4 * i).to_int64(), v) }
   let _ = b.length()
 }
 
@@ -292,7 +292,7 @@ fn put_i16(b : Bytes, i : Int, v : Int) -> Unit {
 }
 
 fn put_i32(b : Bytes, i : Int, v : Int) -> Unit {
-  ptr_write_i32(bytes_data_ptr(b), (4 * i).to_int64(), v)
+  unsafe { ptr_write_i32(bytes_data_ptr(b), (4 * i).to_int64(), v) }
   let _ = b.length()
 }
 

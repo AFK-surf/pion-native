@@ -183,12 +183,12 @@ test "watch cross-thread wake interrupts blocking poll cleanly" {
   expect(!b0.overflow, "pre-wake should not overflow")
 
   // 2. Cross-thread wake while poll is blocking.
-  let job = pion_fs_ops_test_spawn_wake(w.handle, 60)
+  let job = unsafe { pion_fs_ops_test_spawn_wake(w.handle, 60) }
   expect(!ptr_is_null(job), "spawn wake thread")
   let t1 = monotonic_ns()
   let _ = ok_or_panic(w.poll(5000), "blocking poll woken from another thread")
   let elapsed1_ms = (monotonic_ns() - t1) / 1000000L
-  pion_fs_ops_test_join_wake(job)
+  unsafe { pion_fs_ops_test_join_wake(job) }
   expect(elapsed1_ms < 2000L, "cross-thread wake should interrupt 5000ms poll")
 
   w.close()

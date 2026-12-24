@@ -137,19 +137,19 @@ pub fn TcpError::os_code(self : TcpError) -> Option[Int] {
 
 /// Human-readable description (OS errors include the system message).
 pub fn TcpError::message(self : TcpError) -> String {
-  let out_len = ptr_alloc(8L)
-  ptr_write_i64(out_len, 0L, 0L)
-  let p = pion_tcpio_strerror(self.status(), out_len)
-  let n = ptr_read_i64(out_len, 0L)
-  ptr_free(out_len)
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_tcpio_strerror(self.status(), out_len) }
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
   if ptr_is_null(p) || n <= 0L {
     if !ptr_is_null(p) {
-      pion_tcpio_free(p)
+      unsafe { pion_tcpio_free(p) }
     }
     return "tcp error"
   }
-  let b = bytes_from_ptr(p, n.to_int())
-  pion_tcpio_free(p)
+  let b = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { pion_tcpio_free(p) }
   let sb = StringBuilder::with_capacity(b.length())
   sb.write_bytes(b)
   sb.to_string()
@@ -328,33 +328,33 @@ pub fn TcpStream::try_write(self : TcpStream, buf : Bytes, off : Int, len : Int)
 
 /// Allocation-free `try_read_into`: the bytes read, 0 at the end, or a negative status.
 pub fn TcpStream::read_status(self : TcpStream, buf : Bytes, off : Int, len : Int) -> Int {
-  let n = pion_tcpio_read(
+  let n = unsafe { pion_tcpio_read(
     self.handle,
     bytes_data_ptr(buf),
     buf.length().to_int64(),
     off.to_int64(),
     len.to_int64(),
-  )
+  ) }
   let _ = buf.length()
   n.to_int()
 }
 
 /// Allocation-free `try_write`: the bytes written (> 0) or a negative status.
 pub fn TcpStream::write_status(self : TcpStream, buf : Bytes, off : Int, len : Int) -> Int {
-  let n = pion_tcpio_write(
+  let n = unsafe { pion_tcpio_write(
     self.handle,
     bytes_data_ptr(buf),
     buf.length().to_int64(),
     off.to_int64(),
     len.to_int64(),
-  )
+  ) }
   let _ = buf.length()
   n.to_int()
 }
 
 fn TcpStream::addr_at(self : TcpStream, at : Int) -> Result[SocketAddr, TcpError] {
   let b = Bytes::new(2 * ADDR_SIZE)
-  let rc = pion_tcpio_addrs(self.handle, bytes_data_ptr(b))
+  let rc = unsafe { pion_tcpio_addrs(self.handle, bytes_data_ptr(b)) }
   let _ = b.length()
   if rc != 0 {
     return Err(error_from_status(rc))
@@ -375,7 +375,7 @@ pub fn TcpStream::peer_addr(self : TcpStream) -> Result[SocketAddr, TcpError] {
 /// Whether no interface of this machine has the stream's local address any more. Ask after a network
 /// change: such a connection carries nothing more, though the system may not say so for minutes.
 pub fn TcpStream::is_local_addr_gone(self : TcpStream) -> Result[Bool, TcpError] {
-  match status_int(pion_tcpio_local_addr_gone(self.handle)) {
+  match status_int(unsafe { pion_tcpio_local_addr_gone(self.handle) }) {
     Ok(v) => Ok(v != 0)
     Err(e) => Err(e)
   }
@@ -384,7 +384,7 @@ pub fn TcpStream::is_local_addr_gone(self : TcpStream) -> Result[Bool, TcpError]
 /// Closes the stream, from any thread. Calls in progress finish first, later ones return
 /// `Err(BadHandle)`, and pollers watching it report `EVENT_CLOSED`.
 pub fn TcpStream::close(self : TcpStream) -> Result[Unit, TcpError] {
-  status_unit(pion_tcpio_close(self.handle))
+  status_unit(unsafe { pion_tcpio_close(self.handle) })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -415,7 +415,7 @@ fn waker_handle(waker : Option[TcpWaker]) -> Int64 {
 /// `Err(TooManyDials)` when `MAX_DIALS` run already.
 pub fn TcpDial::start(host : String, port : Int, timeout_ms : Int, waker? : TcpWaker) -> Result[TcpDial, TcpError] {
   let b = host.to_bytes()
-  let h = pion_tcpio_dial(bytes_data_ptr(b), b.length().to_int64(), port, timeout_ms, waker_handle(waker))
+  let h = unsafe { pion_tcpio_dial(bytes_data_ptr(b), b.length().to_int64(), port, timeout_ms, waker_handle(waker)) }
   let _ = b.length()
   if h <= 0L {
     return Err(error_from_status(h.to_int()))
@@ -427,7 +427,7 @@ pub fn TcpDial::start(host : String, port : Int, timeout_ms : Int, waker? : TcpW
 /// failed. `Err(TimedOut)` comes as soon as the limit has passed, even while the system resolver still
 /// blocks. No wake comes at that moment, so give the wait for a dial a limit of its own.
 pub fn TcpDial::try_take(self : TcpDial) -> Result[TcpStream, TcpError] {
-  let h = pion_tcpio_dial_take(self.handle)
+  let h = unsafe { pion_tcpio_dial_take(self.handle) }
   if h <= 0L {
     return Err(error_from_status(h.to_int()))
   }
@@ -437,13 +437,13 @@ pub fn TcpDial::try_take(self : TcpDial) -> Result[TcpStream, TcpError] {
 /// Cancels the dial if it still runs and drops a stream that was not taken. Returns at once, whatever
 /// the resolver does. Closing it again does nothing.
 pub fn TcpDial::close(self : TcpDial) -> Unit {
-  let _ = pion_tcpio_dial_close(self.handle)
+  let _ = unsafe { pion_tcpio_dial_close(self.handle) }
 }
 
 /// Starts looking up the IPv4 and IPv6 addresses of `host`; arguments as for `TcpDial::start`.
 pub fn DnsLookup::start(host : String, timeout_ms : Int, waker? : TcpWaker) -> Result[DnsLookup, TcpError] {
   let b = host.to_bytes()
-  let h = pion_tcpio_lookup(bytes_data_ptr(b), b.length().to_int64(), timeout_ms, waker_handle(waker))
+  let h = unsafe { pion_tcpio_lookup(bytes_data_ptr(b), b.length().to_int64(), timeout_ms, waker_handle(waker)) }
   let _ = b.length()
   if h <= 0L {
     return Err(error_from_status(h.to_int()))
@@ -455,7 +455,7 @@ pub fn DnsLookup::start(host : String, timeout_ms : Int, waker? : TcpWaker) -> R
 /// lookup runs, or why it failed, with a time limit as for `TcpDial::try_take`. Can be repeated.
 pub fn DnsLookup::try_take(self : DnsLookup) -> Result[Array[IpAddr], TcpError] {
   let b = Bytes::new(MAX_ADDRS * ADDR_SIZE)
-  let n = pion_tcpio_lookup_take(self.handle, bytes_data_ptr(b))
+  let n = unsafe { pion_tcpio_lookup_take(self.handle, bytes_data_ptr(b)) }
   let _ = b.length()
   if n < 0 {
     return Err(error_from_status(n))
@@ -470,7 +470,7 @@ pub fn DnsLookup::try_take(self : DnsLookup) -> Result[Array[IpAddr], TcpError] 
 /// Cancels the lookup if it still runs. Returns at once, whatever the resolver does. Closing it again
 /// does nothing.
 pub fn DnsLookup::close(self : DnsLookup) -> Unit {
-  let _ = pion_tcpio_lookup_close(self.handle)
+  let _ = unsafe { pion_tcpio_lookup_close(self.handle) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -517,7 +517,7 @@ pub val struct TcpWaker {
 
 /// Opens a poller; `Err(TableFull)` when the process already has 256.
 pub fn TcpPoller::new() -> Result[TcpPoller, TcpError] {
-  let h = pion_tcpio_poller_open()
+  let h = unsafe { pion_tcpio_poller_open() }
   if h <= 0L {
     return Err(error_from_status(h.to_int()))
   }
@@ -532,18 +532,18 @@ pub fn TcpPoller::waker(self : TcpPoller) -> TcpWaker {
 /// with `token` (>= 0). `Err(BadHandle)` for a closed stream, `Err(InvalidInput)` when it is
 /// already registered here, `Err(TableFull)` past `POLLER_MAX_STREAMS`.
 pub fn TcpPoller::add(self : TcpPoller, stream : TcpStream, token : Int, events : Int) -> Result[Unit, TcpError] {
-  status_unit(pion_tcpio_poller_add(self.handle, stream.handle, token, events))
+  status_unit(unsafe { pion_tcpio_poller_add(self.handle, stream.handle, token, events) })
 }
 
 /// Replaces the events of a registered stream; `Err(InvalidInput)` when it is not registered.
 /// A closed stream stays registered until a wait reports `EVENT_CLOSED` or `remove` drops it.
 pub fn TcpPoller::modify(self : TcpPoller, stream : TcpStream, events : Int) -> Result[Unit, TcpError] {
-  status_unit(pion_tcpio_poller_modify(self.handle, stream.handle, events))
+  status_unit(unsafe { pion_tcpio_poller_modify(self.handle, stream.handle, events) })
 }
 
 /// Stops watching `stream`; also `Ok` when it was not registered.
 pub fn TcpPoller::remove(self : TcpPoller, stream : TcpStream) -> Result[Unit, TcpError] {
-  status_unit(pion_tcpio_poller_remove(self.handle, stream.handle))
+  status_unit(unsafe { pion_tcpio_poller_remove(self.handle, stream.handle) })
 }
 
 /// Clears `out`, waits up to `timeout_ms` (-1: no limit) and fills `out` with the events, returning
@@ -556,7 +556,7 @@ pub fn TcpPoller::wait_into(
   timeout_ms : Int,
 ) -> Result[Int, TcpError] {
   out.clear()
-  let n = pion_tcpio_poller_wait(self.handle, bytes_data_ptr(self.scratch), POLLER_MAX_STREAMS + 1, timeout_ms)
+  let n = unsafe { pion_tcpio_poller_wait(self.handle, bytes_data_ptr(self.scratch), POLLER_MAX_STREAMS + 1, timeout_ms) }
   let _ = self.scratch.length()
   self.take_events(out, n)
 }
@@ -570,7 +570,7 @@ pub fn TcpPoller::wait_into_us(
   timeout_us : Int64,
 ) -> Result[Int, TcpError] {
   out.clear()
-  let n = pion_tcpio_poller_wait_us(self.handle, bytes_data_ptr(self.scratch), POLLER_MAX_STREAMS + 1, timeout_us)
+  let n = unsafe { pion_tcpio_poller_wait_us(self.handle, bytes_data_ptr(self.scratch), POLLER_MAX_STREAMS + 1, timeout_us) }
   let _ = self.scratch.length()
   self.take_events(out, n)
 }
@@ -605,22 +605,22 @@ pub fn TcpPoller::wait_us(self : TcpPoller, timeout_us : Int64) -> Result[Array[
 
 /// Makes the next `wait` return an `EVENT_WAKE` event at once.
 pub fn TcpPoller::wake(self : TcpPoller) -> Result[Unit, TcpError] {
-  status_unit(pion_tcpio_poller_wake(self.handle))
+  status_unit(unsafe { pion_tcpio_poller_wake(self.handle) })
 }
 
 /// Closes the poller; registered streams stay open. Closing it again does nothing.
 pub fn TcpPoller::close(self : TcpPoller) -> Unit {
-  let _ = pion_tcpio_poller_close(self.handle)
+  let _ = unsafe { pion_tcpio_poller_close(self.handle) }
 }
 
 /// Makes the wait in progress, or the next one, return an `EVENT_WAKE` event (`token` -1). Wakes
 /// that come before that event is returned are merged into it. It never waits for the poller's thread: a
 /// wake channel that is full counts as woken.
 pub fn TcpWaker::wake(self : TcpWaker) -> Result[Unit, TcpError] {
-  status_unit(pion_tcpio_poller_wake(self.handle))
+  status_unit(unsafe { pion_tcpio_poller_wake(self.handle) })
 }
 
 /// Monotonic clock in nanoseconds, or a negative status should the system fail to tell it.
 pub fn monotonic_ns() -> Int64 {
-  pion_tcpio_monotonic_ns()
+  unsafe { pion_tcpio_monotonic_ns() }
 }

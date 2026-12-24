@@ -127,7 +127,7 @@ fn relay_connect_error(
 }
 
 fn relay_has_alternate(w : World, host : String, fd : Int) -> Bool {
-  let connected_family = relay_socket_family(fd)
+  let connected_family = unsafe { relay_socket_family(fd) }
   if connected_family != 4 && connected_family != 6 { return false }
   guard dial::resolve_host(w, host) is Ok(addresses) else { return false }
   for address in addresses {
@@ -391,7 +391,7 @@ fn relay_retry(plan : RelayWsPlan, attempt : RelayWsAttempt, err : RuntimeError,
     if plan.conflicts < 3 && retry_at < plan.deadline { return Some(retry_at) }
   } else if attempt.has_alt_family && plan.family == 0 && !attempt.upgraded &&
   (attempt.diag.http_status == 0 || attempt.diag.http_status == 101 || attempt.diag.http_status >= 500) {
-    match relay_socket_family(attempt.fd) {
+    match unsafe { relay_socket_family(attempt.fd) } {
       4 => { plan.family = 6; return Some(now) }
       6 => { plan.family = 4; return Some(now) }
       _ => ()

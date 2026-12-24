@@ -1,5 +1,5 @@
 name = "sysproxy"
-version = "0.1.0"
+version = "0.1.1"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "sysproxy-v0.1.0"
+tag = "sysproxy-v0.1.1"
 subdir = "packages/sysproxy"

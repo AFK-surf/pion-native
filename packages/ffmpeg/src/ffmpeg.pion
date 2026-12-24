@@ -158,10 +158,10 @@ pub fn FfmpegError::status(self : FfmpegError) -> Int {
 
 /// Human-readable description.
 pub fn FfmpegError::message(self : FfmpegError) -> String {
-  let buf = ptr_alloc(256L)
-  pion_ffmpeg_strerror(self.status(), buf, 256L)
-  let s = cstr_to_str(buf)
-  ptr_free(buf)
+  let buf = unsafe { ptr_alloc(256L) }
+  unsafe { pion_ffmpeg_strerror(self.status(), buf, 256L) }
+  let s = unsafe { cstr_to_str(buf) }
+  unsafe { ptr_free(buf) }
   s
 }
 
@@ -195,25 +195,25 @@ fn known(v : Int64) -> Option[Int64] {
 
 /// Version of the linked FFmpeg (for example `7.1.1`).
 pub fn version() -> String {
-  cstr_to_str(pion_ffmpeg_version())
+  unsafe { cstr_to_str(pion_ffmpeg_version()) }
 }
 
 /// Licence of the linked FFmpeg build (for example `GPL version 2 or later`), which a program
 /// shipped with it has to keep.
 pub fn license() -> String {
-  cstr_to_str(pion_ffmpeg_license())
+  unsafe { cstr_to_str(pion_ffmpeg_license()) }
 }
 
 /// Whether this FFmpeg build has the encoder of that name (`libx264`, `h264_videotoolbox`, `aac`).
 pub fn has_encoder(name : String) -> Bool {
-  let rc = pion_ffmpeg_has_codec(str_data_ptr(name), name.length().to_int64(), 1)
+  let rc = unsafe { pion_ffmpeg_has_codec(str_data_ptr(name), name.length().to_int64(), 1) }
   let _ = name.length()
   rc == 1
 }
 
 /// Whether this FFmpeg build has the decoder of that name (`h264`, `libdav1d`).
 pub fn has_decoder(name : String) -> Bool {
-  let rc = pion_ffmpeg_has_codec(str_data_ptr(name), name.length().to_int64(), 0)
+  let rc = unsafe { pion_ffmpeg_has_codec(str_data_ptr(name), name.length().to_int64(), 0) }
   let _ = name.length()
   rc == 1
 }
@@ -231,7 +231,7 @@ pub enum LogLevel {
 /// Sets what FFmpeg prints to stderr, for the whole process. Until the first call, opening a reader
 /// or a writer sets `Error`.
 pub fn set_log_level(level : LogLevel) -> Unit {
-  pion_ffmpeg_set_log_level(
+  unsafe { pion_ffmpeg_set_log_level(
     match level {
       Quiet => -8
       Error => 16
@@ -239,7 +239,7 @@ pub fn set_log_level(level : LogLevel) -> Unit {
       Info => 32
       Debug => 48
     },
-  )
+  ) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -348,9 +348,9 @@ pub val struct Reader {
 }
 
 fn cells(values : Array[Int64]) -> Ptr {
-  let p = ptr_alloc((values.length() * 8).to_int64())
+  let p = unsafe { ptr_alloc((values.length() * 8).to_int64()) }
   for i in 0..<values.length() {
-    ptr_write_i64(p, (i * 8).to_int64(), values[i])
+    unsafe { ptr_write_i64(p, (i * 8).to_int64(), values[i]) }
   }
   p
 }
@@ -379,30 +379,30 @@ fn reader_from(h : Int64) -> Result[Reader, FfmpegError] {
 /// have is left out; `NoStream` when it has none of them.
 pub fn Reader::open(path : String, options : ReadOptions) -> Result[Reader, FfmpegError] {
   let cfg = read_cells(options)
-  let h = pion_ffmpeg_reader_open(str_data_ptr(path), path.length().to_int64(), cfg)
+  let h = unsafe { pion_ffmpeg_reader_open(str_data_ptr(path), path.length().to_int64(), cfg) }
   let _ = path.length()
-  ptr_free(cfg)
+  unsafe { ptr_free(cfg) }
   reader_from(h)
 }
 
 /// `open` on a copy of `data`.
 pub fn Reader::open_bytes(data : Bytes, options : ReadOptions) -> Result[Reader, FfmpegError] {
   let cfg = read_cells(options)
-  let h = pion_ffmpeg_reader_open_bytes(bytes_data_ptr(data), data.length().to_int64(), cfg)
+  let h = unsafe { pion_ffmpeg_reader_open_bytes(bytes_data_ptr(data), data.length().to_int64(), cfg) }
   let _ = data.length()
-  ptr_free(cfg)
+  unsafe { ptr_free(cfg) }
   reader_from(h)
 }
 
 fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError] {
-  let info = ptr_alloc(112L + 2L * NAME_CAP)
-  let codec = ptr_offset(info, 112L)
-  let pixel_format = ptr_offset(info, 112L + NAME_CAP)
-  let rc = pion_ffmpeg_reader_stream(self.handle, index, info, codec, pixel_format)
+  let info = unsafe { ptr_alloc(112L + 2L * NAME_CAP) }
+  let codec = unsafe { ptr_offset(info, 112L) }
+  let pixel_format = unsafe { ptr_offset(info, 112L + NAME_CAP) }
+  let rc = unsafe { pion_ffmpeg_reader_stream(self.handle, index, info, codec, pixel_format) }
   let out = if rc < 0 {
     Err(error_from_status(rc))
   } else {
-    let at = fn(i : Int) -> Int { ptr_read_i64(info, (i * 8).to_int64()).to_int() }
+    let at = fn(i : Int) -> Int { unsafe { ptr_read_i64(info, (i * 8).to_int64()) }.to_int() }
     Ok(
       StreamInfo::{
         index,
@@ -412,12 +412,12 @@ fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError]
           3 => StreamKind::Subtitle
           _ => StreamKind::Other
         },
-        codec: cstr_to_str(codec),
-        duration_us: known(ptr_read_i64(info, 80L)),
-        bit_rate: ptr_read_i64(info, 88L),
+        codec: unsafe { cstr_to_str(codec) },
+        duration_us: known(unsafe { ptr_read_i64(info, 80L) }),
+        bit_rate: unsafe { ptr_read_i64(info, 88L) },
         width: at(1),
         height: at(2),
-        pixel_format: cstr_to_str(pixel_format),
+        pixel_format: unsafe { cstr_to_str(pixel_format) },
         fps_num: at(3),
         fps_den: at(4),
         sar_num: at(5),
@@ -430,24 +430,24 @@ fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError]
       },
     )
   }
-  ptr_free(info)
+  unsafe { ptr_free(info) }
   out
 }
 
 /// Describes the container and every stream of it.
 pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError] {
-  let cell = ptr_alloc(32L + NAME_CAP)
-  let n = pion_ffmpeg_reader_info(self.handle, cell, ptr_offset(cell, 32L))
+  let cell = unsafe { ptr_alloc(32L + NAME_CAP) }
+  let n = unsafe { pion_ffmpeg_reader_info(self.handle, cell, ptr_offset(cell, 32L)) }
   if n < 0 {
-    ptr_free(cell)
+    unsafe { ptr_free(cell) }
     return Err(error_from_status(n))
   }
-  let format = cstr_to_str(ptr_offset(cell, 32L))
-  let duration_us = known(ptr_read_i64(cell, 0L))
-  let bit_rate = ptr_read_i64(cell, 8L)
-  let video = ptr_read_i64(cell, 16L).to_int()
-  let audio = ptr_read_i64(cell, 24L).to_int()
-  ptr_free(cell)
+  let format = unsafe { cstr_to_str(ptr_offset(cell, 32L)) }
+  let duration_us = known(unsafe { ptr_read_i64(cell, 0L) })
+  let bit_rate = unsafe { ptr_read_i64(cell, 8L) }
+  let video = unsafe { ptr_read_i64(cell, 16L) }.to_int()
+  let audio = unsafe { ptr_read_i64(cell, 24L) }.to_int()
+  unsafe { ptr_free(cell) }
   let streams : Array[StreamInfo] = []
   for i in 0..<n {
     streams.push(self.stream(i)?)
@@ -465,11 +465,11 @@ pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError] {
 }
 
 // The frame of `n` bytes that a native call left in `cell` (its data, then 8 cells about it).
-fn take_frame(cell : Ptr, n : Int64) -> Frame {
+unsafe fn take_frame(cell : Ptr, n : Int64) -> Frame {
   let data = ptr_read_ptr(cell, 0L)
   let bytes = bytes_from_ptr(data, n.to_int())
   pion_ffmpeg_free(data)
-  let at = fn(i : Int) -> Int { ptr_read_i64(cell, (8 + i * 8).to_int64()).to_int() }
+  let at = fn(i : Int) -> Int { unsafe { ptr_read_i64(cell, (8 + i * 8).to_int64()) }.to_int() }
   let pts_us = ptr_read_i64(cell, 16L)
   let duration_us = ptr_read_i64(cell, 24L)
   if at(0) == 1 {
@@ -484,26 +484,26 @@ fn take_frame(cell : Ptr, n : Int64) -> Frame {
 /// Decodes the next frame, video and audio as they come in the input; `None` at the end. After
 /// `InvalidData` the next call goes on behind the damage.
 pub fn Reader::read_frame(self : Reader) -> Result[Option[Frame], FfmpegError] {
-  let cell = ptr_alloc(72L)
-  let n = pion_ffmpeg_reader_next(self.handle, cell, ptr_offset(cell, 8L))
+  let cell = unsafe { ptr_alloc(72L) }
+  let n = unsafe { pion_ffmpeg_reader_next(self.handle, cell, ptr_offset(cell, 8L)) }
   if n <= 0L {
-    ptr_free(cell)
+    unsafe { ptr_free(cell) }
     return if n == 0L { Ok(None) } else { Err(error_from_status(n.to_int())) }
   }
-  let frame = take_frame(cell, n)
-  ptr_free(cell)
+  let frame = unsafe { take_frame(cell, n) }
+  unsafe { ptr_free(cell) }
   Ok(Some(frame))
 }
 
 /// Moves to `pos_us` from the start. The next picture is the one shown at that time, wherever the
 /// keyframes are, and the next sound is the block that holds it. Past the end nothing is left.
 pub fn Reader::seek(self : Reader, pos_us : Int64) -> Result[Unit, FfmpegError] {
-  status_unit(pion_ffmpeg_reader_seek(self.handle, pos_us))
+  status_unit(unsafe { pion_ffmpeg_reader_seek(self.handle, pos_us) })
 }
 
 /// Closes the reader; later calls on any copy return `Err(BadHandle)`.
 pub fn Reader::close(self : Reader) -> Result[Unit, FfmpegError] {
-  status_unit(pion_ffmpeg_reader_close(self.handle))
+  status_unit(unsafe { pion_ffmpeg_reader_close(self.handle) })
 }
 
 /// Describes the file at `path` without decoding it.
@@ -650,16 +650,16 @@ pub fn Writer::create(
     a.bit_rate,
     threads.to_int64(),
   ])
-  let h = pion_ffmpeg_writer_open(
+  let h = unsafe { pion_ffmpeg_writer_open(
     str_data_ptr(path),
     path.length().to_int64(),
     bytes_data_ptr(names),
     names.length().to_int64(),
     cfg,
-  )
+  ) }
   let _ = path.length()
   let _ = names.length()
-  ptr_free(cfg)
+  unsafe { ptr_free(cfg) }
   if h > 0L {
     Ok(Writer::{ handle: h })
   } else {
@@ -669,7 +669,7 @@ pub fn Writer::create(
 
 /// Encodes the next picture (`width * height * 4` bytes, rows top-down) one frame after the last.
 pub fn Writer::write_video(self : Writer, rgba : Bytes) -> Result[Unit, FfmpegError] {
-  let rc = pion_ffmpeg_writer_video(self.handle, bytes_data_ptr(rgba), rgba.length().to_int64(), -1L)
+  let rc = unsafe { pion_ffmpeg_writer_video(self.handle, bytes_data_ptr(rgba), rgba.length().to_int64(), -1L) }
   let _ = rgba.length()
   status_unit(rc)
 }
@@ -680,7 +680,7 @@ pub fn Writer::write_video_at(self : Writer, rgba : Bytes, pts_us : Int64) -> Re
   if pts_us < 0L {
     return Err(FfmpegError::BadArg)
   }
-  let rc = pion_ffmpeg_writer_video(self.handle, bytes_data_ptr(rgba), rgba.length().to_int64(), pts_us)
+  let rc = unsafe { pion_ffmpeg_writer_video(self.handle, bytes_data_ptr(rgba), rgba.length().to_int64(), pts_us) }
   let _ = rgba.length()
   if rc < 0 {
     Err(error_from_status(rc))
@@ -692,20 +692,20 @@ pub fn Writer::write_video_at(self : Writer, rgba : Bytes, pts_us : Int64) -> Re
 /// Encodes interleaved little-endian `i16` samples that follow those before them. With pictures too,
 /// write both in step: the file interleaves them, and holds back what is ahead.
 pub fn Writer::write_audio(self : Writer, pcm : Bytes) -> Result[Unit, FfmpegError] {
-  let rc = pion_ffmpeg_writer_audio(self.handle, bytes_data_ptr(pcm), pcm.length().to_int64())
+  let rc = unsafe { pion_ffmpeg_writer_audio(self.handle, bytes_data_ptr(pcm), pcm.length().to_int64()) }
   let _ = pcm.length()
   status_unit(rc)
 }
 
 /// Writes what the encoders still hold and completes the file. Then `close`.
 pub fn Writer::finish(self : Writer) -> Result[Unit, FfmpegError] {
-  status_unit(pion_ffmpeg_writer_finish(self.handle))
+  status_unit(unsafe { pion_ffmpeg_writer_finish(self.handle) })
 }
 
 /// Closes the writer; later calls on any copy return `Err(BadHandle)`. Without `finish` before it,
 /// the file is left incomplete.
 pub fn Writer::close(self : Writer) -> Result[Unit, FfmpegError] {
-  status_unit(pion_ffmpeg_writer_close(self.handle))
+  status_unit(unsafe { pion_ffmpeg_writer_close(self.handle) })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -822,9 +822,9 @@ pub fn Filter::open(
   }
   let names = joined(texts)
   let cfg = cells(numbers)
-  let h = pion_ffmpeg_filter_open(bytes_data_ptr(names), names.length().to_int64(), cfg)
+  let h = unsafe { pion_ffmpeg_filter_open(bytes_data_ptr(names), names.length().to_int64(), cfg) }
   let _ = names.length()
-  ptr_free(cfg)
+  unsafe { ptr_free(cfg) }
   if h > 0L {
     Ok(Filter::{ handle: h })
   } else {
@@ -834,9 +834,9 @@ pub fn Filter::open(
 
 /// What comes out, known before the first frame goes in.
 pub fn Filter::output(self : Filter) -> Result[FilterOutput, FfmpegError] {
-  let info = ptr_alloc(56L)
-  let rc = pion_ffmpeg_filter_output(self.handle, info)
-  let at = fn(i : Int) -> Int { ptr_read_i64(info, (i * 8).to_int64()).to_int() }
+  let info = unsafe { ptr_alloc(56L) }
+  let rc = unsafe { pion_ffmpeg_filter_output(self.handle, info) }
+  let at = fn(i : Int) -> Int { unsafe { ptr_read_i64(info, (i * 8).to_int64()) }.to_int() }
   let out = if rc < 0 {
     Err(error_from_status(rc))
   } else {
@@ -852,7 +852,7 @@ pub fn Filter::output(self : Filter) -> Result[FilterOutput, FfmpegError] {
       },
     )
   }
-  ptr_free(info)
+  unsafe { ptr_free(info) }
   out
 }
 
@@ -863,13 +863,13 @@ pub fn Filter::send(self : Filter, frame : Frame, input : Int = 0) -> Result[Boo
   let rc = match frame {
     Video(f) => {
       let len = f.rgba.length().to_int64()
-      let rc = pion_ffmpeg_filter_video(self.handle, input, bytes_data_ptr(f.rgba), len, f.width, f.height, f.pts_us)
+      let rc = unsafe { pion_ffmpeg_filter_video(self.handle, input, bytes_data_ptr(f.rgba), len, f.width, f.height, f.pts_us) }
       let _ = f.rgba.length()
       rc
     }
     Audio(f) => {
       let len = f.pcm.length().to_int64()
-      let rc = pion_ffmpeg_filter_audio(self.handle, input, bytes_data_ptr(f.pcm), len, f.sample_rate, f.channels, f.pts_us)
+      let rc = unsafe { pion_ffmpeg_filter_audio(self.handle, input, bytes_data_ptr(f.pcm), len, f.sample_rate, f.channels, f.pts_us) }
       let _ = f.pcm.length()
       rc
     }
@@ -883,27 +883,27 @@ pub fn Filter::send(self : Filter, frame : Frame, input : Int = 0) -> Result[Boo
 
 /// Tells the graph that an input has no more frames. `receive` still gives what is in it.
 pub fn Filter::end(self : Filter, input : Int = 0) -> Result[Unit, FfmpegError] {
-  status_unit(pion_ffmpeg_filter_end(self.handle, input))
+  status_unit(unsafe { pion_ffmpeg_filter_end(self.handle, input) })
 }
 
 /// The next frame that comes out, or which input has to get one first.
 pub fn Filter::receive(self : Filter) -> Result[Filtered, FfmpegError] {
-  let cell = ptr_alloc(72L)
-  let n = pion_ffmpeg_filter_next(self.handle, cell, ptr_offset(cell, 8L))
+  let cell = unsafe { ptr_alloc(72L) }
+  let n = unsafe { pion_ffmpeg_filter_next(self.handle, cell, ptr_offset(cell, 8L)) }
   let out = if n < 0L {
     Err(error_from_status(n.to_int()))
   } else if n > 0L {
-    Ok(Filtered::Out(take_frame(cell, n)))
-  } else if ptr_read_i64(cell, 8L) == -1L {
-    Ok(Filtered::Needs(ptr_read_i64(cell, 16L).to_int()))
+    Ok(Filtered::Out(unsafe { take_frame(cell, n) }))
+  } else if (unsafe { ptr_read_i64(cell, 8L) }) == -1L {
+    Ok(Filtered::Needs(unsafe { ptr_read_i64(cell, 16L) }.to_int()))
   } else {
     Ok(Filtered::End)
   }
-  ptr_free(cell)
+  unsafe { ptr_free(cell) }
   out
 }
 
 /// Closes the graph; later calls on any copy return `Err(BadHandle)`.
 pub fn Filter::close(self : Filter) -> Result[Unit, FfmpegError] {
-  status_unit(pion_ffmpeg_filter_close(self.handle))
+  status_unit(unsafe { pion_ffmpeg_filter_close(self.handle) })
 }

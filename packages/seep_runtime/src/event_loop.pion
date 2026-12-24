@@ -1320,6 +1320,15 @@ fn host_process_effects(
           i = i + 1
         }
       }
+      seep::SeepEffect::LoadBlob(digest) => {
+        // FileStorage keeps no manifests, so the answer is "none here" and the engine asks its peers.
+        let next = engine.step(seep::SeepEvent::BlobUnavailable(digest), now)
+        let mut i = 0
+        while i < next.length() {
+          pending.push(next[i])
+          i = i + 1
+        }
+      }
       seep::SeepEffect::PersistRoster(token, roster) => {
         let membership = pstate.membership
         match storage.persist_received_roster(

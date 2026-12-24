@@ -147,6 +147,7 @@ fn Transport::poll_mdns(self : Transport, now_us : Int64, lan : LanDiscovery) ->
         mdns::Egress::V4Default => true
         mdns::Egress::V4Interface(ip) => ip.to_string() == iface.to_string()
         mdns::Egress::V6Default => false
+        mdns::Egress::V6Interface(_) => false
       }
       if selected && socket.set_multicast_if_v4(iface).is_ok() &&
       socket.send_to(udp::SocketAddr::new(mdns_group, 5353), tx.payload, 0, tx.payload.length()).is_ok() {

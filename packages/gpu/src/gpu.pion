@@ -163,7 +163,7 @@ fn error_from(rc : Int, msg : String) -> GpuError {
 }
 
 // The message a call left in its error cell ("" when none), freeing both.
-fn take_err(cell : Ptr) -> String {
+unsafe fn take_err(cell : Ptr) -> String {
   let p = ptr_read_ptr(cell, 0L)
   ptr_free(cell)
   let s = cstr_to_str(p)
@@ -171,7 +171,7 @@ fn take_err(cell : Ptr) -> String {
   s
 }
 
-fn status_unit(rc : Int, cell : Ptr) -> Result[Unit, GpuError] {
+unsafe fn status_unit(rc : Int, cell : Ptr) -> Result[Unit, GpuError] {
   let msg = take_err(cell)
   if rc == 0 {
     Ok(())
@@ -653,9 +653,9 @@ fn b2i(b : Bool) -> Int {
 /// Opens the platform's default GPU without any window: `Err(Unsupported(..))` where there is
 /// none (no OpenGL ES 3 driver, no Metal device, no Direct3D 11 device).
 pub fn Device::new_headless() -> Result[Device, GpuError] {
-  let cell = ptr_alloc(8L)
-  let h = pion_gpu_device_new(cell)
-  let msg = take_err(cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let h = unsafe { pion_gpu_device_new(cell) }
+  let msg = unsafe { take_err(cell) }
   if h <= 0L {
     return Err(error_from(h.to_int(), msg))
   }
@@ -665,21 +665,21 @@ pub fn Device::new_headless() -> Result[Device, GpuError] {
 /// The compiled-in backend: "gles3", "metal", "d3d11" or "unsupported".
 pub fn Device::backend_name(self : Device) -> String {
   let _ = self.handle
-  cstr_to_str(pion_gpu_backend_name())
+  unsafe { cstr_to_str(pion_gpu_backend_name()) }
 }
 
 /// Destroys every object of the device, then the device (after calls in flight on other
 /// threads finish). Closing twice does nothing.
 pub fn Device::close(self : Device) -> Unit {
-  pion_gpu_device_close(self.handle)
+  unsafe { pion_gpu_device_close(self.handle) }
 }
 
 /// A buffer holding `data` (1 byte .. 256 MiB; index buffers a whole number of indices).
 pub fn Device::create_buffer(self : Device, usage : BufferUsage, data : Bytes) -> Result[Buffer, GpuError] {
-  let cell = ptr_alloc(8L)
-  let h = pion_gpu_buffer_new(self.handle, usage_code(usage), bytes_data_ptr(data), data.length().to_int64(), cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let h = unsafe { pion_gpu_buffer_new(self.handle, usage_code(usage), bytes_data_ptr(data), data.length().to_int64(), cell) }
   let _ = data.length()
-  let msg = take_err(cell)
+  let msg = unsafe { take_err(cell) }
   if h <= 0L {
     return Err(error_from(h.to_int(), msg))
   }
@@ -689,21 +689,21 @@ pub fn Device::create_buffer(self : Device, usage : BufferUsage, data : Bytes) -
 /// Overwrites `buf[offset, offset + data.length())`, which must lie inside the buffer (index
 /// buffers: whole indices).
 pub fn Device::update_buffer(self : Device, buf : Buffer, offset : Int, data : Bytes) -> Result[Unit, GpuError] {
-  let cell = ptr_alloc(8L)
-  let rc = pion_gpu_buffer_update(
+  let cell = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { pion_gpu_buffer_update(
     self.handle,
     buf.handle,
     offset.to_int64(),
     bytes_data_ptr(data),
     data.length().to_int64(),
     cell,
-  )
+  ) }
   let _ = data.length()
-  status_unit(rc, cell)
+  unsafe { status_unit(rc, cell) }
 }
 
 pub fn Device::destroy_buffer(self : Device, buf : Buffer) -> Unit {
-  pion_gpu_buffer_destroy(self.handle, buf.handle)
+  unsafe { pion_gpu_buffer_destroy(self.handle, buf.handle) }
 }
 
 /// A `width` x `height` texture (1..16384, within the device limit) of a color format. `data`
@@ -717,8 +717,8 @@ pub fn Device::create_texture_2d(
   mipmaps : Bool,
   data : Bytes,
 ) -> Result[Texture, GpuError] {
-  let cell = ptr_alloc(8L)
-  let h = pion_gpu_texture_new(
+  let cell = unsafe { ptr_alloc(8L) }
+  let h = unsafe { pion_gpu_texture_new(
     self.handle,
     width,
     height,
@@ -727,9 +727,9 @@ pub fn Device::create_texture_2d(
     bytes_data_ptr(data),
     data.length().to_int64(),
     cell,
-  )
+  ) }
   let _ = data.length()
-  let msg = take_err(cell)
+  let msg = unsafe { take_err(cell) }
   if h <= 0L {
     return Err(error_from(h.to_int(), msg))
   }
@@ -739,12 +739,12 @@ pub fn Device::create_texture_2d(
 /// Destroys a texture; for a render target's texture (`render_target_texture`) only the handle
 /// is dropped.
 pub fn Device::destroy_texture(self : Device, tex : Texture) -> Unit {
-  pion_gpu_texture_destroy(self.handle, tex.handle)
+  unsafe { pion_gpu_texture_destroy(self.handle, tex.handle) }
 }
 
 pub fn Device::create_sampler(self : Device, desc : SamplerDesc) -> Result[Sampler, GpuError] {
-  let cell = ptr_alloc(8L)
-  let h = pion_gpu_sampler_new(
+  let cell = unsafe { ptr_alloc(8L) }
+  let h = unsafe { pion_gpu_sampler_new(
     self.handle,
     address_code(desc.wrap_s),
     address_code(desc.wrap_t),
@@ -752,8 +752,8 @@ pub fn Device::create_sampler(self : Device, desc : SamplerDesc) -> Result[Sampl
     filter_code(desc.min_filter),
     compare_code(desc.compare),
     cell,
-  )
-  let msg = take_err(cell)
+  ) }
+  let msg = unsafe { take_err(cell) }
   if h <= 0L {
     return Err(error_from(h.to_int(), msg))
   }
@@ -761,7 +761,7 @@ pub fn Device::create_sampler(self : Device, desc : SamplerDesc) -> Result[Sampl
 }
 
 pub fn Device::destroy_sampler(self : Device, samp : Sampler) -> Unit {
-  pion_gpu_sampler_destroy(self.handle, samp.handle)
+  unsafe { pion_gpu_sampler_destroy(self.handle, samp.handle) }
 }
 
 /// An offscreen target, cleared to transparent black (depth 1). `sample_count` 4 renders
@@ -775,9 +775,9 @@ pub fn Device::create_render_target(
   has_depth : Bool,
   sample_count : Int,
 ) -> Result[RenderTarget, GpuError] {
-  let cell = ptr_alloc(8L)
-  let h = pion_gpu_rt_new(self.handle, width, height, format_code(color_format), b2i(has_depth), sample_count, cell)
-  let msg = take_err(cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let h = unsafe { pion_gpu_rt_new(self.handle, width, height, format_code(color_format), b2i(has_depth), sample_count, cell) }
+  let msg = unsafe { take_err(cell) }
   if h <= 0L {
     return Err(error_from(h.to_int(), msg))
   }
@@ -788,9 +788,9 @@ pub fn Device::create_render_target(
 /// handle every time while it lives; destroying the target invalidates it. A pass cannot sample
 /// its own target.
 pub fn Device::render_target_texture(self : Device, rt : RenderTarget) -> Result[Texture, GpuError] {
-  let cell = ptr_alloc(8L)
-  let h = pion_gpu_rt_texture(self.handle, rt.handle, cell)
-  let msg = take_err(cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let h = unsafe { pion_gpu_rt_texture(self.handle, rt.handle, cell) }
+  let msg = unsafe { take_err(cell) }
   if h <= 0L {
     return Err(error_from(h.to_int(), msg))
   }
@@ -807,8 +807,8 @@ fn opt_format(f : Option[TextureFormat]) -> Int {
 /// A render target from a full description (depth-only targets, a chosen depth format,
 /// mipmapped color), cleared to transparent black (depth 1).
 pub fn Device::create_render_target_ex(self : Device, desc : RenderTargetDesc) -> Result[RenderTarget, GpuError] {
-  let cell = ptr_alloc(8L)
-  let h = pion_gpu_rt_new_ex(
+  let cell = unsafe { ptr_alloc(8L) }
+  let h = unsafe { pion_gpu_rt_new_ex(
     self.handle,
     desc.width,
     desc.height,
@@ -817,8 +817,8 @@ pub fn Device::create_render_target_ex(self : Device, desc : RenderTargetDesc) -
     desc.sample_count,
     b2i(desc.mipmaps),
     cell,
-  )
-  let msg = take_err(cell)
+  ) }
+  let msg = unsafe { take_err(cell) }
   if h <= 0L {
     return Err(error_from(h.to_int(), msg))
   }
@@ -852,9 +852,9 @@ pub fn Device::create_depth_render_target(
 /// resolve multisampled depth refuses it (`InvalidArgument`). A pass drawing into the target
 /// cannot sample it.
 pub fn Device::render_target_depth_texture(self : Device, rt : RenderTarget) -> Result[Texture, GpuError] {
-  let cell = ptr_alloc(8L)
-  let h = pion_gpu_rt_depth_texture(self.handle, rt.handle, cell)
-  let msg = take_err(cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let h = unsafe { pion_gpu_rt_depth_texture(self.handle, rt.handle, cell) }
+  let msg = unsafe { take_err(cell) }
   if h <= 0L {
     return Err(error_from(h.to_int(), msg))
   }
@@ -864,13 +864,13 @@ pub fn Device::render_target_depth_texture(self : Device, rt : RenderTarget) -> 
 /// Regenerates levels 1.. of a mipmapped color texture (created with `mipmaps`, or a mipmapped
 /// render target's `render_target_texture`) from level 0, e.g. after rendering into it.
 pub fn Device::generate_mipmaps(self : Device, tex : Texture) -> Result[Unit, GpuError] {
-  let cell = ptr_alloc(8L)
-  let rc = pion_gpu_texture_generate_mipmaps(self.handle, tex.handle, cell)
-  status_unit(rc, cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { pion_gpu_texture_generate_mipmaps(self.handle, tex.handle, cell) }
+  unsafe { status_unit(rc, cell) }
 }
 
 pub fn Device::destroy_render_target(self : Device, rt : RenderTarget) -> Unit {
-  pion_gpu_rt_destroy(self.handle, rt.handle)
+  unsafe { pion_gpu_rt_destroy(self.handle, rt.handle) }
 }
 
 // Growable little-endian writer for the descriptors `native/pion_gpu.c` parses.
@@ -1160,10 +1160,10 @@ fn encode_pass_instanced(pass : RenderPassDesc, draws : Array[InstancedDraw]) ->
 /// Compiles and links a pipeline (`ShaderCompile` / `PipelineLink` carry the compiler log).
 pub fn Device::create_pipeline(self : Device, desc : PipelineDesc) -> Result[Pipeline, GpuError] {
   let blob = encode_pipeline(desc)
-  let cell = ptr_alloc(8L)
-  let h = pion_gpu_pipeline_new(self.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let h = unsafe { pion_gpu_pipeline_new(self.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell) }
   let _ = blob.length()
-  let msg = take_err(cell)
+  let msg = unsafe { take_err(cell) }
   if h <= 0L {
     return Err(error_from(h.to_int(), msg))
   }
@@ -1178,10 +1178,10 @@ pub fn Device::create_pipeline_with(
   options : PipelineOptions,
 ) -> Result[Pipeline, GpuError] {
   let blob = encode_pipeline_with(desc, Some(options))
-  let cell = ptr_alloc(8L)
-  let h = pion_gpu_pipeline_new(self.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let h = unsafe { pion_gpu_pipeline_new(self.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell) }
   let _ = blob.length()
-  let msg = take_err(cell)
+  let msg = unsafe { take_err(cell) }
   if h <= 0L {
     return Err(error_from(h.to_int(), msg))
   }
@@ -1226,10 +1226,10 @@ fn frame_pipelines(blobs : Array[Bytes], total : Int64) -> Bytes {
 fn create_pipelines_framed(dev : Device, blobs : Array[Bytes], total : Int64) -> Result[Array[Pipeline], GpuError] {
   let n = blobs.length()
   let frame = frame_pipelines(blobs, total)
-  let out = ptr_alloc((n * 8 + 8).to_int64())
-  let failed = ptr_alloc(8L)
-  let cell = ptr_alloc(8L)
-  let rc = pion_gpu_pipelines_new(
+  let out = unsafe { ptr_alloc((n * 8 + 8).to_int64()) }
+  let failed = unsafe { ptr_alloc(8L) }
+  let cell = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { pion_gpu_pipelines_new(
     dev.handle,
     bytes_data_ptr(frame),
     frame.length().to_int64(),
@@ -1237,19 +1237,19 @@ fn create_pipelines_framed(dev : Device, blobs : Array[Bytes], total : Int64) ->
     n.to_int64(),
     failed,
     cell,
-  )
+  ) }
   let _ = frame.length()
-  ptr_free(failed)
-  let msg = take_err(cell)
+  unsafe { ptr_free(failed) }
+  let msg = unsafe { take_err(cell) }
   if rc < 0 {
-    ptr_free(out)
+    unsafe { ptr_free(out) }
     return Err(error_from(rc, msg))
   }
   let pipes : Array[Pipeline] = []
   for i in 0..<n {
-    pipes.push(Pipeline::{ handle: ptr_read_i64(out, (i * 8).to_int64()) })
+    pipes.push(Pipeline::{ handle: unsafe { ptr_read_i64(out, (i * 8).to_int64()) } })
   }
-  ptr_free(out)
+  unsafe { ptr_free(out) }
   Ok(pipes)
 }
 
@@ -1295,7 +1295,7 @@ pub fn Device::create_pipelines_with(
 }
 
 pub fn Device::destroy_pipeline(self : Device, pipe : Pipeline) -> Unit {
-  pion_gpu_pipeline_destroy(self.handle, pipe.handle)
+  unsafe { pion_gpu_pipeline_destroy(self.handle, pipe.handle) }
 }
 
 /// Runs one pass into `target`: optional clears, then `draws` in order. Everything is
@@ -1308,10 +1308,10 @@ pub fn Device::render_pass(
   draws : Array[DrawCall],
 ) -> Result[Unit, GpuError] {
   let blob = encode_pass(pass, draws)
-  let cell = ptr_alloc(8L)
-  let rc = pion_gpu_render_pass(self.handle, target.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { pion_gpu_render_pass(self.handle, target.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell) }
   let _ = blob.length()
-  status_unit(rc, cell)
+  unsafe { status_unit(rc, cell) }
 }
 
 /// `render_pass` with instanced draws and several vertex buffer streams (checked the same way:
@@ -1323,18 +1323,18 @@ pub fn Device::render_pass_instanced(
   draws : Array[InstancedDraw],
 ) -> Result[Unit, GpuError] {
   let blob = encode_pass_instanced(pass, draws)
-  let cell = ptr_alloc(8L)
-  let rc = pion_gpu_render_pass(self.handle, target.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { pion_gpu_render_pass(self.handle, target.handle, bytes_data_ptr(blob), blob.length().to_int64(), cell) }
   let _ = blob.length()
-  status_unit(rc, cell)
+  unsafe { status_unit(rc, cell) }
 }
 
 fn target_size(dev : Device, target : RenderTarget) -> Result[(Int, Int), GpuError] {
-  let size = ptr_alloc(16L)
-  let rc = pion_gpu_rt_size(dev.handle, target.handle, size)
-  let w = ptr_read_i64(size, 0L).to_int()
-  let h = ptr_read_i64(size, 8L).to_int()
-  ptr_free(size)
+  let size = unsafe { ptr_alloc(16L) }
+  let rc = unsafe { pion_gpu_rt_size(dev.handle, target.handle, size) }
+  let w = unsafe { ptr_read_i64(size, 0L) }.to_int()
+  let h = unsafe { ptr_read_i64(size, 8L) }.to_int()
+  unsafe { ptr_free(size) }
   if rc != 0 {
     return Err(error_from(rc, ""))
   }
@@ -1354,10 +1354,10 @@ pub fn Device::read_rgba16f(self : Device, target : RenderTarget) -> Result[Byte
     return Err(GpuError::InvalidArgument("render target too large to read back as Rgba16Float bytes"))
   }
   let out = Bytes::new(w * h * 8)
-  let cell = ptr_alloc(8L)
-  let rc = pion_gpu_read_rgba16f(self.handle, target.handle, bytes_data_ptr(out), out.length().to_int64(), cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let rc = unsafe { pion_gpu_read_rgba16f(self.handle, target.handle, bytes_data_ptr(out), out.length().to_int64(), cell) }
   let _ = out.length()
-  match status_unit(rc, cell) {
+  match (unsafe { status_unit(rc, cell) }) {
     Ok(_) => Ok(out)
     Err(e) => Err(e)
   }
@@ -1367,19 +1367,19 @@ pub fn Device::read_rgba16f(self : Device, target : RenderTarget) -> Result[Byte
 /// the image), each pixel R, G, B, A. `Rgba8Unorm` / `Rgba8UnormSrgb` targets only (sRGB data
 /// is returned encoded, as stored).
 pub fn Device::read_rgba8(self : Device, target : RenderTarget) -> Result[Bytes, GpuError] {
-  let size = ptr_alloc(16L)
-  let rc = pion_gpu_rt_size(self.handle, target.handle, size)
-  let w = ptr_read_i64(size, 0L).to_int()
-  let h = ptr_read_i64(size, 8L).to_int()
-  ptr_free(size)
+  let size = unsafe { ptr_alloc(16L) }
+  let rc = unsafe { pion_gpu_rt_size(self.handle, target.handle, size) }
+  let w = unsafe { ptr_read_i64(size, 0L) }.to_int()
+  let h = unsafe { ptr_read_i64(size, 8L) }.to_int()
+  unsafe { ptr_free(size) }
   if rc != 0 {
     return Err(error_from(rc, ""))
   }
   let out = Bytes::new(w * h * 4)
-  let cell = ptr_alloc(8L)
-  let rc2 = pion_gpu_read_rgba8(self.handle, target.handle, bytes_data_ptr(out), out.length().to_int64(), cell)
+  let cell = unsafe { ptr_alloc(8L) }
+  let rc2 = unsafe { pion_gpu_read_rgba8(self.handle, target.handle, bytes_data_ptr(out), out.length().to_int64(), cell) }
   let _ = out.length()
-  match status_unit(rc2, cell) {
+  match (unsafe { status_unit(rc2, cell) }) {
     Ok(_) => Ok(out)
     Err(e) => Err(e)
   }
@@ -1390,5 +1390,5 @@ pub fn Device::read_rgba8(self : Device, target : RenderTarget) -> Result[Bytes,
 /// linking `packages/gpu` directly. This is a pointer to static read-only metadata, not a GPU
 /// resource handle.
 pub fn host_api_v1() -> Ptr {
-  pion_gpu_host_api_v1()
+  unsafe { pion_gpu_host_api_v1() }
 }

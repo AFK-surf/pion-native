@@ -1,7 +1,5 @@
 // Standalone Windows C11 test for pion_fs_ops FsWatch (ReadDirectoryChangesW backend).
-// Built and executed on Windows CI:
-//   gcc -std=c11 -O2 -Wall -Wextra -Werror packages/fs_ops/native/pion_fs_ops.c \
-//       packages/fs_ops/native/pion_fs_ops_watch_win_test.c -lbcrypt -lshell32 -lole32 -o test.exe
+// Built and executed on Windows CI with -std=c11 -O2 -Wall -Wextra -Werror.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN

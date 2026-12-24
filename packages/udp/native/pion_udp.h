@@ -209,6 +209,9 @@ int32_t pion_udp_poller_remove(int64_t poller, int64_t sock);
 // wait that a close or a wake must end, the poller stops blocking: the wait still reports that event,
 // and from then on a wait with nothing due returns the OS error at once. Close such a poller.
 int32_t pion_udp_poller_wait(int64_t poller, pion_udp_event_t *out_events, int32_t max_events, int32_t timeout_ms);
+// `pion_udp_poller_wait` with its limit in microseconds (-1: none), never early. Linux and Android keep it by `ppoll`,
+// Apple's systems by `select` below 20 ms; Windows, and longer waits on Apple's, round it up to whole milliseconds.
+int32_t pion_udp_poller_wait_us(int64_t poller, pion_udp_event_t *out_events, int32_t max_events, int64_t timeout_us);
 // Makes the current or the next `pion_udp_poller_wait` return a WAKE event.
 int32_t pion_udp_poller_wake(int64_t poller);
 // Closes the poller (its sockets stay open); a wait in progress returns PION_UDP_E_BAD_HANDLE.

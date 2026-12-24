@@ -66,10 +66,18 @@ finish() {
   fi
 }
 
+# ffmpeg is no workspace member, since it needs FFmpeg's libraries: only the Linux job installs them.
+with_ffmpeg() { [ "$(uname -s)" = Linux ]; }
+
+check_fmt() {
+  ok_json "$PIONC" fmt --check --json . && ok_json "$PIONC" fmt --check --json packages/ffmpeg
+}
+
 check() {
   ok_json "$PIONC" check --json . &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
-    ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke
+    ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke || return 1
+  if with_ffmpeg; then ok_json "$PIONC" check --json packages/ffmpeg; fi
 }
 
 build_rest() {
@@ -89,7 +97,7 @@ flags() { # option: once for every package of UDP_PKGS
 
 rc=0
 jobs=""
-start fmt ok_json "$PIONC" fmt --check --json .
+start fmt check_fmt
 start check check
 finish
 if [ "$rc" -ne 0 ]; then
@@ -100,6 +108,7 @@ say "formatted and checked"
 # shellcheck disable=SC2046 # word-split package lists on purpose
 start test no_failed "$PIONC" test --json $(flags --exclude) .
 start build build_rest
+if with_ffmpeg; then start ffmpeg no_failed "$PIONC" test --json packages/ffmpeg; fi
 finish
 say "tests and e2e without UDP or tight limits run, the others built"
 

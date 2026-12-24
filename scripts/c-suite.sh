@@ -24,7 +24,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-ALL_PKGS="sqlite udp tcp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu sysproxy"
+ALL_PKGS="sqlite udp tcp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu sysproxy ffmpeg"
 PKGS=${*:-$ALL_PKGS}
 
 trap 'wait; rm -rf "$WORK"' EXIT
@@ -146,6 +146,23 @@ else
   ZSTD_FLAGS=$(pkg-config --cflags --libs libzstd 2>/dev/null || echo "-lzstd")
 fi
 # }}}
+# {{{ ffmpeg
+# FFmpeg 5.1 or later as pkg-config finds it. Left out where there is none, but never on Linux CI.
+FFMPEG_LIBS="libavformat libavcodec libswscale libswresample libavutil"
+# shellcheck disable=SC2086 # word-split the list on purpose
+FFMPEG_FLAGS=$(pkg-config --cflags --libs $FFMPEG_LIBS 2>/dev/null || true)
+case " $PKGS " in
+  *" ffmpeg "*)
+    if [ -z "$FFMPEG_FLAGS" ]; then
+      if [ "$OS" = Linux ] && [ -n "${GITHUB_ACTIONS:-}" ]; then
+        echo "FAIL ffmpeg: its libraries are not installed" >&2
+        exit 1
+      fi
+      echo "skip ffmpeg: its libraries are not installed"
+      PKGS=$(echo " $PKGS " | sed 's/ ffmpeg / /')
+    fi ;;
+esac
+# }}}
 # {{{ opus
 # The vendored libopus is compiled into the package. OPUS_SYS is a system copy, if there happens to be one
 # (nothing installs it), for the `external_sys` link mode only.
@@ -175,6 +192,7 @@ libs_for() {
     sqlite) echo "-lsqlite3 -lpthread" ;;
     opus) echo "-lm -lpthread" ;;
     zstd) echo "$ZSTD_FLAGS -lpthread" ;;
+    ffmpeg) echo "$FFMPEG_FLAGS -lm -lpthread" ;;
     keyring) echo "$(on_darwin "-framework Security -framework CoreFoundation" -ldl) -lpthread" ;;
     fs_ops) echo "$(on_darwin "-framework CoreServices -framework CoreFoundation" "") -lpthread" ;;
     netwatch) echo "$(on_darwin -lresolv "") -lpthread" ;;
@@ -506,6 +524,7 @@ ios_sdk_compile() {
         done ;;
       # }}}
       zstd) ;; # its library is not in the iOS SDK
+      ffmpeg) ;; # nor is FFmpeg
       *)
         ios_source "$pkg" "$pkg" "$ROOT/packages/$pkg/native/pion_$pkg.c" -std=c11 ;;
     esac
@@ -565,6 +584,7 @@ pkg_env() {
   case "$1" in
     opus) echo "opus=$OPUS_SYS" ;;
     zstd) echo "zstd=$ZSTD_FLAGS" ;;
+    ffmpeg) echo "ffmpeg=$FFMPEG_FLAGS $(pkg-config --modversion $FFMPEG_LIBS 2>/dev/null | tr '\n' ' ')" ;;
   esac
 }
 

@@ -1,0 +1,268 @@
+// Tests for `packages/ffmpeg` on media it writes itself, with encoders every FFmpeg build has: an
+// exact round trip (ffv1 + pcm_s16le), a lossy one with seeks, scaling and resampling (mpeg4 + aac),
+// a transcode, explicit times, refusals and handle safety. Threads: `native/pion_ffmpeg_test.c`.
+
+extern "C" fn pion_ffmpeg_test_tmp_dir(out : Ptr, cap : Int64) -> Int
+extern "C" fn pion_ffmpeg_test_remove(path : Ptr) -> Unit
+
+let W : Int = 64
+let H : Int = 48
+let FRAMES : Int = 30
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ok_or_panic[T](r : Result[T, FfmpegError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect_err[T](r : Result[T, FfmpegError], want : FfmpegError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected " + want.message() + ", got Ok")
+    Err(e) => {
+      if e != want {
+        panic(what + ": expected " + want.message() + ", got " + e.message())
+      }
+    }
+  }
+}
+
+fn tmp_dir() -> String {
+  let buf = ptr_alloc(256L)
+  if pion_ffmpeg_test_tmp_dir(buf, 256L) != 0 {
+    panic("no temporary directory")
+  }
+  let s = cstr_to_str(buf)
+  ptr_free(buf)
+  s
+}
+
+fn clean(dir : String, names : Array[String]) -> Unit {
+  for name in names {
+    let path = dir + "/" + name
+    pion_ffmpeg_test_remove(str_data_ptr(path))
+    let _ = path.length()
+  }
+  pion_ffmpeg_test_remove(str_data_ptr(dir))
+  let _ = dir.length()
+}
+
+// Every pixel the grey `20 + i * 6`, so that a decoded picture says which one it is.
+fn grey(i : Int) -> Bytes {
+  let out = Bytes::new(W * H * 4)
+  for p in 0..<(W * H) {
+    for c in 0..<3 {
+      out[p * 4 + c] = (20 + i * 6).to_byte()
+    }
+    out[p * 4 + 3] = (255).to_byte()
+  }
+  out
+}
+
+fn is_grey(rgba : Bytes, i : Int, by : Int) -> Bool {
+  let d = rgba[rgba.length() / 2 + 1].to_int() - (20 + i * 6)
+  d <= by && d >= 0 - by
+}
+
+// 40 ms of stereo at 48 kHz, different in every block.
+fn sound(i : Int) -> Bytes {
+  let out = Bytes::new(1920 * 4)
+  for k in 0..<out.length() {
+    out[k] = if k % 2 == 0 { ((k * 7 + i * 13) & 255).to_byte() } else { ((k / 64 + i) & 31).to_byte() }
+  }
+  out
+}
+
+fn make(path : String, video : VideoConfig, audio : AudioConfig) -> Unit {
+  let w = ok_or_panic(Writer::create(path, Some(video), Some(audio)), "create " + path)
+  for i in 0..<FRAMES {
+    ok_or_panic(w.write_video(grey(i)), "write_video")
+    ok_or_panic(w.write_audio(sound(i)), "write_audio")
+  }
+  ok_or_panic(w.finish(), "finish")
+  expect_err(w.finish(), FfmpegError::Finished, "finish twice")
+  expect_err(w.write_video(grey(0)), FfmpegError::Finished, "write after finish")
+  ok_or_panic(w.close(), "close")
+  expect_err(w.close(), FfmpegError::BadHandle, "close twice")
+}
+
+fn make_mp4(path : String) -> Unit {
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4", bit_rate: 2000000L, options: [("g", "10")] }
+  make(path, video, AudioConfig::{ ..audio_config(48000, 2), encoder: "aac" })
+}
+
+test "lossless round trip: every byte of pictures and samples, and their times" {
+  let dir = tmp_dir()
+  let path = dir + "/a.mkv"
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "ffv1", pixel_format: "bgr0" }
+  make(path, video, AudioConfig::{ ..audio_config(48000, 2), encoder: "pcm_s16le" })
+  let r = ok_or_panic(Reader::open(path, read_options()), "open")
+  let info = ok_or_panic(r.info(), "info")
+  expect(info.format.contains("matroska"), "format " + info.format)
+  expect(info.streams.length() == 2 && info.video == Some(0) && info.audio == Some(1), "streams")
+  let v = info.streams[0]
+  expect(v.kind == StreamKind::Video && v.codec == "ffv1" && v.pixel_format == "bgr0", "video codec " + v.codec)
+  expect(v.width == W && v.height == H && v.fps_num == 25 * v.fps_den && v.rotation == 0, "video shape")
+  let a = info.streams[1]
+  expect(a.kind == StreamKind::Audio && a.codec == "pcm_s16le" && a.sample_rate == 48000 && a.channels == 2, "audio")
+  let mut pictures = 0
+  let mut at = 0
+  let mut open = true
+  while open {
+    match ok_or_panic(r.read_frame(), "read_frame") {
+      Some(Video(f)) => {
+        expect(f.width == W && f.height == H && f.rgba == grey(pictures), "picture " + pictures.to_string())
+        expect(f.pts_us == (pictures * 40000).to_int64() && f.duration_us == 40000L, "picture time")
+        pictures = pictures + 1
+      }
+      Some(Audio(f)) => {
+        expect(f.pcm.length() == f.samples * f.channels * 2, "samples")
+        for i in 0..<f.pcm.length() {
+          let block = (at + i) / 7680
+          let k = (at + i) % 7680
+          let want = if k % 2 == 0 { (k * 7 + block * 13) & 255 } else { (k / 64 + block) & 31 }
+          expect(f.pcm[i].to_int() == want, "sample byte " + (at + i).to_string())
+        }
+        at = at + f.pcm.length()
+      }
+      None => {
+        open = false
+      }
+    }
+  }
+  expect(pictures == FRAMES && at == FRAMES * 7680, "all of it")
+  ok_or_panic(r.close(), "close")
+  expect_err(r.read_frame(), FfmpegError::BadHandle, "read after close")
+  expect_err(r.info(), FfmpegError::BadHandle, "info after close")
+  expect_err(r.seek(0L), FfmpegError::BadHandle, "seek after close")
+  clean(dir, ["a.mkv"])
+}
+
+test "mp4: probe, exact seek, scaling, resampling" {
+  let dir = tmp_dir()
+  let path = dir + "/b.mp4"
+  make_mp4(path)
+  let info = ok_or_panic(probe(path), "probe")
+  expect(info.video == None && info.audio == None && info.streams.length() == 2, "a probe decodes nothing")
+  expect(info.streams[0].codec == "mpeg4" && info.streams[1].codec == "aac", "codecs")
+  match info.duration_us {
+    Some(d) => expect(d > 1150000L && d < 1300000L, "duration " + d.to_string())
+    None => panic("no duration")
+  }
+  for i in [17, 0, 29, 9, 10] {
+    match ok_or_panic(picture_at(path, (i * 40000 + 20000).to_int64(), width=32), "picture_at") {
+      Some(f) => {
+        expect(f.width == 32 && f.height == 24 && f.rgba.length() == 32 * 24 * 4, "scaled size")
+        expect(f.pts_us == (i * 40000).to_int64() && is_grey(f.rgba, i, 6), "picture " + i.to_string())
+      }
+      None => panic("no picture " + i.to_string())
+    }
+  }
+  expect(ok_or_panic(picture_at(path, 9000000L), "past the end").is_none(), "nothing past the end")
+
+  let mono = ReadOptions::{ ..read_options(), video: false, sample_rate: 16000, channels: 1 }
+  let r = ok_or_panic(Reader::open(path, mono), "open mono")
+  let mut samples = 0
+  let mut open = true
+  while open {
+    match ok_or_panic(r.read_frame(), "read mono") {
+      Some(Audio(f)) => {
+        expect(f.sample_rate == 16000 && f.channels == 1 && f.pcm.length() == f.samples * 2, "mono 16 kHz")
+        samples = samples + f.samples
+      }
+      Some(Video(_)) => panic("a picture nobody asked for")
+      None => {
+        open = false
+      }
+    }
+  }
+  expect(samples > 18800 && samples < 20400, "1.2 s of samples, got " + samples.to_string())
+  ok_or_panic(r.close(), "close")
+  clean(dir, ["b.mp4"])
+}
+
+test "transcode, and explicit times" {
+  let dir = tmp_dir()
+  let from = dir + "/c.mp4"
+  let to = dir + "/c.mkv"
+  make_mp4(from)
+  let r = ok_or_panic(Reader::open(from, read_options()), "open")
+  let w = ok_or_panic(
+    Writer::create(
+      to,
+      Some(VideoConfig::{ ..video_config(W, H, 25), encoder: "ffv1" }),
+      Some(AudioConfig::{ ..audio_config(48000, 2), encoder: "flac" }),
+    ),
+    "create",
+  )
+  let mut open = true
+  while open {
+    match ok_or_panic(r.read_frame(), "read") {
+      Some(Video(f)) => expect(ok_or_panic(w.write_video_at(f.rgba, f.pts_us), "write_video_at"), "kept")
+      Some(Audio(f)) => ok_or_panic(w.write_audio(f.pcm), "write_audio")
+      None => {
+        open = false
+      }
+    }
+  }
+  expect(!ok_or_panic(w.write_video_at(grey(0), 40000L), "a taken slot"), "a taken slot drops the picture")
+  expect_err(w.write_video_at(grey(0), -5L), FfmpegError::BadArg, "a time before the start")
+  expect_err(w.write_video(Bytes::new(7)), FfmpegError::BadArg, "a picture of another size")
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close writer")
+  ok_or_panic(r.close(), "close reader")
+  match ok_or_panic(picture_at(to, 20L * 40000L), "picture of the copy") {
+    Some(f) => expect(f.pts_us == 800000L && is_grey(f.rgba, 20, 8), "picture 20 of the copy")
+    None => panic("no picture 20")
+  }
+  clean(dir, ["c.mp4", "c.mkv"])
+}
+
+test "refusals" {
+  expect_err(probe("/nonexistent/x.mp4"), FfmpegError::NotFound, "a missing file")
+  match probe("http://127.0.0.1:9/x.mp4") {
+    Err(NotFound) => ()
+    Err(Other(-22)) => () // Windows: no valid file name
+    Err(e) => panic("a path is never a URL, got " + e.message())
+    Ok(_) => panic("a path is never a URL")
+  }
+  expect_err(probe(""), FfmpegError::BadArg, "an empty path")
+  expect_err(Reader::open_bytes(Bytes::new(0), read_options()), FfmpegError::BadArg, "no bytes")
+  expect_err(Reader::open_bytes("no media at all".to_bytes(), read_options()), FfmpegError::InvalidData, "text")
+  expect_err(
+    Reader::open("x", ReadOptions::{ ..read_options(), width: 60000, height: 60000 }),
+    FfmpegError::Limit,
+    "a picture too large",
+  )
+  let dir = tmp_dir()
+  let path = dir + "/no.mp4"
+  let v = VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4" }
+  expect_err(Writer::create(path, None, None), FfmpegError::BadArg, "nothing to write")
+  expect_err(
+    Writer::create(path, Some(VideoConfig::{ ..v, encoder: "no_such" }), None),
+    FfmpegError::NoCodec,
+    "an unknown encoder",
+  )
+  expect_err(
+    Writer::create(path, Some(VideoConfig::{ ..v, options: [("no_such", "1")] }), None),
+    FfmpegError::BadOption,
+    "an unknown option",
+  )
+  expect_err(
+    Writer::create(path, Some(VideoConfig::{ ..v, options: [("a=b", "1")] }), None),
+    FfmpegError::BadArg,
+    "a malformed option",
+  )
+  expect_err(Writer::create(path, Some(VideoConfig::{ ..v, width: 63 }), None), FfmpegError::BadArg, "an odd width")
+  expect_err(probe(path), FfmpegError::NotFound, "a refused writer leaves no file")
+  clean(dir, [])
+  expect(has_encoder("mpeg4") && has_decoder("aac") && !has_encoder("no_such"), "codecs by name")
+  expect(version().length() > 0 && license().contains("GPL"), "version and licence")
+  expect(FfmpegError::Other(-5).message().length() > 0, "FFmpeg's own messages")
+}

@@ -1,6 +1,6 @@
 # ffmpeg
 
-Audio and video files for Pion over the system FFmpeg libraries: describe a file, decode it to RGBA pictures and PCM16 samples, seek to an exact picture, run both through filter graphs, and encode and mux a new one.
+Audio and video files for Pion over the system FFmpeg libraries: describe a file, decode it to RGBA pictures and PCM16 samples, seek to an exact picture, run both through filter graphs, and encode and mux a new one. Change its container, trim it and join several without encoding again.
 
 ```sh
 pionc add ffmpeg --registry https://github.com/AFK-surf/pion-native.git
@@ -35,6 +35,34 @@ w.finish()?
 w.close()?
 r.close()?
 ```
+
+Without encoding again, at about the speed of copying the file:
+
+```pion
+// Another container; only the sound
+ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mkv")])?
+ffmpeg::remux("sound.m4a", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Audio)?
+
+// 5.5 s to 12.3 s, really from the keyframe before 5.5 s: `starts[0]`
+let piece = ffmpeg::Clip::{ ..ffmpeg::clip("in.mp4"), start_us: 5500000L, end_us: Some(12300000L) }
+let starts = ffmpeg::remux("piece.mp4", [piece])?
+// Played from 5.5 s, for a web page. The pictures from the keyframe on stay in the file: see below
+let exact = ffmpeg::Clip::{ ..piece, hide_before_start: true }
+ffmpeg::remux("exact.mp4", [exact], index_first=true)?
+let snap = ffmpeg::keyframes(ffmpeg::Source::File("in.mp4"), from_us=0L, to_us=Some(60000000L))?
+
+// Several, with progress; `close` before `done` cancels
+let m = ffmpeg::Remuxer::create("joined.mp4", [piece, ffmpeg::clip("in.mp4")])?
+while true {
+  let p = m.step()?
+  if p.done {
+    break
+  }
+}
+m.close()?
+```
+
+`examples/cut` is that as a program: `pionc run examples/cut -- out.mp4 in.mp4@5.5-12.3 in.mp4@20-30`.
 
 The writer takes pictures of its configured size and samples of its configured rate and channels. Ask the reader for the same, as here: samples of another rate would play at the wrong speed.
 
@@ -80,7 +108,21 @@ let look = ffmpeg::Filter::open(
 - **Writer**: any container and encoder this FFmpeg build has (`has_encoder`). Without an encoder name the container's usual one is used, which depends on the build. `write_video` places a picture one frame after the last, `write_video_at` at the frame nearest to a time.
 - **Filter**: a graph in FFmpeg's own [filter language](https://ffmpeg.org/ffmpeg-filters.html), with up to 64 inputs of RGBA pictures or PCM16 samples and one output of either. Times go in and come out in microseconds, so `setpts`, `atempo`, `fps` and `trim` do to them what they say. Which filters there are depends on the build: `eq` and `boxblur`, for two, only in GPL ones, `drawtext` only with FreeType, `subtitles` and `ass` only with libass (`NoFilter`).
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
-- **Not there**: network input, hardware frames, subtitle streams, and copying streams without decoding them.
+- **Not there**: network input, hardware frames, and decoding or encoding subtitle streams (they can be copied).
+
+### Copying without encoding (`Remuxer`, `remux`)
+
+- **Output**: written to `<path>.<random>.part` beside it, and renamed once complete. After a cancel or a failure that file is gone and what was at the path is untouched; only a killed process leaves the `.part` file. The output may be one of the inputs. A symbolic link at the path is replaced by the file, and what it points to stays as it is; one to something other than a file is refused.
+- **Start of a clip**: video can only start at a keyframe, so it starts at the last one shown by the time asked for, and the sound with it; `starts` says where, `keyframe_before` and `keyframes` say so beforehand. Pictures of an open GOP that are shown before that keyframe are left out: they need what was cut off.
+- **Exact start** (`hide_before_start`, off by default): the file still begins with the keyframe, and an MP4 edit list tells players to begin with the picture shown at `start_us`, and the sound with it. **What comes before stays in the file. It is hidden from the audience, not removed: anyone can take it out again, and a player that ignores edit lists shows it. Never use this to cut something private away; encode the piece again for that.** Only the first clip can do it (`COPY_HIDE_LATER`: an edit list for the middle of a file would stop at every join), and only MP4 and MOV (`COPY_MP4_ONLY`); it never falls back to the keyframe silently.
+- **End of a clip**: pictures shown from `end_us` on are left out, except those up to the next one that a B-frame before the end is decoded from (1 to 3, as a rule).
+- **Joining**: every clip needs the streams of the first, with the same codec, size, format, colour tags, rotation, sound format (speaker layouts are compared where both files name one) and codec headers; otherwise a `JOIN_*` code says what differs and nothing is written. That fits clips of one recording, one camera setting or one export. A later clip of H.264 or HEVC must also start at an IDR picture: at the keyframe of an open GOP the decoder would go on with pictures of the clip before (`JOIN_OPEN_GOP`).
+- **Times**: start at 0 in every container that allows it, whatever the input's clock (also an MPEG-TS clock that starts again after 26.5 hours). Where clips meet, the next one starts with the end of the picture, and the sound goes on without a gap; it moves against the picture by less than half a packet (11 ms for AAC), and not more with every clip. An input whose clock jumps back by more than a second, or whose times would make a file of more than 35 years, is refused as `InvalidData`. A gap in the sound stays where it is; only for ALAC, FLAC and Vorbis in MP4 or MOV, whose packets do not say how long they are, a clip that starts inside one can get its sound seconds late.
+- **Kept**: rotation, colour tags, HDR metadata, pixel shape, languages and other stream tags, title and other tags the output container knows, and chapters, cut and moved with the clips. Covers in MP4, MOV, M4A, MP3 and FLAC. Subtitles where the container takes their format (no conversion; MPEG-TS takes DVB subtitles and teletext); one that is on when its clip ends ends with it, and none moves the next clip. Where another clip follows, they end with the picture and sound that are copied, also when those are over before the end asked for. That is read from the packets around that end when the next clip is added; where they do not tell (a live recording that states no length), from the whole clip once more. PGS subtitles (Blu-ray) are the exception: an empty one behind each takes it off the screen, and when a clip ends between the two, the subtitle stays until the next one comes, also over the next clip.
+- **Lost**: covers in other containers, timecode and other data tracks, attached fonts, tags the output container has no place for (QuickTime's own keys, `com.apple.*`), tags and covers of all clips but the first. Chapters of the clips behind one whose length its file does not tell for certain (a live recording in Matroska, some MPEG-TS): where they belong is not known when they are written. Matroska rounds times to milliseconds. FFmpeg 5.1 writes no rotation into Matroska (6.1 does).
+- **Hidden beginnings**: pictures that an MP4 edit list hides stay hidden when the output is MP4 or MOV and they come first. Elsewhere they are shown, and `starts` is below 0 for such a clip.
+- **Refused**: raw H.264 and AVI with B-frames, whose packets have no times (`COPY_NO_TIMES`); part of a FLAC stream in a `.flac` file, whose frames are numbered (`COPY_CONTAINER`: use `.mka` or `.mp4`); some H.264 with B-frames whose pictures lie several seconds apart (`InvalidData`); a file whose streams lie so far apart that more than 64 MiB would have to wait in memory for the end of the picture (`Limit`; the file itself may be fine).
+- **Index of an MP4**: at the end, as FFmpeg does by default, so a web page has to ask for the end of the file before it can play. `index_first` puts it at the beginning: the file is then written twice, the second time in the last `step`, which can take as long as copying it (a `close` stops that too). MP4 and MOV only (`COPY_MP4_ONLY`).
 
 ## Safety
 

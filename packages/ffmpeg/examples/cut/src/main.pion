@@ -1,0 +1,106 @@
+// Cuts, joins and rewraps media without encoding it again:
+//
+//   cut OUT IN[@START[-END]] ...      times in seconds, one piece after another
+//   cut --audio OUT IN ...            only the sound (--video: only the pictures)
+//   cut --exact OUT IN@START ...      MP4 / MOV: play from START, not from the keyframe before it. The
+//                                     pictures between stay in the file, for anyone to find
+//   cut --web OUT IN ...              MP4 / MOV: the index first, to play while loading
+//   cut --keys IN                     the keyframes, where a piece can start
+import "ffmpeg"
+
+fn print_line(world : World, s : String) -> Unit {
+  io_println(world, s)
+}
+
+fn seconds(s : String) -> Option[Int64] {
+  match s.to_double() {
+    Some(v) => Some((v * 1000000.0).to_int64())
+    None => None
+  }
+}
+
+// `path@start-end` as a clip; `None` when the times cannot be read.
+fn piece(arg : String) -> Option[ffmpeg::Clip] {
+  let at = arg.split("@")
+  if at.length() != 2 {
+    return Some(ffmpeg::clip(arg))
+  }
+  let times = at[1].split("-")
+  let start_us = seconds(times[0])?
+  let end_us = if times.length() > 1 { Some(seconds(times[1])?) } else { None }
+  Some(ffmpeg::Clip::{ ..ffmpeg::clip(at[0]), start_us, end_us })
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, ffmpeg::FfmpegError] {
+  if args.length() == 2 && args[0] == "--keys" {
+    for t in ffmpeg::keyframes(ffmpeg::Source::File(args[1]))? {
+      print_line(world, t.to_string())
+    }
+    return Ok(())
+  }
+  let mut streams = ffmpeg::Streams::All
+  let mut exact = false
+  let mut web = false
+  let mut at = 0
+  while at < args.length() && args[at].starts_with("--") {
+    match args[at] {
+      "--audio" => {
+        streams = ffmpeg::Streams::Audio
+      }
+      "--video" => {
+        streams = ffmpeg::Streams::Video
+      }
+      "--exact" => {
+        exact = true
+      }
+      "--web" => {
+        web = true
+      }
+      _ => return Err(ffmpeg::FfmpegError::BadArg)
+    }
+    at = at + 1
+  }
+  if args.length() < at + 2 {
+    return Err(ffmpeg::FfmpegError::BadArg)
+  }
+  let clips : Array[ffmpeg::Clip] = []
+  for i in (at + 1)..<args.length() {
+    match piece(args[i]) {
+      Some(c) => clips.push(ffmpeg::Clip::{ ..c, hide_before_start: exact && clips.length() == 0 })
+      None => return Err(ffmpeg::FfmpegError::BadArg)
+    }
+  }
+  let m = ffmpeg::Remuxer::create(args[at], clips, streams=streams, index_first=web)?
+  for t in m.starts() {
+    print_line(world, "starts at " + t.to_string() + " us")
+  }
+  let mut open = true
+  while open {
+    match m.step(budget_ms=200) {
+      Ok(p) => {
+        print_line(world, p.copied_us.to_string() + " / " + p.total_us.to_string() + " us, " + p.bytes_written.to_string() + " bytes")
+        open = !p.done
+      }
+      Err(e) => {
+        let _ = m.close()
+        return Err(e)
+      }
+    }
+  }
+  m.close()
+}
+
+pub fn main(world : World) -> Int {
+  let argv = world_args(world)
+  let args : Array[String] = []
+  for i in 1..<argv.length() {
+    args.push(argv[i])
+  }
+  match run(world, args) {
+    Ok(_) => 0
+    Err(e) => {
+      print_line(world, "cut: " + e.message())
+      1
+    }
+  }
+}

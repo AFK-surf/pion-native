@@ -131,6 +131,7 @@ static uint64_t a_fetch_sub64(volatile uint64_t *p, uint64_t v) {
 #define PION_FFMPEG_SLOT_READER 1u
 #define PION_FFMPEG_SLOT_WRITER 2u
 #define PION_FFMPEG_SLOT_FILTER 3u
+#define PION_FFMPEG_SLOT_REMUX  4u
 
 typedef struct pion_ffmpeg_slot {
     volatile uint64_t state;      // generation << 17 | closing << 16 | inflight
@@ -335,6 +336,19 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_FILTER_OPTION: own = "unknown filter option"; break;
     case PION_FFMPEG_E_BAD_GRAPH: own = "malformed filter graph, or inputs and outputs left open"; break;
     case PION_FFMPEG_E_NOMEM: own = "memory allocation failed"; break;
+    case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
+    case PION_FFMPEG_E_HIDE_LATER: own = "only the first clip can hide its beginning"; break;
+    case PION_FFMPEG_E_CONTAINER: own = "the output container cannot hold a chosen stream"; break;
+    case PION_FFMPEG_E_EMPTY: own = "nothing of the input lies in the range"; break;
+    case PION_FFMPEG_E_NO_TIMES: own = "the input's packets lack the times a copy needs"; break;
+    case PION_FFMPEG_E_JOIN_STREAM: own = "an input lacks a stream the first one has"; break;
+    case PION_FFMPEG_E_JOIN_CODEC: own = "an input's codec or profile differs from the first one's"; break;
+    case PION_FFMPEG_E_JOIN_VIDEO: own = "an input's picture size or format differs from the first one's"; break;
+    case PION_FFMPEG_E_JOIN_COLOR: own = "an input's colour tags differ from the first one's"; break;
+    case PION_FFMPEG_E_JOIN_TURN: own = "an input's rotation differs from the first one's"; break;
+    case PION_FFMPEG_E_JOIN_AUDIO: own = "an input's sample rate, channels or format differ from the first one's"; break;
+    case PION_FFMPEG_E_JOIN_HEADER: own = "an input's codec headers differ from the first one's"; break;
+    case PION_FFMPEG_E_JOIN_OPEN: own = "a later clip starts at an open GOP's keyframe, no clean break"; break;
     default: break;
     }
     if (own != NULL) {
@@ -2894,4 +2908,1631 @@ int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
     }
     release(s);
     return n;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remuxer: copies packets, never decodes
+// ---------------------------------------------------------------------------------------------
+//
+// Times: `rel` is the caller's (microseconds from the input's start, as the reader gives them). Every
+// clip has one offset per stream, in ticks of the output stream, so rounding never moves two packets
+// of a clip against each other.
+//
+// Video starts at a keyframe, without the packets after it that are shown before it (an open GOP's:
+// they need the GOP that was cut off). At the end, packets shown past it are held back and written
+// only when one shown before the end comes after them, since that one may refer to them. The clip then
+// ends with the last of those, so that no picture is missing before it.
+
+#include <libavutil/random_seed.h>
+#include <libavutil/time.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+#define COPY_MARGIN_US  1000000  // read from this far before a start: audio may lie before its video
+#define COPY_STEP_US    40000    // at most this lies between two decode times made up here
+#define COPY_SLACK_US   10000000 // streams of a file lie at most this far apart (FFmpeg's own limit)
+#define COPY_JOIN_US    50000    // audio may outlast the video by this much without moving the next clip
+#define COPY_LONG_US    (INT64_C(1) << 50) // 35 years: no output is longer
+#define COPY_HELD_BYTES (INT64_C(64) << 20) // packets held back, all together
+#define COPY_HELD_EACH  1024     // counted for each packet besides its data
+#define COPY_MAX_STREAMS 256
+#define FLAC_INFO       34       // bytes of a FLAC STREAMINFO
+
+typedef struct packets {
+    AVPacket **at;
+    int n, cap;
+    int64_t bytes;
+} packets_t;
+
+// One output stream, and where the current clip is in it.
+typedef struct lane {
+    int source;      // stream of the first input
+    int type_nth;    // the how manieth of its type there
+    int in;          // stream of the current input
+    int cover;       // an attached picture: one packet, `held.at[0]`, written first
+    int64_t last_dts; // ticks of the output, UNKNOWN = none yet
+    int64_t end;      // where its last packet ends, ticks of the output
+    int64_t off;      // clip: subtracted from its times, in ticks of the output
+    int64_t key_pts;  // clip, video: the keyframe it started with, input ticks; UNKNOWN = not yet
+    int64_t reach;    // clip, video: when the last picture given so far is shown, rel
+    int started, done;
+    packets_t held;    // past the end, so far
+    packets_t undated; // no dts yet
+} lane_t;
+
+typedef struct clip {
+    char *url;     // NULL: `mem`
+    uint8_t *mem;
+    int64_t mem_len;
+    int64_t start_us; // rel, where it really starts
+    int64_t end_us;   // rel, UNKNOWN = the input's end
+    int64_t seek_us;  // rel, where reading starts
+    int64_t zero_us;  // rel time that lands on the clip's place in the output
+    int64_t dur_us;   // estimate
+    int64_t stop_us;  // rel, where its subtitles end when a clip follows; UNKNOWN = not known
+    int whole_start;  // from the first packet on
+    int hide;         // shown from `zero_us` on, though it starts at the keyframe before
+} clip_t;
+
+typedef struct remux {
+    AVFormatContext *fmt;
+    AVFormatContext *like; // the streams as the first input has them: muxers change their own
+    pion_ffmpeg_slot_t *slot; // of the running call
+    int ending;               // writing the trailer
+    int index_first;
+    char *path; // UTF-8, without protocol
+    char *temp;
+    int temp_made;
+    int which;
+    int64_t only[COPY_MAX_STREAMS];
+    int n_only;
+    lane_t *lanes;
+    int n_lanes;
+    clip_t *clips;
+    int n_clips;
+    int header, over, complete;
+    AVPacket *pkt;
+
+    reader_t *in; // the current input
+    int clip;
+    int primary;      // lane that decides where a clip starts
+    int64_t base_us;  // where the current clip lies in the output
+    int64_t wrote;    // packets of the current clip
+    int64_t held_bytes; // in all lanes
+    int unsure;       // how long a clip so far is, so that nobody knows where the next one starts
+    int64_t total_us;
+    int64_t shown_us;
+    int64_t bytes;
+} remux_t;
+
+#if defined(_WIN32)
+static wchar_t *wide(const char *s) {
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+    wchar_t *w = n > 0 ? malloc((size_t)n * sizeof(*w)) : NULL;
+    if (w != NULL) {
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, n);
+    }
+    return w;
+}
+// Creates a file that was not there. 0 or an AVERROR.
+static int file_create(const char *path) {
+    wchar_t *w = wide(path);
+    HANDLE f = w == NULL ? INVALID_HANDLE_VALUE : CreateFileW(w, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD e = w == NULL ? ERROR_INVALID_NAME : GetLastError();
+    free(w);
+    if (f != INVALID_HANDLE_VALUE) {
+        CloseHandle(f);
+        return 0;
+    }
+    return e == ERROR_FILE_EXISTS ? AVERROR(EEXIST)
+           : e == ERROR_PATH_NOT_FOUND || e == ERROR_FILE_NOT_FOUND ? AVERROR(ENOENT)
+           : e == ERROR_ACCESS_DENIED ? AVERROR(EACCES) : AVERROR(EIO);
+}
+static void file_remove(const char *path) {
+    wchar_t *w = wide(path);
+    if (w != NULL) {
+        DeleteFileW(w);
+    }
+    free(w);
+}
+static int file_replace(const char *from, const char *to) {
+    wchar_t *a = wide(from);
+    wchar_t *b = wide(to);
+    int ok = a != NULL && b != NULL && MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING);
+    DWORD e = ok ? 0 : GetLastError();
+    free(a);
+    free(b);
+    return ok ? 0 : e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION ? AVERROR(EACCES) : AVERROR(EIO);
+}
+// Whether something other than a plain file is there, which a rename must not replace.
+static int file_special(const char *path) {
+    wchar_t *w = wide(path);
+    DWORD a = w == NULL ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(w);
+    free(w);
+    return a != INVALID_FILE_ATTRIBUTES && (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) != 0;
+}
+#else
+static int file_create(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) {
+        return AVERROR(errno);
+    }
+    close(fd);
+    return 0;
+}
+static void file_remove(const char *path) { unlink(path); }
+static int file_replace(const char *from, const char *to) { return rename(from, to) == 0 ? 0 : AVERROR(errno); }
+static int file_special(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && !S_ISREG(st.st_mode);
+}
+#endif
+
+static int hold(remux_t *m, packets_t *q, AVPacket *pkt) {
+    int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
+    if (m->held_bytes + bytes > COPY_HELD_BYTES) {
+        return PION_FFMPEG_E_LIMIT; // the file may be sound, its streams only lie far apart
+    }
+    if (q->n == q->cap) {
+        int cap = q->cap == 0 ? 16 : q->cap * 2;
+        AVPacket **at = realloc(q->at, (size_t)cap * sizeof(AVPacket *));
+        if (at == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        q->at = at;
+        q->cap = cap;
+    }
+    AVPacket *own = av_packet_alloc();
+    if (own == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    av_packet_move_ref(own, pkt);
+    q->at[q->n++] = own;
+    q->bytes += bytes;
+    m->held_bytes += bytes;
+    return 0;
+}
+
+static void drop_held(remux_t *m, packets_t *q) {
+    for (int i = 0; i < q->n; i++) {
+        av_packet_free(&q->at[i]);
+    }
+    q->n = 0;
+    m->held_bytes -= q->bytes;
+    q->bytes = 0;
+}
+
+// Closes the output and, unless it is complete, removes it.
+static int close_output(remux_t *m) {
+    int rc = m->fmt != NULL && m->fmt->pb != NULL ? avio_closep(&m->fmt->pb) : 0;
+    if (m->temp_made && !m->complete) {
+        file_remove(m->temp);
+        m->temp_made = 0;
+    }
+    return rc;
+}
+
+static void remux_free(remux_t *m) {
+    if (m == NULL) {
+        return;
+    }
+    close_output(m);
+    reader_free(m->in);
+    avformat_free_context(m->fmt);
+    avformat_free_context(m->like);
+    for (int i = 0; i < m->n_lanes; i++) {
+        drop_held(m, &m->lanes[i].held);
+        drop_held(m, &m->lanes[i].undated);
+        free(m->lanes[i].held.at);
+        free(m->lanes[i].undated.at);
+    }
+    for (int i = 0; i < m->n_clips; i++) {
+        av_free(m->clips[i].url);
+        free(m->clips[i].mem);
+    }
+    free(m->lanes);
+    free(m->clips);
+    av_free(m->path);
+    av_free(m->temp);
+    av_packet_free(&m->pkt);
+    free(m);
+}
+
+static int is_far(int64_t v) { return v <= -FAR_US || v >= FAR_US; }
+
+// Opens an input that decodes nothing. `mem` stays the caller's.
+static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, reader_t **out) {
+    static const int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0, 0, 0, 0, 0, 0, 1};
+    reader_t *r = calloc(1, sizeof(*r));
+    if (r == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    r->mem = mem;
+    r->mem_len = mem_len;
+    int32_t st = reader_start(r, url, cfg);
+    if (st == 0 && (is_far(r->start_us) || (r->fmt->duration != AV_NOPTS_VALUE && is_far(r->fmt->duration)))) {
+        st = AVERROR_INVALIDDATA;
+    }
+    if (st != 0) {
+        r->mem = NULL;
+        reader_free(r);
+        return st;
+    }
+    *out = r;
+    return 0;
+}
+
+static void close_source(reader_t **r) {
+    if (*r != NULL) {
+        (*r)->mem = NULL; // the clip's
+        reader_free(*r);
+        *r = NULL;
+    }
+}
+
+static int is_cover(const AVStream *st) { return (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0; }
+
+// The demuxer reports a failed read as the end of the file.
+static int next_packet(reader_t *r, AVPacket *pkt) {
+    int rc = av_read_frame(r->fmt, pkt);
+    if (rc == AVERROR_EOF && r->fmt->pb != NULL && r->fmt->pb->error < 0 && r->fmt->pb->error != AVERROR_EOF) {
+        rc = r->fmt->pb->error;
+    }
+    return rc;
+}
+
+// Whether a time of `st` is beyond what this can calculate with.
+static int is_far_ts(int64_t ts, const AVStream *st) {
+    return ts != AV_NOPTS_VALUE && (is_far(ts) || is_far(near_us(ts, st->time_base)));
+}
+
+static int64_t rel_us(const reader_t *r, const AVStream *st, int64_t ts) { return near_us(ts, st->time_base) - r->start_us; }
+
+static int64_t shown_at(const AVPacket *p) { return p->pts != AV_NOPTS_VALUE ? p->pts : p->dts; }
+
+// How many samples of `*rate` a packet of sound decodes to; 0 = cannot be told. FFmpeg's function knows the
+// length of one frame of these codecs, or the usual one, while MP4 and MOV put several into a packet.
+static int packet_samples(const AVCodecParameters *par, const AVPacket *pkt, int *rate) {
+    static const uint8_t amr_nb[16] = {13, 14, 16, 18, 20, 21, 27, 32, 6, 1, 1, 1, 1, 1, 1, 1};
+    static const uint8_t amr_wb[16] = {18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1};
+    const uint8_t *p = pkt->data;
+    int size = p != NULL ? pkt->size : 0;
+    int channels = par->ch_layout.nb_channels;
+    *rate = par->sample_rate;
+    switch (par->codec_id) {
+    case AV_CODEC_ID_OPUS: { // RFC 6716, 3.1: the first byte says how long a frame is and how many there are
+        *rate = 48000;
+        int frames = size == 0 ? 0 : (p[0] & 3) == 0 ? 1 : (p[0] & 3) < 3 ? 2 : size > 1 ? p[1] & 63 : 0;
+        int mode = size == 0 ? 0 : p[0] >> 3;
+        int step = mode & 3;
+        int frame = mode >= 16 ? 120 << step : mode >= 12 ? 480 << (step & 1) : step == 3 ? 2880 : 480 << step;
+        return frames * frame > 5760 ? 5760 : frames * frame; // 120 ms at most
+    }
+    case AV_CODEC_ID_AMR_NB:
+    case AV_CODEC_ID_AMR_WB: {
+        int wide = par->codec_id == AV_CODEC_ID_AMR_WB;
+        int64_t samples = 0;
+        for (int at = 0; at < size; at += (wide ? amr_wb : amr_nb)[(p[at] >> 3) & 15]) {
+            samples += wide ? 320 : 160;
+        }
+        return samples > INT_MAX ? 0 : (int)samples;
+    }
+    case AV_CODEC_ID_ADPCM_IMA_QT:
+        return channels > 0 && channels < 1024 && size < INT_MAX / 2 ? size / (34 * channels) * 64 : 0;
+    case AV_CODEC_ID_QCELP:
+    case AV_CODEC_ID_EVRC:
+        return 0;
+    default:
+        return av_get_audio_frame_duration2((AVCodecParameters *)(uintptr_t)par, pkt->size);
+    }
+}
+
+// A duration that is none counts as unknown: a picture then lasts as long as most do, and what a packet
+// of sound decodes to says its own. So it does when the duration is far beyond that: MP4 counts a gap in the
+// sound as part of the packet before it. Twice as long is not: HE-AAC may state half its sample rate.
+static void fix_duration(const AVStream *st, AVPacket *pkt) {
+    const AVCodecParameters *par = st->codecpar;
+    pkt->duration = pkt->duration > 0 ? pkt->duration : 0;
+    if (par->codec_type == AVMEDIA_TYPE_VIDEO && pkt->duration == 0 && st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
+        pkt->duration = av_rescale_q(1, av_inv_q(st->avg_frame_rate), st->time_base); // else the last has none
+    } else if (par->codec_type == AVMEDIA_TYPE_AUDIO) {
+        int rate = 0;
+        int samples = packet_samples(par, pkt, &rate);
+        if (samples > 0 && rate > 0) {
+            int64_t own = av_rescale_q(samples, (AVRational){1, rate}, st->time_base);
+            if (pkt->duration == 0) {
+                pkt->duration = own;
+            } else if ((pkt->duration - 1) / 2 > own) { // a tick is rounding
+                pkt->duration = own > 0 ? own : 1;
+            }
+        }
+    }
+}
+
+// Whether the decoder forgets every earlier picture at this keyframe, so that it can follow another
+// clip. H.264 and HEVC mark pictures as keyframes that do not (recovery points, CRA): decoding may start
+// there, but behind other pictures those are taken for references and shown in the wrong order.
+static int is_clean_break(const AVCodecParameters *par, const AVPacket *pkt) {
+    int hevc = par->codec_id == AV_CODEC_ID_HEVC;
+    if (!hevc && par->codec_id != AV_CODEC_ID_H264) {
+        return 1;
+    }
+    int size_at = hevc ? 21 : 4; // in hvcC / avcC, which start with 1; else Annex B
+    int prefixed = par->extradata_size > size_at && par->extradata[0] == 1;
+    int len_size = prefixed ? (par->extradata[size_at] & 3) + 1 : 0;
+    const uint8_t *p = pkt->data;
+    const uint8_t *end = p + pkt->size;
+    while (p < end) {
+        int64_t len = 0;
+        if (prefixed) {
+            if (end - p <= len_size) {
+                return 0;
+            }
+            for (int i = 0; i < len_size; i++) {
+                len = len << 8 | *p++;
+            }
+        } else {
+            while (end - p > 3 && !(p[0] == 0 && p[1] == 0 && p[2] == 1)) {
+                p++;
+            }
+            if (end - p <= 3) {
+                return 0;
+            }
+            p += 3;
+        }
+        int type = hevc ? (*p >> 1) & 63 : *p & 31;
+        if (hevc ? type < 32 : type >= 1 && type <= 5) { // the first slice
+            return hevc ? type >= 16 && type <= 20 : type == 5;
+        }
+        if (len > end - p) {
+            return 0;
+        }
+        p += len;
+    }
+    return 0;
+}
+
+// Goes to where `stream` can be read from `to_us` (rel) on, or from its beginning.
+static int go_near(reader_t *r, int stream, int64_t to_us) {
+    int video = r->fmt->streams[stream]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+    r->video.index = video ? stream : -1; // for go_to; no decoder is open
+    int rc = go_to(r, (to_us > 0 ? to_us : 0) + r->start_us);
+    r->video.index = -1;
+    return rc;
+}
+
+// Finds the last keyframe of `stream` shown by `at_us` (rel), or the first one after it. For audio, the
+// packet that is heard then. With `any` the picture shown then, keyframe or not. 1, 0 = there is none, or
+// an error. `*clean`: see is_clean_break.
+static int find_start(reader_t *r, AVPacket *pkt, int stream, int64_t at_us, int any, int64_t *found, int *clean) {
+    AVStream *st = r->fmt->streams[stream];
+    int video = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+    int got = 0;
+    st->discard = AVDISCARD_DEFAULT;
+    int rc = go_near(r, stream, video ? at_us : at_us - COPY_MARGIN_US);
+    if (rc < 0) {
+        return rc;
+    }
+    while ((rc = next_packet(r, pkt)) >= 0) {
+        int64_t ts = shown_at(pkt);
+        int64_t t = ts == AV_NOPTS_VALUE ? 0 : rel_us(r, st, ts);
+        // A picture without a dts says nothing about those that follow: B-frames before it may.
+        int past = pkt->dts != AV_NOPTS_VALUE ? rel_us(r, st, pkt->dts) > at_us : t > at_us + COPY_SLACK_US;
+        fix_duration(st, pkt);
+        int64_t end = t + (video ? 0 : near_us(pkt->duration, st->time_base));
+        int usable = pkt->stream_index == stream && ts != AV_NOPTS_VALUE && (any || (pkt->flags & AV_PKT_FLAG_KEY) != 0);
+        int ours = pkt->stream_index == stream;
+        int breaks = usable && video ? is_clean_break(st->codecpar, pkt) : 1;
+        av_packet_unref(pkt);
+        if (!ours) {
+            continue;
+        }
+        int better = !got || (t <= at_us && (t > *found || *found > at_us));
+        if (usable && (video ? better : end > at_us || t >= at_us)) {
+            *found = t;
+            *clean = breaks;
+            got = 1;
+        }
+        if (got && (!video || past)) {
+            return 1;
+        }
+    }
+    return rc == AVERROR_EOF ? got : rc;
+}
+
+int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                              int64_t from_us, int64_t to_us, int32_t before, int64_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    if ((path == NULL ? data == NULL || data_len <= 0 : !is_text(path, path_len) || path_len == 0) || from_us < 0 ||
+        from_us > FAR_US / 2 || (to_us != PION_FFMPEG_UNKNOWN && to_us <= from_us)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    default_log_level();
+    char *url = path == NULL ? NULL : file_url(path);
+    AVPacket *pkt = av_packet_alloc();
+    reader_t *r = NULL;
+    int64_t *list = NULL;
+    int64_t n = 0, cap = 0;
+    // The bytes are only read, and not after this call.
+    int32_t st = pkt == NULL || (path != NULL && url == NULL)
+                     ? PION_FFMPEG_E_NOMEM
+                     : open_source(url, (uint8_t *)(uintptr_t)data, data_len, &r);
+    av_free(url);
+    int stream = st == 0 ? av_find_best_stream(r->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0) : 0;
+    if (st == 0 && (stream < 0 || is_cover(r->fmt->streams[stream]))) {
+        st = PION_FFMPEG_E_NO_STREAM;
+    }
+    int64_t key = 0;
+    int clean = 0;
+    int rc = st == 0 ? find_start(r, pkt, stream, from_us, 0, &key, &clean) : 0;
+    if (st == 0 && rc > 0 && before != 0) {
+        list = malloc(sizeof(*list));
+        if (list == NULL) {
+            rc = AVERROR(ENOMEM);
+        } else {
+            list[n++] = key;
+        }
+    } else if (st == 0 && rc > 0) {
+        const AVStream *s = r->fmt->streams[stream]; // discarding all but keyframes makes some of the times wrong
+        rc = go_near(r, stream, from_us);
+        while (rc >= 0 && (rc = next_packet(r, pkt)) >= 0) {
+            int64_t ts = shown_at(pkt);
+            int64_t t = ts == AV_NOPTS_VALUE ? -1 : rel_us(r, s, ts);
+            int64_t dts = pkt->dts == AV_NOPTS_VALUE ? t : rel_us(r, s, pkt->dts);
+            int ours = pkt->stream_index == stream;
+            int is_key = (pkt->flags & AV_PKT_FLAG_KEY) != 0 && ts != AV_NOPTS_VALUE;
+            av_packet_unref(pkt);
+            if (!ours) {
+                continue;
+            }
+            if (to_us != PION_FFMPEG_UNKNOWN && dts >= to_us) {
+                break;
+            }
+            if (!is_key || t < from_us || (to_us != PION_FFMPEG_UNKNOWN && t >= to_us) || (n > 0 && t <= list[n - 1])) {
+                continue;
+            }
+            if (n == cap) {
+                cap = cap == 0 ? 64 : cap * 2;
+                int64_t *more = realloc(list, (size_t)cap * sizeof(*list));
+                if (more == NULL) {
+                    rc = AVERROR(ENOMEM);
+                    break;
+                }
+                list = more;
+            }
+            list[n++] = t;
+        }
+        rc = rc == AVERROR_EOF ? 0 : rc;
+    }
+    close_source(&r);
+    av_packet_free(&pkt);
+    if (st != 0 || rc < 0) {
+        free(list);
+        return st != 0 ? st : status_of(rc);
+    }
+    *out = list;
+    return n;
+}
+
+static int is_mp4(const AVOutputFormat *of) {
+    return av_match_name(of->name, "mp4,mov,ipod,3gp,3g2") != 0;
+}
+
+// FFmpeg asks this while it writes. Only the trailer may take long: a step looks after every packet.
+static int is_cancelled(void *arg) {
+    const remux_t *m = arg;
+    return m->ending && (a_load64(&m->slot->state) & PION_FFMPEG_ST_CLOSING) != 0;
+}
+
+int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *format, int64_t format_len,
+                               int32_t which, const int64_t *only, int64_t n_only, int32_t flags) {
+    if (!is_text(path, path_len) || path_len == 0 || !is_text(format, format_len) || which < PION_FFMPEG_COPY_ALL ||
+        which > PION_FFMPEG_COPY_ONLY || (flags & ~PION_FFMPEG_INDEX_FIRST) != 0 ||
+        (which == PION_FFMPEG_COPY_ONLY && (only == NULL || n_only <= 0 || n_only > COPY_MAX_STREAMS))) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    if (file_special(path)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    default_log_level();
+    remux_t *m = calloc(1, sizeof(*m));
+    if (m == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    m->which = which;
+    m->primary = -1;
+    for (int64_t i = 0; which == PION_FFMPEG_COPY_ONLY && i < n_only; i++) {
+        m->only[m->n_only++] = only[i];
+    }
+    m->path = av_strdup(path);
+    m->temp = av_asprintf("%s.%08x%08x.part", path, (unsigned)av_get_random_seed(), (unsigned)av_get_random_seed());
+    m->pkt = av_packet_alloc();
+    int64_t h = PION_FFMPEG_E_NOMEM;
+    m->like = avformat_alloc_context();
+    if (m->path != NULL && m->temp != NULL && m->pkt != NULL && m->like != NULL) {
+        int rc = avformat_alloc_output_context2(&m->fmt, NULL, format_len != 0 ? format : NULL, path);
+        if (rc < 0) {
+            h = status_of(rc);
+        } else if ((m->fmt->oformat->flags & AVFMT_NOFILE) != 0) {
+            h = PION_FFMPEG_E_BAD_ARG; // it makes files of its own, or none
+        } else if ((flags & PION_FFMPEG_INDEX_FIRST) != 0 && !is_mp4(m->fmt->oformat)) {
+            h = PION_FFMPEG_E_MP4_ONLY;
+        } else {
+            m->index_first = (flags & PION_FFMPEG_INDEX_FIRST) != 0;
+            m->fmt->interrupt_callback = (AVIOInterruptCB){is_cancelled, m};
+            h = publish(m, PION_FFMPEG_SLOT_REMUX);
+        }
+    }
+    if (h <= 0) {
+        remux_free(m);
+    }
+    return h;
+}
+
+static int copy_params(AVStream *to, const AVStream *from) {
+    int rc = avcodec_parameters_copy(to->codecpar, from->codecpar);
+#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(60, 31, 0)
+    for (int i = 0; rc >= 0 && i < from->nb_side_data; i++) { // later part of the codec parameters
+        const AVPacketSideData *sd = &from->side_data[i];
+        uint8_t *data = av_stream_new_side_data(to, sd->type, sd->size);
+        if (data == NULL) {
+            rc = AVERROR(ENOMEM);
+        } else {
+            memcpy(data, sd->data, sd->size);
+        }
+    }
+#endif
+    to->sample_aspect_ratio = from->sample_aspect_ratio;
+    return rc;
+}
+
+static int32_t add_lane(remux_t *m, const reader_t *r, int index) {
+    AVFormatContext *out = m->fmt;
+    AVStream *from = r->fmt->streams[index];
+    AVStream *to = avformat_new_stream(out, NULL);
+    AVStream *like = avformat_new_stream(m->like, NULL);
+    if (to == NULL || like == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    lane_t *lane = &m->lanes[m->n_lanes++];
+    lane->source = index;
+    lane->cover = is_cover(from);
+    lane->last_dts = PION_FFMPEG_UNKNOWN;
+    for (int i = 0; i < index; i++) {
+        const AVStream *st = r->fmt->streams[i];
+        lane->type_nth += st->codecpar->codec_type == from->codecpar->codec_type && !is_cover(st);
+    }
+    int rc = copy_params(to, from);
+    if (rc >= 0) {
+        rc = copy_params(like, from);
+    }
+    if (rc >= 0) {
+        rc = av_dict_copy(&to->metadata, from->metadata, 0);
+    }
+    // Matroska names no speakers; PCM in MP4 needs them. The usual ones for that many channels.
+    if (rc >= 0 && to->codecpar->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC && to->codecpar->ch_layout.nb_channels > 0) {
+        av_channel_layout_default(&to->codecpar->ch_layout, to->codecpar->ch_layout.nb_channels);
+    }
+    // The input container's tag, unless the output's has another one for this codec.
+    const struct AVCodecTag *const *tags = out->oformat->codec_tag;
+    enum AVCodecID id = from->codecpar->codec_id;
+    unsigned int other = 0;
+    if (tags != NULL && av_codec_get_id(tags, from->codecpar->codec_tag) != id && av_codec_get_tag2(tags, id, &other)) {
+        to->codecpar->codec_tag = 0;
+    }
+    if (id == AV_CODEC_ID_HEVC && tags != NULL && to->codecpar->codec_tag == 0 &&
+        av_codec_get_id(tags, MKTAG('h', 'v', 'c', '1')) == id) {
+        to->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1'); // Apple's players refuse `hev1`, the default
+    }
+    to->time_base = from->time_base;
+    to->avg_frame_rate = from->avg_frame_rate;
+    to->r_frame_rate = from->r_frame_rate;
+    to->disposition = from->disposition;
+    if (rc >= 0 && lane->cover) {
+        rc = av_packet_ref(m->pkt, &from->attached_pic);
+        if (rc >= 0) {
+            rc = hold(m, &lane->held, m->pkt);
+        }
+        av_packet_unref(m->pkt);
+    }
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+// Whether the output container takes the stream: 1, 0.
+static int container_takes(const remux_t *m, const AVStream *st) {
+    const AVOutputFormat *of = m->fmt->oformat;
+    if (is_cover(st)) {
+        return st->attached_pic.size > 0 && st->codecpar->width > 0 && st->codecpar->height > 0 &&
+               (av_match_name(of->name, "mp4,mov,ipod") ||
+                av_match_name("mp3", of->name) || av_match_name("flac", of->name));
+    }
+    enum AVCodecID id = st->codecpar->codec_id;
+    int takes = avformat_query_codec(of, id, FF_COMPLIANCE_NORMAL); // below 0: it does not know
+    if (st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) {
+        return takes != 0;
+    }
+    // MPEG-TS writes any subtitles, but as private data that nothing reads, except for its own.
+    return takes > 0 || (av_match_name("mpegts", of->name) && (id == AV_CODEC_ID_DVB_SUBTITLE || id == AV_CODEC_ID_DVB_TELETEXT));
+}
+
+// Makes the output's streams from the first input's.
+static int32_t choose_streams(remux_t *m, const reader_t *r) {
+    int n = (int)r->fmt->nb_streams;
+    m->lanes = calloc((size_t)n + 1u, sizeof(*m->lanes));
+    if (m->lanes == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    for (int i = 0; i < m->n_only; i++) {
+        if (m->only[i] < 0 || m->only[i] >= n) {
+            return PION_FFMPEG_E_NO_STREAM;
+        }
+    }
+    int media = 0;
+    for (int i = 0; i < n; i++) {
+        const AVStream *st = r->fmt->streams[i];
+        enum AVMediaType type = st->codecpar->codec_type;
+        int main_type = type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO;
+        int must = main_type && !is_cover(st);
+        int want = 0;
+        for (int k = 0; k < m->n_only; k++) {
+            want |= m->only[k] == i;
+        }
+        switch (m->which) {
+        case PION_FFMPEG_COPY_ONLY: must = want; break;
+        case PION_FFMPEG_COPY_VIDEO: want = type == AVMEDIA_TYPE_VIDEO; break;
+        case PION_FFMPEG_COPY_AUDIO: want = type == AVMEDIA_TYPE_AUDIO || is_cover(st); break;
+        default: want = main_type || type == AVMEDIA_TYPE_SUBTITLE; break;
+        }
+        if (!want) {
+            continue;
+        }
+        if (!container_takes(m, st) || (!main_type && type != AVMEDIA_TYPE_SUBTITLE)) {
+            if (must) {
+                return PION_FFMPEG_E_CONTAINER;
+            }
+            continue;
+        }
+        int32_t rc = add_lane(m, r, i);
+        if (rc != 0) {
+            return rc;
+        }
+        media += !is_cover(st);
+    }
+    if (media == 0) {
+        return PION_FFMPEG_E_NO_STREAM;
+    }
+    static const enum AVMediaType order[] = {AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_AUDIO, AVMEDIA_TYPE_SUBTITLE};
+    for (int k = 0; k < 3 && m->primary < 0; k++) {
+        for (int i = 0; i < m->n_lanes && m->primary < 0; i++) {
+            if (!m->lanes[i].cover && m->fmt->streams[i]->codecpar->codec_type == order[k]) {
+                m->primary = i;
+            }
+        }
+    }
+    int rc = av_dict_copy(&m->fmt->metadata, r->fmt->metadata, 0);
+    static const char *const of_container[] = {"major_brand", "minor_version", "compatible_brands", "encoder"};
+    for (int i = 0; rc >= 0 && i < 4; i++) {
+        rc = av_dict_set(&m->fmt->metadata, of_container[i], NULL, 0);
+    }
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+static int differ(int a, int b, int unknown) { return a != b && a != unknown && b != unknown; }
+
+// Whether packets of `b` can follow those of `a` behind one set of headers.
+static int32_t check_join(const AVStream *a, const AVStream *b) {
+    const AVCodecParameters *p = a->codecpar;
+    const AVCodecParameters *q = b->codecpar;
+    if (p->codec_id != q->codec_id || p->profile != q->profile) {
+        return PION_FFMPEG_E_JOIN_CODEC;
+    }
+    if (p->codec_type == AVMEDIA_TYPE_VIDEO) {
+        AVRational s = a->sample_aspect_ratio.num > 0 ? a->sample_aspect_ratio : p->sample_aspect_ratio;
+        AVRational t = b->sample_aspect_ratio.num > 0 ? b->sample_aspect_ratio : q->sample_aspect_ratio;
+        s = s.num > 0 ? s : (AVRational){1, 1};
+        t = t.num > 0 ? t : (AVRational){1, 1};
+        if (p->width != q->width || p->height != q->height || p->format != q->format || av_cmp_q(s, t) != 0) {
+            return PION_FFMPEG_E_JOIN_VIDEO;
+        }
+        if (differ(p->color_range, q->color_range, AVCOL_RANGE_UNSPECIFIED) ||
+            differ(p->color_space, q->color_space, AVCOL_SPC_UNSPECIFIED) ||
+            differ(p->color_trc, q->color_trc, AVCOL_TRC_UNSPECIFIED) ||
+            differ(p->color_primaries, q->color_primaries, AVCOL_PRI_UNSPECIFIED)) {
+            return PION_FFMPEG_E_JOIN_COLOR;
+        }
+        if (stream_rotation(a) != stream_rotation(b)) {
+            return PION_FFMPEG_E_JOIN_TURN;
+        }
+    } else if (p->codec_type == AVMEDIA_TYPE_AUDIO) {
+        if (p->sample_rate != q->sample_rate || p->format != q->format ||
+            p->ch_layout.nb_channels != q->ch_layout.nb_channels ||
+            (p->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC && q->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC &&
+             av_channel_layout_compare(&p->ch_layout, &q->ch_layout) != 0)) {
+            return PION_FFMPEG_E_JOIN_AUDIO;
+        }
+    }
+    if (p->codec_id == AV_CODEC_ID_FLAC && p->extradata_size >= FLAC_INFO && q->extradata_size >= FLAC_INFO) {
+        // The rest describes one file: its length, checksum and largest frame.
+        return p->bits_per_raw_sample == q->bits_per_raw_sample && memcmp(p->extradata + 2, q->extradata + 2, 2) == 0
+                   ? 0
+                   : PION_FFMPEG_E_JOIN_HEADER;
+    }
+    if (p->extradata_size != q->extradata_size ||
+        (p->extradata_size > 0 && memcmp(p->extradata, q->extradata, (size_t)p->extradata_size) != 0)) {
+        return PION_FFMPEG_E_JOIN_HEADER;
+    }
+    return 0;
+}
+
+// Points every lane at its stream of `r`, and leaves all others unread.
+static int32_t map_streams(remux_t *m, reader_t *r) {
+    for (int i = 0; i < m->n_lanes; i++) {
+        lane_t *lane = &m->lanes[i];
+        const AVStream *out = m->like->streams[i];
+        lane->in = -1;
+        if (lane->cover) {
+            continue;
+        }
+        int nth = 0;
+        for (unsigned k = 0; k < r->fmt->nb_streams && lane->in < 0; k++) {
+            const AVStream *st = r->fmt->streams[k];
+            if (st->codecpar->codec_type == out->codecpar->codec_type && !is_cover(st) && nth++ == lane->type_nth) {
+                lane->in = (int)k;
+            }
+        }
+        if (lane->in < 0) {
+            return PION_FFMPEG_E_JOIN_STREAM;
+        }
+        int32_t rc = check_join(out, r->fmt->streams[lane->in]);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    for (int i = 0; i < m->n_lanes; i++) {
+        if (m->lanes[i].in >= 0) {
+            r->fmt->streams[m->lanes[i].in]->discard = AVDISCARD_DEFAULT;
+        }
+    }
+    return 0;
+}
+
+// The chapters of a clip up to `stop_us` (rel), moved to the clip's place.
+static int add_chapters(remux_t *m, const reader_t *r, const clip_t *c, int64_t stop_us) {
+    AVFormatContext *out = m->fmt;
+    for (unsigned i = 0; i < r->fmt->nb_chapters; i++) {
+        const AVChapter *from = r->fmt->chapters[i];
+        int64_t a = near_us(from->start, from->time_base) - r->start_us;
+        int64_t b = near_us(from->end, from->time_base) - r->start_us;
+        a = a < c->zero_us ? c->zero_us : a;
+        b = b > stop_us ? stop_us : b;
+        if (b <= a) {
+            continue;
+        }
+        AVChapter **list = av_realloc_array(out->chapters, out->nb_chapters + 1u, sizeof(*list));
+        if (list == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        out->chapters = list;
+        AVChapter *to = av_mallocz(sizeof(*to));
+        if (to == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        list[out->nb_chapters++] = to;
+        to->id = (int64_t)out->nb_chapters;
+        to->time_base = US;
+        to->start = a - c->zero_us + m->total_us;
+        to->end = b - c->zero_us + m->total_us;
+        int rc = av_dict_copy(&to->metadata, from->metadata, 0);
+        if (rc < 0) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
+// Whether each video beside the primary one can follow the clip before: it starts at its own first
+// keyframe from the clip's start on. 1, 0 or an error.
+static int others_break(remux_t *m, reader_t *r, const clip_t *c) {
+    int left = 0;
+    for (int i = 0; i < m->n_lanes; i++) {
+        lane_t *lane = &m->lanes[i]; // `started`: nothing to look for, until begin_clip
+        lane->started = i == m->primary || lane->cover || m->like->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO;
+        left += !lane->started;
+    }
+    if (left == 0) {
+        return 1;
+    }
+    int rc = go_near(r, m->lanes[m->primary].in, c->whole_start ? 0 : c->seek_us);
+    while (rc >= 0 && left > 0 && (rc = next_packet(r, m->pkt)) >= 0) {
+        const AVStream *in = r->fmt->streams[m->pkt->stream_index];
+        int64_t ts = shown_at(m->pkt);
+        int64_t t = ts == AV_NOPTS_VALUE ? 0 : rel_us(r, in, ts);
+        int over = c->end_us != PION_FFMPEG_UNKNOWN && ts != AV_NOPTS_VALUE && t >= c->end_us + COPY_SLACK_US;
+        int clean = 1;
+        for (int i = 0; i < m->n_lanes; i++) {
+            lane_t *lane = &m->lanes[i];
+            if (lane->in == m->pkt->stream_index && !lane->started && (m->pkt->flags & AV_PKT_FLAG_KEY) != 0 &&
+                ts != AV_NOPTS_VALUE && (c->whole_start || t >= c->start_us)) {
+                lane->started = 1;
+                left--;
+                clean = (c->end_us != PION_FFMPEG_UNKNOWN && t >= c->end_us) || is_clean_break(in->codecpar, m->pkt);
+            }
+        }
+        av_packet_unref(m->pkt);
+        if (!clean) {
+            return 0;
+        }
+        if (over) {
+            break;
+        }
+    }
+    return rc < 0 && rc != AVERROR_EOF ? rc : 1;
+}
+
+// Where the next clip starts: where the picture of this one ends, or its sound when that goes on much longer.
+static int64_t next_start(int64_t lead_us, int64_t last_us) { return last_us > lead_us + COPY_JOIN_US ? last_us : lead_us; }
+
+// Reads on from where `r` is and finds where picture and sound of the clip end, from the packets `take` will
+// copy: those shown before `end_us`, and what a B-frame among them needs. 1, 0 = none came, or an error.
+static int read_stop(remux_t *m, reader_t *r, const clip_t *c, int64_t *stop) {
+    int primary = m->lanes[m->primary].in;
+    int video = r->fmt->streams[primary]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+    int bounded = c->end_us != PION_FFMPEG_UNKNOWN;
+    int begun = !video, beyond = 0, rc = 0;
+    int64_t lead = PION_FFMPEG_UNKNOWN, last = PION_FFMPEG_UNKNOWN;
+    for (int over = 0; !over;) {
+        if ((a_load64(&m->slot->state) & PION_FFMPEG_ST_CLOSING) != 0) {
+            return AVERROR_EXIT;
+        }
+        rc = next_packet(r, m->pkt);
+        if (rc < 0) {
+            break;
+        }
+        int index = m->pkt->stream_index;
+        const AVStream *in = r->fmt->streams[index];
+        int64_t ts = shown_at(m->pkt);
+        int64_t t = ts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : rel_us(r, in, ts);
+        int64_t dts = m->pkt->dts == AV_NOPTS_VALUE ? t : rel_us(r, in, m->pkt->dts);
+        over = bounded && dts >= c->end_us + COPY_SLACK_US; // where the copy stops as well
+        int ours = 0;
+        for (int i = 0; i < m->n_lanes; i++) {
+            ours |= m->lanes[i].in == index;
+        }
+        if (index == primary && !begun) {
+            begun = (m->pkt->flags & AV_PKT_FLAG_KEY) != 0 && (c->whole_start || t >= c->start_us);
+        }
+        if (ours && ts != AV_NOPTS_VALUE && in->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE && (index != primary || begun)) {
+            if (bounded && t >= c->end_us) {
+                beyond |= video && index == primary;
+            } else {
+                fix_duration(in, m->pkt);
+                int64_t end = t + near_us(m->pkt->duration, in->time_base);
+                last = end > last ? end : last;
+                if (index == primary) {
+                    lead = beyond ? c->end_us : end > lead ? end : lead; // `beyond`: it needs one shown later
+                }
+            }
+        }
+        av_packet_unref(m->pkt);
+        over |= bounded && lead >= c->end_us;
+    }
+    if (rc < 0 && rc != AVERROR_EOF) {
+        return rc;
+    }
+    if (lead == PION_FFMPEG_UNKNOWN) {
+        *stop = last;
+        return 0;
+    }
+    int64_t end = next_start(lead, last);
+    *stop = bounded && end > c->end_us ? c->end_us : end;
+    return 1;
+}
+
+// Finds where the subtitles of a clip end that another one follows (`stop_us`): at the clip's end, or where
+// its picture and sound are over before that. The file's length does not tell, since subtitles that go on
+// longer count in it: only its last packets do, or all of them where those cannot be found. Reads the clip
+// once at most: a stream may have been announced and never come.
+static int find_stop(remux_t *m, clip_t *c) {
+    int subtitles = 0;
+    for (int i = 0; i < m->n_lanes; i++) {
+        subtitles |= !m->lanes[i].cover && m->like->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+    }
+    if (!subtitles || m->like->streams[m->primary]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+        return 0;
+    }
+    int found = 0;
+    for (int whole = 0; whole < 2 && found == 0; whole++) {
+        reader_t *r = NULL;
+        int32_t st = open_source(c->url, c->mem, c->mem_len, &r);
+        st = st == 0 ? map_streams(m, r) : st;
+        if (st != 0) {
+            close_source(&r);
+            return st == PION_FFMPEG_E_NOMEM ? st : 0; // what cannot be read is reported when it is copied
+        }
+        int64_t until = c->end_us != PION_FFMPEG_UNKNOWN ? c->end_us : r->fmt->duration;
+        int64_t stop = PION_FFMPEG_UNKNOWN;
+        if (whole) {
+            found = c->whole_start ? 0 : go_near(r, m->lanes[m->primary].in, c->seek_us);
+            found = found < 0 ? found : read_stop(m, r, c, &stop);
+        } else if (until > COPY_MARGIN_US && demux_seek(r, until - COPY_MARGIN_US + r->start_us) >= 0) {
+            found = read_stop(m, r, c, &stop);
+        }
+        close_source(&r);
+        if (found > 0 || (whole && found == 0 && stop != PION_FFMPEG_UNKNOWN)) { // sound alone goes on without a picture
+            c->stop_us = stop;
+        }
+    }
+    return found == AVERROR_EXIT ? PION_FFMPEG_E_BAD_HANDLE : found == AVERROR(ENOMEM) ? PION_FFMPEG_E_NOMEM : 0;
+}
+
+static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
+    reader_t *r = NULL;
+    int32_t st = open_source(c->url, c->mem, c->mem_len, &r);
+    if (st != 0) {
+        return st;
+    }
+    int first = m->n_clips == 0;
+    if (first) {
+        st = choose_streams(m, r);
+    }
+    if (st == 0) {
+        st = map_streams(m, r);
+    }
+    int64_t whole = r->fmt->duration > 0 ? r->fmt->duration : 0;
+    int sure = whole > 0 && r->fmt->duration_estimation_method != AVFMT_DURATION_FROM_BITRATE;
+    int rc = 0;
+    int clean = 1;
+    int video = st == 0 && m->fmt->streams[m->primary]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+    if (st == 0 && sure && start_us >= whole) {
+        st = PION_FFMPEG_E_EMPTY;
+    }
+    c->whole_start = start_us <= 0;
+    if (st == 0 && !c->whole_start) {
+        rc = find_start(r, m->pkt, m->lanes[m->primary].in, start_us, 0, &c->start_us, &clean);
+        if (rc == 0 || (rc > 0 && c->end_us != PION_FFMPEG_UNKNOWN && c->start_us >= c->end_us)) {
+            st = PION_FFMPEG_E_EMPTY;
+        }
+        c->zero_us = c->start_us;
+        if (rc > 0 && st == 0 && c->hide && start_us > c->start_us) {
+            c->zero_us = start_us;
+            if (video) { // the picture that is on then, from its beginning: players differ on half of one
+                int any = 1;
+                rc = find_start(r, m->pkt, m->lanes[m->primary].in, start_us, 1, &c->zero_us, &any);
+            }
+        }
+        // From a little earlier: audio that belongs to the keyframe may lie before it. Without video
+        // exactly as find_start did, since uncompressed sound is cut into packets from there on.
+        c->seek_us = (video ? c->start_us : start_us) - COPY_MARGIN_US;
+    } else if (video && (!first || (!is_mp4(m->fmt->oformat) && av_match_name("mov", r->fmt->iformat->name)))) {
+        // Pictures that an edit list hides before the beginning can only be hidden at the output's own, and
+        // only in MP4 and MOV. Elsewhere the clip starts with them.
+        rc = find_start(r, m->pkt, m->lanes[m->primary].in, 0, 0, &c->start_us, &clean);
+        if (rc > 0 && c->start_us < 0) {
+            c->whole_start = 0;
+            c->zero_us = c->start_us;
+        } else if (first) {
+            c->start_us = 0;
+        } else {
+            // Sound that begins a little before the picture would leave a gap behind the last one.
+            c->zero_us = rc > 0 && c->start_us <= COPY_JOIN_US ? c->start_us : 0;
+            c->start_us = 0;
+        }
+    }
+    if (st == 0 && rc >= 0 && !first && clean) {
+        clean = rc = others_break(m, r, c);
+    }
+    if (st == 0 && rc >= 0 && !first && !clean) {
+        st = PION_FFMPEG_E_JOIN_OPEN;
+    }
+    if (st == 0 && rc >= 0) {
+        int64_t end = c->end_us == PION_FFMPEG_UNKNOWN || (sure && c->end_us > whole) ? whole : c->end_us;
+        c->dur_us = end > c->zero_us ? end - c->zero_us : 0;
+        if (!m->unsure) { // else the chapters would land somewhere
+            rc = add_chapters(m, r, c, sure || c->end_us != PION_FFMPEG_UNKNOWN ? end : FAR_US);
+        }
+        m->unsure |= !sure;
+        m->total_us += c->dur_us;
+        rc = rc >= 0 && is_far(m->total_us) ? AVERROR_INVALIDDATA : rc;
+    }
+    close_source(&r);
+    st = st != 0 ? st : rc < 0 ? status_of(rc) : 0;
+    c->stop_us = c->end_us;
+    return st != 0 || first ? st : find_stop(m, &m->clips[m->n_clips - 1]); // now that one follows it
+}
+
+int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                              int64_t start_us, int64_t end_us, int32_t flags, int64_t *actual_us) {
+    if (actual_us == NULL || (flags & ~PION_FFMPEG_CLIP_HIDE) != 0 || start_us > FAR_US / 2 ||
+        (end_us != PION_FFMPEG_UNKNOWN && (end_us <= 0 || end_us <= start_us || end_us > FAR_US / 2)) ||
+        (path == NULL ? data == NULL || data_len <= 0 || (uint64_t)data_len > SIZE_MAX
+                      : !is_text(path, path_len) || path_len == 0)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    remux_t *m = s->obj;
+    m->slot = s;
+    int32_t st = m->over || m->header ? PION_FFMPEG_E_STATE : 0;
+    if (st == 0 && (flags & PION_FFMPEG_CLIP_HIDE) != 0) {
+        st = m->n_clips > 0 ? PION_FFMPEG_E_HIDE_LATER : !is_mp4(m->fmt->oformat) ? PION_FFMPEG_E_MP4_ONLY : 0;
+    }
+    if (st == 0) {
+        clip_t c = {0};
+        c.end_us = end_us;
+        c.hide = (flags & PION_FFMPEG_CLIP_HIDE) != 0;
+        clip_t *more = realloc(m->clips, ((size_t)m->n_clips + 1u) * sizeof(*more));
+        if (more != NULL) {
+            m->clips = more;
+        }
+        if (path != NULL) {
+            c.url = file_url(path);
+        } else {
+            c.mem = malloc((size_t)data_len);
+            c.mem_len = data_len;
+            if (c.mem != NULL) {
+                memcpy(c.mem, data, (size_t)data_len);
+            }
+        }
+        st = more == NULL || (c.url == NULL && c.mem == NULL) ? PION_FFMPEG_E_NOMEM : remux_add(m, &c, start_us);
+        if (st == 0) {
+            *actual_us = c.hide ? c.zero_us : c.start_us;
+            m->clips[m->n_clips++] = c;
+        } else {
+            m->over = 1; // half an input may be in the output's description
+            av_free(c.url);
+            free(c.mem);
+        }
+    }
+    release(s);
+    return st;
+}
+
+// A FLAC header says how long the whole input is, and its checksum: 0 is unknown. Its frames are
+// numbered too, which other containers ignore but FLAC's own does not.
+static int32_t forget_length(remux_t *m) {
+    const clip_t *c = &m->clips[0];
+    if (m->n_clips == 1 && c->whole_start && c->end_us == PION_FFMPEG_UNKNOWN) {
+        return 0;
+    }
+    for (int i = 0; i < m->n_lanes; i++) {
+        AVCodecParameters *par = m->fmt->streams[i]->codecpar;
+        if (par->codec_id == AV_CODEC_ID_FLAC && av_match_name("flac", m->fmt->oformat->name)) {
+            return PION_FFMPEG_E_CONTAINER;
+        }
+        if (par->codec_id == AV_CODEC_ID_FLAC && par->extradata_size >= FLAC_INFO) {
+            memset(par->extradata + 4, 0, 6);
+            par->extradata[13] &= 0xF0;
+            memset(par->extradata + 14, 0, 20);
+        }
+    }
+    return 0;
+}
+
+static int32_t remux_start(remux_t *m) {
+    int32_t st = forget_length(m);
+    if (st != 0) {
+        return st;
+    }
+    int rc = file_create(m->temp);
+    if (rc < 0) {
+        return status_of(rc);
+    }
+    m->temp_made = 1;
+    char *url = file_url(m->temp);
+    if (url == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    av_free(m->fmt->url);
+    m->fmt->url = url; // to move the index FFmpeg reads the file again, by this name
+    rc = avio_open2(&m->fmt->pb, url, AVIO_FLAG_WRITE, &m->fmt->interrupt_callback, NULL);
+    AVDictionary *opts = NULL;
+    if (rc >= 0 && m->index_first) {
+        rc = av_dict_set(&opts, "movflags", "+faststart", 0);
+    }
+    if (rc >= 0) {
+        rc = avformat_write_header(m->fmt, &opts);
+    }
+    av_dict_free(&opts);
+    m->header = rc >= 0; // without it there is no trailer to write
+    for (int i = 0; rc >= 0 && i < m->n_lanes; i++) {
+        lane_t *lane = &m->lanes[i];
+        if (lane->cover) {
+            AVPacket *pkt = lane->held.at[0];
+            pkt->stream_index = i;
+            pkt->pts = pkt->dts = 0;
+            pkt->duration = 0;
+            pkt->pos = -1;
+            rc = av_interleaved_write_frame(m->fmt, pkt);
+            drop_held(m, &lane->held);
+        }
+    }
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+// Gives up: the file goes, the handle stays until closed.
+static void remux_fail(remux_t *m) {
+    m->over = 1;
+    close_source(&m->in);
+    close_output(m);
+}
+
+int32_t pion_ffmpeg_remux_start(int64_t h) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    remux_t *m = s->obj;
+    int32_t st = m->over || m->header ? PION_FFMPEG_E_STATE : m->n_clips == 0 ? PION_FFMPEG_E_BAD_ARG : 0;
+    if (st == 0) {
+        st = remux_start(m);
+        if (st != 0) {
+            remux_fail(m);
+        }
+    }
+    release(s);
+    return st;
+}
+
+// Opens the next clip's input before its first packet. The file may have changed since it was added.
+static int32_t begin_clip(remux_t *m) {
+    clip_t *c = &m->clips[m->clip];
+    int32_t st = open_source(c->url, c->mem, c->mem_len, &m->in);
+    if (st == 0) {
+        st = map_streams(m, m->in);
+    }
+    if (st != 0) {
+        return st;
+    }
+    int primary = m->lanes[m->primary].in;
+    int rc = 0;
+    if (!c->whole_start) {
+        rc = go_near(m->in, primary, c->seek_us);
+    }
+    for (int i = 0; i < m->n_lanes; i++) {
+        lane_t *lane = &m->lanes[i];
+        lane->started = 0;
+        lane->done = lane->cover;
+        lane->key_pts = lane->reach = PION_FFMPEG_UNKNOWN;
+        int64_t from = av_rescale_q(c->zero_us + m->in->start_us, US, m->fmt->streams[i]->time_base);
+        int64_t to = av_rescale_q(m->base_us, US, m->fmt->streams[i]->time_base);
+        if (is_far(from) || is_far(to)) {
+            return AVERROR_INVALIDDATA;
+        }
+        lane->off = from - to;
+    }
+    m->wrote = 0;
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+// MPEG streams have no place for codec headers but the packets. FFmpeg puts H.264's, HEVC's and AAC's
+// there by itself, but not those of MPEG-4 Part 2.
+static int headers_in_band(const remux_t *m, const AVStream *out, AVPacket *pkt) {
+    const AVCodecParameters *par = out->codecpar;
+    if (par->codec_id != AV_CODEC_ID_MPEG4 || (pkt->flags & AV_PKT_FLAG_KEY) == 0 || par->extradata_size <= 0 ||
+        !(av_match_name("mpegts", m->fmt->oformat->name) || av_match_name("m4v", m->fmt->oformat->name)) ||
+        (pkt->size >= par->extradata_size && memcmp(pkt->data, par->extradata, (size_t)par->extradata_size) == 0)) {
+        return 0;
+    }
+    if (pkt->size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE - par->extradata_size) {
+        return AVERROR_INVALIDDATA;
+    }
+    AVPacket *whole = av_packet_alloc();
+    int rc = whole == NULL ? AVERROR(ENOMEM) : av_new_packet(whole, par->extradata_size + pkt->size);
+    if (rc >= 0) {
+        rc = av_packet_copy_props(whole, pkt);
+    }
+    if (rc >= 0) {
+        memcpy(whole->data, par->extradata, (size_t)par->extradata_size);
+        memcpy(whole->data + par->extradata_size, pkt->data, (size_t)pkt->size);
+        av_packet_unref(pkt);
+        av_packet_move_ref(pkt, whole);
+    }
+    av_packet_free(&whole);
+    return rc;
+}
+
+// Subtitles beside pictures or sound: they last as long as those, and say nothing about the length.
+static int rides(const remux_t *m, const lane_t *lane) {
+    int i = (int)(lane - m->lanes);
+    return i != m->primary && m->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+}
+
+// Writes `pkt` (output ticks, complete times) and leaves it empty.
+static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
+    int index = (int)(lane - m->lanes);
+    const AVStream *out = m->fmt->streams[index];
+    enum AVMediaType type = out->codecpar->codec_type;
+    if (!lane->started) {
+        // The first packet of a clip: sound goes on where the last clip's ended when that is less than
+        // half a packet away, and what the last clip already covers is left out.
+        lane->started = 1;
+        if (type == AVMEDIA_TYPE_AUDIO && lane->last_dts != PION_FFMPEG_UNKNOWN) {
+            int64_t gap = pkt->pts - lane->end;
+            if (gap < 0 && -gap > pkt->duration / 2) {
+                lane->started = 0;
+                av_packet_unref(pkt);
+                return 0;
+            }
+            if (gap < 0 || gap <= pkt->duration / 2) {
+                lane->off += gap;
+                pkt->pts -= gap;
+                pkt->dts -= gap;
+            }
+        }
+    }
+    int first = lane->last_dts == PION_FFMPEG_UNKNOWN;
+    if (!first) {
+        int64_t least = lane->last_dts + ((m->fmt->oformat->flags & AVFMT_TS_NONSTRICT) == 0);
+        if (pkt->dts < least) {
+            if (near_us(least - pkt->dts, out->time_base) > 1000000) {
+                return AVERROR_INVALIDDATA; // the input's clock was set back
+            }
+            pkt->dts = least; // rounding, or the reordering of two clips
+        }
+        if (pkt->pts < pkt->dts) {
+            pkt->pts = pkt->dts;
+        }
+    }
+    lane->last_dts = pkt->dts;
+    int64_t dur = pkt->duration;
+    if (type == AVMEDIA_TYPE_AUDIO && out->codecpar->frame_size > 0 && out->codecpar->sample_rate > 0) {
+        // A file's last packet may count as shorter than what it decodes to.
+        int64_t full = av_rescale_q(out->codecpar->frame_size, (AVRational){1, out->codecpar->sample_rate}, out->time_base);
+        dur = full > dur ? full : dur;
+    }
+    if (first || pkt->pts + dur > lane->end) {
+        lane->end = pkt->pts + dur;
+    }
+    int64_t shown = near_us(lane->end, out->time_base);
+    if (shown > m->shown_us && !rides(m, lane)) {
+        m->shown_us = shown;
+    }
+    m->wrote++;
+    pkt->stream_index = index;
+    pkt->pos = -1;
+    int rc = headers_in_band(m, out, pkt);
+    if (rc >= 0) {
+        rc = av_interleaved_write_frame(m->fmt, pkt); // takes the packet, also when it fails
+    }
+    if (rc >= 0 && m->fmt->pb->error < 0) {
+        rc = m->fmt->pb->error;
+    }
+    return rc;
+}
+
+// Writes the packets a demuxer gave no dts, as Matroska's does after a seek, in the order they came.
+// From the last one back, each is decoded no later than it is shown and a step before the one after it;
+// the last one before `next` (UNKNOWN: nothing follows). A long picture among them moves none away.
+static int put_undated(remux_t *m, lane_t *lane, int64_t next) {
+    packets_t *q = &lane->undated;
+    if (q->n == 0) {
+        return 0;
+    }
+    int64_t step = av_rescale_q(COPY_STEP_US, US, m->fmt->streams[lane - m->lanes]->time_base);
+    for (int i = 0; i < q->n; i++) {
+        int64_t dur = q->at[i]->duration;
+        step = dur > 0 && dur < step ? dur : step;
+    }
+    step = step > 0 ? step : 1;
+    for (int i = q->n - 1; i >= 0; i--) {
+        int64_t at = q->at[i]->pts;
+        at = next != PION_FFMPEG_UNKNOWN && next - step < at ? next - step : at;
+        q->at[i]->dts = next = at;
+    }
+    int rc = 0;
+    for (int i = 0; i < q->n && rc >= 0; i++) {
+        rc = put(m, lane, q->at[i]);
+    }
+    drop_held(m, q);
+    return rc;
+}
+
+// A time of the current clip in the output's ticks; far when it does not fit.
+static int64_t placed(const lane_t *lane, int64_t ts, AVRational from, AVRational to) {
+    int64_t t = av_rescale_q(ts, from, to);
+    return is_far(t) ? FAR_US : t - lane->off;
+}
+
+// Takes a packet of the current clip, in input ticks.
+static int give(remux_t *m, lane_t *lane, AVPacket *pkt) {
+    const AVStream *in = m->in->fmt->streams[lane->in];
+    const AVStream *out = m->fmt->streams[lane - m->lanes];
+    if (pkt->pts == AV_NOPTS_VALUE) {
+        if (pkt->dts == AV_NOPTS_VALUE || in->codecpar->video_delay > 0) {
+            return PION_FFMPEG_E_NO_TIMES;
+        }
+        pkt->pts = pkt->dts;
+    }
+    pkt->pts = placed(lane, pkt->pts, in->time_base, out->time_base);
+    pkt->duration = av_rescale_q(pkt->duration, in->time_base, out->time_base);
+    // Muxers do not all expect the times of a file of decades.
+    if (is_far(pkt->pts) || is_far(pkt->duration) || llabs(near_us(pkt->pts, out->time_base)) > COPY_LONG_US ||
+        near_us(pkt->duration, out->time_base) > COPY_LONG_US) {
+        return AVERROR_INVALIDDATA;
+    }
+    if (pkt->dts == AV_NOPTS_VALUE) {
+        if (out->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            return hold(m, &lane->undated, pkt);
+        }
+        pkt->dts = pkt->pts;
+    } else {
+        pkt->dts = placed(lane, pkt->dts, in->time_base, out->time_base);
+        if (is_far(pkt->dts) || llabs(near_us(pkt->dts, out->time_base)) > COPY_LONG_US) {
+            return AVERROR_INVALIDDATA;
+        }
+        pkt->dts = pkt->dts > pkt->pts ? pkt->pts : pkt->dts;
+    }
+    int rc = put_undated(m, lane, pkt->dts);
+    return rc < 0 ? rc : put(m, lane, pkt);
+}
+
+static int give_held(remux_t *m, lane_t *lane, int64_t before_us) {
+    const AVStream *in = m->in->fmt->streams[lane->in];
+    int rc = 0;
+    for (int i = 0; i < lane->held.n && rc >= 0; i++) {
+        AVPacket *pkt = lane->held.at[i];
+        int64_t t = rel_us(m->in, in, shown_at(pkt));
+        if (before_us == PION_FFMPEG_UNKNOWN || t < before_us) {
+            lane->reach = t > lane->reach ? t : lane->reach;
+            rc = give(m, lane, pkt);
+        }
+    }
+    drop_held(m, &lane->held);
+    return rc;
+}
+
+// Ends a subtitle at `until_us` (rel).
+static int cut_subtitle(const reader_t *r, const AVStream *in, AVPacket *pkt, int64_t until_us) {
+    int64_t until = av_rescale_q(until_us + r->start_us, US, in->time_base);
+    if (is_far(until)) {
+        return AVERROR_INVALIDDATA;
+    }
+    int64_t left = until - shown_at(pkt);
+    pkt->duration = left > 0 ? left : 0;
+    return 0;
+}
+
+// Where the primary stream has come to, rel.
+static int64_t reached(const remux_t *m) {
+    const lane_t *lane = &m->lanes[m->primary];
+    return near_us(lane->end + lane->off, m->fmt->streams[m->primary]->time_base) - m->in->start_us;
+}
+
+// Where the other streams end: with the last picture, when that is shown past the clip's end.
+static int64_t last_shown(const remux_t *m, const clip_t *c) {
+    int64_t end = reached(m);
+    return m->wrote > 0 && end > c->end_us ? end : c->end_us;
+}
+
+// Sorts one packet of the current clip into its lane.
+static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
+    const AVStream *in = m->in->fmt->streams[lane->in];
+    enum AVMediaType type = in->codecpar->codec_type;
+    int64_t ts = shown_at(pkt);
+    int bounded = c->end_us != PION_FFMPEG_UNKNOWN;
+    if (ts == AV_NOPTS_VALUE) {
+        return lane->started || type != AVMEDIA_TYPE_VIDEO || (pkt->flags & AV_PKT_FLAG_KEY) != 0
+                   ? PION_FFMPEG_E_NO_TIMES
+                   : 0;
+    }
+    fix_duration(in, pkt); // before the limits: a negative one only means that it is not known
+    if (is_far_ts(pkt->pts, in) || is_far_ts(pkt->dts, in) || is_far_ts(pkt->duration, in)) {
+        return AVERROR_INVALIDDATA;
+    }
+    int64_t t = rel_us(m->in, in, ts);
+    if (type == AVMEDIA_TYPE_VIDEO) {
+        if (lane->key_pts == PION_FFMPEG_UNKNOWN) {
+            if ((pkt->flags & AV_PKT_FLAG_KEY) == 0 || (!c->whole_start && t < c->start_us)) {
+                return 0;
+            }
+            if (bounded && t >= c->end_us) {
+                lane->done = 1;
+                return 0;
+            }
+            if (m->clip > 0 && !is_clean_break(in->codecpar, pkt)) {
+                return PION_FFMPEG_E_JOIN_OPEN;
+            }
+            lane->key_pts = ts;
+        }
+        if (ts < lane->key_pts) {
+            return 0;
+        }
+        int64_t end = lane->reach > c->end_us ? lane->reach : c->end_us;
+        if (bounded && t >= end) {
+            int64_t dts = pkt->dts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : rel_us(m->in, in, pkt->dts);
+            if (dts >= end) { // nothing shown before the end can follow
+                lane->done = 1;
+                drop_held(m, &lane->held);
+                return 0;
+            }
+            return hold(m, &lane->held, pkt);
+        }
+        int rc = give_held(m, lane, PION_FFMPEG_UNKNOWN);
+        return rc < 0 ? rc : give(m, lane, pkt);
+    }
+    int64_t dur = near_us(pkt->duration, in->time_base);
+    // Behind a hidden start one more packet of sound: the first one a decoder gets is not whole.
+    int64_t start = !c->hide ? c->start_us : type == AVMEDIA_TYPE_AUDIO ? c->zero_us - dur : c->zero_us;
+    if (!c->whole_start && t < start && t + dur <= start) {
+        return 0;
+    }
+    if (!c->whole_start && type == AVMEDIA_TYPE_SUBTITLE && t < start) {
+        int64_t from = av_rescale_q(start + m->in->start_us, US, in->time_base);
+        if (is_far(from)) {
+            return AVERROR_INVALIDDATA;
+        }
+        pkt->duration = pkt->duration > from - ts ? pkt->duration - (from - ts) : 0;
+        pkt->pts = pkt->dts = from; // it was on already
+        t = start;
+        dur = near_us(pkt->duration, in->time_base);
+    }
+    if (type == AVMEDIA_TYPE_SUBTITLE) { // never held back: they have to lie among the pictures they belong to
+        int64_t stop = m->clip + 1 < m->n_clips ? c->stop_us : c->end_us;
+        if (stop != PION_FFMPEG_UNKNOWN && t >= stop) {
+            return 0;
+        }
+        int rc = stop != PION_FFMPEG_UNKNOWN && t + dur > stop ? cut_subtitle(m->in, in, pkt, stop) : 0;
+        return rc < 0 ? rc : give(m, lane, pkt);
+    }
+    if (bounded && t >= c->end_us) {
+        const lane_t *lead = &m->lanes[m->primary];
+        int video = m->fmt->streams[m->primary]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+        if (video && !lead->done) {
+            return hold(m, &lane->held, pkt);
+        }
+        int rc = give_held(m, lane, last_shown(m, c));
+        if (rc < 0 || t >= last_shown(m, c)) {
+            lane->done = 1;
+            return rc;
+        }
+    }
+    return give(m, lane, pkt);
+}
+
+static int end_clip(remux_t *m, clip_t *c) {
+    int rc = 0;
+    for (int i = 0; i < m->n_lanes && rc >= 0; i++) {
+        lane_t *lane = &m->lanes[i];
+        if (lane->cover) {
+            continue;
+        }
+        if (i != m->primary && c->end_us != PION_FFMPEG_UNKNOWN) {
+            rc = give_held(m, lane, last_shown(m, c));
+        }
+        drop_held(m, &lane->held);
+        if (rc >= 0) {
+            rc = put_undated(m, lane, PION_FFMPEG_UNKNOWN);
+        }
+    }
+    if (rc >= 0 && m->wrote == 0) {
+        return PION_FFMPEG_E_EMPTY;
+    }
+    m->base_us = next_start(near_us(m->lanes[m->primary].end, m->fmt->streams[m->primary]->time_base), m->shown_us);
+    close_source(&m->in);
+    m->clip++;
+    rc = rc >= 0 && is_far(m->base_us) ? AVERROR_INVALIDDATA : rc;
+    return rc;
+}
+
+static int finish_file(remux_t *m) {
+    m->ending = 1;
+    int rc = av_write_trailer(m->fmt);
+    rc = rc >= 0 && is_cancelled(m) ? AVERROR_EXIT : rc; // moving the index stops without a word
+    int64_t size = avio_size(m->fmt->pb);
+    m->bytes = size > 0 ? size : 0;
+    int closed = avio_closep(&m->fmt->pb); // where a full disk shows at the latest
+    rc = rc < 0 ? rc : closed;
+    if (rc >= 0) {
+        rc = file_special(m->path) ? AVERROR(EEXIST) : file_replace(m->temp, m->path);
+    }
+    if (rc >= 0) {
+        m->complete = m->over = 1;
+    }
+    return rc;
+}
+
+// One packet on. 1 = more, 0 = complete.
+static int remux_one(remux_t *m) {
+    if (m->clip == m->n_clips) {
+        int rc = finish_file(m);
+        return rc < 0 ? rc : 0;
+    }
+    int rc = m->in == NULL ? begin_clip(m) : 0;
+    if (rc < 0) {
+        return rc;
+    }
+    clip_t *c = &m->clips[m->clip];
+    rc = next_packet(m->in, m->pkt);
+    int over = rc == AVERROR_EOF;
+    if (rc < 0 && !over) {
+        return rc;
+    }
+    rc = 0;
+    if (!over) {
+        const AVStream *in = m->in->fmt->streams[m->pkt->stream_index];
+        int64_t ts = m->pkt->dts != AV_NOPTS_VALUE ? m->pkt->dts : m->pkt->pts;
+        if (c->end_us != PION_FFMPEG_UNKNOWN && ts != AV_NOPTS_VALUE &&
+            rel_us(m->in, in, ts) >= c->end_us + COPY_SLACK_US) {
+            over = 1; // a stream that ended long before, or has little in it
+        }
+        for (int i = 0; i < m->n_lanes && !over; i++) {
+            lane_t *lane = &m->lanes[i];
+            if (lane->in == m->pkt->stream_index && !lane->done) {
+                rc = take(m, c, lane, m->pkt);
+                break;
+            }
+        }
+        av_packet_unref(m->pkt);
+    }
+    int done = 1;
+    for (int i = 0; i < m->n_lanes; i++) {
+        // Subtitles are rare: they do not keep a clip open.
+        done &= m->lanes[i].done || m->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+    }
+    done &= m->lanes[m->primary].done;
+    if (rc >= 0 && (over || done)) {
+        rc = end_clip(m, c);
+    }
+    return rc < 0 ? rc : 1;
+}
+
+int32_t pion_ffmpeg_remux_step(int64_t h, int32_t budget_ms, int64_t *info) {
+    if (info == NULL || budget_ms < 0) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    memset(info, 0, 3 * sizeof(*info));
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    remux_t *m = s->obj;
+    m->slot = s;
+    int rc = m->complete ? 0 : m->over || !m->header ? PION_FFMPEG_E_STATE : 1;
+    if (rc == 1) {
+        int64_t until = av_gettime_relative() + (int64_t)budget_ms * 1000;
+        do {
+            rc = remux_one(m);
+        } while (rc == 1 && (a_load64(&s->state) & PION_FFMPEG_ST_CLOSING) == 0 && av_gettime_relative() < until);
+        if (rc < 0) {
+            remux_fail(m);
+        }
+    }
+    info[0] = m->shown_us;
+    info[1] = m->complete || m->total_us < m->shown_us ? m->shown_us : m->total_us;
+    int64_t at = m->fmt->pb != NULL ? avio_tell(m->fmt->pb) : m->bytes;
+    info[2] = at > 0 ? at : 0;
+    // A `close` ended this step, between two packets or in the trailer.
+    int closed = (rc == 1 || (rc < 0 && m->ending)) && (a_load64(&s->state) & PION_FFMPEG_ST_CLOSING) != 0;
+    release(s);
+    return closed ? PION_FFMPEG_E_BAD_HANDLE : rc < 0 ? status_of(rc) : rc;
+}
+
+int32_t pion_ffmpeg_remux_stream(int64_t h, int32_t index) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const remux_t *m = s->obj;
+    int32_t source = index < 0 || index >= m->n_lanes ? PION_FFMPEG_E_BAD_ARG : m->lanes[index].source;
+    release(s);
+    return source;
+}
+
+int32_t pion_ffmpeg_remux_close(int64_t h) {
+    int32_t rc = 0;
+    remux_free(unpublish(h, PION_FFMPEG_SLOT_REMUX, &rc));
+    return rc;
 }

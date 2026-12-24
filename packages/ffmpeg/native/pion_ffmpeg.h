@@ -173,6 +173,66 @@ int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index);
 int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info);
 int32_t pion_ffmpeg_filter_close(int64_t h);
 
+// ---------------------------------------------------------------------------------------------
+// Remuxer: packets copied from one or more inputs into a new file, never decoded
+// ---------------------------------------------------------------------------------------------
+
+#define PION_FFMPEG_E_CONTAINER   (-10041) // the output container cannot hold a chosen stream
+#define PION_FFMPEG_E_EMPTY       (-10042) // no packet of the input lies in the range
+#define PION_FFMPEG_E_NO_TIMES    (-10043) // packets without the times a copy needs
+#define PION_FFMPEG_E_MP4_ONLY    (-10044) // PION_FFMPEG_CLIP_HIDE or PION_FFMPEG_INDEX_FIRST for another container
+#define PION_FFMPEG_E_HIDE_LATER  (-10045) // PION_FFMPEG_CLIP_HIDE for a clip after the first
+// An input cannot follow the first one in one file, because of its ...
+#define PION_FFMPEG_E_JOIN_STREAM (-10031) // missing stream
+#define PION_FFMPEG_E_JOIN_CODEC  (-10032) // codec or profile
+#define PION_FFMPEG_E_JOIN_VIDEO  (-10033) // picture size, pixel format or pixel shape
+#define PION_FFMPEG_E_JOIN_COLOR  (-10034) // colour tags
+#define PION_FFMPEG_E_JOIN_TURN   (-10035) // rotation
+#define PION_FFMPEG_E_JOIN_AUDIO  (-10036) // sample rate, channels or sample format
+#define PION_FFMPEG_E_JOIN_HEADER (-10037) // codec headers (extradata)
+#define PION_FFMPEG_E_JOIN_OPEN   (-10038) // keyframe: an open GOP's, which leaves old pictures in use
+
+// Which streams to copy.
+#define PION_FFMPEG_COPY_ALL   0 // video and audio; subtitles and covers where the container takes them
+#define PION_FFMPEG_COPY_VIDEO 1 // video, and covers where the container takes them
+#define PION_FFMPEG_COPY_AUDIO 2 // the same for audio
+#define PION_FFMPEG_COPY_ONLY  3 // the listed streams of the first input, each of them or an error
+
+// Of the output, MP4 and MOV: the index goes to the beginning, so that a player can start before it has the
+// whole file. The last step then writes the file a second time.
+#define PION_FFMPEG_INDEX_FIRST 1
+// Of the first clip, MP4 and MOV: it is shown from the picture at `start_us` on (sound alone: from exactly
+// there). What lies between the keyframe and there stays in the file, and an edit list tells players to skip
+// it: this hides nothing from anyone who looks.
+#define PION_FFMPEG_CLIP_HIDE 1
+
+// A remuxer to `path`; nothing is created yet. `format` may be empty: the file name decides. `flags`: 0 or
+// PION_FFMPEG_INDEX_FIRST.
+int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *format, int64_t format_len,
+                               int32_t which, const int64_t *only, int64_t n_only, int32_t flags);
+// Appends [start_us, end_us) of a file, or of a copy of `data` when `path` is NULL. `start_us` <= 0 is
+// the beginning, `end_us` = UNKNOWN the end. Video starts at the last keyframe shown by `start_us`:
+// `*actual_us` is where the copy really starts. `flags`: 0 or PION_FFMPEG_CLIP_HIDE. The input must match the
+// first one.
+int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                              int64_t start_us, int64_t end_us, int32_t flags, int64_t *actual_us);
+// Creates a temporary file beside the output and writes the header. No input can be added after it.
+int32_t pion_ffmpeg_remux_start(int64_t h);
+// Copies for about `budget_ms`. 1: more to do; 0: complete, and the file is at its path (replacing one
+// that was there); negative: failed, and the temporary file is gone. info[3]: copied and estimated
+// whole duration (us), bytes written.
+int32_t pion_ffmpeg_remux_step(int64_t h, int32_t budget_ms, int64_t *info);
+// Index in the first input of the output's stream `index`; BAD_ARG past the last.
+int32_t pion_ffmpeg_remux_stream(int64_t h, int32_t index);
+// Ends a step that runs on another thread at its next packet. Removes the temporary file unless complete.
+int32_t pion_ffmpeg_remux_close(int64_t h);
+
+// Times (us) of the keyframes of the best video stream shown in [from_us, to_us), ascending, in `*out`
+// (free it with pion_ffmpeg_free; NULL for none). `to_us` = UNKNOWN is the end, any other must be above `from_us`. Returns how many.
+// `before` != 0: only the last one shown by `from_us`, or the first of all when none is.
+int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                              int64_t from_us, int64_t to_us, int32_t before, int64_t **out);
+
 #ifdef __cplusplus
 }
 #endif

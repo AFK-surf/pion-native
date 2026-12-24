@@ -907,3 +907,338 @@ pub fn Filter::receive(self : Filter) -> Result[Filtered, FfmpegError] {
 pub fn Filter::close(self : Filter) -> Result[Unit, FfmpegError] {
   status_unit(unsafe { pion_ffmpeg_filter_close(self.handle) })
 }
+
+// ---------------------------------------------------------------------------------------------
+// Remuxer
+// ---------------------------------------------------------------------------------------------
+
+extern "C" fn pion_ffmpeg_remux_open(
+  path : Ptr,
+  path_len : Int64,
+  format : Ptr,
+  format_len : Int64,
+  which : Int,
+  only : Ptr,
+  n_only : Int64,
+  flags : Int,
+) -> Int64
+extern "C" fn pion_ffmpeg_remux_add(
+  h : Int64,
+  path : Ptr,
+  path_len : Int64,
+  data : Ptr,
+  data_len : Int64,
+  start_us : Int64,
+  end_us : Int64,
+  flags : Int,
+  actual_us : Ptr,
+) -> Int
+extern "C" fn pion_ffmpeg_remux_start(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_remux_step(h : Int64, budget_ms : Int, info : Ptr) -> Int
+extern "C" fn pion_ffmpeg_remux_stream(h : Int64, index : Int) -> Int
+extern "C" fn pion_ffmpeg_remux_close(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_keyframes(
+  path : Ptr,
+  path_len : Int64,
+  data : Ptr,
+  data_len : Int64,
+  from_us : Int64,
+  to_us : Int64,
+  before : Int,
+  out : Ptr,
+) -> Int64
+
+/// Codes in `FfmpegError::Other` when streams cannot be copied; `message` describes each.
+/// The output container cannot hold a chosen stream.
+pub let COPY_CONTAINER : Int = -10041
+/// Nothing of the input lies in the clip's range.
+pub let COPY_EMPTY : Int = -10042
+/// The input's packets lack the times a copy needs (raw streams, AVI with B-frames).
+pub let COPY_NO_TIMES : Int = -10043
+/// `Clip.hide_before_start` or `index_first` with an output that is neither MP4 nor MOV.
+pub let COPY_MP4_ONLY : Int = -10044
+/// `Clip.hide_before_start` of a clip after the first: only the beginning of a file can be hidden.
+pub let COPY_HIDE_LATER : Int = -10045
+/// A clip cannot follow the first one in one file: it lacks a stream, or differs in its codec, picture
+/// size or format, colour tags, rotation, sound format, or codec headers.
+pub let JOIN_STREAM : Int = -10031
+pub let JOIN_CODEC : Int = -10032
+pub let JOIN_VIDEO : Int = -10033
+pub let JOIN_COLOR : Int = -10034
+pub let JOIN_ROTATION : Int = -10035
+pub let JOIN_AUDIO : Int = -10036
+pub let JOIN_HEADER : Int = -10037
+/// A clip after the first would start at an open GOP's keyframe (H.264 and HEVC): pictures behind it would
+/// decode wrongly. As the first clip it is fine.
+pub let JOIN_OPEN_GOP : Int = -10038
+
+pub enum Source {
+  File(String)
+  /// Held in memory until the remuxer is closed.
+  Data(Bytes)
+}
+
+/// A piece of an input, in microseconds from its start. Make one with `clip`.
+pub struct Clip {
+  pub source : Source
+  /// Video starts at the last keyframe shown by then: see `Remuxer::starts` and `keyframe_before`.
+  pub start_us : Int64
+  /// `None` is the end of the input. Pictures shown from here on are left out, save the few that one
+  /// before it is decoded from.
+  pub end_us : Option[Int64]
+  /// Play from the very picture shown at `start_us` on, and the sound with it (sound alone: from exactly
+  /// there). The pictures between the keyframe before and that one are STILL IN THE FILE, and players are
+  /// only told to skip them: anyone can get them back, and a player that ignores the note shows them. Never
+  /// use it to remove something private; for that encode the piece again (`Reader`, `Writer`). MP4 and MOV
+  /// only, and only the first clip.
+  pub hide_before_start : Bool
+}
+
+/// The whole file at `path`.
+pub fn clip(path : String) -> Clip {
+  Clip::{ source: Source::File(path), start_us: 0L, end_us: None, hide_before_start: false }
+}
+
+/// Which streams to copy.
+pub enum Streams {
+  /// All video and audio; subtitles and covers where the container takes them.
+  All
+  /// No sound and no subtitles.
+  Video
+  /// Every audio stream, no video.
+  Audio
+  /// These of the first input (`StreamInfo.index`); one that the container cannot hold is an error.
+  Only(Array[Int])
+}
+
+/// How far a copy is.
+pub val struct CopyProgress {
+  /// The file is complete and at its path.
+  pub done : Bool
+  pub copied_us : Int64
+  /// An estimate until `done`.
+  pub total_us : Int64
+  pub bytes_written : Int64
+}
+
+/// A new file made of packets copied from others, without decoding them. Copies share one native
+/// remuxer.
+pub struct Remuxer {
+  priv handle : Int64
+  priv starts : Array[Int64]
+}
+
+// A source as the bridge takes it: a path or bytes. Valid only inside `with_source`.
+struct Input {
+  priv path : Ptr
+  priv path_len : Int64
+  priv data : Ptr
+  priv len : Int64
+}
+
+fn with_source[T](source : Source, call : (Input) -> T) -> T {
+  match source {
+    File(path) => {
+      let out = call(Input::{ path: unsafe { str_data_ptr(path) }, path_len: path.length().to_int64(), data: ptr_null(), len: 0L })
+      let _ = path.length()
+      out
+    }
+    Data(data) => {
+      let out = call(Input::{ path: ptr_null(), path_len: 0L, data: unsafe { bytes_data_ptr(data) }, len: data.length().to_int64() })
+      let _ = data.length()
+      out
+    }
+  }
+}
+
+fn or_unknown(v : Option[Int64]) -> Int64 {
+  match v {
+    Some(t) => t
+    None => UNKNOWN
+  }
+}
+
+/// Prepares the file at `path` from `clips`, one after another: one clip changes the container or
+/// trims, several join. `format` names the container (`mp4`, `matroska`, `mpegts`); empty, the file
+/// name decides. Clips that cannot be joined are refused here, with a `JOIN_*` code.
+///
+/// `index_first` puts the index of an MP4 or MOV at its beginning, so that a web page can play it while
+/// it loads. The file is written a second time for that, in the last `step`.
+///
+/// The data goes to a temporary file beside `path`, which takes its place only once complete: until
+/// then, and after a failure or an early `close`, whatever was at `path` is untouched.
+pub fn Remuxer::create(
+  path : String,
+  clips : Array[Clip],
+  streams : Streams = Streams::All,
+  format : String = "",
+  index_first : Bool = false,
+) -> Result[Remuxer, FfmpegError] {
+  let (which, only) = match streams {
+    All => (0, [])
+    Video => (1, [])
+    Audio => (2, [])
+    Only(list) => (3, list)
+  }
+  let indices : Array[Int64] = []
+  for i in only {
+    indices.push(i.to_int64())
+  }
+  let list = cells(indices)
+  let h = unsafe { pion_ffmpeg_remux_open(
+    str_data_ptr(path),
+    path.length().to_int64(),
+    str_data_ptr(format),
+    format.length().to_int64(),
+    which,
+    list,
+    only.length().to_int64(),
+    if index_first { 1 } else { 0 },
+  ) }
+  let _ = path.length()
+  let _ = format.length()
+  unsafe { ptr_free(list) }
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  let starts : Array[Int64] = []
+  let actual = unsafe { ptr_alloc(8L) }
+  let mut rc = 0
+  for c in clips {
+    if rc == 0 {
+      let hide = if c.hide_before_start { 1 } else { 0 }
+      rc = with_source(
+        c.source,
+        fn(s : Input) -> Int {
+          unsafe { pion_ffmpeg_remux_add(h, s.path, s.path_len, s.data, s.len, c.start_us, or_unknown(c.end_us), hide, actual) }
+        },
+      )
+      starts.push(if rc == 0 { unsafe { ptr_read_i64(actual, 0L) } } else { 0L })
+    }
+  }
+  unsafe { ptr_free(actual) }
+  if rc == 0 {
+    rc = unsafe { pion_ffmpeg_remux_start(h) }
+  }
+  if rc < 0 {
+    let _ = unsafe { pion_ffmpeg_remux_close(h) }
+    return Err(error_from_status(rc))
+  }
+  Ok(Remuxer::{ handle: h, starts })
+}
+
+/// Where each clip really starts, from the start of its input: at a keyframe, never later than asked
+/// unless the input has none before. With `hide_before_start`, where it is shown from. Below 0 for one
+/// that begins with pictures its file hides.
+pub fn Remuxer::starts(self : Remuxer) -> Array[Int64] {
+  self.starts.copy()
+}
+
+/// The streams of the first input that are copied, in the order the output has them.
+pub fn Remuxer::streams(self : Remuxer) -> Result[Array[Int], FfmpegError] {
+  let out : Array[Int] = []
+  while true {
+    let source = unsafe { pion_ffmpeg_remux_stream(self.handle, out.length()) }
+    if source == E_BAD_ARG {
+      return Ok(out)
+    }
+    if source < 0 {
+      return Err(error_from_status(source))
+    }
+    out.push(source)
+  }
+  Ok(out)
+}
+
+/// Copies for about `budget_ms` and says how far it is; the last step also finishes the file, and with
+/// `index_first` writes it again, however long that takes. Call it until `done`, then `close`. To cancel,
+/// `close` instead, from any thread.
+pub fn Remuxer::step(self : Remuxer, budget_ms : Int = 50) -> Result[CopyProgress, FfmpegError] {
+  let info = unsafe { ptr_alloc(24L) }
+  let rc = unsafe { pion_ffmpeg_remux_step(self.handle, budget_ms, info) }
+  let out = if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(
+      CopyProgress::{
+        done: rc == 0,
+        copied_us: unsafe { ptr_read_i64(info, 0L) },
+        total_us: unsafe { ptr_read_i64(info, 8L) },
+        bytes_written: unsafe { ptr_read_i64(info, 16L) },
+      },
+    )
+  }
+  unsafe { ptr_free(info) }
+  out
+}
+
+/// Closes the remuxer; later calls on any copy return `Err(BadHandle)`. Before `done` this cancels:
+/// the temporary file is removed.
+pub fn Remuxer::close(self : Remuxer) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_remux_close(self.handle) })
+}
+
+/// `Remuxer` from beginning to end. Returns where each clip really starts.
+pub fn remux(
+  path : String,
+  clips : Array[Clip],
+  streams : Streams = Streams::All,
+  format : String = "",
+  index_first : Bool = false,
+) -> Result[Array[Int64], FfmpegError] {
+  let m = Remuxer::create(path, clips, streams=streams, format=format, index_first=index_first)?
+  let mut out : Result[Array[Int64], FfmpegError] = Ok(m.starts)
+  let mut open = true
+  while open {
+    match m.step(budget_ms=1000) {
+      Ok(p) => {
+        open = !p.done
+      }
+      Err(e) => {
+        out = Err(e)
+        open = false
+      }
+    }
+  }
+  let _ = m.close()
+  out
+}
+
+fn key_times(source : Source, from_us : Int64, to_us : Int64, before : Int) -> Result[Array[Int64], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = with_source(
+    source,
+    fn(s : Input) -> Int64 {
+      unsafe { pion_ffmpeg_keyframes(s.path, s.path_len, s.data, s.len, from_us, to_us, before, cell) }
+    },
+  )
+  let list = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  let out : Array[Int64] = []
+  for i in 0..<n.to_int() {
+    out.push(unsafe { ptr_read_i64(list, (i * 8).to_int64()) })
+  }
+  unsafe { pion_ffmpeg_free(list) }
+  Ok(out)
+}
+
+/// When the keyframes of the best video stream shown in [`from_us`, `to_us`) are shown. Reads that part
+/// of the input: for a long file ask for the part that is looked at. A range that ends before it begins, or
+/// is empty, is `BadArg`.
+pub fn keyframes(
+  source : Source,
+  from_us : Int64 = 0L,
+  to_us : Option[Int64] = None,
+) -> Result[Array[Int64], FfmpegError] {
+  key_times(source, from_us, or_unknown(to_us), 0)
+}
+
+/// The keyframe a clip that asks for `pos_us` starts with: the last one shown by then, or the first of
+/// all. `None` when the video has none.
+pub fn keyframe_before(source : Source, pos_us : Int64) -> Result[Option[Int64], FfmpegError] {
+  let found = key_times(source, pos_us, UNKNOWN, 1)?
+  Ok(if found.length() == 0 { None } else { Some(found[0]) })
+}

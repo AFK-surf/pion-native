@@ -6,6 +6,8 @@ extern "C" fn pion_ffmpeg_test_tmp_dir(out : Ptr, cap : Int64) -> Int
 extern "C" fn pion_ffmpeg_test_remove(path : Ptr) -> Unit
 extern "C" fn pion_ffmpeg_test_write(path : Ptr, data : Ptr, len : Int64) -> Int
 extern "C" fn pion_ffmpeg_test_link(target : Ptr, path : Ptr) -> Int
+extern "C" fn pion_ffmpeg_test_size(path : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_test_read(path : Ptr, out : Ptr, len : Int64) -> Int
 
 let W : Int = 64
 let H : Int = 48
@@ -997,4 +999,237 @@ test "filters: mistakes" {
   ok_or_panic(f.close(), "close")
   expect_err(f.receive(), FfmpegError::BadHandle, "receive after close")
   expect_err(f.close(), FfmpegError::BadHandle, "close twice")
+}
+
+fn exists(path : String) -> Bool {
+  let n = unsafe { pion_ffmpeg_test_size(str_data_ptr(path)) }
+  let _ = path.length()
+  n >= 0L
+}
+
+fn slurp(path : String) -> Bytes {
+  let out = Bytes::new(unsafe { pion_ffmpeg_test_size(str_data_ptr(path)) }.to_int())
+  let rc = unsafe { pion_ffmpeg_test_read(str_data_ptr(path), bytes_data_ptr(out), out.length().to_int64()) }
+  let _ = path.length()
+  expect(rc == 0, "read " + path)
+  out
+}
+
+// The MD5 of every packet of one stream, in decoding order: FFmpeg's `framemd5` container is a list of them.
+fn packets(path : String, stream : Int) -> Array[String] {
+  let list = path + ".md5"
+  ok_or_panic(remux(list, [clip(path)], streams=Streams::Only([stream]), format="framemd5"), "packets of " + path)
+  let out : Array[String] = []
+  for line in slurp(list).to_string().split("\n") {
+    if line.length() > 0 && !line.starts_with("#") {
+      let cells = line.split(",")
+      out.push(cells[5]) // stream, dts, pts, duration, size, hash, side data
+    }
+  }
+  unsafe { pion_ffmpeg_test_remove(str_data_ptr(list)) }
+  let _ = list.length()
+  out
+}
+
+fn expect_packets(src : Array[String], got : Array[String], at : Int, from : Int, n : Int, what : String) -> Unit {
+  expect(at + n <= got.length() && from + n <= src.length(), what + ": packets missing")
+  for i in 0..<n {
+    expect(got[at + i] == src[from + i], what + ": packet " + (from + i).to_string())
+  }
+}
+
+// B-frames and a keyframe every 12 pictures.
+fn make_b_frames(path : String) -> Unit {
+  let video = VideoConfig::{
+    ..video_config(W, H, 25),
+    encoder: "mpeg4",
+    bit_rate: 2000000L,
+    options: [("g", "12"), ("bf", "2"), ("sc_threshold", "1000000000")],
+  }
+  make(path, video, AudioConfig::{ ..audio_config(48000, 2), encoder: "aac" })
+}
+
+fn shown_pictures(path : String) -> Array[VideoFrame] {
+  let r = ok_or_panic(Reader::open(path, ReadOptions::{ ..read_options(), audio: false }), "open " + path)
+  let out : Array[VideoFrame] = []
+  let mut open = true
+  while open {
+    match ok_or_panic(r.read_frame(), "read " + path) {
+      Some(Video(f)) => out.push(f)
+      Some(Audio(_)) => panic("sound nobody asked for")
+      None => {
+        open = false
+      }
+    }
+  }
+  ok_or_panic(r.close(), "close")
+  out
+}
+
+fn near(a : Int64, b : Int64, by : Int64) -> Bool {
+  a - b <= by && b - a <= by
+}
+
+// `got` from `at` on shows exactly the pictures `from..to` of `src`, one after another.
+fn expect_run(src : Array[VideoFrame], got : Array[VideoFrame], at : Int, from : Int, to : Int, what : String) -> Unit {
+  for i in from..<to {
+    let f = got[at + i - from]
+    expect(f.rgba == src[i].rgba, what + ": picture " + i.to_string())
+    let want = got[at].pts_us + src[i].pts_us - src[from].pts_us
+    expect(near(f.pts_us, want, 1001L), what + ": time of picture " + i.to_string())
+  }
+}
+
+test "copy: change the container, choose streams, from memory" {
+  let dir = tmp_dir()
+  let from = dir + "/d.mp4"
+  let mkv = dir + "/d.mkv"
+  let sound = dir + "/d.m4a"
+  make_b_frames(from)
+  let src = shown_pictures(from)
+  expect(src.length() == FRAMES, "all pictures")
+  expect(ok_or_panic(remux(mkv, [clip(from)]), "remux") == [0L], "from the start")
+  let got = shown_pictures(mkv)
+  expect(got.length() == FRAMES, "all pictures of the copy")
+  expect_run(src, got, 0, 0, FRAMES, "mkv")
+  for stream in 0..<2 {
+    expect(packets(from, stream) == packets(mkv, stream), "every packet of stream " + stream.to_string())
+  }
+
+  // Back again: the encoded data is the same, so the sound decodes to the same samples.
+  let data = slurp(mkv)
+  let whole = Clip::{ ..clip(""), source: Source::Data(data) }
+  let m = ok_or_panic(Remuxer::create(sound, [whole], streams=Streams::Audio), "create")
+  expect(ok_or_panic(m.streams(), "streams") == [1], "the sound only")
+  let mut last = 0L
+  let mut open = true
+  while open {
+    let p = ok_or_panic(m.step(budget_ms=0), "step")
+    expect(p.copied_us >= last && p.copied_us <= p.total_us, "progress")
+    last = p.copied_us
+    open = !p.done
+  }
+  expect(last > 1150000L && last < 1300000L, "duration " + last.to_string())
+  ok_or_panic(m.close(), "close")
+  expect_err(m.close(), FfmpegError::BadHandle, "close twice")
+  expect_err(m.step(), FfmpegError::BadHandle, "step after close")
+  expect_err(m.streams(), FfmpegError::BadHandle, "streams after close")
+  let info = ok_or_panic(probe(sound), "probe")
+  expect(info.streams.length() == 1 && info.streams[0].codec == "aac", "one stream")
+  expect(packets(from, 1) == packets(sound, 0), "every packet of the sound")
+  ok_or_panic(remux(mkv, [clip(from)], streams=Streams::Only([0]), format="mov"), "only the pictures")
+  let info = ok_or_panic(probe(mkv), "probe")
+  expect(info.format.contains("mov") && info.streams.length() == 1 && info.streams[0].codec == "mpeg4", "a mov file")
+  clean(dir, ["d.mp4", "d.mkv", "d.m4a"])
+}
+
+test "copy: trim at a keyframe" {
+  let dir = tmp_dir()
+  let from = dir + "/e.mp4"
+  let to = dir + "/f.mp4"
+  make_b_frames(from)
+  let src = shown_pictures(from)
+  let file = Source::File(from)
+  expect(ok_or_panic(keyframes(file), "keyframes") == [0L, 480000L, 960000L], "keyframes")
+  expect(ok_or_panic(keyframes(file, from_us=1L, to_us=Some(960000L)), "some") == [480000L], "keyframes in a range")
+  expect(ok_or_panic(keyframe_before(file, 700000L), "before") == Some(480000L), "the one before")
+  expect(ok_or_panic(keyframe_before(file, 480000L), "at") == Some(480000L), "the very one")
+  let piece = Clip::{ ..clip(from), start_us: 700000L, end_us: Some(1000000L) }
+  expect(ok_or_panic(remux(to, [piece]), "trim") == [480000L], "it starts at the keyframe")
+  let got = shown_pictures(to)
+  // 480 ms to 1 s is pictures 12 to 24, and at most two more that B-frames need.
+  expect(got.length() >= 13 && got.length() <= 15, "pictures: " + got.length().to_string())
+  expect_run(src, got, 0, 12, 25, "trim")
+  let copied = packets(to, 0)
+  expect(copied.length() == got.length(), "a packet for every picture")
+  // Decoding order is I0 P3 B1 B2 .. I12 B10 B11 P15: the two shown before the keyframe are left out.
+  let all = packets(from, 0)
+  expect_packets(all, copied, 0, 10, 1, "trim")
+  expect_packets(all, copied, 1, 13, copied.length() - 1, "trim")
+  expect(near(got[0].pts_us, 0L, 21334L), "it starts at 0")
+  let info = ok_or_panic(probe(to), "probe")
+  match info.duration_us {
+    Some(d) => expect(d >= 520000L && d <= 640000L, "duration " + d.to_string())
+    None => panic("no duration")
+  }
+
+  // The same piece shown from 680 ms, the picture at 700 ms, on; the index in front.
+  let exact = Clip::{ ..piece, hide_before_start: true }
+  expect(ok_or_panic(remux(to, [exact], index_first=true), "exact") == [680000L], "it starts at the picture")
+  let shown = shown_pictures(to)
+  expect(shown.length() >= 8 && shown.length() <= 10, "pictures: " + shown.length().to_string())
+  expect_run(src, shown, 0, 17, 25, "exact")
+  expect(near(shown[0].pts_us, 0L, 1000L), "at 0")
+  expect(packets(to, 0).length() >= got.length(), "the hidden pictures are in the file")
+  let back = Clip::{ ..clip(from), hide_before_start: true, start_us: 700000L }
+  expect_err(remux(to, [piece, back]), FfmpegError::Other(COPY_HIDE_LATER), "only the first clip")
+  expect_err(remux(dir + "/no.mkv", [exact]), FfmpegError::Other(COPY_MP4_ONLY), "no edit list in Matroska")
+  expect_err(remux(dir + "/no.mkv", [piece], index_first=true), FfmpegError::Other(COPY_MP4_ONLY), "nor its index")
+  ok_or_panic(remux(to, [piece]), "trim again")
+  let late = Clip::{ ..clip(from), start_us: 5000000L }
+  expect_err(remux(to, [late]), FfmpegError::Other(COPY_EMPTY), "a range past the end")
+  expect(shown_pictures(to).length() == got.length(), "a refused copy leaves the file that was there")
+  clean(dir, ["e.mp4", "f.mp4"])
+}
+
+test "copy: join, and what cannot be joined" {
+  let dir = tmp_dir()
+  let from = dir + "/g.mp4"
+  let other = dir + "/h.mp4"
+  let to = dir + "/i.mp4"
+  make_b_frames(from)
+  let src = shown_pictures(from)
+  let tail = Clip::{ ..clip(from), start_us: 960000L }
+  expect(ok_or_panic(remux(to, [tail, clip(from), tail]), "join") == [960000L, 0L, 960000L], "starts")
+  let got = shown_pictures(to)
+  expect(got.length() == 6 + FRAMES + 6, "pictures: " + got.length().to_string())
+  expect_run(src, got, 0, 24, FRAMES, "first")
+  expect_run(src, got, 6, 0, FRAMES, "second")
+  expect_run(src, got, 6 + FRAMES, 24, FRAMES, "third")
+  let all = packets(from, 0)
+  let joined = packets(to, 0)
+  expect_packets(all, joined, 0, 22, 1, "first") // B22 and B23 come after I24, and are left out
+  expect_packets(all, joined, 1, 25, 5, "first")
+  expect_packets(all, joined, 6, 0, FRAMES, "second")
+  expect_packets(all, joined, 6 + FRAMES, 22, 1, "third")
+  expect_packets(all, joined, 7 + FRAMES, 25, 5, "third")
+  for i in 1..<got.length() {
+    expect(near(got[i].pts_us - got[i - 1].pts_us, 40000L, 100L), "no gap before picture " + i.to_string())
+  }
+
+  let audio = AudioConfig::{ ..audio_config(48000, 2), encoder: "aac" }
+  make(other, VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg2video", bit_rate: 2000000L }, audio)
+  expect_err(remux(dir + "/no.mp4", [clip(from), clip(other)]), FfmpegError::Other(JOIN_CODEC), "two codecs")
+  expect(FfmpegError::Other(JOIN_CODEC).message().contains("codec"), "it says why")
+  ok_or_panic(remux(other, [clip(from)], streams=Streams::Video), "pictures only")
+  expect_err(remux(dir + "/no.mp4", [clip(from), clip(other)]), FfmpegError::Other(JOIN_STREAM), "no sound")
+  // The directory is empty but for these: no temporary file is left.
+  clean(dir, ["g.mp4", "h.mp4", "i.mp4"])
+  expect_err(probe(dir + "/i.mp4"), FfmpegError::NotFound, "all gone")
+  expect(!exists(dir), "nothing else was left")
+}
+
+test "copy: cancel and refusals" {
+  let dir = tmp_dir()
+  let from = dir + "/k.mp4"
+  let to = dir + "/l.mp4"
+  make_b_frames(from)
+  let m = ok_or_panic(Remuxer::create(to, [clip(from), clip(from)]), "create")
+  for _ in 0..<20 {
+    expect(!ok_or_panic(m.step(budget_ms=0), "step").done, "not done yet")
+  }
+  expect(!exists(to), "nothing at the path before it is complete")
+  ok_or_panic(m.close(), "cancel")
+  expect(!exists(to), "nor after a cancel")
+  expect_err(remux(to, []), FfmpegError::BadArg, "no clips")
+  expect_err(remux(to, [clip("/nonexistent/x.mp4")]), FfmpegError::NotFound, "a missing input")
+  expect_err(remux(to, [clip("http://127.0.0.1:9/x.mp4")]), FfmpegError::NotFound, "a path is never a URL")
+  expect_err(remux("/nonexistent/x.mp4", [clip(from)]), FfmpegError::NotFound, "a missing directory")
+  expect_err(remux(to, [clip(from)], streams=Streams::Only([7])), FfmpegError::NoStream, "no such stream")
+  let wav = dir + "/l.wav"
+  expect_err(remux(wav, [clip(from)]), FfmpegError::Other(COPY_CONTAINER), "video in a wav")
+  expect_err(remux(to, [Clip::{ ..clip(from), start_us: 5L, end_us: Some(5L) }]), FfmpegError::BadArg, "an empty range")
+  expect_err(keyframes(Source::File("/nonexistent/x.mp4")), FfmpegError::NotFound, "keyframes of nothing")
+  clean(dir, ["k.mp4"])
+  expect(!exists(dir), "nothing else was left")
 }

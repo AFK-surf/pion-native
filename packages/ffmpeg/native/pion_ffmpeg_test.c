@@ -176,8 +176,8 @@ static void test_lossless(void) {
 
 static int near(int a, int b, int by) { return abs(a - b) <= by; }
 
-// Pictures that go through a device's memory: where the system has such an encoder and a device for it.
-static void test_device(const char *encoder, const char *format) {
+// An encoder that not every machine has: skipped where it cannot be opened.
+static void test_encoder(const char *encoder, const char *format) {
     enum { DW = 320, DH = 240 };
     char path[512], names[128];
     int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 0, 0, 0, 0, 1};
@@ -216,7 +216,19 @@ static void test_device(const char *encoder, const char *format) {
     EQ(n, FRAMES);
     EQ(pion_ffmpeg_reader_close(r), 0);
     CHECK(unlink(path) == 0);
-    printf("ok %s from device memory\n", encoder);
+    printf("ok %s %s\n", encoder, format);
+}
+
+// PION_FFMPEG_TEST_OPENH264: Cisco's library, for an FFmpeg that takes it.
+static void test_openh264(void) {
+    const char *lib = getenv("PION_FFMPEG_TEST_OPENH264");
+    EQ(pion_ffmpeg_load_openh264("libopenh264.so", 3), PION_FFMPEG_E_BAD_ARG);
+    CHECK(pion_ffmpeg_load_openh264("/nonexistent/libopenh264.so", 27) < 0);
+    if (lib != NULL && *lib != 0) {
+        EQ(pion_ffmpeg_load_openh264("/bin/sh", 7), -1094995529);
+        EQ(pion_ffmpeg_load_openh264(lib, (int64_t)strlen(lib)), 0);
+        test_encoder("libopenh264", "");
+    }
 }
 
 static uint8_t *slurp(const char *path, int64_t *len) {
@@ -1162,8 +1174,10 @@ int main(void) {
     test_lossy();
     test_no_index();
     test_damaged();
-    test_device("h264_vaapi", "");
-    test_device("h264_videotoolbox", "videotoolbox_vld");
+    test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
+    test_encoder("h264_videotoolbox", "videotoolbox_vld");
+    test_encoder("h264_mf", "");
+    test_openh264();
     test_refusals();
     test_times();
     test_far_times();

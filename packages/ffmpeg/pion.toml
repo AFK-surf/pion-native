@@ -12,7 +12,7 @@ description = "Audio and video files for Pion over the system FFmpeg libraries: 
 [link.linux]
 c_sources = ["native/pion_ffmpeg.c"]
 cc_flags = ["-idirafter/usr/include/ffmpeg"]
-libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil", "m", "pthread"]
+libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil", "m", "pthread", "dl"]
 
 [link.macos]
 c_sources = ["native/pion_ffmpeg.c"]

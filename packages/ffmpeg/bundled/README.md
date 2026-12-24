@@ -51,7 +51,18 @@ How far each target is proven:
 | macOS arm64 | the same tests, and the example encoding H.264 with VideoToolbox |
 | VAAPI encoding, and every other target `build.sh` names | not run yet |
 
-libva is loaded when it is first used, so a Linux program starts without it. The Linux libraries need glibc 2.31 or later.
+libva is loaded when it is first used, so a Linux program starts without it. `libopenh264` is there for Linux machines without such a device; see below. The Linux libraries need glibc 2.31 or later.
+
+### OpenH264 on Linux
+
+Cisco pays the H.264 patent fees for its own binary of OpenH264, on terms ([text](https://www.openh264.org/BINARY_LICENSE.txt)) that forbid shipping it with a program. So this package neither contains nor downloads it. A program that wants it calls `ffmpeg::load_openh264("/absolute/path/libopenh264-2.7.0-linux64.8.so")` once and then uses the encoder `libopenh264`. The version has to be 2.7. The program has to:
+
+1. have the user's machine download the binary from Cisco, separately from the program;
+2. let the user switch its use on and off;
+3. show "OpenH264 Video Codec provided by Cisco Systems, Inc." where that switch is;
+4. reproduce the text of Cisco's licence, with these conditions, where it shows licences.
+
+Cisco's patent licence covers personal use and other unpaid use only. OpenH264 built from source is under the BSD licence, without the patent licence.
 
 ## Build
 

@@ -44,6 +44,11 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
+
 #if LIBAVUTIL_VERSION_INT < AV_VERSION_INT(57, 28, 100)
 #error "pion_ffmpeg needs FFmpeg 5.1 or later (AVChannelLayout)"
 #endif
@@ -358,6 +363,44 @@ int32_t pion_ffmpeg_has_codec(const char *name, int64_t len, int32_t encoder) {
     }
     return (encoder ? avcodec_find_encoder_by_name(name) : avcodec_find_decoder_by_name(name)) != NULL;
 }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+int32_t pion_ffmpeg_load_openh264(const char *path, int64_t len) {
+    if (!is_text(path, len) || path[0] != '/') {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    const AVCodec *codec = avcodec_find_encoder_by_name("libopenh264");
+    if (codec == NULL) {
+        return PION_FFMPEG_E_NO_CODEC;
+    }
+    if (access(path, R_OK) != 0) {
+        return AVERROR(errno);
+    }
+    void *lib = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+    if (lib == NULL) {
+        return AVERROR_INVALIDDATA;
+    }
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    if (c == NULL) {
+        dlclose(lib);
+        return PION_FFMPEG_E_NOMEM;
+    }
+    c->width = c->height = 64;
+    c->pix_fmt = AV_PIX_FMT_YUV420P;
+    c->time_base = (AVRational){1, 25};
+    int rc = avcodec_open2(c, codec, NULL);
+    avcodec_free_context(&c);
+    if (rc < 0) {
+        dlclose(lib); // no OpenH264, or another version than the encoder was built for
+        return AVERROR_INVALIDDATA;
+    }
+    return 0;
+}
+#else
+int32_t pion_ffmpeg_load_openh264(const char *path, int64_t len) {
+    return is_text(path, len) ? AVERROR(ENOSYS) : PION_FFMPEG_E_BAD_ARG;
+}
+#endif
 
 // "file:<path>", so that FFmpeg never reads a protocol out of the path itself. NULL without memory.
 static char *file_url(const char *path) { return av_asprintf("file:%s", path); }

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Tests an archive on its own system, with pionc and a C compiler (Linux: and podman):
 #   PIONC=.. sh test.sh <target> <full|slim> <archive>
+# PION_FFMPEG_TEST_OPENH264: Cisco's OpenH264 library, to test that encoder too.
 # The package's C and Pion tests run on the bundled libraries; the example program is built, checked for
 # libraries from elsewhere and run, on Linux in CLEAN_IMAGE, which has no FFmpeg.
 set -eu
@@ -27,7 +28,7 @@ only_from() {
 }
 
 cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/native/pion_ffmpeg.c" "$PKG/native/pion_ffmpeg_test.c" \
-  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread -o "$W/ctest"
+  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $([ "$OS" = Darwin ] || echo -ldl) -o "$W/ctest"
 only_from "$W/ctest" "$L/lib/"
 "$W/ctest"
 echo "ok C tests"

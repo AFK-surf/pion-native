@@ -41,8 +41,8 @@ esac
 CC="${CROSS}gcc" CXX="${CROSS}g++" AR="${CROSS}ar" RANLIB="${CROSS}ranlib" STRIP="${CROSS}strip" NM="${CROSS}nm"
 case "$OS" in
   linux)
-    FF_OS="--target-os=linux --enable-pthreads --enable-vaapi"
-    HW_ENCODERS="h264_vaapi hevc_vaapi" ;;
+    FF_OS="--target-os=linux --enable-pthreads --enable-vaapi --enable-libopenh264 --disable-decoder=libopenh264"
+    HW_ENCODERS="h264_vaapi hevc_vaapi libopenh264" ;;
   windows)
     CC="${CROSS}gcc-win32" CXX="${CROSS}g++-win32" SO=dll
     LDFLAGS_OS="-static-libgcc"
@@ -75,7 +75,8 @@ esac
 export CC CXX AR RANLIB STRIP NM
 PIC=-fPIC
 [ "$OS" != windows ] || PIC=""
-export CFLAGS="-O2 $PIC -fvisibility=hidden $CFLAGS_OS" LDFLAGS="$LDFLAGS_OS"
+# No build directory in the libraries, wherever they are built.
+export CFLAGS="-O2 $PIC -fvisibility=hidden -ffile-prefix-map=$WORK=. $CFLAGS_OS" LDFLAGS="$LDFLAGS_OS"
 CROSSING=yes
 [ "$TARGET" != linux-x86_64 ] || CROSSING=""
 D="$WORK/deps"
@@ -149,9 +150,11 @@ build_lame() {
 build_libvpx() {
   s=$(source_of libvpx); mkdir -p "$WORK/libvpx"; cd "$WORK/libvpx"
   if [ "$ARCH" = x86_64 ]; then export AS=nasm; else export AS="$CC"; fi
-  LD="$CC" CROSS="$CROSS" "$s/configure" --target="$VPX" --prefix="$D" --enable-pic --disable-examples --disable-tools \
+  LD="$CC" CROSS="$CROSS" "$s/configure" --target="$VPX" --prefix=/deps --enable-pic --disable-examples --disable-tools \
     --disable-docs --disable-unit-tests --enable-vp9-highbitdepth --enable-runtime-cpu-detect
-  make -j"$JOBS" install
+  make -j"$JOBS" DIST_DIR="$D" install # its configure line, which it records, names no directory of this machine
+  sed "s,^prefix=.*,prefix=$D," "$D/lib/pkgconfig/vpx.pc" >"$WORK/vpx.pc"
+  cp "$WORK/vpx.pc" "$D/lib/pkgconfig/vpx.pc"
 }
 build_vaapi() {
   s=$(source_of libva)
@@ -163,6 +166,14 @@ build_vaapi() {
   "$AR" rcs "$D/lib/libpionva.a" "$WORK/va.o"
   pc libva 1.24.0 "-lpionva -ldl -lpthread"
   pc libva-drm 1.24.0 "-lpionva -ldl -lpthread"
+}
+build_openh264() { # its headers only: the library is Cisco's, and the program's to name
+  s=$(source_of openh264)
+  mkdir -p "$D/include/wels"
+  cp "$s"/codec/api/wels/*.h "$D/include/wels/"
+  $CC $CFLAGS -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$D/include" -c "$HERE/shims/openh264.c" -o "$WORK/openh264.o"
+  "$AR" rcs "$D/lib/libpionopenh264.a" "$WORK/openh264.o"
+  pc openh264 2.7.0 "-lpionopenh264 -ldl"
 }
 
 # What `slim` keeps, beside what these select.
@@ -207,7 +218,7 @@ step zlib build_zlib
 pids=""
 deps=dav1d
 [ "$FLAVOR" = slim ] || deps="$deps opus lame libvpx"
-[ "$OS" != linux ] || deps="$deps vaapi"
+[ "$OS" != linux ] || deps="$deps vaapi openh264"
 for d in $deps; do (step "$d" "build_$d") & pids="$pids $!"; done
 for p in $pids; do wait "$p"; done
 step configure configure_ffmpeg
@@ -259,6 +270,7 @@ for lib in avutil swresample swscale avcodec avformat avfilter; do
       ln -s "$name" "$P/lib/lib$lib.so" ;;
   esac
 done
+if grep -rqF "$WORK" "$P/lib"; then echo "FAIL: a library names the build directory" >&2; exit 1; fi
 S="$WORK/src"
 cp "$S/ffmpeg/COPYING.LGPLv2.1" "$S/ffmpeg/LICENSE.md" "$P/licenses/"
 cp "$S/zlib/LICENSE" "$P/licenses/zlib.txt"
@@ -268,7 +280,10 @@ if [ "$FLAVOR" = full ]; then
   cp "$S/lame/COPYING" "$P/licenses/lame-LGPL.txt"
   cat "$S/libvpx/LICENSE" "$S/libvpx/PATENTS" >"$P/licenses/libvpx.txt"
 fi
-[ "$OS" != linux ] || cp "$S/libva/COPYING" "$P/licenses/libva.txt"
+if [ "$OS" = linux ]; then
+  cp "$S/libva/COPYING" "$P/licenses/libva.txt"
+  cp "$S/openh264/LICENSE" "$P/licenses/openh264-headers.txt"
+fi
 cp "$HERE/sources.tsv" "$P/"
 {
   echo "target: $TARGET $FLAVOR"

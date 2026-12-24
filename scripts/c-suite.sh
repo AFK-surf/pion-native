@@ -192,7 +192,7 @@ libs_for() {
     sqlite) echo "-lsqlite3 -lpthread" ;;
     opus) echo "-lm -lpthread" ;;
     zstd) echo "$ZSTD_FLAGS -lpthread" ;;
-    ffmpeg) echo "$FFMPEG_FLAGS -lm -lpthread" ;;
+    ffmpeg) echo "$FFMPEG_FLAGS -lm -lpthread$(on_darwin "" " -ldl")" ;;
     keyring) echo "$(on_darwin "-framework Security -framework CoreFoundation" -ldl) -lpthread" ;;
     fs_ops) echo "$(on_darwin "-framework CoreServices -framework CoreFoundation" "") -lpthread" ;;
     netwatch) echo "$(on_darwin -lresolv "") -lpthread" ;;

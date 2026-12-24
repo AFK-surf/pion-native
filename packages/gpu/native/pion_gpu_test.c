@@ -3136,7 +3136,14 @@ static void test_batch_pipelines(void) {
   int g4[4] = {0, 255, 0, 255};
   memcpy(c1.want, g4, sizeof g4);
   CHECK(draw_case(dev, &c1, out[0], rts, vq, vg, vi));
+  /* begin / status / idle: the native backends are done when a call returns. */
+  CHECK_EQ(pion_gpu_pipeline_status(dev, out[0], &err), 1);
+  CHECK_EQ(pion_gpu_device_idle(dev, &err), 1);
   pion_gpu_pipeline_destroy(dev, out[0]);
+  CHECK_EQ(pion_gpu_pipeline_status(dev, out[0], &err), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_pipeline_status(dev, rts[0], &err), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_device_idle(rts[0], &err), PION_GPU_E_INVALID_HANDLE);
+  CHECK_EQ(pion_gpu_pipelines_begin(dev, NULL, 0, out, 4, &failed, NULL), PION_GPU_E_INVALID_ARGUMENT);
   /* 16 variants over two sources (repeated sources compile once on Metal). */
   bcase cs[16];
   int n = batch_cases(cs);

@@ -345,6 +345,34 @@ working on, not on the size of the batch: 7 ms (median, at most 34 ms) for the s
 above. On Metal 40 child processes called `exit` with the compile inside the driver and none ended
 abnormally; every CI run repeats it there and on WARP.
 
+## Not waiting on the web (v0.10)
+
+In a page the calling thread is the one that answers the user, and a first question about a program
+that still compiles stops it until the driver is through. Three calls let a caller go on instead:
+
+```pion
+let pipes = dev.begin_pipelines_with(items)?   // every compile and link is sent, nothing is asked
+// in each later frame, until all are ready:
+dev.pipeline_ready(pipes[i])?                  // Ok(false): still compiling. Err: does not compile
+// after the first draw, before the read back:
+dev.is_idle()?                                 // Ok(false): the GPU still draws
+```
+
+- On WebGL2 `pipeline_ready` asks `COMPLETION_STATUS_KHR` (`KHR_parallel_shader_compile`) and reads
+  the results only once it is true. Without the extension the first ask answers `Ok(false)` and the
+  second one waits: everything was sent before, so it is one wait, not one per pipeline.
+- `create_pipelines_with` also sends the whole batch before it asks about the first pipeline.
+- Drawing with a pipeline that still compiles is right, but waits for it. A pipeline that does not
+  compile gives its error from `pipeline_ready` and from every draw; destroy it as any other.
+- Destroying a pipeline or closing the device while it compiles leaves nothing behind.
+- The native backends compile inside the call, as before: `pipeline_ready` and `is_idle` are
+  `Ok(true)`. A native render thread uses the pipeline jobs above.
+
+**When WebGL2 reports a GL error.** `getError` waits for the GPU process, so the web bridge no longer
+asks it after every upload, target and pass, but where it waits anyway: the next read back, or the
+`is_idle` that finds the GPU through. An out-of-memory of an upload is therefore the error of that
+later call. Everything the bridge checks itself is still refused at once.
+
 ## Platforms
 
 | Target | Link config | Backend |

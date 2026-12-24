@@ -1114,6 +1114,8 @@ fn test_hdr_instancing_points_batch(w : World, dev : gpu::Device) -> Unit {
     ),
     "blend_pass",
   )
+  // (a draw right after `begin` waits for its pipeline; then the pipeline is ready)
+  expect(ok_or(dev.pipeline_ready(blend_pipe), "blend_ready"), "a pipeline drawn with is ready")
   let brgba = ok_or(dev.read_rgba8(blend_rt), "read_blend")
   let bp = px_str(brgba, 8, 4, 4)
   io_println(w, "BLEND_PX=" + bp)

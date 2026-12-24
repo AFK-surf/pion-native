@@ -28,7 +28,7 @@ only_from() {
 }
 
 cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/native/pion_ffmpeg.c" "$PKG/native/pion_ffmpeg_test.c" \
-  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $([ "$OS" = Darwin ] || echo -ldl) -o "$W/ctest"
+  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $([ "$OS" = Darwin ] || echo -ldl) -o "$W/ctest"
 only_from "$W/ctest" "$L/lib/"
 "$W/ctest"
 echo "ok C tests"

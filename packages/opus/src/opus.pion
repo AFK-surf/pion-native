@@ -1,4 +1,4 @@
-// Opus (RFC 6716) audio decoding and encoding for Pion over the system `libopus`.
+// Opus (RFC 6716) audio decoding and encoding for Pion over libopus, built into the package.
 // Decoders and encoders are stateful libopus objects behind the generation-checked handle table
 // in `native/pion_opus.c`: the handle on `OpusDecoder` / `OpusEncoder` is `priv` (callers can
 // neither forge nor read it), every call on one handle is serialized natively, `close` drains

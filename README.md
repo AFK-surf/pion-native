@@ -20,7 +20,7 @@ Official cross-platform native/FFI runtime bridge packages for [Pion](https://gi
 | [`sysproxy`](packages/sysproxy) | `0.1.0` | MIT | Read-only system proxy snapshots (manual endpoints, bypass entries, PAC URL and discovery flag) on macOS, Windows and Linux |
 | [`keyring`](packages/keyring) | `0.3.1` | MIT | OS secret storage without UI dependencies: macOS / iOS Keychain (`SecItem*`, biometric `SecAccessControl` policies), Windows Credential Manager, Android Keystore AES-GCM over JNI, and a private `0600` atomic file backend (hashed entry names, no-follow, zeroed on delete) for Linux, headless hosts and tests; unsupported access policies are refused, never downgraded; legacy credentials (libsecret, Windows Credential Manager targets, DPAPI files, the macOS login keychain, Android Keystore aliases, older keyring names) read and migrated with verify-before-delete |
 | [`audio_loopback`](packages/audio_loopback) | `0.2.0` | MIT | System audio loopback capture without UI dependencies: macOS 14.2+ Core Audio process taps (own process excluded, or the open refused), int16 / int32 / float32 interleaved and non-interleaved tap formats, Windows WASAPI loopback, the Linux PulseAudio / PipeWire monitor source through a run-time `dlopen` (no build-time library) with a bounded, cancellable open, as fixed 10–60 ms f32 / i16 PCM blocks at 16 / 24 / 48 kHz from an allocation-free, lock-free sequence-locked ring (drop-oldest with counters), plus a deterministic synthetic source for headless tests |
-| [`opus`](packages/opus) | `0.1.0` | MIT | Opus (RFC 6716) over the system `libopus`: stateful decoders (PCM16 / float, allocation-free reused-buffer decode, loss concealment, in-band FEC, `reset`), stateless packet inspection, and an encoder (VoIP / audio / restricted low-delay, bitrate, bandwidth, FEC, DTX) |
+| [`opus`](packages/opus) | `0.2.0` | MIT AND BSD-3-Clause | Opus (RFC 6716) with libopus 1.6.1 built in on every target (nothing to install or ship): stateful decoders (PCM16 / float, allocation-free reused-buffer decode, loss concealment, in-band FEC, `reset`), stateless packet inspection, and an encoder (VoIP / audio / restricted low-delay, bitrate, bandwidth, FEC, DTX) |
 | [`zstd`](packages/zstd) | `0.1.1` | MIT | Zstandard (RFC 8878) over the system `libzstd`: thread-safe one-shot compression (any level, explicit `window_log`, byte-identical to libzstd) and decompression with a hard `max_output` (no header-sized allocation, bomb-proof for frames with and without a recorded size, multi-frame and skippable input), plus streaming `Decoder` (input cut anywhere, frame boundaries, per-step output cap, `max_window_log`) and `Encoder` (`*_into` / `flush` / `finish` / `reset`). The native twin of the pure-Pion `pion-packages` `zstd` |
 | [`win_ops`](packages/win_ops) | `0.4.0` | MIT | Generic Windows OS primitives: Authenticode verification of PE files (`WinVerifyTrust`, no UI, whole-chain, offline or no revocation) with the verified signer's identity taken from the verified state (leaf certificate SHA-1 / SHA-256, issuer SHA-256, CN / O / L / C, subject DN, timestamp countersignature), UAC-elevated runs with exit codes and bounded waits (`ShellExecuteExW` `runas`, an argument list or a raw parameter string), `CommandLineToArgvW`-exact argument quoting, `IsUserAnAdmin`, Known Folders, named mutexes behind generation-checked handles, single-handle path security checks (no reparse point, local fixed volume, administrator owner + DACL policy) and admin-only or managed parent directory creation, SCM service management and hosting, `MoveFileExW`, HKLM / HKCU string / DWORD registry access, `SHChangeNotify(SHCNE_ASSOCCHANGED)`, waiting for a process by id, the raw command line (`GetCommandLineW`), `CreateProcessW` with a verbatim command line and a bounded wait, `.lnk` shortcuts read / written through `IShellLinkW` + `IPropertyStore` (AppUserModelID; balanced STA COM), `ShellExecuteW` `open`, `MessageBoxW` error boxes, `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` and `GetSystemDirectoryW`; other platforms validate and return `Unsupported` |
 | [`gpu`](packages/gpu) | `0.9.0` | MIT | Cross-platform offscreen 3D GPU access: buffers (vertex / 16- and 32-bit index / uniform), RGBA8 / sRGB / RG16F / RGBA16F / RGBA32F textures with mipmaps (all six minification filters, `generate_mipmaps`), samplers (wrap, filters, depth compare), render targets with depth and 4x MSAA (color and depth resolved, sampleable), depth-only shadow targets with sampleable depth and hardware compare samplers, pipelines (GLSL ES 3.00, MSL or HLSL, vertex layout, cull, depth, blend, polygon offset, up to 8 vertex streams with per-instance stepping; all-or-nothing batch creation, compiled concurrently on Metal with a per-device MSL library cache) and instanced and render passes, over OpenGL ES 3.0 (Linux / Android, EGL surfaceless, `dlopen`ed: no build-time library), Metal (macOS / iOS) and Direct3D 11 (Windows, hardware with WARP fallback); generation-checked handles, every vertex / index / uniform range and binding validated before a draw, and one top-left-origin convention with top-down RGBA8 / RGBA16F readback on every backend |
@@ -96,14 +96,17 @@ against the system library) and conflict (two copies fail to link). A Pion manif
 a define to a dependency's C sources yet, so choosing the external mode from a consumer's
 `pion.toml` needs a `pionc` link-option feature; until then it is a host-build switch.
 
-`packages/opus` links the system `libopus` (1.1 or later; tested with 1.4 and 1.6.1):
+`packages/opus` has libopus 1.6.1 built in (v0.2.0; `native/vendor/`, unmodified) and needs no
+third-party library:
 
-| Target | Link config | System requirement |
-| --- | --- | --- |
-| **Linux** (`[link.linux]`) | `libs = ["opus", "pthread"]` | `apt install libopus-dev` / `dnf install opus-devel` / `apk add opus-dev` |
-| **macOS** (`[link.macos]`) | `libs = ["opus"]`, Homebrew include / library paths (`/opt/homebrew`, `/usr/local`) | `brew install opus` |
-| **iOS** (`[link.ios]`) | `libs = ["opus"]` | A `libopus` built for the device / simulator SDK on the library search path |
-| **Windows** (`[link.windows]`) | `libs = ["opus"]` | `opus.lib` / `opus.dll` (for example `vcpkg install opus`) on the include and library paths |
+| Target | Link config |
+| --- | --- |
+| **Linux** (`[link.linux]`) | `libs = ["m", "pthread"]` |
+| **Android** (`[link.android]`) | `libs = ["m"]` |
+| **macOS / iOS / Windows** (`[link.macos]` / `[link.ios]` / `[link.windows]`) | `c_sources` only, no library |
+
+A host that links its own libopus leaves the built-in one out with `[link.dep.opus]`
+`cc_flags = ["-DPION_OPUS_EXTERNAL"]` (see the [package README](packages/opus/README.md)).
 
 `packages/zstd` links the system `libzstd` (1.4.0 or later, stable API only; tested with 1.5.7):
 
@@ -343,4 +346,4 @@ PIONC=/path/to/pionc sh bench/shell_e2e/run_bench.sh   # whole-stack head-to-hea
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE) and, for the vendored SQLite and libopus sources, [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

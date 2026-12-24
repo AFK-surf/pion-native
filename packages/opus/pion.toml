@@ -1,25 +1,69 @@
 [package]
 name = "opus"
-version = "0.1.0"
-license = "MIT"
-description = "Opus (RFC 6716) audio decoding and encoding for Pion over the system libopus: PCM16/float decode, PLC, FEC, packet inspection"
+version = "0.2.0"
+license = "MIT AND BSD-3-Clause"
+description = "Opus (RFC 6716) audio decoding and encoding for Pion with libopus built in: PCM16/float decode, PLC, FEC, packet inspection"
 
 [dependencies]
 
+# Every target compiles the vendored libopus 1.6.1 (native/vendor/, through the three units
+# native/pion_opus_{celt,silk,opus}.c) and links no libopus. Their build configuration, platform
+# differences included, is native/pion_opus_config.h. `-O2`: codec loops, in debug builds too.
+# A host that links its own libopus adds -DPION_OPUS_EXTERNAL, which empties the three units
+# (`[link.dep.opus]` in the consumer's pion.toml; see README).
 [link.linux]
-c_sources = ["native/pion_opus.c"]
-libs = ["opus", "pthread"]
+c_sources = ["native/pion_opus.c", "native/pion_opus_celt.c", "native/pion_opus_silk.c", "native/pion_opus_opus.c"]
+cc_flags = [
+  "-DPION_OPUS_BUNDLED",
+  "-O2",
+  "-Inative/vendor/include",
+  "-Inative/vendor/celt",
+  "-Inative/vendor/silk",
+  "-Inative/vendor/silk/float",
+]
+libs = ["m", "pthread"]
+
+[link.android]
+c_sources = ["native/pion_opus.c", "native/pion_opus_celt.c", "native/pion_opus_silk.c", "native/pion_opus_opus.c"]
+cc_flags = [
+  "-DPION_OPUS_BUNDLED",
+  "-O2",
+  "-Inative/vendor/include",
+  "-Inative/vendor/celt",
+  "-Inative/vendor/silk",
+  "-Inative/vendor/silk/float",
+]
+libs = ["m"]
 
 [link.macos]
-c_sources = ["native/pion_opus.c"]
-cc_flags = ["-I/opt/homebrew/include", "-I/usr/local/include"]
-search_paths = ["/opt/homebrew/lib", "/usr/local/lib"]
-libs = ["opus"]
+c_sources = ["native/pion_opus.c", "native/pion_opus_celt.c", "native/pion_opus_silk.c", "native/pion_opus_opus.c"]
+cc_flags = [
+  "-DPION_OPUS_BUNDLED",
+  "-O2",
+  "-Inative/vendor/include",
+  "-Inative/vendor/celt",
+  "-Inative/vendor/silk",
+  "-Inative/vendor/silk/float",
+]
 
 [link.ios]
-c_sources = ["native/pion_opus.c"]
-libs = ["opus"]
+c_sources = ["native/pion_opus.c", "native/pion_opus_celt.c", "native/pion_opus_silk.c", "native/pion_opus_opus.c"]
+cc_flags = [
+  "-DPION_OPUS_BUNDLED",
+  "-O2",
+  "-Inative/vendor/include",
+  "-Inative/vendor/celt",
+  "-Inative/vendor/silk",
+  "-Inative/vendor/silk/float",
+]
 
 [link.windows]
-c_sources = ["native/pion_opus.c"]
-libs = ["opus"]
+c_sources = ["native/pion_opus.c", "native/pion_opus_celt.c", "native/pion_opus_silk.c", "native/pion_opus_opus.c"]
+cc_flags = [
+  "-DPION_OPUS_BUNDLED",
+  "-O2",
+  "-Inative/vendor/include",
+  "-Inative/vendor/celt",
+  "-Inative/vendor/silk",
+  "-Inative/vendor/silk/float",
+]

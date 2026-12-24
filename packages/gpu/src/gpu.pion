@@ -1323,7 +1323,7 @@ pub fn Device::pipeline_ready(self : Device, pipe : Pipeline) -> Result[Bool, Gp
   Ok(rc > 0)
 }
 
-/// Whether the GPU is through with everything sent so far, so that a read back comes at once;
+/// Whether the GPU is through with everything this device sent, so that a read back comes at once;
 /// never waits. After `Ok(false)` ask again in a later frame. `Err`: the device was lost, or a
 /// command sent before failed: on the web an upload that ran out of memory is told here or by the
 /// next read back, not by the upload. The native backends answer `Ok(true)`: their passes are complete

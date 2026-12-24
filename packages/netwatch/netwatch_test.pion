@@ -692,6 +692,24 @@ test "android_register refuses NULL / other platforms" {
   }
 }
 
+test "interface multicast uses the platform's flag bit" {
+  let iface = Interface::fake()
+  let linux = platform() == 1
+  let bit = if linux { 0x1000 } else { 0x8000 }
+  if !(Interface::{ ..iface, flags: IFF_UP | bit }).is_multicast() {
+    panic("multicast flag must be recognized")
+  }
+  if (Interface::{ ..iface, flags: IFF_UP }).is_multicast() {
+    panic("an up interface alone does not imply multicast")
+  }
+  if linux || platform() == 2 || platform() == 4 {
+    let unrelated = if linux { 0x8000 } else { 0x1000 }
+    if (Interface::{ ..iface, flags: unrelated }).is_multicast() {
+      panic("the other platform's multicast bit must not be accepted")
+    }
+  }
+}
+
 // --- detailed snapshot, physical classification and lan_addrs ----------------------------------
 
 test "detailed_snapshot matches snapshot interfaces and reports indices" {

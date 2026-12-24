@@ -38,7 +38,8 @@ extern "C" {
 #define PION_NETWATCH_E_NOT_INITIALIZED (-8) // Android: pion_netwatch_android_register not called
 #define PION_NETWATCH_E_OS_BASE       (-1000)
 
-// Interface flags (POSIX values; Windows derives them from the adapter state).
+// Interface flags shared by POSIX and the synthetic Windows flags. The multicast value
+// below is used by Windows and Darwin/BSD; Linux snapshots carry native IFF_MULTICAST.
 #define PION_NETWATCH_IFF_UP          0x1
 #define PION_NETWATCH_IFF_BROADCAST   0x2
 #define PION_NETWATCH_IFF_LOOPBACK    0x8
@@ -187,6 +188,8 @@ int pion_netwatch_android_register(void *java_vm, void *app_context);
 
 // 1 Linux/Android, 2 macOS/iOS, 3 FreeBSD/OpenBSD/NetBSD/DragonFly, 4 Windows, 0 other.
 int32_t pion_netwatch_platform(void);
+// Tests the platform's multicast bit in the snapshot flags word.
+int32_t pion_netwatch_interface_is_multicast(uint32_t flags);
 
 // `is_interesting_interface`: 0 for interfaces whose churn is ignored (Darwin/BSD `awdl*`,
 // `llw*`, `ipsec*`), else 1.

@@ -48,6 +48,18 @@ static int64_t pad8(int64_t n) { return (n + 7) & ~(int64_t)7; }
 static void w16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 static void w32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 
+static void test_interface_multicast(void) {
+#if defined(__linux__)
+    CHECK(pion_netwatch_interface_is_multicast(0x1000u | PION_NETWATCH_IFF_UP));
+    // Linux IFF_DYNAMIC is 0x8000.
+    CHECK(!pion_netwatch_interface_is_multicast(0x8000u));
+#elif defined(__APPLE__) || defined(_WIN32)
+    CHECK(pion_netwatch_interface_is_multicast(0x8000u | PION_NETWATCH_IFF_UP));
+    CHECK(!pion_netwatch_interface_is_multicast(0x1000u));
+#endif
+    CHECK(!pion_netwatch_interface_is_multicast(PION_NETWATCH_IFF_UP));
+}
+
 // --- snapshot ----------------------------------------------------------------------------------
 
 static void test_snapshot(void) {
@@ -1137,8 +1149,14 @@ static void test_physical_classifiers_and_win_v6_flags(void) {
 }
 #endif
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "multicast") == 0) {
+        test_interface_multicast();
+        printf("netwatch multicast: %d of %d checks passed\n", g_checks - g_failed, g_checks);
+        return g_failed != 0;
+    }
     printf("netwatch C bridge test (platform %d)\n", pion_netwatch_platform());
+    test_interface_multicast();
     test_snapshot();
     test_detailed_snapshot();
     test_is_physical_interface();

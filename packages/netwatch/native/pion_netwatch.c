@@ -2831,6 +2831,14 @@ int32_t pion_netwatch_route_find_default(const uint8_t *rib, int64_t len, uint8_
 #endif
 }
 
+int32_t pion_netwatch_interface_is_multicast(uint32_t flags) {
+#if defined(PION_NW_LINUX) || defined(PION_NW_ROUTE)
+    return (flags & IFF_MULTICAST) != 0u;
+#else
+    return (flags & PION_NETWATCH_IFF_MULTICAST) != 0u;
+#endif
+}
+
 int32_t pion_netwatch_platform(void) {
 #if defined(PION_NW_LINUX)
     return 1;

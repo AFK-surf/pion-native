@@ -571,6 +571,26 @@ jobs:
           "$BIN" multicast
           rm -f "$BIN"
 
+      - name: Build netwatch and test multicast flags
+        run: |
+          set -euo pipefail
+          CC=""
+          for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
+            if [ -x "$cand" ]; then
+              CC="$cand"
+              break
+            fi
+          done
+          if [ -z "$CC" ]; then
+            CC=$(command -v gcc)
+          fi
+          BIN="$RUNNER_TEMP/pion_netwatch_test.exe"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -static -DPION_NETWATCH_TESTING \
+            packages/netwatch/native/pion_netwatch.c packages/netwatch/native/pion_netwatch_test.c \
+            -liphlpapi -lws2_32 -lpthread -o "$BIN"
+          "$BIN" multicast
+          rm -f "$BIN"
+
       - name: Build and run fs_ops watch C11 tests
         run: |
           set -euo pipefail

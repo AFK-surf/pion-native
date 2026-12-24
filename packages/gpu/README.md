@@ -136,9 +136,9 @@ to the static read-only v1 function table (not a resource handle), so a host ren
 need a link-time dependency on `packages/gpu`.
 
 - **`pion_gpu_device_adopt` / `pion_gpu_device_caps`**: borrows the host's `id<MTLDevice>`
-  (Metal) or `ID3D11Device*` + immediate `ID3D11DeviceContext*` (Direct3D 11, requiring D3D11.1
-  `ID3D11Device1` / `ID3D11DeviceContext1` and rejecting `D3D11_CREATE_DEVICE_SINGLETHREADED`;
-  GLES3 host adoption is not implemented and returns `Unsupported`) and returns a normal
+  (Metal), `ID3D11Device*` + immediate `ID3D11DeviceContext*` (Direct3D 11, requiring D3D11.1
+  `ID3D11Device1` / `ID3D11DeviceContext1` and rejecting `D3D11_CREATE_DEVICE_SINGLETHREADED`) or
+  the calling thread's current OpenGL ES 3 `EGLContext` (GLES3, since v0.7) and returns a normal
   generation-checked `Device` handle.
   `pion_gpu_device_caps` queries device limits and feature support (`max_texture_dim`, `msaa_4x`,
   `float_targets`, `float_msaa`, `depth_resolve_4x`, `bgra8_targets`) so hosts can choose
@@ -245,6 +245,14 @@ need a link-time dependency on `packages/gpu`.
 - **D3D11 in-process DXBC cache & parallel batch compile**: text HLSL compilations are cached in a
   process-wide `SRWLOCK`-protected LRU cache (64 entries / 8 MiB), and `pion_gpu_pipelines_new`
   compiles distinct shaders concurrently across up to 8 Win32 worker threads.
+
+## v0.7 additions (GLES3 host adoption)
+
+- **`PION_GPU_HOST_GLES3`** (Linux / Android): adopts the calling thread's current `EGLContext`
+  (`host_cmd` stays `NULL`) and draws into host `GL_TEXTURE_2D` textures without `glFinish`,
+  `glReadPixels` or `eglMakeCurrent`. Each pass saves and restores the GL state it changes; the
+  state the host must keep at its defaults, the queries that may not be active and the two
+  restoration limits are listed under "GLES3" in `native/pion_gpu_host.h`.
 
 ## Platforms
 

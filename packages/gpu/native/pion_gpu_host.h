@@ -317,8 +317,10 @@ int64_t pion_gpu_texture_wrap(int64_t dev, const pion_gpu_host_texture *tex, cha
  * extension state at defaults, including EXT_clip_control, EXT_depth_clamp,
  * EXT_sRGB_write_control and EXT_clip_cull_distance. Two restoration limits apply:
  * glPolygonOffset resets the EXT_polygon_offset_clamp clamp to zero. With OES/NV_viewport_array,
- * glViewport, glScissor and glDepthRangef may overwrite all indices. The bridge saves only
- * index zero, so the host must not rely on preservation of other indices.
+ * glViewport, glScissor, glDepthRangef and glEnable/glDisable(GL_SCISSOR_TEST) may overwrite
+ * all indices. The bridge saves only index zero, so the host must not rely on preservation of
+ * other indices. GL_FRAGMENT_SHADER_DERIVATIVE_HINT is neither set nor restored: the host's
+ * value applies to bridge draws.
  *
  * `rt_wrap` never clears or deletes the borrowed color texture. `texture_wrap` never deletes
  * the borrowed texture. The bridge compares `GLuint` names to prevent self-sampling through

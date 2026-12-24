@@ -1524,6 +1524,18 @@ pub fn FileStorage::read_blob_chunk(
   }
 }
 
+///| Whether chunk `index` of `digest` is stored with exactly the bytes `data`. One read replaces
+///| a rewrite with its `fsync`s, and a missing, short or damaged file compares unequal so that it is repaired.
+fn FileStorage::blob_chunk_equals(self : FileStorage, digest : Bytes, index : Int, data : Bytes) -> Bool {
+  if !self.has_blob_chunk(digest, index) {
+    return false
+  }
+  match self.read_blob_chunk(digest, index, 0, data.length() + 1) {
+    Ok(stored) => stored == data
+    Err(_) => false
+  }
+}
+
 ///| Check whether chunk `index` of `digest` is durably stored on disk.
 pub fn FileStorage::has_blob_chunk(self : FileStorage, digest : Bytes, index : Int) -> Bool {
   match blob_chunk_rel(digest, index) {
@@ -1715,7 +1727,7 @@ pub fn FileStorage::read_blob_pack_chunks(
 }
 
 ///| Stream a local file into 256 KiB content-addressed chunks on disk in constant memory (`<= 1 MiB`),
-///| returning its verified `dstate_sync::BlobManifest`.
+///| returning its verified `dstate_sync::BlobManifest`. Chunks already stored intact are not rewritten.
 pub fn FileStorage::ingest_file_streaming(
   self : FileStorage,
   source_path : String,
@@ -1789,7 +1801,13 @@ pub fn FileStorage::ingest_file_streaming(
       let _ = file.close()
       return Err(RuntimeError::Protocol("source file changed during streaming ingest"))
     }
-    match self.write_blob_chunk(digest, idx, chunk) {
+    let stored = if self.blob_chunk_equals(digest, idx, chunk) {
+      let _ = self.clear_partial_chunk(digest, idx)
+      Ok(())
+    } else {
+      self.write_blob_chunk(digest, idx, chunk)
+    }
+    match stored {
       Ok(_) => ()
       Err(e) => {
         let _ = file.close()

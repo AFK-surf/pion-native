@@ -5793,6 +5793,361 @@ fn test_blind_replica_s3_409_and_webdav_ambiguous_move_e2e(w : World) -> Unit {
   io_println(w, "ok   E2E-26: BlindReplica S3 409 Conflict + WebDAV ambiguous MOVE (b/... Authentication vs w/... BlindRescanRequired)")
 }
 
+// ---------------------------------------------------------------------------------------------
+// E2E 28: S3 resume through `start-after` + WebDAV `known_dirs` seeded by listings + list cache TTL
+// ---------------------------------------------------------------------------------------------
+
+struct ListOptCounters {
+  s3_lists : AtomicInt
+  s3_start_after : AtomicInt
+  s3_start_after_with_token : AtomicInt
+  mkcol : AtomicInt
+  propfind_zero : AtomicInt
+  propfind_one : AtomicInt
+}
+
+fn numbered_keys(prefix : String, count : Int) -> Array[String] {
+  let keys : Array[String] = []
+  for i in 0..<count {
+    keys.push(prefix + (1000000 + i).to_string())
+  }
+  keys
+}
+
+fn keys_between(keys : Array[String], from : Int, to : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in from..<to {
+    out.push(keys[i])
+  }
+  out
+}
+
+fn parent_path(path : String) -> String {
+  let mut slash = path.length() - 1
+  while slash > 0 && path.code_unit_at(slash) != 47 {
+    slash = slash - 1
+  }
+  path.slice(0, slash)
+}
+
+///| `/s3/<bucket>?list-type=2`: bucket `ignore` drops `start-after`, `grouped` rolls keys up unasked.
+fn list_opt_s3_response(bucket : String, query : String, keys : Array[String], c : ListOptCounters) -> Bytes {
+  let _ = c.s3_lists.fetch_add(1)
+  let token = extract_query_param(query, "continuation-token")
+  let after = extract_query_param(query, "start-after")
+  if after.is_some() {
+    let _ = c.s3_start_after.fetch_add(1)
+    if token.is_some() {
+      let _ = c.s3_start_after_with_token.fetch_add(1)
+    }
+  }
+  let max_keys = match extract_query_param(query, "max-keys") {
+    Some(raw) => match parse_int_simple(raw) { Some(n) => n; None => 1000 }
+    None => 1000
+  }
+  let mut i = 0
+  match (token, after) {
+    (Some(t), _) => i = match parse_int_simple(t.slice(1, t.length())) { Some(n) => n; None => 0 }
+    (None, Some(key)) if bucket != "ignore" => {
+      while i < keys.length() && keys[i] <= key {
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+  let sb = StringBuilder::with_capacity(4096)
+  sb.write_string("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>")
+  if bucket == "grouped" {
+    sb.write_string("<CommonPrefixes><Prefix>w/a/</Prefix></CommonPrefixes>")
+    i = keys.length()
+  }
+  let end = if i + max_keys < keys.length() { i + max_keys } else { keys.length() }
+  while i < end {
+    sb.write_string("<Contents><Key>" + keys[i] + "</Key><Size>1</Size></Contents>")
+    i = i + 1
+  }
+  if end < keys.length() {
+    sb.write_string("<IsTruncated>true</IsTruncated><NextContinuationToken>t" + end.to_string() + "</NextContinuationToken>")
+  } else {
+    sb.write_string("<IsTruncated>false</IsTruncated>")
+  }
+  sb.write_string("</ListBucketResult>")
+  build_http_resp(200, "OK", [("Content-Type", "application/xml")], sb.to_string().to_bytes())
+}
+
+///| A WebDAV tree that, unlike the earlier mocks, enforces RFC 4918: `MKCOL` on an existing resource is
+///| 405, and any write below a missing collection is 409. `nodes` maps a path to "is a collection".
+fn list_opt_dav_response(
+  method : String,
+  raw_path : String,
+  destination : String,
+  depth : String,
+  nodes : Map[String, Bool],
+  c : ListOptCounters,
+) -> Bytes {
+  let path = if raw_path.ends_with("/") { raw_path.slice(0, raw_path.length() - 1) } else { raw_path }
+  let empty = Bytes::new(0)
+  if method == "MKCOL" {
+    let _ = c.mkcol.fetch_add(1)
+    if nodes.get(path).is_some() {
+      return build_http_resp(405, "Method Not Allowed", [], empty)
+    }
+    if nodes.get(parent_path(path)) != Some(true) {
+      return build_http_resp(409, "Conflict", [], empty)
+    }
+    nodes.set(path, true)
+    return build_http_resp(201, "Created", [], empty)
+  }
+  if method == "PROPFIND" {
+    let _ = if depth == "0" { c.propfind_zero.fetch_add(1) } else { c.propfind_one.fetch_add(1) }
+    guard nodes.get(path) is Some(is_dir) else {
+      return build_http_resp(404, "Not Found", [], empty)
+    }
+    let dirs : Array[String] = []
+    let files : Array[String] = []
+    if is_dir && depth != "0" {
+      for node in nodes.keys() {
+        if node != path && parent_path(node) == path {
+          if nodes.get(node) == Some(true) {
+            dirs.push(node + "/")
+          } else {
+            files.push(node)
+          }
+        }
+      }
+    }
+    let xml = if is_dir {
+      dav_propfind_xml(path + "/", dirs, files)
+    } else {
+      ("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>" + path +
+        "</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>").to_bytes()
+    }
+    return build_http_resp(207, "Multi-Status", [("Content-Type", "application/xml")], xml)
+  }
+  if method == "PUT" {
+    if nodes.get(parent_path(path)) != Some(true) {
+      return build_http_resp(409, "Conflict", [], empty)
+    }
+    nodes.set(path, false)
+    return build_http_resp(201, "Created", [], empty)
+  }
+  if method == "MOVE" {
+    let target = destination.slice(destination.index_of("/dav/"), destination.length())
+    if nodes.get(parent_path(target)) != Some(true) {
+      return build_http_resp(409, "Conflict", [], empty)
+    }
+    if nodes.get(target).is_some() {
+      return build_http_resp(412, "Precondition Failed", [], empty)
+    }
+    nodes.remove(path)
+    nodes.set(target, false)
+    return build_http_resp(201, "Created", [], empty)
+  }
+  if method == "DELETE" {
+    let gone : Array[String] = []
+    for node in nodes.keys() {
+      if node == path || node.starts_with(path + "/") {
+        gone.push(node)
+      }
+    }
+    for node in gone {
+      nodes.remove(node)
+    }
+    return build_http_resp(204, "No Content", [], empty)
+  }
+  build_http_resp(405, "Method Not Allowed", [], empty)
+}
+
+fn run_list_opt_server(w : World, lfd : Int, stop_flag : AtomicInt, c : ListOptCounters) -> Unit {
+  let _ = tcp_set_nonblock(w, lfd, true)
+  // More keys than 256 pages of 256 (65,536) hold: only `start-after` can reach the tail.
+  let big = numbered_keys("w/a/", 70000)
+  let small = numbered_keys("w/a/", 1200)
+  let nodes : Map[String, Bool] = Map::new()
+  for dir in ["/dav", "/dav/tmp", "/dav/w", "/dav/w/a", "/dav/w/a/1", "/dav/w/b"] {
+    nodes.set(dir, true)
+  }
+  nodes.set("/dav/w/a/1/s1", false)
+  nodes.set("/dav/plain", false)
+  while stop_flag.load() == 0 {
+    match net::tcp_accept_nb_result(w, lfd) {
+      net::AcceptResult::Accepted(cfd) => {
+        let _ = tcp_set_nonblock(w, cfd, false)
+        let conn = http::new_conn(cfd)
+        while stop_flag.load() == 0 {
+          let req = match http::conn_read_request(w, conn) {
+            Ok(Some(r)) => r
+            _ => break
+          }
+          let resp = if req.path.starts_with("/s3/") {
+            let bucket = req.path.slice(4, req.path.length()).replace("/", "")
+            list_opt_s3_response(bucket, req.query, if bucket == "big" { big } else { small }, c)
+          } else {
+            let destination = match http::header(req, "destination") { Some(v) => v; None => "" }
+            let depth = match http::header(req, "depth") { Some(v) => v; None => "" }
+            list_opt_dav_response(req.method, req.path, destination, depth, nodes, c)
+          }
+          let _ = tcp_write(w, cfd, bytes_to_str(resp))
+        }
+        tcp_close(w, cfd)
+      }
+      net::AcceptResult::WouldBlock => sleep_ms(w, 5)
+      net::AcceptResult::Error => break
+    }
+  }
+  tcp_close(w, lfd)
+}
+
+///| Page through `prefix` from `cursor` to the end.
+fn list_to_end[S : seep::BlindStore](store : S, prefix : String, cursor : Option[String], limit : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut cur = cursor
+  while true {
+    let page = match store.list(prefix, cur, limit) { Ok(p) => p; Err(e) => panic("list_to_end: " + e.to_string()) }
+    for name in page.names {
+      out.push(name)
+    }
+    if page.next.is_none() {
+      break
+    }
+    cur = page.next
+  }
+  out
+}
+
+fn check_s3_start_after(w : World, base : String, c : ListOptCounters) -> Unit {
+  let hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::local_http())
+  let open = fn(bucket : String) -> seep_runtime::S3BlindStore {
+    let cfg = seep_s3::S3Config::new(
+      base + "/s3", "us-east-1", bucket, "AKIAEXAMPLEKEY", "examplesecretkey0123456789",
+    ).with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+    seep_runtime::S3BlindStore::new(w, hop, cfg)
+  }
+  let big = numbered_keys("w/a/", 70000)
+  let small = numbered_keys("w/a/", 1200)
+
+  // Resuming near the end of 70,000 keys takes one request.
+  let tail = list_to_end(open("big"), "w/a/", Some(big[69989]), 256)
+  expect(tail == keys_between(big, 69990, 70000), "start-after must return exactly the 10 newer keys")
+  expect(c.s3_lists.load() == 1 && c.s3_start_after.load() == 1, "a resumed tail listing must take 1 request")
+  expect(list_to_end(open("big"), "w/a/", Some(big[69999]), 256).length() == 0, "nothing after the last key")
+  expect(c.s3_lists.load() == 2, "an up-to-date listing must take 1 request")
+
+  // Two pages: only the first carries start-after, the second its continuation token.
+  let two = list_to_end(open("big"), "w/a/", Some(big[69699]), 256)
+  expect(two == keys_between(big, 69700, 70000), "a two-page resume must return every newer key once, in order")
+  expect(c.s3_lists.load() == 4 && c.s3_start_after.load() == 3, "a two-page resume must take 2 requests")
+
+  // A listing without a cursor sends no start-after.
+  expect(list_to_end(open("small"), "w/a/", None, 256) == small, "full listing")
+  expect(c.s3_lists.load() == 9 && c.s3_start_after.load() == 3, "a full listing must not send start-after")
+
+  // A server that ignores start-after: more pages, same names, no repeated or earlier key.
+  let ignored = list_to_end(open("ignore"), "w/a/", Some(small[900]), 100)
+  expect(ignored == keys_between(small, 901, 1200), "a server ignoring start-after must not repeat earlier keys")
+  expect(c.s3_lists.load() == 21, "a server ignoring start-after is paged from the start")
+  expect(c.s3_start_after_with_token.load() == 0, "start-after must never accompany a continuation token")
+
+  // Keys rolled up without a requested delimiter would silently hide data.
+  expect(open("grouped").list("w/", None, 256).is_err(), "unrequested common prefixes must fail closed")
+  hop.close(w)
+}
+
+fn check_dav_known_dirs(w : World, base : String, c : ListOptCounters) -> Unit {
+  let hop = seep_runtime::HttpHop::new(seep_runtime::HttpHopPolicy::local_http())
+  let cfg = seep_webdav::WebDavConfig::new(
+    base + "/dav/",
+    seep_webdav::WebDavAuth::Basic("lin@example.com", "example-pass"),
+  ).with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+  let open = fn() -> seep_runtime::WebDavBlindStore { seep_runtime::WebDavBlindStore::new(w, hop, cfg) }
+  let body = "segment".to_bytes()
+  let created : Result[seep::BlindCreate, seep::SeepError] = Ok(seep::BlindCreate::Created)
+  // Runs one `create` and returns how many MKCOL and `Depth: 0` checks it took.
+  let create = fn(store : seep_runtime::WebDavBlindStore, name : String) -> (Int, Int) {
+    let mkcol = c.mkcol.load()
+    let zero = c.propfind_zero.load()
+    expect(store.create(name, body) == created, "create " + name)
+    (c.mkcol.load() - mkcol, c.propfind_zero.load() - zero)
+  }
+
+  // Cold directories keep MKCOL 405 -> PROPFIND Depth: 0 for each of tmp, w, w/a, w/a/1.
+  expect(create(open(), "w/a/1/s2") == (4, 4), "cold create must verify every existing collection")
+
+  // Listing `w/` proves w, w/a, w/a/1 (and the empty w/b): only `tmp` is still checked, once.
+  let warm = open()
+  expect(warm.list("w/", None, 256).is_ok(), "list w/")
+  expect(create(warm, "w/a/1/s3") == (1, 1), "create after list must only check tmp")
+  expect(create(warm, "w/a/1/s4") == (0, 0), "create in listed directories must take 0 MKCOL")
+  expect(create(warm, "w/b/s1") == (0, 0), "an empty child collection is known from its parent's listing")
+
+  // Listing one leaf directory proves its ancestors too.
+  let leaf = open()
+  expect(leaf.list("w/a/1/", None, 256).is_ok(), "list w/a/1/")
+  expect(create(leaf, "w/a/1/s5") == (1, 1), "a leaf listing must seed its ancestors")
+
+  // `Depth: 1` on a plain file succeeds without members: it must not count as a collection.
+  let plain = open()
+  expect(list_to_end(plain, "plain/", None, 256).is_empty(), "list plain/")
+  let zero_before = c.propfind_zero.load()
+  expect(plain.create("plain/x", body).is_err(), "a plain file must not pass as a parent collection")
+  expect(c.propfind_zero.load() == zero_before + 2, "tmp and plain must both be verified")
+
+  // Deleting a directory forgets it and what is below it, through both delete entry points.
+  expect(warm.delete("w/a").is_ok(), "delete w/a")
+  expect(create(warm, "w/a/1/s1") == (2, 0), "delete must forget w/a and w/a/1, and keep w")
+  expect(warm.delete_checked("w/a/1").is_ok(), "delete_checked w/a/1")
+  expect(create(warm, "w/a/1/s1") == (1, 0), "delete_checked must forget w/a/1 only")
+
+  // Another client removes a directory this store knows: one failure, then the retry recreates it.
+  expect(open().delete("w/a").is_ok(), "other client deletes w/a")
+  expect(warm.create("w/a/1/s1", body).is_err(), "create below a vanished directory fails")
+  expect(create(warm, "w/a/1/s1").0 == 3, "the retry must create the branch again")
+  expect(open().delete("w/a").is_ok(), "other client deletes w/a before a new subdirectory")
+  expect(warm.create("w/a/2/s1", body).is_err(), "MKCOL below a vanished directory fails")
+  expect(create(warm, "w/a/2/s1").0 == 3, "the retry after a refused MKCOL must create the branch again")
+  expect(open().delete("w/a").is_ok(), "other client deletes w/a again")
+  expect(list_to_end(warm, "w/a/", None, 256).is_empty(), "list of a vanished w/a/")
+  expect(create(warm, "w/a/1/s1") == (2, 0), "a 404 listing must forget the directory")
+
+  // TTL: the default reuses the snapshot, 0 (also set later) scans on every call.
+  let scans = fn(store : seep_runtime::WebDavBlindStore) -> Int {
+    let before = c.propfind_one.load()
+    expect(store.list("w/b/", None, 256).is_ok(), "list w/b/")
+    c.propfind_one.load() - before
+  }
+  let cached = open()
+  expect(scans(cached) == 1 && scans(cached) == 0, "the default TTL must reuse the snapshot")
+  let fresh = cached.with_list_cache_ttl_ms(0L)
+  expect(scans(fresh) == 1 && scans(fresh) == 1, "TTL 0 must scan again on every list")
+  let restored = fresh.with_list_cache_ttl_ms(60000L)
+  expect(scans(restored) == 1 && scans(restored) == 0, "a positive TTL must enable reuse again")
+  hop.close(w)
+}
+
+fn test_s3_start_after_and_webdav_known_dirs(w : World) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "list opt mock listen")
+  let base = "http://127.0.0.1:" + tcp_local_port(w, lfd).to_string()
+  let stop_flag = AtomicInt::new(0)
+  let c = ListOptCounters::{
+    s3_lists: AtomicInt::new(0),
+    s3_start_after: AtomicInt::new(0),
+    s3_start_after_with_token: AtomicInt::new(0),
+    mkcol: AtomicInt::new(0),
+    propfind_zero: AtomicInt::new(0),
+    propfind_one: AtomicInt::new(0),
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { run_list_opt_server(w, lfd, stop_flag, c) })
+    spawn(s, fn() -> Unit {
+      check_s3_start_after(w, base, c)
+      check_dav_known_dirs(w, base, c)
+      stop_flag.store(1)
+    })
+  })
+  io_println(w, "ok   E2E-28: S3 start-after resume (70k keys, ignoring server) + WebDAV known_dirs seeding + list cache TTL")
+}
+
 pub fn main(w : World) -> Int {
   test_direct_tcp_pairing_sync_blob_restart(w)
   test_relay_tcp_and_ws(w)
@@ -5825,6 +6180,7 @@ pub fn main(w : World) -> Int {
   test_https_pinned_tls13_partial_write_progress(w)
   test_ws_relay_wire_received_bytes_coalesced_vs_split_frame(w)
   test_blind_replica_s3_409_and_webdav_ambiguous_move_e2e(w)
-  io_println(w, "ALL seep_runtime E2E tests passed (27/27)")
+  test_s3_start_after_and_webdav_known_dirs(w)
+  io_println(w, "ALL seep_runtime E2E tests passed (28/28)")
   0
 }

@@ -234,6 +234,18 @@ need a link-time dependency on `packages/gpu`.
   fullscreen pass (`Texture2DMS<float>::Load`, `ps_4_1`, `SV_Depth`); on feature level `10_0` (or
   without `d3dcompiler_47.dll`), `render_target_depth_texture` refuses the 4x target.
 
+## v0.6 additions (pre-compiled shaders & D3D11 cache / parallel batch)
+
+- **Pre-compiled DXBC (D3D11)**: passing `//PION_DXBC_V1:<vs_b64>:<ps_b64>` as `hlsl_source`
+  skips `D3DCompile`, validates `"DXBC"` magic and runs full `D3DReflect` descriptor validation
+  directly on the decoded bytecode (works inside strict GPU sandboxes without disk shader caches).
+- **Pre-compiled Metal AIR (Metal)**: passing `//PION_METALLIB_V1:<b64>` as `msl_source` validates
+  `"MTLB"` magic and loads via `[MTLDevice newLibraryWithData:error:]`, reusing the per-device
+  `MTLLibrary` cache.
+- **D3D11 in-process DXBC cache & parallel batch compile**: text HLSL compilations are cached in a
+  process-wide `SRWLOCK`-protected LRU cache (64 entries / 8 MiB), and `pion_gpu_pipelines_new`
+  compiles distinct shaders concurrently across up to 8 Win32 worker threads.
+
 ## Platforms
 
 | Target | Link config | Backend |

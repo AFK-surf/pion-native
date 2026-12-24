@@ -1309,12 +1309,11 @@ static int pipe_create_status(HRESULT hr) {
              : PION_GPU_E_PIPELINE_LINK;
 }
 
-static int reflect_shader(ID3DBlob *blob, const pgb_pipeline_desc *pd, int is_vs,
-                          int64_t *ub_min_size, char **err) {
+static int reflect_shader_bytes(const void *code, size_t code_len, const pgb_pipeline_desc *pd,
+                                int is_vs, int64_t *ub_min_size, char **err) {
   ID3D11ShaderReflection *refl = NULL;
-  HRESULT hr = g_d3d_reflect(blob->lpVtbl->GetBufferPointer(blob),
-                             blob->lpVtbl->GetBufferSize(blob), &PG_IID_ID3D11ShaderReflection,
-                             (void **)&refl);
+  HRESULT hr =
+      g_d3d_reflect(code, code_len, &PG_IID_ID3D11ShaderReflection, (void **)&refl);
   if (FAILED(hr) || !refl) {
     set_hr_err(err, "pipeline: Direct3D 11 shader reflection failed", hr);
     return PION_GPU_E_UNSUPPORTED;
@@ -1453,6 +1452,270 @@ static void free_pipe_fields(pg_d3d_pipe *p) {
   }
 }
 
+/* Precompiled DXBC base64 decoder + process-wide compiled DXBC cache (`SRWLOCK`-guarded). */
+#define PG_DXBC_CACHE_MAX 64
+#define PG_DXBC_CACHE_MAX_BYTES ((size_t)8 << 20)
+
+typedef struct pg_dxbc_entry {
+  uint64_t hash;
+  size_t src_len;
+  char *src;
+  char *vs_entry;
+  char *ps_entry;
+  int has_ps;
+  unsigned char *vs_bytes;
+  size_t vs_len;
+  unsigned char *ps_bytes;
+  size_t ps_len;
+  uint64_t last_used;
+} pg_dxbc_entry;
+
+static SRWLOCK g_dxbc_lock = SRWLOCK_INIT;
+static pg_dxbc_entry g_dxbc_cache[PG_DXBC_CACHE_MAX];
+static size_t g_dxbc_cache_bytes = 0;
+static uint64_t g_dxbc_clock = 0;
+
+static uint64_t fnv1a64_bytes(const void *p, size_t n, uint64_t h) {
+  const unsigned char *b = (const unsigned char *)p;
+  for (size_t i = 0; i < n; i++) {
+    h ^= (uint64_t)b[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static uint64_t dxbc_key_hash(const char *src, size_t src_len, const char *ve, const char *pe,
+                              int has_ps) {
+  uint64_t h = 14695981039346656037ULL;
+  h = fnv1a64_bytes(src, src_len, h);
+  h = fnv1a64_bytes(ve, strlen(ve) + 1, h);
+  if (has_ps && pe) {
+    h = fnv1a64_bytes(pe, strlen(pe) + 1, h);
+  }
+  unsigned char hp = (unsigned char)(has_ps ? 1 : 0);
+  return fnv1a64_bytes(&hp, 1, h);
+}
+
+static void dxbc_entry_free(pg_dxbc_entry *e) {
+  if (e->src) {
+    size_t sz = e->src_len + e->vs_len + e->ps_len;
+    if (g_dxbc_cache_bytes >= sz) {
+      g_dxbc_cache_bytes -= sz;
+    } else {
+      g_dxbc_cache_bytes = 0;
+    }
+  }
+  free(e->src);
+  free(e->vs_entry);
+  free(e->ps_entry);
+  free(e->vs_bytes);
+  free(e->ps_bytes);
+  memset(e, 0, sizeof *e);
+}
+
+static int dxbc_cache_get(const char *src, size_t src_len, const char *ve, const char *pe,
+                          int has_ps, unsigned char **vs_out, size_t *vs_len_out,
+                          unsigned char **ps_out, size_t *ps_len_out) {
+  uint64_t h = dxbc_key_hash(src, src_len, ve, pe, has_ps);
+  int found = 0;
+  AcquireSRWLockExclusive(&g_dxbc_lock);
+  for (int i = 0; i < PG_DXBC_CACHE_MAX; i++) {
+    pg_dxbc_entry *e = &g_dxbc_cache[i];
+    if (!e->src || e->hash != h || e->src_len != src_len || e->has_ps != has_ps) {
+      continue;
+    }
+    if (strcmp(e->vs_entry, ve) != 0) {
+      continue;
+    }
+    if (has_ps && strcmp(e->ps_entry, pe) != 0) {
+      continue;
+    }
+    if (memcmp(e->src, src, src_len) != 0) {
+      continue;
+    }
+    unsigned char *vb = (unsigned char *)malloc(e->vs_len);
+    unsigned char *pb = (has_ps && e->ps_len > 0) ? (unsigned char *)malloc(e->ps_len) : NULL;
+    if (!vb || (has_ps && e->ps_len > 0 && !pb)) {
+      free(vb);
+      free(pb);
+      break;
+    }
+    memcpy(vb, e->vs_bytes, e->vs_len);
+    if (pb) {
+      memcpy(pb, e->ps_bytes, e->ps_len);
+    }
+    e->last_used = ++g_dxbc_clock;
+    *vs_out = vb;
+    *vs_len_out = e->vs_len;
+    *ps_out = pb;
+    *ps_len_out = e->ps_len;
+    found = 1;
+    break;
+  }
+  ReleaseSRWLockExclusive(&g_dxbc_lock);
+  return found;
+}
+
+static void dxbc_cache_put(const char *src, size_t src_len, const char *ve, const char *pe,
+                           int has_ps, const void *vs, size_t vs_len, const void *ps,
+                           size_t ps_len) {
+  size_t entry_bytes = src_len + vs_len + ps_len;
+  if (entry_bytes > PG_DXBC_CACHE_MAX_BYTES / 2 || vs_len < 32) {
+    return;
+  }
+  uint64_t h = dxbc_key_hash(src, src_len, ve, pe, has_ps);
+  char *sc = (char *)malloc(src_len + 1);
+  char *vc = (char *)malloc(strlen(ve) + 1);
+  char *pc = (has_ps && pe) ? (char *)malloc(strlen(pe) + 1) : NULL;
+  unsigned char *vb = (unsigned char *)malloc(vs_len);
+  unsigned char *pb = (has_ps && ps && ps_len > 0) ? (unsigned char *)malloc(ps_len) : NULL;
+  if (!sc || !vc || (has_ps && pe && !pc) || !vb || (has_ps && ps && ps_len > 0 && !pb)) {
+    free(sc);
+    free(vc);
+    free(pc);
+    free(vb);
+    free(pb);
+    return;
+  }
+  memcpy(sc, src, src_len);
+  sc[src_len] = '\0';
+  memcpy(vc, ve, strlen(ve) + 1);
+  if (pc) {
+    memcpy(pc, pe, strlen(pe) + 1);
+  }
+  memcpy(vb, vs, vs_len);
+  if (pb) {
+    memcpy(pb, ps, ps_len);
+  }
+  AcquireSRWLockExclusive(&g_dxbc_lock);
+  int slot = -1;
+  uint64_t oldest = UINT64_MAX;
+  for (int i = 0; i < PG_DXBC_CACHE_MAX; i++) {
+    pg_dxbc_entry *e = &g_dxbc_cache[i];
+    if (e->src && e->hash == h && e->src_len == src_len && e->has_ps == has_ps &&
+        strcmp(e->vs_entry, ve) == 0 && (!has_ps || strcmp(e->ps_entry, pe) == 0) &&
+        memcmp(e->src, src, src_len) == 0) {
+      e->last_used = ++g_dxbc_clock;
+      ReleaseSRWLockExclusive(&g_dxbc_lock);
+      free(sc);
+      free(vc);
+      free(pc);
+      free(vb);
+      free(pb);
+      return;
+    }
+    if (!e->src && slot < 0) {
+      slot = i;
+    }
+  }
+  while (g_dxbc_cache_bytes + entry_bytes > PG_DXBC_CACHE_MAX_BYTES) {
+    int victim = -1;
+    oldest = UINT64_MAX;
+    for (int i = 0; i < PG_DXBC_CACHE_MAX; i++) {
+      if (g_dxbc_cache[i].src && g_dxbc_cache[i].last_used < oldest) {
+        oldest = g_dxbc_cache[i].last_used;
+        victim = i;
+      }
+    }
+    if (victim < 0) {
+      break;
+    }
+    dxbc_entry_free(&g_dxbc_cache[victim]);
+    if (slot < 0) {
+      slot = victim;
+    }
+  }
+  if (slot < 0) {
+    oldest = UINT64_MAX;
+    for (int i = 0; i < PG_DXBC_CACHE_MAX; i++) {
+      if (g_dxbc_cache[i].last_used < oldest) {
+        oldest = g_dxbc_cache[i].last_used;
+        slot = i;
+      }
+    }
+    if (slot >= 0) {
+      dxbc_entry_free(&g_dxbc_cache[slot]);
+    }
+  }
+  if (slot >= 0) {
+    pg_dxbc_entry *e = &g_dxbc_cache[slot];
+    e->hash = h;
+    e->src_len = src_len;
+    e->src = sc;
+    e->vs_entry = vc;
+    e->ps_entry = pc;
+    e->has_ps = has_ps;
+    e->vs_bytes = vb;
+    e->vs_len = vs_len;
+    e->ps_bytes = pb;
+    e->ps_len = ps_len;
+    e->last_used = ++g_dxbc_clock;
+    g_dxbc_cache_bytes += entry_bytes;
+  } else {
+    free(sc);
+    free(vc);
+    free(pc);
+    free(vb);
+    free(pb);
+  }
+  ReleaseSRWLockExclusive(&g_dxbc_lock);
+}
+
+static int b64_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+static int decode_b64_dxbc(const char *p, size_t len, unsigned char **out_buf, size_t *out_len) {
+  while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == '\n' || p[len - 1] == ' ' ||
+                     p[len - 1] == '\t')) {
+    len--;
+  }
+  if (len == 0 || (len % 4) != 0) {
+    return 0;
+  }
+  size_t pad = 0;
+  if (p[len - 1] == '=') pad++;
+  if (len >= 2 && p[len - 2] == '=') pad++;
+  size_t cap = (len / 4) * 3 - pad;
+  if (cap < 32) {
+    return 0;
+  }
+  unsigned char *buf = (unsigned char *)malloc(cap);
+  if (!buf) {
+    return 0;
+  }
+  size_t o = 0;
+  for (size_t i = 0; i < len; i += 4) {
+    int a = b64_val((unsigned char)p[i]);
+    int b = b64_val((unsigned char)p[i + 1]);
+    int c = (p[i + 2] == '=') ? -2 : b64_val((unsigned char)p[i + 2]);
+    int d = (p[i + 3] == '=') ? -2 : b64_val((unsigned char)p[i + 3]);
+    if (a < 0 || b < 0 || c == -1 || d == -1 || (c == -2 && d != -2)) {
+      free(buf);
+      return 0;
+    }
+    if ((c == -2 || d == -2) && i + 4 != len) {
+      free(buf);
+      return 0;
+    }
+    buf[o++] = (unsigned char)((a << 2) | (b >> 4));
+    if (c >= 0) buf[o++] = (unsigned char)(((b & 15) << 4) | (c >> 2));
+    if (d >= 0) buf[o++] = (unsigned char)(((c & 3) << 6) | d);
+  }
+  if (o < 32 || memcmp(buf, "DXBC", 4) != 0) {
+    free(buf);
+    return 0;
+  }
+  *out_buf = buf;
+  *out_len = o;
+  return 1;
+}
+
 int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t *ub_min_size,
                      char **err) {
   pg_d3d_dev *d = (pg_d3d_dev *)dev;
@@ -1488,77 +1751,114 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
     return PION_GPU_E_SHADER_COMPILE;
   }
 
-  const UINT flags = D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR | D3DCOMPILE_ENABLE_STRICTNESS |
-                     D3DCOMPILE_OPTIMIZATION_LEVEL1;
-  size_t src_len = strlen(pd->hlsl_source);
+  unsigned char *vs_owned = NULL, *ps_owned = NULL;
+  const void *vs_ptr = NULL, *ps_ptr = NULL;
+  size_t vs_len = 0, ps_len = 0;
   ID3DBlob *vs_blob = NULL, *ps_blob = NULL, *err_blob = NULL;
-  HRESULT hr = g_d3d_compile(pd->hlsl_source, src_len, NULL, NULL, NULL, pd->hlsl_vertex_entry,
-                             "vs_4_0", flags, 0, &vs_blob, &err_blob);
-  if (FAILED(hr) || !vs_blob) {
-    set_blob_err(err, "hlsl vertex", err_blob, hr);
-    if (err_blob) {
-      err_blob->lpVtbl->Release(err_blob);
+  HRESULT hr = S_OK;
+  size_t src_len = strlen(pd->hlsl_source);
+
+  /* Fast path 1: pre-compiled DXBC container `//PION_DXBC_V1:<vs_b64>:<ps_b64>`. */
+  if (src_len > 15 && memcmp(pd->hlsl_source, "//PION_DXBC_V1:", 15) == 0) {
+    const char *body = pd->hlsl_source + 15;
+    const char *sep = strchr(body, ':');
+    size_t v_b64_len = sep ? (size_t)(sep - body) : strlen(body);
+    if (!decode_b64_dxbc(body, v_b64_len, &vs_owned, &vs_len)) {
+      pgb_set_err(err, "hlsl: invalid precompiled DXBC vertex payload");
+      return PION_GPU_E_SHADER_COMPILE;
     }
-    if (vs_blob) {
-      vs_blob->lpVtbl->Release(vs_blob);
+    if (has_ps) {
+      if (!sep || !decode_b64_dxbc(sep + 1, strlen(sep + 1), &ps_owned, &ps_len)) {
+        free(vs_owned);
+        pgb_set_err(err, "hlsl: invalid precompiled DXBC pixel payload");
+        return PION_GPU_E_SHADER_COMPILE;
+      }
     }
-    return PION_GPU_E_SHADER_COMPILE;
-  }
-  if (err_blob) {
-    err_blob->lpVtbl->Release(err_blob);
-    err_blob = NULL;
-  }
-  if (has_ps) {
-    hr = g_d3d_compile(pd->hlsl_source, src_len, NULL, NULL, NULL, pd->hlsl_fragment_entry,
-                       "ps_4_0", flags, 0, &ps_blob, &err_blob);
-    if (FAILED(hr) || !ps_blob) {
-      set_blob_err(err, "hlsl fragment", err_blob, hr);
+    vs_ptr = vs_owned;
+    ps_ptr = ps_owned;
+  } else if (dxbc_cache_get(pd->hlsl_source, src_len, pd->hlsl_vertex_entry,
+                            pd->hlsl_fragment_entry, has_ps, &vs_owned, &vs_len, &ps_owned,
+                            &ps_len)) {
+    /* Fast path 2: in-process compiled DXBC cache hit (0 D3DCompile). */
+    vs_ptr = vs_owned;
+    ps_ptr = ps_owned;
+  } else {
+    const UINT flags = D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR | D3DCOMPILE_ENABLE_STRICTNESS |
+                       D3DCOMPILE_OPTIMIZATION_LEVEL1;
+    hr = g_d3d_compile(pd->hlsl_source, src_len, NULL, NULL, NULL, pd->hlsl_vertex_entry, "vs_4_0",
+                       flags, 0, &vs_blob, &err_blob);
+    if (FAILED(hr) || !vs_blob) {
+      set_blob_err(err, "hlsl vertex", err_blob, hr);
       if (err_blob) {
         err_blob->lpVtbl->Release(err_blob);
       }
-      if (ps_blob) {
-        ps_blob->lpVtbl->Release(ps_blob);
+      if (vs_blob) {
+        vs_blob->lpVtbl->Release(vs_blob);
       }
-      vs_blob->lpVtbl->Release(vs_blob);
       return PION_GPU_E_SHADER_COMPILE;
     }
     if (err_blob) {
       err_blob->lpVtbl->Release(err_blob);
       err_blob = NULL;
     }
+    if (has_ps) {
+      hr = g_d3d_compile(pd->hlsl_source, src_len, NULL, NULL, NULL, pd->hlsl_fragment_entry,
+                         "ps_4_0", flags, 0, &ps_blob, &err_blob);
+      if (FAILED(hr) || !ps_blob) {
+        set_blob_err(err, "hlsl fragment", err_blob, hr);
+        if (err_blob) {
+          err_blob->lpVtbl->Release(err_blob);
+        }
+        if (ps_blob) {
+          ps_blob->lpVtbl->Release(ps_blob);
+        }
+        vs_blob->lpVtbl->Release(vs_blob);
+        return PION_GPU_E_SHADER_COMPILE;
+      }
+      if (err_blob) {
+        err_blob->lpVtbl->Release(err_blob);
+        err_blob = NULL;
+      }
+    }
+    vs_ptr = vs_blob->lpVtbl->GetBufferPointer(vs_blob);
+    vs_len = vs_blob->lpVtbl->GetBufferSize(vs_blob);
+    if (ps_blob) {
+      ps_ptr = ps_blob->lpVtbl->GetBufferPointer(ps_blob);
+      ps_len = ps_blob->lpVtbl->GetBufferSize(ps_blob);
+    }
+    dxbc_cache_put(pd->hlsl_source, src_len, pd->hlsl_vertex_entry, pd->hlsl_fragment_entry,
+                   has_ps, vs_ptr, vs_len, ps_ptr, ps_len);
   }
 
-  rc = reflect_shader(vs_blob, pd, 1, ub_min_size, err);
-  if (rc == PION_GPU_OK && ps_blob) {
-    rc = reflect_shader(ps_blob, pd, 0, ub_min_size, err);
+  rc = reflect_shader_bytes(vs_ptr, vs_len, pd, 1, ub_min_size, err);
+  if (rc == PION_GPU_OK && ps_ptr) {
+    rc = reflect_shader_bytes(ps_ptr, ps_len, pd, 0, ub_min_size, err);
   }
   if (rc != PION_GPU_OK) {
-    vs_blob->lpVtbl->Release(vs_blob);
-    if (ps_blob) {
-      ps_blob->lpVtbl->Release(ps_blob);
-    }
+    free(vs_owned);
+    free(ps_owned);
+    if (vs_blob) vs_blob->lpVtbl->Release(vs_blob);
+    if (ps_blob) ps_blob->lpVtbl->Release(ps_blob);
     return rc;
   }
 
   pg_d3d_pipe *p = (pg_d3d_pipe *)calloc(1, sizeof *p);
   if (!p) {
-    vs_blob->lpVtbl->Release(vs_blob);
-    if (ps_blob) {
-      ps_blob->lpVtbl->Release(ps_blob);
-    }
+    free(vs_owned);
+    free(ps_owned);
+    if (vs_blob) vs_blob->lpVtbl->Release(vs_blob);
+    if (ps_blob) ps_blob->lpVtbl->Release(ps_blob);
     return PION_GPU_E_OUT_OF_MEMORY;
   }
 
-  hr = ID3D11Device_CreateVertexShader(d->dev, vs_blob->lpVtbl->GetBufferPointer(vs_blob),
-                                       vs_blob->lpVtbl->GetBufferSize(vs_blob), NULL, &p->vs);
+  hr = ID3D11Device_CreateVertexShader(d->dev, vs_ptr, vs_len, NULL, &p->vs);
   if (FAILED(hr) || !p->vs) {
     set_hr_err(err, "pipeline: CreateVertexShader failed", hr);
     rc = pipe_create_status(hr);
     goto fail;
   }
-  if (ps_blob) {
-    hr = ID3D11Device_CreatePixelShader(d->dev, ps_blob->lpVtbl->GetBufferPointer(ps_blob),
-                                        ps_blob->lpVtbl->GetBufferSize(ps_blob), NULL, &p->ps);
+  if (ps_ptr) {
+    hr = ID3D11Device_CreatePixelShader(d->dev, ps_ptr, ps_len, NULL, &p->ps);
     if (FAILED(hr) || !p->ps) {
       set_hr_err(err, "pipeline: CreatePixelShader failed", hr);
       rc = pipe_create_status(hr);
@@ -1580,17 +1880,21 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
           inst ? D3D11_INPUT_PER_INSTANCE_DATA : D3D11_INPUT_PER_VERTEX_DATA;
       elems[i].InstanceDataStepRate = inst ? 1u : 0u;
     }
-    hr = ID3D11Device_CreateInputLayout(d->dev, elems, (UINT)pd->n_attrs,
-                                        vs_blob->lpVtbl->GetBufferPointer(vs_blob),
-                                        vs_blob->lpVtbl->GetBufferSize(vs_blob), &p->layout);
+    hr = ID3D11Device_CreateInputLayout(d->dev, elems, (UINT)pd->n_attrs, vs_ptr, vs_len,
+                                        &p->layout);
     if (FAILED(hr) || !p->layout) {
       set_hr_err(err, "pipeline: CreateInputLayout failed", hr);
       rc = pipe_create_status(hr);
       goto fail;
     }
   }
-  vs_blob->lpVtbl->Release(vs_blob);
-  vs_blob = NULL;
+  free(vs_owned);
+  free(ps_owned);
+  vs_owned = ps_owned = NULL;
+  if (vs_blob) {
+    vs_blob->lpVtbl->Release(vs_blob);
+    vs_blob = NULL;
+  }
   if (ps_blob) {
     ps_blob->lpVtbl->Release(ps_blob);
     ps_blob = NULL;
@@ -1660,6 +1964,8 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   return PION_GPU_OK;
 
 fail:
+  free(vs_owned);
+  free(ps_owned);
   if (vs_blob) {
     vs_blob->lpVtbl->Release(vs_blob);
   }
@@ -1681,19 +1987,97 @@ void pgb_pipeline_free(void *dev, void *pipe) {
   free(p);
 }
 
+typedef struct pg_pipe_batch_ctx {
+  void *dev;
+  const pgb_pipeline_desc *descs;
+  int n;
+  volatile LONG next_idx;
+  void **out;
+  int64_t *ub_min_size;
+  int *rcs;
+  char **errs;
+} pg_pipe_batch_ctx;
+
+static DWORD WINAPI pg_pipe_batch_worker(LPVOID arg) {
+  pg_pipe_batch_ctx *c = (pg_pipe_batch_ctx *)arg;
+  for (;;) {
+    LONG i = InterlockedIncrement(&c->next_idx) - 1;
+    if (i >= c->n) {
+      break;
+    }
+    c->rcs[i] = pgb_pipeline_new(
+        c->dev, &c->descs[i], &c->out[i],
+        c->ub_min_size + (size_t)i * (PION_GPU_MAX_BINDING_SLOT + 1), &c->errs[i]);
+  }
+  return 0;
+}
+
 int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out,
                       int64_t *ub_min_size, int *failed, char **err) {
+  *failed = -1;
   for (int i = 0; i < n; i++) {
-    int rc = pgb_pipeline_new(dev, &d[i], &out[i],
-                              ub_min_size + (size_t)i * (PION_GPU_MAX_BINDING_SLOT + 1), err);
-    if (rc != PION_GPU_OK) {
-      for (int j = i - 1; j >= 0; j--) {
-        pgb_pipeline_free(dev, out[j]);
-        out[j] = NULL;
+    out[i] = NULL;
+  }
+  if (n <= 1) {
+    for (int i = 0; i < n; i++) {
+      int rc = pgb_pipeline_new(dev, &d[i], &out[i],
+                                ub_min_size + (size_t)i * (PION_GPU_MAX_BINDING_SLOT + 1), err);
+      if (rc != PION_GPU_OK) {
+        *failed = i;
+        return rc;
       }
-      *failed = i;
-      return rc;
     }
+    return PION_GPU_OK;
+  }
+  int rcs[PION_GPU_MAX_BATCH_PIPELINES];
+  char *errs[PION_GPU_MAX_BATCH_PIPELINES];
+  memset(rcs, 0, sizeof rcs);
+  memset(errs, 0, sizeof errs);
+  pg_pipe_batch_ctx ctx = {dev, d, n, 0, out, ub_min_size, rcs, errs};
+  SYSTEM_INFO si;
+  GetSystemInfo(&si);
+  int threads = (int)si.dwNumberOfProcessors;
+  if (threads < 1) threads = 1;
+  if (threads > 8) threads = 8;
+  if (threads > n) threads = n;
+  HANDLE handles[8];
+  int spawned = 0;
+  for (int t = 0; t < threads - 1; t++) {
+    HANDLE h = CreateThread(NULL, 0, pg_pipe_batch_worker, &ctx, 0, NULL);
+    if (h) {
+      handles[spawned++] = h;
+    }
+  }
+  pg_pipe_batch_worker(&ctx);
+  if (spawned > 0) {
+    WaitForMultipleObjects((DWORD)spawned, handles, TRUE, INFINITE);
+    for (int t = 0; t < spawned; t++) {
+      CloseHandle(handles[t]);
+    }
+  }
+  int first_fail = -1;
+  for (int i = 0; i < n; i++) {
+    if (rcs[i] != PION_GPU_OK && first_fail < 0) {
+      first_fail = i;
+    }
+  }
+  if (first_fail >= 0) {
+    if (err && !*err && errs[first_fail]) {
+      *err = errs[first_fail];
+      errs[first_fail] = NULL;
+    }
+    for (int i = 0; i < n; i++) {
+      free(errs[i]);
+      if (out[i]) {
+        pgb_pipeline_free(dev, out[i]);
+        out[i] = NULL;
+      }
+    }
+    *failed = first_fail;
+    return rcs[first_fail];
+  }
+  for (int i = 0; i < n; i++) {
+    free(errs[i]);
   }
   return PION_GPU_OK;
 }

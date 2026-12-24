@@ -3691,6 +3691,255 @@ static void test_d3d11_validation_and_clear_state(int64_t dev, const char *backe
 #endif
 #endif
 
+#if defined(_WIN32) || defined(__APPLE__)
+static void b64_encode_test(const unsigned char *in, size_t n, char *out) {
+  static const char T[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t i = 0, o = 0;
+  while (i + 3 <= n) {
+    unsigned v = ((unsigned)in[i] << 16) | ((unsigned)in[i + 1] << 8) | (unsigned)in[i + 2];
+    out[o++] = T[(v >> 18) & 63];
+    out[o++] = T[(v >> 12) & 63];
+    out[o++] = T[(v >> 6) & 63];
+    out[o++] = T[v & 63];
+    i += 3;
+  }
+  if (i < n) {
+    unsigned v = (unsigned)in[i] << 16;
+    if (i + 1 < n) {
+      v |= (unsigned)in[i + 1] << 8;
+    }
+    out[o++] = T[(v >> 18) & 63];
+    out[o++] = T[(v >> 12) & 63];
+    out[o++] = (i + 1 < n) ? T[(v >> 6) & 63] : '=';
+    out[o++] = '=';
+  }
+  out[o] = '\0';
+}
+#endif
+
+#if defined(_WIN32)
+
+typedef struct t_d3d_blob_vtbl {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *, const void *, void **);
+  ULONG(STDMETHODCALLTYPE *AddRef)(void *);
+  ULONG(STDMETHODCALLTYPE *Release)(void *);
+  void *(STDMETHODCALLTYPE *GetBufferPointer)(void *);
+  SIZE_T(STDMETHODCALLTYPE *GetBufferSize)(void *);
+} t_d3d_blob_vtbl;
+typedef struct t_d3d_blob {
+  const t_d3d_blob_vtbl *lpVtbl;
+} t_d3d_blob;
+typedef HRESULT(WINAPI *t_d3d_compile_fn)(const void *, SIZE_T, const char *, const void *, void *,
+                                          const char *, const char *, UINT, UINT, t_d3d_blob **,
+                                          t_d3d_blob **);
+
+static void test_d3d11_precompiled_dxbc(int64_t dev, const char *backend) {
+  if (strcmp(backend, "d3d11") != 0) {
+    return;
+  }
+  HMODULE mod = LoadLibraryA("d3dcompiler_47.dll");
+  CHECK(mod != NULL);
+  if (!mod) {
+    return;
+  }
+  t_d3d_compile_fn comp = NULL;
+  FARPROC fp = GetProcAddress(mod, "D3DCompile");
+  if (fp) {
+    memcpy(&comp, &fp, sizeof comp);
+  }
+  CHECK(comp != NULL);
+  if (!comp) {
+    FreeLibrary(mod);
+    return;
+  }
+  t_d3d_blob *vsb = NULL, *psb = NULL, *eb = NULL;
+  UINT flags = (1u << 4) | (1u << 11) | (1u << 14); /* PACK_COLUMN_MAJOR | STRICTNESS | OPT_L1 */
+  HRESULT hr1 = comp(HLSL_COLOR, strlen(HLSL_COLOR), NULL, NULL, NULL, "vs_color", "vs_4_0", flags,
+                     0, &vsb, &eb);
+  if (eb) {
+    eb->lpVtbl->Release(eb);
+    eb = NULL;
+  }
+  HRESULT hr2 = comp(HLSL_COLOR, strlen(HLSL_COLOR), NULL, NULL, NULL, "fs_color", "ps_4_0", flags,
+                     0, &psb, &eb);
+  if (eb) {
+    eb->lpVtbl->Release(eb);
+    eb = NULL;
+  }
+  CHECK(SUCCEEDED(hr1) && vsb != NULL);
+  CHECK(SUCCEEDED(hr2) && psb != NULL);
+  if (!vsb || !psb) {
+    if (vsb) vsb->lpVtbl->Release(vsb);
+    if (psb) psb->lpVtbl->Release(psb);
+    FreeLibrary(mod);
+    return;
+  }
+  size_t vn = (size_t)vsb->lpVtbl->GetBufferSize(vsb);
+  size_t pn = (size_t)psb->lpVtbl->GetBufferSize(psb);
+  size_t cap = 16 + ((vn + 2) / 3) * 4 + 1 + ((pn + 2) / 3) * 4 + 1;
+  char *payload = (char *)malloc(cap);
+  CHECK(payload != NULL);
+  memcpy(payload, "//PION_DXBC_V1:", 15);
+  b64_encode_test((const unsigned char *)vsb->lpVtbl->GetBufferPointer(vsb), vn, payload + 15);
+  size_t off = strlen(payload);
+  payload[off++] = ':';
+  b64_encode_test((const unsigned char *)psb->lpVtbl->GetBufferPointer(psb), pn, payload + off);
+  vsb->lpVtbl->Release(vsb);
+  psb->lpVtbl->Release(psb);
+  FreeLibrary(mod);
+
+  char *err = NULL;
+  int64_t rt = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  float v[6 * 7];
+  quad(v, -1, -1, 1, 1, 0, RED);
+  int64_t vb = vbuf(dev, v, 6 * 7);
+  CHECK(rt > 0 && vb > 0);
+
+  /* Pre-compiled DXBC pipeline renders identically to text HLSL. */
+  tpipe p_dxbc = color_pipe();
+  p_dxbc.hlsl = payload;
+  int64_t pipe = make_pipe(dev, &p_dxbc, &err);
+  CHECK(pipe > 0);
+  drop_err(&err);
+  tpass ps = full_pass(W, H);
+  ps.has_cc = 1;
+  ps.cc[3] = 1.0f;
+  tdraw d;
+  memset(&d, 0, sizeof d);
+  d.pipe = pipe, d.vb = vb, d.count = 6;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  unsigned char *px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+  free(px);
+  pion_gpu_pipeline_destroy(dev, pipe);
+
+  /* Malformed pre-compiled DXBC payloads are rejected cleanly. */
+  const char *bad_payloads[] = {
+      "//PION_DXBC_V1:!!!:!!!",
+      "//PION_DXBC_V1:QUFBQUFBQUE=:QkJCQkJCQkI=",
+      "//PION_DXBC_V1:RFhCQw==",
+  };
+  for (size_t i = 0; i < sizeof bad_payloads / sizeof bad_payloads[0]; i++) {
+    tpipe bad = color_pipe();
+    bad.hlsl = bad_payloads[i];
+    CHECK_EQ(make_pipe(dev, &bad, &err), PION_GPU_E_SHADER_COMPILE);
+    drop_err(&err);
+  }
+
+  /* Parallel batch mixing pre-compiled DXBC and text HLSL (in-process cache hit). */
+  tpipe mix[4];
+  mix[0] = p_dxbc;
+  mix[1] = color_pipe();
+  mix[2] = p_dxbc;
+  mix[3] = color_pipe();
+  int64_t out[4] = {0};
+  int32_t failed = -9;
+  CHECK_EQ(make_pipes(dev, mix, 4, out, &failed, &err), 4);
+  CHECK_EQ(failed, -1);
+  drop_err(&err);
+  for (int i = 0; i < 4; i++) {
+    CHECK(out[i] > 0);
+    d.pipe = out[i];
+    CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+    px = read_rt(dev, rt, W, H);
+    CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+    free(px);
+    pion_gpu_pipeline_destroy(dev, out[i]);
+  }
+
+  pion_gpu_buffer_destroy(dev, vb);
+  pion_gpu_rt_destroy(dev, rt);
+  free(payload);
+}
+#endif
+
+#if defined(__APPLE__)
+#include <unistd.h>
+static void test_metal_precompiled_metallib(int64_t dev, const char *backend) {
+  if (strcmp(backend, "metal") != 0) {
+    return;
+  }
+  char *err = NULL;
+  /* Malformed pre-compiled metallib payloads are rejected cleanly. */
+  const char *bad_payloads[] = {
+      "//PION_METALLIB_V1:!!!",
+      "//PION_METALLIB_V1:QUFBQUFBQUE=",
+  };
+  for (size_t i = 0; i < sizeof bad_payloads / sizeof bad_payloads[0]; i++) {
+    tpipe bad = color_pipe();
+    bad.msl = bad_payloads[i];
+    CHECK_EQ(make_pipe(dev, &bad, &err), PION_GPU_E_SHADER_COMPILE);
+    drop_err(&err);
+  }
+  char src_path[128], air_path[128], lib_path[128], cmd[512];
+  unsigned pid = (unsigned)getpid();
+  snprintf(src_path, sizeof src_path, "/tmp/pg_test_%u.metal", pid);
+  snprintf(air_path, sizeof air_path, "/tmp/pg_test_%u.air", pid);
+  snprintf(lib_path, sizeof lib_path, "/tmp/pg_test_%u.metallib", pid);
+  FILE *f = fopen(src_path, "wb");
+  if (!f) {
+    return;
+  }
+  fwrite(MSL_COLOR, 1, strlen(MSL_COLOR), f);
+  fclose(f);
+  snprintf(cmd, sizeof cmd,
+           "xcrun -sdk macosx metal -mmacosx-version-min=12.0 -O2 -c '%s' -o '%s' 2>/dev/null"
+           " && xcrun -sdk macosx metallib '%s' -o '%s' 2>/dev/null",
+           src_path, air_path, air_path, lib_path);
+  int rc = system(cmd);
+  unlink(src_path);
+  unlink(air_path);
+  if (rc != 0) {
+    unlink(lib_path);
+    return; /* metal CLI absent on headless runner; malformed-payload checks still ran */
+  }
+  f = fopen(lib_path, "rb");
+  CHECK(f != NULL);
+  if (!f) {
+    unlink(lib_path);
+    return;
+  }
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  unsigned char *raw = (unsigned char *)malloc((size_t)(sz > 0 ? sz : 1));
+  CHECK(raw != NULL && sz > 4 && fread(raw, 1, (size_t)sz, f) == (size_t)sz);
+  fclose(f);
+  unlink(lib_path);
+  size_t cap = 20 + (((size_t)sz + 2) / 3) * 4 + 1;
+  char *payload = (char *)malloc(cap);
+  CHECK(payload != NULL);
+  memcpy(payload, "//PION_METALLIB_V1:", 19);
+  b64_encode_test(raw, (size_t)sz, payload + 19);
+  free(raw);
+
+  int64_t rt = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  float v[6 * 7];
+  quad(v, -1, -1, 1, 1, 0, RED);
+  int64_t vb = vbuf(dev, v, 6 * 7);
+  CHECK(rt > 0 && vb > 0);
+  tpipe p_ml = color_pipe();
+  p_ml.msl = payload;
+  int64_t pipe = make_pipe(dev, &p_ml, &err);
+  CHECK(pipe > 0);
+  drop_err(&err);
+  tpass ps = full_pass(W, H);
+  ps.has_cc = 1;
+  ps.cc[3] = 1.0f;
+  tdraw d;
+  memset(&d, 0, sizeof d);
+  d.pipe = pipe, d.vb = vb, d.count = 6;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  unsigned char *px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+  free(px);
+  pion_gpu_pipeline_destroy(dev, pipe);
+  pion_gpu_buffer_destroy(dev, vb);
+  pion_gpu_rt_destroy(dev, rt);
+  free(payload);
+}
+#endif
+
 #if defined(PION_GPU_TESTING) && defined(_WIN32)
 static void test_d3d11_no_compiler(void) {
   char *err = NULL;
@@ -3826,6 +4075,11 @@ int main(void) {
     test_uniform_updates_and_cap(dev, backend);
     test_uniform_matrix_layout(dev);
     test_d3d11_validation_and_clear_state(dev, backend);
+#if defined(_WIN32)
+    test_d3d11_precompiled_dxbc(dev, backend);
+#elif defined(__APPLE__)
+    test_metal_precompiled_metallib(dev, backend);
+#endif
     test_host_caps_and_unsupported(dev, backend);
     test_lifetimes(dev);
     pion_gpu_device_close(dev);

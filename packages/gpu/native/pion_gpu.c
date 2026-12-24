@@ -168,8 +168,9 @@ typedef struct pg_job_slot {
 
 /* A job handle's slot index starts past every object's, so neither is ever taken for the other. */
 #define JOB_INDEX_BASE ((uint32_t)PION_GPU_MAX_SLOTS)
-_Static_assert(PION_GPU_MAX_SLOTS + PION_GPU_MAX_PIPELINE_JOBS <= 0x10000,
-               "object and job indices must fit a handle's 16 bits");
+#if PION_GPU_MAX_SLOTS + PION_GPU_MAX_PIPELINE_JOBS > 0x10000
+#error "object and job indices must fit a handle's 16 bits"
+#endif
 static pg_job_slot g_jobs[PION_GPU_MAX_PIPELINE_JOBS];
 
 /* ------------------------------------------------------------------------------------------ */

@@ -332,7 +332,119 @@ int64_t pion_gpu_texture_wrap(int64_t dev, const pion_gpu_host_texture *tex, cha
 int pion_gpu_render_pass_host(int64_t dev, int64_t rt, const void *pass, int64_t len, void *host_cmd,
                               char **err);
 
+/* ---- Pipeline jobs ----
+ *
+ * `pion_gpu_pipelines_new` compiles inside the call, holding the device lock, so the thread that
+ * draws waits for the driver's compiler. A job is the same batch (same descriptors, same all or
+ * nothing) with the compile moved to a thread the host chooses. Adopted devices only.
+ *
+ *   job = pion_gpu_pipeline_job_new(dev, descs, len, &err);   any thread; short
+ *   pion_gpu_pipeline_job_run(job);                           a worker; as long as the compile
+ *   n = pion_gpu_pipeline_job_finish(dev, job, out, ...);     the device thread; short
+ *   pion_gpu_pipeline_job_drop(job);                          any thread; short, never waits
+ *
+ * The bridge starts no thread of its own for a job and calls nothing back: the host runs `run`
+ * and learns that it is over from its return.
+ *
+ * `new` parses, checks and copies the descriptors, so `descs` may be freed when it returns. It
+ * returns the job handle (> 0) or a status, with `pipeline <index>: ` before the message when one
+ * descriptor is at fault. An empty batch is `PION_GPU_E_INVALID_ARGUMENT`, a self-created device
+ * `PION_GPU_E_UNSUPPORTED`, more than `PION_GPU_MAX_PIPELINE_JOBS` live jobs
+ * `PION_GPU_E_OUT_OF_MEMORY`.
+ *
+ * `run` compiles, once per job, and returns the batch's status. While it runs, every other call on
+ * the device proceeds as if the job did not exist: it holds no lock and no pin of the device. A
+ * second `run` is `PION_GPU_E_INVALID_ARGUMENT`. `PION_GPU_E_INVALID_HANDLE` means the job does
+ * not exist, or was dropped (or its device closed) before `run` returned.
+ *
+ * `finish` ends a job that has run. On success it returns the number of pipelines and writes their
+ * handles (ordinary ones, freed with `pion_gpu_pipeline_destroy`) to `out`, which needs `cap` >=
+ * that number. When the compile failed it returns that status and message, `failed_index` as
+ * `pion_gpu_pipelines_new` gives it. Only the return value tells success from failure: after a
+ * success `*err` may be set as well, to a note worth logging about work that was left out (today a
+ * GLES3 warm-up draw, below); the pipelines are good, and the note is freed like any message.
+ * Either way the job is gone afterwards, and a second `finish` is `PION_GPU_E_INVALID_HANDLE`.
+ * Three refusals leave the job as it was, to be finished later: `run` has not returned or `out` is
+ * too small (`PION_GPU_E_INVALID_ARGUMENT`), and on GLES3 the host's context is not current
+ * (`PION_GPU_E_DEVICE_LOST`). A host that gives up after any error may simply `drop`: that does
+ * nothing when the job is gone already.
+ *
+ * `drop` ends a job in any state, the handle is dead when it returns, and it never waits. A job
+ * that is being run is not interrupted inside the driver: the running thread stops after the step
+ * the driver is in (one shader, one link, one pipeline), frees everything and returns. What a job
+ * that had run already compiled is freed by `drop` itself on Metal and D3D11. On GLES3 only the
+ * device thread can free it: each `finish` and `pion_gpu_render_pass_host` frees up to 8 such
+ * pipelines, `pion_gpu_device_close` all. Until then the job counts as a live one, so a host that
+ * goes on compiling and dropping without drawing is refused by `new` in the end.
+ *
+ * `pion_gpu_device_close` drops the device's jobs in the same way: it does not wait for `run`,
+ * which may still be inside the driver when the close returns. So what `run` uses must outlive
+ * `run`, not the device: the host's native device is kept by a reference of the job's own (Metal,
+ * D3D11); on GLES3 the host keeps the worker's context and the display until `run` has returned.
+ *
+ * Metal: `run` may be called on any thread, and jobs may run at the same time. The device's library
+ * cache is shared with `pion_gpu_pipelines_new`; its lock is not held during a compile, so when k
+ * calls that overlap in time bring the same uncached source it is compiled at most k times (once
+ * per call), and every later call takes it from the cache.
+ *
+ * D3D11: `run` may be called on any thread, and jobs may run at the same time; it uses only the
+ * `ID3D11Device`, never a context. `new` is `PION_GPU_E_UNSUPPORTED` without `d3dcompiler_47.dll`.
+ * A driver may still finish translating a shader at its first draw.
+ *
+ * GLES3: `run` compiles in the context current on its thread, and leaves it current. The host
+ * makes that context itself: on the same `EGLDisplay`, OpenGL ES 3, sharing objects with the
+ * adopted one (`share_context`), never current on two threads at once. Without a current context,
+ * or on another display than the one given at adoption, `run` fails with `PION_GPU_E_DEVICE_LOST`.
+ * The adopted context itself is refused with `PION_GPU_E_INVALID_ARGUMENT` before anything is done in
+ * it, and the job has failed: a host without a second context uses `pion_gpu_pipelines_new`, a few
+ * pipelines at a time.
+ * A context that does not share is refused with `PION_GPU_E_INVALID_ARGUMENT`: by `run`, before
+ * anything is made in it, or by `finish` on a driver whose object names hide it. In that case the
+ * programs stay in that context, and go with it. `run` also waits, on its own thread and for at most
+ * 10 s, until the programs and the draws below are complete, and so usable from other contexts. A
+ * context lost at any point of `run` or `finish` is `PION_GPU_E_DEVICE_LOST`, never the fault of a
+ * pipeline (`failed_index` -1), and once a call on the device has seen the loss every later `finish`
+ * fails so. GL reports a loss once per context, so the adopted one is for a single open device: an
+ * error read made in it by anyone else (the host, a second device that adopted it, a job of another
+ * device) can take that report away. A host that learns of the loss first closes the device.
+ * Whether the driver compiles two contexts of one share group at the same time is its own
+ * affair: some serialize them, so one worker is a good default.
+ * Many drivers put off a good part of the compile until a program is first drawn with. So `run`
+ * ends with a warm-up draw of each program, from zeroed inputs into a 1x1 target of its own with the
+ * descriptor's formats, samples, blend and depth state (a depth buffer beside a color is taken as
+ * 32-bit float, textures as RGBA8). It uses only the running thread's context and leaves its state
+ * as it was. The draws are left out, with a note, while a GL_ANY_SAMPLES_PASSED,
+ * GL_ANY_SAMPLES_PASSED_CONSERVATIVE or GL_PRIMITIVES_GENERATED query is active in that context,
+ * because they would count toward its result (GL_TIME_ELAPSED_EXT measures all of `run`). A draw
+ * that fails costs only itself: the pipeline is still good, and `finish` hands on the reason.
+ *
+ * A lost device never leaves a job unfinished: `run` returns, with a failure, or with pipelines
+ * that are then as dead as the device's other objects.
+ *
+ * Exiting the process. Metal, D3D11: `exit`, or a return from `main`, may come while `run` is in
+ * the driver. GLES3: it may not. Mesa takes itself down in an exit handler, and a compile that is
+ * still running then crashes the process. So before a normal exit the host first ends every job
+ * (`pion_gpu_device_close`, or `drop`), then waits for `run` to return on its workers (joins them),
+ * without a time limit; that takes as long as the step the driver is in. Ending the jobs alone is
+ * not enough: they leave the driver only when `run` returns. The same goes for anything else the host
+ * compiles on threads of its own, so one shutdown function that ends and joins all of it, called
+ * before `exit`, is the simplest way to keep this. The bridge does not do it by itself. See
+ * "Pipeline jobs" in `README.md` for what was measured. */
+#define PION_GPU_MAX_PIPELINE_JOBS 1024 /* live jobs, all devices of the process */
+
+int64_t pion_gpu_pipeline_job_new(int64_t dev, const void *descs, int64_t len, char **err);
+int pion_gpu_pipeline_job_run(int64_t job);
+int pion_gpu_pipeline_job_finish(int64_t dev, int64_t job, int64_t *out, int64_t cap,
+                                 int32_t *failed_index, char **err);
+void pion_gpu_pipeline_job_drop(int64_t job);
+
 #define PION_GPU_HOST_API_VERSION 1u
+
+/* The table only ever grows at its end, without a version change. A host built against this header
+ * but handed an older bridge's table checks a later field with `PION_GPU_HOST_API_HAS(api, field)`
+ * before reading it. */
+#define PION_GPU_HOST_API_HAS(api, field) \
+  ((size_t)(api)->struct_size >= offsetof(pion_gpu_host_api, field) + sizeof((api)->field))
 
 typedef struct pion_gpu_host_api {
   uint32_t struct_size;
@@ -367,6 +479,11 @@ typedef struct pion_gpu_host_api {
   void (*pipeline_destroy)(int64_t dev, int64_t pipe);
   int (*render_pass_host)(int64_t dev, int64_t rt, const void *pass, int64_t len, void *host_cmd,
                           char **err);
+  int64_t (*pipeline_job_new)(int64_t dev, const void *descs, int64_t len, char **err);
+  int (*pipeline_job_run)(int64_t job);
+  int (*pipeline_job_finish)(int64_t dev, int64_t job, int64_t *out, int64_t cap,
+                             int32_t *failed_index, char **err);
+  void (*pipeline_job_drop)(int64_t job);
 } pion_gpu_host_api;
 
 /* Returns a pointer to the static read-only v1 host API function table. */

@@ -259,6 +259,91 @@ need a link-time dependency on `packages/gpu`.
   state the host must keep at its defaults, the queries that may not be active and the two
   restoration limits are listed under "GLES3" in `native/pion_gpu_host.h`.
 
+## Pipeline jobs (compiling off the render thread, host ABI)
+
+`pion_gpu_pipelines_new` compiles inside the call, so a host that draws waits for the driver's
+compiler. A pipeline job is the same batch with the compile on a thread of the host's choice:
+
+```c
+/* render thread */ int64_t job = api->pipeline_job_new(dev, descs, len, &err);
+/* worker */        api->pipeline_job_run(job);          /* takes as long as the compile */
+/* render thread */ n = api->pipeline_job_finish(dev, job, pipes, cap, &failed_index, &err);
+/* any thread */    api->pipeline_job_drop(job);         /* no longer wanted; never waits */
+```
+
+The four functions are appended to the host table; test for them with
+`PION_GPU_HOST_API_HAS(api, pipeline_job_new)`. They take adopted devices only. The contract is in
+`native/pion_gpu_host.h`. The points a host gets wrong most easily:
+
+- **Judge by the return value only.** After a success `err` can hold a note for the log.
+- **`drop` and `device_close` do not wait for `run`.** What `run` uses must live until it returns:
+  on GLES3 that is the worker's context and the display.
+- **GLES3: wait before a normal exit.** See below.
+- **GLES3: a job dropped after its `run` counts as a live one** (of 1024) until the device thread has
+  freed what it compiled: up to 8 pipelines in each pass or `finish`, all at the close. Elsewhere
+  `drop` frees it at once.
+
+| | Metal | D3D11 | GLES3 |
+| --- | --- | --- | --- |
+| Thread of `run` | any | any | one with a current context of its own that shares with the adopted one, on the same `EGLDisplay`; the adopted one is refused |
+| Jobs at the same time | yes | yes | one per context; some drivers serialize the compiles of a share group |
+| Within a batch | parallel | parallel (up to 8 threads) | in order |
+| A dropped `run` stops after | the library or pipeline being built | the pipelines being built | the shader or link the driver is in |
+| Warm-up draw in `run` | no | no | yes |
+| Leaving the process during `run` | allowed | allowed | end the jobs and wait first |
+
+**Metal's library cache** is shared by jobs and `pion_gpu_pipelines_new` under a lock of its own
+that is not held during a compile. When k calls that overlap in time bring the same uncached
+source, it is compiled at most k times, once per call; later calls find it in the cache.
+
+**Warm-up.** Drivers may leave a good part of the work to the first draw with a program, which
+would bring the stall back to the render thread. On GLES3 `run` therefore draws once with every
+program, into a 1x1 target of the worker's context, and waits there until the draws are done. An
+active query that would count them keeps them from being made. A draw that is left out or fails
+leaves the pipeline good and its reason in the note of `finish`. One shader of 100 statements,
+medians of 5, in milliseconds:
+
+| | compile | first draw | second draw |
+| --- | --- | --- | --- |
+| llvmpipe (Mesa 25.0.7), `pipelines_new` | 22 | 3459 | 0.09 |
+| llvmpipe, job | 3450, on the worker | 11 | 0.11 |
+| Metal (Apple M5 Pro), `pipelines_new` | 301 | 1.03 | 0.87 |
+| Metal, job | 225, on the worker | 1.04 | 0.86 |
+
+WARP (D3D11's software renderer), 16 statements: 5.6 to compile, 0.70 and 0.16 to draw.
+
+The 34 pipelines of a real 3D scene, as a downstream app measured them through
+`pion_gpu_pipelines_new` (cold, medians of 3, 1x and 4x MSAA), in milliseconds:
+
+| | one batch | one by one | first draw of the scene |
+| --- | --- | --- | --- |
+| Metal (Apple M5 Pro) | 806 / 788 | 5072 / 5064 | about 15 |
+| llvmpipe | 230 / 187 | 186 / 175 | 2451 / 2637 |
+
+On Metal the compile is the cost and a batch is worth it: a job keeps compiling its batch in
+parallel, which a test holds it to. Next to nothing is left for the first draw, so there is no
+warm-up. On D3D11 only a context can draw, and the one there is belongs to the render thread, so
+`run` cannot do it. **The llvmpipe figures of the single shader are an extreme**: a software
+renderer, and a shader made of nothing but trigonometric functions, which its code generator is
+very slow at. They show where the time goes, not what a real device takes.
+
+**Exit on GLES3.** Mesa releases itself in an exit handler; a compile still running then crashes
+the process. Child processes that left by `exit` during `run` (Mesa 25.0.7, llvmpipe, 40 for each
+case, 80 where the host waited):
+
+| At exit | 34 small pipelines | one shader of 2000 statements |
+| --- | --- | --- |
+| nothing | 23 of 40 crashed | 10 of 40 |
+| nothing, 100 ms of other exit handlers | 40 of 40 | 40 of 40 |
+| device closed, then waited for `run` | 0 of 80 | 0 of 80 |
+
+Closing the device without waiting crashes as well. So the host closes the device (or drops the
+jobs) first and then waits, without a time limit. The wait depends on the one shader the driver is
+working on, not on the size of the batch: 7 ms (median, at most 34 ms) for the small pipelines,
+0.8 to 1.0 s (at most 1.56 s) for the shader of 2000 statements, which is the extreme described
+above. On Metal 40 child processes called `exit` with the compile inside the driver and none ended
+abnormally; every CI run repeats it there and on WARP.
+
 ## Platforms
 
 | Target | Link config | Backend |
@@ -285,6 +370,15 @@ MSAA depth resolve, polygon offset on coplanar quads, all six filters with gener
 readback, a four-instance `mat4` stream, point coordinates (or `Unsupported` on D3D11), a vertex
 shader reading an `Rgba32Float` table, uniform partial updates and the 64 KiB D3D11 cap, and
 batched pipeline creation.
+
+`native/pion_gpu_job_test.h` holds the pipeline job tests that all three host tests run: `finish`
+against `drop`, `finish` twice, forged and outdated handles, a device closed or lost during `run`,
+passes and uploads during a compile, a batch handed to the driver all at once (Metal, D3D11), jobs
+dropped faster than anything is drawn, exit during `run`, and what a first draw takes. A watchdog
+(150 s) prints the step a stuck test is in and the stacks of all threads. Its knobs:
+`PION_GPU_JOB_WATCHDOG` (seconds), `PION_GPU_JOB_EXIT_RUNS` (child processes per case),
+`PION_GPU_JOB_EXIT_HEAVY` and `PION_GPU_JOB_FIRST_DRAW` (statements in the shader), and
+`PION_GPU_JOB_MEASURE` (statements; times the render thread's calls during a compile).
 
 `bench/pipelines_bench.c` (Metal, not in CI) times N distinct, realistically sized shaders built
 one by one against one `pion_gpu_pipelines_new` batch, each on a cold shader cache (every source

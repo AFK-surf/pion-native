@@ -15,7 +15,8 @@
  *   5. Buffer update ordering (`update A -> pass1 -> update B -> pass2`).
  *   6. Unsupported calls on adopted devices (`texture_new(mipmaps=1)`, `generate_mipmaps`,
  *      `read_rgba8`, `read_rgba16f`, synchronous `render_pass`).
- *   7. Clean build & run under `-DPION_GPU_HOST_ONLY`. */
+ *   7. Pipeline jobs (`pion_gpu_job_test.h`).
+ *   8. Clean build & run under `-DPION_GPU_HOST_ONLY`. */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 
@@ -1121,7 +1122,90 @@ static void test_negatives_aliasing_and_updates(ID3D11Device *hdev, ID3D11Device
   ID3D11DeviceContext_Release(def_ctx);
 }
 
-int main(void) {
+/* ---- Pipeline jobs ---- */
+
+#include "pion_gpu_job_test.h"
+
+typedef struct dj_ctx {
+  ID3D11Device *dev;
+  ID3D11DeviceContext *ctx;
+  ID3D11Texture2D *tex;
+} dj_ctx;
+
+static int64_t dj_adopt(void *p) {
+  const dj_ctx *c = (const dj_ctx *)p;
+  pion_gpu_host_device hd = {(uint32_t)sizeof hd, PION_GPU_HOST_D3D11, c->dev, c->ctx};
+  return pion_gpu_device_adopt(&hd, NULL);
+}
+
+static int64_t dj_wrap(void *p, int64_t dev) {
+  const dj_ctx *c = (const dj_ctx *)p;
+  pion_gpu_host_texture ht = {(uint32_t)sizeof ht, c->tex, JT_W, JT_H, PION_GPU_FMT_RGBA8_UNORM, 1};
+  return pion_gpu_rt_wrap(dev, &ht, PION_GPU_FMT_NONE, 1, NULL);
+}
+
+static int dj_pass(void *p, int64_t dev, int64_t rt, const void *pass, int64_t len, int submit,
+                   char **err) {
+  const dj_ctx *c = (const dj_ctx *)p;
+  (void)submit;
+  return pion_gpu_render_pass_host(dev, rt, pass, len, c->ctx, err);
+}
+
+static void dj_read(void *p, unsigned char px[4]) {
+  const dj_ctx *c = (const dj_ctx *)p;
+  unsigned char all[JT_W * JT_H * 4];
+  memset(all, 9, sizeof all);
+  host_readback(c->dev, c->ctx, c->tex, JT_W, JT_H, 4, DXGI_FORMAT_R8G8B8A8_UNORM, all);
+  memcpy(px, all + (JT_H / 2 * JT_W + JT_W / 2) * 4, 4);
+}
+
+static void dj_worker(void *p, int slot) {
+  (void)p;
+  (void)slot;
+}
+
+#ifdef PION_GPU_TESTING
+void pion_gpu_test_d3d11_remove_next(void);
+static void dj_lose(int mode) {
+  (void)mode;
+  pion_gpu_test_d3d11_remove_next();
+}
+#endif
+
+static void test_pipeline_jobs(ID3D11Device *hdev, ID3D11DeviceContext *hctx, const char *self,
+                               int child) {
+  static dj_ctx c; /* static: an exit child's worker may still use it */
+  c.dev = hdev;
+  c.ctx = hctx;
+  c.tex = make_host_tex(hdev, JT_W, JT_H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1,
+                        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0);
+  CHECK(c.tex != NULL);
+  static jt_env e;
+  e.api = pion_gpu_host_api_v1();
+  e.ctx = &c;
+  e.adopt = dj_adopt;
+  e.wrap_target = dj_wrap;
+  e.pass = dj_pass;
+  e.read = dj_read;
+  e.enter_worker = dj_worker;
+  e.leave_worker = dj_worker;
+  e.two_steps = 1;
+  e.heavy = 1000;
+#ifdef PION_GPU_TESTING
+  e.lose_next = dj_lose;
+  e.lost_modes = 1;
+  if (child) {
+    jt_exit_child(&e, child - 1);
+  }
+#else
+  (void)child;
+#endif
+  jt_run(&e, self);
+  ID3D11Texture2D_Release(c.tex);
+}
+
+int main(int argc, char **argv) {
+  int child = jt_child_index(argc, argv);
   char *err = NULL;
 #ifdef PION_GPU_HOST_ONLY
   CHECK_EQ(pion_gpu_device_new(&err), PION_GPU_E_UNSUPPORTED);
@@ -1134,6 +1218,9 @@ int main(void) {
   CHECK(SUCCEEDED(hr) && hdev != NULL && hctx != NULL);
   if (FAILED(hr) || !hdev || !hctx) {
     return 1;
+  }
+  if (child) {
+    test_pipeline_jobs(hdev, hctx, argv[0], child);
   }
   pion_gpu_host_device hd;
   memset(&hd, 0, sizeof hd);
@@ -1162,6 +1249,7 @@ int main(void) {
   test_hostile_state_isolation(hdev, hctx, adev);
   test_negatives_aliasing_and_updates(hdev, hctx, adev);
   pion_gpu_device_close(adev);
+  test_pipeline_jobs(hdev, hctx, argv[0], 0);
   ID3D11DeviceContext_Release(hctx);
   ID3D11Device_Release(hdev);
   if (g_failed) {

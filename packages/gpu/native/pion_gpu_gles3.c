@@ -71,6 +71,8 @@ typedef float GLfloat;
 typedef unsigned char GLboolean;
 typedef unsigned char GLubyte;
 typedef char GLchar;
+typedef void *GLsync;
+typedef uint64_t GLuint64;
 typedef intptr_t GLintptr;
 typedef intptr_t GLsizeiptr;
 
@@ -98,6 +100,7 @@ typedef intptr_t GLsizeiptr;
 #define GL_FRONT 0x0404
 #define GL_BACK 0x0405
 #define GL_OUT_OF_MEMORY 0x0505
+#define GL_CONTEXT_LOST 0x0507
 #define GL_CW 0x0900
 #define GL_CCW 0x0901
 #define GL_CULL_FACE 0x0B44
@@ -181,6 +184,7 @@ typedef intptr_t GLsizeiptr;
 #define GL_RGBA32F 0x8814
 #define GL_RGBA16F 0x881A
 #define GL_BLEND_EQUATION_ALPHA 0x883D
+#define GL_CURRENT_QUERY 0x8865
 #define GL_TEXTURE_COMPARE_MODE 0x884C
 #define GL_TEXTURE_COMPARE_FUNC 0x884D
 #define GL_COMPARE_REF_TO_TEXTURE 0x884E
@@ -207,7 +211,9 @@ typedef intptr_t GLsizeiptr;
 #define GL_LINK_STATUS 0x8B82
 #define GL_INFO_LOG_LENGTH 0x8B84
 #define GL_CURRENT_PROGRAM 0x8B8D
+#define GL_ANY_SAMPLES_PASSED 0x8C2F
 #define GL_SRGB8_ALPHA8 0x8C43
+#define GL_PRIMITIVES_GENERATED 0x8C87
 #define GL_RASTERIZER_DISCARD 0x8C89
 #define GL_STENCIL_BACK_WRITEMASK 0x8CA5
 #define GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
@@ -220,6 +226,7 @@ typedef intptr_t GLsizeiptr;
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #define GL_FRAMEBUFFER 0x8D40
 #define GL_RENDERBUFFER 0x8D41
+#define GL_ANY_SAMPLES_PASSED_CONSERVATIVE 0x8D6A
 #define GL_TRANSFORM_FEEDBACK_PAUSED 0x8E23
 #define GL_TRANSFORM_FEEDBACK_ACTIVE 0x8E24
 #define GL_COPY_WRITE_BUFFER 0x8F37
@@ -312,6 +319,13 @@ typedef int64_t GLint64;
   X(void, glGetProgramInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *))                    \
   X(void, glDeleteProgram, (GLuint))                                                      \
   X(void, glUseProgram, (GLuint))                                                         \
+  X(GLboolean, glIsProgram, (GLuint))                                                     \
+  X(void, glGetQueryiv, (GLenum, GLenum, GLint *))                                        \
+  X(void, glFlush, (void))                                                                \
+  X(GLsync, glFenceSync, (GLenum, GLbitfield))                                            \
+  X(GLboolean, glIsSync, (GLsync))                                                        \
+  X(GLenum, glClientWaitSync, (GLsync, GLbitfield, GLuint64))                             \
+  X(void, glDeleteSync, (GLsync))                                                         \
   X(GLuint, glGetUniformBlockIndex, (GLuint, const GLchar *))                             \
   X(void, glUniformBlockBinding, (GLuint, GLuint, GLuint))                                \
   X(void, glGetActiveUniformBlockiv, (GLuint, GLuint, GLenum, GLint *))                   \
@@ -352,6 +366,11 @@ typedef int64_t GLint64;
   X(void, glClearColor, (GLfloat, GLfloat, GLfloat, GLfloat))                             \
   X(void, glClearDepthf, (GLfloat))                                                       \
   X(void, glClear, (GLbitfield))
+
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#define GL_SYNC_FLUSH_COMMANDS_BIT 0x00000001
+#define GL_TIMEOUT_EXPIRED 0x911B
+#define GL_WAIT_FAILED 0x911D
 
 #define PG_GL_INDEXED_FUNCS(X)                                                            \
   X(void, glEnablei, (GLenum, GLuint))                                                    \
@@ -411,8 +430,10 @@ typedef struct gb_device {
   EGLConfig cfg;
   int current;     /* between pgb_enter and pgb_leave */
   int adopted;
+  int lost; /* adopted: `t_context_lost` between the calls */
   void *host_dpy;
   void *host_ctx;
+  GLsync share; /* adopted: made in the host's context, so known to those that share with it; or NULL */
   int es_minor;
   int n_tex_slots;
   int n_ubo_slots;
@@ -445,6 +466,10 @@ typedef struct gb_rt {
 
 typedef struct gb_pipeline {
   GLuint prog, vao;
+  /* Set from a job's compile until `pgb_job_adopt`: a fence made after `prog` in the context that
+   * linked it. Sync objects are shared exactly like programs, so a context that does not know this
+   * one does not share with that context, and `prog` there names nothing, or a stranger's program. */
+  GLsync sync;
   int n_attrs;
   pgb_attr attrs[PION_GPU_MAX_ATTRS];
   int n_streams;
@@ -603,13 +628,63 @@ static void init_once(void) {
 }
 #endif
 
+#ifdef PION_GPU_TESTING
+/* C suite only: the next pipeline job finds its context lost, or misconfigured, at one point:
+ * at its fence, which fails (1) or never signals (2); after a link (3); at a compile (4) or a link
+ * (5) that fails with it; at a warm-up draw (6); in `finish` (7). 8: the check that the worker's
+ * context shares with the host's sees nothing, as where a driver's names collide.
+ * `lose_at(n)`: the n-th error read from now is the loss, and no read after it. Returns what was
+ * left of the last count: above 0 when that read never came. */
+#include <stdatomic.h>
+static _Atomic int g_test_fault, g_test_lose_at;
+void pion_gpu_test_gles3_fault(int how) { atomic_store(&g_test_fault, how); }
+int pion_gpu_test_gles3_lose_at(int n) { return atomic_exchange(&g_test_lose_at, n); }
+static int take_fault(int how) {
+  return atomic_compare_exchange_strong(&g_test_fault, &(int){how}, 0);
+}
+/* The same, and the next error read is the loss. */
+static int lose_context(int how) {
+  int now = take_fault(how);
+  if (now) {
+    atomic_store(&g_test_lose_at, 1);
+  }
+  return now;
+}
+static GLenum take_gl_error(void) {
+  int n = atomic_load(&g_test_lose_at);
+  while (n > 0 && !atomic_compare_exchange_weak(&g_test_lose_at, &n, n - 1)) {
+  }
+  return n == 1 ? GL_CONTEXT_LOST : GL_NO_ERROR;
+}
+#else
+#define take_fault(how) 0
+#define lose_context(how) 0
+#define take_gl_error() GL_NO_ERROR
+#endif
+
+/* Whether the context this thread works with has been lost: any error read may be the one that takes
+ * GL_CONTEXT_LOST, and drivers may report it only once. A job starts it at 0; for an adopted device
+ * it is `lost`, carried from call to call, because a lost context never comes back. */
+static _Thread_local int t_context_lost;
+
+static GLenum gl_error(void) {
+  GLenum e = take_gl_error();
+  if (e == GL_NO_ERROR) {
+    e = GL->glGetError();
+  }
+  if (e == GL_CONTEXT_LOST) {
+    t_context_lost = 1;
+  }
+  return e;
+}
+
 static void drain_gl_errors(void) {
-  for (int i = 0; i < 32 && GL->glGetError() != GL_NO_ERROR; i++) {
+  for (int i = 0; i < 32 && gl_error() != GL_NO_ERROR; i++) {
   }
 }
 
 static int gl_status(char **err, const char *what) {
-  GLenum e = GL->glGetError();
+  GLenum e = gl_error();
   if (e == GL_NO_ERROR) {
     return PION_GPU_OK;
   }
@@ -964,6 +1039,46 @@ static void gl_state_restore(const gl_host_state *st) {
   }
 }
 
+/* What saving, setting and restoring state needs to know of the current OpenGL ES 3 context. */
+static int read_context(gb_device *d, char **err) {
+  const char *ver = (const char *)GL->glGetString(GL_VERSION);
+  if (!ver || strncmp(ver, "OpenGL ES 3", 11) != 0) {
+    drain_gl_errors();
+    pgb_set_err(err, "OpenGL ES 3 unavailable: current context is not OpenGL ES 3.x");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  d->es_minor = (ver[11] == '.' && ver[12] >= '0' && ver[12] <= '9') ? (ver[12] - '0') : 0;
+  GLint max_tex = 0, max_ubo = 0;
+  GL->glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_tex);
+  GL->glGetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &max_ubo);
+  if (max_tex < 0) {
+    max_tex = 0;
+  }
+  if (max_tex > PION_GPU_MAX_TEXTURE_BINDINGS) {
+    max_tex = PION_GPU_MAX_TEXTURE_BINDINGS;
+  }
+  if (max_ubo < 0) {
+    max_ubo = 0;
+  }
+  if (max_ubo > PION_GPU_MAX_BINDING_SLOT + 1) {
+    max_ubo = PION_GPU_MAX_BINDING_SLOT + 1;
+  }
+  d->n_tex_slots = max_tex;
+  d->n_ubo_slots = max_ubo;
+  if (d->es_minor >= 2) {
+    d->idx = &g_gl.indexed_core;
+  } else if (ext_supported("GL_EXT_draw_buffers_indexed")) {
+    d->idx = &g_gl.indexed_ext;
+  } else if (ext_supported("GL_OES_draw_buffers_indexed")) {
+    d->idx = &g_gl.indexed_oes;
+  }
+  if (d->idx && !d->idx->ready) {
+    pgb_set_err(err, "missing indexed draw buffer entry points");
+    return PION_GPU_E_UNSUPPORTED;
+  }
+  return PION_GPU_OK;
+}
+
 static void fill_caps(pgb_caps *caps) {
   GLint mt = 0;
   GL->glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mt);
@@ -1110,6 +1225,9 @@ void pgb_device_free(void *dev) {
     GL->eglDestroyContext(g_dpy, d->ctx);
   }
 #endif
+  if (d->share && GL->eglGetCurrentContext() == (EGLContext)d->host_ctx) {
+    GL->glDeleteSync(d->share);
+  }
   free(d);
 }
 
@@ -1127,6 +1245,7 @@ int pgb_enter(void *dev) {
       return PION_GPU_E_DEVICE_LOST;
     }
     d->current = 1;
+    t_context_lost = d->lost;
     drain_gl_errors();
     return PION_GPU_OK;
   }
@@ -1149,6 +1268,7 @@ int pgb_leave(void *dev) {
   gb_device *d = (gb_device *)dev;
   d->current = 0;
   if (d->adopted) {
+    d->lost = t_context_lost;
     return PION_GPU_OK;
   }
 #ifdef PION_GPU_HOST_ONLY
@@ -1285,7 +1405,7 @@ int pgb_texture_new(void *dev, int w, int h, int fmt, int mipmaps, const void *d
   int rc = gl_status(err, "texture upload");
   if (rc == PION_GPU_OK && mipmaps) {
     GL->glGenerateMipmap(GL_TEXTURE_2D);
-    GLenum e = GL->glGetError();
+    GLenum e = gl_error();
     if (e != GL_NO_ERROR) {
       drain_gl_errors();
       if (e == GL_OUT_OF_MEMORY) {
@@ -1332,7 +1452,7 @@ int pgb_texture_generate_mipmaps(void *dev, void *tex, char **err) {
   GL->glActiveTexture(GL_TEXTURE0);
   GL->glBindTexture(GL_TEXTURE_2D, ((gb_texture *)tex)->id);
   GL->glGenerateMipmap(GL_TEXTURE_2D);
-  GLenum e = GL->glGetError();
+  GLenum e = gl_error();
   GL->glBindTexture(GL_TEXTURE_2D, 0);
   if (e == GL_NO_ERROR) {
     return PION_GPU_OK;
@@ -1709,6 +1829,9 @@ static GLuint compile(GLenum kind, const char *src, const char *what, char **err
   GL->glCompileShader(sh);
   GLint ok = 0;
   GL->glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+  if (lose_context(4)) {
+    ok = 0;
+  }
   if (!ok) {
     if (err && !*err) {
       *err = shader_log(sh, 0, what);
@@ -1732,9 +1855,11 @@ static GLenum op_gl(int o) {
   return t[o];
 }
 
-int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t *ub_min_size,
-                     char **err) {
-  gb_device *d = (gb_device *)dev;
+/* Everything of a pipeline but its vertex array (`vao` 0), in the current context: vertex arrays
+ * are the one object here that contexts never share. A job is asked whether it was `cancelled`
+ * (NULL: never) after each step, so that nobody waits for more than the step the driver is in. */
+static int build_program(gb_device *d, const pgb_pipeline_desc *pd, gb_pipeline **out,
+                         int64_t *ub_min_size, pgb_cancelled_fn cancelled, void *ctx, char **err) {
   if (!pd->glsl_vertex[0] || !pd->glsl_fragment[0]) {
     pgb_set_err(err, "the gles3 backend needs glsl_vertex and glsl_fragment");
     return PION_GPU_E_SHADER_COMPILE;
@@ -1754,6 +1879,7 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   }
   gl_host_state st;
   gl_state_save(d, &st, GL_SAVE_PIPE);
+  PG_COMPILE_POINT(0);
   GLuint vs = compile(GL_VERTEX_SHADER, vsrc, "vertex shader", err, &rc);
   free(vsrc);
   if (!vs) {
@@ -1761,8 +1887,19 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
     gl_state_restore(&st);
     return rc;
   }
+  if (cancelled && cancelled(ctx)) {
+    free(fsrc);
+    GL->glDeleteShader(vs);
+    gl_state_restore(&st);
+    return PION_GPU_E_INVALID_HANDLE;
+  }
   GLuint fs = compile(GL_FRAGMENT_SHADER, fsrc, "fragment shader", err, &rc);
   free(fsrc);
+  if (fs && cancelled && cancelled(ctx)) {
+    GL->glDeleteShader(fs);
+    fs = 0;
+    rc = PION_GPU_E_INVALID_HANDLE;
+  }
   if (!fs) {
     GL->glDeleteShader(vs);
     gl_state_restore(&st);
@@ -1776,6 +1913,11 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   GL->glDeleteShader(fs);
   GLint ok = 0;
   GL->glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+  PG_COMPILE_POINT(1);
+  if (lose_context(5)) {
+    ok = 0;
+  }
+  (void)lose_context(3);
   if (!ok) {
     if (err && !*err) {
       *err = shader_log(prog, 1, "link");
@@ -1812,7 +1954,6 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   }
   GL->glUseProgram(0);
   p->n_tb = pd->n_texture_bindings;
-  GL->glGenVertexArrays(1, &p->vao);
   p->n_attrs = pd->n_attrs;
   memcpy(p->attrs, pd->attrs, sizeof p->attrs);
   p->n_streams = pd->n_streams;
@@ -1837,14 +1978,34 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   p->dst_alpha = pd->dst_alpha;
   p->op_alpha = pd->op_alpha;
   rc = gl_status(err, "pipeline");
+  gl_state_restore(&st);
   if (rc != PION_GPU_OK) {
-    GL->glDeleteVertexArrays(1, &p->vao);
     GL->glDeleteProgram(prog);
-    gl_state_restore(&st);
     free(p);
     return rc;
   }
-  gl_state_restore(&st);
+  *out = p;
+  return PION_GPU_OK;
+}
+
+/* Whether `p` was compiled by a job in a context that does not share with the current one. */
+static int is_foreign(const gb_pipeline *p) {
+  return p->sync && (!GL->glIsSync(p->sync) || !GL->glIsProgram(p->prog));
+}
+
+int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t *ub_min_size,
+                     char **err) {
+  gb_pipeline *p = NULL;
+  int rc = build_program((gb_device *)dev, pd, &p, ub_min_size, NULL, NULL, err);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
+  GL->glGenVertexArrays(1, &p->vao);
+  rc = gl_status(err, "pipeline");
+  if (rc != PION_GPU_OK) {
+    pgb_pipeline_free(dev, p);
+    return rc;
+  }
   *out = p;
   return PION_GPU_OK;
 }
@@ -1852,8 +2013,13 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
 void pgb_pipeline_free(void *dev, void *pipe) {
   gb_device *d = (gb_device *)dev;
   gb_pipeline *p = (gb_pipeline *)pipe;
-  if (d->current) {
-    GL->glDeleteVertexArrays(1, &p->vao);
+  if (d->current && !is_foreign(p)) {
+    if (p->vao) {
+      GL->glDeleteVertexArrays(1, &p->vao);
+    }
+    if (p->sync) {
+      GL->glDeleteSync(p->sync);
+    }
     GL->glDeleteProgram(p->prog);
   }
   free(p);
@@ -1881,6 +2047,216 @@ int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out, 
     }
   }
   return PION_GPU_OK;
+}
+
+const int pgb_free_needs_device_thread = 1; /* the host's context is current nowhere else */
+
+/* A job's context: the adopted device's own description, never used to enter the host's context.
+ * Its GL calls go to whatever context is current on the running thread, which must share objects
+ * with the host's. */
+int pgb_job_open(void *dev, void **job, char **err) {
+  (void)err;
+  gb_device *j = (gb_device *)malloc(sizeof *j);
+  if (!j) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  const gb_device *d = (const gb_device *)dev;
+  memset(j, 0, sizeof *j); /* not a copy: `current` belongs to the device lock */
+  j->adopted = 1;
+  j->host_dpy = d->host_dpy;
+  j->host_ctx = d->host_ctx;
+  j->share = d->share;
+  *job = j;
+  return PION_GPU_OK;
+}
+
+void pgb_job_close(void *job) { free(job); }
+
+/* The status of what this thread did with GL: `rc`, but DEVICE_LOST once the loss of the context has
+ * shown in any error read. Whatever else failed did so because of that. */
+static int or_context_lost(int rc, char **err) {
+  drain_gl_errors();
+  if (!t_context_lost || rc == PION_GPU_E_DEVICE_LOST) {
+    return rc;
+  }
+  free(*err);
+  *err = NULL;
+  pgb_set_err(err, "the context is lost");
+  return PION_GPU_E_DEVICE_LOST;
+}
+
+/* Waits, on the compiling thread, until the programs, their uniform values and the draws made with
+ * them are complete, which is what makes the programs usable from the host's context. Bounded: a
+ * context that never gets there is reported lost, so the job always ends. */
+#define JOB_FENCE_SLICE_NS 1000000000ull
+#define JOB_FENCE_SLICES 10
+static int fence_batch(void **pipes, int n, pgb_cancelled_fn cancelled, void *ctx, char **err) {
+  for (int i = 0; i < n; i++) {
+    gb_pipeline *p = (gb_pipeline *)pipes[i];
+    p->sync = GL->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!p->sync) {
+      drain_gl_errors();
+      pgb_set_err(err, "the compiling context is lost");
+      return PION_GPU_E_DEVICE_LOST;
+    }
+  }
+  GLsync last = ((gb_pipeline *)pipes[n - 1])->sync;
+  const int fails = take_fault(1), hangs = take_fault(2);
+  for (int k = 0; k < JOB_FENCE_SLICES; k++) {
+    GLenum w = fails   ? GL_WAIT_FAILED
+               : hangs ? GL_TIMEOUT_EXPIRED
+                       : GL->glClientWaitSync(last, GL_SYNC_FLUSH_COMMANDS_BIT, JOB_FENCE_SLICE_NS);
+    if (w == GL_WAIT_FAILED) {
+      break;
+    }
+    if (w != GL_TIMEOUT_EXPIRED) {
+      return PION_GPU_OK;
+    }
+    if (cancelled(ctx)) {
+      return PION_GPU_E_INVALID_HANDLE;
+    }
+  }
+  drain_gl_errors();
+  pgb_set_err(err, "the compiling context is lost or hung");
+  return PION_GPU_E_DEVICE_LOST;
+}
+
+/* What the warm-up draws of one batch share. */
+typedef struct gb_warm {
+  gb_device d; /* the running thread's context, as `render_pass_core` wants it described */
+  void *vb, *ub, *tex, *samp; /* zeroes, a texel, a sampler: enough for any pipeline of the batch */
+  void *rt;                   /* 1x1, kept while the next pipeline draws into the same formats */
+  int fmt, depth_fmt, samples;
+} gb_warm;
+static int warm_open(gb_warm *w, const gb_device *job, const pgb_pipeline_desc *pds, int n,
+                     const int64_t *ub_min_size, char **err);
+static int warm_draw(gb_warm *w, gb_pipeline *p, const pgb_pipeline_desc *pd, char **err);
+static void warm_close(gb_warm *w);
+
+#define NOT_SHARED "the pipeline job ran in a context that shares no objects with the host's"
+
+/* Compiles the batch, then draws once with each program (`warm_draw`), then fences it all. Never in
+ * the adopted context, which is refused before a single error is read in it: every read there belongs
+ * to a call on the device (`pgb_enter`), so the one report GL makes of a loss cannot be taken by a
+ * job, which has no way to tell the device. */
+int pgb_job_compile(void *job, const pgb_pipeline_desc *pds, int n, void **out, int64_t *ub_min_size,
+                    pgb_cancelled_fn cancelled, void *ctx, int *failed, char **err) {
+  gb_device *d = (gb_device *)job;
+  *failed = -1;
+  for (int i = 0; i < n; i++) {
+    out[i] = NULL;
+  }
+  EGLContext cur = GL->eglGetCurrentContext();
+  if (!cur) {
+    pgb_set_err(err, "no EGL context is current on the thread running the pipeline job");
+    return PION_GPU_E_DEVICE_LOST;
+  }
+  if (d->host_dpy && GL->eglGetCurrentDisplay() != (EGLDisplay)d->host_dpy) {
+    pgb_set_err(err, "the pipeline job runs on another EGL display than the host's");
+    return PION_GPU_E_DEVICE_LOST;
+  }
+  if (cur == (EGLContext)d->host_ctx) {
+    pgb_set_err(err, "the pipeline job ran in the adopted context: it needs one of its own that shares"
+                     " objects with it");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  d->current = 1;
+  t_context_lost = 0;
+  drain_gl_errors();
+  int rc = PION_GPU_OK;
+  if (d->share && !GL->glIsSync(d->share) && !take_fault(8)) {
+    pgb_set_err(err, NOT_SHARED); /* found now, before there is a program the host cannot free */
+    rc = PION_GPU_E_INVALID_ARGUMENT;
+  }
+  for (int i = 0; i < n && rc == PION_GPU_OK && !t_context_lost; i++) {
+    if (cancelled(ctx)) {
+      rc = PION_GPU_E_INVALID_HANDLE;
+      break;
+    }
+    gb_pipeline *p = NULL;
+    rc = build_program(d, &pds[i], &p, ub_min_size + (size_t)i * (PION_GPU_MAX_BINDING_SLOT + 1),
+                       cancelled, ctx, err);
+    if (rc != PION_GPU_OK) {
+      *failed = i;
+    }
+    out[i] = p;
+  }
+  char *note = NULL;
+  if (rc == PION_GPU_OK && !t_context_lost) {
+    gb_warm w;
+    char *why = NULL, buf[256];
+    if (warm_open(&w, d, pds, n, ub_min_size, &why) != PION_GPU_OK) {
+      snprintf(buf, sizeof buf, "no warm-up draws: %s", why ? why : "out of memory");
+      pgb_set_err(&note, buf);
+    } else {
+      for (int i = 0; i < n && rc == PION_GPU_OK && !t_context_lost; i++) {
+        if (cancelled(ctx)) {
+          rc = PION_GPU_E_INVALID_HANDLE;
+        } else if (warm_draw(&w, (gb_pipeline *)out[i], &pds[i], &why) != PION_GPU_OK && !note) {
+          snprintf(buf, sizeof buf, "pipeline %d: no warm-up draw: %s", i, why ? why : "out of memory");
+          pgb_set_err(&note, buf); /* the first failure; the others are tried all the same */
+        }
+      }
+    }
+    warm_close(&w);
+    free(why);
+    if (rc == PION_GPU_OK && !t_context_lost) {
+      rc = fence_batch(out, n, cancelled, ctx, err);
+    }
+  }
+  rc = or_context_lost(rc, err);
+  if (rc == PION_GPU_E_DEVICE_LOST) {
+    *failed = -1; /* no pipeline's fault */
+  }
+  if (rc != PION_GPU_OK) {
+    pgb_job_discard(job, out, n);
+    free(note);
+    return rc;
+  }
+  if (note) {
+    *err = note; /* the pipelines are good all the same: `pion_gpu_pipeline_job_finish` hands it on */
+  }
+  return rc;
+}
+
+void pgb_job_discard(void *job, void **pipes, int n) {
+  for (int i = n - 1; i >= 0; i--) {
+    if (pipes[i]) {
+      pgb_pipeline_free(job, pipes[i]);
+      pipes[i] = NULL;
+    }
+  }
+}
+
+int pgb_job_adopt(void *dev, void **pipes, int n, char **err) {
+  (void)dev;
+  int rc = PION_GPU_OK;
+  char *why = NULL;
+  for (int i = 0; i < n && rc == PION_GPU_OK; i++) {
+    if (is_foreign((const gb_pipeline *)pipes[i])) {
+      pgb_set_err(&why, NOT_SHARED);
+      rc = PION_GPU_E_INVALID_ARGUMENT;
+    }
+  }
+  for (int i = 0; i < n && rc == PION_GPU_OK; i++) {
+    gb_pipeline *p = (gb_pipeline *)pipes[i];
+    if (p->sync) {
+      GL->glDeleteSync(p->sync);
+      p->sync = NULL;
+    }
+    GL->glGenVertexArrays(1, &p->vao);
+  }
+  (void)lose_context(7);
+  if (rc == PION_GPU_OK) {
+    rc = gl_status(&why, "pipeline");
+  }
+  rc = or_context_lost(rc, &why);
+  if (why && err && !*err) {
+    *err = why;
+  } else {
+    free(why);
+  }
+  return rc;
 }
 
 /* ---- Render pass ---- */
@@ -2047,6 +2423,159 @@ static int render_pass_core(gb_device *d, gb_rt *rt, const pgb_pass *pass, const
   return rc;
 }
 
+/* ---- Warm-up draws (pipeline jobs) ----
+ *
+ * Drivers finish a program when it is first drawn with: only then do they know the target's format
+ * and samples, the blend and depth state and the vertex layout. One draw into a 1x1 target of the
+ * descriptor's formats, with its state, moves that to the job's thread. Every input is zero, but a
+ * shader can make a triangle out of nothing (`gl_VertexID`), so the pixel may be drawn: a query that
+ * would count it keeps the draws from being made. What the descriptor does not say is guessed: a
+ * depth buffer beside a color is 32-bit float, textures are RGBA8, buffers hold nothing. */
+
+#ifdef PION_GPU_TESTING
+/* C suite only: the next warm-up draw makes a GL error; how many draws there were. */
+static _Atomic int g_test_warm_fault, g_test_warm_draws;
+void pion_gpu_test_gles3_fail_warm_up(void) { atomic_store(&g_test_warm_fault, 1); }
+int pion_gpu_test_gles3_warm_ups(void) { return atomic_load(&g_test_warm_draws); }
+#endif
+
+static int topo_verts(const pgb_pipeline_desc *pd) {
+  return pd->topology == PION_GPU_TOPO_LINES ? 2 : pd->topology == PION_GPU_TOPO_POINTS ? 1 : 3;
+}
+
+/* Whether a draw would show in the result of a query the application has begun in this context.
+ * (GL_TIME_ELAPSED_EXT may run on: it measures all of `run` in any case.) */
+static int query_counts_draws(const gb_device *d) {
+  static const GLenum targets[] = {GL_ANY_SAMPLES_PASSED, GL_ANY_SAMPLES_PASSED_CONSERVATIVE,
+                                   GL_PRIMITIVES_GENERATED};
+  const int primitives = d->es_minor >= 2 || ext_supported("GL_EXT_geometry_shader") ||
+                         ext_supported("GL_OES_geometry_shader") ||
+                         ext_supported("GL_EXT_tessellation_shader") ||
+                         ext_supported("GL_OES_tessellation_shader");
+  for (int i = 0; i < (primitives ? 3 : 2); i++) {
+    GLint id = 0;
+    GL->glGetQueryiv(targets[i], GL_CURRENT_QUERY, &id);
+    if (id) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int warm_open(gb_warm *w, const gb_device *job, const pgb_pipeline_desc *pds, int n,
+                     const int64_t *ub_min_size, char **err) {
+  static const pgb_sampler_desc plain = {PION_GPU_ADDR_CLAMP, PION_GPU_ADDR_CLAMP, PION_GPU_FILTER_NEAREST,
+                                         PION_GPU_FILTER_NEAREST, PION_GPU_CMP_NONE};
+  memset(w, 0, sizeof *w);
+  w->d = *job;
+  int rc = read_context(&w->d, err);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
+  if (query_counts_draws(&w->d)) {
+    pgb_set_err(err, "a query that counts draws is active in the job's context");
+    return PION_GPU_E_INVALID_ARGUMENT;
+  }
+  size_t vb = 16, ub = 16;
+  for (int i = 0; i < n; i++) {
+    for (int k = 0; k < pds[i].n_streams; k++) {
+      size_t need = (size_t)pds[i].stream_stride[k] * (size_t)topo_verts(&pds[i]);
+      vb = need > vb ? need : vb;
+    }
+    for (int k = 0; k <= PION_GPU_MAX_BINDING_SLOT; k++) {
+      int64_t need = ub_min_size[(size_t)i * (PION_GPU_MAX_BINDING_SLOT + 1) + (size_t)k];
+      ub = need > (int64_t)ub ? (size_t)need : ub;
+    }
+  }
+  void *zeroes = calloc(1, vb > ub ? vb : ub);
+  if (!zeroes) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  rc = pgb_buffer_new(&w->d, PION_GPU_BUF_VERTEX, zeroes, vb, &w->vb);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_buffer_new(&w->d, PION_GPU_BUF_UNIFORM, zeroes, ub, &w->ub);
+  }
+  free(zeroes);
+  if (rc == PION_GPU_OK) {
+    rc = pgb_texture_new(&w->d, 1, 1, PION_GPU_FMT_RGBA8_UNORM, 0, NULL, &w->tex, err);
+  }
+  if (rc == PION_GPU_OK) {
+    rc = pgb_sampler_new(&w->d, &plain, &w->samp);
+  }
+  return rc;
+}
+
+static int warm_draw(gb_warm *w, gb_pipeline *p, const pgb_pipeline_desc *pd, char **err) {
+  static const pgb_pass pass = {1, {0.0f, 0.0f, 0.0f, 0.0f}, 1, 1.0f, 0, 0, 1, 1};
+  int fmt = pd->depth_only ? PION_GPU_FMT_NONE : pd->color_format;
+  int depth_fmt = pd->depth_only   ? pd->color_format
+                  : pd->has_depth ? PION_GPU_FMT_DEPTH32_FLOAT
+                                  : PION_GPU_FMT_NONE;
+  if (!w->rt || w->fmt != fmt || w->depth_fmt != depth_fmt || w->samples != pd->sample_count) {
+    void *color, *depth;
+    if (w->rt) {
+      pgb_rt_free(&w->d, w->rt);
+      w->rt = NULL;
+    }
+    int rc = pgb_rt_new(&w->d, 1, 1, fmt, depth_fmt, pd->sample_count, 0, &w->rt, &color, &depth, err);
+    if (rc != PION_GPU_OK) {
+      return rc;
+    }
+    w->fmt = fmt;
+    w->depth_fmt = depth_fmt;
+    w->samples = pd->sample_count;
+  }
+  pgb_draw dr;
+  memset(&dr, 0, sizeof dr);
+  dr.pipeline = p;
+  dr.n_vertex_buffers = pd->n_streams;
+  for (int i = 0; i < pd->n_streams; i++) {
+    dr.vertex_buffers[i] = w->vb;
+  }
+  dr.count = topo_verts(pd);
+  dr.instance_count = 1;
+  dr.n_uniforms = pd->n_uniform_blocks;
+  for (int i = 0; i < pd->n_uniform_blocks; i++) {
+    dr.uniform_slot[i] = pd->uniform_blocks[i].slot;
+    dr.uniform_buffer[i] = w->ub;
+  }
+  dr.n_textures = p->n_tb;
+  for (int i = 0; i < p->n_tb; i++) {
+    dr.textures[i] = (pgb_tex_bind){p->tb_tex[i], p->tb_samp[i], w->tex, w->samp};
+  }
+  /* This context's own vertex array; `pgb_job_adopt` makes the host's. */
+  GL->glGenVertexArrays(1, &p->vao);
+#ifdef PION_GPU_TESTING
+  (void)atomic_fetch_add(&g_test_warm_draws, 1);
+  if (atomic_exchange(&g_test_warm_fault, 0)) {
+    GL->glEnable(GL_NONE + 0xDEADu);
+  }
+#endif
+  (void)lose_context(6);
+  int rc = render_pass_core(&w->d, (gb_rt *)w->rt, &pass, &dr, 1, 1, err);
+  GL->glDeleteVertexArrays(1, &p->vao);
+  p->vao = 0;
+  return rc;
+}
+
+static void warm_close(gb_warm *w) {
+  if (w->rt) {
+    pgb_rt_free(&w->d, w->rt);
+  }
+  if (w->samp) {
+    pgb_sampler_free(&w->d, w->samp);
+  }
+  if (w->tex) {
+    pgb_texture_free(&w->d, w->tex);
+  }
+  if (w->ub) {
+    pgb_buffer_free(&w->d, w->ub);
+  }
+  if (w->vb) {
+    pgb_buffer_free(&w->d, w->vb);
+  }
+}
+
 int pgb_render_pass(void *dev, void *rtp, const pgb_pass *pass, const pgb_draw *draws, int n,
                     char **err) {
 #ifdef PION_GPU_HOST_ONLY
@@ -2204,13 +2733,6 @@ int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_c
       return PION_GPU_E_INVALID_ARGUMENT;
     }
   }
-  const char *ver = (const char *)GL->glGetString(GL_VERSION);
-  if (!ver || strncmp(ver, "OpenGL ES 3", 11) != 0) {
-    drain_gl_errors();
-    pgb_set_err(err, "OpenGL ES 3 unavailable: current context is not OpenGL ES 3.x");
-    return PION_GPU_E_UNSUPPORTED;
-  }
-  int minor = (ver[11] == '.' && ver[12] >= '0' && ver[12] <= '9') ? (ver[12] - '0') : 0;
   gb_device *d = (gb_device *)calloc(1, sizeof *d);
   if (!d) {
     return PION_GPU_E_OUT_OF_MEMORY;
@@ -2218,38 +2740,17 @@ int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_c
   d->adopted = 1;
   d->host_dpy = device;
   d->host_ctx = context;
-  d->es_minor = minor;
-  GLint max_tex = 0, max_ubo = 0;
-  GL->glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_tex);
-  GL->glGetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &max_ubo);
-  if (max_tex < 0) {
-    max_tex = 0;
-  }
-  if (max_tex > PION_GPU_MAX_TEXTURE_BINDINGS) {
-    max_tex = PION_GPU_MAX_TEXTURE_BINDINGS;
-  }
-  if (max_ubo < 0) {
-    max_ubo = 0;
-  }
-  if (max_ubo > PION_GPU_MAX_BINDING_SLOT + 1) {
-    max_ubo = PION_GPU_MAX_BINDING_SLOT + 1;
-  }
-  d->n_tex_slots = max_tex;
-  d->n_ubo_slots = max_ubo;
-  if (minor >= 2) {
-    d->idx = &g_gl.indexed_core;
-  } else if (ext_supported("GL_EXT_draw_buffers_indexed")) {
-    d->idx = &g_gl.indexed_ext;
-  } else if (ext_supported("GL_OES_draw_buffers_indexed")) {
-    d->idx = &g_gl.indexed_oes;
-  }
-  if (d->idx && !d->idx->ready) {
+  t_context_lost = 0;
+  int rc = read_context(d, err);
+  if (rc != PION_GPU_OK) {
     free(d);
-    pgb_set_err(err, "missing indexed draw buffer entry points");
-    return PION_GPU_E_UNSUPPORTED;
+    return rc;
   }
   fill_caps(caps);
+  d->share = GL->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+  GL->glFlush(); /* other contexts may not know it before */
   drain_gl_errors();
+  d->lost = t_context_lost;
   *out = d;
   return PION_GPU_OK;
 }
@@ -2272,7 +2773,7 @@ int pgb_texture_wrap(void *dev, void *native_tex, int w, int h, int fmt, int lev
   drain_gl_errors();
   GL->glActiveTexture(GL_TEXTURE0);
   GL->glBindTexture(GL_TEXTURE_2D, id);
-  GLenum bind_err = GL->glGetError();
+  GLenum bind_err = gl_error();
   gl_state_restore(&st);
   if (bind_err != GL_NO_ERROR) {
     drain_gl_errors();
@@ -2338,7 +2839,7 @@ int pgb_rt_wrap(void *dev, void *native_color, int w, int h, int fmt, int levels
   drain_gl_errors();
   GL->glActiveTexture(GL_TEXTURE0);
   GL->glBindTexture(GL_TEXTURE_2D, color_id);
-  if (GL->glGetError() != GL_NO_ERROR) {
+  if (gl_error() != GL_NO_ERROR) {
     drain_gl_errors();
     gl_state_restore(&st);
     free(r);

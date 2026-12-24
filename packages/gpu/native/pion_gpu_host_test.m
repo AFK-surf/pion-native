@@ -14,7 +14,8 @@
  *   4. Lifetimes and concurrency (host releases texture early while wrapper lives; device_close
  *      racing with render_pass_host on another thread; host device & textures usable after
  *      device_close).
- *   5. Building and running under `-DPION_GPU_HOST_ONLY`. */
+ *   5. Pipeline jobs (`pion_gpu_job_test.h`), and the library cache they share.
+ *   6. Building and running under `-DPION_GPU_HOST_ONLY`. */
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -28,6 +29,7 @@
 #include <string.h>
 
 #ifdef PION_GPU_TESTING
+extern void pion_gpu_test_set_lib_cache_max(int n);
 extern void pion_gpu_test_fail_next_index_copy(void);
 extern void pion_gpu_test_force_device_mismatch(void);
 extern void pion_gpu_test_last_load_actions(int *color_load, int *depth_load);
@@ -1687,6 +1689,139 @@ static void *race_worker(void *arg) {
   return NULL;
 }
 
+/* ---- Pipeline jobs ---- */
+
+#include "pion_gpu_job_test.h"
+
+typedef struct mt_ctx {
+  const pion_gpu_host_api *api;
+  id<MTLDevice> dev;
+  id<MTLCommandQueue> queue;
+  id<MTLTexture> tex;
+} mt_ctx;
+
+static int64_t mt_adopt(void *p) {
+  const mt_ctx *c = (const mt_ctx *)p;
+  pion_gpu_host_device hd = {(uint32_t)sizeof hd, PION_GPU_HOST_METAL, (__bridge void *)c->dev, NULL};
+  return c->api->device_adopt(&hd, NULL);
+}
+
+static int64_t mt_wrap(void *p, int64_t dev) {
+  const mt_ctx *c = (const mt_ctx *)p;
+  pion_gpu_host_texture ht = {(uint32_t)sizeof ht, (__bridge void *)c->tex, JT_W, JT_H,
+                              PION_GPU_FMT_RGBA8_UNORM, 1};
+  return c->api->rt_wrap(dev, &ht, PION_GPU_FMT_NONE, 1, NULL);
+}
+
+static int mt_pass(void *p, int64_t dev, int64_t rt, const void *pass, int64_t len, int submit,
+                   char **err) {
+  const mt_ctx *c = (const mt_ctx *)p;
+  @autoreleasepool {
+    id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+    int rc = c->api->render_pass_host(dev, rt, pass, len, (__bridge void *)cb, err);
+    if (submit && rc == PION_GPU_OK) {
+      [cb commit];
+      [cb waitUntilCompleted];
+    }
+    return rc;
+  }
+}
+
+static void mt_read(void *p, unsigned char px[4]) {
+  const mt_ctx *c = (const mt_ctx *)p;
+  unsigned char all[JT_W * JT_H * 4];
+  host_read_tex(c->tex, JT_W, JT_H, 4, all);
+  memcpy(px, all + (JT_H / 2 * JT_W + JT_W / 2) * 4, 4);
+}
+
+static void mt_worker(void *p, int slot) {
+  (void)p;
+  (void)slot;
+}
+
+#ifdef PION_GPU_TESTING
+extern long long pion_gpu_test_msl_compiles(void);
+
+/* Compiles do not hold the library cache's lock, so overlapping calls may compile one source more
+ * than once: at most once per call. Later ones find it. */
+static void test_overlapping_jobs_and_cache(const jt_env *e) {
+  jt_scene s = jt_scene_new(e);
+  const jt_pipe p = {JT_SOLID, 0, 1, 0, jt_salt(), 2};
+  int64_t out = 0, job[3];
+  jt_runner r[2];
+  for (int i = 0; i < 3; i++) {
+    job[i] = jt_job(e, s.dev, &p, 1);
+  }
+  long long before = pion_gpu_test_msl_compiles();
+  jt_gate(1);
+  jt_runner_start(&r[0], e, 0, job[0]);
+  jt_runner_start(&r[1], e, 1, job[1]);
+  jt_wait_entered(2); /* both looked in the cache before either compiled */
+  jt_gate(0);
+  jt_join(r[0].th);
+  jt_join(r[1].th);
+  CHECK_EQ(pion_gpu_test_msl_compiles() - before, 2);
+  CHECK_EQ(jt_run_on_worker(e, job[2]), PION_GPU_OK);
+  wb b = jt_batch(&p, 1);
+  CHECK_EQ(e->api->pipelines_new(s.dev, b.p, (int64_t)b.n, &out, 1, NULL, NULL), 1);
+  free(b.p);
+  CHECK_EQ(pion_gpu_test_msl_compiles() - before, 2);
+  for (int i = 0; i < 3; i++) {
+    CHECK_EQ(jt_finish(e, s.dev, job[i], &out, 1), 1);
+    jt_draw(e, &s, JT_SOLID, out, 0, 1, 0);
+  }
+  /* Many threads on the cache at once, evicting each other's entries. */
+  pion_gpu_test_set_lib_cache_max(3);
+  for (int round = 0; round < 12; round++) {
+    jt_runner w[4];
+    for (int i = 0; i < 4; i++) {
+      jt_pipe q[3];
+      for (int k = 0; k < 3; k++) {
+        q[k] = (jt_pipe){JT_SOLID, 1, 0, 0, (unsigned)((round + i + k) % 6 + 1), 0};
+      }
+      jt_runner_start(&w[i], e, i, jt_job(e, s.dev, q, 3));
+    }
+    const jt_pipe own = {JT_SOLID, 1, 0, 0, (unsigned)(round % 6 + 1), 0};
+    b = jt_batch(&own, 1);
+    CHECK_EQ(e->api->pipelines_new(s.dev, b.p, (int64_t)b.n, &out, 1, NULL, NULL), 1);
+    free(b.p);
+    for (int i = 0; i < 4; i++) {
+      int64_t three[3];
+      jt_join(w[i].th);
+      CHECK_EQ(w[i].rc, PION_GPU_OK);
+      CHECK_EQ(jt_finish(e, s.dev, w[i].job, three, 3), 3);
+    }
+  }
+  pion_gpu_test_set_lib_cache_max(0);
+  e->api->device_close(s.dev);
+  JT_CHECK_NO_LIVE_JOBS();
+}
+#endif
+
+static void test_pipeline_jobs(id<MTLDevice> mdev, id<MTLCommandQueue> queue,
+                               const pion_gpu_host_api *api, const char *self, int child) {
+  static mt_ctx c; /* static: an exit child's worker may still use it */
+  c.api = api;
+  c.dev = mdev;
+  c.queue = queue;
+  c.tex = host_make_tex(mdev, JT_W, JT_H, MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget, 1);
+  static jt_env e;
+  e = (jt_env){api, &c, mt_adopt, mt_wrap, mt_pass, mt_read, mt_worker, mt_worker, NULL, 0, 0, 0, 1, 400, 0};
+#ifdef PION_GPU_TESTING
+  if (child) {
+    jt_exit_child(&e, child - 1);
+  }
+#else
+  (void)child;
+#endif
+  jt_run(&e, self);
+#ifdef PION_GPU_TESTING
+  pion_gpu_test_set_compile_hook(jt_hook);
+  test_overlapping_jobs_and_cache(&e);
+  pion_gpu_test_set_compile_hook(NULL);
+#endif
+}
+
 static void test_lifetimes_and_concurrency(id<MTLDevice> mdev, id<MTLCommandQueue> queue,
                                          const pion_gpu_host_api *api) {
   enum { W = 8, H = 8 };
@@ -1757,7 +1892,8 @@ static void test_lifetimes_and_concurrency(id<MTLDevice> mdev, id<MTLCommandQueu
   CHECK(err == NULL);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  int child = jt_child_index(argc, argv);
   @autoreleasepool {
     const pion_gpu_host_api *api = pion_gpu_host_api_v1();
     CHECK(api != NULL);
@@ -1784,10 +1920,14 @@ int main(void) {
     id<MTLCommandQueue> queue = [mdev newCommandQueue];
     CHECK(queue != nil);
 
+    if (child) {
+      test_pipeline_jobs(mdev, queue, api, argv[0], child);
+    }
     test_parity_and_features(mdev, queue, api);
     test_nowait_uniform_renaming(mdev, queue, api);
     test_rejections(mdev, queue, api);
     test_lifetimes_and_concurrency(mdev, queue, api);
+    test_pipeline_jobs(mdev, queue, api, argv[0], 0);
 
     if (g_failed) {
       fprintf(stderr, "gpu host: %d of %d checks failed\n", g_failed, g_checks);

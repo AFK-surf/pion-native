@@ -12,7 +12,8 @@
 #
 # C_SUITE_PASSED=<dir> (CI) skips a package whose whole suite already passed on the same inputs: a package's native
 # directory is self-contained, so its key covers that directory, this script, the compiler, the runner image and the
-# libraries it links. A pass is recorded only when the whole run passes, and is taken for at most 14 days.
+# libraries it links. A pass is recorded only when the whole run passes, and is taken for at most 14 days. Its record
+# says which key passed, when and in which run; a record that does not is dropped.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -494,10 +495,21 @@ suite_env() {
   cat "$ROOT/scripts/c-suite.sh"
   uname -srm
   $CC --version
-  echo "image=${ImageOS:-} ${ImageVersion:-} gpu=${PION_GPU_REQUIRE_DEVICE:-}"
+  echo "opus=$OPUS_SYS zstd=$ZSTD_FLAGS"
+  echo "gpu=${PION_GPU_REQUIRE_DEVICE:-}"
   if [ "$OS" = Darwin ]; then
-    ls "$BREW/Cellar/opus" "$BREW/Cellar/zstd" 2>/dev/null || true
+    # Not the runner image's own version: it changes every week, mostly for tools the suites never meet. The build of
+    # macOS stands for the system's libraries, those of the SDKs for the headers.
+    sw_vers
+    for sdk in macosx iphonesimulator iphoneos; do
+      xcrun --sdk "$sdk" --show-sdk-build-version 2>/dev/null || echo "no $sdk"
+    done
+    # The Homebrew files the suites meet, by content: whether libopus is linked there at all decides on a link mode.
+    for file in "$BREW/lib/libopus.dylib" "$BREW/lib/libzstd.dylib" "$BREW"/include/zstd*.h; do
+      if [ -f "$file" ]; then shasum -a 256 "$file"; else echo "no $file"; fi
+    done
   else
+    echo "image=${ImageOS:-} ${ImageVersion:-}"
     dpkg-query -W 2>/dev/null || true
   fi
 }
@@ -510,17 +522,29 @@ passed_key() { # pkg
   ) | shasum -a 256 | cut -d ' ' -f 1
 }
 
+# Whether a file is the whole record of a pass (see `record_passed`) under its own name, made in the last 14 days. Five
+# minutes ahead is another machine's clock, more is no date.
+pass_holds() { # file
+  read -r key at run id <"$1" || return 1
+  [ "$key" = "${1##*/}" ] && [ "$run" = run ] && [ -n "$id" ] || return 1
+  case "$at" in ''|*[!0-9]*|0*|???????????*) return 1 ;; esac
+  age=$(($(date +%s) - at))
+  [ "$age" -ge -300 ] && [ "$age" -lt 1209600 ]
+}
+
 # Drops from PKGS every package with a recorded pass, and lists the keys to record in $WORK/keys.
 reuse_passed() {
   mkdir -p "$C_SUITE_PASSED"
-  find "$C_SUITE_PASSED" -type f -mtime +13 -exec rm -f {} +
+  for file in "$C_SUITE_PASSED"/*; do
+    if [ -f "$file" ] && ! pass_holds "$file"; then rm -f "$file"; fi
+  done
   suite_env | shasum -a 256 >"$WORK/env.sum"
   : >"$WORK/keys"
   left=""
   for pkg in $PKGS; do
     key="$pkg-$(passed_key "$pkg")"
     if [ -f "$C_SUITE_PASSED/$key" ]; then
-      echo "same $pkg: passed before on the same inputs ($(cat "$C_SUITE_PASSED/$key"))"
+      echo "same $pkg: passed before on the same inputs ($(cut -d ' ' -f 3- "$C_SUITE_PASSED/$key"))"
     else
       echo "$key" >>"$WORK/keys"
       left="$left $pkg"
@@ -531,7 +555,7 @@ reuse_passed() {
 
 record_passed() {
   while read -r key; do
-    echo "run ${GITHUB_RUN_ID:-local}" >"$C_SUITE_PASSED/$key"
+    echo "$key $(date +%s) run ${GITHUB_RUN_ID:-local}" >"$C_SUITE_PASSED/$key"
   done <"$WORK/keys"
 }
 

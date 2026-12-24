@@ -97,7 +97,7 @@ enum MembershipCommand {
 // ---------------------------------------------------------------------------------------------
 
 enum HostCommand {
-  DialDirect(String, Int, ImmBytes, Channel[Int])
+  DialDirect(String, Int, ImmBytes, DialBudget, Option[DirectDialGate], Channel[Result[Int, RuntimeError]])
   AttachStream(Int, Bool, Bool, Option[ImmBytes], ImmBytes, ImmBytes, Int64, Int64, Channel[Int])
   DialRelayWs(
     String,
@@ -105,12 +105,12 @@ enum HostCommand {
     ImmBytes,
     Option[ImmBytes],
     Bool,
-    Int,
+    DialBudget,
     Int,
     Option[ImmBytes],
     Option[String],
     Option[ImmBytes],
-    Channel[Int],
+    Channel[Result[Int, RuntimeError]],
   )
   LocalDelta(ImmBytes, Channel[Bool])
   BlindDelta(ImmBytes, Channel[Bool])
@@ -127,6 +127,7 @@ enum HostCommand {
   QueryReady(Channel[Bool])
   QuerySynchronized(Int, Channel[Bool])
   QueryAuthenticatedCount(Channel[Int])
+  CloseWaitingListener(Int, Channel[Bool])
   Stop
 }
 
@@ -198,6 +199,19 @@ fn record_transport_received(traffic : Mutex[TransportTrafficCounters], is_relay
   })
 }
 
+///| Why the host stopped after it could not install the latest durable roster.
+pub enum RosterReloadReason {
+  PendingEpochKey
+  RevisionNotInstalled
+}
+
+fn RosterReloadReason::message(self : RosterReloadReason) -> String {
+  match self {
+    PendingEpochKey => "durable roster changed while the local key is pending; reload required"
+    RevisionNotInstalled => "durable roster could not be installed; reload required"
+  }
+}
+
 struct HostPersistState {
   mut next_delta_seq : Int64
   mut deltas_since_snapshot : Int
@@ -205,6 +219,7 @@ struct HostPersistState {
   mut last_committed_delta_seq : Option[Int64]
   mut persist_blocked : Bool
   mut roster_reload_required : Bool
+  roster_reload_reason : AtomicInt
   compact_delta_limit : Int
   compact_byte_limit : Int64
   notif_queued : AtomicInt
@@ -221,9 +236,20 @@ pub struct SeepHostHandle {
   priv notif_queued : AtomicInt
   priv notif_cap_limit : Int
   priv waker : net::WakeHandle
+  priv waker_gate : Mutex[Bool]
   priv wakeups : AtomicInt
   priv stopped : AtomicInt
+  priv roster_reload_reason : AtomicInt
   priv traffic : Mutex[TransportTrafficCounters]
+}
+
+///| Returns the terminal roster reload reason, if the host must be restarted from disk.
+pub fn SeepHostHandle::roster_reload_reason(self : SeepHostHandle) -> Option[RosterReloadReason] {
+  match self.roster_reload_reason.load() {
+    1 => Some(RosterReloadReason::PendingEpochKey)
+    2 => Some(RosterReloadReason::RevisionNotInstalled)
+    _ => None
+  }
 }
 
 ///| Total number of times `poller_wait_result` returned (for verifying 0 idle wakeups).
@@ -265,12 +291,30 @@ pub fn SeepHostHandle::recv_notification(self : SeepHostHandle) -> Option[HostNo
   }
 }
 
+fn SeepHostHandle::wake(self : SeepHostHandle, w : World) -> Bool {
+  self.waker_gate.with_lock(fn(open) {
+    if open { net::waker_wake(w, self.waker) } else { false }
+  })
+}
+
+fn SeepHostHandle::close_waker(self : SeepHostHandle, w : World, poller : Option[net::Poller], waker : net::WakeHandle) -> Unit {
+  self.waker_gate.with_lock(fn(open) {
+    if open {
+      self.waker_gate.set(false)
+      match poller {
+        Some(p) => net::waker_close(w, p, waker)
+        None => net::waker_close_unattached(w, waker)
+      }
+    }
+  })
+}
+
 fn SeepHostHandle::send_cmd(self : SeepHostHandle, w : World, cmd : HostCommand) -> Bool {
   if self.stopped.load() != 0 {
     return false
   }
-  self.cmds.send(cmd)
-  let _ = net::waker_wake(w, self.waker)
+  if !self.cmds.send(cmd) { return false }
+  let _ = self.wake(w)
   true
 }
 
@@ -294,7 +338,7 @@ fn drain_pending_cmds_closed(cmds : Channel[HostCommand]) -> Unit {
     match cmds.try_recv() {
       Ok(Some(cmd)) =>
       match cmd {
-        HostCommand::DialDirect(_, _, _, r) => r.close()
+        HostCommand::DialDirect(_, _, _, _, _, r) => r.close()
         HostCommand::AttachStream(_, _, _, _, _, _, _, _, r) => r.close()
         HostCommand::DialRelayWs(_, _, _, _, _, _, _, _, _, _, r) => r.close()
         HostCommand::LocalDelta(_, r) => r.close()
@@ -312,6 +356,7 @@ fn drain_pending_cmds_closed(cmds : Channel[HostCommand]) -> Unit {
         HostCommand::QueryReady(r) => r.close()
         HostCommand::QuerySynchronized(_, r) => r.close()
         HostCommand::QueryAuthenticatedCount(r) => r.close()
+        HostCommand::CloseWaitingListener(_, r) => r.close()
         HostCommand::Stop => ()
       }
       _ => break
@@ -327,17 +372,12 @@ pub fn SeepHostHandle::dial_direct(
   port : Int,
   peer_fingerprint : Bytes,
 ) -> Result[Int, RuntimeError] {
-  let reply : Channel[Int] = Channel::new(1)
-  if !self.send_cmd(w, HostCommand::DialDirect(host, port, peer_fingerprint.to_imm(), reply)) {
+  let reply : Channel[Result[Int, RuntimeError]] = Channel::new(1)
+  if !self.send_cmd(w, HostCommand::DialDirect(host, port, peer_fingerprint.to_imm(), DialBudget::new(5000), None, reply)) {
     return Err(RuntimeError::Closed)
   }
   match wait_reply(self.stopped, reply) {
-    Some(id) =>
-    if id > 0 {
-      Ok(id)
-    } else {
-      Err(RuntimeError::Network("direct dial failed or rejected by engine"))
-    }
+    Some(result) => result
     None => Err(RuntimeError::Closed)
   }
 }
@@ -402,8 +442,8 @@ pub fn SeepHostHandle::attach_relay_stream(
   }
 }
 
-///| Dial or listen on a `ws://` or `wss://` blind relay directly on the single-writer host loop
-///| thread (`TCP fd -> outer tls13 -> websocket -> inner seep tls13`, zero helper threads).
+///| Dial or listen on a `ws://` or `wss://` blind relay. DNS and TCP connect run
+///| in a scoped worker. The host thread owns outer TLS, WS Upgrade and Seep.
 pub fn SeepHostHandle::dial_relay_ws(
   self : SeepHostHandle,
   w : World,
@@ -432,7 +472,7 @@ pub fn SeepHostHandle::dial_relay_ws(
     Some(b) => Some(b.to_imm())
     None => None
   }
-  let reply : Channel[Int] = Channel::new(1)
+  let reply : Channel[Result[Int, RuntimeError]] = Channel::new(1)
   if !self.send_cmd(
     w,
     HostCommand::DialRelayWs(
@@ -441,7 +481,7 @@ pub fn SeepHostHandle::dial_relay_ws(
       req.slot.to_imm(),
       match_imm,
       is_mesh,
-      timeout_ms,
+      DialBudget::new(timeout_ms),
       trust_kind,
       trust_bytes,
       trust_name,
@@ -452,12 +492,7 @@ pub fn SeepHostHandle::dial_relay_ws(
     return Err(RuntimeError::Closed)
   }
   match wait_reply(self.stopped, reply) {
-    Some(id) =>
-    if id > 0 {
-      Ok(id)
-    } else {
-      Err(RuntimeError::Network("dial_relay_ws failed or rejected by engine"))
-    }
+    Some(result) => result
     None => Err(RuntimeError::Closed)
   }
 }
@@ -844,11 +879,18 @@ pub fn SeepHostHandle::authenticated_count(self : SeepHostHandle, w : World) -> 
   }
 }
 
+///| Close a stream only while it is still waiting for relay READY.
+pub fn SeepHostHandle::close_waiting_listener(self : SeepHostHandle, w : World, stream_id : Int) -> Bool {
+  let reply : Channel[Bool] = Channel::new(1)
+  if !self.send_cmd(w, HostCommand::CloseWaitingListener(stream_id, reply)) { return false }
+  wait_reply(self.stopped, reply).unwrap_or(false)
+}
+
 ///| Stop the single-writer event loop cleanly.
 pub fn SeepHostHandle::stop(self : SeepHostHandle, w : World) -> Unit {
   if self.stopped.load() == 0 {
     self.cmds.send(HostCommand::Stop)
-    let _ = net::waker_wake(w, self.waker)
+    let _ = self.wake(w)
     self.stopped.store(1)
   }
 }
@@ -883,7 +925,8 @@ pub fn seep_host_prepare(
   seep_host_prepare_with_notif_cap(w, listen_host, listen_port, 4096)
 }
 
-///| Like `seep_host_prepare`, with an explicit bounded `HostNotification` channel capacity (>= 2).
+///| Like `seep_host_prepare`, with a soft capacity (>= 2) for best-effort notifications.
+///| Relay listeners always deliver their close notification.
 pub fn seep_host_prepare_with_notif_cap(
   w : World,
   listen_host : String,
@@ -907,7 +950,7 @@ pub fn seep_host_prepare_with_notif_cap(
     bound_port = tcp_local_port(w, lfd)
   }
   let cmds : Channel[HostCommand] = Channel::new(64)
-  let notifs : Channel[HostNotification] = Channel::new(cap)
+  let notifs : Channel[HostNotification] = Channel::new(0)
   let handle = SeepHostHandle::{
     listen_port: bound_port,
     cmds: cmds,
@@ -915,8 +958,10 @@ pub fn seep_host_prepare_with_notif_cap(
     notif_queued: AtomicInt::new(0),
     notif_cap_limit: cap - 1,
     waker: waker,
+    waker_gate: Mutex::new(true),
     wakeups: AtomicInt::new(0),
     stopped: AtomicInt::new(0),
+    roster_reload_reason: AtomicInt::new(0),
     traffic: Mutex::new(transport_traffic_counters_new()),
   }
   Ok((lfd, waker, cmds, handle))
@@ -937,7 +982,7 @@ pub fn seep_host_abort_prepared(
   if listen_fd >= 0 {
     tcp_close(w, listen_fd)
   }
-  net::waker_close_unattached(w, waker)
+  handle.close_waker(w, None, waker)
 }
 
 ///| Strictly non-blocking notification emit: drops when the bounded channel is full so the
@@ -1032,14 +1077,37 @@ fn host_close_stream(
       tcp_close(w, st.fd)
       fd_to_id.remove(st.fd)
       streams.remove(id)
-      emit_notif(
-        notifs,
-        pstate.notif_queued,
-        pstate.notif_cap_limit,
-        HostNotification::StreamClosed(id, peer_fp),
-      )
+      let event = HostNotification::StreamClosed(id, peer_fp)
+      if st.waiting_ready {
+        let _ = pstate.notif_queued.fetch_add(1)
+        notifs.send(event)
+      } else {
+        emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, event)
+      }
     }
     None => ()
+  }
+}
+
+fn host_send_due_keepalives(
+  w : World, poller : net::Poller, pstate : HostPersistState, notifs : Channel[HostNotification],
+  streams : Map[Int, HostStream], fd_to_id : Map[Int, Int], after : Int64,
+) -> Unit {
+  for id in streams.keys() {
+    match streams.get(id) {
+      Some(st) =>
+      if st.waiting_ready && st.next_keepalive_ms > 0L && after >= st.next_keepalive_ms {
+        let ka = Bytes::new(1)
+        ka[0] = seep::meet_keepalive_byte
+        if !host_queue_payload(st, ka) || host_flush_stream(w, st, pstate.traffic) is net::FlushResult::Error {
+          host_close_stream(w, poller, pstate, notifs, streams, fd_to_id, id)
+        } else {
+          host_update_interest(w, poller, st)
+          st.next_keepalive_ms = after + seep::meet_keepalive_ms
+        }
+      }
+      None => ()
+    }
   }
 }
 
@@ -1271,9 +1339,13 @@ fn host_process_effects(
                 }
                 pending.push(seep::SeepEffect::RosterUpdated(durable.tip()))
               }
-              Err(message) => {
+              Err(reason) => {
+                pstate.roster_reload_reason.store(match reason {
+                  RosterReloadReason::PendingEpochKey => 1
+                  RosterReloadReason::RevisionNotInstalled => 2
+                })
                 pstate.roster_reload_required = true
-                emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::Fault(None, message))
+                emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::Fault(None, reason.message()))
                 return true
               }
             }
@@ -1335,16 +1407,16 @@ fn same_roster_revision(a : seep::SignedRoster, b : seep::SignedRoster) -> Bool 
 
 fn host_install_durable_roster(
   engine : seep::SeepEngine, identity : seep::DeviceIdentity, roster : seep::SignedRoster, now : Int64,
-) -> Result[Array[seep::SeepEffect], String] {
+) -> Result[Array[seep::SeepEffect], RosterReloadReason] {
   let keys = if roster.open_epoch(identity) is Ok(opened) {
     opened
   } else if engine.keys_epoch_id() == roster.epoch_id() {
     engine.epoch_keys()
   } else {
-    return Err("durable roster changed while the local key is pending; reload required")
+    return Err(RosterReloadReason::PendingEpochKey)
   }
   let effects = engine.step(seep::SeepEvent::RosterChanged(roster, keys), now)
-  if !same_roster_revision(engine.roster(), roster) { return Err("durable roster could not be installed; reload required") }
+  if !same_roster_revision(engine.roster(), roster) { return Err(RosterReloadReason::RevisionNotInstalled) }
   Ok(effects)
 }
 
@@ -1727,11 +1799,7 @@ fn fail_host_startup(
   drain_pending_cmds_closed(cmds)
   handle.notifs.close()
   if listen_fd >= 0 { tcp_close(w, listen_fd) }
-  if waker_attached {
-    net::waker_close(w, poller, waker)
-  } else {
-    net::waker_close_unattached(w, waker)
-  }
+  handle.close_waker(w, if waker_attached { Some(poller) } else { None }, waker)
   net::poller_close(w, poller)
 }
 
@@ -1760,6 +1828,256 @@ pub fn run_seep_host_with_config(
   storage : FileStorage,
   cfg : SeepHostConfig,
   membership : HostMembership,
+) -> Unit {
+  let completed : Channel[HostDialResult] = Channel::new(0)
+  scope(w, fn(workers : Scope) {
+    run_seep_host_loop(w, listen_fd, waker, cmds, handle, engine, storage, cfg, membership, workers, completed)
+  })
+  // Workers have exited. A completion published just before stop still owns its socket.
+  drain_host_dial_sockets(w, completed)
+}
+
+fn drain_host_dial_sockets(w : World, completed : Channel[HostDialResult]) -> Unit {
+  while true {
+    let ready : Array[HostDialResult] = []
+    guard completed.try_drain(ready, 32) is Ok(n) && n > 0 else { break }
+    for completion in ready {
+      if completion.result is Ok(socket) { tcp_close(w, socket.fd) }
+    }
+  }
+}
+
+struct HostDialResult {
+  id : Int
+  result : Result[DialSocket, RuntimeError]
+}
+
+struct PendingHostDial {
+  budget : DialBudget
+  mut timed_out : Bool
+  plan : Option[RelayWsPlan]
+  peer : Option[ImmBytes]
+  reply : Channel[Result[Int, RuntimeError]]
+  mut attempt : Option[RelayWsAttempt]
+  mut retry_at : Option[Int64]
+  mut prior_failure : Option[RuntimeError]
+  mut outcome : Option[Result[RelayStream, RuntimeError]]
+}
+
+fn enqueue_host_dial(
+  w : World, handle : SeepHostHandle, completed : Channel[HostDialResult], id : Int, result : Result[DialSocket, RuntimeError],
+) -> Bool {
+  if handle.stopped.load() == 0 && completed.send(HostDialResult::{id: id, result: result}) {
+    return true
+  }
+  if result is Ok(socket) { tcp_close(w, socket.fd) }
+  false
+}
+
+fn publish_host_dial(
+  w : World, handle : SeepHostHandle, completed : Channel[HostDialResult], id : Int, result : Result[DialSocket, RuntimeError],
+) -> Unit {
+  if enqueue_host_dial(w, handle, completed, id, result) {
+    let _ = handle.wake(w)
+  }
+}
+
+fn start_host_relay_connect(
+  w : World, handle : SeepHostHandle, workers : Scope, completed : Channel[HostDialResult],
+  id : Int, plan : RelayWsPlan,
+) -> Unit {
+  let host = plan.host
+  let port = plan.port
+  let family = plan.family
+  let secure = plan.secure
+  let deadline = plan.deadline
+  spawn(workers, fn() {
+    if handle.stopped.load() == 0 {
+      let connected = relay_connect(w, host, port, family, secure, deadline, handle.stopped)
+      publish_host_dial(w, handle, completed, id, connected)
+    }
+  })
+}
+
+// A gate lets the thread test hold a connect at the OS call boundary without
+// depending on routing or on a kernel-specific listen backlog.
+struct DirectDialGate {
+  entered : Channel[Bool]
+  release : Channel[Bool]
+  connect_before_release : Bool
+}
+
+fn host_dial_direct(
+  w : World, host : String, port : Int, budget : DialBudget, gate : Option[DirectDialGate],
+) -> Result[DialSocket, RuntimeError] {
+  let remaining = budget.deadline - monotonic_ms()
+  if remaining <= 0L { return Err(budget.timeout()) }
+  if gate is Some(stall) && !stall.connect_before_release {
+    let _ = stall.entered.send(true)
+    let _ = stall.release.recv_timeout(5000L)
+    return Err(budget.timeout())
+  }
+  let result = dial::tcp_connect_timeout(w, host, port, remaining.to_int())
+  // The test holds a real connected FD in the worker before publication.
+  if gate is Some(stall) {
+    let _ = stall.entered.send(true)
+    let _ = stall.release.recv_timeout(5000L)
+  }
+  match result {
+    Ok(fd) => Ok(DialSocket::{ fd: fd, has_alt_family: false })
+    Err(err) => Err(RuntimeError::Network(
+      "direct dial failed: phase=tcp_connect kind=" + (if err.kind is .TimedOut { "timeout" } else { "connect" }) +
+      " elapsed_ms=" + (monotonic_ms() - budget.started).to_string(),
+    ))
+  }
+}
+
+fn start_host_relay_attempt(w : World, poller : net::Poller, plan : RelayWsPlan, socket : DialSocket) -> Result[RelayWsAttempt, RuntimeError] {
+  let fd = socket.fd
+  let result = net::tcp_set_nonblock_result(w, fd, true)
+  if result.is_err() { return Err(RuntimeError::Network("relay socket could not be made nonblocking")) }
+  let attempt = RelayWsAttempt::new(w, plan, socket)?
+  if !net::poller_add(w, poller, fd, attempt.interest()) {
+    return Err(RuntimeError::Network("relay poller registration failed"))
+  }
+  Ok(attempt)
+}
+
+fn advance_host_relay_attempt(
+  w : World, poller : net::Poller, fd_to_dial : Map[Int, Int],
+  job : PendingHostDial, attempt : RelayWsAttempt, mask : Int,
+) -> Unit {
+  let result = match attempt.advance(w, mask) {
+    Ok(false) =>
+    if net::poller_mod(w, poller, attempt.fd, attempt.interest()) {
+      return
+    } else { Err(RuntimeError::Network("relay poller interest failed")) }
+    Ok(true) => Ok(attempt.stream())
+    Err(RuntimeError::Closed) => Err(RuntimeError::Network("relay read closed: " + attempt.diag.format_context(monotonic_ms())))
+    Err(err) => Err(err)
+  }
+  let _ = net::poller_del(w, poller, attempt.fd)
+  fd_to_dial.remove(attempt.fd)
+  job.attempt = None
+  if result is Err(err) {
+    let retry = relay_retry(attempt.plan, attempt, err, monotonic_ms())
+    tcp_close(w, attempt.fd)
+    if retry is Some(_) {
+      job.prior_failure = relay_retry_prior(attempt, err, job.prior_failure)
+      job.retry_at = retry
+      return
+    }
+  }
+  job.outcome = Some(result)
+}
+
+fn host_install_dial(
+  w : World,
+  poller : net::Poller,
+  engine : seep::SeepEngine,
+  storage : FileStorage,
+  pstate : HostPersistState,
+  streams : Map[Int, HostStream],
+  fd_to_id : Map[Int, Int],
+  auth_count : Array[Int],
+  notifs : Channel[HostNotification],
+  id : Int,
+  is_relay : Bool,
+  peer_opt : Option[ImmBytes],
+  rstream : RelayStream,
+) -> Result[Int, RuntimeError] {
+  let ev_now = monotonic_ms()
+  record_transport_sent(pstate.traffic, true, rstream.wire_sent_bytes)
+  record_transport_received(pstate.traffic, true, rstream.wire_received_bytes)
+  let cfd = rstream.fd
+  if net::tcp_set_nonblock_result(w, cfd, true).is_err() || !net::poller_add(w, poller, cfd, net::EV_READ) {
+    rstream.close(w)
+    return Err(RuntimeError::Network("dialed stream could not be registered or was rejected"))
+  } else {
+    let peer_bytes = match peer_opt {
+      Some(p) => Some(p.to_bytes())
+      None => None
+    }
+    let ws_dec = match rstream.ws_decoder {
+      Some(d) => d
+      None => websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes)
+    }
+    let st = HostStream::{
+      id: id,
+      fd: cfd,
+      is_ws: rstream.is_ws,
+      is_relay: is_relay,
+      outer_tls: rstream.outer_tls,
+      ws_decoder: ws_dec,
+      wq: net::write_queue_new(),
+      waiting_ready: rstream.waiting_ready,
+      next_keepalive_ms: if rstream.waiting_ready { ev_now + seep::meet_keepalive_ms } else { 0L },
+      expected_peer: peer_bytes,
+      authenticated_peer: None,
+      was_synchronized: false,
+      reported_control: false,
+    }
+    streams.set(id, st)
+    fd_to_id.set(cfd, id)
+    let mut rejected = false
+    if !rstream.waiting_ready {
+      match generate_connection_entropy() {
+        Ok(ent) => {
+          let ev = match peer_bytes {
+            Some(fp) => seep::SeepEvent::Dialed(id, fp, ent)
+            None => seep::SeepEvent::Accepted(id, ent)
+          }
+          let effs = engine.step(ev, ev_now)
+          let fault = host_process_effects(
+            w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs, effs, ev_now,
+          )
+          if fault || streams.get(id).is_none() {
+            rejected = true
+          }
+        }
+        Err(_) => rejected = true
+      }
+    }
+    if rejected {
+      host_close_stream(w, poller, pstate, notifs, streams, fd_to_id, id)
+      return Err(RuntimeError::Network("dialed stream could not be registered or was rejected"))
+    } else {
+      if rstream.initial_data.length() > 0 && streams.get(id).is_some() {
+        host_feed_app_bytes(
+          w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs,
+          st, rstream.initial_data, ev_now,
+        )
+      }
+      if st.is_ws && rstream.raw_ws_tail.length() > 0 && streams.get(id).is_some() {
+        st.ws_decoder.feed(rstream.raw_ws_tail)
+      }
+      if st.is_ws && st.ws_decoder.buffered_len() > 0 && streams.get(id).is_some() {
+        host_drain_ws_decoder(
+          w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, notifs,
+          st, ev_now,
+        )
+      }
+      if streams.get(id).is_none() {
+        return Err(RuntimeError::Network("dialed stream could not be registered or was rejected"))
+      } else {
+        return Ok(id)
+      }
+    }
+  }
+}
+
+fn run_seep_host_loop(
+  w : World,
+  listen_fd : Int,
+  waker : net::WakeHandle,
+  cmds : Channel[HostCommand],
+  handle : SeepHostHandle,
+  engine : seep::SeepEngine,
+  storage : FileStorage,
+  cfg : SeepHostConfig,
+  membership : HostMembership,
+  workers : Scope,
+  completed : Channel[HostDialResult],
 ) -> Unit {
   let poller = match net::poller_new(w) {
     Ok(p) => p
@@ -1793,6 +2111,7 @@ pub fn run_seep_host_with_config(
     last_committed_delta_seq: init_max_seq_opt,
     persist_blocked: false,
     roster_reload_required: false,
+    roster_reload_reason: handle.roster_reload_reason,
     compact_delta_limit: cfg.compact_delta_limit,
     compact_byte_limit: cfg.compact_byte_limit,
     notif_queued: handle.notif_queued,
@@ -1803,6 +2122,10 @@ pub fn run_seep_host_with_config(
   // Membership duties for the roster the engine starts with (KeyShare, notices).
   let _ = host_process_effects(w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, [], monotonic_ms())
   let mut next_stream_id = 1
+  let pending : Map[Int, PendingHostDial] = Map::new()
+  let fd_to_dial : Map[Int, Int] = Map::new()
+  let mut direct_dials = 0
+  let mut relay_dials = 0
   let waker_fd_num = net::waker_fd(waker)
   let mut running = true
 
@@ -1821,6 +2144,15 @@ pub fn run_seep_host_with_config(
         None => ()
       }
     }
+    for id in pending.keys() {
+      if pending.get(id) is Some(job) && !job.timed_out {
+        let at = match job.attempt {
+          Some(attempt) => attempt.deadline()
+          None => job.retry_at.unwrap_or(job.budget.deadline)
+        }
+        nearest = Some(match nearest { Some(old) => if at < old { at } else { old }; None => at })
+      }
+    }
     let timeout_ms = match nearest {
       None => -1 // Zero idle timer wakeups: block indefinitely until OS event or waker!
       Some(dl) => {
@@ -1836,7 +2168,6 @@ pub fn run_seep_host_with_config(
     }
     let wr = net::poller_wait_result(w, poller, timeout_ms)
     handle.wakeups.fetch_add(1)
-    let ev_now = monotonic_ms()
 
     match wr {
       net::WaitResult::Error => break
@@ -1844,63 +2175,42 @@ pub fn run_seep_host_with_config(
       net::WaitResult::Ready(n) => {
         let mut idx = 0
         while idx < n && running && !pstate.roster_reload_required {
+          let ev_now = monotonic_ms()
           let fd = poller.fds[idx]
           let mask = poller.events[idx]
           if fd == waker_fd_num {
             let _ = net::waker_drain(w, waker)
-            while running && !pstate.roster_reload_required {
+            let mut processed = 0
+            while running && !pstate.roster_reload_required && processed < 64 {
+              processed = processed + 1
+              let ev_now = monotonic_ms()
               match cmds.try_recv() {
                 Ok(Some(cmd)) =>
                 match cmd {
                   HostCommand::Stop => running = false
-                  HostCommand::DialDirect(host, port, peer_imm, reply) => {
-                    match dial::tcp_connect_timeout(w, host, port, 5000) {
-                      Ok(cfd) => {
-                        let _ = tcp_set_nonblock(w, cfd, true)
-                        if !net::poller_add(w, poller, cfd, net::EV_READ) {
-                          tcp_close(w, cfd)
-                          reply.send(-1)
-                        } else {
-                          let id = next_stream_id
-                          next_stream_id = next_stream_id + 1
-                          let st = HostStream::{
-                            id: id,
-                            fd: cfd,
-                            is_ws: false,
-                            is_relay: false,
-                            outer_tls: None,
-                            ws_decoder: websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes),
-                            wq: net::write_queue_new(),
-                            waiting_ready: false,
-                            next_keepalive_ms: 0L,
-                            expected_peer: Some(peer_imm.to_bytes()),
-                            authenticated_peer: None,
-                            was_synchronized: false,
-                            reported_control: false,
-                          }
-                          streams.set(id, st)
-                          fd_to_id.set(cfd, id)
-                          match generate_connection_entropy() {
-                            Ok(ent) => {
-                              let effs = engine.step(seep::SeepEvent::Dialed(id, peer_imm.to_bytes(), ent), ev_now)
-                              let fault = host_process_effects(
-                                w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
-                              )
-                              if fault || streams.get(id).is_none() {
-                                host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
-                                reply.send(-1)
-                              } else {
-                                reply.send(id)
-                              }
-                            }
-                            Err(_) => {
-                              host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
-                              reply.send(-1)
-                            }
-                          }
+                  HostCommand::CloseWaitingListener(id, reply) => {
+                    let waiting = match streams.get(id) { Some(st) => st.waiting_ready; None => false }
+                    if waiting { host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id) }
+                    let _ = reply.send(waiting)
+                  }
+                  HostCommand::DialDirect(host, port, peer_imm, budget, gate, reply) => {
+                    if ev_now >= budget.deadline {
+                      reply.send(Err(budget.timeout()))
+                    } else if direct_dials >= 16 {
+                      reply.send(Err(RuntimeError::Network("direct dial capacity reached")))
+                    } else {
+                      let id = next_stream_id
+                      next_stream_id = next_stream_id + 1
+                      direct_dials = direct_dials + 1
+                      pending.set(id, PendingHostDial::{
+                        budget: budget,
+                        timed_out: false, plan: None, peer: Some(peer_imm), reply: reply, attempt: None, retry_at: None, prior_failure: None, outcome: None,
+                      })
+                      spawn(workers, fn() {
+                        if handle.stopped.load() == 0 {
+                          publish_host_dial(w, handle, completed, id, host_dial_direct(w, host, port, budget, gate))
                         }
-                      }
-                      Err(_) => reply.send(-1)
+                      })
                     }
                   }
                   HostCommand::AttachStream(
@@ -1996,115 +2306,48 @@ pub fn run_seep_host_with_config(
                     slot_imm,
                     match_imm,
                     is_mesh,
-                    timeout_ms,
+                    budget,
                     trust_kind,
                     trust_bytes,
                     trust_name,
                     peer_opt,
                     reply,
                   ) => {
-                    let role = if is_listen { seep::MeetRole::Listen } else { seep::MeetRole::Dial }
-                    let matching = match match_imm {
-                      Some(m) => Some(m.to_bytes())
-                      None => None
-                    }
-                    let slot_kind = if is_mesh { MeetSlotKind::MeshInbox } else { MeetSlotKind::PairingSlot }
-                    let trust = if trust_kind == 1 {
-                      match trust_bytes {
-                        Some(b) => WssTrustMode::SingleCaDer(b.to_bytes())
-                        None => WssTrustMode::WebPki
-                      }
-                    } else if trust_kind == 2 {
-                      match trust_bytes {
-                        Some(b) => WssTrustMode::PinnedLeafSha256(b.to_bytes(), trust_name)
-                        None => WssTrustMode::WebPki
-                      }
+                    if ev_now >= budget.deadline {
+                      reply.send(Err(budget.timeout()))
+                    } else if relay_dials >= 16 {
+                      reply.send(Err(RuntimeError::Network("relay dial capacity reached")))
                     } else {
-                      WssTrustMode::WebPki
-                    }
-                    let mreq = seep::MeetRequest::{ role: role, slot: slot_imm.to_bytes(), mac: matching }
-                    match dial_meet_ws_with_tls(w, relay_url, mreq, slot_kind, timeout_ms, trust) {
-                      Err(_) => reply.send(-1)
-                      Ok(rstream) => {
-                        record_transport_sent(handle.traffic, true, rstream.wire_sent_bytes)
-                        record_transport_received(handle.traffic, true, rstream.wire_received_bytes)
-                        let cfd = rstream.fd
-                        let _ = tcp_set_nonblock(w, cfd, true)
-                        if !net::poller_add(w, poller, cfd, net::EV_READ) {
-                          rstream.close(w)
-                          reply.send(-1)
-                        } else {
+                      let role = if is_listen { seep::MeetRole::Listen } else { seep::MeetRole::Dial }
+                      let matching = match match_imm {
+                        Some(m) => Some(m.to_bytes())
+                        None => None
+                      }
+                      let slot_kind = if is_mesh { MeetSlotKind::MeshInbox } else { MeetSlotKind::PairingSlot }
+                      let trust = if trust_kind == 1 {
+                        match trust_bytes {
+                          Some(b) => WssTrustMode::SingleCaDer(b.to_bytes())
+                          None => WssTrustMode::WebPki
+                        }
+                      } else if trust_kind == 2 {
+                        match trust_bytes {
+                          Some(b) => WssTrustMode::PinnedLeafSha256(b.to_bytes(), trust_name)
+                          None => WssTrustMode::WebPki
+                        }
+                      } else {
+                        WssTrustMode::WebPki
+                      }
+                      let mreq = seep::MeetRequest::{ role: role, slot: slot_imm.to_bytes(), mac: matching }
+                      match relay_ws_plan(relay_url, mreq, slot_kind, budget, trust) {
+                        Err(err) => { let _ = reply.send(Err(err)) }
+                        Ok(plan) => {
                           let id = next_stream_id
                           next_stream_id = next_stream_id + 1
-                          let peer_bytes = match peer_opt {
-                            Some(p) => Some(p.to_bytes())
-                            None => None
-                          }
-                          let ws_dec = match rstream.ws_decoder {
-                            Some(d) => d
-                            None => websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes)
-                          }
-                          let st = HostStream::{
-                            id: id,
-                            fd: cfd,
-                            is_ws: rstream.is_ws,
-                            is_relay: true,
-                            outer_tls: rstream.outer_tls,
-                            ws_decoder: ws_dec,
-                            wq: net::write_queue_new(),
-                            waiting_ready: rstream.waiting_ready,
-                            next_keepalive_ms: if rstream.waiting_ready { ev_now + seep::meet_keepalive_ms } else { 0L },
-                            expected_peer: peer_bytes,
-                            authenticated_peer: None,
-                            was_synchronized: false,
-                            reported_control: false,
-                          }
-                          streams.set(id, st)
-                          fd_to_id.set(cfd, id)
-                          let mut rejected = false
-                          if !rstream.waiting_ready {
-                            match generate_connection_entropy() {
-                              Ok(ent) => {
-                                let ev = match peer_bytes {
-                                  Some(fp) => seep::SeepEvent::Dialed(id, fp, ent)
-                                  None => seep::SeepEvent::Accepted(id, ent)
-                                }
-                                let effs = engine.step(ev, ev_now)
-                                let fault = host_process_effects(
-                                  w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs, effs, ev_now,
-                                )
-                                if fault || streams.get(id).is_none() {
-                                  rejected = true
-                                }
-                              }
-                              Err(_) => rejected = true
-                            }
-                          }
-                          if rejected {
-                            host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
-                            reply.send(-1)
-                          } else {
-                            if rstream.initial_data.length() > 0 && streams.get(id).is_some() {
-                              host_feed_app_bytes(
-                                w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
-                                st, rstream.initial_data, ev_now,
-                              )
-                            }
-                            if st.is_ws && rstream.raw_ws_tail.length() > 0 && streams.get(id).is_some() {
-                              st.ws_decoder.feed(rstream.raw_ws_tail)
-                            }
-                            if st.is_ws && st.ws_decoder.buffered_len() > 0 && streams.get(id).is_some() {
-                              host_drain_ws_decoder(
-                                w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
-                                st, ev_now,
-                              )
-                            }
-                            if streams.get(id).is_none() {
-                              reply.send(-1)
-                            } else {
-                              reply.send(id)
-                            }
-                          }
+                          relay_dials = relay_dials + 1
+                          pending.set(id, PendingHostDial::{
+                            budget: budget, timed_out: false, plan: Some(plan), peer: peer_opt, reply: reply, attempt: None, retry_at: None, prior_failure: None, outcome: None,
+                          })
+                          start_host_relay_connect(w, handle, workers, completed, id, plan)
                         }
                       }
                     }
@@ -2292,6 +2535,11 @@ pub fn run_seep_host_with_config(
                 _ => break
               }
             }
+            if processed == 64 { let _ = handle.wake(w) }
+          } else if fd_to_dial.get(fd) is Some(id) {
+            if pending.get(id) is Some(job) && job.attempt is Some(attempt) {
+              advance_host_relay_attempt(w, poller, fd_to_dial, job, attempt, mask)
+            }
           } else if listen_fd >= 0 && fd == listen_fd {
             while true {
               match net::tcp_accept_nb_result(w, listen_fd) {
@@ -2441,6 +2689,81 @@ pub fn run_seep_host_with_config(
       }
     }
 
+    let ready : Array[HostDialResult] = []
+    let _ = completed.try_drain(ready, 32)
+    for completion in ready {
+      if running && !pstate.roster_reload_required && handle.stopped.load() == 0 && pending.get(completion.id) is Some(job) {
+        if job.timed_out || monotonic_ms() >= job.budget.deadline {
+          if completion.result is Ok(socket) { tcp_close(w, socket.fd) }
+          if !job.timed_out { let _ = job.reply.send(Err(job.budget.timeout())) }
+          pending.remove(completion.id)
+          if job.plan.is_some() { relay_dials = relay_dials - 1 } else { direct_dials = direct_dials - 1 }
+          continue
+        }
+        match completion.result {
+          Ok(socket) =>
+          match job.plan {
+            Some(plan) =>
+            match start_host_relay_attempt(w, poller, plan, socket) {
+              Ok(attempt) => {
+                job.attempt = Some(attempt)
+                fd_to_dial.set(socket.fd, completion.id)
+              }
+              Err(err) => { tcp_close(w, socket.fd); job.outcome = Some(Err(err)) }
+            }
+            None => job.outcome = Some(Ok(RelayStream::{
+              fd: socket.fd, is_ws: false, initial_data: Bytes::new(0), raw_ws_tail: Bytes::new(0),
+              outer_tls: None, ws_decoder: None, waiting_ready: false, wire_sent_bytes: 0L, wire_received_bytes: 0L,
+            }))
+          }
+          Err(err) => {
+            let cause = match job.plan {
+              Some(plan) => relay_connect_error(plan, err, job.prior_failure, handle.stopped.load() != 0)
+              None => err
+            }
+            job.outcome = Some(Err(cause))
+          }
+        }
+      } else if completion.result is Ok(socket) {
+        tcp_close(w, socket.fd)
+      }
+    }
+    if running && !pstate.roster_reload_required && handle.stopped.load() == 0 {
+      for id in pending.keys() {
+        if pstate.roster_reload_required || handle.stopped.load() != 0 { break }
+        if pending.get(id) is Some(job) && !job.timed_out {
+          let now = monotonic_ms()
+          if job.attempt.is_none() && job.retry_at.is_none() && job.outcome.is_none() && now >= job.budget.deadline {
+            job.timed_out = true
+            let _ = job.reply.send(Err(job.budget.timeout()))
+            continue
+          }
+          if job.attempt is Some(attempt) && now >= attempt.deadline() {
+            advance_host_relay_attempt(w, poller, fd_to_dial, job, attempt, 0)
+          }
+          if job.retry_at is Some(at) && now >= at && job.plan is Some(plan) {
+            job.retry_at = None
+            if now < job.budget.deadline { start_host_relay_connect(w, handle, workers, completed, id, plan) }
+            else { job.outcome = Some(Err(job.budget.timeout())) }
+          }
+          if job.outcome is Some(result) {
+            pending.remove(id)
+            let is_relay = job.plan.is_some()
+            if is_relay { relay_dials = relay_dials - 1 } else { direct_dials = direct_dials - 1 }
+            match result {
+              Ok(stream) => {
+                let _ = job.reply.send(host_install_dial(
+                  w, poller, engine, storage, pstate, streams, fd_to_id, auth_count, handle.notifs,
+                  id, is_relay, job.peer, stream,
+                ))
+              }
+              Err(err) => { let _ = job.reply.send(Err(err)) }
+            }
+          }
+        }
+      }
+    }
+
     // Always evaluate engine timers & 45s keepalive deadlines on BOTH Ready(n) and Timeout (anti-starvation).
     if running && !pstate.roster_reload_required {
       let after = monotonic_ms()
@@ -2454,26 +2777,22 @@ pub fn run_seep_host_with_config(
         }
         None => ()
       }
-      for id in streams.keys() {
-        match streams.get(id) {
-          Some(st) =>
-          if st.waiting_ready && st.next_keepalive_ms > 0L && after >= st.next_keepalive_ms {
-            let ka = Bytes::new(1)
-            ka[0] = seep::meet_keepalive_byte
-            if host_queue_payload(st, ka) {
-              let _ = host_flush_stream(w, st, handle.traffic)
-              host_update_interest(w, poller, st)
-            }
-            st.next_keepalive_ms = after + seep::meet_keepalive_ms
-          }
-          None => ()
-        }
-      }
+      host_send_due_keepalives(w, poller, pstate, handle.notifs, streams, fd_to_id, after)
     }
   }
 
   handle.stopped.store(1)
   drain_pending_cmds_closed(cmds)
+  for id in pending.keys() {
+    if pending.get(id) is Some(job) {
+      if job.attempt is Some(attempt) {
+        let _ = net::poller_del(w, poller, attempt.fd)
+        tcp_close(w, attempt.fd)
+      }
+      if job.outcome is Some(Ok(stream)) { stream.close(w) }
+      job.reply.close()
+    }
+  }
   for id in streams.keys() {
     host_close_stream(w, poller, pstate, handle.notifs, streams, fd_to_id, id)
   }
@@ -2482,7 +2801,7 @@ pub fn run_seep_host_with_config(
     let _ = net::poller_del(w, poller, listen_fd)
     tcp_close(w, listen_fd)
   }
-  net::waker_close(w, poller, waker)
+  handle.close_waker(w, Some(poller), waker)
   net::poller_close(w, poller)
 }
 

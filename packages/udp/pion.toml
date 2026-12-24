@@ -1,6 +1,6 @@
 [package]
 name = "udp"
-version = "0.1.4"
+version = "0.1.5"
 license = "MIT"
 description = "Cross-platform QUIC-grade non-blocking UDP sockets (ECN, DSCP, GSO/GRO, batched I/O) for Pion"
 

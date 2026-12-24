@@ -983,6 +983,9 @@ pub struct UdpSocket {
 
 /// Binds a UDP socket. `v6only` (IPv6 only): `Some(false)` accepts IPv4 too (dual-stack; bind
 /// `IpAddr::unspecified_v6()`), `Some(true)` restricts to IPv6, `None` keeps the OS default.
+/// On Apple platforms, dual-stack `[::]:0` reserves its ephemeral port with a temporary IPv4
+/// socket held open across the bind to avoid colliding with bound IPv4 UDP ports, falling back
+/// to a direct bind if reservation fails or retries are exhausted.
 pub fn UdpSocket::bind(addr : SocketAddr, v6only? : Bool) -> Result[UdpSocket, UdpError] {
   let mode = match v6only {
     Some(true) => 1

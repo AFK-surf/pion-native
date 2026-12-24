@@ -1200,3 +1200,53 @@ fn udp_waker_is_send(world : World, w : UdpWaker) -> Unit {
     })
   })
 }
+
+test "dual-stack [::]:0 avoids occupied IPv4 UDP ports" {
+  let n_occ = 96
+  let occ : Array[UdpSocket] = []
+  let occupied = Bytes::new(65536)
+  for i in 0..<n_occ {
+    let ip = if i % 2 == 0 { IpAddr::unspecified_v4() } else { IpAddr::localhost_v4() }
+    let s = ok_or_panic(UdpSocket::bind(SocketAddr::new(ip, 0)), "occupy v4")
+    let port = local(s).port
+    expect(port > 0 && port < 65536, "occupied port out of range")
+    occupied[port] = 1.to_byte()
+    occ.push(s)
+  }
+  let sender = bind_v4()
+  let sender_port = local(sender).port
+  occupied[sender_port] = 1.to_byte()
+  let bufs = RecvBuffers::new(1, 64)
+  let payload = text("ds015")
+  for mode in 0..<2 {
+    for i in 0..<128 {
+      let s = if mode == 0 {
+        ok_or_panic(UdpSocket::bind(SocketAddr::new(IpAddr::unspecified_v6(), 0), v6only=false), "bind [::]:0 false")
+      } else {
+        ok_or_panic(UdpSocket::bind(SocketAddr::new(IpAddr::unspecified_v6(), 0)), "bind [::]:0 default")
+      }
+      let port = local(s).port
+      expect(port > 0 && port < 65536, "dual-stack port out of range")
+      let is_v6_only = ok_or_panic(s.only_v6(), "only_v6")
+      if mode == 0 {
+        expect(!is_v6_only, "v6only=false must be dual-stack")
+      }
+      if !is_v6_only {
+        expect(
+          occupied[port] == 0.to_byte(),
+          "dual-stack [::]:0 collided with occupied IPv4 port " + port.to_string() + " (mode=" + mode.to_string() + ")",
+        )
+        if i % 8 == 0 {
+          ok_or_panic(sender.try_send(transmit(SocketAddr::new(IpAddr::localhost_v4(), port), payload)), "send v4")
+          let n = recv_wait(s, bufs)
+          expect(n == 1 && bufs.len(0) == 5 && same_bytes(bufs.data(), 0, payload, 0, 5), "v4 loopback echo")
+        }
+      }
+      close(s)
+    }
+  }
+  close(sender)
+  for i in 0..<occ.length() {
+    close(occ[i])
+  }
+}

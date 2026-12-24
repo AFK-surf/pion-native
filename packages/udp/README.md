@@ -118,7 +118,10 @@ fn serve(a : udp::UdpSocket, b : udp::UdpSocket) -> Result[Unit, udp::UdpError] 
 ```
 
 - `UdpSocket::bind(addr, v6only?)` — `v6only=false` with `IpAddr::unspecified_v6()` gives a
-  dual-stack socket; IPv4 peers are then addressed as `ip.to_ipv6_mapped()`.
+  dual-stack socket; IPv4 peers are then addressed as `ip.to_ipv6_mapped()`. On Apple platforms,
+  dual-stack `[::]:0` reserves its ephemeral port with a temporary IPv4 socket held open across
+  the bind to avoid colliding with bound IPv4 UDP ports, falling back to a direct bind if
+  reservation fails or retries are exhausted.
 - `try_send` reports every error; `send` returns only `WouldBlock` / `BadHandle` / argument
   errors and swallows the rest (UDP is unreliable anyway), as upstream does.
 - `Transmit` borrows `contents[offset, offset + length)` — no payload copy;
@@ -176,11 +179,11 @@ fn serve(a : udp::UdpSocket, b : udp::UdpSocket) -> Result[Unit, udp::UdpError] 
   invalid input, table limits, wake before an unlimited wait, one OS poll for a 200 ms idle wait,
   fair turns with room for one event, wake signals that are refused once, for good or lost,
   socket and poller closes ending an unlimited wait, edits during a wait, one socket in several
-  pollers, and a wait / wake / modify / close stress. 42 tests on macOS, 39 on Linux
-  (three are Apple-only). Windows CI runs the 13 poller tests.
+  pollers, and a wait / wake / modify / close stress. 46 tests on macOS, 39 on Linux
+  (seven are Apple-only). Windows CI runs the 13 poller tests.
   Green under `-O2 -Wall -Wextra -Werror`, ASan + UBSan and TSan on macOS arm64 and Linux x86_64;
   compiles warning-free for iOS, Android (NDK r27), FreeBSD, NetBSD, OpenBSD and Windows (MinGW).
-- `udp_test.pion` (33 tests): the same suite through the Pion API plus address parsing /
+- `udp_test.pion` (34 tests): the same suite through the Pion API plus address parsing /
   formatting, the allocation-free `*_status` API, compile-time `UdpSocket: Send` and `UdpWaker: Send` checks
   (`pionc test` type-checks a `scope` / `spawn` helper) and the `meta` memo: every field of the
   record changed one at a time against a fresh decode (length, stride, source family / address /

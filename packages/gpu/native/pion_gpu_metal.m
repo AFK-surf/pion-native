@@ -1108,6 +1108,23 @@ static NSString *msl_string(const pgb_pipeline_desc *pd, char **err) {
 static id<MTLLibrary> compile_library(PGDevice *d, NSString *src, char **err) {
   NSError *e = nil;
   PG_COUNT_COMPILE();
+  /* Pre-compiled Metal AIR metallib container: `//PION_METALLIB_V1:<base64>` */
+  if ([src hasPrefix:@"//PION_METALLIB_V1:"]) {
+    NSString *b64 = [[src substringFromIndex:19]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSData *raw = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+    if (!raw || raw.length < 4 || memcmp(raw.bytes, "MTLB", 4) != 0) {
+      pgb_set_err(err, "msl: invalid precompiled metallib payload");
+      return nil;
+    }
+    dispatch_data_t dd = dispatch_data_create(raw.bytes, raw.length, nil,
+                                              DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    id<MTLLibrary> lib = [d->dev newLibraryWithData:dd error:&e];
+    if (!lib) {
+      set_err_ns(err, "msl metallib", e);
+    }
+    return lib;
+  }
   id<MTLLibrary> lib = [d->dev newLibraryWithSource:src options:nil error:&e];
   if (!lib) {
     set_err_ns(err, "msl", e);

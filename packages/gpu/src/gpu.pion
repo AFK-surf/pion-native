@@ -1354,35 +1354,37 @@ pub fn Device::read_rgba16f(self : Device, target : RenderTarget) -> Result[Byte
     return Err(GpuError::InvalidArgument("render target too large to read back as Rgba16Float bytes"))
   }
   let out = Bytes::new(w * h * 8)
+  self.read_rgba16f_into(target, out)?
+  Ok(out)
+}
+
+/// `read_rgba16f` into the first `width * height * 8` bytes of `out`, whose other bytes stay as they
+/// are. A shorter `out` is refused with `InvalidArgument`, before anything is written.
+pub fn Device::read_rgba16f_into(self : Device, target : RenderTarget, out : Bytes) -> Result[Unit, GpuError] {
   let cell = unsafe { ptr_alloc(8L) }
   let rc = unsafe { pion_gpu_read_rgba16f(self.handle, target.handle, bytes_data_ptr(out), out.length().to_int64(), cell) }
   let _ = out.length()
-  match (unsafe { status_unit(rc, cell) }) {
-    Ok(_) => Ok(out)
-    Err(e) => Err(e)
-  }
+  unsafe { status_unit(rc, cell) }
 }
 
 /// The target's color as `width * height * 4` bytes: rows top to bottom (row 0 is the top of
 /// the image), each pixel R, G, B, A. `Rgba8Unorm` / `Rgba8UnormSrgb` targets only (sRGB data
 /// is returned encoded, as stored).
 pub fn Device::read_rgba8(self : Device, target : RenderTarget) -> Result[Bytes, GpuError] {
-  let size = unsafe { ptr_alloc(16L) }
-  let rc = unsafe { pion_gpu_rt_size(self.handle, target.handle, size) }
-  let w = unsafe { ptr_read_i64(size, 0L) }.to_int()
-  let h = unsafe { ptr_read_i64(size, 8L) }.to_int()
-  unsafe { ptr_free(size) }
-  if rc != 0 {
-    return Err(error_from(rc, ""))
-  }
+  let (w, h) = target_size(self, target)?
   let out = Bytes::new(w * h * 4)
+  self.read_rgba8_into(target, out)?
+  Ok(out)
+}
+
+/// `read_rgba8` into the first `width * height * 4` bytes of `out`, whose other bytes stay as they
+/// are, so that one buffer serves frame after frame. A shorter `out` is refused with
+/// `InvalidArgument`, before anything is written.
+pub fn Device::read_rgba8_into(self : Device, target : RenderTarget, out : Bytes) -> Result[Unit, GpuError] {
   let cell = unsafe { ptr_alloc(8L) }
-  let rc2 = unsafe { pion_gpu_read_rgba8(self.handle, target.handle, bytes_data_ptr(out), out.length().to_int64(), cell) }
+  let rc = unsafe { pion_gpu_read_rgba8(self.handle, target.handle, bytes_data_ptr(out), out.length().to_int64(), cell) }
   let _ = out.length()
-  match (unsafe { status_unit(rc2, cell) }) {
-    Ok(_) => Ok(out)
-    Err(e) => Err(e)
-  }
+  unsafe { status_unit(rc, cell) }
 }
 
 /// Returns the static read-only `pion_gpu_host_api` v1 function table (`native/pion_gpu_host.h`)

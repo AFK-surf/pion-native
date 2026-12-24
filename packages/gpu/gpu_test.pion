@@ -319,6 +319,7 @@ test "lifecycle_and_closed_handles" {
   expect_invalid_handle(dev.create_texture_2d(1, 1, TextureFormat::Rgba8Unorm, false, Bytes::new(0)), "texture after close")
   expect_invalid_handle(dev.render_target_texture(rt), "rt texture after close")
   expect_invalid_handle(dev.read_rgba8(rt), "read after close")
+  expect_invalid_handle(dev.read_rgba8_into(rt, Bytes::new(4)), "read into after close")
   expect_invalid_handle(dev.create_pipeline(color_desc(true, 1, no_depth(), no_blend())), "pipeline after close")
   let d = draw(pipe, vb, 3)
   expect_invalid_handle(dev.render_pass(rt, full_pass(None, None), [d]), "pass after close")
@@ -392,6 +393,17 @@ test "triangles_rgba_order_and_top_left_origin" {
   let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(v)), "vb")
   ok_or_panic(dev.render_pass(rt, full_pass(Some((0.0, 0.0, 0.0, 1.0)), None), [draw(pipe, vb, 18)]), "pass")
   let px = ok_or_panic(dev.read_rgba8(rt), "read")
+  // Into a buffer of the caller: the same bytes, none past them, and nothing at all when it is short.
+  let need = SIZE * SIZE * 4
+  let room = Bytes::new(need + 3)
+  for i in 0..<room.length() { room[i] = 171.to_byte() }
+  ok_or_panic(dev.read_rgba8_into(rt, room), "read into")
+  expect(room.slice(0, need) == px, "read_rgba8_into gives what read_rgba8 does")
+  for i in need..<room.length() { expect(room[i].to_int() == 171, "a byte past the pixels") }
+  let short = Bytes::new(need - 1)
+  expect_invalid_argument(dev.read_rgba8_into(rt, short), "short buffer")
+  expect(short == Bytes::new(need - 1), "a short buffer is left alone")
+  expect_invalid_argument(dev.read_rgba8_into(rt, Bytes::new(0)), "empty buffer")
   expect_pixel(px, 0, 0, 0, 0, 255, 255, 0, "top-left blue")
   expect_pixel(px, SIZE - 1, 0, 255, 0, 0, 255, 0, "top-right red")
   expect_pixel(px, 0, SIZE - 1, 0, 255, 0, 255, 0, "bottom-left green")
@@ -960,6 +972,11 @@ test "hdr_rgba16f_readback" {
   ok_or_panic(dev.render_pass(rtf, full_pass(Some((0.25, 0.0, 0.0, 1.0)), None), [draw(pipe, vb, 6)]), "hdr pass")
   let px = ok_or_panic(dev.read_rgba16f(rtf), "read_rgba16f")
   expect(px.length() == SIZE * SIZE * 8, "8 bytes per pixel")
+  let room = Bytes::new(px.length() + 1)
+  room[px.length()] = 171.to_byte()
+  ok_or_panic(dev.read_rgba16f_into(rtf, room), "read_rgba16f_into")
+  expect(room.slice(0, px.length()) == px && room[px.length()].to_int() == 171, "read_rgba16f_into gives what read_rgba16f does")
+  expect_invalid_argument(dev.read_rgba16f_into(rtf, Bytes::new(px.length() - 1)), "short float buffer")
   let top = (2 * SIZE + 3) * 8
   let bottom = ((SIZE - 2) * SIZE + 3) * 8
   expect(half_at(px, top) == 16384, "2.0") // 0x4000

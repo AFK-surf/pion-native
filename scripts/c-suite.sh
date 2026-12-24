@@ -18,7 +18,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-PKGS=${*:-"sqlite udp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu sysproxy"}
+PKGS=${*:-"sqlite udp tcp netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu sysproxy"}
 
 trap 'wait; rm -rf "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -169,6 +169,7 @@ defs_for() {
     fs_ops) echo "-DPION_FS_OPS_TESTING" ;;
     gpu) echo "-DPION_GPU_TESTING" ;;
     netwatch) echo "-DPION_NETWATCH_TESTING" ;;
+    tcp) echo "-DPION_TCP_TESTING" ;;
     udp) echo "-DPION_UDP_TESTING" ;;
     win_ops) echo "-DPION_WIN_OPS_TESTING" ;;
   esac
@@ -399,7 +400,7 @@ ios_sdk_compile() {
   fi
   for pkg in $PKGS; do
     case "$pkg" in
-      fs_ops|audio_loopback|keyring|netwatch|sqlite|udp|win_ops|gpu|sysproxy)
+      fs_ops|audio_loopback|keyring|netwatch|sqlite|tcp|udp|win_ops|gpu|sysproxy)
         ios_source "$pkg" "$ROOT/packages/$pkg/native/pion_$pkg.c" -std=c11 ;;
     esac
   done

@@ -1,2 +1,2 @@
 [workspace]
-members = ["packages/sqlite", "packages/udp", "packages/netwatch", "packages/fs_ops", "packages/opus", "packages/keyring", "packages/audio_loopback", "packages/zstd", "packages/win_ops", "packages/gpu", "packages/seep_runtime", "packages/sysproxy", "packages/seep_fs_host", "packages/seep_p2p"]
+members = ["packages/sqlite", "packages/udp", "packages/tcp", "packages/netwatch", "packages/fs_ops", "packages/opus", "packages/keyring", "packages/audio_loopback", "packages/zstd", "packages/win_ops", "packages/gpu", "packages/seep_runtime", "packages/sysproxy", "packages/seep_fs_host", "packages/seep_p2p"]

@@ -1,0 +1,27 @@
+[package]
+name = "tcp"
+version = "0.1.0"
+license = "MIT"
+description = "Cross-platform non-blocking TCP client streams (staggered IPv4/IPv6 dials, cancellable lookups, poller) for Pion"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_tcp.c"]
+libs = ["pthread"]
+
+[link.android]
+c_sources = ["native/pion_tcp.c"]
+
+[link.macos]
+c_sources = ["native/pion_tcp.c"]
+
+[link.ios]
+c_sources = ["native/pion_tcp.c"]
+
+[link.windows]
+c_sources = ["native/pion_tcp.c"]
+libs = ["ws2_32"]
+
+[link.test]
+c_sources = ["native/test_server.c"]

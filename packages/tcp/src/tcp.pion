@@ -1,0 +1,626 @@
+// Cross-platform non-blocking TCP client streams for Pion: background dials (RFC 8305 staggered
+// attempts) and name lookups that can be cancelled at any time, streams that never block, and a poller
+// that waits on many streams and a cross-thread wake at once, through the generation-checked C handle
+// table in `native/pion_tcp.c`. Every handle is `priv`: callers can neither forge nor read one, and
+// every use after `close` returns `TcpError::BadHandle`.
+
+extern "C" fn pion_tcpio_read(stream : Int64, buf : Ptr, buf_len : Int64, off : Int64, len : Int64) -> Int64
+extern "C" fn pion_tcpio_write(stream : Int64, buf : Ptr, buf_len : Int64, off : Int64, len : Int64) -> Int64
+extern "C" fn pion_tcpio_addrs(stream : Int64, out : Ptr) -> Int
+extern "C" fn pion_tcpio_local_addr_gone(stream : Int64) -> Int
+extern "C" fn pion_tcpio_close(stream : Int64) -> Int
+extern "C" fn pion_tcpio_dial(host : Ptr, host_len : Int64, port : Int, timeout_ms : Int, waker : Int64) -> Int64
+extern "C" fn pion_tcpio_lookup(host : Ptr, host_len : Int64, timeout_ms : Int, waker : Int64) -> Int64
+extern "C" fn pion_tcpio_dial_take(dial : Int64) -> Int64
+extern "C" fn pion_tcpio_lookup_take(lookup : Int64, out : Ptr) -> Int
+extern "C" fn pion_tcpio_dial_close(dial : Int64) -> Int
+extern "C" fn pion_tcpio_lookup_close(lookup : Int64) -> Int
+extern "C" fn pion_tcpio_poller_open() -> Int64
+extern "C" fn pion_tcpio_poller_add(poller : Int64, stream : Int64, token : Int, events : Int) -> Int
+extern "C" fn pion_tcpio_poller_modify(poller : Int64, stream : Int64, events : Int) -> Int
+extern "C" fn pion_tcpio_poller_remove(poller : Int64, stream : Int64) -> Int
+extern "C" fn pion_tcpio_poller_wait(poller : Int64, out_events : Ptr, max_events : Int, timeout_ms : Int) -> Int
+extern "C" fn pion_tcpio_poller_wait_us(poller : Int64, out_events : Ptr, max_events : Int, timeout_us : Int64) -> Int
+extern "C" fn pion_tcpio_poller_wake(poller : Int64) -> Int
+extern "C" fn pion_tcpio_poller_close(poller : Int64) -> Int
+extern "C" fn pion_tcpio_monotonic_ns() -> Int64
+extern "C" fn pion_tcpio_strerror(code : Int, out_len : Ptr) -> Ptr
+extern "C" fn pion_tcpio_free(ptr : Ptr) -> Unit
+
+/// Status the allocation-free `*_status` methods return when the operation would block.
+pub let STATUS_WOULD_BLOCK : Int = -1
+
+/// Dials and lookups that can run at once in the process. One that was closed counts until its thread
+/// has ended, which the system resolver can hold up.
+pub let MAX_DIALS : Int = 32
+
+let E_WOULD_BLOCK : Int = -1
+let E_BAD_HANDLE : Int = -2
+let E_INVALID_INPUT : Int = -3
+let E_NOMEM : Int = -4
+let E_TABLE_FULL : Int = -5
+let E_TOO_MANY : Int = -6
+let E_NAME_NOT_FOUND : Int = -7
+let E_RESOLVE_FAILED : Int = -8
+let E_TIMED_OUT : Int = -9
+let E_OS_BASE : Int = -1000
+
+let ADDR_SIZE : Int = 32
+let MAX_ADDRS : Int = 64
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// A TCP operation failure. `Os(code)` carries the raw `errno` (Windows: WSA error code).
+#derive(Eq)
+pub enum TcpError {
+  WouldBlock
+  BadHandle
+  InvalidInput
+  NoMemory
+  TableFull
+  /// `MAX_DIALS` dials and lookups are running already.
+  TooManyDials
+  NameNotFound
+  /// The resolver failed, perhaps for a time only.
+  ResolveFailed
+  /// The time limit of a dial or lookup passed.
+  TimedOut
+  Os(Int)
+}
+
+fn error_from_status(rc : Int) -> TcpError {
+  if rc == E_WOULD_BLOCK {
+    TcpError::WouldBlock
+  } else if rc == E_BAD_HANDLE {
+    TcpError::BadHandle
+  } else if rc == E_INVALID_INPUT {
+    TcpError::InvalidInput
+  } else if rc == E_NOMEM {
+    TcpError::NoMemory
+  } else if rc == E_TABLE_FULL {
+    TcpError::TableFull
+  } else if rc == E_TOO_MANY {
+    TcpError::TooManyDials
+  } else if rc == E_NAME_NOT_FOUND {
+    TcpError::NameNotFound
+  } else if rc == E_RESOLVE_FAILED {
+    TcpError::ResolveFailed
+  } else if rc == E_TIMED_OUT {
+    TcpError::TimedOut
+  } else {
+    TcpError::Os(E_OS_BASE - rc)
+  }
+}
+
+/// Decodes a negative status returned by the `*_status` methods (`None` for success values).
+pub fn TcpError::from_status(rc : Int) -> Option[TcpError] {
+  if rc >= 0 {
+    None
+  } else {
+    Some(error_from_status(rc))
+  }
+}
+
+/// The native status code of this error (stable across platforms except `Os`).
+pub fn TcpError::status(self : TcpError) -> Int {
+  match self {
+    WouldBlock => E_WOULD_BLOCK
+    BadHandle => E_BAD_HANDLE
+    InvalidInput => E_INVALID_INPUT
+    NoMemory => E_NOMEM
+    TableFull => E_TABLE_FULL
+    TooManyDials => E_TOO_MANY
+    NameNotFound => E_NAME_NOT_FOUND
+    ResolveFailed => E_RESOLVE_FAILED
+    TimedOut => E_TIMED_OUT
+    Os(code) => E_OS_BASE - code
+  }
+}
+
+/// `true` for `WouldBlock`: wait on a `TcpPoller` and retry.
+pub fn TcpError::is_would_block(self : TcpError) -> Bool {
+  match self {
+    WouldBlock => true
+    _ => false
+  }
+}
+
+/// The raw OS error code, if this is an OS error.
+pub fn TcpError::os_code(self : TcpError) -> Option[Int] {
+  match self {
+    Os(code) => Some(code)
+    _ => None
+  }
+}
+
+/// Human-readable description (OS errors include the system message).
+pub fn TcpError::message(self : TcpError) -> String {
+  let out_len = ptr_alloc(8L)
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = pion_tcpio_strerror(self.status(), out_len)
+  let n = ptr_read_i64(out_len, 0L)
+  ptr_free(out_len)
+  if ptr_is_null(p) || n <= 0L {
+    if !ptr_is_null(p) {
+      pion_tcpio_free(p)
+    }
+    return "tcp error"
+  }
+  let b = bytes_from_ptr(p, n.to_int())
+  pion_tcpio_free(p)
+  let sb = StringBuilder::with_capacity(b.length())
+  sb.write_bytes(b)
+  sb.to_string()
+}
+
+fn status_unit(rc : Int) -> Result[Unit, TcpError] {
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+fn status_int(rc : Int) -> Result[Int, TcpError] {
+  if rc >= 0 {
+    Ok(rc)
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------------------------
+
+/// An IP address. `V4(v)` holds `a<<24 | b<<16 | c<<8 | d`; `V6(hi, lo)` holds the 16 address
+/// bytes as two big-endian 64-bit halves (as in `udp` and `netwatch`).
+#derive(Eq)
+pub enum IpAddr {
+  V4(Int64)
+  V6(Int64, Int64)
+}
+
+pub fn IpAddr::is_ipv4(self : IpAddr) -> Bool {
+  match self {
+    V4(_) => true
+    V6(_, _) => false
+  }
+}
+
+// The IPv4 address inside an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`).
+fn ipv4_mapped(hi : Int64, lo : Int64) -> Option[IpAddr] {
+  if hi == 0L && ((lo >> 32) & 0xFFFFFFFFL) == 0xFFFFL {
+    Some(IpAddr::V4(lo & 0xFFFFFFFFL))
+  } else {
+    None
+  }
+}
+
+fn hex_digit(v : Int) -> String {
+  "0123456789abcdef".slice(v, v + 1)
+}
+
+fn hex16(v : Int) -> String {
+  if v == 0 {
+    return "0"
+  }
+  let sb = StringBuilder()
+  let mut started = false
+  let mut shift = 12
+  while shift >= 0 {
+    let d = (v >> shift) & 0xF
+    if d != 0 || started {
+      sb.write_string(hex_digit(d))
+      started = true
+    }
+    shift = shift - 4
+  }
+  sb.to_string()
+}
+
+fn v6_segment(hi : Int64, lo : Int64, i : Int) -> Int {
+  let half = if i < 4 { hi } else { lo }
+  let sh = ((3 - (i % 4)) * 16).to_int64()
+  ((half >> sh) & 0xFFFFL).to_int()
+}
+
+/// Canonical text form (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`, RFC 5952 zero compression).
+pub fn IpAddr::to_string(self : IpAddr) -> String {
+  match self {
+    V4(v) => {
+      let a = ((v >> 24) & 0xFFL).to_string()
+      let b = ((v >> 16) & 0xFFL).to_string()
+      let c = ((v >> 8) & 0xFFL).to_string()
+      let d = (v & 0xFFL).to_string()
+      a + "." + b + "." + c + "." + d
+    }
+    V6(hi, lo) => {
+      match ipv4_mapped(hi, lo) {
+        Some(v4) => return "::ffff:" + v4.to_string()
+        None => ()
+      }
+      // Longest run (>= 2) of zero segments.
+      let mut best_start = -1
+      let mut best_len = 0
+      let mut i = 0
+      while i < 8 {
+        if v6_segment(hi, lo, i) == 0 {
+          let mut j = i
+          while j < 8 && v6_segment(hi, lo, j) == 0 {
+            j = j + 1
+          }
+          if j - i > best_len && j - i >= 2 {
+            best_start = i
+            best_len = j - i
+          }
+          i = j
+        } else {
+          i = i + 1
+        }
+      }
+      let sb = StringBuilder()
+      let mut k = 0
+      while k < 8 {
+        if k == best_start {
+          sb.write_string("::")
+          k = k + best_len
+          continue
+        }
+        if k > 0 && k != best_start + best_len {
+          sb.write_string(":")
+        }
+        sb.write_string(hex16(v6_segment(hi, lo, k)))
+        k = k + 1
+      }
+      sb.to_string()
+    }
+  }
+}
+
+/// A socket address: IP, port, and for IPv6 the scope (interface) id.
+#derive(Eq)
+pub struct SocketAddr {
+  pub ip : IpAddr
+  pub port : Int
+  pub scope_id : Int
+}
+
+/// `127.0.0.1:443`, `[::1]:443`.
+pub fn SocketAddr::to_string(self : SocketAddr) -> String {
+  if self.ip.is_ipv4() {
+    self.ip.to_string() + ":" + self.port.to_string()
+  } else {
+    "[" + self.ip.to_string() + "]:" + self.port.to_string()
+  }
+}
+
+fn read_addr(b : Bytes, at : Int) -> SocketAddr {
+  let hi = b.read_i64_le(at + 8)
+  let lo = b.read_i64_le(at + 16)
+  let ip = if b.read_i32_le(at) == 4 { IpAddr::V4(lo) } else { IpAddr::V6(hi, lo) }
+  SocketAddr::{ ip, port: b.read_i32_le(at + 4), scope_id: b.read_i32_le(at + 24) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------------------------
+
+/// A connected TCP stream whose calls never block, with `TCP_NODELAY` set. It comes from `TcpDial`. It is
+/// `Send`: threads can share it, and any of them can `close` it.
+pub val struct TcpStream {
+  priv handle : Int64
+}
+
+/// Reads up to `len` bytes into `buf` from `off` on. `Ok(0)` is the end of the stream, `Err(WouldBlock)`
+/// means that nothing is there yet. `Err(InvalidInput)` for an empty range or one outside `buf`.
+pub fn TcpStream::try_read_into(self : TcpStream, buf : Bytes, off : Int, len : Int) -> Result[Int, TcpError] {
+  status_int(self.read_status(buf, off, len))
+}
+
+/// Writes up to `len` bytes of `buf` from `off` on and returns how many the system took (> 0), or
+/// `Err(WouldBlock)` when it takes none now. Never raises `SIGPIPE`. `Err(InvalidInput)` as above.
+pub fn TcpStream::try_write(self : TcpStream, buf : Bytes, off : Int, len : Int) -> Result[Int, TcpError] {
+  status_int(self.write_status(buf, off, len))
+}
+
+/// Allocation-free `try_read_into`: the bytes read, 0 at the end, or a negative status.
+pub fn TcpStream::read_status(self : TcpStream, buf : Bytes, off : Int, len : Int) -> Int {
+  let n = pion_tcpio_read(
+    self.handle,
+    bytes_data_ptr(buf),
+    buf.length().to_int64(),
+    off.to_int64(),
+    len.to_int64(),
+  )
+  let _ = buf.length()
+  n.to_int()
+}
+
+/// Allocation-free `try_write`: the bytes written (> 0) or a negative status.
+pub fn TcpStream::write_status(self : TcpStream, buf : Bytes, off : Int, len : Int) -> Int {
+  let n = pion_tcpio_write(
+    self.handle,
+    bytes_data_ptr(buf),
+    buf.length().to_int64(),
+    off.to_int64(),
+    len.to_int64(),
+  )
+  let _ = buf.length()
+  n.to_int()
+}
+
+fn TcpStream::addr_at(self : TcpStream, at : Int) -> Result[SocketAddr, TcpError] {
+  let b = Bytes::new(2 * ADDR_SIZE)
+  let rc = pion_tcpio_addrs(self.handle, bytes_data_ptr(b))
+  let _ = b.length()
+  if rc != 0 {
+    return Err(error_from_status(rc))
+  }
+  Ok(read_addr(b, at))
+}
+
+/// This end's address, as it was when the connection was made.
+pub fn TcpStream::local_addr(self : TcpStream) -> Result[SocketAddr, TcpError] {
+  self.addr_at(0)
+}
+
+/// The address the dial connected to.
+pub fn TcpStream::peer_addr(self : TcpStream) -> Result[SocketAddr, TcpError] {
+  self.addr_at(ADDR_SIZE)
+}
+
+/// Whether no interface of this machine has the stream's local address any more. Ask after a network
+/// change: such a connection carries nothing more, though the system may not say so for minutes.
+pub fn TcpStream::is_local_addr_gone(self : TcpStream) -> Result[Bool, TcpError] {
+  match status_int(pion_tcpio_local_addr_gone(self.handle)) {
+    Ok(v) => Ok(v != 0)
+    Err(e) => Err(e)
+  }
+}
+
+/// Closes the stream, from any thread. Calls in progress finish first, later ones return
+/// `Err(BadHandle)`, and pollers watching it report `EVENT_CLOSED`.
+pub fn TcpStream::close(self : TcpStream) -> Result[Unit, TcpError] {
+  status_unit(pion_tcpio_close(self.handle))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dials & lookups
+// ---------------------------------------------------------------------------------------------
+
+/// A connection being made in the background. Close it once done with it, also after `try_take` gave
+/// the stream or an error.
+pub val struct TcpDial {
+  priv handle : Int64
+}
+
+/// A name being looked up in the background. Close it once done with it.
+pub val struct DnsLookup {
+  priv handle : Int64
+}
+
+fn waker_handle(waker : Option[TcpWaker]) -> Int64 {
+  match waker {
+    Some(w) => w.handle
+    None => 0L
+  }
+}
+
+/// Starts connecting to `host` (a name or an address literal, ASCII) at `port`, for at most `timeout_ms`
+/// (> 0) with the lookup. Every address of the name is tried, IPv4 and IPv6 in turn, 250 ms apart or at
+/// once when one failed; the first to connect wins (RFC 8305). `waker` is woken once the result is there.
+/// `Err(TooManyDials)` when `MAX_DIALS` run already.
+pub fn TcpDial::start(host : String, port : Int, timeout_ms : Int, waker? : TcpWaker) -> Result[TcpDial, TcpError] {
+  let b = host.to_bytes()
+  let h = pion_tcpio_dial(bytes_data_ptr(b), b.length().to_int64(), port, timeout_ms, waker_handle(waker))
+  let _ = b.length()
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(TcpDial::{ handle: h })
+}
+
+/// The connected stream (once; it outlives the dial), `Err(WouldBlock)` while the dial runs, or why it
+/// failed. `Err(TimedOut)` comes as soon as the limit has passed, even while the system resolver still
+/// blocks. No wake comes at that moment, so give the wait for a dial a limit of its own.
+pub fn TcpDial::try_take(self : TcpDial) -> Result[TcpStream, TcpError] {
+  let h = pion_tcpio_dial_take(self.handle)
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(TcpStream::{ handle: h })
+}
+
+/// Cancels the dial if it still runs and drops a stream that was not taken. Returns at once, whatever
+/// the resolver does. Closing it again does nothing.
+pub fn TcpDial::close(self : TcpDial) -> Unit {
+  let _ = pion_tcpio_dial_close(self.handle)
+}
+
+/// Starts looking up the IPv4 and IPv6 addresses of `host`; arguments as for `TcpDial::start`.
+pub fn DnsLookup::start(host : String, timeout_ms : Int, waker? : TcpWaker) -> Result[DnsLookup, TcpError] {
+  let b = host.to_bytes()
+  let h = pion_tcpio_lookup(bytes_data_ptr(b), b.length().to_int64(), timeout_ms, waker_handle(waker))
+  let _ = b.length()
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(DnsLookup::{ handle: h })
+}
+
+/// The addresses found (at least one, at most 64, in the resolver's order), `Err(WouldBlock)` while the
+/// lookup runs, or why it failed, with a time limit as for `TcpDial::try_take`. Can be repeated.
+pub fn DnsLookup::try_take(self : DnsLookup) -> Result[Array[IpAddr], TcpError] {
+  let b = Bytes::new(MAX_ADDRS * ADDR_SIZE)
+  let n = pion_tcpio_lookup_take(self.handle, bytes_data_ptr(b))
+  let _ = b.length()
+  if n < 0 {
+    return Err(error_from_status(n))
+  }
+  let out : Array[IpAddr] = []
+  for i in 0..<n {
+    out.push(read_addr(b, i * ADDR_SIZE).ip)
+  }
+  Ok(out)
+}
+
+/// Cancels the lookup if it still runs. Returns at once, whatever the resolver does. Closing it again
+/// does nothing.
+pub fn DnsLookup::close(self : DnsLookup) -> Unit {
+  let _ = pion_tcpio_lookup_close(self.handle)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Poller
+// ---------------------------------------------------------------------------------------------
+
+/// The stream is readable, has ended or has a pending error, which the next read returns.
+pub let EVENT_READ : Int = 1
+
+/// The stream is writable or has a pending error, which the next write returns.
+pub let EVENT_WRITE : Int = 2
+
+/// The stream was closed; the poller has unregistered it.
+pub let EVENT_CLOSED : Int = 4
+
+/// `TcpWaker::wake` or `TcpPoller::wake` was called (`token` is -1).
+pub let EVENT_WAKE : Int = 8
+
+/// Streams one `TcpPoller` can watch.
+pub let POLLER_MAX_STREAMS : Int = 64
+
+let POLL_EVENT_SIZE : Int = 8
+
+/// One event of `TcpPoller::wait_into`: the token given to `add` and a mask of `EVENT_*` bits.
+#derive(Eq)
+pub val struct TcpEvent {
+  pub token : Int
+  pub events : Int
+}
+
+/// Waits on several streams and a cross-thread wake at once, with no periodic wakeup. It belongs
+/// to one thread (it is not `Send`): other threads reach it through its `TcpWaker` or by closing
+/// a registered stream.
+pub struct TcpPoller {
+  priv handle : Int64
+  priv scratch : Bytes
+}
+
+/// Wakes a `TcpPoller` from any thread (it is `Send`), and is what a `TcpDial` or `DnsLookup` tells when
+/// it is done. After the poller is closed, `wake` returns `Err(BadHandle)`.
+pub val struct TcpWaker {
+  priv handle : Int64
+}
+
+/// Opens a poller; `Err(TableFull)` when the process already has 256.
+pub fn TcpPoller::new() -> Result[TcpPoller, TcpError] {
+  let h = pion_tcpio_poller_open()
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(TcpPoller::{ handle: h, scratch: Bytes::new((POLLER_MAX_STREAMS + 1) * POLL_EVENT_SIZE) })
+}
+
+pub fn TcpPoller::waker(self : TcpPoller) -> TcpWaker {
+  TcpWaker::{ handle: self.handle }
+}
+
+/// Watches `stream` for `events` (`EVENT_READ | EVENT_WRITE`; 0 reports only its close), reported
+/// with `token` (>= 0). `Err(BadHandle)` for a closed stream, `Err(InvalidInput)` when it is
+/// already registered here, `Err(TableFull)` past `POLLER_MAX_STREAMS`.
+pub fn TcpPoller::add(self : TcpPoller, stream : TcpStream, token : Int, events : Int) -> Result[Unit, TcpError] {
+  status_unit(pion_tcpio_poller_add(self.handle, stream.handle, token, events))
+}
+
+/// Replaces the events of a registered stream; `Err(InvalidInput)` when it is not registered.
+/// A closed stream stays registered until a wait reports `EVENT_CLOSED` or `remove` drops it.
+pub fn TcpPoller::modify(self : TcpPoller, stream : TcpStream, events : Int) -> Result[Unit, TcpError] {
+  status_unit(pion_tcpio_poller_modify(self.handle, stream.handle, events))
+}
+
+/// Stops watching `stream`; also `Ok` when it was not registered.
+pub fn TcpPoller::remove(self : TcpPoller, stream : TcpStream) -> Result[Unit, TcpError] {
+  status_unit(pion_tcpio_poller_remove(self.handle, stream.handle))
+}
+
+/// Clears `out`, waits up to `timeout_ms` (-1: no limit) and fills `out` with the events, returning
+/// their number (0 on timeout). Readiness is level-triggered: a stream is reported again until it
+/// is drained. Allocates nothing once `out` has grown to its working size. `Err(Os(_))` means that
+/// the OS poll failed or that other threads can no longer wake this poller: close it.
+pub fn TcpPoller::wait_into(
+  self : TcpPoller,
+  out : Array[TcpEvent],
+  timeout_ms : Int,
+) -> Result[Int, TcpError] {
+  out.clear()
+  let n = pion_tcpio_poller_wait(self.handle, bytes_data_ptr(self.scratch), POLLER_MAX_STREAMS + 1, timeout_ms)
+  let _ = self.scratch.length()
+  self.take_events(out, n)
+}
+
+/// `wait_into` with the limit in microseconds (-1: none), never early. Linux and Android keep it by `ppoll`, Apple's
+/// systems by `select` below 20 ms (`poll` beyond); Windows rounds it up to whole milliseconds, so a wait there takes at
+/// least about 1 ms.
+pub fn TcpPoller::wait_into_us(
+  self : TcpPoller,
+  out : Array[TcpEvent],
+  timeout_us : Int64,
+) -> Result[Int, TcpError] {
+  out.clear()
+  let n = pion_tcpio_poller_wait_us(self.handle, bytes_data_ptr(self.scratch), POLLER_MAX_STREAMS + 1, timeout_us)
+  let _ = self.scratch.length()
+  self.take_events(out, n)
+}
+
+fn TcpPoller::take_events(self : TcpPoller, out : Array[TcpEvent], n : Int) -> Result[Int, TcpError] {
+  for i in 0..<n {
+    let base = i * POLL_EVENT_SIZE
+    out.push(
+      TcpEvent::{ token: self.scratch.read_i32_le(base), events: self.scratch.read_i32_le(base + 4) },
+    )
+  }
+  status_int(n)
+}
+
+/// `wait_into` with a new array.
+pub fn TcpPoller::wait(self : TcpPoller, timeout_ms : Int) -> Result[Array[TcpEvent], TcpError] {
+  let out : Array[TcpEvent] = []
+  match self.wait_into(out, timeout_ms) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(e)
+  }
+}
+
+/// `wait_into_us` with a new array.
+pub fn TcpPoller::wait_us(self : TcpPoller, timeout_us : Int64) -> Result[Array[TcpEvent], TcpError] {
+  let out : Array[TcpEvent] = []
+  match self.wait_into_us(out, timeout_us) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(e)
+  }
+}
+
+/// Makes the next `wait` return an `EVENT_WAKE` event at once.
+pub fn TcpPoller::wake(self : TcpPoller) -> Result[Unit, TcpError] {
+  status_unit(pion_tcpio_poller_wake(self.handle))
+}
+
+/// Closes the poller; registered streams stay open. Closing it again does nothing.
+pub fn TcpPoller::close(self : TcpPoller) -> Unit {
+  let _ = pion_tcpio_poller_close(self.handle)
+}
+
+/// Makes the wait in progress, or the next one, return an `EVENT_WAKE` event (`token` -1). Wakes
+/// that come before that event is returned are merged into it. It never waits for the poller's thread: a
+/// wake channel that is full counts as woken.
+pub fn TcpWaker::wake(self : TcpWaker) -> Result[Unit, TcpError] {
+  status_unit(pion_tcpio_poller_wake(self.handle))
+}
+
+/// Monotonic clock in nanoseconds, or a negative status should the system fail to tell it.
+pub fn monotonic_ns() -> Int64 {
+  pion_tcpio_monotonic_ns()
+}

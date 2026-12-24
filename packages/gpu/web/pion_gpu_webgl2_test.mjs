@@ -13,7 +13,7 @@ const WAITS = new Set(["getError", "getShaderParameter", "getProgramParameter", 
   "checkFramebufferStatus", "readPixels", "getUniformLocation", "getUniformBlockIndex", "getActiveUniformBlockParameter"]);
 
 function fakeGl({ parallel = true } = {}) {
-  const s = { calls: [], live: new Set(), compiled: false, broken: null, lost: false, signaled: false, error: 0 };
+  const s = { calls: [], live: new Set(), compiled: false, broken: null, lost: false, signaled: false, error: 0, refuse: null };
   const consts = new Map();
   const make = (kind) => () => { const o = { kind }; s.live.add(o); return o; };
   const drop = (o) => s.live.delete(o);
@@ -45,6 +45,7 @@ function fakeGl({ parallel = true } = {}) {
         return consts.get(name);
       }
       return (...args) => {
+        if (s.refuse && s.refuse[0] === name) { s.error = s.refuse[1]; s.refuse = null; }
         s.calls.push(name === "getProgramParameter" && args[1] === COMPLETION ? "completion" : name);
         return impl[name] ? impl[name](...args) : undefined;
       };
@@ -66,7 +67,9 @@ function open(o) {
     freePtr() {},
   };
   const { gl, s } = fakeGl(o);
-  const { fns } = attachGpuBridge(rt, { memory, createContext: () => gl });
+  // (`shared`: every device of the bridge is on the one context it keeps, as in a page)
+  globalThis.OffscreenCanvas = class { getContext() { return gl; } };
+  const { fns } = attachGpuBridge(rt, o?.shared ? { memory } : { memory, createContext: () => gl });
   const err = alloc(8);
   const takeErr = () => {
     const p = Number(dv().getBigInt64(Number(err), true));
@@ -114,6 +117,40 @@ function batch(t, n, call) {
   for (let i = 0; rc > 0 && i < n; i++) pipes.push(t.dv().getBigInt64(Number(out) + i * 8, true));
   return { rc, pipes, failed: t.dv().getInt32(Number(failed), true) };
 }
+
+// A pass that clears and, with `pipe`, draws one triangle.
+function pass(t, dev, rt, { pipe, vb, ub, tex, samp } = {}) {
+  const b = new DataView(new ArrayBuffer(512));
+  let at = 0;
+  const i32 = (...vs) => vs.forEach((v) => { b.setInt32(at, v, true); at += 4; });
+  const f32 = (...vs) => vs.forEach((v) => { b.setFloat32(at, v, true); at += 4; });
+  const i64 = (...vs) => vs.forEach((v) => { b.setBigInt64(at, v, true); at += 8; });
+  i32(1); f32(0, 0, 0, 0); i32(0); f32(1); i32(0, 0, 8, 8, pipe ? 1 : 0);
+  if (pipe) {
+    i64(pipe, vb, 0n); i32(0, 3, 0);
+    i32(1, 0); i64(ub);
+    i32(1, 0, 0); i64(tex, samp);
+    i32(0, 0, 0, 0, 0);
+  }
+  const p = t.put(new Uint8Array(b.buffer, 0, at));
+  return t.fns.pion_gpu_render_pass(dev, rt, p, BigInt(at), t.err);
+}
+
+// What a small renderer has, each made anew on every call.
+function kit(t, dev = t.dev) {
+  const data = t.put(new Uint8Array(256));
+  const ok = (h) => { assert.ok(h > 0n, t.takeErr()); return h; };
+  return {
+    vertex: () => ok(t.fns.pion_gpu_buffer_new(dev, 0, data, 64n, t.err)),
+    uniform: () => ok(t.fns.pion_gpu_buffer_new(dev, 3, data, 64n, t.err)),
+    texture: () => ok(t.fns.pion_gpu_texture_new(dev, 4, 4, FMT_RGBA8, 0, data, 64n, t.err)),
+    sampler: () => ok(t.fns.pion_gpu_sampler_new(dev, 0, 0, 0, 0, 0, t.err)),
+    target: () => ok(t.fns.pion_gpu_rt_new_ex(dev, 8, 8, FMT_RGBA8, -1, 1, 0, t.err)),
+    read: (rt) => t.fns.pion_gpu_read_rgba8(dev, rt, data, 256n, t.err),
+  };
+}
+const E_OOM = -7;
+const E_IO = -8;
 
 const waits = (calls) => calls.filter((c) => WAITS.has(c));
 const kinds = (s) => [...s.live].map((o) => o.kind).sort();
@@ -215,6 +252,91 @@ const tests = {
     assert.ok(t.fns.pion_gpu_device_idle(t.dev, t.err) < 0);
     assert.match(t.takeErr(), /GL error/);
     assert.ok(!kinds(t.s).includes("sync"));
+  },
+  "out of memory at an upload is told by the read back, and what was made then is refused from there on"() {
+    for (const [what, call] of [["texture", "texStorage2D"], ["vertex", "bufferData"], ["target", "texStorage2D"]]) {
+      const t = open();
+      const k = kit(t);
+      const [pipe] = batch(t, 1, "pion_gpu_pipelines_new").pipes;
+      const good = { pipe, vb: k.vertex(), ub: k.uniform(), tex: k.texture(), samp: k.sampler() };
+      const rt = k.target();
+      assert.equal(pass(t, t.dev, rt, good), 0, t.takeErr());
+      assert.equal(k.read(rt), 0);
+      t.s.refuse = [call, t.gl.OUT_OF_MEMORY];
+      const made = k[what]();
+      const use = what === "target" ? [made, good] : [rt, { ...good, [what === "texture" ? "tex" : "vb"]: made }];
+      t.s.calls.length = 0;
+      assert.equal(pass(t, t.dev, ...use), 0, "nobody knows yet");
+      assert.deepEqual(waits(t.s.calls), []);
+      assert.equal(k.read(use[0]), E_OOM);
+      assert.match(t.takeErr(), /^out of GPU memory in one of: .*render pass, glReadPixels$/);
+      for (let i = 0; i < 3; i++) {
+        t.s.calls.length = 0;
+        assert.equal(pass(t, t.dev, ...use), E_OOM, `${what}: drawn with again`);
+        assert.match(t.takeErr(), /ran out of memory/);
+        assert.deepEqual(t.s.calls, [], "a refused pass draws nothing");
+      }
+      // What was there before is as good as it was, and so is what is made again.
+      assert.equal(pass(t, t.dev, rt, good), 0, t.takeErr());
+      assert.equal(k.read(rt), 0, t.takeErr());
+      const again = k[what]();
+      assert.equal(pass(t, t.dev, ...(what === "target" ? [again, good] : [rt, { ...good, [what === "texture" ? "tex" : "vb"]: again }])), 0);
+      assert.equal(k.read(rt), 0, t.takeErr());
+      t.fns.pion_gpu_device_close(t.dev);
+      assert.deepEqual(kinds(t.s), []);
+    }
+  },
+  "an error is its own device's: another one on the same context neither gets it nor hides it"() {
+    const t = open({ shared: true });
+    const other = t.fns.pion_gpu_device_new(t.err);
+    const a = kit(t);
+    const b = kit(t, other);
+    const rtA = a.target();
+    const rtB = b.target();
+    assert.equal(a.read(rtA), 0);
+    assert.equal(b.read(rtB), 0);
+    for (const [e, rc, why] of [[t.gl.OUT_OF_MEMORY, E_OOM, /out of GPU memory in one of: texture upload/], [t.gl.INVALID_OPERATION, E_IO, /GL error .* in one of: texture upload/]]) {
+      t.s.refuse = ["texStorage2D", e];
+      a.texture();
+      assert.equal(pass(t, other, rtB), 0, t.takeErr());
+      assert.equal(b.read(rtB), 0, t.takeErr());
+      t.s.signaled = true;
+      while (t.fns.pion_gpu_device_idle(other, t.err) === 0);
+      assert.equal(t.takeErr(), "");
+      const got = a.read(rtA);
+      assert.equal(got, rc);
+      assert.match(t.takeErr(), why);
+      assert.equal(a.read(rtA), 0, "told once");
+      // A device opened, and one closed, in between.
+      t.s.refuse = ["texStorage2D", e];
+      a.texture();
+      const third = t.fns.pion_gpu_device_new(t.err);
+      const c = kit(t, third);
+      assert.equal(c.read(c.target()), 0, t.takeErr());
+      t.s.refuse = ["texStorage2D", e];
+      c.texture();
+      t.fns.pion_gpu_device_close(third);
+      assert.ok(t.fns.pion_gpu_device_idle(t.dev, t.err) < 0);
+      assert.match(t.takeErr(), why);
+      assert.equal(b.read(rtB), 0, t.takeErr());
+      assert.equal(a.read(rtA), 0, t.takeErr());
+    }
+  },
+  "a float format refused at once is not blamed for what was sent before"() {
+    const t = open();
+    const k = kit(t);
+    const FMT_RGBA16F = 3;
+    const data = t.put(new Uint8Array(128));
+    const float = (mips) => t.fns.pion_gpu_texture_new(t.dev, 4, 4, FMT_RGBA16F, mips, data, 128n, t.err);
+    t.s.refuse = ["bufferData", t.gl.OUT_OF_MEMORY];
+    k.vertex();
+    assert.ok(t.fns.pion_gpu_rt_new_ex(t.dev, 8, 8, FMT_RGBA16F, -1, 1, 0, t.err) > 0n, t.takeErr());
+    assert.equal(t.fns.pion_gpu_device_idle(t.dev, t.err), E_OOM);
+    assert.match(t.takeErr(), /one of: glBufferData$/);
+    t.s.refuse = ["generateMipmap", t.gl.INVALID_OPERATION];
+    assert.ok(float(1) < 0n);
+    assert.match(t.takeErr(), /mipmap generation is not supported/);
+    assert.ok(float(1) > 0n, t.takeErr());
   },
 };
 let failed = 0;

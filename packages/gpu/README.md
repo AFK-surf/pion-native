@@ -373,6 +373,15 @@ asks it after every upload, target and pass, but where it waits anyway: the next
 `is_idle` that finds the GPU through. An out-of-memory of an upload is therefore the error of that
 later call. Everything the bridge checks itself is still refused at once.
 
+- The error is told once, to the device whose calls it came from, though devices share one context;
+  its message names every kind of call sent since the last answer, the one that failed among them.
+- After an out-of-memory nobody can say which upload it was, so everything the device made since the
+  last answer (buffers, textures, targets) counts as not made: each pass that uses one is
+  `OutOfMemory`, instead of drawing it black. Objects from before, and those made again, are fine.
+- A caller that draws and neither reads back nor asks `is_idle` never learns of an error. Ask
+  `is_idle` in such a loop.
+- Two devices that send by turns wait at each change of turn, as every call did before v0.10.
+
 ## Platforms
 
 | Target | Link config | Backend |

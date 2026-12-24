@@ -1583,6 +1583,32 @@ out:
   return rc;
 }
 
+int pion_gpu_pipelines_begin(int64_t dev, const void *descs, int64_t len, int64_t *out, int64_t cap,
+                             int32_t *failed_index, char **err) {
+  return pion_gpu_pipelines_new(dev, descs, len, out, cap, failed_index, err);
+}
+
+int pion_gpu_pipeline_status(int64_t dev, int64_t pipe, char **err) {
+  (void)err;
+  uint32_t di = 0, pi = 0;
+  int rc = pin_pair(dev, pipe, K_PIPELINE, &di, &pi);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
+  unpin_pair(di, pi);
+  return 1;
+}
+
+int pion_gpu_device_idle(int64_t dev, char **err) {
+  (void)err;
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  unpin((uint32_t)di);
+  return 1;
+}
+
 void pion_gpu_pipeline_destroy(int64_t dev, int64_t pipe) { destroy_obj(dev, pipe, K_PIPELINE); }
 
 /* ------------------------------------------------------------------------------------------ */

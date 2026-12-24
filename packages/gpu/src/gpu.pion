@@ -88,6 +88,17 @@ extern "C" fn pion_gpu_pipelines_new(
   failed_index : Ptr,
   err : Ptr,
 ) -> Int
+extern "C" fn pion_gpu_pipelines_begin(
+  dev : Int64,
+  descs : Ptr,
+  len : Int64,
+  out : Ptr,
+  cap : Int64,
+  failed_index : Ptr,
+  err : Ptr,
+) -> Int
+extern "C" fn pion_gpu_pipeline_status(dev : Int64, pipe : Int64, err : Ptr) -> Int
+extern "C" fn pion_gpu_device_idle(dev : Int64, err : Ptr) -> Int
 extern "C" fn pion_gpu_render_pass(dev : Int64, rt : Int64, pass : Ptr, len : Int64, err : Ptr) -> Int
 extern "C" fn pion_gpu_read_rgba8(dev : Int64, rt : Int64, out : Ptr, cap : Int64, err : Ptr) -> Int
 
@@ -1213,21 +1224,25 @@ fn frame_pipelines(blobs : Array[Bytes], total : Int64) -> Bytes {
   out
 }
 
-fn create_pipelines_framed(dev : Device, blobs : Array[Bytes], total : Int64) -> Result[Array[Pipeline], GpuError] {
+// `wait`: with every shader compiled (`create_pipelines`), or only sent (`begin_pipelines_with`).
+fn create_pipelines_framed(
+  dev : Device,
+  blobs : Array[Bytes],
+  total : Int64,
+  wait~ : Bool = true,
+) -> Result[Array[Pipeline], GpuError] {
   let n = blobs.length()
   let frame = frame_pipelines(blobs, total)
   let out = ptr_alloc((n * 8 + 8).to_int64())
   let failed = ptr_alloc(8L)
   let cell = ptr_alloc(8L)
-  let rc = pion_gpu_pipelines_new(
-    dev.handle,
-    bytes_data_ptr(frame),
-    frame.length().to_int64(),
-    out,
-    n.to_int64(),
-    failed,
-    cell,
-  )
+  let data = bytes_data_ptr(frame)
+  let len = frame.length().to_int64()
+  let rc = if wait {
+    pion_gpu_pipelines_new(dev.handle, data, len, out, n.to_int64(), failed, cell)
+  } else {
+    pion_gpu_pipelines_begin(dev.handle, data, len, out, n.to_int64(), failed, cell)
+  }
   let _ = frame.length()
   ptr_free(failed)
   let msg = take_err(cell)
@@ -1270,6 +1285,53 @@ pub fn Device::create_pipelines_with(
   self : Device,
   items : Array[(PipelineDesc, PipelineOptions)],
 ) -> Result[Array[Pipeline], GpuError] {
+  create_pipelines_opts(self, items, true)
+}
+
+/// `create_pipelines_with` that does not wait for the shader compiler where the backend can go on
+/// without it (WebGL2; the native backends compile inside the call, as `create_pipelines_with`).
+/// Only what the descriptors themselves show is refused here: ask `pipeline_ready` for each
+/// pipeline, later, before drawing with it. A draw with one that still compiles is right too, but
+/// waits for it.
+pub fn Device::begin_pipelines_with(
+  self : Device,
+  items : Array[(PipelineDesc, PipelineOptions)],
+) -> Result[Array[Pipeline], GpuError] {
+  create_pipelines_opts(self, items, false)
+}
+
+/// Whether `pipe` can be drawn with now; never waits. `Ok(false)`: its shaders still compile, ask
+/// again in a later frame. `Err`: they do not compile (the same at every ask; the pipeline is
+/// still destroyed with `destroy_pipeline`).
+pub fn Device::pipeline_ready(self : Device, pipe : Pipeline) -> Result[Bool, GpuError] {
+  let cell = ptr_alloc(8L)
+  let rc = pion_gpu_pipeline_status(self.handle, pipe.handle, cell)
+  let msg = take_err(cell)
+  if rc < 0 {
+    return Err(error_from(rc, msg))
+  }
+  Ok(rc > 0)
+}
+
+/// Whether the GPU is through with everything sent so far, so that a read back comes at once;
+/// never waits. After `Ok(false)` ask again in a later frame. `Err`: the device was lost, or a
+/// command sent before failed. The native backends answer `Ok(true)`: their passes are complete
+/// when `render_pass` returns.
+pub fn Device::is_idle(self : Device) -> Result[Bool, GpuError] {
+  let cell = ptr_alloc(8L)
+  let rc = pion_gpu_device_idle(self.handle, cell)
+  let msg = take_err(cell)
+  if rc < 0 {
+    return Err(error_from(rc, msg))
+  }
+  Ok(rc > 0)
+}
+
+fn create_pipelines_opts(
+  self : Device,
+  items : Array[(PipelineDesc, PipelineOptions)],
+  wait : Bool,
+) -> Result[Array[Pipeline], GpuError] {
   if items.length() > MAX_BATCH_PIPELINES {
     return Err(GpuError::InvalidArgument("too many pipelines in one batch (at most 256)"))
   }
@@ -1281,7 +1343,7 @@ pub fn Device::create_pipelines_with(
     total = batch_frame_add(total, i, b.length().to_int64())?
     blobs.push(b)
   }
-  create_pipelines_framed(self, blobs, total)
+  create_pipelines_framed(self, blobs, total, wait~)
 }
 
 pub fn Device::destroy_pipeline(self : Device, pipe : Pipeline) -> Unit {

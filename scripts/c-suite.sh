@@ -319,6 +319,56 @@ gpu_host_only() {
   fi
 }
 
+# gpu host adoption (GLES3): runs `pion_gpu_host_test_gles3.c` three ways (o2, asan, tsan) plus
+# a PION_GPU_HOST_ONLY build with mechanical nm/strings checks asserting that no self-created
+# EGL context/display, eglMakeCurrent, glFinish or glReadPixels symbol/string is emitted.
+gpu_host_gles3_variant() { # variant flags...
+  variant=$1
+  shift
+  bin="$WORK/gpu_host_gles3_$variant"
+  log="$bin.log"
+  src="$ROOT/packages/gpu/native"
+  runner=""
+  if [ "$variant" = tsan ]; then
+    runner=$TSAN_RUN
+  fi
+  # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
+  if $CC -std=c11 "$@" -Wall -Wextra -Werror -DPION_GPU_TESTING \
+    "$src/pion_gpu.c" "$src/pion_gpu_gles3.c" "$src/pion_gpu_host_test_gles3.c" \
+    $GPU_FLAGS -lpthread -o "$bin" >"$log" 2>&1 &&
+    release_slot && $runner "$bin" >>"$log" 2>&1; then
+    echo "ok   gpu host-gles3-$variant: $(tail -n 1 "$log")"
+  else
+    echo "FAIL gpu host-gles3-$variant" >"$bin.failed"
+    echo "FAIL gpu host-gles3-$variant"
+  fi
+}
+
+gpu_host_only_gles3() {
+  bin="$WORK/gpu_host_only_gles3"
+  log="$bin.log"
+  src="$ROOT/packages/gpu/native"
+  # shellcheck disable=SC2086 # word-split flag lists on purpose
+  if {
+    $CC -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_HOST_ONLY -c "$src/pion_gpu.c" -o "$bin.core.o" &&
+      $CC -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_HOST_ONLY -c "$src/pion_gpu_gles3.c" -o "$bin.gles3.o" &&
+      if nm "$bin.core.o" "$bin.gles3.o" 2>/dev/null | grep -E 'eglMakeCurrent|eglCreateContext|eglCreatePbufferSurface|eglDestroyContext|eglDestroySurface|glFinish|glReadPixels'; then
+        echo "PION_GPU_HOST_ONLY object contains forbidden symbol"; false
+      fi &&
+      if strings "$bin.core.o" "$bin.gles3.o" 2>/dev/null | grep -E 'eglMakeCurrent|eglCreateContext|eglCreatePbufferSurface|eglDestroyContext|eglDestroySurface|glFinish|glReadPixels'; then
+        echo "PION_GPU_HOST_ONLY object contains forbidden string"; false
+      fi &&
+      $CC -std=c11 -O2 -Wall -Wextra -Werror -DPION_GPU_HOST_ONLY \
+        "$bin.core.o" "$bin.gles3.o" "$src/pion_gpu_host_test_gles3.c" $GPU_FLAGS -lpthread -o "$bin" &&
+      release_slot && "$bin"
+  } >"$log" 2>&1; then
+    echo "ok   gpu host-only-gles3: $(tail -n 1 "$log") (0 forbidden symbols/strings)"
+  else
+    echo "FAIL gpu host-only-gles3" >"$bin.failed"
+    echo "FAIL gpu host-only-gles3"
+  fi
+}
+
 # iOS SDK compile gate (macOS with Xcode): verify every system-SDK [link.ios]
 # C / Objective-C source builds cleanly under -Wall -Wextra -Werror against both
 # iPhoneSimulator and iPhoneOS SDKs so macOS-only headers like <sys/vnode.h>
@@ -401,6 +451,8 @@ if has gpu; then
     submit gpu_host_only
   else
     variants submit run_one gpu
+    variants submit gpu_host_gles3_variant
+    submit gpu_host_only_gles3
   fi
 fi
 if has sqlite; then

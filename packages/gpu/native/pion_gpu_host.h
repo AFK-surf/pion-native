@@ -126,6 +126,7 @@ extern "C" {
 
 #define PION_GPU_HOST_METAL 1
 #define PION_GPU_HOST_D3D11 2
+#define PION_GPU_HOST_GLES3 3
 
 /* Forward-compatible struct and function-table versioning (fail-closed):
  * - New fields are only ever appended at the end of a struct or function table
@@ -148,16 +149,16 @@ extern "C" {
 
 typedef struct pion_gpu_host_device {
   uint32_t struct_size; /* >= PION_GPU_HOST_DEVICE_V1_SIZE */
-  uint32_t backend;     /* PION_GPU_HOST_METAL | PION_GPU_HOST_D3D11 */
-  void *device;         /* id<MTLDevice> | ID3D11Device* (borrowed; retained while open) */
-  void *context;        /* Metal: NULL | D3D11: immediate ID3D11DeviceContext* */
+  uint32_t backend;     /* PION_GPU_HOST_METAL | PION_GPU_HOST_D3D11 | PION_GPU_HOST_GLES3 */
+  void *device;         /* Metal: id<MTLDevice> | D3D11: ID3D11Device* | GLES3: EGLDisplay or NULL */
+  void *context;        /* Metal: NULL | D3D11: immediate ID3D11DeviceContext* | GLES3: current EGLContext (non-NULL) */
 } pion_gpu_host_device;
 #define PION_GPU_HOST_DEVICE_V1_SIZE \
   ((uint32_t)(offsetof(pion_gpu_host_device, context) + sizeof(((pion_gpu_host_device *)0)->context)))
 
 typedef struct pion_gpu_host_texture {
   uint32_t struct_size; /* >= PION_GPU_HOST_TEXTURE_V1_SIZE */
-  void *texture;        /* id<MTLTexture> | ID3D11Texture2D* (borrowed; retained while live) */
+  void *texture;        /* Metal: id<MTLTexture> | D3D11: ID3D11Texture2D* | GLES3: (void *)(uintptr_t)gl_tex_id (non-zero GLuint) */
   int w, h, fmt, levels;
 } pion_gpu_host_texture;
 #define PION_GPU_HOST_TEXTURE_V1_SIZE \
@@ -283,7 +284,49 @@ int64_t pion_gpu_texture_wrap(int64_t dev, const pion_gpu_host_texture *tex, cha
  * handle on the same device cannot be detected as aliases). `texture_new(mipmaps = 1)`,
  * `generate_mipmaps`, `read_*`, and non-host `render_pass` return `PION_GPU_E_UNSUPPORTED`.
  * Under `-DPION_GPU_HOST_ONLY`, self-created device paths and `D3D11CreateDevice` references are
- * compiled out. */
+ * compiled out.
+ *
+ * GLES3: `host->device` is the host `EGLDisplay` (or `NULL` to skip the display identity check),
+ * and `host->context` must be the calling thread's current `EGLContext` (non-NULL). Adoption
+ * requires `eglGetCurrentContext` (and `eglGetCurrentDisplay` when `host->device != NULL`),
+ * returning `PION_GPU_E_UNSUPPORTED` if unavailable, refuses mismatched contexts or displays
+ * without calling `eglMakeCurrent`, and validates `GL_VERSION` starts with `"OpenGL ES 3"`.
+ * `host_cmd` must be `NULL` (any non-NULL value fails with `PION_GPU_E_INVALID_ARGUMENT`).
+ * `pion_gpu_*_destroy` and `pion_gpu_device_close` must be called while the adopted `EGLContext`
+ * is current on the calling thread; calling `pion_gpu_*_destroy` on a different context leaves
+ * the handle live (does not retire the slot) so the caller can switch back and retry without
+ * leaking bridge-owned GL objects, whereas `pion_gpu_device_close` on the wrong context cannot
+ * delete remaining GL objects. Callers should invoke adopted entry points without pending GL
+ * errors (the bridge drains prior errors on `enter` to isolate its own error reporting).
+ *
+ * The bridge verifies the adopted context on entry (`PION_GPU_E_DEVICE_LOST` on mismatch).
+ * It restores the GL state it changes on success and failure, subject to the extension
+ * limits below. Passes set standard ES 3.0 rasterization and per-fragment state affecting
+ * draws to known values, including line width 1 and fixed-index restart off. They also
+ * disable the sample mask on ES 3.1+. With ES 3.2 or EXT/OES_draw_buffers_indexed, only
+ * draw buffer zero's blend and color mask change. Adoption returns `PION_GPU_E_UNSUPPORTED`
+ * if the corresponding indexed setters are missing. Target setup leaves the program bound.
+ * `pipeline_new` and `render_pass_host` return `PION_GPU_E_INVALID_ARGUMENT` if the current
+ * program is pending deletion or failed to relink, or transform feedback is active and unpaused.
+ *
+ * No bound object may have been deleted in another shared context. During `render_pass_host`,
+ * the host must have no active GL_ANY_SAMPLES_PASSED, GL_ANY_SAMPLES_PASSED_CONSERVATIVE
+ * or GL_PRIMITIVES_GENERATED query because bridge draws would count toward its result.
+ * GL_TIME_ELAPSED_EXT may remain active and includes the time spent in the pass.
+ * Where supported, disable GL_SAMPLE_SHADING and leave GL_PRIMITIVE_BOUNDING_BOX and
+ * extension state at defaults, including EXT_clip_control, EXT_depth_clamp,
+ * EXT_sRGB_write_control and EXT_clip_cull_distance. Two restoration limits apply:
+ * glPolygonOffset resets the EXT_polygon_offset_clamp clamp to zero. With OES/NV_viewport_array,
+ * glViewport, glScissor and glDepthRangef may overwrite all indices. The bridge saves only
+ * index zero, so the host must not rely on preservation of other indices.
+ *
+ * `rt_wrap` never clears or deletes the borrowed color texture. `texture_wrap` never deletes
+ * the borrowed texture. The bridge compares `GLuint` names to prevent self-sampling through
+ * different wrappers. Adopted passes never call `glFinish` or `glReadPixels`, and `device_close` never
+ * destroys the host context or surface. `BGRA8_UNORM` targets/textures,
+ * `texture_new(mipmaps = 1)`, `generate_mipmaps`, `read_*`, and synchronous `render_pass` return
+ * `PION_GPU_E_UNSUPPORTED`. Under `-DPION_GPU_HOST_ONLY`, self-created EGL context/display paths,
+ * `eglMakeCurrent`, `glFinish`, and `glReadPixels` are compiled out. */
 int pion_gpu_render_pass_host(int64_t dev, int64_t rt, const void *pass, int64_t len, void *host_cmd,
                               char **err);
 

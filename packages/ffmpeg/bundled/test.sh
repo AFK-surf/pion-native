@@ -1,0 +1,67 @@
+#!/bin/sh
+# Tests an archive on its own system, with pionc and a C compiler (Linux: and podman):
+#   PIONC=.. sh test.sh <target> <full|slim> <archive>
+# The package's C and Pion tests run on the bundled libraries; the example program is built, checked for
+# libraries from elsewhere and run, on Linux in CLEAN_IMAGE, which has no FFmpeg.
+set -eu
+TARGET=$1 FLAVOR=$2 ARCHIVE=$(readlink -f "$3") IMAGE=${CLEAN_IMAGE:-docker.io/library/debian:12-slim}
+PKG=$(cd "$(dirname "$0")/.." && pwd)
+E2E="$PKG/e2e/bundled"
+L="$E2E/ffmpeg-libs"
+rm -rf "$L" "$E2E/dist"
+FFMPEG_ARCHIVE="$ARCHIVE" sh "$PKG/bundled/fetch.sh" "$TARGET" "$FLAVOR" "$L"
+W=$(mktemp -d)
+trap 'rm -rf "$W" "$L" "$E2E/dist"' EXIT
+trap 'exit 1' HUP INT TERM
+OS=$(uname -s)
+
+# Fails when a program loads an FFmpeg library from outside `$2`.
+only_from() {
+  if [ "$OS" = Darwin ]; then
+    otool -L "$1" | grep -E 'libav|libsw' | grep -v '@rpath/' && { echo "FAIL: a system FFmpeg" >&2; exit 1; }
+    DYLD_PRINT_LIBRARIES=1 "$1" 2>&1 | grep -E '/lib(avutil|avcodec|avformat|avfilter|swscale|swresample)\.' | grep -vF "$2" && { echo "FAIL: loaded from elsewhere" >&2; exit 1; }
+  else
+    ldd "$1" | grep -E 'libav|libsw|not found' | grep -vF "=> $2" && { echo "FAIL: a library from elsewhere" >&2; exit 1; }
+  fi
+  return 0
+}
+
+cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/native/pion_ffmpeg.c" "$PKG/native/pion_ffmpeg_test.c" \
+  -L"$L/lib" -Wl,-rpath,"$L/lib" -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread -o "$W/ctest"
+only_from "$W/ctest" "$L/lib/"
+"$W/ctest"
+echo "ok C tests"
+
+# The package's own tests on a copy that names the bundled libraries as a consumer would.
+cp -R "$PKG" "$W/ffmpeg"
+rm -rf "$W/ffmpeg/e2e"
+awk -v lib="$L" '
+  /^\[link\.(linux|macos)\]/ { print; print "search_paths = [\"" lib "/lib\"]"; print "rpaths = [\"" lib "/lib\"]"; next }
+  /^search_paths/ { next }
+  /^cc_flags/ { print "cc_flags = [\"-I" lib "/include\"]"; next }
+  { print }' "$PKG/pion.toml" >"$W/ffmpeg/pion.toml"
+"$PIONC" test "$W/ffmpeg"
+echo "ok Pion tests"
+
+mkdir -p "$E2E/dist/lib"
+"$PIONC" build --release "$E2E" -o "$E2E/dist/app"
+if [ "$OS" = Darwin ]; then
+  for f in "$L"/lib/*.dylib; do [ -L "$f" ] || cp "$f" "$E2E/dist/lib/"; done
+  # Away from the package: nothing but what is beside the program can be found.
+  mv "$E2E/dist" "$W/dist"
+  rm -rf "$L"
+  cd "$W"
+  only_from "$W/dist/app" "$W/dist/lib/"
+  "$W/dist/app"
+  ls -l in.mp4 out.mkv
+  [ -z "${KEEP:-}" ] || cp out.mkv "$KEEP"
+else
+  cp "$L"/lib/*.so.* "$E2E/dist/lib/"
+  podman run --rm --network none -v "$E2E/dist:/app" -w /tmp "$IMAGE" sh -c '
+    (. /etc/os-release; echo "$PRETTY_NAME")
+    ls /usr/lib/*/libav* 2>/dev/null && { echo "FAIL: FFmpeg is installed" >&2; exit 1; }
+    ldd /app/app
+    ldd /app/app | grep -E "libav|libsw|not found" | grep -v "=> /app/lib/" && { echo "FAIL: a library from elsewhere" >&2; exit 1; }
+    /app/app && ls -l in.mp4 out.mkv'
+fi
+echo "ok example"

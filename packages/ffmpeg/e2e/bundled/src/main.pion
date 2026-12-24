@@ -1,0 +1,88 @@
+// A program that brings its own FFmpeg: writes an MP4 into the working directory, transcodes it with
+// what the bundled build has, and reads the copy back. Panics unless the libraries in use are the LGPL ones.
+import "ffmpeg"
+
+let W : Int = 320
+let H : Int = 240
+let FRAMES : Int = 50
+
+fn ok[T](r : Result[T, ffmpeg::FfmpegError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn picture(i : Int) -> Bytes {
+  let out = Bytes::new(W * H * 4)
+  for p in 0..<(W * H) {
+    out[p * 4] = (p % W * 255 / W).to_byte()
+    out[p * 4 + 1] = (p / W).to_byte()
+    out[p * 4 + 2] = (i * 5).to_byte()
+    out[p * 4 + 3] = (255).to_byte()
+  }
+  out
+}
+
+fn make(path : String) -> Unit {
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(W, H, 25), encoder: "mpeg4", bit_rate: 1000000L }
+  let audio = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "aac" }
+  let w = ok(ffmpeg::Writer::create(path, Some(video), Some(audio)), "create " + path)
+  for i in 0..<FRAMES {
+    ok(w.write_video(picture(i)), "write_video")
+    ok(w.write_audio(Bytes::new(1920 * 4)), "write_audio")
+  }
+  ok(w.finish(), "finish")
+  ok(w.close(), "close")
+}
+
+fn first_encoder(names : Array[String]) -> String {
+  for name in names {
+    if ffmpeg::has_encoder(name) {
+      return name
+    }
+  }
+  panic("none of the encoders is there")
+}
+
+fn transcode(from : String, to : String, video : String, audio : String) -> Unit {
+  let r = ok(ffmpeg::Reader::open(from, ffmpeg::read_options()), "open " + from)
+  let v = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(W, H, 25), encoder: video, bit_rate: 1000000L }
+  let a = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: audio }
+  let w = ok(ffmpeg::Writer::create(to, Some(v), Some(a)), "create " + to)
+  let mut open = true
+  while open {
+    match ok(r.read_frame(), "read_frame") {
+      Some(Video(f)) => {
+        let _ = ok(w.write_video_at(f.rgba, f.pts_us), "write_video_at")
+      }
+      Some(Audio(f)) => ok(w.write_audio(f.pcm), "write_audio")
+      None => {
+        open = false
+      }
+    }
+  }
+  ok(w.finish(), "finish")
+  ok(w.close(), "close writer")
+  ok(r.close(), "close reader")
+}
+
+pub fn main(world : World) -> Unit {
+  let license = ffmpeg::license()
+  if license != "LGPL version 2.1 or later" {
+    panic("not the bundled FFmpeg: " + license)
+  }
+  let video = first_encoder(["h264_videotoolbox", "h264_mf", "libvpx-vp9", "mpeg2video"])
+  let audio = first_encoder(["libopus", "flac"])
+  make("in.mp4")
+  transcode("in.mp4", "out.mkv", video, audio)
+  let info = ok(ffmpeg::probe("out.mkv"), "probe")
+  let mut line = "FFmpeg " + ffmpeg::version() + ", " + license + ": out.mkv"
+  for s in info.streams {
+    line = line + " " + s.codec
+  }
+  match ok(ffmpeg::picture_at("out.mkv", 1000000L), "picture_at") {
+    Some(f) => io_println(world, line + ", a picture at " + f.pts_us.to_string() + " us")
+    None => panic("no picture")
+  }
+}

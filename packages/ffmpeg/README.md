@@ -119,6 +119,6 @@ FFmpeg 5.1 or later, as shared libraries of the system:
 | macOS | `brew install ffmpeg` |
 | Windows | `pacman -S mingw-w64-ucrt-x86_64-ffmpeg` in MSYS2, with the UCRT64 GCC that Pion links with; its `ucrt64/bin` on `PATH` to run |
 
-There is no iOS or Android target yet: neither system has these libraries.
+iOS and Android have no such libraries. A program for them, or one that should not ask its users to install anything, ships its own: [`bundled/`](bundled/README.md) builds FFmpeg under the LGPL for that, and says what the program has to add to its `pion.toml` and do for the licence. The system's directories are searched last, so the program's own copy wins.
 
-This package is MIT and contains no FFmpeg code. FFmpeg itself is LGPL 2.1 or later, and GPL when built with parts such as `libx264`, as Debian's and Homebrew's are. A program shipped together with it has to keep that licence; `license()` returns the one of the copy in use. The program does not start where the libraries are missing.
+This package is MIT and contains no FFmpeg code. FFmpeg itself is LGPL 2.1 or later, as the builds of `bundled/` are, and GPL when built with parts such as `libx264`, as Debian's and Homebrew's are. A program shipped together with it has to keep that licence; `license()` returns the one of the copy in use. The program does not start where the libraries are missing.

@@ -488,6 +488,9 @@ static void test_far_times(void) {
     at(path, "far.bin");
     for (int k = 0; k < 8 * 2 * 2; k++) {
         int nut = k / 2 % 2; // whose muxer aborts on more than a quarter
+        if (nut && av_guess_format("nut", NULL, NULL) == NULL) {
+            continue; // a slim build
+        }
         shift(from, path, nut ? "nut" : "matroska", k % 2 * 40, far[k / 4] / (nut ? 4 : 1));
         int64_t r = reader(path, 1, 1);
         if (r < 0) {

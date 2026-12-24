@@ -1,0 +1,287 @@
+#!/bin/sh
+# Builds the FFmpeg libraries this package can bring along: shared, LGPL 2.1 or later, no network,
+# devices or programs.
+#   sh build.sh <target> <full|slim> <out-dir>
+# Targets: linux-x86_64, linux-arm64, windows-x86_64 (in the container of Containerfile), macos-arm64,
+# macos-x86_64, ios-arm64, ios-simulator-arm64 (on a Mac), android-arm64 (ANDROID_NDK: an NDK r27 or
+# later). Sources are pinned by SHA-256 in sources.tsv.
+# FFMPEG_SOURCES: a directory that keeps the downloaded archives. JOBS: parallel compiles.
+set -eu
+umask 022
+TARGET=${1:?target} FLAVOR=${2:?full or slim} OUT=${3:?output directory}
+case "$FLAVOR" in full|slim) ;; *) echo "full or slim, not $FLAVOR" >&2; exit 2 ;; esac
+HERE=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+WORK="$OUT/work"
+rm -rf "$WORK" "$OUT/pkg"
+mkdir -p "$WORK/src" "$WORK/deps/include" "$WORK/deps/lib/pkgconfig" "$OUT/pkg"
+DL=${FFMPEG_SOURCES:-$OUT/sources}
+mkdir -p "$DL"
+JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
+export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1795824000
+
+CROSS="" HOST_CC="" CFLAGS_OS="" LDFLAGS_OS="" FF_OS="" HW_ENCODERS="" SO=so
+case "$TARGET" in
+  *-x86_64) ARCH=x86_64 ;;
+  *-arm64) ARCH=aarch64 ;;
+esac
+OS=${TARGET%-*}
+case "$TARGET" in
+  linux-x86_64) HOST=x86_64-linux-gnu VPX=x86_64-linux-gcc ;;
+  linux-arm64) CROSS=aarch64-linux-gnu- HOST=aarch64-linux-gnu VPX=arm64-linux-gcc ;;
+  windows-x86_64) CROSS=x86_64-w64-mingw32- HOST=x86_64-w64-mingw32 VPX=x86_64-win64-gcc ;;
+  macos-arm64) HOST=aarch64-apple-darwin VPX=arm64-darwin20-gcc ;;
+  macos-x86_64) HOST=x86_64-apple-darwin VPX=x86_64-darwin20-gcc ;;
+  # libvpx's own Apple targets choose the SDK themselves; its C and intrinsics need no more than the compiler.
+  ios-arm64|ios-simulator-arm64) HOST=aarch64-apple-darwin VPX=arm64-linux-gcc ;;
+  android-arm64) HOST=aarch64-linux-android VPX=arm64-android-gcc ;;
+  *) echo "unknown target $TARGET" >&2; exit 2 ;;
+esac
+CC="${CROSS}gcc" CXX="${CROSS}g++" AR="${CROSS}ar" RANLIB="${CROSS}ranlib" STRIP="${CROSS}strip" NM="${CROSS}nm"
+case "$OS" in
+  linux)
+    FF_OS="--target-os=linux --enable-pthreads --enable-vaapi"
+    HW_ENCODERS="h264_vaapi hevc_vaapi" ;;
+  windows)
+    CC="${CROSS}gcc-win32" CXX="${CROSS}g++-win32" SO=dll
+    LDFLAGS_OS="-static-libgcc"
+    FF_OS="--target-os=mingw32 --enable-w32threads --enable-mediafoundation --enable-d3d11va --enable-dxva2"
+    HW_ENCODERS="h264_mf hevc_mf" ;;
+  macos)
+    apple=arm64
+    [ "$ARCH" = aarch64 ] || apple=x86_64
+    CFLAGS_OS="-arch $apple -mmacosx-version-min=11.0"
+    CC=clang CXX=clang++ SO=dylib LDFLAGS_OS="$CFLAGS_OS -Wl,-rpath,@loader_path"
+    FF_OS="--target-os=darwin --enable-pthreads --enable-videotoolbox --enable-audiotoolbox --install-name-dir=@rpath"
+    HW_ENCODERS="h264_videotoolbox hevc_videotoolbox" ;;
+  ios|ios-simulator)
+    sdk=iphoneos triple=arm64-apple-ios16.0
+    [ "$OS" = ios ] || sdk=iphonesimulator triple=$triple-simulator
+    CC="xcrun --sdk $sdk clang -target $triple" CXX="xcrun --sdk $sdk clang++ -target $triple"
+    HOST_CC="xcrun --sdk macosx clang" SO=dylib
+    LDFLAGS_OS="-Wl,-rpath,@loader_path/.. -Wl,-headerpad_max_install_names"
+    FF_OS="--target-os=darwin --enable-pthreads --enable-videotoolbox --enable-audiotoolbox --install-name-dir=@rpath"
+    HW_ENCODERS="h264_videotoolbox hevc_videotoolbox" ;;
+  android)
+    # By name, not by path: FFmpeg records its configure line in the libraries.
+    PATH="$(echo "${ANDROID_NDK:?}"/toolchains/llvm/prebuilt/*/bin):$PATH"
+    CC=aarch64-linux-android24-clang CXX=aarch64-linux-android24-clang++
+    AR=llvm-ar RANLIB=llvm-ranlib STRIP=llvm-strip NM=llvm-nm HOST_CC=cc
+    LDFLAGS_OS="-Wl,-z,max-page-size=16384"
+    FF_OS="--target-os=android --enable-pthreads --enable-jni --enable-mediacodec"
+    HW_ENCODERS="h264_mediacodec hevc_mediacodec" ;;
+esac
+export CC CXX AR RANLIB STRIP NM
+PIC=-fPIC
+[ "$OS" != windows ] || PIC=""
+export CFLAGS="-O2 $PIC -fvisibility=hidden $CFLAGS_OS" LDFLAGS="$LDFLAGS_OS"
+CROSSING=yes
+[ "$TARGET" != linux-x86_64 ] || CROSSING=""
+D="$WORK/deps"
+export PKG_CONFIG_LIBDIR="$D/lib/pkgconfig" PKG_CONFIG_PATH=
+
+sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1; }
+row() { grep "^$1	" "$HERE/sources.tsv"; }
+# Prints the directory a source was unpacked to.
+source_of() {
+  version=$(row "$1" | cut -f 2) want=$(row "$1" | cut -f 3) url=$(row "$1" | cut -f 4)
+  file="$DL/$1-$version.archive"
+  [ -f "$file" ] || { curl -fsSL --retry 3 -o "$file.part" "$url" && mv "$file.part" "$file"; }
+  got=$(sha "$file")
+  [ "$got" = "$want" ] || { echo "$file: SHA-256 $got, expected $want" >&2; exit 1; }
+  mkdir -p "$WORK/src/$1"
+  tar xf "$file" -C "$WORK/src/$1" --strip-components=1
+  echo "$WORK/src/$1"
+}
+step() { # name command...: quiet unless it fails
+  name=$1; shift
+  # Not `if ! "$@"`: the shell ignores `set -e` inside a condition.
+  set +e
+  (set -e; "$@") >"$WORK/$name.log" 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then tail -40 "$WORK/$name.log" >&2; echo "FAIL $name" >&2; exit 1; fi
+  echo "done $name"
+}
+pc() { # name version libs [private libs]
+  printf 'Name: %s\nDescription: %s\nVersion: %s\nCflags: -I%s/include\nLibs: -L%s/lib %s\n' \
+    "$1" "$1" "$2" "$D" "$D" "$3" >"$D/lib/pkgconfig/$1.pc"
+}
+
+build_zlib() {
+  s=$(source_of zlib); cd "$s"
+  # Its configure looks at the machine it runs on; the few files need none of it.
+  for f in adler32 crc32 deflate inflate inftrees inffast trees zutil compress uncompr; do
+    $CC $CFLAGS -D_LARGEFILE64_SOURCE=1 -DHAVE_HIDDEN -c "$f.c" -o "$f.o"
+  done
+  "$AR" rcs libz.a adler32.o crc32.o deflate.o inflate.o inftrees.o inffast.o trees.o zutil.o compress.o uncompr.o
+  cp zlib.h zconf.h "$D/include/"; cp libz.a "$D/lib/"
+  pc zlib 1.3.2 -lz
+}
+build_dav1d() {
+  s=$(source_of dav1d); mkdir -p "$WORK/dav1d"; cd "$WORK/dav1d"
+  {
+    echo "[binaries]"
+    echo "c = ['$(echo "$CC" | sed "s/ /', '/g")']"; echo "ar = '$AR'"; echo "strip = '$STRIP'"
+    echo "[host_machine]"
+    system=$OS
+    case "$OS" in macos|ios*) system=darwin ;; esac
+    echo "system = '$system'"; echo "cpu_family = '$ARCH'"; echo "cpu = '$ARCH'"; echo "endian = 'little'"
+  } >cross.ini
+  meson setup --cross-file cross.ini --buildtype release --default-library static --prefix "$D" --libdir lib \
+    -Denable_tools=false -Denable_tests=false build "$s"
+  ninja -C build -j "$JOBS" install
+}
+build_opus() {
+  s=$(source_of opus); mkdir -p "$WORK/opus"; cd "$WORK/opus"
+  set -- --host="$HOST" --prefix="$D" --disable-shared --disable-doc --disable-extra-programs
+  # MinGW keeps the checked memcpy of _FORTIFY_SOURCE in a DLL of its own.
+  [ "$OS" != windows ] || set -- "$@" --disable-hardening
+  "$s/configure" "$@"
+  make -j"$JOBS" install
+}
+build_lame() {
+  s=$(source_of lame); mkdir -p "$WORK/lame"; cd "$WORK/lame"
+  "$s/configure" --host="$HOST" --prefix="$D" --disable-shared --disable-frontend --disable-decoder
+  make -j"$JOBS" install
+}
+build_libvpx() {
+  s=$(source_of libvpx); mkdir -p "$WORK/libvpx"; cd "$WORK/libvpx"
+  if [ "$ARCH" = x86_64 ]; then export AS=nasm; else export AS="$CC"; fi
+  LD="$CC" CROSS="$CROSS" "$s/configure" --target="$VPX" --prefix="$D" --enable-pic --disable-examples --disable-tools \
+    --disable-docs --disable-unit-tests --enable-vp9-highbitdepth --enable-runtime-cpu-detect
+  make -j"$JOBS" install
+}
+build_vaapi() {
+  s=$(source_of libva)
+  mkdir -p "$D/include/va"
+  cp "$s"/va/va*.h "$s"/va/drm/va_drm.h "$D/include/va/"
+  sed -e 's/@VA_API_MAJOR_VERSION@/1/' -e 's/@VA_API_MINOR_VERSION@/24/' -e 's/@VA_API_MICRO_VERSION@/0/' \
+    -e 's/@VA_API_VERSION@/1.24.0/' "$s/va/va_version.h.in" >"$D/include/va/va_version.h"
+  $CC $CFLAGS -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$D/include" -c "$HERE/shims/va.c" -o "$WORK/va.o"
+  "$AR" rcs "$D/lib/libpionva.a" "$WORK/va.o"
+  pc libva 1.24.0 "-lpionva -ldl -lpthread"
+  pc libva-drm 1.24.0 "-lpionva -ldl -lpthread"
+}
+
+# What `slim` keeps, beside what these select.
+SLIM_DECODERS="h264 hevc vp8 vp9 av1 libdav1d mpeg4 mpeg2video ffv1 mjpeg png gif webp bmp aac mp3 mp2 opus vorbis flac alac ac3 pcm_s16le pcm_s16be pcm_s24le pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_mulaw"
+SLIM_ENCODERS="mpeg4 mpeg2video ffv1 mjpeg png gif aac mp2 flac pcm_s16le pcm_s24le pcm_f32le"
+SLIM_MUXERS="mp4 mov ipod matroska webm mpegts mp3 wav flac ogg opus gif image2 adts avi null"
+SLIM_DEMUXERS="mov matroska mpegts mp3 wav flac ogg gif image2 image2pipe image_png_pipe image_jpeg_pipe image_webp_pipe image_bmp_pipe aac avi concat"
+SLIM_FILTERS="buffer buffersink abuffer abuffersink scale format fps crop pad overlay rotate transpose hflip vflip setpts asetpts trim atrim fade afade setsar setdar colorbalance colorchannelmixer hue lut3d unsharp gblur drawbox concat split asplit null anull aformat aresample volume amix atempo loudnorm highpass lowpass equalizer acompressor alimiter xfade acrossfade thumbnail tile yadif bwdif palettegen paletteuse chromakey colorkey alphamerge color testsrc testsrc2 sine anullsrc hwupload hwdownload"
+
+configure_ffmpeg() {
+  s=$(source_of ffmpeg); mkdir -p "$WORK/ffmpeg"; cd "$WORK/ffmpeg"
+  set -- --prefix=/ffmpeg --libdir=/ffmpeg/lib --shlibdir=/ffmpeg/lib --arch="$ARCH" \
+    --cc="$CC" --cxx="$CXX" --ar="$AR" --ranlib="$RANLIB" --nm="$NM" --strip="$STRIP" \
+    --enable-shared --disable-static --enable-pic --disable-debug --disable-autodetect \
+    --disable-programs --disable-doc --disable-network --disable-avdevice \
+    --pkg-config=pkg-config --pkg-config-flags=--static \
+    --extra-cflags="-I../deps/include $CFLAGS_OS" --extra-ldflags="-L../deps/lib $LDFLAGS_OS" \
+    --enable-zlib --enable-libdav1d $FF_OS
+  [ -z "$CROSSING" ] || set -- "$@" --enable-cross-compile
+  [ -z "$HOST_CC" ] || set -- "$@" --host-cc="$HOST_CC"
+  if [ "$FLAVOR" = full ]; then
+    set -- "$@" --enable-libopus --enable-libmp3lame --enable-libvpx
+  else
+    set -- "$@" --disable-everything --enable-protocol=file --enable-bsfs --enable-parsers --enable-hwaccels
+    for x in $SLIM_DECODERS; do set -- "$@" --enable-decoder="$x"; done
+    for x in $SLIM_ENCODERS $HW_ENCODERS; do set -- "$@" --enable-encoder="$x"; done
+    for x in $SLIM_MUXERS; do set -- "$@" --enable-muxer="$x"; done
+    for x in $SLIM_DEMUXERS; do set -- "$@" --enable-demuxer="$x"; done
+    for x in $SLIM_FILTERS; do set -- "$@" --enable-filter="$x"; done
+  fi
+  env -u CFLAGS -u LDFLAGS ../src/ffmpeg/configure "$@"
+  grep -q '^#define FFMPEG_LICENSE "LGPL version 2.1 or later"$' config.h || { echo "not LGPL 2.1+" >&2; return 1; }
+}
+build_ffmpeg() {
+  cd "$WORK/ffmpeg"
+  # GNU ld records LD_RUN_PATH: the libraries find each other in their own directory.
+  LD_RUN_PATH='$ORIGIN' make -j"$JOBS"
+  make install DESTDIR="$WORK/stage"
+}
+
+step zlib build_zlib
+pids=""
+deps=dav1d
+[ "$FLAVOR" = slim ] || deps="$deps opus lame libvpx"
+[ "$OS" != linux ] || deps="$deps vaapi"
+for d in $deps; do (step "$d" "build_$d") & pids="$pids $!"; done
+for p in $pids; do wait "$p"; done
+step configure configure_ffmpeg
+step ffmpeg build_ffmpeg
+
+P="$OUT/pkg/ffmpeg-$TARGET-$FLAVOR"
+mkdir -p "$P/lib" "$P/licenses"
+cp -R "$WORK/stage/ffmpeg/include" "$P/include"
+# One file per library, under the name programs load it by, and the plain name for the linker.
+B="$WORK/stage/ffmpeg"
+for lib in avutil swresample swscale avcodec avformat avfilter; do
+  case "$OS" in
+    windows)
+      cp "$B/bin/$lib"-*.dll "$P/lib/"
+      cp "$B/lib/lib$lib.dll.a" "$P/lib/"
+      "$STRIP" --strip-unneeded "$P/lib/$lib"-*.dll ;;
+    macos)
+      real=$(readlink -f "$B/lib/lib$lib.dylib")
+      name=$(otool -D "$real" | sed -n '$s,.*/,,p')
+      cp "$real" "$P/lib/$name"
+      strip -x "$P/lib/$name"
+      codesign -f -s - "$P/lib/$name"
+      ln -s "$name" "$P/lib/lib$lib.dylib" ;;
+    ios*)
+      # Apps embed frameworks, one library in each; the plain name beside them is for the linker.
+      f="$P/lib/lib$lib.framework"
+      mkdir -p "$f"
+      cp "$(readlink -f "$B/lib/lib$lib.dylib")" "$f/lib$lib"
+      strip -x "$f/lib$lib"
+      install_name_tool -id "@rpath/lib$lib.framework/lib$lib" "$f/lib$lib"
+      for dep in $(otool -L "$f/lib$lib" | sed -n '2,$s,.*@rpath/\(lib[a-z]*\.[0-9]*\.dylib\) .*,\1,p'); do
+        install_name_tool -change "@rpath/$dep" "@rpath/${dep%%.*}.framework/${dep%%.*}" "$f/lib$lib"
+      done
+      platform=iPhoneOS
+      [ "$OS" = ios ] || platform=iPhoneSimulator
+      sed -e "s/@NAME@/lib$lib/g" -e "s/@VERSION@/$(row ffmpeg | cut -f 2)/g" -e "s/@PLATFORM@/$platform/" \
+        "$HERE/framework.plist" >"$f/Info.plist"
+      codesign -f -s - "$f"
+      ln -s "lib$lib.framework/lib$lib" "$P/lib/lib$lib.dylib" ;;
+    android)
+      cp "$B/lib/lib$lib.so" "$P/lib/"
+      "$STRIP" --strip-unneeded "$P/lib/lib$lib.so" ;;
+    linux)
+      real=$(readlink -f "$B/lib/lib$lib.so")
+      name=$("${CROSS}readelf" -d "$real" | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p')
+      cp "$real" "$P/lib/$name"
+      "$STRIP" --strip-unneeded "$P/lib/$name"
+      "${CROSS}readelf" -d "$P/lib/$name" | grep -q '\[$ORIGIN\]' || { echo "$name: no \$ORIGIN" >&2; exit 1; }
+      ln -s "$name" "$P/lib/lib$lib.so" ;;
+  esac
+done
+S="$WORK/src"
+cp "$S/ffmpeg/COPYING.LGPLv2.1" "$S/ffmpeg/LICENSE.md" "$P/licenses/"
+cp "$S/zlib/LICENSE" "$P/licenses/zlib.txt"
+cp "$S/dav1d/COPYING" "$P/licenses/dav1d.txt"
+if [ "$FLAVOR" = full ]; then
+  cp "$S/opus/COPYING" "$P/licenses/opus.txt"
+  cp "$S/lame/COPYING" "$P/licenses/lame-LGPL.txt"
+  cat "$S/libvpx/LICENSE" "$S/libvpx/PATENTS" >"$P/licenses/libvpx.txt"
+fi
+[ "$OS" != linux ] || cp "$S/libva/COPYING" "$P/licenses/libva.txt"
+cp "$HERE/sources.tsv" "$P/"
+{
+  echo "target: $TARGET $FLAVOR"
+  echo "compiler: $($CC --version | head -1)"
+  sed -n 's/^#define FFMPEG_CONFIGURATION "\(.*\)"$/configure: \1/p' "$WORK/ffmpeg/config.h"
+} >"$P/BUILD.txt"
+cd "$OUT/pkg"
+find "ffmpeg-$TARGET-$FLAVOR" \( -type f -o -type l \) | LC_ALL=C sort >"$WORK/files"
+if tar --version | grep -q GNU; then
+  tar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --mode='u=rwX,go=rX' \
+    -cJf "$OUT/ffmpeg-$TARGET-$FLAVOR.tar.xz" -T "$WORK/files"
+else
+  xargs touch -h -t 202611280000 <"$WORK/files"
+  tar --no-mac-metadata --uid 0 --gid 0 --numeric-owner -cJf "$OUT/ffmpeg-$TARGET-$FLAVOR.tar.xz" -T "$WORK/files"
+fi
+sha "$OUT/ffmpeg-$TARGET-$FLAVOR.tar.xz"

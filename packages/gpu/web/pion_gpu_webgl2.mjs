@@ -857,7 +857,7 @@ export function attachGpuBridge(rt, opts = {}) {
   //   ext    KHR_parallel_shader_compile, whose COMPLETION_STATUS_KHR never waits for the compiler
   //   dirty  commands were sent since `fence`
   //   fence  a sync object the GPU process has not passed yet
-  //   rtOk   attachment formats known to make a complete framebuffer
+  //   rtOk   float attachment formats known to make a complete framebuffer
   const PIPE_COMPILING = 1;
   const ctxStates = new WeakMap();
   function ctxState(gl) {
@@ -1847,10 +1847,11 @@ export function attachGpuBridge(rt, opts = {}) {
         gl.bindTexture(gl.TEXTURE_2D, null);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, depthAttachmentGl(gl, depthFmt), gl.TEXTURE_2D, rt.depth.glTex, 0);
       }
-      // Completeness follows from the attachment formats: asked (which waits) once for each combination.
+      // Every combination of the other formats is complete by the specification (OpenGL ES 3.0, 4.4.4). A float one is
+      // asked once, since the question waits.
       const st = ctxState(gl);
       const rtKey = `${colorFmt}:${depthFmt}:${samples}`;
-      const known = st.rtOk.has(rtKey);
+      const known = !isFloatFmt(colorFmt) || st.rtOk.has(rtKey);
       let ok = known || gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
       if (samples > 1) {
         rt.msaaColor = gl.createRenderbuffer();

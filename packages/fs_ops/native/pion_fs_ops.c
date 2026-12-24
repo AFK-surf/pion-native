@@ -5752,10 +5752,22 @@ static void watch_pipe_drain(int rfd) {
     }
 }
 
-// Timed condvar wait capped at 1s per slice so wall-clock jumps cannot hang a monotonic deadline.
+// Monotonic / relative timed condvar wait (immune to wall-clock jumps).
+#if defined(__linux__)
+static void watch_cond_init(pion_fs_ops_cond_t *c) {
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        (void)pthread_cond_init(c, &attr);
+        (void)pthread_condattr_destroy(&attr);
+    } else {
+        (void)pthread_cond_init(c, NULL);
+    }
+}
+
 static void watch_cond_timedwait_ns(pion_fs_ops_cond_t *c, pion_fs_ops_lock_t *l, int64_t rem_ns) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t slice = rem_ns > 1000000000LL ? 1000000000LL : rem_ns;
     if (slice < 1000LL) {
         slice = 1000LL;
@@ -5768,6 +5780,18 @@ static void watch_cond_timedwait_ns(pion_fs_ops_cond_t *c, pion_fs_ops_lock_t *l
     }
     (void)pthread_cond_timedwait(c, l, &ts);
 }
+#elif defined(__APPLE__) && TARGET_OS_OSX
+static void watch_cond_timedwait_ns(pion_fs_ops_cond_t *c, pion_fs_ops_lock_t *l, int64_t rem_ns) {
+    int64_t slice = rem_ns > 1000000000LL ? 1000000000LL : rem_ns;
+    if (slice < 1000LL) {
+        slice = 1000LL;
+    }
+    struct timespec rel;
+    rel.tv_sec = (time_t)(slice / 1000000000LL);
+    rel.tv_nsec = (long)(slice % 1000000000LL);
+    (void)pthread_cond_timedwait_relative_np(c, l, &rel);
+}
+#endif
 #endif
 
 #if defined(__linux__)
@@ -6126,7 +6150,7 @@ static int64_t watch_open_platform(const char *root, int64_t root_len,
         return PION_FS_OPS_E_NOMEM;
     }
     pthread_mutex_init(&w->state_lock, NULL);
-    pthread_cond_init(&w->poll_cond, NULL);
+    watch_cond_init(&w->poll_cond);
     w->ifd = -1;
     w->root_fd = rfd;
     w->wake_pipe[0] = -1;
@@ -6709,7 +6733,8 @@ static int64_t watch_open_platform(const char *root, int64_t root_len,
     FSEventStreamContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.info = w;
-    FSEventStreamCreateFlags flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer;
+    FSEventStreamCreateFlags flags =
+        kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot;
     w->stream = FSEventStreamCreate(kCFAllocatorDefault, watch_fsevents_cb, &ctx, cf_paths, since_id, 0.01, flags);
     CFRelease(cf_paths);
     if (w->stream == NULL) {

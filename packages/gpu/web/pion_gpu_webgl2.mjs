@@ -1739,7 +1739,7 @@ export function attachGpuBridge(rt, opts = {}) {
         gl.samplerParameteri(glSamp, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
         gl.samplerParameteri(glSamp, gl.TEXTURE_COMPARE_FUNC, cmpGl(gl, compare));
       }
-      const rc = glStatus(gl, errPtr, "sampler");
+      const rc = sent(gl, errPtr, "sampler");
       if (rc !== PION_GPU_OK) {
         if (glSamp) gl.deleteSampler(glSamp);
         return BigInt(rc);

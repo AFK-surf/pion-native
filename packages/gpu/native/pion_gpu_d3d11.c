@@ -1716,6 +1716,12 @@ static int decode_b64_dxbc(const char *p, size_t len, unsigned char **out_buf, s
   return 1;
 }
 
+#ifdef PION_GPU_TESTING
+/* C suite only: the next CreateVertexShader reports the device removed. */
+static volatile LONG g_test_removed;
+void pion_gpu_test_d3d11_remove_next(void) { InterlockedExchange(&g_test_removed, 1); }
+#endif
+
 int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t *ub_min_size,
                      char **err) {
   pg_d3d_dev *d = (pg_d3d_dev *)dev;
@@ -1785,6 +1791,7 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   } else {
     const UINT flags = D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR | D3DCOMPILE_ENABLE_STRICTNESS |
                        D3DCOMPILE_OPTIMIZATION_LEVEL1;
+    PG_COMPILE_POINT(0);
     hr = g_d3d_compile(pd->hlsl_source, src_len, NULL, NULL, NULL, pd->hlsl_vertex_entry, "vs_4_0",
                        flags, 0, &vs_blob, &err_blob);
     if (FAILED(hr) || !vs_blob) {
@@ -1820,6 +1827,7 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
         err_blob = NULL;
       }
     }
+    PG_COMPILE_POINT(1);
     vs_ptr = vs_blob->lpVtbl->GetBufferPointer(vs_blob);
     vs_len = vs_blob->lpVtbl->GetBufferSize(vs_blob);
     if (ps_blob) {
@@ -1851,7 +1859,13 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
     return PION_GPU_E_OUT_OF_MEMORY;
   }
 
+  PG_COMPILE_POINT(2);
   hr = ID3D11Device_CreateVertexShader(d->dev, vs_ptr, vs_len, NULL, &p->vs);
+#ifdef PION_GPU_TESTING
+  if (InterlockedExchange(&g_test_removed, 0)) {
+    hr = DXGI_ERROR_DEVICE_REMOVED;
+  }
+#endif
   if (FAILED(hr) || !p->vs) {
     set_hr_err(err, "pipeline: CreateVertexShader failed", hr);
     rc = pipe_create_status(hr);
@@ -1888,6 +1902,7 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
       goto fail;
     }
   }
+  PG_COMPILE_POINT(3);
   free(vs_owned);
   free(ps_owned);
   vs_owned = ps_owned = NULL;
@@ -1996,6 +2011,8 @@ typedef struct pg_pipe_batch_ctx {
   int64_t *ub_min_size;
   int *rcs;
   char **errs;
+  pgb_cancelled_fn cancelled; /* jobs only */
+  void *cancel_ctx;
 } pg_pipe_batch_ctx;
 
 static DWORD WINAPI pg_pipe_batch_worker(LPVOID arg) {
@@ -2005,6 +2022,10 @@ static DWORD WINAPI pg_pipe_batch_worker(LPVOID arg) {
     if (i >= c->n) {
       break;
     }
+    if (c->cancelled && c->cancelled(c->cancel_ctx)) {
+      c->rcs[i] = PION_GPU_E_INVALID_HANDLE;
+      continue;
+    }
     c->rcs[i] = pgb_pipeline_new(
         c->dev, &c->descs[i], &c->out[i],
         c->ub_min_size + (size_t)i * (PION_GPU_MAX_BINDING_SLOT + 1), &c->errs[i]);
@@ -2012,8 +2033,11 @@ static DWORD WINAPI pg_pipe_batch_worker(LPVOID arg) {
   return 0;
 }
 
-int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out,
-                      int64_t *ub_min_size, int *failed, char **err) {
+/* A batch, on the device thread (`cancelled` NULL) or for a job on any other. It uses only
+ * `dev->dev` (an ID3D11Device is free-threaded; SINGLETHREADED ones are never adopted). */
+static int build_batch(pg_d3d_dev *dev, const pgb_pipeline_desc *d, int n, void **out,
+                       int64_t *ub_min_size, pgb_cancelled_fn cancelled, void *cancel_ctx,
+                       int *failed, char **err) {
   *failed = -1;
   for (int i = 0; i < n; i++) {
     out[i] = NULL;
@@ -2033,7 +2057,7 @@ int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out,
   char *errs[PION_GPU_MAX_BATCH_PIPELINES];
   memset(rcs, 0, sizeof rcs);
   memset(errs, 0, sizeof errs);
-  pg_pipe_batch_ctx ctx = {dev, d, n, 0, out, ub_min_size, rcs, errs};
+  pg_pipe_batch_ctx ctx = {dev, d, n, 0, out, ub_min_size, rcs, errs, cancelled, cancel_ctx};
   SYSTEM_INFO si;
   GetSystemInfo(&si);
   int threads = (int)si.dwNumberOfProcessors;
@@ -2079,6 +2103,59 @@ int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out,
   for (int i = 0; i < n; i++) {
     free(errs[i]);
   }
+  return PION_GPU_OK;
+}
+
+int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out,
+                      int64_t *ub_min_size, int *failed, char **err) {
+  return build_batch((pg_d3d_dev *)dev, d, n, out, ub_min_size, NULL, NULL, failed, err);
+}
+
+const int pgb_free_needs_device_thread = 0; /* the device and its objects are free-threaded */
+
+/* A job's context: its own reference to the ID3D11Device and nothing else, so no job can reach the
+ * immediate context. */
+int pgb_job_open(void *dev, void **job, char **err) {
+  const pg_d3d_dev *d = (const pg_d3d_dev *)dev;
+  int rc = ensure_d3dcompiler(err);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
+  pg_d3d_dev *j = (pg_d3d_dev *)calloc(1, sizeof *j);
+  if (!j) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  j->dev = d->dev;
+  ID3D11Device_AddRef(j->dev);
+  j->fl = d->fl;
+  j->adopted = 1;
+  *job = j;
+  return PION_GPU_OK;
+}
+
+void pgb_job_close(void *job) {
+  pg_d3d_dev *j = (pg_d3d_dev *)job;
+  ID3D11Device_Release(j->dev);
+  free(j);
+}
+
+int pgb_job_compile(void *job, const pgb_pipeline_desc *d, int n, void **out, int64_t *ub_min_size,
+                    pgb_cancelled_fn cancelled, void *ctx, int *failed, char **err) {
+  return build_batch((pg_d3d_dev *)job, d, n, out, ub_min_size, cancelled, ctx, failed, err);
+}
+
+void pgb_job_discard(void *job, void **pipes, int n) {
+  for (int i = 0; i < n; i++) {
+    pgb_pipeline_free(job, pipes[i]);
+    pipes[i] = NULL;
+  }
+}
+
+int pgb_job_adopt(void *dev, void **pipes, int n, char **err) {
+  (void)dev;
+  (void)pipes;
+  (void)n;
+  (void)err;
   return PION_GPU_OK;
 }
 

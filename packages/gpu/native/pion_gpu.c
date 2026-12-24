@@ -9,7 +9,14 @@
  * waits on `g_cond` until its pins drain, frees the slot (generation bump: every copy of the
  * handle is dead from then on; a slot whose generation reaches 2^47 - 1 is retired, never
  * reused), and frees the backend object under the device lock, outside `g_table_lock`.
- * Closing a device does the same for the device itself, then for every object it owns. */
+ * Closing a device does the same for the device itself, then for every object it owns.
+ *
+ * Pipeline jobs (`pion_gpu_pipeline_job_*`) are the one exception to draining: a job lives in its
+ * own generation-checked table (also under `g_table_lock`) and a running one is never waited for.
+ * Dropping it, or closing its device, kills the handle and marks it cancelled; the thread inside
+ * `pion_gpu_pipeline_job_run` then owns it and frees it as its last step. A compiled one is freed
+ * by `drop` itself, except where that takes the device thread: there it keeps its slot, so that it
+ * counts as a live job, until that thread has freed its pipelines, a few in each call. */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -57,6 +64,7 @@ typedef struct pg_device {
   void *bk;
   pgb_caps caps;
   int adopted;
+  int dropped_jobs; /* in `g_jobs`, for the device thread to free; g_table_lock */
 } pg_device;
 
 typedef struct pg_buffer {
@@ -126,6 +134,43 @@ static pg_slot g_slots[PION_GPU_MAX_SLOTS];
 static uint32_t g_free[PION_GPU_MAX_SLOTS];
 static uint32_t g_nfree;
 static uint32_t g_used; /* slots [0, g_used) have been handed out at least once */
+
+/* Pipeline jobs. `state` goes NEW -> RUNNING -> DONE; everything here is guarded by
+ * `g_table_lock`, except what the batch points to, which belongs to the running thread alone while
+ * RUNNING. The table owns a job until its slot is freed: then whoever freed it does, or, when it
+ * is RUNNING, the running thread (`cancelled` tells it so). */
+enum { JOB_NEW = 0, JOB_RUNNING, JOB_DONE };
+
+typedef struct pg_batch {
+  int n, parsed;
+  pgb_pipeline_desc *pds;
+  pg_pipeline **ps;
+  void **bks;
+  int64_t *ub;
+} pg_batch;
+
+typedef struct pg_job {
+  pg_batch b;
+  void *bk; /* the backend's job context */
+  uint32_t dev_slot;
+  uint64_t dev_gen;
+  int state, cancelled;
+  int rc, bad; /* DONE: the batch's status and failing index */
+  char *msg;   /* DONE: its message, prefixed; with good pipelines a note, or NULL */
+  int freed;   /* dropped: how many of its pipelines the device thread has freed */
+  struct pg_job *next;
+} pg_job;
+
+typedef struct pg_job_slot {
+  uint64_t gen;
+  pg_job *job;
+} pg_job_slot;
+
+/* A job handle's slot index starts past every object's, so neither is ever taken for the other. */
+#define JOB_INDEX_BASE ((uint32_t)PION_GPU_MAX_SLOTS)
+_Static_assert(PION_GPU_MAX_SLOTS + PION_GPU_MAX_PIPELINE_JOBS <= 0x10000,
+               "object and job indices must fit a handle's 16 bits");
+static pg_job_slot g_jobs[PION_GPU_MAX_PIPELINE_JOBS];
 
 /* ------------------------------------------------------------------------------------------ */
 /* Helpers                                                                                      */
@@ -510,6 +555,9 @@ static void destroy_obj(int64_t dev, int64_t h, int kind) {
   unpin(di);
 }
 
+static pg_job *take_device_jobs_locked(uint32_t di, uint64_t dgen);
+static void free_jobs(pg_device *d, pg_job *list);
+
 /* ------------------------------------------------------------------------------------------ */
 /* Device                                                                                       */
 /* ------------------------------------------------------------------------------------------ */
@@ -559,6 +607,7 @@ void pion_gpu_device_close(int64_t dev) {
   drain_locked((uint32_t)d);
   pg_device *dv = device_obj((uint32_t)d);
   const uint64_t dgen = g_slots[d].gen;
+  pg_job *jobs = take_device_jobs_locked((uint32_t)d, dgen);
   pg_unlock(&g_table_lock);
   /* No call holds the device any more and none can pin it (it is closing), so none can reach
    * its objects either. Free them in fixed-size batches, no heap allocation: each batch is taken
@@ -598,6 +647,7 @@ void pion_gpu_device_close(int64_t dev) {
       pg_unlock(&dv->lock);
     }
   }
+  free_jobs(dv, jobs);
   pg_lock(&g_table_lock);
   free_slot_locked((uint32_t)d);
   pg_unlock(&g_table_lock);
@@ -1457,26 +1507,25 @@ static void discard_batch(pg_device *d, pg_pipeline **ps, int n) {
   }
 }
 
-int pion_gpu_pipelines_new(int64_t dev, const void *descs, int64_t len, int64_t *out, int64_t cap,
-                           int32_t *failed_index, char **err) {
-  if (failed_index) {
-    *failed_index = -1;
-  }
+#define PG_UB_SLOTS ((size_t)PION_GPU_MAX_BINDING_SLOT + 1)
+
+/* The pipeline count a batch begins with, or a status. */
+static int batch_count(const void *descs, int64_t len, char **err) {
   if (!descs || len < 4 || len > PION_GPU_MAX_BATCH_BYTES) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline batch");
   }
-  const unsigned char *bytes = (const unsigned char *)descs;
-  uint32_t count = rd_u32_at(bytes);
+  uint32_t count = rd_u32_at((const unsigned char *)descs);
   if (count > PION_GPU_MAX_BATCH_PIPELINES) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "too many pipelines in one batch (at most 256)");
   }
-  if (count > 0 && (!out || cap < (int64_t)count)) {
-    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "pipeline batch output too small");
-  }
-  /* Frame first (offsets only), so a malformed frame never parses any descriptor. */
-  int64_t off[PION_GPU_MAX_BATCH_PIPELINES], dlen[PION_GPU_MAX_BATCH_PIPELINES];
+  return (int)count;
+}
+
+/* Finds the `count` descriptors behind it (offsets only, so a malformed frame never parses any). */
+static int batch_frame(const unsigned char *bytes, int64_t len, int count, int64_t *off,
+                       int64_t *dlen, char **err) {
   int64_t pos = 4;
-  for (uint32_t i = 0; i < count; i++) {
+  for (int i = 0; i < count; i++) {
     if (len - pos < 4) {
       return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline batch");
     }
@@ -1492,7 +1541,125 @@ int pion_gpu_pipelines_new(int64_t dev, const void *descs, int64_t len, int64_t 
   if (pos != len) {
     return fail(err, PION_GPU_E_INVALID_ARGUMENT, "malformed pipeline batch");
   }
-  if (count == 0) {
+  return PION_GPU_OK;
+}
+
+/* Allocates `b` for `n` pipelines and parses every descriptor (outside every lock). `b` is
+ * released with `batch_free` whatever this returns. */
+static int batch_parse(pg_batch *b, const unsigned char *bytes, const int64_t *off,
+                       const int64_t *dlen, int n, int *bad, char **err) {
+  b->n = n;
+  b->pds = (pgb_pipeline_desc *)calloc((size_t)n, sizeof *b->pds);
+  b->ps = (pg_pipeline **)calloc((size_t)n, sizeof *b->ps);
+  b->bks = (void **)calloc((size_t)n, sizeof *b->bks);
+  b->ub = (int64_t *)calloc((size_t)n * PG_UB_SLOTS, sizeof *b->ub);
+  if (!b->pds || !b->ps || !b->bks || !b->ub) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  while (b->parsed < n) {
+    int i = b->parsed++; /* counted first: its partial strings are freed with the rest */
+    int rc = parse_pipeline(bytes + off[i], dlen[i], &b->pds[i], err);
+    if (rc != PION_GPU_OK) {
+      *bad = i;
+      return rc;
+    }
+  }
+  return PION_GPU_OK;
+}
+
+/* Checks every descriptor against the pinned device `d` and makes the core objects. */
+static int batch_meta(const pg_device *d, pg_batch *b, int *bad, char **err) {
+  for (int i = 0; i < b->n; i++) {
+    b->ps[i] = (pg_pipeline *)calloc(1, sizeof **b->ps);
+    if (!b->ps[i]) {
+      return PION_GPU_E_OUT_OF_MEMORY;
+    }
+    int rc = pipeline_meta(d, &b->pds[i], b->ps[i], err);
+    if (rc != PION_GPU_OK) {
+      *bad = i;
+      return rc;
+    }
+  }
+  return PION_GPU_OK;
+}
+
+/* Hands the backend's pipelines and uniform sizes over to the core objects. */
+static void batch_take_backend(pg_batch *b) {
+  for (int i = 0; i < b->n; i++) {
+    b->ps[i]->bk = b->bks[i];
+    b->bks[i] = NULL;
+    memcpy(b->ps[i]->ub_min, b->ub + (size_t)i * PG_UB_SLOTS, sizeof b->ps[i]->ub_min);
+  }
+}
+
+/* Publishes all or nothing: one g_table_lock hold, after checking there is room for every slot
+ * (a free slot always has a generation below the maximum, so none of these can fail). */
+static int batch_publish(pg_batch *b, uint32_t di, int64_t *out, char **err) {
+  pg_lock(&g_table_lock);
+  if ((int64_t)g_nfree + (PION_GPU_MAX_SLOTS - (int64_t)g_used) < b->n) {
+    pg_unlock(&g_table_lock);
+    return fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
+  }
+  for (int i = 0; i < b->n; i++) {
+    out[i] = alloc_slot_locked(K_PIPELINE, b->ps[i], di);
+  }
+  pg_unlock(&g_table_lock);
+  for (int i = 0; i < b->n; i++) {
+    b->ps[i] = NULL; /* owned by the table now */
+  }
+  return b->n;
+}
+
+static void batch_free_descs(pg_batch *b) {
+  for (int i = 0; i < b->parsed; i++) {
+    free_pipeline_desc(&b->pds[i]);
+  }
+  b->parsed = 0;
+  free(b->pds);
+  b->pds = NULL;
+}
+
+/* Frees what is left of a batch; its backend pipelines are gone or handed over already. */
+static void batch_free(pg_batch *b) {
+  batch_free_descs(b);
+  for (int i = 0; b->ps && i < b->n; i++) {
+    free(b->ps[i]);
+  }
+  free(b->ps);
+  free(b->bks);
+  free(b->ub);
+  memset(b, 0, sizeof *b);
+}
+
+/* Reports a batch failure: `bad` is the failing index, or -1. */
+static int batch_fail(int rc, int bad, int32_t *failed_index, char **err) {
+  if (bad >= 0) {
+    prefix_err(err, bad, rc);
+    if (failed_index) {
+      *failed_index = bad;
+    }
+  }
+  return rc;
+}
+
+int pion_gpu_pipelines_new(int64_t dev, const void *descs, int64_t len, int64_t *out, int64_t cap,
+                           int32_t *failed_index, char **err) {
+  if (failed_index) {
+    *failed_index = -1;
+  }
+  int n = batch_count(descs, len, err);
+  if (n < 0) {
+    return n;
+  }
+  if (n > 0 && (!out || cap < (int64_t)n)) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "pipeline batch output too small");
+  }
+  int64_t off[PION_GPU_MAX_BATCH_PIPELINES], dlen[PION_GPU_MAX_BATCH_PIPELINES];
+  int rc = batch_frame((const unsigned char *)descs, len, n, off, dlen, err);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
+  if (n == 0) {
     /* Still a device call: a closed or foreign device is refused like any other. */
     int64_t di = pin_device(dev);
     if (di < 0) {
@@ -1501,112 +1668,415 @@ int pion_gpu_pipelines_new(int64_t dev, const void *descs, int64_t len, int64_t 
     unpin((uint32_t)di);
     return 0;
   }
-  const int n = (int)count;
-  const size_t ubn = PION_GPU_MAX_BINDING_SLOT + 1;
-  pgb_pipeline_desc *pds = (pgb_pipeline_desc *)calloc((size_t)n, sizeof *pds);
-  pg_pipeline **ps = (pg_pipeline **)calloc((size_t)n, sizeof *ps);
-  void **bks = (void **)calloc((size_t)n, sizeof *bks);
-  int64_t *ub = (int64_t *)calloc((size_t)n * ubn, sizeof *ub);
-  int parsed = 0, pinned = 0, bad = -1;
-  int64_t di = -1;
-  int rc = PION_GPU_OK;
-  pg_device *d = NULL;
-  if (!pds || !ps || !bks || !ub) {
-    rc = PION_GPU_E_OUT_OF_MEMORY;
-    goto out;
+  pg_batch b;
+  memset(&b, 0, sizeof b);
+  int bad = -1;
+  /* Every descriptor parses before the device is touched. */
+  rc = batch_parse(&b, (const unsigned char *)descs, off, dlen, n, &bad, err);
+  if (rc != PION_GPU_OK) {
+    batch_free(&b);
+    return batch_fail(rc, bad, failed_index, err);
   }
-  /* Every descriptor parses (outside every lock) before the device is touched. */
-  for (; parsed < n; parsed++) {
-    rc = parse_pipeline(bytes + off[parsed], dlen[parsed], &pds[parsed], err);
-    if (rc != PION_GPU_OK) {
-      bad = parsed;
-      parsed++; /* its partial strings are freed with the rest */
-      goto out;
-    }
-  }
-  di = pin_device(dev);
+  int64_t di = pin_device(dev);
   if (di < 0) {
-    rc = PION_GPU_E_INVALID_HANDLE;
-    goto out;
+    batch_free(&b);
+    return PION_GPU_E_INVALID_HANDLE;
   }
-  pinned = 1;
-  d = device_obj((uint32_t)di);
+  pg_device *d = device_obj((uint32_t)di);
+  rc = batch_meta(d, &b, &bad, err);
+  if (rc == PION_GPU_OK) {
+    rc = dev_enter(d);
+    if (rc == PION_GPU_OK) {
+      int bfail = -1;
+      rc = pgb_pipelines_new(d->bk, b.pds, n, b.bks, b.ub, &bfail, err);
+      if (rc == PION_GPU_OK) {
+        batch_take_backend(&b);
+      } else {
+        bad = bfail >= 0 && bfail < n ? bfail : -1;
+      }
+      rc = leave_with(d, rc);
+    }
+  }
+  if (rc == PION_GPU_OK) {
+    rc = batch_publish(&b, (uint32_t)di, out, err);
+  }
+  if (rc < 0) {
+    discard_batch(d, b.ps, n);
+    batch_fail(rc, bad, failed_index, err);
+  }
+  batch_free(&b);
+  unpin((uint32_t)di);
+  return rc;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Pipeline jobs                                                                                */
+/* ------------------------------------------------------------------------------------------ */
+
+#ifdef PION_GPU_TESTING
+#include <stdatomic.h>
+static void (*_Atomic g_test_compile_hook)(int phase);
+void pion_gpu_test_set_compile_hook(void (*hook)(int phase)) {
+  atomic_store(&g_test_compile_hook, hook);
+}
+void pgb_test_compile_point(int phase) {
+  void (*hook)(int phase) = atomic_load(&g_test_compile_hook);
+  if (hook) {
+    hook(phase);
+  }
+}
+/* Live job contexts: compiled or not, dropped or not, until the last thread let go of them. */
+static _Atomic int g_test_live_jobs;
+int pion_gpu_test_live_jobs(void) { return atomic_load(&g_test_live_jobs); }
+static void count_job(int by) { (void)atomic_fetch_add(&g_test_live_jobs, by); }
+#else
+static void count_job(int by) { (void)by; }
+#endif
+
+/* The job `h` names while its handle lives; NULL otherwise. */
+static pg_job *lookup_job_locked(int64_t h) {
+  if (h <= 0) {
+    return NULL;
+  }
+  uint32_t idx = (uint32_t)((uint64_t)h & 0xFFFFu);
+  uint64_t gen = (uint64_t)h >> 16;
+  if (idx < JOB_INDEX_BASE || idx >= JOB_INDEX_BASE + PION_GPU_MAX_PIPELINE_JOBS) {
+    return NULL;
+  }
+  const pg_job_slot *s = &g_jobs[idx - JOB_INDEX_BASE];
+  return s->gen == gen && s->job && !s->job->cancelled ? s->job : NULL;
+}
+
+/* Registers `j`: its handle, or -1 when every slot is taken (dropped jobs keep theirs until they
+ * are freed). A slot whose generation reached the
+ * maximum is never handed out again. */
+static int64_t alloc_job_locked(pg_job *j) {
+  for (uint32_t i = 0; i < PION_GPU_MAX_PIPELINE_JOBS; i++) {
+    pg_job_slot *s = &g_jobs[i];
+    if (!s->job && s->gen < GEN_MAX) {
+      s->gen += 1;
+      s->job = j;
+      return (int64_t)((s->gen << 16) | (JOB_INDEX_BASE + i));
+    }
+  }
+  return -1;
+}
+
+/* Takes a job off the table (its handle is dead) and marks it cancelled. Returns 1 when the caller owns the job now, 0
+ * when a thread is running it (that thread frees it). */
+static int take_job_locked(pg_job_slot *s) {
+  pg_job *j = s->job;
+  s->job = NULL;
+  j->cancelled = 1;
+  return j->state != JOB_RUNNING;
+}
+
+static pg_job_slot *job_slot(int64_t h) {
+  return &g_jobs[((uint64_t)h & 0xFFFFu) - JOB_INDEX_BASE];
+}
+
+/* Frees a job that holds no compiled pipeline any more. */
+static void free_job(pg_job *j) {
+#ifdef PION_GPU_TESTING
+  for (int i = 0; j->b.bks && i < j->b.n; i++) {
+    if (j->b.bks[i]) {
+      fprintf(stderr, "a pipeline job ends without freeing what it compiled\n");
+      abort();
+    }
+  }
+#endif
+  batch_free(&j->b);
+  if (j->bk) {
+    pgb_job_close(j->bk);
+    count_job(-1);
+  }
+  free(j->msg);
+  free(j);
+}
+
+/* Closing device `di`: takes every job of it nobody is running, dropped ones too. */
+static pg_job *take_device_jobs_locked(uint32_t di, uint64_t dgen) {
+  pg_job *list = NULL;
+  device_obj(di)->dropped_jobs = 0;
+  for (uint32_t i = 0; i < PION_GPU_MAX_PIPELINE_JOBS; i++) {
+    pg_job *j = g_jobs[i].job;
+    if (j && j->dev_slot == di && j->dev_gen == dgen && take_job_locked(&g_jobs[i])) {
+      j->next = list;
+      list = j;
+    }
+  }
+  return list;
+}
+
+/* Frees what jobs compiled, on the device thread (device lock not held). */
+static void free_compiled(pg_device *d, void **bks, int n) {
+  pg_lock(&d->lock);
+  int entered = pgb_enter(d->bk) == PION_GPU_OK;
   for (int i = 0; i < n; i++) {
-    ps[i] = (pg_pipeline *)calloc(1, sizeof **ps);
-    if (!ps[i]) {
-      rc = PION_GPU_E_OUT_OF_MEMORY;
-      goto out;
+    if (bks[i]) {
+      pgb_pipeline_free(d->bk, bks[i]);
+      bks[i] = NULL;
     }
-    rc = pipeline_meta(d, &pds[i], ps[i], err);
-    if (rc != PION_GPU_OK) {
-      bad = i;
-      goto out;
+  }
+  if (entered) {
+    (void)pgb_leave(d->bk); /* teardown: see discard_obj */
+  }
+  pg_unlock(&d->lock);
+}
+
+/* Frees jobs with all they compiled, on the device thread. */
+static void free_jobs(pg_device *d, pg_job *list) {
+  while (list) {
+    pg_job *j = list;
+    list = j->next;
+    free_compiled(d, j->b.bks, j->b.n);
+    free_job(j);
+  }
+}
+
+/* Frees the next few pipelines of dropped jobs of the pinned device `di`, and the jobs that have none
+ * left: a few, because this runs inside a frame, whatever was dropped before it. The caller has
+ * checked that this thread can enter the device. */
+#define REAP_PIPELINES 8
+static void reap_dropped(uint32_t di) {
+  pg_device *d = device_obj(di);
+  void *bks[REAP_PIPELINES];
+  int n = 0;
+  pg_job *list = NULL;
+  pg_lock(&g_table_lock);
+  for (uint32_t i = 0; i < PION_GPU_MAX_PIPELINE_JOBS && d->dropped_jobs && n < REAP_PIPELINES; i++) {
+    pg_job *j = g_jobs[i].job;
+    if (!j || !j->cancelled || j->dev_slot != di) {
+      continue;
     }
+    for (; j->freed < j->b.n && n < REAP_PIPELINES; j->freed++) {
+      bks[n++] = j->b.bks[j->freed];
+      j->b.bks[j->freed] = NULL;
+    }
+    if (j->freed == j->b.n) {
+      (void)take_job_locked(&g_jobs[i]);
+      d->dropped_jobs -= 1;
+      j->next = list;
+      list = j;
+    }
+  }
+  pg_unlock(&g_table_lock);
+  if (n > 0) {
+    free_compiled(d, bks, n);
+  }
+  while (list) {
+    pg_job *j = list;
+    list = j->next;
+    free_job(j);
+  }
+}
+
+/* Whether this thread can enter the device (a GLES host context is current). */
+static int check_enter(pg_device *d) {
+  int rc = dev_enter(d);
+  return rc == PION_GPU_OK ? dev_leave(d) : rc;
+}
+
+int64_t pion_gpu_pipeline_job_new(int64_t dev, const void *descs, int64_t len, char **err) {
+  int n = batch_count(descs, len, err);
+  if (n < 0) {
+    return n;
+  }
+  int64_t off[PION_GPU_MAX_BATCH_PIPELINES], dlen[PION_GPU_MAX_BATCH_PIPELINES];
+  int64_t rc = batch_frame((const unsigned char *)descs, len, n, off, dlen, err);
+  if (rc != PION_GPU_OK) {
+    return rc;
+  }
+  if (n == 0) {
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "a pipeline job needs at least one pipeline");
+  }
+  pg_job *j = (pg_job *)calloc(1, sizeof *j);
+  if (!j) {
+    return PION_GPU_E_OUT_OF_MEMORY;
+  }
+  int bad = -1;
+  rc = batch_parse(&j->b, (const unsigned char *)descs, off, dlen, n, &bad, err);
+  if (rc != PION_GPU_OK) {
+    free_job(j);
+    return batch_fail((int)rc, bad, NULL, err);
+  }
+  int64_t di = pin_device(dev);
+  if (di < 0) {
+    free_job(j);
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  pg_device *d = device_obj((uint32_t)di);
+  if (!d->adopted) {
+    rc = fail(err, PION_GPU_E_UNSUPPORTED, "pipeline jobs need an adopted device");
+  } else {
+    rc = batch_meta(d, &j->b, &bad, err);
+  }
+  if (rc == PION_GPU_OK) {
+    rc = pgb_job_open(d->bk, &j->bk, err);
+    if (rc == PION_GPU_OK) {
+      count_job(1);
+    }
+  }
+  if (rc == PION_GPU_OK) {
+    pg_lock(&g_table_lock);
+    j->dev_slot = (uint32_t)di;
+    j->dev_gen = g_slots[di].gen;
+    rc = alloc_job_locked(j);
+    pg_unlock(&g_table_lock);
+    if (rc < 0) {
+      rc = fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live pipeline jobs");
+    }
+  }
+  if (rc < 0) {
+    free_job(j);
+    batch_fail((int)rc, bad, NULL, err);
+  }
+  unpin((uint32_t)di);
+  return rc;
+}
+
+static int job_cancelled(void *ctx) {
+  pg_lock(&g_table_lock);
+  int c = ((const pg_job *)ctx)->cancelled;
+  pg_unlock(&g_table_lock);
+  return c;
+}
+
+int pion_gpu_pipeline_job_run(int64_t job) {
+  pg_lock(&g_table_lock);
+  pg_job *j = lookup_job_locked(job);
+  if (!j || j->state != JOB_NEW) {
+    int refused = j ? PION_GPU_E_INVALID_ARGUMENT : PION_GPU_E_INVALID_HANDLE;
+    pg_unlock(&g_table_lock);
+    return refused;
+  }
+  j->state = JOB_RUNNING;
+  pg_unlock(&g_table_lock);
+  /* No lock and no pin from here on: the batch is this thread's alone, and the device may be used,
+   * or closed, by its own thread meanwhile. */
+  pg_batch *b = &j->b;
+  int bad = -1;
+  char *msg = NULL;
+  int rc = pgb_job_compile(j->bk, b->pds, b->n, b->bks, b->ub, job_cancelled, j, &bad, &msg);
+  batch_free_descs(b);
+  if (rc != PION_GPU_OK && bad >= 0 && bad < b->n) {
+    prefix_err(&msg, bad, rc);
+  } else {
+    bad = -1;
+  }
+  pg_lock(&g_table_lock);
+  if (!j->cancelled) {
+    j->rc = rc;
+    j->bad = bad;
+    j->msg = msg;
+    j->state = JOB_DONE; /* the table's again: not to be touched past the unlock */
+    pg_unlock(&g_table_lock);
+    return rc;
+  }
+  pg_unlock(&g_table_lock);
+  if (rc == PION_GPU_OK) {
+    pgb_job_discard(j->bk, b->bks, b->n);
+  }
+  free(msg);
+  free_job(j);
+  return PION_GPU_E_INVALID_HANDLE;
+}
+
+int pion_gpu_pipeline_job_finish(int64_t dev, int64_t job, int64_t *out, int64_t cap,
+                                 int32_t *failed_index, char **err) {
+  if (failed_index) {
+    *failed_index = -1;
+  }
+  pg_lock(&g_table_lock);
+  int64_t di = lookup_locked(dev, K_DEVICE, -1);
+  pg_job *j = di >= 0 ? lookup_job_locked(job) : NULL;
+  if (!j || j->dev_slot != (uint32_t)di || j->dev_gen != g_slots[di].gen) {
+    pg_unlock(&g_table_lock);
+    return PION_GPU_E_INVALID_HANDLE;
+  }
+  if (j->state != JOB_DONE) {
+    pg_unlock(&g_table_lock);
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "the pipeline job has not finished running");
+  }
+  if (j->rc == PION_GPU_OK && (!out || cap < (int64_t)j->b.n)) {
+    pg_unlock(&g_table_lock);
+    return fail(err, PION_GPU_E_INVALID_ARGUMENT, "pipeline batch output too small");
+  }
+  g_slots[di].inflight += 1;
+  pg_unlock(&g_table_lock);
+  pg_device *d = device_obj((uint32_t)di);
+  /* On the wrong thread nothing happens, so the caller can try again (as `destroy_obj`). */
+  int rc = check_enter(d);
+  if (rc == PION_GPU_OK) {
+    /* The handle dies here, once: a second finish or a drop on another thread finds nothing. */
+    pg_lock(&g_table_lock);
+    j = lookup_job_locked(job);
+    if (j) {
+      (void)take_job_locked(job_slot(job)); /* DONE never runs again, so it is ours */
+    }
+    pg_unlock(&g_table_lock);
+    rc = j ? PION_GPU_OK : PION_GPU_E_INVALID_HANDLE;
+  }
+  if (rc != PION_GPU_OK) {
+    unpin((uint32_t)di);
+    return rc;
+  }
+  reap_dropped((uint32_t)di);
+  pg_batch *b = &j->b;
+  int n = j->rc == PION_GPU_OK ? b->n : 0; /* 0: a failed job, whose pipelines are gone */
+  void *bks[PION_GPU_MAX_BATCH_PIPELINES];
+  if (n > 0) {
+    batch_take_backend(b);
+  }
+  for (int i = 0; i < n; i++) {
+    bks[i] = b->ps[i]->bk;
   }
   rc = dev_enter(d);
   if (rc == PION_GPU_OK) {
-    int bfail = -1;
-    rc = pgb_pipelines_new(d->bk, pds, n, bks, ub, &bfail, err);
-    if (rc == PION_GPU_OK) {
-      for (int i = 0; i < n; i++) {
-        ps[i]->bk = bks[i];
-        memcpy(ps[i]->ub_min, ub + (size_t)i * ubn, sizeof ps[i]->ub_min);
+    rc = leave_with(d, pgb_job_adopt(d->bk, bks, n, err));
+  }
+  if (rc == PION_GPU_OK && n > 0) {
+    rc = batch_publish(b, (uint32_t)di, out, err);
+  }
+  if (rc < 0) {
+    discard_batch(d, b->ps, n);
+  } else {
+    if (n == 0) {
+      rc = j->rc;
+      if (failed_index) {
+        *failed_index = j->bad;
       }
-    } else {
-      bad = bfail >= 0 && bfail < n ? bfail : -1;
     }
-    rc = leave_with(d, rc);
+    if (err && !*err) {
+      *err = j->msg; /* why it failed; beside good pipelines a note, or NULL */
+      j->msg = NULL;
+    }
   }
-  if (rc != PION_GPU_OK) {
-    goto out;
-  }
-  /* Publish all or nothing: one g_table_lock hold, after checking there is room for every slot
-   * (a free slot always has a generation below the maximum, so none of these can fail). */
+  free_job(j);
+  unpin((uint32_t)di);
+  return rc;
+}
+
+void pion_gpu_pipeline_job_drop(int64_t job) {
   pg_lock(&g_table_lock);
-  if ((int64_t)g_nfree + (PION_GPU_MAX_SLOTS - (int64_t)g_used) < n) {
+  pg_job *j = lookup_job_locked(job);
+  const int compiled = j && j->state == JOB_DONE && j->rc == PION_GPU_OK;
+  if (compiled && pgb_free_needs_device_thread) {
+    /* Its next passes, finishes or the close free them; the job keeps its slot until then. */
+    j->cancelled = 1;
+    device_obj(j->dev_slot)->dropped_jobs += 1;
     pg_unlock(&g_table_lock);
-    rc = fail(err, PION_GPU_E_OUT_OF_MEMORY, "too many live GPU objects");
-    goto out;
+    return;
   }
-  for (int i = 0; i < n; i++) {
-    out[i] = alloc_slot_locked(K_PIPELINE, ps[i], (uint32_t)di);
+  if (!j || !take_job_locked(job_slot(job))) {
+    pg_unlock(&g_table_lock);
+    return; /* finished, dropped or its device closed already, or a thread is running it */
   }
   pg_unlock(&g_table_lock);
-  for (int i = 0; i < n; i++) {
-    ps[i] = NULL; /* owned by the table now */
+  if (compiled) {
+    pgb_job_discard(j->bk, j->b.bks, j->b.n);
   }
-  rc = n;
-out:
-  if (rc < 0) {
-    if (ps) {
-      if (d) {
-        discard_batch(d, ps, n);
-      } else {
-        for (int i = 0; i < n; i++) {
-          free(ps[i]);
-        }
-      }
-    }
-    if (bad >= 0) {
-      prefix_err(err, bad, rc);
-      if (failed_index) {
-        *failed_index = bad;
-      }
-    }
-  }
-  if (pds) {
-    for (int i = 0; i < parsed; i++) {
-      free_pipeline_desc(&pds[i]);
-    }
-  }
-  free(pds);
-  free(ps);
-  free(bks);
-  free(ub);
-  if (pinned) {
-    unpin((uint32_t)di);
-  }
-  return rc;
+  free_job(j);
 }
 
 void pion_gpu_pipeline_destroy(int64_t dev, int64_t pipe) { destroy_obj(dev, pipe, K_PIPELINE); }
@@ -2024,7 +2494,11 @@ static int render_pass_common(int64_t dev, int64_t rt, const void *pass, int64_t
     goto done;
   }
   pg_device *dv = device_obj(di);
+  int dropped = dv->dropped_jobs > 0;
   pg_unlock(&g_table_lock);
+  if (dropped && check_enter(dv) == PION_GPU_OK) {
+    reap_dropped(di);
+  }
 
   pgb_pass *p = &ps.pass;
   if (!is_host && dv->adopted) {
@@ -2390,6 +2864,10 @@ static const pion_gpu_host_api g_host_api_v1 = {
     pion_gpu_pipelines_new,
     pion_gpu_pipeline_destroy,
     pion_gpu_render_pass_host,
+    pion_gpu_pipeline_job_new,
+    pion_gpu_pipeline_job_run,
+    pion_gpu_pipeline_job_finish,
+    pion_gpu_pipeline_job_drop,
 };
 
 const pion_gpu_host_api *pion_gpu_host_api_v1(void) { return &g_host_api_v1; }

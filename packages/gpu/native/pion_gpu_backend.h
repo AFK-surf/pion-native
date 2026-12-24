@@ -132,6 +132,39 @@ void pgb_pipeline_free(void *dev, void *pipe);
 int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *d, int n, void **out, int64_t *ub_min_size,
                       int *failed, char **err);
 
+/* Pipeline jobs (adopted devices): the same all-or-nothing batch, compiled away from the device
+ * thread. A job context holds its own references to the native device, so it outlives `dev`.
+ *
+ * `pgb_job_open` runs with the device pinned but not locked (it only reads what never changes
+ * after adoption). `pgb_job_compile` runs on any one thread with no lock held and never touches
+ * `dev`; it asks `cancelled(ctx)` between the driver's steps and gives up (everything freed, status
+ * ignored by the core) once that is non-zero. With `PION_GPU_OK` it may still set `*err`: a note for
+ * the host's log about work left out, never a failure. `pgb_job_discard` frees compiled pipelines nobody
+ * wants: on the thread that compiled them, right after `pgb_job_compile`, and later on any thread,
+ * unless `pgb_free_needs_device_thread`, which leaves that to `pgb_pipeline_free` on the device
+ * thread. `pgb_job_adopt` runs on the device thread like any other call (locked, entered) and
+ * finishes what must be made there; from then on, and also when it fails, `pgb_pipeline_free` frees
+ * them. It fails with DEVICE_LOST when any call on the device has seen that the device is lost, also
+ * with `n` = 0 (a job that failed: is that the pipeline's fault?). */
+extern const int pgb_free_needs_device_thread;
+typedef int (*pgb_cancelled_fn)(void *ctx);
+int pgb_job_open(void *dev, void **job, char **err);
+void pgb_job_close(void *job);
+int pgb_job_compile(void *job, const pgb_pipeline_desc *d, int n, void **out, int64_t *ub_min_size,
+                    pgb_cancelled_fn cancelled, void *ctx, int *failed, char **err);
+void pgb_job_discard(void *job, void **pipes, int n);
+int pgb_job_adopt(void *dev, void **pipes, int n, char **err);
+
+/* C suite only: called right before (0) and right after (1) the driver compiles a pipeline's
+ * shaders, and, where that is a step of its own (Metal, D3D11), right before (2) and right after (3)
+ * it makes the pipeline from them. */
+#ifdef PION_GPU_TESTING
+void pgb_test_compile_point(int phase);
+#define PG_COMPILE_POINT(phase) pgb_test_compile_point(phase)
+#else
+#define PG_COMPILE_POINT(phase) ((void)0)
+#endif
+
 int pgb_render_pass(void *dev, void *rt, const pgb_pass *pass, const pgb_draw *draws, int n,
                     char **err);
 /* Top-down RGBA8, w * h * 4 bytes. */

@@ -26,7 +26,8 @@
  *      paths), and asserts every state item is restored identically with `GL_NO_ERROR`.
  *   5. After `device_close`, the host EGLContext remains current and borrowed host textures
  *      remain valid (`glIsTexture == GL_TRUE`) with intact pixel contents.
- *   6. Compiles and runs cleanly under `-DPION_GPU_HOST_ONLY`. */
+ *   6. Pipeline jobs (`pion_gpu_job_test.h`), and the contexts they run and finish in.
+ *   7. Compiles and runs cleanly under `-DPION_GPU_HOST_ONLY`. */
 #if defined(__linux__) || defined(__ANDROID__)
 
 #define _GNU_SOURCE 1
@@ -280,6 +281,7 @@ typedef int64_t GLint64;
   X(void, glLinkProgram, (GLuint))                                                          \
   X(void, glGetProgramiv, (GLuint, GLenum, GLint *))                                        \
   X(void, glDeleteProgram, (GLuint))                                                        \
+  X(GLboolean, glIsProgram, (GLuint))                                                       \
   X(void, glUseProgram, (GLuint))                                                           \
   X(void, glViewport, (GLint, GLint, GLsizei, GLsizei))                                     \
   X(void, glScissor, (GLint, GLint, GLsizei, GLsizei))                                      \
@@ -308,6 +310,11 @@ typedef int64_t GLint64;
   X(void, glResumeTransformFeedback, (void))                                                \
   X(void, glEndTransformFeedback, (void))                                                   \
   X(void, glReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *))           \
+  X(void, glGenQueries, (GLsizei, GLuint *))                                                \
+  X(void, glDeleteQueries, (GLsizei, const GLuint *))                                       \
+  X(void, glBeginQuery, (GLenum, GLuint))                                                   \
+  X(void, glEndQuery, (GLenum))                                                             \
+  X(void, glGetQueryObjectuiv, (GLuint, GLenum, GLuint *))                                  \
   X(void, glFinish, (void))
 
 #define TEST_GL_INDEXED_FUNCS(X)                                                            \
@@ -563,10 +570,9 @@ static const char *GLSL_CMP_FS =
     "out vec4 o_col;\n"
     "void main() { float s = texture(u_tex, vec3(v_uv, 0.6)); o_col = vec4(s, s, s, 1.0); }\n";
 
-static int64_t make_solid_topology(int64_t dev, int color_fmt, int has_depth, int samples,
-                                   int topology, char **err) {
+static wb encode_solid_vs(const char *vs, int color_fmt, int has_depth, int samples, int topology) {
   wb b = {0};
-  wstr(&b, GLSL_SOLID_VS);
+  wstr(&b, vs);
   wstr(&b, GLSL_SOLID_FS);
   wstr(&b, "");
   wstr(&b, "");
@@ -596,6 +602,16 @@ static int64_t make_solid_topology(int64_t dev, int color_fmt, int has_depth, in
   w32(&b, PION_GPU_BLEND_ONE);
   w32(&b, PION_GPU_BLEND_ZERO);
   w32(&b, PION_GPU_OP_ADD);
+  return b;
+}
+
+static wb encode_solid_topology(int color_fmt, int has_depth, int samples, int topology) {
+  return encode_solid_vs(GLSL_SOLID_VS, color_fmt, has_depth, samples, topology);
+}
+
+static int64_t make_solid_topology(int64_t dev, int color_fmt, int has_depth, int samples,
+                                   int topology, char **err) {
+  wb b = encode_solid_topology(color_fmt, has_depth, samples, topology);
   int64_t p = pion_gpu_pipeline_new(dev, b.p, (int64_t)b.n, err);
   free(b.p);
   return p;
@@ -1231,6 +1247,479 @@ static void canary_destroy(const host_canary *c) {
 }
 
 /* Fullscreen quad with v=0 at top (NDC y=+1) and v=1 at bottom (NDC y=-1). */
+/* ---- Pipeline jobs ---- */
+
+#include "pion_gpu_job_test.h"
+
+typedef struct gl_jobs {
+  EGLDisplay dpy;
+  EGLContext ctx, foreign, worker[JT_WORKERS]; /* workers share with ctx, foreign does not */
+  EGLSurface surf, wsurf[JT_WORKERS];
+  GLuint tex;
+} gl_jobs;
+
+static int64_t gj_adopt(void *p) {
+  const gl_jobs *c = (const gl_jobs *)p;
+  pion_gpu_host_device hd = {(uint32_t)sizeof hd, PION_GPU_HOST_GLES3, c->dpy, c->ctx};
+  return pion_gpu_device_adopt(&hd, NULL);
+}
+
+static int64_t gj_wrap(void *p, int64_t dev) {
+  const gl_jobs *c = (const gl_jobs *)p;
+  pion_gpu_host_texture ht = {(uint32_t)sizeof ht, (void *)(uintptr_t)c->tex, JT_W, JT_H,
+                              PION_GPU_FMT_RGBA8_UNORM, 1};
+  return pion_gpu_rt_wrap(dev, &ht, PION_GPU_FMT_NONE, 1, NULL);
+}
+
+static int gj_pass(void *p, int64_t dev, int64_t rt, const void *pass, int64_t len, int submit,
+                   char **err) {
+  (void)p;
+  (void)submit;
+  return pion_gpu_render_pass_host(dev, rt, pass, len, NULL, err);
+}
+
+static void gj_read(void *p, unsigned char px[4]) {
+  const gl_jobs *c = (const gl_jobs *)p;
+  unsigned char all[JT_W * JT_H * 4];
+  host_read_rgba8(c->tex, JT_W, JT_H, all);
+  memcpy(px, all + (JT_H / 2 * JT_W + JT_W / 2) * 4, 4);
+}
+
+static void gj_enter(void *p, int slot) {
+  const gl_jobs *c = (const gl_jobs *)p;
+  H.eglBindAPI(EGL_OPENGL_ES_API);
+  if (!H.eglMakeCurrent(c->dpy, c->wsurf[slot], c->wsurf[slot], c->worker[slot])) {
+    fprintf(stderr, "gpu host (gles3): cannot make worker context %d current\n", slot);
+    abort();
+  }
+}
+
+static void gj_leave(void *p, int slot) {
+  const gl_jobs *c = (const gl_jobs *)p;
+  if (H.eglGetCurrentContext() != c->worker[slot]) {
+    fprintf(stderr, "gpu host (gles3): a job changed the worker's context\n");
+    abort();
+  }
+  H.eglMakeCurrent(c->dpy, NULL, NULL, NULL);
+}
+
+#ifdef PION_GPU_TESTING
+void pion_gpu_test_gles3_fault(int how);
+int pion_gpu_test_gles3_lose_at(int n);
+static void gj_lose(int mode) { pion_gpu_test_gles3_fault(mode + 1); }
+void pion_gpu_test_gles3_fail_warm_up(void);
+int pion_gpu_test_gles3_warm_ups(void);
+
+/* The draw `run` makes with every program: which jobs have it, that it leaves the worker's context
+ * alone, and that its failure costs nothing but the draw. */
+static void test_job_warm_ups(const jt_env *e, const gl_jobs *c) {
+  const pion_gpu_host_api *api = e->api;
+  jt_scene s = jt_scene_new(e);
+  /* Every kind of target and topology in one batch. A note would tell of a draw that failed. */
+  static const int kinds[][4] = {{PION_GPU_FMT_RGBA8_UNORM, 0, 1, PION_GPU_TOPO_TRIANGLES},
+                                 {PION_GPU_FMT_RGBA8_UNORM, 1, 1, PION_GPU_TOPO_TRIANGLES},
+                                 {PION_GPU_FMT_RGBA8_UNORM, 1, 4, PION_GPU_TOPO_TRIANGLES},
+                                 {PION_GPU_FMT_RGBA8_UNORM_SRGB, 0, 4, PION_GPU_TOPO_LINES},
+                                 {PION_GPU_FMT_RGBA16_FLOAT, 1, 1, PION_GPU_TOPO_POINTS},
+                                 {PION_GPU_FMT_DEPTH32_FLOAT, 1, 1, PION_GPU_TOPO_TRIANGLES},
+                                 {PION_GPU_FMT_DEPTH24_STENCIL8, 1, 1, PION_GPU_TOPO_TRIANGLES}};
+  enum { KINDS = sizeof kinds / sizeof kinds[0] };
+  int64_t out[KINDS] = {0};
+  char *err = NULL;
+  wb b = {0};
+  w32(&b, KINDS);
+  for (int i = 0; i < KINDS; i++) {
+    wb d = encode_solid_topology(kinds[i][0], kinds[i][1], kinds[i][2], kinds[i][3]);
+    w32(&b, (int32_t)d.n);
+    wb_put(&b, d.p, d.n);
+    free(d.p);
+  }
+  int64_t job = api->pipeline_job_new(s.dev, b.p, (int64_t)b.n, &err);
+  CHECK(job > 0);
+  if (err) {
+    fprintf(stderr, "warm-up kinds: %s\n", err);
+  }
+  drop_err(&err);
+  int before = pion_gpu_test_gles3_warm_ups();
+  CHECK_EQ(jt_run_on_worker(e, job), PION_GPU_OK);
+  CHECK_EQ(pion_gpu_test_gles3_warm_ups() - before, KINDS);
+  CHECK_EQ(api->pipeline_job_finish(s.dev, job, out, KINDS, NULL, &err), KINDS);
+  CHECK(!err);
+  if (err) {
+    fprintf(stderr, "warm-up kinds: %s\n", err);
+  }
+  drop_err(&err);
+
+  /* None by `pipelines_new`: it would stop the thread that draws. */
+  const jt_pipe red = {JT_SOLID, 1, 0, 0, 0, 0}, tex = {JT_TWO_TEX, 0, 0, 0, 0, 0};
+  before = pion_gpu_test_gles3_warm_ups();
+  CHECK_EQ(api->pipelines_new(s.dev, b.p, (int64_t)b.n, out, KINDS, NULL, NULL), KINDS);
+  CHECK_EQ(pion_gpu_test_gles3_warm_ups(), before);
+  free(b.p);
+
+  /* One that fails: `finish` succeeds, with a note, and the other pipeline still gets its own. */
+  const jt_pipe two[2] = {red, tex};
+  job = jt_job(e, s.dev, two, 2);
+  pion_gpu_test_gles3_fail_warm_up();
+  before = pion_gpu_test_gles3_warm_ups();
+  CHECK_EQ(jt_run_on_worker(e, job), PION_GPU_OK);
+  CHECK_EQ(pion_gpu_test_gles3_warm_ups() - before, 2);
+  int32_t bad = 77;
+  CHECK_EQ(api->pipeline_job_finish(s.dev, job, out, 2, &bad, &err), 2);
+  CHECK_EQ(bad, -1);
+  CHECK(err && strstr(err, "pipeline 0: no warm-up draw: GL error 0x0500"));
+  drop_err(&err);
+  CHECK_EQ(H.glGetError(), GL_NO_ERROR);
+  jt_draw(e, &s, JT_SOLID, out[0], 1, 0, 0);
+  jt_draw(e, &s, JT_TWO_TEX, out[1], 0, 0, 1);
+
+  /* The worker's context keeps its state; one that shares with the host's, run on this thread. */
+  CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->worker[0]));
+  host_canary canary;
+  canary_setup(&canary);
+  canary_apply(&canary);
+  job = jt_job(e, s.dev, two, 2);
+  before = pion_gpu_test_gles3_warm_ups();
+  CHECK_EQ(api->pipeline_job_run(job), PION_GPU_OK);
+  CHECK_EQ(pion_gpu_test_gles3_warm_ups() - before, 2);
+  canary_verify(&canary);
+  canary_destroy(&canary);
+  CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->ctx));
+  CHECK_EQ(jt_finish(e, s.dev, job, out, 2), 2);
+  jt_draw(e, &s, JT_SOLID, out[0], 1, 0, 0);
+  jt_draw(e, &s, JT_TWO_TEX, out[1], 0, 0, 1);
+  api->device_close(s.dev);
+  JT_CHECK_NO_LIVE_JOBS();
+}
+#endif
+
+#ifdef PION_GPU_TESTING
+/* A query the application has open in the worker's context while a job runs: it sees nothing of the
+ * warm-up draws, although this shader fills its target whatever the vertex data. */
+static void test_job_queries(const jt_env *e, const gl_jobs *c) {
+  enum { GL_ANY = 0x8C2F, GL_ANY_CONSERVATIVE = 0x8D6A, GL_PRIMITIVES = 0x8C87, GL_RESULT = 0x8866 };
+  const pion_gpu_host_api *api = e->api;
+  jt_scene s = jt_scene_new(e);
+  wb d = encode_solid_vs("#version 300 es\nlayout(location = 0) in vec2 pos;\nvoid main() {\n"
+                         "  gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0,"
+                         " 0.0, 1.0);\n}\n",
+                         PION_GPU_FMT_RGBA8_UNORM, 0, 1, PION_GPU_TOPO_TRIANGLES);
+  wb b = {0};
+  w32(&b, 1);
+  w32(&b, (int32_t)d.n);
+  wb_put(&b, d.p, d.n);
+  free(d.p);
+  const GLenum targets[] = {GL_ANY, GL_ANY_CONSERVATIVE, GL_PRIMITIVES, 0};
+  CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->worker[0]));
+  GLint minor = 0;
+  H.glGetIntegerv(0x821C /* GL_MINOR_VERSION */, &minor);
+  int tried = 0;
+  for (int i = 0; i < 4; i++) {
+    const GLenum t = targets[i];
+    if (t == GL_PRIMITIVES && minor < 2) {
+      continue;
+    }
+    tried++;
+    char *err = NULL;
+    int64_t out = 0;
+    GLuint q = 0, seen = 77;
+    int64_t job = api->pipeline_job_new(s.dev, b.p, (int64_t)b.n, &err);
+    CHECK(job > 0 && !err);
+    const int before = pion_gpu_test_gles3_warm_ups();
+    if (t) {
+      H.glGenQueries(1, &q);
+      H.glBeginQuery(t, q);
+    }
+    CHECK_EQ(api->pipeline_job_run(job), PION_GPU_OK);
+    CHECK_EQ(pion_gpu_test_gles3_warm_ups() - before, !t);
+    if (t) {
+      H.glEndQuery(t);
+      H.glGetQueryObjectuiv(q, GL_RESULT, &seen);
+      CHECK_EQ(seen, 0);
+      H.glDeleteQueries(1, &q);
+    }
+    CHECK_EQ(H.glGetError(), GL_NO_ERROR);
+    CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->ctx));
+    CHECK_EQ(api->pipeline_job_finish(s.dev, job, &out, 1, NULL, &err), 1);
+    CHECK(t ? err && strstr(err, "no warm-up draws: a query") : !err);
+    drop_err(&err);
+    jt_draw(e, &s, JT_UNIFORM, out, 0, 1, 0);
+    CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->worker[0]));
+  }
+  CHECK(tried >= 3);
+  printf("pipeline jobs: %d kinds of query saw nothing of a warm-up\n", tried - 1);
+  free(b.p);
+  CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->ctx));
+  api->device_close(s.dev);
+  JT_CHECK_NO_LIVE_JOBS();
+}
+
+/* The loss of the context is told as that, whichever step reads the error first, and never as a fault
+ * of a pipeline; the other modes of `gj_lose` are in the shared test. */
+static void test_job_lost_context(const jt_env *e) {
+  jt_scene s = jt_scene_new(e);
+  const jt_pipe two[2] = {{JT_SOLID, 1, 0, 0, 0, 0}, {JT_SOLID, 0, 1, 0, 0, 0}};
+  for (int how = 3; how <= 7; how++) {
+    char *err = NULL;
+    int32_t bad = 77;
+    int64_t out[2] = {0}, job = jt_job(e, s.dev, two, 2);
+    pion_gpu_test_gles3_fault(how);
+    CHECK_EQ(jt_run_on_worker(e, job), how == 7 ? PION_GPU_OK : PION_GPU_E_DEVICE_LOST);
+    CHECK_EQ(e->api->pipeline_job_finish(s.dev, job, out, 2, &bad, &err), PION_GPU_E_DEVICE_LOST);
+    CHECK_EQ(bad, -1);
+    CHECK(err && !strcmp(err, "the context is lost"));
+    drop_err(&err);
+    CHECK_EQ(jt_finish(e, s.dev, job, out, 2), PION_GPU_E_INVALID_HANDLE);
+    JT_CHECK_NO_LIVE_JOBS();
+  }
+  e->api->device_close(s.dev);
+}
+
+/* A job run in the adopted context is refused without an error read there: a loss that waits to be
+ * read is still found by the next call on the device, so no job that had compiled is published. */
+static void test_job_lost_in_own_context(const jt_env *e) {
+  const jt_pipe red = {JT_SOLID, 1, 0, 0, 0, 0};
+  for (int order = 0; order < 3; order++) {
+    for (int lost = 0; lost <= 1; lost++) {
+      jt_scene s = jt_scene_new(e);
+      int64_t out = -5, a = jt_job(e, s.dev, &red, 1), b = jt_job(e, s.dev, &red, 1);
+      CHECK_EQ(jt_run_on_worker(e, b), PION_GPU_OK);
+      (void)pion_gpu_test_gles3_lose_at(lost); /* the next error read, whoever makes it */
+      CHECK_EQ(e->api->pipeline_job_run(a), PION_GPU_E_INVALID_ARGUMENT);
+      if (order == 0) {
+        CHECK_EQ(jt_finish(e, s.dev, a, &out, 1),
+                 lost ? PION_GPU_E_DEVICE_LOST : PION_GPU_E_INVALID_ARGUMENT);
+      } else if (order == 1) {
+        e->api->pipeline_job_drop(a);
+      }
+      CHECK_EQ(jt_finish(e, s.dev, b, &out, 1), lost ? PION_GPU_E_DEVICE_LOST : 1);
+      CHECK(lost ? out == -5 : out > 0);
+      if (order == 2) {
+        CHECK_EQ(jt_finish(e, s.dev, a, &out, 1),
+                 lost ? PION_GPU_E_DEVICE_LOST : PION_GPU_E_INVALID_ARGUMENT);
+      }
+      CHECK_EQ(pion_gpu_test_gles3_lose_at(0), 0);
+      e->api->device_close(s.dev);
+      JT_CHECK_NO_LIVE_JOBS();
+    }
+  }
+}
+
+/* The loss read at each error read of `finish` in turn, the first of which are not the adoption's
+ * own: with `dropped` jobs whose pipelines it frees on the way, and for a job that had failed. */
+static void test_job_lost_in_finish(const jt_env *e) {
+  const jt_pipe good = {JT_SOLID, 1, 0, 0, 0, 0}, broken = {JT_BROKEN, 0, 0, 0, 0, 0};
+  int reads[2][2] = {{0, 0}, {0, 0}};
+  for (int fails = 0; fails < 2; fails++) {
+    for (int dropped = 0; dropped < 2; dropped++) {
+      for (int at = 1, left = 0; left == 0; at++) {
+        jt_scene s = jt_scene_new(e);
+        for (int i = 0; i < dropped; i++) {
+          int64_t gone = jt_job(e, s.dev, &good, 1);
+          CHECK_EQ(jt_run_on_worker(e, gone), PION_GPU_OK);
+          e->api->pipeline_job_drop(gone);
+        }
+        CHECK_EQ(pion_gpu_test_live_jobs(), dropped);
+        int64_t job = jt_job(e, s.dev, fails ? &broken : &good, 1);
+        int64_t next = jt_job(e, s.dev, &good, 1);
+        CHECK_EQ(jt_run_on_worker(e, job), fails ? PION_GPU_E_SHADER_COMPILE : PION_GPU_OK);
+        CHECK_EQ(jt_run_on_worker(e, next), PION_GPU_OK);
+        char *err = NULL;
+        int32_t bad = 77;
+        int64_t out = -5;
+        (void)pion_gpu_test_gles3_lose_at(at);
+        int rc = e->api->pipeline_job_finish(s.dev, job, &out, 1, &bad, &err);
+        left = pion_gpu_test_gles3_lose_at(0);
+        if (left == 0) {
+          reads[fails][dropped] = at;
+          CHECK_EQ(rc, PION_GPU_E_DEVICE_LOST);
+          CHECK_EQ(bad, -1);
+          CHECK_EQ(out, -5);
+          CHECK(err && !strcmp(err, "the context is lost"));
+          /* and the next one, which reads no error itself */
+          CHECK_EQ(jt_finish(e, s.dev, next, &out, 1), PION_GPU_E_DEVICE_LOST);
+          CHECK_EQ(out, -5);
+        } else { /* fewer reads than that: nothing was lost */
+          CHECK_EQ(rc, fails ? PION_GPU_E_SHADER_COMPILE : 1);
+          CHECK_EQ(bad, fails ? 0 : -1);
+          CHECK_EQ(jt_finish(e, s.dev, next, &out, 1), 1);
+        }
+        drop_err(&err);
+        JT_CHECK_NO_LIVE_JOBS();
+        e->api->device_close(s.dev);
+      }
+    }
+  }
+  /* Lost, and told, as the device was adopted. */
+  (void)pion_gpu_test_gles3_lose_at(1);
+  int64_t dev = e->adopt(e->ctx), out = -5, job = jt_job(e, dev, &good, 1);
+  CHECK_EQ(pion_gpu_test_gles3_lose_at(0), 0);
+  CHECK_EQ(jt_run_on_worker(e, job), PION_GPU_OK);
+  CHECK_EQ(jt_finish(e, dev, job, &out, 1), PION_GPU_E_DEVICE_LOST);
+  CHECK_EQ(out, -5);
+  e->api->device_close(dev);
+  /* The context check and the adoption read at least once each, the clean-up once more. */
+  CHECK(reads[0][0] >= 3 && reads[0][1] > reads[0][0] && reads[1][0] >= 2 && reads[1][1] > reads[1][0]);
+  printf("pipeline jobs: the loss of the context told at each of the %d and %d error reads of finish\n",
+         reads[0][0], reads[0][1]);
+}
+
+static int programs_alive(void) {
+  int n = 0;
+  for (GLuint name = 1; name < 4096; name++) {
+    n += H.glIsProgram(name) == GL_TRUE;
+  }
+  return n;
+}
+#endif
+
+/* The context a job runs in, and the one it is finished in. */
+static void test_job_contexts(const jt_env *e, const gl_jobs *c) {
+  enum { OWN = 200 };
+  const pion_gpu_host_api *api = e->api;
+  jt_scene s = jt_scene_new(e);
+  const jt_pipe red = {JT_SOLID, 1, 0, 0, 0, 0};
+  char *err = NULL;
+  int64_t out = 0;
+
+  /* No context at all. */
+  int64_t job = jt_job(e, s.dev, &red, 1);
+  H.eglMakeCurrent(c->dpy, NULL, NULL, NULL);
+  CHECK_EQ(api->pipeline_job_run(job), PION_GPU_E_DEVICE_LOST);
+  CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->ctx));
+  CHECK_EQ(api->pipeline_job_finish(s.dev, job, &out, 1, NULL, &err), PION_GPU_E_DEVICE_LOST);
+  CHECK(err && strstr(err, "no EGL context"));
+  drop_err(&err);
+
+  /* A context that shares nothing: refused before anything is made in it. Where a driver's names
+   * hide that (`blind`), `finish` finds out. Then the program that was linked has a name that is also
+   * one of the host's own programs here; that one must be neither drawn with nor deleted. */
+  static GLuint own[OWN];
+  for (int i = 0; i < OWN; i++) {
+    own[i] = H.glCreateProgram();
+  }
+  for (int k = 0; k < 4; k++) {
+    const int dropped = k & 1, blind = k >> 1;
+    job = jt_job(e, s.dev, &red, 1);
+    CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->foreign));
+#ifdef PION_GPU_TESTING
+    const int before = programs_alive();
+    pion_gpu_test_gles3_fault(blind ? 8 : 0);
+    CHECK_EQ(api->pipeline_job_run(job), blind ? PION_GPU_OK : PION_GPU_E_INVALID_ARGUMENT);
+    CHECK_EQ(programs_alive() - before, blind);
+#else
+    (void)blind;
+    CHECK_EQ(api->pipeline_job_run(job), PION_GPU_E_INVALID_ARGUMENT);
+#endif
+    CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->ctx));
+    if (dropped) {
+      api->pipeline_job_drop(job);
+    } else {
+      CHECK_EQ(api->pipeline_job_finish(s.dev, job, &out, 1, NULL, &err),
+               PION_GPU_E_INVALID_ARGUMENT);
+      CHECK(err && strstr(err, "shares no objects"));
+      drop_err(&err);
+      CHECK_EQ(jt_finish(e, s.dev, job, &out, 1), PION_GPU_E_INVALID_HANDLE);
+    }
+  }
+
+  /* Finished with the wrong context current: nothing happens, and a second try works. */
+  job = jt_job(e, s.dev, &red, 1);
+  CHECK_EQ(jt_run_on_worker(e, job), PION_GPU_OK);
+  CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->foreign));
+  CHECK_EQ(jt_finish(e, s.dev, job, &out, 1), PION_GPU_E_DEVICE_LOST);
+  CHECK(H.eglMakeCurrent(c->dpy, c->surf, c->surf, c->ctx));
+  CHECK_EQ(jt_finish(e, s.dev, job, &out, 1), 1);
+  jt_draw(e, &s, JT_SOLID, out, 1, 0, 0);
+  JT_CHECK_NO_LIVE_JOBS();
+  int alive = 0;
+  for (int i = 0; i < OWN; i++) {
+    alive += H.glIsProgram(own[i]) == GL_TRUE;
+    H.glDeleteProgram(own[i]);
+  }
+  CHECK_EQ(alive, OWN);
+
+  /* With the adopted context itself: refused, and neither it nor another job notices. */
+  host_canary canary;
+  canary_setup(&canary);
+  canary_apply(&canary);
+  const jt_pipe tex = {JT_TWO_TEX, 0, 0, 0, 0, 0};
+  int32_t bad = 77;
+  int64_t kept = out;
+  job = jt_job(e, s.dev, &tex, 1);
+  CHECK_EQ(api->pipeline_job_run(job), PION_GPU_E_INVALID_ARGUMENT);
+  canary_verify(&canary);
+  CHECK_EQ(api->pipeline_job_run(job), PION_GPU_E_INVALID_ARGUMENT); /* it has run */
+  CHECK_EQ(api->pipeline_job_finish(s.dev, job, &out, 1, &bad, &err), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK_EQ(bad, -1);
+  CHECK(out == kept && err && strstr(err, "ran in the adopted context"));
+  drop_err(&err);
+  canary_verify(&canary);
+  job = jt_job(e, s.dev, &tex, 1);
+  CHECK_EQ(jt_run_on_worker(e, job), PION_GPU_OK);
+  CHECK_EQ(jt_finish(e, s.dev, job, &out, 1), 1);
+  canary_verify(&canary);
+  jt_draw(e, &s, JT_TWO_TEX, out, 0, 0, 1);
+  canary_destroy(&canary);
+  api->device_close(s.dev);
+  JT_CHECK_NO_LIVE_JOBS();
+}
+
+static void test_pipeline_jobs(EGLDisplay dpy, EGLConfig cfg, EGLContext ctx, EGLContext foreign,
+                               EGLSurface surf, const char *self, int child) {
+  static gl_jobs c; /* static: an exit child's worker may still use it */
+  const EGLint ctx_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+  const EGLint pb[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+  c.dpy = dpy;
+  c.ctx = ctx;
+  c.foreign = foreign;
+  c.surf = surf;
+  for (int i = 0; i < JT_WORKERS; i++) {
+    c.worker[i] = H.eglCreateContext(dpy, cfg, ctx, ctx_attrs);
+    c.wsurf[i] = surf ? H.eglCreatePbufferSurface(dpy, cfg, pb) : NULL;
+    CHECK(c.worker[i] != NULL);
+  }
+  c.tex = make_gl_tex2d(JT_W, JT_H, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, NULL);
+  static jt_env e;
+  e.api = pion_gpu_host_api_v1();
+  e.ctx = &c;
+  e.adopt = gj_adopt;
+  e.wrap_target = gj_wrap;
+  e.pass = gj_pass;
+  e.read = gj_read;
+  e.enter_worker = gj_enter;
+  e.leave_worker = gj_leave;
+  e.serial = 1;
+  e.exit_waits = 1;
+  e.heavy = 1000;
+  e.late_free = 1;
+#ifdef PION_GPU_TESTING
+  e.lose_next = gj_lose;
+  e.lost_modes = 6;
+  if (child) {
+    jt_exit_child(&e, child - 1);
+  }
+#else
+  (void)child;
+#endif
+  jt_run(&e, self);
+  test_job_contexts(&e, &c);
+#ifdef PION_GPU_TESTING
+  test_job_warm_ups(&e, &c);
+  test_job_queries(&e, &c);
+  test_job_lost_context(&e);
+  test_job_lost_in_own_context(&e);
+  test_job_lost_in_finish(&e);
+#endif
+  H.glDeleteTextures(1, &c.tex);
+  for (int i = 0; i < JT_WORKERS; i++) {
+    H.eglDestroyContext(dpy, c.worker[i]);
+    if (c.wsurf[i]) {
+      H.eglDestroySurface(dpy, c.wsurf[i]);
+    }
+  }
+}
+
 static const float FULL_UV[24] = {
     -1.0f, 1.0f,  0.0f, 0.0f, -1.0f, -1.0f, 0.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f,
     -1.0f, 1.0f,  0.0f, 0.0f, 1.0f,  -1.0f, 1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 0.0f,
@@ -1243,7 +1732,8 @@ static const float TOP_LEFT_XY[12] = {
 
 static int near_u8(int a, int b, int tol) { return abs(a - b) <= tol; }
 
-int main(void) {
+int main(int argc, char **argv) {
+  int child = jt_child_index(argc, argv);
   setenv("LP_NUM_THREADS", "0", 0);
   if (!load_host_gl()) {
     if (getenv("PION_GPU_REQUIRE_DEVICE")) {
@@ -1310,6 +1800,9 @@ int main(void) {
     return 0;
   }
 
+  if (child) {
+    test_pipeline_jobs(dpy, cfg, ctx, ctx2, surf, argv[0], child);
+  }
   char *err = NULL;
 #ifdef PION_GPU_HOST_ONLY
   CHECK_EQ(pion_gpu_device_new(&err), PION_GPU_E_UNSUPPORTED);
@@ -2151,6 +2644,7 @@ int main(void) {
 
   canary_destroy(&canary);
   H.glDeleteTextures(1, &host_rt1_id);
+  test_pipeline_jobs(dpy, cfg, ctx, ctx2, surf, argv[0], 0);
   H.eglMakeCurrent(dpy, NULL, NULL, NULL);
   if (surf) {
     H.eglDestroySurface(dpy, surf);

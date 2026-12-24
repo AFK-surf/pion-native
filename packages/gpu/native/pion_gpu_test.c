@@ -2927,6 +2927,18 @@ static void test_batch_frames(void) {
   CHECK_EQ(pion_gpu_pipelines_new(1, b.p, (int64_t)b.n, out, 1, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
   drop_err(&err);
   free(b.p);
+  /* A frame wrong in two ways: the output is looked at before the frame is walked. */
+  const unsigned char cut[4] = {1, 0, 0, 0}, none[5] = {0};
+  CHECK_EQ(pion_gpu_pipelines_new(1, cut, 4, NULL, 0, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK(err && !strcmp(err, "pipeline batch output too small"));
+  CHECK_EQ(failed, -1);
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_pipelines_new(1, cut, 4, out, 1, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK(err && !strcmp(err, "malformed pipeline batch"));
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_pipelines_new(1, none, 5, NULL, 0, &failed, &err), PION_GPU_E_INVALID_ARGUMENT);
+  CHECK(err && !strcmp(err, "malformed pipeline batch"));
+  drop_err(&err);
   /* A bad descriptor is found (and named) before the device handle is looked at. */
   tpipe bad3[3] = {color_pipe(), color_pipe(), color_pipe()};
   bad3[1].color_format = 99;

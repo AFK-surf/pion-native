@@ -29,6 +29,7 @@
 #include "pion_gpu_host.h"
 
 #include <dispatch/dispatch.h>
+#include <os/lock.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -60,7 +61,10 @@ _Static_assert(PG_VERTEX_BUFFER_INDEX + PION_GPU_MAX_VERTEX_BUFFERS <= 31,
 #ifndef PION_GPU_HOST_ONLY
   id<MTLCommandQueue> queue;
 #endif
-  /* MSL source -> library; `lib_order` least recently used first. Device lock only. */
+  /* MSL source -> library; `lib_order` least recently used first. All three under `lib_lock`,
+   * which is a leaf: held only for the look-up or insertion, never while compiling. The device
+   * thread and the threads running pipeline jobs share this cache. */
+  os_unfair_lock lib_lock;
   NSMutableDictionary<NSString *, PGLibEntry *> *libs;
   NSMutableArray<PGLibEntry *> *lib_order;
   size_t lib_bytes;
@@ -257,6 +261,7 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
     d->dev = dev;
     d->libs = [NSMutableDictionary new];
     d->lib_order = [NSMutableArray new];
+    d->lib_lock = OS_UNFAIR_LOCK_INIT;
     d->queue = [dev newCommandQueue];
     if (!d->queue) {
       pgb_set_err(err, "Metal unavailable: cannot create a command queue");
@@ -295,6 +300,7 @@ int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_c
     d->dev = dev;
     d->libs = [NSMutableDictionary new];
     d->lib_order = [NSMutableArray new];
+    d->lib_lock = OS_UNFAIR_LOCK_INIT;
     d->adopted = YES;
     fill_caps(dev, caps, YES);
     *out = (__bridge_retained void *)d;
@@ -989,6 +995,7 @@ static int build_pipeline(PGDevice *d, id<MTLLibrary> lib, const pgb_pipeline_de
     }
     PGPipeline *p = [PGPipeline new];
     int have_refl = 0;
+    PG_COMPILE_POINT(2);
     if (@available(macOS 13.0, iOS 16.0, *)) {
       MTLAutoreleasedRenderPipelineReflection refl = nil;
       p->pso = [d->dev newRenderPipelineStateWithDescriptor:rd
@@ -1016,6 +1023,7 @@ static int build_pipeline(PGDevice *d, id<MTLLibrary> lib, const pgb_pipeline_de
       }
 #pragma clang diagnostic pop
     }
+    PG_COMPILE_POINT(3);
     if (!p->pso) {
       set_err_ns(err, "pipeline", e);
       return PION_GPU_E_PIPELINE_LINK;
@@ -1050,36 +1058,46 @@ static int build_pipeline(PGDevice *d, id<MTLLibrary> lib, const pgb_pipeline_de
   }
 }
 
+#define LIB_LOCK(d) os_unfair_lock_lock(&(d)->lib_lock)
+#define LIB_UNLOCK(d) os_unfair_lock_unlock(&(d)->lib_lock)
+
+/* `lib_lock` held. */
 static void lib_cache_touch(PGDevice *d, PGLibEntry *en) {
   [d->lib_order removeObjectIdenticalTo:en];
   [d->lib_order addObject:en];
 }
 
-/* The cached library of `src` (most recently used now), or nil. Device lock held. */
+/* The cached library of `src` (most recently used now), or nil. */
 static id<MTLLibrary> lib_cache_get(PGDevice *d, NSString *src) {
+  id<MTLLibrary> lib = nil;
+  LIB_LOCK(d);
   PGLibEntry *en = d->libs[src];
-  if (!en) {
-    return nil;
+  if (en) {
+    lib_cache_touch(d, en);
+    lib = en->lib;
   }
-  lib_cache_touch(d, en);
-  return en->lib;
+  LIB_UNLOCK(d);
+  return lib;
 }
 
 /* Caches `lib` for `src` (`bytes` long), evicting the least recently used entries past either
- * bound; a source larger than the byte bound alone is not cached. Device lock held. */
+ * bound; a source larger than the byte bound alone is not cached. When another thread cached the
+ * same source meanwhile, its library stays and `lib` serves only the caller. */
 static void lib_cache_put(PGDevice *d, NSString *src, size_t bytes, id<MTLLibrary> lib) {
   if (bytes > PG_LIB_CACHE_MAX_BYTES) {
-    return;
-  }
-  PGLibEntry *old = d->libs[src];
-  if (old) {
-    lib_cache_touch(d, old);
     return;
   }
   PGLibEntry *en = [PGLibEntry new];
   en->lib = lib;
   en->key = [src copy];
   en->bytes = bytes;
+  LIB_LOCK(d);
+  PGLibEntry *old = d->libs[src];
+  if (old) {
+    lib_cache_touch(d, old);
+    LIB_UNLOCK(d);
+    return;
+  }
   d->libs[en->key] = en;
   [d->lib_order addObject:en];
   d->lib_bytes += bytes;
@@ -1090,6 +1108,7 @@ static void lib_cache_put(PGDevice *d, NSString *src, size_t bytes, id<MTLLibrar
     [d->libs removeObjectForKey:victim->key];
     d->lib_bytes -= victim->bytes;
   }
+  LIB_UNLOCK(d);
 }
 
 /* The pipeline's MSL source as a string (nil: refused, `err` set). */
@@ -1125,7 +1144,9 @@ static id<MTLLibrary> compile_library(PGDevice *d, NSString *src, char **err) {
     }
     return lib;
   }
+  PG_COMPILE_POINT(0);
   id<MTLLibrary> lib = [d->dev newLibraryWithSource:src options:nil error:&e];
+  PG_COMPILE_POINT(1);
   if (!lib) {
     set_err_ns(err, "msl", e);
   }
@@ -1159,10 +1180,12 @@ typedef struct pg_result {
   void *obj;
 } pg_result;
 
-int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *pds, int n, void **out, int64_t *ub_min_size,
-                      int *failed, char **err) {
+/* A batch, on the device thread (`cancelled` NULL) or for a job on any other. It uses only `d->dev`
+ * (Metal devices are thread-safe) and the library cache. */
+static int build_batch(PGDevice *d, const pgb_pipeline_desc *pds, int n, void **out,
+                       int64_t *ub_min_size, pgb_cancelled_fn cancelled, void *ctx, int *failed,
+                       char **err) {
   @autoreleasepool {
-    PGDevice *d = (__bridge PGDevice *)dev;
     *failed = -1;
     for (int i = 0; i < n; i++) {
       out[i] = NULL;
@@ -1208,6 +1231,10 @@ int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *pds, int n, void **out
       pg_result *lp = lres;
       dispatch_apply((size_t)nneed, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
         @autoreleasepool {
+          if (cancelled && cancelled(ctx)) {
+            lp[k].rc = PION_GPU_E_INVALID_HANDLE;
+            return;
+          }
           id<MTLLibrary> lib = compile_library(d, srcs[(NSUInteger)needp[k]], &lp[k].msg);
           if (lib) {
             lp[k].obj = (__bridge_retained void *)lib;
@@ -1256,6 +1283,10 @@ int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *pds, int n, void **out
       pg_result *pp = pres;
       dispatch_apply((size_t)n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
         @autoreleasepool {
+          if (cancelled && cancelled(ctx)) {
+            pp[i].rc = PION_GPU_E_INVALID_HANDLE;
+            return;
+          }
           pp[i].rc = build_pipeline(d, (id<MTLLibrary>)libs[(NSUInteger)srcp[i]], &pds[i], &pp[i].obj,
                                     ub_min_size + i * (PION_GPU_MAX_BINDING_SLOT + 1), &pp[i].msg);
         }
@@ -1273,11 +1304,53 @@ int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *pds, int n, void **out
       if (rc == PION_GPU_OK) {
         out[i] = pres[i].obj;
       } else if (pres[i].obj) {
-        pgb_pipeline_free(dev, pres[i].obj);
+        pgb_pipeline_free(NULL, pres[i].obj);
       }
     }
     return rc;
   }
+}
+
+int pgb_pipelines_new(void *dev, const pgb_pipeline_desc *pds, int n, void **out, int64_t *ub_min_size,
+                      int *failed, char **err) {
+  return build_batch((__bridge PGDevice *)dev, pds, n, out, ub_min_size, NULL, NULL, failed, err);
+}
+
+const int pgb_free_needs_device_thread = 0; /* reference counts, no context */
+
+/* A job shares the whole PGDevice: closing the device only drops the core's reference to it. */
+int pgb_job_open(void *dev, void **job, char **err) {
+  (void)err;
+  PGDevice *d = (__bridge PGDevice *)dev;
+  *job = (__bridge_retained void *)d;
+  return PION_GPU_OK;
+}
+
+void pgb_job_close(void *job) {
+  @autoreleasepool {
+    PGDevice *d = (__bridge_transfer PGDevice *)job;
+    (void)d;
+  }
+}
+
+int pgb_job_compile(void *job, const pgb_pipeline_desc *pds, int n, void **out, int64_t *ub_min_size,
+                    pgb_cancelled_fn cancelled, void *ctx, int *failed, char **err) {
+  return build_batch((__bridge PGDevice *)job, pds, n, out, ub_min_size, cancelled, ctx, failed, err);
+}
+
+void pgb_job_discard(void *job, void **pipes, int n) {
+  for (int i = 0; i < n; i++) {
+    pgb_pipeline_free(job, pipes[i]);
+    pipes[i] = NULL;
+  }
+}
+
+int pgb_job_adopt(void *dev, void **pipes, int n, char **err) {
+  (void)dev;
+  (void)pipes;
+  (void)n;
+  (void)err;
+  return PION_GPU_OK;
 }
 
 void pgb_pipeline_free(void *dev, void *pipe) {

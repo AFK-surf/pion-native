@@ -1,9 +1,11 @@
 // Tests for `packages/ffmpeg` on media it writes itself, with encoders every FFmpeg build has: an
 // exact round trip (ffv1 + pcm_s16le), a lossy one with seeks, scaling and resampling (mpeg4 + aac),
-// a transcode, explicit times, refusals and handle safety. Threads: `native/pion_ffmpeg_test.c`.
+// a transcode, explicit times, filter graphs, refusals and handle safety. Threads: `native/pion_ffmpeg_test.c`.
 
 extern "C" fn pion_ffmpeg_test_tmp_dir(out : Ptr, cap : Int64) -> Int
 extern "C" fn pion_ffmpeg_test_remove(path : Ptr) -> Unit
+extern "C" fn pion_ffmpeg_test_write(path : Ptr, data : Ptr, len : Int64) -> Int
+extern "C" fn pion_ffmpeg_test_link(target : Ptr, path : Ptr) -> Int
 
 let W : Int = 64
 let H : Int = 48
@@ -51,6 +53,18 @@ fn clean(dir : String, names : Array[String]) -> Unit {
   }
   pion_ffmpeg_test_remove(str_data_ptr(dir))
   let _ = dir.length()
+}
+
+fn write_text(path : String, text : String) -> Unit {
+  expect(pion_ffmpeg_test_write(str_data_ptr(path), str_data_ptr(text), text.length().to_int64()) == 0, "write " + path)
+  let _ = path.length() + text.length()
+}
+
+// Whether there are symbolic links here.
+fn link_to(target : String, path : String) -> Bool {
+  let rc = pion_ffmpeg_test_link(str_data_ptr(target), str_data_ptr(path))
+  let _ = target.length() + path.length()
+  rc == 0
 }
 
 // Every pixel the grey `20 + i * 6`, so that a decoded picture says which one it is.
@@ -265,4 +279,722 @@ test "refusals" {
   expect(has_encoder("mpeg4") && has_decoder("aac") && !has_encoder("no_such"), "codecs by name")
   expect(version().length() > 0 && license().contains("GPL"), "version and licence")
   expect(FfmpegError::Other(-5).message().length() > 0, "FFmpeg's own messages")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------------------------
+
+fn picture(w : Int, h : Int, at : (Int, Int) -> (Int, Int, Int, Int)) -> Bytes {
+  let out = Bytes::new(w * h * 4)
+  for y in 0..<h {
+    for x in 0..<w {
+      let (r, g, b, a) = at(x, y)
+      let p = (y * w + x) * 4
+      out[p] = r.to_byte()
+      out[p + 1] = g.to_byte()
+      out[p + 2] = b.to_byte()
+      out[p + 3] = a.to_byte()
+    }
+  }
+  out
+}
+
+fn plain(r : Int, g : Int, b : Int) -> Bytes {
+  picture(W, H, fn(_x, _y) { (r, g, b, 255) })
+}
+
+// Says where each of its pixels is: red across, green down.
+fn map() -> Bytes {
+  picture(W, H, fn(x, y) { (x * 4, y * 5, 60, 255) })
+}
+
+// `n` pictures at 25 a second.
+fn film(n : Int, at : (Int) -> Bytes) -> Array[Frame] {
+  let out : Array[Frame] = []
+  for i in 0..<n {
+    let pts_us = (i * 40000).to_int64()
+    out.push(Frame::Video(VideoFrame::{ pts_us, duration_us: 40000L, width: W, height: H, rgba: at(i) }))
+  }
+  out
+}
+
+// `n` blocks of 960 mono samples at 48 kHz, 20 ms each.
+fn tone(n : Int, at : (Int) -> Int) -> Array[Frame] {
+  let out : Array[Frame] = []
+  for i in 0..<n {
+    let pcm = Bytes::new(1920)
+    for k in 0..<960 {
+      let v = at(i * 960 + k)
+      pcm[k * 2] = (v & 255).to_byte()
+      pcm[k * 2 + 1] = ((v >> 8) & 255).to_byte()
+    }
+    let pts_us = (i * 20000).to_int64()
+    out.push(
+      Frame::Audio(AudioFrame::{ pts_us, duration_us: 20000L, sample_rate: 48000, channels: 1, samples: 960, pcm }),
+    )
+  }
+  out
+}
+
+fn sample_at(pcm : Bytes, i : Int) -> Int {
+  let v = pcm[i * 2].to_int() | (pcm[i * 2 + 1].to_int() << 8)
+  if v >= 32768 {
+    v - 65536
+  } else {
+    v
+  }
+}
+
+// Everything that comes out when each input gets its frames as the graph asks for them.
+fn feed(f : Filter, given : Array[Array[Frame]]) -> Array[Frame] {
+  let out : Array[Frame] = []
+  let sent : Array[Int] = []
+  for _g in given {
+    sent.push(0)
+  }
+  let mut open = true
+  while open {
+    match ok_or_panic(f.receive(), "receive") {
+      Out(frame) => out.push(frame)
+      Needs(i) =>
+      if sent[i] < given[i].length() {
+        let _ = ok_or_panic(f.send(given[i][sent[i]], input=i), "send")
+        sent[i] = sent[i] + 1
+      } else {
+        ok_or_panic(f.end(input=i), "end")
+      }
+      End => {
+        open = false
+      }
+    }
+  }
+  out
+}
+
+fn run(graph : String, inputs : Array[FilterInput], given : Array[Array[Frame]]) -> Array[Frame] {
+  let f = ok_or_panic(Filter::open(graph, inputs), graph)
+  let out = feed(f, given)
+  ok_or_panic(f.close(), "close")
+  out
+}
+
+fn pictures(frames : Array[Frame]) -> Array[VideoFrame] {
+  let out : Array[VideoFrame] = []
+  for f in frames {
+    match f {
+      Video(v) => out.push(v)
+      Audio(_) => panic("a sound among pictures")
+    }
+  }
+  out
+}
+
+fn samples(frames : Array[Frame]) -> Array[Int] {
+  let out : Array[Int] = []
+  for f in frames {
+    match f {
+      Audio(a) => {
+        expect(a.sample_rate == 48000 && a.channels == 1 && a.pcm.length() == a.samples * 2, "mono 48 kHz")
+        expect((a.pts_us - out.length().to_int64() * 1000000L / 48000L).abs() <= 21L, "sound without a gap")
+        for i in 0..<a.samples {
+          out.push(sample_at(a.pcm, i))
+        }
+      }
+      Video(_) => panic("a picture among sounds")
+    }
+  }
+  out
+}
+
+fn video_of(graph : String, frames : Array[Frame]) -> Array[VideoFrame] {
+  let out = pictures(run(graph, [video_input(W, H, 25)], [frames]))
+  expect(out.length() > 0, graph + ": nothing came out")
+  out
+}
+
+fn is_near(a : Int, b : Int, by : Int) -> Bool {
+  a - b <= by && b - a <= by
+}
+
+fn expect_pixel(f : VideoFrame, x : Int, y : Int, want : (Int, Int, Int), by : Int, what : String) -> Unit {
+  let p = (y * f.width + x) * 4
+  let (r, g, b) = want
+  let got = (f.rgba[p].to_int(), f.rgba[p + 1].to_int(), f.rgba[p + 2].to_int())
+  let (gr, gg, gb) = got
+  if !(is_near(gr, r, by) && is_near(gg, g, by) && is_near(gb, b, by) && f.rgba[p + 3].to_int() == 255) {
+    panic("\{what}: pixel \{x},\{y} is \{gr},\{gg},\{gb}, not \{r},\{g},\{b}")
+  }
+}
+
+test "filters: hflip and crop move exactly the right pixels" {
+  let flipped = video_of("hflip", film(3, fn(_i) { map() }))
+  expect(flipped.length() == 3, "three pictures")
+  for i in 0..<3 {
+    let f = flipped[i]
+    expect(f.pts_us == (i * 40000).to_int64() && f.duration_us == 40000L, "times")
+    expect(f.rgba == picture(W, H, fn(x, y) { ((W - 1 - x) * 4, y * 5, 60, 255) }), "mirrored")
+  }
+  let cut = video_of("crop=20:10:8:6", film(1, fn(_i) { map() }))
+  expect(cut[0].width == 20 && cut[0].height == 10, "cropped size")
+  expect(cut[0].rgba == picture(20, 10, fn(x, y) { ((x + 8) * 4, (y + 6) * 5, 60, 255) }), "cropped pixels")
+}
+
+test "filters: scale, and what comes out is known before" {
+  let f = ok_or_panic(Filter::open("scale=32:-2", [video_input(W, H, 30000, fps_den=1001)]), "open")
+  let o = ok_or_panic(f.output(), "output")
+  expect(o.kind == StreamKind::Video && o.width == 32 && o.height == 24, "size")
+  expect(o.fps_num == 30000 && o.fps_den == 1001 && o.sample_rate == 0 && o.channels == 0, "rate")
+  let out = pictures(feed(f, [film(1, fn(_i) { map() })]))
+  expect(out.length() == 1 && out[0].width == 32 && out[0].rgba.length() == 32 * 24 * 4, "one of 32x24")
+  for x in [4, 15, 27] {
+    for y in [3, 12, 20] {
+      expect_pixel(out[0], x, y, (x * 8 + 2, y * 10 + 2, 60), 4, "scaled")
+    }
+  }
+  ok_or_panic(f.close(), "close")
+}
+
+test "filters: eq and hue change the colours they should" {
+  // `eq` is only in GPL builds of FFmpeg.
+  match Filter::open("eq", [video_input(W, H, 25)]) {
+    Ok(f) => {
+      ok_or_panic(f.close(), "close")
+      let bright = video_of("eq=brightness=0.1", film(1, fn(_i) { plain(100, 100, 100) }))
+      expect_pixel(bright[0], 30, 20, (130, 130, 130), 4, "brighter") // 25.5 of the 219 steps of video range
+      let same = video_of("eq=contrast=1.0", film(1, fn(_i) { plain(100, 150, 200) }))
+      expect_pixel(same[0], 30, 20, (100, 150, 200), 3, "untouched")
+    }
+    Err(e) => expect(e == FfmpegError::NoFilter && !license().starts_with("GPL"), "eq: " + e.message())
+  }
+  let flat = video_of("hue=s=0", film(1, fn(_i) { plain(200, 30, 30) }))
+  expect_pixel(flat[0], 30, 20, (81, 81, 81), 3, "without colour") // its BT.601 luma
+  let turned = video_of("hue=h=120", film(1, fn(_i) { plain(200, 60, 60) }))
+  let p = (20 * W + 30) * 4
+  let (r, g) = (turned[0].rgba[p].to_int(), turned[0].rgba[p + 1].to_int())
+  let b = turned[0].rgba[p + 2].to_int()
+  expect(r + 40 < g || r + 40 < b, "red is red no more")
+}
+
+test "filters: overlay takes two inputs, by label or in order" {
+  let logo = picture(16, 12, fn(x, _y) { (0, 0, 255, if x < 8 { 255 } else { 128 }) })
+  let mark = [Frame::Video(VideoFrame::{ pts_us: 0L, duration_us: 0L, width: 16, height: 12, rgba: logo })]
+  let base = film(4, fn(i) { plain(200, 40 + i * 10, 40) })
+  let small = fn(label : String) -> FilterInput { video_input(16, 12, 25, label~) }
+  let named = pictures(
+    run("[logo]null[l];[base][l]overlay=8:6:format=gbrp", [small("logo"), video_input(W, H, 25, label="base")], [
+      mark, base,
+    ]),
+  )
+  let ordered = pictures(run("overlay=8:6:format=gbrp", [video_input(W, H, 25), small("logo")], [base, mark]))
+  expect(named.length() == 4 && ordered.length() == 4, "one for each picture below, the mark stays")
+  for i in 0..<4 {
+    expect(named[i].rgba == ordered[i].rgba && named[i].pts_us == (i * 40000).to_int64(), "the same either way")
+    let g = 40 + i * 10
+    expect_pixel(named[i], 7, 6, (200, g, 40), 0, "left of the mark")
+    expect_pixel(named[i], 8, 6, (0, 0, 255), 0, "the mark's corner")
+    expect_pixel(named[i], 15, 17, (0, 0, 255), 0, "its opaque half")
+    expect_pixel(named[i], 20, 10, (100, g / 2, 148), 2, "its half transparent one")
+    expect_pixel(named[i], 24, 10, (200, g, 40), 0, "right of it")
+  }
+}
+
+test "filters: fps, setpts and trim change number and times" {
+  let twice = video_of("fps=50", film(10, fn(i) { grey(i) }))
+  expect(twice.length() == 20, "20 pictures, got " + twice.length().to_string())
+  for i in 0..<20 {
+    expect(twice[i].pts_us == (i * 20000).to_int64() && is_grey(twice[i].rgba, i / 2, 0), "doubled " + i.to_string())
+  }
+  let few = video_of("fps=5", film(10, fn(i) { grey(i) }))
+  expect(few.length() == 2 && few[1].pts_us == 200000L, "two of ten, got " + few.length().to_string())
+
+  let f = ok_or_panic(Filter::open("setpts=PTS/2,fps=25", [video_input(W, H, 25)]), "twice as fast")
+  let o = ok_or_panic(f.output(), "output")
+  expect(o.fps_num == 25 && o.fps_den == 1, "`fps` says the rate that `setpts` lost")
+  let fast = pictures(feed(f, [film(20, fn(i) { grey(i) })]))
+  ok_or_panic(f.close(), "close")
+  expect(fast.length() == 10, "half as many, got " + fast.length().to_string())
+  for i in 0..<10 {
+    expect(fast[i].pts_us == (i * 40000).to_int64(), "at 25 a second")
+  }
+
+  let cut = ok_or_panic(Filter::open("trim=start_frame=2:end_frame=5,setpts=PTS-STARTPTS", [video_input(W, H, 25)]), "trim")
+  let mut taken = 0
+  let kept : Array[VideoFrame] = []
+  for frame in film(10, fn(i) { grey(i) }) {
+    if ok_or_panic(cut.send(frame), "send") {
+      taken = taken + 1
+    }
+    let mut more = true
+    while more {
+      match ok_or_panic(cut.receive(), "receive") {
+        Out(Video(v)) => kept.push(v)
+        _ => {
+          more = false
+        }
+      }
+    }
+  }
+  expect(taken >= 5 && taken < 10, "the end of a trim shows at `send`, took " + taken.to_string())
+  expect(kept.length() == 3, "three kept, got " + kept.length().to_string())
+  for i in 0..<3 {
+    expect(kept[i].pts_us == (i * 40000).to_int64() && is_grey(kept[i].rgba, i + 2, 0), "kept " + i.to_string())
+  }
+  ok_or_panic(cut.close(), "close")
+}
+
+test "filters: xfade goes from one input to the other" {
+  let out = pictures(
+    run(
+      "[a][b]xfade=transition=fade:duration=0.2:offset=0.2",
+      [video_input(W, H, 25, label="a"), video_input(W, H, 25, label="b")],
+      [film(10, fn(_i) { plain(20, 20, 20) }), film(10, fn(_i) { plain(220, 220, 220) })],
+    ),
+  )
+  expect(out.length() == 15, "0.4 + 0.4 - 0.2 s, got " + out.length().to_string())
+  let mut last = 0
+  for i in 0..<15 {
+    let v = out[i].rgba[2000].to_int()
+    expect(v >= last && out[i].pts_us == (i * 40000).to_int64(), "only ever brighter")
+    expect(if i <= 5 { v == 20 } else { v > 20 }, "starts at 0.2 s")
+    expect(if i >= 10 { v == 220 } else { v < 220 }, "over at 0.4 s")
+    last = v
+  }
+}
+
+test "filters: volume, atempo and amix" {
+  let ramp = fn(i : Int) -> Int { (i * 7) % 20000 - 10000 }
+  let half = samples(run("volume=0.5", [audio_input(48000, 1)], [tone(10, ramp)]))
+  expect(half.length() == 9600, "as long as before")
+  for i in 0..<9600 {
+    expect(is_near(half[i] * 2, ramp(i), 2), "half of sample " + i.to_string())
+  }
+
+  // A square wave keeps its pitch: half as long has half as many turns, not as many.
+  let square = fn(i : Int) -> Int { if i % 96 < 48 { 8000 } else { -8000 } }
+  let fast = samples(run("atempo=2", [audio_input(48000, 1)], [tone(100, square)]))
+  expect(is_near(fast.length(), 48000, 1000), "1 s of 2 s, got " + fast.length().to_string())
+  let mut turns = 0
+  for i in 1..<fast.length() {
+    if fast[i - 1] < 0 && fast[i] >= 0 {
+      turns = turns + 1
+    }
+  }
+  expect(is_near(turns, 500, 25), "still 500 Hz, got " + turns.to_string())
+
+  let two = [audio_input(48000, 1, label="a"), audio_input(48000, 1, label="b")]
+  let mix = samples(
+    run("[a][b]amix=inputs=2:normalize=0", two, [tone(10, fn(_i) { 1000 }), tone(5, fn(_i) { 3000 })]),
+  )
+  expect(mix.length() == 9600, "as long as the longer, got " + mix.length().to_string())
+  expect(is_near(mix[100], 4000, 1) && is_near(mix[4700], 4000, 1), "the sum, got " + mix[100].to_string())
+  expect(is_near(mix[9000], 1000, 1), "then the longer alone, got " + mix[9000].to_string())
+}
+
+test "filters: a whole transcode, scaled, graded, marked and faster" {
+  let dir = tmp_dir()
+  let from = dir + "/d.mp4"
+  let to = dir + "/e.mp4"
+  make_mp4(from)
+  let r = ok_or_panic(Reader::open(from, read_options()), "open")
+  let logo = picture(8, 8, fn(_x, _y) { (255, 255, 255, 255) })
+  let picture = ok_or_panic(
+    Filter::open("[in]scale=48:36,hue=b=0.6[v];[v][logo]overlay=W-w-4:4,setpts=PTS/1.5,fps=25", [
+      video_input(W, H, 25),
+      video_input(8, 8, 25, label="logo"),
+    ]),
+    "video graph",
+  )
+  let mark = Frame::Video(VideoFrame::{ pts_us: 0L, duration_us: 0L, width: 8, height: 8, rgba: logo })
+  expect(ok_or_panic(picture.send(mark, input=1), "send the mark"), "taken")
+  ok_or_panic(picture.end(input=1), "end the mark")
+  let sound = ok_or_panic(Filter::open("atempo=1.5", [audio_input(48000, 2)]), "audio graph")
+  let o = ok_or_panic(picture.output(), "output")
+  let w = ok_or_panic(
+    Writer::create(
+      to,
+      Some(
+        VideoConfig::{
+          ..video_config(o.width, o.height, 0),
+          fps_num: o.fps_num,
+          fps_den: o.fps_den,
+          encoder: "mpeg4",
+          bit_rate: 2000000L,
+        },
+      ),
+      Some(AudioConfig::{ ..audio_config(48000, 2), encoder: "aac" }),
+    ),
+    "create",
+  )
+  let drain = fn(f : Filter) -> Unit {
+    let mut more = true
+    while more {
+      match ok_or_panic(f.receive(), "receive") {
+        Out(Video(v)) => expect(ok_or_panic(w.write_video_at(v.rgba, v.pts_us), "write_video_at"), "a slot for each")
+        Out(Audio(a)) => ok_or_panic(w.write_audio(a.pcm), "write_audio")
+        _ => {
+          more = false
+        }
+      }
+    }
+  }
+  let mut open = true
+  while open {
+    match ok_or_panic(r.read_frame(), "read") {
+      Some(frame) => {
+        let f = match frame {
+          Video(_) => picture
+          Audio(_) => sound
+        }
+        let _ = ok_or_panic(f.send(frame), "send")
+        drain(f)
+      }
+      None => {
+        open = false
+      }
+    }
+  }
+  for f in [picture, sound] {
+    ok_or_panic(f.end(), "end")
+    drain(f)
+    ok_or_panic(f.close(), "close")
+  }
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  ok_or_panic(r.close(), "close")
+
+  let back = ok_or_panic(Reader::open(to, read_options()), "open the result")
+  let mut n = 0
+  let mut heard = 0
+  let mut more = true
+  while more {
+    match ok_or_panic(back.read_frame(), "read the result") {
+      Some(Video(f)) => {
+        expect(f.width == 48 && f.height == 36 && f.pts_us == (n * 40000).to_int64(), "picture " + n.to_string())
+        expect_pixel(f, 40, 8, (255, 255, 255), 24, "the mark")
+        // Brighter by about 15, and 1.5 pictures of the source on with each.
+        expect(is_near(f.rgba[(30 * 48 + 10) * 4].to_int(), 20 + 15 + n * 9, 14), "grey of " + n.to_string() + ": " + f.rgba[(30 * 48 + 10) * 4].to_int().to_string())
+        n = n + 1
+      }
+      Some(Audio(f)) => {
+        heard = heard + f.samples
+      }
+      None => {
+        more = false
+      }
+    }
+  }
+  ok_or_panic(back.close(), "close")
+  // Before FFmpeg 7, `overlay` does not say how long the last picture lasts, and `fps` leaves it out.
+  let old = version().starts_with("5.") || version().starts_with("6.")
+  expect(n == 20 || (old && n == 19), "30 pictures at 1.5 times the speed are 20, got " + n.to_string())
+  expect(is_near(heard, 38400, 2500), "0.8 s of sound, got " + heard.to_string())
+  clean(dir, ["d.mp4", "e.mp4"])
+}
+
+test "filters: what reaches outside the graph is refused, however it is written" {
+  let dir = tmp_dir()
+  let real = dir + "/f.mkv"
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "ffv1" }
+  let w = ok_or_panic(Writer::create(real, Some(video), None), "create")
+  ok_or_panic(w.write_video(grey(0)), "write")
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  let refused = FfmpegError::FilterRefused
+  let one = [video_input(W, H, 25)]
+  for graph in [
+    "movie=\{real}[m];[in][m]overlay",
+    "movie=filename=\{real}[m];[in][m]overlay",
+    "movie@harmless=\{real}[m];[in][m]overlay",
+    " \n movie = \{real} [m];[in][m]overlay",
+    "'movie'=\{real}[m];[in][m]overlay",
+    "mo\\vie=\{real}[m];[in][m]overlay",
+    "null[a];movie=\{real}[m];[a][m]overlay",
+    "movie=color:f=lavfi[m];[in][m]overlay",
+    "amovie=\{real},anullsink;null",
+    "sendcmd=c='0 drawtext reinit textfile=\{real}',drawtext=text=x",
+    "sendcmd@x=f=\{real},null",
+    "subtitles=\{real}",
+    "ass=\{real}",
+    "lut3d=\{real}",
+    "lut3d=file=\{real}",
+    "lut1d=\{real}",
+    "drawtext=textfile=\{real}",
+    "drawtext=text=x:fontfile=\{real}",
+    "drawtext@movie=\{real}", // the first option, without its name, is `fontfile`
+    "drawtext='textfile=\{real}'",
+    "drawtext=text=x:text\\file=\{real}",
+    "metadata=print:file=\{real}",
+    "curves=psfile=\{real}",
+    "removelogo=\{real}",
+    "buffer=size=64x48:pix_fmt=rgba:time_base=1/25,null",
+    "uspp=codec=mpeg4", // any codec by name, those of hardware too
+    "cue=cue=1", // these wait for a time of the clock
+    "[in]null;acue,anullsink",
+    "realtime",
+  ] {
+    let missing = match Filter::open(graph, one) {
+      Err(e) => e == FfmpegError::NoFilter
+      Ok(_) => false
+    }
+    // These need libraries that not every FFmpeg is built with.
+    if !(missing && ["drawtext", "subtitles", "ass", "uspp"].contains(graph.split("=")[0].split("@")[0])) {
+      expect_err(Filter::open(graph, one), refused, graph)
+    }
+  }
+  let kept = ok_or_panic(probe(real), "nothing wrote to the file")
+  expect(kept.streams.length() == 1, "nothing wrote to the file")
+  // The same characters where they are only text.
+  let harmless = ok_or_panic(Filter::open("null@movie,metadata=mode=add:key=movie:value=sendcmd", one), "only names")
+  ok_or_panic(harmless.close(), "close")
+  clean(dir, ["f.mkv"])
+}
+
+// What the first picture of `film` looks like behind the graph.
+fn first_of(f : Filter, frame : VideoFrame) -> VideoFrame {
+  expect(ok_or_panic(f.send(Frame::Video(frame)), "send"), "taken")
+  ok_or_panic(f.end(), "end")
+  let out = match ok_or_panic(f.receive(), "receive") {
+    Out(Video(v)) => v
+    _ => panic("no picture came out")
+  }
+  ok_or_panic(f.close(), "close")
+  out
+}
+
+fn still(r : Int, g : Int, b : Int) -> VideoFrame {
+  VideoFrame::{ pts_us: 0L, duration_us: 40000L, width: W, height: H, rgba: picture(W, H, fn(_x, _y) { (r, g, b, 255) }) }
+}
+
+// A cube that turns every colour into its opposite.
+let OPPOSITE : String = "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n"
+
+test "filters: lut3d reads a listed file, however its path is written, and no other" {
+  let dir = tmp_dir()
+  let one = [video_input(W, H, 25)]
+  let listed = dir + "/a.cube"
+  let other = dir + "/b.cube"
+  write_text(listed, OPPOSITE)
+  write_text(other, OPPOSITE)
+  let parts = dir.split("/")
+  let name = parts[parts.length() - 1]
+  let mut same = [listed, "\{dir}/./a.cube", "\{dir}/../\{name}/a.cube", "file=\{listed}"]
+  let mut others = [other, "\{dir}/../\{name}/b.cube", "\{listed}/../b.cube", "\{listed}x", "file=\{other}", dir]
+  let links = link_to(listed, dir + "/to_a.cube")
+  if links {
+    expect(link_to(other, dir + "/to_b.cube") && link_to(dir, dir + "/loop"), "links")
+    same.push(dir + "/to_a.cube")
+    same.push(dir + "/loop/a.cube")
+    others.push(dir + "/to_b.cube")
+    others.push(dir + "/loop/b.cube")
+  }
+  for path in same {
+    let out = first_of(ok_or_panic(Filter::open("lut3d=\{path}", one, files=[listed]), path), still(100, 150, 200))
+    expect_pixel(out, 30, 20, (155, 105, 55), 2, path)
+  }
+  for path in others {
+    expect_err(Filter::open("lut3d=\{path}", one, files=[listed]), FfmpegError::FilterRefused, path)
+  }
+  expect_err(Filter::open("lut3d=\{listed}", one), FfmpegError::FilterRefused, "nothing listed")
+  if links {
+    // The list itself may name a link: its file is meant.
+    let f = ok_or_panic(Filter::open("lut3d=\{other}", one, files=[dir + "/to_b.cube"]), "a listed link")
+    expect_pixel(first_of(f, still(100, 150, 200)), 30, 20, (155, 105, 55), 2, "a listed link")
+  }
+  expect_err(Filter::open("null", one, files=["a.cube"]), FfmpegError::BadArg, "a relative path in the list")
+  expect_err(Filter::open("null", one, files=[dir + "/none"]), FfmpegError::NotFound, "a listed file that is not there")
+  // A list opens the way for files to read, not for ones to write, nor for code and commands.
+  for graph in [
+    "metadata=print:file=\{listed}",
+    "curves=plot=\{listed}",
+    "psnr=stats_file=\{listed}",
+    "sendcmd=f=\{listed}",
+    "removelogo=\{listed}",
+  ] {
+    expect_err(Filter::open(graph, one, files=[listed]), FfmpegError::FilterRefused, graph)
+  }
+  clean(dir, ["a.cube", "b.cube", "to_a.cube", "to_b.cube", "loop"])
+}
+
+test "filters: a path with any characters goes into a graph through filter_path" {
+  expect(filter_path("/films/look-1.cube") == "/films/look-1.cube", "nothing to do")
+  expect(filter_path("C:\\a") == "C\\\\:\\\\\\\\a", filter_path("C:\\a"))
+  expect(filter_path("") == "", "empty")
+  let dir = tmp_dir()
+  let one = [video_input(W, H, 25)]
+  let names = [
+    "a:b.cube", "it's.cube", "a,b.cube", "a[1].cube", "[in]", "a b.cube", " a ", "电影 调色.cube", "a=b.cube", "a;b=c.cube", "%d@#|{}\"$.cube",
+    "it's, 'a':[b];= 二 ",
+  ]
+  if link_to(dir, dir + "/loop") { // not on Windows, where these are no names
+    names.push("a\\b.cube")
+    names.push("\\")
+    names.push("\\\\'\\:\\")
+    names.push("a\nb\tc\r")
+  }
+  for name in names {
+    let path = dir + "/" + name
+    write_text(path, OPPOSITE)
+    let escaped = filter_path(path)
+    for graph in ["lut3d=\{escaped}", "[in]lut3d=file=\{escaped}:interp=trilinear,null[out]"] {
+      if name.ends_with(".cube") {
+        let f = ok_or_panic(Filter::open(graph, one, files=[path]), graph)
+        expect_pixel(first_of(f, still(100, 150, 200)), 30, 20, (155, 105, 55), 2, graph)
+      } else {
+        // The filter got that listed file, and minds only that its name ends in no format.
+        expect_err(Filter::open(graph, one, files=[path]), FfmpegError::InvalidData, graph)
+      }
+    }
+    // It is that file and no other that the text names.
+    expect_err(Filter::open("lut3d=\{escaped}x", one, files=[path]), FfmpegError::FilterRefused, name)
+  }
+  names.push("loop")
+  clean(dir, names)
+}
+
+test "filters: loops are refused, and so are too many filters" {
+  let one = [video_input(W, H, 25)]
+  for graph in ["[a]scale[a];[in]null[out]", "[in][b]overlay,split[b][out]"] {
+    expect_err(Filter::open(graph, one), FfmpegError::BadGraph, graph)
+  }
+  expect_err(Filter::open("[in][b]amix,asplit[b][out]", [audio_input(48000, 1)]), FfmpegError::BadGraph, "amix")
+  let mut chain = "null"
+  for _i in 0..<1024 {
+    chain = chain + ",null"
+  }
+  expect_err(Filter::open(chain, one), FfmpegError::Limit, "1025 filters")
+}
+
+test "filters: arnndn takes a listed model only, and none that is damaged" {
+  let dir = tmp_dir()
+  let one = [audio_input(48000, 1)]
+  let model = dir + "/a.rnnn"
+  let graph = "arnndn=m=\{filter_path(model)}"
+  for text in ["", "no model", "rnnoise-nu model file version 1\n42 128 1\n0 0 0\n"] {
+    write_text(model, text)
+    expect_err(Filter::open(graph, one), FfmpegError::FilterRefused, "not listed")
+    expect_err(Filter::open(graph, one, files=[model]), FfmpegError::InvalidData, text)
+  }
+  clean(dir, ["a.rnnn"])
+}
+
+test "filters: movie plays a listed local file, never a URL or what a file refers to" {
+  let dir = tmp_dir()
+  let one = [video_input(W, H, 25)]
+  let film = dir + "/f.mkv"
+  let playlist = dir + "/list.m3u8"
+  let concat = dir + "/list.srt"
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "ffv1", pixel_format: "bgr0" }
+  let w = ok_or_panic(Writer::create(film, Some(video), None), "create")
+  ok_or_panic(w.write_video(still(10, 200, 60).rgba), "write")
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  write_text(playlist, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n\{film}\n#EXT-X-ENDLIST\n")
+  write_text(concat, "ffconcat version 1.0\nfile '\{film}'\n")
+  let f = ok_or_panic(Filter::open("movie=\{film},crop=16:16[m];[in][m]overlay=8:8", one, files=[film]), "movie")
+  let out = first_of(f, still(0, 0, 0))
+  expect_pixel(out, 12, 12, (10, 200, 60), 6, "the film")
+  expect_pixel(out, 40, 40, (0, 0, 0), 2, "around it")
+  for source in [
+    "movie=http\\\\://127.0.0.1\\\\:9/f.mkv",
+    "movie=filename=http\\\\://127.0.0.1\\\\:9/f.mkv",
+    "movie='tcp\\://127.0.0.1\\:9'",
+    "movie=file\\\\:\{film}",
+    "movie=concat\\\\:\{film}",
+    "movie=\{film}:f=lavfi",
+    "movie=\{film}:format_name=concat",
+    "movie=\{film}:format_opts=protocol_whitelist=http",
+    "movie=\{playlist}",
+    "movie=\{concat}",
+  ] {
+    let graph = source + "[m];[in][m]overlay"
+    expect_err(Filter::open(graph, one, files=[film, playlist, concat]), FfmpegError::FilterRefused, graph)
+  }
+  for path in [playlist, concat] {
+    match Filter::open("subtitles=\{path}", one, files=[path]) {
+      Err(e) => expect(e == FfmpegError::FilterRefused || e == FfmpegError::NoFilter, path + " as subtitles: " + e.message())
+      Ok(_) => panic("subtitles followed " + path)
+    }
+  }
+  clean(dir, ["f.mkv", "list.m3u8", "list.srt"])
+}
+
+// A script that fills the left half with an orange shape. libass wants a font to be there even for this.
+fn shape(header : String) -> String {
+  "[Script Info]\nScriptType: v4.00+\nPlayResX: 64\nPlayResY: 48\n\{header}\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, BorderStyle, Outline, Shadow, Alignment\nStyle: Default,Sans,10,&H000080FF,1,0,0,7\n\n[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,{\\an7\\pos(0,0)\\p1}m 0 0 l 32 0 32 48 0 48\n"
+}
+
+test "filters: subtitles, ass and drawtext draw what listed files say" {
+  let dir = tmp_dir()
+  let one = [video_input(W, H, 25)]
+  let script = dir + "/s.ass"
+  let plain = dir + "/p.ass"
+  let words = dir + "/t.txt"
+  write_text(words, "Pion")
+  write_text(script, shape("YCbCr Matrix: None\n"))
+  write_text(plain, shape(""))
+  let texts = Filter::open("drawtext=text=Pion:fontsize=20:fontcolor=white", one)
+  for filter in ["subtitles", "ass"] {
+    expect(Filter::open("\{filter}=\{words}", one, files=[script]).is_err(), "not listed")
+    // From FFmpeg 8 on a script that does not say `YCbCr Matrix: None` gets the colours of limited range,
+    // which are right only in a YUV picture.
+    for graph in ["\{filter}=\{script}", "format=yuv444p,\{filter}=\{plain}", "\{filter}=\{script}:fontsdir=\{dir}"] {
+      match Filter::open(graph, one, files=[script, plain, dir]) {
+        Ok(f) => {
+          let out = first_of(f, still(20, 40, 60))
+          // Nothing drawn, and no font for `drawtext` either: there is none on this system.
+          if !(out.rgba == still(20, 40, 60).rgba && texts.is_err()) {
+            expect_pixel(out, 10, 20, (255, 128, 0), 4, graph)
+            expect_pixel(out, 50, 20, (20, 40, 60), 4, graph + ", beside it")
+          }
+        }
+        Err(e) => expect(e == FfmpegError::NoFilter, graph + ": " + e.message())
+      }
+    }
+  }
+  // Without a font on the system `drawtext` fails with the text given in place, too.
+  match texts {
+    Ok(f) => {
+      let want = first_of(f, still(0, 0, 0))
+      let g = ok_or_panic(Filter::open("drawtext=textfile=\{words}:fontsize=20:fontcolor=white", one, files=[words]), "textfile")
+      expect(first_of(g, still(0, 0, 0)).rgba == want.rgba && want.rgba != still(0, 0, 0).rgba, "the words of the file")
+    }
+    Err(_) => ()
+  }
+  clean(dir, ["s.ass", "p.ass", "t.txt"])
+}
+
+test "filters: mistakes" {
+  let one = [video_input(W, H, 25)]
+  let graph = FfmpegError::BadGraph
+  expect_err(Filter::open("no_such_filter", one), FfmpegError::NoFilter, "an unknown filter")
+  expect_err(Filter::open("scale=32:24:no_such=1", one), FfmpegError::BadFilterOption, "an unknown option")
+  for text in ["overlay", "split", "null[a];null[b]", "null[", "null]", "null,", "[in][x]null", "[in]null;[in]null", "null;", "[]null"] {
+    match Filter::open(text, one) {
+      Ok(_) => panic(text + ": opened")
+      Err(_) => ()
+    }
+  }
+  expect_err(Filter::open("overlay", one), graph, "an input left open")
+  expect_err(Filter::open("split", one), graph, "two outputs")
+  expect_err(Filter::open("anull", one), graph, "sound wanted, pictures given")
+  expect_err(Filter::open("null", []), graph, "no input")
+  expect_err(Filter::open("null", [one[0], one[0]]), graph, "an input too many")
+  expect_err(Filter::open("", one), FfmpegError::BadArg, "nothing")
+  expect_err(Filter::open("null", [video_input(0, H, 25)]), FfmpegError::BadArg, "no width")
+  expect_err(Filter::open("null", [video_input(60000, 60000, 25)]), FfmpegError::Limit, "too large")
+  expect_err(Filter::open("scale=70000:16,scale=64:48", one), FfmpegError::Limit, "too large in between")
+  expect(FfmpegError::FilterRefused.message().contains("not allowed"), "a message")
+
+  let f = ok_or_panic(Filter::open("null", one), "open")
+  let turned = VideoFrame::{ pts_us: 0L, duration_us: 0L, width: H, height: W, rgba: Bytes::new(W * H * 4) }
+  expect_err(f.send(Frame::Video(turned)), FfmpegError::BadArg, "another shape of the same length")
+  expect_err(f.send(tone(1, fn(_i) { 0 })[0]), FfmpegError::BadArg, "a sound for pictures")
+  expect_err(f.send(film(1, grey)[0], input=1), FfmpegError::BadArg, "no such input")
+  ok_or_panic(f.end(), "end")
+  ok_or_panic(f.end(), "end twice")
+  expect(!ok_or_panic(f.send(film(1, grey)[0]), "send after the end"), "dropped after the end")
+  ok_or_panic(f.close(), "close")
+  expect_err(f.receive(), FfmpegError::BadHandle, "receive after close")
+  expect_err(f.close(), FfmpegError::BadHandle, "close twice")
 }

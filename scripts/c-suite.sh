@@ -148,7 +148,7 @@ fi
 # }}}
 # {{{ ffmpeg
 # FFmpeg 5.1 or later as pkg-config finds it. Left out where there is none, but never on Linux CI.
-FFMPEG_LIBS="libavformat libavcodec libswscale libswresample libavutil"
+FFMPEG_LIBS="libavfilter libavformat libavcodec libswscale libswresample libavutil"
 # shellcheck disable=SC2086 # word-split the list on purpose
 FFMPEG_FLAGS=$(pkg-config --cflags --libs $FFMPEG_LIBS 2>/dev/null || true)
 case " $PKGS " in

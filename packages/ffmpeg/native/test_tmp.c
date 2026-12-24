@@ -43,3 +43,24 @@ void pion_ffmpeg_test_remove(const char *path) {
 #endif
     }
 }
+
+// Writes a new file. 0, or -1.
+int32_t pion_ffmpeg_test_write(const char *path, const char *data, int64_t len) {
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        return -1;
+    }
+    size_t n = fwrite(data, 1, (size_t)len, f);
+    return fclose(f) == 0 && n == (size_t)len ? 0 : -1;
+}
+
+// Makes a symbolic link at `path`. 0, or -1 (always on Windows, which wants a privilege for it).
+int32_t pion_ffmpeg_test_link(const char *target, const char *path) {
+#if defined(_WIN32)
+    (void)target;
+    (void)path;
+    return -1;
+#else
+    return symlink(target, path);
+#endif
+}

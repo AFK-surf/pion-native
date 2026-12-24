@@ -1,5 +1,6 @@
 // Cross-platform C11 FFI bridge over the system FFmpeg libraries (5.1 or later): demuxing and
-// decoding to RGBA / PCM16 (`reader`), encoding and muxing from them (`writer`).
+// decoding to RGBA / PCM16 (`reader`), encoding and muxing from them (`writer`), filter graphs between
+// the two (`filter`).
 //
 // Handle safety: handles are `generation << 16 | (slot + 1)`; each slot carries one atomic word
 // `generation << 17 | closing << 16 | inflight`, so an operation validates and pins its handle
@@ -12,9 +13,16 @@
 // sizes are capped before anything is allocated for them, and every decoded frame's own size and
 // format, not the container's claim, sizes its output.
 
+#if defined(__linux__)
+#define _XOPEN_SOURCE 700 // realpath
+#endif
+
 #include "pion_ffmpeg.h"
 
 #include <libavcodec/avcodec.h>
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
 #include <libavutil/audio_fifo.h>
 #include <libavutil/avstring.h>
@@ -26,12 +34,14 @@
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #if LIBAVUTIL_VERSION_INT < AV_VERSION_INT(57, 28, 100)
 #error "pion_ffmpeg needs FFmpeg 5.1 or later (AVChannelLayout)"
@@ -120,11 +130,12 @@ static uint64_t a_fetch_sub64(volatile uint64_t *p, uint64_t v) {
 
 #define PION_FFMPEG_SLOT_READER 1u
 #define PION_FFMPEG_SLOT_WRITER 2u
+#define PION_FFMPEG_SLOT_FILTER 3u
 
 typedef struct pion_ffmpeg_slot {
     volatile uint64_t state;      // generation << 17 | closing << 16 | inflight
     pion_ffmpeg_lock_t conn_lock; // serializes every FFmpeg call on this object
-    void *obj;                    // reader_t * / writer_t * (immutable while published)
+    void *obj;                    // reader_t * / writer_t * / filter_t * (immutable while published)
     uint32_t kind;                // PION_FFMPEG_SLOT_* (immutable while published)
     uint64_t gen;                 // last generation handed out (g_table_lock)
     uint8_t in_use;               // g_table_lock
@@ -319,6 +330,10 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_LIMIT: own = "picture or buffer too large"; break;
     case PION_FFMPEG_E_STATE: own = "the writer is finished or failed before"; break;
     case PION_FFMPEG_E_BAD_OPTION: own = "unknown encoder option"; break;
+    case PION_FFMPEG_E_FILTER_REFUSED: own = "a filter or filter option that is not allowed"; break;
+    case PION_FFMPEG_E_NO_FILTER: own = "this FFmpeg build has no such filter"; break;
+    case PION_FFMPEG_E_FILTER_OPTION: own = "unknown filter option"; break;
+    case PION_FFMPEG_E_BAD_GRAPH: own = "malformed filter graph, or inputs and outputs left open"; break;
     case PION_FFMPEG_E_NOMEM: own = "memory allocation failed"; break;
     default: break;
     }
@@ -376,6 +391,15 @@ static enum AVColorSpace matrix_or_default(enum AVColorSpace c, int height) {
         return height >= 720 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
     }
     return c;
+}
+
+// Where a frame keeps its duration, in ticks of its time base (0 = unknown).
+static int64_t *frame_ticks(AVFrame *f) {
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 30, 100)
+    return &f->duration;
+#else
+    return &f->pkt_duration;
+#endif
 }
 
 // The layouts are not const: FFmpeg 5.1 takes them so.
@@ -765,11 +789,7 @@ static void frame_times(reader_t *r, decoder_t *d, int64_t *pts, int64_t *dur) {
     if (d == &r->audio) {
         *dur = f->sample_rate > 0 ? av_rescale(f->nb_samples, 1000000, f->sample_rate) : 0;
     } else {
-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 30, 100)
-        int64_t ticks = f->duration;
-#else
-        int64_t ticks = f->pkt_duration;
-#endif
+        int64_t ticks = *frame_ticks(r->frame);
         *dur = ticks > 0 ? near_us(ticks, st->time_base) : 0;
         if (*dur == 0) {
             AVRational rate = av_guess_frame_rate(r->fmt, st, NULL);
@@ -1674,4 +1694,1204 @@ int32_t pion_ffmpeg_writer_close(int64_t h) {
     int32_t rc = 0;
     writer_free(unpublish(h, PION_FFMPEG_SLOT_WRITER, &rc));
     return rc;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filter: which filters a graph may have
+// ---------------------------------------------------------------------------------------------
+//
+// libavfilter itself knows no protocol whitelist: a filter that opens a file, a device or a library
+// does so in its own init. So a graph is built here filter by filter (never by avfilter_graph_parse*,
+// which runs each init as it reads), and the lists below are asked about the name FFmpeg found and
+// the options as FFmpeg would read them, before that init. A filter that is on no list is refused:
+// one that a later FFmpeg adds, too.
+//
+// The caller may list files that a graph may read. An option that names one of them gets the path as
+// the caller listed it, never as the description has it: FFmpeg opens nothing but listed paths, and
+// what else a link in the description comes to point to does not matter.
+//
+// Not on the list, from reading libavfilter 5.1, 7.1 and 9.1:
+// - open files or URLs as their purpose: removelogo, find_rect, cover_rect, fieldhint, nnedi, fsync, signature, vidstab*, libvmaf, lensfun, ocio, ocr, ocv, dnn_*, sr, derain, whisper,
+//   asr, sofalizer, libplacebo (shaders);
+// - change the options of other filters while the graph runs: sendcmd, asendcmd, zmq, azmq (a socket);
+// - load code: frei0r, frei0r_src, ladspa, lv2, coreimage, lcevc, flite;
+// - see the screen or need a device: gfxcapture, ddagrab, amf_capture, and all of the *_vulkan, *_opencl,
+//   *_cuda, *_vaapi, *_qsv ... family with hwupload, hwdownload and hwmap;
+// - sleep inside the call: realtime, arealtime, cue, acue;
+// - only make sense in a loop, which `check_loops` refuses: feedback;
+// - buffer, abuffer, buffersink, abuffersink, which only the bridge makes.
+
+static const char *const ALLOWED[] = {
+    "a3dscope", "aap", "abench", "abitscope", "acompressor", "acontrast", "acopy", "acrossfade", "acrossover",
+    "acrusher", "addroi", "adeclick", "adeclip", "adecorrelate", "adelay", "adenorm", "aderivative",
+    "adrawgraph", "adrc", "adynamicequalizer", "adynamicsmooth", "aecho", "aemphasis", "aeval", "aevalsrc",
+    "aexciter", "afade", "afdelaysrc", "afftdn", "afftfilt", "afifo", "afir", "afireqsrc", "afirsrc", "aformat",
+    "afreqshift", "afwtdn", "agate", "agraphmonitor", "ahistogram", "aiir", "aintegral", "ainterleave", "alatency",
+    "alimiter", "allpass", "allrgb", "allyuv", "aloop", "alphaextract", "alphamerge", "amerge", "ametadata", "amix",
+    "amplify", "amultiply", "anequalizer", "anlmdn", "anlmf", "anlms", "anoisesrc", "anull", "anullsink", "anullsrc",
+    "apad", "aperms", "aphasemeter", "aphaser", "aphaseshift", "apsnr", "apsyclip", "apulsator", "aresample",
+    "areverse", "arls", "asdr", "asegment", "aselect", "asetnsamples", "asetpts", "asetrate", "asettb", "ashowinfo",
+    "asidedata", "asisdr", "asoftclip", "aspectralstats", "asplit", "astats", "astreamselect", "asubboost", "asubcut",
+    "asupercut", "asuperpass", "asuperstop", "atadenoise", "atempo", "atilt", "atrim", "avectorscope", "avgblur",
+    "avsynctest", "axcorrelate", "backgroundkey", "bandpass", "bandreject", "bass", "bbox", "bench", "bilateral",
+    "biquad", "bitplanenoise", "blackdetect", "blackframe", "blend", "blockdetect", "blurdetect", "bm3d", "boxblur",
+    "bs2b", "bwdif", "cas", "ccrepack", "cellauto", "channelmap", "channelsplit", "chorus", "chromahold", "chromakey",
+    "chromanr", "chromashift", "ciescope", "codecview", "color", "colorbalance", "colorchannelmixer", "colorchart",
+    "colorcontrast", "colorcorrect", "colordetect", "colorhold", "colorize", "colorkey", "colorlevels", "colormap",
+    "colormatrix", "colorspace", "colorspectrum", "colortemperature", "compand", "compensationdelay", "concat",
+    "convolution", "convolve", "copy", "corr", "crop", "cropdetect", "crossfeed", "crystalizer", "curves",
+    "datascope", "dblur", "dcshift", "dctdnoiz", "deband", "deblock", "decimate", "deconvolve", "dedot", "deesser",
+    "deflate", "deflicker", "dejudder", "delogo", "deshake", "despill", "detelecine", "dialoguenhance", "dilation",
+    "displace", "doubleweave", "drawbox", "drawgraph", "drawgrid", "drawtext", "drawvg", "drmeter", "dynaudnorm",
+    "earwax", "ebur128", "edgedetect", "elbg", "entropy", "epx", "eq", "equalizer", "erosion", "estdif", "exposure",
+    "extractplanes", "extrastereo", "fade", "fftdnoiz", "fftfilt", "field", "fieldmatch", "fieldorder",
+    "fifo", "fillborders", "firequalizer", "flanger", "floodfill", "format", "fps", "framepack", "framerate",
+    "framestep", "freezedetect", "freezeframes", "fspp", "gainmap", "gblur", "geq", "gradfun", "gradients",
+    "graphmonitor", "grayworld", "greyedge", "guided", "haas", "haldclut", "haldclutsrc", "hdcd", "headphone",
+    "hflip", "highpass", "highshelf", "hilbert", "histeq", "histogram", "hqdn3d", "hqx", "hstack", "hsvhold",
+    "hsvkey", "hue", "huesaturation", "hysteresis", "iccdetect", "iccgen", "identity", "idet", "il", "inflate",
+    "interlace", "interleave", "join", "kerndeint", "kirsch", "lagfun", "latency", "latticepal", "lenscorrection",
+    "life", "limitdiff", "limiter", "loop", "loudnorm", "lowpass", "lowshelf", "lumakey", "lut", "lut2", "lutrgb",
+    "lutyuv", "mandelbrot", "maskedclamp", "maskedmax", "maskedmerge", "maskedmin", "maskedthreshold", "maskfun",
+    "mcdeint", "mcompand", "median", "mergeplanes", "mestimate", "metadata", "midequalizer", "minterpolate", "mix",
+    "monochrome", "morpho", "mpdecimate", "mptestsrc", "msad", "multiply", "negate", "nlmeans", "noformat", "noise",
+    "normalize", "null", "nullsink", "nullsrc", "oscilloscope", "overlay", "owdenoise", "pad", "pal100bars",
+    "pal75bars", "palettegen", "paletteuse", "pan", "perlin", "perms", "perspective", "phase", "photosensitivity",
+    "pixdesctest", "pixelize", "pixscope", "pp", "pp7", "premultiply", "premultiply_dynamic", "prewitt",
+    "pseudocolor", "psnr", "pullup", "qp", "qrencode", "qrencodesrc", "quirc", "random", "readeia608", "readvitc",
+    "remap", "removegrain", "repeatfields", "replaygain", "reverse", "rgbashift", "rgbtestsrc", "roberts", "rotate",
+    "rubberband", "sab", "scale", "scale2ref", "scdet", "scharr", "scroll", "segment", "select", "selectivecolor",
+    "separatefields", "setdar", "setfield", "setparams", "setpts", "setrange", "setsar", "settb", "shear", "showcqt",
+    "showcwt", "showfreqs", "showinfo", "showpalette", "showspatial", "showspectrum", "showspectrumpic", "showvolume",
+    "showwaves", "showwavespic", "shuffleframes", "shufflepixels", "shuffleplanes", "sidechaincompress",
+    "sidechaingate", "sidedata", "sierpinski", "signalstats", "silencedetect", "silenceremove", "sinc", "sine",
+    "siti", "smartblur", "smptebars", "smptehdbars", "sobel", "spectrumsynth", "speechnorm", "split", "spp", "ssim",
+    "ssim360", "stereo3d", "stereotools", "stereowiden", "streamselect", "super2xsai", "superequalizer", "surround",
+    "swaprect", "swapuv", "tblend", "telecine", "testsrc", "testsrc2", "thistogram", "threshold", "thumbnail", "tile",
+    "tiltandshift", "tiltshelf", "tinterlace", "tlut2", "tmedian", "tmidequalizer", "tmix", "tonemap", "tpad",
+    "transpose", "treble", "tremolo", "trim", "unpremultiply", "unsharp", "untile", "uspp", "v360", "vaguedenoiser",
+    "varblur", "vectorscope", "vflip", "vfrdet", "vibrance", "vibrato", "vif", "vignette", "virtualbass",
+    "vmafmotion", "volume", "volumedetect", "vstack", "w3fdif", "waveform", "weave", "xbr", "xcorrelate", "xfade",
+    "xmedian", "xpsnr", "xstack", "yadif", "yaepblur", "yuvtestsrc", "zoneplate", "zoompan", "zscale",
+};
+
+// Filters that are there to read a file: allowed only when the caller lists files.
+static const char *const READERS[] = {"amovie", "arnndn", "ass", "lut1d", "lut3d", "movie", "subtitles"};
+
+// Options that reach files, or pick a codec by its name (which may be one of a device): refused, or for a
+// listed file, for DIR a listed folder, only. MEDIA ones are opened with libavformat, so the file must also
+// be of a format that names no others (`SINGLE_FILE_FORMATS`). MODEL ones are checked by `check_model`.
+enum { USE_FREE, USE_NEVER, USE_READ, USE_DIR, USE_MEDIA, USE_MODEL };
+static const struct {
+    const char *filter;
+    const char *option;
+    int use;
+} FILE_OPTIONS[] = {
+    {"ametadata", "file", USE_NEVER},
+    {"amovie", "f", USE_NEVER}, // `lavfi` is a graph in the graph, others are devices
+    {"amovie", "filename", USE_MEDIA},
+    {"amovie", "format_name", USE_NEVER},
+    {"amovie", "format_opts", USE_NEVER},
+    {"arnndn", "m", USE_MODEL},
+    {"arnndn", "model", USE_MODEL},
+    {"ass", "f", USE_READ},
+    {"ass", "filename", USE_READ},
+    {"ass", "fontsdir", USE_DIR},
+    {"cellauto", "f", USE_READ},
+    {"cellauto", "filename", USE_READ},
+    {"curves", "plot", USE_NEVER},
+    {"curves", "psfile", USE_READ},
+    {"deshake", "filename", USE_NEVER},
+    {"drawtext", "fontfile", USE_READ},
+    {"drawtext", "textfile", USE_READ},
+    {"drawvg", "file", USE_READ},
+    {"firequalizer", "dumpfile", USE_NEVER},
+    {"life", "f", USE_READ},
+    {"life", "filename", USE_READ},
+    {"loudnorm", "stats_file", USE_NEVER},
+    {"lut1d", "file", USE_READ},
+    {"lut3d", "file", USE_READ},
+    {"metadata", "file", USE_NEVER},
+    {"movie", "f", USE_NEVER},
+    {"movie", "filename", USE_MEDIA},
+    {"movie", "format_name", USE_NEVER},
+    {"movie", "format_opts", USE_NEVER},
+    {"paletteuse", "debug_kdtree", USE_NEVER},
+    {"psnr", "f", USE_NEVER},
+    {"psnr", "stats_file", USE_NEVER},
+    {"qrencode", "textfile", USE_READ},
+    {"qrencodesrc", "textfile", USE_READ},
+    {"selectivecolor", "psfile", USE_READ},
+    {"showcqt", "axisfile", USE_NEVER}, // opened with libavformat, of any format and protocol
+    {"showcqt", "fontfile", USE_READ},
+    {"ssim", "f", USE_NEVER},
+    {"ssim", "stats_file", USE_NEVER},
+    {"ssim360", "f", USE_NEVER},
+    {"ssim360", "stats_file", USE_NEVER},
+    {"subtitles", "f", USE_MEDIA},
+    {"subtitles", "filename", USE_MEDIA},
+    {"subtitles", "fontsdir", USE_DIR},
+    {"uspp", "codec", USE_NEVER},
+    {"vmafmotion", "stats_file", USE_NEVER},
+    {"xpsnr", "f", USE_NEVER},
+    {"xpsnr", "stats_file", USE_NEVER},
+};
+
+// Not here: what opens further files or URLs (hls, dash, concat, imf, sdp, image2 with its patterns, vobsub,
+// ...), runs scripts (avisynth, vapoursynth) or is a graph (lavfi).
+#define SINGLE_FILE_FORMATS                                                                                        \
+    "mov,matroska,avi,flv,mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,obu,ivf,asf,mxf,nut,dv,yuv4mpegpipe,"            \
+    "wav,w64,aiff,caf,au,mp3,aac,ac3,eac3,flac,ogg,amr,ape,wv,tta,gif,apng,png_pipe,jpeg_pipe,webp_pipe,"          \
+    "bmp_pipe,tiff_pipe,jpegxl_pipe,srt,ass,webvtt,sami,subviewer,microdvd,mpl2,lrc"
+
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+// The files a graph may read: as the caller names them, and where those names lead.
+typedef struct allowed_files {
+    int n;
+    const char **path;
+    char **real;
+    char *is_dir;
+} allowed_files_t;
+
+static int is_listed(const char *const *list, size_t n, const char *name) {
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(list[i], name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int filter_allowed(const char *name, const allowed_files_t *files) {
+    return is_listed(ALLOWED, COUNT(ALLOWED), name) || (files->n > 0 && is_listed(READERS, COUNT(READERS), name));
+}
+
+static int option_use(const char *filter, const char *option) {
+    for (size_t i = 0; i < COUNT(FILE_OPTIONS); i++) {
+        if (strcmp(FILE_OPTIONS[i].filter, filter) == 0 && strcmp(FILE_OPTIONS[i].option, option) == 0) {
+            return FILE_OPTIONS[i].use;
+        }
+    }
+    return USE_FREE;
+}
+
+static int is_absolute(const char *path) {
+#if defined(_WIN32)
+    int drive = (path[0] | 32) >= 'a' && (path[0] | 32) <= 'z' && path[1] == ':';
+    return (drive && (path[2] == '\\' || path[2] == '/')) || (path[0] == '\\' && path[1] == '\\');
+#else
+    return path[0] == '/';
+#endif
+}
+
+#if defined(_WIN32)
+// free() it.
+static wchar_t *to_wide(const char *utf8) {
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    wchar_t *out = n > 0 ? malloc((size_t)n * sizeof(*out)) : NULL;
+    if (out != NULL) {
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, out, n);
+    }
+    return out;
+}
+
+// Whether a full path starts with `\\.\`, or with `\\?\` and is not just another way to write a file's.
+static int is_device_path(const char *path) {
+    if (path[0] != '\\' || path[1] != '\\' || (path[2] != '.' && path[2] != '?') || path[3] != '\\') {
+        return 0;
+    }
+    int drive = (path[4] | 32) >= 'a' && (path[4] | 32) <= 'z' && path[5] == ':' && path[6] == '\\';
+    return path[2] == '.' || !(drive || _strnicmp(path + 4, "UNC\\", 4) == 0);
+}
+#endif
+
+// Without `.`, `..` and links; free() it. On Windows links stay, so one to a listed file is not that file.
+static char *real_path(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = to_wide(path);
+    wchar_t *full = wide != NULL ? _wfullpath(NULL, wide, 0) : NULL;
+    int n = full != NULL ? WideCharToMultiByte(CP_UTF8, 0, full, -1, NULL, 0, NULL, NULL) : 0;
+    char *out = n > 0 ? malloc((size_t)n) : NULL;
+    if (out != NULL) {
+        WideCharToMultiByte(CP_UTF8, 0, full, -1, out, n, NULL, NULL);
+    }
+    free(full);
+    free(wide);
+    return out;
+#else
+    return realpath(path, NULL);
+#endif
+}
+
+// Whether the file at `path`, which `real_path` gave, is a folder. E_BAD_ARG when it is neither that nor a
+// regular file: a pipe that nobody writes to would block whoever opens it, a device never ends.
+static int32_t check_file(const char *path, char *is_dir) {
+#if defined(_WIN32)
+    if (is_device_path(path)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    wchar_t *wide = to_wide(path);
+    if (wide == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    // No access asked for, so one that another program has open will do. BACKUP_SEMANTICS opens folders too.
+    HANDLE f = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    DWORD err = GetLastError();
+    free(wide);
+    if (f == INVALID_HANDLE_VALUE) {
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? AVERROR(ENOENT)
+               : err == ERROR_ACCESS_DENIED                               ? AVERROR(EACCES)
+                                                                          : AVERROR(EIO);
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    int ok = GetFileType(f) == FILE_TYPE_DISK && GetFileInformationByHandle(f, &info);
+    CloseHandle(f);
+    *is_dir = ok && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    return ok ? 0 : PION_FFMPEG_E_BAD_ARG;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return AVERROR(errno);
+    }
+    *is_dir = S_ISDIR(st.st_mode) != 0;
+    return *is_dir || S_ISREG(st.st_mode) ? 0 : PION_FFMPEG_E_BAD_ARG;
+#endif
+}
+
+static int same_path(const char *a, const char *b) {
+#if defined(_WIN32)
+    return _stricmp(a, b) == 0;
+#else
+    return strcmp(a, b) == 0;
+#endif
+}
+
+// The listed path of the file, or folder, that `path` is, or NULL.
+static const char *listed_file(const allowed_files_t *files, const char *path, int is_dir) {
+    char *real = files->n > 0 ? real_path(path) : NULL;
+    const char *found = NULL;
+    for (int i = 0; real != NULL && found == NULL && i < files->n; i++) {
+        if (files->is_dir[i] == is_dir && same_path(files->real[i], real)) {
+            found = files->path[i];
+        }
+    }
+    free(real);
+    return found;
+}
+
+static void free_files(allowed_files_t *files) {
+    for (int i = 0; files->real != NULL && i < files->n; i++) {
+        free(files->real[i]);
+    }
+    free(files->real);
+    free(files->path);
+    free(files->is_dir);
+}
+
+// `paths`: `n` strings one after another.
+static int32_t read_files(allowed_files_t *files, const char *paths, int n) {
+    if (n == 0) {
+        return 0;
+    }
+    files->path = calloc((size_t)n, sizeof(*files->path));
+    files->real = calloc((size_t)n, sizeof(*files->real));
+    files->is_dir = calloc((size_t)n, sizeof(*files->is_dir));
+    if (files->path == NULL || files->real == NULL || files->is_dir == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    files->n = n;
+    for (int i = 0; i < n; i++, paths += strlen(paths) + 1) {
+        if (!is_absolute(paths)) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+        files->path[i] = paths;
+        errno = 0;
+        files->real[i] = real_path(paths);
+        if (files->real[i] == NULL) {
+            return errno != 0 ? AVERROR(errno) : PION_FFMPEG_E_BAD_ARG;
+        }
+        int32_t st = check_file(files->real[i], &files->is_dir[i]);
+        if (st != 0) {
+            return st;
+        }
+    }
+    return 0;
+}
+
+// Whether libavformat, let loose on `path`, stays in that file. `subtitles` cannot be told to.
+static int32_t check_media(const char *path) {
+    AVFormatContext *fmt = NULL;
+    AVDictionary *opts = NULL;
+    int rc = av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    if (rc >= 0) {
+        rc = av_dict_set(&opts, "format_whitelist", SINGLE_FILE_FORMATS, 0);
+    }
+    if (rc >= 0) {
+        rc = avformat_open_input(&fmt, path, NULL, &opts);
+    }
+    av_dict_free(&opts);
+    avformat_close_input(&fmt);
+    return rc == AVERROR(EINVAL) ? PION_FFMPEG_E_FILTER_REFUSED : rc < 0 ? status_of(rc) : 0;
+}
+
+// A text file, read as `arnndn` does with fscanf; `c` is the character that comes next, -1 at the end.
+typedef struct model_text {
+    AVIOContext *io;
+    int c;
+} model_text_t;
+
+static void model_next(model_text_t *t) {
+    int c = avio_r8(t->io);
+    t->c = c == 0 && avio_feof(t->io) ? -1 : c;
+}
+
+// Reads `n` numbers and keeps the last one. 0 when there are not as many.
+static int model_numbers(model_text_t *t, int n, int *last) {
+    for (int i = 0; i < n; i++) {
+        while (t->c == ' ' || (t->c >= '\t' && t->c <= '\r')) {
+            model_next(t);
+        }
+        int minus = t->c == '-';
+        if (minus || t->c == '+') {
+            model_next(t);
+        }
+        int digits = 0;
+        int value = 0;
+        for (; t->c >= '0' && t->c <= '9'; digits++, model_next(t)) {
+            if (digits == 9) {
+                return 0; // weights are -128..127
+            }
+            value = value * 10 + (t->c - '0');
+        }
+        if (digits == 0) {
+            return 0;
+        }
+        *last = minus ? -value : value;
+    }
+    return 1;
+}
+
+static void model_line(model_text_t *t) {
+    while (t->c != '\n' && t->c != -1) {
+        model_next(t);
+    }
+}
+
+// One layer: its size, then `gates` times the weights of the inputs, of the layer itself (only with three
+// gates) and the biases, each on a line of its own. Gives how many values come out, 0 when it is wrong.
+static int model_layer(model_text_t *t, int inputs, int gates) {
+    int in = 0;
+    int n = 0;
+    int x = 0;
+    if (!model_numbers(t, 1, &in) || in != inputs || !model_numbers(t, 1, &n) || n < 1 || n > 128 ||
+        !model_numbers(t, 1, &x)) {
+        return 0;
+    }
+    model_line(t);
+    if (!model_numbers(t, in * n * gates, &x)) {
+        return 0;
+    }
+    model_line(t);
+    if (gates > 1) {
+        if (!model_numbers(t, n * n * gates, &x)) {
+            return 0;
+        }
+        model_line(t);
+    }
+    if (!model_numbers(t, n * gates, &x)) {
+        return 0;
+    }
+    model_line(t);
+    return n;
+}
+
+// Whether `path` is a whole model for `arnndn`, each layer taking just what those before it give. Before
+// 9.1 FFmpeg does not look, and reads and writes past its arrays when they do not fit.
+static int32_t check_model(const char *path) {
+    static const char head[] = "rnnoise-nu model file version 1";
+    char *url = file_url(path);
+    AVDictionary *opts = NULL;
+    model_text_t t = {0};
+    int rc = url == NULL ? AVERROR(ENOMEM) : av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    if (rc >= 0) {
+        rc = avio_open2(&t.io, url, AVIO_FLAG_READ, NULL, &opts);
+    }
+    av_dict_free(&opts);
+    av_free(url);
+    if (rc < 0) {
+        return status_of(rc);
+    }
+    model_next(&t);
+    int ok = 1;
+    for (const char *p = head; ok && *p != 0; p++) {
+        ok = t.c == *p;
+        model_next(&t);
+    }
+    ok = ok && (t.c == '\n' || t.c == '\r');
+    int input = ok ? model_layer(&t, 42, 1) : 0; // 42 features of a block of sound
+    int vad = input > 0 ? model_layer(&t, input, 3) : 0;
+    int noise = vad > 0 ? model_layer(&t, input + vad + 42, 3) : 0;
+    int denoise = noise > 0 ? model_layer(&t, vad + noise + 42, 3) : 0;
+    ok = denoise > 0 && model_layer(&t, denoise, 1) == 22 && model_layer(&t, vad, 1) == 1; // 22 bands, 1 "is voice"
+    avio_closep(&t.io);
+    return ok ? 0 : AVERROR_INVALIDDATA;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filter: from the description to a graph
+// ---------------------------------------------------------------------------------------------
+
+// Reads `args` ("value:key=value:...") as avfilter_init_str does, values without a key taking the
+// filter's options in order, and lets those that name a file only name one of `files`.
+static int32_t parse_filter_options(const AVFilter *filter, const char *args, const allowed_files_t *files,
+                                    AVDictionary **dict) {
+    const AVClass *class = filter->priv_class;
+    const AVOption *o = NULL;
+    int offset = -1;
+    while (*args != 0) {
+        const char *next = NULL; // the option a value without a key is for
+        if (class != NULL && (o = av_opt_next(&class, o)) != NULL) {
+            if (o->type == AV_OPT_TYPE_CONST || o->offset == offset) {
+                continue;
+            }
+            offset = o->offset;
+            next = o->name;
+        }
+        char *key = NULL;
+        char *value = NULL;
+        int rc = av_opt_get_key_value(&args, "=", ":", next != NULL ? AV_OPT_FLAG_IMPLICIT_KEY : 0, &key, &value);
+        if (rc < 0) {
+            return rc == AVERROR(EINVAL) ? PION_FFMPEG_E_BAD_GRAPH : status_of(rc);
+        }
+        args += *args != 0;
+        if (key != NULL) {
+            class = NULL; // from here on every value needs its key
+        } else if ((key = av_strdup(next)) == NULL) {
+            av_free(value);
+            return PION_FFMPEG_E_NOMEM;
+        }
+        int use = option_use(filter->name, key);
+        if (use != USE_FREE) {
+            const char *path = use != USE_NEVER ? listed_file(files, value, use == USE_DIR) : NULL;
+            int32_t st = path == NULL ? PION_FFMPEG_E_FILTER_REFUSED
+                         : use == USE_MEDIA ? check_media(path)
+                         : use == USE_MODEL ? check_model(path)
+                                            : 0;
+            char *copy = st == 0 ? av_strdup(path) : NULL;
+            if (copy == NULL) {
+                av_log(NULL, AV_LOG_ERROR, "filter option '%s' of '%s' %s\n", key, filter->name,
+                       path == NULL ? "is not allowed" : "names a file that cannot be used");
+                av_free(key);
+                av_free(value);
+                return st != 0 ? st : PION_FFMPEG_E_NOMEM;
+            }
+            av_free(value);
+            value = copy;
+        }
+        rc = av_dict_set(dict, key, value, AV_DICT_DONT_STRDUP_KEY | AV_DICT_DONT_STRDUP_VAL | AV_DICT_MULTIKEY);
+        if (rc < 0) {
+            return status_of(rc);
+        }
+    }
+    return 0;
+}
+
+// Adds the filter `name` ("scale" or "scale@id") with its options to the graph.
+static int32_t new_filter(AVFilterGraph *graph, char *name, const char *args, const allowed_files_t *files,
+                          AVFilterContext **out) {
+    char *at = strchr(name, '@');
+    if (at != NULL) {
+        *at = 0;
+    }
+    if (name[0] == 0) {
+        return PION_FFMPEG_E_BAD_GRAPH;
+    }
+    const AVFilter *filter = avfilter_get_by_name(name);
+    if (!filter_allowed(filter != NULL ? filter->name : name, files)) {
+        int known = filter != NULL;
+        av_log(NULL, AV_LOG_ERROR, "filter '%s' is %s\n", name, known ? "not allowed" : "not known");
+        return known ? PION_FFMPEG_E_FILTER_REFUSED : PION_FFMPEG_E_NO_FILTER;
+    }
+    if (filter == NULL) {
+        return PION_FFMPEG_E_NO_FILTER;
+    }
+    AVDictionary *dict = NULL;
+    int32_t st = parse_filter_options(filter, args, files, &dict);
+    if (st == 0 && (strcmp(filter->name, "movie") == 0 || strcmp(filter->name, "amovie") == 0)) {
+        // Of what `check_media` found it to be, also if it is another file by now.
+        st = status_of(av_dict_set(&dict, "format_opts",
+                                   "protocol_whitelist=file:format_whitelist=" SINGLE_FILE_FORMATS, 0));
+    }
+    if (st == 0) {
+        *out = avfilter_graph_alloc_filter(graph, filter, at != NULL && at[1] != 0 ? at + 1 : name);
+        st = *out == NULL ? PION_FFMPEG_E_NOMEM : status_of(avfilter_init_dict(*out, &dict));
+        if (st == AVERROR_OPTION_NOT_FOUND || (st >= 0 && av_dict_count(dict) != 0)) {
+            st = PION_FFMPEG_E_FILTER_OPTION;
+        }
+    }
+    av_dict_free(&dict);
+    return st < 0 ? st : 0;
+}
+
+// The first end in `list` with that label (NULL: the very first), taken out of it.
+static AVFilterInOut *take_end(AVFilterInOut **list, const char *label) {
+    while (*list != NULL && label != NULL && ((*list)->name == NULL || strcmp((*list)->name, label) != 0)) {
+        list = &(*list)->next;
+    }
+    AVFilterInOut *end = *list;
+    if (end != NULL) {
+        *list = end->next;
+        end->next = NULL;
+    }
+    return end;
+}
+
+static void append_ends(AVFilterInOut **list, AVFilterInOut *more) {
+    while (*list != NULL) {
+        list = &(*list)->next;
+    }
+    *list = more;
+}
+
+// Appends the end `pad` of `ctx` (NULL: only a label so far). Takes `label`, also when it fails.
+static int32_t add_end(AVFilterInOut **list, char *label, AVFilterContext *ctx, int pad) {
+    AVFilterInOut *end = avfilter_inout_alloc();
+    if (end == NULL) {
+        av_free(label);
+        return PION_FFMPEG_E_NOMEM;
+    }
+    end->name = label;
+    end->filter_ctx = ctx;
+    end->pad_idx = pad;
+    end->next = NULL;
+    append_ends(list, end);
+    return 0;
+}
+
+static void skip_space(const char **p) { *p += strspn(*p, " \n\t\r"); }
+
+// "[label]" at `*p`: 1 with `*label`, 0 when there is none.
+static int32_t read_label(const char **p, char **label) {
+    skip_space(p);
+    if (**p != '[') {
+        return 0;
+    }
+    (*p)++;
+    *label = av_get_token(p, "]");
+    if (*label == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    if ((*label)[0] == 0 || **p != ']') {
+        av_freep(label);
+        return PION_FFMPEG_E_BAD_GRAPH;
+    }
+    (*p)++;
+    return 1;
+}
+
+// One "[in]... name=options [out]...". `chain` holds what the filter before it in the chain gives,
+// and then what this one gives; `ins` and `outs` are the ends open so far.
+static int32_t parse_filter(AVFilterGraph *graph, const char **p, const allowed_files_t *files,
+                            AVFilterInOut **chain, AVFilterInOut **ins, AVFilterInOut **outs) {
+    AVFilterInOut *from = NULL; // what goes into the filter, pad by pad
+    AVFilterContext *ctx = NULL;
+    char *label = NULL;
+    char *name = NULL;
+    char *args = NULL;
+    int32_t st;
+    while ((st = read_label(p, &label)) > 0) {
+        AVFilterInOut *end = take_end(outs, label);
+        if (end != NULL) {
+            av_free(label);
+            append_ends(&from, end);
+        } else if ((st = add_end(&from, label, NULL, 0)) < 0) {
+            break;
+        }
+    }
+    append_ends(&from, *chain);
+    *chain = NULL;
+    if (st == 0) {
+        name = av_get_token(p, "=,;[");
+        if (name != NULL && **p == '=') {
+            (*p)++;
+            args = av_get_token(p, "[],;");
+        } else {
+            args = av_strdup("");
+        }
+        st = name == NULL || args == NULL ? PION_FFMPEG_E_NOMEM : new_filter(graph, name, args, files, &ctx);
+    }
+    av_free(name);
+    av_free(args);
+    for (unsigned i = 0; st == 0 && i < ctx->nb_inputs; i++) {
+        AVFilterInOut *end = take_end(&from, NULL);
+        if (end != NULL && end->filter_ctx != NULL) {
+            st = avfilter_link(end->filter_ctx, (unsigned)end->pad_idx, ctx, i) != 0 ? PION_FFMPEG_E_BAD_GRAPH : 0;
+        } else {
+            label = NULL;
+            if (end != NULL) {
+                label = end->name;
+                end->name = NULL;
+            }
+            st = add_end(ins, label, ctx, (int)i);
+        }
+        avfilter_inout_free(&end);
+    }
+    if (st == 0 && from != NULL) {
+        st = PION_FFMPEG_E_BAD_GRAPH; // more than the filter takes
+    }
+    avfilter_inout_free(&from);
+    for (unsigned i = 0; st == 0 && i < ctx->nb_outputs; i++) {
+        st = add_end(chain, NULL, ctx, (int)i);
+    }
+    while (st == 0 && (st = read_label(p, &label)) > 0) {
+        AVFilterInOut *end = take_end(chain, NULL);
+        AVFilterInOut *to = take_end(ins, label);
+        if (end == NULL) {
+            st = PION_FFMPEG_E_BAD_GRAPH;
+        } else if (to != NULL) {
+            st = avfilter_link(end->filter_ctx, (unsigned)end->pad_idx, to->filter_ctx, (unsigned)to->pad_idx) != 0
+                     ? PION_FFMPEG_E_BAD_GRAPH
+                     : 0;
+        } else {
+            end->name = label;
+            label = NULL;
+            append_ends(outs, end);
+            end = NULL;
+            st = 0;
+        }
+        av_freep(&label);
+        avfilter_inout_free(&end);
+        avfilter_inout_free(&to);
+    }
+    return st;
+}
+
+// FFmpeg's description language, without the `sws_flags=...;` prefix (give `flags` to `scale`).
+static int32_t parse_graph(AVFilterGraph *graph, const char *text, const allowed_files_t *files, AVFilterInOut **ins,
+                           AVFilterInOut **outs) {
+    AVFilterInOut *chain = NULL;
+    int32_t st = 0;
+    char sep = ',';
+    while (st == 0 && (sep == ',' || sep == ';')) {
+        st = parse_filter(graph, &text, files, &chain, ins, outs);
+        if (st == 0 && graph->nb_filters > PION_FFMPEG_MAX_FILTERS) {
+            st = PION_FFMPEG_E_LIMIT; // FFmpeg calls itself from filter to filter, on the caller's stack
+        }
+        skip_space(&text);
+        sep = *text;
+        if (st == 0 && sep != ',') {
+            append_ends(outs, chain);
+            chain = NULL;
+        }
+        text += sep != 0;
+    }
+    avfilter_inout_free(&chain);
+    return st != 0 ? st : sep != 0 ? PION_FFMPEG_E_BAD_GRAPH : 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filter
+// ---------------------------------------------------------------------------------------------
+
+typedef struct filter_input {
+    AVFilterContext *src;
+    int kind, w, h, rate, channels;
+    AVRational tick; // of the times given to the graph
+    AVRational step; // one picture / one sample
+    int64_t base;    // when the last picture or block whose time was given starts, in ticks
+    int64_t count;   // pictures / samples from there on
+    int over;        // ended by the caller, or the graph takes no more
+} filter_input_t;
+
+typedef struct filter {
+    AVFilterGraph *graph;
+    AVFilterContext *sink;
+    AVFrame *frame;
+    int kind;        // of what comes out
+    int64_t next_us; // where the next frame starts if it does not say
+    int n;
+    filter_input_t in[PION_FFMPEG_MAX_INPUTS];
+} filter_t;
+
+static void filter_free(filter_t *f) {
+    if (f != NULL) {
+        avfilter_graph_free(&f->graph);
+        av_frame_free(&f->frame);
+        free(f);
+    }
+}
+
+static int32_t check_filter_cfg(const int64_t *cfg) {
+    if (cfg == NULL || cfg[PION_FFMPEG_FCFG_INPUTS] < 0 || cfg[PION_FFMPEG_FCFG_INPUTS] > PION_FFMPEG_MAX_INPUTS ||
+        cfg[PION_FFMPEG_FCFG_THREADS] < 0 || cfg[PION_FFMPEG_FCFG_THREADS] > 1024 ||
+        cfg[PION_FFMPEG_FCFG_FILES] < 0 || cfg[PION_FFMPEG_FCFG_FILES] > PION_FFMPEG_MAX_FILES) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    const int64_t *in = cfg + PION_FFMPEG_FCFG_CELLS;
+    for (int64_t i = 0; i < cfg[PION_FFMPEG_FCFG_INPUTS]; i++, in += PION_FFMPEG_FIN_CELLS) {
+        if (in[PION_FFMPEG_FIN_KIND] == PION_FFMPEG_KIND_VIDEO) {
+            int64_t num = in[PION_FFMPEG_FIN_FPS_NUM];
+            int64_t den = in[PION_FFMPEG_FIN_FPS_DEN];
+            if (in[PION_FFMPEG_FIN_WIDTH] <= 0 || in[PION_FFMPEG_FIN_HEIGHT] <= 0 || num <= 0 || den <= 0 ||
+                num > INT32_MAX || den > INT32_MAX || num / den > 1000) {
+                return PION_FFMPEG_E_BAD_ARG;
+            }
+            if (!size_ok(in[PION_FFMPEG_FIN_WIDTH], in[PION_FFMPEG_FIN_HEIGHT])) {
+                return PION_FFMPEG_E_LIMIT;
+            }
+        } else if (in[PION_FFMPEG_FIN_KIND] != PION_FFMPEG_KIND_AUDIO || in[PION_FFMPEG_FIN_RATE] <= 0 ||
+                   in[PION_FFMPEG_FIN_RATE] > PION_FFMPEG_MAX_RATE || in[PION_FFMPEG_FIN_CHANNELS] <= 0 ||
+                   in[PION_FFMPEG_FIN_CHANNELS] > PION_FFMPEG_MAX_CHANNELS) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+    }
+    return 0;
+}
+
+// Makes the source of one input and links it to the graph's open end `to`.
+static int32_t open_input(filter_t *f, filter_input_t *in, const int64_t *cfg, const AVFilterInOut *to) {
+    char args[256];
+    in->kind = (int)cfg[PION_FFMPEG_FIN_KIND];
+    in->w = (int)cfg[PION_FFMPEG_FIN_WIDTH];
+    in->h = (int)cfg[PION_FFMPEG_FIN_HEIGHT];
+    in->rate = (int)cfg[PION_FFMPEG_FIN_RATE];
+    in->channels = (int)cfg[PION_FFMPEG_FIN_CHANNELS];
+    int video = in->kind == PION_FFMPEG_KIND_VIDEO;
+    if (video) {
+        int num = (int)cfg[PION_FFMPEG_FIN_FPS_NUM];
+        int den = (int)cfg[PION_FFMPEG_FIN_FPS_DEN];
+        in->tick = US;
+        in->step = (AVRational){den, num};
+        snprintf(args, sizeof(args), "video_size=%dx%d:pix_fmt=rgba:time_base=1/1000000:pixel_aspect=1/1:frame_rate=%d/%d",
+                 in->w, in->h, num, den);
+    } else {
+        char layout[128];
+        AVChannelLayout channels = {0};
+        av_channel_layout_default(&channels, in->channels);
+        int rc = av_channel_layout_describe(&channels, layout, sizeof(layout));
+        av_channel_layout_uninit(&channels);
+        if (rc < 0) {
+            return status_of(rc);
+        }
+        in->tick = in->step = (AVRational){1, in->rate};
+        snprintf(args, sizeof(args), "time_base=1/%d:sample_rate=%d:sample_fmt=s16:channel_layout=%s", in->rate, in->rate,
+                 layout);
+    }
+    int rc = avfilter_graph_create_filter(&in->src, avfilter_get_by_name(video ? "buffer" : "abuffer"), "input", args,
+                                          NULL, f->graph);
+    if (rc < 0) {
+        return status_of(rc);
+    }
+    return avfilter_link(in->src, 0, to->filter_ctx, (unsigned)to->pad_idx) != 0 ? PION_FFMPEG_E_BAD_GRAPH : 0;
+}
+
+// Links every input to the end its label names, then the others to the ends without one, in order.
+static int32_t open_inputs(filter_t *f, const char *labels, const int64_t *cfg, AVFilterInOut **ins) {
+    for (int named = 1; named >= 0; named--) {
+        const char *label = labels;
+        for (int i = 0; i < f->n; i++, label += strlen(label) + 1) {
+            if (f->in[i].src != NULL) {
+                continue;
+            }
+            AVFilterInOut *to = take_end(ins, named ? label : NULL);
+            if (to == NULL || (!named && to->name != NULL)) {
+                avfilter_inout_free(&to);
+                if (named) {
+                    continue;
+                }
+                return PION_FFMPEG_E_BAD_GRAPH;
+            }
+            int32_t st = open_input(f, &f->in[i], cfg + PION_FFMPEG_FCFG_CELLS + i * PION_FFMPEG_FIN_CELLS, to);
+            avfilter_inout_free(&to);
+            if (st != 0) {
+                return st;
+            }
+        }
+    }
+    return *ins != NULL ? PION_FFMPEG_E_BAD_GRAPH : 0;
+}
+
+// The one output, as RGBA or PCM16.
+static int32_t open_output(filter_t *f, const AVFilterInOut *out) {
+    if (out == NULL || out->next != NULL) {
+        return PION_FFMPEG_E_BAD_GRAPH;
+    }
+    int video = avfilter_pad_get_type(out->filter_ctx->output_pads, out->pad_idx) == AVMEDIA_TYPE_VIDEO;
+    AVFilterContext *format = NULL;
+    f->kind = video ? PION_FFMPEG_KIND_VIDEO : PION_FFMPEG_KIND_AUDIO;
+    int rc = avfilter_graph_create_filter(&format, avfilter_get_by_name(video ? "format" : "aformat"), "convert",
+                                          video ? "pix_fmts=rgba" : "sample_fmts=s16", NULL, f->graph);
+    if (rc >= 0) {
+        rc = avfilter_graph_create_filter(&f->sink, avfilter_get_by_name(video ? "buffersink" : "abuffersink"), "output",
+                                          NULL, NULL, f->graph);
+    }
+    if (rc >= 0) {
+        rc = avfilter_link(out->filter_ctx, (unsigned)out->pad_idx, format, 0);
+    }
+    if (rc >= 0) {
+        rc = avfilter_link(format, 0, f->sink, 0);
+    }
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+// Refuses a graph in which something comes back to a filter it went through: FFmpeg opens some of them
+// and then waits for ever for a frame or takes ever more memory. What can be put in order, each filter after
+// all that feed it, has no loop.
+static int32_t check_loops(const AVFilterGraph *graph) {
+    unsigned n = graph->nb_filters;
+    unsigned *waits = calloc(n, 2 * sizeof(*waits)); // of each filter, the inputs whose source has no place yet
+    if (waits == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    unsigned *order = waits + n;
+    unsigned placed = 0;
+    for (unsigned i = 0; i < n; i++) {
+        waits[i] = graph->filters[i]->nb_inputs;
+        if (waits[i] == 0) {
+            order[placed++] = i;
+        }
+    }
+    for (unsigned at = 0; at < placed; at++) {
+        const AVFilterContext *ctx = graph->filters[order[at]];
+        for (unsigned k = 0; k < ctx->nb_outputs; k++) {
+            unsigned to = 0;
+            while (to < n && graph->filters[to] != ctx->outputs[k]->dst) {
+                to++;
+            }
+            if (to < n && --waits[to] == 0) {
+                order[placed++] = to;
+            }
+        }
+    }
+    free(waits);
+    if (placed < n) {
+        av_log(NULL, AV_LOG_ERROR, "the filter graph has a loop\n");
+        return PION_FFMPEG_E_BAD_GRAPH;
+    }
+    return 0;
+}
+
+static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg) {
+    AVFilterInOut *ins = NULL;
+    AVFilterInOut *outs = NULL;
+    f->n = (int)cfg[PION_FFMPEG_FCFG_INPUTS];
+    f->frame = av_frame_alloc();
+    f->graph = avfilter_graph_alloc();
+    if (f->frame == NULL || f->graph == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    f->graph->nb_threads = (int)cfg[PION_FFMPEG_FCFG_THREADS];
+    // For the conversions FFmpeg puts between filters, as the reader and the writer convert.
+    f->graph->scale_sws_opts = av_strdup("flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp");
+    if (f->graph->scale_sws_opts == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    const char *labels = names + strlen(names) + 1;
+    const char *paths = labels;
+    for (int i = 0; i < f->n; i++) {
+        paths += strlen(paths) + 1;
+    }
+    allowed_files_t files = {0};
+    int32_t st = read_files(&files, paths, (int)cfg[PION_FFMPEG_FCFG_FILES]);
+    if (st == 0) {
+        st = parse_graph(f->graph, names, &files, &ins, &outs);
+    }
+    free_files(&files);
+    if (st == 0) {
+        st = open_inputs(f, labels, cfg, &ins);
+    }
+    if (st == 0) {
+        st = open_output(f, outs);
+    }
+    avfilter_inout_free(&ins);
+    avfilter_inout_free(&outs);
+    if (st == 0) {
+        st = check_loops(f->graph);
+    }
+    if (st == 0) {
+        int rc = avfilter_graph_config(f->graph, NULL);
+        // `scale` of old versions finds an option it does not know only here.
+        st = rc == AVERROR_OPTION_NOT_FOUND ? PION_FFMPEG_E_FILTER_OPTION : rc < 0 ? status_of(rc) : 0;
+    }
+    for (unsigned i = 0; st == 0 && i < f->graph->nb_filters; i++) {
+        const AVFilterContext *ctx = f->graph->filters[i];
+        for (unsigned k = 0; k < ctx->nb_inputs; k++) {
+            const AVFilterLink *link = ctx->inputs[k];
+            if (link->type == AVMEDIA_TYPE_VIDEO && !size_ok(link->w, link->h)) {
+                st = PION_FFMPEG_E_LIMIT;
+            }
+        }
+    }
+    return st;
+}
+
+int64_t pion_ffmpeg_filter_open(const char *names, int64_t names_len, const int64_t *cfg) {
+    int32_t st = check_filter_cfg(cfg);
+    if (st != 0) {
+        return st;
+    }
+    if (names == NULL || names_len <= 0 || names_len > INT32_MAX) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    const char *p = names;
+    const char *end = names + names_len;
+    for (int64_t i = 0; i <= cfg[PION_FFMPEG_FCFG_INPUTS] + cfg[PION_FFMPEG_FCFG_FILES]; i++) {
+        const char *nul = p < end ? memchr(p, 0, (size_t)(end - p)) : NULL;
+        if (nul == NULL || nul == p || (i == 0 && nul - p > PION_FFMPEG_MAX_GRAPH)) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+        p = nul + 1;
+    }
+    if (p != end) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    default_log_level();
+    filter_t *f = calloc(1, sizeof(*f));
+    if (f == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    st = filter_start(f, names, cfg);
+    int64_t h = st == 0 ? publish(f, PION_FFMPEG_SLOT_FILTER) : st;
+    if (h <= 0) {
+        filter_free(f);
+    }
+    return h;
+}
+
+int32_t pion_ffmpeg_filter_close(int64_t h) {
+    int32_t rc = 0;
+    filter_free(unpublish(h, PION_FFMPEG_SLOT_FILTER, &rc));
+    return rc;
+}
+
+int32_t pion_ffmpeg_filter_output(int64_t h, int64_t *info) {
+    if (info == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const filter_t *f = s->obj;
+    memset(info, 0, 7 * sizeof(*info));
+    info[0] = f->kind;
+    if (f->kind == PION_FFMPEG_KIND_VIDEO) {
+        AVRational rate = av_buffersink_get_frame_rate(f->sink);
+        info[1] = av_buffersink_get_w(f->sink);
+        info[2] = av_buffersink_get_h(f->sink);
+        if (rate.num > 0 && rate.den > 0) {
+            info[3] = rate.num;
+            info[4] = rate.den;
+        }
+    } else {
+        info[5] = av_buffersink_get_sample_rate(f->sink);
+        info[6] = av_buffersink_get_channels(f->sink);
+    }
+    release(s);
+    return 0;
+}
+
+// Where what follows the last picture or block starts, in ticks.
+static int64_t input_next(const filter_input_t *in) {
+    int64_t t = av_rescale_q(in->count, in->step, in->tick);
+    return clamp_us(in->base + (t < 0 ? FAR_US : clamp_us(t))); // negative: does not fit
+}
+
+// Gives `n` pictures (1) or samples to the graph.
+static int32_t filter_send(filter_t *f, filter_input_t *in, const uint8_t *data, int n, int64_t pts_us) {
+    AVFrame *frame = f->frame;
+    int video = in->kind == PION_FFMPEG_KIND_VIDEO;
+    int64_t pts = input_next(in);
+    if (pts_us != PION_FFMPEG_UNKNOWN) {
+        if (clamp_us(pts_us) != pts_us) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+        int64_t given = av_rescale_q(pts_us, US, in->tick);
+        // Microseconds do not name a sample exactly: what is that close follows on.
+        if (video || in->count == 0 || given < pts - 2 || given > pts + 2) {
+            in->base = pts = given;
+            in->count = 0;
+        }
+    }
+    int rc = 0;
+    if (video) {
+        frame->format = AV_PIX_FMT_RGBA;
+        frame->width = in->w;
+        frame->height = in->h;
+        frame->sample_aspect_ratio = (AVRational){1, 1};
+    } else {
+        frame->format = AV_SAMPLE_FMT_S16;
+        frame->sample_rate = in->rate;
+        frame->nb_samples = n;
+        av_channel_layout_default(&frame->ch_layout, in->channels);
+    }
+    rc = av_frame_get_buffer(frame, 0);
+    if (rc >= 0) {
+        if (video) {
+            av_image_copy_plane(frame->data[0], frame->linesize[0], data, in->w * 4, in->w * 4, in->h);
+        } else {
+            memcpy(frame->data[0], data, (size_t)n * (size_t)in->channels * 2u);
+        }
+        in->count += n;
+        frame->pts = pts;
+        *frame_ticks(frame) = input_next(in) - pts;
+        rc = av_buffersrc_add_frame_flags(in->src, frame, 0); // takes the frame's data
+    }
+    av_frame_unref(frame);
+    if (rc == AVERROR_EOF) {
+        in->over = 1; // a `trim` that has all it wants
+        return 0;
+    }
+    return rc < 0 ? status_of(rc) : 1;
+}
+
+// The input `index` of `kind` (0: of any) of a pinned filter, or NULL.
+static filter_input_t *input_at(filter_t *f, int32_t index, int kind) {
+    return index >= 0 && index < f->n && (kind == 0 || f->in[index].kind == kind) ? &f->in[index] : NULL;
+}
+
+int32_t pion_ffmpeg_filter_video(int64_t h, int32_t index, const uint8_t *rgba, int64_t len, int32_t width,
+                                 int32_t height, int64_t pts_us) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    filter_input_t *in = input_at(s->obj, index, PION_FFMPEG_KIND_VIDEO);
+    int32_t rc = PION_FFMPEG_E_BAD_ARG;
+    if (in != NULL && rgba != NULL && width == in->w && height == in->h && len == (int64_t)width * height * 4) {
+        rc = in->over ? 0 : filter_send(s->obj, in, rgba, 1, pts_us);
+    }
+    release(s);
+    return rc;
+}
+
+int32_t pion_ffmpeg_filter_audio(int64_t h, int32_t index, const uint8_t *pcm, int64_t len, int32_t rate,
+                                 int32_t channels, int64_t pts_us) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    filter_input_t *in = input_at(s->obj, index, PION_FFMPEG_KIND_AUDIO);
+    int32_t rc = PION_FFMPEG_E_BAD_ARG;
+    if (in != NULL && rate == in->rate && channels == in->channels && len >= 0 && len <= INT32_MAX / 2 &&
+        (pcm != NULL || len == 0) && len % (channels * 2) == 0) {
+        int n = (int)(len / (channels * 2));
+        rc = in->over ? 0 : n == 0 ? 1 : filter_send(s->obj, in, pcm, n, pts_us);
+    }
+    release(s);
+    return rc;
+}
+
+int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    filter_input_t *in = input_at(s->obj, index, 0);
+    int rc = in == NULL ? PION_FFMPEG_E_BAD_ARG : 0;
+    if (in != NULL && !in->over) {
+        in->over = 1;
+        rc = av_buffersrc_close(in->src, input_next(in), 0);
+        rc = rc == AVERROR_EOF ? 0 : rc;
+    }
+    release(s);
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+// The input the graph waits for most, or -1.
+static int needed_input(const filter_t *f) {
+    int best = -1;
+    unsigned most = 0;
+    for (int i = 0; i < f->n; i++) {
+        if (!f->in[i].over) {
+            unsigned failed = av_buffersrc_get_nb_failed_requests(f->in[i].src);
+            if (best < 0 || failed > most) {
+                best = i;
+                most = failed;
+            }
+        }
+    }
+    return best;
+}
+
+// Copies the picture or block in `f->frame` out.
+static int64_t give_filtered(filter_t *f, uint8_t **out, int64_t *info) {
+    AVFrame *frame = f->frame;
+    AVRational tb = av_buffersink_get_time_base(f->sink);
+    int64_t size = 0;
+    info[0] = f->kind;
+    info[1] = frame->pts == AV_NOPTS_VALUE ? f->next_us : near_us(frame->pts, tb);
+    if (f->kind == PION_FFMPEG_KIND_VIDEO) {
+        if (frame->format != AV_PIX_FMT_RGBA) {
+            return AVERROR_EXTERNAL;
+        }
+        if (!size_ok(frame->width, frame->height)) {
+            return PION_FFMPEG_E_LIMIT;
+        }
+        AVRational rate = av_buffersink_get_frame_rate(f->sink);
+        info[2] = *frame_ticks(frame) > 0 ? near_us(*frame_ticks(frame), tb) : 0;
+        if (info[2] == 0 && rate.num > 0 && rate.den > 0) {
+            info[2] = av_rescale(1000000, rate.den, rate.num);
+        }
+        info[3] = frame->width;
+        info[4] = frame->height;
+        size = (int64_t)frame->width * frame->height * 4;
+    } else {
+        int channels = frame->ch_layout.nb_channels;
+        if (frame->format != AV_SAMPLE_FMT_S16 || channels <= 0 || frame->sample_rate <= 0 || frame->nb_samples <= 0) {
+            return AVERROR_EXTERNAL;
+        }
+        info[2] = av_rescale(frame->nb_samples, 1000000, frame->sample_rate);
+        info[5] = frame->sample_rate;
+        info[6] = channels;
+        info[7] = frame->nb_samples;
+        size = (int64_t)frame->nb_samples * channels * 2;
+        if (size > INT32_MAX) {
+            return PION_FFMPEG_E_LIMIT;
+        }
+    }
+    *out = malloc((size_t)size);
+    if (*out == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    if (f->kind == PION_FFMPEG_KIND_VIDEO) {
+        av_image_copy_plane(*out, frame->width * 4, frame->data[0], frame->linesize[0], frame->width * 4, frame->height);
+    } else {
+        memcpy(*out, frame->data[0], (size_t)size);
+    }
+    f->next_us = clamp_us(info[1] + info[2]);
+    return size;
+}
+
+int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
+    if (out == NULL || info == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    memset(info, 0, 8 * sizeof(*info));
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    filter_t *f = s->obj;
+    int64_t n = av_buffersink_get_frame(f->sink, f->frame);
+    if (n >= 0) {
+        n = give_filtered(f, out, info);
+        av_frame_unref(f->frame);
+    } else if (n == AVERROR_EOF) {
+        n = 0;
+        for (int i = 0; i < f->n; i++) {
+            f->in[i].over = 1; // FFmpeg 5.1 does not say so when it is given more
+        }
+    } else if (n == AVERROR(EAGAIN)) {
+        info[0] = -1;
+        info[1] = needed_input(f);
+        n = info[1] < 0 ? AVERROR_BUG : 0;
+    } else {
+        n = status_of((int)n);
+    }
+    release(s);
+    return n;
 }

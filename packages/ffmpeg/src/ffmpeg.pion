@@ -2,15 +2,16 @@
 //
 // A `Reader` opens a file or bytes, describes its streams and decodes them to RGBA pictures and
 // interleaved little-endian `i16` samples, in the order the file holds them, from any position. A
-// `Writer` encodes the same two into any container this FFmpeg build knows.
+// `Writer` encodes the same two into any container this FFmpeg build knows. A `Filter` runs them
+// through an FFmpeg filter graph on the way.
 //
-// Both are FFmpeg contexts behind the generation-checked handle table in `native/pion_ffmpeg.c`:
+// All are FFmpeg contexts behind the generation-checked handle table in `native/pion_ffmpeg.c`:
 // the handle is `priv` (callers can neither forge nor read it), every call on one handle is
 // serialized natively, `close` drains calls in flight on other threads first, and every later use
-// returns `FfmpegError::BadHandle`. Neither is closed by itself: call `close`.
+// returns `FfmpegError::BadHandle`. None is closed by itself: call `close`.
 //
 // A reader opens local files only, never a URL, and one over bytes opens nothing at all, whatever
-// the input refers to.
+// the input refers to. A filter graph reads only the files its caller lists.
 
 extern "C" fn pion_ffmpeg_version() -> Ptr
 extern "C" fn pion_ffmpeg_license() -> Ptr
@@ -30,6 +31,13 @@ extern "C" fn pion_ffmpeg_writer_video(h : Int64, rgba : Ptr, len : Int64, pts_u
 extern "C" fn pion_ffmpeg_writer_audio(h : Int64, pcm : Ptr, len : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_finish(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_close(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_filter_open(names : Ptr, names_len : Int64, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_filter_output(h : Int64, info : Ptr) -> Int
+extern "C" fn pion_ffmpeg_filter_video(h : Int64, index : Int, rgba : Ptr, len : Int64, width : Int, height : Int, pts_us : Int64) -> Int
+extern "C" fn pion_ffmpeg_filter_audio(h : Int64, index : Int, pcm : Ptr, len : Int64, rate : Int, channels : Int, pts_us : Int64) -> Int
+extern "C" fn pion_ffmpeg_filter_end(h : Int64, index : Int) -> Int
+extern "C" fn pion_ffmpeg_filter_next(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_filter_close(h : Int64) -> Int
 
 let E_BAD_HANDLE : Int = -10001
 let E_TABLE_FULL : Int = -10002
@@ -40,6 +48,10 @@ let E_LIMIT : Int = -10006
 let E_STATE : Int = -10007
 let E_BAD_OPTION : Int = -10008
 let E_NOMEM : Int = -10009
+let E_FILTER_REFUSED : Int = -10020
+let E_NO_FILTER : Int = -10021
+let E_FILTER_OPTION : Int = -10022
+let E_BAD_GRAPH : Int = -10023
 
 // AVERROR(ENOENT) and AVERROR_INVALIDDATA.
 let E_NOENT : Int = -2
@@ -74,6 +86,15 @@ pub enum FfmpegError {
   NotFound
   /// The input is damaged or no media file. After `read_frame`, the next call goes on behind it.
   InvalidData
+  /// The graph names a filter, an option or a file that is not allowed: one that opens files the
+  /// caller did not list, devices, codecs or libraries, that waits for a time of day, or that changes other filters while they run.
+  FilterRefused
+  /// This FFmpeg build has no such filter.
+  NoFilter
+  /// The filter has no such option.
+  BadFilterOption
+  /// The graph is malformed, does not use every input once, leaves not exactly one output, or has a loop.
+  BadGraph
   Other(Int)
 }
 
@@ -100,6 +121,14 @@ fn error_from_status(rc : Int) -> FfmpegError {
     FfmpegError::NotFound
   } else if rc == E_INVALID_DATA {
     FfmpegError::InvalidData
+  } else if rc == E_FILTER_REFUSED {
+    FfmpegError::FilterRefused
+  } else if rc == E_NO_FILTER {
+    FfmpegError::NoFilter
+  } else if rc == E_FILTER_OPTION {
+    FfmpegError::BadFilterOption
+  } else if rc == E_BAD_GRAPH {
+    FfmpegError::BadGraph
   } else {
     FfmpegError::Other(rc)
   }
@@ -119,6 +148,10 @@ pub fn FfmpegError::status(self : FfmpegError) -> Int {
     NoMemory => E_NOMEM
     NotFound => E_NOENT
     InvalidData => E_INVALID_DATA
+    FilterRefused => E_FILTER_REFUSED
+    NoFilter => E_NO_FILTER
+    BadFilterOption => E_FILTER_OPTION
+    BadGraph => E_BAD_GRAPH
     Other(code) => code
   }
 }
@@ -431,6 +464,23 @@ pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError] {
   )
 }
 
+// The frame of `n` bytes that a native call left in `cell` (its data, then 8 cells about it).
+fn take_frame(cell : Ptr, n : Int64) -> Frame {
+  let data = ptr_read_ptr(cell, 0L)
+  let bytes = bytes_from_ptr(data, n.to_int())
+  pion_ffmpeg_free(data)
+  let at = fn(i : Int) -> Int { ptr_read_i64(cell, (8 + i * 8).to_int64()).to_int() }
+  let pts_us = ptr_read_i64(cell, 16L)
+  let duration_us = ptr_read_i64(cell, 24L)
+  if at(0) == 1 {
+    Frame::Video(VideoFrame::{ pts_us, duration_us, width: at(3), height: at(4), rgba: bytes })
+  } else {
+    Frame::Audio(
+      AudioFrame::{ pts_us, duration_us, sample_rate: at(5), channels: at(6), samples: at(7), pcm: bytes },
+    )
+  }
+}
+
 /// Decodes the next frame, video and audio as they come in the input; `None` at the end. After
 /// `InvalidData` the next call goes on behind the damage.
 pub fn Reader::read_frame(self : Reader) -> Result[Option[Frame], FfmpegError] {
@@ -440,19 +490,7 @@ pub fn Reader::read_frame(self : Reader) -> Result[Option[Frame], FfmpegError] {
     ptr_free(cell)
     return if n == 0L { Ok(None) } else { Err(error_from_status(n.to_int())) }
   }
-  let data = ptr_read_ptr(cell, 0L)
-  let bytes = bytes_from_ptr(data, n.to_int())
-  pion_ffmpeg_free(data)
-  let at = fn(i : Int) -> Int { ptr_read_i64(cell, (8 + i * 8).to_int64()).to_int() }
-  let pts_us = ptr_read_i64(cell, 16L)
-  let duration_us = ptr_read_i64(cell, 24L)
-  let frame = if at(0) == 1 {
-    Frame::Video(VideoFrame::{ pts_us, duration_us, width: at(3), height: at(4), rgba: bytes })
-  } else {
-    Frame::Audio(
-      AudioFrame::{ pts_us, duration_us, sample_rate: at(5), channels: at(6), samples: at(7), pcm: bytes },
-    )
-  }
+  let frame = take_frame(cell, n)
   ptr_free(cell)
   Ok(Some(frame))
 }
@@ -668,4 +706,204 @@ pub fn Writer::finish(self : Writer) -> Result[Unit, FfmpegError] {
 /// the file is left incomplete.
 pub fn Writer::close(self : Writer) -> Result[Unit, FfmpegError] {
   status_unit(pion_ffmpeg_writer_close(self.handle))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filter
+// ---------------------------------------------------------------------------------------------
+
+/// One input of a filter graph. Make one with `video_input` or `audio_input`.
+pub val struct FilterInput {
+  /// Its name in the description: `in` is `[in]` there.
+  pub label : String
+  pub kind : StreamKind
+  pub width : Int
+  pub height : Int
+  pub fps_num : Int
+  pub fps_den : Int
+  pub sample_rate : Int
+  pub channels : Int
+}
+
+/// Pictures of that size, `fps_num / fps_den` a second.
+pub fn video_input(
+  width : Int,
+  height : Int,
+  fps_num : Int,
+  fps_den : Int = 1,
+  label : String = "in",
+) -> FilterInput {
+  FilterInput::{ label, kind: StreamKind::Video, width, height, fps_num, fps_den, sample_rate: 0, channels: 0 }
+}
+
+pub fn audio_input(sample_rate : Int, channels : Int, label : String = "in") -> FilterInput {
+  FilterInput::{ label, kind: StreamKind::Audio, width: 0, height: 0, fps_num: 0, fps_den: 0, sample_rate, channels }
+}
+
+/// What comes out of a filter graph, to configure a `Writer` with. What does not apply is 0.
+pub val struct FilterOutput {
+  pub kind : StreamKind
+  pub width : Int
+  pub height : Int
+  /// Frames per second as a fraction; 0 / 0 when the graph does not say (after `setpts`, for one).
+  /// End the graph with `fps` to have it.
+  pub fps_num : Int
+  pub fps_den : Int
+  pub sample_rate : Int
+  pub channels : Int
+}
+
+pub enum Filtered {
+  Out(Frame)
+  /// The graph gives nothing more before the input of that index gets a frame, or its `end`.
+  Needs(Int)
+  End
+}
+
+/// A running filter graph with any number of inputs and one output. Copies share one native graph.
+pub val struct Filter {
+  priv handle : Int64
+}
+
+/// `path` as it has to stand in a filter graph, whatever characters it has:
+/// `"lut3d=\{filter_path(path)}"`, with no quotes around it. It is right for the value of any option.
+pub fn filter_path(path : String) -> String {
+  let from = path.to_bytes()
+  let out = StringBuilder::with_capacity(from.length() + 16)
+  for i in 0..<from.length() {
+    // The graph takes one backslash away, and the filter that reads its options another one.
+    match from[i].to_int() {
+      92 | 39 => out.write_string("\\\\\\") // \ '
+      58 | 61 => out.write_string("\\\\") // : =
+      9 | 10 | 13 | 32 => out.write_string("\\\\\\") // cut off at the ends otherwise
+      44 | 59 | 91 | 93 => out.write_string("\\") // , ; [ ]
+      _ => ()
+    }
+    out.write_byte(from[i])
+  }
+  out.to_string()
+}
+
+/// Builds the graph that `graph` describes in FFmpeg's language: `scale=640:-2,hflip`, or with
+/// labels `[in]scale=640:-2[a];[a][logo]overlay=10:10`. An input whose label is not in it goes to the
+/// first open end without one. It must use every input once (`split` makes more of one) and leave
+/// one output open.
+///
+/// The graph may read the files whose absolute paths are in `files`, and no others: `lut3d`,
+/// `subtitles`, `ass`, `movie`, `arnndn`, `fontfile` of `drawtext`. Write a path into it with
+/// `filter_path`. Only regular files, and folders for `fontsdir`, can be listed (`BadArg`), and nobody you
+/// do not trust may be able to change or replace them while the filter is open. Without the list these are refused (`FilterRefused`), and so are always filters that
+/// write files or open devices or libraries; the README has them all. That is all it guards against: a
+/// graph may still take any time and memory it likes, so put numbers of strangers into one, never their
+/// text.
+pub fn Filter::open(
+  graph : String,
+  inputs : Array[FilterInput],
+  files : Array[String] = [],
+  threads : Int = 0,
+) -> Result[Filter, FfmpegError] {
+  let texts : Array[String] = [graph]
+  let numbers : Array[Int64] = [inputs.length().to_int64(), threads.to_int64(), files.length().to_int64()]
+  for i in inputs {
+    texts.push(i.label)
+    numbers.push(
+      match i.kind {
+        Video => 1L
+        Audio => 2L
+        _ => 0L
+      },
+    )
+    for n in [i.width, i.height, i.fps_num, i.fps_den, i.sample_rate, i.channels] {
+      numbers.push(n.to_int64())
+    }
+  }
+  for path in files {
+    texts.push(path)
+  }
+  let names = joined(texts)
+  let cfg = cells(numbers)
+  let h = pion_ffmpeg_filter_open(bytes_data_ptr(names), names.length().to_int64(), cfg)
+  let _ = names.length()
+  ptr_free(cfg)
+  if h > 0L {
+    Ok(Filter::{ handle: h })
+  } else {
+    Err(error_from_status(h.to_int()))
+  }
+}
+
+/// What comes out, known before the first frame goes in.
+pub fn Filter::output(self : Filter) -> Result[FilterOutput, FfmpegError] {
+  let info = ptr_alloc(56L)
+  let rc = pion_ffmpeg_filter_output(self.handle, info)
+  let at = fn(i : Int) -> Int { ptr_read_i64(info, (i * 8).to_int64()).to_int() }
+  let out = if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(
+      FilterOutput::{
+        kind: if at(0) == 1 { StreamKind::Video } else { StreamKind::Audio },
+        width: at(1),
+        height: at(2),
+        fps_num: at(3),
+        fps_den: at(4),
+        sample_rate: at(5),
+        channels: at(6),
+      },
+    )
+  }
+  ptr_free(info)
+  out
+}
+
+/// Gives a frame of the configured size, or rate and channels, to an input. `false` when the graph
+/// takes nothing more from it (a `trim` has its end): the frame is dropped, and so are later ones.
+/// Send what `receive` asks for; what is sent ahead of that waits in memory.
+pub fn Filter::send(self : Filter, frame : Frame, input : Int = 0) -> Result[Bool, FfmpegError] {
+  let rc = match frame {
+    Video(f) => {
+      let len = f.rgba.length().to_int64()
+      let rc = pion_ffmpeg_filter_video(self.handle, input, bytes_data_ptr(f.rgba), len, f.width, f.height, f.pts_us)
+      let _ = f.rgba.length()
+      rc
+    }
+    Audio(f) => {
+      let len = f.pcm.length().to_int64()
+      let rc = pion_ffmpeg_filter_audio(self.handle, input, bytes_data_ptr(f.pcm), len, f.sample_rate, f.channels, f.pts_us)
+      let _ = f.pcm.length()
+      rc
+    }
+  }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(rc == 1)
+  }
+}
+
+/// Tells the graph that an input has no more frames. `receive` still gives what is in it.
+pub fn Filter::end(self : Filter, input : Int = 0) -> Result[Unit, FfmpegError] {
+  status_unit(pion_ffmpeg_filter_end(self.handle, input))
+}
+
+/// The next frame that comes out, or which input has to get one first.
+pub fn Filter::receive(self : Filter) -> Result[Filtered, FfmpegError] {
+  let cell = ptr_alloc(72L)
+  let n = pion_ffmpeg_filter_next(self.handle, cell, ptr_offset(cell, 8L))
+  let out = if n < 0L {
+    Err(error_from_status(n.to_int()))
+  } else if n > 0L {
+    Ok(Filtered::Out(take_frame(cell, n)))
+  } else if ptr_read_i64(cell, 8L) == -1L {
+    Ok(Filtered::Needs(ptr_read_i64(cell, 16L).to_int()))
+  } else {
+    Ok(Filtered::End)
+  }
+  ptr_free(cell)
+  out
+}
+
+/// Closes the graph; later calls on any copy return `Err(BadHandle)`.
+pub fn Filter::close(self : Filter) -> Result[Unit, FfmpegError] {
+  status_unit(pion_ffmpeg_filter_close(self.handle))
 }

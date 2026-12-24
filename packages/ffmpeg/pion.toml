@@ -1,8 +1,8 @@
 [package]
 name = "ffmpeg"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
-description = "Audio and video files for Pion over the system FFmpeg libraries: probe, decode to RGBA / PCM16, exact seek, encode and mux"
+description = "Audio and video files for Pion over the system FFmpeg libraries: probe, decode to RGBA / PCM16, exact seek, filter graphs, encode and mux"
 
 [dependencies]
 
@@ -11,17 +11,17 @@ description = "Audio and video files for Pion over the system FFmpeg libraries: 
 [link.linux]
 c_sources = ["native/pion_ffmpeg.c"]
 cc_flags = ["-I/usr/include/ffmpeg"]
-libs = ["avformat", "avcodec", "swscale", "swresample", "avutil", "m", "pthread"]
+libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil", "m", "pthread"]
 
 [link.macos]
 c_sources = ["native/pion_ffmpeg.c"]
 cc_flags = ["-I/opt/homebrew/include", "-I/usr/local/include"]
 search_paths = ["/opt/homebrew/lib", "/usr/local/lib"]
-libs = ["avformat", "avcodec", "swscale", "swresample", "avutil"]
+libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil"]
 
 [link.windows]
 c_sources = ["native/pion_ffmpeg.c"]
-libs = ["avformat", "avcodec", "swscale", "swresample", "avutil"]
+libs = ["avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil"]
 
 [link.test]
 c_sources = ["native/test_tmp.c"]

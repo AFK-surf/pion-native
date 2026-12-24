@@ -813,7 +813,7 @@ test "invalid_arguments" {
       ok_or_panic(ok_or_panic(OpusEncoder::new(good[i], ch, Application::RestrictedLowdelay), "ld").close(), "close")
     }
   }
-  expect(version().length() > 7 && version().slice(0, 7) == "libopus", "version " + version())
+  expect(version() == "libopus 1.6.1", "version " + version())
 }
 
 test "malformed_truncated_and_oversized_packets" {

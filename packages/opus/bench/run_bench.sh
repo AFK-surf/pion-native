@@ -1,5 +1,5 @@
 #!/bin/sh
-# Head-to-head benchmark: Pion `packages/opus` (pionc --release, system libopus) vs the pure-Rust
+# Head-to-head benchmark: Pion `packages/opus` (pionc --release, built-in libopus) vs the pure-Rust
 # `opus-rs 0.1.42` (cargo --release, fat LTO) decoding the same corpus of real 48 kHz stereo
 # 20 ms Opus packets, alternating rounds, identical stdout, stable PCM checksums and a PCM
 # agreement floor (SNR >= 84 dB) enforced by bench_compare.py.

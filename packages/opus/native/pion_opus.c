@@ -1,4 +1,5 @@
-// Cross-platform C11 FFI bridge over the system `libopus` (RFC 6716).
+// Cross-platform C11 FFI bridge over `libopus` (RFC 6716): the vendored copy that
+// `pion_opus_{celt,silk,opus}.c` compile, or the host's own (`-DPION_OPUS_EXTERNAL`).
 //
 // Handle safety: handles are `generation << 16 | (slot + 1)`; each slot carries one atomic word
 // `generation << 17 | closing << 16 | inflight`, so an operation validates and pins its handle
@@ -15,7 +16,10 @@
 
 #include "pion_opus.h"
 
-#if defined(__has_include)
+#if defined(PION_OPUS_BUNDLED)
+// The vendored libopus (every `[link.<target>]`): never a header found on the system.
+#include "vendor/include/opus.h"
+#elif defined(__has_include)
 #if __has_include(<opus/opus.h>)
 #include <opus/opus.h>
 #else

@@ -32,11 +32,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Ensure libsqlite3-dev, libopus-dev, libzstd-dev, libpulse0 and Mesa EGL / GLES are installed
+      - name: Ensure libsqlite3-dev, libzstd-dev, libpulse0 and Mesa EGL / GLES are installed
         run: |
           MISSING=""
           pkg-config --exists sqlite3 || MISSING="$MISSING libsqlite3-dev"
-          pkg-config --exists opus || MISSING="$MISSING libopus-dev"
           pkg-config --exists libzstd || MISSING="$MISSING libzstd-dev"
           /sbin/ldconfig -p | grep -q 'libpulse\.so\.0 ' || MISSING="$MISSING libpulse0"
           # gpu: runtime libraries only (loaded with dlopen), rendering on Mesa's llvmpipe.
@@ -271,14 +270,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Ensure opus and zstd are installed
+      - name: Ensure zstd is installed
         run: |
-          MISSING=""
-          brew --prefix --installed opus >/dev/null 2>&1 || MISSING="$MISSING opus"
-          brew --prefix --installed zstd >/dev/null 2>&1 || MISSING="$MISSING zstd"
-          if [ -n "$MISSING" ]; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --quiet $MISSING
-          fi
+          brew --prefix --installed zstd >/dev/null 2>&1 ||
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --quiet zstd
 
       - name: Restore Pion toolchain
         id: toolchain
@@ -594,6 +589,60 @@ jobs:
             packages/sqlite/native/pion_sqlite_win_test.c -o "$TEST_BIN"
           "$TEST_BIN"
           rm -f "$AMAL_OBJ" "$EXT_OBJ" "$BRIDGE_OBJ" "$TEST_BIN"
+
+      - name: Build and run opus C11 test suite (vendored libopus, MinGW and MSVC)
+        run: |
+          set -euo pipefail
+          GCC=""
+          for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
+            if [ -x "$cand" ]; then
+              GCC="$cand"
+              break
+            fi
+          done
+          if [ -z "$GCC" ]; then
+            GCC=$(command -v gcc)
+          fi
+          # LLVM's clang targets the MSVC ABI, headers and libraries (no VLAs, no pthreads there).
+          CLANG="/c/Program Files/LLVM/bin/clang.exe"
+          "$CLANG" -print-target-triple | grep -q msvc
+          N=packages/opus/native
+          INC="-I$N/vendor/include -I$N/vendor/celt -I$N/vendor/silk -I$N/vendor/silk/float"
+          STRICT="-std=c11 -O2 -Wall -Wextra -Werror -DPION_OPUS_BUNDLED"
+
+          build_and_run() { # name compiler
+            D="$RUNNER_TEMP/opus-$1"
+            mkdir -p "$D"
+            pids=""
+            for unit in celt silk opus; do
+              "$2" -std=c11 -O2 $INC -c "$N/pion_opus_$unit.c" -o "$D/$unit.o" &
+              pids="$pids $!"
+            done
+            "$2" $STRICT -c "$N/pion_opus.c" -o "$D/bridge.o" &
+            pids="$pids $!"
+            for pid in $pids; do wait "$pid"; done
+            "$2" $STRICT "$N/pion_opus_test.c" "$D/bridge.o" "$D/celt.o" "$D/silk.o" "$D/opus.o" -o "$D/pion_opus_test.exe"
+            "$D/pion_opus_test.exe"
+          }
+          build_and_run mingw "$GCC" >"$RUNNER_TEMP/opus-mingw.log" 2>&1 &
+          pid_gcc=$!
+          build_and_run msvc "$CLANG" >"$RUNNER_TEMP/opus-msvc.log" 2>&1 &
+          pid_clang=$!
+          rc=0
+          wait "$pid_gcc" || rc=1
+          wait "$pid_clang" || rc=1
+          cat "$RUNNER_TEMP/opus-mingw.log" "$RUNNER_TEMP/opus-msvc.log"
+
+          for unit in celt silk opus; do
+            "$GCC" -std=c11 -O2 $INC -DPION_OPUS_EXTERNAL -c "$N/pion_opus_$unit.c" -o "$RUNNER_TEMP/opus-ext.o"
+            nm "$RUNNER_TEMP/opus-ext.o" >"$RUNNER_TEMP/opus-ext.sym"
+            if grep -E '(opus|celt|silk)_' "$RUNNER_TEMP/opus-ext.sym"; then
+              echo "PION_OPUS_EXTERNAL unit $unit defines libopus symbols"
+              rc=1
+            fi
+          done
+          rm -rf "$RUNNER_TEMP"/opus-*
+          exit "$rc"
 
       - name: Build and run udp poller & multicast C11 tests
         run: |

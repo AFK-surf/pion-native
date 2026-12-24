@@ -1,16 +1,79 @@
-// Standalone C11 unit, adversarial and concurrency test for pion_opus.c (POSIX). Builds with
-// -Wall -Wextra -Werror under -O2, ASan+UBSan and TSan:
+// Standalone C11 unit, adversarial and concurrency test for pion_opus.c and the vendored libopus
+// (POSIX and Windows). `scripts/c-suite.sh opus` builds it with -Wall -Wextra -Werror under -O2,
+// ASan+UBSan and TSan, the three libopus units instrumented too:
 //
-//   cc -std=c11 -O2 -Wall -Wextra -Werror pion_opus.c pion_opus_test.c $(pkg-config --cflags --libs opus) -lm -lpthread
+//   I="-Ivendor/include -Ivendor/celt -Ivendor/silk -Ivendor/silk/float"
+//   cc -std=c11 -O2 $I -c pion_opus_celt.c pion_opus_silk.c pion_opus_opus.c
+//   cc -std=c11 -O2 -Wall -Wextra -Werror -DPION_OPUS_BUNDLED pion_opus.c pion_opus_test.c
+//      pion_opus_celt.o pion_opus_silk.o pion_opus_opus.o -lm -lpthread
+//
+// The first argument, if any, replaces the version string expected of the linked libopus ("" for
+// any version).
 
 #include "pion_opus.h"
 
 #include <math.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef struct {
+    HANDLE handle;
+    void *(*run)(void *);
+    void *arg;
+} thread_t;
+static DWORD WINAPI thread_entry(LPVOID p) {
+    thread_t *t = p;
+    t->run(t->arg);
+    return 0;
+}
+static int thread_start(thread_t *t, void *(*run)(void *), void *arg) {
+    t->run = run;
+    t->arg = arg;
+    t->handle = CreateThread(NULL, 0, thread_entry, t, 0, NULL);
+    return t->handle != NULL;
+}
+static void thread_join(thread_t *t) {
+    WaitForSingleObject(t->handle, INFINITE);
+    CloseHandle(t->handle);
+}
+#else
+#include <pthread.h>
+typedef pthread_t thread_t;
+static int thread_start(thread_t *t, void *(*run)(void *), void *arg) { return pthread_create(t, NULL, run, arg) == 0; }
+static void thread_join(thread_t *t) { pthread_join(*t, NULL); }
+#endif
+
+// TSan slows the codec 20 times over: it gets the same tests with fewer repetitions, and only the
+// 20 ms round trips.
+#if defined(__SANITIZE_THREAD__)
+#define UNDER_TSAN 1
+#elif defined(__SANITIZE_ADDRESS__)
+#define UNDER_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define UNDER_TSAN 1
+#elif __has_feature(address_sanitizer)
+#define UNDER_ASAN 1
+#endif
+#endif
+// Loops of the thread tests: under ASan too the interleavings matter, not how often a decode repeats.
+#if defined(UNDER_TSAN) || defined(UNDER_ASAN)
+#define THREAD_REPEAT(n)    ((n) / 10)
+#else
+#define THREAD_REPEAT(n)    (n)
+#endif
+#if defined(UNDER_TSAN)
+#define REPEAT(n)           ((n) / 10)
+#define ROUND_TRIP(tenth_ms) ((tenth_ms) == 200)
+#else
+#define REPEAT(n)           (n)
+#define ROUND_TRIP(tenth_ms) 1
+#endif
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -87,9 +150,11 @@ static double rms(const int16_t *pcm, int frames, int channels, int ch) {
 
 // ---------------------------------------------------------------------------------------------
 
-static void test_version_and_args(void) {
+static void test_version_and_args(const char *version) {
     const char *v = pion_opus_version();
     CHECK(v != NULL && strstr(v, "libopus") != NULL, "version string: %s", v ? v : "(null)");
+    CHECK(v != NULL && (version[0] == 0 || strcmp(v, version) == 0), "version %s, expected %s", v ? v : "(null)",
+          version);
 
     const int32_t bad_rates[] = {0, -1, 44100, 96000, 7999, 22050};
     for (size_t i = 0; i < sizeof(bad_rates) / sizeof(bad_rates[0]); i++) {
@@ -288,6 +353,9 @@ static void test_round_trips(void) {
     const int32_t celt_frames[] = {25, 50, 100, 200, 400, 600};
     const int32_t silk_frames[] = {100, 200, 400, 600};
     for (int i = 0; i < 6; i++) {
+        if (!ROUND_TRIP(celt_frames[i])) {
+            continue;
+        }
         rt_case_t a = {48000, 2, PION_OPUS_APP_AUDIO, celt_frames[i], 256000, 0, 0, 2, 30.0};
         run_round_trip(&a);
         rt_case_t l = {48000, 1, PION_OPUS_APP_RESTRICTED_LOWDELAY, celt_frames[i], 128000, 0, 0, 2, 30.0};
@@ -296,6 +364,9 @@ static void test_round_trips(void) {
         run_round_trip(&w);
     }
     for (int i = 0; i < 4; i++) {
+        if (!ROUND_TRIP(silk_frames[i])) {
+            continue;
+        }
         // SILK and Hybrid are not waveform coders (LPC + noise shaping): their waveform SNR on a
         // tone sits near 15-20 dB at any bitrate, so they are held to 10 dB plus bit-exact range
         // coder agreement on every packet.
@@ -343,29 +414,34 @@ static void test_plc_and_fec(void) {
     // Lose frame 30: FEC from frame 31 recovers it closer to the original than concealment.
     int64_t dp = pion_opus_decoder_new(rate, 1);
     int64_t df = pion_opus_decoder_new(rate, 1);
+    int64_t dff = pion_opus_decoder_new(rate, 1); // as df, in float
     int16_t out_p[320], out_f[320], ref[320];
+    float ff[640];
     for (int f = 0; f < 30; f++) {
         CHECK(pion_opus_decode_pcm16(dp, pkts[f], lens[f], b(out_p), sizeof(out_p), fs, 0) == fs, "dp %d", f);
         CHECK(pion_opus_decode_pcm16(df, pkts[f], lens[f], b(out_f), sizeof(out_f), fs, 0) == fs, "df %d", f);
+        CHECK(pion_opus_decode_float(dff, pkts[f], lens[f], bf(ff), sizeof(ff), fs, 0) == fs, "dff %d", f);
     }
     CHECK(pion_opus_decode_plc_pcm16(dp, b(out_p), sizeof(out_p), fs) == fs, "plc");
     CHECK(pion_opus_decode_pcm16(df, pkts[31], lens[31], b(out_f), sizeof(out_f), fs, 1) == fs, "fec decode");
+    CHECK(pion_opus_decode_float(dff, pkts[31], lens[31], bf(ff), sizeof(ff), fs, 1) == fs, "float fec decode");
     int64_t ref_dec = pion_opus_decoder_new(rate, 1);
     for (int f = 0; f <= 30; f++) {
         pion_opus_decode_pcm16(ref_dec, pkts[f], lens[f], b(ref), sizeof(ref), fs, 0);
     }
-    double ep = 0, ef = 0;
+    double ep = 0, ef = 0, eff = 0;
     for (int i = 0; i < fs; i++) {
         ep += (double)(out_p[i] - ref[i]) * (out_p[i] - ref[i]);
         ef += (double)(out_f[i] - ref[i]) * (out_f[i] - ref[i]);
+        eff += (32768.0 * ff[i] - ref[i]) * (32768.0 * ff[i] - ref[i]);
     }
     CHECK(ef < ep, "FEC error %.0f not below PLC error %.0f", ef, ep);
+    CHECK(eff < ep, "float FEC error %.0f not below PLC error %.0f", eff, ep);
     // Both streams go on with frame 31 decoded normally.
     CHECK(pion_opus_decode_pcm16(dp, pkts[31], lens[31], b(out_p), sizeof(out_p), fs, 0) == fs, "after plc");
     CHECK(pion_opus_decode_pcm16(df, pkts[31], lens[31], b(out_f), sizeof(out_f), fs, 0) == fs, "after fec");
 
     // Concealment needs a multiple of 2.5 ms; float concealment works too.
-    float ff[640];
     CHECK(pion_opus_decode_plc_pcm16(dp, b(out_p), sizeof(out_p), 100) == PION_OPUS_E_BAD_ARG, "plc 100");
     CHECK(pion_opus_decode_plc_float(dp, bf(ff), sizeof(ff), 320) == 320, "plc float");
     CHECK(pion_opus_decode_plc_float(dp, bf(ff), 4 * 100, 320) == PION_OPUS_E_BUFFER_TOO_SMALL, "plc small");
@@ -378,6 +454,133 @@ static void test_plc_and_fec(void) {
     pion_opus_decoder_close(ref_dec);
     pion_opus_decoder_close(dp);
     pion_opus_decoder_close(df);
+    pion_opus_decoder_close(dff);
+}
+
+// A 48 kHz mono voice call, as a real-time client runs it: 20 ms VoIP frames with in-band FEC, one
+// frame in five lost and recovered by turns from the next packet's FEC data and by concealment.
+// Owns its encoder and decoder. Returns a checksum of every packet and PCM frame (0 on failure).
+
+#define CALL_FRAMES 60
+#define CALL_FS     960
+
+static uint64_t mix(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = data;
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ p[i]) * 1099511628211ull;
+    }
+    return h;
+}
+
+typedef struct {
+    double fec_error;   // summed squared error of the frames recovered from FEC
+    double plc_error;   // the same frames concealed instead
+    double plc_energy;  // energy of those concealed frames
+    double lost_energy; // energy of the same frames decoded without loss
+    int fec_frames;
+} call_stats_t;
+
+static uint64_t voice_call(call_stats_t *stats) {
+    static const int32_t settings[][2] = {{PION_OPUS_ENC_BITRATE, 32000},    {PION_OPUS_ENC_SIGNAL, 3001},
+                                          {PION_OPUS_ENC_INBAND_FEC, 1},     {PION_OPUS_ENC_PACKET_LOSS_PERC, 20},
+                                          {PION_OPUS_ENC_COMPLEXITY, 5}};
+    int64_t e = pion_opus_encoder_new(48000, 1, PION_OPUS_APP_VOIP);
+    int64_t whole = pion_opus_decoder_new(48000, 1); // hears every packet
+    int64_t d = pion_opus_decoder_new(48000, 1);     // loses some
+    int64_t concealing = pion_opus_decoder_new(48000, 1);
+    int ok = e > 0 && whole > 0 && d > 0 && concealing > 0;
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
+        ok = ok && pion_opus_encoder_set(e, settings[i][0], settings[i][1]) == 0;
+    }
+    uint64_t sum = 1469598103934665603ull;
+    int16_t in[CALL_FS], ref[CALL_FS], lost_ref[CALL_FS], out[CALL_FS], hidden[CALL_FS];
+    uint8_t pkt[1500];
+    int lost = 0;
+    for (int f = 0; ok && f < CALL_FRAMES; f++) {
+        for (int i = 0; i < CALL_FS; i++) {
+            in[i] = (int16_t)lrint(32767 * tone(0, (long)f * CALL_FS + i, 48000));
+        }
+        int32_t n = pion_opus_encode_pcm16(e, b(in), sizeof(in), CALL_FS, pkt, sizeof(pkt));
+        ok = n > 0 && pion_opus_decode_pcm16(whole, pkt, n, b(ref), sizeof(ref), CALL_FS, 0) == CALL_FS;
+        if (!ok) {
+            break;
+        }
+        sum = mix(sum, pkt, (size_t)n);
+        if (f % 5 == 4) {
+            lost = 1;
+            memcpy(lost_ref, ref, sizeof(ref));
+            continue;
+        }
+        if (lost) {
+            lost = 0;
+            int fec = f % 10 == 5;
+            int32_t m = fec ? pion_opus_decode_pcm16(d, pkt, n, b(out), sizeof(out), CALL_FS, 1)
+                            : pion_opus_decode_plc_pcm16(d, b(out), sizeof(out), CALL_FS);
+            ok = m == CALL_FS && pion_opus_decode_plc_pcm16(concealing, b(hidden), sizeof(hidden), CALL_FS) == CALL_FS;
+            sum = mix(sum, out, sizeof(out));
+            for (int i = 0; stats != NULL && fec && i < CALL_FS; i++) {
+                double x = lost_ref[i];
+                stats->fec_error += (out[i] - x) * (out[i] - x);
+                stats->plc_error += (hidden[i] - x) * (hidden[i] - x);
+                stats->plc_energy += (double)hidden[i] * hidden[i];
+                stats->lost_energy += x * x;
+            }
+            if (stats != NULL) {
+                stats->fec_frames += fec;
+            }
+        }
+        ok = ok && pion_opus_decode_pcm16(d, pkt, n, b(out), sizeof(out), CALL_FS, 0) == CALL_FS &&
+             pion_opus_decode_pcm16(concealing, pkt, n, b(hidden), sizeof(hidden), CALL_FS, 0) == CALL_FS;
+        sum = mix(sum, out, sizeof(out));
+    }
+    ok = pion_opus_encoder_close(e) == 0 && ok;
+    ok = pion_opus_decoder_close(whole) == 0 && ok;
+    ok = pion_opus_decoder_close(d) == 0 && ok;
+    ok = pion_opus_decoder_close(concealing) == 0 && ok;
+    return ok ? sum : 0;
+}
+
+static void test_voice_call(void) {
+    call_stats_t s = {0, 0, 0, 0, 0};
+    CHECK(voice_call(&s) != 0, "48 kHz mono voice call");
+    printf("  voice call: %d lost frames, of their energy: FEC error %.3f, concealment error %.3f, energy %.3f\n",
+           s.fec_frames, s.fec_error / s.lost_energy, s.plc_error / s.lost_energy, s.plc_energy / s.lost_energy);
+    CHECK(s.fec_frames >= 5, "%d frames recovered from FEC", s.fec_frames);
+    CHECK(s.fec_error < 0.5 * s.plc_error, "FEC error %.0f, concealment %.0f", s.fec_error, s.plc_error);
+    // Concealment carries the tone on (its phase drifts, so only the level is compared).
+    CHECK(s.plc_energy > 0.25 * s.lost_energy && s.plc_energy < 2 * s.lost_energy, "concealed energy %.0f of %.0f",
+          s.plc_energy, s.lost_energy);
+}
+
+// Discontinuous transmission: with DTX on, silence shrinks to packets of at most 2 bytes that need
+// not be sent; speech afterwards is coded again.
+static void test_dtx(void) {
+    for (int dtx = 0; dtx <= 1; dtx++) {
+        int64_t e = pion_opus_encoder_new(48000, 1, PION_OPUS_APP_VOIP);
+        int64_t d = pion_opus_decoder_new(48000, 1);
+        CHECK(pion_opus_encoder_set(e, PION_OPUS_ENC_DTX, dtx) == 0, "dtx");
+        CHECK(pion_opus_encoder_set(e, PION_OPUS_ENC_SIGNAL, 3001) == 0, "signal");
+        CHECK(pion_opus_encoder_set(e, PION_OPUS_ENC_BITRATE, 24000) == 0, "bitrate");
+        int64_t v = -1;
+        CHECK(pion_opus_encoder_get(e, PION_OPUS_ENC_DTX, &v) == 0 && v == dtx, "dtx get");
+        int16_t in[CALL_FS], out[CALL_FS];
+        uint8_t pkt[1500];
+        int skipped = 0, last = 0;
+        for (int f = 0; f < 80; f++) {
+            int speech = f < 20 || f >= 70;
+            for (int i = 0; i < CALL_FS; i++) {
+                in[i] = speech ? (int16_t)lrint(32767 * tone(0, (long)f * CALL_FS + i, 48000)) : 0;
+            }
+            last = pion_opus_encode_pcm16(e, b(in), sizeof(in), CALL_FS, pkt, sizeof(pkt));
+            CHECK(last > 0, "encode %d: %d", f, last);
+            CHECK(pion_opus_decode_pcm16(d, pkt, last, b(out), sizeof(out), CALL_FS, 0) == CALL_FS, "decode %d", f);
+            skipped += last <= 2;
+        }
+        CHECK(dtx ? skipped >= 25 : skipped == 0, "dtx %d: %d packets of at most 2 bytes", dtx, skipped);
+        CHECK(last > 20, "speech after silence: %d bytes", last);
+        pion_opus_encoder_close(e);
+        pion_opus_decoder_close(d);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -446,7 +649,7 @@ static void test_boundaries(void) {
     }
     // Random packets through a decoder (ASan/UBSan watch libopus and the bridge).
     uint8_t junk[1500];
-    for (int i = 0; i < 20000; i++) {
+    for (int i = 0; i < REPEAT(20000); i++) {
         int32_t len = (int32_t)(rnd() % 1400) + 1;
         for (int32_t j = 0; j < len; j++) {
             junk[j] = (uint8_t)rnd();
@@ -585,7 +788,7 @@ static void *closer(void *arg) {
     worker_t *w = arg;
     int16_t out[1920];
     // Let the workers get going, then close under them.
-    for (int i = 0; i < 200; i++) {
+    for (int i = 0; i < THREAD_REPEAT(200); i++) {
         pion_opus_decode_pcm16(w->dec, g_tone[0].data, g_tone[0].len, b(out), sizeof(out), 960, 0);
     }
     int32_t rc = pion_opus_decoder_close(w->dec);
@@ -634,60 +837,79 @@ static void *churn_worker(void *arg) {
     return NULL;
 }
 
+// A whole call per round (encoder, decoders, FEC, concealment) while other threads run theirs.
+static void *call_worker(void *arg) {
+    worker_t *w = arg;
+    w->sum = voice_call(NULL);
+    return NULL;
+}
+
 static void test_concurrency(void) {
     for (int round = 0; round < 5; round++) {
         int64_t d = pion_opus_decoder_new(48000, 2);
         worker_t ws[THREADS];
-        pthread_t ts[THREADS];
+        thread_t ts[THREADS];
         worker_t cw = {d, 0, 0, 0, 0};
-        pthread_t ct;
+        thread_t ct;
         for (int i = 0; i < THREADS; i++) {
-            ws[i] = (worker_t){d, 2000, 0, 0, 0};
-            pthread_create(&ts[i], NULL, shared_worker, &ws[i]);
+            ws[i] = (worker_t){d, THREAD_REPEAT(2000), 0, 0, 0};
+            CHECK(thread_start(&ts[i], shared_worker, &ws[i]), "thread");
         }
-        pthread_create(&ct, NULL, closer, &cw);
+        CHECK(thread_start(&ct, closer, &cw), "thread");
         int bad = 0;
         for (int i = 0; i < THREADS; i++) {
-            pthread_join(ts[i], NULL);
+            thread_join(&ts[i]);
             bad += ws[i].bad;
         }
-        pthread_join(ct, NULL);
+        thread_join(&ct);
         CHECK(bad == 0, "shared decoder: %d unexpected results", bad);
         CHECK(cw.bad == 0, "concurrent close failed");
         CHECK(pion_opus_decoder_close(d) == PION_OPUS_E_BAD_HANDLE, "closed once");
     }
 
     worker_t ws[THREADS];
-    pthread_t ts[THREADS];
+    thread_t ts[THREADS];
     for (int i = 0; i < THREADS; i++) {
-        ws[i] = (worker_t){0, 1000, 0, 0, 0};
-        pthread_create(&ts[i], NULL, private_worker, &ws[i]);
+        ws[i] = (worker_t){0, THREAD_REPEAT(1000), 0, 0, 0};
+        CHECK(thread_start(&ts[i], private_worker, &ws[i]), "thread");
     }
     for (int i = 0; i < THREADS; i++) {
-        pthread_join(ts[i], NULL);
+        thread_join(&ts[i]);
         CHECK(ws[i].bad == 0, "private worker %d", i);
         CHECK(ws[i].sum == ws[0].sum, "private worker %d output differs", i);
     }
 
     for (int i = 0; i < THREADS; i++) {
-        ws[i] = (worker_t){0, 300, 0, 0, 0};
-        pthread_create(&ts[i], NULL, churn_worker, &ws[i]);
+        ws[i] = (worker_t){0, THREAD_REPEAT(300), 0, 0, 0};
+        CHECK(thread_start(&ts[i], churn_worker, &ws[i]), "thread");
     }
     for (int i = 0; i < THREADS; i++) {
-        pthread_join(ts[i], NULL);
+        thread_join(&ts[i]);
         CHECK(ws[i].bad == 0, "churn worker %d", i);
+    }
+
+    uint64_t alone = voice_call(NULL);
+    for (int i = 0; i < THREADS; i++) {
+        ws[i] = (worker_t){0, 0, 0, 0, 0};
+        CHECK(thread_start(&ts[i], call_worker, &ws[i]), "thread");
+    }
+    for (int i = 0; i < THREADS; i++) {
+        thread_join(&ts[i]);
+        CHECK(ws[i].sum == alone, "call worker %d: output differs from a call alone", i);
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     for (int k = 0; k < 4; k++) {
         unhex(TONE_OPUS[k], &g_tone[k]);
     }
     printf("pion_opus_test (%s)\n", pion_opus_version());
-    test_version_and_args();
+    test_version_and_args(argc > 1 ? argv[1] : "libopus 1.6.1");
     test_tone_vectors();
     test_round_trips();
     test_plc_and_fec();
+    test_voice_call();
+    test_dtx();
     test_boundaries();
     test_handles();
     test_concurrency();

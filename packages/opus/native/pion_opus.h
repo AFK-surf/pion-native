@@ -7,7 +7,8 @@
 extern "C" {
 #endif
 
-// Cross-platform C11 bridge over the system `libopus` (RFC 6716 decoder + encoder).
+// Cross-platform C11 bridge over `libopus` (RFC 6716 decoder + encoder): the vendored copy
+// of `vendor/`, or the host's own under `-DPION_OPUS_EXTERNAL`.
 //
 // Concurrency & lifetime safety:
 // - Decoders and encoders live in one table of 16-bit slot + 47-bit generation handles (never

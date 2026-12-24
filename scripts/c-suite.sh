@@ -6,7 +6,7 @@
 #
 #   sh scripts/c-suite.sh [pkg ...]        (default: every package)
 #
-# libopus and libzstd are found with pkg-config (Linux) or under `brew --prefix` (macOS). On Linux, TSan runs
+# libzstd is found with pkg-config (Linux) or under `brew --prefix` (macOS). On Linux, TSan runs
 # under `setarch -R` when available (high mmap ASLR entropy breaks TSan's shadow mapping).
 # Binaries and logs live in a fresh temporary directory, removed on exit.
 #
@@ -115,12 +115,17 @@ summarize() {
 
 if [ "$OS" = Darwin ]; then
   BREW=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
-  OPUS_FLAGS="-I$BREW/include -L$BREW/lib -lopus"
+  OPUS_SYS=""
+  if [ -f "$BREW/lib/libopus.dylib" ]; then OPUS_SYS="-L$BREW/lib -lopus"; fi
   ZSTD_FLAGS="-I$BREW/include -L$BREW/lib -lzstd"
 else
-  OPUS_FLAGS=$(pkg-config --cflags --libs opus 2>/dev/null || echo "-lopus")
+  OPUS_SYS=$(pkg-config --libs opus 2>/dev/null || true)
   ZSTD_FLAGS=$(pkg-config --cflags --libs libzstd 2>/dev/null || echo "-lzstd")
 fi
+# opus: the vendored libopus is compiled into the package. OPUS_SYS is a system copy, if there happens to be
+# one (nothing installs it), for the `external_sys` link mode only.
+OPUS_INC="-I$ROOT/packages/opus/native/vendor/include -I$ROOT/packages/opus/native/vendor/celt"
+OPUS_INC="$OPUS_INC -I$ROOT/packages/opus/native/vendor/silk -I$ROOT/packages/opus/native/vendor/silk/float"
 # keyring: `dlopen` (libsecret for legacy migration, loaded at run time) off Apple.
 KEYRING_FLAGS="-ldl"
 # fs_ops: CoreServices (FSEvents) + CoreFoundation on macOS.
@@ -151,7 +156,7 @@ fi
 libs_for() {
   case "$1" in
     sqlite) echo "-lsqlite3 -lpthread" ;;
-    opus) echo "$OPUS_FLAGS -lm -lpthread" ;;
+    opus) echo "-lm -lpthread" ;;
     zstd) echo "$ZSTD_FLAGS -lpthread" ;;
     keyring) echo "$KEYRING_FLAGS -lpthread" ;;
     fs_ops) echo "$FS_OPS_FLAGS -lpthread" ;;
@@ -163,12 +168,13 @@ libs_for() {
   esac
 }
 
-# Test-only defines of a package's C test build (never in its pion.toml).
+# Defines of a package's C test build: test-only ones (never in its pion.toml), and `PION_OPUS_BUNDLED`.
 defs_for() {
   case "$1" in
     fs_ops) echo "-DPION_FS_OPS_TESTING" ;;
     gpu) echo "-DPION_GPU_TESTING" ;;
     netwatch) echo "-DPION_NETWATCH_TESTING" ;;
+    opus) echo "-DPION_OPUS_BUNDLED" ;;
     tcp) echo "-DPION_TCP_TESTING" ;;
     udp) echo "-DPION_UDP_TESTING" ;;
     win_ops) echo "-DPION_WIN_OPS_TESTING" ;;
@@ -196,6 +202,9 @@ run_one() { # pkg variant flags...
     for f in $(srcs_for "$pkg"); do
       set -- "$@" "$src/$f"
     done
+  fi
+  if [ "$pkg" = opus ]; then
+    set -- "$@" "$opus.$variant.celt.o" "$opus.$variant.silk.o" "$opus.$variant.opus.o"
   fi
   runner=""
   if [ "$variant" = tsan ]; then
@@ -254,6 +263,64 @@ sqlite_link() {
       return 0 ;;
   esac
   $CC "$@" $extra -o "$bin" && release_slot && "$bin"
+}
+
+# opus: the three units of the vendored libopus are compiled once per variant, each its own object; the o2 ones
+# are also "the" host copy of the link modes.
+opus_units() { # variant flags...
+  variant=$1
+  shift
+  if [ "$variant" != o2 ]; then
+    set -- "$@" -g1 # line tables are all a sanitizer report needs: a third less compile time than -g
+  fi
+  for unit in celt silk opus; do
+    # shellcheck disable=SC2086 # word-split flag lists on purpose
+    submit piece "$opus.$variant.$unit" $CC -std=c11 "$@" $OPUS_INC \
+      -c "$ROOT/packages/opus/native/pion_opus_$unit.c" -o "$opus.$variant.$unit.o"
+  done
+}
+
+# opus link modes (v0.2.0), as for sqlite above. embedded: that is the o2 test itself (three units, no system library).
+# external: the units built with `-DPION_OPUS_EXTERNAL` must define no symbol, and the bridge runs against a copy
+# the "host" provides (and against a system library where there is one). conflict: two copies in one link must fail.
+opus_compile() {
+  src="$ROOT/packages/opus/native"
+  strict="-std=c11 -O2 -Wall -Wextra -Werror -DPION_OPUS_BUNDLED"
+  case "$1" in
+    ext)
+      for unit in celt silk opus; do
+        # shellcheck disable=SC2086 # word-split flag lists on purpose
+        $CC -std=c11 -O2 $OPUS_INC -DPION_OPUS_EXTERNAL -c "$src/pion_opus_$unit.c" -o "$opus.ext.$unit.o" || return 1
+        nm "$opus.ext.$unit.o" >"$opus.symbols" || return 1
+        if grep -E '(opus|celt|silk)_' "$opus.symbols"; then
+          echo "external unit $unit defines libopus symbols"; return 1
+        fi
+      done ;;
+    bridge) $CC $strict -DPION_OPUS_EXTERNAL -c "$src/pion_opus.c" -o "$opus.bridge.o" ;;
+    test) $CC $strict -c "$src/pion_opus_test.c" -o "$opus.test.o" ;;
+  esac
+}
+
+opus_link() {
+  bin="$opus.$1"
+  copy="$opus.o2.celt.o $opus.o2.silk.o $opus.o2.opus.o"
+  ext="$opus.ext.celt.o $opus.ext.silk.o $opus.ext.opus.o"
+  # shellcheck disable=SC2086 # word-split object lists on purpose
+  case "$1" in
+    external) set -- $ext $copy ;;
+    external_sys) set -- $ext $OPUS_SYS ;;
+    conflict)
+      if $CC "$opus.bridge.o" "$opus.test.o" $copy $copy -lm -lpthread -o "$bin" 2>"$opus.dup.log"; then
+        echo "two libopus copies linked without a duplicate-symbol error"; return 1
+      fi
+      grep -q opus_decode "$opus.dup.log" || { cat "$opus.dup.log"; return 1; }
+      return 0 ;;
+  esac
+  $CC "$opus.bridge.o" "$opus.test.o" "$@" -lm -lpthread -o "$bin" && release_slot || return 1
+  case "$bin" in
+    *external_sys) "$bin" "" ;; # any version
+    *) "$bin" ;;
+  esac
 }
 
 gpu_objects() {
@@ -400,16 +467,26 @@ ios_sdk_compile() {
   fi
   for pkg in $PKGS; do
     case "$pkg" in
+      opus)
+        ios_source opus "$ROOT/packages/opus/native/pion_opus.c" -std=c11 -DPION_OPUS_BUNDLED
+        # The vendored units: the headers and declarations they meet in the iOS SDKs (their code is the macOS one).
+        for unit in celt silk opus; do
+          # shellcheck disable=SC2086 # word-split flag lists on purpose
+          ios_source "opus_$unit" "$ROOT/packages/opus/native/pion_opus_$unit.c" -std=c11 -w -fsyntax-only $OPUS_INC
+        done ;;
       fs_ops|audio_loopback|keyring|netwatch|sqlite|tcp|udp|win_ops|gpu|sysproxy)
         ios_source "$pkg" "$ROOT/packages/$pkg/native/pion_$pkg.c" -std=c11 ;;
     esac
   done
 }
 
-ios_source() {
+ios_source() { # name source flags...
   ios_count=$((ios_count + 1))
-  submit piece "$bin.$1.sim" "$ios_cc" -isysroot "$sim_sdk" -target arm64-apple-ios16.0-simulator "$3" -O2 -Wall -Wextra -Werror -c "$2" -o "$bin.$1.sim.o"
-  submit piece "$bin.$1.ios" "$ios_cc" -isysroot "$ios_sdk" -target arm64-apple-ios16.0 "$3" -O2 -Wall -Wextra -Werror -c "$2" -o "$bin.$1.ios.o"
+  ios_out=$bin.$1
+  ios_src=$2
+  shift 2
+  submit piece "$ios_out.sim" "$ios_cc" -isysroot "$sim_sdk" -target arm64-apple-ios16.0-simulator "$@" -O2 -Wall -Wextra -Werror -c "$ios_src" -o "$ios_out.sim.o"
+  submit piece "$ios_out.ios" "$ios_cc" -isysroot "$ios_sdk" -target arm64-apple-ios16.0 "$@" -O2 -Wall -Wextra -Werror -c "$ios_src" -o "$ios_out.ios.o"
 }
 
 # What the result of every package depends on beside its own sources.
@@ -475,6 +552,7 @@ T0=$(date +%s)
 rc=0
 pids=""
 sql="$WORK/sqlite_link"
+opus="$WORK/opus_link"
 if [ -n "${C_SUITE_PASSED:-}" ]; then
   reuse_passed
 fi
@@ -484,6 +562,16 @@ if has udp; then
   variants submit run_one udp
 fi
 # Collect prerequisite PIDs separately so linking never waits for tests.
+if has opus; then
+  tests=$pids
+  pids=""
+  variants opus_units
+  for obj in ext bridge test; do
+    submit piece "$opus.$obj" opus_compile "$obj"
+  done
+  opus_objs=$pids
+  pids=$tests
+fi
 if has sqlite; then
   submit run_one sqlite tsan -O1 -g -fsanitize=thread
 fi
@@ -524,13 +612,22 @@ if has sqlite; then
     done
   fi
 fi
+if has opus; then
+  join_jobs "$opus_objs"
+  if ! ls "$opus".*.error >/dev/null 2>&1; then
+    variants submit run_one opus
+    for mode in external ${OPUS_SYS:+external_sys} conflict; do
+      submit piece "$opus.$mode" opus_link "$mode"
+    done
+  fi
+fi
 if [ "$OS" = Darwin ] && has gpu; then
   join_jobs "$gpu_objs"
   variants gpu_tests
 fi
 for pkg in $PKGS; do
   case "$pkg" in
-    udp|sqlite|gpu) continue ;;
+    udp|sqlite|opus|gpu) continue ;;
     keyring) if [ "$OS" != Darwin ]; then continue; fi ;;
   esac
   variants submit run_one "$pkg"
@@ -542,6 +639,9 @@ fi
 join_jobs "$pids"
 if has sqlite; then
   summarize "$sql" "sqlite link-modes" "embedded + external (host copy, system) + conflict refused"
+fi
+if has opus; then
+  summarize "$opus" "opus link-modes" "embedded (o2) + external (host copy${OPUS_SYS:+, system}) + conflict refused"
 fi
 if [ -n "${ios_count:-}" ]; then
   summarize "$WORK/ios_sdk" "ios-sdk compile" "compiled $ios_count source(s) x 2 iOS SDKs"

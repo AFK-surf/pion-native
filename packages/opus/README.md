@@ -1,15 +1,37 @@
-# `opus` — Opus (RFC 6716) audio for Pion over the system `libopus`
+# `opus` — Opus (RFC 6716) audio for Pion, libopus built in
 
 Stateful Opus decoders and encoders behind a safe Pion API. The native layer
-(`native/pion_opus.{h,c}`, C11) links the system `libopus` (`-lopus`; headers from
-`<opus/opus.h>`, falling back to `<opus.h>`):
+(`native/pion_opus.{h,c}`, C11) sits on libopus 1.6.1, whose unmodified sources
+(`native/vendor/`) are compiled into the package on every target. There is nothing to install and
+no libopus to link or ship:
 
-| Target | Link | Install |
-| --- | --- | --- |
-| Linux | `opus`, `pthread` | `apt install libopus-dev` / `dnf install opus-devel` / `apk add opus-dev` |
-| macOS | `opus`, Homebrew `/opt/homebrew` and `/usr/local` include / library paths | `brew install opus` |
-| iOS | `opus` | a `libopus` built for the SDK on the library path |
-| Windows | `opus` | `vcpkg install opus` (or any `opus.lib` on the include / library paths) |
+| Target | Libraries linked |
+| --- | --- |
+| Linux | `m`, `pthread` |
+| Android | `m` |
+| macOS, iOS, Windows | none |
+
+`native/pion_opus_{celt,silk,opus}.c` are the three translation units of libopus, one per layer,
+and `native/pion_opus_config.h` is their build configuration: the floating-point RFC 6716 codec
+in portable C, without libopus's neural network extras (DRED, OSCE, deep PLC: neither code nor
+weights are vendored) and without its SIMD files. Scratch memory is on the calling thread's
+stack, so separate handles run in parallel.
+
+### A host that links its own libopus
+
+Two copies of libopus in one link are a duplicate-symbol error. `-DPION_OPUS_EXTERNAL` leaves the
+built-in one out (the three units then define no symbol) and the process provides `opus_*`; the
+consumer's `pion.toml` selects it and names the library:
+
+```toml
+[link.dep.opus]
+cc_flags = ["-DPION_OPUS_EXTERNAL"]
+
+[link]
+libs = ["opus"]
+```
+
+`scripts/c-suite.sh opus` checks the built-in and external modes and that two copies fail to link.
 
 ## API
 
@@ -82,7 +104,7 @@ is always the explicit `decode_plc_*`). `OpusError::from_status` decodes a `*_st
 
 ```sh
 pionc test --json packages/opus           # Pion suite (below)
-sh scripts/c-suite.sh opus                # C suite: -O2 -Werror, ASan+UBSan, TSan
+sh scripts/c-suite.sh opus                # C suite: -O2 -Werror, ASan+UBSan, TSan (libopus instrumented too), link modes
 pionc run packages/opus/e2e/threads       # shared decoder vs concurrent close, private decoders, churn
 ```
 
@@ -98,7 +120,9 @@ decoder's range coder states equal after every packet (at least 75 % of the pack
 mode asked for: libopus versions move the encoder's own mode thresholds). SILK and Hybrid are linear-prediction
 coders with noise shaping, not waveform coders: on a tone their waveform SNR stays near
 15-20 dB at any bitrate (libopus 1.6.1, 20-80 kbit/s), so they are held to 10 dB plus that
-bit-exact check. Also: in-band FEC recovering a lost packet closer than concealment, every
+bit-exact check. Also: in-band FEC recovering a lost packet closer than concealment, a 48 kHz mono
+voice call losing one frame in five (C suite; the same call on 8 threads gives the output of one
+alone), DTX over silence (C suite), every
 truncation of every vector, pseudo-random packets, oversized / negative / NULL / empty input,
 short and misaligned buffers, closed / forged / wrong-kind handles.
 
@@ -139,6 +163,11 @@ The same corpus decoded by libopus called directly from C on that VM: 59.9 µs /
 60.5 µs), so the bridge (handle pin, `conn_lock`, argument checks, FFI) costs about 1 %; per
 phase, libopus 1.4 takes 54-60 µs on CELT 64 kbit/s, 75 µs on CELT 128 kbit/s, 73 µs on Hybrid
 and 37 µs on SILK packets. Mode switches: #204 CELT->Hybrid 136.8 dB, #304 Hybrid->SILK 18.8 dB.
+
+Both tables were measured in v0.1.0 over the system builds of libopus. The built-in one (v0.2.0) is
+portable C: against libopus 1.6.1's own default x86-64 build, which picks SSE4.1 / AVX2 code at run
+time, encoding takes about 1.7 times as long (20 ms of 48 kHz mono voice: 0.42 ms instead of 0.24 ms)
+and decoding 1.1 to 1.2 times (GCC 14 -O2, best of three runs on a shared 8-core host).
 
 Per-packet decode time is libopus's own: this corpus does not reach 20 µs / packet on either
 host with the system builds (the Apple estimate from cycles is about 21 µs at P-core clock).

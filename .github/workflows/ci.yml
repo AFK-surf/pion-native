@@ -36,23 +36,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Ensure libsqlite3-dev, libzstd-dev, FFmpeg, libpulse0 and Mesa EGL / GLES are installed
-        run: |
-          MISSING=""
-          pkg-config --exists sqlite3 || MISSING="$MISSING libsqlite3-dev"
-          pkg-config --exists libzstd || MISSING="$MISSING libzstd-dev"
-          pkg-config --exists libavfilter libavformat libswscale libswresample ||
-            MISSING="$MISSING libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev"
-          /sbin/ldconfig -p | grep -q 'libpulse\.so\.0 ' || MISSING="$MISSING libpulse0"
-          # gpu: runtime libraries only (loaded with dlopen), rendering on Mesa's llvmpipe.
-          /sbin/ldconfig -p | grep -q 'libEGL\.so\.1 ' || MISSING="$MISSING libegl1"
-          /sbin/ldconfig -p | grep -q 'libGLESv2\.so\.2 ' || MISSING="$MISSING libgles2"
-          ls /usr/share/glvnd/egl_vendor.d/*mesa*.json >/dev/null 2>&1 || MISSING="$MISSING libegl-mesa0"
-          ls /usr/lib/x86_64-linux-gnu/dri/swrast_dri.so >/dev/null 2>&1 || MISSING="$MISSING libgl1-mesa-dri"
-          if [ -n "$MISSING" ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends $MISSING
-          fi
+      # libsqlite3-dev, libzstd-dev, FFmpeg, libpulse0 and Mesa EGL / GLES, from the cache where it has them for this
+      # runner image, so that most runs ask no Ubuntu mirror (see scripts/ci-apt.sh).
+      - name: Name the missing system packages
+        id: apt
+        run: sh scripts/ci-apt.sh missing
+
+      - name: Restore system packages
+        id: debs
+        if: steps.apt.outputs.packages != ''
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/debs
+          key: ${{ steps.apt.outputs.key }}
+
+      - name: Install system packages
+        if: steps.apt.outputs.packages != ''
+        env:
+          PACKAGES: ${{ steps.apt.outputs.packages }}
+        run: sh scripts/ci-apt.sh install "$RUNNER_TEMP/debs" "$PACKAGES"
+
+      - name: Save system packages
+        if: github.ref == 'refs/heads/main' && steps.apt.outputs.packages != '' && steps.debs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/debs
+          key: ${{ steps.apt.outputs.key }}
 
       # Which packages' C suites already passed on main, and on which inputs (see scripts/c-suite.sh).
       - name: Restore C suite passes

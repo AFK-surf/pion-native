@@ -1296,6 +1296,37 @@ test "batch_pipelines_all_or_nothing" {
   expect_invalid_handle(dev.create_pipelines([]), "empty batch after close")
 }
 
+test "begin_pipelines_ready_and_idle" {
+  let dev = match open_device() {
+    Some(d) => d
+    None => return ()
+  }
+  let desc = color_desc(false, 1, no_depth(), no_blend())
+  let opts = PipelineOptions::default()
+  expect(ok_or_panic(dev.begin_pipelines_with([]), "empty begin").length() == 0, "an empty batch gives no pipelines")
+  let pipes = ok_or_panic(dev.begin_pipelines_with([(desc, opts), (PipelineDesc::{ ..desc, blend_state: add_blend() }, opts)]), "begin")
+  expect(pipes.length() == 2, "two pipelines")
+  let rt = ok_or_panic(dev.create_render_target(SIZE, SIZE, TextureFormat::Rgba8Unorm, false, 1), "rt")
+  let v : Array[Float] = []
+  quad(v, -1.0, -1.0, 1.0, 1.0, 0.0, GREEN)
+  let vb = ok_or_panic(dev.create_buffer(BufferUsage::Vertex, floats(v)), "vb")
+  // The native backends are ready as the call returns.
+  for p in pipes {
+    expect(ok_or_panic(dev.pipeline_ready(p), "ready"), "a native pipeline is ready at once")
+  }
+  ok_or_panic(dev.render_pass(rt, full_pass(Some(RED), None), [draw(pipes[1], vb, 6)]), "draw")
+  expect(ok_or_panic(dev.is_idle(), "idle"), "a native pass is complete when it returns")
+  expect_pixel(ok_or_panic(dev.read_rgba8(rt), "read"), 8, 8, 255, 255, 0, 255, 1, "the pipeline of begin draws")
+  let bad = PipelineDesc::{ ..desc, vertex_layout: VertexBufferLayout::{ stride: 18, attrs: desc.vertex_layout.attrs } }
+  expect_batch_error(dev.begin_pipelines_with([(desc, opts), (bad, opts)]), 1, false, "a bad descriptor is refused at once")
+  dev.destroy_pipeline(pipes[0])
+  expect_invalid_handle(dev.pipeline_ready(pipes[0]), "status of a destroyed pipeline")
+  dev.close()
+  expect_invalid_handle(dev.pipeline_ready(pipes[1]), "status after close")
+  expect_invalid_handle(dev.is_idle(), "idle after close")
+  expect_invalid_handle(dev.begin_pipelines_with([(desc, opts)]), "begin after close")
+}
+
 fn frame_err(r : Result[Int64, GpuError]) -> String {
   match r {
     Ok(t) => panic("expected a refusal, got " + t.to_string())

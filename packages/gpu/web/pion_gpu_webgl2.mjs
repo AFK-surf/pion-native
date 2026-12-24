@@ -853,6 +853,34 @@ export function attachGpuBridge(rt, opts = {}) {
     return E_IO;
   }
 
+  // What one WebGL2 context has open: devices may share it.
+  //   ext    KHR_parallel_shader_compile, whose COMPLETION_STATUS_KHR never waits for the compiler
+  //   dirty  commands were sent since `fence`
+  //   fence  a sync object the GPU process has not passed yet
+  //   rtOk   attachment formats known to make a complete framebuffer
+  const PIPE_COMPILING = 1;
+  const ctxStates = new WeakMap();
+  function ctxState(gl) {
+    let st = ctxStates.get(gl);
+    if (!st) {
+      st = { ext: gl.getExtension("KHR_parallel_shader_compile"), dirty: false, fence: null, rtOk: new Set() };
+      ctxStates.set(gl, st);
+    }
+    return st;
+  }
+
+  // `gl.getError` waits until the GPU process has run everything sent before it, the first draw's shader
+  // translation too. Calls that only send commands leave it to the next one that waits anyway (a read) or knows
+  // that nothing is left to wait for (`pion_gpu_device_idle`): the error is reported there.
+  function sent(gl, errPtr, what) {
+    if (gl.isContextLost()) {
+      setErr(errPtr, `WebGL2 context lost in ${what}`);
+      return E_DEVICE_LOST;
+    }
+    ctxState(gl).dirty = true;
+    return PION_GPU_OK;
+  }
+
   function maxSamplesFor(gl, internalFmt) {
     try {
       const arr = gl.getInternalformatParameter(gl.RENDERBUFFER, internalFmt, gl.SAMPLES);
@@ -946,6 +974,7 @@ export function attachGpuBridge(rt, opts = {}) {
   let sharedExtCBF = false;
 
   function initGlCaps(gl) {
+    ctxState(gl); // (its extension is asked for before the first compile)
     const extCBF = gl.getExtension("EXT_color_buffer_float");
     const extCBHF = gl.getExtension("EXT_color_buffer_half_float");
     gl.getExtension("OES_texture_float_linear");
@@ -981,6 +1010,8 @@ export function attachGpuBridge(rt, opts = {}) {
       return { gl, shared: false, extCBF, caps };
     }
     if (sharedGl && !sharedGl.isContextLost()) {
+      // (an error of a device closed before is not this one's)
+      drainGlErrors(sharedGl);
       return { gl: sharedGl, shared: true, extCBF: sharedExtCBF, caps: sharedCaps };
     }
     sharedGl = null;
@@ -1052,8 +1083,10 @@ export function attachGpuBridge(rt, opts = {}) {
         if (alive) {
           if (obj.vao) gl.deleteVertexArray(obj.vao);
           if (obj.prog) gl.deleteProgram(obj.prog);
+          if (obj.vs) gl.deleteShader(obj.vs);
+          if (obj.fs) gl.deleteShader(obj.fs);
         }
-        obj.vao = obj.prog = null;
+        obj.vao = obj.prog = obj.vs = obj.fs = null;
         break;
     }
   }
@@ -1089,21 +1122,16 @@ export function attachGpuBridge(rt, opts = {}) {
   }
 
   // ---- Pipeline compilation ----
-  function compileShader(gl, kind, src, what, errPtr) {
+  // In two steps, so that many compile at once and nobody has to wait: `submitPipeline` sends the shaders and the
+  // link and asks nothing; `finishPipeline` reads the result, which waits for the compiler unless
+  // `pipelineCompiled` said it is there. Asking for a status between two compiles would run them one by one.
+  function sendShader(gl, kind, src) {
     const sh = gl.createShader(kind);
-    if (!sh) {
-      setErr(errPtr, `${what}: gl.createShader failed`);
-      return { sh: null, rc: E_SHADER_COMPILE };
+    if (sh) {
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
     }
-    gl.shaderSource(sh, src);
-    gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-      const log = gl.getShaderInfoLog(sh) || "";
-      setErr(errPtr, `${what}: ${log}`);
-      gl.deleteShader(sh);
-      return { sh: null, rc: E_SHADER_COMPILE };
-    }
-    return { sh, rc: PION_GPU_OK };
+    return sh;
   }
 
   function checkPipelineMeta(dev, pd, errPtr) {
@@ -1116,48 +1144,111 @@ export function attachGpuBridge(rt, opts = {}) {
     return PION_GPU_OK;
   }
 
-  function buildGlPipeline(dev, pd, errPtr) {
+  function submitPipeline(dev, pd) {
     const gl = dev.gl;
-    if (gl.isContextLost()) {
-      setErr(errPtr, "WebGL2 context lost");
-      return { rc: E_DEVICE_LOST };
-    }
+    if (gl.isContextLost()) return { rc: E_DEVICE_LOST, msg: "WebGL2 context lost" };
     if (!pd.glsl_vertex || !pd.glsl_fragment) {
-      setErr(errPtr, "the webgl2 backend needs glsl_vertex and glsl_fragment");
-      return { rc: E_SHADER_COMPILE };
+      return { rc: E_SHADER_COMPILE, msg: "the webgl2 backend needs glsl_vertex and glsl_fragment" };
     }
     const wv = wrapVertex(pd.glsl_vertex);
-    if (wv.err) {
-      setErr(errPtr, wv.err);
-      return { rc: E_SHADER_COMPILE };
-    }
-    const vsRes = compileShader(gl, gl.VERTEX_SHADER, wv.src, "vertex shader", errPtr);
-    if (!vsRes.sh) return { rc: vsRes.rc };
-
+    if (wv.err) return { rc: E_SHADER_COMPILE, msg: wv.err };
     const wf = wrapFragment(pd.glsl_fragment);
-    if (wf.err) {
-      gl.deleteShader(vsRes.sh);
-      setErr(errPtr, wf.err);
-      return { rc: E_SHADER_COMPILE };
-    }
-    const fsRes = compileShader(gl, gl.FRAGMENT_SHADER, wf.src, "fragment shader", errPtr);
-    if (!fsRes.sh) {
-      gl.deleteShader(vsRes.sh);
-      return { rc: fsRes.rc };
-    }
+    if (wf.err) return { rc: E_SHADER_COMPILE, msg: wf.err };
 
+    const vs = sendShader(gl, gl.VERTEX_SHADER, wv.src);
+    const fs = sendShader(gl, gl.FRAGMENT_SHADER, wf.src);
     const prog = gl.createProgram();
-    gl.attachShader(prog, vsRes.sh);
-    gl.attachShader(prog, fsRes.sh);
-    gl.linkProgram(prog);
-    gl.deleteShader(vsRes.sh);
-    gl.deleteShader(fsRes.sh);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      const log = gl.getProgramInfoLog(prog) || "";
-      setErr(errPtr, `link: ${log}`);
-      gl.deleteProgram(prog);
-      return { rc: E_PIPELINE_LINK };
+    if (!vs || !fs || !prog) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      if (prog) gl.deleteProgram(prog);
+      return { rc: E_SHADER_COMPILE, msg: "gl.createShader or gl.createProgram failed" };
     }
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+
+    const streamUsed = new Array(pd.n_streams).fill(false);
+    for (let i = 0; i < pd.attrs.length; i++) {
+      streamUsed[pd.attrs[i].slot] = true;
+    }
+    const pipe = {
+      prog,
+      vs,
+      fs,
+      pd, // until finished
+      rc: PIPE_COMPILING,
+      msg: "",
+      asked: false,
+      vao: null,
+      color_format: pd.color_format,
+      has_depth: pd.has_depth,
+      sample_count: pd.sample_count,
+      n_streams: pd.n_streams,
+      stream_stride: pd.stream_stride.slice(),
+      stream_step: pd.stream_step.slice(),
+      stream_used: streamUsed,
+      attrs: pd.attrs.map((a) => ({ ...a })),
+      ub_slots: pd.uniform_blocks.map((u) => u.slot),
+      ub_min: null,
+      tb_tex: null,
+      tb_samp: null,
+      mode: pd.topology === TOPO_LINES ? gl.LINES : pd.topology === TOPO_POINTS ? gl.POINTS : gl.TRIANGLES,
+      cull_mode: pd.cull_mode,
+      front_face: pd.front_face,
+      depth_test: pd.depth_test,
+      depth_write: pd.depth_write,
+      depth_compare: pd.depth_compare,
+      blend_enabled: pd.blend_enabled,
+      src_rgb: pd.src_rgb,
+      dst_rgb: pd.dst_rgb,
+      op_rgb: pd.op_rgb,
+      src_alpha: pd.src_alpha,
+      dst_alpha: pd.dst_alpha,
+      op_alpha: pd.op_alpha,
+      polygon_offset: pd.polygon_offset,
+      offset_factor: pd.offset_factor,
+      offset_units: pd.offset_units,
+    };
+    return { rc: PION_GPU_OK, pipe };
+  }
+
+  // Whether `finishPipeline` would not wait. Without the extension nobody can tell: the first ask says no, so that
+  // the page gets a turn while the compiler works, and the next one goes on to wait.
+  function pipelineCompiled(gl, pipe) {
+    if (pipe.rc !== PIPE_COMPILING || gl.isContextLost()) return true;
+    const ext = ctxState(gl).ext;
+    if (ext) return Boolean(gl.getProgramParameter(pipe.prog, ext.COMPLETION_STATUS_KHR));
+    const asked = pipe.asked;
+    pipe.asked = true;
+    return asked;
+  }
+
+  // Reads the compiled program (once; the result, a failure too, is kept in `pipe.rc`).
+  function finishPipeline(dev, pipe) {
+    if (pipe.rc !== PIPE_COMPILING) return pipe.rc;
+    const gl = dev.gl;
+    const { prog, vs, fs, pd } = pipe;
+    const failed = (rc, msg) => {
+      pipe.rc = rc;
+      pipe.msg = msg;
+      pipe.pd = null;
+      freeObj(dev, K_PIPELINE, pipe);
+      return rc;
+    };
+    if (gl.isContextLost()) return failed(E_DEVICE_LOST, "WebGL2 context lost");
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      if (gl.isContextLost()) return failed(E_DEVICE_LOST, "WebGL2 context lost");
+      for (const [sh, what] of [[vs, "vertex shader"], [fs, "fragment shader"]]) {
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          return failed(E_SHADER_COMPILE, `${what}: ${gl.getShaderInfoLog(sh) || ""}`);
+        }
+      }
+      return failed(E_PIPELINE_LINK, `link: ${gl.getProgramInfoLog(prog) || ""}`);
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    pipe.vs = pipe.fs = null;
 
     const ubMin = new Array(MAX_BINDING_SLOT + 1).fill(0);
     for (let i = 0; i < pd.uniform_blocks.length; i++) {
@@ -1184,52 +1275,13 @@ export function attachGpuBridge(rt, opts = {}) {
     }
     gl.useProgram(null);
 
-    const vao = gl.createVertexArray();
-    const rc = glStatus(gl, errPtr, "pipeline");
-    if (rc !== PION_GPU_OK) {
-      if (vao) gl.deleteVertexArray(vao);
-      gl.deleteProgram(prog);
-      return { rc };
-    }
-
-    const streamUsed = new Array(pd.n_streams).fill(false);
-    for (let i = 0; i < pd.attrs.length; i++) {
-      streamUsed[pd.attrs[i].slot] = true;
-    }
-
-    const pipe = {
-      prog,
-      vao,
-      color_format: pd.color_format,
-      has_depth: pd.has_depth,
-      sample_count: pd.sample_count,
-      n_streams: pd.n_streams,
-      stream_stride: pd.stream_stride.slice(),
-      stream_step: pd.stream_step.slice(),
-      stream_used: streamUsed,
-      attrs: pd.attrs.map((a) => ({ ...a })),
-      ub_slots: pd.uniform_blocks.map((u) => u.slot),
-      ub_min: ubMin,
-      tb_tex: tbTex,
-      tb_samp: tbSamp,
-      mode: pd.topology === TOPO_LINES ? gl.LINES : pd.topology === TOPO_POINTS ? gl.POINTS : gl.TRIANGLES,
-      cull_mode: pd.cull_mode,
-      front_face: pd.front_face,
-      depth_test: pd.depth_test,
-      depth_write: pd.depth_write,
-      depth_compare: pd.depth_compare,
-      blend_enabled: pd.blend_enabled,
-      src_rgb: pd.src_rgb,
-      dst_rgb: pd.dst_rgb,
-      op_rgb: pd.op_rgb,
-      src_alpha: pd.src_alpha,
-      dst_alpha: pd.dst_alpha,
-      op_alpha: pd.op_alpha,
-      polygon_offset: pd.polygon_offset,
-      offset_factor: pd.offset_factor,
-      offset_units: pd.offset_units,
-    };
-    return { rc: PION_GPU_OK, pipe };
+    pipe.ub_min = ubMin;
+    pipe.tb_tex = tbTex;
+    pipe.tb_samp = tbSamp;
+    pipe.vao = gl.createVertexArray();
+    pipe.pd = null;
+    pipe.rc = PION_GPU_OK;
+    return PION_GPU_OK;
   }
 
   function applyPipeline(gl, p) {
@@ -1269,6 +1321,126 @@ export function attachGpuBridge(rt, opts = {}) {
     } else {
       gl.disable(gl.BLEND);
     }
+  }
+
+  // `wait`: read every result before returning (`pion_gpu_pipelines_new`), or leave that to
+  // `pion_gpu_pipeline_status` (`pion_gpu_pipelines_begin`).
+  function createPipelines(devH, descsPtr, lenBig, outPtr, capBig, failedIndexPtr, errPtr, wait) {
+    const fp = pNum(failedIndexPtr);
+    const setFailed = (idx) => {
+      if (fp) {
+        sync();
+        dv.setInt32(fp, idx | 0, true);
+      }
+    };
+    setFailed(-1);
+
+    const dp = pNum(descsPtr);
+    const len = Number(lenBig);
+    const op = pNum(outPtr);
+    const cap = Number(capBig);
+    if (!dp || len < 4 || len > MAX_BATCH_BYTES) {
+      return fail(errPtr, E_INVALID_ARGUMENT, "malformed pipeline batch");
+    }
+    sync();
+    const bytes = u8.slice(dp, dp + len);
+    const bdv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const count = bdv.getUint32(0, true);
+    if (count > MAX_BATCH_PIPELINES) {
+      return fail(errPtr, E_INVALID_ARGUMENT, "too many pipelines in one batch (at most 256)");
+    }
+    if (count > 0 && (!op || cap < count)) {
+      return fail(errPtr, E_INVALID_ARGUMENT, "pipeline batch output too small");
+    }
+
+    const offs = new Array(count);
+    const dlens = new Array(count);
+    let pos = 4;
+    for (let i = 0; i < count; i++) {
+      if (len - pos < 4) return fail(errPtr, E_INVALID_ARGUMENT, "malformed pipeline batch");
+      const n = bdv.getUint32(pos, true);
+      pos += 4;
+      if (n <= 0 || n > MAX_DESC_BYTES || len - pos < n) {
+        return fail(errPtr, E_INVALID_ARGUMENT, "malformed pipeline batch");
+      }
+      offs[i] = pos;
+      dlens[i] = n;
+      pos += n;
+    }
+    if (pos !== len) return fail(errPtr, E_INVALID_ARGUMENT, "malformed pipeline batch");
+
+    if (count === 0) {
+      const di = lookup(devH, K_DEVICE, -1);
+      return di < 0 ? E_INVALID_HANDLE : 0;
+    }
+
+    const pds = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const parsed = parsePipeline(bytes.subarray(offs[i], offs[i] + dlens[i]));
+      if (parsed.rc !== PION_GPU_OK) {
+        setFailed(i);
+        return fail(errPtr, parsed.rc, `pipeline ${i}: ${parsed.msg || "failed"}`);
+      }
+      pds[i] = parsed.pd;
+    }
+
+    const di = lookup(devH, K_DEVICE, -1);
+    if (di < 0) return E_INVALID_HANDLE;
+    const dev = slots[di].obj;
+
+    for (let i = 0; i < count; i++) {
+      let localMsg = null;
+      const fakeErr = (msg) => { localMsg = msg; };
+      if (isFloatFmt(pds[i].color_format) && (!dev.caps.float_targets || (pds[i].sample_count > 1 && !dev.caps.float_msaa))) {
+        fakeErr("float render targets are not supported by this device");
+        setFailed(i);
+        return fail(errPtr, E_UNSUPPORTED, `pipeline ${i}: ${localMsg}`);
+      }
+      if (pds[i].color_format === FMT_BGRA8_UNORM && !dev.caps.bgra8_targets) {
+        fakeErr("Bgra8Unorm pipelines are not supported by this device");
+        setFailed(i);
+        return fail(errPtr, E_UNSUPPORTED, `pipeline ${i}: ${localMsg}`);
+      }
+    }
+
+    // Every pipeline is sent before any result is asked for.
+    const built = [];
+    let failed = null;
+    for (let i = 0; i < count && !failed; i++) {
+      const res = submitPipeline(dev, pds[i]);
+      if (res.rc === PION_GPU_OK) {
+        built.push(res.pipe);
+      } else {
+        failed = { i, rc: res.rc, msg: res.msg };
+      }
+    }
+    if (!failed) dev.gl.flush();
+    for (let i = 0; wait && i < count && !failed; i++) {
+      if (finishPipeline(dev, built[i]) !== PION_GPU_OK) {
+        failed = { i, rc: built[i].rc, msg: built[i].msg };
+      }
+    }
+    if (failed) {
+      for (let j = built.length - 1; j >= 0; j--) {
+        freeObj(dev, K_PIPELINE, built[j]);
+      }
+      setFailed(failed.i);
+      return fail(errPtr, failed.rc, `pipeline ${failed.i}: ${failed.msg || "failed"}`);
+    }
+
+    if (availSlots() < count) {
+      for (let j = built.length - 1; j >= 0; j--) {
+        freeObj(dev, K_PIPELINE, built[j]);
+      }
+      return fail(errPtr, E_OUT_OF_MEMORY, "too many live GPU objects");
+    }
+
+    sync();
+    for (let i = 0; i < count; i++) {
+      const h = allocSlot(K_PIPELINE, built[i], di);
+      dv.setBigInt64(op + i * 8, h, true);
+    }
+    return count;
   }
 
   // ---- Exported pion_gpu_* symbols ----
@@ -1361,7 +1533,7 @@ export function attachGpuBridge(rt, opts = {}) {
       gl.bindBuffer(target, glBuf);
       gl.bufferData(target, copy, usage === BUF_UNIFORM ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
       gl.bindBuffer(target, null);
-      const rc = glStatus(gl, errPtr, "glBufferData");
+      const rc = sent(gl, errPtr, "glBufferData");
       if (rc !== PION_GPU_OK) {
         if (glBuf) gl.deleteBuffer(glBuf);
         return BigInt(rc);
@@ -1409,7 +1581,7 @@ export function attachGpuBridge(rt, opts = {}) {
       gl.bindBuffer(target, b.glBuf);
       gl.bufferSubData(target, offset, copy);
       gl.bindBuffer(target, null);
-      const rc = glStatus(gl, errPtr, "glBufferSubData");
+      const rc = sent(gl, errPtr, "glBufferSubData");
       if (rc === PION_GPU_OK && isz) {
         b.shadow.set(copy, offset);
         b.maxIndex = maxIndexOf(b.shadow, isz, 0, b.size / isz);
@@ -1473,10 +1645,11 @@ export function attachGpuBridge(rt, opts = {}) {
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, info.f, info.type, uploadView);
       }
-      let rc = glStatus(gl, errPtr, "texture upload");
+      let rc = sent(gl, errPtr, "texture upload");
       if (rc === PION_GPU_OK && mipmaps) {
         gl.generateMipmap(gl.TEXTURE_2D);
-        const e = gl.getError();
+        // (only a float format may be refused here)
+        const e = isFloatFmt(fmt) ? gl.getError() : gl.NO_ERROR;
         if (e !== gl.NO_ERROR) {
           drainGlErrors(gl);
           if (e === gl.OUT_OF_MEMORY) {
@@ -1525,9 +1698,9 @@ export function attachGpuBridge(rt, opts = {}) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, t.glTex);
       gl.generateMipmap(gl.TEXTURE_2D);
-      const e = gl.getError();
+      const e = isFloatFmt(t.fmt) ? gl.getError() : gl.NO_ERROR;
       gl.bindTexture(gl.TEXTURE_2D, null);
-      if (e === gl.NO_ERROR) return PION_GPU_OK;
+      if (e === gl.NO_ERROR) return sent(gl, errPtr, "generateMipmap");
       drainGlErrors(gl);
       if (e === gl.OUT_OF_MEMORY) return E_OUT_OF_MEMORY;
       return fail(errPtr, E_UNSUPPORTED, "mipmap generation is not supported for this format on this device");
@@ -1674,7 +1847,11 @@ export function attachGpuBridge(rt, opts = {}) {
         gl.bindTexture(gl.TEXTURE_2D, null);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, depthAttachmentGl(gl, depthFmt), gl.TEXTURE_2D, rt.depth.glTex, 0);
       }
-      let ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      // Completeness follows from the attachment formats: asked (which waits) once for each combination.
+      const st = ctxState(gl);
+      const rtKey = `${colorFmt}:${depthFmt}:${samples}`;
+      const known = st.rtOk.has(rtKey);
+      let ok = known || gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
       if (samples > 1) {
         rt.msaaColor = gl.createRenderbuffer();
         gl.bindRenderbuffer(gl.RENDERBUFFER, rt.msaaColor);
@@ -1693,12 +1870,12 @@ export function attachGpuBridge(rt, opts = {}) {
             rt.msaaDepth
           );
         }
-        ok = ok && gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        ok = ok && (known || gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE);
       }
       gl.bindRenderbuffer(gl.RENDERBUFFER, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-      let rc = glStatus(gl, errPtr, "render target");
+      let rc = known ? sent(gl, errPtr, "render target") : glStatus(gl, errPtr, "render target");
       if (rc === PION_GPU_OK && !ok) {
         setErr(errPtr, "render target configuration is not supported by this device");
         rc = E_UNSUPPORTED;
@@ -1707,6 +1884,8 @@ export function attachGpuBridge(rt, opts = {}) {
         freeObj(dev, K_RT, rt);
         return BigInt(rc);
       }
+
+      st.rtOk.add(rtKey);
 
       // Clear target to transparent black (depth 1).
       const clearMask =
@@ -1822,8 +2001,9 @@ export function attachGpuBridge(rt, opts = {}) {
       const mrc = checkPipelineMeta(dev, parsed.pd, errPtr);
       if (mrc !== PION_GPU_OK) return BigInt(mrc);
 
-      const built = buildGlPipeline(dev, parsed.pd, errPtr);
-      if (built.rc !== PION_GPU_OK) return BigInt(built.rc);
+      const built = submitPipeline(dev, parsed.pd);
+      if (built.rc !== PION_GPU_OK) return fail64(errPtr, built.rc, built.msg);
+      if (finishPipeline(dev, built.pipe) !== PION_GPU_OK) return fail64(errPtr, built.pipe.rc, built.pipe.msg);
 
       const h = allocSlot(K_PIPELINE, built.pipe, di);
       if (h < 0n) {
@@ -1834,123 +2014,44 @@ export function attachGpuBridge(rt, opts = {}) {
     },
 
     pion_gpu_pipelines_new(devH, descsPtr, lenBig, outPtr, capBig, failedIndexPtr, errPtr) {
-      const fp = pNum(failedIndexPtr);
-      const setFailed = (idx) => {
-        if (fp) {
-          sync();
-          dv.setInt32(fp, idx | 0, true);
-        }
-      };
-      setFailed(-1);
+      return createPipelines(devH, descsPtr, lenBig, outPtr, capBig, failedIndexPtr, errPtr, true);
+    },
 
-      const dp = pNum(descsPtr);
-      const len = Number(lenBig);
-      const op = pNum(outPtr);
-      const cap = Number(capBig);
-      if (!dp || len < 4 || len > MAX_BATCH_BYTES) {
-        return fail(errPtr, E_INVALID_ARGUMENT, "malformed pipeline batch");
-      }
-      sync();
-      const bytes = u8.slice(dp, dp + len);
-      const bdv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const count = bdv.getUint32(0, true);
-      if (count > MAX_BATCH_PIPELINES) {
-        return fail(errPtr, E_INVALID_ARGUMENT, "too many pipelines in one batch (at most 256)");
-      }
-      if (count > 0 && (!op || cap < count)) {
-        return fail(errPtr, E_INVALID_ARGUMENT, "pipeline batch output too small");
-      }
+    pion_gpu_pipelines_begin(devH, descsPtr, lenBig, outPtr, capBig, failedIndexPtr, errPtr) {
+      return createPipelines(devH, descsPtr, lenBig, outPtr, capBig, failedIndexPtr, errPtr, false);
+    },
 
-      const offs = new Array(count);
-      const dlens = new Array(count);
-      let pos = 4;
-      for (let i = 0; i < count; i++) {
-        if (len - pos < 4) return fail(errPtr, E_INVALID_ARGUMENT, "malformed pipeline batch");
-        const n = bdv.getUint32(pos, true);
-        pos += 4;
-        if (n <= 0 || n > MAX_DESC_BYTES || len - pos < n) {
-          return fail(errPtr, E_INVALID_ARGUMENT, "malformed pipeline batch");
-        }
-        offs[i] = pos;
-        dlens[i] = n;
-        pos += n;
-      }
-      if (pos !== len) return fail(errPtr, E_INVALID_ARGUMENT, "malformed pipeline batch");
+    pion_gpu_pipeline_status(devH, pipeH, errPtr) {
+      const di = lookup(devH, K_DEVICE, -1);
+      const pi = di >= 0 ? lookup(pipeH, K_PIPELINE, di) : -1;
+      if (pi < 0) return E_INVALID_HANDLE;
+      const dev = slots[di].obj;
+      const pipe = slots[pi].obj;
+      if (!pipelineCompiled(dev.gl, pipe)) return 0;
+      const rc = finishPipeline(dev, pipe);
+      return rc === PION_GPU_OK ? 1 : fail(errPtr, rc, pipe.msg);
+    },
 
-      if (count === 0) {
-        const di = lookup(devH, K_DEVICE, -1);
-        return di < 0 ? E_INVALID_HANDLE : 0;
-      }
-
-      const pds = new Array(count);
-      for (let i = 0; i < count; i++) {
-        const parsed = parsePipeline(bytes.subarray(offs[i], offs[i] + dlens[i]));
-        if (parsed.rc !== PION_GPU_OK) {
-          setFailed(i);
-          return fail(errPtr, parsed.rc, `pipeline ${i}: ${parsed.msg || "failed"}`);
-        }
-        pds[i] = parsed.pd;
-      }
-
+    pion_gpu_device_idle(devH, errPtr) {
       const di = lookup(devH, K_DEVICE, -1);
       if (di < 0) return E_INVALID_HANDLE;
-      const dev = slots[di].obj;
-
-      for (let i = 0; i < count; i++) {
-        let localMsg = null;
-        const fakeErr = (msg) => { localMsg = msg; };
-        if (isFloatFmt(pds[i].color_format) && (!dev.caps.float_targets || (pds[i].sample_count > 1 && !dev.caps.float_msaa))) {
-          fakeErr("float render targets are not supported by this device");
-          setFailed(i);
-          return fail(errPtr, E_UNSUPPORTED, `pipeline ${i}: ${localMsg}`);
-        }
-        if (pds[i].color_format === FMT_BGRA8_UNORM && !dev.caps.bgra8_targets) {
-          fakeErr("Bgra8Unorm pipelines are not supported by this device");
-          setFailed(i);
-          return fail(errPtr, E_UNSUPPORTED, `pipeline ${i}: ${localMsg}`);
+      const gl = slots[di].obj.gl;
+      if (gl.isContextLost()) return fail(errPtr, E_DEVICE_LOST, "WebGL2 context lost");
+      const st = ctxState(gl);
+      if (st.fence) {
+        if (gl.getSyncParameter(st.fence, gl.SYNC_STATUS) !== gl.SIGNALED) return 0;
+        gl.deleteSync(st.fence);
+        st.fence = null;
+        if (!st.dirty) {
+          const rc = glStatus(gl, errPtr, "commands sent before");
+          return rc === PION_GPU_OK ? 1 : rc;
         }
       }
-
-      const built = [];
-      for (let i = 0; i < count; i++) {
-        // Capture per-pipeline error in a temporary cell so we can prefix with `pipeline <i>: `.
-        const tmpCell = rt.imports.pion_rt.pion_ptr_alloc(8n);
-        const res = buildGlPipeline(dev, pds[i], tmpCell);
-        sync();
-        const errCstr = dv.getBigInt64(pNum(tmpCell), true);
-        let msg = "";
-        if (errCstr !== 0n) {
-          let p = pNum(errCstr);
-          let e = p;
-          while (u8[e]) e++;
-          msg = utf8Dec.decode(u8.subarray(p, e));
-          rt.freePtr(errCstr);
-        }
-        rt.freePtr(tmpCell);
-        if (res.rc !== PION_GPU_OK) {
-          for (let j = built.length - 1; j >= 0; j--) {
-            freeObj(dev, K_PIPELINE, built[j]);
-          }
-          setFailed(i);
-          const body = msg || (res.rc === E_OUT_OF_MEMORY ? "out of memory" : "failed");
-          return fail(errPtr, res.rc, `pipeline ${i}: ${body}`);
-        }
-        built.push(res.pipe);
-      }
-
-      if (availSlots() < count) {
-        for (let j = built.length - 1; j >= 0; j--) {
-          freeObj(dev, K_PIPELINE, built[j]);
-        }
-        return fail(errPtr, E_OUT_OF_MEMORY, "too many live GPU objects");
-      }
-
-      sync();
-      for (let i = 0; i < count; i++) {
-        const h = allocSlot(K_PIPELINE, built[i], di);
-        dv.setBigInt64(op + i * 8, h, true);
-      }
-      return count;
+      if (!st.dirty) return 1;
+      st.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      st.dirty = false;
+      return st.fence ? 0 : 1;
     },
 
     pion_gpu_pipeline_destroy(devH, pipeH) {
@@ -1983,6 +2084,10 @@ export function attachGpuBridge(rt, opts = {}) {
         const r = raw[i];
         const pi = lookup(r.pipe, K_PIPELINE, di);
         if (pi < 0) return E_INVALID_HANDLE;
+        // (a draw may come before its pipeline was asked for: it waits here)
+        if (finishPipeline(dev, slots[pi].obj) !== PION_GPU_OK) {
+          return fail(errPtr, slots[pi].obj.rc, slots[pi].obj.msg);
+        }
         const vbs = new Array(r.vb.length);
         for (let k = 0; k < r.vb.length; k++) {
           const vbi = lookup(r.vb[k], K_BUFFER, di);
@@ -2292,7 +2397,7 @@ export function attachGpuBridge(rt, opts = {}) {
       }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      return glStatus(gl, errPtr, "render pass");
+      return sent(gl, errPtr, "render pass");
     },
 
     pion_gpu_read_rgba8(devH, rtH, outPtr, capBig, errPtr) {

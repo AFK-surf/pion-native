@@ -227,6 +227,7 @@ jobs:
           set -euo pipefail
           node --check packages/gpu/web/pion_gpu_webgl2.mjs
           node --check packages/gpu/wasm_smoke/run_web.mjs
+          node packages/gpu/web/pion_gpu_webgl2_test.mjs
           WASM_OUT="$RUNNER_TEMP/gpu_wasm_smoke.wasm"
           RT_WEB="$RUNNER_TEMP/pion_wasm_rt_web.mjs"
           "$PIONC" build --target wasm32 -o "$WASM_OUT" packages/gpu/wasm_smoke

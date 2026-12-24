@@ -204,6 +204,22 @@ void pion_gpu_pipeline_destroy(int64_t dev, int64_t pipe);
 int pion_gpu_pipelines_new(int64_t dev, const void *descs, int64_t len, int64_t *out, int64_t cap,
                            int32_t *failed_index, char **err);
 
+/* The three calls for a caller that must not wait for the driver (a web page's one thread).
+ *
+ * `pion_gpu_pipelines_begin` is `pion_gpu_pipelines_new` that may return before the shaders are compiled: only
+ * what the descriptors themselves show is refused here. `pion_gpu_pipeline_status` never waits: 1 once the
+ * pipeline can be drawn with, 0 while it compiles (ask again later), or the status its compile failed with, the
+ * same at every ask. A failed pipeline is still destroyed by its handle. Drawing with one that compiles waits
+ * for it. `pion_gpu_device_idle` never waits either: 1 once the GPU is through with everything sent before the
+ * call that first answered 0, so a read back comes at once; 0 while it is not; a status where the device was
+ * lost or a command sent before failed.
+ *
+ * WebGL2 answers 0. The native backends compile and draw inside the calls: they answer 1 or a status. */
+int pion_gpu_pipelines_begin(int64_t dev, const void *descs, int64_t len, int64_t *out, int64_t cap,
+                             int32_t *failed_index, char **err);
+int pion_gpu_pipeline_status(int64_t dev, int64_t pipe, char **err);
+int pion_gpu_device_idle(int64_t dev, char **err);
+
 /* `pass` is the serialized `RenderPassDesc` followed by its draw calls (`encode_pass`). The
  * pass completes on the GPU before the call returns. */
 int pion_gpu_render_pass(int64_t dev, int64_t rt, const void *pass, int64_t len, char **err);

@@ -1514,6 +1514,32 @@ static void test_messages_and_handles_table(void) {
     CHECK(m != NULL && strstr(m, "os error") != NULL);
     pion_fs_ops_free(m);
     CHECK(pion_fs_ops_monotonic_ns() > 0);
+    // The wall clock counts nanoseconds from the Unix epoch: it agrees with time() to the second.
+    int64_t before = (int64_t)time(NULL);
+    int64_t wall = pion_fs_ops_unix_time_ns();
+    int64_t after = (int64_t)time(NULL);
+    CHECK(wall / 1000000000 >= before - 1 && wall / 1000000000 <= after + 1);
+    CHECK_EQ(pion_fs_ops_test_unix_ns_of_clock(9999), 0); // no such clock
+    static const struct { int64_t sec, nsec, want; } posix[] = {
+        {0, 0, 0}, {0, 1, 1}, {0, 999999999, 999999999}, {1, 0, 1000000000}, {-1, 999999999, -1}, {-1, 0, -1000000000},
+        {9223372036, 854775806, INT64_MAX - 1}, {9223372036, 854775807, INT64_MAX}, {9223372036, 854775808, INT64_MAX},
+        {9223372037, 0, INT64_MAX}, {INT64_MAX, 999999999, INT64_MAX},
+        {-9223372037, 145224193, INT64_MIN + 1}, {-9223372037, 145224192, INT64_MIN}, {-9223372037, 145224191, INT64_MIN},
+        {-9223372038, 999999999, INT64_MIN}, {INT64_MIN, 0, INT64_MIN},
+        {5, -1, 5000000000}, {5, 1000000000, 5999999999}, // not a valid tv_nsec: clamped
+    };
+    for (size_t i = 0; i < sizeof posix / sizeof posix[0]; i++) {
+        CHECK_EQ(pion_fs_ops_test_unix_ns_from_timespec(posix[i].sec, posix[i].nsec), posix[i].want);
+    }
+    const uint64_t epoch = 116444736000000000u, most = 92233720368547758u; // ticks of 100 ns
+    const struct { uint64_t ticks; int64_t want; } windows[] = {
+        {epoch, 0}, {epoch + 1, 100}, {epoch - 1, -100}, {epoch + 17000000000000000u, 1700000000000000000},
+        {epoch + most, INT64_MAX - 7}, {epoch + most + 1, INT64_MAX}, {UINT64_MAX, INT64_MAX},
+        {epoch - most, INT64_MIN + 8}, {epoch - most - 1, INT64_MIN}, {0, INT64_MIN},
+    };
+    for (size_t i = 0; i < sizeof windows / sizeof windows[0]; i++) {
+        CHECK_EQ(pion_fs_ops_test_unix_ns_from_filetime(windows[i].ticks), windows[i].want);
+    }
     // Many handles open at once, all distinct, all closable.
     char d[600], f[700];
     tmpdir(d, sizeof d);

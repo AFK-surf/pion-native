@@ -11,8 +11,10 @@ safe Pion API. The native layer (`native/pion_fs_ops.{h,c}`, C11) talks to the O
 | Advisory locks | `flock(LOCK_EX/LOCK_SH \| LOCK_NB)` | same | `LockFileEx(LOCKFILE_FAIL_IMMEDIATELY)` |
 | Times | `utimensat` (`AT_SYMLINK_NOFOLLOW`) | same | `SetFileTime` + `FILE_FLAG_BACKUP_SEMANTICS` |
 | Random bytes | `getrandom` | `arc4random_buf` | `BCryptGenRandom` |
+| Wall clock | `clock_gettime(CLOCK_REALTIME)` | same | `GetSystemTimePreciseAsFileTime` |
 
 `[link.linux]` links `pthread`, `[link.windows]` links `bcrypt`; nothing else needs a library.
+Windows 8 or later: the package imports `GetSystemTimePreciseAsFileTime`.
 
 ## API
 
@@ -94,6 +96,9 @@ fn publish(root : String, data : Bytes) -> Result[Unit, fs_ops::FsError] {
 - **Locks**: `flock_try_exclusive(nofollow?, create?)`, `flock_try_shared_nofollow` →
   `Option[FileLock]` (`None` while another holder has it); `FileLock::unlock`.
 - `random_bytes` / `random_fill`, `monotonic_ns`.
+- **Wall clock (v0.4.0)**: `unix_time_ns` / `unix_time_ms`, time since the Unix epoch without a
+  `World`. The system can set it back or forward, so time durations with `monotonic_ns`. Times that
+  do not fit `Int64` nanoseconds saturate; 0 means the system could not read its clock.
 
 Paths are `String`s passed byte-for-byte: on POSIX a `String` holding non-UTF-8 bytes (built with
 `StringBuilder::write_byte`) names a non-UTF-8 file, and names read back keep their bytes. Windows

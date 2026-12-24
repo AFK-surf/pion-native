@@ -159,6 +159,8 @@ extern "C" fn pion_fs_ops_watch_poll(handle : Int64, timeout_ms : Int, out_len :
 extern "C" fn pion_fs_ops_watch_wake(handle : Int64) -> Int
 extern "C" fn pion_fs_ops_watch_close(handle : Int64) -> Int
 extern "C" fn pion_fs_ops_monotonic_ns() -> Int64
+
+extern "C" fn pion_fs_ops_unix_time_ns() -> Int64
 extern "C" fn pion_fs_ops_strerror(code : Int, out_len : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_free(ptr : Ptr) -> Unit
 
@@ -1639,4 +1641,17 @@ pub fn FsWatch::close(self : FsWatch) -> Unit {
 /// Monotonic clock in nanoseconds (benchmarks, timeouts).
 pub fn monotonic_ns() -> Int64 {
   pion_fs_ops_monotonic_ns()
+}
+
+/// Wall clock in nanoseconds since the Unix epoch (1970-01-01 UTC). The step is whatever the OS
+/// offers (1 us on Apple, 100 ns on Windows). It can jump either way when the system clock is set:
+/// measure durations and timeouts with `monotonic_ns`. Times outside `Int64` (before 1677-09-21 or
+/// after 2262-04-11) saturate at its limits. Returns 0 when the system cannot read its clock.
+pub fn unix_time_ns() -> Int64 {
+  pion_fs_ops_unix_time_ns()
+}
+
+/// `unix_time_ns` in whole milliseconds; also 0 when the system cannot read its clock.
+pub fn unix_time_ms() -> Int64 {
+  pion_fs_ops_unix_time_ns() / 1000000L
 }

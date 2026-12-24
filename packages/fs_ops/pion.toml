@@ -1,6 +1,6 @@
 [package]
 name = "fs_ops"
-version = "0.3.4"
+version = "0.4.0"
 license = "MIT"
 description = "Cross-platform OS filesystem primitives for Pion: root-confined no-follow I/O, atomic writes, no-replace publish, advisory locks, copy-on-write clones, streaming handles, user and standard directories, environment expansion, writability probes"
 

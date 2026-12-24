@@ -144,6 +144,36 @@ static uint64_t a_fetch_add64(volatile uint64_t *p, uint64_t v) { return __atomi
 static int64_t blocks_512(int64_t bytes) { return bytes <= 0 ? 0 : (bytes - 1) / 512 + 1; }
 #endif
 
+#if !defined(_WIN32) || defined(PION_FS_OPS_TESTING)
+// A Unix time as nanoseconds, saturating at the Int64 limits (1677-09-21 and 2262-04-11).
+static int64_t unix_ns_from_timespec(int64_t sec, int64_t nsec) {
+    // INT64_MAX is 9223372036 s + 854775807 ns, INT64_MIN is -9223372037 s + 145224192 ns.
+    nsec = nsec < 0 ? 0 : nsec > 999999999 ? 999999999 : nsec;
+    if (sec > 9223372036LL || (sec == 9223372036LL && nsec > 854775807)) {
+        return INT64_MAX;
+    }
+    if (sec < -9223372037LL || (sec == -9223372037LL && nsec < 145224192)) {
+        return INT64_MIN;
+    }
+    // Near INT64_MIN the seconds alone do not fit: take one of them from the nanoseconds.
+    return sec < 0 ? (sec + 1) * 1000000000LL + (nsec - 1000000000LL) : sec * 1000000000LL + nsec;
+}
+#endif
+
+#if defined(_WIN32) || defined(PION_FS_OPS_TESTING)
+// FILETIME ticks (100 ns from 1601-01-01) as Unix nanoseconds, saturating at the Int64 limits.
+static int64_t unix_ns_from_filetime(uint64_t ticks) {
+    const uint64_t epoch = 116444736000000000ULL; // 1970-01-01
+    const uint64_t most = (uint64_t)INT64_MAX / 100u;
+    if (ticks >= epoch) {
+        uint64_t d = ticks - epoch;
+        return d > most ? INT64_MAX : (int64_t)d * 100;
+    }
+    uint64_t d = epoch - ticks;
+    return d > most ? INT64_MIN : -((int64_t)d * 100);
+}
+#endif
+
 #ifdef PION_FS_OPS_TESTING
 // Entries this thread's listings described from bulk directory attributes (test builds only).
 static _Thread_local int64_t t_bulk_records = 0;
@@ -2937,6 +2967,20 @@ int64_t pion_fs_ops_monotonic_ns(void) {
 #endif
 }
 
+static int64_t unix_ns_of_clock(clockid_t clock) {
+    struct timespec ts = {0, 0};
+    if (clock_gettime(clock, &ts) != 0) {
+        return 0;
+    }
+    return unix_ns_from_timespec((int64_t)ts.tv_sec, (int64_t)ts.tv_nsec);
+}
+
+int64_t pion_fs_ops_unix_time_ns(void) { return unix_ns_of_clock(CLOCK_REALTIME); }
+
+#ifdef PION_FS_OPS_TESTING
+int64_t pion_fs_ops_test_unix_ns_of_clock(int32_t clock) { return unix_ns_of_clock((clockid_t)clock); }
+#endif
+
 // ---- user directories, environment expansion, writability probe (v0.2.0) ------------------------
 
 // The value of environment variable `name` when it is an absolute path (starts with `/`), else
@@ -5285,6 +5329,12 @@ int64_t pion_fs_ops_monotonic_ns(void) {
     return (q / f) * 1000000000LL + (q % f) * 1000000000LL / f;
 }
 
+int64_t pion_fs_ops_unix_time_ns(void) {
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    return unix_ns_from_filetime(((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime);
+}
+
 // ---- user directories, environment expansion, writability probe (v0.2.0) ------------------------
 
 // Local copies of the Known Folder IDs (no `uuid` import library).
@@ -7481,6 +7531,8 @@ void pion_fs_ops_free(void *ptr) { free(ptr); }
 #ifdef PION_FS_OPS_TESTING
 int64_t pion_fs_ops_test_blocks_512(int64_t bytes) { return blocks_512(bytes); }
 int64_t pion_fs_ops_test_bulk_records(void) { return t_bulk_records; }
+int64_t pion_fs_ops_test_unix_ns_from_timespec(int64_t sec, int64_t nsec) { return unix_ns_from_timespec(sec, nsec); }
+int64_t pion_fs_ops_test_unix_ns_from_filetime(uint64_t ticks) { return unix_ns_from_filetime(ticks); }
 int32_t pion_fs_ops_test_watch_inject_overflow(int64_t handle) {
     pion_fs_ops_slot_t *s = acquire(handle, 1 << KIND_WATCH);
     if (s == NULL) {

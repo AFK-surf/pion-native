@@ -893,7 +893,11 @@ fn write_all_transport_counted(
       let p_opt = if write_timeout_ms > 0 {
         match net::poller_new(w) {
           Ok(p) => {
-            let _ = net::poller_add(w, p, fd, net::EV_WRITE)
+            // Registration failed: this poller would only wait out the whole timeout.
+            if !net::poller_add(w, p, fd, net::EV_WRITE) {
+              net::poller_close(w, p)
+              return (Err(RuntimeError::Network("http write poll error")), 0)
+            }
             Some(p)
           }
           Err(e) => return (Err(RuntimeError::Network(e)), 0)
@@ -1011,7 +1015,10 @@ fn read_chunk_transport(
           Ok(v) => v
           Err(e) => return Err(RuntimeError::Network(e))
         }
-        let _ = net::poller_add(w, p, fd, net::EV_READ)
+        if !net::poller_add(w, p, fd, net::EV_READ) {
+          net::poller_close(w, p)
+          return Err(RuntimeError::Network("http poll error"))
+        }
         let wr = net::poller_wait_result(w, p, read_timeout_ms)
         net::poller_close(w, p)
         match wr {

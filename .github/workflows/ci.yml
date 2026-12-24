@@ -22,6 +22,10 @@ jobs:
     name: Linux x86_64
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     steps:
       - name: Record job start
         run: |
@@ -149,6 +153,13 @@ jobs:
           key: c-suite-passed-v1-${{ runner.os }}-${{ github.run_id }}
           restore-keys: c-suite-passed-v1-${{ runner.os }}-
 
+      - name: Take the C suite passes of the pull request
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/c-passes.sh
+
       - name: Format, check, test, and C sanitizer suite
         run: |
           set -euo pipefail
@@ -184,16 +195,19 @@ jobs:
             exit "$rc"
           fi
 
+          T0=$SECONDS
           (
             "$PIONC" test --json . >"$RUNNER_TEMP/test.json"
             grep -q '"ok":true' "$RUNNER_TEMP/test.json"
             grep -q '"failed":0' "$RUNNER_TEMP/test.json"
+            echo "pionc test: $((SECONDS - T0))s" >&2
           ) 2>"$RUNNER_TEMP/test.err" &
           pid_test=$!
           (
             "$PIONC" run packages/win_ops/e2e/threads &&
               "$PIONC" run packages/tcp/e2e/threads &&
-              "$PIONC" run packages/seep_runtime/e2e/threads
+              "$PIONC" run packages/seep_runtime/e2e/threads &&
+              echo "e2e runs: $((SECONDS - T0))s"
           ) >"$RUNNER_TEMP/threads.log" 2>&1 &
           pid_e2e=$!
           rc=0
@@ -213,6 +227,25 @@ jobs:
         with:
           path: ${{ runner.temp }}/c-suite-passed
           key: ${{ env.C_PASSED_KEY }}
+
+      # For main and for later runs of the pull request (see scripts/c-passes.sh), also when another check failed.
+      # They only save time, so they never fail the job.
+      - name: Pack the C suite passes
+        if: "!cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        run: mkdir -p "$RUNNER_TEMP/c-suite-passed" && tar -cf "$RUNNER_TEMP/passed.tar" -C "$RUNNER_TEMP/c-suite-passed" .
+
+      - name: Keep the C suite passes
+        if: "!cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: c-suite-passed-pr${{ github.event.pull_request.number }}-${{ runner.os }}
+          path: ${{ runner.temp }}/passed.tar
+          retention-days: 7
+          overwrite: true
 
       - name: WebGL2 (wasm32) smoke test in headless Chrome
         run: |
@@ -260,6 +293,10 @@ jobs:
     name: macOS ARM64
     runs-on: macos-15
     timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     steps:
       - name: Record job start
         run: |
@@ -376,6 +413,13 @@ jobs:
           key: c-suite-passed-v1-${{ runner.os }}-${{ github.run_id }}
           restore-keys: c-suite-passed-v1-${{ runner.os }}-
 
+      - name: Take the C suite passes of the pull request
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/c-passes.sh
+
       - name: Format, check, test, and C sanitizer suite
         run: |
           set -euo pipefail
@@ -411,16 +455,19 @@ jobs:
             exit "$rc"
           fi
 
+          T0=$SECONDS
           (
             "$PIONC" test --json . >"$RUNNER_TEMP/test.json"
             grep -q '"ok":true' "$RUNNER_TEMP/test.json"
             grep -q '"failed":0' "$RUNNER_TEMP/test.json"
+            echo "pionc test: $((SECONDS - T0))s" >&2
           ) 2>"$RUNNER_TEMP/test.err" &
           pid_test=$!
           (
             "$PIONC" run packages/win_ops/e2e/threads &&
               "$PIONC" run packages/tcp/e2e/threads &&
-              "$PIONC" run packages/seep_runtime/e2e/threads
+              "$PIONC" run packages/seep_runtime/e2e/threads &&
+              echo "e2e runs: $((SECONDS - T0))s"
           ) >"$RUNNER_TEMP/threads.log" 2>&1 &
           pid_e2e=$!
           rc=0
@@ -440,6 +487,25 @@ jobs:
         with:
           path: ${{ runner.temp }}/c-suite-passed
           key: ${{ env.C_PASSED_KEY }}
+
+      # For main and for later runs of the pull request (see scripts/c-passes.sh), also when another check failed.
+      # They only save time, so they never fail the job.
+      - name: Pack the C suite passes
+        if: "!cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        run: mkdir -p "$RUNNER_TEMP/c-suite-passed" && tar -cf "$RUNNER_TEMP/passed.tar" -C "$RUNNER_TEMP/c-suite-passed" .
+
+      - name: Keep the C suite passes
+        if: "!cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: c-suite-passed-pr${{ github.event.pull_request.number }}-${{ runner.os }}
+          path: ${{ runner.temp }}/passed.tar
+          retention-days: 7
+          overwrite: true
 
       - name: Clean worktree
         run: |

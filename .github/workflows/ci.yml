@@ -193,6 +193,7 @@ jobs:
           pid_test=$!
           (
             "$PIONC" run packages/win_ops/e2e/threads &&
+              "$PIONC" run packages/tcp/e2e/threads &&
               "$PIONC" run packages/seep_runtime/e2e/threads
           ) >"$RUNNER_TEMP/threads.log" 2>&1 &
           pid_e2e=$!
@@ -423,6 +424,7 @@ jobs:
           pid_test=$!
           (
             "$PIONC" run packages/win_ops/e2e/threads &&
+              "$PIONC" run packages/tcp/e2e/threads &&
               "$PIONC" run packages/seep_runtime/e2e/threads
           ) >"$RUNNER_TEMP/threads.log" 2>&1 &
           pid_e2e=$!
@@ -611,6 +613,25 @@ jobs:
             packages/udp/native/pion_udp.c packages/udp/native/pion_udp_test.c -lws2_32 -lpthread -o "$BIN"
           "$BIN" poller
           "$BIN" multicast
+          rm -f "$BIN"
+
+      - name: Build and run tcp C11 test suite
+        run: |
+          set -euo pipefail
+          CC=""
+          for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
+            if [ -x "$cand" ]; then
+              CC="$cand"
+              break
+            fi
+          done
+          if [ -z "$CC" ]; then
+            CC=$(command -v gcc)
+          fi
+          BIN="$RUNNER_TEMP/pion_tcp_test.exe"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -static -DPION_TCP_TESTING \
+            packages/tcp/native/pion_tcp.c packages/tcp/native/pion_tcp_test.c -lws2_32 -lpthread -o "$BIN"
+          "$BIN"
           rm -f "$BIN"
 
       - name: Build netwatch and test multicast flags

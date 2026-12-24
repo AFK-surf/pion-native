@@ -1,0 +1,277 @@
+///| Multi-threaded end-to-end check for `packages/tcp` (tests have no `World`, so this runs as a
+///| program): client threads dial an echo server and get every byte back, other threads close streams
+///| under a poller that waits without a limit, and a thread asleep in a `UdpPoller` and one asleep in a
+///| `TcpPoller` wake each other as fast as they can while both pollers close (the use of both packages
+///| side by side; `tcp` itself does not depend on `udp`). Exits 0 when nothing was lost and nothing hangs.
+///|
+///|   pionc run packages/tcp/e2e/threads
+
+import "tcp"
+import "udp"
+
+let CLIENTS : Int = 4
+let DIALS : Int = 10
+let PAYLOAD : Int = 100000
+let CLOSE_ROUNDS : Int = 50
+let CROSS_ROUNDS : Int = 100
+let STREAM_TOKEN : Int = 7
+
+fn report(world : World, what : String, problem : String, failures : AtomicInt) -> Unit {
+  if problem != "" {
+    io_eprintln(world, what + problem)
+    let _ = failures.fetch_add(1)
+  }
+}
+
+fn serve(world : World, listener : Int, conns : Int) -> Unit {
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<conns {
+      let fd = tcp_accept(world, listener)
+      spawn(sc, fn() -> Unit {
+        while true {
+          let s = tcp_read(world, fd, 16384)
+          if s.length() == 0 || tcp_write(world, fd, s) < 0 {
+            break
+          }
+        }
+        let _ = tcp_close(world, fd)
+      })
+    }
+  })
+}
+
+fn dial(p : tcp::TcpPoller, port : Int) -> Result[tcp::TcpStream, tcp::TcpError] {
+  let d = tcp::TcpDial::start("127.0.0.1", port, 10000, waker=p.waker())?
+  let out : Array[tcp::TcpEvent] = []
+  while true {
+    match d.try_take() {
+      Err(WouldBlock) => {
+        let _ = p.wait_into(out, 10000)?
+      }
+      r => {
+        d.close()
+        return r
+      }
+    }
+  }
+  Err(tcp::TcpError::TimedOut)
+}
+
+// Sends PAYLOAD bytes and checks that the same come back. Returns "" or what went wrong.
+fn echo(port : Int, seed : Int) -> Result[String, tcp::TcpError] {
+  let p = tcp::TcpPoller::new()?
+  let s = dial(p, port)?
+  let data = Bytes::new(PAYLOAD)
+  for i in 0..<PAYLOAD {
+    data[i] = (97 + (i * 7 + i / 251 + seed) % 26).to_byte()
+  }
+  let buf = Bytes::new(8192)
+  let out : Array[tcp::TcpEvent] = []
+  let mut sent = 0
+  let mut got = 0
+  p.add(s, STREAM_TOKEN, tcp::EVENT_READ | tcp::EVENT_WRITE)?
+  while got < PAYLOAD {
+    if p.wait_into(out, 10000)? == 0 {
+      return Ok("nothing for 10 s after " + got.to_string() + " bytes")
+    }
+    while sent < PAYLOAD {
+      let n = s.write_status(data, sent, PAYLOAD - sent)
+      if n == tcp::STATUS_WOULD_BLOCK {
+        break
+      }
+      match tcp::TcpError::from_status(n) {
+        Some(e) => return Err(e)
+        None => sent = sent + n
+      }
+      if sent == PAYLOAD {
+        p.modify(s, tcp::EVENT_READ)?
+      }
+    }
+    while true {
+      match s.try_read_into(buf, 0, 8192) {
+        Err(WouldBlock) => break
+        Err(e) => return Err(e)
+        Ok(n) => {
+          if n == 0 {
+            return Ok("ended after " + got.to_string() + " bytes")
+          }
+          for i in 0..<n {
+            if buf[i] != data[got + i] {
+              return Ok("byte " + (got + i).to_string() + " differs")
+            }
+          }
+          got = got + n
+        }
+      }
+    }
+  }
+  s.close()?
+  p.close()
+  Ok("")
+}
+
+// The owner waits without a limit while another thread closes the stream.
+fn close_round(world : World, port : Int, round : Int) -> Result[String, tcp::TcpError] {
+  let p = tcp::TcpPoller::new()?
+  let s = dial(p, port)?
+  p.add(s, STREAM_TOKEN, if round % 2 == 0 { tcp::EVENT_READ } else { 0 })?
+  let out : Array[tcp::TcpEvent] = []
+  let mut problem = ""
+  scope(world, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let _ = s.close()
+    })
+    let mut waiting = true
+    while waiting {
+      match p.wait_into(out, -1) {
+        Err(e) => {
+          problem = e.message()
+          waiting = false
+        }
+        Ok(_) => {
+          for i in 0..<out.length() {
+            if out[i].events == tcp::EVENT_CLOSED && out[i].token == STREAM_TOKEN {
+              waiting = false
+            } else if out[i].events != tcp::EVENT_WAKE {
+              problem = "events " + out[i].events.to_string()
+              waiting = false
+            }
+          }
+        }
+      }
+    }
+  })
+  p.close()
+  if problem == "" && s.close().is_ok() {
+    problem = "closed twice"
+  }
+  Ok(problem)
+}
+
+// The `udp` side: sleeps in its own poller, answers every wake with a burst of wakes for the other, then
+// closes its poller while the other may still wake it. Returns "" or what went wrong.
+fn udp_side(mine : Channel[udp::UdpWaker], theirs : Channel[tcp::TcpWaker], turns : Int) -> Result[String, udp::UdpError] {
+  let p = udp::UdpPoller::new()?
+  let _ = mine.send(p.waker())
+  let other = match theirs.recv() {
+    Some(w) => w
+    None => return Ok("no waker came")
+  }
+  let out : Array[udp::UdpEvent] = []
+  let mut open = other.wake().is_ok()
+  let mut turn = 0
+  while open && turn < turns {
+    if p.wait_into(out, 10000)? == 0 {
+      return Ok("a wait of 10 s heard nothing")
+    }
+    for _ in 0..<20 {
+      open = other.wake().is_ok()
+    }
+    turn = turn + 1
+  }
+  p.close()
+  let _ = other.wake()
+  Ok("")
+}
+
+// The `tcp` side: sleeps in its own poller, answers every wake with a burst of wakes for the other, then
+// closes its poller while the other may still wake it. Returns "" or what went wrong.
+fn tcp_side(mine : Channel[tcp::TcpWaker], theirs : Channel[udp::UdpWaker], turns : Int) -> Result[String, tcp::TcpError] {
+  let p = tcp::TcpPoller::new()?
+  let _ = mine.send(p.waker())
+  let other = match theirs.recv() {
+    Some(w) => w
+    None => return Ok("no waker came")
+  }
+  let out : Array[tcp::TcpEvent] = []
+  let mut open = other.wake().is_ok()
+  let mut turn = 0
+  while open && turn < turns {
+    if p.wait_into(out, 10000)? == 0 {
+      return Ok("a wait of 10 s heard nothing")
+    }
+    for _ in 0..<20 {
+      open = other.wake().is_ok()
+    }
+    turn = turn + 1
+  }
+  p.close()
+  let _ = other.wake()
+  Ok("")
+}
+
+fn cross_round(world : World, round : Int, failures : AtomicInt) -> Unit {
+  let to_udp : Channel[udp::UdpWaker] = Channel::new(1)
+  let to_tcp : Channel[tcp::TcpWaker] = Channel::new(1)
+  scope(world, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let r = match udp_side(to_udp, to_tcp, 10 + round % 7) {
+        Ok(s) => s
+        Err(e) => e.message()
+      }
+      report(world, "udp side: ", r, failures)
+    })
+    spawn(sc, fn() -> Unit {
+      let r = match tcp_side(to_tcp, to_udp, 10 + round % 5) {
+        Ok(s) => s
+        Err(e) => e.message()
+      }
+      report(world, "tcp side: ", r, failures)
+    })
+  })
+}
+
+pub fn main(world : World) -> Int {
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, listener)
+  if listener < 0 || port <= 0 {
+    io_eprintln(world, "listen")
+    return 1
+  }
+  let failures = AtomicInt::new(0)
+  let done : Channel[Int] = Channel::new(1)
+  scope(world, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      if done.recv_timeout(60000L).is_err() {
+        panic("not done after 60 s")
+      }
+    })
+    spawn(sc, fn() -> Unit { serve(world, listener, CLIENTS * DIALS + CLOSE_ROUNDS) })
+    scope(world, fn(work : Scope) -> Unit {
+      for k in 0..<CLIENTS {
+        spawn(work, fn() -> Unit {
+          for i in 0..<DIALS {
+            let r = match echo(port, k * DIALS + i) {
+              Ok(s) => s
+              Err(e) => e.message()
+            }
+            report(world, "echo: ", r, failures)
+          }
+        })
+      }
+      for round in 0..<CLOSE_ROUNDS {
+        let r = match close_round(world, port, round) {
+          Ok(s) => s
+          Err(e) => e.message()
+        }
+        report(world, "close: ", r, failures)
+      }
+    })
+    for round in 0..<CROSS_ROUNDS {
+      cross_round(world, round, failures)
+    }
+    let _ = done.send(1)
+  })
+  let _ = tcp_close(world, listener)
+  io_println(
+    world,
+    "echo: dials=" + (CLIENTS * DIALS).to_string() + " bytes=" + (CLIENTS * DIALS * PAYLOAD).to_string() +
+    "; close under a wait: rounds=" + CLOSE_ROUNDS.to_string() + "; udp <-> tcp wakes: rounds=" +
+    CROSS_ROUNDS.to_string() + "; failures=" + failures.load().to_string(),
+  )
+  if failures.load() == 0 {
+    0
+  } else {
+    1
+  }
+}

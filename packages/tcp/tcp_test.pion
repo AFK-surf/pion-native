@@ -1,0 +1,279 @@
+// Tests of the Pion API over a plain loopback server (`native/test_server.c`). What needs a resolver that
+// hangs, a full accept queue or other threads is tested in `native/pion_tcp_test.c` and `e2e/threads`.
+
+extern "C" fn pion_tcpio_test_server_open() -> Int64
+extern "C" fn pion_tcpio_test_server_port(fd : Int64) -> Int
+extern "C" fn pion_tcpio_test_server_accept(fd : Int64) -> Int64
+extern "C" fn pion_tcpio_test_server_echo(fd : Int64, len : Int) -> Int
+extern "C" fn pion_tcpio_test_server_close(fd : Int64) -> Unit
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn ok_or_panic[T](r : Result[T, TcpError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn expect_err[T](r : Result[T, TcpError], want : TcpError, what : String) -> Unit {
+  match r {
+    Ok(_) => panic(what + ": expected an error, got Ok")
+    Err(e) => expect(e == want, what + ": got " + e.message())
+  }
+}
+
+// Waits on `p`, which the dial wakes, for the end of the dial.
+fn finish(p : TcpPoller, d : TcpDial) -> Result[TcpStream, TcpError] {
+  let out : Array[TcpEvent] = []
+  while true {
+    match d.try_take() {
+      Err(WouldBlock) => ()
+      r => {
+        d.close()
+        return r
+      }
+    }
+    expect(ok_or_panic(p.wait_into(out, 10000), "wait") > 0, "the dial woke nobody")
+  }
+  Err(TcpError::TimedOut)
+}
+
+struct Pair {
+  server : Int64
+  peer : Int64
+  port : Int
+  stream : TcpStream
+}
+
+fn connect(p : TcpPoller) -> Pair {
+  let server = pion_tcpio_test_server_open()
+  let port = pion_tcpio_test_server_port(server)
+  let d = ok_or_panic(TcpDial::start("127.0.0.1", port, 10000, waker=p.waker()), "dial")
+  let stream = ok_or_panic(finish(p, d), "connect")
+  let peer = pion_tcpio_test_server_accept(server)
+  expect(peer >= 0L, "accept")
+  Pair::{ server, peer, port, stream }
+}
+
+fn Pair::end(self : Pair) -> Unit {
+  let _ = self.stream.close()
+  pion_tcpio_test_server_close(self.peer)
+  pion_tcpio_test_server_close(self.server)
+}
+
+test "a dial wakes its poller and gives a stream that echoes" {
+  let p = ok_or_panic(TcpPoller::new(), "poller")
+  let c = connect(p)
+  let s = c.stream
+  let local = ok_or_panic(s.local_addr(), "local_addr")
+  let peer = ok_or_panic(s.peer_addr(), "peer_addr")
+  expect(peer.to_string() == "127.0.0.1:" + c.port.to_string(), "peer " + peer.to_string())
+  expect(local.ip == IpAddr::V4(0x7F000001L) && local.port > 0, "local " + local.to_string())
+  expect(!ok_or_panic(s.is_local_addr_gone(), "gone"), "the loopback address is there")
+
+  let buf = Bytes::new(16)
+  expect_err(s.try_read_into(buf, 0, 16), TcpError::WouldBlock, "nothing yet")
+  expect(s.read_status(buf, 0, 16) == STATUS_WOULD_BLOCK, "nothing yet")
+  let out : Array[TcpEvent] = []
+  ok_or_panic(p.add(s, 5, EVENT_READ), "add")
+  expect(ok_or_panic(p.wait_into(out, 0), "wait") == 0, "a silent stream is not ready")
+  let msg = "xxhello".to_bytes()
+  expect(ok_or_panic(s.try_write(msg, 2, 5), "write") == 5, "all of it")
+  expect(pion_tcpio_test_server_echo(c.peer, 5) == 1, "echo")
+  expect(ok_or_panic(p.wait_into_us(out, 5000000L), "wait") == 1, "one event")
+  expect(out[0] == TcpEvent::{ token: 5, events: EVENT_READ }, "readable")
+  expect(ok_or_panic(s.try_read_into(buf, 3, 13), "read") == 5, "five bytes")
+  for i in 0..<5 {
+    expect(buf[3 + i] == msg[2 + i], "byte " + i.to_string())
+  }
+  expect(buf[2].to_int() == 0 && buf[8].to_int() == 0, "nothing beside them")
+
+  pion_tcpio_test_server_close(c.peer)
+  expect(ok_or_panic(p.wait_into(out, 5000), "wait") == 1 && out[0].events == EVENT_READ, "the end is ready to be read")
+  expect(ok_or_panic(s.try_read_into(buf, 0, 16), "read") == 0, "end of stream")
+  ok_or_panic(p.modify(s, 0), "silence")
+  ok_or_panic(s.close(), "close")
+  expect(ok_or_panic(p.wait_into(out, 5000), "wait") == 1, "the close is told")
+  expect(out[0] == TcpEvent::{ token: 5, events: EVENT_CLOSED }, "closed")
+  expect_err(s.close(), TcpError::BadHandle, "close twice")
+  expect_err(s.try_read_into(buf, 0, 16), TcpError::BadHandle, "read after close")
+  expect_err(s.try_write(buf, 0, 16), TcpError::BadHandle, "write after close")
+  expect_err(s.local_addr(), TcpError::BadHandle, "local_addr after close")
+  expect_err(s.is_local_addr_gone(), TcpError::BadHandle, "gone after close")
+  pion_tcpio_test_server_close(c.server)
+  p.close()
+}
+
+test "ranges outside the buffer are refused" {
+  let p = ok_or_panic(TcpPoller::new(), "poller")
+  let c = connect(p)
+  let buf = Bytes::new(8)
+  for r in [(0, 0), (0, -1), (-1, 1), (0, 9), (8, 1), (1, 2147483647), (2147483647, 2147483647)] {
+    expect_err(c.stream.try_read_into(buf, r.0, r.1), TcpError::InvalidInput, "read")
+    expect_err(c.stream.try_write(buf, r.0, r.1), TcpError::InvalidInput, "write")
+  }
+  expect(ok_or_panic(c.stream.try_write(buf, 7, 1), "write") == 1, "the last byte")
+  c.end()
+  p.close()
+}
+
+test "a dial that fails says why, and only the stream's first taker gets it" {
+  let p = ok_or_panic(TcpPoller::new(), "poller")
+  let d = ok_or_panic(TcpDial::start("127.0.0.1", 1, 10000, waker=p.waker()), "dial")
+  match finish(p, d) {
+    Err(e) => expect(e.os_code().is_some(), "refused: " + e.message())
+    Ok(_) => panic("connected to a closed port")
+  }
+  expect_err(d.try_take(), TcpError::BadHandle, "a closed dial")
+  d.close()
+
+  let server = pion_tcpio_test_server_open()
+  let again = ok_or_panic(TcpDial::start("localhost", pion_tcpio_test_server_port(server), 10000, waker=p.waker()), "dial")
+  let out : Array[TcpEvent] = []
+  let mut taken = again.try_take()
+  while taken.is_err() {
+    expect_err(taken, TcpError::WouldBlock, "running")
+    let _ = ok_or_panic(p.wait_into(out, 10000), "wait")
+    taken = again.try_take()
+  }
+  expect_err(again.try_take(), TcpError::InvalidInput, "taken once")
+  again.close()
+  let s = ok_or_panic(taken, "stream")
+  expect(ok_or_panic(s.peer_addr(), "peer").ip.is_ipv4(), "the stream outlives its dial")
+  ok_or_panic(s.close(), "close")
+  pion_tcpio_test_server_close(server)
+  p.close()
+}
+
+fn long_name() -> String {
+  let sb = StringBuilder()
+  for _ in 0..<254 {
+    sb.write_string("x")
+  }
+  sb.to_string()
+}
+
+test "bad hosts, ports, limits and wakers start nothing" {
+  let p = ok_or_panic(TcpPoller::new(), "poller")
+  let stale = p.waker()
+  p.close()
+  for host in ["", "a b", "a\u{0}b", "h\u{e9}.example", long_name()] {
+    expect_err(TcpDial::start(host, 1, 1000), TcpError::InvalidInput, "dial")
+    expect_err(DnsLookup::start(host, 1000), TcpError::InvalidInput, "lookup")
+  }
+  for port in [-1, 0, 65536] {
+    expect_err(TcpDial::start("127.0.0.1", port, 1000), TcpError::InvalidInput, "port")
+  }
+  expect_err(TcpDial::start("127.0.0.1", 1, 0), TcpError::InvalidInput, "no time")
+  expect_err(DnsLookup::start("127.0.0.1", -1), TcpError::InvalidInput, "no time")
+  expect_err(TcpDial::start("127.0.0.1", 1, 1000, waker=stale), TcpError::BadHandle, "stale waker")
+}
+
+fn look_up(p : TcpPoller, host : String) -> Array[IpAddr] {
+  let l = ok_or_panic(DnsLookup::start(host, 10000, waker=p.waker()), "lookup")
+  let out : Array[TcpEvent] = []
+  let mut found = l.try_take()
+  while found.is_err() {
+    expect_err(found, TcpError::WouldBlock, host)
+    let _ = ok_or_panic(p.wait_into(out, 10000), "wait")
+    found = l.try_take()
+  }
+  expect(l.try_take().is_ok(), "it can be read again")
+  l.close()
+  l.close()
+  expect_err(l.try_take(), TcpError::BadHandle, "a closed lookup")
+  ok_or_panic(found, host)
+}
+
+test "lookups give IPv4 and IPv6 addresses" {
+  let p = ok_or_panic(TcpPoller::new(), "poller")
+  for c in [
+    ("192.0.2.7", "192.0.2.7"),
+    ("2001:db8::a:1", "2001:db8::a:1"),
+    ("::1", "::1"),
+    ("::ffff:192.0.2.7", "192.0.2.7"),
+    ("2001:db8:0:0:1:0:0:0", "2001:db8:0:0:1::"),
+  ] {
+    let found = look_up(p, c.0)
+    expect(found.length() == 1 && found[0].to_string() == c.1, c.0 + " -> " + found[0].to_string())
+  }
+  let local = look_up(p, "localhost")
+  for i in 0..<local.length() {
+    let text = local[i].to_string()
+    expect(text == "::1" || text.starts_with("127."), "localhost -> " + text)
+  }
+  expect(local.length() > 0, "localhost has an address")
+  p.close()
+}
+
+test "a waker ends the next wait once and dies with its poller" {
+  let p = ok_or_panic(TcpPoller::new(), "poller")
+  let waker = p.waker()
+  let out : Array[TcpEvent] = []
+  ok_or_panic(waker.wake(), "wake")
+  ok_or_panic(p.wake(), "wake")
+  expect(ok_or_panic(p.wait_into(out, -1), "wait") == 1, "one event")
+  expect(out[0] == TcpEvent::{ token: -1, events: EVENT_WAKE }, "wake event")
+  let t0 = monotonic_ns()
+  expect(ok_or_panic(p.wait_into_us(out, 21300L), "idle") == 0 && out.length() == 0, "wakes are merged")
+  expect(monotonic_ns() - t0 >= 21300000L, "never early")
+  expect_err(p.wait_into(out, -2), TcpError::InvalidInput, "timeout")
+  p.close()
+  p.close()
+  expect_err(waker.wake(), TcpError::BadHandle, "stale waker")
+  out.push(TcpEvent::{ token: 5, events: 5 })
+  expect_err(p.wait_into(out, -1), TcpError::BadHandle, "wait on a closed poller")
+  expect(out.length() == 0, "out is cleared on errors too")
+}
+
+test "invalid registrations are refused and change nothing" {
+  let p = ok_or_panic(TcpPoller::new(), "poller")
+  let c = connect(p)
+  let s = c.stream
+  let out : Array[TcpEvent] = []
+  expect_err(p.add(s, -1, EVENT_READ), TcpError::InvalidInput, "negative token")
+  expect_err(p.add(s, 1, EVENT_CLOSED), TcpError::InvalidInput, "unknown interest")
+  expect_err(p.modify(s, EVENT_READ), TcpError::InvalidInput, "not registered")
+  ok_or_panic(p.add(s, 1, EVENT_READ), "add")
+  expect_err(p.add(s, 2, EVENT_WRITE), TcpError::InvalidInput, "registered twice")
+  expect_err(p.modify(s, EVENT_WAKE), TcpError::InvalidInput, "unknown interest")
+  while ok_or_panic(p.wait_into(out, 0), "wait") > 0 {
+    expect(out[0].events == EVENT_WAKE, "only the dial's wake can be left")
+  }
+  ok_or_panic(p.modify(s, EVENT_READ | EVENT_WRITE), "modify")
+  expect(ok_or_panic(p.wait_into(out, 5000), "wait") == 1, "writable")
+  expect(out[0] == TcpEvent::{ token: 1, events: EVENT_WRITE }, "its first token")
+  ok_or_panic(p.remove(s), "remove")
+  ok_or_panic(p.remove(s), "remove twice")
+  expect(ok_or_panic(p.wait(0), "wait").length() == 0, "removed")
+  p.close()
+  expect_err(p.add(s, 1, EVENT_READ), TcpError::BadHandle, "a closed poller")
+  c.end()
+}
+
+test "errors keep their status and have a text" {
+  let all = [
+    TcpError::WouldBlock,
+    TcpError::BadHandle,
+    TcpError::InvalidInput,
+    TcpError::NoMemory,
+    TcpError::TableFull,
+    TcpError::TooManyDials,
+    TcpError::NameNotFound,
+    TcpError::ResolveFailed,
+    TcpError::TimedOut,
+    TcpError::Os(32),
+  ]
+  for i in 0..<all.length() {
+    let e = all[i]
+    expect(TcpError::from_status(e.status()) == Some(e), "status " + e.status().to_string())
+    expect(e.message().length() > 3 && e.message() != "tcp error", "text")
+    expect(e.is_would_block() == (i == 0) && e.os_code().is_some() == (i == all.length() - 1), "kind")
+  }
+  expect(TcpError::from_status(0).is_none(), "0 is no error")
+}

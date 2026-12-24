@@ -157,6 +157,13 @@ fn Host::scan_paths(
   Ok(())
 }
 
+fn still_projected_as_conflict(file : IndexedFile, projection : seep_fs::Projection) -> Bool {
+  for conflict in projection.conflicts {
+    if conflict.version.birth.dot() == file.birth { return true }
+  }
+  false
+}
+
 fn Host::scan_file(
   self : Host, path : String, stat : fs_ops::StatEx, removed : Array[IndexedFile],
   output : Array[seep::SeepEffect],
@@ -204,9 +211,9 @@ fn Host::scan_file(
     batch = Some(seep_fs::put(store, path, base, meta, clock)?)
   }
   guard batch is Some(delta) else { return Err("missing file delta") }
-  // The edited copy becomes an ordinary file while its old projected birth
-  // disappears in the same delta. A peer never has to project both views.
-  if conflict is Some(file) {
+  // Retire the old projected birth atomically with the edit only if it is
+  // still a conflict. A stale local copy can denote the current winner.
+  if conflict is Some(file) && still_projected_as_conflict(file, seep_fs::project(store, file.entity, [])) {
     let retired = seep_fs::delete(store, file.entity, file.birth)?
     let _ = delta.ctx.merge(retired.ctx)
   }
@@ -219,7 +226,9 @@ fn Host::scan_removal(
 ) -> Result[Unit, String] {
   let store = self.engine.snapshot()
   let projection = seep_fs::project(store, file.entity, [])
-  if file.entity != file.path || projection.winner is Some(version) && version.birth.dot() == file.birth {
+  let retire = if file.entity != file.path { still_projected_as_conflict(file, projection) }
+  else { projection.winner is Some(version) && version.birth.dot() == file.birth }
+  if retire {
     let delta = seep_fs::delete(store, file.entity, file.birth)?
     if !delta.ctx.is_empty() {
       return self.deliver(seep::SeepEvent::LocalDelta(delta), [IndexChange::Remove(file.path)], output)

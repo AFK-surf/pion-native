@@ -549,3 +549,56 @@ test "archive rollback keeps a competing file and only records bytes still in tr
     g.close()
   }
 }
+
+test "editing a stale conflict copy keeps the birth promoted by a remote deletion" {
+  let (g, conflict) = two_conflicting_editors()
+  let promoted = require_ok(fs_ops::read_under_nofollow(g.tree(0), conflict), "read original conflict").data
+  let edited = "edit made while the conflict was losing".to_bytes()
+  g.write(0, conflict, edited)
+  require_ok(fs_ops::unlink_under_nofollow(g.tree(1), "shared.txt"), "remove the old winner remotely")
+  g.scan(1)
+  g.settle()
+  g.expect(0, "shared.txt", promoted)
+  g.expect(0, conflict, edited)
+  g.scan(0)
+  g.settle()
+  for node in 0..<2 {
+    g.expect(node, "shared.txt", promoted)
+    g.expect(node, conflict, edited)
+  }
+  g.close()
+}
+
+test "reopening after archiving a promoted conflict retains the winner" {
+  let (g, conflict) = two_conflicting_editors()
+  let host = g.hosts[0]
+  guard host.entries.get(conflict) is Some(copy) && host.entries.get("shared.txt") is Some(old_main) else {
+    panic("missing projection in the local index")
+  }
+  let bytes = require_ok(fs_ops::read_under_nofollow(g.tree(0), conflict), "read old conflict").data
+  let promotion = host_result(seep_fs::delete(host.engine.snapshot(), old_main.entity, old_main.birth))
+  host_result(host.index.commit(promotion, false, []))
+
+  let dest = ".seep-trash/" + g.now.to_string() + "/1/" + conflict
+  let unstarted = ".seep-trash/" + g.now.to_string() + "/2/shared.txt"
+  for pending in [IndexedFile::{..copy, path: dest}, IndexedFile::{..old_main, path: unstarted}] {
+    host_result(host.index.put_file("pending_publication", pending))
+    host_result(host.index.exec("INSERT INTO trash VALUES (?,?)",
+      sqlite::Params::new().push_text(pending.path).push_int64(g.now)))
+  }
+  require_ok(fs_ops::publish_noreplace_under_nofollow(g.tree(0), conflict, dest), "move the archive before closing")
+  host_result(host.close())
+  g.hosts[0] = g.open(0)
+
+  g.expect(0, "shared.txt", bytes)
+  g.expect_missing(0, conflict)
+  let reopened = g.hosts[0]
+  guard seep_fs::project(reopened.engine.snapshot(), "shared.txt", []).winner is Some(winner) &&
+  winner.birth.dot() == copy.birth else { panic("reopen retired the promoted birth") }
+  if reopened.entries.get(conflict).is_some() || host_result(reopened.index.pending()).length() != 0 {
+    panic("reopen left an obsolete projection row")
+  }
+  let phantom = host_result(reopened.index.query("SELECT path FROM trash WHERE path=?", sqlite::Params::new().push_text(unstarted)))
+  if phantom.rows() != 0 { panic("reopen retained a trash entry for an archive that never moved") }
+  g.close()
+}

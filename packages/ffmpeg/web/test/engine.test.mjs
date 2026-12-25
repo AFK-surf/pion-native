@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
@@ -64,6 +64,50 @@ const HLG_AS_AV1 = [
   'm4NP0MKxxZ8DAAA=',
 ];
 
+// Ten moving pictures of 160x90 in HEVC, which are 96 lines high in the stream, in another order than they are shown.
+const IN_HEVC = [
+  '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',
+];
+
 const piped = async (name, ...args) => writeFile(join(dir, name), (await ffmpeg(...args, '-')).stdout);
 
 before(async () => {
@@ -99,6 +143,7 @@ before(async () => {
       .then(() => ffmpeg('-i', at('apart-silent.mp4'), '-f', 'lavfi', '-i', 'sine=d=39.6', '-c:v', 'copy', '-c:a', 'aac', at('apart.mp4'))),
     writeFile(at('hlg.webm'), gunzipSync(Buffer.from(FOUR_IN_HLG.join(''), 'base64'))),
     writeFile(at('hlg-av1.mp4'), gunzipSync(Buffer.from(HLG_AS_AV1.join(''), 'base64'))),
+    writeFile(at('hevc.mp4'), gunzipSync(Buffer.from(IN_HEVC.join(''), 'base64'))),
     writeFile(at('text.mp4'), 'This is no video.\n'.repeat(500)),
   ]);
   server = await serve(0, { '/media/': `${dir}/` });
@@ -199,6 +244,12 @@ let tall;
 const tallFile = () => (tall ??= (async () => {
   await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=2', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'tall-mpeg4.mp4'));
   return exported('tall-mpeg4.mp4', 'tall.mp4', {});
+})());
+
+let fullHd;
+const fullHdFile = () => (fullHd ??= (async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=1920x1080:r=25:d=0.6', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'full-hd-mpeg4.mp4'));
+  return exported('full-hd-mpeg4.mp4', 'full-hd.mp4', {});
 })());
 
 /** Mean difference of two RGB pictures, 0..255. */
@@ -2820,9 +2871,30 @@ test('a film without colours keeps its light, in either range', async () => {
   }
 });
 
+// H.264 and HEVC store both sizes with more lines than are shown, which must not come out.
+test('1920x1080 and HEVC keep their size, their pictures and the order of these', async () => {
+  for (const [name, codec, width, height, count] of [[(await fullHdFile()).path, 'h264', 1920, 1080, 15], [join(dir, 'hevc.mp4'), 'hevc', 160, 90, 10]]) {
+    const pictures = async (path) => (await ffmpeg('-i', path, '-vf', 'scale=out_range=pc,format=rgb24', '-f', 'rawvideo', '-')).stdout;
+    const wanted = await pictures(name);
+    const size = width * height * 3;
+    assert.equal(wanted.length, count * size);
+    for (const by of ['browser', 'ffmpeg']) {
+      const r = await exported(basename(name), `${codec}-again-${by}.mp4`, {}, {}, by);
+      assert.deepEqual([r.video.width, r.video.height, r.video.nb_read_frames], [width, height, `${count}`], `${codec} by ${by}`);
+      if (codec === 'h264' || by === 'ffmpeg') assert.equal(r.decodedBy, by);
+      const found = await pictures(r.path);
+      for (let i = 0; i < count; i++) {
+        const [a, b] = [found, wanted].map((all) => all.subarray(i * size, (i + 1) * size));
+        const last = size - width * 3 * 4;
+        const off = [difference(a, b, 3), difference(a.subarray(last), b.subarray(last), 3)];
+        assert.ok(off[0] < 3 && off[1] < 3, `${codec} by ${by}, picture ${i}: ${off} off, in all and in the last four lines`);
+      }
+    }
+  }
+});
+
 test('an export takes no longer because of the matrix or the range that the file names', async () => {
-  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=1920x1080:r=25:d=0.6', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'full-hd-mpeg4.mp4'));
-  await exported('full-hd-mpeg4.mp4', 'full-hd.mp4', {});
+  await fullHdFile();
   const named = { plain: [1, 0], sd: [5, 0], sdFull: [5, 1], full: [1, 1] };
   await Promise.all(Object.entries(named).map(([name, [matrix, full]]) => ffmpeg('-i', join(dir, 'full-hd.mp4'), '-c', 'copy',
     '-bsf:v', `h264_metadata=matrix_coefficients=${matrix}:video_full_range_flag=${full}`,

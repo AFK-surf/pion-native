@@ -1,0 +1,260 @@
+///| Plays any film in a browser while it is still being encoded: one thread encodes into an `Outlet`, another one takes
+///| the pieces and sends them, as fragmented MP4 in the answer to one request.
+///|
+///|   pionc run packages/ffmpeg/examples/live -- FILM [PORT [ENCODER]]      then open http://127.0.0.1:8080/
+///|
+///| ENCODER is the usual one for MP4 unless given; browsers play H.264. Every viewer gets the film from its beginning,
+///| encoded anew. Only this machine can connect.
+
+import "aio"
+import "ffmpeg"
+
+let PAGE : String = "<!doctype html><title>live</title><video src=\"/film.mp4\" controls autoplay muted></video>\n"
+
+/// A writer of MP4 into the outlet, for what the reader gives.
+fn open_writer(
+  r : ffmpeg::Reader,
+  encoder : String,
+  outlet : ffmpeg::Outlet,
+) -> Result[ffmpeg::Writer, ffmpeg::FfmpegError] {
+  let info = r.info()?
+  let video = match info.video {
+    Some(i) => {
+      let s = info.streams[i]
+      Some(
+        ffmpeg::VideoConfig::{
+          ..ffmpeg::video_config(s.width, s.height, s.fps_num),
+          fps_den: s.fps_den,
+          encoder,
+          bit_rate: 4000000L,
+          // A fragment begins at a keyframe: one each second, or the first picture is long in coming.
+          options: [("g", (s.fps_num / s.fps_den.max(1)).max(1).to_string())],
+        },
+      )
+    }
+    None => None
+  }
+  let audio = match info.audio {
+    Some(i) => [ffmpeg::audio_config(info.streams[i].sample_rate, info.streams[i].channels)]
+    None => []
+  }
+  ffmpeg::Writer::open_outlet(
+    outlet,
+    ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "mp4", video, audio },
+  )
+}
+
+/// On a thread of its own: the writer waits whenever the browser is slower.
+fn encode(r : ffmpeg::Reader, w : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
+  while true {
+    match r.read_frame()? {
+      Some(Video(v)) => {
+        let _ = w.write_video_at(v.rgba, v.pts_us)?
+      }
+      Some(Audio(a)) => w.write_audio(a.pcm)?
+      None => break
+    }
+  }
+  w.finish()
+}
+
+/// Each piece as one chunk of HTTP. The last, empty chunk is sent only once the film is whole: without it the browser
+/// knows that something is missing.
+fn send_pieces(io : aio::Io, c : aio::Conn, outlet : ffmpeg::Outlet) -> Result[Unit, String] {
+  while true {
+    match outlet.next() {
+      Ok(Piece(p)) => {
+        say(io, c, hex(p.data.length()) + "\r\n")?
+        send(io, c, p.data)?
+        say(io, c, "\r\n")?
+      }
+      Ok(End) => return say(io, c, "0\r\n\r\n")
+      Ok(Nothing) => ()
+      Err(e) => return Err(e.message())
+    }
+  }
+  Ok(())
+}
+
+/// All that has to be open is open before the answer begins, so that a film nobody can read is an error in the browser
+/// too, and `send_pieces` never waits for a writer that does not exist.
+fn send_film(io : aio::Io, c : aio::Conn, film : String, encoder : String) -> Result[Unit, String] {
+  let r = match ffmpeg::Reader::open(film, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), upright: true }) {
+    Ok(r) => r
+    Err(e) => return no_film(io, c, e)
+  }
+  let sent = match ffmpeg::Outlet::new() {
+    Ok(outlet) => {
+      let sent = match open_writer(r, encoder, outlet) {
+        Ok(w) => send_encoded(io, c, r, w, outlet)
+        Err(e) => no_film(io, c, e)
+      }
+      let _ = outlet.close()
+      sent
+    }
+    Err(e) => no_film(io, c, e)
+  }
+  let _ = r.close()
+  sent
+}
+
+fn no_film(io : aio::Io, c : aio::Conn, why : ffmpeg::FfmpegError) -> Result[Unit, String] {
+  say(io, c, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+  Err(why.message())
+}
+
+fn send_encoded(
+  io : aio::Io,
+  c : aio::Conn,
+  r : ffmpeg::Reader,
+  w : ffmpeg::Writer,
+  outlet : ffmpeg::Outlet,
+) -> Result[Unit, String] {
+  io.group(fn(g) {
+    let started = io.concurrent(g, fn() {
+      let done = encode(r, w)
+      // A writer that is closed before `finish` ends the outlet with an error, so no half film passes for a whole one.
+      let _ = w.close()
+      match done {
+        Ok(_) => ""
+        Err(e) => e.message()
+      }
+    })
+    match started {
+      Ok(task) => {
+        let begun = say(
+          io,
+          c,
+          "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )
+        let sent = if begun.is_ok() { send_pieces(io, c, outlet) } else { begun }
+        // The browser may be gone: this ends the encoder too, which otherwise waits for somebody to take the rest.
+        let _ = outlet.close()
+        let why = io.wait(task)
+        if sent.is_err() && !why.is_empty() {
+          Err(why)
+        } else {
+          sent
+        }
+      }
+      Err(e) => {
+        let _ = w.close()
+        Err(e.message())
+      }
+    }
+  })
+}
+
+fn answer(io : aio::Io, c : aio::Conn, film : String, encoder : String) -> Result[Unit, String] {
+  let asked = first_line(io, c)?
+  if asked.starts_with("GET /film.mp4 ") {
+    send_film(io, c, film, encoder)
+  } else if asked.starts_with("GET / ") {
+    say(
+      io,
+      c,
+      "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \{PAGE.length()}\r\nConnection: close\r\n\r\n" + PAGE,
+    )
+  } else {
+    say(io, c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+  }
+}
+
+fn first_line(io : aio::Io, c : aio::Conn) -> Result[String, String] {
+  let buf = Bytes::new(8192)
+  let mut have = 0
+  while have < buf.length() {
+    let piece = Bytes::new(buf.length() - have)
+    let n = match io.recv(c, piece, timeout_ms=10000L) {
+      Ok(n) => n
+      Err(e) => return Err(e.message())
+    }
+    if n == 0 {
+      return Err("the browser left")
+    }
+    for i in 0..<n {
+      buf[have + i] = piece[i]
+    }
+    have = have + n
+    let text = buf.slice(0, have).to_string()
+    if text.contains("\r\n\r\n") {
+      return Ok(text.slice(0, text.index_of("\r\n")))
+    }
+  }
+  Err("a request without end")
+}
+
+fn send(io : aio::Io, c : aio::Conn, data : Bytes) -> Result[Unit, String] {
+  match io.send(c, data) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message())
+  }
+}
+
+fn say(io : aio::Io, c : aio::Conn, text : String) -> Result[Unit, String] {
+  send(io, c, text.to_bytes())
+}
+
+fn hex(n : Int) -> String {
+  let digits = "0123456789abcdef"
+  let mut out = ""
+  let mut rest = n
+  while rest > 0 {
+    out = digits.slice(rest % 16, rest % 16 + 1) + out
+    rest = rest / 16
+  }
+  if out.is_empty() { "0" } else { out }
+}
+
+fn serve(io : aio::Io, l : aio::Listener, film : String, encoder : String) -> aio::IoError {
+  io.group(fn(g) {
+    while true {
+      match io.accept(l) {
+        Ok(c) => {
+          let started = io.concurrent(g, fn() {
+            let _ = answer(io, c, film, encoder)
+            io.close(c)
+          })
+          if started.is_err() {
+            io.close(c)
+          }
+        }
+        Err(e) => {
+          if !e.busy() || io.sleep(50L).is_err() {
+            io.cancel_group(g)
+            return e
+          }
+        }
+      }
+    }
+    aio::IoError::Closed
+  })
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() < 2 {
+    io_eprintln(world, "usage: live FILM [PORT [ENCODER]]")
+    return 2
+  }
+  let port = if args.length() > 2 { args[2].to_int().unwrap_or(8080) } else { 8080 }
+  let encoder = if args.length() > 3 { args[3] } else { "" }
+  // Never `Fibers` here: there all tasks share one thread, and an encoder that waits in its outlet would stop the task
+  // that takes from it.
+  let io = match aio::Io::open(world) {
+    Ok(io) => io
+    Err(e) => {
+      io_eprintln(world, e.message())
+      return 1
+    }
+  }
+  match io.listen("127.0.0.1", port) {
+    Ok(l) => {
+      io_println(world, "http://127.0.0.1:\{io.port(l).unwrap_or(port)}/")
+      io_eprintln(world, serve(io, l, args[1], encoder).message())
+    }
+    Err(e) => io_eprintln(world, e.message())
+  }
+  let _ = io.shutdown()
+  1
+}

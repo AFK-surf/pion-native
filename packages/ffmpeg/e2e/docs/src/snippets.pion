@@ -326,3 +326,19 @@ pub fn pieces() -> Result[Unit, ffmpeg::FfmpegError] {
   let w = ffmpeg::Writer::open("out/film.m3u8", hls)?
   Ok(())
 }
+
+fn send(_ : Bytes) -> Unit {}
+
+/// Output while it is made.
+pub fn outlets(video : Option[ffmpeg::VideoConfig], audio : Array[ffmpeg::AudioConfig]) -> Result[Unit, ffmpeg::FfmpegError] {
+  let outlet = ffmpeg::Outlet::new()?
+  // The encoder's thread, with `write_video`, `write_audio` and `finish` as for a file:
+  let w = ffmpeg::Writer::open_outlet(outlet, ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "mp4", video, audio })?
+  // The other one:
+  match outlet.next()? {
+    Piece(p) => send(p.data)
+    Nothing => () // only with `timeout_ms`
+    End => () // the film is whole
+  }
+  Ok(())
+}

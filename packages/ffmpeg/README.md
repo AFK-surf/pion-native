@@ -42,6 +42,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Make a film of numbered pictures | `Reader` with `input("image2", ..)`, then `Writer` |
 | Correct what a stream says of its colours, pixel shape and so on, without encoding | [`bsf` of `remux`](#changing-packets-while-copying-bsf) |
 | Read from memory, write into memory | `Reader::open_bytes`; `Writer::open_memory` |
+| Have the output while it is still being encoded, to send it straight to a web page, for one | [`Writer::open_outlet`](#output-while-it-is-made-outlet-writeropen_outlet) |
 | Read a network camera or a live stream, send a live broadcast | `Reader::open_url`, `Writer::open_url` |
 | Read a file from the network | Its address is your own: `Reader::open_url`. It came from other people: `Feed`, for which the program fetches the data |
 | Read what is no local file for another reason | `Feed` (the size is known, any part can be asked for) or `Parts` (from the first byte to the last): the program fetches the data |
@@ -52,7 +53,6 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 - Playing: sound on a loudspeaker, pictures on a screen (in work)
 - Closed captions, which lie within the data of the pictures (in work)
 - Information on each packet and each frame (in work)
-- Data handed to the program while it is encoded, to go straight to a web page, for one (in work)
 - Pictures that stay in the graphics card's memory from decoding through scaling to encoding
 
 ## Start
@@ -621,6 +621,35 @@ match s.next()? {
 - **Same as `ffmpeg`**: `ffmpeg -filter_complex overlay` (7.1) gives the same pictures to 1 of 255 steps at the same times, but for three things. It leaves out a subtitle that starts at 0 s in the first picture, it can keep one that ends at the very time of a picture for that picture, and without `eof_action=pass` it adds a picture at the end.
 - **Cost**: other streams are passed over without decoding. Opening a Matroska file of 1 GB (400 s) took 12 ms at most and reading all its 134 subtitles 0.8 to 1.0 s, on a busy 8-core x86_64 Linux machine with the file in memory: the file is read once from end to end.
 - **Limits**: no text comes out of them, that needs a program for character recognition. FFmpeg does not cut PGS pictures where the disc asks for that (rare), so they show whole. A DVB stream that carries several services in one gives them all together, as with `ffmpeg`. An `.idx` needs its `.sub` beside it, so it opens as `File` only. `send_subtitle` leaves out what lies outside the picture; `ffmpeg` leaves out that whole rectangle.
+
+### Output while it is made (`Outlet`, `Writer::open_outlet`)
+
+For a page that plays the film while it is still being encoded, or any connection the program has itself. One thread writes, another one takes the pieces and sends them:
+
+```pion
+let outlet = ffmpeg::Outlet::new()?
+// The encoder's thread, with `write_video`, `write_audio` and `finish` as for a file:
+let w = ffmpeg::Writer::open_outlet(outlet, ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "mp4", video, audio })?
+// The other one:
+match outlet.next()? {
+  Piece(p) => send(p.data)
+  Nothing => () // only with `timeout_ms`
+  End => () // the film is whole
+}
+```
+
+[`examples/live`](examples/live/src/main.pion) is the whole program: an encoder on its own thread, and `aio` that sends each piece to the browser (`pionc run examples/live -- film.mov`).
+
+- **Formats**: `mpegts`, `flv`, `mp4`, `mov`, `matroska`, `webm`; others are `BadArg`, and so are options that go back in the file (`index_first`, `global_sidx`, `hybrid_fragmented`, `add_keyframe_index`, `cues_to_front`, `reserve_index_space`). MP4 and MOV come in fragments, one for each keyframe, or each second where there are no pictures. So nothing comes before the second keyframe: set the encoder's `g` to a second of pictures or less. `movflags`, `frag_duration` and `frag_size` cut elsewhere.
+- **Who comes late** gets all `Header` pieces, then everything from any `Start` on. MPEG-TS has no `Header`, since its tables come again before each `Start`. In Matroska and WebM the pictures from the last keyframe on have no `Start` of their own, and with an FFmpeg before 6.1 nothing there has one (it forgets to say so): take MP4 or MPEG-TS. The times stay those of the film, so for such a viewer it does not begin at 0.
+- **Memory**: a call of the writer that finds `max_bytes` (16 MiB unless given) or more waiting waits until less is there. So at most that and what one call makes ever waits; give long sound in pieces. When nobody took anything for `timeout_ms` (30 s unless given) the writer fails with `Other(OUTLET_FULL)`. Neither can be 0 or less: `BadArg`. A program that must not wait, as with a live picture, asks `waiting` and leaves pictures out.
+- **One thread for both** works as well: after each call of the writer take with `next(timeout_ms=Some(0L))` until `Nothing`. It then never waits, whatever `max_bytes` is.
+- **With `aio`**: encode on a thread of its own (`concurrent`), never in a task of `Fibers`. There all tasks share a thread, and a writer that waits stops the one that takes from it, until `timeout_ms` is over.
+- **The end**: `finish` says that everything is in the outlet, not that it was taken. Only `End` means a whole film. A writer that failed, was closed before `finish` or could not even be opened ends the outlet with `Other(OUTLET_BROKEN)`, behind the pieces that were made. Hand that on to the viewer, as the example does by leaving out the last chunk of HTTP.
+- **Either side may leave** at any time: `Outlet::close` ends the wait of the writer, and that of a `next` on another thread (`Other(OUTLET_CLOSED)` for both; calls of `next` after it are `BadHandle`). `Writer::close` ends that of `next` as well (`Other(OUTLET_BROKEN)`). An outlet takes one writer, once.
+- In MP4 with AAC the first picture is shown some 20 ms longer, by which the sound begins earlier. `movflags=+delay_moov` avoids that, and the header then comes with the first fragment.
+- A cover goes into Matroska only: in fragments of MP4 FFmpeg would leave it out without a word, so it is `Other(COPY_CONTAINER)`. With subtitles all of it comes about a second later, and in MP4 with AC-3, E-AC-3 or TrueHD beside them nothing before the first cue.
+- Only `Writer` can do this so far, `Remuxer` cannot. Not in the browser.
 
 ## Safety
 

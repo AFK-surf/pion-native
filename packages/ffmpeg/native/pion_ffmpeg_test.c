@@ -1084,57 +1084,77 @@ static int both_ways(const char *path) { return both_ways_in(path, 0); }
 #if defined(PION_FFMPEG_TESTING)
 void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes);
 
+// What a reader gives: the time of everything, and of a picture what is on it and how bright it is (16 = one step).
+enum { MOST = 400 };
+typedef struct {
+    int n[2]; // pictures, sound
+    int64_t when[2][MOST];
+    uint32_t what[MOST], level[MOST];
+    int in_software[MOST];
+} shown_t;
+
+// `like`, unless NULL: how bright a picture is need not be asked again where it is the same.
+static void show_all(int64_t h, const shown_t *like, shown_t *s) {
+    int64_t got = 0, info[9];
+    uint8_t *x = NULL;
+    memset(s->n, 0, sizeof(s->n));
+    while ((got = pion_ffmpeg_reader_next(h, &x, info)) > 0) {
+        int sound = info[0] == PION_FFMPEG_KIND_AUDIO, i = s->n[sound]++;
+        CHECK(i < MOST);
+        s->when[sound][i] = info[1];
+        if (!sound) {
+            s->what[i] = av_crc(av_crc_get_table(AV_CRC_32_IEEE), 0, x, (size_t)got);
+            s->in_software[i] = pion_ffmpeg_reader_hardware(h) == 0;
+            if (like != NULL && like->what[i] == s->what[i]) {
+                s->level[i] = like->level[i];
+            } else {
+                int64_t sum = 0;
+                for (int64_t at = 0; at < got; at++) {
+                    sum += x[at];
+                }
+                s->level[i] = (uint32_t)(sum * 16 / got);
+            }
+        }
+        pion_ffmpeg_free(x);
+    }
+    EQ(got, 0);
+}
+
 // A device that fails at some picture or packet, after a seek to `from` where that is not 0: the same pictures and
-// sound come as without one, none twice, and the rest in software. Returns whether it failed at all.
-static int device_lost(const char *path, int threads, int picture, int packet, int64_t from) {
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, threads}, a[9], b[9], got = 0;
-    int64_t soft = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+// sound come as without one, none twice, and the rest in software. Returns whether it failed at all. `soft` holds what
+// comes without one from one call for the same file to the next; at first there is nothing in it.
+static int device_lost(const char *path, int threads, int picture, int packet, int64_t from, shown_t *soft) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, threads}, b[9];
+    if (soft->n[0] == 0) {
+        int64_t h = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+        CHECK(h > 0);
+        EQ(from > 0 ? pion_ffmpeg_reader_seek(h, from) : 0, 0);
+        show_all(h, NULL, soft);
+        EQ(pion_ffmpeg_reader_close(h), 0);
+        CHECK(soft->n[0] > 5);
+    }
     cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
     pion_ffmpeg_test_device_fails(1 << 30, -1, 0); // a pretended one, if there is no other
     int64_t hard = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
-    CHECK(soft > 0 && hard > 0);
-    uint8_t *x = NULL, *y = NULL;
+    CHECK(hard > 0);
+    uint8_t *y = NULL;
     if (from > 0) {
         for (int i = 0; i < 5; i++) { // so that something is kept that no longer counts
             CHECK(pion_ffmpeg_reader_next(hard, &y, b) > 0);
             pion_ffmpeg_free(y);
         }
-        EQ(pion_ffmpeg_reader_seek(soft, from), 0);
         EQ(pion_ffmpeg_reader_seek(hard, from), 0);
     }
     pion_ffmpeg_test_device_fails(picture, packet, 0);
     // Around the failure the sound may come a little earlier or later among the pictures.
-    enum { MOST = 400 };
-    static int64_t when[2][2][MOST];
-    static uint32_t what[2][MOST], level[2][MOST];
-    static int soft_one[MOST];
-    int n[2][2] = {{0}};
-    for (int k = 0; k < 2; k++) {
-        while ((got = pion_ffmpeg_reader_next(k == 0 ? soft : hard, &x, a)) > 0) {
-            int sound = a[0] == PION_FFMPEG_KIND_AUDIO, i = n[k][sound]++;
-            CHECK(i < MOST);
-            when[k][sound][i] = a[1];
-            if (!sound) {
-                int64_t sum = 0;
-                for (int64_t at = 0; at < got; at++) {
-                    sum += x[at];
-                }
-                level[k][i] = (uint32_t)(sum * 16 / got);
-                what[k][i] = av_crc(av_crc_get_table(AV_CRC_32_IEEE), 0, x, (size_t)got);
-                soft_one[i] = pion_ffmpeg_reader_hardware(k == 0 ? soft : hard) == 0;
-            }
-            pion_ffmpeg_free(x);
-        }
-        EQ(got, 0);
-    }
-    EQ(n[1][0], n[0][0]);
-    EQ(n[1][1], n[0][1]);
-    CHECK(n[0][0] > 5);
+    static shown_t is;
+    show_all(hard, soft, &is);
     for (int sound = 0; sound < 2; sound++) {
-        CHECK(memcmp(when[0][sound], when[1][sound], (size_t)n[0][sound] * sizeof(int64_t)) == 0);
+        EQ(is.n[sound], soft->n[sound]);
+        CHECK(memcmp(is.when[sound], soft->when[sound], (size_t)is.n[sound] * sizeof(int64_t)) == 0);
     }
-    for (int i = 0; i < n[0][0]; i++) {
-        CHECK(soft_one[i] ? what[0][i] == what[1][i] : abs((int)level[0][i] - (int)level[1][i]) <= 32);
+    for (int i = 0; i < is.n[0]; i++) {
+        CHECK(is.in_software[i] ? is.what[i] == soft->what[i] : abs((int)is.level[i] - (int)soft->level[i]) <= 32);
     }
     // It is out of use for good, after a seek too.
     extern int pion_ffmpeg_test_has_device(int64_t h);
@@ -1147,7 +1167,6 @@ static int device_lost(const char *path, int threads, int picture, int packet, i
         EQ(pion_ffmpeg_reader_hardware(hard), 0);
     }
     pion_ffmpeg_test_device_fails(-1, -1, 0);
-    EQ(pion_ffmpeg_reader_close(soft), 0);
     EQ(pion_ffmpeg_reader_close(hard), 0);
     return failed;
 }
@@ -1155,8 +1174,10 @@ static int device_lost(const char *path, int threads, int picture, int packet, i
 // Whatever the times of its pictures are, they say nothing about which of them came already.
 static void device_lost_everywhere(const char *path) {
     int64_t n = 0;
-    for (int at = 0; device_lost(path, 1, at, -1, 0); at++) {
-        CHECK(device_lost(path, THREADS, -1, at, 0));
+    static shown_t soft;
+    soft.n[0] = 0;
+    for (int at = 0; device_lost(path, 1, at, -1, 0, &soft); at++) {
+        CHECK(device_lost(path, THREADS, -1, at, 0, &soft));
         n++;
     }
     CHECK(n >= FRAMES);
@@ -1165,14 +1186,16 @@ static void device_lost_everywhere(const char *path) {
 static void device_lost_anywhere(const char *path) {
     static const int at[] = {0, 1, 2, 7, 12, 13, 14, 36, FRAMES - 2, FRAMES - 1};
     int failed = 0;
+    static shown_t soft, late;
+    soft.n[0] = late.n[0] = 0;
     for (int i = 0; i < (int)(sizeof(at) / sizeof(at[0])); i++) {
         for (int several = 0; several < 2; several++) { // then pictures come packets later
             int threads = several ? THREADS : 1;
-            failed += device_lost(path, threads, at[i], -1, 0) + device_lost(path, threads, -1, at[i], 0);
+            failed += device_lost(path, threads, at[i], -1, 0, &soft) + device_lost(path, threads, -1, at[i], 0, &soft);
         }
     }
     EQ(failed, 40);
-    CHECK(device_lost(path, 1, 2, -1, 420000) && device_lost(path, THREADS, -1, 4, 420000));
+    CHECK(device_lost(path, 1, 2, -1, 420000, &late) && device_lost(path, THREADS, -1, 4, 420000, &late));
 }
 
 // Too much between two keyframes to keep: the device's error comes out, and nothing worse. After the next keyframe that
@@ -2228,7 +2251,9 @@ static void test_variable_rate(void) {
         char names[64];
         int n = snprintf(names, sizeof(names), "mov%c%c%s%c%c%s", 0, 0, COUNTING[i], 0, 0, i == 0 ? "bf=2" : "") + 1;
         int64_t fixed = size_at(names, n, 0), own = size_at(names, n, 1);
-        if (llabs(fixed - own) > fixed / 10) {
+        // With threads the rate control hears late how large a picture became, on a busy machine later still (10% seen).
+        // The mistake makes 44% and 238%.
+        if (llabs(fixed - own) > fixed / 4) {
             EQ(own, fixed); // the encoder took a tick of the clock for a picture
         }
     }
@@ -3325,12 +3350,14 @@ static int64_t memory_used(void) { return 0; }
 
 // Who takes from one output only is stopped before the other takes all memory, and loses nothing by it.
 static void test_output_full(void) {
-    enum { SIDE = 2048, N = 40 };
+    enum { SIDE = PION_FFMPEG_FILTER_HELD_BYTES < 64 << 20 ? 720 : 2048, N = 40 };
     int64_t info[PION_FFMPEG_FILTER_INFO_CELLS];
     uint8_t *out = NULL;
     const int64_t size = (int64_t)SIDE * SIDE * 4;
+    char graph[80];
+    snprintf(graph, sizeof(graph), "[in]split[a][b];[b]scale=%d:%d[c]", SIDE, SIDE);
     for (int way = 0; way < 2; way++) {
-        int64_t f = outputs("[in]split[a][b];[b]scale=2048:2048[c]", NAMES("in\0a\0c"), ONE_VIDEO, 2);
+        int64_t f = outputs(graph, NAMES("in\0a\0c"), ONE_VIDEO, 2);
         CHECK(f > 0);
         int sent[2] = {0, 0}, came = 0, others = 0, full = 0;
         for (;;) {
@@ -3372,7 +3399,8 @@ static void test_output_full(void) {
     }
 
     // The same for pictures that the graph makes itself, where no input is ever asked for.
-    int64_t f = outputs("[in]null[a];color=s=2048x2048,split[b][c]", NAMES("in\0a\0b\0c"), ONE_VIDEO, 3);
+    snprintf(graph, sizeof(graph), "[in]null[a];color=s=%dx%d,split[b][c]", SIDE, SIDE);
+    int64_t f = outputs(graph, NAMES("in\0a\0b\0c"), ONE_VIDEO, 3);
     CHECK(f > 0);
     int64_t got = 0;
     for (int i = 0; i < N && got != PION_FFMPEG_E_OUTPUT_FULL; i++) {
@@ -3420,13 +3448,12 @@ static void test_output_full(void) {
     f = outputs("[in]asplit[a][b];[b]loudnorm[d]", NAMES("in\0a\0d"), second, 2);
     CHECK(f > 0);
     EQ(pion_ffmpeg_filter_close_output(f, 1), 0);
-    before = memory_used();
     for (int sent = 0; sent < 120;) {
         int64_t n = pion_ffmpeg_filter_next_of(f, 0, &out, info);
         CHECK(n >= 0);
         pion_ffmpeg_free(out);
         if (n == 0) {
-            sent++;
+            before = ++sent == 10 ? memory_used() : before; // it has its own buffers by then
             EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, sizeof(pcm), 0, RATE, 2, PION_FFMPEG_UNKNOWN), 1);
         }
     }
@@ -8114,6 +8141,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_bsf_test.h"
 #include "pion_ffmpeg_input_test.h"
 #include "pion_ffmpeg_subs_test.h"
+#include "pion_ffmpeg_outlet_test.h"
 
 int main(void) {
 #if defined(_WIN32)
@@ -8157,6 +8185,7 @@ int main(void) {
     test_gif();
     test_variable_rate();
     test_memory();
+    test_outlet();
     test_filter();
     test_filter_notes();
     test_transcode();

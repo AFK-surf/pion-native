@@ -98,6 +98,7 @@ fn code_after(r : ffmpeg::Reader) -> Int {
 
 pub fn main(world : World) -> Int {
   let film = make_film()
+  check_outlet(world)
   let sent = film.to_imm()
   let size = sent.length().to_int64()
   if sent.length() < 400000 {

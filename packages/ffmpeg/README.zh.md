@@ -1,0 +1,633 @@
+# ffmpeg
+
+[English](README.md) · [完整接口清单：每个类型和函数的签名与说明（英文）](API.md)
+
+在 Pion 里处理音视频文件：看信息、转码、剪切拼接、加滤镜和字幕、截图、做动图。底下就是 FFmpeg，用系统里装好的库。
+
+- **解码**：得到 RGBA 画面（每个通道 8 位或 16 位）和 PCM 声音（没有压缩的采样，16 位整数或 32 位浮点数），能准确跳到任意一张画面。
+- **滤镜**：画面和声音都可以经过 FFmpeg 的滤镜。
+- **编码**：写成新文件，或者写进内存。
+- **不重新编码**：换封装格式、剪切、拼接，速度和复制文件差不多，画质不变。「封装格式」指 MP4、MKV 这类外壳，里面装着压缩好的画面、声音和字幕，每一路叫一条「流」。
+
+**剪视频之前先看这里：** 不重新编码时，视频只能从关键帧开始（关键帧是能单独解码的画面，别的画面要靠前后的画面才能还原）。所以剪出来的片段，会从你要的时间**之前**的那个关键帧开始：要 1.5 秒到 4.5 秒，得到的可能是 0 秒到 4.5 秒，长 4.5 秒；结尾之后也可能多留几张画面。`hide_before_start` 能让播放器从 1.5 秒开始放，但**前面那段只是藏起来了，还在文件里，谁都能取出来。要剪掉的是隐私内容，绝不能这样剪**：把要留下的那段重新编码（`Reader`、`Writer`），前面的才真正没有了。
+
+## 想做什么，用哪个
+
+| 想做什么 | 用哪个 |
+| --- | --- |
+| 看文件里有什么：时长、尺寸、编码、有几条声音和字幕 | `probe` |
+| 转码：换编码、尺寸或码率（会重新编码，通常会损失一些画质） | `Reader`、`Filter`、`Writer`，完整的程序见[从这里开始](#从这里开始) |
+| 只换封装格式，不重新编码 | `remux` |
+| 剪一段，或把几段接起来，不重新编码（只能从关键帧开始） | `remux`，每一段写一个 `Clip`；要显示进度或中途取消，用 `Remuxer` |
+| 从准确的某一张画面剪起，前面的内容真正去掉 | `Reader` 和 `Writer`，会重新编码 |
+| 截图，存成 JPEG、PNG 或 WebP | `picture_at`，再用 `encode_image` |
+| 做动图 | `Writer`，`format` 填 `gif` 或 `apng` |
+| 只要声音 | 原样复制：`remux`，选 `Streams::Audio`；要采样数据：`Reader`，`ReadOptions` 里写 `video: false` |
+| 换配乐，或加上另一种语言的声音 | `remux`，把那个声音文件写成一个 `Track` |
+| 缩放、裁切、加水印、变速、混音，以及其他滤镜 | `Filter` |
+| 只解码一次，同时出几种尺寸和缩略图 | `Filter` 的 `outputs` |
+| 把声音调到统一的响度；找出静音、黑屏和镜头切换 | `Filter`，用 `note` 读出测到的结果 |
+| 读写字幕文件 | `read_subtitles`、`write_subtitles` |
+| 把字幕放进视频，观众可以开关 | 现成的视频：`remux` 加一个 `Track`；正在写的新文件：`SubtitlesConfig` |
+| 把字幕或文字画在画面上 | `Filter` 的 `subtitles`、`drawtext` 滤镜 |
+| HDR：转成 SDR，或者保留 | 读：`ReadOptions.hdr`；写：`VideoConfig.transfer` 和 `VideoConfig.light` |
+| 用硬件编码、解码 | `VideoConfig.encoder`（例如 `h264_videotoolbox`）；`ReadOptions.hardware` |
+| 让文件大小接近指定的数 | 两遍编码：`Writer::measure` |
+| 播放 HLS 和 DASH（把视频切成小段、通过网络播放的两种格式） | [`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) |
+| 把 HLS 或 DASH 写到本地文件夹 | `Writer::open`，`format` 填 `hls` 或 `dash`（会重新编码；`remux` 写不了） |
+| 改标题、标签、章节和封面 | `remux` 的 `metadata`；新写文件用 `WriterConfig.metadata` |
+| 改正视频里写错的颜色、像素形状等标记，不重新编码 | [`remux` 的 `bsf`](#复制时改数据包bsf) |
+| 从内存读，写进内存 | `Reader::open_bytes`；`Writer::open_memory` |
+| 读网络摄像头或直播流，把直播推出去 | `Reader::open_url`、`Writer::open_url` |
+| 读网上的文件 | 地址是你自己的：`Reader::open_url`；地址是别人给的：`Feed`，数据由你的程序去取 |
+| 读别的不在本地文件里的内容 | `Feed`（知道总大小，可以跳着读）或 `Parts`（从头到尾依次到来）：数据由你的程序去取 |
+
+**还没有的**（标着「在做」的已经在写）：
+
+- 采集：摄像头、麦克风、屏幕
+- 播放：用扬声器放出声音，在屏幕上显示画面（在做）
+- 图片形式的字幕（蓝光 PGS、DVD、DVB）画到画面上，读出藏在画面数据里的隐藏字幕（在做）；图片字幕现在能原样复制
+- 逐个数据包、逐帧的信息（在做）
+- 没有文件头的裸数据，例如 YUV、PCM（在做）
+- 一边编码一边把数据交给程序，例如直接送给网页（在做）
+- 画面全程留在显卡上：解码、缩放、编码之间不拷回内存
+
+## 从这里开始
+
+1. 先装好 [Pion](https://github.com/AFK-surf/pion)，再装 FFmpeg 的库：`apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`，或者 `brew install ffmpeg`。Windows 怎么装、怎么随程序自带一份，见[安装和许可证](#安装和许可证)。如果你的程序自带 [`bundled/`](bundled/README.md)（英文）里的 `-text` 版本，这份库要按 LGPL 3 分发。
+
+2. 建一个项目，加上这个包。它不在默认的包索引里，所以要写明从哪里取：
+
+   ```sh
+   pionc init app
+   cd app
+   pionc add ffmpeg --registry https://github.com/AFK-surf/pion-native.git
+   ```
+
+3. 允许它编译自带的 C 代码：把下面这段加到 `pion.toml` 末尾。不加的话，每次构建都会以 `E_EXTERNAL_NATIVE_DENIED` 结束。
+
+   ```toml
+   [native]
+   allow_deps = ["ffmpeg"]
+   ```
+
+4. 把下面的程序放进 `src/main.pion`。它把任意视频连同声音编码成 MP4，并把手机竖着拍的视频转正：
+
+   ```pion
+   import "ffmpeg"
+
+   // Writes the pictures that the filter has ready.
+   fn write_ready(f : ffmpeg::Filter, w : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
+     while true {
+       match f.receive()? {
+         Out(Video(v)) => {
+           let _ = w.write_video_at(v.rgba, v.pts_us)?
+         }
+         Out(Audio(_)) => ()
+         Needs(_) => break
+         End => break
+       }
+     }
+     Ok(())
+   }
+
+   fn transcode(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError] {
+     let r = ffmpeg::Reader::open(from, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), upright: true })?
+     let info = r.info()?
+     let v = match info.video {
+       Some(i) => info.streams[i]
+       None => panic("no video in " + from)
+     }
+     let even = ffmpeg::Filter::open(
+       "scale=round(iw/2)*2:round(ih/2)*2", // most encoders want even sizes
+       [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
+     )?
+     let size = even.output()?
+     let video = ffmpeg::VideoConfig::{
+       ..ffmpeg::video_config(size.width, size.height, size.fps_num),
+       fps_den: size.fps_den,
+       bit_rate: 4000000L,
+     }
+     let audio = match info.audio {
+       Some(i) => Some(ffmpeg::audio_config(info.streams[i].sample_rate, info.streams[i].channels))
+       None => None
+     }
+     let w = ffmpeg::Writer::create(to, Some(video), audio)?
+     while true {
+       match r.read_frame()? {
+         Some(Video(f)) => {
+           let _ = even.send(ffmpeg::Frame::Video(f))?
+           write_ready(even, w)?
+         }
+         Some(Audio(f)) => w.write_audio(f.pcm)?
+         None => break
+       }
+     }
+     even.end()?
+     write_ready(even, w)?
+     w.finish()?
+     w.close()?
+     even.close()?
+     r.close()
+   }
+
+   pub fn main(world : World) -> Int {
+     let args = world_args(world)
+     if args.length() != 3 {
+       io_eprintln(world, "usage: app IN OUT.mp4")
+       return 2
+     }
+     match transcode(args[1], args[2]) {
+       Ok(_) => 0
+       Err(e) => {
+         io_eprintln(world, "failed: " + e.message())
+         1
+       }
+     }
+   }
+   ```
+
+5. 运行：`pionc run . -- in.mov out.mp4`
+
+## 用法
+
+下面的片段都要放进一个返回 `Result[.., ffmpeg::FfmpegError]` 的函数里，像上面的 `transcode` 那样。
+
+依次是：看文件里有什么；取一张画面，宽 320 像素，方向和播放器里看到的一样；把它存成图片文件（JPEG、PNG 或 WebP；文件不到 1.5 秒就结束时没有画面）；让读出来的画面和声音直接变成写文件要的尺寸和采样率；自己指定编码器和它的选项。
+
+```pion
+// What is in it
+let info = ffmpeg::probe("in.mp4")?
+
+// One picture, 320 pixels wide, as players show it
+let thumb = ffmpeg::picture_at("in.mp4", 1500000L, width=320, upright=true)?
+
+// It as a file: JPEG, PNG or WebP
+match thumb {
+  Some(picture) => {
+    let jpeg = ffmpeg::encode_image(picture, "jpeg", quality=85)?
+  }
+  None => () // the file ends before 1.5 s
+}
+
+// Pictures and sound of another size and rate, for a writer that is configured like that
+let same = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), width: 1920, height: 1080, sample_rate: 48000, channels: 2 }
+let r = ffmpeg::Reader::open("in.mp4", same)?
+
+// An encoder of your choice, with its options
+let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1920, 1080, 30), encoder: "libx264", options: [("crf", "20")] }
+let w = ffmpeg::Writer::create("out.mp4", Some(video), Some(ffmpeg::audio_config(48000, 2)))?
+```
+
+做一个 GIF，结果是内存里的字节，不是文件。每张图各自选最合适的 256 种颜色；alpha（不透明度）低于一半的地方变成透明：
+
+```pion
+let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(ffmpeg::video_config(320, 180, 10)), format: "gif" }
+let w = ffmpeg::Writer::open_memory(config)?
+w.write_video(rgba)? // and the others
+let gif = w.finish_bytes()?
+w.close()?
+```
+
+`open_memory` 能写所有「只有一个文件」的格式，`mp4` 和 `webm` 也行，但不能和 `index_first` 一起用。要颜色完整的动图：用 `format: "apng"` 加 `pixel_format: "rgba"`；如果 FFmpeg 带有相应的编码器，也可以用 `format: "webp"` 加 `encoder: "libwebp_anim"` 和 `pixel_format: "bgra"`。JPEG 和 WebP 只认一种颜色换算矩阵 BT.601，所以不论多大都按它写。0.5.2 之前，高 720 像素及以上的图用的是 BT.709 的矩阵，显示出来颜色略有偏差；所以同一张图，现在得到的字节和以前不同。
+
+几条声音轨，各自标明语言；再加上一个网页不用等全部下载完就能播放的 MP4。最后一段是按语言找出法语声音，不管它排在第几条：
+
+```pion
+let track = fn(language : String) -> ffmpeg::AudioConfig {
+  ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), tags: [("language", language)] }
+}
+let both = ffmpeg::Writer::open(
+  "out.mp4",
+  ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(video), audio: [track("eng"), track("fra")], index_first: true },
+)?
+both.write_audio(english)?
+both.write_audio(french, track=1)?
+
+// The French sound of a file, whatever its place
+let info = ffmpeg::probe("out.mp4")?
+for s in info.streams {
+  if s.kind == ffmpeg::StreamKind::Audio && s.tag("language") == Some("fra") {
+    let r = ffmpeg::Reader::open("out.mp4", ffmpeg::ReadOptions::{ ..same, audio_streams: [s.index] })?
+  }
+}
+```
+
+`audio_streams` 里有好几条时，`read_from` 会同时给出这一帧，以及它属于哪条流。
+
+标题、章节和封面。同一个 `Metadata`，新写文件时可以用（`WriterConfig.metadata`），复制时也可以用。下面还演示了怎么读出文件的标题和封面，以及只改标题、其余照旧：
+
+```pion
+let about = ffmpeg::Metadata::{
+  tags: [("title", "A walk"), ("artist", "Somebody")],
+  chapters: [
+    ffmpeg::Chapter::{ start_us: 0L, end_us: 60000000L, title: "Uphill" },
+    ffmpeg::Chapter::{ start_us: 60000000L, end_us: 90000000L, title: "The view" },
+  ],
+  cover: Some(jpeg), // the bytes of a JPEG or PNG file
+}
+ffmpeg::remux("walk.mp4", [ffmpeg::clip("out.mp4")], metadata=Some(about))?
+
+// What a file says, and its cover as a picture file
+let info = ffmpeg::probe("walk.mp4")?
+let title = info.tag("title")
+let picture = ffmpeg::cover("walk.mp4")?
+
+// Another title, the rest as it was
+let retitled = ffmpeg::Metadata::{ tags: [("title", "Our walk")], chapters: info.chapters, cover: picture }
+ffmpeg::remux("ours.mp4", [ffmpeg::clip("walk.mp4")], metadata=Some(retitled))?
+```
+
+字幕，就是文字加上时间。下面依次是：读出来（`.srt`、`.vtt`、`.ass` 文件也行）；写成单独的文件（两种格式都有的样式会保留）；放进一个现成的 MP4，画面不重新编码；用 `Writer` 写进新文件：
+
+```pion
+let cues = ffmpeg::read_subtitles(ffmpeg::Source::File("in.mkv"))? // or a .srt, .vtt or .ass file
+for c in cues {
+  io_println(world, "\{c.start_us} \{c.end_us} \{c.text}")
+}
+ffmpeg::write_subtitles("words.vtt", cues)? // .srt, .ass; the styles that both know stay
+
+// Into an MP4 that is there, without encoding the picture again
+ffmpeg::write_subtitles("words.mp4", cues)?
+let words = ffmpeg::Track::{ ..ffmpeg::track("words.mp4"), tags: [("language", "eng")] }
+ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mp4")], tracks=[words])?
+
+// Into a new file with a `Writer`
+let own = [ffmpeg::cue(0L, 2000000L, "Hello"), ffmpeg::cue(2500000L, 4000000L, "two\nlines")]
+let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(video), subtitles: [ffmpeg::subtitles_config(own)] }
+```
+
+`Writer` 只收配置里写的那个尺寸的画面，以及那个采样率和声道数的声音。请像上面那样，让 `Reader` 直接给出同样的规格：采样率不一样，声音就会以错误的速度播放。不写 `upright` 时，画面按存储时的样子给出：手机拍的视频会是横躺的。
+
+不重新编码，速度和复制文件差不多。下面依次是：
+
+1. 换封装格式；只要声音。
+2. 取 5.5 秒到 12.3 秒。实际从 5.5 秒之前的关键帧开始，位置在 `starts[0]`。
+3. 让播放器从 5.5 秒开始放，适合网页。从那个关键帧到 5.5 秒之间的画面仍然在文件里，见下文。
+4. 列出关键帧。
+5. 把几段接起来，并显示进度；在 `done` 之前调用 `close` 就是取消。
+
+```pion
+// Another container; only the sound
+ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mkv")])?
+ffmpeg::remux("sound.m4a", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Audio)?
+
+// 5.5 s to 12.3 s, really from the keyframe before 5.5 s: `starts[0]`
+let piece = ffmpeg::Clip::{ ..ffmpeg::clip("in.mp4"), start_us: 5500000L, end_us: Some(12300000L) }
+let starts = ffmpeg::remux("piece.mp4", [piece])?
+// Played from 5.5 s, for a web page. The pictures from the keyframe on stay in the file: see below
+let exact = ffmpeg::Clip::{ ..piece, hide_before_start: true }
+ffmpeg::remux("exact.mp4", [exact], index_first=true)?
+let snap = ffmpeg::keyframes(ffmpeg::Source::File("in.mp4"), from_us=0L, to_us=Some(60000000L))?
+
+// Several, with progress; `close` before `done` cancels
+let m = ffmpeg::Remuxer::create("joined.mp4", [piece, ffmpeg::clip("in.mp4")])?
+while true {
+  let p = m.step()?
+  if p.done {
+    break
+  }
+}
+m.close()?
+```
+
+除了片段自己的流，还可以加进其他文件的流。下面先是用另一段音乐代替原来的声音，从第 2 秒开始；然后是再加一种语言和字幕：
+
+```pion
+// Other music in place of the sound, from 2 s on
+let music = ffmpeg::Track::{ ..ffmpeg::track("music.m4a"), offset_us: 2000000L }
+ffmpeg::remux("music.mp4", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Video, tracks=[music])?
+
+// Another language and subtitles as well
+let german = ffmpeg::Track::{ ..ffmpeg::track("german.m4a"), tags: [("language", "ger")] }
+let words = ffmpeg::Track::{ ..ffmpeg::track("words.srt"), tags: [("language", "eng")] }
+ffmpeg::remux("both.mkv", [ffmpeg::clip("in.mp4")], tracks=[german, words])?
+```
+
+如果只想重新编码声音（调大音量、混音、换编码），画面原样复制：读文件时写 `video: false`，用 `Writer` 把声音写成单独的文件（AAC 用 `.m4a`），再像上面加音乐那样，和原来的画面合成一个文件。
+
+`examples/cut` 把这些做成了一个程序：`pionc run examples/cut -- out.mp4 in.mp4@5.5-12.3 in.mp4@20-30`。
+
+FFmpeg 也可以自己去连接，用来读摄像头，或者把直播推出去：
+
+```pion
+let camera = ffmpeg::Reader::open_url("rtsp://192.168.1.20/stream", ffmpeg::read_options())?
+
+let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1280, 720, 30), encoder: "h264_nvenc", bit_rate: 4000000L }
+let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(video), audio: [ffmpeg::audio_config(48000, 2)] }
+let live = ffmpeg::Writer::open_url("rtmps://live.example.com/app/key", config)?
+```
+
+`ffmpeg::network(..)` 用来设置：允许用哪些协议、最多等多久、协议自己的选项，以及一个能中途取消的 `Cancel`。该用哪种办法，看地址是谁给的：
+
+| 地址从哪里来 | 用哪个 |
+| --- | --- |
+| 你自己的程序或它的设置：自己的摄像头、自己的直播服务器 | `Reader::open_url`、`Writer::open_url` |
+| 别人：比如有人贴进来的链接 | 文件用 `Feed`，HLS 和 DASH 用 [`ffmpeg_stream`](../ffmpeg_stream/README.zh.md)：连接由你的程序来建立，所以能先检查要连的是谁 |
+
+不在本地、又不该让 FFmpeg 自己去连的内容，通过 `Feed` 读：由一个线程去取 `Reader` 要的那几段字节。所以从电影中间取一张画面，只需要几百 KB，不用下载整部电影。下面的 `fetch` 由你来写，数据每来一段就调用一次 `feed.give(offset, bytes)`；最后的 `close` 无论如何都会让那个线程结束：
+
+```pion
+let feed = ffmpeg::Feed::new(size)? // bytes in all
+scope(world, fn(s : Scope) -> Unit {
+  spawn(s, fn() -> Unit {
+    while true {
+      match feed.next() {
+        Some(range) => fetch(world, range, feed) // yours: calls `feed.give(offset, bytes)` as they come
+        None => break
+      }
+    }
+  })
+  read(feed) // `ffmpeg::Reader::open_feed(feed, ffmpeg::read_options())`, then as any reader
+  let _ = feed.close() // ends the thread, whatever happened
+})
+```
+
+[`examples/remote`](examples/remote/src/main.pion) 是从网页服务器读取的完整例子。如果网址来自别人，请照搬它的连接方式：只允许 HTTPS；域名只查一次；确认查到的是公网地址，然后就连这个地址；每次跳转之后也一样。先检查域名、再按域名去连是不够的：第二次查询可能得到另一个地址。
+
+读和写之间可以放一个 `Filter`。滤镜可以一个接一个，也可以分叉、汇合，连起来的整体叫一张「滤镜图」，用 FFmpeg 自己的写法描述。下面这张会缩放、加上标志，并把速度变成两倍。`Needs(i)` 表示第 `i` 路输入该送下一帧了；没有更多时，调用 `f.end(input=i)`：
+
+```pion
+let f = ffmpeg::Filter::open(
+  "[in]scale=1280:-2[a];[a][logo]overlay=W-w-32:32,setpts=PTS/2,fps=30",
+  [ffmpeg::video_input(1920, 1080, 30), ffmpeg::video_input(200, 80, 30, label="logo")],
+)?
+let size = f.output()? // width, height, frame rate: to configure the writer with
+let _ = f.send(ffmpeg::Frame::Video(logo), input=1)?
+f.end(input=1)?
+while true {
+  match f.receive()? {
+    Out(frame) => use_it(frame)
+    Needs(i) => { // input i: send its next frame, or `f.end(input=i)` when there is none
+    }
+    End => break
+  }
+}
+f.close()?
+```
+
+一张滤镜图可以有好几路输出。这样电影只解码一次，只有不同的部分才各做各的。下面用一个 `Reader`，同时得到两种尺寸，以及每秒一张缩略图。`outputs` 里的顺序决定各路输出的编号；`OutputEnd(n)` 表示那一路没有更多了，其他的可能还有：
+
+```pion
+let f = ffmpeg::Filter::open(
+  "[in]split=3[a][b][c];[a]scale=-2:1080[hd];[b]scale=-2:720[sd];[c]fps=1,scale=320:-2[thumbs]",
+  [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
+  outputs=["hd", "sd", "thumbs"], // their order gives the numbers below
+)?
+let small = f.output(index=1)? // to configure the second writer with
+while true {
+  match f.receive_any()? {
+    Out(0, Video(p)) => { let _ = hd.write_video_at(p.rgba, p.pts_us)? }
+    Out(1, Video(p)) => { let _ = sd.write_video_at(p.rgba, p.pts_us)? }
+    Out(_, Video(p)) => save(ffmpeg::encode_image(p, "jpeg")?)
+    Needs(i) => { // as above
+    }
+    End => break // all of them
+    _ => () // `OutputEnd(n)`: that one has no more, the others may
+  }
+}
+```
+
+[`examples/outputs`](examples/outputs/src/main.pion) 是完整的程序，带声音。在一台 4 个 vCPU 的 x86_64 Linux 虚拟机上，用 FFmpeg 7.1.6，把一段 10 秒、1080p、每秒 25 帧的 MPEG-4 + AAC 视频，做成 1080p、720p 和十张 320×180 的 JPEG：在一张滤镜图里全做完，实际用时 21.4 秒，CPU 时间 26.2 秒（3 次的中位数）；分三次跑，是 36.1 秒和 45.2 秒。实际用时少 40.6%，CPU 时间少 42.0%。
+
+有些滤镜是用来测量的，它们把结果写在经过的帧上。在 `receive` 或 `receive_any` 之后调用 `f.note(name)`，读的是最后出来的那一帧上的结果，不管它来自哪一路输出；`f.notes()` 给出全部。要把声音调到统一的响度（这里是 -16 LUFS，LUFS 是响度单位），需要走两遍，第一遍只测量。每一帧上写的是到那里为止的响度，所以以最后一个为准；第二遍里的限幅器（`alimiter`）负责压住过响的地方：
+
+```pion
+let meter = ffmpeg::Filter::open("ebur128=metadata=1", [ffmpeg::audio_input(48000, 2)])?
+// Send all the sound, and behind each frame that comes out:
+match meter.note("lavfi.r128.I")? { // LUFS up to there, so the last one counts
+  Some(value) => loudness = value
+  None => ()
+}
+// Then once more through this, into the writer; the limiter catches what gets too loud:
+let even = ffmpeg::Filter::open(
+  "volume='pow(10,(-16-(\{loudness}))/20)',alimiter=limit=0.89:level=false",
+  [ffmpeg::audio_input(48000, 2)],
+)?
+```
+
+| 找什么 | 滤镜 | 结果的名字 |
+|---|---|---|
+| 静音 | `silencedetect=noise=-50dB:d=0.5` | `lavfi.silence_start`、`lavfi.silence_end`（加上 `mono=true` 时，后面带 `.1`、`.2` 等） |
+| 黑屏 | `blackdetect=d=0.2` | `lavfi.black_start`、`lavfi.black_end` |
+| 镜头切换 | `scdet=threshold=10` | `lavfi.scd.time` |
+| 黑边（只有 GPL 版本的 FFmpeg 有） | `cropdetect` | `lavfi.cropdetect.w`、`.h`、`.x`、`.y` |
+
+这四种写的是秒数或像素数。如果静音或黑屏一直持续到结尾，就只有开始，没有结束。`volumedetect` 和 `loudnorm` 只写到 FFmpeg 的日志里，请改用 `astats=metadata=1` 和 `ebur128`。
+
+颜色查找表（LUT，一种调色用的文件）和要画到画面上的字幕都是文件，所以必须在 `files` 里列出来，而且要写绝对路径：
+
+```pion
+let look = ffmpeg::Filter::open(
+  "lut3d=\{ffmpeg::filter_path(cube)},subtitles=\{ffmpeg::filter_path(srt)}",
+  [ffmpeg::video_input(1920, 1080, 30)],
+  files=[cube, srt], // absolute paths
+)?
+```
+
+字体里缺字，FFmpeg 不当成错误：它会画成方框；完全找不到字体时，会把整行都漏掉。所以最后一张画面出来之后，要问一下。三种回答分别是：这个字体缺哪些字；没有这个字体，用到它的行都不在画面里；无法判断：
+
+```pion
+let burnt = ffmpeg::Filter::open(graph, [video], files=[srt, fonts], check_text=true)?
+// ... all pictures through it, as in the example below
+for m in burnt.missing_text()? {
+  match m.what {
+    Characters(text) => io_println(world, "\{m.font} has no \{text}")
+    Everything => io_println(world, "no font \{m.font}: the lines that use it are not in the film")
+    Unknown => io_println(world, "cannot tell what \{m.font} has")
+  }
+}
+```
+
+路径里可能有 `:`、`=`、`'`、`,`、`[`、空格这类在滤镜语言里有特殊含义的字符，`filter_path` 会把它们处理好。
+
+[`examples/transcode`](examples/transcode/src/main.pion) 是带声音的完整流程：文件、解码、滤镜、编码、MP4。
+
+## 具体行为
+
+- **读（`Reader`）**：`Reader::open`（文件）或 `open_bytes`（会复制一份字节）解码最合适的一条视频流和一条声音流；也可以只要其中一种，或者用 `video_stream` 和 `audio_streams` 指定（声音最多 32 条）。指定的流不存在时返回 `NoStream`。各帧按文件里存放的顺序给出，时间从文件开头算起。`seek` 可以跳到任意时间，不限于关键帧：下一张就是那个时刻正在显示的画面。
+- **画面**是 RGBA，按视频流自己写明的颜色矩阵和数值范围换算；没写的话，高 720 像素及以上按 BT.709，以下按 BT.601。HDR（PQ 和 HLG 两种）默认转成 SDR，适合 sRGB 屏幕：约 100 cd/m2 以内亮度不变，HDR 的白色（203 cd/m2）落在最大亮度的 90%，更亮的部分压进剩下的 10%，SDR 没有的颜色会变淡。峰值亮度用文件里写的，没写就按 1,000 cd/m2。
+  - 在 `ReadOptions` 里写 `hdr: ffmpeg::Hdr::Keep`，得到的是原样存储的颜色，和 0.5.0 之前的所有版本一样，适合自己做转换的程序。`StreamInfo.hdr` 说明源文件是不是 HDR。
+  - 读 Dolby Vision 时不使用它自己的附加数据，所以 profile 5（它不带给其他播放器看的画面）颜色是错的；HDR10+ 当作 HDR10 读。
+  - 这个转换在解码之外还要花时间（1920 x 1080 的一张，单核约 15 到 40 毫秒）。它在缩放之后进行，所以不需要大图时就要小一点的尺寸。
+  - `ReadOptions.upright`（以及 `picture_at` 的 `upright=true`）给出播放器里看到的样子：按录制时写明的方向旋转、镜像，并把像素变成正方形（把偏短的一边拉长；如果会超过上限，就缩短另一边）。这时 `Reader::info` 给出的也是处理后的尺寸，`rotation` 为 0。照片的方向写在 EXIF 数据里，也会照办，但 `info` 事先不知道。它默认关闭：如果程序自己会按 `StreamInfo.rotation` 旋转，再打开就会转两次。旋转角度不是 90 度的倍数时，画面保持原样，`rotation` 会写明角度。
+- **更细的颜色，以及输出 HDR**：`pixels: ffmpeg::Pixels::Rgba16` 表示每个通道 16 位（每个像素 8 字节）。`ReadOptions`、`VideoConfig`、`video_input` 和 `Filter::open` 里要各自设置，而且全程都要选它：如果一步是 8 位、下一步是 16 位，FFmpeg 的滤镜在转换时会有误差，最多相当于 8 位的一到两级。
+  - 编码器能写 10 位时就会写 10 位。能播放 10 位 H.264 的播放器很少，所以用 H.264 时请写明 `pixel_format: "yuv420p"`。
+  - 要写 HDR，用 `VideoConfig.transfer` 说明：用 `Hdr::Keep` 读出来，再用原来的 `StreamInfo.transfer` 写回去，HDR10 还是 HDR10，HLG 还是 HLG。它只是一个说明，不做任何转换：SDR 画面不会因此变成 HDR。编码器没有 10 位时会拒绝（`NO_DEPTH`）。
+  - `StreamInfo.light` 说明影片有多亮（MaxCLL、MaxFALL）、是在什么样的屏幕上制作的，`VideoConfig.light` 写回同样的内容。请把它传下去，否则电视只能猜。这里不做任何测量：改过亮度，或者画面是程序自己生成的，请填自己的数值，或者填 `None`。
+  - Matroska（MKV）、WebM、MP4 和 MOV 会保存它。MPEG-TS 和裸 HEVC 文件只在画面数据里带有它，所以要读出第一张之后，`StreamInfo.light` 才有值；写的时候，要 FFmpeg 7.1 或更高版本，并且编码器会写进画面里（`libx264`、`libx265`、`libsvtav1`）。
+- **两遍编码**，用来得到指定大小的文件：`Writer::measure(stats, video)` 先收一遍全部画面，只把每处有多难编码写进文件 `stats`；再用同样的 `video` 加上 `measured: stats` 写出影片。必须写明编码器和 `bit_rate`。只编一遍要靠猜：在一次后半段更难编码的测试里，`mpeg4` 和 `mpeg2video` 的大小差了约 20%，两遍只差 3%。如果看重的是质量而不是大小，用 `crf` 编一遍效果一样好，时间只要一半。`libx264`、`libx265`、`libvpx`、`libvpx-vp9`、`libaom-av1`、`mpeg4`、`mpeg2video` 和 `mpeg1video` 可以这样做，其他的会拒绝（`NO_PASSES`），硬件编码器也不行。`libx264` 和 `libx265` 会在 `stats` 旁边再写一个文件，所以请单独用一个文件夹，用完删掉。
+- **声音**默认是 16 位 PCM；写 `sample_format: ffmpeg::SampleFormat::F32` 就是 32 位浮点数。`ReadOptions`、`AudioConfig`、`audio_input` 和 `Filter::open` 里要各自设置，所以全程都要选它。这样，步骤之间超过最大音量的部分不会被削掉，24 位录音里很轻的部分也能保留。最后写成什么由编码器决定：`aac` 接收浮点数，`flac` 得到 24 位，WAV 要超过 16 位就得写明 `pcm_s24le` 或 `pcm_f32le`。
+- **写（`Writer`）**：当前这份 FFmpeg 有的封装格式和编码器都能用（用 `has_encoder` 查）。不写编码器名字，就用这种封装格式常用的那个，具体是哪个要看这份 FFmpeg 是怎么构建的。
+  - `write_video` 紧接着上一张，往后放一帧。`write_video_at` 放在离指定时间最近的那一帧；设了 `VideoConfig.variable_rate`，就正好放在那个时间，适合录屏、幻灯片，以及帧率本来就会变的影片。这时每张画面一直显示到下一张为止，最后一张按帧率显示一帧；想让它停留更久，就再写一次。
+  - MP4 和 MOV 里，一张画面最长约九小时（否则 `BadArg`）；如果画面的存放顺序和显示顺序不同（有 B 帧，也就是要参考后面画面的帧），连续几张加起来也不能那么长：这要等编码器交出数据时才发现，返回 `COPY_CONTAINER`，这个 `Writer` 也就不能再用了。GIF 一张最长显示 655 秒，一秒最多 100 张。
+  - `Writer::open` 接收 `WriterConfig`：可以有几条声音轨（封装格式能放几条就放几条，FLV、WAV 等只能放一条）、每条流的标签、封装格式的选项和 `index_first`。`Writer::create` 是只有一条声音轨时的简短写法。
+  - 编码器或选项被拒绝时，那个路径上原来的文件不受影响。封装格式自己拒绝的情况，要等原来的文件已经被替换之后才会发现。
+- **标签、章节和封面**：用 `probe` 和 `cover` 读，用 `Metadata` 写。封面是 JPEG 或 PNG，能放进 MP4、M4A、MP3、FLAC 和 Matroska；其他格式（包括 MOV）会拒绝（`COPY_CONTAINER`）。封装格式没有地方放的标签和章节会被丢掉：MP4 只保留它认识的名字（`title`、`artist`、`album`、`date`、`comment`、`genre` 等；加上选项 `movflags=+use_metadata_tags` 就什么名字都行），FLAC 和 MPEG-TS 不保存章节。章节也算进 MP4 的长度：如果章节的结尾晚于画面，文件会变长。
+- **滤镜（`Filter`）**：用 FFmpeg 自己的[滤镜语言](https://ffmpeg.org/ffmpeg-filters.html)（英文）描述一张滤镜图，最多 64 路输入，每路是 RGBA 画面或 PCM 声音；输出是一路画面或声音，也可以在 `outputs` 里起名字，最多 64 路。时间进出都是微秒，所以 `setpts`、`atempo`、`fps` 和 `trim` 会照它们的意思改变时间。有哪些滤镜要看这份 FFmpeg：比如 `eq` 和 `boxblur` 只有 GPL 版本才有，`drawtext` 要有 FreeType，`subtitles` 和 `ass` 要有 libass（没有就是 `NoFilter`）。
+- **滤镜的多路输出**（`outputs`）：滤镜图里每个没接上的末端都要起名字，而且只起一次（否则 `BadGraph`）。名字的顺序就是 `output`、`receive`、`receive_any` 和 `close_output` 用的编号（编号不存在是 `BadArg`）。只写 `receive()` 就是第一路。`sample_format` 和 `pixels` 对所有输出都有效。
+  - `receive_any` 先把任意一路已经出来的给你，然后才要新的输入，所以不会越积越多。`receive(output=n)` 只等那一路，其他几路这期间出来的会先存着，合计最多 256 MiB 的帧。超过就在处理下一张之前返回 `Other(OUTPUT_FULL)`，一张都不会丢：去取走其他几路的，或者调用 `close_output(n)`，然后继续。最后几帧可能稍微超出上限。这里只计算已经出来的帧；滤镜内部攒着的（`reverse`，或者另一路输入落后时的 `overlay`）没有人计算，只有一路输出时也是这样。
+  - `close_output` 释放存着的帧，之后再来的也丢掉。它省的是内存，不省计算；例外是某一路输入只通向这个输出：那路输入就此结束，`send` 会返回 `false`。
+  - 提前结束的输出（`trim`）只结束它自己。滤镜图里有东西出错时，已经出来的帧还能取走，之后每一路都返回同一个错误。
+  - 滤镜图自己产生的画面（`movie`、`testsrc`），没有输入可以等。FFmpeg 为某一路找下一帧时，找到之前不会返回；这期间 `movie` 或 `testsrc` 送给另一路的画面，这个包既不计算也不阻止：`movie=a.mkv,split[x][y];[x]select=0[none]` 会把整部电影读进内存。所以请用 `Reader` 读文件，再像其他输入一样用 `send` 送进去；`testsrc`、`color` 之类要写明 `duration`，或者在后面接 `trim`。
+- **字体里没有的字**（`check_text`、`missing_text`）：对 `subtitles` 和 `ass`，依据的是 libass 画字时报告的情况，所以只包括到目前为止的画面里出现过的行；顶替用的字体里有的字也算有。`drawtext` 自己什么都不说，所以是拿你询问时它的文字，去 `fontfile` 里查：不包括 `%{...}` 代表的内容；用 `expansion=strftime` 时，也不包括 `%Y` 之类。`timecode` 按十个数字全都用到来算。没写 `fontfile`（有些系统会自己找一个）、字体的字符表损坏，或者用了 `text_source`，回答都是 `Unknown`（无法判断）。
+  - FFmpeg 整个进程只有一个日志回调函数。`check_text` 会把自己的装上去（已经装过就不再装），并把所有日志继续转给 FFmpeg 自带的那个；程序自己先装过的会被换掉。FFmpeg 读取这个回调时不加锁，所以请在其他线程开始用 FFmpeg 之前，先打开第一个这样的滤镜。如果程序之后又装上自己的回调，它就被顶掉了：字幕会回答 `Unknown`，也不写字体名。
+- **字幕**：`read_subtitles` 给出纯文字；如果有样式，`styled` 里还有带 ASS 代码（斜体、颜色、位置）的同一段文字；写的时候会转成目标格式有的样式。这样读出来再写回去，会丢掉 ASS 脚本里的样式表、字体和注释，以及每行里除一个以外的其他字段：要保留它们，就直接复制那条流。
+  - SubRip（`.srt`）和 WebVTT（`.vtt`）用空行表示一条字幕结束，所以写的时候会去掉文字里的空行（SubRip 里，只有空格的行也会去掉）。SubRip 没有办法写出字面上的 `<b>`：再读回来会变成粗体。
+  - MP4 同一时间只显示一条：几条重叠时，会合成一条，包含所有文字。文件开始之前就出现的字幕，从文件开头算起；那时已经结束的不会给出。文件里只有字幕时，至少要有一条能显示出文字，否则不会产生文件（`COPY_EMPTY`）。
+  - ASS 的时间精确到 10 毫秒，SubRip 和 WebVTT 精确到 1 毫秒。文字必须是 UTF-8（或者带字节顺序标记的 UTF-16），否则是 `InvalidData`。藏在画面数据里的隐藏字幕（closed captions）不会读。
+- **ASS 脚本的颜色**：从 FFmpeg 8 开始，如果脚本的 `[Script Info]` 里没有 `YCbCr Matrix: None`，`subtitles` 和 `ass` 会按「有限范围」给文字上色，在 RGBA 画面上也一样：白色变成 235，黑色变成 16。解决办法是在滤镜前面加 `format=yuv444p,`，或者把那一行写进脚本。SRT 文件不受影响。
+- **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。`h264_nvenc` 和 `hevc_nvenc`（8 位和 10 位）在 Tesla T4 上测过。VAAPI 编码还没有在真实设备上试过。
+- **硬件解码**：在 `ReadOptions` 里写 `hardware: ffmpeg::Hardware::Auto`，如果有 VideoToolbox、VAAPI、Direct3D 11 或 CUDA 设备，而且 FFmpeg 能用它解这条流，就交给它，否则用 FFmpeg 自己的解码器；`Reader::uses_hardware` 说明实际用的是哪种。
+  - 设备在影片中途出错时，FFmpeg 自己的解码器从上一个关键帧接手，一直用到影片结束：画面不缺也不重复，只是下一张要多等一会儿，相当于从那个关键帧重新解码过来。为此 `Reader` 会保留从上一个关键帧起的数据包，最多 64 MiB；两个关键帧之间超过这个量时，`Reader::read_frame` 会返回设备的错误。
+  - 用 VideoToolbox 和 CUDA 测过（Tesla T4，FFmpeg 6.1）。T4 解出的 H.264、VP9，以及 8 位和 10 位的 HEVC，和 FFmpeg 自己的解码器一个比特都不差；MPEG-2 和 Motion JPEG 有个别像素点最多差 11（满值 255）。T4 上测的是影片中途真实发生的故障，VideoToolbox 上是模拟的故障。VAAPI 和 Direct3D 11 还没有在真实设备上试过。
+  - 它默认关闭：它省的主要是 CPU 的工作量，不一定更快。在一台同时忙着别的事的 Apple M5 Max 上，把 10 秒 3840 x 2160、每秒 30 帧的视频解成 RGBA：H.264 的 CPU 时间从 8.0 秒降到 0.9 秒，10 位 HEVC 从 26.2 秒降到 12.9 秒，但 H.264 并没有更早完成。帧是 `Bytes`，所以画面最后都会回到普通内存。在 Android 上没有变化：MediaCodec 不在这几种之内。
+- **网络**（`open_url`）：只有 `Reader::open_url` 和 `Writer::open_url` 会去连接别人。它们只用一份名单里的协议，播放列表、跳转或 `tee`（同时写到几个地方的格式）指向别处时也一样。不写名单，就由地址决定：比如 `https` 的地址绝不会转到 `http`。
+  - 每个要等对方的调用，超过 `timeout_ms`（默认 10 秒，0 表示一直等）就放弃，返回 `NET_TIMEOUT`。还在打开时，别的线程可以用 `Cancel` 中止；打开之后用 `close`。
+  - 连接断了，碰上的那次调用会报错，之后的每次调用也都报错，绝不会当成影片结束。有两种协议分不清是正常结束还是断了：等着别人推 RTMP 过来的 `Reader`，对方推完时得到 `Other(-5)`；SRT 结束时也是一个错误。这时最后几张画面可能会缺。用 SRT 和 UDP 发送时，`Writer` 在 `close` 之前刚发出的内容可能会丢。
+  - 服务器让跳转到别的地址时，只在名单允许的协议内跟过去。FFmpeg 8.1 之前，从 `https` 跳到 `http` 虽然会被拒绝，但那时已经向 `http` 地址发过请求了。
+  - 写到 `tee` 时，只要有一路输出失败，不管是一开始还是中途，整个 `Writer` 就以 `OUTPUT_FAILED` 失败，错误信息里写明是哪一路、为什么。允许某一路失败，就在它前面写 `[onfail=ignore]`：其他几路会继续；它只是卡住时也一样，等过了 `timeout_ms` 就继续。全部失败时，`Writer` 也会失败。
+  - 错误信息，以及 FFmpeg 在这些调用期间写的日志，提到地址时只写主机名：没有密码，也没有推流密钥。
+  - 能用哪些协议，取决于你链接的那份 FFmpeg 是怎么构建的：用 `has_protocol("srt")` 查。`bundled/` 的版本一种网络协议都没有；缺哪一种，`NET_NO_PROTOCOL` 的错误信息会说明。
+  - 浏览器里没有这个功能。`Remuxer` 只接受文件。
+- **按需取数据（`Feed`）**：这时 FFmpeg 不连接任何人，所以向谁要数据只由你的程序决定。放在 `Feed` 里的播放列表会被拒绝，和从内存打开时一样：[`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 用同样的方式播放 HLS 和 DASH。总大小必须事先知道。`Reader::open_feed`、`read_frame` 和 `seek` 会等取数据的线程：绝不要在那个线程上调用它们，也不要在不能等待的线程上调用。如果那个线程没了或卡住了，等到 `timeout_ms`（默认 30 秒）内没有来任何需要的数据，它们就返回 `FEED_TIMEOUT`；只要来了一个需要的字节，就重新计时。调用 `Feed::fail` 之后，会立即返回 `FEED_FAILED`。这类失败绝不会被当成影片结束，而且这个 `Reader` 从此一直是失败状态。浏览器里没有这个功能。
+- **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
+- **没有的**：把图片形式的字幕（PGS、DVD、DVB）读成文字。它们可以原样复制。
+
+### 不重新编码的复制（`Remuxer`、`remux`）
+
+- **输出**：先写到旁边的 `<path>.<random>.part`，全部完成后才改成正式的名字。取消或失败后，这个临时文件会被删除，原来那个路径上的文件不受影响；只有进程被强行杀掉时，才会留下 `.part` 文件。输出可以就是其中一个输入。如果那个路径是符号链接，它会被新文件取代，它指向的文件保持原样；指向的不是普通文件时会拒绝。
+- **片段的开头**：视频只能从关键帧开始：你要的那一刻正好有关键帧，就从它开始；没有，就从之前最近的那个开始。声音也从同一处开始。实际位置看 `starts`，事先想知道用 `keyframe_before` 和 `keyframes`。有些画面显示在这个关键帧之前，却要靠已经剪掉的内容才能解码（这叫「开放 GOP」），它们会被去掉。
+- **准确的开头**（`hide_before_start`，默认关闭）：文件仍然从关键帧开始，只是用 MP4 的编辑列表（文件里告诉播放器该放哪一段的记录）让播放器从 `start_us` 那张画面开始放，声音也一样。**前面的内容仍然在文件里。它只是不给观众看，并没有删掉：谁都能把它取出来，不理会编辑列表的播放器还会直接放出来。绝不能用它剪掉隐私内容；要剪掉，就把那一段重新编码。** 只有第一个片段可以这样做（否则 `COPY_HIDE_LATER`：编辑列表如果用在文件中间，每个接头处都会停顿），而且只有 MP4 和 MOV 可以（否则 `COPY_MP4_ONLY`）；做不到时，它不会悄悄退回到关键帧。
+- **片段的结尾**：从 `end_us` 起显示的画面会去掉。例外：结尾之前的 B 帧要靠后面那一张才能解码，所以到那一张为止的会留下（一般是 1 到 3 张）。
+- **拼接**：每个片段都要有第一个片段的那些流，并且编码、尺寸、像素格式、颜色标记、旋转、声音格式（两个文件都写明了声道布局时也会比较）和编码头信息都相同；否则会用 `JOIN_*` 错误码说明哪里不同，而且什么都不写。同一次录制、同一种相机设置或同一次导出的片段，通常符合要求。后面的片段如果是 H.264 或 HEVC，还必须从 IDR 画面开始（IDR 是一种彻底的关键帧，它后面的画面不会参考它前面的）：如果从开放 GOP 的关键帧开始，解码器会接着用上一个片段的画面去解（`JOIN_OPEN_GOP`）。
+- **其他文件的声音和字幕**（`tracks`）：和所有片段同时播放，在新文件里排在片段自己的流后面；从 `offset_us` 开始，到最后一个片段结束时为止。`offset_us` 为负数时，字幕会从它那个文件的开头读起，因为很早开始的一条可能还没结束。片段自己有声音时，播放器默认放的是它：用 `streams=Streams::Video` 可以去掉。这里不会循环、不会淡入淡出、也不会混音：要这些效果，就像上面说的那样重新编码声音。
+- **时间**：只要封装格式允许，都从 0 开始，不管输入自己的时钟是多少（MPEG-TS 的时钟每 26.5 小时归零一次，也没问题）。片段相接的地方，下一段从上一段画面结束时开始，声音连续不断；声音相对画面的偏移不到半个数据包（AAC 是 11 毫秒），而且不会随片段增多而累积。
+  - 如果一个片段里的解码时间往回跳超过一秒，或者按这些时间会得到超过 35 年的文件，就当作 `InvalidData` 拒绝。**时钟被往回拨过，不一定都能这样查出来**：两张画面之间本来的间隔，会掩盖掉同样多的回跳；而 Matroska 不存解码时间，只能从显示时间推算。如果画面之间隔着好几秒（幻灯片、延时摄影、某些监控摄像头），复制可能成功，但画面会互相重叠：测到的例子里，一个 MPEG-TS 文件每张间隔 1 到 12 秒、时钟回拨 11 秒，重叠了 9.2 秒；一个 Matroska 文件每 3 秒一张、回拨 6.1 秒，重叠了 3.1 秒。
+  - 声音中间的空白保持在原处。只有一种例外：MP4 或 MOV 里，有些编码的数据包不写明自己有多长（QCELP、EVRC、没有普通核心部分的 DTS），如果片段正好从空白中间开始，声音可能晚好几秒。
+- **会保留的**：旋转、颜色标记、HDR 信息、像素形状、每条流的语言和其他标签；标题，以及输出格式认识的其他标签；章节会随片段一起剪切和移动。MP4、M4A、MP3、FLAC 和 Matroska 里的封面也保留。给了 `metadata` 时，就用它代替片段自己的标签、章节和封面。
+  - 封装格式能直接放下的字幕会保留（不做转换；MPEG-TS 能放 DVB 字幕和图文电视）。片段结束时还在显示的字幕，随片段一起结束，不会推迟下一个片段。后面还有片段时，字幕在实际复制的画面和声音结束时结束，即使它们比你要的结尾更早结束。这个位置在加入下一个片段时，从结尾附近的数据包里读出；读不出来（例如没写总长度的直播录像），就把整个片段再读一遍。
+  - PGS 字幕（蓝光）是例外：每条后面跟着一条空的，用来把它从屏幕上去掉。如果片段正好在两者之间结束，这条字幕会一直显示到下一条出现，也就是会盖在下一个片段上。
+- **会丢失的**：其他封装格式里的封面、时间码和其他数据轨、附带的字体、输出格式没有地方放的标签（QuickTime 自己的那些，`com.apple.*`），以及除第一个以外所有片段的标签和封面。写了 `metadata=Some(..)`，文件原来关于自己的说明就一点都不留，但每条流保留自己的标签。如果某个片段的文件没有确切写明总长度（Matroska 里的直播录像、某些 MPEG-TS），它后面那些片段的章节也会丢：写的时候还不知道该放在哪里。Matroska 的时间会四舍五入到毫秒。FFmpeg 5.1 不会把旋转写进 Matroska（6.1 会）。
+- **原来就藏着的开头**：MP4 编辑列表藏起来的画面，如果输出是 MP4 或 MOV，而且它们排在最前面，就继续藏着。其他情况下会显示出来，这种片段的 `starts` 小于 0。有多段编辑的影片也是这样：各段之间的内容会被复制，也会显示出来，因为只有开头能藏。想得到和播放器里完全一样的内容，就解码后重新编码。
+- **会拒绝的**：带 B 帧的裸 H.264 和 AVI，它们的数据包没有时间（`COPY_NO_TIMES`）；把 FLAC 流的一部分写成 `.flac` 文件，因为它的帧带编号（`COPY_CONTAINER`：改用 `.mka` 或 `.mp4`）；各条流在文件里离得太远，要在内存里等超过 64 MiB 才能等到对应画面的文件（`Limit`；文件本身可能没有问题）。
+- **MP4 的索引**：默认放在末尾，和 FFmpeg 一样，所以网页要先去取文件末尾才能播放。`index_first` 把它放到开头：为此文件会写两遍，第二遍在最后一次 `step` 里进行，可能和复制整个文件一样久（这时调用 `close` 也能停下）。只有 MP4 和 MOV 可以（否则 `COPY_MP4_ONLY`）。
+
+### 复制时改数据包（`bsf`）
+
+这里用的是 FFmpeg 的码流滤镜（bitstream filter），写法和它的 `-bsf` 选项一样：直接改压缩好的数据包，不解码也不编码。`remux` 和 `Remuxer::create` 接收一个列表，每一项写明新文件里的哪些流、用哪些滤镜。
+
+下面先是改正写错的颜色标记（这个文件其实是 HDR10），同时去掉它的 SEI 附加信息；然后是取出不带封装的 H.264（裸流），以及转成 MPEG-TS，封装格式需要的转换会自动完成：
+
+```pion
+// A file that says the wrong colours (here: it is HDR10), without its SEI messages
+let hdr = "h264_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9"
+ffmpeg::remux("right.mp4", [ffmpeg::clip("in.mp4")], bsf=[("v", hdr + ",filter_units=remove_types=6")])?
+
+// The bare H.264 of a file, and an MPEG-TS
+ffmpeg::remux("out.h264", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Video, bsf=[("v", "h264_mp4toannexb")])?
+ffmpeg::remux("out.ts", [ffmpeg::clip("in.mp4")])? // what a container needs happens by itself, as ever
+```
+
+- **哪些流**：`""` 是全部，`v`、`a`、`s` 分别是全部视频、声音、字幕，`a:1` 是第二条声音，`2` 是第三条流，都按新文件里的顺序数。一条流符合好几项时，最后一项算数。一条流都对不上的写法是错误（`BSF_STREAM`）。封面从不过滤，也不计数。
+- **滤镜的写法**：`name=option=value:option=value,name`，引号和反斜杠的规则和 FFmpeg 一样，每条流最多 16 个。`has_bsf` 可以查当前这份 FFmpeg 有没有某一个。
+- **拼接的片段**：整条流从第一个片段到最后一个，都经过同一串滤镜。所以 `setts` 的 `N` 会一直数下去，它的时间以第一个片段的时间单位计。片段能不能接在一起，是在滤镜之前判断的：滤镜不能让两个不同的片段变得能接。
+- **时间**：先剪好、排好各个片段，滤镜拿到的是这之后的时间，并且已经舍入到封装格式能存的精度（Matroska 是毫秒）。滤镜可以移动或丢掉数据包；但如果数据包没有时间、显示时间早于解码时间，或者往回跳超过一秒，就是错误（`BSF_FAILED`）；一条流什么都没剩下也是。不带数据的数据包会绕过滤镜，因为滤镜会把它当成结束；如果用的是会改时间或要等更多数据包的滤镜（`setts`、`dts2pts`、`pcm_rechunk`、各种合并的），遇到这种包就是错误。
+- **封装格式里写的内容**会跟着流一起改，因为播放器首先相信 MP4 自己写的。视频的 `*_metadata` 滤镜会同步这些：颜色的原色、传输特性、矩阵和范围，像素形状（`sample_aspect_ratio`，MPEG-2 是 `display_aspect_ratio`），以及 H.264 和 HEVC 用 `crop_*` 之后的画面尺寸。其他选项（level、profile、帧率等）只改流本身。
+- **错误**都是 `Other`，带有 `BSF_REFUSED`、`BSF_MISSING`、`BSF_OPTION`、`BSF_STREAM` 或 `BSF_FAILED`，`message()` 会说出是哪个滤镜、选项或流。除了最后一个，都在产生文件之前就会报告；任何一个都不会留下文件。
+
+能用的滤镜如下。每一个都在 FFmpeg 5.1 到 9.1 的源码里读过：不会打开文件或连接、不会加载代码、不会按名字找编码器，也不需要设备。其他名字一律 `BSF_REFUSED`。
+
+| 滤镜 | 做什么，选项可以是什么 |
+| --- | --- |
+| `apv_metadata`、`av1_metadata`、`h264_metadata`、`hevc_metadata`、`lcevc_metadata`、`mpeg2_metadata`、`opus_metadata`、`prores_metadata`、`vp9_metadata`、`vvc_metadata` | 改写头信息。选项是数字；`sei_user_data` 是写进流里的文字 |
+| `aac_adtstoasc`、`h264_mp4toannexb`、`hevc_mp4toannexb`、`vvc_mp4toannexb`、`dump_extra`、`remove_extra`、`extract_extradata`、`av1_frame_merge`、`av1_frame_split`、`evc_frame_merge`、`vp9_superframe`、`vp9_superframe_split`、`vvc_frame_merge` 等 | 同样的数据换一种装法：用起始码还是用长度分隔，头信息放在数据包里还是旁边。选项是数字和开关 |
+| `filter_units`、`h264_redundant_pps`、`chomp`、`dca_core`、`eac3_core`、`truehd_core`、`vp9_raw_reorder`、`mpeg4_unpack_bframes`、`pgs_frame_merge`、`dovi_rpu` 等 | 去掉某些部分，或者整理顺序。选项是数字 |
+| `mjpeg2jpeg`、`mjpegadump`、`imxdump`、`mov2textsub`、`text2movsub`、`media100_to_mjpegb`、`ahx_to_mp2`、`mp3decomp` 等 | 把一种编码的一种形式变成另一种。封装格式能不能放，按变成之后的判断：用 `mov2textsub`，MP4 的字幕就能放进 Matroska |
+| `setts`、`dts2pts` | 改时间。只有算术 |
+| `noise`、`null`、`showinfo`、`trace_headers`、`dv_error_marker` | 故意弄坏数据、什么都不做，或者写到 FFmpeg 的日志 |
+| 不允许：`lcevc_merge`，它要两条流；`eia608_to_smpte436m` 和 `smpte436m_to_eia608`，它们有一头是数据流 | |
+
+和 `ffmpeg` 命令比较过（7.1.6，两边用同样的库）：31 条带 `-c copy -bsf` 的命令，涉及 H.264、HEVC、VP9、AV1、MPEG-2 和 AAC 等编码，以及 MP4、Matroska、WebM、IVF、MPEG-TS 和裸流。数据包逐字节相同；时间也相同，只有 MPEG-TS 转 Matroska 的一些声音差 1 毫秒。有五处是故意不同的：
+
+| | `ffmpeg` 命令 | 这里 |
+| --- | --- | --- |
+| 滤镜处理某个数据包失败 | 继续，留下缺了这些数据包的文件；退出码可能是 0 | `BSF_FAILED`，不留文件 |
+| 给不存在的流写了滤镜 | 不作声地忽略 | `BSF_STREAM` |
+| 封装格式里写的颜色、形状和尺寸 | 颜色和尺寸只在某些版本、某些滤镜下会跟着改，像素形状不会 | 和流里写的一致 |
+| 把 MP4 或 Matroska 转成 MPEG-TS 或裸流，用了 `h264_metadata` 等会产生起始码的滤镜，前面却没有 `h264_mp4toannexb` | 除非数据包里本来就有，否则文件缺少编码头信息，什么播放器都放不了 | 自动先加上 `h264_mp4toannexb`（以及 `hevc_`、`vvc_` 的） |
+| `mov2textsub`、`text2movsub` | 什么流都收，编码名字也不改：文件说自己是 MP4 字幕，里面却是纯文字 | 只收对应格式的字幕，文件里写的和实际内容一致 |
+
+MPEG-TS 装声音的方式和命令行的默认方式不同，用不用滤镜都一样：每个 PES 包（MPEG-TS 里的一层包装）只放一个声音数据包，相当于命令行加 `-muxdelay 0`。声音本身相同。
+
+## 安全
+
+- 句柄（指向底层对象的编号）是私有的，每个只用一次：关掉之后，旧的不会碰巧指到后来的新对象。关闭时会先等进行中的调用结束；`close` 之后，任何线程上的调用都返回 `BadHandle`。同一个句柄上的调用一个接一个执行，不同句柄可以同时运行。
+- 路径永远只当作本地文件，不会当成网址；写文件时也一样，包括那种封装格式自己另外打开的所有文件。如果一个文件里提到其他文件（播放列表），也只能碰到本地文件；从字节打开的什么都碰不到。FFmpeg 只在 `Reader::open_url` 和 `Writer::open_url` 里连接网络。
+- **`open_url` 的名单只管用什么协议，不管连的是谁**：陌生人给的地址，或者它背后的播放列表，仍然可能指向你内网里的机器。这种地址请用 `Feed` 或 `ffmpeg_stream`，照 `examples/remote` 和 `examples/play` 的做法来连。系统查询域名的过程无法打断：`timeout_ms`、`Cancel` 和 `close` 要等查完才起作用。
+- 默认会检查服务器的证书，也检查证书是不是发给这台服务器的。8.0 之前、用 OpenSSL 构建的 FFmpeg 做不到；对 `rtsps`，8.0 之前的所有版本都做不到。这时 `open_url` 以 `NET_UNVERIFIED` 失败：意思是这份 FFmpeg 没法检查，不是说服务器有问题。写上 `options=[("tls_verify", "0")]` 仍然能连，但**这样就不知道对方到底是谁**。用 mbedTLS 构建的 FFmpeg，需要用 `("ca_file", path)` 指定一份可信证书机构的文件。
+- FFmpeg 8.0 之前，要从一个地址打开 DASH 清单，`protocols=["file", "http", "https", "tls", "tcp"]` 必须写全，还要写 `("tls_verify", "0")`，否则返回 `NET_UNGUARDED`：对于清单里写的地址，那些版本不会遵守比这更严的限制。`ffmpeg_stream` 没有这个问题。
+- FFmpeg 8.0 之前的版本，完全不打开 DASH 清单（`.mpd`）（`DASH_REFUSED`）：其中有些版本会去连接清单里写的任何地址。请用 [`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 播放。这个包 0.11.0 之前的版本会打开它们；所以配上 FFmpeg 5.1.0 到 5.1.6、6.0.0 到 6.0.1、6.1.0 到 6.1.2、7.0.0 到 7.0.2 和 7.1.0 时，陌生人给的文件能让程序去连接任意地址，包括内网里的。Ubuntu 24.04 带的就是其中之一（6.1.1）。浏览器版本不受影响。
+- AviSynth 脚本（`.avs`）一律不打开（`SCRIPT_REFUSED`）：FFmpeg 会执行它们，而脚本能加载程序库。只有带 AviSynth 构建的 FFmpeg 才认识这种文件，很多现成的 Windows 版本就是；这个包 0.11.0 之前没有拦住它们。
+- 滤镜图只能读调用者在 `Filter::open(.., files=[..])` 里用绝对路径列出的文件，不列就一个都不能读。只允许已知的滤镜，不管用什么写法；每一个都在它的代码运行之前检查。其余的都是 `FilterRefused`：
+
+  | 滤镜图里写了什么 | |
+  | --- | --- |
+  | `lut3d`、`lut1d`、`subtitles`、`ass`、`movie`、`amovie`、`arnndn`；`drawtext` 的 `fontfile` 和 `textfile`，`curves` 和 `selectivecolor` 的 `psfile`，等等 | 只能是列出的文件。比较之前会先把 `.`、`..` 和链接解析掉，FFmpeg 拿到的是列表里的路径，不是滤镜图里的 |
+  | `subtitles` 和 `ass` 的 `fontsdir` | 同上，但列出的是文件夹。里面的每个文件都会读 |
+  | 给 `movie` 或 `subtitles` 的文件又引用别的文件（HLS、DASH、拼接列表、图片序列）；网址；`movie` 的 `format_name` 和 `format_opts` | 绝不允许 |
+  | 写明要写入某个文件的选项：`psnr` 的 `stats_file`、`metadata` 的 `file`、`curves` 的 `plot` 等 | 绝不允许 |
+  | `sendcmd`、`zmq`，它们会在运行中改动其他滤镜 | 绝不允许 |
+  | `frei0r`、`ladspa`、`lv2`，它们会加载代码 | 绝不允许 |
+  | 需要设备或屏幕的（`*_vulkan`、`*_cuda`、`ddagrab` 等） | 绝不允许 |
+  | 按名字指定编码器，因为它可能属于某个设备：`uspp` 的 `codec` | 绝不允许 |
+  | `realtime`、`arealtime`、`cue`、`acue`，它们会一直睡到某个时刻 | 绝不允许 |
+  | 其他会打开文件的滤镜：`sofalizer`、`removelogo`、`libvmaf`、`vidstab*`、`dnn_*` 等 | 绝不允许 |
+
+  列出的路径必须是普通文件，`fontsdir` 则是文件夹：管道或设备可能让它永远卡住，所以 `open` 会拒绝（`BadArg`）。滤镜使用期间，不能让你不信任的人有机会修改或替换列出的文件：有些文件是先检查，之后再由 FFmpeg 重新打开的。
+
+  `arnndn` 的模型文件会先完整读一遍再交给 FFmpeg，因为 9.1 之前的版本在模型各层对不上时，会读到数组外面去；这种文件返回 `InvalidData`。
+- 滤镜图不能有环，也就是数据又回到它经过的滤镜（`BadGraph`）：比如遇到 `amix` 和 `acrossfade`，FFmpeg 会卡死或耗尽内存。所以必须有环才能用的 `feedback` 不能用。最多 1024 个滤镜（`Limit`）。
+- 滤镜图仍然可以占用任意多的时间和内存。可以把陌生人给的数字放进去，绝不要把他们给的文字放进去。
+- 超过 2^28 个像素，或者单边超过 65,535 的画面会被拒绝（`Limit`）。
+- `WriterConfig.options`、`format` 和编码器的选项只能由程序自己写：绝不要把陌生人写的内容放进去。其中有些会让它再写出其他文件（`hls`、`segment`、`tee`）。
+- 别人给的文件，FFmpeg 就在你的程序进程里解码。请及时更新你用的那份 FFmpeg。
+
+## 行为变化
+
+为旧版本写的程序可能会注意到的变化，以及该怎么办。
+
+| 版本 | 以前 | 现在 | 要改什么 |
+| --- | --- | --- | --- |
+| 0.14.0 | 写本地文件时，可能通过封装格式连上网络：`tee` 的某一路输出是网址，或者用了 `hls_segment_filename` | `Other(NET_NOT_ALLOWED)` | 用 `Writer::open_url`，写上 `network(protocols=["file", ..])` |
+| 0.14.0 | 写本地文件时可以用 `fifo`、`rtsp` 和 `sap` 格式，`tee` 可以用 `use_fifo` 或 `fifo_options`：FFmpeg 打开它们的输出时，没有办法检查 | `BadArg` | RTSP 用 `Writer::open_url`。`tee` 里慢的那一路会拖住其他几路；请单独为它开一个写入器，放在另一个线程上 |
+| 0.14.0 | FFmpeg 8.1 之前，`tee` 有一路输出失败时会丢下它继续，而且不告诉任何人（7.1.6 已修好） | 不管哪个版本的 FFmpeg，整个写入都以 `Other(OUTPUT_FAILED)` 失败 | 允许失败的那一路，在它的选项里写 `onfail=ignore` |
+| 0.11.0 | 用任何 FFmpeg 都会打开 DASH 清单，而 8.0 之前的一些版本会去连接清单里写的地址 | FFmpeg 8.0 之前是 `Other(DASH_REFUSED)`，不管来自文件、字节还是按需取的数据；8.0 起没有变化 | 用 `ffmpeg_stream` 播放 |
+| 0.11.0 | 如果 FFmpeg 带有 AviSynth，就会执行 AviSynth 脚本 | `Other(SCRIPT_REFUSED)` | 用 AviSynth 自己的工具执行脚本，再打开它写出的视频 |
+| 0.7.2 | FFmpeg 7.1 之前，可变帧率的文件用 NVIDIA 编码器（`h264_nvenc`、`hevc_nvenc`）会以 `Other(-22)` 失败 | 可以用了；那些版本会弄错 B 帧的时间，所以编码时不用 B 帧 | 不用改 |
+| 0.7.2 | NVIDIA 显卡在画面取回途中出错时，那张画面可能是乱的：9 之前的 FFmpeg 不会报告 | 这张画面也由 FFmpeg 自己的解码器给出，和其他故障一样 | 不用改 |
+| 0.7.2 | 宽或高是奇数的影片，从 NVIDIA 显卡出来时比 `Reader::info` 说的多一列或一行；高是奇数时，颜色还略有偏差 | 尺寸和影片一致。高是奇数的交给 FFmpeg 自己的解码器 | 不用改 |
+| 0.7.1 | `open_memory` 写 `f4v` 和 `psp`，带选项 `movflags=+faststart` 时，会在 `finish_bytes` 失败，和 0.6.0 之前的 `mp4` 一样 | `open_memory` 直接返回 `BadArg` | 去掉这个选项，或者写到文件 |
+| 0.7.0 | 用 `upright` 时，像素偏窄（宽小于高）的画面会变窄 | 改为变高，一行都不会少。如果那样会超过上限，就和以前一样变窄 | 尺寸从 `Reader::info` 或画面本身取，给编码器之前取成偶数 |
+| 0.6.0 | `video: false` 同时 `video_stream` 是负数：负数被忽略 | `BadArg` | 让 `video_stream` 保持 `None` |
+| 0.6.0 | 第二遍编码（`measured`）没写 `encoder` 时，用封装格式常用的那个 | `BadArg` | 写明编码器，和 `Writer::measure` 用的相同 |
+| 0.6.0 | `Filter::send` 接受 `samples` 和 `pcm` 长度对不上的声音，并以长度为准 | `BadArg` | 填每个声道真实的采样数，或者填 0，表示 `pcm` 里有多少算多少 |
+| 0.6.0 | `open_memory` 带选项 `movflags=+faststart` 时，会在 `finish_bytes` 失败 | `open_memory` 直接返回 `BadArg` | 去掉这个选项，或者写到文件 |
+| 0.6.0 | 用 `Pixels::Rgba16` 时，来自 10 位灰度，以及经过缩放的 10 位 RGB 的白色是 65472；介于 0 和最大值之间的 alpha 最多差 0.2% | 白色是 65535，alpha 正确 | 不用改，除非程序会比较精确的数值，或者自己做过补偿。`Rgba8` 和以前一样 |
+| 0.6.0 | 用 `upright` 时，如果像素偏宽，拉宽后会超过上限的画面就保持存储时的尺寸，所以形状不对 | 宽度不变，改为变矮 | 尺寸从 `Reader::info` 或画面本身取，不要写死 |
+| 0.6.0 | `Cue.styled` 里的 `\h` 会原样以这两个字符写进 SubRip、WebVTT 和 MP4 | 写成不换行的空格（U+00A0） | 不用改；自己替换过它的程序可以不再替换 |
+| 0.5.0 | HDR 画面的颜色按存储时的样子给出 | 转成 SDR 给出 | 想要以前的方式，写 `hdr: ffmpeg::Hdr::Keep` |
+
+## 安装和许可证
+
+需要 FFmpeg 5.1 或更高版本，用系统里的动态库：
+
+| 系统 | 怎么装 |
+| --- | --- |
+| Linux | `apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`，或者 `apk add ffmpeg-dev` |
+| macOS | `brew install ffmpeg` |
+| Windows | 在 MSYS2 里运行 `pacman -S mingw-w64-ucrt-x86_64-ffmpeg`，配合 Pion 链接时用的 UCRT64 GCC；运行程序时，它的 `ucrt64/bin` 要在 `PATH` 里 |
+
+iOS 和 Android 没有这样的系统库。给它们写的程序，或者不想让用户自己装东西的程序，要自带一份：[`bundled/`](bundled/README.md)（英文）为此构建 LGPL 许可的 FFmpeg，并写明程序要在 `pion.toml` 里加什么、为许可证要做什么。其中的 `-text` 版本还能画字幕和文字（`subtitles`、`drawtext`），大约多 2.5 MB；其他版本没有这些滤镜。系统目录总是最后才找，所以程序自带的那份优先。如果另一个依赖还是带进了主版本号不同的 FFmpeg，那么每次打开都会以 `Other(ffmpeg::LIBRARY_VERSION)` 失败，`message` 会说出是哪个库、两个版本各是多少。
+
+这个包是 MIT 许可，不含 FFmpeg 的代码。FFmpeg 本身是 LGPL 2.1 或更高版本，`bundled/` 构建的也是；如果构建时带了 `libx264` 之类的部分，就是 GPL，Debian 和 Homebrew 的版本就是这样。**分发 `-text` 版本时，请按 LGPL 3**：它们包含 FreeType，严格来说，FreeType 的许可证和 LGPL 2.1 不能放在一起（[详细说明，英文](bundled/README.md#text-and-subtitles)）。其他版本可以继续按 2.1。和 FFmpeg 一起分发的程序，必须遵守它的许可证；`license()` 返回当前这份的许可证，对 `-text` 版本它也返回「LGPL version 2.1 or later」，因为 FFmpeg 自己就是这样说的。缺少这些库时，程序无法启动。

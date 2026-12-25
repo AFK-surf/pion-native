@@ -105,10 +105,9 @@ build_rest() {
   "$PIONC" run packages/win_ops/e2e/threads
 }
 
-# Its documents against the code first. The Linux runner has io_uring, so a run that leaves it out is a failure.
+# The Linux runner has io_uring, so a run that leaves it out is a failure.
 run_aio() {
-  "$PIONC" run packages/aio/e2e/docs &&
-    "$PIONC" run packages/aio/examples/hello &&
+  "$PIONC" run packages/aio/examples/hello &&
     PION_AIO_REQUIRE_URING=1 "$PIONC" run packages/aio/e2e/threads &&
     aio_none || return 1
   # Where the system lets no thread start. Linux alone counts threads there.
@@ -162,6 +161,7 @@ say "formatted and checked"
 start test no_failed "$PIONC" test --json $(flags --exclude) .
 start build build_rest
 start aio run_aio
+start docs "$PIONC" run packages/aio/e2e/docs # aio, ffmpeg and ffmpeg_stream: only text, so no FFmpeg is needed
 start web node --test packages/ffmpeg/web/test/unit.test.mjs # the rest needs what build.sh makes, and Chrome
 if with_ffmpeg; then
   start ffmpeg no_failed "$PIONC" test --json packages/ffmpeg

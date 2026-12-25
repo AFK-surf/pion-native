@@ -1,10 +1,29 @@
 # ffmpeg_stream
 
+[中文说明](README.zh.md) · [Every type and function](API.md)
+
 Plays HLS (RFC 8216) and DASH (ISO/IEC 23009-1) with [`ffmpeg`](../ffmpeg): gives the pictures and the sound of a stream, goes to any time, and changes the quality on the way.
 
 **It opens no connection.** It says which address it needs next, and the program fetches it, or refuses. Every address in a playlist or a manifest was written by somebody else, so the program alone decides where its connections go.
 
 It plays recordings and [live streams](#live-streams). `Stream::open` takes the address of either kind, and what follows holds for both; [DASH](#dash) says what is different there. Not planned: `SAMPLE-AES`, DRM; the stream fails with `Unsupported` for these, it never plays something wrong. A low latency playlist plays as an ordinary live stream, so without the low latency.
+
+## What to use
+
+| To do this | Use |
+| --- | --- |
+| Play a recording or a live stream | `Stream::open`, `Stream::reader`, `StreamReader::read_frame` |
+| Fetch what it asks for, or refuse an address | `Stream::next`, `give`, `done`; `refuse` |
+| Try again, or leave a segment out, when something cannot be fetched | `Stream::fail` |
+| Go to another time, or back to live | `Stream::seek` |
+| See which qualities and sounds there are, and change them | `Stream::info`, `pick_quality`, `pick_sound` |
+| Save a stream as a file, or a picture of it | Give the pictures and the sound to `Writer` or `encode_image` of [`ffmpeg`](../ffmpeg) (encodes again) |
+| Make HLS or DASH | Not this package: `Writer::open` of [`ffmpeg`](../ffmpeg) writes them into a local folder |
+
+**Not there yet** (what is marked "in work" is being written):
+
+- Sound on a loudspeaker, pictures on a screen (in work). For now this package gives decoded pictures and sound, and the program decides how to play them
+- Reading the subtitles of a stream
 
 ## Use
 
@@ -64,7 +83,7 @@ By default nothing is left out: the reader gives what comes before and then fail
 | `Skip` | A segment is left out. What follows keeps its time, so there is a hole, and `Stream::skipped` says from when on and how long. For a playlist, a key or an initialization this is `Stop` |
 | `Stop` | The reader fails with `Failed` |
 
-When nothing comes for `timeout_ms` that brings the reader further it fails with `TimedOut`. What does not count: a try that fails, or that gets no further than the one before; a live playlist that says nothing new; sound that goes on while the pictures are stuck, and the other way round. So a program that wants to sit out an outage of a minute sets `timeout_ms` to more than that and answers `Retry` meanwhile. FFmpeg then keeps the last pictures it was still sorting, about three.
+When nothing comes for `timeout_ms` that brings the reader further it fails with `TimedOut`. What does not count: a try that fails, or that gets no further than the one before; a live playlist that says nothing new; sound that goes on while the pictures are stuck, and the other way round. So a program that wants to sit out an outage of a minute sets `timeout_ms` to more than that and answers `Retry` meanwhile. Meanwhile about three pictures, the last that came, are still in FFmpeg being put in order: they come out once more data does.
 
 ## Seeking, qualities, sizes
 
@@ -118,6 +137,6 @@ Whoever goes on giving after `Wait` is not stopped until the segment is larger t
 - `AES-128`. A key is asked for like everything else (`AskKind::Key`). It is decrypted in Pion, about 40 MB a second on one core of a busy server: far more than a film needs, but not free on a phone.
 - Subtitles are not read.
 
-It needs FFmpeg 5.1 or later as `ffmpeg` does: see [there](../ffmpeg/README.md#linking-and-licence) for installing and shipping it. Not in the browser.
+It needs FFmpeg 5.1 or later as `ffmpeg` does: see [there](../ffmpeg/README.md#installing-and-licence) for installing and shipping it. Not in the browser.
 
 Tested with segments that FFmpeg makes, with the examples of RFC 8216 and of ISO/IEC 23009-1, with damaged ones, and by hand with public streams, recorded and live. For DASH, pictures and sound were compared for seven manifests, one for each way to list segments that FFmpeg wrote, with what the `ffmpeg` command line decodes from them: the same bytes.

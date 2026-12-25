@@ -2,39 +2,136 @@
 
 Audio and video files for Pion over the system FFmpeg libraries: describe a file, decode it to RGBA pictures and PCM16 samples, seek to an exact picture, run both through filter graphs, and encode and mux a new one. Change its container, trim it and join several without encoding again.
 
-```sh
-pionc add ffmpeg --registry https://github.com/AFK-surf/pion-native.git
-```
+**Before you cut a video:** without encoding again, video can only start at a keyframe, so a cut begins at the one *before* the time you ask for. Of 1.5 s to 4.5 s you may get 0 s to 4.5 s, 4.5 seconds long. `hide_before_start` makes players begin at 1.5 s, but **what comes before is only hidden and still in the file: never cut something private away like that**. To really remove it, encode the piece again (`Reader`, `Writer`).
+
+## Start
+
+1. Install FFmpeg's libraries: `apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`, or `brew install ffmpeg`. Windows and shipping your own: [Linking and licence](#linking-and-licence).
+
+2. Make a project and add the package. It is not in the default index, so name this one:
+
+   ```sh
+   pionc init app
+   cd app
+   pionc add ffmpeg --registry https://github.com/AFK-surf/pion-native.git
+   ```
+
+3. Allow its C code: add this to the end of `pion.toml`. Without it every build ends with `E_EXTERNAL_NATIVE_DENIED`.
+
+   ```toml
+   [native]
+   allow_deps = ["ffmpeg"]
+   ```
+
+4. Put this into `src/main.pion`. It encodes any video as MP4, with its sound, and turns recordings of phones upright:
+
+   ```pion
+   import "ffmpeg"
+
+   // Phones store the picture as the sensor sees it, and beside it how to turn it.
+   fn upright(rotation : Int) -> String {
+     match rotation {
+       90 => "transpose=clock"
+       180 => "hflip,vflip"
+       270 => "transpose=cclock"
+       _ => "null"
+     }
+   }
+
+   // Writes the pictures that the filter has ready.
+   fn write_ready(f : ffmpeg::Filter, w : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
+     while true {
+       match f.receive()? {
+         Out(Video(v)) => {
+           let _ = w.write_video_at(v.rgba, v.pts_us)?
+         }
+         Out(Audio(_)) => ()
+         Needs(_) => break
+         End => break
+       }
+     }
+     Ok(())
+   }
+
+   fn transcode(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError] {
+     let r = ffmpeg::Reader::open(from, ffmpeg::read_options())?
+     let info = r.info()?
+     let v = match info.video {
+       Some(i) => info.streams[i]
+       None => panic("no video in " + from)
+     }
+     let turn = ffmpeg::Filter::open(
+       upright(v.rotation) + ",scale=trunc(iw/2)*2:trunc(ih/2)*2", // most encoders want even sizes
+       [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
+     )?
+     let size = turn.output()?
+     let video = ffmpeg::VideoConfig::{
+       ..ffmpeg::video_config(size.width, size.height, size.fps_num),
+       fps_den: size.fps_den,
+       bit_rate: 4000000L,
+     }
+     let audio = match info.audio {
+       Some(i) => Some(ffmpeg::audio_config(info.streams[i].sample_rate, info.streams[i].channels))
+       None => None
+     }
+     let w = ffmpeg::Writer::create(to, Some(video), audio)?
+     while true {
+       match r.read_frame()? {
+         Some(Video(f)) => {
+           let _ = turn.send(ffmpeg::Frame::Video(f))?
+           write_ready(turn, w)?
+         }
+         Some(Audio(f)) => w.write_audio(f.pcm)?
+         None => break
+       }
+     }
+     turn.end()?
+     write_ready(turn, w)?
+     w.finish()?
+     w.close()?
+     turn.close()?
+     r.close()
+   }
+
+   pub fn main(world : World) -> Int {
+     let args = world_args(world)
+     if args.length() != 3 {
+       io_eprintln(world, "usage: app IN OUT.mp4")
+       return 2
+     }
+     match transcode(args[1], args[2]) {
+       Ok(_) => 0
+       Err(e) => {
+         io_eprintln(world, "failed: " + e.message())
+         1
+       }
+     }
+   }
+   ```
+
+5. Run it: `pionc run . -- in.mov out.mp4`
 
 ## Use
 
-```pion
-import "ffmpeg"
+The pieces below go into a function that returns `Result[.., ffmpeg::FfmpegError]`, as `transcode` above.
 
+```pion
 // What is in it
 let info = ffmpeg::probe("in.mp4")?
 
 // One picture, 320 pixels wide
 let thumb = ffmpeg::picture_at("in.mp4", 1500000L, width=320)?
 
-// Everything, transcoded
+// Pictures and sound of another size and rate, for a writer that is configured like that
 let same = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), width: 1920, height: 1080, sample_rate: 48000, channels: 2 }
 let r = ffmpeg::Reader::open("in.mp4", same)?
+
+// An encoder of your choice, with its options
 let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1920, 1080, 30), encoder: "libx264", options: [("crf", "20")] }
 let w = ffmpeg::Writer::create("out.mp4", Some(video), Some(ffmpeg::audio_config(48000, 2)))?
-while true {
-  match r.read_frame()? {
-    Some(Video(f)) => {
-      let _ = w.write_video_at(f.rgba, f.pts_us)?
-    }
-    Some(Audio(f)) => w.write_audio(f.pcm)?
-    None => break
-  }
-}
-w.finish()?
-w.close()?
-r.close()?
 ```
+
+The writer takes pictures of its configured size and samples of its configured rate and channels. Ask the reader for the same, as here: samples of another rate would play at the wrong speed. Pictures come as they are stored: turn them by `StreamInfo.rotation`, as above.
 
 Without encoding again, at about the speed of copying the file:
 
@@ -63,8 +160,6 @@ m.close()?
 ```
 
 `examples/cut` is that as a program: `pionc run examples/cut -- out.mp4 in.mp4@5.5-12.3 in.mp4@20-30`.
-
-The writer takes pictures of its configured size and samples of its configured rate and channels. Ask the reader for the same, as here: samples of another rate would play at the wrong speed.
 
 A `Filter` goes between the two. This one scales, puts a logo on and doubles the speed:
 
@@ -118,7 +213,7 @@ let look = ffmpeg::Filter::open(
 - **Exact start** (`hide_before_start`, off by default): the file still begins with the keyframe, and an MP4 edit list tells players to begin with the picture shown at `start_us`, and the sound with it. **What comes before stays in the file. It is hidden from the audience, not removed: anyone can take it out again, and a player that ignores edit lists shows it. Never use this to cut something private away; encode the piece again for that.** Only the first clip can do it (`COPY_HIDE_LATER`: an edit list for the middle of a file would stop at every join), and only MP4 and MOV (`COPY_MP4_ONLY`); it never falls back to the keyframe silently.
 - **End of a clip**: pictures shown from `end_us` on are left out, except those up to the next one that a B-frame before the end is decoded from (1 to 3, as a rule).
 - **Joining**: every clip needs the streams of the first, with the same codec, size, format, colour tags, rotation, sound format (speaker layouts are compared where both files name one) and codec headers; otherwise a `JOIN_*` code says what differs and nothing is written. That fits clips of one recording, one camera setting or one export. A later clip of H.264 or HEVC must also start at an IDR picture: at the keyframe of an open GOP the decoder would go on with pictures of the clip before (`JOIN_OPEN_GOP`).
-- **Times**: start at 0 in every container that allows it, whatever the input's clock (also an MPEG-TS clock that starts again after 26.5 hours). Where clips meet, the next one starts with the end of the picture, and the sound goes on without a gap; it moves against the picture by less than half a packet (11 ms for AAC), and not more with every clip. An input whose clock jumps back by more than a second, or whose times would make a file of more than 35 years, is refused as `InvalidData`. A gap in the sound stays where it is; only for codecs in MP4 or MOV whose packets do not say how long they are (QCELP, EVRC, DTS without a plain core), a clip that starts inside one can get its sound seconds late.
+- **Times**: start at 0 in every container that allows it, whatever the input's clock (also an MPEG-TS clock that starts again after 26.5 hours). Where clips meet, the next one starts with the end of the picture, and the sound goes on without a gap; it moves against the picture by less than half a packet (11 ms for AAC), and not more with every clip. An input whose decode times jump back by more than a second within a clip, or whose times would make a file of more than 35 years, is refused as `InvalidData`. **A clock that was set back is not always found by that**: the usual step from one picture to the next hides as much of the jump, and Matroska stores no decode times, so they are worked out from the times shown. With pictures seconds apart (slides, time lapse, some surveillance cameras) the copy can succeed and pictures lie over each other: by 9.2 s in an MPEG-TS file with pictures 1 to 12 s apart whose clock went back 11 s, by 3.1 s in a Matroska file with a picture every 3 s and 6.1 s back. A gap in the sound stays where it is; only for codecs in MP4 or MOV whose packets do not say how long they are (QCELP, EVRC, DTS without a plain core), a clip that starts inside one can get its sound seconds late.
 - **Kept**: rotation, colour tags, HDR metadata, pixel shape, languages and other stream tags, title and other tags the output container knows, and chapters, cut and moved with the clips. Covers in MP4, MOV, M4A, MP3 and FLAC. Subtitles where the container takes their format (no conversion; MPEG-TS takes DVB subtitles and teletext); one that is on when its clip ends ends with it, and none moves the next clip. Where another clip follows, they end with the picture and sound that are copied, also when those are over before the end asked for. That is read from the packets around that end when the next clip is added; where they do not tell (a live recording that states no length), from the whole clip once more. PGS subtitles (Blu-ray) are the exception: an empty one behind each takes it off the screen, and when a clip ends between the two, the subtitle stays until the next one comes, also over the next clip.
 - **Lost**: covers in other containers, timecode and other data tracks, attached fonts, tags the output container has no place for (QuickTime's own keys, `com.apple.*`), tags and covers of all clips but the first. Chapters of the clips behind one whose length its file does not tell for certain (a live recording in Matroska, some MPEG-TS): where they belong is not known when they are written. Matroska rounds times to milliseconds. FFmpeg 5.1 writes no rotation into Matroska (6.1 does).
 - **Hidden beginnings**: pictures that an MP4 edit list hides stay hidden when the output is MP4 or MOV and they come first. Elsewhere they are shown, and `starts` is below 0 for such a clip.

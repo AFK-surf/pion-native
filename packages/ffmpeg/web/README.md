@@ -49,6 +49,9 @@ page silent and the state stays `waiting`. For an edit that changed, play again 
 
 Times are microseconds. Where there is an edit they are times of the edited video, else of the file.
 
+**Where the pictures of a file begin later than its sound**, the first one is shown until then: in a frame, a
+thumbnail, as it plays and in the export. The sound stays where it is.
+
 **An edit is plain data**, so it can be kept, sent and undone as JSON. What it leaves out stays as it is:
 
 | Field | Values |

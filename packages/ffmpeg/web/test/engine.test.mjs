@@ -1063,6 +1063,90 @@ for (const by of ['browser', 'ffmpeg']) {
   });
 }
 
+/** What is seen of `name` with `edit` in each frame: in `media.frame`, as it plays, and in the thumbnails at 0 and 0.2 s. */
+const seen = (name, edit, count, by) => page.run(async (name, edit, count, by) => {
+  const media = await load(name, by);
+  const number = (picture) => {
+    const c = new OffscreenCanvas(1, 1).getContext('2d');
+    c.drawImage(picture, 0, 0, 1, 1);
+    picture.close();
+    return Math.round(((c.getImageData(0, 0, 1, 1).data[0] * 219) / 255 - 4) / 4);
+  };
+  const [frames, thumbnails, played] = [[], [], []];
+  for (let i = 0; i < count; i++) frames.push(await media.frame(i * 40000, { edit }).then(number, (error) => error.reason));
+  await media.thumbnails([0, 2e5], ({ bitmap }) => thumbnails.push(bitmap && number(bitmap)));
+  await media.play(edit, { onPicture: (picture, us) => played.push([us / 40000, number(picture)]) }).done;
+  await media.close();
+  return { frames, thumbnails, played };
+}, name, edit, count, by);
+
+for (const by of ['browser', 'ffmpeg']) {
+  test(`before the first picture of a file that one is shown, by ${by}`, async () => {
+    const at = (name) => join(dir, name);
+    const [sound, picture] = [['-t', '1.9', '-i', at('beeps.wav')], ['-i', at('order.mp4')]];
+    const both = ['-map', '0:a', '-map', '1:v', '-c:v', 'copy', '-c:a', 'aac'];
+    await ffmpeg(...sound, '-itsoffset', '0.48', ...picture, ...both, at('late.mp4'));
+    await ffmpeg(...sound, ...picture, ...both, at('together.mp4'));
+    await ffmpeg('-i', at('together.mp4'), '-c', 'copy', at('copied.mkv')); // the sound begins 21 ms ahead there
+    const engine = by === 'browser' ? 'decoder' : by; // FFmpeg encodes, see above
+    const beeps = async (path) => {
+      const { stdout } = await ffmpeg('-i', path, '-vn', '-ac', '1', '-ar', '8000', '-f', 's16le', '-');
+      const loud = Array.from({ length: stdout.length >> 4 }, (_, ms) => range(0, 8).some((i) => Math.abs(stdout.readInt16LE((ms * 8 + i) * 2)) > 3000));
+      return loud.flatMap((is, i) => (is && !loud.slice(Math.max(0, i - 100), i).includes(true) ? [i] : []));
+    };
+    const late = (i) => Math.max(0, i - 12);
+    // Whole; then a part that ends before there is a picture, one across its beginning, and one after it.
+    const parts = [[2, 7], [9, 20], [30, 40]];
+    const cut = { parts: parts.map(([from, until]) => ({ startUs: from * 40000, endUs: until * 40000 })) };
+    for (const [name, edit, due] of [
+      ['late.mp4', {}, range(0, 62).map(late)],
+      ['late.mp4', cut, parts.flatMap(([from, until]) => range(from, until).map(late))],
+      ['copied.mkv', {}, null], // its first pictures do not say when they are decoded
+    ]) {
+      const out = await exported(name, `first-${by}-${name}.mp4`, edit, {}, engine);
+      assert.equal(out.decodedBy, by);
+      assert.ok(Math.abs(Number(out.video.start_time)) < 0.001, `${name} begins at ${out.video.start_time} s`);
+      const inFile = await numbersOf(out.path);
+      if (due) assert.deepEqual(inFile, due);
+      else assert.deepEqual([...new Set(inFile)], range(0, 50));
+      const r = await seen(name, edit, inFile.length, engine);
+      assert.deepEqual(r.frames, inFile, name);
+      assert.deepEqual(r.thumbnails, name === 'late.mp4' ? [0, 0] : [0, by === 'browser' ? inFile[5] : 0]);
+      assert.deepEqual(r.played[0], [0, inFile[0]]);
+      for (const [i, number] of r.played) assert.equal(number, inFile[i], `${name}: frame ${i} as it is played`);
+      if (edit === cut) continue;
+      const [heard, meant] = [await beeps(out.path), await beeps(at(name))];
+      assert.ok(heard.length === 4 && heard.length === meant.length, `${name}: beeps at ${heard} instead of ${meant}`);
+      for (const [i, ms] of heard.entries()) assert.ok(Math.abs(ms - meant[i]) <= 5, `${name}: beeps at ${heard} instead of ${meant}`);
+    }
+  });
+}
+
+test('the first picture is shown in containers that begin with the sound, and where the first ones are damaged', async () => {
+  const at = (name) => join(dir, name);
+  const source = [...SOURCE.slice(0, 4), '-itsoffset', '-0.3', ...SOURCE.slice(4), '-t', '2'];
+  await ffmpeg(...source, '-c:v', 'wmv2', '-c:a', 'wmav2', at('late.wmv'));
+  await ffmpeg(...source, '-c:v', 'mpeg2video', '-c:a', 'mp2', at('late.mpg'));
+  await ffmpeg(...source, '-c:v', 'mpeg2video', '-c:a', 'mp2', at('late.ts'));
+  await ffmpeg('-i', at('order.mp4'), '-c:v', 'mpeg4', '-q:v', '2', '-g', '1', at('keys.mp4'));
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'packet=pos,size', '-of', 'csv=p=0', at('keys.mp4')]);
+  const broken = await readFile(at('keys.mp4'));
+  for (const line of stdout.trim().split('\n').slice(0, 3)) {
+    const [a, b] = line.split(',').map(Number); // size, pos
+    broken.fill(0, b, b + a);
+  }
+  await writeFile(at('broken-start.mp4'), broken);
+  await browserFile();
+  await ffmpeg('-i', at('h264.mp4'), '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-c:a', 'mp2', '-f', 'mpeg', at('h264.mpg')); // as from surveillance cameras
+  for (const name of ['late.wmv', 'late.mpg', 'late.ts', 'h264.mpg']) {
+    const [{ data }] = await frames(name, [{}], 0);
+    const off = difference(data, await still(at(name), 0));
+    assert.ok(off < 4, `${name}: ${off}`);
+  }
+  const r = await seen('broken-start.mp4', {}, 5, 'browser');
+  assert.deepEqual([r.frames, r.thumbnails[0], r.played[0]], [[3, 3, 3, 3, 4], 3, [0, 3]]);
+});
+
 for (const by of ['browser', 'ffmpeg']) {
   test(`HDR pictures get the colours of others, by ${by}`, async () => {
     const r = await page.run(async (by) => {

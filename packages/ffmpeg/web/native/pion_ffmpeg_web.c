@@ -102,6 +102,9 @@ typedef struct chain {
     } of; // the pictures that the graph was made for
 } chain_t;
 
+// No codec lets more pictures than this be stored ahead of one that is shown before them.
+#define MOST_AHEAD 16
+
 typedef struct job {
     reader_t *r;
     writer_t *w;
@@ -126,11 +129,13 @@ typedef struct job {
     int keep_pitch;
     int64_t offset_us;               // where the current part starts in the output
     int video_over, audio_over; // the input is past the end of the part for this stream
+    int begun;                  // the part has a picture: one was decoded, or the caller got a key packet of it
+    int undated;                // packets of pictures after the part that did not say when they are decoded
     int moved_on;               // the demuxer is no longer where it was opened
     int ended;                  // the part is over, the next one not entered
     int over;                   // everything was read and the decoders are empty
     AVFrame *in;                // the caller's decoder writes here
-    AVFrame *before;            // the last picture that begins before the part: it may still be on screen there
+    AVFrame *before;            // what may be on screen where the part begins, see push_video
     AVFrame *out;               // the caller's encoder reads here
     AVFrame *sound;             // and the caller of a preview the sound here
     AVFrame *first_sound;       // has the format, rate and channels that all sound is brought to
@@ -398,7 +403,7 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     return rc;
 }
 
-// The picture that began before the part becomes its first, if there is one.
+// The picture that `push_video` keeps becomes the first of the part, if there is one.
 static int show_before(job_t *j) {
     if (j->before->buf[0] == NULL) {
         return 0;
@@ -409,8 +414,9 @@ static int show_before(job_t *j) {
 }
 
 // Takes on a decoded picture, in the order they are shown. Those outside the part are dropped, but for the one
-// on screen at its start. Which one that is shows only once the next one comes, or none: a file need not say
-// how long a picture stays, and what it says can be wrong.
+// on screen at its start: the last that begins by then, or where the pictures of a file begin later than its sound,
+// the first of all. Which one that is shows only once the next one comes, or none: a file need not say how long a
+// picture stays, and what it says can be wrong.
 static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     forget_light(f);
     if (j->video.closed) {
@@ -418,10 +424,12 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     }
     if (j->near_ok) {
         j->near_ok = 0;
+        j->begun = 1;
         j->video_over = 1;
         return show_video(j, f, j->start_us, 1);
     }
-    if (pts < j->start_us) {
+    if (pts < j->start_us || !j->begun) {
+        j->begun = 1;
         av_frame_unref(j->before);
         av_frame_move_ref(j->before, f);
         return 0;
@@ -658,6 +666,8 @@ static int enter_part(job_t *j) {
         j->part_video.text = j->part_texts[p[4]];
     }
     j->part_audio.text = j->part_texts[p[5]];
+    j->begun = 0;
+    j->undated = 0;
     j->video_over = j->video_index < 0;
     j->audio_over = r->audio.index < 0;
     r->video.next_us = j->start_us;
@@ -749,8 +759,12 @@ static int job_step(job_t *j, int64_t *info) {
     int64_t end_us = p->stream_index == r->audio.index ? j->sound_end_us : j->end_us;
     int past = ts != AV_NOPTS_VALUE && near_us(ts, tb) - r->start_us >= end_us;
     if (p->stream_index == j->video_index && !j->video_over) {
-        j->video_over = past;
-        if (past) {
+        if (past && p->dts == AV_NOPTS_VALUE && j->undated < MOST_AHEAD) {
+            j->undated++; // as the first in Matroska after a seek: pictures of the part may follow
+            past = 0;
+        }
+        j->video_over = past && j->begun; // else its first picture is still to come, however late
+        if (j->video_over) {
             return PION_FFMPEG_JOB_MORE;
         }
         if (j->decode) {
@@ -763,6 +777,7 @@ static int job_step(job_t *j, int64_t *info) {
             info[2] = pts;
             info[3] = dur;
             info[4] = (p->flags & AV_PKT_FLAG_KEY) != 0;
+            j->begun |= info[4] != 0 && p->size > 0;
             return p->size > 0 ? PION_FFMPEG_JOB_PACKET : PION_FFMPEG_JOB_MORE;
         }
         rc = send(j, &r->video, p);

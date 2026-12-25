@@ -52,11 +52,11 @@
 | 一边换封装格式一边把影片发出去 | [`Remuxer::create_outlet`](#一边编码一边拿到数据outletwriteropen_outlet) |
 | 读网上的文件 | 地址是你自己的：`Reader::open_url`；地址是别人给的：`Feed`，数据由你的程序去取 |
 | 读别的不在本地文件里的内容 | `Feed`（知道总大小，可以跳着读）或 `Parts`（从头到尾依次到来）：数据由你的程序去取 |
+| 查看每个数据包（可选原始字节和附加数据）和解码帧的信息 | [`PacketReader` 和 `FrameReader`](#数据包和帧) |
 
 **还没有的**（标着「在做」的已经在写）：
 
 - 播放：用扬声器放出声音，在屏幕上显示画面（在做）
-- 逐个数据包、逐帧的信息（在做）
 - 画面全程留在显卡上：解码、缩放、编码之间不拷回内存
 - 其他数据轨：相机记录的位置和传感器数据（GoPro 的 `gpmd`）、KLV。现在既不能读，也不会复制
 
@@ -784,6 +784,38 @@ match outlet.next()? {
 - 标签、`dispositions` 和 `attachments` 和写文件时一样；附件在 `Header` 里，所以每个观众都会收到。
 - **复制也可以这样**：文件用 `Remuxer::create_outlet`，网络地址用 `Remuxer::open_url` 加 `CopyTo::Outlet`。上面说的都适用，只是会等待、会被拒绝的调用是 `step`，在 `done` 之前 `close` 会让 `Outlet` 以错误结束。`step` 正在等服务器时，`Outlet::close` 也会让它马上结束，返回 `Other(OUTLET_CLOSED)`：观众走了，不会有线程一直占到 `timeout_ms`。复制时不能决定关键帧在哪里，所以 MP4 的片段有多长，由原片决定；加上 `options=[("movflags", "+frag_every_frame")]`，每张画面都会马上给出来。
 - 浏览器里没有这个功能。
+
+## 数据包和帧
+
+`PacketReader` 和 `FrameReader` 按恒定内存一次只读出一个数据包或一帧的元信息（不复制 RGBA 或 PCM 像素/采样缓冲），任意长度的文件都能读。`StreamInfo` 还带有 `profile`（未设置时为空）、`level`（未设置时为 `None`，绝不是 `-99`）以及 `color_primaries` / `color_transfer` / `color_space` / `color_range`（未指明时为空）；`MediaInfo.programs` 列出 MPEG-TS 的节目和它们包含的流。
+
+```pion
+let pr = ffmpeg::PacketReader::open(ffmpeg::Source::File("in.mp4"), stream=Some(0), start_us=Some(1000000L), end_us=Some(5000000L))?
+while true {
+  match pr.next()? {
+    Some(pkt) => { let _ = (pkt.pts_us, pkt.dts_us, pkt.size, pkt.keyframe, pkt.discard) }
+    None => break
+  }
+}
+pr.close()?
+
+let fr = ffmpeg::FrameReader::open(ffmpeg::Source::File("in.mp4"), stream=Some(0), start_us=Some(1000000L), end_us=Some(5000000L), threads=0)?
+while true {
+  match fr.next()? {
+    Some(frm) => { let _ = (frm.best_effort_pts_us, frm.pict_type, frm.format, frm.light, frm.interlaced, frm.top_field_first) }
+    None => break
+  }
+}
+fr.close()?
+```
+
+- **数据包原始字节和编码头**：给 `PacketReader::open` 传 `data=true`，就能在 `PacketInfo.data` 里拿到每个数据包压缩字节的独立拷贝，在 `PacketInfo.side_data` 里拿到数据包附加数据（两者和元信息在同一把句柄锁里一次取出，多线程同时读也不会串包；拿到的 `Bytes` 在继续读下一个包或 `close` 之后依然有效）。`PacketReader::codec_data(stream)` 单独返回每条流的编码头数据（如 `avcC`、`hvcC`、AAC 的 `AudioSpecificConfig`），不会把大字体附件塞进 `StreamInfo`。配合这两项就能自己写封装，或者拆出 Annex B 格式的 H.264/HEVC 裸流。
+- **逐帧 HDR 亮度和附加数据**：`FrameInfo.light` 给出解析好的逐帧 `Light`（`ContentLightLevel` 和 `MasteringDisplayMetadata`）。给 `FrameReader::open` 传 `side_data=true` 还能拿到原始的 `(名称, 字节)` 列表，名称来自 `av_frame_side_data_name`（数据包上是 `av_packet_side_data_name`）。字节流形式的附加数据（如 `ATSC A53 Part 4 Closed Captions`、`H.26[45] User Data Unregistered SEI message`、`ICC profile`）可以直接解析；结构化的条目（如 `Mastering display metadata`、`Content light level metadata`、`Motion vectors`、`AVDynamicHDRPlus`）是 FFmpeg 的 C 结构体原始字节，布局随架构和 FFmpeg 版本变化——已有结构化字段时请优先用 `FrameInfo.light`。
+- **时钟和错误**：两个读取器都提供 `clock_us()`（原点和 `Reader::clock_us` 相同，所以 `pts_us + clock_us()` 对得上 `ffprobe` 的 `pts_time`）和 `packets_read()`。多线程解码（`threads != 1`）时，`FrameReader::packets_read()` 是近似值，因为解码器可能已经多读了几个包，而且流中间的画面损坏可能会以 `FrameInfo.corrupt = true` 的形式返回而不是直接报错（需要严格报错时请检查 `FrameInfo.corrupt` 或传 `threads=1`）。如果流在结尾遇到解码错误或截断错误，出错之前已经解出的帧会先正常返回，随后再返回错误。
+- **截断检测**：截断的 MP4/MOV/M4A（包括 `faststart` 文件在 `mdat` 中间被截断，无论有没有设时间范围）、能从索引或容器元数据看出截断的分片 MP4/FLV，以及写了 `Segment` 长度但被截断的 Matroska/WebM，读到末尾时会返回 `INPUT_CUT`（`FfmpegError::Other(INPUT_CUT)`）而不是静默当成正常结束。没有总长度的流式格式——MPEG-TS、MP3、ADTS AAC、FLAC、OGG、WAV、裸码流，以及 `Segment` 长度未知的边录边写 Matroska——仅靠 `PacketReader` 无法和正常的短文件区分（不过 WAV 会给残缺的最后一包标上 `corrupt=true`，`FrameReader` 也会在解码时抓到截断的码流）。
+- **`start_us`**：`PacketReader` 跳到 `start_us` 之前最近的关键帧，从这个关键帧开始返回数据包（方便直接送去解码）。`FrameReader` 从同一个关键帧开始解码（忽略开放 GOP 开头解不出来的领先帧；对于帧内刷新流，从文件中途开始时恢复完成之前的帧不可用），但只返回 `start_us` 及以后的帧。没有时间戳的流（例如裸 H.264）指定 `start_us` 或 `end_us` 时返回 `BadArg`。和 `ffprobe -read_intervals` 可能从 GOP 中间开始或在第一条超界的包就停不同，这里两个读取器都从可解码的关键帧起步，并按每条流的 DTS 判断 `end_us`。
+- **`end_us`**：每条流各自按 `dts_us >= end_us` 判断是否读完，这样不会漏掉排在高 PTS 参考帧后面的 B 帧，也不会漏掉交错离得很远的其他轨道。一条流过了 `end_us` 之后就跳过它后面的包；所有流都过线后停止。对于很稀疏的流（例如字幕，包括用 `stream=Some(..)` 只选字幕轨时），只要有别的流超过 `end_us` 达 10 秒（`INSPECT_SPARSE_SLACK_US`）也会停止。
+- **无时间戳的包及与 `ffprobe` 的差异**：在有时间戳的流上指定时间范围时，偶尔出现既没有 PTS 也没有 DTS 的包，会沿用同一条流上一个有时间戳的包的保留状态。内嵌封面（`attached_pic`）会被 `FrameReader` 跳过；容器里没有写时长的音频帧，会按 `samples / sample_rate` 算出时长。FLV 或 MPEG-TS 里半路冒出来的新流会动态跟踪。
 
 ## 安全
 

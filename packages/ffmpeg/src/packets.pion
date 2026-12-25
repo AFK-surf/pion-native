@@ -1,0 +1,472 @@
+// Streaming packet and frame inspection.
+
+extern "C" fn pion_ffmpeg_inspect_open(
+  path : Ptr,
+  path_len : Int64,
+  data : Ptr,
+  data_len : Int64,
+  decode : Int,
+  stream : Int,
+  start_us : Int64,
+  end_us : Int64,
+  threads : Int,
+) -> Int64
+extern "C" fn pion_ffmpeg_inspect_clock(h : Int64, start_us : Ptr) -> Int
+extern "C" fn pion_ffmpeg_inspect_info(h : Int64, info : Ptr, format : Ptr) -> Int
+extern "C" fn pion_ffmpeg_inspect_stream(h : Int64, index : Int, info : Ptr, codec : Ptr, pixel_format : Ptr) -> Int
+extern "C" fn pion_ffmpeg_inspect_stream_detail(h : Int64, index : Int, level : Ptr, names : Ptr) -> Int
+extern "C" fn pion_ffmpeg_inspect_light(h : Int64, index : Int, light : Ptr) -> Int
+extern "C" fn pion_ffmpeg_inspect_tags(h : Int64, index : Int, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_inspect_marks(h : Int64, index : Int, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_inspect_chapters(h : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_inspect_programs(h : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_inspect_codec_data(h : Int64, index : Int, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_inspect_counts(h : Int64, packets : Ptr, frames : Ptr) -> Int
+extern "C" fn pion_ffmpeg_inspect_next_packet(h : Int64, info : Ptr) -> Int
+extern "C" fn pion_ffmpeg_inspect_next_packet_data(
+  h : Int64,
+  info : Ptr,
+  out_data : Ptr,
+  out_side : Ptr,
+  out_side_count : Ptr,
+) -> Int
+extern "C" fn pion_ffmpeg_inspect_next_frame_ex(
+  h : Int64,
+  info : Ptr,
+  names : Ptr,
+  light : Ptr,
+  out_side : Ptr,
+  out_side_count : Ptr,
+) -> Int
+extern "C" fn pion_ffmpeg_inspect_close(h : Int64) -> Int
+
+// ---------------------------------------------------------------------------------------------
+// Streaming packet and frame inspection
+// ---------------------------------------------------------------------------------------------
+
+/// One demuxed packet, as `ffprobe -show_packets` reports it.
+pub struct PacketInfo {
+  pub stream : Int
+  pub kind : StreamKind
+  /// Presentation time (us from the input's start); `None` when the container gives none.
+  pub pts_us : Option[Int64]
+  /// Decoding time (us from the input's start); `None` when the container gives none.
+  pub dts_us : Option[Int64]
+  /// Duration in microseconds; `None` when 0 or unknown.
+  pub duration_us : Option[Int64]
+  /// Packet size in bytes.
+  pub size : Int64
+  /// Byte offset in the input; `None` when unknown.
+  pub pos : Option[Int64]
+  pub keyframe : Bool
+  /// Packet marked `AV_PKT_FLAG_DISCARD` (`D` flag in `ffprobe`).
+  pub discard : Bool
+  /// Packet marked `AV_PKT_FLAG_CORRUPT` (`C` flag in `ffprobe`).
+  pub corrupt : Bool
+  /// Owned copy of the raw compressed packet bytes when opened with `data: true`; empty otherwise.
+  pub data : Bytes
+  /// Packet side data as `(FFmpeg side-data name, raw bytes)` when opened with `data: true`; empty otherwise.
+  pub side_data : ImmArray[(String, Bytes)]
+}
+
+/// Picture coding type of a video frame (`ffprobe` `pict_type`).
+#derive(Eq)
+pub enum PictureType {
+  /// Not a video frame, or unknown.
+  None
+  I
+  P
+  B
+  S
+  SI
+  SP
+  BI
+}
+
+/// Metadata of one decoded frame (without RGBA / PCM conversion), as `ffprobe -show_frames` reports it.
+pub struct FrameInfo {
+  pub stream : Int
+  pub kind : StreamKind
+  /// Presentation time (us from the input's start); `None` when unknown.
+  pub pts_us : Option[Int64]
+  /// Best-effort timestamp (us from the input's start); `None` when unknown.
+  pub best_effort_pts_us : Option[Int64]
+  /// Duration in microseconds; `None` when 0 or unknown.
+  pub duration_us : Option[Int64]
+  pub keyframe : Bool
+  pub pict_type : PictureType
+  /// Coded picture size (0 for non-video).
+  pub width : Int
+  pub height : Int
+  /// Pixel format for video (`yuv420p`, `yuv420p10le`), sample format for audio (`fltp`).
+  pub format : String
+  /// Video sample aspect ratio (0 when unknown).
+  pub sar_num : Int
+  pub sar_den : Int
+  /// Video colour tags (empty when unspecified).
+  pub color_primaries : String
+  pub color_transfer : String
+  pub color_space : String
+  pub color_range : String
+  pub interlaced : Bool
+  pub top_field_first : Bool
+  /// Per-frame HDR light metadata (`ContentLightLevel` / `MasteringDisplayMetadata`), when present.
+  pub light : Option[Light]
+  /// Audio fields (0 for non-video / non-audio).
+  pub sample_rate : Int
+  pub channels : Int
+  pub samples : Int
+  pub corrupt : Bool
+  /// Frame side data as `(FFmpeg side-data name, raw bytes)` when opened with `side_data: true`; empty otherwise.
+  pub side_data : ImmArray[(String, Bytes)]
+}
+
+/// Reads packets one by one without decoding, keeping memory constant for files of any length.
+/// Copies share one native reader.
+pub val struct PacketReader {
+  priv handle : Int64
+  priv want_data : Bool
+}
+
+/// Decodes frames one by one to inspect their metadata without RGBA / PCM conversion, keeping memory
+/// constant for files of any length. Copies share one native reader.
+pub val struct FrameReader {
+  priv handle : Int64
+  priv want_side_data : Bool
+}
+
+fn inspect_open_raw(
+  source : Source,
+  decode : Int,
+  stream : Option[Int],
+  start_us : Option[Int64],
+  end_us : Option[Int64],
+  threads : Int,
+) -> Result[Int64, FfmpegError] {
+  let si = match stream {
+    Some(i) => if i < 0 { return Err(FfmpegError::BadArg) } else { i }
+    None => -1
+  }
+  let h = with_source(
+    source,
+    fn(s : Given) -> Int64 {
+      unsafe {
+        pion_ffmpeg_inspect_open(
+          s.path,
+          s.path_len,
+          s.data,
+          s.len,
+          decode,
+          si,
+          or_unknown(start_us),
+          or_unknown(end_us),
+          threads,
+        )
+      }
+    },
+  )
+  if h > 0L {
+    Ok(h)
+  } else {
+    Err(error_from_status(h.to_int()))
+  }
+}
+
+fn inspect_clock(handle : Int64) -> Result[Int64, FfmpegError] {
+  let cell = cells([0L])
+  let rc = unsafe { pion_ffmpeg_inspect_clock(handle, cell) }
+  let at = unsafe { ptr_read_i64(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  status_unit(rc)?
+  Ok(at)
+}
+
+fn inspect_counts(handle : Int64) -> Result[(Int64, Int64), FfmpegError] {
+  let cell = cells([0L, 0L])
+  let rc = unsafe { pion_ffmpeg_inspect_counts(handle, cell, ptr_offset(cell, 8L)) }
+  let pkts = unsafe { ptr_read_i64(cell, 0L) }
+  let frms = unsafe { ptr_read_i64(cell, 8L) }
+  unsafe { ptr_free(cell) }
+  status_unit(rc)?
+  Ok((pkts, frms))
+}
+
+unsafe fn take_side_data(buf : Ptr, count : Int64) -> ImmArray[(String, Bytes)] {
+  if count <= 0L {
+    return []
+  }
+  let n = count.to_int()
+  let mut pos = count * 16L
+  let out : Array[(String, Bytes)] = []
+  for i in 0..<n {
+    let nlen = unsafe { ptr_read_i64(buf, (i * 16).to_int64()) }
+    let dlen = unsafe { ptr_read_i64(buf, (i * 16 + 8).to_int64()) }
+    let name = unsafe { cstr_to_str(ptr_offset(buf, pos)) }
+    pos = pos + nlen + 1L
+    let payload = if dlen > 0L {
+      unsafe { bytes_from_ptr(ptr_offset(buf, pos), dlen.to_int()) }
+    } else {
+      Bytes::new(0)
+    }
+    pos = pos + dlen
+    out.push((name, payload))
+  }
+  unsafe { pion_ffmpeg_free(buf) }
+  out.to_imm()
+}
+
+unsafe fn light_from_cells(cells : Ptr) -> Option[Light] {
+  let at = fn(i : Int) -> Int { unsafe { ptr_read_i64(cells, (i * 8).to_int64()) }.to_int() }
+  if at(0) == 0 && at(1) == 0 && at(3) == 0 && at(10) == 0 {
+    return None
+  }
+  let screen = if at(3) != 0 || at(10) != 0 {
+    Some(
+      Screen::{
+        red: (at(2), at(3)),
+        green: (at(4), at(5)),
+        blue: (at(6), at(7)),
+        white: (at(8), at(9)),
+        max: at(10),
+        min: at(11),
+      },
+    )
+  } else {
+    None
+  }
+  Some(Light::{ brightest: at(0), brightest_average: at(1), screen })
+}
+
+/// Opens `source` to inspect demuxed packets one by one. `stream` limits output to one `StreamInfo.index`
+/// (`None` = all streams). When `start_us` is given, reading starts from the nearest keyframe at or before
+/// `start_us` so packets can be fed straight to a decoder. When `end_us` is given, each stream finishes once
+/// its own DTS reaches `end_us` (so B-frames whose PTS precedes `end_us` and wide-interleaved tracks are not
+/// missed; sparse tracks stop once another stream is 10 s past `end_us`). Set `data: true` to copy each
+/// packet's raw compressed bytes and packet side data into `PacketInfo`.
+pub fn PacketReader::open(
+  source : Source,
+  stream : Option[Int] = None,
+  start_us : Option[Int64] = None,
+  end_us : Option[Int64] = None,
+  data : Bool = false,
+) -> Result[PacketReader, FfmpegError] {
+  let h = inspect_open_raw(source, 0, stream, start_us, end_us, 0)?
+  Ok(PacketReader::{ handle: h, want_data: data })
+}
+
+pub fn PacketReader::info(self : PacketReader) -> Result[MediaInfo, FfmpegError] {
+  take_media_info(self.handle, true)
+}
+
+/// The time, by the input's own clock, that this reader calls 0 (same as `Reader::clock_us`).
+pub fn PacketReader::clock_us(self : PacketReader) -> Result[Int64, FfmpegError] {
+  inspect_clock(self.handle)
+}
+
+/// Codec extradata (for example `avcC`, `hvcC`, or AAC `AudioSpecificConfig`) for `stream`; empty when
+/// the codec has none.
+pub fn PacketReader::codec_data(self : PacketReader, stream : Int) -> Result[Bytes, FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_inspect_codec_data(self.handle, stream, cell) }
+  let data = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  if n == 0L {
+    return Ok(Bytes::new(0))
+  }
+  let out = unsafe { bytes_from_ptr(data, n.to_int()) }
+  unsafe { pion_ffmpeg_free(data) }
+  Ok(out)
+}
+
+/// How many packets have been demuxed so far. After `next` returns an error on a damaged or truncated file,
+/// this tells at which packet reading failed.
+pub fn PacketReader::packets_read(self : PacketReader) -> Result[Int64, FfmpegError] {
+  let (p, _) = inspect_counts(self.handle)?
+  Ok(p)
+}
+
+pub fn PacketReader::next(self : PacketReader) -> Result[Option[PacketInfo], FfmpegError] {
+  if !self.want_data {
+    let info = unsafe { ptr_alloc(64L) }
+    let rc = unsafe { pion_ffmpeg_inspect_next_packet(self.handle, info) }
+    if rc <= 0 {
+      unsafe { ptr_free(info) }
+      return if rc == 0 { Ok(None) } else { Err(error_from_status(rc)) }
+    }
+    let flags = unsafe { ptr_read_i64(info, 56L) }
+    let out = PacketInfo::{
+      stream: unsafe { ptr_read_i64(info, 0L) }.to_int(),
+      kind: kind_from_code(unsafe { ptr_read_i64(info, 8L) }.to_int()),
+      pts_us: known(unsafe { ptr_read_i64(info, 16L) }),
+      dts_us: known(unsafe { ptr_read_i64(info, 24L) }),
+      duration_us: known(unsafe { ptr_read_i64(info, 32L) }),
+      size: unsafe { ptr_read_i64(info, 40L) },
+      pos: known(unsafe { ptr_read_i64(info, 48L) }),
+      keyframe: (flags & 1L) != 0L,
+      discard: (flags & 2L) != 0L,
+      corrupt: (flags & 4L) != 0L,
+      data: Bytes::new(0),
+      side_data: [],
+    }
+    unsafe { ptr_free(info) }
+    return Ok(Some(out))
+  }
+  let info = unsafe { ptr_alloc(64L + 24L) }
+  let data_cell = unsafe { ptr_offset(info, 64L) }
+  let side_cell = unsafe { ptr_offset(info, 72L) }
+  let count_cell = unsafe { ptr_offset(info, 80L) }
+  let rc = unsafe { pion_ffmpeg_inspect_next_packet_data(self.handle, info, data_cell, side_cell, count_cell) }
+  if rc <= 0 {
+    unsafe { ptr_free(info) }
+    return if rc == 0 { Ok(None) } else { Err(error_from_status(rc)) }
+  }
+  let size = unsafe { ptr_read_i64(info, 40L) }
+  let data_ptr = unsafe { ptr_read_ptr(data_cell, 0L) }
+  let payload = if size > 0L {
+    let b = unsafe { bytes_from_ptr(data_ptr, size.to_int()) }
+    unsafe { pion_ffmpeg_free(data_ptr) }
+    b
+  } else {
+    Bytes::new(0)
+  }
+  let side_ptr = unsafe { ptr_read_ptr(side_cell, 0L) }
+  let side_count = unsafe { ptr_read_i64(count_cell, 0L) }
+  let side_data = unsafe { take_side_data(side_ptr, side_count) }
+  let flags = unsafe { ptr_read_i64(info, 56L) }
+  let out = PacketInfo::{
+    stream: unsafe { ptr_read_i64(info, 0L) }.to_int(),
+    kind: kind_from_code(unsafe { ptr_read_i64(info, 8L) }.to_int()),
+    pts_us: known(unsafe { ptr_read_i64(info, 16L) }),
+    dts_us: known(unsafe { ptr_read_i64(info, 24L) }),
+    duration_us: known(unsafe { ptr_read_i64(info, 32L) }),
+    size,
+    pos: known(unsafe { ptr_read_i64(info, 48L) }),
+    keyframe: (flags & 1L) != 0L,
+    discard: (flags & 2L) != 0L,
+    corrupt: (flags & 4L) != 0L,
+    data: payload,
+    side_data,
+  }
+  unsafe { ptr_free(info) }
+  Ok(Some(out))
+}
+
+pub fn PacketReader::close(self : PacketReader) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_inspect_close(self.handle) })
+}
+
+/// Opens `source` to inspect decoded frame metadata one by one. `stream` limits decoding to one
+/// `StreamInfo.index` (`None` = all video and audio streams). When `start_us` is given, decoding begins at
+/// the nearest keyframe at or before `start_us`, and only frames at or after `start_us` are returned.
+/// `threads`: decoder threads (`0` = automatic). Set `side_data: true` to copy each frame's raw FFmpeg
+/// side data into `FrameInfo.side_data`.
+pub fn FrameReader::open(
+  source : Source,
+  stream : Option[Int] = None,
+  start_us : Option[Int64] = None,
+  end_us : Option[Int64] = None,
+  threads : Int = 0,
+  side_data : Bool = false,
+) -> Result[FrameReader, FfmpegError] {
+  let h = inspect_open_raw(source, 1, stream, start_us, end_us, threads)?
+  Ok(FrameReader::{ handle: h, want_side_data: side_data })
+}
+
+pub fn FrameReader::info(self : FrameReader) -> Result[MediaInfo, FfmpegError] {
+  take_media_info(self.handle, true)
+}
+
+/// The time, by the input's own clock, that this reader calls 0 (same as `Reader::clock_us`).
+pub fn FrameReader::clock_us(self : FrameReader) -> Result[Int64, FfmpegError] {
+  inspect_clock(self.handle)
+}
+
+/// Approximately how many packets have been demuxed so far. With multi-threaded decoding (`threads != 1`),
+/// the decoder may buffer several packets ahead of the frame that failed.
+pub fn FrameReader::packets_read(self : FrameReader) -> Result[Int64, FfmpegError] {
+  let (p, _) = inspect_counts(self.handle)?
+  Ok(p)
+}
+
+/// How many frames have been returned so far.
+pub fn FrameReader::frames_read(self : FrameReader) -> Result[Int64, FfmpegError] {
+  let (_, f) = inspect_counts(self.handle)?
+  Ok(f)
+}
+
+pub fn FrameReader::next(self : FrameReader) -> Result[Option[FrameInfo], FfmpegError] {
+  let info = unsafe { ptr_alloc(88L + 5L * NAME_CAP + 96L + 16L) }
+  let names = unsafe { ptr_offset(info, 88L) }
+  let light_cells = unsafe { ptr_offset(info, 88L + 5L * NAME_CAP) }
+  let side_cell = unsafe { ptr_offset(info, 88L + 5L * NAME_CAP + 96L) }
+  let count_cell = unsafe { ptr_offset(info, 88L + 5L * NAME_CAP + 104L) }
+  let rc = if self.want_side_data {
+    unsafe { pion_ffmpeg_inspect_next_frame_ex(self.handle, info, names, light_cells, side_cell, count_cell) }
+  } else {
+    unsafe { pion_ffmpeg_inspect_next_frame_ex(self.handle, info, names, light_cells, ptr_null(), ptr_null()) }
+  }
+  if rc <= 0 {
+    unsafe { ptr_free(info) }
+    return if rc == 0 { Ok(None) } else { Err(error_from_status(rc)) }
+  }
+  let kind = kind_from_code(unsafe { ptr_read_i64(info, 8L) }.to_int())
+  let is_video = kind == StreamKind::Video
+  let a5 = unsafe { ptr_read_i64(info, 40L) }.to_int()
+  let a6 = unsafe { ptr_read_i64(info, 48L) }.to_int()
+  let a7 = unsafe { ptr_read_i64(info, 56L) }.to_int()
+  let a8 = unsafe { ptr_read_i64(info, 64L) }.to_int()
+  let pict = match unsafe { ptr_read_i64(info, 72L) }.to_int() {
+    1 => PictureType::I
+    2 => PictureType::P
+    3 => PictureType::B
+    4 => PictureType::S
+    5 => PictureType::SI
+    6 => PictureType::SP
+    7 => PictureType::BI
+    _ => PictureType::None
+  }
+  let flags = unsafe { ptr_read_i64(info, 80L) }
+  let light = if is_video { unsafe { light_from_cells(light_cells) } } else { None }
+  let side_data = if self.want_side_data {
+    let sp = unsafe { ptr_read_ptr(side_cell, 0L) }
+    let sc = unsafe { ptr_read_i64(count_cell, 0L) }
+    unsafe { take_side_data(sp, sc) }
+  } else {
+    []
+  }
+  let out = FrameInfo::{
+    stream: unsafe { ptr_read_i64(info, 0L) }.to_int(),
+    kind,
+    pts_us: known(unsafe { ptr_read_i64(info, 16L) }),
+    best_effort_pts_us: known(unsafe { ptr_read_i64(info, 24L) }),
+    duration_us: known(unsafe { ptr_read_i64(info, 32L) }),
+    keyframe: (flags & 1L) != 0L,
+    pict_type: pict,
+    width: if is_video { a5 } else { 0 },
+    height: if is_video { a6 } else { 0 },
+    format: unsafe { cstr_to_str(names) },
+    sar_num: if is_video { a7 } else { 0 },
+    sar_den: if is_video { a8 } else { 0 },
+    color_primaries: unsafe { cstr_to_str(ptr_offset(names, NAME_CAP)) },
+    color_transfer: unsafe { cstr_to_str(ptr_offset(names, 2L * NAME_CAP)) },
+    color_space: unsafe { cstr_to_str(ptr_offset(names, 3L * NAME_CAP)) },
+    color_range: unsafe { cstr_to_str(ptr_offset(names, 4L * NAME_CAP)) },
+    interlaced: (flags & 2L) != 0L,
+    top_field_first: (flags & 4L) != 0L,
+    light,
+    sample_rate: if is_video { 0 } else { a5 },
+    channels: if is_video { 0 } else { a6 },
+    samples: if is_video { 0 } else { a7 },
+    corrupt: (flags & 8L) != 0L,
+    side_data,
+  }
+  unsafe { ptr_free(info) }
+  Ok(Some(out))
+}
+
+pub fn FrameReader::close(self : FrameReader) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_inspect_close(self.handle) })
+}

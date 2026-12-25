@@ -275,6 +275,16 @@ int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format);
 // `codec` and `pixel_format` take NAME_CAP bytes each.
 int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format);
 
+// Extra details of stream `index`: `*level` (UNKNOWN when unset, never -99), and 5 NUL-terminated
+// strings of NAME_CAP bytes each in `names`: profile, color_primaries, color_transfer, color_space,
+// color_range (all empty when unset or unknown).
+int32_t pion_ffmpeg_reader_stream_detail(int64_t h, int32_t index, int64_t *level, char *names);
+
+// The programs of the file (MPEG-TS): `*out` (free it with pion_ffmpeg_free) holds `n_ints` (int64),
+// then `n_ints` int64 cells (for each program: id, program_num, n_streams, stream indexes..., n_tags),
+// then the tag name/value pairs of each program as NUL-terminated UTF-8 strings. Returns how many programs.
+int64_t pion_ffmpeg_reader_programs(int64_t h, uint8_t **out);
+
 // light[PION_FFMPEG_LIGHT_CELLS] of video stream `index`: what the container says, or the last picture read where that
 // says something itself. 0 for what nobody says. Returns 1 when anything is known, else 0.
 int32_t pion_ffmpeg_reader_light(int64_t h, int32_t index, int64_t *light);
@@ -653,6 +663,71 @@ int64_t pion_ffmpeg_writer_open_with(void *extras, const char *path, int64_t pat
 int64_t pion_ffmpeg_writer_open_outlet_with(void *extras, int64_t outlet, const char *names, int64_t names_len, const int64_t *cfg,
                                             const char *text, int64_t text_len, const int64_t *cells, const uint8_t *cover,
                                             int64_t cover_len);
+
+// ---------------------------------------------------------------------------------------------
+// Streaming packet and frame inspection (constant memory)
+// ---------------------------------------------------------------------------------------------
+
+#define PION_FFMPEG_PKT_FLAG_KEY     1
+#define PION_FFMPEG_PKT_FLAG_DISCARD 2
+#define PION_FFMPEG_PKT_FLAG_CORRUPT 4
+
+#define PION_FFMPEG_FRM_FLAG_KEY        1
+#define PION_FFMPEG_FRM_FLAG_INTERLACED 2
+#define PION_FFMPEG_FRM_FLAG_TFF        4
+#define PION_FFMPEG_FRM_FLAG_CORRUPT    8
+
+#define PION_FFMPEG_PICT_NONE 0
+#define PION_FFMPEG_PICT_I    1
+#define PION_FFMPEG_PICT_P    2
+#define PION_FFMPEG_PICT_B    3
+#define PION_FFMPEG_PICT_S    4
+#define PION_FFMPEG_PICT_SI   5
+#define PION_FFMPEG_PICT_SP   6
+#define PION_FFMPEG_PICT_BI   7
+
+// Opens a streaming packet (`decode == 0`) or frame (`decode == 1`) inspector on `path` (local files
+// only) or a copy of `data` when `path` is NULL. `stream` = -1 for all streams, or a specific stream
+// index. `start_us` / `end_us` = UNKNOWN for open-ended. `threads` = 0 for automatic (decode only).
+int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                                 int32_t decode, int32_t stream, int64_t start_us, int64_t end_us, int32_t threads);
+int32_t pion_ffmpeg_inspect_clock(int64_t h, int64_t *start_us);
+int32_t pion_ffmpeg_inspect_info(int64_t h, int64_t *info, char *format);
+int32_t pion_ffmpeg_inspect_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format);
+int32_t pion_ffmpeg_inspect_stream_detail(int64_t h, int32_t index, int64_t *level, char *names);
+int32_t pion_ffmpeg_inspect_light(int64_t h, int32_t index, int64_t *light);
+int64_t pion_ffmpeg_inspect_tags(int64_t h, int32_t index, uint8_t **out);
+int64_t pion_ffmpeg_inspect_marks(int64_t h, int32_t index, uint8_t **out);
+int64_t pion_ffmpeg_inspect_chapters(int64_t h, uint8_t **out);
+int64_t pion_ffmpeg_inspect_programs(int64_t h, uint8_t **out);
+// Raw codec extradata (e.g. avcC, hvcC, AudioSpecificConfig) for stream `index`.
+// Returns byte length (>= 0) or < 0. When > 0, caller frees `*out` with pion_ffmpeg_free.
+int64_t pion_ffmpeg_inspect_codec_data(int64_t h, int32_t index, uint8_t **out);
+// Number of packets demuxed so far (approximate under multi-threaded decode) and frames decoded.
+int32_t pion_ffmpeg_inspect_counts(int64_t h, int64_t *packets, int64_t *frames);
+// Next packet (decode == 0). info[8]: stream, kind, pts_us (or UNKNOWN), dts_us (or UNKNOWN),
+// duration_us (or UNKNOWN), size, pos (or UNKNOWN), PION_FFMPEG_PKT_FLAG_*. Returns 1, 0 at end, or < 0.
+int32_t pion_ffmpeg_inspect_next_packet(int64_t h, int64_t *info);
+// Same as pion_ffmpeg_inspect_next_packet, fetched atomically under one handle lock:
+// when `out_data` is non-NULL, copies raw packet bytes (info[5] bytes) to `*out_data` (caller frees with pion_ffmpeg_free);
+// when `out_side` and `out_side_count` are non-NULL, packs `*out_side_count` side-data entries as
+// `int64_t[2 * count]` (`name_len`, `data_len` pairs) followed by NUL-terminated names and raw data bytes
+// into `*out_side` (caller frees with pion_ffmpeg_free).
+int32_t pion_ffmpeg_inspect_next_packet_data(int64_t h, int64_t *info, uint8_t **out_data,
+                                             uint8_t **out_side, int64_t *out_side_count);
+// Next decoded frame (decode == 1). info[11]: stream, kind, pts_us, best_effort_pts_us, duration_us,
+// width/sample_rate, height/channels, sar_num/samples, sar_den/0, PION_FFMPEG_PICT_*, PION_FFMPEG_FRM_FLAG_*.
+// `names` holds 5 * NAME_CAP bytes: format, color_primaries, color_transfer, color_space, color_range.
+// Returns 1, 0 at end, or < 0.
+int32_t pion_ffmpeg_inspect_next_frame(int64_t h, int64_t *info, char *names);
+// Same as pion_ffmpeg_inspect_next_frame, fetched atomically under one handle lock:
+// when `light` is non-NULL, fills PION_FFMPEG_LIGHT_CELLS int64s with per-frame HDR light metadata;
+// when `out_side` and `out_side_count` are non-NULL, packs `*out_side_count` side-data entries as
+// `int64_t[2 * count]` (`name_len`, `data_len` pairs) followed by NUL-terminated names and raw data bytes
+// into `*out_side` (caller frees with pion_ffmpeg_free).
+int32_t pion_ffmpeg_inspect_next_frame_ex(int64_t h, int64_t *info, char *names, int64_t *light,
+                                          uint8_t **out_side, int64_t *out_side_count);
+int32_t pion_ffmpeg_inspect_close(int64_t h);
 
 #ifdef __cplusplus
 }

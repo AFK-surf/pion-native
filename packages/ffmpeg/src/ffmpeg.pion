@@ -62,9 +62,11 @@ extern "C" fn pion_ffmpeg_reader_clock(h : Int64, start_us : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_info(h : Int64, info : Ptr, format : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_light(h : Int64, index : Int, light : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_stream(h : Int64, index : Int, info : Ptr, codec : Ptr, pixel_format : Ptr) -> Int
+extern "C" fn pion_ffmpeg_reader_stream_detail(h : Int64, index : Int, level : Ptr, names : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_next(h : Int64, out : Ptr, info : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_tags(h : Int64, index : Int, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_chapters(h : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_programs(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_cover(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_hardware(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_seek(h : Int64, pos_us : Int64) -> Int
@@ -481,12 +483,22 @@ pub val struct StreamInfo {
   pub kind : StreamKind
   /// FFmpeg's codec name (`h264`, `aac`).
   pub codec : String
+  /// Codec profile name (`High`, `Main 10`, `LC`); empty when unset or unknown.
+  pub profile : String
+  /// Codec level (`Some(40)` for H.264 4.0); `None` when unset or unknown.
+  pub level : Option[Int]
   pub duration_us : Option[Int64]
   pub bit_rate : Int64
   /// Size of the coded picture, before `rotation`; as shown for a reader with `ReadOptions.upright`.
   pub width : Int
   pub height : Int
   pub pixel_format : String
+  /// Colour primaries (`bt709`, `bt2020`), transfer (`bt709`, `smpte2084`, `arib-std-b67`),
+  /// colour space (`bt709`, `bt2020nc`) and range (`tv`, `pc`); empty when unspecified.
+  pub color_primaries : String
+  pub color_transfer : String
+  pub color_space : String
+  pub color_range : String
   /// The source is HDR (PQ or HLG), whatever `ReadOptions.hdr` makes of it.
   pub hdr : Bool
   /// Which kind of HDR that is: for `VideoConfig.transfer`, when pictures read with `Hdr::Keep` are written again.
@@ -511,6 +523,19 @@ pub val struct StreamInfo {
   pub dispositions : ImmArray[String]
   /// What the file says of the stream, as `(name, value)`: `language` (`eng`), `title` and others. `tag` looks one up.
   pub tags : ImmArray[(String, String)]
+}
+
+/// A program of a transport stream (MPEG-TS), with the streams that belong to it.
+pub val struct ProgramInfo {
+  pub id : Int
+  pub program_num : Int
+  pub streams : ImmArray[Int]
+  pub tags : ImmArray[(String, String)]
+}
+
+/// The value of the program's tag `name`, in capitals or not; `None` when it has none.
+pub fn ProgramInfo::tag(self : ProgramInfo, name : String) -> Option[String] {
+  find_tag(self.tags, name)
 }
 
 /// The value of the tag `name`, in capitals or not; `None` when the stream has none.
@@ -561,6 +586,8 @@ pub struct MediaInfo {
   /// one up. Streams have their own.
   pub tags : Array[(String, String)]
   pub chapters : Array[Chapter]
+  /// Programs of a transport stream (MPEG-TS); empty for other containers.
+  pub programs : Array[ProgramInfo]
 }
 
 /// A part of a recording, in microseconds from its start.
@@ -1122,9 +1149,13 @@ pub fn Parts::close(self : Parts) -> Result[Unit, FfmpegError] {
   status_unit(unsafe { pion_ffmpeg_parts_close(self.handle) })
 }
 
-fn Reader::chapters(self : Reader) -> Result[Array[Chapter], FfmpegError] {
+fn take_chapters(handle : Int64, inspect : Bool) -> Result[Array[Chapter], FfmpegError] {
   let cell = unsafe { ptr_alloc(8L) }
-  let n = unsafe { pion_ffmpeg_reader_chapters(self.handle, cell) }
+  let n = if inspect {
+    unsafe { pion_ffmpeg_inspect_chapters(handle, cell) }
+  } else {
+    unsafe { pion_ffmpeg_reader_chapters(handle, cell) }
+  }
   let list = unsafe { ptr_read_ptr(cell, 0L) }
   unsafe { ptr_free(cell) }
   if n < 0L {
@@ -1139,6 +1170,51 @@ fn Reader::chapters(self : Reader) -> Result[Array[Chapter], FfmpegError] {
     out.push(
       Chapter::{ start_us: unsafe { ptr_read_i64(list, times) }, end_us: unsafe { ptr_read_i64(list, times + 8L) }, title },
     )
+  }
+  unsafe { pion_ffmpeg_free(list) }
+  Ok(out)
+}
+
+fn take_programs(handle : Int64, inspect : Bool) -> Result[Array[ProgramInfo], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = if inspect {
+    unsafe { pion_ffmpeg_inspect_programs(handle, cell) }
+  } else {
+    unsafe { pion_ffmpeg_reader_programs(handle, cell) }
+  }
+  let list = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  if n == 0L {
+    return Ok([])
+  }
+  let n_ints = unsafe { ptr_read_i64(list, 0L) }
+  let mut i_at = 1L
+  let mut s_at = (1L + n_ints) * 8L
+  let out : Array[ProgramInfo] = []
+  for _ in 0..<n.to_int() {
+    let id = unsafe { ptr_read_i64(list, i_at * 8L) }.to_int()
+    let program_num = unsafe { ptr_read_i64(list, (i_at + 1L) * 8L) }.to_int()
+    let n_streams = unsafe { ptr_read_i64(list, (i_at + 2L) * 8L) }.to_int()
+    i_at = i_at + 3L
+    let streams : Array[Int] = []
+    for _ in 0..<n_streams {
+      streams.push(unsafe { ptr_read_i64(list, i_at * 8L) }.to_int())
+      i_at = i_at + 1L
+    }
+    let n_tags = unsafe { ptr_read_i64(list, i_at * 8L) }.to_int()
+    i_at = i_at + 1L
+    let tags : Array[(String, String)] = []
+    for _ in 0..<n_tags {
+      let key = unsafe { cstr_to_str(ptr_offset(list, s_at)) }
+      s_at = s_at + key.length().to_int64() + 1L
+      let value = unsafe { cstr_to_str(ptr_offset(list, s_at)) }
+      s_at = s_at + value.length().to_int64() + 1L
+      tags.push((key, value))
+    }
+    out.push(ProgramInfo::{ id, program_num, streams: streams.to_imm(), tags: tags.to_imm() })
   }
   unsafe { pion_ffmpeg_free(list) }
   Ok(out)
@@ -1178,16 +1254,24 @@ unsafe fn take_pairs(cell : Ptr, n : Int64) -> Result[Array[(String, String)], F
   Ok(out)
 }
 
-fn Reader::tags(self : Reader, index : Int) -> Result[ImmArray[(String, String)], FfmpegError] {
+fn take_tags(handle : Int64, index : Int, inspect : Bool) -> Result[ImmArray[(String, String)], FfmpegError] {
   let cell = unsafe { ptr_alloc(8L) }
-  let n = unsafe { pion_ffmpeg_reader_tags(self.handle, index, cell) }
+  let n = if inspect {
+    unsafe { pion_ffmpeg_inspect_tags(handle, index, cell) }
+  } else {
+    unsafe { pion_ffmpeg_reader_tags(handle, index, cell) }
+  }
   let pairs = unsafe { take_pairs(cell, n) }?
   Ok(pairs.to_imm())
 }
 
-fn Reader::light(self : Reader, index : Int) -> Option[Light] {
+fn take_light(handle : Int64, index : Int, inspect : Bool) -> Option[Light] {
   let cells = unsafe { ptr_alloc(96L) }
-  let rc = unsafe { pion_ffmpeg_reader_light(self.handle, index, cells) }
+  let rc = if inspect {
+    unsafe { pion_ffmpeg_inspect_light(handle, index, cells) }
+  } else {
+    unsafe { pion_ffmpeg_reader_light(handle, index, cells) }
+  }
   let at = fn(i : Int) -> Int { unsafe { ptr_read_i64(cells, (i * 8).to_int64()) }.to_int() }
   let out = if rc == 1 {
     let screen = if at(3) != 0 || at(10) != 0 {
@@ -1203,33 +1287,83 @@ fn Reader::light(self : Reader, index : Int) -> Option[Light] {
   out
 }
 
-fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError] {
-  let tags = self.tags(index)?
-  let dispositions = self.dispositions(index)?
-  let light = self.light(index)
+fn kind_from_code(c : Int) -> StreamKind {
+  match c {
+    1 => StreamKind::Video
+    2 => StreamKind::Audio
+    3 => StreamKind::Subtitle
+    _ => StreamKind::Other
+  }
+}
+
+fn take_dispositions(handle : Int64, index : Int, inspect : Bool) -> Result[ImmArray[String], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = if inspect {
+    unsafe { pion_ffmpeg_inspect_marks(handle, index, cell) }
+  } else {
+    unsafe { pion_ffmpeg_reader_marks(handle, index, cell) }
+  }
+  let text = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  let out : Array[String] = []
+  let mut at = 0L
+  while at < n {
+    let name = unsafe { cstr_to_str(ptr_offset(text, at)) }
+    at = at + name.length().to_int64() + 1L
+    out.push(name)
+  }
+  unsafe { pion_ffmpeg_free(text) }
+  Ok(out.to_imm())
+}
+
+fn take_stream(handle : Int64, index : Int, inspect : Bool) -> Result[StreamInfo, FfmpegError] {
+  let tags = take_tags(handle, index, inspect)?
+  let dispositions = take_dispositions(handle, index, inspect)?
+  let light = take_light(handle, index, inspect)
   let info = unsafe { ptr_alloc(120L + 2L * NAME_CAP) }
   let codec = unsafe { ptr_offset(info, 120L) }
   let pixel_format = unsafe { ptr_offset(info, 120L + NAME_CAP) }
-  let rc = unsafe { pion_ffmpeg_reader_stream(self.handle, index, info, codec, pixel_format) }
-  let out = if rc < 0 {
-    Err(error_from_status(rc))
+  let rc = if inspect {
+    unsafe { pion_ffmpeg_inspect_stream(handle, index, info, codec, pixel_format) }
+  } else {
+    unsafe { pion_ffmpeg_reader_stream(handle, index, info, codec, pixel_format) }
+  }
+  if rc < 0 {
+    unsafe { ptr_free(info) }
+    return Err(error_from_status(rc))
+  }
+  let det = unsafe { ptr_alloc(8L + 5L * NAME_CAP) }
+  let names = unsafe { ptr_offset(det, 8L) }
+  let drc = if inspect {
+    unsafe { pion_ffmpeg_inspect_stream_detail(handle, index, det, names) }
+  } else {
+    unsafe { pion_ffmpeg_reader_stream_detail(handle, index, det, names) }
+  }
+  let out = if drc < 0 {
+    Err(error_from_status(drc))
   } else {
     let at = fn(i : Int) -> Int { unsafe { ptr_read_i64(info, (i * 8).to_int64()) }.to_int() }
+    let raw_level = unsafe { ptr_read_i64(det, 0L) }
+    let level = if raw_level == UNKNOWN { None } else { Some(raw_level.to_int()) }
     Ok(
       StreamInfo::{
         index,
-        kind: match at(0) {
-          1 => StreamKind::Video
-          2 => StreamKind::Audio
-          3 => StreamKind::Subtitle
-          _ => StreamKind::Other
-        },
+        kind: kind_from_code(at(0)),
         codec: unsafe { cstr_to_str(codec) },
+        profile: unsafe { cstr_to_str(names) },
+        level,
         duration_us: known(unsafe { ptr_read_i64(info, 80L) }),
         bit_rate: unsafe { ptr_read_i64(info, 88L) },
         width: at(1),
         height: at(2),
         pixel_format: unsafe { cstr_to_str(pixel_format) },
+        color_primaries: unsafe { cstr_to_str(ptr_offset(names, NAME_CAP)) },
+        color_transfer: unsafe { cstr_to_str(ptr_offset(names, 2L * NAME_CAP)) },
+        color_space: unsafe { cstr_to_str(ptr_offset(names, 3L * NAME_CAP)) },
+        color_range: unsafe { cstr_to_str(ptr_offset(names, 4L * NAME_CAP)) },
         hdr: at(14) != 0,
         transfer: match at(14) {
           1 => Transfer::Pq
@@ -1251,14 +1385,18 @@ fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError]
       },
     )
   }
+  unsafe { ptr_free(det) }
   unsafe { ptr_free(info) }
   out
 }
 
-/// Describes the container and every stream of it.
-pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError] {
+fn take_media_info(handle : Int64, inspect : Bool) -> Result[MediaInfo, FfmpegError] {
   let cell = unsafe { ptr_alloc(32L + NAME_CAP) }
-  let n = unsafe { pion_ffmpeg_reader_info(self.handle, cell, ptr_offset(cell, 32L)) }
+  let n = if inspect {
+    unsafe { pion_ffmpeg_inspect_info(handle, cell, ptr_offset(cell, 32L)) }
+  } else {
+    unsafe { pion_ffmpeg_reader_info(handle, cell, ptr_offset(cell, 32L)) }
+  }
   if n < 0 {
     unsafe { ptr_free(cell) }
     return Err(error_from_status(n))
@@ -1270,13 +1408,14 @@ pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError] {
   let audio = unsafe { ptr_read_i64(cell, 24L) }.to_int()
   unsafe { ptr_free(cell) }
   let tags : Array[(String, String)] = []
-  for pair in self.tags(-1)? {
+  for pair in take_tags(handle, -1, inspect)? {
     tags.push(pair)
   }
-  let chapters = self.chapters()?
+  let chapters = take_chapters(handle, inspect)?
+  let programs = take_programs(handle, inspect)?
   let streams : Array[StreamInfo] = []
   for i in 0..<n {
-    streams.push(self.stream(i)?)
+    streams.push(take_stream(handle, i, inspect)?)
   }
   Ok(
     MediaInfo::{
@@ -1288,8 +1427,14 @@ pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError] {
       audio: if audio < 0 { None } else { Some(audio) },
       tags,
       chapters,
+      programs,
     },
   )
+}
+
+/// Describes the container and every stream of it.
+pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError] {
+  take_media_info(self.handle, false)
 }
 
 // The frame of `n` bytes that a native call left in `cell` (its data, then 8 cells about it).

@@ -8,7 +8,7 @@ import { Timeline } from './timeline.js';
 import { Pump } from './transcode.js';
 
 // The first picture is shown from the start on, however late it begins: it is waited for longer, with
-// some 12 MB of sound at most.
+// some 12 MB of sound at most. So is any that is due.
 const FIRST_APART_US = 30_000_000;
 const CHUNK = SOUND_RATE / 10;
 const SCALER = 'bilinear'; // less work than an export's, and each picture is gone in a moment
@@ -47,14 +47,14 @@ export async function play(ff, { blob, info, edit, size, prefer = {}, decoder, h
     return one.gap ? Math.max(one.untilUs, other.untilUs) : one.untilUs;
   };
   const hasRoom = () => (pictures.ended && sound.ended) || Math.min(until(pictures, sound), until(sound, pictures)) < playhead.us + AHEAD_US;
-  const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil: () => until(sound, pictures) }, hasRoom, isOutside: decoder !== null });
+  // A gap may only look like one: a picture is made once the next one is there, and decoders give theirs later still. So
+  // where pictures are seconds apart, the one that is due needs what lies far behind it in the file.
+  const lacksPictures = () => !pictures.ended && pictures.untilUs < playhead.us + AHEAD_US && sound.untilUs < playhead.us + FIRST_APART_US;
+  const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil: () => until(sound, pictures) }, hasRoom, lacksPictures, isOutside: decoder !== null });
   const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures), held: (saidHeld = pace?.held ?? false) }, move);
 
   // The next picture, as `job.pull` gives those of the filters.
   const draw = () => {
-    // One that fades gives many. But a decoder has only so many pictures, and stops until some are drawn: where the
-    // sound lies behind them in the file, it would never come.
-    if (pictures.untilUs >= playhead.us + AHEAD_US && timeline.shown.length < 3) return null;
     const next = timeline.take(playhead.moving ? frameNumberAt(size, playhead.us) : 0);
     if (next === null) return timeline.isDone ? false : null;
     const { picture, isNew, part, number, until, light } = next;
@@ -68,7 +68,10 @@ export async function play(ff, { blob, info, edit, size, prefer = {}, decoder, h
   let saidHeld = false;
   const move = async () => {
     for (let n = 0; !pictures.ended; n++) {
-      const f = timeline ? draw() : job.pull();
+      // One that stays or fades gives many. But a decoder has only so many pictures, and stops until some are drawn: where
+      // the sound lies behind them in the file, it would never come. And only pictures farther ahead tell that it has a gap.
+      const isEnough = Math.min(pictures.untilUs, until(sound, pictures)) >= playhead.us + AHEAD_US && !(timeline?.shown.length > 2);
+      const f = isEnough ? null : timeline ? draw() : job.pull();
       if (f === null) {
         if (n > 0) pace.skipped = false;
         break;

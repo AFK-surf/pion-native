@@ -232,7 +232,7 @@ test('a picture is left out once the next one is late too, and never all of them
   const picture = (us) => ({ timestamp: us, close: () => closed.push(us) });
   const made = { pictures: { untilUs: 0 }, sound: { untilUs: 3 * S }, soundUntil: () => 3 * S };
   const playhead = { us: 0, moving: false };
-  const pace = new Pace({ job: null, parts: [{ startUs: S, endUs: 5 * S, speed: 2 }], fromUs: 0, playhead, made, hasRoom: () => true, isOutside: true });
+  const pace = new Pace({ job: null, parts: [{ startUs: S, endUs: 5 * S, speed: 2 }], fromUs: 0, playhead, made, hasRoom: () => true, lacksPictures: () => false, isOutside: true });
   const all = () => [0.92, 0.96, 1, 1.04, 1.08, 1.12, 1.16].map((s) => picture(s * S));
   // Before the clock runs only those ahead of the part are superfluous.
   let pictures = all();
@@ -265,6 +265,9 @@ test('a picture is left out once the next one is late too, and never all of them
   playhead.us = 0;
   assert.equal(pace.pick([picture(1.98 * S)], null, 3).timestamp, 1.98 * S);
   assert.equal(pace.pick([picture(2 * S)], null, 3), null);
+  // But it is made where nothing else is in hand to show.
+  pace.lacksPictures = () => true;
+  assert.equal(pace.pick([picture(2 * S)], null, 3).timestamp, 2 * S);
 });
 
 test('the clock waits for pictures that are ever later, and only for those', (t) => {
@@ -273,7 +276,7 @@ test('the clock waits for pictures that are ever later, and only for those', (t)
   const playhead = { us: 0, moving: true };
   const made = { pictures: { untilUs: 0 }, sound: { untilUs: 9 * S }, soundUntil: () => 9 * S };
   const from = (keys) => {
-    const pace = new Pace({ job: null, parts: [{ startUs: 0, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead, made, hasRoom: () => true, isOutside: true });
+    const pace = new Pace({ job: null, parts: [{ startUs: 0, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead, made, hasRoom: () => true, lacksPictures: () => false, isOutside: true });
     for (let us = 0; us < 5 * S; us += 0.04 * S) pace.read({ ptsUs: us, clean: keys.includes(us) }, true);
     pace.decoded({ timestamp: 3 * S });
     return pace;
@@ -309,14 +312,14 @@ test('the clock waits for pictures that are ever later, and only for those', (t)
   pace.read({ ptsUs: 8 * S, clean: false }, true);
   assert.equal(isHeld(pace, 7 * S), false);
   // Nor are those that lead up to a cut and are not shown: the first one that is shown is due where the part begins.
-  pace = new Pace({ job: null, parts: [{ startUs: 0, endUs: S, speed: 1 }, { startUs: 9 * S, endUs: 10 * S, speed: 1 }], fromUs: 0, playhead, made, hasRoom: () => true, isOutside: true });
+  pace = new Pace({ job: null, parts: [{ startUs: 0, endUs: S, speed: 1 }, { startUs: 9 * S, endUs: 10 * S, speed: 1 }], fromUs: 0, playhead, made, hasRoom: () => true, lacksPictures: () => false, isOutside: true });
   pace.nextPart();
   for (let us = 5 * S; us < 10 * S; us += 0.04 * S) pace.read({ ptsUs: us, clean: us === 5 * S }, true);
   assert.deepEqual([isHeld(pace, 0.9 * S), pace.isBehind()], [false, false]);
   pace.decoded({ timestamp: 8 * S });
   assert.deepEqual([isHeld(pace, 1.9 * S), isHeld(pace, 2.1 * S)], [false, true]);
   // One of them may be all that there is to show for long.
-  pace = new Pace({ job: null, parts: [{ startUs: 3 * S, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead, made, hasRoom: () => true, isOutside: true });
+  pace = new Pace({ job: null, parts: [{ startUs: 3 * S, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead, made, hasRoom: () => true, lacksPictures: () => false, isOutside: true });
   for (const s of [0, 8]) pace.read({ ptsUs: s * S, clean: s === 0 }, true);
   pace.gaveAt = ms;
   assert.equal(isHeld(pace, 2 * S), true);

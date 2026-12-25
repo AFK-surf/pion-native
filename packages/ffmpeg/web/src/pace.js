@@ -40,8 +40,8 @@ export class Pace {
   cleanUs = 0; // where the last key picture was with which it could go on
   held = false; // the clock is to wait for the decoder
 
-  constructor({ job, parts, fromUs, playhead, made, hasRoom, isOutside }) {
-    Object.assign(this, { job, playhead, made, hasRoom, isOutside, fromUs });
+  constructor({ job, parts, fromUs, playhead, made, hasRoom, lacksPictures, isOutside }) {
+    Object.assign(this, { job, playhead, made, hasRoom, lacksPictures, isOutside, fromUs });
     let at = fromUs;
     this.parts = parts.map(({ startUs, endUs, speed }) => {
       const part = { startUs, endUs, speed, atUs: at };
@@ -138,9 +138,9 @@ export class Pace {
         return null;
       }
     }
-    // One that is soon due does not wait for room: the sound can be far ahead of what was made while the decoder holds
-    // several long pictures, which looks like a gap.
-    return us < this.playhead.us + AHEAD_US || this.hasRoom() ? pictures.shift() : null;
+    // One that is soon due, or ends what is, does not wait for room: the sound can be far ahead of what was made while
+    // the decoder holds several long pictures, which looks like a gap.
+    return us < this.playhead.us + AHEAD_US || this.lacksPictures() || this.hasRoom() ? pictures.shift() : null;
   }
 
   took(ms) {

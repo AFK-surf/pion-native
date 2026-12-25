@@ -35,6 +35,17 @@ const IN_ANOTHER_ORDER = [
   'uLO2GMPdSUaCPyLPtIAj/v+/ng1sT0kId6AhWsHQcK9hEXJwdIClLgCmyiuedgkAAA==',
 ];
 
+// 18 pictures, 2.2 s apart and each lighter than the one before, in H.264 with B pictures as well.
+const FAR_APART = [
+  'H4sIAAAAAAACA2NgYFBIK6ksyCzOz2VgYGIA0UBslFiWbJhbYGLIwMDAkVaUmsrAwJiTm5JYAuQrpXa0MIj///f9yvYzm95W1G3jXvF90Zyexnc8koGLahr3VrudBarid5ylnPygjkmQ9f+/W8sWOwCF',
+  'OB3nOVo07WcocQRxGOclZTnGM5SAZCQcZ6WZcjhxu9ixP1BSqGMSYBEH6wIp5Hac16IXaBD+H65vaR5IH4gj6Thrpe8KJ4HoIHnmD4IC9owcDE1wjTyO846rTHGJEf0PsQSo80UezEagzjcInRPsGQVQ',
+  'dM7nQtU5XxtJ52x9dJ33/11bOhuq0xemE+La+Xlw10o5zi6E6zRy+MPDIPIh/D9IK9SSCXpQS5jP5ObnlwEFc3LLMlIYUADzCwaGSQ8YGBlACAEYUVWh8x0Y8AImoLnSJUWJ2UB2TEk22E5mTNOA9jLg',
+  'twervQ5wB6ikppQUA2mZ1JziEoQOkH+EoXqZJuemZCYCGQq5Keh+t2tg4NRjCD0C5uhmpOQUwWTKMlNSkVWGAfn5Hol5KTmpIDVMdrmZeWlAhkhZLthQZGeqpEDkZFKKUtOQvMFTWpSjAGEz/isuScoB',
+  'svcVlxSnIKlZB8ooOIIC5GkHBg8g7QFTweMDVK+Qk5lUYWRmgi0iJP7/B5ImQFXOjCkMXP8fMoinA+k1N1vUDriA4oSFgUHewcZjWgYjA1vGy4pPJzb8/fEDpFOgILG4AOoKEBZJKimCBbE3lFYoLgEH',
+  'PzTKGQQZGDobIOp5QLQI0HfFSL4B4YpkhB5esBgoqkA0kxrUHKgZlPIZ50DdAubLAN2SjOYWISgdA5SrQgo1kDjIMGGoG0FYBlQIQdmyoPAhwJaD0sAwSM5HstcAiG1LU0pASdI0NxVMg4AicvIDJtmi',
+  'xIKCHOSo5MgEpnEAGQfGsGAFAAA=',
+];
+
 // White, grey, red and blue as BT.709 has them, side by side, in HLG: VP9 with 10 bits, for the same reason.
 const FOUR_IN_HLG = [
   'H4sIAAAAAAAC/5Nyvb94vlNbI6PTdyD+1Mji9LmRw6mppTw1KdepvZHJqbWRSSK4IZ2RAQSYvAR9Z5fs8t3dHby6RdRzZVrwmsaFEJ5YyLpsIO+Y7+4eIE8o5HB68JomRgUIVyZ4N1CyicnkDcQchk',
@@ -84,6 +95,8 @@ before(async () => {
     ffmpeg(...SOURCE, '-c:v', 'mpeg4', '-q:v', '2', '-c:a', 'dca', '-strict', '-2', at('odd-sound.mkv')),
     ffmpeg(...SOURCE, '-c:v', 'mpeg4', '-q:v', '2', '-af', 'aselect=not(between(t\\,1\\,5))', '-c:a', 'pcm_s16le', at('hole.mkv')),
     writeFile(at('order.mp4'), gunzipSync(Buffer.from(IN_ANOTHER_ORDER.join(''), 'base64'))),
+    writeFile(at('apart-silent.mp4'), gunzipSync(Buffer.from(FAR_APART.join(''), 'base64')))
+      .then(() => ffmpeg('-i', at('apart-silent.mp4'), '-f', 'lavfi', '-i', 'sine=d=39.6', '-c:v', 'copy', '-c:a', 'aac', at('apart.mp4'))),
     writeFile(at('hlg.webm'), gunzipSync(Buffer.from(FOUR_IN_HLG.join(''), 'base64'))),
     writeFile(at('hlg-av1.mp4'), gunzipSync(Buffer.from(HLG_AS_AV1.join(''), 'base64'))),
     writeFile(at('text.mp4'), 'This is no video.\n'.repeat(500)),
@@ -1515,6 +1528,33 @@ test('a decoder that has only a few pictures does not stop where the sound lies 
   }
 });
 
+test('pictures that are seconds apart come in time, though the decoder gives one only once it has later ones', async () => {
+  const all = await page.run(() => Promise.all(['browser', 'ffmpeg'].map(async (by) => {
+    const media = await load('apart.mp4', by);
+    const c = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+    const [seen, states] = [[], []];
+    let light = -99;
+    const playback = media.play({ parts: [{ startUs: 0, endUs: 39.6e6, speed: 2 }] }, {
+      onState: (state) => states.push(state),
+      onPicture: (picture, us) => {
+        c.drawImage(picture, 0, 0, 1, 1);
+        picture.close();
+        const now = c.getImageData(0, 0, 1, 1).data[0];
+        if (Math.abs(now - light) > 6) seen.push((playback?.positionUs ?? 0) / 1e6);
+        light = now;
+      },
+    });
+    await playback.done;
+    media.close();
+    return { by, seen, states };
+  })));
+  for (const { by, seen, states } of all) {
+    assert.equal(seen.length, 18, `${by}: ${seen}`);
+    assert.ok(seen.every((at, i) => at >= i * 1.1 - 0.05 && at < i * 1.1 + 0.4), `${by}: ${seen}`); // half a second is what it was late by
+    assert.deepEqual(states, ['playing', 'ended'], by);
+  }
+});
+
 test('a decoder starts over only with a key picture that nothing behind refers past', async () => {
   await browserFile();
   const [whole, open] = await withFfmpeg('h264.mp4', async (ff, blob, config) => {
@@ -1643,6 +1683,25 @@ test('where the sound has a hole or ends, no more pictures are made ahead than e
     return out;
   });
   assert.ok(most.every((n) => n > 5 && n <= 26), `${most}`); // a second, up to which it is not taken for a hole
+});
+
+test('the clock does not stop where the sound has a hole or ends, whoever makes the pictures', async () => {
+  const all = await page.run(async () => {
+    const out = [];
+    for (const [name, us] of [['hole.mkv', 1e6], ['short-sound.mp4', 1e6]]) {
+      const media = await load(name, 'ffmpeg');
+      const playback = media.play({}, { fromUs: us - 5e5, onPicture: (picture) => picture.close() });
+      playback.pause(); // so that nothing depends on how fast this machine is
+      const start = performance.now();
+      // What lies behind the hole is read only if no hole is seen; where the sound is over, its end is.
+      while (playback.untilUs < us + 5e4 && performance.now() - start < 5000) await new Promise((resolve) => setTimeout(resolve, 20));
+      out.push([name, playback.untilUs / 1e6, playback.picturesUntilUs / 1e6]);
+      playback.stop();
+      await media.close();
+    }
+    return out;
+  });
+  for (const [name, until, pictures] of all) assert.ok(until > 1.05 && until < 3 && pictures > 1.9, `${name}: the clock can go to ${until}, pictures to ${pictures}`);
 });
 
 /** What `work(ff, blob, config, code)` gives in a worker with nothing but FFmpeg, where `code` is what a bare call answers. */
@@ -2277,7 +2336,8 @@ test('a graphics card that goes away is replaced by FFmpeg, and nothing is black
   const r = await drawn('h264.mp4', { parts: [{ startUs: 0, endUs: 2 * S }] }, 'card', 12);
   assert.equal(r.how, 'ended');
   assert.ok(r.copied > 0 && r.drawn === 12, `${r.copied} ${r.drawn}`);
-  assert.ok(r.at.at(-1) > 1.5 * S && r.at.every((us, i) => i === 0 || us > r.at[i - 1]), `${r.at}`);
+  // FFmpeg starts from the clock, so what is on screen just then may come once more.
+  assert.ok(r.at.at(-1) > 1.5 * S && r.at.every((us, i) => i === 0 || us >= r.at[i - 1]), `${r.at}`);
   assert.ok(r.lights.every((light) => light > 10), `${r.lights}`);
   const still = await runWithCard(async () => {
     const engine = faulty({ draw: 'card' });

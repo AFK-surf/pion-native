@@ -65,6 +65,10 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Functions: [`attachment`](#attachment-1), [`attachments`](#attachments), [`read_attachment`](#read_attachment)
   - `Reader`: [`attachments`](#readerattachments), [`read_attachment`](#readerread_attachment)
 
+- **[live](#live)**
+  - Types: [`CopyTo`](#copyto)
+  - `Remuxer`: [`create_outlet`](#remuxercreate_outlet), [`open_url`](#remuxeropen_url), [`stop`](#remuxerstop)
+
 ## What the errors mean
 
 What can fail returns `Result[.., FfmpegError]`. `message()` describes any of them in words, `status()` gives its number.
@@ -225,7 +229,7 @@ pub let FEED_CLOSED : Int = -10053
 pub let NET_NO_PROTOCOL : Int = -10061
 ```
 
-Codes in `FfmpegError::Other` of `Reader::open_url` and `Writer::open_url`. This FFmpeg build lacks a protocol of the list; `message` names it, here and in the next one.
+Codes in `FfmpegError::Other` of `open_url`. This FFmpeg build lacks a protocol of the list; `message` names it, here and in the next one.
 
 ### `NET_NOT_ALLOWED`
 
@@ -981,7 +985,7 @@ pub val struct Network {
   /// `WriterConfig.options`. Certificates are checked, and whom they are
   /// for: `("tls_verify", "0")` stops that, `("ca_file", path)` names other authorities.
   pub options : ImmArray[(String, String)]
-  /// Ends the opening from another thread. Later `close` of the reader or writer does.
+  /// Ends the opening from another thread. Later `close` does, or `Remuxer::stop`.
   pub cancel : Option[Cancel]
 }
 ```
@@ -1007,7 +1011,7 @@ The protocols that the address needs, 10 seconds a call, certificates checked.
 pub val struct Cancel
 ```
 
-Lets another thread give up on `Reader::open_url` and `Writer::open_url` while they connect. Copies share one.
+Lets another thread give up on an `open_url` while it connects. Copies share one.
 
 ### `Cancel::new`
 
@@ -2064,6 +2068,7 @@ pub fn Remuxer::create(
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
+  options : Array[(String, String)] = [],
 ) -> Result[Remuxer, FfmpegError]
 ```
 
@@ -2081,6 +2086,8 @@ The new file takes over tags, chapters and covers from its clips, of the tags an
 
 The files inside Matroska clips and tracks go along into a Matroska file with `Streams::All`, the same one (name and bytes) once; `attachments` go in behind them, which other containers refuse (`ATTACHMENT_REFUSED`). A timecode of the first clip is moved on to where the new file begins.
 
+`options` are the container's, as in `WriterConfig`: `[("movflags", "+frag_keyframe")]`.
+
 The data goes to a temporary file beside `path`, which takes its place only once complete: until then, and after a failure or an early `close`, whatever was at `path` is untouched.
 
 ### `Remuxer::starts`
@@ -2089,7 +2096,7 @@ The data goes to a temporary file beside `path`, which takes its place only once
 pub fn Remuxer::starts(self : Remuxer) -> Array[Int64]
 ```
 
-Where each clip really starts, from the start of its input: at a keyframe, never later than asked unless the input has none before. With `hide_before_start`, where it is shown from. Below 0 for one that begins with pictures its file hides.
+Where each clip really starts, from the start of its input: at a keyframe, never later than asked unless the input has none before. With `hide_before_start`, where it is shown from. Below 0 for one that begins with pictures its file hides. Empty for a copy of an address.
 
 ### `Remuxer::streams`
 
@@ -2129,6 +2136,7 @@ pub fn remux(
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
+  options : Array[(String, String)] = [],
 ) -> Result[Array[Int64], FfmpegError]
 ```
 
@@ -2423,7 +2431,7 @@ pub fn Outlet::waiting(self : Outlet) -> Result[OutletWaiting, FfmpegError]
 pub fn Outlet::close(self : Outlet) -> Result[Unit, FfmpegError]
 ```
 
-Ends every wait on it, on any thread, and forgets what nobody took. A writer that has more after this fails with `OUTLET_CLOSED`.
+Ends every wait on it, on any thread, and forgets what nobody took. A writer that has more after this fails with `OUTLET_CLOSED`, and so does a `Remuxer::step` that waits for a server.
 
 ### `Writer::open_outlet`
 
@@ -2505,3 +2513,68 @@ pub fn read_attachment(source : Source, index : Int, max_bytes : Int64 = 6710886
 ```
 
 `Reader::read_attachment` of a file or bytes.
+
+## live
+
+### `CopyTo`
+
+```pion
+pub enum CopyTo {
+  /// To the file at this path, which it takes the place of only once complete.
+  File(String)
+  /// Piece by piece to whoever takes from it.
+  Outlet(Outlet)
+}
+```
+
+Where a copy goes.
+
+### `Remuxer::create_outlet`
+
+```pion
+pub fn Remuxer::create_outlet(
+  outlet : Outlet,
+  clips : Array[Clip],
+  format : String,
+  streams : Streams = Streams::All,
+  metadata : Option[Metadata] = None,
+  tracks : Array[Track] = [],
+  bsf : Array[(String, String)] = [],
+  dispositions : Array[(String, String)] = [],
+  attachments : Array[Attachment] = [],
+  options : Array[(String, String)] = [],
+) -> Result[Remuxer, FfmpegError]
+```
+
+`create` into an outlet: a film in another container, sent on while it is copied. `format` is one of those of `Writer::open_outlet`, and what is said there of formats, of options that go back in the file, of waiting and of the end holds here too: `step` waits while the outlet is full, and `close` before `done` ends it with `OUTLET_BROKEN`. `Clip.hide_before_start` is refused, and a clip of a joined film begins at its keyframe as in a file.
+
+### `Remuxer::open_url`
+
+```pion
+pub fn Remuxer::open_url(
+  url : String,
+  to : CopyTo,
+  network : Network = network(),
+  streams : Streams = Streams::All,
+  format : String = "",
+  index_first : Bool = false,
+  metadata : Option[Metadata] = None,
+  bsf : Array[(String, String)] = [],
+  dispositions : Array[(String, String)] = [],
+  attachments : Array[Attachment] = [],
+  options : Array[(String, String)] = [],
+  input : Option[Input] = None,
+) -> Result[Remuxer, FfmpegError]
+```
+
+Copies what an address gives, without decoding it: a camera into a file, or on into a page. `network` and the errors are as for `Reader::open_url`, and so are `input` and whom to trust. `format`, `streams` and the rest are as in `create`; only an outlet has to have a `format`.
+
+The address is asked once and read as it comes. A copy of a stream that is under way starts with the first keyframe that comes, at time 0; pictures before it are left out. A timecode stays as the server says it, since the output begins before that keyframe is known. Each `step` waits for the other side for up to `Network.timeout_ms`. When a step fails because the connection broke or nothing came, what was copied is not lost: `stop`, and the steps after it finish the output. `close` instead removes it.
+
+### `Remuxer::stop`
+
+```pion
+pub fn Remuxer::stop(self : Remuxer) -> Result[Unit, FfmpegError]
+```
+
+Ends the output with what is copied by now, from any thread: the steps after this one finish it, the last with `done`. A step that waits for the other side stops waiting. `COPY_EMPTY` from the step when no picture was copied yet (of sound alone: nothing). The way to end a copy of a camera, which has no end of its own.

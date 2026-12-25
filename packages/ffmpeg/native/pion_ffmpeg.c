@@ -1630,6 +1630,9 @@ typedef struct net {
     char **outputs;      // of `tee`: what an error calls each; NULL = it was given up, as the caller allows
     int n_outputs;
     int failed;          // the number of the output that ended it all, from 1
+    volatile uint64_t *stop;  // of a remuxer: not 0 ends the wait, and that is no failure
+    volatile uint64_t *state; // its slot
+    volatile uint64_t *gone;  // of its outlet: not 0 ends the wait too, which `live_read` then says
 } net_t;
 
 static _Thread_local net_t *t_net;    // what this thread's call is about, for `hear_log`
@@ -1667,8 +1670,12 @@ static int net_is_over(void *arg) {
     if (a_load64(&n->status) != 0) {
         return 1;
     }
+    int is_closing = n->state != NULL && (a_load64(n->state) & PION_FFMPEG_ST_CLOSING) != 0;
+    if (!is_closing && ((n->stop != NULL && a_load64(n->stop) != 0) || (n->gone != NULL && a_load64(n->gone) != 0))) {
+        return 1;
+    }
     uint64_t until = a_load64(&n->until_us);
-    int32_t code = a_load64(&n->over) != 0                                         ? PION_FFMPEG_E_BAD_HANDLE
+    int32_t code = a_load64(&n->over) != 0 || is_closing                           ? PION_FFMPEG_E_BAD_HANDLE
                    : n->cancel != NULL && a_load64(&n->cancel->over) != 0          ? PION_FFMPEG_E_NET_CANCELLED
                    : until != 0 && (uint64_t)now_us() >= until ? PION_FFMPEG_E_NET_TIMEOUT
                                                                                    : 0;
@@ -4167,6 +4174,22 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
     return 0;
 }
 
+// Why there is no more behind a read that answered `rc`, whatever the demuxer makes of it: an end, or a packet that is
+// cut short. 0 = nothing is wrong.
+static int32_t lost_in(reader_t *r, int rc) {
+#if !defined(__EMSCRIPTEN__)
+    if (r->lost == 0 && rc == AVERROR_EOF && r->net != NULL) {
+        if (r->fmt->pb != NULL && r->fmt->pb->error < 0 && r->fmt->pb->error != AVERROR_EOF) {
+            r->lost = status_of(r->fmt->pb->error); // the connection broke, which many demuxers take for the end
+        } else if (r->net->astray != 0) {
+            r->lost = status_of(r->net->astray);
+        }
+    }
+#endif
+    (void)rc;
+    return r->lost;
+}
+
 static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
     if (r->video.index < 0 && r->audio[0].index < 0) {
         return PION_FFMPEG_E_NO_STREAM;
@@ -4213,19 +4236,10 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
         {
             rc = input_read(r, r->pkt);
         }
-        if (r->lost != 0) { // whatever the demuxer makes of it: an end, or a packet that is cut short
+        if (lost_in(r, rc) != 0) {
             av_packet_unref(r->pkt);
             return r->lost;
         }
-#if !defined(__EMSCRIPTEN__)
-        if (rc == AVERROR_EOF && r->net != NULL && r->fmt->pb != NULL && r->fmt->pb->error < 0 &&
-            r->fmt->pb->error != AVERROR_EOF) { // the connection broke, which many demuxers take for the end
-            return r->lost = status_of(r->fmt->pb->error);
-        }
-        if (rc == AVERROR_EOF && r->net != NULL && r->net->astray != 0) {
-            return r->lost = status_of(r->net->astray);
-        }
-#endif
         if (rc == AVERROR_EOF) {
             r->eof = 1;
             for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
@@ -4752,6 +4766,7 @@ static int32_t outlet_room(struct outlet *o);
 static int outlet_flush(AVFormatContext *fmt);
 static void outlet_over(struct outlet *o, int32_t end, int32_t over);
 static void outlet_drop(struct outlet *o);
+static int outlet_is_full(struct outlet *o);
 
 static void close_encoder(encoder_t *e) {
     if (e->ctx != NULL) {
@@ -6533,7 +6548,7 @@ static int32_t write_audio(writer_t *w, int32_t track, const uint8_t *pcm, int64
     if (len < 0 || (pcm == NULL && len > 0) || len % width != 0) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    int32_t room = outlet_room(w->outlet); // behind every refusal, as for pictures
+    int32_t room = len > 0 ? outlet_room(w->outlet) : 0; // behind every refusal, as for pictures
     if (room < 0) {
         return room;
     }
@@ -9041,7 +9056,24 @@ typedef struct remux {
     int64_t total_us;
     int64_t shown_us;
     int64_t bytes;
+
+    struct outlet *outlet; // the output goes there instead of a file; immutable while published
+    int tuned;             // `options` was called
+    int has_options;       // and there were some
+    volatile uint64_t stopped; // the output ends with what is there
+    int ended;             // nothing more is read
+    int live;              // the one input is an address (pion_ffmpeg_live.h)
+    int begun;             // it is known where that starts
+    int passed;            // pictures of it went by before
+    int32_t lost;          // why it gives no more: what came before can still be a whole file
+    packets_t early;       // what came until then, and how much of it is taken
+    int fed;
 } remux_t;
+
+// An address as the input: pion_ffmpeg_live.h, at the end.
+static int live_next(remux_t *m, AVPacket *pkt);
+static int32_t live_lost(remux_t *m);
+static void live_close(remux_t *m);
 
 // Bitstream filters: pion_ffmpeg_bsf.h, at the end.
 static void bsf_free(bsf_chain_t **chain);
@@ -9157,6 +9189,10 @@ static void drop_held(remux_t *m, packets_t *q) {
 
 // Closes the output and, unless it is complete, removes it.
 static int close_output(remux_t *m) {
+    if (m->outlet != NULL) {
+        outlet_over(m->outlet, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_STATE); // so that nothing waits for room
+        return m->fmt != NULL && m->fmt->pb != NULL ? outlet_flush(m->fmt) : 0;
+    }
     int rc = m->fmt != NULL && m->fmt->pb != NULL ? avio_closep(&m->fmt->pb) : 0;
     if (m->temp_made && !m->complete) {
         file_remove(m->temp);
@@ -9173,6 +9209,11 @@ static void close_source(reader_t **r) {
     }
 }
 
+static void close_input(remux_t *m) {
+    live_close(m);
+    close_source(&m->in);
+}
+
 static void track_free(track_t *t) {
     close_source(&t->in);
     bsf_free(&t->lane.bsf);
@@ -9185,9 +9226,12 @@ static void remux_free(remux_t *m) {
         return;
     }
     close_output(m);
-    reader_free(m->in);
+    close_input(m);
     avformat_free_context(m->fmt);
     avformat_free_context(m->like);
+    outlet_drop(m->outlet);
+    drop_held(m, &m->early);
+    free(m->early.at);
     for (int i = 0; i < m->n_lanes; i++) {
         drop_held(m, &m->lanes[i].held);
         drop_held(m, &m->lanes[i].undated);
@@ -9218,9 +9262,18 @@ static void remux_free(remux_t *m) {
 
 static int is_far(int64_t v) { return v <= -FAR_US || v >= FAR_US; }
 
-// Opens an input that decodes nothing. `mem` stays the caller's. `input`: what the caller says of it, or NULL.
-static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, input_t *input, reader_t **out) {
+// An input that decodes nothing.
+static int32_t start_source(reader_t *r, const char *url) {
     static const int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0, 0, 0, 0, 0, 0, 1};
+    int32_t st = reader_start(r, url, cfg);
+    if (st == 0 && (is_far(r->start_us) || (r->fmt->duration != AV_NOPTS_VALUE && is_far(r->fmt->duration)))) {
+        st = AVERROR_INVALIDDATA;
+    }
+    return st;
+}
+
+// `mem` stays the caller's. `input`: what the caller says of it, or NULL.
+static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, input_t *input, reader_t **out) {
     reader_t *r = calloc(1, sizeof(*r));
     if (r == NULL) {
         return PION_FFMPEG_E_NOMEM;
@@ -9232,10 +9285,7 @@ static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, input
 #else
     (void)input;
 #endif
-    int32_t st = reader_start(r, url, cfg);
-    if (st == 0 && (is_far(r->start_us) || (r->fmt->duration != AV_NOPTS_VALUE && is_far(r->fmt->duration)))) {
-        st = AVERROR_INVALIDDATA;
-    }
+    int32_t st = start_source(r, url);
     if (st != 0) {
         r->mem = NULL;
         reader_free(r);
@@ -9740,35 +9790,39 @@ static int is_cancelled(void *arg) {
     return m->ending && (a_load64(&m->slot->state) & PION_FFMPEG_ST_CLOSING) != 0;
 }
 
-int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *format, int64_t format_len,
-                               int32_t which, const int64_t *only, int64_t n_only, int32_t flags) {
-    if (!is_text(path, path_len) || path_len == 0 || !is_text(format, format_len) || which < PION_FFMPEG_COPY_ALL ||
-        which > PION_FFMPEG_COPY_ONLY || (flags & ~PION_FFMPEG_INDEX_FIRST) != 0 ||
-        (which == PION_FFMPEG_COPY_ONLY && (only == NULL || n_only <= 0 || n_only > COPY_MAX_STREAMS))) {
-        return PION_FFMPEG_E_BAD_ARG;
-    }
-    if (file_special(path)) {
-        return PION_FFMPEG_E_BAD_ARG;
-    }
-    int32_t st = begin();
-    if (st != 0) {
-        return st;
-    }
+// Into the file at `path`, or into `o`, which is the remuxer's from here on, also when this fails.
+static int64_t remux_new(const char *path, struct outlet *o, const char *format, int64_t format_len, int32_t which,
+                         const int64_t *only, int64_t n_only, int32_t flags) {
     remux_t *m = calloc(1, sizeof(*m));
     if (m == NULL) {
+        outlet_over(o, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_STATE);
+        outlet_drop(o);
         return PION_FFMPEG_E_NOMEM;
+    }
+    m->outlet = o;
+    int32_t st = !is_text(format, format_len) || which < PION_FFMPEG_COPY_ALL || which > PION_FFMPEG_COPY_ONLY ||
+                         (flags & ~PION_FFMPEG_INDEX_FIRST) != 0 ||
+                         (which == PION_FFMPEG_COPY_ONLY && (only == NULL || n_only <= 0 || n_only > COPY_MAX_STREAMS)) ||
+                         (path != NULL ? file_special(path) : format_len == 0)
+                     ? PION_FFMPEG_E_BAD_ARG
+                     : begin();
+    if (st != 0) {
+        remux_free(m);
+        return st;
     }
     m->which = which;
     m->primary = -1;
     for (int64_t i = 0; which == PION_FFMPEG_COPY_ONLY && i < n_only; i++) {
         m->only[m->n_only++] = only[i];
     }
-    m->path = av_strdup(path);
-    m->temp = av_asprintf("%s.%08x%08x.part", path, (unsigned)av_get_random_seed(), (unsigned)av_get_random_seed());
+    if (path != NULL) {
+        m->path = av_strdup(path);
+        m->temp = av_asprintf("%s.%08x%08x.part", path, (unsigned)av_get_random_seed(), (unsigned)av_get_random_seed());
+    }
     m->pkt = av_packet_alloc();
     int64_t h = PION_FFMPEG_E_NOMEM;
     m->like = avformat_alloc_context();
-    if (m->path != NULL && m->temp != NULL && m->pkt != NULL && m->like != NULL) {
+    if ((path == NULL || (m->path != NULL && m->temp != NULL)) && m->pkt != NULL && m->like != NULL) {
         int rc = avformat_alloc_output_context2(&m->fmt, NULL, format_len != 0 ? format : NULL, path);
         if (rc < 0) {
             h = status_of(rc);
@@ -9779,13 +9833,41 @@ int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *f
         } else {
             m->index_first = (flags & PION_FFMPEG_INDEX_FIRST) != 0;
             m->fmt->interrupt_callback = (AVIOInterruptCB){is_cancelled, m};
-            h = publish(m, PION_FFMPEG_SLOT_REMUX);
+            st = o != NULL ? outlet_prepare(m->fmt) : 0;
+            h = st != 0 ? st : publish(m, PION_FFMPEG_SLOT_REMUX);
         }
     }
     if (h <= 0) {
         remux_free(m);
     }
     return h;
+}
+
+int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *format, int64_t format_len,
+                               int32_t which, const int64_t *only, int64_t n_only, int32_t flags) {
+    return !is_text(path, path_len) || path_len == 0 ? PION_FFMPEG_E_BAD_ARG
+                                                     : remux_new(path, NULL, format, format_len, which, only, n_only, flags);
+}
+
+int32_t pion_ffmpeg_remux_options(int64_t h, const char *text, int64_t text_len) {
+    if (!is_text(text, text_len)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    remux_t *m = s->obj;
+    int32_t st = m->over || m->tuned || m->lanes != NULL ? PION_FFMPEG_E_STATE : 0;
+    if (st == 0) {
+        m->tuned = 1;
+        m->has_options = text_len > 0;
+        st = set_container(m->fmt, text, 0, m->outlet != NULL);
+        st = st == 0 && m->outlet != NULL ? outlet_prepare(m->fmt) : st;
+        m->over = st != 0;
+    }
+    release(s);
+    return st;
 }
 
 int32_t pion_ffmpeg_remux_describe(int64_t h, const char *text, int64_t text_len, const int64_t *cells,
@@ -9905,7 +9987,7 @@ static int32_t add_lane(remux_t *m, const reader_t *r, int index, bsf_chain_t **
 static int container_takes(const remux_t *m, const AVStream *st, const bsf_chain_t *bsf) {
     const AVOutputFormat *of = m->fmt->oformat;
     if (is_cover(st)) {
-        int place = cover_place(of);
+        int place = m->outlet != NULL && is_mov(of) ? COVER_NONE : cover_place(of);
         enum AVCodecID id = st->codecpar->codec_id;
         return st->attached_pic.size > 0 && st->codecpar->width > 0 && st->codecpar->height > 0 &&
                (place == COVER_PACKET ||
@@ -10235,6 +10317,9 @@ static int32_t find_stop(remux_t *m, clip_t *c, int beside) {
     return found == AVERROR_EXIT ? PION_FFMPEG_E_BAD_HANDLE : found == AVERROR(ENOMEM) ? PION_FFMPEG_E_NOMEM : 0;
 }
 
+// Whether the output can begin with pictures that players are told to skip.
+static int can_hide(const remux_t *m) { return m->outlet == NULL && is_mp4(m->fmt->oformat); }
+
 static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
     reader_t *r = NULL;
     int32_t st = open_source(c->url, c->mem, c->mem_len, c->input, &r);
@@ -10276,7 +10361,7 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
         // From a little earlier: audio that belongs to the keyframe may lie before it. Without video
         // exactly as find_start did, since uncompressed sound is cut into packets from there on.
         c->seek_us = (video ? c->start_us : start_us) - COPY_MARGIN_US;
-    } else if (video && (!first || (!is_mp4(m->fmt->oformat) && av_match_name("mov", r->fmt->iformat->name)))) {
+    } else if (video && (!first || (!can_hide(m) && av_match_name("mov", r->fmt->iformat->name)))) {
         // Pictures that an edit list hides before the beginning can only be hidden at the output's own, and
         // only in MP4 and MOV. Elsewhere the clip starts with them.
         rc = find_start(r, m->pkt, m->lanes[m->primary].in, 0, 0, &c->start_us, &clean);
@@ -10329,9 +10414,9 @@ int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, con
     }
     remux_t *m = s->obj;
     m->slot = s;
-    int32_t st = bad ? PION_FFMPEG_E_BAD_ARG : m->over || m->header ? PION_FFMPEG_E_STATE : 0;
+    int32_t st = bad ? PION_FFMPEG_E_BAD_ARG : m->over || m->header ? PION_FFMPEG_E_STATE : m->live ? PION_FFMPEG_E_BAD_ARG : 0;
     if (st == 0 && (flags & PION_FFMPEG_CLIP_HIDE) != 0) {
-        st = m->n_clips > 0 ? PION_FFMPEG_E_HIDE_LATER : !is_mp4(m->fmt->oformat) ? PION_FFMPEG_E_MP4_ONLY : 0;
+        st = m->n_clips > 0 ? PION_FFMPEG_E_HIDE_LATER : !can_hide(m) ? PION_FFMPEG_E_MP4_ONLY : 0;
     }
     if (st == 0) {
         clip_t c = {0};
@@ -10431,7 +10516,7 @@ int32_t pion_ffmpeg_remux_track(int64_t h, const char *path, int64_t path_len, c
         return st != 0 ? st : PION_FFMPEG_E_BAD_HANDLE;
     }
     remux_t *m = s->obj;
-    st = st != 0 ? st : m->over || m->header || m->n_clips == 0 ? PION_FFMPEG_E_STATE : 0;
+    st = st != 0 ? st : m->over || m->header || m->n_clips == 0 ? PION_FFMPEG_E_STATE : m->live ? PION_FFMPEG_E_BAD_ARG : 0;
     track_t *more = st == 0 ? realloc(m->tracks, ((size_t)m->n_tracks + 1u) * sizeof(*more)) : NULL;
     if (st == 0 && more == NULL) {
         st = PION_FFMPEG_E_NOMEM;
@@ -10480,7 +10565,7 @@ static int32_t forget_length(remux_t *m) {
     }
     for (int i = 0; i < m->n_lanes; i++) {
         AVCodecParameters *par = m->fmt->streams[i]->codecpar;
-        if (par->codec_id == AV_CODEC_ID_FLAC && av_match_name("flac", m->fmt->oformat->name)) {
+        if (!m->live && par->codec_id == AV_CODEC_ID_FLAC && av_match_name("flac", m->fmt->oformat->name)) {
             return PION_FFMPEG_E_CONTAINER;
         }
         forget_flac_length(par);
@@ -10488,8 +10573,42 @@ static int32_t forget_length(remux_t *m) {
     return 0;
 }
 
+// The parameters of these lie in the container's header alone. A server may leave them out, and FFmpeg writes that.
+static int lacks_header(const remux_t *m) {
+    for (unsigned i = 0; i < m->fmt->nb_streams && strcmp(m->fmt->oformat->name, "mpegts") != 0; i++) {
+        const AVCodecParameters *par = m->fmt->streams[i]->codecpar;
+        if (par->extradata_size == 0 && (par->codec_id == AV_CODEC_ID_H264 || par->codec_id == AV_CODEC_ID_HEVC)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Creates the output, once its streams are there.
+static int create_output(remux_t *m) {
+    if (m->live && m->fmt->max_interleave_delta == 10000000) { // FFmpeg's own: so long it would wait for a silent stream
+        m->fmt->max_interleave_delta = 1000000;
+    }
+    if (m->outlet != NULL) {
+        return outlet_pb(m->outlet, m->fmt, m->fmt->streams[m->primary]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO);
+    }
+    int rc = file_create(m->temp);
+    if (rc < 0) {
+        return rc;
+    }
+    m->temp_made = 1;
+    char *url = file_url(m->temp);
+    if (url == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    av_free(m->fmt->url);
+    m->fmt->url = url; // to move the index FFmpeg reads the file again, by this name
+    return avio_open2(&m->fmt->pb, url, AVIO_FLAG_WRITE, &m->fmt->interrupt_callback, NULL);
+}
+
 static int32_t remux_start(remux_t *m) {
     int32_t st = forget_length(m);
+    st = st == 0 && (m->live || m->outlet != NULL) && lacks_header(m) ? AVERROR_INVALIDDATA : st;
     st = st == 0 ? bsf_check(m) : st;
     for (int i = 0; i < m->n_tracks; i++) {
         const track_t *t = &m->tracks[i];
@@ -10507,26 +10626,21 @@ static int32_t remux_start(remux_t *m) {
     }
     int rc = add_cover(m->fmt, &m->cover);
     if (rc >= 0) {
-        rc = file_create(m->temp);
+        rc = create_output(m);
     }
-    if (rc < 0) {
-        return status_of(rc);
-    }
-    m->temp_made = 1;
-    char *url = file_url(m->temp);
-    if (url == NULL) {
-        return PION_FFMPEG_E_NOMEM;
-    }
-    av_free(m->fmt->url);
-    m->fmt->url = url; // to move the index FFmpeg reads the file again, by this name
-    rc = avio_open2(&m->fmt->pb, url, AVIO_FLAG_WRITE, &m->fmt->interrupt_callback, NULL);
     AVDictionary *opts = NULL;
     if (rc >= 0 && m->index_first) {
         rc = av_dict_set(&opts, "movflags", "+faststart", 0);
     }
+    // Without fragments MP4 has its chapters in a stream, which is as long as they are: written with the end of the file
+    // they are those of a copy that `stop` ended early. With options there may be fragments.
+    unsigned n_chapters = m->fmt->nb_chapters;
+    int is_later = is_mov(m->fmt->oformat) && m->outlet == NULL && !m->has_options;
+    m->fmt->nb_chapters = is_later ? 0 : n_chapters;
     if (rc >= 0) {
         rc = avformat_write_header(m->fmt, &opts);
     }
+    m->fmt->nb_chapters = n_chapters;
     av_dict_free(&opts);
     m->header = rc >= 0; // without it there is no trailer to write
     for (int i = 0; rc >= 0 && i < m->n_tracks; i++) {
@@ -10551,7 +10665,7 @@ static int32_t remux_start(remux_t *m) {
 // Gives up: the file goes, the handle stays until closed.
 static void remux_fail(remux_t *m) {
     m->over = 1;
-    close_source(&m->in);
+    close_input(m);
     for (int i = 0; i < m->n_tracks; i++) {
         close_source(&m->tracks[i].in);
     }
@@ -10575,6 +10689,24 @@ int32_t pion_ffmpeg_remux_start(int64_t h) {
     return st;
 }
 
+// Sets out from where the clip starts to its place in the output.
+static int place_lanes(remux_t *m, const clip_t *c) {
+    for (int i = 0; i < m->n_lanes; i++) {
+        lane_t *lane = &m->lanes[i];
+        lane->started = 0;
+        lane->done = lane->cover;
+        lane->key_pts = lane->reach = lane->clip_dts = PION_FFMPEG_UNKNOWN;
+        int64_t from = av_rescale_q(c->zero_us + m->in->start_us, US, m->fmt->streams[i]->time_base);
+        int64_t to = av_rescale_q(m->base_us, US, m->fmt->streams[i]->time_base);
+        if (is_far(from) || is_far(to)) {
+            return AVERROR_INVALIDDATA;
+        }
+        lane->off = from - to;
+    }
+    m->wrote = 0;
+    return 0;
+}
+
 // Opens the next clip's input before its first packet. The file may have changed since it was added.
 static int32_t begin_clip(remux_t *m) {
     clip_t *c = &m->clips[m->clip];
@@ -10590,19 +10722,7 @@ static int32_t begin_clip(remux_t *m) {
     if (!c->whole_start) {
         rc = go_near(m->in, primary, c->seek_us);
     }
-    for (int i = 0; i < m->n_lanes; i++) {
-        lane_t *lane = &m->lanes[i];
-        lane->started = 0;
-        lane->done = lane->cover;
-        lane->key_pts = lane->reach = lane->clip_dts = PION_FFMPEG_UNKNOWN;
-        int64_t from = av_rescale_q(c->zero_us + m->in->start_us, US, m->fmt->streams[i]->time_base);
-        int64_t to = av_rescale_q(m->base_us, US, m->fmt->streams[i]->time_base);
-        if (is_far(from) || is_far(to)) {
-            return AVERROR_INVALIDDATA;
-        }
-        lane->off = from - to;
-    }
-    m->wrote = 0;
+    rc = rc < 0 ? rc : place_lanes(m, c);
     return rc < 0 ? status_of(rc) : 0;
 }
 
@@ -10832,7 +10952,7 @@ static int set_back(const remux_t *m, const lane_t *lane, const AVPacket *pkt) {
     if (near_us(lane->clip_dts - dts, tb) > 1000000) {
         return AVERROR_INVALIDDATA;
     }
-    return (m->in->fmt->iformat->flags & AVFMT_TS_DISCONT) != 0;
+    return m->live || (m->in->fmt->iformat->flags & AVFMT_TS_DISCONT) != 0; // a server sets its clock right as it goes
 }
 
 // Sorts one packet of the current clip into its lane.
@@ -10889,6 +11009,7 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
             return hold(m, &lane->held, pkt);
         }
         int rc = give_held(m, lane, PION_FFMPEG_UNKNOWN);
+        lane->reach = t > lane->reach ? t : lane->reach;
         return rc < 0 ? rc : give(m, m->in, lane, pkt);
     }
     int64_t dur = near_us(pkt->duration, in->time_base);
@@ -10949,7 +11070,7 @@ static int end_clip(remux_t *m, clip_t *c) {
         return PION_FFMPEG_E_EMPTY;
     }
     m->base_us = next_start(near_us(m->lanes[m->primary].end, m->fmt->streams[m->primary]->time_base), m->shown_us);
-    close_source(&m->in);
+    close_input(m);
     m->clip++;
     rc = rc >= 0 && is_far(m->base_us) ? AVERROR_INVALIDDATA : rc;
     return rc;
@@ -11039,10 +11160,40 @@ static int track_one(remux_t *m) {
     return 0;
 }
 
+// `stop` was called: the output ends with what it has.
+static int stop_here(remux_t *m) {
+    m->ended = 1;
+    int is_open = m->in != NULL && (!m->live || m->begun);
+    int rc = is_open ? end_clip(m, &m->clips[m->clip]) : 0;
+    close_input(m);
+    int any = m->lanes[m->primary].last_dts != PION_FFMPEG_UNKNOWN; // sound that came first is no film without its pictures
+    if (!any || (rc < 0 && rc != PION_FFMPEG_E_EMPTY)) { // it is the clip that may be empty
+        return any ? rc : PION_FFMPEG_E_EMPTY;
+    }
+    m->clip = m->n_clips;
+    // MP4 writes them at the end, see `remux_start`; other formats have written them.
+    unsigned n = 0;
+    for (unsigned i = 0; i < m->fmt->nb_chapters; i++) {
+        AVChapter *c = m->fmt->chapters[i];
+        if (near_us(c->start, c->time_base) >= m->shown_us) {
+            av_dict_free(&c->metadata);
+            av_free(c);
+            continue;
+        }
+        if (near_us(c->end, c->time_base) > m->shown_us) {
+            c->end = av_rescale_q(m->shown_us, US, c->time_base);
+        }
+        m->fmt->chapters[n++] = c;
+    }
+    m->fmt->nb_chapters = n;
+    return 1;
+}
+
 static int finish_file(remux_t *m) {
+    m->ended = 1;
     for (int i = 0; i < m->n_tracks; i++) {
         close_source(&m->tracks[i].in); // it may be the file that the output replaces
-        if (m->tracks[i].wrote == 0) {
+        if (m->tracks[i].wrote == 0 && a_load64(&m->stopped) == 0) {
             return PION_FFMPEG_E_EMPTY;
         }
     }
@@ -11052,6 +11203,16 @@ static int finish_file(remux_t *m) {
     }
     m->ending = 1;
     rc = av_write_trailer(m->fmt);
+    if (m->outlet != NULL) {
+        m->bytes = avio_tell(m->fmt->pb);
+        int last = outlet_flush(m->fmt);
+        rc = rc < 0 ? rc : last;
+        if (rc >= 0) {
+            outlet_over(m->outlet, 1, PION_FFMPEG_E_STATE);
+            m->complete = m->over = 1;
+        }
+        return rc;
+    }
     rc = rc >= 0 && is_cancelled(m) ? AVERROR_EXIT : rc; // moving the index stops without a word
     int64_t size = avio_size(m->fmt->pb);
     m->bytes = size > 0 ? size : 0;
@@ -11072,6 +11233,9 @@ static int remux_one(remux_t *m) {
     if (rc != 0) {
         return rc;
     }
+    if (m->clip < m->n_clips && a_load64(&m->stopped) != 0) {
+        return stop_here(m);
+    }
     if (m->clip == m->n_clips) {
         rc = finish_file(m);
         return rc < 0 ? rc : 0;
@@ -11081,7 +11245,10 @@ static int remux_one(remux_t *m) {
         return rc;
     }
     clip_t *c = &m->clips[m->clip];
-    rc = next_packet(m->in, m->pkt);
+    rc = m->live ? live_next(m, m->pkt) : next_packet(m->in, m->pkt);
+    if (m->live && rc == AVERROR(EAGAIN)) {
+        return 1;
+    }
     int over = rc == AVERROR_EOF;
     if (rc < 0 && !over) {
         return rc;
@@ -11127,12 +11294,21 @@ int32_t pion_ffmpeg_remux_step(int64_t h, int32_t budget_ms, int64_t *info) {
     remux_t *m = s->obj;
     m->slot = s;
     int rc = m->complete ? 0 : m->over || !m->header ? PION_FFMPEG_E_STATE : 1;
-    if (rc == 1) {
+    if (rc == 1 && m->lost != 0 && a_load64(&m->stopped) == 0) {
+        rc = live_lost(m);
+    } else if (rc == 1) {
+        int32_t room = outlet_room(m->outlet);
         int64_t until = now_us() + (int64_t)budget_ms * 1000;
-        do {
+        rc = room < 0 ? room : 1;
+        while (rc == 1) {
             rc = remux_one(m);
-        } while (rc == 1 && (a_load64(&s->state) & PION_FFMPEG_ST_CLOSING) == 0 && now_us() < until);
-        if (rc < 0) {
+            if ((a_load64(&s->state) & PION_FFMPEG_ST_CLOSING) != 0 || outlet_is_full(m->outlet) || now_us() >= until) {
+                break;
+            }
+        }
+        if (rc < 0 && rc != PION_FFMPEG_E_OUTLET_CLOSED && room == 0 && m->live && !m->ended && m->fmt->pb->error >= 0) {
+            m->lost = status_of(rc); // the input's fault: `stop` can still make a whole file of what came
+        } else if (rc < 0) {
             remux_fail(m);
         }
     }
@@ -11157,8 +11333,24 @@ int32_t pion_ffmpeg_remux_stream(int64_t h, int32_t index) {
     return source < 0 ? PION_FFMPEG_E_BAD_ARG : source;
 }
 
+// Only pins it, since a step may wait for the server meanwhile.
+int32_t pion_ffmpeg_remux_stop(int64_t h) {
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_REMUX);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    a_store64(&((remux_t *)s->obj)->stopped, 1);
+    unpin(s);
+    return 0;
+}
+
 int32_t pion_ffmpeg_remux_close(int64_t h) {
     int32_t rc = 0;
+    pion_ffmpeg_slot_t *s = pin(h, PION_FFMPEG_SLOT_REMUX);
+    if (s != NULL) { // a step that waits for room ends now; one that waits for a server looks at the slot
+        outlet_over(((remux_t *)s->obj)->outlet, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_BAD_HANDLE);
+        unpin(s);
+    }
     remux_free(unpublish(h, PION_FFMPEG_SLOT_REMUX, &rc));
     return rc;
 }
@@ -11171,3 +11363,4 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 #endif
 #include "pion_ffmpeg_subs.h" // subtitles that are pictures
 #include "pion_ffmpeg_outlet.h"
+#include "pion_ffmpeg_live.h"

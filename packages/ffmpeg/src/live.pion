@@ -1,0 +1,112 @@
+// Copies of a stream that is under way, and copies that the program takes while they are made (`Remuxer::open_url`,
+// `Remuxer::create_outlet`).
+
+extern "C" fn pion_ffmpeg_remux_open_outlet(
+  outlet : Int64,
+  format : Ptr,
+  format_len : Int64,
+  which : Int,
+  only : Ptr,
+  n_only : Int64,
+) -> Int64
+extern "C" fn pion_ffmpeg_remux_add_url(
+  h : Int64,
+  url : Ptr,
+  url_len : Int64,
+  text : Ptr,
+  text_len : Int64,
+  timeout_ms : Int,
+  cancel : Int64,
+) -> Int
+extern "C" fn pion_ffmpeg_remux_stop(h : Int64) -> Int
+
+/// Where a copy goes.
+pub enum CopyTo {
+  /// To the file at this path, which it takes the place of only once complete.
+  File(String)
+  /// Piece by piece to whoever takes from it.
+  Outlet(Outlet)
+}
+
+/// `create` into an outlet: a film in another container, sent on while it is copied. `format` is one of those of
+/// `Writer::open_outlet`, and what is said there of formats, of options that go back in the file, of waiting and of the
+/// end holds here too: `step` waits while the outlet is full, and `close` before `done` ends it with `OUTLET_BROKEN`.
+/// `Clip.hide_before_start` is refused, and a clip of a joined film begins at its keyframe as in a file.
+pub fn Remuxer::create_outlet(
+  outlet : Outlet,
+  clips : Array[Clip],
+  format : String,
+  streams : Streams = Streams::All,
+  metadata : Option[Metadata] = None,
+  tracks : Array[Track] = [],
+  bsf : Array[(String, String)] = [],
+  dispositions : Array[(String, String)] = [],
+  attachments : Array[Attachment] = [],
+  options : Array[(String, String)] = [],
+) -> Result[Remuxer, FfmpegError] {
+  let h = open_copy(CopyTo::Outlet(outlet), format, streams, false)?
+  copy_clips(h, clips, tracks, metadata, bsf, dispositions, attachments, options)
+}
+
+/// Copies what an address gives, without decoding it: a camera into a file, or on into a page. `network` and the errors
+/// are as for `Reader::open_url`, and so are `input` and whom to trust. `format`, `streams` and the rest are as in
+/// `create`; only an outlet has to have a `format`.
+///
+/// The address is asked once and read as it comes. A copy of a stream that is under way starts with the first keyframe
+/// that comes, at time 0; pictures before it are left out. A timecode stays as the server says it, since the output
+/// begins before that keyframe is known. Each `step` waits for the other side for up to
+/// `Network.timeout_ms`. When a step fails because the connection broke or nothing came, what was copied is not lost:
+/// `stop`, and the steps after it finish the output. `close` instead removes it.
+pub fn Remuxer::open_url(
+  url : String,
+  to : CopyTo,
+  network : Network = network(),
+  streams : Streams = Streams::All,
+  format : String = "",
+  index_first : Bool = false,
+  metadata : Option[Metadata] = None,
+  bsf : Array[(String, String)] = [],
+  dispositions : Array[(String, String)] = [],
+  attachments : Array[Attachment] = [],
+  options : Array[(String, String)] = [],
+  input : Option[Input] = None,
+) -> Result[Remuxer, FfmpegError] {
+  let h = open_copy(to, format, streams, index_first)?
+  let mut rc = match to {
+    Outlet(_) if index_first => E_BAD_ARG
+    _ => describe_copy(h, metadata, bsf, options)
+  }
+  if rc == 0 {
+    rc = give_input(h, input)
+  }
+  if rc == 0 {
+    rc = match network.text() {
+      Ok(text) => {
+        let rc = unsafe { pion_ffmpeg_remux_add_url(
+          h,
+          str_data_ptr(url),
+          url.length().to_int64(),
+          bytes_data_ptr(text),
+          text.length().to_int64(),
+          network.timeout_ms,
+          network.cancel_handle(),
+        ) }
+        let _ = url.length()
+        let _ = text.length()
+        rc
+      }
+      Err(e) => e.status()
+    }
+  }
+  if rc == 0 {
+    rc = give_extras(h, dispositions, attachments)
+  }
+  begin_copy(h, rc, [])
+}
+
+/// Ends the output with what is copied by now, from any thread: the steps after this one finish it, the last with
+/// `done`. A step that waits for the other side stops waiting. `COPY_EMPTY` from the step when no picture was copied
+/// yet (of sound alone: nothing). The way to end a copy of a camera, which has no end of its own.
+pub fn Remuxer::stop(self : Remuxer) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_remux_stop(self.handle) })
+}

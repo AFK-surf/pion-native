@@ -1,5 +1,5 @@
-///| Two programs in one, over the loopback interface: a film sent by SRT and by RTMP, one fetched by SRT, and calls
-///| that wait for nobody, ended by another thread. What this FFmpeg cannot speak is left out, and said.
+///| Two programs in one, over the loopback interface: a film sent by SRT and by RTMP, one fetched by SRT, copies of both
+///| into an outlet, and calls that wait for nobody, ended by another thread. What this FFmpeg cannot speak is left out, and said.
 ///|
 ///|   pionc run packages/ffmpeg/e2e/net
 ///|
@@ -63,7 +63,46 @@ fn count(r : ffmpeg::Reader, most : Int) -> (Int, Int) {
   (n, 0)
 }
 
+/// A copy of a stream without an end, and what whoever takes from it has: `stop` makes it a whole film.
+fn copy(m : ffmpeg::Remuxer, outlet : ffmpeg::Outlet) -> Bytes {
+  let mut stopped = false
+  while true {
+    let p = ok(m.step(), "step")
+    if p.done {
+      break
+    }
+    if !stopped && p.copied_us >= 2000000L {
+      ok(m.stop(), "stop")
+      stopped = true
+    }
+  }
+  ok(m.close(), "close")
+  let pieces : Array[Bytes] = []
+  let mut n = 0
+  while true {
+    match ok(outlet.next(timeout_ms=Some(0L)), "next") {
+      ffmpeg::Taken::Piece(p) => {
+        n = n + p.data.length()
+        pieces.push(p.data)
+      }
+      ffmpeg::Taken::End => break
+      ffmpeg::Taken::Nothing => panic("a copy that is done has an end")
+    }
+  }
+  ok(outlet.close(), "close")
+  let out = Bytes::new(n)
+  let mut at = 0
+  for p in pieces {
+    for i in 0..<p.length() {
+      out[at + i] = p[i]
+    }
+    at = at + p.length()
+  }
+  out
+}
+
 /// One side listens and the other calls. The writer sends a stream without an end until the reader has enough of it.
+/// `copies` names a format: then the other side listens, and copies the stream before it reads it.
 fn stream(
   world : World,
   to : String,
@@ -71,6 +110,7 @@ fn stream(
   encoder : String,
   writer_listens : Bool,
   listening : ImmArray[(String, String)],
+  copies : String,
 ) -> Unit {
   let left = AtomicInt::new(0)
   let waits = ffmpeg::network(timeout_ms=20000, options=listening)
@@ -90,7 +130,14 @@ fn stream(
       ok(w.close(), "close")
     })
     let options = ffmpeg::read_options()
-    let r = if writer_listens {
+    let r = if !copies.is_empty() { // it listens: a refusal takes the outlet along, so one that calls again needs a new one
+      let outlet = ok(ffmpeg::Outlet::new(), "Outlet::new")
+      let to = ffmpeg::CopyTo::Outlet(outlet)
+      let m = ok(ffmpeg::Remuxer::open_url(from, to, network=waits, format=copies), from)
+      let film = copy(m, outlet)
+      left.store(1)
+      ok(ffmpeg::Reader::open_bytes(film, options), "the copy of " + from)
+    } else if writer_listens {
       called(world, from, fn() -> Result[ffmpeg::Reader, ffmpeg::FfmpegError] { ffmpeg::Reader::open_url(from, options) })
     } else {
       ok(ffmpeg::Reader::open_url(from, options, network=waits), from)
@@ -136,14 +183,18 @@ pub fn main(world : World) -> Int {
   let port = 10000 + (clock_now_ms(world) % 20000L).to_int()
   if ffmpeg::has_protocol("srt") {
     let there = "srt://127.0.0.1:\{port}"
-    stream(world, there, there + "?mode=listener", "mpeg2video", false, [])
+    stream(world, there, there + "?mode=listener", "mpeg2video", false, [], "")
     let there = "srt://127.0.0.1:\{port + 1}"
-    stream(world, there + "?mode=listener", there, "mpeg2video", true, [])
+    stream(world, there + "?mode=listener", there, "mpeg2video", true, [], "")
+    let there = "srt://127.0.0.1:\{port + 4}"
+    stream(world, there, there + "?mode=listener", "mpeg2video", false, [], "mpegts")
   } else {
     io_println(world, "SRT: skipped, this FFmpeg has none")
   }
   let url = "rtmp://127.0.0.1:\{port + 2}/live/film"
-  stream(world, url, url, "flv", false, [("listen", "1")])
+  stream(world, url, url, "flv", false, [("listen", "1")], "")
+  let url = "rtmp://127.0.0.1:\{port + 5}/live/film"
+  stream(world, url, url, "flv", false, [("listen", "1")], "flv")
   cancelled(world, "rtmp://127.0.0.1:\{port + 3}/live/film")
   io_println(world, "ffmpeg e2e/net: ok")
   0

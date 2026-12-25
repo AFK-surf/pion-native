@@ -47,6 +47,8 @@
 | 一边编码一边拿到数据，例如直接送给网页 | [`Writer::open_outlet`](#一边编码一边拿到数据outletwriteropen_outlet) |
 | 读网络摄像头或直播流，把直播推出去 | `Reader::open_url`、`Writer::open_url` |
 | 录摄像头、麦克风或屏幕 | [`ffmpeg_devices`](../ffmpeg_devices/README.zh.md)（Linux、Windows） |
+| 录下摄像头或直播，或者转给网页，不重新编码 | [`Remuxer::open_url`](#复制一个地址里的内容remuxeropen_url) |
+| 一边换封装格式一边把影片发出去 | [`Remuxer::create_outlet`](#一边编码一边拿到数据outletwriteropen_outlet) |
 | 读网上的文件 | 地址是你自己的：`Reader::open_url`；地址是别人给的：`Feed`，数据由你的程序去取 |
 | 读别的不在本地文件里的内容 | `Feed`（知道总大小，可以跳着读）或 `Parts`（从头到尾依次到来）：数据由你的程序去取 |
 
@@ -325,11 +327,27 @@ let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(vide
 let live = ffmpeg::Writer::open_url("rtmps://live.example.com/app/key", config)?
 ```
 
+要录下摄像头，直接复制就行，不用解码。下面的 `is_recording` 由你来写；摄像头断线时，已经录到的也会留下：
+
+```pion
+let m = ffmpeg::Remuxer::open_url("rtsp://192.168.1.20/stream", ffmpeg::CopyTo::File("today.mp4"))?
+while is_recording() { // yours
+  match m.step() {
+    Ok(p) if !p.done => ()
+    _ => break // the camera is gone
+  }
+}
+m.stop()? // what came by then becomes a whole film
+while !m.step()?.done {
+}
+m.close()?
+```
+
 `ffmpeg::network(..)` 用来设置：允许用哪些协议、最多等多久、协议自己的选项，以及一个能中途取消的 `Cancel`。该用哪种办法，看地址是谁给的：
 
 | 地址从哪里来 | 用哪个 |
 | --- | --- |
-| 你自己的程序或它的设置：自己的摄像头、自己的直播服务器 | `Reader::open_url`、`Writer::open_url` |
+| 你自己的程序或它的设置：自己的摄像头、自己的直播服务器 | `Reader::open_url`、`Writer::open_url`、`Remuxer::open_url` |
 | 别人：比如有人贴进来的链接 | 文件用 `Feed`，HLS 和 DASH 用 [`ffmpeg_stream`](../ffmpeg_stream/README.zh.md)：连接由你的程序来建立，所以能先检查要连的是谁 |
 
 不在本地、又不该让 FFmpeg 自己去连的内容，通过 `Feed` 读：由一个线程去取 `Reader` 要的那几段字节。所以从电影中间取一张画面，只需要几百 KB，不用下载整部电影。下面的 `fetch` 由你来写，数据每来一段就调用一次 `feed.give(offset, bytes)`；最后的 `close` 无论如何都会让那个线程结束：
@@ -489,14 +507,14 @@ for m in burnt.missing_text()? {
   - 设备在影片中途出错时，FFmpeg 自己的解码器从上一个关键帧接手，一直用到影片结束：画面不缺也不重复，只是下一张要多等一会儿，相当于从那个关键帧重新解码过来。为此 `Reader` 会保留从上一个关键帧起的数据包，最多 64 MiB；两个关键帧之间超过这个量时，`Reader::read_frame` 会返回设备的错误。
   - 用 VideoToolbox 和 CUDA 测过（Tesla T4，FFmpeg 6.1）。T4 解出的 H.264、VP9，以及 8 位和 10 位的 HEVC，和 FFmpeg 自己的解码器一个比特都不差；MPEG-2 和 Motion JPEG 有个别像素点最多差 11（满值 255）。T4 上测的是影片中途真实发生的故障，VideoToolbox 上是模拟的故障。VAAPI 和 Direct3D 11 还没有在真实设备上试过。
   - 它默认关闭：它省的主要是 CPU 的工作量，不一定更快。在一台同时忙着别的事的 Apple M5 Max 上，把 10 秒 3840 x 2160、每秒 30 帧的视频解成 RGBA：H.264 的 CPU 时间从 8.0 秒降到 0.9 秒，10 位 HEVC 从 26.2 秒降到 12.9 秒，但 H.264 并没有更早完成。帧是 `Bytes`，所以画面最后都会回到普通内存。在 Android 上没有变化：MediaCodec 不在这几种之内。
-- **网络**（`open_url`）：只有 `Reader::open_url` 和 `Writer::open_url` 会去连接别人。它们只用一份名单里的协议，播放列表、跳转或 `tee`（同时写到几个地方的格式）指向别处时也一样。不写名单，就由地址决定：比如 `https` 的地址绝不会转到 `http`。
+- **网络**（`open_url`）：只有 `Reader`、`Writer` 和 `Remuxer` 的 `open_url` 会去连接别人。它们只用一份名单里的协议，播放列表、跳转或 `tee`（同时写到几个地方的格式）指向别处时也一样。不写名单，就由地址决定：比如 `https` 的地址绝不会转到 `http`。
   - 每个要等对方的调用，超过 `timeout_ms`（默认 10 秒，0 表示一直等）就放弃，返回 `NET_TIMEOUT`。还在打开时，别的线程可以用 `Cancel` 中止；打开之后用 `close`。
   - 连接断了，碰上的那次调用会报错，之后的每次调用也都报错，绝不会当成影片结束。有两种协议分不清是正常结束还是断了：等着别人推 RTMP 过来的 `Reader`，对方推完时得到 `Other(-5)`；SRT 结束时也是一个错误。这时最后几张画面可能会缺。用 SRT 和 UDP 发送时，`Writer` 在 `close` 之前刚发出的内容可能会丢。
   - 服务器让跳转到别的地址时，只在名单允许的协议内跟过去。FFmpeg 8.1 之前，从 `https` 跳到 `http` 虽然会被拒绝，但那时已经向 `http` 地址发过请求了。
   - 写到 `tee` 时，只要有一路输出失败，不管是一开始还是中途，整个 `Writer` 就以 `OUTPUT_FAILED` 失败，错误信息里写明是哪一路、为什么。允许某一路失败，就在它前面写 `[onfail=ignore]`：其他几路会继续；它只是卡住时也一样，等过了 `timeout_ms` 就继续。全部失败时，`Writer` 也会失败。
   - 错误信息，以及 FFmpeg 在这些调用期间写的日志，提到地址时只写主机名：没有密码，也没有推流密钥。
   - 能用哪些协议，取决于你链接的那份 FFmpeg 是怎么构建的：用 `has_protocol("srt")` 查。`bundled/` 的版本一种网络协议都没有；缺哪一种，`NET_NO_PROTOCOL` 的错误信息会说明。
-  - 浏览器里没有这个功能。`Remuxer` 只接受文件。
+  - 浏览器里没有这个功能。
 - **按需取数据（`Feed`）**：这时 FFmpeg 不连接任何人，所以向谁要数据只由你的程序决定。放在 `Feed` 里的播放列表会被拒绝，和从内存打开时一样：[`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 用同样的方式播放 HLS 和 DASH。总大小必须事先知道。`Reader::open_feed`、`read_frame` 和 `seek` 会等取数据的线程：绝不要在那个线程上调用它们，也不要在不能等待的线程上调用。如果那个线程没了或卡住了，等到 `timeout_ms`（默认 30 秒）内没有来任何需要的数据，它们就返回 `FEED_TIMEOUT`；只要来了一个需要的字节，就重新计时。调用 `Feed::fail` 之后，会立即返回 `FEED_FAILED`。这类失败绝不会被当成影片结束，而且这个 `Reader` 从此一直是失败状态。浏览器里没有这个功能。
 - **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3，写了 `input` 时还有没有文件头的裸数据）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
 - **没有的**：把图片形式的字幕（PGS、DVD、DVB）读成文字，因为这里不认图片里的字。它们可以[画到画面上，也可以读成图片](#图片形式的字幕subtitlereader)，还可以原样复制。
@@ -519,6 +537,16 @@ for m in burnt.missing_text()? {
 - **原来就藏着的开头**：MP4 编辑列表藏起来的画面，如果输出是 MP4 或 MOV，而且它们排在最前面，就继续藏着。其他情况下会显示出来，这种片段的 `starts` 小于 0。有多段编辑的影片也是这样：各段之间的内容会被复制，也会显示出来，因为只有开头能藏。想得到和播放器里完全一样的内容，就解码后重新编码。
 - **会拒绝的**：带 B 帧的裸 H.264 和 AVI，它们的数据包没有时间（`COPY_NO_TIMES`）；把 FLAC 流的一部分写成 `.flac` 文件，因为它的帧带编号（`COPY_CONTAINER`：改用 `.mka` 或 `.mp4`）；各条流在文件里离得太远，要在内存里等超过 64 MiB 才能等到对应画面的文件（`Limit`；文件本身可能没有问题）。
 - **MP4 的索引**：默认放在末尾，和 FFmpeg 一样，所以网页要先去取文件末尾才能播放。`index_first` 把它放到开头：为此文件会写两遍，第二遍在最后一次 `step` 里进行，可能和复制整个文件一样久（这时调用 `close` 也能停下）。只有 MP4 和 MOV 可以（否则 `COPY_MP4_ONLY`）。
+
+### 复制一个地址里的内容（`Remuxer::open_url`）
+
+- **只有一个输入**，只连接一次，来什么就读什么：不能拼接，也没有 `Clip` 和 `Track`。可以写到文件，也可以送进 `Outlet`（`CopyTo`）。`Reader::open_url` 的规矩这里都适用：哪些地址可以信任、`network` 怎么设、有哪些错误。
+- **开头**：已经在播的流，从收到的第一个关键帧开始，时间算作 0；它之前的画面不要，比它早 2 秒以上的声音也不要。如果服务器从头给一部影片，就保留原来的开头。`starts` 是空的。
+- **结尾**：摄像头没有结尾。`Remuxer::stop` 可以在任何线程上结束复制，某次 `step` 正在等对方时也可以；之后的几次 `step` 把剩下的写完，最后一次是 `done`。还没复制到第一张画面就停下（只有声音的片子：还没复制到声音），`step` 返回 `COPY_EMPTY`。不用 `stop` 而直接 `close`，文件会被删除。
+- **连接断了**，或者 `timeout_ms` 内什么都没来，这次 `step` 会失败，之后也不会再继续。已经复制的不会丢：先调用 `stop`，再一直 `step` 到 `done`。所以只有 `close` 或进程结束才会丢掉录像。进程结束时：MP4 的索引在末尾，这样的文件放不了；Matroska 和 MPEG-TS 写到哪里就能放到哪里，不过文件名还是 `.part`。
+- **是结束了，还是断了？** 服务器说明了总长度的，放完就是 `done`。HTTP 没有说明长度、SRT，以及别人推过来的 RTMP，都分不清这两种情况，所以算作错误：用 `stop` 留下影片。
+- **章节**：服务器给的影片里有章节，会一起复制。提前停下时，MP4 和 MOV 只写已经到了的章节；Matroska 会有全部章节，因为它一开始就写好了。
+- **`dispositions`、`attachments`、`bsf`、`options` 和 `metadata`** 和复制文件时一样。时间码照服务器给的写，就算复制是从影片中间开始的也不改：输出开始写的时候，还不知道第一个关键帧在哪里。
 
 ### 复制时改数据包（`bsf`）
 
@@ -640,7 +668,7 @@ let row = ffmpeg::Reader::open("shot%04d.png", ffmpeg::ReadOptions::{ ..ffmpeg::
 - **数据不完整**是错误（`INPUT_CUT`），FFmpeg 则会把剩下的一截做成一个短的数据包。文件、字节和 `Feed` 知道总长度，打开时就会报告；`Parts` 和管道要到最后才知道，会先给出所有完整的画面和声音，再报告。
 - **选项都在打开之前检查**：哪种格式都没有的、这种格式没有的、写了两遍的、不能取这个值的，都是 `INPUT_OPTION`；当前这份 FFmpeg 没有的格式，或者不能从这种来源读的格式，是 `INPUT_FORMAT`。它们都是 `Other`，`message()` 会说出是哪个选项。
 - **编了号的图片**从第一个号码读起，这个号码要在 `start_number` 和它后面的四个之内（范围由 `start_number_range` 定），一直读到缺了的那个号码为止：中间断了，就到此结束。清点时还在、轮到它时却没了的图片是错误。不支持 `glob`，也不能用文件日期当时间（`ts_from_file`）。
-- **用 `Reader::open_url` 时**，每个选项只有一个位置：和数据有关的写进 `input`；和连接有关的写进 `network(options=..)`，也就是协议的选项、RTSP 的选项，以及怎么取播放列表（`http_persistent`、`allowed_extensions`）。写错了位置就是错误，会说出该写在哪里；下面列出的不允许的选项，写在那里同样不允许。`rtsp`、`rtp` 和 `sdp` 这几种格式由地址决定，不能写在 `input` 里。
+- **用 `Reader` 或 `Remuxer` 的 `open_url` 时**，每个选项只有一个位置：和数据有关的写进 `input`；和连接有关的写进 `network(options=..)`，也就是协议的选项、RTSP 的选项，以及怎么取播放列表（`http_persistent`、`allowed_extensions`）。写错了位置就是错误，会说出该写在哪里；下面列出的不允许的选项，写在那里同样不允许。`rtsp`、`rtp` 和 `sdp` 这几种格式由地址决定，不能写在 `input` 里。
 - `keyframes`、`keyframe_before` 和 `read_subtitles` 不接受 `input`。
 
 下面这些会被拒绝（`INPUT_REFUSED`，`message()` 会说明原因和该怎么做）。FFmpeg 5.1 到 9.1 里每一个解封装器的选项都在源码里读过；新出现的，或者某个构建自己加的，在有人看过之前一律拒绝。
@@ -648,7 +676,7 @@ let row = ffmpeg::Reader::open("shot%04d.png", ffmpeg::ReadOptions::{ ..ffmpeg::
 | | |
 | --- | --- |
 | 会打开别的文件，或者规定哪些可以打开：`enable_drefs`、`use_absolute_path`、`safe`、`sub_name`、`assetmaps`、`seg_format_options`、`allowed_extensions`、`extension_picky` 等 | 把文件放到这种格式会去找的地方 |
-| 会连接网络，或者规定怎么连接：`rtsp_transport`、`rtsp_flags`、`http_persistent`、`user_agent`、`timeout`、`listen_timeout`、`cert_file` 等，以及 `rtsp`、`rtp`、`sdp` 格式 | `Reader::open_url` |
+| 会连接网络，或者规定怎么连接：`rtsp_transport`、`rtsp_flags`、`http_persistent`、`user_agent`、`timeout`、`listen_timeout`、`cert_file` 等，以及 `rtsp`、`rtp`、`sdp` 格式 | `Reader::open_url`、`Remuxer::open_url` |
 | 由这个包决定的：`protocol_whitelist`、`format_whitelist`、`codec_whitelist`、`avioflags`、`seek2any` | |
 | 设备、`lavfi`、`dvdvideo`、`vapoursynth`，以及其他自己打开输入的格式 | |
 
@@ -732,15 +760,16 @@ match outlet.next()? {
 - **和 `aio` 一起用**：编码要放在单独的线程上（`concurrent`），绝不要放在 `Fibers` 的任务里。那里所有任务共用一个线程，`Writer` 一等，来取数据的任务也停了，直到 `timeout_ms` 到期。
 - **结束**：`finish` 只说明数据都已放进 `Outlet`，不说明已经被取走。只有 `End` 才表示影片完整。如果 `Writer` 失败了、没有 `finish` 就关闭，或者根本没能打开，`Outlet` 会在已经产生的数据之后以 `Other(OUTLET_BROKEN)` 结束。请让观众那边也知道，例子的做法是不发 HTTP 的最后一个分块。
 - **任何一边都可以随时离开**：`Outlet::close` 会结束 `Writer` 的等待，也会结束另一个线程上正在等的 `next`（两边都得到 `Other(OUTLET_CLOSED)`；之后再调用 `next` 是 `BadHandle`）。`Writer::close` 也会结束 `next` 的等待（`Other(OUTLET_BROKEN)`）。一个 `Outlet` 只能给一个 `Writer` 用，而且只能用一次。
-- MP4 配 AAC 时，第一张画面会多显示约 20 毫秒，也就是声音提前开始的那一点。加上 `movflags=+delay_moov` 可以避免，这时文件头和第一个片段一起来。
+- MP4 配 AAC 时，第一张画面会多显示约 20 毫秒，也就是声音提前开始的那一点。复制时如果声音比画面晚开始（或者反过来），晚的那一路的第一个数据包会放在时间 0，后面的都在原来的时间。加上 `movflags=+delay_moov`，这两种情况都可以避免，这时文件头和第一个片段一起来。
 - 封面只能放进 Matroska：对切成片段的 MP4，FFmpeg 会不作声地漏掉它，所以这里返回 `Other(COPY_CONTAINER)`。带字幕时，所有数据都会晚一秒左右；MP4 里除了字幕还有 AC-3、E-AC-3 或 TrueHD 声音时，第一条字幕之前什么都不会来。
 - 标签、`dispositions` 和 `attachments` 和写文件时一样；附件在 `Header` 里，所以每个观众都会收到。
-- 目前只有 `Writer` 能这样用，`Remuxer` 还不行。浏览器里没有这个功能。
+- **复制也可以这样**：文件用 `Remuxer::create_outlet`，网络地址用 `Remuxer::open_url` 加 `CopyTo::Outlet`。上面说的都适用，只是会等待、会被拒绝的调用是 `step`，在 `done` 之前 `close` 会让 `Outlet` 以错误结束。`step` 正在等服务器时，`Outlet::close` 也会让它马上结束，返回 `Other(OUTLET_CLOSED)`：观众走了，不会有线程一直占到 `timeout_ms`。复制时不能决定关键帧在哪里，所以 MP4 的片段有多长，由原片决定；加上 `options=[("movflags", "+frag_every_frame")]`，每张画面都会马上给出来。
+- 浏览器里没有这个功能。
 
 ## 安全
 
 - 句柄（指向底层对象的编号）是私有的，每个只用一次：关掉之后，旧的不会碰巧指到后来的新对象。关闭时会先等进行中的调用结束；`close` 之后，任何线程上的调用都返回 `BadHandle`。同一个句柄上的调用一个接一个执行，不同句柄可以同时运行。
-- 路径永远只当作本地文件，不会当成网址；写文件时也一样，包括那种封装格式自己另外打开的所有文件。如果一个文件里提到其他文件（播放列表），也只能碰到本地文件；从字节打开的什么都碰不到。FFmpeg 只在 `Reader::open_url` 和 `Writer::open_url` 里连接网络。
+- 路径永远只当作本地文件，不会当成网址；写文件时也一样，包括那种封装格式自己另外打开的所有文件。如果一个文件里提到其他文件（播放列表），也只能碰到本地文件；从字节打开的什么都碰不到。FFmpeg 只在 `Reader::open_url`、`Writer::open_url` 和 `Remuxer::open_url` 里连接网络。
 - **`open_url` 的名单只管用什么协议，不管连的是谁**：陌生人给的地址，或者它背后的播放列表，仍然可能指向你内网里的机器。这种地址请用 `Feed` 或 `ffmpeg_stream`，照 `examples/remote` 和 `examples/play` 的做法来连。系统查询域名的过程无法打断：`timeout_ms`、`Cancel` 和 `close` 要等查完才起作用。
 - 默认会检查服务器的证书，也检查证书是不是发给这台服务器的。8.0 之前、用 OpenSSL 构建的 FFmpeg 做不到；对 `rtsps`，8.0 之前的所有版本都做不到。这时 `open_url` 以 `NET_UNVERIFIED` 失败：意思是这份 FFmpeg 没法检查，不是说服务器有问题。写上 `options=[("tls_verify", "0")]` 仍然能连，但**这样就不知道对方到底是谁**。用 mbedTLS 构建的 FFmpeg，需要用 `("ca_file", path)` 指定一份可信证书机构的文件。
 - FFmpeg 8.0 之前，要从一个地址打开 DASH 清单，`protocols=["file", "http", "https", "tls", "tcp"]` 必须写全，还要写 `("tls_verify", "0")`，否则返回 `NET_UNGUARDED`：对于清单里写的地址，那些版本不会遵守比这更严的限制。`ffmpeg_stream` 没有这个问题。
@@ -777,6 +806,7 @@ match outlet.next()? {
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.20.0 | 如果 MPEG-TS 文件的时钟在两个关键帧之间回拨不到一秒，而且拨到了片段开头之前，`Remuxer` 会丢掉从那里到下一个关键帧的画面，而且不告诉任何人 | 画面一张不少。时钟一直往前走的文件，复制结果和以前一样 | 不用改 |
 | 0.19.0 | 从 Matroska 复制到 Matroska 时，附件（字体）会丢掉 | 用 `Streams::All` 时会带过去，所以新文件会大一些，流也多几条 | 不用改；不想要就用 `Streams::Only` 列出要的流 |
 | 0.19.0 | 片段从文件中间开始时，时间码仍是整个文件开头的 | 是片段自己第一张画面的时间码 | 不用改，除非程序自己已经把它往后推过 |
 | 0.16.0 | `Writer` 写进 MP4 和 MOV 的 H.265，以及 HLS、DASH 和分段文件里 MP4 小段中的 H.265，标记是 `hev1`，iPhone 和 QuickTime 不肯播放 | 标记是 `hvc1`，和 `Remuxer` 一直以来的一样。只有编码器没把参数集（VPS、SPS、PPS）放进文件头时，才仍然是 `hev1`。直接复制的流（比如来自 MPEG-TS）如果中途换了参数集，新的那些留在画面数据里，标记也是 `hvc1` | 不用改。以前写的文件，可以用 `ffmpeg -i old.mp4 -c copy -tag:v hvc1 new.mp4` 修好 |

@@ -402,7 +402,7 @@ int64_t pion_ffmpeg_outlet_new(int64_t max_bytes, int32_t timeout_ms);
 int64_t pion_ffmpeg_outlet_next(int64_t h, int64_t timeout_ms, uint8_t **out, int32_t *kind);
 // How many pieces and how many bytes wait, in `out[0]` and `out[1]`.
 int32_t pion_ffmpeg_outlet_waiting(int64_t h, int64_t *out);
-// Ends every wait on it, on any thread. Its writer then fails with OUTLET_CLOSED.
+// Ends every wait on it, on any thread. Its writer then fails with OUTLET_CLOSED, also one that waits for a server.
 int32_t pion_ffmpeg_outlet_close(int64_t h);
 // `writer_open` into an outlet, which takes one writer ever. The format has to be named, one of mpegts, flv, mp4, mov,
 // matroska and webm; MP4 and MOV are written in fragments, a new one at each keyframe, or each second where there are no
@@ -549,6 +549,12 @@ int32_t pion_ffmpeg_filter_close(int64_t h);
 // PION_FFMPEG_INDEX_FIRST.
 int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *format, int64_t format_len,
                                int32_t which, const int64_t *only, int64_t n_only, int32_t flags);
+// The same into an outlet, which it takes as a writer does: with a `format` of those an outlet can be given, and with
+// nothing that goes back in a file (`flags` of `remux_open`, PION_FFMPEG_CLIP_HIDE).
+int64_t pion_ffmpeg_remux_open_outlet(int64_t outlet, const char *format, int64_t format_len, int32_t which,
+                                      const int64_t *only, int64_t n_only);
+// Options of the container, a line "name=value" each. Once, before the first input.
+int32_t pion_ffmpeg_remux_options(int64_t h, const char *text, int64_t text_len);
 // What the output says of itself, as for a writer, instead of the tags, chapters and covers of the inputs; the tags
 // of each stream stay. Before the first input. A cover among the listed streams of COPY_ONLY is copied all the same.
 int32_t pion_ffmpeg_remux_describe(int64_t h, const char *text, int64_t text_len, const int64_t *cells,
@@ -570,6 +576,12 @@ int32_t pion_ffmpeg_remux_input(int64_t h, const char *text, int64_t len);
 // first one.
 int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
                               int64_t start_us, int64_t end_us, int32_t flags, int64_t *actual_us);
+// An address as the one and only input, with what `reader_open_url` takes. It is read once, from what comes first: video
+// from the first keyframe on. `remux_step` may then wait for the server, up to `timeout_ms`. When it fails for a reason
+// of the input's, the output is kept: each further step says the same until `remux_stop`, and the one after that
+// finishes the output with what came.
+int32_t pion_ffmpeg_remux_add_url(int64_t h, const char *url, int64_t url_len, const char *text, int64_t text_len,
+                                  int32_t timeout_ms, int64_t cancel);
 // Puts a stream of another file (or of a copy of `data` when `path` is NULL) beside all the clips: sound or
 // subtitles, `stream` or with -1 the best sound, else the first subtitles. Its beginning lies `offset_us` behind the
 // output's; below 0, that much of it is left out. It ends where the clips do. With `n_tags` > 0 it gets these tags (name
@@ -585,6 +597,9 @@ int32_t pion_ffmpeg_remux_start(int64_t h);
 // that was there); negative: failed, and the temporary file is gone. info[3]: copied and estimated
 // whole duration (us), bytes written.
 int32_t pion_ffmpeg_remux_step(int64_t h, int32_t budget_ms, int64_t *info);
+// The output ends with what is copied by now: the steps after this one finish it, and a wait for the server ends. From
+// any thread. E_EMPTY from the step when there is no picture yet (of sound alone: nothing).
+int32_t pion_ffmpeg_remux_stop(int64_t h);
 // Index in the first input of the output's stream `index`; BAD_ARG past the last.
 int32_t pion_ffmpeg_remux_stream(int64_t h, int32_t index);
 // Ends a step that runs on another thread at its next packet. Removes the temporary file unless complete.

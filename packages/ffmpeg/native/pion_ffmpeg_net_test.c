@@ -7,6 +7,7 @@
 #include "pion_ffmpeg.h"
 
 #include <libavformat/avformat.h>
+#include <libavutil/adler32.h>
 #include <libavutil/avstring.h>
 #include <libavutil/intreadwrite.h>
 
@@ -174,6 +175,8 @@ static void says(int32_t code, const char *part) {
 
 static uint8_t *g_film; // MPEG-TS
 static int64_t g_film_len;
+static uint8_t *g_flv; // the same film as FLV; NULL where this build cannot write one
+static int64_t g_flv_len;
 static atomic_int g_came, g_stop; // how many clients came; the end of the test
 
 static int listen_at(int *port) {
@@ -298,6 +301,62 @@ typedef struct {
 
 static int g_port;
 
+// The FLV as a camera or a server may send it, in which nothing but the order of the tags, their times or which there are
+// is another: 0 as it is; 1 from a picture before a keyframe on that is none, with the sound 300 ms ahead of the pictures;
+// 2 the pictures 20 ms late; 3 without the sound from 300 ms on; 4 without its keyframes; 5 the clock 400 ms back after a tenth of a second.
+static uint8_t *flv_as(int way, int64_t *len) {
+    uint8_t *out = malloc((size_t)g_flv_len);
+    CHECK(out != NULL);
+    memcpy(out, g_flv, 13);
+    *len = 13;
+    int64_t next[2] = {13, 13}, from = 0;
+    for (int64_t at = 13, before = 0, others = 0; way == 1 && from == 0;) { // where to begin
+        const uint8_t *t = g_flv + at;
+        CHECK(at < g_flv_len);
+        if (t[0] == 9) {
+            int is_key = t[11] >> 4 == 1;
+            from = is_key && others > 0 ? before : 0;
+            others = is_key ? 0 : others + 1;
+            before = AV_RB24(t + 4);
+        }
+        at += 15 + AV_RB24(t + 1);
+    }
+    for (;;) { // the next tag of the sound (and what is neither), and that of the pictures: the earlier one goes first
+        int64_t when[2] = {INT64_MAX, INT64_MAX};
+        for (int k = 0; k < 2; k++) {
+            for (; next[k] < g_flv_len; next[k] += 15 + AV_RB24(g_flv + next[k] + 1)) {
+                const uint8_t *t = g_flv + next[k];
+                int64_t ts = AV_RB24(t + 4);
+                int is_about = t[0] == 18 || (t[0] == 8 && t[11] >> 4 == 10 && t[12] == 0); // what is in it; the sound's header
+                int is_gone = !is_about && (way == 3 ? k == 0 && ts > 300 : way == 4 && k == 1 && t[11] >> 4 == 1);
+                if ((t[0] == 9) == k && (ts >= from || is_about) && !is_gone) {
+                    when[k] = way == 1 && k == 0 ? ts - 300 : ts;
+                    break;
+                }
+            }
+        }
+        int k = when[1] < when[0];
+        if (when[k] == INT64_MAX) {
+            return out;
+        }
+        int64_t n = 15 + AV_RB24(g_flv + next[k] + 1);
+        memcpy(out + *len, g_flv + next[k], (size_t)n);
+        if ((way == 2 && k == 1) || (way == 5 && when[k] < 100)) {
+            unsigned ts = (unsigned)when[k] + (way == 2 ? 20u : 400u);
+            AV_WB24(out + *len + 4, ts);
+        }
+        *len += n;
+        next[k] += n;
+    }
+}
+
+// Another file that the server has: `some` bytes of it, and then it only stays. A server that is still sending has its own.
+static struct {
+    pthread_mutex_t lock;
+    uint8_t *data;
+    int64_t len, some;
+} g_file = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
 static void *serve(void *arg) {
     client_t c = *(client_t *)arg;
     free(arg);
@@ -342,6 +401,36 @@ static void *serve(void *arg) {
             say(c.fd, "HTTP/1.1 200 OK\r\nX: ");
             while (!atomic_load(&g_stop) && say(c.fd, "a very long header, a very long header, a very long header, ") == 0) {
             }
+        } else if (strcmp(path, "/later") == 0) { // a film that is under way
+            from = g_film_len / 188 * 2 / 5 * 188;
+            snprintf(a, sizeof(a), "HTTP/1.1 200 OK\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n", (long long)(g_film_len - from));
+            if (say(c.fd, a) == 0) {
+                send_all(c.fd, g_film + from, g_film_len - from);
+            }
+        } else if (strstr(path, ".flv") != NULL) {
+            int64_t len = 0;
+            static const char *const ways[] = {"/film.flv", "/middle.flv", "/apart.flv", "/quiet.flv", "/nokey.flv", "/back.flv"};
+            int way = 5;
+            while (way > 0 && strcmp(path, ways[way]) != 0) {
+                way--;
+            }
+            uint8_t *film = flv_as(way, &len);
+            int is_cut = strcmp(path, "/half.flv") == 0 || strcmp(path, "/stall.flv") == 0;
+            snprintf(a, sizeof(a), "HTTP/1.1 200 OK\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n", (long long)len + (way == 3));
+            if (say(c.fd, a) == 0 && send_all(c.fd, film, is_cut ? len * 3 / 5 : len) == 0 && (way == 3 || strcmp(path, "/stall.flv") == 0)) {
+                hang(c.fd);
+            }
+            free(film);
+        } else if (strcmp(path, "/file.any") == 0) {
+            pthread_mutex_lock(&g_file.lock);
+            int64_t len = g_file.len, some = g_file.some;
+            uint8_t *file = av_memdup(g_file.data, (size_t)len);
+            pthread_mutex_unlock(&g_file.lock);
+            snprintf(a, sizeof(a), "HTTP/1.1 200 OK\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n", (long long)len);
+            if (file != NULL && say(c.fd, a) == 0 && send_all(c.fd, file, some) == 0 && some < len) {
+                hang(c.fd);
+            }
+            av_free(file);
         } else if (strcmp(path, "/garbage") == 0) {
             say(c.fd, "\xff\xfe\r\n\r\n$$$$\r\nContent-Length: -5\r\n\r\nnothing at all");
         } else {
@@ -603,15 +692,39 @@ static void test_bad_servers(void) {
 
 typedef struct {
     int64_t h;
-    int kind; // 0 = cancel, 1 = close a reader, 2 = close a writer
+    int kind; // 0 = cancel, 1 = close a reader, 2 = close a writer, 3 = close a remuxer, 4 = stop it, 5 = close an outlet
 } later_t;
 
-static void *later(void *arg) {
-    later_t *l = arg;
-    sleep_ms(300);
+static atomic_llong g_ended_at; // when `ends` began, in ms
+
+static void ends(const later_t *l) {
     int64_t t = now_ms();
-    EQ(l->kind == 0 ? pion_ffmpeg_cancel(l->h) : l->kind == 1 ? pion_ffmpeg_reader_close(l->h) : pion_ffmpeg_writer_close(l->h), 0);
+    atomic_store(&g_ended_at, t);
+    int32_t rc = l->kind == 0   ? pion_ffmpeg_cancel(l->h)
+                 : l->kind == 1 ? pion_ffmpeg_reader_close(l->h)
+                 : l->kind == 2 ? pion_ffmpeg_writer_close(l->h)
+                 : l->kind == 3 ? pion_ffmpeg_remux_close(l->h)
+                 : l->kind == 4 ? pion_ffmpeg_remux_stop(l->h)
+                                : pion_ffmpeg_outlet_close(l->h);
+    EQ(rc, 0);
     CHECK(now_ms() - t < 5000);
+}
+
+static void *later(void *arg) {
+    sleep_ms(300);
+    ends(arg);
+    return NULL;
+}
+
+typedef struct {
+    later_t what;
+    int after_ms;
+} moment_t;
+
+static void *at_a_moment(void *arg) {
+    moment_t *m = arg;
+    sleep_ms(m->after_ms);
+    ends(&m->what);
     return NULL;
 }
 
@@ -1328,6 +1441,706 @@ static void test_tls(void) {
     unlink(key);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Copied from an address, into a file and into an outlet
+// ---------------------------------------------------------------------------------------------
+
+static int64_t copy_to(const char *path) {
+    int64_t m = pion_ffmpeg_remux_open(path, (int64_t)strlen(path), "", 0, PION_FFMPEG_COPY_ALL, NULL, 0, 0);
+    OPEN(m);
+    return m;
+}
+
+static int32_t copy_from(int64_t m, const char *from, const char *protocols, const char *options, int timeout_ms, int64_t cancel) {
+    pair_t p = pair(protocols, options);
+    return pion_ffmpeg_remux_add_url(m, from, (int64_t)strlen(from), p.text, p.len, timeout_ms, cancel);
+}
+
+static int32_t copy_all(int64_t m, int64_t *info) {
+    int32_t rc = pion_ffmpeg_remux_start(m);
+    while (rc == 0 && (rc = pion_ffmpeg_remux_step(m, 1000, info)) == 1) {
+        rc = 0;
+    }
+    return rc;
+}
+
+// Pictures from `*first` on, each the next one of the film, and in its place.
+static int in_order(int64_t r, int *first) {
+    OPEN(r);
+    int n = 0;
+    int64_t rc, last = 0;
+    uint8_t *p = NULL;
+    int64_t info[9];
+    while ((rc = pion_ffmpeg_reader_next(r, &p, info)) > 0) {
+        if (rc == W * H * 4) {
+            int i = (p[4 * (W * H / 2 + W / 2)] - 20 + 2) / 4;
+            *first = n == 0 ? i : *first;
+            EQ(i, *first + n);
+            CHECK(n == 0 ? info[1] < 60000 : info[1] - last > 38000 && info[1] - last < 42000); // nothing hides the first one
+            last = info[1];
+            n++;
+        }
+        pion_ffmpeg_free(p);
+    }
+    EQ(rc, 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    return n;
+}
+
+// The packets of a film as they lie in it, by stream: 0 the pictures, 1 the sound.
+typedef struct {
+    struct {
+        uint32_t sum; // of what is in it
+        int is_key;
+        int64_t at, ends;
+    } p[2][1000];
+    int n[2];
+} packets_of_t;
+
+static void packets_of(const char *from, packets_of_t *f) {
+    AVFormatContext *in = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_open_input(&in, from, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+    memset(f, 0, sizeof(*f));
+    while (av_read_frame(in, pkt) >= 0) {
+        const AVStream *st = in->streams[pkt->stream_index];
+        int k = st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO, i = f->n[k]++;
+        CHECK(i < 1000 && pkt->pts != AV_NOPTS_VALUE);
+        f->p[k][i].sum = av_adler32_update(1, pkt->data, (unsigned)pkt->size);
+        f->p[k][i].is_key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        f->p[k][i].at = av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q);
+        f->p[k][i].ends = f->p[k][i].at + av_rescale_q(pkt->duration, st->time_base, AV_TIME_BASE_Q);
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    avformat_close_input(&in);
+}
+
+// A copy has every packet of the film `whole` from a keyframe on, with the sound that belongs to it, and all of them where they
+// were to each other. Without `late` it has the whole film. `is_stretched`: an MP4 whose header went out before them says
+// that both begin at 0, so FFmpeg makes the first packet of the later one longer.
+static void is_part(const char *path, const char *whole, int late, int has_end, int is_stretched) {
+    static packets_of_t film, copy;
+    packets_of(url("http", whole), &film);
+    packets_of(path, &copy);
+    int from[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        CHECK(copy.n[k] > 1);
+        while (from[k] < film.n[k] && film.p[k][from[k]].sum != copy.p[k][0].sum) {
+            from[k]++;
+        }
+        CHECK(from[k] + copy.n[k] <= film.n[k] && (!has_end || from[k] + copy.n[k] == film.n[k]));
+        for (int i = 0; i < copy.n[k]; i++) {
+            EQ(copy.p[k][i].sum, film.p[k][from[k] + i].sum);
+            int64_t moved = (film.p[k][from[k] + i].at - copy.p[k][i].at) - (film.p[0][from[0] + 1].at - copy.p[0][1].at);
+            CHECK((is_stretched && i == 0) || (moved > -1200 && moved < 1200)); // Matroska counts milliseconds
+        }
+    }
+    CHECK(film.p[0][from[0]].is_key);
+    if (late) {
+        int64_t at = film.p[0][from[0]].at;
+        CHECK(from[0] > 0 && from[1] > 0 && film.p[1][from[1]].ends > at && film.p[1][from[1] - 1].ends <= at + 1);
+        CHECK(copy.p[0][0].at < 60000 && copy.p[1][0].at < 60000); // and it begins at once
+    } else {
+        CHECK(from[0] == 0 && from[1] == 0);
+    }
+}
+
+static int64_t open_file(const char *path) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
+    return pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+}
+
+static uint8_t *drain(int64_t outlet, int64_t *len, int64_t *end) {
+    uint8_t *all = NULL, *piece = NULL;
+    int32_t kind;
+    *len = 0;
+    while ((*end = pion_ffmpeg_outlet_next(outlet, -1, &piece, &kind)) > 0) {
+        all = realloc(all, (size_t)(*len + *end));
+        CHECK(all != NULL);
+        memcpy(all + *len, piece, (size_t)*end);
+        *len += *end;
+        pion_ffmpeg_free(piece);
+    }
+    return all;
+}
+
+// With as short a look at the input as this film allows, so that it is not all there before the copy begins.
+static int32_t copy_once(int64_t m, const char *path, int timeout_ms) {
+    static const char look[] = "\0analyzeduration\0" "100000\0probesize\0" "40000";
+    int32_t rc = pion_ffmpeg_remux_input(m, look, sizeof(look));
+    return rc != 0 ? rc : copy_from(m, url("http", path), "", "seekable=0\n", timeout_ms, 0);
+}
+
+// A film from its beginning is all there; whoever comes later gets it from the next keyframe on, with the sound.
+static void test_copies(void) {
+    char p[512];
+    int64_t info[3];
+    static const char *const names[] = {"copy.ts", "copy.mp4", "copy.mkv", "copy.mov"};
+    static const char *const formats[] = {"mpegts", "mp4", "matroska"};
+    for (int late = 0; late < 2; late++) {
+        for (int k = 0; k < 7; k++) {
+            int64_t outlet = k < 4 ? 0 : pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000);
+            int64_t m = k < 4 ? copy_to(at(p, names[k]))
+                              : pion_ffmpeg_remux_open_outlet(outlet, formats[k - 4], (int64_t)strlen(formats[k - 4]), PION_FFMPEG_COPY_ALL, NULL, 0);
+            OPEN(m);
+            EQ(late ? copy_once(m, "later", 10000) : copy_from(m, url("http", "film.ts"), "", "", 10000, 0), 0);
+            EQ(copy_all(m, info), 0);
+            CHECK(info[0] > 0 && info[0] == info[1] && info[2] > 1000);
+            EQ(pion_ffmpeg_remux_step(m, 0, info), 0);
+            EQ(pion_ffmpeg_remux_close(m), 0);
+            int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1}, len = 0, end = 0;
+            uint8_t *all = k < 4 ? NULL : drain(outlet, &len, &end);
+            int first = -1, n = in_order(k < 4 ? open_file(p) : pion_ffmpeg_reader_open_bytes(all, len, cfg), &first);
+            EQ(end, 0);
+            if (k >= 4) {
+                FILE *out = fopen(at(p, "outlet"), "wb");
+                CHECK(out != NULL && fwrite(all, 1, (size_t)len, out) == (size_t)len && fclose(out) == 0);
+            }
+            is_part(p, "film.ts", late, 1, k == 5);
+            EQ(first + n, FRAMES);
+            CHECK(late ? first > 0 && n > 10 : first == 0);
+            free(all);
+            EQ(unlink(p), 0);
+            EQ(k < 4 ? 0 : pion_ffmpeg_outlet_close(outlet), 0);
+        }
+    }
+    // Joined between two keyframes, with the sound ahead; and pictures that begin a little after the sound.
+    for (int k = 0; k < 2 && g_flv != NULL; k++) {
+        const char *whole = k == 0 ? "film.flv" : "apart.flv";
+        int64_t m = copy_to(at(p, "copy.flv"));
+        EQ(copy_from(m, url("http", k == 0 ? "middle.flv" : whole), "", "", 10000, 0), 0);
+        EQ(copy_all(m, info), 0);
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        is_part(p, whole, k == 0, 1, 0);
+        EQ(unlink(p), 0);
+    }
+    // The pictures alone, and the sound alone, which can start anywhere.
+    for (int k = 0; k < 2; k++) {
+        at(p, "one.mkv");
+        int64_t m = pion_ffmpeg_remux_open(p, (int64_t)strlen(p), "", 0, k == 0 ? PION_FFMPEG_COPY_VIDEO : PION_FFMPEG_COPY_AUDIO, NULL, 0, 0);
+        OPEN(m);
+        EQ(copy_once(m, "later", 10000), 0);
+        EQ(copy_all(m, info), 0);
+        CHECK(info[0] > (k == 0 ? 600000 : 900000));
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        EQ(unlink(p), 0);
+    }
+    // A camera whose sound is all it has.
+    int64_t m = copy_to(at(p, "camera.wav"));
+    EQ(copy_from(m, url("rtsp", "end"), "", "rtsp_transport=tcp\n", 10000, 0), 0);
+    int32_t rc = copy_all(m, info);
+    CHECK(rc <= 0);
+    if (rc < 0) {
+        EQ(pion_ffmpeg_remux_stop(m), 0);
+        while ((rc = pion_ffmpeg_remux_step(m, 1000, info)) == 1) {
+        }
+        EQ(rc, 0);
+    }
+    CHECK(info[0] > 1900000 && info[0] <= 2000000);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    EQ(unlink(p), 0);
+}
+
+// The server falls silent or goes: `step` says why, again and again, and `stop` makes a whole film of what came. Without
+// it nothing is left.
+static void test_copy_breaks(void) {
+    char p[512];
+    int64_t info[3];
+    for (int k = 0; k < (g_flv != NULL ? 8 : 6); k++) {
+        int is_silent = k % 2 == 0 && k < 6, is_kept = k < 4 || k == 6;
+        const char *name = k < 2 ? "broken.mp4" : k < 6 ? "broken.ts" : "broken.flv";
+        int64_t m = copy_to(at(p, name)), since = now_ms();
+        EQ(k >= 6 ? copy_from(m, url("http", "half.flv"), "", "", 600, 0) : copy_once(m, is_silent ? "stall" : "half", 600), 0);
+        int32_t rc = copy_all(m, info), again = 0;
+        CHECK(is_silent ? rc == PION_FFMPEG_E_NET_TIMEOUT : rc < 0);
+        CHECK(!is_silent || (now_ms() - since >= 550 && now_ms() - since < 10000));
+        CHECK(info[0] > 500000);
+        CHECK(access(p, F_OK) != 0); // it has its name only once it is whole
+        EQ(pion_ffmpeg_remux_step(m, 0, info), rc);
+        EQ(pion_ffmpeg_remux_step(m, 1000, info), rc);
+        if (is_kept) {
+            EQ(pion_ffmpeg_remux_stop(m), 0);
+            while ((again = pion_ffmpeg_remux_step(m, 0, info)) == 1) {
+            }
+            EQ(again, 0);
+            CHECK(info[2] > 0);
+        }
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        if (is_kept) {
+            int first = -1, n = in_order(open_file(p), &first);
+            EQ(first, 0);
+            CHECK(n > 20 && n < FRAMES - 5);
+            is_part(p, k < 6 ? "film.ts" : "film.flv", 0, 0, 0);
+            EQ(unlink(p), 0);
+        }
+        CHECK(access(p, F_OK) != 0);
+    }
+    // Into an outlet, too; and who gives up there is told that the film is not whole.
+    for (int is_kept = 0; is_kept < 2; is_kept++) {
+        int64_t outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000), len = 0, end = 0;
+        int64_t m = pion_ffmpeg_remux_open_outlet(outlet, "mpegts", 6, PION_FFMPEG_COPY_ALL, NULL, 0);
+        OPEN(m);
+        EQ(copy_once(m, "half", 5000), 0);
+        CHECK(copy_all(m, info) < 0);
+        if (is_kept) {
+            EQ(pion_ffmpeg_remux_stop(m), 0);
+            int32_t rc;
+            while ((rc = pion_ffmpeg_remux_step(m, 0, info)) == 1) {
+            }
+            EQ(rc, 0);
+        }
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        free(drain(outlet, &len, &end));
+        CHECK(len > 1000);
+        EQ(end, is_kept ? 0 : PION_FFMPEG_E_OUTLET_BROKEN);
+        EQ(pion_ffmpeg_outlet_close(outlet), 0);
+    }
+}
+
+// While it waits for the server without a limit: stopped, closed. While it connects: too late, cancelled, closed.
+static void test_copy_ends_waiting(void) {
+    char p[512];
+    int64_t info[3];
+    pthread_t t;
+    int64_t m = copy_to(at(p, "stopped.mp4"));
+    EQ(copy_once(m, "stall", 0), 0);
+    later_t l = {m, 4};
+    CHECK(pthread_create(&t, NULL, later, &l) == 0);
+    EQ(copy_all(m, info), 0);
+    pthread_join(t, NULL);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    int first = -1, n = in_order(open_file(p), &first);
+    CHECK(first == 0 && n > 20 && n < FRAMES - 5);
+    EQ(unlink(p), 0);
+
+    m = copy_to(p);
+    EQ(copy_once(m, "stall", 0), 0);
+    l = (later_t){m, 3};
+    CHECK(pthread_create(&t, NULL, later, &l) == 0);
+    EQ(copy_all(m, info), PION_FFMPEG_E_BAD_HANDLE);
+    pthread_join(t, NULL);
+    EQ(pion_ffmpeg_remux_stop(m), PION_FFMPEG_E_BAD_HANDLE);
+
+    m = copy_to(p);
+    l = (later_t){m, 3};
+    CHECK(pthread_create(&t, NULL, later, &l) == 0);
+    EQ(copy_from(m, url("http", "silent"), "", "", 0, 0), PION_FFMPEG_E_BAD_HANDLE);
+    pthread_join(t, NULL);
+
+    for (int k = 0; k < 2; k++) {
+        m = copy_to(p);
+        l = (later_t){pion_ffmpeg_cancel_new(), 0};
+        CHECK(k == 0 || pthread_create(&t, NULL, later, &l) == 0);
+        EQ(copy_from(m, url("http", "silent"), "", "", k == 0 ? 300 : 0, l.h), k == 0 ? PION_FFMPEG_E_NET_TIMEOUT : PION_FFMPEG_E_NET_CANCELLED);
+        CHECK(k == 0 || pthread_join(t, NULL) == 0);
+        EQ(copy_from(m, url("http", "film.ts"), "", "", 1000, 0), PION_FFMPEG_E_STATE); // over
+        EQ(pion_ffmpeg_remux_start(m), PION_FFMPEG_E_STATE);
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        EQ(pion_ffmpeg_cancel_close(l.h), 0);
+    }
+    // Stopped before there was anything.
+    m = copy_to(p);
+    EQ(copy_from(m, url("http", "film.ts"), "", "", 5000, 0), 0);
+    EQ(pion_ffmpeg_remux_stop(m), 0);
+    EQ(copy_all(m, info), PION_FFMPEG_E_EMPTY);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    CHECK(access(p, F_OK) != 0);
+}
+
+static void test_copy_refused(void) {
+    char p[512], q[512];
+    int64_t w = write_file(at(q, "disk.ts"), NAMES(TS)), actual;
+    OPEN(w);
+    put_film(w);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    at(p, "refused.mkv");
+    static const struct {
+        const char *path, *protocols, *options, *part;
+        int32_t why;
+    } bad[] = {
+        {"film.ts", "http", "", "\"tcp\"", PION_FFMPEG_E_NET_NOT_ALLOWED},
+        {"secure", "http,tcp", "", "s\" is not on the list", PION_FFMPEG_E_NET_NOT_ALLOWED}, // "tls" for some
+        {"secure.m3u8", "", "", "\"https\"", PION_FFMPEG_E_NET_NOT_ALLOWED},
+        {"film.ts", "", "protocol_whitelist=file\n", "", PION_FFMPEG_E_BAD_ARG},
+        {"garbage", "", "", "", 0},
+    };
+    for (int k = 0; k < (int)(sizeof(bad) / sizeof(bad[0])); k++) {
+        int64_t m = copy_to(p);
+        int32_t rc = copy_from(m, url("http", bad[k].path), bad[k].protocols, bad[k].options, 5000, 0);
+        CHECK(bad[k].why == 0 ? rc < 0 : rc == bad[k].why);
+        says(rc, bad[k].part);
+        EQ(pion_ffmpeg_remux_start(m), PION_FFMPEG_E_STATE);
+        EQ(pion_ffmpeg_remux_close(m), 0);
+    }
+    // One input, and nothing beside it.
+    int64_t m = copy_to(p);
+    EQ(copy_from(m, url("http", "film.ts"), "", "", 5000, 0), 0);
+    EQ(copy_from(m, url("http", "film.ts"), "", "", 5000, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_remux_add(m, q, (int64_t)strlen(q), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, &actual), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_remux_track(m, q, (int64_t)strlen(q), NULL, 0, -1, 0, NULL, 0, 0), PION_FFMPEG_E_BAD_ARG);
+    int64_t info[3];
+    EQ(copy_all(m, info), 0); // and it goes on
+    EQ(copy_from(m, url("http", "film.ts"), "", "", 5000, 0), PION_FFMPEG_E_STATE);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    EQ(copy_from(m, url("http", "film.ts"), "", "", 5000, 0), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(unlink(p), 0);
+    m = copy_to(p);
+    EQ(pion_ffmpeg_remux_add(m, q, (int64_t)strlen(q), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, &actual), 0);
+    EQ(copy_from(m, url("http", "film.ts"), "", "", 5000, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    EQ(unlink(q), 0);
+}
+
+// The server gives the file at `path` from now on, the first `part` of 8 eighths of it.
+static void give_file(const char *path, int part) {
+    FILE *f = fopen(path, "rb");
+    CHECK(f != NULL && fseek(f, 0, SEEK_END) == 0);
+    int64_t len = ftell(f);
+    uint8_t *data = malloc((size_t)len);
+    CHECK(data != NULL && fseek(f, 0, SEEK_SET) == 0 && fread(data, 1, (size_t)len, f) == (size_t)len);
+    fclose(f);
+    pthread_mutex_lock(&g_file.lock);
+    free(g_file.data);
+    g_file.data = data;
+    g_file.len = len;
+    g_file.some = len * part / 8;
+    pthread_mutex_unlock(&g_file.lock);
+}
+
+// FLAC says in front how long it is. Of a copy nobody knows that beforehand, so it says so, and not the length of the whole.
+static void test_copy_flac(void) {
+    char p[512], q[512];
+    int64_t info[3];
+    pthread_t t;
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, W, H, FPS, 1, 0, 1, 0, 0, 1, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
+    at(q, "whole.flac");
+    int64_t w = pion_ffmpeg_writer_open(q, (int64_t)strlen(q), NAMES("flac\0\0\0\0\0flac\0"), cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
+    OPEN(w);
+    int16_t *pcm = malloc((size_t)RATE * 2 * 2 * sizeof(*pcm));
+    CHECK(pcm != NULL);
+    for (int k = 0; k < RATE * 4; k++) {
+        pcm[k] = (int16_t)(k * 7919 % 20000 - 10000);
+    }
+    EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, RATE * 2 * 2 * (int64_t)sizeof(*pcm)), 0);
+    free(pcm);
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    for (int is_stopped = 0; is_stopped < 2; is_stopped++) {
+        give_file(q, is_stopped ? 4 : 8);
+        CHECK(AV_RB32(g_file.data + 22) == RATE * 2); // the low 32 bits of how many samples there are
+        int64_t m = copy_to(at(p, "copy.flac"));
+        EQ(copy_from(m, url("http", "file.any"), "", "", 0, 0), 0);
+        later_t l = {m, 4};
+        CHECK(!is_stopped || pthread_create(&t, NULL, later, &l) == 0);
+        EQ(copy_all(m, info), 0);
+        CHECK(!is_stopped || pthread_join(t, NULL) == 0);
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        // FFmpeg looks ten frames ahead, a second here, before it trusts one: of half the file it has given only the first.
+        CHECK(is_stopped ? info[0] > 0 && info[0] < 1100000 : info[0] > 1990000 && info[0] < 2010000);
+        uint8_t head[26];
+        FILE *f = fopen(p, "rb");
+        CHECK(f != NULL && fread(head, 1, sizeof(head), f) == sizeof(head) && fclose(f) == 0);
+        int64_t said = AV_RB32(head + 22);
+        CHECK(said == 0 || (!is_stopped && said == RATE * 2));
+        EQ(unlink(p), 0);
+    }
+    EQ(unlink(q), 0);
+}
+
+// An attachment of the program's own, and a mark for the first stream.
+static void give_extras(int64_t m, const char *name, const char *mark) {
+    void *x = pion_ffmpeg_extras_new();
+    CHECK(x != NULL);
+    EQ(pion_ffmpeg_extras_attach(x, name, (int64_t)strlen(name), "", 0, (const uint8_t *)name, (int64_t)strlen(name)), 0);
+    EQ(pion_ffmpeg_extras_mark(x, "v", 1, mark, (int64_t)strlen(mark)), 0);
+    EQ(pion_ffmpeg_remux_extras(m, x), 0);
+}
+
+// Attachments come along from an address, the program's own go in behind them, and it may mark the streams.
+static void test_copy_extras(void) {
+    char p[512], q[512];
+    int64_t info[3];
+    int64_t m = copy_to(at(q, "fonts.mkv"));
+    EQ(copy_from(m, url("http", "film.ts"), "", "", 5000, 0), 0);
+    give_extras(m, "a.ttf", "forced");
+    EQ(copy_all(m, info), 0);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    give_file(q, 8);
+    m = copy_to(at(p, "more.mkv"));
+    EQ(copy_from(m, url("http", "file.any"), "", "", 5000, 0), 0);
+    give_extras(m, "b.ttf", "+original");
+    EQ(copy_all(m, info), 0);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    AVFormatContext *f = NULL;
+    CHECK(avformat_open_input(&f, p, NULL, NULL) == 0);
+    EQ(f->nb_streams, 4);
+    EQ(f->streams[0]->disposition & (AV_DISPOSITION_FORCED | AV_DISPOSITION_ORIGINAL), AV_DISPOSITION_FORCED | AV_DISPOSITION_ORIGINAL);
+    for (int k = 0; k < 2; k++) {
+        const AVStream *st = f->streams[2 + k];
+        const char *name = k == 0 ? "a.ttf" : "b.ttf";
+        EQ(st->codecpar->codec_type, AVMEDIA_TYPE_ATTACHMENT);
+        CHECK(st->codecpar->extradata_size == 5 && memcmp(st->codecpar->extradata, name, 5) == 0);
+        CHECK(strcmp(av_dict_get(st->metadata, "filename", NULL, 0)->value, name) == 0);
+    }
+    avformat_close_input(&f);
+    EQ(unlink(p), 0);
+    EQ(unlink(q), 0);
+}
+
+// Chapters and the length are the server's film's, from the first step on.
+static void test_copy_about(void) {
+    char p[512], q[512];
+    int64_t info[3];
+    int64_t m = copy_to(at(q, "about.mkv"));
+    static const int64_t cells[] = {0, 2, 0, 1000000, 1000000, 2000000};
+    EQ(pion_ffmpeg_remux_describe(m, NAMES("one\0two"), cells, NULL, 0), 0);
+    EQ(copy_from(m, url("http", "film.ts"), "", "", 5000, 0), 0);
+    EQ(copy_all(m, info), 0);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    give_file(q, 8);
+    m = copy_to(at(p, "about.mp4"));
+    EQ(copy_from(m, url("http", "file.any"), "", "", 5000, 0), 0);
+    EQ(pion_ffmpeg_remux_start(m), 0);
+    EQ(pion_ffmpeg_remux_step(m, 0, info), 1);
+    CHECK(info[0] < 500000 && info[1] > 1900000 && info[1] < 2100000);
+    int32_t rc;
+    while ((rc = pion_ffmpeg_remux_step(m, 1000, info)) == 1) {
+    }
+    EQ(rc, 0);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    AVFormatContext *f = NULL;
+    CHECK(avformat_open_input(&f, p, NULL, NULL) == 0);
+    EQ(f->nb_chapters, 2);
+    for (int k = 0; k < 2; k++) {
+        const AVChapter *c = f->chapters[k];
+        int64_t from = av_rescale_q(c->start, c->time_base, AV_TIME_BASE_Q), to = av_rescale_q(c->end, c->time_base, AV_TIME_BASE_Q);
+        CHECK(from >= k * 1000000 - 50000 && from <= k * 1000000 + 50000 && to > from + 800000 && to < from + 1200000);
+    }
+    avformat_close_input(&f);
+    EQ(unlink(p), 0);
+    EQ(unlink(q), 0);
+}
+
+// Pictures that do not say when they are shown.
+static void test_copy_bare(void) {
+    char p[512], q[512];
+    int64_t info[3];
+    at(q, "raw.m2v");
+    int64_t bare[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 200000, 1};
+    int64_t w = pion_ffmpeg_writer_open(q, (int64_t)strlen(q), NAMES("mpeg2video\0\0mpeg2video\0\0"), bare, NULL, 0, (int64_t[2]){0}, NULL, 0);
+    OPEN(w);
+    for (int i = 0; i < FRAMES; i++) {
+        uint8_t rgba[W * H * 4];
+        memset(rgba, i * 4, sizeof(rgba));
+        CHECK(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1) >= 0);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    give_file(q, 8);
+    int64_t m = copy_to(at(p, "raw.mkv"));
+    EQ(copy_from(m, url("http", "file.any"), "", "", 5000, 0), 0);
+    EQ(copy_all(m, info), PION_FFMPEG_E_NO_TIMES);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    CHECK(access(p, F_OK) != 0);
+    EQ(unlink(q), 0);
+}
+
+// Whoever took the copy leaves while `step` waits for a server that has no limit, or while it connects: that ends at
+// once, says so, and keeps nothing for a `stop`.
+static void test_copy_left(void) {
+    static const char *const formats[] = {"mpegts", "mp4", "matroska"};
+    int64_t info[3], longest = 0;
+    for (int k = 0; k < 4; k++) {
+        int64_t outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 22, 60000);
+        int64_t m = pion_ffmpeg_remux_open_outlet(outlet, formats[k % 3], (int64_t)strlen(formats[k % 3]), PION_FFMPEG_COPY_ALL, NULL, 0);
+        OPEN(m);
+        if (k < 3) {
+            EQ(copy_once(m, "stall", 0), 0);
+        }
+        later_t l = {outlet, 5};
+        pthread_t t;
+        CHECK(pthread_create(&t, NULL, later, &l) == 0);
+        EQ(k < 3 ? copy_all(m, info) : copy_from(m, url("http", "silent"), "", "", 0, 0), PION_FFMPEG_E_OUTLET_CLOSED);
+        longest = FFMAX(longest, now_ms() - atomic_load(&g_ended_at));
+        pthread_join(t, NULL);
+        EQ(pion_ffmpeg_remux_step(m, 0, info), PION_FFMPEG_E_STATE);
+        EQ(pion_ffmpeg_remux_stop(m), 0);
+        EQ(pion_ffmpeg_remux_step(m, 0, info), PION_FFMPEG_E_STATE);
+        EQ(pion_ffmpeg_remux_close(m), 0);
+    }
+    printf("an outlet that is closed ends the wait for the server after at most %lld ms\n", (long long)longest);
+    CHECK(longest < 2000); // FFmpeg asks every 100 ms
+}
+
+// The sound begins 400 ms before the pictures. Stopped behind the first of it, there is no film, but a file that has none
+// of its pictures; stopped behind the first picture there is one.
+static void test_copy_pictures_late(void) {
+    char p[512], q[512];
+    int64_t info[3] = {0}, w = write_file(at(q, "late.ts"), NAMES(TS));
+    OPEN(w);
+    static uint8_t rgba[W * H * 4];
+    static int16_t pcm[PER * 2];
+    for (int i = 0; i < FRAMES; i++) {
+        CHECK(i < 10 || pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), i * INT64_C(40000)) == 1);
+        EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm)), 0);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    give_file(q, 8);
+    static packets_of_t copy;
+    for (int k = 0; k < 2; k++) {
+        int64_t m = copy_to(at(p, "late.mp4"));
+        info[0] = 0;
+        EQ(copy_from(m, url("http", "file.any"), "", "", 5000, 0), 0);
+        EQ(pion_ffmpeg_remux_start(m), 0);
+        int32_t rc = 1;
+        while (rc == 1 && info[0] <= (k == 0 ? 0 : 100000)) {
+            rc = pion_ffmpeg_remux_step(m, 0, info);
+        }
+        EQ(rc, 1);
+        EQ(pion_ffmpeg_remux_stop(m), 0);
+        while ((rc = pion_ffmpeg_remux_step(m, 1000, info)) == 1) {
+        }
+        EQ(rc, k == 0 ? PION_FFMPEG_E_EMPTY : 0);
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        if (k == 0) {
+            CHECK(access(p, F_OK) != 0);
+            continue;
+        }
+        packets_of(p, &copy);
+        CHECK(copy.n[0] > 0 && copy.n[1] > 0 && copy.p[0][0].is_key);
+        EQ(unlink(p), 0);
+    }
+    EQ(unlink(q), 0);
+}
+
+// Stopped while half a packet is there.
+static void test_copy_half(void) {
+    if (g_flv == NULL) {
+        return;
+    }
+    char p[512];
+    int64_t info[3];
+    pthread_t t;
+    int64_t m = copy_to(at(p, "stopped.flv"));
+    EQ(copy_once(m, "stall.flv", 0), 0);
+    later_t l = {m, 4};
+    CHECK(pthread_create(&t, NULL, later, &l) == 0);
+    EQ(copy_all(m, info), 0);
+    pthread_join(t, NULL);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    is_part(p, "film.flv", 0, 0, 0);
+    EQ(unlink(p), 0);
+}
+
+// Sound that ends long before the pictures holds those up for a second, not for the ten that FFmpeg would wait.
+static void test_copy_quiet(void) {
+    if (g_flv == NULL) {
+        return;
+    }
+    int64_t info[3];
+    int32_t rc;
+    int64_t outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000), before[2], len = 0, end = 0;
+    int64_t m = pion_ffmpeg_remux_open_outlet(outlet, "mpegts", 6, PION_FFMPEG_COPY_ALL, NULL, 0);
+    OPEN(m);
+    EQ(copy_from(m, url("http", "quiet.flv"), "", "", 600, 0), 0);
+    EQ(copy_all(m, info), PION_FFMPEG_E_NET_TIMEOUT);
+    EQ(pion_ffmpeg_outlet_waiting(outlet, before), 0);
+    EQ(pion_ffmpeg_remux_stop(m), 0);
+    while ((rc = pion_ffmpeg_remux_step(m, 0, info)) == 1) {
+    }
+    EQ(rc, 0);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    free(drain(outlet, &len, &end));
+    EQ(end, 0);
+    CHECK(before[1] > len / 2);
+    EQ(pion_ffmpeg_outlet_close(outlet), 0);
+    char p[512];
+    m = copy_to(at(p, "quiet.ts"));
+    EQ(copy_from(m, url("http", "quiet.flv"), "", "", 600, 0), 0);
+    EQ(pion_ffmpeg_remux_start(m), 0);
+    int64_t some = 0;
+    while ((rc = pion_ffmpeg_remux_step(m, 0, info)) == 1) {
+        some = info[2];
+    }
+    EQ(rc, PION_FFMPEG_E_NET_TIMEOUT);
+    CHECK(some > len / 2);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+}
+
+static void test_copy_odd(void) {
+    if (g_flv == NULL) {
+        return;
+    }
+    char p[512];
+    int64_t info[3];
+    // No keyframe: nothing that anybody could play.
+    int64_t m = copy_to(at(p, "nokey.flv"));
+    EQ(copy_from(m, url("http", "nokey.flv"), "", "", 5000, 0), 0);
+    EQ(copy_all(m, info), PION_FFMPEG_E_EMPTY);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    CHECK(access(p, F_OK) != 0);
+
+    // A server that sets its clock right loses nothing by it.
+    m = copy_to(at(p, "back.flv"));
+    EQ(copy_from(m, url("http", "back.flv"), "", "", 5000, 0), 0);
+    EQ(copy_all(m, info), 0);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    static packets_of_t film, copy;
+    packets_of(url("http", "film.flv"), &film);
+    packets_of(p, &copy);
+    CHECK(film.n[0] == FRAMES && copy.n[0] == film.n[0] && copy.n[1] == film.n[1]);
+    EQ(unlink(p), 0);
+}
+
+static int open_files(void) {
+    int n = 0;
+    for (int fd = 0; fd < 1024; fd++) {
+        n += fcntl(fd, F_GETFD) != -1;
+    }
+    return n;
+}
+
+// Stopped, closed or cancelled at any moment, over and over in the same slots; every connection and file is closed then.
+static void test_copy_races(void) {
+    char p[512];
+    at(p, "race.ts");
+    int before = open_files();
+    for (int i = 0; i < 90; i++) {
+        int64_t info[3], m = copy_to(p);
+        int kind = i % 2 == 0 ? 3 : 4;
+        moment_t l = {{m, kind}, i / 2 % 9};
+        pthread_t t;
+        CHECK(pthread_create(&t, NULL, at_a_moment, &l) == 0);
+        int32_t rc = copy_once(m, i % 3 == 0 ? "stall" : "film.ts", 200);
+        rc = rc == 0 ? copy_all(m, info) : rc;
+        CHECK(rc == 0 || rc == PION_FFMPEG_E_NET_TIMEOUT || rc == (kind == 3 ? PION_FFMPEG_E_BAD_HANDLE : PION_FFMPEG_E_EMPTY));
+        pthread_join(t, NULL);
+        EQ(kind == 3 ? 0 : pion_ffmpeg_remux_close(m), 0);
+        CHECK((access(p, F_OK) == 0) == (rc == 0));
+        unlink(p);
+    }
+    for (int i = 0; i < 45; i++) {
+        int64_t info[3], outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 22, 1000);
+        int64_t m = pion_ffmpeg_remux_open_outlet(outlet, "mpegts", 6, PION_FFMPEG_COPY_ALL, NULL, 0);
+        OPEN(m);
+        moment_t l = {{outlet, 5}, i % 9};
+        pthread_t t;
+        CHECK(pthread_create(&t, NULL, at_a_moment, &l) == 0);
+        int32_t rc = copy_once(m, i % 3 == 0 ? "stall" : "film.ts", 200);
+        rc = rc == 0 ? copy_all(m, info) : rc;
+        CHECK(rc == 0 || rc == PION_FFMPEG_E_NET_TIMEOUT || rc == PION_FFMPEG_E_OUTLET_CLOSED);
+        pthread_join(t, NULL);
+        EQ(pion_ffmpeg_remux_close(m), 0);
+    }
+    int after = before + 1;
+    for (int i = 0; i < 300 && (after = open_files()) > before; i++) {
+        sleep_ms(10);
+    }
+    CHECK(after <= before);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     unsetenv("http_proxy");
@@ -1341,6 +2154,15 @@ int main(void) {
     CHECK(g_film_len > 0);
     g_film = film;
     EQ(pion_ffmpeg_writer_close(w), 0);
+    w = write_file(NULL, NAMES("flv\0\0flv\0\0g=12\nsc_threshold=1000000000\0aac\0"));
+    if (w > 0) {
+        put_film(w);
+        g_flv_len = pion_ffmpeg_writer_take(w, &g_flv);
+        CHECK(g_flv_len > 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+    } else {
+        printf("skipped: copies of FLV, not in this build\n");
+    }
     int fd = listen_at(&g_port);
     pthread_t t;
     CHECK(pthread_create(&t, NULL, accept_all, &fd) == 0);
@@ -1364,9 +2186,25 @@ int main(void) {
     RUN(test_races);
     RUN(test_rtsp_push);
     RUN(test_tls);
+    RUN(test_copies);
+    RUN(test_copy_breaks);
+    RUN(test_copy_ends_waiting);
+    RUN(test_copy_left);
+    RUN(test_copy_pictures_late);
+    RUN(test_copy_refused);
+    RUN(test_copy_flac);
+    RUN(test_copy_about);
+    RUN(test_copy_extras);
+    RUN(test_copy_bare);
+    RUN(test_copy_half);
+    RUN(test_copy_quiet);
+    RUN(test_copy_odd);
+    RUN(test_copy_races);
     atomic_store(&g_stop, 1);
     pthread_join(t, NULL);
     pion_ffmpeg_free(g_film);
+    pion_ffmpeg_free(g_flv);
+    free(g_file.data);
     CHECK(rmdir(g_dir) == 0);
     return 0;
 }

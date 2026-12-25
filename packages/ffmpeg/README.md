@@ -47,6 +47,8 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Have the output while it is still being encoded, to send it straight to a web page, for one | [`Writer::open_outlet`](#output-while-it-is-made-outlet-writeropen_outlet) |
 | Read a network camera or a live stream, send a live broadcast | `Reader::open_url`, `Writer::open_url` |
 | Record from a camera, a microphone or the screen | [`ffmpeg_devices`](../ffmpeg_devices) (Linux, Windows) |
+| Record a camera or a live stream, or hand it on to a web page, without encoding | [`Remuxer::open_url`](#copying-what-an-address-gives-remuxeropen_url) |
+| Send a film on in another container while it is being copied | [`Remuxer::create_outlet`](#output-while-it-is-made-outlet-writeropen_outlet) |
 | Read a file from the network | Its address is your own: `Reader::open_url`. It came from other people: `Feed`, for which the program fetches the data |
 | Read what is no local file for another reason | `Feed` (the size is known, any part can be asked for) or `Parts` (from the first byte to the last): the program fetches the data |
 
@@ -317,11 +319,27 @@ let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(vide
 let live = ffmpeg::Writer::open_url("rtmps://live.example.com/app/key", config)?
 ```
 
+To record a camera, copy it; nothing is decoded:
+
+```pion
+let m = ffmpeg::Remuxer::open_url("rtsp://192.168.1.20/stream", ffmpeg::CopyTo::File("today.mp4"))?
+while is_recording() { // yours
+  match m.step() {
+    Ok(p) if !p.done => ()
+    _ => break // the camera is gone
+  }
+}
+m.stop()? // what came by then becomes a whole film
+while !m.step()?.done {
+}
+m.close()?
+```
+
 `ffmpeg::network(..)` sets which protocols it may use, how long it waits, the options of the protocol and a `Cancel`. Which way to take depends on who gave the address:
 
 | The address comes from | Take |
 | --- | --- |
-| Your own program or its settings: a camera, your streaming server | `Reader::open_url`, `Writer::open_url` |
+| Your own program or its settings: a camera, your streaming server | `Reader::open_url`, `Writer::open_url`, `Remuxer::open_url` |
 | Other people: a link that somebody pasted | A `Feed` for a file, [`ffmpeg_stream`](../ffmpeg_stream) for HLS and DASH: the program connects, so it can check whom it asks |
 
 What is no local file and not to be left to FFmpeg is read through a `Feed`: one thread fetches the ranges that the reader asks for, so a picture from the middle of a film takes a few hundred kilobytes, not the film.
@@ -462,14 +480,14 @@ for m in burnt.missing_text()? {
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
 - **Hardware encoders**: `h264_videotoolbox`, `h264_mf` and the like take pictures as any encoder does. One that only takes pictures in the device's memory (`h264_vaapi`) gets them copied there, on the system's default device; without such a device `Writer::create` fails. `h264_nvenc` and `hevc_nvenc` (8 and 10 bits) were tested on a Tesla T4. Encoding through VAAPI has not been tried on a real device yet.
 - **Hardware decoding**: `hardware: ffmpeg::Hardware::Auto` in `ReadOptions` gives the pictures to VideoToolbox, VAAPI, Direct3D 11 or CUDA where there is such a device and FFmpeg can use it for the stream, and to FFmpeg's own decoder otherwise; `Reader::uses_hardware` tells which it was. When the device fails in the middle of a film, FFmpeg's own decoder goes on from the last keyframe, for the rest of the film; no picture is missing or comes twice, but the next one takes as long as decoding from that keyframe. For this the reader keeps the packets since that keyframe, at most 64 MiB; with more between two keyframes `Reader::read_frame` fails with the device's error. Tested with VideoToolbox and with CUDA (a Tesla T4, FFmpeg 6.1). From the T4, H.264, VP9 and HEVC with 8 and 10 bits were the pictures of FFmpeg's own decoder to the last bit, and those of MPEG-2 and Motion JPEG up to 11 of 255 off in single dots. Its failures were real ones there, made in the middle of the film, and pretended ones with VideoToolbox. VAAPI and Direct3D 11 have not been tried on a real device. It is off by default: what it saves is the processor's work, more than time. On an Apple M5 Max that was busy with other things, 10 s of 3840 x 2160 at 30 pictures a second to RGBA took 0.9 s of processor time instead of 8.0 for H.264, and 12.9 instead of 26.2 for 10-bit HEVC, but H.264 was not done any sooner. Pictures come back into ordinary memory, since frames are `Bytes`. On Android nothing changes: MediaCodec is not one of these.
-- **Network** (`open_url`): nothing but these two calls connects to anyone, and they use only the protocols of one list, also where a playlist, a redirect or `tee` leads. Without a list the address decides: `https` for one never leads to `http`.
+- **Network** (`open_url`): nothing but these calls of `Reader`, `Writer` and `Remuxer` connects to anyone, and they use only the protocols of one list, also where a playlist, a redirect or `tee` leads. Without a list the address decides: `https` for one never leads to `http`.
   - Each call that waits gives up after `timeout_ms` (10 s unless given, 0 = never) with `NET_TIMEOUT`. `Cancel` ends the opening from another thread, `close` everything later.
   - A connection that broke is an error of the call that found out and of all later ones, never the end of the film. Two protocols do not tell the end from a break: a reader that listens for RTMP gets `Other(-5)` when the sender is done, and SRT gives an error too. The last pictures may be missing then, and what a writer sent just before `close` may be lost with SRT and UDP.
   - A server that says "redirect" is followed within the list. Before FFmpeg 8.1 one from `https` to `http` is refused only once the `http` address has been asked.
   - A writer to `tee` fails with `OUTPUT_FAILED` when one of its outputs does, at the start or in the middle, and the message says which and why. Write `[onfail=ignore]` before one that may fail: the others go on, also when it only got stuck, once `timeout_ms` is over. When all have failed the writer fails too.
   - Errors, and what FFmpeg logs during such a call, name an address by its host alone: no password, no stream key.
   - What the linked FFmpeg speaks depends on its build: `has_protocol("srt")`. The builds of `bundled/` have none of it: `NET_NO_PROTOCOL` names what is missing.
-  - Not in the browser. `Remuxer` takes files only.
+  - Not in the browser.
 - **Feed**: here FFmpeg connects to nobody, so whom to ask stays the program's own decision. A playlist in a feed is refused as it is from memory: [`ffmpeg_stream`](../ffmpeg_stream) plays HLS and DASH in the same way. The size has to be known. `Reader::open_feed`, `read_frame` and `seek` wait for the serving thread: never call them on that thread, nor on one that must not wait. When the thread is gone or stuck, they fail with `FEED_TIMEOUT` once nothing they asked for came for `timeout_ms` (30 s unless given; any wanted byte starts that time again); after `Feed::fail` at once with `FEED_FAILED`. What fails so is never taken for the end of the film, and the reader stays failed. Not in the browser.
 - **Parts**: for an input that comes from the first byte to the last and whose size nobody knows, as the segments of a stream one behind the other: `Parts::give` takes the pieces, `Reader::open_parts` reads them (MPEG-TS, fragmented MP4, ADTS, MP3, and with `input` data without a header). It never waits, so look at `Parts::waiting` to keep the memory within bounds; the `Bell` rings when a piece is used up. `seek` only goes forward there, and `info` knows no duration. `ffmpeg_stream` is made of these.
 - **Not there**: the text of subtitles that are pictures (PGS, DVD, DVB), since nothing here recognizes characters. They can be [drawn into the film and read as pictures](#subtitles-that-are-pictures-subtitlereader), and copied as they are.
@@ -488,6 +506,16 @@ for m in burnt.missing_text()? {
 - **Hidden beginnings**: pictures that an MP4 edit list hides stay hidden when the output is MP4 or MOV and they come first. Elsewhere they are shown, and `starts` is below 0 for such a clip. That is so for a film of several edits too: what lies between them is copied and shown, since only the beginning can be hidden. Decode and encode such a film to have exactly what players show.
 - **Refused**: raw H.264 and AVI with B-frames, whose packets have no times (`COPY_NO_TIMES`); part of a FLAC stream in a `.flac` file, whose frames are numbered (`COPY_CONTAINER`: use `.mka` or `.mp4`); a file whose streams lie so far apart that more than 64 MiB would have to wait in memory for the end of the picture (`Limit`; the file itself may be fine).
 - **Index of an MP4**: at the end, as FFmpeg does by default, so a web page has to ask for the end of the file before it can play. `index_first` puts it at the beginning: the file is then written twice, the second time in the last `step`, which can take as long as copying it (a `close` stops that too). MP4 and MOV only (`COPY_MP4_ONLY`).
+
+### Copying what an address gives (`Remuxer::open_url`)
+
+- **One input**, asked once and read as it comes: no joining, no `Clip` and no `Track`. It goes to a file or into an `Outlet` (`CopyTo`). What holds for `Reader::open_url` holds here: whose addresses to trust, `network`, the errors.
+- **Start**: a stream that is under way starts with the first keyframe that comes, at time 0; pictures before it are left out, and sound that came more than 2 s before it. What a server gives from its beginning keeps that. `starts` is empty.
+- **End**: a camera has none. `Remuxer::stop` ends the copy from any thread, also while a `step` waits for the other side; the steps after it write the rest, and the last is `done`. Stopped before the first picture was copied (of sound alone: before any), `step` fails with `COPY_EMPTY`. `close` in place of `stop` removes the file.
+- **A connection that breaks**, or brings nothing for `timeout_ms`, fails the `step`, and no later one goes on. What was copied until then is not lost: call `stop`, then `step` until `done`. So a recording is lost only by `close`, or when the process ends: MP4 has its index at the end, while a Matroska or MPEG-TS file plays as far as it goes, but lies there as `.part`.
+- **The end or a break?** A server that says how long the film is ends it with `done`. With HTTP that does not say so, with SRT and with an RTMP sender nobody can tell the two apart, so it is an error there: `stop` keeps the film.
+- **Chapters** of a film that a server gives are copied. Of a copy that was stopped early, MP4 and MOV get those that were reached; Matroska has them all, since it writes them first.
+- **`dispositions`, `attachments`, `bsf`, `options` and `metadata`** work as for files. A timecode stays as the server says it, also where the copy starts later than the film: the output begins before that keyframe is known.
 
 ### Changing packets while copying (`bsf`)
 
@@ -603,7 +631,7 @@ let row = ffmpeg::Reader::open("shot%04d.png", ffmpeg::ReadOptions::{ ..ffmpeg::
 - **Data that is not whole** is an error, `INPUT_CUT`, where FFmpeg makes a short packet of the rest: of a file, bytes or a `Feed`, whose length is known, when it is opened; of `Parts` or a pipe only at the end, behind all pictures and samples that are whole.
 - **Every option is checked before anything is opened**: one that no format has, that this format does not have, that is there twice or cannot have that value is `INPUT_OPTION`; a format this FFmpeg does not have, or that cannot read from this source, `INPUT_FORMAT`. All are `Other`, and `message()` names the option.
 - **Numbered pictures** go from the first number, which has to be within `start_number` and the four behind it (`start_number_range`), up to the next one that is missing: a gap in the row is its end. A picture that is there when the row is counted and gone when its turn comes is an error. No `glob`, and no times by the date of the files (`ts_from_file`).
-- **With `Reader::open_url`** each option has one place: what is about the data goes into `input`, what is about the connection into `network(options=..)`, which are the options of the protocol, those of RTSP, and how a playlist is fetched (`http_persistent`, `allowed_extensions`). In the wrong place it is an error that names the right one, and what is refused below is refused there too. The formats `rtsp`, `rtp` and `sdp` come from the address, never from `input`.
+- **With `open_url` of `Reader` and `Remuxer`** each option has one place: what is about the data goes into `input`, what is about the connection into `network(options=..)`, which are the options of the protocol, those of RTSP, and how a playlist is fetched (`http_persistent`, `allowed_extensions`). In the wrong place it is an error that names the right one, and what is refused below is refused there too. The formats `rtsp`, `rtp` and `sdp` come from the address, never from `input`.
 - `keyframes`, `keyframe_before` and `read_subtitles` take no `input`.
 
 What is refused (`INPUT_REFUSED`; `message()` says why and what to do instead). The options of every demuxer in FFmpeg 5.1 to 9.1 were read in its source; one that is new, or that a build added, is refused until somebody has looked at it.
@@ -611,7 +639,7 @@ What is refused (`INPUT_REFUSED`; `message()` says why and what to do instead). 
 | | |
 | --- | --- |
 | Open other files, or say which may be opened: `enable_drefs`, `use_absolute_path`, `safe`, `sub_name`, `assetmaps`, `seg_format_options`, `allowed_extensions`, `extension_picky`, ... | Put the files where the format looks for them |
-| Connect, or say how: `rtsp_transport`, `rtsp_flags`, `http_persistent`, `user_agent`, `timeout`, `listen_timeout`, `cert_file`, ... and the formats `rtsp`, `rtp`, `sdp` | `Reader::open_url` |
+| Connect, or say how: `rtsp_transport`, `rtsp_flags`, `http_persistent`, `user_agent`, `timeout`, `listen_timeout`, `cert_file`, ... and the formats `rtsp`, `rtp`, `sdp` | `Reader::open_url`, `Remuxer::open_url` |
 | What the package decides: `protocol_whitelist`, `format_whitelist`, `codec_whitelist`, `avioflags`, `seek2any` | |
 | Devices, `lavfi`, `dvdvideo`, `vapoursynth` and others that open their input themselves | |
 
@@ -695,15 +723,16 @@ match outlet.next()? {
 - **With `aio`**: encode on a thread of its own (`concurrent`), never in a task of `Fibers`. There all tasks share a thread, and a writer that waits stops the one that takes from it, until `timeout_ms` is over.
 - **The end**: `finish` says that everything is in the outlet, not that it was taken. Only `End` means a whole film. A writer that failed, was closed before `finish` or could not even be opened ends the outlet with `Other(OUTLET_BROKEN)`, behind the pieces that were made. Hand that on to the viewer, as the example does by leaving out the last chunk of HTTP.
 - **Either side may leave** at any time: `Outlet::close` ends the wait of the writer, and that of a `next` on another thread (`Other(OUTLET_CLOSED)` for both; calls of `next` after it are `BadHandle`). `Writer::close` ends that of `next` as well (`Other(OUTLET_BROKEN)`). An outlet takes one writer, once.
-- In MP4 with AAC the first picture is shown some 20 ms longer, by which the sound begins earlier. `movflags=+delay_moov` avoids that, and the header then comes with the first fragment.
+- In MP4 with AAC the first picture is shown some 20 ms longer, by which the sound begins earlier. In a copy whose sound begins later than the pictures, or the other way round, the first packet of the later one lies at time 0, and all after it where they belong. `movflags=+delay_moov` avoids both, and the header then comes with the first fragment.
 - A cover goes into Matroska only: in fragments of MP4 FFmpeg would leave it out without a word, so it is `Other(COPY_CONTAINER)`. With subtitles all of it comes about a second later, and in MP4 with AC-3, E-AC-3 or TrueHD beside them nothing before the first cue.
 - Tags, `dispositions` and `attachments` go in as into a file; attachments are part of the `Header`, so everybody who comes gets them.
-- Only `Writer` can do this so far, `Remuxer` cannot. Not in the browser.
+- **Copies too**: `Remuxer::create_outlet` for files, `Remuxer::open_url` with `CopyTo::Outlet` for an address. All of the above holds for them, with `step` as the call that waits and is refused, and `close` before `done` as what breaks the outlet. `Outlet::close` also ends a `step` that waits for the server, at once and with `Other(OUTLET_CLOSED)`: a viewer who leaves keeps no thread until `timeout_ms`. A copy cannot choose where keyframes lie, so a fragment of MP4 is as long as the film has it; `options=[("movflags", "+frag_every_frame")]` gives each picture at once.
+- Not in the browser.
 
 ## Safety
 
 - Handles are private, checked by generation and closed by draining: a call after `close`, on any thread, is `BadHandle`. Calls on one handle run one at a time; different handles run in parallel.
-- A path is only ever a local file, never a URL; so is that of a writer, with everything its format opens. A file that names others (a playlist) can reach local files only, and one opened from bytes can reach nothing. FFmpeg connects in `Reader::open_url` and `Writer::open_url` alone.
+- A path is only ever a local file, never a URL; so is that of a writer, with everything its format opens. A file that names others (a playlist) can reach local files only, and one opened from bytes can reach nothing. FFmpeg connects in `Reader::open_url`, `Writer::open_url` and `Remuxer::open_url` alone.
 - The list of `open_url` says which protocols, not whom: an address from a stranger, or a playlist behind it, can still lead to a machine in your own network. Take a `Feed` or `ffmpeg_stream` for those, as `examples/remote` and `examples/play` do. The system's look-up of a name cannot be interrupted: `timeout_ms`, `Cancel` and `close` take effect after it.
 - Certificates are checked, and that they are for this server. An FFmpeg before 8.0 built with OpenSSL cannot do that, nor can any before 8.0 for `rtsps`: there `open_url` fails with `NET_UNVERIFIED`: this FFmpeg cannot check, which says nothing against the server. `options=[("tls_verify", "0")]` connects all the same, without knowing to whom. One built with mbedTLS needs `("ca_file", path)`, a file of the authorities that you trust.
 - With an FFmpeg before 8.0 a DASH manifest at an address needs all of `protocols=["file", "http", "https", "tls", "tcp"]` and `("tls_verify", "0")`, else it is `NET_UNGUARDED`: those versions do not hold what it names to anything less. `ffmpeg_stream` has no such trouble.
@@ -740,6 +769,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.20.0 | `Remuxer` left out pictures without a word where the clock of an MPEG-TS file was set back by less than a second, to before the clip began, between two keyframes: all of them up to the next keyframe | They are all there. Files whose clock only goes forward are copied as before | Nothing |
 | 0.19.0 | Copying from Matroska into Matroska left the attached files (fonts) out | They go along with `Streams::All`, so the new file is larger by them, and has more streams | Nothing. Without them: `Streams::Only` with the streams wanted |
 | 0.19.0 | A clip that begins later than its file kept the timecode of the file's beginning | It has the timecode of its own first picture | Nothing, unless a program moved it on itself |
 | 0.16.0 | `Writer` marked H.265 in MP4 and MOV, and in the MP4 pieces of HLS, DASH and segments, as `hev1`, which iPhones and QuickTime refuse to play | It is `hvc1`, as from `Remuxer` before. Only an encoder that does not put its parameter sets in the header (VPS, SPS, PPS) still gives `hev1`. Parameter sets that change on the way in a copied stream (MPEG-TS) stay in its pictures, also under `hvc1` | Nothing. `ffmpeg -i old.mp4 -c copy -tag:v hvc1 new.mp4` mends files made before |

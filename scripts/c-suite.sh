@@ -360,8 +360,9 @@ ffmpeg_beside() { # net|device flags...
     $runner "${bin}_$unit"
 }
 
-# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. The tests take the compiler longest,
-# so the other files are compiled beside them.
+# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. The largest file of tests is not
+# optimized: that takes the compiler three to five times as long and makes the tests no faster, since the time goes into
+# FFmpeg. The bridge under test is, always.
 ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   runner=""
   if [ "$variant" = tsan ]; then runner=$TSAN_RUN; fi
@@ -369,7 +370,7 @@ ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
     ffmpeg_compile pion_ffmpeg_device_test "$@"; } &
   others=$!
   compiled=0
-  ffmpeg_compile pion_ffmpeg_test "$@" || compiled=1
+  ffmpeg_compile pion_ffmpeg_test "$@" -O0 || compiled=1
   wait "$others" || compiled=1
   cat "$bin".pion_ffmpeg*.log >"$log"
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose

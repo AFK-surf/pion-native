@@ -1,0 +1,156 @@
+///| Multi-threaded end-to-end check of `Feed` (tests have no `World`, so this runs as a program): a film that one thread
+///| serves in small pieces reads as the file does, also after seeks; one whose thread leaves, one that says it failed
+///| and one that is closed end their reader in time and with the right code.
+///|
+///|   pionc run packages/ffmpeg/e2e/threads
+
+import "ffmpeg"
+
+let WIDTH : Int = 64
+let HEIGHT : Int = 48
+let TIMEOUT_MS : Int = 300
+
+fn ok[T](r : Result[T, ffmpeg::FfmpegError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn make_film() -> Bytes {
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(WIDTH, HEIGHT, 25), encoder: "ffv1" }
+  let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "matroska", video: Some(video) }
+  let w = ok(ffmpeg::Writer::open_memory(config), "open_memory")
+  let picture = Bytes::new(WIDTH * HEIGHT * 4)
+  let mut seed = 7L
+  for _ in 0..<100 {
+    for i in 0..<picture.length() {
+      picture[i] = if i % 4 == 3 {
+        255.to_byte()
+      } else {
+        seed = (seed * 1103515245L + 12345L) & 2147483647L // noise, which stays large
+        (seed >> 16).to_int().to_byte()
+      }
+    }
+    ok(w.write_video(picture), "write_video")
+  }
+  let film = ok(w.finish_bytes(), "finish_bytes")
+  ok(w.close(), "close")
+  film
+}
+
+/// Serves `film` until the feed is over, or until `most` bytes are out: then it leaves, or fails the feed.
+fn serve(feed : ffmpeg::Feed, film : ImmBytes, most : Int, fails : Bool) -> Unit {
+  let mut sent = 0
+  while true {
+    let range = match feed.next() {
+      Some(r) => r
+      None => return
+    }
+    let mut at = range.offset.to_int()
+    let end = at + range.length.to_int()
+    while at < end {
+      let n = (end - at).min(5000)
+      if sent + n > most {
+        if fails {
+          ok(feed.fail(), "fail")
+        }
+        return
+      }
+      let piece = Bytes::new(n)
+      for i in 0..<n {
+        piece[i] = film[at + i]
+      }
+      if !feed.give(at.to_int64(), piece).unwrap_or(false) {
+        break
+      }
+      sent = sent + n
+      at = at + n
+    }
+  }
+}
+
+fn same_frames(a : ffmpeg::Reader, b : ffmpeg::Reader, most : Int) -> Int {
+  for n in 0..<most {
+    match (ok(a.read_frame(), "read"), ok(b.read_frame(), "read the feed")) {
+      (Some(Video(x)), Some(Video(y))) => {
+        if x.pts_us != y.pts_us || x.rgba != y.rgba {
+          panic("picture \{n} differs")
+        }
+      }
+      (None, None) => return n
+      _ => panic("one ends before the other, at picture \{n}")
+    }
+  }
+  most
+}
+
+fn code_after(r : ffmpeg::Reader) -> Int {
+  while true {
+    match r.read_frame() {
+      Ok(Some(_)) => ()
+      Ok(None) => return 0
+      Err(e) => return e.status()
+    }
+  }
+  0
+}
+
+pub fn main(world : World) -> Int {
+  let film = make_film()
+  let sent = film.to_imm()
+  let size = sent.length().to_int64()
+  if sent.length() < 400000 {
+    panic("the film is too small to say anything: \{sent.length()}")
+  }
+  let options = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), audio: false }
+
+  let feed = ok(ffmpeg::Feed::new(size), "Feed::new")
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { serve(feed, sent, 2147483647, false) })
+    let there = ok(ffmpeg::Reader::open_bytes(film, options), "open_bytes")
+    let fed = ok(ffmpeg::Reader::open_feed(feed, options), "open_feed")
+    if same_frames(there, fed, 1000) != 100 {
+      panic("not all pictures")
+    }
+    for at in [3000000L, 0L, 1700000L] {
+      ok(there.seek(at), "seek")
+      ok(fed.seek(at), "seek in the feed")
+      let _ = same_frames(there, fed, 10)
+    }
+    ok(there.close(), "close")
+    ok(fed.close(), "close") // ends `serve`, or this program never does
+  })
+  ok(feed.close(), "close the feed")
+
+  // Half of it, then nothing any more, a failure, or a close.
+  for case in 0..<3 {
+    let broken = ok(ffmpeg::Feed::new(size, timeout_ms=if case == 0 { TIMEOUT_MS } else { 60000 }), "Feed::new")
+    let since = clock_now_ms(world)
+    let code = AtomicInt::new(0)
+    scope(world, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        serve(broken, sent, sent.length() / 2, case == 1)
+        if case == 2 {
+          ok(broken.close(), "close the feed")
+        }
+      })
+      let r = ok(ffmpeg::Reader::open_feed(broken, options), "open_feed")
+      code.store(code_after(r))
+      if r.seek(0L).is_ok() {
+        panic("it goes on after it failed")
+      }
+      ok(r.close(), "close")
+    })
+    let want = [ffmpeg::FEED_TIMEOUT, ffmpeg::FEED_FAILED, ffmpeg::FEED_CLOSED][case]
+    if code.load() != want {
+      panic("case \{case}: \{code.load()}, not \{want}")
+    }
+    if clock_now_ms(world) - since > 30000L {
+      panic("case \{case} took too long")
+    }
+    let _ = broken.close()
+  }
+  io_println(world, "ffmpeg e2e/threads: ok")
+  0
+}

@@ -36,6 +36,11 @@ extern "C" {
 #define PION_FFMPEG_E_BAD_COVER   (-10011) // the cover is no JPEG or PNG picture
 #define PION_FFMPEG_E_VERSION     (-10010) // a library has another major version than the headers; strerror names it
 
+// A reader's feed. Once its reader got one of these, every later call on the reader answers it too.
+#define PION_FFMPEG_E_FEED_TIMEOUT (-10051) // nobody gave a byte for the feed's timeout while the reader waited
+#define PION_FFMPEG_E_FEED_FAILED  (-10052) // `feed_fail` was called
+#define PION_FFMPEG_E_FEED_CLOSED  (-10053) // the feed was closed, or had been over before, while something was needed
+
 // Filter graphs.
 #define PION_FFMPEG_E_FILTER_REFUSED (-10020) // a filter or an option that reaches outside the graph
 #define PION_FFMPEG_E_NO_FILTER      (-10021) // this FFmpeg build has no such filter
@@ -95,6 +100,26 @@ void pion_ffmpeg_free(void *p);
 // `data` (no protocol at all). Returns a handle or a negative status.
 int64_t pion_ffmpeg_reader_open(const char *path, int64_t path_len, const int64_t *cfg);
 int64_t pion_ffmpeg_reader_open_bytes(const uint8_t *data, int64_t len, const int64_t *cfg);
+
+// A feed: an input of `size` bytes that the caller fetches from wherever it is, in the ranges its one reader asks
+// for. The bridge opens no connection of its own. The reader's calls (`open_feed`, `next`, `seek`) wait for what
+// they need, so another thread has to serve the feed, from before `open_feed` until `feed_next` answers 0. No wait
+// goes on for more than `timeout_ms` (1 or more) without a byte that was wanted: then the feed is over, whatever
+// became of the serving thread. Not in the browser build, where nothing can wait.
+int64_t pion_ffmpeg_feed_new(int64_t size, int32_t timeout_ms);
+// Waits until something is wanted: 1 with range[0] = the offset and range[1] = the length (> 0) of what is
+// missing now, 0 once the feed is over (its reader or itself closed, failed or timed out). What was not given
+// is answered again.
+int32_t pion_ffmpeg_feed_next(int64_t h, int64_t *range);
+// Bytes of the input from `offset` on, any number at a time. 1 when some of them were wanted, 0 when they were
+// not (the reader went elsewhere, has enough for now, or the feed is over): stop there and ask `feed_next`.
+int32_t pion_ffmpeg_feed_give(int64_t h, int64_t offset, const uint8_t *data, int64_t len);
+// The rest cannot be had: the reader gets PION_FFMPEG_E_FEED_FAILED at once. Idempotent; the first reason stays.
+int32_t pion_ffmpeg_feed_fail(int64_t h);
+// Ends every wait on it, here and in its reader.
+int32_t pion_ffmpeg_feed_close(int64_t h);
+// As `reader_open`. A feed takes one reader ever (PION_FFMPEG_E_BAD_ARG for a second one); closing that ends it.
+int64_t pion_ffmpeg_reader_open_feed(int64_t feed, const int64_t *cfg);
 int32_t pion_ffmpeg_reader_close(int64_t h);
 
 // info[4]: duration (us) or UNKNOWN, bit rate (0 = unknown), selected video stream or -1, selected

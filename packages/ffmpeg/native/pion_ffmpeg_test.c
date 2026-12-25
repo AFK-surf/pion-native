@@ -1906,6 +1906,302 @@ static void test_race(void) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Feeds
+// ---------------------------------------------------------------------------------------------
+
+// Who serves a feed: `data`, or with none the endless sound of `wave_at`.
+typedef struct server {
+    int64_t feed;
+    const uint8_t *data;
+    int64_t len;
+    int64_t piece;     // bytes at a time
+    int64_t stop;      // after that many bytes it does `then`; -1 = never
+    int then;          // 0: it leaves without a word, 1: `feed_fail`, 2: it stays, but gives no more
+    int64_t sent, last_offset;
+    int ranges, over;
+} server_t;
+
+enum { WAVE_HEAD = 44 };
+static uint8_t wave_at(int64_t i, int64_t len) {
+    static const uint8_t head[WAVE_HEAD] = "RIFF\0\0\0\0WAVEfmt \x10\0\0\0\1\0\2\0\x80\xbb\0\0\0\xee\2\0\4\0\x10\0data";
+    if (i >= WAVE_HEAD) {
+        return (uint8_t)(((uint64_t)(i - WAVE_HEAD) * 2654435761u) >> 13);
+    }
+    int64_t size = i >= 40 ? len - WAVE_HEAD : len - 8;
+    int part = (i >= 4 && i < 8) ? (int)i - 4 : i >= 40 ? (int)i - 40 : -1;
+    return part < 0 ? head[i] : (uint8_t)(size >> (8 * part));
+}
+
+static void *serve(void *arg) {
+    server_t *v = arg;
+    uint8_t *piece = malloc((size_t)v->piece);
+    CHECK(piece != NULL);
+    int64_t range[2];
+    int rc = 0;
+    while ((rc = pion_ffmpeg_feed_next(v->feed, range)) == 1) {
+        CHECK(range[0] >= 0 && range[1] > 0 && range[1] <= 2 << 20 && range[0] + range[1] <= v->len);
+        v->ranges++;
+        v->last_offset = range[0];
+        for (int64_t from = range[0]; from < range[0] + range[1];) {
+            // Up to the end of the input, as a server does that was asked without an end.
+            int64_t n = v->len - from < v->piece ? v->len - from : v->piece;
+            if (v->stop >= 0 && v->sent + n > v->stop) {
+                if (v->then == 1) {
+                    EQ(pion_ffmpeg_feed_fail(v->feed), 0);
+                }
+                while (v->then == 2 && (rc = pion_ffmpeg_feed_next(v->feed, range)) == 1) {
+                    sleep_ms(1);
+                }
+                free(piece);
+                return NULL;
+            }
+            for (int64_t i = 0; i < n; i++) {
+                piece[i] = v->data != NULL ? v->data[from + i] : wave_at(from + i, v->len);
+            }
+            rc = pion_ffmpeg_feed_give(v->feed, from, piece, n);
+            if (rc != 1) {
+                CHECK(rc == 0 || rc == PION_FFMPEG_E_BAD_HANDLE);
+                break;
+            }
+            v->sent += n;
+            from += n;
+        }
+    }
+    CHECK(rc == 0 || rc == PION_FFMPEG_E_BAD_HANDLE);
+    v->over = 1;
+    free(piece);
+    return NULL;
+}
+
+static void server(const uint8_t *data, int64_t len, int64_t piece, int32_t timeout_ms, pthread_t *t, server_t *v) {
+    *v = (server_t){pion_ffmpeg_feed_new(len, timeout_ms), data, len, piece, -1, 0, 0, 0, 0, 0};
+    CHECK(v->feed > 0);
+    if (t != NULL) {
+        CHECK(pthread_create(t, NULL, serve, v) == 0);
+    }
+}
+
+// Both readers give the same, up to `most` frames.
+static void expect_same(int64_t a, int64_t b, int most) {
+    for (int i = 0; i < most; i++) {
+        int64_t ia[9], ib[9];
+        uint8_t *oa = NULL, *ob = NULL;
+        int64_t n = pion_ffmpeg_reader_next(a, &oa, ia);
+        EQ(pion_ffmpeg_reader_next(b, &ob, ib), n);
+        CHECK(n >= 0 && memcmp(ia, ib, sizeof(ia)) == 0 && (n == 0 || memcmp(oa, ob, (size_t)n) == 0));
+        pion_ffmpeg_free(oa);
+        pion_ffmpeg_free(ob);
+        if (n == 0) {
+            return;
+        }
+    }
+}
+
+static int64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+static void *close_feed(void *arg) {
+    sleep_ms(20);
+    EQ(pion_ffmpeg_feed_close(*(int64_t *)arg), 0);
+    return NULL;
+}
+
+static void *close_reader(void *arg) {
+    sleep_ms(20);
+    EQ(pion_ffmpeg_reader_close(*(int64_t *)arg), 0);
+    return NULL;
+}
+
+static void test_feed(void) {
+    char path[512], other[1200];
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
+    int64_t info[15], range[2];
+    uint8_t *out = NULL;
+    server_t v;
+    pthread_t t, u;
+
+    // The same as from memory, whatever the pieces and wherever the index is, and after any seek.
+    static const char *const files[] = {"a.mkv", "b.mp4", "c.ts"};
+    static const int64_t pieces[] = {977, 65536, 1 << 20};
+    for (int i = 0; i < 9; i++) {
+        int64_t len = 0;
+        uint8_t *data = slurp(at(path, files[i / 3]), &len);
+        int64_t r = pion_ffmpeg_reader_open_bytes(data, len, cfg);
+        server(data, len, pieces[i % 3], 60000, &t, &v);
+        int64_t f = pion_ffmpeg_reader_open_feed(v.feed, cfg);
+        CHECK(r > 0);
+        if (f <= 0) {
+            EQ(f, 1);
+        }
+        EQ(pion_ffmpeg_reader_open_feed(v.feed, cfg), PION_FFMPEG_E_BAD_ARG); // it has its reader
+        expect_same(r, f, 1000);
+        static const int64_t to[] = {1300000, 0, 1900000, 640000};
+        for (int k = 0; k < 4; k++) {
+            EQ(pion_ffmpeg_reader_seek(r, to[k]), 0);
+            EQ(pion_ffmpeg_reader_seek(f, to[k]), 0);
+            expect_same(r, f, k == 3 ? 1000 : 5);
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(pion_ffmpeg_reader_close(f), 0);
+        pthread_join(t, NULL); // told that it is over
+        EQ(v.over, 1);
+        CHECK(v.sent <= len + 1024 * 1024 * 2); // all of it fits in the cache: nothing twice, but what came unasked
+        EQ(pion_ffmpeg_feed_next(v.feed, range), 0);
+        EQ(pion_ffmpeg_feed_close(v.feed), 0);
+        EQ(pion_ffmpeg_feed_next(v.feed, range), PION_FFMPEG_E_BAD_HANDLE);
+        EQ(pion_ffmpeg_feed_close(v.feed), PION_FFMPEG_E_BAD_HANDLE);
+        free(data);
+    }
+
+    // More than the cache holds, there and back; and only what is needed of it.
+    const int64_t LONG = (20 << 20) + WAVE_HEAD;
+    int64_t sound_only[PION_FFMPEG_RCFG_CELLS] = {0, 1, 0, 0, 0, 0, 1};
+    server(NULL, LONG, 65536, 60000, &t, &v);
+    int64_t r = pion_ffmpeg_reader_open_feed(v.feed, sound_only);
+    CHECK(r > 0);
+    for (int round = 0; round < 2; round++) {
+        int64_t pos = WAVE_HEAD, n = 0;
+        while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+            for (int64_t i = 0; i < n; i += 97) {
+                EQ(out[i], wave_at(pos + i, LONG));
+            }
+            pos += n;
+            pion_ffmpeg_free(out);
+        }
+        EQ(n, 0);
+        EQ(pos, LONG);
+        EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+    }
+    CHECK(v.ranges < 40); // long ones, once it goes on and on
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    pthread_join(t, NULL);
+    EQ(pion_ffmpeg_feed_close(v.feed), 0);
+    server(NULL, LONG, 4096, 60000, &t, &v);
+    r = pion_ffmpeg_reader_open_feed(v.feed, sound_only);
+    CHECK(r > 0);
+    EQ(pion_ffmpeg_reader_seek(r, 100000000), 0);
+    CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+    CHECK(info[1] <= 100000000 && info[1] + info[2] > 100000000);
+    pion_ffmpeg_free(out);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    pthread_join(t, NULL);
+    CHECK(v.sent < 3 << 20); // 1 MiB, and as much again when what is asked for ahead comes before the close
+    EQ(pion_ffmpeg_feed_close(v.feed), 0);
+
+    // Who serves it leaves, stays without giving, or says that it failed: in the middle, or before anything came.
+    // The reader never waits longer than the timeout, never takes it for the end, and stays failed.
+    static const int32_t why[] = {PION_FFMPEG_E_FEED_TIMEOUT, PION_FFMPEG_E_FEED_FAILED, PION_FFMPEG_E_FEED_TIMEOUT};
+    for (int i = 0; i < 6; i++) {
+        server(NULL, LONG, 65536, i % 3 == 1 ? 60000 : 150, NULL, &v);
+        v.stop = i < 3 ? 1 << 20 : 0;
+        v.then = i % 3;
+        CHECK(pthread_create(&t, NULL, serve, &v) == 0);
+        int64_t since = now_ms();
+        r = pion_ffmpeg_reader_open_feed(v.feed, sound_only);
+        int64_t n = r;
+        if (i < 3) {
+            CHECK(r > 0);
+            while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+                pion_ffmpeg_free(out);
+            }
+        }
+        EQ(n, why[i % 3]);
+        CHECK(now_ms() - since < 30000 && (i % 3 == 1 || now_ms() - since >= 150));
+        if (i < 3) {
+            EQ(pion_ffmpeg_reader_next(r, &out, info), n);
+            EQ(pion_ffmpeg_reader_seek(r, 0), n);
+            EQ(pion_ffmpeg_reader_next(r, &out, info), n);
+            EQ(pion_ffmpeg_reader_info(r, info, other), 1); // what is known stays known
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        pthread_join(t, NULL);
+        EQ(pion_ffmpeg_feed_next(v.feed, range), 0);
+        EQ(pion_ffmpeg_feed_give(v.feed, 0, (const uint8_t *)"x", 1), 0);
+        EQ(pion_ffmpeg_feed_close(v.feed), 0);
+    }
+
+    // A close ends what waits, at once: of the feed while a reader is opened, of the reader while it reads.
+    int64_t since = now_ms();
+    server(NULL, LONG, 65536, 60000, NULL, &v);
+    CHECK(pthread_create(&t, NULL, close_feed, &v.feed) == 0);
+    EQ(pion_ffmpeg_reader_open_feed(v.feed, sound_only), PION_FFMPEG_E_FEED_CLOSED);
+    pthread_join(t, NULL);
+    EQ(pion_ffmpeg_reader_open_feed(v.feed, sound_only), PION_FFMPEG_E_BAD_HANDLE);
+    server(NULL, LONG, 65536, 60000, NULL, &v);
+    v.stop = 1 << 20;
+    v.then = 2;
+    CHECK(pthread_create(&t, NULL, serve, &v) == 0);
+    r = pion_ffmpeg_reader_open_feed(v.feed, sound_only);
+    CHECK(r > 0);
+    CHECK(pthread_create(&u, NULL, close_reader, &r) == 0);
+    int64_t n = 0;
+    while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+        pion_ffmpeg_free(out);
+    }
+    EQ(n, PION_FFMPEG_E_BAD_HANDLE);
+    pthread_join(u, NULL);
+    pthread_join(t, NULL);
+    EQ(pion_ffmpeg_feed_close(v.feed), 0);
+    CHECK(now_ms() - since < 30000);
+
+    // Both at any moment, in either order.
+    for (int round = 0; round < 24; round++) {
+        server(NULL, LONG, 4096, 60000, &t, &v);
+        r = pion_ffmpeg_reader_open_feed(v.feed, sound_only);
+        CHECK(r > 0);
+        race_t x = {r, 0};
+        CHECK(pthread_create(&u, NULL, race_read, &x) == 0);
+        sleep_us(round * 100);
+        if (round % 2 == 0) {
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            EQ(pion_ffmpeg_feed_close(v.feed), 0);
+        } else {
+            EQ(pion_ffmpeg_feed_close(v.feed), 0);
+            EQ(pion_ffmpeg_reader_close(r), 0); // it may have failed first: `bad` says nothing here
+        }
+        pthread_join(u, NULL);
+        pthread_join(t, NULL);
+        CHECK(round % 2 == 1 || x.bad == 0);
+    }
+
+    // Nothing that is refused, not wanted or behind the end does anything.
+    EQ(pion_ffmpeg_feed_new(0, 1000), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_feed_new(-1, 1000), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_feed_new(INT64_MAX, 1000), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_feed_new(10, 0), PION_FFMPEG_E_BAD_ARG);
+    int64_t f = pion_ffmpeg_feed_new(10, 50);
+    CHECK(f > 0);
+    EQ(pion_ffmpeg_feed_give(f, 0, (const uint8_t *)"0123456789", 10), 0); // nobody asked yet
+    EQ(pion_ffmpeg_feed_give(f, 0, (const uint8_t *)"0123456789A", 11), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_feed_give(f, 11, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_feed_give(f, -1, (const uint8_t *)"0", 1), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_feed_give(f, 0, NULL, 1), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_feed_next(f, NULL), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_next(f, &out, info), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_reader_close(f), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_reader_open_feed(f, NULL), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_open_feed(f, sound_only), PION_FFMPEG_E_FEED_TIMEOUT); // nobody serves it
+    EQ(pion_ffmpeg_reader_open_feed(f, sound_only), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_feed_close(f), 0);
+    r = reader(at(path, "a.mkv"), 1, 0);
+    EQ(pion_ffmpeg_reader_open_feed(r, cfg), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_feed_next(r, range), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_feed_close(r), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+
+    // What a playlist names stays unread, as from memory.
+    snprintf(other, sizeof(other), "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nfile:%s\n#EXT-X-ENDLIST\n", at(path, "b.mp4"));
+    server((const uint8_t *)other, (int64_t)strlen(other), 4096, 60000, &t, &v);
+    CHECK(pion_ffmpeg_reader_open_feed(v.feed, cfg) < 0);
+    pthread_join(t, NULL); // a failed open ends the feed too
+    EQ(v.over, 1);
+    EQ(pion_ffmpeg_feed_close(v.feed), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Remuxer
 // ---------------------------------------------------------------------------------------------
 
@@ -5234,6 +5530,7 @@ int main(void) {
     test_times();
     test_far_times();
     test_race();
+    test_feed();
     test_images();
     test_gif();
     test_memory();

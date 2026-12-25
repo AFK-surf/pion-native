@@ -1765,3 +1765,24 @@ test "hardware: the same pictures at the same times, or FFmpeg's own decoder" {
   expect(!r.uses_hardware(), "no hardware takes FFV1")
   ok_or_panic(r.close(), "close")
 }
+
+// How a feed is served by another thread is in e2e/threads: tests have no `World`.
+test "feed: refusals, and nobody who serves it" {
+  expect_err(Feed::new(0L), FfmpegError::BadArg, "nothing")
+  expect_err(Feed::new(10L, timeout_ms=0), FfmpegError::BadArg, "no time")
+  let feed = ok_or_panic(Feed::new(1000L, timeout_ms=30), "Feed::new")
+  expect(!ok_or_panic(feed.give(0L, Bytes::new(10)), "give"), "nobody asked")
+  expect_err(feed.give(995L, Bytes::new(10)), FfmpegError::BadArg, "behind the end")
+  expect_err(feed.give(-1L, Bytes::new(1)), FfmpegError::BadArg, "before the beginning")
+  expect_err(Reader::open_feed(feed, read_options()), FfmpegError::Other(FEED_TIMEOUT), "nobody serves it")
+  expect_err(Reader::open_feed(feed, read_options()), FfmpegError::BadArg, "a second reader")
+  expect(feed.next() is None, "it is over")
+  ok_or_panic(feed.close(), "close")
+  expect(feed.next() is None, "closed")
+  expect_err(feed.give(0L, Bytes::new(1)), FfmpegError::BadHandle, "give after close")
+  expect_err(feed.close(), FfmpegError::BadHandle, "close twice")
+  let failed = ok_or_panic(Feed::new(1000L), "Feed::new")
+  ok_or_panic(failed.fail(), "fail")
+  expect_err(Reader::open_feed(failed, read_options()), FfmpegError::Other(FEED_FAILED), "a feed that failed")
+  ok_or_panic(failed.close(), "close")
+}

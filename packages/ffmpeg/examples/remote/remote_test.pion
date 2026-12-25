@@ -1,0 +1,44 @@
+fn expect(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic(what)
+  }
+}
+
+test "only addresses of the public internet" {
+  for ip in [
+    "8.8.8.8", "1.1.1.1", "100.63.255.255", "100.128.0.1", "172.15.0.1", "172.32.0.1", "192.167.1.1", "198.17.0.1",
+    "223.255.255.255", "2606:4700::1111", "2001:4860:4860::8888", "2a00::1", "2001:200::1",
+  ] {
+    expect(is_public(ip), ip)
+  }
+  for ip in [
+    "0.0.0.0", "10.1.2.3", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.169.254", "172.16.0.1",
+    "172.31.255.255", "192.168.0.1", "192.0.0.1", "192.0.2.1", "198.18.0.1", "198.19.255.255", "198.51.100.1",
+    "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "::1", "::ffff:8.8.8.8", "::ffff:10.0.0.1",
+    "64:ff9b::a00:1", "fc00::1", "fd12::1", "fe80::1", "fe80::1%eth0", "ff02::1", "2001::1", "2001:db8::1",
+    "2002:a00:1::", "3fff::1", "1.2.3", "1.2.3.4.5", "1.2.3.256", "01x.2.3.4", "", "localhost", ":", "g::1",
+  ] {
+    expect(!is_public(ip), ip)
+  }
+}
+
+test "URLs" {
+  match parse_url("https://example.com:8443/a/b.mp4?c=d#e") {
+    Ok(p) => expect(p.host == "example.com" && p.port == 8443 && p.path == "/a/b.mp4?c=d", p.host + p.path)
+    Err(e) => panic(e)
+  }
+  match parse_url("https://example.com?a=/b") {
+    Ok(p) => expect(p.host == "example.com" && p.port == 443 && p.path == "/?a=/b", p.host + p.path)
+    Err(e) => panic(e)
+  }
+  for url in [
+    "http://example.com/", "file:///etc/passwd", "https://", "https:///x", "https://a@example.com/", "https://[::1]/",
+    "https://example.com:0/", "https://example.com:x/", "https://a:1:2/", "https://example.com/a b",
+    "https://example.com/\r\nHost: x",
+  ] {
+    match parse_url(url) {
+      Ok(_) => panic(url)
+      Err(_) => ()
+    }
+  }
+}

@@ -1,0 +1,405 @@
+///| Describes a film on a web server, and saves the picture shown at a time, without downloading the film: only what
+///| FFmpeg reads of it is fetched, in ranges.
+///|
+///|   pionc run packages/ffmpeg/examples/remote -- https://example.com/film.mp4 [SECONDS OUT.jpg]
+///|
+///| `packages/ffmpeg` opens no connections. This program does, and so it also says where they may go: HTTPS only, and
+///| never to an address that is not public, whatever the URL, its name server or a redirect says.
+
+import "ffmpeg"
+import "dial"
+import "http"
+import "tls"
+
+let USAGE : String = "usage: remote https://HOST/PATH [SECONDS OUT.jpg]"
+let PIECE : Int = 65536
+let MAX_HEAD : Int = 65536
+let MAX_REDIRECTS : Int = 5
+let MAX_TRIES : Int = 3
+/// So much of an answer that nobody wants any more is read to its end: that is quicker than another connection.
+let MAX_WASTE : Int64 = 262144L
+
+/// `https://host[:port]/path`, taken apart.
+struct Place {
+  host : String
+  port : Int
+  path : String
+}
+
+/// A file that a server gives in ranges.
+struct Remote {
+  place : Place
+  size : Int64
+  /// So that all ranges are of the same file. `""` when the server does not say.
+  etag : String
+}
+
+fn parse_url(url : String) -> Result[Place, String] {
+  let scheme = "https://"
+  if !url.starts_with(scheme) {
+    return Err("only https:// is allowed: " + url)
+  }
+  for i in 0..<url.length() {
+    let c = url.code_unit_at(i)
+    if c <= 32 || c >= 127 {
+      return Err("the URL has a character that must be escaped")
+    }
+  }
+  let rest = url.slice(scheme.length(), url.length()).split("#")[0]
+  let mut end = rest.length()
+  for mark in ["/", "?"] {
+    let at = rest.index_of(mark)
+    if at >= 0 && at < end {
+      end = at
+    }
+  }
+  let authority = rest.slice(0, end)
+  let tail = rest.slice(end, rest.length())
+  let path = if tail.starts_with("/") {
+    tail
+  } else {
+    "/" + tail
+  }
+  if authority.contains("@") || authority.contains("[") {
+    return Err("no user names and no IPv6 literals in the URL")
+  }
+  let parts = authority.split(":")
+  let port = if parts.length() == 1 {
+    Some(443)
+  } else if parts.length() == 2 {
+    parts[1].to_int()
+  } else {
+    None
+  }
+  match port {
+    Some(p) => {
+      if parts[0].length() == 0 || p < 1 || p > 65535 {
+        return Err("no such host or port: " + authority)
+      }
+      Ok(Place::{ host: parts[0], port: p, path })
+    }
+    None => Err("no such port: " + authority)
+  }
+}
+
+/// Connects to `place` if it is public. The name is looked up once: the address that was checked is the one that is
+/// connected to. Looking at the name and then connecting to the name would ask twice, and the second answer can be
+/// another one. The certificate has to be that of the name.
+fn connect(world : World, place : Place) -> Result[tls::TlsConn, String] {
+  let addresses = match dial::resolve_host(world, place.host) {
+    Ok(a) => a
+    Err(e) => return Err(e.message)
+  }
+  let mut why = "no address"
+  for ip in addresses {
+    if !is_public(ip) {
+      why = "\{place.host} is at \{ip}, which is not public"
+      continue
+    }
+    let fd = match dial::tcp_connect_timeout(world, ip, place.port, 5000) {
+      Ok(fd) => fd
+      Err(e) => {
+        why = e.message
+        continue
+      }
+    }
+    let config = tls::TlsConfig::{
+      ..tls::tls_config_default(),
+      connect_timeout_ms: 5000,
+      read_timeout_ms: 8000,
+      write_timeout_ms: 8000,
+    }
+    match tls::tls_wrap_fd_with(world, fd, place.host, place.port, config) {
+      Ok(conn) => return Ok(conn)
+      Err(e) => {
+        tcp_close(world, fd)
+        why = e
+      }
+    }
+  }
+  Err(why)
+}
+
+/// An answer, its body still on the way.
+struct Answer {
+  head : http::ResponseHead
+  /// What came of the body along with the head.
+  first : Bytes
+}
+
+fn Answer::field(self : Answer, name : String) -> Option[String] {
+  for i in 0..<self.head.names.length() {
+    if http::ascii_lower(self.head.names[i]) == name {
+      return Some(self.head.values[i])
+    }
+  }
+  None
+}
+
+fn read_some(world : World, conn : tls::TlsConn) -> Result[Bytes, String] {
+  match tls::tls_read_bytes_result(world, conn, PIECE, 8000) {
+    Data(d) => Ok(d)
+    Eof => Err("the server hung up")
+    Timeout => Err("the server says nothing")
+    Woken => Err("interrupted")
+    Error(e) => Err(e)
+  }
+}
+
+/// Asks for the bytes `from` to `last`, both included.
+fn ask(world : World, conn : tls::TlsConn, place : Place, from : Int64, last : Int64, etag : String) -> Result[
+  Answer,
+  String,
+] {
+  let port = if place.port == 443 {
+    ""
+  } else {
+    ":\{place.port}"
+  }
+  let mut request = "GET \{place.path} HTTP/1.1\r\nHost: \{place.host}\{port}\r\nRange: bytes=\{from}-\{last}\r\n"
+  if etag != "" {
+    request = request + "If-Range: \{etag}\r\n"
+  }
+  let _ = tls::tls_write(world, conn, request + "Accept-Encoding: identity\r\n\r\n")?
+  let got = StringBuilder()
+  while true {
+    got.write_bytes(read_some(world, conn)?)
+    let all = got.to_bytes()
+    for i in 0..<all.length() - 3 {
+      if all[i].to_int() == 13 && all[i + 1].to_int() == 10 && all[i + 2].to_int() == 13 && all[i + 3].to_int() == 10 {
+        let head = http::parse_response_head(all.slice(0, i).to_string())?
+        return Ok(Answer::{ head, first: all.slice(i + 4, all.length()) })
+      }
+    }
+    if all.length() > MAX_HEAD {
+      break
+    }
+  }
+  Err("the server's answer has no end")
+}
+
+/// Whether the answer is the range from `from` to `last` of a file of `size` bytes (-1 = any). Gives the size.
+fn check_range(a : Answer, from : Int64, last : Int64, size : Int64) -> Result[Int64, String] {
+  if a.head.status == 200 {
+    return Err("the server gives no ranges, or the file has changed")
+  }
+  if a.head.status != 206 {
+    return Err("the server answers \{a.head.status}")
+  }
+  let range = a.field("content-range").unwrap_or("")
+  let want = "bytes \{from}-\{last}/"
+  let total = if range.starts_with(want) {
+    range.slice(want.length(), range.length()).to_int64()
+  } else {
+    None
+  }
+  let length = match a.field("content-length") {
+    Some(text) => text.to_int64()
+    None => None
+  }
+  match (total, length) {
+    (Some(t), Some(n)) => {
+      if t <= 0L || n != last - from + 1L || (size >= 0L && t != size) {
+        return Err("the server gives another range than it was asked for")
+      }
+      Ok(t)
+    }
+    _ => Err("the server gives another range than it was asked for")
+  }
+}
+
+/// Follows redirects to the file and asks how long it is. Every step is checked like the first.
+fn find(world : World, url : String) -> Result[Remote, String] {
+  let mut place = parse_url(url)?
+  for _ in 0..<MAX_REDIRECTS + 1 {
+    let conn = connect(world, place)?
+    let answer = ask(world, conn, place, 0L, 0L, "")
+    tls::tls_close(world, conn)
+    let a = answer?
+    if [301, 302, 303, 307, 308].contains(a.head.status) {
+      let to = a.field("location").unwrap_or("")
+      place = if to.starts_with("/") && !to.starts_with("//") {
+        parse_url("https://\{place.host}:\{place.port}\{to}")?
+      } else {
+        parse_url(to)?
+      }
+      continue
+    }
+    let size = check_range(a, 0L, 0L, -1L)?
+    let etag = a.field("etag").unwrap_or("")
+    let strong = if etag.starts_with("\"") {
+      etag
+    } else {
+      ""
+    }
+    return Ok(Remote::{ place, size, etag: strong })
+  }
+  Err("too many redirects")
+}
+
+/// Fetches one range into the feed, or what of it is wanted. Whether the connection can take another request: not
+/// when too much of the answer is still on its way.
+fn fetch(
+  world : World,
+  conn : tls::TlsConn,
+  remote : Remote,
+  feed : ffmpeg::Feed,
+  range : ffmpeg::FeedRange,
+) -> Result[Bool, String] {
+  let last = range.offset + range.length - 1L
+  let a = ask(world, conn, remote.place, range.offset, last, remote.etag)?
+  let _ = check_range(a, range.offset, last, remote.size)?
+  let mut at = range.offset
+  let mut piece = a.first
+  let mut wanted = true
+  while true {
+    if piece.length().to_int64() > last + 1L - at {
+      return Err("the server gives more than it said")
+    }
+    if piece.length() > 0 && wanted {
+      wanted = feed.give(at, piece).unwrap_or(false) // an error: the feed is closed
+    }
+    at = at + piece.length().to_int64()
+    if !wanted && last + 1L - at > MAX_WASTE {
+      return Ok(false)
+    }
+    if at > last {
+      break
+    }
+    piece = read_some(world, conn)?
+  }
+  Ok(http::ascii_lower(a.field("connection").unwrap_or("")) != "close")
+}
+
+/// Serves the feed until it is over. What broke off is asked for again: after three failures in a row it gives up.
+fn serve(world : World, remote : Remote, feed : ffmpeg::Feed) -> Unit {
+  let mut open : Option[tls::TlsConn] = None
+  let mut tries = 0
+  let mut before = -1L
+  while true {
+    let range = match feed.next() {
+      Some(r) => r
+      None => break
+    }
+    if range.offset != before {
+      tries = 0
+    }
+    before = range.offset
+    let conn = match open {
+      Some(c) => Ok(c)
+      None => connect(world, remote.place)
+    }
+    open = None
+    let result = match conn {
+      Ok(c) => {
+        let kept = fetch(world, c, remote, feed, range)
+        if kept == Ok(true) {
+          open = Some(c)
+        } else {
+          tls::tls_close(world, c)
+        }
+        kept
+      }
+      Err(e) => Err(e)
+    }
+    match result {
+      Ok(_) => ()
+      Err(e) => {
+        tries = tries + 1
+        io_eprintln(world, "bytes from \{range.offset} on: \{e}")
+        if tries == MAX_TRIES {
+          let _ = feed.fail()
+        }
+      }
+    }
+  }
+  match open {
+    Some(c) => tls::tls_close(world, c)
+    None => ()
+  }
+}
+
+fn describe(info : ffmpeg::MediaInfo) -> String {
+  let mut text = info.format
+  match info.duration_us {
+    Some(us) => text = text + ", \{us / 1000000L} s"
+    None => ()
+  }
+  for s in info.streams {
+    text = text + "\n  \{s.codec}"
+    if s.width > 0 {
+      text = text + " \{s.width}x\{s.height}"
+    }
+    if s.sample_rate > 0 {
+      text = text + " \{s.sample_rate} Hz, \{s.channels} channels"
+    }
+  }
+  text
+}
+
+/// Reads through the feed, which `serve` serves meanwhile.
+fn look(world : World, feed : ffmpeg::Feed, picture : Option[(Int64, String)]) -> Result[Unit, ffmpeg::FfmpegError] {
+  let options = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), audio: false, upright: true }
+  let r = ffmpeg::Reader::open_feed(feed, options)?
+  io_println(world, describe(r.info()?))
+  match picture {
+    Some((at, path)) => {
+      r.seek(at)?
+      match r.read_frame()? {
+        Some(Video(v)) => {
+          let jpeg = ffmpeg::encode_image(v, "jpeg")?
+          match fs_write_bytes(world, path, jpeg) {
+            Ok(_) => io_println(world, "\{path}: the picture at \{v.pts_us / 1000L} ms")
+            Err(e) => io_eprintln(world, "\{path}: \{e}")
+          }
+        }
+        _ => io_eprintln(world, "the film is over by then")
+      }
+    }
+    None => ()
+  }
+  r.close()
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let picture = if args.length() == 4 {
+    match args[2].to_double() {
+      Some(s) => Some(((s * 1000000.0).to_int64(), args[3]))
+      None => None
+    }
+  } else {
+    None
+  }
+  if args.length() != 2 && picture is None {
+    io_eprintln(world, USAGE)
+    return 2
+  }
+  let remote = match find(world, args[1]) {
+    Ok(r) => r
+    Err(e) => {
+      io_eprintln(world, e)
+      return 1
+    }
+  }
+  let feed = match ffmpeg::Feed::new(remote.size) {
+    Ok(f) => f
+    Err(e) => {
+      io_eprintln(world, e.message())
+      return 1
+    }
+  }
+  let failed = AtomicInt::new(0)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { serve(world, remote, feed) })
+    match look(world, feed, picture) {
+      Ok(_) => ()
+      Err(e) => {
+        io_eprintln(world, e.message())
+        failed.store(1)
+      }
+    }
+    let _ = feed.close() // `serve` ends, whatever happened
+  })
+  failed.load()
+}

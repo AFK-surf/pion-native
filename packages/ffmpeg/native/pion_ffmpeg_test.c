@@ -196,6 +196,159 @@ static void test_lossless(void) {
     EQ(pion_ffmpeg_reader_next(r, &out, info), PION_FFMPEG_E_BAD_HANDLE);
 }
 
+static uint8_t *slurp(const char *path, int64_t *len) {
+    FILE *f = fopen(path, "rb");
+    CHECK(f != NULL && fseek(f, 0, SEEK_END) == 0);
+    *len = ftell(f);
+    rewind(f);
+    uint8_t *data = malloc((size_t)*len);
+    CHECK(data != NULL && fread(data, 1, (size_t)*len, f) == (size_t)*len);
+    fclose(f);
+    return data;
+}
+
+// The pictures of `from` with another display matrix (NULL: none) and pixels of `wide` to 1.
+static void lay(const char *from, const char *to, const int32_t *matrix, int wide) {
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL);
+    EQ(avformat_open_input(&in, from, NULL, NULL), 0);
+    CHECK(avformat_find_stream_info(in, NULL) >= 0 && avformat_alloc_output_context2(&out, NULL, NULL, to) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[0]->codecpar) >= 0);
+    st->codecpar->codec_tag = 0;
+    st->time_base = in->streams[0]->time_base;
+    st->sample_aspect_ratio = st->codecpar->sample_aspect_ratio = (AVRational){wide, 1};
+    if (matrix != NULL) {
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 31, 0)
+        AVPacketSideData *sd = av_packet_side_data_new(&st->codecpar->coded_side_data, &st->codecpar->nb_coded_side_data,
+                                                       AV_PKT_DATA_DISPLAYMATRIX, 9 * sizeof(int32_t), 0);
+        CHECK(sd != NULL);
+        memcpy(sd->data, matrix, 9 * sizeof(int32_t));
+#else
+        uint8_t *sd = av_stream_new_side_data(st, AV_PKT_DATA_DISPLAYMATRIX, 9 * sizeof(int32_t));
+        CHECK(sd != NULL);
+        memcpy(sd, matrix, 9 * sizeof(int32_t));
+#endif
+    }
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    while (av_read_frame(in, pkt) >= 0) {
+        if (pkt->stream_index == 0) {
+            av_packet_rescale_ts(pkt, in->streams[0]->time_base, st->time_base);
+            pkt->pos = -1;
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+}
+
+// The third picture of `path`, scaled to `width` unless that is 0, and what the reader says of its stream.
+static uint8_t *third(const char *path, int upright, int width, int64_t *info, int64_t *stream) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, width, 0, 0, 0, 1, upright};
+    char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
+    int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(r > 0);
+    EQ(pion_ffmpeg_reader_stream(r, 0, stream, codec, pix), 0);
+    EQ(pion_ffmpeg_reader_seek(r, 80000), 0);
+    uint8_t *data = NULL;
+    int64_t n = pion_ffmpeg_reader_next(r, &data, info);
+    EQ(n, info[3] * info[4] * 4);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    return data;
+}
+
+// Pictures come as they are stored, and with `upright` as they are shown: by all eight ways to lay one down.
+static void test_upright(void) {
+    char from[512], path[512];
+    int64_t info[8], stream[14];
+    static uint8_t want[W * H * 4];
+    paint(want, 2);
+    make(at(from, "flat.mkv"), NAMES("matroska\0ffv1\0bgr0\0pcm_s16le\0\0"), 0);
+    at(path, "laid.mov");
+    for (int way = 0; way < 8; way++) {
+        int one = (way & 1) != 0 ? -1 : 1, two = (way & 2) != 0 ? -1 : 1, swap = way >> 2;
+        int a = swap ? 0 : one, d = swap ? 0 : two, c = swap ? one : 0, b = swap ? two : 0; // to (ax + cy, bx + dy)
+        const int32_t matrix[9] = {a * 65536, b * 65536, 0, c * 65536, d * 65536, 0, 0, 0, 1 << 30};
+        lay(from, path, matrix, 1);
+        uint8_t *is = third(path, 0, 0, info, stream);
+        CHECK(info[3] == W && info[4] == H && stream[1] == W && stream[2] == H && memcmp(is, want, sizeof(want)) == 0);
+        pion_ffmpeg_free(is);
+        is = third(path, 1, 0, info, stream);
+        CHECK(info[3] == (swap ? H : W) && info[4] == (swap ? W : H) && stream[1] == info[3] && stream[2] == info[4]);
+        EQ(stream[7], 0);
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                int across = a * x + c * y, down = b * x + d * y;
+                across += a + c < 0 ? (int)info[3] - 1 : 0;
+                down += b + d < 0 ? (int)info[4] - 1 : 0;
+                CHECK(memcmp(is + (down * info[3] + across) * 4, want + (y * W + x) * 4, 4) == 0);
+            }
+        }
+        pion_ffmpeg_free(is);
+        unlink(path);
+    }
+
+    // On its side with wide pixels, as it is and scaled by width alone. The red corner goes to the right.
+    int32_t matrix[9];
+    av_display_rotation_set(matrix, 90);
+    lay(from, path, matrix, 2);
+    for (int width = 0; width <= H / 2; width += H / 2) {
+        uint8_t *is = third(path, 1, width, info, stream);
+        int w = width == 0 ? H : width, h = w * 2 * W / H;
+        CHECK(info[3] == w && info[4] == h && stream[1] == H && stream[2] == 2 * W);
+        CHECK(stream[5] == 1 && stream[6] == 1 && stream[7] == 0);
+        CHECK(is[(w - 2) * 4] > 150 && is[(w - 2) * 4 + 1] < 60);
+        CHECK(is[4] < 60 && is[((h - 2) * w + w - 2) * 4] < 60);
+        pion_ffmpeg_free(is);
+    }
+    uint8_t *is = third(path, 0, 0, info, stream);
+    CHECK(info[3] == W && info[4] == H && stream[5] == 2 && stream[6] == 1 && stream[7] == 90);
+    pion_ffmpeg_free(is);
+    unlink(path);
+
+    // At an angle: left as it is, and said so.
+    av_display_rotation_set(matrix, 30);
+    lay(from, path, matrix, 1);
+    is = third(path, 1, 0, info, stream);
+    CHECK(info[3] == W && info[4] == H && stream[7] == 30 && memcmp(is, want, sizeof(want)) == 0);
+    pion_ffmpeg_free(is);
+    unlink(path);
+    unlink(from);
+
+    // A photo says it in its EXIF, which only the decoded picture tells.
+    int64_t len = 0, w = pion_ffmpeg_has_codec("mjpeg", 5, 1);
+    if (w == 0) {
+        printf("skipped: a photo on its side, no encoder\n");
+        return;
+    }
+    const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 2000000, 0, 0, 0, 0, 1};
+    w = writer(at(path, "photo.mjpeg"), NAMES("image2\0mjpeg\0\0\0\0"), cfg);
+    CHECK(w > 0);
+    EQ(pion_ffmpeg_writer_video(w, want, sizeof(want), -1), 1);
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    uint8_t *photo = slurp(path, &len);
+    static const uint8_t exif[] = {0xFF, 0xE1, 0, 34, 'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8,
+                                   0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0}; // turn it clockwise
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(photo, 1, 2, f) == 2 && fwrite(exif, 1, sizeof(exif), f) == sizeof(exif));
+    CHECK(fwrite(photo + 2, 1, (size_t)len - 2, f) == (size_t)len - 2 && fclose(f) == 0);
+    free(photo);
+    int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 1};
+    int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), rcfg);
+    CHECK(r > 0);
+    CHECK(pion_ffmpeg_reader_next(r, &is, info) == (int64_t)sizeof(want) && info[3] == H && info[4] == W);
+    CHECK(is[(H - 2) * 4] > 150 && is[(H - 2) * 4 + 1] < 90 && is[4] < 90);
+    pion_ffmpeg_free(is);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    unlink(path);
+}
+
 static int near(int a, int b, int by) { return abs(a - b) <= by; }
 
 // An encoder that not every machine has: skipped where it cannot be opened.
@@ -273,17 +426,6 @@ static void test_openh264(void) {
         }
         test_encoder("libopenh264", "");
     }
-}
-
-static uint8_t *slurp(const char *path, int64_t *len) {
-    FILE *f = fopen(path, "rb");
-    CHECK(f != NULL && fseek(f, 0, SEEK_END) == 0);
-    *len = ftell(f);
-    rewind(f);
-    uint8_t *data = malloc((size_t)*len);
-    CHECK(data != NULL && fread(data, 1, (size_t)*len, f) == (size_t)*len);
-    fclose(f);
-    return data;
 }
 
 // The next picture; 0 at the end. `grey` is taken from its middle, `red` from its corner.
@@ -3580,6 +3722,7 @@ int main(void) {
     CHECK(make_dir(g_dir) == 0);
     pion_ffmpeg_set_log_level(-8);
     test_lossless();
+    test_upright();
     test_lossy();
     test_no_index();
     test_damaged();

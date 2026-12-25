@@ -28,16 +28,6 @@ Audio and video files for Pion over the system FFmpeg libraries: describe a file
    ```pion
    import "ffmpeg"
 
-   // Phones store the picture as the sensor sees it, and beside it how to turn it.
-   fn upright(rotation : Int) -> String {
-     match rotation {
-       90 => "transpose=clock"
-       180 => "hflip,vflip"
-       270 => "transpose=cclock"
-       _ => "null"
-     }
-   }
-
    // Writes the pictures that the filter has ready.
    fn write_ready(f : ffmpeg::Filter, w : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
      while true {
@@ -54,17 +44,17 @@ Audio and video files for Pion over the system FFmpeg libraries: describe a file
    }
 
    fn transcode(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError] {
-     let r = ffmpeg::Reader::open(from, ffmpeg::read_options())?
+     let r = ffmpeg::Reader::open(from, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), upright: true })?
      let info = r.info()?
      let v = match info.video {
        Some(i) => info.streams[i]
        None => panic("no video in " + from)
      }
-     let turn = ffmpeg::Filter::open(
-       upright(v.rotation) + ",scale=trunc(iw/2)*2:trunc(ih/2)*2", // most encoders want even sizes
+     let even = ffmpeg::Filter::open(
+       "scale=trunc(iw/2)*2:trunc(ih/2)*2", // most encoders want even sizes
        [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
      )?
-     let size = turn.output()?
+     let size = even.output()?
      let video = ffmpeg::VideoConfig::{
        ..ffmpeg::video_config(size.width, size.height, size.fps_num),
        fps_den: size.fps_den,
@@ -78,18 +68,18 @@ Audio and video files for Pion over the system FFmpeg libraries: describe a file
      while true {
        match r.read_frame()? {
          Some(Video(f)) => {
-           let _ = turn.send(ffmpeg::Frame::Video(f))?
-           write_ready(turn, w)?
+           let _ = even.send(ffmpeg::Frame::Video(f))?
+           write_ready(even, w)?
          }
          Some(Audio(f)) => w.write_audio(f.pcm)?
          None => break
        }
      }
-     turn.end()?
-     write_ready(turn, w)?
+     even.end()?
+     write_ready(even, w)?
      w.finish()?
      w.close()?
-     turn.close()?
+     even.close()?
      r.close()
    }
 
@@ -119,8 +109,8 @@ The pieces below go into a function that returns `Result[.., ffmpeg::FfmpegError
 // What is in it
 let info = ffmpeg::probe("in.mp4")?
 
-// One picture, 320 pixels wide
-let thumb = ffmpeg::picture_at("in.mp4", 1500000L, width=320)?
+// One picture, 320 pixels wide, as players show it
+let thumb = ffmpeg::picture_at("in.mp4", 1500000L, width=320, upright=true)?
 
 // Pictures and sound of another size and rate, for a writer that is configured like that
 let same = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), width: 1920, height: 1080, sample_rate: 48000, channels: 2 }
@@ -131,7 +121,7 @@ let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1920, 1080, 30), encod
 let w = ffmpeg::Writer::create("out.mp4", Some(video), Some(ffmpeg::audio_config(48000, 2)))?
 ```
 
-The writer takes pictures of its configured size and samples of its configured rate and channels. Ask the reader for the same, as here: samples of another rate would play at the wrong speed. Pictures come as they are stored: turn them by `StreamInfo.rotation`, as above.
+The writer takes pictures of its configured size and samples of its configured rate and channels. Ask the reader for the same, as here: samples of another rate would play at the wrong speed. Without `upright`, pictures come as they are stored: videos of phones on their side.
 
 Without encoding again, at about the speed of copying the file:
 
@@ -199,7 +189,7 @@ let look = ffmpeg::Filter::open(
 ## Behaviour
 
 - **Reader**: `Reader::open` (a file) or `open_bytes` (a copy of the bytes) decodes the best video and the best audio stream, or only one of them. Frames come in the order the input holds them, with times from its start. `seek` goes to any time, not only to keyframes: the next picture is the one shown then.
-- **Pictures** are RGBA, converted with the matrix and range the stream names; without one, BT.709 from 720 lines up and BT.601 below. HDR is not tone-mapped. `StreamInfo.rotation` says how to turn pictures of phone recordings; they are given unturned.
+- **Pictures** are RGBA, converted with the matrix and range the stream names; without one, BT.709 from 720 lines up and BT.601 below. HDR is not tone-mapped. `ReadOptions.upright` (and `upright=true` of `picture_at`) gives them as players show them: turned and mirrored as the recording says, with square pixels; `Reader::info` then tells that size and a `rotation` of 0. A photo says so in its EXIF data, which is followed too, but `info` does not know it beforehand. It is off by default: a program that turns pictures by `StreamInfo.rotation` itself would turn them twice. Turned at an angle that is no quarter, they are left as they are, and `rotation` says it.
 - **Writer**: any container and encoder this FFmpeg build has (`has_encoder`). Without an encoder name the container's usual one is used, which depends on the build. `write_video` places a picture one frame after the last, `write_video_at` at the frame nearest to a time.
 - **Filter**: a graph in FFmpeg's own [filter language](https://ffmpeg.org/ffmpeg-filters.html), with up to 64 inputs of RGBA pictures or PCM16 samples and one output of either. Times go in and come out in microseconds, so `setpts`, `atempo`, `fps` and `trim` do to them what they say. Which filters there are depends on the build: `eq` and `boxblur`, for two, only in GPL ones, `drawtext` only with FreeType, `subtitles` and `ass` only with libass (`NoFilter`).
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.

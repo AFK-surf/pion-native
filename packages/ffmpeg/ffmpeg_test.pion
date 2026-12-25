@@ -1235,3 +1235,42 @@ test "copy: cancel and refusals" {
   clean(dir, ["k.mp4"])
   expect(!exists(dir), "nothing else was left")
 }
+
+fn some_picture(r : Result[Option[VideoFrame], FfmpegError]) -> VideoFrame {
+  match ok_or_panic(r, "picture_at") {
+    Some(f) => f
+    None => panic("no picture")
+  }
+}
+
+test "upright: a photo on its side, as stored and as shown" {
+  if !has_encoder("mjpeg") {
+    return
+  }
+  let dir = tmp_dir()
+  let path = dir + "/photo.mjpeg"
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "mjpeg", bit_rate: 2000000L }
+  let w = ok_or_panic(Writer::create(path, Some(video), None), "create")
+  ok_or_panic(w.write_video(grey(3)), "write")
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  let n = (unsafe { pion_ffmpeg_test_size(str_data_ptr(path)) }).to_int()
+  let photo = Bytes::new(n)
+  expect(unsafe { pion_ffmpeg_test_read(str_data_ptr(path), bytes_data_ptr(photo), n.to_int64()) } == 0, "read")
+  // EXIF behind the first two bytes: turn it clockwise
+  let exif = [
+    255, 225, 0, 34, 69, 120, 105, 102, 0, 0, 77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0,
+    0,
+  ]
+  let laid = Bytes::new(n + exif.length())
+  for i in 0..<laid.length() {
+    laid[i] = if i < 2 { photo[i] } else if i < 2 + exif.length() { exif[i - 2].to_byte() } else { photo[i - exif.length()] }
+  }
+  expect(unsafe { pion_ffmpeg_test_write(str_data_ptr(path), bytes_data_ptr(laid), laid.length().to_int64()) } == 0, "write")
+  let _ = photo.length() + laid.length() + path.length()
+  let stored = some_picture(picture_at(path, 0L))
+  expect(stored.width == W && stored.height == H, "as stored by default")
+  let shown = some_picture(picture_at(path, 0L, width=24, upright=true))
+  expect(shown.width == 24 && shown.height == 32, "as shown: \{shown.width}x\{shown.height}")
+  clean(dir, ["photo.mjpeg"])
+}

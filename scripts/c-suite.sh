@@ -317,6 +317,16 @@ ffmpeg_versions() {
 }
 # }}}
 
+# {{{ fs_ops
+# fs_ops on a platform without a watcher (iOS, BSDs): that fallback, built and run here.
+fs_ops_no_watch() {
+  # shellcheck disable=SC2046 # word-split flag lists on purpose
+  $CC -std=c11 -O2 -Wall -Wextra -Werror $(defs_for fs_ops) -DPION_FS_OPS_NO_WATCH "$ROOT/packages/fs_ops/native/pion_fs_ops.c" \
+    "$ROOT/packages/fs_ops/native/pion_fs_ops_test.c" $(libs_for fs_ops) -o "$WORK/fs_ops_no_watch" &&
+    release_slot && "$WORK/fs_ops_no_watch" watch
+}
+# }}}
+
 # {{{ opus
 # opus: the three units of the vendored libopus are compiled once per variant, each its own object; the o2 ones
 # are also "the" host copy of the link modes.
@@ -781,6 +791,11 @@ if has ffmpeg; then
   submit ffmpeg piece "$WORK/ffmpeg_versions.o2" ffmpeg_versions
 fi
 # }}}
+# {{{ fs_ops
+if has fs_ops; then
+  submit fs_ops piece "$WORK/fs_ops_no_watch.o2" fs_ops_no_watch
+fi
+# }}}
 for pkg in $PKGS; do
   case "$pkg" in
     udp|sqlite|opus|gpu) continue ;;
@@ -814,6 +829,11 @@ fi
 # {{{ ffmpeg
 if has ffmpeg; then
   summarize "$WORK/ffmpeg_versions" "ffmpeg versions" "libraries of another major version refused"
+fi
+# }}}
+# {{{ fs_ops
+if has fs_ops; then
+  summarize "$WORK/fs_ops_no_watch" "fs_ops no-watch" "a platform without a watcher says Unsupported"
 fi
 # }}}
 if [ -n "${ios_count:-}" ]; then

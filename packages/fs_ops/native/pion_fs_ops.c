@@ -144,7 +144,6 @@ static uint64_t a_fetch_add64(volatile uint64_t *p, uint64_t v) { return __atomi
 static int64_t blocks_512(int64_t bytes) { return bytes <= 0 ? 0 : (bytes - 1) / 512 + 1; }
 #endif
 
-#if !defined(_WIN32) || defined(PION_FS_OPS_TESTING)
 // A Unix time as nanoseconds, saturating at the Int64 limits (1677-09-21 and 2262-04-11).
 static int64_t unix_ns_from_timespec(int64_t sec, int64_t nsec) {
     // INT64_MAX is 9223372036 s + 854775807 ns, INT64_MIN is -9223372037 s + 145224192 ns.
@@ -158,7 +157,6 @@ static int64_t unix_ns_from_timespec(int64_t sec, int64_t nsec) {
     // Near INT64_MIN the seconds alone do not fit: take one of them from the nanoseconds.
     return sec < 0 ? (sec + 1) * 1000000000LL + (nsec - 1000000000LL) : sec * 1000000000LL + nsec;
 }
-#endif
 
 #if defined(_WIN32) || defined(PION_FS_OPS_TESTING)
 // FILETIME ticks (100 ns from 1601-01-01) as Unix nanoseconds, saturating at the Int64 limits.
@@ -172,11 +170,134 @@ static int64_t unix_ns_from_filetime(uint64_t ticks) {
     uint64_t d = epoch - ticks;
     return d > most ? INT64_MIN : -((int64_t)d * 100);
 }
+
+// Unix nanoseconds as FILETIME ticks, rounded down to 100 ns. Every Int64 fits (1677 to 2262).
+static uint64_t filetime_from_unix_ns(int64_t ns) {
+    int64_t ticks = ns / 100 - (ns % 100 < 0 ? 1 : 0);
+    return (uint64_t)(ticks + 116444736000000000LL);
+}
+
+// The status of a GetLastError() code. The numbers are spelled out so that every platform's test
+// build can check the mapping.
+static int32_t status_of_win(uint32_t e) {
+    switch (e) {
+    case 2:   // ERROR_FILE_NOT_FOUND
+    case 3:   // ERROR_PATH_NOT_FOUND
+    case 53:  // ERROR_BAD_NETPATH
+    case 123: // ERROR_INVALID_NAME
+        return PION_FS_OPS_E_NOT_FOUND;
+    case 5:    // ERROR_ACCESS_DENIED
+    case 19:   // ERROR_WRITE_PROTECT
+    case 1314: // ERROR_PRIVILEGE_NOT_HELD
+        return PION_FS_OPS_E_PERMISSION;
+    case 32: // ERROR_SHARING_VIOLATION: another handle is open without the sharing this needs
+    case 33: // ERROR_LOCK_VIOLATION
+        return PION_FS_OPS_E_BUSY;
+    case 267: // ERROR_DIRECTORY
+        return PION_FS_OPS_E_NOT_DIR;
+    case 681:  // ERROR_STOPPED_ON_SYMLINK
+    case 1921: // ERROR_CANT_RESOLVE_FILENAME
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    case 80:  // ERROR_FILE_EXISTS
+    case 183: // ERROR_ALREADY_EXISTS
+        return PION_FS_OPS_E_ALREADY_EXISTS;
+    case 145: // ERROR_DIR_NOT_EMPTY
+        return PION_FS_OPS_E_NOT_EMPTY;
+    case 8:  // ERROR_NOT_ENOUGH_MEMORY
+    case 14: // ERROR_OUTOFMEMORY
+        return PION_FS_OPS_E_NOMEM;
+    case 1:  // ERROR_INVALID_FUNCTION
+    case 50: // ERROR_NOT_SUPPORTED
+        return PION_FS_OPS_E_UNSUPPORTED;
+    default:
+        if (e == 0 || e > 100000) {
+            return PION_FS_OPS_E_OS_BASE - 1;
+        }
+        return PION_FS_OPS_E_OS_BASE - (int32_t)e;
+    }
+}
+
+// Paths as UTF-16 code units (`wchar_t` on Windows).
+static int is_sep16(uint16_t c) { return c == '/' || c == '\\'; }
+static int is_drive16(const uint16_t *p, size_t n) {
+    return n >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':';
+}
+// `\\?\` and `\\.\`: names the system takes without its MAX_PATH limit, or devices.
+static int is_device16(const uint16_t *p, size_t n) {
+    return n >= 4 && is_sep16(p[0]) && is_sep16(p[1]) && (p[2] == '?' || p[2] == '.') && is_sep16(p[3]);
+}
+
+#define VERBATIM_EXTRA 6 // units `verbatim_path` can add
+
+// Writes the long-path form of the absolute path `p[0..n)` to `out` (room for n + VERBATIM_EXTRA
+// units) and returns its length: `C:\x` is `\\?\C:\x`, `\\server\share\x` is
+// `\\?\UNC\server\share\x`, `/` turns into `\`. Any other path (`\\?\`, `\\.\`, relative) is copied
+// as it is. `.` and `..` must be resolved before: the system does not do it behind the prefix.
+static size_t verbatim_path(const uint16_t *p, size_t n, uint16_t *out) {
+    static const char unc[] = "\\\\?\\UNC";
+    size_t at = 0, from = 0;
+    if (n >= 3 && is_drive16(p, n) && is_sep16(p[2])) {
+        at = 4;
+    } else if (n >= 3 && is_sep16(p[0]) && is_sep16(p[1]) && !is_sep16(p[2]) && !is_device16(p, n)) {
+        at = 7;
+        from = 1; // one of the two leading separators
+    } else {
+        memcpy(out, p, n * sizeof(*p));
+        return n;
+    }
+    for (size_t i = 0; i < at; i++) {
+        out[i] = (uint16_t)unc[i];
+    }
+    for (size_t i = from; i < n; i++) {
+        out[at++] = p[i] == '/' ? (uint16_t)'\\' : p[i];
+    }
+    return at;
+}
+
+// Units of the part of a path that names its volume, the separator behind it included: 3 for
+// `C:\x`, 7 for `\\?\C:\x`, all of `\\server\share\`, 1 for `\x`, 0 for a relative path.
+static size_t root_units(const uint16_t *p, size_t n) {
+    size_t i = 0;
+    int parts = 0; // components that belong to the root
+    if (is_device16(p, n)) {
+        i = 4;
+        parts = 1;
+        if (n >= 8 && (p[4] | 32) == 'u' && (p[5] | 32) == 'n' && (p[6] | 32) == 'c' && is_sep16(p[7])) {
+            i = 8;
+            parts = 2;
+        }
+    } else if (is_drive16(p, n)) {
+        return n >= 3 && is_sep16(p[2]) ? 3 : 2;
+    } else if (n >= 2 && is_sep16(p[0]) && is_sep16(p[1])) {
+        i = 2;
+        parts = 2;
+    } else {
+        return n >= 1 && is_sep16(p[0]) ? 1 : 0;
+    }
+    while (i < n && parts > 0) {
+        parts -= is_sep16(p[i++]);
+    }
+    return i;
+}
+
+// Length of `p[0..n)` without its trailing separators, the root's own kept.
+static size_t trimmed_units(const uint16_t *p, size_t n) {
+    size_t root = root_units(p, n);
+    while (n > root && n > 1 && is_sep16(p[n - 1])) {
+        n--;
+    }
+    return n;
+}
 #endif
 
 #ifdef PION_FS_OPS_TESTING
 // Entries this thread's listings described from bulk directory attributes (test builds only).
 static _Thread_local int64_t t_bulk_records = 0;
+// What this thread flushed, and the errno its next flush of that kind fails with (0: none).
+static _Thread_local int64_t t_dir_syncs = 0;
+static _Thread_local int64_t t_full_syncs = 0;
+static _Thread_local int32_t t_dir_sync_error = 0;
+static _Thread_local int32_t t_full_sync_error = 0;
 #endif
 
 // ---------------------------------------------------------------------------------------------
@@ -307,7 +428,9 @@ static int64_t publish(pion_fs_ops_fd_t fd, int32_t kind, int64_t opened_size) {
     return handle;
 }
 
-#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+// PION_FS_OPS_NO_WATCH builds the fallback of platforms without a watcher anywhere (tests).
+#if !defined(PION_FS_OPS_NO_WATCH) && \
+    (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32))
 #define PION_FS_OPS_HAS_WATCH 1
 #else
 #define PION_FS_OPS_HAS_WATCH 0
@@ -422,6 +545,7 @@ static int is_sep(char c) { return c == '/' || c == '\\'; }
 #define PION_FS_OPS_MAX_DEPTH 128
 #define WALK_MK 1  // create missing intermediate directories (0755)
 #define WALK_DIR 2 // the leaf is a directory: one trailing separator is accepted
+#define WALK_SYNC 4 // with WALK_MK: fsync the parent of every directory made (nothing to do on Windows)
 static int split_rel(const char *rel, int64_t len, int64_t *offs, int64_t *lens, int dir_ok) {
     if (len <= 0 || is_sep(rel[0])) {
         return -1;
@@ -806,6 +930,40 @@ static int retry_fsync(int fd) {
     } while (rc != 0 && errno == EINTR);
     return rc;
 }
+// The status of a flush the caller asked for by itself: what the filesystem cannot do is
+// PION_FS_OPS_E_UNSUPPORTED, never success.
+static int32_t flush_status(int e) {
+    return e == EINVAL || e == ENOTSUP || e == EOPNOTSUPP || e == ENOSYS || e == ENOTTY ? PION_FS_OPS_E_UNSUPPORTED
+                                                                                      : map_errno(e);
+}
+// Flushes `fd` through the drive's own cache. Apple's fsync(2) stops at the drive, only
+// F_FULLFSYNC goes on; elsewhere fsync(2) does both.
+static int32_t full_sync_fd(int fd) {
+#ifdef PION_FS_OPS_TESTING
+    if (t_full_sync_error != 0) {
+        int e = t_full_sync_error;
+        t_full_sync_error = 0;
+        return flush_status(e);
+    }
+#endif
+#if defined(__APPLE__)
+    int rc;
+    do {
+        rc = fcntl(fd, F_FULLFSYNC);
+    } while (rc == -1 && errno == EINTR);
+    if (rc == -1) {
+        return flush_status(errno);
+    }
+#else
+    if (retry_fsync(fd) != 0) {
+        return flush_status(errno);
+    }
+#endif
+#ifdef PION_FS_OPS_TESTING
+    t_full_syncs++;
+#endif
+    return 0;
+}
 static int retry_ftruncate(int fd, off_t n) {
     int rc;
     do {
@@ -999,12 +1157,8 @@ static int32_t stat_impl(const char *path, int64_t path_len, int32_t follow, uin
     return 0;
 }
 
-void *pion_fs_ops_readlink(const char *path, int64_t path_len, int64_t *out_len, int32_t *out_status) {
-    set64(out_len, 0);
-    if (!path_ok(path, path_len)) {
-        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
-        return NULL;
-    }
+// The target of the link `path` (relative to directory `dfd`), malloc'd.
+static void *read_link_at(int dfd, const char *path, int64_t *out_len, int32_t *out_status) {
     size_t cap = 256;
     for (;;) {
         char *buf = (char *)malloc(cap + 1);
@@ -1012,7 +1166,7 @@ void *pion_fs_ops_readlink(const char *path, int64_t path_len, int64_t *out_len,
             set32(out_status, PION_FS_OPS_E_NOMEM);
             return NULL;
         }
-        ssize_t n = readlink(path, buf, cap);
+        ssize_t n = readlinkat(dfd, path, buf, cap);
         if (n < 0) {
             int e = errno;
             free(buf);
@@ -1032,6 +1186,15 @@ void *pion_fs_ops_readlink(const char *path, int64_t path_len, int64_t *out_len,
         }
         cap *= 4;
     }
+}
+
+void *pion_fs_ops_readlink(const char *path, int64_t path_len, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    if (!path_ok(path, path_len)) {
+        set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
+        return NULL;
+    }
+    return read_link_at(AT_FDCWD, path, out_len, out_status);
 }
 
 // A growable byte string for path assembly.
@@ -1257,6 +1420,27 @@ int32_t pion_fs_ops_utimes(const char *path, int64_t path_len, double atime_ms, 
         return map_errno(errno);
     }
     return 0;
+}
+
+// Unix nanoseconds as a timespec (floor seconds); 0 when they do not fit this system's time_t.
+static int ns_split(int64_t ns, struct timespec *ts) {
+    int64_t sec = ns / 1000000000LL;
+    int64_t rem = ns % 1000000000LL;
+    if (rem < 0) {
+        sec -= 1;
+        rem += 1000000000LL;
+    }
+    ts->tv_sec = (time_t)sec;
+    ts->tv_nsec = (long)rem;
+    return (int64_t)ts->tv_sec == sec;
+}
+
+int32_t pion_fs_ops_utimes_ns(const char *path, int64_t path_len, int64_t atime_ns, int64_t mtime_ns, int32_t nofollow) {
+    struct timespec ts[2];
+    if (!path_ok(path, path_len) || !ns_split(atime_ns, &ts[0]) || !ns_split(mtime_ns, &ts[1])) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    return utimensat(AT_FDCWD, path, ts, nofollow ? AT_SYMLINK_NOFOLLOW : 0) == 0 ? 0 : map_errno(errno);
 }
 
 int32_t pion_fs_ops_truncate(const char *path, int64_t path_len, int64_t size) {
@@ -1695,6 +1879,23 @@ static int dir_sync_ignorable(int e) {
     return e == EINVAL || e == EROFS || e == EBADF || e == ENOTSUP || e == EOPNOTSUPP || e == ENOSYS ||
            e == EPERM || e == EACCES;
 }
+// fsync of an open directory: 0 or the errno.
+static int dir_fsync(int dfd) {
+#ifdef PION_FS_OPS_TESTING
+    t_dir_syncs++;
+    if (t_dir_sync_error != 0) {
+        int e = t_dir_sync_error;
+        t_dir_sync_error = 0;
+        return e;
+    }
+#endif
+    return retry_fsync(dfd) == 0 ? 0 : errno;
+}
+// The same after a change that already happened.
+static int32_t sync_changed_dir(int dfd) {
+    int e = dir_fsync(dfd);
+    return e == 0 || dir_sync_ignorable(e) ? 0 : map_errno(e);
+}
 static int32_t sync_parent_dir(const char *path, size_t len) {
     while (len > 1 && path[len - 1] == '/') {
         len--; // the parent of `a/b/` is `a`
@@ -1723,9 +1924,7 @@ static int32_t sync_parent_dir(const char *path, size_t len) {
     if (fd < 0) {
         rc = dir_sync_ignorable(errno) ? 0 : map_errno(errno);
     } else {
-        if (retry_fsync(fd) != 0 && !dir_sync_ignorable(errno)) {
-            rc = map_errno(errno);
-        }
+        rc = sync_changed_dir(fd);
         close(fd);
     }
     if (dir != small) {
@@ -2238,6 +2437,20 @@ static int open_root(const char *root, int64_t root_len, int32_t *st) {
     return dfd;
 }
 
+// Opens directory `name` of `dfd`, never through a link.
+static int open_dir_at(int dfd, const char *name, int32_t *st) {
+    int fd = retry_openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0) {
+        int32_t rc = map_errno(errno);
+        struct stat ls;
+        if (fstatat(dfd, name, &ls, AT_SYMLINK_NOFOLLOW) == 0) {
+            rc = S_ISLNK(ls.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : (S_ISDIR(ls.st_mode) ? rc : PION_FS_OPS_E_NOT_DIR);
+        }
+        *st = rc;
+    }
+    return fd;
+}
+
 typedef struct walk {
     int dfd;        // the leaf's parent directory
     char leaf[256]; // the leaf name
@@ -2264,17 +2477,16 @@ static int32_t walk_under(const char *root, int64_t root_len, const char *rel, i
     for (int i = 0; i + 1 < n; i++) {
         memcpy(seg, rel + offs[i], (size_t)lens[i]);
         seg[lens[i]] = 0;
-        if ((flags & WALK_MK) != 0) {
-            (void)mkdirat(dfd, seg, 0755);
-        }
-        int next = retry_openat(dfd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
-        if (next < 0) {
-            int e = errno;
-            struct stat st;
-            int32_t rc = map_errno(e);
-            if (fstatat(dfd, seg, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                rc = S_ISLNK(st.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : (S_ISDIR(st.st_mode) ? rc : PION_FS_OPS_E_NOT_DIR);
+        if ((flags & WALK_MK) != 0 && mkdirat(dfd, seg, 0755) == 0 && (flags & WALK_SYNC) != 0) {
+            int32_t rc = sync_changed_dir(dfd);
+            if (rc != 0) {
+                close(dfd);
+                return rc;
             }
+        }
+        int32_t rc = 0;
+        int next = open_dir_at(dfd, seg, &rc);
+        if (next < 0) {
             close(dfd);
             return rc;
         }
@@ -2463,14 +2675,25 @@ static int32_t lstat_at(int dfd, const char *leaf, struct stat *st) {
     return fstatat(dfd, leaf, st, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : map_errno(errno);
 }
 
+// After a move: the directory that got the name first, then the one that lost it (once if they are
+// the same), so that a crash in between leaves both names rather than none.
+static int32_t sync_moved(int from, int to) {
+    int32_t rc = sync_changed_dir(to);
+    struct stat a, b;
+    if (rc == 0 && (fstat(from, &a) != 0 || fstat(to, &b) != 0 || a.st_dev != b.st_dev || a.st_ino != b.st_ino)) {
+        rc = sync_changed_dir(from);
+    }
+    return rc;
+}
+
 int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
-                                        const char *dst, int64_t dst_len) {
+                                        const char *dst, int64_t dst_len, int32_t sync_dir) {
     walk_t s, d;
     int32_t rc = walk_under(root, root_len, src, src_len, 0, &s);
     if (rc != 0) {
         return rc;
     }
-    rc = walk_under(root, root_len, dst, dst_len, WALK_MK, &d);
+    rc = walk_under(root, root_len, dst, dst_len, WALK_MK | (sync_dir ? WALK_SYNC : 0), &d);
     if (rc != 0) {
         close(s.dfd);
         return rc;
@@ -2505,19 +2728,22 @@ int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, 
             }
         }
     }
+    if (rc == 0 && sync_dir) {
+        rc = sync_moved(s.dfd, d.dfd);
+    }
     close(d.dfd);
     close(s.dfd);
     return rc;
 }
 
 int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
-                                      const char *dst, int64_t dst_len) {
+                                      const char *dst, int64_t dst_len, int32_t sync_dir) {
     walk_t s, d;
     int32_t rc = walk_under(root, root_len, src, src_len, 0, &s);
     if (rc != 0) {
         return rc;
     }
-    rc = walk_under(root, root_len, dst, dst_len, WALK_MK, &d);
+    rc = walk_under(root, root_len, dst, dst_len, WALK_MK | (sync_dir ? WALK_SYNC : 0), &d);
     if (rc != 0) {
         close(s.dfd);
         return rc;
@@ -2536,18 +2762,21 @@ int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, co
     if (rc == 0 && renameat(s.dfd, s.leaf, d.dfd, d.leaf) != 0) {
         rc = map_errno(errno);
     }
+    if (rc == 0 && sync_dir) {
+        rc = sync_moved(s.dfd, d.dfd);
+    }
     close(d.dfd);
     close(s.dfd);
     return rc;
 }
 
 int32_t pion_fs_ops_write_atomic_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
-                                   const uint8_t *data, int64_t len, int32_t mode) {
+                                   const uint8_t *data, int64_t len, int32_t mode, int32_t sync_dir) {
     if (len < 0 || (len > 0 && data == NULL) || mode > 07777) {
         return PION_FS_OPS_E_INVALID_INPUT;
     }
     walk_t w;
-    int32_t rc = walk_under(root, root_len, rel, rel_len, WALK_MK, &w);
+    int32_t rc = walk_under(root, root_len, rel, rel_len, WALK_MK | (sync_dir ? WALK_SYNC : 0), &w);
     if (rc != 0) {
         return rc;
     }
@@ -2595,8 +2824,9 @@ int32_t pion_fs_ops_write_atomic_under(const char *root, int64_t root_len, const
         close(w.dfd);
         return rc;
     }
+    rc = sync_dir ? sync_changed_dir(w.dfd) : 0;
     close(w.dfd);
-    return 0;
+    return rc;
 }
 
 int32_t pion_fs_ops_unlink_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len) {
@@ -2649,20 +2879,282 @@ int32_t pion_fs_ops_ensure_dir_mode_under(const char *root, int64_t root_len, co
         close(w.dfd);
         return rc;
     }
-    int cfd = retry_openat(w.dfd, w.leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    int cfd = open_dir_at(w.dfd, w.leaf, &rc);
+    close(w.dfd);
     if (cfd < 0) {
+        return rc;
+    }
+    rc = fchmod(cfd, m) == 0 ? 0 : map_errno(errno);
+    close(cfd);
+    return rc;
+}
+
+// Opens the directory at `rel` (empty or `.`: the root itself).
+static int open_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t *st) {
+    if (rel_len == 0 || (rel_len == 1 && rel[0] == '.')) {
+        return open_root(root, root_len, st);
+    }
+    walk_t w;
+    *st = walk_under(root, root_len, rel, rel_len, WALK_DIR, &w);
+    if (*st != 0) {
+        return -1;
+    }
+    int dfd = open_dir_at(w.dfd, w.leaf, st);
+    close(w.dfd);
+    return dfd;
+}
+
+int32_t pion_fs_ops_sync_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t full) {
+    if (!path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    int32_t rc = 0;
+    int dfd = open_dir_under(root, root_len, rel, rel_len, &rc);
+    if (dfd < 0) {
+        return rc;
+    }
+    if (full) {
+        rc = full_sync_fd(dfd);
+    } else {
+        int e = dir_fsync(dfd);
+        rc = e == 0 ? 0 : flush_status(e);
+    }
+    close(dfd);
+    return rc;
+}
+
+int32_t pion_fs_ops_mkdir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t mode,
+                            int32_t recursive, int32_t sync_dir) {
+    if (mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len,
+                            WALK_DIR | (recursive ? WALK_MK : 0) | (sync_dir ? WALK_SYNC : 0), &w);
+    if (rc != 0) {
+        return rc;
+    }
+    if (mkdirat(w.dfd, w.leaf, (mode_t)(mode > 0 ? mode : (recursive ? 0755 : 0700))) == 0) {
+        rc = sync_dir ? sync_changed_dir(w.dfd) : 0;
+    } else {
         int e = errno;
         struct stat st;
         rc = map_errno(e);
-        if (fstatat(w.dfd, w.leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-            rc = S_ISLNK(st.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : (S_ISDIR(st.st_mode) ? rc : PION_FS_OPS_E_NOT_DIR);
+        if (e == EEXIST && recursive && fstatat(w.dfd, w.leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            rc = S_ISDIR(st.st_mode) ? 0 : (S_ISLNK(st.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : PION_FS_OPS_E_NOT_DIR);
         }
-        close(w.dfd);
-        return rc;
     }
     close(w.dfd);
-    rc = fchmod(cfd, m) == 0 ? 0 : map_errno(errno);
-    close(cfd);
+    return rc;
+}
+
+int32_t pion_fs_ops_symlink_under(const char *root, int64_t root_len, const char *target, int64_t target_len,
+                              const char *rel, int64_t rel_len, int32_t is_dir, int32_t sync_dir) {
+    (void)is_dir;
+    if (!path_ok(target, target_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, WALK_MK | (sync_dir ? WALK_SYNC : 0), &w);
+    if (rc != 0) {
+        return rc;
+    }
+    if (symlinkat(target, w.dfd, w.leaf) != 0) {
+        rc = map_errno(errno);
+    } else if (sync_dir) {
+        rc = sync_changed_dir(w.dfd);
+    }
+    close(w.dfd);
+    return rc;
+}
+
+void *pion_fs_ops_readlink_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t *out_len,
+                             int32_t *out_status) {
+    set64(out_len, 0);
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        set32(out_status, rc);
+        return NULL;
+    }
+    void *p = read_link_at(w.dfd, w.leaf, out_len, out_status);
+    close(w.dfd);
+    return p;
+}
+
+// Test builds may have the first open refused, /proc missing, and something happen to the name between
+// the look at a file and its change.
+#ifdef PION_FS_OPS_TESTING
+static _Thread_local int32_t t_set_meta_flags = 0;
+static _Thread_local void (*t_set_meta_hook)(void) = NULL;
+#define SET_META_REFUSED 1
+#define SET_META_NO_PROC 2
+#define SET_META_TEST(flag) ((t_set_meta_flags & (flag)) != 0)
+
+static void set_meta_hook(void) {
+    void (*hook)(void) = t_set_meta_hook;
+    t_set_meta_hook = NULL;
+    if (hook != NULL) {
+        hook();
+    }
+}
+#define SET_META_HOOK() set_meta_hook()
+
+void pion_fs_ops_test_set_meta(int32_t flags, void (*hook)(void)) {
+    t_set_meta_flags = flags;
+    t_set_meta_hook = hook;
+}
+#else
+#define SET_META_TEST(flag) 0
+#define SET_META_HOOK() ((void)0)
+#endif
+
+static int32_t chmod_status(int e) {
+    return e == ENOTSUP || e == EOPNOTSUPP ? PION_FS_OPS_E_UNSUPPORTED : map_errno(e);
+}
+
+static int same_node(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && (S_ISREG(b->st_mode) || S_ISDIR(b->st_mode));
+}
+
+// Mode, time and read-back through one descriptor open for reading. `st` holds what it has now.
+static int32_t set_meta_fd(int fd, int32_t mode, const struct timespec ts[2], struct stat *st) {
+    if (mode >= 0 && fchmod(fd, (mode_t)mode) != 0) {
+        return chmod_status(errno);
+    }
+    return futimens(fd, ts) == 0 && fstat(fd, st) == 0 ? 0 : map_errno(errno);
+}
+
+#if defined(__linux__) && defined(O_PATH)
+// For a file its owner may not open: O_PATH asks for no permission on the file, and its entry in /proc
+// leads chmod and utimensat to exactly the file it holds, whatever happens to the name meanwhile.
+// Bionic has no fchmodat(.., AT_SYMLINK_NOFOLLOW) that works, so this is also the only way there.
+// `*no_proc` is set, nothing was changed and `st` holds the file looked at when /proc is not mounted.
+static int32_t set_meta_pinned(const walk_t *w, int32_t mode, const struct timespec ts[2], struct stat *st, int *no_proc) {
+    int fd = retry_openat(w->dfd, w->leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return map_errno(errno);
+    }
+    char proc[40];
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+    int32_t rc = 0;
+    if (fstat(fd, st) != 0) {
+        rc = map_errno(errno);
+    } else if (!S_ISREG(st->st_mode) && !S_ISDIR(st->st_mode)) {
+        rc = nonreg_status(st->st_mode);
+    } else {
+        if (SET_META_TEST(SET_META_NO_PROC)) {
+            close(fd);
+            *no_proc = 1;
+            return 0;
+        }
+        SET_META_HOOK();
+        if (mode >= 0 && chmod(proc, (mode_t)mode) != 0) {
+            *no_proc = errno == ENOENT;
+            rc = chmod_status(errno);
+        } else if (utimensat(AT_FDCWD, proc, ts, 0) != 0) {
+            *no_proc = mode < 0 && errno == ENOENT;
+            rc = map_errno(errno);
+        } else if (fstat(fd, st) != 0) {
+            rc = map_errno(errno);
+        }
+    }
+    close(fd);
+    return rc;
+}
+#endif
+
+// The same by name, never through a link, where nothing else is left. Once the new mode lets the owner
+// read, the rest goes through a descriptor. A name that means another file by the end, or already now
+// than `seen` (NULL: not looked at yet), is SYMLINK_LOOP.
+static int32_t set_meta_by_name(const walk_t *w, int32_t mode, const struct timespec ts[2], const struct stat *seen,
+                                struct stat *st) {
+    struct stat was;
+    if (fstatat(w->dfd, w->leaf, &was, AT_SYMLINK_NOFOLLOW) != 0) {
+        return map_errno(errno);
+    }
+    if (!S_ISREG(was.st_mode) && !S_ISDIR(was.st_mode)) {
+        return nonreg_status(was.st_mode);
+    }
+    if (seen != NULL && !same_node(seen, &was)) {
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    }
+    SET_META_HOOK();
+    int32_t rc = 0;
+    if (mode >= 0 && fchmodat(w->dfd, w->leaf, (mode_t)mode, AT_SYMLINK_NOFOLLOW) != 0) {
+        rc = chmod_status(errno);
+    } else {
+        int fd = -1;
+        if (mode >= 0 && (mode & 0400) != 0) {
+            fd = retry_openat(w->dfd, w->leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+        }
+        if (fd >= 0) {
+            if (fstat(fd, st) != 0) {
+                rc = map_errno(errno);
+            } else {
+                rc = same_node(&was, st) ? set_meta_fd(fd, -1, ts, st) : PION_FS_OPS_E_SYMLINK_LOOP;
+            }
+            close(fd);
+            return rc;
+        }
+        if (utimensat(w->dfd, w->leaf, ts, AT_SYMLINK_NOFOLLOW) != 0) {
+            rc = map_errno(errno);
+        }
+    }
+    if (fstatat(w->dfd, w->leaf, st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return rc != 0 ? rc : map_errno(errno);
+    }
+    return same_node(&was, st) ? rc : PION_FS_OPS_E_SYMLINK_LOOP;
+}
+
+int32_t pion_fs_ops_set_meta_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t mode,
+                               int64_t mtime_ns, uint8_t *out) {
+    struct timespec ts[2];
+    if (out == NULL || mode < -1 || mode > 07777 || !ns_split(mtime_ns, &ts[1])) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    ts[0].tv_sec = 0;
+    ts[0].tv_nsec = UTIME_OMIT; // the access time stays
+    walk_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    struct stat st;
+    int fd = -1;
+    int e = EACCES;
+    if (!SET_META_TEST(SET_META_REFUSED)) {
+        fd = retry_openat(w.dfd, w.leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+        e = errno;
+    }
+    if (fd >= 0) {
+        if (fstat(fd, &st) != 0) {
+            rc = map_errno(errno);
+        } else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
+            rc = nonreg_status(st.st_mode);
+        } else {
+            rc = set_meta_fd(fd, mode, ts, &st);
+        }
+        close(fd);
+    } else if (e != EACCES) {
+        rc = leaf_open_status(w.dfd, w.leaf, e);
+    } else { // an owner may change a file that its mode does not let them open
+#if defined(__linux__) && defined(O_PATH)
+        int no_proc = 0;
+        rc = set_meta_pinned(&w, mode, ts, &st, &no_proc);
+        if (no_proc) {
+            struct stat seen = st;
+            rc = set_meta_by_name(&w, mode, ts, &seen, &st);
+        }
+#else
+        rc = set_meta_by_name(&w, mode, ts, NULL, &st);
+#endif
+    }
+    close(w.dfd);
+    if (rc == 0) {
+        put_i64(out, (int64_t)(st.st_mode & 07777));
+        put_i64(out + 8, unix_ns_from_timespec((int64_t)st.st_mtime, (int64_t)ST_MTIM_NS(st)));
+    }
     return rc;
 }
 
@@ -2672,34 +3164,11 @@ static void *read_dir_under_impl(const char *root, int64_t root_len, const char 
         set32(out_status, PION_FS_OPS_E_INVALID_INPUT);
         return NULL;
     }
-    int dfd;
-    if (rel_len == 0 || (rel_len == 1 && rel[0] == '.')) {
-        int32_t rst = 0;
-        dfd = open_root(root, root_len, &rst);
-        if (dfd < 0) {
-            set32(out_status, rst);
-            return NULL;
-        }
-    } else {
-        walk_t w;
-        int32_t rc = walk_under(root, root_len, rel, rel_len, WALK_DIR, &w);
-        if (rc != 0) {
-            set32(out_status, rc);
-            return NULL;
-        }
-        dfd = retry_openat(w.dfd, w.leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
-        if (dfd < 0) {
-            int e = errno;
-            struct stat st;
-            rc = map_errno(e);
-            if (fstatat(w.dfd, w.leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                rc = S_ISLNK(st.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : (S_ISDIR(st.st_mode) ? rc : PION_FS_OPS_E_NOT_DIR);
-            }
-            close(w.dfd);
-            set32(out_status, rc);
-            return NULL;
-        }
-        close(w.dfd);
+    int32_t rc = 0;
+    int dfd = open_dir_under(root, root_len, rel, rel_len, &rc);
+    if (dfd < 0) {
+        set32(out_status, rc);
+        return NULL;
     }
     return list_dirfd(dfd, sorted, 1, extended, out_len, out_status);
 }
@@ -2854,6 +3323,16 @@ int32_t pion_fs_ops_file_fsync(int64_t handle) {
         return PION_FS_OPS_E_BAD_HANDLE;
     }
     int32_t rc = retry_fsync(s->fd) == 0 ? 0 : map_errno(errno);
+    release(s);
+    return rc;
+}
+
+int32_t pion_fs_ops_file_full_fsync(int64_t handle) {
+    pion_fs_ops_slot_t *s = acquire(handle, FILE_KINDS);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    int32_t rc = full_sync_fd(s->fd);
     release(s);
     return rc;
 }
@@ -3335,43 +3814,10 @@ static void os_message(int32_t os, char *buf, size_t cap);
 #define SH_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 #define SH_RW (FILE_SHARE_READ | FILE_SHARE_WRITE)
 
-static int32_t map_win(DWORD e) {
-    switch (e) {
-    case ERROR_FILE_NOT_FOUND:
-    case ERROR_PATH_NOT_FOUND:
-    case ERROR_INVALID_NAME:
-    case ERROR_BAD_NETPATH:
-        return PION_FS_OPS_E_NOT_FOUND;
-    case ERROR_ACCESS_DENIED:
-    case ERROR_SHARING_VIOLATION:
-    case ERROR_PRIVILEGE_NOT_HELD:
-    case ERROR_WRITE_PROTECT:
-        return PION_FS_OPS_E_PERMISSION;
-    case ERROR_DIRECTORY:
-        return PION_FS_OPS_E_NOT_DIR;
-    case ERROR_CANT_RESOLVE_FILENAME:
-    case ERROR_STOPPED_ON_SYMLINK:
-        return PION_FS_OPS_E_SYMLINK_LOOP;
-    case ERROR_FILE_EXISTS:
-    case ERROR_ALREADY_EXISTS:
-        return PION_FS_OPS_E_ALREADY_EXISTS;
-    case ERROR_DIR_NOT_EMPTY:
-        return PION_FS_OPS_E_NOT_EMPTY;
-    case ERROR_NOT_ENOUGH_MEMORY:
-    case ERROR_OUTOFMEMORY:
-        return PION_FS_OPS_E_NOMEM;
-    case ERROR_LOCK_VIOLATION:
-        return PION_FS_OPS_E_BUSY;
-    case ERROR_NOT_SUPPORTED:
-    case ERROR_INVALID_FUNCTION:
-        return PION_FS_OPS_E_UNSUPPORTED;
-    default:
-        if (e == 0 || e > 100000) {
-            return PION_FS_OPS_E_OS_BASE - 1;
-        }
-        return PION_FS_OPS_E_OS_BASE - (int32_t)e;
-    }
-}
+#if ERROR_SHARING_VIOLATION != 32 || ERROR_LOCK_VIOLATION != 33 || ERROR_CANT_RESOLVE_FILENAME != 1921
+#error "status_of_win spells out other numbers than the Windows headers"
+#endif
+static int32_t map_win(DWORD e) { return status_of_win((uint32_t)e); }
 static int32_t last_win(void) { return map_win(GetLastError()); }
 
 // Strict UTF-8 -> NUL-terminated UTF-16 (malloc'd); NULL on invalid UTF-8 or OOM (*st set).
@@ -3404,6 +3850,60 @@ static wchar_t *widen(const char *s, int64_t len, int32_t *st) {
     return w;
 }
 
+// A path argument as the system takes it at any length: made absolute and normalized as Windows
+// does for every path, then with the `\\?\` or `\\?\UNC\` prefix. One that already has a prefix is
+// passed on unchanged.
+static wchar_t *widen_path(const char *s, int64_t len, int32_t *st) {
+    wchar_t *w = widen(s, len, st);
+    if (w == NULL || is_device16(w, wcslen(w))) {
+        return w;
+    }
+    wchar_t *full = NULL;
+    DWORD cap = (DWORD)wcslen(w) + MAX_PATH;
+    DWORD n = 0;
+    for (;;) {
+        full = (wchar_t *)malloc((size_t)cap * sizeof(wchar_t));
+        if (full == NULL) {
+            *st = PION_FS_OPS_E_NOMEM;
+            break;
+        }
+        n = GetFullPathNameW(w, cap, full, NULL);
+        if (n > 0 && n < cap) {
+            break;
+        }
+        if (n == 0) {
+            *st = last_win();
+        }
+        free(full);
+        full = NULL;
+        if (n == 0) {
+            break;
+        }
+        cap = n + 1; // the current directory changed meanwhile, or is a long one
+    }
+    free(w);
+    if (full == NULL) {
+        return NULL;
+    }
+    wchar_t *out = (wchar_t *)malloc(((size_t)n + VERBATIM_EXTRA + 1) * sizeof(wchar_t));
+    if (out == NULL) {
+        *st = PION_FS_OPS_E_NOMEM;
+    } else {
+        out[verbatim_path(full, n, out)] = 0;
+    }
+    free(full);
+    return out;
+}
+
+// A confinement root: without trailing separators, so that a link is seen as one.
+static wchar_t *widen_root(const char *s, int64_t len, int32_t *st) {
+    wchar_t *w = widen_path(s, len, st);
+    if (w != NULL) {
+        w[trimmed_units(w, wcslen(w))] = 0;
+    }
+    return w;
+}
+
 // UTF-16 (n units) -> malloc'd UTF-8.
 static char *narrow(const wchar_t *w, int n, int64_t *out_len) {
     int m = n == 0 ? 0 : WideCharToMultiByte(CP_UTF8, 0, w, n, NULL, 0, NULL, NULL);
@@ -3425,7 +3925,7 @@ static char *narrow(const wchar_t *w, int n, int64_t *out_len) {
 
 #define WPATH(var, p, n)                                                                                               \
     int32_t var##_st = PION_FS_OPS_E_INVALID_INPUT;                                                                        \
-    wchar_t *var = path_ok(p, n) ? widen(p, n, &var##_st) : NULL
+    wchar_t *var = path_ok(p, n) ? widen_path(p, n, &var##_st) : NULL
 
 static const uint64_t EPOCH_DIFF_100NS = 116444736000000000ULL;
 
@@ -3654,19 +4154,8 @@ typedef struct {
     USHORT PrintNameLength;
 } pion_reparse_head_t;
 
-void *pion_fs_ops_readlink(const char *path, int64_t path_len, int64_t *out_len, int32_t *out_status) {
-    set64(out_len, 0);
-    WPATH(w, path, path_len);
-    if (w == NULL) {
-        set32(out_status, w_st);
-        return NULL;
-    }
-    HANDLE h = open_meta(w, 0, 0);
-    free(w);
-    if (h == INVALID_HANDLE_VALUE) {
-        set32(out_status, last_win());
-        return NULL;
-    }
+// The target of the link open as `h` (closed here), malloc'd.
+static void *read_link_h(HANDLE h, int64_t *out_len, int32_t *out_status) {
     uint8_t *buf = (uint8_t *)malloc(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
     if (buf == NULL) {
         CloseHandle(h);
@@ -3724,15 +4213,30 @@ void *pion_fs_ops_readlink(const char *path, int64_t path_len, int64_t *out_len,
     return s;
 }
 
-int32_t pion_fs_ops_symlink(const char *target, int64_t target_len, const char *link, int64_t link_len, int32_t is_dir) {
-    WPATH(t, target, target_len);
-    if (t == NULL) {
-        return t_st;
+void *pion_fs_ops_readlink(const char *path, int64_t path_len, int64_t *out_len, int32_t *out_status) {
+    set64(out_len, 0);
+    WPATH(w, path, path_len);
+    if (w == NULL) {
+        set32(out_status, w_st);
+        return NULL;
     }
-    WPATH(l, link, link_len);
-    if (l == NULL) {
-        free(t);
-        return l_st;
+    HANDLE h = open_meta(w, 0, 0);
+    int32_t rc = h == INVALID_HANDLE_VALUE ? last_win() : 0;
+    free(w);
+    if (rc != 0) {
+        set32(out_status, rc);
+        return NULL;
+    }
+    return read_link_h(h, out_len, out_status);
+}
+
+// Makes the link `at`. The target is stored as given but for `/`, which Windows does not follow
+// in one; it gets no prefix, since that would turn a relative target into nonsense.
+static int32_t symlink_w(const char *target, int64_t target_len, const wchar_t *at, int32_t is_dir) {
+    int32_t rc = PION_FS_OPS_E_INVALID_INPUT;
+    wchar_t *t = path_ok(target, target_len) ? widen(target, target_len, &rc) : NULL;
+    if (t == NULL) {
+        return rc;
     }
     for (wchar_t *c = t; *c; c++) {
         if (*c == L'/') {
@@ -3740,12 +4244,25 @@ int32_t pion_fs_ops_symlink(const char *target, int64_t target_len, const char *
         }
     }
     DWORD flags = is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
-    BOOLEAN ok = CreateSymbolicLinkW(l, t, flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
+    BOOLEAN ok = CreateSymbolicLinkW(at, t, flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
     if (!ok && GetLastError() == ERROR_INVALID_PARAMETER) {
-        ok = CreateSymbolicLinkW(l, t, flags);
+        ok = CreateSymbolicLinkW(at, t, flags);
     }
-    int32_t rc = ok ? 0 : last_win();
+    rc = ok ? 0 : last_win();
+    // A file link where a directory (or a link to one) is: Windows says ERROR_ACCESS_DENIED.
+    if (rc == PION_FS_OPS_E_PERMISSION && GetFileAttributesW(at) != INVALID_FILE_ATTRIBUTES) {
+        rc = PION_FS_OPS_E_ALREADY_EXISTS;
+    }
     free(t);
+    return rc;
+}
+
+int32_t pion_fs_ops_symlink(const char *target, int64_t target_len, const char *link, int64_t link_len, int32_t is_dir) {
+    WPATH(l, link, link_len);
+    if (l == NULL) {
+        return l_st;
+    }
+    int32_t rc = symlink_w(target, target_len, l, is_dir);
     free(l);
     return rc;
 }
@@ -3788,23 +4305,40 @@ int32_t pion_fs_ops_chmod(const char *path, int64_t path_len, int32_t mode) {
     return rc;
 }
 
-int32_t pion_fs_ops_utimes(const char *path, int64_t path_len, double atime_ms, double mtime_ms, int32_t nofollow) {
-    FILETIME at, mt;
-    if (!ms_to_ft(atime_ms, &at) || !ms_to_ft(mtime_ms, &mt)) {
-        return PION_FS_OPS_E_INVALID_INPUT;
-    }
+static FILETIME ft_of_ticks(uint64_t ticks) {
+    FILETIME ft;
+    ft.dwLowDateTime = (DWORD)(ticks & 0xFFFFFFFFu);
+    ft.dwHighDateTime = (DWORD)(ticks >> 32);
+    return ft;
+}
+
+static int32_t set_times(const char *path, int64_t path_len, FILETIME at, FILETIME mt, int32_t nofollow) {
     WPATH(w, path, path_len);
     if (w == NULL) {
         return w_st;
     }
     HANDLE h = open_meta(w, !nofollow, FILE_WRITE_ATTRIBUTES);
+    int32_t rc = h == INVALID_HANDLE_VALUE ? last_win() : 0;
     free(w);
-    if (h == INVALID_HANDLE_VALUE) {
-        return last_win();
+    if (rc != 0) {
+        return rc;
     }
-    int32_t rc = SetFileTime(h, NULL, &at, &mt) ? 0 : last_win();
+    rc = SetFileTime(h, NULL, &at, &mt) ? 0 : last_win();
     CloseHandle(h);
     return rc;
+}
+
+int32_t pion_fs_ops_utimes(const char *path, int64_t path_len, double atime_ms, double mtime_ms, int32_t nofollow) {
+    FILETIME at, mt;
+    if (!ms_to_ft(atime_ms, &at) || !ms_to_ft(mtime_ms, &mt)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    return set_times(path, path_len, at, mt, nofollow);
+}
+
+int32_t pion_fs_ops_utimes_ns(const char *path, int64_t path_len, int64_t atime_ns, int64_t mtime_ns, int32_t nofollow) {
+    return set_times(path, path_len, ft_of_ticks(filetime_from_unix_ns(atime_ns)),
+                     ft_of_ticks(filetime_from_unix_ns(mtime_ns)), nofollow);
 }
 
 static int32_t check_reg_h(HANDLE h) {
@@ -3999,18 +4533,8 @@ int32_t pion_fs_ops_mkdir(const char *path, int64_t path_len, int32_t mode, int3
         rc = mkdir_one_w(w, 0);
     } else {
         size_t n = wcslen(w);
-        // Skip a drive (`C:\`) or UNC (`\\server\share\`) prefix.
-        size_t start = 1;
-        if (n >= 3 && w[1] == L':') {
-            start = 3;
-        } else if (n >= 2 && (w[0] == L'\\' || w[0] == L'/') && (w[1] == L'\\' || w[1] == L'/')) {
-            int seps = 0;
-            for (start = 2; start < n && seps < 2; start++) {
-                if (w[start] == L'\\' || w[start] == L'/') {
-                    seps++;
-                }
-            }
-        }
+        size_t start = root_units(w, n);
+        start = start == 0 ? 1 : start;
         for (size_t i = start; i <= n && rc == 0; i++) {
             if (i == n || w[i] == L'\\' || w[i] == L'/') {
                 if (w[i - 1] == L'\\' || w[i - 1] == L'/') {
@@ -4149,7 +4673,7 @@ static int32_t volume_root(const char *path, int64_t len, wchar_t *root, DWORD c
     if (resolved == NULL) {
         return rc;
     }
-    wchar_t *wide = widen(resolved, resolved_len, &rc);
+    wchar_t *wide = resolved_len < MAX_PATH ? widen(resolved, resolved_len, &rc) : widen_path(resolved, resolved_len, &rc);
     free(resolved);
     if (wide == NULL) {
         return rc;
@@ -4158,6 +4682,14 @@ static int32_t volume_root(const char *path, int64_t len, wchar_t *root, DWORD c
         rc = last_win();
     }
     free(wide);
+    if (rc == 0 && is_device16(root, wcslen(root))) { // the same name a short path gives
+        size_t n = wcslen(root);
+        if (is_drive16(root + 4, n - 4)) {
+            memmove(root, root + 4, (n - 4 + 1) * sizeof(wchar_t));
+        } else if (n > 8 && wcsncmp(root + 4, L"UNC\\", 4) == 0) {
+            memmove(root + 1, root + 7, (n - 7 + 1) * sizeof(wchar_t));
+        }
+    }
     if (rc == 0 && GetDriveTypeW(root) != DRIVE_REMOTE) {
         wchar_t guid[50];
         if (!GetVolumeNameForVolumeMountPointW(root, guid, 50)) {
@@ -4653,16 +5185,11 @@ static int32_t walk_under(const char *root, int64_t root_len, const char *rel, i
         return PION_FS_OPS_E_INVALID_INPUT;
     }
     int32_t st = 0;
-    wchar_t *wr = widen(root, root_len, &st);
+    wchar_t *wr = widen_root(root, root_len, &st);
     if (wr == NULL) {
         return st;
     }
     size_t rl = wcslen(wr);
-    // Trailing separators go, but never the one of a drive root (`C:\`, `\\?\C:\`).
-    while (rl > 1 && (wr[rl - 1] == L'\\' || wr[rl - 1] == L'/') && wr[rl - 2] != L':') {
-        rl--;
-    }
-    wr[rl] = 0;
     // root + one separator + widened rel (UTF-16 units never exceed UTF-8 bytes).
     wchar_t *full = (wchar_t *)malloc((rl + (size_t)rel_len + 2) * sizeof(wchar_t));
     if (full == NULL) {
@@ -4688,7 +5215,9 @@ static int32_t walk_under(const char *root, int64_t root_len, const char *rel, i
             return cs;
         }
         size_t sl = wcslen(seg);
-        full[at++] = L'\\';
+        if (full[at - 1] != L'\\') { // the root of a volume ends with one
+            full[at++] = L'\\';
+        }
         memcpy(full + at, seg, (sl + 1) * sizeof(wchar_t));
         free(seg);
         if (i + 1 == n) {
@@ -4850,7 +5379,7 @@ int32_t pion_fs_ops_write_at_under(const char *root, int64_t root_len, const cha
 }
 
 static int32_t publish_under(const char *root, int64_t root_len, const char *src, int64_t src_len, const char *dst,
-                             int64_t dst_len, int replace) {
+                             int64_t dst_len, int replace, int32_t sync_dir) {
     walk_w_t s, d;
     int32_t rc = walk_under(root, root_len, src, src_len, 0, &s);
     if (rc != 0) {
@@ -4872,7 +5401,8 @@ static int32_t publish_under(const char *root, int64_t root_len, const char *src
                 CloseHandle(dh);
             }
         }
-        if (rc == 0 && !move_retry(s.full, d.full, replace ? MOVEFILE_REPLACE_EXISTING : 0)) {
+        if (rc == 0 && !move_retry(s.full, d.full,
+                                   (replace ? MOVEFILE_REPLACE_EXISTING : 0) | (sync_dir ? MOVEFILE_WRITE_THROUGH : 0))) {
             rc = last_win();
         }
     }
@@ -4882,17 +5412,17 @@ static int32_t publish_under(const char *root, int64_t root_len, const char *src
 }
 
 int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
-                                        const char *dst, int64_t dst_len) {
-    return publish_under(root, root_len, src, src_len, dst, dst_len, 0);
+                                        const char *dst, int64_t dst_len, int32_t sync_dir) {
+    return publish_under(root, root_len, src, src_len, dst, dst_len, 0, sync_dir);
 }
 
 int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
-                                      const char *dst, int64_t dst_len) {
-    return publish_under(root, root_len, src, src_len, dst, dst_len, 1);
+                                      const char *dst, int64_t dst_len, int32_t sync_dir) {
+    return publish_under(root, root_len, src, src_len, dst, dst_len, 1, sync_dir);
 }
 
 int32_t pion_fs_ops_write_atomic_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
-                                   const uint8_t *data, int64_t len, int32_t mode) {
+                                   const uint8_t *data, int64_t len, int32_t mode, int32_t sync_dir) {
     if (mode > 07777) { // validated as on POSIX; Windows has no mode bits to set
         return PION_FS_OPS_E_INVALID_INPUT;
     }
@@ -4927,7 +5457,7 @@ int32_t pion_fs_ops_write_atomic_under(const char *root, int64_t root_len, const
             rc = last_win();
         }
         CloseHandle(h);
-        if (rc == 0 && !move_retry(tmp, w.full, MOVEFILE_REPLACE_EXISTING)) {
+        if (rc == 0 && !move_retry(tmp, w.full, MOVEFILE_REPLACE_EXISTING | (sync_dir ? MOVEFILE_WRITE_THROUGH : 0))) {
             rc = last_win();
         }
         if (rc != 0) {
@@ -5007,16 +5537,11 @@ static void *read_dir_under_impl(const char *root, int64_t root_len, const char 
     }
     int32_t rc = 0;
     if (rel_len == 0 || (rel_len == 1 && rel[0] == '.')) {
-        wchar_t *wr = widen(root, root_len, &rc);
+        wchar_t *wr = widen_root(root, root_len, &rc);
         if (wr == NULL) {
             set32(out_status, rc);
             return NULL;
         }
-        size_t rl = wcslen(wr);
-        while (rl > 1 && (wr[rl - 1] == L'\\' || wr[rl - 1] == L'/') && wr[rl - 2] != L':') {
-            rl--;
-        }
-        wr[rl] = 0;
         HANDLE h = open_dir_held(wr, &rc);
         void *r = NULL;
         if (h == INVALID_HANDLE_VALUE) {
@@ -5052,15 +5577,10 @@ static int32_t stat_under_impl(const char *root, int64_t root_len, const char *r
     }
     int32_t rc = 0;
     if (rel_len == 0 || (rel_len == 1 && rel[0] == '.')) {
-        wchar_t *wr = widen(root, root_len, &rc);
+        wchar_t *wr = widen_root(root, root_len, &rc);
         if (wr == NULL) {
             return rc;
         }
-        size_t rl = wcslen(wr);
-        while (rl > 1 && (wr[rl - 1] == L'\\' || wr[rl - 1] == L'/') && wr[rl - 2] != L':') {
-            rl--;
-        }
-        wr[rl] = 0;
         HANDLE h = open_dir_held(wr, &rc);
         free(wr);
         if (h == INVALID_HANDLE_VALUE) {
@@ -5096,6 +5616,149 @@ static int32_t stat_under_impl(const char *root, int64_t root_len, const char *r
     }
     memcpy(out, rec, extended ? PION_FS_OPS_STAT_EX_SIZE : PION_FS_OPS_STAT_SIZE);
     return 0;
+}
+
+int32_t pion_fs_ops_sync_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t full) {
+    (void)full; // FlushFileBuffers goes through the drive's cache already
+    if (!path_ok(root, root_len) || !rel_ok(rel, rel_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_w_t w;
+    memset(&w, 0, sizeof(w));
+    int32_t rc = 0;
+    if (rel_len == 0 || (rel_len == 1 && rel[0] == '.')) {
+        w.full = widen_root(root, root_len, &rc);
+    } else {
+        rc = walk_under(root, root_len, rel, rel_len, WALK_DIR, &w);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    // Held while it is opened again: only a handle that may write can be flushed.
+    HANDLE held = open_dir_held(w.full, &rc);
+    if (held != INVALID_HANDLE_VALUE) {
+        HANDLE h = CreateFileW(w.full, FILE_WRITE_DATA, SH_ALL, NULL, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            rc = last_win();
+        } else {
+            rc = FlushFileBuffers(h) ? 0 : last_win();
+            CloseHandle(h);
+        }
+        CloseHandle(held);
+    }
+    walk_w_free(&w);
+    return rc;
+}
+
+int32_t pion_fs_ops_mkdir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t mode,
+                            int32_t recursive, int32_t sync_dir) {
+    (void)sync_dir; // the filesystem's journal has it; no call asks for more
+    if (mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, WALK_DIR | (recursive ? WALK_MK : 0), &w);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!CreateDirectoryW(w.full, NULL)) {
+        rc = last_win();
+        if (rc == PION_FS_OPS_E_ALREADY_EXISTS && recursive) {
+            rc = 0;
+            HANDLE h = open_dir_held(w.full, &rc);
+            if (h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+            }
+        }
+    }
+    walk_w_free(&w);
+    return rc;
+}
+
+int32_t pion_fs_ops_symlink_under(const char *root, int64_t root_len, const char *target, int64_t target_len,
+                              const char *rel, int64_t rel_len, int32_t is_dir, int32_t sync_dir) {
+    (void)sync_dir;
+    if (!path_ok(target, target_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, WALK_MK, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = symlink_w(target, target_len, w.full, is_dir);
+    walk_w_free(&w);
+    return rc;
+}
+
+void *pion_fs_ops_readlink_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t *out_len,
+                             int32_t *out_status) {
+    set64(out_len, 0);
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        set32(out_status, rc);
+        return NULL;
+    }
+    HANDLE h = open_meta(w.full, 0, 0);
+    rc = h == INVALID_HANDLE_VALUE ? last_win() : 0;
+    walk_w_free(&w);
+    if (rc != 0) {
+        set32(out_status, rc);
+        return NULL;
+    }
+    return read_link_h(h, out_len, out_status);
+}
+
+int32_t pion_fs_ops_set_meta_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t mode,
+                               int64_t mtime_ns, uint8_t *out) {
+    if (out == NULL || mode < -1 || mode > 07777) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    walk_w_t w;
+    int32_t rc = walk_under(root, root_len, rel, rel_len, 0, &w);
+    if (rc != 0) {
+        return rc;
+    }
+    HANDLE h = open_meta(w.full, 0, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+    rc = h == INVALID_HANDLE_VALUE ? last_win() : check_reg_h(h);
+    walk_w_free(&w);
+    if (h == INVALID_HANDLE_VALUE) {
+        return rc;
+    }
+    int is_dir = rc == PION_FS_OPS_E_IS_DIR;
+    FILE_BASIC_INFO basic;
+    if (rc != 0 && !is_dir) {
+        CloseHandle(h);
+        return rc;
+    }
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic))) {
+        rc = last_win();
+        CloseHandle(h);
+        return rc;
+    }
+    DWORD attrs = basic.FileAttributes;
+    if (mode >= 0 && !is_dir) { // on a directory the attribute says nothing about writing
+        attrs = (mode & 0200) ? (attrs & ~(DWORD)FILE_ATTRIBUTE_READONLY) : (attrs | FILE_ATTRIBUTE_READONLY);
+    }
+    memset(&basic, 0, sizeof(basic)); // 0 keeps a time
+    basic.LastWriteTime.QuadPart = (LONGLONG)filetime_from_unix_ns(mtime_ns);
+    basic.FileAttributes = attrs == 0 ? FILE_ATTRIBUTE_NORMAL : attrs;
+    uint8_t rec[PION_FS_OPS_STAT_EX_SIZE];
+    rc = SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic)) ? stat_h(h, rec, 1) : last_win();
+    CloseHandle(h);
+    if (rc == 0) {
+        uint32_t got_mode;
+        int64_t sec;
+        int32_t nsec;
+        memcpy(&got_mode, rec + 4, 4);
+        memcpy(&sec, rec + 48, 8);
+        memcpy(&nsec, rec + 72, 4);
+        put_i64(out, (int64_t)got_mode);
+        put_i64(out + 8, unix_ns_from_timespec(sec, nsec));
+    }
+    return rc;
 }
 
 // ---- handles ---------------------------------------------------------------------------------------
@@ -5215,6 +5878,17 @@ int32_t pion_fs_ops_file_fsync(int64_t handle) {
     if (s->kind == KIND_RW && !FlushFileBuffers(s->fd)) {
         rc = last_win();
     }
+    release(s);
+    return rc;
+}
+
+int32_t pion_fs_ops_file_full_fsync(int64_t handle) {
+    pion_fs_ops_slot_t *s = acquire(handle, FILE_KINDS);
+    if (s == NULL) {
+        return PION_FS_OPS_E_BAD_HANDLE;
+    }
+    // (through a read-only handle Windows cannot flush: that is an error, never success)
+    int32_t rc = FlushFileBuffers(s->fd) ? 0 : last_win();
     release(s);
     return rc;
 }
@@ -5754,7 +6428,7 @@ static void *watch_buf_finish(watch_buf_t *b, int overflow, const uint8_t *token
 }
 #endif // PION_FS_OPS_HAS_WATCH
 
-#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)
+#if PION_FS_OPS_HAS_WATCH && !defined(_WIN32)
 static int watch_make_pipe(int fds[2]) {
     if (pipe(fds) != 0) {
         return -1;
@@ -5844,7 +6518,7 @@ static void watch_cond_timedwait_ns(pion_fs_ops_cond_t *c, pion_fs_ops_lock_t *l
 #endif
 #endif
 
-#if defined(__linux__)
+#if PION_FS_OPS_HAS_WATCH && defined(__linux__)
 // ---- Linux / Android inotify backend --------------------------------------------------------
 
 #define WATCH_INOTIFY_MASK                                                                                             \
@@ -6508,7 +7182,7 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
     }
 }
 
-#elif defined(__APPLE__) && TARGET_OS_OSX
+#elif PION_FS_OPS_HAS_WATCH && defined(__APPLE__)
 // ---- macOS FSEvents backend -----------------------------------------------------------------
 
 #define WATCH_MACOS_TOKEN_LEN 28u
@@ -6939,7 +7613,7 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
     }
 }
 
-#elif defined(_WIN32)
+#elif PION_FS_OPS_HAS_WATCH && defined(_WIN32)
 // ---- Windows ReadDirectoryChangesW backend --------------------------------------------------
 
 #define WATCH_WIN_BUF_CAP 65536u
@@ -7006,16 +7680,10 @@ static int64_t watch_open_platform(const char *root, int64_t root_len,
                                    const uint8_t *since_token, int64_t since_token_len) {
     (void)since_token;
     int32_t st = 0;
-    wchar_t *wr = widen(root, root_len, &st);
+    wchar_t *wr = widen_root(root, root_len, &st);
     if (wr == NULL) {
         return st;
     }
-    size_t rl = wcslen(wr);
-    while (rl > 1 && (wr[rl - 1] == L'\\' || wr[rl - 1] == L'/') && wr[rl - 2] != L':') {
-        rl--;
-    }
-    wr[rl] = 0;
-
     HANDLE dh = CreateFileW(wr, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, SH_ALL, NULL, OPEN_EXISTING,
                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED, NULL);
     free(wr);
@@ -7313,6 +7981,7 @@ static void *watch_poll_platform(pion_fs_watch_t *w, int32_t timeout_ms, int64_t
 
 #else
 // ---- Fallback (iOS / other POSIX without inotify or FSEvents) -------------------------------
+// Opening says PION_FS_OPS_E_UNSUPPORTED, so no handle of this kind ever exists here.
 
 typedef struct pion_fs_watch {
     int dummy;
@@ -7470,7 +8139,7 @@ void *pion_fs_ops_strerror(int32_t code, int64_t *out_len) {
         msg = "ok";
         break;
     case PION_FS_OPS_E_BUSY:
-        msg = "lock is held elsewhere";
+        msg = "file or lock is in use elsewhere";
         break;
     case PION_FS_OPS_E_NOT_FOUND:
         msg = "no such file or directory";
@@ -7533,6 +8202,17 @@ int64_t pion_fs_ops_test_blocks_512(int64_t bytes) { return blocks_512(bytes); }
 int64_t pion_fs_ops_test_bulk_records(void) { return t_bulk_records; }
 int64_t pion_fs_ops_test_unix_ns_from_timespec(int64_t sec, int64_t nsec) { return unix_ns_from_timespec(sec, nsec); }
 int64_t pion_fs_ops_test_unix_ns_from_filetime(uint64_t ticks) { return unix_ns_from_filetime(ticks); }
+uint64_t pion_fs_ops_test_filetime_from_unix_ns(int64_t ns) { return filetime_from_unix_ns(ns); }
+int32_t pion_fs_ops_test_status_of_win(uint32_t code) { return status_of_win(code); }
+size_t pion_fs_ops_test_verbatim_path(const uint16_t *p, size_t n, uint16_t *out) { return verbatim_path(p, n, out); }
+size_t pion_fs_ops_test_root_units(const uint16_t *p, size_t n) { return root_units(p, n); }
+size_t pion_fs_ops_test_trimmed_units(const uint16_t *p, size_t n) { return trimmed_units(p, n); }
+int64_t pion_fs_ops_test_dir_syncs(void) { return t_dir_syncs; }
+int64_t pion_fs_ops_test_full_syncs(void) { return t_full_syncs; }
+void pion_fs_ops_test_fail_next_sync(int32_t dir_error, int32_t full_error) {
+    t_dir_sync_error = dir_error;
+    t_full_sync_error = full_error;
+}
 int32_t pion_fs_ops_test_watch_inject_overflow(int64_t handle) {
     pion_fs_ops_slot_t *s = acquire(handle, 1 << KIND_WATCH);
     if (s == NULL) {

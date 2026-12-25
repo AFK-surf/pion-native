@@ -26,6 +26,13 @@ extern "C" fn pion_fs_ops_utimes(
   mtime_ms : Double,
   nofollow : Int,
 ) -> Int
+extern "C" fn pion_fs_ops_utimes_ns(
+  path : Ptr,
+  path_len : Int64,
+  atime_ns : Int64,
+  mtime_ns : Int64,
+  nofollow : Int,
+) -> Int
 extern "C" fn pion_fs_ops_truncate(path : Ptr, path_len : Int64, size : Int64) -> Int
 extern "C" fn pion_fs_ops_read_dir(path : Ptr, path_len : Int64, sorted : Int, out_len : Ptr, out_status : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_read_dir_stat(path : Ptr, path_len : Int64, sorted : Int, out_len : Ptr, out_status : Ptr) -> Ptr
@@ -93,6 +100,7 @@ extern "C" fn pion_fs_ops_publish_noreplace_under(
   src_len : Int64,
   dst : Ptr,
   dst_len : Int64,
+  sync_dir : Int,
 ) -> Int
 extern "C" fn pion_fs_ops_publish_replace_under(
   root : Ptr,
@@ -101,6 +109,7 @@ extern "C" fn pion_fs_ops_publish_replace_under(
   src_len : Int64,
   dst : Ptr,
   dst_len : Int64,
+  sync_dir : Int,
 ) -> Int
 extern "C" fn pion_fs_ops_write_atomic_under(
   root : Ptr,
@@ -110,10 +119,48 @@ extern "C" fn pion_fs_ops_write_atomic_under(
   data : Ptr,
   len : Int64,
   mode : Int,
+  sync_dir : Int,
 ) -> Int
 extern "C" fn pion_fs_ops_unlink_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64) -> Int
 extern "C" fn pion_fs_ops_rmdir_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64) -> Int
 extern "C" fn pion_fs_ops_ensure_dir_mode_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, mode : Int) -> Int
+extern "C" fn pion_fs_ops_mkdir_under(
+  root : Ptr,
+  root_len : Int64,
+  rel : Ptr,
+  rel_len : Int64,
+  mode : Int,
+  recursive : Int,
+  sync_dir : Int,
+) -> Int
+extern "C" fn pion_fs_ops_symlink_under(
+  root : Ptr,
+  root_len : Int64,
+  target : Ptr,
+  target_len : Int64,
+  rel : Ptr,
+  rel_len : Int64,
+  is_dir : Int,
+  sync_dir : Int,
+) -> Int
+extern "C" fn pion_fs_ops_readlink_under(
+  root : Ptr,
+  root_len : Int64,
+  rel : Ptr,
+  rel_len : Int64,
+  out_len : Ptr,
+  out_status : Ptr,
+) -> Ptr
+extern "C" fn pion_fs_ops_set_meta_under(
+  root : Ptr,
+  root_len : Int64,
+  rel : Ptr,
+  rel_len : Int64,
+  mode : Int,
+  mtime_ns : Int64,
+  out : Ptr,
+) -> Int
+extern "C" fn pion_fs_ops_sync_dir_under(root : Ptr, root_len : Int64, rel : Ptr, rel_len : Int64, full : Int) -> Int
 extern "C" fn pion_fs_ops_read_dir_under(
   root : Ptr,
   root_len : Int64,
@@ -139,6 +186,7 @@ extern "C" fn pion_fs_ops_create_excl_open_under(root : Ptr, root_len : Int64, r
 extern "C" fn pion_fs_ops_file_pread(handle : Int64, buf : Ptr, len : Int64, offset : Int64) -> Int64
 extern "C" fn pion_fs_ops_file_pwrite(handle : Int64, data : Ptr, len : Int64, offset : Int64) -> Int
 extern "C" fn pion_fs_ops_file_fsync(handle : Int64) -> Int
+extern "C" fn pion_fs_ops_file_full_fsync(handle : Int64) -> Int
 extern "C" fn pion_fs_ops_file_size(handle : Int64) -> Int64
 extern "C" fn pion_fs_ops_file_size_at_open(handle : Int64) -> Int64
 extern "C" fn pion_fs_ops_file_close(handle : Int64) -> Int
@@ -202,7 +250,8 @@ let E_OS_BASE : Int = -1000
 /// of errors without a variant of their own (EIO, ENOSPC, EDQUOT, ...).
 #derive(Eq)
 pub enum FsError {
-  /// A non-blocking lock is held elsewhere.
+  /// In use elsewhere: a lock that would block, or on Windows a file another process has open
+  /// without sharing it. Trying again later can succeed.
   Busy
   NotFound
   PermissionDenied
@@ -212,6 +261,7 @@ pub enum FsError {
   /// Bad argument: embedded NUL, `..` / absolute relative path, negative size, ...
   InvalidInput
   AlreadyExists
+  /// This platform or filesystem cannot do it (a watcher on iOS, `F_FULLFSYNC` on a share, ...).
   Unsupported
   BadHandle
   NoMemory
@@ -781,6 +831,14 @@ pub fn utimes(path : String, atime_ms : Double, mtime_ms : Double, nofollow : Bo
   status_unit(rc)
 }
 
+/// `utimes` with signed Unix nanoseconds, which keep every digit (`StatEx::mtime_ns` reads them
+/// back; a filesystem may keep fewer, NTFS 100 ns).
+pub fn utimes_ns(path : String, atime_ns : Int64, mtime_ns : Int64, nofollow : Bool = false) -> Result[Unit, FsError] {
+  let rc = unsafe { pion_fs_ops_utimes_ns(str_data_ptr(path), plen(path), atime_ns, mtime_ns, flag(nofollow)) }
+  let _ = path.length()
+  status_unit(rc)
+}
+
 /// Cuts a regular file to `size` in place (same inode); FIFOs and devices are `NotRegular`.
 pub fn truncate_in_place(path : String, size : Int64) -> Result[Unit, FsError] {
   let rc = unsafe { pion_fs_ops_truncate(str_data_ptr(path), plen(path), size) }
@@ -1131,7 +1189,12 @@ pub fn write_at_under_nofollow(
 /// Moves regular file `src` to `dst` (both under `root`) only if `dst` does not exist
 /// (`AlreadyExists`): macOS `renameatx_np(RENAME_EXCL)`, Linux `renameat2(RENAME_NOREPLACE)`
 /// (`linkat` + `unlinkat` where unsupported), Windows `MoveFileExW` without replace.
-pub fn publish_noreplace_under_nofollow(root : String, src : String, dst : String) -> Result[Unit, FsError] {
+///
+/// `sync_dir` then fsyncs the directories whose entries changed, so that the move outlasts a
+/// crash (Windows: `MOVEFILE_WRITE_THROUGH`); an error of that is returned though the file has
+/// moved. The bytes of `src` are the caller's to `fsync` before. For many moves pass `false` and
+/// call `sync_dir_under_nofollow` once for each directory at the end.
+pub fn publish_noreplace_under_nofollow(root : String, src : String, dst : String, sync_dir : Bool = true) -> Result[Unit, FsError] {
   let rc = unsafe { pion_fs_ops_publish_noreplace_under(
     str_data_ptr(root),
     plen(root),
@@ -1139,13 +1202,15 @@ pub fn publish_noreplace_under_nofollow(root : String, src : String, dst : Strin
     plen(src),
     str_data_ptr(dst),
     plen(dst),
+    flag(sync_dir),
   ) }
   let _ = root.length() + src.length() + dst.length()
   status_unit(rc)
 }
 
-/// Moves regular file `src` over `dst` (which must be absent or a regular file, never a link).
-pub fn publish_replace_under_nofollow(root : String, src : String, dst : String) -> Result[Unit, FsError] {
+/// Moves regular file `src` over `dst` (which must be absent or a regular file, never a link);
+/// `sync_dir` as for `publish_noreplace_under_nofollow`.
+pub fn publish_replace_under_nofollow(root : String, src : String, dst : String, sync_dir : Bool = true) -> Result[Unit, FsError] {
   let rc = unsafe { pion_fs_ops_publish_replace_under(
     str_data_ptr(root),
     plen(root),
@@ -1153,13 +1218,21 @@ pub fn publish_replace_under_nofollow(root : String, src : String, dst : String)
     plen(src),
     str_data_ptr(dst),
     plen(dst),
+    flag(sync_dir),
   ) }
   let _ = root.length() + src.length() + dst.length()
   status_unit(rc)
 }
 
-/// Atomic temp + fsync + rename of `rel` inside its confined parent (`mode`, 0 means 0600).
-pub fn write_atomic_under_nofollow(root : String, rel : String, data : Bytes, mode : Int = 0) -> Result[Unit, FsError] {
+/// Atomic temp + fsync + rename of `rel` inside its confined parent (`mode`, 0 means 0600), then
+/// with `sync_dir` an fsync of that parent, as for `publish_noreplace_under_nofollow`.
+pub fn write_atomic_under_nofollow(
+  root : String,
+  rel : String,
+  data : Bytes,
+  mode : Int = 0,
+  sync_dir : Bool = true,
+) -> Result[Unit, FsError] {
   let rc = unsafe { pion_fs_ops_write_atomic_under(
     str_data_ptr(root),
     plen(root),
@@ -1168,6 +1241,7 @@ pub fn write_atomic_under_nofollow(root : String, rel : String, data : Bytes, mo
     bytes_data_ptr(data),
     data.length().to_int64(),
     mode,
+    flag(sync_dir),
   ) }
   let _ = root.length() + rel.length() + data.length()
   status_unit(rc)
@@ -1190,6 +1264,97 @@ pub fn rmdir_under_nofollow(root : String, rel : String) -> Result[Unit, FsError
 /// Creates the directory `rel` if missing, then sets its mode (no-follow `fchmod`).
 pub fn ensure_dir_mode_under_nofollow(root : String, rel : String, mode : Int) -> Result[Unit, FsError] {
   let rc = unsafe { pion_fs_ops_ensure_dir_mode_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), mode) }
+  let _ = root.length() + rel.length()
+  status_unit(rc)
+}
+
+/// Creates the directory `rel` (`mode`, 0 means 0700; less the umask). Its parent has to exist and
+/// `rel` must not (`AlreadyExists`). `sync_dir` as for `publish_noreplace_under_nofollow`.
+pub fn mkdir_under_nofollow(root : String, rel : String, mode : Int = 0, sync_dir : Bool = true) -> Result[Unit, FsError] {
+  let rc = unsafe { pion_fs_ops_mkdir_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), mode, 0, flag(sync_dir)) }
+  let _ = root.length() + rel.length()
+  status_unit(rc)
+}
+
+/// Creates the directory `rel` (`mode`, 0 means 0755) and every missing parent (0755). One that is
+/// there is success; a link in its place is `SymlinkLoop`, anything else `NotDirectory`.
+pub fn mkdir_p_under_nofollow(root : String, rel : String, mode : Int = 0, sync_dir : Bool = true) -> Result[Unit, FsError] {
+  let rc = unsafe { pion_fs_ops_mkdir_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), mode, 1, flag(sync_dir)) }
+  let _ = root.length() + rel.length()
+  status_unit(rc)
+}
+
+/// Creates a symbolic link at `rel` (never over an existing entry), missing parents made 0755.
+/// `target` is stored as given (Windows: with `\` for `/`) and never looked at, so it may name
+/// anything, also outside `root`: no operation of this family follows it. `is_dir` makes a
+/// directory link on Windows.
+pub fn symlink_under_nofollow(
+  root : String,
+  target : String,
+  rel : String,
+  is_dir : Bool = false,
+  sync_dir : Bool = true,
+) -> Result[Unit, FsError] {
+  let rc = unsafe { pion_fs_ops_symlink_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(target),
+    plen(target),
+    str_data_ptr(rel),
+    plen(rel),
+    flag(is_dir),
+    flag(sync_dir),
+  ) }
+  let _ = root.length() + target.length() + rel.length()
+  status_unit(rc)
+}
+
+/// What the link `rel` points to (`InvalidInput` when it is no link).
+pub fn readlink_under_nofollow(root : String, rel : String) -> Result[String, FsError] {
+  let o = Outs::new()
+  let p = unsafe { pion_fs_ops_readlink_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), o.len(), o.status()) }
+  let _ = root.length() + rel.length()
+  unsafe { o.finish_string(p) }
+}
+
+/// Mode and modification time as the filesystem keeps them.
+#derive(Eq)
+pub val struct FileMeta {
+  mode : Int
+  /// Signed Unix nanoseconds.
+  mtime_ns : Int64
+}
+
+/// Sets mode (`0..=0o7777`, -1 keeps it) and modification time (signed Unix nanoseconds) of the
+/// regular file or directory `rel`, and returns both as read back through the same descriptor: a
+/// filesystem may round the time or drop mode bits, so compare. The access time stays. A link is
+/// `SymlinkLoop`. Windows keeps only the owner's write bit, and that for files alone.
+///
+/// Nothing is flushed: call it before the `fsync` that is to cover it.
+pub fn set_meta_under_nofollow(root : String, rel : String, mode : Int, mtime_ns : Int64) -> Result[FileMeta, FsError] {
+  let out = Bytes::new(16)
+  let rc = unsafe { pion_fs_ops_set_meta_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(rel),
+    plen(rel),
+    mode,
+    mtime_ns,
+    bytes_data_ptr(out),
+  ) }
+  let _ = root.length() + rel.length() + out.length()
+  if rc != 0 {
+    return Err(error_from_status(rc))
+  }
+  Ok(FileMeta::{ mode: out.read_i64_le(0).to_int(), mtime_ns: out.read_i64_le(8) })
+}
+
+/// Flushes the entries of the directory `rel` (`""` or `"."`: the root), so that the names made,
+/// moved or removed in it outlast a crash. `full` also empties the drive's cache, as
+/// `File::full_fsync` does, which covers all that was fsynced before: one call ends a batch.
+/// Every error is returned; `Unsupported` means the filesystem cannot do it.
+pub fn sync_dir_under_nofollow(root : String, rel : String, full : Bool = false) -> Result[Unit, FsError] {
+  let rc = unsafe { pion_fs_ops_sync_dir_under(str_data_ptr(root), plen(root), str_data_ptr(rel), plen(rel), flag(full)) }
   let _ = root.length() + rel.length()
   status_unit(rc)
 }
@@ -1316,9 +1481,18 @@ pub fn File::pwrite(self : File, data : Bytes, offset : Int64) -> Result[Unit, F
   status_unit(rc)
 }
 
-/// Flushes the file to stable storage.
+/// Flushes the file to stable storage. On Apple's systems that is as far as the drive, whose own
+/// cache can still lose it with the power: see `full_fsync`.
 pub fn File::fsync(self : File) -> Result[Unit, FsError] {
   status_unit(unsafe { pion_fs_ops_file_fsync(self.handle) })
+}
+
+/// Flushes the file and the drive's cache: `fcntl(F_FULLFSYNC)` on Apple's systems, where it takes
+/// milliseconds and covers all that was fsynced before (so once for a batch); the same as `fsync`
+/// elsewhere, except that Windows refuses it for a read-only handle. `Unsupported` where the
+/// filesystem has no such flush: nothing weaker was done in its place.
+pub fn File::full_fsync(self : File) -> Result[Unit, FsError] {
+  status_unit(unsafe { pion_fs_ops_file_full_fsync(self.handle) })
 }
 
 /// The file's current size.

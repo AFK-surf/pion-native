@@ -625,13 +625,13 @@ static void test_nofollow_under_root(void) {
     CHECK_EQ(pion_fs_ops_write_at_under(L(d), L("sub/file.part"), (const uint8_t *)"world", 5, 6, 1), 0);
     CHECK_EQ(pion_fs_ops_write_at_under(L(d), L("sub/none.part"), hello, 6, 0, 0), PION_FS_OPS_E_NOT_FOUND);
 
-    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("sub/file.part"), L("sub/a.txt")), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("sub/file.part"), L("sub/a.txt"), 1), PION_FS_OPS_E_ALREADY_EXISTS);
     CHECK(read_eq(strcat(strcpy((char[800]){0}, d), "/sub/a.txt"), "hello world!", 12));
-    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("sub/file.part"), L("sub/final.txt")), 0);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("sub/file.part"), L("sub/final.txt"), 1), 0);
     CHECK_EQ(pion_fs_ops_unlink_under(L(d), L("sub/file.part")), PION_FS_OPS_E_NOT_FOUND);
     // Publishing creates the destination's parent directories.
     CHECK_EQ(pion_fs_ops_create_excl_under(L(d), L("sub/deep.part"), 0600), 0);
-    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("sub/deep.part"), L("x/y/z.txt")), 0);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("sub/deep.part"), L("x/y/z.txt"), 1), 0);
 
     int64_t ro_sz = 0;
     int64_t roh = pion_fs_ops_open_ro_under(L(d), L("sub/final.txt"), &ro_sz);
@@ -641,11 +641,11 @@ static void test_nofollow_under_root(void) {
     CHECK(memcmp(buf, "hello world", 11) == 0);
     CHECK_EQ(pion_fs_ops_file_close(roh), 0);
 
-    CHECK_EQ(pion_fs_ops_publish_replace_under(L(d), L("sub/final.txt"), L("sub/a.txt")), 0);
+    CHECK_EQ(pion_fs_ops_publish_replace_under(L(d), L("sub/final.txt"), L("sub/a.txt"), 1), 0);
     b = (char *)rd_under(d, "sub/a.txt", 0, 64, 0, &n, &size, &st);
     CHECK(b != NULL && n == 11 && memcmp(b, "hello world", 11) == 0);
     pion_fs_ops_free(b);
-    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("nested/deep/file.md"), (const uint8_t *)"ATOMIC_NESTED_V1", 16, 0644),
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("nested/deep/file.md"), (const uint8_t *)"ATOMIC_NESTED_V1", 16, 0644, 1),
              0);
     char nested[800];
     join(nested, sizeof nested, d, "nested/deep/file.md");
@@ -669,7 +669,7 @@ static void test_nofollow_under_root(void) {
     join(outside_file, sizeof outside_file, out, "keep_outside.txt");
     CHECK_EQ(write_plain(outside_file, "SAFE", 4, 0644), 0);
     CHECK_EQ(pion_fs_ops_create_excl_under(L(d), L("symdir/escape.part"), 0600), PION_FS_OPS_E_SYMLINK_LOOP);
-    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("symdir/escape.md"), (const uint8_t *)"X", 1, 0644),
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("symdir/escape.md"), (const uint8_t *)"X", 1, 0644, 1),
              PION_FS_OPS_E_SYMLINK_LOOP);
     CHECK_EQ(pion_fs_ops_open_ro_under(L(d), L("symdir/keep_outside.txt"), &ro_sz), PION_FS_OPS_E_SYMLINK_LOOP);
     CHECK(rd_under(d, "symdir/keep_outside.txt", 0, 16, 0, &n, &size, &st) == NULL && st == PION_FS_OPS_E_SYMLINK_LOOP);
@@ -689,10 +689,10 @@ static void test_nofollow_under_root(void) {
     CHECK_EQ(pion_fs_ops_write_under(L(d), L("sub/dst_sym.txt"), hello, 6, 0, 0600, 1), PION_FS_OPS_E_SYMLINK_LOOP);
     CHECK_EQ(pion_fs_ops_write_at_under(L(d), L("sub/dst_sym.txt"), hello, 6, 0, 0), PION_FS_OPS_E_SYMLINK_LOOP);
     CHECK_EQ(pion_fs_ops_create_excl_under(L(d), L("sub/rep.part"), 0600), 0);
-    CHECK_EQ(pion_fs_ops_publish_replace_under(L(d), L("sub/rep.part"), L("sub/dst_sym.txt")), PION_FS_OPS_E_SYMLINK_LOOP);
-    CHECK_EQ(pion_fs_ops_publish_replace_under(L(d), L("sub/rep.part"), L("symdir/escape.txt")), PION_FS_OPS_E_SYMLINK_LOOP);
-    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("sub/dst_sym.txt"), L("sub/moved.txt")), PION_FS_OPS_E_SYMLINK_LOOP);
-    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("sub/dst_sym.txt"), hello, 6, 0600), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_publish_replace_under(L(d), L("sub/rep.part"), L("sub/dst_sym.txt"), 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_publish_replace_under(L(d), L("sub/rep.part"), L("symdir/escape.txt"), 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("sub/dst_sym.txt"), L("sub/moved.txt"), 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("sub/dst_sym.txt"), hello, 6, 0600, 1), PION_FS_OPS_E_SYMLINK_LOOP);
     CHECK(read_eq(outside_file, "SAFE", 4));
     // The link itself can be unlinked (not its target).
     CHECK_EQ(pion_fs_ops_unlink_under(L(d), L("sub/dst_sym.txt")), 0);
@@ -1285,7 +1285,7 @@ static void test_rw_handles_and_create_excl(void) {
     CHECK(memcmp(buf, "hello world", 11) == 0);
     CHECK_EQ(pion_fs_ops_file_close(h), 0);
     CHECK_EQ(pion_fs_ops_file_pwrite(h, buf, 1, 0), PION_FS_OPS_E_BAD_HANDLE);
-    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("sub/stream.part"), L("sub/final.txt")), 0);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("sub/stream.part"), L("sub/final.txt"), 1), 0);
     int64_t n = 0, size = 0;
     int32_t st = -1;
     char *b = (char *)rd_under(d, "sub/final.txt", 0, 64, 0, &n, &size, &st);
@@ -1431,7 +1431,7 @@ static void test_review_regressions(void) {
     CHECK_EQ(pion_fs_ops_create_excl_under(L(d), L("new.txt/"), 0600), PION_FS_OPS_E_INVALID_INPUT);
     CHECK_EQ(pion_fs_ops_unlink_under(L(d), L("plain.txt/")), PION_FS_OPS_E_INVALID_INPUT);
     CHECK_EQ(pion_fs_ops_open_ro_under(L(d), L("plain.txt\\"), &size), PION_FS_OPS_E_INVALID_INPUT);
-    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("plain.txt"), L("dst/")), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("plain.txt"), L("dst/"), 1), PION_FS_OPS_E_INVALID_INPUT);
     char ab[700];
     join(ab, sizeof ab, d, "a");
     CHECK(!exists(ab)); // nothing was created for "a//b"
@@ -1485,8 +1485,8 @@ static void test_review_regressions(void) {
 
     // P1-6: the umask never narrows an explicit mode (atomic writes, both flavours).
     mode_t old = umask(0277);
-    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("atomic.md"), (const uint8_t *)"x", 1, 0644), 0);
-    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("private.md"), (const uint8_t *)"x", 1, 0), 0);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("atomic.md"), (const uint8_t *)"x", 1, 0644, 1), 0);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("private.md"), (const uint8_t *)"x", 1, 0, 1), 0);
     join(buf, sizeof buf, d, "whole.bin");
     CHECK_EQ(pion_fs_ops_write_file_atomic(L(buf), (const uint8_t *)"x", 1, 0640, 0), 0);
     umask(old);
@@ -1827,6 +1827,25 @@ static void test_probe_writable(void) {
     CHECK_EQ(count_entries(d), 4); // w, link, file, ro: no probe left anywhere
 }
 
+#if defined(PION_FS_OPS_NO_WATCH)
+// The fallback of platforms without a watcher (this build has it): told apart from every error of
+// a platform that has one, and nothing is left behind.
+static void test_watch(void) {
+    char d[600];
+    tmpdir(d, sizeof d);
+    const uint8_t token[4] = {1, 2, 3, 4};
+    CHECK_EQ(pion_fs_ops_watch_open(L(d), NULL, 0), PION_FS_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_fs_ops_watch_open(L(d), token, 4), PION_FS_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_fs_ops_watch_open(L(""), NULL, 0), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_watch_open(L(d), NULL, 4), PION_FS_OPS_E_INVALID_INPUT);
+    int64_t len = -1;
+    int32_t st = 0;
+    CHECK(pion_fs_ops_watch_poll(PION_FS_OPS_E_UNSUPPORTED, 0, &len, &st) == NULL);
+    CHECK(st == PION_FS_OPS_E_BAD_HANDLE && len == 0);
+    CHECK_EQ(pion_fs_ops_watch_wake(PION_FS_OPS_E_UNSUPPORTED), PION_FS_OPS_E_BAD_HANDLE);
+    CHECK_EQ(pion_fs_ops_watch_close(PION_FS_OPS_E_UNSUPPORTED), PION_FS_OPS_E_BAD_HANDLE);
+}
+#else
 typedef struct watch_race_arg {
     int64_t handle;
 } watch_race_arg_t;
@@ -2022,7 +2041,501 @@ static void test_watch(void) {
     CHECK_EQ(pion_fs_ops_remove(L(d), 1), 0);
 }
 
-int main(void) {
+#endif // PION_FS_OPS_NO_WATCH
+
+// ---- durability, exact times, links and directories under a root (v0.5.0) --------------------
+
+static int64_t dir_syncs_since(int64_t *mark) {
+    int64_t now = pion_fs_ops_test_dir_syncs();
+    int64_t n = now - *mark;
+    *mark = now;
+    return n;
+}
+
+static void test_dir_sync(void) {
+    char d[600], p[700];
+    tmpdir(d, sizeof d);
+    const uint8_t *x = (const uint8_t *)"x";
+    int64_t mark = pion_fs_ops_test_dir_syncs();
+
+    // One directory changes: one fsync; without sync_dir none.
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("a"), x, 1, 0600, 1), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 1);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("a"), L("b"), 1), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 1);
+    CHECK_EQ(pion_fs_ops_publish_replace_under(L(d), L("b"), L("c"), 1), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 1);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("e/f/a"), x, 1, 0600, 0), 0);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("c"), L("g/c"), 0), 0);
+    CHECK_EQ(pion_fs_ops_publish_replace_under(L(d), L("g/c"), L("c"), 0), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 0);
+
+    // Both ends of a move, and the parent of every directory made on the way (not of one that was there).
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("c"), L("g/c"), 1), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 2);
+    CHECK_EQ(pion_fs_ops_publish_replace_under(L(d), L("g/c"), L("h/i/c"), 1), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 4);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("j/k/l"), x, 1, 0600, 1), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 3);
+
+    // Nothing happened: nothing to flush.
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("missing"), L("m"), 1), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("j/k/l"), L("h/i/c"), 1), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK_EQ(dir_syncs_since(&mark), 0);
+
+    // A storage error is told though the move happened; what the filesystem cannot do is ignored.
+    pion_fs_ops_test_fail_next_sync(EIO, 0);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(d), L("j/k/l"), L("moved"), 1), PION_FS_OPS_E_OS_BASE - EIO);
+    join(p, sizeof p, d, "moved");
+    CHECK(read_eq(p, "x", 1));
+    pion_fs_ops_test_fail_next_sync(EINVAL, 0);
+    CHECK_EQ(pion_fs_ops_publish_replace_under(L(d), L("moved"), L("again"), 1), 0);
+    pion_fs_ops_test_fail_next_sync(EIO, 0);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("again"), x, 1, 0600, 1), PION_FS_OPS_E_OS_BASE - EIO);
+    pion_fs_ops_test_fail_next_sync(EIO, 0);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("n/o"), 0, 1, 1), PION_FS_OPS_E_OS_BASE - EIO);
+
+    // The flush by itself: the root, a directory below it, and no silent success.
+    mark = pion_fs_ops_test_dir_syncs();
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L(""), 0), 0);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L("."), 0), 0);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L("h/i"), 0), 0);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L("h/i/"), 0), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 4);
+    pion_fs_ops_test_fail_next_sync(EINVAL, 0);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L("h"), 0), PION_FS_OPS_E_UNSUPPORTED);
+    pion_fs_ops_test_fail_next_sync(EIO, 0);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L("h"), 0), PION_FS_OPS_E_OS_BASE - EIO);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L("again"), 0), PION_FS_OPS_E_NOT_DIR);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L("missing"), 0), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L("../x"), 0), PION_FS_OPS_E_INVALID_INPUT);
+    join(p, sizeof p, d, "link");
+    CHECK_EQ(symlink("h", p), 0);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L("link"), 0), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L("link/i"), 0), PION_FS_OPS_E_SYMLINK_LOOP);
+}
+
+static void test_full_sync(void) {
+    char d[600], p[700];
+    tmpdir(d, sizeof d);
+    join(p, sizeof p, d, "f");
+    int64_t before = pion_fs_ops_test_full_syncs();
+    int64_t h = pion_fs_ops_create_excl_open_under(L(d), L("f"), 0600);
+    CHECK(h > 0);
+    CHECK_EQ(pion_fs_ops_file_pwrite(h, (const uint8_t *)"data", 4, 0), 0);
+    CHECK_EQ(pion_fs_ops_file_fsync(h), 0);
+    CHECK_EQ(pion_fs_ops_test_full_syncs(), before); // a plain fsync is not one
+#if defined(__APPLE__)
+    // (a share or a memory disk under TMPDIR may refuse it: then as the system says)
+    int fd = open(p, O_RDONLY);
+    int32_t want = fcntl(fd, F_FULLFSYNC) != -1 ? 0 : PION_FS_OPS_E_UNSUPPORTED;
+    close(fd);
+#else
+    int32_t want = 0;
+#endif
+    CHECK_EQ(pion_fs_ops_file_full_fsync(h), want);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L(""), 1), want);
+    int64_t ro = pion_fs_ops_open_ro(L(p), 1, NULL);
+    CHECK_EQ(pion_fs_ops_file_full_fsync(ro), want);
+    CHECK_EQ(pion_fs_ops_test_full_syncs(), want == 0 ? before + 3 : before);
+    // Refused by the filesystem: said so, with nothing weaker in its place.
+    const int none[] = {ENOTSUP, EINVAL, ENOTTY, ENOSYS};
+    for (size_t i = 0; i < sizeof none / sizeof none[0]; i++) {
+        pion_fs_ops_test_fail_next_sync(0, none[i]);
+        CHECK_EQ(pion_fs_ops_file_full_fsync(h), PION_FS_OPS_E_UNSUPPORTED);
+    }
+    pion_fs_ops_test_fail_next_sync(0, EIO);
+    CHECK_EQ(pion_fs_ops_file_full_fsync(h), PION_FS_OPS_E_OS_BASE - EIO);
+    pion_fs_ops_test_fail_next_sync(0, ENOTSUP);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(d), L(""), 1), PION_FS_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_fs_ops_file_close(ro), 0);
+    CHECK_EQ(pion_fs_ops_file_close(h), 0);
+    CHECK_EQ(pion_fs_ops_file_full_fsync(h), PION_FS_OPS_E_BAD_HANDLE);
+    CHECK_EQ(pion_fs_ops_file_full_fsync(0), PION_FS_OPS_E_BAD_HANDLE);
+}
+
+// The modification time of `p` itself in nanoseconds.
+static int64_t mtime_ns_of(const char *p) {
+    struct stat st;
+    if (lstat(p, &st) != 0) {
+        return INT64_MIN;
+    }
+#if defined(__APPLE__)
+    return (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
+}
+
+// Mode (0) and nanoseconds (1) out of the record, at any address.
+static int64_t meta_at(const uint8_t *raw, int i) {
+    int64_t v;
+    memcpy(&v, raw + 8 * i, 8);
+    return v;
+}
+
+static char g_swap_name[700], g_swap_away[700], g_swap_with[700];
+static int g_swap_link;
+
+static void swap_name(void) {
+    CHECK_EQ(rename(g_swap_name, g_swap_away), 0);
+    CHECK_EQ(g_swap_link ? symlink(g_swap_with, g_swap_name) : link(g_swap_with, g_swap_name), 0);
+}
+
+// A file its owner may not open, whose name comes to mean another one halfway.
+static void test_set_meta_swapped(void) {
+    char d[600], victim[700];
+    tmpdir(d, sizeof d);
+    join(g_swap_name, sizeof g_swap_name, d, "f");
+    join(g_swap_away, sizeof g_swap_away, d, "away");
+    join(victim, sizeof victim, d, "victim");
+    memcpy(g_swap_with, victim, sizeof victim);
+    CHECK_EQ(write_plain(victim, "v", 1, 0640), 0);
+    int64_t was = mtime_ns_of(victim);
+    const int32_t modes[] = {0600, 0200, -1};
+    uint8_t raw[17];
+    struct stat st;
+    for (int32_t flags = 1; flags <= 3; flags += 2) {
+        for (size_t i = 0; i < 3; i++) {
+            CHECK_EQ(write_plain(g_swap_name, "x", 1, 0600), 0);
+            CHECK_EQ(chmod(g_swap_name, 0), 0);
+            pion_fs_ops_test_set_meta(flags, NULL); // undisturbed, each way gives the same
+            CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("f"), modes[i], 9000000001LL, raw + 1), 0);
+            CHECK_EQ(meta_at(raw + 1, 0), modes[i] < 0 ? 0 : modes[i]);
+            CHECK_EQ(meta_at(raw + 1, 1), 9000000001LL);
+            CHECK_EQ(mtime_ns_of(g_swap_name), 9000000001LL);
+            CHECK_EQ(chmod(g_swap_name, 0), 0);
+
+            g_swap_link = 1;
+            pion_fs_ops_test_set_meta(flags, swap_name);
+            int32_t rc = pion_fs_ops_set_meta_under(L(d), L("f"), modes[i], 9000000002LL, raw + 1);
+            pion_fs_ops_test_set_meta(0, NULL);
+            CHECK_EQ(stat(victim, &st), 0);
+            CHECK_EQ(st.st_mode & 07777, 0640); // never through the link
+            CHECK_EQ(mtime_ns_of(victim), was);
+#if defined(__linux__)
+            if (flags == 1) { // the file looked at is the file changed
+                CHECK_EQ(rc, 0);
+                CHECK_EQ(meta_at(raw + 1, 1), 9000000002LL);
+                CHECK_EQ(mtime_ns_of(g_swap_away), 9000000002LL);
+            } else
+#endif
+            {
+                CHECK_EQ(rc, PION_FS_OPS_E_SYMLINK_LOOP);
+                CHECK_EQ(mtime_ns_of(g_swap_away), 9000000001LL);
+            }
+            CHECK_EQ(unlink(g_swap_name), 0);
+            CHECK_EQ(rename(g_swap_away, g_swap_name), 0);
+            CHECK_EQ(unlink(g_swap_name), 0);
+        }
+    }
+    // By name another regular file is told apart as well.
+    for (size_t i = 0; i < 3; i++) {
+        CHECK_EQ(write_plain(g_swap_name, "x", 1, 0600), 0);
+        g_swap_link = 0;
+        pion_fs_ops_test_set_meta(3, swap_name);
+        CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("f"), modes[i], 9000000003LL, raw + 1), PION_FS_OPS_E_SYMLINK_LOOP);
+        pion_fs_ops_test_set_meta(0, NULL);
+        CHECK_EQ(unlink(g_swap_name), 0);
+        CHECK_EQ(unlink(g_swap_away), 0);
+    }
+    // What is no file or directory is refused on each way.
+    char ln[700], fifo[700];
+    join(ln, sizeof ln, d, "ln");
+    join(fifo, sizeof fifo, d, "fifo");
+    CHECK_EQ(symlink("victim", ln), 0);
+    CHECK_EQ(mkfifo(fifo, 0600), 0);
+    for (int32_t flags = 1; flags <= 3; flags += 2) {
+        pion_fs_ops_test_set_meta(flags, NULL);
+        CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("ln"), 0600, 1, raw + 1), PION_FS_OPS_E_SYMLINK_LOOP);
+        CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("fifo"), 0600, 1, raw + 1), PION_FS_OPS_E_NOT_REGULAR);
+        CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("none"), 0600, 1, raw + 1), PION_FS_OPS_E_NOT_FOUND);
+    }
+    pion_fs_ops_test_set_meta(0, NULL);
+    CHECK_EQ(pion_fs_ops_remove(L(d), 1), 0);
+}
+
+static void test_set_meta_under(void) {
+    char d[600], f[700], sub[700], ln[700], out_f[700];
+    tmpdir(d, sizeof d);
+    join(f, sizeof f, d, "f");
+    join(sub, sizeof sub, d, "sub");
+    join(ln, sizeof ln, d, "ln");
+    CHECK_EQ(write_plain(f, "x", 1, 0644), 0);
+    CHECK_EQ(mkdir(sub, 0755), 0);
+    CHECK_EQ(symlink("f", ln), 0);
+    struct stat before;
+    CHECK_EQ(stat(f, &before), 0);
+
+    // Read back to the nanosecond where a double of milliseconds cannot follow (beyond 2^53 ns).
+    const int64_t times[] = {1798208146463016789LL, 1700000000000000001LL, 999999999LL, 1LL, 0LL, -1LL, -1500000001LL};
+    int exact = 1;
+    for (size_t i = 0; i < sizeof times / sizeof times[0]; i++) {
+        uint8_t raw[17];
+        CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("f"), 0640, times[i], raw + 1), 0);
+        CHECK_EQ(meta_at(raw + 1, 0), 0640);
+        CHECK_EQ(meta_at(raw + 1, 1), mtime_ns_of(f)); // what it says is what is there
+        exact = exact && meta_at(raw + 1, 1) == times[i];
+    }
+#if defined(__APPLE__) || defined(__linux__)
+    CHECK(exact); // APFS, ext4, tmpfs, overlayfs, XFS, Btrfs
+#endif
+    struct stat after;
+    CHECK_EQ(stat(f, &after), 0);
+    CHECK_EQ(after.st_atime, before.st_atime);
+
+    uint8_t raw[17];
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("f"), -1, 5000000000LL, raw + 1), 0); // the mode stays
+    CHECK(meta_at(raw + 1, 0) == 0640 && meta_at(raw + 1, 1) == 5000000000LL);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("sub"), 0700, 7000000000LL, raw + 1), 0);
+    CHECK(meta_at(raw + 1, 0) == 0700 && meta_at(raw + 1, 1) == 7000000000LL && mtime_ns_of(sub) == 7000000000LL);
+    // Its owner may not open it, but change it.
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("f"), 0, 8000000001LL, raw + 1), 0);
+    CHECK(meta_at(raw + 1, 0) == 0 && meta_at(raw + 1, 1) == 8000000001LL);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("f"), 0200, 8000000002LL, raw + 1), 0);
+    CHECK(meta_at(raw + 1, 0) == 0200 && meta_at(raw + 1, 1) == 8000000002LL);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("f"), 0600, 8000000003LL, raw + 1), 0);
+    CHECK(meta_at(raw + 1, 0) == 0600 && meta_at(raw + 1, 1) == 8000000003LL && mtime_ns_of(f) == 8000000003LL);
+
+    // Never through a link, and nothing outside.
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("ln"), 0777, 1, raw + 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    cat3(out_f, sizeof out_f, d, "_outside", "");
+    CHECK_EQ(mkdir(out_f, 0755), 0);
+    char way[700], victim[700];
+    join(way, sizeof way, d, "way");
+    CHECK_EQ(symlink(out_f, way), 0);
+    join(victim, sizeof victim, out_f, "v");
+    CHECK_EQ(write_plain(victim, "v", 1, 0600), 0);
+    int64_t was = mtime_ns_of(victim);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("way/v"), 0777, 1, raw + 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("../v"), 0777, 1, raw + 1), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(mtime_ns_of(victim), was);
+    CHECK_EQ(mtime_ns_of(f), 8000000003LL);
+    char fifo[700];
+    join(fifo, sizeof fifo, d, "fifo");
+    CHECK_EQ(mkfifo(fifo, 0600), 0);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("fifo"), 0600, 1, raw + 1), PION_FS_OPS_E_NOT_REGULAR);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("none"), 0600, 1, raw + 1), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("f"), 010000, 1, raw + 1), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("f"), -2, 1, raw + 1), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(d), L("f"), 0600, 1, NULL), PION_FS_OPS_E_INVALID_INPUT);
+
+    // By path: both times, a link followed or not.
+    CHECK_EQ(pion_fs_ops_utimes_ns(L(ln), 1600000000123456789LL, 1600000000987654321LL, 0), 0);
+    CHECK_EQ(mtime_ns_of(f), 1600000000987654321LL);
+    CHECK_EQ(stat(f, &after), 0);
+    CHECK_EQ(after.st_atime, 1600000000);
+    CHECK_EQ(pion_fs_ops_utimes_ns(L(ln), 1, -999999999LL, 1), 0);
+    CHECK_EQ(mtime_ns_of(ln), -999999999LL);
+    CHECK_EQ(mtime_ns_of(f), 1600000000987654321LL);
+    CHECK_EQ(pion_fs_ops_utimes_ns("a\0b", 3, 1, 1, 0), PION_FS_OPS_E_INVALID_INPUT);
+}
+
+static int link_is(const char *root, const char *rel, const char *want) {
+    int64_t len = -1;
+    int32_t st = -1;
+    char *t = (char *)pion_fs_ops_readlink_under(L(root), L(rel), &len, &st);
+    int ok = t != NULL && st == 0 && (size_t)len == strlen(want) && memcmp(t, want, (size_t)len) == 0;
+    pion_fs_ops_free(t);
+    return ok;
+}
+static int32_t link_error(const char *root, const char *rel) {
+    int64_t len = -1;
+    int32_t st = 0;
+    void *t = pion_fs_ops_readlink_under(L(root), L(rel), &len, &st);
+    CHECK(t == NULL && len == 0);
+    pion_fs_ops_free(t);
+    return st;
+}
+
+static void test_links_and_dirs_under(void) {
+    char d[600], outside[700], p[1500];
+    tmpdir(d, sizeof d);
+    cat3(outside, sizeof outside, d, "_outside", "");
+    CHECK_EQ(mkdir(outside, 0755), 0);
+
+    // Targets come back as given, whatever they name; missing parents are made.
+    char longest[1000];
+    memset(longest, 'a', sizeof longest - 1);
+    longest[sizeof longest - 1] = 0;
+    const char *targets[] = {"file", "../sibling", "/etc/passwd", "../../../../escape", "a//b/./c", longest};
+    for (size_t i = 0; i < sizeof targets / sizeof targets[0]; i++) {
+        char rel[32];
+        snprintf(rel, sizeof rel, "l/m/%zu", i);
+        CHECK_EQ(pion_fs_ops_symlink_under(L(d), L(targets[i]), L(rel), 0, 1), 0);
+        CHECK(link_is(d, rel, targets[i]));
+    }
+    CHECK_EQ(pion_fs_ops_symlink_under(L(d), L("x"), L("l/m/0"), 0, 1), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK_EQ(pion_fs_ops_symlink_under(L(d), L(""), L("e"), 0, 1), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_symlink_under(L(d), "a\0b", 3, L("e"), 0, 1), PION_FS_OPS_E_INVALID_INPUT);
+
+    // No way out: a link on the way, `..`, an absolute path, a linked root.
+    CHECK_EQ(pion_fs_ops_symlink_under(L(d), L(outside), L("way"), 1, 1), 0);
+    const char *bad[] = {"../n", "way2/../../n", "/n", "a//n", "./n", "n/.."};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        CHECK_EQ(pion_fs_ops_symlink_under(L(d), L("t"), L(bad[i]), 0, 1), PION_FS_OPS_E_INVALID_INPUT);
+        CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L(bad[i]), 0, 1, 1), PION_FS_OPS_E_INVALID_INPUT);
+        CHECK_EQ(link_error(d, bad[i]), PION_FS_OPS_E_INVALID_INPUT);
+    }
+    CHECK_EQ(pion_fs_ops_symlink_under(L(d), L("t"), L("way/n"), 0, 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("way/n"), 0, 0, 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("way/n/o"), 0, 1, 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("way"), 0, 1, 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("way/"), 0, 1, 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(link_error(d, "way/n"), PION_FS_OPS_E_SYMLINK_LOOP);
+    join(p, sizeof p, d, "way");
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(p), L("n"), 0, 1, 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_symlink_under(L(p), L("t"), L("n"), 0, 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(link_error(p, "n"), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(rmdir(outside), 0); // still empty
+
+    // readlink of what is no link.
+    CHECK_EQ(link_error(d, "l"), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(link_error(d, "none"), PION_FS_OPS_E_NOT_FOUND);
+
+    // One directory: its parent must be there and it must not.
+    mode_t mask = umask(022);
+    struct stat st;
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("p/q"), 0, 0, 1), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("p"), 0, 0, 1), 0);
+    join(p, sizeof p, d, "p");
+    CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0700);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("p"), 0, 0, 1), PION_FS_OPS_E_ALREADY_EXISTS);
+    // With all its parents; there already is fine, unless it is something else.
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("p/q/r/"), 0750, 1, 1), 0);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("p/q/r"), 0700, 1, 1), 0);
+    join(p, sizeof p, d, "p/q");
+    CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0755);
+    join(p, sizeof p, d, "p/q/r");
+    CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0750);
+    join(p, sizeof p, d, "file");
+    CHECK_EQ(write_plain(p, "x", 1, 0644), 0);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("file"), 0, 1, 1), PION_FS_OPS_E_NOT_DIR);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("file/x"), 0, 1, 1), PION_FS_OPS_E_NOT_DIR);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("z"), 010000, 1, 1), PION_FS_OPS_E_INVALID_INPUT);
+    (void)umask(mask);
+
+    // One fsync for each directory that got a name.
+    int64_t mark = pion_fs_ops_test_dir_syncs();
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("s/t/u"), 0, 1, 1), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 3);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("s/t/u"), 0, 1, 1), 0);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(d), L("s/v/w"), 0, 1, 0), 0);
+    CHECK_EQ(pion_fs_ops_symlink_under(L(d), L("x"), L("s/x/y"), 0, 0), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 0);
+    CHECK_EQ(pion_fs_ops_symlink_under(L(d), L("x"), L("s/x/z"), 0, 1), 0);
+    CHECK_EQ(dir_syncs_since(&mark), 1);
+}
+
+// ---- what Windows builds do with paths and codes, checked everywhere -------------------------
+
+static size_t units_of(const char *s, uint16_t *out) {
+    size_t n = strlen(s);
+    for (size_t i = 0; i < n; i++) {
+        out[i] = (uint16_t)(unsigned char)s[i];
+    }
+    return n;
+}
+
+static void test_windows_paths(void) {
+    static const struct {
+        const char *in, *out;
+        const char *root; // the volume part of `out`
+    } cases[] = {
+        {"C:\\a\\b", "\\\\?\\C:\\a\\b", "\\\\?\\C:\\"},
+        {"c:/a/b", "\\\\?\\c:\\a\\b", "\\\\?\\c:\\"},
+        {"C:\\", "\\\\?\\C:\\", "\\\\?\\C:\\"},
+        {"\\\\server\\share\\x", "\\\\?\\UNC\\server\\share\\x", "\\\\?\\UNC\\server\\share\\"},
+        {"//server/share", "\\\\?\\UNC\\server\\share", "\\\\?\\UNC\\server\\share"},
+        // Left alone: prefixed already, a device, not absolute.
+        {"\\\\?\\C:\\a", "\\\\?\\C:\\a", "\\\\?\\C:\\"},
+        {"\\\\?\\UNC\\s\\h\\a", "\\\\?\\UNC\\s\\h\\a", "\\\\?\\UNC\\s\\h\\"},
+        {"\\\\?\\Volume{1}\\a", "\\\\?\\Volume{1}\\a", "\\\\?\\Volume{1}\\"},
+        {"\\\\.\\NUL", "\\\\.\\NUL", "\\\\.\\NUL"},
+        {"C:a", "C:a", "C:"},
+        {"\\a\\b", "\\a\\b", "\\"},
+        {"a\\b", "a\\b", ""},
+        {"", "", ""},
+        {"\\\\", "\\\\", "\\\\"},
+    };
+    uint16_t in[64], out[64 + 6], want[64 + 6], root[64 + 6];
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        size_t n = units_of(cases[i].in, in);
+        size_t wn = units_of(cases[i].out, want);
+        size_t rn = units_of(cases[i].root, root);
+        size_t got = pion_fs_ops_test_verbatim_path(in, n, out);
+        CHECK(got <= n + 6);
+        CHECK_EQ(got, wn);
+        CHECK(got == wn && memcmp(out, want, wn * sizeof *want) == 0);
+        CHECK_EQ(pion_fs_ops_test_root_units(want, wn), rn);
+        CHECK(memcmp(want, root, rn * sizeof *root) == 0);
+        // Once is enough.
+        CHECK_EQ(pion_fs_ops_test_verbatim_path(want, wn, out), wn);
+    }
+
+    // Far beyond 260 units, and exactly the room promised (ASan watches the end).
+    enum { LONG = 5000 };
+    uint16_t *lp = (uint16_t *)malloc(LONG * sizeof *lp);
+    uint16_t *lo = (uint16_t *)malloc((LONG + 6) * sizeof *lo);
+    CHECK(lp != NULL && lo != NULL);
+    for (int i = 0; i < LONG; i++) {
+        lp[i] = i % 100 == 0 ? '/' : 0x4E2D; // beyond Latin-1 too
+    }
+    lp[0] = '/';
+    lp[1] = '/';
+    CHECK_EQ(pion_fs_ops_test_verbatim_path(lp, LONG, lo), LONG + 6);
+    CHECK(lo[7] == '\\' && lo[8] == lp[2] && lo[LONG + 5] == lp[LONG - 1]);
+    lp[0] = 'D';
+    lp[1] = ':';
+    lp[2] = '/';
+    CHECK_EQ(pion_fs_ops_test_verbatim_path(lp, LONG, lo), LONG + 4);
+    CHECK(lo[4] == 'D' && lo[6] == '\\' && lo[104] == '\\' && lo[LONG + 3] == lp[LONG - 1]);
+    free(lp);
+    free(lo);
+
+    // Trailing separators go, the root's own stays.
+    static const struct {
+        const char *in;
+        size_t n;
+    } trims[] = {
+        {"\\\\?\\C:\\", 7}, {"\\\\?\\C:\\a\\", 8}, {"\\\\?\\C:\\a\\\\/", 8}, {"\\\\?\\C:\\a", 8},
+        {"\\\\?\\UNC\\s\\h\\", 12}, {"\\\\?\\UNC\\s\\h\\a\\", 13}, {"C:\\", 3}, {"C:\\\\", 3}, {"a\\", 1}, {"", 0}, {"\\", 1},
+    };
+    for (size_t i = 0; i < sizeof trims / sizeof trims[0]; i++) {
+        CHECK_EQ(pion_fs_ops_test_trimmed_units(in, units_of(trims[i].in, in)), trims[i].n);
+    }
+}
+
+static void test_windows_codes_and_times(void) {
+    static const struct {
+        uint32_t code;
+        int32_t status;
+    } codes[] = {
+        {32, PION_FS_OPS_E_BUSY},          {33, PION_FS_OPS_E_BUSY},           {5, PION_FS_OPS_E_PERMISSION},
+        {19, PION_FS_OPS_E_PERMISSION},    {1314, PION_FS_OPS_E_PERMISSION},   {2, PION_FS_OPS_E_NOT_FOUND},
+        {3, PION_FS_OPS_E_NOT_FOUND},      {53, PION_FS_OPS_E_NOT_FOUND},      {123, PION_FS_OPS_E_NOT_FOUND},
+        {267, PION_FS_OPS_E_NOT_DIR},      {681, PION_FS_OPS_E_SYMLINK_LOOP},  {1921, PION_FS_OPS_E_SYMLINK_LOOP},
+        {80, PION_FS_OPS_E_ALREADY_EXISTS}, {183, PION_FS_OPS_E_ALREADY_EXISTS}, {145, PION_FS_OPS_E_NOT_EMPTY},
+        {8, PION_FS_OPS_E_NOMEM},          {14, PION_FS_OPS_E_NOMEM},          {1, PION_FS_OPS_E_UNSUPPORTED},
+        {50, PION_FS_OPS_E_UNSUPPORTED},   {112, PION_FS_OPS_E_OS_BASE - 112}, {0, PION_FS_OPS_E_OS_BASE - 1},
+        {0x80070020u, PION_FS_OPS_E_OS_BASE - 1},
+    };
+    for (size_t i = 0; i < sizeof codes / sizeof codes[0]; i++) {
+        CHECK_EQ(pion_fs_ops_test_status_of_win(codes[i].code), codes[i].status);
+    }
+
+    // Down to 100 ns below, never up, and back again; the ends of Int64 included.
+    const int64_t ns[] = {0, 1, 99, 100, -1, -100, -101, 1798208146463016789LL, INT64_MAX, INT64_MIN};
+    for (size_t i = 0; i < sizeof ns / sizeof ns[0]; i++) {
+        uint64_t ticks = pion_fs_ops_test_filetime_from_unix_ns(ns[i]);
+        int64_t back = pion_fs_ops_test_unix_ns_from_filetime(ticks);
+        CHECK(back <= ns[i] && (uint64_t)ns[i] - (uint64_t)back < 100);
+    }
+    CHECK_EQ(pion_fs_ops_test_filetime_from_unix_ns(0), 116444736000000000LL);
+    CHECK_EQ(pion_fs_ops_test_filetime_from_unix_ns(-1), 116444735999999999LL);
+}
+
+int main(int argc, char **argv) {
     const char *t = getenv("TMPDIR");
     char tmpl[sizeof g_base];
     cat3(tmpl, sizeof tmpl, (t != NULL && t[0] != 0 && strlen(t) < 400) ? t : "/tmp", "/", "pion_fs_ops_test_XXXXXX");
@@ -2037,6 +2550,12 @@ int main(void) {
     }
     memcpy(g_base, tmpl, sizeof g_base);
 
+    if (argc > 1 && strcmp(argv[1], "watch") == 0) {
+        test_watch();
+        CHECK_EQ(pion_fs_ops_remove(L(g_base), 1), 0);
+        printf("pion_fs_ops_test watch: %d of %d checks failed\n", g_failures, g_checks);
+        return g_failures != 0;
+    }
     test_random_bytes();
     test_flock_and_nofollow();
     test_flock_shared_exclusive_interop();
@@ -2067,6 +2586,13 @@ int main(void) {
     test_user_dirs();
     test_expand_env();
     test_probe_writable();
+    test_dir_sync();
+    test_full_sync();
+    test_set_meta_under();
+    test_set_meta_swapped();
+    test_links_and_dirs_under();
+    test_windows_paths();
+    test_windows_codes_and_times();
     test_watch();
 
     CHECK_EQ(pion_fs_ops_remove(L(g_base), 1), 0);

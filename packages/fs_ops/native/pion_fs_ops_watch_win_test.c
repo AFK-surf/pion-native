@@ -1,4 +1,5 @@
-// Standalone Windows C11 test for pion_fs_ops FsWatch (ReadDirectoryChangesW backend).
+// Standalone Windows C11 test for pion_fs_ops: FsWatch (ReadDirectoryChangesW backend), paths past
+// MAX_PATH, files in use elsewhere, exact times, and the operations under a root.
 // Built and executed on Windows CI with -std=c11 -O2 -Wall -Wextra -Werror.
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -36,6 +37,13 @@ static int g_failures = 0;
     } while (0)
 
 #define L(s) (s), (int64_t)strlen(s)
+
+// Mode (0) and nanoseconds (1) out of the record, at any address.
+static int64_t meta_at(const uint8_t *raw, int i) {
+    int64_t v;
+    memcpy(&v, raw + 8 * i, 8);
+    return v;
+}
 
 static int frame_has_path(const uint8_t *buf, int64_t len, const char *want, int *out_ov) {
     if (buf == NULL || len < PION_FS_OPS_WATCH_FRAME_HEADER) {
@@ -88,6 +96,137 @@ static DWORD WINAPI block_poll_thread(LPVOID p) {
         pion_fs_ops_free(fb);
     }
     return 0;
+}
+
+static char *cat(char *out, size_t cap, const char *a, const char *b) {
+    int n = snprintf(out, cap, "%s%s", a, b);
+    CHECK(n > 0 && (size_t)n < cap);
+    return out;
+}
+
+static int file_is(const char *path, const char *want) {
+    int64_t n = 0;
+    int32_t st = 0;
+    char *b = (char *)pion_fs_ops_read_file(L(path), 1 << 20, &n, &st);
+    int same = b != NULL && st == 0 && n == (int64_t)strlen(want) && memcmp(b, want, (size_t)n) == 0;
+    pion_fs_ops_free(b);
+    return same;
+}
+
+// A directory tree deeper than MAX_PATH, by full path and under a root, with either separator.
+static void test_long_paths(const char *root) {
+    static char deep[2048], file[2100], other[2100], rel[2048];
+    cat(deep, sizeof(deep), root, "");
+    rel[0] = 0;
+    for (int i = 0; i < 8; i++) {
+        size_t at = strlen(deep), rat = strlen(rel);
+        snprintf(deep + at, sizeof(deep) - at, "%clevel-%d-%s", i % 2 ? '/' : '\\', i, "0123456789012345678901234567890123456789");
+        snprintf(rel + rat, sizeof(rel) - rat, "%slevel-%d-%s", i ? "/" : "", i, "0123456789012345678901234567890123456789");
+    }
+    CHECK(strlen(deep) > 2 * MAX_PATH - 100);
+    CHECK_EQ(pion_fs_ops_mkdir(L(deep), 0, 1), 0);
+    CHECK_EQ(pion_fs_ops_mkdir(L(deep), 0, 1), 0);
+    cat(file, sizeof(file), deep, "/a.txt");
+    cat(other, sizeof(other), deep, "\\.\\x\\..\\b.txt"); // resolved before the prefix goes on
+    CHECK_EQ(pion_fs_ops_write_file_atomic(L(file), (const uint8_t *)"deep", 4, -1, 1), 0);
+    CHECK(file_is(file, "deep"));
+    CHECK_EQ(pion_fs_ops_rename(L(file), L(other), 1), 0);
+    cat(other, sizeof(other), deep, "\\b.txt");
+    CHECK(file_is(other, "deep"));
+    CHECK_EQ(pion_fs_ops_same_volume(L(root), L(root)), 1);
+    CHECK_EQ(pion_fs_ops_same_volume(L(other), L(root)), 1);
+
+    char leaf[2100], leaf2[2100];
+    cat(leaf, sizeof(leaf), rel, "/b.txt");
+    cat(leaf2, sizeof(leaf2), rel, "/sub/c.txt");
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(root), L(leaf), L(leaf2), 1), 0);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(root), L(leaf), (const uint8_t *)"again", 5, 0, 1), 0);
+    CHECK(file_is(other, "again"));
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(root), L(leaf), L(leaf2), 1), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK_EQ(pion_fs_ops_publish_replace_under(L(root), L(leaf), L(leaf2), 1), 0);
+    // The deep directory as a root of its own, and one with the prefix already there.
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(deep), L("sub/d.txt"), (const uint8_t *)"d", 1, 0, 0), 0);
+    char prefixed[2100];
+    cat(prefixed, sizeof(prefixed), "\\\\?\\", other);
+    for (char *c = prefixed; *c != 0; c++) {
+        *c = *c == '/' ? '\\' : *c;
+    }
+    CHECK_EQ(pion_fs_ops_write_file_atomic(L(prefixed), (const uint8_t *)"p", 1, -1, 0), 0);
+    CHECK(file_is(other, "p"));
+    int64_t wh = pion_fs_ops_watch_open(L(deep), NULL, 0);
+    CHECK(wh > 0);
+    CHECK_EQ(pion_fs_ops_watch_close(wh), 0);
+}
+
+// A file that someone holds without sharing it is Busy, not a missing permission.
+static void test_in_use(const char *root) {
+    char path[700];
+    cat(path, sizeof(path), root, "\\held.txt");
+    CHECK_EQ(pion_fs_ops_write_file_atomic(L(path), (const uint8_t *)"x", 1, -1, 0), 0);
+    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    int64_t n = 0;
+    int32_t st = 0;
+    CHECK(pion_fs_ops_read_file(L(path), 100, &n, &st) == NULL);
+    CHECK_EQ(st, PION_FS_OPS_E_BUSY);
+    CHECK_EQ(pion_fs_ops_open_ro_under(L(root), L("held.txt"), &n), PION_FS_OPS_E_BUSY);
+    CHECK_EQ(pion_fs_ops_unlink_under(L(root), L("held.txt")), PION_FS_OPS_E_BUSY);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(root), L("held.txt"), L("moved.txt"), 1), PION_FS_OPS_E_BUSY);
+    CloseHandle(h);
+    CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(root), L("held.txt"), L("moved.txt"), 1), 0);
+}
+
+static void test_under_root(const char *root) {
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("m/n"), 0, 0, 1), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("m/n"), 0, 1, 1), 0);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("m/n"), 0, 1, 1), 0);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("m/n"), 0, 0, 1), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("../n"), 0, 1, 1), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("C:/n"), 0, 1, 1), PION_FS_OPS_E_INVALID_INPUT);
+
+    // Times to 100 ns, the write bit, and what is read back is what is there.
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(root), L("m/f"), (const uint8_t *)"x", 1, 0, 1), 0);
+    uint8_t raw[17] = {0}; // written at an odd address
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(root), L("m/f"), 0444, 1798208146463016789LL, raw + 1), 0);
+    CHECK_EQ(meta_at(raw + 1, 1), 1798208146463016700LL);
+    CHECK_EQ(meta_at(raw + 1, 0) & 0222, 0);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(root), L("m/f"), -1, 5000000000LL, raw + 1), 0);
+    CHECK_EQ(meta_at(raw + 1, 1), 5000000000LL);
+    CHECK_EQ(meta_at(raw + 1, 0) & 0222, 0);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(root), L("m/f"), 0644, -1500000000LL, raw + 1), 0);
+    CHECK_EQ(meta_at(raw + 1, 1), -1500000000LL);
+    CHECK((meta_at(raw + 1, 0) & 0200) != 0);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(root), L("m"), -1, 7000000000LL, raw + 1), 0);
+    CHECK_EQ(meta_at(raw + 1, 1), 7000000000LL);
+
+    // Flushes: directories through a handle that may write, a file through a writable one only.
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(root), L("m"), 0), 0);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(root), L(""), 1), 0);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(root), L("none"), 0), PION_FS_OPS_E_NOT_FOUND);
+    int64_t f = pion_fs_ops_create_excl_open_under(L(root), L("m/rw"), 0);
+    CHECK(f > 0);
+    CHECK_EQ(pion_fs_ops_file_full_fsync(f), 0);
+    CHECK_EQ(pion_fs_ops_file_close(f), 0);
+    CHECK_EQ(pion_fs_ops_file_full_fsync(f), PION_FS_OPS_E_BAD_HANDLE);
+
+    // Links need a privilege or the developer mode: without either only the refusal is checked.
+    int32_t rc = pion_fs_ops_symlink_under(L(root), L("../m"), L("links/way"), 1, 1);
+    if (rc != 0) {
+        CHECK_EQ(rc, PION_FS_OPS_E_PERMISSION);
+        printf("symbolic links: skipped, not permitted here\n");
+        return;
+    }
+    int64_t n = 0;
+    int32_t st = 0;
+    char *t = (char *)pion_fs_ops_readlink_under(L(root), L("links/way"), &n, &st);
+    CHECK(t != NULL && st == 0 && n == 4 && memcmp(t, "..\\m", 4) == 0);
+    pion_fs_ops_free(t);
+    CHECK_EQ(pion_fs_ops_symlink_under(L(root), L("x"), L("links/way"), 0, 1), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("links/way/n"), 0, 1, 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("links/way"), 0, 1, 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_symlink_under(L(root), L("x"), L("links/way/n"), 0, 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_set_meta_under(L(root), L("links/way"), -1, 0, raw + 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_sync_dir_under(L(root), L("links/way"), 0), PION_FS_OPS_E_SYMLINK_LOOP);
 }
 
 int main(void) {
@@ -181,6 +320,9 @@ int main(void) {
     CHECK_EQ(pion_fs_ops_watch_close(wh), 0);
     CHECK(pion_fs_ops_watch_poll(wh, 0, &n, &st) == NULL && st == PION_FS_OPS_E_BAD_HANDLE);
 
+    test_long_paths(root);
+    test_in_use(root);
+    test_under_root(root);
     CHECK_EQ(pion_fs_ops_remove(L(root), 1), 0);
 
     // Wall clock: nanoseconds from the Unix epoch, agreeing with time() to the second.

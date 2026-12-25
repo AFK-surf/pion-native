@@ -1,6 +1,6 @@
 [package]
 name = "audio_out"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 description = "PCM audio playback with a clock of what is heard right now: Core Audio on macOS, WASAPI on Windows, PulseAudio / PipeWire or ALSA loaded at run time on Linux; plays on silently in real time while there is no device"
 

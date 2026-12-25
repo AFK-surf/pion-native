@@ -1,0 +1,54 @@
+// What README.md and README.zh.md show: `packages/aio/e2e/docs` checks that each of their blocks is a piece of it.
+// docs_test.pion runs the parts that can fail.
+
+import "audio_out"
+
+/// Half a second of 440 Hz.
+fn play_tone(ao : audio_out::AudioOut) -> Result[Unit, audio_out::AudioOutError] {
+  let samples : Array[Double] = []
+  for i in 0..<24000 {
+    let s = (i.to_double() * 2.0 * 3.141592653589793 * 440.0 / 48000.0).sin() * 0.2
+    samples.push(s) // left
+    samples.push(s) // right
+  }
+  let pcm = audio_out::f32_bytes(samples)
+  let mut at = 0
+  while at < pcm.length() {
+    // Takes what there is room for, and waits up to 50 ms for some.
+    let frames = ao.write_f32_bytes(pcm.slice(at, pcm.length()), timeout_ms=50)?
+    at = at + frames * 8 // two channels of 4 bytes
+  }
+  let _ = ao.drain(5000)? // `close` stops at once, so first wait until all of it was heard
+  Ok(())
+}
+
+fn play() -> Result[Unit, audio_out::AudioOutError] {
+  let ao = audio_out::AudioOut::open(audio_out::default_options())? // 48 kHz, stereo, 40 ms buffer
+  let played = play_tone(ao)
+  ao.close()?
+  played
+}
+
+pub fn main(world : World) -> Int {
+  match play() {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "no sound: \{e.message()}")
+      1
+    }
+  }
+}
+
+/// The frame of the sound that is heard when the next picture appears.
+fn frame_at(ao : audio_out::AudioOut, next_refresh_us : Int64) -> Result[Int64, audio_out::AudioOutError] {
+  let c = ao.clock()?
+  Ok(c.position_at(next_refresh_us)) // a time on the clock of `audio_out::mono_us()`
+}
+
+/// Goes on elsewhere. Gives the number of the first new frame.
+fn seek(ao : audio_out::AudioOut, pcm : Bytes) -> Result[Int64, audio_out::AudioOutError] {
+  ao.flush()?
+  let first = ao.clock()?.written_frames // while no other thread writes
+  let _ = ao.write_f32_bytes(pcm)?
+  Ok(first)
+}

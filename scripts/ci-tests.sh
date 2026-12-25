@@ -80,6 +80,7 @@ check() {
   ok_json "$PIONC" check --json . &&
     ok_json "$PIONC" check --json packages/aio/examples/echo &&
     ok_json "$PIONC" check --json packages/aio/examples/fetch &&
+    ok_json "$PIONC" test --json packages/audio_out/e2e/docs &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke || return 1
   if with_ffmpeg; then
@@ -205,7 +206,7 @@ say "formatted and checked"
 start test no_failed "$PIONC" test --json $(flags --exclude) .
 start build build_rest
 start aio run_aio
-start docs "$PIONC" run packages/aio/e2e/docs # aio and the packages of FFmpeg: only text, so no FFmpeg is needed
+start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out and the packages of FFmpeg: only text, so no FFmpeg is needed
 [ "$(uname -s)" != Darwin ] || start ffmpeg_missing ffmpeg_missing
 start web node --test packages/ffmpeg/web/test/unit.test.mjs # the rest needs what build.sh makes, and Chrome
 if with_ffmpeg; then

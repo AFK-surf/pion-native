@@ -105,8 +105,11 @@ pub fn AudioOutError::message(self : AudioOutError) -> String {
 
 /// Configuration for `AudioOut::open` and `AudioOut::open_fake`.
 pub val struct AudioOutOptions {
+  /// 8000 to 192000.
   pub sample_rate : Int
+  /// 1 to 8, in the order of the README's table.
   pub channels : Int
+  /// What the device should hold, 10 to 2000 ms. Short: a jump is heard sooner. Long: a busy machine leaves fewer gaps.
   pub buffer_ms : Int
 }
 

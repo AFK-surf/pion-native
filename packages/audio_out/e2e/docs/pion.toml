@@ -1,0 +1,6 @@
+[package]
+name = "audio_out_e2e_docs"
+version = "0.1.0"
+
+[dependencies]
+audio_out = { path = "../.." }

@@ -1,5 +1,5 @@
 name = "audio_out"
-version = "0.1.0"
+version = "0.1.1"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "audio_out-v0.1.0"
+tag = "audio_out-v0.1.1"
 subdir = "packages/audio_out"

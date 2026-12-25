@@ -1,0 +1,25 @@
+test "docs: a write that fails ends the example" {
+  let ao = match audio_out::AudioOut::open_fake(audio_out::default_options()) {
+    Ok(x) => x
+    Err(e) => panic(e.message())
+  }
+  let pcm = Bytes::new(480 * 8)
+  match seek(ao, pcm) {
+    Ok(first) => if first != 0L { panic("nothing was written before") }
+    Err(e) => panic(e.message())
+  }
+  match seek(ao, pcm) {
+    Ok(first) => if first != 480L { panic("the frame after those written before") }
+    Err(e) => panic(e.message())
+  }
+  match frame_at(ao, audio_out::mono_us()) {
+    Ok(at) => if at != 0L { panic("nothing was played yet") }
+    Err(e) => panic(e.message())
+  }
+  let _ = ao.close()
+  match play_tone(ao) {
+    Err(BadHandle) => ()
+    Err(e) => panic("another error: " + e.message())
+    Ok(_) => panic("went on after an error")
+  }
+}

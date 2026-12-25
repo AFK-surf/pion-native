@@ -928,7 +928,9 @@ pub fn publish_epoch_handoff[S : seep::BlindStore](
   for obj in objs {
     match store.create(obj.name, obj.bytes) {
       Ok(seep::BlindCreate::Created) => created_count = created_count + 1
-      Ok(seep::BlindCreate::Exists) => ()
+      Ok(seep::BlindCreate::ExistsVerified)
+      | Ok(seep::BlindCreate::ExistsDifferent)
+      | Ok(seep::BlindCreate::Exists) => ()
       Err(e) => return Err(BlindHostError::Seep(e))
     }
   }
@@ -951,7 +953,9 @@ pub fn publish_blind_write_credential[S : seep::BlindStore](
   }
   match store.create(obj.name, obj.bytes) {
     Ok(seep::BlindCreate::Created) => Ok(true)
-    Ok(seep::BlindCreate::Exists) => Ok(false)
+    Ok(seep::BlindCreate::ExistsVerified)
+    | Ok(seep::BlindCreate::ExistsDifferent)
+    | Ok(seep::BlindCreate::Exists) => Ok(false)
     Err(e) => Err(BlindHostError::Seep(e))
   }
 }

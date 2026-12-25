@@ -227,15 +227,61 @@ fn s3_trim_and_collapse_spaces(s : String) -> String {
   sb.to_string()
 }
 
+fn is_content_addressed_blind_path(name : String) -> Bool {
+  name.starts_with("v4/p/") || name.starts_with("v4/m/")
+}
+
+fn s3_object_match_to_blind_create(m : seep_s3::ObjectMatch) -> seep::BlindCreate {
+  match m {
+    seep_s3::ObjectMatch::Verified => seep::BlindCreate::ExistsVerified
+    seep_s3::ObjectMatch::Different => seep::BlindCreate::ExistsDifferent
+    seep_s3::ObjectMatch::Unverified => seep::BlindCreate::Exists
+  }
+}
+
+fn webdav_object_match_to_blind_create(m : seep_webdav::ObjectMatch) -> seep::BlindCreate {
+  match m {
+    seep_webdav::ObjectMatch::Verified => seep::BlindCreate::ExistsVerified
+    seep_webdav::ObjectMatch::Different => seep::BlindCreate::ExistsDifferent
+    seep_webdav::ObjectMatch::Unverified => seep::BlindCreate::Exists
+  }
+}
+
 ///| Re-sign a `PUT` request specification from `seep_s3` for streaming bodies using
 ///| SigV4 `UNSIGNED-PAYLOAD` (`x-amz-content-sha256: UNSIGNED-PAYLOAD`).
+///| When `cfg.send_checksum_sha256` is `true`, `checksum_sha256_b64` must carry the
+///| real payload's base64-encoded SHA-256 digest (never an empty-body digest).
 pub fn sign_s3_put_unsigned_payload(
   cfg : seep_s3::S3Config,
   base_spec : seep_s3::HttpRequestSpec,
   amz_date : String,
+  checksum_sha256_b64 : Option[String] = None,
 ) -> Result[Array[(String, String)], BlindHostError] {
   if amz_date.length() != 16 {
     return Err(BlindHostError::InvalidConfig("amz_date must be YYYYMMDDTHHMMSSZ"))
+  }
+  let resolved_checksum : Option[String] = match checksum_sha256_b64 {
+    Some(raw) => {
+      let trimmed = s3_trim_and_collapse_spaces(raw)
+      if trimmed.length() == 0 {
+        if cfg.send_checksum_sha256 {
+          return Err(BlindHostError::InvalidConfig("empty x-amz-checksum-sha256 for streaming PUT"))
+        }
+        None
+      } else {
+        Some(trimmed)
+      }
+    }
+    None =>
+    if cfg.send_checksum_sha256 {
+      return Err(
+        BlindHostError::InvalidConfig(
+          "streaming PUT requires checksum_sha256_b64 when send_checksum_sha256 is enabled",
+        ),
+      )
+    } else {
+      None
+    }
   }
   let date_stamp = amz_date.slice(0, 8)
   let payload_hash = "UNSIGNED-PAYLOAD"
@@ -245,7 +291,7 @@ pub fn sign_s3_put_unsigned_payload(
   let mut has_payload_hash = false
   for h in base_spec.headers {
     let lname = ascii_lower_str(h.name)
-    if lname == "authorization" || lname == "content-length" {
+    if lname == "authorization" || lname == "content-length" || lname == "x-amz-checksum-sha256" {
       continue
     }
     let hval = if lname == "x-amz-content-sha256" {
@@ -259,6 +305,10 @@ pub fn sign_s3_put_unsigned_payload(
     }
     norm.push((lname, hval))
     out_headers.push((lname, hval))
+  }
+  if resolved_checksum is Some(cs) {
+    norm.push(("x-amz-checksum-sha256", cs))
+    out_headers.push(("x-amz-checksum-sha256", cs))
   }
   if !has_payload_hash {
     norm.push(("x-amz-content-sha256", payload_hash))
@@ -365,6 +415,7 @@ pub struct S3BlindStore {
   priv mut clock_skew_ms : Int64
   priv list_cursors : Map[String, S3ListCursor]
   priv mut next_cursor_id : Int64
+  priv mut prefer_precheck : Bool
   priv traffic : Mutex[BlindTrafficCounters]
 }
 
@@ -392,8 +443,17 @@ pub fn S3BlindStore::new(
     clock_skew_ms: 0L,
     list_cursors: Map::new(),
     next_cursor_id: 1L,
+    prefer_precheck: false,
     traffic: Mutex::new(blind_traffic_new()),
   })
+}
+
+pub fn S3BlindStore::prefer_precheck(self : S3BlindStore) -> Bool {
+  self.prefer_precheck
+}
+
+pub fn S3BlindStore::set_prefer_precheck(self : S3BlindStore, enabled : Bool) -> Unit {
+  self.prefer_precheck = enabled
 }
 
 pub fn S3BlindStore::traffic_stats(self : S3BlindStore) -> BlindTrafficStats {
@@ -531,22 +591,40 @@ pub fn S3BlindStore::get_stream(
 
 ///| Stream an S3 PUT directly from `read_chunk` using SigV4 `UNSIGNED-PAYLOAD`,
 ///| avoiding full-object copies in memory.
+///| When `cfg.send_checksum_sha256` is `true` and `content_length > 0`, callers must pass
+///| the real payload's base64 SHA-256 digest in `checksum_sha256_b64`.
 pub fn S3BlindStore::put_stream(
   self : S3BlindStore,
   name : String,
   content_length : Int64,
   read_chunk : () -> Result[Option[Bytes], seep_runtime::RuntimeError],
   if_none_match : Bool = true,
+  checksum_sha256_b64 : Option[String] = None,
 ) -> Result[seep::BlindCreate, BlindHostError] {
   if content_length < 0L {
     return Err(BlindHostError::InvalidConfig("negative content_length"))
   }
+  let effective_cs = match checksum_sha256_b64 {
+    Some(cs) => Some(cs)
+    None =>
+    if self.cfg.send_checksum_sha256 && content_length == 0L {
+      Some(base64::encode(crypto::sha256(Bytes::new(0))))
+    } else {
+      None
+    }
+  }
   let amz_date = self.current_amz_date()
-  let base_spec = match seep_s3::put_object_request(self.cfg, name, Bytes::new(0), if_none_match, amz_date) {
+  let base_cfg = self.cfg.with_checksum_sha256(false)
+  let base_spec = match seep_s3::put_object_request(base_cfg, name, Bytes::new(0), if_none_match, amz_date) {
     Ok(s) => s
     Err(e) => return Err(BlindHostError::S3(e))
   }
-  let req_headers = sign_s3_put_unsigned_payload(self.cfg, base_spec, amz_date)?
+  let req_headers = sign_s3_put_unsigned_payload(
+    self.cfg,
+    base_spec,
+    amz_date,
+    checksum_sha256_b64=effective_cs,
+  )?
   let all_headers = merge_extra_headers(req_headers, self.extra_headers)
   let (res, attempts) = self.hop.send_stream_with_attempts(
     self.world,
@@ -568,6 +646,19 @@ pub fn S3BlindStore::put_stream(
       Err(BlindHostError::InvalidState("S3 streaming PUT failed with HTTP " + r.status.to_string()))
     }
     Err(e) => Err(BlindHostError::Runtime(e))
+  }
+}
+
+fn S3BlindStore::verify_existing(
+  self : S3BlindStore,
+  name : String,
+  data : Bytes,
+) -> Result[Option[seep::BlindCreate], seep::SeepError] {
+  let view = self.send_spec(fn(d : String) { seep_s3::head_object_request(self.cfg, name, d) })?
+  match seep_s3::parse_head_object_response(view) {
+    Ok(Some(head)) => Ok(Some(s3_object_match_to_blind_create(seep_s3::verify_head_object(head, data))))
+    Ok(None) => Ok(None)
+    Err(e) => Err(s3_to_seep_err(e))
   }
 }
 
@@ -727,13 +818,48 @@ impl seep::BlindStore for S3BlindStore {
     name : String,
     data : Bytes,
   ) -> Result[seep::BlindCreate, seep::SeepError] {
+    if seep::should_precheck_blind_create(name, data.length(), false, self.prefer_precheck) {
+      match self.verify_existing(name, data) {
+        Ok(Some(existing)) => return Ok(existing)
+        Ok(None) =>
+        if name.starts_with("v4/p/") {
+          self.prefer_precheck = false
+        }
+        Err(_) => ()
+      }
+    }
     let view = self.send_spec(fn(d : String) { seep_s3::put_object_request(self.cfg, name, data, true, d) })?
     if view.status == 412 || view.status == 409 {
-      return Ok(seep::BlindCreate::Exists)
+      if !is_content_addressed_blind_path(name) {
+        return Ok(seep::BlindCreate::Exists)
+      }
+      if name.starts_with("v4/p/") {
+        self.prefer_precheck = true
+      }
+      return match self.verify_existing(name, data) {
+        Ok(Some(existing)) => Ok(existing)
+        Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
+      }
     }
     match seep_s3::parse_put_object_response(view) {
-      Ok(_) => Ok(seep::BlindCreate::Created)
-      Err(seep_s3::S3Error::PreconditionFailed(_)) => Ok(seep::BlindCreate::Exists)
+      Ok(_) => {
+        if name.starts_with("v4/p/") {
+          self.prefer_precheck = false
+        }
+        Ok(seep::BlindCreate::Created)
+      }
+      Err(seep_s3::S3Error::PreconditionFailed(_)) => {
+        if !is_content_addressed_blind_path(name) {
+          return Ok(seep::BlindCreate::Exists)
+        }
+        if name.starts_with("v4/p/") {
+          self.prefer_precheck = true
+        }
+        match self.verify_existing(name, data) {
+          Ok(Some(existing)) => Ok(existing)
+          Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
+        }
+      }
       Err(e) => Err(s3_to_seep_err(e))
     }
   }
@@ -877,6 +1003,7 @@ pub struct WebDavBlindStore {
   pub hop : seep_runtime::HttpHop
   priv extra_headers : Array[(String, String)]
   priv known_dirs : Map[String, Bool]
+  priv mut prefer_precheck : Bool
   priv traffic : Mutex[BlindTrafficCounters]
 }
 
@@ -902,8 +1029,17 @@ pub fn WebDavBlindStore::new(
     hop: hop,
     extra_headers: extra_headers,
     known_dirs: Map::new(),
+    prefer_precheck: true,
     traffic: Mutex::new(blind_traffic_new()),
   })
+}
+
+pub fn WebDavBlindStore::prefer_precheck(self : WebDavBlindStore) -> Bool {
+  self.prefer_precheck
+}
+
+pub fn WebDavBlindStore::set_prefer_precheck(self : WebDavBlindStore, enabled : Bool) -> Unit {
+  self.prefer_precheck = enabled
 }
 
 pub fn WebDavBlindStore::traffic_stats(self : WebDavBlindStore) -> BlindTrafficStats {
@@ -1145,15 +1281,46 @@ pub fn WebDavBlindStore::put_stream(
   }
   if move_view.status == 412 {
     let _ = self.delete_raw(plan.temp_rel_path)
-    return Ok(seep::BlindCreate::Exists)
+    if !is_content_addressed_blind_path(name) {
+      return Ok(seep::BlindCreate::Exists)
+    }
+    return match self.verify_existing_len(name, content_length) {
+      Ok(Some(existing)) => Ok(existing)
+      Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
+    }
   }
   match seep_webdav::parse_move_response(move_view) {
     Ok(_) => Ok(seep::BlindCreate::Created)
     Err(seep_webdav::WebDavError::Conflict(_)) => {
       let _ = self.delete_raw(plan.temp_rel_path)
-      Ok(seep::BlindCreate::Exists)
+      if !is_content_addressed_blind_path(name) {
+        return Ok(seep::BlindCreate::Exists)
+      }
+      match self.verify_existing_len(name, content_length) {
+        Ok(Some(existing)) => Ok(existing)
+        Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
+      }
     }
     Err(e) => Err(BlindHostError::WebDav(e))
+  }
+}
+
+fn WebDavBlindStore::verify_existing_len(
+  self : WebDavBlindStore,
+  name : String,
+  expected_len : Int64,
+) -> Result[Option[seep::BlindCreate], seep::SeepError] {
+  let req = match seep_webdav::stat_file_request(self.cfg, name) {
+    Ok(r) => r
+    Err(e) => return Err(webdav_to_seep_err(e))
+  }
+  let view = self.send_spec(req)?
+  let limits = seep_webdav::PropfindLimits::default()
+  match seep_webdav::parse_stat_file_response(self.cfg, name, view, limits) {
+    Ok(Some(entry)) =>
+    Ok(Some(webdav_object_match_to_blind_create(seep_webdav::verify_stat_file(self.cfg, name, entry, expected_len))))
+    Ok(None) => Ok(None)
+    Err(e) => Err(webdav_to_seep_err(e))
   }
 }
 
@@ -1203,6 +1370,12 @@ impl seep::BlindStore for WebDavBlindStore {
     name : String,
     data : Bytes,
   ) -> Result[seep::BlindCreate, seep::SeepError] {
+    let expected_len = data.length().to_int64()
+    if seep::should_precheck_blind_create(name, data.length(), false, self.prefer_precheck) {
+      if self.verify_existing_len(name, expected_len) is Ok(Some(existing)) {
+        return Ok(existing)
+      }
+    }
     self.ensure_parent_dirs(name)?
     let rnd = match fs_ops::random_bytes(8) {
       Ok(b) => base64::hex_encode(b)
@@ -1221,13 +1394,25 @@ impl seep::BlindStore for WebDavBlindStore {
     let move_view = self.send_spec(plan.move_request)?
     if move_view.status == 412 {
       let _ = self.delete_raw(plan.temp_rel_path)
-      return Ok(seep::BlindCreate::Exists)
+      if !is_content_addressed_blind_path(name) {
+        return Ok(seep::BlindCreate::Exists)
+      }
+      return match self.verify_existing_len(name, expected_len) {
+        Ok(Some(existing)) => Ok(existing)
+        Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
+      }
     }
     match seep_webdav::parse_move_response(move_view) {
       Ok(_) => Ok(seep::BlindCreate::Created)
       Err(seep_webdav::WebDavError::Conflict(_)) => {
         let _ = self.delete_raw(plan.temp_rel_path)
-        Ok(seep::BlindCreate::Exists)
+        if !is_content_addressed_blind_path(name) {
+          return Ok(seep::BlindCreate::Exists)
+        }
+        match self.verify_existing_len(name, expected_len) {
+          Ok(Some(existing)) => Ok(existing)
+          Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
+        }
       }
       Err(e) => Err(webdav_to_seep_err(e))
     }

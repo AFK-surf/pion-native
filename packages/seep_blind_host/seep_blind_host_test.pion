@@ -573,6 +573,7 @@ test "streaming S3 put_stream and get_stream plus bounded HTTP concurrency over 
         session_token: None,
         addressing: seep_s3::AddressingStyle::PathStyle,
         policy: seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true },
+        send_checksum_sha256: false,
       }
       let s3 = match S3BlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
         Ok(st) => st
@@ -1069,4 +1070,1000 @@ test "transient store error rolls back in-memory state and preserves pending_rec
   expect(!restored.needs_recheck(), "pending_recheck cleared after successful retry")
   let _ = db2.close()
   cleanup_db(db_path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 11: S3 UploadCheck metadata verification, SSE-KMS checksum, precheck, and repair fallback
+// ---------------------------------------------------------------------------------------------
+
+struct MockS3State {
+  objects : Map[String, ImmBytes]
+  head_override : Map[String, (Int, String)]
+  get_keys : Array[String]
+  mut mode : Int // 0 = default MD5 ETag, 1 = SSE-KMS + SHA256, 2 = SSE-KMS without checksum
+  mut put_count : Int
+  mut head_count : Int
+  mut get_count : Int
+  mut last_head_cs_mode : String
+  mut last_put_cs : String
+  mut last_put_auth : String
+  mut last_put_date : String
+}
+
+fn s3_key_from_path(path : String, bucket : String) -> String {
+  let prefix = "/" + bucket + "/"
+  if path.starts_with(prefix) {
+    let q = path.index_of("?")
+    let end = if q >= 0 { q } else { path.length() }
+    path.slice(prefix.length(), end)
+  } else {
+    path
+  }
+}
+
+test "S3 adapter UploadCheck skips GET on verified HEAD, handles SSE-KMS/mismatch/precheck/repair, and validates put_stream checksum" (
+  w : World,
+) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen mock s3")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let state_mu : Mutex[MockS3State] = Mutex::new(
+    MockS3State::{
+      objects: Map::new(),
+      head_override: Map::new(),
+      get_keys: [],
+      mode: 0,
+      put_count: 0,
+      head_count: 0,
+      get_count: 0,
+      last_head_cs_mode: "",
+      last_put_cs: "",
+      last_put_auth: "",
+      last_put_date: "",
+    },
+  )
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 {
+          sleep_ms(w, 2)
+          continue
+        }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) {
+              Ok(Some(r)) => r
+              _ => break
+            }
+            let key = s3_key_from_path(req.path, "test-bucket")
+            let mut has_if_none_match = false
+            let mut head_cs_mode = ""
+            let mut put_cs = ""
+            let mut put_auth = ""
+            let mut put_date = ""
+            for hk in req.headers.keys() {
+              let kl = ascii_lower_str(hk)
+              let hv = match req.headers.get(hk) { Some(v) => v; None => "" }
+              if kl == "if-none-match" && hv == "*" { has_if_none_match = true }
+              if kl == "x-amz-checksum-mode" { head_cs_mode = hv }
+              if kl == "x-amz-checksum-sha256" { put_cs = hv }
+              if kl == "authorization" { put_auth = hv }
+              if kl == "x-amz-date" { put_date = hv }
+            }
+            if req.method == "PUT" {
+              let body = req.body.to_bytes()
+              let body_imm = body.to_imm()
+              let exists = state_mu.with_lock(fn(st : MockS3State) -> Bool {
+                st.put_count = st.put_count + 1
+                st.last_put_cs = put_cs
+                st.last_put_auth = put_auth
+                st.last_put_date = put_date
+                if has_if_none_match && st.objects.get(key).is_some() {
+                  return true
+                }
+                st.objects.set(key, body_imm)
+                false
+              })
+              let resp = if exists {
+                "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"" +
+                crypto::md5_hex(body) +
+                "\"\r\nConnection: keep-alive\r\n\r\n"
+              }
+              let _ = tcp_write(w, cfd, resp)
+            } else if req.method == "HEAD" {
+              let (found_opt, mode, ov_opt) = state_mu.with_lock(
+                fn(st : MockS3State) -> (Option[ImmBytes], Int, Option[(Int, String)]) {
+                  st.head_count = st.head_count + 1
+                  st.last_head_cs_mode = head_cs_mode
+                  (st.objects.get(key), st.mode, st.head_override.get(key))
+                },
+              )
+              let resp = match found_opt {
+                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                Some(data_imm) => {
+                  let data = data_imm.to_bytes()
+                  match ov_opt {
+                    Some((fake_len, fake_etag)) =>
+                    "HTTP/1.1 200 OK\r\nContent-Length: " +
+                    fake_len.to_string() +
+                    "\r\nETag: \"" +
+                    fake_etag +
+                    "\"\r\nConnection: keep-alive\r\n\r\n"
+                    None => {
+                      let base = "HTTP/1.1 200 OK\r\nContent-Length: " + data.length().to_string() + "\r\n"
+                      if mode == 0 {
+                        base + "ETag: \"" + crypto::md5_hex(data) + "\"\r\nConnection: keep-alive\r\n\r\n"
+                      } else if mode == 1 {
+                        let cs_hdr = if head_cs_mode == "ENABLED" {
+                          "x-amz-checksum-sha256: " + base64::encode(crypto::sha256(data)) + "\r\n"
+                        } else {
+                          ""
+                        }
+                        base +
+                        "ETag: \"00000000000000000000000000000000\"\r\n" +
+                        "x-amz-server-side-encryption: aws:kms\r\n" +
+                        cs_hdr +
+                        "Connection: keep-alive\r\n\r\n"
+                      } else {
+                        base +
+                        "ETag: \"00000000000000000000000000000000\"\r\n" +
+                        "x-amz-server-side-encryption: aws:kms\r\n" +
+                        "Connection: keep-alive\r\n\r\n"
+                      }
+                    }
+                  }
+                }
+              }
+              let _ = tcp_write(w, cfd, resp)
+            } else if req.method == "GET" {
+              let found_opt = state_mu.with_lock(fn(st : MockS3State) -> Option[ImmBytes] {
+                st.get_count = st.get_count + 1
+                st.get_keys.push(key)
+                st.objects.get(key)
+              })
+              match found_opt {
+                None => {
+                  let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                }
+                Some(data_imm) => {
+                  let data = data_imm.to_bytes()
+                  let head = "HTTP/1.1 200 OK\r\nContent-Length: " + data.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+                  let _ = tcp_write(w, cfd, head)
+                  let _ = tcp_write(w, cfd, bytes_to_raw(data))
+                }
+              }
+            } else {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              break
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let endpoint = "http://127.0.0.1:" + port.to_string()
+      let base_cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "test-bucket", "AKIAEXAMPLE", "secret-key")
+      .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+
+      let domain = test_domain()
+      let alice = make_identity(domain)
+      let ek = rand_bytes(32)
+      let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+        Ok(r) => r
+        Err(_) => panic("roster")
+      }
+      let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+        Ok(k) => k
+        Err(_) => panic("keys")
+      }
+
+      let blob = Bytes::new(2048)
+      for i in 0..<blob.length() { blob[i] = ((i * 17 + 3) & 255).to_byte() }
+      let (man, chunks) = build_blob_chunks(blob)
+      let chunks_map : Map[String, Array[Bytes]] = Map::new()
+      chunks_map.set(base64::hex_encode(man.digest), chunks)
+      let load_m = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Ok(man) }
+      let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+        seal_pack_from_chunks(keys, job, chunks_map)
+      }
+
+      // First upload populates the mock S3 store cleanly.
+      let s3_default = match S3BlindStore::new(w, base_cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(st) => st
+        Err(e) => panic("s3_default: " + e.to_string())
+      }
+      let db1 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host1 = match BlindHost::new(keys, roster, alice, db1, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let batch1 = make_blob_delta(alice.device_card().actor_id(), 1L, "doc/s3-1", "file", man)
+      expect(
+        host1.publish_batch(s3_default, roster, batch1, rand_bytes(12), rand_bytes(32), 2000L, load_m, seal).is_ok(),
+        "initial S3 publish",
+      )
+
+      // (a) Default send_checksum_sha256=false: colliding upload verifies via single-part MD5 ETag -> 0 GET!
+      state_mu.with_lock(fn(st : MockS3State) -> Unit {
+        st.mode = 0
+        st.put_count = 0
+        st.head_count = 0
+        st.get_count = 0
+      })
+      let db2 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host2 = match BlindHost::new(keys, roster, alice, db2, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let out2 = match host2.drive(s3_default, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("s3 etag dedup: " + e.to_string())
+      }
+      expect(out2.faults.length() == 0, "s3 default etag collision clean")
+      let (heads_a, gets_a) = state_mu.with_lock(fn(st : MockS3State) -> (Int, Int) { (st.head_count, st.get_count) })
+      expect(heads_a >= 1 && gets_a == 0, "default ETag HEAD hit must do 0 GET, got heads=" + heads_a.to_string() + " gets=" + gets_a.to_string())
+
+      // (b) with_checksum_sha256(true) under SSE-KMS: HEAD sends x-amz-checksum-mode: ENABLED -> 0 GET!
+      let s3_cs = match S3BlindStore::new(w, base_cfg.with_checksum_sha256(true), seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(st) => st
+        Err(e) => panic("s3_cs: " + e.to_string())
+      }
+      state_mu.with_lock(fn(st : MockS3State) -> Unit {
+        st.mode = 1
+        st.head_count = 0
+        st.get_count = 0
+        st.last_head_cs_mode = ""
+      })
+      let db3 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host3 = match BlindHost::new(keys, roster, alice, db3, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let out3 = match host3.drive(s3_cs, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("s3 kms cs dedup: " + e.to_string())
+      }
+      expect(out3.faults.length() == 0, "s3 kms checksum collision clean")
+      let (cs_mode_b, gets_b) = state_mu.with_lock(fn(st : MockS3State) -> (String, Int) { (st.last_head_cs_mode, st.get_count) })
+      expect(cs_mode_b == "ENABLED" && gets_b == 0, "SSE-KMS checksum HEAD must send ENABLED and do 0 GET")
+
+      // (c) put_stream with send_checksum_sha256=true: rejects missing checksum, signs real payload SHA-256!
+      let stream_body = "real-stream-payload-bytes".to_bytes()
+      let mut sent_once = false
+      let bad_stream = s3_cs.put_stream(
+        "v4/p/stream-cs-bad",
+        stream_body.length().to_int64(),
+        fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+          if sent_once { return Ok(None) }
+          sent_once = true
+          Ok(Some(stream_body))
+        },
+      )
+      expect(bad_stream is Err(BlindHostError::InvalidConfig(_)), "put_stream must reject missing checksum when send_checksum_sha256=true")
+      let real_cs_b64 = base64::encode(crypto::sha256(stream_body))
+      let mut sent_ok = false
+      let ok_stream = s3_cs.put_stream(
+        "v4/p/stream-cs-ok",
+        stream_body.length().to_int64(),
+        fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+          if sent_ok { return Ok(None) }
+          sent_ok = true
+          Ok(Some(stream_body))
+        },
+        checksum_sha256_b64=Some(real_cs_b64),
+      )
+      expect(ok_stream is Ok(seep::BlindCreate::Created), "put_stream with real checksum succeeded")
+      let (seen_put_cs, seen_put_auth, seen_put_date) = state_mu.with_lock(fn(st : MockS3State) -> (String, String, String) {
+        (st.last_put_cs, st.last_put_auth, st.last_put_date)
+      })
+      expect(seen_put_cs == real_cs_b64, "put_stream sent real payload SHA-256 base64")
+      let empty_cs_b64 = base64::encode(crypto::sha256(Bytes::new(0)))
+      expect(seen_put_cs != empty_cs_b64, "put_stream never sent empty-bytes SHA-256")
+      let check_base = match seep_s3::put_object_request(base_cfg, "v4/p/stream-cs-ok", Bytes::new(0), true, seen_put_date) {
+        Ok(sp) => sp
+        Err(e) => panic("check_base: " + e.to_string())
+      }
+      let check_hdrs = match sign_s3_put_unsigned_payload(
+        base_cfg.with_checksum_sha256(true),
+        check_base,
+        seen_put_date,
+        checksum_sha256_b64=Some(real_cs_b64),
+      ) {
+        Ok(hs) => hs
+        Err(e) => panic("check_hdrs: " + e.to_string())
+      }
+      let mut want_auth = ""
+      for h in check_hdrs {
+        if ascii_lower_str(h.0) == "authorization" { want_auth = h.1 }
+      }
+      expect(seen_put_auth == want_auth, "put_stream SigV4 signature includes real x-amz-checksum-sha256")
+
+      // (d) SSE-KMS without x-amz-checksum-sha256 -> conservatively falls back to GET!
+      state_mu.with_lock(fn(st : MockS3State) -> Unit {
+        st.mode = 2
+        st.get_count = 0
+      })
+      let db4 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host4 = match BlindHost::new(keys, roster, alice, db4, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let out4 = match host4.drive(s3_default, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("s3 kms fallback: " + e.to_string())
+      }
+      expect(out4.faults.length() == 0, "SSE-KMS without checksum falls back cleanly")
+      let gets_d = state_mu.with_lock(fn(st : MockS3State) -> Int { st.get_count })
+      expect(gets_d > 0, "SSE-KMS without checksum must conservatively trigger GET")
+
+      // (e) Mismatched length/ETag -> ExistsDifferent -> 0 GET and retry+1!
+      let mut pack_key = ""
+      let corrupt_short_imm = "corrupt-short".to_bytes().to_imm()
+      state_mu.with_lock(fn(st : MockS3State) -> Unit {
+        st.mode = 0
+        st.get_count = 0
+        for k in st.objects.keys() {
+          if k.starts_with("v4/p/") && !k.contains("stream-cs") {
+            pack_key = k
+            break
+          }
+        }
+        st.objects.set(pack_key, corrupt_short_imm)
+      })
+      expect(pack_key.length() > 0, "found pack key to corrupt")
+      let db5 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host5 = match BlindHost::new(keys, roster, alice, db5, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let out5 = match host5.drive(s3_default, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("s3 mismatch retry: " + e.to_string())
+      }
+      expect(out5.faults.length() == 0, "mismatch retry succeeded")
+      let gets_e = state_mu.with_lock(fn(st : MockS3State) -> Int { st.get_count })
+      expect(gets_e == 0, "ExistsDifferent must skip GET and retry directly, got gets=" + gets_e.to_string())
+
+      // (f) Automatic prefer_precheck flip: 412 on large pack flips to true -> next large pack does 0 PUT 1 HEAD 0 GET -> Created flips back to false!
+      let s3_auto = match S3BlindStore::new(w, base_cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(st) => st
+        Err(e) => panic("s3_auto: " + e.to_string())
+      }
+      expect(!s3_auto.prefer_precheck(), "S3BlindStore starts with prefer_precheck=false")
+      let large_payload = Bytes::new(66000)
+      for i in 0..<large_payload.length() { large_payload[i] = ((i * 29 + 11) & 255).to_byte() }
+      let large_payload_imm = large_payload.to_imm()
+      let large_key_1 = "v4/p/large-precheck-pack-1"
+      let large_key_2 = "v4/p/large-precheck-pack-2"
+      let large_key_new = "v4/p/large-precheck-pack-new"
+      state_mu.with_lock(fn(st : MockS3State) -> Unit {
+        st.mode = 0
+        st.objects.set(large_key_1, large_payload_imm)
+        st.objects.set(large_key_2, large_payload_imm)
+        st.put_count = 0
+        st.head_count = 0
+        st.get_count = 0
+      })
+      // First colliding pack hits PUT 412 -> HEAD -> ExistsVerified and flips prefer_precheck to true automatically.
+      let r_auto_1 = s3_auto.create(large_key_1, large_payload)
+      expect(r_auto_1 == Ok(seep::BlindCreate::ExistsVerified), "first large collision returns ExistsVerified")
+      expect(s3_auto.prefer_precheck(), "412 collision on v4/p/ must automatically flip prefer_precheck to true")
+      // Second colliding pack prechecks directly -> 0 PUT, 1 HEAD, 0 GET!
+      state_mu.with_lock(fn(st : MockS3State) -> Unit {
+        st.put_count = 0
+        st.head_count = 0
+        st.get_count = 0
+      })
+      let r_auto_2 = s3_auto.create(large_key_2, large_payload)
+      expect(r_auto_2 == Ok(seep::BlindCreate::ExistsVerified), "large pack precheck returns ExistsVerified")
+      let (puts_f, heads_f, gets_f) = state_mu.with_lock(fn(st : MockS3State) -> (Int, Int, Int) {
+        (st.put_count, st.head_count, st.get_count)
+      })
+      expect(puts_f == 0 && heads_f == 1 && gets_f == 0, "large pack precheck hit must do 0 PUT, 1 HEAD, 0 GET")
+      // Creating a brand-new pack flips prefer_precheck back to false automatically.
+      let r_auto_new = s3_auto.create(large_key_new, large_payload)
+      expect(r_auto_new == Ok(seep::BlindCreate::Created), "new large pack created")
+      expect(!s3_auto.prefer_precheck(), "Created on v4/p/ must automatically flip prefer_precheck back to false")
+      s3_auto.close()
+
+      // (g) Explicit repair mode (BlobMissing): mock returns false-positive matching ETag/length for a corrupted pack;
+      //     BlindReplica must still issue GET on that exact v4/p/ pack path and rewrite a healthy retry pack!
+      let mut repair_pack_key = ""
+      let mut repair_orig_imm = Bytes::new(0).to_imm()
+      state_mu.with_lock(fn(st : MockS3State) -> Unit {
+        for k in st.objects.keys() {
+          if k.starts_with("v4/p/") && !k.contains("stream-cs") && !k.contains("large-precheck") && k != pack_key {
+            if st.objects.get(k) is Some(orig) {
+              repair_pack_key = k
+              repair_orig_imm = orig
+              break
+            }
+          }
+        }
+      })
+      expect(repair_pack_key.length() > 0, "found active pack key for repair")
+      let repair_orig = repair_orig_imm.to_bytes()
+      let fake_etag = crypto::md5_hex(repair_orig)
+      let fake_len = repair_orig.length()
+      let tampered = Bytes::new(fake_len)
+      for i in 0..<fake_len { tampered[i] = (repair_orig[i].to_int() ^ 0x5A).to_byte() }
+      let tampered_imm = tampered.to_imm()
+      state_mu.with_lock(fn(st : MockS3State) -> Unit {
+        st.mode = 0
+        st.get_count = 0
+        st.get_keys.clear()
+        st.objects.set(repair_pack_key, tampered_imm)
+        st.head_override.set(repair_pack_key, (fake_len, fake_etag))
+      })
+      let out_rep = match host1.drive(s3_default, [seep::BlindEvent::BlobMissing(man.digest)], 3000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("repair drive: " + e.to_string())
+      }
+      expect(out_rep.faults.length() == 0, "explicit repair drive clean")
+      let (fetched_corrupt_pack, pack_count_after) = state_mu.with_lock(fn(st : MockS3State) -> (Bool, Int) {
+        let mut hit = false
+        for gk in st.get_keys {
+          if gk == repair_pack_key { hit = true }
+        }
+        let mut pcnt = 0
+        for k in st.objects.keys() {
+          if k.starts_with("v4/p/") && !k.contains("stream-cs") && !k.contains("large-precheck") {
+            pcnt = pcnt + 1
+          }
+        }
+        (hit, pcnt)
+      })
+      expect(fetched_corrupt_pack, "explicit repair mode must GET the exact v4/p/ pack despite false-positive matching ETag")
+      expect(pack_count_after >= 3, "repair must rewrite a fresh retry pack after detecting tampered bytes")
+
+      s3_default.close()
+      s3_cs.close()
+      let _ = db1.close()
+      let _ = db2.close()
+      let _ = db3.close()
+      let _ = db4.close()
+      let _ = db5.close()
+      stop_flag.store(1)
+    })
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 12: WebDAV UploadCheck atomic_put vs conservative fallback, slot guard, and mismatch retry
+// ---------------------------------------------------------------------------------------------
+
+struct MockDavState {
+  objects : Map[String, ImmBytes]
+  mut fail_propfind_500 : Bool
+  mut put_count : Int
+  mut move_count : Int
+  mut propfind_count : Int
+  mut get_count : Int
+}
+
+fn dav_rel_from_path(path : String) -> String {
+  let prefix = "/dav/"
+  if path.starts_with(prefix) {
+    path.slice(prefix.length(), path.length())
+  } else if path.starts_with("/") {
+    path.slice(1, path.length())
+  } else {
+    path
+  }
+}
+
+fn dav_dest_rel(dest_hdr : String) -> String {
+  let marker = "/dav/"
+  let idx = dest_hdr.index_of(marker)
+  if idx >= 0 {
+    dest_hdr.slice(idx + marker.length(), dest_hdr.length())
+  } else {
+    dest_hdr
+  }
+}
+
+fn dav_propfind_xml(href : String, len : Int) -> String {
+  "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+  "<D:multistatus xmlns:D=\"DAV:\"><D:response>" +
+  "<D:href>" + href + "</D:href>" +
+  "<D:propstat><D:prop><D:resourcetype/><D:getcontentlength>" + len.to_string() + "</D:getcontentlength></D:prop>" +
+  "<D:status>HTTP/1.1 200 OK</D:status></D:propstat>" +
+  "</D:response></D:multistatus>"
+}
+
+test "WebDAV adapter UploadCheck respects atomic_put, skips GET on v4/p/, guards v4/e/ slots, and retries on length mismatch" (
+  w : World,
+) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen mock webdav")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let state_mu : Mutex[MockDavState] = Mutex::new(
+    MockDavState::{
+      objects: Map::new(),
+      fail_propfind_500: false,
+      put_count: 0,
+      move_count: 0,
+      propfind_count: 0,
+      get_count: 0,
+    },
+  )
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 {
+          sleep_ms(w, 2)
+          continue
+        }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) {
+              Ok(Some(r)) => r
+              _ => break
+            }
+            let rel = dav_rel_from_path(req.path)
+            let mut dest_hdr = ""
+            let mut overwrite_f = false
+            for hk in req.headers.keys() {
+              let kl = ascii_lower_str(hk)
+              let hv = match req.headers.get(hk) { Some(v) => v; None => "" }
+              if kl == "destination" { dest_hdr = hv }
+              if kl == "overwrite" && (hv == "F" || hv == "f") { overwrite_f = true }
+            }
+            if req.method == "MKCOL" {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "PUT" {
+              let body_imm = req.body.to_bytes().to_imm()
+              state_mu.with_lock(fn(st : MockDavState) -> Unit {
+                st.put_count = st.put_count + 1
+                st.objects.set(rel, body_imm)
+              })
+              let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "MOVE" {
+              let dest_rel = dav_dest_rel(dest_hdr)
+              let conflict = state_mu.with_lock(fn(st : MockDavState) -> Bool {
+                st.move_count = st.move_count + 1
+                if overwrite_f && st.objects.get(dest_rel).is_some() {
+                  return true
+                }
+                if st.objects.get(rel) is Some(b) {
+                  st.objects.remove(rel)
+                  st.objects.set(dest_rel, b)
+                }
+                false
+              })
+              let resp = if conflict {
+                "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              } else {
+                "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              }
+              let _ = tcp_write(w, cfd, resp)
+            } else if req.method == "DELETE" {
+              state_mu.with_lock(fn(st : MockDavState) -> Unit { st.objects.remove(rel) })
+              let _ = tcp_write(w, cfd, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "PROPFIND" {
+              let (fail_500, found_opt) = state_mu.with_lock(fn(st : MockDavState) -> (Bool, Option[ImmBytes]) {
+                st.propfind_count = st.propfind_count + 1
+                (st.fail_propfind_500, st.objects.get(rel))
+              })
+              if fail_500 {
+                let _ = tcp_write(w, cfd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+              } else {
+                match found_opt {
+                  None => {
+                    let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                  }
+                  Some(data_imm) => {
+                    let data = data_imm.to_bytes()
+                    let xml = dav_propfind_xml("/dav/" + rel, data.length())
+                    let resp = "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: " +
+                    xml.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n" + xml
+                    let _ = tcp_write(w, cfd, resp)
+                  }
+                }
+              }
+            } else if req.method == "GET" {
+              let found_opt = state_mu.with_lock(fn(st : MockDavState) -> Option[ImmBytes] {
+                st.get_count = st.get_count + 1
+                st.objects.get(rel)
+              })
+              match found_opt {
+                None => {
+                  let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                }
+                Some(data_imm) => {
+                  let data = data_imm.to_bytes()
+                  let head = "HTTP/1.1 200 OK\r\nContent-Length: " + data.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+                  let _ = tcp_write(w, cfd, head)
+                  let _ = tcp_write(w, cfd, bytes_to_raw(data))
+                }
+              }
+            } else {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              break
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let endpoint = "http://127.0.0.1:" + port.to_string() + "/dav"
+      let base_cfg = seep_webdav::WebDavConfig::new(endpoint, seep_webdav::WebDavAuth::NoAuth)
+      .with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+
+      let dav_default = match WebDavBlindStore::new(w, base_cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(d) => d
+        Err(e) => panic("dav_default: " + e.to_string())
+      }
+      let dav_atomic = match WebDavBlindStore::new(
+        w,
+        base_cfg.with_atomic_put(true),
+        seep_runtime::HttpHopPolicy::local_http(),
+      ) {
+        Ok(d) => d
+        Err(e) => panic("dav_atomic: " + e.to_string())
+      }
+
+      let domain = test_domain()
+      let alice = make_identity(domain)
+      let ek = rand_bytes(32)
+      let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+        Ok(r) => r
+        Err(_) => panic("roster")
+      }
+      let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+        Ok(k) => k
+        Err(_) => panic("keys")
+      }
+      let blob = Bytes::new(2048)
+      for i in 0..<blob.length() { blob[i] = ((i * 31 + 5) & 255).to_byte() }
+      let (man, chunks) = build_blob_chunks(blob)
+      let chunks_map : Map[String, Array[Bytes]] = Map::new()
+      chunks_map.set(base64::hex_encode(man.digest), chunks)
+      let load_m = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Ok(man) }
+      let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+        seal_pack_from_chunks(keys, job, chunks_map)
+      }
+
+      // Seed the mock WebDAV store with initial upload.
+      let db0 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host0 = match BlindHost::new(keys, roster, alice, db0, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      expect(host0.drive(dav_atomic, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal).is_ok(), "seed webdav")
+
+      // (a) atomic_put=false (default): colliding v4/p/ conservatively returns Exists -> triggers GET!
+      state_mu.with_lock(fn(st : MockDavState) -> Unit { st.get_count = 0 })
+      let db1 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host1 = match BlindHost::new(keys, roster, alice, db1, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let out1 = match host1.drive(dav_default, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("dav default: " + e.to_string())
+      }
+      expect(out1.faults.length() == 0, "dav atomic_put=false clean")
+      let gets_a = state_mu.with_lock(fn(st : MockDavState) -> Int { st.get_count })
+      expect(gets_a > 0, "atomic_put=false must conservatively issue GET")
+
+      // (b) atomic_put=true: colliding v4/p/ and v4/m/ return ExistsVerified -> 0 GET!
+      state_mu.with_lock(fn(st : MockDavState) -> Unit { st.get_count = 0 })
+      let db2 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host2 = match BlindHost::new(keys, roster, alice, db2, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let out2 = match host2.drive(dav_atomic, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("dav atomic: " + e.to_string())
+      }
+      expect(out2.faults.length() == 0, "dav atomic_put=true clean")
+      let gets_b = state_mu.with_lock(fn(st : MockDavState) -> Int { st.get_count })
+      expect(gets_b == 0, "atomic_put=true on v4/p/ and v4/m/ must do 0 GET, got " + gets_b.to_string())
+
+      // (c) atomic_put=true on slot-addressed v4/e/ MUST NOT return ExistsVerified (returns Exists with 0 PROPFIND)!
+      let slot_bytes = "slot-payload-1234".to_bytes()
+      let slot_bytes_imm = slot_bytes.to_imm()
+      let slot_path = "v4/e/00000001"
+      state_mu.with_lock(fn(st : MockDavState) -> Unit {
+        st.objects.set(slot_path, slot_bytes_imm)
+        st.propfind_count = 0
+      })
+      let slot_res = dav_atomic.create(slot_path, slot_bytes)
+      expect(slot_res == Ok(seep::BlindCreate::Exists), "v4/e/ slot must stay conservative Exists even with atomic_put=true")
+      let slot_pf = state_mu.with_lock(fn(st : MockDavState) -> Int { st.propfind_count })
+      expect(slot_pf == 0, "slot-addressed conflict must not waste a PROPFIND, got " + slot_pf.to_string())
+
+      // (d) Length mismatch on v4/p/ -> ExistsDifferent directly (0 GET, retries)!
+      let mut pack_key = ""
+      let trunc_imm = "truncated".to_bytes().to_imm()
+      state_mu.with_lock(fn(st : MockDavState) -> Unit {
+        st.get_count = 0
+        for k in st.objects.keys() {
+          if k.starts_with("v4/p/") {
+            pack_key = k
+            break
+          }
+        }
+        st.objects.set(pack_key, trunc_imm)
+      })
+      expect(pack_key.length() > 0, "found webdav pack key")
+      let db3 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host3 = match BlindHost::new(keys, roster, alice, db3, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let out3 = match host3.drive(dav_atomic, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("dav mismatch: " + e.to_string())
+      }
+      expect(out3.faults.length() == 0, "dav mismatch retry clean")
+      let gets_d = state_mu.with_lock(fn(st : MockDavState) -> Int { st.get_count })
+      expect(gets_d == 0, "dav length mismatch must enter ExistsDifferent with 0 GET, got " + gets_d.to_string())
+
+      // (e) Large pack (>= 64 KiB) precheck hit with atomic_put=true -> 0 PUT, 0 MOVE, 0 GET!
+      let large_dav = Bytes::new(66000)
+      for i in 0..<large_dav.length() { large_dav[i] = ((i * 19 + 7) & 255).to_byte() }
+      let large_dav_imm = large_dav.to_imm()
+      let large_dav_key = "v4/p/dav-large-precheck"
+      state_mu.with_lock(fn(st : MockDavState) -> Unit {
+        st.objects.set(large_dav_key, large_dav_imm)
+        st.put_count = 0
+        st.move_count = 0
+        st.propfind_count = 0
+        st.get_count = 0
+      })
+      let pre_dav_res = dav_atomic.create(large_dav_key, large_dav)
+      expect(pre_dav_res == Ok(seep::BlindCreate::ExistsVerified), "WebDAV large pack precheck returns ExistsVerified")
+      let (d_puts, d_moves, d_pf, d_gets) = state_mu.with_lock(fn(st : MockDavState) -> (Int, Int, Int, Int) {
+        (st.put_count, st.move_count, st.propfind_count, st.get_count)
+      })
+      expect(d_puts == 0 && d_moves == 0 && d_pf == 1 && d_gets == 0, "WebDAV large precheck must do 0 PUT, 0 MOVE, 1 PROPFIND, 0 GET")
+
+      // (f) PROPFIND 500 fail-open: precheck error falls through to PUT+MOVE; post-conflict error falls back to Exists!
+      state_mu.with_lock(fn(st : MockDavState) -> Unit { st.fail_propfind_500 = true })
+      let failopen_key = "v4/p/dav-large-failopen"
+      let fo_create = dav_atomic.create(failopen_key, large_dav)
+      expect(fo_create == Ok(seep::BlindCreate::Created), "PROPFIND 500 during precheck must fail-open to PUT+MOVE")
+      let fo_conflict = dav_atomic.create(failopen_key, large_dav)
+      expect(fo_conflict == Ok(seep::BlindCreate::Exists), "PROPFIND 500 after MOVE 412 must fail-open to Exists")
+      state_mu.with_lock(fn(st : MockDavState) -> Unit { st.fail_propfind_500 = false })
+
+      dav_default.close()
+      dav_atomic.close()
+      let _ = db0.close()
+      let _ = db1.close()
+      let _ = db2.close()
+      let _ = db3.close()
+      stop_flag.store(1)
+    })
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 13: Mailbox UploadCheck X-Seep-Conflict: match / mismatch / legacy 409 fallback
+// ---------------------------------------------------------------------------------------------
+
+struct MockMailboxState {
+  objects : Map[String, ImmBytes]
+  mut conflict_mode : Int // 0 = header match/mismatch, 1 = legacy 409 without header
+  mut get_count : Int
+}
+
+test "MailboxBlindStore passes through X-Seep-Conflict match/mismatch and legacy 409 fallback" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen mock mailbox")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let state_mu : Mutex[MockMailboxState] = Mutex::new(
+    MockMailboxState::{ objects: Map::new(), conflict_mode: 0, get_count: 0 },
+  )
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 {
+          sleep_ms(w, 2)
+          continue
+        }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) {
+              Ok(Some(r)) => r
+              _ => break
+            }
+            if req.method == "PUT" {
+              let body_imm = req.body.to_bytes().to_imm()
+              let outcome = state_mu.with_lock(fn(st : MockMailboxState) -> Int {
+                match st.objects.get(req.path) {
+                  None => {
+                    st.objects.set(req.path, body_imm)
+                    0 // 201 Created
+                  }
+                  Some(existing) =>
+                  if st.conflict_mode == 1 {
+                    3 // legacy 409 without header
+                  } else if existing.to_bytes() == body_imm.to_bytes() {
+                    1 // 409 match
+                  } else {
+                    2 // 409 mismatch
+                  }
+                }
+              })
+              let resp = if outcome == 0 {
+                "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              } else if outcome == 1 {
+                "HTTP/1.1 409 Conflict\r\nX-Seep-Conflict: match\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              } else if outcome == 2 {
+                "HTTP/1.1 409 Conflict\r\nX-Seep-Conflict: mismatch\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              } else {
+                "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              }
+              let _ = tcp_write(w, cfd, resp)
+            } else if req.method == "GET" {
+              let found_opt = state_mu.with_lock(fn(st : MockMailboxState) -> Option[ImmBytes] {
+                st.get_count = st.get_count + 1
+                st.objects.get(req.path)
+              })
+              match found_opt {
+                None => {
+                  let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                }
+                Some(data_imm) => {
+                  let data = data_imm.to_bytes()
+                  let head = "HTTP/1.1 200 OK\r\nContent-Length: " + data.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+                  let _ = tcp_write(w, cfd, head)
+                  let _ = tcp_write(w, cfd, bytes_to_raw(data))
+                }
+              }
+            } else {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              break
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let domain = test_domain()
+      let alice = make_identity(domain)
+      let ek = rand_bytes(32)
+      let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+        Ok(r) => r
+        Err(_) => panic("roster")
+      }
+      let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+        Ok(k) => k
+        Err(_) => panic("keys")
+      }
+      let mkeys = match seep_mailbox::MailboxKeys::for_epoch(
+        seep::EpochKeys::from_rw(roster.group_id(), ek),
+        roster.group_id(),
+      ) {
+        Ok(k) => k
+        Err(_) => panic("mkeys")
+      }
+      let mbox = match MailboxBlindStore::new(
+        w,
+        "http://127.0.0.1:" + port.to_string(),
+        mkeys,
+        seep_runtime::HttpHopPolicy::local_http(),
+      ) {
+        Ok(m) => m
+        Err(e) => panic("mbox: " + e.to_string())
+      }
+
+      let blob = Bytes::new(2048)
+      for i in 0..<blob.length() { blob[i] = ((i * 41 + 7) & 255).to_byte() }
+      let (man, chunks) = build_blob_chunks(blob)
+      let chunks_map : Map[String, Array[Bytes]] = Map::new()
+      chunks_map.set(base64::hex_encode(man.digest), chunks)
+      let load_m = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Ok(man) }
+      let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+        seal_pack_from_chunks(keys, job, chunks_map)
+      }
+
+      // Seed mailbox store with initial blob upload.
+      let db0 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host0 = match BlindHost::new(keys, roster, alice, db0, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      expect(host0.drive(mbox, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal).is_ok(), "seed mailbox")
+
+      // (a) X-Seep-Conflict: match -> ExistsVerified -> 0 GET!
+      state_mu.with_lock(fn(st : MockMailboxState) -> Unit {
+        st.conflict_mode = 0
+        st.get_count = 0
+      })
+      let db1 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host1 = match BlindHost::new(keys, roster, alice, db1, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let out1 = match host1.drive(mbox, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("mbox match: " + e.to_string())
+      }
+      expect(out1.faults.length() == 0, "mailbox conflict match clean")
+      expect(state_mu.with_lock(fn(st : MockMailboxState) -> Int { st.get_count }) == 0, "mailbox match must do 0 GET")
+
+      // (b) X-Seep-Conflict: mismatch -> ExistsDifferent -> 0 GET and retry+1!
+      let mut first_path = ""
+      let bad_mbox_imm = "corrupted-mailbox-bytes".to_bytes().to_imm()
+      state_mu.with_lock(fn(st : MockMailboxState) -> Unit {
+        st.conflict_mode = 0
+        st.get_count = 0
+        for k in st.objects.keys() {
+          first_path = k
+          break
+        }
+        st.objects.set(first_path, bad_mbox_imm)
+      })
+      expect(first_path.length() > 0, "found mailbox object to corrupt")
+      let db2 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host2 = match BlindHost::new(keys, roster, alice, db2, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let out2 = match host2.drive(mbox, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("mbox mismatch: " + e.to_string())
+      }
+      expect(out2.faults.length() == 0, "mailbox mismatch retry clean")
+      expect(state_mu.with_lock(fn(st : MockMailboxState) -> Int { st.get_count }) == 0, "mailbox mismatch must skip GET")
+
+      // (c) Legacy 409 without X-Seep-Conflict header -> Exists -> conservatively triggers GET!
+      state_mu.with_lock(fn(st : MockMailboxState) -> Unit {
+        st.conflict_mode = 1
+        st.get_count = 0
+      })
+      let db3 = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host3 = match BlindHost::new(keys, roster, alice, db3, false, 1000L) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let out3 = match host3.drive(mbox, [seep::BlindEvent::BeginBlob(man)], 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("mbox legacy 409: " + e.to_string())
+      }
+      expect(out3.faults.length() == 0, "mailbox legacy 409 fallback clean")
+      expect(state_mu.with_lock(fn(st : MockMailboxState) -> Int { st.get_count }) > 0, "legacy 409 must conservatively trigger GET")
+
+      mbox.close()
+      let _ = db0.close()
+      let _ = db1.close()
+      let _ = db2.close()
+      let _ = db3.close()
+      stop_flag.store(1)
+    })
+  })
 }

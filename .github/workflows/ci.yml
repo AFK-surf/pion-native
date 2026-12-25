@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # Pinned AFK-surf/pion compiler revision used to build and test packages.
-  PION_REV: d865d86f24aae07d5c42dfbd6c4f42f448030770
+  PION_REV: 086653198dd0ab78f507b5cfc0018ea73e86981c
 
 jobs:
   linux:
@@ -102,15 +102,15 @@ jobs:
       - name: Fetch prebuilt Pion toolchain
         id: fetch
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@d865d86f24aae07d5c42dfbd6c4f42f448030770
+        uses: AFK-surf/pion/.github/actions/setup-pion@086653198dd0ab78f507b5cfc0018ea73e86981c
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 cdffd2aea3c0d73136170541b157e978385ec2633b7c80f69d6026f9930add3c
-            darwin-arm64 c9d31f9ba0fe26ab91a599b03d3da888d290a4bd0b2afc525656001b93d8b469
+            linux-x86_64 63cc1a43647579fde6163c857565dfd9c46f2e87fcdec0f4c721bf9ca7c05975
+            darwin-arm64 ff86a0aff1591afad81143d8af7b970394f7611a6d50b2ebc1cf03cf8a8a8f62
 
       - name: Check out AFK-surf/pion
         if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
@@ -172,7 +172,7 @@ jobs:
 
       - name: Restore Pion CAS
         id: pion-cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@d865d86f24aae07d5c42dfbd6c4f42f448030770
+        uses: AFK-surf/pion/.github/actions/setup-pion@086653198dd0ab78f507b5cfc0018ea73e86981c
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
@@ -246,7 +246,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@d865d86f24aae07d5c42dfbd6c4f42f448030770
+        uses: AFK-surf/pion/.github/actions/setup-pion@086653198dd0ab78f507b5cfc0018ea73e86981c
         with:
           mode: save
           pionc: ${{ env.PIONC }}
@@ -327,15 +327,15 @@ jobs:
       - name: Fetch prebuilt Pion toolchain
         id: fetch
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@d865d86f24aae07d5c42dfbd6c4f42f448030770
+        uses: AFK-surf/pion/.github/actions/setup-pion@086653198dd0ab78f507b5cfc0018ea73e86981c
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 cdffd2aea3c0d73136170541b157e978385ec2633b7c80f69d6026f9930add3c
-            darwin-arm64 c9d31f9ba0fe26ab91a599b03d3da888d290a4bd0b2afc525656001b93d8b469
+            linux-x86_64 63cc1a43647579fde6163c857565dfd9c46f2e87fcdec0f4c721bf9ca7c05975
+            darwin-arm64 ff86a0aff1591afad81143d8af7b970394f7611a6d50b2ebc1cf03cf8a8a8f62
 
       - name: Check out AFK-surf/pion
         if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
@@ -397,7 +397,7 @@ jobs:
 
       - name: Restore Pion CAS
         id: pion-cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@d865d86f24aae07d5c42dfbd6c4f42f448030770
+        uses: AFK-surf/pion/.github/actions/setup-pion@086653198dd0ab78f507b5cfc0018ea73e86981c
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
@@ -458,7 +458,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@d865d86f24aae07d5c42dfbd6c4f42f448030770
+        uses: AFK-surf/pion/.github/actions/setup-pion@086653198dd0ab78f507b5cfc0018ea73e86981c
         with:
           mode: save
           pionc: ${{ env.PIONC }}
@@ -756,9 +756,9 @@ jobs:
           fi
 
   ci-policy:
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@d865d86f24aae07d5c42dfbd6c4f42f448030770
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@086653198dd0ab78f507b5cfc0018ea73e86981c
     with:
-      policy-ref: d865d86f24aae07d5c42dfbd6c4f42f448030770
+      policy-ref: 086653198dd0ab78f507b5cfc0018ea73e86981c
       default-branch: main
       max-timeout: 3
       forbid-pr-cache-save: true

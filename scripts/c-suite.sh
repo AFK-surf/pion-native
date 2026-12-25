@@ -809,11 +809,31 @@ for pkg in $PKGS; do
   : >"$WORK/todo/$pkg.all"
 done
 # {{{ udp
+udp_done() {
+  [ -n "${C_SUITE_UDP_DONE:-}" ] || return 0
+  for left in "$WORK"/udp_active.*; do
+    if [ -e "$left" ]; then return 0; fi
+  done
+  : >"$C_SUITE_UDP_DONE"
+}
+
+udp_one() { # variant flags...
+  tag="$WORK/udp_active.$1"
+  rc_u=0
+  run_one udp "$@" || rc_u=$?
+  rm -f "$tag"
+  udp_done
+  return "$rc_u"
+}
+
 # The udp test binaries run one at a time (see `run_test`), so their runs form the longest chain of the suite.
 # Build them first: that chain then overlaps the other packages' builds and is not left alone at the end.
 if has udp; then
-  variants submit udp run_one udp
+  for v in tsan asan o2; do : >"$WORK/udp_active.$v"; done
+  variants submit udp udp_one
   [ "$OS" = Darwin ] || package_submitted udp
+else
+  udp_done
 fi
 # }}}
 # Collect prerequisite PIDs separately so linking never waits for tests.

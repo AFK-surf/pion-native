@@ -406,6 +406,10 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
     Ok(io) => io
     Err(e) => {
       io_println(w, name + ": left out, " + e.message())
+      if e == aio::IoError::Unsupported {
+        // of another system
+        return backend == aio::Backend::Uring || backend == aio::Backend::Epoll || backend == aio::Backend::Iocp
+      }
       return backend == aio::Backend::Uring && env_get(w, "PION_AIO_REQUIRE_URING") != Some("1")
     }
   }
@@ -427,7 +431,10 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
 pub fn main(world : World) -> Int {
   let base = match env_get(world, "TMPDIR") {
     Some(t) if t.length() > 0 => t
-    _ => "/tmp"
+    _ => match env_get(world, "TEMP") {
+      Some(t) if t.length() > 0 => t
+      _ => "/tmp"
+    }
   }
   let tag = match fs_ops::random_bytes(8) {
     Ok(r) => r.read_i64_le(0).to_string()
@@ -445,6 +452,7 @@ pub fn main(world : World) -> Int {
     (aio::Backend::Auto, "auto"),
     (aio::Backend::Uring, "uring"),
     (aio::Backend::Epoll, "epoll"),
+    (aio::Backend::Iocp, "iocp"),
     (aio::Backend::Threads, "threads"),
     (aio::Backend::Single, "single"),
   ] {

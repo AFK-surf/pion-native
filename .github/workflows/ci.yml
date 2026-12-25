@@ -678,7 +678,7 @@ jobs:
           "$BIN" multicast
           rm -f "$BIN"
 
-      - name: Build and run tcp C11 test suite
+      - name: Build and run tcp and aio C11 test suites
         run: |
           set -euo pipefail
           CC=""
@@ -693,9 +693,20 @@ jobs:
           fi
           BIN="$RUNNER_TEMP/pion_tcp_test.exe"
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -static -DPION_TCP_TESTING \
-            packages/tcp/native/pion_tcp.c packages/tcp/native/pion_tcp_test.c -lws2_32 -lpthread -o "$BIN"
-          "$BIN"
-          rm -f "$BIN"
+            packages/tcp/native/pion_tcp.c packages/tcp/native/pion_tcp_test.c -lws2_32 -lpthread -o "$BIN" &
+          pid_tcp=$!
+          AIO="$RUNNER_TEMP/pion_aio_test.exe"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -static -DPION_AIO_TESTING \
+            packages/aio/native/pion_aio.c packages/aio/native/pion_aio_test.c -lws2_32 -lpthread -o "$AIO"
+          wait "$pid_tcp"
+          "$AIO" >"$RUNNER_TEMP/aio.log" 2>&1 &
+          pid_aio=$!
+          rc=0
+          "$BIN" || rc=1
+          wait "$pid_aio" || rc=1
+          cat "$RUNNER_TEMP/aio.log"
+          rm -f "$BIN" "$AIO" "$RUNNER_TEMP/aio.log"
+          exit "$rc"
 
       - name: Build netwatch and test multicast flags
         run: |

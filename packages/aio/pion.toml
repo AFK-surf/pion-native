@@ -20,4 +20,5 @@ c_sources = ["native/pion_aio.c"]
 c_sources = ["native/pion_aio_none.c"]
 
 [link.windows]
-c_sources = ["native/pion_aio_none.c"]
+c_sources = ["native/pion_aio.c"]
+libs = ["ws2_32"]

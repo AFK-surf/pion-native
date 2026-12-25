@@ -12,6 +12,7 @@ export const INVALID_DATA = -1094995529;
 export const NO_PICTURE = -10101; // the engine's own, beyond those of the bridge
 export const NO_SOUND = -10102;
 const IO_ERROR = -29;
+const READER_CELLS = 32; // of numbers for a reader; the core checks that it takes no more
 
 export class FfmpegError extends Error {
   constructor(code, message, cause) {
@@ -131,7 +132,9 @@ class Ffmpeg {
     const o = { video: true, audio: true, width: 0, height: 0, sampleRate: 0, channels: 0, threads: 1, ...options };
     const file = this.files.add(inputFile(blob));
     try {
-      const cfg = [o.video, o.audio, o.width, o.height, o.sampleRate, o.channels, o.threads, 0, 0].map(Number); // as stored: edit.js turns; the best streams
+      // The options after these stay off: pictures as stored (edit.js turns them), the best streams.
+      const cfg = new Array(READER_CELLS).fill(0);
+      [o.video, o.audio, o.width, o.height, o.sampleRate, o.channels, o.threads].forEach((v, i) => { cfg[i] = Number(v); });
       const h = this.withBytes(encode(file.path), (p, n) =>
         this.withNumbers(cfg, (c) => this.check(this.core._pion_ffmpeg_reader_open(p, n, c), [file])));
       return new Reader(this, h, file);

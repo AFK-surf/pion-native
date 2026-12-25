@@ -38,6 +38,9 @@ int32_t pion_aio_group_enter(int64_t io);
 void pion_aio_group_exit(void);
 int32_t pion_aio_group_cancel(int64_t io);
 int64_t pion_aio_task_new(int64_t io);
+/* Runs `run(closure)` on a thread of its own, where `cell` holds the closure; it calls `pion_aio_task_end` itself. An error:
+ * it did not run, and the task is over. */
+int32_t pion_aio_task_start(int64_t task, void *run, const void *cell);
 void pion_aio_task_begin(int64_t task);
 void pion_aio_task_end(void);
 void pion_aio_task_cancel(int64_t task);
@@ -108,6 +111,9 @@ int32_t pion_aio_test_batch(int64_t b, int32_t idle);
 int32_t pion_aio_test_open_handles(void);
 int32_t pion_aio_test_fd(int64_t h); /* the descriptor behind a handle that is open */
 void pion_aio_test_no_thread(void);
+void pion_aio_test_threads_left(int32_t n);
+void pion_aio_test_full(int32_t full);
+int32_t pion_aio_test_parked(int64_t io);
 int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */
 #endif
 #endif

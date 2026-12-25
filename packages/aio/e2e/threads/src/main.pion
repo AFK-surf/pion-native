@@ -422,6 +422,41 @@ fn alone(io : aio::Io) -> Unit {
   io.close_listener(l)
 }
 
+/// A buffer given to the wrong batch is refused there, and back in its own.
+fn mixed_up(io : aio::Io) -> Unit {
+  let one = must(io.batch(ops=1, buf_size=8), "batch")
+  let two = must(io.batch(ops=1, buf_size=8), "batch")
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let c = must(io.connect("127.0.0.1", must(io.port(l), "port")), "connect")
+  let buf = must(one.buf(), "buf")
+  refused(two.recv(c, move buf), aio::IoError::StaleBuffer, "a buffer of another batch")
+  let buf = must(one.buf(), "the buffer is back")
+  two.free(move buf)
+  let buf = must(one.buf(), "and again")
+  one.free(move buf)
+  one.close()
+  two.close()
+  io.close(c)
+  io.close_listener(l)
+}
+
+/// Run where the system lets no thread start (scripts/ci-tests.sh): `concurrent` says so, `async` works all the same.
+fn no_threads(w : World) -> Unit {
+  let io = must(aio::Io::open(w), "open")
+  for _ in 0..<100 {
+    let n = io.group(fn(g) {
+      match io.concurrent(g, fn() { 1 }) {
+        Ok(_) => panic("a thread started")
+        Err(e) => expect(e == aio::IoError::Os(11) && e.busy(), "no thread: " + e.message())
+      }
+      io.wait(io.async(g, fn() { 20 })) + io.cancel(io.async(g, fn() { 22 }))
+    })
+    expect(n == 42, "async runs at once")
+  }
+  must(io.shutdown(), "shutdown")
+  io_println(w, "no threads: ok")
+}
+
 /// The service against clients that a test wrote down.
 fn faked(w : World) -> Unit {
   let f = aio::Fake::new(w~)
@@ -451,6 +486,7 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
   }
   let t = clock_monotonic_us()
   alone(io)
+  mixed_up(io)
   files(io, dir + "/" + name)
   if backend == aio::Backend::Single {
     let r = io.group(fn(g) { io.concurrent(g, fn() { 1 }) is Err(aio::IoError::NoConcurrency) })
@@ -465,6 +501,10 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
 }
 
 pub fn main(world : World) -> Int {
+  if env_get(world, "PION_AIO_NO_THREADS") == Some("1") {
+    no_threads(world)
+    return 0
+  }
   let base = match env_get(world, "TMPDIR") {
     Some(t) if t.length() > 0 => t
     _ => match env_get(world, "TEMP") {

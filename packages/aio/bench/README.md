@@ -1,0 +1,27 @@
+# Measuring `aio`
+
+The programs behind the numbers in the package's README. Linux only, and everything stays on `127.0.0.1`.
+
+```sh
+./run.sh                 # builds all three programs, then one short round at 100 connections
+./run.sh 5000 5 0 1      # 5000 connections, 5 seconds, server on CPU 0, clients on CPU 1
+```
+
+- **`srv.c`**: echo servers.
+  - `poller`: `epoll` by hand. `uring`: io_uring by hand. `uring-ms`: the same with multishot receives.
+  - `pkg-uring`, `pkg-epoll`, `pkg-threads`, `pkg-single`: a `Batch` with `recv`. `all-uring`, `all-epoll`: with `recv_all`.
+  - `dir`: a thread for each connection and direct calls, which is what a program with one task a connection does.
+- **`load.c`**: starts the server, connects, sends 64 bytes on each connection, waits for the answer and sends again.
+  `RATE=20000` sends that many requests a second instead of as many as it can.
+- **`file.c`**: reads of one file. `pread` (blocking, one thread for each read under way), `uring` (by hand),
+  `pkg-direct`, `pkg-uring`, `pkg-epoll`, `pkg-single`, `pkg-threads`.
+
+`load` prints requests a second, the median and the 99th percentile, the server's CPU load, its CPU time for a
+request, TCP segments and late acknowledgements for a request, its memory, page tables and threads, and after how many
+milliseconds half and all of the connections had their first answer. `file` prints MB/s, reads a second and CPU time for
+a read; the three numbers behind them (system calls, instructions in the program and in the kernel) are -1 where `perf`
+is not allowed.
+
+Compare only numbers of the same run on the same machine, with server and clients on CPUs of their own that share no
+core, and repeat: on a busy machine two runs of one program differ by more than most of the differences here.
+Backends change with the kernel: before 6.14 io_uring's reads ahead cost more.

@@ -11,6 +11,7 @@
 #include <ws2tcpip.h>
 #include <mswsock.h>
 #include <windows.h>
+#include <process.h>
 #include <errno.h>
 #include <stdint.h>
 

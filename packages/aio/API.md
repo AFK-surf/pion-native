@@ -119,7 +119,7 @@ Which implementation runs, and why it is not io_uring where `Auto` could not tak
 pub fn Io::shutdown(self : Io) -> Result[Unit, IoError]
 ```
 
-Cancels every task, closes every handle, waits for the tasks, then frees everything. Batches are closed by the threads they belong to.
+Cancels every task, closes every handle and waits for the tasks. Batches are closed by the threads they belong to. A read or write that a thread of the library is in the middle of goes on to its end; what it uses is freed after that.
 
 - **Errors**: `Stuck` (called by a task of this very `Io`; nothing is done), `Closed` (it was shut down already).
 
@@ -155,7 +155,7 @@ pub fn Io::concurrent[T : Send](
 
 Runs `f` side by side with the caller, or refuses with `NoConcurrency`.
 
-- **Errors**: `NoConcurrency` (`tasks` of them run already, or the implementation runs one thing at a time), `Closed` (the `Io` was shut down), `Invalid` (`g` is a group of another `Io`), `Os` (no memory or handles left). `f` was not run then.
+- **Errors**: `NoConcurrency` (`tasks` of them run already, or the implementation runs one thing at a time), `Closed` (the `Io` was shut down), `Invalid` (`g` is a group of another `Io`), `Os` (no thread, memory or handles left, all of them `IoError::busy`). `f` was not run then.
 
 ### `Io::async`
 
@@ -517,12 +517,12 @@ Takes a free buffer.
 ### `Batch::free`
 
 ```pion
-pub fn Batch::free(self : Batch, move b : Buf) -> Unit
+pub fn Batch::free(_self : Batch, move b : Buf) -> Unit
 ```
 
 Gives a buffer back.
 
-- **Buffer**: `b` is over. One that was handed over already is left alone.
+- **Buffer**: `b` is over, also one of another batch of this thread. One that was handed over already is left alone.
 
 ### `Batch::copy_in`
 
@@ -606,7 +606,7 @@ pub fn Batch::recv_all(self : Batch, c : Conn, tag~ : Int64 = 0L) -> Result[Op, 
 
 Receives again and again, until the peer finished sending or something goes wrong: an `Event::Received` for each piece. The last one brings no data (`Ok(0)` or `Err`), and nothing comes after it; a cancel and `Io::close` end it too, after what was received by then. While all buffers of the batch are in use it pauses: nothing is lost, and it goes on once one is free. A connection that waits holds no buffer.
 
-- **Errors**: `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already). `Batch::recv` and `Batch::recv_all` on a connection that has one under way: `Invalid`.
+- **Errors**: `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already). `Batch::recv` and `Batch::recv_all` on a connection that has a `recv_all` under way: `Invalid`; behind a `Batch::recv` it starts once that has ended.
 - **Buffer**: every piece comes in one of the batch's own, yours from then on: hand it to `Batch::send` or `Batch::free` it. The `Buf` of the last event is empty: there is nothing to give back, and it is `StaleBuffer` elsewhere.
 
 ### `Batch::send`

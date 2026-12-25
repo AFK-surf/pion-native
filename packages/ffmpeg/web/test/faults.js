@@ -9,8 +9,8 @@ const take = (name) => {
 let release;
 
 // What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, copied into FFmpeg's memory and drawn on
-// the graphics card, bytes read of files.
-const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, read: 0 };
+// the graphics card, bytes read of files, and the milliseconds spent in FFmpeg.
+const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, read: 0, ffmpegMs: 0 };
 
 // Ahead of the worker's own handler, which does not see these.
 addEventListener('message', (event) => {
@@ -63,9 +63,24 @@ const crashing = (imports) => Object.fromEntries(Object.entries(imports).map(([n
     return f(...args);
   }]),
 )]));
+let inside = false;
+const timed = (f) => (...args) => {
+  if (inside) return f(...args); // from a function of the page that FFmpeg called
+  inside = true;
+  const began = performance.now();
+  try {
+    return f(...args);
+  } finally {
+    counts.ffmpegMs += performance.now() - began;
+    inside = false;
+  }
+};
 for (const name of ['instantiate', 'instantiateStreaming']) {
   const real = WebAssembly[name];
-  WebAssembly[name] = (source, imports) => real.call(WebAssembly, source, crashing(imports));
+  WebAssembly[name] = async (source, imports) => {
+    const { module, instance } = await real.call(WebAssembly, source, crashing(imports));
+    return { module, instance: { exports: Object.fromEntries(Object.entries(instance.exports).map(([key, f]) => [key, typeof f === 'function' ? timed(f) : f])) } };
+  };
 }
 
 // `unreadable`: the file cannot be read, once.

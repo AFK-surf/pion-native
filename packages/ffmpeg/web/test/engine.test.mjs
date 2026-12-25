@@ -2715,3 +2715,66 @@ test('push reads format-less pictures through OffscreenCanvas with copyTo fallba
   assert.deepEqual(r.pushed, [1000, 33333, 0, true, 1, 1]);
   assert.deepEqual(r.pushed2, [2000, 33333, 0, true, 1, 1]);
 });
+
+// How much of the light of red, green and blue is in each matrix, by FFmpeg's numbers.
+const LIGHT = { 1: [0.2126, 0.7152, 0.0722], 5: [0.299, 0.587, 0.114], 6: [0.299, 0.587, 0.114], 7: [0.212, 0.701, 0.087], 9: [0.2627, 0.678, 0.0593] };
+
+test('an export has the colours of the file in its own matrix, to the last step', async () => {
+  // Fields of 16 pixels, each in one colour that is in both matrices; the light changes from pixel to pixel.
+  const fields = [];
+  for (const u of [90, 112, 128, 144, 166]) for (const v of [90, 112, 128, 144, 166]) fields.push([u, v]);
+  const cases = [[5, 720], [6, 720], [7, 720], [9, 720], [1, 720], [1, 360], [5, 360], [9, 360]];
+  const found = await withFfmpeg('mpeg4.mp4', `(ff, blob, config) => ${JSON.stringify(cases)}.map(([matrix, height]) => {
+    const fields = ${JSON.stringify(fields)};
+    const width = fields.length * 16 + 2;
+    const output = { size: 0, read: () => 0, write(data, at) { this.size = Math.max(this.size, at + data.length); } };
+    const job = ff.openJob(blob, output, { ...config, decodeOutside: true, videoFilters: '', videoBitRate: 1e6, width, height,
+      parts: [{ startUs: 0, endUs: 1e6, speed: 1, videoFilters: 'scale=' + width + ':' + height + ':out_range=tv,format=yuv420p' }] });
+    const [y, ...colours] = job.frame('yuv420p', width, height);
+    const field = (x) => fields[Math.min(x >> 4, fields.length - 1)];
+    for (let row = 0; row < height; row++) for (let x = 0; x < width; x++) ff.heap[y.offset + row * y.stride + x] = 110 + ((x + row) % 32);
+    colours.forEach((c, i) => { for (let row = 0; row < height / 2; row++) for (let x = 0; x < width / 2; x++) ff.heap[c.offset + row * c.stride + x] = field(x * 2)[i]; });
+    job.push(0, 1e6, matrix, false, 2, 2);
+    job.pushEnd();
+    const f = job.pull();
+    const row = height / 2;
+    const out = fields.map((_, i) => [4, 9].map((x) => [f.planes[0].offset + row * f.planes[0].stride + i * 16 + x, ...f.planes.slice(1).map((c) => c.offset + (row / 2) * c.stride + i * 8 + (x >> 1))].map((at) => ff.heap[at])));
+    job.close();
+    return out;
+  })`);
+  cases.forEach(([matrix, height], n) => {
+    const [from, to] = [LIGHT[matrix], LIGHT[height >= 720 ? 1 : 6]];
+    fields.forEach(([u, v], i) => [4, 9].forEach((x, k) => {
+      const light = (110 + ((i * 16 + x + height / 2) % 32) - 16) / 219;
+      const red = light + (2 * (1 - from[0]) * (v - 128)) / 224;
+      const blue = light + (2 * (1 - from[2]) * (u - 128)) / 224;
+      const green = (light - from[0] * red - from[2] * blue) / from[1];
+      const now = to[0] * red + to[1] * green + to[2] * blue;
+      const wanted = [16 + 219 * now, 128 + (112 * (blue - now)) / (1 - to[2]), 128 + (112 * (red - now)) / (1 - to[0])];
+      wanted.forEach((value, c) => assert.ok(Math.abs(found[n][i][k][c] - value) < 0.55, `matrix ${matrix}, ${height} lines, ${[u, v]}: ${found[n][i][k]} for ${wanted}`));
+    }));
+  });
+});
+
+test('an export takes no longer because of the matrix or the range that the file names', async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=1920x1080:r=25:d=0.6', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'full-hd-mpeg4.mp4'));
+  await exported('full-hd-mpeg4.mp4', 'full-hd.mp4', {});
+  const named = { plain: [1, 0], sd: [5, 0], sdFull: [5, 1], full: [1, 1] };
+  await Promise.all(Object.entries(named).map(([name, [matrix, full]]) => ffmpeg('-i', join(dir, 'full-hd.mp4'), '-c', 'copy',
+    '-bsf:v', `h264_metadata=matrix_coefficients=${matrix}:video_full_range_flag=${full}`,
+    '-colorspace', matrix === 5 ? 'bt470bg' : 'bt709', '-color_range', full ? 'pc' : 'tv', join(dir, `speed-${name}.mp4`))));
+  // Each at its best of three, in turns, since the machine does other work too.
+  const best = {};
+  for (let i = 0; i < 3; i++) for (const name of Object.keys(named)) {
+    const ms = await page.run(async (name) => {
+      const engine = faulty({});
+      const media = await engine.open(await bytes(name));
+      const { decodedBy } = await media.export({});
+      const { ffmpegMs } = await engine.counts('exporter');
+      engine.close();
+      return decodedBy === 'browser' ? ffmpegMs : NaN;
+    }, `speed-${name}.mp4`);
+    best[name] = Math.min(best[name] ?? Infinity, ms);
+  }
+  for (const name of ['sd', 'sdFull', 'full']) assert.ok(best[name] < 4 * best.plain, `${JSON.stringify(best)} ms in FFmpeg`);
+});

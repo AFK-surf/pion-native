@@ -9,6 +9,8 @@
 #include "libswscale/cms.h"
 #include "libswscale/swscale_internal.h"
 
+#include <libavutil/csp.h>
+
 // No other kind of the bridge may have this number: its handles would pass for jobs. 4 is that of its remuxers.
 #define PION_FFMPEG_SLOT_JOB 6u
 _Static_assert(PION_FFMPEG_SLOT_JOB > PION_FFMPEG_SLOT_FEED, "a job needs a slot kind that the bridge does not use");
@@ -411,11 +413,108 @@ static int drain_audio(job_t *j) {
     return 0;
 }
 
+// Whether swscale can turn YUV of this matrix into another: files may name any, and still be shown by a guess.
+static int is_matrix(enum AVColorSpace c) {
+    return c == AVCOL_SPC_BT709 || c == AVCOL_SPC_FCC || c == AVCOL_SPC_BT470BG || c == AVCOL_SPC_SMPTE170M ||
+           c == AVCOL_SPC_SMPTE240M || c == AVCOL_SPC_BT2020_NCL;
+}
+
+static uint8_t to_byte(int v) {
+    return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+}
+
+// Turns 8-bit YUV from full into studio range, whatever its shape: for that swscale takes five times as long as for all the
+// rest of an export. Other pictures stay as they are, for the filters.
+static int to_studio(AVFrame *f) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
+    if (f->color_range != AVCOL_RANGE_JPEG || d == NULL || !is_yuv(f->format) || d->comp[0].depth != 8 || (d->flags & AV_PIX_FMT_FLAG_ALPHA) ||
+        d->nb_components != 3 || d->comp[0].step != 1) {
+        return 0;
+    }
+    int rc = av_frame_make_writable(f);
+    for (int plane = 0; rc >= 0 && plane < av_pix_fmt_count_planes(f->format); plane++) {
+        const int bytes = av_image_get_linesize(f->format, f->width, plane);
+        const int rows = plane == 0 ? f->height : AV_CEIL_RSHIFT(f->height, d->log2_chroma_h);
+        // The middle of the colours stays the middle, see `keep_middle`.
+        const int32_t by = (int32_t)lrint((plane == 0 ? 219 : 224) * 65536. / 255);
+        const int32_t more = plane == 0 ? (16 << 16) + (1 << 15) : (128 << 16) - 128 * by + (1 << 15);
+        for (int y = 0; y < rows; y++) {
+            uint8_t *row = f->data[plane] + y * f->linesize[plane];
+            for (int x = 0; x < bytes; x++) {
+                row[x] = (uint8_t)((row[x] * by + more) >> 16);
+            }
+        }
+    }
+    if (rc >= 0) {
+        f->color_range = AVCOL_RANGE_MPEG;
+    }
+    return rc < 0 ? rc : 0;
+}
+
+// Turns yuv420p in studio range into another matrix. swscale makes RGB of it and YUV of that, each by its slowest way:
+// five times the work of all the rest of an export. But grey is grey in every matrix, so the new colours follow from the
+// old ones alone, and the light changes by a sum of them. Nothing is rounded or cut off on the way.
+static int to_matrix(AVFrame *f, enum AVColorSpace to) {
+    if (f->format != AV_PIX_FMT_YUV420P || f->color_range != AVCOL_RANGE_MPEG || f->colorspace == to || !is_matrix(f->colorspace) ||
+        (f->width | f->height) % 2 != 0) {
+        return 0;
+    }
+    const AVLumaCoefficients *from = av_csp_luma_coeffs_from_avcsp(f->colorspace);
+    const AVLumaCoefficients *into = av_csp_luma_coeffs_from_avcsp(to);
+    if (from == NULL || into == NULL) {
+        return 0;
+    }
+    const double kr = av_q2d(from->cr), kg = av_q2d(from->cg), kb = av_q2d(from->cb);
+    const double nr = av_q2d(into->cr), ng = av_q2d(into->cg), nb = av_q2d(into->cb);
+    // Red, green and blue without the light, for one of each colour; then the light in the new matrix.
+    const double red_v = 2 * (1 - kr), blue_u = 2 * (1 - kb), green_u = -kb * blue_u / kg, green_v = -kr * red_v / kg;
+    const double light_u = ng * green_u + nb * blue_u, light_v = nr * red_v + ng * green_v;
+    const double one = 1 << 14;
+    const int yu = (int)lrint(light_u * one * 219 / 224), yv = (int)lrint(light_v * one * 219 / 224);
+    const int uu = (int)lrint((blue_u - light_u) / (2 * (1 - nb)) * one), uv = (int)lrint(-light_v / (2 * (1 - nb)) * one);
+    const int vu = (int)lrint(-light_u / (2 * (1 - nr)) * one), vv = (int)lrint((red_v - light_v) / (2 * (1 - nr)) * one);
+    if (yu == 0 && yv == 0) { // BT.601 has two names
+        f->colorspace = to;
+        return 0;
+    }
+    const int w = f->width, h = f->height, cw = w / 2, ch = h / 2; // an output has no odd sizes
+    int32_t *more = av_malloc_array((size_t)cw + 1, sizeof(*more)); // light, in 1 << 16
+    int rc = more == NULL ? AVERROR(ENOMEM) : av_frame_make_writable(f);
+    for (int y = 0; rc >= 0 && y < h; y++) {
+        // The colours of four pixels lie between their two rows, at the left one of each two.
+        const int near = y / 2, far = y % 2 == 0 ? FFMAX(near - 1, 0) : FFMIN(near + 1, ch - 1);
+        const uint8_t *u0 = f->data[1] + near * f->linesize[1], *u1 = f->data[1] + far * f->linesize[1];
+        const uint8_t *v0 = f->data[2] + near * f->linesize[2], *v1 = f->data[2] + far * f->linesize[2];
+        for (int x = 0; x < cw; x++) {
+            more[x] = yu * (3 * u0[x] + u1[x] - 512) + yv * (3 * v0[x] + v1[x] - 512);
+        }
+        more[cw] = more[cw - 1];
+        uint8_t *out = f->data[0] + y * f->linesize[0];
+        for (int x = 0; x < cw; x++) {
+            out[2 * x] = to_byte(out[2 * x] + ((more[x] + (1 << 15)) >> 16));
+            out[2 * x + 1] = to_byte(out[2 * x + 1] + ((more[x] + more[x + 1] + (1 << 16)) >> 17));
+        }
+    }
+    for (int y = 0; rc >= 0 && y < ch; y++) {
+        uint8_t *pu = f->data[1] + y * f->linesize[1], *pv = f->data[2] + y * f->linesize[2];
+        for (int x = 0; x < cw; x++) {
+            const int u = pu[x] - 128, v = pv[x] - 128;
+            pu[x] = to_byte(128 + ((uu * u + uv * v + (1 << 13)) >> 14));
+            pv[x] = to_byte(128 + ((vu * u + vv * v + (1 << 13)) >> 14));
+        }
+    }
+    av_free(more);
+    if (rc >= 0) {
+        f->colorspace = to;
+    }
+    return rc < 0 ? rc : 0;
+}
+
 // Gives a picture of the part, with its time in the output, to the filters that see all of it.
 static int feed_video(job_t *j, AVFrame *f) {
     f->time_base = US;
-    int rc = 0;
-    if (j->video.graph == NULL) {
+    int rc = j->preview ? 0 : to_matrix(f, j->bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M);
+    if (rc >= 0 && j->video.graph == NULL) {
         // Whatever the filters do, what comes out is what the output says it is. A preview says it of each picture:
         // there the matrix of the file stays, so that colours change in the one in which an export changes them.
         int bt709 = j->bt709;
@@ -432,12 +531,6 @@ static int feed_video(job_t *j, AVFrame *f) {
         rc = av_buffersrc_add_frame_flags(j->video.src, f, AV_BUFFERSRC_FLAG_PUSH);
     }
     return rc < 0 ? rc : drain_video(j);
-}
-
-// Whether swscale can turn YUV of this matrix into another: files may name any, and still be shown by a guess.
-static int is_matrix(enum AVColorSpace c) {
-    return c == AVCOL_SPC_BT709 || c == AVCOL_SPC_FCC || c == AVCOL_SPC_BT470BG || c == AVCOL_SPC_SMPTE170M ||
-           c == AVCOL_SPC_SMPTE240M || c == AVCOL_SPC_BT2020_NCL;
 }
 
 // Gives a picture of the part to the filters, with its time in the caller's microseconds.
@@ -457,6 +550,10 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         f->colorspace = AVCOL_SPC_RGB;
         f->color_range = AVCOL_RANGE_JPEG;
     }
+    int rc = to_studio(f);
+    if (rc < 0) {
+        return rc;
+    }
     f->pts = j->offset_us + sped(j, pts - j->start_us);
     f->duration = sped(j, dur);
     f->time_base = US;
@@ -467,7 +564,7 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     if (c->graph != NULL && !chain_fits(c, f)) {
         chain_reset(c); // it keeps no picture back: each one came out before the next went in
     }
-    int rc = c->graph == NULL ? chain_open(c, f, 1, "", "") : 0;
+    rc = c->graph == NULL ? chain_open(c, f, 1, "", "") : 0;
     if (rc >= 0) {
         rc = av_buffersrc_add_frame_flags(c->src, f, AV_BUFFERSRC_FLAG_PUSH);
     }

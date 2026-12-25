@@ -8,6 +8,7 @@ sh build.sh          # downloads emscripten and FFmpeg (pinned, checksummed), bu
 node serve.mjs       # http://localhost:8080, a bare test page
 node --test test/*.test.mjs                      # needs Chrome, ffmpeg and ffprobe
 node bench/bench.mjs video.mp4 60 both           # size, load time, export time, memory
+node bench/steps.mjs ../older-web                # whether exports got slower since that version
 ```
 
 `dist/` and `src/` are all that a page needs, on the same origin, next to each other.

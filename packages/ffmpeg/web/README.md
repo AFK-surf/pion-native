@@ -37,8 +37,8 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | `onPicture({ index, atUs, bitmap })` for each time; where FFmpeg has to decode, the key picture before it |
 | `media.peaks(count, { onProgress, signal })` | a `Float32Array`: the loudest of each stretch of the file, 0 to 1; `no-sound` where it has none |
 | `media.lengthUs(edit)` | how long the edited video is |
-| `media.plan(edit, { shortSide, videoBitRate })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes` |
-| `media.export(edit, { shortSide, videoBitRate, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time |
+| `media.plan(edit, { shortSide, videoBitRate })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes`, `copy` (`{ possible: true, bytes }` or `{ possible: false, because, at? }`) |
+| `media.export(edit, { shortSide, videoBitRate, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures and smart-cuts AAC-LC audio when cuts align to keyframes; `'never'` forces re-encoding) |
 | `media.close()`, `engine.close()` | what is used after that throws `closed` |
 
 **Playing**: `onPicture(picture, atUs, { width, height })` gets each picture when it is due, an `ImageBitmap` or
@@ -172,4 +172,5 @@ change on the way, all of it is brought to those of the beginning.
 
 `build.sh` configures FFmpeg without `--enable-gpl` and without outside libraries: LGPL 2.1 or later. A
 page that ships `dist/` has to say that it uses FFmpeg under the LGPL and where its source is. That is
-<https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>, unchanged, and `build.sh`.
+<https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>, the patches in `patches/` (each carrying the modified
+files, date, reason and exact FFmpeg version), and `build.sh`.

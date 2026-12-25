@@ -1,0 +1,40 @@
+FFmpeg-Version: 8.1.4
+Modified-Files: libavcodec/aacenc.h, libavcodec/aacenc.c
+Modified-Date: 2026-12-25
+License: LGPL-2.1-or-later
+Reason: Add -aac_window_shape option (-1=auto, 0=sine, 1=kbd) to the native AAC
+  encoder so audio splice-zone re-encoding matches the original stream's MDCT
+  window shape across cut boundaries without re-encoding the whole audio track.
+  Default -1 leaves encoding output byte-for-byte identical to unpatched FFmpeg.
+
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -69,6 +69,8 @@ typedef struct AACEncOptions {
+     int pce;
+     int mid_side;
+     int intensity_stereo;
++    /* Modified 2026-12-25: add aac_window_shape option for splice-boundary MDCT matching. */
++    int window_shape;
+ } AACEncOptions;
+ 
+ /**
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -881,6 +881,9 @@ static int aac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
+             } else {
+                 wi[ch] = s->psy.model->window(&s->psy, samples2, la, s->cur_channel,
+                                               ics->window_sequence[0]);
++                /* Modified 2026-12-25: allow forcing MDCT window shape (-1=auto, 0=sine, 1=kbd). */
++                if (s->options.window_shape >= 0)
++                    wi[ch].window_shape = s->options.window_shape;
+             }
+             ics->window_sequence[1] = ics->window_sequence[0];
+             ics->window_sequence[0] = wi[ch].window_type[0];
+@@ -1310,6 +1313,7 @@ static const AVOption aacenc_options[] = {
+     {"aac_pns", "Perceptual noise substitution", offsetof(AACEncContext, options.pns), AV_OPT_TYPE_BOOL, {.i64 = 1}, -1, 1, AACENC_FLAGS},
+     {"aac_tns", "Temporal noise shaping", offsetof(AACEncContext, options.tns), AV_OPT_TYPE_BOOL, {.i64 = 1}, -1, 1, AACENC_FLAGS},
+     {"aac_pce", "Forces the use of PCEs", offsetof(AACEncContext, options.pce), AV_OPT_TYPE_BOOL, {.i64 = 0}, -1, 1, AACENC_FLAGS},
++    {"aac_window_shape", "Force AAC window shape (-1=auto, 0=sine, 1=kbd)", offsetof(AACEncContext, options.window_shape), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 1, AACENC_FLAGS},
+     FF_AAC_PROFILE_OPTS
+     {NULL}
+ };

@@ -13,6 +13,7 @@
 // export: pion_ffmpeg_version pion_ffmpeg_license pion_ffmpeg_strerror pion_ffmpeg_free
 // export: pion_ffmpeg_set_log_level pion_ffmpeg_reader_open pion_ffmpeg_reader_close pion_ffmpeg_reader_info
 // export: pion_ffmpeg_reader_stream pion_ffmpeg_web_reader_sound
+// export: pion_ffmpeg_web_reader_cut pion_ffmpeg_web_reader_bytes
 // export: pion_ffmpeg_web_reader_config pion_ffmpeg_web_reader_scan pion_ffmpeg_web_job_open pion_ffmpeg_web_job_restart
 // export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
@@ -35,6 +36,20 @@ int64_t pion_ffmpeg_web_reader_config(int64_t reader, int32_t index, uint8_t **o
 // `*until_us` when the last of them ends, from the start of the input (PION_FFMPEG_UNKNOWN: none says a time). 1: there is more, 0: this was the end.
 int32_t pion_ffmpeg_web_reader_scan(int64_t reader, int64_t *until_us);
 
+// Whether the pictures of stream `index` can be cut `at_us` (from the start of the input) without encoding them anew.
+// `edge`: 0 = the end of a part, 1 = the start of the first part, 2 = of any later one.
+// For PION_FFMPEG_CUT_NO, info[2] gives the nearest times before and after `at_us` where a cut would do (PION_FFMPEG_UNKNOWN: none).
+#define PION_FFMPEG_CUT_OK     0
+#define PION_FFMPEG_CUT_NO     1
+#define PION_FFMPEG_CUT_HIDDEN 2 // an edit list hides pictures before the start; copying would show them
+#define PION_FFMPEG_CUT_LATE   3 // no picture yet by then
+#define PION_FFMPEG_CUT_TIMES  4 // packets without times, or out of order
+int32_t pion_ffmpeg_web_reader_cut(int64_t reader, int32_t index, int64_t at_us, int32_t edge, int64_t *info);
+
+// Estimated output bytes of stream `index` between `start_us` and `end_us` from the container's packet index,
+// or -1 when the container does not expose per-packet sizes.
+int64_t pion_ffmpeg_web_reader_bytes(int64_t reader, int32_t index, int64_t start_us, int64_t end_us);
+
 // The next sound of a reader, as pion_ffmpeg_reader_next gives it, but a damaged packet is left out where that one
 // fails. PION_FFMPEG_E_NO_STREAM: the input has none, or the reader was opened without.
 int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *info);
@@ -51,7 +66,12 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *inf
 #define PION_FFMPEG_JCFG_VBITRATE  8
 #define PION_FFMPEG_JCFG_ABITRATE  9
 #define PION_FFMPEG_JCFG_THREADS   10
-#define PION_FFMPEG_JCFG_CELLS     11
+#define PION_FFMPEG_JCFG_COPY      11 // 0: encode, 1: copy pictures (re-encode sound), 2: copy both (whole file), 3: copy pictures + smart-cut AAC sound
+#define PION_FFMPEG_JCFG_CELLS     12
+
+#define PION_FFMPEG_JOB_COPY_PICTURES 1
+#define PION_FFMPEG_JOB_COPY_ALL      2
+#define PION_FFMPEG_JOB_COPY_PARTS    3
 
 #define PION_FFMPEG_JOB_DONE   0 // the input is used up; pull what is left, then finish
 #define PION_FFMPEG_JOB_MORE   1

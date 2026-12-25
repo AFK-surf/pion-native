@@ -131,6 +131,16 @@ function shownPiece(stream, edit, part) {
   return { width, height, all, box: { ...box, x: start(part.center.x, all.width, box.width), y: start(part.center.y, all.height, box.height) } };
 }
 
+/** Whether an edit leaves every picture as it is, and only takes parts of the file. */
+export function picturesStay(stream, edit) {
+  if (edit.rotate !== 0 || edit.flip || fading(edit)) return false;
+  return edit.parts.every((part) => {
+    if (part.speed !== 1 || part.tilt !== 0 || colourFilter(part) !== null) return false;
+    const { all, box } = shownPiece(stream, edit, part);
+    return box.width >= all.width - 0.5 && box.height >= all.height - 0.5;
+  });
+}
+
 /** `edit` with what it shows turned clockwise by `quarters`, whatever else it does. */
 export function turned(edit, quarters = 1) {
   const { rotate = 0, flip = false, center = NO_CHANGE.center } = edit;

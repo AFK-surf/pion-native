@@ -156,6 +156,14 @@ async function enginePage(chrome) {
   const page = await chrome.page(`http://localhost:${server.address().port}/test/engine.html`);
   await page.until(() => window.ready);
   await page.run(() => {
+    // Everything here is about pictures that are encoded; `copy.test.mjs` has those that go into the file as they are.
+    const { open } = Engine.prototype;
+    Engine.prototype.open = async function (...given) {
+      const media = await open.apply(this, given);
+      const make = media.export;
+      media.export = (edit, options) => make.call(media, edit, { copy: 'never', ...options });
+      return media;
+    };
     window.engines = { browser: engine, ffmpeg: new Engine({ prefer: { decode: 'ffmpeg', encode: 'ffmpeg' } }), decoder: new Engine({ prefer: { encode: 'ffmpeg' } }) };
     window.load = async (name, by = 'browser') => {
       const response = await fetch(`/media/${name}`);

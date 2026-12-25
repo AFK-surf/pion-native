@@ -2,13 +2,14 @@
 // and { id, progress } on the way. One worker answers what the page shows, one plays and one exports.
 
 import { cardFor } from './card.js';
-import { FfmpegError, INVALID_DATA, loadFfmpeg, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
+import { isWholeFile, planCopy, soundStays } from './copy.js';
+import { COPY, FfmpegError, INVALID_DATA, loadFfmpeg, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
 import { openOutput } from './files.js';
 import { complete } from './edit.js';
 import { decoderFor, simplerEncoder } from './codecs.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
-import { breathe, plan, transcode } from './transcode.js';
+import { breathe, copyPictures, plan, transcode } from './transcode.js';
 
 const NO_STREAM = -10004;
 const NO_DECODER = -10005;
@@ -189,9 +190,10 @@ const ops = {
     });
   },
 
-  async plan({ file: { info, config, prefer }, size }) {
+  async plan({ file: { blob, info, config, prefer }, edit, size, signal }) {
     const how = await plan(info, config, size, prefer);
-    return { decodedBy: how.decoder ? 'browser' : 'ffmpeg', encodedBy: how.encoder ? 'browser' : 'ffmpeg' };
+    const copy = await outliving(async () => planCopy(await ffmpeg(), { blob, info, edit: complete(edit, info.durationUs), size, signal }));
+    return { decodedBy: how.decoder ? 'browser' : 'ffmpeg', encodedBy: how.encoder ? 'browser' : 'ffmpeg', copy };
   },
 
   async play({ playback, file: { blob, info, config }, prefer, edit, ...what }) {
@@ -205,23 +207,44 @@ const ops = {
     }
   },
 
-  async export({ file: { blob, info, config, prefer }, edit, size, sound, handle, name, sink, signal, tell }) {
+  async export({ file: { blob, info, config, prefer }, edit: given, size, copy, sound, handle, name, sink, signal, tell }) {
     const ff = await ffmpeg();
     const started = performance.now();
-    let how = await plan(info, config, size, prefer);
+    const edit = complete(given, info.durationUs);
     let fellBack = null;
+    // First without encoding anything (whole file or multi-part cut), then with new sound, and only then with new pictures.
+    const can = copy === 'auto' && (await planCopy(ff, { blob, info, edit, size, signal })).possible;
+    const lossless = sound && soundStays(info, edit) ? [isWholeFile(info, edit) ? COPY.ALL : COPY.PARTS] : [];
+    for (const what of can ? [...lossless, COPY.PICTURES] : []) {
+      signal.throwIfAborted();
+      const output = await openOutput(handle, name, sink);
+      try {
+        const done = await copyPictures(ff, {
+          blob, output, info, edit, size, copy: what, sound, signal,
+          onProgress: (progress) => tell({ progress, decodedBy: null, encodedBy: null }),
+        });
+        const file = await output.close();
+        return { ...done, copied: true, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file, fellBack };
+      } catch (error) {
+        await output.abort();
+        signal.throwIfAborted();
+        if (!error.copying) throw error;
+        fellBack = error.message;
+      }
+    }
+    let how = await plan(info, config, size, prefer);
     for (;;) {
       signal.throwIfAborted();
       const output = await openOutput(handle, name, sink);
       try {
         const done = await transcode(ff, {
-          blob, output, info, edit: complete(edit, info.durationUs), size, sound, ...how, signal,
+          blob, output, info, edit, size, sound, ...how, signal,
           onProgress: (progress) => tell({
             progress, decodedBy: how.decoder ? 'browser' : 'ffmpeg', encodedBy: how.encoder ? 'browser' : 'ffmpeg',
           }),
         });
         const file = await output.close();
-        return { ...done, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file, fellBack };
+        return { ...done, copied: false, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file, fellBack };
       } catch (error) {
         await output.abort();
         signal.throwIfAborted();

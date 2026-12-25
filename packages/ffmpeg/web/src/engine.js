@@ -211,11 +211,16 @@ class Media {
     return this.ask('peaks', { count }, { onProgress, signal });
   }
 
-  /** What an export would give, before it is started. */
+  /**
+   * What an export would give, before it is started. `copy` says whether the pictures can go into it as they are:
+   * `{ possible: true, bytes }`, with about the size it then has, or `{ possible: false, because }`; for `cut` also
+   * `at: { part, edge, us, nearest: [before, after] }`, the first cut that needs new pictures.
+   */
   async plan(edit = {}, { shortSide = 0, videoBitRate: bitRate } = {}) {
     const size = this.size(edit, shortSide, bitRate);
     const length = this.lengthUs(edit);
-    const how = await this.ask('plan', { size });
+    const how = await this.ask('plan', { edit, size });
+    if (how.copy.possible) how.copy.bytes ??= Math.round((this.blob.size * length) / this.durationUs);
     const video = this.stream ? videoBitRate(size, how.encodedBy === 'browser') : 0;
     const bytes = Math.round(((video + (this.audio?.decodable ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
     const { usage = 0, quota = 0 } = (await navigator.storage?.estimate?.().catch(() => null)) ?? {};
@@ -270,31 +275,35 @@ class Media {
   /**
    * Makes the MP4. `shortSide` limits the size (720 for 720p, 0 for the file's own), `videoBitRate` is what the
    * encoder of the picture aims at, in bits per second as H.264, `handle` is a FileSystemFileHandle to write to. `onProgress({ progress, decodedBy, encodedBy })`, 0..1.
-   * Gives `{ file, bytes, lengthUs, width, height, ms, decodedBy, encodedBy, storedIn, fellBack, release }`.
+   * Pictures that the edit leaves as they are go into the file without being encoded anew, where `plan` finds it
+   * possible; `copy: 'never'` encodes them all the same.
+   * Gives `{ file, bytes, lengthUs, width, height, ms, copied, decodedBy, encodedBy, storedIn, fellBack, release }`,
+   * the two `By` null for pictures that are `copied`.
    * `file` is good until a later export is done; `release()` removes it sooner. An export that fails or is
    * cancelled leaves nothing behind and takes nothing away. An engine makes one at a time.
    */
-  async export(edit = {}, { shortSide = 0, videoBitRate, handle, onProgress, signal, sink } = {}) {
+  async export(edit = {}, { shortSide = 0, videoBitRate, copy = 'auto', handle, onProgress, signal, sink } = {}) {
     this.check();
+    if (copy !== 'auto' && copy !== 'never') throw new EngineError({ reason: 'bad-edit', message: 'copy' });
     const size = this.size(edit, shortSide, videoBitRate);
     const { engine } = this;
     if (engine.exporting) throw new EngineError({ reason: 'busy', message: 'Another export is not done yet.' });
     engine.exporting = true;
     try {
-      return await this.exportAlone(edit, size, { handle, onProgress, signal, sink });
+      return await this.exportAlone(edit, size, { copy, handle, onProgress, signal, sink });
     } finally {
       engine.exporting = false;
     }
   }
 
-  async exportAlone(edit, size, { handle, onProgress, signal, sink }) {
+  async exportAlone(edit, size, { copy, handle, onProgress, signal, sink }) {
     const { engine } = this;
     const place = handle || sink === 'memory' ? null : await reserve();
     let result;
     try {
       if (engine.closed) throw closed('engine'); // meanwhile, and nothing would end what begins now
       result = await engine.exporter.call('export', {
-        file: this.file, edit, size, sound: this.audio?.decodable ?? false, handle, name: place?.name, sink,
+        file: this.file, edit, size, copy, sound: this.audio?.decodable ?? false, handle, name: place?.name, sink,
       }, { onProgress, signal, settle: true });
     } catch (error) {
       await place?.letGo();

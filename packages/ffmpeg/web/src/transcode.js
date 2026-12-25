@@ -1,7 +1,7 @@
 // One export: FFmpeg takes the container apart, runs the filters, does the sound and writes the MP4;
 // the pictures are decoded and encoded by the browser where it can, else by FFmpeg.
 
-import { FfmpegError, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
+import { COPY, FfmpegError, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { browserError, isMadeRgb, Decoder, decoderFor, encoderFor } from './codecs.js';
 import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, videoBitRate, videoFilters } from './edit.js';
 
@@ -335,6 +335,57 @@ export class Pump {
     this.dec?.close();
     this.scratch.ctx = null;
     this.scratch.canvas = null;
+  }
+}
+
+/**
+ * Runs an export whose pictures go into `output` as they are, with the sound too where `copy` is COPY.ALL or COPY.PARTS. Gives
+ * what `transcode` gives. Where FFmpeg finds on the way that it cannot be, the error has `copying`.
+ */
+export async function copyPictures(ff, { blob, output, info, edit, size, copy, sound, signal, onProgress }) {
+  const stream = info.video === null ? null : info.streams[info.video];
+  const total = lengthUs(edit);
+  // That nothing can be written, or read, or that there is no memory: this would be so in any other way too.
+  const copying = (work) => {
+    try {
+      return work();
+    } catch (error) {
+      throw error instanceof FfmpegError && !error.cause && error.code !== NO_MEMORY ? Object.assign(error, { copying: true }) : error;
+    }
+  };
+  const parts = jobParts(stream, edit, size);
+  const copyParts = copy === COPY.ALL ? [{ ...parts[0], endUs: parts.at(-1).endUs }] : parts;
+  const job = copying(() => ff.openJob(blob, output, {
+    parts: copyParts, copy, video: true, audio: sound,
+    decodeOutside: false, encodeOutside: false, width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0, audioBitRate: AUDIO_BIT_RATE,
+    videoFilters: '', audioFilters: audioFilters(edit),
+  }));
+  let abort;
+  const aborted = new Promise((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal?.addEventListener('abort', abort);
+  });
+  aborted.catch(() => {});
+  try {
+    let peak = ff.memoryBytes;
+    let told = performance.now();
+    while (copying(() => job.step()) !== STEP.DONE) {
+      const written = output.settle();
+      if (written) await Promise.race([written, aborted]);
+      await breathe();
+      signal?.throwIfAborted();
+      if (performance.now() - told > 100) {
+        peak = Math.max(peak, ff.memoryBytes);
+        onProgress?.(Math.min(1, job.positionUs() / total));
+        told = performance.now();
+      }
+    }
+    copying(() => job.finish());
+    onProgress?.(1);
+    return { memoryBytes: Math.max(peak, ff.memoryBytes), decodedBy: null, encodedBy: null, lengthUs: total };
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    job.close();
   }
 }
 

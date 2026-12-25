@@ -8,20 +8,18 @@ description = "Cross-platform host runtime for Seep: atomic file persistence, un
 fs_ops = { path = "../fs_ops" }
 netwatch = { path = "../netwatch" }
 udp = { path = "../udp" }
-dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/dstate_sync" }
-seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/seep" }
-seep_quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/seep_quic" }
-seep_s3 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/seep_s3" }
-seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/seep_webdav" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/base64" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/crypto" }
-crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/crypto_accel" }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/url" }
-tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/tls13" }
-webpki_roots = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/webpki_roots" }
-websocket = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/websocket" }
-netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/netaddr" }
-quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "87fd796f7d0e141a54485909d065456bed60767e", subdir = "packages/quic" }
+dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/dstate_sync" }
+seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/seep" }
+seep_quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/seep_quic" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/crypto" }
+crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/crypto_accel" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/url" }
+tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/tls13" }
+webpki_roots = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/webpki_roots" }
+websocket = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/websocket" }
+netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/netaddr" }
+quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/quic" }
 net = { std = true }
 tls = { std = true }
 http = { std = true }

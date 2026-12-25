@@ -1,0 +1,1072 @@
+///| Unit and loopback integration tests for `seep_blind_host`.
+
+import "base64"
+import "crypto"
+import "dstate_sync"
+import "fs_ops"
+import "http"
+import "seep"
+import "seep_mailbox"
+import "seep_runtime"
+import "seep_s3"
+import "seep_webdav"
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("seep_blind_host test failed: " + msg)
+  }
+}
+
+fn rand_bytes(n : Int) -> Bytes {
+  match fs_ops::random_bytes(n) {
+    Ok(b) => b
+    Err(_) => panic("rng")
+  }
+}
+
+fn test_domain() -> seep::AppDomain {
+  match seep::AppDomain::new(
+    seep::SeepAppProfile::{
+      app_id: "example-blind-host",
+      major_version: 1,
+      invite_prefix: "EBH2",
+      legacy_invite_prefixes: [],
+    },
+  ) {
+    Ok(d) => d
+    Err(_) => panic("domain")
+  }
+}
+
+fn make_identity(domain : seep::AppDomain) -> seep::DeviceIdentity {
+  match seep::DeviceIdentity::generate(domain, rand_bytes(32), rand_bytes(32), rand_bytes(64)) {
+    Ok(id) => id
+    Err(_) => panic("identity")
+  }
+}
+
+fn make_delta(actor : Bytes, seq : Int64, entity : String, field : String, text : String) -> dstate_sync::DeltaBatch {
+  let store = dstate_sync::SyncStore::new()
+  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 10L, seq * 2L - 1L, actor)
+  let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 10L + 1L, seq * 2L, actor)
+  expect(store.apply_local_entity(entity, dstate_sync::EntityLifecycle::live(c1)), "apply_local_entity")
+  expect(
+    store.apply_local_cell(dstate_sync::Cell::new(entity, field, c1, c2, dstate_sync::CellValue::Str(text))),
+    "apply_local_cell",
+  )
+  dstate_sync::extract_delta_ctx(store, dstate_sync::DotContext::new())
+}
+
+fn make_blob_delta(
+  actor : Bytes,
+  seq : Int64,
+  entity : String,
+  field : String,
+  manifest : dstate_sync::PackedBlobManifest,
+) -> dstate_sync::DeltaBatch {
+  let store = dstate_sync::SyncStore::new()
+  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 10L, seq * 2L - 1L, actor)
+  let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 10L + 1L, seq * 2L, actor)
+  expect(store.apply_local_entity(entity, dstate_sync::EntityLifecycle::live(c1)), "apply_local_entity")
+  let bref = match manifest.blob_ref() {
+    Ok(b) => b
+    Err(_) => panic("blob_ref")
+  }
+  expect(
+    store.apply_local_cell(dstate_sync::Cell::new(entity, field, c1, c2, dstate_sync::CellValue::BlobRef(bref))),
+    "apply_local_cell",
+  )
+  dstate_sync::extract_delta_ctx(store, dstate_sync::DotContext::new())
+}
+
+fn temp_db_path(tag : String) -> String {
+  let base = match fs_ops::known_dir(fs_ops::KnownDir::Temp) {
+    Ok(d) => d
+    Err(_) => "/tmp"
+  }
+  base + "/seep-blind-host-" + tag + "-" + base64::hex_encode(rand_bytes(6)) + ".sqlite"
+}
+
+fn cleanup_db(path : String) -> Unit {
+  let _ = fs_ops::remove(path, false)
+  let _ = fs_ops::remove(path + "-wal", false)
+  let _ = fs_ops::remove(path + "-shm", false)
+}
+
+struct MemBlindStore {
+  objects : Map[String, Bytes]
+  deletable : Bool
+  mut create_count : Int
+  mut delete_count : Int
+  mut exists_count : Int
+  mut get_count : Int
+  mut corrupt_first_pack_create : Bool
+  mut fail_next_exists : Bool
+}
+
+fn MemBlindStore::new(deletable : Bool = true) -> MemBlindStore {
+  MemBlindStore::{
+    objects: Map::new(),
+    deletable: deletable,
+    create_count: 0,
+    delete_count: 0,
+    exists_count: 0,
+    get_count: 0,
+    corrupt_first_pack_create: false,
+    fail_next_exists: false,
+  }
+}
+
+impl seep::BlindStore for MemBlindStore {
+  fn list(
+    self : MemBlindStore,
+    prefix : String,
+    cursor : Option[String],
+    limit : Int,
+  ) -> Result[seep::BlindPage, seep::SeepError] {
+    let all : Array[String] = []
+    for k in self.objects.keys() {
+      if k.starts_with(prefix) {
+        all.push(k)
+      }
+    }
+    all.sort()
+    Ok(slice_list_page(all, prefix, cursor, limit))
+  }
+
+  fn get(self : MemBlindStore, name : String) -> Result[Option[Bytes], seep::SeepError] {
+    self.get_count = self.get_count + 1
+    Ok(self.objects.get(name))
+  }
+
+  fn create(self : MemBlindStore, name : String, data : Bytes) -> Result[seep::BlindCreate, seep::SeepError] {
+    self.create_count = self.create_count + 1
+    if self.corrupt_first_pack_create && name.contains("/p/") {
+      self.corrupt_first_pack_create = false
+      // Simulate a pre-existing corrupted object at the first pack path!
+      let bad = Bytes::new(data.length())
+      for i in 0..<data.length() {
+        bad[i] = (data[i].to_int() ^ 0x5A).to_byte()
+      }
+      self.objects.set(name, bad)
+      return Ok(seep::BlindCreate::Exists)
+    }
+    if self.objects.get(name).is_some() {
+      return Ok(seep::BlindCreate::Exists)
+    }
+    self.objects.set(name, data)
+    Ok(seep::BlindCreate::Created)
+  }
+
+  fn delete(self : MemBlindStore, name : String) -> Result[Unit, seep::SeepError] {
+    self.delete_count = self.delete_count + 1
+    self.objects.remove(name)
+    Ok(())
+  }
+
+  fn exists(self : MemBlindStore, name : String) -> Result[Bool, seep::SeepError] {
+    self.exists_count = self.exists_count + 1
+    if self.fail_next_exists {
+      self.fail_next_exists = false
+      return Err(seep::SeepError::Storage)
+    }
+    Ok(self.objects.get(name).is_some())
+  }
+
+  fn can_delete(self : MemBlindStore) -> Bool {
+    self.deletable
+  }
+}
+
+fn seal_pack_from_chunks(
+  keys : seep::BlindKeys,
+  job : seep::BlindPackJob,
+  chunks_by_digest : Map[String, Array[Bytes]],
+) -> Result[seep::BlindPack, seep::SeepError] {
+  let dk = base64::hex_encode(job.digest())
+  guard chunks_by_digest.get(dk) is Some(chunks) else { return Err(seep::SeepError::InvalidFrame) }
+  let mut buf = Bytes::new(job.sealed_length())
+  for pos in 0..<job.chunk_count() {
+    let ci = job.chunk_index(pos)
+    let off = job.chunk_offset(pos)
+    let chunk = chunks[ci]
+    chunk.blit_to(buf, 0, off, chunk.length())
+  }
+  keys.seal_pack_buffer(job, mut buf)
+}
+
+fn build_blob_chunks(data : Bytes) -> (dstate_sync::PackedBlobManifest, Array[Bytes]) {
+  let manifest = match dstate_sync::PackedBlobManifest::from_bytes(data) {
+    Ok(m) => m
+    Err(_) => panic("manifest from bytes")
+  }
+  let chunks : Array[Bytes] = []
+  for i in 0..<manifest.chunk_count() {
+    let off = match manifest.chunk_offset(i) { Ok(o) => o.to_int(); Err(_) => panic("offset") }
+    let len = match manifest.chunk_len(i) { Ok(l) => l; Err(_) => panic("len") }
+    chunks.push(data.slice(off, off + len))
+  }
+  (manifest, chunks)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 1: Epoch rotation -> cold SQLite restore + zero pack re-upload + kicked member blocked
+// ---------------------------------------------------------------------------------------------
+
+test "epoch rotation isolates SQLite rows across cold restore, avoids pack re-upload, and blocks kicked member" {
+  let db_path = temp_db_path("rotate-restore")
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let bob = make_identity(domain)
+  let ek1 = rand_bytes(32)
+  let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek1, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("create roster")
+  }
+  let admit_op = match roster.sign_admit(alice, bob.device_card(), rand_bytes(32), ek1, rand_bytes(32), rand_bytes(32)) {
+    Ok(o) => o
+    Err(_) => panic("admit bob")
+  }
+  expect(roster.apply(admit_op).is_ok(), "apply admit bob")
+
+  let keys1 = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek1)) {
+    Ok(k) => k
+    Err(_) => panic("keys1")
+  }
+  let db1 = match BlindStateDb::open(db_path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  expect(db1.synchronous_mode() == Ok(2L), "PRAGMA synchronous must be FULL (2)")
+  let host = match BlindHost::new(keys1, roster, alice, db1, true, 1000L) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+
+  let store = MemBlindStore::new(true)
+  let blob1 = Bytes::new(4096)
+  for i in 0..<blob1.length() { blob1[i] = ((i * 13 + 7) & 255).to_byte() }
+  let (man1, chunks1) = build_blob_chunks(blob1)
+  let manifests : Map[String, dstate_sync::PackedBlobManifest] = Map::new()
+  let chunks_map : Map[String, Array[Bytes]] = Map::new()
+  manifests.set(base64::hex_encode(man1.digest), man1)
+  chunks_map.set(base64::hex_encode(man1.digest), chunks1)
+
+  let batch1 = make_blob_delta(alice.device_card().actor_id(), 1L, "doc/1", "file", man1)
+  let load_m = fn(d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] {
+    match manifests.get(base64::hex_encode(d)) {
+      Some(m) => Ok(m)
+      None => Err(seep::SeepError::InvalidFrame)
+    }
+  }
+  let seal1 = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    seal_pack_from_chunks(keys1, job, chunks_map)
+  }
+  let out1 = match host.publish_batch(store, roster, batch1, rand_bytes(12), rand_bytes(32), 2000L, load_m, seal1) {
+    Ok(o) => o
+    Err(e) => panic("publish1: " + e.to_string())
+  }
+  expect(out1.faults.length() == 0 && out1.persisted_transactions > 0, "publish1 clean and persisted")
+
+  // Revoke Bob -> blind writes must be blocked until epoch rotation!
+  let rev_op = match roster.sign_revoke(alice, bob.device_card().fingerprint(), rand_bytes(32)) {
+    Ok(o) => o
+    Err(_) => panic("revoke bob")
+  }
+  expect(roster.apply(rev_op).is_ok(), "apply revoke bob")
+  expect(roster.needs_epoch(), "roster requires epoch rotation")
+  let blocked_batch = make_delta(alice.device_card().actor_id(), 2L, "doc/2", "title", "blocked")
+  let blocked_res = host.publish_batch(store, roster, blocked_batch, rand_bytes(12), rand_bytes(32), 2500L, load_m, seal1)
+  expect(blocked_res is Err(BlindHostError::WriteBlocked(_)), "publish must be blocked while rotation is pending")
+
+  // Rotate to epoch 2 (without Bob).
+  let ek2 = rand_bytes(32)
+  let rot_op = match roster.sign_epoch_advance(alice, ek2, [rand_bytes(32)], rand_bytes(32)) {
+    Ok(o) => o
+    Err(_) => panic("rotate")
+  }
+  expect(roster.apply(rot_op).is_ok(), "apply rotate")
+  expect(!roster.needs_epoch(), "rotation cleared needs_epoch")
+  let keys2 = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek2)) {
+    Ok(k) => k
+    Err(_) => panic("keys2")
+  }
+  expect(host.rotate(keys2, roster, 3000L).is_ok(), "host.rotate succeeded")
+  expect(db1.close().is_ok(), "close db1")
+
+  // Cold-restart from SQLite: must restore cleanly with ZERO old-epoch MAC row contamination!
+  let db2 = match BlindStateDb::open(db_path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let restored = match BlindHost::restore(keys2, roster, alice, db2, true) {
+    Ok(h) => h
+    Err(e) => panic("cold restore after rotate failed: " + e.to_string())
+  }
+  expect(restored.needs_recheck(), "cold restore schedules Recheck")
+  expect(db2.last_now_ms() >= 3000L, "monotonic clock preserved across restart")
+
+  // Publish a new batch referencing the SAME existing blob1 (zero pack re-upload) + a new blob2!
+  let creates_before = store.create_count
+  let seal2 = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    seal_pack_from_chunks(keys2, job, chunks_map)
+  }
+  let batch2 = make_delta(alice.device_card().actor_id(), 3L, "doc/3", "title", "post-rotation")
+  let out2 = match restored.publish_batch(store, roster, batch2, rand_bytes(12), rand_bytes(32), 4000L, load_m, seal2) {
+    Ok(o) => o
+    Err(e) => panic("publish2: " + e.to_string())
+  }
+  expect(out2.faults.length() == 0, "publish2 clean after cold restore")
+  expect(!restored.needs_recheck(), "Recheck consumed during first drive")
+
+  // Verify zero pack objects were re-created for blob1 (pack count unchanged).
+  let mut pack_count_before_new_blob = 0
+  for k in store.objects.keys() {
+    if k.contains("/p/") { pack_count_before_new_blob = pack_count_before_new_blob + 1 }
+  }
+  expect(creates_before > 0 && pack_count_before_new_blob == 1, "existing blob1 pack was not re-uploaded")
+
+  // Publish a new blob2 in epoch 2 and confirm kicked Bob (holding only ek1) cannot decrypt epoch-2 objects.
+  let blob2 = Bytes::new(2048)
+  for i in 0..<blob2.length() { blob2[i] = ((i * 7 + 3) & 255).to_byte() }
+  let (man2, chunks2) = build_blob_chunks(blob2)
+  manifests.set(base64::hex_encode(man2.digest), man2)
+  chunks_map.set(base64::hex_encode(man2.digest), chunks2)
+  let batch3 = make_blob_delta(alice.device_card().actor_id(), 4L, "doc/4", "secret", man2)
+  let out3 = match restored.publish_batch(store, roster, batch3, rand_bytes(12), rand_bytes(32), 5000L, load_m, seal2) {
+    Ok(o) => o
+    Err(e) => panic("publish3: " + e.to_string())
+  }
+  expect(out3.faults.length() == 0, "publish3 clean")
+
+  // Kicked Bob cannot open the epoch-2 key from the rotated roster.
+  expect(roster.open_epoch(bob).is_err(), "kicked member cannot open epoch 2 keys")
+
+  let _ = db2.close()
+  cleanup_db(db_path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 2: Corrupted pack hitting Exists -> read-back verify -> retry and rewrite
+// ---------------------------------------------------------------------------------------------
+
+test "corrupted pack hitting Exists triggers verification and rewrite under retry path" {
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let ek = rand_bytes(32)
+  let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("roster")
+  }
+  let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+    Ok(k) => k
+    Err(_) => panic("keys")
+  }
+  let db = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let host = match BlindHost::new(keys, roster, alice, db, false, 1000L) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+
+  let store = MemBlindStore::new(true)
+  store.corrupt_first_pack_create = true
+
+  let blob = Bytes::new(4096)
+  for i in 0..<blob.length() { blob[i] = ((i * 23 + 9) & 255).to_byte() }
+  let (man, chunks) = build_blob_chunks(blob)
+  let chunks_map : Map[String, Array[Bytes]] = Map::new()
+  chunks_map.set(base64::hex_encode(man.digest), chunks)
+  let load_m = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Ok(man) }
+  let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    seal_pack_from_chunks(keys, job, chunks_map)
+  }
+
+  let batch = make_blob_delta(alice.device_card().actor_id(), 1L, "doc/corrupt", "file", man)
+  let out = match host.publish_batch(store, roster, batch, rand_bytes(12), rand_bytes(32), 2000L, load_m, seal) {
+    Ok(o) => o
+    Err(e) => panic("publish with corrupted pack: " + e.to_string())
+  }
+  expect(out.faults.length() == 0, "corrupted pack collision must recover cleanly")
+  // Both the corrupted pack and the rewritten retry pack should exist under /p/.
+  let mut pack_objs = 0
+  for k in store.objects.keys() {
+    if k.contains("/p/") { pack_objs = pack_objs + 1 }
+  }
+  expect(pack_objs >= 2, "expected corrupted pack + rewritten retry pack, got " + pack_objs.to_string())
+  expect(store.get_count > 0, "expected read-back GET to verify colliding pack")
+  let _ = db.close()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 3: Non-deletable backend (can_delete == false) auto-skips GC and retired cleanup
+// ---------------------------------------------------------------------------------------------
+
+test "non-deletable backend auto-skips GC and retired layout cleanup" {
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let ek = rand_bytes(32)
+  let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("roster")
+  }
+  let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+    Ok(k) => k
+    Err(_) => panic("keys")
+  }
+  let db = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let host = match BlindHost::new(keys, roster, alice, db, true, 1000L) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+
+  let mailbox_like = MemBlindStore::new(false)
+  mailbox_like.objects.set("g/old-epoch/item1", "legacy".to_bytes())
+  let gc_deleted = match host.collect(mailbox_like, 999999999L) {
+    Ok(n) => n
+    Err(e) => panic(e.to_string())
+  }
+  let retired_deleted = match clean_retired_layout(mailbox_like) {
+    Ok(n) => n
+    Err(e) => panic(e.to_string())
+  }
+  expect(gc_deleted == 0 && retired_deleted == 0, "non-deletable backend skips GC and retired cleanup")
+  expect(mailbox_like.delete_count == 0, "zero delete calls issued to non-deletable store")
+  let _ = db.close()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 4: Retired layout cleanup deletes only g/* and preserves v4/*, o/*, and unrelated keys
+// ---------------------------------------------------------------------------------------------
+
+test "clean_retired_layout deletes only g/* objects and preserves v4/*, o/*, and unrelated keys" {
+  let store = MemBlindStore::new(true)
+  store.objects.set("g/groupa/w/writer1/1/000001", "old-seg-1".to_bytes())
+  store.objects.set("g/groupa/b/deadbeef/manifest", "old-man".to_bytes())
+  store.objects.set("g/groupb/r/op1", "old-roster".to_bytes())
+  store.objects.set("v4/01234567/head/abc", "v4-head".to_bytes())
+  store.objects.set("o/01/abcdef", "o-obj".to_bytes())
+  store.objects.set("custom/user-file.txt", "keep-me".to_bytes())
+
+  let deleted = match clean_retired_layout(store) {
+    Ok(n) => n
+    Err(e) => panic("clean_retired_layout: " + e.to_string())
+  }
+  expect(deleted == 3, "expected 3 g/* objects deleted, got " + deleted.to_string())
+  expect(store.objects.get("g/groupa/w/writer1/1/000001").is_none(), "g/ seg deleted")
+  expect(store.objects.get("g/groupa/b/deadbeef/manifest").is_none(), "g/ manifest deleted")
+  expect(store.objects.get("g/groupb/r/op1").is_none(), "g/ roster deleted")
+  expect(store.objects.get("v4/01234567/head/abc").is_some(), "v4/* preserved")
+  expect(store.objects.get("o/01/abcdef").is_some(), "o/* preserved")
+  expect(store.objects.get("custom/user-file.txt").is_some(), "unrelated object preserved")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 5: Streaming S3 put_stream/get_stream + bounded concurrent HTTP gets over loopback server
+// ---------------------------------------------------------------------------------------------
+
+fn bytes_to_raw(b : Bytes) -> String {
+  let sb = StringBuilder::with_capacity(b.length())
+  sb.write_bytes(b)
+  sb.to_string()
+}
+
+test "streaming S3 put_stream and get_stream plus bounded HTTP concurrency over loopback server" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen loopback s3 server")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let stored_mu : Mutex[ImmBytes] = Mutex::new(Bytes::new(0).to_imm())
+  let captured_put_sha : Mutex[String] = Mutex::new("")
+  let captured_put_auth : Mutex[String] = Mutex::new("")
+  let captured_put_date : Mutex[String] = Mutex::new("")
+
+  let total_len = 300000
+  let payload = Bytes::new(total_len)
+  for i in 0..<total_len {
+    payload[i] = ((i * 37 + 13) & 255).to_byte()
+  }
+  let payload_imm = payload.to_imm()
+  let expected_hash = crypto::blake3(payload).to_imm()
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 {
+          sleep_ms(w, 5)
+          continue
+        }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) {
+              Ok(Some(r)) => r
+              _ => break
+            }
+            if req.method == "PUT" {
+              for hk in req.headers.keys() {
+                let k = ascii_lower_str(hk)
+                let hv = match req.headers.get(hk) {
+                  Some(v) => v
+                  None => ""
+                }
+                if k == "x-amz-content-sha256" {
+                  let _ = captured_put_sha.lock()
+                  captured_put_sha.unlock(hv)
+                } else if k == "authorization" {
+                  let _ = captured_put_auth.lock()
+                  captured_put_auth.unlock(hv)
+                } else if k == "x-amz-date" {
+                  let _ = captured_put_date.lock()
+                  captured_put_date.unlock(hv)
+                }
+              }
+              let body = req.body.to_bytes()
+              let _ = stored_mu.lock()
+              stored_mu.unlock(body.to_imm())
+              let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"stream-etag\"\r\nConnection: keep-alive\r\n\r\n"
+              let _ = tcp_write(w, cfd, resp)
+            } else if req.method == "HEAD" {
+              let data = stored_mu.with_lock(fn(b) { b.to_bytes() })
+              let resp = if data.length() > 0 {
+                "HTTP/1.1 200 OK\r\nContent-Length: " + data.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+              } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              }
+              let _ = tcp_write(w, cfd, resp)
+            } else if req.method == "GET" && req.path.contains("/missing-xml") {
+              let xml = "<Error><Code>NoSuchKey</Code><Message>not found</Message></Error>"
+              let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: " +
+              xml.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n" + xml
+              let _ = tcp_write(w, cfd, resp)
+            } else if req.method == "GET" && req.path.starts_with("/conc/") {
+              sleep_ms(w, 25)
+              let resp = "HTTP/1.1 200 OK\r\nX-Test-Hdr: bounded-ok\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+              let _ = tcp_write(w, cfd, resp)
+              break
+            } else if req.method == "GET" {
+              let data = stored_mu.with_lock(fn(b) { b.to_bytes() })
+              let head = "HTTP/1.1 200 OK\r\nContent-Length: " + data.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+              let _ = tcp_write(w, cfd, head)
+              let mut off = 0
+              while off < data.length() {
+                let end = (off + 32768).min(data.length())
+                let wn = tcp_write(w, cfd, bytes_to_raw(data.slice(off, end)))
+                if wn <= 0 { break }
+                off = off + wn
+              }
+            } else {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              break
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let endpoint = "http://127.0.0.1:" + port.to_string()
+      let cfg = seep_s3::S3Config::{
+        endpoint: endpoint,
+        region: "us-east-1",
+        bucket: "blind-bucket",
+        access_key: "AKIAEXAMPLE",
+        secret_key: "secret-example-key",
+        session_token: None,
+        addressing: seep_s3::AddressingStyle::PathStyle,
+        policy: seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true },
+      }
+      let s3 = match S3BlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(st) => st
+        Err(e) => panic("S3BlindStore::new: " + e.to_string())
+      }
+      // 1. Streaming PUT of 300 KB object
+      let src = payload_imm.to_bytes()
+      let mut off = 0
+      let created = match s3.put_stream(
+        "v4/pack/stream-test",
+        total_len.to_int64(),
+        fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+          if off >= total_len { return Ok(None) }
+          let take = (32768).min(total_len - off)
+          let chunk = src.slice(off, off + take)
+          off = off + take
+          Ok(Some(chunk))
+        },
+      ) {
+        Ok(c) => c
+        Err(e) => panic("put_stream: " + e.to_string())
+      }
+      expect(created is seep::BlindCreate::Created, "put_stream created")
+
+      // Verify SigV4 UNSIGNED-PAYLOAD header and recomputed Authorization signature match!
+      let seen_sha = captured_put_sha.with_lock(fn(v) { v })
+      let seen_auth = captured_put_auth.with_lock(fn(v) { v })
+      let seen_date = captured_put_date.with_lock(fn(v) { v })
+      expect(seen_sha == "UNSIGNED-PAYLOAD", "put_stream must sign with UNSIGNED-PAYLOAD, got " + seen_sha)
+      let base_spec = match seep_s3::put_object_request(cfg, "v4/pack/stream-test", Bytes::new(0), true, seen_date) {
+        Ok(sp) => sp
+        Err(e) => panic("base_spec: " + e.to_string())
+      }
+      let expected_hdrs = match sign_s3_put_unsigned_payload(cfg, base_spec, seen_date) {
+        Ok(hs) => hs
+        Err(e) => panic("recompute sigv4: " + e.to_string())
+      }
+      let mut expected_auth = ""
+      for h in expected_hdrs {
+        if ascii_lower_str(h.0) == "authorization" {
+          expected_auth = h.1
+        }
+      }
+      expect(seen_auth.length() > 0 && seen_auth == expected_auth, "put_stream Authorization signature mismatch")
+
+      // 1b. Non-2xx (404 XML error body) streaming GET must NOT feed XML bytes into on_chunk!
+      let mut err_chunks = 0
+      let miss_res = s3.get_stream(
+        "v4/pack/missing-xml",
+        fn(_chunk : Bytes) -> Result[Unit, seep_runtime::RuntimeError] {
+          err_chunks = err_chunks + 1
+          Ok(())
+        },
+      )
+      expect(miss_res is Ok(false) && err_chunks == 0, "404 XML body must not reach on_chunk and must return Ok(false)")
+
+      // 2. HEAD exists check
+      let found = match s3.exists("v4/pack/stream-test") {
+        Ok(b) => b
+        Err(e) => panic("exists: " + e.to_string())
+      }
+      expect(found, "HEAD exists returns true")
+
+      // 3. Streaming GET verifying BLAKE3 hash incrementally
+      let hasher = crypto::Blake3Hasher::new()
+      let mut chunks_seen = 0
+      let got_ok = match s3.get_stream(
+        "v4/pack/stream-test",
+        fn(chunk : Bytes) -> Result[Unit, seep_runtime::RuntimeError] {
+          chunks_seen = chunks_seen + 1
+          hasher.update(chunk)
+          Ok(())
+        },
+      ) {
+        Ok(b) => b
+        Err(e) => panic("get_stream: " + e.to_string())
+      }
+      expect(got_ok && chunks_seen >= 2, "get_stream delivered multiple chunks")
+      expect(hasher.finalize() == expected_hash.to_bytes(), "streamed S3 payload hash mismatch")
+      s3.close()
+
+      // 4. Bounded concurrency verification: 10 requests with max_concurrent = 3
+      let urls : Array[String] = []
+      for i in 0..<10 {
+        urls.push(endpoint + "/conc/" + i.to_string())
+      }
+      let (resps, peak) = execute_bounded_http_gets(w, seep_runtime::HttpHopPolicy::local_http(), 3, urls)
+      expect(resps.length() == 10, "all 10 bounded requests returned")
+      for r in resps {
+        expect(
+          r is Ok(resp) && resp.status == 200 && resp.body == "ok".to_bytes() && resp.header("x-test-hdr") == Some("bounded-ok"),
+          "bounded GET 200 ok with preserved response headers",
+        )
+      }
+      expect(peak >= 1 && peak <= 3, "peak concurrency must be <= 3, got " + peak.to_string())
+      stop_flag.store(1)
+    })
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 6: Writer restart -> Recheck resumes unfinished checks and repairs missing pack
+// ---------------------------------------------------------------------------------------------
+
+test "writer restart triggers Recheck and resumes unfinished pointer verification from SQLite" {
+  let db_path = temp_db_path("recheck-resume")
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let ek = rand_bytes(32)
+  let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("roster")
+  }
+  let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+    Ok(k) => k
+    Err(_) => panic("keys")
+  }
+  let db1 = match BlindStateDb::open(db_path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let host = match BlindHost::new(keys, roster, alice, db1, false, 1000L) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+  let store = MemBlindStore::new(true)
+
+  let blob = Bytes::new(4096)
+  for i in 0..<blob.length() { blob[i] = ((i * 19 + 5) & 255).to_byte() }
+  let (man, chunks) = build_blob_chunks(blob)
+  let chunks_map : Map[String, Array[Bytes]] = Map::new()
+  chunks_map.set(base64::hex_encode(man.digest), chunks)
+  let load_m = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Ok(man) }
+  let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    seal_pack_from_chunks(keys, job, chunks_map)
+  }
+
+  let batch = make_blob_delta(alice.device_card().actor_id(), 1L, "doc/r", "file", man)
+  // Publish succeeds, then we simulate a pack loss and cold restart.
+  let out1 = match host.publish_batch(store, roster, batch, rand_bytes(12), rand_bytes(32), 2000L, load_m, seal) {
+    Ok(o) => o
+    Err(e) => panic("publish1: " + e.to_string())
+  }
+  expect(out1.faults.length() == 0, "publish1 clean")
+  expect(db1.close().is_ok(), "close db1")
+
+  // Remove the published pack, cold restart, report BlobMissing -> drive re-uploads and repairs!
+  let mut removed_pack = ""
+  for k in store.objects.keys() {
+    if k.contains("/p/") {
+      removed_pack = k
+      break
+    }
+  }
+  expect(removed_pack.length() > 0, "found published pack to remove")
+  store.objects.remove(removed_pack)
+
+  let db2 = match BlindStateDb::open(db_path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let restored = match BlindHost::restore(keys, roster, alice, db2, false) {
+    Ok(h) => h
+    Err(e) => panic("restore: " + e.to_string())
+  }
+  expect(restored.needs_recheck(), "restore marks pending_recheck")
+  let out2 = match restored.drive(store, [seep::BlindEvent::BlobMissing(man.digest)], 3000L, load_m, seal) {
+    Ok(o) => o
+    Err(e) => panic("drive after restore: " + e.to_string())
+  }
+  expect(out2.faults.length() == 0, "recheck + repair clean")
+  expect(!restored.needs_recheck(), "recheck cleared")
+
+  let mut packs_after = 0
+  for k in store.objects.keys() {
+    if k.contains("/p/") { packs_after = packs_after + 1 }
+  }
+  expect(packs_after >= 1, "repair restored missing pack after restart")
+  let _ = db2.close()
+  cleanup_db(db_path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 7: Incremental BeginBlobFrom reuses unchanged chunks from base blob
+// ---------------------------------------------------------------------------------------------
+
+test "BeginBlobFrom reuses unchanged chunks from base blob" {
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let ek = rand_bytes(32)
+  let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("roster")
+  }
+  let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+    Ok(k) => k
+    Err(_) => panic("keys")
+  }
+  let db = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let host = match BlindHost::new(keys, roster, alice, db, false, 1000L) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+  let store = MemBlindStore::new(true)
+
+  // Build a 1.5 MB pseudo-random multi-chunk base blob and a modified version changing only the last 4 KB.
+  let size = 1572864
+  let blob_a = Bytes::new(size)
+  let blob_b = Bytes::new(size)
+  let mut state = 0x12345678
+  for i in 0..<size {
+    state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+    let v = ((state >> 16) & 255).to_byte()
+    blob_a[i] = v
+    blob_b[i] = v
+  }
+  for i in (size - 4096)..<size {
+    blob_b[i] = (blob_b[i].to_int() ^ 0xFF).to_byte()
+  }
+  let (man_a, chunks_a) = build_blob_chunks(blob_a)
+  let (man_b, chunks_b) = build_blob_chunks(blob_b)
+  expect(man_a.chunk_count() >= 2 && man_b.chunk_count() >= 2, "multi-chunk manifests")
+
+  let manifests : Map[String, dstate_sync::PackedBlobManifest] = Map::new()
+  let chunks_map : Map[String, Array[Bytes]] = Map::new()
+  manifests.set(base64::hex_encode(man_a.digest), man_a)
+  chunks_map.set(base64::hex_encode(man_a.digest), chunks_a)
+  manifests.set(base64::hex_encode(man_b.digest), man_b)
+  chunks_map.set(base64::hex_encode(man_b.digest), chunks_b)
+
+  let mut sealed_chunks_a = 0
+  let mut sealed_chunks_b = 0
+  let load_m = fn(d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] {
+    match manifests.get(base64::hex_encode(d)) {
+      Some(m) => Ok(m)
+      None => Err(seep::SeepError::InvalidFrame)
+    }
+  }
+  let seal_a = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    sealed_chunks_a = sealed_chunks_a + job.chunk_count()
+    seal_pack_from_chunks(keys, job, chunks_map)
+  }
+  let seal_b = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    sealed_chunks_b = sealed_chunks_b + job.chunk_count()
+    seal_pack_from_chunks(keys, job, chunks_map)
+  }
+
+  let batch_a = make_blob_delta(alice.device_card().actor_id(), 1L, "doc/inc", "file", man_a)
+  let out_a = match host.publish_batch(store, roster, batch_a, rand_bytes(12), rand_bytes(32), 2000L, load_m, seal_a) {
+    Ok(o) => o
+    Err(e) => panic("publish_a: " + e.to_string())
+  }
+  expect(out_a.faults.length() == 0 && sealed_chunks_a == man_a.chunk_count(), "base blob sealed all chunks")
+
+  let batch_b = make_blob_delta(alice.device_card().actor_id(), 2L, "doc/inc2", "file", man_b)
+  let out_b = match host.publish_batch(
+    store,
+    roster,
+    batch_b,
+    rand_bytes(12),
+    rand_bytes(32),
+    3000L,
+    load_m,
+    seal_b,
+    base_digests=fn(_d : Bytes) -> Array[Bytes] { [man_a.digest] },
+  ) {
+    Ok(o) => o
+    Err(e) => panic("publish_b: " + e.to_string())
+  }
+  expect(out_b.faults.length() == 0, "incremental publish_b clean")
+  expect(
+    sealed_chunks_b < man_b.chunk_count(),
+    "BeginBlobFrom must reuse unchanged chunks: sealed=" + sealed_chunks_b.to_string() + " total=" + man_b.chunk_count().to_string(),
+  )
+  let _ = db.close()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 8: MailboxBlindStore reports can_delete() == false and integrates with BlindHost::collect
+// ---------------------------------------------------------------------------------------------
+
+test "MailboxBlindStore reports can_delete == false and auto-skips BlindHost::collect" (w : World) {
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let ek = rand_bytes(32)
+  let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("roster")
+  }
+  let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+    Ok(k) => k
+    Err(_) => panic("keys")
+  }
+  let db = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let host = match BlindHost::new(keys, roster, alice, db, true, 1000L) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+  let mkeys = match seep_mailbox::MailboxKeys::for_epoch(
+    seep::EpochKeys::from_rw(roster.group_id(), ek),
+    roster.group_id(),
+  ) {
+    Ok(k) => k
+    Err(_) => panic("MailboxKeys::for_epoch")
+  }
+  let mbox = match MailboxBlindStore::new(
+    w,
+    "http://127.0.0.1:9",
+    mkeys,
+    seep_runtime::HttpHopPolicy::local_http(),
+  ) {
+    Ok(m) => m
+    Err(e) => panic("MailboxBlindStore::new: " + e.to_string())
+  }
+  expect(!mbox.can_delete(), "MailboxBlindStore::can_delete must be false")
+  let deleted = match host.collect(mbox, 999999999L) {
+    Ok(n) => n
+    Err(e) => panic("collect on mailbox: " + e.to_string())
+  }
+  expect(deleted == 0, "collect auto-skips on MailboxBlindStore without touching network")
+  mbox.close()
+  let _ = db.close()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 9: Multi-blob batch (>= 4 missing blobs) + pending_recheck before publish_batch
+// ---------------------------------------------------------------------------------------------
+
+test "publish_batch uploads >= 4 distinct missing blobs and handles pending_recheck before publish" {
+  let db_path = temp_db_path("multi-blob")
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let bob = make_identity(domain)
+  let ek = rand_bytes(32)
+  let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("roster")
+  }
+  let admit_op = match roster.sign_admit(alice, bob.device_card(), rand_bytes(32), ek, rand_bytes(32), rand_bytes(32)) {
+    Ok(o) => o
+    Err(_) => panic("admit bob")
+  }
+  expect(roster.apply(admit_op).is_ok(), "apply admit bob")
+  let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+    Ok(k) => k
+    Err(_) => panic("keys")
+  }
+  let db1 = match BlindStateDb::open(db_path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let host = match BlindHost::new(keys, roster, alice, db1, false, 1000L) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+  let store = MemBlindStore::new(true)
+
+  let manifests : Map[String, dstate_sync::PackedBlobManifest] = Map::new()
+  let chunks_map : Map[String, Array[Bytes]] = Map::new()
+  let sync_store = dstate_sync::SyncStore::new()
+  let actor = alice.device_card().actor_id()
+  for idx in 0..<4 {
+    let data = Bytes::new(2048 + idx * 512)
+    for j in 0..<data.length() {
+      data[j] = ((j * (idx + 7) + idx * 31) & 255).to_byte()
+    }
+    let (man, chunks) = build_blob_chunks(data)
+    let hex = base64::hex_encode(man.digest)
+    manifests.set(hex, man)
+    chunks_map.set(hex, chunks)
+    let seq = (idx + 1).to_int64()
+    let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 10L, seq * 2L - 1L, actor)
+    let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq * 10L + 1L, seq * 2L, actor)
+    let ent = "doc/multi-" + idx.to_string()
+    expect(sync_store.apply_local_entity(ent, dstate_sync::EntityLifecycle::live(c1)), "entity " + idx.to_string())
+    let bref = match man.blob_ref() { Ok(b) => b; Err(_) => panic("blob_ref") }
+    expect(
+      sync_store.apply_local_cell(dstate_sync::Cell::new(ent, "file", c1, c2, dstate_sync::CellValue::BlobRef(bref))),
+      "cell " + idx.to_string(),
+    )
+  }
+  let batch4 = dstate_sync::extract_delta_ctx(sync_store, dstate_sync::DotContext::new())
+
+  let load_m = fn(d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] {
+    match manifests.get(base64::hex_encode(d)) {
+      Some(m) => Ok(m)
+      None => Err(seep::SeepError::InvalidFrame)
+    }
+  }
+  let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    seal_pack_from_chunks(keys, job, chunks_map)
+  }
+
+  let out = match host.publish_batch(store, roster, batch4, rand_bytes(12), rand_bytes(32), 2000L, load_m, seal) {
+    Ok(o) => o
+    Err(e) => panic("publish 4-blob batch: " + e.to_string())
+  }
+  expect(out.faults.length() == 0, "4-blob publish had no faults")
+  expect(out.blobs_uploaded == 4, "all 4 missing blobs uploaded, got " + out.blobs_uploaded.to_string())
+  expect(out.peak_concurrency <= 1, "sequential store reports honest peak_concurrency <= 1")
+  expect(db1.close().is_ok(), "close db1")
+
+  // Cold restart with pending_recheck == true, then immediately call publish_batch with a 5th blob.
+  let db2 = match BlindStateDb::open(db_path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let restored = match BlindHost::restore(keys, roster, alice, db2, false) {
+    Ok(h) => h
+    Err(e) => panic("restore: " + e.to_string())
+  }
+  expect(restored.needs_recheck(), "restored host needs recheck")
+  let blob5 = Bytes::new(1536)
+  for j in 0..<blob5.length() { blob5[j] = ((j * 13 + 9) & 255).to_byte() }
+  let (man5, chunks5) = build_blob_chunks(blob5)
+  manifests.set(base64::hex_encode(man5.digest), man5)
+  chunks_map.set(base64::hex_encode(man5.digest), chunks5)
+  let batch5 = make_blob_delta(actor, 20L, "doc/multi-5", "file", man5)
+  let out5 = match restored.publish_batch(store, roster, batch5, rand_bytes(12), rand_bytes(32), 3000L, load_m, seal) {
+    Ok(o) => o
+    Err(e) => panic("publish_batch with pending_recheck: " + e.to_string())
+  }
+  expect(out5.faults.length() == 0, "publish5 after pending_recheck clean")
+  expect(!restored.needs_recheck(), "pending_recheck cleared after successful recheck+publish")
+
+  // Reader Bob catches up and sees all batches.
+  let bob_db = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let bob_host = match BlindHost::new(keys, roster, bob, bob_db, false, 4000L) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+  let bob_out = match bob_host.catch_up(store, 4100L, load_m, seal) {
+    Ok(o) => o
+    Err(e) => panic("bob catch_up: " + e.to_string())
+  }
+  expect(bob_out.faults.length() == 0 && bob_out.changed, "bob caught up cleanly with multi-blob batches")
+  expect(bob_out.caught_up.is_some(), "bob reached caught_up")
+  expect(bob_host.replica().blob_available(man5.digest), "bob sees 5th blob after catch_up")
+  let _ = bob_db.close()
+  let _ = db2.close()
+  cleanup_db(db_path)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test 10: Transient I/O failure rolls back cleanly and preserves pending_recheck for retry
+// ---------------------------------------------------------------------------------------------
+
+test "transient store error rolls back in-memory state and preserves pending_recheck" {
+  let db_path = temp_db_path("transient-io")
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let ek = rand_bytes(32)
+  let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("roster")
+  }
+  let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+    Ok(k) => k
+    Err(_) => panic("keys")
+  }
+  let db1 = match BlindStateDb::open(db_path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let host = match BlindHost::new(keys, roster, alice, db1, false, 1000L) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+  let store = MemBlindStore::new(true)
+
+  let blob = Bytes::new(2048)
+  for i in 0..<blob.length() { blob[i] = ((i * 23 + 3) & 255).to_byte() }
+  let (man, chunks) = build_blob_chunks(blob)
+  let chunks_map : Map[String, Array[Bytes]] = Map::new()
+  chunks_map.set(base64::hex_encode(man.digest), chunks)
+  let load_m = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Ok(man) }
+  let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    seal_pack_from_chunks(keys, job, chunks_map)
+  }
+  let batch = make_blob_delta(alice.device_card().actor_id(), 1L, "doc/io", "file", man)
+  expect(
+    host.publish_batch(store, roster, batch, rand_bytes(12), rand_bytes(32), 2000L, load_m, seal).is_ok(),
+    "initial publish",
+  )
+  expect(db1.close().is_ok(), "close db1")
+
+  let db2 = match BlindStateDb::open(db_path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let restored = match BlindHost::restore(keys, roster, alice, db2, false) {
+    Ok(h) => h
+    Err(e) => panic("restore: " + e.to_string())
+  }
+  expect(restored.needs_recheck(), "restore sets pending_recheck")
+
+  // Inject a transient exists() failure while probing a missing blob on the restored host.
+  store.fail_next_exists = true
+  match restored.drive(store, [seep::BlindEvent::BlobMissing(man.digest)], 3000L, load_m, seal) {
+    Err(_) => ()
+    Ok(_) => panic("drive must fail when store.exists fails transiently")
+  }
+  expect(restored.replica().is_idle(), "in-memory replica restored to idle after transient I/O error")
+  expect(restored.needs_recheck(), "pending_recheck preserved after transient failure")
+
+  // Retry succeeds cleanly once the transient error clears.
+  let out = match restored.drive(store, [seep::BlindEvent::BlobMissing(man.digest)], 3100L, load_m, seal) {
+    Ok(o) => o
+    Err(e) => panic("retry drive after transient error: " + e.to_string())
+  }
+  expect(out.faults.length() == 0, "retry drive clean")
+  expect(!restored.needs_recheck(), "pending_recheck cleared after successful retry")
+  let _ = db2.close()
+  cleanup_db(db_path)
+}

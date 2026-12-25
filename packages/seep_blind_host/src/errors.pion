@@ -1,0 +1,58 @@
+///| Unified error type for `seep_blind_host`.
+
+import "fs_ops"
+import "seep"
+import "seep_mailbox"
+import "seep_runtime"
+import "seep_s3"
+import "seep_webdav"
+import "sqlite"
+
+///| Error returned by passive-storage host operations.
+#derive(Eq)
+pub enum BlindHostError {
+  Runtime(seep_runtime::RuntimeError)
+  Seep(seep::SeepError)
+  S3(seep_s3::S3Error)
+  WebDav(seep_webdav::WebDavError)
+  Mailbox(seep_mailbox::MailboxError)
+  Sqlite(String)
+  Fs(fs_ops::FsError)
+  InvalidConfig(String)
+  InvalidState(String)
+  WriteBlocked(String)
+}
+
+///| Convert `BlindHostError` to a human-readable string.
+pub fn BlindHostError::to_string(self : BlindHostError) -> String {
+  match self {
+    Runtime(e) => "runtime error: " + e.to_string()
+    Seep(e) => "seep protocol error: " + e.to_string()
+    S3(e) => "s3 error: " + e.to_string()
+    WebDav(e) => "webdav error: " + e.to_string()
+    Mailbox(e) => "mailbox error: " + mailbox_error_to_string(e)
+    Sqlite(msg) => "sqlite error: " + msg
+    Fs(e) => "fs error: " + e.message()
+    InvalidConfig(msg) => "invalid config: " + msg
+    InvalidState(msg) => "invalid state: " + msg
+    WriteBlocked(msg) => "write blocked: " + msg
+  }
+}
+
+fn mailbox_error_to_string(e : seep_mailbox::MailboxError) -> String {
+  match e {
+    seep_mailbox::MailboxError::InvalidConfig => "invalid config"
+    seep_mailbox::MailboxError::InvalidRequest => "invalid request"
+    seep_mailbox::MailboxError::InvalidResponse => "invalid response"
+    seep_mailbox::MailboxError::ReadOnly => "read-only"
+    seep_mailbox::MailboxError::Forbidden => "forbidden"
+    seep_mailbox::MailboxError::TooLarge => "too large"
+    seep_mailbox::MailboxError::RateLimited => "rate limited"
+    seep_mailbox::MailboxError::StorageFull => "storage full"
+    seep_mailbox::MailboxError::UnexpectedStatus(code) => "unexpected status " + code.to_string()
+  }
+}
+
+fn sqlite_err(e : sqlite::SqliteError) -> BlindHostError {
+  BlindHostError::Sqlite(e.message)
+}

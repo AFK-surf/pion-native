@@ -8,6 +8,7 @@
 ///| - Reconnect backoff with desktop and mobile idle keep-alive profiles.
 ///| - Explicit `WantBlob` / `ForgetBlob` driven by `PersistDelta` host refcounts + `DurableAck`.
 import "base64"
+import "crypto_accel"
 import "dstate_sync"
 import "netaddr"
 import "quic"
@@ -993,15 +994,23 @@ fn SeepNode::process_engine_effects(
           }
         }
       }
-      seep::SeepEffect::ReadChunk(token, req, offset, max_len) => {
+      seep::SeepEffect::ReadChunk(token, req, offset, max_len, expected_hash) => {
         let bytes = match self.store.read_chunk(gs.group_id, req.digest, req.index, offset, max_len) {
-          Ok(Some(b)) => {
+          Ok(Some(b)) =>
+          if crypto_accel::blake3(b) == expected_hash {
             gs.chunks_read = gs.chunks_read + 1
             b
+          } else {
+            Bytes::new(0)
           }
           _ => Bytes::new(0)
         }
         for more in gs.engine.step(seep::SeepEvent::ChunkRead(token, bytes), now_ms) {
+          queue.push(more)
+        }
+      }
+      seep::SeepEffect::ResolveLocalChunks(token, _) => {
+        for more in gs.engine.step(seep::SeepEvent::LocalChunksResolved(token, Bytes::new(0)), now_ms) {
           queue.push(more)
         }
       }

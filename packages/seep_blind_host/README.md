@@ -1,0 +1,22 @@
+# seep_blind_host
+
+Native passive-storage host for [Seep](https://github.com/AFK-surf/pion-packages/tree/main/packages/seep).
+
+## Overview
+
+`seep_blind_host` bridges `seep::BlindReplica` and `seep::BlindCollector` to real passive-storage backends and durable local SQLite state:
+
+- **Storage adapters (`seep::BlindStore`)**:
+  - `S3BlindStore`: AWS SigV4 over `seep_runtime::HttpHop`, `HEAD` existence checks, `Range` reads, clock-skew recovery, and streaming `put_stream` / `get_stream`.
+  - `WebDavBlindStore`: `PROPFIND Depth: 0` existence checks, atomic `PUT temp` + `MOVE` (`Overwrite: F`), recursive listing, `Range` reads, and streaming `put_stream` / `get_stream`.
+  - `MailboxBlindStore`: Relay `/v1/mailbox/` adapter over `seep_mailbox::MailboxStore` (`can_delete() == false`, automatically disabling client-side garbage collection).
+- **Durable SQLite row persistence (`BlindStateDb`)**:
+  - Persists `BlindReplica::take_changes()` and `BlindCollector::take_changes()` atomically in a single transaction before executing network effects.
+  - Isolates rows by `epoch_id` (`PRIMARY KEY (epoch_id, row_key)`) and atomically clears previous-epoch rows during `BlindHost::rotate` so cold `BlindHost::restore` never mixes MAC rows across epochs.
+  - Maintains a monotonic elapsed clock across restarts.
+- **Host driver (`BlindHost`)**:
+  - Bounded request concurrency (`BlindHostConfig::max_concurrent_requests`, default 4, range `1..=16`) plus `execute_bounded_http_gets`.
+  - Incremental `DeltaBatch` publishing (`publish_batch`) with `needs_epoch()` write-blocking guard and `BeginBlobFrom` incremental pack reuse.
+  - Automatic `BlindEvent::Recheck` scheduling on cold `BlindHost::restore`.
+  - Two-step garbage collection (`collect`) with automatic skip for non-deletable backends.
+  - Retired `g/` layout cleanup (`clean_retired_layout`) that leaves `v4/`, `o/`, and unrelated objects untouched.

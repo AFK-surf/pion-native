@@ -117,12 +117,35 @@ pub struct HttpTrafficStats {
   pub retry_count : Int64
 }
 
-struct HttpAttemptTraffic {
-  status : Int
-  body_sent_bytes : Int64
-  body_received_bytes : Int64
-  is_retry : Bool
+///| Per-attempt HTTP body traffic metrics.
+pub struct HttpAttemptTraffic {
+  pub status : Int
+  pub body_sent_bytes : Int64
+  pub body_received_bytes : Int64
+  pub is_retry : Bool
 }
+
+///| Inbound HTTP/1.1 streaming response metadata (body delivered via callback).
+pub struct HttpHopStreamResponse {
+  pub status : Int
+  pub headers : Array[(String, String)]
+  pub body_bytes : Int64
+}
+
+///| ASCII case-insensitive lookup of the first matching response header.
+pub fn HttpHopStreamResponse::header(self : HttpHopStreamResponse, name : String) -> Option[String] {
+  let mut i = 0
+  while i < self.headers.length() {
+    let (k, v) = self.headers[i]
+    if ascii_eq_icase(k, name) {
+      return Some(v)
+    }
+    i = i + 1
+  }
+  None
+}
+
+let http_stream_chunk_bytes : Int = 65536
 
 struct HttpTrafficCounters {
   mut body_sent_bytes : Int64
@@ -822,16 +845,19 @@ fn contains_crlf(s : String) -> Bool {
   false
 }
 
-fn build_http11_request_bytes(
+fn build_http11_head_bytes(
   method : String,
   target : ParsedTarget,
   headers : Array[(String, String)],
-  body : Bytes,
-) -> Result[(Bytes, Int), RuntimeError] {
-  if contains_crlf(method) || contains_crlf(target.request_target) {
+  body_len : Int64,
+) -> Result[Bytes, RuntimeError] {
+  if contains_crlf(method) || contains_crlf(target.request_target) || contains_crlf(target.host_header) {
     return Err(RuntimeError::InvalidConfig("CRLF injection in request line"))
   }
-  let sb = StringBuilder::with_capacity(256 + body.length())
+  if body_len < 0L {
+    return Err(RuntimeError::InvalidConfig("negative request body length"))
+  }
+  let sb = StringBuilder::with_capacity(256)
   sb.write_string(method)
   sb.write_byte(b' ')
   sb.write_string(target.request_target)
@@ -866,19 +892,105 @@ fn build_http11_request_bytes(
   if !has_conn {
     sb.write_string("Connection: keep-alive\r\n")
   }
-  if !has_cl && (body.length() > 0 || method == "PUT" || method == "POST" || method == "PROPFIND") {
+  if !has_cl && (body_len > 0L || method == "PUT" || method == "POST" || method == "PROPFIND") {
     sb.write_string("Content-Length: ")
-    sb.write_string(body.length().to_string())
+    sb.write_string(body_len.to_string())
     sb.write_string("\r\n")
   }
   sb.write_string("\r\n")
-  let head_bytes = sb.to_string().to_bytes()
-  let head_len = head_bytes.length()
-  if body.length() == 0 {
-    Ok((head_bytes, head_len))
-  } else {
-    Ok((head_bytes.concat(body), head_len))
+  Ok(sb.to_string().to_bytes())
+}
+
+fn write_head_and_body_counted(
+  w : World,
+  conn : TransportConn,
+  head : Bytes,
+  body : Bytes,
+  write_timeout_ms : Int,
+) -> (Result[Unit, RuntimeError], Int, Int64) {
+  let (hres, hwritten) = write_all_transport_counted(w, conn, head, write_timeout_ms)
+  match hres {
+    Err(e) => return (Err(e), hwritten, 0L)
+    Ok(_) => ()
   }
+  if body.length() == 0 {
+    return (Ok(()), hwritten, 0L)
+  }
+  let mut off = 0
+  let mut total_body = 0L
+  while off < body.length() {
+    let end = if off + http_stream_chunk_bytes < body.length() {
+      off + http_stream_chunk_bytes
+    } else {
+      body.length()
+    }
+    let slice = if off == 0 && end == body.length() { body } else { body.slice(off, end) }
+    let (bres, bwritten) = write_all_transport_counted(w, conn, slice, write_timeout_ms)
+    total_body = total_body + bwritten.to_int64()
+    match bres {
+      Err(e) => return (Err(e), hwritten + total_body.to_int(), total_body)
+      Ok(_) => ()
+    }
+    off = end
+  }
+  (Ok(()), hwritten + total_body.to_int(), total_body)
+}
+
+fn write_head_and_stream_counted(
+  w : World,
+  conn : TransportConn,
+  head : Bytes,
+  body_len : Int64,
+  read_body : () -> Result[Option[Bytes], RuntimeError],
+  write_timeout_ms : Int,
+) -> (Result[Unit, RuntimeError], Int, Int64) {
+  let (hres, hwritten) = write_all_transport_counted(w, conn, head, write_timeout_ms)
+  match hres {
+    Err(e) => return (Err(e), hwritten, 0L)
+    Ok(_) => ()
+  }
+  let mut total_body = 0L
+  while true {
+    let chunk = match read_body() {
+      Ok(Some(b)) => b
+      Ok(None) => break
+      Err(e) => return (Err(e), hwritten + total_body.to_int(), total_body)
+    }
+    if chunk.length() == 0 {
+      continue
+    }
+    if total_body + chunk.length().to_int64() > body_len {
+      return (
+        Err(RuntimeError::Http("streaming request body exceeded Content-Length")),
+        hwritten + total_body.to_int(),
+        total_body,
+      )
+    }
+    let mut off = 0
+    while off < chunk.length() {
+      let end = if off + http_stream_chunk_bytes < chunk.length() {
+        off + http_stream_chunk_bytes
+      } else {
+        chunk.length()
+      }
+      let slice = if off == 0 && end == chunk.length() { chunk } else { chunk.slice(off, end) }
+      let (bres, bwritten) = write_all_transport_counted(w, conn, slice, write_timeout_ms)
+      total_body = total_body + bwritten.to_int64()
+      match bres {
+        Err(e) => return (Err(e), hwritten + total_body.to_int(), total_body)
+        Ok(_) => ()
+      }
+      off = end
+    }
+  }
+  if total_body != body_len {
+    return (
+      Err(RuntimeError::Http("streaming request body shorter than Content-Length")),
+      hwritten + total_body.to_int(),
+      total_body,
+    )
+  }
+  (Ok(()), hwritten + total_body.to_int(), total_body)
 }
 
 fn write_all_transport_counted(
@@ -1448,7 +1560,7 @@ fn HttpHop::send_once(
   is_retry : Bool,
   attempts : Array[HttpAttemptTraffic],
 ) -> Result[HttpHopResponse, RuntimeError] {
-  let (wire, head_len) = build_http11_request_bytes(method, target, headers, body)?
+  let head = build_http11_head_bytes(method, target, headers, body.length().to_int64())?
   let mut reused = false
   let pc = match self.pool.get(target.pool_key) {
     Some(existing) => {
@@ -1458,8 +1570,13 @@ fn HttpHop::send_once(
     }
     None => self.open_connection(w, target)?
   }
-  let (write_res, written_wire) = write_all_transport_counted(w, pc.conn, wire, self.policy.write_timeout_ms)
-  let body_sent = if written_wire > head_len { (written_wire - head_len).to_int64() } else { 0L }
+  let (write_res, written_wire, body_sent) = write_head_and_body_counted(
+    w,
+    pc.conn,
+    head,
+    body,
+    self.policy.write_timeout_ms,
+  )
   let (res, parsed_status, body_recv) = match write_res {
     Ok(_) => read_http11_response_counted(w, pc, method, self.policy)
     Err(e) => (Err(e), 0, 0L)
@@ -1478,17 +1595,19 @@ fn HttpHop::send_once(
     Err(err) => {
       close_transport(w, pc.conn)
       if reused && is_safe_keepalive_retry_method(method) {
-        // Dead pooled connection that failed before any wire byte was written or any body byte
-        // was received does not count as a wire request or retry attempt.
         let stale_zero_io = written_wire == 0 && body_recv == 0L
         if !stale_zero_io {
           self.record_attempt(attempts, parsed_status, body_sent, body_recv, is_retry)
         }
         let next_is_retry = if stale_zero_io { is_retry } else { true }
-        // Stale pooled Keep-Alive connection on a safe/idempotent method: reconnect once.
         let fresh = self.open_connection(w, target)?
-        let (write_res2, written_wire2) = write_all_transport_counted(w, fresh.conn, wire, self.policy.write_timeout_ms)
-        let body_sent2 = if written_wire2 > head_len { (written_wire2 - head_len).to_int64() } else { 0L }
+        let (write_res2, _written_wire2, body_sent2) = write_head_and_body_counted(
+          w,
+          fresh.conn,
+          head,
+          body,
+          self.policy.write_timeout_ms,
+        )
         let (res2, parsed_status2, body_recv2) = match write_res2 {
           Ok(_) => read_http11_response_counted(w, fresh, method, self.policy)
           Err(e) => (Err(e), 0, 0L)
@@ -1516,6 +1635,355 @@ fn HttpHop::send_once(
       }
     }
   }
+}
+
+fn read_http11_response_stream_counted(
+  w : World,
+  pc : PooledConn,
+  method : String,
+  policy : HttpHopPolicy,
+  on_chunk : (Bytes) -> Result[Unit, RuntimeError],
+) -> (Result[(HttpHopStreamResponse, Bool), RuntimeError], Int, Int64) {
+  let mut buf = pc.leftover
+  pc.leftover = Bytes::new(0)
+  let mut interim_count = 0
+  while true {
+    let mut header_end = -1
+    while true {
+      header_end = find_header_end(buf)
+      if header_end >= 0 {
+        break
+      }
+      if buf.length() > 65536 {
+        return (Err(RuntimeError::Http("response headers exceeded 64 KiB")), 0, 0L)
+      }
+      match read_chunk_transport(w, pc.conn, 16384, policy.read_timeout_ms) {
+        Err(e) => return (Err(e), 0, 0L)
+        Ok(None) => return (Err(RuntimeError::Http("unexpected EOF while reading response headers")), 0, 0L)
+        Ok(Some(chunk)) => buf = buf.concat(chunk)
+      }
+    }
+    let header_bytes = buf.slice(0, header_end - 4)
+    let mut rem = buf.slice(header_end, buf.length())
+    let parsed = match http::parse_response_head(bytes_to_raw_string(header_bytes)) {
+      Ok(p) => p
+      Err(_) => return (Err(RuntimeError::Http("malformed HTTP/1.1 response head")), 0, 0L)
+    }
+    if parsed.status >= 100 && parsed.status < 200 && parsed.status != 101 {
+      interim_count = interim_count + 1
+      if interim_count > 8 {
+        return (Err(RuntimeError::Http("too many 1xx interim responses")), parsed.status, 0L)
+      }
+      buf = rem
+      continue
+    }
+    let headers : Array[(String, String)] = []
+    let mut is_chunked = false
+    let mut content_length : Option[Int64] = None
+    let mut conn_close = false
+    let mut i = 0
+    while i < parsed.names.length() {
+      let k = parsed.names[i]
+      let v = parsed.values[i]
+      headers.push((k, v))
+      if ascii_eq_icase(k, "transfer-encoding") {
+        if ascii_lower(v).contains("chunked") {
+          is_chunked = true
+        }
+      } else if ascii_eq_icase(k, "content-length") {
+        match parse_nonneg_i64(v) {
+          Some(n) => content_length = Some(n)
+          None => return (Err(RuntimeError::Http("invalid Content-Length")), parsed.status, 0L)
+        }
+      } else if ascii_eq_icase(k, "connection") {
+        if ascii_lower(v).contains("close") {
+          conn_close = true
+        }
+      }
+      i = i + 1
+    }
+    if parsed.version == "HTTP/1.0" {
+      conn_close = true
+    }
+    if method == "HEAD" || parsed.status == 101 || parsed.status == 204 || parsed.status == 304 {
+      pc.leftover = rem
+      return (
+        Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: 0L }, !conn_close)),
+        parsed.status,
+        0L,
+      )
+    }
+    let deliver = parsed.status >= 200 && parsed.status < 300
+    if is_chunked {
+      let dec = http::chunked_decoder_new()
+      let mut total = 0L
+      let mut done = false
+      while !done {
+        if rem.length() > 0 {
+          let out = StringBuilder::with_capacity(if rem.length() < 65536 { rem.length() } else { 65536 })
+          let s = bytes_to_raw_string(rem)
+          let (rc, consumed) = http::chunked_decoder_feed(dec, s, 0, out)
+          if rc < 0 {
+            return (Err(RuntimeError::Http("malformed chunked response body")), parsed.status, total)
+          }
+          if out.length() > 0 {
+            let piece = out.to_string().to_bytes()
+            total = total + piece.length().to_int64()
+            if total > policy.max_response_bytes {
+              return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, total)
+            }
+            if deliver {
+              match on_chunk(piece) {
+                Ok(_) => ()
+                Err(e) => return (Err(e), parsed.status, total)
+              }
+            }
+          }
+          rem = if consumed >= rem.length() { Bytes::new(0) } else { rem.slice(consumed, rem.length()) }
+          if rc == 1 {
+            done = true
+            break
+          }
+        }
+        if !done {
+          match read_chunk_transport(w, pc.conn, 32768, policy.read_timeout_ms) {
+            Err(e) => return (Err(e), parsed.status, total)
+            Ok(None) => return (Err(RuntimeError::Http("unexpected EOF in chunked body")), parsed.status, total)
+            Ok(Some(chunk)) => rem = rem.concat(chunk)
+          }
+        }
+      }
+      pc.leftover = rem
+      return (
+        Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: total }, !conn_close)),
+        parsed.status,
+        total,
+      )
+    }
+    match content_length {
+      Some(cl) => {
+        if cl > policy.max_response_bytes {
+          let pre_read = if rem.length().to_int64() < cl { rem.length().to_int64() } else { cl }
+          return (Err(RuntimeError::Http("Content-Length exceeded max_response_bytes")), parsed.status, pre_read)
+        }
+        let mut have = 0L
+        if rem.length() > 0 {
+          if rem.length().to_int64() >= cl {
+            let take = cl.to_int()
+            let piece = rem.slice(0, take)
+            pc.leftover = rem.slice(take, rem.length())
+            if deliver && piece.length() > 0 {
+              match on_chunk(piece) {
+                Ok(_) => ()
+                Err(e) => return (Err(e), parsed.status, cl)
+              }
+            }
+            return (
+              Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: cl }, !conn_close)),
+              parsed.status,
+              cl,
+            )
+          } else {
+            have = rem.length().to_int64()
+            if deliver {
+              match on_chunk(rem) {
+                Ok(_) => ()
+                Err(e) => return (Err(e), parsed.status, have)
+              }
+            }
+          }
+        }
+        while have < cl {
+          let left = cl - have
+          let to_read = if left < 65536L { left.to_int() } else { 65536 }
+          match read_chunk_transport(w, pc.conn, to_read, policy.read_timeout_ms) {
+            Err(e) => return (Err(e), parsed.status, have)
+            Ok(None) => return (Err(RuntimeError::Http("truncated response body")), parsed.status, have)
+            Ok(Some(chunk)) =>
+            if have + chunk.length().to_int64() <= cl {
+              have = have + chunk.length().to_int64()
+              if deliver {
+                match on_chunk(chunk) {
+                  Ok(_) => ()
+                  Err(e) => return (Err(e), parsed.status, have)
+                }
+              }
+            } else {
+              let take = (cl - have).to_int()
+              let piece = chunk.slice(0, take)
+              pc.leftover = chunk.slice(take, chunk.length())
+              have = cl
+              if deliver {
+                match on_chunk(piece) {
+                  Ok(_) => ()
+                  Err(e) => return (Err(e), parsed.status, have)
+                }
+              }
+            }
+          }
+        }
+        return (
+          Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: cl }, !conn_close)),
+          parsed.status,
+          cl,
+        )
+      }
+      None => {
+        let mut have = 0L
+        if rem.length() > 0 {
+          have = rem.length().to_int64()
+          if have > policy.max_response_bytes {
+            return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, have)
+          }
+          if deliver {
+            match on_chunk(rem) {
+              Ok(_) => ()
+              Err(e) => return (Err(e), parsed.status, have)
+            }
+          }
+        }
+        while true {
+          match read_chunk_transport(w, pc.conn, 32768, policy.read_timeout_ms) {
+            Err(e) => return (Err(e), parsed.status, have)
+            Ok(None) => break
+            Ok(Some(chunk)) => {
+              have = have + chunk.length().to_int64()
+              if have > policy.max_response_bytes {
+                return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, have)
+              }
+              if deliver {
+                match on_chunk(chunk) {
+                  Ok(_) => ()
+                  Err(e) => return (Err(e), parsed.status, have)
+                }
+              }
+            }
+          }
+        }
+        return (
+          Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: have }, false)),
+          parsed.status,
+          have,
+        )
+      }
+    }
+  }
+  (Err(RuntimeError::Http("unreachable")), 0, 0L)
+}
+
+///| Execute a streaming HTTP request/response without buffering full bodies in memory.
+///| `read_body` streams request body slices totaling `body_len` bytes; `on_chunk` receives
+///| response body slices incrementally under `policy.max_response_bytes`.
+pub fn HttpHop::send_stream_with_attempts(
+  self : HttpHop,
+  w : World,
+  method : String,
+  url_str : String,
+  headers : Array[(String, String)],
+  body_len : Int64,
+  read_body : () -> Result[Option[Bytes], RuntimeError],
+  on_chunk : (Bytes) -> Result[Unit, RuntimeError],
+) -> (Result[HttpHopStreamResponse, RuntimeError], Array[HttpAttemptTraffic]) {
+  let attempts : Array[HttpAttemptTraffic] = []
+  let target = match parse_and_check_target(url_str, self.policy, self.resolver) {
+    Ok(t) => t
+    Err(e) => return (Err(e), attempts)
+  }
+  let head = match build_http11_head_bytes(method, target, headers, body_len) {
+    Ok(h) => h
+    Err(e) => return (Err(e), attempts)
+  }
+  let mut reused = false
+  let pc = match self.pool.get(target.pool_key) {
+    Some(existing) => {
+      self.pool.remove(target.pool_key)
+      reused = true
+      existing
+    }
+    None =>
+    match self.open_connection(w, target) {
+      Ok(c) => c
+      Err(e) => return (Err(e), attempts)
+    }
+  }
+  let (write_res, written_wire, body_sent) = write_head_and_stream_counted(
+    w,
+    pc.conn,
+    head,
+    body_len,
+    read_body,
+    self.policy.write_timeout_ms,
+  )
+  let (res, parsed_status, body_recv) = match write_res {
+    Ok(_) => read_http11_response_stream_counted(w, pc, method, self.policy, on_chunk)
+    Err(e) => (Err(e), 0, 0L)
+  }
+  match res {
+    Ok((resp, keep_alive)) => {
+      self.requests_sent = self.requests_sent + 1
+      self.record_attempt(attempts, resp.status, body_sent, body_recv, false)
+      if keep_alive {
+        self.pool.set(target.pool_key, pc)
+      } else {
+        close_transport(w, pc.conn)
+      }
+      (Ok(resp), attempts)
+    }
+    Err(err) => {
+      close_transport(w, pc.conn)
+      if reused && written_wire == 0 && body_recv == 0L && body_len == 0L && is_safe_keepalive_retry_method(method) {
+        let fresh = match self.open_connection(w, target) {
+          Ok(c) => c
+          Err(e) => return (Err(e), attempts)
+        }
+        let (write_res2, _w2, body_sent2) = write_head_and_body_counted(
+          w,
+          fresh.conn,
+          head,
+          Bytes::new(0),
+          self.policy.write_timeout_ms,
+        )
+        let (res2, parsed_status2, body_recv2) = match write_res2 {
+          Ok(_) => read_http11_response_stream_counted(w, fresh, method, self.policy, on_chunk)
+          Err(e) => (Err(e), 0, 0L)
+        }
+        match res2 {
+          Ok((resp, keep_alive)) => {
+            self.requests_sent = self.requests_sent + 1
+            self.record_attempt(attempts, resp.status, body_sent2, body_recv2, false)
+            if keep_alive {
+              self.pool.set(target.pool_key, fresh)
+            } else {
+              close_transport(w, fresh.conn)
+            }
+            return (Ok(resp), attempts)
+          }
+          Err(err2) => {
+            self.record_attempt(attempts, parsed_status2, body_sent2, body_recv2, false)
+            close_transport(w, fresh.conn)
+            return (Err(err2), attempts)
+          }
+        }
+      }
+      self.record_attempt(attempts, parsed_status, body_sent, body_recv, false)
+      (Err(err), attempts)
+    }
+  }
+}
+
+///| Execute a streaming HTTP request/response without buffering full bodies in memory.
+pub fn HttpHop::send_stream(
+  self : HttpHop,
+  w : World,
+  method : String,
+  url_str : String,
+  headers : Array[(String, String)],
+  body_len : Int64,
+  read_body : () -> Result[Option[Bytes], RuntimeError],
+  on_chunk : (Bytes) -> Result[Unit, RuntimeError],
+) -> Result[HttpHopStreamResponse, RuntimeError] {
+  let (res, _) = self.send_stream_with_attempts(w, method, url_str, headers, body_len, read_body, on_chunk)
+  res
 }
 
 fn strip_auth_headers(headers : Array[(String, String)]) -> Array[(String, String)] {
@@ -1576,7 +2044,7 @@ fn backoff_ms(attempt : Int, max_delay : Int64) -> Int64 {
   if base > max_delay { max_delay } else { base }
 }
 
-fn HttpHop::send_with_attempts(
+pub fn HttpHop::send_with_attempts(
   self : HttpHop,
   w : World,
   req : HttpHopRequest,

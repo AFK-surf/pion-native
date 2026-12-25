@@ -1,3 +1,4 @@
+import "crypto"
 import "dstate_sync"
 import "fs_ops"
 import "seep"
@@ -279,9 +280,13 @@ fn Host::drain(
           append_effects(queue, self.engine.step(seep::SeepEvent::DurableAck(token, true), self.now))
         }
         PersistChunk(token, chunk, offset, data) => writes.push(ChunkWrite::{token, chunk, offset, data})
-        ReadChunk(token, chunk, offset, count) => {
-          let bytes = self.read_chunk(chunk, offset, count)?
+        ReadChunk(token, chunk, offset, count, expected_hash) => {
+          let raw = self.read_chunk(chunk, offset, count)?
+          let bytes = if raw.length() > 0 && crypto::blake3(raw) == expected_hash { raw } else { Bytes::new(0) }
           append_effects(queue, self.engine.step(seep::SeepEvent::ChunkRead(token, bytes), self.now))
+        }
+        ResolveLocalChunks(token, _) => {
+          append_effects(queue, self.engine.step(seep::SeepEvent::LocalChunksResolved(token, Bytes::new(0)), self.now))
         }
         LoadBlob(digest) => {
           let reply = self.load_blob(digest)?

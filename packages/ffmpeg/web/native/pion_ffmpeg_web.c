@@ -325,6 +325,16 @@ typedef struct copied {
     smart_audio_t smart;
 } copied_t;
 
+// An image that lies on the pictures of the output for a while, made ready to be laid on yuv420p: of each pixel, and of
+// the colours of each four, how much of what is below stays, and what comes on top of that, times 255.
+typedef struct overlay {
+    int64_t from_us, until_us; // in the output
+    int x, y, width, height;   // all even
+    uint8_t *stays[2];         // of the light and of the colours
+    uint16_t *adds[3];
+    struct overlay *next; // lies on this one
+} overlay_t;
+
 typedef struct job {
     reader_t *r;
     writer_t *w;
@@ -369,6 +379,7 @@ typedef struct job {
     AVFrame *before;            // what may be on screen where the part begins, see push_video
     AVFrame *late;              // a picture that is left out if the next one is due as well, see offer_video
     int64_t late_pts, late_dur;
+    overlay_t *overlays;        // the lowest one first
     int64_t late_us;            // what begins by then in the output is late; INT64_MIN: nothing
     int64_t left_us;            // where the next one begins after one that was left out, or 0
     int skip;                   // the pictures up to the next key packet are not decoded
@@ -454,6 +465,11 @@ static void job_free(job_t *j) {
         av_packet_free(&j->copy.undated[i]);
     }
     smart_free(&j->copy.smart);
+    while (j->overlays != NULL) {
+        overlay_t *o = j->overlays;
+        j->overlays = o->next;
+        free(o); // and what it points to
+    }
     free(j->parts);
     free(j->texts);
     free(j->inputs);
@@ -580,11 +596,55 @@ static void moved(job_t *j, int64_t frames, AVRational tick) {
     }
 }
 
+// `below` with what lies on it. The sum, at most 65535, is divided by 255 and rounded without a division.
+static void lay_row(uint8_t *below, const uint8_t *stays, const uint16_t *adds, int n) {
+    for (int i = 0; i < n; i++) {
+        const uint16_t v = (uint16_t)(below[i] * stays[i] + adds[i] + 128);
+        below[i] = (uint8_t)((uint16_t)(v + (v >> 8)) >> 8);
+    }
+}
+
+// The next picture of the output into `j->out`, as `chain_pull` says, with the overlays that are seen at its time.
+static int pull_video(job_t *j) {
+    AVFrame *f = j->out;
+    int rc = chain_pull(&j->video, f);
+    if (rc != 1 || j->overlays == NULL) {
+        return rc;
+    }
+    const int64_t us = av_rescale_q(f->pts, av_buffersink_get_time_base(j->video.sink), US);
+    int is_mine = 0; // a picture that is shown again shares its memory with the one before
+    for (const overlay_t *o = j->overlays; o != NULL; o = o->next) {
+        if (us < o->from_us || us >= o->until_us) {
+            continue;
+        }
+        if (f->format != AV_PIX_FMT_YUV420P || o->x + o->width > f->width || o->y + o->height > f->height) {
+            return PION_FFMPEG_E_BAD_ARG; // the filters do not end in the pictures of the output
+        }
+        if (!is_mine) {
+            rc = av_frame_make_writable(f);
+            if (rc < 0) {
+                return rc;
+            }
+            is_mine = 1;
+        }
+        for (int plane = 0; plane < 3; plane++) {
+            const int half = plane > 0;
+            const int w = o->width >> half, h = o->height >> half;
+            for (int y = 0; y < h; y++) {
+                const size_t at = (size_t)y * (size_t)w;
+                lay_row(f->data[plane] + (ptrdiff_t)((o->y >> half) + y) * f->linesize[plane] + (o->x >> half), o->stays[half] + at,
+                        o->adds[plane] + at, w);
+            }
+        }
+    }
+    return 1;
+}
+
 // Encodes what the video filters give, when FFmpeg is the encoder.
 static int drain_video(job_t *j) {
     encoder_t *e = &j->w->video;
     while (!j->encode && j->video_index >= 0) {
-        int rc = chain_pull(&j->video, j->out);
+        int rc = pull_video(j);
         if (rc <= 0) {
             return rc == AVERROR_EOF ? 0 : rc;
         }
@@ -3469,13 +3529,72 @@ int32_t pion_ffmpeg_web_job_push_end(int64_t h) {
     return leave(s, rc < 0 ? rc : 0);
 }
 
+int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t width, int32_t height, int32_t x, int32_t y,
+                                    int64_t from_us, int64_t until_us) {
+    ENTER_JOB(j)
+    const AVCodecParameters *out = j->preview || j->copy.mode != 0 || j->video_index < 0 ? NULL : j->w->fmt->streams[0]->codecpar;
+    if (rgba == NULL || width <= 0 || height <= 0 || x < 0 || y < 0 || out == NULL || (int64_t)x + width > out->width ||
+        (int64_t)y + height > out->height || from_us < 0 || until_us <= from_us) {
+        return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    // Colours belong to four pixels, so the image gets an empty line where it begins or ends between them.
+    const int left = x & 1, top = y & 1;
+    const size_t w = (size_t)(left + width + 1) & ~(size_t)1, tall = (size_t)(top + height + 1) & ~(size_t)1;
+    const size_t n = w * tall;
+    overlay_t *o = calloc(1, sizeof(*o) + n * 2 + n / 4 * 2 * 2 + n + n / 4);
+    if (o == NULL) {
+        return leave(s, PION_FFMPEG_E_NOMEM);
+    }
+    *o = (overlay_t){.from_us = from_us, .until_us = until_us, .x = x - left, .y = y - top, .width = (int)w, .height = (int)tall};
+    o->adds[0] = (uint16_t *)(o + 1);
+    o->adds[1] = o->adds[0] + n;
+    o->adds[2] = o->adds[1] + n / 4;
+    o->stays[0] = (uint8_t *)(o->adds[2] + n / 4);
+    o->stays[1] = o->stays[0] + n;
+    // Light and colours in studio range, in the matrix of the output.
+    const AVLumaCoefficients *of = av_csp_luma_coeffs_from_avcsp(j->bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M);
+    const double kr = av_q2d(of->cr), kg = av_q2d(of->cg), kb = av_q2d(of->cb);
+    memset(o->stays[0], 255, n);
+    for (size_t row = 0; row < tall; row += 2) {
+        for (size_t col = 0; col < w; col += 2) {
+            int alpha = 0;
+            double u = 0, v = 0; // of the four, each times its alpha
+            for (size_t i = 0; i < 4; i++) {
+                const size_t to_x = col + (i & 1), to_y = row + (i >> 1);
+                if (to_x < (size_t)left || to_y < (size_t)top || to_x >= (size_t)(left + width) || to_y >= (size_t)(top + height)) {
+                    continue;
+                }
+                const uint8_t *p = rgba + ((to_y - (size_t)top) * (size_t)width + to_x - (size_t)left) * 4;
+                const double light = kr * p[0] + kg * p[1] + kb * p[2];
+                o->stays[0][to_y * w + to_x] = (uint8_t)(255 - p[3]);
+                o->adds[0][to_y * w + to_x] = (uint16_t)lrint((16 + light * 219 / 255) * p[3]);
+                alpha += p[3];
+                u += (128 + (p[2] - light) / (2 * (1 - kb)) * 224 / 255) * p[3];
+                v += (128 + (p[0] - light) / (2 * (1 - kr)) * 224 / 255) * p[3];
+            }
+            const size_t to = row / 2 * (w / 2) + col / 2;
+            const int mean = (alpha + 2) / 4;
+            o->stays[1][to] = (uint8_t)(255 - mean);
+            // As much as goes away comes back, else what is below would get a tint.
+            o->adds[1][to] = (uint16_t)(alpha == 0 ? 0 : lrint(u / alpha * mean));
+            o->adds[2][to] = (uint16_t)(alpha == 0 ? 0 : lrint(v / alpha * mean));
+        }
+    }
+    overlay_t **last = &j->overlays;
+    while (*last != NULL) {
+        last = &(*last)->next;
+    }
+    *last = o;
+    return leave(s, 0);
+}
+
 int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t *info) {
     if (info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     ENTER_JOB(j)
     av_frame_unref(j->out);
-    int rc = j->encode ? chain_pull(&j->video, j->out) : PION_FFMPEG_E_BAD_ARG;
+    int rc = j->encode ? pull_video(j) : PION_FFMPEG_E_BAD_ARG;
     if (rc == 1) {
         for (int i = 0; i < 3; i++) {
             info[i * 2] = (int64_t)(uintptr_t)j->out->data[i];

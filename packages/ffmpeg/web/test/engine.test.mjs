@@ -191,6 +191,16 @@ async function enginePage(chrome) {
       });
     };
     window.opened = (sounds, by) => Promise.all(sounds.map(async ({ name, ...sound }) => ({ ...sound, media: await load(name, by) })));
+    /** An overlay whose image has `pixels` and is of one `colour`, but for a black dot in its middle. */
+    window.painted = async ({ pixels: [w, h], colour, ...place }) => {
+      const c = new OffscreenCanvas(w, h).getContext('2d');
+      c.fillStyle = colour;
+      c.fillRect(0, 0, w, h);
+      c.clearRect(w / 2 - 4, h / 2 - 4, 8, 8);
+      c.fillStyle = '#000';
+      c.fillRect(w / 2 - 4, h / 2 - 4, 8, 8);
+      return { ...place, image: await createImageBitmap(c.canvas) };
+    };
     window.bytes = async (name) => (await fetch(`/media/${name}`)).blob();
     window.why = (work) => Promise.resolve().then(work).then(() => 'none', (error) => error.reason ?? String(error));
     window.storedFiles = async () => {
@@ -226,7 +236,8 @@ async function exported(name, out, edit, options = {}, by = 'browser') {
     const media = own ? await own.open(await bytes(name)) : await load(name, by);
     const progress = [];
     const sounds = options.sounds && (await opened(options.sounds, by));
-    const { file, ...done } = await media.export(edit, { ...options, sounds, onProgress: (p) => progress.push(p.progress) });
+    const overlays = options.overlays && (await Promise.all(options.overlays.map(painted)));
+    const { file, ...done } = await media.export(edit, { ...options, sounds, overlays, onProgress: (p) => progress.push(p.progress) });
     const data = await base64(file);
     await media.close();
     own?.close();
@@ -2065,6 +2076,63 @@ test('a sound that cannot be is refused, and one that is gone is told apart from
   assert.deepEqual(r.slice(0, 8), ['bad-edit 1', 'no-sound 0', 'bad-edit 0', 'bad-edit 0', 'bad-edit 0', 'bad-edit 0', 'bad-edit 1', true]);
   assert.equal(r[8].split(',')[0], 'not-a-video 0');
   assert.deepEqual(r.slice(9), ['closed 0', 'closed undefined']);
+});
+
+test('images lie on an export where and as long as they are to, whoever encodes it', async () => {
+  const [W, H] = [640, 360];
+  const edit = { parts: [{ startUs: 0, endUs: 2 * S }], fadeOutUs: 0.4 * S };
+  const boxes = [ // [left, top, width, height], colour, alpha, from, until
+    [[101, 51, 121, 61], [255, 255, 255], 1, 0.4, 1.2], [[300, 200, 100, 80], [230, 30, 60], 0.5, 0, 9], [[-20, 300, 100, 100], [20, 90, 220], 1, 0.4, 1.2],
+  ];
+  const overlays = boxes.map(([[x, y, w, h], colour, alpha, from, until]) => ({
+    pixels: [w, h], colour: `rgb(${colour.join(' ')} / ${alpha})`, x: x / W, y: y / H, width: w / W, height: h / H, fromUs: from * S, untilUs: until * S,
+  }));
+  for (const by of ['browser', 'ffmpeg']) {
+    const how = { videoBitRate: 2e7 };
+    const plain = await exported('lossless.mkv', `bare-${by}.mp4`, edit, how, by);
+    const r = await exported('lossless.mkv', `titled-${by}.mp4`, edit, { ...how, overlays }, by);
+    assert.deepEqual([r.video.width, r.video.height, r.video.nb_read_frames], [W, H, plain.video.nb_read_frames]);
+    for (const t of [0.2, 0.36, 0.4, 0.8, 1.16, 1.2, 1.96]) {
+      const [below, is] = [await still(plain.path, t), await still(r.path, t)];
+      const inside = ([x, y, w, h], px, py, by = 0) => px >= x + by && px < x + w - by && py >= y + by && py < y + h - by;
+      const seen = boxes.filter(([, , , from, until]) => t >= from && t < until);
+      const off = [...boxes.map(() => [0, 0]), [0, 0]]; // of each box, and of all the rest
+      for (let y = 0, i = 0; y < H; y++) {
+        for (let x = 0; x < W; x++, i += 3) {
+          const at = seen.find(([box]) => inside(box, x, y));
+          // Colours are of four pixels and more: near an edge, and near the dot, they are those of both sides.
+          if (boxes.some(([box]) => inside(box, x, y, -4) && !inside(box, x, y, 4))) continue;
+          if (at && Math.abs(x - at[0][0] - at[0][2] / 2) < 10 && Math.abs(y - at[0][1] - at[0][3] / 2) < 10) continue;
+          const sum = off[at ? boxes.indexOf(at) : boxes.length];
+          for (let c = 0; c < 3; c++) sum[0] += Math.abs(is[i + c] - (at ? below[i + c] * (1 - at[2]) + at[1][c] * at[2] : below[i + c]));
+          sum[1] += 3;
+        }
+      }
+      for (const [i, [sum, n]] of off.entries()) if (n > 0) assert.ok(sum / n < 3, `${by}, ${t} s, box ${i}: ${sum / n} off`);
+      for (const [[x, y, w, h], , alpha] of seen) {
+        const at = (Math.floor(y + h / 2) * W + Math.floor(x + w / 2)) * 3;
+        if (alpha === 1) assert.ok(is[at] < 30 && is[at + 1] < 30 && is[at + 2] < 40, `${by}, ${t} s: no dot at ${x}, ${y}`);
+      }
+    }
+  }
+});
+
+test('an image that cannot be is refused, and the page keeps those it gave', async () => {
+  const r = await page.run(async () => {
+    const [video, sound] = [await load('mpeg4.mp4'), await load('tone.wav')];
+    const good = await painted({ pixels: [20, 20], colour: 'red' });
+    const asked = (media, ...overlays) => why(async () => (await media.export({ parts: [{ startUs: 0, endUs: 0.2e6 }] }, { overlays })).release());
+    const out = [
+      await asked(video, good), await asked(video, { ...good, x: 3 }), await asked(video, good, good), good.image.width,
+      await asked(video, {}), await asked(video, { ...good, width: 0 }), await asked(video, { ...good, x: NaN }), await asked(video, { ...good, untilUs: 0 }),
+      await asked(video, { ...good, turn: 1 }), await asked(sound, good),
+    ];
+    good.image.close();
+    out.push(await asked(video, good));
+    for (const media of [video, sound]) await media.close();
+    return out;
+  });
+  assert.deepEqual(r, ['none', 'none', 'none', 20, 'bad-edit', 'bad-edit', 'bad-edit', 'bad-edit', 'bad-edit', 'no-picture', 'bad-edit']);
 });
 
 test('sizes that are odd are refused, and pictures for a job that takes none', async () => {

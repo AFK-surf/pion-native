@@ -373,6 +373,12 @@ class Job {
     ff.withBytes(new Uint8Array(both.buffer), (p) => this.check(ff.core._pion_ffmpeg_web_job_push_sound(this.handle, p, left.length)));
   }
 
+  /** Lays an image on the pictures, whose `data` are RGBA as those of an `ImageData`, with its first pixel at `x`, `y`. */
+  overlay({ data, width, height, x, y, fromUs, untilUs }) {
+    const { ff } = this;
+    ff.withBytes(data, (p) => this.check(ff.core._pion_ffmpeg_web_job_overlay(this.handle, p, width, height, x, y, BigInt(fromUs), BigInt(untilUs))));
+  }
+
   writePacket(bytes, number, key) {
     const { ff } = this;
     ff.withBytes(bytes, (p, n) => this.check(ff.core._pion_ffmpeg_web_job_packet(this.handle, p, n, BigInt(number), Number(key))));

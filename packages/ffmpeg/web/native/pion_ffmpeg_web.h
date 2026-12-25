@@ -18,6 +18,7 @@
 // export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
+// export: pion_ffmpeg_web_job_overlay
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
 // export: pion_ffmpeg_web_ran_out
 
@@ -144,6 +145,11 @@ int32_t pion_ffmpeg_web_job_pull_sound(int64_t h, int64_t *info);
 // With PION_FFMPEG_JCFG_MIX, the next sound for the file, which has two channels: `n` 32-bit float samples of the first and
 // behind them those of the second, at PION_FFMPEG_JOB_SOUND_RATE, at most a second of each.
 int32_t pion_ffmpeg_web_job_push_sound(int64_t h, const float *samples, int32_t n);
+// Lays an image on what the filters give, from `from_us` up to `until_us` in the output, on top of those that were given
+// before; its first pixel lies on (x, y), and all of it within the picture. `rgba`: 4 * width * height bytes in sRGB, the
+// alpha not multiplied in, of which a copy is kept. To be called before the first step; not for a preview.
+int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t width, int32_t height, int32_t x, int32_t y,
+                                    int64_t from_us, int64_t until_us);
 // One encoded picture, in decoding order; `number` is the frame number `pull` gave.
 int32_t pion_ffmpeg_web_job_packet(int64_t h, const uint8_t *data, int64_t len, int64_t number, int32_t key);
 

@@ -2756,6 +2756,186 @@ static void test_no_length(void) {
     unlink(out);
 }
 
+// `a`, then `b`, as one file.
+static void concat(const char *a, const char *b, const char *to) {
+    FILE *f = fopen(to, "wb");
+    CHECK(f != NULL);
+    for (int i = 0; i < 2; i++) {
+        int64_t len = 0;
+        uint8_t *data = slurp(i == 0 ? a : b, &len);
+        CHECK(fwrite(data, 1, (size_t)len, f) == (size_t)len);
+        free(data);
+    }
+    CHECK(fclose(f) == 0);
+}
+
+static void write_be32(uint8_t *p, int64_t v) {
+    for (int i = 0; i < 4; i++) {
+        p[i] = (uint8_t)(v >> (24 - 8 * i));
+    }
+}
+
+static int64_t read_be32(const uint8_t *p) {
+    return (int64_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+}
+
+static uint8_t *find_box(uint8_t *data, int64_t len, const char *type) {
+    for (int64_t i = 0; i + 44 <= len; i++) {
+        if (memcmp(data + i, type, 4) == 0) {
+            return data + i + 4;
+        }
+    }
+    CHECK(0);
+    return NULL;
+}
+
+// Turns the wait and the one edit of an MP4 with a single stream into two edits: its first `first_ms`, then
+// `second_ms` of it from `from_ms` on.
+static void two_edits(const char *path, int first_ms, int from_ms, int second_ms) {
+    int64_t len = 0;
+    uint8_t *data = slurp(path, &len);
+    uint8_t *list = find_box(data, len, "elst");
+    const uint8_t *film = find_box(data, len, "mvhd"), *track = find_box(data, len, "mdhd");
+    CHECK(list[0] == 0 && list[7] == 2 && film[0] == 0 && track[0] == 0); // 32 bits; two entries of 12 bytes
+    int64_t begin = read_be32(list + 24);
+    write_be32(list + 8, first_ms * read_be32(film + 12) / 1000); // how long, in ticks of the film
+    write_be32(list + 12, begin);                                 // from where, in ticks of the track
+    write_be32(list + 20, second_ms * read_be32(film + 12) / 1000);
+    write_be32(list + 24, begin + from_ms * read_be32(track + 12) / 1000);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len);
+    CHECK(fclose(f) == 0);
+    free(data);
+}
+
+// Where one edit of a MOV file follows another, the decode times go back, and no clock was set back: what lies
+// before the clip stays out.
+static void test_edits(void) {
+    char v[512], one[512], edits[512], out[512];
+    int64_t actual = 0;
+    make(at(v, "both.ts"), NAMES("mpegts\0mpeg2video\0\0mp2\0g=12\nbf=2\nqmax=4\n\0"), 4000000);
+    int64_t h = remuxer(at(one, "one.ts"), PION_FFMPEG_COPY_VIDEO);
+    EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    dress(one, at(edits, "edits.mp4"), "mp4", 0, 1000000);
+    two_edits(edits, 1200, 700, 1300);
+    media_t *m = load(edits);
+    for (int64_t start = 0; start < 2000000; start += 100000) {
+        EQ(copy(edits, at(out, "edits.mkv"), start, PION_FFMPEG_UNKNOWN, &actual), 0);
+        media_t *o = load(out);
+        CHECK(o->n > 10);
+        for (int i = 0; i < o->n; i++) {
+            int64_t last = PION_FFMPEG_UNKNOWN; // a picture may be in both edits
+            for (int k = 0; k < m->n; k++) {
+                last = m->p[k].sum == o->p[i].sum && m->p[k].pts > last ? m->p[k].pts : last;
+            }
+            CHECK(last - m->f->start_time >= actual - 1000);
+        }
+        unload(o);
+        unlink(out);
+    }
+    unload(m);
+    unlink(v);
+    unlink(one);
+    unlink(edits);
+}
+
+// Decodes every keyframe of an MPEG-TS file of one stream `ticks` (of 90 kHz) later, by its own account.
+static void late_keys(const char *path, int64_t ticks) {
+    int64_t len = 0;
+    int n = 0;
+    uint8_t *data = slurp(path, &len);
+    for (uint8_t *p = data; p + 188 <= data + len; p += 188) {
+        const uint8_t *pes = p + 5 + p[4];
+        if ((p[1] & 0x40) == 0 || (p[3] & 0x20) == 0 || p[4] == 0 || (p[5] & 0x40) == 0 || memcmp(pes, "\0\0\1\xe0", 4) != 0) {
+            continue; // does not begin a picture that can be jumped to
+        }
+        CHECK(pes[7] >> 6 == 3); // both times are given
+        uint8_t *t = p + (pes - p) + 14;
+        int64_t dts = (int64_t)(t[0] >> 1 & 7) << 30 | t[1] << 22 | (t[2] >> 1) << 15 | t[3] << 7 | t[4] >> 1;
+        dts += ticks;
+        t[0] = (uint8_t)((t[0] & 0xf1) | (dts >> 30 & 7) << 1);
+        t[1] = (uint8_t)(dts >> 22);
+        t[2] = (uint8_t)((dts >> 15 & 127) << 1 | 1);
+        t[3] = (uint8_t)(dts >> 7);
+        t[4] = (uint8_t)((dts & 127) << 1 | 1);
+        n++;
+    }
+    CHECK(n > 2);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len);
+    CHECK(fclose(f) == 0);
+    free(data);
+}
+
+// A clock that is set back to before the clip began: what comes then is no part of it that was left out.
+static void test_set_back(void) {
+    static const char *const outs[] = {"never.mp4", "never.mkv", "never.ts"};
+    char v[512], one[512], a[512], b[512], whole[512], out[512];
+    int64_t actual = 0;
+    make(at(v, "both.ts"), NAMES("mpegts\0mpeg2video\0\0mp2\0g=12\nbf=2\nqmax=4\n\0"), 4000000);
+    at(a, "a.ts");
+    at(b, "b.ts");
+    at(whole, "back.ts");
+    for (int sound = 0; sound < 2; sound++) {
+        int64_t h = remuxer(at(one, "one.ts"), sound ? PION_FFMPEG_COPY_AUDIO : PION_FFMPEG_COPY_VIDEO);
+        EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        dress(one, a, "mpegts", 0, 10000000);
+        dress(one, b, "mpegts", 0, 4000000);
+        concat(a, b, whole);
+        for (int i = 0; i < 6; i++) { // from its beginning, and from a second on
+            EQ(copy(whole, at(out, outs[i % 3]), i < 3 ? 0 : 1000000, PION_FFMPEG_UNKNOWN, &actual), AVERROR_INVALIDDATA);
+            no_trace(outs[i % 3]);
+        }
+        // Less than a second is let pass, and loses nothing: from the beginning, from where the second part begins
+        // before the clip does, and with next to nothing in front of it.
+        for (int i = 0; i < 3; i++) {
+            int64_t start = i == 1 ? 400000 : 0;
+            EQ(copy(one, at(out, "short.mp4"), 0, i == 2 ? 40000 : 480000, &actual), 0);
+            dress(out, a, "mpegts", 0, 10000000);
+            dress(one, b, "mpegts", 0, i == 2 ? 9880000 : 9800000);
+            concat(a, b, whole);
+            if (i == 1) {
+                EQ(copy(a, at(out, "short.mkv"), start, PION_FFMPEG_UNKNOWN, &actual), 0);
+            }
+            media_t *m = load(one), *s = load(out);
+            int want = count(m, 0) + count(s, 0);
+            unload(s);
+            EQ(copy(whole, at(out, "short.mkv"), start, PION_FFMPEG_UNKNOWN, &actual), 0);
+            s = load(out);
+            EQ(count(s, 0), want);
+            unload(s);
+            unload(m);
+            unlink(out);
+            unlink(at(out, "short.mp4"));
+        }
+        if (!sound) { // a keyframe that is decoded late is no clock set back: the pictures of the GOP before stay out
+            int n[2];
+            for (int late = 0; late < 2; late++) {
+                h = remuxer(at(out, "late.mkv"), PION_FFMPEG_COPY_ALL);
+                EQ(add(h, one, 0, 480000, &actual), 0);
+                EQ(add(h, one, 1000000, PION_FFMPEG_UNKNOWN, &actual), 0);
+                EQ(run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+                media_t *m = load(out);
+                n[late] = count(m, 0);
+                unload(m);
+                late_keys(one, 41 * 90);
+            }
+            unlink(out);
+            EQ(n[1], n[0]);
+        }
+    }
+    unlink(v);
+    unlink(one);
+    unlink(a);
+    unlink(b);
+    unlink(whole);
+}
+
 // A later clip has to start cleanly in every video, or is refused before anything is written.
 static void test_two_videos(void) {
     char v[512], two[512], out[512];
@@ -3443,6 +3623,8 @@ int main(void) {
     test_unhidden();
     test_no_length();
     test_two_videos();
+    test_set_back();
+    test_edits();
     test_flood();
     test_speakers();
     test_copy_far_times();

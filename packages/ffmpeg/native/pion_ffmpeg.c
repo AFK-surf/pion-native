@@ -4618,6 +4618,23 @@ static int64_t last_shown(const remux_t *m, const clip_t *c) {
     return m->wrote > 0 && end > c->end_us ? end : c->end_us;
 }
 
+// Whether the input's clock was set back before this packet: 1 when by up to a second, which `put` lets pass.
+// Only where a format knows of such clocks: in a MOV file the decode times also go back where one edit follows another.
+static int set_back(const remux_t *m, const lane_t *lane, const AVPacket *pkt) {
+    if (lane->clip_dts == PION_FFMPEG_UNKNOWN || pkt->dts == AV_NOPTS_VALUE) {
+        return 0;
+    }
+    AVRational tb = m->fmt->streams[lane - m->lanes]->time_base;
+    int64_t dts = placed(lane, pkt->dts, m->in->fmt->streams[lane->in]->time_base, tb);
+    if (is_far(dts) || dts >= lane->clip_dts) {
+        return 0;
+    }
+    if (near_us(lane->clip_dts - dts, tb) > 1000000) {
+        return AVERROR_INVALIDDATA;
+    }
+    return (m->in->fmt->iformat->flags & AVFMT_TS_DISCONT) != 0;
+}
+
 // Sorts one packet of the current clip into its lane.
 static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
     const AVStream *in = m->in->fmt->streams[lane->in];
@@ -4632,6 +4649,11 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
     fix_duration(in, pkt); // before the limits: a negative one only means that it is not known
     if (is_far_ts(pkt->pts, in) || is_far_ts(pkt->dts, in) || is_far_ts(pkt->duration, in)) {
         return AVERROR_INVALIDDATA;
+    }
+    // Before anything is left out for lying before the clip: behind a clock that was set back, that is no reason.
+    int back = type == AVMEDIA_TYPE_SUBTITLE ? 0 : set_back(m, lane, pkt);
+    if (back < 0) {
+        return back;
     }
     int64_t t = rel_us(m->in, in, ts);
     if (type == AVMEDIA_TYPE_VIDEO) {
@@ -4649,7 +4671,12 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
             lane->key_pts = ts;
         }
         if (ts < lane->key_pts) {
-            return 0;
+            int key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+            // Right behind the keyframe it is a picture of the GOP before, even if the keyframe's own dts is late.
+            if (!back || (!key && lane->reach <= rel_us(m->in, in, lane->key_pts))) {
+                return 0;
+            }
+            lane->key_pts = key ? ts : lane->key_pts;
         }
         int64_t end = lane->reach > c->end_us ? lane->reach : c->end_us;
         if (bounded && t >= end) {
@@ -4667,7 +4694,7 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
     int64_t dur = near_us(pkt->duration, in->time_base);
     // Behind a hidden start one more packet of sound: the first one a decoder gets is not whole.
     int64_t start = !c->hide ? c->start_us : type == AVMEDIA_TYPE_AUDIO ? c->zero_us - dur : c->zero_us;
-    if (!c->whole_start && t < start && t + dur <= start) {
+    if (!c->whole_start && !back && t < start && t + dur <= start) {
         return 0;
     }
     if (!c->whole_start && type == AVMEDIA_TYPE_SUBTITLE && t < start) {

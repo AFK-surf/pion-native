@@ -2756,6 +2756,39 @@ test('an export has the colours of the file in its own matrix, to the last step'
   });
 });
 
+test('a film without colours keeps its light, in either range', async () => {
+  const found = await withFfmpeg('mpeg4.mp4', `(ff, blob, config) => [['gray', false], ['gray', true], ['gray10le', false], ['gray12le', false]].map(([format, full]) => {
+    const [width, height] = [440, 720];
+    const output = { size: 0, read: () => 0, write(data, at) { this.size = Math.max(this.size, at + data.length); } };
+    const job = ff.openJob(blob, output, { ...config, decodeOutside: true, videoFilters: '', videoBitRate: 1e6, width, height,
+      parts: [{ startUs: 0, endUs: 1e6, speed: 1, videoFilters: 'scale=' + width + ':' + height + ':out_range=tv,format=yuv420p' }] });
+    const [y] = job.frame(format, width, height);
+    const up = { gray: 0, gray10le: 2, gray12le: 4 }[format];
+    // The light goes from 16 to 235 in steps of one, each two pixels wide.
+    for (let row = 0; row < height; row++) for (let x = 0; x < width; x++) {
+      const light = (16 + Math.min(x >> 1, 219)) << up;
+      const at = y.offset + row * y.stride + (up ? 2 * x : x);
+      ff.heap[at] = light & 255;
+      if (up) ff.heap[at + 1] = light >> 8;
+    }
+    job.push(0, 1e6, 2, full, 2, 2);
+    job.pushEnd();
+    const { planes } = job.pull();
+    const line = (p, n) => [...ff.heap.subarray(planes[p].offset + 100 * planes[p].stride, planes[p].offset + 100 * planes[p].stride + n)];
+    const out = [full, line(0, width), line(1, width / 2), line(2, width / 2)];
+    job.close();
+    return out;
+  })`);
+  for (const [full, light, ...colours] of found) {
+    light.forEach((value, x) => {
+      const was = 16 + Math.min(x >> 1, 219);
+      const wanted = full ? 16 + (was * 219) / 255 : was;
+      assert.ok(Math.abs(value - wanted) <= 1, `${full}, pixel ${x}: ${value} for ${wanted}`);
+    });
+    assert.ok(colours.flat().every((value) => value === 128), `${full}`);
+  }
+});
+
 test('an export takes no longer because of the matrix or the range that the file names', async () => {
   await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=1920x1080:r=25:d=0.6', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'full-hd-mpeg4.mp4'));
   await exported('full-hd-mpeg4.mp4', 'full-hd.mp4', {});

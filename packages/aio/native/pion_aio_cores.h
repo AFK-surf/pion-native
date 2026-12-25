@@ -367,11 +367,13 @@ static seat *seat_for(seat *v, const fiber *f) {
     if (busy < least) { least = busy; best = x; }
   }
   if (least > 0 && n < atomic_load(&io->cores) - 1) {
+    HANDS(io, 1); /* who was refused meanwhile relies on this thread */
     mu_lock(&io->lock);
     int again;
     seat *x = seat_hire(io, &again);
     mu_unlock(&io->lock);
     if (again) seat_call(io, 1);
+    HANDS(io, -1);
     if (x) best = x;
   }
   return best;

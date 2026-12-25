@@ -301,14 +301,14 @@ class Model:
 
     def bad(self, st):
         S, I, T, left = st
-        rest = []
+        rest = []; soon = set() # they sleep; and the Ios of those who look again soon, but cannot do anything there
         for t, (pc, poked, posted, ready) in enumerate(T):
             if pc[0] in ('none', 'run'): continue
             if pc[0] == 'ask' and not poked:
                 if not pc[1]: rest.append(t); continue
                 # it looks again soon: that counts only if there is something it could do then
                 if any(S[w][0] == 2 and self.helps(S, w) for w in self.threads[t]): return None
-                rest.append(t); continue
+                rest.append(t); soon |= {self.seats[w][0] for w in self.threads[t]}; continue
             return None # it is on its way
         for v, (idle, listed, lie) in enumerate(S):
             if not lie or T[self.seats[v][1]][0][0] != 'run': continue
@@ -316,9 +316,10 @@ class Model:
             for x in self.of_io[k]:
                 if x != v and self.seats[x][1] in rest and any(self.may_run(x, r) for r in lie):
                     return f'a task lies at seat {v}, whose thread computes, and {self.name(self.seats[x][1])}, which may run it, sleeps'
-            if not rest and self.most[k] > I[k][5]: # nobody idle, and one could be hired
-                if all(T[self.seats[x][1]][0][0] in ('run', 'none') for x in self.of_io[k]):
-                    return f'a task lies at seat {v}, whose thread computes, nobody is idle, and nobody was hired'
+            # Nobody who sleeps may run it, see above, and one could be hired. Whoever looks again soon stops then, and calls.
+            if self.most[k] > I[k][5] and k not in soon:
+                if all(T[self.seats[x][1]][0][0] in ('run', 'none') or self.seats[x][1] in rest for x in self.of_io[k]):
+                    return f'a task lies at seat {v}, whose thread computes, nobody who may run it is idle, and nobody was hired'
         return None
     def helps(self, S, w):
         k = self.seats[w][0]

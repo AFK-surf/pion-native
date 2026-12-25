@@ -127,8 +127,11 @@ struct ActiveStream {
   quic_stream : UInt64
   group_hex : String
   outbound : Bool
-  mut pending_tx : Bytes
-  ///| Bytes at the front of `pending_tx` that the engine did not write.
+  ///| On the way to QUIC.
+  tx : Lane
+  ///| On the way to the engine. Something stays in here only while downloads are limited.
+  rx : Lane
+  ///| Bytes at the front of `tx` that the engine did not write.
   mut header_left : Int
   ///| Bytes of the engine that QUIC took since the engine was last told.
   mut unreported : Int
@@ -165,6 +168,8 @@ pub struct SeepNode {
   priv mut next_stream_id : Int
   priv reconnect_min_ms : Int64
   priv reconnect_max_ms : Int64
+  priv lan : Buckets
+  priv wan : Buckets
 }
 
 ///| Start a `SeepNode` bound to `bind_addr` with the given `NodeStore`.
@@ -216,6 +221,8 @@ pub fn SeepNode::start(
     next_stream_id: 1,
     reconnect_min_ms: rmin_ms,
     reconnect_max_ms: rmax_ms,
+    lan: Buckets::new(),
+    wan: Buckets::new(),
   })
 }
 
@@ -240,6 +247,35 @@ pub fn SeepNode::peer_path(self : SeepNode, peer_id : seep_quic::EndpointId) -> 
     }
     None => None
   }
+}
+
+///| Limit how fast the content of files moves over one class of path, in all groups and with all peers
+///| together. It holds from the next `poll` on, also for transfers under way, and a connection that
+///| changes its path goes by the limits of the new one. Everything else a peer has to know is counted
+///| but never waits.
+pub fn SeepNode::set_rate_limits(self : SeepNode, class : PathClass, limits : RateLimits) -> Result[Unit, NodeError] {
+  if limits.upload < 0L || limits.download < 0L { return Err(NodeError::Invalid("rate limit")) }
+  let buckets = self.buckets(class)
+  buckets.upload.set_rate(limits.upload)
+  buckets.download.set_rate(limits.download)
+  Ok(())
+}
+
+///| The limits that hold now.
+pub fn SeepNode::rate_limits(self : SeepNode, class : PathClass) -> RateLimits {
+  let buckets = self.buckets(class)
+  RateLimits::{ upload: buckets.upload.rate, download: buckets.download.rate }
+}
+
+fn SeepNode::buckets(self : SeepNode, class : PathClass) -> Buckets {
+  match class {
+    PathClass::Lan => self.lan
+    PathClass::Wan => self.wan
+  }
+}
+
+fn SeepNode::buckets_of(self : SeepNode, st : ActiveStream) -> Buckets {
+  self.buckets(class_of(self.driver.connection_path(st.conn_handle)))
 }
 
 ///| Whether the node currently has an active QUIC connection to `peer_id`.
@@ -503,7 +539,7 @@ pub fn SeepNode::pending_tx_bytes(self : SeepNode) -> Int {
   let mut total = 0
   for sid in self.streams_by_id.keys() {
     if self.streams_by_id.get(sid) is Some(st) {
-      total = total + st.pending_tx.length()
+      total = total + st.tx.size
     }
   }
   total
@@ -533,6 +569,9 @@ pub fn SeepNode::poll(self : SeepNode, w : World, now_us : Int64) -> Result[Unit
 
   // 2b. Expire half-open inbound streams that failed to deliver a 32-byte group header within 5s.
   self.sweep_expired_pending_inbound(w, now_us)
+
+  // 2c. Give the engines what the limits of downloads allow by now.
+  self.deliver_all_held(w, now_us)?
 
   // 3. Open missing group streams on live connections (for newly added groups or backoff-elapsed reopens).
   self.ensure_due_group_streams(w, now_us)?
@@ -597,6 +636,7 @@ fn SeepNode::close_streams_for_conn(self : SeepNode, w : World, conn_handle : UI
     }
   }
   for sid in to_close {
+    self.deliver_rest(w, sid, now_us)?
     if self.streams_by_id.get(sid) is Some(st) {
       self.streams_by_id.remove(sid)
       self.streams_by_quic.remove(stream_key(st.conn_handle, st.quic_stream))
@@ -663,6 +703,7 @@ fn SeepNode::handle_net_event(self : SeepNode, w : World, ev : seep_p2p::NetEven
       let sk = stream_key(handle, quic_sid)
       self.drop_pending(sk)
       if self.streams_by_quic.get(sk) is Some(sid) {
+        self.deliver_rest(w, sid, now_us)?
         self.streams_by_quic.remove(sk)
         if self.streams_by_id.get(sid) is Some(as_info) {
           self.streams_by_id.remove(sid)
@@ -792,7 +833,8 @@ fn SeepNode::open_group_stream(
     quic_stream: quic_sid,
     group_hex: ghex,
     outbound: true,
-    pending_tx: gs.group_id,
+    tx: Lane::with_header(now_us, gs.group_id),
+    rx: Lane::incoming(now_us),
     header_left: stream_header_len,
     unreported: 0,
   }
@@ -912,7 +954,8 @@ fn SeepNode::handle_inbound_stream_bytes(
     quic_stream: quic_sid,
     group_hex: ghex,
     outbound: false,
-    pending_tx: Bytes::new(0),
+    tx: Lane::outgoing(now_us),
+    rx: Lane::incoming(now_us),
     header_left: 0,
     unreported: 0,
   }
@@ -946,35 +989,128 @@ fn SeepNode::deliver_stream_bytes(
   now_us : Int64,
 ) -> Result[Unit, NodeError] {
   guard self.streams_by_id.get(stream_id) is Some(st) else { return Ok(()) }
-  guard self.groups.get(st.group_hex) is Some(gs) else { return Ok(()) }
+  let bucket = self.buckets_of(st).download
+  if bucket.is_limited() || st.rx.size > 0 {
+    st.rx.feed(data, true)
+    let _ = self.deliver_held(w, st, bucket, 0, now_us)?
+    return Ok(())
+  }
+  st.rx.feed(data, false)
   let mut off = 0
   while off < data.length() && self.streams_by_id.get(stream_id).is_some() {
     let end = if off + max_engine_rx_chunk < data.length() { off + max_engine_rx_chunk } else { data.length() }
     let chunk = data.slice(off, end)
     off = end
-    let effs = gs.engine.step(seep::SeepEvent::BytesReceived(stream_id, chunk), now_us / 1000L)
-    self.process_engine_effects(w, gs, effs, now_us)?
+    self.give_engine(w, st, chunk, now_us)?
   }
   Ok(())
 }
 
-fn SeepNode::flush_stream(self : SeepNode, st : ActiveStream) -> Unit {
-  if st.pending_tx.length() == 0 { return }
-  if self.driver.write_stream(st.conn_handle, st.quic_stream, st.pending_tx, false) is Ok(n) && n > 0 {
-    st.pending_tx = st.pending_tx.slice(n, st.pending_tx.length())
+fn SeepNode::give_engine(self : SeepNode, w : World, st : ActiveStream, chunk : Bytes, now_us : Int64) -> Result[Unit, NodeError] {
+  guard self.groups.get(st.group_hex) is Some(gs) else { return Ok(()) }
+  let effs = gs.engine.step(seep::SeepEvent::BytesReceived(st.stream_id, chunk), now_us / 1000L)
+  self.process_engine_effects(w, gs, effs, now_us)
+}
+
+///| Give the engine what was held back, at most `share` bytes of files. Returns whether it got any.
+fn SeepNode::deliver_held(
+  self : SeepNode,
+  w : World,
+  st : ActiveStream,
+  bucket : Bucket,
+  share : Int,
+  now_us : Int64,
+) -> Result[Bool, NodeError] {
+  let mut left = share
+  let mut has_moved = false
+  while self.streams_by_id.get(st.stream_id).is_some() {
+    let all = st.rx.ready(bucket, left, now_us)
+    if all.length() == 0 { break }
+    let chunk = if all.length() > max_engine_rx_chunk { all.slice(0, max_engine_rx_chunk) } else { all }
+    st.rx.moved(bucket, chunk.length(), now_us)
+    left = if left > chunk.length() { left - chunk.length() } else { 0 }
+    has_moved = true
+    self.give_engine(w, st, chunk, now_us)?
+  }
+  Ok(has_moved)
+}
+
+///| A stream is about to close: what it brought has arrived, so the engine gets it whatever the limits.
+fn SeepNode::deliver_rest(self : SeepNode, w : World, stream_id : Int, now_us : Int64) -> Result[Unit, NodeError] {
+  if self.streams_by_id.get(stream_id) is Some(st) {
+    let _ = self.deliver_held(w, st, Bucket::new(), 0, now_us)?
+  }
+  Ok(())
+}
+
+///| Streams with something in the lane that `lane_of` names. Those that waited longest come first, so that
+///| a bucket which gives little at a time gives it to all of them.
+fn SeepNode::waiting_streams(self : SeepNode, lane_of : (ActiveStream) -> Lane) -> Array[Int] {
+  let since : Map[Int64, Array[Int]] = Map::new()
+  for sid in self.streams_by_id.keys() {
+    guard self.streams_by_id.get(sid) is Some(st) && lane_of(st).size > 0 else { continue }
+    let moved_us = lane_of(st).moved_us
+    match since.get(moved_us) {
+      Some(ids) => ids.push(sid)
+      None => since.set(moved_us, [sid])
+    }
+  }
+  let times = since.keys()
+  times.sort()
+  let out : Array[Int] = []
+  for time in times {
+    for sid in since.get(time).unwrap_or([]) { out.push(sid) }
+  }
+  out
+}
+
+fn SeepNode::deliver_all_held(self : SeepNode, w : World, now_us : Int64) -> Result[Unit, NodeError] {
+  let mut can_go_on = true
+  while can_go_on {
+    can_go_on = false
+    for sid in self.waiting_streams(fn(st) { st.rx }) {
+      if self.streams_by_id.get(sid) is Some(st) &&
+      self.deliver_held(w, st, self.buckets_of(st).download, quantum, now_us)? {
+        can_go_on = true
+      }
+    }
+  }
+  Ok(())
+}
+
+///| Give QUIC what it has room for, at most `share` bytes of files. Returns whether it took any.
+fn SeepNode::flush_stream(self : SeepNode, st : ActiveStream, share : Int, now_us : Int64) -> Bool {
+  if st.tx.size == 0 { return false }
+  let bucket = self.buckets_of(st).upload
+  let mut left = share
+  let mut has_moved = false
+  while true {
+    let front = st.tx.ready(bucket, left, now_us)
+    if front.length() == 0 { break }
+    guard self.driver.write_stream(st.conn_handle, st.quic_stream, front, false) is Ok(n) && n > 0 else { break }
+    st.tx.moved(bucket, n, now_us)
+    left = if left > n { left - n } else { 0 }
+    has_moved = true
     let header = if n < st.header_left { n } else { st.header_left }
     st.header_left = st.header_left - header
     st.unreported = st.unreported + n - header
+    if n < front.length() { break }
   }
+  has_moved
 }
 
-///| Write what QUIC has room for, and tell the engines, which may then send what they held back.
+///| Write what QUIC and the limits have room for, and tell the engines, which may then send what they
+///| held back.
 fn SeepNode::flush_all_streams(self : SeepNode, w : World, now_us : Int64) -> Result[Unit, NodeError] {
-  for sid in self.streams_by_id.keys() {
-    if self.streams_by_id.get(sid) is Some(st) {
-      self.flush_stream(st)
-      if st.unreported > 0 && self.groups.get(st.group_hex) is Some(gs) {
-        self.process_engine_effects(w, gs, st.report_written(gs, now_us / 1000L), now_us)?
+  let mut can_go_on = true
+  while can_go_on {
+    can_go_on = false
+    for sid in self.waiting_streams(fn(st) { st.tx }) {
+      if self.streams_by_id.get(sid) is Some(st) {
+        if self.flush_stream(st, quantum, now_us) { can_go_on = true }
+        if st.unreported > 0 && self.groups.get(st.group_hex) is Some(gs) {
+          self.process_engine_effects(w, gs, st.report_written(gs, now_us / 1000L), now_us)?
+        }
       }
     }
   }
@@ -1057,8 +1193,9 @@ fn SeepNode::process_engine_effects(
     match eff {
       seep::SeepEffect::Write(sid, wire) =>
       if self.streams_by_id.get(sid) is Some(st) {
-        st.pending_tx = st.pending_tx.concat(wire)
-        self.flush_stream(st)
+        st.tx.feed(wire, true)
+        // Pieces of files wait for their turn in `flush_all_streams` when there is a limit.
+        let _ = self.flush_stream(st, 0, now_us)
         for more in st.report_written(gs, now_ms) { queue.push(more) }
       }
       seep::SeepEffect::Close(sid) =>

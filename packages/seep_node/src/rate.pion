@@ -1,0 +1,396 @@
+///| Transfer limits: one token bucket for each direction and class of path, and the queue of a stream
+///| that lets everything pass which is not file content.
+import "netaddr"
+import "seep_quic"
+
+///| Where a connection leads: over the local network, or over the internet.
+pub enum PathClass {
+  Lan
+  Wan
+}
+
+///| Bytes per second, 0 for no limit.
+pub struct RateLimits {
+  pub upload : Int64
+  pub download : Int64
+}
+
+pub fn RateLimits::unlimited() -> RateLimits {
+  RateLimits::{ upload: 0L, download: 0L }
+}
+
+///| Directly to a private or link-local address is the local network. A relay, or an address that is
+///| not known yet, counts as the internet.
+fn class_of(path : Option[seep_quic::PathKind]) -> PathClass {
+  guard path is Some(seep_quic::PathKind::Direct(address)) else { return PathClass::Wan }
+  match address.ip().ip_scope() {
+    netaddr::IpScope::Loopback
+    | netaddr::IpScope::Private
+    | netaddr::IpScope::LinkLocal
+    | netaddr::IpScope::UniqueLocal
+    | netaddr::IpScope::SiteLocal => PathClass::Lan
+    _ => PathClass::Wan
+  }
+}
+
+///| Higher limits count as this one, so that no sum below overflows.
+let max_rate : Int64 = 1L << 36
+///| What an idle bucket saves up is a quarter of a second, but at least this much.
+let min_burst : Int64 = 16384L
+///| How far a bucket goes into debt for what cannot wait.
+let max_debt_s : Int64 = 8L
+///| Tokens are counted in millionths of a byte, so that a short time at a low rate still adds up.
+let unit : Int64 = 1000000L
+///| A stream that has to wait still moves this many bytes in this time, whatever the limit. The engine gives
+///| up on a request that waits behind a piece when less than 4096 bytes leave in 10 s, so moving anything at
+///| all is not enough.
+let breath_bytes : Int = 1024
+let breath_us : Int64 = 2000000L
+///| The longest that something urgent waits for the end of a piece on its way in. It may be a request, and the
+///| peer that made it gives up after 10 s without a byte in return.
+let patience_us : Int64 = 5000000L
+///| Bytes one stream moves before it is the turn of the next.
+let quantum : Int = 16384
+///| More than an engine ever asks for at a time. A peer that sends more is not slowed down by a limit.
+let max_held : Int = 20 * 1048576
+let no_limit : Int = 2147483647
+
+struct Bucket {
+  ///| 0 for no limit.
+  mut rate : Int64
+  mut level : Int64
+  ///| When `level` was right, or none since the rate changed.
+  mut at_us : Option[Int64]
+}
+
+fn Bucket::new() -> Bucket {
+  Bucket::{ rate: 0L, level: 0L, at_us: None }
+}
+
+fn Bucket::is_limited(self : Bucket) -> Bool {
+  self.rate > 0L
+}
+
+fn Bucket::set_rate(self : Bucket, rate : Int64) -> Unit {
+  self.rate = if rate > max_rate { max_rate } else { rate }
+  self.at_us = None
+  self.clamp()
+}
+
+fn Bucket::clamp(self : Bucket) -> Unit {
+  let quarter = self.rate / 4L
+  let most = (if quarter < min_burst { min_burst } else { quarter }) * unit
+  let least = 0L - self.rate * max_debt_s * unit
+  if self.level > most { self.level = most }
+  if self.level < least { self.level = least }
+}
+
+fn Bucket::refill(self : Bucket, now_us : Int64) -> Unit {
+  let since = match self.at_us {
+    Some(at) => now_us - at
+    None => 0L
+  }
+  self.at_us = Some(now_us)
+  // Longer than any debt lasts.
+  let passed = if since < 0L { 0L } else if since > 10L * unit { 10L * unit } else { since }
+  self.level = self.level + self.rate * passed
+  self.clamp()
+}
+
+fn Bucket::spend(self : Bucket, bytes : Int) -> Unit {
+  self.level = self.level - bytes.to_int64() * unit
+  self.clamp()
+}
+
+///| Bytes of file content that may move now. What holds up something urgent may go into debt.
+fn Bucket::room(self : Bucket, now_us : Int64, urgent : Bool) -> Int {
+  if !self.is_limited() { return no_limit }
+  self.refill(now_us)
+  let level = if urgent { self.level + self.rate * max_debt_s * unit } else { self.level }
+  if level <= 0L { return 0 }
+  let bytes = level / unit
+  if bytes > no_limit.to_int64() { no_limit } else { bytes.to_int() }
+}
+
+///| The limits of one class of path.
+struct Buckets {
+  upload : Bucket
+  download : Bucket
+}
+
+fn Buckets::new() -> Buckets {
+  Buckets::{ upload: Bucket::new(), download: Bucket::new() }
+}
+
+///| One message of a stream, as far as it is here.
+struct Message {
+  ///| A piece of a file. Everything else is never held back.
+  mut is_piece : Bool
+  parts : Array[Bytes]
+  ///| The first byte that has not left yet.
+  mut part : Int
+  mut offset : Int
+  mut left : Int
+  ///| Bytes that came so far, until the kind is known.
+  mut seen : Int
+  mut known : Bool
+  ///| Its first bytes have left.
+  mut begun : Bool
+  mut whole : Bool
+}
+
+fn Message::new() -> Message {
+  Message::{ is_piece: false, parts: [], part: 0, offset: 0, left: 0, seen: 0, known: false, begun: false, whole: false }
+}
+
+struct MessageQueue {
+  mut items : Array[Message]
+  mut head : Int
+}
+
+fn MessageQueue::new() -> MessageQueue {
+  MessageQueue::{ items: [], head: 0 }
+}
+
+fn MessageQueue::first(self : MessageQueue) -> Option[Message] {
+  if self.head < self.items.length() { Some(self.items[self.head]) } else { None }
+}
+
+fn MessageQueue::drop_first(self : MessageQueue) -> Unit {
+  self.head = self.head + 1
+  if self.head * 2 < self.items.length() { return }
+  let rest : Array[Message] = []
+  for i in self.head..<self.items.length() { rest.push(self.items[i]) }
+  self.items = rest
+  self.head = 0
+}
+
+///| Bytes of one stream in one direction, on their way between the engine and QUIC. Whole messages may
+///| overtake others here: pieces of files wait, the rest goes first. A message that was begun is ended
+///| before the next one begins.
+struct Lane {
+  urgent : MessageQueue
+  pieces : MessageQueue
+  ///| The message whose first bytes have left.
+  mut begun : Option[Message]
+  ///| The message whose last bytes have not come.
+  mut filling : Option[Message]
+  ///| Bytes in here.
+  mut size : Int
+  ///| When something last left.
+  mut moved_us : Int64
+  ///| When the current stretch of `breath_us` began, and what left since. With `breath_bytes` or more the next
+  ///| one begins when it is looked at.
+  mut breath_at_us : Int64
+  mut breath_sent : Int
+  ///| What is in here has come from the peer already.
+  is_incoming : Bool
+  ///| Since when something urgent has waited for the end of a piece.
+  mut urgent_since : Option[Int64]
+  frame_header : Bytes
+  mut header_fill : Int
+  mut frame_left : Int
+  mut continued : Bool
+  ///| The frames make no sense. The engine will say so, so everything passes as it comes.
+  mut is_raw : Bool
+}
+
+fn Lane::outgoing(now_us : Int64) -> Lane {
+  Lane::new(now_us, false)
+}
+
+fn Lane::incoming(now_us : Int64) -> Lane {
+  Lane::new(now_us, true)
+}
+
+fn Lane::new(now_us : Int64, is_incoming : Bool) -> Lane {
+  Lane::{
+    urgent: MessageQueue::new(),
+    pieces: MessageQueue::new(),
+    begun: None,
+    filling: None,
+    size: 0,
+    moved_us: now_us,
+    breath_at_us: now_us,
+    breath_sent: 0,
+    is_incoming,
+    urgent_since: None,
+    frame_header: Bytes::new(4),
+    header_fill: 0,
+    frame_left: 0,
+    continued: false,
+    is_raw: false,
+  }
+}
+
+///| A lane that sends `header`, which is no message, before anything else.
+fn Lane::with_header(now_us : Int64, header : Bytes) -> Lane {
+  let lane = Lane::outgoing(now_us)
+  let first = Message::new()
+  first.parts.push(header)
+  first.left = header.length()
+  first.known = true
+  first.begun = true
+  first.whole = true
+  lane.begun = Some(first)
+  lane.size = header.length()
+  lane
+}
+
+///| Where the message at `from` ends, or the data does, and whether it is the message.
+fn Lane::scan(self : Lane, data : Bytes, from : Int) -> (Int, Bool) {
+  let mut at = from
+  while at < data.length() {
+    if self.is_raw { return (data.length(), false) }
+    if self.header_fill < 4 {
+      self.frame_header[self.header_fill] = data[at]
+      self.header_fill = self.header_fill + 1
+      at = at + 1
+      if self.header_fill == 4 {
+        let first = self.frame_header[0].to_int()
+        self.continued = first >= 128
+        self.frame_left = (first & 127) << 24 | self.frame_header[1].to_int() << 16 | self.frame_header[2].to_int() << 8 |
+        self.frame_header[3].to_int()
+        if self.frame_left == 0 || self.frame_left > max_engine_rx_chunk - 4 { self.is_raw = true }
+      }
+      continue
+    }
+    let here = data.length() - at
+    let take = if here < self.frame_left { here } else { self.frame_left }
+    at = at + take
+    self.frame_left = self.frame_left - take
+    if self.frame_left == 0 {
+      self.header_fill = 0
+      if !self.continued { return (at, true) }
+    }
+  }
+  (at, false)
+}
+
+///| Bytes of a frame that say what it carries: a `Data` message, whose body is a `BlobPiece`.
+let message_tag_at : Int = 4
+let body_tag_at : Int = 9
+let data_tag : Int = 3
+let blob_piece_tag : Int = 11
+
+///| Take bytes in. With `keep` they stay until they are taken out. Without it the caller has passed them
+///| on already, which is right only while the lane is empty.
+fn Lane::feed(self : Lane, data : Bytes, keep : Bool) -> Unit {
+  // Time without anything to move is no wait.
+  if self.size == 0 && self.begun.is_none() { self.breath_sent = breath_bytes }
+  let mut from = 0
+  while from < data.length() {
+    let message = match self.filling {
+      Some(m) => m
+      None => Message::new()
+    }
+    if !keep { message.begun = true }
+    self.filling = Some(message)
+    let (end, is_last) = self.scan(data, from)
+    if !message.known {
+      let tag = message_tag_at - message.seen + from
+      if message.seen <= message_tag_at && tag < end { message.is_piece = data[tag].to_int() == data_tag }
+      let body = body_tag_at - message.seen + from
+      let is_told = body < end
+      if is_told { message.is_piece = message.is_piece && data[body].to_int() == blob_piece_tag }
+      message.seen = message.seen + end - from
+      if !is_told && (is_last || self.is_raw) { message.is_piece = false }
+      message.known = is_told || is_last || self.is_raw
+      if message.known && !message.begun {
+        let queue = if message.is_piece { self.pieces } else { self.urgent }
+        queue.items.push(message)
+      }
+    }
+    if keep {
+      message.parts.push(if from == 0 && end == data.length() { data } else { data.slice(from, end) })
+      message.left = message.left + end - from
+      self.size = self.size + end - from
+    } else {
+      self.begun = if is_last { None } else { Some(message) }
+    }
+    message.whole = is_last
+    if is_last { self.filling = None }
+    from = end
+  }
+}
+
+///| The message that is next to leave.
+fn Lane::next(self : Lane) -> Option[Message] {
+  if self.begun is Some(message) { return Some(message) }
+  match self.urgent.first() {
+    Some(message) => Some(message)
+    None => self.pieces.first()
+  }
+}
+
+///| Whether something that may not be held back waits for the end of a piece.
+fn Lane::is_urgent(self : Lane) -> Bool {
+  self.begun is Some(_) && self.urgent.first() is Some(_)
+}
+
+///| Up to `most` bytes from the front of the message, which stay there until `Lane::moved`.
+fn Message::front(self : Message, most : Int) -> Bytes {
+  let part = self.parts[self.part]
+  let here = part.length() - self.offset
+  let take = if here < most { here } else { most }
+  if self.offset == 0 && take == part.length() { part } else { part.slice(self.offset, self.offset + take) }
+}
+
+///| `count` bytes of what was ready have left.
+fn Lane::moved(self : Lane, bucket : Bucket, count : Int, now_us : Int64) -> Unit {
+  guard count > 0 && self.next() is Some(message) else { return }
+  if !message.begun {
+    message.begun = true
+    self.begun = Some(message)
+    if message.is_piece { self.pieces.drop_first() } else { self.urgent.drop_first() }
+  }
+  self.moved_us = now_us
+  self.breath_sent = self.breath_sent + count
+  self.renew_breath(now_us)
+  self.size = self.size - count
+  message.left = message.left - count
+  message.offset = message.offset + count
+  if message.offset == message.parts[message.part].length() {
+    message.parts[message.part] = Bytes::new(0)
+    message.part = message.part + 1
+    message.offset = 0
+  }
+  if message.left == 0 && message.whole {
+    self.begun = None
+    self.urgent_since = None
+  }
+  if bucket.is_limited() {
+    bucket.refill(now_us)
+    bucket.spend(count)
+  }
+}
+
+fn Lane::renew_breath(self : Lane, now_us : Int64) -> Unit {
+  if self.breath_sent >= breath_bytes {
+    self.breath_at_us = now_us
+    self.breath_sent = 0
+  }
+}
+
+///| How many bytes of its next message a lane may move now. `share` is what is left of its turn.
+fn Lane::allowed(self : Lane, bucket : Bucket, message : Message, share : Int, now_us : Int64) -> Int {
+  if !message.is_piece || !bucket.is_limited() || self.size > max_held { return no_limit }
+  let is_urgent = self.is_urgent()
+  if is_urgent && self.is_incoming {
+    let since = self.urgent_since.unwrap_or(now_us)
+    self.urgent_since = Some(since)
+    if now_us - since >= patience_us { return no_limit }
+  }
+  let room = bucket.room(now_us, is_urgent)
+  let most = if is_urgent || room < share { room } else { share }
+  self.renew_breath(now_us)
+  let floor = if now_us - self.breath_at_us >= breath_us { breath_bytes - self.breath_sent } else { 0 }
+  if floor > most { floor } else { most }
+}
+
+///| The bytes that may leave now, none if there are none. `Lane::moved` says how many did.
+fn Lane::ready(self : Lane, bucket : Bucket, share : Int, now_us : Int64) -> Bytes {
+  guard self.next() is Some(message) && message.left > 0 else { return Bytes::new(0) }
+  let allowed = self.allowed(bucket, message, share, now_us)
+  if allowed <= 0 { Bytes::new(0) } else { message.front(allowed) }
+}

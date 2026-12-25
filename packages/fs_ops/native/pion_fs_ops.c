@@ -298,6 +298,8 @@ static _Thread_local int64_t t_dir_syncs = 0;
 static _Thread_local int64_t t_full_syncs = 0;
 static _Thread_local int32_t t_dir_sync_error = 0;
 static _Thread_local int32_t t_full_sync_error = 0;
+// The errno this thread's next exchange of two names fails with (0: none).
+static _Thread_local int32_t t_exchange_error = 0;
 #endif
 
 // ---------------------------------------------------------------------------------------------
@@ -2767,6 +2769,66 @@ int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, co
     }
     close(d.dfd);
     close(s.dfd);
+    return rc;
+}
+
+// Two regular files trade names in one step. Every errno that says the kernel, its filter of system calls or the
+// filesystem has no such step is UNSUPPORTED (both are regular files, so EINVAL can only mean that too): the
+// caller then goes another way, and would try the same again for ever after any other error.
+static int32_t exchange_names(int xfd, const char *x, int yfd, const char *y) {
+    int e = ENOSYS;
+#ifdef PION_FS_OPS_TESTING
+    if (t_exchange_error != 0) {
+        e = t_exchange_error;
+        t_exchange_error = 0;
+    } else
+#endif
+    {
+#if defined(__APPLE__) && defined(RENAME_SWAP)
+        e = renameatx_np(xfd, x, yfd, y, RENAME_SWAP) == 0 ? 0 : errno;
+#elif defined(__linux__) && defined(SYS_renameat2)
+        e = syscall(SYS_renameat2, xfd, x, yfd, y, 2 /* RENAME_EXCHANGE */) == 0 ? 0 : errno;
+#else
+        (void)xfd, (void)x, (void)yfd, (void)y;
+#endif
+    }
+    if (e == 0) {
+        return 0;
+    }
+    return e == EINVAL || e == ENOSYS || e == ENOTSUP || e == EOPNOTSUPP ? PION_FS_OPS_E_UNSUPPORTED : map_errno(e);
+}
+
+int32_t pion_fs_ops_exchange_under(const char *root, int64_t root_len, const char *a, int64_t a_len, const char *b,
+                                   int64_t b_len, int32_t sync_dir) {
+    walk_t x, y;
+    int32_t rc = walk_under(root, root_len, a, a_len, 0, &x);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = walk_under(root, root_len, b, b_len, 0, &y);
+    if (rc != 0) {
+        close(x.dfd);
+        return rc;
+    }
+    struct stat st;
+    rc = lstat_at(x.dfd, x.leaf, &st);
+    if (rc == 0 && !S_ISREG(st.st_mode)) {
+        rc = nonreg_status(st.st_mode);
+    }
+    if (rc == 0) {
+        rc = lstat_at(y.dfd, y.leaf, &st);
+    }
+    if (rc == 0 && !S_ISREG(st.st_mode)) {
+        rc = nonreg_status(st.st_mode);
+    }
+    if (rc == 0) {
+        rc = exchange_names(x.dfd, x.leaf, y.dfd, y.leaf);
+    }
+    if (rc == 0 && sync_dir) {
+        rc = sync_moved(x.dfd, y.dfd);
+    }
+    close(y.dfd);
+    close(x.dfd);
     return rc;
 }
 
@@ -5419,6 +5481,33 @@ int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, 
 int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
                                       const char *dst, int64_t dst_len, int32_t sync_dir) {
     return publish_under(root, root_len, src, src_len, dst, dst_len, 1, sync_dir);
+}
+
+int32_t pion_fs_ops_exchange_under(const char *root, int64_t root_len, const char *a, int64_t a_len, const char *b,
+                                   int64_t b_len, int32_t sync_dir) {
+    (void)sync_dir;
+    walk_w_t x, y;
+    int32_t rc = walk_under(root, root_len, a, a_len, 0, &x);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = walk_under(root, root_len, b, b_len, 0, &y);
+    if (rc != 0) {
+        walk_w_free(&x);
+        return rc;
+    }
+    HANDLE h = open_leaf(&x, FILE_READ_ATTRIBUTES, SH_ALL, OPEN_EXISTING, 0, &rc);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        h = open_leaf(&y, FILE_READ_ATTRIBUTES, SH_ALL, OPEN_EXISTING, 0, &rc);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            rc = PION_FS_OPS_E_UNSUPPORTED; // Windows has no exchange of two names
+        }
+    }
+    walk_w_free(&y);
+    walk_w_free(&x);
+    return rc;
 }
 
 int32_t pion_fs_ops_write_atomic_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
@@ -8213,6 +8302,8 @@ void pion_fs_ops_test_fail_next_sync(int32_t dir_error, int32_t full_error) {
     t_dir_sync_error = dir_error;
     t_full_sync_error = full_error;
 }
+
+void pion_fs_ops_test_fail_next_exchange(int32_t error) { t_exchange_error = error; }
 int32_t pion_fs_ops_test_watch_inject_overflow(int64_t handle) {
     pion_fs_ops_slot_t *s = acquire(handle, 1 << KIND_WATCH);
     if (s == NULL) {

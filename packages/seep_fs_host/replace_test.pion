@@ -1,0 +1,220 @@
+import "dstate_sync"
+import "fs_ops"
+
+fn trashed(fs : MemFs, data : Bytes) -> Bool { all_contents(fs, true).get(hex(whole_digest(data)).slice(0, 12)).is_some() }
+
+test "a replaced file goes to the trash and its path is never missing" {
+  for swaps in [true, false] {
+    let net = Net::new(2, 700)
+    let (a, b) = (net.fs(0), net.fs(1))
+    b.swaps = swaps
+    let (old, new) = (film(701), film(702))
+    a.put("dir/film.bin", old)
+    a.text("note", "first")
+    net.start()
+    let _ = net.link(0, 1)
+    net.settle()
+    b.kept = "dir/film.bin"
+    a.put("dir/film.bin", new)
+    a.text("note", "second")
+    net.settle()
+    net.expect_same()
+    check(b.content("dir/film.bin") == Some(new) && b.content("note") == Some("second".to_bytes()), "the new version is not there")
+    check(trashed(b, old) && trashed(b, "first".to_bytes()), "the old version is not in the trash")
+    check((b.gaps == 0) == swaps, "the path was missing " + b.gaps.to_string() + " times")
+    check(must(net.host(1).index.count("SELECT count(*) FROM trash WHERE state=1")) == 2, "the trash is not written down")
+    // It leaves the trash with the rest once its time is over.
+    net.pass(31L * 86400000L)
+    net.pass(61000L)
+    check(!trashed(b, old) && must(net.host(1).index.count("SELECT count(*) FROM trash")) == 0, "the trash was not emptied")
+    if !swaps {
+      a.text("note", "third")
+      net.settle()
+      check(b.swap_tries == 1, "a disk that cannot do it was asked " + b.swap_tries.to_string() + " times")
+      // Another disk may be able to.
+      b.swaps = true
+      must(net.host(1).accept_root())
+      b.kept = "note"
+      b.gaps = 0
+      a.text("note", "fourth")
+      net.settle()
+      net.expect_same()
+      check(b.content("note") == Some("fourth".to_bytes()) && b.swap_tries > 1 && b.gaps == 0, "the new disk was not asked")
+    }
+    net.close()
+  }
+}
+
+test "an edit in the last moment before a swap stays where it is" {
+  let net = Net::new(2, 710)
+  let (a, b) = (net.fs(0), net.fs(1))
+  a.text("note", "first")
+  net.start()
+  let stream = net.link(0, 1)
+  net.settle()
+  let mut seen = false
+  b.before_swap = Some(fn() {
+    b.text("note", "written here just now")
+    seen = true
+  })
+  a.text("note", "second")
+  let _ = net.run_until(fn() { seen })
+  check(seen && b.content("note") == Some("written here just now".to_bytes()), "the edit is not in its place")
+  net.settle()
+  net.pass(61000L)
+  net.expect_same()
+  for text in ["written here just now", "second"] {
+    check(all_contents(b, false).get(hex(whole_digest(text.to_bytes())).slice(0, 12)).is_some(), text + " is gone\n" + net.describe(1))
+  }
+  let _ = stream
+  net.close()
+}
+
+///| Both devices change one file apart from each other, and the first one's version wins. Returns that
+///| version and the one that lost.
+fn part_ways(net : Net, seed : Int) -> (Bytes, Bytes) {
+  let (a, b) = (net.fs(0), net.fs(1))
+  a.put("film.bin", film(seed))
+  net.start()
+  let stream = net.link(0, 1)
+  net.settle()
+  net.cut(stream)
+  let (won, lost) = (film(seed + 1), film(seed + 2))
+  b.put("film.bin", lost)
+  net.settle()
+  net.pass(1000L)
+  a.put("film.bin", won)
+  net.settle()
+  (won, lost)
+}
+
+test "a stage that waits for a copy is not fetched twice when another key goes first" {
+  let net = Net::new(2, 720)
+  let (won, lost) = part_ways(net, 721)
+  let (a, b) = (net.fs(0), net.fs(1))
+  net.nodes[1].copy_turns = 600
+  let _ = net.link(0, 1)
+  let name = hex(whole_digest(won))
+  check(net.run_until(fn() { net.host(1).sealed.get(name).is_some() && net.host(1).held.length() > 0 }), "nothing had to wait")
+  // While the copy goes on, other files come and are shown.
+  for i in 0..<4 {
+    a.text("other" + i.to_string(), "other " + i.to_string())
+    // The clock goes on although the copy keeps the device busy.
+    let is_there = fn() {
+      net.wait(50L)
+      b.content("other" + i.to_string()).is_some()
+    }
+    check(net.run_until(is_there), "a waiting key held up another one")
+    check(b.content("film.bin") == Some(lost), "the copy was over too soon")
+  }
+  net.settle()
+  net.expect_same()
+  check(b.content("film.bin") == Some(won) && all_contents(b, false).get(hex(whole_digest(lost)).slice(0, 12)).is_some(), "a version is gone")
+  let mut asked = 0
+  for digest in net.nodes[1].asked_for { if digest == name { asked = asked + 1 } }
+  check(asked == 1, "the content was asked for " + asked.to_string() + " times")
+  net.close()
+}
+
+test "a file that cannot be read for a while is replaced only after it was copied" {
+  // One time the disk recovers soon, one time only the file in the trash can be read.
+  for soon in [true, false] {
+    let net = Net::new(2, 730)
+    let (won, lost) = part_ways(net, 731)
+    let b = net.fs(1)
+    b.unreadable.set("film.bin", true)
+    let _ = net.link(0, 1)
+    let name = hex(whole_digest(won))
+    let _ = net.run_until(fn() { net.host(1).sealed.get(name).is_some() })
+    for _ in 0..<5 { net.pass(1000L) }
+    check(b.content("film.bin") == Some(lost), "the file was replaced before its bytes were safe\n" + net.describe(1))
+    check(net.host(1).retries.length() > 0, "nobody tries again")
+    if soon { b.unreadable.remove("film.bin") }
+    for _ in 0..<20 { net.pass(5000L) }
+    b.unreadable.remove("film.bin")
+    net.pass(61000L)
+    check(b.content("film.bin") == Some(won), "the winner is not shown\n" + net.describe(1))
+    check(all_contents(b, false).get(hex(whole_digest(lost)).slice(0, 12)).is_some(), "the other version is only in the trash\n" + net.describe(1))
+    net.settle()
+    net.expect_same()
+    check(net.host(1).retries.length() == 0 && net.host(1).reading.length() == 0, "a file is still held")
+    net.close()
+  }
+}
+
+let resumed_chunks : Int = 12
+
+///| A download that ended in the middle, on a device that is off.
+fn interrupted(seed : Int) -> (Net, Bytes) {
+  let net = Net::new(2, seed)
+  let bytes = noise(resumed_chunks * dstate_sync::fastcdc_avg_size, seed + 1)
+  net.fs(0).put("film.bin", bytes)
+  net.start()
+  let stream = net.link(0, 1)
+  let digest = whole_digest(bytes)
+  check(net.run_until(fn() { must(net.host(1).index.stage_bits(digest)) is Some(bits) && bits[0].to_int() % 16 == 15 }), "nothing came")
+  net.cut(stream)
+  net.settle()
+  net.shut(1)
+  (net, bytes)
+}
+
+test "a restart reads and hashes nothing of a download again" {
+  let (net, bytes) = interrupted(740)
+  let b = net.fs(1)
+  let before = b.read_bytes
+  must(net.open(1))
+  net.settle()
+  check(net.host(1).work().checked == 0 && b.read_bytes - before < 1000L, "the stage was read")
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  check(net.chunk_bytes == bytes.length().to_int64(), "chunks came twice")
+  check(net.host(1).work().checked == 1, "the whole has to be checked once")
+  net.close()
+
+  // One that was checked already is shown without another look.
+  let net = Net::new(2, 742)
+  net.fs(0).put("film.bin", bytes)
+  net.start()
+  let _ = net.link(0, 1)
+  let name = hex(whole_digest(bytes))
+  check(net.run_until(fn() { net.host(1).sealed.get(name).is_some() }), "the download did not end")
+  check(net.fs(1).content("film.bin").is_none(), "the file is shown already")
+  net.reopen(1)
+  let before = net.fs(1).read_bytes
+  let received = net.chunk_bytes
+  let _ = net.link(0, 1)
+  net.settle()
+  check(net.chunk_bytes == received, "chunks came twice")
+  check(net.fs(1).content("film.bin") == Some(bytes), "the file is not shown")
+  check(net.host(1).work().checked == 0 && net.fs(1).read_bytes - before < 1000L, "the stage was read")
+  net.close()
+}
+
+test "chunks that were damaged or lost while the device was off are fetched again, and no others" {
+  for cut in [false, true] {
+    let (net, bytes) = interrupted(750)
+    let digest = whole_digest(bytes)
+    guard net.fs(1).find(stage_name(digest)) is Ok(stage) else { panic("no stage") }
+    let first = must(sync_result(manifest_of(bytes).chunk_len(0)))
+    if cut { stage.data = stage.data.slice(0, first + 10) } else {
+      let bad = stage.data.slice(0, stage.data.length())
+      bad[first + 5] = (255 - bad[first + 5].to_int()).to_byte()
+      stage.data = bad
+    }
+    must(net.open(1))
+    net.settle()
+    check(net.host(1).work().checked == 0, "the stage was read")
+    if cut { check(must(net.host(1).index.stage_bits(digest)) is Some(bits) && bits[0].to_int() == 1, "lost chunks still count") }
+    let before = net.chunk_bytes
+    let _ = net.link(0, 1)
+    net.settle()
+    net.expect_same()
+    check(net.fs(1).content("film.bin") == Some(bytes), "the download did not heal")
+    let again = net.chunk_bytes - bytes.length().to_int64()
+    check(again > 0L && before > 0L && (cut || again <= dstate_sync::fastcdc_max_size.to_int64()), again.to_string() + " bytes came again")
+    check(net.host(1).work().checked == (if cut { 1 } else { 2 }), "checked " + net.host(1).work().checked.to_string() + " times")
+    net.close()
+  }
+}

@@ -66,6 +66,8 @@ struct Node {
   faults : Array[String]
   ///| What the host asked of the engine, for budgets.
   mut wanted : Int
+  ///| Digests it asked for, once for each time.
+  asked_for : Array[String]
   mut announced : Int
   ///| Jobs end in any order and take any time, as on threads.
   mut jumbled : Bool
@@ -126,7 +128,7 @@ fn Net::new(count : Int, seed : Int) -> Net {
     fs.watching = true
     net.nodes.push(Node::{
       fs, db: net.dir + "/" + i.to_string() + ".db", options: Options::default(), skew: 0L, host: None, engine: None,
-      caught_up: false, faults: [], wanted: 0, announced: 0,
+      caught_up: false, faults: [], wanted: 0, asked_for: [], announced: 0,
       jumbled: false, copy_turns: 0, late: [],
     })
   }
@@ -236,7 +238,10 @@ fn Net::give(self : Net, i : Int, event : seep::SeepEvent) -> Unit {
   if node.fs.dead { return }
   guard node.engine is Some(engine) && node.host is Some(host) else { return }
   match event {
-    WantBlob(_) => node.wanted = node.wanted + 1
+    WantBlob(reference) => {
+      node.wanted = node.wanted + 1
+      node.asked_for.push(hex(reference.digest.to_bytes()))
+    }
     LocalDelta(_) => node.announced = node.announced + 1
     _ => ()
   }

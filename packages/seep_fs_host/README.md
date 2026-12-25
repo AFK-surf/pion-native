@@ -44,11 +44,16 @@ peers refuse its deltas.
   only then moved into place. Before a batch of moves starts, each one is written down.
 - **Nothing is overwritten unseen.** A file that changed since the last scan is scanned first.
   What a peer replaces or deletes goes to `.seep-trash/`, for 30 days by default.
+- **A replaced file is never missing.** The new version and the old one trade places in one step, so
+  that whoever opens the path gets one of them. Where the filesystem cannot do that (Windows, some
+  network and FUSE filesystems), the old version is moved away first, as for a deletion.
 - **An empty disk is not a deletion.** The folder has a marker file, `.seep-folder`. While it is
   missing, nothing is read, written or announced (`accept_root` makes a new one). A scan that finds
   too many deletions waits for `confirm_deletes` or `restore_deletes`.
 - **One path cannot stop the others.** A locked file, a name this system cannot store or a full disk
-  becomes an entry in `issues`, which is tried again later and less often each time.
+  becomes an entry in `issues`, which is tried again later and less often each time. A file here that
+  cannot be read while its content is needed for another is asked for again, 6 times within about a
+  minute, before its chunks are downloaded. It stays where it is.
 - **Damaged bytes are never served.** Every chunk is hashed against the hash the engine expects
   before it goes out, and against the manifest before it is used.
 - **A restored backup of the index is safe.** Local changes get no sequence number before
@@ -62,8 +67,15 @@ A scan reads directories, and it hashes only files whose size, times or inode ch
 that the watcher reports reads one directory. Without a watcher full scans find the changes
 (`unwatched_rescan_ms`). Up to 1024 files share one transaction and one delta.
 
-A new version of a file takes the chunks it can from the version before, from files with the same
-content and from the trash, and downloads the rest. An interrupted download goes on where it ended.
+A new version of a file, or a new file, takes the chunks it can from the version before, from any
+other file of the folder and from the trash, and downloads the rest. For that the index knows where
+each chunk of a file of several chunks lies, which takes about 21 bytes for each of them. Only the
+first 8 bytes of a hash are looked up there, and what is found is hashed in full before it is used.
+
+An interrupted download goes on where it ended. What was written and flushed before a restart is not
+read again: the finished file is checked once, before it is moved into place. If a part of it turns
+out to be damaged, only that part is fetched again.
+
 Manifests are stored and read in pages, so a file of 100 GiB needs little memory. The engine gets
 at most 256 downloads at a time.
 
@@ -73,5 +85,5 @@ at most 256 downloads at a time.
   `Permissions`, their mode. Owners, extended attributes and special files are not.
 - Two names that differ only in case, or that Windows cannot store, are kept apart or reported as
   `seep_fs` says.
-- An index that another version of this package made is refused and left as it is. Remove it to start
-  anew. The folder is then compared with its peers, and equal files are not downloaded again.
+- The index of the version before is brought up to date when it is opened, and older versions of this
+  package then refuse it. Any other index is refused and left as it is. Remove it to start anew. The folder is then compared with its peers, and equal files are not downloaded again.

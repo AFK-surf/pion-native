@@ -99,8 +99,9 @@ fn second_tree(a : MemFs) -> Unit {
 
 ///| Run both devices from nothing to the second tree while the machine `who` dies at a step. Returns
 ///| whether it lived that long.
-fn crash_run(who : Int, first : Bool, stop : Int, loss : Loss, again : Int) -> Bool {
+fn crash_run(who : Int, first : Bool, stop : Int, loss : Loss, again : Int, swaps : Bool) -> Bool {
   let net = Net::new(2, stop)
+  for i in 0..<2 { net.fs(i).swaps = swaps }
   let a = net.fs(0)
   first_tree(a)
   if !first {
@@ -137,12 +138,12 @@ fn crash_run(who : Int, first : Bool, stop : Int, loss : Loss, again : Int) -> B
   died
 }
 
-fn crash_sweep(who : Int, first : Bool, stride : Int) -> Int {
+fn crash_sweep(who : Int, first : Bool, stride : Int, swaps~ : Bool = true) -> Int {
   let mut stop = 1
   while true {
     let losses = [Loss::Everything, Loss::OnlyBytes, Loss::Random(stop), Loss::Random(stop * 7 + 1)]
     let loss = losses[stop / stride % 4]
-    if !crash_run(who, first, stop, loss, if stop / stride % 3 == 0 { 1 + stop % 9 } else { 0 }) { return stop }
+    if !crash_run(who, first, stop, loss, if stop / stride % 3 == 0 { 1 + stop % 9 } else { 0 }, swaps) { return stop }
     stop = stop + stride
   }
   stop
@@ -155,3 +156,5 @@ test "a receiver may die at any step of the first download" { check(crash_sweep(
 test "a sender may die at any step while it announces changes" { check(crash_sweep(0, false, 1) > 3, "no steps") }
 
 test "a receiver may die at any step while it follows changes" { check(crash_sweep(1, false, 1) > 30, "no steps") }
+
+test "a receiver may die at any step where files cannot trade places" { check(crash_sweep(1, false, 3, swaps=false) > 30, "no steps") }

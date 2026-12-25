@@ -180,6 +180,10 @@ int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, 
 // (mk for dst) Moves regular file `src` over `dst` (which must be absent or a regular file).
 int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
                                       const char *dst, int64_t dst_len, int32_t sync_dir);
+// Exchanges two existing regular files atomically: at any moment both names lead to one of them.
+// UNSUPPORTED, with nothing changed, where the system (Windows) or the filesystem cannot.
+int32_t pion_fs_ops_exchange_under(const char *root, int64_t root_len, const char *a, int64_t a_len, const char *b,
+                                   int64_t b_len, int32_t sync_dir);
 // (mk) Atomic temp + fsync + rename inside the confined parent; `mode <= 0`: 0600.
 int32_t pion_fs_ops_write_atomic_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
                                    const uint8_t *data, int64_t len, int32_t mode, int32_t sync_dir);
@@ -364,6 +368,8 @@ size_t pion_fs_ops_test_trimmed_units(const uint16_t *p, size_t n);
 int64_t pion_fs_ops_test_dir_syncs(void);
 int64_t pion_fs_ops_test_full_syncs(void);
 void pion_fs_ops_test_fail_next_sync(int32_t dir_error, int32_t full_error);
+// The errno the next exchange of this thread fails with, with nothing changed.
+void pion_fs_ops_test_fail_next_exchange(int32_t error);
 #if !defined(_WIN32)
 // pion_fs_ops_unix_time_ns read from another clock id.
 int64_t pion_fs_ops_test_unix_ns_of_clock(int32_t clock);

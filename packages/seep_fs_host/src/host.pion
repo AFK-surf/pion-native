@@ -152,6 +152,8 @@ pub struct Host {
   priv busy : Map[String, Bool]
   ///| Files that copies read, and how many do.
   priv reading : Map[String, Int]
+  ///| Copies that could not read a file, by digest.
+  priv retries : Map[String, Retry]
   ///| Keys that wait for the end of a copy, since it reads what they would replace.
   priv held : Map[String, Bool]
   priv mut next_job : Int
@@ -159,6 +161,8 @@ pub struct Host {
   priv mut ready : Bool
   priv mut now_ms : Int64
   priv mut root_ok : Bool
+  ///| Whether files can trade places on this disk, until a try says no. Another disk is asked again.
+  priv mut swaps : Bool
   priv mut broken : Option[String]
   priv mut selection : Option[Array[String]]
   priv mut issues_due : Int64
@@ -175,6 +179,8 @@ pub struct Work {
   pub mut listed : Int
   pub mut hashed : Int
   pub mut copied_bytes : Int64
+  ///| Times a finished download was read back to check it. A restart trusts what was checked before.
+  pub mut checked : Int
   pub mut projected : Int
   pub mut batches : Int
 }
@@ -191,7 +197,18 @@ struct Want {
   keys : Map[String, Bool]
   ///| Whether the queue, the engine or a job is after it. If not, the next key that wants it has to ask again.
   mut asked : Bool
+  ///| How often what was fetched turned out to be damaged on the disk.
+  mut damaged : Int
 }
+
+///| A copy whose sources gave an error. They stay where they are until it worked, or did not for a while.
+struct Retry {
+  paths : Array[String]
+  tries : Int
+  due : Int64
+}
+
+let copy_tries : Int = 6
 
 struct Pending {
   digest : Bytes
@@ -253,9 +270,9 @@ fn Host::open_on(
   let host = Host::{
     fs, root, workers, replies: Channel::new(0), index, clock, actor, options, events: [], own_jobs: [], purposes: Map::new(),
     scan: Scan::new(), writes: Map::new(), storing: Map::new(), wants: Map::new(), want_of: Map::new(), unwanted: [], queue: [], active: Map::new(), rotate_due: 0L, sealed: Map::new(),
-    filling: Map::new(), asked: [], loaded: [], loaded_chunks: 0, refused: Map::new(), refused_due: 0L, local: [], in_flight: Map::new(), busy: Map::new(), reading: Map::new(), held: Map::new(), next_job: 1, publishing: false,
-    ready: !options.wait_for_peer, now_ms, root_ok, broken: None, selection: None, issues_due: 0L, purge_due: 0L,
-    trash_blocked: false, root_due: 0L, idle_commits: -1, work: Work::{ listed: 0, hashed: 0, copied_bytes: 0L, projected: 0, batches: 0 },
+    filling: Map::new(), asked: [], loaded: [], loaded_chunks: 0, refused: Map::new(), refused_due: 0L, local: [], in_flight: Map::new(), busy: Map::new(), reading: Map::new(), retries: Map::new(), held: Map::new(), next_job: 1, publishing: false,
+    ready: !options.wait_for_peer, now_ms, root_ok, swaps: true, broken: None, selection: None, issues_due: 0L, purge_due: 0L,
+    trash_blocked: false, root_due: 0L, idle_commits: -1, work: Work::{ listed: 0, hashed: 0, copied_bytes: 0L, checked: 0, projected: 0, batches: 0 },
   }
   match host.recover() {
     Ok(_) => Ok(host)
@@ -315,8 +332,10 @@ fn write_marker(fs : dyn Vfs, id : Bytes) -> Result[Unit, String] {
 
 ///| Whether this is still the tree the index speaks of.
 fn Host::check_root(self : Host) -> Bool {
+  let was_ok = self.root_ok
   let expected = self.index.setting("root")
   self.root_ok = expected is Ok(Some(id)) && read_marker(self.fs) is Some(found) && found == id
+  if self.root_ok && !was_ok { self.swaps = true }
   self.root_ok
 }
 
@@ -327,6 +346,7 @@ pub fn Host::accept_root(self : Host) -> Result[Unit, String] {
   write_marker(self.fs, id)?
   learn_case(self.fs, self.index)?
   self.root_ok = true
+  self.swaps = true
   self.scan.full_due = 0L
   Ok(())
 }
@@ -338,11 +358,12 @@ fn Host::recover(self : Host) -> Result[Unit, String] {
   let index = self.index
   if self.root_ok {
     // An entry whose move was planned may be at either end or both.
-    let planned = index.query("SELECT seq,path,archive FROM trash WHERE state=0", params())?
+    let planned = index.query("SELECT seq,path,archive,fresh FROM trash WHERE state=0", params())?
     index.transaction(fn() {
       for r in 0..<planned.rows() {
         let path = planned.string(r, 1).unwrap_or("")
         let archive = planned.string(r, 2).unwrap_or("")
+        if planned.bytes(r, 3) is Some(digest) { self.put_back(path, archive, digest)? }
         self.doubt_row(path)?
         let both = self.fs.stat(path) is Ok(a) && self.fs.stat(archive) is Ok(b) && a == b
         if both { let _ = self.fs.unlink(archive) }
@@ -357,6 +378,19 @@ fn Host::recover(self : Host) -> Result[Unit, String] {
     self.recover_stages()?
   }
   self.offer_all()
+}
+
+///| A swap ended between its two moves if the replaced file is still in its place: what lies in the trash
+///| is then the stage. In doubt it stays in the trash, and the content is copied or fetched once more.
+fn Host::put_back(self : Host, path : String, archive : String, digest : Bytes) -> Result[Unit, String] {
+  guard self.index.file_at(path)? is Some(row) && self.fs.stat(path) is Ok(now) && now == row.stat else { return Ok(()) }
+  guard self.fs.stat(archive) is Ok(moved) && moved != now else { return Ok(()) }
+  if is_gone(self.fs.stat(stage_name(digest))) {
+    fs_result(self.fs.rename(archive, stage_name(digest)))?
+  } else { fs_result(self.fs.unlink(archive))? }
+  fs_result(self.fs.sync_dir(""))?
+  fs_result(self.fs.sync_dir(parent_of(archive)))?
+  fs_result(self.fs.flush_drive())
 }
 
 ///| Drop the row of a path and let its key be shown again.
@@ -378,19 +412,38 @@ fn Host::doubt_row(self : Host, path : String) -> Result[Unit, String] {
   self.forget_row(path)
 }
 
+///| What the index says of a stage was flushed before it was written down, so no chunk is hashed again. Only
+///| a stage that is too short for its chunks has lost some.
 fn Host::recover_stages(self : Host) -> Result[Unit, String] {
   let known : Map[String, Bool] = Map::new()
   let gone : Array[Bytes] = []
-  let rows = self.index.query("SELECT b.digest FROM stages s JOIN blobs b ON b.id=s.blob WHERE s.page=0", params())?
+  let cut : Array[(Bytes, Bytes)] = []
+  let rows = self.index.query("SELECT b.digest,b.size FROM stages s JOIN blobs b ON b.id=s.blob WHERE s.page=0", params())?
   for r in 0..<rows.rows() {
-    guard rows.bytes(r, 0) is Some(digest) else { continue }
-    if self.fs.stat(stage_name(digest)) is Ok(_) { known.set(stage_name(digest), true) } else { gone.push(digest) }
+    guard rows.bytes(r, 0) is Some(digest) && rows.int64(r, 1) is Some(size) else { continue }
+    guard self.fs.stat(stage_name(digest)) is Ok(stat) && stat.size <= size else { gone.push(digest); continue }
+    known.set(stage_name(digest), true)
+    if stat.size == size { continue }
+    guard self.index.manifest(digest)? is Some(manifest) && self.index.stage_bits(digest)? is Some(bits) else { continue }
+    let mut lost = false
+    let mut at = 0L
+    let left = Bytes::new(bits.length())
+    for i in 0..<manifest.chunk_count() {
+      at = at + sync_result(manifest.chunk_len(i))?.to_int64()
+      if !bit(bits, i) { continue }
+      if at <= stat.size { set_bit(left, i) } else { lost = true }
+    }
+    if lost { cut.push((digest, left)) }
   }
   for item in fs_result(self.fs.list(""))? {
     if item.name.starts_with(stage_prefix) && known.get(item.name).is_none() { let _ = self.fs.unlink(item.name) }
   }
   self.index.transaction(fn() {
     for digest in gone { self.index.drop_stage(digest)? }
+    for item in cut {
+      let (digest, left) = item
+      self.index.save_stage(digest, left)?
+    }
     Ok(())
   })
 }
@@ -660,8 +713,9 @@ fn Host::finish(self : Host, purpose : Purpose, outcome : Outcome) -> Result[Uni
     HashFor(found) => self.hashed(found, outcome)
     StoreFor(stages) => self.stored(stages, outcome)
     CopyFor(digest, token, sources) => {
+      let taken = self.copied(digest, token, outcome)
       self.release(sources)
-      self.copied(digest, token, outcome)
+      taken
     }
     SealFor(digest) => self.sealed_stage(digest, outcome)
     ReadFor(token, path, digest) => {
@@ -751,20 +805,50 @@ fn Host::stage_full(self : Host, digest : Bytes) -> Result[Unit, String] {
   self.active.remove(name)
   if self.sealed.get(name).is_some() || self.filling.get(name).is_some() { return Ok(()) }
   guard self.index.blob_size(digest)? is Some((size, count)) else { return Ok(()) }
-  self.filling.set(name, true)
-  if count > 1 {
-    self.start(Seal(digest.to_imm(), size), SealFor(digest))
-    return Ok(())
+  if count == 1 { return self.stage_sealed(digest) }
+  if self.index.sealed_at(digest)? is Some(at) && self.fs.stat(stage_name(digest)) is Ok(stat) && stat.size == size &&
+  stat.mtime_ns == at {
+    // Checked before a restart, and not touched since.
+    return self.stage_sealed(digest)
   }
-  self.sealed_stage(digest, Sealed(true))
+  guard self.index.manifest(digest)? is Some(manifest) else { return Ok(()) }
+  self.filling.set(name, true)
+  self.start(Seal(digest.to_imm(), size, manifest.packed_entries_bytes().to_imm()), SealFor(digest))
+  Ok(())
+}
+
+fn Host::stage_sealed(self : Host, digest : Bytes) -> Result[Unit, String] {
+  self.sealed.set(hex(digest), true)
+  self.wake(digest)
 }
 
 fn Host::sealed_stage(self : Host, digest : Bytes, outcome : Outcome) -> Result[Unit, String] {
   let name = hex(digest)
   self.filling.remove(name)
-  if outcome is Sealed(true) {
-    self.sealed.set(name, true)
-    return self.wake(digest)
+  self.work.checked = self.work.checked + 1
+  guard self.index.blob_size(digest)? is Some((_, count)) else { return Ok(()) }
+  match outcome {
+    Sealed(at) => {
+      self.index.transaction(fn() { self.index.seal_stage(digest, at) })?
+      return self.stage_sealed(digest)
+    }
+    Damaged(good) if !is_full(good.to_bytes(), count) => {
+      self.index.transaction(fn() { self.index.save_stage(digest, good.to_bytes()) })?
+      return self.fetch_again(digest)
+    }
+    Failed(Moved) => {
+      self.index.transaction(fn() { self.index.drop_stage(digest) })?
+      let _ = self.fs.unlink(stage_name(digest))
+      return self.fetch_again(digest)
+    }
+    Failed(why) => {
+      if self.wants.get(name) is Some(want) {
+        want.asked = false
+        for key in want.keys.keys() { self.note(key, issue_of(why), why.text())? }
+      }
+      return Ok(())
+    }
+    _ => ()
   }
   // Every chunk fits the manifest, so whoever wrote the version named the wrong digest.
   self.index.transaction(fn() { self.index.drop_stage(digest) })?
@@ -778,6 +862,19 @@ fn Host::sealed_stage(self : Host, digest : Bytes, outcome : Outcome) -> Result[
   Ok(())
 }
 
+///| Ask for the chunks a stage has lost, at once the first time and later like any other trouble.
+fn Host::fetch_again(self : Host, digest : Bytes) -> Result[Unit, String] {
+  guard self.wants.get(hex(digest)) is Some(want) else { return Ok(()) }
+  want.damaged = want.damaged + 1
+  if want.damaged == 1 {
+    self.queue.push(hex(digest))
+    return Ok(())
+  }
+  want.asked = false
+  for key in want.keys.keys() { self.note(key, IssueKind::Io, "the disk does not keep what was downloaded")? }
+  Ok(())
+}
+
 ///| Let the keys that waited for this content be shown.
 fn Host::wake(self : Host, digest : Bytes) -> Result[Unit, String] {
   self.index.transaction(fn() {
@@ -786,52 +883,147 @@ fn Host::wake(self : Host, digest : Bytes) -> Result[Unit, String] {
   })
 }
 
+///| Missing chunks of a manifest, and the files that should have them.
+struct Search {
+  entries : Bytes
+  ///| Chunks that no place was found for yet, by the first bytes of their hash.
+  wanted : Map[Int64, Array[Int]]
+  ///| Chunks that are here or have a place.
+  placed : Bytes
+  mut left : Int
+  pieces : Array[Piece]
+  ///| Files that `pieces` or `cut` name.
+  paths : Map[String, Bool]
+  ///| Files to be cut into chunks, since their manifest is not known.
+  cut : Array[String]
+}
+
+fn Search::new(entries : Bytes, bits : Bytes) -> Search {
+  let wanted : Map[Int64, Array[Int]] = Map::new()
+  let mut left = 0
+  for i in 0..<entries.length() / dstate_sync::manifest_entry_bytes {
+    if bit(bits, i) { continue }
+    left = left + 1
+    match wanted.get(hash8(entries, i)) {
+      Some(places) => places.push(i)
+      None => wanted.set(hash8(entries, i), [i])
+    }
+  }
+  Search::{ entries, wanted, placed: bits.slice(0, bits.length()), left, pieces: [], paths: Map::new(), cut: [] }
+}
+
+let most_cut : Int = 16
+///| How many chunks are looked up, and how many files with other content are read for them.
+let most_lookups : Int = 1024
+let most_relatives : Int = 64
+
+///| Take from a file what its manifest says it has. One that changed since may still have some of it.
+fn Host::search_file(self : Host, search : Search, row : FileRow, may_cut : Bool) -> Result[Unit, String] {
+  if search.left == 0 || row.stat.kind != fs_ops::FileKind::File || search.paths.get(row.path).is_some() { return Ok(()) }
+  let same = self.fs.stat(row.path) is Ok(stat) && stat == row.stat
+  if !same || row.digest.is_none() {
+    if may_cut && search.cut.length() < most_cut {
+      search.paths.set(row.path, true)
+      search.cut.push(row.path)
+    }
+    return Ok(())
+  }
+  guard row.digest is Some(digest) && self.index.manifest(digest)? is Some(manifest) else { return Ok(()) }
+  let entries = manifest.packed_entries_bytes()
+  let mut offset = 0L
+  for i in 0..<manifest.chunk_count() {
+    if search.wanted.get(hash8(entries, i)) is Some(places) {
+      for index in places {
+        if bit(search.placed, index) || entry_hash(entries, i) != entry_hash(search.entries, index) { continue }
+        set_bit(search.placed, index)
+        search.left = search.left - 1
+        search.pieces.push(Piece::{ path: row.path, offset, index })
+        search.paths.set(row.path, true)
+      }
+    }
+    offset = offset + entry_len(entries, i).to_int64()
+  }
+  Ok(())
+}
+
+///| Look for the chunks that are still missing in files of any name.
+fn Host::search_everywhere(self : Host, search : Search, digest : Bytes) -> Result[Unit, String] {
+  // One chunk leads to its neighbours, so a sample of a huge manifest finds what it shares with another one.
+  let stride = search.left / most_lookups + 1
+  let tried : Map[String, Bool] = Map::new()
+  let mut missing = 0
+  for i in 0..<search.entries.length() / dstate_sync::manifest_entry_bytes {
+    if search.left == 0 || tried.length() >= most_relatives { return Ok(()) }
+    if bit(search.placed, i) { continue }
+    missing = missing + 1
+    if missing % stride != 0 { continue }
+    for other in self.index.located(hash8(search.entries, i), digest)? {
+      if tried.get(hex(other)).is_some() { continue }
+      tried.set(hex(other), true)
+      for row in self.index.files("digest=? LIMIT 4", params().push_blob(other.as_view()))? {
+        self.search_file(search, row, false)?
+        if search.paths.get(row.path).is_some() { break }
+      }
+    }
+  }
+  Ok(())
+}
+
 ///| Fill a stage from files that are here already. `token` is set when the engine asked.
 fn Host::resolve(
   self : Host, manifest : dstate_sync::PackedBlobManifest, token : Option[Int],
 ) -> Result[Unit, String] {
   let digest = manifest.digest
   let name = hex(digest)
-  let sources : Array[String] = []
-  let seen : Map[String, Bool] = Map::new()
-  let add = fn(rows : Array[FileRow]) -> Unit {
-    for row in rows {
-      if row.stat.kind == fs_ops::FileKind::File && seen.get(row.path).is_none() && sources.length() < 16 {
-        seen.set(row.path, true)
-        sources.push(row.path)
-      }
-    }
-  }
-  add(self.index.files("digest=? LIMIT 4", params().push_blob(digest.as_view()))?)
+  let bits = self.index.stage_bits(digest)?.unwrap_or(Bytes::new((manifest.chunk_count() + 7) / 8))
+  let search = Search::new(manifest.packed_entries_bytes(), bits)
+  for row in self.index.files("digest=? LIMIT 4", params().push_blob(digest.as_view()))? { self.search_file(search, row, true)? }
   // One chunk is the whole file, so only the same content can have it.
   if manifest.chunk_count() > 1 && self.wants.get(name) is Some(want) {
     for key in want.keys.keys() {
-      if sources.length() >= 12 { break }
-      add(self.index.files("key=? LIMIT 4", params().push_text(key))?)
+      if search.left == 0 || search.paths.length() >= 12 { break }
+      for row in self.index.files("key=? LIMIT 4", params().push_text(key))? { self.search_file(search, row, true)? }
       // A file that was moved and then changed is still there under its old name.
       let base = base_of(key)
-      for row in self.index.files("state=1 LIMIT 256", params())? { if base_of(row.key) == base { add([row]) } }
+      for row in self.index.files("state=1 LIMIT 256", params())? {
+        if base_of(row.key) == base { self.search_file(search, row, true)? }
+      }
     }
+    self.search_everywhere(search, digest)?
+  }
+  if search.left > 0 && (manifest.chunk_count() > 1 || token.is_none()) && self.wants.get(name).is_some() {
     // Or it left the tree a moment ago.
     let trash = self.index.query("SELECT archive FROM trash ORDER BY seq DESC LIMIT 64", params())?
     for r in 0..<trash.rows() {
-      if sources.length() >= 16 { break }
+      if search.cut.length() >= most_cut { break }
       let archive = trash.string(r, 0).unwrap_or("")
       let size = if self.fs.stat(archive) is Ok(stat) { stat.size } else { 0L }
       let wanted = manifest.total_bytes
-      if archive.starts_with(trash_dir) && size / 4L <= wanted && wanted / 4L <= size { sources.push(archive) }
+      let alike = if manifest.chunk_count() == 1 { size == wanted } else { size / 4L <= wanted && wanted / 4L <= size }
+      if archive.starts_with(trash_dir) && alike {
+        search.paths.set(archive, true)
+        search.cut.push(archive)
+      }
     }
   }
-  let bits = self.index.stage_bits(digest)?.unwrap_or(Bytes::new((manifest.chunk_count() + 7) / 8))
-  if sources.length() == 0 {
+  let paths = search.paths.keys()
+  if paths.length() == 0 {
+    self.drop_retry(name)
     self.answer_resolved(token, bits)
-    return if is_full(bits, manifest.chunk_count()) { self.stage_full(digest) } else { Ok(()) }
+    if is_full(bits, manifest.chunk_count()) { return self.stage_full(digest) }
+    if token.is_none() && self.wants.get(name).is_some() { self.queue.push(name) }
+    return Ok(())
   }
   self.filling.set(name, true)
-  for path in sources { self.reading.set(path, self.reading.get(path).unwrap_or(0) + 1) }
-  self.start(Copy(digest.to_imm(), manifest.total_bytes, manifest.packed_entries_bytes().to_imm(), bits.to_imm(),
-    sources.to_imm()), CopyFor(digest, token, sources))
+  self.pin(paths)
+  self.start(Copy(digest.to_imm(), search.entries.to_imm(), bits.to_imm(), search.pieces.to_imm(), search.cut.to_imm()),
+    CopyFor(digest, token, paths))
   Ok(())
+}
+
+///| Keep files where they are until `release`.
+fn Host::pin(self : Host, paths : Array[String]) -> Unit {
+  for path in paths { self.reading.set(path, self.reading.get(path).unwrap_or(0) + 1) }
 }
 
 fn Host::release(self : Host, sources : Array[String]) -> Unit {
@@ -848,21 +1040,65 @@ fn Host::release(self : Host, sources : Array[String]) -> Unit {
 }
 
 fn Host::copied(self : Host, digest : Bytes, token : Option[Int], outcome : Outcome) -> Result[Unit, String] {
-  self.filling.remove(hex(digest))
-  guard self.index.manifest(digest)? is Some(manifest) else { return Ok(()) }
-  let mut bits = self.index.stage_bits(digest)?.unwrap_or(Bytes::new((manifest.chunk_count() + 7) / 8))
-  if outcome is Copied(found, read) {
+  let name = hex(digest)
+  self.filling.remove(name)
+  guard self.index.manifest(digest)? is Some(manifest) else {
+    self.drop_retry(name)
+    return Ok(())
+  }
+  // Downloaded chunks may have come to the stage meanwhile.
+  let bits = self.index.stage_bits(digest)?.unwrap_or(Bytes::new((manifest.chunk_count() + 7) / 8))
+  let mut gained = false
+  let mut unread : Array[String] = []
+  if outcome is Copied(found, read, failed) {
     self.work.copied_bytes = self.work.copied_bytes + read
-    bits = found.to_bytes()
-    let mut any = false
-    for i in 0..<bits.length() { if bits[i].to_int() != 0 { any = true } }
-    if any { self.index.transaction(fn() { self.index.save_stage(digest, bits) })? }
+    let copied = found.to_bytes()
+    for i in 0..<manifest.chunk_count() {
+      if bit(copied, i) && !bit(bits, i) {
+        set_bit(bits, i)
+        gained = true
+      }
+    }
+    if gained { self.index.transaction(fn() { self.index.save_stage(digest, bits) })? }
+    unread = failed.to_array()
   }
   self.answer_resolved(token, bits)
-  if is_full(bits, manifest.chunk_count()) { return self.stage_full(digest) }
-  if token.is_none() && self.wants.get(hex(digest)).is_some() {
-    // The copy that was to spare the download is not whole after all.
-    self.queue.push(hex(digest))
+  let full = is_full(bits, manifest.chunk_count())
+  self.plan_retry(name, if full { [] } else { unread })
+  if gained && token.is_none() && self.active.get(name).is_some() {
+    self.events.push(seep::SeepEvent::RegisterBlob(manifest, bits, false))
+  }
+  if full { return self.stage_full(digest) }
+  // The copy that was to spare the download is not whole after all.
+  if token.is_none() && self.wants.get(name).is_some() { self.queue.push(name) }
+  Ok(())
+}
+
+///| A source that could not be read may be the only one here, and what is to take its place would leave it
+///| only in the trash. So it stays while the copy is tried again, and a download goes on beside that.
+fn Host::plan_retry(self : Host, name : String, unread : Array[String]) -> Unit {
+  let tries = if self.retries.get(name) is Some(before) { before.tries + 1 } else { 1 }
+  if unread.length() == 0 || tries > copy_tries || self.wants.get(name).is_none() { return self.drop_retry(name) }
+  self.pin(unread)
+  self.drop_retry(name)
+  self.retries.set(name, Retry::{ paths: unread, tries, due: self.now_ms + (1000L << (tries - 1)) })
+}
+
+fn Host::drop_retry(self : Host, name : String) -> Unit {
+  guard self.retries.get(name) is Some(retry) else { return }
+  self.retries.remove(name)
+  self.release(retry.paths)
+}
+
+fn Host::retry_copies(self : Host) -> Result[Unit, String] {
+  for name in self.retries.keys() {
+    guard self.retries.get(name) is Some(retry) else { continue }
+    guard self.wants.get(name) is Some(want) && self.sealed.get(name).is_none() else {
+      self.drop_retry(name)
+      continue
+    }
+    if self.filling.get(name).is_some() || self.now_ms < retry.due && retry.due - self.now_ms <= 60000L { continue }
+    if self.index.manifest(want.digest)? is Some(manifest) { self.resolve(manifest, None)? } else { self.drop_retry(name) }
   }
   Ok(())
 }
@@ -1090,19 +1326,21 @@ fn Host::advance(self : Host) -> Result[Unit, String] {
     learn_case(self.fs, self.index)?
   }
   self.retry_issues()?
+  self.retry_copies()?
   self.offer_refused()?
   self.scan_step()?
   if self.broken.is_none() && self.root_ok {
     self.project_step()?
     self.ask_engine()?
     self.purge_trash()?
+    self.index.sweep_step()?
   }
   Ok(())
 }
 
 fn Host::is_busy(self : Host) -> Bool {
   self.broken.is_none() && self.root_ok &&
-  (self.own_jobs.length() > 0 || self.events.length() > 0 || self.scan.is_running() || self.asked.length() > 0 ||
+  (self.own_jobs.length() > 0 || self.events.length() > 0 || self.scan.is_running() || self.asked.length() > 0 || self.index.sweeping ||
     self.writes.length() > 0 && self.storing.length() == 0)
 }
 

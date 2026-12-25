@@ -4,7 +4,7 @@ import "seep"
 import "sqlite"
 
 ///| Raise this with every change of a table.
-let schema_version : Int64 = 2L
+let schema_version : Int64 = 3L
 
 let schema : String =
 "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID; " +
@@ -26,15 +26,27 @@ let schema : String =
 "CREATE INDEX IF NOT EXISTS files_digest ON files(digest) WHERE digest IS NOT NULL; " +
 "CREATE INDEX IF NOT EXISTS files_stale ON files(key) WHERE state=1; " +
 "CREATE TABLE IF NOT EXISTS blobs (id INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, " +
-"size INTEGER NOT NULL, chunks INTEGER NOT NULL); " +
+"size INTEGER NOT NULL, chunks INTEGER NOT NULL, sealed_ns INTEGER); " +
 "CREATE TABLE IF NOT EXISTS manifest_pages (blob INTEGER NOT NULL, page INTEGER NOT NULL, " +
 "data BLOB NOT NULL, PRIMARY KEY(blob, page)); " +
 "CREATE TABLE IF NOT EXISTS stages (blob INTEGER NOT NULL, page INTEGER NOT NULL, bits BLOB NOT NULL, " +
 "PRIMARY KEY(blob, page)) WITHOUT ROWID; " +
 "CREATE TABLE IF NOT EXISTS trash (seq INTEGER PRIMARY KEY, path TEXT NOT NULL, " +
-"archive TEXT NOT NULL, archived_ms INTEGER NOT NULL, state INTEGER NOT NULL); " +
+"archive TEXT NOT NULL, archived_ms INTEGER NOT NULL, state INTEGER NOT NULL, fresh BLOB); " +
 "CREATE TABLE IF NOT EXISTS issues (path TEXT PRIMARY KEY, kind INTEGER NOT NULL, " +
-"detail TEXT NOT NULL, attempts INTEGER NOT NULL, due_ms INTEGER NOT NULL) WITHOUT ROWID;"
+"detail TEXT NOT NULL, attempts INTEGER NOT NULL, due_ms INTEGER NOT NULL) WITHOUT ROWID; " + location_schema
+
+///| Which manifests have a chunk, by the first 8 bytes of its hash and the number of its blob. All of it
+///| can be read out of `manifest_pages` again, and also which rows go with a blob: a second index by
+///| blob would double the size and delete no faster. `orphans` are the numbers of forgotten blobs whose
+///| pages and rows still have to go, a few at a time, and `chunks` how many of theirs are left.
+let location_schema : String =
+"CREATE TABLE IF NOT EXISTS chunk_locations (hash8 INTEGER NOT NULL, blob INTEGER NOT NULL, " +
+"chunk INTEGER NOT NULL, PRIMARY KEY(hash8, blob, chunk)) WITHOUT ROWID; " +
+"CREATE TABLE IF NOT EXISTS orphans (blob INTEGER PRIMARY KEY, chunks INTEGER NOT NULL);"
+
+// `blobs.sealed_ns`: the time of the stage when it was checked as a whole, so that no restart has to do it again.
+// `trash.fresh`: the digest whose stage lies at `archive` until it traded places with the file at `path`.
 
 // `versions.settled`: whether the tree shows what the row's key says.
 let to_project : Int = 0
@@ -62,6 +74,8 @@ struct Index {
   mut ctx : dstate_sync::DotContext
   mut commits : Int
   mut inside : Bool
+  ///| Whether `orphans` may have rows.
+  mut sweeping : Bool
 }
 
 ///| One entry of the tree as the host last left or read it, and the version it shows.
@@ -106,7 +120,7 @@ fn Index::open(path : String, allow_commit : () -> Bool) -> Result[Index, String
   let db = sql_result(sqlite::Db::open(path))?
   let index = Index::{
     db, stmts: sqlite::StmtCache::new(db), case_insensitive: false, allow_commit, ctx: dstate_sync::DotContext::new(),
-    commits: 0, inside: false,
+    commits: 0, inside: false, sweeping: true,
   }
   match index.prepare() {
     Ok(_) => Ok(index)
@@ -123,11 +137,22 @@ fn Index::prepare(self : Index) -> Result[Unit, String] {
   let version = sql_result(self.db.pragma_int("user_version"))?
   if version == 0L && self.count("SELECT count(*) FROM sqlite_master")? == 0 {
     sql_result(self.db.exec_all("BEGIN IMMEDIATE; " + schema + " PRAGMA user_version=" + schema_version.to_string() + "; COMMIT;"))?
+  } else if version == 2L {
+    self.from_version_2()?
   } else if version != schema_version {
     return Err("the index was written by another version of this package, so the folder needs a new one")
   }
   self.case_insensitive = self.int_setting("caseless")? == 1L
   self.load_ctx()
+}
+
+fn Index::from_version_2(self : Index) -> Result[Unit, String] {
+  self.transaction(fn() {
+    sql_result(self.db.exec_all("ALTER TABLE blobs ADD COLUMN sealed_ns INTEGER; ALTER TABLE trash ADD COLUMN fresh BLOB; " +
+      location_schema))?
+    self.rebuild_locations()?
+    sql_result(self.db.exec_all("PRAGMA user_version=" + schema_version.to_string()))
+  })
 }
 
 fn Index::load_ctx(self : Index) -> Result[Unit, String] {
@@ -212,9 +237,11 @@ fn Index::set_int_setting(self : Index, key : String, value : Int64) -> Result[U
 }
 
 ///| What tells two paths apart on this disk.
-fn Index::fold(self : Index, path : String) -> String {
+fn Index::fold(self : Index, path : String) -> String { fold_path(path, self.case_insensitive) }
+
+fn fold_path(path : String, insensitive : Bool) -> String {
   let key = seep_fs_key(path)
-  if self.case_insensitive { lower(key) } else { key }
+  if insensitive { lower(key) } else { key }
 }
 
 ///| Whether case counts on this disk. That changes only when the folder moved to another one, and
@@ -222,21 +249,23 @@ fn Index::fold(self : Index, path : String) -> String {
 fn Index::set_case(self : Index, insensitive : Bool) -> Result[Unit, String] {
   if insensitive == self.case_insensitive { return Ok(()) }
   self.transaction(fn() {
-    self.case_insensitive = insensitive
     self.set_int_setting("caseless", if insensitive { 1L } else { 0L })?
     let keys = self.query("SELECT DISTINCT key FROM versions", params())?
     for r in 0..<keys.rows() {
       let key = keys.string(r, 0).unwrap_or("")
-      self.exec("UPDATE versions SET fold=?,settled=0 WHERE key=?", params().push_text(self.fold(key)).push_text(key))?
+      self.exec("UPDATE versions SET fold=?,settled=0 WHERE key=?", params().push_text(fold_path(key, insensitive)).push_text(key))?
     }
     let paths = self.query("SELECT fold,path FROM files", params())?
     for r in 0..<paths.rows() {
-      let fold = self.fold(paths.string(r, 1).unwrap_or(""))
+      let fold = fold_path(paths.string(r, 1).unwrap_or(""), insensitive)
       self.exec("UPDATE OR REPLACE files SET fold=?,parent=? WHERE fold=?",
         params().push_text(fold).push_text(parent_of(fold)).push_text(paths.string(r, 0).unwrap_or("")))?
     }
     Ok(())
-  })
+  })?
+  // Only now, since what is asked of the rows has to be what they were filed by.
+  self.case_insensitive = insensitive
+  Ok(())
 }
 
 // ---- replicated state ----
@@ -474,18 +503,69 @@ fn Index::files_below(self : Index, path : String) -> Result[Array[FileRow], Str
 
 fn Index::save_manifest(self : Index, manifest : dstate_sync::PackedBlobManifest) -> Result[Int64, String] {
   if self.blob_id(manifest.digest)? is Some(id) { return Ok(id) }
-  self.exec("INSERT INTO blobs(digest,size,chunks) VALUES (?,?,?)", params().push_blob(manifest.digest.as_view())
+  // Never the number of a blob whose rows are still to go.
+  let last = self.query("SELECT max(coalesce((SELECT max(id) FROM blobs),0),coalesce((SELECT max(blob) FROM orphans),0))", params())?
+  let id = first_int(last, 0).unwrap_or(0L) + 1L
+  self.exec("INSERT INTO blobs(id,digest,size,chunks) VALUES (?,?,?,?)", params().push_int64(id).push_blob(manifest.digest.as_view())
     .push_int64(manifest.total_bytes).push_int(manifest.chunk_count()))?
-  let id = sql_result(self.db.last_insert_rowid())?
   // The one chunk of a small file has the digest of the file, so its page says nothing new.
   if manifest.chunk_count() > 1 {
     for page in 0..<manifest.page_count() {
       let data = sync_result(manifest.encode_page(page))?
       self.exec("INSERT INTO manifest_pages VALUES (?,?,?)",
         params().push_int64(id).push_int(page).push_blob(data.as_view()))?
+      self.add_locations(id, page * dstate_sync::manifest_page_max_entries, data)?
     }
   }
   Ok(id)
+}
+
+///| The first 8 bytes of a chunk's hash, as SQLite keeps a number.
+fn hash8(entries : Bytes, index : Int) -> Int64 {
+  entries.read_u64_be(index * dstate_sync::manifest_entry_bytes).to_int64()
+}
+
+///| Note the chunks of one manifest page, whose first is number `first` of its blob.
+fn Index::add_locations(self : Index, id : Int64, first : Int, page : Bytes) -> Result[Unit, String] {
+  for i in 0..<page.length() / dstate_sync::manifest_entry_bytes {
+    self.exec("INSERT OR IGNORE INTO chunk_locations VALUES (?,?,?)",
+      params().push_int64(hash8(page, i)).push_int64(id).push_int(first + i))?
+  }
+  Ok(())
+}
+
+///| Make the locations of all chunks anew from the manifests.
+fn Index::rebuild_locations(self : Index) -> Result[Unit, String] {
+  self.transaction(fn() {
+    // What forgotten blobs left would come back, and `sweep_step` never removes the same rows twice.
+    self.exec("DELETE FROM manifest_pages WHERE blob IN (SELECT blob FROM orphans)", params())?
+    self.exec("DELETE FROM orphans", params())?
+    self.exec("DELETE FROM chunk_locations", params())?
+    let mut after = (0L, -1L)
+    while true {
+      let (blob, page) = after
+      let rows = self.query("SELECT blob,page,data FROM manifest_pages WHERE (blob,page)>(?,?) ORDER BY blob,page LIMIT 16",
+        params().push_int64(blob).push_int64(page))?
+      if rows.rows() == 0 { return Ok(()) }
+      for r in 0..<rows.rows() {
+        guard rows.int64(r, 0) is Some(id) && rows.int64(r, 1) is Some(number) && rows.bytes(r, 2) is Some(data) else {
+          return Err("invalid manifest page")
+        }
+        self.add_locations(id, number.to_int() * dstate_sync::manifest_page_max_entries, data)?
+        after = (id, number)
+      }
+    }
+    Ok(())
+  })
+}
+
+///| Digests of other content that may have a chunk whose hash begins like this.
+fn Index::located(self : Index, start : Int64, except : Bytes) -> Result[Array[Bytes], String] {
+  let rows = self.query("SELECT DISTINCT b.digest FROM chunk_locations l JOIN blobs b ON b.id=l.blob WHERE l.hash8=? " +
+    "AND b.digest<>? LIMIT 8", params().push_int64(start).push_blob(except.as_view()))?
+  let out : Array[Bytes] = []
+  for r in 0..<rows.rows() { if rows.bytes(r, 0) is Some(digest) { out.push(digest) } }
+  Ok(out)
 }
 
 fn Index::blob_id(self : Index, digest : Bytes) -> Result[Option[Int64], String] {
@@ -552,6 +632,8 @@ fn Index::save_stage(self : Index, digest : Bytes, bits : Bytes) -> Result[Unit,
   guard self.blob_id(digest)? is Some(id) else { return Err("stage without a manifest") }
   let old = self.stage_pages(id)?
   self.transaction(fn() {
+    // What was checked is not what is there now, even where the time of the file is too coarse to say so.
+    self.exec("UPDATE blobs SET sealed_ns=NULL WHERE id=? AND sealed_ns IS NOT NULL", params().push_int64(id))?
     let mut page = 0
     while page == 0 || page * stage_page_bytes < bits.length() {
       let from = page * stage_page_bytes
@@ -567,7 +649,17 @@ fn Index::save_stage(self : Index, digest : Bytes, bits : Bytes) -> Result[Unit,
   })
 }
 
+///| The stage of this content was checked as a whole when it had this time.
+fn Index::seal_stage(self : Index, digest : Bytes, mtime_ns : Int64) -> Result[Unit, String] {
+  self.exec("UPDATE blobs SET sealed_ns=? WHERE digest=?", params().push_int64(mtime_ns).push_blob(digest.as_view()))
+}
+
+fn Index::sealed_at(self : Index, digest : Bytes) -> Result[Option[Int64], String] {
+  Ok(first_int(self.query("SELECT sealed_ns FROM blobs WHERE digest=?", params().push_blob(digest.as_view()))?, 0))
+}
+
 fn Index::drop_stage(self : Index, digest : Bytes) -> Result[Unit, String] {
+  self.exec("UPDATE blobs SET sealed_ns=NULL WHERE digest=? AND sealed_ns IS NOT NULL", params().push_blob(digest.as_view()))?
   self.exec("DELETE FROM stages WHERE blob=(SELECT id FROM blobs WHERE digest=?)", params().push_blob(digest.as_view()))
 }
 
@@ -575,6 +667,43 @@ fn Index::drop_stage(self : Index, digest : Bytes) -> Result[Unit, String] {
 fn Index::sweep_blobs(self : Index) -> Result[Unit, String] {
   let unused = "NOT EXISTS (SELECT 1 FROM versions v WHERE v.digest=b.digest) AND " +
   "NOT EXISTS (SELECT 1 FROM files f WHERE f.digest=b.digest) AND NOT EXISTS (SELECT 1 FROM stages s WHERE s.blob=b.id)"
-  self.exec("DELETE FROM manifest_pages WHERE blob IN (SELECT b.id FROM blobs b WHERE " + unused + ")", params())?
-  self.exec("DELETE FROM blobs AS b WHERE " + unused, params())
+  // Both or neither: a blob in both tables would lose the manifest it still has.
+  self.transaction(fn() {
+    self.exec("INSERT OR REPLACE INTO orphans SELECT b.id,b.chunks FROM blobs b WHERE b.chunks>1 AND " + unused, params())?
+    self.exec("DELETE FROM blobs AS b WHERE " + unused, params())
+  })?
+  self.sweeping = true
+  Ok(())
+}
+
+let orphans_at_once : Int = 256
+
+///| Remove some of what forgotten blobs left behind. A huge file has hundreds of thousands of rows, all over
+///| the table, so they go a few at a time.
+fn Index::sweep_step(self : Index) -> Result[Unit, String] {
+  if !self.sweeping { return Ok(()) }
+  let rows = self.query("SELECT blob,chunks FROM orphans LIMIT 1", params())?
+  guard first_int(rows, 0) is Some(id) && first_int(rows, 1) is Some(left) else {
+    self.sweeping = false
+    return Ok(())
+  }
+  let size = dstate_sync::manifest_page_max_entries
+  let page = (left.to_int() - 1) / size
+  let first = page * size
+  let found = self.query("SELECT data FROM manifest_pages WHERE blob=? AND page=?", params().push_int64(id).push_int(page))?
+  self.transaction(fn() {
+    let mut at = left.to_int()
+    if found.rows() > 0 && found.bytes(0, 0) is Some(data) {
+      let stop = if at - first > orphans_at_once { at - orphans_at_once } else { first }
+      while at > stop {
+        at = at - 1
+        if (at - first + 1) * dstate_sync::manifest_entry_bytes > data.length() { continue }
+        self.exec("DELETE FROM chunk_locations WHERE hash8=? AND blob=? AND chunk=?",
+          params().push_int64(hash8(data, at - first)).push_int64(id).push_int(at))?
+      }
+    } else { at = first }
+    if at == first { self.exec("DELETE FROM manifest_pages WHERE blob=? AND page=?", params().push_int64(id).push_int(page))? }
+    if at == 0 { self.exec("DELETE FROM orphans WHERE blob=?", params().push_int64(id)) }
+    else { self.exec("UPDATE orphans SET chunks=? WHERE blob=?", params().push_int(at).push_int64(id)) }
+  })
 }

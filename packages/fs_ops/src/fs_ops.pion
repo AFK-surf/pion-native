@@ -111,6 +111,15 @@ extern "C" fn pion_fs_ops_publish_replace_under(
   dst_len : Int64,
   sync_dir : Int,
 ) -> Int
+extern "C" fn pion_fs_ops_exchange_under(
+  root : Ptr,
+  root_len : Int64,
+  a : Ptr,
+  a_len : Int64,
+  b : Ptr,
+  b_len : Int64,
+  sync_dir : Int,
+) -> Int
 extern "C" fn pion_fs_ops_write_atomic_under(
   root : Ptr,
   root_len : Int64,
@@ -1221,6 +1230,24 @@ pub fn publish_replace_under_nofollow(root : String, src : String, dst : String,
     flag(sync_dir),
   ) }
   let _ = root.length() + src.length() + dst.length()
+  status_unit(rc)
+}
+
+/// Exchanges the regular files `a` and `b` (both under `root`) in one step, so that neither name
+/// is ever missing: macOS and iOS `renameatx_np(RENAME_SWAP)`, Linux `renameat2(RENAME_EXCHANGE)`.
+/// `Unsupported`, with nothing changed, on Windows and on filesystems without it. `sync_dir` as
+/// for `publish_noreplace_under_nofollow`.
+pub fn exchange_under_nofollow(root : String, a : String, b : String, sync_dir : Bool = true) -> Result[Unit, FsError] {
+  let rc = unsafe { pion_fs_ops_exchange_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(a),
+    plen(a),
+    str_data_ptr(b),
+    plen(b),
+    flag(sync_dir),
+  ) }
+  let _ = root.length() + a.length() + b.length()
   status_unit(rc)
 }
 

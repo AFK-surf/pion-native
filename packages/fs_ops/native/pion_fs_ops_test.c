@@ -2052,6 +2052,52 @@ static int64_t dir_syncs_since(int64_t *mark) {
     return n;
 }
 
+static void test_exchange_under(void) {
+    char d[600], p[700], q[700], link_path[700];
+    tmpdir(d, sizeof d);
+    const uint8_t *x = (const uint8_t *)"new", *y = (const uint8_t *)"older";
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("a"), x, 3, 0600, 0), 0);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(d), L("in/b"), y, 5, 0600, 0), 0);
+    join(p, sizeof p, d, "a");
+    join(q, sizeof q, d, "in/b");
+    int64_t mark = pion_fs_ops_test_dir_syncs();
+    int32_t rc = pion_fs_ops_exchange_under(L(d), L("a"), L("in/b"), 1);
+    if (rc == 0) {
+        CHECK(read_eq(p, "older", 5) && read_eq(q, "new", 3));
+        CHECK_EQ(dir_syncs_since(&mark), 2);
+        CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("a"), L("in/b"), 0), 0);
+        CHECK_EQ(dir_syncs_since(&mark), 0);
+    } else {
+        CHECK_EQ(rc, PION_FS_OPS_E_UNSUPPORTED);
+    }
+    CHECK(read_eq(p, "new", 3) && read_eq(q, "older", 5));
+
+    // Whatever says that there is no exchange here is told apart from a failure.
+    const int none[] = {EINVAL, ENOSYS, ENOTSUP, EOPNOTSUPP};
+    for (size_t i = 0; i < sizeof none / sizeof none[0]; i++) {
+        pion_fs_ops_test_fail_next_exchange(none[i]);
+        CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("a"), L("in/b"), 1), PION_FS_OPS_E_UNSUPPORTED);
+    }
+    pion_fs_ops_test_fail_next_exchange(EIO);
+    CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("a"), L("in/b"), 1), PION_FS_OPS_E_OS_BASE - EIO);
+    CHECK(read_eq(p, "new", 3) && read_eq(q, "older", 5));
+
+    // Only two regular files below the root, and nothing is made on the way.
+    CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("a"), L("none"), 1), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("none"), L("a"), 1), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("a"), L("new/dir/b"), 1), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("a"), L("in"), 1), PION_FS_OPS_E_IS_DIR);
+    CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("a"), L("../a"), 1), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("/a"), L("in/b"), 1), PION_FS_OPS_E_INVALID_INPUT);
+    join(link_path, sizeof link_path, d, "link");
+    CHECK_EQ(symlink("in/b", link_path), 0);
+    CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("a"), L("link"), 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    join(link_path, sizeof link_path, d, "way");
+    CHECK_EQ(symlink("in", link_path), 0);
+    CHECK_EQ(pion_fs_ops_exchange_under(L(d), L("a"), L("way/b"), 1), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK(read_eq(p, "new", 3) && read_eq(q, "older", 5));
+}
+
 static void test_dir_sync(void) {
     char d[600], p[700];
     tmpdir(d, sizeof d);
@@ -2586,6 +2632,7 @@ int main(int argc, char **argv) {
     test_user_dirs();
     test_expand_env();
     test_probe_writable();
+    test_exchange_under();
     test_dir_sync();
     test_full_sync();
     test_set_meta_under();

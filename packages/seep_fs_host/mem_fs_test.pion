@@ -52,6 +52,15 @@ struct MemFs {
   ///| The disk goes away after so many listings.
   mut unmount_after : Int
   faults : Map[String, fs_ops::FsError]
+  ///| Files that can be moved but not read.
+  unreadable : Map[String, Bool]
+  ///| Whether two files can trade names, and what somebody else does just before they do.
+  mut swaps : Bool
+  mut swap_tries : Int
+  mut before_swap : Option[() -> Unit]
+  ///| A path that should never be missing, and how often it was.
+  mut kept : String
+  mut gaps : Int
   mut watching : Bool
   mut lost_events : Bool
   changed : Array[String]
@@ -73,7 +82,7 @@ fn new_inode(ino : Int64, kind : fs_ops::FileKind, target : String, mode : Int, 
 fn MemFs::new() -> MemFs {
   let fs = MemFs::{
     inodes: Map::new(), next_ino: 2L, time_ns: 1700000000000000000L, steps: 0, ops: 0, stop_at: -1, dead: false, mounted: true,
-    fold_case: false, unmount_after: -1, faults: Map::new(), watching: false, lost_events: false, changed: [], lists: 0, read_bytes: 0L,
+    fold_case: false, unmount_after: -1, faults: Map::new(), unreadable: Map::new(), swaps: true, swap_tries: 0, before_swap: None, kept: "", gaps: 0, watching: false, lost_events: false, changed: [], lists: 0, read_bytes: 0L,
     written_bytes: 0L, file_syncs: 0, dir_syncs: 0, flushes: 0,
   }
   fs.inodes.set(1L, new_inode(1L, fs_ops::FileKind::Dir, "", 0x1ED, fs.time_ns))
@@ -149,6 +158,7 @@ fn MemFs::note_op(self : MemFs, dir : Inode, op : DirOp) -> Unit {
   if op.added != "" { dir.names.set(op.added, op.ino) }
   dir.ops.push(op)
   dir.mtime_ns = self.now()
+  if self.kept != "" && self.stat(self.kept) is Err(_) { self.gaps = self.gaps + 1 }
 }
 
 fn MemFs::add(self : MemFs, path : String, kind : fs_ops::FileKind, target : String, mode : Int) -> Result[Unit, fs_ops::FsError] {
@@ -199,6 +209,7 @@ impl Vfs for MemFs {
 
   fn read(self : MemFs, rel : String, offset : Int64, len : Int) -> Result[Bytes, fs_ops::FsError] {
     let data = self.find_file(rel)?.data
+    if self.unreadable.get(rel).is_some() { return Err(fs_ops::FsError::Os(5)) }
     let size = data.length().to_int64()
     let from = if offset > size { size } else { offset }
     let to = if from + len.to_int64() > size { size } else { from + len.to_int64() }
@@ -248,6 +259,27 @@ impl Vfs for MemFs {
     }
     self.changed.push(src)
     self.changed.push(dst)
+    Ok(())
+  }
+
+  fn exchange(self : MemFs, a : String, b : String) -> Result[Unit, fs_ops::FsError] {
+    self.swap_tries = self.swap_tries + 1
+    if !self.swaps { return Err(fs_ops::FsError::Unsupported) }
+    if self.before_swap is Some(act) {
+      self.before_swap = None
+      act()
+    }
+    let (first, second) = (self.find_file(a)?, self.find_file(b)?)
+    let (left, right) = (self.find_dir(parent_of(a))?, self.find_dir(parent_of(b))?)
+    guard self.name_in(left, base_of(a)) is Some(x) && self.name_in(right, base_of(b)) is Some(y) else {
+      return Err(fs_ops::FsError::NotFound)
+    }
+    self.step()?
+    let id = self.next_op()
+    self.note_op(left, DirOp::{ id, removed: x, added: x, ino: second.ino })
+    self.note_op(right, DirOp::{ id, removed: y, added: y, ino: first.ino })
+    self.changed.push(a)
+    self.changed.push(b)
     Ok(())
   }
 

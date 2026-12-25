@@ -1,0 +1,205 @@
+import "dstate_sync"
+import "fs_ops"
+import "sqlite"
+
+fn locations(index : Index) -> Array[String] {
+  let rows = must(index.query("SELECT hash8,blob,chunk FROM chunk_locations ORDER BY hash8,blob,chunk", params()))
+  let out : Array[String] = []
+  for r in 0..<rows.rows() {
+    let mut line = ""
+    for c in 0..<3 { line = line + " " + present(rows.int64(r, c), "number").to_string() }
+    out.push(line)
+  }
+  out
+}
+
+fn manifest_of(data : Bytes) -> dstate_sync::PackedBlobManifest {
+  must(sync_result(dstate_sync::PackedBlobManifest::from_bytes(data)))
+}
+
+///| What the table should hold for the manifests that are there.
+fn expect_locations(index : Index) -> Unit {
+  let kept = locations(index)
+  let chunks = must(index.count("SELECT coalesce(sum(chunks),0) FROM blobs WHERE chunks>1"))
+  check(kept.length() == chunks, kept.length().to_string() + " locations for " + chunks.to_string() + " chunks")
+  must(index.rebuild_locations())
+  check(locations(index) == kept, "the locations differ from those the manifests say")
+}
+
+test "a new file takes the chunks that files of other names have" {
+  let net = Net::new(2, 600)
+  let (a, b) = (net.fs(0), net.fs(1))
+  let film = noise(20 * dstate_sync::fastcdc_avg_size, 601)
+  a.put("films/first.bin", film)
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  let most = 3L * dstate_sync::fastcdc_max_size.to_int64()
+  // No name, digest or neighbour in common, only bytes in the middle.
+  let bundle = noise(200000, 602).concat(film.slice(700000, film.length() - 300000)).concat(noise(200000, 603))
+  let before = net.chunk_bytes
+  a.put("bundles/other.dat", bundle)
+  net.settle()
+  net.expect_same()
+  check(b.content("bundles/other.dat") == Some(bundle), "the bundle is another one")
+  check(net.chunk_bytes - before <= most, "a bundle sent " + (net.chunk_bytes - before).to_string() + " bytes")
+  // The whole file under one more name, and then an edited copy of that one.
+  let before = net.chunk_bytes
+  a.put("copy.bin", film)
+  net.settle()
+  check(net.chunk_bytes == before, "a copy was sent")
+  let edited = film.slice(0, 1000000).concat(noise(50, 604)).concat(film.slice(1000000, film.length()))
+  a.erase("films/first.bin")
+  a.put("films/second.bin", edited)
+  net.settle()
+  net.expect_same()
+  check(net.chunk_bytes - before <= most, "an edited copy sent " + (net.chunk_bytes - before).to_string() + " bytes")
+  for i in 0..<2 { expect_locations(net.host(i).index) }
+  net.close()
+}
+
+test "a location that is not true any more does no harm" {
+  let net = Net::new(2, 610)
+  let (a, b) = (net.fs(0), net.fs(1))
+  let film = noise(8 * dstate_sync::fastcdc_avg_size, 611)
+  a.put("first.bin", film)
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  // Other bytes that no scan can see.
+  guard b.find("first.bin") is Ok(node) else { panic("no film") }
+  node.data = noise(film.length(), 612)
+  let more = film.concat(noise(300000, 613))
+  a.put("second.dat", more)
+  net.settle()
+  check(b.content("second.dat") == Some(more), "wrong bytes were taken\n" + net.describe(1))
+  check(net.nodes[1].faults.length() == 0, "the engine reported a fault\n" + net.describe(1))
+  net.close()
+}
+
+test "forgotten content takes its locations along, and what is left can be made anew" {
+  let dir = scratch_dir()
+  let mut can_commit = true
+  let index = must(Index::open(dir + "/index.db", fn() { can_commit }))
+  let shared = noise(6 * dstate_sync::fastcdc_avg_size, 620)
+  let first = manifest_of(shared.concat(noise(300000, 621)))
+  let second = manifest_of(shared.concat(noise(300000, 622)))
+  // More rows than one step removes, over two pages.
+  let chunks = dstate_sync::manifest_page_max_entries + 300
+  let packed = noise(chunks * dstate_sync::manifest_entry_bytes, 623)
+  for i in 0..<chunks { packed.write_u32_be(i * dstate_sync::manifest_entry_bytes + 32, 262144U) }
+  let huge = must(sync_result(dstate_sync::PackedBlobManifest::new(noise(32, 624), chunks.to_int64() * 262144L,
+    dstate_sync::chunking_fastcdc_256k, packed)))
+  let save = fn(manifest : dstate_sync::PackedBlobManifest) -> Int64 {
+    let mut id = 0L
+    must(index.transaction(fn() { id = index.save_manifest(manifest)?; Ok(()) }))
+    id
+  }
+  let _ = save(first)
+  let _ = save(second)
+  let last = save(huge)
+  expect_locations(index)
+  check(must(index.located(hash8(first.packed_entries_bytes(), 0), first.digest)) == [second.digest], "a shared chunk is not known")
+  check(must(index.located(hash8(huge.packed_entries_bytes(), 0), first.digest)) == [huge.digest], "a chunk is not known")
+  // A download keeps the second one, and nothing names the others.
+  must(index.save_stage(second.digest, Bytes::new((second.chunk_count() + 7) / 8)))
+  // An end in the middle leaves all as it was.
+  let blobs = must(index.count("SELECT count(*) FROM blobs"))
+  can_commit = false
+  check(index.sweep_blobs() is Err(_), "a sweep that was not committed passed for one")
+  can_commit = true
+  check(must(index.count("SELECT count(*) FROM blobs")) == blobs && must(index.count("SELECT count(*) FROM orphans")) == 0, "half a sweep")
+  must(index.sweep_blobs())
+  check(must(index.located(hash8(first.packed_entries_bytes(), 0), second.digest)).length() == 0, "forgotten content is still found")
+  // The next one must not take over what the forgotten one left.
+  let next = save(first)
+  check(next > last, "a number was used again")
+  let mut steps = 0
+  while index.sweeping {
+    let before = locations(index).length()
+    must(index.sweep_step())
+    check(before - locations(index).length() <= orphans_at_once, "too much at once")
+    steps = steps + 1
+  }
+  check(steps > chunks / orphans_at_once, "the rows went in " + steps.to_string() + " steps")
+  expect_locations(index)
+  check(must(index.count("SELECT count(*) FROM chunk_locations")) == first.chunk_count() + second.chunk_count(), "locations were left behind")
+  check(must(index.count("SELECT count(*) FROM manifest_pages")) == 2 && must(index.count("SELECT count(*) FROM orphans")) == 0, "pages were left behind")
+  check(must(index.manifest(first.digest)) == Some(first) && must(index.manifest(second.digest)) == Some(second), "a manifest changed")
+  // Locations made anew while a sweep is under way bring nothing back.
+  let _ = save(huge)
+  must(index.sweep_blobs())
+  must(index.sweep_step())
+  check(must(index.count("SELECT count(*) FROM orphans")) > 0, "one step was enough")
+  must(index.rebuild_locations())
+  for _ in 0..<2 {
+    check(must(index.count("SELECT count(*) FROM chunk_locations")) == second.chunk_count() &&
+      must(index.count("SELECT count(*) FROM manifest_pages")) == 1 && must(index.count("SELECT count(*) FROM orphans")) == 0,
+      "forgotten rows came back")
+    must(index.sweep_step())
+  }
+  check(!index.sweeping, "the sweep has no end")
+  // A stage that changes is no longer the one that was checked.
+  let bits = Bytes::new((second.chunk_count() + 7) / 8)
+  must(index.seal_stage(second.digest, 5L))
+  check(must(index.sealed_at(second.digest)) == Some(5L), "the seal is not written down")
+  must(index.save_stage(second.digest, bits))
+  check(must(index.sealed_at(second.digest)).is_none(), "a changed stage passes for checked")
+  must(index.close())
+  must(fs_result(fs_ops::remove(dir, true)))
+}
+
+test "a deleted file leaves no location once the folder was scanned" {
+  let net = Net::new(2, 630)
+  net.fs(0).put("film.bin", film(631))
+  net.fs(0).text("other", "other")
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.fs(0).erase("film.bin")
+  for _ in 0..<3 { net.pass(3700000L) }
+  net.expect_same()
+  for i in 0..<2 {
+    for table in ["chunk_locations", "manifest_pages", "orphans"] {
+      check(must(net.host(i).index.count("SELECT count(*) FROM " + table)) == 0, table + " still has rows")
+    }
+  }
+  net.close()
+}
+
+test "an index of the version before gets its locations, or stays as it was" {
+  let dir = scratch_dir()
+  let path = dir + "/index.db"
+  let old = must(Index::open(path, fn() { true }))
+  let manifest = manifest_of(film(640))
+  must(old.transaction(fn() { let _ = old.save_manifest(manifest)?; Ok(()) }))
+  let expected = locations(old)
+  must(sql_result(old.stmts.close()))
+  must(sql_result(old.db.exec_all("DROP TABLE chunk_locations; DROP TABLE orphans; ALTER TABLE blobs DROP COLUMN sealed_ns; " +
+    "ALTER TABLE trash DROP COLUMN fresh; PRAGMA user_version=2;")))
+  must(sql_result(old.db.close()))
+  check(Index::open(path, fn() { false }) is Err(_), "an update that was not committed passed for one")
+  let index = must(Index::open(path, fn() { true }))
+  check(locations(index) == expected && expected.length() == manifest.chunk_count(), "the locations are not complete")
+  check(must(index.manifest(manifest.digest)) == Some(manifest), "the manifest changed")
+  must(index.close())
+  must(fs_result(fs_ops::remove(dir, true)))
+}
+
+test "names are filed by the old rule until the new one is committed" {
+  let dir = scratch_dir()
+  let mut allow = true
+  let index = must(Index::open(dir + "/index.db", fn() { allow }))
+  let stat = Stat::{ kind: fs_ops::FileKind::File, size: 1L, mtime_ns: 1L, mode: 0x1A4, dev: 1L, ino: 2L }
+  must(index.put_file(FileRow::{ path: "Dir/File", key: "Dir/File", stat, digest: None, target: None, birth: None, state: normal }))
+  allow = false
+  check(index.set_case(true) is Err(_), "a refused commit passed for one")
+  check(!index.case_insensitive && must(index.file_at("Dir/File")).is_some(), "the file is out of reach")
+  check(must(index.file_at("dir/file")).is_none(), "the names were filed anew")
+  allow = true
+  must(index.set_case(true))
+  check(index.case_insensitive && must(index.file_at("dir/file")).is_some(), "the new rule does not hold")
+  must(index.close())
+  must(fs_result(fs_ops::remove(dir, true)))
+}

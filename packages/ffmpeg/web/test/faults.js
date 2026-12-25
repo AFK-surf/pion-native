@@ -9,8 +9,8 @@ const take = (name) => {
 let release;
 
 // What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, copied into FFmpeg's memory and drawn on
-// the graphics card, bytes read of files, and the milliseconds spent in FFmpeg.
-const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, read: 0, ffmpegMs: 0 };
+// the graphics card, the most of these that it still had to draw, bytes read of files, and the milliseconds spent in FFmpeg.
+const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, asked: 0, read: 0, ffmpegMs: 0 };
 
 // Ahead of the worker's own handler, which does not see these.
 addEventListener('message', (event) => {
@@ -54,6 +54,31 @@ if (typeof WebGL2RenderingContext !== 'undefined') {
     }
     return drawArrays.apply(this, args);
   };
+}
+
+// `slow-card`: it takes `ms` for each picture.
+if (typeof WebGL2RenderingContext !== 'undefined') {
+  const { drawArrays, fenceSync, getSyncParameter } = WebGL2RenderingContext.prototype;
+  const dues = new WeakMap();
+  let free = 0; // when it has drawn all
+  let waiting = [];
+  Object.assign(WebGL2RenderingContext.prototype, {
+    drawArrays(...args) {
+      const now = performance.now();
+      free = Math.max(free, now) + (armed.get('slow-card')?.ms ?? 0);
+      waiting = [...waiting.filter((due) => due > now), free];
+      counts.asked = Math.max(counts.asked, waiting.length);
+      return drawArrays.apply(this, args);
+    },
+    fenceSync(...args) {
+      const fence = fenceSync.apply(this, args);
+      dues.set(fence, free);
+      return fence;
+    },
+    getSyncParameter(fence, what) {
+      return dues.get(fence) > performance.now() ? this.UNSIGNALED : getSyncParameter.call(this, fence, what);
+    },
+  });
 }
 
 // `lost`: the graphics card went away once the decoder gave `after` pictures: what was painted before is gone, and nothing

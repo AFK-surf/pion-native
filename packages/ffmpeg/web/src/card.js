@@ -125,6 +125,12 @@ function curveOf() {
 
 let shared = null; // one canvas for a worker: browsers let a page have only a few
 let losses = 0;
+// So many pictures may wait for the card at once. Drawing only asks for it: where the card is slower than the video, all that
+// is asked for piles up with the pictures it needs, without a limit.
+const MOST_ASKED = 3;
+const LOOK_MS = 4;
+// WebGL that the processor stands in for. Some browsers do not count that as a major caveat.
+const SOFTWARE = /swiftshader|llvmpipe|softpipe|software|basic render/i;
 // Of what kinds of streams the pictures came with another matrix: Safari calls H.264 in BT.601 BT.709, told or not.
 const misnamed = new Set();
 const kindOf = (stream) => `${stream.codec} ${matrixOf(stream)}`;
@@ -150,6 +156,8 @@ class Card {
     // Not `alpha: false`, though nothing is clear: Chrome's page dies when it hands a bitmap of such a canvas to WebGPU.
     const gl = this.canvas.getContext('webgl2', { antialias: false, depth: false, failIfMajorPerformanceCaveat: !anyCard });
     if (gl === null) throw cardError('no WebGL 2');
+    const names = gl.getExtension('WEBGL_debug_renderer_info');
+    if (!anyCard && SOFTWARE.test(gl.getParameter(names?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER))) throw cardError('no card');
     this.gl = gl;
     this.largest = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     const program = gl.createProgram();
@@ -187,6 +195,34 @@ class Card {
       [gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
     ]) gl.texParameteri(gl.TEXTURE_2D, name, value);
     return texture;
+  }
+
+  looking = null;
+  asked = []; // a fence behind each picture that the card may not have drawn yet
+
+  /** Notes that a picture was asked for. */
+  ask() {
+    const { gl } = this;
+    this.asked.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0));
+    gl.flush();
+  }
+
+  /** Whether the card has so much to do that nothing more is to be asked for. The answer changes only between two tasks. */
+  get isBusy() {
+    const { gl, asked } = this;
+    while (asked.length > 0 && (gl.isContextLost() || gl.getSyncParameter(asked[0], gl.SYNC_STATUS) === gl.SIGNALED)) gl.deleteSync(asked.shift());
+    return asked.length >= MOST_ASKED;
+  }
+
+  /** Until it is no longer busy. */
+  ready() {
+    const look = async () => {
+      while (this.isBusy) await new Promise((resolve) => setTimeout(resolve, LOOK_MS));
+    };
+    // Not in `look`, which may end before it is noted here.
+    return (this.looking ??= look().finally(() => {
+      this.looking = null;
+    }));
   }
 
   /** Throws when the card has gone: what was drawn since may be black. */
@@ -273,6 +309,7 @@ export class Painter {
     let bitmap = null;
     try {
       bitmap = canvas.transferToImageBitmap();
+      card.ask();
       card.check();
       return bitmap;
     } catch (error) {

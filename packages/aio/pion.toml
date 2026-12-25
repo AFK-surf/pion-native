@@ -2,7 +2,7 @@
 name = "aio"
 version = "0.2.0"
 license = "MIT"
-description = "One IO interface for sockets, files and tasks over io_uring, epoll, IOCP, threads or a single thread, with a scripted fake for tests"
+description = "One IO interface for sockets, files and tasks over io_uring, epoll, kqueue, IOCP, threads or a single thread, with a scripted fake for tests"
 
 [dependencies]
 

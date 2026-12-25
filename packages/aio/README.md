@@ -13,15 +13,15 @@ let io = aio::Fake::new().io()                                  // or a test wri
 | --- | --- |
 | `Uring` | Linux io_uring for batches |
 | `Epoll` | epoll for batches, and a thread pool for files that are not in memory |
+| `Kqueue` | kqueue of macOS and iOS for batches, and a thread pool for files |
 | `Iocp` | the I/O completion port of Windows for batches, and a thread pool for files |
 | `Threads` | a thread for every operation that waits |
 | `Single` | the calling thread alone; nothing runs in the background |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
-**Linux and Windows for now.** Linux has `Uring` and `Epoll`, Windows (10 and later) has `Iocp`, both have `Threads` and
-`Single`; asking for one of the other system answers `Unsupported`. Elsewhere the package builds and every `Io::open`
-answers that. On macOS and iOS `Fake` works, so tests run there; on Android it does not (`Fake::new` panics and says
-so). A program cannot plug in an implementation of its own yet.
+Linux has `Uring` and `Epoll`, macOS and iOS have `Kqueue`, Windows (10 and later) has `Iocp`, and all of them have
+`Threads` and `Single`; asking for one of another system answers `Unsupported`. On Android the package builds and every
+`Io::open` answers that; `Fake::new` panics there and says so. A program cannot plug in an implementation of its own yet.
 
 ## Direct calls and tasks
 
@@ -109,21 +109,31 @@ b.close()
 
 ## What differs
 
-| | `Uring` | `Epoll` | `Iocp` | `Threads` | `Single` |
-| --- | --- | --- | --- | --- | --- |
-| `async` | side by side; at once when there is no room | same | same | same | always at once |
-| `concurrent` | yes, up to `tasks` | same | same | same | always `NoConcurrency` |
-| Network operations of a batch | go on together | go on together | go on together | a thread each; `NoConcurrency` when there is no room | go on together |
-| Files in a batch hold up the rest | no | no | no | no | yes |
-| Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | a pool, once a batch uses files; none for reads with `direct=true` | one for each waiting operation | none |
+| | `Uring` | `Epoll` | `Kqueue` | `Iocp` | `Threads` | `Single` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `async` | side by side; at once when there is no room | same | same | same | same | always at once |
+| `concurrent` | yes, up to `tasks` | same | same | same | same | always `NoConcurrency` |
+| Network operations of a batch | go on together | go on together | go on together | go on together | a thread each; `NoConcurrency` when there is no room | go on together |
+| Files in a batch hold up the rest | no | no | no | no | no | yes |
+| Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | a pool, once a batch uses files | a pool, once a batch uses files; none for reads with `direct=true` | one for each waiting operation | none |
 
 Order, speed and what overtakes what differ everywhere. A program that needs two things to go on at once has to say so
 with `concurrent` or a batch.
 
+System errors carry Linux's numbers on every system (`Os(104)`: reset by the peer), so a program compares them once. What
+has no such number is 20000 plus the system's own.
+
+On macOS and iOS, whichever implementation runs:
+
+- The system has no way to read or write a file that tells when it is done, so a batch gives every file operation to a
+  thread, also when the data is in memory. At most 32 of them go on at once.
+- `sync` waits until the drive itself has written the data (`F_FULLFSYNC`), which takes much longer than `fsync`.
+- `direct=true` reads and writes past the cache, but the system may still use what the cache already holds.
+- A block device cannot be opened (`Invalid`).
+- A listener keeps at most 128 clients waiting, unless the system was told otherwise (`kern.ipc.somaxconn`).
+
 On Windows, whichever implementation runs:
 
-- System errors carry Linux's numbers (`Os(104)`: reset by the peer), so a program compares them once. What has no such
-  number is 20000 plus Windows' own.
 - A `send` has ended once the system took the data. Windows takes a whole one, however large, while there is any room in
   the connection's buffer, so a peer that does not read is noticed a `send` or two later than on Linux.
 - After a connection broke, `send` may say `Os(104)` or `Os(103)` where Linux says `Os(32)`.
@@ -139,14 +149,14 @@ called `shutdown` on the `Io` it runs in.
 ## Which one runs
 
 `Auto` tries io_uring with a real operation, and takes epoll where the kernel or a container refuses it; on Windows
-it takes `Iocp`. `io.info()` tells which one runs and why. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
+it takes `Iocp`, on macOS and iOS `Kqueue`. `io.info()` tells which one runs and why. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
 same code on every backend: one thread that waits for one thing gains nothing from io_uring.
 
 There are no performance numbers yet: they wait for measurements on an idle machine, and so does the last word on what
 `Auto` prefers.
 
-On Windows nothing about speed has been measured at all. What was checked there is that it works: the test suite runs on
-GitHub's Windows Server 2025 machines, for every change.
+On Windows and macOS nothing about speed has been measured at all. What was checked there is that it works: the test suite
+runs on GitHub's Windows Server 2025 and macOS machines, for every change. For iOS it only compiles; it never ran there.
 
 ## Limits
 
@@ -158,8 +168,7 @@ GitHub's Windows Server 2025 machines, for every change.
   address only.
 - With `direct=true` (past the page cache), positions, lengths and buffers have to be aligned to 512 bytes, else
   `Invalid`. The buffers of a batch are, from 512 bytes up (whatever `buf_size` is); a `Bytes` of your own may not be.
-- A task that waits holds one `eventfd` (on Windows an event), so count two descriptors for each connection that has a task.
-
+- A task that waits holds one `eventfd` (on macOS a kqueue, on Windows an event), so count two descriptors for each connection that has a task. On macOS a listener has a second descriptor too.
 - When io_uring itself fails under a batch, `wait` gives what had finished, then that error every time: close the batch
   and open another.
 

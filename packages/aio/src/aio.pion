@@ -78,6 +78,8 @@ pub enum Backend {
   Uring
   /// Linux epoll, with threads for files that are not in memory.
   Epoll
+  /// The kqueue of macOS and iOS, with threads for files.
+  Kqueue
   /// The completion port of Windows, with threads for files.
   Iocp
   /// A thread for every operation that waits.
@@ -113,7 +115,7 @@ pub enum IoError {
   Invalid
   /// This system has no implementation yet.
   Unsupported
-  /// An `errno` of the system, with the numbers of Linux on Windows too; what has none there is 20000 + its code.
+  /// An `errno` of the system, with the numbers of Linux everywhere; what has none there is 20000 + the system's own.
   Os(Int)
 }
 
@@ -214,6 +216,7 @@ pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024) -> Re
     Threads => 3
     Single => 4
     Iocp => 6
+    Kqueue => 7
     Scripted => -1
   }
   let h = handle(unsafe { pion_aio_open(mode, tasks) })?
@@ -231,6 +234,7 @@ pub fn Io::info(self : Io) -> Info {
     4 => Single
     5 => Scripted
     6 => Iocp
+    7 => Kqueue
     _ => Auto
   }
   Info::{ backend: backend, reason: text.slice(0, n).to_string() }

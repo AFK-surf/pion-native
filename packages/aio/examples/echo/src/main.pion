@@ -115,6 +115,7 @@ fn name_of(b : aio::Backend) -> String {
     aio::Backend::Auto => "auto"
     aio::Backend::Uring => "uring"
     aio::Backend::Epoll => "epoll"
+    aio::Backend::Kqueue => "kqueue"
     aio::Backend::Iocp => "iocp"
     aio::Backend::Threads => "threads"
     aio::Backend::Single => "single"
@@ -128,6 +129,7 @@ fn run(w : World) -> Result[Unit, aio::IoError] {
   let backend = match at(1, "auto") {
     "uring" => aio::Backend::Uring
     "epoll" => aio::Backend::Epoll
+    "kqueue" => aio::Backend::Kqueue
     "iocp" => aio::Backend::Iocp
     "threads" => aio::Backend::Threads
     "single" => aio::Backend::Single

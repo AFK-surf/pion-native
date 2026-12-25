@@ -13,21 +13,23 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef __linux__
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/socket.h>
+#endif
+#ifdef __linux__
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <stddef.h>
 #include <sys/prctl.h>
-#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #endif
-#if defined(__linux__) || defined(_WIN32)
-#define REAL 1
+#ifdef __APPLE__
+#include "pion_aio_mac.h"
 #endif
 
 static const char *g_name = "";
@@ -44,6 +46,12 @@ static const char *g_name = "";
 static void nap(int ms) {
   struct timespec t = {ms / 1000, (ms % 1000) * 1000000L};
   nanosleep(&t, NULL);
+}
+
+static int64_t now_us(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
 /* ---- A task, as the Pion side starts one ---- */
@@ -231,7 +239,6 @@ static void test_fake(void) {
   IS(pion_aio_test_open_handles(), before);
 }
 
-#ifdef REAL
 /* ---- Every real implementation ----
  * First what the test itself needs of the system: the file, and sockets that the library knows nothing of. */
 static int g_mode;
@@ -259,7 +266,7 @@ static void no_wait(int fd) {
 #define SHUT_WR SD_SEND
 #else
 static int count_fds(void) {
-  DIR *d = opendir("/proc/self/fd");
+  DIR *d = opendir("/dev/fd");
   int n = 0;
   while (readdir(d)) n++;
   closedir(d);
@@ -316,7 +323,7 @@ static void raw_read(int fd, void *p, size_t n) {
 }
 static void reset_by_peer(int fd) {
   struct linger l = {1, 0};
-  CHECK(!setsockopt(fd, SOL_SOCKET, SO_LINGER, (void *)&l, sizeof l));
+  CHECK(!setsockopt(fd, SOL_SOCKET, SO_LINGER, (void *)&l, sizeof l) || errno == EINVAL); /* macOS, when the other end was faster */
   hang_up(fd);
 }
 static int64_t sub(int64_t b, int kind, int64_t target, int64_t tag) {
@@ -330,7 +337,9 @@ static void test_direct(int64_t io, int64_t l) {
   int raw;
   char p[64];
   int64_t c = pair(io, l, &raw);
+  int64_t before = now_us();
   IS(pion_aio_recv(io, c, p, 64, 20), PION_AIO_E_TIMED_OUT);
+  CHECK(now_us() - before >= 20000);
   IS(pion_aio_recv(io, c, p, 64, 0), PION_AIO_E_TIMED_OUT);
   CHECK(put(raw, "hello", 5) == 5);
   IS(pion_aio_recv(io, c, p, 3, -1), 3);
@@ -984,6 +993,19 @@ static void test_pool_wakeup(void) {
   }
 }
 
+/* The system has no thread left: the operation ends with that error, and a later one works again. */
+static void test_no_thread(void) {
+  int64_t io = io_open(8), b = pion_aio_batch_open(io, 2, 16);
+  int64_t f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 1);
+  pion_aio_test_no_thread();
+  sub(b, PION_AIO_SYNC, f, 0);
+  IS(one(b).res, -EAGAIN);
+  sub(b, PION_AIO_SYNC, f, 1);
+  IS(one(b).res, 0);
+  pion_aio_batch_close(b);
+  IS(pion_aio_shutdown(io), 0);
+}
+
 /* A connection accepted for a batch that is closed before anyone heard of it does not stay open. */
 static void test_unheard_accept(int64_t io, int64_t l) {
   for (int i = 0; i < 20; i++) {
@@ -1315,6 +1337,43 @@ static void test_at_accept(int64_t io) {
   }
 }
 
+/* A batch waits for clients of a listener, or for bytes, and another thread closes that. */
+static void *late_close(void *p) {
+  nap(30);
+  pion_aio_close(g_at.io, *(int64_t *)p);
+  return NULL;
+}
+static void test_closed_under_batch(int64_t io) {
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, 1, 1);
+  int raw;
+  int64_t c = pair(io, l, &raw);
+  g_at.io = io;
+  for (int i = 0; i < 2; i++) {
+    pthread_t t;
+    sub(b, i ? PION_AIO_ACCEPT : PION_AIO_RECV, i ? l : c, 0);
+    CHECK(!pthread_create(&t, NULL, late_close, i ? &l : &c));
+    IS(one(b).res, PION_AIO_E_CLOSED);
+    CHECK(!pthread_join(t, NULL));
+  }
+  pion_aio_batch_close(b);
+  hang_up(raw);
+}
+/* Many wait to be sent, and the peer resets the connection: every one is told. */
+static void test_reset_under_sends(int64_t io, int64_t l) {
+  enum { SENDS = 48 };
+  int64_t b = pion_aio_batch_open(io, SENDS, 1 << 20);
+  int raw, left = SENDS;
+  int64_t c = pair(io, l, &raw);
+  pion_aio_done d;
+  for (int i = 0; i < SENDS; i++) sub(b, PION_AIO_SEND, c, i);
+  while (pion_aio_batch_wait(b, &d, 1, 50) == 1) { IS(d.res, 0); left--; }
+  CHECK(left > 0);
+  reset_by_peer(raw);
+  while (left--) { d = one(b); CHECK(d.res == -ECONNRESET || d.res == -EPIPE || d.res == -ECONNABORTED); }
+  pion_aio_batch_close(b);
+  pion_aio_close(io, c);
+}
+
 static void test_late_cancel(int64_t io, int64_t l) {
   int raw;
   int64_t c = pair(io, l, &raw);
@@ -1355,6 +1414,8 @@ static void test_backend(int mode, const char *name) {
   test_cancel_at_once(io, l);
   test_unheard_accept(io, l);
   test_at_accept(io);
+  test_closed_under_batch(io);
+  test_reset_under_sends(io, l);
   test_random(io, l);
   test_races(io, l);
   test_many_batches(io, l);
@@ -1374,13 +1435,23 @@ static void test_backend(int mode, const char *name) {
   for (int i = 0; i < 20; i++) shutdown_against(io_open(4), 1);
   test_must_be_concurrent();
   test_pool_wakeup();
+  if (g_mode == PION_AIO_THREADS) test_no_thread();
   IS(pion_aio_test_open_handles(), handles);
   for (int i = 0; i < 500 && count_fds() != fds; i++) nap(10); /* pool threads let go of the last things */
   IS(count_fds(), fds);
   printf("%s ok\n", name);
 }
 
-#ifdef __linux__
+#ifndef __linux__
+/* Once, before anything is counted: at the first connection and the first name the system opens things for its own use
+ * (macOS a socket to its resolver) and keeps them. */
+static void test_system_opens(int mode) {
+  g_mode = mode;
+  int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  test_direct(io, l);
+  IS(pion_aio_shutdown(io), 0);
+}
+#else
 /* ---- When io_uring is refused ---- */
 static void expect_fallback(const char *why) {
   char p[96] = "";
@@ -1479,17 +1550,18 @@ static void test_lost_port(void) {
   IS(pion_aio_test_open_handles(), before + 2); /* the batch and its connection */
 }
 #endif
-#endif
 
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   test_fake();
   test_handles();
   printf("fake ok\n");
-#ifdef __linux__
+#ifndef _WIN32
   snprintf(g_path, sizeof g_path, "/tmp/pion_aio_test_XXXXXX");
   int tmp = mkstemp(g_path);
   CHECK(tmp >= 0 && !close(tmp));
+#endif
+#ifdef __linux__
   g_name = "uring";
   int64_t io = pion_aio_open(PION_AIO_URING, 1);
   CHECK(io > 0 || !getenv("PION_AIO_REQUIRE_URING"));
@@ -1502,31 +1574,32 @@ int main(void) {
     test_lost_ring();
   } else printf("uring skipped: %s\n", strerror((int)-io));
   test_backend(PION_AIO_EPOLL, "epoll");
-  test_backend(PION_AIO_THREADS, "threads");
-  test_backend(PION_AIO_SINGLE, "single");
-  unlink(g_path);
 #elif defined(_WIN32)
   char dir[200];
   CHECK(GetTempPathA(sizeof dir, dir) > 0);
   CHECK(GetTempFileNameA(dir, "aio", 0, g_path) > 0);
   IS(pion_aio_open(PION_AIO_URING, 1), PION_AIO_E_UNSUPPORTED);
-  g_mode = PION_AIO_IOCP;
-  /* Once: what the system opens for its own use at the first connection and the first name counts for nobody. */
-  int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-  test_direct(io, l);
-  IS(pion_aio_shutdown(io), 0);
+  test_system_opens(PION_AIO_IOCP);
   test_backend(PION_AIO_IOCP, "iocp");
-  test_backend(PION_AIO_THREADS, "threads");
-  test_backend(PION_AIO_SINGLE, "single");
   g_mode = PION_AIO_IOCP;
   g_name = "aborted";
   test_aborted_late();
   g_name = "lost port";
   test_lost_port();
-  DeleteFileA(g_path);
 #else
-  IS(pion_aio_open(PION_AIO_AUTO, 1), PION_AIO_E_UNSUPPORTED);
+  IS(linux_error(11), 35); /* EDEADLK, which Linux numbers like EAGAIN here */
+  IS(linux_error(35), 11);
+  IS(linux_error(34), 34);
+  IS(pion_aio_open(PION_AIO_EPOLL, 1), PION_AIO_E_UNSUPPORTED);
+  int64_t io = pion_aio_open(PION_AIO_AUTO, 1);
+  IS(pion_aio_backend(io), PION_AIO_KQUEUE);
+  IS(pion_aio_shutdown(io), 0);
+  test_system_opens(PION_AIO_KQUEUE);
+  test_backend(PION_AIO_KQUEUE, "kqueue");
 #endif
+  test_backend(PION_AIO_THREADS, "threads");
+  test_backend(PION_AIO_SINGLE, "single");
+  remove(g_path);
   printf("aio: all tests passed\n");
   return 0;
 }

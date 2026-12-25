@@ -1,4 +1,4 @@
-/* Bridge of the Pion package `aio`: one IO interface over io_uring, epoll with a thread pool, IOCP,
+/* Bridge of the Pion package `aio`: one IO interface over io_uring, epoll or kqueue with a thread pool, IOCP,
  * threads, a single thread, and a scripted fake. Everything crosses as integers and (pointer, length) pairs;
  * handles are generation-checked, so a stale or invented one is refused, never followed. */
 #ifndef PION_AIO_H
@@ -16,7 +16,8 @@
 #define PION_AIO_E_INVALID (-5008)
 #define PION_AIO_E_UNSUPPORTED (-5009) /* nothing here works on this system */
 
-enum { PION_AIO_AUTO, PION_AIO_URING, PION_AIO_EPOLL, PION_AIO_THREADS, PION_AIO_SINGLE, PION_AIO_FAKE, PION_AIO_IOCP };
+enum { PION_AIO_AUTO, PION_AIO_URING, PION_AIO_EPOLL, PION_AIO_THREADS, PION_AIO_SINGLE, PION_AIO_FAKE, PION_AIO_IOCP,
+       PION_AIO_KQUEUE };
 enum {
   PION_AIO_ACCEPT = 1, PION_AIO_CONNECT, PION_AIO_RECV, PION_AIO_SEND,
   PION_AIO_READ, PION_AIO_WRITE, PION_AIO_SYNC, PION_AIO_TIMER
@@ -96,6 +97,7 @@ void pion_aio_test_abort_next(void);
 void pion_aio_test_lose_port(int32_t lost);
 int32_t pion_aio_test_open_handles(void);
 int32_t pion_aio_test_fd(int64_t h); /* the descriptor behind a handle that is open */
+void pion_aio_test_no_thread(void);
 int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */
 #endif
 #endif

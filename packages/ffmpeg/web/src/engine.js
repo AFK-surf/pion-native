@@ -327,6 +327,7 @@ class Media {
     const numberAt = (us) => Math.min(last, frameNumberAt(size, us));
     const align = (us) => frameStartUs(size, numberAt(us));
     engine.playing?.stop();
+    engine.screen.tell('rest'); // the memory of single pictures is for what plays now
     engine.sound ??= new AudioContext({ sampleRate: SOUND_RATE, latencyHint: 'playback' });
     const playback = ++engine.last;
     engine.playing = new Playback({
@@ -374,6 +375,7 @@ class Media {
     const { engine } = this;
     if (engine.exporting) throw new EngineError({ reason: 'busy', message: 'Another export is not done yet.' });
     engine.exporting = true;
+    engine.screen.tell('rest');
     try {
       return await this.exportAlone(edit, size, { sounds: others, overlays: images, copy, handle, onProgress, signal, sink });
     } finally {

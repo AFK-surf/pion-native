@@ -226,6 +226,10 @@ is asked for, and those that are late by then are left out.
 
 Everything runs in workers: one for single pictures, one for playing, one for exports.
 
+**Memory of single pictures**: the browser's decoder, and the pictures that it gives ahead for the next ones asked for, can
+take a hundred megabytes. They are let go one second after the last picture, and at once when something plays or is exported.
+The next picture has to be decoded from the keyframe before it, so it comes some 10 to 120 ms later.
+
 A file that does not say how long it is, as browsers record them, is read once as a whole by `open`, without
 decoding it, for the last time it holds.
 

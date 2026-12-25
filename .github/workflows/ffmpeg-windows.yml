@@ -1,0 +1,75 @@
+# Encodes H.264 through Media Foundation with the slim Windows FFmpeg that bundled/prebuilt.tsv names. It is not
+# built here: that takes longer than a job may.
+name: ffmpeg-windows
+
+on:
+  push:
+    branches: [main]
+    paths: ["packages/ffmpeg/bundled/**", "packages/ffmpeg/native/**", ".github/workflows/ffmpeg-windows.yml"]
+  pull_request:
+    paths: ["packages/ffmpeg/bundled/**", "packages/ffmpeg/native/**", ".github/workflows/ffmpeg-windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffmpeg-windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  h264:
+    name: H.264 through Media Foundation
+    runs-on: windows-latest
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the pinned FFmpeg
+        run: sh packages/ffmpeg/bundled/fetch.sh windows-x86_64 slim ff
+
+      - name: Media Foundation is there
+        shell: pwsh
+        run: |
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          Get-Item -ErrorAction Stop C:\Windows\System32\mfplat.dll, C:\Windows\System32\mfh264enc.dll | Format-List Name, Length
+
+      - name: Run the C tests, with h264_mf required
+        run: |
+          set -euo pipefail
+          export PATH="/c/msys64/ucrt64/bin:/c/msys64/mingw64/bin:$PATH"
+          N=packages/ffmpeg/native
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Iff/include "$N/pion_ffmpeg.c" "$N/pion_ffmpeg_test.c" -Lff/lib \
+            -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lpthread -o ff/lib/test.exe
+          export PION_FFMPEG_TEST_ENCODER=h264_mf PION_FFMPEG_TEST_KEEP=h264_mf.mp4
+          ff/lib/test.exe 2>&1 | tee test.log
+          grep -q "MFT name: 'H264 Encoder MFT'" test.log # Windows' own software encoder
+          grep -q '^ok decode, filter, h264_mf, MP4 and back' test.log
+
+      - name: Keep the MP4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: h264_mf
+          path: h264_mf.mp4
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job h264 duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::h264 took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

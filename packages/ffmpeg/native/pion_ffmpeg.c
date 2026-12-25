@@ -14,7 +14,9 @@
 // format, not the container's claim, sizes its output.
 
 #if defined(__linux__)
-#define _XOPEN_SOURCE 700 // realpath
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // realpath, dladdr, dlinfo
+#endif
 #endif
 
 #include "pion_ffmpeg.h"
@@ -28,6 +30,7 @@
 #include <libavutil/avstring.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/display.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -42,6 +45,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <dlfcn.h>
+#include <link.h>
+#include <unistd.h>
+#endif
 
 #if LIBAVUTIL_VERSION_INT < AV_VERSION_INT(57, 28, 100)
 #error "pion_ffmpeg needs FFmpeg 5.1 or later (AVChannelLayout)"
@@ -371,6 +380,82 @@ int32_t pion_ffmpeg_has_codec(const char *name, int64_t len, int32_t encoder) {
     }
     return (encoder ? avcodec_find_encoder_by_name(name) : avcodec_find_decoder_by_name(name)) != NULL;
 }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+// The function `name` when `lib` itself has it: a lookup goes on into the libraries `lib` needs.
+static void *own_symbol(void *lib, const char *name) {
+    struct link_map *map = NULL;
+    Dl_info at;
+    void *f = dlsym(lib, name);
+    if (f == NULL || dlinfo(lib, RTLD_DI_LINKMAP, &map) != 0 || dladdr(f, &at) == 0 || at.dli_fname == NULL ||
+        strcmp(at.dli_fname, map->l_name) != 0) {
+        return NULL;
+    }
+    return f;
+}
+
+// Whether `lib` is an OpenH264 of the version that `bundled/` has the headers of.
+static int is_openh264(void *lib) {
+    unsigned version[4] = {0, 0, 0, 0}; // OpenH264Version
+    void (*get)(unsigned *);
+    *(void **)&get = own_symbol(lib, "WelsGetCodecVersionEx");
+    if (get == NULL || own_symbol(lib, "WelsCreateSVCEncoder") == NULL ||
+        own_symbol(lib, "WelsDestroySVCEncoder") == NULL) {
+        return 0;
+    }
+    get(version);
+    return version[0] == 2 && version[1] == 7;
+}
+
+int32_t pion_ffmpeg_load_openh264(const char *path, int64_t len) {
+    if (!is_text(path, len) || path[0] != '/') {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    const AVCodec *codec = avcodec_find_encoder_by_name("libopenh264");
+    if (codec == NULL) {
+        return PION_FFMPEG_E_NO_CODEC;
+    }
+    if (access(path, R_OK) != 0) {
+        return AVERROR(errno);
+    }
+    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (lib == NULL) {
+        return AVERROR_INVALIDDATA;
+    }
+    // Only a checked one goes where the encoder looks, which takes the first it finds there.
+    if (!is_openh264(lib)) {
+        dlclose(lib);
+        return AVERROR_INVALIDDATA;
+    }
+    void *shared = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+    if (shared != NULL) {
+        dlclose(shared); // the same library: `lib` keeps it
+    }
+    if (shared != lib || dlsym(RTLD_DEFAULT, "WelsCreateSVCEncoder") != dlsym(lib, "WelsCreateSVCEncoder")) {
+        dlclose(lib);
+        return shared != lib ? AVERROR_INVALIDDATA : AVERROR(EEXIST);
+    }
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    if (c == NULL) {
+        dlclose(lib);
+        return PION_FFMPEG_E_NOMEM;
+    }
+    c->width = c->height = 64;
+    c->pix_fmt = AV_PIX_FMT_YUV420P;
+    c->time_base = (AVRational){1, 25};
+    int rc = avcodec_open2(c, codec, NULL);
+    avcodec_free_context(&c);
+    if (rc < 0) {
+        dlclose(lib);
+        return AVERROR_INVALIDDATA;
+    }
+    return 0;
+}
+#else
+int32_t pion_ffmpeg_load_openh264(const char *path, int64_t len) {
+    return is_text(path, len) ? AVERROR(ENOSYS) : PION_FFMPEG_E_BAD_ARG;
+}
+#endif
 
 // "file:<path>", so that FFmpeg never reads a protocol out of the path itself. NULL without memory.
 static char *file_url(const char *path) { return av_asprintf("file:%s", path); }
@@ -1136,6 +1221,7 @@ typedef struct writer {
     AVPacket *pkt;
     encoder_t video;
     encoder_t audio;
+    AVFrame *surface; // the picture in the device's memory, for encoders that take no other
     struct SwsContext *sws;
     SwrContext *swr;
     AVAudioFifo *fifo;
@@ -1153,6 +1239,7 @@ static void writer_free(writer_t *w) {
     avcodec_free_context(&w->audio.ctx);
     av_frame_free(&w->video.frame);
     av_frame_free(&w->audio.frame);
+    av_frame_free(&w->surface);
     av_packet_free(&w->pkt);
     sws_freeContext(w->sws);
     swr_free(&w->swr);
@@ -1217,6 +1304,42 @@ static int32_t pick_pixel_format(const AVCodecContext *ctx, const AVCodec *codec
     }
     *out = nv12 != AV_PIX_FMT_NONE ? nv12 : first;
     return want == AV_PIX_FMT_NONE && *out != AV_PIX_FMT_NONE ? 0 : PION_FFMPEG_E_BAD_ARG;
+}
+
+// How to give `codec` pictures in a device's memory: as the format `name`, or as any when it is empty.
+static const AVCodecHWConfig *device_config(const AVCodec *codec, const char *name) {
+    const AVCodecHWConfig *hw = NULL;
+    for (int i = 0; (hw = avcodec_get_hw_config(codec, i)) != NULL; i++) {
+        if ((hw->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX) != 0 &&
+            (name[0] == 0 || av_get_pix_fmt(name) == hw->pix_fmt)) {
+            return hw;
+        }
+    }
+    return NULL;
+}
+
+// Opens the system's default device of that kind and makes `c` take its surfaces, filled from pictures in
+// the format `c` has so far.
+static int32_t use_device(writer_t *w, AVCodecContext *c, const AVCodecHWConfig *hw) {
+    AVBufferRef *device = NULL;
+    int rc = av_hwdevice_ctx_create(&device, hw->device_type, NULL, NULL, 0);
+    if (rc < 0) {
+        return status_of(rc);
+    }
+    c->hw_frames_ctx = av_hwframe_ctx_alloc(device);
+    av_buffer_unref(&device);
+    w->surface = av_frame_alloc();
+    if (c->hw_frames_ctx == NULL || w->surface == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    AVHWFramesContext *frames = (AVHWFramesContext *)(void *)c->hw_frames_ctx->data;
+    frames->format = hw->pix_fmt;
+    frames->sw_format = c->pix_fmt;
+    frames->width = c->width;
+    frames->height = c->height;
+    c->pix_fmt = hw->pix_fmt;
+    rc = av_hwframe_ctx_init(c->hw_frames_ctx);
+    return rc < 0 ? status_of(rc) : 0;
 }
 
 // The encoder's rate for `rate`: itself, else the next higher, else the highest.
@@ -1304,12 +1427,11 @@ static int32_t new_encoder(writer_t *w, encoder_t *e, enum AVMediaType type, con
     return 0;
 }
 
-// Opens the encoder with the caller's options and gives its parameters to the stream.
-static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *options) {
+static int32_t open_context(AVCodecContext *c, const AVCodec *codec, const char *options) {
     AVDictionary *dict = NULL;
     int32_t st = parse_options(options, &dict);
     if (st == 0) {
-        int rc = avcodec_open2(e->ctx, codec, &dict);
+        int rc = avcodec_open2(c, codec, &dict);
         if (rc == AVERROR_OPTION_NOT_FOUND || (rc >= 0 && av_dict_count(dict) != 0)) {
             st = PION_FFMPEG_E_BAD_OPTION;
         } else if (rc < 0) {
@@ -1317,9 +1439,39 @@ static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *opti
         }
     }
     av_dict_free(&dict);
+    return st;
+}
+
+// FFmpeg learns a MediaCodec encoder's global header from a picture it encodes, ends the stream with and
+// flushes. Android's own H.264 encoder stays at that end, so another one of the same settings does the work.
+// That one is left without AV_CODEC_FLAG_GLOBAL_HEADER on purpose: it would do the same again. The stream
+// already has the header; the first packet repeats it, which decoders accept.
+// Only for video: FFmpeg has no MediaCodec encoder for audio.
+static int32_t reopen_mediacodec(encoder_t *e, const AVCodec *codec, const char *options) {
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    if (c == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int rc = avcodec_parameters_to_context(c, e->st->codecpar);
+    av_freep(&c->extradata);
+    c->extradata_size = 0;
+    c->time_base = e->ctx->time_base;
+    c->framerate = e->ctx->framerate;
+    c->thread_count = e->ctx->thread_count;
+    avcodec_free_context(&e->ctx); // first: a device may run only a few at a time
+    e->ctx = c;
+    return rc < 0 ? status_of(rc) : open_context(c, codec, options);
+}
+
+// Opens the encoder with the caller's options and gives its parameters to the stream.
+static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *options) {
+    int32_t st = open_context(e->ctx, codec, options);
     if (st == 0) {
         e->st->time_base = e->ctx->time_base;
         st = status_of(avcodec_parameters_from_context(e->st->codecpar, e->ctx));
+    }
+    if (st >= 0 && (e->ctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) != 0 && strstr(codec->name, "_mediacodec") != NULL) {
+        st = reopen_mediacodec(e, codec, options);
     }
     return st < 0 ? st : 0;
 }
@@ -1333,11 +1485,17 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         return st;
     }
     AVCodecContext *c = e->ctx;
+    const AVCodecHWConfig *hw = NULL;
     st = pick_pixel_format(c, codec, pixel_format, &c->pix_fmt);
     if (st != 0) {
-        return st;
+        hw = device_config(codec, pixel_format);
+        if (hw == NULL) {
+            return st;
+        }
+        c->pix_fmt = AV_PIX_FMT_NV12; // what every video device takes
     }
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(c->pix_fmt);
+    enum AVPixelFormat format = c->pix_fmt;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(format);
     c->width = (int)cfg[PION_FFMPEG_WCFG_WIDTH];
     c->height = (int)cfg[PION_FFMPEG_WCFG_HEIGHT];
     if (desc == NULL || (c->width & ((1 << desc->log2_chroma_w) - 1)) != 0 ||
@@ -1352,7 +1510,7 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         c->bit_rate = cfg[PION_FFMPEG_WCFG_VBITRATE];
     }
     int full = 0;
-    enum AVPixelFormat plain = plain_format(c->pix_fmt, &full);
+    enum AVPixelFormat plain = plain_format(format, &full);
     enum AVColorSpace matrix = matrix_or_default(AVCOL_SPC_UNSPECIFIED, c->height);
     if (is_yuv(plain)) {
         c->colorspace = matrix;
@@ -1360,12 +1518,16 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         c->color_primaries = matrix == AVCOL_SPC_BT709 ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
         c->color_trc = matrix == AVCOL_SPC_BT709 ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M;
     }
-    st = open_encoder(e, codec, options);
+    st = hw != NULL ? use_device(w, c, hw) : 0;
+    if (st == 0) {
+        st = open_encoder(e, codec, options);
+        c = e->ctx;
+    }
     if (st != 0) {
         return st;
     }
     e->st->avg_frame_rate = c->framerate;
-    e->frame->format = c->pix_fmt;
+    e->frame->format = format;
     e->frame->width = c->width;
     e->frame->height = c->height;
     e->frame->colorspace = c->colorspace;
@@ -1405,6 +1567,7 @@ static int32_t open_audio(writer_t *w, const int64_t *cfg, const char *name, con
         c->bit_rate = cfg[PION_FFMPEG_WCFG_ABITRATE];
     }
     st = open_encoder(e, codec, options);
+    c = e->ctx;
     if (st != 0) {
         return st;
     }
@@ -1557,7 +1720,21 @@ static int32_t write_video(writer_t *w, const uint8_t *rgba, int64_t len, int64_
     }
     e->frame->pts = pts;
     e->next_pts = pts + 1;
-    rc = encode(w, e, e->frame);
+    if (w->surface == NULL) {
+        rc = encode(w, e, e->frame);
+    } else {
+        rc = av_hwframe_get_buffer(e->ctx->hw_frames_ctx, w->surface, 0);
+        if (rc >= 0) {
+            rc = av_hwframe_transfer_data(w->surface, e->frame, 0);
+        }
+        if (rc >= 0) {
+            rc = av_frame_copy_props(w->surface, e->frame);
+        }
+        if (rc >= 0) {
+            rc = encode(w, e, w->surface);
+        }
+        av_frame_unref(w->surface); // the encoder holds what it still needs
+    }
     return rc < 0 ? status_of(rc) : 1;
 }
 

@@ -1,0 +1,30 @@
+[package]
+name = "ffmpeg_e2e_bundled"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg = { path = "../.." }
+
+# What a program that brings its own FFmpeg adds: `sh ../../bundled/fetch.sh <target> full ffmpeg-libs`
+# puts the libraries here, and they ship in `lib/` beside the program.
+[link.linux]
+search_paths = ["ffmpeg-libs/lib"]
+rpaths = ["$ORIGIN/lib"]
+
+[link.macos]
+search_paths = ["ffmpeg-libs/lib"]
+rpaths = ["@executable_path/lib"]
+
+[link.ios]
+search_paths = ["ffmpeg-libs/lib"]
+rpaths = ["@executable_path/Frameworks"]
+
+[link.android]
+search_paths = ["ffmpeg-libs/lib"]
+rpaths = ["$ORIGIN"]
+
+[link.windows]
+search_paths = ["ffmpeg-libs/lib"]
+
+[link.dep.ffmpeg]
+cc_flags = ["-Iffmpeg-libs/include"]

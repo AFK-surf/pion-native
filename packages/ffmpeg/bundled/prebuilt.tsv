@@ -1,0 +1,2 @@
+# target	flavor	sha256	url	built from (commit of this repository)	toolchain
+windows-x86_64	slim	52b96393701315fa32688045d627090c736f8d5e26efa7e2510f8ca3c8a37048	https://github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-1/ffmpeg-windows-x86_64-slim.tar.xz	311cd23b6df92a6c724077fc026ccdd8edf6893f	GCC 10-win32 20210110, MinGW-w64 8.0.0

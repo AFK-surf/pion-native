@@ -460,6 +460,10 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_FEED_TIMEOUT: own = "the feed gave nothing for too long"; break;
     case PION_FFMPEG_E_FEED_FAILED: own = "the feed failed"; break;
     case PION_FFMPEG_E_FEED_CLOSED: own = "the feed was closed while its reader needed more"; break;
+    case PION_FFMPEG_E_DASH:
+        own = "a DASH manifest: FFmpeg before 8.0 may connect to whatever it names; play it with ffmpeg_stream";
+        break;
+    case PION_FFMPEG_E_SCRIPT: own = "an AviSynth script: to open it is to run it"; break;
     case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
     case PION_FFMPEG_E_HIDE_LATER: own = "only the first clip can hide its beginning"; break;
     case PION_FFMPEG_E_CONTAINER: own = "the output container cannot hold a chosen stream"; break;
@@ -1797,6 +1801,63 @@ static int32_t check_reader_cfg(const int64_t *cfg) {
     return 0;
 }
 
+#if !defined(__EMSCRIPTEN__)
+// Why no reader may take a file for `format`: E_DASH, E_SCRIPT, or 0 when it may.
+static int32_t why_refused(const AVInputFormat *format) {
+    // Some versions before 8.0 open what a manifest names without asking `protocol_whitelist`. Distributions fix that
+    // in versions of their own numbers, so none before 8.0 is trusted.
+    if (LIBAVFORMAT_VERSION_MAJOR < 62 && strcmp(format->name, "dash") == 0) {
+        return PION_FFMPEG_E_DASH;
+    }
+    return strcmp(format->name, "avisynth") == 0 ? PION_FFMPEG_E_SCRIPT : 0;
+}
+
+// Everything else, as a list for `format_whitelist`, which FFmpeg hands on to the files that a file names. The caller
+// frees it.
+static char *safe_formats(void) {
+    AVBPrint b;
+    av_bprint_init(&b, 0, AV_BPRINT_SIZE_UNLIMITED);
+    void *at = NULL;
+    for (const AVInputFormat *f; (f = av_demuxer_iterate(&at)) != NULL;) {
+        if (why_refused(f) == 0) {
+            av_bprintf(&b, "%s%s", b.len == 0 ? "" : ",", f->name);
+        }
+    }
+    int whole = av_bprint_is_complete(&b);
+    char *list = NULL;
+    if (av_bprint_finalize(&b, whole ? &list : NULL) < 0) {
+        return NULL;
+    }
+    return list;
+}
+
+static int32_t check_file(const char *path, char *is_dir);
+
+// What to say when FFmpeg answered EINVAL, as it does for a format that is not on the list and for much else: looks once
+// more what the input is.
+static int32_t explain_refusal(const reader_t *r, const char *url) {
+    AVIOContext *own = NULL, *pb = r->io;
+    if (url != NULL) {
+        char is_dir = 0;
+        AVDictionary *opts = NULL;
+        // Not a pipe, which would block.
+        if (check_file(url + strlen("file:"), &is_dir) == 0 && !is_dir &&
+            av_dict_set(&opts, "protocol_whitelist", "file", 0) >= 0 &&
+            avio_open2(&own, url, AVIO_FLAG_READ, NULL, &opts) >= 0) {
+            pb = own;
+        }
+        av_dict_free(&opts);
+    }
+    const AVInputFormat *format = NULL;
+    int32_t why = 0;
+    if (pb != NULL && avio_seek(pb, 0, SEEK_SET) == 0 && av_probe_input_buffer(pb, &format, url, NULL, 0, 0) >= 0) {
+        why = why_refused(format);
+    }
+    avio_closep(&own);
+    return why != 0 ? why : AVERROR(EINVAL);
+}
+#endif
+
 // Opens `url`, or `r->feed`, `r->parts` or `r->mem` when it is NULL.
 static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     r->video.index = -1;
@@ -1841,10 +1902,22 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     AVDictionary *opts = NULL;
     // A playlist in memory names files of whoever made it: "none" matches no protocol.
     int rc = av_dict_set(&opts, "protocol_whitelist", url == NULL ? "none" : "file", 0);
+#if !defined(__EMSCRIPTEN__)
+    if (rc >= 0) {
+        char *formats = safe_formats();
+        rc = formats == NULL ? AVERROR(ENOMEM) : av_dict_set(&opts, "format_whitelist", formats, 0);
+        av_free(formats);
+    }
+#endif
     if (rc >= 0) {
         rc = avformat_open_input(&r->fmt, url, format, &opts); // frees and clears r->fmt on failure
     }
     av_dict_free(&opts);
+#if !defined(__EMSCRIPTEN__)
+    if (rc == AVERROR(EINVAL) && format == NULL) {
+        return explain_refusal(r, url);
+    }
+#endif
     if (rc >= 0) {
         rc = avformat_find_stream_info(r->fmt, NULL);
     }

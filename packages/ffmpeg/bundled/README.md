@@ -1,6 +1,6 @@
 # A program's own FFmpeg
 
-Builds of FFmpeg 9.0.3 that a program ships, so that its users install nothing. They are shared libraries under LGPL 2.1 or later: no GPL or nonfree part, no network, no devices, no programs. `ffmpeg::license()` returns `LGPL version 2.1 or later`.
+Builds of FFmpeg 9.0.3 that a program ships, so that its users install nothing. They are shared libraries under LGPL 2.1 or later, those with `-text` under LGPL 3 ([why](#text-and-subtitles)): no GPL or nonfree part, no network, no devices, no programs. `ffmpeg::license()` returns `LGPL version 2.1 or later`.
 
 ## Use
 
@@ -76,13 +76,13 @@ A font is never part of it:
 | `subtitles`, `ass` on Linux, Android | only the folder `fontsdir`, and fonts that the subtitle file brings, by the name the subtitles ask for |
 | `drawtext` everywhere | the file `fontfile`, which has to be named. Of a `.ttc` with several fonts it takes the first, which in `NotoSansCJK-Regular.ttc` is the Japanese one: for Chinese shapes name a file with that font alone |
 
-Name the font of Chinese, Japanese or Korean text yourself, on every system. An SRT file asks for Arial, which has none of these characters. On Linux and Android nothing stands in for a font that is not there, and macOS (seen on 27) offers one in its place that FreeType cannot open. The whole text is then missing from the picture, Latin letters too. A font that is there but lacks the characters shows boxes in their place. Neither is an error: for `subtitles` and `ass` FFmpeg logs a warning, which is printed only after `set_log_level(Warning)`, and `drawtext` says nothing at all. So look at a picture once for each font and language. `force_style` names the font. On macOS it can be one of the system's, `Heiti SC` or `Hiragino Sans GB`, and needs no `fontsdir` then. The styles of an ASS script name their own, and `force_style` replaces those too:
+Name the font of Chinese, Japanese or Korean text yourself, on every system. An SRT file asks for Arial, which has none of these characters. On Linux and Android nothing stands in for a font that is not there, and macOS (seen on 27) offers one in its place that FreeType cannot open. The whole text is then missing from the picture, Latin letters too. A font that is there but lacks the characters shows boxes in their place. Neither is an error to FFmpeg, so open the filter with `check_text=true` and ask `missing_text` after the last picture: it names the font and the characters, or says that there was no font. `force_style` names the font. On macOS it can be one of the system's, `Heiti SC` or `Hiragino Sans GB`, and needs no `fontsdir` then. The styles of an ASS script name their own, and `force_style` replaces those too:
 
 ```pion
 let fonts = "/opt/app/fonts" // with NotoSansCJK-Regular.ttc in it, for example
 let text = ffmpeg::filter_path(srt)
 let graph = "subtitles=\{text}:fontsdir=\{ffmpeg::filter_path(fonts)}:force_style='FontName=Noto Sans CJK SC'"
-let f = ffmpeg::Filter::open(graph, [video], files=[srt, fonts])?
+let f = ffmpeg::Filter::open(graph, [video], files=[srt, fonts], check_text=true)?
 ```
 
 What they add, in KB (1024 bytes):
@@ -111,7 +111,7 @@ The builds without `-text` are as before.
 
 FFmpeg's configure counts none of them as GPL or nonfree, nor asks for LGPL 3 because of one. FriBidi asks for the same as FFmpeg does, and since it lies in `avfilter`, which the user can replace, the same steps satisfy it. The others ask only that their notices go along: they are in `licenses/`, with those of single files that have their own.
 
-FreeType's licence asks for one thing more, that the program's documentation names it: "Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved." For this condition FreeType itself and the FSF call the licence compatible with GPL 3, but not with GPL 2. LGPL 2.1 forbids further restrictions in words like those of GPL 2, so read strictly it does not go together with FreeType's licence either. FFmpeg and FriBidi are under LGPL 2.1 *or later*: who wants to be on the safe side ships the `-text` builds under LGPL 3. That is an opinion, not legal advice: have it checked before you sell a program with them.
+FreeType's licence asks for one thing more, that the program's documentation names it: "Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved." For this condition FreeType itself and the FSF call the licence compatible with GPL 3, but not with GPL 2. LGPL 2.1 forbids further restrictions in words like those of GPL 2, so read strictly it does not go together with FreeType's licence either. FFmpeg and FriBidi are under LGPL 2.1 *or later*, so **the `-text` builds are passed on under LGPL 3**: their `licenses/` contain its text and that of GPL 3, which it adds to, and `SOURCE.txt` says so. That is our reading, not legal advice: have it checked before you sell a program with them.
 
 ### OpenH264 on Linux
 
@@ -138,14 +138,15 @@ PIONC=... sh bundled/test.sh linux-x86_64 full out/ffmpeg-linux-x86_64-full.tar.
 
 ## What a program that ships them has to do
 
-The licence is LGPL 2.1 ([text](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)); FFmpeg's own checklist is at <https://ffmpeg.org/legal.html>. The form chosen here is section 6(b): shared libraries that the user can replace. Linking them statically would oblige every program to hand out its object files (section 6(a)).
+The licence is LGPL 2.1 ([text](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)), for a `-text` build LGPL 3 ([text](https://www.gnu.org/licenses/lgpl-3.0.html)); FFmpeg's own checklist is at <https://ffmpeg.org/legal.html>. The form chosen here is section 6(b) of LGPL 2.1, 4(d)(1) of LGPL 3: shared libraries that the user can replace. Linking them statically would oblige every program to hand out its object files (section 6(a)).
 
-1. Say that the program uses FFmpeg under the LGPL 2.1, and ship the files in `licenses/`, which also say where the source is. Where the program shows copyright notices, show FFmpeg's among them.
+1. Say that the program uses FFmpeg under the LGPL 2.1, or 3 for a `-text` build, and ship the files in `licenses/`, which also say where the source is. Where the program shows copyright notices, show FFmpeg's among them.
 2. Offer the exact sources where the program is offered: the archives of `sources.tsv` and this directory (`build.sh`, `shims/`, `Containerfile`).
 3. Allow in the terms of use that users modify the program for their own use, and reverse engineer it to debug such changes.
 4. Leave the libraries as separate files under their names, and do not stop a user's own build of them from loading. On macOS the hardened runtime does stop it: such a program needs the `com.apple.security.cs.disable-library-validation` entitlement.
 5. Credit the Independent JPEG Group in the program's documentation: a few files of FFmpeg are based on its work. With a `-text` build credit FreeType there too, in the words [above](#text-and-subtitles).
 6. On iOS users cannot replace a library in a signed app: also offer what is needed to link and sign the app again with a changed FFmpeg. Whether the App Store's terms agree with the LGPL is disputed; ask a lawyer first.
+7. With a `-text` build in a device for consumers, or sold with one: LGPL 3 (section 4e) also asks for what the user needs to install a changed FFmpeg there.
 
 ### Patents (not legal advice)
 

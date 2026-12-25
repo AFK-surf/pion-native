@@ -287,7 +287,8 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
 #define PION_FFMPEG_FCFG_INPUTS  0
 #define PION_FFMPEG_FCFG_THREADS 1
 #define PION_FFMPEG_FCFG_FILES   2
-#define PION_FFMPEG_FCFG_WIDE    3 // what comes out: WIDE_SOUND = as 32-bit floats | WIDE_PICTURES = with 16 bits a colour
+#define PION_FFMPEG_FCFG_WIDE    3 // what comes out: WIDE_SOUND = as 32-bit floats | WIDE_PICTURES = with 16 bits a
+                                   // colour; | CHECK_TEXT = pion_ffmpeg_filter_missing will be asked
 #define PION_FFMPEG_FCFG_CELLS   4
 #define PION_FFMPEG_FIN_KIND     0 // KIND_VIDEO or KIND_AUDIO
 #define PION_FFMPEG_FIN_WIDTH    1
@@ -300,6 +301,7 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
 #define PION_FFMPEG_FIN_CELLS    8
 #define PION_FFMPEG_WIDE_SOUND    1
 #define PION_FFMPEG_WIDE_PICTURES 2
+#define PION_FFMPEG_CHECK_TEXT    4
 
 #define PION_FFMPEG_MAX_INPUTS   64
 #define PION_FFMPEG_MAX_FILES    1024
@@ -334,6 +336,13 @@ int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index);
 int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info);
 // What the filters wrote on the frame that came out last, as pion_ffmpeg_reader_tags gives tags.
 int64_t pion_ffmpeg_filter_notes(int64_t h, uint8_t **out);
+// What `subtitles`, `ass` and `drawtext` had to write so far and their fonts have no shapes for, as
+// pion_ffmpeg_reader_tags gives tags: the font (of `drawtext` its file), then "c" with the characters, "a" when there
+// was no font at all and so every line that uses it is missing, or "u" when it cannot be told what the font has. Needs
+// CHECK_TEXT (else E_BAD_ARG), which puts a log callback of its own into FFmpeg, for the whole process, unless it is
+// there already: it hands all on to FFmpeg's default one. FFmpeg reads that callback without a lock, so open the first
+// such filter before other threads use FFmpeg. If the program puts another one there, "u" with no font. At most 4096 characters are kept, and 256 fonts.
+int64_t pion_ffmpeg_filter_missing(int64_t h, uint8_t **out);
 int32_t pion_ffmpeg_filter_close(int64_t h);
 
 // ---------------------------------------------------------------------------------------------

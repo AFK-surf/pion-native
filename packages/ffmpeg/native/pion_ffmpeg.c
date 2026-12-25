@@ -33,6 +33,7 @@
 #include <libavutil/display.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -2298,7 +2299,20 @@ static void put_text(AVBPrint *to, const char *text) {
     av_bprint_append_data(to, "", 1);
 }
 
-// Names and values in turn, each with its NUL, in a new `*out`: how long they are, or an error.
+// Ends `text` and gives what is in it in a new `*out`: how long it is, or an error.
+static int64_t give_text(AVBPrint *text, uint8_t **out) {
+    int64_t n = text->len;
+    *out = av_bprint_is_complete(text) ? malloc((size_t)n + 1) : NULL;
+    if (*out == NULL) {
+        n = PION_FFMPEG_E_NOMEM;
+    } else {
+        memcpy(*out, text->str, (size_t)n);
+    }
+    av_bprint_finalize(text, NULL);
+    return n;
+}
+
+// Names and values in turn, each with its NUL, as give_text does.
 static int64_t give_dict(const AVDictionary *from, uint8_t **out) {
     const AVDictionaryEntry *tag = NULL;
     AVBPrint text;
@@ -2307,15 +2321,7 @@ static int64_t give_dict(const AVDictionary *from, uint8_t **out) {
         put_text(&text, tag->key);
         put_text(&text, tag->value);
     }
-    int64_t n = text.len;
-    *out = av_bprint_is_complete(&text) ? malloc((size_t)n + 1) : NULL;
-    if (*out == NULL) {
-        n = PION_FFMPEG_E_NOMEM;
-    } else {
-        memcpy(*out, text.str, (size_t)n);
-    }
-    av_bprint_finalize(&text, NULL);
-    return n;
+    return give_text(&text, out);
 }
 
 int64_t pion_ffmpeg_reader_tags(int64_t h, int32_t index, uint8_t **out) {
@@ -5888,6 +5894,468 @@ static int32_t parse_graph(AVFilterGraph *graph, const char *text, const allowed
 }
 
 // ---------------------------------------------------------------------------------------------
+// Text that a font has no shapes for
+// ---------------------------------------------------------------------------------------------
+//
+// FFmpeg draws such text as boxes, or not at all, and calls it a success. Of `subtitles` and `ass` only the log of
+// libass tells, so a filter that was asked to look listens to it; `drawtext` says nothing, so its text is looked up
+// in the font here.
+
+#define LOST_MOST  4096 // characters, and no more fonts than LOST_FONTS
+#define LOST_FONTS 256
+#define LOST_ALL   0    // in the place of a character: no font at all, so the lines that use it are missing
+#define LOST_KNOWS -1   // what the font has cannot be told
+
+typedef struct lost_text {
+    int n, cap, n_fonts, no_memory;
+    struct {
+        int32_t code;
+        int font;
+    } *at;
+    char *fonts[LOST_FONTS];
+    // What libass is doing: it looks for another font for `code`, wanted by `wants`, or has just found one.
+    int seeks, found, added;
+    int32_t code;
+    char wants[512];
+} lost_text_t;
+
+static void lost_free(lost_text_t *l) {
+    for (int i = 0; l != NULL && i < l->n_fonts; i++) {
+        free(l->fonts[i]);
+    }
+    if (l != NULL) {
+        free(l->at);
+        free(l);
+    }
+}
+
+// Characters that show nothing, or that fonts need not have to be drawn right.
+static int is_unseen(int32_t c) {
+    return c < 0x20 || (c >= 0x7F && c < 0xA0) || c == 0xAD || c == 0x34F || c == 0x61C || c == 0x115F || c == 0x1160 ||
+           c == 0x17B4 || c == 0x17B5 || (c >= 0x180B && c <= 0x180F) || (c >= 0x200B && c <= 0x200F) ||
+           (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0x3164 || (c >= 0xFE00 && c <= 0xFE0F) ||
+           c == 0xFEFF || c == 0xFFA0 || (c >= 0xE0000 && c <= 0xE0FFF);
+}
+
+// Notes that `code`, or one of LOST_*, is missing in the font with that name (`len` bytes). 1 if that is new.
+static int lose(lost_text_t *l, int32_t code, const char *font, size_t len) {
+    int f = 0;
+    if (code > 0 && is_unseen(code)) {
+        return 0;
+    }
+    while (f < l->n_fonts && (strncmp(l->fonts[f], font, len) != 0 || l->fonts[f][len] != 0)) {
+        f++;
+    }
+    for (int i = 0; i < l->n; i++) {
+        if (l->at[i].code == code && l->at[i].font == f) {
+            return 0;
+        }
+    }
+    if (l->n == LOST_MOST || f == LOST_FONTS) {
+        return 0;
+    }
+    if (l->n == l->cap) {
+        int cap = l->cap == 0 ? 64 : 2 * l->cap;
+        void *more = realloc(l->at, (size_t)cap * sizeof(*l->at));
+        if (more == NULL) {
+            l->no_memory = 1;
+            return 0;
+        }
+        l->at = more;
+        l->cap = cap;
+    }
+    if (f == l->n_fonts) {
+        char *name = malloc(len + 1);
+        if (name == NULL) {
+            l->no_memory = 1;
+            return 0;
+        }
+        memcpy(name, font, len);
+        name[len] = 0;
+        l->fonts[l->n_fonts++] = name;
+    }
+    l->at[l->n].code = code;
+    l->at[l->n++].font = f;
+    return 1;
+}
+
+// The length of the name in "NAME, 400, 0)", as libass writes a font with its weight and slant.
+static size_t name_length(const char *text) {
+    const char *end = text + strlen(text);
+    for (int commas = 0; end > text && commas < 2;) {
+        end--;
+        if (*end == ',') {
+            commas++;
+        } else if (strchr("0123456789- )", *end) == NULL) {
+            return strlen(text); // cut short
+        }
+    }
+    return end > text || *text == ',' ? (size_t)(end - text) : strlen(text);
+}
+
+static const char *after(const char *line, const char *start) {
+    size_t n = strlen(start);
+    return strncmp(line, start, n) == 0 ? line + n : NULL;
+}
+
+// One line of libass's log. It looks in the fonts it has for this name first, then says "selecting one more", and
+// then how that went; of a font that could not be opened it says no more than that, and no character.
+static void hear_ass(lost_text_t *l, char *line) {
+    static const char GLYPH[] = "Glyph 0x", NONE[] = "fontselect: failed to find any fallback with glyph 0x";
+    const char *p;
+    line[strcspn(line, "\r\n")] = 0;
+    if ((p = after(line, GLYPH)) != NULL || (p = after(line, NONE)) != NULL) {
+        int none = line[0] == 'f';
+        char *rest;
+        int32_t code = (int32_t)FFMIN(strtoul(p, &rest, 16), 0x10FFFF);
+        const char *font = strchr(rest, '(');
+        if (font == NULL) {
+            return; // "broken font? Trying all charmaps": how that went comes next
+        }
+        font++;
+        size_t len = name_length(font);
+        int added = lose(l, code, font, len); // LOST_ALL is what libass asks with for the first font of a name
+        if (!none && strstr(rest, "selecting one more") != NULL) {
+            l->seeks = 1;
+            l->added = added;
+            l->code = code;
+            av_strlcpy(l->wants, font, sizeof(l->wants));
+        } else {
+            l->seeks = 0;
+        }
+        l->found = 0;
+    } else if ((p = after(line, "fontselect: ")) != NULL) { // "(NAME, 400, 0) -> ", or first which default one it takes
+        char *end = strstr(line, ") -> ");
+        p = strchr(p, '(');
+        if (end == NULL || p == NULL || p++ > end) {
+            return;
+        }
+        end[1] = 0;
+        if (l->seeks && strcmp(l->wants, p) == 0) {
+            l->n -= l->added; // it is there after all: the last one noted
+        } else {
+            l->code = LOST_ALL;
+            av_strlcpy(l->wants, p, sizeof(l->wants));
+        }
+        l->seeks = 0;
+        l->found = 1;
+    } else if (l->found && (after(line, "Error opening font") != NULL || after(line, "Error opening memory font") != NULL)) {
+        lose(l, l->code, l->wants, name_length(l->wants));
+        l->found = 0;
+    }
+}
+
+// The filter that this thread runs, if it was asked to look. libass draws in the thread that asks for a picture.
+static _Thread_local lost_text_t *t_lost;
+
+static const char HEARD[] = " "; // as the format of a line: is `hear_log` still the one that gets them?
+static _Thread_local int t_heard;
+
+static void hear_log(void *from, int level, const char *format, va_list args) {
+    if (format == HEARD) {
+        t_heard = 1;
+        return;
+    }
+    if (t_lost != NULL && from != NULL) {
+        int filter = *(const AVClass *const *)from == avfilter_get_class();
+        const char *name = filter ? ((const AVFilterContext *)from)->filter->name : "";
+        if (strcmp(name, "subtitles") == 0 || strcmp(name, "ass") == 0) {
+            char line[1024];
+            va_list again;
+            va_copy(again, args);
+            vsnprintf(line, sizeof(line), format, again);
+            va_end(again);
+            hear_ass(t_lost, line);
+        }
+    }
+    av_log_default_callback(from, level, format, args);
+}
+
+static int is_heard(void) {
+    t_heard = 0;
+    av_log(NULL, AV_LOG_TRACE, HEARD);
+    return t_heard;
+}
+
+// FFmpeg keeps its one callback in a plain variable, which other threads may read just now: so it is written only when
+// there is another one in it.
+static void listen_to_log(void) {
+    static pion_ffmpeg_lock_t lock = PION_FFMPEG_LOCK_INIT;
+    pion_ffmpeg_lock(&lock);
+    if (!is_heard()) {
+        av_log_set_callback(hear_log);
+    }
+    pion_ffmpeg_unlock(&lock);
+}
+
+typedef struct cmap {
+    uint8_t *data;
+    int64_t n;
+    int64_t at; // of the table for Unicode
+} cmap_t;
+
+static uint32_t cmap_u16(const cmap_t *m, int64_t at) { return at >= 0 && at + 2 <= m->n ? AV_RB16(m->data + at) : 0; }
+static uint32_t cmap_u32(const cmap_t *m, int64_t at) { return at >= 0 && at + 4 <= m->n ? AV_RB32(m->data + at) : 0; }
+
+// Whether the table for characters at `t` is one of a known format and all there, by the rules of FreeType, which passes
+// over any other.
+static int is_cmap_whole(const cmap_t *m, int64_t t) {
+    int64_t left = m->n - t, format = cmap_u16(m, t), length = format < 8 ? cmap_u16(m, t + 2) : cmap_u32(m, t + 4);
+    if (t < 4 || left < 10) {
+        return 0;
+    }
+    switch (format) {
+    case 4: {
+        int64_t twice = cmap_u16(m, t + 6) & ~1u;
+        if (FFMIN(length, left) < 16 + 4 * twice) { // a length that is too large is common: it has only 16 bits
+            return 0;
+        }
+        for (int64_t i = 0; i < twice; i += 2) {
+            int64_t start = cmap_u16(m, t + 16 + twice + i), end = cmap_u16(m, t + 14 + i), at = t + 16 + 3 * twice + i;
+            int64_t offset = cmap_u16(m, at);
+            if (i == twice - 2 && start == 0xFFFF && end == 0xFFFF) {
+                continue; // no character; what it says is wrong in many fonts
+            }
+            if (start > end || (offset != 0 && offset != 0xFFFF && at + offset + 2 * (end - start + 1) > m->n)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    case 6:
+        return length <= left && length >= 10 + 2 * (int64_t)cmap_u16(m, t + 8);
+    case 10:
+        return length <= left && length >= 20 && length >= 20 + 2 * (int64_t)cmap_u32(m, t + 16);
+    case 12:
+    case 13: {
+        int64_t n = cmap_u32(m, t + 12), last = -1;
+        if (length > left || length < 16 + 12 * n) {
+            return 0;
+        }
+        for (int64_t at = t + 16; n > 0; n--, at += 12) {
+            int64_t start = cmap_u32(m, at), end = cmap_u32(m, at + 4);
+            if (start <= last || end < start) {
+                return 0;
+            }
+            last = end;
+        }
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+// Reads the table of characters of the first font in `path` and picks the part FreeType would. Negative: no such font,
+// or one of another kind.
+static int32_t read_cmap(const char *path, cmap_t *m) {
+    uint8_t head[16] = {0};
+    AVIOContext *io = NULL;
+    AVDictionary *opts = NULL;
+    char *url = file_url(path);
+    int rc = url == NULL ? AVERROR(ENOMEM) : av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    rc = rc < 0 ? rc : avio_open2(&io, url, AVIO_FLAG_READ, NULL, &opts);
+    av_dict_free(&opts);
+    av_free(url);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = AVERROR_INVALIDDATA;
+    int64_t first = 0;
+    int whole = avio_read(io, head, 16) == 16;
+    if (whole && AV_RB32(head) == MKBETAG('t', 't', 'c', 'f')) {
+        first = AV_RB32(head + 12);
+        whole = AV_RB32(head + 8) > 0;
+    }
+    whole = whole && avio_seek(io, first, SEEK_SET) == first && avio_read(io, head, 12) == 12;
+    uint32_t kind = AV_RB32(head), n = 0;
+    if (!whole) {
+        n = 0;
+    } else if (kind == 0x00010000 || kind == MKBETAG('O', 'T', 'T', 'O') || kind == MKBETAG('t', 'r', 'u', 'e')) {
+        n = AV_RB16(head + 4);
+    }
+    for (uint32_t i = 0; i < n && avio_read(io, head, 16) == 16; i++) {
+        int64_t at = AV_RB32(head + 8), size = AV_RB32(head + 12);
+        if (AV_RB32(head) != MKBETAG('c', 'm', 'a', 'p')) {
+            continue;
+        }
+        if (size < 4 || size > 1 << 24 || avio_seek(io, at, SEEK_SET) != at) {
+            break;
+        }
+        m->data = malloc((size_t)size);
+        m->n = size;
+        rc = m->data == NULL ? AVERROR(ENOMEM) : avio_read(io, m->data, (int)size) == size ? 0 : AVERROR_INVALIDDATA;
+        break;
+    }
+    avio_closep(&io);
+    m->at = -1;
+    if (rc == 0 && cmap_u16(m, 0) != 0) {
+        rc = AVERROR_INVALIDDATA; // no version but 0 is known
+    }
+    for (int all = 1; rc == 0 && m->at < 0 && all >= 0; all--) { // first one with more than 65536 characters
+        for (int64_t i = (int64_t)cmap_u16(m, 2) - 1; m->at < 0 && i >= 0; i--) {
+            uint32_t platform = cmap_u16(m, 4 + 8 * i), encoding = cmap_u16(m, 6 + 8 * i);
+            int64_t at = cmap_u32(m, 8 + 8 * i);
+            int unicode = platform == 0 ? encoding != 5 : platform == 3 && (encoding == 1 || encoding == 10);
+            int big = platform == 0 ? encoding == 4 : encoding == 10;
+            if (unicode && (big || !all) && is_cmap_whole(m, at)) {
+                m->at = at;
+            }
+        }
+    }
+    return rc != 0 ? rc : m->at < 0 ? AVERROR_INVALIDDATA : 0;
+}
+
+static int cmap_has(const cmap_t *m, uint32_t c) {
+    int64_t t = m->at;
+    switch (cmap_u16(m, t)) {
+    case 4: {
+        int64_t twice = cmap_u16(m, t + 6) & ~1u;
+        for (int64_t i = 0; c <= 0xFFFF && i < twice; i += 2) {
+            int64_t offset_at = t + 16 + 3 * twice + i;
+            uint32_t start = cmap_u16(m, t + 16 + twice + i), delta = cmap_u16(m, t + 16 + 2 * twice + i);
+            if (c < start || c > cmap_u16(m, t + 14 + i)) {
+                continue;
+            }
+            uint32_t offset = cmap_u16(m, offset_at), glyph = c;
+            if (offset == 0xFFFF) {
+                return 0;
+            }
+            if (offset != 0 && (glyph = cmap_u16(m, offset_at + offset + 2 * (int64_t)(c - start))) == 0) {
+                return 0;
+            }
+            return ((glyph + delta) & 0xFFFF) != 0;
+        }
+        return 0;
+    }
+    case 6: {
+        uint32_t first = cmap_u16(m, t + 6);
+        return c >= first && c - first < cmap_u16(m, t + 8) && cmap_u16(m, t + 10 + 2 * (int64_t)(c - first)) != 0;
+    }
+    case 10: {
+        uint32_t first = cmap_u32(m, t + 12);
+        return c >= first && c - first < cmap_u32(m, t + 16) && cmap_u16(m, t + 20 + 2 * (int64_t)(c - first)) != 0;
+    }
+    default: { // 12 and 13: ranges of characters
+        int same = cmap_u16(m, t) == 13;
+        for (int64_t low = 0, high = cmap_u32(m, t + 12); low < high;) {
+            int64_t mid = (low + high) / 2, at = t + 16 + 12 * mid;
+            uint32_t start = cmap_u32(m, at);
+            if (c < start) {
+                high = mid;
+            } else if (c > cmap_u32(m, at + 4)) {
+                low = mid + 1;
+            } else {
+                return cmap_u32(m, at + 8) + (same ? 0 : c - start) != 0;
+            }
+        }
+        return 0;
+    }
+    }
+}
+
+// Looks up what a `drawtext` writes now. Not what `%{...}` or a part of the date stands for, which is known only while it
+// draws.
+static int32_t look_up(lost_text_t *l, AVFilterContext *ctx) {
+    enum { AS_IS, EXPANDED, DATED };
+    char *text = NULL, *font = NULL, *family = NULL, *source = NULL, *clock = NULL;
+    int64_t way = EXPANDED;
+    cmap_t map = {0};
+    av_opt_get(ctx->priv, "text", 0, (uint8_t **)&text);
+    av_opt_get(ctx->priv, "fontfile", 0, (uint8_t **)&font);
+    av_opt_get(ctx->priv, "font", 0, (uint8_t **)&family); // only where fontconfig looks for the file
+    av_opt_get(ctx->priv, "text_source", 0, (uint8_t **)&source); // it writes what another filter found in the picture
+    av_opt_get(ctx->priv, "timecode", 0, (uint8_t **)&clock); // stands behind the text, which is then written as it is
+    av_opt_get_int(ctx->priv, "expansion", 0, &way);
+    int named = font != NULL && font[0] != 0, timed = clock != NULL && clock[0] != 0;
+    const char *name = named ? font : family != NULL ? family : "";
+    int32_t st = named && (source == NULL || source[0] == 0) ? read_cmap(font, &map) : AVERROR_INVALIDDATA;
+    if (timed && st == 0) {
+        char *all = av_asprintf("%s0123456789:%s", text != NULL ? text : "", strpbrk(clock, ";.") != NULL ? ";" : "");
+        av_free(text);
+        text = all;
+        way = AS_IS;
+        st = all == NULL ? AVERROR(ENOMEM) : 0;
+    }
+    int known = st == 0;
+    if (!known && st != AVERROR(ENOMEM)) {
+        lose(l, LOST_KNOWS, name, strlen(name));
+        st = 0;
+    }
+    const uint8_t *p = (const uint8_t *)(text != NULL ? text : "");
+    const uint8_t *end = p + strlen((const char *)p);
+    while (known && st == 0 && p < end) {
+        int32_t code = 0;
+        if (*p == '%' && way == EXPANDED) {
+            if (*++p == '{') {
+                const char *stop = (const char *)p;
+                char *inside = av_get_token(&stop, "}");
+                av_free(inside);
+                p = (const uint8_t *)stop + (inside != NULL && *stop == '}');
+                if (inside == NULL) {
+                    st = AVERROR(ENOMEM);
+                }
+            }
+            continue;
+        }
+        if (*p == '%' && way == DATED) {
+            p++;
+            p += strspn((const char *)p, "-_0^#123456789EO"); // as in "%-d" and "%Ey"
+            if (*p != '%') {
+                p += p < end;
+                continue;
+            } // "%%" writes one
+        }
+        if (*p == '\\' && way == EXPANDED && p + 1 < end) {
+            p++;
+        }
+        if (av_utf8_decode(&code, &p, end, AV_UTF8_FLAG_ACCEPT_NON_CHARACTERS) >= 0 && !cmap_has(&map, (uint32_t)code)) {
+            lose(l, code, name, strlen(name));
+        }
+    }
+    free(map.data);
+    av_free(text);
+    av_free(font);
+    av_free(family);
+    av_free(source);
+    av_free(clock);
+    return st != 0 ? status_of(st) : 0;
+}
+
+// Each font, and behind it "a" (nothing written in it is there), "u" (unknown) or "c" with the missing characters.
+static int64_t give_lost(const lost_text_t *l, uint8_t **out) {
+    AVBPrint text;
+    av_bprint_init(&text, 0, INT32_MAX);
+    for (int f = 0; f < l->n_fonts; f++) {
+        int some = 0;
+        for (int i = 0; i < l->n; i++) {
+            if (l->at[i].font == f && l->at[i].code <= 0) {
+                put_text(&text, l->fonts[f]);
+                put_text(&text, l->at[i].code == LOST_ALL ? "a" : "u");
+            }
+        }
+        for (int i = 0; i < l->n; i++) {
+            if (l->at[i].font == f && l->at[i].code > 0) {
+                uint8_t bytes[8], *to = bytes;
+                if (!some) {
+                    put_text(&text, l->fonts[f]);
+                    av_bprintf(&text, "c");
+                    some = 1;
+                }
+                uint32_t code = (uint32_t)l->at[i].code;
+                code = code >= 0xD800 && code < 0xE000 ? 0xFFFD : code;
+                PUT_UTF8(code, uint8_t byte, *to++ = byte;)
+                av_bprint_append_data(&text, (const char *)bytes, (unsigned)(to - bytes));
+            }
+        }
+        if (some) {
+            av_bprint_append_data(&text, "", 1);
+        }
+    }
+    return give_text(&text, out);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Filter
 // ---------------------------------------------------------------------------------------------
 
@@ -5910,6 +6378,7 @@ typedef struct filter {
     int deep;        // pictures have 16 bits a colour
     int64_t next_us; // where the next frame starts if it does not say
     AVDictionary *notes; // what the filters wrote on the last frame that came out
+    lost_text_t *lost;   // text that is not in the pictures, if the caller wants to know
     int n;
     filter_input_t in[PION_FFMPEG_MAX_INPUTS];
 } filter_t;
@@ -5919,6 +6388,7 @@ static void filter_free(filter_t *f) {
         avfilter_graph_free(&f->graph);
         av_frame_free(&f->frame);
         av_dict_free(&f->notes);
+        lost_free(f->lost);
         free(f);
     }
 }
@@ -6165,7 +6635,17 @@ int64_t pion_ffmpeg_filter_open(const char *names, int64_t names_len, const int6
     if (f == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
+    if ((cfg[PION_FFMPEG_FCFG_WIDE] & PION_FFMPEG_CHECK_TEXT) != 0) {
+        f->lost = calloc(1, sizeof(*f->lost));
+        if (f->lost == NULL) {
+            filter_free(f);
+            return PION_FFMPEG_E_NOMEM;
+        }
+        listen_to_log();
+    }
+    t_lost = f->lost;
     st = filter_start(f, names, cfg);
+    t_lost = NULL;
     int64_t h = st == 0 ? publish(f, PION_FFMPEG_SLOT_FILTER) : st;
     if (h <= 0) {
         filter_free(f);
@@ -6183,6 +6663,32 @@ int64_t pion_ffmpeg_filter_notes(int64_t h, uint8_t **out) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     int64_t n = give_dict(((filter_t *)s->obj)->notes, out);
+    release(s);
+    return n;
+}
+
+int64_t pion_ffmpeg_filter_missing(int64_t h, uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    filter_t *f = s->obj;
+    int64_t n = f->lost == NULL ? PION_FFMPEG_E_BAD_ARG : 0;
+    for (unsigned i = 0; n == 0 && i < f->graph->nb_filters; i++) {
+        const char *name = f->graph->filters[i]->filter->name;
+        if (strcmp(name, "drawtext") == 0) {
+            n = look_up(f->lost, f->graph->filters[i]);
+        } else if ((strcmp(name, "subtitles") == 0 || strcmp(name, "ass") == 0) && !is_heard()) {
+            lose(f->lost, LOST_KNOWS, "", 0); // the program took the log for itself
+        }
+    }
+    if (n == 0) {
+        n = f->lost->no_memory ? PION_FFMPEG_E_NOMEM : give_lost(f->lost, out);
+    }
     release(s);
     return n;
 }
@@ -6290,7 +6796,9 @@ int32_t pion_ffmpeg_filter_video(int64_t h, int32_t index, const uint8_t *rgba, 
     int32_t rc = PION_FFMPEG_E_BAD_ARG;
     if (in != NULL && rgba != NULL && width == in->w && height == in->h &&
         len == (int64_t)width * height * pixel_of(in->deep)) {
+        t_lost = ((filter_t *)s->obj)->lost;
         rc = in->over ? 0 : filter_send(s->obj, in, rgba, 1, pts_us);
+        t_lost = NULL;
     }
     release(s);
     return rc;
@@ -6323,7 +6831,9 @@ int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index) {
     int rc = in == NULL ? PION_FFMPEG_E_BAD_ARG : 0;
     if (in != NULL && !in->over) {
         in->over = 1;
+        t_lost = ((filter_t *)s->obj)->lost;
         rc = av_buffersrc_close(in->src, input_next(in), 0);
+        t_lost = NULL;
         rc = rc == AVERROR_EOF ? 0 : rc;
     }
     release(s);
@@ -6407,7 +6917,9 @@ int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     filter_t *f = s->obj;
+    t_lost = f->lost;
     int64_t n = av_buffersink_get_frame(f->sink, f->frame);
+    t_lost = NULL;
     av_dict_free(&f->notes);
     if (n >= 0) {
         FFSWAP(AVDictionary *, f->notes, f->frame->metadata);

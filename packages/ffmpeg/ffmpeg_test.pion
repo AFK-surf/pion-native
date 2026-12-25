@@ -1062,6 +1062,59 @@ test "filters: subtitles, ass and drawtext draw what listed files say" {
   clean(dir, ["s.ass", "p.ass", "t.txt"])
 }
 
+/// What comes out for one picture, with the filter still open.
+fn one_through(f : Filter, picture : VideoFrame) -> VideoFrame {
+  expect(ok_or_panic(f.send(Frame::Video(picture)), "send"), "taken")
+  match ok_or_panic(f.receive(), "receive") {
+    Out(Video(out)) => out
+    _ => panic("no picture")
+  }
+}
+
+test "filters: text that no font has is told when asked for" {
+  let one = [video_input(W, H, 25)]
+  let still = still(20, 40, 60)
+  let asked = ok_or_panic(Filter::open("null", one, check_text=true), "open")
+  let _ = one_through(asked, still)
+  expect(ok_or_panic(asked.missing_text(), "missing_text").length() == 0, "no text at all")
+  let plain = ok_or_panic(Filter::open("null", one), "open")
+  expect_err(plain.missing_text(), FfmpegError::BadArg, "it did not say that it would ask")
+  ok_or_panic(plain.close(), "close")
+  expect_err(plain.missing_text(), FfmpegError::BadHandle, "closed")
+  // U+10ABCD belongs to nobody, so no font has it, and a script that asks for a font nobody has gets another or none.
+  let dir = tmp_dir()
+  let script = dir + "/s.srt"
+  write_text(script, "1\n00:00:00,000 --> 00:00:01,000\nPion \u{10ABCD}\n")
+  match Filter::open("subtitles=\{script}:force_style='FontName=No Such Font'", one, files=[script], check_text=true) {
+    Ok(f) => {
+      let drawn = one_through(f, still).rgba != still.rgba
+      let missing = ok_or_panic(f.missing_text(), "missing_text")
+      expect(missing.length() == 1 && missing[0].font == "No Such Font", "\{missing.length()} fonts")
+      match missing[0].what {
+        Characters(text) => expect(drawn && text == "\u{10ABCD}", text)
+        Everything => expect(!drawn, "no font, but something is drawn")
+        Unknown => panic("unknown")
+      }
+    }
+    Err(e) => expect(e == FfmpegError::NoFilter, e.message())
+  }
+  // `drawtext` without a file: the system's font, or none and an error.
+  match Filter::open("drawtext=text=Pion", one, check_text=true) {
+    Ok(f) => {
+      let missing = ok_or_panic(f.missing_text(), "missing_text")
+      expect(
+        missing.length() == 1 && (match missing[0].what {
+          Unknown => true
+          _ => false
+        }),
+        "drawtext",
+      )
+    }
+    Err(_) => ()
+  }
+  clean(dir, ["s.srt"])
+}
+
 test "filters: mistakes" {
   let one = [video_input(W, H, 25)]
   let graph = FfmpegError::BadGraph

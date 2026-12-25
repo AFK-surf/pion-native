@@ -6,7 +6,7 @@ Audio and video files for Pion over the system FFmpeg libraries: describe a file
 
 ## Start
 
-1. Install FFmpeg's libraries: `apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`, or `brew install ffmpeg`. Windows and shipping your own: [Linking and licence](#linking-and-licence).
+1. Install FFmpeg's libraries: `apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`, or `brew install ffmpeg`. Windows and shipping your own: [Linking and licence](#linking-and-licence). A program that ships a `-text` build of [`bundled/`](bundled/README.md) ships it under LGPL 3.
 
 2. Make a project and add the package. It is not in the default index, so name this one:
 
@@ -328,6 +328,20 @@ let look = ffmpeg::Filter::open(
 )?
 ```
 
+A font that lacks characters is no error to FFmpeg: it draws boxes, or leaves out the whole line when it finds no font at all. So ask, once the last picture came out:
+
+```pion
+let burnt = ffmpeg::Filter::open(graph, [video], files=[srt, fonts], check_text=true)?
+// ... all pictures through it, as in the example below
+for m in burnt.missing_text()? {
+  match m.what {
+    Characters(text) => println("\{m.font} has no \{text}")
+    Everything => println("no font \{m.font}: the lines that use it are not in the film")
+    Unknown => println("cannot tell what \{m.font} has")
+  }
+}
+```
+
 `filter_path` escapes what a path may have and the filter language reads in its own way: `:`, `=`, `'`, `,`, `[`, spaces and so on.
 
 [`examples/transcode`](examples/transcode/src/main.pion) is the whole way, with sound: file, decoder, filters, encoder, MP4.
@@ -342,6 +356,7 @@ let look = ffmpeg::Filter::open(
 - **Writer**: any container and encoder this FFmpeg build has (`has_encoder`). Without an encoder name the container's usual one is used, which depends on the build. `write_video` places a picture one frame after the last, `write_video_at` at the frame nearest to a time, or exactly there with `VideoConfig.variable_rate`: for the recording of a screen, slides, or a film whose own rate changes. Each picture then stays until the next one, the last for one frame of the rate; write it once more to keep it for longer. MP4 and MOV hold none for longer than about nine hours (`BadArg`), and with pictures out of order (B-frames) no few that last so long together (`COPY_CONTAINER` from the encoder on); a GIF shows one for at most 655 s, and at most 100 a second. `Writer::open` takes a `WriterConfig`: several tracks of sound (as many as the container holds; FLV, WAV and others hold one), tags of each stream, options of the container and `index_first`; `Writer::create` is the short form for one track. An encoder or an option that is refused leaves a file at the path as it was. What the container itself refuses shows only once that file is replaced.
 - **Tags, chapters and covers**: read by `probe` and `cover`, written with `Metadata`. Covers are JPEG or PNG and go into MP4, M4A, MP3, FLAC and Matroska; elsewhere, MOV included, one that is asked for is refused (`COPY_CONTAINER`). Tags and chapters are dropped where the container has no place for them: MP4 keeps the names it knows (`title`, `artist`, `album`, `date`, `comment`, `genre`, ...; any with the option `movflags=+use_metadata_tags`), FLAC and MPEG-TS keep no chapters. Chapters count towards the length of an MP4: one that ends behind the pictures makes the file longer.
 - **Filter**: a graph in FFmpeg's own [filter language](https://ffmpeg.org/ffmpeg-filters.html), with up to 64 inputs of RGBA pictures or PCM samples and one output of either. Times go in and come out in microseconds, so `setpts`, `atempo`, `fps` and `trim` do to them what they say. Which filters there are depends on the build: `eq` and `boxblur`, for two, only in GPL ones, `drawtext` only with FreeType, `subtitles` and `ass` only with libass (`NoFilter`).
+- **Characters that no font has** (`check_text`, `missing_text`): for `subtitles` and `ass` it is what libass says while it draws, so of the lines that were on in the pictures made so far; fonts that stand in for the one asked for count as well. For `drawtext`, which says nothing itself, the text it has when you ask is looked up in `fontfile`: not what `%{...}` stands for, nor `%Y` and the like with `expansion=strftime`. A `timecode` counts as all ten digits. Without a `fontfile` (some systems look for one themselves), with one whose table of characters is damaged, or with `text_source`, the answer is `Unknown`. FFmpeg has one log callback for the whole process; `check_text` sets it, unless it is there already, and hands all on to FFmpeg's own. Open the first such filter before other threads use FFmpeg, which reads that callback without a lock. A program that sets its own afterwards takes it away: subtitles then answer `Unknown`, with no font named.
 - **Subtitles**: `read_subtitles` gives plain text and, in `styled`, the same with the codes of ASS (italics, colours, places) where there are any; the writers turn these into what the format has. Lost on the way through cues are the styles, fonts and comments of an ASS script, and all but one of a line's fields: copy the stream to keep them. SubRip and WebVTT end a cue at an empty line, so empty lines are left out there (in SubRip those of spaces, too). SubRip has no way to write a literal `<b>`: it is read as bold again. MP4 shows one cue at a time: where some overlap, it gets one with the text of all. A cue that began before its file does starts with the file, and one that was over by then is left out. Subtitles alone need at least one that shows text, else there is no file (`COPY_EMPTY`). ASS keeps times to 10 ms, SubRip and WebVTT to 1 ms. Text has to be UTF-8 (or UTF-16 with a byte order mark), else `InvalidData`. Closed captions inside the picture are not read.
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
 - **Hardware encoders**: `h264_videotoolbox`, `h264_mf` and the like take pictures as any encoder does. One that only takes pictures in the device's memory (`h264_vaapi`) gets them copied there, on the system's default device; without such a device `Writer::create` fails. `h264_nvenc` and `hevc_nvenc` (8 and 10 bits) were tested on a Tesla T4. Encoding through VAAPI has not been tried on a real device yet.
@@ -425,4 +440,4 @@ FFmpeg 5.1 or later, as shared libraries of the system:
 
 iOS and Android have no such libraries. A program for them, or one that should not ask its users to install anything, ships its own: [`bundled/`](bundled/README.md) builds FFmpeg under the LGPL for that, and says what the program has to add to its `pion.toml` and do for the licence. Its `-text` builds can also draw subtitles and text (`subtitles`, `drawtext`), about 2.5 MB more; the others lack those filters. The system's directories are searched last, so the program's own copy wins. Should another dependency bring in an FFmpeg of another major version all the same, every open fails with `Other(ffmpeg::LIBRARY_VERSION)`, whose `message` names the library and both versions.
 
-This package is MIT and contains no FFmpeg code. FFmpeg itself is LGPL 2.1 or later, as the builds of `bundled/` are, and GPL when built with parts such as `libx264`, as Debian's and Homebrew's are. A program shipped together with it has to keep that licence; `license()` returns the one of the copy in use. The program does not start where the libraries are missing.
+This package is MIT and contains no FFmpeg code. FFmpeg itself is LGPL 2.1 or later, as the builds of `bundled/` are, and GPL when built with parts such as `libx264`, as Debian's and Homebrew's are. **Pass the `-text` builds on under LGPL 3**: read strictly, the licence of FreeType, which they contain, does not go together with LGPL 2.1 ([more](bundled/README.md#text-and-subtitles)). The other builds may stay under 2.1. A program shipped together with FFmpeg has to keep its licence; `license()` returns the one of the copy in use, which for the `-text` builds too is "LGPL version 2.1 or later", since that is what FFmpeg itself says. The program does not start where the libraries are missing.

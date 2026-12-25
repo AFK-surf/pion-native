@@ -85,6 +85,7 @@ extern "C" fn pion_ffmpeg_filter_audio(h : Int64, index : Int, pcm : Ptr, len : 
 extern "C" fn pion_ffmpeg_filter_end(h : Int64, index : Int) -> Int
 extern "C" fn pion_ffmpeg_filter_next(h : Int64, out : Ptr, info : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_notes(h : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_filter_missing(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_close(h : Int64) -> Int
 
 let E_BAD_HANDLE : Int = -10001
@@ -1640,6 +1641,22 @@ pub enum Filtered {
   End
 }
 
+pub enum Missing {
+  /// These have no shape in the font, nor in one that could stand in. A box is in their place, or nothing.
+  Characters(String)
+  /// There was no such font, and none that could stand in: every line that uses it is missing, as a whole.
+  Everything
+  /// It cannot be told: `drawtext` was given no `fontfile`, or one that is not a TrueType or OpenType font.
+  Unknown
+}
+
+/// What of the text is not in the pictures.
+pub val struct MissingText {
+  /// The font that was asked for by name; for `drawtext`, its file.
+  pub font : String
+  pub what : Missing
+}
+
 /// A running filter graph with any number of inputs and one output. Copies share one native graph.
 pub val struct Filter {
   priv handle : Int64
@@ -1676,6 +1693,11 @@ pub fn filter_path(path : String) -> String {
 /// write files or open devices or libraries; the README has them all. That is all it guards against: a
 /// graph may still take any time and memory it likes, so put numbers of strangers into one, never their
 /// text.
+///
+/// With `check_text`, `missing_text` tells which characters of `subtitles`, `ass` and `drawtext` are not in the
+/// pictures. FFmpeg has one log callback for the whole process, and this puts one there that hands all on to
+/// FFmpeg's own; a callback that other code of the program had set is gone then. FFmpeg reads it without a lock, so
+/// open the first such filter before other threads use this package.
 pub fn Filter::open(
   graph : String,
   inputs : Array[FilterInput],
@@ -1683,9 +1705,10 @@ pub fn Filter::open(
   threads : Int = 0,
   sample_format : SampleFormat = SampleFormat::I16,
   pixels : Pixels = Pixels::Rgba8,
+  check_text : Bool = false,
 ) -> Result[Filter, FfmpegError] {
   let texts : Array[String] = [graph]
-  let wide = flag(sample_format == SampleFormat::F32) + 2L * flag(pixels == Pixels::Rgba16)
+  let wide = flag(sample_format == SampleFormat::F32) + 2L * flag(pixels == Pixels::Rgba16) + 4L * flag(check_text)
   let numbers : Array[Int64] = [inputs.length().to_int64(), threads.to_int64(), files.length().to_int64(), wide]
   for i in inputs {
     texts.push(i.label)
@@ -1799,6 +1822,34 @@ pub fn Filter::notes(self : Filter) -> Result[Array[(String, String)], FfmpegErr
 /// The value of the note `name`; `None` when the last frame has none of that name.
 pub fn Filter::note(self : Filter, name : String) -> Result[Option[String], FfmpegError] {
   Ok(find_tag(self.notes()?.to_imm(), name))
+}
+
+/// What `subtitles`, `ass` and `drawtext` had to write so far and could not, a line for each font; nothing when all of
+/// it is in the pictures. FFmpeg draws on without a word, so ask once the last picture came out, before the film is
+/// given to anyone: `open` needs `check_text=true` for it (else `BadArg`). `subtitles` and `ass` tell of the lines that
+/// were on so far, `drawtext` of its whole text, but not of what `%{...}` in it stands for, nor `%Y` and the like with
+/// `expansion=strftime`. `Unknown` without a font: the program has set a log callback of its own. Characters that show
+/// nothing (joiners, direction marks) are left out, and more than 4096 are not kept.
+pub fn Filter::missing_text(self : Filter) -> Result[Array[MissingText], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_filter_missing(self.handle, cell) }
+  let out : Array[MissingText] = []
+  for pair in (unsafe { take_pairs(cell, n) }?) {
+    let (font, what) = pair
+    out.push(
+      MissingText::{
+        font,
+        what: if what == "a" {
+          Missing::Everything
+        } else if what == "u" {
+          Missing::Unknown
+        } else {
+          Missing::Characters(what.slice(1, what.length()))
+        },
+      },
+    )
+  }
+  Ok(out)
 }
 
 /// Closes the graph; later calls on any copy return `Err(BadHandle)`.

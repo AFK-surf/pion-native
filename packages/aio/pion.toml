@@ -1,0 +1,14 @@
+[package]
+name = "aio"
+version = "0.1.0"
+license = "MIT"
+description = "One IO interface for sockets, files and tasks over io_uring, epoll, threads or a single thread, with a scripted fake for tests"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_aio.c"]
+libs = ["pthread"]
+
+[link.macos]
+c_sources = ["native/pion_aio.c"]

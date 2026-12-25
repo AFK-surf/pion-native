@@ -93,6 +93,9 @@ build_rest() {
   "$PIONC" run packages/win_ops/e2e/threads
 }
 
+# The runner has io_uring, so a run that leaves it out is a failure. Elsewhere only the fake exists, which has tests.
+run_aio() { PION_AIO_REQUIRE_URING=1 "$PIONC" run packages/aio/e2e/threads; }
+
 flags() { # option: once for every package of UDP_PKGS
   for pkg in $UDP_PKGS; do
     printf ' %s %s' "$1" "$pkg"
@@ -112,6 +115,7 @@ say "formatted and checked"
 # shellcheck disable=SC2046 # word-split package lists on purpose
 start test no_failed "$PIONC" test --json $(flags --exclude) .
 start build build_rest
+if [ "$(uname -s)" = Linux ]; then start aio run_aio; fi
 if with_ffmpeg; then start ffmpeg no_failed "$PIONC" test --json packages/ffmpeg; fi
 finish
 say "tests and e2e without UDP or tight limits run, the others built"

@@ -12,7 +12,7 @@
 // All times are microseconds. An edit is plain data; `NO_CHANGE` in edit.js lists what it may hold.
 
 import {
-  AUDIO_BIT_RATE, canvasOf, complete, completeOverlay, completeSound, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, isSeen, lengthUs, MAX_OVERLAYS, MAX_SOUNDS, outputRate, SOUND_RATE, uprightSize, videoBitRate,
+  AUDIO_BIT_RATE, canvasOf, complete, completeOverlay, completeSound, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, gifSize, isSeen, lengthUs, MAX_OVERLAYS, MAX_SOUNDS, outputRate, SOUND_RATE, uprightSize, videoBitRate,
 } from './edit.js';
 import { MEMORY_LIMIT, reserve } from './files.js';
 import { heard } from './mix.js';
@@ -155,8 +155,23 @@ export class Engine {
   }
 }
 
-function checkCopy(copy) {
-  if (copy !== 'auto' && copy !== 'never') throw new EngineError({ reason: 'bad-edit', message: 'copy' });
+/** What an export can be. */
+export const FORMATS = ['mp4', 'gif'];
+
+// What only exports of one format have.
+const ONLY = { mp4: ['shortSide', 'videoBitRate', 'copy'], gif: ['longSide', 'fps'] };
+
+/** The format that the `options` of an export name, if they are ones that go with it. */
+function formatOf(options) {
+  const no = (message) => new EngineError({ reason: 'bad-edit', message });
+  const { format = 'mp4', copy = 'auto' } = options;
+  if (!FORMATS.includes(format)) throw no('format');
+  for (const [other, names] of Object.entries(ONLY)) {
+    const wrong = other === format ? undefined : names.find((name) => options[name] !== undefined);
+    if (wrong !== undefined) throw no(`${wrong} is not for format '${format}'`);
+  }
+  if (copy !== 'auto' && copy !== 'never') throw no('copy');
+  return format;
 }
 
 class Media {
@@ -304,19 +319,21 @@ class Media {
    * What an export would give, before it is started. `copy` says whether the pictures can go into it as they are:
    * `{ possible: true, bytes }`, with about the size it then has, or `{ possible: false, because }`; for `cut` also
    * `at: { part, edge, us, nearest: [before, after] }`, the first cut that needs new pictures. With `copy: 'never'`, for an
-   * export that gets the same, the file is not read for that.
+   * export that gets the same, the file is not read for that. Of a GIF nobody knows the `bytes` before: they are null.
    */
-  async plan(edit = {}, { shortSide = 0, videoBitRate: bitRate, sounds = [], overlays = [], copy = 'auto' } = {}) {
+  async plan(edit = {}, options = {}) {
     this.check();
-    checkCopy(copy);
+    const format = formatOf(options);
+    const isGif = format === 'gif';
+    const { overlays = [], copy = isGif ? 'never' : 'auto' } = options;
     const all = this.completed(edit);
-    const others = this.under(sounds, edit);
-    const size = this.size(edit, shortSide, bitRate);
+    const others = isGif ? [] : this.under(options.sounds ?? [], edit);
+    const size = this.sizeAs(format, edit, options);
     const places = this.over(overlays, edit, size).map(({ image, ...place }) => place); // the images themselves need not go to the worker
     const ownSound = this.hasSound(all);
     const hasSound = others.length > 0 || ownSound;
     const length = lengthUs(all);
-    const how = await this.ask('plan', { edit: this.given(edit), size, sound: ownSound, sounds: others, overlays: places, copy });
+    const how = await this.ask('plan', { edit: this.given(edit), size, format, sound: ownSound, sounds: others, overlays: places, copy });
     if (how.copy.possible && how.copy.bytes === undefined) {
       if (this.blob !== null) {
         how.copy.bytes = Math.round((this.blob.size * length) / this.durationUs);
@@ -328,10 +345,10 @@ class Media {
       }
     }
     const video = this.stream ? videoBitRate(size, how.encodedBy === 'browser') : 0;
-    const bytes = Math.round(((video + (hasSound ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
+    const bytes = isGif ? null : Math.round(((video + (hasSound ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
     const { usage = 0, quota = 0 } = (await navigator.storage?.estimate?.().catch(() => null)) ?? {};
     const { width, height, fpsNum, fpsDen } = size;
-    return { width, height, fpsNum, fpsDen, lengthUs: length, bytes, ...how, roomBytes: Math.max(MEMORY_LIMIT, quota - usage) };
+    return { width, height, fpsNum, fpsDen, ...(isGif ? { fps: fpsNum / fpsDen } : {}), lengthUs: length, bytes, ...how, roomBytes: Math.max(MEMORY_LIMIT, quota - usage) };
   }
 
   /**
@@ -381,41 +398,54 @@ class Media {
     return { ...fitShortSide(editedSize(stream, all), shortSide), ...outputRate(stream), ...(bitRate === undefined ? {} : { bitRate }) };
   }
 
+  /** The size of an export with these `options`. */
+  sizeAs(format, edit, { shortSide = 0, videoBitRate, longSide, fps }) {
+    if (format === 'mp4') return this.size(edit, shortSide, videoBitRate);
+    const full = this.size(edit, 0); // which knows whether the size is known
+    if (full.width === 0) throw new EngineError({ reason: 'no-picture', message: 'The file has no picture.' });
+    const all = this.completed(edit);
+    return checked(() => gifSize(canvasOf(all, this.stream), all, { longSide, fps }));
+  }
+
   /**
    * Makes the MP4. `shortSide` limits the size (720 for 720p, 0 for the file's own), `videoBitRate` is what the
-   * encoder of the picture aims at, in bits per second as H.264, `handle` is a FileSystemFileHandle to write to. `onProgress({ progress, decodedBy, encodedBy })`, 0..1.
+   * encoder of the picture aims at, in bits per second as H.264, `handle` is a FileSystemFileHandle to write to. `onProgress({ progress, bytes, decodedBy, encodedBy })`, 0..1 and what is written so far.
    * Pictures that the edit leaves as they are go into the file without being encoded anew, where `plan` finds it
    * possible; `copy: 'never'` encodes them all the same.
+   * With `format: 'gif'` it is a GIF instead, which shows for ever and has no sound; `sounds` are left out. `longSide` (480)
+   * limits its size and `fps` (12) says how many pictures a second it has; the options before are not for it.
    * Gives `{ file, bytes, lengthUs, width, height, ms, copied, decodedBy, encodedBy, storedIn, fellBack, release }`,
    * the two `By` null for pictures that are `copied`.
    * `file` is good until a later export is done; `release()` removes it sooner. An export that fails or is
    * cancelled leaves nothing behind and takes nothing away. An engine makes one at a time.
    */
-  async export(edit = {}, { shortSide = 0, videoBitRate, sounds, overlays, copy = 'auto', handle, onProgress, signal, sink } = {}) {
+  async export(edit = {}, options = {}) {
     this.check();
-    checkCopy(copy);
-    const others = this.under(sounds ?? [], edit);
-    const size = this.size(edit, shortSide, videoBitRate);
+    const format = formatOf(options);
+    const isGif = format === 'gif';
+    const { sounds, overlays, copy = isGif ? 'never' : 'auto', handle, onProgress, signal, sink } = options;
+    const others = isGif ? [] : this.under(sounds ?? [], edit);
+    const size = this.sizeAs(format, edit, options);
     const images = this.over(overlays ?? [], edit, size);
     const { engine } = this;
     if (engine.exporting) throw new EngineError({ reason: 'busy', message: 'Another export is not done yet.' });
     engine.exporting = true;
     engine.screen.tell('rest');
     try {
-      return await this.exportAlone(edit, size, { sounds: others, overlays: images, copy, handle, onProgress, signal, sink });
+      return await this.exportAlone(edit, size, { format, sounds: others, overlays: images, copy, handle, onProgress, signal, sink });
     } finally {
       engine.exporting = false;
     }
   }
 
-  async exportAlone(edit, size, { sounds, overlays, copy, handle, onProgress, signal, sink }) {
+  async exportAlone(edit, size, { format, sounds, overlays, copy, handle, onProgress, signal, sink }) {
     const { engine } = this;
-    const place = handle || sink === 'memory' ? null : await reserve();
+    const place = handle || sink === 'memory' ? null : await reserve(format);
     let result;
     try {
       if (engine.closed) throw closed('engine'); // meanwhile, and nothing would end what begins now
       result = await engine.exporter.call('export', {
-        file: this.file, edit: this.given(edit), size, copy, sound: this.hasSound(this.completed(edit)), sounds, overlays, handle, name: place?.name, sink,
+        file: this.file, edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(this.completed(edit)), sounds, overlays, handle, name: place?.name, sink,
       }, { onProgress, signal, settle: true });
     } catch (error) {
       await place?.letGo();

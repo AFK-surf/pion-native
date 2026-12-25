@@ -149,11 +149,15 @@ export function uprightSize({ width: w, height: h, sarNum, sarDen, rotation }) {
 export function canvasOf(edit, stream) {
   if (edit.canvas === null) return stream;
   const { width, height, fps } = edit.canvas;
+  return { width, height, ...fractionOf(fps), ...NO_TURN };
+}
+
+function fractionOf(fps) {
   const near = Math.round(fps);
   const isWhole = Math.abs(fps - near) < 1e-6;
   const isSlowed = !isWhole && Math.abs(fps - near / 1.001) < 0.005;
   const [fpsNum, fpsDen] = isWhole ? [near, 1] : isSlowed ? [near * 1000, 1001] : [Math.round(fps * 1000), 1000];
-  return { width, height, fpsNum, fpsDen, ...NO_TURN };
+  return { fpsNum, fpsDen };
 }
 
 const turnedSize = (stream, edit) => {
@@ -269,6 +273,20 @@ export function fitInside({ width, height }, maxWidth = Infinity, maxHeight = In
   return { width: even(width * scale), height: even(height * scale) };
 }
 
+/** Of a GIF: its longer side, and its pictures a second, of which browsers show no more than 50. */
+const GIF_SIDE = { usual: 480, min: 16, max: 1080 };
+const GIF_FPS = { usual: 12, min: 1, max: 50 };
+
+/** The size and the frame rate of a GIF of `edit`, never larger than the edited picture of `stream`. */
+export function gifSize(stream, edit, { longSide = GIF_SIDE.usual, fps = GIF_FPS.usual } = {}) {
+  const check = (name, value, { min, max }) => {
+    if (!(typeof value === 'number' && value >= min && value <= max)) throw new RangeError(`${name} is not possible: ${value}`);
+  };
+  check('longSide', longSide, GIF_SIDE);
+  check('fps', fps, GIF_FPS);
+  return { ...fitInside(editedSize(stream, edit), longSide, longSide), ...fractionOf(fps) };
+}
+
 // As the job counts it: whole microseconds, speeds in millionths.
 const partLengthUs = ({ startUs, endUs, speed }) => Math.round(((endUs - startUs) * 1e6) / Math.round(speed * 1e6));
 export const lengthUs = (edit) => edit.parts.reduce((sum, part) => sum + partLengthUs(part), 0);
@@ -286,6 +304,15 @@ const LATER_US = 600;
 
 /** The frames before `us` in the edited video, of which a picture there is the next one: the `fps` filter rounds. */
 export const framesUntil = ({ fpsNum, fpsDen }, us) => Math.round(((us + LATER_US) * fpsNum) / (1e6 * fpsDen));
+
+/**
+ * `size` with a rate at which `edit` has a picture at all: a video too short for one gets one of a rate at which its begin,
+ * `LATER_US` late, is still frame 0 and its end is frame 1, however short it is.
+ */
+export function withPicture(size, edit) {
+  const us = lengthUs(edit);
+  return framesUntil(size, us) > 0 ? size : { ...size, fpsNum: 1e6, fpsDen: us + 2 * LATER_US };
+}
 
 /** How many frames something lasts, to the nearest; whole microseconds, so that a half is one however it was reckoned. */
 const framesIn = ({ fpsNum, fpsDen }, us) => Math.round((Math.round(us) * fpsNum) / (1e6 * fpsDen));

@@ -8,6 +8,7 @@ import { loadFfmpeg } from './load.js';
 import { openOutput } from './files.js';
 import { besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, shownAt } from './edit.js';
 import { decoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder } from './codecs.js';
+import { makeGif } from './gif.js';
 import { canvasSpace, Joiner } from './join.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
@@ -323,13 +324,13 @@ const ops = {
     return outliving(async () => samplesOf(await ffmpeg(), { blob, cutShort }, { startUs, endUs, signal, breathe }));
   },
 
-  async plan({ file, edit, size, sound = true, sounds = [], overlays = [], copy: wanted, signal }) {
+  async plan({ file, edit, size, format, sound = true, sounds = [], overlays = [], copy: wanted, signal }) {
     const { inputs } = await inputsFor(file, edit);
     const raw = wanted === 'never'
       ? { possible: false, because: 'never' }
       : await outliving(async () => planCopy(await ffmpeg(), { ...file, edit: complete(edit, durations(file)), size, sound, sounds, overlays, signal }));
     const { runs, inputs: copyInputs, smartDecoders, smartEncoder, ...copy } = raw;
-    return { ...madeBy(inputs, await outsideEncoder(size, file.prefer)), copy };
+    return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy };
   },
 
   async play({ playback, file, prefer, edit, ...what }) {
@@ -353,7 +354,7 @@ const ops = {
   },
 };
 
-async function exported({ file, edit: given, size, copy, sound, sounds = [], overlays = [], handle, name, sink, signal, tell }) {
+async function exported({ file, edit: given, size, format, copy, sound, sounds = [], overlays = [], handle, name, sink, signal, tell }) {
   const ff = await ffmpeg();
   const started = performance.now();
   const edit = complete(given, durations(file));
@@ -365,13 +366,13 @@ async function exported({ file, edit: given, size, copy, sound, sounds = [], ove
   const lossless = can && sound && soundStays(file, edit) ? [!copyPlan.smart && isWholeFile(file, edit) ? COPY.ALL : COPY.PARTS] : [];
   for (const what of can ? [...lossless, COPY.PICTURES] : []) {
     signal.throwIfAborted();
-    const output = await openOutput(handle, name, sink);
+    const output = await openOutput(handle, name, sink, format);
     try {
       const done = await copyPictures(ff, {
         blob: file.blob, info: file.info, inputs: copyPlan.inputs ?? null, output, edit, size, copy: what, sound,
         smartRuns: copyPlan.runs ?? null, smartDecoders: copyPlan.smartDecoders ?? null, smartEncoder: copyPlan.smartEncoder ?? null,
         signal,
-        onProgress: (progress) => tell({ progress, decodedBy: null, encodedBy: null }),
+        onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
       });
       const made = await output.close();
       return { ...done, copied: true, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
@@ -383,17 +384,18 @@ async function exported({ file, edit: given, size, copy, sound, sounds = [], ove
       if (error.videoCopyFailed) break;
     }
   }
-  const how = await inputsOf(sourcesOf(file), edit, file.prefer);
+  const isGif = format === 'gif';
+  const how = await inputsOf(sourcesOf(file), edit, file.prefer, { likeJoined: isGif }); // a GIF cannot say that its colours are others
   const { inputs } = how;
-  let encoder = inputs[0].stream === null ? null : await outsideEncoder(size, file.prefer);
+  let encoder = isGif || inputs[0].stream === null ? null : await outsideEncoder(size, file.prefer);
   let firstBroken = null;
   for (;;) {
     signal.throwIfAborted();
-    const output = await openOutput(handle, name, sink);
+    const output = await openOutput(handle, name, sink, format);
     try {
-      const done = await naming(how, () => transcode(ff, {
+      const done = await naming(how, () => (isGif ? makeGif : transcode)(ff, {
         ...how, output, edit, size, sound, sounds, overlays, encoder, signal,
-        onProgress: (progress) => tell({ progress, ...madeBy(inputs, encoder) }),
+        onProgress: (progress) => tell({ progress, bytes: output.size, ...madeBy(inputs, encoder) }),
       }));
       const made = await output.close();
       if (firstBroken !== null && encoder !== null) rememberGoodEncoder(firstBroken, encoder);

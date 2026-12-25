@@ -3,7 +3,7 @@
 [中文说明](README.zh.md)
 
 FFmpeg built for WebAssembly and an engine on top of it: open a local file, show frames, cut, join and
-adjust, export an MP4. Files stay on the device. The engine draws nothing; a page brings its own looks.
+adjust, export an MP4 or a GIF. Files stay on the device. The engine draws nothing; a page brings its own looks.
 
 ```sh
 sh build.sh          # downloads emscripten and FFmpeg (pinned, checksummed), builds dist/
@@ -28,6 +28,7 @@ const edit = {
 };
 const bitmap = await media.frame(1.5e6, { edit, maxWidth: 1280 });
 const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, signal });
+const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, onProgress, signal });
 ```
 
 | Call | Gives |
@@ -42,6 +43,7 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 | `media.lengthUs(edit)` | how long the edited video is |
 | `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes`, `copy` (`{ possible: true, bytes, encodedUs }` where `encodedUs` is the microseconds of output timeline re-encoded around non-keyframe cuts, 0 when all pictures copy verbatim; or `{ possible: false, because, at? }`) |
 | `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `encodedUs`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures, smart-cuts non-keyframe H.264 cuts by re-encoding only boundary GOP bridges, and smart-cuts AAC-LC audio when there are no `sounds`, no `overlays` and no `volume` above 1; truncated inputs and bad NAL lengths fall back to re-encoding, while mid-packet payload corruption with intact NAL lengths is only caught on re-encode; `'never'` forces re-encoding, and in `plan` keeps the file from being read for it) |
+| `media.plan(edit, { format: 'gif', longSide, fps, … })`, `media.export(edit, { format: 'gif', longSide, fps, overlays, handle, onProgress, signal })` | the same for a GIF, see below |
 | `engine.join({ 1: media, 2: another })` | several files as one, with all calls of a media but `peaks` and `samples`; see below |
 | `media.close()`, `engine.close()` | what is used after that throws `closed` |
 
@@ -160,6 +162,18 @@ is a cut. The first part cannot have one.
 not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,
 `no-space`, `file-gone`, `incomplete` (see below), `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
 tables is a `bad-edit`; nothing is guessed.
+
+**A GIF** shows everything an MP4 of the edit would, transitions too, without the sound (`sounds` may be given and are left out), and begins
+anew for ever. `longSide` is that of the picture, 16 to 1080, 480 where it is left out; none gets larger than the edited video. `fps` is 1 to 50, or
+12. `shortSide`, `videoBitRate` and `copy` belong to an MP4 and are a `bad-edit` here, as `longSide` and `fps` are there; `FORMATS` in
+`src/engine.js` lists what this engine can make. `encodedBy` is always `ffmpeg` and `copied` false. How large a GIF gets depends on what
+moves in it, so `plan` has null for `bytes`; instead `onProgress({ progress, bytes })` says how much is written so far. That is
+nothing for nearly half of the time: all pictures share 256 colours, which FFmpeg looks for in the whole video before it writes the first picture.
+The times of a GIF are hundredths of a second, so its pictures stay for 8 or 9 of them at 12 a second; the sum does not
+run away from the video, and its length is right to a hundredth. A video too short for a picture has one all the same. Only one picture is in memory at a time, however long the
+video is, and how often each colour was there: the first 65,536 colours are counted one by one, and of later ones those that differ in
+the last bit alone count as one, so that this takes about 120 MB at the very most, for a video of nothing but noise. The pictures are 4:2:0 on their way, as
+in an MP4, so a video of large even areas can make a file some 10 % larger than the `ffmpeg` command would. The file goes where an MP4 would.
 
 **Files that break off**, as after a download that did not end: `media.missing` is null for one that is whole, else
 `{ fromUs, lengthUs }`.

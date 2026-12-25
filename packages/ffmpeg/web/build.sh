@@ -90,7 +90,7 @@ pcm_s16le pcm_s16be pcm_s24le pcm_s24be pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_
 # The second line is for MPEG program streams, which do not name the codec of their picture: FFmpeg asks these.
 DEMUXERS="mov matroska avi mpegts mpegps flv asf ogg wav mp3 aac flac amr \
 mpegvideo m4v h264 hevc"
-FILTERS="scale format setsar lutyuv setpts fps transpose hflip vflip crop pad rotate split aresample asetrate aformat atempo asetpts volume fade afade"
+FILTERS="scale format setsar lutyuv setpts fps transpose hflip vflip crop pad rotate split aresample asetrate aformat atempo asetpts volume fade afade palettegen paletteuse"
 PARSERS="h264 hevc vp8 vp9 av1 mpeg4video mpegvideo h263 vc1 mjpeg dnxhd aac aac_latm mpegaudio ac3 flac vorbis opus"
 
 list() { # list <kind> <names>
@@ -160,7 +160,7 @@ libs() {
     --disable-autodetect --disable-programs --disable-doc --disable-debug --disable-stripping --disable-network \
     --disable-everything --disable-avdevice --disable-runtime-cpudetect --disable-pthreads $ARCH_CONF \
     --extra-cflags="-O3 $ARCH_FLAGS -ffile-prefix-map=$BUILD/=" --optflags=-O3 \
-    --enable-protocol=file --enable-muxer=mp4 --enable-encoder=mpeg4 --enable-encoder=aac --enable-bsf=extract_extradata \
+    --enable-protocol=file --enable-muxer=mp4 --enable-muxer=gif --enable-encoder=mpeg4 --enable-encoder=gif --enable-encoder=aac --enable-bsf=extract_extradata \
     $(list decoder $DECODERS) $(list demuxer $DEMUXERS) $(list filter $FILTERS) $(list parser $PARSERS) \
     >"$PREFIX/configure.log" 2>&1 || { tail -n 30 "$PREFIX/configure.log" >&2; tail -n 30 ffbuild/config.log >&2; exit 1; }
   grep '^License:' "$PREFIX/configure.log"

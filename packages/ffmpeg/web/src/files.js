@@ -325,13 +325,13 @@ const PREFIX = 'pion-ffmpeg-export-'; // of nothing that the page itself would k
 const privateStorage = async () => (navigator.locks && (await navigator.storage?.getDirectory?.().catch(() => null))) || null;
 
 /**
- * A name in the private storage for an export, for the page to hold: a lock of that name tells the workers of
+ * A name in the private storage for an export, an `mp4` or a `gif`, for the page to hold: a lock of that name tells the workers of
  * all pages that the file is still wanted. `letGo` ends that and removes the file. Null without such storage.
  */
-export async function reserve() {
+export async function reserve(format) {
   const root = await privateStorage();
   if (root === null) return null;
-  const name = `${PREFIX}${crypto.randomUUID()}.mp4`;
+  const name = `${PREFIX}${crypto.randomUUID()}.${format}`;
   const free = await new Promise((held, failed) => {
     navigator.locks.request(name, () => new Promise((resolve) => held(resolve))).catch(failed);
   });
@@ -418,10 +418,16 @@ class PrivateOutput {
   }
 }
 
+const TYPES = { mp4: 'video/mp4', gif: 'image/gif' };
+
 class MemoryOutput {
   size = 0;
   kind = 'memory';
   blocks = [];
+
+  constructor(format) {
+    this.type = TYPES[format];
+  }
 
   write(bytes, position) {
     if (position + bytes.length > MEMORY_LIMIT) throw new DOMException('The memory limit is reached.', 'QuotaExceededError');
@@ -441,7 +447,7 @@ class MemoryOutput {
     const parts = Array.from({ length: Math.ceil(this.size / BLOCK) }, (_, i) =>
       (this.blocks[i] ?? new Uint8Array(BLOCK)).subarray(0, Math.min(BLOCK, this.size - i * BLOCK)));
     this.blocks = [];
-    return new Blob(parts, { type: 'video/mp4' });
+    return new Blob(parts, { type: this.type });
   }
 
   async abort() {
@@ -449,9 +455,9 @@ class MemoryOutput {
   }
 }
 
-/** The best place for an export: the file the person chose, else `name` in private storage, else memory. */
-export async function openOutput(handle, name, only) {
+/** The best place for an export, an `mp4` or a `gif`: the file the person chose, else `name` in private storage, else memory. */
+export async function openOutput(handle, name, only, format = 'mp4') {
   if (handle) return HandleOutput.open(handle);
   const root = name && only !== 'memory' && globalThis.FileSystemFileHandle?.prototype.createSyncAccessHandle ? await privateStorage() : null;
-  return root === null ? new MemoryOutput() : PrivateOutput.open(root, name);
+  return root === null ? new MemoryOutput(format) : PrivateOutput.open(root, name);
 }

@@ -436,6 +436,7 @@ typedef struct job {
     int n_inputs;
     int input;       // the one that is open: one at a time, since each holds memory
     AVRational fps;  // of the output
+    int width, height;
     int video_index; // input stream, -1 = none
     int decode;      // the caller decodes
     int encode;      // the caller encodes
@@ -5590,6 +5591,8 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
         }
         if (st == 0 && j->copy.mode == 0 && j->video_index >= 0) {
             j->fps = (AVRational){(int)wcfg[PION_FFMPEG_WCFG_FPS_NUM], (int)wcfg[PION_FFMPEG_WCFG_FPS_DEN]};
+            j->width = (int)wcfg[PION_FFMPEG_WCFG_WIDTH];
+            j->height = (int)wcfg[PION_FFMPEG_WCFG_HEIGHT];
             // An encoder of FFmpeg's says by itself which matrix it is, by the height.
             j->bt709 = (j->joined && j->encode) || matrix_or_default(AVCOL_SPC_UNSPECIFIED, (int)wcfg[PION_FFMPEG_WCFG_HEIGHT]) == AVCOL_SPC_BT709;
         }
@@ -5733,7 +5736,7 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
                                     int32_t n_parts, int32_t near_ok) {
     web_clear_why();
     ENTER_JOB(j)
-    if (!j->preview || j->sounds || j->n_inputs != 1) {
+    if (!j->preview || j->sounds || j->n_inputs != 1 || j->overlays != NULL) { // whose times are those of the parts before
         return leave(s, PION_FFMPEG_E_BAD_ARG);
     }
     int32_t st = set_work(j, texts, texts_len, 1, parts, n_parts);
@@ -5954,9 +5957,10 @@ int32_t pion_ffmpeg_web_job_push_end(int64_t h) {
 int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t width, int32_t height, int32_t x, int32_t y,
                                     int64_t from_us, int64_t until_us) {
     ENTER_JOB(j)
-    const AVCodecParameters *out = j->preview || j->copy.mode != 0 || j->video_index < 0 ? NULL : j->w->fmt->streams[0]->codecpar;
-    if (rgba == NULL || width <= 0 || height <= 0 || x < 0 || y < 0 || out == NULL || (int64_t)x + width > out->width ||
-        (int64_t)y + height > out->height || from_us < 0 || until_us <= from_us) {
+    // The pictures of a preview keep the matrix of their file, which is known too late for this, but for joined ones.
+    const int can = j->video_index >= 0 && j->copy.mode == 0 && (!j->preview || j->joined);
+    if (rgba == NULL || width <= 0 || height <= 0 || x < 0 || y < 0 || !can || (int64_t)x + width > j->width ||
+        (int64_t)y + height > j->height || from_us < 0 || until_us <= from_us) {
         return leave(s, PION_FFMPEG_E_BAD_ARG);
     }
     overlay_t *o = calloc(1, sizeof(*o));
@@ -6628,3 +6632,5 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
     release(s);
     return n;
 }
+
+#include "pion_ffmpeg_web_gif.h"

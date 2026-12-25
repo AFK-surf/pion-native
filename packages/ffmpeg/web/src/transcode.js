@@ -171,10 +171,10 @@ export function pictureOf(ff, f, size, stream, timestamp, duration) {
 /**
  * What a job needs to know of each file: `{ blob, info, config, sound, number }` of `sources` with its `stream`, and the
  * `decoder` of the browser where that is to decode. `ofPart` says which one a part of the edit is from; `joined`: all
- * are brought to the same colours and sound; `stream`: what the result says of its colours.
+ * are brought to the same colours and sound, which a caller can also ask for of a single one; `stream`: what the result says of its colours.
  */
-export async function inputsOf(sources, edit, prefer = {}) {
-  const joined = edit.canvas !== null && sources.every((one) => one.info.video !== null);
+export async function inputsOf(sources, edit, prefer = {}, { likeJoined = false } = {}) {
+  const joined = (likeJoined || edit.canvas !== null) && sources.every((one) => one.info.video !== null);
   const inputs = await Promise.all(sources.map(async (source) => {
     const { info, config } = source;
     let stream = info.video === null ? null : info.streams[info.video];
@@ -549,6 +549,17 @@ function annexbHasKeyHeaders(bytes) {
     }
   }
   return sps && pps && idr;
+}
+
+/** For waits: `aborted` fails with the reason once `signal` is aborted; `letGo` when that is no longer of interest. */
+export function abortOf(signal) {
+  let abort;
+  const aborted = new Promise((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal?.addEventListener('abort', abort);
+  });
+  aborted.catch(() => {});
+  return { aborted, letGo: () => signal?.removeEventListener('abort', abort) };
 }
 
 /**
@@ -1092,6 +1103,56 @@ async function overlayPixels({ image: given, fromUs, untilUs, ...place }, size) 
   }
 }
 
+/** Has `job` lay `overlays` on its pictures: one after the other, since there can be thousands, and the job keeps them small until they are seen. */
+export async function layOver(job, overlays, size, signal) {
+  for (const overlay of overlays) {
+    const pixels = await overlayPixels(overlay, size).catch((error) => {
+      throw new RangeError(`edit.overlays has an image that cannot be read: ${error.message}`);
+    });
+    signal?.throwIfAborted();
+    job.overlay(pixels);
+  }
+}
+
+/**
+ * The job of an export that makes its pictures anew, of what `inputsOf` gave, and its `parts`. Without `output` the
+ * caller takes the pictures. `more` is what else `ff.openJob` is to know.
+ */
+export function openExport(ff, { inputs, ofPart, joined, stream, edit, size }, output, more = {}) {
+  const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { input: ofPart });
+  const job = ff.openJob(jobInputs(inputs).map((one, i) => ({ ...one, cutShort: mayBreakOff(inputs[i].info) })), output, {
+    parts, joined, video: stream !== null, audio: false, encodeOutside: true,
+    width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
+    videoFilters: stream === null ? '' : videoFilters(edit, size), audioFilters: '', ...more,
+  });
+  return { job, parts };
+}
+
+export const pumpOf = (ff, job, { inputs, parts, size, signal, move }) =>
+  new Pump(ff, job, { inputs, fps: size.fpsNum / size.fpsDen, signal, move, parts, frameOf: framesOf(parts, size) });
+
+/** What the transitions of an export need beside what its `pump` goes through, or null where it has none; `begin` comes behind the overlays. */
+export const sidesOf = (ff, pump, { stream, edit, ...from }) =>
+  (stream !== null && entering(edit) ? new Sides(ff, { ...from, stream, edit, bell: pump.bell }) : null);
+
+/**
+ * Takes an export through its input and until `isDone`, and then has `flush` get what is still on its way. `hasPictures`
+ * says whether any came of a video. `tick` is called about ten times a second.
+ */
+export async function runExport(pump, { tick, isDone, flush, hasPictures }) {
+  const { inputs, parts } = pump;
+  const mark = inputs.some((one) => one.decoder !== null) ? new Mark() : null;
+  await pump.run(tick);
+  mark?.check(); // once is enough: every picture has been read by now
+  while (!isDone()) await pump.settle();
+  await flush?.();
+  pump.check();
+  if (inputs[0].stream === null || hasPictures()) return;
+  const error = new FfmpegError(NO_PICTURE, 'no picture could be decoded');
+  error.input = parts[0].input;
+  throw inputs[error.input].decoder === null ? error : Object.assign(browserError('decode', error), { input: error.input }); // FFmpeg may see more
+}
+
 /**
  * Runs the export into `output`: `inputs`, `ofPart`, `joined` and `stream` are as `inputsOf` gives them. Returns what was
  * done; throws the signal's reason when it is aborted.
@@ -1099,14 +1160,10 @@ async function overlayPixels({ image: given, fromUs, untilUs, ...place }, size) 
 export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, sounds = [], overlays = [], signal, onProgress, stall: stallOpts = null }) {
   const total = lengthUs(edit);
   const fps = size.fpsNum / size.fpsDen;
-  const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { input: ofPart });
   const mix = mixFor(ff, sounds, edit, sound);
-  const job = ff.openJob(jobInputs(inputs).map((one, i) => ({ ...one, cutShort: mayBreakOff(inputs[i].info) })), output, {
-    parts, joined, video: stream !== null, audio: sound, mix: mix !== null, encodeOutside: encoder !== null,
-    width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen,
-    videoBitRate: videoBitRate(size, encoder !== null), audioBitRate: AUDIO_BIT_RATE,
-    videoFilters: stream === null ? '' : videoFilters(edit, size),
-    audioFilters: audioFilters(edit),
+  const { job, parts } = openExport(ff, { inputs, ofPart, joined, stream, edit, size }, output, {
+    audio: sound, mix: mix !== null, encodeOutside: encoder !== null,
+    videoBitRate: videoBitRate(size, encoder !== null), audioBitRate: AUDIO_BIT_RATE, audioFilters: audioFilters(edit),
   });
 
   const packets = []; // encoded, not yet in the file
@@ -1179,26 +1236,12 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     sides?.lookAhead(job.positionUs());
     return (enc?.encodeQueueSize ?? 0) < STALL_QUEUE && !(sides !== null && job.waits);
   };
-  let abort;
-  const aborted = new Promise((_, reject) => {
-    abort = () => reject(signal.reason);
-    signal?.addEventListener('abort', abort);
-  });
-  aborted.catch(() => {});
-  const isOutside = inputs.some((one) => one.decoder !== null);
-  const mark = isOutside ? new Mark() : null;
-  const pump = new Pump(ff, job, { inputs, fps, signal, move, parts, frameOf: framesOf(parts, size) });
-  const sides = stream !== null && entering(edit) ? new Sides(ff, { inputs, ofPart, joined, stream, edit, size, signal, bell: pump.bell }) : null;
+  const { aborted, letGo } = abortOf(signal);
+  const pump = pumpOf(ff, job, { inputs, parts, size, signal, move });
+  const sides = sidesOf(ff, pump, { inputs, ofPart, joined, stream, edit, size, signal });
 
   try {
-    // One after the other, since there can be thousands: the job keeps them small until they are seen.
-    for (const overlay of overlays) {
-      const pixels = await overlayPixels(overlay, size).catch((error) => {
-        throw new RangeError(`edit.overlays has an image that cannot be read: ${error.message}`);
-      });
-      signal?.throwIfAborted();
-      job.overlay(pixels);
-    }
+    await layOver(job, overlays, size, signal);
     sides?.begin(job);
     if (encoder !== null && stream !== null) {
       enc = encoding(() => new VideoEncoder({
@@ -1234,31 +1277,28 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       }, stallOpts?.tickMs ?? STALL_TICK_MS);
     }
     let peak = ff.memoryBytes;
-    await pump.run(() => {
-      peak = Math.max(peak, ff.memoryBytes);
-      onProgress?.(Math.min(1, job.positionUs() / total));
+    await runExport(pump, {
+      tick: () => {
+        peak = Math.max(peak, ff.memoryBytes);
+        onProgress?.(Math.min(1, job.positionUs() / total));
+      },
+      isDone: () => ended && mix?.done !== false && !(sides !== null && job.waits),
+      flush: enc && (async () => {
+        watch?.flushing(enc.encodeQueueSize, now());
+        await Promise.race([enc.flush(), aborted, stalled]).catch((error) => {
+          throw signal?.aborted ? signal.reason : (pump.failure ?? browserError('encode', error));
+        });
+        await pump.settle();
+        pump.check();
+        // Before it is asked whether there is any picture at all: an encoder that gave none is no decoder that did.
+        if (receivedCount === encodedCount && pendingFrames.size === 0 && packets.length === 0) return;
+        const missing = [...pendingFrames].slice(0, 8).join(',');
+        const msg = `video encoder frame mismatch: fed ${encodedCount}, encoded ${receivedCount}, missing [${missing}]`;
+        console.warn(`[ffmpeg/web] ${msg}`);
+        throw Object.assign(browserError('encode', new Error(msg)), { retryEncode: true });
+      }),
+      hasPictures: () => job.positionUs() > 0,
     });
-    mark?.check(); // once is enough: every picture has been read by now
-    while (!ended || mix?.done === false || (sides !== null && job.waits)) await pump.settle();
-    if (enc !== null) {
-      watch?.flushing(enc.encodeQueueSize, now());
-      await Promise.race([enc.flush(), aborted, stalled]).catch((error) => {
-        throw signal?.aborted ? signal.reason : (pump.failure ?? browserError('encode', error));
-      });
-      await pump.settle();
-    }
-    pump.check();
-    if (enc !== null && (receivedCount !== encodedCount || pendingFrames.size !== 0 || packets.length !== 0)) {
-      const missing = [...pendingFrames].slice(0, 8).join(',');
-      const msg = `video encoder frame mismatch: fed ${encodedCount}, encoded ${receivedCount}, missing [${missing}]`;
-      console.warn(`[ffmpeg/web] ${msg}`);
-      throw Object.assign(browserError('encode', new Error(msg)), { retryEncode: true });
-    }
-    if (stream !== null && job.positionUs() === 0) {
-      const error = new FfmpegError(NO_PICTURE, 'no picture could be decoded');
-      error.input = parts[0].input;
-      throw inputs[error.input].decoder === null ? error : Object.assign(browserError('decode', error), { input: error.input }); // FFmpeg may see more
-    }
     if (stream === null && job.positionUs() === 0) throw new FfmpegError(NO_SOUND, 'no sound could be decoded');
     try {
       job.finish();
@@ -1274,7 +1314,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     };
   } finally {
     if (stallTimer !== null) clearInterval(stallTimer);
-    signal?.removeEventListener('abort', abort);
+    letGo();
     pump.close();
     if (enc !== null && enc.state !== 'closed') enc.close();
     await sides?.close();

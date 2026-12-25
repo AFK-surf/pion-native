@@ -11,6 +11,14 @@ const MATRICES = { bt709: HD, smpte170m: SD, bt470bg: SD, 'bt2020-ncl': WIDE, 1:
 // The spaces in which a canvas can hold what a file with such primaries has, by FFmpeg's numbers (2: it does not say).
 // BT.601's of America are taken for those of BT.709, as browsers do; but see `curveOf` for Safari.
 const SPACES = { 1: 'srgb', 2: 'srgb', 6: 'srgb', 12: 'display-p3' };
+// From such primaries to those of BT.709, for the light and column by column: joined files all become that. The same as
+// in FFmpeg's place, `fill_wide_table` in the bridge.
+const P3 = [1.22494, -0.042057, -0.019638, -0.22494, 1.042057, -0.078636, 0, 0, 1.098274];
+const TO_709 = {
+  5: [1.044043, 0, 0, -0.044043, 1, 0.011793, 0, 0, 0.988207],
+  9: [1.660491, -0.12455, -0.018151, -0.587641, 1.1329, -0.100579, -0.07285, -0.008349, 1.11873],
+  11: P3, 12: P3,
+};
 
 const VERTEX = `#version 300 es
 in vec2 corner;
@@ -35,8 +43,12 @@ uniform vec2 pixels; // of the picture that go into one of the result, at least 
 uniform bool cubic, tabled;
 uniform mat3 toYuv, toRgb;
 uniform float light;
-uniform bool bent, american;
+uniform bool bent, american, wide;
+uniform mat3 to709; // where it is wide
 uniform sampler2D curve; // see curveOf
+
+vec3 lightOf(vec3 x) { return mix(x / 12.92, pow((x + 0.055) / 1.055, vec3(2.4)), step(0.04045, x)); }
+vec3 signalOf(vec3 x) { return mix(x * 12.92, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, x)); }
 
 float weight(float x) {
   x = abs(x);
@@ -72,6 +84,7 @@ vec3 scaled(vec2 where) {
 
 void main() {
   vec3 rgb = scaled(vec2(dot(placeX, vec3(at, 1)), dot(placeY, vec3(at, 1))));
+  if (wide) rgb = signalOf(clamp(to709 * lightOf(rgb), 0.0, 1.0));
   if (tabled) {
     ivec3 n = ivec3(clamp(floor(toYuv * rgb * vec3(219, 224, 224) + vec3(16.5, 128.5, 128.5)), 0.0, 255.0));
     vec3 yuv = vec3(texelFetch(tables, ivec2(n.x, 0), 0).r, texelFetch(tables, ivec2(n.y, 1), 0).r, texelFetch(tables, ivec2(n.z, 2), 0).r) * 255.0;
@@ -82,9 +95,7 @@ void main() {
     vec3 x = (rgb * 219.0 + 0.5) / 220.0;
     rgb = vec3(texture(curve, vec2(x.r, 0.5)).r, texture(curve, vec2(x.g, 0.5)).r, texture(curve, vec2(x.b, 0.5)).r);
     if (american) {
-      vec3 y = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, rgb));
-      y = clamp(mat3(0.9395, 0.0178, -0.0016, 0.0502, 0.9658, -0.0044, 0.0103, 0.0164, 1.0060) * y, 0.0, 1.0);
-      rgb = mix(y * 12.92, 1.055 * pow(y, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, y));
+      rgb = signalOf(clamp(mat3(0.9395, 0.0178, -0.0016, 0.0502, 0.9658, -0.0044, 0.0103, 0.0164, 1.0060) * lightOf(rgb), 0.0, 1.0));
     }
   }
   result = vec4(rgb, 1);
@@ -141,7 +152,7 @@ const kindOf = (stream) => `${stream.codec} ${matrixOf(stream)}`;
  * `draw: 'card'` one that the processor stands in for will do, though it is slower than FFmpeg.
  */
 export function cardFor(stream, { draw } = {}) {
-  if (stream.hdr || stream.wide || SPACES[stream.primaries ?? 2] === undefined || typeof OffscreenCanvas === 'undefined' || losses > 1 || misnamed.has(kindOf(stream))) return null;
+  if (stream.hdr || (!stream.wide && SPACES[stream.primaries ?? 2] === undefined) || typeof OffscreenCanvas === 'undefined' || losses > 1 || misnamed.has(kindOf(stream))) return null;
   if (shared?.gl.isContextLost()) shared = null;
   try {
     shared ??= new Card(draw === 'card');
@@ -171,7 +182,7 @@ class Card {
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw cardError(gl.getProgramInfoLog(program));
     gl.useProgram(program);
-    this.at = Object.fromEntries(['picture', 'tables', 'placeX', 'placeY', 'pixels', 'cubic', 'tabled', 'toYuv', 'toRgb', 'light', 'bent', 'american', 'curve'].map((name) => [name, gl.getUniformLocation(program, name)]));
+    this.at = Object.fromEntries(['picture', 'tables', 'placeX', 'placeY', 'pixels', 'cubic', 'tabled', 'toYuv', 'toRgb', 'light', 'bent', 'american', 'curve', 'wide', 'to709'].map((name) => [name, gl.getUniformLocation(program, name)]));
     gl.uniform1i(this.at.tables, 1);
     gl.uniform1i(this.at.curve, 2);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -309,6 +320,8 @@ export class Painter {
     gl.uniformMatrix3fv(at.toRgb, false, toRgb(matrix));
     gl.uniform1f(at.light, light);
     gl.uniform1i(at.american, primaries === 6);
+    gl.uniform1i(at.wide, stream.wide !== undefined);
+    if (stream.wide) gl.uniformMatrix3fv(at.to709, false, TO_709[stream.wide.primaries]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     let bitmap = null;
     try {

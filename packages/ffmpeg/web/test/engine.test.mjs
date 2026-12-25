@@ -3544,6 +3544,47 @@ test('closing one of the joined files ends only what is made of it', async () =>
   assert.deepEqual(r, [['ended', true], 2 * S, 40, 'cancelled', ['stopped', false]]);
 });
 
+test('the graphics card changes the primaries of joined files as FFmpeg does', async () => {
+  // 144 colours, since one alone may be some steps off: everything rounds to 8 bits, and a step of blue-yellow is two of
+  // blue. The encoder of an export adds its own loss, up to 7 in one colour, so there only all of them together tell.
+  const [across, down, side] = [16, 9, 40];
+  const patches = Buffer.from(Array.from({ length: across * down * 3 }, (_, i) => 20 + ((i * 7919) % 216)));
+  const row = (y) => Buffer.concat(Array.from({ length: across }, (_, x) => Buffer.alloc(side * 3, patches.subarray((y * across + x) * 3, (y * across + x) * 3 + 3))));
+  await writeFile(join(dir, 'patches.rgb'), Buffer.concat(Array.from({ length: down * side }, (_, y) => row(Math.floor(y / side)))));
+  const files = { plain: ['bt709', 'smpte170m', 'smpte170m'], wide: ['bt2020', 'bt2020', 'bt2020nc'], p3: ['smpte432', 'bt709', 'bt709'], pal: ['bt470bg', 'smpte170m', 'bt470bg'] };
+  for (const [name, [primaries, matrix, says]] of Object.entries(files)) {
+    await ffmpeg('-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', '640x360', '-r', '25', '-stream_loop', '24', '-i', join(dir, 'patches.rgb'), '-vf',
+      `format=gbrp,scale=out_color_matrix=${matrix}:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p,setparams=color_primaries=${primaries}:color_trc=bt709:colorspace=${says}`, '-c:v', 'ffv1', join(dir, `patches-${name}.mkv`));
+    await exported(`patches-${name}.mkv`, `patches-${name}.mp4`, {}, { videoBitRate: 8e6 }); // which keeps its primaries
+    const seen = await runWithCard(async (name, [across, down, side]) => {
+      const canvas = new OffscreenCanvas(across * side, down * side).getContext('2d', { willReadFrequently: true });
+      const seen = {};
+      const grab = (picture) => {
+        canvas.drawImage(picture, 0, 0);
+        picture.close();
+        const { data } = canvas.getImageData(0, 0, across * side, down * side);
+        return Array.from({ length: across * down }, (_, i) => ((Math.floor(i / across) + 0.5) * side * across * side + ((i % across) + 0.5) * side) * 4).flatMap((at) => [...data.subarray(at, at + 3)]);
+      };
+      for (const look of ['none', 'film']) {
+        const edit = { canvas: { width: across * side, height: down * side, fps: 25 }, parts: [{ file: 1, startUs: 0, endUs: 0.8e6, look }] };
+        for (const draw of ['card', 'ffmpeg']) {
+          const engine = new Engine({ prefer: { draw } });
+          const reel = engine.join({ 1: await engine.open(await bytes(name)) });
+          seen[`${look} ${draw}`] = grab(await reel.frame(0.4e6, { edit }));
+          if (draw === 'card') seen[`${look} export`] = grab(await (await engine.open((await reel.export(edit, { videoBitRate: 8e6 })).file)).frame(0.4e6));
+          engine.close();
+        }
+      }
+      return seen;
+    }, `patches-${name}.mp4`, [across, down, side]);
+    for (const [a, b, most] of [['none card', 'none ffmpeg', 5], ['none export', 'none card', 12], ['film card', 'film ffmpeg', 5], ['film export', 'film card', 12]]) {
+      const off = seen[a].map((v, i) => Math.abs(v - seen[b][i]));
+      const mean = off.reduce((sum, v) => sum + v, 0) / off.length;
+      assert.ok(mean < 1 && Math.max(...off) <= most, `${name}, ${a} and ${b}: ${mean.toFixed(2)} off, at most ${Math.max(...off)}`);
+    }
+  }
+});
+
 test('of more pictures than the result has room for, an export takes the ones that are on screen', async () => {
   // Each one lighter than the last, so that every picture tells which one it is.
   await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=320x180:r=60:d=1.5', '-vf', "geq=lum='30+2*N':cb=128:cr=128,format=yuv420p", '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'steps-mpeg4.mp4'));

@@ -149,7 +149,7 @@ static void fill_hdr_table(v3u16_t *lut, int size, const SwsColor *src) {
 
 // The same for a film that is not HDR, from the primaries of BT.2020, P3 or BT.601's Europe to those of BT.709.
 // swscale's own takes a second or two to make, since it looks for the nearest colour where BT.709 has none; here
-// each of the three is cut off, as browsers do.
+// each of the three is cut off, as browsers do. `TO_709` in card.js is the same for the graphics card.
 static int fill_wide_table(v3u16_t *lut, int size, const SwsColorMap *map) {
     enum AVColorPrimaries from = map->src.prim;
     enum AVColorTransferCharacteristic trc = map->src.trc;

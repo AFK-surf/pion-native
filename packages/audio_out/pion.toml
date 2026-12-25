@@ -1,0 +1,26 @@
+[package]
+name = "audio_out"
+version = "0.1.0"
+license = "MIT"
+description = "PCM audio playback with a clock of what is heard right now: Core Audio on macOS, WASAPI on Windows, PulseAudio / PipeWire or ALSA loaded at run time on Linux; plays on silently in real time while there is no device"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_audio_out.c"]
+libs = ["m", "dl", "pthread"]
+
+[link.macos]
+c_sources = ["native/pion_audio_out.c"]
+frameworks = ["AudioToolbox", "CoreAudio", "CoreFoundation"]
+
+[link.ios]
+c_sources = ["native/pion_audio_out.c"]
+
+[link.android]
+c_sources = ["native/pion_audio_out.c"]
+libs = ["m"]
+
+[link.windows]
+c_sources = ["native/pion_audio_out.c"]
+libs = ["ole32"]

@@ -750,6 +750,26 @@ jobs:
           "$BIN"
           rm -f "$BIN"
 
+      - name: Build and run audio_out C11 tests (WASAPI)
+        run: |
+          set -euo pipefail
+          CC=""
+          for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
+            if [ -x "$cand" ]; then
+              CC="$cand"
+              break
+            fi
+          done
+          if [ -z "$CC" ]; then
+            CC=$(command -v gcc)
+          fi
+          BIN="$RUNNER_TEMP/pion_audio_out_win_test.exe"
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -DPION_AUDIO_OUT_TESTING \
+            packages/audio_out/native/pion_audio_out.c packages/audio_out/native/pion_audio_out_test.c \
+            -lole32 -o "$BIN"
+          "$BIN"
+          rm -f "$BIN"
+
       - name: Clean worktree
         run: |
           DIRTY=$(git status --porcelain --ignored)

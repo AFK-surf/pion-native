@@ -1,0 +1,173 @@
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn f32_at(b : Bytes, i : Int) -> Double {
+  let v = unsafe { ptr_read_f32(bytes_data_ptr(b), (4 * i).to_int64()) }
+  let _ = b.length()
+  v
+}
+
+fn abs_d(x : Double) -> Double {
+  if x < 0.0 {
+    -x
+  } else {
+    x
+  }
+}
+
+fn make_stereo_ramp(frames : Int) -> Bytes {
+  let samples : Array[Double] = []
+  for i in 0..<frames {
+    let v = (i + 1).to_double() * 0.001
+    samples.push(v)
+    samples.push(-v)
+  }
+  f32_bytes(samples)
+}
+
+fn ok[T](r : Result[T, AudioOutError], what : String) -> T {
+  match r {
+    Ok(x) => x
+    Err(e) => panic("\{what}: \{e.message()}")
+  }
+}
+
+test "audio_out: the clock through latency, pause, flush and the end" {
+  expect(backend().length() > 0, "backend non-empty")
+  let ao = ok(AudioOut::open_fake(default_options()), "open_fake")
+  ok(ao.fake_set_latency(10000L), "latency") // 480 frames
+  let pcm = make_stereo_ramp(2000)
+  expect(ok(ao.write_f32_bytes(pcm), "write") == 2000, "wrote 2000 frames")
+
+  let cap = ok(ao.fake_advance(960), "advance")
+  expect(cap.length() == 960 * 8, "captured bytes")
+  expect(abs_d(f32_at(cap, 0) - 0.001) < 0.00001, "first sample")
+  let c = ok(ao.clock(), "clock")
+  expect(c.position_frames == 480L, "taken 960, heard 480")
+  expect(c.advancing && !c.paused && !c.no_device, "advancing")
+  expect(c.buffered_frames == 1040L && c.written_frames == 2000L, "buffered and written")
+  expect(c.latency_us == 10000L && c.sample_rate == 48000, "latency and rate")
+
+  // Other moments: forwards to what is certain, backwards to where the sound began.
+  let t = c.at_mono_us
+  expect(c.position_at(t) == 480L, "now")
+  expect(c.position_at(t + 10000L) == 960L, "10 ms later")
+  expect(c.position_at(t - 5000L) == 240L, "5 ms ago")
+  expect(c.position_at(t + 300000000L) == 2000L, "five minutes later")
+  expect(c.position_at(t - 300000000L) == 0L, "five minutes ago")
+  expect(c.position_at(9223372036854775807L) == 2000L, "far away")
+  expect(c.position_at(-9223372036854775807L) == 0L, "long ago")
+  expect(ao.fake_advance(2147483647).is_err(), "more than one Bytes holds")
+
+  // A pause is heard once what the device has is over.
+  ok(ao.pause(true), "pause")
+  let p1 = ok(ao.clock(), "clock")
+  expect(p1.paused && p1.advancing && p1.limit_frames == 960L, "still heard")
+  let silence = ok(ao.fake_advance(4800), "advance")
+  expect(f32_at(silence, 0) == 0.0, "silence")
+  let p2 = ok(ao.clock(), "clock")
+  expect(p2.position_frames == 960L && !p2.advancing, "stands still")
+  expect(p2.position_at(p2.at_mono_us + 1000000L) == 960L, "not extrapolated")
+  expect(p2.position_at(p2.at_mono_us - 1000000L) == 960L, "nor backwards")
+  expect(!ok(ao.drain(0), "drain"), "not over while paused")
+  ok(ao.pause(false), "resume")
+  let again = ok(ao.fake_advance(100), "advance")
+  expect(abs_d(f32_at(again, 0) - 0.961) < 0.0001, "no sample lost or repeated")
+
+  // A seek: the next frame written has the number `written_frames` says after the flush.
+  ok(ao.flush(), "flush")
+  let base = ok(ao.clock(), "clock").written_frames
+  expect(base == 2000L, "base")
+  expect(ok(ao.write_f32_bytes(pcm), "write") == 2000, "write after flush")
+  let _ = ok(ao.fake_advance(400), "advance")
+  expect(ok(ao.clock(), "clock").position_frames < base, "old sound still heard")
+  let _ = ok(ao.fake_advance(320), "advance")
+  let s = ok(ao.clock(), "clock")
+  expect(s.position_frames == base + 240L && s.start_frames == base, "new sound")
+  expect(s.position_at(s.at_mono_us - 1000000L) == base, "never before the seek")
+
+  let _ = ok(ao.fake_advance(4800), "advance")
+  let e = ok(ao.clock(), "clock")
+  expect(e.position_frames == e.written_frames && !e.advancing, "over")
+  expect(e.underruns == 1L, "one end")
+  expect(ok(ao.drain(0), "drain"), "drained")
+  ok(ao.close(), "close")
+  match ao.clock() {
+    Err(BadHandle) => ()
+    _ => panic("expected BadHandle after close")
+  }
+}
+
+test "audio_out: a machine that slept" {
+  let ao = ok(AudioOut::open_fake(default_options()), "open_fake")
+  ok(ao.fake_set_latency(10000L), "latency")
+  let _ = ok(ao.write_f32_bytes(make_stereo_ramp(4000)), "write")
+  let _ = ok(ao.fake_advance(960), "advance")
+  let before = ok(ao.clock(), "clock")
+  ok(ao.fake_sleep(300000000L), "sleep")
+  let woke = ok(ao.clock(), "clock")
+  expect(woke.at_mono_us - before.at_mono_us == 300000000L, "the clock ran")
+  expect(woke.position_frames == before.position_frames, "no leap")
+  expect(before.position_at(woke.at_mono_us) <= 4000L, "nor from an old reading")
+  let _ = ok(ao.fake_advance(480), "advance")
+  expect(ok(ao.clock(), "clock").position_frames == before.position_frames + 480L, "goes on at once")
+  ok(ao.close(), "close")
+}
+
+test "audio_out: 16-bit samples and volume" {
+  let ao = ok(AudioOut::open_fake(AudioOutOptions::{ sample_rate: 48000, channels: 1, buffer_ms: 40 }), "open_fake")
+  let pcm = Bytes::new(8) // 0x4000, 0x8000, 0, 0x2000
+  pcm[1] = (0x40).to_byte()
+  pcm[3] = (0x80).to_byte()
+  pcm[7] = (0x20).to_byte()
+  expect(ok(ao.write_i16_bytes(pcm), "write") == 4, "wrote 4")
+  let b = ok(ao.fake_advance(4), "advance")
+  expect(f32_at(b, 0) == 0.5 && f32_at(b, 1) == -1.0 && f32_at(b, 2) == 0.0 && f32_at(b, 3) == 0.25, "samples")
+  match ao.write_i16_bytes(Bytes::new(3)) {
+    Err(InvalidArg) => ()
+    _ => panic("half a frame must be refused")
+  }
+  ok(ao.set_volume(0.0), "volume")
+  let ones : Array[Double] = []
+  for _ in 0..<300 {
+    ones.push(1.0)
+  }
+  let _ = ok(ao.write_f32_bytes(f32_bytes(ones)), "write")
+  let v = ok(ao.fake_advance(300), "advance")
+  expect(f32_at(v, 0) > 0.99 && f32_at(v, 255) == 0.0 && f32_at(v, 299) == 0.0, "ramp")
+  ok(ao.close(), "close")
+}
+
+test "audio_out: errors" {
+  for rc in [-1, -2, -3, -4, -5, -6, -7, -99] {
+    match AudioOutError::from_status(rc) {
+      Some(e) => expect(e.status() == rc && e.message().length() > 0, "status \{rc}")
+      None => panic("an error is an error")
+    }
+  }
+  expect(AudioOutError::from_status(0) == None, "0 is none")
+}
+
+test "audio_out: validation and real open fallback" {
+  match AudioOut::open_fake(AudioOutOptions::{ sample_rate: 100, channels: 2, buffer_ms: 40 }) {
+    Err(AudioOutError::InvalidArg) => ()
+    _ => panic("expected InvalidArg for bad sample_rate")
+  }
+  let ao = match AudioOut::open(default_options()) {
+    Ok(x) => x
+    Err(AudioOutError::Unsupported) => return
+    Err(_) => panic("real open failed unexpectedly")
+  }
+  match ao.fake_advance(10) {
+    Err(AudioOutError::InvalidArg) => ()
+    _ => panic("fake_advance must fail on real handle")
+  }
+  // The same with speakers and without: 10 ms of silence are over once `drain` says so.
+  expect(ok(ao.write_f32_bytes(Bytes::new(480 * 8), timeout_ms=5000), "write") == 480, "wrote 480")
+  expect(ok(ao.drain(20000), "drain"), "heard to the end")
+  expect(ok(ao.clock(), "clock").position_frames == 480L, "position at the end")
+  ok(ao.close(), "close")
+}

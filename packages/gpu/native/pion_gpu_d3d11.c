@@ -1316,7 +1316,7 @@ static int reflect_shader_bytes(const void *code, size_t code_len, const pgb_pip
       g_d3d_reflect(code, code_len, &PG_IID_ID3D11ShaderReflection, (void **)&refl);
   if (FAILED(hr) || !refl) {
     set_hr_err(err, "pipeline: Direct3D 11 shader reflection failed", hr);
-    return PION_GPU_E_UNSUPPORTED;
+    return hr == E_OUTOFMEMORY ? PION_GPU_E_OUT_OF_MEMORY : PION_GPU_E_UNSUPPORTED;
   }
   D3D11_SHADER_DESC sdesc;
   memset(&sdesc, 0, sizeof sdesc);
@@ -1482,6 +1482,399 @@ static uint64_t fnv1a64_bytes(const void *p, size_t n, uint64_t h) {
     h *= 1099511628211ULL;
   }
   return h;
+}
+
+/* ---- Persistent on-disk DXBC cache (`%LOCALAPPDATA%\pion-gpu\dxbc-v1\<sha256>.dxbc`) ---- */
+
+#define PG_DXBC_DISK_MAGIC "PGDX"
+#define PG_DXBC_DISK_VERSION 1u
+#define PG_DXBC_DISK_HEADER_BYTES 48u
+#define PG_DXBC_DISK_TRAILER_BYTES 8u
+#define PG_DXBC_DISK_MAX_BLOB_BYTES ((size_t)2 << 20)
+
+typedef struct pg_sha256_ctx {
+  uint32_t h[8];
+  uint64_t total;
+  unsigned char buf[64];
+  size_t fill;
+} pg_sha256_ctx;
+
+static uint32_t pg_rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+
+static void pg_sha256_block(pg_sha256_ctx *c, const unsigned char b[64]) {
+  static const uint32_t k[64] = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
+      0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
+      0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
+      0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+      0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
+      0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+      0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
+      0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
+      0xc67178f2u};
+  uint32_t w[64];
+  for (int i = 0; i < 16; i++) {
+    w[i] = ((uint32_t)b[i * 4] << 24) | ((uint32_t)b[i * 4 + 1] << 16) |
+           ((uint32_t)b[i * 4 + 2] << 8) | (uint32_t)b[i * 4 + 3];
+  }
+  for (int i = 16; i < 64; i++) {
+    uint32_t s0 = pg_rotr32(w[i - 15], 7) ^ pg_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+    uint32_t s1 = pg_rotr32(w[i - 2], 17) ^ pg_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  uint32_t a = c->h[0], bb = c->h[1], cc = c->h[2], dd = c->h[3];
+  uint32_t e = c->h[4], f = c->h[5], g = c->h[6], hh = c->h[7];
+  for (int i = 0; i < 64; i++) {
+    uint32_t s1 = pg_rotr32(e, 6) ^ pg_rotr32(e, 11) ^ pg_rotr32(e, 25);
+    uint32_t ch = (e & f) ^ ((~e) & g);
+    uint32_t t1 = hh + s1 + ch + k[i] + w[i];
+    uint32_t s0 = pg_rotr32(a, 2) ^ pg_rotr32(a, 13) ^ pg_rotr32(a, 22);
+    uint32_t maj = (a & bb) ^ (a & cc) ^ (bb & cc);
+    uint32_t t2 = s0 + maj;
+    hh = g;
+    g = f;
+    f = e;
+    e = dd + t1;
+    dd = cc;
+    cc = bb;
+    bb = a;
+    a = t1 + t2;
+  }
+  c->h[0] += a;
+  c->h[1] += bb;
+  c->h[2] += cc;
+  c->h[3] += dd;
+  c->h[4] += e;
+  c->h[5] += f;
+  c->h[6] += g;
+  c->h[7] += hh;
+}
+
+static void pg_sha256_init(pg_sha256_ctx *c) {
+  c->h[0] = 0x6a09e667u;
+  c->h[1] = 0xbb67ae85u;
+  c->h[2] = 0x3c6ef372u;
+  c->h[3] = 0xa54ff53au;
+  c->h[4] = 0x510e527fu;
+  c->h[5] = 0x9b05688cu;
+  c->h[6] = 0x1f83d9abu;
+  c->h[7] = 0x5be0cd19u;
+  c->total = 0;
+  c->fill = 0;
+}
+
+static void pg_sha256_update(pg_sha256_ctx *c, const void *data, size_t len) {
+  const unsigned char *p = (const unsigned char *)data;
+  c->total += (uint64_t)len;
+  if (c->fill > 0) {
+    size_t take = 64u - c->fill;
+    if (take > len) {
+      take = len;
+    }
+    memcpy(c->buf + c->fill, p, take);
+    c->fill += take;
+    p += take;
+    len -= take;
+    if (c->fill == 64u) {
+      pg_sha256_block(c, c->buf);
+      c->fill = 0;
+    }
+  }
+  while (len >= 64u) {
+    pg_sha256_block(c, p);
+    p += 64u;
+    len -= 64u;
+  }
+  if (len > 0) {
+    memcpy(c->buf, p, len);
+    c->fill = len;
+  }
+}
+
+static void pg_sha256_final(pg_sha256_ctx *c, unsigned char out[32]) {
+  uint64_t bits = c->total * 8ULL;
+  unsigned char pad = 0x80u;
+  pg_sha256_update(c, &pad, 1);
+  unsigned char zeros[64];
+  memset(zeros, 0, sizeof zeros);
+  if (c->fill > 56u) {
+    pg_sha256_update(c, zeros, 64u - c->fill);
+  }
+  pg_sha256_update(c, zeros, 56u - c->fill);
+  unsigned char len_be[8];
+  for (int i = 0; i < 8; i++) {
+    len_be[i] = (unsigned char)(bits >> (56 - i * 8));
+  }
+  pg_sha256_update(c, len_be, 8);
+  for (int i = 0; i < 8; i++) {
+    out[i * 4] = (unsigned char)(c->h[i] >> 24);
+    out[i * 4 + 1] = (unsigned char)(c->h[i] >> 16);
+    out[i * 4 + 2] = (unsigned char)(c->h[i] >> 8);
+    out[i * 4 + 3] = (unsigned char)c->h[i];
+  }
+}
+
+static void pg_put_u32_le(unsigned char *p, uint32_t v) {
+  p[0] = (unsigned char)(v & 0xffu);
+  p[1] = (unsigned char)((v >> 8) & 0xffu);
+  p[2] = (unsigned char)((v >> 16) & 0xffu);
+  p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+static uint32_t pg_get_u32_le(const unsigned char *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void pg_put_u64_le(unsigned char *p, uint64_t v) {
+  for (int i = 0; i < 8; i++) {
+    p[i] = (unsigned char)((v >> (i * 8)) & 0xffu);
+  }
+}
+
+static uint64_t pg_get_u64_le(const unsigned char *p) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; i++) {
+    v |= ((uint64_t)p[i]) << (i * 8);
+  }
+  return v;
+}
+
+static void dxbc_disk_key(const char *src, size_t src_len, const char *ve, const char *pe,
+                          int has_ps, UINT flags, unsigned char out[32]) {
+  static const char tag[] = "PION_DXBC_DISK_V1\0vs_4_0\0ps_4_0";
+  unsigned char meta[13];
+  pg_put_u32_le(meta, (uint32_t)flags);
+  meta[4] = (unsigned char)(has_ps ? 1u : 0u);
+  pg_put_u64_le(meta + 5, (uint64_t)src_len);
+  pg_sha256_ctx ctx;
+  pg_sha256_init(&ctx);
+  pg_sha256_update(&ctx, tag, sizeof tag);
+  pg_sha256_update(&ctx, meta, sizeof meta);
+  pg_sha256_update(&ctx, ve, strlen(ve) + 1);
+  if (has_ps && pe) {
+    pg_sha256_update(&ctx, pe, strlen(pe) + 1);
+  } else {
+    unsigned char z = 0;
+    pg_sha256_update(&ctx, &z, 1);
+  }
+  pg_sha256_update(&ctx, src, src_len);
+  pg_sha256_final(&ctx, out);
+}
+
+static int dxbc_ensure_dir(const wchar_t *path) {
+  if (CreateDirectoryW(path, NULL)) {
+    return 1;
+  }
+  return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+static int dxbc_disk_dir(wchar_t *out, size_t cap, int create) {
+  wchar_t flag[8];
+  DWORD fn = GetEnvironmentVariableW(L"PION_GPU_NO_DISK_CACHE", flag, 8);
+  if (fn == 1 && flag[0] == L'1') {
+    return 0;
+  }
+  wchar_t base[MAX_PATH];
+  SetLastError(0);
+  DWORD n = GetEnvironmentVariableW(L"PION_GPU_CACHE_DIR", base, MAX_PATH);
+  if (n > 0) {
+    if (n >= MAX_PATH) {
+      return 0;
+    }
+    if (create) {
+      dxbc_ensure_dir(base);
+    }
+    int r = swprintf(out, cap, L"%ls\\dxbc-v1", base);
+    if (r <= 0 || (size_t)r >= cap) {
+      return 0;
+    }
+    return create ? dxbc_ensure_dir(out) : 1;
+  }
+  if (GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+    return 0;
+  }
+#ifdef PION_GPU_TESTING
+  /* Keep unit / job tests isolated from %LOCALAPPDATA% unless PION_GPU_CACHE_DIR is set. */
+  return 0;
+#else
+  n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) {
+    return 0;
+  }
+  wchar_t parent[MAX_PATH];
+  int pr = swprintf(parent, MAX_PATH, L"%ls\\pion-gpu", base);
+  if (pr <= 0 || pr >= MAX_PATH) {
+    return 0;
+  }
+  if (create && !dxbc_ensure_dir(parent)) {
+    return 0;
+  }
+  int r = swprintf(out, cap, L"%ls\\dxbc-v1", parent);
+  if (r <= 0 || (size_t)r >= cap) {
+    return 0;
+  }
+  return create ? dxbc_ensure_dir(out) : 1;
+#endif
+}
+
+static void dxbc_hex_key(const unsigned char key[32], wchar_t hex[65]) {
+  static const wchar_t digits[] = L"0123456789abcdef";
+  for (int i = 0; i < 32; i++) {
+    hex[i * 2] = digits[(key[i] >> 4) & 15u];
+    hex[i * 2 + 1] = digits[key[i] & 15u];
+  }
+  hex[64] = L'\0';
+}
+
+static int dxbc_disk_get(const char *src, size_t src_len, const char *ve, const char *pe,
+                         int has_ps, UINT flags, unsigned char **vs_out, size_t *vs_len_out,
+                         unsigned char **ps_out, size_t *ps_len_out) {
+  wchar_t dir[MAX_PATH];
+  if (!dxbc_disk_dir(dir, MAX_PATH, 0)) {
+    return 0;
+  }
+  unsigned char key[32];
+  wchar_t hex[65];
+  dxbc_disk_key(src, src_len, ve, pe, has_ps, flags, key);
+  dxbc_hex_key(key, hex);
+  wchar_t path[MAX_PATH + 80];
+  int pr = swprintf(path, MAX_PATH + 80, L"%ls\\%ls.dxbc", dir, hex);
+  if (pr <= 0 || pr >= MAX_PATH + 80) {
+    return 0;
+  }
+  HANDLE fh = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (fh == INVALID_HANDLE_VALUE) {
+    return 0;
+  }
+  LARGE_INTEGER fsz;
+  if (!GetFileSizeEx(fh, &fsz) ||
+      fsz.QuadPart < (LONGLONG)(PG_DXBC_DISK_HEADER_BYTES + 32u + PG_DXBC_DISK_TRAILER_BYTES) ||
+      fsz.QuadPart > (LONGLONG)(PG_DXBC_DISK_HEADER_BYTES + 2u * PG_DXBC_DISK_MAX_BLOB_BYTES +
+                                PG_DXBC_DISK_TRAILER_BYTES)) {
+    CloseHandle(fh);
+    return 0;
+  }
+  size_t total = (size_t)fsz.QuadPart;
+  unsigned char *buf = (unsigned char *)malloc(total);
+  if (!buf) {
+    CloseHandle(fh);
+    return 0;
+  }
+  DWORD got = 0;
+  BOOL ok = ReadFile(fh, buf, (DWORD)total, &got, NULL);
+  CloseHandle(fh);
+  if (!ok || (size_t)got != total) {
+    free(buf);
+    return 0;
+  }
+  if (memcmp(buf, PG_DXBC_DISK_MAGIC, 4) != 0 || pg_get_u32_le(buf + 4) != PG_DXBC_DISK_VERSION ||
+      memcmp(buf + 8, key, 32) != 0) {
+    free(buf);
+    return 0;
+  }
+  uint32_t vl = pg_get_u32_le(buf + 40);
+  uint32_t pl = pg_get_u32_le(buf + 44);
+  if (vl < 32u || vl > PG_DXBC_DISK_MAX_BLOB_BYTES || pl > PG_DXBC_DISK_MAX_BLOB_BYTES ||
+      (has_ps && pl < 32u) || (!has_ps && pl != 0u)) {
+    free(buf);
+    return 0;
+  }
+  size_t payload_end = (size_t)PG_DXBC_DISK_HEADER_BYTES + (size_t)vl + (size_t)pl;
+  if (payload_end + PG_DXBC_DISK_TRAILER_BYTES != total) {
+    free(buf);
+    return 0;
+  }
+  uint64_t expected_chk = fnv1a64_bytes(buf, payload_end, 14695981039346656037ULL);
+  if (pg_get_u64_le(buf + payload_end) != expected_chk) {
+    free(buf);
+    return 0;
+  }
+  const unsigned char *vsrc = buf + PG_DXBC_DISK_HEADER_BYTES;
+  const unsigned char *psrc = vsrc + vl;
+  if (memcmp(vsrc, "DXBC", 4) != 0 || (pl > 0 && memcmp(psrc, "DXBC", 4) != 0)) {
+    free(buf);
+    return 0;
+  }
+  unsigned char *vb = (unsigned char *)malloc(vl);
+  unsigned char *pb = pl > 0 ? (unsigned char *)malloc(pl) : NULL;
+  if (!vb || (pl > 0 && !pb)) {
+    free(vb);
+    free(pb);
+    free(buf);
+    return 0;
+  }
+  memcpy(vb, vsrc, vl);
+  if (pb) {
+    memcpy(pb, psrc, pl);
+  }
+  free(buf);
+  *vs_out = vb;
+  *vs_len_out = (size_t)vl;
+  *ps_out = pb;
+  *ps_len_out = (size_t)pl;
+  return 1;
+}
+
+static volatile LONG g_dxbc_tmp_seq = 0;
+
+static void dxbc_disk_put(const char *src, size_t src_len, const char *ve, const char *pe,
+                          int has_ps, UINT flags, const void *vs, size_t vs_len, const void *ps,
+                          size_t ps_len) {
+  if (vs_len < 32u || vs_len > PG_DXBC_DISK_MAX_BLOB_BYTES ||
+      ps_len > PG_DXBC_DISK_MAX_BLOB_BYTES || (has_ps && ps_len < 32u) ||
+      (!has_ps && ps_len != 0u)) {
+    return;
+  }
+  wchar_t dir[MAX_PATH];
+  if (!dxbc_disk_dir(dir, MAX_PATH, 1)) {
+    return;
+  }
+  unsigned char key[32];
+  wchar_t hex[65];
+  dxbc_disk_key(src, src_len, ve, pe, has_ps, flags, key);
+  dxbc_hex_key(key, hex);
+  wchar_t dst[MAX_PATH + 80], tmp[MAX_PATH + 128];
+  int dr = swprintf(dst, MAX_PATH + 80, L"%ls\\%ls.dxbc", dir, hex);
+  LONG seq = InterlockedIncrement(&g_dxbc_tmp_seq);
+  int tr = swprintf(tmp, MAX_PATH + 128, L"%ls\\%ls.tmp.%lu.%lu.%ld", dir, hex,
+                    (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId(),
+                    (long)seq);
+  if (dr <= 0 || dr >= MAX_PATH + 80 || tr <= 0 || tr >= MAX_PATH + 128) {
+    return;
+  }
+  size_t payload_end = (size_t)PG_DXBC_DISK_HEADER_BYTES + vs_len + ps_len;
+  size_t total = payload_end + PG_DXBC_DISK_TRAILER_BYTES;
+  unsigned char *buf = (unsigned char *)malloc(total);
+  if (!buf) {
+    return;
+  }
+  memcpy(buf, PG_DXBC_DISK_MAGIC, 4);
+  pg_put_u32_le(buf + 4, PG_DXBC_DISK_VERSION);
+  memcpy(buf + 8, key, 32);
+  pg_put_u32_le(buf + 40, (uint32_t)vs_len);
+  pg_put_u32_le(buf + 44, (uint32_t)ps_len);
+  memcpy(buf + PG_DXBC_DISK_HEADER_BYTES, vs, vs_len);
+  if (ps_len > 0 && ps) {
+    memcpy(buf + PG_DXBC_DISK_HEADER_BYTES + vs_len, ps, ps_len);
+  }
+  uint64_t chk = fnv1a64_bytes(buf, payload_end, 14695981039346656037ULL);
+  pg_put_u64_le(buf + payload_end, chk);
+
+  HANDLE fh = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (fh == INVALID_HANDLE_VALUE) {
+    free(buf);
+    return;
+  }
+  DWORD wrote = 0;
+  BOOL ok = WriteFile(fh, buf, (DWORD)total, &wrote, NULL);
+  CloseHandle(fh);
+  free(buf);
+  if (!ok || (size_t)wrote != total ||
+      !MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING)) {
+    DeleteFileW(tmp);
+  }
 }
 
 static uint64_t dxbc_key_hash(const char *src, size_t src_len, const char *ve, const char *pe,
@@ -1719,7 +2112,21 @@ static int decode_b64_dxbc(const char *p, size_t len, unsigned char **out_buf, s
 #ifdef PION_GPU_TESTING
 /* C suite only: the next CreateVertexShader reports the device removed. */
 static volatile LONG g_test_removed;
+static volatile LONG64 g_test_d3d11_compiles;
 void pion_gpu_test_d3d11_remove_next(void) { InterlockedExchange(&g_test_removed, 1); }
+long long pion_gpu_test_d3d11_compiles(void) {
+  return (long long)InterlockedCompareExchange64(&g_test_d3d11_compiles, 0, 0);
+}
+void pion_gpu_test_d3d11_clear_mem_cache(void) {
+  AcquireSRWLockExclusive(&g_dxbc_lock);
+  for (int i = 0; i < PG_DXBC_CACHE_MAX; i++) {
+    if (g_dxbc_cache[i].src) {
+      dxbc_entry_free(&g_dxbc_cache[i]);
+    }
+  }
+  g_dxbc_cache_bytes = 0;
+  ReleaseSRWLockExclusive(&g_dxbc_lock);
+}
 #endif
 
 int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t *ub_min_size,
@@ -1764,6 +2171,25 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   HRESULT hr = S_OK;
   size_t src_len = strlen(pd->hlsl_source);
 
+  const UINT compile_flags = D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR | D3DCOMPILE_ENABLE_STRICTNESS |
+                             D3DCOMPILE_OPTIMIZATION_LEVEL1;
+  int64_t ub_min_saved[PION_GPU_MAX_BINDING_SLOT + 1];
+  memcpy(ub_min_saved, ub_min_size, sizeof ub_min_saved);
+  int skip_disk = 0;
+
+compile_retry:;
+  int from_disk = 0;
+  vs_owned = NULL;
+  ps_owned = NULL;
+  vs_ptr = NULL;
+  ps_ptr = NULL;
+  vs_len = 0;
+  ps_len = 0;
+  vs_blob = NULL;
+  ps_blob = NULL;
+  err_blob = NULL;
+  memcpy(ub_min_size, ub_min_saved, sizeof ub_min_saved);
+
   /* Fast path 1: pre-compiled DXBC container `//PION_DXBC_V1:<vs_b64>:<ps_b64>`. */
   if (src_len > 15 && memcmp(pd->hlsl_source, "//PION_DXBC_V1:", 15) == 0) {
     const char *body = pd->hlsl_source + 15;
@@ -1782,18 +2208,29 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
     }
     vs_ptr = vs_owned;
     ps_ptr = ps_owned;
-  } else if (dxbc_cache_get(pd->hlsl_source, src_len, pd->hlsl_vertex_entry,
+  } else if (!skip_disk &&
+             dxbc_cache_get(pd->hlsl_source, src_len, pd->hlsl_vertex_entry,
                             pd->hlsl_fragment_entry, has_ps, &vs_owned, &vs_len, &ps_owned,
                             &ps_len)) {
     /* Fast path 2: in-process compiled DXBC cache hit (0 D3DCompile). */
     vs_ptr = vs_owned;
     ps_ptr = ps_owned;
+  } else if (!skip_disk &&
+             dxbc_disk_get(pd->hlsl_source, src_len, pd->hlsl_vertex_entry,
+                           pd->hlsl_fragment_entry, has_ps, compile_flags, &vs_owned, &vs_len,
+                           &ps_owned, &ps_len)) {
+    /* Fast path 3: persistent disk DXBC cache hit (0 D3DCompile across restarts).
+     * Promoted to RAM cache only after reflection and shader creation succeed. */
+    from_disk = 1;
+    vs_ptr = vs_owned;
+    ps_ptr = ps_owned;
   } else {
-    const UINT flags = D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR | D3DCOMPILE_ENABLE_STRICTNESS |
-                       D3DCOMPILE_OPTIMIZATION_LEVEL1;
     PG_COMPILE_POINT(0);
+#ifdef PION_GPU_TESTING
+    InterlockedIncrement64(&g_test_d3d11_compiles);
+#endif
     hr = g_d3d_compile(pd->hlsl_source, src_len, NULL, NULL, NULL, pd->hlsl_vertex_entry, "vs_4_0",
-                       flags, 0, &vs_blob, &err_blob);
+                       compile_flags, 0, &vs_blob, &err_blob);
     if (FAILED(hr) || !vs_blob) {
       set_blob_err(err, "hlsl vertex", err_blob, hr);
       if (err_blob) {
@@ -1810,7 +2247,7 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
     }
     if (has_ps) {
       hr = g_d3d_compile(pd->hlsl_source, src_len, NULL, NULL, NULL, pd->hlsl_fragment_entry,
-                         "ps_4_0", flags, 0, &ps_blob, &err_blob);
+                         "ps_4_0", compile_flags, 0, &ps_blob, &err_blob);
       if (FAILED(hr) || !ps_blob) {
         set_blob_err(err, "hlsl fragment", err_blob, hr);
         if (err_blob) {
@@ -1834,21 +2271,34 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
       ps_ptr = ps_blob->lpVtbl->GetBufferPointer(ps_blob);
       ps_len = ps_blob->lpVtbl->GetBufferSize(ps_blob);
     }
-    dxbc_cache_put(pd->hlsl_source, src_len, pd->hlsl_vertex_entry, pd->hlsl_fragment_entry,
-                   has_ps, vs_ptr, vs_len, ps_ptr, ps_len);
   }
 
-  rc = reflect_shader_bytes(vs_ptr, vs_len, pd, 1, ub_min_size, err);
+  char *probe_err = NULL;
+  char **refl_err = from_disk ? &probe_err : err;
+  rc = reflect_shader_bytes(vs_ptr, vs_len, pd, 1, ub_min_size, refl_err);
   if (rc == PION_GPU_OK && ps_ptr) {
-    rc = reflect_shader_bytes(ps_ptr, ps_len, pd, 0, ub_min_size, err);
+    rc = reflect_shader_bytes(ps_ptr, ps_len, pd, 0, ub_min_size, refl_err);
   }
   if (rc != PION_GPU_OK) {
     free(vs_owned);
     free(ps_owned);
     if (vs_blob) vs_blob->lpVtbl->Release(vs_blob);
     if (ps_blob) ps_blob->lpVtbl->Release(ps_blob);
+    if (from_disk && rc != PION_GPU_E_OUT_OF_MEMORY && rc != PION_GPU_E_DEVICE_LOST) {
+      free(probe_err);
+      skip_disk = 1;
+      goto compile_retry;
+    }
+    if (probe_err) {
+      if (err && !*err) {
+        *err = probe_err;
+      } else {
+        free(probe_err);
+      }
+    }
     return rc;
   }
+  free(probe_err);
 
   pg_d3d_pipe *p = (pg_d3d_pipe *)calloc(1, sizeof *p);
   if (!p) {
@@ -1867,15 +2317,31 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
   }
 #endif
   if (FAILED(hr) || !p->vs) {
-    set_hr_err(err, "pipeline: CreateVertexShader failed", hr);
     rc = pipe_create_status(hr);
+    if (from_disk && rc != PION_GPU_E_OUT_OF_MEMORY && rc != PION_GPU_E_DEVICE_LOST) {
+      free(vs_owned);
+      free(ps_owned);
+      free_pipe_fields(p);
+      free(p);
+      skip_disk = 1;
+      goto compile_retry;
+    }
+    set_hr_err(err, "pipeline: CreateVertexShader failed", hr);
     goto fail;
   }
   if (ps_ptr) {
     hr = ID3D11Device_CreatePixelShader(d->dev, ps_ptr, ps_len, NULL, &p->ps);
     if (FAILED(hr) || !p->ps) {
-      set_hr_err(err, "pipeline: CreatePixelShader failed", hr);
       rc = pipe_create_status(hr);
+      if (from_disk && rc != PION_GPU_E_OUT_OF_MEMORY && rc != PION_GPU_E_DEVICE_LOST) {
+        free(vs_owned);
+        free(ps_owned);
+        free_pipe_fields(p);
+        free(p);
+        skip_disk = 1;
+        goto compile_retry;
+      }
+      set_hr_err(err, "pipeline: CreatePixelShader failed", hr);
       goto fail;
     }
   }
@@ -1897,12 +2363,29 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
     hr = ID3D11Device_CreateInputLayout(d->dev, elems, (UINT)pd->n_attrs, vs_ptr, vs_len,
                                         &p->layout);
     if (FAILED(hr) || !p->layout) {
-      set_hr_err(err, "pipeline: CreateInputLayout failed", hr);
       rc = pipe_create_status(hr);
+      if (from_disk && rc != PION_GPU_E_OUT_OF_MEMORY && rc != PION_GPU_E_DEVICE_LOST) {
+        free(vs_owned);
+        free(ps_owned);
+        free_pipe_fields(p);
+        free(p);
+        skip_disk = 1;
+        goto compile_retry;
+      }
+      set_hr_err(err, "pipeline: CreateInputLayout failed", hr);
       goto fail;
     }
   }
   PG_COMPILE_POINT(3);
+  if (from_disk) {
+    dxbc_cache_put(pd->hlsl_source, src_len, pd->hlsl_vertex_entry, pd->hlsl_fragment_entry,
+                   has_ps, vs_ptr, vs_len, ps_ptr, ps_len);
+  } else if (vs_blob) {
+    dxbc_cache_put(pd->hlsl_source, src_len, pd->hlsl_vertex_entry, pd->hlsl_fragment_entry,
+                   has_ps, vs_ptr, vs_len, ps_ptr, ps_len);
+    dxbc_disk_put(pd->hlsl_source, src_len, pd->hlsl_vertex_entry, pd->hlsl_fragment_entry,
+                  has_ps, compile_flags, vs_ptr, vs_len, ps_ptr, ps_len);
+  }
   free(vs_owned);
   free(ps_owned);
   vs_owned = ps_owned = NULL;

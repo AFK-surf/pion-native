@@ -1205,6 +1205,7 @@ static void test_pipeline_jobs(ID3D11Device *hdev, ID3D11DeviceContext *hctx, co
 }
 
 int main(int argc, char **argv) {
+  SetEnvironmentVariableA("PION_GPU_NO_DISK_CACHE", "1");
   int child = jt_child_index(argc, argv);
   char *err = NULL;
 #ifdef PION_GPU_HOST_ONLY

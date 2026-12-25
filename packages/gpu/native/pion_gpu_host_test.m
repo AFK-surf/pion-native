@@ -1893,6 +1893,7 @@ static void test_lifetimes_and_concurrency(id<MTLDevice> mdev, id<MTLCommandQueu
 }
 
 int main(int argc, char **argv) {
+  CHECK_EQ(setenv("PION_GPU_NO_DISK_CACHE", "1", 1), 0);
   int child = jt_child_index(argc, argv);
   @autoreleasepool {
     const pion_gpu_host_api *api = pion_gpu_host_api_v1();

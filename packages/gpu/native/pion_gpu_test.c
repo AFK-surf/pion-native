@@ -3960,6 +3960,490 @@ static void test_metal_precompiled_metallib(int64_t dev, const char *backend) {
 #endif
 
 #if defined(PION_GPU_TESTING) && defined(_WIN32)
+long long pion_gpu_test_d3d11_compiles(void);
+void pion_gpu_test_d3d11_clear_mem_cache(void);
+
+static void test_d3d11_disk_cache(int64_t dev, const char *backend) {
+  if (strcmp(backend, "d3d11") != 0) {
+    return;
+  }
+  char tmp_root[MAX_PATH], cache_dir[MAX_PATH + 64], sub_dir[MAX_PATH + 96], pat[MAX_PATH + 128];
+  DWORD tn = GetTempPathA(MAX_PATH, tmp_root);
+  CHECK(tn > 0 && tn < MAX_PATH - 48);
+  if (tn == 0 || tn >= MAX_PATH - 48) {
+    return;
+  }
+  int created = 0;
+  unsigned long tick = (unsigned long)GetTickCount();
+  for (unsigned attempt = 0; attempt < 32; attempt++) {
+    snprintf(cache_dir, sizeof cache_dir, "%spion_gpu_dxbc_test_%lu_%lu_%u", tmp_root,
+             (unsigned long)GetCurrentProcessId(), tick, attempt);
+    if (CreateDirectoryA(cache_dir, NULL)) {
+      created = 1;
+      break;
+    }
+  }
+  CHECK(created);
+  if (!created) {
+    return;
+  }
+  snprintf(sub_dir, sizeof sub_dir, "%s\\dxbc-v1", cache_dir);
+  SetEnvironmentVariableA("PION_GPU_CACHE_DIR", cache_dir);
+
+  char hlsl_salted[1024];
+  snprintf(hlsl_salted, sizeof hlsl_salted, "/* disk_cache_salt_%lu */\n%s",
+           (unsigned long)GetCurrentProcessId(), HLSL_COLOR);
+
+  char *err = NULL;
+  int64_t rt = pion_gpu_rt_new(dev, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  float v[6 * 7];
+  quad(v, -1, -1, 1, 1, 0, RED);
+  int64_t vb = vbuf(dev, v, 6 * 7);
+  CHECK(rt > 0 && vb > 0);
+  tpass ps = full_pass(W, H);
+  ps.has_cc = 1;
+  ps.cc[3] = 1.0f;
+  tdraw d;
+  memset(&d, 0, sizeof d);
+  d.vb = vb, d.count = 6;
+  tpipe p = color_pipe();
+  p.hlsl = hlsl_salted;
+
+  /* 1. Cold compile populates disk cache. */
+  pion_gpu_test_d3d11_clear_mem_cache();
+  long long c0 = pion_gpu_test_d3d11_compiles();
+  int64_t p1 = make_pipe(dev, &p, &err);
+  CHECK(p1 > 0);
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_test_d3d11_compiles() - c0, 1);
+  d.pipe = p1;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  unsigned char *px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+  free(px);
+  pion_gpu_pipeline_destroy(dev, p1);
+
+  /* 2. Clear RAM cache -> second build must hit disk cache with 0 D3DCompile calls. */
+  pion_gpu_test_d3d11_clear_mem_cache();
+  long long c1 = pion_gpu_test_d3d11_compiles();
+  int64_t p2 = make_pipe(dev, &p, &err);
+  CHECK(p2 > 0);
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_test_d3d11_compiles() - c1, 0);
+  d.pipe = p2;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+  free(px);
+  pion_gpu_pipeline_destroy(dev, p2);
+
+  /* 3. Corrupt every .dxbc file -> must silently fall back, recompile, and repair disk entry. */
+  snprintf(pat, sizeof pat, "%s\\*.dxbc", sub_dir);
+  WIN32_FIND_DATAA fd;
+  HANDLE hf = FindFirstFileA(pat, &fd);
+  int corrupted = 0;
+  if (hf != INVALID_HANDLE_VALUE) {
+    do {
+      char fpath[MAX_PATH * 2 + 128];
+      snprintf(fpath, sizeof fpath, "%s\\%s", sub_dir, fd.cFileName);
+      FILE *fp = fopen(fpath, "wb");
+      if (fp) {
+        const char junk[] = "CORRUPT_DXBC_ENTRY_FOR_TEST";
+        fwrite(junk, 1, sizeof junk, fp);
+        fclose(fp);
+        corrupted++;
+      }
+    } while (FindNextFileA(hf, &fd));
+    FindClose(hf);
+  }
+  CHECK(corrupted >= 1);
+
+  pion_gpu_test_d3d11_clear_mem_cache();
+  long long c2 = pion_gpu_test_d3d11_compiles();
+  int64_t p3 = make_pipe(dev, &p, &err);
+  CHECK(p3 > 0);
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_test_d3d11_compiles() - c2, 1);
+  d.pipe = p3;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+  free(px);
+  pion_gpu_pipeline_destroy(dev, p3);
+
+  /* 3b. Corrupt DXBC payload inside valid PGDX envelope (passes outer checksum, fails D3DReflect
+   *     / CreateShader) -> must silently recompile from HLSL and repair disk + RAM cache. */
+  hf = FindFirstFileA(pat, &fd);
+  int forged = 0;
+  if (hf != INVALID_HANDLE_VALUE) {
+    do {
+      char fpath[MAX_PATH * 2 + 128];
+      snprintf(fpath, sizeof fpath, "%s\\%s", sub_dir, fd.cFileName);
+      FILE *fp = fopen(fpath, "rb");
+      if (fp) {
+        fseek(fp, 0, SEEK_END);
+        long fsz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (fsz > 80) {
+          unsigned char *buf = (unsigned char *)malloc((size_t)fsz);
+          if (buf && fread(buf, 1, (size_t)fsz, fp) == (size_t)fsz) {
+            /* Keep "PGDX" header + key + "DXBC" magic, scramble payload body, recompute FNV-1a. */
+            for (long k = 56; k < fsz - 8 && k < 120; k++) {
+              buf[k] ^= 0xa5u;
+            }
+            uint64_t h = 14695981039346656037ULL;
+            for (long k = 0; k < fsz - 8; k++) {
+              h ^= (uint64_t)buf[k];
+              h *= 1099511628211ULL;
+            }
+            for (int b = 0; b < 8; b++) {
+              buf[fsz - 8 + b] = (unsigned char)((h >> (b * 8)) & 0xffu);
+            }
+            fclose(fp);
+            fp = fopen(fpath, "wb");
+            if (fp) {
+              fwrite(buf, 1, (size_t)fsz, fp);
+              forged++;
+            }
+          }
+          free(buf);
+        }
+        if (fp) fclose(fp);
+      }
+    } while (FindNextFileA(hf, &fd));
+    FindClose(hf);
+  }
+  CHECK(forged >= 1);
+
+  pion_gpu_test_d3d11_clear_mem_cache();
+  long long c2b = pion_gpu_test_d3d11_compiles();
+  int64_t p3b = make_pipe(dev, &p, &err);
+  CHECK(p3b > 0);
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_test_d3d11_compiles() - c2b, 1);
+  d.pipe = p3b;
+  CHECK_EQ(run_pass(dev, rt, &ps, &d, 1, &err), PION_GPU_OK);
+  px = read_rt(dev, rt, W, H);
+  CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+  free(px);
+  pion_gpu_pipeline_destroy(dev, p3b);
+
+  /* 4. Repaired disk entry hits again after clearing RAM cache. */
+  pion_gpu_test_d3d11_clear_mem_cache();
+  long long c3 = pion_gpu_test_d3d11_compiles();
+  int64_t p4 = make_pipe(dev, &p, &err);
+  CHECK(p4 > 0);
+  drop_err(&err);
+  CHECK_EQ(pion_gpu_test_d3d11_compiles() - c3, 0);
+  pion_gpu_pipeline_destroy(dev, p4);
+
+  pion_gpu_buffer_destroy(dev, vb);
+  pion_gpu_rt_destroy(dev, rt);
+  SetEnvironmentVariableA("PION_GPU_CACHE_DIR", NULL);
+
+  /* Cleanup temp files and directories created exclusively for this test. */
+  snprintf(pat, sizeof pat, "%s\\*", sub_dir);
+  hf = FindFirstFileA(pat, &fd);
+  if (hf != INVALID_HANDLE_VALUE) {
+    do {
+      if (strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0) {
+        char fpath[MAX_PATH * 2 + 128];
+        snprintf(fpath, sizeof fpath, "%s\\%s", sub_dir, fd.cFileName);
+        DeleteFileA(fpath);
+      }
+    } while (FindNextFileA(hf, &fd));
+    FindClose(hf);
+  }
+  CHECK(RemoveDirectoryA(sub_dir) != 0);
+  CHECK(RemoveDirectoryA(cache_dir) != 0);
+}
+#endif
+
+#if defined(PION_GPU_TESTING) && defined(__APPLE__)
+#include <dirent.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+long long pion_gpu_test_metal_archive_hits(void);
+long long pion_gpu_test_metal_archive_flushes(void);
+void pion_gpu_test_set_metal_flush_hook(void (*fn)(const char *));
+int pion_gpu_test_metal_archive_supported(void);
+
+static _Atomic int g_metal_hook_entered;
+static _Atomic int g_metal_hook_abort;
+static char g_metal_hook_paths[2][512];
+
+static double metal_mono_sec(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void metal_flush_overlap_hook(const char *tmp_path) {
+  int slot = atomic_fetch_add(&g_metal_hook_entered, 1);
+  if (slot >= 0 && slot < 2 && tmp_path) {
+    snprintf(g_metal_hook_paths[slot], sizeof g_metal_hook_paths[slot], "%s", tmp_path);
+  }
+  double deadline = metal_mono_sec() + 5.0;
+  while (atomic_load(&g_metal_hook_entered) < 2 && atomic_load(&g_metal_hook_abort) == 0 &&
+         metal_mono_sec() < deadline) {
+    t_yield();
+  }
+}
+
+typedef struct metal_flush_arg {
+  int64_t dev;
+  const char *msl;
+  _Atomic int *ready;
+  _Atomic int *go;
+  int64_t pipe;
+} metal_flush_arg;
+
+static void *metal_concurrent_flush_worker(void *vp) {
+  metal_flush_arg *a = (metal_flush_arg *)vp;
+  tpipe p = color_pipe();
+  p.msl = a->msl;
+  char *err = NULL;
+  atomic_fetch_add(a->ready, 1);
+  while (atomic_load(a->go) == 0 && atomic_load(&g_metal_hook_abort) == 0) {
+    t_yield();
+  }
+  if (atomic_load(&g_metal_hook_abort) == 0) {
+    a->pipe = make_pipe(a->dev, &p, &err);
+    drop_err(&err);
+  }
+  /* If this worker exited without entering the flush hook (e.g. compile/serialize failure),
+   * unblock any peer waiting in `metal_flush_overlap_hook` so join + cleanup always complete. */
+  if (atomic_load(&g_metal_hook_entered) < 2) {
+    atomic_store(&g_metal_hook_abort, 1);
+  }
+  return NULL;
+}
+
+static void test_metal_disk_archive_cache(const char *backend) {
+  if (strcmp(backend, "metal") != 0) {
+    return;
+  }
+  int supported = pion_gpu_test_metal_archive_supported();
+  char cache_dir[160];
+  int created = 0;
+  for (int attempt = 0; attempt < 32; attempt++) {
+    snprintf(cache_dir, sizeof cache_dir, "/tmp/pion_gpu_metal_cache_%u_%d", (unsigned)getpid(),
+             attempt);
+    if (mkdir(cache_dir, 0700) == 0) {
+      created = 1;
+      break;
+    }
+  }
+  if (!created) {
+    CHECK(0 && "mkdir cache_dir failed");
+    return;
+  }
+  setenv("PION_GPU_CACHE_DIR", cache_dir, 1);
+
+  char msl_salted[1024];
+  snprintf(msl_salted, sizeof msl_salted, "/* metal_archive_salt_%u */\n%s", (unsigned)getpid(),
+           MSL_COLOR);
+  tpipe p = color_pipe();
+  p.msl = msl_salted;
+
+  /* 1. Cold device builds pipeline and serializes MTLBinaryArchive to disk. */
+  char *err = NULL;
+  int64_t d1 = pion_gpu_device_new(&err);
+  CHECK(d1 > 0);
+  drop_err(&err);
+  int64_t rt1 = pion_gpu_rt_new(d1, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  float v[6 * 7];
+  quad(v, -1, -1, 1, 1, 0, RED);
+  int64_t vb1 = vbuf(d1, v, 6 * 7);
+  int64_t p1 = make_pipe(d1, &p, &err);
+  CHECK(rt1 > 0 && vb1 > 0 && p1 > 0);
+  drop_err(&err);
+  tpass ps = full_pass(W, H);
+  ps.has_cc = 1;
+  ps.cc[3] = 1.0f;
+  tdraw dr;
+  memset(&dr, 0, sizeof dr);
+  dr.pipe = p1, dr.vb = vb1, dr.count = 6;
+  CHECK_EQ(run_pass(d1, rt1, &ps, &dr, 1, &err), PION_GPU_OK);
+  unsigned char *px = read_rt(d1, rt1, W, H);
+  CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+  free(px);
+  pion_gpu_device_close(d1);
+
+  /* 2. Fresh device loads persisted archive and hits it on the same pipeline. */
+  long long h0 = pion_gpu_test_metal_archive_hits();
+  int64_t d2 = pion_gpu_device_new(&err);
+  CHECK(d2 > 0);
+  drop_err(&err);
+  int64_t rt2 = pion_gpu_rt_new(d2, W, H, PION_GPU_FMT_RGBA8_UNORM, 0, 1, &err);
+  int64_t vb2 = vbuf(d2, v, 6 * 7);
+  int64_t p2 = make_pipe(d2, &p, &err);
+  CHECK(rt2 > 0 && vb2 > 0 && p2 > 0);
+  drop_err(&err);
+  if (supported) {
+    CHECK(pion_gpu_test_metal_archive_hits() - h0 >= 1);
+  }
+  dr.pipe = p2, dr.vb = vb2;
+  CHECK_EQ(run_pass(d2, rt2, &ps, &dr, 1, &err), PION_GPU_OK);
+  px = read_rt(d2, rt2, W, H);
+  CHECK(px_near(px, W, 3, 3, 255, 0, 0, 255, 0));
+  free(px);
+  pion_gpu_device_close(d2);
+
+  if (supported) {
+    /* 3. Corrupt .metalbin on disk -> fresh device falls back cleanly and repairs archive. */
+    DIR *dirp = opendir(cache_dir);
+    int corrupted = 0;
+    if (dirp) {
+      struct dirent *de;
+      while ((de = readdir(dirp)) != NULL) {
+        if (strstr(de->d_name, ".metalbin")) {
+          char fp[512];
+          snprintf(fp, sizeof fp, "%s/%s", cache_dir, de->d_name);
+          FILE *f = fopen(fp, "wb");
+          if (f) {
+            const char junk[] = "CORRUPT_METALBIN_ARCHIVE";
+            fwrite(junk, 1, sizeof junk, f);
+            fclose(f);
+            corrupted++;
+          }
+        }
+      }
+      closedir(dirp);
+    }
+    CHECK(corrupted >= 1);
+
+    long long h1 = pion_gpu_test_metal_archive_hits();
+    int64_t d3 = pion_gpu_device_new(&err);
+    CHECK(d3 > 0);
+    drop_err(&err);
+    int64_t p3 = make_pipe(d3, &p, &err);
+    CHECK(p3 > 0);
+    drop_err(&err);
+    CHECK_EQ(pion_gpu_test_metal_archive_hits() - h1, 0);
+    pion_gpu_device_close(d3);
+
+    /* 4. Repaired archive hits again, and two separate devices on two threads flushing
+     *    distinct uncached pipelines concurrently never collide on temp staging paths. */
+    long long h2 = pion_gpu_test_metal_archive_hits();
+    int64_t d4 = pion_gpu_device_new(&err);
+    int64_t d5 = pion_gpu_device_new(&err);
+    CHECK(d4 > 0 && d5 > 0);
+    drop_err(&err);
+    int64_t p4 = make_pipe(d4, &p, &err);
+    CHECK(p4 > 0);
+    drop_err(&err);
+    CHECK(pion_gpu_test_metal_archive_hits() - h2 >= 1);
+
+    char msl_a[1024], msl_b[1024];
+    snprintf(msl_a, sizeof msl_a,
+             "/* metal_conc_a_%u */\n#include <metal_stdlib>\nusing namespace metal;\n"
+             "struct VIn { float3 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\n"
+             "struct VOut { float4 pos [[position]]; float4 col; };\n"
+             "vertex VOut vs_color(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos, 1.0); o.col = v.col; return o; }\n"
+             "fragment float4 fs_color(VOut v [[stage_in]]) { return float4(v.col.r, 0.25, v.col.b, 1.0); }\n",
+             (unsigned)getpid());
+    snprintf(msl_b, sizeof msl_b,
+             "/* metal_conc_b_%u */\n#include <metal_stdlib>\nusing namespace metal;\n"
+             "struct VIn { float3 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\n"
+             "struct VOut { float4 pos [[position]]; float4 col; };\n"
+             "vertex VOut vs_color(VIn v [[stage_in]]) { VOut o; o.pos = float4(v.pos, 1.0); o.col = v.col; return o; }\n"
+             "fragment float4 fs_color(VOut v [[stage_in]]) { return float4(0.5, v.col.g, v.col.b, 1.0); }\n",
+             (unsigned)getpid());
+
+    _Atomic int ready = 0, go = 0;
+    metal_flush_arg a = {d4, msl_a, &ready, &go, 0};
+    metal_flush_arg b = {d5, msl_b, &ready, &go, 0};
+    long long f0 = pion_gpu_test_metal_archive_flushes();
+    atomic_store(&g_metal_hook_entered, 0);
+    atomic_store(&g_metal_hook_abort, 0);
+    g_metal_hook_paths[0][0] = '\0';
+    g_metal_hook_paths[1][0] = '\0';
+    pion_gpu_test_set_metal_flush_hook(metal_flush_overlap_hook);
+    pthread_t ta, tb;
+    int rc_a = pthread_create(&ta, NULL, metal_concurrent_flush_worker, &a);
+    int rc_b = pthread_create(&tb, NULL, metal_concurrent_flush_worker, &b);
+    CHECK_EQ(rc_a, 0);
+    CHECK_EQ(rc_b, 0);
+    if (rc_a == 0 && rc_b == 0) {
+      double ready_deadline = metal_mono_sec() + 5.0;
+      while (atomic_load(&ready) < 2 && metal_mono_sec() < ready_deadline) {
+        t_yield();
+      }
+      if (atomic_load(&ready) < 2) {
+        atomic_store(&g_metal_hook_abort, 1);
+      }
+      atomic_store(&go, 1);
+    } else {
+      atomic_store(&g_metal_hook_abort, 1);
+      atomic_store(&go, 1);
+    }
+    if (rc_a == 0) {
+      pthread_join(ta, NULL);
+    }
+    if (rc_b == 0) {
+      pthread_join(tb, NULL);
+    }
+    pion_gpu_test_set_metal_flush_hook(NULL);
+    CHECK(a.pipe > 0 && b.pipe > 0);
+    CHECK_EQ(atomic_load(&g_metal_hook_entered), 2);
+    CHECK(g_metal_hook_paths[0][0] != '\0' && g_metal_hook_paths[1][0] != '\0');
+    CHECK(strcmp(g_metal_hook_paths[0], g_metal_hook_paths[1]) != 0);
+    CHECK_EQ(pion_gpu_test_metal_archive_flushes() - f0, 2);
+    pion_gpu_device_close(d4);
+    pion_gpu_device_close(d5);
+
+    /* Verify no leftover .tmp files and the winning persisted archive reloads & hits cleanly. */
+    int leftover_tmp = 0, metalbins = 0;
+    dirp = opendir(cache_dir);
+    if (dirp) {
+      struct dirent *de;
+      while ((de = readdir(dirp)) != NULL) {
+        if (strstr(de->d_name, ".tmp.")) leftover_tmp++;
+        if (strstr(de->d_name, ".metalbin") && !strstr(de->d_name, ".tmp.")) metalbins++;
+      }
+      closedir(dirp);
+    }
+    CHECK_EQ(leftover_tmp, 0);
+    CHECK_EQ(metalbins, 1);
+
+    long long h3 = pion_gpu_test_metal_archive_hits();
+    int64_t d6 = pion_gpu_device_new(&err);
+    CHECK(d6 > 0);
+    drop_err(&err);
+    tpipe pa = color_pipe();
+    pa.msl = msl_a;
+    tpipe pb = color_pipe();
+    pb.msl = msl_b;
+    int64_t p6a = make_pipe(d6, &pa, &err);
+    int64_t p6b = make_pipe(d6, &pb, &err);
+    CHECK(p6a > 0 && p6b > 0);
+    drop_err(&err);
+    CHECK(pion_gpu_test_metal_archive_hits() - h3 >= 1);
+    pion_gpu_device_close(d6);
+  }
+
+  unsetenv("PION_GPU_CACHE_DIR");
+  DIR *dirp_clean = opendir(cache_dir);
+  if (dirp_clean) {
+    struct dirent *de;
+    while ((de = readdir(dirp_clean)) != NULL) {
+      if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0) {
+        char fp[512];
+        snprintf(fp, sizeof fp, "%s/%s", cache_dir, de->d_name);
+        unlink(fp);
+      }
+    }
+    closedir(dirp_clean);
+  }
+  CHECK(rmdir(cache_dir) == 0);
+}
+#endif
+
+#if defined(PION_GPU_TESTING) && defined(_WIN32)
 static void test_d3d11_no_compiler(void) {
   char *err = NULL;
   int64_t dev = pion_gpu_device_new(&err);
@@ -4096,6 +4580,9 @@ int main(void) {
     test_d3d11_validation_and_clear_state(dev, backend);
 #if defined(_WIN32)
     test_d3d11_precompiled_dxbc(dev, backend);
+#if defined(PION_GPU_TESTING)
+    test_d3d11_disk_cache(dev, backend);
+#endif
 #elif defined(__APPLE__)
     test_metal_precompiled_metallib(dev, backend);
 #endif
@@ -4108,6 +4595,9 @@ int main(void) {
     test_close_many();
     test_batch_pipelines();
     test_batch_race();
+#if defined(PION_GPU_TESTING) && defined(__APPLE__)
+    test_metal_disk_archive_cache(backend);
+#endif
 #if defined(__linux__)
     if (!strcmp(backend, "gles3")) {
       test_host_egl_context();

@@ -2,7 +2,8 @@
 
 [中文说明](README.zh.md) · [Every type and function, with its errors](API.md)
 
-One interface for sockets, files and tasks, with exchangeable implementations, after Zig's `std.Io`. A program takes
+One interface for sockets, files and tasks, with exchangeable implementations, after Zig's `std.Io`
+([compared here](ZIG.zh.md), in Chinese). A program takes
 an `Io` and never asks how it works.
 
 **What io_uring, epoll, kqueue and IOCP do here today is [`Batch`](#batch) alone.** Ordinary calls (`io.recv(c, buf)`) and tasks are
@@ -118,6 +119,15 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
   io.close(c)
 }
 ```
+
+Several things at once, and when one fails, the others stop:
+
+```pion
+let sizes = io.all(files, fn(f) { io.size(f) })?
+```
+
+`all` gives what each one returned, in the order of the items, however many there are. The first error stops the rest and comes
+back once all of them have ended.
 
 - `group` waits for every task started in it.
 - `async(g, f)` may run `f` at once, before it returns, or side by side.

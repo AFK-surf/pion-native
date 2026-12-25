@@ -1,0 +1,56 @@
+import "aio"
+
+// Fetches several files at once. When one fails, the others stop.
+fn fetch(io : aio::Io, port : Int, name : String) -> Result[Unit, aio::IoError] {
+  let c = io.connect("127.0.0.1", port)?
+  let r = save(io, c, name)
+  io.close(c)
+  r
+}
+
+fn save(io : aio::Io, c : aio::Conn, name : String) -> Result[Unit, aio::IoError] {
+  io.send(c, (name + "\n").to_bytes())?
+  let out = io.open_file(name + ".got", write=true)?
+  let r = receive(io, c, out)
+  io.close_file(out)
+  r
+}
+
+fn receive(io : aio::Io, c : aio::Conn, out : aio::File) -> Result[Unit, aio::IoError] {
+  let buf = Bytes::new(65536)
+  let mut at = 0L
+  while true {
+    let n = io.recv(c, buf)?
+    if n == 0 {
+      break
+    }
+    io.write_at(out, at, buf, len=n)?
+    at = at + n.to_int64()
+  }
+  if at == 0L { Err(aio::IoError::Os(2)) } else { Ok(()) }
+}
+
+fn fetch_all(io : aio::Io, port : Int, names : Array[String]) -> Result[Unit, aio::IoError] {
+  let _ = io.all(names, fn(name) { fetch(io, port, name) })?
+  Ok(())
+}
+
+pub fn main(world : World) -> Int {
+  let a = args_get(world)
+  if a.length() < 3 {
+    io_println(world, "usage: fetch <port on 127.0.0.1> <file>...")
+    return 2
+  }
+  let names = []
+  for i in 2..<a.length() {
+    names.push(a[i])
+  }
+  let r = match aio::Io::open(world) {
+    Ok(io) => fetch_all(io, a[1].to_int().unwrap_or(0), names)
+    Err(e) => Err(e)
+  }
+  match r {
+    Ok(_) => { io_println(world, "all"); 0 }
+    Err(e) => { io_println(world, "failed: " + e.message()); 1 }
+  }
+}

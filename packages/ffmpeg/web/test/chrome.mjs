@@ -61,7 +61,7 @@ export async function launch({ args = [] } = {}) {
         /** Runs `f(...values)` in the page and returns what it resolves to. */
         async run(f, ...values) {
           const expression = `(${f})(${values.map((v) => JSON.stringify(v)).join(',')})`;
-          const r = await page.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true });
+          const r = await Promise.race([page.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true }), crashed]);
           if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
           return r.result.value;
         },
@@ -81,6 +81,9 @@ export async function launch({ args = [] } = {}) {
         mouse: (type, x, y, more = {}) =>
           page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, ...more }),
       };
+      // Nothing answers any more then.
+      const crashed = new Promise((_, reject) => page.on('Inspector.targetCrashed', () => reject(new Error('The page crashed.'))));
+      crashed.catch(() => {});
       // What the workers say belongs to the page.
       page.on('Target.attachedToTarget', ({ sessionId: worker }) => {
         listeners.add((m) => m.sessionId === worker && m.method === 'Runtime.consoleAPICalled' && page.logs.push(m.params.args.map((a) => a.value ?? a.description).join(' ')));

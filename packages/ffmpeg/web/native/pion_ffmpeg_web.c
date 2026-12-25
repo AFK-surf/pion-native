@@ -1,6 +1,7 @@
 // The browser build of the bridge: `../../native/pion_ffmpeg.c` as it is, and transcoding jobs on
 // top of its reader and writer. One translation unit, so that the jobs live in the same handle table.
 
+#define PION_FFMPEG_OWN_FILTER "behind"
 #include "../../native/pion_ffmpeg.c"
 
 #include "pion_ffmpeg_web.h"
@@ -12,6 +13,8 @@
 #include "libswscale/swscale_internal.h"
 
 #include <libavutil/csp.h>
+
+#include "pion_ffmpeg_web_behind.h"
 
 // No other kind of the bridge may have this number: its handles would pass for jobs. 4 is that of its remuxers.
 #define PION_FFMPEG_SLOT_JOB 8u

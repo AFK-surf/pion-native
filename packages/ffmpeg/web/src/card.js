@@ -2,7 +2,7 @@
 // into FFmpeg's memory nor read back. What is to be done to them, and with which numbers, says edit.js for both.
 
 import { isMadeRgb, matrixOf } from './codecs.js';
-import { colourTables, placeOf } from './edit.js';
+import { BEFORE_SMALL, BEHIND, colourTables, placeBehind, placeOf } from './edit.js';
 import { isSurface, spaceOf } from './transcode.js';
 
 // What red and blue are of the light, by the name that a picture of the browser gives its matrix, and FFmpeg's number.
@@ -28,9 +28,48 @@ void main() {
   gl_Position = vec4(corner, 0, 1);
 }`;
 
-// One picture at one go. It is made smaller or larger as swscale does it, which looks at all the pixels that go into
-// one: `bilinear` weighs them by a tent, `bicubic` by its curve with 0 and 0.6. What the browser made of its YUV is
-// turned back with the matrix of the browser and rounded, so that the tables get the very numbers of the file.
+// A picture made smaller or larger as swscale does it, which looks at all the pixels that go into one and weighs them: by a
+// tent (`bilinear`), by the curve of `bicubic` with 0 and 0.6, by that with 1 and 0, a B-spline, or by how much of each lies in there (`area`).
+const SCALED = `
+const int TENT = 0, BICUBIC = 1, SPLINE = 2, AREA = 3;
+
+// How far \`x\` is from the middle, in pixels of the result, of which one of the picture measures \`each\`.
+float weight(int kind, float x, float each) {
+  x = abs(x);
+  if (kind == TENT) return max(0.0, 1.0 - x);
+  if (kind == AREA) return clamp((min(x + 0.5 * each, 0.5) - max(x - 0.5 * each, -0.5)) / each, 0.0, 1.0);
+  if (kind == SPLINE) return x < 1.0 ? (4.0 + x * x * (3.0 * x - 6.0)) / 6.0 : x < 2.0 ? (2.0 - x) * (2.0 - x) * (2.0 - x) / 6.0 : 0.0;
+  if (x < 1.0) return 1.0 + x * x * (1.4 * x - 2.4);
+  return x < 2.0 ? 2.4 + x * (-4.8 + x * (3.0 - 0.6 * x)) : 0.0;
+}
+
+// What is at \`where\`, 0..1, of which \`pixels\` go into one, at least 1.
+vec3 scaled(sampler2D from, vec2 where, vec2 pixels, int kind) {
+  ivec2 size = textureSize(from, 0);
+  vec2 centre = where * vec2(size) - 0.5;
+  vec2 reach = kind == AREA ? 0.5 * pixels + 0.5 : pixels * (kind == TENT ? 1.0 : 2.0);
+  ivec2 first = ivec2(floor(centre - reach)) + 1;
+  ivec2 last = ivec2(ceil(centre + reach)) - 1;
+  vec3 sum = vec3(0);
+  float all = 0.0;
+  for (int y = first.y; y <= last.y; y++) {
+    float down = weight(kind, (float(y) - centre.y) / pixels.y, 1.0 / pixels.y);
+    if (down == 0.0) continue;
+    vec3 row = vec3(0);
+    float along = 0.0;
+    for (int x = first.x; x <= last.x; x++) {
+      float w = weight(kind, (float(x) - centre.x) / pixels.x, 1.0 / pixels.x);
+      row += w * texelFetch(from, clamp(ivec2(x, y), ivec2(0), size - 1), 0).rgb;
+      along += w;
+    }
+    sum += down * row;
+    all += down * along;
+  }
+  return clamp(sum / all, 0.0, 1.0);
+}`;
+
+// One picture at one go. What the browser made of its YUV is turned back with the matrix of the browser and rounded, so that
+// the tables get the very numbers of the file.
 const FRAGMENT = `#version 300 es
 precision highp float;
 precision highp int;
@@ -40,7 +79,11 @@ uniform sampler2D picture;
 uniform sampler2D tables; // 256 x 3, for Y, U and V
 uniform vec3 placeX, placeY; // see placeOf
 uniform vec2 pixels; // of the picture that go into one of the result, at least 1
-uniform bool cubic, tabled;
+uniform int kind;
+uniform bool tabled;
+uniform bool isBlurred; // what is beyond the picture is not black, but this small one
+uniform sampler2D behind;
+uniform vec3 behindX, behindY; // see placeBehind
 uniform mat3 toYuv, toRgb;
 uniform float light;
 uniform bool bent, american, wide;
@@ -50,40 +93,14 @@ uniform sampler2D curve; // see curveOf
 vec3 lightOf(vec3 x) { return mix(x / 12.92, pow((x + 0.055) / 1.055, vec3(2.4)), step(0.04045, x)); }
 vec3 signalOf(vec3 x) { return mix(x * 12.92, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, x)); }
 
-float weight(float x) {
-  x = abs(x);
-  if (!cubic) return max(0.0, 1.0 - x);
-  if (x < 1.0) return 1.0 + x * x * (1.4 * x - 2.4);
-  return x < 2.0 ? 2.4 + x * (-4.8 + x * (3.0 - 0.6 * x)) : 0.0;
-}
-
-vec3 scaled(vec2 where) {
-  if (any(lessThan(where, vec2(-1e-6))) || any(greaterThan(where, vec2(1.0 + 1e-6)))) return vec3(0); // the bars
-  ivec2 size = textureSize(picture, 0);
-  vec2 centre = where * vec2(size) - 0.5;
-  vec2 reach = pixels * (cubic ? 2.0 : 1.0);
-  ivec2 first = ivec2(floor(centre - reach)) + 1;
-  ivec2 last = ivec2(ceil(centre + reach)) - 1;
-  vec3 sum = vec3(0);
-  float all = 0.0;
-  for (int y = first.y; y <= last.y; y++) {
-    float down = weight((float(y) - centre.y) / pixels.y);
-    if (down == 0.0) continue;
-    vec3 row = vec3(0);
-    float along = 0.0;
-    for (int x = first.x; x <= last.x; x++) {
-      float w = weight((float(x) - centre.x) / pixels.x);
-      row += w * texelFetch(picture, clamp(ivec2(x, y), ivec2(0), size - 1), 0).rgb;
-      along += w;
-    }
-    sum += down * row;
-    all += down * along;
-  }
-  return clamp(sum / all, 0.0, 1.0);
-}
+${SCALED}
 
 void main() {
-  vec3 rgb = scaled(vec2(dot(placeX, vec3(at, 1)), dot(placeY, vec3(at, 1))));
+  vec2 where = vec2(dot(placeX, vec3(at, 1)), dot(placeY, vec3(at, 1)));
+  bool isBeyond = any(lessThan(where, vec2(-1e-6))) || any(greaterThan(where, vec2(1.0 + 1e-6)));
+  vec3 rgb = vec3(0); // the bars
+  if (!isBeyond) rgb = scaled(picture, where, pixels, kind);
+  else if (isBlurred) rgb = float(${BEHIND.light}) * scaled(behind, vec2(dot(behindX, vec3(at, 1)), dot(behindY, vec3(at, 1))), vec2(1), SPLINE);
   if (wide) rgb = signalOf(clamp(to709 * lightOf(rgb), 0.0, 1.0));
   if (tabled) {
     ivec3 n = ivec3(clamp(floor(toYuv * rgb * vec3(219, 224, 224) + vec3(16.5, 128.5, 128.5)), 0.0, 255.0));
@@ -100,6 +117,21 @@ void main() {
   }
   result = vec4(rgb, 1);
 }`;
+
+// Makes `picture` as small as `target`, its first row again the first one in memory.
+const SHRINK = `#version 300 es
+precision highp float;
+precision highp int;
+out vec4 result;
+uniform sampler2D picture;
+uniform vec2 target;
+uniform int kind;
+${SCALED}
+
+void main() {
+  result = vec4(scaled(picture, gl_FragCoord.xy / target, max(vec2(1), vec2(textureSize(picture, 0)) / target), kind), 1);
+}`;
+const [TENT, BICUBIC, SPLINE, AREA] = [0, 1, 2, 3]; // as in the shaders
 
 /** Marks what went wrong here: FFmpeg can do it in its place. */
 const cardError = (message) => Object.assign(new Error(`draw: ${message}`), { outside: 'draw' });
@@ -172,24 +204,16 @@ class Card {
     if (!anyCard && SOFTWARE.test(gl.getParameter(names?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER))) throw cardError('no card');
     this.gl = gl;
     this.largest = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-    const program = gl.createProgram();
-    for (const [kind, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
-      const shader = gl.createShader(kind);
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      gl.attachShader(program, shader);
-    }
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw cardError(gl.getProgramInfoLog(program));
-    gl.useProgram(program);
-    this.at = Object.fromEntries(['picture', 'tables', 'placeX', 'placeY', 'pixels', 'cubic', 'tabled', 'toYuv', 'toRgb', 'light', 'bent', 'american', 'curve', 'wide', 'to709'].map((name) => [name, gl.getUniformLocation(program, name)]));
+    this.program = this.link(FRAGMENT);
+    gl.useProgram(this.program);
+    this.at = this.places(this.program, ['picture', 'tables', 'placeX', 'placeY', 'pixels', 'kind', 'tabled', 'toYuv', 'toRgb', 'light', 'bent', 'american', 'curve', 'wide', 'to709', 'isBlurred', 'behind', 'behindX', 'behindY']);
     gl.uniform1i(this.at.tables, 1);
     gl.uniform1i(this.at.curve, 2);
+    gl.uniform1i(this.at.behind, 3);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const corner = gl.getAttribLocation(program, 'corner');
-    gl.enableVertexAttribArray(corner);
-    gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     const curve = curveOf();
     gl.uniform1i(this.at.bent, curve !== null);
@@ -197,6 +221,52 @@ class Card {
     gl.activeTexture(gl.TEXTURE2);
     this.texture(gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, curve.length, 1, 0, gl.RED, gl.UNSIGNED_BYTE, curve);
+  }
+
+  link(fragment) {
+    const { gl } = this;
+    const program = gl.createProgram();
+    for (const [kind, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, fragment]]) {
+      const shader = gl.createShader(kind);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+    }
+    gl.bindAttribLocation(program, 0, 'corner');
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      this.check(); // then that is why
+      throw cardError(gl.getProgramInfoLog(program));
+    }
+    return program;
+  }
+
+  places(program, names) {
+    return Object.fromEntries(names.map((name) => [name, this.gl.getUniformLocation(program, name)]));
+  }
+
+  /** Draws `from` as small as each of `steps`, `{ texture, width, height, kind }`, one out of the other. */
+  shrink(from, steps) {
+    const { gl } = this;
+    if (this.shrinker === undefined) {
+      const program = this.link(SHRINK);
+      this.shrinker = { program, at: this.places(program, ['target', 'kind']), buffer: gl.createFramebuffer() };
+    }
+    const { program, at, buffer } = this.shrinker;
+    gl.useProgram(program);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, buffer);
+    gl.activeTexture(gl.TEXTURE0);
+    for (const { texture, width, height, kind } of steps) {
+      gl.bindTexture(gl.TEXTURE_2D, from);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+      gl.viewport(0, 0, width, height);
+      gl.uniform2f(at.target, width, height);
+      gl.uniform1i(at.kind, kind);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      from = texture;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(this.program);
   }
 
   texture(filter = this.gl.NEAREST) {
@@ -257,6 +327,7 @@ export class Painter {
   tableTexture = null;
   tableKey = null;
   light = null; // the canvas for HDR
+  small = null; // { key, steps } of the pictures for what lies behind; `key` is null when they are of another one
   picture = null; // { width, height, matrix, stream } of what is in the texture
 
   constructor(card) {
@@ -313,6 +384,7 @@ export class Painter {
     // one than the file's, strong colours are cut off there for good.
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     this.picture = null;
+    if (this.small !== null) this.small.key = null;
     // Asking waits for the card, so only where something is new.
     const error = isAnother ? gl.getError() : gl.NO_ERROR;
     this.card.check();
@@ -329,6 +401,8 @@ export class Painter {
     const matrix = joined ? HD : picture.matrix;
     const { gl, canvas, at } = card;
     this.card.check();
+    const behind = placeBehind(stream, edit, part, size);
+    if (behind !== null) this.useBehind(behind);
     if (canvas.width !== size.width || canvas.height !== size.height) Object.assign(canvas, { width: size.width, height: size.height });
     const space = SPACES[primaries];
     if ((gl.drawingBufferColorSpace ?? 'srgb') !== space) {
@@ -344,7 +418,13 @@ export class Painter {
     gl.uniform3f(at.placeX, ax, bx, cx);
     gl.uniform3f(at.placeY, ay, by, cy);
     gl.uniform2f(at.pixels, Math.max(1, Math.hypot(ax / size.width, bx / size.height) * picture.width), Math.max(1, Math.hypot(ay / size.width, by / size.height) * picture.height));
-    gl.uniform1i(at.cubic, fine);
+    gl.uniform1i(at.kind, fine ? BICUBIC : TENT);
+    gl.uniform1i(at.isBlurred, behind !== null);
+    if (behind !== null) {
+      const { place } = behind;
+      gl.uniform3f(at.behindX, place.ax, place.bx, place.cx);
+      gl.uniform3f(at.behindY, place.ay, place.by, place.cy);
+    }
     gl.uniform1i(at.tabled, key !== null);
     gl.uniformMatrix3fv(at.toYuv, false, toYuv(matrix));
     gl.uniformMatrix3fv(at.toRgb, false, toRgb(matrix));
@@ -366,6 +446,41 @@ export class Painter {
     }
   }
 
+  /** Has the small picture for what lies behind made of the one that is here, once. */
+  useBehind({ columns, rows }) {
+    const { card, picture } = this;
+    const { gl } = card;
+    const key = `${columns}x${rows}`;
+    if (this.small?.key !== key) {
+      const sizes = [
+        { width: Math.min(picture.width, columns * BEFORE_SMALL), height: Math.min(picture.height, rows * BEFORE_SMALL), kind: AREA },
+        { width: columns, height: rows, kind: SPLINE },
+      ];
+      if (sizes.some((to) => Math.max(to.width, to.height) > card.largest)) throw cardError('too large for the card');
+      gl.activeTexture(gl.TEXTURE3);
+      this.small ??= { key: null, steps: sizes.map(() => ({ texture: card.texture() })) };
+      this.small.key = null; // until all of it is there
+      const { steps } = this.small;
+      for (const [i, to] of sizes.entries()) {
+        const step = steps[i];
+        if (step.width !== to.width || step.height !== to.height) {
+          step.width = 0;
+          gl.bindTexture(gl.TEXTURE_2D, step.texture);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, to.width, to.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          // Without room for it nothing would be drawn, and black lie behind.
+          const error = gl.getError();
+          card.check();
+          if (error !== gl.NO_ERROR) throw cardError(`WebGL ${error}`);
+        }
+        Object.assign(step, to);
+      }
+      card.shrink(this.texture, steps);
+      this.small.key = key;
+    }
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.small.steps[1].texture);
+  }
+
   useTables(key, part) {
     const { gl } = this.card;
     gl.activeTexture(gl.TEXTURE1);
@@ -383,6 +498,7 @@ export class Painter {
   close() {
     this.card.gl.deleteTexture(this.tableTexture);
     this.card.gl.deleteTexture(this.texture);
-    this.tableTexture = this.tableKey = this.texture = this.picture = this.light = null;
+    for (const { texture } of this.small?.steps ?? []) this.card.gl.deleteTexture(texture);
+    this.tableTexture = this.tableKey = this.texture = this.picture = this.light = this.small = null;
   }
 }

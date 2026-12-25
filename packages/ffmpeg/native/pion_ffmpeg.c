@@ -6925,6 +6925,11 @@ static int is_listed(const char *const *list, size_t n, const char *name) {
 }
 
 static int filter_allowed(const char *name, const allowed_files_t *files) {
+#ifdef PION_FFMPEG_OWN_FILTER // the browser build has one that is not FFmpeg's
+    if (strcmp(name, PION_FFMPEG_OWN_FILTER) == 0) {
+        return 1;
+    }
+#endif
     return is_listed(ALLOWED, COUNT(ALLOWED), name) || (files->n > 0 && is_listed(READERS, COUNT(READERS), name));
 }
 

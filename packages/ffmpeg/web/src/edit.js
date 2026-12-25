@@ -7,8 +7,9 @@
  * A part may hold any of PART_SETTINGS too, which there stand in for those of the edit, and a `fadeInUs` and
  * `fadeOutUs` of its own, in the time of the edited video, which come on top of those of the edit. Its `fit` says how a
  * picture of another shape than the result gets into it: `fill` cuts off what is beyond, `whole` shows all of it between
- * black bars, which count as part of the picture for `zoom`, `center` and `tilt`. Where files are joined, `file` is the
- * number of the one that it is from.
+ * black bars, which count as part of the picture for `zoom`, `center` and `tilt`, and `blur` is `whole` with the same picture,
+ * larger, out of focus and darker, in the place of the bars. Where files are joined, `file` is the number of the one that it is
+ * from.
  */
 export const NO_CHANGE = {
   parts: null, // [{ startUs, endUs, speed, keepPitch, ... }]
@@ -45,7 +46,7 @@ export const LOOKS = {
 export const PART_SETTINGS = ['look', 'brightness', 'contrast', 'saturation', 'warmth', 'volume', 'zoom', 'center', 'tilt'];
 const PART_FIELDS = ['startUs', 'endUs', 'speed', 'keepPitch', 'file', 'fit', 'fadeInUs', 'fadeOutUs', ...PART_SETTINGS];
 
-const FITS = ['fill', 'whole'];
+const FITS = ['fill', 'whole', 'blur'];
 const NO_TURN = { sarNum: 1, sarDen: 1, rotation: 0 };
 
 export const SPEEDS = { min: 1 / 16, max: 16 };
@@ -150,6 +151,18 @@ export function editedSize(stream, edit) {
 }
 
 /**
+ * What `blur` has in the place of the bars: the picture, large enough to cover all, blurred by a Gaussian of so much of the
+ * longer side of that (its standard deviation) and with so much of its light.
+ */
+export const BEHIND = { blur: 0.04, light: 0.8, most: 4096 };
+/**
+ * It is blurred by nothing but making it small and large again, both by a cubic B-spline, which is close to a Gaussian: each
+ * has a variance of 1/3 of a pixel of the small picture. The one before it, by whole pixels to so many times that, adds little.
+ */
+export const BEFORE_SMALL = 4;
+const SPREAD = Math.sqrt(2 / 3 + 1 / 12 / BEFORE_SMALL ** 2);
+
+/**
  * The piece of the turned picture that `part` shows, in its pixels: `width` and `height` of the tilted frame,
  * and the upright `box` around it. `all` is the picture, with black bars where the part shows it whole, in which it lies
  * at `left` and `top` and is as large as `picture`.
@@ -158,7 +171,7 @@ function shownPiece(stream, edit, part) {
   const picture = turnedSize(stream, edit);
   const canvas = turnedSize(canvasOf(edit, stream), edit);
   const aspect = edit.aspect ?? canvas.width / canvas.height;
-  const isWhole = part.fit === 'whole';
+  const isWhole = part.fit !== 'fill';
   const all = isWhole ? { width: Math.max(picture.width, picture.height * aspect), height: Math.max(picture.height, picture.width / aspect) } : picture;
   const [left, top] = [(all.width - picture.width) / 2, (all.height - picture.height) / 2];
   const [cos, sin] = [Math.cos, Math.sin].map((f) => f((Math.abs(part.tilt) * Math.PI) / 180));
@@ -176,12 +189,13 @@ export function picturesStay(stream, edit) {
   if (edit.rotate !== 0 || edit.flip || fading(edit)) return false;
   return edit.parts.every((part) => {
     const s = streamOf(part);
-    if (!s || part.speed !== 1 || part.tilt !== 0 || (part.fit ?? 'fill') !== 'fill' || colourFilter(part) !== null) return false;
+    if (!s || part.speed !== 1 || part.tilt !== 0 || colourFilter(part) !== null) return false;
     if (edit.canvas !== null) {
       const own = uprightSize(s);
       if (edit.canvas.width !== own.width || edit.canvas.height !== own.height) return false;
     }
-    const { all, box } = shownPiece(s, edit, part);
+    const { picture, all, box } = shownPiece(s, edit, part);
+    if (all.width >= picture.width + 0.5 || all.height >= picture.height + 0.5) return false; // there are bars, or what is in their place
     return box.width >= all.width - 0.5 && box.height >= all.height - 0.5;
   });
 }
@@ -334,7 +348,7 @@ export const OTHER_PRIMARIES = [5, 9, 11, 12];
 /**
  * How the picture of `part` gets into a result of `width` x `height`: `x`, `y`, `w` and `h` of the turned `picture` are cut
  * out and made as large as `inner`, which lies at `left` and `top` in black of the size of `scale`; a tilted part is cut
- * out of that. `isBlack`: nothing but the bars is to be seen.
+ * out of that. `isBlack`: nothing but the bars is to be seen. `behind`: what is there in the place of black, or null.
  */
 function layoutOf(stream, edit, part, { width, height }) {
   const piece = shownPiece(stream, edit, part);
@@ -350,36 +364,76 @@ function layoutOf(stream, edit, part, { width, height }) {
   const isCut = !isBlack && (w < picture.width - 0.5 || h < picture.height - 0.5);
   const scale = part.tilt === 0 ? { width, height } : { width: even((box.width * width) / piece.width), height: even((box.height * height) / piece.height) };
   const hasBars = !isBlack && (w < box.width - 0.5 || h < box.height - 0.5);
-  if (!hasBars) return { picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner: scale, left: 0, top: 0 };
+  const behind = part.fit === 'blur' && (isBlack || hasBars) ? behindOf(piece) : null;
+  if (!hasBars) return { picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner: scale, left: 0, top: 0, behind };
   const inner = { width: Math.min(scale.width, even((w * scale.width) / box.width)), height: Math.min(scale.height, even((h * scale.height) / box.height)) };
   const at = (start, before, all, side, room) => Math.min(room, Math.round((Math.max(0, before - start) * side) / all / 2) * 2);
   return {
-    picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner,
+    picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner, behind,
     left: at(box.x, piece.left, box.width, scale.width, scale.width - inner.width),
     top: at(box.y, piece.top, box.height, scale.height, scale.height - inner.height),
   };
 }
 
+/**
+ * The picture that lies behind the one shown: `columns` and `rows` of the small one that it is made of, and what of it is
+ * seen, `x`, `y`, `w` and `h` of the box and `across` and `down` of the tilted frame, in shares of its sides.
+ */
+function behindOf({ width, height, all, picture, box }) {
+  const cover = Math.max(all.width / picture.width, all.height / picture.height);
+  const [w, h] = [picture.width * cover, picture.height * cover];
+  const small = (side) => Math.min(BEHIND.most, Math.max(2, Math.round((side * SPREAD) / (BEHIND.blur * Math.max(all.width, all.height)))));
+  return {
+    columns: small(w), rows: small(h),
+    x: (box.x + (w - all.width) / 2) / w, y: (box.y + (h - all.height) / 2) / h, w: box.width / w, h: box.height / h,
+    across: width / w, down: height / h, aspect: w / h,
+  };
+}
+
+/**
+ * The bridge's own filter (`pion_ffmpeg_web_behind.h`), which paints what lies behind over the bars around `x`, `y`, `w` and
+ * `h` of the frame. `own`: out of the picture in there; else out of a second input.
+ */
+const behindFilter = ({ columns, rows, x, y, w, h }, front, own) => 'behind='
+  + Object.entries({ x: front.x, y: front.y, w: front.w, h: front.h, columns, rows, left: n(x), top: n(y), across: n(w), down: n(h), light: BEHIND.light, own: Number(own) }).map(([name, value]) => `${name}=${value}`).join(':');
+
 /** What makes a part's pictures as large as the result and shows the right piece of them, as 8-bit yuv420p. */
 export function shapeFilters(stream, edit, part, size, scaler = 'bicubic') {
+  const turn = [];
+  if (turns[stream.rotation]) turn.push(turns[stream.rotation]);
+  if (turns[edit.rotate * 90]) turn.push(turns[edit.rotate * 90]);
+  if (edit.flip) turn.push('hflip');
+  const { picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner, left, top, behind } = layoutOf(stream, edit, part, size);
+  const joined = edit.canvas !== null;
+  const toSdr = stream.hdr ? `scale=out_primaries=bt709:out_transfer=bt709${joined ? ':out_color_matrix=bt709' : ''}` : null;
   const f = [];
-  if (turns[stream.rotation]) f.push(turns[stream.rotation]);
-  if (turns[edit.rotate * 90]) f.push(turns[edit.rotate * 90]);
-  if (edit.flip) f.push('hflip');
-  const { picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner, left, top } = layoutOf(stream, edit, part, size);
   if (isCut) {
     // In fractions, since the pixels of the file need not be square.
     f.push(`crop=w=iw*${n(w / picture.width)}:h=ih*${n(h / picture.height)}:x=iw*${n(x / picture.width)}:y=ih*${n(y / picture.height)}`);
   }
-  const joined = edit.canvas !== null;
   f.push(`scale=${inner.width}:${inner.height}:flags=${scaler}:out_range=tv`);
   // By itself, since it takes less time once it is smaller.
-  if (stream.hdr) f.push(`scale=out_primaries=bt709:out_transfer=bt709${joined ? ':out_color_matrix=bt709' : ''}`);
+  if (toSdr !== null) f.push(toSdr);
   f.push('setsar=1', 'format=yuv420p');
+  const tilt = part.tilt === 0 ? [] : [`rotate=a=${n((part.tilt * Math.PI) / 180)}:ow=${size.width}:oh=${size.height}`];
   if (isBlack) f.push('lutyuv=y=16:u=128:v=128');
   if (hasBars) f.push(`pad=${scale.width}:${scale.height}:${left}:${top}:black`);
-  if (part.tilt !== 0) f.push(`rotate=a=${n((part.tilt * Math.PI) / 180)}:ow=${size.width}:oh=${size.height}`);
-  return f.join(',');
+  if (behind === null) return [...turn, ...f, ...tilt].join(',');
+  if (!isCut && !isBlack) return [...turn, ...f, behindFilter(behind, { x: left, y: top, w: inner.width, h: inner.height }, true), ...tilt].join(',');
+  // Of all of the picture, where not all of it is shown.
+  const sides = [[behind.columns, picture.width], [behind.rows, picture.height]].map(([small, side]) => Math.min(small * BEFORE_SMALL, Math.ceil(side)));
+  const all = [`scale=${sides[0]}:${sides[1]}:flags=area:out_range=tv`, ...(toSdr === null ? [] : [toSdr]), 'format=yuv420p'];
+  const front = isBlack ? { x: 0, y: 0, w: 0, h: 0 } : { x: left, y: top, w: inner.width, h: inner.height };
+  return `${[...turn, 'split[part][all]'].join(',')};[part]${f.join(',')}[frame];[all]${all.join(',')}[picture];[frame][picture]${[behindFilter(behind, front, false), ...tilt].join(',')}`;
+}
+
+const quartersOf = (stream, edit) => ((turns[stream.rotation] ? stream.rotation / 90 : 0) + edit.rotate) % 4;
+
+/** What says where in the turned and flipped picture a point is, changed so that it says where in the decoded one. */
+function unturned([ax, bx, cx, ay, by, cy], edit, quarters) {
+  if (edit.flip) [ax, bx, cx] = [-ax, -bx, 1 - cx];
+  for (let i = 0; i < quarters; i++) [ax, bx, cx, ay, by, cy] = [ay, by, cy, -ax, -bx, 1 - cx];
+  return { ax, bx, cx, ay, by, cy };
 }
 
 /**
@@ -388,7 +442,7 @@ export function shapeFilters(stream, edit, part, size, scaler = 'bicubic') {
  * ay * x + by * y + cy]`, 0..1 as well, and black beyond that. It cuts at the whole pixels at which the `crop` filter does.
  */
 export function placeOf(stream, edit, part, size, { width, height }) {
-  const quarters = ((turns[stream.rotation] ? stream.rotation / 90 : 0) + edit.rotate) % 4;
+  const quarters = quartersOf(stream, edit);
   const [w, h] = quarters % 2 === 0 ? [width, height] : [height, width]; // as it is turned
   const shown = layoutOf(stream, edit, part, size);
   if (shown.isBlack) return { ax: 0, bx: 0, cx: -1, ay: 0, by: 0, cy: -1 };
@@ -403,14 +457,28 @@ export function placeOf(stream, edit, part, size, { width, height }) {
   const tilt = (part.tilt * Math.PI) / 180;
   const [cos, sin] = [Math.cos(tilt), Math.sin(tilt)];
   const { scale, inner, left, top } = shown;
-  let [ax, bx] = [(cos * size.width * cw) / inner.width / w, (sin * size.height * cw) / inner.width / w];
-  let [ay, by] = [(-sin * size.width * ch) / inner.height / h, (cos * size.height * ch) / inner.height / h];
+  const [ax, bx] = [(cos * size.width * cw) / inner.width / w, (sin * size.height * cw) / inner.width / w];
+  const [ay, by] = [(-sin * size.width * ch) / inner.height / h, (cos * size.height * ch) / inner.height / h];
   // The middle of the one is that of the other.
-  let cx = (x + ((scale.width / 2 - left) * cw) / inner.width) / w - (ax + bx) / 2;
-  let cy = (y + ((scale.height / 2 - top) * ch) / inner.height) / h - (ay + by) / 2;
-  if (edit.flip) [ax, bx, cx] = [-ax, -bx, 1 - cx];
-  for (let i = 0; i < quarters; i++) [ax, bx, cx, ay, by, cy] = [ay, by, cy, -ax, -bx, 1 - cx];
-  return { ax, bx, cx, ay, by, cy };
+  const cx = (x + ((scale.width / 2 - left) * cw) / inner.width) / w - (ax + bx) / 2;
+  const cy = (y + ((scale.height / 2 - top) * ch) / inner.height) / h - (ay + by) / 2;
+  return unturned([ax, bx, cx, ay, by, cy], edit, quarters);
+}
+
+/**
+ * For the card too, what lies behind the picture, or null where nothing does: `columns` and `rows` of the small picture it is
+ * made of, which lies as the decoded one does, and `place`, where in that each point of the result is, as `placeOf` says it.
+ */
+export function placeBehind(stream, edit, part, size) {
+  const { behind } = layoutOf(stream, edit, part, size);
+  if (behind === null) return null;
+  const { columns, rows, x, y, w, h, across, down, aspect } = behind;
+  const tilt = (part.tilt * Math.PI) / 180;
+  const [cos, sin] = [Math.cos(tilt), Math.sin(tilt)];
+  const [ax, bx, ay, by] = [cos * across, (sin * down) / aspect, -sin * across * aspect, cos * down];
+  const quarters = quartersOf(stream, edit);
+  const place = unturned([ax, bx, x + w / 2 - (ax + bx) / 2, ay, by, y + h / 2 - (ay + by) / 2], edit, quarters);
+  return quarters % 2 === 0 ? { columns, rows, place } : { columns: rows, rows: columns, place };
 }
 
 /**

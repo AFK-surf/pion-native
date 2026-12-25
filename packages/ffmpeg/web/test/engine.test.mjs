@@ -3753,6 +3753,128 @@ test('joined files are drawn on the graphics card as FFmpeg makes them, with the
   assert.ok(r.played > 3 && player.drawn >= r.played, `${r.played} of ${player.drawn}`);
 });
 
+test('a blurred picture lies behind one of another shape, the same on the graphics card, while it plays and in an export', async () => {
+  await drawableFiles();
+  await browserFile();
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=720x576:r=25:d=1', '-vf', 'scale=out_color_matrix=smpte170m:out_range=tv,format=yuv420p,setparams=color_primaries=bt470bg:color_trc=bt709:colorspace=bt470bg', '-c:v', 'ffv1', join(dir, 'pal.mkv'));
+  await exported('pal.mkv', 'pal.mp4', {});
+  // Its colours are all within RGB: others are cut off there before they are blurred on the card, and after that by FFmpeg.
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=1', '-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p', '-colorspace', 'bt709', '-color_range', 'tv', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'hd-mpeg4.mp4'));
+  await exported('hd-mpeg4.mp4', 'hd.mp4', {});
+  const names = ['h264.mp4', 'tall60-h264.mp4', 'hd.mp4', 'pal.mp4', 'hlg.webm'];
+  const [lying, standing] = [{ width: 640, height: 360, fps: 25 }, { width: 360, height: 640, fps: 25 }];
+  const cases = [
+    [lying, 2], [standing, 1], [standing, 3], [standing, 4], [standing, 5], [lying, 2, {}, { rotate: 1, flip: true }], [standing, 1, {}, { rotate: 3 }], [standing, 1, { zoom: 1.5, center: { x: 0.3, y: 0.5 } }],
+    [lying, 2, { tilt: 10 }], [standing, 3, { tilt: -10, zoom: 1.2 }], [standing, 3, { look: 'film', saturation: 1.5 }], [standing, 3, { zoom: 4, center: { x: 0.4, y: 0 } }],
+  ].map(([canvas, file, own, more]) => ({ canvas, parts: [{ file, startUs: 0, endUs: 0.8 * S, fit: 'blur', ...own }], ...more }));
+  const r = await runWithCard(async (names, cases) => {
+    const read = async (picture) => new Uint8Array(await pixels(picture).arrayBuffer());
+    const all = [];
+    const reels = [];
+    const engines = ['card', 'ffmpeg', 'card', 'ffmpeg'].map((draw) => faulty({ draw }));
+    const isHdr = (file) => names[file - 1] === 'hlg.webm';
+    for (const [n, engine] of engines.entries()) {
+      if (n > 1) engine.fail('screen', { fault: 'surface' }); // or HDR is not drawn on the card
+      const files = {};
+      for (const [i, name] of names.entries()) if (isHdr(i + 1) === n > 1) files[i + 1] = await engine.open(await bytes(name));
+      reels.push(engine.join(files));
+    }
+    const at = 0.4e6;
+    for (const edit of cases) {
+      const with_ = (more) => ({ ...edit, parts: edit.parts.map((part) => ({ ...part, ...more })) });
+      const seen = [];
+      const [onCard, byFfmpeg] = isHdr(edit.parts[0].file) ? reels.slice(2) : reels;
+      for (const [reel, one] of [[onCard, edit], [byFfmpeg, edit], [onCard, with_({ fit: 'whole' })], [byFfmpeg, with_({ fit: 'whole' })], [byFfmpeg, with_({ fit: 'whole', look: 'none', saturation: 1 })]]) seen.push(await read(await reel.frame(at, { edit: one })));
+      const [card, ff, cardWhole, ffWhole, bars] = seen;
+      const sums = { behind: 0, light: 0, card: 0, ff: 0, ways: 0, rim: 0 };
+      let [inside, beside, worst, rim] = [0, 0, 0, 0];
+      const width = edit.rotate % 2 ? edit.canvas.height : edit.canvas.width;
+      const isBlack = (i) => Math.max(bars[i], bars[i + 1], bars[i + 2]) < 3;
+      for (let i = 0; i < card.length; i += 4) {
+        const isBar = isBlack(i);
+        // Where the two meet, the browser takes the colours of both for each.
+        if ([-2, 2, -2 * width, 2 * width].some((by) => i + by * 4 >= 0 && i + by * 4 < card.length && isBlack(i + by * 4) !== isBar)) {
+          rim++;
+          const [one, other] = [card, ff].map((from) => Math.max(from[i], from[i + 1], from[i + 2]));
+          if (Math.min(one, other) < 8 && Math.max(one, other) > 40) sums.rim++;
+          continue;
+        }
+        isBar ? beside++ : inside++;
+        for (let c = i; c < i + 3; c++) {
+          if (isBar) {
+            sums.behind += Math.abs(card[c] - ff[c]) / 3;
+            sums.light += ff[c] / 3;
+            worst = Math.max(worst, Math.abs(card[c] - ff[c]));
+          } else {
+            sums.ways += Math.abs(cardWhole[c] - ffWhole[c]) / 3;
+            sums.card += Math.abs(card[c] - cardWhole[c]) / 3;
+            sums.ff += Math.abs(ff[c] - ffWhole[c]) / 3;
+          }
+        }
+      }
+      all.push({ share: beside / (card.length / 4), behind: sums.behind / beside, worst, light: sums.light / beside, rim: rim && sums.rim / rim, ways: inside && sums.ways / inside, card: inside && sums.card / inside, ff: inside && sums.ff / inside });
+    }
+    const off = (a, b) => a.reduce((sum, v, i) => sum + Math.abs(v - b[i]), 0) / a.length * (4 / 3);
+    const moving = [];
+    for (const edit of [cases[0], cases[1], cases[10]]) {
+      let [played, us] = [null, 0];
+      // Which pictures a slow machine leaves out, nobody knows.
+      await reels[0].play(edit, { onPicture: (picture, now) => {
+        if (played !== null || now < at / 2) return picture.close();
+        [played, us] = [read(picture).finally(() => picture.close()), now];
+      } }).done;
+      const still = await read(await reels[0].frame(us, { edit }));
+      const { file, copied } = await reels[0].export(edit, { videoBitRate: 8e6 });
+      moving.push({ played: played && off(await played, still), exported: off(await read(await (await engines[0].open(file)).frame(us)), still), copied });
+    }
+    const counts = [await engines[0].counts('screen'), await engines[1].counts('screen')];
+    engines.forEach((engine) => engine.close());
+    return { all, moving, counts };
+  }, names, cases);
+  for (const [i, { share, behind, worst, light, rim, ways, card, ff }] of r.all.entries()) {
+    const what = `${JSON.stringify(cases[i])}: ${JSON.stringify(r.all[i])}`;
+    assert.ok(share > 0.2 && light > 40, what);
+    // HDR is not quite the same on both ways to begin with.
+    assert.ok(behind < (cases[i].parts[0].file === 5 ? Math.max(2, ways) : 2) && worst < 12, what);
+    assert.ok(rim < 0.02, what); // nothing black is left between them
+    assert.ok(card < 0.5 && ff < 0.5, what); // the picture itself is where it is with bars
+  }
+  assert.deepEqual([r.counts[0].copied, r.counts[1].drawn], [0, 0]);
+  for (const { played, exported, copied } of r.moving) assert.ok(played !== null && played < 2 && exported < 4 && !copied, JSON.stringify(r.moving));
+});
+
+test('what lies behind comes from FFmpeg where the card has no room for it, and of a picture that is as thin as a line', async () => {
+  await drawableFiles();
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=3840x16:r=25:d=0.4', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'thin.mp4'));
+  const r = await runWithCard(async (names) => {
+    const read = async (picture) => new Uint8Array(await pixels(picture).arrayBuffer());
+    const engines = ['card', 'ffmpeg'].map((draw) => faulty({ draw }));
+    const reels = await Promise.all(engines.map(async (engine) => engine.join(Object.fromEntries(await Promise.all(names.map(async (name, i) => [i + 1, await engine.open(await bytes(name))]))))));
+    const of = (file, size = { width: 360, height: 640 }) => ({ edit: { canvas: { ...size, fps: 25 }, parts: [{ file, startUs: 0, endUs: 0.2e6, fit: 'blur' }] } });
+    engines[0].fail('screen', { fault: 'no-room' });
+    const [full, wanted] = [await read(await reels[0].frame(0, of(1))), await read(await reels[1].frame(0, of(1)))];
+    const { copied } = await engines[0].counts('screen');
+    const thin = await read(await reels[1].frame(0, of(2, { width: 640, height: 640 })));
+    engines.forEach((engine) => engine.close());
+    const light = thin.reduce((sum, v, i) => sum + (i % 4 === 3 ? 0 : v), 0) / (thin.length * 0.75);
+    return { isSame: full.length === wanted.length && full.every((v, i) => v === wanted[i]), copied, light };
+  }, ['h264.mp4', 'thin.mp4']);
+  assert.ok(r.isSame && r.copied > 0 && r.light > 40, JSON.stringify(r));
+});
+
+test('what lies behind is the picture under a Gaussian, in a size that covers all, with four fifths of its light', async () => {
+  await tallFile();
+  // FFmpeg's own filter for it, which the engine does without.
+  const dark = (black) => `(val-${black})*0.8+${black}.5`;
+  const { stdout: wanted } = await ffmpeg('-i', join(dir, 'tall.mp4'), '-frames:v', '1', '-vf', `scale=1706:960,format=yuv444p,gblur=sigma=${0.04 * 960}:steps=6,crop=540:960,lutyuv=y=${dark(16)}:u=${dark(128)}:v=${dark(128)}`, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-');
+  const made = await exportedReel(['tall.mp4'], 'behind.mp4', { canvas: { width: 540, height: 960, fps: 25 }, parts: [{ file: 1, startUs: 0, endUs: 0.2 * S, fit: 'blur' }] }, { videoBitRate: 40e6 });
+  const { stdout: is } = await ffmpeg('-i', made.path, '-frames:v', '1', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-');
+  assert.equal(is.length, (540 * 960 * 3) / 2);
+  const off = [];
+  for (let y = 0; y < 960; y++) if (y < 320 || y > 640) for (let x = 0; x < 540; x++) off.push(Math.abs(is[y * 540 + x] - wanted[y * 540 + x]));
+  assert.ok(off.reduce((sum, v) => sum + v, 0) / off.length < 1.5 && off.reduce((most, v) => Math.max(most, v)) < 10, `${off.reduce((sum, v) => sum + v, 0) / off.length}, ${off.reduce((most, v) => Math.max(most, v))}`);
+});
+
 test('one colour stays the same one in joined files, whichever matrix each of them has', async () => {
   const colour = [200, 60, 40]; // which is another one when BT.601 is taken for BT.709, by up to 20
   for (const [name, size, matrix] of [['small', '640x360', 'smpte170m'], ['big', '1280x720', 'bt709']]) {

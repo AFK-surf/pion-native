@@ -85,6 +85,23 @@ if (typeof WebGL2RenderingContext !== 'undefined') {
   };
 }
 
+// `no-room`: the graphics card has no memory for a picture that it is to draw into, which has nothing in it then.
+if (typeof WebGL2RenderingContext !== 'undefined') {
+  const { texImage2D, getError } = WebGL2RenderingContext.prototype;
+  let isFull = false;
+  Object.assign(WebGL2RenderingContext.prototype, {
+    texImage2D(...args) {
+      if (args[2] === this.RGBA8 && args[8] === null && take('no-room')) isFull = true;
+      else texImage2D.apply(this, args);
+    },
+    getError() {
+      const error = isFull ? this.OUT_OF_MEMORY : getError.call(this);
+      isFull = false;
+      return error;
+    },
+  });
+}
+
 // `slow-card`: it takes `ms` for each picture.
 if (typeof WebGL2RenderingContext !== 'undefined') {
   const { drawArrays, fenceSync, getSyncParameter } = WebGL2RenderingContext.prototype;

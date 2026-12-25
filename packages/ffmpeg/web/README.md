@@ -126,7 +126,7 @@ closing a media ends what uses it. These belong to it; `canvas` and `fit` may be
 | --- | --- |
 | `canvas` | `{ width, height, fps }`, the size and the rate of the result in the place of the file's; `rotate`, `aspect` and `shortSide` come on top. Without it they are those of the file of the first part |
 | `file` in a part | the number of the file it is from. Without `parts` it is all files by their numbers |
-| `fit` in a part | how a picture of another shape gets in: `fill` (as without it) cuts off what is beyond, `whole` shows all of it between black bars, which are part of the picture for `zoom`, `center` and `tilt` |
+| `fit` in a part | how a picture of another shape gets in: `fill` (as without it) cuts off what is beyond, `whole` shows all of it between black bars, which are part of the picture for `zoom`, `center` and `tilt`, and `blur` is like `whole`, but with the same picture in the place of the bars, larger, out of focus and a little darker |
 
 A higher frame rate than the canvas's loses pictures and a lower one has them repeated, by time. All colours become
 BT.709, each file's by what it says itself; where FFmpeg encodes below 720 lines they are in BT.601, and marked so. The sound is stereo at 48 kHz; a part without any is silent for as long as

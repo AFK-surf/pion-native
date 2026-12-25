@@ -2,14 +2,14 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, h264SpsInfo, nextEncoder } from '../src/codecs.js';
-import { canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, fadedTo, isSeen, jobParts, LOOKS, overlayBox, picturesStay, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters } from '../src/edit.js';
+import { BEHIND, canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, fadedTo, isSeen, jobParts, LOOKS, overlayBox, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
@@ -130,6 +130,52 @@ test('a picture of another shape is cut to that of the result, or shown whole be
   const turned = complete({ canvas, rotate: 1, parts: [{ startUs: 0, endUs: S, fit: 'whole' }] }, S);
   assert.deepEqual(editedSize(canvasOf(turned, stream), turned), { width: 360, height: 640 });
   assert.match(shapeFilters(stream, turned, turned.parts[0], { width: 360, height: 640 }), /^transpose=clock,scale=360:202:.*,pad=360:640:0:218:black$/);
+});
+
+test('a blurred picture lies behind one of another shape, in the same place for the card and the filters', () => {
+  const size = { width: 1080, height: 1920 };
+  const stream = { width: 1920, height: 1080, sarNum: 1, sarDen: 1, rotation: 0 };
+  const of = (part, edit = {}, from = stream) => {
+    const all = complete({ aspect: 9 / 16, ...edit, parts: [{ startUs: 0, endUs: S, fit: 'blur', ...part }] }, S);
+    return { filters: shapeFilters(from, all, all.parts[0], size), behind: placeBehind(from, all, all.parts[0], size), all };
+  };
+  /** What the filter is told. */
+  const told = (filters) => Object.fromEntries(/behind=([^,]*)/.exec(filters)[1].split(':').map((one) => one.split('=')).map(([name, value]) => [name, Number(value)]));
+  for (const [part, edit] of [[{}], [{ zoom: 1.5 }], [{ zoom: 4, center: { x: 0.5, y: 0 } }], [{ zoom: 2.5, center: { x: 0, y: 0.8 } }]]) {
+    const { filters, behind: { columns, rows, place } } = of(part, edit);
+    assert.deepEqual([columns, rows], [36, 20]);
+    const { left, top, across, down, ...rest } = told(filters);
+    assert.deepEqual([rest.columns, rest.rows, rest.light], [36, 20, 0.8]);
+    for (const [is, wanted] of [[place.cx, left], [place.ax, across], [place.cy, top], [place.by, down]]) assert.ok(Math.abs(is - wanted) < 1e-5, `${JSON.stringify(part)}: ${is}, ${wanted}`);
+    assert.ok(place.cx >= 0 && place.cy >= 0 && place.ax + place.cx < 1.001 && place.by + place.cy < 1.001);
+  }
+  // Over the bars alone, which lie where `whole` has them, and before all of it is tilted. Of the picture in the middle, or
+  // of one of its own where not all of that is shown.
+  const bars = of({ fit: 'whole' }).filters;
+  assert.ok(of({}).filters.startsWith(`${bars},behind=x=0:y=656:w=1080:h=608:`) && bars.endsWith(',pad=1080:1920:0:656:black'), of({}).filters);
+  assert.match(of({ tilt: 10 }).filters, /behind=[^,]*,rotate=[^,]*$/);
+  assert.match(of({ zoom: 1.5 }).filters, /^split\[part\]\[all\];.*;\[frame\]\[picture\]behind=[^,]*:own=0$/);
+  assert.match(of({ zoom: 4, center: { x: 0.5, y: 0 } }).filters, /behind=x=0:y=0:w=0:h=0:/); // nothing else is seen
+  // Of what covers all, 3413 x 1920, the middle 1080 are seen.
+  const { ax, by, cx, cy } = of({}).behind.place;
+  assert.deepEqual([ax, by, cx, cy].map((v) => Number(v.toFixed(3))), [0.316, 1, 0.342, 0]);
+  // As the decoded picture lies, whichever way it is turned.
+  const turned = of({}, { rotate: 1 }, { ...stream, width: 1080, height: 1920 }).behind;
+  assert.deepEqual([turned.columns, turned.rows], [20, 36]);
+  // Never more columns or rows than the filter takes, however long and thin the picture is.
+  assert.equal(BEHIND.most, Number(/#define BEHIND_MOST (\d+)/.exec(readFileSync(new URL('../native/pion_ffmpeg_web_behind.h', import.meta.url), 'utf8'))[1]));
+  for (const [width, height, wanted] of [[3840, 16, [BEHIND.most, 20]], [16, 3840, [20, BEHIND.most]]]) {
+    const { filters, behind } = of({}, { aspect: 1 }, { ...stream, width, height });
+    assert.deepEqual([behind.columns, behind.rows, told(filters).columns, told(filters).rows], [...wanted, ...wanted]);
+  }
+  // With nothing beside the picture it is `whole` to the letter, and `whole` is not changed by it.
+  for (const edit of [{ aspect: 16 / 9 }, { aspect: null }]) {
+    assert.equal(of({}, edit).behind, null);
+    assert.equal(of({}, edit).filters, of({ fit: 'whole' }, edit).filters);
+    assert.equal(picturesStay(stream, of({}, edit).all), true);
+  }
+  assert.equal(of({ fit: 'whole' }).behind, null);
+  for (const fit of ['whole', 'blur']) assert.equal(picturesStay(stream, of({ fit }).all), false); // or the file were copied as it is
 });
 
 test('the sound of parts is only ramped where it jumps', () => {
@@ -863,8 +909,11 @@ test('picturesStay validates joined canvas dimensions and part fit', () => {
   const stream = { width: 1280, height: 720, sarNum: 1, sarDen: 1, rotation: 0 };
   assert.equal(picturesStay(() => stream, edit), true);
   assert.equal(picturesStay(() => ({ ...stream, width: 640, height: 360 }), edit), false);
-  const wholeFit = complete({ parts: [{ file: 1, startUs: 0, endUs: S, fit: 'whole' }] }, durs);
-  assert.equal(picturesStay(() => stream, wholeFit), false);
+  for (const fit of ['whole', 'blur']) { // which changes nothing where the shape is the same, and has bars, or a blurred picture, where it is not
+    const fitted = (more) => complete({ parts: [{ file: 1, startUs: 0, endUs: S, fit }], ...more }, durs);
+    assert.equal(picturesStay(() => stream, fitted({})), true);
+    assert.equal(picturesStay(() => stream, fitted({ aspect: 1 })), false);
+  }
 });
 
 test('nextEncoder walks High -> Baseline -> prefer-software -> null', async () => {

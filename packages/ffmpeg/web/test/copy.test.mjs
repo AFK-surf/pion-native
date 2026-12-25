@@ -584,10 +584,11 @@ test('pictures of a phone stay upright, and turning them is a change', async () 
 
 test('what alters a picture, and files that do not allow it', async () => {
   for (const change of [
-    { rotate: 1 }, { flip: true }, { zoom: 1.2 }, { tilt: 1 }, { aspect: 0.5 }, { fadeInUs: 1000 }, { fadeOutUs: 1000 }, { look: 'mono' }, { brightness: 0.1 },
+    { rotate: 1 }, { flip: true }, { zoom: 1.2 }, { tilt: 1 }, { aspect: 0.5 }, ...['whole', 'blur'].map((fit) => ({ aspect: 0.5, ...edit([[0, END, { fit }]]) })), { fadeInUs: 1000 }, { fadeOutUs: 1000 }, { look: 'mono' }, { brightness: 0.1 },
     { saturation: 0.9 }, edit([[0, END, { speed: 2 }]]), edit([[0, END, { contrast: 1.1 }]]), edit([[0, END, { fadeOutUs: 1 }]]),
   ]) assert.deepEqual(await plan('closed264.mp4', change), { possible: false, because: 'changed' }, JSON.stringify(change));
   assert.equal((await plan('closed264.mp4', {}, { shortSide: 32 })).because, 'changed');
+  assert.equal((await plan('closed264.mp4', edit([[0, END, { fit: 'blur' }]]))).possible, true); // of the same shape there is nothing beside it
   assert.equal((await plan('closed264.mp4', {}, { videoBitRate: 2000 })).because, 'changed');
   // With sounds under the video its own is mixed with them, which copying does not do.
   const mixed = await page.run(async () => {
@@ -906,7 +907,8 @@ test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and f
       const widePlan = await wideReel.plan(wideEdit);
       const wideExp = await wideReel.export(wideEdit, { sink: 'memory' });
       const hevcPlan = await hevcReel.plan({ parts: [{ file: 1, startUs: 0, endUs: 960_000 }, { file: 2, startUs: 0, endUs: 960_000 }] });
-      const fitPlan = await reel.plan({ parts: [{ file: 1, startUs: 0, endUs: 960_000, fit: 'whole' }, { file: 2, startUs: 0, endUs: 960_000 }] });
+      const fitPlan = await reel.plan({ parts: [{ file: 1, startUs: 0, endUs: 960_000, fit: 'whole' }, { file: 2, startUs: 0, endUs: 960_000 }], aspect: 9 / 16 });
+      const sameShapePlan = await reel.plan({ parts: [{ file: 1, startUs: 0, endUs: 960_000, fit: 'whole' }, { file: 2, startUs: 0, endUs: 960_000 }], aspect: 1 });
       const speedPlan = await reel.plan({ parts: [{ file: 1, startUs: 120_000, endUs: 960_000, speed: 2 }, { file: 2, startUs: 0, endUs: 960_000 }] });
       const lookPlan = await reel.plan({ parts: [{ file: 1, startUs: 120_000, endUs: 960_000, look: 'mono' }, { file: 2, startUs: 0, endUs: 960_000 }] });
       return {
@@ -914,7 +916,7 @@ test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and f
         bytes, state, duration: video.duration, frames: video.getVideoPlaybackQuality().totalVideoFrames,
         plan2: p2.copy, copied2: exp2.copied, fellBack2: exp2.fellBack, lengthUs2: exp2.lengthUs, bytes2,
         widePlan: widePlan.copy, wideCopied: wideExp.copied, wideFell: wideExp.fellBack,
-        hevcPlan: hevcPlan.copy, fitPlan: fitPlan.copy, speedPlan: speedPlan.copy, lookPlan: lookPlan.copy,
+        hevcPlan: hevcPlan.copy, fitPlan: fitPlan.copy, sameShape: sameShapePlan.copy.possible, speedPlan: speedPlan.copy, lookPlan: lookPlan.copy,
       };
     } finally {
       await Promise.all([reel, wideReel, hevcReel].map((r) => r.close()));
@@ -930,6 +932,7 @@ test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and f
   assert.deepEqual([res.wideCopied, res.wideFell], [false, null]);
   assert.deepEqual(res.hevcPlan, { possible: false, because: 'changed' });
   assert.deepEqual(res.fitPlan, { possible: false, because: 'changed' });
+  assert.equal(res.sameShape, true); // there are no bars then
   assert.deepEqual(res.speedPlan, { possible: false, because: 'changed' });
   assert.deepEqual(res.lookPlan, { possible: false, because: 'changed' });
 

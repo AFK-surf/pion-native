@@ -90,7 +90,7 @@ pcm_s16le pcm_s16be pcm_s24le pcm_s24be pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_
 # The second line is for MPEG program streams, which do not name the codec of their picture: FFmpeg asks these.
 DEMUXERS="mov matroska avi mpegts mpegps flv asf ogg wav mp3 aac flac amr \
 mpegvideo m4v h264 hevc"
-FILTERS="scale format setsar lutyuv setpts fps transpose hflip vflip crop pad rotate aresample asetrate aformat atempo asetpts volume fade afade"
+FILTERS="scale format setsar lutyuv setpts fps transpose hflip vflip crop pad rotate split aresample asetrate aformat atempo asetpts volume fade afade"
 PARSERS="h264 hevc vp8 vp9 av1 mpeg4video mpegvideo h263 vc1 mjpeg dnxhd aac aac_latm mpegaudio ac3 flac vorbis opus"
 
 list() { # list <kind> <names>
@@ -181,7 +181,7 @@ link() {
   emcc -std=gnu11 -O3 -Wall -Wextra -Werror $ARCH_FLAGS -ffile-prefix-map="$BUILD/=" -ffile-prefix-map="$HERE/=" -I"$PREFIX/include" -I"$HERE/../native" \
     -isystem "$BUILD/ffmpeg-$FFMPEG_VERSION" -isystem "$PREFIX/obj" \
     -Wl,--wrap=ff_sws_color_map_generate_static,--wrap=ff_sws_init_scale,--wrap=ff_sws_init_range_convert \
-    -Wl,--wrap=realloc,--wrap=posix_memalign \
+    -Wl,--wrap=realloc,--wrap=posix_memalign,--wrap=avfilter_get_by_name \
     "$HERE/native/pion_ffmpeg_web.c" \
     -L"$PREFIX/lib" -lavfilter -lavformat -lavcodec -lswresample -lswscale -lavutil -lm \
     -o "$BUILD/link-$VARIANT/ffmpeg-core.mjs" \

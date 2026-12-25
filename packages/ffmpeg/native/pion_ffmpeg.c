@@ -2529,11 +2529,21 @@ static int32_t one_at_a_time(cue_t **cues, int64_t *n) {
     return 0;
 }
 
+enum { TIMES = 256 }; // more than an encoder holds back: 16 pictures for the order, 128 in its threads
+
 typedef struct encoder {
     AVCodecContext *ctx; // NULL = no such stream
     AVStream *st;
     AVFrame *frame;
-    int64_t next_pts; // in ctx->time_base
+    AVRational clock; // what the times here count in, `ctx->time_base` but for an encoder that gets numbers
+    int64_t next_pts; // where a picture without a time goes, or the next samples
+
+    // Of pictures.
+    int64_t shown;     // how long one of the configured rate is
+    int64_t last_tick; // of the container, or of `clock` where that one is coarser: the last picture's
+    int64_t *times;    // NULL: the encoder gets the times. Else it gets numbers from 0 on, and these are their times
+    int64_t count;
+
 
     // Of sound: from the caller's samples.
     SwrContext *swr;
@@ -2572,6 +2582,7 @@ typedef struct writer {
 static void encoder_free(encoder_t *e) {
     avcodec_free_context(&e->ctx);
     av_frame_free(&e->frame);
+    free(e->times);
     swr_free(&e->swr);
     if (e->fifo != NULL) {
         av_audio_fifo_free(e->fifo);
@@ -2837,7 +2848,7 @@ static int32_t reopen_mediacodec(encoder_t *e, const AVCodec *codec, const char 
 static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *options) {
     int32_t st = open_context(e->ctx, codec, options);
     if (st == 0) {
-        e->st->time_base = e->ctx->time_base;
+        e->st->time_base = e->times != NULL ? e->clock : e->ctx->time_base;
         st = status_of(avcodec_parameters_from_context(e->st->codecpar, e->ctx));
     }
     if (st >= 0 && (e->ctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) != 0 && strstr(codec->name, "_mediacodec") != NULL) {
@@ -2878,10 +2889,69 @@ static int open_palette(writer_t *w, const AVCodecContext *c) {
     return rc < 0 ? rc : avfilter_graph_config(w->palette, NULL);
 }
 
+// The clock of an encoder whose pictures keep their times. It holds the pictures of the rate `rate` exactly and any
+// other time to 16 us or so. Finer would be of no use: MPEG-4 counts at most 65535 a second.
+static AVRational fine_clock(AVRational rate) {
+    enum { MOST = 65535 };
+    av_reduce(&rate.num, &rate.den, rate.num, rate.den, INT32_MAX);
+    return (AVRational){1, rate.num > MOST ? 60000 : MOST / rate.num * rate.num};
+}
+
+// Of an encoder with a clock finer than the rate: before 6.1, those of VP9 and AV1 take a tick for how long a
+// picture is shown.
+static void tell_ticks(AVCodecContext *c, int64_t ticks) {
+#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(60, 12, 100)
+    c->ticks_per_frame = (int)FFMIN(ticks, INT32_MAX);
+#else
+    (void)c;
+    (void)ticks; // they look at the rate
+#endif
+}
+
+// FFmpeg's own MPEG encoders take a time for the number of the picture when they spend the bits (`ratecontrol.c`):
+// by a fine clock they would soon believe to have millions to spare. H.261 to MPEG-4 also write the times into the
+// stream, some only as multiples of a few rates.
+static int counts_pictures(enum AVCodecID id) {
+    static const enum AVCodecID THOSE[] = {AV_CODEC_ID_MPEG1VIDEO, AV_CODEC_ID_MPEG2VIDEO, AV_CODEC_ID_MPEG4,
+                                           AV_CODEC_ID_MSMPEG4V2,  AV_CODEC_ID_MSMPEG4V3,  AV_CODEC_ID_WMV1,
+                                           AV_CODEC_ID_WMV2,       AV_CODEC_ID_FLV1,       AV_CODEC_ID_H261,
+                                           AV_CODEC_ID_H263,       AV_CODEC_ID_H263P,      AV_CODEC_ID_RV10,
+                                           AV_CODEC_ID_RV20,       AV_CODEC_ID_SNOW,       AV_CODEC_ID_MJPEG,
+                                           AV_CODEC_ID_AMV,        AV_CODEC_ID_SPEEDHQ};
+    for (size_t i = 0; i < sizeof(THOSE) / sizeof(THOSE[0]); i++) {
+        if (THOSE[i] == id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// One muxer writes MP4, MOV and their relatives. It has 32 bits for how long a picture stays, and past that only warns
+// and writes a wrong time.
+static int is_mov(const AVOutputFormat *format) {
+    static const char *const SAME[] = {"mp4", "mov", "ipod", "3gp", "3g2", "psp", "ismv", "f4v"};
+    for (size_t i = 0; i < sizeof(SAME) / sizeof(SAME[0]); i++) {
+        if (strcmp(format->name, SAME[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether a container shows each picture at a time of its own. That muxer says so in some versions only (not in 5.1
+// and 6.1), and then only of MP4 and MOV.
+static int keeps_times(const AVOutputFormat *format) {
+    return is_mov(format) || (format->flags & AVFMT_VARIABLE_FPS) != 0;
+}
+
 static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, const char *pixel_format,
                           const char *options) {
     const AVCodec *codec = NULL;
     encoder_t *e = &w->video;
+    int variable = cfg[PION_FFMPEG_WCFG_VARIABLE] != 0;
+    if (variable && !keeps_times(w->fmt->oformat)) {
+        return PION_FFMPEG_E_CONTAINER; // AVI, for one, would fill every tick with an empty picture
+    }
     int32_t st = new_encoder(w, e, AVMEDIA_TYPE_VIDEO, name, w->fmt->oformat->video_codec, &codec);
     if (st != 0) {
         return st;
@@ -2912,6 +2982,18 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     }
     c->framerate = (AVRational){(int)cfg[PION_FFMPEG_WCFG_FPS_NUM], (int)cfg[PION_FFMPEG_WCFG_FPS_DEN]};
     c->time_base = av_inv_q(c->framerate);
+    e->clock = variable ? fine_clock(c->framerate) : c->time_base;
+    e->last_tick = -1;
+    e->shown = variable ? FFMAX(av_rescale_q(1, c->time_base, e->clock), 1) : 1;
+    if (variable && counts_pictures(codec->id)) {
+        e->times = calloc(TIMES, sizeof(*e->times));
+        if (e->times == NULL) {
+            return PION_FFMPEG_E_NOMEM;
+        }
+    } else if (variable) {
+        c->time_base = e->clock;
+        tell_ticks(c, e->shown);
+    }
     c->sample_aspect_ratio = (AVRational){1, 1};
     c->thread_count = (int)cfg[PION_FFMPEG_WCFG_THREADS];
     if (cfg[PION_FFMPEG_WCFG_VBITRATE] > 0) {
@@ -2937,7 +3019,9 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     if (st != 0) {
         return st;
     }
-    e->st->avg_frame_rate = c->framerate;
+    if (!variable) {
+        e->st->avg_frame_rate = c->framerate;
+    }
     if (palette) {
         format = plain = AV_PIX_FMT_RGBA; // the graph does the rest
         int made = open_palette(w, c);
@@ -2979,7 +3063,7 @@ static int32_t open_audio(writer_t *w, encoder_t *e, const int64_t *cfg, int thr
     e->in_channels = (int)cfg[PION_FFMPEG_ACFG_CHANNELS];
     c->sample_rate = pick_rate(c, codec, e->in_rate);
     c->sample_fmt = pick_sample_format(c, codec);
-    c->time_base = (AVRational){1, c->sample_rate};
+    c->time_base = e->clock = (AVRational){1, c->sample_rate};
     c->thread_count = threads;
     av_channel_layout_default(&c->ch_layout, e->in_channels);
     if (cfg[PION_FFMPEG_ACFG_BITRATE] > 0) {
@@ -3003,7 +3087,7 @@ static int32_t check_writer_cfg(const int64_t *cfg) {
     if (cfg == NULL || cfg[PION_FFMPEG_WCFG_THREADS] < 0 || cfg[PION_FFMPEG_WCFG_THREADS] > 1024 ||
         cfg[PION_FFMPEG_WCFG_TRACKS] < 0 || cfg[PION_FFMPEG_WCFG_SUBTITLES] < 0 ||
         (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_TRACKS] == 0 && cfg[PION_FFMPEG_WCFG_SUBTITLES] == 0) ||
-        cfg[PION_FFMPEG_WCFG_VTAGS] < 0) {
+        cfg[PION_FFMPEG_WCFG_VTAGS] < 0 || (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_VARIABLE] != 0)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     if (cfg[PION_FFMPEG_WCFG_TRACKS] > PION_FFMPEG_MAX_TRACKS ||
@@ -3592,6 +3676,11 @@ int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *
     return h;
 }
 
+// The time of picture `n`. An encoder that changes the order starts to decode before the first one.
+static int64_t time_of(const encoder_t *e, int64_t n) {
+    return n == AV_NOPTS_VALUE ? n : n < 0 ? e->times[0] + n * e->shown : e->times[n % TIMES];
+}
+
 // Sends `frame` (NULL: the end) and writes every packet that comes out.
 static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
     int rc = avcodec_send_frame(e->ctx, frame);
@@ -3603,11 +3692,21 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
         if (rc < 0) {
             break;
         }
+        if (e->times != NULL) {
+            w->pkt->pts = time_of(e, w->pkt->pts);
+            w->pkt->dts = time_of(e, w->pkt->dts);
+            w->pkt->duration = 0;
+        }
         if (w->pkt->duration == 0 && e == &w->video) {
-            w->pkt->duration = 1; // else the last picture lasts no time
+            w->pkt->duration = e->shown; // else the last picture lasts no time
         }
         w->pkt->stream_index = e->st->index;
-        av_packet_rescale_ts(w->pkt, e->ctx->time_base, e->st->time_base);
+        av_packet_rescale_ts(w->pkt, e->clock, e->st->time_base);
+        if (e == &w->video && is_mov(w->fmt->oformat) && w->pkt->pts != AV_NOPTS_VALUE &&
+            w->pkt->dts != AV_NOPTS_VALUE && w->pkt->pts - w->pkt->dts > INT32_MAX) {
+            av_packet_unref(w->pkt); // decoded so long before it is shown: pictures out of order, hours apart
+            return PION_FFMPEG_E_CONTAINER;
+        }
         rc = write_cues(w, near_us(w->pkt->dts, e->st->time_base));
         if (rc < 0) {
             av_packet_unref(w->pkt);
@@ -3655,16 +3754,37 @@ static int32_t write_video(writer_t *w, const uint8_t *rgba, int64_t len, int64_
     if (rgba == NULL || len != (int64_t)e->ctx->width * e->ctx->height * 4 || pts_us > FAR_US) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    int64_t pts = pts_us < 0 ? e->next_pts : av_rescale_q(pts_us, US, e->ctx->time_base);
-    if (pts < e->next_pts) {
-        return 0;
+    int64_t pts = pts_us < 0 ? e->next_pts : av_rescale_q(pts_us, US, e->clock);
+    // Two pictures at one time are none that a container takes, and MKV counts milliseconds.
+    int64_t tick = pts;
+    if (e->shown > 1) { // a variable rate
+        tick = FFMIN(pts, av_rescale_q(pts, e->clock, e->st->time_base));
+    }
+    if (tick <= e->last_tick) {
+        if (pts_us >= 0) {
+            return 0;
+        }
+        // One frame of the rate is less than the container can tell apart: the next time that it can.
+        tick = e->last_tick + 1;
+        pts = FFMAX(tick, av_rescale_q_rnd(tick, e->st->time_base, e->clock, AV_ROUND_UP));
+    }
+    if (e->shown > 1 && e->last_tick >= 0 && is_mov(w->fmt->oformat)) {
+        int64_t stays = av_rescale_q(pts - (e->next_pts - e->shown), e->clock, e->st->time_base); // the last one
+        if (stays < 0 || stays >= INT32_MAX) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
     }
     int rc = convert_picture(w, rgba);
     if (rc < 0) {
         return status_of(rc);
     }
     e->frame->pts = pts;
-    e->next_pts = pts + 1;
+    if (e->times != NULL) {
+        e->times[e->count % TIMES] = pts;
+        e->frame->pts = e->count++;
+    }
+    e->next_pts = pts + e->shown;
+    e->last_tick = tick;
     if (w->palette != NULL) {
         rc = encode_indexed(w, e->frame);
     } else if (w->surface == NULL) {

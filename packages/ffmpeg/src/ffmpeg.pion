@@ -882,6 +882,11 @@ pub struct VideoConfig {
   /// Frames per second as a fraction (30000 / 1001 for 29.97).
   pub fps_num : Int
   pub fps_den : Int
+  /// Pictures keep the times given to `write_video_at`, to 16 us or what the container counts in (a millisecond in
+  /// Matroska), instead of going to the nearest frame of the rate. That one still says how long the last picture is
+  /// shown and how many to expect for `bit_rate`: give the usual one. MP4, MOV, Matroska, WebM, MPEG-TS, FLV and GIF
+  /// can do it, `COPY_CONTAINER` for others, such as AVI.
+  pub variable_rate : Bool
   /// Encoder name (`libx264`, `h264_videotoolbox`). Empty: the container's usual one.
   pub encoder : String
   /// `yuv420p` and the like. Empty: 4:2:0 where the encoder has it, else its first one.
@@ -909,7 +914,7 @@ pub struct AudioConfig {
 }
 
 pub fn video_config(width : Int, height : Int, fps : Int) -> VideoConfig {
-  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, encoder: "", pixel_format: "", bit_rate: 0L, options: [], tags: [] }
+  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixel_format: "", bit_rate: 0L, options: [], tags: [] }
 }
 
 pub fn audio_config(sample_rate : Int, channels : Int) -> AudioConfig {
@@ -1133,6 +1138,7 @@ fn start_writer(file : Option[String], config : WriterConfig) -> Result[Writer, 
     v.tags.length().to_int64(),
     config.audio.length().to_int64(),
     config.subtitles.length().to_int64(),
+    flag(v.variable_rate),
   ]
   if !push_tags(names, v.tags) {
     return Err(FfmpegError::BadArg)
@@ -1197,7 +1203,9 @@ fn start_writer(file : Option[String], config : WriterConfig) -> Result[Writer, 
   }
 }
 
-/// Encodes the next picture (`width * height * 4` bytes, rows top-down) one frame after the last.
+/// Encodes the next picture (`width * height * 4` bytes, rows top-down) one frame after the last. With
+/// `VideoConfig.variable_rate` and more frames a second than the container can tell apart (100 in a GIF), it comes at
+/// the next time that the container has.
 pub fn Writer::write_video(self : Writer, rgba : Bytes) -> Result[Unit, FfmpegError] {
   let rc = unsafe { pion_ffmpeg_writer_video(self.handle, bytes_data_ptr(rgba), rgba.length().to_int64(), -1L) }
   let _ = rgba.length()
@@ -1205,7 +1213,9 @@ pub fn Writer::write_video(self : Writer, rgba : Bytes) -> Result[Unit, FfmpegEr
 }
 
 /// Encodes a picture shown from `pts_us` on, at the nearest frame of the configured rate. Returns
-/// `false`, and drops it, when that frame is already written.
+/// `false`, and drops it, when that frame is already written. With `VideoConfig.variable_rate` it stays at its time, and
+/// is dropped when the one before has the same or a later one. MP4 and MOV hold no picture for longer than about nine
+/// hours: `BadArg`, and the writer goes on. GIF shows one for at most 655 s, whatever comes after.
 pub fn Writer::write_video_at(self : Writer, rgba : Bytes, pts_us : Int64) -> Result[Bool, FfmpegError] {
   if pts_us < 0L {
     return Err(FfmpegError::BadArg)

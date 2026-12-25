@@ -203,6 +203,33 @@ test "mp4: probe, exact seek, scaling, resampling" {
   clean(dir, ["b.mp4"])
 }
 
+test "pictures that keep their times" {
+  let dir = tmp_dir()
+  let path = dir + "/v.mp4"
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4", bit_rate: 2000000L, variable_rate: true }
+  let times = [0L, 13000L, 100000L, 101000L, 2000000L]
+  let w = ok_or_panic(Writer::create(path, Some(video), None), "create")
+  for i in 0..<times.length() {
+    expect(ok_or_panic(w.write_video_at(grey(i), times[i]), "write_video_at"), "kept")
+  }
+  expect(!ok_or_panic(w.write_video_at(grey(9), 2000000L), "the same time"), "one picture at a time")
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close writer")
+  let r = ok_or_panic(Reader::open(path, read_options()), "open")
+  for i in 0..<times.length() {
+    match ok_or_panic(r.read_frame(), "read") {
+      Some(Video(f)) => {
+        let off = f.pts_us - times[i]
+        expect(off >= -16L && off <= 16L && is_grey(f.rgba, i, 8), "picture \{i} at \{f.pts_us}")
+      }
+      _ => panic("no picture \{i}")
+    }
+  }
+  ok_or_panic(r.close(), "close reader")
+  expect_err(Writer::create(dir + "/v.avi", Some(video), None), FfmpegError::Other(COPY_CONTAINER), "AVI")
+  clean(dir, ["v.mp4"])
+}
+
 test "transcode, and explicit times" {
   let dir = tmp_dir()
   let from = dir + "/c.mp4"

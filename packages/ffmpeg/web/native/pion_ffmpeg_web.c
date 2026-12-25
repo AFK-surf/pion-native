@@ -88,9 +88,59 @@ int32_t pion_ffmpeg_web_ran_out(void) {
     return before;
 }
 
+// How bright HDR is shown, 0 to 1 for light in cd/m2, as browsers show it on a plain screen: up to SDR's white at one
+// scale, that white at `HALF_WHITE` of full, and what is brighter by its logarithm above, up to HDR's peak. swscale's own
+// tone curve leaves nothing above SDR's white, so that skies and lamps come out as one flat white, and a picture that
+// FFmpeg made would be far brighter than the next one, which the browser gave.
+#define HALF_WHITE 0.4975
+static double hdr_shown(double light) {
+    if (light <= SDR_WHITE) {
+        return light / SDR_WHITE * HALF_WHITE;
+    }
+    return HALF_WHITE + (1 - HALF_WHITE) * log(FFMIN(light, HDR_PEAK) / SDR_WHITE) / log(HDR_PEAK / SDR_WHITE);
+}
+
+// swscale's table for a film in PQ or HLG: from the signal, `size` steps for each of blue, green and red, to sRGB.
+static void fill_hdr_table(v3u16_t *lut, int size, const SwsColor *src) {
+    tone_t t = {.transfer = src->trc, .primaries = src->prim, .peak = HDR_PEAK};
+    fill_tone(&t); // for its matrix
+    int hlg = src->trc == AVCOL_TRC_ARIB_STD_B67;
+    for (int i = 0; i < size * size * size; i++) {
+        int at[3] = {i % size, i / size % size, i / size / size};
+        double c[3], shown[3];
+        for (int k = 0; k < 3; k++) {
+            double signal = (double)at[k] / (size - 1);
+            c[k] = hlg ? hlg_light(signal) * HDR_PEAK : pq_light(signal);
+        }
+        if (hlg) { // from the light of the scene to that of a display (BT.2100)
+            double gain = pow((0.2627 * c[0] + 0.6780 * c[1] + 0.0593 * c[2]) / HDR_PEAK, 0.2);
+            for (int k = 0; k < 3; k++) {
+                c[k] *= gain;
+            }
+        }
+        // One gain for the three, by the brightest of them, so that no colour turns into another.
+        double most = FFMAX3(c[0], c[1], c[2]), gain = most > 0 ? hdr_shown(most) / most : 0;
+        for (int k = 0; k < 3; k++) {
+            const float *m = t.to_709 + 3 * k;
+            shown[k] = (m[0] * c[0] + m[1] * c[1] + m[2] * c[2]) * gain;
+        }
+        // More colourful than BT.709 goes: paler, as far as it must.
+        double y = 0.2126 * shown[0] + 0.7152 * shown[1] + 0.0722 * shown[2];
+        double lo = FFMIN3(shown[0], shown[1], shown[2]), hi = FFMAX3(shown[0], shown[1], shown[2]);
+        double keep = lo < 0 ? y / (y - lo) : 1;
+        keep = hi > 1 ? FFMIN(keep, (1 - y) / (hi - y)) : keep;
+        uint16_t out[3];
+        for (int k = 0; k < 3; k++) {
+            double x = av_clipd(y + keep * (shown[k] - y), 0, 1);
+            out[k] = (uint16_t)lround(65535 * (x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055));
+        }
+        lut[i] = (v3u16_t){out[0], out[1], out[2]};
+    }
+}
+
 // The table with which swscale turns HDR into plain colours takes far longer to make than a picture, and it makes
 // one for each graph, so for each picture that is shown. The linker has it ask here (`--wrap`), where the last one
-// is kept. There is one thread, so no lock.
+// is kept, and where HDR gets the table above. There is one thread, so no lock.
 int __real_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsColorMap *map);
 int __wrap_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsColorMap *map);
 
@@ -103,7 +153,12 @@ int __wrap_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsCol
         memcpy(lut, kept, bytes);
         return 0;
     }
-    int rc = __real_ff_sws_color_map_generate_static(lut, size, map);
+    int rc = 0;
+    if (map->src.trc == AVCOL_TRC_SMPTE2084 || map->src.trc == AVCOL_TRC_ARIB_STD_B67) {
+        fill_hdr_table(lut, size, &map->src);
+    } else {
+        rc = __real_ff_sws_color_map_generate_static(lut, size, map);
+    }
     if (rc >= 0) {
         av_free(kept);
         int before = g_ran_out;

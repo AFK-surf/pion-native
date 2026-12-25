@@ -216,8 +216,10 @@ static uint8_t *slurp(const char *path, int64_t *len) {
     return data;
 }
 
-// The pictures of `from` with another display matrix (NULL: none) and pixels of `wide` to 1.
-static void lay_out(const char *from, const char *to, enum AVPacketSideDataType type, const void *side, size_t size, int wide) {
+static const AVRational SQUARE = {1, 1};
+
+// The pictures of `from` with another display matrix (NULL: none) and pixels of the shape `sar`.
+static void lay_out(const char *from, const char *to, enum AVPacketSideDataType type, const void *side, size_t size, AVRational sar) {
     AVFormatContext *in = NULL, *out = NULL;
     AVPacket *pkt = av_packet_alloc();
     CHECK(pkt != NULL);
@@ -227,7 +229,7 @@ static void lay_out(const char *from, const char *to, enum AVPacketSideDataType 
     CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[0]->codecpar) >= 0);
     st->codecpar->codec_tag = 0;
     st->time_base = in->streams[0]->time_base;
-    st->sample_aspect_ratio = st->codecpar->sample_aspect_ratio = (AVRational){wide, 1};
+    st->sample_aspect_ratio = st->codecpar->sample_aspect_ratio = sar;
     if (side != NULL) {
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 31, 0)
         AVPacketSideData *sd = av_packet_side_data_new(&st->codecpar->coded_side_data, &st->codecpar->nb_coded_side_data,
@@ -256,8 +258,8 @@ static void lay_out(const char *from, const char *to, enum AVPacketSideDataType 
     av_packet_free(&pkt);
 }
 
-static void lay(const char *from, const char *to, const int32_t *matrix, int wide) {
-    lay_out(from, to, AV_PKT_DATA_DISPLAYMATRIX, matrix, 9 * sizeof(*matrix), wide);
+static void lay(const char *from, const char *to, const int32_t *matrix, AVRational sar) {
+    lay_out(from, to, AV_PKT_DATA_DISPLAYMATRIX, matrix, 9 * sizeof(*matrix), sar);
 }
 
 // The third picture of `path`, scaled to `width` unless that is 0, and what the reader says of its stream.
@@ -278,29 +280,43 @@ static uint8_t *third(const char *path, int upright, int width, int64_t *info, i
 // Pictures come as they are stored, and with `upright` as they are shown: by all eight ways to lay one down.
 static int near(int a, int b, int by) { return abs(a - b) <= by; }
 
-// Shown so wide that no picture may be: as wide as it is stored, and lower. And a shape that cannot be.
-static void test_wide_pixels(const char *path) {
-    int64_t info[9], stream[15];
-    enum { LONG = 4096, FLAT = 64 };
-    static uint8_t flat[LONG * FLAT * 4];
+// The size of upright pictures whose pixels are not square, lying straight and on their side. The web's tests hold
+// `uprightSize` against the same rows (`SHAPES` in web/test/engine.test.mjs): change both.
+static void test_shapes(const char *path) {
+    static const struct {
+        int w, h, num, den, shown_w, shown_h;
+    } rows[] = {
+        {64, 48, 1, 1, 64, 48},        {64, 48, 2, 1, 128, 48},        {64, 48, 11, 10, 70, 48},
+        {64, 48, 1, 2, 64, 96},        {64, 48, 10, 11, 64, 53},       {64, 48, 8, 9, 64, 54},
+        {4096, 64, 4, 1, 16384, 64},   {4096, 64, 32, 1, 4096, 2}, // too wide, so lower
+        {64, 4096, 1, 4, 64, 16384},   {64, 4096, 1, 32, 2, 4096}, // too high, so narrower
+        {4096, 64, 1000, 1, 4096, 64}, {64, 4096, 1, 1000, 64, 4096}, // no shape at all
+    };
+    static uint8_t flat[4096 * 64 * 4];
     char strip[512];
-    const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, LONG, FLAT, FPS, 1, 0, 1};
-    int64_t w = writer(at(strip, "strip.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0"), cfg);
-    CHECK(w > 0);
-    for (int i = 0; i < 3; i++) {
-        EQ(pion_ffmpeg_writer_video(w, flat, sizeof(flat), -1), 1);
-    }
-    EQ(pion_ffmpeg_writer_finish(w), 0);
-    EQ(pion_ffmpeg_writer_close(w), 0);
-    for (int k = 0; k < 3; k++) {
-        lay(strip, path, NULL, k == 0 ? 4 : k == 1 ? 32 : 1000);
-        uint8_t *shown = third(path, 1, 0, info, stream);
-        CHECK(info[3] == (k == 0 ? 4 * LONG : LONG) && info[4] == (k == 1 ? FLAT / 32 : FLAT));
-        CHECK(stream[1] == info[3] && stream[2] == info[4]);
-        pion_ffmpeg_free(shown);
+    int32_t matrix[9];
+    av_display_rotation_set(matrix, 90);
+    at(strip, "strip.mkv");
+    for (size_t k = 0; k < sizeof(rows) / sizeof(rows[0]); k++) {
+        const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, rows[k].w, rows[k].h, FPS, 1, 0, 1};
+        int64_t w = writer(strip, NAMES("matroska\0\0ffv1\0bgr0\0"), cfg);
+        CHECK(w > 0);
+        for (int i = 0; i < 3; i++) {
+            EQ(pion_ffmpeg_writer_video(w, flat, (int64_t)rows[k].w * rows[k].h * 4, -1), 1);
+        }
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        for (int side = 0; side < 2; side++) {
+            int64_t info[9], stream[15];
+            lay(strip, path, side ? matrix : NULL, (AVRational){rows[k].num, rows[k].den});
+            pion_ffmpeg_free(third(path, 1, 0, info, stream));
+            EQ(info[3], side ? rows[k].shown_h : rows[k].shown_w);
+            EQ(info[4], side ? rows[k].shown_w : rows[k].shown_h);
+            CHECK(stream[1] == info[3] && stream[2] == info[4] && stream[5] == 1 && stream[6] == 1 && stream[7] == 0);
+            unlink(path);
+        }
     }
     unlink(strip);
-    unlink(path);
 }
 
 static void test_upright(void) {
@@ -314,7 +330,7 @@ static void test_upright(void) {
         int one = (way & 1) != 0 ? -1 : 1, two = (way & 2) != 0 ? -1 : 1, swap = way >> 2;
         int a = swap ? 0 : one, d = swap ? 0 : two, c = swap ? one : 0, b = swap ? two : 0; // to (ax + cy, bx + dy)
         const int32_t matrix[9] = {a * 65536, b * 65536, 0, c * 65536, d * 65536, 0, 0, 0, 1 << 30};
-        lay(from, path, matrix, 1);
+        lay(from, path, matrix, SQUARE);
         uint8_t *is = third(path, 0, 0, info, stream);
         CHECK(info[3] == W && info[4] == H && stream[1] == W && stream[2] == H && memcmp(is, want, sizeof(want)) == 0);
         pion_ffmpeg_free(is);
@@ -353,7 +369,7 @@ static void test_upright(void) {
     // On its side with wide pixels, as it is and scaled by width alone. The red corner goes to the right.
     int32_t matrix[9];
     av_display_rotation_set(matrix, 90);
-    lay(from, path, matrix, 2);
+    lay(from, path, matrix, (AVRational){2, 1});
     for (int width = 0; width <= H / 2; width += H / 2) {
         uint8_t *is = third(path, 1, width, info, stream);
         int w = width == 0 ? H : width, h = w * 2 * W / H;
@@ -368,11 +384,11 @@ static void test_upright(void) {
     pion_ffmpeg_free(is);
     unlink(path);
 
-    test_wide_pixels(path);
+    test_shapes(path);
 
     // At an angle: left as it is, and said so.
     av_display_rotation_set(matrix, 30);
-    lay(from, path, matrix, 1);
+    lay(from, path, matrix, SQUARE);
     is = third(path, 1, 0, info, stream);
     CHECK(info[3] == W && info[4] == H && stream[7] == 30 && memcmp(is, want, sizeof(want)) == 0);
     pion_ffmpeg_free(is);
@@ -862,7 +878,7 @@ static void test_light(void) {
         if (k >= 3) {
             *(k == 3 ? &d->display_primaries[0][1] : &d->white_point[1]) = (AVRational){0, 1};
         }
-        lay_out(from, path, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, d, sizeof(*d), 1);
+        lay_out(from, path, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, d, sizeof(*d), SQUARE);
         av_free(d);
         int64_t r = reader(path, 0, 0), got[PION_FFMPEG_LIGHT_CELLS];
         CHECK(r > 0);

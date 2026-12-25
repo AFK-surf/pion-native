@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { test } from 'node:test';
 import { decoderFor } from '../src/codecs.js';
-import { complete, jobParts } from '../src/edit.js';
+import { complete, jobParts, placeOf, shapeFilters, uprightSize } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
@@ -27,6 +27,29 @@ test('an edit that cannot be is refused, whatever it holds', () => {
   ];
   for (const edit of bad) assert.throws(() => complete(edit, 10 * S), { name: 'RangeError', message: /^edit\..* is not possible$/ }, JSON.stringify(edit));
   assert.equal(complete({ parts: [{ startUs: 0, endUs: 99 * S }] }, 10 * S).parts[0].endUs, 10 * S); // a page may round the end up
+});
+
+test('a picture that would be too large with square pixels keeps its shape', () => {
+  const size = (width, height, sarNum, sarDen, rotation = 0) => Object.values(uprightSize({ width, height, sarNum, sarDen, rotation }));
+  assert.deepEqual(size(16384, 16384, 2, 1), [16384, 8192]); // 2^28 pixels are the most there may be
+  assert.deepEqual(size(16384, 16384, 1, 2), [8192, 16384]);
+  assert.deepEqual(size(8192, 16384, 2, 1), [16384, 16384]);
+  assert.deepEqual(size(16384, 16384, 1, 2, 270), [16384, 8192]);
+  assert.deepEqual(size(4096, 64, 1000, 1), [4096, 64]); // no side can be 0
+  assert.deepEqual(size(64, 4096, 1, 1000), [64, 4096]);
+  assert.deepEqual(size(640, 360, 0, 1), [640, 360]); // the file does not say
+  assert.deepEqual(size(640, 360, 1, 2, 30), [640, 720]); // at an angle: not on its side
+});
+
+test('a picture at an angle that is no quarter turn is left as it lies by the card, by the filters and in its size', () => {
+  const edit = complete({}, 2 * S);
+  const size = { width: 640, height: 360 };
+  const laid = (rotation) => {
+    const stream = { ...size, sarNum: 1, sarDen: 1, rotation };
+    return [uprightSize(stream), placeOf(stream, edit, edit.parts[0], size, size), shapeFilters(stream, edit, edit.parts[0], size)];
+  };
+  for (const angle of [30, 135, 210, 300, 359]) assert.deepEqual(laid(angle), laid(0), `${angle}`);
+  for (const angle of [90, 180, 270]) for (const i of [1, 2]) assert.notDeepEqual(laid(angle)[i], laid(0)[i], `${angle}`);
 });
 
 test('the sound of parts is only ramped where it jumps', () => {

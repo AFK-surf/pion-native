@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { launch } from './chrome.mjs';
 import { serve } from '../serve.mjs';
+import { complete, editedSize, uprightSize } from '../src/edit.js';
 
 const run = promisify(execFile);
 const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { encoding: 'buffer', maxBuffer: 1 << 28 });
@@ -1660,6 +1661,41 @@ const withFfmpeg = (name, work) => page.run(async (name, work) => {
   worker.postMessage(await bytes(name));
   return done.finally(() => worker.terminate());
 }, name, String(work));
+
+// Stored size, shape of a pixel, size shown. The C tests hold the bridge against the same rows (`test_shapes`): change both.
+const SHAPES = [
+  [64, 48, 1, 1, 64, 48], [64, 48, 2, 1, 128, 48], [64, 48, 11, 10, 70, 48],
+  [64, 48, 1, 2, 64, 96], [64, 48, 10, 11, 64, 53], [64, 48, 8, 9, 64, 54],
+  [4096, 64, 4, 1, 16384, 64], [4096, 64, 32, 1, 4096, 2], // too wide, so lower
+  [64, 4096, 1, 4, 64, 16384], [64, 4096, 1, 32, 2, 4096], // too high, so narrower
+  [4096, 64, 1000, 1, 4096, 64], [64, 4096, 1, 1000, 64, 4096], // no shape at all
+];
+
+test('pixels of any shape give the size here that upright pictures have in the bridge', async () => {
+  const at = (name) => join(dir, name);
+  for (const [i, [w, h, num, den, ...size]] of SHAPES.entries()) {
+    await ffmpeg('-f', 'lavfi', '-i', `testsrc2=s=${w}x${h}:r=25:d=0.2,format=yuv420p,setsar=${num}/${den}:max=1000`, '-c:v', 'ffv1', at(`shape-${i}.mov`));
+    await ffmpeg('-display_rotation', '90', '-i', at(`shape-${i}.mov`), '-c', 'copy', at(`shape-${i}-side.mov`));
+    for (const [name, shown] of [[`shape-${i}.mov`, size], [`shape-${i}-side.mov`, size.toReversed()]]) {
+      const [stored, upright] = await withFfmpeg(name, (ff, blob) => [false, true].map((upright) => {
+        const reader = ff.openReader(blob, { upright });
+        const [stream] = reader.info().streams;
+        reader.close();
+        return stream;
+      }));
+      assert.deepEqual([stored.width, stored.height], [w, h], name);
+      // FFmpeg leaves out by itself a shape that would make a side vanish.
+      if (Math.max(num, den) < 1000) assert.deepEqual([stored.sarNum, stored.sarDen], [num, den], name);
+      const here = uprightSize(stored);
+      assert.deepEqual([[here.width, here.height], [upright.width, upright.height]], [shown, shown], name);
+      const edited = editedSize(stored, complete({}, 2 * S));
+      assert.deepEqual([edited.width, edited.height], shown.map((n) => Math.round(n / 2) * 2), `${name}, edited`);
+      if (Math.max(w, h) > 64) continue; // more than encoders take
+      const { video } = await exported(name, `${name}.mp4`, {}, {}, 'ffmpeg');
+      assert.deepEqual([video.width, video.height, video.sample_aspect_ratio ?? '1:1'], [edited.width, edited.height, '1:1'], `${name}, exported`);
+    }
+  }
+});
 
 test('handles of another kind are no jobs, nor jobs something else', async () => {
   const { good, ...calls } = await withFfmpeg('mpeg4.mp4', (ff, blob, config, code) => {

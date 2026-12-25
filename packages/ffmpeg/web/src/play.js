@@ -8,6 +8,9 @@ const AHEAD_US = 500_000; // made before it is due
 // The sound and the picture of a file can lie apart, or one ends early. What is this far behind the
 // other counts as a gap, else the page would wait for it with ever more of the other in its hands.
 const APART_US = 1_000_000;
+// The first picture is shown from the start on, however late it begins: it is waited for longer, with
+// some 12 MB of sound at most.
+const FIRST_APART_US = 30_000_000;
 const CHUNK = SOUND_RATE / 10;
 const SCALER = 'bilinear'; // less work than an export's, and each picture is gone in a moment
 
@@ -25,7 +28,7 @@ export async function play(ff, { blob, info, edit, size, decoder, hasSound, from
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
     videoFilters: stream === null ? '' : videoFilters(edit, size, { fromNumber }), audioFilters: audioFilters(edit, fromUs),
   });
-  let pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null };
+  let pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null, none: true };
   let sound = { untilUs: hasSound ? fromUs : Infinity, ended: !hasSound };
   let samples = 0; // told
   let waiting = [];
@@ -34,7 +37,7 @@ export async function play(ff, { blob, info, edit, size, decoder, hasSound, from
   // Up to where nothing more is to come of `one`. Once there is a gap, no more than usual is made ahead of it.
   const until = (one, other) => {
     if (one.ended) return Infinity;
-    if (!other.ended && other.untilUs - one.untilUs > APART_US) one.gap = true;
+    if (!other.ended && other.untilUs - one.untilUs > (one.none ? FIRST_APART_US : APART_US)) one.gap = true;
     return one.gap ? Math.max(one.untilUs, other.untilUs) : one.untilUs;
   };
   const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures) }, move);

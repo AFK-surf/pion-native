@@ -1029,9 +1029,13 @@ export async function copyPictures(ff, {
   }
 }
 
-/** What is seen of `overlays`, all of which are (`isSeen`), in pictures of `size`, for `Job.overlay`: `{ data, width, height, x, y, fromUs, untilUs }` of each. */
-export function overlayPixels(overlays, size) {
-  return overlays.map(({ image, fromUs, untilUs, ...place }) => {
+/**
+ * What is seen of an overlay, which something is (`isSeen`), in pictures of `size`, for `Job.overlay`:
+ * `{ data, width, height, x, y, fromUs, untilUs }`.
+ */
+async function overlayPixels({ image: given, fromUs, untilUs, ...place }, size) {
+  const image = given instanceof Blob ? await createImageBitmap(given) : given;
+  try {
     const box = overlayBox(place, size);
     const [x, y] = [Math.max(0, box.left), Math.max(0, box.top)];
     const [width, height] = [Math.min(size.width, box.left + box.width) - x, Math.min(size.height, box.top + box.height) - y];
@@ -1039,7 +1043,9 @@ export function overlayPixels(overlays, size) {
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(image, box.left - x, box.top - y, box.width, box.height);
     return { data: ctx.getImageData(0, 0, width, height).data, width, height, x, y, fromUs, untilUs };
-  });
+  } finally {
+    if (image !== given) image.close();
+  }
 }
 
 /**
@@ -1129,7 +1135,14 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   const pump = new Pump(ff, job, { inputs, fps, signal, move, parts, frameOf: framesOf(parts, size) });
 
   try {
-    for (const overlay of overlays) job.overlay(overlay);
+    // One after the other, since there can be thousands: the job keeps them small until they are seen.
+    for (const overlay of overlays) {
+      const pixels = await overlayPixels(overlay, size).catch((error) => {
+        throw new RangeError(`edit.overlays has an image that cannot be read: ${error.message}`);
+      });
+      signal?.throwIfAborted();
+      job.overlay(pixels);
+    }
     if (encoder !== null && stream !== null) {
       enc = encoding(() => new VideoEncoder({
         output: (chunk) => {

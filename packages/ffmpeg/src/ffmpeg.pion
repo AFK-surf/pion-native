@@ -11,7 +11,7 @@
 // returns `FfmpegError::BadHandle`. None is closed by itself: call `close`.
 //
 // A reader opens local files only, and one over bytes opens nothing at all, whatever the input refers to; a writer
-// creates local files only. FFmpeg connects by itself in `Reader::open_url` and `Writer::open_url` alone, with the
+// creates local files only. FFmpeg connects by itself in `open_url` of `Reader`, `Writer` and `Remuxer` alone, with the
 // protocols of one list. A filter graph reads only the files its caller lists.
 
 extern "C" fn pion_ffmpeg_version() -> Ptr
@@ -738,7 +738,7 @@ pub val struct Network {
   /// `WriterConfig.options`. Certificates are checked, and whom they are
   /// for: `("tls_verify", "0")` stops that, `("ca_file", path)` names other authorities.
   pub options : ImmArray[(String, String)]
-  /// Ends the opening from another thread. Later `close` of the reader or writer does.
+  /// Ends the opening from another thread. Later `close` does, or `Remuxer::stop`.
   pub cancel : Option[Cancel]
 }
 
@@ -777,7 +777,7 @@ fn Network::cancel_handle(self : Network) -> Int64 {
   }
 }
 
-/// Lets another thread give up on `Reader::open_url` and `Writer::open_url` while they connect. Copies share one.
+/// Lets another thread give up on an `open_url` while it connects. Copies share one.
 pub val struct Cancel {
   priv handle : Int64
 }
@@ -2311,6 +2311,7 @@ extern "C" fn pion_ffmpeg_remux_track(
   tags_len : Int64,
   n_tags : Int64,
 ) -> Int
+extern "C" fn pion_ffmpeg_remux_options(h : Int64, text : Ptr, text_len : Int64) -> Int
 extern "C" fn pion_ffmpeg_remux_start(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_remux_step(h : Int64, budget_ms : Int, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_remux_stream(h : Int64, index : Int) -> Int
@@ -2356,7 +2357,7 @@ pub let FEED_FAILED : Int = -10052
 /// `Feed::close` or `Parts::close` was called while the reader still needed something.
 pub let FEED_CLOSED : Int = -10053
 
-/// Codes in `FfmpegError::Other` of `Reader::open_url` and `Writer::open_url`. This FFmpeg build lacks a protocol of the
+/// Codes in `FfmpegError::Other` of `open_url`. This FFmpeg build lacks a protocol of the
 /// list; `message` names it, here and in the next one.
 pub let NET_NO_PROTOCOL : Int = -10061
 /// The address, or one that it leads to, needs a protocol that is not on the list.
@@ -2556,6 +2557,8 @@ fn or_unknown(v : Option[Int64]) -> Int64 {
 /// bytes) once; `attachments` go in behind them, which other containers refuse (`ATTACHMENT_REFUSED`). A timecode of the
 /// first clip is moved on to where the new file begins.
 ///
+/// `options` are the container's, as in `WriterConfig`: `[("movflags", "+frag_keyframe")]`.
+///
 /// The data goes to a temporary file beside `path`, which takes its place only once complete: until
 /// then, and after a failure or an early `close`, whatever was at `path` is untouched.
 pub fn Remuxer::create(
@@ -2569,7 +2572,13 @@ pub fn Remuxer::create(
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
+  options : Array[(String, String)] = [],
 ) -> Result[Remuxer, FfmpegError] {
+  let h = open_copy(CopyTo::File(path), format, streams, index_first)?
+  copy_clips(h, clips, tracks, metadata, bsf, dispositions, attachments, options)
+}
+
+fn open_copy(to : CopyTo, format : String, streams : Streams, index_first : Bool) -> Result[Int64, FfmpegError] {
   let (which, only) = match streams {
     All => (0, [])
     Video => (1, [])
@@ -2581,24 +2590,47 @@ pub fn Remuxer::create(
     indices.push(i.to_int64())
   }
   let list = cells(indices)
-  let h = unsafe { pion_ffmpeg_remux_open(
-    str_data_ptr(path),
-    path.length().to_int64(),
-    str_data_ptr(format),
-    format.length().to_int64(),
-    which,
-    list,
-    only.length().to_int64(),
-    if index_first { 1 } else { 0 },
-  ) }
-  let _ = path.length()
+  let n = only.length().to_int64()
+  let h = match to {
+    File(path) => {
+      let h = unsafe { pion_ffmpeg_remux_open(
+        str_data_ptr(path),
+        path.length().to_int64(),
+        str_data_ptr(format),
+        format.length().to_int64(),
+        which,
+        list,
+        n,
+        if index_first { 1 } else { 0 },
+      ) }
+      let _ = path.length()
+      h
+    }
+    Outlet(o) => unsafe { pion_ffmpeg_remux_open_outlet(
+      o.handle,
+      str_data_ptr(format),
+      format.length().to_int64(),
+      which,
+      list,
+      n,
+    ) }
+  }
   let _ = format.length()
   unsafe { ptr_free(list) }
-  if h <= 0L {
-    return Err(error_from_status(h.to_int()))
+  if h > 0L {
+    Ok(h)
+  } else {
+    Err(error_from_status(h.to_int()))
   }
-  let starts : Array[Int64] = []
-  let actual = unsafe { ptr_alloc(8L) }
+}
+
+// What the output is to be, for the remuxer `h` before its first input. 0 or an error.
+fn describe_copy(
+  h : Int64,
+  metadata : Option[Metadata],
+  bsf : Array[(String, String)],
+  options : Array[(String, String)],
+) -> Int {
   let mut rc = match metadata {
     Some(m) => match with_metadata(
       m,
@@ -2614,6 +2646,43 @@ pub fn Remuxer::create(
   if rc == 0 {
     rc = give_bsf(h, bsf)
   }
+  if rc == 0 && options.length() > 0 {
+    rc = match option_lines(options) {
+      Some(text) => {
+        let rc = unsafe { pion_ffmpeg_remux_options(h, str_data_ptr(text), text.length().to_int64()) }
+        let _ = text.length()
+        rc
+      }
+      None => E_BAD_ARG
+    }
+  }
+  rc
+}
+
+// Begins the output, or closes the remuxer when `failed` or this says why there is none. Whoever waits at an outlet hears
+// of it that way, so nothing may be refused before the remuxer has it.
+fn begin_copy(h : Int64, failed : Int, starts : Array[Int64]) -> Result[Remuxer, FfmpegError] {
+  let rc = if failed == 0 { unsafe { pion_ffmpeg_remux_start(h) } } else { failed }
+  if rc < 0 {
+    let _ = unsafe { pion_ffmpeg_remux_close(h) }
+    return Err(error_from_status(rc))
+  }
+  Ok(Remuxer::{ handle: h, starts })
+}
+
+fn copy_clips(
+  h : Int64,
+  clips : Array[Clip],
+  tracks : Array[Track],
+  metadata : Option[Metadata],
+  bsf : Array[(String, String)],
+  dispositions : Array[(String, String)],
+  attachments : Array[Attachment],
+  options : Array[(String, String)],
+) -> Result[Remuxer, FfmpegError] {
+  let starts : Array[Int64] = []
+  let actual = unsafe { ptr_alloc(8L) }
+  let mut rc = describe_copy(h, metadata, bsf, options)
   for c in clips {
     if rc == 0 {
       rc = give_input(h, c.input)
@@ -2667,19 +2736,12 @@ pub fn Remuxer::create(
   if rc == 0 {
     rc = give_extras(h, dispositions, attachments)
   }
-  if rc == 0 {
-    rc = unsafe { pion_ffmpeg_remux_start(h) }
-  }
-  if rc < 0 {
-    let _ = unsafe { pion_ffmpeg_remux_close(h) }
-    return Err(error_from_status(rc))
-  }
-  Ok(Remuxer::{ handle: h, starts })
+  begin_copy(h, rc, starts)
 }
 
 /// Where each clip really starts, from the start of its input: at a keyframe, never later than asked
 /// unless the input has none before. With `hide_before_start`, where it is shown from. Below 0 for one
-/// that begins with pictures its file hides.
+/// that begins with pictures its file hides. Empty for a copy of an address.
 pub fn Remuxer::starts(self : Remuxer) -> Array[Int64] {
   self.starts.copy()
 }
@@ -2740,6 +2802,7 @@ pub fn remux(
   bsf : Array[(String, String)] = [],
   dispositions : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
+  options : Array[(String, String)] = [],
 ) -> Result[Array[Int64], FfmpegError] {
   let m = Remuxer::create(
     path,
@@ -2752,6 +2815,7 @@ pub fn remux(
     bsf=bsf,
     dispositions=dispositions,
     attachments=attachments,
+    options=options,
   )?
   let mut out : Result[Array[Int64], FfmpegError] = Ok(m.starts)
   let mut open = true

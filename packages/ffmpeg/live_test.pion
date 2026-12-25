@@ -1,0 +1,135 @@
+// Tests for `Remuxer::create_outlet` and `Remuxer::open_url`, on one thread. With a server: `e2e/net` and
+// `native/pion_ffmpeg_net_test.c`.
+
+/// A film of 30 pictures with a keyframe every 10, as a file has it.
+fn film_bytes() -> Bytes {
+  let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+  let w = ok_or_panic(Writer::open_outlet(outlet, film_config("mpegts", [])), "open_outlet")
+  write_pictures(w, OUT_FRAMES)
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  let (pieces, end) = take_all(outlet)
+  expect(end == 0, "the end")
+  ok_or_panic(outlet.close(), "close")
+  film_of(pieces)
+}
+
+fn from_bytes(data : Bytes) -> Clip {
+  Clip::{ ..clip(""), source: Source::Data(data) }
+}
+
+fn copy_all(m : Remuxer) -> Result[Unit, FfmpegError] {
+  while !m.step()?.done {
+  }
+  Ok(())
+}
+
+/// Whoever takes from it hears that nothing comes.
+fn expect_broken(outlet : Outlet, what : String) -> Unit {
+  let (_, why) = take_all(outlet)
+  expect(why == OUTLET_BROKEN, what + ": whoever takes is told, not \{why}")
+  ok_or_panic(outlet.close(), "close")
+}
+
+test "a copy goes into an outlet, joined and with options of the container" {
+  let film = film_bytes()
+  let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+  let m = ok_or_panic(Remuxer::create_outlet(outlet, [from_bytes(film), from_bytes(film)], "mp4"), "create_outlet")
+  expect(m.starts().length() == 2, "where both clips start")
+  ok_or_panic(copy_all(m), "step")
+  ok_or_panic(m.close(), "close")
+  let (pieces, end) = take_all(outlet)
+  expect(end == 0, "the end: \{end}")
+  let mut starts = 0
+  for p in pieces {
+    starts = starts + if p.kind == PieceKind::Start { 1 } else { 0 }
+  }
+  expect(starts == 6, "a fragment for each keyframe: \{starts}")
+  expect(shown(pieces) == 2 * OUT_FRAMES, "all pictures of both")
+  ok_or_panic(outlet.close(), "close")
+
+  let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+  let every = [("movflags", "+frag_every_frame")]
+  let m = ok_or_panic(Remuxer::create_outlet(outlet, [from_bytes(film)], "mp4", options=every), "create_outlet")
+  ok_or_panic(copy_all(m), "step")
+  ok_or_panic(m.close(), "close")
+  let (pieces, _) = take_all(outlet)
+  let mut parts = 0
+  for p in pieces {
+    parts = parts + if p.kind == PieceKind::Header { 0 } else { 1 }
+  }
+  expect(parts >= OUT_FRAMES, "the option reached the container: \{parts}")
+  ok_or_panic(outlet.close(), "close")
+
+  let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+  let font = [attachment("a.ttf", "font".to_bytes())]
+  let m = ok_or_panic(
+    Remuxer::create_outlet(outlet, [from_bytes(film)], "matroska", dispositions=[("v", "forced")], attachments=font),
+    "create_outlet",
+  )
+  ok_or_panic(copy_all(m), "step")
+  ok_or_panic(m.close(), "close")
+  let (pieces, _) = take_all(outlet)
+  let r = ok_or_panic(Reader::open_bytes(film_of(pieces), read_options()), "open_bytes")
+  expect(ok_or_panic(r.attachments(), "attachments")[0].name == "a.ttf", "the attachment")
+  expect(ok_or_panic(r.info(), "info").streams[0].dispositions == ["forced"], "marked")
+  ok_or_panic(r.close(), "close")
+  ok_or_panic(outlet.close(), "close")
+}
+
+test "a copy that ends early says so to whoever takes" {
+  let film = film_bytes()
+  let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+  let m = ok_or_panic(Remuxer::create_outlet(outlet, [from_bytes(film)], "mpegts"), "create_outlet")
+  ok_or_panic(m.close(), "close")
+  expect_broken(outlet, "closed before the end")
+  // `stop` before there is anything.
+  let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+  let m = ok_or_panic(Remuxer::create_outlet(outlet, [from_bytes(film)], "mpegts"), "create_outlet")
+  ok_or_panic(m.stop(), "stop")
+  match copy_all(m) {
+    Err(e) => expect(e.status() == COPY_EMPTY, "nothing was copied: " + e.message())
+    Ok(_) => panic("a copy of nothing")
+  }
+  ok_or_panic(m.close(), "close")
+  expect_err(m.stop(), FfmpegError::BadHandle, "stop after close")
+  expect_broken(outlet, "stopped at once")
+}
+
+test "what a copy refuses reaches the outlet" {
+  let film = film_bytes()
+  let nobody = network(timeout_ms=200)
+  // The address is one that nobody has to answer for: each of these is refused before that.
+  let url = "http://127.0.0.1:9/film.ts"
+  let bad_name = Metadata::{ ..metadata(), tags: [("title", "a\u{0}b")] }
+  let cases : Array[(String, (Outlet) -> Result[Remuxer, FfmpegError])] = [
+    ("a format that goes back", fn(o : Outlet) { Remuxer::create_outlet(o, [from_bytes(film)], "avi") }),
+    ("a line break in an option", fn(o : Outlet) {
+      Remuxer::create_outlet(o, [from_bytes(film)], "mp4", options=[("movflags", "a\nb")])
+    }),
+    ("a NUL in a tag", fn(o : Outlet) { Remuxer::create_outlet(o, [from_bytes(film)], "mp4", metadata=Some(bad_name)) }),
+    ("no format", fn(o : Outlet) { Remuxer::open_url(url, CopyTo::Outlet(o), network=nobody) }),
+    ("the index first", fn(o : Outlet) {
+      Remuxer::open_url(url, CopyTo::Outlet(o), network=nobody, format="mp4", index_first=true)
+    }),
+    ("a protocol that is none", fn(o : Outlet) {
+      Remuxer::open_url(url, CopyTo::Outlet(o), network=network(protocols=["a,b"]), format="mp4")
+    }),
+  ]
+  for c in cases {
+    let (what, open) = c
+    let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+    expect_err(open(outlet), FfmpegError::BadArg, what)
+    expect_broken(outlet, what)
+  }
+  let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+  match Remuxer::open_url("/etc/hostname", CopyTo::Outlet(outlet), format="mp4") {
+    Err(e) => expect(e.status() == NET_NOT_ALLOWED, "a local file as an address: " + e.message())
+    Ok(_) => panic("a local file as an address")
+  }
+  expect_broken(outlet, "a local file as an address")
+  let hidden = Clip::{ ..from_bytes(film), start_us: 100000L, hide_before_start: true }
+  let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+  expect(Remuxer::create_outlet(outlet, [hidden], "mp4").is_err(), "a hidden beginning")
+  expect_broken(outlet, "a hidden beginning")
+}

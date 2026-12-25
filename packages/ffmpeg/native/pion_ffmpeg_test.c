@@ -1158,7 +1158,7 @@ static void show_all(int64_t h, const shown_t *like, shown_t *s) {
         if (!sound) {
             s->what[i] = av_crc(av_crc_get_table(AV_CRC_32_IEEE), 0, x, (size_t)got);
             s->in_software[i] = pion_ffmpeg_reader_hardware(h) == 0;
-            if (like != NULL && like->what[i] == s->what[i]) {
+            if (like != NULL && i < like->n[0] && like->what[i] == s->what[i]) {
                 s->level[i] = like->level[i];
             } else {
                 int64_t sum = 0;
@@ -5740,6 +5740,38 @@ static void late_keys(const char *path, int64_t ticks) {
     free(data);
 }
 
+// Of two MPEG-TS files with the same packets, `a` up to the picture `n` (from 1) and `b` from there on.
+static void join_ts_at(const char *a, const char *b, int n, const char *path) {
+    FILE *from[2] = {fopen(a, "rb"), fopen(b, "rb")}, *out = fopen(path, "wb");
+    CHECK(from[0] != NULL && from[1] != NULL && out != NULL);
+    uint8_t p[2][188];
+    while (fread(p[0], sizeof(p[0]), 1, from[0]) == 1) {
+        CHECK(fread(p[1], sizeof(p[1]), 1, from[1]) == 1 && memcmp(p[0], p[1], 3) == 0);
+        n -= (AV_RB16(p[0] + 1) & 0x5FFF) == (0x4000 | 0x100); // a picture begins: FFmpeg's first stream has this PID
+        CHECK(fwrite(p[n <= 0], sizeof(p[0]), 1, out) == 1);
+    }
+    CHECK(n <= 0 && fclose(from[0]) == 0 && fclose(from[1]) == 0 && fclose(out) == 0);
+}
+
+// The decode times in an MPEG-TS file, as they are written there, only go forward.
+static void goes_on(const char *path) {
+    AVFormatContext *f = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_open_input(&f, path, NULL, NULL) == 0);
+    f->flags |= AVFMT_FLAG_NOFILLIN | AVFMT_FLAG_NOPARSE;
+    int64_t last[2] = {INT64_MIN, INT64_MIN};
+    int n = 0;
+    while (av_read_frame(f, pkt) >= 0) {
+        CHECK(pkt->stream_index < 2 && pkt->dts != AV_NOPTS_VALUE && pkt->dts > last[pkt->stream_index] && pkt->pts >= pkt->dts);
+        last[pkt->stream_index] = pkt->dts;
+        av_packet_unref(pkt);
+        n++;
+    }
+    CHECK(n > 60);
+    av_packet_free(&pkt);
+    avformat_close_input(&f);
+}
+
 // A clock that is set back to before the clip began: what comes then is no part of it that was left out.
 static void test_set_back(void) {
     static const char *const outs[] = {"never.mp4", "never.mkv", "never.ts"};
@@ -5800,6 +5832,30 @@ static void test_set_back(void) {
             EQ(n[1], n[0]);
         }
     }
+    // The same in the middle of a GOP: the same file twice, 400 ms apart, and from its fifth picture on the earlier one, which
+    // is before the clip begins; from its 20th on it is not.
+    EQ(copy(v, one, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    dress(one, a, "mpegts", 0, 10000000);
+    dress(one, b, "mpegts", 0, 9600000);
+    media_t *m = load(one);
+    for (int i = 0; i < 4; i++) {
+        join_ts_at(a, b, i < 2 ? 5 : 20, whole);
+        EQ(copy(whole, at(out, i % 2 == 0 ? "gop.mkv" : "gop.ts"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        media_t *s = load(out);
+        for (int k = 0; k < 2; k++) {
+            int n = count(s, k);
+            EQ(n, count(m, k));
+            for (int j = 0; j < n; j++) {
+                CHECK(s->p[nth(s, k, j)].sum == m->p[nth(m, k, j)].sum);
+            }
+        }
+        unload(s);
+        if (i % 2 != 0) {
+            goes_on(out);
+        }
+        unlink(out);
+    }
+    unload(m);
     unlink(v);
     unlink(one);
     unlink(a);

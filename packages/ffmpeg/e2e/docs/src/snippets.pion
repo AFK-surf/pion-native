@@ -329,6 +329,26 @@ pub fn pieces() -> Result[Unit, ffmpeg::FfmpegError] {
 
 fn send(_ : Bytes) -> Unit {}
 
+fn is_recording() -> Bool {
+  false
+}
+
+/// A recording of a camera.
+pub fn recording() -> Result[Unit, ffmpeg::FfmpegError] {
+  let m = ffmpeg::Remuxer::open_url("rtsp://192.168.1.20/stream", ffmpeg::CopyTo::File("today.mp4"))?
+  while is_recording() { // yours
+    match m.step() {
+      Ok(p) if !p.done => ()
+      _ => break // the camera is gone
+    }
+  }
+  m.stop()? // what came by then becomes a whole film
+  while !m.step()?.done {
+  }
+  m.close()?
+  Ok(())
+}
+
 /// Output while it is made.
 pub fn outlets(video : Option[ffmpeg::VideoConfig], audio : Array[ffmpeg::AudioConfig]) -> Result[Unit, ffmpeg::FfmpegError] {
   let outlet = ffmpeg::Outlet::new()?

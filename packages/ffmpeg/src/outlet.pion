@@ -119,7 +119,7 @@ pub fn Outlet::waiting(self : Outlet) -> Result[OutletWaiting, FfmpegError] {
 }
 
 /// Ends every wait on it, on any thread, and forgets what nobody took. A writer that has more after this fails with
-/// `OUTLET_CLOSED`.
+/// `OUTLET_CLOSED`, and so does a `Remuxer::step` that waits for a server.
 pub fn Outlet::close(self : Outlet) -> Result[Unit, FfmpegError] {
   status_unit(unsafe { pion_ffmpeg_outlet_close(self.handle) })
 }

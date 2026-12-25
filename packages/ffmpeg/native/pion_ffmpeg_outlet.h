@@ -15,6 +15,7 @@ static int32_t outlet_room(struct outlet *o) { return (void)o, 0; }
 static int outlet_flush(AVFormatContext *fmt) { return (void)fmt, 0; }
 static void outlet_over(struct outlet *o, int32_t end, int32_t over) { (void)o, (void)end, (void)over; }
 static void outlet_drop(struct outlet *o) { (void)o; }
+static int outlet_is_full(struct outlet *o) { return (void)o, 0; }
 
 #else
 
@@ -42,6 +43,7 @@ typedef struct outlet {
     int32_t timeout_ms;
     int32_t end;  // what comes behind the last piece: 1 the end, negative why there is none; 0 = more may come
     int32_t over; // why the writer can put nothing more; 0 = it can
+    volatile uint64_t closed; // by its handle: read without the lock, by whoever waits for a server (`net_is_over`)
     outlet_piece_t *first, *last;
     int64_t pieces, bytes; // that wait
     uint64_t gone;         // pieces that were taken
@@ -157,6 +159,17 @@ static int32_t outlet_room(outlet_t *o) {
     return rc;
 }
 
+// For a call that makes many pieces: it stops then.
+static int outlet_is_full(outlet_t *o) {
+    if (o == NULL) {
+        return 0;
+    }
+    pion_ffmpeg_lock(&o->lock);
+    int full = o->bytes >= o->max_bytes;
+    pion_ffmpeg_unlock(&o->lock);
+    return full;
+}
+
 // FFmpeg's call for a full buffer, and at the end of every packet. Whatever it answers below 0 stays the error of the
 // output, and FFmpeg does not call again.
 #if LIBAVFORMAT_VERSION_MAJOR >= 61
@@ -235,7 +248,7 @@ static int32_t outlet_prepare(AVFormatContext *fmt) {
         // Where no option says so, FFmpeg cuts at keyframes. Without `default_base_moof` a fragment says where it lies in
         // the whole, which who comes late does not have.
         int rc = av_opt_set(fmt->priv_data, "movflags",
-                            is_flag_set(fmt, "movflags", "delay_moov") ? "+default_base_moof" : "+empty_moov+default_base_moof", 0);
+                            is_flag_set(fmt, "movflags", "delay_moov") ? "+default_base_moof-empty_moov" : "+empty_moov+default_base_moof", 0);
         if (rc < 0) {
             return status_of(rc);
         }
@@ -258,6 +271,10 @@ static int outlet_pb(outlet_t *o, AVFormatContext *fmt, int has_video) {
         const AVStream *st = fmt->streams[i];
         if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
             fmt->max_interleave_delta = 1000000; // FFmpeg waits 10 s for the next cue, and holds all the rest until then
+        }
+        if (av_match_name(fmt->oformat->name, "matroska,webm") && st->codecpar->codec_id == AV_CODEC_ID_AAC &&
+            st->codecpar->extradata_size == 0) {
+            return PION_FFMPEG_E_CONTAINER; // it goes back to its header with what the first packet says, which cannot be here
         }
         if (!is_mov(fmt->oformat)) {
             continue;
@@ -394,6 +411,7 @@ int32_t pion_ffmpeg_outlet_close(int64_t h) {
     outlet_t *o = s->obj;
     pion_ffmpeg_lock(&o->lock);
     outlet_ends(o, PION_FFMPEG_E_OUTLET_CLOSED, PION_FFMPEG_E_OUTLET_CLOSED);
+    a_store64(&o->closed, o->over == PION_FFMPEG_E_OUTLET_CLOSED); // another reason came first: that one stays
     outlet_empty(o);
     pion_ffmpeg_unlock(&o->lock);
     unpin(s);

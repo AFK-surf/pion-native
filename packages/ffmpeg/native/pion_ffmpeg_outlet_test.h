@@ -120,7 +120,7 @@ static void out_whole(const uint8_t *data, int64_t len, int from, int has_video,
             int got = p[4 * (W * H / 2 + W / 2)];
             CHECK(got > out_level(i) - 3 && got < out_level(i) + 3);
             // `longer` is what FFmpeg may add to the very first one, see pion_ffmpeg_outlet.h.
-            CHECK(last < 0 || (info[1] - last > 38000 && info[1] - last < 42000 + (i == 1 ? longer : 0)));
+            CHECK(last < 0 || (info[1] - last > 38000 && info[1] - last < 42000 + (i == from + 1 ? longer : 0)));
             last = info[1];
             i++;
         } else {
@@ -434,6 +434,7 @@ static void test_outlet_refuses_at_once(void) {
     EQ(pion_ffmpeg_writer_audio(w, 1, some, 4), PION_FFMPEG_E_NO_STREAM);
     EQ(pion_ffmpeg_writer_audio(w, 0, some, 6), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_writer_audio(w, 0, NULL, 4), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_writer_audio(w, 0, NULL, 0), 0); // nothing to write, nothing to wait for
     CHECK(now_ms() - since < 2500);
     taken_t t = {.packet = 188};
     out_take(outlet, 0, &t);
@@ -540,13 +541,18 @@ static void test_outlet_large(void) {
 
 typedef struct {
     int64_t handle;
-    int is_writer, after_ms;
+    int kind; // 0 = an outlet, 1 = a writer, 2 = a remuxer, 3 = stops that
+    int after_ms;
 } closer_t;
 
 static void *out_closer(void *arg) {
     closer_t *c = arg;
     sleep_ms(c->after_ms);
-    EQ(c->is_writer ? pion_ffmpeg_writer_close(c->handle) : pion_ffmpeg_outlet_close(c->handle), 0);
+    EQ(c->kind == 0   ? pion_ffmpeg_outlet_close(c->handle)
+       : c->kind == 1 ? pion_ffmpeg_writer_close(c->handle)
+       : c->kind == 2 ? pion_ffmpeg_remux_close(c->handle)
+                      : pion_ffmpeg_remux_stop(c->handle),
+       0);
     return NULL;
 }
 
@@ -719,14 +725,423 @@ static void test_outlet_race(void) {
             rc = out_picture(w, i);
             rc = rc < 0 ? rc : out_sound(w, i);
         }
-        CHECK(rc >= 0 || rc == PION_FFMPEG_E_BAD_HANDLE || (!c.is_writer && rc == PION_FFMPEG_E_OUTLET_CLOSED));
+        CHECK(rc >= 0 || rc == PION_FFMPEG_E_BAD_HANDLE || (!c.kind && rc == PION_FFMPEG_E_OUTLET_CLOSED));
         rc = pion_ffmpeg_writer_finish(w);
         CHECK(rc <= 0);
         pthread_join(t[2], NULL);
-        EQ(c.is_writer ? pion_ffmpeg_outlet_close(outlet) : pion_ffmpeg_writer_close(w), 0);
+        EQ(c.kind ? pion_ffmpeg_outlet_close(outlet) : pion_ffmpeg_writer_close(w), 0);
         pthread_join(t[0], NULL);
         pthread_join(t[1], NULL);
     }
+}
+
+// The film of `out_picture` and `out_sound`, in memory.
+static uint8_t *out_film(const char *names, int64_t names_len, const uint8_t *cover, int64_t cover_len, int64_t *len) {
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 400000, 1, 0, 0, 1};
+    cfg[PION_FFMPEG_WCFG_CELLS] = RATE;
+    cfg[PION_FFMPEG_WCFG_CELLS + 1] = 2;
+    int64_t w = pion_ffmpeg_writer_open(NULL, 0, names, names_len, cfg, NULL, 0, (int64_t[2]){0}, cover, cover_len);
+    CHECK(w > 0);
+    for (int i = 0; i < FRAMES; i++) {
+        EQ(out_picture(w, i), 1);
+        EQ(out_sound(w, i), 0);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    uint8_t *film = NULL;
+    *len = pion_ffmpeg_writer_take(w, &film);
+    CHECK(*len > 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    return film;
+}
+
+static int64_t out_remuxer(int64_t outlet, const char *format) {
+    return pion_ffmpeg_remux_open_outlet(outlet, format, (int64_t)strlen(format), PION_FFMPEG_COPY_ALL, NULL, 0);
+}
+
+static int32_t out_add(int64_t m, const uint8_t *film, int64_t len, int64_t start_us, int64_t end_us) {
+    return pion_ffmpeg_remux_add(m, NULL, 0, film, len, start_us, end_us, 0, &(int64_t){0});
+}
+
+static int32_t out_steps_on(int64_t m) {
+    int64_t info[3];
+    int32_t rc;
+    while ((rc = pion_ffmpeg_remux_step(m, 1000, info)) == 1) {
+    }
+    return rc;
+}
+
+static int32_t out_steps(int64_t m) {
+    int32_t rc = pion_ffmpeg_remux_start(m);
+    return rc == 0 ? out_steps_on(m) : rc;
+}
+
+// Copied into an outlet: whole, cut, joined, with options; and from each place where one can begin.
+static void test_outlet_copies(void) {
+    static const struct {
+        const char *from, *format, *options;
+        int64_t from_len;
+        int header, starts;
+    } made[] = {
+        {OUT_TS, "mpegts", "", sizeof(OUT_TS), 0, FRAMES / OUT_GOP},
+        {OUT_TS, "mpegts", "mpegts_m2ts_mode=1\n", sizeof(OUT_TS), 0, FRAMES / OUT_GOP},
+        {OUT_MP4, "mpegts", "", sizeof(OUT_MP4), 0, FRAMES / OUT_GOP},
+        {OUT_MP4, "mp4", "", sizeof(OUT_MP4), 1, FRAMES / OUT_GOP},
+        {OUT_MP4, "mp4", "movflags=+delay_moov\n", sizeof(OUT_MP4), 1, FRAMES / OUT_GOP},
+        {OUT_TS, "mp4", "", sizeof(OUT_TS), 1, FRAMES / OUT_GOP},
+        {OUT_MP4, "mov", "", sizeof(OUT_MP4), 1, FRAMES / OUT_GOP},
+        {OUT_MP4, "matroska", "", sizeof(OUT_MP4), 1, FRAMES / OUT_GOP - 1},
+        {OUT_FLV, "flv", "", sizeof(OUT_FLV), 1, FRAMES / OUT_GOP},
+    };
+    for (int k = 0; k < (int)(sizeof(made) / sizeof(made[0])); k++) {
+        if (av_guess_format(made[k].format, NULL, NULL) == NULL) {
+            printf("skipped: a copy as %s, not in this build\n", made[k].format);
+            continue;
+        }
+        int64_t len = 0;
+        const int longer = (strcmp(made[k].format, "mp4") == 0 || strcmp(made[k].format, "mov") == 0) && made[k].options[0] == 0 ? 24000 : 0;
+        uint8_t *film = out_film(made[k].from, made[k].from_len, NULL, 0, &len);
+        for (int way = 0; way < 3; way++) { // whole; from the second keyframe on; in two pieces that are the whole
+            taker_t taker = {.max = 3000};
+            taker.t.packet = strcmp(made[k].format, "mpegts") != 0 ? 0 : made[k].options[0] != 0 ? 192 : 188;
+            taker.outlet = pion_ffmpeg_outlet_new(taker.max, 20000);
+            int64_t m = out_remuxer(taker.outlet, made[k].format);
+            CHECK(m > 0);
+            EQ(pion_ffmpeg_remux_options(m, made[k].options, (int64_t)strlen(made[k].options)), 0);
+            // MPEG-TS starts with its sound, before the pictures: a little later is still before the next keyframe.
+            const int64_t second = OUT_GOP * 40000 + 100000;
+            if (way != 1) {
+                EQ(out_add(m, film, len, 0, way == 0 ? PION_FFMPEG_UNKNOWN : OUT_GOP * 40000), 0);
+            }
+            if (way != 0) {
+                EQ(out_add(m, film, len, second, PION_FFMPEG_UNKNOWN), 0);
+            }
+            pthread_t t;
+            CHECK(pthread_create(&t, NULL, out_taker, &taker) == 0);
+            EQ(out_steps(m), 0);
+            int64_t info[3] = {0};
+            EQ(pion_ffmpeg_remux_step(m, 0, info), 0);
+            pthread_join(t, NULL);
+            taken_t *o = &taker.t;
+            EQ(o->end, 0);
+            EQ(info[2], o->len);
+            EQ(pion_ffmpeg_remux_close(m), 0);
+            EQ(pion_ffmpeg_outlet_close(taker.outlet), 0);
+            CHECK((o->header > 0) == made[k].header);
+            int from = way == 1 ? OUT_GOP : 0;
+            if (way < 2) {
+                out_whole(o->data, o->len, from, 1, (FRAMES - from) * PER - (way == 1 ? 1152 : 0), longer);
+            }
+            int starts = made[k].starts - (way == 1);
+#if LIBAVFORMAT_VERSION_INT < AV_VERSION_INT(60, 16, 100)
+            starts = strcmp(made[k].format, "matroska") == 0 ? 0 : starts;
+#endif
+            if (way < 2) {
+                EQ(o->n_starts, starts);
+            }
+            for (int i = 0; i < o->n_starts && way == 0; i++) {
+                int64_t rest = o->len - o->starts[i];
+                uint8_t *late = malloc((size_t)(o->header + rest));
+                CHECK(late != NULL);
+                memcpy(late, o->data, (size_t)o->header);
+                memcpy(late + o->header, o->data + o->starts[i], (size_t)rest);
+                out_whole(late, o->header + rest, i * OUT_GOP, 1, 0, i == 0 ? longer : 0);
+                free(late);
+            }
+            free(o->data);
+        }
+        pion_ffmpeg_free(film);
+    }
+}
+
+// Pictures of a film, each of which has to be the next one from the first on.
+static int out_count(const uint8_t *data, int64_t len) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+    int64_t r = pion_ffmpeg_reader_open_bytes(data, len, cfg), n, info[9];
+    CHECK(r > 0);
+    int i = 0;
+    uint8_t *p = NULL;
+    for (; (n = pion_ffmpeg_reader_next(r, &p, info)) > 0; i++) {
+        int got = p[4 * (W * H / 2 + W / 2)];
+        CHECK(got > out_level(i) - 3 && got < out_level(i) + 3);
+        pion_ffmpeg_free(p);
+    }
+    EQ(n, 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    return i;
+}
+
+// One thread copies and takes; `stop` ends an output early, and it is a whole one; and who leaves is told of.
+static void test_outlet_copy_ends(void) {
+    int64_t len = 0, info[3];
+    uint8_t *film = out_film(NAMES(OUT_MP4), NULL, 0, &len);
+    static const char *const FORMATS[] = {"mpegts", "mp4", "matroska"};
+    for (int k = 0; k < 6; k++) {
+        int64_t outlet = pion_ffmpeg_outlet_new(1, 60000), since = now_ms();
+        int64_t m = out_remuxer(outlet, FORMATS[k % 3]);
+        CHECK(m > 0);
+        EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
+        EQ(pion_ffmpeg_remux_start(m), 0);
+        taken_t t = {0};
+        int32_t rc;
+        int steps = 0, is_stopped = 0;
+        while ((rc = pion_ffmpeg_remux_step(m, 60000, info)) == 1) { // it comes back with each piece, not after a minute
+            out_take(outlet, 0, &t);
+            EQ(t.end, PION_FFMPEG_E_OUTLET_EMPTY);
+            steps++;
+            if (k >= 3 && !is_stopped && info[0] > 1000000) {
+                EQ(pion_ffmpeg_remux_stop(m), 0);
+                is_stopped = 1;
+            }
+        }
+        EQ(rc, 0);
+        out_take(outlet, 0, &t);
+        EQ(t.end, 0);
+        CHECK(steps > 3 && now_ms() - since < 50000);
+        int n = out_count(t.data, t.len);
+        CHECK(k < 3 ? n == FRAMES : n >= 24 && n < FRAMES - 5);
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        EQ(pion_ffmpeg_remux_stop(m), PION_FFMPEG_E_BAD_HANDLE);
+        EQ(pion_ffmpeg_outlet_close(outlet), 0);
+        free(t.data);
+    }
+    // Nobody takes; whoever takes leaves; the remuxer is closed, in the middle.
+    static const int32_t WHY[] = {PION_FFMPEG_E_OUTLET_FULL, PION_FFMPEG_E_OUTLET_CLOSED, PION_FFMPEG_E_BAD_HANDLE};
+    for (int k = 0; k < 3; k++) {
+        int64_t outlet = pion_ffmpeg_outlet_new(1, k == 0 ? 150 : 60000), since = now_ms();
+        int64_t m = out_remuxer(outlet, "mpegts");
+        EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
+        closer_t c = {k == 1 ? outlet : m, k == 1 ? 0 : 2, 50};
+        pthread_t t;
+        CHECK(k == 0 || pthread_create(&t, NULL, out_closer, &c) == 0);
+        EQ(out_steps(m), WHY[k]);
+        CHECK(now_ms() - since < 20000);
+        if (k != 0) {
+            pthread_join(t, NULL);
+        }
+        if (k != 2) {
+            EQ(pion_ffmpeg_remux_step(m, 0, info), PION_FFMPEG_E_STATE);
+            EQ(pion_ffmpeg_remux_close(m), 0);
+        }
+        if (k != 1) {
+            taken_t got = {0};
+            out_take(outlet, -1, &got);
+            CHECK(got.pieces > 0);
+            EQ(got.end, k == 0 ? PION_FFMPEG_E_OUTLET_FULL : PION_FFMPEG_E_OUTLET_BROKEN);
+            free(got.data);
+            EQ(pion_ffmpeg_outlet_close(outlet), 0);
+        }
+    }
+    // Stopped before anything was copied: there is no film, and whoever waits hears it.
+    int64_t outlet = pion_ffmpeg_outlet_new(1000, 1000);
+    int64_t m = out_remuxer(outlet, "mp4");
+    EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
+    EQ(pion_ffmpeg_remux_stop(m), 0);
+    EQ(out_steps(m), PION_FFMPEG_E_EMPTY);
+    taken_t got = {0};
+    out_take(outlet, -1, &got);
+    EQ(got.end, PION_FFMPEG_E_OUTLET_BROKEN);
+    free(got.data);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    EQ(pion_ffmpeg_outlet_close(outlet), 0);
+
+    // The sound begins 400 ms before the pictures. Stopped behind the first of it, there is no film either.
+    char p[512];
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 400000, 1, 0, 0, 1};
+    cfg[PION_FFMPEG_WCFG_CELLS] = RATE;
+    cfg[PION_FFMPEG_WCFG_CELLS + 1] = 2;
+    int64_t w = pion_ffmpeg_writer_open(NULL, 0, NAMES(OUT_TS), cfg, NULL, 0, (int64_t[2]){0}, NULL, 0), late_len;
+    CHECK(w > 0);
+    static uint8_t rgba[W * H * 4];
+    for (int i = 0; i < FRAMES; i++) {
+        CHECK(i < 10 || pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), i * INT64_C(40000)) == 1);
+        EQ(out_sound(w, i), 0);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    uint8_t *late_film = NULL;
+    late_len = pion_ffmpeg_writer_take(w, &late_film);
+    CHECK(late_len > 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    for (int k = 0; k < 3; k++) { // the sound alone is a whole one, where nothing else was asked for
+        at(p, "late.mp4");
+        m = remuxer(p, k == 2 ? PION_FFMPEG_COPY_AUDIO : PION_FFMPEG_COPY_ALL);
+        EQ(out_add(m, late_film, late_len, 0, PION_FFMPEG_UNKNOWN), 0);
+        EQ(pion_ffmpeg_remux_start(m), 0);
+        info[0] = 0;
+        while (info[0] <= (k == 1 ? 500000 : 0)) {
+            EQ(pion_ffmpeg_remux_step(m, 0, info), 1);
+        }
+        EQ(pion_ffmpeg_remux_stop(m), 0);
+        EQ(out_steps_on(m), k == 0 ? PION_FFMPEG_E_EMPTY : 0);
+        EQ(pion_ffmpeg_remux_close(m), 0);
+        EQ(unlink(p), k == 0 ? -1 : 0);
+    }
+    pion_ffmpeg_free(late_film);
+
+    // A file that is stopped is one as well, with chapters no longer than it is.
+    at(p, "stopped.mp4");
+    m = remuxer(p, PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_describe(m, NAMES(ABOUT), ABOUT_CELLS, NULL, 0), 0); // chapters up to 0.5, 1 and 2 s
+    EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
+    EQ(pion_ffmpeg_remux_start(m), 0);
+    while (pion_ffmpeg_remux_step(m, 0, info) == 1 && info[0] < 800000) {
+    }
+    EQ(pion_ffmpeg_remux_stop(m), 0);
+    int32_t rc;
+    while ((rc = pion_ffmpeg_remux_step(m, 0, info)) == 1) {
+    }
+    EQ(rc, 0);
+    CHECK(info[0] >= 800000 && info[0] < 1200000);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    int64_t size = 0;
+    uint8_t *whole = slurp(p, &size);
+    int n = out_count(whole, size);
+    CHECK(n >= 20 && n < 30);
+    free(whole);
+    AVFormatContext *f = NULL;
+    CHECK(avformat_open_input(&f, p, NULL, NULL) == 0);
+    EQ(f->nb_chapters, info[0] > 1000000 ? 3 : 2);
+    const AVChapter *last = f->chapters[f->nb_chapters - 1];
+    int64_t over = av_rescale_q(last->end, last->time_base, (AVRational){1, 1000000}) - info[0];
+    CHECK(over > -2000 && over < 2000);
+    avformat_close_input(&f);
+    EQ(unlink(p), 0);
+
+    // In fragments it has to say them at the beginning. Options come before the first input.
+    m = remuxer(p, PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_options(m, NAMES("movflags=+frag_keyframe+empty_moov\n") - 1), 0);
+    EQ(pion_ffmpeg_remux_describe(m, NAMES(ABOUT), ABOUT_CELLS, NULL, 0), 0);
+    EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
+    EQ(out_steps(m), 0);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    CHECK(avformat_open_input(&f, p, NULL, NULL) == 0);
+    EQ(f->nb_chapters, 3);
+    avformat_close_input(&f);
+    EQ(unlink(p), 0);
+    m = remuxer(p, PION_FFMPEG_COPY_ALL);
+    EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
+    EQ(pion_ffmpeg_remux_options(m, "", 0), PION_FFMPEG_E_STATE);
+
+    // A stream of another file that would begin only behind the end is none that is missing, once it was stopped.
+    char late[512];
+    make(at(late, "late.mp4"), NAMES(OUT_MP4), 400000);
+    EQ(pion_ffmpeg_remux_track(m, late, (int64_t)strlen(late), NULL, 0, 1, 1500000, NULL, 0, 0), 0);
+    EQ(pion_ffmpeg_remux_start(m), 0);
+    while (pion_ffmpeg_remux_step(m, 0, info) == 1 && info[0] < 500000) {
+    }
+    EQ(pion_ffmpeg_remux_stop(m), 0);
+    while ((rc = pion_ffmpeg_remux_step(m, 0, info)) == 1) {
+    }
+    EQ(rc, 0);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    CHECK(unlink(p) == 0 && unlink(late) == 0);
+    pion_ffmpeg_free(film);
+}
+
+static void test_outlet_copy_refused(void) {
+    int64_t len = 0;
+    uint8_t *film = out_film(NAMES(OUT_MP4), RED, sizeof(RED), &len);
+    static const struct {
+        const char *format, *options;
+        int32_t why;
+    } bad[] = {
+        {"", "", PION_FFMPEG_E_BAD_ARG},
+        {"avi", "", PION_FFMPEG_E_BAD_ARG},
+        {"hls", "", PION_FFMPEG_E_BAD_ARG},
+        {"tee", "", PION_FFMPEG_E_BAD_ARG},
+        {"mp4", "movflags=+faststart\n", PION_FFMPEG_E_BAD_ARG},
+        {"mp4", "movflags=+global_sidx\n", PION_FFMPEG_E_BAD_ARG},
+        {"mpegts", "nonsense=1\n", PION_FFMPEG_E_BAD_OPTION},
+    };
+    for (int i = 0; i < (int)(sizeof(bad) / sizeof(bad[0])); i++) {
+        if (bad[i].format[0] != 0 && av_guess_format(bad[i].format, NULL, NULL) == NULL) {
+            printf("skipped: a copy as %s, not in this build\n", bad[i].format);
+            continue;
+        }
+        int64_t outlet = pion_ffmpeg_outlet_new(1000, 60000);
+        int64_t m = out_remuxer(outlet, bad[i].format);
+        if (bad[i].options[0] == 0) {
+            EQ(m, bad[i].why);
+        } else {
+            CHECK(m > 0);
+            EQ(pion_ffmpeg_remux_options(m, bad[i].options, (int64_t)strlen(bad[i].options)), bad[i].why);
+            EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), PION_FFMPEG_E_STATE);
+            EQ(pion_ffmpeg_remux_close(m), 0);
+        }
+        EQ(pion_ffmpeg_outlet_next(outlet, 5000, &(uint8_t *){NULL}, &(int32_t){0}), PION_FFMPEG_E_OUTLET_BROKEN);
+        EQ(out_remuxer(outlet, "mpegts"), PION_FFMPEG_E_BAD_ARG); // it is used up
+        EQ(pion_ffmpeg_outlet_close(outlet), 0);
+        EQ(out_remuxer(outlet, "mpegts"), PION_FFMPEG_E_BAD_HANDLE);
+    }
+    int64_t outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 20, 1000);
+    int64_t m = out_remuxer(outlet, "mp4");
+    CHECK(m > 0);
+    EQ(pion_ffmpeg_remux_options(m, "", 0), 0);
+    EQ(pion_ffmpeg_remux_options(m, "", 0), PION_FFMPEG_E_STATE); // once
+    EQ(pion_ffmpeg_remux_add(m, NULL, 0, film, len, 600000, PION_FFMPEG_UNKNOWN, PION_FFMPEG_CLIP_HIDE, &(int64_t){0}),
+       PION_FFMPEG_E_MP4_ONLY);
+    // The cover of the film is none that these fragments can hold: the rest is copied.
+    EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
+    EQ(pion_ffmpeg_remux_options(m, "", 0), PION_FFMPEG_E_STATE);
+    EQ(out_steps(m), 0);
+    taken_t t = {0};
+    out_take(outlet, 0, &t);
+    EQ(t.end, 0);
+    EQ(out_count(t.data, t.len), FRAMES);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    EQ(pion_ffmpeg_outlet_close(outlet), 0);
+    free(t.data);
+    // Asked for by name it is an error; and Matroska has a place for it.
+    outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 20, 1000);
+    m = pion_ffmpeg_remux_open_outlet(outlet, "mp4", 3, PION_FFMPEG_COPY_ONLY, (int64_t[]){0, 1, 2}, 3);
+    EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), PION_FFMPEG_E_CONTAINER);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    EQ(pion_ffmpeg_outlet_close(outlet), 0);
+    outlet = pion_ffmpeg_outlet_new(INT64_C(1) << 20, 1000);
+    m = out_remuxer(outlet, "matroska");
+    EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
+    EQ(out_steps(m), 0);
+    t = (taken_t){0};
+    out_take(outlet, 0, &t);
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1}, r = pion_ffmpeg_reader_open_bytes(t.data, t.len, cfg);
+    CHECK(r > 0);
+    uint8_t *got = NULL;
+    EQ(pion_ffmpeg_reader_cover(r, &got), (int64_t)sizeof(RED));
+    pion_ffmpeg_free(got);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    EQ(pion_ffmpeg_remux_close(m), 0);
+    EQ(pion_ffmpeg_outlet_close(outlet), 0);
+    free(t.data);
+    // An outlet that a writer has is no remuxer's.
+    outlet = pion_ffmpeg_outlet_new(1000, 1000);
+    int64_t w = out_open(outlet, 1, 1, NAMES(OUT_TS));
+    CHECK(w > 0);
+    EQ(out_remuxer(outlet, "mpegts"), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    EQ(pion_ffmpeg_outlet_close(outlet), 0);
+    pion_ffmpeg_free(film);
+}
+
+// The same few slots: one copies, one takes, and one stops the copy or closes either end at any moment.
+static void test_outlet_copy_race(void) {
+    int64_t len = 0;
+    uint8_t *film = out_film(NAMES(OUT_TS), NULL, 0, &len);
+    for (int round = 0; round < 90; round++) {
+        int64_t outlet = pion_ffmpeg_outlet_new(500, 60000);
+        int64_t m = out_remuxer(outlet, "mpegts");
+        CHECK(m > 0);
+        EQ(out_add(m, film, len, 0, PION_FFMPEG_UNKNOWN), 0);
+        pthread_t t[2];
+        int kind = round % 3;
+        closer_t c = {kind == 0 ? outlet : m, kind == 0 ? 0 : kind + 1, round / 3 % 5};
+        CHECK(pthread_create(&t[0], NULL, out_drain, &outlet) == 0 && pthread_create(&t[1], NULL, out_closer, &c) == 0);
+        int32_t rc = out_steps(m);
+        CHECK(rc == 0 || rc == (kind == 0 ? PION_FFMPEG_E_OUTLET_CLOSED : kind == 1 ? PION_FFMPEG_E_BAD_HANDLE : PION_FFMPEG_E_EMPTY));
+        pthread_join(t[1], NULL);
+        EQ(kind == 1 ? 0 : pion_ffmpeg_remux_close(m), 0);
+        EQ(kind == 0 ? 0 : pion_ffmpeg_outlet_close(outlet), 0);
+        pthread_join(t[0], NULL);
+    }
+    pion_ffmpeg_free(film);
 }
 
 static void test_outlet(void) {
@@ -741,4 +1156,8 @@ static void test_outlet(void) {
     test_outlet_fails();
     test_outlet_refused();
     test_outlet_race();
+    test_outlet_copies();
+    test_outlet_copy_ends();
+    test_outlet_copy_refused();
+    test_outlet_copy_race();
 }

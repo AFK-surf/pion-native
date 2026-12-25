@@ -156,7 +156,8 @@ There are no performance numbers yet: they wait for measurements on an idle mach
 `Auto` prefers.
 
 On Windows and macOS nothing about speed has been measured at all. What was checked there is that it works: the test suite
-runs on GitHub's Windows Server 2025 and macOS machines, for every change. For iOS it only compiles; it never ran there.
+runs on GitHub's Windows Server 2025 and macOS 15 machines, for every change, and ran on a Mac with macOS 27.3. For iOS the
+C part was compiled, for devices and for the simulator; nothing ever ran there, neither on a device nor in the simulator.
 
 ## Limits
 

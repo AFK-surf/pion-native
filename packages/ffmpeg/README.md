@@ -409,6 +409,39 @@ for m in burnt.missing_text()? {
 - **Refused**: raw H.264 and AVI with B-frames, whose packets have no times (`COPY_NO_TIMES`); part of a FLAC stream in a `.flac` file, whose frames are numbered (`COPY_CONTAINER`: use `.mka` or `.mp4`); a file whose streams lie so far apart that more than 64 MiB would have to wait in memory for the end of the picture (`Limit`; the file itself may be fine).
 - **Index of an MP4**: at the end, as FFmpeg does by default, so a web page has to ask for the end of the file before it can play. `index_first` puts it at the beginning: the file is then written twice, the second time in the last `step`, which can take as long as copying it (a `close` stops that too). MP4 and MOV only (`COPY_MP4_ONLY`).
 
+### Subtitles that are pictures (`SubtitleReader`)
+
+Those of Blu-rays (PGS), DVDs and DVB broadcasts are small pictures with times and places, no text. This reads them one at a time and puts them into a film for players that cannot show them:
+
+```pion
+let s = ffmpeg::SubtitleReader::open(ffmpeg::Source::File("film.mkv"))? // or a .sup, or the .idx of a DVD
+let f = ffmpeg::Filter::open(
+  "[in][sub]overlay=eof_action=pass:format=gbrp",
+  [ffmpeg::video_input(1920, 1080, 24), ffmpeg::video_input(1920, 1080, 24, label="sub")],
+)?
+// Whenever `f.receive()` says `Needs(1)`:
+match s.next()? {
+  Some(sub) => {
+    let _ = f.send_subtitle(sub, input=1)?
+  }
+  None => f.end(input=1)?
+}
+```
+
+[`examples/burn`](examples/burn/src/main.pion) is the whole program, with sound, HDR and subtitles of another size than the film: `pionc run examples/burn -- in.mkv film.sup out.mp4`.
+
+- **What comes**: `next` gives what is on from `start_us` to `end_us`, with one or more rectangles at once. `rgba` has rows of exactly `width * 4` bytes, and colours that are not multiplied with alpha. `end_us` is `None` only for a last one that nothing ends. DVB broadcasts name a time after which one goes at the latest; FFmpeg's own encoder writes 30 s.
+- **Places** belong to a picture of `width` by `height`, which the subtitles name, not always the size of the video. Those that name none (some DVDs) get that of the video in the same file; without one it is `Other(NO_CANVAS)`.
+- **Which ones**: without `stream`, the default one of those that are pictures, or else the first of them. Is there only text, it is `Other(NO_BITMAPS)`, and `NoStream` when there are no subtitles at all.
+- **Times** are by the same clock as the pictures that a `Reader` gives of that file. In a file with nothing but subtitles they are as written there, so that a `.sup` or `.idx` fits the film it was made for.
+- **`seek`** makes `next` begin with the subtitle that is on at that time, with its real start. For that it reads from 10 seconds before, and as long as nothing there says what is on, from twice as far back each time, down to the beginning.
+- **Damage** is an error (`InvalidData`), also where FFmpeg only logs it and goes on. The next `next` goes on behind it. It comes before the subtitle that was on by then, which waits for its end and still comes.
+- **HDR**: with `transfer` (that of the film, from `StreamInfo`) the colours are converted from BT.709 to BT.2020 and to PQ or HLG, with white at 203 cd/m2 as BT.2408 has it. Read the film with `Hdr::Keep` and `Rgba16`, and let `overlay` work in `format=yuv444p10`: outside the subtitles the film then stays the same to 1 of 1024 steps. FFmpeg knows that format there from 6.1 on. Before, `yuv422p10` is the best it has, which changes hard edges between colours by up to 9 of 1024 all over the picture.
+- **`eof_action=pass`** ends the film with its last picture. Without it `overlay` repeats that picture once more where a subtitle ends or begins later than the film.
+- **Same as `ffmpeg`**: `ffmpeg -filter_complex overlay` (7.1) gives the same pictures to 1 of 255 steps at the same times, but for two things. It leaves out a subtitle that starts at 0 s in the first picture, and without `eof_action=pass` it adds a picture at the end.
+- **Cost**: other streams are passed over without decoding. Opening a Matroska file of 1 GB (400 s) took 12 ms at most and reading all its 134 subtitles 0.8 to 1.0 s, on a busy 8-core x86_64 Linux machine with the file in memory: the file is read once from end to end.
+- **Limits**: no text comes out of them, that needs a program for character recognition. FFmpeg does not cut PGS pictures where the disc asks for that (rare), so they show whole. A DVB stream that carries several services in one gives them all together, as with `ffmpeg`. An `.idx` needs its `.sub` beside it, so it opens as `File` only. `send_subtitle` leaves out what lies outside the picture; `ffmpeg` leaves out that whole rectangle.
+
 ## Safety
 
 - Handles are private, checked by generation and closed by draining: a call after `close`, on any thread, is `BadHandle`. Calls on one handle run one at a time; different handles run in parallel.

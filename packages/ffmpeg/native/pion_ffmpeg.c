@@ -456,6 +456,8 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_VERSION: own = "an FFmpeg library of another major version than its headers"; break;
     case PION_FFMPEG_E_BAD_COVER: own = "the cover is no JPEG or PNG picture"; break;
     case PION_FFMPEG_E_NO_DEPTH: own = "HDR needs an encoder and a pixel format with 10 bits a colour"; break;
+    case PION_FFMPEG_E_NO_BITMAPS: own = "these subtitles are text, not pictures"; break;
+    case PION_FFMPEG_E_NO_CANVAS: own = "nothing in the input says how large the picture under these subtitles is"; break;
     case PION_FFMPEG_E_NO_TEXT: own = "these subtitles cannot be read as text"; break;
     case PION_FFMPEG_E_NOMEM: own = "memory allocation failed"; break;
     case PION_FFMPEG_E_FEED_TIMEOUT: own = "the feed gave nothing for too long"; break;
@@ -1343,6 +1345,11 @@ typedef struct kept {
     int shown;     // how many pictures of this packet the device has shown
 } kept_t;
 
+struct reader;
+struct bitmaps;
+static void bitmaps_free(struct bitmaps *b);
+static int32_t seek_bitmaps(struct reader *r, const struct pion_ffmpeg_slot *slot, int64_t pos_us);
+
 typedef struct reader {
     AVFormatContext *fmt;
     AVIOContext *io; // from memory, a feed or parts only
@@ -1382,6 +1389,7 @@ typedef struct reader {
     tone_t *tone; // for HDR as SDR, once there is some
     int lit;      // the cells below are filled: by the container, then by each picture that says something itself
     int64_t light[PION_FFMPEG_LIGHT_CELLS];
+    struct bitmaps *bitmaps; // it reads subtitles that are pictures, and nothing else
 } reader_t;
 
 static int mem_read(void *opaque, uint8_t *buf, int size) {
@@ -1483,6 +1491,7 @@ static void reader_free(reader_t *r) {
         parts_drop(r->parts);
     }
 #endif
+    bitmaps_free(r->bitmaps);
     forget_kept(r, r->n_kept);
     free(r->kept);
     avcodec_free_context(&r->video.ctx);
@@ -1859,6 +1868,24 @@ static int32_t explain_refusal(const reader_t *r, const char *url) {
 }
 #endif
 
+static int open_format(AVFormatContext **fmt, const char *url, const AVInputFormat *format) {
+    AVDictionary *opts = NULL;
+    // A playlist in memory names files of whoever made it: "none" matches no protocol.
+    int rc = av_dict_set(&opts, "protocol_whitelist", url == NULL ? "none" : "file", 0);
+#if !defined(__EMSCRIPTEN__)
+    if (rc >= 0) {
+        char *formats = safe_formats();
+        rc = formats == NULL ? AVERROR(ENOMEM) : av_dict_set(&opts, "format_whitelist", formats, 0);
+        av_free(formats);
+    }
+#endif
+    if (rc >= 0) {
+        rc = avformat_open_input(fmt, url, format, &opts); // frees and clears it on failure
+    }
+    av_dict_free(&opts);
+    return rc;
+}
+
 // Opens `url`, or `r->feed`, `r->parts` or `r->mem` when it is NULL.
 static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     r->video.index = -1;
@@ -1900,20 +1927,7 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
         }
         r->fmt->pb = r->io;
     }
-    AVDictionary *opts = NULL;
-    // A playlist in memory names files of whoever made it: "none" matches no protocol.
-    int rc = av_dict_set(&opts, "protocol_whitelist", url == NULL ? "none" : "file", 0);
-#if !defined(__EMSCRIPTEN__)
-    if (rc >= 0) {
-        char *formats = safe_formats();
-        rc = formats == NULL ? AVERROR(ENOMEM) : av_dict_set(&opts, "format_whitelist", formats, 0);
-        av_free(formats);
-    }
-#endif
-    if (rc >= 0) {
-        rc = avformat_open_input(&r->fmt, url, format, &opts); // frees and clears r->fmt on failure
-    }
-    av_dict_free(&opts);
+    int rc = open_format(&r->fmt, url, format);
 #if !defined(__EMSCRIPTEN__)
     if (rc == AVERROR(EINVAL) && format == NULL) {
         return explain_refusal(r, url);
@@ -3129,6 +3143,11 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     reader_t *r = s->obj;
+    if (r->bitmaps != NULL) {
+        int32_t st = seek_bitmaps(r, s, pos_us);
+        release(s);
+        return st;
+    }
     if (r->parts != NULL) { // these only go on
         r->skip_us = pos_us;
         int32_t lost = r->lost;
@@ -6441,6 +6460,8 @@ typedef struct filter_input {
     int64_t base;    // when the last picture or block whose time was given starts, in ticks
     int64_t count;   // pictures / samples from there on
     int over;        // ended by the caller, or the graph takes no more
+    int64_t clear_us; // when the subtitle given last is over; UNKNOWN = nothing to clear
+    int lasts;       // that subtitle has no end
 } filter_input_t;
 
 // A frame that came out and was not taken yet.
@@ -6465,6 +6486,9 @@ typedef struct filter_output {
     int told;        // and the caller of `next_of` for any output knows
     int closed;      // the caller wants no more
 } filter_output_t;
+
+struct filter;
+static int32_t send_clear(struct filter *f, filter_input_t *in, int64_t next_us);
 
 typedef struct filter {
     AVFilterGraph *graph;
@@ -6547,6 +6571,7 @@ static int32_t check_filter_cfg(const int64_t *cfg) {
 static int32_t open_input(filter_t *f, filter_input_t *in, const int64_t *cfg, const AVFilterInOut *to) {
     char args[256];
     in->kind = (int)cfg[PION_FFMPEG_FIN_KIND];
+    in->clear_us = PION_FFMPEG_UNKNOWN;
     in->w = (int)cfg[PION_FFMPEG_FIN_WIDTH];
     in->h = (int)cfg[PION_FFMPEG_FIN_HEIGHT];
     in->rate = (int)cfg[PION_FFMPEG_FIN_RATE];
@@ -7012,6 +7037,8 @@ int32_t pion_ffmpeg_filter_video(int64_t h, int32_t index, const uint8_t *rgba, 
     if (in != NULL && rgba != NULL && width == in->w && height == in->h &&
         len == (int64_t)width * height * pixel_of(in->deep)) {
         t_lost = ((filter_t *)s->obj)->lost;
+        in->clear_us = PION_FFMPEG_UNKNOWN;
+        in->lasts = 0;
         rc = in->over ? 0 : filter_send(s->obj, in, rgba, 1, pts_us);
         t_lost = NULL;
     }
@@ -7045,12 +7072,13 @@ int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index) {
     filter_input_t *in = input_at(s->obj, index, 0);
     int rc = in == NULL ? PION_FFMPEG_E_BAD_ARG : 0;
     if (in != NULL && !in->over) {
-        in->over = 1;
         refresh(s->obj);
         t_lost = ((filter_t *)s->obj)->lost;
+        int32_t cleared = send_clear(s->obj, in, PION_FFMPEG_UNKNOWN);
+        in->over = 1;
         rc = av_buffersrc_close(in->src, input_next(in), 0);
         t_lost = NULL;
-        rc = rc == AVERROR_EOF ? 0 : rc;
+        rc = cleared < 0 ? cleared : rc == AVERROR_EOF ? 0 : rc;
     }
     release(s);
     return rc < 0 ? status_of(rc) : 0;
@@ -9582,3 +9610,5 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
     remux_free(unpublish(h, PION_FFMPEG_SLOT_REMUX, &rc));
     return rc;
 }
+
+#include "pion_ffmpeg_subs.h" // subtitles that are pictures

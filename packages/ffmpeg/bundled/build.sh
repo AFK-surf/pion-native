@@ -250,17 +250,19 @@ build_openh264() { # its headers only: the library is Cisco's, and the program's
 }
 
 # What `slim` keeps, beside what these select.
-SLIM_DECODERS="h264 hevc vp8 vp9 av1 libdav1d mpeg4 mpeg2video ffv1 mjpeg png gif webp bmp aac mp3 mp2 opus vorbis flac alac ac3 pcm_s16le pcm_s16be pcm_s24le pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_mulaw subrip ass webvtt movtext"
-SLIM_ENCODERS="mpeg4 mpeg2video ffv1 mjpeg png gif aac mp2 flac pcm_s16le pcm_s24le pcm_f32le subrip ass webvtt movtext"
-SLIM_MUXERS="mp4 mov ipod tgp matroska matroska_audio webm mpegts mp3 wav flac ogg opus gif image2 adts avi null srt ass webvtt"
-SLIM_DEMUXERS="mov matroska mpegts mp3 wav flac ogg gif image2 image2pipe image_png_pipe image_jpeg_pipe image_webp_pipe image_bmp_pipe aac avi concat hls srt ass webvtt"
+SLIM_DECODERS="h264 hevc vp8 vp9 av1 libdav1d mpeg4 mpeg2video ffv1 mjpeg png gif webp bmp aac mp3 mp2 opus vorbis flac alac ac3 pcm_s16le pcm_s16be pcm_s24le pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_mulaw subrip ass webvtt movtext pgssub dvdsub dvbsub ccaption rawvideo"
+SLIM_ENCODERS="mpeg4 mpeg2video ffv1 mjpeg png gif aac mp2 flac pcm_s16le pcm_s24le pcm_f32le subrip ass webvtt movtext rawvideo"
+# The last two are for the tests, which make their own files.
+SLIM_ENCODERS="$SLIM_ENCODERS dvdsub dvbsub"
+SLIM_MUXERS="mp4 mov ipod tgp matroska matroska_audio webm mpegts mp3 wav flac ogg opus gif image2 adts avi null srt ass webvtt h264 hevc rawvideo pcm_s16le dash segment"
+SLIM_DEMUXERS="mov matroska mpegts mp3 wav flac ogg gif image2 image2pipe image_png_pipe image_jpeg_pipe image_webp_pipe image_bmp_pipe aac avi concat hls srt ass webvtt sup vobsub h264 hevc rawvideo pcm_s16le pcm_s24le pcm_f32le pcm_u8"
 SLIM_FILTERS="buffer buffersink abuffer abuffersink scale format fps crop pad overlay rotate transpose hflip vflip setpts asetpts trim atrim fade afade setsar setdar colorbalance colorchannelmixer hue lut3d unsharp gblur drawbox concat split asplit null anull aformat aresample volume amix atempo loudnorm highpass lowpass equalizer acompressor alimiter xfade acrossfade thumbnail tile yadif bwdif palettegen paletteuse chromakey colorkey alphamerge color testsrc testsrc2 sine anullsrc hwupload hwdownload curves lut lut1d hstack vstack xstack negate normalize mix amerge pan channelmap adelay apad tpad zoompan loop aloop select aselect settb asettb copy acopy anullsink nullsink interleave ainterleave metadata ametadata psnr movie amovie arnndn exposure colortemperature colorlevels vibrance selectivecolor vignette dynaudnorm silencedetect tonemap"
 # Refused by the package whatever their options, as `hls` is behind `movie`; there so that its refusals are
 # tested on a slim build too.
 SLIM_FILTERS="$SLIM_FILTERS sendcmd asendcmd cue acue realtime arealtime removelogo"
-# And three muxers for the tests: `hls`, which is refused as an output, `framemd5`, which lists the packets of
-# a file, and `nut`, which can say times no other container can.
-SLIM_MUXERS="$SLIM_MUXERS hls framemd5 nut"
+# And four muxers for the tests: `hls`, which is refused as an output, `framemd5`, which lists the packets of
+# a file, and `nut`, which can say times no other container can; `mpeg2vob` for a DVD's subtitles.
+SLIM_MUXERS="$SLIM_MUXERS hls framemd5 nut mpeg2vob"
 SLIM_DEMUXERS="$SLIM_DEMUXERS nut"
 
 configure_ffmpeg() {

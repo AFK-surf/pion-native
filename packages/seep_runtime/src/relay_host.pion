@@ -1039,6 +1039,9 @@ pub fn serve_relay_loop_with_tls(
                                   while oi < outs.length() {
                                     match outs[oi] {
                                       tls13::Output::Send(rec) => {
+                                        if conns.get(id).is_none() {
+                                          break
+                                        }
                                         net::wq_push_bytes(c.wq, rec)
                                         if c.mode is RelayConnMode::PktWs {
                                           match net::wq_flush_result(w, c.fd, c.wq) {

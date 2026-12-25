@@ -1,0 +1,1357 @@
+///| Passive-storage adapters implementing `seep::BlindStore` over `seep_runtime::HttpHop`:
+///|   - `S3BlindStore` (AWS SigV4, HEAD existence check, Range reads, streaming PUT/GET)
+///|   - `WebDavBlindStore` (PROPFIND Depth:0 existence check, atomic PUT+MOVE, streaming PUT/GET)
+///|   - `MailboxBlindStore` (relay `/v1/mailbox/` via `seep_mailbox`, `can_delete() == false`)
+
+import "base64"
+import "crypto"
+import "fs_ops"
+import "seep"
+import "seep_mailbox"
+import "seep_runtime"
+import "seep_s3"
+import "seep_webdav"
+import "url"
+
+///| Snapshot of passive-storage HTTP traffic counters.
+pub struct BlindTrafficStats {
+  pub sent_bytes : Int64
+  pub received_bytes : Int64
+  pub request_count : Int64
+  pub retry_count : Int64
+}
+
+struct BlindTrafficCounters {
+  mut sent_bytes : Int64
+  mut received_bytes : Int64
+  mut request_count : Int64
+  mut retry_count : Int64
+}
+
+fn blind_traffic_new() -> BlindTrafficCounters {
+  BlindTrafficCounters::{ sent_bytes: 0L, received_bytes: 0L, request_count: 0L, retry_count: 0L }
+}
+
+fn blind_traffic_record(
+  counters : Mutex[BlindTrafficCounters],
+  attempts : Array[seep_runtime::HttpAttemptTraffic],
+) -> Unit {
+  counters.with_lock(fn(c : BlindTrafficCounters) -> Unit {
+    let mut i = 0
+    while i < attempts.length() {
+      let a = attempts[i]
+      if a.body_sent_bytes > 0L || a.body_received_bytes > 0L || a.status != 0 {
+        c.request_count = c.request_count + 1L
+        c.sent_bytes = c.sent_bytes + a.body_sent_bytes
+        c.received_bytes = c.received_bytes + a.body_received_bytes
+        if a.is_retry {
+          c.retry_count = c.retry_count + 1L
+        }
+      }
+      i = i + 1
+    }
+  })
+}
+
+fn blind_traffic_snapshot(counters : Mutex[BlindTrafficCounters]) -> BlindTrafficStats {
+  counters.with_lock(fn(c : BlindTrafficCounters) -> BlindTrafficStats {
+    BlindTrafficStats::{
+      sent_bytes: c.sent_bytes,
+      received_bytes: c.received_bytes,
+      request_count: c.request_count,
+      retry_count: c.retry_count,
+    }
+  })
+}
+
+fn find_header_ci(headers : Array[(String, String)], name : String) -> Option[String] {
+  let target = ascii_lower_str(name)
+  let mut i = 0
+  while i < headers.length() {
+    let (k, v) = headers[i]
+    if ascii_lower_str(k) == target {
+      return Some(v)
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn ascii_lower_str(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length())
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn merge_extra_headers(
+  base : Array[(String, String)],
+  extra : Array[(String, String)],
+) -> Array[(String, String)] {
+  if extra.length() == 0 {
+    return base
+  }
+  let out : Array[(String, String)] = []
+  for h in base {
+    out.push(h)
+  }
+  for h in extra {
+    out.push(h)
+  }
+  out
+}
+
+fn s3_to_seep_err(e : seep_s3::S3Error) -> seep::SeepError {
+  match e {
+    seep_s3::S3Error::AuthFailed(_, _) => seep::SeepError::Authentication
+    seep_s3::S3Error::InvalidResponse(_) | seep_s3::S3Error::InvalidConfig(_) => seep::SeepError::InvalidFrame
+    _ => seep::SeepError::Storage
+  }
+}
+
+fn webdav_to_seep_err(e : seep_webdav::WebDavError) -> seep::SeepError {
+  match e {
+    seep_webdav::WebDavError::AuthFailed(_, _) => seep::SeepError::Authentication
+    seep_webdav::WebDavError::InvalidResponse(_) | seep_webdav::WebDavError::InvalidConfig(_) => seep::SeepError::InvalidFrame
+    _ => seep::SeepError::Storage
+  }
+}
+
+fn s3_headers_from_hop(headers : Array[(String, String)]) -> Array[seep_s3::HttpHeader] {
+  let out : Array[seep_s3::HttpHeader] = []
+  for h in headers {
+    out.push(seep_s3::HttpHeader::new(h.0, h.1))
+  }
+  out
+}
+
+fn hop_headers_from_s3(headers : Array[seep_s3::HttpHeader]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for h in headers {
+    out.push((h.name, h.value))
+  }
+  out
+}
+
+fn webdav_headers_from_hop(headers : Array[(String, String)]) -> Array[seep_webdav::HttpHeader] {
+  let out : Array[seep_webdav::HttpHeader] = []
+  for h in headers {
+    out.push(seep_webdav::HttpHeader::new(h.0, h.1))
+  }
+  out
+}
+
+fn hop_headers_from_webdav(headers : Array[seep_webdav::HttpHeader]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for h in headers {
+    out.push((h.name, h.value))
+  }
+  out
+}
+
+fn webdav_headers_from_pairs(headers : Array[(String, String)]) -> Array[seep_webdav::HttpHeader] {
+  let out : Array[seep_webdav::HttpHeader] = []
+  for h in headers {
+    out.push(seep_webdav::HttpHeader::new(h.0, h.1))
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. S3BlindStore (SigV4 + HEAD exists + Range + streaming PUT/GET)
+// ---------------------------------------------------------------------------------------------
+
+let max_s3_list_pages : Int = 256
+
+struct S3ListCursor {
+  prefix : String
+  start_after : Option[String]
+  mut token : Option[String]
+  mut pending : Array[String]
+  mut pending_head : Int
+  mut exhausted : Bool
+  seen_tokens : Map[String, Bool]
+  mut pages_fetched : Int
+}
+
+fn s3_str_cmp(a : String, b : String) -> Int {
+  let la = a.length()
+  let lb = b.length()
+  let m = if la < lb { la } else { lb }
+  let mut i = 0
+  while i < m {
+    let ca = a.code_unit_at(i)
+    let cb = b.code_unit_at(i)
+    if ca != cb {
+      return ca - cb
+    }
+    i = i + 1
+  }
+  la - lb
+}
+
+fn s3_trim_and_collapse_spaces(s : String) -> String {
+  let n = s.length()
+  let mut start = 0
+  while start < n && (s.code_unit_at(start) == 32 || s.code_unit_at(start) == 9) {
+    start = start + 1
+  }
+  let mut end = n
+  while end > start && (s.code_unit_at(end - 1) == 32 || s.code_unit_at(end - 1) == 9) {
+    end = end - 1
+  }
+  let sb = StringBuilder::with_capacity(end - start)
+  let mut i = start
+  let mut in_space = false
+  while i < end {
+    let c = s.code_unit_at(i)
+    if c == 32 || c == 9 {
+      if !in_space {
+        sb.write_byte(b' ')
+        in_space = true
+      }
+    } else {
+      sb.write_byte(c.to_byte())
+      in_space = false
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///| Re-sign a `PUT` request specification from `seep_s3` for streaming bodies using
+///| SigV4 `UNSIGNED-PAYLOAD` (`x-amz-content-sha256: UNSIGNED-PAYLOAD`).
+pub fn sign_s3_put_unsigned_payload(
+  cfg : seep_s3::S3Config,
+  base_spec : seep_s3::HttpRequestSpec,
+  amz_date : String,
+) -> Result[Array[(String, String)], BlindHostError] {
+  if amz_date.length() != 16 {
+    return Err(BlindHostError::InvalidConfig("amz_date must be YYYYMMDDTHHMMSSZ"))
+  }
+  let date_stamp = amz_date.slice(0, 8)
+  let payload_hash = "UNSIGNED-PAYLOAD"
+  let norm : Array[(String, String)] = []
+  let out_headers : Array[(String, String)] = []
+  let mut has_amz_date = false
+  let mut has_payload_hash = false
+  for h in base_spec.headers {
+    let lname = ascii_lower_str(h.name)
+    if lname == "authorization" || lname == "content-length" {
+      continue
+    }
+    let hval = if lname == "x-amz-content-sha256" {
+      has_payload_hash = true
+      payload_hash
+    } else if lname == "x-amz-date" {
+      has_amz_date = true
+      amz_date
+    } else {
+      s3_trim_and_collapse_spaces(h.value)
+    }
+    norm.push((lname, hval))
+    out_headers.push((lname, hval))
+  }
+  if !has_payload_hash {
+    norm.push(("x-amz-content-sha256", payload_hash))
+    out_headers.push(("x-amz-content-sha256", payload_hash))
+  }
+  if !has_amz_date {
+    norm.push(("x-amz-date", amz_date))
+    out_headers.push(("x-amz-date", amz_date))
+  }
+
+  let mut a = 1
+  while a < norm.length() {
+    let cur = norm[a]
+    let mut b = a - 1
+    while b >= 0 && s3_str_cmp(norm[b].0, cur.0) > 0 {
+      norm[b + 1] = norm[b]
+      b = b - 1
+    }
+    norm[b + 1] = cur
+    a = a + 1
+  }
+
+  let canon_hdrs = StringBuilder::with_capacity(256)
+  let signed_hdrs = StringBuilder::with_capacity(128)
+  let mut k = 0
+  let mut first_signed = true
+  while k < norm.length() {
+    let hname = norm[k].0
+    if !first_signed {
+      signed_hdrs.write_byte(b';')
+    }
+    first_signed = false
+    signed_hdrs.write_string(hname)
+    canon_hdrs.write_string(hname)
+    canon_hdrs.write_byte(b':')
+    canon_hdrs.write_string(norm[k].1)
+    k = k + 1
+    while k < norm.length() && norm[k].0 == hname {
+      canon_hdrs.write_byte(b',')
+      canon_hdrs.write_string(norm[k].1)
+      k = k + 1
+    }
+    canon_hdrs.write_byte(b'\n')
+  }
+
+  let raw_path = base_spec.path
+  let qpos = raw_path.index_of("?")
+  let canon_uri = if qpos >= 0 {
+    let p = raw_path.slice(0, qpos)
+    if p.length() == 0 { "/" } else { p }
+  } else if raw_path.length() == 0 {
+    "/"
+  } else {
+    raw_path
+  }
+  let canon_query = if qpos >= 0 && qpos + 1 < raw_path.length() {
+    raw_path.slice(qpos + 1, raw_path.length())
+  } else {
+    ""
+  }
+  let signed_headers_text = signed_hdrs.to_string()
+  let creq_sb = StringBuilder::with_capacity(512)
+  creq_sb.write_string("PUT")
+  creq_sb.write_byte(b'\n')
+  creq_sb.write_string(canon_uri)
+  creq_sb.write_byte(b'\n')
+  creq_sb.write_string(canon_query)
+  creq_sb.write_byte(b'\n')
+  creq_sb.write_string(canon_hdrs.to_string())
+  creq_sb.write_byte(b'\n')
+  creq_sb.write_string(signed_headers_text)
+  creq_sb.write_byte(b'\n')
+  creq_sb.write_string(payload_hash)
+  let canonical_request = creq_sb.to_string()
+
+  let cred_scope = date_stamp + "/" + cfg.region + "/s3/aws4_request"
+  let creq_hash = crypto::sha256_hex(canonical_request.to_bytes())
+  let string_to_sign = "AWS4-HMAC-SHA256\n" + amz_date + "\n" + cred_scope + "\n" + creq_hash
+
+  let k_date = crypto::hmac_sha256(("AWS4" + cfg.secret_key).to_bytes(), date_stamp.to_bytes())
+  let k_region = crypto::hmac_sha256(k_date, cfg.region.to_bytes())
+  let k_service = crypto::hmac_sha256(k_region, "s3".to_bytes())
+  let k_signing = crypto::hmac_sha256(k_service, "aws4_request".to_bytes())
+  let signature = crypto::hmac_sha256_hex(k_signing, string_to_sign.to_bytes())
+  let authorization = "AWS4-HMAC-SHA256 Credential=" +
+  cfg.access_key +
+  "/" +
+  cred_scope +
+  ", SignedHeaders=" +
+  signed_headers_text +
+  ", Signature=" +
+  signature
+
+  out_headers.push(("authorization", authorization))
+  Ok(out_headers)
+}
+
+///| S3 passive-storage adapter backed by `seep_runtime::HttpHop` and `seep_s3`.
+pub struct S3BlindStore {
+  pub world : World
+  pub cfg : seep_s3::S3Config
+  pub hop : seep_runtime::HttpHop
+  priv extra_headers : Array[(String, String)]
+  priv mut clock_skew_ms : Int64
+  priv list_cursors : Map[String, S3ListCursor]
+  priv mut next_cursor_id : Int64
+  priv traffic : Mutex[BlindTrafficCounters]
+}
+
+///| Construct a validated `S3BlindStore`.
+pub fn S3BlindStore::new(
+  w : World,
+  cfg : seep_s3::S3Config,
+  policy : seep_runtime::HttpHopPolicy,
+  resolver : Option[(String) -> Result[Array[String], String]] = None,
+  extra_headers : Array[(String, String)] = [],
+) -> Result[S3BlindStore, BlindHostError] {
+  match seep_s3::validate_config(cfg) {
+    Ok(_) => ()
+    Err(e) => return Err(BlindHostError::S3(e))
+  }
+  let mut hop = seep_runtime::HttpHop::new(policy)
+  if resolver is Some(r) {
+    hop = hop.with_resolver(r)
+  }
+  Ok(S3BlindStore::{
+    world: w,
+    cfg: cfg,
+    hop: hop,
+    extra_headers: extra_headers,
+    clock_skew_ms: 0L,
+    list_cursors: Map::new(),
+    next_cursor_id: 1L,
+    traffic: Mutex::new(blind_traffic_new()),
+  })
+}
+
+pub fn S3BlindStore::traffic_stats(self : S3BlindStore) -> BlindTrafficStats {
+  blind_traffic_snapshot(self.traffic)
+}
+
+pub fn S3BlindStore::close(self : S3BlindStore) -> Unit {
+  self.hop.close(self.world)
+}
+
+fn S3BlindStore::current_amz_date(self : S3BlindStore) -> String {
+  let now_ms = clock_now_ms(self.world) + self.clock_skew_ms
+  seep_runtime::format_amz_date(now_ms)
+}
+
+fn S3BlindStore::update_skew_from_headers(self : S3BlindStore, headers : Array[(String, String)]) -> Bool {
+  match find_header_ci(headers, "date") {
+    Some(date_str) =>
+    match seep_runtime::parse_http_date_unix_secs(date_str) {
+      Some(server_secs) => {
+        let local_ms = clock_now_ms(self.world)
+        let server_ms = server_secs * 1000L
+        let skew = server_ms - local_ms
+        if skew != self.clock_skew_ms {
+          self.clock_skew_ms = skew
+          return true
+        }
+        false
+      }
+      None => false
+    }
+    None => false
+  }
+}
+
+fn S3BlindStore::send_spec(
+  self : S3BlindStore,
+  build : (String) -> Result[seep_s3::HttpRequestSpec, seep_s3::S3Error],
+) -> Result[seep_s3::HttpResponseView, seep::SeepError] {
+  let mut attempt = 0
+  while attempt < 2 {
+    let spec = match build(self.current_amz_date()) {
+      Ok(s) => s
+      Err(e) => return Err(s3_to_seep_err(e))
+    }
+    let req = seep_runtime::HttpHopRequest::{
+      method: spec.method,
+      url: spec.url,
+      headers: merge_extra_headers(hop_headers_from_s3(spec.headers), self.extra_headers),
+      body: spec.body,
+      allow_redirects: false,
+    }
+    let (res, attempts) = self.hop.send_with_attempts(self.world, req)
+    blind_traffic_record(self.traffic, attempts)
+    let resp = match res {
+      Ok(r) => r
+      Err(_) => return Err(seep::SeepError::Storage)
+    }
+    if resp.status == 403 && attempt == 0 && self.update_skew_from_headers(resp.headers) {
+      attempt = attempt + 1
+      continue
+    }
+    return Ok(seep_s3::HttpResponseView::{
+      status: resp.status,
+      headers: s3_headers_from_hop(resp.headers),
+      body: resp.body,
+    })
+  }
+  Err(seep::SeepError::Storage)
+}
+
+///| Fetch a byte range `[offset, offset + length)` from an S3 object.
+pub fn S3BlindStore::get_range(
+  self : S3BlindStore,
+  name : String,
+  offset : Int64,
+  length : Int64,
+) -> Result[Option[Bytes], BlindHostError] {
+  if offset < 0L || length <= 0L {
+    return Err(BlindHostError::InvalidConfig("invalid S3 range"))
+  }
+  let end_incl = offset + length - 1L
+  let range = Some(seep_s3::ByteRange::{ start: offset, end_inclusive: end_incl })
+  let view = match self.send_spec(fn(d : String) { seep_s3::get_object_request(self.cfg, name, range, d) }) {
+    Ok(v) => v
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  if view.status == 404 {
+    return Ok(None)
+  }
+  match seep_s3::parse_get_object_response(view, range, 67108864L) {
+    Ok(got) =>
+    if got.satisfaction is seep_s3::RangeSatisfaction::Partial {
+      Err(BlindHostError::Seep(seep::SeepError::Storage))
+    } else {
+      Ok(Some(got.body))
+    }
+    Err(e) => Err(BlindHostError::S3(e))
+  }
+}
+
+///| Stream an S3 object directly to `on_chunk` without buffering the whole object in memory.
+pub fn S3BlindStore::get_stream(
+  self : S3BlindStore,
+  name : String,
+  on_chunk : (Bytes) -> Result[Unit, seep_runtime::RuntimeError],
+) -> Result[Bool, BlindHostError] {
+  let spec = match seep_s3::get_object_request(self.cfg, name, None, self.current_amz_date()) {
+    Ok(s) => s
+    Err(e) => return Err(BlindHostError::S3(e))
+  }
+  let headers = merge_extra_headers(hop_headers_from_s3(spec.headers), self.extra_headers)
+  let (res, attempts) = self.hop.send_stream_with_attempts(
+    self.world,
+    spec.method,
+    spec.url,
+    headers,
+    0L,
+    fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] { Ok(None) },
+    on_chunk,
+  )
+  blind_traffic_record(self.traffic, attempts)
+  match res {
+    Ok(r) =>
+    if r.status == 404 {
+      Ok(false)
+    } else if r.status >= 200 && r.status < 300 {
+      Ok(true)
+    } else {
+      Err(BlindHostError::InvalidState("S3 streaming GET failed with HTTP " + r.status.to_string()))
+    }
+    Err(e) => Err(BlindHostError::Runtime(e))
+  }
+}
+
+///| Stream an S3 PUT directly from `read_chunk` using SigV4 `UNSIGNED-PAYLOAD`,
+///| avoiding full-object copies in memory.
+pub fn S3BlindStore::put_stream(
+  self : S3BlindStore,
+  name : String,
+  content_length : Int64,
+  read_chunk : () -> Result[Option[Bytes], seep_runtime::RuntimeError],
+  if_none_match : Bool = true,
+) -> Result[seep::BlindCreate, BlindHostError] {
+  if content_length < 0L {
+    return Err(BlindHostError::InvalidConfig("negative content_length"))
+  }
+  let amz_date = self.current_amz_date()
+  let base_spec = match seep_s3::put_object_request(self.cfg, name, Bytes::new(0), if_none_match, amz_date) {
+    Ok(s) => s
+    Err(e) => return Err(BlindHostError::S3(e))
+  }
+  let req_headers = sign_s3_put_unsigned_payload(self.cfg, base_spec, amz_date)?
+  let all_headers = merge_extra_headers(req_headers, self.extra_headers)
+  let (res, attempts) = self.hop.send_stream_with_attempts(
+    self.world,
+    "PUT",
+    base_spec.url,
+    all_headers,
+    content_length,
+    read_chunk,
+    fn(_chunk : Bytes) -> Result[Unit, seep_runtime::RuntimeError] { Ok(()) },
+  )
+  blind_traffic_record(self.traffic, attempts)
+  match res {
+    Ok(r) =>
+    if r.status == 412 || r.status == 409 {
+      Ok(seep::BlindCreate::Exists)
+    } else if r.status >= 200 && r.status < 300 {
+      Ok(seep::BlindCreate::Created)
+    } else {
+      Err(BlindHostError::InvalidState("S3 streaming PUT failed with HTTP " + r.status.to_string()))
+    }
+    Err(e) => Err(BlindHostError::Runtime(e))
+  }
+}
+
+impl seep::BlindStore for S3BlindStore {
+  fn list(
+    self : S3BlindStore,
+    prefix : String,
+    cursor : Option[String],
+    limit : Int,
+  ) -> Result[seep::BlindPage, seep::SeepError] {
+    let max_keys = if limit <= 0 { 1 } else if limit > 1000 { 1000 } else { limit }
+    let limits = seep_s3::ParseLimits::default()
+    let mut state : Option[S3ListCursor] = None
+    let mut start_after : Option[String] = None
+    match cursor {
+      Some(c) =>
+      match self.list_cursors.get(c) {
+        Some(saved) => {
+          self.list_cursors.remove(c)
+          if saved.prefix == prefix {
+            state = Some(saved)
+          }
+        }
+        None =>
+        if c.starts_with(prefix) {
+          start_after = Some(c)
+        } else {
+          let seen : Map[String, Bool] = Map::new()
+          seen.set(c, true)
+          state = Some(
+            S3ListCursor::{
+              prefix: prefix,
+              start_after: None,
+              token: Some(c),
+              pending: [],
+              pending_head: 0,
+              exhausted: false,
+              seen_tokens: seen,
+              pages_fetched: 0,
+            },
+          )
+        }
+      }
+      None => ()
+    }
+    let cur = match state {
+      Some(s) => s
+      None =>
+      S3ListCursor::{
+        prefix: prefix,
+        start_after: start_after,
+        token: None,
+        pending: [],
+        pending_head: 0,
+        exhausted: false,
+        seen_tokens: Map::new(),
+        pages_fetched: 0,
+      }
+    }
+    let names : Array[String] = []
+    while names.length() < max_keys && cur.pending_head < cur.pending.length() {
+      names.push(cur.pending[cur.pending_head])
+      cur.pending_head = cur.pending_head + 1
+    }
+    if cur.pending_head >= cur.pending.length() {
+      cur.pending = []
+      cur.pending_head = 0
+    }
+    let mut empty_pages = 0
+    while names.length() < max_keys && !cur.exhausted {
+      if cur.pages_fetched >= max_s3_list_pages {
+        return Err(seep::SeepError::Storage)
+      }
+      cur.pages_fetched = cur.pages_fetched + 1
+      let page_start = if cur.token.is_none() { cur.start_after } else { None }
+      let cur_token = cur.token
+      let view = self.send_spec(fn(d : String) {
+        seep_s3::list_objects_v2_request(
+          self.cfg,
+          prefix,
+          cur_token,
+          Some(max_keys),
+          d,
+          start_after=page_start,
+        )
+      })?
+      let page = match seep_s3::parse_list_objects_v2_response(view, prefix, cur_token, Some(max_keys), limits) {
+        Ok(p) => p
+        Err(e) => return Err(s3_to_seep_err(e))
+      }
+      if page.common_prefixes.length() > 0 {
+        return Err(seep::SeepError::Storage)
+      }
+      if page.keys.length() == 0 && page.is_truncated {
+        empty_pages = empty_pages + 1
+        if empty_pages >= 4 {
+          return Err(seep::SeepError::Storage)
+        }
+      } else {
+        empty_pages = 0
+      }
+      for obj in page.keys {
+        let k = obj.key
+        let include = match cur.start_after {
+          Some(c) => k > c
+          None => true
+        }
+        if include {
+          if names.length() < max_keys {
+            names.push(k)
+          } else {
+            cur.pending.push(k)
+          }
+        }
+      }
+      if !page.is_truncated {
+        cur.exhausted = true
+        cur.token = None
+      } else {
+        match page.next_continuation_token {
+          None => return Err(seep::SeepError::Storage)
+          Some(next_tok) => {
+            if cur.seen_tokens.get(next_tok).is_some() {
+              return Err(seep::SeepError::Storage)
+            }
+            cur.seen_tokens.set(next_tok, true)
+            cur.token = Some(next_tok)
+          }
+        }
+      }
+    }
+    let has_more_pending = cur.pending_head < cur.pending.length()
+    let next_cursor = if has_more_pending || !cur.exhausted {
+      let cid = "s3c:" + self.next_cursor_id.to_string()
+      self.next_cursor_id = self.next_cursor_id + 1L
+      self.list_cursors.set(cid, cur)
+      Some(cid)
+    } else {
+      None
+    }
+    Ok(seep::BlindPage::{ names: names, next: next_cursor })
+  }
+
+  fn get(self : S3BlindStore, name : String) -> Result[Option[Bytes], seep::SeepError] {
+    let view = self.send_spec(fn(d : String) { seep_s3::get_object_request(self.cfg, name, None, d) })?
+    if view.status == 404 {
+      return Ok(None)
+    }
+    match seep_s3::parse_get_object_response(view, None, 67108864L) {
+      Ok(got) => Ok(Some(got.body))
+      Err(e) => Err(s3_to_seep_err(e))
+    }
+  }
+
+  fn create(
+    self : S3BlindStore,
+    name : String,
+    data : Bytes,
+  ) -> Result[seep::BlindCreate, seep::SeepError] {
+    let view = self.send_spec(fn(d : String) { seep_s3::put_object_request(self.cfg, name, data, true, d) })?
+    if view.status == 412 || view.status == 409 {
+      return Ok(seep::BlindCreate::Exists)
+    }
+    match seep_s3::parse_put_object_response(view) {
+      Ok(_) => Ok(seep::BlindCreate::Created)
+      Err(seep_s3::S3Error::PreconditionFailed(_)) => Ok(seep::BlindCreate::Exists)
+      Err(e) => Err(s3_to_seep_err(e))
+    }
+  }
+
+  fn delete(self : S3BlindStore, name : String) -> Result[Unit, seep::SeepError] {
+    let view = self.send_spec(fn(d : String) { seep_s3::delete_object_request(self.cfg, name, d) })?
+    s3_parse_delete_ok(view)
+  }
+
+  fn exists(self : S3BlindStore, name : String) -> Result[Bool, seep::SeepError] {
+    let view = self.send_spec(fn(d : String) { seep_s3::object_exists_request(self.cfg, name, d) })?
+    match seep_s3::parse_object_exists_response(view) {
+      Ok(found) => Ok(found)
+      Err(e) => Err(s3_to_seep_err(e))
+    }
+  }
+
+  fn can_delete(self : S3BlindStore) -> Bool {
+    true
+  }
+}
+
+fn s3_parse_delete_ok(view : seep_s3::HttpResponseView) -> Result[Unit, seep::SeepError] {
+  match seep_s3::parse_delete_object_response(view) {
+    Ok(_) => Ok(())
+    Err(e) => Err(s3_to_seep_err(e))
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. WebDavBlindStore (PROPFIND Depth:0 exists + atomic PUT+MOVE + streaming PUT/GET)
+// ---------------------------------------------------------------------------------------------
+
+struct WebDavScanItem {
+  sort_key : String
+  path : String
+  is_dir : Bool
+}
+
+fn sort_webdav_scan_items(items : Array[WebDavScanItem]) -> Unit {
+  let n = items.length()
+  let mut i = 1
+  while i < n {
+    let cur = items[i]
+    let mut j = i - 1
+    while j >= 0 && items[j].sort_key > cur.sort_key {
+      items[j + 1] = items[j]
+      j = j - 1
+    }
+    items[j + 1] = cur
+    i = i + 1
+  }
+}
+
+fn slice_list_page(all : Array[String], prefix : String, cursor : Option[String], limit : Int) -> seep::BlindPage {
+  let cap = if limit <= 0 { 1000 } else { limit }
+  let n = all.length()
+  let mut lo = 0
+  let mut hi = n
+  match cursor {
+    Some(c) => {
+      while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if all[mid] <= c {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+    }
+    None => {
+      while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if all[mid] < prefix {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+    }
+  }
+  let names : Array[String] = []
+  let mut i = lo
+  while i < n {
+    let name = all[i]
+    if !name.starts_with(prefix) {
+      if name > prefix {
+        break
+      }
+      i = i + 1
+      continue
+    }
+    if names.length() == cap {
+      return seep::BlindPage::{ names: names, next: Some(names[cap - 1]) }
+    }
+    names.push(name)
+    i = i + 1
+  }
+  seep::BlindPage::{ names: names, next: None }
+}
+
+fn parent_dir_of(path : String) -> String {
+  let mut last = -1
+  let mut i = 0
+  while i < path.length() {
+    if path.code_unit_at(i) == 47 {
+      last = i
+    }
+    i = i + 1
+  }
+  if last <= 0 { "" } else { path.slice(0, last) }
+}
+
+fn mark_dir_known(known : Map[String, Bool], dir : String) -> Unit {
+  if dir.length() == 0 { return }
+  let mut cur = dir
+  while cur.length() > 0 {
+    known.set(cur, true)
+    cur = parent_dir_of(cur)
+  }
+}
+
+fn forget_dir_tree(known : Map[String, Bool], path : String) -> Unit {
+  let prefix = if path.ends_with("/") { path } else { path + "/" }
+  let base = if path.ends_with("/") { path.slice(0, path.length() - 1) } else { path }
+  let remove : Array[String] = []
+  for k in known.keys() {
+    if k == base || k.starts_with(prefix) {
+      remove.push(k)
+    }
+  }
+  for k in remove {
+    known.remove(k)
+  }
+}
+
+///| WebDAV passive-storage adapter backed by `seep_runtime::HttpHop` and `seep_webdav`.
+pub struct WebDavBlindStore {
+  pub world : World
+  pub cfg : seep_webdav::WebDavConfig
+  pub hop : seep_runtime::HttpHop
+  priv extra_headers : Array[(String, String)]
+  priv known_dirs : Map[String, Bool]
+  priv traffic : Mutex[BlindTrafficCounters]
+}
+
+///| Construct a validated `WebDavBlindStore`.
+pub fn WebDavBlindStore::new(
+  w : World,
+  cfg : seep_webdav::WebDavConfig,
+  policy : seep_runtime::HttpHopPolicy,
+  resolver : Option[(String) -> Result[Array[String], String]] = None,
+  extra_headers : Array[(String, String)] = [],
+) -> Result[WebDavBlindStore, BlindHostError] {
+  match seep_webdav::validate_config(cfg) {
+    Ok(_) => ()
+    Err(e) => return Err(BlindHostError::WebDav(e))
+  }
+  let mut hop = seep_runtime::HttpHop::new(policy)
+  if resolver is Some(r) {
+    hop = hop.with_resolver(r)
+  }
+  Ok(WebDavBlindStore::{
+    world: w,
+    cfg: cfg,
+    hop: hop,
+    extra_headers: extra_headers,
+    known_dirs: Map::new(),
+    traffic: Mutex::new(blind_traffic_new()),
+  })
+}
+
+pub fn WebDavBlindStore::traffic_stats(self : WebDavBlindStore) -> BlindTrafficStats {
+  blind_traffic_snapshot(self.traffic)
+}
+
+pub fn WebDavBlindStore::close(self : WebDavBlindStore) -> Unit {
+  self.hop.close(self.world)
+}
+
+fn WebDavBlindStore::send_spec(
+  self : WebDavBlindStore,
+  spec : seep_webdav::HttpRequestSpec,
+) -> Result[seep_webdav::HttpResponseView, seep::SeepError] {
+  let req = seep_runtime::HttpHopRequest::{
+    method: spec.method,
+    url: spec.url,
+    headers: merge_extra_headers(hop_headers_from_webdav(spec.headers), self.extra_headers),
+    body: spec.body,
+    allow_redirects: false,
+  }
+  let (res, attempts) = self.hop.send_with_attempts(self.world, req)
+  blind_traffic_record(self.traffic, attempts)
+  let resp = match res {
+    Ok(r) => r
+    Err(_) => return Err(seep::SeepError::Storage)
+  }
+  Ok(seep_webdav::HttpResponseView::{
+    status: resp.status,
+    headers: webdav_headers_from_pairs(resp.headers),
+    body: resp.body,
+  })
+}
+
+fn WebDavBlindStore::ensure_parent_dirs(self : WebDavBlindStore, rel_path : String) -> Result[Unit, seep::SeepError] {
+  let parent = parent_dir_of(rel_path)
+  if parent.length() == 0 || self.known_dirs.get(parent).is_some() {
+    return Ok(())
+  }
+  let reqs = match seep_webdav::plan_mkcol_requests(self.cfg, rel_path, self.known_dirs) {
+    Ok(rs) => rs
+    Err(e) => return Err(webdav_to_seep_err(e))
+  }
+  let limits = seep_webdav::PropfindLimits::default()
+  for pair in reqs {
+    let (dir_path, spec) = pair
+    let view = self.send_spec(spec)?
+    match seep_webdav::parse_mkcol_response(view) {
+      Ok(seep_webdav::MkcolOutcome::Ready) => mark_dir_known(self.known_dirs, dir_path)
+      Ok(seep_webdav::MkcolOutcome::VerifyExisting) => {
+        let pf_req = match seep_webdav::propfind_request(self.cfg, dir_path, seep_webdav::DavDepth::Zero) {
+          Ok(r) => r
+          Err(e) => return Err(webdav_to_seep_err(e))
+        }
+        let pf_view = self.send_spec(pf_req)?
+        match seep_webdav::verify_collection_depth0(self.cfg, dir_path, pf_view, limits) {
+          Ok(_) => mark_dir_known(self.known_dirs, dir_path)
+          Err(e) => return Err(webdav_to_seep_err(e))
+        }
+      }
+      Ok(seep_webdav::MkcolOutcome::NeedsParent) => {
+        forget_dir_tree(self.known_dirs, dir_path)
+        return Err(seep::SeepError::Storage)
+      }
+      Err(e) => return Err(webdav_to_seep_err(e))
+    }
+  }
+  mark_dir_known(self.known_dirs, parent)
+  Ok(())
+}
+
+fn WebDavBlindStore::list_all_under(self : WebDavBlindStore, prefix : String) -> Result[Array[String], seep::SeepError] {
+  let start_dir = if prefix.ends_with("/") {
+    prefix.slice(0, prefix.length() - 1)
+  } else {
+    parent_dir_of(prefix)
+  }
+  let limits = seep_webdav::PropfindLimits::default()
+  let out : Array[String] = []
+  let stack : Array[String] = [start_dir]
+  let visited : Map[String, Bool] = Map::new()
+  while stack.length() > 0 {
+    let dir = match stack.pop() {
+      Some(d) => d
+      None => break
+    }
+    if visited.get(dir).is_some() { continue }
+    visited.set(dir, true)
+    let req = match seep_webdav::propfind_request(self.cfg, dir, seep_webdav::DavDepth::One) {
+      Ok(r) => r
+      Err(e) => return Err(webdav_to_seep_err(e))
+    }
+    let view = self.send_spec(req)?
+    if view.status == 404 || view.status == 410 {
+      continue
+    }
+    let parsed = match seep_webdav::parse_propfind_response(self.cfg, dir, seep_webdav::DavDepth::One, view, limits) {
+      Ok(p) => p
+      Err(seep_webdav::WebDavError::NotFound(_, _)) => continue
+      Err(e) => return Err(webdav_to_seep_err(e))
+    }
+    let items : Array[WebDavScanItem] = []
+    for entry in parsed.entries {
+      let rel = entry.rel_path
+      if rel == dir { continue }
+      match entry.kind {
+        seep_webdav::ResourceKind::Collection =>
+        items.push(WebDavScanItem::{ sort_key: rel + "/", path: rel, is_dir: true })
+        _ =>
+        items.push(WebDavScanItem::{ sort_key: rel, path: rel, is_dir: false })
+      }
+    }
+    sort_webdav_scan_items(items)
+    for item in items {
+      if item.is_dir {
+        mark_dir_known(self.known_dirs, item.path)
+        let dir_prefix = item.path + "/"
+        if dir_prefix.starts_with(prefix) || prefix.starts_with(dir_prefix) {
+          stack.push(item.path)
+        }
+      } else if item.path.starts_with(prefix) {
+        out.push(item.path)
+      }
+    }
+  }
+  out.sort()
+  Ok(out)
+}
+
+///| Fetch a byte range `[offset, offset + length)` from a WebDAV object.
+pub fn WebDavBlindStore::get_range(
+  self : WebDavBlindStore,
+  name : String,
+  offset : Int64,
+  length : Int64,
+) -> Result[Option[Bytes], BlindHostError] {
+  if offset < 0L || length <= 0L {
+    return Err(BlindHostError::InvalidConfig("invalid WebDAV range"))
+  }
+  let range = Some(seep_webdav::ByteRange::{ start: offset, end_inclusive: offset + length - 1L })
+  let spec = match seep_webdav::get_request(self.cfg, name, range) {
+    Ok(s) => s
+    Err(e) => return Err(BlindHostError::WebDav(e))
+  }
+  let view = match self.send_spec(spec) {
+    Ok(v) => v
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  if view.status == 404 || view.status == 410 {
+    return Ok(None)
+  }
+  match seep_webdav::parse_get_response(view, range, 67108864L) {
+    Ok(got) =>
+    if got.satisfaction is seep_webdav::RangeSatisfaction::Partial {
+      Err(BlindHostError::Seep(seep::SeepError::Storage))
+    } else {
+      Ok(Some(got.body))
+    }
+    Err(e) => Err(BlindHostError::WebDav(e))
+  }
+}
+
+///| Stream a WebDAV object directly to `on_chunk`.
+pub fn WebDavBlindStore::get_stream(
+  self : WebDavBlindStore,
+  name : String,
+  on_chunk : (Bytes) -> Result[Unit, seep_runtime::RuntimeError],
+) -> Result[Bool, BlindHostError] {
+  let spec = match seep_webdav::get_request(self.cfg, name, None) {
+    Ok(s) => s
+    Err(e) => return Err(BlindHostError::WebDav(e))
+  }
+  let headers = merge_extra_headers(hop_headers_from_webdav(spec.headers), self.extra_headers)
+  let (res, attempts) = self.hop.send_stream_with_attempts(
+    self.world,
+    spec.method,
+    spec.url,
+    headers,
+    0L,
+    fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] { Ok(None) },
+    on_chunk,
+  )
+  blind_traffic_record(self.traffic, attempts)
+  match res {
+    Ok(r) =>
+    if r.status == 404 || r.status == 410 {
+      Ok(false)
+    } else if r.status >= 200 && r.status < 300 {
+      Ok(true)
+    } else {
+      Err(BlindHostError::InvalidState("WebDAV streaming GET failed with HTTP " + r.status.to_string()))
+    }
+    Err(e) => Err(BlindHostError::Runtime(e))
+  }
+}
+
+///| Stream a WebDAV object atomically via `PUT temp` (streaming) followed by `MOVE` (`Overwrite: F`).
+pub fn WebDavBlindStore::put_stream(
+  self : WebDavBlindStore,
+  name : String,
+  content_length : Int64,
+  read_chunk : () -> Result[Option[Bytes], seep_runtime::RuntimeError],
+) -> Result[seep::BlindCreate, BlindHostError] {
+  if self.ensure_parent_dirs(name) is Err(e) {
+    return Err(BlindHostError::Seep(e))
+  }
+  let rnd = match fs_ops::random_bytes(8) {
+    Ok(b) => base64::hex_encode(b)
+    Err(e) => return Err(BlindHostError::Fs(e))
+  }
+  let plan = match seep_webdav::plan_atomic_publish(self.cfg, ".tmp", "blind", rnd, name, Bytes::new(0), false) {
+    Ok(p) => p
+    Err(e) => return Err(BlindHostError::WebDav(e))
+  }
+  if self.ensure_parent_dirs(plan.temp_rel_path) is Err(e) {
+    return Err(BlindHostError::Seep(e))
+  }
+  let put_headers = merge_extra_headers(hop_headers_from_webdav(plan.put_request.headers), self.extra_headers)
+  let (put_res, put_attempts) = self.hop.send_stream_with_attempts(
+    self.world,
+    "PUT",
+    plan.put_request.url,
+    put_headers,
+    content_length,
+    read_chunk,
+    fn(_chunk : Bytes) -> Result[Unit, seep_runtime::RuntimeError] { Ok(()) },
+  )
+  blind_traffic_record(self.traffic, put_attempts)
+  match put_res {
+    Ok(r) =>
+    if r.status < 200 || r.status >= 300 {
+      return Err(BlindHostError::InvalidState("WebDAV streaming PUT temp failed with HTTP " + r.status.to_string()))
+    }
+    Err(e) => return Err(BlindHostError::Runtime(e))
+  }
+  let move_view = match self.send_spec(plan.move_request) {
+    Ok(v) => v
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  if move_view.status == 412 {
+    let _ = self.delete_raw(plan.temp_rel_path)
+    return Ok(seep::BlindCreate::Exists)
+  }
+  match seep_webdav::parse_move_response(move_view) {
+    Ok(_) => Ok(seep::BlindCreate::Created)
+    Err(seep_webdav::WebDavError::Conflict(_)) => {
+      let _ = self.delete_raw(plan.temp_rel_path)
+      Ok(seep::BlindCreate::Exists)
+    }
+    Err(e) => Err(BlindHostError::WebDav(e))
+  }
+}
+
+fn WebDavBlindStore::delete_raw(self : WebDavBlindStore, name : String) -> Result[Unit, seep::SeepError] {
+  let req = match seep_webdav::delete_request(self.cfg, name) {
+    Ok(r) => r
+    Err(e) => return Err(webdav_to_seep_err(e))
+  }
+  let view = self.send_spec(req)?
+  match seep_webdav::parse_delete_response(view) {
+    Ok(_) => {
+      forget_dir_tree(self.known_dirs, name)
+      Ok(())
+    }
+    Err(e) => Err(webdav_to_seep_err(e))
+  }
+}
+
+impl seep::BlindStore for WebDavBlindStore {
+  fn list(
+    self : WebDavBlindStore,
+    prefix : String,
+    cursor : Option[String],
+    limit : Int,
+  ) -> Result[seep::BlindPage, seep::SeepError] {
+    let all = self.list_all_under(prefix)?
+    Ok(slice_list_page(all, prefix, cursor, limit))
+  }
+
+  fn get(self : WebDavBlindStore, name : String) -> Result[Option[Bytes], seep::SeepError] {
+    let req = match seep_webdav::get_request(self.cfg, name, None) {
+      Ok(r) => r
+      Err(e) => return Err(webdav_to_seep_err(e))
+    }
+    let view = self.send_spec(req)?
+    if view.status == 404 || view.status == 410 {
+      return Ok(None)
+    }
+    match seep_webdav::parse_get_response(view, None, 67108864L) {
+      Ok(got) => Ok(Some(got.body))
+      Err(e) => Err(webdav_to_seep_err(e))
+    }
+  }
+
+  fn create(
+    self : WebDavBlindStore,
+    name : String,
+    data : Bytes,
+  ) -> Result[seep::BlindCreate, seep::SeepError] {
+    self.ensure_parent_dirs(name)?
+    let rnd = match fs_ops::random_bytes(8) {
+      Ok(b) => base64::hex_encode(b)
+      Err(_) => return Err(seep::SeepError::Storage)
+    }
+    let plan = match seep_webdav::plan_atomic_publish(self.cfg, ".tmp", "blind", rnd, name, data, false) {
+      Ok(p) => p
+      Err(e) => return Err(webdav_to_seep_err(e))
+    }
+    self.ensure_parent_dirs(plan.temp_rel_path)?
+    let put_view = self.send_spec(plan.put_request)?
+    match seep_webdav::parse_put_response(put_view) {
+      Ok(_) => ()
+      Err(e) => return Err(webdav_to_seep_err(e))
+    }
+    let move_view = self.send_spec(plan.move_request)?
+    if move_view.status == 412 {
+      let _ = self.delete_raw(plan.temp_rel_path)
+      return Ok(seep::BlindCreate::Exists)
+    }
+    match seep_webdav::parse_move_response(move_view) {
+      Ok(_) => Ok(seep::BlindCreate::Created)
+      Err(seep_webdav::WebDavError::Conflict(_)) => {
+        let _ = self.delete_raw(plan.temp_rel_path)
+        Ok(seep::BlindCreate::Exists)
+      }
+      Err(e) => Err(webdav_to_seep_err(e))
+    }
+  }
+
+  fn delete(self : WebDavBlindStore, name : String) -> Result[Unit, seep::SeepError] {
+    self.delete_raw(name)
+  }
+
+  fn exists(self : WebDavBlindStore, name : String) -> Result[Bool, seep::SeepError] {
+    let req = match seep_webdav::exists_request(self.cfg, name) {
+      Ok(r) => r
+      Err(e) => return Err(webdav_to_seep_err(e))
+    }
+    let view = self.send_spec(req)?
+    let limits = seep_webdav::PropfindLimits::default()
+    match seep_webdav::parse_exists_response(self.cfg, name, view, limits) {
+      Ok(found) => Ok(found)
+      Err(e) => Err(webdav_to_seep_err(e))
+    }
+  }
+
+  fn can_delete(self : WebDavBlindStore) -> Bool {
+    true
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. MailboxBlindStore (`seep_mailbox` over `HttpHop`, `can_delete() == false`)
+// ---------------------------------------------------------------------------------------------
+
+///| Relay mailbox passive-storage adapter backed by `seep_mailbox::MailboxStore` and `HttpHop`.
+///| Mailboxes do not support client-side deletion (`can_delete() == false`), so garbage collection
+///| is automatically skipped by `BlindHost::collect`.
+pub struct MailboxBlindStore {
+  pub world : World
+  pub hop : seep_runtime::HttpHop
+  priv inner : seep_mailbox::MailboxStore
+  priv traffic : Mutex[BlindTrafficCounters]
+}
+
+fn trim_trailing_slash(s : String) -> String {
+  if s.ends_with("/") { s.slice(0, s.length() - 1) } else { s }
+}
+
+///| Construct a `MailboxBlindStore` pointing at `base_url` (e.g. `"https://relay.example"`).
+pub fn MailboxBlindStore::new(
+  w : World,
+  base_url : String,
+  keys : seep_mailbox::MailboxKeys,
+  policy : seep_runtime::HttpHopPolicy,
+  resolver : Option[(String) -> Result[Array[String], String]] = None,
+  extra_headers : Array[(String, String)] = [],
+) -> Result[MailboxBlindStore, BlindHostError] {
+  let origin = trim_trailing_slash(base_url)
+  if origin.length() == 0 {
+    return Err(BlindHostError::InvalidConfig("mailbox base_url cannot be empty"))
+  }
+  let mut hop = seep_runtime::HttpHop::new(policy)
+  if resolver is Some(r) {
+    hop = hop.with_resolver(r)
+  }
+  let traffic = Mutex::new(blind_traffic_new())
+  let inner = seep_mailbox::MailboxStore::new(
+    keys,
+    fn(req : seep_mailbox::MailboxRequest) -> Result[seep_mailbox::MailboxResponse, String] {
+      let hop_req = seep_runtime::HttpHopRequest::{
+        method: req.method,
+        url: origin + req.target,
+        headers: merge_extra_headers(req.headers, extra_headers),
+        body: req.body,
+        allow_redirects: false,
+      }
+      let (res, attempts) = hop.send_with_attempts(w, hop_req)
+      blind_traffic_record(traffic, attempts)
+      match res {
+        Ok(r) => Ok(seep_mailbox::MailboxResponse::{ status: r.status, headers: r.headers, body: r.body })
+        Err(e) => Err(e.to_string())
+      }
+    },
+    fn() -> Int64 { clock_now_ms(w) },
+  )
+  Ok(MailboxBlindStore::{ world: w, hop: hop, inner: inner, traffic: traffic })
+}
+
+pub fn MailboxBlindStore::traffic_stats(self : MailboxBlindStore) -> BlindTrafficStats {
+  blind_traffic_snapshot(self.traffic)
+}
+
+pub fn MailboxBlindStore::close(self : MailboxBlindStore) -> Unit {
+  self.hop.close(self.world)
+}
+
+impl seep::BlindStore for MailboxBlindStore {
+  fn list(
+    self : MailboxBlindStore,
+    prefix : String,
+    cursor : Option[String],
+    limit : Int,
+  ) -> Result[seep::BlindPage, seep::SeepError] {
+    self.inner.list(prefix, cursor, limit)
+  }
+
+  fn get(self : MailboxBlindStore, name : String) -> Result[Option[Bytes], seep::SeepError] {
+    self.inner.get(name)
+  }
+
+  fn create(
+    self : MailboxBlindStore,
+    name : String,
+    data : Bytes,
+  ) -> Result[seep::BlindCreate, seep::SeepError] {
+    self.inner.create(name, data)
+  }
+
+  fn delete(self : MailboxBlindStore, name : String) -> Result[Unit, seep::SeepError] {
+    self.inner.delete(name)
+  }
+
+  fn exists(self : MailboxBlindStore, name : String) -> Result[Bool, seep::SeepError] {
+    self.inner.exists(name)
+  }
+
+  fn can_delete(self : MailboxBlindStore) -> Bool {
+    self.inner.can_delete()
+  }
+}

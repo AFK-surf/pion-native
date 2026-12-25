@@ -1,0 +1,399 @@
+///| Durable SQLite row persistence for `seep::BlindReplica` and `seep::BlindCollector`.
+///|
+///| Persists incremental `BlindRowChange` deltas (`Put` / `Drop`) in a single atomic
+///| transaction before network effects are executed. Rows are keyed by `(epoch_id, row_key)`
+///| and `rotate_epoch` atomically clears previous-epoch rows before writing the new epoch's
+///| initial snapshot so a cold restart never mixes MAC rows from distinct epochs.
+
+import "seep"
+import "sqlite"
+
+///| Durable SQLite store for passive-storage state rows and monotonic elapsed clock.
+pub struct BlindStateDb {
+  priv db : sqlite::Db
+  priv mut cached_now_ms : Int64
+}
+
+fn init_blind_schema(db : sqlite::Db) -> Result[Int64, BlindHostError] {
+  match db.exec("PRAGMA journal_mode=WAL;") {
+    Ok(_) => ()
+    Err(e) => return Err(sqlite_err(e))
+  }
+  match db.exec("PRAGMA synchronous=FULL;") {
+    Ok(_) => ()
+    Err(e) => return Err(sqlite_err(e))
+  }
+  match db.exec(
+    "CREATE TABLE IF NOT EXISTS blind_meta (" +
+    "id INTEGER PRIMARY KEY CHECK (id = 1), " +
+    "epoch_id BLOB NOT NULL, " +
+    "last_now_ms INTEGER NOT NULL" +
+    ");"
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sqlite_err(e))
+  }
+  match db.exec(
+    "CREATE TABLE IF NOT EXISTS blind_rows (" +
+    "epoch_id BLOB NOT NULL, " +
+    "row_key TEXT NOT NULL, " +
+    "row_value BLOB NOT NULL, " +
+    "PRIMARY KEY (epoch_id, row_key)" +
+    ");"
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sqlite_err(e))
+  }
+  let stmt = match db.prepare("SELECT last_now_ms FROM blind_meta WHERE id = 1;") {
+    Ok(s) => s
+    Err(e) => return Err(sqlite_err(e))
+  }
+  let last_now = match stmt.step() {
+    Ok(sqlite::StepResult::Row) =>
+    match stmt.column_int64(0) {
+      Ok(v) => v
+      Err(e) => {
+        let _ = stmt.finalize()
+        return Err(sqlite_err(e))
+      }
+    }
+    Ok(sqlite::StepResult::Done) => 0L
+    Err(e) => {
+      let _ = stmt.finalize()
+      return Err(sqlite_err(e))
+    }
+  }
+  let _ = stmt.finalize()
+  Ok(last_now)
+}
+
+///| Open or create a durable SQLite state database at `path`.
+pub fn BlindStateDb::open(path : String, busy_timeout_ms : Int = 5000) -> Result[BlindStateDb, BlindHostError] {
+  let db = match sqlite::Db::open(path, busy_timeout_ms=busy_timeout_ms) {
+    Ok(d) => d
+    Err(e) => return Err(sqlite_err(e))
+  }
+  let last_now = match init_blind_schema(db) {
+    Ok(v) => v
+    Err(e) => {
+      let _ = db.close()
+      return Err(e)
+    }
+  }
+  Ok(BlindStateDb::{ db: db, cached_now_ms: last_now })
+}
+
+///| Open an in-memory SQLite state database (useful for tests).
+pub fn BlindStateDb::open_in_memory(busy_timeout_ms : Int = 5000) -> Result[BlindStateDb, BlindHostError] {
+  let db = match sqlite::Db::open_in_memory(busy_timeout_ms=busy_timeout_ms) {
+    Ok(d) => d
+    Err(e) => return Err(sqlite_err(e))
+  }
+  let last_now = match init_blind_schema(db) {
+    Ok(v) => v
+    Err(e) => {
+      let _ = db.close()
+      return Err(e)
+    }
+  }
+  Ok(BlindStateDb::{ db: db, cached_now_ms: last_now })
+}
+
+///| Query the active SQLite `PRAGMA synchronous;` setting (2 = FULL).
+pub fn BlindStateDb::synchronous_mode(self : BlindStateDb) -> Result[Int64, BlindHostError] {
+  let stmt = match self.db.prepare("PRAGMA synchronous;") {
+    Ok(s) => s
+    Err(e) => return Err(sqlite_err(e))
+  }
+  let res = match stmt.step() {
+    Ok(sqlite::StepResult::Row) =>
+    match stmt.column_int64(0) {
+      Ok(v) => Ok(v)
+      Err(e) => Err(sqlite_err(e))
+    }
+    Ok(sqlite::StepResult::Done) => Err(BlindHostError::Sqlite("PRAGMA synchronous returned no row"))
+    Err(e) => Err(sqlite_err(e))
+  }
+  let _ = stmt.finalize()
+  res
+}
+
+///| Close the underlying SQLite connection.
+pub fn BlindStateDb::close(self : BlindStateDb) -> Result[Unit, BlindHostError] {
+  match self.db.close() {
+    Ok(_) => Ok(())
+    Err(e) => Err(sqlite_err(e))
+  }
+}
+
+///| Return a monotonic non-decreasing timestamp across process restarts.
+pub fn BlindStateDb::monotonic_now_ms(self : BlindStateDb, observed_ms : Int64) -> Int64 {
+  let clamped = if observed_ms < 0L { 0L } else { observed_ms }
+  if clamped >= self.cached_now_ms {
+    self.cached_now_ms = clamped
+    clamped
+  } else {
+    self.cached_now_ms
+  }
+}
+
+///| Return the last persisted monotonic timestamp.
+pub fn BlindStateDb::last_now_ms(self : BlindStateDb) -> Int64 {
+  self.cached_now_ms
+}
+
+fn apply_change_list(
+  db : sqlite::Db,
+  epoch_id : Bytes,
+  changes : Array[seep::BlindRowChange],
+) -> Result[Unit, BlindHostError] {
+  if changes.length() == 0 {
+    return Ok(())
+  }
+  let put_stmt = match db.prepare(
+    "INSERT OR REPLACE INTO blind_rows (epoch_id, row_key, row_value) VALUES (?1, ?2, ?3);",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(sqlite_err(e))
+  }
+  let drop_stmt = match db.prepare(
+    "DELETE FROM blind_rows WHERE epoch_id = ?1 AND row_key = ?2;",
+  ) {
+    Ok(s) => s
+    Err(e) => {
+      let _ = put_stmt.finalize()
+      return Err(sqlite_err(e))
+    }
+  }
+  let mut i = 0
+  while i < changes.length() {
+    match changes[i] {
+      seep::BlindRowChange::Put(row) => {
+        let _ = put_stmt.reset()
+        let _ = put_stmt.clear_bindings()
+        let ok = put_stmt.bind_blob(1, epoch_id).is_ok() &&
+        put_stmt.bind_text(2, row.key).is_ok() &&
+        put_stmt.bind_blob(3, row.value).is_ok() &&
+        put_stmt.step().is_ok()
+        if !ok {
+          let msg = db.errmsg()
+          let _ = put_stmt.finalize()
+          let _ = drop_stmt.finalize()
+          return Err(BlindHostError::Sqlite("put blind_row failed: " + msg))
+        }
+      }
+      seep::BlindRowChange::Drop(key) => {
+        let _ = drop_stmt.reset()
+        let _ = drop_stmt.clear_bindings()
+        let ok = drop_stmt.bind_blob(1, epoch_id).is_ok() &&
+        drop_stmt.bind_text(2, key).is_ok() &&
+        drop_stmt.step().is_ok()
+        if !ok {
+          let msg = db.errmsg()
+          let _ = put_stmt.finalize()
+          let _ = drop_stmt.finalize()
+          return Err(BlindHostError::Sqlite("drop blind_row failed: " + msg))
+        }
+      }
+    }
+    i = i + 1
+  }
+  let _ = put_stmt.finalize()
+  let _ = drop_stmt.finalize()
+  Ok(())
+}
+
+fn upsert_meta(db : sqlite::Db, epoch_id : Bytes, now_ms : Int64) -> Result[Unit, BlindHostError] {
+  let stmt = match db.prepare(
+    "INSERT OR REPLACE INTO blind_meta (id, epoch_id, last_now_ms) VALUES (1, ?1, ?2);",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(sqlite_err(e))
+  }
+  let ok = stmt.bind_blob(1, epoch_id).is_ok() &&
+  stmt.bind_int64(2, now_ms).is_ok() &&
+  stmt.step().is_ok()
+  let _ = stmt.finalize()
+  if !ok {
+    return Err(BlindHostError::Sqlite("upsert blind_meta failed: " + db.errmsg()))
+  }
+  Ok(())
+}
+
+///| Persist `replica_changes` and `collector_changes` for `epoch_id` together with
+///| the monotonic clock in ONE atomic SQLite transaction.
+pub fn BlindStateDb::apply_changes(
+  self : BlindStateDb,
+  epoch_id : Bytes,
+  replica_changes : Array[seep::BlindRowChange],
+  collector_changes : Array[seep::BlindRowChange],
+  now_ms : Int64,
+) -> Result[Unit, BlindHostError] {
+  if epoch_id.length() != 32 {
+    return Err(BlindHostError::InvalidState("epoch_id must be 32 bytes"))
+  }
+  let mono_now = self.monotonic_now_ms(now_ms)
+  if replica_changes.length() == 0 && collector_changes.length() == 0 {
+    return Ok(())
+  }
+  match self.db.exec("BEGIN IMMEDIATE;") {
+    Ok(_) => ()
+    Err(e) => return Err(sqlite_err(e))
+  }
+  let res = match apply_change_list(self.db, epoch_id, replica_changes) {
+    Err(e) => Err(e)
+    Ok(_) =>
+    match apply_change_list(self.db, epoch_id, collector_changes) {
+      Err(e) => Err(e)
+      Ok(_) => upsert_meta(self.db, epoch_id, mono_now)
+    }
+  }
+  match res {
+    Ok(_) =>
+    match self.db.exec("COMMIT;") {
+      Ok(_) => Ok(())
+      Err(e) => {
+        let _ = self.db.exec("ROLLBACK;")
+        Err(sqlite_err(e))
+      }
+    }
+    Err(e) => {
+      let _ = self.db.exec("ROLLBACK;")
+      Err(e)
+    }
+  }
+}
+
+///| Atomically transition the durable row table to `new_epoch_id`:
+///| deletes all rows belonging to earlier epochs and inserts all new-epoch rows
+///| from `BlindReplica::rotate` and `BlindCollector::rotate` in ONE transaction.
+pub fn BlindStateDb::rotate_epoch(
+  self : BlindStateDb,
+  new_epoch_id : Bytes,
+  replica_changes : Array[seep::BlindRowChange],
+  collector_changes : Array[seep::BlindRowChange],
+  now_ms : Int64,
+) -> Result[Unit, BlindHostError] {
+  if new_epoch_id.length() != 32 {
+    return Err(BlindHostError::InvalidState("new_epoch_id must be 32 bytes"))
+  }
+  let mono_now = self.monotonic_now_ms(now_ms)
+  match self.db.exec("BEGIN IMMEDIATE;") {
+    Ok(_) => ()
+    Err(e) => return Err(sqlite_err(e))
+  }
+  match self.db.exec("DELETE FROM blind_rows;") {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = self.db.exec("ROLLBACK;")
+      return Err(sqlite_err(e))
+    }
+  }
+  let res = match apply_change_list(self.db, new_epoch_id, replica_changes) {
+    Err(e) => Err(e)
+    Ok(_) =>
+    match apply_change_list(self.db, new_epoch_id, collector_changes) {
+      Err(e) => Err(e)
+      Ok(_) => upsert_meta(self.db, new_epoch_id, mono_now)
+    }
+  }
+  match res {
+    Ok(_) =>
+    match self.db.exec("COMMIT;") {
+      Ok(_) => Ok(())
+      Err(e) => {
+        let _ = self.db.exec("ROLLBACK;")
+        Err(sqlite_err(e))
+      }
+    }
+    Err(e) => {
+      let _ = self.db.exec("ROLLBACK;")
+      Err(e)
+    }
+  }
+}
+
+///| Load all persisted `BlindRow` entries for `epoch_id`.
+pub fn BlindStateDb::load_rows(self : BlindStateDb, epoch_id : Bytes) -> Result[Array[seep::BlindRow], BlindHostError] {
+  if epoch_id.length() != 32 {
+    return Err(BlindHostError::InvalidState("epoch_id must be 32 bytes"))
+  }
+  let stmt = match self.db.prepare(
+    "SELECT row_key, row_value FROM blind_rows WHERE epoch_id = ?1 ORDER BY row_key ASC;",
+  ) {
+    Ok(s) => s
+    Err(e) => return Err(sqlite_err(e))
+  }
+  if stmt.bind_blob(1, epoch_id).is_err() {
+    let msg = self.db.errmsg()
+    let _ = stmt.finalize()
+    return Err(BlindHostError::Sqlite("bind epoch_id failed: " + msg))
+  }
+  let rows : Array[seep::BlindRow] = []
+  while true {
+    match stmt.step() {
+      Ok(sqlite::StepResult::Row) => {
+        let key = match stmt.column_text(0) {
+          Ok(k) => k
+          Err(e) => {
+            let _ = stmt.finalize()
+            return Err(sqlite_err(e))
+          }
+        }
+        let value = match stmt.column_blob(1) {
+          Ok(v) => v
+          Err(e) => {
+            let _ = stmt.finalize()
+            return Err(sqlite_err(e))
+          }
+        }
+        rows.push(seep::BlindRow::{ key: key, value: value })
+      }
+      Ok(sqlite::StepResult::Done) => break
+      Err(e) => {
+        let _ = stmt.finalize()
+        return Err(sqlite_err(e))
+      }
+    }
+  }
+  let _ = stmt.finalize()
+  Ok(rows)
+}
+
+///| Return the currently recorded epoch id, if any rows have been committed.
+pub fn BlindStateDb::current_epoch_id(self : BlindStateDb) -> Result[Option[Bytes], BlindHostError] {
+  let stmt = match self.db.prepare("SELECT epoch_id FROM blind_meta WHERE id = 1;") {
+    Ok(s) => s
+    Err(e) => return Err(sqlite_err(e))
+  }
+  let out = match stmt.step() {
+    Ok(sqlite::StepResult::Row) =>
+    match stmt.column_blob(0) {
+      Ok(b) => Ok(Some(b))
+      Err(e) => Err(sqlite_err(e))
+    }
+    Ok(sqlite::StepResult::Done) => Ok(None)
+    Err(e) => Err(sqlite_err(e))
+  }
+  let _ = stmt.finalize()
+  out
+}
+
+///| Return total number of persisted rows across all epochs (for diagnostics and tests).
+pub fn BlindStateDb::row_count(self : BlindStateDb) -> Result[Int64, BlindHostError] {
+  let stmt = match self.db.prepare("SELECT COUNT(*) FROM blind_rows;") {
+    Ok(s) => s
+    Err(e) => return Err(sqlite_err(e))
+  }
+  let out = match stmt.step() {
+    Ok(sqlite::StepResult::Row) =>
+    match stmt.column_int64(0) {
+      Ok(n) => Ok(n)
+      Err(e) => Err(sqlite_err(e))
+    }
+    Ok(sqlite::StepResult::Done) => Ok(0L)
+    Err(e) => Err(sqlite_err(e))
+  }
+  let _ = stmt.finalize()
+  out
+}

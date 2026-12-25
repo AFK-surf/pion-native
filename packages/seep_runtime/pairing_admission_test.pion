@@ -1,4 +1,6 @@
 import "base64"
+import "dial"
+import "seep"
 
 enum PairingTestCase {
   ActiveMember
@@ -13,58 +15,46 @@ enum PairingTestCase {
 }
 
 fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
-  let root = make_temp_root("pairing-welcome")
   let domain = test_domain()
   let owner = make_identity(domain)
   let fd = tcp_listen(w, "127.0.0.1", 0)
   expect(fd >= 0, "open pairing listener")
   let port = tcp_local_port(w, fd)
-  let ip = Bytes::new(4)
-  ip[0] = 127.to_byte()
-  ip[3] = 1.to_byte()
   let roster = test_roster(domain, owner, Bytes::new(32))
-  guard FileStorage::open(root) is Ok(storage) &&
-  storage.save_identity(owner).is_ok() && storage.save_roster(roster).is_ok() &&
-  seep::NearbyTicket::new(Bytes::new(16)) is Ok(nearby_ticket) &&
+  guard seep::NearbyTicket::new(Bytes::new(16)) is Ok(nearby_ticket) &&
   dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(join_fd) else { panic("fixture setup") }
   let ticket_bytes = nearby_ticket.bytes().to_imm()
   let group = roster.group_id().to_imm()
   let count = if scenario is LargeWelcome { 40 } else { 3 }
-  for n in 1..<count {
-    let _ = n
-    expect(persist_admit(storage, domain, roster, owner, make_identity(domain).device_card(), Bytes::new(32)).is_ok(),
-      "persist existing member")
+  for _ in 1..<count {
+    guard roster.sign_admit(owner, make_identity(domain).device_card(), rand_bytes(32), Bytes::new(32), rand_bytes(32), rand_bytes(32)) is Ok(op) &&
+    roster.apply(op).is_ok() else { panic("admit member") }
   }
   let applicant = make_identity(domain)
   let applicant_secret = applicant.encode_secret().to_imm()
   let member = make_identity(domain)
   let to_add = if scenario is ActiveMember { applicant } else { member }
   if scenario is ActiveMember || scenario is NonFounderIssuer || scenario is PendingRotation {
-    expect(persist_admit(storage, domain, roster, owner, to_add.device_card(), Bytes::new(32)).is_ok(),
-      "persist a pre-existing member")
+    guard roster.sign_admit(owner, to_add.device_card(), rand_bytes(32), Bytes::new(32), rand_bytes(32), rand_bytes(32)) is Ok(op) &&
+    roster.apply(op).is_ok() else { panic("pre-existing member") }
   }
-  if scenario is NonFounderIssuer {
-    // Equal members: the device the founder admitted issues the invitation itself.
-    expect(storage.save_identity(member).is_ok(), "use a non-founder responder identity")
-  }
+  let responder_id = if scenario is NonFounderIssuer { member } else { owner }
+  let responder_secret = responder_id.encode_secret().to_imm()
   if scenario is PendingRotation {
-    // A removal without its rotation sets `needs_epoch_for_blind_write`; admission still
-    // seals the current key in the Welcome (no rotation is needed to admit).
     let target = member.device_card().fingerprint()
-    expect(storage.roster_transaction(domain, roster, owner, fn(work) {
-      match work.sign_revoke(owner, target, rand_bytes(32)) {
-        Ok(op) => Ok(([op], None))
-        Err(e) => Err(RuntimeError::Seep(e))
-      }
-    }).is_ok(), "leave the roster awaiting epoch rotation")
+    guard roster.sign_revoke(owner, target, rand_bytes(32)) is Ok(op) && roster.apply(op).is_ok() else {
+      panic("revoke member")
+    }
     expect(roster.needs_epoch(), "revocation without rotation needs an epoch for blind writes")
   }
   let owner_fd = tcp_accept(w, fd)
   expect(owner_fd >= 0, "accept pairing socket")
   tcp_close(w, fd)
+  guard roster.encode() is Ok(initial_enc) else { panic("encode roster") }
   if scenario is LargeWelcome {
-    guard roster.encode() is Ok(encoded) && encoded.length() > 300000 else { panic("large Welcome fixture") }
+    expect(initial_enc.length() > 300000, "large Welcome fixture")
   }
+  let shared_roster = Mutex::new(initial_enc.to_imm())
   let owner_ready : Channel[String] = Channel::new(1)
   let join_ready : Channel[String] = Channel::new(1)
   let owner_decision : Channel[Bool] = Channel::new(1)
@@ -74,18 +64,60 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
   scope(w, fn(s) {
     let _ = spawn(s, fn() {
       let dom = test_domain()
-      guard FileStorage::open(root) is Ok(st) && st.load_identity(dom) is Ok(Some(id)) &&
-      st.load_roster(dom, group.to_bytes()) is Ok(Some(snapshot)) && seep::NearbyTicket::new(ticket_bytes.to_bytes()) is Ok(nt) else {
-        panic("owner fixture")
+      guard seep::DeviceIdentity::decode_secret(dom, responder_secret.to_bytes()) is Ok(id) &&
+      seep::NearbyTicket::new(ticket_bytes.to_bytes()) is Ok(nt) else { panic("owner fixture") }
+      let snap_raw = shared_roster.with_lock(fn(b) { b })
+      guard seep::SignedRoster::decode(dom, group.to_bytes(), snap_raw.to_bytes()) is Ok(snapshot) else {
+        panic("owner roster")
       }
       let code = seep::PairingInvite::Nearby(nt)
+      let role = if scenario is ReadOnlyApplicant { seep::MemberRole::ReadOnly } else { seep::MemberRole::ReadWrite }
+      let commit = fn(proof : seep::PairingProof, _dl : Int64, _cancel : Option[AtomicInt]) -> Result[(seep::SignedRoster, seep::PairingAdmission), RuntimeError] {
+        let cur_imm = shared_roster.lock()
+        let cur = match seep::SignedRoster::decode(dom, group.to_bytes(), cur_imm.to_bytes()) {
+          Ok(r) => r
+          Err(e) => {
+            shared_roster.unlock()
+            return Err(RuntimeError::Seep(e))
+          }
+        }
+        if cur.member(proof.applicant_fingerprint()).is_some() {
+          shared_roster.unlock()
+          return Ok((cur, seep::PairingAdmission::ExistingMember))
+        }
+        let op = match cur.approve_invite(id, proof, Bytes::new(32), rand_bytes(32), rand_bytes(32), role=role) {
+          Ok(o) => o
+          Err(e) => {
+            shared_roster.unlock()
+            return Err(RuntimeError::Seep(e))
+          }
+        }
+        if cur.apply(op) is Err(e) {
+          shared_roster.unlock()
+          return Err(RuntimeError::Seep(e))
+        }
+        match cur.encode() {
+          Ok(next_bytes) => {
+            shared_roster.unlock(next_bytes.to_imm())
+            Ok((cur, seep::PairingAdmission::NewMember))
+          }
+          Err(e) => {
+            shared_roster.unlock()
+            Err(RuntimeError::Seep(e))
+          }
+        }
+      }
       let result = run_pairing_responder_transport_staged(
-        w, .DirectTcp(owner_fd), dom, id, snapshot, Bytes::new(32), st, code,
+        w, .DirectTcp(owner_fd), dom, id, snapshot, code,
         fn(sas) {
           let _ = owner_ready.send(sas)
           Some(PairingSasWait::{decision: owner_decision, timeout_ms: 6000})
-        }, PairingTimeouts::{handshake_ms: if (scenario is SlowConfirmation || scenario is LargeWelcome) { 1500 } else { 8000 }, confirmation_ms: 6000, welcome_ms: 4000, expires_ms: None, cancel: None},
-        role=if scenario is ReadOnlyApplicant { seep::MemberRole::ReadOnly } else { seep::MemberRole::ReadWrite },
+        },
+        commit,
+        PairingTimeouts::{
+          handshake_ms: if (scenario is SlowConfirmation || scenario is LargeWelcome) { 1500 } else { 8000 },
+          confirmation_ms: 6000, welcome_ms: 4000, expires_ms: None, cancel: None,
+        },
       )
       tcp_close(w, owner_fd)
       let summary = match result {
@@ -104,7 +136,11 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
         fn(sas) {
           let _ = join_ready.send(sas)
           Some(PairingSasWait::{decision: join_decision, timeout_ms: 6000})
-        }, PairingTimeouts::{handshake_ms: if (scenario is SlowConfirmation || scenario is LargeWelcome) { 1500 } else { 8000 }, confirmation_ms: 6000, welcome_ms: 4000, expires_ms: None, cancel: None},
+        },
+        PairingTimeouts::{
+          handshake_ms: if (scenario is SlowConfirmation || scenario is LargeWelcome) { 1500 } else { 8000 },
+          confirmation_ms: 6000, welcome_ms: 4000, expires_ms: None, cancel: None,
+        },
       )
       tcp_close(w, join_fd)
       let summary = match result {
@@ -125,8 +161,14 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
     let b = join_ready.recv_timeout(3000L)
     expect(a is Ok(Some(digits)) && b == Ok(Some(digits)), "both peers reached identical SAS")
     if scenario is RosterAdvanced {
-      expect(persist_admit(storage, domain, roster, owner, make_identity(domain).device_card(), Bytes::new(32)).is_ok(),
-        "persist independent membership update while the prompts are open")
+      let cur_imm = shared_roster.lock()
+      guard seep::SignedRoster::decode(domain, group.to_bytes(), cur_imm.to_bytes()) is Ok(cur) &&
+      cur.sign_admit(owner, make_identity(domain).device_card(), rand_bytes(32), Bytes::new(32), rand_bytes(32), rand_bytes(32)) is Ok(op) &&
+      cur.apply(op).is_ok() && cur.encode() is Ok(next_b) else {
+        shared_roster.unlock()
+        panic("advance roster")
+      }
+      shared_roster.unlock(next_b.to_imm())
     }
     if scenario is UserRejects {
       let _ = owner_decision.send(false)
@@ -148,38 +190,37 @@ fn test_pairing_case(w : World, scenario : PairingTestCase) -> Unit {
     }
     expect(expected, "owner=" + owner_out + " joiner=" + join_out)
   })
-  cleanup_root(root)
 }
 
-test "pairing: active existing identity recovers a Welcome over LAN"(w : World) {
+test "pairing: active existing identity recovers a Welcome over LAN" (w : World) {
   test_pairing_case(w, ActiveMember)
 }
 
-test "pairing: a non-founder member admits the LAN applicant (equal members)"(w : World) {
+test "pairing: a non-founder member admits the LAN applicant (equal members)" (w : World) {
   test_pairing_case(w, NonFounderIssuer)
 }
 
-test "pairing: admission seals the current key while a rotation is pending"(w : World) {
+test "pairing: admission seals the current key while a rotation is pending" (w : World) {
   test_pairing_case(w, PendingRotation)
 }
 
-test "pairing: human confirmation is independent of the LAN handshake deadline"(w : World) {
+test "pairing: human confirmation is independent of the LAN handshake deadline" (w : World) {
   test_pairing_case(w, SlowConfirmation)
 }
 
-test "pairing: accepts a current same-epoch roster advanced while SAS is pending"(w : World) {
+test "pairing: accepts a current same-epoch roster advanced while SAS is pending" (w : World) {
   test_pairing_case(w, RosterAdvanced)
 }
 
-test "pairing: applicant confirms successfully after the owner sends Welcome and closes"(w : World) {
+test "pairing: applicant confirms successfully after the owner sends Welcome and closes" (w : World) {
   test_pairing_case(w, WelcomeBeforeConfirmation)
 }
 
-test "pairing: applicant receives rejection while its confirmation prompt is still open"(w : World) {
+test "pairing: applicant receives rejection while its confirmation prompt is still open" (w : World) {
   test_pairing_case(w, UserRejects)
 }
 
-test "pairing: delayed confirmation can deliver a multi-record Welcome above 300 KB"(w : World) {
+test "pairing: delayed confirmation can deliver a multi-record Welcome above 300 KB" (w : World) {
   test_pairing_case(w, LargeWelcome)
 }
 

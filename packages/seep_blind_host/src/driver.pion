@@ -1,0 +1,977 @@
+///| Passive-storage host driver orchestrating `seep::BlindReplica`, `seep::BlindCollector`,
+///| durable `BlindStateDb` row persistence, bounded concurrency, incremental batch publishing,
+///| atomic epoch rotation, and retired-layout cleanup.
+
+import "base64"
+import "dstate_sync"
+import "seep"
+import "seep_runtime"
+
+///| Runtime configuration for `BlindHost`.
+pub struct BlindHostConfig {
+  /// Maximum concurrent in-flight passive-storage requests (clamped to `1..=16`).
+  pub max_concurrent_requests : Int
+  /// Maximum effect steps executed in a single `drive` / `collect` call.
+  pub max_steps : Int
+}
+
+///| Default configuration: up to 4 concurrent requests, 20,000 steps per drive.
+pub fn BlindHostConfig::default() -> BlindHostConfig {
+  BlindHostConfig::{ max_concurrent_requests: 4, max_steps: 20000 }
+}
+
+fn clamp_concurrency(n : Int) -> Int {
+  if n < 1 { 1 } else if n > 16 { 16 } else { n }
+}
+
+///| Summary returned by a `BlindHost::drive` cycle.
+pub struct BlindDriveOutcome {
+  pub changed : Bool
+  pub caught_up : Option[seep::BlindReach]
+  pub collected : Int
+  pub blobs_uploaded : Int
+  pub faults : Array[seep::SeepError]
+  pub peak_concurrency : Int
+  pub persisted_transactions : Int
+}
+
+struct ConcurrencyTracker {
+  mut cur : Int
+  mut peak : Int
+}
+
+///| Execute a batch of independent HTTP GET requests in parallel with at most
+///| `max_concurrent` requests in flight simultaneously.
+///| Forwards the full `HttpHopPolicy`, optional `tls_trust`, optional `resolver`,
+///| and preserves response headers.
+///| Returns `(responses_in_order, peak_observed_concurrency)`.
+pub fn execute_bounded_http_gets(
+  w : World,
+  policy : seep_runtime::HttpHopPolicy,
+  max_concurrent : Int,
+  urls : Array[String],
+  tls_trust : Option[seep_runtime::WssTrustMode] = None,
+  resolver : Option[(String) -> Result[Array[String], String]] = None,
+) -> (Array[Result[seep_runtime::HttpHopResponse, seep_runtime::RuntimeError]], Int) {
+  let n = urls.length()
+  if n == 0 {
+    return ([], 0)
+  }
+  let limit = clamp_concurrency(max_concurrent)
+  let sem : Channel[Int] = Channel::new(limit)
+  for i in 0..<limit {
+    let _ = sem.send(i)
+  }
+  // Pre-resolve unique hosts on the caller thread when a custom resolver is provided,
+  // so worker tasks can look up resolved IPs without requiring a `Send` closure.
+  let resolved_entries : Array[(String, Result[ImmArray[String], String])] = []
+  if resolver is Some(res_fn) {
+    let seen_hosts : Map[String, Bool] = Map::new()
+    for target_url in urls {
+      match extract_url_host(target_url) {
+        Some(host) =>
+        if seen_hosts.get(host).is_none() {
+          seen_hosts.set(host, true)
+          let r = match res_fn(host) {
+            Ok(ips) => Ok(ImmArray::from_array(ips))
+            Err(e) => Err(e)
+          }
+          resolved_entries.push((host, r))
+        }
+        None => ()
+      }
+    }
+  }
+  let has_resolver = resolver.is_some()
+  let resolved_imm = ImmArray::from_array(resolved_entries)
+
+  let (trust_kind, trust_bytes, trust_san) = match tls_trust {
+    None => (0, Bytes::new(0).to_imm(), "")
+    Some(seep_runtime::WssTrustMode::WebPki) => (1, Bytes::new(0).to_imm(), "")
+    Some(seep_runtime::WssTrustMode::SingleCaDer(der)) => (2, der.to_imm(), "")
+    Some(seep_runtime::WssTrustMode::PinnedLeafSha256(pin, san_opt)) =>
+    (3, pin.to_imm(), match san_opt { Some(s) => s; None => "" })
+  }
+  let trust_has_san = match tls_trust {
+    Some(seep_runtime::WssTrustMode::PinnedLeafSha256(_, Some(_))) => true
+    _ => false
+  }
+
+  let results_ch : Channel[(Int, Result[(ImmBytes, ImmArray[(String, String)]), String], Int)] = Channel::new(n)
+  let peak_mu : Mutex[ConcurrencyTracker] = Mutex::new(ConcurrencyTracker::{ cur: 0, peak: 0 })
+  let allow_http = policy.allow_http
+  let allow_private = policy.allow_private_net
+  let allow_redirects = policy.allow_redirects
+  let max_redirects = policy.max_redirects
+  let connect_ms = policy.connect_timeout_ms
+  let read_ms = policy.read_timeout_ms
+  let write_ms = policy.write_timeout_ms
+  let max_body = policy.max_response_bytes
+  let max_retries = policy.max_retries
+  let max_retry_delay_ms = policy.max_retry_delay_ms
+  let verify_tls = policy.verify_tls
+
+  scope(w, fn(s : Scope) -> Unit {
+    for idx in 0..<n {
+      let target_url = urls[idx]
+      let _ = spawn(s, fn() -> Unit {
+        let _ = sem.recv()
+        peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit {
+          let cur = st.cur + 1
+          let pk = if cur > st.peak { cur } else { st.peak }
+          st.cur = cur
+          st.peak = pk
+        })
+        let local_policy = seep_runtime::HttpHopPolicy::{
+          allow_http: allow_http,
+          allow_private_net: allow_private,
+          allow_redirects: allow_redirects,
+          max_redirects: max_redirects,
+          connect_timeout_ms: connect_ms,
+          read_timeout_ms: read_ms,
+          write_timeout_ms: write_ms,
+          max_response_bytes: max_body,
+          max_retries: max_retries,
+          max_retry_delay_ms: max_retry_delay_ms,
+          verify_tls: verify_tls,
+        }
+        let mut hop = seep_runtime::HttpHop::new(local_policy)
+        if trust_kind == 1 {
+          hop = hop.with_tls_trust(seep_runtime::WssTrustMode::WebPki)
+        } else if trust_kind == 2 {
+          hop = hop.with_tls_trust(seep_runtime::WssTrustMode::SingleCaDer(trust_bytes.to_bytes()))
+        } else if trust_kind == 3 {
+          let san = if trust_has_san { Some(trust_san) } else { None }
+          hop = hop.with_tls_trust(seep_runtime::WssTrustMode::PinnedLeafSha256(trust_bytes.to_bytes(), san))
+        }
+        if has_resolver {
+          hop = hop.with_resolver(fn(host : String) -> Result[Array[String], String] {
+            let mut ri = 0
+            while ri < resolved_imm.length() {
+              let (h, res) = resolved_imm[ri]
+              if h == host {
+                return match res {
+                  Ok(ips) => {
+                    let out : Array[String] = []
+                    for j in 0..<ips.length() {
+                      out.push(ips[j])
+                    }
+                    Ok(out)
+                  }
+                  Err(e) => Err(e)
+                }
+              }
+              ri = ri + 1
+            }
+            Err("host not pre-resolved: " + host)
+          })
+        }
+        let res = hop.send(
+          w,
+          seep_runtime::HttpHopRequest::{
+            method: "GET",
+            url: target_url,
+            headers: [],
+            body: Bytes::new(0),
+            allow_redirects: allow_redirects,
+          },
+        )
+        hop.close(w)
+        peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit {
+          st.cur = st.cur - 1
+        })
+        let _ = sem.send(0)
+        match res {
+          Ok(r) => {
+            let hdrs = ImmArray::from_array(r.headers)
+            let _ = results_ch.send((idx, Ok((r.body.to_imm(), hdrs)), r.status))
+          }
+          Err(e) => {
+            let _ = results_ch.send((idx, Err(e.to_string()), 0))
+          }
+        }
+      })
+    }
+  })
+  let ordered : Array[Option[Result[seep_runtime::HttpHopResponse, seep_runtime::RuntimeError]]] = []
+  for _ in 0..<n {
+    ordered.push(None)
+  }
+  for _ in 0..<n {
+    if results_ch.recv() is Some((idx, outcome, status)) {
+      let mapped = match outcome {
+        Ok((b, hdrs)) => {
+          let out_hdrs : Array[(String, String)] = []
+          for j in 0..<hdrs.length() {
+            out_hdrs.push(hdrs[j])
+          }
+          Ok(seep_runtime::HttpHopResponse::{ status: status, headers: out_hdrs, body: b.to_bytes() })
+        }
+        Err(msg) => Err(seep_runtime::RuntimeError::Http(msg))
+      }
+      ordered[idx] = Some(mapped)
+    }
+  }
+  let out : Array[Result[seep_runtime::HttpHopResponse, seep_runtime::RuntimeError]] = []
+  for slot in ordered {
+    if slot is Some(v) {
+      out.push(v)
+    }
+  }
+  let peak = peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Int { st.peak })
+  (out, peak)
+}
+
+fn extract_url_host(raw : String) -> Option[String] {
+  let scheme_end = raw.index_of("://")
+  if scheme_end < 0 { return None }
+  let after = raw.slice(scheme_end + 3, raw.length())
+  let slash = after.index_of("/")
+  let authority = if slash >= 0 { after.slice(0, slash) } else { after }
+  if authority.length() == 0 { return None }
+  if authority.starts_with("[") {
+    let close = authority.index_of("]")
+    if close > 1 { return Some(authority.slice(1, close)) }
+    return None
+  }
+  let colon = authority.index_of(":")
+  Some(if colon >= 0 { authority.slice(0, colon) } else { authority })
+}
+
+///| Passive-storage host binding a `BlindReplica`, optional `BlindCollector`, and
+///| durable `BlindStateDb`, retaining construction credentials so transient I/O
+///| failures roll back in-memory state cleanly from the last committed SQLite snapshot.
+pub struct BlindHost {
+  priv mut replica : seep::BlindReplica
+  priv mut collector : Option[seep::BlindCollector]
+  priv mut keys : seep::BlindKeys
+  priv mut roster : seep::SignedRoster
+  priv identity : seep::DeviceIdentity
+  priv enable_collector : Bool
+  priv db : BlindStateDb
+  priv mut epoch_id : Bytes
+  priv config : BlindHostConfig
+  priv mut pending_recheck : Bool
+  priv wanted_blobs : Array[Bytes]
+}
+
+///| Create a new `BlindHost` from `(keys, roster, identity)` and persist its initial rows into `db`.
+pub fn BlindHost::new(
+  keys : seep::BlindKeys,
+  roster : seep::SignedRoster,
+  identity : seep::DeviceIdentity,
+  db : BlindStateDb,
+  enable_collector : Bool,
+  now_ms : Int64,
+  config : BlindHostConfig = BlindHostConfig::default(),
+) -> Result[BlindHost, BlindHostError] {
+  let replica = match seep::BlindReplica::new(keys, roster, identity) {
+    Ok(r) => r
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  let collector = if enable_collector {
+    match seep::BlindCollector::new(replica) {
+      Ok(c) => Some(c)
+      Err(e) => return Err(BlindHostError::Seep(e))
+    }
+  } else {
+    None
+  }
+  let host = BlindHost::{
+    replica: replica,
+    collector: collector,
+    keys: keys,
+    roster: roster,
+    identity: identity,
+    enable_collector: enable_collector,
+    db: db,
+    epoch_id: roster.epoch_id(),
+    config: BlindHostConfig::{
+      max_concurrent_requests: clamp_concurrency(config.max_concurrent_requests),
+      max_steps: if config.max_steps > 0 { config.max_steps } else { 20000 },
+    },
+    pending_recheck: false,
+    wanted_blobs: [],
+  }
+  let _ = host.persist_pending_rows(now_ms)?
+  Ok(host)
+}
+
+///| Cold-restore a `BlindHost` from `db` for `roster.epoch_id()`.
+///| Automatically schedules a `BlindEvent::Recheck` on the next drive cycle.
+pub fn BlindHost::restore(
+  keys : seep::BlindKeys,
+  roster : seep::SignedRoster,
+  identity : seep::DeviceIdentity,
+  db : BlindStateDb,
+  enable_collector : Bool,
+  config : BlindHostConfig = BlindHostConfig::default(),
+) -> Result[BlindHost, BlindHostError] {
+  let epoch_id = roster.epoch_id()
+  let rows = db.load_rows(epoch_id)?
+  let replica = match seep::BlindReplica::restore(keys, roster, identity, rows) {
+    Ok(r) => r
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  let collector = if enable_collector {
+    match seep::BlindCollector::restore(replica, rows) {
+      Ok(c) => Some(c)
+      Err(e) => return Err(BlindHostError::Seep(e))
+    }
+  } else {
+    None
+  }
+  Ok(BlindHost::{
+    replica: replica,
+    collector: collector,
+    keys: keys,
+    roster: roster,
+    identity: identity,
+    enable_collector: enable_collector,
+    db: db,
+    epoch_id: epoch_id,
+    config: BlindHostConfig::{
+      max_concurrent_requests: clamp_concurrency(config.max_concurrent_requests),
+      max_steps: if config.max_steps > 0 { config.max_steps } else { 20000 },
+    },
+    pending_recheck: true,
+    wanted_blobs: [],
+  })
+}
+
+fn BlindHost::recover_from_db(self : BlindHost, preserve_recheck : Bool) -> Unit {
+  self.wanted_blobs.clear()
+  match self.db.load_rows(self.epoch_id) {
+    Ok(rows) =>
+    match seep::BlindReplica::restore(self.keys, self.roster, self.identity, rows) {
+      Ok(rep) => {
+        self.replica = rep
+        if self.enable_collector {
+          if seep::BlindCollector::restore(rep, rows) is Ok(col) {
+            self.collector = Some(col)
+          }
+        } else {
+          self.collector = None
+        }
+        self.pending_recheck = preserve_recheck || !self.replica.is_settled()
+      }
+      Err(_) => self.pending_recheck = true
+    }
+    Err(_) => self.pending_recheck = true
+  }
+}
+
+fn BlindHost::enqueue_wanted_blob(self : BlindHost, digest : Bytes) -> Unit {
+  for existing in self.wanted_blobs {
+    if existing == digest {
+      return
+    }
+  }
+  self.wanted_blobs.push(digest)
+}
+
+fn BlindHost::pop_next_wanted_blob(self : BlindHost) -> Option[Bytes] {
+  while self.wanted_blobs.length() > 0 {
+    let d = self.wanted_blobs[0]
+    let mut i = 1
+    while i < self.wanted_blobs.length() {
+      self.wanted_blobs[i - 1] = self.wanted_blobs[i]
+      i = i + 1
+    }
+    let _ = self.wanted_blobs.pop()
+    if !self.replica.blob_available(d) {
+      return Some(d)
+    }
+  }
+  None
+}
+
+pub fn BlindHost::replica(self : BlindHost) -> seep::BlindReplica { self.replica }
+pub fn BlindHost::collector(self : BlindHost) -> Option[seep::BlindCollector] { self.collector }
+pub fn BlindHost::state_db(self : BlindHost) -> BlindStateDb { self.db }
+pub fn BlindHost::epoch_id(self : BlindHost) -> Bytes { self.epoch_id }
+pub fn BlindHost::needs_recheck(self : BlindHost) -> Bool { self.pending_recheck }
+
+///| Drain pending row changes from both `BlindReplica` and `BlindCollector` and
+///| commit them in ONE atomic SQLite transaction before executing network effects.
+pub fn BlindHost::persist_pending_rows(self : BlindHost, now_ms : Int64) -> Result[Bool, BlindHostError] {
+  let rep_changes = match self.replica.take_changes() {
+    Ok(cs) => cs
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  let col_changes = match self.collector {
+    Some(c) =>
+    match c.take_changes() {
+      Ok(cs) => cs
+      Err(e) => return Err(BlindHostError::Seep(e))
+    }
+    None => []
+  }
+  if rep_changes.length() == 0 && col_changes.length() == 0 {
+    return Ok(false)
+  }
+  self.db.apply_changes(self.epoch_id, rep_changes, col_changes, now_ms)?
+  Ok(true)
+}
+
+///| Atomically rotate the host to a new epoch (`new_keys`, `new_roster`), clearing
+///| all previous-epoch rows from SQLite in the same transaction as the new epoch's
+///| initial snapshot so a subsequent cold `restore` never encounters old-epoch MAC rows.
+pub fn BlindHost::rotate(
+  self : BlindHost,
+  new_keys : seep::BlindKeys,
+  new_roster : seep::SignedRoster,
+  now_ms : Int64,
+) -> Result[Unit, BlindHostError] {
+  let next_replica = match self.replica.rotate(new_keys, new_roster) {
+    Ok(r) => r
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  let next_collector = match self.collector {
+    Some(c) =>
+    match c.rotate(next_replica) {
+      Ok(nc) => Some(nc)
+      Err(e) => return Err(BlindHostError::Seep(e))
+    }
+    None => None
+  }
+  let rep_changes = match next_replica.take_changes() {
+    Ok(cs) => cs
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  let col_changes = match next_collector {
+    Some(nc) =>
+    match nc.take_changes() {
+      Ok(cs) => cs
+      Err(e) => return Err(BlindHostError::Seep(e))
+    }
+    None => []
+  }
+  let next_epoch = new_roster.epoch_id()
+  self.db.rotate_epoch(next_epoch, rep_changes, col_changes, now_ms)?
+  self.replica = next_replica
+  self.collector = next_collector
+  self.keys = new_keys
+  self.roster = new_roster
+  self.epoch_id = next_epoch
+  self.pending_recheck = false
+  self.wanted_blobs.clear()
+  Ok(())
+}
+
+fn BlindHost::drive_events_until_idle[S : seep::BlindStore](
+  self : BlindHost,
+  store : S,
+  initial_events : Array[seep::BlindEvent],
+  mono_now : Int64,
+  was_pending_recheck : Bool,
+  load_manifest : (Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError],
+  seal_pack : (seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError],
+  base_digests : (Bytes) -> Array[Bytes],
+) -> Result[BlindDriveOutcome, BlindHostError] {
+  let pending : Array[seep::BlindEvent] = []
+  for ev in initial_events {
+    pending.push(ev)
+  }
+  let mut changed = false
+  let mut caught_up : Option[seep::BlindReach] = None
+  let mut collected = 0
+  let mut blobs_uploaded = 0
+  let faults : Array[seep::SeepError] = []
+  let mut peak_conc = 0
+  let mut persisted_txns = 0
+  let mut steps = 0
+
+  while true {
+    if pending.length() == 0 {
+      if !self.replica.is_idle() {
+        break
+      }
+      match self.pop_next_wanted_blob() {
+        Some(digest) => {
+          let manifest = match load_manifest(digest) {
+            Ok(m) => m
+            Err(e) => {
+              self.recover_from_db(was_pending_recheck)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          let bases = base_digests(digest)
+          blobs_uploaded = blobs_uploaded + 1
+          if bases.length() > 0 {
+            pending.push(seep::BlindEvent::BeginBlobFrom(manifest, bases))
+          } else {
+            pending.push(seep::BlindEvent::BeginBlob(manifest))
+          }
+        }
+        None => break
+      }
+    }
+
+    steps = steps + 1
+    if steps > self.config.max_steps {
+      self.recover_from_db(was_pending_recheck)
+      return Err(BlindHostError::InvalidState("blind host exceeded max_steps"))
+    }
+    let effects : Array[seep::BlindEffect] = []
+    let mut qi = 0
+    while qi < pending.length() {
+      let step_effs = self.replica.step(pending[qi], mono_now)
+      for eff in step_effs {
+        effects.push(eff)
+      }
+      qi = qi + 1
+    }
+    pending.clear()
+
+    // Commit row changes to SQLite BEFORE executing any network effect.
+    if self.persist_pending_rows(mono_now)? {
+      persisted_txns = persisted_txns + 1
+    }
+
+    // Generic `S : seep::BlindStore` executes sequentially on the calling thread,
+    // so peak observed concurrency is honestly 1 whenever any store effect runs.
+    let mut i = 0
+    while i < effects.length() {
+      match effects[i] {
+        seep::BlindEffect::List(prefix, cursor, lim) => {
+          if peak_conc < 1 { peak_conc = 1 }
+          let page = match store.list(prefix, cursor, lim) {
+            Ok(p) => p
+            Err(e) => {
+              self.recover_from_db(was_pending_recheck)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          pending.push(seep::BlindEvent::Listed(prefix, page))
+        }
+        seep::BlindEffect::Get(name) => {
+          if peak_conc < 1 { peak_conc = 1 }
+          let got = match store.get(name) {
+            Ok(v) => v
+            Err(e) => {
+              self.recover_from_db(was_pending_recheck)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          pending.push(seep::BlindEvent::Got(name, got))
+        }
+        seep::BlindEffect::Exists(name) => {
+          if peak_conc < 1 { peak_conc = 1 }
+          let found = match store.exists(name) {
+            Ok(b) => b
+            Err(e) => {
+              self.recover_from_db(was_pending_recheck)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          pending.push(seep::BlindEvent::Existed(name, found))
+        }
+        seep::BlindEffect::Create(name, data) => {
+          if peak_conc < 1 { peak_conc = 1 }
+          let created = match store.create(name, data) {
+            Ok(c) => c
+            Err(e) => {
+              self.recover_from_db(was_pending_recheck)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          pending.push(seep::BlindEvent::Created(name, created))
+        }
+        seep::BlindEffect::Delete(name) => {
+          if peak_conc < 1 { peak_conc = 1 }
+          if store.can_delete() {
+            match store.delete(name) {
+              Ok(_) => ()
+              Err(e) => {
+                self.recover_from_db(was_pending_recheck)
+                return Err(BlindHostError::Seep(e))
+              }
+            }
+          }
+          pending.push(seep::BlindEvent::Deleted(name))
+        }
+        seep::BlindEffect::NeedBlob(digest) => self.enqueue_wanted_blob(digest)
+        seep::BlindEffect::NeedPack(job) => {
+          let pack = match seal_pack(job) {
+            Ok(p) => p
+            Err(e) => {
+              self.recover_from_db(was_pending_recheck)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          pending.push(seep::BlindEvent::PackReady(pack))
+        }
+        seep::BlindEffect::CaughtUp(reach) => caught_up = Some(reach)
+        seep::BlindEffect::Collected(n) => collected = collected + n
+        seep::BlindEffect::Changed => changed = true
+        seep::BlindEffect::Fault(err) => faults.push(err)
+      }
+      i = i + 1
+    }
+  }
+
+  Ok(BlindDriveOutcome::{
+    changed: changed,
+    caught_up: caught_up,
+    collected: collected,
+    blobs_uploaded: blobs_uploaded,
+    faults: faults,
+    peak_concurrency: peak_conc,
+    persisted_transactions: persisted_txns,
+  })
+}
+
+///| Drive `BlindReplica` through `events` against `store`, persisting row deltas
+///| to `BlindStateDb` before executing each batch of network effects.
+///| When `pending_recheck` is set, drives `Recheck` (and any repairs it requests)
+///| all the way to `is_idle()` before feeding `events`.
+pub fn BlindHost::drive[S : seep::BlindStore](
+  self : BlindHost,
+  store : S,
+  events : Array[seep::BlindEvent],
+  now_ms : Int64,
+  load_manifest : (Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError],
+  seal_pack : (seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError],
+  base_digests : (Bytes) -> Array[Bytes] = fn(_) { [] },
+) -> Result[BlindDriveOutcome, BlindHostError] {
+  let mono_now = self.db.monotonic_now_ms(now_ms)
+  let mut changed = false
+  let mut caught_up : Option[seep::BlindReach] = None
+  let mut collected = 0
+  let mut blobs_uploaded = 0
+  let faults : Array[seep::SeepError] = []
+  let mut peak_conc = 0
+  let mut persisted_txns = 0
+
+  if self.pending_recheck {
+    let rec_out = self.drive_events_until_idle(
+      store,
+      [seep::BlindEvent::Recheck],
+      mono_now,
+      true,
+      load_manifest,
+      seal_pack,
+      base_digests,
+    )?
+    if rec_out.changed { changed = true }
+    if rec_out.caught_up is Some(r) { caught_up = Some(r) }
+    collected = collected + rec_out.collected
+    blobs_uploaded = blobs_uploaded + rec_out.blobs_uploaded
+    if rec_out.peak_concurrency > peak_conc { peak_conc = rec_out.peak_concurrency }
+    persisted_txns = persisted_txns + rec_out.persisted_transactions
+    for f in rec_out.faults {
+      faults.push(f)
+    }
+    if faults.length() > 0 {
+      self.pending_recheck = true
+      return Ok(BlindDriveOutcome::{
+        changed: changed,
+        caught_up: caught_up,
+        collected: collected,
+        blobs_uploaded: blobs_uploaded,
+        faults: faults,
+        peak_concurrency: peak_conc,
+        persisted_transactions: persisted_txns,
+      })
+    }
+    self.pending_recheck = !self.replica.is_settled()
+  }
+
+  if events.length() > 0 {
+    let ev_out = self.drive_events_until_idle(
+      store,
+      events,
+      mono_now,
+      self.pending_recheck,
+      load_manifest,
+      seal_pack,
+      base_digests,
+    )?
+    if ev_out.changed { changed = true }
+    if ev_out.caught_up is Some(r) { caught_up = Some(r) }
+    collected = collected + ev_out.collected
+    blobs_uploaded = blobs_uploaded + ev_out.blobs_uploaded
+    if ev_out.peak_concurrency > peak_conc { peak_conc = ev_out.peak_concurrency }
+    persisted_txns = persisted_txns + ev_out.persisted_transactions
+    for f in ev_out.faults {
+      faults.push(f)
+    }
+  }
+
+  Ok(BlindDriveOutcome::{
+    changed: changed,
+    caught_up: caught_up,
+    collected: collected,
+    blobs_uploaded: blobs_uploaded,
+    faults: faults,
+    peak_concurrency: peak_conc,
+    persisted_transactions: persisted_txns,
+  })
+}
+
+///| Publish one committed `DeltaBatch` to the passive store.
+///| Automatically uploads all missing blobs requested via `NeedBlob` one at a time
+///| until the batch is accepted and published (bounded by `max_steps`).
+///| Refuses writes while `roster.needs_epoch()` is true (pending epoch rotation).
+pub fn BlindHost::publish_batch[S : seep::BlindStore](
+  self : BlindHost,
+  store : S,
+  roster : seep::SignedRoster,
+  batch : dstate_sync::DeltaBatch,
+  nonce : Bytes,
+  randomness : Bytes,
+  now_ms : Int64,
+  load_manifest : (Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError],
+  seal_pack : (seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError],
+  base_digests : (Bytes) -> Array[Bytes] = fn(_) { [] },
+) -> Result[BlindDriveOutcome, BlindHostError] {
+  if roster.needs_epoch() {
+    return Err(BlindHostError::WriteBlocked("epoch rotation required before publishing to passive store"))
+  }
+  let mut total_blobs = 0
+  let mut total_txns = 0
+  let mut peak = 0
+  let mut changed = false
+  let mut caught_up : Option[seep::BlindReach] = None
+  let mut collected = 0
+  let mut rounds = 0
+  while rounds < self.config.max_steps {
+    rounds = rounds + 1
+    let out = self.drive(
+      store,
+      [seep::BlindEvent::Publish(batch, nonce, randomness)],
+      now_ms,
+      load_manifest,
+      seal_pack,
+      base_digests=base_digests,
+    )?
+    total_blobs = total_blobs + out.blobs_uploaded
+    total_txns = total_txns + out.persisted_transactions
+    if out.peak_concurrency > peak { peak = out.peak_concurrency }
+    if out.changed { changed = true }
+    if out.caught_up is Some(r) { caught_up = Some(r) }
+    collected = collected + out.collected
+    if out.faults.length() > 0 || out.blobs_uploaded == 0 {
+      return Ok(BlindDriveOutcome::{
+        changed: changed,
+        caught_up: caught_up,
+        collected: collected,
+        blobs_uploaded: total_blobs,
+        faults: out.faults,
+        peak_concurrency: peak,
+        persisted_transactions: total_txns,
+      })
+    }
+  }
+  Err(BlindHostError::InvalidState("publish_batch exceeded max_steps without completing"))
+}
+
+///| Catch up all writers' heads from the passive store.
+pub fn BlindHost::catch_up[S : seep::BlindStore](
+  self : BlindHost,
+  store : S,
+  now_ms : Int64,
+  load_manifest : (Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError],
+  seal_pack : (seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError],
+) -> Result[BlindDriveOutcome, BlindHostError] {
+  self.drive(store, [seep::BlindEvent::CatchUp], now_ms, load_manifest, seal_pack)
+}
+
+///| Resume unfinished checks of published pointers (e.g. after a restart).
+pub fn BlindHost::recheck[S : seep::BlindStore](
+  self : BlindHost,
+  store : S,
+  now_ms : Int64,
+  load_manifest : (Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError],
+  seal_pack : (seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError],
+) -> Result[BlindDriveOutcome, BlindHostError] {
+  self.pending_recheck = true
+  self.drive(store, [], now_ms, load_manifest, seal_pack)
+}
+
+///| Run one two-step garbage-collection round on `store`.
+///| Collects all network responses for the current effect batch, steps `BlindCollector`
+///| once per response, and commits row deltas atomically to SQLite before the next round.
+///| Automatically returns `Ok(0)` without touching the store when `!store.can_delete()`
+///| (e.g. `MailboxBlindStore`) or when no collector is enabled.
+pub fn BlindHost::collect[S : seep::BlindStore](
+  self : BlindHost,
+  store : S,
+  now_ms : Int64,
+) -> Result[Int, BlindHostError] {
+  if !store.can_delete() {
+    return Ok(0)
+  }
+  guard self.collector is Some(col) else { return Ok(0) }
+  let mono_now = self.db.monotonic_now_ms(now_ms)
+  let was_pending = self.pending_recheck
+  let mut effects = col.collect(self.replica, mono_now)
+  let _ = self.persist_pending_rows(mono_now)?
+  let mut total_deleted = 0
+  let mut steps = 0
+  while effects.length() > 0 {
+    steps = steps + 1
+    if steps > self.config.max_steps {
+      self.recover_from_db(was_pending)
+      return Err(BlindHostError::InvalidState("blind collector exceeded max_steps"))
+    }
+    // 1. Execute all network effects in this round and collect their responses first.
+    let batch_events : Array[seep::BlindEvent] = []
+    for eff in effects {
+      match eff {
+        seep::BlindEffect::List(prefix, cursor, lim) => {
+          let page = match store.list(prefix, cursor, lim) {
+            Ok(p) => p
+            Err(e) => {
+              self.recover_from_db(was_pending)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          batch_events.push(seep::BlindEvent::Listed(prefix, page))
+        }
+        seep::BlindEffect::Get(name) => {
+          let got = match store.get(name) {
+            Ok(v) => v
+            Err(e) => {
+              self.recover_from_db(was_pending)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          batch_events.push(seep::BlindEvent::Got(name, got))
+        }
+        seep::BlindEffect::Exists(name) => {
+          let found = match store.exists(name) {
+            Ok(b) => b
+            Err(e) => {
+              self.recover_from_db(was_pending)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          batch_events.push(seep::BlindEvent::Existed(name, found))
+        }
+        seep::BlindEffect::Create(name, data) => {
+          let created = match store.create(name, data) {
+            Ok(c) => c
+            Err(e) => {
+              self.recover_from_db(was_pending)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          batch_events.push(seep::BlindEvent::Created(name, created))
+        }
+        seep::BlindEffect::Delete(name) => {
+          match store.delete(name) {
+            Ok(_) => ()
+            Err(e) => {
+              self.recover_from_db(was_pending)
+              return Err(BlindHostError::Seep(e))
+            }
+          }
+          batch_events.push(seep::BlindEvent::Deleted(name))
+        }
+        seep::BlindEffect::Collected(n) => total_deleted = total_deleted + n
+        seep::BlindEffect::Fault(e) => {
+          self.recover_from_db(was_pending)
+          return Err(BlindHostError::Seep(e))
+        }
+        _ => ()
+      }
+    }
+    // 2. Step the collector for all collected responses, then commit row deltas atomically.
+    let next_effects : Array[seep::BlindEffect] = []
+    for ev in batch_events {
+      let step_effs = col.step(self.replica, ev, mono_now)
+      for ne in step_effs {
+        next_effects.push(ne)
+      }
+    }
+    let _ = self.persist_pending_rows(mono_now)?
+    effects = next_effects
+  }
+  Ok(total_deleted)
+}
+
+///| Remove all retired `g/` layout objects from `store` page by page.
+///| Leaves `v4/`, `o/`, and all unrelated objects untouched.
+///| Returns `Ok(0)` immediately when `!store.can_delete()`.
+pub fn clean_retired_layout[S : seep::BlindStore](store : S) -> Result[Int, BlindHostError] {
+  if !store.can_delete() {
+    return Ok(0)
+  }
+  let mut total = 0
+  while true {
+    let deleted = match seep::remove_retired_layout(store) {
+      Ok(n) => n
+      Err(e) => return Err(BlindHostError::Seep(e))
+    }
+    if deleted <= 0 {
+      break
+    }
+    total = total + deleted
+  }
+  Ok(total)
+}
+
+///| Publish an epoch handoff object for `roster` under `old_keys` into `store`.
+pub fn publish_epoch_handoff[S : seep::BlindStore](
+  store : S,
+  old_keys : seep::BlindKeys,
+  roster : seep::SignedRoster,
+  nonce : Bytes,
+) -> Result[Int, BlindHostError] {
+  let objs = match old_keys.seal_handoff(roster, nonce) {
+    Ok(os) => os
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  let mut created_count = 0
+  for obj in objs {
+    match store.create(obj.name, obj.bytes) {
+      Ok(seep::BlindCreate::Created) => created_count = created_count + 1
+      Ok(seep::BlindCreate::Exists) => ()
+      Err(e) => return Err(BlindHostError::Seep(e))
+    }
+  }
+  Ok(created_count)
+}
+
+///| Publish a sealed passive-storage write credential under `keys` into `store`.
+pub fn publish_blind_write_credential[S : seep::BlindStore](
+  store : S,
+  keys : seep::BlindKeys,
+  group : Bytes,
+  epoch_keys : seep::EpochKeys,
+  slot : Bytes,
+  credential : Bytes,
+  nonce : Bytes,
+) -> Result[Bool, BlindHostError] {
+  let obj = match keys.seal_write_credential(group, epoch_keys, slot, credential, nonce) {
+    Ok(o) => o
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  match store.create(obj.name, obj.bytes) {
+    Ok(seep::BlindCreate::Created) => Ok(true)
+    Ok(seep::BlindCreate::Exists) => Ok(false)
+    Err(e) => Err(BlindHostError::Seep(e))
+  }
+}
+
+///| Fetch and open a passive-storage write credential from `store`.
+pub fn load_blind_write_credential[S : seep::BlindStore](
+  store : S,
+  keys : seep::BlindKeys,
+  group : Bytes,
+  epoch_keys : seep::EpochKeys,
+  slot : Bytes,
+) -> Result[Option[Bytes], BlindHostError] {
+  let path = keys.credential_path(slot)
+  let raw = match store.get(path) {
+    Ok(Some(b)) => b
+    Ok(None) => return Ok(None)
+    Err(e) => return Err(BlindHostError::Seep(e))
+  }
+  match keys.open_write_credential(group, epoch_keys, slot, seep::BlindObject::{ name: path, bytes: raw }) {
+    Ok(plain) => Ok(Some(plain))
+    Err(e) => Err(BlindHostError::Seep(e))
+  }
+}

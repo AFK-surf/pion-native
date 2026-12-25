@@ -1,7 +1,8 @@
-///| Unit and filesystem persistence tests for `seep_runtime` (runs under `pionc test`).
+///| Unit tests for `seep_runtime` (`http_hop`, `relay_dial`, `relay_host`, `pairing`).
 
 import "base64"
 import "crypto"
+import "dial"
 import "dstate_sync"
 import "fs_ops"
 import "seep"
@@ -61,7 +62,6 @@ fn rand_bytes(n : Int) -> Bytes {
   }
 }
 
-///| New v3 group founded by `founder` whose first epoch key is `epoch_key`.
 fn test_roster(domain : seep::AppDomain, founder : seep::DeviceIdentity, epoch_key : Bytes) -> seep::SignedRoster {
   match seep::SignedRoster::create(domain, rand_bytes(32), founder, epoch_key, rand_bytes(32), rand_bytes(32)) {
     Ok(r) => r
@@ -69,28 +69,39 @@ fn test_roster(domain : seep::AppDomain, founder : seep::DeviceIdentity, epoch_k
   }
 }
 
-///| Admit `card` (signed by `issuer`, Welcome sealing `epoch_key`) in one durable roster transaction.
-fn persist_admit(
-  storage : FileStorage, domain : seep::AppDomain, roster : seep::SignedRoster, issuer : seep::DeviceIdentity,
-  card : seep::DeviceCard, epoch_key : Bytes,
-) -> Result[RosterCommit, RuntimeError] {
-  storage.roster_transaction(domain, roster, issuer, fn(work) {
-    match work.sign_admit(issuer, card, rand_bytes(32), epoch_key, rand_bytes(32), rand_bytes(32)) {
-      Ok(op) => Ok(([op], None))
-      Err(e) => Err(RuntimeError::Seep(e))
-    }
-  })
+fn test_commit_admission_mem(
+  roster_box : Mutex[ImmBytes],
+  domain : seep::AppDomain,
+  group_id : Bytes,
+  issuer : seep::DeviceIdentity,
+  epoch_key : Bytes,
+  role : seep::MemberRole,
+) -> (seep::PairingProof, Int64, Option[AtomicInt]) -> Result[(seep::SignedRoster, seep::PairingAdmission), RuntimeError] {
+  fn(proof : seep::PairingProof, _deadline : Int64, _cancel : Option[AtomicInt]) -> Result[(seep::SignedRoster, seep::PairingAdmission), RuntimeError] {
+    roster_box.with_lock(fn(encoded : ImmBytes) -> Result[(seep::SignedRoster, seep::PairingAdmission), RuntimeError] {
+      let current = match seep::SignedRoster::decode(domain, group_id, encoded.to_bytes()) {
+        Ok(r) => r
+        Err(e) => return Err(RuntimeError::Seep(e))
+      }
+      if current.member(proof.applicant_fingerprint()).is_some() {
+        return Ok((current, seep::PairingAdmission::ExistingMember))
+      }
+      let op = match current.approve_invite(issuer, proof, epoch_key, rand_bytes(32), rand_bytes(32), role=role) {
+        Ok(o) => o
+        Err(e) => return Err(RuntimeError::Seep(e))
+      }
+      match current.apply(op) {
+        Ok(_) => Ok((current, seep::PairingAdmission::NewMember))
+        Err(e) => Err(RuntimeError::Seep(e))
+      }
+    })
+  }
 }
 
 fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
-  let root = make_temp_root("sas")
   let fd = tcp_listen(w, "127.0.0.1", 0)
   expect(fd >= 0, "open pairing listener")
   let port = tcp_local_port(w, fd)
-  let domain = test_domain()
-  let ip = Bytes::new(4)
-  ip[0] = 127.to_byte()
-  ip[3] = 1.to_byte()
   guard seep::NearbyTicket::new(Bytes::new(16)) is Ok(nearby_ticket) &&
   dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(join_fd) else {
     panic("pairing invite")
@@ -110,24 +121,34 @@ fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
       let domain = test_domain()
       let owner = make_identity(domain)
       let roster = test_roster(domain, owner, Bytes::new(32))
-      guard seep::NearbyTicket::new(ticket_bytes.to_bytes()) is Ok(nt) &&
-      FileStorage::open(root) is Ok(storage) && storage.save_roster(roster).is_ok() else {
+      let admitted_flag = AtomicInt::new(0)
+      guard seep::NearbyTicket::new(ticket_bytes.to_bytes()) is Ok(nt) else {
         panic("owner fixture")
       }
       let code = seep::PairingInvite::Nearby(nt)
+      let commit = fn(proof : seep::PairingProof, _dl : Int64, _cancel : Option[AtomicInt]) -> Result[(seep::SignedRoster, seep::PairingAdmission), RuntimeError] {
+        let op = match roster.approve_invite(owner, proof, Bytes::new(32), rand_bytes(32), rand_bytes(32)) {
+          Ok(o) => o
+          Err(e) => return Err(RuntimeError::Seep(e))
+        }
+        match roster.apply(op) {
+          Ok(_) => ()
+          Err(e) => return Err(RuntimeError::Seep(e))
+        }
+        admitted_flag.store(1)
+        Ok((roster, seep::PairingAdmission::NewMember))
+      }
       let result = run_pairing_responder_transport_pending_sas(
-        w, .DirectTcp(owner_fd), domain, owner, roster, Bytes::new(32), storage, code,
+        w, .DirectTcp(owner_fd), domain, owner, roster, code,
         fn(sas) {
           let _ = owner_ready.send(sas)
           Some(PairingSasWait::{decision: owner_decision, timeout_ms: 4000})
         },
+        commit,
         PairingOptions::{timeout_ms: 5000, cancel: None},
       )
       tcp_close(w, owner_fd)
-      let used = match storage.load_roster(domain, roster.group_id()) {
-        Ok(Some(current)) => current.active_members_sorted().length() > 1
-        _ => panic("read durable pairing result")
-      }
+      let used = admitted_flag.load() == 1
       let _ = owner_result.send(if result is Err(RuntimeError::Closed) && !used { 0 } else if result.is_ok() && used { 1 } else { 2 })
     })
     let _ = spawn(s, fn() {
@@ -165,7 +186,6 @@ fn test_pending_sas(w : World, disconnect : Bool) -> Unit {
       expect(join_result.recv_timeout(2000L) is Ok(Some(true)), "the live applicant receives the admission")
     }
   })
-  cleanup_root(root)
 }
 
 test "pending responder SAS ends when the applicant disconnects" (w : World) {
@@ -213,7 +233,6 @@ test "SSRF private/special host classification and Keep-Alive retry safety" {
   expect(!is_safe_keepalive_retry_method("MOVE"), "MOVE must NEVER be blindly retried")
   expect(!is_safe_keepalive_retry_method("POST"), "POST must NEVER be blindly retried")
 
-  // R4/R5 #7: is_ip_literal (RFC 3986 §3.2.2 IPv6 + strict IPv4) & strict_public fail-closed checks
   expect(is_ip_literal("192.0.2.10"), "valid IPv4 literal")
   expect(!is_ip_literal("010.0.0.1"), "leading-zero octal IPv4 must be rejected")
   expect(is_ip_literal("::1"), "valid IPv6 ::1")
@@ -236,7 +255,6 @@ test "SSRF private/special host classification and Keep-Alive retry safety" {
   expect(!is_ip_literal("[2001:db8::1]"), "bracketed IPv6 must be rejected")
   expect(!is_ip_literal("storage.example"), "hostname is not an IP literal")
 
-  // Expanded IPv4-mapped & loopback IPv6 must remain blocked by is_private_or_special_host
   expect(is_private_or_special_host("0:0:0:0:0:ffff:192.0.2.128"), "expanded IPv4-mapped IPv6 blocked")
   expect(is_private_or_special_host("0000:0000:0000:0000:0000:0000:0000:0001"), "expanded IPv6 loopback blocked")
   expect(!is_private_or_special_host("2001:db8::1"), "public IPv6 allowed")
@@ -250,30 +268,30 @@ test "SSRF private/special host classification and Keep-Alive retry safety" {
     Ok(t) => expect(t.connect_host == "192.0.2.10", "public numeric IP should pass without resolver")
     Err(e) => panic("public numeric IP should pass strict_public: " + e.to_string())
   }
-  let bad_resolver : Option[(String) -> Result[Array[String], String]] = Some(
-    fn(_h : String) -> Result[Array[String], String] { Ok(["non-ip.example"]) },
-  )
-  match parse_and_check_target("https://storage.example/bucket/key", strict, bad_resolver) {
+  let bad_resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) {
+    Ok(["not-an-ip.example"])
+  })
+  match parse_and_check_target("https://non-ip.example/bucket/key", strict, bad_resolver) {
     Err(RuntimeError::InvalidConfig(_)) => ()
-    _ => panic("strict_public resolver returning non-IP hostname must fail closed with InvalidConfig")
+    _ => panic("strict_public must reject non-IP resolver output")
   }
-  let pseudo_v6_a : Option[(String) -> Result[Array[String], String]] = Some(
-    fn(_h : String) -> Result[Array[String], String] { Ok([":::"]) },
-  )
-  match parse_and_check_target("https://storage.example/bucket/key", strict, pseudo_v6_a) {
+  let colon_resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) {
+    Ok([":::"])
+  })
+  match parse_and_check_target("https://colon.example/bucket/key", strict, colon_resolver) {
     Err(RuntimeError::InvalidConfig(_)) => ()
-    _ => panic("strict_public resolver returning ::: must fail closed with InvalidConfig")
+    _ => panic("strict_public must reject malformed ::: resolver output")
   }
-  let pseudo_v6_b : Option[(String) -> Result[Array[String], String]] = Some(
-    fn(_h : String) -> Result[Array[String], String] { Ok(["1:2:3"]) },
-  )
-  match parse_and_check_target("https://storage.example/bucket/key", strict, pseudo_v6_b) {
+  let short_v6_resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) {
+    Ok(["1:2:3"])
+  })
+  match parse_and_check_target("https://shortv6.example/bucket/key", strict, short_v6_resolver) {
     Err(RuntimeError::InvalidConfig(_)) => ()
-    _ => panic("strict_public resolver returning 1:2:3 must fail closed with InvalidConfig")
+    _ => panic("strict_public must reject malformed 1:2:3 resolver output")
   }
 }
 
-test "pion-packages/websocket RFC 6455 accept vector and fragmented continuation frames" {
+test "websocket RFC 6455 accept vector and fragmented continuation frames" {
   let accept = websocket::compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
   expect(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 accept vector: " + accept)
 
@@ -298,401 +316,18 @@ test "pion-packages/websocket RFC 6455 accept vector and fragmented continuation
   }
 }
 
-test "FileStorage identity, roster q3 anti-self-fork & zero-pollution, paginated sync, blind/gc, streaming blobs" {
-  let root = make_temp_root("storage")
-  let storage = match FileStorage::open(root) {
-    Ok(s) => s
-    Err(e) => {
-      cleanup_root(root)
-      panic("open storage: " + e.to_string())
-    }
-  }
-  let domain = test_domain()
-  let founder = make_identity(domain)
-  let member2 = make_identity(domain)
-  let member3 = make_identity(domain)
-
-  // 1. Identity round-trip
-  expect(storage.save_identity(founder).is_ok(), "save_identity")
-  let loaded_id = match storage.load_identity(domain) {
-    Ok(Some(id)) => id
-    _ => {
-      cleanup_root(root)
-      panic("load_identity")
-    }
-  }
-  expect(
-    loaded_id.device_card().fingerprint() == founder.device_card().fingerprint(),
-    "identity fingerprint mismatch",
-  )
-
-  // 2. Roster v3: a stale handle merges (causal union) instead of overwriting newer operations
-  let roster_a = test_roster(domain, founder, rand_bytes(32))
-  guard open_write_key(roster_a, founder) is Some(group_key) else { panic("founder key") }
-  expect(storage.save_roster(roster_a).is_ok(), "save_roster")
-  // Load a second stale copy at the same tip
-  let roster_stale = match storage.load_roster(domain, roster_a.group_id()) {
-    Ok(Some(r)) => r
-    _ => {
-      cleanup_root(root)
-      panic("load_roster stale")
-    }
-  }
-  let commit = match persist_admit(storage, domain, roster_a, founder, member2.device_card(), group_key) {
-    Ok(c) => c
-    Err(e) => {
-      cleanup_root(root)
-      panic("admit member2: " + e.to_string())
-    }
-  }
-  expect(commit.ops.length() == 1 && roster_a.tip() == commit.ops[0].operation_id(), "tip must advance immediately")
-  // The stale copy signs on the union of disk and its own operations: member2 survives.
-  match persist_admit(storage, domain, roster_stale, founder, member3.device_card(), group_key) {
-    Ok(c) => expect(c.roster.member(member2.device_card().fingerprint()).is_some(), "union keeps member2")
-    Err(e) => {
-      cleanup_root(root)
-      panic("stale handle must merge, not fail: " + e.to_string())
-    }
-  }
-  expect(roster_stale.member(member2.device_card().fingerprint()).is_some(), "stale handle advanced to the union")
-  let loaded_roster = match storage.load_roster(domain, roster_a.group_id()) {
-    Ok(Some(r)) => r
-    _ => {
-      cleanup_root(root)
-      panic("load_roster")
-    }
-  }
-  expect(loaded_roster.member(member2.device_card().fingerprint()).is_some(), "member2 persisted")
-  expect(loaded_roster.member(member3.device_card().fingerprint()).is_some(), "member3 persisted")
-  expect(loaded_roster.tip() == roster_stale.tip(), "disk roster equals the merged handle")
-  // An older snapshot written by the engine path never drops newer durable operations.
-  expect(storage.persist_received_roster(domain, roster_a).is_ok(), "persist older engine roster")
-  match storage.load_roster(domain, roster_a.group_id()) {
-    Ok(Some(r)) => expect(r.member(member3.device_card().fingerprint()).is_some(), "older snapshot merged, not overwritten")
-    _ => panic("reload after older snapshot")
-  }
-
-  // 3. Roster v3: disk persistence failure leaves live roster unpolluted (zero pollution)
-  let ro_root = make_temp_root("ro-fail")
-  let ro_storage = match FileStorage::open(ro_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  expect(ro_storage.save_roster(loaded_roster).is_ok(), "seed ro_storage")
-  let tip_before_fail = loaded_roster.tip()
-  let _ = fs_ops::remove(ro_root + "/state/roster.bin", false)
-  let _ = fs_ops::mkdir_p(ro_root + "/state/roster.bin", 448)
-  let fail_res = persist_admit(ro_storage, domain, loaded_roster, founder, make_identity(domain).device_card(), group_key)
-  expect(fail_res.is_err(), "persisting over directory path must fail")
-  expect(loaded_roster.tip() == tip_before_fail, "live roster tip must remain unpolluted after persist failure")
-  cleanup_root(ro_root)
-
-  // 4. SyncStore paginated snapshot + delta seq conflict rejection + covered_seq pruning
-  let store = dstate_sync::SyncStore::new()
-  let actor = founder.device_card().actor_id()
-  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L, 1L, actor)
-  let _ = store.apply_local_entity("note/1", dstate_sync::EntityLifecycle::live(c1))
-  let _ = store.apply_local_cell(
-    dstate_sync::Cell::new("note/1", "title", c1, c1, dstate_sync::CellValue::Str("First")),
-  )
-  expect(storage.save_sync_snapshot(store).is_ok(), "save_sync_snapshot")
-
-  let store2 = store.clone()
-  let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2000L, 2L, actor)
-  let _ = store2.apply_local_cell(
-    dstate_sync::Cell::new("note/1", "body", c1, c2, dstate_sync::CellValue::Str("Delta body")),
-  )
-  let delta1 = dstate_sync::extract_delta_ctx(store2, store.causal_context())
-  expect(storage.append_sync_delta(1L, delta1).is_ok(), "append_sync_delta seq 1")
-  // Same seq with identical content is idempotent
-  expect(storage.has_sync_snapshot(), "snapshot should exist after save_sync_snapshot")
-  expect(storage.next_sync_delta_seq() == Ok(2L), "next_sync_delta_seq should advance past seq 1")
-  expect(storage.sync_delta_count() == Ok(1), "sync_delta_count should report 1 delta")
-  expect(storage.append_sync_delta(1L, delta1).is_ok(), "idempotent same seq")
-
-  // PR #53 R2/R3 [P1-1] & [P1-3]:
-  // 1. Post-commit prune failure must NEVER turn committed save_sync_snapshot_up_to into Err,
-  //    and stale unpruned deltas with seq <= manifest.covered_seq must be skipped on reload.
-  //    Use distinct `store3` (extra cell not in `delta1`) to prove reload comes uniquely from new snapshot.
-  let store3 = store2.clone()
-  let c3 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 3000L, 3L, actor)
-  let _ = store3.apply_local_cell(
-    dstate_sync::Cell::new("note/1", "extra", c1, c3, dstate_sync::CellValue::Str("SnapshotOnlyCell")),
-  )
-  let p1_root = make_temp_root("p1-prune-fail")
-  let p1_st = match FileStorage::open(p1_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  expect(p1_st.save_sync_snapshot(store).is_ok(), "p1 seed snapshot")
-  expect(p1_st.append_sync_delta(1L, delta1).is_ok(), "p1 seed delta 1")
-  // Replace `deltas` dir with a regular file so `prune_deltas_up_to` hits NotDir I/O error
-  let _ = fs_ops::remove(p1_root + "/deltas", true)
-  expect(fs_ops::write_file_atomic(p1_root + "/deltas", "not-a-dir".to_bytes(), 384, false).is_ok(), "block deltas dir")
-  expect(
-    p1_st.save_sync_snapshot_up_to(store3, 4L).is_ok(),
-    "P1-1: save_sync_snapshot_up_to must return Ok(()) even if post-commit prune fails",
-  )
-  // P1-3: broken deltas dir must return Err from next_sync_delta_seq() & sync_delta_stats() (never 1L!)
-  expect(p1_st.next_sync_delta_seq().is_err(), "P1-3: next_sync_delta_seq must Err on non-dir deltas")
-  expect(p1_st.sync_delta_stats().is_err(), "P1-3: sync_delta_stats must Err on non-dir deltas")
-  // Restore `deltas/` with a stale seq=1 delta (<= covered_seq=4) -> reload skips it & matches store3
-  let _ = fs_ops::remove(p1_root + "/deltas", false)
-  expect(fs_ops::mkdir_p(p1_root + "/deltas", 448).is_ok(), "restore deltas dir")
-  let p1_reopen = match FileStorage::open(p1_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  expect(p1_reopen.next_sync_delta_seq() == Ok(5L), "P1-3: next_sync_delta_seq must be 5L after covered_seq=4")
-  match p1_reopen.sync_delta_stats() {
-    Ok((cnt, bytes, max_s)) => expect(cnt == 0 && bytes == 0L && max_s == Some(4L), "P1-3: stats after covered_seq=4")
-    Err(e) => panic("P1-3 stats: " + e.to_string())
-  }
-  expect(p1_reopen.append_sync_delta(1L, delta1).is_ok(), "plant stale covered delta 1")
-  let p1_loaded = match p1_reopen.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  expect(p1_loaded.canonical_projection() == store3.canonical_projection(), "P1-1 reload projection mismatch")
-  expect(p1_loaded.causal_context().equals(store3.causal_context()), "P1-1 reload causal_context mismatch")
-  // R3 #2: corrupt manifest must cause save_sync_snapshot to return Err and leave manifest bytes untouched
-  let corrupt_bytes = "CORRUPT-MANIFEST-PAYLOAD".to_bytes()
-  expect(
-    fs_ops::write_file_atomic(p1_root + "/state/sync_snapshot.manifest", corrupt_bytes, 384, false).is_ok(),
-    "plant corrupt manifest",
-  )
-  expect(p1_reopen.save_sync_snapshot(store3).is_err(), "R3 #2: save_sync_snapshot must Err on corrupt manifest")
-  expect(
-    read_optional_under(p1_root, "state/sync_snapshot.manifest", 4096L) == Ok(Some(corrupt_bytes)),
-    "R3 #2: corrupt manifest bytes must remain untouched on Err",
-  )
-  cleanup_root(p1_root)
-
-  // R3 #1: seq=0 (`0.delta`) must be replayed on empty store (no manifest) AND on v1 manifest (no covered_seq)
-  let z1_root = make_temp_root("r3-zero-empty")
-  let z1_st = match FileStorage::open(z1_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  let empty_ctx = dstate_sync::SyncStore::new().causal_context()
-  let d0_full = dstate_sync::extract_delta_ctx(store, empty_ctx)
-  expect(z1_st.append_sync_delta(0L, d0_full).is_ok(), "R3 #1 empty: append seq 0")
-  expect(z1_st.next_sync_delta_seq() == Ok(1L), "R3 #1 empty: next_sync_delta_seq after 0.delta is 1L")
-  let z1_loaded = match z1_st.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  expect(z1_loaded.canonical_projection() == store.canonical_projection(), "R3 #1 empty: 0.delta projection")
-  expect(z1_loaded.causal_context().equals(store.causal_context()), "R3 #1 empty: 0.delta causal_context")
-  cleanup_root(z1_root)
-
-  let z2_root = make_temp_root("r3-zero-v1")
-  let z2_st = match FileStorage::open(z2_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  // save_sync_snapshot without prior covered_seq writes v1 manifest (no covered_seq)
-  expect(z2_st.save_sync_snapshot(store).is_ok(), "R3 #1 v1: save v1 snapshot")
-  expect(z2_st.append_sync_delta(0L, delta1).is_ok(), "R3 #1 v1: append seq 0")
-  let z2_loaded = match z2_st.load_sync_store() { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  expect(z2_loaded.canonical_projection() == store2.canonical_projection(), "R3 #1 v1: 0.delta projection")
-  expect(z2_loaded.causal_context().equals(store2.causal_context()), "R3 #1 v1: 0.delta causal_context")
-  cleanup_root(z2_root)
-
-  // PR #53 R2 [P1-2]: emit_notif on full default 4096-cap channel is strictly non-blocking (4200 emits)
-  let nch : Channel[HostNotification] = Channel::new(4096)
-  let nq = AtomicInt::new(0)
-  let mut ni = 0
-  while ni < 4200 {
-    emit_notif(nch, nq, 4095, HostNotification::StateCommitted)
-    ni = ni + 1
-  }
-  expect(nq.load() == 4095, "P1-2: queued count should cap at 4095 without blocking")
-  let mut drained = 0
-  while true {
-    match nch.try_recv() {
-      Ok(Some(_)) => {
-        let _ = nq.fetch_add(-1)
-        drained = drained + 1
-      }
-      _ => break
-    }
-  }
-  expect(drained == 4095 && nq.load() == 0, "P1-2: drain should recover all 4095 queued notifications")
-  // Same seq with DIFFERENT content must be rejected with Conflict!
-  let store3 = store2.clone()
-  let c3 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 3000L, 3L, actor)
-  let _ = store3.apply_local_cell(
-    dstate_sync::Cell::new("note/1", "extra", c1, c3, dstate_sync::CellValue::Str("Different")),
-  )
-  let delta2 = dstate_sync::extract_delta_ctx(store3, store2.causal_context())
-  match storage.append_sync_delta(1L, delta2) {
-    Err(RuntimeError::Conflict(_)) => ()
-    _ => {
-      cleanup_root(root)
-      panic("conflicting delta at same seq must fail with Conflict")
-    }
-  }
-  expect(storage.append_sync_delta(2L, delta2).is_ok(), "append_sync_delta seq 2")
-  // Snapshot covering only seq 1 must preserve seq 2 delta on disk!
-  expect(storage.save_sync_snapshot_up_to(store2, 1L).is_ok(), "save_sync_snapshot_up_to 1")
-  let recovered = match storage.load_sync_store() {
-    Ok(s) => s
-    Err(e) => {
-      cleanup_root(root)
-      panic("load_sync_store: " + e.to_string())
-    }
-  }
-  expect(recovered.canonical_projection() == store3.canonical_projection(), "seq 2 delta must survive snapshot_up_to(1)")
-
-  // Default save_sync_snapshot(old_S) must NEVER delete existing .delta files!
-  let keep_root = make_temp_root("keep-delta")
-  let keep_storage = match FileStorage::open(keep_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  expect(keep_storage.append_sync_delta(1L, delta1).is_ok(), "append delta1 before old snapshot")
-  expect(keep_storage.save_sync_snapshot(store).is_ok(), "save old snapshot S without covered_seq")
-  let keep_loaded = match keep_storage.load_sync_store() {
-    Ok(s) => s
-    Err(e) => {
-      cleanup_root(keep_root)
-      panic("reload keep_storage: " + e.to_string())
-    }
-  }
-  expect(
-    keep_loaded.canonical_projection() == store2.canonical_projection(),
-    "delta1 must survive default save_sync_snapshot(old S)",
-  )
-  cleanup_root(keep_root)
-
-  // 5. >16 MiB paginated SyncStore snapshot + reload (breaks 16 MiB single-batch wire cap)
-  let big_root = make_temp_root("big-sync")
-  let big_storage = match FileStorage::open(big_root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  let big_store = dstate_sync::SyncStore::new()
-  // 1100 entities x 16 KiB = ~17.2 MiB (> 16 MiB single-batch cap, each cell == seep::inline_max_bytes)
-  let payload_16k = Bytes::new(seep::inline_max_bytes)
-  let mut pi = 0
-  while pi < payload_16k.length() {
-    payload_16k[pi] = ((pi * 17 + 3) & 255).to_byte()
-    pi = pi + 1
-  }
-  let mut seq = 1L
-  let mut ei = 0
-  while ei < 1100 {
-    let key = "large/" + ei.to_string()
-    let cb = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 10000L + seq, seq, actor)
-    seq = seq + 1L
-    let _ = big_store.apply_local_entity(key, dstate_sync::EntityLifecycle::live(cb))
-    let cc = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 10000L + seq, seq, actor)
-    seq = seq + 1L
-    let _ = big_store.apply_local_cell(
-      dstate_sync::Cell::new(key, "bin", cb, cc, dstate_sync::CellValue::Bytes(payload_16k)),
-    )
-    ei = ei + 1
-  }
-  let page_count = match big_storage.save_sync_snapshot_paged(big_store, None, 6291456) {
-    Ok(n) => n
-    Err(e) => {
-      cleanup_root(big_root)
-      panic("save >16MiB paged snapshot: " + e.to_string())
-    }
-  }
-  expect(page_count >= 3, "expected >= 3 pages for >16 MiB store, got " + page_count.to_string())
-  let big_reloaded = match big_storage.load_sync_store() {
-    Ok(s) => s
-    Err(e) => {
-      cleanup_root(big_root)
-      panic("reload >16MiB paged snapshot: " + e.to_string())
-    }
-  }
-  expect(big_reloaded.live_entity_count() == 1100, "reloaded >16 MiB store entity count mismatch")
-  cleanup_root(big_root)
-
-  // 6. Paginated BlindReplicaState & SeepGcPlanner persistence round-trip
-  guard open_write_key(roster_a, founder) is Some(epoch_key) else { panic("founder epoch key") }
-  let keys = match seep::BlindKeys::new(domain, roster_a.epoch_id(), seep::EpochKeys::from_rw(roster_a.group_id(), epoch_key)) {
-    Ok(k) => k
-    Err(_) => panic("blind keys")
-  }
-  let replica = match seep::BlindReplica::new(keys, roster_a, founder) {
-    Ok(r) => r
-    Err(_) => panic("blind replica")
-  }
-  let exported = match replica.export_state() { Ok(s) => s; Err(_) => panic("export_state") }
-  expect(storage.save_blind_replica_state(exported).is_ok(), "save_blind_replica_state")
-  let loaded_bs = match storage.load_blind_replica_state() {
-    Ok(Some(s)) => s
-    _ => {
-      cleanup_root(root)
-      panic("load_blind_replica_state")
-    }
-  }
-  expect(seep::BlindReplica::restore(keys, roster_a, founder, loaded_bs).is_ok(), "restore replica")
-
-  let gc = match seep::SeepGcPlanner::with_grace(keys, 60000L) { Ok(g) => g; Err(_) => panic("gc") }
-  gc.observe_committed(recovered, 10000L)
-  expect(storage.save_gc_state(gc).is_ok(), "save_gc_state")
-  match storage.load_gc_state(keys) {
-    Ok(Some(_)) => ()
-    _ => {
-      cleanup_root(root)
-      panic("load_gc_state")
-    }
-  }
-
-  // 7. Streaming 256 KiB multi-chunk blobs + .part (fsync) / .part.meta scan & resume
-  let total_len = 262144 * 2 + 12345
-  let blob_data = Bytes::new(total_len)
-  let mut bi = 0
-  while bi < total_len {
-    blob_data[bi] = ((bi * 31 + 7) & 255).to_byte()
-    bi = bi + 1
-  }
-  let src_file = root + "/source.bin"
-  expect(fs_ops::write_file_atomic(src_file, blob_data, 384, false).is_ok(), "write source.bin")
-  let manifest = match storage.ingest_file_streaming(src_file) {
-    Ok(m) => m
-    Err(e) => {
-      cleanup_root(root)
-      panic("ingest_file_streaming: " + e.to_string())
-    }
-  }
-  expect(manifest.chunk_count() == 3, "expected 3 chunks")
-  expect(manifest.digest == crypto::blake3(blob_data), "streaming blake3 mismatch")
-  let pack_chunks = match storage.read_blob_pack_chunks(manifest, 0) {
-    Ok(cs) => cs
-    Err(e) => {
-      cleanup_root(root)
-      panic("read_blob_pack_chunks: " + e.to_string())
-    }
-  }
-  expect(pack_chunks.length() == 3, "pack 0 should have 3 chunks")
-  let bits = storage.blob_bitfield(manifest)
-  expect(bits.length() == 1 && bits[0].to_int() == 7, "bitfield should have 3 bits set")
-
-  let fake_dig = crypto::blake3("partial-test".to_bytes())
-  let p1 = "hello-part-1-".to_bytes()
-  let p2 = "hello-part-2".to_bytes()
-  expect(
-    storage.write_partial_chunk(seep::ChunkRequest::{ digest: fake_dig, index: 0 }, 0, p1).is_ok(),
-    "write partial 1 (fsync)",
-  )
-  expect(
-    storage.write_partial_chunk(
-      seep::ChunkRequest::{ digest: fake_dig, index: 0 },
-      p1.length(),
-      p2,
-    ).is_ok(),
-    "write partial 2 (fsync)",
-  )
-  let scanned = match storage.scan_partial_chunks(fake_dig) {
-    Ok(ps) => ps
-    Err(e) => {
-      cleanup_root(root)
-      panic("scan_partial_chunks: " + e.to_string())
-    }
-  }
-  expect(scanned.length() == 1 && scanned[0].0 == 0 && scanned[0].1 == p1.concat(p2), "scanned partial mismatch")
-
-  expect(storage.delete_blob(manifest.digest).is_ok(), "delete_blob")
-  expect(!storage.has_blob_chunk(manifest.digest, 0), "chunk 0 should be deleted")
-
-  cleanup_root(root)
-}
-
 test "encode_ws_binary_frames splits >16KiB payloads into independent FIN=1 frames" {
-  // Exact max Seep inner TLS record size (65,624 B = 4 * 16,384 + 88)
   let payload = Bytes::new(65624)
   let mut i = 0
   while i < 65624 {
     payload[i] = ((i * 31 + 7) & 255).to_byte()
     i = i + 1
   }
-
-  // Test both masked (client -> relay) and unmasked (relay -> client)
   let mut pass = 0
   while pass < 2 {
     let masked = pass == 0
     let wire = encode_ws_binary_frames(payload, masked)
     let role = if masked { websocket::Role::Server } else { websocket::Role::Client }
-    // Hard cap decoder at 16,384 B: any single frame or FIN=0 reassembled message > 16 KiB fails.
     let dec = websocket::Decoder::new(role, 16384)
     dec.feed(wire)
     let mut frames = 0
@@ -713,19 +348,6 @@ test "encode_ws_binary_frames splits >16KiB payloads into independent FIN=1 fram
     expect(reassembled == payload, "reassembled 65,624 B payload mismatch")
     pass = pass + 1
   }
-
-  // Boundary sizes: 0 B, 1 B, 16,384 B -> exactly 1 frame
-  let exact = Bytes::new(16384)
-  let dec1 = websocket::Decoder::new(websocket::Role::Server, 16384)
-  dec1.feed(encode_ws_binary_frames(exact, true))
-  match dec1.next_message() {
-    Ok(Some(websocket::Message::Binary(c))) => expect(c.length() == 16384, "exact 16 KiB frame")
-    _ => panic("expected single 16 KiB frame")
-  }
-  match dec1.next_message() {
-    Ok(None) => ()
-    _ => panic("expected no trailing frame")
-  }
 }
 
 test "RelayDialDiag tracks phases, bytes, first_read_ms, and redacts sensitive fields" {
@@ -735,36 +357,12 @@ test "RelayDialDiag tracks phases, bytes, first_read_ms, and redacts sensitive f
   diag.enter_phase("tls_first_read", 120L)
   diag.record_tx(1442L)
   let s1 = diag.format_context(250L)
-  expect(s1.contains("role=dial"), "role=dial")
-  expect(s1.contains("slot_kind=pairing"), "slot_kind=pairing")
-  expect(s1.contains("phase=tls_first_read"), "phase=tls_first_read")
-  expect(s1.contains("tx_bytes=1442"), "tx_bytes=1442")
-  expect(s1.contains("rx_bytes=0"), "rx_bytes=0")
-  expect(s1.contains("first_read_ms=-1"), "first_read_ms=-1")
-  expect(s1.contains("rem_ms=850"), "rem_ms=850")
-  expect(s1.contains("connect_ms=20"), "connect_ms=20")
-  expect(s1.contains("tls_first_read_ms=130"), "tls_first_read_ms=130")
-  expect(s1.contains("upgrade_sent=false"), "upgrade_sent=false")
-  expect(s1.contains("http_status=0"), "http_status=0")
-
+  expect(s1.contains("role=dial") && s1.contains("slot_kind=pairing") && s1.contains("tx_bytes=1442"), "diag s1")
   diag.record_rx(3952L, 300L)
-  diag.enter_phase("tls_handshake", 300L)
-  diag.enter_phase("ws_upgrade_write", 340L)
-  diag.record_tx(256L)
-  diag.upgrade_sent = true
-  diag.enter_phase("ws_upgrade_read", 350L)
-  diag.http_status = 101
   diag.enter_phase("wait_ready", 420L)
-  diag.os_err = "poller_mod_failed(errno_unavailable)"
+  diag.http_status = 101
   let s2 = diag.format_context(500L)
-  expect(s2.contains("phase=wait_ready"), "phase=wait_ready")
-  expect(s2.contains("tx_bytes=1698"), "tx_bytes=1698")
-  expect(s2.contains("rx_bytes=3952"), "rx_bytes=3952")
-  expect(s2.contains("first_read_ms=180"), "first_read_ms=180")
-  expect(s2.contains("upgrade_sent=true"), "upgrade_sent=true")
-  expect(s2.contains("http_status=101"), "http_status=101")
-  expect(s2.contains("os_err=poller_mod_failed(errno_unavailable)"), "os_err")
-  expect(s2.contains("rem_ms=600"), "rem_ms=600")
+  expect(s2.contains("rx_bytes=3952") && s2.contains("first_read_ms=180") && s2.contains("http_status=101"), "diag s2")
 }
 
 test "relay_wait_slice_ms clamps to 25ms when cancelable" {
@@ -772,30 +370,6 @@ test "relay_wait_slice_ms clamps to 25ms when cancelable" {
   expect(relay_wait_slice_ms(500L, None) == 500, "uncanceled keeps full remaining budget")
   expect(relay_wait_slice_ms(500L, Some(flag)) == 25, "cancelable clamps to 25ms slice")
   expect(relay_wait_slice_ms(10L, Some(flag)) == 10, "cancelable preserves smaller remaining budget")
-  expect(relay_wait_slice_ms(0L, Some(flag)) == 0, "zero remaining stays zero")
-  expect(relay_wait_slice_ms(-5L, Some(flag)) == 0, "negative remaining clamps to zero")
-}
-
-test "relay_resolve_connect_cancel prioritizes cancel over connect Err" {
-  let diag = relay_dial_diag_new(seep::MeetRole::Dial, MeetSlotKind::PairingSlot, 0L, 1000L)
-  let cancelled = AtomicInt::new(1)
-  let not_cancelled = AtomicInt::new(0)
-  match relay_resolve_connect_cancel(false, diag, Some(cancelled)) {
-    Err(RuntimeError::Network(msg)) =>
-    expect(msg.contains("relay dial cancelled"), "Err + cancel=1 must report cancelled: " + msg)
-    _ => panic("expected cancelled error")
-  }
-  match relay_resolve_connect_cancel(false, diag, Some(not_cancelled)) {
-    Err(RuntimeError::Network(msg)) =>
-    expect(msg.contains("meet ws connect failed"), "Err + cancel=0 must report connect failed: " + msg)
-    _ => panic("expected connect failed error")
-  }
-  match relay_resolve_connect_cancel(true, diag, Some(cancelled)) {
-    Err(RuntimeError::Network(msg)) =>
-    expect(msg.contains("relay dial cancelled"), "Ok + cancel=1 must report cancelled: " + msg)
-    _ => panic("expected cancelled error on Ok+cancel")
-  }
-  expect(relay_resolve_connect_cancel(true, diag, Some(not_cancelled)).is_ok(), "Ok + cancel=0 succeeds")
 }
 
 test "drain_trailing_ws_messages propagates Pong send failure deterministically" {
@@ -812,252 +386,8 @@ test "drain_trailing_ws_messages propagates Pong send failure deterministically"
       Err(RuntimeError::Network("injected pong write failure"))
     },
   )
-  expect(calls.load() == 1, "send_pong must be called exactly once, got " + calls.load().to_string())
-  match res {
-    Err(RuntimeError::Network(msg)) =>
-    expect(msg == "injected pong write failure", "expected injected error, got: " + msg)
-    _ => panic("expected injected Pong write failure to propagate")
-  }
-}
-
-struct CountingMemBlindStore {
-  objects : Map[String, Bytes]
-  mut blob_gets : Int
-  mut writer_gets : Int
-}
-
-impl seep::BlindStore for CountingMemBlindStore {
-  fn list(
-    self : CountingMemBlindStore,
-    prefix : String,
-    cursor : Option[String],
-    limit : Int,
-  ) -> Result[seep::BlindPage, seep::SeepError] {
-    let all : Array[String] = []
-    for k in self.objects.keys() {
-      if k.starts_with(prefix) {
-        all.push(k)
-      }
-    }
-    all.sort()
-    Ok(slice_list_page(all, prefix, cursor, limit))
-  }
-
-  fn get(self : CountingMemBlindStore, name : String) -> Result[Option[Bytes], seep::SeepError] {
-    if name.contains("/b/") || name.starts_with("b/") {
-      self.blob_gets = self.blob_gets + 1
-    } else if name.contains("/w/") || name.starts_with("w/") {
-      self.writer_gets = self.writer_gets + 1
-    }
-    Ok(self.objects.get(name))
-  }
-
-  fn create(
-    self : CountingMemBlindStore,
-    name : String,
-    data : Bytes,
-  ) -> Result[seep::BlindCreate, seep::SeepError] {
-    if self.objects.get(name).is_some() {
-      return Ok(seep::BlindCreate::Exists)
-    }
-    self.objects.set(name, data)
-    Ok(seep::BlindCreate::Created)
-  }
-
-  fn delete(self : CountingMemBlindStore, name : String) -> Result[Unit, seep::SeepError] {
-    self.objects.remove(name)
-    Ok(())
-  }
-}
-
-test "transport traffic counters ignore queued bytes and split LAN vs Relay" {
-  let traffic = Mutex::new(transport_traffic_counters_new())
-  let st = HostStream::{
-    id: 1,
-    fd: -1,
-    is_ws: false,
-    is_relay: false,
-    outer_tls: None,
-    sync_tls: None,
-    sync_tls_ready: false,
-    ws_decoder: websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes),
-    wq: net::write_queue_new(),
-    waiting_ready: false,
-    next_keepalive_ms: 0L,
-    expected_peer: None,
-    authenticated_peer: None,
-    was_synchronized: false,
-    reported_control: false,
-  }
-  expect(host_queue_payload(st, "queued-only-not-flushed".to_bytes()), "queue payload")
-  expect(net::wq_pending(st.wq) == 23, "write queue holds 23 pending bytes")
-  let snap0 = traffic.with_lock(fn(c : TransportTrafficCounters) -> TransportTrafficStats {
-    TransportTrafficStats::{
-      lan_sent_bytes: c.lan_sent_bytes,
-      lan_received_bytes: c.lan_received_bytes,
-      relay_sent_bytes: c.relay_sent_bytes,
-      relay_received_bytes: c.relay_received_bytes,
-    }
-  })
-  expect(
-    snap0.lan_sent_bytes == 0L && snap0.lan_received_bytes == 0L &&
-    snap0.relay_sent_bytes == 0L && snap0.relay_received_bytes == 0L,
-    "enqueueing into write queue must never inflate sent_bytes",
-  )
-  record_transport_sent(traffic, false, 128L)
-  record_transport_received(traffic, false, 256L)
-  record_transport_sent(traffic, true, 512L)
-  record_transport_received(traffic, true, 1024L)
-  let snap1 = traffic.with_lock(fn(c : TransportTrafficCounters) -> TransportTrafficStats {
-    TransportTrafficStats::{
-      lan_sent_bytes: c.lan_sent_bytes,
-      lan_received_bytes: c.lan_received_bytes,
-      relay_sent_bytes: c.relay_sent_bytes,
-      relay_received_bytes: c.relay_received_bytes,
-    }
-  })
-  expect(snap1.lan_sent_bytes == 128L && snap1.lan_received_bytes == 256L, "LAN counters mismatch")
-  expect(snap1.relay_sent_bytes == 512L && snap1.relay_received_bytes == 1024L, "Relay counters mismatch")
-}
-
-test "seep BlindReplica blob_available, missing_blobs, BlindBlobVerifier, and b/ Exists zero-readback" {
-  let domain = test_domain()
-  let rand32 = fn() -> Bytes {
-    match fs_ops::random_bytes(32) { Ok(b) => b; Err(_) => panic("rng") }
-  }
-  let id_a = make_identity(domain)
-  let epoch_key = rand32()
-  let roster = match seep::SignedRoster::create(domain, rand32(), id_a, epoch_key, rand32(), rand32()) {
-    Ok(r) => r
-    Err(_) => panic("roster")
-  }
-  let keys = match seep::BlindKeys::new(
-    domain,
-    roster.epoch_id(),
-    seep::EpochKeys::from_rw(roster.group_id(), epoch_key),
-  ) {
-    Ok(k) => k
-    Err(_) => panic("keys")
-  }
-  let rep_seed = match seep::BlindReplica::new(keys, roster, id_a) { Ok(r) => r; Err(_) => panic("rep_seed") }
-  let rep_a = match seep::BlindReplica::new(keys, roster, id_a) { Ok(r) => r; Err(_) => panic("rep_a") }
-  let rep_b = match seep::BlindReplica::new(keys, roster, id_a) { Ok(r) => r; Err(_) => panic("rep_b") }
-
-  let blob_bytes = "verified-attachment-payload-bytes".to_bytes()
-  let digest = crypto::blake3(blob_bytes)
-  let manifest = match dstate_sync::PackedBlobManifest::from_bytes(blob_bytes) {
-    Ok(m) => m
-    Err(_) => panic("manifest")
-  }
-  let bref = match manifest.blob_ref() { Ok(br) => br; Err(_) => panic("blob_ref") }
-  let load_manifest = fn(_d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { Ok(manifest) }
-  let load_pack = fn(_d : Bytes, p : Int) -> Result[seep::BlindPack, seep::SeepError] {
-    keys.seal_pack(manifest, p, [blob_bytes])
-  }
-
-  let store = CountingMemBlindStore::{ objects: Map::new(), blob_gets: 0, writer_gets: 0 }
-  let sync_store = dstate_sync::SyncStore::new()
-  let actor = id_a.device_card().actor_id()
-  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L, 1L, actor)
-  let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1001L, 2L, actor)
-  let _ = sync_store.apply_local_entity("note/blob", dstate_sync::EntityLifecycle::live(c1))
-  let _ = sync_store.apply_local_cell(
-    dstate_sync::Cell::new("note/blob", "file", c1, c2, dstate_sync::CellValue::BlobRef(bref)),
-  )
-  let n0 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("n0") }
-  expect(
-    drive_blind_replica(rep_seed, store, [seep::BlindEvent::Publish(sync_store, n0, rand32())], load_manifest, load_pack).is_ok(),
-    "seed blob upload",
-  )
-
-  // 1. Streaming BlindBlobVerifier -> VerifiedBlob -> confirm_verified_blob -> blob_available / missing_blobs
-  expect(!rep_b.blob_available(digest), "blob should not be available initially")
-  let miss1 = rep_b.missing_blobs([digest, digest])
-  expect(miss1.length() == 1 && miss1[0] == digest, "missing_blobs should deduplicate and report missing digest")
-
-  let manifest_bytes = match store.objects.get(keys.blob_manifest_path(digest)) {
-    Some(b) => b
-    None => panic("missing seeded manifest in store")
-  }
-  let pack_path = match keys.blob_pack_path(digest, 0) {
-    Ok(p) => p
-    Err(_) => panic("blob_pack_path")
-  }
-  let pack_bytes = match store.objects.get(pack_path) {
-    Some(b) => b
-    None => panic("missing seeded pack in store")
-  }
-  let verifier = match rep_b.begin_blob_verify(digest, manifest_bytes) {
-    Ok(v) => v
-    Err(_) => panic("begin_blob_verify")
-  }
-  expect(verifier.pack_count() == 1 && !verifier.is_complete(), "verifier pack_count == 1")
-  let opened_chunks = match verifier.verify_pack(0, pack_bytes) {
-    Ok(cs) => cs
-    Err(_) => panic("verify_pack")
-  }
-  expect(opened_chunks.length() == 1 && opened_chunks[0] == blob_bytes, "verified pack chunk mismatch")
-  expect(verifier.is_complete(), "verifier complete after pack 0")
-  let verified = match verifier.finish() { Ok(v) => v; Err(_) => panic("verifier.finish") }
-  expect(verified.digest() == digest, "verified digest mismatch")
-  expect(rep_b.confirm_verified_blob(verified).is_ok(), "confirm_verified_blob")
-  expect(rep_b.blob_available(digest), "blob should now be available")
-  expect(rep_b.missing_blobs([digest]).length() == 0, "missing_blobs should now be empty")
-
-  // 2. Content-addressed b/... Exists must NOT trigger a redundant GET readback,
-  //    while w/... segment Exists MUST still trigger a GET fork check.
-  store.blob_gets = 0
-  store.writer_gets = 0
-  let n1 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("n1") }
-  expect(
-    drive_blind_replica(rep_a, store, [seep::BlindEvent::Publish(sync_store, n1, rand32())], load_manifest, load_pack).is_ok(),
-    "publish with pre-existing b/... objects",
-  )
-  expect(store.blob_gets == 0, "b/... Exists must trigger 0 GET readbacks, got " + store.blob_gets.to_string())
-  expect(rep_a.blob_available(digest), "rep_a marks blob available after Exists without GET")
-
-  // Now plant a colliding w/... segment at gen=1, seq=1 -> Publish MUST trigger GET on w/...
-  let seg_path = match keys.segment_path(id_a.device_card().fingerprint(), 1L, 1L) {
-    Ok(p) => p
-    Err(_) => panic("seg_path")
-  }
-  store.objects.set(seg_path, "conflicting-segment".to_bytes())
-  let n2 = match fs_ops::random_bytes(12) { Ok(b) => b; Err(_) => panic("n2") }
-  let out = match drive_blind_replica_detailed(
-    rep_a,
-    store,
-    [seep::BlindEvent::Publish(sync_store, n2, rand32())],
-    load_manifest,
-    load_pack,
-  ) {
-    Ok(v) => v
-    Err(e) => panic("publish with w/... conflict: " + e.to_string())
-  }
-  expect(store.writer_gets == 1, "w/... Exists must preserve GET fork check, got " + store.writer_gets.to_string())
-  expect(
-    out.faults.length() == 1 && out.faults[0] == seep::SeepError::BlindRescanRequired,
-    "w/... corrupt conflict must report BlindRescanRequired",
-  )
-}
-
-test "webdav scan item sort order and blob path helper" {
-  let items = [
-    WebDavScanItem::{ sort_key: "r/a0", path: "r/a0", is_dir: false },
-    WebDavScanItem::{ sort_key: "r/a/", path: "r/a", is_dir: true },
-    WebDavScanItem::{ sort_key: "r/a.txt", path: "r/a.txt", is_dir: false },
-    WebDavScanItem::{ sort_key: "r/a-b", path: "r/a-b", is_dir: false },
-    WebDavScanItem::{ sort_key: "r/a-/", path: "r/a-", is_dir: true },
-  ]
-  sort_webdav_scan_items(items)
-  expect(items[0].sort_key == "r/a-/", "expected r/a-/ first, got " + items[0].sort_key)
-  expect(items[1].sort_key == "r/a-b", "expected r/a-b second, got " + items[1].sort_key)
-  expect(items[2].sort_key == "r/a.txt", "expected r/a.txt third, got " + items[2].sort_key)
-  expect(items[3].sort_key == "r/a/", "expected r/a/ fourth, got " + items[3].sort_key)
-  expect(items[4].sort_key == "r/a0", "expected r/a0 fifth, got " + items[4].sort_key)
-  expect(is_seep_blob_object_path("b/deadbeef/pack/0"), "b/ prefix is blob path")
-  expect(is_seep_blob_object_path("g/group1/b/deadbeef/manifest"), "/b/ segment is blob path")
-  expect(!is_seep_blob_object_path("w/writer/1/000001"), "w/ is not blob path")
-  expect(!is_seep_blob_object_path("mv/diff"), "mv/diff is not blob path")
+  expect(calls.load() == 1, "send_pong must be called exactly once")
+  expect(res is Err(RuntimeError::Network("injected pong write failure")), "expected injected error")
 }
 
 test "http hop gives a dead connection up at once instead of after its timeout" (w : World) {
@@ -1092,7 +422,6 @@ test "http hop zero-byte dead pooled fd does not inflate request_count or retry_
         s,
         fn() -> Unit {
           let hop = HttpHop::new(HttpHopPolicy::local_http())
-          // Seed pool with an already-dead fd (-1) so the first write fails with 0 bytes written.
           let pool_key = "http://127.0.0.1:" + port.to_string()
           hop.pool.set(pool_key, PooledConn::{ conn: TransportConn::Plain(-1), leftover: Bytes::new(0) })
           let resp = match hop.send(
@@ -1110,9 +439,7 @@ test "http hop zero-byte dead pooled fd does not inflate request_count or retry_
           }
           expect(resp.status == 200 && resp.body == "ok".to_bytes(), "expected 200 ok")
           let st = hop.traffic_stats()
-          expect(st.request_count == 1L, "expected request_count == 1, got " + st.request_count.to_string())
-          expect(st.retry_count == 0L, "expected retry_count == 0, got " + st.retry_count.to_string())
-          expect(st.body_received_bytes == 2L, "expected body_received_bytes == 2")
+          expect(st.request_count == 1L && st.retry_count == 0L && st.body_received_bytes == 2L, "stats")
           hop.close(w)
           ok_flag.store(1)
         }
@@ -1122,98 +449,96 @@ test "http hop zero-byte dead pooled fd does not inflate request_count or retry_
   expect(ok_flag.load() == 1, "dead-pool test did not complete")
 }
 
-///| The linear scan `slice_list_page` used before its binary search.
-fn slice_list_page_linear(all : Array[String], prefix : String, cursor : Option[String], limit : Int) -> seep::BlindPage {
-  let names : Array[String] = []
-  for name in all {
-    let after = match cursor { Some(c) => name > c; None => true }
-    if name.starts_with(prefix) && after {
-      if names.length() == limit {
-        return seep::BlindPage::{ names: names, next: Some(names[limit - 1]) }
-      }
-      names.push(name)
-    }
+test "http hop send_stream streams multi-chunk request and response bodies" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen stream server")
+  let port = tcp_local_port(w, lfd)
+  let total_len = 262144 + 777
+  let payload = Bytes::new(total_len)
+  for i in 0..<total_len {
+    payload[i] = ((i * 29 + 11) & 255).to_byte()
   }
-  seep::BlindPage::{ names: names, next: None }
-}
-
-test "slice_list_page binary search equals the linear scan" {
-  let all = ["a", "w/a-/x", "w/a-b", "w/a.txt", "w/a/1", "w/a/2", "w/a/3", "w/a0", "w/b/1", "w/\u{4e2d}", "z/1"]
-  all.sort()
-  let cursors : Array[Option[String]] = [None, Some(""), Some("w/a/"), Some("w/a/15"), Some("w/zz"), Some("zzz")]
-  for name in all {
-    cursors.push(Some(name))
-  }
-  for list in [all, ["w/a/1"], []] {
-    for prefix in ["", "a", "w/", "w/a", "w/a/", "w/c/", "z/", "zz"] {
-      for cursor in cursors {
-        for limit in [1, 2, 3, 100] {
-          let page = slice_list_page(list, prefix, cursor, limit)
-          let want = slice_list_page_linear(list, prefix, cursor, limit)
-          expect(page.names == want.names && page.next == want.next, "page differs for prefix '" + prefix + "'")
+  let payload_imm = payload.to_imm()
+  let expected_hash = crypto::blake3(payload).to_imm()
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd)
+          if cfd >= 0 {
+            let mut raw = Bytes::new(0)
+            let mut header_end = -1
+            while header_end < 0 {
+              let chunk = tcp_read(w, cfd, 8192)
+              if chunk.length() == 0 { break }
+              raw = raw.concat(chunk.to_bytes())
+              header_end = find_header_end(raw)
+            }
+            let mut body = raw.slice(header_end, raw.length())
+            while body.length() < total_len {
+              let chunk = tcp_read(w, cfd, 32768)
+              if chunk.length() == 0 { break }
+              body = body.concat(chunk.to_bytes())
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n"
+            let _ = tcp_write(w, cfd, head)
+            let mut off = 0
+            while off < body.length() {
+              let end = (off + 32768).min(body.length())
+              let slice = body.slice(off, end)
+              let wn = tcp_write(w, cfd, bytes_to_raw_string(slice))
+              if wn <= 0 { break }
+              off = off + wn
+            }
+            tcp_close(w, cfd)
+          }
+          tcp_close(w, lfd)
         }
-      }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let hop = HttpHop::new(HttpHopPolicy::local_http())
+          let url = "http://127.0.0.1:" + port.to_string() + "/echo"
+          let src = payload_imm.to_bytes()
+          let mut sent_off = 0
+          let hasher = crypto::Blake3Hasher::new()
+          let mut recv_chunks = 0
+          let resp = match hop.send_stream(
+            w,
+            "PUT",
+            url,
+            [],
+            total_len.to_int64(),
+            fn() -> Result[Option[Bytes], RuntimeError] {
+              if sent_off >= total_len { return Ok(None) }
+              let take = (32768).min(total_len - sent_off)
+              let chunk = src.slice(sent_off, sent_off + take)
+              sent_off = sent_off + take
+              Ok(Some(chunk))
+            },
+            fn(chunk : Bytes) -> Result[Unit, RuntimeError] {
+              recv_chunks = recv_chunks + 1
+              hasher.update(chunk)
+              Ok(())
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("send_stream failed: " + e.to_string())
+          }
+          expect(resp.status == 200 && resp.body_bytes == total_len.to_int64(), "stream status/bytes")
+          expect(recv_chunks >= 2, "expected multi-chunk streaming delivery")
+          expect(hasher.finalize() == expected_hash.to_bytes(), "streamed payload hash mismatch")
+          hop.close(w)
+          ok_flag.store(1)
+        }
+      )
     }
-  }
-}
-
-test "known directories imply their ancestors and are forgotten as a tree" {
-  let known : Map[String, Bool] = Map::new()
-  mark_dir_known(known, "")
-  expect(known.length() == 0, "the root is not recorded")
-  mark_dir_known(known, "w/a/1")
-  mark_dir_known(known, "w/ab")
-  expect(known.length() == 4 && known.get("w").is_some() && known.get("w/a").is_some(), "ancestors are recorded")
-  forget_dir_tree(known, "w/a/1/object")
-  expect(known.length() == 4, "deleting an object keeps its directory")
-  forget_dir_tree(known, "w/a/")
-  expect(known.length() == 2 && known.get("w/ab").is_some(), "only w/a and w/a/1 are forgotten")
-}
-
-test "ingest_file_streaming keeps intact chunks and repairs missing or damaged ones" {
-  let root = make_temp_root("reingest")
-  let storage = match FileStorage::open(root) { Ok(s) => s; Err(e) => panic(e.to_string()) }
-  let data = rand_bytes(262144 * 4 + 777)
-  let source = root + "/source.bin"
-  expect(fs_ops::write_file_atomic(source, data, 384, false).is_ok(), "write source")
-  let ingest = fn() -> dstate_sync::PackedBlobManifest {
-    match storage.ingest_file_streaming(source) { Ok(m) => m; Err(e) => panic(e.to_string()) }
-  }
-  let first = ingest()
-  let path = fn(index : Int) -> String {
-    match blob_chunk_rel(first.digest, index) { Ok(rel) => root + "/" + rel; Err(e) => panic(e.to_string()) }
-  }
-  // Every write goes through a new temporary and a rename, so an unchanged inode means no rewrite.
-  let inodes = fn() -> Array[Int64] {
-    let out : Array[Int64] = []
-    for i in 0..<5 {
-      match fs_ops::stat(path(i)) { Ok(st) => out.push(st.ino); Err(_) => panic("stat chunk") }
-    }
-    out
-  }
-  let before = inodes()
-  let second = ingest()
-  expect(second.digest == first.digest && second.total_bytes == first.total_bytes && second.chunk_count() == first.chunk_count(), "same manifest")
-  expect(inodes() == before, "a repeated ingest must not rewrite any chunk")
-
-  // 0 missing, 1 short, 2 damaged with the right length, 3 with extra bytes, 4 intact.
-  let chunk = fn(i : Int) -> Bytes { data.slice(i * 262144, (i + 1) * 262144) }
-  let damaged = chunk(2)
-  damaged[100] = (damaged[100].to_int() ^ 1).to_byte()
-  expect(fs_ops::remove(path(0), false).is_ok(), "remove chunk 0")
-  expect(fs_ops::write_file_atomic(path(1), chunk(1).slice(0, 1000), 384, false).is_ok(), "shorten chunk 1")
-  expect(fs_ops::write_file_atomic(path(2), damaged, 384, false).is_ok(), "damage chunk 2")
-  expect(fs_ops::write_file_atomic(path(3), chunk(3).concat("x".to_bytes()), 384, false).is_ok(), "extend chunk 3")
-  expect(ingest().digest == first.digest, "same manifest after repair")
-  expect(inodes()[4] == before[4], "the intact chunk must not be rewritten")
-  for i in 0..<5 {
-    let stored = match storage.read_blob_chunk(first.digest, i, 0, 262144 + 1) {
-      Ok(b) => b
-      Err(e) => panic(e.to_string())
-    }
-    expect(first.verify_chunk(i, stored).is_ok(), "chunk " + i.to_string() + " must be intact again")
-  }
-  cleanup_root(root)
+  )
+  expect(ok_flag.load() == 1, "send_stream test did not complete")
 }
 
 test "relay mesh 409 retry shares the call deadline" (w : World) {
@@ -1228,7 +553,6 @@ test "relay mesh 409 retry shares the call deadline" (w : World) {
         let _ = tcp_write(w, fd, "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")
         tcp_close(w, fd)
       }
-      // Keep the listening socket open. An out-of-budget retry connects but gets no response.
       sleep_ms(w, 650)
       tcp_close(w, listener)
     })

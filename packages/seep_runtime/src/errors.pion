@@ -1,17 +1,14 @@
-///| Unified error type and CSPRNG / time helpers for `seep_runtime`.
+///| Unified error type and CSPRNG / time / socket helpers for `seep_runtime`.
 
 import "fs_ops"
+import "net"
 import "seep"
-import "seep_s3"
-import "seep_webdav"
 
 ///| Unified runtime error covering filesystem, protocol, HTTP, network, and policy failures.
 #derive(Eq)
 pub enum RuntimeError {
   Fs(fs_ops::FsError)
   Seep(seep::SeepError)
-  S3(seep_s3::S3Error)
-  WebDav(seep_webdav::WebDavError)
   Http(String)
   Network(String)
   Protocol(String)
@@ -30,8 +27,6 @@ pub fn RuntimeError::to_string(self : RuntimeError) -> String {
   match self {
     Fs(e) => "fs error: " + e.message()
     Seep(e) => "seep protocol error: " + e.to_string()
-    S3(e) => "s3 error: " + e.to_string()
-    WebDav(e) => "webdav error: " + e.to_string()
     Http(msg) => "http error: " + msg
     Network(msg) => "network error: " + msg
     Protocol(msg) => "protocol error: " + msg
@@ -44,6 +39,10 @@ pub fn RuntimeError::to_string(self : RuntimeError) -> String {
     InvalidConfig(msg) => "invalid config: " + msg
     InvalidState(msg) => "invalid state: " + msg
   }
+}
+
+fn seep_err(e : seep::SeepError) -> RuntimeError {
+  RuntimeError::Seep(e)
 }
 
 ///| Generate `n` cryptographically secure random bytes via OS CSPRNG (`fs_ops::random_bytes`).
@@ -124,4 +123,64 @@ fn write_padded_int(sb : StringBuilder, value : Int, width : Int) -> Unit {
     pad = pad - 1
   }
   sb.write_string(s)
+}
+
+fn write_u32_be_buf(out : Array[Byte], v : Int) -> Unit {
+  out.push(((v >> 24) & 0xFF).to_byte())
+  out.push(((v >> 16) & 0xFF).to_byte())
+  out.push(((v >> 8) & 0xFF).to_byte())
+  out.push((v & 0xFF).to_byte())
+}
+
+fn write_i64_be_buf(out : Array[Byte], v : Int64) -> Unit {
+  let mut shift = 56
+  while shift >= 0 {
+    out.push(((v >> shift) & 0xFFL).to_int().to_byte())
+    shift = shift - 8
+  }
+}
+
+fn append_bytes_to_arr(out : Array[Byte], data : Bytes) -> Unit {
+  let mut i = 0
+  while i < data.length() {
+    out.push(data[i])
+    i = i + 1
+  }
+}
+
+fn arr_to_bytes(arr : Array[Byte]) -> Bytes {
+  let b = Bytes::new(arr.length())
+  let mut i = 0
+  while i < arr.length() {
+    b[i] = arr[i]
+    i = i + 1
+  }
+  b
+}
+
+fn read_u32_be_at(data : Bytes, off : Int) -> Result[Int, RuntimeError] {
+  if off < 0 || off + 4 > data.length() {
+    return Err(RuntimeError::Protocol("truncated u32"))
+  }
+  let b0 = data[off].to_int() & 0xFF
+  let b1 = data[off + 1].to_int() & 0xFF
+  let b2 = data[off + 2].to_int() & 0xFF
+  let b3 = data[off + 3].to_int() & 0xFF
+  if b0 >= 128 {
+    return Err(RuntimeError::Protocol("u32 overflow"))
+  }
+  Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+fn read_i64_be_at(data : Bytes, off : Int) -> Result[Int64, RuntimeError] {
+  if off < 0 || off + 8 > data.length() {
+    return Err(RuntimeError::Protocol("truncated i64"))
+  }
+  let mut acc = 0L
+  let mut i = 0
+  while i < 8 {
+    acc = (acc << 8) | (data[off + i].to_int() & 0xFF).to_int64()
+    i = i + 1
+  }
+  Ok(acc)
 }

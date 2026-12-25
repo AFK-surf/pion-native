@@ -1,318 +1,11 @@
 import "base64"
 import "crypto"
 import "dial"
-import "dstate_sync"
 import "net"
 import "seep"
 import "tls13"
 import "websocket"
 
-struct DialTestIdentity {
-  secret : ImmBytes
-  roster : ImmBytes
-  group : ImmBytes
-  key : ImmBytes
-}
-
-fn dial_test_identity(identity : seep::DeviceIdentity, roster : seep::SignedRoster, key : Bytes) -> DialTestIdentity {
-  guard roster.encode() is Ok(encoded) else { panic("encode test roster") }
-  DialTestIdentity::{
-    secret: identity.encode_secret().to_imm(), roster: encoded.to_imm(), group: roster.group_id().to_imm(), key: key.to_imm(),
-  }
-}
-
-fn DialTestIdentity::engine(self : DialTestIdentity) -> (seep::DeviceIdentity, seep::SeepEngine) {
-  let domain = test_domain()
-  guard seep::DeviceIdentity::decode_secret(domain, self.secret.to_bytes()) is Ok(identity) &&
-  seep::SignedRoster::decode(domain, self.group.to_bytes(), self.roster.to_bytes()) is Ok(roster) &&
-  seep::SeepEngine::new(domain, identity, roster, seep::EpochKeys::from_rw(roster.group_id(), self.key.to_bytes()), dstate_sync::SyncStore::new()) is Ok(engine)
-  else { panic("create test SeepEngine") }
-  (identity, engine)
-}
-
-fn serve_dial_test_peer(w : World, fd : Int, fixture : DialTestIdentity, respond : Bool, upgraded : Channel[Bool], blocked : Option[Channel[Bool]], ready_delay : Int) -> Unit {
-  guard net::tcp_set_nonblock_result(w, fd, true).is_ok() &&
-  net::poller_new(w) is Ok(poller) && net::poller_add(w, poller, fd, net::EV_READ)
-  else { panic("prepare test relay socket") }
-  let start = monotonic_ms()
-  let diag = relay_dial_diag_new(seep::MeetRole::Listen, MeetSlotKind::PairingSlot, start, start + 7400L)
-  let mut header = Bytes::new(0)
-  while find_header_end(header) < 0 {
-    guard read_chunk_nb_poller(w, poller, fd, 4096, diag, None) is Ok(chunk) else { panic("read test upgrade") }
-    header = header.concat(chunk)
-  }
-  guard websocket::parse_client_handshake(bytes_to_raw_string(header)) is Ok(request) &&
-  websocket::try_build_server_handshake(request.key, None) is Ok(response) &&
-  write_all_nb_poller(w, poller, fd, response.to_bytes(), diag.deadline_ms).is_ok()
-  else { panic("write test upgrade") }
-  let _ = upgraded.send(true)
-  if ready_delay > 0 { sleep_ms(w, ready_delay) }
-  let payload = Bytes::new(1)
-  payload[0] = seep::meet_ready_byte
-  let ready = websocket::encode_frame(websocket::Frame::binary(payload, None))
-  expect(write_all_nb_poller(w, poller, fd, ready, diag.deadline_ms).is_ok(), "write test READY")
-  let (peer_id, engine) = fixture.engine()
-  let domain = test_domain()
-  guard generate_tls_server_entropy() is Ok(tls_ent) else { panic("test tls entropy") }
-  let rpk : Array[Int] = [tls13::cert_type_raw_public_key]
-  let cred = tls13::ServerCredential::{
-    chain: [peer_id.device_card().spki_der()],
-    key: tls13::ServerKey::Ed25519(peer_id.encode_secret().slice(33, 65)),
-    names: ["seep.invalid"],
-  }
-  let tls_cfg = tls13::ServerConfig::{
-    ..tls13::ServerConfig::new([cred]),
-    alpn: [seep::seep_alpn],
-    supported_groups: [tls13::group_x25519_mlkem768],
-    cipher_suites: [tls13::suite_chacha20_poly1305_sha256],
-    server_certificate_types: rpk,
-    client_certificate_types: rpk,
-    client_auth: Some(tls13::ClientAuth::{
-      required: true,
-      anchor: tls13::TrustAnchor::System,
-      signature_schemes: [tls13::sig_ed25519],
-      pin_sha256: [],
-    }),
-  }
-  guard tls13::TlsServer::new(tls_cfg, tls_ent) is Ok(tls_server) else { panic("test tls server") }
-  let decoder = websocket::Decoder::new(websocket::Role::Server, seep::meet_buffer_bytes)
-  let mut open = true
-  let mut first = true
-  let mut tls_ready = false
-  let send_tls_record = fn(rec : Bytes) -> Bool {
-    write_all_nb_poller(w, poller, fd, encode_ws_binary_frames(rec, false), diag.deadline_ms).is_ok()
-  }
-  let send_engine_wire = fn(wire : Bytes) -> Bool {
-    match tls_server.write(wire) {
-      Ok(rec) => send_tls_record(rec)
-      Err(_) => false
-    }
-  }
-  while open {
-    match read_chunk_nb_poller(w, poller, fd, 16384, diag, None) {
-      Ok(chunk) => if respond {
-        decoder.feed(chunk)
-        while decoder.next_message() is Ok(Some(websocket::Message::Binary(payload))) {
-          if first && blocked is Some(gate) {
-            expect(gate.recv_timeout(1500L) == Ok(Some(true)), "direct connect entered its blocked phase")
-          }
-          first = false
-          match tls_server.feed(payload) {
-            Ok(initial) => {
-              let q : Array[tls13::Output] = []
-              for o in initial { q.push(o) }
-              let mut qi = 0
-              while qi < q.length() && open {
-                let out = q[qi]
-                qi = qi + 1
-                match out {
-                  tls13::Output::Send(rec) => if !send_tls_record(rec) { open = false }
-                  tls13::Output::VerifyChain(_) => {
-                    match tls_server.resume_verify(Ok(())) {
-                      Ok(more) => { for m in more { q.push(m) } }
-                      Err(_) => open = false
-                    }
-                  }
-                  tls13::Output::Connected(info) => {
-                    if !tls_ready {
-                      tls_ready = true
-                      guard host_rpk_peer_key(info) is Some(peer_tls_key) else {
-                        open = false
-                        continue
-                      }
-                      match tls_server.export_keying_material(domain.exporter_label(), Some(fixture.group.to_bytes()), 32) {
-                        Ok(exporter_secret) => {
-                          let ev = seep::SeepEvent::OpenStream(seep::StreamOpen::{
-                            stream_id: 1, outbound: false, expected_fingerprint: None,
-                            peer_tls_key, exporter_secret,
-                          })
-                          for effect in engine.step(ev, monotonic_ms()) {
-                            if effect is seep::SeepEffect::Write(_, wire) && !send_engine_wire(wire) { open = false }
-                          }
-                        }
-                        Err(_) => open = false
-                      }
-                    }
-                  }
-                  tls13::Output::AppData(app) => {
-                    for effect in engine.step(seep::SeepEvent::BytesReceived(1, app), monotonic_ms()) {
-                      if effect is seep::SeepEffect::Write(_, wire) && !send_engine_wire(wire) { open = false }
-                    }
-                  }
-                  tls13::Output::PeerClosed => open = false
-                  _ => ()
-                }
-              }
-            }
-            Err(_) => open = false
-          }
-        }
-      }
-      Err(_) => open = false
-    }
-  }
-  net::poller_close(w, poller)
-  tcp_close(w, fd)
-}
-
-fn test_host_ready_budget(w : World, respond : Bool, slow_direct : Bool, ready_delay : Int) -> Unit {
-  let domain = test_domain()
-  let client = make_identity(domain)
-  let peer = make_identity(domain)
-  let key = rand_bytes(32)
-  let roster = group_of(domain, [client, peer], key)
-  let client_fixture = dial_test_identity(client, roster, key)
-  let peer_fixture = dial_test_identity(peer, roster, key)
-  let fp = fp_of(peer).to_imm()
-  let root = make_temp_root("ready-budget")
-  guard FileStorage::open(root) is Ok(storage) && storage.save_roster(roster).is_ok() &&
-  seep_host_prepare(w, "", 0) is Ok((lfd, waker, cmds, handle)) else { panic("prepare host") }
-  let relay = tcp_listen(w, "127.0.0.1", 0)
-  expect(relay >= 0, "open test relay")
-  let url = "ws://127.0.0.1:" + tcp_local_port(w, relay).to_string()
-  let upgraded : Channel[Bool] = Channel::new(1)
-  let dialed : Channel[(Int, Int64)] = Channel::new(1)
-  let stall = DirectDialGate::{entered: Channel::new(1), release: Channel::new(1), connect_before_release: false}
-  scope(w, fn(s) {
-    spawn(s, fn() {
-      let (identity, engine) = client_fixture.engine()
-      guard FileStorage::open(root) is Ok(state) else { panic("reopen test host storage") }
-      run_seep_host(w, lfd, waker, cmds, handle, engine, state, HostMembership::new(test_domain(), identity))
-    })
-    spawn(s, fn() {
-      let fd = tcp_accept(w, relay)
-      tcp_close(w, relay)
-      expect(fd >= 0, "accept test relay socket")
-      serve_dial_test_peer(w, fd, peer_fixture, respond, upgraded, if slow_direct { Some(stall.entered) } else { None }, ready_delay)
-    })
-    spawn(s, fn() {
-      let req = seep::MeetRequest::{role: .Dial, slot: Bytes::new(32), mac: None}
-      let id = match handle.dial_relay_ws(w, url, req, .PairingSlot, 5500, .WebPki, Some(fp.to_bytes())) {
-        Ok(stream) => stream
-        Err(_) => -1
-      }
-      let _ = dialed.send((id, monotonic_ms()))
-    })
-    expect(upgraded.recv_timeout(1500L) == Ok(Some(true)), "complete WS upgrade")
-    guard dialed.recv_timeout(6000L) is Ok(Some((id, started))) && id > 0 else { panic("host Dialed did not start") }
-    if slow_direct {
-      let reply : Channel[Result[Int, RuntimeError]] = Channel::new(1)
-      expect(handle.send_cmd(w, HostCommand::DialDirect("127.0.0.1", 1, fp, DialBudget::new(5000), Some(stall), reply)), "start blocked direct dial")
-    }
-    let mut target = false
-    while !target {
-      match handle.notifs.recv_timeout(if respond { 700L } else { 3800L }) {
-        Ok(Some(HostNotification::PeerAuthenticated(stream, _))) => {
-          expect(respond && stream == id, "expected this peer to authenticate")
-          expect(!handle.close_waiting_listener(w, id) && handle.authenticated_count(w) > 0, "authenticated relay stream survives listener replacement")
-          target = true
-        }
-        Ok(Some(HostNotification::StreamClosed(stream, _))) => {
-          expect(!respond && stream == id && monotonic_ms() - started >= 2800L, "closed before using the inner handshake budget")
-          target = true
-        }
-        Ok(Some(_)) => ()
-        _ => panic("expected terminal handshake event")
-      }
-    }
-    let _ = stall.release.send(true)
-    handle.stop(w)
-  })
-  cleanup_root(root)
-}
-
-test "host delayed relay READY preserves the inner handshake budget" (w : World) {
-  test_host_ready_budget(w, true, false, 3200)
-}
-
-test "host authenticated handshake still expires when the peer stays silent" (w : World) {
-  test_host_ready_budget(w, false, false, 0)
-}
-
-test "host relay authenticates while a direct connect is blocked" (w : World) {
-  test_host_ready_budget(w, true, true, 0)
-}
-
-test "close waiting listener leaves an authenticated relay stream alive" (w : World) {
-  test_host_ready_budget(w, true, false, 0)
-}
-
-test "listener keepalive write failure closes the stream despite notification backlog" (w : World) {
-  guard net::poller_new(w) is Ok(poller) else { panic("create test poller") }
-  let domain = test_domain()
-  let pstate = HostPersistState::{
-    next_delta_seq: 1L, deltas_since_snapshot: 0, delta_bytes_since_snapshot: 0L,
-    last_committed_delta_seq: None, persist_blocked: false, roster_reload_required: false,
-    roster_reload_reason: AtomicInt::new(0), compact_delta_limit: 64, compact_byte_limit: 4194304L,
-    notif_queued: AtomicInt::new(0), notif_cap_limit: 1, membership: HostMembership::new(domain, make_identity(domain)),
-    traffic: Mutex::new(transport_traffic_counters_new()),
-  }
-  let notifs : Channel[HostNotification] = Channel::new(0)
-  emit_notif(notifs, pstate.notif_queued, pstate.notif_cap_limit, HostNotification::StateCommitted)
-  let streams : Map[Int, HostStream] = Map::new()
-  let fds : Map[Int, Int] = Map::new()
-  streams.set(7, HostStream::{
-    id: 7, fd: -1, is_ws: true, is_relay: true, outer_tls: None, sync_tls: None, sync_tls_ready: false,
-    ws_decoder: websocket::Decoder::new(websocket::Role::Client, seep::meet_buffer_bytes),
-    wq: net::write_queue_new(), waiting_ready: true, next_keepalive_ms: 10L, expected_peer: None,
-    authenticated_peer: None, was_synchronized: false, reported_control: false,
-  })
-  fds.set(-1, 7)
-  host_send_due_keepalives(w, poller, pstate, notifs, streams, fds, 10L)
-  net::poller_close(w, poller)
-  expect(streams.get(7).is_none() && fds.get(-1).is_none(), "failed listener was removed immediately")
-  expect(notifs.try_recv() is Ok(Some(HostNotification::StateCommitted)), "original notification still queued")
-  expect(notifs.try_recv() is Ok(Some(HostNotification::StreamClosed(7, None))), "listener closure delivered despite backlog")
-}
-
-test "host relay preserves status, TLS phase and elapsed time without endpoint details" (w : World) {
-  let domain = test_domain()
-  let identity = make_identity(domain)
-  let k = rand_bytes(32)
-  let roster = test_roster(domain, identity, k)
-  let fixture = dial_test_identity(identity, roster, k)
-  let root = make_temp_root("dial-errors")
-  guard FileStorage::open(root) is Ok(storage) && storage.save_roster(roster).is_ok() &&
-  seep_host_prepare(w, "", 0) is Ok((lfd, waker, cmds, handle)) else { panic("prepare error test host") }
-  scope(w, fn(s) {
-    spawn(s, fn() {
-      let (me, engine) = fixture.engine()
-      guard FileStorage::open(root) is Ok(state) else { panic("open error test storage") }
-      run_seep_host(w, lfd, waker, cmds, handle, engine, state, HostMembership::new(test_domain(), me))
-    })
-    for status in [404, 409, 429, 0] {
-      let fd = tcp_listen(w, "127.0.0.1", 0)
-      expect(fd >= 0, "listen for mock errors")
-      let port = tcp_local_port(w, fd)
-      spawn(s, fn() {
-        let client = tcp_accept(w, fd)
-        tcp_close(w, fd)
-        expect(client >= 0, "accept mock error socket")
-        let _ = tcp_read(w, client, 4096)
-        if status == 0 {
-          let _ = tcp_write(w, client, "invalid TLS record with private payload")
-        } else {
-          let _ = tcp_write(w, client, "HTTP/1.1 " + status.to_string() + " Test\r\nContent-Length: 0\r\n\r\n")
-        }
-        tcp_close(w, client)
-      })
-      let req = seep::MeetRequest::{role: .Dial, slot: Bytes::new(32), mac: None}
-      let endpoint = (if status == 0 { "wss://" } else { "ws://" }) + "127.0.0.1:" + port.to_string()
-      let result = handle.dial_relay_ws(w, endpoint, req, .PairingSlot, 1000, .WebPki, None)
-      guard result is Err(error) else { panic("mock relay must fail") }
-      let msg = error.to_string()
-      expect(msg.contains("elapsed_ms=") && !msg.contains("127.0.0.1") && !msg.contains("private payload"),
-        "host dial error should contain only redacted diagnostics: " + msg)
-      if status == 0 {
-        expect(msg.contains("phase=tls_"), "expected TLS diagnostic: " + msg)
-      } else {
-        expect(msg.contains("http_status=" + status.to_string()), "expected HTTP status: " + msg)
-      }
-    }
-    handle.stop(w)
-  })
-  cleanup_root(root)
-}
 extern "C" fn test_listen_ipv6(port : Int) -> Int = "pion_seep_test_listen_ipv6"
 extern "C" fn test_ipv6_port(fd : Int) -> Int = "pion_seep_test_ipv6_port"
 
@@ -326,13 +19,23 @@ let test_wss_leaf_der_hex : String = "3082013f3081f2a003020102020102300506032b65
 
 let test_wss_leaf_seed_hex : String = "38dbfa0c8d5f4aaf7f78392f19fc2a33dfbe0d6ef449d3323e375efd5d650bc3"
 
-fn test_wss_family_fallback(w : World, silent : Bool, use_host : Bool) -> Unit {
+fn dial_test_socket_pair(w : World) -> (Int, Int) {
+  let listen = tcp_listen(w, "127.0.0.1", 0)
+  expect(listen >= 0, "open test listener")
+  guard dial::tcp_connect_timeout(w, "127.0.0.1", tcp_local_port(w, listen), 500) is Ok(client)
+  else { panic("connect test sockets") }
+  let peer = tcp_accept(w, listen)
+  tcp_close(w, listen)
+  expect(peer >= 0, "accept test peer socket")
+  (client, peer)
+}
+
+fn test_wss_family_fallback(w : World, silent : Bool) -> Unit {
   guard dial::resolve_host(w, "localhost") is Ok(addresses) && addresses.contains("::1") && addresses.contains("127.0.0.1") else {
     io_println(w, "skip WSS family fallback: localhost needs IPv4 and IPv6")
     return
   }
   let prefer_v6 = addresses[0].contains(":")
-  // Open IPv4 first to initialize Winsock before the fixture's IPv6 calls.
   let v4 = tcp_listen(w, "127.0.0.1", 0)
   expect(v4 >= 0, "bind IPv4 test listener")
   let port = tcp_local_port(w, v4)
@@ -376,22 +79,11 @@ fn test_wss_family_fallback(w : World, silent : Bool, use_host : Bool) -> Unit {
     let req = seep::MeetRequest::{role: .Listen, slot: rand_bytes(32), mac: None}
     let trust = WssTrustMode::PinnedLeafSha256(crypto::sha256(leaf), Some("example.com"))
     let endpoint = "wss://localhost:" + port.to_string()
-    if use_host {
-      with_dial_test_host(w, fn(handle) {
-        let result = handle.dial_relay_ws(w, endpoint, req, .PairingSlot, 2800, trust, None)
-        let _ = primary_done.send(true)
-        match result {
-          Ok(id) => expect(handle.close_waiting_listener(w, id), "fallback host listener is waiting")
-          Err(err) => panic("host alternate family WSS dial: " + err.to_string())
-        }
-      })
-    } else {
-      let result = dial_meet_ws_with_tls(w, endpoint, req, .PairingSlot, 2800, trust)
-      let _ = primary_done.send(true)
-      match result {
-        Ok(stream) => stream.close(w)
-        Err(err) => panic("alternate family WSS dial: " + err.to_string())
-      }
+    let result = dial_meet_ws_with_tls(w, endpoint, req, .PairingSlot, 2800, trust)
+    let _ = primary_done.send(true)
+    match result {
+      Ok(stream) => stream.close(w)
+      Err(err) => panic("alternate family WSS dial: " + err.to_string())
     }
     relay.stop(w)
     expect(rejected.load() == 1, "first family established TCP before TLS failed")
@@ -399,15 +91,11 @@ fn test_wss_family_fallback(w : World, silent : Bool, use_host : Bool) -> Unit {
 }
 
 test "WSS dials the other address family after primary TLS fails" (w : World) {
-  test_wss_family_fallback(w, false, false)
+  test_wss_family_fallback(w, false)
 }
 
 test "standalone WSS leaves time for fallback when primary TLS is silent" (w : World) {
-  test_wss_family_fallback(w, true, false)
-}
-
-test "host WSS leaves time for fallback when primary TLS is silent" (w : World) {
-  test_wss_family_fallback(w, true, true)
+  test_wss_family_fallback(w, true)
 }
 
 test "IPv6 literal relay URL dials without brackets and sends one bracket pair in Host" (w : World) {
@@ -451,149 +139,6 @@ test "IPv6 literal relay URL dials without brackets and sends one bracket pair i
   })
 }
 
-fn with_dial_test_host(w : World, exercise : (SeepHostHandle) -> Unit) -> Unit {
-  let domain = test_domain()
-  let identity = make_identity(domain)
-  let key = rand_bytes(32)
-  let roster = test_roster(domain, identity, key)
-  let fixture = dial_test_identity(identity, roster, key)
-  let root = make_temp_root("dial-r2")
-  guard FileStorage::open(root) is Ok(storage) && storage.save_roster(roster).is_ok() &&
-  seep_host_prepare(w, "", 0) is Ok((lfd, waker, cmds, handle)) else { panic("prepare R2 host") }
-  scope(w, fn(s) {
-    spawn(s, fn() {
-      let (me, engine) = fixture.engine()
-      guard FileStorage::open(root) is Ok(state) else { panic("open R2 host storage") }
-      run_seep_host(w, lfd, waker, cmds, handle, engine, state, HostMembership::new(test_domain(), me))
-    })
-    expect(handle.wait_ready(w).is_ok(), "R2 host started")
-    exercise(handle)
-    handle.stop(w)
-  })
-  cleanup_root(root)
-}
-
-fn dial_test_socket_pair(w : World) -> (Int, Int) {
-  let listen = tcp_listen(w, "127.0.0.1", 0)
-  expect(listen >= 0, "open test listener")
-  guard dial::tcp_connect_timeout(w, "127.0.0.1", tcp_local_port(w, listen), 500) is Ok(client)
-  else { panic("connect test sockets") }
-  let peer = tcp_accept(w, listen)
-  tcp_close(w, listen)
-  expect(peer >= 0, "accept test peer socket")
-  (client, peer)
-}
-
-fn expect_dial_peer_eof(w : World, peer : Int, message : String) -> Unit {
-  guard net::tcp_set_nonblock_result(w, peer, true).is_ok() &&
-  net::poller_new(w) is Ok(poller) && net::poller_add(w, poller, peer, net::EV_READ)
-  else { panic("observe test peer closure") }
-  let ready = net::poller_wait_result(w, poller, 1500)
-  let result = net::tcp_read_nb_result(w, peer, StringBuilder::with_capacity(8), 8)
-  net::poller_close(w, poller)
-  expect(ready is net::WaitResult::Ready(_) && result is net::IoResult::Eof, message)
-}
-
-test "host closes the waker between worker completion and its wake" (w : World) {
-  guard seep_host_prepare(w, "", 0) is Ok((lfd, waker, cmds, handle)) else { panic("prepare shutdown test") }
-  let (client, peer) = dial_test_socket_pair(w)
-  let completed : Channel[HostDialResult] = Channel::new(0)
-  for i in 0..<33 { let _ = completed.send(HostDialResult::{id: i, result: Err(RuntimeError::Closed)}) }
-  let published : Channel[Bool] = Channel::new(1)
-  let closed : Channel[Bool] = Channel::new(1)
-  scope(w, fn(s) {
-    spawn(s, fn() {
-      let _ = published.send(enqueue_host_dial(w, handle, completed, 33, Ok(DialSocket::{fd: client, has_alt_family: false})))
-      expect(closed.recv_timeout(1500L) == Ok(Some(true)), "waker closed before delayed worker wake")
-      expect(!handle.wake(w), "late worker cannot write to the closed waker")
-    })
-    expect(published.recv_timeout(1500L) == Ok(Some(true)), "socket was published before stop")
-    handle.stop(w)
-    seep_host_abort_prepared(w, lfd, waker, cmds, handle)
-    let _ = closed.send(true)
-  })
-  drain_host_dial_sockets(w, completed)
-  expect_dial_peer_eof(w, peer, "socket beyond the first completion batch was closed")
-  let (new_client, new_peer) = dial_test_socket_pair(w)
-  drain_host_dial_sockets(w, completed)
-  expect(tcp_write(w, new_client, "x") == 1 && tcp_read(w, new_peer, 1) == "x", "second drain leaves reused descriptors alone")
-  tcp_close(w, new_client)
-  tcp_close(w, new_peer)
-  tcp_close(w, peer)
-}
-
-test "host replies at connect deadline and reclaims a late connection before reusing its capacity" (w : World) {
-  let listen = tcp_listen(w, "127.0.0.1", 0)
-  expect(listen >= 0, "open late connection fixture")
-  let port = tcp_local_port(w, listen)
-  let gate = DirectDialGate::{entered: Channel::new(16), release: Channel::new(1), connect_before_release: true}
-  let blocked = DirectDialGate::{..gate, release: Channel::new(1), connect_before_release: false}
-  with_dial_test_host(w, fn(handle) {
-    let replies : Array[Channel[Result[Int, RuntimeError]]] = []
-    let fp = Bytes::new(32).to_imm()
-    for i in 0..<16 {
-      let reply : Channel[Result[Int, RuntimeError]] = Channel::new(1)
-      replies.push(reply)
-      expect(handle.send_cmd(w, HostCommand::DialDirect("127.0.0.1", port, fp, DialBudget::new(350), Some(if i == 0 { gate } else { blocked }), reply)), "queue blocked dial")
-    }
-    for _ in 0..<16 { expect(gate.entered.recv_timeout(900L) == Ok(Some(true)), "worker entered its connect gate") }
-    for reply in replies {
-      expect(reply.recv_timeout(900L) is Ok(Some(Err(RuntimeError::Network(msg)))) && msg.contains("kind=timeout"), "return timeout before connecting worker exits")
-    }
-    let saturated = handle.dial_direct(w, "127.0.0.1", port, fp.to_bytes())
-    expect(saturated is Err(RuntimeError::Network(msg)) && msg.contains("capacity"), "timed-out workers retain their slots")
-    let _ = gate.release.send(true)
-    guard net::tcp_set_nonblock_result(w, listen, true).is_ok() &&
-    net::poller_new(w) is Ok(poller) && net::poller_add(w, poller, listen, net::EV_READ) &&
-    net::poller_wait_result(w, poller, 1500) is net::WaitResult::Ready(_) &&
-    net::tcp_accept_nb_result(w, listen) is net::AcceptResult::Accepted(peer) else { panic("receive late connection") }
-    net::poller_close(w, poller)
-    expect_dial_peer_eof(w, peer, "host closed late fd without an inner handshake")
-    tcp_close(w, peer)
-    let _ = handle.wait_ready(w)
-    let replacement : Channel[Result[Int, RuntimeError]] = Channel::new(1)
-    expect(handle.send_cmd(w, HostCommand::DialDirect("127.0.0.1", port, fp, DialBudget::new(350), Some(blocked), replacement)), "reuse freed capacity")
-    expect(replacement.recv_timeout(900L) is Ok(Some(Err(RuntimeError::Network(msg)))) && msg.contains("kind=timeout"),
-      "replacement used the freed slot")
-    gate.release.close()
-    blocked.release.close()
-  })
-  tcp_close(w, listen)
-}
-
-test "close waiting listener emits StreamClosed and is idempotent" (w : World) {
-  let (client, peer) = dial_test_socket_pair(w)
-  with_dial_test_host(w, fn(handle) {
-    let stream = RelayStream::{
-      fd: client, is_ws: false, initial_data: Bytes::new(0), raw_ws_tail: Bytes::new(0),
-      outer_tls: None, ws_decoder: None, waiting_ready: true, wire_sent_bytes: 0L, wire_received_bytes: 0L,
-    }
-    guard handle.attach_relay_stream(w, stream, true, None) is Ok(id) else { panic("attach waiting relay listener") }
-    expect(handle.close_waiting_listener(w, id), "waiting listener was closed")
-    expect(handle.notifs.recv_timeout(500L) is Ok(Some(HostNotification::StreamClosed(stream_id, None))) && stream_id == id, "emit listener close")
-    expect(!handle.close_waiting_listener(w, id), "missing listener cannot be closed twice")
-  })
-  expect_dial_peer_eof(w, peer, "waiting listener socket was closed")
-  tcp_close(w, peer)
-}
-
-test "relay handshake pauses reading under write backpressure and still expires" (w : World) {
-  let req = seep::MeetRequest::{role: .Dial, slot: Bytes::new(32), mac: None}
-  guard relay_ws_plan("ws://localhost", req, .PairingSlot, DialBudget::new(3000), .WebPki) is Ok(plan) &&
-  RelayWsAttempt::new(w, plan, DialSocket::{fd: -1, has_alt_family: false}) is Ok(attempt) else { panic("build backpressure attempt") }
-  let initial = net::wq_pending(attempt.wq)
-  expect(attempt.queue_wire(Bytes::new(relay_handshake_write_limit - initial)).is_ok(), "fill handshake queue")
-  expect(!net::has_event(attempt.interest(), net::EV_READ) && net::has_event(attempt.interest(), net::EV_WRITE), "backpressure disables reads")
-  expect(attempt.queue_wire(Bytes::new(1)).is_err() && net::wq_pending(attempt.wq) == relay_handshake_write_limit,
-    "queue never exceeds its declared byte limit")
-  net::wq_clear(attempt.wq)
-  expect(net::has_event(attempt.interest(), net::EV_READ), "reads resume after the queue drains")
-  attempt.ready = true
-  expect(attempt.queue_wire(Bytes::new(1)).is_ok() && !net::has_event(attempt.interest(), net::EV_READ), "READY waits only for writes")
-  let expired = RelayWsAttempt::{..attempt, attempt_deadline: monotonic_ms() - 1L}
-  expect(expired.advance(w, 0) is Err(RuntimeError::Network(msg)) && msg.contains("timeout"), "timeout fires even with blocked writes")
-}
-
 test "relay fallback clears TLS failure after HTTP 409 and cancellation takes priority" (w : World) {
   let req = seep::MeetRequest::{role: .Dial, slot: Bytes::new(32), mac: None}
   guard relay_ws_plan("ws://localhost", req, .MeshInbox, DialBudget::new(3000), .WebPki) is Ok(plan) else { panic("build fallback plan") }
@@ -611,8 +156,7 @@ test "relay fallback clears TLS failure after HTTP 409 and cancellation takes pr
   expect(relay_connect_error(plan, cancelled, Some(first), true).to_string().contains("cancelled"), "cancellation wins over primary TLS error")
 }
 
-fn test_single_family_slow_wss(w : World, hosted : Bool) -> Unit {
-  // A real IPv4-only endpoint stalls TLS beyond the midpoint of the total budget.
+test "standalone single-stack WSS can use the full handshake budget" (w : World) {
   let name = "127.0.0.1"
   guard relay_bind(w, "127.0.0.1", 0) is Ok((fd, waker, relay)) &&
   base64::hex_decode(test_wss_leaf_der_hex) is Ok(leaf) &&
@@ -628,7 +172,6 @@ fn test_single_family_slow_wss(w : World, hosted : Bool) -> Unit {
       guard net::poller_new(w) is Ok(p) && net::poller_add(w, p, fd, net::EV_READ) &&
       net::poller_wait_result(w, p, 2000) is net::WaitResult::Ready(_) else { panic("wait for primary TCP") }
       net::poller_close(w, p)
-      // The TCP handshake has completed. TLS starts after the midpoint.
       sleep_ms(w, 1750)
       guard seep::RelayCore::new(None) is Ok(core) else { panic("slow relay core") }
       let cert = tls13::ServerCredential::{
@@ -637,33 +180,15 @@ fn test_single_family_slow_wss(w : World, hosted : Bool) -> Unit {
       let tls = tls13::ServerConfig::{..tls13::ServerConfig::new([cert]), alpn: ["http/1.1"]}
       serve_relay_loop_with_tls(w, fd, waker, relay, core, Some(tls))
     })
-    if hosted {
-      with_dial_test_host(w, fn(handle) {
-        let result = handle.dial_relay_ws(w, endpoint, req, .PairingSlot, 3000, trust, None)
-        guard result is Ok(id) else { panic("hosted single-stack TLS exceeded half budget") }
-        expect(handle.close_waiting_listener(w, id), "slow WSS listener installed")
-      })
-    } else {
-      guard dial_meet_ws_with_tls(w, endpoint, req, .PairingSlot, 3000, trust) is Ok(stream)
-      else { panic("standalone single-stack TLS exceeded half budget") }
-      stream.close(w)
-    }
+    guard dial_meet_ws_with_tls(w, endpoint, req, .PairingSlot, 3000, trust) is Ok(stream)
+    else { panic("standalone single-stack TLS exceeded half budget") }
+    stream.close(w)
     relay.stop(w)
   })
 }
 
-test "standalone single-stack WSS can use the full handshake budget" (w : World) {
-  test_single_family_slow_wss(w, false)
-}
-
-test "host single-stack WSS can use the full handshake budget" (w : World) {
-  test_single_family_slow_wss(w, true)
-}
-
 test "a non-literal single-family plan retains its full TLS budget" (w : World) {
   let (client, peer) = dial_test_socket_pair(w)
-  // Exercise the resolver probe with a real IPv4-only result, and construct
-  // the relay plan as it would look for a DNS name before starting TLS.
   let has_alt = relay_has_alternate(w, "127.1", client)
   let socket = DialSocket::{fd: client, has_alt_family: has_alt}
   let req = seep::MeetRequest::{role: .Listen, slot: Bytes::new(32), mac: None}
@@ -673,36 +198,4 @@ test "a non-literal single-family plan retains its full TLS budget" (w : World) 
   expect(relay_retry(plan, attempt, RuntimeError::Closed, monotonic_ms()).is_none(), "single-family hostname cannot retry another family")
   tcp_close(w, client)
   tcp_close(w, peer)
-}
-
-test "expired queued direct and relay dials never start workers or acquire slots" (w : World) {
-  let listener = tcp_listen(w, "127.0.0.1", 0)
-  expect(listener >= 0, "bind expired dial observer")
-  let port = tcp_local_port(w, listener)
-  let url = "ws://127.0.0.1:" + port.to_string()
-  let gate = DirectDialGate::{entered: Channel::new(1), release: Channel::new(1), connect_before_release: false}
-  with_dial_test_host(w, fn(handle) {
-    let fp = Bytes::new(32).to_imm()
-    let now = monotonic_ms()
-    let expired = DialBudget::{started: now - 20L, deadline: now - 1L}
-    // Queue more than either per-transport worker limit without waiting for replies.
-    let replies : Array[Channel[Result[Int, RuntimeError]]] = []
-    for _ in 0..<17 {
-      let direct : Channel[Result[Int, RuntimeError]] = Channel::new(1)
-      let relay : Channel[Result[Int, RuntimeError]] = Channel::new(1)
-      expect(handle.send_cmd(w, HostCommand::DialDirect("127.0.0.1", port, fp, expired, Some(gate), direct)), "enqueue expired TCP")
-      expect(handle.send_cmd(w, HostCommand::DialRelayWs(url, true, fp, None, false, expired, 0, None, None, None, relay)), "enqueue expired WS")
-      replies.push(direct)
-      replies.push(relay)
-    }
-    for reply in replies {
-      expect(reply.recv_timeout(500L) is Ok(Some(Err(RuntimeError::Network(msg)))) && msg.contains("kind=timeout"),
-        "expired queued dial returns timeout instead of success or capacity")
-    }
-    expect(gate.entered.try_recv().is_err(), "expired direct dial never entered worker")
-    guard net::poller_new(w) is Ok(p) && net::poller_add(w, p, listener, net::EV_READ) else { panic("watch expired relay socket") }
-    expect(net::poller_wait_result(w, p, 50) is net::WaitResult::Timeout, "expired relay dial never connected")
-    net::poller_close(w, p)
-  })
-  tcp_close(w, listener)
 }

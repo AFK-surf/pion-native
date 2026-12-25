@@ -1,12 +1,339 @@
 import "base64"
 import "dstate_sync"
+import "fs_ops"
 import "net"
 import "seep"
 import "tls13"
 
-let share_transport_limit : Int = 16 * 1048576 + 157
+let share_transport_limit : Int = 16 * 1048576 + seep::release_head_bytes
 let share_protocol_offer : Int = 1
 let share_protocol_frame : Int = 2
+let share_checkpoint_max_bytes : Int64 = 16777216L
+
+///| Minimal storage contract required by `ShareHost` for durable share checkpoints
+///| and content-addressed chunk reads/writes.
+pub trait ShareStorage {
+  load_share_checkpoint(self, share_id : Bytes) -> Result[Option[Bytes], RuntimeError]
+  save_share_checkpoint(self, share_id : Bytes, roots : Array[Bytes], wire : Bytes, previous : Option[Bytes]) -> Result[Unit, RuntimeError]
+  remove_share_checkpoint(self, share_id : Bytes, wire : Bytes) -> Result[Unit, RuntimeError]
+  read_blob_chunk(self, digest : Bytes, index : Int, offset : Int, max_len : Int) -> Result[Bytes, RuntimeError]
+  write_blob_chunk(self, digest : Bytes, index : Int, data : Bytes) -> Result[Unit, RuntimeError]
+}
+
+///| Lightweight filesystem-backed `ShareStorage` implementation over `fs_ops`.
+pub struct ShareFileStore {
+  pub root : String
+}
+
+fn share_fs_err(e : fs_ops::FsError) -> RuntimeError {
+  RuntimeError::Fs(e)
+}
+
+fn share_validate_digest(digest : Bytes) -> Result[String, RuntimeError] {
+  if digest.length() != 32 { return Err(RuntimeError::InvalidState("invalid 32-byte digest")) }
+  Ok(base64::hex_encode(digest))
+}
+
+fn share_checkpoint_path(root : String, share_id : Bytes) -> Result[String, RuntimeError] {
+  let id_hex = share_validate_digest(share_id)?
+  Ok(root + "/state/share_pins/" + id_hex)
+}
+
+fn share_version_path(root : String, share_id : Bytes) -> Result[String, RuntimeError] {
+  let id_hex = share_validate_digest(share_id)?
+  Ok(root + "/state/share_versions/" + id_hex)
+}
+
+fn share_chunk_rel_path(digest : Bytes, index : Int) -> Result[String, RuntimeError] {
+  if index < 0 { return Err(RuntimeError::InvalidState("negative chunk index")) }
+  let hex = share_validate_digest(digest)?
+  Ok("blobs/" + hex.slice(0, 2) + "/" + hex + "/" + index.to_string() + ".chunk")
+}
+
+fn encode_u64_be(v : Int64) -> Bytes {
+  let out = Bytes::new(8)
+  out[0] = ((v >> 56) & 0xFFL).to_int().to_byte()
+  out[1] = ((v >> 48) & 0xFFL).to_int().to_byte()
+  out[2] = ((v >> 40) & 0xFFL).to_int().to_byte()
+  out[3] = ((v >> 32) & 0xFFL).to_int().to_byte()
+  out[4] = ((v >> 24) & 0xFFL).to_int().to_byte()
+  out[5] = ((v >> 16) & 0xFFL).to_int().to_byte()
+  out[6] = ((v >> 8) & 0xFFL).to_int().to_byte()
+  out[7] = (v & 0xFFL).to_int().to_byte()
+  out
+}
+
+fn decode_u64_be(b : Bytes) -> Result[Int64, RuntimeError] {
+  if b.length() != 8 { return Err(RuntimeError::InvalidState("corrupt share version watermark")) }
+  let v = ((b[0].to_int().to_int64() & 0xFFL) << 56) |
+  ((b[1].to_int().to_int64() & 0xFFL) << 48) |
+  ((b[2].to_int().to_int64() & 0xFFL) << 40) |
+  ((b[3].to_int().to_int64() & 0xFFL) << 32) |
+  ((b[4].to_int().to_int64() & 0xFFL) << 24) |
+  ((b[5].to_int().to_int64() & 0xFFL) << 16) |
+  ((b[6].to_int().to_int64() & 0xFFL) << 8) |
+  (b[7].to_int().to_int64() & 0xFFL)
+  if v < 0L { return Err(RuntimeError::InvalidState("negative share version watermark")) }
+  Ok(v)
+}
+
+fn share_chunk_dir(root : String, digest : Bytes) -> Result[String, RuntimeError] {
+  let hex = share_validate_digest(digest)?
+  Ok(root + "/blobs/" + hex.slice(0, 2) + "/" + hex)
+}
+
+fn share_chunk_path(root : String, digest : Bytes, index : Int) -> Result[String, RuntimeError] {
+  if index < 0 { return Err(RuntimeError::InvalidState("negative chunk index")) }
+  let dir = share_chunk_dir(root, digest)?
+  Ok(dir + "/" + index.to_string() + ".chunk")
+}
+
+fn encode_share_checkpoint_record(roots : Array[Bytes], wire : Bytes) -> Result[Bytes, RuntimeError] {
+  let buf : Array[Byte] = []
+  write_u32_be_buf(buf, roots.length())
+  for r in roots {
+    if r.length() != 32 { return Err(RuntimeError::InvalidState("invalid root digest length")) }
+    append_bytes_to_arr(buf, r)
+  }
+  write_u32_be_buf(buf, wire.length())
+  append_bytes_to_arr(buf, wire)
+  Ok(arr_to_bytes(buf))
+}
+
+fn decode_share_checkpoint_record(raw : Bytes) -> Result[(Array[Bytes], Bytes), RuntimeError] {
+  if raw.length() < 8 { return Err(RuntimeError::InvalidState("truncated share checkpoint")) }
+  let root_count = read_u32_be_at(raw, 0)?
+  let mut pos = 4
+  if root_count < 0 || root_count > (raw.length() - 8) / 32 {
+    return Err(RuntimeError::InvalidState("corrupt share checkpoint root count"))
+  }
+  let roots : Array[Bytes] = []
+  for _ in 0..<root_count {
+    roots.push(raw.slice(pos, pos + 32))
+    pos = pos + 32
+  }
+  if pos + 4 > raw.length() { return Err(RuntimeError::InvalidState("truncated share checkpoint wire len")) }
+  let wire_len = read_u32_be_at(raw, pos)?
+  pos = pos + 4
+  if wire_len < 0 || pos + wire_len != raw.length() {
+    return Err(RuntimeError::InvalidState("corrupt share checkpoint wire length"))
+  }
+  Ok((roots, raw.slice(pos, pos + wire_len)))
+}
+
+pub fn ShareFileStore::open(root : String) -> Result[ShareFileStore, RuntimeError] {
+  match fs_ops::mkdir_p(root + "/state/share_pins", 448) {
+    Ok(_) => ()
+    Err(e) => return Err(share_fs_err(e))
+  }
+  match fs_ops::mkdir_p(root + "/state/share_versions", 448) {
+    Ok(_) => ()
+    Err(e) => return Err(share_fs_err(e))
+  }
+  match fs_ops::mkdir_p(root + "/blobs", 448) {
+    Ok(_) => ()
+    Err(e) => return Err(share_fs_err(e))
+  }
+  Ok(ShareFileStore::{ root: root })
+}
+
+fn ShareFileStore::acquire_share_gc_lock(self : ShareFileStore) -> Result[fs_ops::FileLock, RuntimeError] {
+  let lock_path = self.root + "/state/share-gc.lock"
+  match fs_ops::flock_try_exclusive(lock_path, nofollow=true, create=true) {
+    Ok(Some(lock)) => Ok(lock)
+    Ok(None) => Err(RuntimeError::Conflict("share gc lock is held by another host"))
+    Err(e) => Err(share_fs_err(e))
+  }
+}
+
+///| Load the monotonic highest installed `ReleaseHead` version for `share_id` (0 if none).
+pub fn ShareFileStore::load_max_installed_version(self : ShareFileStore, share_id : Bytes) -> Result[Int64, RuntimeError] {
+  let path = share_version_path(self.root, share_id)?
+  match fs_ops::read_file(path, 64L) {
+    Ok(raw) => decode_u64_be(raw)
+    Err(fs_ops::FsError::NotFound) => Ok(0L)
+    Err(e) => Err(share_fs_err(e))
+  }
+}
+
+///| Persist a monotonically non-decreasing `max_installed_version` watermark for `share_id`.
+///| Survives `leave_share` so a host cannot be rolled back to an older version after leaving.
+pub fn ShareFileStore::update_max_installed_version(
+  self : ShareFileStore,
+  share_id : Bytes,
+  version : Int64,
+) -> Result[Int64, RuntimeError] {
+  if version < 0L { return Err(RuntimeError::InvalidState("negative share version")) }
+  let path = share_version_path(self.root, share_id)?
+  let lock = self.acquire_share_gc_lock()?
+  let res = match self.load_max_installed_version(share_id) {
+    Ok(cur) => {
+      let next = if version > cur { version } else { cur }
+      if next > cur {
+        match fs_ops::write_file_atomic(path, encode_u64_be(next), 384, true) {
+          Ok(_) => Ok(next)
+          Err(e) => Err(share_fs_err(e))
+        }
+      } else {
+        Ok(next)
+      }
+    }
+    Err(e) => Err(e)
+  }
+  let _ = lock.unlock()
+  res
+}
+
+pub fn ShareFileStore::has_blob_chunk(self : ShareFileStore, digest : Bytes, index : Int) -> Bool {
+  match share_chunk_path(self.root, digest, index) {
+    Ok(path) => fs_ops::stat(path).is_ok()
+    Err(_) => false
+  }
+}
+
+///| Delete a locally stored blob unless pinned by a committed share checkpoint.
+///| Holds `state/share-gc.lock` and fails closed if any committed checkpoint file is unreadable or malformed.
+pub fn ShareFileStore::delete_blob(self : ShareFileStore, digest : Bytes) -> Result[Unit, RuntimeError] {
+  let _ = share_validate_digest(digest)?
+  let lock = self.acquire_share_gc_lock()?
+  let res = self.delete_blob_locked(digest)
+  let _ = lock.unlock()
+  res
+}
+
+fn ShareFileStore::delete_blob_locked(self : ShareFileStore, digest : Bytes) -> Result[Unit, RuntimeError] {
+  let pins_dir = self.root + "/state/share_pins"
+  let entries = match fs_ops::read_dir(pins_dir) {
+    Ok(es) => es
+    Err(fs_ops::FsError::NotFound) => []
+    Err(e) => return Err(share_fs_err(e))
+  }
+  for entry in entries {
+    if entry.name.starts_with(".") { continue }
+    let full = pins_dir + "/" + entry.name
+    let raw = match fs_ops::read_file(full, share_checkpoint_max_bytes) {
+      Ok(b) => b
+      Err(e) => return Err(share_fs_err(e))
+    }
+    let (roots, _) = decode_share_checkpoint_record(raw)?
+    for r in roots {
+      if r == digest { return Ok(()) }
+    }
+  }
+  let dir = share_chunk_dir(self.root, digest)?
+  match fs_ops::remove(dir, true) {
+    Ok(_) | Err(fs_ops::FsError::NotFound) => Ok(())
+    Err(e) => Err(share_fs_err(e))
+  }
+}
+
+pub fn ShareFileStore::load_share_checkpoint(self : ShareFileStore, share_id : Bytes) -> Result[Option[Bytes], RuntimeError] {
+  let path = share_checkpoint_path(self.root, share_id)?
+  match fs_ops::read_file(path, share_checkpoint_max_bytes) {
+    Ok(raw) => {
+      let (_, wire) = decode_share_checkpoint_record(raw)?
+      Ok(Some(wire))
+    }
+    Err(fs_ops::FsError::NotFound) => Ok(None)
+    Err(e) => Err(share_fs_err(e))
+  }
+}
+
+pub fn ShareFileStore::save_share_checkpoint(
+  self : ShareFileStore, share_id : Bytes, roots : Array[Bytes], wire : Bytes, previous : Option[Bytes],
+) -> Result[Unit, RuntimeError] {
+  let path = share_checkpoint_path(self.root, share_id)?
+  let encoded = encode_share_checkpoint_record(roots, wire)?
+  if encoded.length().to_int64() > share_checkpoint_max_bytes {
+    return Err(seep_err(seep::SeepError::Limit))
+  }
+  let lock = self.acquire_share_gc_lock()?
+  let res = match self.load_share_checkpoint(share_id) {
+    Ok(disk) =>
+    if disk == previous {
+      match fs_ops::write_file_atomic(path, encoded, 384, true) {
+        Ok(_) => Ok(())
+        Err(e) => Err(share_fs_err(e))
+      }
+    } else {
+      Err(RuntimeError::Conflict("another host updated this share"))
+    }
+    Err(e) => Err(e)
+  }
+  let _ = lock.unlock()
+  res
+}
+
+pub fn ShareFileStore::remove_share_checkpoint(self : ShareFileStore, share_id : Bytes, wire : Bytes) -> Result[Unit, RuntimeError] {
+  let path = share_checkpoint_path(self.root, share_id)?
+  let lock = self.acquire_share_gc_lock()?
+  let res = match self.load_share_checkpoint(share_id) {
+    Ok(Some(disk)) =>
+    if disk == wire {
+      match fs_ops::remove(path, false) {
+        Ok(_) | Err(fs_ops::FsError::NotFound) => Ok(())
+        Err(e) => Err(share_fs_err(e))
+      }
+    } else {
+      Err(RuntimeError::Conflict("another host updated this share"))
+    }
+    Ok(None) => Ok(())
+    Err(e) => Err(e)
+  }
+  let _ = lock.unlock()
+  res
+}
+
+pub fn ShareFileStore::read_blob_chunk(
+  self : ShareFileStore, digest : Bytes, index : Int, offset : Int, max_len : Int,
+) -> Result[Bytes, RuntimeError] {
+  if offset < 0 || max_len < 0 { return Err(RuntimeError::InvalidState("invalid chunk slice")) }
+  if max_len == 0 { return Ok(Bytes::new(0)) }
+  let rel = share_chunk_rel_path(digest, index)?
+  let cap = if max_len > dstate_sync::fastcdc_max_size { dstate_sync::fastcdc_max_size } else { max_len }
+  let file = match fs_ops::open_ro_under_nofollow(self.root, rel) {
+    Ok(f) => f
+    Err(fs_ops::FsError::NotFound) => return Err(RuntimeError::NotFound("chunk not found"))
+    Err(e) => return Err(share_fs_err(e))
+  }
+  let res = match file.read_at(offset.to_int64(), cap) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(share_fs_err(e))
+  }
+  let _ = file.close()
+  res
+}
+
+pub fn ShareFileStore::write_blob_chunk(self : ShareFileStore, digest : Bytes, index : Int, data : Bytes) -> Result[Unit, RuntimeError] {
+  let dir = share_chunk_dir(self.root, digest)?
+  match fs_ops::mkdir_p(dir, 448) {
+    Ok(_) => ()
+    Err(e) => return Err(share_fs_err(e))
+  }
+  let path = share_chunk_path(self.root, digest, index)?
+  match fs_ops::write_file_atomic(path, data, 384, true) {
+    Ok(_) => Ok(())
+    Err(e) => Err(share_fs_err(e))
+  }
+}
+
+impl ShareStorage for ShareFileStore {
+  fn load_share_checkpoint(self : ShareFileStore, share_id : Bytes) -> Result[Option[Bytes], RuntimeError] {
+    ShareFileStore::load_share_checkpoint(self, share_id)
+  }
+  fn save_share_checkpoint(self : ShareFileStore, share_id : Bytes, roots : Array[Bytes], wire : Bytes, previous : Option[Bytes]) -> Result[Unit, RuntimeError] {
+    ShareFileStore::save_share_checkpoint(self, share_id, roots, wire, previous)
+  }
+  fn remove_share_checkpoint(self : ShareFileStore, share_id : Bytes, wire : Bytes) -> Result[Unit, RuntimeError] {
+    ShareFileStore::remove_share_checkpoint(self, share_id, wire)
+  }
+  fn read_blob_chunk(self : ShareFileStore, digest : Bytes, index : Int, offset : Int, max_len : Int) -> Result[Bytes, RuntimeError] {
+    ShareFileStore::read_blob_chunk(self, digest, index, offset, max_len)
+  }
+  fn write_blob_chunk(self : ShareFileStore, digest : Bytes, index : Int, data : Bytes) -> Result[Unit, RuntimeError] {
+    ShareFileStore::write_blob_chunk(self, digest, index, data)
+  }
+}
 
 enum ShareTls {
   Client(tls13::TlsClient)
@@ -196,45 +523,101 @@ fn ShareConnection::authenticate(
 }
 
 pub struct ShareOffer {
-  pub head : seep::ShareHead
+  pub head : seep::ReleaseHead
   pub table : seep::ShareTable
 }
 
-///| Read every object and its per-block hashes from the signed offer's canonical table.
+///| Read every object manifest committed by the signed release's canonical table.
 pub fn ShareOffer::manifests(self : ShareOffer) -> Result[Array[dstate_sync::PackedBlobManifest], RuntimeError] {
-  let data = self.table.encode()
-  let count = read_u32_be_at(data, 0)?
-  if count < 0 || count > (data.length() - 4) / 45 { return Err(seep_err(seep::SeepError::InvalidFrame)) }
   let out : Array[dstate_sync::PackedBlobManifest] = []
-  let mut pos = 4
-  let entry_bytes = dstate_sync::manifest_entry_bytes
-  for _ in 0..<count {
-    if pos + 45 > data.length() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
-    let digest = data.slice(pos, pos + 32)
-    let total = read_i64_be_at(data, pos + 32)?
-    let chunking = data[pos + 40]
-    let blocks = read_u32_be_at(data, pos + 41)?
-    pos = pos + 45
-    if total < 0L || blocks < 0 || blocks > (data.length() - pos) / entry_bytes {
-      return Err(seep_err(seep::SeepError::InvalidFrame))
-    }
-    let packed = data.slice(pos, pos + blocks * entry_bytes)
-    pos = pos + blocks * entry_bytes
-    match dstate_sync::PackedBlobManifest::new(digest, total, chunking, packed) {
-      Ok(m) => out.push(m)
-      Err(_) => return Err(seep_err(seep::SeepError::InvalidFrame))
-    }
+  for entry in self.table.entries() {
+    out.push(entry.manifest)
   }
-  if pos != data.length() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
   Ok(out)
 }
 
-fn ShareOffer::encode(self : ShareOffer) -> Bytes { self.head.encode().concat(self.table.encode()) }
+fn ShareOffer::encode(self : ShareOffer) -> Bytes {
+  let buf : Array[Byte] = []
+  append_bytes_to_arr(buf, self.head.encode())
+  let pages = self.table.page_count()
+  write_u32_be_buf(buf, pages)
+  for i in 0..<pages {
+    match self.table.encode_page(i) {
+      Ok(page) => {
+        write_u32_be_buf(buf, page.length())
+        append_bytes_to_arr(buf, page)
+      }
+      Err(_) => ()
+    }
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let unique : Array[dstate_sync::PackedBlobManifest] = []
+  for entry in self.table.entries() {
+    let dk = base64::hex_encode(entry.manifest.digest)
+    if seen.get(dk).is_none() {
+      seen.set(dk, true)
+      unique.push(entry.manifest)
+    }
+  }
+  write_u32_be_buf(buf, unique.length())
+  for m in unique {
+    append_bytes_to_arr(buf, m.digest)
+    write_i64_be_buf(buf, m.total_bytes)
+    buf.push(m.chunking)
+    write_u32_be_buf(buf, m.chunk_count())
+    append_bytes_to_arr(buf, m.packed_entries_bytes())
+  }
+  arr_to_bytes(buf)
+}
 
 fn share_offer_decode(capability : seep::ShareCapability, wire : Bytes) -> Result[ShareOffer, RuntimeError] {
-  if wire.length() < seep::share_head_bytes { return Err(seep_err(seep::SeepError::InvalidFrame)) }
-  guard seep::ShareTable::decode(wire.slice(seep::share_head_bytes, wire.length())) is Ok(table) &&
-  seep::ShareHead::decode(capability, wire.slice(0, seep::share_head_bytes), table) is Ok(head) else {
+  if wire.length() < seep::release_head_bytes + 8 {
+    return Err(seep_err(seep::SeepError::InvalidFrame))
+  }
+  let head_bytes = wire.slice(0, seep::release_head_bytes)
+  let mut pos = seep::release_head_bytes
+  let page_count = read_u32_be_at(wire, pos)?
+  pos = pos + 4
+  if page_count < 0 || page_count > 65536 {
+    return Err(seep_err(seep::SeepError::InvalidFrame))
+  }
+  let pages : Array[Bytes] = []
+  for _ in 0..<page_count {
+    if pos + 4 > wire.length() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+    let plen = read_u32_be_at(wire, pos)?
+    pos = pos + 4
+    if plen < 0 || pos + plen > wire.length() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+    pages.push(wire.slice(pos, pos + plen))
+    pos = pos + plen
+  }
+  if pos + 4 > wire.length() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+  let manifest_count = read_u32_be_at(wire, pos)?
+  pos = pos + 4
+  if manifest_count < 0 || manifest_count > (wire.length() - pos) / 45 {
+    return Err(seep_err(seep::SeepError::InvalidFrame))
+  }
+  let manifests : Array[dstate_sync::PackedBlobManifest] = []
+  let entry_bytes = dstate_sync::manifest_entry_bytes
+  for _ in 0..<manifest_count {
+    if pos + 45 > wire.length() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+    let digest = wire.slice(pos, pos + 32)
+    let total = read_i64_be_at(wire, pos + 32)?
+    let chunking = wire[pos + 40]
+    let blocks = read_u32_be_at(wire, pos + 41)?
+    pos = pos + 45
+    if total < 0L || blocks < 0 || blocks > (wire.length() - pos) / entry_bytes {
+      return Err(seep_err(seep::SeepError::InvalidFrame))
+    }
+    let packed = wire.slice(pos, pos + blocks * entry_bytes)
+    pos = pos + blocks * entry_bytes
+    match dstate_sync::PackedBlobManifest::new(digest, total, chunking, packed) {
+      Ok(m) => manifests.push(m)
+      Err(_) => return Err(seep_err(seep::SeepError::InvalidFrame))
+    }
+  }
+  if pos != wire.length() { return Err(seep_err(seep::SeepError::InvalidFrame)) }
+  guard seep::ShareTable::from_pages(pages, manifests) is Ok(table) &&
+  seep::ReleaseHead::decode(capability, head_bytes, table) is Ok(head) else {
     return Err(seep_err(seep::SeepError::Authentication))
   }
   Ok(ShareOffer::{head, table})
@@ -253,7 +636,7 @@ pub enum ShareHostEvent {
 ///| instance. Application callbacks supply the current trusted state and
 ///| manifest for a main-group host. An unclassified peer has guest limits.
 pub struct ShareHost {
-  priv storage : FileStorage
+  priv storage : ShareFileStore
   priv capability : seep::ShareCapability
   priv identity : seep::ShareIdentity
   priv role : seep::SharePeerRole
@@ -263,12 +646,13 @@ pub struct ShareHost {
   priv mut offer : Option[ShareOffer]
   priv mut swarm : Option[seep::ShareSwarm]
   priv mut local_listen_port : Option[Int]
+  priv mut max_installed_version : Int64
 }
 
 ///| Restore the latest durable signed offer if one exists. The caller drives
 ///| expire at startup and when the active offer's soft-expiry deadline arrives.
 pub fn ShareHost::new(
-  storage : FileStorage, capability : seep::ShareCapability, local_seed : Bytes, role : seep::SharePeerRole,
+  storage : ShareFileStore, capability : seep::ShareCapability, local_seed : Bytes, role : seep::SharePeerRole,
   committed : Option[() -> dstate_sync::SyncStore] = None,
   manifest : Option[(Bytes) -> Option[dstate_sync::PackedBlobManifest]] = None,
   classify : (Bytes) -> seep::SharePeerRole = fn(_) { seep::SharePeerRole::Guest },
@@ -285,9 +669,16 @@ pub fn ShareHost::new(
       false
     })
   } else { None }
-  let host = ShareHost::{storage, capability, identity, role, business_root, classify, peers: Map::new(), offer: None, swarm: None, local_listen_port: None}
+  let max_ver = storage.load_max_installed_version(capability.id())?
+  let host = ShareHost::{
+    storage, capability, identity, role, business_root, classify, peers: Map::new(),
+    offer: None, swarm: None, local_listen_port: None, max_installed_version: max_ver,
+  }
   if storage.load_share_checkpoint(capability.id())? is Some(wire) {
     let offer = share_offer_decode(capability, wire)?
+    if offer.head.version() > host.max_installed_version {
+      host.max_installed_version = storage.update_max_installed_version(capability.id(), offer.head.version())?
+    }
     host.swarm = Some(host.offer_swarm(offer)?)
     host.offer = Some(offer)
   }
@@ -295,6 +686,19 @@ pub fn ShareHost::new(
 }
 
 pub fn ShareHost::public_key(self : ShareHost) -> Bytes { self.identity.public_key() }
+
+///| Select the next missing chunk indices for `digest` using deterministic
+///| per-(node, object) offset and rarest-first ordering across known peer bitmaps.
+pub fn ShareHost::select_next_chunks(
+  self : ShareHost,
+  digest : Bytes,
+  chunk_count : Int,
+  have_bitmap : Bytes,
+  peer_bitmaps : Array[Bytes],
+  max_picks : Int,
+) -> Array[Int] {
+  seep::select_next_chunks(self.identity.public_key(), digest, chunk_count, have_bitmap, peer_bitmaps, max_picks)
+}
 
 ///| Take a read-only snapshot of the current active offer. A newly connected
 ///| guest can use its manifests to request the first missing block.
@@ -306,13 +710,13 @@ pub fn ShareHost::current_offer(self : ShareHost, w : World) -> Option[ShareOffe
 ///| (soft-expired or revoked).
 pub fn ShareHost::has_expired_offer(self : ShareHost, w : World) -> Bool {
   guard self.offer is Some(offer) else { return false }
-  let expiry = offer.head.expires_unix_ms()
+  let expiry = offer.head.expires_ms()
   expiry > 0L && clock_now_ms(w) >= expiry
 }
 
 fn ShareHost::active(self : ShareHost, now : Int64) -> Bool {
   guard self.offer is Some(offer) else { return false }
-  let expiry = offer.head.expires_unix_ms()
+  let expiry = offer.head.expires_ms()
   now >= 0L && (expiry == 0L || now < expiry)
 }
 
@@ -327,9 +731,10 @@ fn ShareOffer::supersedes(self : ShareOffer, current : ShareOffer) -> Bool {
 }
 
 fn ShareHost::offer_swarm(self : ShareHost, offer : ShareOffer) -> Result[seep::ShareSwarm, RuntimeError] {
-  // Validate even an expired signed head so a revoked link keeps its version after restart.
-  match seep::ShareSwarm::new(self.capability, self.identity, self.role, offer.head, offer.table, 0L,
-    business_root=self.business_root) {
+  match seep::ShareSwarm::new(
+    self.capability, self.identity, self.role, offer.head, offer.table, 0L,
+    business_root=self.business_root, max_installed_version=self.max_installed_version,
+  ) {
     Ok(candidate) => Ok(candidate)
     Err(error) => Err(seep_err(error))
   }
@@ -341,8 +746,13 @@ fn ShareHost::commit_offer(self : ShareHost, offer : ShareOffer, now : Int64) ->
     if !offer.supersedes(current) { return Ok(false) }
     Some(current.encode())
   } else { None }
+  if offer.head.version() < self.max_installed_version {
+    return Err(seep_err(seep::SeepError::Authentication))
+  }
   let candidate = self.offer_swarm(offer)?
   self.storage.save_share_checkpoint(self.capability.id(), candidate.pinned_roots(now), offer.encode(), previous)?
+  let persisted_ver = self.storage.update_max_installed_version(self.capability.id(), offer.head.version())?
+  self.max_installed_version = persisted_ver
   if self.swarm is Some(active) {
     if active.install_head(offer.head, offer.table, now) is Err(error) { return Err(seep_err(error)) }
   } else {
@@ -643,9 +1053,12 @@ pub fn ShareHost::publish_offer(
 
 ///| Record and propagate whole-link revocation before closing local connections.
 pub fn ShareHost::revoke(self : ShareHost, w : World, signing_seed : Bytes, timeout_ms : Int = 5000) -> Result[Unit, RuntimeError] {
+  let rnd = random_bytes_exact(32)?
   guard self.offer is Some(current) && current.head.version() < 9223372036854775807L &&
   seep::ShareTable::new([]) is Ok(table) &&
-  seep::ShareHead::sign(self.capability, signing_seed, current.head.version() + 1L, clock_now_ms(w), table) is Ok(head) else {
+  seep::ReleaseHead::sign(
+    self.capability, signing_seed, current.head.version() + 1L, current.head.tree_root(), clock_now_ms(w), table, rnd,
+  ) is Ok(head) else {
     return Err(seep_err(seep::SeepError::Authentication))
   }
   let _ = self.publish_offer(w, ShareOffer::{head, table}, timeout_ms=timeout_ms)?

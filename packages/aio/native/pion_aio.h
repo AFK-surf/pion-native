@@ -83,5 +83,6 @@ int32_t pion_aio_is_open(int64_t handle);
 /* 1: io_uring_setup is refused; 2: the first real operation on the ring is. */
 void pion_aio_test_refuse_uring(int32_t stage);
 int32_t pion_aio_test_open_handles(void);
+int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */
 #endif
 #endif

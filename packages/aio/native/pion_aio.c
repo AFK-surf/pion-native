@@ -697,7 +697,13 @@ static void *pool_thread(void *arg) {
   io_unref(io);
   return NULL;
 }
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_pool_ops;
+#endif
 static void to_pool(batch *b, int32_t i) {
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_pool_ops, 1);
+#endif
   io_t *io = b->io;
   op *o = &b->ops[i];
   o->waiter = (task){.io = io};
@@ -800,7 +806,8 @@ static void epoll_start(batch *b, int32_t i) {
   }
   if (side < 0) {
     if (b->io->mode == PION_AIO_SINGLE) { o->waiter = (task){0}; finish(b, i, run_op(o)); return; }
-    if (o->kind == PION_AIO_READ) { /* what the page cache holds needs no thread */
+    /* What the page cache holds needs no thread. Past the cache RWF_NOWAIT still waits for the disk. */
+    if (o->kind == PION_AIO_READ && !o->s->direct) {
       struct iovec v = {op_ptr(b, o), (size_t)(o->len - o->done)};
       ssize_t n = preadv2(o->s->fd, &v, 1, o->at + o->done, RWF_NOWAIT);
       if (n == (ssize_t)v.iov_len) { finish(b, i, o->len); return; }
@@ -2079,6 +2086,13 @@ void pion_aio_test_refuse_uring(int32_t stage) {
   atomic_store(&g_refuse_uring, stage);
 #else
   (void)stage;
+#endif
+}
+int64_t pion_aio_test_pool_ops(void) {
+#ifdef __linux__
+  return atomic_load(&g_pool_ops);
+#else
+  return 0;
 #endif
 }
 int32_t pion_aio_test_open_handles(void) {

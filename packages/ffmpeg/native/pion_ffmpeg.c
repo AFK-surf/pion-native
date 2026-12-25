@@ -2640,6 +2640,8 @@ static int32_t one_at_a_time(cue_t **cues, int64_t *n) {
     return 0;
 }
 
+#define MOST_STATS (1 << 30) // bytes of statistics of a first pass; they take about 100 to 400 a picture
+
 enum { TIMES = 256 }; // more than an encoder holds back: 16 pictures for the order, 128 in its threads
 
 typedef struct encoder {
@@ -2654,7 +2656,6 @@ typedef struct encoder {
     int64_t last_tick; // of the container, or of `clock` where that one is coarser: the last picture's
     int64_t *times;    // NULL: the encoder gets the times. Else it gets numbers from 0 on, and these are their times
     int64_t count;
-
 
     // Of sound: from the caller's samples.
     SwrContext *swr;
@@ -2685,6 +2686,8 @@ typedef struct writer {
     uint16_t *squeezed; // such a picture with the white that swscale has for limited range (`white_of`); NULL: not needed
     AVFilterGraph *palette; // of GIF: gives each picture its own 256 colours, from `colours` to `indexed`
     AVFilterContext *colours, *indexed;
+    char *measured;     // first of two passes: the file for the statistics, and packets go nowhere
+    AVIOContext *stats; // that file, unless the encoder writes it itself
     AVPacket *cover; // until it is written, behind the header
     int in_memory;   // there is no file: the output collects in `fmt->pb`, and is in `data` once it is finished
     uint8_t *data;
@@ -2692,8 +2695,15 @@ typedef struct writer {
     int over; // finished or failed: nothing more can be written
 } writer_t;
 
-static void encoder_free(encoder_t *e) {
+static void close_encoder(encoder_t *e) {
+    if (e->ctx != NULL) {
+        av_freep(&e->ctx->stats_in); // the caller's, says FFmpeg
+    }
     avcodec_free_context(&e->ctx);
+}
+
+static void encoder_free(encoder_t *e) {
+    close_encoder(e);
     av_frame_free(&e->frame);
     free(e->times);
     swr_free(&e->swr);
@@ -2745,6 +2755,8 @@ static void writer_free(writer_t *w) {
     av_packet_free(&w->cover);
     sws_freeContext(w->sws);
     free(w->squeezed);
+    av_free(w->measured);
+    avio_closep(&w->stats);
     avfilter_graph_free(&w->palette);
     if (w->fmt != NULL) {
         end_output(w);
@@ -2961,9 +2973,21 @@ static int32_t new_encoder(writer_t *w, encoder_t *e, enum AVMediaType type, con
     return 0;
 }
 
-static int32_t open_context(AVCodecContext *c, const AVCodec *codec, const char *options) {
+// `more` goes over the caller's `options`, but in x265's list of its own, where it goes behind.
+static int32_t open_context(AVCodecContext *c, const AVCodec *codec, const char *options, const AVDictionary *more) {
     AVDictionary *dict = NULL;
     int32_t st = parse_options(options, &dict);
+    for (const AVDictionaryEntry *one = NULL; st == 0 && (one = av_dict_get(more, "", one, AV_DICT_IGNORE_SUFFIX)) != NULL;) {
+        int join = strcmp(one->key, "x265-params") == 0;
+        if (join && av_dict_get(dict, one->key, NULL, 0) != NULL) {
+            int rc = av_dict_set(&dict, one->key, ":", AV_DICT_APPEND);
+            st = rc < 0 ? status_of(rc) : 0;
+        }
+        if (st == 0) {
+            int rc = av_dict_set(&dict, one->key, one->value, join ? AV_DICT_APPEND : 0);
+            st = rc < 0 ? status_of(rc) : 0;
+        }
+    }
     if (st == 0) {
         int rc = avcodec_open2(c, codec, &dict);
         if (rc == AVERROR_OPTION_NOT_FOUND || (rc >= 0 && av_dict_count(dict) != 0)) {
@@ -2994,12 +3018,12 @@ static int32_t reopen_mediacodec(encoder_t *e, const AVCodec *codec, const char 
     c->thread_count = e->ctx->thread_count;
     avcodec_free_context(&e->ctx); // first: a device may run only a few at a time
     e->ctx = c;
-    return rc < 0 ? status_of(rc) : open_context(c, codec, options);
+    return rc < 0 ? status_of(rc) : open_context(c, codec, options, NULL);
 }
 
 // Opens the encoder with the caller's options and gives its parameters to the stream.
-static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *options) {
-    int32_t st = open_context(e->ctx, codec, options);
+static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *options, const AVDictionary *more) {
+    int32_t st = open_context(e->ctx, codec, options, more);
     if (st == 0) {
         e->st->time_base = e->times != NULL ? e->clock : e->ctx->time_base;
         st = status_of(avcodec_parameters_from_context(e->st->codecpar, e->ctx));
@@ -3008,6 +3032,65 @@ static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *opti
         st = reopen_mediacodec(e, codec, options);
     }
     return st < 0 ? st : 0;
+}
+
+// Who keeps the statistics between two passes.
+enum { NO_PASSES, IN_TEXT, X264, X265 }; // IN_TEXT: FFmpeg hands them over, and here they become a file
+
+// Only encoders that were tried: others take the flag without a word and encode as ever.
+static int passes_of(const AVCodec *codec) {
+    static const char *const TEXT[] = {"mpeg4", "mpeg2video", "mpeg1video", "libvpx", "libvpx-vp9", "libaom-av1"};
+    for (size_t i = 0; i < sizeof(TEXT) / sizeof(TEXT[0]); i++) {
+        if (strcmp(codec->name, TEXT[i]) == 0) {
+            return IN_TEXT;
+        }
+    }
+    return strcmp(codec->name, "libx264") == 0 ? X264 : strcmp(codec->name, "libx265") == 0 ? X265 : NO_PASSES;
+}
+
+// A whole file as text, in `*out` from av_malloc.
+static int read_text(const char *path, char **out) {
+    char *url = file_url(path);
+    AVIOContext *in = NULL;
+    AVBPrint text;
+    int rc = url == NULL ? AVERROR(ENOMEM) : avio_open(&in, url, AVIO_FLAG_READ);
+    av_free(url);
+    if (rc < 0) {
+        return rc;
+    }
+    av_bprint_init(&text, 0, MOST_STATS);
+    rc = avio_read_to_bprint(in, &text, MOST_STATS);
+    if (rc >= 0 && !av_bprint_is_complete(&text)) {
+        rc = text.len >= MOST_STATS ? AVERROR(EFBIG) : AVERROR(ENOMEM);
+    }
+    avio_closep(&in);
+    int made = av_bprint_finalize(&text, rc < 0 ? NULL : out);
+    return rc < 0 ? rc : made;
+}
+
+// Prepares pass `pass` of two, before the encoder opens. x264 and x265 get the file as one more option, in `*more`.
+static int32_t set_pass(encoder_t *e, const AVCodec *codec, int pass, const char *path, AVDictionary **more) {
+    int kind = passes_of(codec), rc = 0;
+    if (kind == NO_PASSES) {
+        return PION_FFMPEG_E_NO_PASSES;
+    }
+    e->ctx->flags |= pass == 1 ? AV_CODEC_FLAG_PASS1 : AV_CODEC_FLAG_PASS2;
+    if (pass == 2) { // for all, since x264 and x265 do not say why they fail
+        rc = read_text(path, &e->ctx->stats_in);
+        if (rc >= 0 && kind != IN_TEXT) {
+            av_freep(&e->ctx->stats_in);
+        }
+    }
+    if (rc >= 0 && kind == X264) {
+        rc = av_dict_set(more, "stats", path, 0);
+    } else if (rc >= 0 && kind == X265) {
+        char *escaped = NULL;
+        rc = av_escape(&escaped, path, ":", AV_ESCAPE_MODE_BACKSLASH, 0);
+        char *params = rc < 0 ? NULL : av_asprintf("pass=%d:stats=%s", pass, escaped);
+        av_free(escaped);
+        rc = rc < 0 ? rc : params == NULL ? AVERROR(ENOMEM) : av_dict_set(more, "x265-params", params, AV_DICT_DONT_STRDUP_VAL);
+    }
+    return rc < 0 ? status_of(rc) : 0;
 }
 
 // A GIF has 256 colours a picture. `swscale` takes the same for all pictures; these filters look for the best ones.
@@ -3186,8 +3269,9 @@ static int32_t say_light(encoder_t *e, const int64_t *light, int in_pictures) {
     return status_of(rc);
 }
 
+// `stats`: the file of the statistics, with two passes.
 static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, const char *pixel_format,
-                          const char *options) {
+                          const char *options, const char *stats) {
     const AVCodec *codec = NULL;
     encoder_t *e = &w->video;
     int variable = cfg[PION_FFMPEG_WCFG_VARIABLE] != 0;
@@ -3269,7 +3353,10 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     st = hw != NULL ? use_device(w, c, hw) : 0;
     st = st == 0 ? say_light(e, light, 1) : st;
     if (st == 0) {
-        st = open_encoder(e, codec, options);
+        AVDictionary *more = NULL;
+        st = stats != NULL ? set_pass(e, codec, (int)cfg[PION_FFMPEG_WCFG_PASS], stats, &more) : 0;
+        st = st == 0 ? open_encoder(e, codec, options, more) : st;
+        av_dict_free(&more);
         c = e->ctx;
     }
     st = st == 0 ? say_light(e, light, 0) : st;
@@ -3335,7 +3422,7 @@ static int32_t open_audio(writer_t *w, encoder_t *e, const int64_t *cfg, int thr
     if (cfg[PION_FFMPEG_ACFG_BITRATE] > 0) {
         c->bit_rate = cfg[PION_FFMPEG_ACFG_BITRATE];
     }
-    st = open_encoder(e, codec, options);
+    st = open_encoder(e, codec, options, NULL);
     c = e->ctx;
     if (st != 0) {
         return st;
@@ -3355,7 +3442,10 @@ static int32_t check_writer_cfg(const int64_t *cfg) {
         (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_TRACKS] == 0 && cfg[PION_FFMPEG_WCFG_SUBTITLES] == 0) ||
         cfg[PION_FFMPEG_WCFG_TRANSFER] < PION_FFMPEG_TRANSFER_SDR || cfg[PION_FFMPEG_WCFG_TRANSFER] > PION_FFMPEG_TRANSFER_HLG ||
         cfg[PION_FFMPEG_WCFG_VTAGS] < 0 || (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_VARIABLE] != 0) ||
-        (cfg[PION_FFMPEG_WCFG_TRANSFER] == PION_FFMPEG_TRANSFER_SDR && has_light(cfg, PION_FFMPEG_WCFG_LIGHT, PION_FFMPEG_WCFG_CELLS))) {
+        (cfg[PION_FFMPEG_WCFG_TRANSFER] == PION_FFMPEG_TRANSFER_SDR && has_light(cfg, PION_FFMPEG_WCFG_LIGHT, PION_FFMPEG_WCFG_PASS)) ||
+        cfg[PION_FFMPEG_WCFG_PASS] < 0 || cfg[PION_FFMPEG_WCFG_PASS] > 2 ||
+        (cfg[PION_FFMPEG_WCFG_PASS] != 0 && (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 || cfg[PION_FFMPEG_WCFG_VBITRATE] <= 0)) ||
+        (cfg[PION_FFMPEG_WCFG_PASS] == 1 && (cfg[PION_FFMPEG_WCFG_TRACKS] != 0 || cfg[PION_FFMPEG_WCFG_SUBTITLES] != 0))) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     if (cfg[PION_FFMPEG_WCFG_TRACKS] > PION_FFMPEG_MAX_TRACKS ||
@@ -3408,7 +3498,7 @@ static int32_t check_writer_cfg(const int64_t *cfg) {
 
 // How many strings the configuration needs in `names`.
 static int64_t count_names(const int64_t *cfg) {
-    int64_t n = 5 + 2 * cfg[PION_FFMPEG_WCFG_VTAGS];
+    int64_t n = 5 + (cfg[PION_FFMPEG_WCFG_PASS] != 0) + 2 * cfg[PION_FFMPEG_WCFG_VTAGS];
     const int64_t *track = cfg + PION_FFMPEG_WCFG_CELLS;
     for (int64_t i = 0; i < cfg[PION_FFMPEG_WCFG_TRACKS]; i++, track += PION_FFMPEG_ACFG_CELLS) {
         n += 2 + 2 * track[PION_FFMPEG_ACFG_TAGS];
@@ -3848,8 +3938,12 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
     }
     int32_t st = set_container(w->fmt, next_name(&names), cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0);
     const char *encoder = next_name(&names), *pixel_format = next_name(&names), *options = next_name(&names);
+    const char *stats = cfg[PION_FFMPEG_WCFG_PASS] != 0 ? next_name(&names) : NULL;
+    if (stats != NULL && stats[0] == 0) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
     if (st == 0 && cfg[PION_FFMPEG_WCFG_VIDEO] != 0) {
-        st = open_video(w, cfg, encoder, pixel_format, options);
+        st = open_video(w, cfg, encoder, pixel_format, options, stats);
         if (st == 0) {
             st = next_tags(&names, cfg[PION_FFMPEG_WCFG_VTAGS], &w->video.st->metadata);
         }
@@ -3889,6 +3983,14 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
         w->fmt->nb_streams > 1) {
         st = PION_FFMPEG_E_CONTAINER;
     }
+    if (st == 0 && cfg[PION_FFMPEG_WCFG_PASS] == 1) { // no output but the statistics
+        w->measured = file_url(stats);
+        if (w->measured == NULL) {
+            return PION_FFMPEG_E_NOMEM;
+        }
+        rc = passes_of(w->video.ctx->codec) == IN_TEXT ? avio_open(&w->stats, w->measured, AVIO_FLAG_WRITE) : 0;
+        return rc < 0 ? status_of(rc) : 0;
+    }
     if (st != 0) {
         return st;
     }
@@ -3917,7 +4019,8 @@ int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *
         return st;
     }
     if ((path != NULL ? !is_text(path, path_len) || path_len == 0 : path_len != 0) || names == NULL || names_len <= 0 ||
-        names[names_len - 1] != 0 || (path == NULL && names[0] == 0)) {
+        names[names_len - 1] != 0 || (path == NULL && names[0] == 0) ||
+        (path != NULL && cfg[PION_FFMPEG_WCFG_PASS] == 1)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     int64_t given = 0;
@@ -3957,11 +4060,19 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
     int rc = avcodec_send_frame(e->ctx, frame);
     while (rc >= 0) {
         rc = avcodec_receive_packet(e->ctx, w->pkt);
+        if (w->stats != NULL && e->ctx->stats_out != NULL && (rc >= 0 || rc == AVERROR_EOF)) {
+            avio_write(w->stats, (const unsigned char *)e->ctx->stats_out, (int)strlen(e->ctx->stats_out));
+            e->ctx->stats_out[0] = 0; // some give all at the end, others leave there what was taken before
+        }
         if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
             return 0;
         }
         if (rc < 0) {
             break;
+        }
+        if (w->measured != NULL) {
+            av_packet_unref(w->pkt);
+            continue;
         }
         if (e->times != NULL) {
             w->pkt->pts = time_of(e, w->pkt->pts);
@@ -4196,6 +4307,16 @@ int32_t pion_ffmpeg_writer_audio(int64_t h, int32_t track, const uint8_t *pcm, i
     return rc;
 }
 
+// The statistics of a first pass are complete. x264 and x265 give theirs its name when they are closed.
+static int end_measuring(writer_t *w) {
+    if (w->stats != NULL) {
+        return avio_closep(&w->stats);
+    }
+    close_encoder(&w->video);
+    int rc = avio_check(w->measured, AVIO_FLAG_READ);
+    return rc < 0 ? rc : 0;
+}
+
 int32_t pion_ffmpeg_writer_finish(int64_t h) {
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_WRITER);
     if (s == NULL) {
@@ -4222,7 +4343,9 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
         if (rc >= 0) {
             rc = write_cues(w, INT64_MAX);
         }
-        if (rc >= 0) {
+        if (rc >= 0 && w->measured != NULL) {
+            rc = end_measuring(w);
+        } else if (rc >= 0) {
             rc = av_write_trailer(w->fmt);
         }
         int closed = end_output(w);
@@ -4321,7 +4444,7 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
     // What the encoder gives is the file: no container writes anything.
     w->pkt = av_packet_alloc();
     int rc = w->pkt == NULL ? AVERROR(ENOMEM) : avformat_alloc_output_context2(&w->fmt, NULL, "null", NULL);
-    st = rc < 0 ? status_of(rc) : open_video(w, cfg, encoder, pixels, options);
+    st = rc < 0 ? status_of(rc) : open_video(w, cfg, encoder, pixels, options, NULL);
     if (st == 0) {
         AVCodecContext *c = w->video.ctx;
         rc = convert_picture(w, rgba);

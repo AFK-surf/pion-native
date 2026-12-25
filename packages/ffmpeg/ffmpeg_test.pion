@@ -1951,6 +1951,30 @@ test "light: how bright a film gets goes into the file, out of it, and into the 
   expect_err(made(Transfer::Sdr, Some(film)), FfmpegError::BadArg, "SDR")
 }
 
+test "two passes: measured first, then written to the size asked for" {
+  let dir = tmp_dir()
+  let stats = dir + "/passes.log"
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4", bit_rate: 200000L }
+  let give = fn(w : Writer) -> Unit {
+    for i in 0..<50 {
+      ok_or_panic(w.write_video(grey(i * 5)), "write")
+    }
+    ok_or_panic(w.finish(), "finish")
+    ok_or_panic(w.close(), "close")
+  }
+  let film = dir + "/film.mp4"
+  let second = WriterConfig::{ ..writer_config(), video: Some(VideoConfig::{ ..video, measured: stats }) }
+  expect(Writer::open(film, second) is Err(_), "nothing measured yet")
+  give(ok_or_panic(Writer::measure(stats, video), "measure"))
+  give(ok_or_panic(Writer::open(film, second), "second pass"))
+  expect(ok_or_panic(probe(film), "probe").streams[0].codec == "mpeg4", "a film")
+  expect_err(Writer::measure(stats, VideoConfig::{ ..video, encoder: "" }), FfmpegError::BadArg, "no encoder")
+  expect_err(Writer::measure(stats, VideoConfig::{ ..video, bit_rate: 0L }), FfmpegError::BadArg, "no size")
+  expect_err(Writer::measure("", video), FfmpegError::BadArg, "no file")
+  expect_err(Writer::measure(stats, VideoConfig::{ ..video, encoder: "ffv1" }), FfmpegError::Other(NO_PASSES), "it cannot")
+  clean(dir, ["passes.log", "film.mp4"])
+}
+
 // How a feed is served by another thread is in e2e/threads: tests have no `World`.
 test "feed: refusals, and nobody who serves it" {
   expect_err(Feed::new(0L), FfmpegError::BadArg, "nothing")

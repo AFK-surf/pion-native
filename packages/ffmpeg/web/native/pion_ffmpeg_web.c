@@ -5,7 +5,9 @@
 
 #include "pion_ffmpeg_web.h"
 
-#include "libswscale/cms.h" // of FFmpeg's source
+// Of FFmpeg's source.
+#include "libswscale/cms.h"
+#include "libswscale/swscale_internal.h"
 
 // No other kind of the bridge may have this number: its handles would pass for jobs. 4 is that of its remuxers.
 #define PION_FFMPEG_SLOT_JOB 5u
@@ -78,6 +80,32 @@ int __wrap_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsCol
         kept_map = *map;
     }
     return rc;
+}
+
+// Between full and studio range FFmpeg 8 maps the ends of the colours, 0 and 255, to 16 and 240. That puts no colour, 128,
+// at 128.44, so that faint blues and reds go grey, and more so with each export. The middle has to stay the middle.
+void __real_ff_sws_init_scale(SwsInternal *c);
+void __wrap_ff_sws_init_scale(SwsInternal *c);
+void __real_ff_sws_init_range_convert(SwsInternal *c);
+void __wrap_ff_sws_init_range_convert(SwsInternal *c);
+
+static void keep_middle(SwsInternal *c) {
+    if (c->chrConvertRange != NULL) {
+        int deep = c->dstBpc > 14;
+        int shift = deep ? 18 : 14; // of the factor, for samples of 19 or 15 bits
+        int64_t middle = deep ? 1 << 18 : 1 << 14;
+        c->chrConvertRange_offset = (middle << shift) - middle * c->chrConvertRange_coeff + (1 << (shift - 1));
+    }
+}
+
+void __wrap_ff_sws_init_scale(SwsInternal *c) {
+    __real_ff_sws_init_scale(c);
+    keep_middle(c);
+}
+
+void __wrap_ff_sws_init_range_convert(SwsInternal *c) {
+    __real_ff_sws_init_range_convert(c);
+    keep_middle(c);
 }
 
 // What a file says of the screen it was made on and of the light in each picture. The browser's decoder does not

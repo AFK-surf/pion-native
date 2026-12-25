@@ -136,7 +136,8 @@ link() {
   rm -f "$DIST/ffmpeg-core.mjs" "$DIST/ffmpeg-core.wasm" "$BUILD/link-$VARIANT/ffmpeg-core.mjs" "$BUILD/link-$VARIANT/ffmpeg-core.wasm"
   # shellcheck disable=SC2086
   emcc -std=gnu11 -O3 -Wall -Wextra -Werror $ARCH_FLAGS -I"$PREFIX/include" -I"$HERE/../native" \
-    -isystem "$BUILD/ffmpeg-$FFMPEG_VERSION" -Wl,--wrap=ff_sws_color_map_generate_static \
+    -isystem "$BUILD/ffmpeg-$FFMPEG_VERSION" -isystem "$PREFIX/obj" \
+    -Wl,--wrap=ff_sws_color_map_generate_static,--wrap=ff_sws_init_scale,--wrap=ff_sws_init_range_convert \
     "$HERE/native/pion_ffmpeg_web.c" \
     -L"$PREFIX/lib" -lavfilter -lavformat -lavcodec -lswresample -lswscale -lavutil -lm \
     -o "$BUILD/link-$VARIANT/ffmpeg-core.mjs" \

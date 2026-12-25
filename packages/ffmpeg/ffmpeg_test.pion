@@ -203,6 +203,63 @@ test "mp4: probe, exact seek, scaling, resampling" {
   clean(dir, ["b.mp4"])
 }
 
+test "sound as floats: louder than full scale, and quiet, and back" {
+  let sound = tone(5, fn(i) { i * 7 % 2000 })
+  let loud = ok_or_panic(
+    Filter::open("volume=100:precision=float", [audio_input(48000, 1)], sample_format=SampleFormat::F32),
+    "louder",
+  )
+  let quiet = ok_or_panic(
+    Filter::open("volume=0.01:precision=float", [audio_input(48000, 1, sample_format=SampleFormat::F32)]),
+    "as it was",
+  )
+  let config = WriterConfig::{
+    ..writer_config(),
+    audio: [AudioConfig::{ ..audio_config(48000, 1), sample_format: SampleFormat::F32, encoder: "pcm_f32le" }],
+    format: "wav",
+  }
+  let w = ok_or_panic(Writer::open_memory(config), "open_memory")
+  for frame in feed(loud, [sound]) {
+    match frame {
+      Audio(f) => {
+        expect(f.pcm.length() == f.samples * 4, "4 bytes a sample")
+        ok_or_panic(w.write_audio(f.pcm), "write_audio")
+      }
+      _ => panic("a picture")
+    }
+  }
+  let file = ok_or_panic(w.finish_bytes(), "finish_bytes")
+  let options = ReadOptions::{ ..read_options(), video: false, sample_format: SampleFormat::F32 }
+  let r = ok_or_panic(Reader::open_bytes(file, options), "open")
+  let frames : Array[Frame] = []
+  let mut open = true
+  while open {
+    match ok_or_panic(r.read_frame(), "read") {
+      Some(f) => frames.push(f)
+      None => {
+        open = false
+      }
+    }
+  }
+  expect_err(quiet.send(sound[0]), FfmpegError::BadArg, "integers where floats are due")
+  let mut at = 0
+  for frame in feed(quiet, [frames]) {
+    match frame {
+      Audio(f) => {
+        for i in 0..<f.samples {
+          let off = sample_at(f.pcm, i) - (at + i) * 7 % 2000
+          expect(off >= -1 && off <= 1, "sample \{at + i}")
+        }
+        at = at + f.samples
+      }
+      _ => panic("a picture")
+    }
+  }
+  expect(at == 4800, "\{at} samples")
+  ok_or_panic(r.close(), "close reader")
+  ok_or_panic(w.close(), "close writer")
+}
+
 test "pictures that keep their times" {
   let dir = tmp_dir()
   let path = dir + "/v.mp4"

@@ -17,6 +17,7 @@
 #include <libavutil/opt.h>
 
 #include <dirent.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -981,7 +982,7 @@ static void test_far_times(void) {
     CHECK(opened > 0 && refused > 0);
 }
 
-static const int64_t ONE_VIDEO[] = {1, 1, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0};
+static const int64_t ONE_VIDEO[] = {1, 1, 0, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
 
 static int64_t graph(const char *text, const char *labels, int64_t labels_len, const int64_t *cfg) {
     static char names[4096];
@@ -1508,8 +1509,8 @@ static void test_memory(void) {
 
 static void test_filter(void) {
     static uint8_t rgba[W * H * 4];
-    static const int64_t two[] = {2, 1, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0,
-                                  PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0};
+    static const int64_t two[] = {2, 1, 0, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0,
+                                  PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
     int64_t info[9];
     uint8_t *out = NULL;
     int64_t f = graph("[b][a]hstack,vflip", NAMES("a\0b"), two);
@@ -1555,7 +1556,7 @@ static void test_filter(void) {
     EQ(pion_ffmpeg_filter_video(f, 0, rgba, sizeof(rgba) - 1, W, H, 0), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_filter_video(f, 2, rgba, sizeof(rgba), W, H, 0), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_filter_video(f, -1, rgba, sizeof(rgba), W, H, 0), PION_FFMPEG_E_BAD_ARG);
-    EQ(pion_ffmpeg_filter_audio(f, 0, rgba, 4, RATE, 2, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_filter_audio(f, 0, rgba, 4, 0, RATE, 2, 0), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_filter_end(f, 2), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_reader_next(f, &out, info), PION_FFMPEG_E_BAD_HANDLE); // a filter is no reader
     EQ(pion_ffmpeg_writer_close(f), PION_FFMPEG_E_BAD_HANDLE);
@@ -1565,14 +1566,14 @@ static void test_filter(void) {
     EQ(pion_ffmpeg_filter_output(f, info), PION_FFMPEG_E_BAD_HANDLE);
 
     // Sound whose times are microseconds, as a reader gives them, stays without gaps.
-    static const int64_t audio[] = {1, 1, 0, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, 44100, 2};
+    static const int64_t audio[] = {1, 1, 0, 0, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, 44100, 2, 0};
     static int16_t pcm[1024 * 2];
     f = graph("anull", NAMES("in"), audio);
     CHECK(f > 0);
     int64_t samples = 0;
     for (int i = 0; i < 40; i++) {
         sound(pcm, i * 1024, 1024);
-        EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, sizeof(pcm), 44100, 2, (int64_t)i * 1024 * 1000000 / 44100), 1);
+        EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, sizeof(pcm), 0, 44100, 2, (int64_t)i * 1024 * 1000000 / 44100), 1);
         EQ(pion_ffmpeg_filter_next(f, &out, info), (int64_t)sizeof(pcm));
         CHECK(memcmp(out, pcm, sizeof(pcm)) == 0);
         EQ(info[1], (samples * 1000000 + 22050) / 44100);
@@ -1580,9 +1581,9 @@ static void test_filter(void) {
         samples += info[7];
         pion_ffmpeg_free(out);
     }
-    EQ(pion_ffmpeg_filter_audio(f, 0, NULL, 0, 44100, 2, 0), 1);
-    EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, 6, 44100, 2, 0), PION_FFMPEG_E_BAD_ARG);
-    EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, 4, 48000, 2, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_filter_audio(f, 0, NULL, 0, 0, 44100, 2, 0), 1);
+    EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, 6, 0, 44100, 2, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, 4, 0, 48000, 2, 0), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_filter_close(f), 0); // with nothing ended
 
     int64_t cfg[10];
@@ -1651,7 +1652,7 @@ static int reaches_out(const char *filter, const AVOption *o) {
 static int walk_options(const char *filter, const AVClass *class, const char *path, const char *listed,
                         int64_t listed_len) {
     // "in", then a file that is there and that no option names.
-    static const int64_t one_file[] = {1, 1, 1, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0};
+    static const int64_t one_file[] = {1, 1, 1, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
     char text[1024];
     int seen = 0;
     const AVOption *o = NULL;
@@ -1673,12 +1674,97 @@ static int walk_options(const char *filter, const AVClass *class, const char *pa
     return seen;
 }
 
+// Samples as floats: nothing is cut off at full scale, and what is quiet is not rounded to 16 bits.
+static void test_float_sound(void) {
+    enum { N = 4800 };
+    static float in[N * 2], got[N * 2];
+    for (int i = 0; i < N * 2; i++) {
+        in[i] = (float)(i % 201 - 100) * (i % 2 == 0 ? 0.015f : 0.0000001f); // to 1.5 on the left, very quiet on the right
+    }
+    static const struct {
+        const char *names;
+        int64_t len;
+        double off;  // the most a sample may differ
+        double most; // the loudest the format can hold
+    } FORMATS[] = {
+        {NAMES("wav\0\0\0\0\0pcm_f32le\0"), 0, 2},
+        {NAMES("flac\0\0\0\0\0flac\0"), 1.2e-7, 1}, // of 24 bits
+        {NAMES("wav\0\0\0\0\0pcm_s16le\0"), 1.6e-5, 1},
+    };
+    int64_t w_cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, RATE, 2, 0, 0, 1};
+    int64_t info[9];
+    for (int f = 0; f < 3; f++) {
+        uint8_t *file = NULL, *out = NULL;
+        int64_t w = pion_ffmpeg_writer_open(NULL, 0, FORMATS[f].names, FORMATS[f].len, w_cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
+        if (w <= 0) {
+            EQ(w, 1);
+        }
+        EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)in, 6), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)in, sizeof(in)), 0);
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        int64_t len = pion_ffmpeg_writer_take(w, &file);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        for (int is_float = 0; is_float < 2; is_float++) {
+            int64_t r_cfg[PION_FFMPEG_RCFG_CELLS] = {0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, is_float};
+            int64_t r = pion_ffmpeg_reader_open_bytes(file, len, r_cfg), n = 0, at = 0;
+            CHECK(r > 0);
+            while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+                int64_t count = n / (is_float ? 4 : 2);
+                EQ(info[7] * 2, count);
+                CHECK(at + count <= N * 2);
+                for (int64_t i = 0; i < count; i++) {
+                    got[at + i] = is_float ? ((float *)out)[i] : (float)((int16_t *)out)[i] / 32768.0f;
+                }
+                at += count;
+                pion_ffmpeg_free(out);
+            }
+            EQ(n, 0);
+            EQ(at, N * 2);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            double most = is_float ? FORMATS[f].most : 1, off = is_float ? FORMATS[f].off : 3.2e-5;
+            for (int i = 0; i < N * 2; i++) {
+                double want = in[i] > most ? most : in[i] < -most ? -most : in[i];
+                if (fabs(got[i] - want) > off + (in[i] > most ? 1.0 / 32768 : 0)) {
+                    printf("format %d, float %d, sample %d: %.9g, want %.9g\n", f, is_float, i, got[i], want);
+                    exit(1);
+                }
+            }
+        }
+        pion_ffmpeg_free(file);
+    }
+
+    // Through a filter that makes it louder, and back.
+    for (int is_float = 0; is_float < 2; is_float++) {
+        const int64_t cfg[] = {1, 1, 0, is_float, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 2, 1};
+        uint8_t *out = NULL;
+        int64_t f = graph("volume=2:precision=float", NAMES("in"), cfg), n = 0, at = 0;
+        CHECK(f > 0);
+        EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)in, sizeof(in), N * 2, RATE, 2, 0), PION_FFMPEG_E_BAD_ARG); // says i16
+        EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)in, sizeof(in), N, RATE, 2, 0), 1);
+        EQ(pion_ffmpeg_filter_end(f, 0), 0);
+        while ((n = pion_ffmpeg_filter_next(f, &out, info)) > 0) {
+            int64_t count = n / (is_float ? 4 : 2);
+            EQ(info[7] * 2, count);
+            for (int64_t i = 0; i < count; i++) {
+                double want = 2.0 * in[at + i], sample = is_float ? ((float *)out)[i] : ((int16_t *)out)[i] / 32768.0;
+                want = is_float ? want : want > 1 ? 1 : want < -1 ? -1 : want;
+                CHECK(fabs(sample - want) < (is_float ? 1e-6 : 4e-5));
+            }
+            at += count;
+            pion_ffmpeg_free(out);
+        }
+        EQ(n, 0);
+        EQ(at, N * 2);
+        EQ(pion_ffmpeg_filter_close(f), 0);
+    }
+}
+
 static void test_filter_files(void) {
     char text[1024], path[512];
     void *it = NULL;
     const AVFilter *filter;
     int seen = 0;
-    static const int64_t one_file[] = {1, 1, 1, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0};
+    static const int64_t one_file[] = {1, 1, 1, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
     char listed[600] = "in";
     at(listed + 3, "listed.cube");
     int64_t listed_len = 3 + (int64_t)strlen(listed + 3) + 1;
@@ -1720,12 +1806,12 @@ static void test_filter_files(void) {
     }
 }
 
-static const int64_t ONE_AUDIO[] = {1, 1, 0, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 1};
+static const int64_t ONE_AUDIO[] = {1, 1, 0, 0, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 1, 0};
 
 // A model for `arnndn` whose weights are all 0. `sizes`: inputs and outputs of each layer in the file. It
 // ends after `lines` lines.
 static int64_t with_file(const char *text, const char *path) {
-    static const int64_t cfg[] = {1, 1, 1, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0};
+    static const int64_t cfg[] = {1, 1, 1, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
     char names[600] = "in";
     snprintf(names + 3, sizeof(names) - 3, "%s", path);
     return graph(text, names, 3 + (int64_t)strlen(path) + 1, cfg);
@@ -1807,7 +1893,7 @@ static void write_model(const char *path, const int sizes[6][2], int lines) {
 }
 
 static int64_t with_model(const char *option, const char *path) {
-    static const int64_t cfg[] = {1, 1, 1, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 1};
+    static const int64_t cfg[] = {1, 1, 1, 0, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 1, 0};
     char text[1024];
     char listed[600] = "in";
     snprintf(listed + 3, sizeof(listed) - 3, "%s", path);
@@ -1832,7 +1918,7 @@ static void test_filter_model(void) {
         int64_t got = 0;
         for (int k = 0; k < 20; k++) {
             sound((int16_t *)pcm, k * 240, 240); // stereo there: 480 samples here
-            EQ(pion_ffmpeg_filter_audio(f, 0, pcm, sizeof(pcm), RATE, 1, PION_FFMPEG_UNKNOWN), 1);
+            EQ(pion_ffmpeg_filter_audio(f, 0, pcm, sizeof(pcm), 0, RATE, 1, PION_FFMPEG_UNKNOWN), 1);
             int64_t n;
             while ((n = pion_ffmpeg_filter_next(f, &out, info)) > 0) {
                 got += n;
@@ -1896,7 +1982,7 @@ static void test_filter_times(void) {
         EQ(pion_ffmpeg_filter_close(f), 0);
     }
     // One picture in 68 years: the times that follow on by themselves go far, too.
-    static const int64_t slow[] = {1, 1, 0, PION_FFMPEG_KIND_VIDEO, W, H, 1, INT32_MAX, 0, 0};
+    static const int64_t slow[] = {1, 1, 0, 0, PION_FFMPEG_KIND_VIDEO, W, H, 1, INT32_MAX, 0, 0, 0};
     int64_t f = graph("null", NAMES("in"), slow);
     CHECK(f > 0);
     int64_t last = 0;
@@ -4671,9 +4757,9 @@ static const int TRACK_CHANNELS[TRACKS] = {2, 1, 1};
 static int16_t level(int track) { return (int16_t)(1000 * (track + 1)); }
 
 static void make_tracks(const char *path, const char *names, int64_t names_len, int index_first) {
-    int64_t cfg[] = {1,     W, H, FPS, 1,     1000000, 1, index_first, 1, TRACKS, 0, 0, // a tag of the video
-                     48000, 2, 0, 2,   32000, 1,       0, 1,           // tags of each track
-                     44100, 1, 0, 0};
+    int64_t cfg[] = {1,     W, H, FPS, 1, 1000000, 1, index_first, 1, TRACKS, 0, 0, // a tag of the video
+                     48000, 2, 0, 2,   0,                                           // tags of each track
+                     32000, 1, 0, 1,   0, 44100,   1, 0,           0, 0};
     static uint8_t rgba[W * H * 4];
     static int16_t pcm[PER * 2];
     int64_t w = writer(path, names, names_len, cfg);
@@ -4797,7 +4883,7 @@ static void test_tracks(void) {
     free(data);
 
     // Streams that are not there, not of the kind, or listed twice.
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 2] = {0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 4, 0};
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 2] = {0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 4, 0};
 #define OPEN() pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg)
     EQ(OPEN(), PION_FFMPEG_E_NO_STREAM);
     cfg[PION_FFMPEG_RCFG_CELLS] = 0; // the pictures
@@ -4893,7 +4979,7 @@ static const int64_t ABOUT_CELLS[] = {3, 3, 0, 900000, 500000, 1000000, 1000000,
 
 // Two seconds of pictures, unless `sound`, and of silence, described as above.
 static int64_t described(const char *path, const char *names, int64_t names_len, int sound, const uint8_t *cover, int64_t len) {
-    int64_t cfg[] = {!sound, W, H, FPS, 1, 0, 1, 0, 0, 1, 0, 0, 48000, 2, 0, 0};
+    int64_t cfg[] = {!sound, W, H, FPS, 1, 0, 1, 0, 0, 1, 0, 0, 48000, 2, 0, 0, 0};
     int64_t w = pion_ffmpeg_writer_open(path, (int64_t)strlen(path), names, names_len, cfg, NAMES(ABOUT), ABOUT_CELLS, cover, len);
     if (w <= 0) {
         return w;
@@ -5729,6 +5815,7 @@ int main(void) {
     test_filter();
     test_filter_notes();
     test_transcode();
+    test_float_sound();
     test_filter_files();
     test_filter_listed();
     test_filter_model();

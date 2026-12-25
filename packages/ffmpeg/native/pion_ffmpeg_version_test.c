@@ -52,7 +52,8 @@ static void opens(void) {
     static const int64_t reader[PION_FFMPEG_RCFG_CELLS] = {1};
     static const int64_t writer[PION_FFMPEG_WCFG_CELLS] = {1, 64, 48, 25, 1};
     static const int64_t plain[PION_FFMPEG_MCFG_CELLS] = {0};
-    static const int64_t filter[] = {1, 1, 0, PION_FFMPEG_KIND_VIDEO, 64, 48, 25, 1, 0, 0};
+    static const int64_t filter[PION_FFMPEG_FCFG_CELLS + PION_FFMPEG_FIN_CELLS] = {
+        1, 1, 0, 0, PION_FFMPEG_KIND_VIDEO, 64, 48, 25, 1};
     char missing[] = "/no/such/directory/a.mkv";
     int64_t *keys = NULL;
     int64_t got[] = {

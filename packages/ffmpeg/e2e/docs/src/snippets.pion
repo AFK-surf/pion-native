@@ -266,6 +266,23 @@ pub fn missing(world : World, graph : String, video : ffmpeg::FilterInput, srt :
   Ok(())
 }
 
+/// Subtitles that are pictures.
+pub fn pictures() -> Result[Unit, ffmpeg::FfmpegError] {
+  let s = ffmpeg::SubtitleReader::open(ffmpeg::Source::File("film.mkv"))? // or a .sup, or the .idx of a DVD
+  let f = ffmpeg::Filter::open(
+    "[in][sub]overlay=eof_action=pass:format=gbrp",
+    [ffmpeg::video_input(1920, 1080, 24), ffmpeg::video_input(1920, 1080, 24, label="sub")],
+  )?
+  // Whenever `f.receive()` says `Needs(1)`:
+  match s.next()? {
+    Some(sub) => {
+      let _ = f.send_subtitle(sub, input=1)?
+    }
+    None => f.end(input=1)?
+  }
+  Ok(())
+}
+
 /// Changing packets.
 pub fn packets() -> Result[Unit, ffmpeg::FfmpegError] {
   // A file that says the wrong colours (here: it is HDR10), without its SEI messages

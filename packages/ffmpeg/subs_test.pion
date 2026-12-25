@@ -1,0 +1,180 @@
+// Tests of `src/subs.pion` on PGS subtitles written here byte by byte. Every format, damage, seeks and threads:
+// `native/pion_ffmpeg_subs_test.h`.
+
+// One set of PGS as a `.sup` file has it: at `ms`, a rectangle of one colour, `value` its Y, Cr, Cb and alpha; or none,
+// which clears the screen.
+fn pgs_set(out : Array[Int], ms : Int, rect : Option[(Int, Int, Int, Int)], value : Array[Int], forced : Bool) -> Unit {
+  let segment = fn(kind : Int, body : Array[Int]) -> Unit {
+    let t = ms * 90
+    for b in [80, 71, t / 16777216 % 256, t / 65536 % 256, t / 256 % 256, t % 256, 0, 0, 0, 0, kind] {
+      out.push(b)
+    }
+    out.push(body.length() / 256)
+    out.push(body.length() % 256)
+    for b in body {
+      out.push(b)
+    }
+  }
+  match rect {
+    None => {
+      segment(0x16, [0, W, 0, H, 0x10, 0, 0, 0, 0, 0, 0])
+      segment(0x17, [0])
+    }
+    Some((x, y, w, h)) => {
+      segment(0x16, [0, W, 0, H, 0x10, 0, 0, 0x80, 0, 0, 1, 0, 0, 0, if forced { 0x40 } else { 0 }, 0, x, 0, y])
+      segment(0x17, [1, 0, 0, x, 0, y, 0, w, 0, h])
+      segment(0x14, [0, 0, 1, value[0], value[1], value[2], value[3]])
+      let body = [0, 0, 0, 0xC0, 0, 0, 4 + h * 5, 0, w, 0, h]
+      for _ in 0..<h {
+        for b in [0, 0x80 + w, 1, 0, 0] {
+          body.push(b)
+        }
+      }
+      segment(0x15, body)
+    }
+  }
+  segment(0x80, [])
+}
+
+fn sup(sets : Array[Int]) -> Bytes {
+  let out = Bytes::new(sets.length())
+  for i in 0..<sets.length() {
+    out[i] = sets[i].to_byte()
+  }
+  out
+}
+
+// White at once, half transparent white right behind it, nothing from 600 ms on, and one that nothing ends.
+fn three() -> Bytes {
+  let sets : Array[Int] = []
+  pgs_set(sets, 0, Some((4, 2, 30, 6)), [235, 128, 128, 255], false)
+  pgs_set(sets, 200, Some((8, 30, 40, 10)), [235, 128, 128, 128], true)
+  pgs_set(sets, 600, None, [], false)
+  pgs_set(sets, 800, Some((10, 20, 20, 4)), [16, 128, 128, 255], false)
+  sup(sets)
+}
+
+fn next_of(r : SubtitleReader) -> BitmapSubtitle {
+  match ok_or_panic(r.next(), "next") {
+    Some(s) => s
+    None => panic("no subtitle left")
+  }
+}
+
+fn expect_sub(s : BitmapSubtitle, start_us : Int64, end_us : Option[Int64], x : Int, y : Int, alpha : Int, forced : Bool) -> Unit {
+  expect(s.start_us == start_us && s.end_us == end_us, "times of the one at \{start_us}: \{s.start_us}")
+  expect(s.width == W && s.height == H && s.rects.length() == 1, "canvas")
+  let r = s.rects[0]
+  expect(r.x == x && r.y == y && r.forced == forced, "place")
+  expect(r.rgba.length() == r.width * r.height * 4 && r.rgba[3].to_int() == alpha, "pixels")
+}
+
+test "pictures of subtitles, one by one" {
+  let r = ok_or_panic(SubtitleReader::open(Source::Data(three())), "open")
+  expect_sub(next_of(r), 0L, Some(200000L), 4, 2, 255, false)
+  expect_sub(next_of(r), 200000L, Some(600000L), 8, 30, 128, true)
+  expect_sub(next_of(r), 800000L, None, 10, 20, 255, false)
+  expect(ok_or_panic(r.next(), "the end").is_none(), "the end")
+  ok_or_panic(r.seek(300000L), "seek")
+  expect_sub(next_of(r), 200000L, Some(600000L), 8, 30, 128, true)
+  ok_or_panic(r.seek(700000L), "seek")
+  expect_sub(next_of(r), 800000L, None, 10, 20, 255, false)
+  ok_or_panic(r.close(), "close")
+  expect_err(r.next(), FfmpegError::BadHandle, "after close")
+  expect_err(r.seek(0L), FfmpegError::BadHandle, "after close")
+
+  // On HDR white is 203 cd/m2: 58 % of the signal in PQ, 75 % in HLG.
+  for of in [(Transfer::Pq, 148), (Transfer::Hlg, 191)] {
+    let (transfer, white) = of
+    let r = ok_or_panic(SubtitleReader::open(Source::Data(three()), transfer=transfer), "open for HDR")
+    expect(next_of(r).rects[0].rgba[0].to_int() == white, "white in HDR")
+    ok_or_panic(r.close(), "close")
+  }
+}
+
+test "what is no picture of a subtitle is refused" {
+  let text = "1\n00:00:01,000 --> 00:00:02,000\nhello\n".to_bytes()
+  expect_err(SubtitleReader::open(Source::Data(text)), FfmpegError::Other(NO_BITMAPS), "text")
+  expect_err(SubtitleReader::open(Source::Data(three()), stream=Some(1)), FfmpegError::NoStream, "no such stream")
+  expect_err(SubtitleReader::open(Source::Data(three()), stream=Some(-1)), FfmpegError::BadArg, "a negative stream")
+  expect_err(SubtitleReader::open(Source::File("/nowhere/a.sup")), FfmpegError::NotFound, "no file")
+  expect_err(read_subtitles(Source::Data(three())), FfmpegError::Other(NO_TEXT), "pictures as text")
+  // Cut in the middle of the last one: the others come, then an error.
+  let whole = three()
+  let r = ok_or_panic(SubtitleReader::open(Source::Data(whole.slice(0, whole.length() - 20))), "open")
+  let _ = next_of(r)
+  let _ = next_of(r)
+  expect_err(r.next(), FfmpegError::InvalidData, "cut off")
+  ok_or_panic(r.close(), "close")
+}
+
+test "subtitles burnt into a film" {
+  let dir = tmp_dir()
+  let film = dir + "/film.mkv"
+  let both = dir + "/both.mkv"
+  let alone = dir + "/alone.sup"
+  let video = VideoConfig::{ ..video_config(W, H, 10), encoder: "ffv1", pixel_format: "bgr0" }
+  let w = ok_or_panic(Writer::create(film, Some(video), None), "create")
+  for i in 0..<10 {
+    ok_or_panic(w.write_video(grey(i)), "write")
+  }
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  let data = three()
+  expect(unsafe { pion_ffmpeg_test_write(str_data_ptr(alone), bytes_data_ptr(data), data.length().to_int64()) } == 0, "write")
+  let _ = alone.length() + data.length()
+  let _ = ok_or_panic(remux(both, [clip(film)], tracks=[track(alone)]), "put into one file")
+
+  let r = ok_or_panic(Reader::open(both, read_options()), "open the film")
+  let s = ok_or_panic(SubtitleReader::open(Source::File(both)), "open its subtitles")
+  let f = ok_or_panic(
+    Filter::open("[in][sub]overlay=format=gbrp:eof_action=pass", [video_input(W, H, 10), video_input(W, H, 10, label="sub")]),
+    "filter",
+  )
+  let wrong = BitmapSubtitle::{ start_us: 0L, end_us: None, width: W, height: H, rects: [] }
+  expect_err(f.send_subtitle(wrong, input=1), FfmpegError::BadArg, "without a picture")
+  let short = SubtitleRect::{ x: 0, y: 0, width: 2, height: 2, forced: false, rgba: Bytes::new(15) }
+  expect_err(f.send_subtitle(BitmapSubtitle::{ ..wrong, rects: [short] }, input=1), FfmpegError::BadArg, "too few bytes")
+  let mut seen = 0
+  let mut open = true
+  while open {
+    match ok_or_panic(f.receive(), "receive") {
+      Out(Video(p)) => {
+        let i = (p.pts_us / 100000L).to_int()
+        let under = 20 + i * 6
+        let at = fn(x : Int, y : Int) -> Int { p.rgba[(y * W + x) * 4].to_int() }
+        let first = if i < 2 { 255 } else { under }
+        let second = if i >= 2 && i < 6 { (255 * 128 + under * 127 + 127) / 255 } else { under }
+        let third = if i >= 8 { 0 } else { under }
+        for place in [(4, 2, first), (33, 7, first), (34, 7, under), (3, 2, under), (8, 30, second), (47, 39, second), (10, 20, third)] {
+          let (x, y, want) = place
+          expect(at(x, y) >= want - 1 && at(x, y) <= want + 1, "picture \{i} at \{x}, \{y}: \{at(x, y)}, not \{want}")
+        }
+        seen = seen + 1
+      }
+      Out(Audio(_)) => panic("sound")
+      Needs(1) =>
+      match ok_or_panic(s.next(), "next") {
+        Some(sub) => {
+          let _ = ok_or_panic(f.send_subtitle(sub, input=1), "send_subtitle")
+        }
+        None => ok_or_panic(f.end(input=1), "end")
+      }
+      Needs(_) =>
+      match ok_or_panic(r.read_frame(), "read") {
+        Some(frame) => {
+          let _ = ok_or_panic(f.send(frame), "send")
+        }
+        None => ok_or_panic(f.end(), "end")
+      }
+      End => {
+        open = false
+      }
+    }
+  }
+  expect(seen == 10, "\{seen} pictures")
+  ok_or_panic(f.close(), "close")
+  ok_or_panic(s.close(), "close")
+  ok_or_panic(r.close(), "close")
+  clean(dir, ["film.mkv", "both.mkv", "alone.sup"])
+}

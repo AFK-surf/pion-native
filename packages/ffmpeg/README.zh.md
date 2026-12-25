@@ -30,6 +30,8 @@
 | 读写字幕文件 | `read_subtitles`、`write_subtitles` |
 | 把字幕放进视频，观众可以开关 | 现成的视频：`remux` 加一个 `Track`；正在写的新文件：`SubtitlesConfig` |
 | 把字幕或文字画在画面上 | `Filter` 的 `subtitles`、`drawtext` 滤镜 |
+| 把蓝光、DVD 的字幕（它们是图片）画到画面上 | `SubtitleReader`、`Filter::send_subtitle`，完整的程序见 [`examples/burn`](examples/burn/src/main.pion) |
+| 把图片字幕一条一条读出来，得到图片和时间 | `SubtitleReader` |
 | HDR：转成 SDR，或者保留 | 读：`ReadOptions.hdr`；写：`VideoConfig.transfer` 和 `VideoConfig.light` |
 | 用硬件编码、解码 | `VideoConfig.encoder`（例如 `h264_videotoolbox`）；`ReadOptions.hardware` |
 | 让文件大小接近指定的数 | 两遍编码：`Writer::measure` |
@@ -48,7 +50,7 @@
 
 - 采集：摄像头、麦克风、屏幕
 - 播放：用扬声器放出声音，在屏幕上显示画面（在做）
-- 图片形式的字幕（蓝光 PGS、DVD、DVB）画到画面上，读出藏在画面数据里的隐藏字幕（在做）；图片字幕现在能原样复制
+- 读出藏在画面数据里的隐藏字幕（在做）
 - 逐个数据包、逐帧的信息（在做）
 - 一边编码一边把数据交给程序，例如直接送给网页（在做）
 - 画面全程留在显卡上：解码、缩放、编码之间不拷回内存
@@ -447,7 +449,7 @@ for m in burnt.missing_text()? {
 ## 具体行为
 
 - **读（`Reader`）**：`Reader::open`（文件）或 `open_bytes`（会复制一份字节）解码最合适的一条视频流和一条声音流；也可以只要其中一种，或者用 `video_stream` 和 `audio_streams` 指定（声音最多 32 条）。指定的流不存在时返回 `NoStream`。各帧按文件里存放的顺序给出，时间从文件开头算起。`seek` 可以跳到任意时间，不限于关键帧：下一张就是那个时刻正在显示的画面。
-- **画面**是 RGBA，按视频流自己写明的颜色矩阵和数值范围换算；没写的话，高 720 像素及以上按 BT.709，以下按 BT.601。HDR（PQ 和 HLG 两种）默认转成 SDR，适合 sRGB 屏幕：约 100 cd/m2 以内亮度不变，HDR 的白色（203 cd/m2）落在最大亮度的 90%，更亮的部分压进剩下的 10%，SDR 没有的颜色会变淡。峰值亮度用文件里写的，没写就按 1,000 cd/m2。
+- **画面**是 RGBA，按视频流自己写明的颜色矩阵和数值范围换算；没写的话，高 720 像素及以上按 BT.709，以下按 BT.601。HDR（PQ 和 HLG 两种）默认转成 SDR，适合 sRGB 屏幕：约 100 cd/m² 以内亮度不变，HDR 的白色（203 cd/m²）落在最大亮度的 90%，更亮的部分压进剩下的 10%，SDR 没有的颜色会变淡。峰值亮度用文件里写的，没写就按 1,000 cd/m²。
   - 在 `ReadOptions` 里写 `hdr: ffmpeg::Hdr::Keep`，得到的是原样存储的颜色，和 0.5.0 之前的所有版本一样，适合自己做转换的程序。`StreamInfo.hdr` 说明源文件是不是 HDR。
   - 读 Dolby Vision 时不使用它自己的附加数据，所以 profile 5（它不带给其他播放器看的画面）颜色是错的；HDR10+ 当作 HDR10 读。
   - 这个转换在解码之外还要花时间（1920 x 1080 的一张，单核约 15 到 40 毫秒）。它在缩放之后进行，所以不需要大图时就要小一点的尺寸。
@@ -493,7 +495,7 @@ for m in burnt.missing_text()? {
   - 浏览器里没有这个功能。`Remuxer` 只接受文件。
 - **按需取数据（`Feed`）**：这时 FFmpeg 不连接任何人，所以向谁要数据只由你的程序决定。放在 `Feed` 里的播放列表会被拒绝，和从内存打开时一样：[`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 用同样的方式播放 HLS 和 DASH。总大小必须事先知道。`Reader::open_feed`、`read_frame` 和 `seek` 会等取数据的线程：绝不要在那个线程上调用它们，也不要在不能等待的线程上调用。如果那个线程没了或卡住了，等到 `timeout_ms`（默认 30 秒）内没有来任何需要的数据，它们就返回 `FEED_TIMEOUT`；只要来了一个需要的字节，就重新计时。调用 `Feed::fail` 之后，会立即返回 `FEED_FAILED`。这类失败绝不会被当成影片结束，而且这个 `Reader` 从此一直是失败状态。浏览器里没有这个功能。
 - **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3，写了 `input` 时还有没有文件头的裸数据）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
-- **没有的**：把图片形式的字幕（PGS、DVD、DVB）读成文字。它们可以原样复制。
+- **没有的**：把图片形式的字幕（PGS、DVD、DVB）读成文字，因为这里不认图片里的字。它们可以[画到画面上，也可以读成图片](#图片形式的字幕subtitlereader)，还可以原样复制。
 
 ### 不重新编码的复制（`Remuxer`、`remux`）
 
@@ -621,6 +623,39 @@ let w = ffmpeg::Writer::open("out/film.m3u8", hls)?
 - **每一段都算数**：有一段打不开、写不进去或者关不上（例如磁盘满了），下一次 `write_*` 或者 `finish` 就会报错。写完了却改不成正式名字的（`hls_flags=temp_file` 等会先写 `<名字>.tmp`）也一样，最迟由 `finish` 报告；播放列表每写一段都会再试一次。FFmpeg 自己的 `hls` 和 `dash` 会不作声地继续；写了它们的选项 `ignore_io_errors`，这里也一样。已经写好的段会留下。
 - 用 MPEG-TS 分段时，请用 H.264、HEVC 或 MPEG-2。`mpeg4` 要加 `hls_segment_type=fmp4`：FFmpeg 不会把它的头信息写进 `.ts` 文件，什么播放器都放不了。
 - 读播放列表时，如果缺了一段，FFmpeg 会跳过它继续，只在日志里写一行；一段都打不开才是错误。另外，它的 `dash` 读取器遇到带文件夹的相对路径时，找不到各段：请写完整路径。
+
+### 图片形式的字幕（`SubtitleReader`）
+
+蓝光（PGS）、DVD 和 DVB 电视里的字幕不是文字，而是一张张小图片，带着时间和位置。`SubtitleReader` 把它们一条一条读出来。很多播放器显示不了这种字幕，可以像下面这样先画到画面上：
+
+```pion
+let s = ffmpeg::SubtitleReader::open(ffmpeg::Source::File("film.mkv"))? // or a .sup, or the .idx of a DVD
+let f = ffmpeg::Filter::open(
+  "[in][sub]overlay=eof_action=pass:format=gbrp",
+  [ffmpeg::video_input(1920, 1080, 24), ffmpeg::video_input(1920, 1080, 24, label="sub")],
+)?
+// Whenever `f.receive()` says `Needs(1)`:
+match s.next()? {
+  Some(sub) => {
+    let _ = f.send_subtitle(sub, input=1)?
+  }
+  None => f.end(input=1)?
+}
+```
+
+[`examples/burn`](examples/burn/src/main.pion) 是完整的程序，带声音，能处理 HDR，也能处理和影片尺寸不同的字幕：`pionc run examples/burn -- in.mkv film.sup out.mp4`。
+
+- **得到什么**：`next` 给出从 `start_us` 到 `end_us` 显示的内容，可以同时有好几块图片。每块的 `rgba` 一行正好 `width * 4` 字节，颜色没有预先乘以透明度（alpha）。只有最后一条、而且后面没有东西让它消失时，`end_us` 才是 `None`。DVB 电视会写明一条字幕最多显示多久；FFmpeg 自己的编码器写的是 30 秒。
+- **位置**按一张 `width` × `height` 的画面来算。这个尺寸写在字幕里，不一定和视频一样大。有些 DVD 字幕没写尺寸，就用同一个文件里视频的尺寸；连视频也没有，返回 `Other(NO_CANVAS)`。
+- **选哪一条流**：不写 `stream` 时，选图片字幕里标为默认的那条；没有默认的，就选第一条。只有文字字幕时返回 `Other(NO_BITMAPS)`，完全没有字幕时返回 `NoStream`。
+- **时间**和 `Reader` 读同一个文件时给出的画面时间一致。文件里只有字幕时，时间照文件里写的给出，所以 `.sup` 和 `.idx` 能对上它们原来的影片。
+- **`seek`** 之后，`next` 先给出那一刻正在显示的字幕，开始时间是它真正的开始时间。为此会从 10 秒之前读起；如果从那里还看不出正在显示什么，就再往前退，每次退的距离加倍，最多退到文件开头。
+- **文件有损坏时**返回 `InvalidData`，哪怕 FFmpeg 自己只写一行日志就继续。再调用 `next`，会从坏掉的地方后面接着读。坏掉之前正在显示的那一条不会丢：它要等到结束时间确定，所以排在错误后面给出。
+- **HDR**：把影片 `StreamInfo` 里的 `transfer` 传进来，字幕的颜色就会从 BT.709 转到 BT.2020，并转成 PQ 或 HLG；白色按 BT.2408 定为 203 cd/m²。读影片时用 `Hdr::Keep` 和 `Rgba16`，并让 `overlay` 使用 `format=yuv444p10`，这样字幕以外的画面几乎不变，最多差 1024 级里的 1 级。FFmpeg 从 6.1 起才支持在那里用这个格式。更早的版本最好只能用 `yuv422p10`，整张画面上颜色分明的边缘最多会差 1024 级里的 9 级。
+- **`eof_action=pass`** 让影片在自己的最后一张画面结束。不写的话，如果有字幕在影片结束之后才开始或消失，`overlay` 会把最后一张画面再重复一次。
+- **和 `ffmpeg` 命令比较**：和 `ffmpeg -filter_complex overlay`（7.1）得到的画面相同，最多差 255 级里的 1 级，时间也相同。有三处例外：命令行会在第一张画面上漏掉从 0 秒开始的字幕；字幕正好在某张画面的时刻结束时，命令行可能让它在那张画面上多留一次；不写 `eof_action=pass` 时，命令行会在末尾多加一张画面。
+- **速度**：其他流直接跳过，不解码。在一台繁忙的 8 核 x86_64 Linux 机器上，文件已经在内存里，打开一个 1 GB（400 秒）的 Matroska 文件最多用了 12 毫秒，读完里面全部 134 条字幕用了 0.8 到 1.0 秒：文件要从头到尾读一遍。
+- **做不到的**：得不到文字，那需要另外的文字识别程序。蓝光有时要求只显示图片的一部分（很少见），FFmpeg 不会裁，所以会显示整张。一条 DVB 流里装着好几套字幕时，会一起给出，和 `ffmpeg` 一样。`.idx` 需要旁边有对应的 `.sub`，所以只能用 `File` 打开。`send_subtitle` 只去掉超出画面的部分；`ffmpeg` 会丢掉那一整块图片。
 
 ## 安全
 

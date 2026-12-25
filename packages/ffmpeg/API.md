@@ -11,7 +11,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
 
 - **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
-  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed)
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas)
 
 - **[The FFmpeg build](#the-ffmpeg-build)**
   - Types: [`LogLevel`](#loglevel)
@@ -49,6 +49,11 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
 
 - **[Changing packets while copying](#changing-packets-while-copying)**
   - Functions: [`has_bsf`](#has_bsf)
+
+- **[Subtitles that are pictures](#subtitles-that-are-pictures)**
+  - Types: [`BitmapSubtitle`](#bitmapsubtitle), [`SubtitleRect`](#subtitlerect), [`SubtitleReader`](#subtitlereader)
+  - `SubtitleReader`: [`open`](#subtitlereaderopen), [`open_feed`](#subtitlereaderopen_feed), [`next`](#subtitlereadernext), [`seek`](#subtitlereaderseek), [`close`](#subtitlereaderclose)
+  - `Filter`: [`send_subtitle`](#filtersend_subtitle)
 
 ## What the errors mean
 
@@ -409,6 +414,22 @@ pub let BSF_FAILED : Int = -10075
 ```
 
 The bitstream filter failed on a packet, left nothing of the stream, or gave times that no file can have.
+
+### `NO_BITMAPS`
+
+```pion
+pub let NO_BITMAPS : Int = -10015
+```
+
+Code in `FfmpegError::Other` for subtitles that are text (`read_subtitles` reads those).
+
+### `NO_CANVAS`
+
+```pion
+pub let NO_CANVAS : Int = -10016
+```
+
+Code in `FfmpegError::Other` when nothing in the input says how large the picture is that the places of subtitles belong to: neither they nor a video beside them.
 
 ## The FFmpeg build
 
@@ -1979,3 +2000,107 @@ pub fn has_bsf(name : String) -> Bool
 ```
 
 Whether `remux` can use the bitstream filter of that name: this FFmpeg build has it, and it is one of those allowed.
+
+## Subtitles that are pictures
+
+### `BitmapSubtitle`
+
+```pion
+pub struct BitmapSubtitle {
+  /// In microseconds, by the clock of the pictures of the same file.
+  pub start_us : Int64
+  /// `None`: the file does not say, and nothing comes after it.
+  pub end_us : Option[Int64]
+  /// The size of the picture that the places below belong to. It may be another one than the video has.
+  pub width : Int
+  pub height : Int
+  pub rects : Array[SubtitleRect]
+}
+```
+
+What is on the screen from `start_us` until `end_us`: one or more pictures at once.
+
+### `SubtitleRect`
+
+```pion
+pub struct SubtitleRect {
+  /// Its left upper corner. A damaged or careless file may place it partly outside.
+  pub x : Int
+  pub y : Int
+  pub width : Int
+  pub height : Int
+  /// To be shown also to those who turned subtitles off: a sign, or a language that the film itself translates.
+  pub forced : Bool
+  /// Red, green, blue and alpha, rows from the top, exactly `width * 4` bytes each. The colours are not multiplied
+  /// with alpha.
+  pub rgba : Bytes
+}
+```
+
+One picture of a subtitle.
+
+### `SubtitleReader`
+
+```pion
+pub val struct SubtitleReader
+```
+
+Reads subtitles that are pictures, one at a time: only one or two are ever in memory. Copies share one native reader.
+
+### `SubtitleReader::open`
+
+```pion
+pub fn SubtitleReader::open(
+  source : Source,
+  stream : Option[Int] = None,
+  transfer : Transfer = Transfer::Sdr,
+) -> Result[SubtitleReader, FfmpegError]
+```
+
+Opens the subtitles of a film or of a file of their own (`.sup`, `.idx` beside its `.sub`). `stream` is a `StreamInfo.index`; `None` is the default one of those that are pictures, or else the first. `NO_BITMAPS` when they are text, `NoStream` when there are none.
+
+`transfer` is what the pictures are to be drawn on. For a film with HDR give its `StreamInfo.transfer`: their white becomes as bright as white is there, 203 cd/m2, and their colours those of BT.2020; else they would glare.
+
+### `SubtitleReader::open_feed`
+
+```pion
+pub fn SubtitleReader::open_feed(
+  feed : Feed,
+  stream : Option[Int] = None,
+  transfer : Transfer = Transfer::Sdr,
+) -> Result[SubtitleReader, FfmpegError]
+```
+
+`open` on an input that the program fetches itself; see `Reader::open_feed`.
+
+### `SubtitleReader::next`
+
+```pion
+pub fn SubtitleReader::next(self : SubtitleReader) -> Result[Option[BitmapSubtitle], FfmpegError]
+```
+
+The next subtitle, or `None` when there are no more. It reads on until it knows when this one is over, which most files say only with the next one. A damaged one is `InvalidData`, and the next call goes on behind it.
+
+### `SubtitleReader::seek`
+
+```pion
+pub fn SubtitleReader::seek(self : SubtitleReader, pos_us : Int64) -> Result[Unit, FfmpegError]
+```
+
+Moves to `pos_us`: the next subtitle is the one that is on then, with the time it really began, or else the first one after it. To find it this reads from 10 seconds before, and from further back, twice as far each time, while nothing there says what is on.
+
+### `SubtitleReader::close`
+
+```pion
+pub fn SubtitleReader::close(self : SubtitleReader) -> Result[Unit, FfmpegError]
+```
+
+Closes the reader; later calls on any copy return `Err(BadHandle)`.
+
+### `Filter::send_subtitle`
+
+```pion
+pub fn Filter::send_subtitle(self : Filter, sub : BitmapSubtitle, input : Int = 0) -> Result[Bool, FfmpegError]
+```
+
+Gives a subtitle to an input of the graph, whose size has to be `sub.width` and `sub.height` (`video_input`). The graph gets a picture that is transparent but for the subtitle, and at its end one without anything, so that FFmpeg's `overlay` shows it exactly as long as it is on; with `eof_action=pass` the film also ends when it should. Send the next one whenever `receive` says that the graph needs this input, and `end` when there are no more. `false` as with `send`.

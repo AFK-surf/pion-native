@@ -8060,6 +8060,7 @@ static void test_local_only(void) {
 
 #include "pion_ffmpeg_bsf_test.h"
 #include "pion_ffmpeg_input_test.h"
+#include "pion_ffmpeg_subs_test.h"
 
 int main(void) {
 #if defined(_WIN32)
@@ -8143,6 +8144,7 @@ int main(void) {
         test_cues_in_step(slow);
     }
     test_cues_read();
+    test_bitmaps();
     test_gaps();
     test_sound_gaps();
     test_no_picture();
@@ -8167,7 +8169,7 @@ int main(void) {
                                        "about.mp4", "about.mkv",
                                        "about.mov", "about.m4a", "about.flac", "copied.mkv", "copied.mp4", "copied.m4a",
                                        "copied.flac", "c.srt", "c.vtt", "c.ass", "c.mkv", "c.mp4", "c.webm", "c.mov", "step.mkv",
-                                       "step.mp4", "pgs.mkv"};
+                                       "step.mp4", "pgs.mkv", "pic.mkv", "pic.sup", "pic.ts", "pic.sub", "pic.idx"};
     char path[512];
     for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
         unlink(at(path, made[i]));

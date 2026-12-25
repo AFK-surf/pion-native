@@ -29,9 +29,9 @@ and copy the libraries next to the program, into the directory that `rpaths` nam
 
 | | `full` | `slim` |
 | --- | --- | --- |
-| Decoders | all of FFmpeg's, and AV1 through dav1d | H.264, H.265, AV1, VP8, VP9, MPEG-2, MPEG-4, AAC, MP3, Opus, Vorbis, FLAC, ALAC, AC-3, PCM, common images |
-| Encoders without hardware | FFmpeg's own, VP8 / VP9 (libvpx), Opus (libopus), MP3 (LAME) | MPEG-4, MPEG-2, FFV1, AAC, MP2, FLAC, PCM, images |
-| Files | all | mp4, m4a, mov, 3gp, mkv, mka, webm, ts, mp3, aac, wav, flac, ogg, gif, avi, images |
+| Decoders | all of FFmpeg's, and AV1 through dav1d | H.264, H.265, AV1, VP8, VP9, MPEG-2, MPEG-4, AAC, MP3, Opus, Vorbis, FLAC, ALAC, AC-3, PCM, common images, raw pictures, subtitles as text and as pictures (PGS, DVD, DVB), closed captions |
+| Encoders without hardware | FFmpeg's own, VP8 / VP9 (libvpx), Opus (libopus), MP3 (LAME) | MPEG-4, MPEG-2, FFV1, raw pictures, AAC, MP2, FLAC, PCM, images, subtitles |
+| Files | all | mp4, m4a, mov, 3gp, mkv, mka, webm, ts, mp3, aac, wav, flac, ogg, gif, avi, images, subtitles (srt, ass, vtt, sup, idx), raw H.264, H.265, pictures and PCM; written only: DASH, segments |
 | Filters | all that LGPL allows | about 110 common ones |
 
 Neither can write text into pictures. `full-text` and `slim-text` can, and are the same otherwise; see [Text and subtitles](#text-and-subtitles).

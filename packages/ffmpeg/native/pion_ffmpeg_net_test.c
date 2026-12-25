@@ -419,6 +419,14 @@ static void test_reads(void) {
     CHECK(n == FRAMES / 2 || n == FRAMES / 2 + 1); // the sound starts a little earlier, and with it the clock
     EQ(end, 0);
     EQ(pion_ffmpeg_reader_close(r), 0);
+    // Not for subtitles that are pictures: what reads those does not watch over a connection.
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0};
+    pair_t p = pair("", "");
+    const char *film = url("http", "film.ts");
+    r = pion_ffmpeg_reader_open_url(film, (int64_t)strlen(film), p.text, p.len, 10000, 0, cfg);
+    OPEN(r);
+    EQ(pion_ffmpeg_reader_bitmaps(r, -1, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_close(r), 0);
 }
 
 static void refuse(int64_t got, int32_t code, const char *part) {

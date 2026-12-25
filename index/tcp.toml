@@ -1,5 +1,5 @@
 name = "tcp"
-version = "0.1.1"
+version = "0.1.2"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "tcp-v0.1.1"
+tag = "tcp-v0.1.2"
 subdir = "packages/tcp"

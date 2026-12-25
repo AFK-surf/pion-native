@@ -17,8 +17,9 @@ let io = aio::Fake::new().io()                                  // or a test wri
 | `Single` | the calling thread alone; nothing runs in the background |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
-**Linux only for now**; on macOS `Io::open` fails and only `Fake` works. A program cannot plug in an implementation of
-its own yet.
+**Linux only for now.** Elsewhere the package builds and `Io::open` answers `Unsupported`. On macOS and iOS `Fake`
+works, so tests run there; on Windows and Android it does not (`Fake::new` panics and says so). A program cannot plug
+in an implementation of its own yet.
 
 ## Direct calls and tasks
 
@@ -56,7 +57,8 @@ fn accept_loop(io : aio::Io, l : aio::Listener, g : Option[Scope]) -> aio::IoErr
 - `async(g, f)` may run `f` at once, before it returns, or side by side.
 - `concurrent(g, f)` runs `f` side by side with you, or answers `NoConcurrency`. Use it whenever `f` may wait for you.
 - `wait(future)` gives the result, `cancel(future)` asks the task to stop first. A cancel reaches the task as
-  `Err(Canceled)` from the next call that waits, once; the task then returns as usual.
+  `Err(Canceled)` from the next call that waits, once; the task then returns as usual. Only calls on the task's own `Io`
+  count.
 - `e.busy()`: the machine is short of something for now, wait a little and try again. Any other error of `accept` ends
   the listener. One client that fails must never end the service.
 - `blocking(f)` is for calls that block or need a deep stack (SQLite, FFmpeg), `check()` for long computations. Use
@@ -135,8 +137,11 @@ same code on every backend: one thread that waits for one thing gains nothing fr
 - `Io::connect` looks names up with the system's resolver, which nothing can cancel or limit. `Batch::connect` takes an
   address only.
 - With `direct=true` (past the page cache), positions, lengths and buffers have to be aligned to 512 bytes, else
-  `Invalid`. The buffers of a batch are; a `Bytes` of your own may not be.
+  `Invalid`. The buffers of a batch are, from 512 bytes up (whatever `buf_size` is); a `Bytes` of your own may not be.
 - A task that waits holds one `eventfd`, so count two descriptors for each connection that has a task.
+
+- When io_uring itself fails under a batch, `wait` gives what had finished, then that error every time: close the batch
+  and open another.
 
 ## Tests
 

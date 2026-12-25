@@ -100,15 +100,6 @@ static double hdr_shown(double light) {
     return HALF_WHITE + (1 - HALF_WHITE) * log(FFMIN(light, HDR_PEAK) / SDR_WHITE) / log(HDR_PEAK / SDR_WHITE);
 }
 
-// The light of sRGB, by which browsers go for BT.709 too when they change its primaries.
-static double srgb_light(double x) {
-    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
-}
-
-static double srgb_signal(double x) {
-    return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055;
-}
-
 // swscale's table for a film in PQ or HLG: from the signal, `size` steps for each of blue, green and red, to sRGB.
 static void fill_hdr_table(v3u16_t *lut, int size, const SwsColor *src) {
     tone_t t = {.transfer = src->trc, .primaries = src->prim, .peak = HDR_PEAK};
@@ -141,51 +132,15 @@ static void fill_hdr_table(v3u16_t *lut, int size, const SwsColor *src) {
         uint16_t out[3];
         for (int k = 0; k < 3; k++) {
             double x = av_clipd(y + keep * (shown[k] - y), 0, 1);
-            out[k] = (uint16_t)lround(65535 * srgb_signal(x));
+            out[k] = (uint16_t)lround(65535 * (x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055));
         }
         lut[i] = (v3u16_t){out[0], out[1], out[2]};
     }
 }
 
-// The same for a film that is not HDR, from the primaries of BT.2020, P3 or BT.601's Europe to those of BT.709.
-// swscale's own takes a second or two to make, since it looks for the nearest colour where BT.709 has none; here
-// each of the three is cut off, as browsers do. `TO_709` in card.js is the same for the graphics card.
-static int fill_wide_table(v3u16_t *lut, int size, const SwsColorMap *map) {
-    enum AVColorPrimaries from = map->src.prim;
-    enum AVColorTransferCharacteristic trc = map->src.trc;
-    int usual = trc == AVCOL_TRC_BT709 || trc == AVCOL_TRC_UNSPECIFIED || trc == AVCOL_TRC_SMPTE170M ||
-                trc == AVCOL_TRC_IEC61966_2_1 || trc == AVCOL_TRC_BT2020_10 || trc == AVCOL_TRC_BT2020_12;
-    if (map->dst.prim != AVCOL_PRI_BT709 || map->dst.trc != trc || !usual ||
-        (from != AVCOL_PRI_BT470BG && from != AVCOL_PRI_BT2020 && from != AVCOL_PRI_SMPTE431 && from != AVCOL_PRI_SMPTE432)) {
-        return 0;
-    }
-    static const float from_europe[9] = {1.044043f, -0.044043f, 0, 0, 1, 0, 0, 0.011793f, 0.988207f};
-    // Cinema's P3 differs in its white, which stays white.
-    tone_t t = {.transfer = trc, .primaries = from == AVCOL_PRI_BT2020 ? from : AVCOL_PRI_SMPTE432, .peak = SDR_WHITE};
-    fill_tone(&t); // for its matrix
-    const float *to_709 = from == AVCOL_PRI_BT470BG ? from_europe : t.to_709;
-    double c[3];
-    for (int blue = 0; blue < size; blue++) {
-        c[2] = srgb_light((double)blue / (size - 1));
-        for (int green = 0; green < size; green++) {
-            c[1] = srgb_light((double)green / (size - 1));
-            for (int red = 0; red < size; red++, lut++) {
-                c[0] = srgb_light((double)red / (size - 1));
-                uint16_t out[3];
-                for (int k = 0; k < 3; k++) {
-                    const float *m = to_709 + 3 * k;
-                    out[k] = (uint16_t)lround(65535 * srgb_signal(av_clipd(m[0] * c[0] + m[1] * c[1] + m[2] * c[2], 0, 1)));
-                }
-                *lut = (v3u16_t){out[0], out[1], out[2]};
-            }
-        }
-    }
-    return 1;
-}
-
 // The table with which swscale turns HDR into plain colours takes far longer to make than a picture, and it makes
 // one for each graph, so for each picture that is shown. The linker has it ask here (`--wrap`), where the last one
-// is kept, and where most films get one of the tables above. There is one thread, so no lock.
+// is kept, and where HDR gets the table above. There is one thread, so no lock.
 int __real_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsColorMap *map);
 int __wrap_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsColorMap *map);
 
@@ -201,7 +156,7 @@ int __wrap_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsCol
     int rc = 0;
     if (map->src.trc == AVCOL_TRC_SMPTE2084 || map->src.trc == AVCOL_TRC_ARIB_STD_B67) {
         fill_hdr_table(lut, size, &map->src);
-    } else if (!fill_wide_table(lut, size, map)) {
+    } else {
         rc = __real_ff_sws_color_map_generate_static(lut, size, map);
     }
     if (rc >= 0) {
@@ -437,6 +392,7 @@ typedef struct job {
     SwrContext *to_first;       // while the sound of the input is another than at first
     int64_t next_number;        // smallest frame number the muxer still takes
     int64_t position_us;
+    struct tint *tint;          // for the primaries of the last file that has others than BT.709's
     copied_t copy;
     int failed;
     int finished;
@@ -489,6 +445,8 @@ static void smart_free(smart_audio_t *sa) {
     sa->cap_tail_pcm = 0;
 }
 
+static void tint_free(struct tint **t);
+
 static void job_free(job_t *j) {
     if (j == NULL) {
         return;
@@ -506,6 +464,7 @@ static void job_free(job_t *j) {
     av_frame_free(&j->first_sound);
     av_frame_free(&j->other_sound);
     swr_free(&j->to_first);
+    tint_free(&j->tint);
     for (int i = 0; i < j->copy.n_undated; i++) {
         av_packet_free(&j->copy.undated[i]);
     }
@@ -826,6 +785,276 @@ static int to_matrix(AVFrame *f, enum AVColorSpace to) {
     return rc < 0 ? rc : 0;
 }
 
+// Four numbers at once, in a form that GCC and clang turn into whatever the target has.
+typedef float four_t __attribute__((vector_size(16)));
+typedef int32_t which_t __attribute__((vector_size(16)));
+
+static inline four_t four(float x) {
+    return (four_t){x, x, x, x};
+}
+
+static inline four_t either(which_t is, four_t a, four_t b) {
+    return (four_t)((is & (which_t)a) | (~is & (which_t)b));
+}
+
+static inline four_t within(four_t x) {
+    x = either(x > four(0), x, four(0));
+    return either(x < four(1), x, four(1));
+}
+
+static inline four_t root_of(four_t x) {
+    return (four_t){sqrtf(x[0]), sqrtf(x[1]), sqrtf(x[2]), sqrtf(x[3])};
+}
+
+// The curve of sRGB both ways, by which browsers go for BT.709 too when they change its primaries. Neither is a tenth of a
+// step of 8 bits off.
+static inline four_t to_light(four_t x) {
+    x = within(x);
+    const four_t power = 0.0010104583f + x * (0.030155769f + x * (0.53885066f + x * (0.61140634f + x * (-0.24118758f + x * 0.059785305f))));
+    return either(x <= four(0.04045f), x * (1 / 12.92f), power);
+}
+
+static inline four_t to_signal(four_t x) {
+    x = within(x);
+    const four_t root = root_of(root_of(x));
+    const four_t power = -0.06461096f + root * (0.1961322f + root * (1.122689f + root * (-0.3355079f + root * 0.08133164f)));
+    return either(x <= four(0.0031308f), 12.92f * x, power);
+}
+
+// How a picture gets from the primaries of P3, BT.2020 or BT.601's Europe to BT.709, its matrix too. Worked out for each
+// pixel (`tinted`) that takes longer than all the rest of an export. But what is added to a colour hardly differs from that
+// of the next. So it is kept for the corners of cubes, of eight steps of U, V and Y each, and what lies between is mixed. Where
+// that would be off by more than `TINT_OFF`, as where BT.709 has no colour and it is cut off, it is worked out after all.
+#define TINT_OFF 0.6f
+#define TINT_CUBES (32 * 32 * 32)
+typedef int16_t eight_t __attribute__((vector_size(16)));
+enum { CUBE_NEW, CUBE_MIXED, CUBE_EXACT }; // new: not looked at yet, as most never are
+typedef struct tint {
+    enum AVColorPrimaries primaries;
+    enum AVColorSpace matrix;
+    float light[9];                        // from red, green and blue in their light to those of BT.709
+    float red_v, green_u, green_v, blue_u; // the matrix
+    uint8_t kind[TINT_CUBES];              // of each cube: 1024 * U + 32 * V + Y, each in eighths
+    // In eighths of a step for each corner of U and V: added to Y, U and V (and nothing) at the lower end of Y, and at the upper.
+    eight_t added[TINT_CUBES][4];
+    eight_t weights[64][4]; // of the corners, by the last three bits of U and V; 64 together
+    int16_t *rows;          // see `tint_rows`
+    unsigned room;
+} tint_t;
+
+static void tint_free(tint_t **t) {
+    if (*t != NULL) {
+        av_free((*t)->rows);
+        av_freep(t);
+    }
+}
+
+// Four pixels, as Y, U and V in steps of 8 bits: what they are in BT.709.
+static inline void tinted(const tint_t *t, four_t y, four_t u, four_t v, four_t out[3]) {
+    const float *m = t->light;
+    y = (y - 16) * (1 / 219.f);
+    u = (u - 128) * (1 / 224.f);
+    v = (v - 128) * (1 / 224.f);
+    const four_t r = to_light(y + t->red_v * v), g = to_light(y + t->green_u * u + t->green_v * v), b = to_light(y + t->blue_u * u);
+    const four_t red = to_signal(m[0] * r + m[1] * g + m[2] * b);
+    const four_t green = to_signal(m[3] * r + m[4] * g + m[5] * b);
+    const four_t blue = to_signal(m[6] * r + m[7] * g + m[8] * b);
+    y = 0.2126f * red + 0.7152f * green + 0.0722f * blue;
+    out[0] = 16 + 219 * y;
+    out[1] = 128 + (224 / 1.8556f) * (blue - y);
+    out[2] = 128 + (224 / 1.5748f) * (red - y);
+}
+
+// What is added for that U and V, in 512ths, at both ends of Y as in `added`.
+static inline eight_t mixed(const tint_t *t, int cube, int within_uv) {
+    const eight_t *at = t->added[cube], *by = t->weights[within_uv];
+    return at[0] * by[0] + at[1] * by[1] + at[2] * by[2] + at[3] * by[3];
+}
+
+// Works out the corners of a cube, and whether what lies between them is good enough at twelve points in it. The limits are
+// those of 16 bits, here and in `tint_rows`.
+static int fill_cube(tint_t *t, int cube) {
+    const float u = (float)(8 * (cube >> 10)), v = (float)(8 * (cube >> 5 & 31)), y = (float)(8 * (cube & 31));
+    const four_t us = {u, u, u + 8, u + 8}, vs = {v, v + 8, v, v + 8};
+    four_t one[3];
+    t->kind[cube] = CUBE_EXACT;
+    for (int end = 0; end < 2; end++) {
+        tinted(t, four(y + (float)(8 * end)), us, vs, one);
+        for (int i = 0; i < 4; i++) {
+            const float more[4] = {one[0][i] - y - (float)(8 * end), one[1][i] - us[i], one[2][i] - vs[i], 0};
+            if (fabsf(more[0]) > 40 || fabsf(more[1]) > 63 || fabsf(more[2]) > 63) {
+                return CUBE_EXACT;
+            }
+            for (int n = 0; n < 4; n++) {
+                t->added[cube][i][4 * end + n] = (int16_t)lrintf(8 * more[n]);
+            }
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        if (abs(t->added[cube][i][4] - t->added[cube][i][0]) > 120) {
+            return CUBE_EXACT;
+        }
+    }
+    static const int US[4] = {2, 6, 2, 6}, VS[4] = {2, 2, 6, 6}, YS[3] = {1, 4, 7};
+    for (int k = 0; k < 3; k++) {
+        tinted(t, four(y + (float)YS[k]), (four_t){2, 6, 2, 6} + u, (four_t){2, 2, 6, 6} + v, one);
+        for (int i = 0; i < 4; i++) {
+            const eight_t more = mixed(t, cube, 8 * US[i] + VS[i]);
+            const float from[3] = {y + (float)YS[k], u + (float)US[i], v + (float)VS[i]};
+            for (int n = 0; n < 3; n++) {
+                const float got = from[n] + (float)(more[n] * (8 - YS[k]) + more[n + 4] * YS[k]) / 4096;
+                if (fabsf(got - one[n][i]) > TINT_OFF) {
+                    return CUBE_EXACT;
+                }
+            }
+        }
+    }
+    return t->kind[cube] = CUBE_MIXED;
+}
+
+// `out` is `kept` as well, for the pictures that follow. `out` NULL and no error: nothing is to be changed.
+static int tint_for(tint_t **kept, enum AVColorPrimaries primaries, enum AVColorSpace matrix, int width, tint_t **out) {
+    // The same numbers as in `TO_709` of `src/card.js`.
+    static const float p3[9] = {1.22494f, -0.22494f, 0, -0.042057f, 1.042057f, 0, -0.019638f, -0.078636f, 1.098274f};
+    static const float bt2020[9] = {1.660491f, -0.587641f, -0.07285f, -0.12455f, 1.1329f, -0.008349f, -0.018151f, -0.100579f, 1.11873f};
+    static const float europe[9] = {1.044043f, -0.044043f, 0, 0, 1, 0, 0, 0.011793f, 0.988207f};
+    const float *light = primaries == AVCOL_PRI_SMPTE431 || primaries == AVCOL_PRI_SMPTE432 ? p3
+                         : primaries == AVCOL_PRI_BT2020                                    ? bt2020
+                         : primaries == AVCOL_PRI_BT470BG                                   ? europe
+                                                                                            : NULL;
+    const AVLumaCoefficients *from = is_matrix(matrix) ? av_csp_luma_coeffs_from_avcsp(matrix) : NULL;
+    *out = NULL;
+    if (light == NULL || from == NULL) {
+        return 0;
+    }
+    if (*kept == NULL) {
+        if ((*kept = av_mallocz(sizeof(**kept))) == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        for (int i = 0; i < 64; i++) {
+            const int u = i >> 3, v = i & 7, of[4] = {(8 - u) * (8 - v), (8 - u) * v, u * (8 - v), u * v};
+            for (int n = 0; n < 4 * 8; n++) {
+                (*kept)->weights[i][n / 8][n % 8] = (int16_t)of[n / 8];
+            }
+        }
+    }
+    tint_t *t = *kept;
+    av_fast_malloc(&t->rows, &t->room, 10 * (size_t)width * sizeof(*t->rows));
+    if (t->rows == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    *out = t;
+    if (t->primaries == primaries && t->matrix == matrix) {
+        return 0; // never so for one that is new: no picture has primaries of number 0
+    }
+    const float kr = (float)av_q2d(from->cr), kg = (float)av_q2d(from->cg), kb = (float)av_q2d(from->cb);
+    t->primaries = primaries;
+    t->matrix = matrix;
+    memcpy(t->light, light, sizeof(t->light));
+    t->red_v = 2 * (1 - kr);
+    t->blue_u = 2 * (1 - kb);
+    t->green_u = -kb * t->blue_u / kg;
+    t->green_v = -kr * t->red_v / kg;
+    memset(t->kind, CUBE_NEW, sizeof(t->kind));
+    return 0;
+}
+
+// One of two rows that share their colours: what is added at the lower end of the cube, and the rest by how far up Y is.
+static void tint_light(uint8_t *restrict row, const int16_t *restrict sum, const int16_t *restrict low, const int16_t *restrict high, int cw) {
+    for (int x = 0; x < cw; x++) {
+        const int16_t base = (int16_t)(((low[x] + 4) >> 3) * 8 + 256), slope = (int16_t)((high[x] - low[x] + 4) >> 3), from = (int16_t)((sum[x] >> 5) * 8);
+        const int16_t left = (int16_t)(row[2 * x] - from), right = (int16_t)(row[2 * x + 1] - from);
+        row[2 * x] = (uint8_t)(row[2 * x] + ((int16_t)(base + slope * left) >> 9));
+        row[2 * x + 1] = (uint8_t)(row[2 * x + 1] + ((int16_t)(base + slope * right) >> 9));
+    }
+}
+
+static void tint_colour(uint8_t *restrict row, const int16_t *restrict sum, const int16_t *restrict low, const int16_t *restrict high, int cw) {
+    for (int x = 0; x < cw; x++) {
+        row[x] = (uint8_t)(row[x] + ((low[x] * 32 + (high[x] - low[x]) * (sum[x] & 31) + 8192) >> 14));
+    }
+}
+
+// Two rows, `y` and `below`, and the `cw` colours that they share. All that can be is done for many at once, by the compiler.
+static void tint_rows(tint_t *t, uint8_t *restrict y, uint8_t *restrict below, uint8_t *restrict pu, uint8_t *restrict pv, int cw) {
+    int16_t *restrict sum = t->rows, *restrict is_far = sum + cw, *restrict cube = is_far + cw, *restrict within_uv = cube + cw;
+    int16_t *restrict low = within_uv + cw, *restrict high = low + cw;                                      // of Y
+    int16_t *restrict low_u = high + cw, *restrict high_u = low_u + cw, *restrict low_v = high_u + cw, *restrict high_v = low_v + cw;
+    for (int x = 0; x < cw; x++) {
+        const int16_t a = y[2 * x], b = y[2 * x + 1], c = below[2 * x], d = below[2 * x + 1];
+        const int16_t least = FFMIN(FFMIN(a, b), FFMIN(c, d)), most = FFMAX(FFMAX(a, b), FFMAX(c, d));
+        sum[x] = (int16_t)(a + b + c + d);
+        // Some beyond the cube by more than half a one, where the straight line no longer goes for them.
+        const int16_t from = (int16_t)((sum[x] >> 5) * 8);
+        is_far[x] = least < from - 4 || most >= from + 12;
+    }
+    for (int x = 0; x < cw; x++) {
+        cube[x] = (int16_t)((pu[x] >> 3) << 10 | (pv[x] >> 3) << 5 | sum[x] >> 5);
+        within_uv[x] = (int16_t)((pu[x] & 7) << 3 | (pv[x] & 7));
+    }
+    for (int x = 0; x < cw; x++) {
+        int kind = t->kind[cube[x]];
+        if (kind == CUBE_NEW) {
+            kind = fill_cube(t, cube[x]);
+        }
+        is_far[x] |= kind == CUBE_EXACT;
+        const eight_t more = is_far[x] ? (eight_t){0} : mixed(t, cube[x], within_uv[x]);
+        low[x] = more[0];
+        low_u[x] = more[1];
+        low_v[x] = more[2];
+        high[x] = more[4];
+        high_u[x] = more[5];
+        high_v[x] = more[6];
+    }
+    tint_light(y, sum, low, high, cw);
+    tint_light(below, sum, low, high, cw);
+    tint_colour(pu, sum, low_u, high_u, cw);
+    tint_colour(pv, sum, low_v, high_v, cw);
+    uint64_t last = UINT64_MAX; // the same again needs no work: black bars, or all that is of one colour
+    uint8_t made[6] = {0};
+    for (int x = 0; x < cw; x++) {
+        if (!is_far[x]) {
+            continue;
+        }
+        uint8_t *upper = y + 2 * x, *lower = below + 2 * x; // as they were: nothing was added to them
+        const uint64_t now = upper[0] | upper[1] << 8 | lower[0] << 16 | (uint64_t)lower[1] << 24 | (uint64_t)pu[x] << 32 | (uint64_t)pv[x] << 40;
+        if (now != last) {
+            four_t one[3];
+            tinted(t, (four_t){upper[0], upper[1], lower[0], lower[1]}, four(pu[x]), four(pv[x]), one);
+            for (int i = 0; i < 4; i++) {
+                made[i] = (uint8_t)(int)(one[0][i] + 0.5f);
+            }
+            for (int i = 1; i < 3; i++) {
+                made[3 + i] = (uint8_t)(int)((one[i][0] + one[i][1] + one[i][2] + one[i][3]) / 4 + 0.5f);
+            }
+            last = now;
+        }
+        memcpy(upper, made, 2);
+        memcpy(lower, made + 2, 2);
+        pu[x] = made[4];
+        pv[x] = made[5];
+    }
+}
+
+// Turns yuv420p in studio range into BT.709, primaries and matrix, as browsers do it: what that has no colour for is cut off.
+static int to_primaries(job_t *j, AVFrame *f) {
+    if (f->format != AV_PIX_FMT_YUV420P || f->color_range != AVCOL_RANGE_MPEG || (f->width | f->height) % 2 != 0) {
+        return 0;
+    }
+    tint_t *t;
+    int rc = tint_for(&j->tint, f->color_primaries, f->colorspace, f->width / 2, &t);
+    if (rc < 0 || t == NULL || (rc = av_frame_make_writable(f)) < 0) {
+        return rc;
+    }
+    for (int y = 0; y < f->height / 2; y++) {
+        uint8_t *upper = f->data[0] + 2 * y * f->linesize[0];
+        tint_rows(t, upper, upper + f->linesize[0], f->data[1] + y * f->linesize[1], f->data[2] + y * f->linesize[2], f->width / 2);
+    }
+    f->colorspace = AVCOL_SPC_BT709;
+    f->color_primaries = AVCOL_PRI_BT709;
+    return 0;
+}
+
 // Gives a picture of the part, with its time in the output, to the filters that see all of it.
 static int feed_video(job_t *j, AVFrame *f) {
     f->time_base = US;
@@ -912,7 +1141,10 @@ static int colour_video(job_t *j, AVFrame *f) {
     if (j->joined && is_yuv(f->format) && !is_matrix(f->colorspace)) {
         f->colorspace = AVCOL_SPC_SMPTE170M; // swscale made it of RGB, always by this one, and does not say so
     }
-    int rc = j->joined ? to_matrix(f, AVCOL_SPC_BT709) : 0;
+    int rc = j->joined ? to_primaries(j, f) : 0;
+    if (rc >= 0 && j->joined) {
+        rc = to_matrix(f, AVCOL_SPC_BT709);
+    }
     return rc < 0 ? rc : through(j, &j->part_colours, f, feed_video);
 }
 

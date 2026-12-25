@@ -3192,26 +3192,110 @@ test('1920x1080 and HEVC keep their size, their pictures and the order of these'
   }
 });
 
-test('an export takes no longer because of the matrix or the range that the file names', async () => {
+test('an export at half the rate of the file copies no picture that is left out', async () => {
+  await browserFile();
+  const { copied, by } = await page.run(async () => {
+    const engine = faulty();
+    const canvas = { width: 640, height: 360 };
+    const { file } = await (await engine.open(await bytes('h264.mp4'))).export({ parts: [{ startUs: 0, endUs: 2e6 }], canvas: { ...canvas, fps: 60 } });
+    const before = (await engine.counts('exporter')).copied;
+    const media = await engine.open(file);
+    const { decodedBy } = await media.export({ canvas: { ...canvas, fps: 30 } });
+    const { copied } = await engine.counts('exporter');
+    engine.close();
+    return { copied: copied - before, by: decodedBy };
+  });
+  assert.ok(by === 'browser' && copied >= 59 && copied <= 62, `${by}, ${copied} copied`);
+});
+
+// Each picture has its number in eight bars, black or white, the lowest bit first.
+let counted;
+const countedFiles = () => (counted ??= (async () => {
+  for (const [rate, seconds] of [['30', 1], ['60', 1], ['60000/1001', 1.5], ['120', 1]]) {
+    const name = `counted-${parseInt(rate) > 120 ? 'ntsc' : rate}`;
+    await ffmpeg('-f', 'lavfi', '-i', `nullsrc=s=320x180:r=${rate}:d=${seconds},geq=lum='if(mod(floor(N/pow(2,floor(X/40))),2),235,16)':cb=128:cr=128`, '-c:v', 'mpeg4', '-q:v', '2', join(dir, `${name}-mpeg4.mp4`));
+    await exported(`${name}-mpeg4.mp4`, `${name}.mp4`, {});
+  }
+  await ffmpeg('-i', join(dir, 'counted-60.mp4'), '-c', 'copy', join(dir, 'counted-60.mkv')); // its times are whole milliseconds
+})());
+
+for (const by of ['browser', 'ffmpeg']) {
+  test(`a lower frame rate leaves out the same number of pictures each time, by ${by}`, async () => {
+    await countedFiles();
+    const half = { canvas: { width: 320, height: 180, fps: 30 } };
+    const cases = [
+      ['counted-60.mp4', half, range(0, 30).map((i) => 2 * i)],
+      ['counted-60.mkv', half, range(0, 30).map((i) => 2 * i)],
+      ['counted-ntsc.mp4', { canvas: { ...half.canvas, fps: 30000 / 1001 } }, range(0, 45).map((i) => 2 * i)],
+      ['counted-120.mp4', half, range(0, 30).map((i) => 4 * i + 1)],
+      // Cut at pictures of an odd number, and joined.
+      ['counted-60.mp4', { ...half, parts: [[1, 21], [25, 45]].map(([from, until]) => ({ startUs: (from * S) / 60, endUs: (until * S) / 60 })) }, [...range(0, 10).map((i) => 2 * i + 1), ...range(0, 10).map((i) => 2 * i + 25)]],
+      ['counted-30.mp4', { parts: [{ startUs: S / 30, endUs: (21 * S) / 30, speed: 2 }] }, range(0, 10).map((i) => 2 * i + 1)],
+      ['counted-30.mp4', half, range(0, 30)],
+      ['counted-30.mp4', { ...half, parts: [{ startUs: (7 * S) / 30, endUs: (20 * S) / 30 }] }, range(7, 20)],
+    ];
+    for (const [i, [name, edit, due]] of cases.entries()) {
+      const { data, decodedBy, stills, played } = await runWithCard(async (name, edit, count, prefer) => {
+        const engine = new Engine({ prefer });
+        const media = await engine.open(await bytes(name));
+        const canvas = new OffscreenCanvas(8, 1).getContext('2d', { willReadFrequently: true });
+        const number = (picture) => {
+          canvas.drawImage(picture, 0, 0, 8, 1);
+          picture.close();
+          return canvas.getImageData(0, 0, 8, 1).data.reduce((sum, v, at) => sum + (at % 4 === 0 && v > 127 ? 2 ** (at / 4) : 0), 0);
+        };
+        const { file, decodedBy, lengthUs } = await media.export(edit);
+        const [stills, played] = [[], []];
+        for (let i = 0; i < count; i++) stills.push(number(await media.frame(((i + 0.5) * lengthUs) / count, { edit })));
+        await media.play(edit, { onPicture: (picture, us) => played.push([Math.floor((us * count) / lengthUs + 0.01), number(picture)]) }).done;
+        const data = await base64(file);
+        engine.close();
+        return { data, decodedBy, stills, played };
+      }, name, edit, due.length, by === 'ffmpeg' ? { decode: 'ffmpeg', encode: 'ffmpeg' } : { encode: 'ffmpeg' });
+      const path = join(dir, `counted-out-${by}-${i}.mp4`);
+      await writeFile(path, Buffer.from(data, 'base64'));
+      const { stdout } = await ffmpeg('-i', path, '-vf', 'scale=8:1:flags=area,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-');
+      const numbers = range(0, stdout.length / 8).map((i) => range(0, 8).reduce((sum, bit) => sum + (stdout[8 * i + bit] > 127 ? 2 ** bit : 0), 0));
+      const what = `${name} ${JSON.stringify(edit)}`;
+      assert.equal(decodedBy, by);
+      assert.deepEqual(numbers, due, what);
+      assert.deepEqual(stills, due, `${what}, each by itself`);
+      assert.ok(played.length > 3, `${what}: ${played.length} played`);
+      for (const [at, number] of played) assert.equal(number, due[at], `${what}: frame ${at} as it is played`);
+    }
+  });
+}
+
+test('an export takes little longer because of the colours that the file names', async () => {
   await fullHdFile();
-  const named = { plain: [1, 0], sd: [5, 0], sdFull: [5, 1], full: [1, 1] };
-  await Promise.all(Object.entries(named).map(([name, [matrix, full]]) => ffmpeg('-i', join(dir, 'full-hd.mp4'), '-c', 'copy',
-    '-bsf:v', `h264_metadata=matrix_coefficients=${matrix}:video_full_range_flag=${full}`,
-    '-colorspace', matrix === 5 ? 'bt470bg' : 'bt709', '-color_range', full ? 'pc' : 'tv', join(dir, `speed-${name}.mp4`))));
+  // As a camera sees it: colours that hardly change, with some grain. Flat fields would hide how long the primaries take.
+  await ffmpeg('-f', 'lavfi', '-i', 'gradients=s=1920x1080:r=30:d=0.5:c0=0x7a5a48:c1=0x4a6a88:c2=0x6a8a5a:c3=0xc8b8a0:nb_colors=4:seed=7:type=radial,format=yuv420p,noise=alls=4:allf=t',
+    '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'soft-mpeg4.mp4'));
+  await exported('soft-mpeg4.mp4', 'soft.mp4', {}, { videoBitRate: 2e7 });
+  const joined = { canvas: { width: 1920, height: 1080, fps: 30 } }; // where primaries are changed
+  const named = {
+    plain: ['full-hd', 1, 0], sd: ['full-hd', 5, 0], sdFull: ['full-hd', 5, 1], full: ['full-hd', 1, 1],
+    soft: ['soft', 1, 0, 1, joined], p3: ['soft', 1, 0, 12, joined],
+  };
+  await Promise.all(Object.entries(named).map(([name, [file, matrix, full, primaries = 1]]) => ffmpeg('-i', join(dir, `${file}.mp4`), '-c', 'copy',
+    '-bsf:v', `h264_metadata=colour_primaries=${primaries}:matrix_coefficients=${matrix}:video_full_range_flag=${full}`,
+    '-colorspace', matrix === 5 ? 'bt470bg' : 'bt709', '-color_primaries', `${primaries}`, '-color_range', full ? 'pc' : 'tv', join(dir, `speed-${name}.mp4`))));
   // Each at its best of three, in turns, since the machine does other work too.
   const best = {};
-  for (let i = 0; i < 3; i++) for (const name of Object.keys(named)) {
-    const ms = await page.run(async (name) => {
+  for (let i = 0; i < 3; i++) for (const [name, [, , , , edit = {}]] of Object.entries(named)) {
+    const ms = await page.run(async (name, edit) => {
       const engine = faulty({});
       const media = await engine.open(await bytes(name));
-      const { decodedBy } = await media.export({});
+      const { decodedBy } = await media.export(edit);
       const { ffmpegMs } = await engine.counts('exporter');
       engine.close();
       return decodedBy === 'browser' ? ffmpegMs : NaN;
-    }, `speed-${name}.mp4`);
+    }, `speed-${name}.mp4`, edit);
     best[name] = Math.min(best[name] ?? Infinity, ms);
   }
-  for (const name of ['sd', 'sdFull', 'full']) assert.ok(best[name] < 4 * best.plain, `${JSON.stringify(best)} ms in FFmpeg`);
+  const what = `${JSON.stringify(best)} ms in FFmpeg`;
+  for (const name of ['sd', 'sdFull', 'full']) assert.ok(best[name] < 4 * best.plain, what);
+  assert.ok(best.p3 < 9 * best.soft, what);
 });
 
 // Files that have nothing in common: size, shape, rate, codec, colours, and sound or none.
@@ -3583,6 +3667,23 @@ test('the graphics card changes the primaries of joined files as FFmpeg does', a
       assert.ok(mean < 1 && Math.max(...off) <= most, `${name}, ${a} and ${b}: ${mean.toFixed(2)} off, at most ${Math.max(...off)}`);
     }
   }
+});
+
+test('strong colours side by side stay apart when the primaries change', async () => {
+  // Three rows of fields, in each of which only V, U or the light goes on from one to the next.
+  const at = 'floor(X/16)';
+  await ffmpeg('-f', 'lavfi', '-i', 'nullsrc=s=224x48:r=25:d=0.2', '-vf',
+    `format=yuv420p,geq=lum='if(eq(floor(Y/16),2),70+9*${at},90)':cb='if(eq(floor(Y/8),1),130+5*floor(X/8),110)':cr='if(eq(floor(Y/8),0),130+5*floor(X/8),if(eq(floor(Y/8),1),110,150))',setparams=color_primaries=smpte432:color_trc=bt709:colorspace=bt709:range=tv`,
+    '-c:v', 'ffv1', join(dir, 'fields.mkv'));
+  const rows = await page.run(async () => {
+    const engine = new Engine({ prefer: { decode: 'ffmpeg' } });
+    const picture = await (await engine.open(await bytes('fields.mkv'))).frame(0, { edit: { canvas: { width: 224, height: 48, fps: 25 } } });
+    const canvas = new OffscreenCanvas(224, 48).getContext('2d');
+    canvas.drawImage(picture, 0, 0);
+    engine.close();
+    return [8, 24, 40].map((y) => Array.from({ length: 14 }, (_, i) => canvas.getImageData(16 * i + 8, y, 1, 1).data.subarray(0, 3).join()));
+  });
+  for (const [i, row] of rows.entries()) assert.equal(new Set(row).size, 14, `row ${i}: ${row.join(' ')}`);
 });
 
 test('of more pictures than the result has room for, an export takes the ones that are on screen', async () => {

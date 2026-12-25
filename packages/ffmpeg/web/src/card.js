@@ -12,7 +12,7 @@ const MATRICES = { bt709: HD, smpte170m: SD, bt470bg: SD, 'bt2020-ncl': WIDE, 1:
 // BT.601's of America are taken for those of BT.709, as browsers do; but see `curveOf` for Safari.
 const SPACES = { 1: 'srgb', 2: 'srgb', 6: 'srgb', 12: 'display-p3' };
 // From such primaries to those of BT.709, for the light and column by column: joined files all become that. The same as
-// in FFmpeg's place, `fill_wide_table` in the bridge.
+// in FFmpeg's place, `to_primaries` in the bridge.
 const P3 = [1.22494, -0.042057, -0.019638, -0.22494, 1.042057, -0.078636, 0, 0, 1.098274];
 const TO_709 = {
   5: [1.044043, 0, 0, -0.044043, 1, 0.011793, 0, 0, 0.988207],

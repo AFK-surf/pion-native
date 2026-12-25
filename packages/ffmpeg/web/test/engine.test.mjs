@@ -2054,31 +2054,38 @@ test('the colours go by what the file names, not by what the browser says', asyn
 
 test('strong colours are those of an export, also where only the container names them or nothing does', async () => {
   await halvesFile();
-  const again = (name, matrix, ...args) => ffmpeg('-i', join(dir, 'halves.mp4'), '-c', 'copy', '-bsf:v', `h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=${matrix}`, ...args, join(dir, name));
+  await ffmpeg('-i', join(dir, 'halves-mpeg4.mp4'), '-vf', 'scale=1280:720', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'tall-halves-mpeg4.mp4'));
+  await exported('tall-halves-mpeg4.mp4', 'tall-halves.mp4', {});
+  const from = (file) => (name, matrix, ...args) => ffmpeg('-i', join(dir, file), '-c', 'copy', '-bsf:v', `h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=${matrix}`, ...args, join(dir, name));
+  const again = from('halves.mp4');
   const unknown = ['-color_primaries', 'unknown', '-color_trc', 'unknown'];
+  const sd = ['-color_primaries', 'smpte170m', '-color_trc', 'smpte170m', '-colorspace', 'smpte170m'];
   await Promise.all([
-    again('halves-container.mp4', 2, '-color_primaries', 'smpte170m', '-color_trc', 'smpte170m', '-colorspace', 'smpte170m'),
+    again('halves-container.mp4', 2, ...sd),
     again('halves-unnamed.mp4', 2, ...unknown, '-colorspace', 'unknown'),
     again('halves-matrix.mp4', 6, ...unknown, '-colorspace', 'smpte170m'),
+    from('tall-halves.mp4')('tall-container.mp4', 2, ...sd),
   ]);
-  for (const name of ['halves.mp4', 'halves-container.mp4', 'halves-unnamed.mp4', 'halves-matrix.mp4']) {
+  for (const name of ['halves.mp4', 'halves-container.mp4', 'halves-unnamed.mp4', 'halves-matrix.mp4', 'tall-container.mp4']) {
     const found = await runWithCard(async (name) => {
       const out = [];
-      for (const draw of ['card', 'ffmpeg']) {
-        const engine = faulty({ draw });
+      for (const prefer of [{ draw: 'card' }, { draw: 'ffmpeg' }, { decode: 'ffmpeg' }]) {
+        const engine = faulty(prefer);
         const media = await engine.open(await bytes(name));
         const c = new OffscreenCanvas(640, 360).getContext('2d');
-        c.drawImage(await media.frame(0.5e6, {}), 0, 0);
+        c.drawImage(await media.frame(0.5e6, {}), 0, 0, 640, 360);
         const { drawn } = await engine.counts('screen');
         engine.close();
         out.push({ drawn, colours: [100, 540].map((x) => [...c.getImageData(x, 180, 1, 1).data].slice(0, 3)) });
       }
       return out;
     }, name);
-    const [card, ff] = found;
-    assert.deepEqual([card.drawn > 0, ff.drawn], [true, 0], name);
-    const off = Math.max(...card.colours.flat().map((value, i) => Math.abs(value - ff.colours.flat()[i])));
-    assert.ok(off <= 4, `${name}: ${JSON.stringify(found)}`);
+    const [card, ...others] = found;
+    assert.deepEqual([card.drawn > 0, ...others.map((one) => one.drawn)], [true, 0, 0], name);
+    for (const { colours } of others) {
+      const off = Math.max(...card.colours.flat().map((value, i) => Math.abs(value - colours.flat()[i])));
+      assert.ok(off <= 4, `${name}: ${JSON.stringify(found)}`);
+    }
   }
   // Where the browser goes by another matrix all the same, as Safari does, FFmpeg makes the pictures.
   const [frames, played, drawn, off] = await runWithCard(async () => {
@@ -2182,22 +2189,22 @@ test('plain video that the browser gives as RGB looks as it does otherwise', asy
   // Each channel by itself, in both orders of the bytes, both matrices, and sizes that are odd.
   const found = await withFfmpeg('mpeg4.mp4', (ff, blob, config) => {
     const out = [];
-    for (const [width, height] of [[64, 64], [63, 61], [1, 1], [1280, 720]]) for (const format of ['rgb0', 'bgr0', 'rgba', 'bgra']) for (const rgb of [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [200, 90, 30]]) {
+    for (const [width, height] of [[64, 64], [63, 61], [1, 1], [1280, 720]]) for (const format of ['rgb0', 'bgr0', 'rgba', 'bgra']) for (const named of [0, 1, 6]) for (const rgb of [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [200, 90, 30]]) {
       const job = ff.openJob(blob, null, { ...config, decodeOutside: true, videoFilters: '', width: 64, height: 64, parts: [{ startUs: 0, endUs: 1e6, speed: 1, videoFilters: 'scale=64:64:flags=area' }] });
       const [{ offset, stride }] = job.frame(format, width, height);
       const four = format.startsWith('b') ? [...rgb].reverse() : rgb;
       for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) ff.heap.set([...four, 0], offset + y * stride + x * 4);
-      job.push(0, 1e6, 0, true, 2, 2);
+      job.push(0, 1e6, named, true, 2, 2);
       job.pushEnd();
       const f = job.pull();
-      out.push({ width, height, format, rgb, matrix: f.matrix, yuv: f.planes.map((p) => ff.heap[p.offset]), last: ff.heap[f.planes[0].offset + 63 * f.planes[0].stride + 63] });
+      out.push({ width, height, format, named, rgb, matrix: f.matrix, yuv: f.planes.map((p) => ff.heap[p.offset]), last: ff.heap[f.planes[0].offset + 63 * f.planes[0].stride + 63] });
       job.close();
     }
     return out;
   });
-  assert.equal(found.length, 96);
-  for (const { width, height, format, rgb: [r, g, b], matrix, yuv, last } of found) {
-    assert.equal(matrix === 1, height === 720, `matrix ${matrix} of ${width}x${height}`);
+  assert.equal(found.length, 288);
+  for (const { width, height, format, named, rgb: [r, g, b], matrix, yuv, last } of found) {
+    assert.equal(matrix === 1, named === 0 ? height === 720 : named === 1, `matrix ${matrix} of ${width}x${height}`);
     const [kr, kb] = matrix === 1 ? [0.2126, 0.0722] : [0.299, 0.114];
     const y = kr * r + (1 - kr - kb) * g + kb * b;
     const due = [16 + (y * 219) / 255, 128 + (((b - y) / (1 - kb) / 2) * 224) / 255, 128 + (((r - y) / (1 - kr) / 2) * 224) / 255];

@@ -50,7 +50,7 @@ export class Bell {
 /** Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix` and `onlyBrowser` are those of its stream. */
 export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser }) {
   const { width, height } = picture.visibleRect;
-  isMadeRgb(picture, { hdr, matrix, onlyBrowser }); // throws where FFmpeg is to decode
+  const isRgb = isMadeRgb(picture, { hdr, matrix, onlyBrowser }); // throws where FFmpeg is to decode
   const format = FORMATS[picture.format] ? picture.format : 'RGBA'; // a surface with no format of its own
   const options = { layout: job.frame(FORMATS[format], width, height), rect: picture.visibleRect };
   if (format !== picture.format) options.format = format;
@@ -66,7 +66,7 @@ export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, o
   const { primaries, transfer } = format === 'RGBA' && hdr ? SRGB : (hdr ?? UNKNOWN);
   // Browsers guess where a file does not say it, each in its way, and Safari says BT.709 even where the file names another
   // one. So it is as the file has it, as when FFmpeg decodes; the browser is asked only where that is not known.
-  const said = matrix < 1 || named === 'rgb' ? (MATRICES[named] ?? 2) : matrix;
+  const said = matrix < 1 || (named === 'rgb' && !isRgb) ? (MATRICES[named] ?? 2) : matrix;
   job.push(ptsUs, durationUs, said, fullRange ?? false, primaries, transfer);
 }
 

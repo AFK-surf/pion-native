@@ -3,7 +3,9 @@
 
 import { COPY, FfmpegError, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { browserError, isMadeRgb, Decoder, decoderFor, encoderFor } from './codecs.js';
-import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, OTHER_PRIMARIES, videoBitRate, videoFilters } from './edit.js';
+import { AHEAD_US } from './pace.js';
+import { framesOf } from './timeline.js';
 
 // WebCodecs' names for pixel formats, and FFmpeg's.
 const FORMATS = {
@@ -103,8 +105,8 @@ class Mark {
   }
 }
 
-/** Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix` and `onlyBrowser` are those of its stream. */
-export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser }, scratch = null) {
+/** Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix` and `onlyBrowser` are those of its stream, `wide` its primaries where they are to be changed. */
+export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser, wide }, scratch = null) {
   const { width, height } = picture.visibleRect;
   const isRgb = isMadeRgb(picture, { hdr, matrix, onlyBrowser }); // throws where FFmpeg is to decode
   const format = FORMATS[picture.format] ? picture.format : 'RGBA'; // a surface with no format of its own
@@ -122,7 +124,7 @@ export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, o
   }
   const { matrix: named, fullRange } = picture.colorSpace;
   // As RGBA the browser gives it in sRGB, whatever it was.
-  const { primaries, transfer } = format === 'RGBA' && hdr ? SRGB : (hdr ?? UNKNOWN);
+  const { primaries, transfer } = format === 'RGBA' && (hdr || wide) ? SRGB : (hdr ?? wide ?? UNKNOWN);
   // Browsers guess where a file does not say it, each in its way, and Safari says BT.709 even where the file names another
   // one. So it is as the file has it, as when FFmpeg decodes; the browser is asked only where that is not known.
   const said = matrix < 1 || (named === 'rgb' && !isRgb) ? (MATRICES[named] ?? 2) : matrix;
@@ -158,40 +160,112 @@ export function pictureOf(ff, f, size, stream, timestamp, duration) {
 }
 
 /**
- * How an export would go: whether the browser decodes and encodes the pictures.
- * `size` is `{ width, height, fpsNum, fpsDen, bitRate }`, the last where the page names one; `prefer` turns either off with `'ffmpeg'`.
+ * What a job needs to know of each file: `{ blob, info, config, sound, number }` of `sources` with its `stream`, and the
+ * `decoder` of the browser where that is to decode. `ofPart` says which one a part of the edit is from; `joined`: all
+ * are brought to the same colours and sound; `stream`: what the result says of its colours.
  */
-export async function plan(info, config, size, prefer = {}) {
-  const stream = info.video === null ? null : info.streams[info.video];
-  if (stream === null) return { decoder: null, encoder: null };
-  return {
-    decoder: prefer.decode === 'ffmpeg' ? null : await decoderFor(stream, config),
-    encoder: prefer.encode === 'ffmpeg' ? null : await encoderFor({
-      width: size.width, height: size.height, fps: size.fpsNum / size.fpsDen, bitRate: videoBitRate(size, true),
-    }),
-  };
+export async function inputsOf(sources, edit, prefer = {}) {
+  const joined = edit.canvas !== null && sources.every((one) => one.info.video !== null);
+  const inputs = await Promise.all(sources.map(async (source) => {
+    const { info, config } = source;
+    let stream = info.video === null ? null : info.streams[info.video];
+    if (joined && !stream.hdr && OTHER_PRIMARIES.includes(stream.primaries)) stream = { ...stream, wide: { primaries: stream.primaries, transfer: 1 } };
+    return { ...source, stream, decoder: stream === null || prefer.decode === 'ffmpeg' ? null : await decoderFor(stream, config) };
+  }));
+  const ofPart = ({ file }) => (file === null ? 0 : inputs.findIndex((one) => one.number === file));
+  return { inputs, ofPart, joined, stream: joined ? { primaries: 1 } : inputs[0].stream };
+}
+
+/** For `ff.openJob`, of what `inputsOf` gave. */
+export const jobInputs = (inputs) => inputs.map(({ blob, decoder, sound }) => ({ blob, decodeOutside: decoder !== null, sound }));
+
+/**
+ * The browser's encoder for an export, or null.
+ * `size` is `{ width, height, fpsNum, fpsDen, bitRate }`, the last where the page names one; `prefer` turns it off with `'ffmpeg'`.
+ */
+export const outsideEncoder = async (size, prefer = {}) => (prefer.encode === 'ffmpeg' || size.width === 0 ? null : encoderFor({
+  width: size.width, height: size.height, fps: size.fpsNum / size.fpsDen, bitRate: videoBitRate(size, true),
+}));
+
+/** Who does what, as the page is told. */
+export const madeBy = (inputs, encoder) => ({ decodedBy: inputs.every((one) => one.decoder) ? 'browser' : 'ffmpeg', encodedBy: encoder ? 'browser' : 'ffmpeg' });
+
+// How long before a part from another file begins the decoding of its first pictures does, and how far it goes.
+const EARLY_US = 3_000_000;
+const EARLY_PICTURES = 4;
+
+/**
+ * The beginning of the next `part` of what plays, where that is from another file. A job of its own reads it and its
+ * decoder `dec` is given it while the part before still plays: the key picture can lie seconds before the part, and
+ * without this the picture stopped until all from there on were decoded.
+ */
+class Early {
+  input;
+  pictures = [];
+  read = []; // the times of the packets that were read, which the job of what plays gives once more
+
+  constructor(ff, inputs, part, dec) {
+    Object.assign(this, { input: part.input, part, dec });
+    this.job = ff.openJob(jobInputs(inputs).map((one) => ({ ...one, sound: false })), null, {
+      parts: [part], joined: true, video: true, audio: false, encodeOutside: true,
+      width: 2, height: 2, fpsNum: 1, fpsDen: 1, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
+    });
+  }
+
+  /** Of those that lead up to the part only the last can be shown. */
+  add(picture) {
+    this.pictures.push(picture);
+    while (this.pictures.length > 1 && this.pictures[1].timestamp <= this.part.startUs) this.pictures.shift().close();
+  }
+
+  move() {
+    const isEnough = () => this.pictures.length >= EARLY_PICTURES || this.read.at(-1) > this.part.startUs + AHEAD_US || this.dec.waiting >= 8;
+    for (let n = 0; n < 16 && this.job !== null && !isEnough(); n++) {
+      const step = this.job.step();
+      if (step === STEP.DONE) this.leave();
+      if (step !== STEP.PACKET) continue;
+      const packet = this.job.packet();
+      this.read.push(packet.ptsUs);
+      this.dec.decode(packet);
+    }
+  }
+
+  leave() {
+    this.job?.close();
+    this.job = null;
+  }
+
+  close() {
+    this.leave();
+    for (const picture of this.pictures) picture.close();
+    this.pictures = [];
+  }
 }
 
 /**
- * Takes a job through its input: demuxes, and has the browser decode where there is a `decoder`. `move` is
+ * Takes a job through its `inputs`: demuxes, and has the browser decode those with a `decoder`. `move` is
  * called whenever something may have come out of the filters; it takes that on and says whether there is
  * room for more. Whatever it waits for rings the `bell`.
  *
  * What plays also gives a `pace` (see pace.js), since it cannot wait for its pictures, and where the graphics card
- * makes them the `timeline` that takes them in the place of the filters, and the `card`. What does not gives the `parts`
- * of the job.
+ * makes them the `timeline` that takes them in the place of the filters, and the `card`. `parts` are those of the job;
+ * an export gives `frameOf` (see framesOf), so that what its frame rate has no room for is left out before it costs anything.
  */
 export class Pump {
   bell = new Bell();
   pictures = []; // decoded, not yet in the filters
   failure = null;
   dec = null;
+  decs = new Map(); // input -> its decoder
   part = 0;
   kept = 0; // how many of the pictures wait for the one behind them
+  begun = false; // the filters have a picture of the part
   scratch = {};
+  early = null; // of the next part
+  known = []; // the times of packets of the part that its decoder already has
 
-  constructor(ff, job, { decoder, stream, fps, signal, move, pace = null, timeline = null, card = null, parts = [] }) {
-    Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace, timeline, card, parts });
+  constructor(ff, job, { inputs, fps, signal, move, pace = null, timeline = null, card = null, parts, frameOf = null }) {
+    Object.assign(this, { ff, job, inputs, fps, signal, move, pace, timeline, card, parts, frameOf });
     signal?.addEventListener('abort', this.bell.ring);
   }
 
@@ -201,6 +275,85 @@ export class Pump {
     this.bell.ring();
   };
 
+  get input() {
+    return this.parts[this.part].input;
+  }
+
+  /** The decoder of an input, which is made when it is first asked for. */
+  decoderOf(input) {
+    const { decoder } = this.inputs[input];
+    if (decoder === null || this.decs.has(input)) return this.decs.get(input) ?? null;
+    const marked = (error) => Object.assign(error, { input: error.input ?? input });
+    try {
+      this.decs.set(input, new Decoder(decoder, {
+        onPicture: (picture) => {
+          if (this.failure || this.signal?.aborted) return picture.close();
+          if (this.early?.input === input) this.early.add(picture);
+          else {
+            this.pictures.push(picture);
+            this.pace?.decoded(picture);
+          }
+          this.bell.ring();
+        },
+        onError: (error) => this.fail(marked(error)),
+        onMove: this.bell.ring,
+      }));
+    } catch (error) {
+      throw marked(error);
+    }
+    return this.decs.get(input);
+  }
+
+  /**
+   * Has the decoder of the current part ready. What plays also gets that of the next file that comes, so that the picture
+   * does not stop there; all others are closed, since each holds memory and there may be few.
+   */
+  enterPart() {
+    const { input, parts, part, pace } = this;
+    const next = pace ? parts.slice(part).find((p) => p.input !== input)?.input : undefined;
+    for (const [i, dec] of this.decs) {
+      if (i === input || i === next) continue;
+      dec.close();
+      this.decs.delete(i);
+    }
+    this.dec = this.decoderOf(input);
+    this.known = [];
+    if (this.early !== null) {
+      this.early.leave();
+      this.known = this.early.read;
+      this.pictures.push(...this.early.pictures);
+      this.early = null;
+    }
+    if (next !== undefined) this.decoderOf(next);
+    pace?.reads(this.dec !== null);
+  }
+
+  /** Goes on with the beginning of the next part, once that is near. */
+  lookAhead() {
+    const { pace, parts, inputs } = this;
+    const next = parts[this.part + 1];
+    if (!pace || next === undefined || next.input === this.input || inputs[next.input].decoder === null) return;
+    if (pace.isShort() || pace.parts[this.part + 1].atUs - pace.playhead.us > EARLY_US) return;
+    try {
+      this.early ??= new Early(this.ff, inputs, next, this.decoderOf(next.input));
+      this.early.move();
+    } catch (error) {
+      error.input ??= next.input; // not that of what plays
+      throw error;
+    }
+  }
+
+  /** Whether the decoder was given the packet before the part began. */
+  isKnown({ ptsUs }) {
+    if (this.known.length === 0) return false;
+    if (this.known.shift() === ptsUs) return true;
+    // It does not begin where the other job did: all of it once more.
+    this.known = [];
+    for (const picture of this.pictures.splice(0)) picture.close();
+    this.dec.restart();
+    return false;
+  }
+
   check() {
     this.signal?.throwIfAborted();
     if (this.failure) throw this.failure;
@@ -209,13 +362,21 @@ export class Pump {
   /**
    * The next picture for the filters, or null. Of those between the key picture and the part only the last can be
    * shown, so the others are closed before they are copied, which can take longer than all else; and one of them waits
-   * for the next, unless it is the last `one`.
+   * for the next, unless it is the last `one`. So does any whose frame the next one takes over.
    */
   next(rest) {
     const { pictures } = this;
-    const startUs = this.parts[this.part]?.startUs ?? -Infinity;
+    const { startUs, endUs } = this.parts[this.part];
     while (pictures.length > 1 && pictures[1].timestamp <= startUs) pictures.shift().close();
     this.kept = pictures.length === 1 && pictures[0].timestamp < startUs && rest !== 'one' ? 1 : 0;
+    // Not the first of a part, which may stand in from where that begins.
+    if (this.frameOf !== null && this.kept === 0 && this.begun && pictures.length > 0) {
+      const number = (us) => this.frameOf(this.part, us);
+      while (pictures.length > 1 && pictures[1].timestamp < endUs && number(pictures[1].timestamp) === number(pictures[0].timestamp)) pictures.shift().close();
+      const [{ timestamp, duration }] = pictures;
+      if (pictures.length === 1 && rest !== 'one' && duration > 0 && number(timestamp + duration) === number(timestamp)) this.kept = 1;
+    }
+    this.begun ||= this.kept === 0 && pictures.length > 0;
     return this.kept === 0 ? (pictures.shift() ?? null) : null;
   }
 
@@ -228,6 +389,7 @@ export class Pump {
     for (;;) {
       this.check();
       pace?.look(this.dec?.waiting ?? 0);
+      this.lookAhead();
       if (rest === null && pace?.soundFirst()) {
         await this.move();
         pace.leaveOut(this.pictures, rest);
@@ -247,7 +409,7 @@ export class Pump {
         if (this.timeline) this.timeline.push(picture);
         else {
           try {
-            await push(this.ff, this.job, picture, picture.timestamp, picture.duration ?? 1e6 / this.fps, this.stream, this.scratch);
+            await push(this.ff, this.job, picture, picture.timestamp, picture.duration ?? 1e6 / this.fps, this.inputs[this.input].stream, this.scratch);
           } finally {
             picture.close();
           }
@@ -270,18 +432,17 @@ export class Pump {
 
   /** Until the input is used up and all of it is in the filters. `tick` is called about ten times a second. */
   async run(tick) {
-    if (this.decoder !== null) {
-      this.dec = new Decoder(this.decoder, {
-        onPicture: (picture) => {
-          if (this.failure || this.signal?.aborted) return picture.close();
-          this.pictures.push(picture);
-          this.pace?.decoded(picture);
-          this.bell.ring();
-        },
-        onError: this.fail,
-        onMove: this.bell.ring,
-      });
+    try {
+      await this.runParts(tick);
+    } catch (error) {
+      // What the encoder failed at has nothing to do with the file that is read.
+      if (error.outside !== 'encode' && error !== this.signal?.reason) error.input ??= this.input;
+      throw error;
     }
+  }
+
+  async runParts(tick) {
+    this.enterPart();
     let told = 0;
     for (let step = STEP.MORE; step !== STEP.DONE; ) {
       const now = performance.now();
@@ -296,6 +457,10 @@ export class Pump {
       this.pace?.afterStep(step);
       if (step === STEP.PACKET) {
         const packet = this.job.packet();
+        if (this.isKnown(packet)) {
+          this.pace.read(packet, false);
+          continue;
+        }
         if (packet.clean && this.dec.waiting > 0 && this.pace?.isBehind()) {
           this.dec.restart();
           this.pace.restarted();
@@ -307,6 +472,9 @@ export class Pump {
         this.timeline?.endPart();
         this.pace?.nextPart();
         this.part++;
+        this.begun = false;
+        this.enterPart();
+        if (this.known.length > 0) step = this.job.step(); // which takes pictures of the part only from then on
       }
     }
     if (this.dec !== null) {
@@ -340,8 +508,9 @@ export class Pump {
   close() {
     this.signal?.removeEventListener('abort', this.bell.ring);
     for (const picture of this.pictures) picture.close();
+    this.early?.close();
     this.timeline?.close();
-    this.dec?.close();
+    for (const dec of this.decs.values()) dec.close();
     this.scratch.ctx = null;
     this.scratch.canvas = null;
   }
@@ -398,15 +567,16 @@ export async function copyPictures(ff, { blob, output, info, edit, size, copy, s
   }
 }
 
-/** Runs the export into `output`. Returns what was done; throws the signal's reason when it is aborted. */
-export async function transcode(ff, { blob, output, info, edit, size, decoder, encoder, sound = true, signal, onProgress }) {
-  const stream = info.video === null ? null : info.streams[info.video];
+/**
+ * Runs the export into `output`: `inputs`, `ofPart`, `joined` and `stream` are as `inputsOf` gives them. Returns what was
+ * done; throws the signal's reason when it is aborted.
+ */
+export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, signal, onProgress }) {
   const total = lengthUs(edit);
   const fps = size.fpsNum / size.fpsDen;
-  const parts = jobParts(stream, edit, size);
-  const job = ff.openJob(blob, output, {
-    parts, video: stream !== null, audio: sound && info.audio !== null,
-    decodeOutside: decoder !== null, encodeOutside: encoder !== null,
+  const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { input: ofPart });
+  const job = ff.openJob(jobInputs(inputs), output, {
+    parts, joined, video: stream !== null, audio: sound, encodeOutside: encoder !== null,
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen,
     videoBitRate: videoBitRate(size, encoder !== null), audioBitRate: AUDIO_BIT_RATE,
     videoFilters: stream === null ? '' : videoFilters(edit, size),
@@ -459,8 +629,9 @@ export async function transcode(ff, { blob, output, info, edit, size, decoder, e
     signal?.addEventListener('abort', abort);
   });
   aborted.catch(() => {});
-  const mark = stream === null || decoder === null ? null : new Mark();
-  const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps, signal, move, parts });
+  const isOutside = inputs.some((one) => one.decoder !== null);
+  const mark = isOutside ? new Mark() : null;
+  const pump = new Pump(ff, job, { inputs, fps, signal, move, parts, frameOf: framesOf(parts, size) });
 
   try {
     if (encoder !== null && stream !== null) {
@@ -495,13 +666,14 @@ export async function transcode(ff, { blob, output, info, edit, size, decoder, e
     pump.check();
     if (stream !== null && job.positionUs() === 0) {
       const error = new FfmpegError(NO_PICTURE, 'no picture could be decoded');
-      throw decoder === null ? error : browserError('decode', error); // FFmpeg may see more
+      error.input = parts[0].input;
+      throw inputs[error.input].decoder === null ? error : Object.assign(browserError('decode', error), { input: error.input }); // FFmpeg may see more
     }
     if (stream === null && job.positionUs() === 0) throw new FfmpegError(NO_SOUND, 'no sound could be decoded');
     job.finish();
     onProgress?.(1);
     return {
-      memoryBytes: Math.max(peak, ff.memoryBytes), decodedBy: decoder ? 'browser' : 'ffmpeg', encodedBy: encoder ? 'browser' : 'ffmpeg', lengthUs: total,
+      memoryBytes: Math.max(peak, ff.memoryBytes), ...madeBy(inputs, encoder), lengthUs: total,
     };
   } finally {
     signal?.removeEventListener('abort', abort);

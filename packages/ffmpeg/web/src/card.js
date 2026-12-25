@@ -46,6 +46,7 @@ float weight(float x) {
 }
 
 vec3 scaled(vec2 where) {
+  if (any(lessThan(where, vec2(-1e-6))) || any(greaterThan(where, vec2(1.0 + 1e-6)))) return vec3(0); // the bars
   ivec2 size = textureSize(picture, 0);
   vec2 centre = where * vec2(size) - 0.5;
   vec2 reach = pixels * (cubic ? 2.0 : 1.0);
@@ -140,7 +141,7 @@ const kindOf = (stream) => `${stream.codec} ${matrixOf(stream)}`;
  * `draw: 'card'` one that the processor stands in for will do, though it is slower than FFmpeg.
  */
 export function cardFor(stream, { draw } = {}) {
-  if (stream.hdr || SPACES[stream.primaries ?? 2] === undefined || typeof OffscreenCanvas === 'undefined' || losses > 1 || misnamed.has(kindOf(stream))) return null;
+  if (stream.hdr || stream.wide || SPACES[stream.primaries ?? 2] === undefined || typeof OffscreenCanvas === 'undefined' || losses > 1 || misnamed.has(kindOf(stream))) return null;
   if (shared?.gl.isContextLost()) shared = null;
   try {
     shared ??= new Card(draw === 'card');
@@ -240,20 +241,19 @@ const colourKey = (part) => (part.look === 'none' && part.contrast === 1 && part
   ? null
   : `${part.look}|${part.brightness}|${part.contrast}|${part.saturation}|${part.warmth}`);
 
-/** The pictures of one file, for one that shows them. It holds a picture and the table of the active look. */
+/** The pictures of a file, or of joined ones, for one that shows them. It holds a picture and the table of the active look. */
 export class Painter {
   tableTexture = null;
   tableKey = null;
-  picture = null; // { width, height, matrix } of what is in the texture
+  picture = null; // { width, height, matrix, stream } of what is in the texture
 
-  constructor(card, stream) {
-    Object.assign(this, { card, stream, texture: null });
+  constructor(card) {
+    Object.assign(this, { card, texture: null });
   }
 
-  /** Takes on a picture of the decoder, which is no longer needed then. */
-  load(frame) {
+  /** Takes on a picture of `stream` by the decoder, which is no longer needed then. */
+  load(frame, stream) {
     const { gl } = this.card;
-    const { stream } = this;
     const { width, height } = frame.visibleRect;
     const matrix = MATRICES[stream.matrix < 1 ? frame.colorSpace.matrix : matrixOf(stream)];
     const isRgb = isMadeRgb(frame, stream);
@@ -276,16 +276,20 @@ export class Painter {
     const error = isAnother ? gl.getError() : gl.NO_ERROR;
     this.card.check();
     if (error !== gl.NO_ERROR) throw cardError(`WebGL ${error}`);
-    this.picture = { width, height, matrix };
+    this.picture = { width, height, matrix, stream };
   }
 
   /** The picture as `part` of `edit` shows it, with that much `light`, as an ImageBitmap; `fine`: scaled as in an export. */
   paint(edit, part, size, light, { fine = false } = {}) {
-    const { card, picture, stream } = this;
+    const { card, picture } = this;
+    const { stream } = picture;
+    const joined = edit.canvas !== null; // then all is BT.709 before its colours are changed
+    const primaries = joined ? 1 : (stream.primaries ?? 2);
+    const matrix = joined ? HD : picture.matrix;
     const { gl, canvas, at } = card;
     this.card.check();
     if (canvas.width !== size.width || canvas.height !== size.height) Object.assign(canvas, { width: size.width, height: size.height });
-    const space = SPACES[stream.primaries ?? 2];
+    const space = SPACES[primaries];
     if ((gl.drawingBufferColorSpace ?? 'srgb') !== space) {
       gl.drawingBufferColorSpace = space;
       if (gl.drawingBufferColorSpace !== space) throw cardError(`no canvas in ${space}`);
@@ -301,10 +305,10 @@ export class Painter {
     gl.uniform2f(at.pixels, Math.max(1, Math.hypot(ax / size.width, bx / size.height) * picture.width), Math.max(1, Math.hypot(ay / size.width, by / size.height) * picture.height));
     gl.uniform1i(at.cubic, fine);
     gl.uniform1i(at.tabled, key !== null);
-    gl.uniformMatrix3fv(at.toYuv, false, toYuv(picture.matrix));
-    gl.uniformMatrix3fv(at.toRgb, false, toRgb(picture.matrix));
+    gl.uniformMatrix3fv(at.toYuv, false, toYuv(matrix));
+    gl.uniformMatrix3fv(at.toRgb, false, toRgb(matrix));
     gl.uniform1f(at.light, light);
-    gl.uniform1i(at.american, stream.primaries === 6);
+    gl.uniform1i(at.american, primaries === 6);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     let bitmap = null;
     try {

@@ -462,6 +462,25 @@ test('the first part may start at an open group of HEVC, others and H.264 may no
     { possible: false, because: 'cut', at: { part: 0, edge: 'start', us: 480_000, nearest: [0, null] } });
 });
 
+test('what is given a frame of its own is encoded anew, as joined files are', async () => {
+  const canvas = { width: 64, height: 64, fps: 25 }; // that of the file
+  assert.equal((await plan('closed264.mp4')).possible, true);
+  assert.deepEqual(await plan('closed264.mp4', { canvas }), { possible: false, because: 'changed' });
+  const r = await page.run(async () => {
+    const media = await load('closed264.mp4');
+    const reel = engine.join({ 1: media });
+    try {
+      const { copy } = await reel.plan();
+      const { copied, lengthUs, fellBack } = await reel.export({}, { sink: 'memory' });
+      return { copy, copied, lengthUs, fellBack };
+    } finally {
+      await reel.close();
+      await media.close();
+    }
+  });
+  assert.deepEqual({ ...r, lengthUs: Math.round(r.lengthUs / 1e5) }, { copy: { possible: false, because: 'changed' }, copied: false, lengthUs: 19, fellBack: null });
+});
+
 test('a cut elsewhere says where it would do', async () => {
   for (const name of ['closed264.mp4', 'closed265.mkv', 'closed264.ts']) {
     assert.deepEqual(await plan(name, edit([[0, 480_000], [700_000, END]])),
@@ -541,6 +560,8 @@ test('what alters a picture, and files that do not allow it', async () => {
   const pcm = await exported('pcm.mkv');
   assert.deepEqual([pcm.copied, (await streams(pcm.path)).audio.codec_name], [true, 'aac']);
   assert.equal((await exported('closed264.mp4', {}, { copy: 'never' })).copied, false);
+  assert.deepEqual(await plan('closed264.mp4', {}, { copy: 'never' }), { possible: false, because: 'never' });
+  await assert.rejects(plan('closed264.mp4', {}, { copy: 'maybe' }), /copy/);
   const silent = await exported('closed264-silent.mp4');
   assert.deepEqual([silent.copied, (await streams(silent.path)).audio], [true, undefined]);
 });

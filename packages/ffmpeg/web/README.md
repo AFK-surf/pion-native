@@ -37,8 +37,9 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | `onPicture({ index, atUs, bitmap })` for each time; where FFmpeg has to decode, the key picture before it |
 | `media.peaks(count, { onProgress, signal })` | a `Float32Array`: the loudest of each stretch of the file, 0 to 1; `no-sound` where it has none |
 | `media.lengthUs(edit)` | how long the edited video is |
-| `media.plan(edit, { shortSide, videoBitRate })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes`, `copy` (`{ possible: true, bytes }` or `{ possible: false, because, at? }`) |
-| `media.export(edit, { shortSide, videoBitRate, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures and smart-cuts AAC-LC audio when cuts align to keyframes; `'never'` forces re-encoding) |
+| `media.plan(edit, { shortSide, videoBitRate, copy })` | `width`, `height`, `lengthUs`, `bytes` (an estimate), `decodedBy` and `encodedBy` (`browser` or `ffmpeg`), `roomBytes`, `copy` (`{ possible: true, bytes }` or `{ possible: false, because, at? }`) |
+| `media.export(edit, { shortSide, videoBitRate, copy, handle, onProgress, signal })` | `file`, `bytes`, `lengthUs`, `width`, `height`, `ms`, `copied`, `decodedBy`, `encodedBy`, `storedIn`, `fellBack` (at what copying or a codec of the browser failed, so that another way was taken, or null), `release()`; one at a time. `copy` defaults to `'auto'` (stream-copies unchanged pictures and smart-cuts AAC-LC audio when cuts align to keyframes; `'never'` forces re-encoding, and in `plan` keeps the file from being read for it) |
+| `engine.join({ 1: media, 2: another })` | several files as one, with all calls of a media but `peaks`; see below |
 | `media.close()`, `engine.close()` | what is used after that throws `closed` |
 
 **Playing**: `onPicture(picture, atUs, { width, height })` gets each picture when it is due, an `ImageBitmap` or
@@ -86,6 +87,21 @@ both sides keeps the sound from clicking; it takes no time away. Other parts are
 `turned(edit, quarters)` and `flipped(edit)` in `src/edit.js` give the edit, parts included, whose picture
 is turned or flipped as it is seen, for buttons that do so.
 
+**Several files in one edit**: `engine.join` takes media by numbers that the page chooses, and `add(number, media)` of
+what it gives brings in another one. Each needs a picture (`no-picture` otherwise). Closing it leaves the media open;
+closing a media ends what uses it. These belong to it; `canvas` and `fit` may be used with a single file too:
+
+| Field | Values |
+| --- | --- |
+| `canvas` | `{ width, height, fps }`, the size and the rate of the result in the place of the file's; `rotate`, `aspect` and `shortSide` come on top. Without it they are those of the file of the first part |
+| `file` in a part | the number of the file it is from. Without `parts` it is all files by their numbers |
+| `fit` in a part | how a picture of another shape gets in: `fill` (as without it) cuts off what is beyond, `whole` shows all of it between black bars, which are part of the picture for `zoom`, `center` and `tilt` |
+
+A higher frame rate than the canvas's loses pictures and a lower one has them repeated, by time. All colours become
+BT.709, each file's by what it says itself; where FFmpeg encodes below 720 lines they are in BT.601, and marked so. The sound is stereo at 48 kHz; a part without any is silent for as long as
+its picture, and where no file has sound the result has none. An `EngineError` that is about one of the files has
+its number as `file`.
+
 **Errors** are `EngineError`s with a `reason`: `cancelled`, `closed` (the file or the engine), `busy` (an export is
 not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,
 `no-space`, `file-gone`, `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
@@ -118,7 +134,8 @@ which one it was.
 **Colours**: pictures come out as 8-bit BT.601 or BT.709 with the primaries that the file names, BT.709 where it
 names none. HDR (HLG and PQ) is brought down to BT.709, for the screen and the export alike.
 Where FFmpeg does that, it is as bright as browsers show such a film on a plain screen: SDR's white (203 cd/m²) comes out at
-half of full light, 187 of 255, which leaves room for what is brighter, up to 1000 cd/m².
+half of full light, 187 of 255, which leaves room for what is brighter, up to 1000 cd/m². Colours too vivid for the screen come
+out somewhat paler than in browsers, which cut them off.
 
 **Which way it goes** depends on the browser and on what the system can decode; `media.plan` says it for a file.
 These were tried on `test/smoke.html`:

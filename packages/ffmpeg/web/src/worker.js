@@ -5,19 +5,21 @@ import { cardFor } from './card.js';
 import { isWholeFile, planCopy, soundStays } from './copy.js';
 import { COPY, FfmpegError, INVALID_DATA, loadFfmpeg, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
 import { openOutput } from './files.js';
-import { complete } from './edit.js';
+import { canvasOf, complete, editedSize, fitInside, outputRate, shownAt } from './edit.js';
 import { decoderFor, simplerEncoder } from './codecs.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
-import { breathe, copyPictures, plan, transcode } from './transcode.js';
+import { breathe, copyPictures, inputsOf, madeBy, outsideEncoder, transcode } from './transcode.js';
 
 const NO_STREAM = -10004;
 const NO_DECODER = -10005;
 const HDR = [16, 18]; // FFmpeg's AVColorTransferCharacteristic: PQ, HLG
 
 let loading = null;
-const open = new Map(); // media -> what works on it: { frames, thumbs }
-const running = new Map(); // id -> { abort, media }
+const open = new Map(); // media -> what works on it: a Preview for each use
+const MOST_JOINED = 4; // Previews of joined files at once: each may hold a decoder
+let joinedOnes = []; // { media, use }, the last used last
+const running = new Map(); // id -> { abort, medias }
 const playheads = new Map(); // playback -> { us, moving, bell }
 
 /** FFmpeg; another one when it could not be loaded or has crashed. */
@@ -99,20 +101,53 @@ async function lengthOf(ff, blob, signal) {
   return until;
 }
 
-/** One job per use, so that a strip of small pictures and the large one do not wait for each other. */
-async function picture({ media, blob, info, config, prefer }, use, what) {
+/** The files that a call is about: one, or those that are joined. */
+const sourcesOf = (file) => file.files ?? [file];
+const durations = (file) => (file.files ? Object.fromEntries(file.files.map(({ number, info }) => [number, info.durationUs])) : file.info.durationUs);
+
+const letGo = (opening) => opening?.then((p) => p.close(), () => {});
+
+/** Notes that a joined file is in use, and lets go of the one that was not for longest. */
+function noteJoined(media, use) {
+  joinedOnes = [...joinedOnes.filter((one) => one.media !== media || one.use !== use), { media, use }];
+  while (joinedOnes.length > MOST_JOINED) {
+    const oldest = joinedOnes.shift();
+    const m = open.get(oldest.media);
+    letGo(m?.[oldest.use]);
+    if (m) m[oldest.use] = undefined;
+  }
+}
+
+/**
+ * The picture `atUs` into the edited video, no larger than the box. One job per file and use, so that a strip of small
+ * pictures and the large one do not wait for each other.
+ */
+async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, signal }) {
+  const all = complete(edit, durations(file));
+  const sources = sourcesOf(file);
+  const { info: { streams, video } } = sources[0];
+  const canvas = canvasOf(all, streams[video]);
+  const size = { ...fitInside(editedSize(canvas, all), maxWidth, maxHeight), ...outputRate(canvas) };
+  const shown = shownAt(all, size, atUs);
+  const source = sources.find((one) => file.files === undefined || one.number === shown.part.file);
+  const { media } = source;
+  const joined = all.canvas !== null;
+  if (joined) use += ' joined';
   if (!open.has(media)) open.set(media, {});
   const m = open.get(media);
+  const what = { edit: all, size, shown, near, signal };
   return outliving(async () => {
-    what.signal.throwIfAborted(); // the file may be closed by now
-    const opening = (m[use] ??= ffmpeg().then((ff) => Preview.open(ff, blob, info, config, prefer)));
+    signal.throwIfAborted(); // the file may be closed by now
+    if (joined) noteJoined(media, use);
+    const opening = (m[use] ??= ffmpeg().then((ff) => Preview.open(ff, source, { joined, prefer: file.prefer })));
     try {
       return await (await opening).picture(what);
     } catch (error) {
-      if (error === what.signal.reason) throw error;
+      if (error === signal.reason) throw error;
+      error.number ??= source.number;
       // It may never work again. The next call begins anew.
       if (m[use] === opening) m[use] = undefined;
-      opening.then((p) => p.close(), () => {});
+      letGo(opening);
       throw error;
     }
   });
@@ -138,9 +173,10 @@ const ops = {
     const m = open.get(media);
     open.delete(media);
     for (const call of running.values()) {
-      if (call.media === media) call.abort.abort(new DOMException('The file is closed.', 'AbortError'));
+      if (call.medias.includes(media)) call.abort.abort(new DOMException('The file is closed.', 'AbortError'));
     }
-    for (const p of [m?.frames, m?.thumbs]) await (await p?.catch(() => null))?.close();
+    joinedOnes = joinedOnes.filter((one) => one.media !== media);
+    for (const p of Object.values(m ?? {})) await (await p?.catch(() => null))?.close();
   },
 
   async frame({ file, ...what }) {
@@ -190,31 +226,33 @@ const ops = {
     });
   },
 
-  async plan({ file: { blob, info, config, prefer }, edit, size, signal }) {
-    const how = await plan(info, config, size, prefer);
-    const copy = await outliving(async () => planCopy(await ffmpeg(), { blob, info, edit: complete(edit, info.durationUs), size, signal }));
-    return { decodedBy: how.decoder ? 'browser' : 'ffmpeg', encodedBy: how.encoder ? 'browser' : 'ffmpeg', copy };
+  async plan({ file, edit, size, copy: wanted, signal }) {
+    const { inputs } = await inputsFor(file, edit);
+    const copy = wanted === 'never' ? { possible: false, because: 'never' } : await outliving(async () => planCopy(await ffmpeg(), { ...file, edit: complete(edit, durations(file)), size, signal }));
+    return { ...madeBy(inputs, await outsideEncoder(size, file.prefer)), copy };
   },
 
-  async play({ playback, file: { blob, info, config }, prefer, edit, ...what }) {
+  async play({ playback, file, prefer, edit, ...what }) {
     const playhead = { us: 0, moving: false };
     playheads.set(playback, playhead);
     try {
-      const decoder = info.video === null || prefer.decode === 'ffmpeg' ? null : await decoderFor(info.streams[info.video], config);
-      await play(await ffmpeg(), { ...what, prefer, blob, info, edit: complete(edit, info.durationUs), decoder, playhead });
+      const all = complete(edit, durations(file));
+      const inputs = await inputsOf(sourcesOf(file), all, prefer);
+      await naming(inputs, async () => play(await ffmpeg(), { ...what, ...inputs, prefer, edit: all, playhead }));
     } finally {
       playheads.delete(playback);
     }
   },
 
-  async export({ file: { blob, info, config, prefer }, edit: given, size, copy, sound, handle, name, sink, signal, tell }) {
+  async export({ file, edit: given, size, copy, sound, handle, name, sink, signal, tell }) {
     const ff = await ffmpeg();
     const started = performance.now();
-    const edit = complete(given, info.durationUs);
+    const edit = complete(given, durations(file));
     let fellBack = null;
     // First without encoding anything (whole file or multi-part cut), then with new sound, and only then with new pictures.
-    const can = copy === 'auto' && (await planCopy(ff, { blob, info, edit, size, signal })).possible;
-    const lossless = sound && soundStays(info, edit) ? [isWholeFile(info, edit) ? COPY.ALL : COPY.PARTS] : [];
+    const can = copy === 'auto' && (await planCopy(ff, { ...file, edit, size, signal })).possible;
+    const { blob, info } = file; // of one file: joined ones are never copied
+    const lossless = can && sound && soundStays(info, edit) ? [isWholeFile(info, edit) ? COPY.ALL : COPY.PARTS] : [];
     for (const what of can ? [...lossless, COPY.PICTURES] : []) {
       signal.throwIfAborted();
       const output = await openOutput(handle, name, sink);
@@ -223,8 +261,8 @@ const ops = {
           blob, output, info, edit, size, copy: what, sound, signal,
           onProgress: (progress) => tell({ progress, decodedBy: null, encodedBy: null }),
         });
-        const file = await output.close();
-        return { ...done, copied: true, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file, fellBack };
+        const made = await output.close();
+        return { ...done, copied: true, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
       } catch (error) {
         await output.abort();
         signal.throwIfAborted();
@@ -232,31 +270,44 @@ const ops = {
         fellBack = error.message;
       }
     }
-    let how = await plan(info, config, size, prefer);
+    const how = await inputsOf(sourcesOf(file), edit, file.prefer);
+    const { inputs } = how;
+    let encoder = inputs[0].stream === null ? null : await outsideEncoder(size, file.prefer);
     for (;;) {
       signal.throwIfAborted();
       const output = await openOutput(handle, name, sink);
       try {
-        const done = await transcode(ff, {
-          blob, output, info, edit, size, sound, ...how, signal,
-          onProgress: (progress) => tell({
-            progress, decodedBy: how.decoder ? 'browser' : 'ffmpeg', encodedBy: how.encoder ? 'browser' : 'ffmpeg',
-          }),
-        });
-        const file = await output.close();
-        return { ...done, copied: false, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file, fellBack };
+        const done = await naming(how, () => transcode(ff, {
+          ...how, output, edit, size, sound, encoder, signal,
+          onProgress: (progress) => tell({ progress, ...madeBy(inputs, encoder) }),
+        }));
+        const made = await output.close();
+        return { ...done, copied: false, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
       } catch (error) {
         await output.abort();
         signal.throwIfAborted();
-        // The browser said it can and then could not: once more with FFmpeg in its place.
-        if (error.outside === 'decode' && how.decoder !== null) how = { ...how, decoder: null };
-        else if (error.outside === 'encode' && how.encoder !== null) how = { ...how, encoder: error.disorder ? await simplerEncoder(how.encoder) : null };
+        // The browser said it can and then could not: once more with FFmpeg in its place, for that file.
+        const failed = error.input === undefined ? inputs : [inputs[error.input]];
+        if (error.outside === 'decode' && failed.some((one) => one.decoder !== null)) for (const one of failed) one.decoder = null;
+        else if (error.outside === 'encode' && encoder !== null) encoder = error.disorder ? await simplerEncoder(encoder) : null;
         else throw error;
         fellBack = error.message;
       }
     }
   },
 };
+
+const inputsFor = (file, edit) => inputsOf(sourcesOf(file), complete(edit, durations(file)), file.prefer);
+
+/** Does `work` on `inputs`; an error of one of them says its number. */
+async function naming({ inputs }, work) {
+  try {
+    return await work();
+  } catch (error) {
+    if (error.input !== undefined) error.number ??= inputs[error.input]?.number;
+    throw error;
+  }
+}
 
 /** Why something failed, in a word that a page can turn into a sentence. */
 function reason(error) {
@@ -284,13 +335,14 @@ onmessage = async ({ data: { id, op, ...message } }) => {
     return;
   }
   const abort = new AbortController();
-  if (op !== 'close') running.set(id, { abort, media: message.media ?? message.file?.media });
+  if (op !== 'close') running.set(id, { abort, medias: message.file ? sourcesOf(message.file).map((one) => one.media) : [message.media] });
   try {
     const tell = (progress, move = []) => postMessage({ id, progress }, move);
     const result = await ops[op]({ ...message, signal: abort.signal, tell });
     postMessage({ id, result }, result instanceof ImageBitmap ? [result] : []);
   } catch (error) {
-    postMessage({ id, error: { reason: reason(error), code: error.code, outside: error.outside, message: `${error.message}${error.cause ? ` (${error.cause.message})` : ''}` } });
+    const { number: file } = error; // of joined ones, the one that it is about
+    postMessage({ id, error: { reason: reason(error), code: error.code, outside: error.outside, file, message: `${file === undefined ? '' : `file ${file}: `}${error.message}${error.cause ? ` (${error.cause.message})` : ''}` } });
   } finally {
     running.delete(id);
   }

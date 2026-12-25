@@ -165,6 +165,12 @@ export class Pace {
     if (isTaken) this.owed.push(us);
   }
 
+  /** Whether the browser decodes from now on. */
+  reads(isOutside) {
+    if (isOutside && !this.isOutside) this.job.hurry(null, false);
+    this.isOutside = isOutside;
+  }
+
   nextPart() {
     this.part++;
     this.owed = [];

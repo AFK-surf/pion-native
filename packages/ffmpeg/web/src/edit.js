@@ -5,10 +5,14 @@
  * `parts` are the pieces of the file to keep, in the order to play them, each with a speed of its own,
  * whose sound keeps its pitch unless `keepPitch` is false; null is the whole file. Times are microseconds.
  * A part may hold any of PART_SETTINGS too, which there stand in for those of the edit, and a `fadeInUs` and
- * `fadeOutUs` of its own, in the time of the edited video, which come on top of those of the edit.
+ * `fadeOutUs` of its own, in the time of the edited video, which come on top of those of the edit. Its `fit` says how a
+ * picture of another shape than the result gets into it: `fill` cuts off what is beyond, `whole` shows all of it between
+ * black bars, which count as part of the picture for `zoom`, `center` and `tilt`. Where files are joined, `file` is the
+ * number of the one that it is from.
  */
 export const NO_CHANGE = {
   parts: null, // [{ startUs, endUs, speed, keepPitch, ... }]
+  canvas: null, // { width, height, fps } that the result has in the place of the file's, before `rotate` and `aspect`
   rotate: 0, // clockwise quarter turns
   flip: false, // left and right, after `rotate`
   aspect: null, // width / height of the result, 0.1..10; null is that of the turned picture
@@ -39,15 +43,23 @@ export const LOOKS = {
 };
 
 export const PART_SETTINGS = ['look', 'brightness', 'contrast', 'saturation', 'warmth', 'volume', 'zoom', 'center', 'tilt'];
-const PART_FIELDS = ['startUs', 'endUs', 'speed', 'keepPitch', 'fadeInUs', 'fadeOutUs', ...PART_SETTINGS];
+const PART_FIELDS = ['startUs', 'endUs', 'speed', 'keepPitch', 'file', 'fit', 'fadeInUs', 'fadeOutUs', ...PART_SETTINGS];
+
+const FITS = ['fill', 'whole'];
+const NO_TURN = { sarNum: 1, sarDen: 1, rotation: 0 };
 
 export const SPEEDS = { min: 1 / 16, max: 16 };
 export const MAX_PARTS = 10_000;
 
 const RANGES = { zoom: [1, 8], tilt: [-45, 45], volume: [0, 4], fadeInUs: [0, Infinity], fadeOutUs: [0, Infinity], brightness: [-1, 1], contrast: [0, 2], saturation: [0, 2], warmth: [-1, 1] };
 
-/** `edit` with everything it and its parts leave out, for a file of `durationUs`. Throws a RangeError that names what cannot be. */
+/**
+ * `edit` with everything it and its parts leave out, for a file of `durationUs`, or for joined ones, of which each number
+ * has its own. Throws a RangeError that names what cannot be.
+ */
 export function complete(edit, durationUs) {
+  const files = typeof durationUs === 'object' ? durationUs : null;
+  const numbers = files && Object.keys(files).map(Number).sort((a, b) => a - b);
   const bad = (what) => {
     throw new RangeError(`edit.${what} is not possible`);
   };
@@ -58,22 +70,30 @@ export function complete(edit, durationUs) {
   out.rotate = ((out.rotate % 4) + 4) % 4;
   if (typeof out.flip !== 'boolean') bad('flip');
   if (out.aspect !== null && !isIn(out.aspect, 0.1, 10)) bad('aspect');
+  if (out.canvas !== null) {
+    const { width, height, fps } = out.canvas;
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 2 || height < 2 || !sizeOk(width, height) || !isIn(fps, 5, 120)) bad('canvas');
+  }
   const check = (o, where) => {
     for (const [key, [min, max]] of Object.entries(RANGES)) if (!isIn(o[key], min, max)) bad(where + key);
     if (!isIn(o.center?.x, 0, 1) || !isIn(o.center.y, 0, 1)) bad(`${where}center`);
     if (!Object.hasOwn(LOOKS, o.look)) bad(`${where}look`);
   };
   check(out, '');
-  out.parts ??= [{ startUs: 0, endUs: durationUs }];
+  out.parts ??= files ? numbers.map((file) => ({ file, startUs: 0, endUs: files[file] })) : [{ startUs: 0, endUs: durationUs }];
   if (!Array.isArray(out.parts) || out.parts.length === 0 || out.parts.length > MAX_PARTS) bad('parts');
   out.parts = out.parts.map((given, i) => {
     if (typeof given !== 'object' || given === null) bad(`parts[${i}]`);
     for (const key of Object.keys(given)) if (!PART_FIELDS.includes(key)) bad(`parts[${i}].${key}`);
-    const { startUs, endUs, speed = 1, keepPitch = true, fadeInUs = 0, fadeOutUs = 0 } = given;
-    const part = { startUs: Math.round(startUs), endUs: Math.round(Math.min(endUs, durationUs)), speed, keepPitch, fadeInUs, fadeOutUs };
+    const { startUs, endUs, speed = 1, keepPitch = true, fadeInUs = 0, fadeOutUs = 0, fit = 'fill' } = given;
+    const file = given.file ?? (numbers?.length === 1 ? numbers[0] : null);
+    if (files ? !numbers.includes(file) : file !== null) bad(`parts[${i}].file`);
+    if (!FITS.includes(fit)) bad(`parts[${i}].fit`);
+    const lastUs = files ? files[file] : durationUs;
+    const part = { startUs: Math.round(startUs), endUs: Math.round(Math.min(endUs, lastUs)), speed, keepPitch, file, fit, fadeInUs, fadeOutUs };
     for (const key of PART_SETTINGS) part[key] = given[key] ?? out[key];
     check(part, `parts[${i}].`);
-    if (!isIn(startUs, 0, durationUs) || !isIn(endUs, 0, Infinity) || part.endUs <= part.startUs) bad(`parts[${i}]`);
+    if (!isIn(startUs, 0, lastUs) || !isIn(endUs, 0, Infinity) || part.endUs <= part.startUs) bad(`parts[${i}]`);
     if (!isIn(speed, SPEEDS.min, SPEEDS.max)) bad(`parts[${i}].speed`);
     if (typeof keepPitch !== 'boolean') bad(`parts[${i}].keepPitch`);
     if (partLengthUs(part) < 1) bad(`parts[${i}]`);
@@ -103,6 +123,20 @@ export function uprightSize({ width: w, height: h, sarNum, sarDen, rotation }) {
   return rotation % 180 === 90 ? { width: h, height: w } : { width: w, height: h };
 }
 
+/**
+ * What the size and the frame rate of the result go by, as a stream has them: the canvas, or `stream` where the edit has
+ * none. A rate such as 29.97 stands for that of television, 30000/1001.
+ */
+export function canvasOf(edit, stream) {
+  if (edit.canvas === null) return stream;
+  const { width, height, fps } = edit.canvas;
+  const near = Math.round(fps);
+  const isWhole = Math.abs(fps - near) < 1e-6;
+  const isSlowed = !isWhole && Math.abs(fps - near / 1.001) < 0.005;
+  const [fpsNum, fpsDen] = isWhole ? [near, 1] : isSlowed ? [near * 1000, 1001] : [Math.round(fps * 1000), 1000];
+  return { width, height, fpsNum, fpsDen, ...NO_TURN };
+}
+
 const turnedSize = (stream, edit) => {
   const { width, height } = uprightSize(stream);
   return edit.rotate % 2 === 0 ? { width, height } : { width: height, height: width };
@@ -117,18 +151,23 @@ export function editedSize(stream, edit) {
 
 /**
  * The piece of the turned picture that `part` shows, in its pixels: `width` and `height` of the tilted frame,
- * and the upright `box` around it.
+ * and the upright `box` around it. `all` is the picture, with black bars where the part shows it whole, in which it lies
+ * at `left` and `top` and is as large as `picture`.
  */
 function shownPiece(stream, edit, part) {
-  const all = turnedSize(stream, edit);
-  const aspect = edit.aspect ?? all.width / all.height;
+  const picture = turnedSize(stream, edit);
+  const canvas = turnedSize(canvasOf(edit, stream), edit);
+  const aspect = edit.aspect ?? canvas.width / canvas.height;
+  const isWhole = part.fit === 'whole';
+  const all = isWhole ? { width: Math.max(picture.width, picture.height * aspect), height: Math.max(picture.height, picture.width / aspect) } : picture;
+  const [left, top] = [(all.width - picture.width) / 2, (all.height - picture.height) / 2];
   const [cos, sin] = [Math.cos, Math.sin].map((f) => f((Math.abs(part.tilt) * Math.PI) / 180));
   let height = Math.min(all.width / (aspect * cos + sin), all.height / (aspect * sin + cos)) / part.zoom;
   if (part.tilt !== 0) height *= 0.995; // nothing from beyond the edge in the corners
   const width = height * aspect;
   const box = { width: Math.min(all.width, width * cos + height * sin), height: Math.min(all.height, width * sin + height * cos) };
   const start = (center, whole, piece) => Math.min(whole - piece, Math.max(0, center * whole - piece / 2));
-  return { width, height, all, box: { ...box, x: start(part.center.x, all.width, box.width), y: start(part.center.y, all.height, box.height) } };
+  return { width, height, all, picture, left, top, box: { ...box, x: start(part.center.x, all.width, box.width), y: start(part.center.y, all.height, box.height) } };
 }
 
 /** Whether an edit leaves every picture as it is, and only takes parts of the file. */
@@ -268,53 +307,94 @@ const n = (x) => String(Number(x.toFixed(6)));
  * colours. `scaler`: FFmpeg's name of the way to another size, the one thing in which what plays may differ from
  * an export.
  */
-const partVideoFilters = (stream, edit, part, size, scaler) =>
-  [shapeFilters(stream, edit, part, size, scaler), colourFilter(part)].filter((f) => f !== null).join(',');
+function partVideoFilters(stream, edit, part, size, scaler) {
+  const [shape, colours] = [shapeFilters(stream, edit, part, size, scaler), colourFilter(part)];
+  if (colours === null) return { videoFilters: shape };
+  return edit.canvas === null ? { videoFilters: `${shape},${colours}` } : { videoFilters: shape, colourFilters: colours };
+}
+
+// Joined pictures all become BT.709; the bridge changes the matrix (see colour_video). FFmpeg's numbers of the primaries
+// that differ enough for a filter: those of BT.601's America count as BT.709's, as in browsers.
+export const OTHER_PRIMARIES = [5, 9, 11, 12];
+
+/**
+ * How the picture of `part` gets into a result of `width` x `height`: `x`, `y`, `w` and `h` of the turned `picture` are cut
+ * out and made as large as `inner`, which lies at `left` and `top` in black of the size of `scale`; a tilted part is cut
+ * out of that. `isBlack`: nothing but the bars is to be seen.
+ */
+function layoutOf(stream, edit, part, { width, height }) {
+  const piece = shownPiece(stream, edit, part);
+  const { picture, box } = piece;
+  // Without the bars: from where to where of the picture.
+  const cut = (start, length, before, whole) => {
+    const from = Math.min(whole, Math.max(0, start - before));
+    return [from, Math.min(whole, Math.max(0, start + length - before)) - from];
+  };
+  const [x, w] = cut(box.x, box.width, piece.left, picture.width);
+  const [y, h] = cut(box.y, box.height, piece.top, picture.height);
+  const isBlack = w < 1 || h < 1;
+  const isCut = !isBlack && (w < picture.width - 0.5 || h < picture.height - 0.5);
+  const scale = part.tilt === 0 ? { width, height } : { width: even((box.width * width) / piece.width), height: even((box.height * height) / piece.height) };
+  const hasBars = !isBlack && (w < box.width - 0.5 || h < box.height - 0.5);
+  if (!hasBars) return { picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner: scale, left: 0, top: 0 };
+  const inner = { width: Math.min(scale.width, even((w * scale.width) / box.width)), height: Math.min(scale.height, even((h * scale.height) / box.height)) };
+  const at = (start, before, all, side, room) => Math.min(room, Math.round((Math.max(0, before - start) * side) / all / 2) * 2);
+  return {
+    picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner,
+    left: at(box.x, piece.left, box.width, scale.width, scale.width - inner.width),
+    top: at(box.y, piece.top, box.height, scale.height, scale.height - inner.height),
+  };
+}
 
 /** What makes a part's pictures as large as the result and shows the right piece of them, as 8-bit yuv420p. */
-export function shapeFilters(stream, edit, part, { width, height }, scaler = 'bicubic') {
+export function shapeFilters(stream, edit, part, size, scaler = 'bicubic') {
   const f = [];
   if (turns[stream.rotation]) f.push(turns[stream.rotation]);
   if (turns[edit.rotate * 90]) f.push(turns[edit.rotate * 90]);
   if (edit.flip) f.push('hflip');
-  const piece = shownPiece(stream, edit, part);
-  const { all, box } = piece;
-  if (box.width < all.width - 0.5 || box.height < all.height - 0.5) {
+  const { picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner, left, top } = layoutOf(stream, edit, part, size);
+  if (isCut) {
     // In fractions, since the pixels of the file need not be square.
-    f.push(`crop=w=iw*${n(box.width / all.width)}:h=ih*${n(box.height / all.height)}:x=iw*${n(box.x / all.width)}:y=ih*${n(box.y / all.height)}`);
+    f.push(`crop=w=iw*${n(w / picture.width)}:h=ih*${n(h / picture.height)}:x=iw*${n(x / picture.width)}:y=ih*${n(y / picture.height)}`);
   }
-  const scale = part.tilt === 0 ? { width, height } : { width: even((box.width * width) / piece.width), height: even((box.height * height) / piece.height) };
-  f.push(`scale=${scale.width}:${scale.height}:flags=${scaler}:out_range=tv`);
-  if (stream.hdr) f.push('scale=out_primaries=bt709:out_transfer=bt709'); // by itself, since it takes less time once it is smaller
+  const joined = edit.canvas !== null;
+  f.push(`scale=${inner.width}:${inner.height}:flags=${scaler}:out_range=tv`);
+  // By itself, since it takes less time once it is smaller.
+  if (stream.hdr) f.push(`scale=out_primaries=bt709:out_transfer=bt709${joined ? ':out_color_matrix=bt709' : ''}`);
+  else if (joined && OTHER_PRIMARIES.includes(stream.primaries)) f.push('scale=out_primaries=bt709:out_color_matrix=bt709');
   f.push('setsar=1', 'format=yuv420p');
-  if (part.tilt !== 0) f.push(`rotate=a=${n((part.tilt * Math.PI) / 180)}:ow=${width}:oh=${height}`);
+  if (isBlack) f.push('lutyuv=y=16:u=128:v=128');
+  if (hasBars) f.push(`pad=${scale.width}:${scale.height}:${left}:${top}:black`);
+  if (part.tilt !== 0) f.push(`rotate=a=${n((part.tilt * Math.PI) / 180)}:ow=${size.width}:oh=${size.height}`);
   return f.join(',');
 }
 
 /**
  * The same as numbers, for a picture that is drawn on the graphics card: where in the decoded picture of `width` x
  * `height` each point of the result is. `at(x, y)`, both 0..1 from the top left, are `[ax * x + bx * y + cx,
- * ay * x + by * y + cy]`, 0..1 as well. It cuts at the whole pixels at which the `crop` filter does.
+ * ay * x + by * y + cy]`, 0..1 as well, and black beyond that. It cuts at the whole pixels at which the `crop` filter does.
  */
 export function placeOf(stream, edit, part, size, { width, height }) {
   const quarters = ((turns[stream.rotation] ? stream.rotation / 90 : 0) + edit.rotate) % 4;
   const [w, h] = quarters % 2 === 0 ? [width, height] : [height, width]; // as it is turned
-  const piece = shownPiece(stream, edit, part);
-  const { all, box } = piece;
+  const shown = layoutOf(stream, edit, part, size);
+  if (shown.isBlack) return { ax: 0, bx: 0, cx: -1, ay: 0, by: 0, cy: -1 };
   let [cw, ch, x, y] = [w, h, 0, 0];
-  if (box.width < all.width - 0.5 || box.height < all.height - 0.5) {
+  if (shown.isCut) {
+    const { picture } = shown;
     const whole = (part, of) => Math.round(Number(n(part / of[0])) * of[1]) & ~1;
-    [cw, ch] = [whole(box.width, [all.width, w]), whole(box.height, [all.height, h])];
-    x = Math.min(w - cw, whole(box.x, [all.width, w]));
-    y = Math.min(h - ch, whole(box.y, [all.height, h]));
+    [cw, ch] = [whole(shown.w, [picture.width, w]), whole(shown.h, [picture.height, h])];
+    x = Math.min(w - cw, whole(shown.x, [picture.width, w]));
+    y = Math.min(h - ch, whole(shown.y, [picture.height, h]));
   }
   const tilt = (part.tilt * Math.PI) / 180;
   const [cos, sin] = [Math.cos(tilt), Math.sin(tilt)];
-  // How large the piece is made before it is tilted.
-  const scaled = part.tilt === 0 ? size : { width: even((box.width * size.width) / piece.width), height: even((box.height * size.height) / piece.height) };
-  let [ax, bx] = [(cos * size.width * cw) / scaled.width / w, (sin * size.height * cw) / scaled.width / w];
-  let [ay, by] = [(-sin * size.width * ch) / scaled.height / h, (cos * size.height * ch) / scaled.height / h];
-  let [cx, cy] = [(x + cw / 2) / w - (ax + bx) / 2, (y + ch / 2) / h - (ay + by) / 2];
+  const { scale, inner, left, top } = shown;
+  let [ax, bx] = [(cos * size.width * cw) / inner.width / w, (sin * size.height * cw) / inner.width / w];
+  let [ay, by] = [(-sin * size.width * ch) / inner.height / h, (cos * size.height * ch) / inner.height / h];
+  // The middle of the one is that of the other.
+  let cx = (x + ((scale.width / 2 - left) * cw) / inner.width) / w - (ax + bx) / 2;
+  let cy = (y + ((scale.height / 2 - top) * ch) / inner.height) / h - (ay + by) / 2;
   if (edit.flip) [ax, bx, cx] = [-ax, -bx, 1 - cx];
   for (let i = 0; i < quarters; i++) [ax, bx, cx, ay, by, cy] = [ay, by, cy, -ax, -bx, 1 - cx];
   return { ax, bx, cx, ay, by, cy };
@@ -396,7 +476,7 @@ function partAudioFilters(edit) {
   const meeting = parts.map((part, i) => {
     const before = parts[i - 1];
     if (before === undefined) return null;
-    const goesOn = before.endUs === part.startUs && before.speed === part.speed && before.keepPitch === part.keepPitch;
+    const goesOn = before.file === part.file && before.endUs === part.startUs && before.speed === part.speed && before.keepPitch === part.keepPitch;
     if (goesOn && settings[i] === settings[i - 1] && !hasFade(before) && !hasFade(part)) return null;
     if (!goesOn || part.speed !== 1) return 0; // the wave itself jumps
     return Math.min(before.fadeOutUs > 0 ? 0 : before.volume, part.fadeInUs > 0 ? 0 : part.volume);
@@ -413,8 +493,13 @@ function partAudioFilters(edit) {
   });
 }
 
-/** The parts as a job takes them, each with its filters and the one of the edit that it is `of`; `fromUs`: those left from there on in the edited video. */
-export function jobParts(stream, edit, size, { fromUs = 0, scaler } = {}) {
+/**
+ * The parts as a job takes them, each with its filters and the one of the edit that it is `of`; `fromUs`: those left from
+ * there on in the edited video. Of joined files `stream` is a function that gives that of a part, and `input` which of
+ * the inputs of the job it is.
+ */
+export function jobParts(stream, edit, size, { fromUs = 0, scaler, input = () => 0 } = {}) {
+  const streamOf = typeof stream === 'function' ? stream : () => stream;
   const sound = partAudioFilters(edit);
   let left = fromUs;
   return edit.parts.flatMap((part, i) => {
@@ -425,7 +510,7 @@ export function jobParts(stream, edit, size, { fromUs = 0, scaler } = {}) {
     if (startUs >= endUs) return [];
     const shift = skip > 0 && sound[i] !== '' ? n(skip / 1e6) : null;
     return [{
-      startUs, endUs, speed, keepPitch, videoFilters: stream === null ? '' : partVideoFilters(stream, edit, part, size, scaler),
+      startUs, endUs, speed, keepPitch, input: input(part), ...(streamOf(part) === null ? { videoFilters: '' } : partVideoFilters(streamOf(part), edit, part, size, scaler)),
       of: part,
       audioFilters: shift === null ? sound[i] : `asetpts=PTS+${shift}/TB,${sound[i]},asetpts=PTS-${shift}/TB`,
     }];

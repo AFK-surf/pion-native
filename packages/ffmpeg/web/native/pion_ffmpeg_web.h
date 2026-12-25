@@ -67,11 +67,14 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *inf
 #define PION_FFMPEG_JCFG_ABITRATE  9
 #define PION_FFMPEG_JCFG_THREADS   10
 #define PION_FFMPEG_JCFG_COPY      11 // 0: encode, 1: copy pictures (re-encode sound), 2: copy both (whole file), 3: copy pictures + smart-cut AAC sound
-#define PION_FFMPEG_JCFG_CELLS     12
+#define PION_FFMPEG_JCFG_INPUTS    12 // 0: one input as it is; else how many are joined, see job_open
+#define PION_FFMPEG_JCFG_CELLS     13
 
 #define PION_FFMPEG_JOB_COPY_PICTURES 1
 #define PION_FFMPEG_JOB_COPY_ALL      2
 #define PION_FFMPEG_JOB_COPY_PARTS    3
+#define PION_FFMPEG_INPUT_DECODE   1 // bits for each joined input: the caller decodes its video,
+#define PION_FFMPEG_INPUT_SOUND    2 // and its sound is taken
 
 #define PION_FFMPEG_JOB_DONE   0 // the input is used up; pull what is left, then finish
 #define PION_FFMPEG_JOB_MORE   1
@@ -80,19 +83,25 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *inf
                                  // has to give all its pictures, and starts anew with a key picture
 
 #define PION_FFMPEG_JOB_MAX_PARTS 10000
-#define PION_FFMPEG_PART_CELLS 6
+#define PION_FFMPEG_PART_CELLS 8
 #define PION_FFMPEG_JOB_MIN_SPEED 62500    // 1/16, in millionths
 #define PION_FFMPEG_JOB_MAX_SPEED 16000000
 #define PION_FFMPEG_JOB_SOUND_RATE 48000 // of a preview
 
 // `texts` holds NUL-terminated strings one after another: input path, output path (MP4), video filters,
-// sound filters, and then those that parts name. `parts` holds `n_parts` times six numbers: start and end
+// sound filters, and then those that parts name. `parts` holds `n_parts` times eight numbers: start and end
 // (us, from the start of the input), speed (millionths) and whether the sound keeps its pitch (0 / 1) of the
 // pieces to take, in the order to put them together; and which strings, counted from the fifth, have the
 // filters that only the pictures and only the sound of this part go through (they may be empty). Those of the
 // pictures must give each picture at once, at its time in the output; those of the sound see the part start
 // at 0 with its speed. The filters for all parts come after them and see one input without gaps that starts
 // at 0. After those of the picture comes a conversion to yuv420p.
+// The seventh number says from which input the part is, 0 but for joined ones: `cfg` then goes on with
+// PION_FFMPEG_INPUT_* bits for each input, and `texts` has the paths of the second and all others between the sound
+// filters and what parts name. Whatever the inputs are, the output is BT.709 in studio range (where FFmpeg encodes, as it is by
+// its height) with 48 kHz stereo sound, of which PION_FFMPEG_JCFG_AUDIO says whether there is any; parts without are silent.
+// The eighth number is a string like the fifth: what the pictures of the part go through after those filters. Those of joined
+// files are BT.709 from there on, so what changes colours belongs there.
 // An empty output path makes a preview: the caller pulls the pictures and the sound, and there is
 // nothing to finish. It needs PION_FFMPEG_JCFG_ENCODE.
 int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int64_t *parts, int32_t n_parts,

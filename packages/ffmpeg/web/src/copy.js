@@ -52,6 +52,7 @@ export function isWholeFile(info, edit) {
  * it says `at` which end of which part, and the nearest places before and after where a cut would do, null where none is near.
  */
 export async function planCopy(ff, { blob, info, edit, size, signal }) {
+  if (edit.canvas !== null) return no('changed'); // so it is for joined files, which have no `blob` here
   const against = whyNot(info, edit, size, blob.size);
   if (against !== null) return against;
   const reader = ff.openReader(blob, { video: false, audio: false });

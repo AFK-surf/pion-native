@@ -6533,6 +6533,11 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
             if ((pkt->flags & AV_PKT_FLAG_KEY) == 0 || (!c->whole_start && t < c->start_us)) {
                 return 0;
             }
+            // Where one edit of a MOV file follows another, a later keyframe can come first, as the end of the
+            // edit before that is not shown.
+            if (!c->whole_start && t > c->start_us && (pkt->flags & AV_PKT_FLAG_DISCARD) != 0) {
+                return 0;
+            }
             if (bounded && t >= c->end_us) {
                 lane->done = 1;
                 return 0;

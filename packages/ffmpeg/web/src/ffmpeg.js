@@ -12,6 +12,7 @@ export const INVALID_DATA = -1094995529;
 export const NO_PICTURE = -10101; // the engine's own, beyond those of the bridge
 export const NO_SOUND = -10102;
 export const NO_MEMORY = -10009;
+export const CUT_SHORT = -10061;
 const IO_ERROR = -29;
 const READER_CELLS = 32; // of numbers for a reader; the core checks that it takes no more
 export const COPY = { NONE: 0, PICTURES: 1, ALL: 2, PARTS: 3 };
@@ -161,12 +162,12 @@ class Ffmpeg {
   }
 
   /**
-   * `inputs`: `{ blob, decodeOutside, sound }` of each file; `joined`: they need not be alike, see job_open in
+   * `inputs`: `{ blob, decodeOutside, sound, cutShort }` of each file, the last if it is known to lack its end; `joined`: they need not be alike, see job_open in
    * native/pion_ffmpeg_web.h. An error of one of them says which in `input`. A single file may be given as its Blob, with
    * the rest in `o`.
    */
   openJob(from, output, o) {
-    const inputs = from instanceof Blob ? [{ blob: from, decodeOutside: o.decodeOutside, sound: o.audio }] : from;
+    const inputs = from instanceof Blob ? [{ blob: from, decodeOutside: o.decodeOutside, sound: o.audio, cutShort: o.cutShort }] : from;
     const opened = inputs.map(({ blob }, input) => Object.assign(this.files.add(inputFile(blob)), { input }));
     const target = output && this.files.add(output); // none: a preview
     const files = target ? [...opened, target] : opened;
@@ -175,7 +176,8 @@ class Ffmpeg {
     const cfg = [
       Number(inputs[0].decodeOutside), Number(o.encodeOutside), Number(o.video), Number(o.audio),
       o.width, o.height, o.fpsNum, o.fpsDen, o.videoBitRate, o.audioBitRate, o.threads ?? 1, o.copy ?? COPY.NONE, o.joined ? inputs.length : 0,
-      Number(o.mix ?? false), ...(o.joined ? inputs.map(({ decodeOutside, sound }) => Number(decodeOutside) + 2 * Number(sound)) : []),
+      Number(o.mix ?? false), Number(inputs[0].cutShort ?? false),
+      ...(o.joined ? inputs.map(({ decodeOutside, sound, cutShort = false }) => Number(decodeOutside) + 2 * Number(sound) + 4 * Number(cutShort)) : []),
     ];
     try {
       const h = this.withBytes(work.texts, (t, n) =>
@@ -241,7 +243,7 @@ class Reader {
     const at = ff.cells + 128;
     const n = Number(ff.check(ff.core._pion_ffmpeg_web_reader_config(this.handle, index, at, ff.cells)));
     const [profile, level, depth, primaries, transfer, guessed, matrix, full] = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => ff.cell(i));
-    return { profile, level, depth, primaries, transfer, lengthGuessed: guessed === 1, matrix, fullRange: full === 1, description: n > 0 ? ff.take(at, n) : null };
+    return { profile, level, depth, primaries, transfer, lengthGuessed: guessed === 1, matrix, fullRange: full === 1, missingFromUs: ff.known(8), indexedUntilUs: ff.known(9), description: n > 0 ? ff.take(at, n) : null };
   }
 
   /**
@@ -303,8 +305,16 @@ class Job {
         this.check(ff.core._pion_ffmpeg_web_job_restart(this.handle, t, n, p, parts.length, Number(near)))));
   }
 
+  /** An error has in `atUs` how far the file could be read, or null. */
   step() {
-    return this.check(this.ff.core._pion_ffmpeg_web_job_step(this.handle, this.ff.cells));
+    const { ff } = this;
+    const value = ff.core._pion_ffmpeg_web_job_step(this.handle, ff.cells);
+    const atUs = ff.known(6);
+    try {
+      return this.check(value);
+    } catch (error) {
+      throw Object.assign(error.code === CUT_SHORT ? new FfmpegError(CUT_SHORT, 'the rest of the file is missing') : error, { atUs });
+    }
   }
 
   /**

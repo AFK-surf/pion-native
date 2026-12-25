@@ -15,6 +15,7 @@ import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
 import { Timeline } from '../src/timeline.js';
+import { isCutShort, isIndexCutOff } from '../src/whole.js';
 import { serve } from '../serve.mjs';
 
 const S = 1e6;
@@ -717,4 +718,71 @@ test('where nothing is heard from there on, the clock waits for the pictures', a
   playback.tick();
   assert.deepEqual([playback.state, playback.positionUs], ['waiting', 0.72 * S]);
   playback.stop();
+});
+
+test('a file that names a length says whether its end is there', async () => {
+  const box = (type, size, body = size - 8) => [0, 0, size >> 8, size & 255, ...Buffer.from(type), ...Array(body).fill(0)];
+  const is = (format, ...bytes) => isCutShort(new Blob([Uint8Array.from(bytes.flat())]), format);
+  const [mkv, mp4] = ['matroska,webm', 'mov,mp4,m4a,3gp,3g2,mj2'];
+  const header = [0x1a, 0x45, 0xdf, 0xa3, 0x83, 1, 2, 3, 0x18, 0x53, 0x80, 0x67];
+  assert.equal(await is(mkv, header, [0x01, 0, 0, 0, 0, 0, 0, 4], [1, 2, 3, 4]), false);
+  assert.equal(await is(mkv, header, [0x01, 0, 0, 0, 0, 0, 0, 5], [1, 2, 3, 4]), true);
+  assert.equal(await is(mkv, header, [0x01, 255, 255, 255, 255, 255, 255, 255], [1, 2, 3, 4]), false); // not known
+  assert.equal(await is(mkv, header), false);
+  assert.equal(await is(mkv, [1, 2, 3]), false);
+  assert.equal(await is(mp4, box('moov', 16), box('moof', 16), box('mdat', 300)), false);
+  assert.equal(await is(mp4, box('moov', 16), box('moof', 16), box('mdat', 300, 200)), true);
+  assert.equal(await is(mp4, box('moov', 16), box('mdat', 300, 200)), false); // the index says it better
+  assert.equal(await is(mp4, box('moof', 16), box('mdat', 0, 200)), false); // up to the end
+  assert.equal(await is(mp4, box('moof', 16), box('mdat', 4, 200)), false);
+  // What stands behind the last fragment, and a list of all in front.
+  const word = (n) => [n >>> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255];
+  const fragment = (n) => [...box('moof', 24, 0), ...word(16), ...Buffer.from('mfhd'), ...word(0), ...word(n), ...box('mdat', 40)];
+  const list = (isLong, first, ...sizes) => {
+    const inside = [isLong ? 1 : 0, 0, 0, 0, ...word(1), ...word(1000), ...(isLong ? [...word(0), ...word(0), ...word(0)] : word(0)), ...word(first), 0, 0, 0, sizes.length, ...sizes.flatMap((n) => [...word(n), ...word(1000), ...word(0)])];
+    return [...word(inside.length + 8), ...Buffer.from('sidx'), ...inside];
+  };
+  assert.equal(await is(mp4, box('moov', 16), fragment(1), fragment(2)), false);
+  assert.equal(await is(mp4, box('moov', 16), fragment(1), fragment(2).slice(0, -1)), true);
+  assert.equal(await is(mp4, box('moov', 16), fragment(1), fragment(2).slice(0, 10)), true);
+  assert.equal(await is(mp4, box('moov', 16), fragment(1), fragment(2), [1, 2, 0, 0, ...Buffer.from('SEFH'), 9, 9]), false); // a camera's own
+  for (const isLong of [false, true]) {
+    for (const first of [0, 5]) {
+      const between = first === 0 ? [] : [box('free', 8).slice(0, 5)];
+      assert.equal(await is(mp4, box('moov', 16), list(isLong, first, 64, 64), ...between, fragment(1), fragment(2)), false);
+      if (first === 0) assert.equal(await is(mp4, box('moov', 16), list(isLong, first, 64, 64), fragment(1)), true);
+    }
+    assert.equal(await is(mp4, box('moov', 16), list(isLong, 0, 64, 64)), true);
+    assert.equal(await is(mp4, box('moov', 16), list(isLong, 0, 64, 64).slice(0, 30)), true);
+    assert.equal(await is(mp4, box('moov', 16), fragment(1), list(isLong, 0, 64)), true); // one list for each
+  }
+  // A long film has thousands of them: few reads tell.
+  let reads = 0;
+  class Counted extends Blob {
+    slice(...where) {
+      reads++;
+      return super.slice(...where);
+    }
+  }
+  const film = [box('moov', 16), ...Array.from({ length: 7200 }, (_, i) => fragment(i + 1))].map((bytes) => Uint8Array.from(bytes));
+  for (const [end, isCut] of [[[], false], [[box('moof', 16, 2)], true]]) {
+    reads = 0;
+    assert.equal(await isCutShort(new Counted([...film, ...end.map((bytes) => Uint8Array.from(bytes))]), mp4), isCut);
+    assert.ok(reads < 12, `${reads} reads`);
+  }
+  const lacks = (isOpen, ...bytes) => isIndexCutOff(new Blob([Uint8Array.from(bytes.flat())]), isOpen);
+  assert.equal(await lacks(false, box('ftyp', 16), box('mdat', 300, 200)), true);
+  assert.equal(await lacks(false, box('ftyp', 16), box('mdat', 300)), true);
+  assert.equal(await lacks(false, box('ftyp', 16), box('mdat', 300), box('moov', 200)), false);
+  assert.equal(await lacks(false, box('ftyp', 16)), false);
+  assert.equal(await lacks(false, [...Buffer.from('once upon a time')]), false);
+  const index = (...inside) => [...box('moov', 200, 0), ...inside.flat()];
+  assert.equal(await lacks(true, index(box('mvhd', 16), box('trak', 100, 20))), true);
+  assert.equal(await lacks(true, index(box('mvhd', 16), box('trak', 100))), true); // another one may have come
+  assert.equal(await lacks(true, index(box('mvhd', 16), box('trak', 100), box('udta', 68, 20))), false);
+  for (const isOpen of [false, true]) {
+    assert.equal(await lacks(isOpen, box('ftyp', 16), box('mdat', 300), box('moov', 200, 100)), true); // a piece of it
+    assert.equal(await lacks(isOpen, box('ftyp', 16), box('moov', 200), box('mdat', 300, 200)), false); // all of it, and not all of the rest
+  }
+  assert.equal(await is('mpegts', box('moof', 16), box('mdat', 300, 200)), false);
 });

@@ -3,16 +3,18 @@
 
 import { cardFor } from './card.js';
 import { isWholeFile, planCopy, soundStays } from './copy.js';
-import { COPY, FfmpegError, INVALID_DATA, loadFfmpeg, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
+import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, loadFfmpeg, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
 import { openOutput } from './files.js';
 import { canvasOf, complete, editedSize, fitInside, outputRate, shownAt } from './edit.js';
 import { decoderFor, simplerEncoder } from './codecs.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
 import { breathe, copyPictures, inputsOf, madeBy, outsideEncoder, overlayPixels, transcode } from './transcode.js';
+import { isCutShort, isIndexCutOff } from './whole.js';
 
 const NO_STREAM = -10004;
 const NO_DECODER = -10005;
+const NO_INDEX = 'the file breaks off, and its index is not whole';
 const HDR = [16, 18]; // FFmpeg's AVColorTransferCharacteristic: PQ, HLG
 
 let loading = null;
@@ -48,9 +50,16 @@ async function outliving(work) {
 
 /** What is in the file. The streams to use are found even when FFmpeg has no decoder for them. */
 async function probe(ff, blob, signal) {
-  const reader = anyReader(ff, blob);
+  let reader;
+  try {
+    reader = anyReader(ff, blob);
+  } catch (error) {
+    if (!error.cause && [INVALID_DATA, EOF, NO_STREAM].includes(error.code) && (await isIndexCutOff(blob, false))) throw new FfmpegError(CUT_SHORT, NO_INDEX);
+    throw error;
+  }
   try {
     const info = reader.info();
+    if (info.format.includes('mp4') && (await isIndexCutOff(blob, true))) throw new FfmpegError(CUT_SHORT, NO_INDEX);
     const pick = (kind) => info.streams.find((s) => s.kind === kind && !s.attachedPicture)?.index ?? null;
     const decodable = { video: info.video !== null, audio: info.audio !== null }; // by FFmpeg
     info.video ??= pick('video');
@@ -64,11 +73,31 @@ async function probe(ff, blob, signal) {
       // The pictures of HDR (HLG and PQ) are brought down to the range and the colours of others.
       Object.assign(stream, HDR.includes(transfer) ? { matrix, hdr: { primaries, transfer } } : { matrix, fullRange, primaries });
     }
+    const isLengthSaid = info.durationUs !== null;
     info.durationUs ??= await lengthOf(ff, blob, signal);
+    info.missing = await missingOf(reader, blob, info, isLengthSaid);
+    if (info.missing?.fromUs === 0) throw new FfmpegError(CUT_SHORT, 'the file breaks off before the first picture or sound');
+    if (info.missing?.fromUs) Object.assign(info, { durationUs: info.missing.fromUs, bitRate: 0 }); // the rate was worked out by the length
     return { info, decodable, config };
   } finally {
     reader.close();
   }
+}
+
+/**
+ * What is not there of a file that breaks off, or null: `{ fromUs, lengthUs }`, from when on, or null where only reading
+ * all of it would tell, and how long the whole was, or null. With an index the shorter of picture and sound counts.
+ */
+async function missingOf(reader, blob, info, isLengthSaid) {
+  const configs = [info.video, info.audio].filter((index) => index !== null).map((index) => reader.config(index));
+  const least = (name) => configs.reduce((us, config) => (config[name] === null ? us : Math.min(us, config[name])), Infinity);
+  const fromUs = least('missingFromUs');
+  const isShort = await isCutShort(blob, info.format);
+  if (fromUs < Infinity) return fromUs < info.durationUs ? { fromUs, lengthUs: isShort ? null : info.durationUs } : null;
+  if (!isShort) return null;
+  // Between two fragments, or in the head of one: up to there all is whole.
+  if (info.format.includes('mp4')) return { fromUs: Math.min(least('indexedUntilUs'), info.durationUs), lengthUs: null };
+  return isLengthSaid ? { fromUs: null, lengthUs: info.durationUs } : { fromUs: info.durationUs, lengthUs: null };
 }
 
 function anyReader(ff, blob) {
@@ -335,6 +364,7 @@ function reason(error) {
   if (error.code === NO_SOUND) return 'no-sound';
   if (error.code === NO_MEMORY || (error instanceof RangeError && !error.message.startsWith('edit.'))) return 'out-of-memory';
   if (error.code === INVALID_DATA) return 'not-a-video';
+  if (error.code === CUT_SHORT) return 'incomplete';
   return error instanceof RangeError ? 'bad-edit' : 'failed';
 }
 
@@ -356,8 +386,8 @@ onmessage = async ({ data: { id, op, ...message } }) => {
     const result = await ops[op]({ ...message, signal: abort.signal, tell });
     postMessage({ id, result }, result instanceof ImageBitmap ? [result] : []);
   } catch (error) {
-    const { number: file } = error; // of joined ones, the one that it is about
-    postMessage({ id, error: { reason: reason(error), code: error.code, outside: error.outside, file, sound: error.sound, message: `${file === undefined ? '' : `file ${file}: `}${error.message}${error.cause ? ` (${error.cause.message})` : ''}` } });
+    const { number: file, atUs = null } = error; // `file`: of joined ones, the one that it is about
+    postMessage({ id, error: { reason: reason(error), code: error.code, outside: error.outside, file, atUs, sound: error.sound, message: `${file === undefined ? '' : `file ${file}: `}${error.message}${atUs === null ? '' : `, ${(atUs / 1e6).toFixed(1)} s into it`}${error.cause ? ` (${error.cause.message})` : ''}` } });
   } finally {
     running.delete(id);
   }

@@ -373,6 +373,7 @@ typedef struct job {
     int moved_on;               // the demuxer is no longer where it was opened
     int ended;                  // the part is over, the next one not entered
     int over;                   // everything was read and the decoders are empty
+    int64_t read_us[2];         // when the last packet of the pictures and of the sound ends, by the file; -1: the part had none
     int too_large;              // there was no memory for a picture beyond MOST_PIXELS, which was left out
     int usual;                  // a picture came that is not that large
     AVFrame *in;                // the caller's decoder writes here
@@ -3110,6 +3111,7 @@ static int enter_part(job_t *j) {
     j->part_audio.text = j->part_texts[p[5]];
     j->begun = 0;
     j->undated = 0;
+    j->read_us[0] = j->read_us[1] = -1;
     j->video_over = j->video_index < 0;
     j->audio_over = r->audio[0].index < 0;
     r->video.next_us = j->start_us;
@@ -3166,6 +3168,12 @@ static int end_part(job_t *j) {
     return rc;
 }
 
+// Whether the input, which is known to lack its end, ended before the part did. The streams of a whole one end at times that
+// differ a little, and so does the length that it names: so the longer of the two counts.
+static int is_cut_short(const job_t *j) {
+    return (j->inputs[j->input] & PION_FFMPEG_INPUT_CUT_SHORT) != 0 && FFMAX(j->read_us[0], j->read_us[1]) + 100000 < j->end_us;
+}
+
 static int job_step(job_t *j, int64_t *info) {
     reader_t *r = j->r;
     int rc = AVERROR_EOF;
@@ -3184,6 +3192,9 @@ static int job_step(job_t *j, int64_t *info) {
     j->moved_on = 1;
     if (!j->video_over || !j->audio_over) {
         rc = av_read_frame(r->fmt, r->pkt);
+    }
+    if (rc == AVERROR_EOF && (!j->video_over || !j->audio_over) && is_cut_short(j)) {
+        return PION_FFMPEG_E_CUT_SHORT;
     }
     if (rc == AVERROR_EOF) {
         rc = end_part(j);
@@ -3214,8 +3225,15 @@ static int job_step(job_t *j, int64_t *info) {
         return rc;
     }
     AVPacket *p = r->pkt;
+    if (j->copy.mode != 0 && (p->flags & AV_PKT_FLAG_CORRUPT) != 0 && strstr(r->fmt->iformat->name, "mp4") != NULL) {
+        return PION_FFMPEG_JOB_MORE; // half a packet, where the file breaks off. In a transport stream the flag can mean less
+    }
     AVRational tb = r->fmt->streams[p->stream_index]->time_base;
     int64_t ts = p->dts != AV_NOPTS_VALUE ? p->dts : p->pts; // no picture is shown before it is decoded
+    int which = p->stream_index == j->video_index ? 0 : p->stream_index == r->audio[0].index ? 1 : -1;
+    if (which >= 0 && ts != AV_NOPTS_VALUE) {
+        j->read_us[which] = FFMAX(j->read_us[which], clamp_us(near_us(ts, tb) - r->start_us) + clamp_us(near_us(p->duration, tb)));
+    }
     int64_t end_us = p->stream_index == r->audio[0].index
                          ? (j->copy.audio != NULL && j->copy.mode == PION_FFMPEG_JOB_COPY_PARTS
                                 ? (goes_on(j, j->part + 1) ? j->end_us : j->copy.run_end_us + 50000)
@@ -3406,7 +3424,8 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
         memcpy(j->inputs, cfg + PION_FFMPEG_JCFG_CELLS, (size_t)j->n_inputs * sizeof(*j->inputs));
     } else {
         j->inputs[0] = (cfg[PION_FFMPEG_JCFG_DECODE] != 0 ? PION_FFMPEG_INPUT_DECODE : 0) |
-                       (cfg[PION_FFMPEG_JCFG_AUDIO] != 0 ? PION_FFMPEG_INPUT_SOUND : 0);
+                       (cfg[PION_FFMPEG_JCFG_AUDIO] != 0 ? PION_FFMPEG_INPUT_SOUND : 0) |
+                       (cfg[PION_FFMPEG_JCFG_CUT_SHORT] != 0 ? PION_FFMPEG_INPUT_CUT_SHORT : 0);
     }
     j->preview = text[1][0] == 0;
     j->copy.mode = (int)cfg[PION_FFMPEG_JCFG_COPY];
@@ -3637,10 +3656,10 @@ int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     ENTER_JOB(j)
+    int rc = PION_FFMPEG_JOB_MORE;
     if (j->copy.mode != 0) {
         int packets = 0;
         int64_t bytes = 0;
-        int rc = PION_FFMPEG_JOB_MORE;
         while (rc == PION_FFMPEG_JOB_MORE && packets < 512 && bytes < (INT64_C(8) << 20)) {
             j->copy.last_pkt_bytes = 0;
             rc = job_step(j, info);
@@ -3650,9 +3669,13 @@ int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info) {
             packets++;
             bytes += j->copy.last_pkt_bytes;
         }
-        return leave(s, rc);
+    } else {
+        rc = job_step(j, info);
     }
-    return leave(s, job_step(j, info));
+    // Where one of the two stopped earlier, that is how far there is all.
+    int64_t a = j->read_us[0], b = j->read_us[1];
+    info[6] = a < 0 && b < 0 ? PION_FFMPEG_UNKNOWN : a < 0 ? b : b < 0 ? a : FFMIN(a, b);
+    return leave(s, rc);
 }
 
 int64_t pion_ffmpeg_web_job_hurry(int64_t h, int64_t late_us, int32_t skip) {
@@ -4269,6 +4292,35 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t h, uint8_t **out, int64_t *info) {
     return n;
 }
 
+// From when on the file no longer has all that its index names. Only the index of MP4 and MOV tells where each packet lies.
+// It goes by the times of decoding: no picture that is missing is shown before it would be decoded.
+static int64_t missing_from(const reader_t *r, AVStream *st) {
+    int64_t from = PION_FFMPEG_UNKNOWN;
+    int64_t size = r->fmt->pb != NULL && strstr(r->fmt->iformat->name, "mp4") != NULL ? avio_size(r->fmt->pb) : -1;
+    int n = size >= 0 ? avformat_index_get_entries_count(st) : 0;
+    for (int i = 0; i < n; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(st, i);
+        if (e != NULL && e->pos > size - e->size) {
+            int64_t us = FFMAX(clamp_us(rel_us(r, st, e->timestamp)), 0);
+            from = from == PION_FFMPEG_UNKNOWN ? us : FFMIN(from, us);
+        }
+    }
+    return from;
+}
+
+// When the last packet ends that the index names, as if it were as long as the one before. The index of MP4 in fragments is
+// made of those that are there, whatever a list at the beginning of the file says of others.
+static int64_t indexed_until(const reader_t *r, AVStream *st) {
+    int n = avformat_index_get_entries_count(st);
+    const AVIndexEntry *last = n > 0 ? avformat_index_get_entry(st, n - 1) : NULL;
+    const AVIndexEntry *before = n > 1 ? avformat_index_get_entry(st, n - 2) : last;
+    if (last == NULL || before == NULL) {
+        return PION_FFMPEG_UNKNOWN;
+    }
+    int64_t us = clamp_us(rel_us(r, st, last->timestamp));
+    return FFMAX(clamp_us(us + (us - clamp_us(rel_us(r, st, before->timestamp)))), 0);
+}
+
 int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, int64_t *info) {
     if (out == NULL || info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -4296,6 +4348,8 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
             info[6] = -1;
         }
         info[7] = par->color_range == AVCOL_RANGE_JPEG;
+        info[8] = missing_from(r, r->fmt->streams[index]);
+        info[9] = indexed_until(r, r->fmt->streams[index]);
         n = par->extradata_size;
         if (n > 0) {
             *out = malloc((size_t)n);

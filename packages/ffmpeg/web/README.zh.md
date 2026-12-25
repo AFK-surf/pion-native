@@ -74,7 +74,7 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 
 **每一段可以有自己的设置**：段里写了 `look`、`brightness`、`contrast`、`saturation`、`warmth`、`volume`、`zoom`、`center` 和 `tilt`，就代替整个剪辑的同名设置。段里的 `fadeInUs` 和 `fadeOutUs` 是这一段自己的淡入淡出，按剪辑后视频的时间算，和整个视频的淡入淡出叠加。`aspect`、`rotate` 和 `flip` 只能用于整个视频，写在段里会报 `bad-edit`。设置从这一段的第一帧开始生效。在设置改变的地方，或者一段在文件里不是紧接着上一段的结尾，两边各有 5 毫秒的音量渐变，免得声音「咔」的一响；这不占用时间。其他的段直接接上。
 
-**在视频下面垫声音**，比如音乐：`sounds` 是 `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs }]`，最多 100 个，`play`、`plan` 和 `export` 的写法一样。`media` 是一个打开的、有声音的文件；`startUs` 到 `endUs` 是取其中哪一段（不写就是全部）；`atUs` 是它在剪辑后的视频里什么时候开始。除了 `media` 都可以不写。它们可以重叠，和视频自己的声音相加；视频的 `volume` 不影响它们，整个视频的淡入淡出会影响。超出视频结尾的部分会剪掉，`fadeOutUs` 也就在那里结束。没有声音的视频这样就有了声音。这时导出的声音是双声道、48 kHz。其中某一个出错时，错误的 `sound` 里有它的编号。它们不属于剪辑（edit），因为文件不是普通数据。
+**在视频下面垫声音**，比如音乐：`sounds` 是 `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs }]`，最多 100 个，`play`、`plan` 和 `export` 的写法一样。`media` 是一个打开的、有声音的文件；`startUs` 到 `endUs` 是取其中哪一段（不写就是全部）；`atUs` 是它在剪辑后的视频里什么时候开始。除了 `media` 都可以不写。它们可以重叠，和视频自己的声音相加；视频的 `volume` 不影响它们，整个视频的淡入淡出会影响。超出视频结尾的部分会剪掉，`fadeOutUs` 也就在那里结束。没有声音的视频这样就有了声音。这时导出的声音是双声道、48 kHz。其中某一个出错时，错误的 `sound` 里有它的编号；它的文件缺了后面，而要用的那一段超出了还在的部分，导出也会这样报 `incomplete`（见下文；播放时从那里起它没有声音）。它们不属于剪辑（edit），因为文件不是普通数据。
 
 **太响的地方**会压到 -3 dB：在它到来前 5 毫秒压下来，过后再慢慢恢复，而不是直接削掉。只在有 `sounds`，或者有大于 1 的 `volume` 时才这样做。这时导出的声音是双声道、48 kHz，画面会重新编码（问能不能复制时，`plan` 给的原因是 `volume`）。两样都没有，声音就保持原来的响度。
 
@@ -92,7 +92,17 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 
 帧率比 canvas 高的会丢掉一些画面，低的会重复一些，都按时间来算。颜色全部变成 BT.709，转换时以每个文件自己写明的颜色为准；如果由 FFmpeg 编码，而且高度不到 720 行，用的是 BT.601，文件里也会这样标明。声音是双声道、48 kHz；没有声音的段，在它的画面期间是静音；如果所有文件都没有声音，结果也没有。和某一个文件有关的 `EngineError`，它的 `file` 里有那个文件的编号。一个文件关闭之后，正在用它做的东西都会结束，导出除外；用到它的剪辑会以 `closed` 失败；其他的照常，`lengthUs` 仍然能回答，`add` 也可以把它的编号给别的文件。`close` 会结束用这几个文件一起做的东西，但不包括导出；文件本身仍然开着。
 
-**错误**都是带 `reason` 的 `EngineError`：`cancelled`、`closed`（文件或引擎已经关闭）、`busy`（上一个导出还没完成）、`not-a-video`、`no-decoder`、`no-picture`（文件里没有画面，或者没有一张完整的）、`no-sound`（声音同理）、`bad-edit`、`no-space`、`file-gone`、`out-of-memory`、`failed`。剪辑里如果有表格中没有的字段、数值或类型，就是 `bad-edit`；引擎不会去猜。
+**错误**都是带 `reason` 的 `EngineError`：`cancelled`、`closed`（文件或引擎已经关闭）、`busy`（上一个导出还没完成）、`not-a-video`、`no-decoder`、`no-picture`（文件里没有画面，或者没有一张完整的）、`no-sound`（声音同理）、`bad-edit`、`no-space`、`file-gone`、`incomplete`（见下文）、`out-of-memory`、`failed`。剪辑里如果有表格中没有的字段、数值或类型，就是 `bad-edit`；引擎不会去猜。
+
+**后面缺了一截的文件**，比如没下载完的：文件完整时 `media.missing` 是 null，否则是 `{ fromUs, lengthUs }`。
+
+- **带索引的 MP4 和 MOV**，一打开就知道从什么时候起缺了：`fromUs`，画面和声音里先断的那个为准。`durationUs` 也就变成它，其他一切照常，用的是还在的部分；`lengthUs` 是原来有多长。
+- **分段的 MP4** 也一样，只是 `lengthUs` 是 null，因为它们不说原来有多长。原样复制这种文件时，结尾可能多出最多大约一秒，有画面，没有声音。
+- **MKV 和 WebM** 只说得出缺了东西，`fromUs` 是 null（没写自己有多长的，还剩多少就算多长，`fromUs` 就是那个时间）。导出如果用到了缺的部分，会以 `incomplete` 失败，不留下文件，错误的 `atUs` 是文件里的那个时间。在它之前什么都不缺：到 `atUs` 为止的导出能成功。只要是文件读不下去的错误，都带有这个时间。
+- **打不开的**：索引放在文件最后的 MP4 和 MOV，后面一断，索引就没了或者不完整；还没到第一张画面或第一段声音就断了的文件。报的也是 `incomplete`。
+- **认不出来的**：传输流（TS）不说自己原来有多长，会当成一个短一些的文件。
+
+文件中间损坏不属于这种情况。
 
 **导出的文件有多大**：`videoBitRate` 是画面编码器的平均目标，单位是比特每秒，1000 到 1e9；画面很短或者变化很多时，实际会超过它。这个数是按 H.264 定的；如果只能由 FFmpeg 编码成 MPEG-4 Part 2，会用它的两倍。不写的话，是每像素 0.1 比特，至少 400 kbit/s，和原文件的码率无关。声音另加 160 kbit/s。如果要的码率超过浏览器的 H.264 编码器能接受的（Chrome 接受了 100 Mbit/s，没有接受 300），导出就变成 MPEG-4 Part 2。`plan` 的 `encodedBy` 会事先说明，除非浏览器要到编码时才发现（Chrome 在 370 Mbit/s 时就是这样）：以导出结果里的为准。
 

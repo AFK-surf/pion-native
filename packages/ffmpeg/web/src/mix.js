@@ -38,7 +38,7 @@ class Sound {
     this.until = samplesIn(endUs - fromUs);
     this.how = {
       parts: [{ startUs: startUs + beginUs - atUs, endUs: startUs + endUs - atUs, speed: 1 }], video: false, audio: true, decodeOutside: false, encodeOutside: true,
-      width: 0, height: 0, fpsNum: 0, fpsDen: 1, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: soundFilters(sound, edit, beginUs),
+      cutShort: sound.cutShort, width: 0, height: 0, fpsNum: 0, fpsDen: 1, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: soundFilters(sound, edit, beginUs),
     };
   }
 

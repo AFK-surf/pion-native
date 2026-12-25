@@ -27,10 +27,13 @@
 int32_t pion_ffmpeg_web_ran_out(void);
 
 // The configuration record of stream `index` (`avcC`, `hvcC`, ...) into `*out`, freed with
-// pion_ffmpeg_free. info[8]: profile, level, bits per sample (each -1 = unknown), AVColorPrimaries and
+// pion_ffmpeg_free. info[10]: profile, level, bits per sample (each -1 = unknown), AVColorPrimaries and
 // AVColorTransferCharacteristic (2 = unknown), 1 when the duration of the input is only a guess from its size
 // and bit rate, the AVColorSpace that the file or its pictures name (2 = neither does, -1 = FFmpeg cannot tell, as it
-// has no decoder for them), and 1 when they say that they use the full range of numbers. Returns the length of the record; 0 = the stream has none.
+// has no decoder for them), 1 when they say that they use the full range of numbers, from when on (us, from the start
+// of the input) the file has no longer all that the index of an MP4 or MOV file names (PION_FFMPEG_UNKNOWN: it has), and
+// when the last packet ends that FFmpeg's index of the stream has (us, likewise; PION_FFMPEG_UNKNOWN: it has none).
+// Returns the length of the record; 0 = the stream has none.
 int64_t pion_ffmpeg_web_reader_config(int64_t reader, int32_t index, uint8_t **out, int64_t *info);
 
 // For files that do not say how long they are: reads some packets on without decoding them and gives in
@@ -70,13 +73,17 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *inf
 #define PION_FFMPEG_JCFG_COPY      11 // 0: encode, 1: copy pictures (re-encode sound), 2: copy both (whole file), 3: copy pictures + smart-cut AAC sound
 #define PION_FFMPEG_JCFG_INPUTS    12 // 0: one input as it is; else how many are joined, see job_open
 #define PION_FFMPEG_JCFG_MIX       13 // 1: the output has sound, whether the input has any or not, and the caller gives it; not with COPY
-#define PION_FFMPEG_JCFG_CELLS     14
+#define PION_FFMPEG_JCFG_CUT_SHORT 14 // 1: the one input is known to lack its end, as PION_FFMPEG_INPUT_CUT_SHORT for joined ones
+#define PION_FFMPEG_JCFG_CELLS     15
 
 #define PION_FFMPEG_JOB_COPY_PICTURES 1
 #define PION_FFMPEG_JOB_COPY_ALL      2
 #define PION_FFMPEG_JOB_COPY_PARTS    3
 #define PION_FFMPEG_INPUT_DECODE   1 // bits for each joined input: the caller decodes its video,
 #define PION_FFMPEG_INPUT_SOUND    2 // and its sound is taken
+#define PION_FFMPEG_INPUT_CUT_SHORT 4 // it lacks its end: a part that goes on where it stops is PION_FFMPEG_E_CUT_SHORT
+
+#define PION_FFMPEG_E_CUT_SHORT (-10061)
 
 #define PION_FFMPEG_JOB_DONE   0 // the input is used up; pull what is left, then finish
 #define PION_FFMPEG_JOB_MORE   1
@@ -115,9 +122,10 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
                                     int32_t n_parts, int32_t near_ok);
 
 // Reads one packet and does everything FFmpeg can do with it. The caller pulls (when it encodes)
-// before each step, so that no more than a few pictures wait. For PION_FFMPEG_JOB_PACKET, info[6]:
+// before each step, so that no more than a few pictures wait. For PION_FFMPEG_JOB_PACKET, info[7]:
 // data pointer (until the next step), length, pts (us, as the frame has to be pushed), duration (us),
 // key (0 / 1), whether a decoder can start over with it (0 / 1; key pictures of an open GOP refer back).
+// info[6], whatever it answers: up to when the current part was read, from the start of its input (us; PION_FFMPEG_UNKNOWN: nothing yet).
 int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info);
 // For a preview that plays and has no time for every picture: from now on one is left out ahead of the filters once the
 // next begins by `late_us`, in the output (INT64_MIN: none is). With `skip` no picture is decoded up to the next key picture.

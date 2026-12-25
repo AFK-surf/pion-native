@@ -98,7 +98,8 @@ most 100, the same for `play`, `plan` and `export`. `media` is an opened file wi
 to take (all of it, where they are left out), `atUs` when it begins in the edited video; all but `media` can be left out. They
 may overlap and are added to the video's own sound, whose `volume` does not change them; the fades of the whole
 video do. What lies beyond the end of the video is cut, so that `fadeOutUs` ends there. A video without sound gets some
-that way. The sound of the export then has two channels at 48 kHz. An error of one of them has its number as `sound`.
+that way. The sound of the export then has two channels at 48 kHz. An error of one of them has its number as `sound`:
+`incomplete` too, where its file breaks off before the stretch ends (see below; what plays is silent from there on).
 They are no part of the edit, since files are no plain data.
 
 **What is too loud** is turned down to -3 dB, 5 ms before it comes and slowly up again after it, instead of being clipped:
@@ -136,8 +137,25 @@ number to another file. `close` ends what is made of the files together, but not
 
 **Errors** are `EngineError`s with a `reason`: `cancelled`, `closed` (the file or the engine), `busy` (an export is
 not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,
-`no-space`, `file-gone`, `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
+`no-space`, `file-gone`, `incomplete` (see below), `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
 tables is a `bad-edit`; nothing is guessed.
+
+**Files that break off**, as after a download that did not end: `media.missing` is null for one that is whole, else
+`{ fromUs, lengthUs }`.
+
+- **MP4 and MOV with an index** say at once from when on something is missing, `fromUs`: where picture or sound ends
+  first. That is then `durationUs`, and all else goes on with what is there; `lengthUs` is how long the whole was.
+- **MP4 in fragments** is the same, but `lengthUs` is null: it does not say how long the whole was. A copy of it can go on
+  for up to about a second longer, with pictures and no sound.
+- **MKV and WebM** only say that something is missing, and `fromUs` is null (without a length of its own, such a file is
+  as long as what is there, and `fromUs` says so). An export that gets to the gap fails as `incomplete` and leaves
+  nothing, with the time in the file as `atUs` of the error. Up to then all is there: an export that ends at `atUs` goes
+  well. Every error of a file that could not be read on has that time.
+- **What cannot be opened**: MP4 and MOV with the index at the end of the file, which is then gone or not whole; and a
+  file that breaks off before its first picture or sound. That is `incomplete` too.
+- **What cannot be told**: a transport stream does not say how long it was, and is taken for a shorter one.
+
+Damage in the middle of a file is none of this.
 
 **How large an export gets**: `videoBitRate` is what the encoder of the picture aims at on average, in bits per
 second, 1000 to 1e9; more than that comes out where a short or restless picture needs it. It is meant for H.264; where

@@ -75,6 +75,9 @@ extern void pion_tcpio_test_set_wake_fault(int32_t status, int32_t count);
 extern int32_t pion_tcpio_test_wake_faults_left(void);
 extern int32_t pion_tcpio_test_wake_faults_met(void);
 extern void pion_tcpio_test_cut_channel(int64_t poller);
+#if defined(_WIN32)
+extern int32_t pion_tcpio_test_last_ports(void);
+#endif
 extern void pion_tcpio_test_set_fault(int32_t site, int32_t error, int32_t skip);
 enum { FAIL_NOTHING, FAIL_NET, FAIL_LOCK, FAIL_CLOCK, FAIL_CONNECT, FAIL_FINISH, FAIL_WAIT }; // (pion_tcpio_fault_t)
 
@@ -150,7 +153,13 @@ static fd_t server(int32_t family, int backlog, int32_t *port) {
     if (fd == BAD_FD) {
         return BAD_FD;
     }
-    if (bind(fd, (struct sockaddr *)&ss, len) != 0) {
+    int rc = bind(fd, (struct sockaddr *)&ss, len);
+#if defined(_WIN32)
+    if (rc != 0 && WSAGetLastError() == WSAENOBUFS) { // 65534 was taken: see `bind_port` in pion_tcp.c
+        rc = bind(fd, (struct sockaddr *)&ss, len);
+    }
+#endif
+    if (rc != 0) {
         close_sock(fd);
         return BAD_FD;
     }
@@ -2189,6 +2198,75 @@ static void test_poller_stress(void) {
     CHECK(wakes > 0 && closes > 0, "the threads interleaved: wakes=%d closes=%d", wakes, closes);
 }
 
+#if defined(_WIN32)
+// A port of 127.0.0.1 as Windows gives it, or 0.
+static int next_port(int type) {
+    struct sockaddr_in in;
+    int len = (int)sizeof(in);
+    memset(&in, 0, sizeof(in));
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    SOCKET s = socket(AF_INET, type, 0);
+    CHECK(s != INVALID_SOCKET, "socket");
+    int port = bind(s, (struct sockaddr *)&in, len) == 0 && getsockname(s, (struct sockaddr *)&in, &len) == 0
+                   ? ntohs(in.sin_port)
+                   : 0;
+    closesocket(s);
+    return port;
+}
+
+// Makes `op`, which takes `each` ports, until Windows begins with the first port again, while 65534
+// is taken: the call that comes to 65534 fails inside of `op`, which must not show it.
+static void past_last_port(const char *what, int type, int each, void (*op)(void)) {
+    struct sockaddr_in in;
+    memset(&in, 0, sizeof(in));
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    in.sin_port = htons(65534);
+    SOCKET held = socket(AF_INET, type, 0);
+    CHECK(held != INVALID_SOCKET, "socket");
+    // Somebody else may have it, or Windows keeps it for itself: then the counter still goes round.
+    if (bind(held, (struct sockaddr *)&in, sizeof(in)) != 0) {
+        int e = WSAGetLastError();
+        CHECK(e == WSAEADDRINUSE || e == WSAEACCES, "bind 65534: %d", e);
+    }
+    int port = 0;
+    // Other processes take ports as well, and Windows may keep blocks of 100 back: the aim is wide.
+    for (int i = 0; port < 65000 || port > 65500; i++) {
+        CHECK(i < 100000, "the ports do not go up one by one: %d", port);
+        port = next_port(type);
+    }
+    int32_t met = pion_tcpio_test_last_ports();
+    for (int i = (65535 - port) / each + 8; i > 0; i--) {
+        op();
+    }
+    int then = next_port(type);
+    CHECK(then < port, "still at the end: %d, then %d", port, then);
+    printf("note last_port %s: from %d to %d, refused %d\n", what, port, then, (int)(pion_tcpio_test_last_ports() - met));
+    closesocket(held);
+}
+
+static fd_t g_last_listener = BAD_FD;
+static int32_t g_last_port = 0;
+static void dial_once(void) {
+    int64_t s = finish_dial(dial("127.0.0.1", g_last_port, 10000, 0));
+    CHECK(s > 0, "connect: %lld", (long long)s);
+    fd_t peer = accept_one(g_last_listener);
+    CHECK(pion_tcpio_close(s) == 0, "close");
+    close_sock(peer);
+}
+
+static void poller_once(void) { CHECK(pion_tcpio_poller_close(open_poller()) == 0, "close poller"); }
+
+static void test_last_port(void) {
+    g_last_listener = server(4, 8, &g_last_port);
+    CHECK(g_last_listener != BAD_FD, "listener");
+    past_last_port("dial", SOCK_STREAM, 1, dial_once);
+    past_last_port("poller", SOCK_STREAM, 2, poller_once);
+    close_sock(g_last_listener);
+}
+#endif
+
 // Connected streams on which nothing happens cost no wakeup: one OS poll covers the whole wait.
 static void test_poller_silent(void) {
     const char *env = getenv("PION_TCP_SILENT_MS");
@@ -2359,6 +2437,9 @@ int main(int argc, char **argv) {
         {"poller_lost_channel", test_poller_lost_channel},
         {"poller_shared_stream", test_poller_shared_stream},
         {"poller_stress", test_poller_stress},
+#if defined(_WIN32)
+        {"last_port", test_last_port},
+#endif
         {"poller_silent", test_poller_silent},
         {"poller_urgent_data", test_poller_urgent_data},
         {"poller_cross_wake", test_poller_cross_wake},

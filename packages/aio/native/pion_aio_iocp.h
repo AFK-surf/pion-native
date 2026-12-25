@@ -187,6 +187,14 @@ static int sock_new(io_t *io, int family) {
   if (e) closesocket(s);
   return e ? e : (int)s;
 }
+/* Windows gives out the ports for port 0 from one counter, never 65535. When 65534 is taken as the counter comes to
+ * it, `bind` fails with WSAENOBUFS, however many ports are free. That call has moved the counter back to the first port,
+ * so the same call made once more gets one. When ports or memory did run out, it fails again, and that error stands. */
+static int bind_port(SOCKET s, const struct sockaddr *a, int len) {
+  int rc = bind(s, a, len);
+  if (rc && WSAGetLastError() == WSAENOBUFS && !((const struct sockaddr_in *)(const void *)a)->sin_port) rc = bind(s, a, len);
+  return rc;
+}
 /* ConnectEx wants a bound socket. On this machine nobody has to be asked again: without this, Windows takes two
  * seconds to say that nobody listens. */
 static int32_t connect_ready(int fd, const struct sockaddr_storage *to) {
@@ -198,7 +206,7 @@ static int32_t connect_ready(int fd, const struct sockaddr_storage *to) {
     DWORD n;
     WSAIoctl(sock_of(fd), _WSAIOW(IOC_VENDOR, 17), &fast, sizeof fast, NULL, 0, &n, NULL, NULL);
   }
-  return bind(sock_of(fd), (struct sockaddr *)&any, six ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in)) ? last_error() : 0;
+  return bind_port(sock_of(fd), (struct sockaddr *)&any, six ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in)) ? last_error() : 0;
 }
 /* What ConnectEx and AcceptEx leave undone. */
 static int32_t connected(int fd) { return setsockopt(sock_of(fd), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0) ? last_error() : 0; }
@@ -382,7 +390,7 @@ static int open_listener(io_t *io, const struct sockaddr *a, int len) {
   /* Windows' SO_REUSEADDR would let two listen on one port. An IPv6 one takes IPv4 clients too, as on Linux. */
   if (setsockopt(sock_of(fd), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&yes, sizeof yes) ||
       (a->sa_family == AF_INET6 && setsockopt(sock_of(fd), IPPROTO_IPV6, IPV6_V6ONLY, (char *)&no, sizeof no)) ||
-      bind(sock_of(fd), a, len) || listen(sock_of(fd), -4096) /* SOMAXCONN_HINT(4096) */) {
+      bind_port(sock_of(fd), a, len) || listen(sock_of(fd), -4096) /* SOMAXCONN_HINT(4096) */) {
     int32_t e = last_error();
     sock_close(fd);
     return e;

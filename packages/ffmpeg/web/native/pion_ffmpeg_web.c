@@ -962,7 +962,9 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
             st = start_outside(j->w, out_url, wcfg, j->r->fmt->streams[j->video_index]->codecpar);
             j->out_video = st == 0 ? j->w->fmt->streams[0] : NULL;
         } else if (st == 0) {
-            st = writer_start(j->w, out_url, "mp4\0\0mpeg4\0yuv420p\0\0aac\0", wcfg);
+            static const int64_t none[PION_FFMPEG_MCFG_CELLS] = {0};
+            const about_t plain = {.cells = none};
+            st = writer_start(j->w, out_url, "mp4\0\0mpeg4\0yuv420p\0\0aac\0", wcfg, &plain);
         }
     }
     if (st == 0) {

@@ -395,6 +395,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_FILTER_OPTION: own = "unknown filter option"; break;
     case PION_FFMPEG_E_BAD_GRAPH: own = "malformed filter graph, or inputs and outputs left open"; break;
     case PION_FFMPEG_E_VERSION: own = "an FFmpeg library of another major version than its headers"; break;
+    case PION_FFMPEG_E_BAD_COVER: own = "the cover is no JPEG or PNG picture"; break;
     case PION_FFMPEG_E_NOMEM: own = "memory allocation failed"; break;
     case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
     case PION_FFMPEG_E_HIDE_LATER: own = "only the first clip can hide its beginning"; break;
@@ -514,6 +515,8 @@ int32_t pion_ffmpeg_load_openh264(const char *path, int64_t len) {
 #endif
 
 // "file:<path>", so that FFmpeg never reads a protocol out of the path itself. NULL without memory.
+static int is_cover(const AVStream *st) { return (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0; }
+
 static char *file_url(const char *path) { return av_asprintf("file:%s", path); }
 
 static int size_ok(int64_t w, int64_t h) {
@@ -1091,6 +1094,67 @@ int64_t pion_ffmpeg_reader_tags(int64_t h, int32_t index, uint8_t **out) {
     return n;
 }
 
+int64_t pion_ffmpeg_reader_chapters(int64_t h, uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const reader_t *r = s->obj;
+    int64_t n = r->fmt->nb_chapters;
+    AVBPrint text;
+    av_bprint_init(&text, 0, INT32_MAX);
+    for (int64_t i = 0; i < n; i++) {
+        const AVDictionaryEntry *title = av_dict_get(r->fmt->chapters[i]->metadata, "title", NULL, 0);
+        put_text(&text, title == NULL ? "" : title->value);
+    }
+    size_t times = (size_t)n * 2 * sizeof(int64_t);
+    *out = av_bprint_is_complete(&text) ? malloc(times + text.len + 1) : NULL;
+    if (*out == NULL) {
+        n = PION_FFMPEG_E_NOMEM;
+    } else {
+        for (int64_t i = 0; i < n; i++) {
+            const AVChapter *c = r->fmt->chapters[i];
+            int64_t at[2] = {near_us(c->start, c->time_base) - r->start_us, near_us(c->end, c->time_base) - r->start_us};
+            at[0] = at[0] < 0 ? 0 : at[0];
+            at[1] = at[1] < at[0] ? at[0] : at[1];
+            memcpy(*out + (size_t)i * sizeof(at), at, sizeof(at));
+        }
+        memcpy(*out + times, text.str, text.len);
+    }
+    av_bprint_finalize(&text, NULL);
+    release(s);
+    return n;
+}
+
+int64_t pion_ffmpeg_reader_cover(int64_t h, uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const reader_t *r = s->obj;
+    int64_t n = 0;
+    for (unsigned i = 0; i < r->fmt->nb_streams && n == 0; i++) {
+        const AVPacket *picture = &r->fmt->streams[i]->attached_pic;
+        if (is_cover(r->fmt->streams[i]) && picture->data != NULL && picture->size > 0) {
+            *out = malloc((size_t)picture->size);
+            n = *out == NULL ? PION_FFMPEG_E_NOMEM : picture->size;
+            if (*out != NULL) {
+                memcpy(*out, picture->data, (size_t)picture->size);
+            }
+        }
+    }
+    release(s);
+    return n;
+}
+
 // Start and duration (0 = unknown) of the decoded frame, in the caller's microseconds.
 static void frame_times(reader_t *r, decoder_t *d, int64_t *pts, int64_t *dur) {
     AVStream *st = r->fmt->streams[d->index];
@@ -1478,6 +1542,7 @@ typedef struct writer {
     int n_audio;
     AVFrame *surface; // the picture in the device's memory, for encoders that take no other
     struct SwsContext *sws;
+    AVPacket *cover; // until it is written, behind the header
     int over; // finished or failed: nothing more can be written
 } writer_t;
 
@@ -1504,6 +1569,7 @@ static void writer_free(writer_t *w) {
     }
     av_frame_free(&w->surface);
     av_packet_free(&w->pkt);
+    av_packet_free(&w->cover);
     sws_freeContext(w->sws);
     if (w->fmt != NULL) {
         if ((w->fmt->oformat->flags & AVFMT_NOFILE) == 0) {
@@ -1901,6 +1967,195 @@ static int32_t next_tags(const char **names, int64_t n, AVDictionary **to) {
     return 0;
 }
 
+// What a file says of itself besides its streams, as the caller gave it.
+typedef struct about {
+    const char *text; // name and value of each tag, then the title of each chapter
+    int64_t text_len;
+    const int64_t *cells;
+    const uint8_t *cover;
+    int64_t cover_len;
+} about_t;
+
+static int32_t check_about(const about_t *a) {
+    const int64_t *c = a->cells;
+    if (c == NULL || c[PION_FFMPEG_MCFG_TAGS] < 0 || c[PION_FFMPEG_MCFG_CHAPTERS] < 0 || a->text_len < 0 ||
+        a->cover_len < 0 || (a->text_len > 0 && (a->text == NULL || a->text[a->text_len - 1] != 0)) ||
+        (a->cover == NULL && a->cover_len != 0)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    if (c[PION_FFMPEG_MCFG_TAGS] > PION_FFMPEG_MAX_TAGS || c[PION_FFMPEG_MCFG_CHAPTERS] > PION_FFMPEG_MAX_CHAPTERS ||
+        a->cover_len > PION_FFMPEG_MAX_COVER) {
+        return PION_FFMPEG_E_LIMIT;
+    }
+    int64_t given = 0;
+    for (int64_t i = 0; i < a->text_len; i++) {
+        given += a->text[i] == 0;
+    }
+    if (given != 2 * c[PION_FFMPEG_MCFG_TAGS] + c[PION_FFMPEG_MCFG_CHAPTERS]) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    const int64_t *at = c + PION_FFMPEG_MCFG_CELLS;
+    for (int64_t i = 0; i < c[PION_FFMPEG_MCFG_CHAPTERS]; i++, at += 2) {
+        if (at[0] < 0 || at[1] <= at[0] || at[1] > FAR_US / 2 || (i > 0 && at[0] <= at[-2])) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+    }
+    return 0;
+}
+
+// Some tags tell what wrote the file they were read from.
+static int drop_container_tags(AVDictionary **tags) {
+    static const char *const of_container[] = {"major_brand", "minor_version", "compatible_brands", "encoder"};
+    int rc = 0;
+    for (int i = 0; rc >= 0 && i < 4; i++) {
+        rc = av_dict_set(tags, of_container[i], NULL, 0);
+    }
+    return rc;
+}
+
+// Appends a chapter (us), without a title so far; NULL without memory.
+static AVChapter *add_chapter(AVFormatContext *out, int64_t start, int64_t end) {
+    AVChapter **list = av_realloc_array(out->chapters, out->nb_chapters + 1u, sizeof(*list));
+    if (list == NULL) {
+        return NULL;
+    }
+    out->chapters = list;
+    AVChapter *c = av_mallocz(sizeof(*c));
+    if (c != NULL) {
+        list[out->nb_chapters++] = c;
+        c->id = (int64_t)out->nb_chapters;
+        c->time_base = US;
+        c->start = start;
+        c->end = end;
+    }
+    return c;
+}
+
+static int big16(const uint8_t *p) { return p[0] << 8 | p[1]; }
+
+// The kind and size of a JPEG or PNG picture; AV_CODEC_ID_NONE when it is neither.
+static enum AVCodecID picture_of(const uint8_t *data, int64_t len, int *width, int *height) {
+    static const uint8_t png[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+    enum AVCodecID id = AV_CODEC_ID_NONE;
+    *width = *height = 0;
+    if (len >= 33 && memcmp(data, png, sizeof(png)) == 0) {
+        id = big16(data + 16) != 0 || big16(data + 20) != 0 ? AV_CODEC_ID_NONE : AV_CODEC_ID_PNG; // 65535 at most
+        *width = big16(data + 18);
+        *height = big16(data + 22);
+    } else if (len >= 4 && big16(data) == 0xffd8) {
+        for (int64_t at = 2; at + 9 <= len && data[at] == 0xff;) {
+            int marker = data[at + 1];
+            if (marker == 0xff) { // filling
+                at++;
+                continue;
+            }
+            if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc) {
+                id = AV_CODEC_ID_MJPEG;
+                *height = big16(data + at + 5);
+                *width = big16(data + at + 7);
+                break;
+            }
+            if (marker == 0xda || marker == 0xd9) { // pixels, or the end
+                break;
+            }
+            at += 2 + big16(data + at + 2);
+        }
+    }
+    return *width > 0 && *height > 0 ? id : AV_CODEC_ID_NONE;
+}
+
+// How a container holds a cover.
+enum { COVER_NONE, COVER_PACKET, COVER_ATTACHMENT };
+
+static int cover_place(const AVOutputFormat *of) { // FFmpeg takes one for MOV too, but does not write it
+    if (av_match_name(of->name, "mp4,ipod") || av_match_name("mp3", of->name) || av_match_name("flac", of->name)) {
+        return COVER_PACKET;
+    }
+    return av_match_name("matroska", of->name) ? COVER_ATTACHMENT : COVER_NONE;
+}
+
+// Turns `st` into Matroska's kind of cover: a file inside, which goes out with the header.
+static int attach_cover(AVStream *st, const uint8_t *data, int size, enum AVCodecID id) {
+    AVCodecParameters *par = st->codecpar;
+    uint8_t *copy = av_mallocz((size_t)size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (copy == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    memcpy(copy, data, (size_t)size);
+    av_freep(&par->extradata);
+    par->extradata = copy;
+    par->extradata_size = size;
+    par->codec_type = AVMEDIA_TYPE_ATTACHMENT;
+    par->codec_id = id;
+    par->codec_tag = 0;
+    st->disposition = 0;
+    // Players look for this name.
+    int rc = av_dict_set(&st->metadata, "filename", id == AV_CODEC_ID_PNG ? "cover.png" : "cover.jpg", 0);
+    return rc < 0 ? rc : av_dict_set(&st->metadata, "mimetype", id == AV_CODEC_ID_PNG ? "image/png" : "image/jpeg", 0);
+}
+
+// Writes a cover's only packet, right behind the header.
+static int write_cover(AVFormatContext *fmt, int index, AVPacket *pkt) {
+    pkt->stream_index = index;
+    pkt->pts = pkt->dts = 0;
+    pkt->duration = 0;
+    pkt->pos = -1;
+    return av_interleaved_write_frame(fmt, pkt);
+}
+
+// Puts tags and chapters into the output's description, before its header, and the picture into `*cover`, for
+// add_cover to go on with.
+static int32_t describe(AVFormatContext *out, const about_t *a, AVPacket **cover) {
+    const char *text = a->text;
+    int32_t st = next_tags(&text, a->cells[PION_FFMPEG_MCFG_TAGS], &out->metadata);
+    int rc = st == 0 ? drop_container_tags(&out->metadata) : 0;
+    const int64_t *at = a->cells + PION_FFMPEG_MCFG_CELLS;
+    int64_t n = a->cells[PION_FFMPEG_MCFG_CHAPTERS];
+    for (int64_t i = 0; st == 0 && rc >= 0 && i < n; i++) {
+        int64_t end = i + 1 < n && at[2 * i + 1] > at[2 * i + 2] ? at[2 * i + 2] : at[2 * i + 1];
+        AVChapter *c = add_chapter(out, at[2 * i], end);
+        rc = c == NULL ? AVERROR(ENOMEM) : av_dict_set(&c->metadata, "title", next_name(&text), 0);
+    }
+    if (st == 0 && rc >= 0 && a->cover != NULL) {
+        int width, height;
+        if (picture_of(a->cover, a->cover_len, &width, &height) == AV_CODEC_ID_NONE) {
+            return PION_FFMPEG_E_BAD_COVER;
+        }
+        if (cover_place(out->oformat) == COVER_NONE) {
+            return PION_FFMPEG_E_CONTAINER;
+        }
+        *cover = av_packet_alloc();
+        rc = *cover == NULL ? AVERROR(ENOMEM) : av_new_packet(*cover, (int)a->cover_len);
+        if (rc >= 0) {
+            memcpy((*cover)->data, a->cover, (size_t)a->cover_len);
+            (*cover)->flags |= AV_PKT_FLAG_KEY;
+        }
+    }
+    return st != 0 ? st : rc < 0 ? status_of(rc) : 0;
+}
+
+// Makes the stream of `*cover`, the last one of the output. The packet stays for write_cover, or goes where the
+// header holds the picture.
+static int add_cover(AVFormatContext *out, AVPacket **cover) {
+    if (*cover == NULL) {
+        return 0;
+    }
+    AVStream *to = avformat_new_stream(out, NULL);
+    if (to == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    AVCodecParameters *par = to->codecpar;
+    par->codec_type = AVMEDIA_TYPE_VIDEO;
+    par->codec_id = picture_of((*cover)->data, (*cover)->size, &par->width, &par->height);
+    to->disposition = AV_DISPOSITION_ATTACHED_PIC;
+    int rc = 0;
+    if (cover_place(out->oformat) == COVER_ATTACHMENT) {
+        rc = attach_cover(to, (*cover)->data, (*cover)->size, par->codec_id);
+        av_packet_free(cover);
+    }
+    return rc;
+}
+
 static int is_mp4(const AVOutputFormat *of) {
     return av_match_name(of->name, "mp4,mov,ipod,3gp,3g2") != 0;
 }
@@ -1924,8 +2179,8 @@ static int32_t set_container(AVFormatContext *fmt, const char *options, int inde
 }
 
 // The encoders are opened before the file is, so that a refused configuration leaves no file behind
-// and truncates none. `names` holds count_names() strings.
-static int32_t writer_start(writer_t *w, const char *url, const char *names, const int64_t *cfg) {
+// and truncates none. `names` holds count_names() strings, `about` was checked.
+static int32_t writer_start(writer_t *w, const char *url, const char *names, const int64_t *cfg, const about_t *about) {
     w->pkt = av_packet_alloc();
     if (w->pkt == NULL) {
         return PION_FFMPEG_E_NOMEM;
@@ -1954,6 +2209,13 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
             st = next_tags(&names, track[PION_FFMPEG_ACFG_TAGS], &e->st->metadata);
         }
     }
+    if (st == 0) {
+        st = describe(w->fmt, about, &w->cover);
+    }
+    if (st == 0) {
+        rc = add_cover(w->fmt, &w->cover);
+        st = rc < 0 ? status_of(rc) : 0;
+    }
     if (st != 0) {
         return st;
     }
@@ -1963,12 +2225,21 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
     if (rc >= 0) {
         rc = avformat_write_header(w->fmt, NULL);
     }
+    if (rc >= 0 && w->cover != NULL) {
+        rc = write_cover(w->fmt, (int)w->fmt->nb_streams - 1, w->cover);
+        av_packet_free(&w->cover);
+    }
     return rc < 0 ? status_of(rc) : 0;
 }
 
 int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
-                                const int64_t *cfg) {
+                                const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
+                                const uint8_t *cover, int64_t cover_len) {
+    about_t about = {text, text_len, cells, cover, cover_len};
     int32_t st = check_writer_cfg(cfg);
+    if (st == 0) {
+        st = check_about(&about);
+    }
     if (st != 0) {
         return st;
     }
@@ -1993,7 +2264,7 @@ int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *
         free(w);
         return PION_FFMPEG_E_NOMEM;
     }
-    st = writer_start(w, url, names, cfg);
+    st = writer_start(w, url, names, cfg, &about);
     av_free(url);
     int64_t h = st == 0 ? publish(w, PION_FFMPEG_SLOT_WRITER) : st;
     if (h <= 0) {
@@ -3467,7 +3738,7 @@ typedef struct lane {
     int source;      // stream of the first input
     int type_nth;    // the how manieth of its type there
     int in;          // stream of the current input
-    int cover;       // an attached picture: one packet, `held.at[0]`, written first
+    int cover;       // an attached picture: one packet, `held.at[0]`, written first, or none (attach_cover)
     int64_t last_dts; // ticks of the output, UNKNOWN = none yet
     int64_t end;      // where its last packet ends, ticks of the output
     int64_t off;      // clip: subtracted from its times, in ticks of the output
@@ -3510,6 +3781,8 @@ typedef struct remux {
     clip_t *clips;
     int n_clips;
     int header, over, complete;
+    int own;         // the caller says what the file says of itself, not the inputs
+    AVPacket *cover; // the caller's, until it is written
     AVPacket *pkt;
 
     reader_t *in; // the current input
@@ -3653,6 +3926,7 @@ static void remux_free(remux_t *m) {
     free(m->clips);
     av_free(m->path);
     av_free(m->temp);
+    av_packet_free(&m->cover);
     av_packet_free(&m->pkt);
     free(m);
 }
@@ -3689,7 +3963,6 @@ static void close_source(reader_t **r) {
     }
 }
 
-static int is_cover(const AVStream *st) { return (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0; }
 
 // The demuxer reports a failed read as the end of the file.
 static int next_packet(reader_t *r, AVPacket *pkt) {
@@ -4031,6 +4304,28 @@ int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *f
     return h;
 }
 
+int32_t pion_ffmpeg_remux_describe(int64_t h, const char *text, int64_t text_len, const int64_t *cells,
+                                   const uint8_t *cover, int64_t cover_len) {
+    about_t about = {text, text_len, cells, cover, cover_len};
+    int32_t st = check_about(&about);
+    if (st != 0) {
+        return st;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    remux_t *m = s->obj;
+    st = m->over || m->own || m->lanes != NULL ? PION_FFMPEG_E_STATE : 0;
+    if (st == 0) {
+        m->own = 1;
+        st = describe(m->fmt, &about, &m->cover);
+        m->over = st != 0; // half of it may be in the output's description
+    }
+    release(s);
+    return st;
+}
+
 static int copy_params(AVStream *to, const AVStream *from) {
     int rc = avcodec_parameters_copy(to->codecpar, from->codecpar);
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(60, 31, 0)
@@ -4090,7 +4385,9 @@ static int32_t add_lane(remux_t *m, const reader_t *r, int index) {
     to->avg_frame_rate = from->avg_frame_rate;
     to->r_frame_rate = from->r_frame_rate;
     to->disposition = from->disposition;
-    if (rc >= 0 && lane->cover) {
+    if (rc >= 0 && lane->cover && cover_place(out->oformat) == COVER_ATTACHMENT) {
+        rc = attach_cover(to, from->attached_pic.data, from->attached_pic.size, id);
+    } else if (rc >= 0 && lane->cover) {
         rc = av_packet_ref(m->pkt, &from->attached_pic);
         if (rc >= 0) {
             rc = hold(m, &lane->held, m->pkt);
@@ -4104,9 +4401,11 @@ static int32_t add_lane(remux_t *m, const reader_t *r, int index) {
 static int container_takes(const remux_t *m, const AVStream *st) {
     const AVOutputFormat *of = m->fmt->oformat;
     if (is_cover(st)) {
+        int place = cover_place(of);
+        enum AVCodecID id = st->codecpar->codec_id;
         return st->attached_pic.size > 0 && st->codecpar->width > 0 && st->codecpar->height > 0 &&
-               (av_match_name(of->name, "mp4,mov,ipod") ||
-                av_match_name("mp3", of->name) || av_match_name("flac", of->name));
+               (place == COVER_PACKET ||
+                (place == COVER_ATTACHMENT && (id == AV_CODEC_ID_MJPEG || id == AV_CODEC_ID_PNG)));
     }
     enum AVCodecID id = st->codecpar->codec_id;
     int takes = avformat_query_codec(of, id, FF_COMPLIANCE_NORMAL); // below 0: it does not know
@@ -4145,7 +4444,7 @@ static int32_t choose_streams(remux_t *m, const reader_t *r) {
         case PION_FFMPEG_COPY_AUDIO: want = type == AVMEDIA_TYPE_AUDIO || is_cover(st); break;
         default: want = main_type || type == AVMEDIA_TYPE_SUBTITLE; break;
         }
-        if (!want) {
+        if (!want || (m->own && is_cover(st) && m->which != PION_FFMPEG_COPY_ONLY)) {
             continue;
         }
         if (!container_takes(m, st) || (!main_type && type != AVMEDIA_TYPE_SUBTITLE)) {
@@ -4171,10 +4470,12 @@ static int32_t choose_streams(remux_t *m, const reader_t *r) {
             }
         }
     }
+    if (m->own) {
+        return 0;
+    }
     int rc = av_dict_copy(&m->fmt->metadata, r->fmt->metadata, 0);
-    static const char *const of_container[] = {"major_brand", "minor_version", "compatible_brands", "encoder"};
-    for (int i = 0; rc >= 0 && i < 4; i++) {
-        rc = av_dict_set(&m->fmt->metadata, of_container[i], NULL, 0);
+    if (rc >= 0) {
+        rc = drop_container_tags(&m->fmt->metadata);
     }
     return rc < 0 ? status_of(rc) : 0;
 }
@@ -4260,7 +4561,6 @@ static int32_t map_streams(remux_t *m, reader_t *r) {
 
 // The chapters of a clip up to `stop_us` (rel), moved to the clip's place.
 static int add_chapters(remux_t *m, const reader_t *r, const clip_t *c, int64_t stop_us) {
-    AVFormatContext *out = m->fmt;
     for (unsigned i = 0; i < r->fmt->nb_chapters; i++) {
         const AVChapter *from = r->fmt->chapters[i];
         int64_t a = near_us(from->start, from->time_base) - r->start_us;
@@ -4270,21 +4570,8 @@ static int add_chapters(remux_t *m, const reader_t *r, const clip_t *c, int64_t 
         if (b <= a) {
             continue;
         }
-        AVChapter **list = av_realloc_array(out->chapters, out->nb_chapters + 1u, sizeof(*list));
-        if (list == NULL) {
-            return AVERROR(ENOMEM);
-        }
-        out->chapters = list;
-        AVChapter *to = av_mallocz(sizeof(*to));
-        if (to == NULL) {
-            return AVERROR(ENOMEM);
-        }
-        list[out->nb_chapters++] = to;
-        to->id = (int64_t)out->nb_chapters;
-        to->time_base = US;
-        to->start = a - c->zero_us + m->total_us;
-        to->end = b - c->zero_us + m->total_us;
-        int rc = av_dict_copy(&to->metadata, from->metadata, 0);
+        AVChapter *to = add_chapter(m->fmt, a - c->zero_us + m->total_us, b - c->zero_us + m->total_us);
+        int rc = to == NULL ? AVERROR(ENOMEM) : av_dict_copy(&to->metadata, from->metadata, 0);
         if (rc < 0) {
             return rc;
         }
@@ -4489,7 +4776,7 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
     if (st == 0 && rc >= 0) {
         int64_t end = c->end_us == PION_FFMPEG_UNKNOWN || (sure && c->end_us > whole) ? whole : c->end_us;
         c->dur_us = end > c->zero_us ? end - c->zero_us : 0;
-        if (!m->unsure) { // else the chapters would land somewhere
+        if (!m->unsure && !m->own) { // else the chapters would land somewhere
             rc = add_chapters(m, r, c, sure || c->end_us != PION_FFMPEG_UNKNOWN ? end : FAR_US);
         }
         m->unsure |= !sure;
@@ -4577,7 +4864,10 @@ static int32_t remux_start(remux_t *m) {
     if (st != 0) {
         return st;
     }
-    int rc = file_create(m->temp);
+    int rc = add_cover(m->fmt, &m->cover); // behind the lanes, which are the first streams
+    if (rc >= 0) {
+        rc = file_create(m->temp);
+    }
     if (rc < 0) {
         return status_of(rc);
     }
@@ -4600,15 +4890,14 @@ static int32_t remux_start(remux_t *m) {
     m->header = rc >= 0; // without it there is no trailer to write
     for (int i = 0; rc >= 0 && i < m->n_lanes; i++) {
         lane_t *lane = &m->lanes[i];
-        if (lane->cover) {
-            AVPacket *pkt = lane->held.at[0];
-            pkt->stream_index = i;
-            pkt->pts = pkt->dts = 0;
-            pkt->duration = 0;
-            pkt->pos = -1;
-            rc = av_interleaved_write_frame(m->fmt, pkt);
+        if (lane->cover && lane->held.n > 0) {
+            rc = write_cover(m->fmt, i, lane->held.at[0]);
             drop_held(m, &lane->held);
         }
+    }
+    if (rc >= 0 && m->cover != NULL) {
+        rc = write_cover(m->fmt, (int)m->fmt->nb_streams - 1, m->cover);
+        av_packet_free(&m->cover);
     }
     return rc < 0 ? status_of(rc) : 0;
 }

@@ -32,6 +32,7 @@ extern "C" {
 #define PION_FFMPEG_E_STATE       (-10007) // a writer that is finished or that failed before
 #define PION_FFMPEG_E_BAD_OPTION  (-10008) // an encoder option the encoder does not have
 #define PION_FFMPEG_E_NOMEM       (-10009)
+#define PION_FFMPEG_E_BAD_COVER   (-10011) // the cover is no JPEG or PNG picture
 #define PION_FFMPEG_E_VERSION     (-10010) // a library has another major version than the headers; strerror names it
 
 // Filter graphs.
@@ -46,7 +47,9 @@ extern "C" {
 #define PION_FFMPEG_MAX_CHANNELS  64
 #define PION_FFMPEG_NAME_CAP      64
 #define PION_FFMPEG_MAX_TRACKS    32   // of sound, read or written at once
-#define PION_FFMPEG_MAX_TAGS      1024 // of one stream
+#define PION_FFMPEG_MAX_TAGS      1024 // of one stream, or of the file
+#define PION_FFMPEG_MAX_CHAPTERS  10000
+#define PION_FFMPEG_MAX_COVER     ((int64_t)1 << 26) // bytes
 
 #define PION_FFMPEG_KIND_OTHER    0
 #define PION_FFMPEG_KIND_VIDEO    1
@@ -103,6 +106,14 @@ int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char 
 // `*out` (free it with pion_ffmpeg_free). Returns the length in bytes.
 int64_t pion_ffmpeg_reader_tags(int64_t h, int32_t index, uint8_t **out);
 
+// The chapters of the file: `*out` (free it with pion_ffmpeg_free) holds start and end (int64, us) of each, then
+// their titles, each UTF-8 with a NUL. Returns how many there are.
+int64_t pion_ffmpeg_reader_chapters(int64_t h, uint8_t **out);
+
+// The file's first cover, a whole picture file (JPEG or PNG as a rule), in `*out` (free it with
+// pion_ffmpeg_free). Returns its length, 0 with NULL when there is none.
+int64_t pion_ffmpeg_reader_cover(int64_t h, uint8_t **out);
+
 // Decodes the next frame of the selected streams. Returns its length in bytes with `*out` (free it
 // with pion_ffmpeg_free) and info[9]: kind, pts (us), duration (us, 0 = unknown), width, height,
 // sample rate, channels, samples per channel, stream; 0 at the end; or a negative status.
@@ -129,13 +140,22 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 #define PION_FFMPEG_ACFG_TAGS      3
 #define PION_FFMPEG_ACFG_CELLS     4
 
+// What the output says of itself: `cells` has the numbers of tags and chapters, then start and end (us) of each
+// chapter; `text`, `text_len` bytes with all the NULs, holds name and value of each tag, then the title of each
+// chapter. Chapters start one after another; one that ends behind the next one's start is cut there. `cover`
+// is a JPEG or PNG file, NULL and 0 for none. A container drops the tags and chapters it has no place for.
+#define PION_FFMPEG_MCFG_TAGS      0
+#define PION_FFMPEG_MCFG_CHAPTERS  1
+#define PION_FFMPEG_MCFG_CELLS     2
+
 // Creates (or truncates) `path`. `names` holds NUL-terminated strings one after another: container format, its
 // options, video encoder, pixel format, video encoder options, name and value of each video tag, then for each
 // audio stream its encoder, the encoder's options, name and value of each tag. Format, encoders and pixel format may be
 // empty: chosen from the file name / container / encoder. Options are a list of `key=value` lines.
 // `names_len` counts all the NULs. What the encoders or the options refuse is refused before `path` is touched.
 int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
-                                const int64_t *cfg);
+                                const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
+                                const uint8_t *cover, int64_t cover_len);
 // Encodes one picture of exactly width * height * 4 bytes. `pts_us` < 0 places it one frame after the last;
 // otherwise it goes to the nearest frame slot. Returns 1, or 0 when that slot is already taken (dropped).
 int32_t pion_ffmpeg_writer_video(int64_t h, const uint8_t *rgba, int64_t len, int64_t pts_us);
@@ -231,6 +251,10 @@ int32_t pion_ffmpeg_filter_close(int64_t h);
 // PION_FFMPEG_INDEX_FIRST.
 int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *format, int64_t format_len,
                                int32_t which, const int64_t *only, int64_t n_only, int32_t flags);
+// What the output says of itself, as for a writer, instead of the tags, chapters and covers of the inputs; the tags
+// of each stream stay. Before the first input. A cover among the listed streams of COPY_ONLY is copied all the same.
+int32_t pion_ffmpeg_remux_describe(int64_t h, const char *text, int64_t text_len, const int64_t *cells,
+                                   const uint8_t *cover, int64_t cover_len);
 // Appends [start_us, end_us) of a file, or of a copy of `data` when `path` is NULL. `start_us` <= 0 is
 // the beginning, `end_us` = UNKNOWN the end. Video starts at the last keyframe shown by `start_us`:
 // `*actual_us` is where the copy really starts. `flags`: 0 or PION_FFMPEG_CLIP_HIDE. The input must match the

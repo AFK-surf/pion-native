@@ -627,6 +627,10 @@ static int64_t *frame_ticks(AVFrame *f) {
 }
 
 // The layouts are not const: FFmpeg 5.1 takes them so.
+// The two sample formats a caller may choose from.
+static enum AVSampleFormat format_of(int is_float) { return is_float ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_S16; }
+static int bytes_of(int is_float) { return is_float ? 4 : 2; }
+
 static int new_swr(SwrContext **swr, AVChannelLayout *out_layout, enum AVSampleFormat out_format, int out_rate,
                    AVChannelLayout *in_layout, enum AVSampleFormat in_format, int in_rate) {
     swr_free(swr);
@@ -1003,7 +1007,7 @@ typedef struct reader {
     int64_t start_us; // the container's start time: 0 in the caller's time
     int64_t skip_us;  // after a seek, frames that end by then are dropped; UNKNOWN = none
 
-    int want_w, want_h, want_rate, want_channels, threads, upright, to_sdr, hardware;
+    int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware;
 
     struct SwsContext *sws;
     int sws_src_w, sws_src_h, sws_w, sws_h, sws_full;
@@ -1228,6 +1232,7 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     r->want_h = (int)cfg[PION_FFMPEG_RCFG_HEIGHT];
     r->want_rate = (int)cfg[PION_FFMPEG_RCFG_RATE];
     r->want_channels = (int)cfg[PION_FFMPEG_RCFG_CHANNELS];
+    r->want_float = cfg[PION_FFMPEG_RCFG_FLOAT] != 0;
     r->threads = (int)cfg[PION_FFMPEG_RCFG_THREADS];
     r->upright = cfg[PION_FFMPEG_RCFG_UPRIGHT] != 0;
     r->to_sdr = cfg[PION_FFMPEG_RCFG_TO_SDR] != 0;
@@ -2023,7 +2028,7 @@ static int64_t give_audio(const reader_t *r, decoder_t *d, const AVFrame *f, int
                 av_channel_layout_default(&to, d->out_channels);
             }
             if (rc >= 0) {
-                rc = new_swr(&d->swr, &to, AV_SAMPLE_FMT_S16, d->out_rate, &in, f->format, f->sample_rate);
+                rc = new_swr(&d->swr, &to, format_of(r->want_float), d->out_rate, &in, f->format, f->sample_rate);
             }
             av_channel_layout_uninit(&to);
             av_channel_layout_uninit(&d->swr_in);
@@ -2046,7 +2051,7 @@ static int64_t give_audio(const reader_t *r, decoder_t *d, const AVFrame *f, int
     if (cap <= 0) {
         return status_of(cap);
     }
-    int64_t width = (int64_t)d->out_channels * 2;
+    int64_t width = (int64_t)d->out_channels * bytes_of(r->want_float);
     if (cap * width > INT32_MAX) {
         return PION_FFMPEG_E_LIMIT;
     }
@@ -2550,7 +2555,7 @@ typedef struct encoder {
     AVAudioFifo *fifo;
     uint8_t **conv; // resampled samples, `conv_cap` per channel
     int conv_cap;
-    int in_rate, in_channels;
+    int in_rate, in_channels, in_float;
 } encoder_t;
 
 // A subtitle stream. Its cues are encoded before the file is created, and wait here with their times in us.
@@ -2742,10 +2747,29 @@ static int pick_rate(const AVCodecContext *ctx, const AVCodec *codec, int rate) 
     return above != 0 ? above : highest;
 }
 
-static enum AVSampleFormat pick_sample_format(const AVCodecContext *ctx, const AVCodec *codec) {
+// What of an encoder's formats keeps most of samples given as floats: those beyond full scale too, else 24 bits.
+static int float_rank(enum AVSampleFormat format) {
+    switch (av_get_packed_sample_fmt(format)) {
+    case AV_SAMPLE_FMT_FLT: return 4;
+    case AV_SAMPLE_FMT_DBL: return 3;
+    case AV_SAMPLE_FMT_S32:
+    case AV_SAMPLE_FMT_S64: return 2;
+    case AV_SAMPLE_FMT_S16: return 1;
+    default: return 0;
+    }
+}
+
+static enum AVSampleFormat pick_sample_format(const AVCodecContext *ctx, const AVCodec *codec, int is_float) {
     const enum AVSampleFormat *list = SUPPORTED(ctx, codec, AV_CODEC_CONFIG_SAMPLE_FORMAT, sample_fmts);
     if (list == NULL || *list == AV_SAMPLE_FMT_NONE) {
         return AV_SAMPLE_FMT_S16;
+    }
+    if (is_float) {
+        enum AVSampleFormat best = *list;
+        for (const enum AVSampleFormat *f = list; *f != AV_SAMPLE_FMT_NONE; f++) {
+            best = float_rank(*f) > float_rank(best) ? *f : best;
+        }
+        return best;
     }
     for (const enum AVSampleFormat *f = list; *f != AV_SAMPLE_FMT_NONE; f++) {
         if (*f == AV_SAMPLE_FMT_S16 || *f == AV_SAMPLE_FMT_S16P) {
@@ -3061,8 +3085,9 @@ static int32_t open_audio(writer_t *w, encoder_t *e, const int64_t *cfg, int thr
     AVCodecContext *c = e->ctx;
     e->in_rate = (int)cfg[PION_FFMPEG_ACFG_RATE];
     e->in_channels = (int)cfg[PION_FFMPEG_ACFG_CHANNELS];
+    e->in_float = cfg[PION_FFMPEG_ACFG_FLOAT] != 0;
     c->sample_rate = pick_rate(c, codec, e->in_rate);
-    c->sample_fmt = pick_sample_format(c, codec);
+    c->sample_fmt = pick_sample_format(c, codec, e->in_float);
     c->time_base = e->clock = (AVRational){1, c->sample_rate};
     c->thread_count = threads;
     av_channel_layout_default(&c->ch_layout, e->in_channels);
@@ -3074,8 +3099,8 @@ static int32_t open_audio(writer_t *w, encoder_t *e, const int64_t *cfg, int thr
     if (st != 0) {
         return st;
     }
-    int rc = new_swr(&e->swr, &c->ch_layout, c->sample_fmt, c->sample_rate, &c->ch_layout, AV_SAMPLE_FMT_S16,
-                     e->in_rate);
+    int rc = new_swr(&e->swr, &c->ch_layout, c->sample_fmt, c->sample_rate, &c->ch_layout,
+                     format_of(e->in_float), e->in_rate);
     if (rc < 0) {
         return status_of(rc);
     }
@@ -3883,7 +3908,7 @@ static int32_t write_audio(writer_t *w, int32_t track, const uint8_t *pcm, int64
         return PION_FFMPEG_E_NO_STREAM;
     }
     encoder_t *e = &w->audio[track];
-    int64_t width = (int64_t)e->in_channels * 2;
+    int64_t width = (int64_t)e->in_channels * bytes_of(e->in_float);
     if (len < 0 || (pcm == NULL && len > 0) || len % width != 0) {
         return PION_FFMPEG_E_BAD_ARG;
     }
@@ -4756,7 +4781,7 @@ static int32_t parse_graph(AVFilterGraph *graph, const char *text, const allowed
 
 typedef struct filter_input {
     AVFilterContext *src;
-    int kind, w, h, rate, channels;
+    int kind, w, h, rate, channels, is_float;
     AVRational tick; // of the times given to the graph
     AVRational step; // one picture / one sample
     int64_t base;    // when the last picture or block whose time was given starts, in ticks
@@ -4769,6 +4794,7 @@ typedef struct filter {
     AVFilterContext *sink;
     AVFrame *frame;
     int kind;        // of what comes out
+    int is_float;    // sound does
     int64_t next_us; // where the next frame starts if it does not say
     AVDictionary *notes; // what the filters wrote on the last frame that came out
     int n;
@@ -4819,6 +4845,7 @@ static int32_t open_input(filter_t *f, filter_input_t *in, const int64_t *cfg, c
     in->h = (int)cfg[PION_FFMPEG_FIN_HEIGHT];
     in->rate = (int)cfg[PION_FFMPEG_FIN_RATE];
     in->channels = (int)cfg[PION_FFMPEG_FIN_CHANNELS];
+    in->is_float = cfg[PION_FFMPEG_FIN_FLOAT] != 0;
     int video = in->kind == PION_FFMPEG_KIND_VIDEO;
     if (video) {
         int num = (int)cfg[PION_FFMPEG_FIN_FPS_NUM];
@@ -4837,8 +4864,8 @@ static int32_t open_input(filter_t *f, filter_input_t *in, const int64_t *cfg, c
             return status_of(rc);
         }
         in->tick = in->step = (AVRational){1, in->rate};
-        snprintf(args, sizeof(args), "time_base=1/%d:sample_rate=%d:sample_fmt=s16:channel_layout=%s", in->rate, in->rate,
-                 layout);
+        snprintf(args, sizeof(args), "time_base=1/%d:sample_rate=%d:sample_fmt=%s:channel_layout=%s", in->rate, in->rate,
+                 av_get_sample_fmt_name(format_of(in->is_float)), layout);
     }
     int rc = avfilter_graph_create_filter(&in->src, avfilter_get_by_name(video ? "buffer" : "abuffer"), "input", args,
                                           NULL, f->graph);
@@ -4874,7 +4901,7 @@ static int32_t open_inputs(filter_t *f, const char *labels, const int64_t *cfg, 
     return *ins != NULL ? PION_FFMPEG_E_BAD_GRAPH : 0;
 }
 
-// The one output, as RGBA or PCM16.
+// The one output, as RGBA or samples of the format asked for.
 static int32_t open_output(filter_t *f, const AVFilterInOut *out) {
     if (out == NULL || out->next != NULL) {
         return PION_FFMPEG_E_BAD_GRAPH;
@@ -4883,7 +4910,7 @@ static int32_t open_output(filter_t *f, const AVFilterInOut *out) {
     AVFilterContext *format = NULL;
     f->kind = video ? PION_FFMPEG_KIND_VIDEO : PION_FFMPEG_KIND_AUDIO;
     int rc = avfilter_graph_create_filter(&format, avfilter_get_by_name(video ? "format" : "aformat"), "convert",
-                                          video ? "pix_fmts=rgba" : "sample_fmts=s16", NULL, f->graph);
+                                          video ? "pix_fmts=rgba" : f->is_float ? "sample_fmts=flt" : "sample_fmts=s16", NULL, f->graph);
     if (rc >= 0) {
         rc = avfilter_graph_create_filter(&f->sink, avfilter_get_by_name(video ? "buffersink" : "abuffersink"), "output",
                                           NULL, NULL, f->graph);
@@ -4958,6 +4985,7 @@ static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg) 
     AVFilterInOut *ins = NULL;
     AVFilterInOut *outs = NULL;
     f->n = (int)cfg[PION_FFMPEG_FCFG_INPUTS];
+    f->is_float = cfg[PION_FFMPEG_FCFG_FLOAT] != 0;
     f->frame = av_frame_alloc();
     f->graph = avfilter_graph_alloc();
     if (f->frame == NULL || f->graph == NULL) {
@@ -5103,7 +5131,7 @@ static int32_t filter_send(filter_t *f, filter_input_t *in, const uint8_t *data,
         frame->height = in->h;
         frame->sample_aspect_ratio = (AVRational){1, 1};
     } else {
-        frame->format = AV_SAMPLE_FMT_S16;
+        frame->format = format_of(in->is_float);
         frame->sample_rate = in->rate;
         frame->nb_samples = n;
         av_channel_layout_default(&frame->ch_layout, in->channels);
@@ -5113,7 +5141,7 @@ static int32_t filter_send(filter_t *f, filter_input_t *in, const uint8_t *data,
         if (video) {
             av_image_copy_plane(frame->data[0], frame->linesize[0], data, in->w * 4, in->w * 4, in->h);
         } else {
-            memcpy(frame->data[0], data, (size_t)n * (size_t)in->channels * 2u);
+            memcpy(frame->data[0], data, (size_t)n * (size_t)in->channels * (size_t)bytes_of(in->is_float));
         }
         in->count += n;
         frame->pts = pts;
@@ -5148,7 +5176,7 @@ int32_t pion_ffmpeg_filter_video(int64_t h, int32_t index, const uint8_t *rgba, 
     return rc;
 }
 
-int32_t pion_ffmpeg_filter_audio(int64_t h, int32_t index, const uint8_t *pcm, int64_t len, int32_t rate,
+int32_t pion_ffmpeg_filter_audio(int64_t h, int32_t index, const uint8_t *pcm, int64_t len, int32_t samples, int32_t rate,
                                  int32_t channels, int64_t pts_us) {
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
     if (s == NULL) {
@@ -5157,8 +5185,9 @@ int32_t pion_ffmpeg_filter_audio(int64_t h, int32_t index, const uint8_t *pcm, i
     filter_input_t *in = input_at(s->obj, index, PION_FFMPEG_KIND_AUDIO);
     int32_t rc = PION_FFMPEG_E_BAD_ARG;
     if (in != NULL && rate == in->rate && channels == in->channels && len >= 0 && len <= INT32_MAX / 2 &&
-        (pcm != NULL || len == 0) && len % (channels * 2) == 0) {
-        int n = (int)(len / (channels * 2));
+        (pcm != NULL || len == 0) && len % (channels * bytes_of(in->is_float)) == 0 &&
+        (samples <= 0 || len != (int64_t)samples * channels * bytes_of(!in->is_float))) {
+        int n = (int)(len / (channels * bytes_of(in->is_float)));
         rc = in->over ? 0 : n == 0 ? 1 : filter_send(s->obj, in, pcm, n, pts_us);
     }
     release(s);
@@ -5221,14 +5250,14 @@ static int64_t give_filtered(filter_t *f, uint8_t **out, int64_t *info) {
         size = (int64_t)frame->width * frame->height * 4;
     } else {
         int channels = frame->ch_layout.nb_channels;
-        if (frame->format != AV_SAMPLE_FMT_S16 || channels <= 0 || frame->sample_rate <= 0 || frame->nb_samples <= 0) {
+        if (frame->format != format_of(f->is_float) || channels <= 0 || frame->sample_rate <= 0 || frame->nb_samples <= 0) {
             return AVERROR_EXTERNAL;
         }
         info[2] = av_rescale(frame->nb_samples, 1000000, frame->sample_rate);
         info[5] = frame->sample_rate;
         info[6] = channels;
         info[7] = frame->nb_samples;
-        size = (int64_t)frame->nb_samples * channels * 2;
+        size = (int64_t)frame->nb_samples * channels * bytes_of(f->is_float);
         if (size > INT32_MAX) {
             return PION_FFMPEG_E_LIMIT;
         }

@@ -67,7 +67,7 @@ extern "C" fn pion_ffmpeg_writer_close(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_filter_open(names : Ptr, names_len : Int64, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_output(h : Int64, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_filter_video(h : Int64, index : Int, rgba : Ptr, len : Int64, width : Int, height : Int, pts_us : Int64) -> Int
-extern "C" fn pion_ffmpeg_filter_audio(h : Int64, index : Int, pcm : Ptr, len : Int64, rate : Int, channels : Int, pts_us : Int64) -> Int
+extern "C" fn pion_ffmpeg_filter_audio(h : Int64, index : Int, pcm : Ptr, len : Int64, samples : Int, rate : Int, channels : Int, pts_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_filter_end(h : Int64, index : Int) -> Int
 extern "C" fn pion_ffmpeg_filter_next(h : Int64, out : Ptr, info : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_notes(h : Int64, out : Ptr) -> Int64
@@ -309,6 +309,16 @@ pub enum Hardware {
   Auto
 }
 
+/// What a sample of sound is. All are little-endian, those of several channels side by side.
+#derive(Eq)
+pub enum SampleFormat {
+  /// 16-bit integers, 2 bytes each.
+  I16
+  /// 32-bit floats, 4 bytes each, where full scale is from -1.0 to 1.0. What is louder is kept, not cut off, and
+  /// what is quiet is not rounded: for work in several steps, 24-bit recordings and measurements.
+  F32
+}
+
 /// What a reader decodes, and into what.
 pub val struct ReadOptions {
   /// Decode pictures: of `video_stream`, or else of the best video stream.
@@ -326,6 +336,7 @@ pub val struct ReadOptions {
   /// Sample rate (Hz) and channels. 0 is the source's own.
   pub sample_rate : Int
   pub channels : Int
+  pub sample_format : SampleFormat
   /// Decoder threads. 0 is automatic.
   pub threads : Int
   /// Pictures as players show them: turned the way the recording says (phones), mirrored where it says so, and
@@ -350,6 +361,7 @@ pub fn read_options() -> ReadOptions {
     height: 0,
     sample_rate: 0,
     channels: 0,
+    sample_format: SampleFormat::I16,
     threads: 0,
     upright: false,
     hdr: Hdr::ToSdr,
@@ -466,7 +478,7 @@ pub struct VideoFrame {
   pub rgba : Bytes
 }
 
-/// Decoded sound: interleaved little-endian `i16`, `samples * channels * 2` bytes.
+/// Decoded sound, interleaved: `samples * channels * 2` bytes, or `* 4` where `F32` was asked for.
 pub struct AudioFrame {
   pub pts_us : Int64
   pub duration_us : Int64
@@ -518,6 +530,7 @@ fn read_cells(o : ReadOptions) -> Result[Ptr, FfmpegError] {
     o.audio_streams.length().to_int64(),
     flag(o.hdr == Hdr::ToSdr),
     flag(o.hardware == Hardware::Auto),
+    flag(o.sample_format == SampleFormat::F32),
   ]
   for i in o.audio_streams {
     values.push(i.to_int64())
@@ -905,6 +918,9 @@ pub struct AudioConfig {
   /// is resampled to the next one it does.
   pub sample_rate : Int
   pub channels : Int
+  /// What `write_audio` gets. The encoder takes the format of its own that keeps most of it: with `F32`, `flac` writes 24
+  /// bits. The usual one of WAV still has 16: name `pcm_s24le` or `pcm_f32le`.
+  pub sample_format : SampleFormat
   pub encoder : String
   pub bit_rate : Int64
   pub options : Array[(String, String)]
@@ -918,7 +934,7 @@ pub fn video_config(width : Int, height : Int, fps : Int) -> VideoConfig {
 }
 
 pub fn audio_config(sample_rate : Int, channels : Int) -> AudioConfig {
-  AudioConfig::{ sample_rate, channels, encoder: "", bit_rate: 0L, options: [], tags: [] }
+  AudioConfig::{ sample_rate, channels, sample_format: SampleFormat::I16, encoder: "", bit_rate: 0L, options: [], tags: [] }
 }
 
 /// An output file being written. Copies share one native writer.
@@ -1158,6 +1174,7 @@ fn start_writer(file : Option[String], config : WriterConfig) -> Result[Writer, 
     values.push(a.channels.to_int64())
     values.push(a.bit_rate)
     values.push(a.tags.length().to_int64())
+    values.push(flag(a.sample_format == SampleFormat::F32))
   }
   for s in config.subtitles {
     names.push(s.encoder)
@@ -1229,7 +1246,7 @@ pub fn Writer::write_video_at(self : Writer, rgba : Bytes, pts_us : Int64) -> Re
   }
 }
 
-/// Encodes interleaved little-endian `i16` samples that follow those before them in the same track (0 is the first
+/// Encodes interleaved samples of the configured format that follow those before them in the same track (0 is the first
 /// of the configuration). With pictures or several tracks, write all in step: the file interleaves them, and holds
 /// back what is ahead.
 pub fn Writer::write_audio(self : Writer, pcm : Bytes, track : Int = 0) -> Result[Unit, FfmpegError] {
@@ -1304,6 +1321,7 @@ pub val struct FilterInput {
   pub fps_den : Int
   pub sample_rate : Int
   pub channels : Int
+  pub sample_format : SampleFormat
 }
 
 /// Pictures of that size, `fps_num / fps_den` a second.
@@ -1314,11 +1332,16 @@ pub fn video_input(
   fps_den : Int = 1,
   label : String = "in",
 ) -> FilterInput {
-  FilterInput::{ label, kind: StreamKind::Video, width, height, fps_num, fps_den, sample_rate: 0, channels: 0 }
+  FilterInput::{ label, kind: StreamKind::Video, width, height, fps_num, fps_den, sample_rate: 0, channels: 0, sample_format: SampleFormat::I16 }
 }
 
-pub fn audio_input(sample_rate : Int, channels : Int, label : String = "in") -> FilterInput {
-  FilterInput::{ label, kind: StreamKind::Audio, width: 0, height: 0, fps_num: 0, fps_den: 0, sample_rate, channels }
+pub fn audio_input(
+  sample_rate : Int,
+  channels : Int,
+  label : String = "in",
+  sample_format : SampleFormat = SampleFormat::I16,
+) -> FilterInput {
+  FilterInput::{ label, kind: StreamKind::Audio, width: 0, height: 0, fps_num: 0, fps_den: 0, sample_rate, channels, sample_format }
 }
 
 /// What comes out of a filter graph, to configure a `Writer` with. What does not apply is 0.
@@ -1368,7 +1391,7 @@ pub fn filter_path(path : String) -> String {
 /// Builds the graph that `graph` describes in FFmpeg's language: `scale=640:-2,hflip`, or with
 /// labels `[in]scale=640:-2[a];[a][logo]overlay=10:10`. An input whose label is not in it goes to the
 /// first open end without one. It must use every input once (`split` makes more of one) and leave
-/// one output open.
+/// one output open. Sound comes out as `sample_format`, whatever the inputs have.
 ///
 /// The graph may read the files whose absolute paths are in `files`, and no others: `lut3d`,
 /// `subtitles`, `ass`, `movie`, `arnndn`, `fontfile` of `drawtext`. Write a path into it with
@@ -1382,9 +1405,10 @@ pub fn Filter::open(
   inputs : Array[FilterInput],
   files : Array[String] = [],
   threads : Int = 0,
+  sample_format : SampleFormat = SampleFormat::I16,
 ) -> Result[Filter, FfmpegError] {
   let texts : Array[String] = [graph]
-  let numbers : Array[Int64] = [inputs.length().to_int64(), threads.to_int64(), files.length().to_int64()]
+  let numbers : Array[Int64] = [inputs.length().to_int64(), threads.to_int64(), files.length().to_int64(), flag(sample_format == SampleFormat::F32)]
   for i in inputs {
     texts.push(i.label)
     numbers.push(
@@ -1397,6 +1421,7 @@ pub fn Filter::open(
     for n in [i.width, i.height, i.fps_num, i.fps_den, i.sample_rate, i.channels] {
       numbers.push(n.to_int64())
     }
+    numbers.push(flag(i.sample_format == SampleFormat::F32))
   }
   for path in files {
     texts.push(path)
@@ -1437,7 +1462,7 @@ pub fn Filter::output(self : Filter) -> Result[FilterOutput, FfmpegError] {
   out
 }
 
-/// Gives a frame of the configured size, or rate and channels, to an input. `false` when the graph
+/// Gives a frame of the configured size, or rate, channels and sample format, to an input. `false` when the graph
 /// takes nothing more from it (a `trim` has its end): the frame is dropped, and so are later ones.
 /// Send what `receive` asks for; what is sent ahead of that waits in memory.
 pub fn Filter::send(self : Filter, frame : Frame, input : Int = 0) -> Result[Bool, FfmpegError] {
@@ -1450,7 +1475,7 @@ pub fn Filter::send(self : Filter, frame : Frame, input : Int = 0) -> Result[Boo
     }
     Audio(f) => {
       let len = f.pcm.length().to_int64()
-      let rc = unsafe { pion_ffmpeg_filter_audio(self.handle, input, bytes_data_ptr(f.pcm), len, f.sample_rate, f.channels, f.pts_us) }
+      let rc = unsafe { pion_ffmpeg_filter_audio(self.handle, input, bytes_data_ptr(f.pcm), len, f.samples, f.sample_rate, f.channels, f.pts_us) }
       let _ = f.pcm.length()
       rc
     }

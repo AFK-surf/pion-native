@@ -35,7 +35,7 @@ fn take_all(outlet : Outlet) -> (Array[OutletPiece], Int) {
   (pieces, 0)
 }
 
-fn shown(pieces : Array[OutletPiece]) -> Int {
+fn film_of(pieces : Array[OutletPiece]) -> Bytes {
   let mut n = 0
   for p in pieces {
     n = n + p.data.length()
@@ -48,7 +48,11 @@ fn shown(pieces : Array[OutletPiece]) -> Int {
     }
     at = at + p.data.length()
   }
-  let r = ok_or_panic(Reader::open_bytes(whole, ReadOptions::{ ..read_options(), audio: false }), "open_bytes")
+  whole
+}
+
+fn shown(pieces : Array[OutletPiece]) -> Int {
+  let r = ok_or_panic(Reader::open_bytes(film_of(pieces), ReadOptions::{ ..read_options(), audio: false }), "open_bytes")
   let mut count = 0
   while ok_or_panic(r.read_frame(), "read_frame").is_some() {
     count = count + 1
@@ -124,6 +128,27 @@ test "an outlet that fails says why to both sides" {
   expect(end == 0, "the film of the first is whole: \{end}")
   ok_or_panic(w.close(), "close")
   ok_or_panic(shared.close(), "close")
+
+  // Marks and attachments, which MP4 does not hold.
+  let marked = WriterConfig::{ ..film_config("mp4", []), dispositions: [("v", "forced")], attachments: [attachment("a.ttf", "font".to_bytes())] }
+  let refused = ok_or_panic(Outlet::new(), "Outlet::new")
+  match Writer::open_outlet(refused, marked) {
+    Err(e) => expect(e.status() == ATTACHMENT_REFUSED, "attachments in MP4: " + e.message())
+    Ok(_) => panic("MP4 holds no attachments")
+  }
+  ok_or_panic(refused.close(), "close")
+  let kept = ok_or_panic(Outlet::new(), "Outlet::new")
+  let w = ok_or_panic(Writer::open_outlet(kept, WriterConfig::{ ..marked, format: "matroska" }), "open_outlet")
+  write_pictures(w, 1)
+  ok_or_panic(w.finish(), "finish")
+  let (film, end) = take_all(kept)
+  expect(end == 0, "a film with an attachment: \{end}")
+  let r = ok_or_panic(Reader::open_bytes(film_of(film), read_options()), "open_bytes")
+  let files = ok_or_panic(r.attachments(), "attachments")
+  expect(files.length() == 1 && files[0].name == "a.ttf", "the attachment")
+  ok_or_panic(r.close(), "close")
+  ok_or_panic(w.close(), "close")
+  ok_or_panic(kept.close(), "close")
 
   // Nobody takes, and the header has all the room.
   let full = ok_or_panic(Outlet::new(max_bytes=1L, timeout_ms=30), "Outlet::new")

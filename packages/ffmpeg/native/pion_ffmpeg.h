@@ -81,6 +81,13 @@ extern "C" {
 #define PION_FFMPEG_E_BAD_GRAPH      (-10023) // malformed, or its open ends are not the inputs and one output, or those named
 #define PION_FFMPEG_E_OUTPUT_FULL    (-10024) // take from the other outputs first, or close them
 
+// How streams are marked, and files inside a file. Right after one of these, `strerror` on the same thread says which.
+#define PION_FFMPEG_E_MARK           (-10085) // no disposition, or one that nobody can give
+#define PION_FFMPEG_E_MARK_STREAM    (-10086) // the new file has no such stream
+#define PION_FFMPEG_E_MARK_FORMAT    (-10087) // the output container does not keep it
+#define PION_FFMPEG_E_ATTACHED       (-10088) // no name, no data, no MIME type, or a container that holds none
+#define PION_FFMPEG_E_ATTACHED_LIMIT (-10089)
+
 #define PION_FFMPEG_MAX_SIDE      65535
 #define PION_FFMPEG_MAX_PIXELS    ((int64_t)1 << 28) // 1 GiB of RGBA
 #define PION_FFMPEG_MAX_RATE      768000
@@ -92,6 +99,8 @@ extern "C" {
 #define PION_FFMPEG_MAX_CUES      1000000 // of one file
 #define PION_FFMPEG_MAX_CUE_TEXT  ((int64_t)1 << 28) // bytes of all of them
 #define PION_FFMPEG_MAX_COVER     ((int64_t)1 << 26) // bytes
+#define PION_FFMPEG_MAX_ATTACHED  ((int64_t)1 << 28) // bytes of all attachments that go into a file
+#define PION_FFMPEG_MAX_ATTACHMENTS 1000
 
 #define PION_FFMPEG_KIND_OTHER    0
 #define PION_FFMPEG_KIND_VIDEO    1
@@ -567,6 +576,9 @@ int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, con
 // and value of each, `tags_len` bytes with all the NULs) in place of its own. After the inputs.
 int32_t pion_ffmpeg_remux_track(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
                                 int32_t stream, int64_t offset_us, const char *tags, int64_t tags_len, int64_t n_tags);
+// What the output gets besides its streams (`pion_ffmpeg_extras_new`): taken over and freed by this call, whatever it
+// answers. Once, behind the inputs and tracks. Attachments go in behind those that the inputs brought.
+int32_t pion_ffmpeg_remux_extras(int64_t h, void *extras);
 // Creates a temporary file beside the output and writes the header. No input can be added after it.
 int32_t pion_ffmpeg_remux_start(int64_t h);
 // Copies for about `budget_ms`. 1: more to do; 0: complete, and the file is at its path (replacing one
@@ -583,6 +595,39 @@ int32_t pion_ffmpeg_remux_close(int64_t h);
 // `before` != 0: only the last one shown by `from_us`, or the first of all when none is.
 int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
                               int64_t from_us, int64_t to_us, int32_t before, int64_t **out);
+
+// ---------------------------------------------------------------------------------------------
+// How streams are marked, and files inside a file (pion_ffmpeg_streams.h)
+// ---------------------------------------------------------------------------------------------
+
+// The names of FFmpeg's dispositions of the reader's stream `index`, each with its NUL, in `*out` (free it with
+// pion_ffmpeg_free). Returns their bytes.
+int64_t pion_ffmpeg_reader_marks(int64_t h, int32_t index, uint8_t **out);
+// The bytes of the attachment that is stream `index`, in `*out` as above; E_ATTACHED_LIMIT when it has more than `most`.
+// With `out` NULL only how many there are. E_NO_STREAM when that stream is none.
+int64_t pion_ffmpeg_reader_attached(int64_t h, int32_t index, int64_t most, uint8_t **out);
+
+// Dispositions and attachments for one output. NULL: no memory. Belongs to one thread, until `remux_extras` or
+// `writer_open_with` takes it.
+void *pion_ffmpeg_extras_new(void);
+void pion_ffmpeg_extras_free(void *extras);
+// `marks` in the words of FFmpeg's `-disposition` ("default+forced", "+dub-default", "0") for the streams `spec`, which is
+// read as in pion_ffmpeg_remux_bsf. The last one that fits a stream counts.
+int32_t pion_ffmpeg_extras_mark(void *extras, const char *spec, int64_t spec_len, const char *marks, int64_t marks_len);
+// A copy of `data` as a file of that name. `mime` may be empty for a font whose name ends like one. One with the name and
+// the bytes of another is left out.
+int32_t pion_ffmpeg_extras_attach(void *extras, const char *name, int64_t name_len, const char *mime, int64_t mime_len,
+                                  const uint8_t *data, int64_t len);
+// `pion_ffmpeg_writer_open`, or with `net` not NULL `pion_ffmpeg_writer_open_url`, and `extras` (or NULL), which this
+// takes over and frees, whatever it answers.
+int64_t pion_ffmpeg_writer_open_with(void *extras, const char *path, int64_t path_len, const char *net, int64_t net_len,
+                                     int32_t timeout_ms, int64_t cancel, const char *names, int64_t names_len,
+                                     const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
+                                     const uint8_t *cover, int64_t cover_len);
+// `pion_ffmpeg_writer_open_outlet` with `extras` in the same way.
+int64_t pion_ffmpeg_writer_open_outlet_with(void *extras, int64_t outlet, const char *names, int64_t names_len, const int64_t *cfg,
+                                            const char *text, int64_t text_len, const int64_t *cells, const uint8_t *cover,
+                                            int64_t cover_len);
 
 #ifdef __cplusplus
 }

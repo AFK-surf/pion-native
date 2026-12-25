@@ -750,6 +750,27 @@ static void test_input_pieces(void) {
         }
         CHECK(n >= 3);
         EQ(frames, FRAMES);
+        // A program may call its own files `.tmp`, to rename them itself: nothing is wrong when they are still there.
+        make(at(path, "s%02d.tmp"), NAMES("segment\0segment_time=0.4\nsegment_format=nut\0\0\0g=10\0\0"), 1000000);
+        for (int i = 0; i < n; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "s%02d.tmp", i);
+            CHECK(unlink(at(path, name)) == 0);
+        }
+    }
+    if (has_muxer("hls") && has_muxer("mpegts")) {
+        char names[900];
+        int n = snprintf(names, sizeof(names), "hls%chls_time=0.4\nhls_playlist_type=vod\nhls_segment_filename=%s%cmpeg2video%c%cg=10%cmp2%c", 0,
+                         at(path, "own%02d.tmp"), 0, 0, 0, 0, 0);
+        for (int list = 0; list < 2; list++) { // the list as well, or the pieces alone
+            make(at(path, list == 0 ? "own.m3u8.tmp" : "own.m3u8"), names, n + 1, 1000000);
+            CHECK(unlink(path) == 0);
+            for (int i = 0; i < 5; i++) {
+                char name[32];
+                snprintf(name, sizeof(name), "own%02d.tmp", i);
+                CHECK(unlink(at(path, name)) == 0);
+            }
+        }
     }
     printf("ok films in pieces\n");
 }

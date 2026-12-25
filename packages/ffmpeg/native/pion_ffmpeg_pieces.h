@@ -41,14 +41,33 @@ static int piece_expect(writer_t *w, AVIOContext *pb, const char *url) {
     return 0;
 }
 
+static int is_tmp(const char *url) {
+    size_t n = strlen(url);
+    return n > 4 && strcmp(url + n - 4, ".tmp") == 0;
+}
+
+// Whether FFmpeg put `.tmp` behind this name, and not the program behind its own.
+static int will_be_renamed(const AVFormatContext *f, const char *url) {
+    if (!is_tmp(url) || strcmp(url, f->url) == 0) {
+        return 0;
+    }
+    uint8_t *pieces = NULL;
+    int named = is_tmp(f->url);
+    if (f->oformat->priv_class != NULL && av_opt_get(f->priv_data, "hls_segment_filename", 0, &pieces) >= 0 && pieces != NULL) {
+        named = is_tmp((const char *)pieces); // f->url is that of the list alone
+    }
+    av_free(pieces);
+    size_t n = strlen(f->url);
+    return !named || (strlen(url) == n + 4 && strncmp(url, f->url, n) == 0) || (strlen(url) > 8 && strncmp(url + strlen(url) - 8, ".tmp", 4) == 0);
+}
+
 static int open_piece(AVFormatContext *f, AVIOContext **pb, const char *url, int flags, AVDictionary **options) {
     writer_t *w = f->opaque;
     int rc = w->open_piece(f, pb, url, flags, options);
     if ((flags & AVIO_FLAG_WRITE) == 0) {
         return rc; // hls looks for an older list, which need not be there
     }
-    size_t n = strlen(url);
-    if (rc >= 0 && n > 4 && strcmp(url + n - 4, ".tmp") == 0 && piece_expect(w, *pb, url) < 0) {
+    if (rc >= 0 && will_be_renamed(f, url) && piece_expect(w, *pb, url) < 0) {
         piece_done(f, AVERROR(ENOMEM));
     }
     return piece_done(f, rc);

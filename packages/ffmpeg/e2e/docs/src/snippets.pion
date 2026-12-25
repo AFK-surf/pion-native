@@ -342,3 +342,19 @@ pub fn outlets(video : Option[ffmpeg::VideoConfig], audio : Array[ffmpeg::AudioC
   }
   Ok(())
 }
+
+/// Marks and attachments.
+pub fn marked(world : World, bytes : Bytes) -> Result[Unit, ffmpeg::FfmpegError] {
+  // The second sound is a commentary, the first subtitles are on by themselves, the fonts they need go in
+  let font = ffmpeg::attachment("Noto Sans.ttf", bytes) // its MIME type is told by the name; otherwise mime="..."
+  ffmpeg::remux("film.mkv", [ffmpeg::clip("in.mkv")], dispositions=[("a:1", "comment"), ("s", "0"), ("s:0", "default+forced")], attachments=[font])?
+
+  // What a file has
+  for s in ffmpeg::probe("film.mkv")?.streams {
+    io_println(world, "\{s.index}: \{s.dispositions.to_array().join(", ")}")
+  }
+  for a in ffmpeg::attachments(ffmpeg::Source::File("film.mkv"))? {
+    let data = ffmpeg::read_attachment(ffmpeg::Source::File("film.mkv"), a.index)? // never write to a path made of a.name
+  }
+  Ok(())
+}

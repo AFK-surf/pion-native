@@ -8195,6 +8195,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_input_test.h"
 #include "pion_ffmpeg_subs_test.h"
 #include "pion_ffmpeg_outlet_test.h"
+#include "pion_ffmpeg_streams_test.h"
 
 static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
@@ -8300,6 +8301,11 @@ static const test_t TESTS[] = {
     {test_copy_far_times, "copy far times", ONE_THREAD},
     {test_bsf, "bsf", 0},
     {test_input, "input", 0},
+    {test_marks_table, "marks table", ONE_THREAD},
+    {test_marks, "marks", ONE_THREAD},
+    {test_attachments, "attachments", ONE_THREAD},
+    {test_timecode, "timecode", ONE_THREAD},
+    {test_streams_outlet, "streams outlet", ONE_THREAD},
 };
 
 // `pion_ffmpeg_test 2/3` runs the second of three parts, which can run side by side.

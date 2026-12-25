@@ -529,6 +529,11 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_BSF_OPTION: own = "unknown option of a bitstream filter, or a value it cannot have"; break;
     case PION_FFMPEG_E_BSF_STREAM: own = "a bitstream filter without a stream it can work on"; break;
     case PION_FFMPEG_E_BSF_FAILED: own = "a bitstream filter failed"; break;
+    case PION_FFMPEG_E_MARK: own = "no disposition, or one that nobody can give"; break;
+    case PION_FFMPEG_E_MARK_STREAM: own = "dispositions for a stream that is not in the new file"; break;
+    case PION_FFMPEG_E_MARK_FORMAT: own = "a disposition that the output container does not keep"; break;
+    case PION_FFMPEG_E_ATTACHED: own = "an attachment without a name, data or MIME type, or for a container that holds none"; break;
+    case PION_FFMPEG_E_ATTACHED_LIMIT: own = "attachments too large, or too many"; break;
     case PION_FFMPEG_E_INPUT_REFUSED: own = "an input format or option that is not allowed"; break;
     case PION_FFMPEG_E_INPUT_OPTION: own = "an input option that the format does not have, a value it cannot be, or one that is missing"; break;
     case PION_FFMPEG_E_INPUT_FORMAT: own = "this FFmpeg build has no such input format, or not for this source"; break;
@@ -5657,7 +5662,12 @@ typedef struct about {
     const int64_t *cells;
     const uint8_t *cover;
     int64_t cover_len;
+    struct extras *extras; // or NULL
 } about_t;
+
+// Dispositions, attachments and timecodes: pion_ffmpeg_streams.h, at the end.
+typedef struct extras extras_t;
+static int32_t extras_put(AVFormatContext *out, extras_t *x);
 
 static int32_t check_about(const about_t *a) {
     const int64_t *c = a->cells;
@@ -6158,7 +6168,7 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
     }
     if (st == 0) {
         rc = add_cover(w->fmt, &w->cover);
-        st = rc < 0 ? status_of(rc) : 0;
+        st = rc < 0 ? status_of(rc) : extras_put(w->fmt, about->extras);
     }
     // A file of subtitles is one stream of them.
     const AVOutputFormat *of = w->fmt->oformat;
@@ -6269,9 +6279,8 @@ static int64_t open_writer(const char *path, struct net *n, const char *names, c
 int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
                                 const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
                                 const uint8_t *cover, int64_t cover_len) {
-    about_t about = {text, text_len, cells, cover, cover_len};
-    int32_t st = check_writer(path, path_len, names, names_len, cfg, &about);
-    return st != 0 ? st : open_writer(path, NULL, names, cfg, &about);
+    return pion_ffmpeg_writer_open_with(NULL, path, path_len, NULL, 0, 0, 0, names, names_len, cfg, text, text_len, cells, cover,
+                                        cover_len);
 }
 
 #if !defined(__EMSCRIPTEN__)
@@ -6279,18 +6288,9 @@ int64_t pion_ffmpeg_writer_open_url(const char *url, int64_t url_len, const char
                                     int64_t cancel, const char *names, int64_t names_len, const int64_t *cfg,
                                     const char *text, int64_t text_len, const int64_t *cells, const uint8_t *cover,
                                     int64_t cover_len) {
-    about_t about = {text, text_len, cells, cover, cover_len};
-    int32_t st = url == NULL ? PION_FFMPEG_E_BAD_ARG : check_writer(url, url_len, names, names_len, cfg, &about);
-    if (st != 0) {
-        return st;
-    }
-    net_t *n = NULL;
-    st = net_new(url, url_len, net, net_len, timeout_ms, cancel, strcmp(names, "tee") == 0, &n);
-    if (st != 0) {
-        net_free(n);
-        return st;
-    }
-    return open_writer(url, n, names, cfg, &about);
+    return net == NULL ? PION_FFMPEG_E_BAD_ARG
+                       : pion_ffmpeg_writer_open_with(NULL, url, url_len, net, net_len, timeout_ms, cancel, names, names_len, cfg, text,
+                                                      text_len, cells, cover, cover_len);
 }
 #endif
 
@@ -9025,6 +9025,8 @@ typedef struct remux {
     int header, over, complete;
     int own;         // the caller says what the file says of itself, not the inputs
     bsf_rules_t *bsf;
+    extras_t *extras; // what goes in behind the tracks
+    int given;        // the caller gave its own
     input_t *input;  // for the next one that is added
     AVPacket *cover; // the caller's, until it is written
     AVPacket *pkt;
@@ -9050,6 +9052,11 @@ static int bsf_describe(const bsf_chain_t *chain, AVStream *to);
 static int32_t bsf_check(const remux_t *m);
 static int bsf_put(remux_t *m, lane_t *lane, AVPacket *pkt);
 static int bsf_finish(remux_t *m);
+static void extras_free(extras_t **extras);
+static int32_t files_take(remux_t *m, const AVStream *st, int source);
+static int32_t files_from(remux_t *m, const reader_t *r, int first);
+static int files_source(const extras_t *x, int index);
+static int clocks_move(remux_t *m, const reader_t *r, int64_t at_us);
 
 #if defined(_WIN32)
 static wchar_t *wide(const char *s) {
@@ -9200,6 +9207,7 @@ static void remux_free(remux_t *m) {
     free(m->lanes);
     free(m->clips);
     bsf_forget(&m->bsf);
+    extras_free(&m->extras);
     input_drop(&m->input);
     av_free(m->path);
     av_free(m->temp);
@@ -9782,7 +9790,7 @@ int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *f
 
 int32_t pion_ffmpeg_remux_describe(int64_t h, const char *text, int64_t text_len, const int64_t *cells,
                                    const uint8_t *cover, int64_t cover_len) {
-    about_t about = {text, text_len, cells, cover, cover_len};
+    about_t about = {text, text_len, cells, cover, cover_len, NULL};
     int32_t st = check_about(&about);
     if (st != 0) {
         return st;
@@ -9941,6 +9949,13 @@ static int32_t choose_streams(remux_t *m, const reader_t *r) {
         default: want = main_type || type == AVMEDIA_TYPE_SUBTITLE; break;
         }
         if (!want || (m->own && is_cover(st) && m->which != PION_FFMPEG_COPY_ONLY)) {
+            continue;
+        }
+        if (type == AVMEDIA_TYPE_ATTACHMENT) { // named by its number
+            int32_t rc = files_take(m, st, i);
+            if (rc != 0) {
+                return rc < 0 ? rc : PION_FFMPEG_E_CONTAINER;
+            }
             continue;
         }
         bsf_chain_t *bsf = NULL;
@@ -10233,6 +10248,9 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
     if (st == 0) {
         st = map_streams(m, r);
     }
+    if (st == 0) {
+        st = files_from(m, r, first);
+    }
     int64_t whole = r->fmt->duration > 0 ? r->fmt->duration : 0;
     int sure = whole > 0 && r->fmt->duration_estimation_method != AVFMT_DURATION_FROM_BITRATE;
     int rc = 0;
@@ -10272,6 +10290,9 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
             c->zero_us = rc > 0 && c->start_us <= COPY_JOIN_US ? c->start_us : 0;
             c->start_us = 0;
         }
+    }
+    if (st == 0 && rc >= 0 && first && c->zero_us != 0) {
+        rc = clocks_move(m, r, c->zero_us);
     }
     if (st == 0 && rc >= 0 && !first && clean) {
         clean = rc = others_break(m, r, c);
@@ -10393,12 +10414,12 @@ static int32_t track_open(remux_t *m, track_t *t, const char *url, int64_t mem_l
     if (t->offset_us < 0 && type == AVMEDIA_TYPE_AUDIO) { // a subtitle that is on then may have begun any time before
         rc = go_near(t->in, stream, -t->offset_us - COPY_MARGIN_US);
     }
-    return rc < 0 ? status_of(rc) : 0;
+    return rc < 0 ? status_of(rc) : files_from(m, t->in, 0);
 }
 
 int32_t pion_ffmpeg_remux_track(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
                                 int32_t stream, int64_t offset_us, const char *tags, int64_t tags_len, int64_t n_tags) {
-    const about_t about = {tags, tags_len, (int64_t[PION_FFMPEG_MCFG_CELLS]){n_tags}, NULL, 0};
+    const about_t about = {tags, tags_len, (int64_t[PION_FFMPEG_MCFG_CELLS]){n_tags}, NULL, 0, NULL};
     int32_t st = check_about(&about);
     if (st == 0 && (stream < -1 || offset_us > FAR_US / 2 || offset_us < -FAR_US / 2 ||
                     (path == NULL ? data == NULL || data_len <= 0 || (uint64_t)data_len > SIZE_MAX
@@ -10480,7 +10501,11 @@ static int32_t remux_start(remux_t *m) {
     if (st != 0) {
         return st;
     }
-    int rc = add_cover(m->fmt, &m->cover); // behind the lanes, which are the first streams
+    st = extras_put(m->fmt, m->extras); // behind the lanes, which are the first streams
+    if (st != 0) {
+        return st;
+    }
+    int rc = add_cover(m->fmt, &m->cover);
     if (rc >= 0) {
         rc = file_create(m->temp);
     }
@@ -11127,9 +11152,9 @@ int32_t pion_ffmpeg_remux_stream(int64_t h, int32_t index) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     const remux_t *m = s->obj;
-    int32_t source = index < 0 || index >= m->n_lanes ? PION_FFMPEG_E_BAD_ARG : m->lanes[index].source;
+    int32_t source = index < 0 ? -1 : index < m->n_lanes ? m->lanes[index].source : files_source(m->extras, index - m->n_lanes);
     release(s);
-    return source;
+    return source < 0 ? PION_FFMPEG_E_BAD_ARG : source;
 }
 
 int32_t pion_ffmpeg_remux_close(int64_t h) {
@@ -11140,6 +11165,7 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 
 #include "pion_ffmpeg_bsf.h"
 #include "pion_ffmpeg_pieces.h"
+#include "pion_ffmpeg_streams.h"
 #if !defined(__EMSCRIPTEN__)
 #include "pion_ffmpeg_input.h"
 #endif

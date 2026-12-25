@@ -1,0 +1,188 @@
+///| How streams are marked, and files inside a file: what FFmpeg's command calls dispositions and attachments.
+
+extern "C" fn pion_ffmpeg_reader_marks(h : Int64, index : Int, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_attached(h : Int64, index : Int, most : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_extras_new() -> Ptr
+extern "C" fn pion_ffmpeg_extras_free(extras : Ptr) -> Unit
+extern "C" fn pion_ffmpeg_extras_mark(extras : Ptr, spec : Ptr, spec_len : Int64, marks : Ptr, marks_len : Int64) -> Int
+extern "C" fn pion_ffmpeg_extras_attach(
+  extras : Ptr,
+  name : Ptr,
+  name_len : Int64,
+  mime : Ptr,
+  mime_len : Int64,
+  data : Ptr,
+  len : Int64,
+) -> Int
+extern "C" fn pion_ffmpeg_remux_extras(h : Int64, extras : Ptr) -> Int
+
+/// `FfmpegError::Other` with this code: FFmpeg has no disposition of that name, or it is one that cannot be given
+/// (`attached_pic`: use `Metadata.cover`). After this one and the next four, `message()` names the disposition, stream or
+/// attachment, as long as the same thread had no newer such error.
+pub let DISPOSITION_NAME : Int = -10085
+
+/// The new file has no stream like the one that the dispositions are for.
+pub let DISPOSITION_STREAM : Int = -10086
+
+/// The container does not keep that disposition for such a stream, or not beside another one that it has. FFmpeg's command
+/// leaves it out without a word.
+pub let DISPOSITION_FORMAT : Int = -10087
+
+/// An attachment without a name, without data, or whose type its name does not tell; or the container holds none.
+pub let ATTACHMENT_REFUSED : Int = -10088
+
+/// More than 256 MiB or 1000 attachments for one file, those of the inputs included; or, for `read_attachment`, one
+/// larger than `max_bytes`.
+pub let ATTACHMENT_LIMIT : Int = -10089
+
+/// A file to put into another one. Make one with `attachment`.
+pub struct Attachment {
+  pub name : String
+  /// Empty: told by the name of a font.
+  pub mime : String
+  pub data : Bytes
+}
+
+/// A font for subtitles, as a rule. `mime` may be left out where `name` ends with `.ttf`, `.ttc`, `.otf` or `.otc`.
+pub fn attachment(name : String, data : Bytes, mime : String = "") -> Attachment {
+  Attachment::{ name, mime, data }
+}
+
+/// A file inside a Matroska file.
+pub val struct AttachmentInfo {
+  /// `StreamInfo.index`: for `read_attachment` and `Streams::Only`.
+  pub index : Int
+  /// As the file says it, which may be anything: `../../x`, the name of a device, that of another attachment. Never
+  /// write to a path made of it.
+  pub name : String
+  pub mime : String
+  pub bytes : Int64
+}
+
+/// The files inside the input, in their order.
+pub fn Reader::attachments(self : Reader) -> Result[Array[AttachmentInfo], FfmpegError] {
+  let out : Array[AttachmentInfo] = []
+  for s in self.info()?.streams {
+    if s.kind == StreamKind::Other {
+      let bytes = unsafe { pion_ffmpeg_reader_attached(self.handle, s.index, 0L, ptr_null()) }
+      if bytes >= 0L {
+        out.push(AttachmentInfo::{ index: s.index, name: s.tag("filename").unwrap_or(""), mime: s.tag("mimetype").unwrap_or(""), bytes })
+      } else if bytes != E_NO_STREAM.to_int64() {
+        return Err(error_from_status(bytes.to_int()))
+      }
+    }
+  }
+  Ok(out)
+}
+
+/// The bytes of the attachment with that `index`; `NoStream` when there is none, `ATTACHMENT_LIMIT` when it is larger than
+/// `max_bytes`.
+pub fn Reader::read_attachment(self : Reader, index : Int, max_bytes : Int64 = 67108864L) -> Result[Bytes, FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_reader_attached(self.handle, index, max_bytes, cell) }
+  let out = if n < 0L {
+    Err(error_from_status(n.to_int()))
+  } else {
+    let data = unsafe { ptr_read_ptr(cell, 0L) }
+    let bytes = unsafe { bytes_from_ptr(data, n.to_int()) }
+    unsafe { pion_ffmpeg_free(data) }
+    Ok(bytes)
+  }
+  unsafe { ptr_free(cell) }
+  out
+}
+
+fn look_into[T](source : Source, look : (Reader) -> Result[T, FfmpegError]) -> Result[T, FfmpegError] {
+  let options = ReadOptions::{ ..read_options(), video: false, audio: false }
+  let r = match source {
+    File(path) => Reader::open(path, options)
+    Data(data) => Reader::open_bytes(data, options)
+  }?
+  let out = look(r)
+  let _ = r.close()
+  out
+}
+
+/// `Reader::attachments` of a file or bytes.
+pub fn attachments(source : Source) -> Result[Array[AttachmentInfo], FfmpegError] {
+  look_into(source, fn(r : Reader) -> Result[Array[AttachmentInfo], FfmpegError] { r.attachments() })
+}
+
+/// `Reader::read_attachment` of a file or bytes.
+pub fn read_attachment(source : Source, index : Int, max_bytes : Int64 = 67108864L) -> Result[Bytes, FfmpegError] {
+  look_into(source, fn(r : Reader) -> Result[Bytes, FfmpegError] { r.read_attachment(index, max_bytes=max_bytes) })
+}
+
+fn Reader::dispositions(self : Reader, index : Int) -> Result[ImmArray[String], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_reader_marks(self.handle, index, cell) }
+  let text = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  let out : Array[String] = []
+  let mut at = 0L
+  while at < n {
+    let name = unsafe { cstr_to_str(ptr_offset(text, at)) }
+    at = at + name.length().to_int64() + 1L
+    out.push(name)
+  }
+  unsafe { pion_ffmpeg_free(text) }
+  Ok(out.to_imm())
+}
+
+// Both as the bridge takes them, null for none. What it is given to frees it.
+fn extras_of(dispositions : Array[(String, String)], files : Array[Attachment]) -> Result[Ptr, FfmpegError] {
+  if dispositions.is_empty() && files.is_empty() {
+    return Ok(ptr_null())
+  }
+  let extras = unsafe { pion_ffmpeg_extras_new() }
+  if ptr_is_null(extras) {
+    return Err(FfmpegError::NoMemory)
+  }
+  let mut rc = 0
+  for rule in dispositions {
+    let (streams, marks) = rule
+    if rc == 0 {
+      rc = unsafe { pion_ffmpeg_extras_mark(
+        extras,
+        str_data_ptr(streams),
+        streams.length().to_int64(),
+        str_data_ptr(marks),
+        marks.length().to_int64(),
+      ) }
+    }
+    let _ = streams.length() + marks.length()
+  }
+  for f in files {
+    if rc == 0 {
+      rc = unsafe { pion_ffmpeg_extras_attach(
+        extras,
+        str_data_ptr(f.name),
+        f.name.length().to_int64(),
+        str_data_ptr(f.mime),
+        f.mime.length().to_int64(),
+        bytes_data_ptr(f.data),
+        f.data.length().to_int64(),
+      ) }
+    }
+    let _ = f.name.length() + f.mime.length() + f.data.length()
+  }
+  if rc != 0 {
+    unsafe { pion_ffmpeg_extras_free(extras) }
+    return Err(error_from_status(rc))
+  }
+  Ok(extras)
+}
+
+// Tells the remuxer `h`, behind its last input. 0 or an error.
+fn give_extras(h : Int64, dispositions : Array[(String, String)], files : Array[Attachment]) -> Int {
+  if dispositions.is_empty() && files.is_empty() {
+    return 0
+  }
+  match extras_of(dispositions, files) {
+    Ok(extras) => unsafe { pion_ffmpeg_remux_extras(h, extras) }
+    Err(e) => e.status()
+  }
+}

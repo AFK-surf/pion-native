@@ -34,8 +34,8 @@
 - `Player::seek(self : Player, pos_us : Int64) -> Result[Unit, PlayerError]` — clamps to `[0, duration_us]`, coalesces rapid seeks, clears `Corrupt` failures.
 - `Player::set_rate(self : Player, rate : Float) -> Result[Unit, PlayerError]` — `[0.25, 4.0]` via pitch-preserving `atempo`.
 - `Player::set_volume(self : Player, volume : Float) -> Result[Unit, PlayerError]` — `[0.0, 2.0]`.
-- `Player::select_audio(self : Player, stream_index : Int) -> Result[Unit, PlayerError]` — validates stream index (`BadArg` if nonexistent), seeks new track to current position.
-- `Player::select_subtitles(self : Player, stream_index : Option[Int]) -> Result[Unit, PlayerError]` — validates stream index (`BadArg` if nonexistent), loads cues asynchronously.
+- `Player::select_audio(self : Player, stream_index : Int) -> Result[Unit, PlayerError]` — validates stream index (`BadArg` if nonexistent), seeks new track to current position. Not supported on `Feed` or `Stream` sources (returns `BadArg`).
+- `Player::select_subtitles(self : Player, stream_index : Option[Int]) -> Result[Unit, PlayerError]` — validates stream index (`BadArg` if nonexistent), loads cues asynchronously. Not supported on `Feed` or `Stream` sources (returns `BadArg`).
 
 ## Polling (All Non-Blocking)
 

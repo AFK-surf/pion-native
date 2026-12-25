@@ -39,6 +39,7 @@
 #include <libswscale/swscale.h>
 
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <stddef.h>
@@ -396,11 +397,12 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_BAD_GRAPH: own = "malformed filter graph, or inputs and outputs left open"; break;
     case PION_FFMPEG_E_VERSION: own = "an FFmpeg library of another major version than its headers"; break;
     case PION_FFMPEG_E_BAD_COVER: own = "the cover is no JPEG or PNG picture"; break;
+    case PION_FFMPEG_E_NO_TEXT: own = "these subtitles cannot be read as text"; break;
     case PION_FFMPEG_E_NOMEM: own = "memory allocation failed"; break;
     case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
     case PION_FFMPEG_E_HIDE_LATER: own = "only the first clip can hide its beginning"; break;
     case PION_FFMPEG_E_CONTAINER: own = "the output container cannot hold a chosen stream"; break;
-    case PION_FFMPEG_E_EMPTY: own = "nothing of the input lies in the range"; break;
+    case PION_FFMPEG_E_EMPTY: own = "nothing to write: no packet lies in the range, or no subtitle shows any text"; break;
     case PION_FFMPEG_E_NO_TIMES: own = "the input's packets lack the times a copy needs"; break;
     case PION_FFMPEG_E_JOIN_STREAM: own = "an input lacks a stream the first one has"; break;
     case PION_FFMPEG_E_JOIN_CODEC: own = "an input's codec or profile differs from the first one's"; break;
@@ -1520,6 +1522,283 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
 // Writer
 // ---------------------------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------------------------
+// Text of subtitles
+// ---------------------------------------------------------------------------------------------
+//
+// FFmpeg's decoders and encoders of text subtitles speak ASS to each other: `\\N` is a new line, `{\\i1}` a code. Other
+// braces are plain text to them, although not in a script, where `{..}` is a comment: script_text and put_line make the
+// difference. A U+2060 (it shows nothing) keeps a backslash or brace of the text from becoming a code.
+
+#define CUE_OPEN_US 5000000 // how long a last cue is shown of which the file does not say it
+#define KEEP_APART "\xE2\x81\xA0"
+
+static const char *behind_apart(const char *p) {
+    while (strncmp(p, KEEP_APART, 3) == 0) {
+        p += 3;
+    }
+    return p;
+}
+
+// Adds a backslash or brace of the text, before `next`.
+static void put_apart(AVBPrint *to, char c, char next) {
+    int code = c == '\\' ? next == 'N' || next == 'n' || next == 'h' : c == '{' && next == '\\';
+    av_bprintf(to, code ? "%c" KEEP_APART : "%c", c);
+}
+
+// The end of the block of codes at `p`, behind its brace; NULL when there is none.
+static const char *codes_end(const char *p) {
+    const char *end = p[0] == '{' && p[1] == '\\' ? strchr(p, '}') : NULL;
+    return end == NULL ? NULL : end + 1;
+}
+
+// What a line shows, without codes and drawings.
+static void put_plain(AVBPrint *to, const char *p) {
+    int drawing = 0;
+    while (*p != 0) {
+        const char *end = codes_end(p);
+        if (end != NULL) {
+            for (; p < end; p++) {
+                if (p[0] == '\\' && p[1] == 'p' && av_isdigit(p[2])) {
+                    const char *digit = p + 2 + strspn(p + 2, "0"); // the number may be of any length
+                    drawing = av_isdigit(*digit);
+                }
+            }
+            continue;
+        }
+        char c = *p++;
+        if (c == '\\' && (*p == 'N' || *p == 'n' || *p == 'h')) {
+            c = *p++ == 'h' ? ' ' : '\n';
+        } else if (c == '\\' || c == '{') {
+            p = behind_apart(p);
+        }
+        if (!drawing) {
+            av_bprint_chars(to, c, 1);
+        }
+    }
+}
+
+// The other way round, for text without codes.
+static void put_escaped(AVBPrint *to, const char *p) {
+    for (; *p != 0; p++) {
+        if (*p == '\r') {
+            if (p[1] != '\n') {
+                av_bprintf(to, "\\N");
+            }
+        } else if (*p == '\n') {
+            av_bprintf(to, "\\N");
+        } else {
+            put_apart(to, *p, p[1]);
+        }
+    }
+}
+
+// A line of an ASS script as FFmpeg's other codecs have it: without comments, and `\\{` is a brace.
+static void script_text(AVBPrint *to, const char *p) {
+    while (*p != 0) {
+        const char *end = *p == '{' ? strchr(p, '}') : NULL;
+        if (end != NULL) {
+            const char *code = memchr(p, '\\', (size_t)(end - p));
+            if (code != NULL) {
+                av_bprint_chars(to, '{', 1);
+                av_bprint_append_data(to, code, (unsigned)(end + 1 - code));
+            }
+            p = end + 1;
+            continue;
+        }
+        p += p[0] == '\\' && (p[1] == '{' || p[1] == '}');
+        if (*p == '{') {
+            put_apart(to, *p, p[1]);
+        } else {
+            av_bprint_chars(to, *p, 1);
+        }
+        p++;
+    }
+}
+
+// A line of any other decoder. That of WebVTT writes a brace as `\{{}` and has a U+2060 behind every backslash;
+// that of FFmpeg 6.1 and older writes `\{` and `\}`, and backslashes as they are.
+static void decoded_text(AVBPrint *to, const char *p, int web) {
+    while (*p != 0) {
+        const char *end = codes_end(p);
+        const char *next = p[0] == '\\' ? behind_apart(p + 1) : p + 1;
+        if (end != NULL) {
+            av_bprint_append_data(to, p, (unsigned)(end - p));
+            p = end;
+        } else if (strncmp(p, "\\{{}", 4) == 0) {
+            put_apart(to, '{', p[4]);
+            p += 4;
+        } else if (web && p[0] == '\\' && (p[1] == '{' || p[1] == '}')) {
+            put_apart(to, p[1], p[2]);
+            p += 2;
+        } else if (next > p + 1) {
+            put_apart(to, '\\', *next);
+            p = next;
+        } else {
+            av_bprint_chars(to, *p++, 1);
+        }
+    }
+}
+
+static int has_codes(const char *p) {
+    while (*p != 0 && codes_end(p) == NULL) {
+        p++;
+    }
+    return *p != 0;
+}
+
+// Codes for the look that SCRIPT_HEAD gives a cue.
+#define USUAL_LOOK "\\b0\\i0\\u0\\c&HFFFFFF&\\alpha&H0&\\fnArial\\fs16"
+
+// Adds the block of codes from `p` to `end`. FFmpeg's encoder for MP4 does not end a style at `\\r` (back to the usual
+// look), so that one is spelt out for it.
+static void put_codes(AVBPrint *to, const char *p, const char *end, enum AVCodecID id) {
+    while (p < end) {
+        const char *next = p + 1;
+        while (next < end - 1 && *next != '\\') {
+            next++;
+        }
+        next = next >= end - 1 ? end : next;
+        if (id == AV_CODEC_ID_MOV_TEXT && p[0] == '\\' && p[1] == 'r') { // and the name of a style
+            av_bprintf(to, next == end ? USUAL_LOOK "}" : USUAL_LOOK);
+        } else {
+            av_bprint_append_data(to, p, (unsigned)(next - p));
+        }
+        p = next;
+    }
+}
+
+// Whether the line up to the next break shows nothing but spaces.
+static int is_blank(const char *p) {
+    while (*p == ' ' || *p == '\t' || codes_end(p) != NULL) {
+        p = *p == '{' ? codes_end(p) : p + 1;
+    }
+    return *p == 0 || (p[0] == '\\' && (p[1] == 'N' || p[1] == 'n'));
+}
+
+// A line as the encoder of `id` needs it: SubRip and WebVTT end a cue at an empty line, SubRip at one of spaces too;
+// WebVTT and scripts have characters of their own. SubRip has no way to write a `<b>` that is text.
+static void put_line(AVBPrint *to, const char *p, enum AVCodecID id) {
+    int web = id == AV_CODEC_ID_WEBVTT, no_gaps = web || id == AV_CODEC_ID_SUBRIP, fresh = 1, breaks = 0;
+    int blank = id == AV_CODEC_ID_SUBRIP && is_blank(p);
+    while (*p != 0) {
+        const char *end = codes_end(p);
+        if (end != NULL) {
+            put_codes(to, p, end, id);
+            p = end;
+            continue;
+        }
+        if (no_gaps && p[0] == '\\' && (p[1] == 'N' || p[1] == 'n')) {
+            breaks = 1;
+            p += 2;
+            blank = id == AV_CODEC_ID_SUBRIP && is_blank(p);
+            continue;
+        }
+        if (blank) {
+            p++;
+            continue;
+        }
+        if (breaks && !fresh) {
+            av_bprintf(to, "\\N");
+        }
+        breaks = fresh = 0;
+        if (web && (*p == '&' || *p == '<' || *p == '>')) {
+            av_bprintf(to, *p == '&' ? "&amp;" : *p == '<' ? "&lt;" : "&gt;");
+        } else if (id == AV_CODEC_ID_ASS && p[0] == '\\' && p[1] == '}') { // in a script that is a brace alone
+            av_bprintf(to, "\\" KEEP_APART);
+        } else {
+            av_bprintf(to, id == AV_CODEC_ID_ASS && *p == '{' ? "\\%c" : "%c", *p);
+        }
+        p++;
+    }
+}
+
+typedef struct cue {
+    int64_t start, end; // us
+    int64_t order;      // as given
+    char *line;
+} cue_t;
+
+static int by_start(const void *a, const void *b) {
+    const cue_t *x = a, *y = b;
+    return x->start != y->start ? (x->start > y->start) - (x->start < y->start) : (x->order > y->order) - (x->order < y->order);
+}
+
+static void free_cues(cue_t *cues, int64_t n) {
+    for (int64_t i = 0; cues != NULL && i < n; i++) {
+        av_free(cues[i].line);
+    }
+    free(cues);
+}
+
+static int by_time(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+// MP4 shows one cue at a time: makes of those that overlap one for each time in which the same ones are shown.
+static int32_t one_at_a_time(cue_t **cues, int64_t *n) {
+    cue_t *in = *cues;
+    int64_t i = 1, latest = *n > 0 ? in[0].end : 0;
+    for (; i < *n && in[i].start >= latest; i++) {
+        latest = in[i].end;
+    }
+    if (i >= *n) {
+        return 0;
+    }
+    int64_t *times = malloc((size_t)*n * 2 * sizeof(*times));
+    int64_t *shown = malloc((size_t)*n * sizeof(*shown));
+    cue_t *made = calloc((size_t)*n * 2, sizeof(*made));
+    int32_t st = times == NULL || shown == NULL || made == NULL ? PION_FFMPEG_E_NOMEM : 0;
+    int64_t count = 0, active = 0, next = 0, bytes = 0;
+    for (i = 0; st == 0 && i < *n; i++) {
+        times[2 * i] = in[i].start;
+        times[2 * i + 1] = in[i].end;
+    }
+    if (st == 0) {
+        qsort(times, (size_t)*n * 2, sizeof(*times), by_time);
+    }
+    for (i = 0; st == 0 && i + 1 < *n * 2; i++) {
+        if (times[i] == times[i + 1]) {
+            continue;
+        }
+        int64_t still = 0;
+        for (int64_t k = 0; k < active; k++) {
+            if (in[shown[k]].end > times[i]) {
+                shown[still++] = shown[k];
+            }
+        }
+        for (active = still; next < *n && in[next].start <= times[i]; next++) {
+            shown[active++] = next;
+        }
+        if (active == 0) {
+            continue;
+        }
+        AVBPrint text;
+        av_bprint_init(&text, 0, INT32_MAX);
+        for (int64_t k = 0; k < active; k++) {
+            // With `{\r}` the codes of the one before end.
+            const char *before = k == 0 ? "" : has_codes(in[shown[k - 1]].line) ? "{\\r}\\N" : "\\N";
+            av_bprintf(&text, "%s%s", before, in[shown[k]].line);
+        }
+        bytes += text.len;
+        int rc = av_bprint_finalize(&text, &made[count].line);
+        made[count].start = times[i];
+        made[count++].end = times[i + 1];
+        st = rc < 0 ? PION_FFMPEG_E_NOMEM : bytes > PION_FFMPEG_MAX_CUE_TEXT ? PION_FFMPEG_E_LIMIT : 0;
+    }
+    free(times);
+    free(shown);
+    if (st != 0) {
+        free_cues(made, count);
+        return st;
+    }
+    free_cues(in, *n);
+    *cues = made;
+    *n = count;
+    return 0;
+}
+
 typedef struct encoder {
     AVCodecContext *ctx; // NULL = no such stream
     AVStream *st;
@@ -1534,12 +1813,21 @@ typedef struct encoder {
     int in_rate, in_channels;
 } encoder_t;
 
+// A subtitle stream. Its cues are encoded before the file is created, and wait here with their times in us.
+typedef struct subtitles {
+    AVStream *st;
+    AVPacket **cues;
+    int64_t n, next;
+} subtitles_t;
+
 typedef struct writer {
     AVFormatContext *fmt;
     AVPacket *pkt;
     encoder_t video;
     encoder_t audio[PION_FFMPEG_MAX_TRACKS];
     int n_audio;
+    subtitles_t subtitles[PION_FFMPEG_MAX_TRACKS];
+    int n_subtitles;
     AVFrame *surface; // the picture in the device's memory, for encoders that take no other
     struct SwsContext *sws;
     AVPacket *cover; // until it is written, behind the header
@@ -1566,6 +1854,13 @@ static void writer_free(writer_t *w) {
     encoder_free(&w->video);
     for (int i = 0; i < w->n_audio; i++) {
         encoder_free(&w->audio[i]);
+    }
+    for (int i = 0; i < w->n_subtitles; i++) {
+        subtitles_t *s = &w->subtitles[i];
+        for (int64_t k = 0; k < s->n; k++) {
+            av_packet_free(&s->cues[k]);
+        }
+        free(s->cues);
     }
     av_frame_free(&w->surface);
     av_packet_free(&w->pkt);
@@ -1904,11 +2199,13 @@ static int32_t open_audio(writer_t *w, encoder_t *e, const int64_t *cfg, int thr
 
 static int32_t check_writer_cfg(const int64_t *cfg) {
     if (cfg == NULL || cfg[PION_FFMPEG_WCFG_THREADS] < 0 || cfg[PION_FFMPEG_WCFG_THREADS] > 1024 ||
-        cfg[PION_FFMPEG_WCFG_TRACKS] < 0 || (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_TRACKS] == 0) ||
+        cfg[PION_FFMPEG_WCFG_TRACKS] < 0 || cfg[PION_FFMPEG_WCFG_SUBTITLES] < 0 ||
+        (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_TRACKS] == 0 && cfg[PION_FFMPEG_WCFG_SUBTITLES] == 0) ||
         cfg[PION_FFMPEG_WCFG_VTAGS] < 0) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    if (cfg[PION_FFMPEG_WCFG_TRACKS] > PION_FFMPEG_MAX_TRACKS || cfg[PION_FFMPEG_WCFG_VTAGS] > PION_FFMPEG_MAX_TAGS) {
+    if (cfg[PION_FFMPEG_WCFG_TRACKS] > PION_FFMPEG_MAX_TRACKS ||
+        cfg[PION_FFMPEG_WCFG_SUBTITLES] > PION_FFMPEG_MAX_TRACKS || cfg[PION_FFMPEG_WCFG_VTAGS] > PION_FFMPEG_MAX_TAGS) {
         return PION_FFMPEG_E_LIMIT;
     }
     if (cfg[PION_FFMPEG_WCFG_VIDEO] != 0) {
@@ -1933,6 +2230,22 @@ static int32_t check_writer_cfg(const int64_t *cfg) {
             return PION_FFMPEG_E_LIMIT;
         }
     }
+    for (int64_t i = 0, cues = 0; i < cfg[PION_FFMPEG_WCFG_SUBTITLES]; i++) {
+        int64_t n = track[PION_FFMPEG_SCFG_CUES];
+        if (n < 0 || track[PION_FFMPEG_SCFG_TAGS] < 0) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+        if (n > PION_FFMPEG_MAX_CUES - cues || track[PION_FFMPEG_SCFG_TAGS] > PION_FFMPEG_MAX_TAGS) {
+            return PION_FFMPEG_E_LIMIT;
+        }
+        cues += n;
+        track += PION_FFMPEG_SCFG_CELLS;
+        for (int64_t k = 0; k < n; k++, track += 2) {
+            if (track[0] < 0 || track[1] <= track[0] || track[1] > FAR_US / 2) {
+                return PION_FFMPEG_E_BAD_ARG;
+            }
+        }
+    }
     return 0;
 }
 
@@ -1942,6 +2255,10 @@ static int64_t count_names(const int64_t *cfg) {
     const int64_t *track = cfg + PION_FFMPEG_WCFG_CELLS;
     for (int64_t i = 0; i < cfg[PION_FFMPEG_WCFG_TRACKS]; i++, track += PION_FFMPEG_ACFG_CELLS) {
         n += 2 + 2 * track[PION_FFMPEG_ACFG_TAGS];
+    }
+    for (int64_t i = 0; i < cfg[PION_FFMPEG_WCFG_SUBTITLES]; i++) {
+        n += 1 + 2 * (track[PION_FFMPEG_SCFG_TAGS] + track[PION_FFMPEG_SCFG_CUES]);
+        track += PION_FFMPEG_SCFG_CELLS + 2 * track[PION_FFMPEG_SCFG_CUES];
     }
     return n;
 }
@@ -2178,6 +2495,184 @@ static int32_t set_container(AVFormatContext *fmt, const char *options, int inde
     return st;
 }
 
+// The text subtitles a container has by itself.
+static enum AVCodecID cue_codec(const AVOutputFormat *of) {
+    enum AVCodecID id = is_mp4(of) ? AV_CODEC_ID_MOV_TEXT
+                        : av_match_name("matroska", of->name) ? AV_CODEC_ID_SUBRIP // its own is ASS
+                                                              : of->subtitle_codec;
+    return id == AV_CODEC_ID_MOV_TEXT || id == AV_CODEC_ID_SUBRIP || id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_WEBVTT
+               ? id
+               : AV_CODEC_ID_NONE;
+}
+
+// How cues look that say nothing of it, as FFmpeg itself has it.
+static const char SCRIPT_HEAD[] =
+    "[Script Info]\r\nScriptType: v4.00+\r\nPlayResX: 384\r\nPlayResY: 288\r\nScaledBorderAndShadow: yes\r\n"
+    "YCbCr Matrix: None\r\n\r\n[V4+ Styles]\r\n"
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, "
+    "StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, "
+    "Encoding\r\nStyle: Default,Arial,16,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\r\n\r\n"
+    "[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n";
+
+static int32_t open_cue_encoder(const char *name, enum AVCodecID id, AVCodecContext **out) {
+    const AVCodec *codec = name[0] != 0 ? avcodec_find_encoder_by_name(name) : avcodec_find_encoder(id);
+    if (codec == NULL) {
+        return PION_FFMPEG_E_NO_CODEC;
+    }
+    if (codec->id != AV_CODEC_ID_MOV_TEXT && codec->id != AV_CODEC_ID_SUBRIP && codec->id != AV_CODEC_ID_ASS &&
+        codec->id != AV_CODEC_ID_WEBVTT) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    AVCodecContext *c = *out = avcodec_alloc_context3(codec);
+    if (c == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    c->time_base = US;
+    c->subtitle_header = (uint8_t *)av_strdup(SCRIPT_HEAD);
+    c->subtitle_header_size = (int)strlen(SCRIPT_HEAD);
+    int rc = c->subtitle_header == NULL ? AVERROR(ENOMEM) : avcodec_open2(c, codec, NULL);
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+static int32_t encode_cue(AVCodecContext *c, const cue_t *cue, int64_t order, AVPacket **out) {
+    AVBPrint line;
+    av_bprint_init(&line, 0, INT32_MAX);
+    av_bprintf(&line, "%" PRId64 ",0,Default,,0,0,0,,", order);
+    put_line(&line, cue->line, c->codec_id);
+    // Codes grow: `{\c&HFF&}` is `<font color="#ff0000">` in SubRip.
+    int64_t cap = (int64_t)line.len * 8 + 4096;
+    uint8_t *buf = cap > INT32_MAX / 2 ? NULL : av_malloc((size_t)cap);
+    AVPacket *pkt = *out = av_packet_alloc();
+    int failed = pkt == NULL || buf == NULL || !av_bprint_is_complete(&line);
+    int rc = cap > INT32_MAX / 2 ? PION_FFMPEG_E_LIMIT : failed ? AVERROR(ENOMEM) : 0;
+    if (rc >= 0) {
+        AVSubtitleRect rect = {0}, *rects[1] = {&rect};
+        AVSubtitle sub = {0};
+        rect.type = SUBTITLE_ASS;
+        rect.ass = line.str;
+        sub.format = 1;
+        sub.num_rects = 1;
+        sub.rects = rects;
+        sub.pts = cue->start;
+        sub.end_display_time = (uint32_t)FFMIN((cue->end - cue->start) / 1000, UINT32_MAX - 1);
+        int size = rc = avcodec_encode_subtitle(c, buf, (int)cap, &sub);
+        rc = rc < 0 ? rc : av_new_packet(pkt, size);
+        if (rc >= 0) {
+            memcpy(pkt->data, buf, (size_t)size);
+            pkt->pts = pkt->dts = cue->start;
+            pkt->duration = cue->end - cue->start;
+            pkt->flags |= AV_PKT_FLAG_KEY;
+        }
+    }
+    av_free(buf);
+    av_bprint_finalize(&line, NULL);
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+// `at` has start and end of each cue, `*names` its text and the styled one.
+static int32_t read_cues(const char **names, const int64_t *at, int64_t *n, cue_t *cues) {
+    int64_t given = *n;
+    *n = 0;
+    for (int64_t i = 0; i < given; i++) {
+        const char *text = next_name(names), *styled = next_name(names);
+        AVBPrint plain, line;
+        av_bprint_init(&plain, 0, INT32_MAX);
+        av_bprint_init(&line, 0, INT32_MAX);
+        put_escaped(&line, text);
+        put_plain(&plain, styled);
+        AVBPrint same;
+        av_bprint_init(&same, 0, INT32_MAX);
+        put_plain(&same, line.str); // as the text is, but for its line ends
+        int complete = av_bprint_is_complete(&plain) && av_bprint_is_complete(&line) && av_bprint_is_complete(&same);
+        if (complete && styled[0] != 0 && strcmp(plain.str, same.str) == 0) {
+            av_bprint_clear(&line);
+            for (; *styled != 0; styled++) {
+                if (*styled == '\n') {
+                    av_bprintf(&line, "\\N");
+                } else if (*styled != '\r') {
+                    av_bprint_chars(&line, *styled, 1);
+                }
+            }
+        }
+        complete &= av_bprint_is_complete(&line);
+        int shows = same.str[strspn(same.str, " \n\t")] != 0;
+        av_bprint_finalize(&plain, NULL);
+        av_bprint_finalize(&same, NULL);
+        cue_t *c = &cues[*n];
+        int rc = av_bprint_finalize(&line, complete && shows ? &c->line : NULL);
+        if (!complete || rc < 0) {
+            return PION_FFMPEG_E_NOMEM;
+        }
+        if (shows) {
+            c->start = at[2 * i];
+            c->end = at[2 * i + 1];
+            c->order = (*n)++;
+        }
+    }
+    return 0;
+}
+
+static int32_t open_subtitles(writer_t *w, subtitles_t *s, const int64_t *cfg, const char **names) {
+    const char *name = next_name(names);
+    enum AVCodecID id = cue_codec(w->fmt->oformat);
+    if (name[0] == 0 && id == AV_CODEC_ID_NONE) {
+        return PION_FFMPEG_E_CONTAINER;
+    }
+    s->st = avformat_new_stream(w->fmt, NULL);
+    if (s->st == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int32_t st = next_tags(names, cfg[PION_FFMPEG_SCFG_TAGS], &s->st->metadata);
+    AVCodecContext *c = NULL;
+    st = st == 0 ? open_cue_encoder(name, id, &c) : st;
+    if (st == 0 && avformat_query_codec(w->fmt->oformat, c->codec_id, FF_COMPLIANCE_NORMAL) == 0) {
+        st = PION_FFMPEG_E_CONTAINER;
+    }
+    int64_t n = cfg[PION_FFMPEG_SCFG_CUES];
+    cue_t *cues = calloc((size_t)n + 1, sizeof(*cues));
+    st = st == 0 && cues == NULL ? PION_FFMPEG_E_NOMEM : st;
+    if (st == 0) {
+        st = read_cues(names, cfg + PION_FFMPEG_SCFG_CELLS, &n, cues);
+    }
+    if (st == 0) {
+        qsort(cues, (size_t)n, sizeof(*cues), by_start);
+        st = c->codec_id == AV_CODEC_ID_MOV_TEXT ? one_at_a_time(&cues, &n) : 0;
+    }
+    if (st == 0) {
+        s->cues = calloc((size_t)n + 1, sizeof(*s->cues));
+        st = s->cues == NULL ? PION_FFMPEG_E_NOMEM : 0;
+    }
+    while (st == 0 && s->n < n) {
+        st = encode_cue(c, &cues[s->n], s->n, &s->cues[s->n]);
+        s->n++;
+    }
+    free_cues(cues, cues == NULL ? 0 : n);
+    if (st == 0) {
+        int rc = avcodec_parameters_from_context(s->st->codecpar, c);
+        s->st->time_base = US;
+        st = rc < 0 ? status_of(rc) : 0;
+    }
+    avcodec_free_context(&c);
+    return st;
+}
+
+// Writes the cues that start by `until_us`, among the packets they belong to.
+static int write_cues(writer_t *w, int64_t until_us) {
+    int rc = 0;
+    for (int i = 0; i < w->n_subtitles; i++) {
+        subtitles_t *s = &w->subtitles[i];
+        while (rc >= 0 && s->next < s->n && s->cues[s->next]->pts <= until_us) {
+            AVPacket *pkt = s->cues[s->next++];
+            int64_t end = av_rescale_q(pkt->pts + pkt->duration, US, s->st->time_base);
+            pkt->pts = pkt->dts = av_rescale_q(pkt->pts, US, s->st->time_base);
+            pkt->duration = FFMAX(end - pkt->pts, 1);
+            pkt->stream_index = s->st->index;
+            rc = av_interleaved_write_frame(w->fmt, pkt);
+        }
+    }
+    return rc;
+}
+
 // The encoders are opened before the file is, so that a refused configuration leaves no file behind
 // and truncates none. `names` holds count_names() strings, `about` was checked.
 static int32_t writer_start(writer_t *w, const char *url, const char *names, const int64_t *cfg, const about_t *about) {
@@ -2209,6 +2704,17 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
             st = next_tags(&names, track[PION_FFMPEG_ACFG_TAGS], &e->st->metadata);
         }
     }
+    int64_t cues = 0;
+    for (int i = 0; i < (int)cfg[PION_FFMPEG_WCFG_SUBTITLES] && st == 0; i++) {
+        w->n_subtitles = i + 1;
+        st = open_subtitles(w, &w->subtitles[i], track, &names);
+        track += PION_FFMPEG_SCFG_CELLS + 2 * track[PION_FFMPEG_SCFG_CUES];
+        cues += w->subtitles[i].n;
+    }
+    // Without a single packet FFmpeg writes a Matroska file that nothing can read, and an empty .srt is no SubRip.
+    if (st == 0 && w->n_subtitles > 0 && cues == 0 && w->video.ctx == NULL && w->n_audio == 0) {
+        st = PION_FFMPEG_E_EMPTY;
+    }
     if (st == 0) {
         st = describe(w->fmt, about, &w->cover);
     }
@@ -2216,10 +2722,16 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
         rc = add_cover(w->fmt, &w->cover);
         st = rc < 0 ? status_of(rc) : 0;
     }
+    // A file of subtitles is one stream of them.
+    const AVOutputFormat *of = w->fmt->oformat;
+    if (st == 0 && w->n_subtitles > 0 && of->video_codec == AV_CODEC_ID_NONE && of->audio_codec == AV_CODEC_ID_NONE &&
+        w->fmt->nb_streams > 1) {
+        st = PION_FFMPEG_E_CONTAINER;
+    }
     if (st != 0) {
         return st;
     }
-    if ((w->fmt->oformat->flags & AVFMT_NOFILE) == 0) {
+    if ((of->flags & AVFMT_NOFILE) == 0) {
         rc = avio_open(&w->fmt->pb, url, AVIO_FLAG_WRITE);
     }
     if (rc >= 0) {
@@ -2289,6 +2801,11 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
         }
         w->pkt->stream_index = e->st->index;
         av_packet_rescale_ts(w->pkt, e->ctx->time_base, e->st->time_base);
+        rc = write_cues(w, near_us(w->pkt->dts, e->st->time_base));
+        if (rc < 0) {
+            av_packet_unref(w->pkt);
+            break;
+        }
         rc = av_interleaved_write_frame(w->fmt, w->pkt); // takes the packet, also when it fails
     }
     return rc;
@@ -2467,6 +2984,9 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
             if (rc >= 0) {
                 rc = encode(w, e, NULL);
             }
+        }
+        if (rc >= 0) {
+            rc = write_cues(w, INT64_MAX);
         }
         if (rc >= 0) {
             rc = av_write_trailer(w->fmt);
@@ -4274,6 +4794,203 @@ int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t 
     }
     *out = list;
     return n;
+}
+
+// The decoder of a stream whose cues are text, else a status.
+static int32_t open_cue_decoder(const AVStream *st, AVCodecContext **out) {
+    const AVCodecDescriptor *d = avcodec_descriptor_get(st->codecpar->codec_id);
+    // The last two time their text themselves, or need a library.
+    if (d == NULL || (d->props & AV_CODEC_PROP_TEXT_SUB) == 0 || d->id == AV_CODEC_ID_EIA_608 ||
+        d->id == AV_CODEC_ID_DVB_TELETEXT) {
+        return PION_FFMPEG_E_NO_TEXT;
+    }
+    const AVCodec *codec = avcodec_find_decoder(d->id);
+    if (codec == NULL) {
+        return PION_FFMPEG_E_NO_CODEC;
+    }
+    *out = avcodec_alloc_context3(codec);
+    int rc = *out == NULL ? AVERROR(ENOMEM) : avcodec_parameters_to_context(*out, st->codecpar);
+    if (rc >= 0) {
+        (*out)->pkt_timebase = st->time_base;
+        rc = avcodec_open2(*out, codec, NULL);
+    }
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+static int32_t choose_cues(const AVFormatContext *in, int32_t stream, int *found, AVCodecContext **out) {
+    int32_t st = PION_FFMPEG_E_NO_STREAM;
+    for (int need = AV_DISPOSITION_DEFAULT;; need = 0) {
+        for (int i = 0; i < (int)in->nb_streams; i++) {
+            const AVStream *s = in->streams[i];
+            if (s->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE || (stream < 0 ? (s->disposition & need) != need : i != stream)) {
+                continue;
+            }
+            avcodec_free_context(out);
+            st = open_cue_decoder(s, out);
+            *found = i;
+            if (st == 0 || stream >= 0) {
+                return st;
+            }
+        }
+        if (need == 0) {
+            return st;
+        }
+    }
+}
+
+// Adds what a decoded cue says to `texts`: 1, or 0 when it shows no text.
+static int add_cue(const AVSubtitle *sub, enum AVCodecID id, AVBPrint *texts) {
+    AVBPrint line, plain;
+    av_bprint_init(&line, 0, INT32_MAX);
+    av_bprint_init(&plain, 0, INT32_MAX);
+    for (unsigned i = 0; i < sub->num_rects; i++) {
+        const char *text = sub->rects[i]->ass;
+        for (int field = 0; text != NULL && field < 8; field++) { // the event's other fields
+            text = strchr(text, ',');
+            text = text == NULL ? NULL : text + 1;
+        }
+        if (text != NULL) {
+            av_bprintf(&line, line.len == 0 ? "" : "\\N");
+            if (id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA) {
+                script_text(&line, text);
+            } else {
+                decoded_text(&line, text, id == AV_CODEC_ID_WEBVTT);
+            }
+        }
+    }
+    put_plain(&plain, line.str);
+    int shows = plain.str[strspn(plain.str, " \n\t")] != 0;
+    if (shows) {
+        put_text(texts, plain.str);
+        put_text(texts, has_codes(line.str) ? line.str : "");
+    }
+    int complete = av_bprint_is_complete(&line) && av_bprint_is_complete(&plain);
+    av_bprint_finalize(&line, NULL);
+    av_bprint_finalize(&plain, NULL);
+    return complete ? shows : AVERROR(ENOMEM);
+}
+
+// Gives the cues their final times: one of which the file did not say how long it is shown (its end is UNKNOWN) stays
+// until one that starts after it. What was over before the file starts is left out, with its two strings in `texts`,
+// and so is what lies beyond FAR_US. Answers how many are left.
+static int64_t settle_cues(int64_t *times, int64_t n, char *texts, unsigned *len) {
+    int64_t after = PION_FFMPEG_UNKNOWN, kept = 0;
+    for (int64_t i = n - 1; i >= 0; i--) {
+        int64_t start = times[2 * i];
+        if (i + 1 < n && times[2 * i + 2] > start) {
+            after = times[2 * i + 2];
+        } else if (after <= start) {
+            after = PION_FFMPEG_UNKNOWN;
+        }
+        if (times[2 * i + 1] == PION_FFMPEG_UNKNOWN) {
+            times[2 * i + 1] = after != PION_FFMPEG_UNKNOWN ? after : clamp_us(start + CUE_OPEN_US);
+        }
+    }
+    char *to = texts;
+    const char *from = texts;
+    for (int64_t i = 0; i < n; i++) {
+        size_t size = strlen(from) + 1;
+        size += strlen(from + size) + 1;
+        int64_t start = FFMAX(times[2 * i], 0), end = times[2 * i + 1];
+        if (end > start) {
+            times[2 * kept] = start;
+            times[2 * kept++ + 1] = end;
+            memmove(to, from, size);
+            to += size;
+        }
+        from += size;
+    }
+    *len = (unsigned)(to - texts);
+    return kept;
+}
+
+int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len, int32_t stream,
+                              uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    if ((path == NULL ? data == NULL || data_len <= 0 : !is_text(path, path_len) || path_len == 0) || stream < -1) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    int32_t st = begin();
+    if (st != 0) {
+        return st;
+    }
+    char *url = path == NULL ? NULL : file_url(path);
+    AVPacket *pkt = av_packet_alloc();
+    reader_t *r = NULL;
+    AVCodecContext *c = NULL;
+    AVBPrint texts;
+    av_bprint_init(&texts, 0, INT32_MAX);
+    int64_t *times = NULL, n = 0, cap = 0;
+    int rc = 0, from = -1;
+    // The bytes are only read, and not after this call.
+    st = pkt == NULL || (path != NULL && url == NULL)
+                     ? PION_FFMPEG_E_NOMEM
+                     : open_source(url, (uint8_t *)(uintptr_t)data, data_len, &r);
+    av_free(url);
+    st = st == 0 ? choose_cues(r->fmt, stream, &from, &c) : st;
+    if (st == 0) {
+        r->fmt->streams[from]->discard = AVDISCARD_DEFAULT;
+    }
+    while (st == 0 && (rc = next_packet(r, pkt)) >= 0) {
+        const AVStream *s = r->fmt->streams[from];
+        int64_t ts = shown_at(pkt);
+        AVSubtitle sub = {0};
+        int got = 0;
+        if (pkt->stream_index == from && pkt->size > 0) {
+            rc = avcodec_decode_subtitle2(c, &sub, &got, pkt);
+        }
+        if (rc >= 0 && got && ts != AV_NOPTS_VALUE) {
+            if (n == cap) {
+                cap = cap == 0 ? 256 : cap * 2;
+                int64_t *more = realloc(times, (size_t)cap * 2 * sizeof(*times));
+                rc = more == NULL ? AVERROR(ENOMEM) : 0;
+                times = more == NULL ? times : more;
+            }
+            rc = rc < 0 ? rc : add_cue(&sub, c->codec_id, &texts);
+        } else {
+            rc = FFMIN(rc, 0);
+        }
+        if (rc > 0) {
+            int64_t start = clamp_us(rel_us(r, s, ts)), dur = FFMAX(near_us(pkt->duration, s->time_base), 1);
+            times[2 * n] = start;
+            times[2 * n++ + 1] = pkt->duration > 0 ? clamp_us(start + dur) : PION_FFMPEG_UNKNOWN;
+        }
+        if (got) {
+            avsubtitle_free(&sub);
+        }
+        av_packet_unref(pkt);
+        if (rc < 0) {
+            st = status_of(rc);
+        } else if (n > PION_FFMPEG_MAX_CUES || texts.len > PION_FFMPEG_MAX_CUE_TEXT) {
+            st = PION_FFMPEG_E_LIMIT;
+        }
+    }
+    if (st == 0 && rc != AVERROR_EOF) {
+        st = status_of(rc);
+    }
+    if (st == 0) {
+        int complete = av_bprint_is_complete(&texts);
+        n = complete ? settle_cues(times, n, texts.str, &texts.len) : 0;
+        size_t head = (size_t)n * 2 * sizeof(*times);
+        *out = complete ? malloc(head + texts.len + 1) : NULL;
+        if (*out == NULL) {
+            st = PION_FFMPEG_E_NOMEM;
+        } else {
+            if (n > 0) {
+                memcpy(*out, times, head);
+            }
+            memcpy(*out + head, texts.str, texts.len);
+        }
+    }
+    free(times);
+    av_bprint_finalize(&texts, NULL);
+    avcodec_free_context(&c);
+    close_source(&r);
+    av_packet_free(&pkt);
+    return st != 0 ? st : n;
 }
 
 // FFmpeg asks this while it writes. Only the trailer may take long: a step looks after every packet.

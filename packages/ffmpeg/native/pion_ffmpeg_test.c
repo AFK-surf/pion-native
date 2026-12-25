@@ -114,7 +114,7 @@ static void sound(int16_t *p, int first, int n) {
 }
 
 static void make(const char *path, const char *names, int64_t names_len, int64_t bit_rate) {
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, bit_rate, 1, 0, 0, 1, RATE, 2, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, bit_rate, 1, 0, 0, 1, 0, RATE, 2, 0};
     static uint8_t rgba[W * H * 4];
     static int16_t pcm[PER * 2];
     int64_t w = writer(path, names, names_len, cfg);
@@ -333,7 +333,7 @@ static void test_upright(void) {
         printf("skipped: a photo on its side, no encoder\n");
         return;
     }
-    const int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 2000000, 1, 0, 0, 0, 0, 0, 0};
+    const int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 2000000, 1, 0, 0, 0, 0, 0, 0, 0};
     w = writer(at(path, "photo.mjpeg"), NAMES("image2\0\0mjpeg\0\0"), cfg);
     CHECK(w > 0);
     EQ(pion_ffmpeg_writer_video(w, want, sizeof(want), -1), 1);
@@ -362,7 +362,7 @@ static int near(int a, int b, int by) { return abs(a - b) <= by; }
 static void test_encoder(const char *encoder, const char *format) {
     enum { DW = 320, DH = 240 };
     char path[512], names[128];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 1, 0, 0, 0, 0, 0, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 1, 0, 0, 0, 0, 0, 0, 0};
     if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
         return;
     }
@@ -631,7 +631,7 @@ static void test_refusals(void) {
         EQ(pion_ffmpeg_reader_close(forged[i]), PION_FFMPEG_E_BAD_HANDLE);
     }
 
-    int64_t w[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, 0};
+    int64_t w[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0};
     at(path, "refused.mp4");
     EQ(writer(path, NAMES("\0\0no_such_encoder\0\0"), w), PION_FFMPEG_E_NO_CODEC);
     EQ(writer(path, NAMES("\0\0aac\0\0"), w), PION_FFMPEG_E_BAD_ARG);
@@ -653,7 +653,7 @@ static void test_refusals(void) {
 // Explicit times go to frame slots; a taken slot drops the picture. No sound here.
 static void test_times(void) {
     char path[512];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0};
     static uint8_t rgba[W * H * 4];
     static const int64_t give[] = {0, 45000, 50000, 200000, 190000, -1};
     static const int taken[] = {1, 1, 0, 1, 0, 1};
@@ -681,7 +681,7 @@ static void test_times(void) {
     EQ(pion_ffmpeg_reader_close(r), 0);
 
     // 44.1 kHz mono into an encoder that is given the rate it takes.
-    int64_t only[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 44100, 1, 0};
+    int64_t only[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 44100, 1, 0};
     w = writer(at(path, "s.wav"), NAMES("\0\0\0\0\0\0"), only);
     CHECK(w > 0);
     EQ(pion_ffmpeg_writer_audio(w, 0, rgba, 3), PION_FFMPEG_E_BAD_ARG);
@@ -786,7 +786,7 @@ static void test_transcode(void) {
         return;
     }
     char from[512], to[512], names[256], codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 1, 0, 0, 0, 0, 0, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 1, 0, 0, 0, 0, 0, 0, 0};
     const char *options = strcmp(encoder, "h264_mf") == 0 ? "hw_encoding=0" : "";
     if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
         fprintf(stderr, "this FFmpeg has no encoder %s\n", encoder);
@@ -1959,7 +1959,7 @@ static void test_join(void) {
     unload(m);
 
     // What does not fit is refused before anything is written.
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W * 2, H, FPS, 1, 0, 1, 0, 0, 1, RATE, 2, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W * 2, H, FPS, 1, 0, 1, 0, 0, 1, 0, RATE, 2, 0};
     static uint8_t rgba[W * 2 * H * 4], pcm[PER * 4];
     static const struct {
         int width, audio, rate;
@@ -2206,7 +2206,7 @@ static void test_cancel(void) {
 static void test_copy_sound(void) {
     static const char *const from[] = {"p.wav", "p.mka"};
     char path[512], out[512];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, RATE, 2, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, RATE, 2, 0};
     static int16_t pcm[PER * 2];
     for (int k = 0; k < 2; k++) {
         int64_t w = k == 0 ? writer(at(path, from[k]), NAMES("\0\0\0\0\0pcm_s16le\0"), cfg)
@@ -3617,7 +3617,7 @@ static void test_flood(void) {
 // Four channels are not always the same four.
 static void test_speakers(void) {
     char a[512], b[512], out[512];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, RATE, 4, 0}, actual = 0, len = 0;
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, RATE, 4, 0}, actual = 0, len = 0;
     static uint8_t pcm[PER * 8];
     int64_t w = writer(at(a, "four.wav"), NAMES("\0\0\0\0\0pcm_s16le\0"), cfg);
     CHECK(w > 0);
@@ -3721,7 +3721,7 @@ static const int TRACK_CHANNELS[TRACKS] = {2, 1, 1};
 static int16_t level(int track) { return (int16_t)(1000 * (track + 1)); }
 
 static void make_tracks(const char *path, const char *names, int64_t names_len, int index_first) {
-    int64_t cfg[] = {1,     W, H, FPS, 1,     1000000, 1, index_first, 1, TRACKS, // a tag of the video
+    int64_t cfg[] = {1,     W, H, FPS, 1,     1000000, 1, index_first, 1, TRACKS, 0, // a tag of the video
                      48000, 2, 0, 2,   32000, 1,       0, 1,           // tags of each track
                      44100, 1, 0, 0};
     static uint8_t rgba[W * H * 4];
@@ -3888,7 +3888,7 @@ static void test_tracks(void) {
     }
 
     // What is refused leaves the file that is there alone.
-    int64_t w[] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0};
+    int64_t w[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 0, 1};
     int64_t before = 0, after = 0;
     data = slurp(path, &before);
     EQ(writer(path, NAMES("\0no_such=1\0mpeg4\0\0"), w), PION_FFMPEG_E_BAD_OPTION);
@@ -3943,7 +3943,7 @@ static const int64_t ABOUT_CELLS[] = {3, 3, 0, 900000, 500000, 1000000, 1000000,
 
 // Two seconds of pictures, unless `sound`, and of silence, described as above.
 static int64_t described(const char *path, const char *names, int64_t names_len, int sound, const uint8_t *cover, int64_t len) {
-    int64_t cfg[] = {!sound, W, H, FPS, 1, 0, 1, 0, 0, 1, 48000, 2, 0, 0};
+    int64_t cfg[] = {!sound, W, H, FPS, 1, 0, 1, 0, 0, 1, 0, 48000, 2, 0, 0};
     int64_t w = pion_ffmpeg_writer_open(path, (int64_t)strlen(path), names, names_len, cfg, NAMES(ABOUT), ABOUT_CELLS, cover, len);
     if (w <= 0) {
         return w;
@@ -4345,6 +4345,407 @@ static void test_beside(void) {
     }
 }
 
+typedef struct said {
+    int64_t start, end;
+    const char *text, *styled;
+} said_t;
+
+static int64_t read_cues_of(const char *path, int stream, said_t *cues, int cap, uint8_t **data) {
+    int64_t n = pion_ffmpeg_subtitles(path, (int64_t)strlen(path), NULL, 0, stream, data);
+    if (n < 0) {
+        return n;
+    }
+    CHECK(n <= cap);
+    const char *text = (const char *)*data + n * 16;
+    for (int64_t i = 0; i < n; i++) {
+        memcpy(&cues[i], *data + i * 16, 16);
+        cues[i].text = text;
+        cues[i].styled = text += strlen(text) + 1;
+        text += strlen(text) + 1;
+    }
+    return n;
+}
+
+static int g_fps = FPS;
+
+static int64_t cues_writer(const char *path, const char *encoder, const said_t *cues, int n, int streams, int video) {
+    static char names[1 << 16];
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + 4 * (PION_FFMPEG_SCFG_CELLS + 64)] = {video, W, H, g_fps, 1, 0, 1};
+    if (!video) {
+        cfg[1] = cfg[2] = cfg[3] = cfg[4] = 0;
+    }
+    cfg[PION_FFMPEG_WCFG_SUBTITLES] = streams;
+    int64_t len = 5, *at = cfg + PION_FFMPEG_WCFG_CELLS;
+    memset(names, 0, 5);
+    for (int s = 0; s < streams; s++) {
+        len += snprintf(names + len, sizeof(names) - (size_t)len, "%s%clanguage%c%s", encoder, 0, 0, s == 0 ? "ger" : "fra") + 1;
+        *at++ = 1;
+        *at++ = n;
+        for (int i = 0; i < n; i++) {
+            len += snprintf(names + len, sizeof(names) - (size_t)len, "%s%c%s", cues[i].text, 0, cues[i].styled) + 1;
+            *at++ = cues[i].start;
+            *at++ = cues[i].end;
+        }
+    }
+    return writer(path, names, len, cfg);
+}
+
+// A small build of FFmpeg may be without subtitles.
+static int no_cues(void) { return !pion_ffmpeg_has_codec("webvtt", 6, 1) || !pion_ffmpeg_has_codec("mov_text", 8, 1); }
+
+// What goes into a file of cues comes out again, whatever characters it has.
+static void test_cues(void) {
+    static const said_t in[] = {
+        {9000000, 9500000, "last, given first", ""},
+        {500000, 1200000, "Hello\nworld", ""},
+        {1500000, 2000000, "Hi there", "{\\i1}Hi{\\i0} there"},
+        {2000000, 2500000, "new text", "{\\b1}old text"},
+        {2500000, 3000000, "a & b, 1 < 2 > 0 &amp; --> x", ""},
+        {3000000, 3500000, "{x} C:\\new\\Nor \\h {\\i1}no code", ""},
+        {3500000, 4000000, "\xC3\xBC \xE4\xBD\xA0\xE5\xA5\xBD \xF0\x9F\x8E\xAC", ""},
+        {4000000, 4500000, " \n", ""},
+        {5000000, 7000000, "long", "{\\b1}long"},
+        {6000000, 8000000, "over it", ""},
+        {8000000, 8400000, "one\r\n\r\ntwo", ""},
+    };
+    enum { N = sizeof(in) / sizeof(in[0]) };
+    static const char *const files[] = {"c.srt", "c.vtt", "c.ass", "c.mkv", "c.mp4", "c.webm", "c.mov"};
+    char path[512];
+    if (no_cues()) {
+        puts("skipped: subtitles, no encoders");
+        return;
+    }
+    for (int f = 0; f < 7; f++) {
+        int64_t w = cues_writer(at(path, files[f]), f == 3 ? "ass" : "", in, N, 1, 0);
+        if (w <= 0) {
+            printf("%s: %" PRId64 "\n", files[f], w);
+        }
+        CHECK(w > 0);
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        said_t out[32];
+        uint8_t *data = NULL;
+        int mp4 = f == 4 || f == 6, gaps = f == 2 || f == 3 || mp4; // may have empty lines
+        int64_t n = read_cues_of(path, f % 2 == 0 ? -1 : 0, out, 32, &data);
+        EQ(n, mp4 ? 11 : 10);
+        static const said_t apart[3] = {{5000000, 6000000, "long", "+"}, {6000000, 7000000, "long\nover it", "+"}, {7000000, 8000000, "over it", ""}};
+        for (int i = 0, k = 1; i < n; i++) {
+            said_t want = mp4 && i >= 6 && i < 9 ? apart[i - 6] : in[k];
+            if (!(mp4 && (i == 6 || i == 7))) { // three of two
+                k = k == 6 ? 8 : k == N - 1 ? 0 : k + (mp4 && i == 8 ? 2 : 1); // the empty one is left out
+            }
+            if (want.start == 8000000) {
+                want.text = gaps ? "one\n\ntwo" : "one\ntwo";
+            }
+            int styled = want.start == 1500000 || strcmp(want.styled, "+") == 0 || want.start == 5000000;
+            if (out[i].start != want.start || out[i].end != want.end || strcmp(out[i].text, want.text) != 0 ||
+                (out[i].styled[0] != 0) != styled) {
+                printf("%s %d: %" PRId64 " %" PRId64 " [%s] [%s], want %" PRId64 " %" PRId64 " [%s]\n", files[f], i, out[i].start,
+                       out[i].end, out[i].text, out[i].styled, want.start, want.end, want.text);
+                CHECK(0);
+            }
+            CHECK(want.start != 1500000 || strstr(out[i].styled, "{\\i1}Hi{\\") != NULL);
+        }
+        pion_ffmpeg_free(data);
+    }
+    // What is refused leaves no file.
+    remove(at(path, "no.ts"));
+    EQ(cues_writer(path, "", in, N, 1, 0), PION_FFMPEG_E_CONTAINER);
+    CHECK(access(path, F_OK) != 0);
+    remove(at(path, "no.srt"));
+    EQ(cues_writer(path, "", in, N, 2, 0), PION_FFMPEG_E_CONTAINER);
+    EQ(cues_writer(path, "", in, N, 1, 1), PION_FFMPEG_E_NO_CODEC); // it has no usual one for the pictures
+    EQ(cues_writer(path, "aac", in, N, 1, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(cues_writer(path, "dvbsub", in, N, 1, 0), pion_ffmpeg_has_codec("dvbsub", 6, 1) ? PION_FFMPEG_E_BAD_ARG : PION_FFMPEG_E_NO_CODEC);
+    EQ(cues_writer(path, "nosuch", in, N, 1, 0), PION_FFMPEG_E_NO_CODEC);
+    static const said_t bad[] = {{-1, 5, "x", ""}, {5, 5, "x", ""}, {6, 5, "x", ""}, {0, INT64_MAX, "x", ""}};
+    for (int i = 0; i < 4; i++) {
+        EQ(cues_writer(path, "", &bad[i], 1, 1, 0), PION_FFMPEG_E_BAD_ARG);
+    }
+    CHECK(access(path, F_OK) != 0);
+}
+
+// Lines of spaces, braces behind backslashes and styles that end stay what they are.
+static void test_cues_kept(void) {
+    static const struct {
+        const char *files, *text, *styled, *want, *style; // `want` NULL: the text
+    } KEPT[] = {
+        {"srt mkv", "a\n \t\nb", "", "a\nb", ""}, // such a line would end the cue
+        {"srt mkv", " \n\t\na\n  \n \nb\n ", "", "a\nb", ""},
+        {"srt mkv", "a\n \nb", "{\\i1}a{\\i0}\\N{\\fad(9,9)} \\Nb", "a\nb", NULL},
+        {"vtt ass mp4", "a\n \nb", "", NULL, ""},
+        {"srt mkv vtt ass mp4", "\\{hello\\} \\} \\\\} {\\} \\", "", NULL, ""},
+        {"mp4", "A\nB C", "{\\b1\\i1\\u1\\fs30\\fnCourier\\c&H0000FF&\\1a&H80&}A\\NB{\\rDefault} C", NULL, "+C"},
+        {"mp4", "A\nB C", "{\\i1}A{\\r\\b1}\\NB{\\r} C", NULL, "{\\i1}A{\\r}{\\b1}\\NB{\\r} C"},
+    };
+    char path[512], name[16];
+    if (no_cues()) {
+        return;
+    }
+    for (size_t k = 0; k < sizeof(KEPT) / sizeof(KEPT[0]); k++) {
+        const char *want = KEPT[k].want != NULL ? KEPT[k].want : KEPT[k].text, *style = KEPT[k].style;
+        for (const char *f = KEPT[k].files; *f != 0; f += strcspn(f, " "), f += *f == ' ') {
+            snprintf(name, sizeof(name), "kept.%.*s", (int)strcspn(f, " "), f);
+            const said_t in = {1000000, 2000000, KEPT[k].text, KEPT[k].styled};
+            int64_t w = cues_writer(at(path, name), "", &in, 1, 1, 0);
+            CHECK(w > 0);
+            EQ(pion_ffmpeg_writer_finish(w), 0);
+            EQ(pion_ffmpeg_writer_close(w), 0);
+            said_t out[2];
+            uint8_t *data = NULL;
+            int64_t n = read_cues_of(path, -1, out, 2, &data);
+            const char *end = n == 1 ? strstr(out[0].styled, "{\\r}") : NULL;
+            int same = style == NULL || n != 1 || (style[0] == '+' ? end != NULL && strcmp(end, "{\\r} C") == 0 : strcmp(out[0].styled, style) == 0);
+            if (n != 1 || strcmp(out[0].text, want) != 0 || !same) {
+                printf("%s %d: %d [%s] [%s], want [%s] [%s]\n", name, (int)k, (int)n, n > 0 ? out[0].text : "", n > 0 ? out[0].styled : "",
+                       want, style == NULL ? "any" : style);
+                CHECK(0);
+            }
+            pion_ffmpeg_free(data);
+            unlink(path);
+        }
+    }
+    // Cues that overlap in an MP4 keep their styles to themselves, also when they are read and written once more.
+    static const said_t over[] = {{0, 5000000, "A", "{\\i1}A"}, {1000000, 4000000, "B", ""}, {2000000, 3000000, "C", "{\\b1}C"}};
+    static const char *const LOOKS[] = {"{\\i1}A", "{\\i1}A{\\r}\\NB", "{\\i1}A{\\r}\\NB\\N{\\b1}C", "{\\i1}A{\\r}\\NB", "{\\i1}A"};
+    said_t out[5];
+    uint8_t *data = NULL;
+    for (int again = 0; again < 2; again++) {
+        int64_t w = cues_writer(at(path, again ? "over2.mp4" : "over.mp4"), "", again ? out : over, again ? 5 : 3, 1, 0);
+        CHECK(w > 0);
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        pion_ffmpeg_free(data);
+        EQ(read_cues_of(path, -1, out, 5, &data), 5);
+        for (int i = 0; i < 5; i++) {
+            if (strcmp(out[i].styled, LOOKS[i]) != 0) {
+                printf("%d, %d: [%s], want [%s]\n", again, i, out[i].styled, LOOKS[i]);
+                CHECK(0);
+            }
+        }
+    }
+    pion_ffmpeg_free(data);
+    unlink(at(path, "over.mp4"));
+    unlink(at(path, "over2.mp4"));
+    // A drawing is no text, whatever number says that it is one.
+    static const char drawn[] =
+        "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\p2147483648}m 0 0{\\p00}x{\\p099999999999999999999}m 1 1{\\p0}y\n";
+    said_t cue;
+    int64_t n = pion_ffmpeg_subtitles(NULL, 0, (const uint8_t *)drawn, sizeof(drawn) - 1, -1, &data);
+    EQ(n, 1);
+    cue.text = (const char *)data + 16;
+    CHECK(strcmp(cue.text, "xy") == 0);
+    pion_ffmpeg_free(data);
+    // Subtitles alone, and none of them shows anything: no file. Beside a picture they may be empty.
+    static const char *const files[] = {"none.srt", "none.vtt", "none.ass", "none.mkv", "none.mp4"};
+    static const said_t blank = {0, 1000000, " \n", ""};
+    for (int f = 0; f < 5; f++) {
+        EQ(cues_writer(at(path, files[f]), "", &blank, f % 2, 1 + (f == 3), 0), PION_FFMPEG_E_EMPTY);
+        CHECK(access(path, F_OK) != 0);
+    }
+    static uint8_t rgba[W * H * 4];
+    int64_t w = cues_writer(at(path, "none.mkv"), "", &blank, 0, 1, 1);
+    CHECK(w > 0);
+    EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    EQ(read_cues_of(path, -1, out, 5, &data), 0);
+    pion_ffmpeg_free(data);
+    unlink(path);
+}
+
+// Cues that began before their file does, and those that do not say how long they are.
+static void test_cue_times(void) {
+    static const int64_t early[][2] = {{1000000, 3000000}, {2000000, 5000000}, {3000000, 7000000}, {6000000, 8000000}};
+    static const int64_t open[][2] = {{1000000, 1000000}, {1000000, 1000000}, {3000000, 3000000}, {4000000, 6000000}, {8000000, 8000000}, {8000000, 8000000}};
+    static const int64_t both[][2] = {{1000000, 1000000}, {2000000, 2000000}, {6000000, 7000000}};
+    static const struct {
+        const int64_t (*cues)[2];
+        int n;
+        int64_t sound_us;
+        int left;
+        int64_t want[6][2];
+    } CASES[] = {
+        {early, 4, 5000000, 2, {{0, 2000000}, {1000000, 3000000}}},
+        {open, 6, 0, 6, {{1000000, 3000000}, {1000000, 3000000}, {3000000, 4000000}, {4000000, 6000000}, {8000000, 13000000}, {8000000, 13000000}}},
+        {both, 3, 5000000, 2, {{0, 1000000}, {1000000, 2000000}}},
+    };
+    char path[512];
+    if (no_cues()) {
+        return;
+    }
+    for (size_t k = 0; k < sizeof(CASES) / sizeof(CASES[0]); k++) {
+        make_words(at(path, "times.mkv"), "matroska", (AVRational){1, 1000}, CASES[k].sound_us, CASES[k].cues, CASES[k].n);
+        said_t out[6];
+        uint8_t *data = NULL;
+        EQ(read_cues_of(path, -1, out, 6, &data), CASES[k].left);
+        for (int i = 0; i < CASES[k].left; i++) {
+            if (out[i].start != CASES[k].want[i][0] || out[i].end != CASES[k].want[i][1]) {
+                printf("%d, %d: %" PRId64 " %" PRId64 "\n", (int)k, i, out[i].start, out[i].end);
+                CHECK(0);
+            }
+            CHECK(strcmp(out[i].text, "hello") == 0);
+        }
+        int64_t w = cues_writer(at(path, "again.srt"), "", out, CASES[k].left, 1, 0); // what was read can be written
+        CHECK(w > 0);
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        pion_ffmpeg_free(data);
+        unlink(path);
+        unlink(at(path, "times.mkv"));
+    }
+}
+
+// Beside picture and sound the cues lie among the packets of their time, in every one of several tracks.
+// `slow` times longer than the interleaver of FFmpeg waits for a stream (10 s) shows whether they are written in time.
+static void test_cues_in_step(int slow) {
+    if (no_cues()) {
+        return;
+    }
+    said_t in[20];
+    char text[20][16], path[512];
+    for (int i = 0; i < 20; i++) {
+        snprintf(text[i], sizeof(text[i]), "cue %d", i);
+        in[i] = (said_t){(i * 100000 + 20000) * slow, (i * 100000 + 90000) * slow, text[i], ""};
+    }
+    static uint8_t rgba[W * H * 4];
+    static const char *const files[] = {"step.mkv", "step.mp4"};
+    for (int f = 0; f < 2; f++) {
+        g_fps = FPS / slow;
+        int64_t w = cues_writer(at(path, files[f]), "", in, 20, 2, 1);
+        g_fps = FPS;
+        CHECK(w > 0);
+        for (int i = 0; i < FRAMES; i++) {
+            paint(rgba, i);
+            EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+        }
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        for (int s = 1; s < 3; s++) {
+            said_t out[20];
+            uint8_t *data = NULL;
+            EQ(read_cues_of(path, s, out, 20, &data), 20);
+            for (int i = 0; i < 20; i++) {
+                CHECK(strcmp(out[i].text, in[i].text) == 0);
+                CHECK(out[i].start == in[i].start && out[i].end == in[i].end);
+            }
+            pion_ffmpeg_free(data);
+        }
+        EQ(pion_ffmpeg_subtitles(path, (int64_t)strlen(path), NULL, 0, 0, &(uint8_t *){NULL}), PION_FFMPEG_E_NO_STREAM);
+        AVFormatContext *in_fmt = NULL;
+        AVPacket *pkt = av_packet_alloc();
+        CHECK(pkt != NULL && avformat_open_input(&in_fmt, path, NULL, NULL) >= 0);
+        CHECK(avformat_find_stream_info(in_fmt, NULL) >= 0);
+        EQ(in_fmt->nb_streams, 3);
+        CHECK(strcmp(av_dict_get(in_fmt->streams[1]->metadata, "language", NULL, 0)->value, "ger") == 0);
+        CHECK(strcmp(av_dict_get(in_fmt->streams[2]->metadata, "language", NULL, 0)->value, "fra") == 0);
+        int64_t pos[2][3 * FRAMES]; // where the pictures and the cues are, by their time
+        double when[2][3 * FRAMES];
+        int n[2] = {0, 0};
+        while (av_read_frame(in_fmt, pkt) >= 0) {
+            int cue = pkt->stream_index > 0;
+            if (n[cue] < 3 * FRAMES && pkt->size > 2) { // MP4 says with an empty one that nothing is shown
+                pos[cue][n[cue]] = pkt->pos;
+                when[cue][n[cue]++] = (double)pkt->pts * av_q2d(in_fmt->streams[pkt->stream_index]->time_base);
+            }
+            av_packet_unref(pkt);
+        }
+        EQ(n[0], FRAMES);
+        EQ(n[1], 40);
+        for (int i = 0; i < n[1]; i++) {
+            for (int k = 0; k < n[0]; k++) {
+                CHECK(when[0][k] < when[1][i] + 0.2 * slow || pos[0][k] > pos[1][i]);
+                CHECK(when[0][k] > when[1][i] - 0.2 * slow || pos[0][k] < pos[1][i]);
+            }
+        }
+        av_packet_free(&pkt);
+        avformat_close_input(&in_fmt);
+    }
+}
+
+static int64_t cues_of_bytes(const char *text, size_t len, int stream, uint8_t **out) {
+    return pion_ffmpeg_subtitles(NULL, 0, (const uint8_t *)text, (int64_t)len, stream, out);
+}
+
+static void test_cues_read(void) {
+    if (no_cues()) {
+        return;
+    }
+    static const char script[] =
+        "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, "
+        "StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, "
+        "Encoding\nStyle: Big,Arial,40,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Big,Ann,0,0,0,,{a note}Well\\, one\\Ntwo\\hthree {\\b1\\pos(1,2)}four\n"
+        "Dialogue: 0,0:00:02.00,0:00:03.00,Big,,0,0,0,,{\\p1}m 0 0 l 9 9{\\p0}\n"
+        "Dialogue: 0,0:00:03.00,0:00:04.00,Big,,0,0,0,,{\\p1}m 0 0{\\p0}star \\{x\\}\n"
+        "Dialogue: 0,0:00:04.00,0:00:05.00,Big,,0,0,0,,{open\n";
+    uint8_t *out = NULL;
+    int64_t n = cues_of_bytes(script, sizeof(script) - 1, -1, &out);
+    EQ(n, 3);
+    const char *text = (const char *)out + n * 16;
+    static const char *const want[] = {"Well\\, one\ntwo three four", "Well\\, one\\Ntwo\\hthree {\\b1\\pos(1,2)}four",
+                                       "star {x}", "{\\p1}m 0 0{\\p0}star {x}", "{open", ""};
+    for (int i = 0; i < 6; i++) {
+        if (strcmp(text, want[i]) != 0) {
+            printf("%d: [%s], want [%s]\n", i, text, want[i]);
+            CHECK(0);
+        }
+        text += strlen(text) + 1;
+    }
+    pion_ffmpeg_free(out);
+    EQ(cues_of_bytes(script, sizeof(script) - 1, 1, &out), PION_FFMPEG_E_NO_STREAM);
+    EQ(cues_of_bytes(script, sizeof(script) - 1, -2, &out), PION_FFMPEG_E_BAD_ARG);
+    EQ(cues_of_bytes(NULL, 0, -1, &out), PION_FFMPEG_E_BAD_ARG);
+    // Cut anywhere, a file gives cues or a status.
+    for (size_t len = 1; len < sizeof(script); len += 7) {
+        n = cues_of_bytes(script, len, -1, &out);
+        CHECK(n <= 3 && (n >= 0) == (out != NULL));
+        pion_ffmpeg_free(out);
+    }
+    static const char latin[] = "1\n00:00:01,000 --> 00:00:02,000\nf\xFCr\n";
+    EQ(cues_of_bytes(latin, sizeof(latin) - 1, -1, &out), AVERROR_INVALIDDATA);
+    CHECK(out == NULL);
+    // Pictures are no text, and text beside them is found.
+    char path[512];
+    for (int both = 0; both < 2; both++) {
+        AVFormatContext *fmt = NULL;
+        CHECK(avformat_alloc_output_context2(&fmt, NULL, "matroska", at(path, "pgs.mkv")) >= 0);
+        for (int i = 0; i <= both; i++) {
+            AVStream *st = avformat_new_stream(fmt, NULL);
+            CHECK(st != NULL);
+            st->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
+            st->codecpar->codec_id = i == 0 ? AV_CODEC_ID_HDMV_PGS_SUBTITLE : AV_CODEC_ID_SUBRIP;
+            st->disposition = i == 0 ? AV_DISPOSITION_DEFAULT : 0;
+        }
+        CHECK(avio_open(&fmt->pb, path, AVIO_FLAG_WRITE) >= 0);
+        CHECK(avformat_write_header(fmt, NULL) >= 0);
+        for (int i = 0; i <= 2 * both; i++) {
+            AVPacket *pkt = av_packet_alloc();
+            CHECK(pkt != NULL && av_new_packet(pkt, 4) >= 0);
+            memcpy(pkt->data, "text", 4);
+            pkt->stream_index = i > 0;
+            pkt->pts = pkt->dts = 1000 * i;
+            CHECK(av_write_frame(fmt, pkt) >= 0); // and no duration
+            av_packet_free(&pkt);
+        }
+        CHECK(av_write_trailer(fmt) >= 0);
+        avio_closep(&fmt->pb);
+        avformat_free_context(fmt);
+        said_t cues[4];
+        EQ(read_cues_of(path, 0, cues, 4, &out), PION_FFMPEG_E_NO_TEXT);
+        n = read_cues_of(path, -1, cues, 4, &out);
+        EQ(n, both ? 2 : PION_FFMPEG_E_NO_TEXT);
+        if (both) {
+            CHECK(cues[0].start == 1000000 && cues[0].end == 2000000 && cues[1].start == 2000000 && cues[1].end == 7000000);
+        }
+        pion_ffmpeg_free(out);
+        out = NULL;
+    }
+}
+
 int main(void) {
 #if defined(_WIN32)
     snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
@@ -4394,6 +4795,13 @@ int main(void) {
     test_described();
     test_beside();
     test_words();
+    test_cues();
+    test_cues_kept();
+    test_cue_times();
+    for (int slow = 1; slow <= 25; slow += 24) {
+        test_cues_in_step(slow);
+    }
+    test_cues_read();
     test_gaps();
     test_sound_gaps();
     test_no_picture();
@@ -4415,7 +4823,8 @@ int main(void) {
                                        "hidden.mp4", "hidden.m4a", "adts.ts", "adts.mp4", "far.bin", "tracks.mkv", "tracks.mp4",
                                        "about.mp4", "about.mkv",
                                        "about.mov", "about.m4a", "about.flac", "copied.mkv", "copied.mp4", "copied.m4a",
-                                       "copied.flac"};
+                                       "copied.flac", "c.srt", "c.vtt", "c.ass", "c.mkv", "c.mp4", "c.webm", "c.mov", "step.mkv",
+                                       "step.mp4", "pgs.mkv"};
     char path[512];
     for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
         unlink(at(path, made[i]));

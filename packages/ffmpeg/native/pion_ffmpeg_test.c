@@ -1007,13 +1007,14 @@ static void test_passes(void) {
 
 // With and without hardware the same pictures come at the same times, from the start and after a seek. Returns
 // how many of them the hardware decoded.
-static int both_ways(const char *path) {
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1}, a[9], b[9], got = 0;
+static int both_ways_in(const char *path, int deep) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, deep}, a[9], b[9], got = 0;
     int64_t soft = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
     cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
     int64_t hard = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
     CHECK(soft > 0 && hard > 0);
-    int by_device = 0;
+    int by_device = 0, most = 0;
+    int64_t all = 0, count = 0;
     for (int from = 0; from < 3; from++) {
         if (from > 0) {
             EQ(pion_ffmpeg_reader_seek(soft, from * 210000), 0);
@@ -1024,11 +1025,15 @@ static int both_ways(const char *path) {
         for (; (got = pion_ffmpeg_reader_next(soft, &x, a)) > 0; n++) {
             EQ(pion_ffmpeg_reader_next(hard, &y, b), got);
             CHECK(memcmp(a, b, sizeof(a)) == 0);
-            int64_t off = 0;
-            for (int64_t i = 0; i < got; i++) {
-                off += abs(x[i] - y[i]);
+            int64_t off = 0, values = deep ? got / 2 : got;
+            for (int64_t i = 0; i < values; i++) {
+                int d = deep ? abs(((uint16_t *)(void *)x)[i] - ((uint16_t *)(void *)y)[i]) : abs(x[i] - y[i]);
+                off += d;
+                most = d > most ? d : most;
             }
-            CHECK(off <= 2 * got);
+            CHECK(off <= (deep ? 514 : 2) * values);
+            all += off;
+            count += values;
             EQ(pion_ffmpeg_reader_hardware(soft), 0);
             by_device += pion_ffmpeg_reader_hardware(hard);
             pion_ffmpeg_free(x);
@@ -1041,8 +1046,10 @@ static int both_ways(const char *path) {
     EQ(pion_ffmpeg_reader_close(soft), 0);
     EQ(pion_ffmpeg_reader_close(hard), 0);
     EQ(pion_ffmpeg_reader_hardware(hard), PION_FFMPEG_E_BAD_HANDLE);
+    printf("both ways: off by %.3f on average and %d at most, of %d\n", (double)all / (double)count, most, deep ? 65535 : 255);
     return by_device;
 }
+static int both_ways(const char *path) { return both_ways_in(path, 0); }
 
 // FFmpeg's threads look like races to a sanitizer that did not see FFmpeg being built.
 #if defined(__SANITIZE_THREAD__)
@@ -1276,10 +1283,10 @@ static void test_hardware(void) {
     CHECK(unlink(path) == 0);
 }
 
-static void encoder_in(const char *encoder, const char *format, int variable_rate) {
+static void encoder_in(const char *encoder, const char *format, int variable_rate, int deep) {
     enum { DW = 320, DH = 240 };
     char path[512], names[128];
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 1, 0, 0, 0, 0, variable_rate, 0, 0, 0, 0, 0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, DW, DH, FPS, 1, 2000000, 1, 0, 0, 0, 0, variable_rate, deep, 0, 0, 0, 0};
     if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
         return;
     }
@@ -1293,10 +1300,19 @@ static void encoder_in(const char *encoder, const char *format, int variable_rat
         CHECK(f == NULL);
         return;
     }
-    static uint8_t rgba[DW * DH * 4];
+    // Fields of other colours beside each other, all a little brighter from picture to picture.
+    static uint16_t rgba[DW * DH * 4]; // of which 8 bits need half
+    int64_t size = (int64_t)sizeof(rgba) / (deep ? 1 : 2);
     for (int i = 0; i < FRAMES; i++) {
-        memset(rgba, 20 + i * 4, sizeof(rgba));
-        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), variable_rate ? i * 40000 + i % 3 * 7000 : -1), 1);
+        for (int at = 0; at < DW * DH * 4; at++) {
+            int x = at / 4 % DW, k = at % 4, v = k == 3 ? 255 : (x < DW / 4 && k != 1) || (x >= DW / 4 * 3 && k != 2) ? 40 + k * 60 : 20 + i * 4;
+            if (deep) {
+                rgba[at] = (uint16_t)(v * 257);
+            } else {
+                ((uint8_t *)rgba)[at] = (uint8_t)v;
+            }
+        }
+        EQ(pion_ffmpeg_writer_video(w, (const uint8_t *)rgba, size, variable_rate ? i * 40000 + i % 3 * 7000 : -1), 1);
     }
     EQ(pion_ffmpeg_writer_finish(w), 0);
     EQ(pion_ffmpeg_writer_close(w), 0);
@@ -1306,7 +1322,7 @@ static void encoder_in(const char *encoder, const char *format, int variable_rat
     int64_t info[15], got = 0;
     uint8_t *out = NULL;
     for (; (got = pion_ffmpeg_reader_next(r, &out, info)) > 0; n++) {
-        EQ(got, sizeof(rgba));
+        EQ(got, DW * DH * 4);
         int64_t due = n * 40000 + (variable_rate ? n % 3 * 7000 : 0);
         if (llabs(info[1] - due) > (variable_rate ? 16 : 0)) {
             EQ(info[1], due);
@@ -1317,16 +1333,19 @@ static void encoder_in(const char *encoder, const char *format, int variable_rat
     EQ(got, 0);
     EQ(n, FRAMES);
     EQ(pion_ffmpeg_reader_close(r), 0);
-    n = both_ways(path);
+    n = both_ways_in(path, deep);
     device_lost_anywhere(path);
     CHECK(unlink(path) == 0);
-    printf("ok %s %s%s, %d pictures decoded in hardware\n", encoder, format, variable_rate ? ", variable rate" : "", n);
+    printf("ok %s %s%s%s, %d pictures decoded in hardware\n", encoder, format, variable_rate ? ", variable rate" : "", deep ? ", 10 bits" : "", n);
 }
 
 // An encoder that not every machine has: skipped where it cannot be opened.
 static void test_encoder(const char *encoder, const char *format) {
-    encoder_in(encoder, format, 0);
-    encoder_in(encoder, format, 1);
+    encoder_in(encoder, format, 0, 0);
+    encoder_in(encoder, format, 1, 0);
+    if (strncmp(encoder, "hevc", 4) == 0) {
+        encoder_in(encoder, format, 0, 1);
+    }
 }
 
 static int load_openh264(const char *path) { return pion_ffmpeg_load_openh264(path, (int64_t)strlen(path)); }
@@ -6559,7 +6578,7 @@ int main(void) {
     snprintf(g_dir, sizeof(g_dir), "%s/pion:\\ffmpeg.XXXXXX", tmp != NULL && *tmp != 0 ? tmp : "/tmp");
 #endif
     CHECK(make_dir(g_dir) == 0);
-    pion_ffmpeg_set_log_level(-8);
+    pion_ffmpeg_set_log_level(getenv("PION_FFMPEG_TEST_LOG") != NULL ? 32 : -8);
     test_lossless();
     test_upright();
     test_hdr();
@@ -6575,6 +6594,9 @@ int main(void) {
     test_encoder("h264_videotoolbox", "videotoolbox_vld");
     test_encoder("h264_mf", "");
     test_encoder("h264_mediacodec", "");
+    test_encoder("hevc_videotoolbox", "");
+    test_encoder("h264_nvenc", "");
+    test_encoder("hevc_nvenc", "");
     test_openh264();
     test_refusals();
     test_times();

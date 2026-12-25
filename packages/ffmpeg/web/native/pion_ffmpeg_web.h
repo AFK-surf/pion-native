@@ -78,9 +78,9 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
                                     int32_t n_parts, int32_t near_ok);
 
 // Reads one packet and does everything FFmpeg can do with it. The caller pulls (when it encodes)
-// before each step, so that no more than a few pictures wait. For PION_FFMPEG_JOB_PACKET, info[5]:
+// before each step, so that no more than a few pictures wait. For PION_FFMPEG_JOB_PACKET, info[6]:
 // data pointer (until the next step), length, pts (us, as the frame has to be pushed), duration (us),
-// key (0 / 1).
+// key (0 / 1), whether a decoder can start over with it (0 / 1; key pictures of an open GOP refer back).
 int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info);
 // For a preview that plays and has no time for every picture: from now on one is left out ahead of the filters once the
 // next begins by `late_us`, in the output (INT64_MIN: none is). With `skip` no picture is decoded up to the next key picture.

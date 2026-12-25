@@ -280,7 +280,7 @@ class Job {
   packet() {
     const { ff } = this;
     const [p, size] = [ff.cell(0), ff.cell(1)];
-    return { data: ff.heap.slice(p, p + size), ptsUs: ff.cell(2), durationUs: ff.cell(3), key: ff.cell(4) === 1 };
+    return { data: ff.heap.slice(p, p + size), ptsUs: ff.cell(2), durationUs: ff.cell(3), key: ff.cell(4) === 1, clean: ff.cell(5) === 1 };
   }
 
   /** Room for a picture of the outside decoder: the offset and stride of each plane in `ff.heap`. */

@@ -1,11 +1,10 @@
 // The making of what plays: an export's pictures and sound, only that they go to the page and no file.
 
 import { audioFilters, frameStartUs, jobParts, SOUND_RATE, videoFilters } from './edit.js';
-import { APART_US, Pace } from './pace.js';
+import { AHEAD_US, APART_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
 import { Pump } from './transcode.js';
 
-const AHEAD_US = 500_000; // made before it is due
 // The first picture is shown from the start on, however late it begins: it is waited for longer, with
 // some 12 MB of sound at most.
 const FIRST_APART_US = 30_000_000;

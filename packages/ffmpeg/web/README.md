@@ -42,8 +42,10 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 
 **Playing**: `onPicture(picture, atUs, { width, height })` gets each picture when it is due, a `VideoFrame` (an
 `ImageBitmap` where the browser has none), and **has to `close()` it**, else the browser soon gives no more. The engine makes the sound, whose clock the pictures
-follow. Where making them cannot keep up, the sound goes on and pictures are left out, but one comes at least every
-half a second or so; both wait only when there is no sound, or in a video without any no picture. A `Playback` has `pause()`, `resume()`, `stop()`,
+follow. Where making them cannot keep up, the sound goes on and pictures are left out, but one still comes every
+half a second or so (every key picture where FFmpeg decodes and that alone takes too long), and the last one is
+waited for at the end, for two seconds at most. Both wait only when there is no sound, or in a video without any no
+picture. A `Playback` has `pause()`, `resume()`, `stop()`,
 `positionUs`, `state` (`waiting`, `playing`, `paused`, `ended`, `stopped`; `onState` hears of each change)
 and `done`, a promise of `ended` or `stopped`. Call `play` in a click: until there was one, browsers keep a
 page silent and the state stays `waiting`. For an edit that changed, play again from `positionUs`.

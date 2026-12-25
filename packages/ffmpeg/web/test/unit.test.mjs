@@ -145,6 +145,30 @@ test('the sound goes on when the pictures do not keep up, and stops only where i
   makes[0].resolve();
 });
 
+test('the last picture is waited for at the end, though not for ever', async (t) => {
+  let ms = 5000;
+  t.mock.method(performance, 'now', () => ms);
+  for (const comes of [true, false]) {
+    const { context, makes, shown, playback, give, soon } = playing();
+    const picture = { close() {} };
+    give(0, 1, { picture, atUs: 0, soundUntilUs: Infinity });
+    await soon();
+    context.currentTime = 1.1;
+    playback.tick();
+    assert.equal(playback.state, 'playing');
+    assert.equal(playback.positionUs, S);
+    if (comes) {
+      give(1, 1, { picture, atUs: 0.9 * S, picturesUntilUs: Infinity, soundUntilUs: Infinity, sound: undefined });
+      makes[0].resolve();
+      await soon();
+    } else {
+      ms += 2001;
+      playback.tick();
+    }
+    assert.deepEqual([playback.state, shown], ['ended', comes ? [0, 0.9 * S] : [0]]);
+  }
+});
+
 test('pictures are shown one after the other though the clock of the sound goes in long steps', async (t) => {
   let ms = 5000;
   t.mock.method(performance, 'now', () => ms);
@@ -195,10 +219,11 @@ test('a picture is left out once the next one is late too, and never all of them
   Object.assign(playhead, { us: 0.065 * S, moving: true });
   assert.equal(pace.pick(pictures, null, 0).timestamp, 1.12 * S);
   assert.deepEqual([closed.splice(0).length, pace.skipped, Math.round(made.pictures.untilUs)], [5, true, 0.06 * S]);
-  // Far too late: the newest, unless the decoder may soon have a better one; but not for longer than half a second.
+  // Far too late: the newest, unless the decoder may soon have a better one; but not for longer than one picture takes.
   playhead.us = 2 * S;
   pictures = all();
   assert.equal(pace.pick(pictures, null, 0).timestamp, 1.16 * S);
+  pace.took(200);
   pace.gave();
   pictures = all();
   assert.deepEqual([pace.pick(pictures, null, 3), pictures.length, pace.kept], [null, 1, 1]);
@@ -209,8 +234,13 @@ test('a picture is left out once the next one is late too, and never all of them
   pictures = all();
   playhead.us = 2 * S;
   assert.equal(pace.pick(pictures, null, 3), null);
-  pace.madeAt -= 501;
+  pace.madeAt -= 201;
   assert.equal(pace.pick(pictures, null, 3).timestamp, 1.16 * S);
+  // One that is soon due is made even where there is no room, one that is not waits.
+  pace.hasRoom = () => false;
+  playhead.us = 0;
+  assert.equal(pace.pick([picture(1.98 * S)], null, 3).timestamp, 1.98 * S);
+  assert.equal(pace.pick([picture(2 * S)], null, 3), null);
 });
 
 test('a pause after everything has come does not move the clock back', async () => {

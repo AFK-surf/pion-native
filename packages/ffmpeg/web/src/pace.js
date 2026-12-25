@@ -1,5 +1,6 @@
 // Which pictures are made at all as a video plays, when there is no time for each.
 
+export const AHEAD_US = 500_000; // made before it is due
 // The sound and the picture of a file can lie apart, or one ends early. What is this far behind the
 // other counts as a gap, else the page would wait for it with ever more of the other in its hands.
 export const APART_US = 1_000_000;
@@ -102,15 +103,18 @@ export class Pace {
     const us = this.at(pictures[0].timestamp);
     if (pictures.length === 1 && rest !== 'one') {
       // Ahead of the part: perhaps another one follows that begins by then. Late already: the decoder, which only
-      // gets on while nothing is made, may soon have a better one.
+      // gets on while nothing is made, may soon have a better one. It gets as long as a picture takes, no longer: one
+      // that is slower than the film would else never have a picture in time.
       const isEarly = us < this.parts[this.part].atUs;
-      const isLate = this.playhead.moving && us <= this.playhead.us && waiting > 0 && !this.isDue();
+      const isLate = this.playhead.moving && us <= this.playhead.us && waiting > 0 && performance.now() - this.madeAt < Math.min(LATE_MS, this.costMs);
       if (isEarly || isLate) {
         this.kept = 1;
         return null;
       }
     }
-    return this.hasRoom() ? pictures.shift() : null;
+    // One that is soon due does not wait for room: the sound can be far ahead of what was made while the decoder holds
+    // several long pictures, which looks like a gap.
+    return us < this.playhead.us + AHEAD_US || this.hasRoom() ? pictures.shift() : null;
   }
 
   took(ms) {

@@ -812,6 +812,7 @@ static int job_step(job_t *j, int64_t *info) {
             info[2] = pts;
             info[3] = dur;
             info[4] = (p->flags & AV_PKT_FLAG_KEY) != 0;
+            info[5] = info[4] != 0 && is_clean_break(r->fmt->streams[p->stream_index]->codecpar, p);
             j->begun |= info[4] != 0 && p->size > 0;
             return p->size > 0 ? PION_FFMPEG_JOB_PACKET : PION_FFMPEG_JOB_MORE;
         }

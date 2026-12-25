@@ -5,6 +5,10 @@
 One interface for sockets, files and tasks, with exchangeable implementations, after Zig's `std.Io`. A program takes
 an `Io` and never asks how it works.
 
+**What io_uring, epoll, kqueue and IOCP do here today is [`Batch`](#batch) alone.** Ordinary calls (`io.recv(c, buf)`) and tasks are
+the same on every backend: a call that has to wait blocks its thread, and each task is a thread. Another backend changes
+neither their speed nor how many tasks a machine can hold. For thousands of connections write a batch.
+
 ## Start here
 
 A whole program: it connects to itself, sends "hello" and prints what came.
@@ -46,7 +50,8 @@ pionc run .
 
 Pion itself: [AFK-surf/pion](https://github.com/AFK-surf/pion).
 
-What does the work is chosen in one place, where the `Io` is opened. Nothing else in a program changes:
+What does the work is chosen in one place, where the `Io` is opened. Nothing else in a program changes (nor, for ordinary
+calls and tasks, does their speed, see above):
 
 ```pion
 let chosen = aio::Io::open(world)? // the library chooses
@@ -114,7 +119,8 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
 
 - `group` waits for every task started in it.
 - `async(g, f)` may run `f` at once, before it returns, or side by side.
-- `concurrent(g, f)` runs `f` side by side with you, or answers `NoConcurrency`. Use it whenever `f` may wait for you.
+- `concurrent(g, f)` runs `f` side by side with you, or answers `NoConcurrency`; `Os(11)` when the system has no thread
+  left (`busy()`). Use it whenever `f` may wait for you.
 - `wait(future)` gives the result, `cancel(future)` asks the task to stop first. A cancel reaches the task as
   `Err(Canceled)` from the next call that waits, once; the task then returns as usual. Only calls on the task's own `Io`
   count.
@@ -219,7 +225,7 @@ aio::Event::Sent(c, buf, sent) => {
 | Network operations of a batch | go on together | go on together | go on together | go on together | a thread each; `NoConcurrency` when there is no room | go on together |
 | Files in a batch hold up the rest | no | no | no | no | no | yes |
 | Buffers set aside while a `recv_all` is under way | up to half of them, 256 at most (none with `ops=1`, nor before Linux 6.14); you cannot take these with `buf` before the last `recv_all` has ended | none | none | none | none | none |
-| Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | a pool, once a batch uses files | a pool, once a batch uses files; none for reads with `direct=true` | one for each waiting operation | none |
+| Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | a pool, once a batch uses files | a pool, once a batch uses files; none for reads with `direct=true`, but for writes and `sync` also then | one for each waiting operation | none |
 
 Order, speed and what overtakes what differ everywhere. A program that needs two things to go on at once has to say so
 with `concurrent` or a batch.
@@ -330,6 +336,14 @@ C part was compiled, for devices and for the simulator; nothing ever ran there, 
 ## Limits
 
 - `ops` is 1 to 32000 a batch, `tasks` 1 to 32768 an `Io`.
+- A process has 65535 handles at most, for everything together: connections, listeners, files, tasks, batches and `Io`s.
+  A connection with a task of its own takes two. With none left, everything that opens something answers `Os(23)`
+  (`busy()`), and new clients wait in the listener's queue instead of being taken and dropped; only those of an `accept`
+  that was under way in a batch by then are lost.
+- The address of the peer cannot be asked for yet, nor can only the sending side of a connection be closed.
+- Direct calls take `timeout_ms`; a single operation of a batch has no limit of time: use `timer` and `cancel`.
+- A cancel, and the end of an `Io`, wake what waits in a call of this library, not a task that waits on a `Channel` or a
+  `Mutex` of its own.
 - A `Batch` belongs to the thread that opened it. `Io`, `Conn`, `Listener` and `File` may go to any thread.
 - Do not let another thread change a `Bytes` while a call works on it, for instance through a global. The compiler
   refuses the usual ways to do that, but not this one.
@@ -349,5 +363,7 @@ pionc test --json packages/aio            # the Pion side, on the fake
 pionc run packages/aio/e2e/threads        # one program on every implementation
 pionc run packages/aio/e2e/docs           # API.md and the examples here against the code
 ```
+
+The programs behind the numbers above are in [`bench`](bench/README.md).
 
 `PION_AIO_REQUIRE_URING=1` makes a kernel that refuses io_uring a failure instead of a note.

@@ -13,7 +13,8 @@ extern "C" fn pion_aio_group_enter(io : Int64) -> Int
 extern "C" fn pion_aio_group_exit() -> Unit
 extern "C" fn pion_aio_group_cancel(io : Int64) -> Int
 extern "C" fn pion_aio_task_new(io : Int64) -> Int64
-extern "C" fn pion_aio_task_begin(task : Int64) -> Unit
+extern "C" fn pion_aio_task_start(task : Int64, run : Ptr, cell : Ptr) -> Int
+extern "C" fn pion_aio_task_run(f : () -> Unit) -> Unit { f() }
 extern "C" fn pion_aio_task_end() -> Unit
 extern "C" fn pion_aio_task_cancel(task : Int64) -> Unit
 extern "C" fn pion_aio_check(io : Int64) -> Int
@@ -250,8 +251,8 @@ pub fn Io::info(self : Io) -> Info {
   Info::{ backend: backend, reason: text.slice(0, n).to_string() }
 }
 
-/// Cancels every task, closes every handle, waits for the tasks, then frees everything. Batches are closed by
-/// the threads they belong to.
+/// Cancels every task, closes every handle and waits for the tasks. Batches are closed by the threads they belong to. A
+/// read or write that a thread of the library is in the middle of goes on to its end; what it uses is freed after that.
 /// Errors: `Stuck` (called by a task of this very `Io`; nothing is done), `Closed` (it was shut down already).
 pub fn Io::shutdown(self : Io) -> Result[Unit, IoError] {
   nothing(unsafe { pion_aio_shutdown(self.h) })
@@ -284,8 +285,24 @@ pub fn Io::group[R](self : Io, body : (Option[Scope]) -> R) -> R {
   }
 }
 
+/// Runs `work` as that task, on a thread of its own. The C side starts it: `spawn` ends the program when the system has no
+/// thread left, and a service has to live on. An error: `work` did not run, and the task is over.
+fn start(task : Int64, move work : () -> Unit, over : Channel[Unit]) -> Int {
+  // C takes no closure, only the address of a place that holds one.
+  let cell : Array[() -> Unit] = [
+    fn() -> Unit {
+      work()
+      unsafe { pion_aio_task_end() }
+      over.close()
+    },
+  ]
+  let r = unsafe { pion_aio_task_start(task, c_fn_ptr(pion_aio_task_run), array_data_ptr(cell)) }
+  let _ = cell.length()
+  r
+}
+
 /// Runs `f` side by side with the caller, or refuses with `NoConcurrency`.
-/// Errors: `NoConcurrency` (`tasks` of them run already, or the implementation runs one thing at a time), `Closed` (the `Io` was shut down), `Invalid` (`g` is a group of another `Io`), `Os` (no memory or handles left). `f` was not run then.
+/// Errors: `NoConcurrency` (`tasks` of them run already, or the implementation runs one thing at a time), `Closed` (the `Io` was shut down), `Invalid` (`g` is a group of another `Io`), `Os` (no thread, memory or handles left, all of them `IoError::busy`). `f` was not run then.
 pub fn Io::concurrent[T : Send](
   self : Io,
   g : Option[Scope],
@@ -293,16 +310,11 @@ pub fn Io::concurrent[T : Send](
 ) -> Result[Future[T], IoError] {
   match g {
     None => Err(NoConcurrency)
-    Some(s) => {
+    Some(_) => {
       let task = handle(unsafe { pion_aio_task_new(self.h) })?
       let slot : Mutex[Option[T]] = Mutex::new(None)
       let over : Channel[Unit] = Channel::new(1)
-      spawn(s, fn() -> Unit {
-        unsafe { pion_aio_task_begin(task) }
-        slot.set(Some((move f)()))
-        unsafe { pion_aio_task_end() }
-        over.close()
-      })
+      nothing(start(task, fn() -> Unit { slot.set(Some((move f)())) }, over))?
       Ok(Future::{ slot: slot, over: over, task: task })
     }
   }
@@ -316,19 +328,10 @@ pub fn Io::async[T : Send](self : Io, g : Option[Scope], move f : () -> T) -> Fu
   }
   let slot : Mutex[Option[T]] = Mutex::new(None)
   let over : Channel[Unit] = Channel::new(1)
-  match g {
-    Some(s) if task > 0L => {
-      spawn(s, fn() -> Unit {
-        unsafe { pion_aio_task_begin(task) }
-        slot.set(Some((move f)()))
-        unsafe { pion_aio_task_end() }
-        over.close()
-      })
-    }
-    _ => {
-      slot.set(Some(f()))
-      over.close()
-    }
+  let work = fn() -> Unit { slot.set(Some((move f)())) }
+  if task <= 0L || start(task, work, over) < 0 {
+    work()
+    over.close()
   }
   Future::{ slot: slot, over: over, task: task }
 }
@@ -627,11 +630,9 @@ pub fn Batch::buf(self : Batch) -> Result[Buf, IoError] {
 }
 
 /// Gives a buffer back.
-/// Buffer: `b` is over. One that was handed over already is left alone.
-pub fn Batch::free(self : Batch, move b : Buf) -> Unit {
-  if b.batch == self.h {
-    unsafe { pion_aio_batch_free(self.h, b.h) }
-  }
+/// Buffer: `b` is over, also one of another batch of this thread. One that was handed over already is left alone.
+pub fn Batch::free(_self : Batch, move b : Buf) -> Unit {
+  unsafe { pion_aio_batch_free(b.batch, b.h) }
 }
 
 /// Copies `data[from, from + len)` into the buffer at `to`; `len` -1: the rest of `data`.
@@ -691,7 +692,13 @@ fn Batch::submit(
 ) -> Result[Op, IoError] {
   let h = match b {
     None => 0L
-    Some(x) => if x.batch == self.h { x.h } else { return Err(StaleBuffer) }
+    Some(x) => {
+      if x.batch != self.h {
+        unsafe { pion_aio_batch_free(x.batch, x.h) } // it was handed over, so nobody else can give it back
+        return Err(StaleBuffer)
+      }
+      x.h
+    }
   }
   self.started(unsafe { pion_aio_batch_submit(self.h, kind, target, h, from, len, at, tag) })
 }
@@ -734,7 +741,7 @@ pub fn Batch::recv(
 /// piece. The last one brings no data (`Ok(0)` or `Err`), and nothing comes after it; a cancel and `Io::close` end it
 /// too, after what was received by then. While all buffers of the batch are in use it pauses: nothing is lost, and it
 /// goes on once one is free. A connection that waits holds no buffer.
-/// Errors: `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already). `Batch::recv` and `Batch::recv_all` on a connection that has one under way: `Invalid`.
+/// Errors: `Closed`, `Full`, `NoConcurrency` (`Threads` only: `tasks` run already). `Batch::recv` and `Batch::recv_all` on a connection that has a `recv_all` under way: `Invalid`; behind a `Batch::recv` it starts once that has ended.
 /// Buffer: every piece comes in one of the batch's own, yours from then on: hand it to `Batch::send` or `Batch::free` it. The `Buf` of the last event is empty: there is nothing to give back, and it is `StaleBuffer` elsewhere.
 pub fn Batch::recv_all(self : Batch, c : Conn, tag~ : Int64 = 0L) -> Result[Op, IoError] {
   self.submit(RECV_ALL, c.h, None, 0, 0, 0L, tag)

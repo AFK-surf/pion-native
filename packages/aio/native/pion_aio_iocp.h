@@ -240,6 +240,7 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
   int64_t r = 0;
   while (!r) {
     if (take_cancel(t)) { r = CANCELED; break; }
+    if (table_full()) { r = is_closing(s) ? CLOSED : -ENFILE; break; }
     SOCKET got = accept(sock_of(s->fd), NULL, NULL);
     int32_t e = got == INVALID_SOCKET ? last_error() : 0;
     int fd = (int)got;
@@ -340,7 +341,7 @@ static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a,
   if (!e) e = connected(fd);
   if (is_closing(s)) e = CLOSED;
   if (e == AGAIN) e = -ECONNABORTED; /* nobody else waits on this socket */
-  if (e) pion_aio_close(0, h);
+  if (e) close_handle(h);
   unpin(s);
   return e ? e : h;
 }

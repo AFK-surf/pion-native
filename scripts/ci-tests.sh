@@ -100,7 +100,21 @@ build_rest() {
 run_aio() {
   "$PIONC" run packages/aio/e2e/docs &&
     "$PIONC" run packages/aio/examples/hello &&
-    PION_AIO_REQUIRE_URING=1 "$PIONC" run packages/aio/e2e/threads
+    PION_AIO_REQUIRE_URING=1 "$PIONC" run packages/aio/e2e/threads &&
+    aio_none || return 1
+  # Where the system lets no thread start. Linux alone counts threads there.
+  if [ "$(uname -s)" = Linux ]; then
+    "$PIONC" build -o "$DIR/e2e-aio" packages/aio/e2e/threads &&
+      PION_AIO_NO_THREADS=1 prlimit --nproc=1 "$DIR/e2e-aio"
+  fi
+}
+
+# What Android links has every function that the package calls.
+aio_none() {
+  cc -std=c11 -O2 -Wall -Wextra -Werror -c packages/aio/native/pion_aio_none.c -o "$DIR/aio_none.o" || return 1
+  for f in $(sed -n '/}$/!s/^extern "C" fn \(pion_aio_[a-z_]*\)(.*/\1/p' packages/aio/src/aio.pion); do
+    nm "$DIR/aio_none.o" | grep -q " T _*$f\$" || { echo "pion_aio_none.c lacks $f"; return 1; }
+  done
 }
 
 flags() { # option: once for every package of UDP_PKGS

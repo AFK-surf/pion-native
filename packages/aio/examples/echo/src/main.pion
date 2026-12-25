@@ -2,7 +2,7 @@
 ///| (one thread, for thousands), and a batch with one standing receive for each client (less work for the processor).
 ///| It says what it runs on and serves until it is stopped.
 ///|
-///|   pionc run packages/aio/examples/echo -- [auto|uring|epoll|threads|single] [tasks|batch|standing] [port]
+///|   pionc run packages/aio/examples/echo -- [auto|uring|epoll|kqueue|iocp|threads|single] [tasks|batch|standing] [port]
 ///|   nc 127.0.0.1 7000
 
 import "aio"
@@ -155,12 +155,13 @@ fn standing_loop(io : aio::Io, b : aio::Batch, l : aio::Listener) -> Result[Unit
       let who = d.tag.to_int()
       match d.event {
         aio::Event::Accepted(_, Ok(c)) => {
+          // The door first: a client too many is then turned away, and the others go on.
+          let _ = b.accept(l)?
           let who = all.add()
           if b.recv_all(c, tag=who.to_int64()) is Err(_) {
             all.receiving[who] = false
             all.settle(io, c, who)
           }
-          let _ = b.accept(l)?
         }
         aio::Event::Accepted(_, Err(e)) => {
           if !e.busy() {

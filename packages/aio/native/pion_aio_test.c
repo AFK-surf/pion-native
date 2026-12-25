@@ -66,6 +66,17 @@ static void *watch_over(void *p) {
 }
 #define RUN(test) (atomic_store(&g_test, #test), atomic_store(&g_until, now_us() + 60000000), (void)(test))
 
+/* Pion's own, which a program has from its runtime. Closures here are plain memory; what is held is counted. */
+static _Atomic int g_held;
+void pion_enter_mt(void);
+void pion_rc_freeze(void *o);
+void pion_rc_inc(void *o);
+void pion_rc_dec(void *o);
+void pion_enter_mt(void) {}
+void pion_rc_freeze(void *o) { (void)o; }
+void pion_rc_inc(void *o) { (void)o; g_held++; }
+void pion_rc_dec(void *o) { (void)o; g_held--; }
+
 /* ---- A task, as the Pion side starts one ---- */
 typedef struct {
   pthread_t t;
@@ -898,6 +909,131 @@ static void test_other_io(void) {
   IS(pion_aio_shutdown(io), 0);
   IS(pion_aio_shutdown(other), 0);
 }
+/* An Io closes only what is its own, also once it is over itself. */
+static void test_close_own(void) {
+  int64_t io = io_open(4), other = io_open(4), l = pion_aio_listen(other, "127.0.0.1", 9, 0);
+  int raw;
+  char p[4];
+  int64_t c = pair(other, l, &raw), f = pion_aio_open_file(other, g_path, (int32_t)strlen(g_path), 0, 1);
+  CHECK(f > 0);
+  for (int over = 0; over < 2; over++) {
+    pion_aio_close(io, c);
+    pion_aio_close(io, l);
+    pion_aio_close(io, f);
+    pion_aio_close(0, c);
+    CHECK(pion_aio_is_open(c) && pion_aio_is_open(l) && pion_aio_is_open(f));
+    if (!over) IS(pion_aio_shutdown(io), 0);
+  }
+  CHECK(put(raw, "x", 1) == 1);
+  IS(pion_aio_recv(other, c, p, 4, 5000), 1);
+  pion_aio_close(other, c);
+  pion_aio_close(other, l);
+  pion_aio_close(other, f);
+  CHECK(!pion_aio_is_open(c) && !pion_aio_is_open(l) && !pion_aio_is_open(f));
+  hang_up(raw);
+  IS(pion_aio_shutdown(other), 0);
+}
+/* ---- Threads for tasks ---- */
+typedef struct { _Atomic int64_t task; _Atomic int ran; int64_t io; } work;
+static void work_run(void *p) {
+  work *w = p;
+  w->ran++;
+  IS(pion_aio_check(w->io), w->ran == 1 ? PION_AIO_E_CANCELED : 0); /* it is that task; see `test_start` */
+  pion_aio_task_end();
+}
+/* A system with no thread left says so to `concurrent`, and nothing is lost by it: not the task's place, not what the
+ * closure holds, not who the caller is. */
+static void test_start(int64_t io) {
+  work w = {.io = io};
+  void *cell = &w;
+  int handles = pion_aio_test_open_handles();
+  IS(pion_aio_group_enter(io), 0);
+  for (int left = 0; left < 4; left++) {
+    pion_aio_test_threads_left(left);
+    for (int i = 0; i < 100; i++) {
+      int64_t t = pion_aio_task_new(io);
+      CHECK(t > 0);
+      pion_aio_task_cancel(t);
+      w.ran = 0;
+      IS(pion_aio_task_start(t, (void *)(uintptr_t)work_run, &cell), i < left ? 0 : -EAGAIN);
+      while (i < left && pion_aio_is_open(t)) nap(1);
+      IS(w.ran, i < left);
+      IS(pion_aio_is_open(t), 0);
+      IS(pion_aio_task_start(t, (void *)(uintptr_t)work_run, &cell), PION_AIO_E_CLOSED);
+    }
+  }
+  pion_aio_test_threads_left(-1);
+  pion_aio_group_exit();
+  IS(g_held, 0);
+  IS(pion_aio_test_open_handles(), handles);
+}
+/* With no handle left a client is not taken and dropped: it waits, and is let in once there is one. */
+static void test_full(int64_t io) {
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, 2, 8);
+  char p[4];
+  for (int batched = 0; batched < 2; batched++) {
+    int raw = raw_to(pion_aio_port(io, l));
+    CHECK(put(raw, "in", 2) == 2);
+    pion_aio_test_full(1);
+    int64_t c;
+    if (batched) {
+      CHECK(pion_aio_batch_submit(b, PION_AIO_ACCEPT, l, 0, 0, 0, 0, 0) > 0);
+      IS(one(b).res, -ENFILE);
+    } else IS(pion_aio_accept(io, l, 5000), -ENFILE);
+    pion_aio_test_full(0);
+    if (batched) {
+      CHECK(pion_aio_batch_submit(b, PION_AIO_ACCEPT, l, 0, 0, 0, 0, 0) > 0);
+      c = one(b).made;
+    } else c = pion_aio_accept(io, l, 5000);
+    CHECK(c > 0);
+    IS(pion_aio_recv(io, c, p, 4, 5000), 2);
+    pion_aio_close(io, c);
+    hang_up(raw);
+  }
+  pion_aio_batch_close(b);
+  pion_aio_close(io, l);
+}
+static void test_six(int64_t io) {
+  static const char *const hosts[] = {"::1", "localhost"};
+  for (int i = 0; i < 2; i++) {
+    const char *host = hosts[i];
+    int32_t len = (int32_t)strlen(host);
+    char p[4];
+    int64_t l = pion_aio_listen(io, host, len, 0);
+    if (!i && l < 0) { fprintf(stderr, "[%s] no IPv6 here\n", g_name); continue; }
+    CHECK(l > 0);
+    int64_t c = pion_aio_connect(io, host, len, pion_aio_port(io, l), 5000), s = pion_aio_accept(io, l, 5000);
+    CHECK(c > 0 && s > 0);
+    IS(pion_aio_send(io, c, "six", 3, 5000), 0);
+    IS(pion_aio_recv(io, s, p, 4, 5000), 3);
+    pion_aio_close(io, c);
+    pion_aio_close(io, s);
+    pion_aio_close(io, l);
+  }
+}
+/* Writing past the cache. */
+static void test_direct_write(int64_t io) {
+  enum { N = 4096 };
+  int64_t f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 1, 1), b = pion_aio_batch_open(io, 2, N);
+  if (f < 0) { fprintf(stderr, "[%s] no direct files here: %lld\n", g_name, (long long)f); pion_aio_batch_close(b); return; }
+  for (int i = 0; i < 2; i++) {
+    static char x[N], y[N];
+    int64_t w = buf_of(b);
+    memset(x, 'a' + i, N);
+    IS(pion_aio_batch_copy_in(b, w, 0, x, N), 0);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_WRITE, f, w, 0, N, (int64_t)i * N, 0) > 0);
+    pion_aio_done d = one(b);
+    IS(d.res, 0);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_READ, f, d.buf, 0, N, (int64_t)i * N, 0) > 0);
+    d = one(b);
+    IS(d.res, N);
+    IS(pion_aio_batch_copy_out(b, d.buf, 0, y, N), 0);
+    CHECK(!memcmp(x, y, N));
+    pion_aio_batch_free(b, d.buf);
+  }
+  pion_aio_batch_close(b);
+  pion_aio_close(io, f);
+}
 static void *cancel_soon(void *p) {
   nap(50);
   pion_aio_task_cancel(*(int64_t *)p);
@@ -985,6 +1121,38 @@ static void test_lost_ring(void) {
   pion_aio_batch_close(b);
   IS(pion_aio_batch_buf(b), PION_AIO_E_CLOSED);
   IS(pion_aio_is_open(b), 0);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* What was parked in a batch that is closed with a lost ring is not looked for any more. */
+/* The table really full, not only said to be: the client stays outside until there is room. */
+static void test_table(void) {
+  int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), fake = pion_aio_fake_open(NULL, 0, 1), c;
+  int raw = raw_to(pion_aio_port(io, l)), n = 0;
+  while ((c = pion_aio_fake_conn(fake, -1)) > 0) n++;
+  IS(c, -ENFILE);
+  CHECK(n > 60000);
+  IS(pion_aio_accept(io, l, 5000), -ENFILE);
+  IS(pion_aio_shutdown(fake), 0);
+  CHECK((c = pion_aio_accept(io, l, 5000)) > 0);
+  hang_up(raw);
+  IS(pion_aio_shutdown(io), 0);
+}
+static void test_lost_parked(void) {
+  int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, 1, 8);
+  int raw;
+  int64_t c = pair(io, l, &raw);
+  pion_aio_done d;
+  buf_of(b);
+  CHECK(put(raw, "x", 1) == 1);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_RECV_ALL, c, 0, 0, 0, 0, 0) > 0);
+  pion_aio_batch_wait(b, &d, 1, 10);
+  IS(pion_aio_test_parked(io), 1);
+  pion_aio_test_lose_ring();
+  CHECK(pion_aio_batch_wait(b, &d, 1, 10) < 0);
+  pion_aio_batch_close(b);
+  IS(pion_aio_test_parked(io), 0);
+  pion_aio_close(io, c);
+  hang_up(raw);
   IS(pion_aio_shutdown(io), 0);
 }
 /* It fails once, and the next look would find nothing wrong: what was lost meanwhile nobody knows, so it stays lost. */
@@ -1394,6 +1562,7 @@ static void test_standing(int64_t io, int64_t l) {
   put_count(raw, &n, 10);
   sub(b, PION_AIO_RECV, c, 0); /* one behind a plain one starts after it */
   CHECK(all_of(b, c, 7) > 0);
+  IS(pion_aio_test_batch(b, 0), 0);
   IS(pion_aio_batch_submit(b, PION_AIO_RECV, c, buf_of(b), 0, -1, 0, 0), PION_AIO_E_INVALID);
   d = one(b);
   IS(d.kind, PION_AIO_RECV);
@@ -2346,8 +2515,13 @@ static void test_backend(int mode, const char *name) {
     RUN(test_gives_up(io, l));
   }
   RUN(test_tasks(io, l));
+  RUN(test_full(io));
+  RUN(test_six(io));
+  RUN(test_direct_write(io));
+  if (mode != PION_AIO_SINGLE) RUN(test_start(io));
   IS(pion_aio_shutdown(io), 0);
   RUN(test_shutdown());
+  RUN(test_close_own());
   if (mode != PION_AIO_SINGLE) {
     RUN(test_stubborn());
     RUN(test_other_io());
@@ -2499,6 +2673,8 @@ int main(void) {
     test_old_kernel();
     test_far();
     RUN(test_lost_ring());
+    RUN(test_lost_parked());
+    RUN(test_table());
   } else printf("uring skipped: %s\n", strerror((int)-io));
   test_backend(PION_AIO_EPOLL, "epoll");
 #elif defined(_WIN32)

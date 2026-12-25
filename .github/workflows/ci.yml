@@ -102,7 +102,7 @@ jobs:
       - name: Fetch prebuilt Pion toolchain
         id: fetch
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@b0c6c09c006da5fcb7d11fd93f533542337ca038
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -174,7 +174,7 @@ jobs:
 
       - name: Restore Pion CAS
         id: pion-cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@b0c6c09c006da5fcb7d11fd93f533542337ca038
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
@@ -248,7 +248,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@b0c6c09c006da5fcb7d11fd93f533542337ca038
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: save
           pionc: ${{ env.PIONC }}
@@ -329,7 +329,7 @@ jobs:
       - name: Fetch prebuilt Pion toolchain
         id: fetch
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@b0c6c09c006da5fcb7d11fd93f533542337ca038
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -399,7 +399,7 @@ jobs:
 
       - name: Restore Pion CAS
         id: pion-cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@b0c6c09c006da5fcb7d11fd93f533542337ca038
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
@@ -460,7 +460,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@b0c6c09c006da5fcb7d11fd93f533542337ca038
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: save
           pionc: ${{ env.PIONC }}

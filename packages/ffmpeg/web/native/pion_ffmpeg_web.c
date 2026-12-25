@@ -327,17 +327,17 @@ static int drain_video(job_t *j) {
 }
 
 static int drain_audio(job_t *j) {
-    while (!j->preview && j->r->audio.index >= 0) {
+    while (!j->preview && j->r->audio[0].index >= 0) {
         AVFrame *f = j->r->frame;
         int rc = chain_pull(&j->audio, f);
         if (rc <= 0) {
             return rc == AVERROR_EOF ? 0 : rc;
         }
-        int put = av_audio_fifo_write(j->w->fifo, (void **)f->extended_data, f->nb_samples);
+        int put = av_audio_fifo_write(j->w->audio[0].fifo, (void **)f->extended_data, f->nb_samples);
         rc = put < 0 ? put : put < f->nb_samples ? AVERROR(ENOMEM) : 0;
         av_frame_unref(f);
         if (rc >= 0) {
-            rc = drain_fifo(j->w, 0);
+            rc = drain_fifo(j->w, &j->w->audio[0], 0);
         }
         if (rc < 0) {
             return rc;
@@ -492,7 +492,7 @@ static int feed_audio(job_t *j, AVFrame *f) {
     f->time_base = US;
     int rc = 0;
     if (j->audio.graph == NULL) {
-        const AVCodecContext *c = j->w->audio.ctx;
+        const AVCodecContext *c = j->w->audio[0].ctx;
         char layout[128];
         char end[256];
         if (j->preview) {
@@ -665,7 +665,7 @@ static int take_frames(job_t *j, decoder_t *d) {
         int64_t pts = 0;
         int64_t dur = 0;
         frame_times(r, d, &pts, &dur);
-        rc = d == &r->audio ? push_audio(j, r->frame, pts, dur) : push_video(j, r->frame, pts, dur);
+        rc = d == &r->audio[0] ? push_audio(j, r->frame, pts, dur) : push_video(j, r->frame, pts, dur);
         av_frame_unref(r->frame);
         if (rc < 0) {
             return rc;
@@ -701,9 +701,9 @@ static int enter_part(job_t *j) {
     j->begun = 0;
     j->undated = 0;
     j->video_over = j->video_index < 0;
-    j->audio_over = r->audio.index < 0;
+    j->audio_over = r->audio[0].index < 0;
     r->video.next_us = j->start_us;
-    r->audio.next_us = j->start_us;
+    r->audio[0].next_us = j->start_us;
     swr_free(&j->to_first); // it may hold a rest of what was before
     if (!j->moved_on && j->start_us == 0) {
         return 0;
@@ -719,7 +719,7 @@ static int enter_part(job_t *j) {
 
 // The last frames of the decoders, when a part has ended.
 static int end_part(job_t *j) {
-    decoder_t *all[2] = {&j->r->video, &j->r->audio};
+    decoder_t *all[2] = {&j->r->video, &j->r->audio[0]};
     int rc = 0;
     for (int i = 0; i < 2 && rc >= 0; i++) {
         if (all[i]->index >= 0) {
@@ -791,7 +791,7 @@ static int job_step(job_t *j, int64_t *info) {
     AVPacket *p = r->pkt;
     AVRational tb = r->fmt->streams[p->stream_index]->time_base;
     int64_t ts = p->dts != AV_NOPTS_VALUE ? p->dts : p->pts; // no picture is shown before it is decoded
-    int64_t end_us = p->stream_index == r->audio.index ? j->sound_end_us : j->end_us;
+    int64_t end_us = p->stream_index == r->audio[0].index ? j->sound_end_us : j->end_us;
     int past = ts != AV_NOPTS_VALUE && near_us(ts, tb) - r->start_us >= end_us;
     if (p->stream_index == j->video_index && !j->video_over) {
         if (past && p->dts == AV_NOPTS_VALUE && j->undated < MOST_AHEAD) {
@@ -824,9 +824,9 @@ static int job_step(job_t *j, int64_t *info) {
             avcodec_flush_buffers(r->video.ctx);
         }
         rc = send(j, &r->video, p);
-    } else if (p->stream_index == r->audio.index && !j->audio_over) {
+    } else if (p->stream_index == r->audio[0].index && !j->audio_over) {
         j->audio_over = past;
-        rc = past ? 0 : send(j, &r->audio, p);
+        rc = past ? 0 : send(j, &r->audio[0], p);
     }
     return rc < 0 ? rc : PION_FFMPEG_JOB_MORE;
 }
@@ -867,7 +867,11 @@ static int32_t start_outside(writer_t *w, const char *url, const int64_t *cfg, c
     par->color_trc = AVCOL_TRC_BT709; // the same curve as that of SMPTE 170M
     st->avg_frame_rate = (AVRational){(int)cfg[PION_FFMPEG_WCFG_FPS_NUM], (int)cfg[PION_FFMPEG_WCFG_FPS_DEN]};
     st->time_base = av_inv_q(st->avg_frame_rate);
-    int32_t status = cfg[PION_FFMPEG_WCFG_AUDIO] != 0 ? open_audio(w, cfg, "aac", "") : 0;
+    int32_t status = 0;
+    if (cfg[PION_FFMPEG_WCFG_TRACKS] != 0) {
+        w->n_audio = 1;
+        status = open_audio(w, &w->audio[0], cfg + PION_FFMPEG_WCFG_CELLS, (int)cfg[PION_FFMPEG_WCFG_THREADS], "aac", "");
+    }
     if (status != 0) {
         return status;
     }
@@ -924,9 +928,9 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
             }
         }
     }
-    int has_audio = st == 0 && j->r->audio.index >= 0;
+    int has_audio = st == 0 && j->r->audio[0].index >= 0;
     if (st == 0) {
-        int64_t wcfg[PION_FFMPEG_WCFG_CELLS] = {0};
+        int64_t wcfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0};
         if (j->video_index >= 0) {
             wcfg[PION_FFMPEG_WCFG_VIDEO] = 1;
             wcfg[PION_FFMPEG_WCFG_WIDTH] = cfg[PION_FFMPEG_JCFG_WIDTH];
@@ -936,11 +940,12 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
             wcfg[PION_FFMPEG_WCFG_VBITRATE] = cfg[PION_FFMPEG_JCFG_VBITRATE];
         }
         if (has_audio) {
-            const AVCodecContext *a = j->r->audio.ctx;
-            wcfg[PION_FFMPEG_WCFG_AUDIO] = 1;
-            wcfg[PION_FFMPEG_WCFG_RATE] = a->sample_rate;
-            wcfg[PION_FFMPEG_WCFG_CHANNELS] = a->ch_layout.nb_channels > 2 ? 2 : a->ch_layout.nb_channels;
-            wcfg[PION_FFMPEG_WCFG_ABITRATE] = cfg[PION_FFMPEG_JCFG_ABITRATE];
+            const AVCodecContext *a = j->r->audio[0].ctx;
+            int64_t *track = wcfg + PION_FFMPEG_WCFG_CELLS;
+            wcfg[PION_FFMPEG_WCFG_TRACKS] = 1;
+            track[PION_FFMPEG_ACFG_RATE] = a->sample_rate;
+            track[PION_FFMPEG_ACFG_CHANNELS] = a->ch_layout.nb_channels > 2 ? 2 : a->ch_layout.nb_channels;
+            track[PION_FFMPEG_ACFG_BITRATE] = cfg[PION_FFMPEG_JCFG_ABITRATE];
         }
         wcfg[PION_FFMPEG_WCFG_THREADS] = cfg[PION_FFMPEG_JCFG_THREADS];
         st = check_writer_cfg(wcfg);
@@ -957,8 +962,7 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
             st = start_outside(j->w, out_url, wcfg, j->r->fmt->streams[j->video_index]->codecpar);
             j->out_video = st == 0 ? j->w->fmt->streams[0] : NULL;
         } else if (st == 0) {
-            const char *const names[6] = {"mp4", "mpeg4", "yuv420p", "aac", "", ""};
-            st = writer_start(j->w, out_url, names, wcfg);
+            st = writer_start(j->w, out_url, "mp4\0\0mpeg4\0yuv420p\0\0aac\0", wcfg);
         }
     }
     if (st == 0) {
@@ -1064,7 +1068,7 @@ static int32_t leave(pion_ffmpeg_slot_t *s, int rc) {
 int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_len, const int64_t *parts,
                                     int32_t n_parts, int32_t near_ok) {
     ENTER_JOB(j)
-    if (!j->preview || j->r->audio.index >= 0) {
+    if (!j->preview || j->r->audio[0].index >= 0) {
         return leave(s, PION_FFMPEG_E_BAD_ARG);
     }
     int32_t st = set_work(j, texts, texts_len, 1, parts, n_parts);
@@ -1318,8 +1322,8 @@ int64_t pion_ffmpeg_web_job_position(int64_t h) {
     }
     const job_t *j = s->obj;
     int64_t us = j->position_us;
-    if (j->video_index < 0 && j->w->audio.ctx != NULL) {
-        us = av_rescale_q(j->w->audio.next_pts, j->w->audio.ctx->time_base, US);
+    if (j->video_index < 0 && j->w->audio[0].ctx != NULL) {
+        us = av_rescale_q(j->w->audio[0].next_pts, j->w->audio[0].ctx->time_base, US);
     }
     release(s);
     return us;
@@ -1332,10 +1336,10 @@ int32_t pion_ffmpeg_web_job_finish(int64_t h) {
         return leave(s, PION_FFMPEG_E_BAD_ARG); // something is still to be read, pushed or pulled
     }
     int rc = w->video.ctx != NULL ? encode(w, &w->video, NULL) : 0;
-    if (rc >= 0 && w->audio.ctx != NULL) {
-        rc = drain_fifo(w, 1);
+    if (rc >= 0 && w->audio[0].ctx != NULL) {
+        rc = drain_fifo(w, &w->audio[0], 1);
         if (rc >= 0) {
-            rc = encode(w, &w->audio, NULL);
+            rc = encode(w, &w->audio[0], NULL);
         }
     }
     if (rc >= 0) {
@@ -1391,13 +1395,13 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t h, uint8_t **out, int64_t *info) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     *out = NULL;
-    memset(info, 0, 8 * sizeof(*info));
+    memset(info, 0, 9 * sizeof(*info));
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     reader_t *r = s->obj;
-    decoder_t *d = &r->audio;
+    decoder_t *d = &r->audio[0];
     int64_t n = d->index < 0 ? PION_FFMPEG_E_NO_STREAM : 0;
     while (n == 0) {
         n = poll_decoder(r, d, out, info);

@@ -131,7 +131,7 @@ class Ffmpeg {
     const o = { video: true, audio: true, width: 0, height: 0, sampleRate: 0, channels: 0, threads: 1, ...options };
     const file = this.files.add(inputFile(blob));
     try {
-      const cfg = [o.video, o.audio, o.width, o.height, o.sampleRate, o.channels, o.threads, 0].map(Number); // as stored: edit.js turns
+      const cfg = [o.video, o.audio, o.width, o.height, o.sampleRate, o.channels, o.threads, 0, 0].map(Number); // as stored: edit.js turns; the best streams
       const h = this.withBytes(encode(file.path), (p, n) =>
         this.withNumbers(cfg, (c) => this.check(this.core._pion_ffmpeg_reader_open(p, n, c), [file])));
       return new Reader(this, h, file);

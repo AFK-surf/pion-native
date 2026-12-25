@@ -57,7 +57,7 @@ static void opens(void) {
     int64_t got[] = {
         pion_ffmpeg_reader_open(TEXT(missing), reader),
         pion_ffmpeg_reader_open_bytes((const uint8_t *)missing, sizeof(missing), reader),
-        pion_ffmpeg_writer_open(TEXT(missing), "\0\0\0\0\0", 6, writer),
+        pion_ffmpeg_writer_open(TEXT(missing), "\0\0\0\0", 5, writer),
         pion_ffmpeg_keyframes(TEXT(missing), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, &keys),
         pion_ffmpeg_filter_open("null\0in", 8, filter),
         pion_ffmpeg_remux_open(TEXT(missing), "", 0, PION_FFMPEG_COPY_ALL, NULL, 0, 0),

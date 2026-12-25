@@ -28,6 +28,7 @@
 #include <libavformat/avformat.h>
 #include <libavutil/audio_fifo.h>
 #include <libavutil/avstring.h>
+#include <libavutil/bprint.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/display.h>
 #include <libavutil/hwcontext.h>
@@ -579,6 +580,12 @@ typedef struct decoder {
     int done;  // every frame was given
     AVCodecContext *ctx;
     int64_t next_us; // where the next frame starts if it does not say
+
+    // Of sound: into the caller's samples.
+    SwrContext *swr;
+    AVChannelLayout swr_in;
+    enum AVSampleFormat swr_format;
+    int swr_rate, out_rate, out_channels;
 } decoder_t;
 
 // How a picture as it is stored becomes one as it is shown: rows become columns first, then it is mirrored.
@@ -595,7 +602,8 @@ typedef struct reader {
     AVPacket *pkt;
     AVFrame *frame;
     decoder_t video;
-    decoder_t audio;
+    decoder_t audio[PION_FFMPEG_MAX_TRACKS]; // the first is -1 when no sound is decoded
+    int n_audio;
     int eof;          // the demuxer ended and the decoders were told
     int64_t start_us; // the container's start time: 0 in the caller's time
     int64_t skip_us;  // after a seek, frames that end by then are dropped; UNKNOWN = none
@@ -607,11 +615,6 @@ typedef struct reader {
     enum AVPixelFormat sws_format;
     enum AVColorSpace sws_matrix;
     turn_t turn; // of the pictures that come out of `sws`
-
-    SwrContext *swr;
-    AVChannelLayout swr_in;
-    enum AVSampleFormat swr_format;
-    int swr_rate, out_rate, out_channels;
 } reader_t;
 
 static int mem_read(void *opaque, uint8_t *buf, int size) {
@@ -650,7 +653,11 @@ static void reader_free(reader_t *r) {
         return;
     }
     avcodec_free_context(&r->video.ctx);
-    avcodec_free_context(&r->audio.ctx);
+    for (int i = 0; i < r->n_audio; i++) {
+        avcodec_free_context(&r->audio[i].ctx);
+        swr_free(&r->audio[i].swr);
+        av_channel_layout_uninit(&r->audio[i].swr_in);
+    }
     avformat_close_input(&r->fmt);
     if (r->io != NULL) {
         av_freep(&r->io->buffer);
@@ -660,23 +667,28 @@ static void reader_free(reader_t *r) {
     av_packet_free(&r->pkt);
     av_frame_free(&r->frame);
     sws_freeContext(r->sws);
-    swr_free(&r->swr);
-    av_channel_layout_uninit(&r->swr_in);
     free(r);
 }
 
-// Selects the best stream of `type` and opens its decoder. A stream that is not there is no error.
-static int32_t open_decoder(reader_t *r, enum AVMediaType type, decoder_t *d) {
-    int index = av_find_best_stream(r->fmt, type, -1, -1, NULL, 0);
-    if (index == AVERROR_STREAM_NOT_FOUND) {
-        return 0;
+// Opens the decoder of stream `wanted`, or with -1 of the best one of `type`. That there is no best one is no
+// error, but a wanted one has to be there.
+static int32_t open_decoder(reader_t *r, enum AVMediaType type, int64_t wanted, decoder_t *d) {
+    int index = (int)wanted;
+    if (wanted >= r->fmt->nb_streams || (wanted >= 0 && r->fmt->streams[wanted]->codecpar->codec_type != type)) {
+        return PION_FFMPEG_E_NO_STREAM;
     }
-    if (index < 0) {
-        return status_of(index);
+    if (wanted < 0) {
+        index = av_find_best_stream(r->fmt, type, -1, -1, NULL, 0);
+        if (index == AVERROR_STREAM_NOT_FOUND) {
+            return 0;
+        }
+        if (index < 0) {
+            return status_of(index);
+        }
     }
     AVStream *st = r->fmt->streams[index];
     if ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
-        return 0; // a cover, chosen only when there is no real video
+        return wanted < 0 ? 0 : PION_FFMPEG_E_NO_STREAM; // a cover, the best only when there is no real video
     }
     const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
     if (codec == NULL) {
@@ -701,6 +713,19 @@ static int32_t open_decoder(reader_t *r, enum AVMediaType type, decoder_t *d) {
     return 0;
 }
 
+// What decodes stream `index`; NULL = nothing does.
+static decoder_t *decoder_of(reader_t *r, int index) {
+    if (index == r->video.index) {
+        return &r->video;
+    }
+    for (int i = 0; i < r->n_audio; i++) {
+        if (index == r->audio[i].index) {
+            return &r->audio[i];
+        }
+    }
+    return NULL;
+}
+
 static int32_t check_reader_cfg(const int64_t *cfg) {
     if (cfg == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -709,8 +734,23 @@ static int32_t check_reader_cfg(const int64_t *cfg) {
     int64_t h = cfg[PION_FFMPEG_RCFG_HEIGHT];
     if (w < 0 || h < 0 || cfg[PION_FFMPEG_RCFG_RATE] < 0 || cfg[PION_FFMPEG_RCFG_CHANNELS] < 0 ||
         cfg[PION_FFMPEG_RCFG_RATE] > PION_FFMPEG_MAX_RATE || cfg[PION_FFMPEG_RCFG_CHANNELS] > PION_FFMPEG_MAX_CHANNELS ||
-        cfg[PION_FFMPEG_RCFG_THREADS] < 0 || cfg[PION_FFMPEG_RCFG_THREADS] > 1024) {
+        cfg[PION_FFMPEG_RCFG_THREADS] < 0 || cfg[PION_FFMPEG_RCFG_THREADS] > 1024 ||
+        cfg[PION_FFMPEG_RCFG_VIDEO] < 0 || cfg[PION_FFMPEG_RCFG_AUDIO] < 0 || cfg[PION_FFMPEG_RCFG_TRACKS] < 0) {
         return PION_FFMPEG_E_BAD_ARG;
+    }
+    const int64_t *track = cfg + PION_FFMPEG_RCFG_CELLS;
+    if (cfg[PION_FFMPEG_RCFG_TRACKS] > PION_FFMPEG_MAX_TRACKS) {
+        return PION_FFMPEG_E_LIMIT;
+    }
+    for (int64_t i = 0; i < cfg[PION_FFMPEG_RCFG_TRACKS]; i++) {
+        for (int64_t k = 0; k < i; k++) {
+            if (track[k] == track[i]) {
+                return PION_FFMPEG_E_BAD_ARG;
+            }
+        }
+        if (track[i] < 0) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
     }
     if (!size_ok(w == 0 ? 1 : w, h == 0 ? 1 : h)) {
         return PION_FFMPEG_E_LIMIT;
@@ -721,7 +761,7 @@ static int32_t check_reader_cfg(const int64_t *cfg) {
 // Opens `url`, or `r->mem` when it is NULL.
 static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     r->video.index = -1;
-    r->audio.index = -1;
+    r->audio[0].index = -1;
     r->skip_us = PION_FFMPEG_UNKNOWN;
     r->want_w = (int)cfg[PION_FFMPEG_RCFG_WIDTH];
     r->want_h = (int)cfg[PION_FFMPEG_RCFG_HEIGHT];
@@ -767,20 +807,22 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
 
     int want_video = cfg[PION_FFMPEG_RCFG_VIDEO] != 0;
     int want_audio = cfg[PION_FFMPEG_RCFG_AUDIO] != 0;
-    int32_t st = want_video ? open_decoder(r, AVMEDIA_TYPE_VIDEO, &r->video) : 0;
-    if (st == 0 && want_audio) {
-        st = open_decoder(r, AVMEDIA_TYPE_AUDIO, &r->audio);
+    int32_t st = want_video ? open_decoder(r, AVMEDIA_TYPE_VIDEO, cfg[PION_FFMPEG_RCFG_VIDEO] - 2, &r->video) : 0;
+    int tracks = !want_audio ? 0 : FFMAX((int)cfg[PION_FFMPEG_RCFG_TRACKS], 1);
+    for (int i = 0; i < tracks && st == 0; i++) {
+        int64_t wanted = cfg[PION_FFMPEG_RCFG_TRACKS] == 0 ? -1 : cfg[PION_FFMPEG_RCFG_CELLS + i];
+        r->audio[i].index = -1;
+        r->n_audio = i + 1;
+        st = open_decoder(r, AVMEDIA_TYPE_AUDIO, wanted, &r->audio[i]);
     }
     if (st != 0) {
         return st;
     }
-    if ((want_video || want_audio) && r->video.index < 0 && r->audio.index < 0) {
+    if ((want_video || want_audio) && r->video.index < 0 && r->audio[0].index < 0) {
         return PION_FFMPEG_E_NO_STREAM;
     }
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
-        if ((int)i != r->video.index && (int)i != r->audio.index) {
-            r->fmt->streams[i]->discard = AVDISCARD_ALL;
-        }
+        r->fmt->streams[i]->discard = decoder_of(r, (int)i) == NULL ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
     }
     return 0;
 }
@@ -861,7 +903,7 @@ int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format) {
     info[0] = r->fmt->duration > 0 ? r->fmt->duration : PION_FFMPEG_UNKNOWN;
     info[1] = r->fmt->bit_rate > 0 ? r->fmt->bit_rate : 0;
     info[2] = r->video.index;
-    info[3] = r->audio.index;
+    info[3] = r->audio[0].index;
     av_strlcpy(format, r->fmt->iformat->name, PION_FFMPEG_NAME_CAP);
     int32_t n = (int32_t)r->fmt->nb_streams;
     release(s);
@@ -1001,6 +1043,54 @@ int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char 
     return 0;
 }
 
+// `text` with its NUL; what is no UTF-8 becomes U+FFFD, since files hold anything.
+static void put_text(AVBPrint *to, const char *text) {
+    const uint8_t *p = (const uint8_t *)text, *end = p + strlen(text);
+    while (p < end) {
+        const uint8_t *from = p;
+        int32_t code = 0;
+        if (av_utf8_decode(&code, &p, end, AV_UTF8_FLAG_ACCEPT_NON_CHARACTERS) < 0) {
+            av_bprintf(to, "\xEF\xBF\xBD");
+        } else {
+            av_bprint_append_data(to, (const char *)from, (unsigned)(p - from));
+        }
+    }
+    av_bprint_append_data(to, "", 1);
+}
+
+int64_t pion_ffmpeg_reader_tags(int64_t h, int32_t index, uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const reader_t *r = s->obj;
+    int64_t n = PION_FFMPEG_E_BAD_ARG;
+    if (index >= -1 && (index < 0 || (unsigned)index < r->fmt->nb_streams)) {
+        const AVDictionary *tags = index < 0 ? r->fmt->metadata : r->fmt->streams[index]->metadata;
+        const AVDictionaryEntry *tag = NULL;
+        AVBPrint text;
+        av_bprint_init(&text, 0, INT32_MAX);
+        while ((tag = av_dict_get(tags, "", tag, AV_DICT_IGNORE_SUFFIX)) != NULL) {
+            put_text(&text, tag->key);
+            put_text(&text, tag->value);
+        }
+        n = text.len;
+        *out = av_bprint_is_complete(&text) ? malloc((size_t)n + 1) : NULL;
+        if (*out == NULL) {
+            n = PION_FFMPEG_E_NOMEM;
+        } else {
+            memcpy(*out, text.str, (size_t)n);
+        }
+        av_bprint_finalize(&text, NULL);
+    }
+    release(s);
+    return n;
+}
+
 // Start and duration (0 = unknown) of the decoded frame, in the caller's microseconds.
 static void frame_times(reader_t *r, decoder_t *d, int64_t *pts, int64_t *dur) {
     AVStream *st = r->fmt->streams[d->index];
@@ -1009,7 +1099,7 @@ static void frame_times(reader_t *r, decoder_t *d, int64_t *pts, int64_t *dur) {
     if (f->best_effort_timestamp != AV_NOPTS_VALUE) {
         *pts = clamp_us(near_us(f->best_effort_timestamp, st->time_base) - r->start_us);
     }
-    if (d == &r->audio) {
+    if (d != &r->video) {
         *dur = f->sample_rate > 0 ? av_rescale(f->nb_samples, 1000000, f->sample_rate) : 0;
     } else {
         int64_t ticks = *frame_ticks(r->frame);
@@ -1132,7 +1222,7 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
 }
 
 // Converts `f` (NULL: what the resampler still holds). 0 = nothing came out yet.
-static int64_t give_audio(reader_t *r, const AVFrame *f, int64_t pts, uint8_t **out, int64_t *info) {
+static int64_t give_audio(const reader_t *r, decoder_t *d, const AVFrame *f, int64_t pts, uint8_t **out, int64_t *info) {
     if (f != NULL) {
         AVChannelLayout in = {0};
         int rc = 0;
@@ -1144,41 +1234,41 @@ static int64_t give_audio(reader_t *r, const AVFrame *f, int64_t pts, uint8_t **
         if (rc >= 0 && (in.nb_channels <= 0 || in.nb_channels > PION_FFMPEG_MAX_CHANNELS || f->sample_rate <= 0)) {
             rc = PION_FFMPEG_E_LIMIT;
         }
-        if (rc >= 0 && (r->swr == NULL || r->swr_rate != f->sample_rate || r->swr_format != f->format ||
-                        av_channel_layout_compare(&in, &r->swr_in) != 0)) {
+        if (rc >= 0 && (d->swr == NULL || d->swr_rate != f->sample_rate || d->swr_format != f->format ||
+                        av_channel_layout_compare(&in, &d->swr_in) != 0)) {
             AVChannelLayout to = {0};
-            r->out_rate = r->want_rate != 0 ? r->want_rate : f->sample_rate;
-            r->out_channels = r->want_channels != 0 ? r->want_channels : in.nb_channels;
-            if (r->out_channels == in.nb_channels) {
+            d->out_rate = r->want_rate != 0 ? r->want_rate : f->sample_rate;
+            d->out_channels = r->want_channels != 0 ? r->want_channels : in.nb_channels;
+            if (d->out_channels == in.nb_channels) {
                 rc = av_channel_layout_copy(&to, &in);
             } else {
-                av_channel_layout_default(&to, r->out_channels);
+                av_channel_layout_default(&to, d->out_channels);
             }
             if (rc >= 0) {
-                rc = new_swr(&r->swr, &to, AV_SAMPLE_FMT_S16, r->out_rate, &in, f->format, f->sample_rate);
+                rc = new_swr(&d->swr, &to, AV_SAMPLE_FMT_S16, d->out_rate, &in, f->format, f->sample_rate);
             }
             av_channel_layout_uninit(&to);
-            av_channel_layout_uninit(&r->swr_in);
+            av_channel_layout_uninit(&d->swr_in);
             if (rc >= 0) {
-                rc = av_channel_layout_copy(&r->swr_in, &in);
+                rc = av_channel_layout_copy(&d->swr_in, &in);
             }
-            r->swr_format = f->format;
-            r->swr_rate = f->sample_rate;
+            d->swr_format = f->format;
+            d->swr_rate = f->sample_rate;
         }
         av_channel_layout_uninit(&in);
         if (rc < 0) {
             return status_of(rc);
         }
     }
-    if (r->swr == NULL) {
+    if (d->swr == NULL) {
         return 0;
     }
-    pts -= swr_get_delay(r->swr, 1000000);
-    int cap = swr_get_out_samples(r->swr, f == NULL ? 0 : f->nb_samples);
+    pts -= swr_get_delay(d->swr, 1000000);
+    int cap = swr_get_out_samples(d->swr, f == NULL ? 0 : f->nb_samples);
     if (cap <= 0) {
         return status_of(cap);
     }
-    int64_t width = (int64_t)r->out_channels * 2;
+    int64_t width = (int64_t)d->out_channels * 2;
     if (cap * width > INT32_MAX) {
         return PION_FFMPEG_E_LIMIT;
     }
@@ -1186,7 +1276,7 @@ static int64_t give_audio(reader_t *r, const AVFrame *f, int64_t pts, uint8_t **
     if (pcm == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    int n = swr_convert(r->swr, &pcm, cap, f == NULL ? NULL : (const uint8_t **)f->extended_data,
+    int n = swr_convert(d->swr, &pcm, cap, f == NULL ? NULL : (const uint8_t **)f->extended_data,
                         f == NULL ? 0 : f->nb_samples);
     if (n <= 0) {
         free(pcm);
@@ -1195,9 +1285,9 @@ static int64_t give_audio(reader_t *r, const AVFrame *f, int64_t pts, uint8_t **
     *out = pcm;
     info[0] = PION_FFMPEG_KIND_AUDIO;
     info[1] = pts;
-    info[2] = av_rescale(n, 1000000, r->out_rate);
-    info[5] = r->out_rate;
-    info[6] = r->out_channels;
+    info[2] = av_rescale(n, 1000000, d->out_rate);
+    info[5] = d->out_rate;
+    info[6] = d->out_channels;
     info[7] = n;
     return n * width;
 }
@@ -1211,7 +1301,8 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         }
         if (rc == AVERROR_EOF) {
             d->done = 1;
-            return d == &r->audio ? give_audio(r, NULL, d->next_us, out, info) : 0;
+            info[8] = d->index;
+            return d != &r->video ? give_audio(r, d, NULL, d->next_us, out, info) : 0;
         }
         if (rc < 0) {
             return status_of(rc);
@@ -1221,7 +1312,8 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         int64_t n = 0;
         frame_times(r, d, &pts, &dur);
         if (r->skip_us == PION_FFMPEG_UNKNOWN || pts >= r->skip_us || pts + dur > r->skip_us) {
-            n = d == &r->audio ? give_audio(r, r->frame, pts, out, info) : give_video(r, pts, dur, out, info);
+            info[8] = d->index;
+            n = d != &r->video ? give_audio(r, d, r->frame, pts, out, info) : give_video(r, pts, dur, out, info);
         }
         av_frame_unref(r->frame);
         if (n != 0) {
@@ -1232,40 +1324,39 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
 }
 
 static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
-    if (r->video.index < 0 && r->audio.index < 0) {
+    if (r->video.index < 0 && r->audio[0].index < 0) {
         return PION_FFMPEG_E_NO_STREAM;
     }
     for (;;) {
         int64_t n = poll_decoder(r, &r->video, out, info);
-        if (n == 0) {
-            n = poll_decoder(r, &r->audio, out, info);
+        int over = r->video.index < 0 || r->video.done;
+        for (int i = 0; i < r->n_audio && n == 0; i++) {
+            n = poll_decoder(r, &r->audio[i], out, info);
+            over = over && (r->audio[i].index < 0 || r->audio[i].done);
         }
         if (n != 0) {
             return n;
         }
         if (r->eof) {
             // Told to drain, a decoder only ever has a frame or its end.
-            return (r->video.index < 0 || r->video.done) && (r->audio.index < 0 || r->audio.done) ? 0 : AVERROR_BUG;
+            return over ? 0 : AVERROR_BUG;
         }
         int rc = av_read_frame(r->fmt, r->pkt);
         if (rc == AVERROR_EOF) {
             r->eof = 1;
-            if (r->video.index >= 0) {
-                avcodec_send_packet(r->video.ctx, NULL);
-            }
-            if (r->audio.index >= 0) {
-                avcodec_send_packet(r->audio.ctx, NULL);
+            for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+                decoder_t *d = decoder_of(r, (int)i);
+                if (d != NULL) {
+                    avcodec_send_packet(d->ctx, NULL);
+                }
             }
             continue;
         }
         if (rc < 0) {
             return status_of(rc);
         }
-        if (r->pkt->stream_index == r->video.index) {
-            rc = avcodec_send_packet(r->video.ctx, r->pkt);
-        } else if (r->pkt->stream_index == r->audio.index) {
-            rc = avcodec_send_packet(r->audio.ctx, r->pkt);
-        }
+        decoder_t *d = decoder_of(r, r->pkt->stream_index);
+        rc = d == NULL ? 0 : avcodec_send_packet(d->ctx, r->pkt);
         av_packet_unref(r->pkt);
         if (rc < 0) {
             return status_of(rc);
@@ -1278,7 +1369,7 @@ int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     *out = NULL;
-    memset(info, 0, 8 * sizeof(*info));
+    memset(info, 0, 9 * sizeof(*info));
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
@@ -1346,15 +1437,15 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
     }
     reader_t *r = s->obj;
     int rc = go_to(r, pos_us + r->start_us);
-    decoder_t *all[2] = {&r->video, &r->audio};
-    for (int i = 0; i < 2; i++) {
-        if (all[i]->index >= 0) {
-            avcodec_flush_buffers(all[i]->ctx);
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        decoder_t *d = decoder_of(r, (int)i);
+        if (d != NULL) {
+            avcodec_flush_buffers(d->ctx);
+            swr_free(&d->swr); // drops the samples it holds
+            d->done = 0;
+            d->next_us = pos_us;
         }
-        all[i]->done = 0;
-        all[i]->next_us = pos_us;
     }
-    swr_free(&r->swr); // drops the samples it holds
     r->eof = 0;
     r->skip_us = pos_us;
     release(s);
@@ -1370,42 +1461,50 @@ typedef struct encoder {
     AVStream *st;
     AVFrame *frame;
     int64_t next_pts; // in ctx->time_base
+
+    // Of sound: from the caller's samples.
+    SwrContext *swr;
+    AVAudioFifo *fifo;
+    uint8_t **conv; // resampled samples, `conv_cap` per channel
+    int conv_cap;
+    int in_rate, in_channels;
 } encoder_t;
 
 typedef struct writer {
     AVFormatContext *fmt;
     AVPacket *pkt;
     encoder_t video;
-    encoder_t audio;
+    encoder_t audio[PION_FFMPEG_MAX_TRACKS];
+    int n_audio;
     AVFrame *surface; // the picture in the device's memory, for encoders that take no other
     struct SwsContext *sws;
-    SwrContext *swr;
-    AVAudioFifo *fifo;
-    uint8_t **conv; // resampled samples, `conv_cap` per channel
-    int conv_cap;
-    int in_rate, in_channels;
     int over; // finished or failed: nothing more can be written
 } writer_t;
+
+static void encoder_free(encoder_t *e) {
+    avcodec_free_context(&e->ctx);
+    av_frame_free(&e->frame);
+    swr_free(&e->swr);
+    if (e->fifo != NULL) {
+        av_audio_fifo_free(e->fifo);
+    }
+    if (e->conv != NULL) {
+        av_freep(&e->conv[0]);
+        av_freep(&e->conv);
+    }
+}
 
 static void writer_free(writer_t *w) {
     if (w == NULL) {
         return;
     }
-    avcodec_free_context(&w->video.ctx);
-    avcodec_free_context(&w->audio.ctx);
-    av_frame_free(&w->video.frame);
-    av_frame_free(&w->audio.frame);
+    encoder_free(&w->video);
+    for (int i = 0; i < w->n_audio; i++) {
+        encoder_free(&w->audio[i]);
+    }
     av_frame_free(&w->surface);
     av_packet_free(&w->pkt);
     sws_freeContext(w->sws);
-    swr_free(&w->swr);
-    if (w->fifo != NULL) {
-        av_audio_fifo_free(w->fifo);
-    }
-    if (w->conv != NULL) {
-        av_freep(&w->conv[0]);
-        av_freep(&w->conv);
-    }
     if (w->fmt != NULL) {
         if ((w->fmt->oformat->flags & AVFMT_NOFILE) == 0) {
             avio_closep(&w->fmt->pb);
@@ -1704,42 +1803,47 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     return 0;
 }
 
-static int32_t open_audio(writer_t *w, const int64_t *cfg, const char *name, const char *options) {
+// `cfg`: the ACFG cells of the track.
+static int32_t open_audio(writer_t *w, encoder_t *e, const int64_t *cfg, int threads, const char *name,
+                          const char *options) {
     const AVCodec *codec = NULL;
-    encoder_t *e = &w->audio;
     int32_t st = new_encoder(w, e, AVMEDIA_TYPE_AUDIO, name, w->fmt->oformat->audio_codec, &codec);
     if (st != 0) {
         return st;
     }
     AVCodecContext *c = e->ctx;
-    w->in_rate = (int)cfg[PION_FFMPEG_WCFG_RATE];
-    w->in_channels = (int)cfg[PION_FFMPEG_WCFG_CHANNELS];
-    c->sample_rate = pick_rate(c, codec, w->in_rate);
+    e->in_rate = (int)cfg[PION_FFMPEG_ACFG_RATE];
+    e->in_channels = (int)cfg[PION_FFMPEG_ACFG_CHANNELS];
+    c->sample_rate = pick_rate(c, codec, e->in_rate);
     c->sample_fmt = pick_sample_format(c, codec);
     c->time_base = (AVRational){1, c->sample_rate};
-    c->thread_count = (int)cfg[PION_FFMPEG_WCFG_THREADS];
-    av_channel_layout_default(&c->ch_layout, w->in_channels);
-    if (cfg[PION_FFMPEG_WCFG_ABITRATE] > 0) {
-        c->bit_rate = cfg[PION_FFMPEG_WCFG_ABITRATE];
+    c->thread_count = threads;
+    av_channel_layout_default(&c->ch_layout, e->in_channels);
+    if (cfg[PION_FFMPEG_ACFG_BITRATE] > 0) {
+        c->bit_rate = cfg[PION_FFMPEG_ACFG_BITRATE];
     }
     st = open_encoder(e, codec, options);
     c = e->ctx;
     if (st != 0) {
         return st;
     }
-    int rc = new_swr(&w->swr, &c->ch_layout, c->sample_fmt, c->sample_rate, &c->ch_layout, AV_SAMPLE_FMT_S16,
-                     w->in_rate);
+    int rc = new_swr(&e->swr, &c->ch_layout, c->sample_fmt, c->sample_rate, &c->ch_layout, AV_SAMPLE_FMT_S16,
+                     e->in_rate);
     if (rc < 0) {
         return status_of(rc);
     }
-    w->fifo = av_audio_fifo_alloc(c->sample_fmt, w->in_channels, 1024);
-    return w->fifo == NULL ? PION_FFMPEG_E_NOMEM : 0;
+    e->fifo = av_audio_fifo_alloc(c->sample_fmt, e->in_channels, 1024);
+    return e->fifo == NULL ? PION_FFMPEG_E_NOMEM : 0;
 }
 
 static int32_t check_writer_cfg(const int64_t *cfg) {
     if (cfg == NULL || cfg[PION_FFMPEG_WCFG_THREADS] < 0 || cfg[PION_FFMPEG_WCFG_THREADS] > 1024 ||
-        (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_AUDIO] == 0)) {
+        cfg[PION_FFMPEG_WCFG_TRACKS] < 0 || (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_TRACKS] == 0) ||
+        cfg[PION_FFMPEG_WCFG_VTAGS] < 0) {
         return PION_FFMPEG_E_BAD_ARG;
+    }
+    if (cfg[PION_FFMPEG_WCFG_TRACKS] > PION_FFMPEG_MAX_TRACKS || cfg[PION_FFMPEG_WCFG_VTAGS] > PION_FFMPEG_MAX_TAGS) {
+        return PION_FFMPEG_E_LIMIT;
     }
     if (cfg[PION_FFMPEG_WCFG_VIDEO] != 0) {
         int64_t num = cfg[PION_FFMPEG_WCFG_FPS_NUM];
@@ -1752,32 +1856,103 @@ static int32_t check_writer_cfg(const int64_t *cfg) {
             return PION_FFMPEG_E_LIMIT;
         }
     }
-    if (cfg[PION_FFMPEG_WCFG_AUDIO] != 0 &&
-        (cfg[PION_FFMPEG_WCFG_RATE] <= 0 || cfg[PION_FFMPEG_WCFG_RATE] > PION_FFMPEG_MAX_RATE ||
-         cfg[PION_FFMPEG_WCFG_CHANNELS] <= 0 || cfg[PION_FFMPEG_WCFG_CHANNELS] > PION_FFMPEG_MAX_CHANNELS ||
-         cfg[PION_FFMPEG_WCFG_ABITRATE] < 0)) {
-        return PION_FFMPEG_E_BAD_ARG;
+    const int64_t *track = cfg + PION_FFMPEG_WCFG_CELLS;
+    for (int64_t i = 0; i < cfg[PION_FFMPEG_WCFG_TRACKS]; i++, track += PION_FFMPEG_ACFG_CELLS) {
+        if (track[PION_FFMPEG_ACFG_RATE] <= 0 || track[PION_FFMPEG_ACFG_RATE] > PION_FFMPEG_MAX_RATE ||
+            track[PION_FFMPEG_ACFG_CHANNELS] <= 0 || track[PION_FFMPEG_ACFG_CHANNELS] > PION_FFMPEG_MAX_CHANNELS ||
+            track[PION_FFMPEG_ACFG_BITRATE] < 0 || track[PION_FFMPEG_ACFG_TAGS] < 0) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+        if (track[PION_FFMPEG_ACFG_TAGS] > PION_FFMPEG_MAX_TAGS) {
+            return PION_FFMPEG_E_LIMIT;
+        }
     }
     return 0;
 }
 
+// How many strings the configuration needs in `names`.
+static int64_t count_names(const int64_t *cfg) {
+    int64_t n = 5 + 2 * cfg[PION_FFMPEG_WCFG_VTAGS];
+    const int64_t *track = cfg + PION_FFMPEG_WCFG_CELLS;
+    for (int64_t i = 0; i < cfg[PION_FFMPEG_WCFG_TRACKS]; i++, track += PION_FFMPEG_ACFG_CELLS) {
+        n += 2 + 2 * track[PION_FFMPEG_ACFG_TAGS];
+    }
+    return n;
+}
+
+static const char *next_name(const char **names) {
+    const char *name = *names;
+    *names += strlen(name) + 1;
+    return name;
+}
+
+static int32_t next_tags(const char **names, int64_t n, AVDictionary **to) {
+    for (; n > 0; n--) {
+        const char *key = next_name(names);
+        const char *value = next_name(names);
+        if (key[0] == 0) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+        int rc = av_dict_set(to, key, value, 0);
+        if (rc < 0) {
+            return status_of(rc);
+        }
+    }
+    return 0;
+}
+
+static int is_mp4(const AVOutputFormat *of) {
+    return av_match_name(of->name, "mp4,mov,ipod,3gp,3g2") != 0;
+}
+
+// Sets the container's options now, before the file is touched, and not with the header.
+static int32_t set_container(AVFormatContext *fmt, const char *options, int index_first) {
+    if (index_first && !is_mp4(fmt->oformat)) {
+        return PION_FFMPEG_E_MP4_ONLY;
+    }
+    AVDictionary *dict = NULL;
+    int32_t st = parse_options(options, &dict);
+    if (st == 0) {
+        int rc = av_opt_set_dict2(fmt, &dict, AV_OPT_SEARCH_CHILDREN);
+        if (rc >= 0 && index_first) {
+            rc = av_opt_set(fmt->priv_data, "movflags", "+faststart", 0);
+        }
+        st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? PION_FFMPEG_E_BAD_OPTION : 0;
+    }
+    av_dict_free(&dict);
+    return st;
+}
+
 // The encoders are opened before the file is, so that a refused configuration leaves no file behind
-// and truncates none.
-static int32_t writer_start(writer_t *w, const char *url, const char *const *names, const int64_t *cfg) {
+// and truncates none. `names` holds count_names() strings.
+static int32_t writer_start(writer_t *w, const char *url, const char *names, const int64_t *cfg) {
     w->pkt = av_packet_alloc();
     if (w->pkt == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    int rc = avformat_alloc_output_context2(&w->fmt, NULL, names[0][0] != 0 ? names[0] : NULL, url);
+    const char *format = next_name(&names);
+    int rc = avformat_alloc_output_context2(&w->fmt, NULL, format[0] != 0 ? format : NULL, url);
     if (rc < 0) {
         return status_of(rc);
     }
-    int32_t st = 0;
-    if (cfg[PION_FFMPEG_WCFG_VIDEO] != 0) {
-        st = open_video(w, cfg, names[1], names[2], names[4]);
+    int32_t st = set_container(w->fmt, next_name(&names), cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0);
+    const char *encoder = next_name(&names), *pixel_format = next_name(&names), *options = next_name(&names);
+    if (st == 0 && cfg[PION_FFMPEG_WCFG_VIDEO] != 0) {
+        st = open_video(w, cfg, encoder, pixel_format, options);
+        if (st == 0) {
+            st = next_tags(&names, cfg[PION_FFMPEG_WCFG_VTAGS], &w->video.st->metadata);
+        }
     }
-    if (st == 0 && cfg[PION_FFMPEG_WCFG_AUDIO] != 0) {
-        st = open_audio(w, cfg, names[3], names[5]);
+    const int64_t *track = cfg + PION_FFMPEG_WCFG_CELLS;
+    for (int i = 0; i < (int)cfg[PION_FFMPEG_WCFG_TRACKS] && st == 0; i++, track += PION_FFMPEG_ACFG_CELLS) {
+        encoder_t *e = &w->audio[i];
+        w->n_audio = i + 1;
+        encoder = next_name(&names);
+        options = next_name(&names);
+        st = open_audio(w, e, track, (int)cfg[PION_FFMPEG_WCFG_THREADS], encoder, options);
+        if (st == 0) {
+            st = next_tags(&names, track[PION_FFMPEG_ACFG_TAGS], &e->st->metadata);
+        }
     }
     if (st != 0) {
         return st;
@@ -1797,21 +1972,14 @@ int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *
     if (st != 0) {
         return st;
     }
-    if (!is_text(path, path_len) || path_len == 0 || names == NULL || names_len <= 0) {
+    if (!is_text(path, path_len) || path_len == 0 || names == NULL || names_len <= 0 || names[names_len - 1] != 0) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    const char *name[6];
-    const char *p = names;
-    const char *end = names + names_len;
-    for (int i = 0; i < 6; i++) {
-        const char *nul = p < end ? memchr(p, 0, (size_t)(end - p)) : NULL;
-        if (nul == NULL) {
-            return PION_FFMPEG_E_BAD_ARG;
-        }
-        name[i] = p;
-        p = nul + 1;
+    int64_t given = 0;
+    for (int64_t i = 0; i < names_len; i++) {
+        given += names[i] == 0;
     }
-    if (p != end) {
+    if (given != count_names(cfg) || (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_VTAGS] != 0)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     st = begin();
@@ -1825,7 +1993,7 @@ int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *
         free(w);
         return PION_FFMPEG_E_NOMEM;
     }
-    st = writer_start(w, url, name, cfg);
+    st = writer_start(w, url, names, cfg);
     av_free(url);
     int64_t h = st == 0 ? publish(w, PION_FFMPEG_SLOT_WRITER) : st;
     if (h <= 0) {
@@ -1912,12 +2080,11 @@ int32_t pion_ffmpeg_writer_video(int64_t h, const uint8_t *rgba, int64_t len, in
 }
 
 // Encodes whole frames from the queue; with `all`, also the shorter rest.
-static int drain_fifo(writer_t *w, int all) {
-    encoder_t *e = &w->audio;
+static int drain_fifo(writer_t *w, encoder_t *e, int all) {
     AVCodecContext *c = e->ctx;
     int size = c->frame_size > 0 ? c->frame_size : 1024;
     for (;;) {
-        int n = av_audio_fifo_size(w->fifo);
+        int n = av_audio_fifo_size(e->fifo);
         if (n == 0 || (n < size && !all)) {
             return 0;
         }
@@ -1931,7 +2098,7 @@ static int drain_fifo(writer_t *w, int all) {
             rc = av_frame_get_buffer(e->frame, 0);
         }
         if (rc >= 0) {
-            rc = av_audio_fifo_read(w->fifo, (void **)e->frame->extended_data, n);
+            rc = av_audio_fifo_read(e->fifo, (void **)e->frame->extended_data, n);
         }
         if (rc >= 0) {
             e->frame->pts = e->next_pts;
@@ -1945,46 +2112,47 @@ static int drain_fifo(writer_t *w, int all) {
 }
 
 // Queues `n` samples per channel (NULL, 0: what the resampler still holds) in the encoder's format.
-static int resample(writer_t *w, const uint8_t *pcm, int n) {
-    AVCodecContext *c = w->audio.ctx;
-    int cap = swr_get_out_samples(w->swr, n);
+static int resample(encoder_t *e, const uint8_t *pcm, int n) {
+    AVCodecContext *c = e->ctx;
+    int cap = swr_get_out_samples(e->swr, n);
     if (cap <= 0) {
         return cap;
     }
-    if (cap > w->conv_cap) {
-        if (w->conv != NULL) {
-            av_freep(&w->conv[0]);
-            av_freep(&w->conv);
+    if (cap > e->conv_cap) {
+        if (e->conv != NULL) {
+            av_freep(&e->conv[0]);
+            av_freep(&e->conv);
         }
-        w->conv_cap = 0;
-        int rc = av_samples_alloc_array_and_samples(&w->conv, NULL, c->ch_layout.nb_channels, cap, c->sample_fmt, 0);
+        e->conv_cap = 0;
+        int rc = av_samples_alloc_array_and_samples(&e->conv, NULL, c->ch_layout.nb_channels, cap, c->sample_fmt, 0);
         if (rc < 0) {
             return rc;
         }
-        w->conv_cap = cap;
+        e->conv_cap = cap;
     }
-    int got = swr_convert(w->swr, w->conv, cap, pcm == NULL ? NULL : &pcm, n);
+    int got = swr_convert(e->swr, e->conv, cap, pcm == NULL ? NULL : &pcm, n);
     if (got <= 0) {
         return got;
     }
-    int put = av_audio_fifo_write(w->fifo, (void **)w->conv, got);
+    int put = av_audio_fifo_write(e->fifo, (void **)e->conv, got);
     return put < 0 ? put : put < got ? AVERROR(ENOMEM) : 0;
 }
 
-static int32_t write_audio(writer_t *w, const uint8_t *pcm, int64_t len) {
-    if (w->audio.ctx == NULL) {
+static int32_t write_audio(writer_t *w, int32_t track, const uint8_t *pcm, int64_t len) {
+    if (track < 0 || track >= w->n_audio) {
         return PION_FFMPEG_E_NO_STREAM;
     }
-    int64_t width = (int64_t)w->in_channels * 2;
+    encoder_t *e = &w->audio[track];
+    int64_t width = (int64_t)e->in_channels * 2;
     if (len < 0 || (pcm == NULL && len > 0) || len % width != 0) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     // In pieces, so that no length overflows a sample count.
     while (len > 0) {
         int n = len / width > 65536 ? 65536 : (int)(len / width);
-        int rc = resample(w, pcm, n);
+        int rc = resample(e, pcm, n);
         if (rc >= 0) {
-            rc = drain_fifo(w, 0);
+            rc = drain_fifo(w, e, 0);
         }
         if (rc < 0) {
             return status_of(rc);
@@ -1995,13 +2163,13 @@ static int32_t write_audio(writer_t *w, const uint8_t *pcm, int64_t len) {
     return 0;
 }
 
-int32_t pion_ffmpeg_writer_audio(int64_t h, const uint8_t *pcm, int64_t len) {
+int32_t pion_ffmpeg_writer_audio(int64_t h, int32_t track, const uint8_t *pcm, int64_t len) {
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_WRITER);
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     writer_t *w = s->obj;
-    int32_t rc = w->over ? PION_FFMPEG_E_STATE : write_audio(w, pcm, len);
+    int32_t rc = w->over ? PION_FFMPEG_E_STATE : write_audio(w, track, pcm, len);
     if (rc < 0 && rc != PION_FFMPEG_E_BAD_ARG && rc != PION_FFMPEG_E_NO_STREAM) {
         w->over = 1;
     }
@@ -2019,13 +2187,14 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
     if (!w->over) {
         w->over = 1;
         rc = w->video.ctx != NULL ? encode(w, &w->video, NULL) : 0;
-        if (rc >= 0 && w->audio.ctx != NULL) {
-            rc = resample(w, NULL, 0);
+        for (int i = 0; i < w->n_audio && rc >= 0; i++) {
+            encoder_t *e = &w->audio[i];
+            rc = resample(e, NULL, 0);
             if (rc >= 0) {
-                rc = drain_fifo(w, 1);
+                rc = drain_fifo(w, e, 1);
             }
             if (rc >= 0) {
-                rc = encode(w, &w->audio, NULL);
+                rc = encode(w, e, NULL);
             }
         }
         if (rc >= 0) {
@@ -3806,10 +3975,6 @@ int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t 
     }
     *out = list;
     return n;
-}
-
-static int is_mp4(const AVOutputFormat *of) {
-    return av_match_name(of->name, "mp4,mov,ipod,3gp,3g2") != 0;
 }
 
 // FFmpeg asks this while it writes. Only the trailer may take long: a step looks after every packet.

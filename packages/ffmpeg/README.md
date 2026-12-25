@@ -121,6 +121,30 @@ let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1920, 1080, 30), encod
 let w = ffmpeg::Writer::create("out.mp4", Some(video), Some(ffmpeg::audio_config(48000, 2)))?
 ```
 
+Several tracks of sound, each with its language, and an MP4 that a web page can play before it has all of it:
+
+```pion
+let track = fn(language : String) -> ffmpeg::AudioConfig {
+  ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), tags: [("language", language)] }
+}
+let both = ffmpeg::Writer::open(
+  "out.mp4",
+  ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(video), audio: [track("eng"), track("fra")], index_first: true },
+)?
+both.write_audio(english)?
+both.write_audio(french, track=1)?
+
+// The French sound of a file, whatever its place
+let info = ffmpeg::probe("out.mp4")?
+for s in info.streams {
+  if s.kind == ffmpeg::StreamKind::Audio && s.tag("language") == Some("fra") {
+    let r = ffmpeg::Reader::open("out.mp4", ffmpeg::ReadOptions::{ ..same, audio_streams: [s.index] })?
+  }
+}
+```
+
+With several `audio_streams`, `read_from` gives the frame and the index of the stream it is of.
+
 The writer takes pictures of its configured size and samples of its configured rate and channels. Ask the reader for the same, as here: samples of another rate would play at the wrong speed. Without `upright`, pictures come as they are stored: videos of phones on their side.
 
 Without encoding again, at about the speed of copying the file:
@@ -188,9 +212,9 @@ let look = ffmpeg::Filter::open(
 
 ## Behaviour
 
-- **Reader**: `Reader::open` (a file) or `open_bytes` (a copy of the bytes) decodes the best video and the best audio stream, or only one of them. Frames come in the order the input holds them, with times from its start. `seek` goes to any time, not only to keyframes: the next picture is the one shown then.
+- **Reader**: `Reader::open` (a file) or `open_bytes` (a copy of the bytes) decodes the best video and the best audio stream, or only one of them, or those that `video_stream` and `audio_streams` list (up to 32 of sound). One that is listed and not there is `NoStream`. Frames come in the order the input holds them, with times from its start. `seek` goes to any time, not only to keyframes: the next picture is the one shown then.
 - **Pictures** are RGBA, converted with the matrix and range the stream names; without one, BT.709 from 720 lines up and BT.601 below. HDR is not tone-mapped. `ReadOptions.upright` (and `upright=true` of `picture_at`) gives them as players show them: turned and mirrored as the recording says, with square pixels; `Reader::info` then tells that size and a `rotation` of 0. A photo says so in its EXIF data, which is followed too, but `info` does not know it beforehand. It is off by default: a program that turns pictures by `StreamInfo.rotation` itself would turn them twice. Turned at an angle that is no quarter, they are left as they are, and `rotation` says it.
-- **Writer**: any container and encoder this FFmpeg build has (`has_encoder`). Without an encoder name the container's usual one is used, which depends on the build. `write_video` places a picture one frame after the last, `write_video_at` at the frame nearest to a time.
+- **Writer**: any container and encoder this FFmpeg build has (`has_encoder`). Without an encoder name the container's usual one is used, which depends on the build. `write_video` places a picture one frame after the last, `write_video_at` at the frame nearest to a time. `Writer::open` takes a `WriterConfig`: several tracks of sound (as many as the container holds; FLV, WAV and others hold one), tags of each stream, options of the container and `index_first`; `Writer::create` is the short form for one track. An encoder or an option that is refused leaves a file at the path as it was. What the container itself refuses shows only once that file is replaced.
 - **Filter**: a graph in FFmpeg's own [filter language](https://ffmpeg.org/ffmpeg-filters.html), with up to 64 inputs of RGBA pictures or PCM16 samples and one output of either. Times go in and come out in microseconds, so `setpts`, `atempo`, `fps` and `trim` do to them what they say. Which filters there are depends on the build: `eq` and `boxblur`, for two, only in GPL ones, `drawtext` only with FreeType, `subtitles` and `ass` only with libass (`NoFilter`).
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
 - **Hardware encoders**: `h264_videotoolbox`, `h264_mf` and the like take pictures as any encoder does. One that only takes pictures in the device's memory (`h264_vaapi`) gets them copied there, on the system's default device; without such a device `Writer::create` fails. Encoding through VAAPI has not been tried on a real device yet.
@@ -235,6 +259,7 @@ let look = ffmpeg::Filter::open(
 - A graph must not have a loop, where something comes back to a filter it went through (`BadGraph`): with `amix` and `acrossfade`, for two, FFmpeg would hang or take all memory. That leaves out `feedback`, which needs one. At most 1024 filters (`Limit`).
 - A graph may still take any time and memory it likes. Put numbers of strangers into one, never their text.
 - Pictures above 2^28 pixels or 65,535 on a side are refused (`Limit`).
+- `WriterConfig.options`, `format` and the options of encoders are the program's own: never put what strangers write there. Some name more files to write (`hls`, `segment`, `tee`).
 - FFmpeg decodes untrusted input in this process. Keep the copy you link up to date.
 
 ## Linking and licence

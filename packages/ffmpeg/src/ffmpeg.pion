@@ -26,10 +26,11 @@ extern "C" fn pion_ffmpeg_reader_close(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_info(h : Int64, info : Ptr, format : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_stream(h : Int64, index : Int, info : Ptr, codec : Ptr, pixel_format : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_next(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_tags(h : Int64, index : Int, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_seek(h : Int64, pos_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_open(path : Ptr, path_len : Int64, names : Ptr, names_len : Int64, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_writer_video(h : Int64, rgba : Ptr, len : Int64, pts_us : Int64) -> Int
-extern "C" fn pion_ffmpeg_writer_audio(h : Int64, pcm : Ptr, len : Int64) -> Int
+extern "C" fn pion_ffmpeg_writer_audio(h : Int64, track : Int, pcm : Ptr, len : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_finish(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_close(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_filter_open(names : Ptr, names_len : Int64, cfg : Ptr) -> Int64
@@ -260,10 +261,15 @@ pub fn set_log_level(level : LogLevel) -> Unit {
 
 /// What a reader decodes, and into what.
 pub val struct ReadOptions {
-  /// Decode the best video stream.
+  /// Decode pictures: of `video_stream`, or else of the best video stream.
   pub video : Bool
-  /// Decode the best audio stream.
+  /// Decode sound: of `audio_streams`, or else of the best audio stream.
   pub audio : Bool
+  /// `StreamInfo.index` of the video stream to take. One that is not there is `NoStream`.
+  pub video_stream : Option[Int]
+  /// `StreamInfo.index` of each audio stream to take, at most 32, all with the same `sample_rate` and
+  /// `channels` below. `read_from` tells which one a frame is of.
+  pub audio_streams : ImmArray[Int]
   /// Picture size. 0 is the source's own; with one of them 0, that one keeps the aspect ratio.
   pub width : Int
   pub height : Int
@@ -280,7 +286,18 @@ pub val struct ReadOptions {
 
 /// Both streams, pictures and samples as the source has them.
 pub fn read_options() -> ReadOptions {
-  ReadOptions::{ video: true, audio: true, width: 0, height: 0, sample_rate: 0, channels: 0, threads: 0, upright: false }
+  ReadOptions::{
+    video: true,
+    audio: true,
+    video_stream: None,
+    audio_streams: [],
+    width: 0,
+    height: 0,
+    sample_rate: 0,
+    channels: 0,
+    threads: 0,
+    upright: false,
+  }
 }
 
 #derive(Eq)
@@ -316,6 +333,37 @@ pub val struct StreamInfo {
   /// A cover picture, not a video. It is never decoded by `read_frame`.
   pub attached_picture : Bool
   pub is_default : Bool
+  /// What the file says of the stream, as `(name, value)`: `language` (`eng`), `title` and others. `tag` looks one up.
+  pub tags : ImmArray[(String, String)]
+}
+
+/// The value of the tag `name`, in capitals or not; `None` when the stream has none.
+pub fn StreamInfo::tag(self : StreamInfo, name : String) -> Option[String] {
+  find_tag(self.tags, name)
+}
+
+fn find_tag(tags : ImmArray[(String, String)], name : String) -> Option[String] {
+  for pair in tags {
+    let (key, value) = pair
+    if same_name(key, name) {
+      return Some(value)
+    }
+  }
+  None
+}
+
+// Whether two names differ at most in the case of ASCII letters.
+fn same_name(a : String, b : String) -> Bool {
+  let small = fn(c : Int) -> Int { if c >= 65 && c <= 90 { c + 32 } else { c } }
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if small(a.code_unit_at(i)) != small(b.code_unit_at(i)) {
+      return false
+    }
+  }
+  true
 }
 
 /// What the input is.
@@ -325,7 +373,7 @@ pub struct MediaInfo {
   pub duration_us : Option[Int64]
   pub bit_rate : Int64
   pub streams : Array[StreamInfo]
-  /// Index of the streams `read_frame` decodes.
+  /// Index of the streams `read_frame` decodes: of several audio streams the first.
   pub video : Option[Int]
   pub audio : Option[Int]
 }
@@ -371,9 +419,19 @@ fn cells(values : Array[Int64]) -> Ptr {
   p
 }
 
-fn read_cells(o : ReadOptions) -> Ptr {
-  cells([
-    flag(o.video),
+fn read_cells(o : ReadOptions) -> Result[Ptr, FfmpegError] {
+  let video = match (o.video, o.video_stream) {
+    (false, _) => 0L
+    (true, None) => 1L
+    (true, Some(i)) => {
+      if i < 0 {
+        return Err(FfmpegError::BadArg)
+      }
+      i.to_int64() + 2L
+    }
+  }
+  let values = [
+    video,
     flag(o.audio),
     o.width.to_int64(),
     o.height.to_int64(),
@@ -381,7 +439,12 @@ fn read_cells(o : ReadOptions) -> Ptr {
     o.channels.to_int64(),
     o.threads.to_int64(),
     flag(o.upright),
-  ])
+    o.audio_streams.length().to_int64(),
+  ]
+  for i in o.audio_streams {
+    values.push(i.to_int64())
+  }
+  Ok(cells(values))
 }
 
 fn reader_from(h : Int64) -> Result[Reader, FfmpegError] {
@@ -395,7 +458,7 @@ fn reader_from(h : Int64) -> Result[Reader, FfmpegError] {
 /// Opens the file at `path` and the decoders `options` asks for. A stream that the file does not
 /// have is left out; `NoStream` when it has none of them.
 pub fn Reader::open(path : String, options : ReadOptions) -> Result[Reader, FfmpegError] {
-  let cfg = read_cells(options)
+  let cfg = read_cells(options)?
   let h = unsafe { pion_ffmpeg_reader_open(str_data_ptr(path), path.length().to_int64(), cfg) }
   let _ = path.length()
   unsafe { ptr_free(cfg) }
@@ -404,14 +467,36 @@ pub fn Reader::open(path : String, options : ReadOptions) -> Result[Reader, Ffmp
 
 /// `open` on a copy of `data`.
 pub fn Reader::open_bytes(data : Bytes, options : ReadOptions) -> Result[Reader, FfmpegError] {
-  let cfg = read_cells(options)
+  let cfg = read_cells(options)?
   let h = unsafe { pion_ffmpeg_reader_open_bytes(bytes_data_ptr(data), data.length().to_int64(), cfg) }
   let _ = data.length()
   unsafe { ptr_free(cfg) }
   reader_from(h)
 }
 
+fn Reader::tags(self : Reader, index : Int) -> Result[ImmArray[(String, String)], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_reader_tags(self.handle, index, cell) }
+  let text = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  let out : Array[(String, String)] = []
+  let mut at = 0L
+  while at < n {
+    let key = unsafe { cstr_to_str(ptr_offset(text, at)) }
+    at = at + key.length().to_int64() + 1L
+    let value = unsafe { cstr_to_str(ptr_offset(text, at)) }
+    at = at + value.length().to_int64() + 1L
+    out.push((key, value))
+  }
+  unsafe { pion_ffmpeg_free(text) }
+  Ok(out.to_imm())
+}
+
 fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError] {
+  let tags = self.tags(index)?
   let info = unsafe { ptr_alloc(112L + 2L * NAME_CAP) }
   let codec = unsafe { ptr_offset(info, 112L) }
   let pixel_format = unsafe { ptr_offset(info, 112L + NAME_CAP) }
@@ -444,6 +529,7 @@ fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError]
         channels: at(9),
         attached_picture: at(12) == 1,
         is_default: at(13) == 1,
+        tags,
       },
     )
   }
@@ -501,15 +587,25 @@ unsafe fn take_frame(cell : Ptr, n : Int64) -> Frame {
 /// Decodes the next frame, video and audio as they come in the input; `None` at the end. After
 /// `InvalidData` the next call goes on behind the damage.
 pub fn Reader::read_frame(self : Reader) -> Result[Option[Frame], FfmpegError] {
-  let cell = unsafe { ptr_alloc(72L) }
+  match self.read_from()? {
+    Some((_, frame)) => Ok(Some(frame))
+    None => Ok(None)
+  }
+}
+
+/// `read_frame` for a reader of several audio streams: the index of the stream (`StreamInfo.index`), then the
+/// frame.
+pub fn Reader::read_from(self : Reader) -> Result[Option[(Int, Frame)], FfmpegError] {
+  let cell = unsafe { ptr_alloc(80L) }
   let n = unsafe { pion_ffmpeg_reader_next(self.handle, cell, ptr_offset(cell, 8L)) }
   if n <= 0L {
     unsafe { ptr_free(cell) }
     return if n == 0L { Ok(None) } else { Err(error_from_status(n.to_int())) }
   }
   let frame = unsafe { take_frame(cell, n) }
+  let stream = unsafe { ptr_read_i64(cell, 72L) }.to_int()
   unsafe { ptr_free(cell) }
-  Ok(Some(frame))
+  Ok(Some((stream, frame)))
 }
 
 /// Moves to `pos_us` from the start. The next picture is the one shown at that time, wherever the
@@ -573,9 +669,11 @@ pub struct VideoConfig {
   pub bit_rate : Int64
   /// Options of the encoder: `[("crf", "20"), ("preset", "fast")]` for `libx264`.
   pub options : Array[(String, String)]
+  /// What the file says of the stream, such as `[("title", "Camera 1")]`. Containers keep the names they know.
+  pub tags : Array[(String, String)]
 }
 
-/// How to encode the sound. Make one with `audio_config`.
+/// How to encode one track of sound. Make one with `audio_config`.
 pub struct AudioConfig {
   /// Rate (Hz) and channels of the samples given to `write_audio` (`ReadOptions` can ask for them). A rate the encoder does not take
   /// is resampled to the next one it does.
@@ -584,14 +682,17 @@ pub struct AudioConfig {
   pub encoder : String
   pub bit_rate : Int64
   pub options : Array[(String, String)]
+  /// What the file says of the track: `[("language", "fra"), ("title", "Commentary")]`. Languages have the three
+  /// letters of ISO 639-2. Containers keep the names they know.
+  pub tags : Array[(String, String)]
 }
 
 pub fn video_config(width : Int, height : Int, fps : Int) -> VideoConfig {
-  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, encoder: "", pixel_format: "", bit_rate: 0L, options: [] }
+  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, encoder: "", pixel_format: "", bit_rate: 0L, options: [], tags: [] }
 }
 
 pub fn audio_config(sample_rate : Int, channels : Int) -> AudioConfig {
-  AudioConfig::{ sample_rate, channels, encoder: "", bit_rate: 0L, options: [] }
+  AudioConfig::{ sample_rate, channels, encoder: "", bit_rate: 0L, options: [], tags: [] }
 }
 
 /// An output file being written. Copies share one native writer.
@@ -628,9 +729,44 @@ fn joined(names : Array[String]) -> Bytes {
   out
 }
 
-/// Creates the file at `path`, replacing one that is there. `format` names the container (`mp4`,
-/// `matroska`); empty, the file name decides. Nothing is created or replaced when the configuration
-/// is refused.
+/// What goes into a file, and how. Make one with `writer_config`.
+pub struct WriterConfig {
+  pub video : Option[VideoConfig]
+  /// The tracks of sound, at most 32; `write_audio` takes the number of one, 0 is the first. Players start with
+  /// that one.
+  pub audio : Array[AudioConfig]
+  /// The container (`mp4`, `matroska`). Empty: the file name decides.
+  pub format : String
+  /// Options of the container: `[("movflags", "frag_keyframe+empty_moov")]` for an MP4 that can be played while it
+  /// is being written.
+  pub options : Array[(String, String)]
+  /// MP4 and MOV (else `COPY_MP4_ONLY`): puts the index at the beginning, so that a player can start before it has
+  /// the whole file. `finish` then writes the file a second time.
+  pub index_first : Bool
+  /// Encoder threads. 0 is automatic.
+  pub threads : Int
+}
+
+/// Nothing to write yet: `WriterConfig::{ ..writer_config(), video: Some(..), audio: [..] }`.
+pub fn writer_config() -> WriterConfig {
+  WriterConfig::{ video: None, audio: [], format: "", options: [], index_first: false, threads: 0 }
+}
+
+// Appends the names and values; false when one has no name.
+fn push_tags(names : Array[String], tags : Array[(String, String)]) -> Bool {
+  for pair in tags {
+    let (key, value) = pair
+    if key.length() == 0 {
+      return false
+    }
+    names.push(key)
+    names.push(value)
+  }
+  true
+}
+
+/// Creates the file at `path`, replacing one that is there, with one track of sound at most; `open` has more to
+/// choose. `format` names the container (`mp4`, `matroska`); empty, the file name decides.
 pub fn Writer::create(
   path : String,
   video : Option[VideoConfig],
@@ -638,45 +774,68 @@ pub fn Writer::create(
   format : String = "",
   threads : Int = 0,
 ) -> Result[Writer, FfmpegError] {
-  let v = match video {
+  let tracks : Array[AudioConfig] = match audio {
+    Some(c) => [c]
+    None => []
+  }
+  Writer::open(path, WriterConfig::{ ..writer_config(), video, audio: tracks, format, threads })
+}
+
+/// Creates the file at `path`, replacing one that is there. Nothing is created or replaced when an encoder or an
+/// option is refused.
+pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, FfmpegError] {
+  let v = match config.video {
     Some(c) => c
     None => video_config(0, 0, 0)
   }
-  let a = match audio {
-    Some(c) => c
-    None => audio_config(0, 0)
+  let options = match (option_lines(config.options), option_lines(v.options)) {
+    (Some(of_file), Some(of_video)) => (of_file, of_video)
+    _ => return Err(FfmpegError::BadArg)
   }
-  let video_options = match option_lines(v.options) {
-    Some(s) => s
-    None => return Err(FfmpegError::BadArg)
-  }
-  let audio_options = match option_lines(a.options) {
-    Some(s) => s
-    None => return Err(FfmpegError::BadArg)
-  }
-  let names = joined([format, v.encoder, v.pixel_format, a.encoder, video_options, audio_options])
-  let cfg = cells([
-    flag(video.is_some()),
+  let (file_options, video_options) = options
+  let names = [config.format, file_options, v.encoder, v.pixel_format, video_options]
+  let values = [
+    flag(config.video.is_some()),
     v.width.to_int64(),
     v.height.to_int64(),
     v.fps_num.to_int64(),
     v.fps_den.to_int64(),
     v.bit_rate,
-    flag(audio.is_some()),
-    a.sample_rate.to_int64(),
-    a.channels.to_int64(),
-    a.bit_rate,
-    threads.to_int64(),
-  ])
+    config.threads.to_int64(),
+    flag(config.index_first),
+    v.tags.length().to_int64(),
+    config.audio.length().to_int64(),
+  ]
+  if !push_tags(names, v.tags) {
+    return Err(FfmpegError::BadArg)
+  }
+  for a in config.audio {
+    match option_lines(a.options) {
+      Some(s) => {
+        names.push(a.encoder)
+        names.push(s)
+      }
+      None => return Err(FfmpegError::BadArg)
+    }
+    if !push_tags(names, a.tags) {
+      return Err(FfmpegError::BadArg)
+    }
+    values.push(a.sample_rate.to_int64())
+    values.push(a.channels.to_int64())
+    values.push(a.bit_rate)
+    values.push(a.tags.length().to_int64())
+  }
+  let text = joined(names)
+  let cfg = cells(values)
   let h = unsafe { pion_ffmpeg_writer_open(
     str_data_ptr(path),
     path.length().to_int64(),
-    bytes_data_ptr(names),
-    names.length().to_int64(),
+    bytes_data_ptr(text),
+    text.length().to_int64(),
     cfg,
   ) }
   let _ = path.length()
-  let _ = names.length()
+  let _ = text.length()
   unsafe { ptr_free(cfg) }
   if h > 0L {
     Ok(Writer::{ handle: h })
@@ -707,10 +866,11 @@ pub fn Writer::write_video_at(self : Writer, rgba : Bytes, pts_us : Int64) -> Re
   }
 }
 
-/// Encodes interleaved little-endian `i16` samples that follow those before them. With pictures too,
-/// write both in step: the file interleaves them, and holds back what is ahead.
-pub fn Writer::write_audio(self : Writer, pcm : Bytes) -> Result[Unit, FfmpegError] {
-  let rc = unsafe { pion_ffmpeg_writer_audio(self.handle, bytes_data_ptr(pcm), pcm.length().to_int64()) }
+/// Encodes interleaved little-endian `i16` samples that follow those before them in the same track (0 is the first
+/// of the configuration). With pictures or several tracks, write all in step: the file interleaves them, and holds
+/// back what is ahead.
+pub fn Writer::write_audio(self : Writer, pcm : Bytes, track : Int = 0) -> Result[Unit, FfmpegError] {
+  let rc = unsafe { pion_ffmpeg_writer_audio(self.handle, track, bytes_data_ptr(pcm), pcm.length().to_int64()) }
   let _ = pcm.length()
   status_unit(rc)
 }

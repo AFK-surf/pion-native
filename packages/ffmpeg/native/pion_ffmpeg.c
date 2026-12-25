@@ -1181,7 +1181,8 @@ static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec
     const AVCodecHWConfig *hw;
     for (int i = 0; (hw = avcodec_get_hw_config(codec, i)) != NULL; i++) {
         int known = hw->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX || hw->device_type == AV_HWDEVICE_TYPE_VAAPI ||
-                    hw->device_type == AV_HWDEVICE_TYPE_D3D11VA || hw->device_type == AV_HWDEVICE_TYPE_CUDA;
+                    hw->device_type == AV_HWDEVICE_TYPE_D3D11VA ||
+                    (hw->device_type == AV_HWDEVICE_TYPE_CUDA && c->height % 2 == 0); // see `copy_from_cuda`
         if (known && (hw->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 &&
             av_hwdevice_ctx_create(&c->hw_device_ctx, hw->device_type, NULL, NULL, 0) >= 0) {
             r->fetched = av_frame_alloc();
@@ -1194,6 +1195,56 @@ static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec
     return 0;
 }
 
+// Bytes at the start of the first and of the last line of each plane that no picture has there by chance.
+static const uint8_t MARK[16] = {0x5a, 0x01, 0xc3, 0xfe, 0x18, 0x90, 0x6b, 0xe7, 0x2d, 0xb4, 0x00, 0xff, 0x71, 0x3e, 0xa9, 0x46};
+
+static int marks(AVFrame *f, int set) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
+    for (int i = 0; d != NULL && i < 4 && f->data[i] != NULL; i++) {
+        int lines = i == 1 || i == 2 ? f->height >> d->log2_chroma_h : f->height;
+        for (int last = 0; last < 2 && lines > 0 && f->linesize[i] >= (int)sizeof(MARK); last++) {
+            uint8_t *line = f->data[i] + (last ? (ptrdiff_t)(lines - 1) * f->linesize[i] : 0);
+            if (set) {
+                memcpy(line, MARK, sizeof(MARK));
+            } else if (memcmp(line, MARK, sizeof(MARK)) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// FFmpeg before 9 says that all went well when a card of NVIDIA fails in the copy, and leaves whatever was in the
+// memory: marks that are still there after it tell. A picture that really has them costs no more than the device.
+// `c` decoded it. FFmpeg gives the pictures of an odd width as they lie on the card, one column larger; of those of an
+// odd height it takes the colours one line too high, so that they are no use: such a film is not offered the card, but
+// its size may change on the way.
+static int copy_from_cuda(AVFrame *to, const AVFrame *from, const AVCodecContext *c) {
+    const AVHWFramesContext *in = (const void *)from->hw_frames_ctx->data;
+    if (c->height % 2 != 0 || from->height % 2 != 0) {
+        return AVERROR(ENOSYS);
+    }
+    if (from->width <= 0 || from->height <= 0 || from->width > in->width || from->height > in->height) {
+        return AVERROR_INVALIDDATA;
+    }
+    to->format = in->sw_format;
+    to->width = in->width;
+    to->height = in->height;
+    int rc = av_frame_get_buffer(to, 0);
+    if (rc < 0) {
+        return rc;
+    }
+    to->width = from->width;
+    to->height = from->height;
+    marks(to, 1);
+    rc = av_hwframe_transfer_data(to, from, 0);
+    if (rc >= 0 && marks(to, 0)) {
+        return AVERROR_EXTERNAL;
+    }
+    to->width -= c->width % 2 != 0 && to->width == c->width + 1;
+    return rc;
+}
+
 // Brings the picture in `r->frame` out of the device's memory, if it lies there.
 static int fetch(reader_t *r) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(r->frame->format);
@@ -1201,7 +1252,8 @@ static int fetch(reader_t *r) {
     if (!r->by_device) {
         return 0;
     }
-    int rc = av_hwframe_transfer_data(r->fetched, r->frame, 0);
+    int cuda = r->frame->format == AV_PIX_FMT_CUDA && r->frame->hw_frames_ctx != NULL;
+    int rc = cuda ? copy_from_cuda(r->fetched, r->frame, r->video.ctx) : av_hwframe_transfer_data(r->fetched, r->frame, 0);
     rc = rc < 0 ? rc : av_frame_copy_props(r->fetched, r->frame);
     av_frame_unref(r->frame);
     if (rc < 0) {
@@ -3584,6 +3636,10 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     } else if (variable) {
         c->time_base = e->clock;
         tell_ticks(c, e->shown);
+#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(61, 19, 100)
+        // Before 7.1 those of NVIDIA take a B-frame to be a tick of the clock late, and no container accepts the times.
+        c->max_b_frames = strstr(codec->name, "_nvenc") != NULL ? 0 : c->max_b_frames;
+#endif
     }
     c->sample_aspect_ratio = (AVRational){1, 1};
     c->thread_count = (int)cfg[PION_FFMPEG_WCFG_THREADS];

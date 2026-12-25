@@ -3,6 +3,10 @@
 // PION_FFMPEG_DEVICES_REQUIRE names it (`screen`, `sound`). PION_FFMPEG_DEVICES_SECONDS: how long; 8 unless given.
 //
 //   cc -std=c11 pion_ffmpeg_devices.c pion_ffmpeg_devices_test.c ../../ffmpeg/native/pion_ffmpeg.c <FFmpeg, avdevice>
+//
+// macOS: with the two .m files of this directory, without avdevice. GitHub's machines there have a screen and a microphone
+// that hears nothing. PION_FFMPEG_DEVICES_LOOP names a sound device that gives what is played to it (such as BlackHole):
+// then the beeps are looked for too.
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -10,7 +14,9 @@
 #include "../../ffmpeg/native/pion_ffmpeg.h"
 #include "pion_ffmpeg_devices.h"
 
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -23,6 +29,8 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(__APPLE__)
+#include "pion_ffmpeg_devices_test_mac.h"
 #else
 #include <dlfcn.h>
 #endif
@@ -111,7 +119,7 @@ static void screen_fill(uint32_t rgb) {
     GdiFlush();
 }
 static void screen_close(void) { DestroyWindow(g_window); }
-#else
+#elif !defined(__APPLE__)
 static struct {
     void *(*open)(const char *);
     unsigned long (*root)(void *);
@@ -169,7 +177,26 @@ static void *draw(void *arg) {
     return arg;
 }
 
-#if !defined(_WIN32)
+#if defined(__APPLE__)
+// The same beeps, each told to come out at a time that is known.
+static void *play(void *arg) {
+    const char *loop = getenv("PION_FFMPEG_DEVICES_LOOP");
+    if (loop == NULL || !sound_open(loop)) {
+        atomic_store(&g_played, -1);
+        return arg;
+    }
+    int64_t from = now_us() + 500000;
+    for (int n = 0; n < MOST && !atomic_load(&g_over); n++) {
+        int64_t at = from + n * INT64_C(500000);
+        sound_beep(at);
+        atomic_store(&g_heard[n], at);
+        atomic_store(&g_played, n + 1);
+        sleep_until(at - 200000);
+    }
+    sound_close();
+    return arg;
+}
+#elif !defined(_WIN32)
 typedef struct spec {
     int format;
     uint32_t rate;
@@ -227,7 +254,13 @@ typedef struct screen {
     int x, y, w, h;
 } screen_t;
 
-// The default of `kind`; 0 = there is none.
+// Whether a pixel is number `n`, as far as the way through YUV lets it be.
+static int is_number(int n, const uint8_t *p) {
+    uint32_t c = colour_of(n);
+    return abs((int)(c >> 16) - p[0]) < 7 && abs((int)(c >> 8 & 255) - p[1]) < 7 && abs((int)(c & 255) - p[2]) < 7;
+}
+
+// The default of `kind`, or the one that PION_FFMPEG_DEVICES_LOOP names; 0 = there is none.
 static int pick(int kind, screen_t *to) {
     char *text = NULL;
     int n = pion_ffmpeg_devices_list(kind, &text), found = 0;
@@ -243,7 +276,8 @@ static int pick(int kind, screen_t *to) {
             CHECK(f[i] != NULL);
             *f[i]++ = 0;
         }
-        if (!found || strcmp(f[3], "1") == 0) {
+        const char *loop = kind == PION_FFMPEG_DEVICES_MICROPHONE ? getenv("PION_FFMPEG_DEVICES_LOOP") : NULL;
+        if (!found || (loop != NULL ? strcmp(f[1], loop) == 0 : strcmp(f[3], "1") == 0)) {
             snprintf(to->format, sizeof(to->format), "%s", f[0]);
             snprintf(to->id, sizeof(to->id), "%s", f[1]);
             found = 1;
@@ -307,6 +341,7 @@ static int is_required(const char *what) {
 // in the next picture. That was so for 2 of 601 in a recording of ten minutes (28 ms instead of 5, no picture missing,
 // those before and after at 5), so the means are compared.
 static void test_when(const screen_t *screen, const screen_t *sound, int fps, double seconds) {
+    int beeps = atomic_load(&g_played) > 0;
     int64_t from = now_us();
     int64_t h = open_both(screen, sound, screen->w, screen->h, fps);
     if (h <= 0) {
@@ -319,7 +354,7 @@ static void test_when(const screen_t *screen, const screen_t *sound, int fps, do
     off_t_ seen = {0}, heard = {0};
     int frames = 0, number = -1, width = 0, height = 0;
     double quiet = 0;
-    int64_t stopped = 0, sound_end = 0, last_beep = 0;
+    int64_t stopped = 0, sound_end = 0, last_beep = 0, samples = 0;
     for (;;) {
         uint8_t *b = NULL;
         int64_t in[9], n = pion_ffmpeg_reader_next(h, &b, in);
@@ -333,10 +368,9 @@ static void test_when(const screen_t *screen, const screen_t *sound, int fps, do
         }
         if (in[0] == PION_FFMPEG_KIND_VIDEO) {
             const uint8_t *p = b + ((int64_t)(SIDE / 2) * in[3] + SIDE / 4) * 4;
-            uint32_t rgb = (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
             int next = number;
             for (int i = 0, all = atomic_load(&g_drawn); i < all; i++) { // the last with that colour before its time
-                if (colour_of(i) == rgb && atomic_load(&g_when[i]) - zero < in[1] + 100000 && i > next) {
+                if (is_number(i, p) && atomic_load(&g_when[i]) - zero < in[1] + 100000 && i > next) {
                     next = i;
                 }
             }
@@ -350,6 +384,7 @@ static void test_when(const screen_t *screen, const screen_t *sound, int fps, do
             end = in[1] + in[2];
         } else {
             sound_end = in[1] + in[2];
+            samples += in[7] * 1000000 / in[5];
             const int16_t *p = (const int16_t *)b;
             for (int64_t i = 0; i < in[7]; i++, quiet += 1.0 / (double)in[5]) {
                 if (abs(p[i * in[6]]) < 2000) {
@@ -377,11 +412,18 @@ static void test_when(const screen_t *screen, const screen_t *sound, int fps, do
            screen->format, width, height, fps, opened, ended, (double)(now_us() - from) / 1e3, frames / ((double)end / 1e6),
            stats[PION_FFMPEG_CAPTURE_DROPPED_FRAMES], stats[PION_FFMPEG_CAPTURE_DROPPED_SAMPLES],
            stats[PION_FFMPEG_CAPTURE_MISSING_FRAMES], stats[PION_FFMPEG_CAPTURE_MISSING_SAMPLES]);
+    if (seen.n == 0) {
+        printf("  none of the numbers was seen\n");
+    }
     printf("  pictures %+.1f to %+.1f ms, mean %+.1f (%d)\n", seen.least, seen.most, seen.sum / seen.n, seen.n);
     CHECK(width == screen->w && height == screen->h);
     CHECK(seen.n > seconds * 1e6 / EVERY_US / 2);
     if (sound != NULL) {
-        printf("  sound    %+.1f to %+.1f ms, mean %+.1f (%d)\n", heard.least, heard.most, heard.sum / heard.n, heard.n);
+        if (beeps) {
+            printf("  sound    %+.1f to %+.1f ms, mean %+.1f (%d)\n", heard.least, heard.most, heard.sum / heard.n, heard.n);
+        } else {
+            printf("  sound    %.1f ms of it, without a beep\n", (double)samples / 1e3);
+        }
         // The end: pictures and sound go to the moment it was asked for, and the last beep before it is there.
         double sound_left = (double)(stopped - zero - sound_end) / 1e3, left = (double)(stopped - zero - end) / 1e3;
         printf("  end      pictures %+.1f ms before the moment asked for, sound %+.1f ms\n", left, sound_left);
@@ -391,13 +433,80 @@ static void test_when(const screen_t *screen, const screen_t *sound, int fps, do
             CHECK(at > stopped - 40000 || at <= last_beep);
         }
         CHECK(ended < 1000);
-        CHECK(heard.n > seconds);
-        CHECK(fabs(heard.sum / heard.n - seen.sum / seen.n) < 40);
+        CHECK(llabs(samples - sound_end) < 40000); // by its samples it is as long as by its times
+        if (beeps) {
+            CHECK(heard.n > seconds);
+            CHECK(fabs(heard.sum / heard.n - seen.sum / seen.n) < 40);
+        }
     }
 }
 
+// Pictures go on coming while nothing on the screen changes, and are not taken for missing.
+static void test_still(const screen_t *screen, double seconds) {
+    int64_t h = open_both(screen, NULL, screen->w, screen->h, 30);
+    if (h <= 0) {
+        EQ(h, 1);
+    }
+    int frames = 0;
+    int64_t end = 0;
+    while ((double)end < seconds * 1e6) {
+        uint8_t *b = NULL;
+        int64_t in[9], n = pion_ffmpeg_reader_next(h, &b, in);
+        if (n <= 0) {
+            EQ(n, 1);
+        }
+        pion_ffmpeg_free(b);
+        frames++;
+        end = in[1] + in[2];
+    }
+    int64_t stats[PION_FFMPEG_CAPTURE_CELLS];
+    EQ(pion_ffmpeg_reader_capture(h, stats), 0);
+    EQ(pion_ffmpeg_reader_close(h), 0);
+    printf("a screen that stands still: %d pictures in %.1f s, missing %" PRId64 "\n", frames, (double)end / 1e6, stats[PION_FFMPEG_CAPTURE_MISSING_FRAMES]);
+    CHECK(frames > seconds * 30 * 0.8);
+}
+
+#if defined(__APPLE__)
+// A part that does not lie on the screen is refused before anything is read, whatever its numbers add up to.
+static void test_parts(const screen_t *screen) {
+    const int w = screen->w, h = screen->h;
+    const int bad[][4] = {{-1, 0, 64, 64}, {0, -1, 64, 64}, {INT_MAX, 0, 64, 64}, {0, INT_MAX, 64, 64}, {INT_MIN, INT_MIN, 64, 64},
+                          {w - 63, 0, 64, 64}, {0, h - 63, 64, 64}, {0, 0, w + 2, 64}, {0, 0, 64, h + 2}, {1, 0, 0, 0}};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        screen_t s = *screen;
+        s.x = bad[i][0];
+        s.y = bad[i][1];
+        EQ(open_both(&s, NULL, bad[i][2], bad[i][3], 30), PION_FFMPEG_E_DEVICE_MODE);
+    }
+    screen_t none = *screen;
+    snprintf(none.id, sizeof(none.id), "%llu", (1ULL << 32) + strtoull(screen->id, NULL, 10)); // not the one of the lower 32 bits
+    EQ(open_both(&none, NULL, 64, 64, 30), -ENOENT);
+}
+
+// Closed in the middle of a picture, again and again: nobody waits for somebody who waits for them.
+static void test_closing(const screen_t *screen, const screen_t *sound) {
+    double most = 0;
+    for (int i = 0; i < 12; i++) {
+        int64_t h = open_both(screen, i % 2 ? sound : NULL, screen->w, screen->h, 60);
+        if (h <= 0) {
+            EQ(h, 1);
+        }
+        sleep_until(now_us() + 20000 + i * 1700);
+        int64_t from = now_us();
+        EQ(pion_ffmpeg_reader_close(h), 0);
+        double took = (double)(now_us() - from) / 1e3;
+        most = took > most ? took : most;
+    }
+    printf("closed 12 times in the middle, in %.0f ms at most\n", most);
+    CHECK(most < 2000); // after 5 s it lets go of a device that hangs
+}
+#endif
+
 // How many pictures a second there are at best: asks for more than anybody can give.
 static void measure(const screen_t *screen, int w, int h, double seconds) {
+    if (w > screen->w || h > screen->h) {
+        return;
+    }
     int64_t r = open_both(screen, NULL, w, h, 240);
     if (r <= 0) {
         EQ(r, 1);
@@ -444,7 +553,7 @@ static int look_at_file(const char *path, const char *size) {
     return 0;
 }
 
-int main(int argc, char **argv) {
+static int run(int argc, char **argv) {
     pion_ffmpeg_set_log_level(16);
     if (argc == 3) {
         return look_at_file(argv[1], argv[2]);
@@ -473,7 +582,11 @@ int main(int argc, char **argv) {
         sleep_until(now_us() + 1000);
     }
     int can_see = there[PION_FFMPEG_DEVICES_SCREEN] && atomic_load(&g_drawn) > 0;
+#if defined(__APPLE__)
+    int can_hear = there[PION_FFMPEG_DEVICES_MICROPHONE]; // if only that nothing is played
+#else
     int can_hear = there[PION_FFMPEG_DEVICES_MICROPHONE] && atomic_load(&g_played) > 0;
+#endif
     CHECK(can_see || !is_required("screen"));
     CHECK(can_hear || !is_required("sound"));
     if (can_see) {
@@ -490,6 +603,21 @@ int main(int argc, char **argv) {
     for (int i = 0; i < threads; i++) {
         CHECK(pthread_join(t[i], NULL) == 0);
     }
+#if defined(__APPLE__)
+    if (can_see) {
+        test_parts(&of[PION_FFMPEG_DEVICES_SCREEN]);
+        test_closing(&of[PION_FFMPEG_DEVICES_SCREEN], can_hear ? &of[PION_FFMPEG_DEVICES_MICROPHONE] : NULL);
+    }
+#endif
+    if (can_see) {
+        test_still(&of[PION_FFMPEG_DEVICES_SCREEN], seconds);
+    }
     printf("pion_ffmpeg_devices: all tests passed (FFmpeg %s)\n", pion_ffmpeg_version());
     return 0;
 }
+
+#if defined(__APPLE__)
+int main(int argc, char **argv) { return on_main_thread(run, argc, argv); }
+#else
+int main(int argc, char **argv) { return run(argc, argv); }
+#endif

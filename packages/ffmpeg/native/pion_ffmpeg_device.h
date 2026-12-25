@@ -1,8 +1,8 @@
 // Cameras, microphones and screens: a part of pion_ffmpeg.c, included once.
 //
 // Each device has a thread that opens it, takes from it without a pause and closes it. FFmpeg's devices keep little
-// or nothing by themselves (`avfoundation` the last picture only) and lose the rest without a word, so nobody else may
-// make them wait. What comes is put on the clock that nobody sets (`clock_to_mono`) and into a queue with two limits,
+// or nothing by themselves and lose the rest without a word, so nobody else may make them wait. Those of macOS are read
+// by packages/ffmpeg_devices itself (`pion_ffmpeg_system_t`), into the same queues. What comes is put on the clock that nobody sets (`clock_to_mono`) and into a queue with two limits,
 // which counts what it has no room for. The reader takes from the queues what it would else get from a demuxer.
 //
 // `capture_t` belongs to the reader and to the threads together (`refs`); its lock is a leaf. A thread that hangs in a
@@ -11,6 +11,7 @@
 #define PION_FFMPEG_DEVICE_H
 
 #include "pion_ffmpeg_clock.h"
+#include "pion_ffmpeg_system.h"
 #include <libavutil/time.h>
 
 #define GRAB_WAIT_MS 2             // between two questions to a device that answers at once
@@ -36,6 +37,9 @@ static const pion_ffmpeg_fake_t *_Atomic g_fake; // a thread that was stuck may 
 void pion_ffmpeg_test_fake(const pion_ffmpeg_fake_t *fake) { g_fake = fake; }
 #endif
 
+static const pion_ffmpeg_system_t *_Atomic g_system;
+void pion_ffmpeg_use_system(const pion_ffmpeg_system_t *system) { g_system = system; }
+
 typedef struct grabbed {
     AVPacket *pkt;
     int64_t at_us;  // by our clock
@@ -53,6 +57,8 @@ typedef struct grab {
 
     // Of its thread alone.
     AVFormatContext *fmt;
+    const pion_ffmpeg_system_t *system; // reads `device`, or NULL: FFmpeg reads
+    void *device;
     clock_map_t clock;
     // Of sound whose first times are not good (`is_held`), until they are: what came, one after the other.
     int settled;
@@ -112,7 +118,9 @@ static const source_t SOURCES[] = {
     {"v4l2", CLOCK_MONO, 0, 1, 0, 0},
     {"video4linux2,v4l2", CLOCK_MONO, 0, 1, 0, 0},
     {"dshow", CLOCK_OWN, 0, 1, 1, 0},
-    {"avfoundation", CLOCK_HOST, 0, 1, 1, 0},
+    {"mac-camera", CLOCK_MONO, 0, 1, 0, 0},
+    {"mac-microphone", CLOCK_MONO, 0, 0, 1, 0},
+    {"mac-screen", CLOCK_MONO, 0, 1, 0, 0},
     {"pulse", CLOCK_REAL, 1, 0, 1, 0},
     {"alsa", CLOCK_REAL, 1, 0, 1, 0},
 #if defined(PION_FFMPEG_TESTING)
@@ -145,7 +153,10 @@ static int is_device_id(const char *format, const char *id) {
             return 0;
         }
     }
-    if (strcmp(format, "dshow") == 0 || strcmp(format, "avfoundation") == 0) {
+    if (strcmp(format, "mac-screen") == 0) {
+        return id[strspn(id, "0123456789")] == 0;
+    }
+    if (strcmp(format, "dshow") == 0) {
         return strchr(id, ':') == NULL; // behind it FFmpeg takes the name of a second device, which nobody asked for
     }
     if (strcmp(format, "x11grab") == 0) {
@@ -291,16 +302,41 @@ static int32_t grab_check(const grab_t *g, const AVStream *st) {
     return 0;
 }
 
+// A device that FFmpeg does not read has a stream all the same, in microseconds.
+static AVStream *plain_stream(grab_t *g) {
+    g->fmt = avformat_alloc_context();
+    AVStream *st = g->fmt == NULL ? NULL : avformat_new_stream(g->fmt, NULL);
+    if (st != NULL) {
+        st->time_base = av_make_q(1, 1000000);
+    }
+    return st;
+}
+
+static int32_t system_open(grab_t *g) {
+    const pion_ffmpeg_system_t *s = g_system;
+    if (s == NULL || s->size != (int64_t)sizeof(*s)) {
+        return PION_FFMPEG_E_NO_DEVICES;
+    }
+    AVStream *st = plain_stream(g);
+    if (st == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int32_t rc = s->open(g->format, g->id, g->cells, capture_is_over, g->c, st->codecpar, &st->avg_frame_rate, &g->device);
+    if (rc != 0) {
+        return status_of(rc);
+    }
+    g->system = s;
+    return grab_check(g, st);
+}
+
 #if defined(PION_FFMPEG_TESTING)
 static int is_fake(const grab_t *g) { return strncmp(g->format, "fake-", 5) == 0; }
 
 static int32_t fake_open(grab_t *g) {
-    g->fmt = avformat_alloc_context();
-    AVStream *st = g->fmt == NULL ? NULL : avformat_new_stream(g->fmt, NULL);
+    AVStream *st = plain_stream(g);
     if (st == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    st->time_base = av_make_q(1, 1000000);
     int rc = g_fake->open(g->is_sound, st->codecpar, &st->avg_frame_rate);
     if (rc < 0) {
         avformat_free_context(g->fmt);
@@ -317,6 +353,10 @@ static int grab_read(grab_t *g, AVPacket *pkt, int64_t *now, int64_t *real) {
         return g_fake->read(g->is_sound, pkt, now, real);
     }
 #endif
+    if (g->system != NULL) {
+        *real = 0;
+        return g->system->read(g->device, pkt, now);
+    }
     int rc = av_read_frame(g->fmt, pkt);
     *now = now_us();
     *real = av_gettime();
@@ -329,6 +369,10 @@ static void grab_close(grab_t *g) {
         g_fake->close(g->is_sound);
     }
 #endif
+    if (g->system != NULL) {
+        g->system->close(g->device);
+        g->system = NULL;
+    }
     avformat_close_input(&g->fmt);
 }
 
@@ -338,6 +382,9 @@ static int32_t grab_open(grab_t *g) {
         return fake_open(g);
     }
 #endif
+    if (strncmp(g->format, "mac-", 4) == 0) {
+        return system_open(g);
+    }
     // The list of SOURCES, then once more whether FFmpeg takes it for a device: a format of files never opens here.
     const AVInputFormat *f = av_find_input_format(g->format);
     if (f == NULL) {
@@ -357,9 +404,7 @@ static int32_t grab_open(grab_t *g) {
     g->fmt->max_picture_buffer = GRAB_BYTES; // of `dshow`, whose own 3 MB hold no picture of 1080p
     AVDictionary *o = NULL;
     int rc = grab_options(g, &o);
-    const char *kind = strcmp(g->format, "dshow") == 0             ? (g->is_sound ? "audio=" : "video=")
-                       : strcmp(g->format, "avfoundation") == 0 && g->is_sound ? ":"
-                                                                               : "";
+    const char *kind = strcmp(g->format, "dshow") != 0 ? "" : g->is_sound ? "audio=" : "video=";
     char *url = av_asprintf("%s%s", kind, g->id);
     rc = rc < 0 ? rc : url == NULL ? AVERROR(ENOMEM) : avformat_open_input(&g->fmt, url, f, &o);
     av_free(url);
@@ -800,6 +845,7 @@ static int32_t capture_new(const char *text, int64_t text_len, const int64_t *ce
             !is_device_id(format, id) || (i == 1 && g->is_sound == c->grabs[0].is_sound) ||
             d[PION_FFMPEG_DCFG_WIDTH] < 0 || d[PION_FFMPEG_DCFG_HEIGHT] < 0 ||
             (d[PION_FFMPEG_DCFG_WIDTH] == 0) != (d[PION_FFMPEG_DCFG_HEIGHT] == 0) ||
+            (strcmp(format, "mac-screen") == 0 && d[PION_FFMPEG_DCFG_FPS] == 0) ||
             (d[PION_FFMPEG_DCFG_WIDTH] == 0 && source_of(format, g->is_sound)->is_looked_at) ||
             d[PION_FFMPEG_DCFG_FPS] < 0 || d[PION_FFMPEG_DCFG_FPS] > INT32_MAX || d[PION_FFMPEG_DCFG_FPS_DEN] < 1 ||
             d[PION_FFMPEG_DCFG_FPS_DEN] > INT32_MAX || d[PION_FFMPEG_DCFG_X] != (int32_t)d[PION_FFMPEG_DCFG_X] ||

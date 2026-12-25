@@ -45,8 +45,8 @@ test "refuses what is no device" {
     "x11grab :0 0,0", "x11grab :0 0,0,0x0", "x11grab host:0 0,0,640x480", "gdigrab title=Bank 0,0,640x480", "v4l2 http://example.com/",
   ] {
     let e = refused(open(o, video=Some(id)), id)
-    // A screen that cannot be here is told first.
-    if e != ffmpeg::FfmpegError::BadArg && e != ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE) {
+    // What cannot be here, or is not allowed, is told first.
+    if e != ffmpeg::FfmpegError::BadArg && e != ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE) && e != ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS) {
       panic(id + ": " + e.message())
     }
   }

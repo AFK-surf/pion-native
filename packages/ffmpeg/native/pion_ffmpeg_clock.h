@@ -14,8 +14,7 @@
 enum {
     CLOCK_MONO = 0, // that of `now_us`
     CLOCK_REAL = 1, // the time of day, which somebody may set
-    CLOCK_HOST = 2, // Apple's host time, which stands still while the machine sleeps
-    CLOCK_OWN = 3,  // any other: known only by when its packets came
+    CLOCK_OWN = 2,  // any other: known only by when its packets came
 };
 
 #define CLOCK_WINDOWS 4 // of CLOCK_WINDOW_US each: the least delay among them counts
@@ -87,13 +86,13 @@ static void clock_learn(clock_map_t *m, int64_t late, int64_t now) {
 }
 
 // When something happened, by our clock. `said` is the device's word, `now` ours when the packet came, and `other`
-// what the clock of the device's kind showed at that moment. FFmpeg averages the time of day for some devices, so
+// what the time of day was at that moment. FFmpeg averages the time of day for some devices, so
 // after somebody set it, or the machine slept, their word is worth nothing for seconds: `averaged` says that this is
 // such a one. Then what counts is when the packet came, less the delay known by then. Was it not known yet, it is
 // learned from what the device says once that agrees with itself again, and is taken for nothing until then.
 static int64_t clock_to_mono(clock_map_t *m, int64_t said, int64_t now, int64_t other, int averaged) {
     int64_t t = said;
-    if (m->kind == CLOCK_REAL || m->kind == CLOCK_HOST) {
+    if (m->kind == CLOCK_REAL) {
         int64_t offset = other - now, was = m->offset;
         int jumped = m->started && (offset - was > CLOCK_JUMP_US || offset - was < -CLOCK_JUMP_US);
         m->offset = offset;

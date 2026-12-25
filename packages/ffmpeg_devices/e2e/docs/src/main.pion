@@ -52,6 +52,10 @@ fn record(path : String, seconds : Int) -> Result[Unit, ffmpeg::FfmpegError] {
 fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
   match ffmpeg_devices::access(kind) {
     Allowed => None
+    NotAsked => match ffmpeg_devices::ask_access(kind) { // macOS shows its question; look at `access` again later
+      Ok(_) => Some("waiting for an answer")
+      Err(e) => Some(e.message())
+    }
     Denied => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()) // says where to change it
     Unsupported => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
   }

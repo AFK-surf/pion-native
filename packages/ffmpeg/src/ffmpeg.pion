@@ -882,7 +882,8 @@ pub fn Reader::open_parts(parts : Parts, options : ReadOptions) -> Result[Reader
 
 /// A camera, a microphone or a screen, for `Reader::open_devices`. The package `ffmpeg_devices` makes these.
 pub val struct DeviceSource {
-  /// FFmpeg's name of the kind of device: `v4l2`, `x11grab`, `pulse`, `alsa`, `gdigrab`, `dshow`, `avfoundation`.
+  /// FFmpeg's name of the kind of device: `v4l2`, `x11grab`, `pulse`, `alsa`, `gdigrab`, `dshow`; or `mac-camera`,
+  /// `mac-microphone`, `mac-screen`, which `ffmpeg_devices` reads itself.
   pub format : String
   /// Which one, as FFmpeg names it. Neither a path, but for `/dev/video` and a number, nor an address.
   pub id : String
@@ -2396,6 +2397,8 @@ pub let DEVICE_GONE : Int = -10124
 pub let NO_ACCESS : Int = -10125
 /// Nothing here can: another system, or a screen of Wayland.
 pub let NO_CAPTURE : Int = -10126
+/// macOS: the app's `Info.plist` does not say what it wants the camera or the microphone for.
+pub let NO_PURPOSE : Int = -10127
 
 /// Codes in `FfmpegError::Other` when streams cannot be copied; `message` describes each.
 /// The output container cannot hold a chosen stream, or a cover.

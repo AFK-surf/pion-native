@@ -22,7 +22,8 @@
 // The configuration record of stream `index` (`avcC`, `hvcC`, ...) into `*out`, freed with
 // pion_ffmpeg_free. info[7]: profile, level, bits per sample (each -1 = unknown), AVColorPrimaries and
 // AVColorTransferCharacteristic (2 = unknown), 1 when the duration of the input is only a guess from its size
-// and bit rate, and 1 when neither the file nor its pictures name a colour matrix. Returns the length of the record; 0 = the stream has none.
+// and bit rate, and the AVColorSpace that the file or its pictures name (2 = neither does, -1 = FFmpeg cannot tell, as it
+// has no decoder for them). Returns the length of the record; 0 = the stream has none.
 int64_t pion_ffmpeg_web_reader_config(int64_t reader, int32_t index, uint8_t **out, int64_t *info);
 
 // For files that do not say how long they are: reads some packets on without decoding them and gives in

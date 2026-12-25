@@ -121,7 +121,7 @@ These were tried on `test/smoke.html`:
 
 | | Chrome 158, 159 | Safari 27.2 | Firefox 162 (Linux) |
 |---|---|---|---|
-| H.264, VP9 | browser | browser | browser |
+| H.264, VP9 | browser | browser | browser; FFmpeg for what is not in BT.709 (without a name: below 720 lines), since Firefox makes RGB by colours it guesses |
 | HEVC | browser on a Mac | browser | FFmpeg |
 | MPEG-4 Part 2 | FFmpeg | FFmpeg | FFmpeg |
 | HDR in HEVC | browser on a Mac | browser, with 8 bits: up to 7 of 255 off | FFmpeg |

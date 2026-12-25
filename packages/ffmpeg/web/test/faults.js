@@ -131,6 +131,32 @@ const asRgb = (picture) => {
   return new VideoFrame(data, { format: 'BGRX', codedWidth, codedHeight, timestamp, duration });
 };
 
+// `misnamed`: the pictures as they are, but said to go by BT.709 whatever the file names, as Safari does.
+const misnamed = (picture) => {
+  const { visibleRect: { width: codedWidth, height: codedHeight }, timestamp, duration } = picture;
+  const c = new OffscreenCanvas(codedWidth, codedHeight).getContext('2d', { willReadFrequently: true });
+  c.drawImage(picture, 0, 0);
+  picture.close();
+  return i420(c.getImageData(0, 0, codedWidth, codedHeight).data, { codedWidth, codedHeight, timestamp, duration });
+};
+
+// Red, green and blue as BT.601 has them, called BT.709.
+const i420 = (rgba, { codedWidth: w, codedHeight: h, timestamp, duration }) => {
+  const out = new Uint8Array((w * h * 3) / 2);
+  for (let y = 0, i = 0; y < h; y++) {
+    for (let x = 0; x < w; x++, i += 4) {
+      const [r, g, b] = [rgba[i], rgba[i + 1], rgba[i + 2]];
+      out[y * w + x] = 16.5 + 0.2568 * r + 0.5041 * g + 0.0979 * b;
+      if (((x | y) & 1) !== 0) continue;
+      const at = w * h + (y >> 1) * (w >> 1) + (x >> 1);
+      out[at] = 128.5 - 0.1482 * r - 0.291 * g + 0.4392 * b;
+      out[at + ((w * h) >> 2)] = 128.5 + 0.4392 * r - 0.3678 * g - 0.0714 * b;
+    }
+  }
+  const colorSpace = { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: false };
+  return new VideoFrame(out, { format: 'I420', codedWidth: w, codedHeight: h, timestamp, duration, colorSpace });
+};
+
 // `reserved`: the decoder keeps that many pictures (`most`) to itself until more follow, as for B pictures.
 // `slowly`: it takes `ms` for each picture, beside the worker.
 // `dies`: the decoder gives up after `after` pictures. `stuck`: it takes everything and gives nothing.
@@ -147,7 +173,7 @@ if (typeof VideoDecoder !== 'undefined') {
       super({
         output: (picture) => {
           counts.decoded++;
-          if (++given <= (armed.get('dies')?.after ?? Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : picture);
+          if (++given <= (armed.get('dies')?.after ?? Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('misnamed') ? misnamed(picture) : picture);
           picture.close();
           if (this.state === 'closed') return;
           take('dies');

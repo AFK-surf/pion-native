@@ -336,6 +336,7 @@ pionc run packages/sqlite/e2e/threads
 pionc run packages/udp/e2e/threads
 pionc run packages/tcp/e2e/threads
 pionc run packages/aio/e2e/threads       # one program on every implementation
+pionc run packages/aio/e2e/docs          # its API.md and the examples in its READMEs against the code
 pionc run packages/netwatch/e2e/threads
 pionc run packages/fs_ops/e2e/threads
 pionc run packages/opus/e2e/threads

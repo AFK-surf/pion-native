@@ -1,0 +1,31 @@
+// What README.md and README.zh.md show and no example has. It only has to compile.
+
+import "aio"
+
+pub fn choose(world : World) -> Result[Array[aio::Io], aio::IoError] {
+  let chosen = aio::Io::open(world)? // the library chooses
+  let yours = aio::Io::open(world, backend=aio::Backend::Epoll)? // or you do
+  let scripted = aio::Fake::new().io() // or a test writes down what happens
+  Ok([chosen, yours, scripted])
+}
+
+/// The first 32 KB of a file, in two reads that go on together.
+pub fn read_two(io : aio::Io, file : aio::File, into : Bytes) -> Result[Unit, aio::IoError] {
+  let b = io.batch(ops=64, buf_size=16384)?
+  let _ = b.read_at(file, 0L, b.buf()?, tag=1L)?
+  let _ = b.read_at(file, 16384L, b.buf()?, tag=2L)?
+  while b.pending() > 0 {
+    for d in b.wait()? {
+      match d.event {
+        aio::Event::Read(_, at, buf, Ok(n)) => {
+          b.copy_out(buf, n, into, to=at.to_int())?
+          b.free(move buf)
+        }
+        aio::Event::Read(_, _, buf, Err(_)) => b.free(move buf)
+        _ => ()
+      }
+    }
+  }
+  b.close()
+  Ok(())
+}

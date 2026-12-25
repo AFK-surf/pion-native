@@ -96,8 +96,12 @@ build_rest() {
   "$PIONC" run packages/win_ops/e2e/threads
 }
 
-# The Linux runner has io_uring, so a run that leaves it out is a failure.
-run_aio() { PION_AIO_REQUIRE_URING=1 "$PIONC" run packages/aio/e2e/threads; }
+# Its documents against the code first. The Linux runner has io_uring, so a run that leaves it out is a failure.
+run_aio() {
+  "$PIONC" run packages/aio/e2e/docs &&
+    "$PIONC" run packages/aio/examples/hello &&
+    PION_AIO_REQUIRE_URING=1 "$PIONC" run packages/aio/e2e/threads
+}
 
 flags() { # option: once for every package of UDP_PKGS
   for pkg in $UDP_PKGS; do

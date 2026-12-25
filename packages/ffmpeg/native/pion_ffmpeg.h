@@ -77,7 +77,8 @@ void pion_ffmpeg_free(void *p);
 #define PION_FFMPEG_RCFG_RATE     4 // output sample rate; 0 = the source's
 #define PION_FFMPEG_RCFG_CHANNELS 5 // output channels; 0 = the source's
 #define PION_FFMPEG_RCFG_THREADS  6 // decoder threads; 0 = automatic
-#define PION_FFMPEG_RCFG_CELLS    7
+#define PION_FFMPEG_RCFG_UPRIGHT  7 // pictures as they are shown: turned, mirrored, with square pixels
+#define PION_FFMPEG_RCFG_CELLS    8
 
 // Opens a file (only FFmpeg's `file` protocol, also for whatever the file refers to), or a copy of
 // `data` (no protocol at all). Returns a handle or a negative status.

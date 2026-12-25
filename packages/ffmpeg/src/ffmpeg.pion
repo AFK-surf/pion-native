@@ -272,11 +272,15 @@ pub val struct ReadOptions {
   pub channels : Int
   /// Decoder threads. 0 is automatic.
   pub threads : Int
+  /// Pictures as players show them: turned the way the recording says (phones), mirrored where it says so, and
+  /// with square pixels. `width`, `height` and `Reader::info` are then about these: `rotation` is 0. Off, so
+  /// that programs which turn pictures by `StreamInfo.rotation` do not turn them twice.
+  pub upright : Bool
 }
 
 /// Both streams, pictures and samples as the source has them.
 pub fn read_options() -> ReadOptions {
-  ReadOptions::{ video: true, audio: true, width: 0, height: 0, sample_rate: 0, channels: 0, threads: 0 }
+  ReadOptions::{ video: true, audio: true, width: 0, height: 0, sample_rate: 0, channels: 0, threads: 0, upright: false }
 }
 
 #derive(Eq)
@@ -295,7 +299,7 @@ pub val struct StreamInfo {
   pub codec : String
   pub duration_us : Option[Int64]
   pub bit_rate : Int64
-  /// Size of the coded picture, before `rotation`.
+  /// Size of the coded picture, before `rotation`; as shown for a reader with `ReadOptions.upright`.
   pub width : Int
   pub height : Int
   pub pixel_format : String
@@ -376,6 +380,7 @@ fn read_cells(o : ReadOptions) -> Ptr {
     o.sample_rate.to_int64(),
     o.channels.to_int64(),
     o.threads.to_int64(),
+    flag(o.upright),
   ])
 }
 
@@ -526,15 +531,16 @@ pub fn probe(path : String) -> Result[MediaInfo, FfmpegError] {
   info
 }
 
-/// The picture shown at `pos_us`; with a size, scaled to it (see `ReadOptions`). `None` past the
-/// end of the video. To take many from one file, keep a `Reader` and `seek`.
+/// The picture shown at `pos_us`; with a size, scaled to it, and with `upright` turned as players show it (see
+/// `ReadOptions`): what a thumbnail of a phone's video needs. `None` past the end of the video. To take many from one file, keep a `Reader` and `seek`.
 pub fn picture_at(
   path : String,
   pos_us : Int64,
   width : Int = 0,
   height : Int = 0,
+  upright : Bool = false,
 ) -> Result[Option[VideoFrame], FfmpegError] {
-  let r = Reader::open(path, ReadOptions::{ ..read_options(), audio: false, width, height })?
+  let r = Reader::open(path, ReadOptions::{ ..read_options(), audio: false, width, height, upright })?
   let out = match r.seek(pos_us) {
     Ok(_) =>
     match r.read_frame() {

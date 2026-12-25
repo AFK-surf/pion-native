@@ -14,16 +14,6 @@ fn some[T](o : Option[T], what : String) -> T {
   }
 }
 
-// Phones store the picture as the sensor sees it, and beside it how to turn it.
-fn upright(rotation : Int) -> String {
-  match rotation {
-    90 => "transpose=clock"
-    180 => "hflip,vflip"
-    270 => "transpose=cclock"
-    _ => "null"
-  }
-}
-
 // Writes everything a graph gives now. Whether it has ended.
 fn drain(f : ffmpeg::Filter, w : ffmpeg::Writer) -> Result[Bool, ffmpeg::FfmpegError] {
   while true {
@@ -47,12 +37,12 @@ fn transcode(
   speed : String,
   encoder : String,
 ) -> Result[String, ffmpeg::FfmpegError] {
-  let r = ffmpeg::Reader::open(from, ffmpeg::read_options())?
+  let r = ffmpeg::Reader::open(from, ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), upright: true })?
   let info = r.info()?
   let v = info.streams[some(info.video, "no video in " + from)]
-  let mark = some(ffmpeg::picture_at(logo, 0L)?, "no picture in " + logo)
+  let mark = some(ffmpeg::picture_at(logo, 0L, upright=true)?, "no picture in " + logo)
 
-  let graph = "[in]\{upright(v.rotation)},scale=\{width}:-2:flags=lanczos,curves=all='0/0 0.25/0.33 0.6/0.72 1/1',hue=s=1.25[graded];"
+  let graph = "[in]scale=\{width}:-2:flags=lanczos,curves=all='0/0 0.25/0.33 0.6/0.72 1/1',hue=s=1.25[graded];"
   + "[graded][logo]overlay=x=W-w-32:y=32,setpts=PTS/\{speed},fps=\{v.fps_num}/\{v.fps_den}"
   let picture = ffmpeg::Filter::open(
     graph,

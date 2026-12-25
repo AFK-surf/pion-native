@@ -581,6 +581,11 @@ typedef struct decoder {
     int64_t next_us; // where the next frame starts if it does not say
 } decoder_t;
 
+// How a picture as it is stored becomes one as it is shown: rows become columns first, then it is mirrored.
+typedef struct turn {
+    int swap, flip_x, flip_y;
+} turn_t;
+
 typedef struct reader {
     AVFormatContext *fmt;
     AVIOContext *io; // from memory only
@@ -595,12 +600,13 @@ typedef struct reader {
     int64_t start_us; // the container's start time: 0 in the caller's time
     int64_t skip_us;  // after a seek, frames that end by then are dropped; UNKNOWN = none
 
-    int want_w, want_h, want_rate, want_channels, threads;
+    int want_w, want_h, want_rate, want_channels, threads, upright;
 
     struct SwsContext *sws;
     int sws_src_w, sws_src_h, sws_w, sws_h, sws_full;
     enum AVPixelFormat sws_format;
     enum AVColorSpace sws_matrix;
+    turn_t turn; // of the pictures that come out of `sws`
 
     SwrContext *swr;
     AVChannelLayout swr_in;
@@ -722,6 +728,7 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     r->want_rate = (int)cfg[PION_FFMPEG_RCFG_RATE];
     r->want_channels = (int)cfg[PION_FFMPEG_RCFG_CHANNELS];
     r->threads = (int)cfg[PION_FFMPEG_RCFG_THREADS];
+    r->upright = cfg[PION_FFMPEG_RCFG_UPRIGHT] != 0;
     r->pkt = av_packet_alloc();
     r->frame = av_frame_alloc();
     r->fmt = avformat_alloc_context();
@@ -861,8 +868,8 @@ int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format) {
     return n;
 }
 
-// Clockwise degrees that show the picture upright, from the stream's display matrix.
-static int64_t stream_rotation(const AVStream *st) {
+// The display matrix of a stream; 0 = it has none.
+static int stream_matrix(const AVStream *st, int32_t *matrix) {
     const uint8_t *data = NULL;
     size_t size = 0;
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 31, 0)
@@ -878,14 +885,65 @@ static int64_t stream_rotation(const AVStream *st) {
     if (data == NULL || size < 9 * sizeof(int32_t)) {
         return 0;
     }
+    memcpy(matrix, data, 9 * sizeof(int32_t));
+    return 1;
+}
+
+// Clockwise degrees that show the picture upright, from the stream's display matrix.
+static int64_t stream_rotation(const AVStream *st) {
     int32_t matrix[9];
-    memcpy(matrix, data, sizeof(matrix));
+    if (!stream_matrix(st, matrix)) {
+        return 0;
+    }
     double ccw = av_display_rotation_get(matrix);
     if (isnan(ccw)) {
         return 0;
     }
     long deg = lround(-ccw) % 360;
     return deg < 0 ? deg + 360 : deg;
+}
+
+// The turn that a display matrix asks for; 0 = it is none by quarters, mirrored or not. The matrix takes the
+// point (x, y) to (a x + c y, b x + d y) and is stored as a, b, u, c, d, v, ...
+static int matrix_turn(const int32_t *m, turn_t *turn) {
+    int64_t a = m[0], b = m[1], c = m[3], d = m[4];
+    int64_t straight = FFMIN(llabs(a), llabs(d)), across = FFMIN(llabs(b), llabs(c));
+    turn->swap = across > straight;
+    turn->flip_x = (turn->swap ? c : a) < 0;
+    turn->flip_y = (turn->swap ? b : d) < 0;
+    int64_t rest = turn->swap ? FFMAX(llabs(a), llabs(d)) : FFMAX(llabs(b), llabs(c));
+    if (rest * 100 <= FFMAX(straight, across) && straight != across) {
+        return 1;
+    }
+    memset(turn, 0, sizeof(*turn));
+    return 0;
+}
+
+// The size `*w` x `*h` pictures of a stream are shown with, and how to turn them; as they are unless the reader
+// was asked for upright ones. `f` is the picture, if there is one yet: it may say more than the stream.
+// 0 = it lies at an angle that is left to the caller.
+static int shown_as(reader_t *r, AVStream *st, AVFrame *f, int64_t *w, int64_t *h, turn_t *turn) {
+    memset(turn, 0, sizeof(*turn));
+    if (!r->upright) {
+        return 1;
+    }
+    AVRational sar = av_guess_sample_aspect_ratio(r->fmt, st, f);
+    if (sar.num > 0 && sar.den > 0) {
+        int64_t wide = av_rescale(*w, sar.num, sar.den);
+        *w = wide > 0 && size_ok(wide, *h) ? wide : *w; // else the shape is nonsense
+    }
+    int32_t matrix[9];
+    const AVFrameSideData *own = f == NULL ? NULL : av_frame_get_side_data(f, AV_FRAME_DATA_DISPLAYMATRIX);
+    if (own != NULL && own->size >= sizeof(matrix)) {
+        memcpy(matrix, own->data, sizeof(matrix));
+    } else if (!stream_matrix(st, matrix)) {
+        return 1;
+    }
+    int done = matrix_turn(matrix, turn);
+    if (turn->swap) {
+        FFSWAP(int64_t, *w, *h);
+    }
+    return done;
 }
 
 int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format) {
@@ -896,7 +954,7 @@ int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char 
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
-    const reader_t *r = s->obj;
+    reader_t *r = s->obj;
     if (index < 0 || (unsigned)index >= r->fmt->nb_streams) {
         release(s);
         return PION_FFMPEG_E_BAD_ARG;
@@ -920,6 +978,11 @@ int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char 
             info[6] = sar.den;
         }
         info[7] = stream_rotation(st);
+        if (r->upright) {
+            turn_t turn;
+            info[7] = shown_as(r, st, NULL, &info[1], &info[2], &turn) ? 0 : info[7];
+            info[5] = info[6] = 1;
+        }
         const char *name = av_get_pix_fmt_name(par->format);
         av_strlcpy(pixel_format, name == NULL ? "" : name, PION_FFMPEG_NAME_CAP);
     } else if (par->codec_type == AVMEDIA_TYPE_AUDIO) {
@@ -972,18 +1035,23 @@ static int32_t setup_sws(reader_t *r) {
     if (!size_ok(f->width, f->height)) {
         return PION_FFMPEG_E_LIMIT;
     }
+    int64_t own_w = f->width, own_h = f->height;
+    shown_as(r, r->fmt->streams[r->video.index], r->frame, &own_w, &own_h, &r->turn);
     if (w == 0 && h == 0) {
-        w = f->width;
-        h = f->height;
+        w = own_w;
+        h = own_h;
     } else if (w == 0) {
-        w = av_rescale(h, f->width, f->height);
+        w = av_rescale(h, own_w, own_h);
         w = w < 1 ? 1 : w;
     } else if (h == 0) {
-        h = av_rescale(w, f->height, f->width);
+        h = av_rescale(w, own_h, own_w);
         h = h < 1 ? 1 : h;
     }
     if (!size_ok(w, h)) {
         return PION_FFMPEG_E_LIMIT;
+    }
+    if (r->turn.swap) { // scaled first, then turned
+        FFSWAP(int64_t, w, h);
     }
     if (r->sws != NULL && r->sws_src_w == f->width && r->sws_src_h == f->height && r->sws_format == format &&
         r->sws_matrix == matrix && r->sws_full == full && r->sws_w == w && r->sws_h == h) {
@@ -1009,6 +1077,23 @@ static int32_t setup_sws(reader_t *r) {
     return 0;
 }
 
+// `from`, `w` x `h` pixels, turned into `to`. In squares, so that few rows are in use at a time.
+static void turn_picture(const uint8_t *from, int w, int h, turn_t turn, uint8_t *to) {
+    int64_t row = turn.swap ? h : w, rows = turn.swap ? w : h;
+    int64_t right = turn.flip_x ? -1 : 1, down = turn.flip_y ? -row : row; // where the next pixel is, and the next row
+    int64_t start = (turn.flip_x ? row - 1 : 0) + (turn.flip_y ? (rows - 1) * row : 0);
+    int64_t by_x = turn.swap ? down : right, by_y = turn.swap ? right : down;
+    for (int top = 0; top < h; top += 16) {
+        for (int left = 0; left < w; left += 16) {
+            for (int y = top; y < h && y < top + 16; y++) {
+                for (int x = left; x < w && x < left + 16; x++) {
+                    memcpy(to + (start + y * by_y + x * by_x) * 4, from + ((int64_t)y * w + x) * 4, 4);
+                }
+            }
+        }
+    }
+}
+
 static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, int64_t *info) {
     int32_t st = setup_sws(r);
     if (st != 0) {
@@ -1027,12 +1112,22 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
         free(rgba);
         return rc < 0 ? status_of(rc) : AVERROR_EXTERNAL;
     }
+    if (r->turn.swap || r->turn.flip_x || r->turn.flip_y) {
+        uint8_t *turned = malloc((size_t)size);
+        if (turned == NULL) {
+            free(rgba);
+            return PION_FFMPEG_E_NOMEM;
+        }
+        turn_picture(rgba, r->sws_w, r->sws_h, r->turn, turned);
+        free(rgba);
+        rgba = turned;
+    }
     *out = rgba;
     info[0] = PION_FFMPEG_KIND_VIDEO;
     info[1] = pts;
     info[2] = dur;
-    info[3] = r->sws_w;
-    info[4] = r->sws_h;
+    info[3] = r->turn.swap ? r->sws_h : r->sws_w;
+    info[4] = r->turn.swap ? r->sws_w : r->sws_h;
     return size;
 }
 

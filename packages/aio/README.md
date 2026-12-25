@@ -218,7 +218,7 @@ aio::Event::Sent(c, buf, sent) => {
 | `concurrent` | yes, up to `tasks` | same | same | same | same | always `NoConcurrency` |
 | Network operations of a batch | go on together | go on together | go on together | go on together | a thread each; `NoConcurrency` when there is no room | go on together |
 | Files in a batch hold up the rest | no | no | no | no | no | yes |
-| Buffers set aside while a `recv_all` is under way | up to half of them, 256 at most (none with `ops=1`); you cannot take these with `buf` before the last `recv_all` has ended | none | none | none | none | none |
+| Buffers set aside while a `recv_all` is under way | up to half of them, 256 at most (none with `ops=1`, nor before Linux 6.14); you cannot take these with `buf` before the last `recv_all` has ended | none | none | none | none | none |
 | Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | a pool, once a batch uses files | a pool, once a batch uses files; none for reads with `direct=true` | one for each waiting operation | none |
 
 Order, speed and what overtakes what differ everywhere. A program that needs two things to go on at once has to say so

@@ -16,6 +16,9 @@
 #include <libavutil/intreadwrite.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include <dirent.h>
 #include <math.h>
@@ -2880,6 +2883,613 @@ static void test_filter_race(void) {
             CHECK(pthread_create(&t[i], NULL, race_filter, &f) == 0);
         }
         usleep((useconds_t)(1000 * round));
+        EQ(pion_ffmpeg_filter_close(f), 0);
+        for (int i = 0; i < 4; i++) {
+            pthread_join(t[i], NULL);
+        }
+    }
+}
+
+// Graphs with several outputs.
+
+static int64_t outputs(const char *text, const char *labels, int64_t labels_len, const int64_t *cfg, int n) {
+    static char names[4096];
+    size_t len = strlen(text) + 1;
+    CHECK(len + (size_t)labels_len <= sizeof(names));
+    memcpy(names, text, len);
+    memcpy(names + len, labels, (size_t)labels_len);
+    return pion_ffmpeg_filter_open_outputs(names, (int64_t)len + labels_len, cfg, n);
+}
+
+static const int64_t PICTURES_AND_SOUND[] = {2, 1, 0, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0,
+                                             PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 2, 0};
+
+// What came out of one output: all of its bytes and numbers.
+typedef struct came {
+    int n;
+    uint32_t crc;
+} came_t;
+
+static void add_to(came_t *c, uint8_t *out, int64_t len, const int64_t *info) {
+    const AVCRC *table = av_crc_get_table(AV_CRC_32_IEEE_LE);
+    c->n++;
+    c->crc = av_crc(table, c->crc, (const uint8_t *)info, 8 * sizeof(*info));
+    c->crc = av_crc(table, c->crc, out, (size_t)len);
+    pion_ffmpeg_free(out);
+}
+
+// Sends the next picture (input 0) or block of sound (input 1), or the end after `most`.
+static void send_next(int64_t f, int input, int *sent, int most) {
+    static uint8_t rgba[W * H * 4];
+    static int16_t pcm[PER * 2];
+    int i = sent[input]++;
+    CHECK(i <= most);
+    if (i == most) {
+        EQ(pion_ffmpeg_filter_end(f, input), 0);
+    } else if (input == 0) {
+        paint(rgba, i % 50);
+        CHECK(pion_ffmpeg_filter_video(f, 0, rgba, sizeof(rgba), W, H, i * 40000) >= 0);
+    } else {
+        sound(pcm, i * PER, PER);
+        CHECK(pion_ffmpeg_filter_audio(f, 1, (uint8_t *)pcm, sizeof(pcm), PER, RATE, 2, PION_FFMPEG_UNKNOWN) >= 0);
+    }
+}
+
+// Several outputs give to the last bit what a graph for each gives, taken together or each by itself.
+static void test_outputs(void) {
+    enum { N = 60, OUTS = 4 };
+    static const char *const each[OUTS] = {"[v]hflip[a];[s]anullsink", "[v]scale=32:24[a];[s]anullsink",
+                                           "[v]fps=1[a];[s]anullsink", "[s]volume=0.5[a];[v]nullsink"};
+    came_t want[OUTS] = {{0, 0}}, got[OUTS];
+    int64_t info[PION_FFMPEG_FILTER_INFO_CELLS];
+    uint8_t *out = NULL;
+    for (int i = 0; i < OUTS; i++) {
+        int sent[2] = {0, 0};
+        int64_t n, f = graph(each[i], NAMES("v\0s"), PICTURES_AND_SOUND);
+        CHECK(f > 0);
+        while ((n = pion_ffmpeg_filter_next(f, &out, info)) != 0 || info[0] != 0) {
+            if (n > 0) {
+                add_to(&want[i], out, n, info);
+            } else {
+                EQ(n, 0);
+                send_next(f, (int)info[1], sent, N);
+            }
+        }
+        EQ(pion_ffmpeg_filter_close(f), 0);
+    }
+    CHECK(want[0].n == N && want[1].n == N && want[2].n >= 2 && want[2].n <= 4 && want[3].n == N);
+    static const char all[] = "[v]split=3[x][y][z];[x]hflip[big];[y]scale=32:24[small];[z]fps=1[thumb];[s]volume=0.5[loud]";
+    for (int way = 0; way < 2; way++) {
+        int64_t f = outputs(all, NAMES("v\0s\0big\0small\0thumb\0loud"), PICTURES_AND_SOUND, OUTS);
+        CHECK(f > 0);
+        EQ(pion_ffmpeg_filter_output_at(f, 1, info), 0);
+        CHECK(info[0] == PION_FFMPEG_KIND_VIDEO && info[1] == 32 && info[2] == 24 && info[3] == FPS * info[4]);
+        EQ(pion_ffmpeg_filter_output_at(f, 2, info), 0);
+        CHECK(info[3] == info[4]);
+        EQ(pion_ffmpeg_filter_output_at(f, 3, info), 0);
+        CHECK(info[0] == PION_FFMPEG_KIND_AUDIO && info[5] == RATE && info[6] == 2);
+        EQ(pion_ffmpeg_filter_output_at(f, OUTS, info), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_filter_output_at(f, -1, info), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_filter_next_of(f, OUTS, &out, info), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_filter_next_of(f, -2, &out, info), PION_FFMPEG_E_BAD_ARG);
+        memset(got, 0, sizeof(got));
+        int sent[2] = {0, 0}, ended[OUTS] = {0}, most = 0;
+        for (int i = 0, open = OUTS; open > 0;) {
+            int64_t n = pion_ffmpeg_filter_next_of(f, way == 0 ? -1 : i, &out, info);
+            CHECK(n >= 0);
+            int from = (int)info[PION_FFMPEG_FILTER_INFO_OUTPUT];
+            if (n > 0) {
+                CHECK(!ended[from] && (way == 0 || from == i));
+                add_to(&got[from], out, n, info);
+            } else if (info[0] == -1) {
+                if (way == 1 && i < 3) { // the one that waits for sound as well
+                    EQ(info[1], 0);
+                }
+                send_next(f, (int)info[1], sent, N);
+                most = FFMAX(most, abs(sent[0] - sent[1]));
+                i = (i + 1) % OUTS;
+            } else {
+                EQ(info[0], way == 0 ? -2 : 0);
+                CHECK(way == 1 || !ended[from]);
+                open -= !ended[from];
+                ended[from] = 1;
+                i = (i + 1) % OUTS;
+            }
+        }
+        EQ(pion_ffmpeg_filter_next_of(f, -1, &out, info), 0);
+        EQ(info[0], 0);
+        EQ(memcmp(got, want, sizeof(got)), 0);
+        CHECK(way == 1 || most <= 1); // pictures and sound are asked for in step
+        EQ(pion_ffmpeg_filter_close(f), 0);
+        EQ(pion_ffmpeg_filter_next_of(f, -1, &out, info), PION_FFMPEG_E_BAD_HANDLE);
+        EQ(pion_ffmpeg_filter_close_output(f, 0), PION_FFMPEG_E_BAD_HANDLE);
+        EQ(pion_ffmpeg_filter_output_at(f, 0, info), PION_FFMPEG_E_BAD_HANDLE);
+    }
+
+    static const char two[] = "[in]split[a][b]";
+    EQ(outputs(two, NAMES("in\0a"), ONE_VIDEO, 1), PION_FFMPEG_E_BAD_GRAPH); // one is left
+    EQ(outputs(two, NAMES("in\0a\0c"), ONE_VIDEO, 2), PION_FFMPEG_E_BAD_GRAPH);
+    EQ(outputs(two, NAMES("in\0a\0a"), ONE_VIDEO, 2), PION_FFMPEG_E_BAD_GRAPH);
+    EQ(outputs(two, NAMES("in\0a\0b\0c"), ONE_VIDEO, 3), PION_FFMPEG_E_BAD_GRAPH);
+    EQ(outputs("[in]split[a]", NAMES("in\0a\0b"), ONE_VIDEO, 2), PION_FFMPEG_E_BAD_GRAPH); // one has no name
+    EQ(outputs(two, NAMES("in\0a\0b"), ONE_VIDEO, 1), PION_FFMPEG_E_BAD_ARG);
+    EQ(outputs(two, NAMES("in\0a\0"), ONE_VIDEO, 2), PION_FFMPEG_E_BAD_ARG);
+    EQ(outputs(two, NAMES("in\0a\0b"), ONE_VIDEO, -1), PION_FFMPEG_E_BAD_ARG);
+    EQ(outputs(two, NAMES("in\0a\0b"), ONE_VIDEO, PION_FFMPEG_MAX_OUTPUTS + 1), PION_FFMPEG_E_BAD_ARG);
+    EQ(graph(two, NAMES("in"), ONE_VIDEO), PION_FFMPEG_E_BAD_GRAPH); // several need names
+}
+
+// Gives `f` pictures one by one and takes from any output, until all ended or after the call that needs picture
+// `most`. How many came of each, and after how many pictures each ended (-1: did not).
+static void run_any(int64_t f, int most, int *came, int *ended, int n) {
+    int64_t info[PION_FFMPEG_FILTER_INFO_CELLS];
+    uint8_t *out = NULL;
+    int sent[2] = {0, 0};
+    for (int i = 0; i < n; i++) {
+        came[i] = 0;
+        ended[i] = -1;
+    }
+    for (int calls = 0; calls < 100000; calls++) {
+        int64_t got = pion_ffmpeg_filter_next_of(f, -1, &out, info);
+        CHECK(got >= 0);
+        int from = (int)info[PION_FFMPEG_FILTER_INFO_OUTPUT];
+        if (got > 0) {
+            came[from]++;
+            pion_ffmpeg_free(out);
+        } else if (info[0] == -2) {
+            EQ(ended[from], -1);
+            ended[from] = sent[0];
+        } else if (info[0] == 0 || sent[0] == most) {
+            return;
+        } else {
+            send_next(f, 0, sent, most);
+        }
+    }
+    CHECK(0); // goes on for ever
+}
+
+// Outputs that end early, never give anything, are closed, or never end by themselves.
+static void test_output_ends(void) {
+    int came[3], ended[3];
+    int64_t info[PION_FFMPEG_FILTER_INFO_CELLS];
+    uint8_t *out = NULL;
+
+    int64_t f = outputs("[in]split=3[a][b][c];[a]trim=end_frame=3[x];[b]select=0[y];[c]null[z]", NAMES("in\0x\0y\0z"), ONE_VIDEO, 3);
+    CHECK(f > 0);
+    run_any(f, 20, came, ended, 3);
+    CHECK(came[0] == 3 && came[1] == 0 && came[2] == 20);
+    CHECK(ended[0] >= 3 && ended[0] <= 5 && ended[1] == -1 && ended[2] == -1);
+    EQ(pion_ffmpeg_filter_end(f, 0), 0);
+    run_any(f, 0, came, ended, 3);
+    CHECK(came[0] + came[1] + came[2] == 0 && ended[0] == -1 && ended[1] == 0 && ended[2] == 0);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+
+    // All want no more: neither does the input.
+    f = outputs("[in]split[a][b];[a]trim=end_frame=2[x];[b]trim=end_frame=4[y]", NAMES("in\0x\0y"), ONE_VIDEO, 2);
+    CHECK(f > 0);
+    run_any(f, 20, came, ended, 2);
+    CHECK(came[0] == 2 && came[1] == 4 && ended[0] >= 2 && ended[1] >= 4 && ended[1] <= 6);
+    static const uint8_t rgba[W * H * 4];
+    EQ(pion_ffmpeg_filter_video(f, 0, rgba, sizeof(rgba), W, H, PION_FFMPEG_UNKNOWN), 0);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+
+    // One that no input feeds goes as far as the inputs, and with none left it goes on until it is closed.
+    f = outputs("[in]null[a];color=s=32x32:r=50[c]", NAMES("in\0a\0c"), ONE_VIDEO, 2);
+    CHECK(f > 0);
+    run_any(f, 25, came, ended, 2);
+    CHECK(came[0] == 25 && came[1] >= 48 && came[1] <= 53);
+    EQ(pion_ffmpeg_filter_end(f, 0), 0);
+    int pictures = 0;
+    for (int i = 0; i < 200; i++) {
+        int64_t n = pion_ffmpeg_filter_next_of(f, -1, &out, info);
+        CHECK(n > 0 || (n == 0 && info[0] == -2 && info[PION_FFMPEG_FILTER_INFO_OUTPUT] == 0));
+        pictures += n > 0;
+        pion_ffmpeg_free(out);
+    }
+    EQ(pictures, 199);
+    EQ(pion_ffmpeg_filter_close_output(f, 1), 0);
+    EQ(pion_ffmpeg_filter_next_of(f, -1, &out, info), 0);
+    EQ(info[0], 0);
+    EQ(pion_ffmpeg_filter_next_of(f, 1, &out, info), 0);
+    EQ(info[0], 0);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+
+    // The same where its frames have no times.
+    f = outputs("[in]null[a];color=s=32x32,setpts=NAN[c]", NAMES("in\0a\0c"), ONE_VIDEO, 2);
+    CHECK(f > 0);
+    run_any(f, 5, came, ended, 2);
+    CHECK(came[0] == 5 && came[1] > 0 && came[1] < 500);
+    EQ(pion_ffmpeg_filter_end(f, 0), 0);
+    for (int i = 0; i < 200; i++) {
+        CHECK(pion_ffmpeg_filter_next_of(f, -1, &out, info) > 0 || info[0] == -2);
+        pion_ffmpeg_free(out);
+    }
+    EQ(pion_ffmpeg_filter_close(f), 0);
+
+    // One that is behind comes first, however much another has.
+    f = outputs("color=s=32x32:r=50[c];[in]reverse[a]", NAMES("in\0c\0a"), ONE_VIDEO, 2);
+    if (f == PION_FFMPEG_E_NO_FILTER) {
+        puts("skipped: reverse, no filter");
+    } else {
+        CHECK(f > 0);
+        run_any(f, 25, came, ended, 2);
+        CHECK(came[1] == 0);
+        EQ(pion_ffmpeg_filter_end(f, 0), 0);
+        pictures = 0;
+        for (int i = 0; i < 200; i++) {
+            int64_t n = pion_ffmpeg_filter_next_of(f, -1, &out, info);
+            CHECK(n >= 0);
+            pictures += n > 0 && info[PION_FFMPEG_FILTER_INFO_OUTPUT] == 1;
+            pion_ffmpeg_free(out);
+        }
+        EQ(pictures, 25);
+        EQ(pion_ffmpeg_filter_close(f), 0);
+    }
+
+    // One that has frames for ever once it got some does not keep the input from being asked for.
+    f = outputs("[in]split[a][b];[a]loop=-1:2[x];[b]null[y]", NAMES("in\0x\0y"), ONE_VIDEO, 2);
+    CHECK(f > 0);
+    run_any(f, 20, came, ended, 2);
+    CHECK(came[0] >= 20 && came[1] == 20);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+
+    // An output whose times never move (closed or open) neither hangs nor starves another after `end` or with 0 inputs.
+    static const char *const stuck_graphs[] = {
+        "color=s=32x32,setpts=NAN[c];[in]tpad=stop_mode=clone:stop_duration=0.2[a]",
+        "[in]split[x][y];[x]loop=-1:2,setpts=NAN[c];[y]tpad=stop_mode=clone:stop_duration=0.2[a]",
+    };
+    for (int g = 0; g < 2; g++) {
+        for (int close_c = 0; close_c < 2; close_c++) {
+            f = outputs(stuck_graphs[g], NAMES("in\0c\0a"), ONE_VIDEO, 2);
+            CHECK(f > 0);
+            if (close_c) {
+                EQ(pion_ffmpeg_filter_close_output(f, 0), 0);
+            }
+            run_any(f, 3, came, ended, 2);
+            EQ(pion_ffmpeg_filter_end(f, 0), 0);
+            int got_a = 0, a_over = 0;
+            for (int i = 0; i < 300; i++) {
+                int64_t n = pion_ffmpeg_filter_next_of(f, -1, &out, info);
+                CHECK(n >= 0);
+                pion_ffmpeg_free(out);
+                if (n > 0 && info[PION_FFMPEG_FILTER_INFO_OUTPUT] == 1) {
+                    got_a++;
+                } else if (n == 0 && info[0] == -2 && info[PION_FFMPEG_FILTER_INFO_OUTPUT] == 1) {
+                    a_over = 1;
+                    if (!close_c) {
+                        break;
+                    }
+                } else if (n == 0 && info[0] == 0) {
+                    CHECK(close_c);
+                    break;
+                }
+            }
+            CHECK(got_a >= 4 && a_over);
+            EQ(pion_ffmpeg_filter_close(f), 0);
+        }
+    }
+
+    // The same with 0 inputs.
+    static const int64_t NO_INPUTS[] = {0, 0, 0, 0};
+    for (int close_c = 0; close_c < 2; close_c++) {
+        f = outputs("color=s=32x32,setpts=NAN[c];color=s=32x32:d=0.2[a]", NAMES("c\0a"), NO_INPUTS, 2);
+        CHECK(f > 0);
+        if (close_c) {
+            EQ(pion_ffmpeg_filter_close_output(f, 0), 0);
+        }
+        int got_a = 0, a_over = 0;
+        for (int i = 0; i < 300; i++) {
+            int64_t n = pion_ffmpeg_filter_next_of(f, -1, &out, info);
+            CHECK(n >= 0);
+            pion_ffmpeg_free(out);
+            if (n > 0 && info[PION_FFMPEG_FILTER_INFO_OUTPUT] == 1) {
+                got_a++;
+            } else if (n == 0 && info[0] == -2 && info[PION_FFMPEG_FILTER_INFO_OUTPUT] == 1) {
+                a_over = 1;
+                if (!close_c) {
+                    break;
+                }
+            } else if (n == 0 && info[0] == 0) {
+                CHECK(close_c);
+                break;
+            }
+        }
+        CHECK(got_a >= 4 && a_over);
+        EQ(pion_ffmpeg_filter_close(f), 0);
+    }
+
+    // An independent source does not chase a high input PTS (e.g. 10 h) for millions of frames.
+    for (int close_c = 0; close_c < 2; close_c++) {
+        f = outputs("color=s=32x32:r=50[c];[in]tpad=stop_mode=clone:stop_duration=0.2[a]", NAMES("in\0c\0a"), ONE_VIDEO, 2);
+        CHECK(f > 0);
+        if (close_c) {
+            EQ(pion_ffmpeg_filter_close_output(f, 0), 0);
+        }
+        static const uint8_t pic[W * H * 4];
+        EQ(pion_ffmpeg_filter_video(f, 0, pic, sizeof(pic), W, H, 36000LL * 1000000LL), 1);
+        int c_frames = 0, got_a = 0, asked = 0;
+        for (int i = 0; i < 200 && !asked; i++) {
+            int64_t n = pion_ffmpeg_filter_next_of(f, -1, &out, info);
+            CHECK(n >= 0);
+            pion_ffmpeg_free(out);
+            if (n > 0) {
+                c_frames += info[PION_FFMPEG_FILTER_INFO_OUTPUT] == 0;
+                got_a += info[PION_FFMPEG_FILTER_INFO_OUTPUT] == 1;
+            } else {
+                EQ(info[0], -1);
+                asked = 1;
+            }
+        }
+        CHECK(asked && got_a == 1 && (close_c ? c_frames == 0 : c_frames <= 64));
+        EQ(pion_ffmpeg_filter_close(f), 0);
+    }
+
+    // Closed at once, in the middle, all of them; twice does nothing.
+    f = outputs("[in]split[a][b]", NAMES("in\0a\0b"), ONE_VIDEO, 2);
+    CHECK(f > 0);
+    EQ(pion_ffmpeg_filter_close_output(f, 2), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_filter_close_output(f, -1), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_filter_close_output(f, 0), 0);
+    EQ(pion_ffmpeg_filter_close_output(f, 0), 0);
+    run_any(f, 5, came, ended, 2);
+    CHECK(came[0] == 0 && came[1] == 5 && ended[0] == -1);
+    EQ(pion_ffmpeg_filter_close_output(f, 1), 0);
+    EQ(pion_ffmpeg_filter_next_of(f, -1, &out, info), 0);
+    EQ(info[0], 0);
+    EQ(pion_ffmpeg_filter_video(f, 0, rgba, sizeof(rgba), W, H, PION_FFMPEG_UNKNOWN), 0);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+
+    // A graph without names has one output, and both ways to take from it.
+    f = graph1("fps=50");
+    CHECK(f > 0);
+    run_any(f, 10, came, ended, 1);
+    CHECK(came[0] >= 17 && came[0] <= 20);
+    EQ(pion_ffmpeg_filter_end(f, 0), 0);
+    int more = 0;
+    while (pion_ffmpeg_filter_next(f, &out, info) > 0) {
+        pion_ffmpeg_free(out);
+        more++;
+    }
+    EQ(info[0], 0);
+    EQ(came[0] + more, 20);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+}
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && !defined(__clang__)
+static int64_t memory_used(void) {
+    long pages = 0;
+    malloc_trim(0);
+    FILE *f = fopen("/proc/self/statm", "r");
+    CHECK(f != NULL && fscanf(f, "%*d %ld", &pages) == 1);
+    fclose(f);
+    return pages * (int64_t)sysconf(_SC_PAGESIZE);
+}
+#else
+static int64_t memory_used(void) { return 0; }
+#endif
+
+// Who takes from one output only is stopped before the other takes all memory, and loses nothing by it.
+static void test_output_full(void) {
+    enum { SIDE = 2048, N = 40 };
+    int64_t info[PION_FFMPEG_FILTER_INFO_CELLS];
+    uint8_t *out = NULL;
+    const int64_t size = (int64_t)SIDE * SIDE * 4;
+    for (int way = 0; way < 2; way++) {
+        int64_t f = outputs("[in]split[a][b];[b]scale=2048:2048[c]", NAMES("in\0a\0c"), ONE_VIDEO, 2);
+        CHECK(f > 0);
+        int sent[2] = {0, 0}, came = 0, others = 0, full = 0;
+        for (;;) {
+            int64_t n = pion_ffmpeg_filter_next_of(f, 0, &out, info);
+            if (n == PION_FFMPEG_E_OUTPUT_FULL) {
+                EQ(pion_ffmpeg_filter_next_of(f, 0, &out, info), PION_FFMPEG_E_OUTPUT_FULL);
+                EQ(pion_ffmpeg_filter_next(f, &out, info), PION_FFMPEG_E_OUTPUT_FULL);
+                int64_t waits = sent[0] - others;
+                CHECK(waits * size > PION_FFMPEG_FILTER_HELD_BYTES - size && (waits - 2) * size <= PION_FFMPEG_FILTER_HELD_BYTES);
+                full++;
+                if (way == 0) {
+                    EQ(pion_ffmpeg_filter_close_output(f, 1), 0);
+                    continue;
+                }
+                for (int i = 0; i < 10; i++) { // what waits is there without more pictures
+                    EQ(pion_ffmpeg_filter_next_of(f, 1, &out, info), size);
+                    EQ(info[1], others++ * 40000);
+                    pion_ffmpeg_free(out);
+                }
+            } else if (n > 0) {
+                EQ(info[1], came++ * 40000);
+                pion_ffmpeg_free(out);
+            } else {
+                EQ(n, 0);
+                if (info[0] == 0) {
+                    break;
+                }
+                send_next(f, 0, sent, N);
+            }
+        }
+        EQ(came, N);
+        CHECK(way == 0 ? full == 1 : full >= 2);
+        while (way == 1 && pion_ffmpeg_filter_next_of(f, 1, &out, info) > 0) {
+            EQ(info[1], others++ * 40000);
+            pion_ffmpeg_free(out);
+        }
+        EQ(others, way == 0 ? 0 : N);
+        EQ(pion_ffmpeg_filter_close(f), 0);
+    }
+
+    // The same for pictures that the graph makes itself, where no input is ever asked for.
+    int64_t f = outputs("[in]null[a];color=s=2048x2048,split[b][c]", NAMES("in\0a\0b\0c"), ONE_VIDEO, 3);
+    CHECK(f > 0);
+    int64_t got = 0;
+    for (int i = 0; i < N && got != PION_FFMPEG_E_OUTPUT_FULL; i++) {
+        got = pion_ffmpeg_filter_next_of(f, 1, &out, info);
+        CHECK(got == size || got == PION_FFMPEG_E_OUTPUT_FULL);
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, PION_FFMPEG_E_OUTPUT_FULL);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+
+    // The same with sound.
+    static const int64_t second[] = {1, 1, 0, 0, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 2, 0};
+    static int16_t pcm[RATE * 2];
+    const int most = (int)(PION_FFMPEG_FILTER_HELD_BYTES / (int64_t)sizeof(pcm));
+    f = outputs("[in]asplit=3[a][b][c];[b][c]amix[d]", NAMES("in\0a\0d"), second, 2);
+    CHECK(f > 0);
+    int seconds = 0;
+    for (int64_t n = 0; n != PION_FFMPEG_E_OUTPUT_FULL;) {
+        n = pion_ffmpeg_filter_next_of(f, 0, &out, info);
+        CHECK(n >= 0 || n == PION_FFMPEG_E_OUTPUT_FULL);
+        pion_ffmpeg_free(out);
+        if (n == 0) {
+            EQ(info[0], -1);
+            CHECK(++seconds <= most + 2);
+            EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, sizeof(pcm), 0, RATE, 2, PION_FFMPEG_UNKNOWN), 1);
+        }
+    }
+    CHECK(seconds > most / 2);
+    // Closed, it frees what waited, and what comes afterwards.
+    EQ(pion_ffmpeg_filter_close_output(f, 1), 0);
+    int64_t before = memory_used();
+    for (int i = 0; i < 2 * most; i++) {
+        int64_t n = pion_ffmpeg_filter_next_of(f, 0, &out, info);
+        CHECK(n >= 0);
+        pion_ffmpeg_free(out);
+        if (n == 0) {
+            EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, sizeof(pcm), 0, RATE, 2, PION_FFMPEG_UNKNOWN), 1);
+        }
+    }
+    CHECK(memory_used() - before < PION_FFMPEG_FILTER_HELD_BYTES / 4);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+
+    // A closed output is asked for frames all the same: `loudnorm` takes a little each time, and the rest piles up
+    // before it.
+    f = outputs("[in]asplit[a][b];[b]loudnorm[d]", NAMES("in\0a\0d"), second, 2);
+    CHECK(f > 0);
+    EQ(pion_ffmpeg_filter_close_output(f, 1), 0);
+    before = memory_used();
+    for (int sent = 0; sent < 120;) {
+        int64_t n = pion_ffmpeg_filter_next_of(f, 0, &out, info);
+        CHECK(n >= 0);
+        pion_ffmpeg_free(out);
+        if (n == 0) {
+            sent++;
+            EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, sizeof(pcm), 0, RATE, 2, PION_FFMPEG_UNKNOWN), 1);
+        }
+    }
+    CHECK(memory_used() - before < PION_FFMPEG_FILTER_HELD_BYTES / 4);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+
+    // An input that leads only to a closed output is over, and the mixer behind it does not wait for it.
+    static const int64_t both[] = {2, 1, 0, 0, PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 2, 0,
+                                   PION_FFMPEG_KIND_AUDIO, 0, 0, 0, 0, RATE, 2, 0};
+    f = outputs("[x]asplit[a][b];[b][y]amix[d]", NAMES("x\0y\0a\0d"), both, 2);
+    CHECK(f > 0);
+    EQ(pion_ffmpeg_filter_close_output(f, 1), 0);
+    EQ(pion_ffmpeg_filter_audio(f, 1, (uint8_t *)pcm, sizeof(pcm), 0, RATE, 2, PION_FFMPEG_UNKNOWN), 0);
+    before = memory_used();
+    for (int i = 0; i < 2 * most; i++) {
+        int64_t n = pion_ffmpeg_filter_next_of(f, -1, &out, info);
+        CHECK(n >= 0);
+        pion_ffmpeg_free(out);
+        if (n == 0) {
+            EQ(info[0], -1);
+            EQ(info[1], 0);
+            EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)pcm, sizeof(pcm), 0, RATE, 2, PION_FFMPEG_UNKNOWN), 1);
+        }
+    }
+    CHECK(memory_used() - before < PION_FFMPEG_FILTER_HELD_BYTES / 4);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+}
+
+// The notes are those of the frame given last, whichever output it was of and however long it waited.
+static void test_output_notes(void) {
+    int64_t info[PION_FFMPEG_FILTER_INFO_CELLS];
+    uint8_t *out = NULL;
+    const char *value = NULL;
+    int64_t f = outputs("[in]split[a][b];[a]metadata=add:key=who:value=one[x];[b]metadata=add:key=who:value=two[y]",
+                        NAMES("in\0x\0y"), ONE_VIDEO, 2);
+    CHECK(f > 0);
+    int sent[2] = {0, 0};
+    for (int i = 0; i < 3; i++) {
+        send_next(f, 0, sent, 9);
+    }
+    static const int order[] = {0, 1, 1, 0, 0, 1};
+    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+        CHECK(pion_ffmpeg_filter_next_of(f, order[i], &out, info) > 0);
+        pion_ffmpeg_free(out);
+        CHECK(noted(f, "who", &value) && strcmp(value, order[i] == 0 ? "one" : "two") == 0);
+    }
+    EQ(pion_ffmpeg_filter_next_of(f, 0, &out, info), 0);
+    CHECK(!noted(f, "", &value));
+    EQ(pion_ffmpeg_filter_close(f), 0);
+}
+
+// What one way through the graph fails with ends all of it, after what had come out.
+static void test_output_fails(void) {
+    int64_t info[PION_FFMPEG_FILTER_INFO_CELLS];
+    uint8_t *out = NULL;
+    for (int way = -1; way < 2; way++) {
+        int64_t f = outputs("[in]split[a][b];[b]scale=w='if(gte(n,3),2147483000,32)':h=24:eval=frame[c]", NAMES("in\0a\0c"), ONE_VIDEO, 2);
+        CHECK(f > 0);
+        int sent[2] = {0, 0}, came[2] = {0, 0};
+        int64_t n = 0;
+        while (sent[0] < 20) {
+            n = pion_ffmpeg_filter_next_of(f, way, &out, info);
+            if (n < 0) {
+                break;
+            }
+            if (n > 0) {
+                came[info[PION_FFMPEG_FILTER_INFO_OUTPUT]]++;
+                pion_ffmpeg_free(out);
+            } else {
+                send_next(f, 0, sent, 20);
+            }
+        }
+        CHECK(n < 0 && n != PION_FFMPEG_E_LIMIT && n != AVERROR_BUG); // its own error, not one about a frame it gave
+        for (int i = 0; i < 2; i++) {
+            int64_t m;
+            while ((m = pion_ffmpeg_filter_next_of(f, i, &out, info)) > 0) {
+                came[i]++;
+                pion_ffmpeg_free(out);
+            }
+            EQ(m, n);
+            EQ(pion_ffmpeg_filter_next_of(f, i, &out, info), n);
+        }
+        EQ(pion_ffmpeg_filter_next_of(f, -1, &out, info), n);
+        // The last picture sent is the one that failed, and the other way it may have got through. None is lost.
+        CHECK(sent[0] >= 3 && sent[0] <= 5);
+        EQ(came[1], sent[0] - 1);
+        CHECK(came[0] == sent[0] || came[0] == sent[0] - 1);
+        EQ(pion_ffmpeg_filter_close(f), 0);
+    }
+}
+
+static void *race_outputs(void *arg) {
+    int64_t f = *(int64_t *)arg;
+    static const uint8_t rgba[W * H * 4];
+    for (int i = 0; i < 100000; i++) {
+        int64_t info[PION_FFMPEG_FILTER_INFO_CELLS];
+        uint8_t *out = NULL;
+        int64_t n = i % 2 == 0 ? pion_ffmpeg_filter_video(f, 0, rgba, sizeof(rgba), W, H, PION_FFMPEG_UNKNOWN)
+                    : i == 41  ? pion_ffmpeg_filter_close_output(f, 2)
+                               : pion_ffmpeg_filter_next_of(f, i / 2 % 4 - 1, &out, info);
+        pion_ffmpeg_free(out);
+        if (n == PION_FFMPEG_E_BAD_HANDLE) {
+            return NULL;
+        }
+        CHECK(n >= 0);
+    }
+    return NULL;
+}
+
+static void test_output_race(void) {
+    for (int round = 0; round < 8; round++) {
+        int64_t f = outputs("[in]split=3[a][b][c];[b]hflip[d];[c]fps=5[e]", NAMES("in\0a\0d\0e"), ONE_VIDEO, 3);
+        CHECK(f > 0);
+        pthread_t t[4];
+        for (int i = 0; i < 4; i++) {
+            CHECK(pthread_create(&t[i], NULL, race_outputs, &f) == 0);
+        }
+        sleep_ms(round);
         EQ(pion_ffmpeg_filter_close(f), 0);
         for (int i = 0; i < 4; i++) {
             pthread_join(t[i], NULL);
@@ -7498,6 +8108,12 @@ int main(void) {
     test_filter_chain();
     test_filter_damaged();
     test_filter_race();
+    test_outputs();
+    test_output_ends();
+    test_output_full();
+    test_output_notes();
+    test_output_fails();
+    test_output_race();
     test_copy_whole();
     test_cut();
     test_wrap();

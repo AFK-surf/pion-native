@@ -78,12 +78,13 @@ extern "C" fn pion_ffmpeg_encode_image(
   out : Ptr,
 ) -> Int64
 extern "C" fn pion_ffmpeg_writer_close(h : Int64) -> Int
-extern "C" fn pion_ffmpeg_filter_open(names : Ptr, names_len : Int64, cfg : Ptr) -> Int64
-extern "C" fn pion_ffmpeg_filter_output(h : Int64, info : Ptr) -> Int
+extern "C" fn pion_ffmpeg_filter_open_outputs(names : Ptr, names_len : Int64, cfg : Ptr, outputs : Int) -> Int64
+extern "C" fn pion_ffmpeg_filter_output_at(h : Int64, index : Int, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_filter_video(h : Int64, index : Int, rgba : Ptr, len : Int64, width : Int, height : Int, pts_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_filter_audio(h : Int64, index : Int, pcm : Ptr, len : Int64, samples : Int, rate : Int, channels : Int, pts_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_filter_end(h : Int64, index : Int) -> Int
-extern "C" fn pion_ffmpeg_filter_next(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_filter_next_of(h : Int64, index : Int, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_filter_close_output(h : Int64, index : Int) -> Int
 extern "C" fn pion_ffmpeg_filter_notes(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_missing(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_close(h : Int64) -> Int
@@ -142,7 +143,8 @@ pub enum FfmpegError {
   NoFilter
   /// The filter has no such option.
   BadFilterOption
-  /// The graph is malformed, does not use every input once, leaves not exactly one output, or has a loop.
+  /// The graph is malformed, does not use every input once, or has a loop; or what it leaves open is not one output,
+  /// nor those that `outputs` names.
   BadGraph
   Other(Int)
 }
@@ -1641,6 +1643,17 @@ pub enum Filtered {
   End
 }
 
+/// What `Filter::receive_any` gives. The first number is that of the output.
+pub enum AnyFiltered {
+  Out(Int, Frame)
+  /// The graph gives nothing more before the input of that index gets a frame, or its `end`.
+  Needs(Int)
+  /// That output has no more frames; it is told once. The others may have.
+  OutputEnd(Int)
+  /// No output has more.
+  End
+}
+
 pub enum Missing {
   /// These have no shape in the font, nor in one that could stand in. A box is in their place, or nothing.
   Characters(String)
@@ -1657,7 +1670,7 @@ pub val struct MissingText {
   pub what : Missing
 }
 
-/// A running filter graph with any number of inputs and one output. Copies share one native graph.
+/// A running filter graph with any number of inputs and outputs. Copies share one native graph.
 pub val struct Filter {
   priv handle : Int64
 }
@@ -1686,6 +1699,11 @@ pub fn filter_path(path : String) -> String {
 /// first open end without one. It must use every input once (`split` makes more of one) and leave
 /// one output open. Sound comes out as `sample_format`, pictures as `pixels`, whatever the inputs have.
 ///
+/// For several outputs, at most 64, name them all in `outputs`, by their labels in the graph:
+/// `[in]split[a][b];[b]scale=640:-2[small]` with `outputs=["a", "small"]`. Their order gives the numbers that
+/// `output`, `receive`, `receive_any` and `close_output` go by. The input is decoded and the shared part of the graph
+/// run once for all of them.
+///
 /// The graph may read the files whose absolute paths are in `files`, and no others: `lut3d`,
 /// `subtitles`, `ass`, `movie`, `arnndn`, `fontfile` of `drawtext`. Write a path into it with
 /// `filter_path`. Only regular files, and folders for `fontsdir`, can be listed (`BadArg`), and nobody you
@@ -1706,6 +1724,7 @@ pub fn Filter::open(
   sample_format : SampleFormat = SampleFormat::I16,
   pixels : Pixels = Pixels::Rgba8,
   check_text : Bool = false,
+  outputs : Array[String] = [],
 ) -> Result[Filter, FfmpegError] {
   let texts : Array[String] = [graph]
   let wide = flag(sample_format == SampleFormat::F32) + 2L * flag(pixels == Pixels::Rgba16) + 4L * flag(check_text)
@@ -1727,9 +1746,12 @@ pub fn Filter::open(
   for path in files {
     texts.push(path)
   }
+  for label in outputs {
+    texts.push(label)
+  }
   let names = joined(texts)
   let cfg = cells(numbers)
-  let h = unsafe { pion_ffmpeg_filter_open(bytes_data_ptr(names), names.length().to_int64(), cfg) }
+  let h = unsafe { pion_ffmpeg_filter_open_outputs(bytes_data_ptr(names), names.length().to_int64(), cfg, outputs.length()) }
   let _ = names.length()
   unsafe { ptr_free(cfg) }
   if h > 0L {
@@ -1739,10 +1761,10 @@ pub fn Filter::open(
   }
 }
 
-/// What comes out, known before the first frame goes in.
-pub fn Filter::output(self : Filter) -> Result[FilterOutput, FfmpegError] {
+/// What comes out of the output of that number, known before the first frame goes in.
+pub fn Filter::output(self : Filter, index : Int = 0) -> Result[FilterOutput, FfmpegError] {
   let info = unsafe { ptr_alloc(56L) }
-  let rc = unsafe { pion_ffmpeg_filter_output(self.handle, info) }
+  let rc = unsafe { pion_ffmpeg_filter_output_at(self.handle, index, info) }
   let at = fn(i : Int) -> Int { unsafe { ptr_read_i64(info, (i * 8).to_int64()) }.to_int() }
   let out = if rc < 0 {
     Err(error_from_status(rc))
@@ -1793,25 +1815,59 @@ pub fn Filter::end(self : Filter, input : Int = 0) -> Result[Unit, FfmpegError] 
   status_unit(unsafe { pion_ffmpeg_filter_end(self.handle, input) })
 }
 
-/// The next frame that comes out, or which input has to get one first.
-pub fn Filter::receive(self : Filter) -> Result[Filtered, FfmpegError] {
-  let cell = unsafe { ptr_alloc(72L) }
-  let n = unsafe { pion_ffmpeg_filter_next(self.handle, cell, ptr_offset(cell, 8L)) }
+/// The next frame that comes out, or which input has to get one first. Of several outputs it is the first unless
+/// `output` says another, and `End` is the end of that one alone.
+///
+/// What comes out of the others meanwhile waits in memory, up to 256 MiB for all of them. Then this fails with
+/// `Other(OUTPUT_FULL)` and nothing is lost: take from the others, or `close_output` them, and go on. `receive_any`
+/// never comes to that.
+pub fn Filter::receive(self : Filter, output : Int = 0) -> Result[Filtered, FfmpegError] {
+  if output < 0 {
+    return Err(FfmpegError::BadArg)
+  }
+  Ok(
+    match self.next_of(output)? {
+      Out(_, frame) => Filtered::Out(frame)
+      Needs(i) => Filtered::Needs(i)
+      _ => Filtered::End
+    },
+  )
+}
+
+/// The next frame that comes out of any output, and of which; or which input has to get one first. A frame that came
+/// out comes before a wish for more, so what the outputs give does not pile up.
+pub fn Filter::receive_any(self : Filter) -> Result[AnyFiltered, FfmpegError] {
+  self.next_of(-1)
+}
+
+fn Filter::next_of(self : Filter, output : Int) -> Result[AnyFiltered, FfmpegError] {
+  let cell = unsafe { ptr_alloc(80L) }
+  let n = unsafe { pion_ffmpeg_filter_next_of(self.handle, output, cell, ptr_offset(cell, 8L)) }
+  let at = fn(i : Int) -> Int { unsafe { ptr_read_i64(cell, (8 + i * 8).to_int64()) }.to_int() }
   let out = if n < 0L {
     Err(error_from_status(n.to_int()))
   } else if n > 0L {
-    Ok(Filtered::Out(unsafe { take_frame(cell, n) }))
-  } else if (unsafe { ptr_read_i64(cell, 8L) }) == -1L {
-    Ok(Filtered::Needs(unsafe { ptr_read_i64(cell, 16L) }.to_int()))
+    Ok(AnyFiltered::Out(at(8), unsafe { take_frame(cell, n) }))
+  } else if at(0) == -1 {
+    Ok(AnyFiltered::Needs(at(1)))
+  } else if at(0) == -2 {
+    Ok(AnyFiltered::OutputEnd(at(8)))
   } else {
-    Ok(Filtered::End)
+    Ok(AnyFiltered::End)
   }
   unsafe { ptr_free(cell) }
   out
 }
 
+/// Says that nobody takes from this output any more: the frames that wait in it are freed, and later ones dropped. An
+/// input that only led to it is over (`send` answers `false`). This saves memory, not work: FFmpeg goes on making the
+/// frames where the inputs lead to other outputs too.
+pub fn Filter::close_output(self : Filter, output : Int) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_filter_close_output(self.handle, output) })
+}
+
 /// What the filters measured, as `(name, value)`: they write it on the frames that pass, and this is what stands on
-/// the one that `receive` gave last. `ebur128=metadata=1` writes `lavfi.r128.I` on each, the loudness up to there;
+/// the one that `receive` or `receive_any` gave last, whichever output it came from. `ebur128=metadata=1` writes `lavfi.r128.I` on each, the loudness up to there;
 /// `silencedetect`, `blackdetect` and `scdet` write only where something begins, ends or changes.
 pub fn Filter::notes(self : Filter) -> Result[Array[(String, String)], FfmpegError] {
   let cell = unsafe { ptr_alloc(8L) }
@@ -1932,6 +1988,10 @@ pub let NO_DEPTH : Int = -10013
 
 /// Code in `FfmpegError::Other` when an encoder cannot work in two passes (`Writer::measure`).
 pub let NO_PASSES : Int = -10014
+
+/// Code in `FfmpegError::Other` when `Filter::receive` cannot go on, because more than 256 MiB of frames wait in the
+/// other outputs. Take them, or close those outputs.
+pub let OUTPUT_FULL : Int = -10024
 
 /// Subtitles that are pictures (PGS, DVD, DVB), or that nothing here can read as text.
 pub let NO_TEXT : Int = -10012

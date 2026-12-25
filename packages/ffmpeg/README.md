@@ -293,7 +293,31 @@ while true {
 f.close()?
 ```
 
-Filters that measure write what they find on the frames that pass. `f.note(name)`, called behind `receive`, reads it from the frame that came out last; `f.notes()` gives all of them. Sound of an even loudness (-16 LUFS here) takes two rounds, the first to measure:
+A graph may have several outputs. The film is then decoded once, and only what differs is done for each: two sizes and a thumbnail of every second here, all with one `Reader`.
+
+```pion
+let f = ffmpeg::Filter::open(
+  "[in]split=3[a][b][c];[a]scale=-2:1080[hd];[b]scale=-2:720[sd];[c]fps=1,scale=320:-2[thumbs]",
+  [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
+  outputs=["hd", "sd", "thumbs"], // their order gives the numbers below
+)?
+let small = f.output(index=1)? // to configure the second writer with
+while true {
+  match f.receive_any()? {
+    Out(0, Video(p)) => { let _ = hd.write_video_at(p.rgba, p.pts_us)? }
+    Out(1, Video(p)) => { let _ = sd.write_video_at(p.rgba, p.pts_us)? }
+    Out(_, Video(p)) => save(ffmpeg::encode_image(p, "jpeg")?)
+    Needs(i) => { // as above
+    }
+    End => break // all of them
+    _ => () // `OutputEnd(n)`: that one has no more, the others may
+  }
+}
+```
+
+[`examples/outputs`](examples/outputs/src/main.pion) is the whole program, with the sound. On a 4-vCPU x86_64 Linux VM with FFmpeg 7.1.6, encoding a 10 s 1080p25 MPEG-4 + AAC input into 1080p, 720p and ten 320×180 JPEGs took 21.4 s wall / 26.2 s CPU (median of 3 runs) in one graph versus 36.1 s wall / 45.2 s CPU across three separate runs (40.6% less wall time, 42.0% less CPU).
+
+Filters that measure write what they find on the frames that pass. `f.note(name)`, called behind `receive` or `receive_any`, reads it from the frame that came out last, whichever output that was; `f.notes()` gives all of them. Sound of an even loudness (-16 LUFS here) takes two rounds, the first to measure:
 
 ```pion
 let meter = ffmpeg::Filter::open("ebur128=metadata=1", [ffmpeg::audio_input(48000, 2)])?
@@ -355,7 +379,12 @@ for m in burnt.missing_text()? {
 - **Sound** is 16-bit PCM, and with `sample_format: ffmpeg::SampleFormat::F32` 32-bit floats: in `ReadOptions`, `AudioConfig`, `audio_input` and `Filter::open`, each for itself, so choose it all the way. Nothing louder than full scale is then cut off between two steps, and 24-bit recordings keep their quiet parts. What is written in the end depends on the encoder: `aac` takes floats, `flac` gets 24 bits, WAV needs `pcm_s24le` or `pcm_f32le` for more than 16.
 - **Writer**: any container and encoder this FFmpeg build has (`has_encoder`). Without an encoder name the container's usual one is used, which depends on the build. `write_video` places a picture one frame after the last, `write_video_at` at the frame nearest to a time, or exactly there with `VideoConfig.variable_rate`: for the recording of a screen, slides, or a film whose own rate changes. Each picture then stays until the next one, the last for one frame of the rate; write it once more to keep it for longer. MP4 and MOV hold none for longer than about nine hours (`BadArg`), and with pictures out of order (B-frames) no few that last so long together (`COPY_CONTAINER` from the encoder on); a GIF shows one for at most 655 s, and at most 100 a second. `Writer::open` takes a `WriterConfig`: several tracks of sound (as many as the container holds; FLV, WAV and others hold one), tags of each stream, options of the container and `index_first`; `Writer::create` is the short form for one track. An encoder or an option that is refused leaves a file at the path as it was. What the container itself refuses shows only once that file is replaced.
 - **Tags, chapters and covers**: read by `probe` and `cover`, written with `Metadata`. Covers are JPEG or PNG and go into MP4, M4A, MP3, FLAC and Matroska; elsewhere, MOV included, one that is asked for is refused (`COPY_CONTAINER`). Tags and chapters are dropped where the container has no place for them: MP4 keeps the names it knows (`title`, `artist`, `album`, `date`, `comment`, `genre`, ...; any with the option `movflags=+use_metadata_tags`), FLAC and MPEG-TS keep no chapters. Chapters count towards the length of an MP4: one that ends behind the pictures makes the file longer.
-- **Filter**: a graph in FFmpeg's own [filter language](https://ffmpeg.org/ffmpeg-filters.html), with up to 64 inputs of RGBA pictures or PCM samples and one output of either. Times go in and come out in microseconds, so `setpts`, `atempo`, `fps` and `trim` do to them what they say. Which filters there are depends on the build: `eq` and `boxblur`, for two, only in GPL ones, `drawtext` only with FreeType, `subtitles` and `ass` only with libass (`NoFilter`).
+- **Filter**: a graph in FFmpeg's own [filter language](https://ffmpeg.org/ffmpeg-filters.html), with up to 64 inputs of RGBA pictures or PCM samples and one output of either, or up to 64 that `outputs` names. Times go in and come out in microseconds, so `setpts`, `atempo`, `fps` and `trim` do to them what they say. Which filters there are depends on the build: `eq` and `boxblur`, for two, only in GPL ones, `drawtext` only with FreeType, `subtitles` and `ass` only with libass (`NoFilter`).
+- **Several outputs of a filter** (`outputs`): every open end of the graph has to be named, once (`BadGraph` otherwise), and their order gives the numbers that `output`, `receive`, `receive_any` and `close_output` take (`BadArg` for one that is not there). `receive()` alone is the first. `sample_format` and `pixels` hold for all.
+  - `receive_any` gives what has come out of any before it asks for more, so nothing piles up. `receive(output=n)` waits for that one, and what comes out of the others meanwhile is kept, up to 256 MiB of frames in all. Then it fails with `Other(OUTPUT_FULL)`, before the next picture and without losing one: take from the others, or say `close_output(n)`, and go on. The last frames may go a little beyond the limit. It counts what came out; what a filter collects inside (`reverse`, or `overlay` whose other input lags behind) nobody counts, as with one output.
+  - `close_output` frees what waits and drops what comes. That saves memory, not work, except where an input led nowhere else: that one is then over, and `send` answers `false`.
+  - An output that ends early (`trim`) ends alone. When something in the graph fails, the frames that had come out can still be taken, and then every output gives that same error.
+  - Pictures that the graph makes itself have no input to wait for. While FFmpeg looks for the next frame of one output it does not come back before it has it, and what a `movie` or `testsrc` sends to another output meanwhile is neither counted nor stopped by this package: `movie=a.mkv,split[x][y];[x]select=0[none]` reads the whole film into memory. So read files with a `Reader` and `send` the frames, as any other input, and give `testsrc`, `color` and the like a `duration` or a `trim` behind them.
 - **Characters that no font has** (`check_text`, `missing_text`): for `subtitles` and `ass` it is what libass says while it draws, so of the lines that were on in the pictures made so far; fonts that stand in for the one asked for count as well. For `drawtext`, which says nothing itself, the text it has when you ask is looked up in `fontfile`: not what `%{...}` stands for, nor `%Y` and the like with `expansion=strftime`. A `timecode` counts as all ten digits. Without a `fontfile` (some systems look for one themselves), with one whose table of characters is damaged, or with `text_source`, the answer is `Unknown`. FFmpeg has one log callback for the whole process; `check_text` sets it, unless it is there already, and hands all on to FFmpeg's own. Open the first such filter before other threads use FFmpeg, which reads that callback without a lock. A program that sets its own afterwards takes it away: subtitles then answer `Unknown`, with no font named.
 - **Subtitles**: `read_subtitles` gives plain text and, in `styled`, the same with the codes of ASS (italics, colours, places) where there are any; the writers turn these into what the format has. Lost on the way through cues are the styles, fonts and comments of an ASS script, and all but one of a line's fields: copy the stream to keep them. SubRip and WebVTT end a cue at an empty line, so empty lines are left out there (in SubRip those of spaces, too). SubRip has no way to write a literal `<b>`: it is read as bold again. MP4 shows one cue at a time: where some overlap, it gets one with the text of all. A cue that began before its file does starts with the file, and one that was over by then is left out. Subtitles alone need at least one that shows text, else there is no file (`COPY_EMPTY`). ASS keeps times to 10 ms, SubRip and WebVTT to 1 ms. Text has to be UTF-8 (or UTF-16 with a byte order mark), else `InvalidData`. Closed captions inside the picture are not read.
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.

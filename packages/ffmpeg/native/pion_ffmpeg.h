@@ -51,7 +51,8 @@ extern "C" {
 #define PION_FFMPEG_E_FILTER_REFUSED (-10020) // a filter or an option that reaches outside the graph
 #define PION_FFMPEG_E_NO_FILTER      (-10021) // this FFmpeg build has no such filter
 #define PION_FFMPEG_E_FILTER_OPTION  (-10022) // the filter has no such option
-#define PION_FFMPEG_E_BAD_GRAPH      (-10023) // malformed, or its open ends are not the inputs and one output
+#define PION_FFMPEG_E_BAD_GRAPH      (-10023) // malformed, or its open ends are not the inputs and one output, or those named
+#define PION_FFMPEG_E_OUTPUT_FULL    (-10024) // take from the other outputs first, or close them
 
 #define PION_FFMPEG_MAX_SIDE      65535
 #define PION_FFMPEG_MAX_PIXELS    ((int64_t)1 << 28) // 1 GiB of RGBA
@@ -308,9 +309,13 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
 #define PION_FFMPEG_CHECK_TEXT    4
 
 #define PION_FFMPEG_MAX_INPUTS   64
+#define PION_FFMPEG_MAX_OUTPUTS  64
 #define PION_FFMPEG_MAX_FILES    1024
 #define PION_FFMPEG_MAX_GRAPH    65536 // bytes of a graph description
 #define PION_FFMPEG_MAX_FILTERS  1024  // filters in one
+// Frames that came out of a graph with several outputs and were not taken. A call that finds more than that in the
+// others gives E_OUTPUT_FULL; the one that went past it may have added a few.
+#define PION_FFMPEG_FILTER_HELD_BYTES ((int64_t)256 << 20)
 
 // Builds a filter graph from FFmpeg's description language. `names` holds NUL-terminated strings one
 // after another: the description, the label of each input ("in" is `[in]` in the description), then the
@@ -322,9 +327,13 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
 // option that names a file to read must name a listed one, however it is written; one that names a file
 // to write, or a codec, never may. The rest is E_FILTER_REFUSED before any of the filter's own code runs.
 int64_t pion_ffmpeg_filter_open(const char *names, int64_t names_len, const int64_t *cfg);
+// The same for a graph with several outputs: behind the files, `names` has the label of each, which gives them their
+// numbers. All open ends have to be named, each once, else E_BAD_GRAPH. 0 = one output, which needs no label.
+int64_t pion_ffmpeg_filter_open_outputs(const char *names, int64_t names_len, const int64_t *cfg, int32_t outputs);
 // info[7]: what comes out: kind, width, height, frame rate num / den (0 = not constant), sample rate,
 // channels.
 int32_t pion_ffmpeg_filter_output(int64_t h, int64_t *info);
+int32_t pion_ffmpeg_filter_output_at(int64_t h, int32_t index, int64_t *info);
 // Give one RGBA picture (width * height * 4 bytes, or * 8) / one block of samples to input `index`. Its size, or rate
 // and channels, must be the configured ones. `pts_us` UNKNOWN = it follows the one before. Returns 1,
 // or 0 when the graph takes nothing more from that input (dropped).
@@ -338,7 +347,17 @@ int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index);
 // The next frame out, as pion_ffmpeg_reader_next gives it. 0 with info[0] = 0 at the end, or with
 // info[0] = -1 when the graph first needs input info[1].
 int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info);
-// What the filters wrote on the frame that came out last, as pion_ffmpeg_reader_tags gives tags.
+// The same of output `index`, whose own end is info[0] = 0. E_OUTPUT_FULL when more than FILTER_HELD_BYTES wait in the
+// others: nothing is lost, take those or close them, then go on. With index -1 the next frame of any, the earliest
+// that is there, which never fails so: info[FILTER_INFO_OUTPUT] tells which it is of, info[0] = -2 (once) that this
+// one ended, info[0] = 0 that all did. Once the graph failed, what waits still comes, then always that error.
+#define PION_FFMPEG_FILTER_INFO_OUTPUT 8
+#define PION_FFMPEG_FILTER_INFO_CELLS  9
+int64_t pion_ffmpeg_filter_next_of(int64_t h, int32_t index, uint8_t **out, int64_t *info);
+// The caller takes nothing more from that output: what waits in it is freed, and what still comes is dropped. FFmpeg
+// goes on working for it. Inputs that lead nowhere else then take nothing more.
+int32_t pion_ffmpeg_filter_close_output(int64_t h, int32_t index);
+// What the filters wrote on the frame that a call gave last, whichever output it was of, as pion_ffmpeg_reader_tags gives tags.
 int64_t pion_ffmpeg_filter_notes(int64_t h, uint8_t **out);
 // What `subtitles`, `ass` and `drawtext` had to write so far and their fonts have no shapes for, as
 // pion_ffmpeg_reader_tags gives tags: the font (of `drawtext` its file), then "c" with the characters, "a" when there

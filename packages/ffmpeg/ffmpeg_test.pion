@@ -557,6 +557,118 @@ test "filters: scale, and what comes out is known before" {
   ok_or_panic(f.close(), "close")
 }
 
+test "filters: several outputs, from one that is asked for or from any" {
+  let graph = "[in]split=3[x][y][z];[x]trim=end_frame=2,metadata=add:key=who:value=big[big];"
+  + "[y]scale=32:24,metadata=add:key=who:value=small[small];[z]fps=5[few];[s]volume=0.5[quiet]"
+  let labels = ["big", "small", "few", "quiet"]
+  let inputs = [video_input(W, H, 25), audio_input(48000, 1, label="s")]
+  let given = [film(10, fn(i) { plain(i * 20, 0, 0) }), tone(20, fn(_i) { 1000 })]
+  let f = ok_or_panic(Filter::open(graph, inputs, outputs=labels), "open")
+  let small = ok_or_panic(f.output(index=1), "output")
+  expect(small.width == 32 && small.height == 24 && small.fps_num == 25, "the second output")
+  expect(ok_or_panic(f.output(index=2), "output").fps_num == 5, "the third")
+  expect(ok_or_panic(f.output(index=3), "output").sample_rate == 48000, "the sound")
+  expect(ok_or_panic(f.output(), "output").width == W, "the first without a number")
+  let came = [0, 0, 0, 0]
+  let ended = [0, 0, 0, 0]
+  let sent = [0, 0]
+  let mut open = true
+  while open {
+    match ok_or_panic(f.receive_any(), "receive_any") {
+      Out(i, Video(v)) => {
+        expect(ended[i] == 0 && v.width == (if i == 1 { 32 } else { W }), "a picture of \{labels[i]}")
+        expect(i == 2 || v.pts_us == (came[i] * 40000).to_int64(), "its time")
+        expect(i == 2 || (v.rgba[0].to_int() - came[i] * 20).abs() <= 2, "its colour")
+        let who = ok_or_panic(f.note("who"), "note")
+        expect(who == (if i == 2 { None } else { Some(labels[i]) }), "its note")
+        came[i] = came[i] + 1
+      }
+      Out(i, Audio(a)) => {
+        expect(i == 3 && (sample_at(a.pcm, 5) - 500).abs() <= 1, "sound of half the loudness")
+        came[i] = came[i] + a.samples
+      }
+      Needs(i) =>
+      if sent[i] < given[i].length() {
+        let _ = ok_or_panic(f.send(given[i][sent[i]], input=i), "send")
+        sent[i] = sent[i] + 1
+      } else {
+        ok_or_panic(f.end(input=i), "end")
+      }
+      OutputEnd(i) => {
+        ended[i] = ended[i] + 1
+      }
+      End => {
+        open = false
+      }
+    }
+  }
+  expect(came[0] == 2 && came[1] == 10 && came[2] == 2 && came[3] == 20 * 960, "all of each")
+  expect(ended[0] == 1 && ended[1] == 1 && ended[2] == 1 && ended[3] == 1, "each ended once")
+  ok_or_panic(f.close(), "close")
+  expect_err(f.receive_any(), FfmpegError::BadHandle, "closed")
+  expect_err(f.close_output(0), FfmpegError::BadHandle, "closed")
+
+  // By number: the first one's end is its own, and nothing of the others is lost.
+  let g = ok_or_panic(Filter::open(graph, inputs, outputs=labels), "open")
+  expect(pictures(feed(g, given)).length() == 2, "the first")
+  let mut rest = 0
+  let mut more = true
+  ok_or_panic(g.close_output(3), "close_output")
+  while more {
+    match ok_or_panic(g.receive(output=1), "receive") {
+      Out(_) => {
+        rest = rest + 1
+      }
+      Needs(i) => ok_or_panic(g.end(input=i), "end")
+      End => {
+        more = false
+      }
+    }
+  }
+  expect(rest >= 2, "what waited in the second")
+  expect_err(g.receive(output=4), FfmpegError::BadArg, "no such output")
+  expect_err(g.receive(output=-1), FfmpegError::BadArg, "no such output")
+  expect_err(g.output(index=4), FfmpegError::BadArg, "no such output")
+  expect_err(g.close_output(-1), FfmpegError::BadArg, "no such output")
+  ok_or_panic(g.close(), "close")
+
+  let one = [video_input(W, H, 25)]
+  for wrong in [["a"], ["a", "c"], ["a", "a"], ["a", "b", "c"]] {
+    expect_err(Filter::open("[in]split[a][b]", one, outputs=wrong), FfmpegError::BadGraph, "wrong names")
+  }
+  expect_err(Filter::open("[in]split[a][b]", one), FfmpegError::BadGraph, "no names")
+}
+
+test "filters: one output that nobody takes from is an error before it is all of the memory" {
+  let big = 2048L * 2048L * 4L
+  let f = ok_or_panic(
+    Filter::open("[in]split[a][b];[b]scale=2048:2048[big]", [video_input(W, H, 25)], outputs=["a", "big"]),
+    "open",
+  )
+  let frame = Frame::Video(VideoFrame::{ pts_us: UNKNOWN, duration_us: 40000L, width: W, height: H, rgba: plain(9, 9, 9) })
+  let mut n = 0
+  let mut full = false
+  while !full {
+    match f.receive() {
+      Ok(Needs(_)) => {
+        expect(n < 80, "it goes on for ever")
+        let _ = ok_or_panic(f.send(frame), "send")
+        n = n + 1
+      }
+      Ok(_) => ()
+      Err(e) => {
+        expect(e == FfmpegError::Other(OUTPUT_FULL), "full: " + e.message())
+        expect(e.message() == "too much waits in the filter's other outputs", "its words: " + e.message())
+        full = true
+      }
+    }
+  }
+  expect(n.to_int64() * big > 256L * 1024L * 1024L - big, "after \{n} pictures")
+  ok_or_panic(f.close_output(1), "close_output")
+  expect(f.receive().is_ok(), "goes on")
+  ok_or_panic(f.close(), "close")
+}
+
 test "filters: eq and hue change the colours they should" {
   // `eq` is only in GPL builds of FFmpeg.
   match Filter::open("eq", [video_input(W, H, 25)]) {

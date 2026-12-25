@@ -112,6 +112,8 @@ export async function plan(info, config, size, prefer = {}) {
  * Takes a job through its input: demuxes, and has the browser decode where there is a `decoder`. `move` is
  * called whenever something may have come out of the filters; it takes that on and says whether there is
  * room for more. Whatever it waits for rings the `bell`.
+ *
+ * What plays also gives a `pace` (see pace.js), since it cannot wait for its pictures.
  */
 export class Pump {
   bell = new Bell();
@@ -119,8 +121,8 @@ export class Pump {
   failure = null;
   dec = null;
 
-  constructor(ff, job, { decoder, stream, fps, signal, move }) {
-    Object.assign(this, { ff, job, decoder, stream, fps, signal, move });
+  constructor(ff, job, { decoder, stream, fps, signal, move, pace = null }) {
+    Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace });
     signal?.addEventListener('abort', this.bell.ring);
   }
 
@@ -135,21 +137,37 @@ export class Pump {
     if (this.failure) throw this.failure;
   }
 
-  /** Moves everything on that is ready; waits while there is no room for more. */
-  async settle() {
+  /**
+   * Moves everything on that is ready; waits while there is no room for more. `rest`: nothing more is read before this
+   * is done, and the decoder is giving its `last` pictures, or gave the last `one`.
+   */
+  async settle(rest = null) {
+    const { pace } = this;
     for (;;) {
       this.check();
-      while (this.pictures.length > 0) {
-        const picture = this.pictures.shift();
+      if (rest === null && pace?.soundFirst()) {
+        await this.move();
+        pace.leaveOut(this.pictures, rest);
+        if (pace.soundFirst()) return;
+      }
+      const picture = pace ? pace.pick(this.pictures, rest, this.dec?.waiting ?? 0) : (this.pictures.shift() ?? null);
+      if (picture !== null) {
+        const began = performance.now();
         try {
           await push(this.ff, this.job, picture, picture.timestamp, picture.duration ?? 1e6 / this.fps, this.stream);
         } finally {
           picture.close();
         }
         this.check();
+        if (pace) {
+          await this.move();
+          pace.took(performance.now() - began);
+          await breathe(); // how far the clock is, and what the decoder has by now
+        }
+        continue;
       }
       const room = await this.move();
-      if (room && this.pictures.length === 0 && (this.dec?.waiting ?? 0) < 12) return;
+      if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace?.kept ?? 0)) && (this.dec?.waiting ?? 0) < 12) return;
       await this.bell.wait();
     }
   }
@@ -161,6 +179,7 @@ export class Pump {
         onPicture: (picture) => {
           if (this.failure || this.signal?.aborted) return picture.close();
           this.pictures.push(picture);
+          this.pace?.decoded(picture);
           this.bell.ring();
         },
         onError: this.fail,
@@ -176,11 +195,20 @@ export class Pump {
         await breathe();
       }
       await this.settle();
+      this.pace?.beforeStep();
       step = this.job.step();
+      this.pace?.afterStep(step);
       if (step === STEP.PACKET) {
-        this.dec.decode(this.job.packet());
-      } else if (step === STEP.PART && this.dec !== null) {
-        await this.finishDecoding();
+        const packet = this.job.packet();
+        if (packet.key && this.dec.waiting > 0 && this.pace?.isBehind()) {
+          this.dec.restart();
+          this.pace.restarted(packet);
+        }
+        this.pace?.read(packet);
+        this.dec.decode(packet);
+      } else if (step === STEP.PART) {
+        if (this.dec !== null) await this.finishDecoding();
+        this.pace?.nextPart();
       }
     }
     if (this.dec !== null) {
@@ -191,17 +219,23 @@ export class Pump {
 
   // Waits for the last pictures of a part; they go into the filters as they come.
   async finishDecoding() {
+    if (this.pace) await this.move(); // which says how much sound there is
     let done = false;
     const flushed = this.dec.flush().then(() => {
       done = true;
       this.bell.ring();
-    }, this.fail);
+    }, (error) => done || this.fail(error));
     while (!done) {
-      await this.settle();
+      if (this.pace?.isLost()) {
+        done = true; // before the flush fails for it
+        this.dec.restart();
+        break;
+      }
+      await this.settle('last');
       if (!done) await this.bell.wait();
     }
     await flushed;
-    await this.settle();
+    await this.settle('one');
   }
 
   close() {

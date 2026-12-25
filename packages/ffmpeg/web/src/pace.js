@@ -1,0 +1,159 @@
+// Which pictures are made at all as a video plays, when there is no time for each.
+
+// The sound and the picture of a file can lie apart, or one ends early. What is this far behind the
+// other counts as a gap, else the page would wait for it with ever more of the other in its hands.
+export const APART_US = 1_000_000;
+// While there is less sound than this in hand, nothing is done but making more of it.
+const SHORT_US = 400_000;
+// And with less than this no picture is waited for: those left of a part are given up, and FFmpeg goes on with the
+// next key picture.
+const HARDLY_US = 200_000;
+// A decoder that is this late goes on with the next key picture, else it would be ever later.
+const BEHIND_US = 500_000;
+// The most that a picture is begun ahead of when it is due, on devices that take long for one.
+const MOST_EARLY_US = 400_000;
+// So often is a picture made though it is late: else a device that is always late showed none. Two a second still look
+// like something that moves, and take little from the sound.
+const LATE_MS = 500;
+
+/**
+ * The sound comes first, and a picture is left out before it costs anything once the next one is due as well. `made`:
+ * how far `sound` and `pictures` are, in the edited video, and `soundUntil()` the first with what counts as a gap; `parts` those of the job, which begins at `fromUs`.
+ * All of it only from when the clock runs, but for the pictures between the key picture and the first one of a part, of
+ * which only the last is needed.
+ */
+export class Pace {
+  kept = 0; // how many of the decoded pictures wait for the one behind them
+  skipped = false; // pictures were left out since the last one for the filters
+  part = 0;
+  costMs = 0; // of a picture
+  madeAt = 0; // when the last one was, by the clock of the worker
+
+  constructor({ job, parts, fromUs, playhead, made, hasRoom, isOutside }) {
+    Object.assign(this, { job, playhead, made, hasRoom, isOutside, fromUs });
+    let at = fromUs;
+    this.parts = parts.map(({ startUs, endUs, speed }) => {
+      const part = { startUs, endUs, speed, atUs: at };
+      at += (endUs - startUs) / speed;
+      return part;
+    });
+    this.readUs = this.decodedUs = fromUs;
+  }
+
+  /** When a moment of the file is shown in the edited video. */
+  at(us) {
+    const { startUs, speed, atUs } = this.parts[this.part];
+    return atUs + (us - startUs) / speed;
+  }
+
+  get lateUs() {
+    return this.playhead.us + Math.min(MOST_EARLY_US, this.costMs * 2000); // the filters give a picture when the next is in
+  }
+
+  get soundInHandUs() {
+    return this.made.soundUntil() - this.playhead.us;
+  }
+
+  /** Whether the input has to be read on for the sound, whatever there still is to do. Not in a hole of the sound. */
+  isShort() {
+    return this.soundInHandUs < SHORT_US && Math.max(this.readUs, this.made.pictures.untilUs) - this.made.sound.untilUs < APART_US;
+  }
+
+  /** Whether the pictures that a decoder still has are to be given up, at the end of a part. */
+  isLost() {
+    return this.playhead.moving && this.soundInHandUs < HARDLY_US && this.isShort();
+  }
+
+  isBehind() {
+    return this.playhead.moving && this.playhead.us - this.decodedUs > BEHIND_US;
+  }
+
+  /** Whether a picture has to come now, however late it is. */
+  isDue() {
+    return performance.now() - this.madeAt >= LATE_MS;
+  }
+
+  /** Whether reading on comes before any picture. */
+  soundFirst() {
+    return this.isShort() && !(this.playhead.moving && this.isDue() && this.soundInHandUs > HARDLY_US);
+  }
+
+  /** Closes the decoded `pictures` that are not to be made; see Pump.settle for `rest`. */
+  leaveOut(pictures, rest) {
+    const { atUs, endUs } = this.parts[this.part];
+    let late = atUs;
+    if (this.playhead.moving) late = rest !== null && this.isShort() ? Infinity : Math.max(atUs, this.lateUs);
+    while (pictures.length > 1 && this.at(pictures[1].timestamp) <= late && pictures[1].timestamp < endUs) {
+      pictures.shift().close();
+      const us = this.at(pictures[0].timestamp);
+      this.made.pictures.untilUs = Math.max(this.made.pictures.untilUs, us);
+      this.skipped ||= us > atUs;
+    }
+  }
+
+  /**
+   * The next of the decoded `pictures` for the filters, or null when none is to be taken on now; the decoder has
+   * `waiting` more to do.
+   */
+  pick(pictures, rest, waiting) {
+    this.kept = 0;
+    this.leaveOut(pictures, rest);
+    if (pictures.length === 0) return null;
+    const us = this.at(pictures[0].timestamp);
+    if (pictures.length === 1 && rest !== 'one') {
+      // Ahead of the part: perhaps another one follows that begins by then. Late already: the decoder, which only
+      // gets on while nothing is made, may soon have a better one.
+      const isEarly = us < this.parts[this.part].atUs;
+      const isLate = this.playhead.moving && us <= this.playhead.us && waiting > 0 && !this.isDue();
+      if (isEarly || isLate) {
+        this.kept = 1;
+        return null;
+      }
+    }
+    return this.hasRoom() ? pictures.shift() : null;
+  }
+
+  took(ms) {
+    this.costMs = this.costMs === 0 ? ms : this.costMs * 0.7 + ms * 0.3;
+  }
+
+  decoded(picture) {
+    this.decodedUs = this.at(picture.timestamp);
+  }
+
+  restarted({ ptsUs }) {
+    this.decodedUs = this.at(ptsUs);
+  }
+
+  read({ ptsUs }) {
+    this.readUs = Math.max(this.readUs, this.at(ptsUs));
+  }
+
+  nextPart() {
+    this.part++;
+    this.decodedUs = Math.max(this.decodedUs, this.parts[this.part].atUs);
+  }
+
+  // Where FFmpeg decodes, it leaves them out by itself.
+  beforeStep() {
+    if (this.isOutside) return;
+    const { playhead } = this;
+    this.stepAt = performance.now();
+    const isLate = playhead.moving && !this.isDue();
+    const leftUs = this.job.hurry(isLate ? this.lateUs - this.fromUs : null, this.isLost());
+    if (leftUs === 0) return;
+    this.skipped = true;
+    this.made.pictures.untilUs = Math.max(this.made.pictures.untilUs, this.fromUs + leftUs);
+  }
+
+  afterStep() {
+    if (!this.isOutside) this.stepMs = performance.now() - this.stepAt;
+  }
+
+  /** A picture came out of the filters. */
+  gave() {
+    this.madeAt = performance.now();
+    if (!this.isOutside && this.stepMs > 0) this.took(this.stepMs);
+    this.stepMs = 0;
+  }
+}

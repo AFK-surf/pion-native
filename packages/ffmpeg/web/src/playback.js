@@ -1,8 +1,13 @@
-// The page's side of playing: the sound goes to an AudioContext, whose clock says which picture is due.
+// The page's side of playing: the sound goes to an AudioContext, whose clock says which picture is due. That clock
+// goes on while there is sound, however few pictures there are: a gap in the sound is heard, a picture left out hardly seen.
 
 import { SOUND_RATE } from './edit.js';
 
 const READY_US = 250_000; // in hand before it starts, or goes on after it ran dry
+// How long that much of the pictures is waited for once the first one is there: some devices never have it.
+const PATIENCE_MS = 300;
+// The most that the clock of an AudioContext is taken to be behind between two of its steps.
+const STEP_S = 0.1;
 
 /**
  * What `media.play` gives. `state` is `waiting` (for pictures and sound to be made), `playing`, `paused`,
@@ -22,7 +27,7 @@ export class Playback {
 
   /**
    * `make({ signal, onProgress, fromUs })` starts what is in play.js, at a time that `align` gave;
-   * `tellPlayhead(us)` keeps it going.
+   * `tellPlayhead(us, moving)` keeps it going.
    */
   constructor({ context, fromUs, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState }) {
     Object.assign(this, { context, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState });
@@ -31,7 +36,7 @@ export class Playback {
   }
 
   start(fromUs, again = false) {
-    Object.assign(this, { fromUs, origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs });
+    Object.assign(this, { fromUs, origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs, begun: false, slowSince: null });
     // A context may only be woken in a click, which this still is.
     if (!this.paused) this.wake();
     this.make({ signal: this.abort.signal, onProgress: (what) => this.take(what), fromUs, again }).then(
@@ -68,18 +73,42 @@ export class Playback {
     return Math.max(this.fromUs, Math.min(this.stoppedAt ?? this.clock(), this.untilUs, this.lengthUs));
   }
 
+  /** How far the clock can go: to where there is sound, or in a video without any to where the pictures were taken on. */
   get untilUs() {
-    return this.over ? this.lengthUs : Math.min(this.picturesUntilUs, this.soundUntilUs);
+    if (this.over) return this.lengthUs;
+    return this.hasSound ? this.soundUntilUs : this.picturesUntilUs;
+  }
+
+  get ready() {
+    const due = this.positionUs + READY_US;
+    if (this.over || Math.min(this.untilUs, this.picturesUntilUs) >= due) return true;
+    if (this.untilUs < due || !this.begun) return false;
+    this.slowSince ??= performance.now();
+    return performance.now() - this.slowSince >= PATIENCE_MS;
   }
 
   clock() {
     return this.origin === null ? this.fromUs : this.fromUs + (this.context.currentTime - this.origin) * 1e6;
   }
 
+  // `clock` between the steps of `currentTime`, which are as long as the buffers of the device: often longer than a
+  // picture, and by it alone two would be due at once, one of them never seen. The time of the page fills them in.
+  smoothClock() {
+    const said = this.context.currentTime;
+    if (!this.moving || said === this.wokeAt) return this.clock();
+    this.wokeAt = null;
+    const now = performance.now() / 1000;
+    // Right after a step it is furthest ahead of the page's time. Only the last second or two count: sound can come late.
+    if (now - this.leads.since > 1) this.leads = { since: now, last: this.leads.now, now: -Infinity };
+    this.leads.now = Math.max(this.leads.now, said - now);
+    return this.clock() + Math.min(now + Math.max(this.leads.now, this.leads.last) - said, STEP_S) * 1e6;
+  }
+
   pause() {
     this.paused = true;
     if (this.finished) return;
     this.halt();
+    this.tellPlayhead(this.positionUs, false);
     this.say('paused');
   }
 
@@ -97,12 +126,16 @@ export class Playback {
   take({ picture, atUs, sound, picturesUntilUs, soundUntilUs }) {
     if (this.finished) return picture?.close();
     Object.assign(this, { picturesUntilUs, soundUntilUs });
-    if (picture) this.pictures.push({ picture, atUs });
+    if (picture) {
+      this.pictures.push({ picture, atUs });
+      this.begun = true;
+    }
     if (sound) {
       this.sounds.push({ sound, at: this.samples });
       this.samples += sound[0].length;
     }
     if (!this.moving) this.tick();
+    else if (sound) this.schedule(); // at once: the page may be too busy to give every frame of the screen
   }
 
   // Runs with every frame of the screen, and as sounds end: a page in the background has no frames.
@@ -116,13 +149,13 @@ export class Playback {
         this.halt();
         this.say('waiting');
       }
-    } else if (!this.paused && (this.over || this.untilUs - this.positionUs >= READY_US)) {
+    } else if (!this.paused && this.ready) {
       this.go();
     }
     if (this.moving) this.schedule();
-    this.show(Math.max(this.fromUs, this.clock() - latencyUs));
+    this.show(Math.max(this.fromUs, this.smoothClock() - latencyUs));
     if (this.finished) return; // onPicture may stop it
-    this.tellPlayhead(this.positionUs);
+    this.tellPlayhead(this.positionUs, this.moving);
     this.watch();
   };
 
@@ -130,8 +163,8 @@ export class Playback {
     if (!this.moving) return;
     this.moving = false;
     // Where the clock has to go on when it runs past this before it stands still.
-    if (this.over) this.dryUs = Infinity;
-    else this.dryUs = this.soundUntilUs === Infinity ? this.picturesUntilUs : this.scheduledUntilUs;
+    if (this.over || this.untilUs === Infinity) this.dryUs = Infinity;
+    else this.dryUs = this.hasSound ? this.scheduledUntilUs : this.picturesUntilUs;
     this.context.suspend();
   }
 
@@ -139,7 +172,7 @@ export class Playback {
     const now = this.context.currentTime;
     if (this.origin === null) this.setOrigin(now + 0.01);
     else if (this.clock() > this.dryUs) this.setOrigin(now - (this.dryUs - this.fromUs) / 1e6);
-    this.moving = true;
+    Object.assign(this, { moving: true, slowSince: null, wokeAt: now, leads: { since: 0, last: -Infinity, now: -Infinity } });
     this.wake();
   }
 

@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { decoderFor } from '../src/codecs.js';
 import { complete, jobParts } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
+import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
 import { serve } from '../serve.mjs';
 
@@ -119,6 +120,97 @@ test('the end of the sound is heard though it came late', async () => {
   assert.equal(playback.state, 'playing');
   assert.deepEqual(started.map(({ offset }) => offset), [0, 0]);
   assert.ok(Math.abs(playback.positionUs - 0.5 * S) < 100, `${playback.positionUs}`);
+});
+
+test('the sound goes on when the pictures do not keep up, and stops only where it ends itself', async () => {
+  const { context, makes, playback, give, soon } = playing();
+  give(0, 0.6, { picture: { close() {} }, atUs: 0, picturesUntilUs: 0.3 * S });
+  await soon();
+  assert.equal(playback.state, 'playing');
+  context.currentTime = 0.5; // beyond the pictures
+  playback.tick();
+  assert.deepEqual([playback.state, Math.round(playback.positionUs / 1e4)], ['playing', 49]);
+  context.currentTime = 0.7;
+  playback.tick();
+  assert.equal(playback.state, 'waiting');
+  // On a device that never has the pictures in time, it goes on with the sound alone after a moment.
+  give(0.6, 1.2, { picturesUntilUs: 0.3 * S });
+  await soon();
+  assert.equal(playback.state, 'waiting');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  playback.tick();
+  await soon();
+  assert.equal(playback.state, 'playing');
+  playback.stop();
+  makes[0].resolve();
+});
+
+test('pictures are shown one after the other though the clock of the sound goes in long steps', async (t) => {
+  let ms = 5000;
+  t.mock.method(performance, 'now', () => ms);
+  const { context, shown, playback, give, soon } = playing();
+  give(0, 2, { picturesUntilUs: 2 * S });
+  for (let i = 0; i < 60; i++) playback.take({ picture: { close() {} }, atUs: (i * S) / 60, picturesUntilUs: 2 * S, soundUntilUs: 2 * S });
+  await soon();
+  const from = shown.length;
+  for (let i = 0; i < 48; i++) {
+    ms += 1000 / 60;
+    context.currentTime = Math.floor((ms - 5000) / 64) * 0.064; // by about four pictures
+    const before = shown.length;
+    playback.tick();
+    if (i > 12) assert.equal(shown.length - before, 1, `at ${i}`);
+  }
+  assert.ok(shown.length - from > 40);
+  // Where the sound stands still, so do the pictures soon.
+  ms += 1000;
+  playback.tick();
+  assert.ok(playback.pictures.length > 5, `${playback.pictures.length}`);
+  playback.stop();
+});
+
+test('a video without sound plays no further than there are pictures', async () => {
+  const { context, makes, playback, soon } = playing({ hasSound: false });
+  makes[0].onProgress({ picture: { close() {} }, atUs: 0, picturesUntilUs: 0.4 * S, soundUntilUs: Infinity });
+  await soon();
+  assert.equal(playback.state, 'playing');
+  context.currentTime = 0.6;
+  playback.tick();
+  assert.deepEqual([playback.state, playback.positionUs], ['waiting', 0.4 * S]);
+  playback.stop();
+});
+
+test('a picture is left out once the next one is late too, and never all of them', () => {
+  const closed = [];
+  const picture = (us) => ({ timestamp: us, close: () => closed.push(us) });
+  const made = { pictures: { untilUs: 0 }, sound: { untilUs: 3 * S }, soundUntil: () => 3 * S };
+  const playhead = { us: 0, moving: false };
+  const pace = new Pace({ job: null, parts: [{ startUs: S, endUs: 5 * S, speed: 2 }], fromUs: 0, playhead, made, hasRoom: () => true, isOutside: true });
+  const all = () => [0.92, 0.96, 1, 1.04, 1.08, 1.12, 1.16].map((s) => picture(s * S));
+  // Before the clock runs only those ahead of the part are superfluous.
+  let pictures = all();
+  assert.equal(pace.pick(pictures, null, 0).timestamp, S);
+  assert.deepEqual([closed.splice(0), pace.skipped], [[0.92 * S, 0.96 * S], false]);
+  // At double speed, what begins at 1.12 s is due at 0.06 s.
+  pictures = all();
+  Object.assign(playhead, { us: 0.065 * S, moving: true });
+  assert.equal(pace.pick(pictures, null, 0).timestamp, 1.12 * S);
+  assert.deepEqual([closed.splice(0).length, pace.skipped, Math.round(made.pictures.untilUs)], [5, true, 0.06 * S]);
+  // Far too late: the newest, unless the decoder may soon have a better one; but not for longer than half a second.
+  playhead.us = 2 * S;
+  pictures = all();
+  assert.equal(pace.pick(pictures, null, 0).timestamp, 1.16 * S);
+  pace.gave();
+  pictures = all();
+  assert.deepEqual([pace.pick(pictures, null, 3), pictures.length, pace.kept], [null, 1, 1]);
+  // Of a part that ends, the last picture is not given up for one behind the end.
+  pictures = [4.96, 5, 5.04].map((s) => picture(s * S));
+  playhead.us = 3 * S;
+  assert.equal(pace.pick(pictures, 'one', 0).timestamp, 4.96 * S);
+  pictures = all();
+  playhead.us = 2 * S;
+  assert.equal(pace.pick(pictures, null, 3), null);
+  pace.madeAt -= 501;
+  assert.equal(pace.pick(pictures, null, 3).timestamp, 1.16 * S);
 });
 
 test('a pause after everything has come does not move the clock back', async () => {

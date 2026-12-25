@@ -20,6 +20,7 @@ addEventListener('message', (event) => {
   else armed.set(event.data.fault, event.data);
 });
 
+// `slow`: each copy of a picture keeps the worker busy for `ms`, as on a phone, until it is told otherwise.
 // `hold`: the browser takes its time to copy a picture into FFmpeg's memory, until `release`.
 if (typeof VideoFrame !== 'undefined') {
   const { copyTo } = VideoFrame.prototype;
@@ -32,7 +33,9 @@ if (typeof VideoFrame !== 'undefined') {
       postMessage({ fault: 'copied' });
       return done;
     }
-    return copyTo.apply(this, args);
+    const layout = await copyTo.apply(this, args);
+    for (const until = performance.now() + (armed.get('slow')?.ms ?? 0); performance.now() < until; );
+    return layout;
   };
 }
 

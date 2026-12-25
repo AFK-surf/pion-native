@@ -266,6 +266,16 @@ class Job {
     return this.check(this.ff.core._pion_ffmpeg_web_job_step(this.handle, this.ff.cells));
   }
 
+  /**
+   * For what plays, where FFmpeg decodes: a picture is left out ahead of the filters once the next one begins by
+   * `lateUs`, in the output (null: none is); `skip`: nothing is decoded up to the next key picture.
+   * Gives up to where pictures were left out since the last call, or 0.
+   */
+  hurry(lateUs, skip) {
+    const late = lateUs === null ? -(2n ** 63n) : BigInt(Math.round(lateUs));
+    return this.check(Number(this.ff.core._pion_ffmpeg_web_job_hurry(this.handle, late, Number(skip))));
+  }
+
   /** The packet that `step` announced. */
   packet() {
     const { ff } = this;

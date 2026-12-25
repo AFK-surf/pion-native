@@ -249,7 +249,7 @@ class Media {
         playback, file: this.file, edit, size, hasSound, fromNumber: numberAt(fromUs),
         prefer: again ? { ...engine.prefer, decode: 'ffmpeg' } : engine.prefer,
       }, how),
-      tellPlayhead: (us) => engine.player.tell('playhead', { playback, us }),
+      tellPlayhead: (us, moving) => engine.player.tell('playhead', { playback, us, moving }),
     });
     engine.playing.media = this;
     return engine.playing;

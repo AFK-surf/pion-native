@@ -1,13 +1,11 @@
 // The making of what plays: an export's pictures and sound, only that they go to the page and no file.
 
 import { audioFilters, frameStartUs, jobParts, SOUND_RATE, videoFilters } from './edit.js';
+import { APART_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
 import { Pump } from './transcode.js';
 
 const AHEAD_US = 500_000; // made before it is due
-// The sound and the picture of a file can lie apart, or one ends early. What is this far behind the
-// other counts as a gap, else the page would wait for it with ever more of the other in its hands.
-const APART_US = 1_000_000;
 // The first picture is shown from the start on, however late it begins: it is waited for longer, with
 // some 12 MB of sound at most.
 const FIRST_APART_US = 30_000_000;
@@ -16,20 +14,21 @@ const SCALER = 'bilinear'; // less work than an export's, and each picture is go
 
 /**
  * Makes everything from frame `fromNumber` of the edited video on, never far ahead of `playhead.us`,
- * which rings `playhead.bell`. `tell({ picture, atUs })`, `tell({ sound: [samples of each channel] })`, each with
- * `picturesUntilUs` and `soundUntilUs`.
+ * which rings `playhead.bell` and says whether it is `moving`. `tell({ picture, atUs })`,
+ * `tell({ sound: [samples of each channel] })`, `tell({})`, each with `picturesUntilUs` and `soundUntilUs`.
  */
 export async function play(ff, { blob, info, edit, size, decoder, hasSound, fromNumber, playhead, signal, tell }) {
   const stream = info.video === null ? null : info.streams[info.video];
   const fromUs = frameStartUs(size, fromNumber);
   playhead.us = Math.max(playhead.us, fromUs);
+  const parts = jobParts(stream, edit, size, { fromUs, scaler: SCALER });
   const job = ff.openJob(blob, null, {
-    parts: jobParts(stream, edit, size, { fromUs, scaler: SCALER }), video: stream !== null, audio: hasSound, decodeOutside: decoder !== null, encodeOutside: true,
+    parts, video: stream !== null, audio: hasSound, decodeOutside: decoder !== null, encodeOutside: true,
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
     videoFilters: stream === null ? '' : videoFilters(edit, size, { fromNumber }), audioFilters: audioFilters(edit, fromUs),
   });
-  let pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null, none: true };
-  let sound = { untilUs: hasSound ? fromUs : Infinity, ended: !hasSound };
+  const pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null, none: true, gap: false };
+  const sound = { untilUs: hasSound ? fromUs : Infinity, ended: !hasSound, gap: false };
   let samples = 0; // told
   let waiting = [];
   let waitingFor = 0;
@@ -40,19 +39,32 @@ export async function play(ff, { blob, info, edit, size, decoder, hasSound, from
     if (!other.ended && other.untilUs - one.untilUs > (one.none ? FIRST_APART_US : APART_US)) one.gap = true;
     return one.gap ? Math.max(one.untilUs, other.untilUs) : one.untilUs;
   };
+  const hasRoom = () => (pictures.ended && sound.ended) || Math.min(until(pictures, sound), until(sound, pictures)) < playhead.us + AHEAD_US;
+  const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil: () => until(sound, pictures) }, hasRoom, isOutside: decoder !== null });
   const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures) }, move);
 
+  let saidUs = fromUs;
   const move = async () => {
-    while (!pictures.ended) {
+    for (let n = 0; !pictures.ended; n++) {
       const f = job.pull();
-      if (f === null) break;
+      if (f === null) {
+        if (n > 0) pace.skipped = false;
+        break;
+      }
       if (f === false) {
         pictures.ended = true;
         break;
       }
+      Object.assign(pictures, { untilUs: Math.max(pictures.untilUs, frameStartUs(size, f.number + 1)), none: false, gap: false });
+      if (n > 0 && pace.skipped) continue; // the same again, in the place of those left out
       const picture = await toPicture(ff, f, size, stream);
-      pictures = { untilUs: frameStartUs(size, f.number + 1), ended: false };
       say({ picture, atUs: frameStartUs(size, f.number) }, [picture]);
+      saidUs = pictures.untilUs;
+      pace.gave();
+    }
+    if (pictures.untilUs > saidUs) {
+      saidUs = pictures.untilUs;
+      say({}); // pictures were left out
     }
     while (!sound.ended) {
       const channels = job.pullSound();
@@ -75,13 +87,13 @@ export async function play(ff, { blob, info, edit, size, decoder, hasSound, from
       samples += waitingFor;
       waiting = [];
       waitingFor = 0;
-      sound = { ...sound, untilUs: fromUs + (samples * 1e6) / SOUND_RATE, gap: false };
+      Object.assign(sound, { untilUs: fromUs + (samples * 1e6) / SOUND_RATE, gap: false });
       say({ sound: joined }, joined.map((c) => c.buffer));
     }
-    return (pictures.ended && sound.ended) || Math.min(until(pictures, sound), until(sound, pictures)) < playhead.us + AHEAD_US;
+    return hasRoom();
   };
 
-  const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps: size.fpsNum / size.fpsDen, signal, move });
+  const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps: size.fpsNum / size.fpsDen, signal, move, pace });
   playhead.bell = pump.bell;
   try {
     await pump.run();

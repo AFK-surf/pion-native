@@ -16,7 +16,7 @@ const HDR = [16, 18]; // FFmpeg's AVColorTransferCharacteristic: PQ, HLG
 let loading = null;
 const open = new Map(); // media -> what works on it: { frames, thumbs }
 const running = new Map(); // id -> { abort, media }
-const playheads = new Map(); // playback -> { us, bell }
+const playheads = new Map(); // playback -> { us, moving, bell }
 
 /** FFmpeg; another one when it could not be loaded or has crashed. */
 async function ffmpeg() {
@@ -192,7 +192,7 @@ const ops = {
   },
 
   async play({ playback, file: { blob, info, config }, prefer, edit, ...what }) {
-    const playhead = { us: 0 };
+    const playhead = { us: 0, moving: false };
     playheads.set(playback, playhead);
     try {
       const decoder = info.video === null || prefer.decode === 'ffmpeg' ? null : await decoderFor(info.streams[info.video], config);
@@ -253,7 +253,7 @@ onmessage = async ({ data: { id, op, ...message } }) => {
   }
   if (op === 'playhead') {
     const playhead = playheads.get(message.playback);
-    if (playhead) playhead.us = message.us;
+    if (playhead) Object.assign(playhead, { us: message.us, moving: message.moving });
     playhead?.bell?.ring();
     return;
   }

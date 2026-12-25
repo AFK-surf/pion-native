@@ -50,10 +50,11 @@ case "$GITHUB_EVENT_NAME" in
 esac
 [ -n "$pr" ] || none "no pull request of this repository"
 
-# Newest first. A run keeps what it took itself too, so the newest has them all.
+# Pick the newest by timestamp (GitHub sorts the artifacts list by descending ID, which is not monotonic with time).
+# A run keeps what it took itself too, so the newest has them all.
 name="c-suite-passed-pr$pr-$RUNNER_OS"
-run=$(ask api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$name" -f per_page=10 --jq \
-  '[.artifacts[] | select(.expired | not) | .workflow_run | select(.head_repository_id == .repository_id)][0].id // empty') ||
+run=$(ask api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$name" -f per_page=30 --jq \
+  '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.updated_at // .created_at) | last | .workflow_run.id // empty') ||
   none "GitHub did not list the artifacts"
 [ -n "$run" ] || none "pull request #$pr kept none"
 ask run download "$run" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$into" || none "run $run: no download"

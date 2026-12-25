@@ -514,6 +514,30 @@ test('a fade begins with the frame that its part begins with, also where the cut
   assert.match(videoFilters(edit, size, { still: 21 }), /fade=t=in:st=0\.7:d=0\.2/); // a still by the same numbers
 });
 
+test('a fade ends with its part, whatever its length is rounded to, and one of less than half a frame is none', () => {
+  for (const [fpsNum, fpsDen] of [[24, 1], [30000, 1001], [60, 1]]) {
+    const size = { width: 64, height: 64, fpsNum, fpsDen };
+    for (let quarters = 40; quarters < 80; quarters++) {
+      const endUs = Math.round((quarters / 4) * 1e6 * (fpsDen / fpsNum));
+      for (let long = 1; long < 20; long++) {
+        if (long % 4 === 2) continue; // half a frame goes either way, by a millionth of a second
+        const fadeOutUs = Math.round((long / 4) * 1e6 * (fpsDen / fpsNum));
+        const edit = complete({ parts: [{ startUs: 0, endUs, fadeOutUs }, { startUs: 0, endUs }] }, 9 * S);
+        const frames = Math.round(long / 4);
+        const end = Math.round((quarters + 1e-6) / 4);
+        const lights = Array.from({ length: end }, (_, i) => fadedTo(edit, size, i));
+        const made = lights.filter((light) => light < 1).length;
+        assert.equal(made, Math.max(0, frames - 1), `${quarters} quarters of a frame, ${long} of them fade`);
+        if (frames > 0) assert.equal(Math.round(lights.at(-1) * frames), 1); // black would be the one after it
+        assert.equal(fadedTo(edit, size, end), 1);
+      }
+    }
+    const short = complete({ fadeInUs: (0.45e6 * fpsDen) / fpsNum }, S);
+    assert.equal(fadedTo(short, size, 0), 1);
+    assert.doesNotMatch(videoFilters(short, size), /fade/);
+  }
+});
+
 test('colour tables stay in studio range and leave plain edits alone', () => {
   assert.equal(colourTables(complete({}, S).parts[0]), null);
   for (const look of Object.keys(LOOKS)) {

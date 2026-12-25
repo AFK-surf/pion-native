@@ -155,8 +155,8 @@ called `shutdown` on the `Io` it runs in.
 it takes `Iocp`, on macOS and iOS `Kqueue`. `io.info()` tells which one runs and why. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
 same code on every backend: one thread that waits for one thing gains nothing from io_uring.
 
-`Auto` prefers io_uring because it is cheaper with some hundred connections and with many reads at once, and where it is
-dearer than a program that does the system calls itself, epoll is just as dear.
+`Auto` prefers io_uring because many `direct` reads at once cost a fraction of what they cost with epoll and threads, and
+because serving connections costs no more with it than with epoll.
 
 ### What was measured
 
@@ -168,10 +168,10 @@ Processor time for one answer of an echo server with 64-byte messages, against t
 | Connections | `Uring` | `Epoll` |
 | --- | --- | --- |
 | 1 | 10% more | 3% more |
-| 100 | 10% less | about the same |
+| 100 | no difference beyond the noise | no difference beyond the noise |
 | 5000 | **30% more** | **37% more** |
 
-So thousands of busy connections cost more here than by hand; a program that needs the last bit there should not use a batch.
+With 100 connections one round differed from the next by up to 30%, more than the servers from each other. Thousands of busy connections cost more here than by hand; a program that needs the last bit there should not use a batch.
 
 5000 clients at once, all of whom talk without a pause: until the last one had its first answer.
 

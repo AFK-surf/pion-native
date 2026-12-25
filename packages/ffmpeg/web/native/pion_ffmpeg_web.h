@@ -18,7 +18,8 @@
 // export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
-// export: pion_ffmpeg_web_job_overlay
+// export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_bridge_packet
+// export: pion_ffmpeg_web_job_video_frames
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
 // export: pion_ffmpeg_web_ran_out
 
@@ -48,6 +49,7 @@ int32_t pion_ffmpeg_web_reader_scan(int64_t reader, int64_t *until_us);
 #define PION_FFMPEG_CUT_HIDDEN 2 // an edit list hides pictures before the start; copying would show them
 #define PION_FFMPEG_CUT_LATE   3 // no picture yet by then
 #define PION_FFMPEG_CUT_TIMES  4 // packets without times, or out of order
+#define PION_FFMPEG_E_FRAME_COUNT (-10103) // output video frame count did not match input
 int32_t pion_ffmpeg_web_reader_cut(int64_t reader, int32_t index, int64_t at_us, int32_t edge, int64_t *info);
 
 // Estimated output bytes of stream `index` between `start_us` and `end_us` from the container's packet index,
@@ -76,9 +78,10 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *inf
 #define PION_FFMPEG_JCFG_CUT_SHORT 14 // 1: the one input is known to lack its end, as PION_FFMPEG_INPUT_CUT_SHORT for joined ones
 #define PION_FFMPEG_JCFG_CELLS     15
 
-#define PION_FFMPEG_JOB_COPY_PICTURES 1
-#define PION_FFMPEG_JOB_COPY_ALL      2
-#define PION_FFMPEG_JOB_COPY_PARTS    3
+#define PION_FFMPEG_JOB_COPY_PICTURES    1
+#define PION_FFMPEG_JOB_COPY_ALL         2
+#define PION_FFMPEG_JOB_COPY_PARTS       3
+#define PION_FFMPEG_JOB_COPY_SMART_VIDEO 4 // bit flag combinable with COPY_PICTURES or COPY_PARTS for H.264 non-keyframe GOP bridges
 #define PION_FFMPEG_INPUT_DECODE   1 // bits for each joined input: the caller decodes its video,
 #define PION_FFMPEG_INPUT_SOUND    2 // and its sound is taken
 #define PION_FFMPEG_INPUT_CUT_SHORT 4 // it lacks its end: a part that goes on where it stops is PION_FFMPEG_E_CUT_SHORT
@@ -160,6 +163,18 @@ int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t widt
                                     int64_t from_us, int64_t until_us);
 // One encoded picture, in decoding order; `number` is the frame number `pull` gave.
 int32_t pion_ffmpeg_web_job_packet(int64_t h, const uint8_t *data, int64_t len, int64_t number, int32_t key);
+
+// For a PION_FFMPEG_JOB_COPY_SMART_VIDEO job: restricts verbatim video packet copying of the current (or upcoming,
+// when paused at PION_FFMPEG_JOB_PART) run to `[copy_start_us, copy_end_us)` in input microseconds.
+// Setting `copy_start_us >= copy_end_us` skips verbatim video copying for that run (bridge-only run).
+int32_t pion_ffmpeg_web_job_copy_window(int64_t h, int64_t copy_start_us, int64_t copy_end_us);
+// Writes one H.264 Annex B bridge packet (key packets must contain inline SPS/PPS + IDR) into a smart-video copy job
+// at `pts_us` with `dur_us` in output microseconds; converts to 4-byte AVCC automatically when the source stream is AVCC.
+int32_t pion_ffmpeg_web_job_bridge_packet(int64_t h, const uint8_t *data, int64_t len, int64_t pts_us,
+                                          int64_t dur_us, int32_t key);
+// Video packet accounting for a finished job: info[3] = { bridge_written, copied_written, muxed_nb_frames } for copy jobs,
+// or { 0, video_frames_in, muxed_nb_frames } for transcode jobs.
+int32_t pion_ffmpeg_web_job_video_frames(int64_t h, int64_t *info);
 
 // How much of the output (us) is made.
 int64_t pion_ffmpeg_web_job_position(int64_t h);

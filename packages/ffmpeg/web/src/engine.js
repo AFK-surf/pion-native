@@ -295,13 +295,24 @@ class Media {
   async plan(edit = {}, { shortSide = 0, videoBitRate: bitRate, sounds = [], overlays = [], copy = 'auto' } = {}) {
     this.check();
     checkCopy(copy);
+    const all = this.completed(edit);
     const others = this.under(sounds, edit);
     const size = this.size(edit, shortSide, bitRate);
     const places = this.over(overlays, edit, size).map(({ image, ...place }) => place); // the images themselves need not go to the worker
-    const hasSound = others.length > 0 || this.hasSound(this.completed(edit));
-    const length = this.lengthUs(edit);
-    const how = await this.ask('plan', { edit: this.given(edit), size, sounds: others, overlays: places, copy });
-    if (how.copy.possible) how.copy.bytes ??= Math.round((this.blob.size * length) / this.durationUs);
+    const ownSound = this.hasSound(all);
+    const hasSound = others.length > 0 || ownSound;
+    const length = lengthUs(all);
+    const how = await this.ask('plan', { edit: this.given(edit), size, sound: ownSound, sounds: others, overlays: places, copy });
+    if (how.copy.possible && how.copy.bytes === undefined) {
+      if (this.blob !== null) {
+        how.copy.bytes = Math.round((this.blob.size * length) / this.durationUs);
+      } else {
+        how.copy.bytes = Math.round(all.parts.reduce((sum, p) => {
+          const m = this.files.get(p.file);
+          return sum + (m.blob.size * (p.endUs - p.startUs)) / m.durationUs;
+        }, 0));
+      }
+    }
     const video = this.stream ? videoBitRate(size, how.encodedBy === 'browser') : 0;
     const bytes = Math.round(((video + (hasSound ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
     const { usage = 0, quota = 0 } = (await navigator.storage?.estimate?.().catch(() => null)) ?? {};

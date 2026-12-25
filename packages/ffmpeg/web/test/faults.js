@@ -14,12 +14,16 @@ let release;
 const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, asked: 0, decoders: 0, held: 0, read: 0, ffmpegMs: 0 };
 
 // Ahead of the worker's own handler, which does not see these.
+let rangeKeys = 0;
 addEventListener('message', (event) => {
   if (event.data.fault === undefined) return;
   event.stopImmediatePropagation();
   if (event.data.fault === 'release') release();
   else if (event.data.fault === 'counts') postMessage({ ...counts });
-  else armed.set(event.data.fault, event.data);
+  else {
+    if (event.data.fault === 'range') rangeKeys = 0;
+    armed.set(event.data.fault, event.data);
+  }
 });
 
 // `slow`: each copy of a picture keeps the worker busy for `ms`, as on a phone, until it is told otherwise.
@@ -255,6 +259,21 @@ const i420 = (rgba, { codedWidth: w, codedHeight: h, timestamp, duration }) => {
 // `surface`: the pictures as they are, but without a format, as a Mac gives those with 10 bits.
 const surface = (picture) => Object.defineProperty(picture, 'format', { value: null });
 
+// `full-range-decode`: the decoder turns limited-range video into a full-range YUV frame, as Safari's VideoDecoder does.
+const fullRangeDecode = (picture) => {
+  const { codedWidth: w, codedHeight: h, timestamp, duration } = picture;
+  picture.close();
+  const yuv = new Uint8Array((w * h * 3) >> 1).fill(128);
+  return new VideoFrame(yuv, {
+    format: 'I420',
+    codedWidth: w,
+    codedHeight: h,
+    timestamp,
+    duration,
+    colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: true },
+  });
+};
+
 // `reserved`: the decoder keeps that many pictures (`most`) to itself until more follow, as for B pictures.
 // `slowly`: it takes `ms` for each picture, beside the worker.
 // `few`: it stops taking packets while `most` of its pictures are not closed, beside the 16 it may need itself.
@@ -296,7 +315,7 @@ if (typeof VideoDecoder !== 'undefined') {
             this.feed();
             this.releasePool();
           };
-          if (++given <= (armed.get('dies')?.after ?? Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('misnamed') ? misnamed(picture) : armed.has('surface') ? surface(picture) : picture);
+          if (++given <= (armed.get('dies')?.after ?? Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('misnamed') ? misnamed(picture) : armed.has('surface') ? surface(picture) : armed.has('full-range-decode') ? fullRangeDecode(picture) : picture);
           picture.close();
           if (this.state === 'closed') return;
           take('dies');
@@ -392,7 +411,90 @@ if (typeof VideoDecoder !== 'undefined') {
   };
 }
 
+/** Rewrites the first Annex B H.264 SPS NAL unit to carry `video_full_range_flag = fullRange ? 1 : 0`. */
+function rewriteAnnexbSpsRange(bytes, fullRange) {
+  let spsStart = -1;
+  let spsEnd = -1;
+  for (let i = 0; i + 3 < bytes.length; i++) {
+    const sc = bytes[i] === 0 && bytes[i + 1] === 0
+      ? (bytes[i + 2] === 1 ? 3 : (i + 3 < bytes.length && bytes[i + 2] === 0 && bytes[i + 3] === 1 ? 4 : 0))
+      : 0;
+    if (!sc) continue;
+    const start = i + sc;
+    let end = bytes.length;
+    for (let j = start; j + 2 < bytes.length; j++) {
+      if (bytes[j] === 0 && bytes[j + 1] === 0 &&
+          (bytes[j + 2] === 1 || (j + 3 < bytes.length && bytes[j + 2] === 0 && bytes[j + 3] === 1))) {
+        end = j;
+        break;
+      }
+    }
+    if (start < end && (bytes[start] & 0x1f) === 7) { spsStart = start; spsEnd = end; break; }
+    i = end - 1;
+  }
+  if (spsStart < 0) return bytes;
+  const nalu = bytes.subarray(spsStart, spsEnd);
+  const rbsp = [];
+  for (let i = 1, zeros = 0; i < nalu.length; i++) {
+    const b = nalu[i];
+    if (zeros === 2 && b === 3) { zeros = 0; continue; }
+    rbsp.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  let bp = 0;
+  const u = (n) => { let v = 0; for (let k = 0; k < n; k++, bp++) v = (v << 1) | ((rbsp[bp >> 3] >> (7 - (bp & 7))) & 1); return v; };
+  const ue = () => { let z = 0; while (u(1) === 0) z++; return z === 0 ? 0 : ((1 << z) - 1) + u(z); };
+  const se = () => { const v = ue(); return (v & 1) ? (v + 1) >> 1 : -(v >> 1); };
+  const profile = u(8); u(16); ue();
+  if ([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].includes(profile)) {
+    const cf = ue();
+    if (cf === 3) u(1);
+    ue(); ue(); u(1);
+    if (u(1)) {
+      const cnt = cf !== 3 ? 8 : 12;
+      for (let i = 0; i < cnt; i++) if (u(1)) {
+        const sz = i < 6 ? 16 : 64;
+        for (let j = 0, last = 8, next = 8; j < sz; j++) { if (next !== 0) next = (last + se() + 256) & 255; last = next === 0 ? last : next; }
+      }
+    }
+  }
+  ue();
+  const poc = ue();
+  if (poc === 0) ue();
+  else if (poc === 1) { u(1); se(); se(); const n = ue(); for (let i = 0; i < n; i++) se(); }
+  ue(); u(1); ue(); ue();
+  if (!u(1)) u(1);
+  u(1);
+  if (u(1)) { ue(); ue(); ue(); ue(); }
+  const bits = [];
+  for (let i = 0; i < bp; i++) bits.push((rbsp[i >> 3] >> (7 - (i & 7))) & 1);
+  // vui_parameters_present=1, ar=0, overscan=0, video_signal_type=1, video_format=5(101), full_range, colour_desc=0, chroma=0, timing=0, hrd=0,0, pic_struct=0, restriction=0, stop=1
+  bits.push(1, 0, 0, 1, 1, 0, 1, fullRange ? 1 : 0, 0, 0, 0, 0, 0, 0, 0, 1);
+  while (bits.length % 8 !== 0) bits.push(0);
+  const outRbsp = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let b = 0;
+    for (let k = 0; k < 8; k++) b = (b << 1) | bits[i + k];
+    outRbsp.push(b);
+  }
+  const newNal = [nalu[0]];
+  for (let i = 0, zeros = 0; i < outRbsp.length; i++) {
+    const b = outRbsp[i];
+    if (zeros === 2 && b <= 3) { newNal.push(3); zeros = 0; }
+    newNal.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  const out = new Uint8Array(spsStart + newNal.length + (bytes.length - spsEnd));
+  out.set(bytes.subarray(0, spsStart), 0);
+  out.set(newNal, spsStart);
+  out.set(bytes.subarray(spsEnd), spsStart + newNal.length);
+  return out;
+}
+
 // `encoder`: it cannot be configured (`after` 0), or gives up after that many pictures.
+// `drop`: silently swallows the `at`-th encoded chunk without raising an error (simulates realtime VBV frame drops).
+// `badts`: alters the `at`-th encoded chunk's timestamp (simulates timestamp mismatch).
+// `range`: rewrites the `at`-th keyframe's Annex B SPS `video_full_range_flag` (simulates Safari full-range encoding).
 // `onekey`: it makes no key picture but the first.
 // `reorder`: an encoder that gives every other picture before the one ahead of it, as one with B pictures
 // does. With `always` it does so in the Baseline profile too, which has none.
@@ -410,6 +512,33 @@ if (typeof VideoEncoder !== 'undefined') {
             return error(new DOMException('Encoding error.', 'EncodingError'));
           }
           if (this.state === 'closed') return;
+          const drop = armed.get('drop');
+          if (drop !== undefined && given === drop.at) {
+            if (!drop.always) take('drop');
+            return;
+          }
+          const range = armed.get('range');
+          if (range !== undefined && chunk.type === 'key') {
+            rangeKeys++;
+            if (range.always || rangeKeys === (range.at ?? 1)) {
+              if (!range.always) take('range');
+              const copy = new Uint8Array(chunk.byteLength);
+              chunk.copyTo(copy);
+              const patched = rewriteAnnexbSpsRange(copy, range.fullRange ?? true);
+              return output(new EncodedVideoChunk({
+                type: chunk.type, timestamp: chunk.timestamp, duration: chunk.duration, data: patched,
+              }), meta);
+            }
+          }
+          const badts = armed.get('badts');
+          if (badts !== undefined && (badts.every || given === badts.at)) {
+            if (!badts.every && !badts.always) take('badts');
+            const copy = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(copy);
+            return output(new EncodedVideoChunk({
+              type: chunk.type, timestamp: chunk.timestamp + (badts.delta ?? 1_000_000), duration: chunk.duration, data: copy,
+            }), meta);
+          }
           if (!this.reorders || chunk.type === 'key') return output(chunk, meta);
           if (held === null) return void (held = chunk);
           output(chunk);

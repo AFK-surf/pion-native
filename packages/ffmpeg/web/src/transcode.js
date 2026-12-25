@@ -1,9 +1,9 @@
 // One export: FFmpeg takes the container apart, runs the filters, does the sound and writes the MP4;
 // the pictures are decoded and encoded by the browser where it can, else by FFmpeg.
 
-import { COPY, CUT_SHORT, FfmpegError, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
-import { browserError, isMadeRgb, Decoder, decoderFor, encoderFor } from './codecs.js';
-import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, OTHER_PRIMARIES, overlayBox, videoBitRate, videoFilters } from './edit.js';
+import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
+import { bridgeRangeMatches, browserError, h264SpsInfo, isMadeRgb, Decoder, decoderFor, encoderFor, simplerEncoder } from './codecs.js';
+import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor } from './mix.js';
@@ -518,40 +518,470 @@ export class Pump {
   }
 }
 
+const BRIDGE_CUT_NEAR_US = 1000;
+
+/** Whether an Annex B H.264 access unit carries inline SPS (7), PPS (8) and an IDR slice (5). */
+function annexbHasKeyHeaders(bytes) {
+  let sps = false, pps = false, idr = false;
+  for (let i = 0; i + 4 < bytes.length; i++) {
+    if (bytes[i] === 0 && bytes[i + 1] === 0) {
+      let nalu = -1;
+      if (bytes[i + 2] === 1) nalu = i + 3;
+      else if (bytes[i + 2] === 0 && bytes[i + 3] === 1) nalu = i + 4;
+      if (nalu > 0 && nalu < bytes.length) {
+        const nt = bytes[nalu] & 0x1f;
+        if (nt === 7) sps = true;
+        else if (nt === 8) pps = true;
+        else if (nt === 5) idr = true;
+        if (sps && pps && idr) return true;
+        i = nalu;
+      }
+    }
+  }
+  return sps && pps && idr;
+}
+
 /**
- * Runs an export whose pictures go into `output` as they are, with the sound too where `copy` is COPY.ALL or COPY.PARTS. Gives
- * what `transcode` gives. Where FFmpeg finds on the way that it cannot be, the error has `copying`.
+ * Reuses one WebCodecs `VideoEncoder` (and one `Decoder` per input file) across all non-keyframe H.264 bridges of a
+ * smart-cut export, decoding `[startUs, endUs)` with zero-copy `VideoFrame` timestamp wrapping and enforcing a strict
+ * half-open `[startTick, endTick)` frame-tick interval so consecutive frames across cut seams never collide in CFR muxers.
  */
-export async function copyPictures(ff, { blob, output, info, edit, size, copy, sound, signal, onProgress }) {
-  const stream = info.video === null ? null : info.streams[info.video];
+class BridgeCoder {
+  decoders = new Map();
+  enc = null;
+  encCfg = null;
+  encHandlers = null;
+  decHandlers = new Map();
+
+  constructor(ff, encoderCfg) {
+    this.ff = ff;
+    this.encCfg = encoderCfg;
+  }
+
+  ensureDecoder(inputKey, decoderCfg) {
+    let dec = this.decoders.get(inputKey);
+    if (dec) {
+      dec.wantsKey = true;
+      return dec;
+    }
+    dec = new Decoder(decoderCfg, {
+      onPicture: (f) => {
+        const h = this.decHandlers.get(inputKey);
+        if (h) h.onPicture(f);
+        else f.close();
+      },
+      onError: (err) => {
+        this.decHandlers.get(inputKey)?.onError(err);
+      },
+      onMove: () => {
+        this.decHandlers.get(inputKey)?.onMove();
+      },
+    });
+    this.decoders.set(inputKey, dec);
+    return dec;
+  }
+
+  resetDecoder(inputKey) {
+    const dec = this.decoders.get(inputKey);
+    if (dec) {
+      dec.close();
+      this.decoders.delete(inputKey);
+    }
+  }
+
+  ensureEncoder(cfg) {
+    if (this.enc !== null && this.enc.state !== 'closed' && this.encCfg === cfg) return this.enc;
+    if (this.enc !== null && this.enc.state !== 'closed') this.enc.close();
+    this.encCfg = cfg;
+    const enc = new VideoEncoder({
+      output: (chunk) => this.encHandlers?.onChunk(chunk),
+      error: (err) => this.encHandlers?.onError(err),
+    });
+    enc.ondequeue = () => this.encHandlers?.onMove();
+    enc.configure(cfg);
+    this.enc = enc;
+    return enc;
+  }
+
+  resetEncoder() {
+    if (this.enc !== null && this.enc.state !== 'closed') this.enc.close();
+    this.enc = null;
+  }
+
+  async prepare({ inputKey, blob, info, stream, decoderCfg, startUs, endUs, outStartUs, isHeadBridge, hasCopy, isLastRun = true, label = 'bridge', signal, aborted }) {
+    const rate = outputRate(stream);
+    const frameTick = (us) => Math.round((us * rate.fpsNum) / (1e6 * rate.fpsDen));
+    const halfFrameUs = Math.floor((0.5e6 * rate.fpsDen) / rate.fpsNum);
+    const bridgeLenUs = endUs - startUs;
+    if (bridgeLenUs <= 0 || (hasCopy && bridgeLenUs <= BRIDGE_CUT_NEAR_US)) return [];
+    const outStartRounded = Math.round(outStartUs);
+    const outEndRounded = Math.round(outStartUs + bridgeLenUs);
+    const readEndUs = Math.min(info.durationUs, endUs + (isHeadBridge ? 250_000 : 300_000));
+
+    const runOnce = async (encCfg, freshEncoder = false) => {
+      if (freshEncoder) this.resetEncoder();
+      const demux = this.ff.openJob(blob, null, {
+        parts: [{ startUs, endUs: readEndUs, speed: 1, keepPitch: true, videoFilters: '', audioFilters: '' }],
+        video: true, audio: false, decodeOutside: true, encodeOutside: true,
+        width: stream.width, height: stream.height, fpsNum: rate.fpsNum, fpsDen: rate.fpsDen,
+        videoBitRate: 1_000_000, audioBitRate: 0, videoFilters: '', audioFilters: '',
+      });
+      const bell = new Bell();
+      signal?.addEventListener('abort', bell.ring);
+      const packets = [];
+      const durs = new Map();
+      let failure = null;
+      let prevOutPts = -Infinity;
+      let lastKeyPts = -Infinity;
+      let lastEmittedUs = -Infinity;
+      let encodedCount = 0;
+      let beforeFrame = null;
+      let prev = null;
+      let dec = null;
+      let enc = null;
+
+      const fail = (err) => {
+        failure ??= err;
+        bell.ring();
+      };
+      const check = () => {
+        signal?.throwIfAborted();
+        if (failure) throw failure;
+      };
+      const emitFrame = (frame, outPtsUs, outDurUs) => {
+        const pts = Math.round(outPtsUs);
+        if (pts <= lastEmittedUs || (encodedCount > 0 && pts >= outEndRounded)) return false;
+        lastEmittedUs = pts;
+        const dur = Math.max(1, Math.round(outDurUs));
+        const keyFrame = encodedCount === 0 || pts - lastKeyPts >= 2_000_000;
+        if (keyFrame) lastKeyPts = pts;
+        encodedCount++;
+        durs.set(pts, dur);
+        const wrapped = new VideoFrame(frame, { timestamp: pts, duration: dur });
+        try {
+          enc.encode(wrapped, { keyFrame });
+        } finally {
+          wrapped.close();
+        }
+        return true;
+      };
+      const handleDecoded = (f) => {
+        if (failure || signal?.aborted) return f.close();
+        const t = f.timestamp;
+        if (t >= endUs - BRIDGE_CUT_NEAR_US) {
+          f.close();
+          bell.ring();
+          return;
+        }
+        if (t < startUs - BRIDGE_CUT_NEAR_US) {
+          if (isHeadBridge) {
+            beforeFrame?.close();
+            beforeFrame = f;
+          } else {
+            f.close();
+          }
+          bell.ring();
+          return;
+        }
+        const rawOutPts = Math.round(outStartUs + Math.max(0, t - startUs));
+        if (rawOutPts >= outEndRounded && (encodedCount > 0 || prev !== null)) {
+          f.close();
+          bell.ring();
+          return;
+        }
+        try {
+          if (beforeFrame !== null) {
+            // Keep the frame active at startUs iff it spans at least half a frame AND lands on a strictly earlier
+            // CFR tick than the first in-range frame, preventing both <0.5f flash slivers and same-tick collisions.
+            if (t > startUs + BRIDGE_CUT_NEAR_US && rawOutPts - outStartRounded >= halfFrameUs && frameTick(rawOutPts) > frameTick(outStartRounded)) {
+              emitFrame(beforeFrame, outStartRounded, rawOutPts - outStartRounded);
+            }
+            beforeFrame.close();
+            beforeFrame = null;
+          }
+          const thisOutPts = encodedCount === 0 && prev === null ? outStartRounded : rawOutPts;
+          if (prev !== null) {
+            if (thisOutPts <= prev.outPtsUs) {
+              f.close();
+              bell.ring();
+              return;
+            }
+            emitFrame(prev.frame, prev.outPtsUs, thisOutPts - prev.outPtsUs);
+            prev.frame.close();
+            prev = null;
+          }
+          prev = { frame: f, outPtsUs: thisOutPts };
+        } catch (err) {
+          f.close();
+          fail(Object.assign(browserError('encode', err), { copying: true }));
+        }
+        bell.ring();
+      };
+
+      const wasReused = this.enc !== null && this.enc.state !== 'closed' && this.encCfg === encCfg;
+      this.encHandlers = {
+        onChunk: (chunk) => {
+          const bytes = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(bytes);
+          if (chunk.timestamp < prevOutPts) {
+            return fail(Object.assign(browserError('encode', new Error('bridge pictures out of order')), { disorder: true, copying: true }));
+          }
+          if (packets.length === 0 && chunk.type === 'key' && !annexbHasKeyHeaders(bytes)) {
+            return fail(Object.assign(browserError('encode', new Error('bridge keyframe missing parameter sets')), { missingHeaders: wasReused, copying: true }));
+          }
+          if (chunk.type === 'key') {
+            const sps = h264SpsInfo(bytes);
+            if ((packets.length === 0 && sps === null) || (sps !== null && !bridgeRangeMatches(sps, stream.fullRange))) {
+              const got = sps === null ? 'unknown' : (sps.fullRange ? 'full' : 'limited');
+              const want = stream.fullRange ? 'full' : 'limited';
+              const msg = `cut: bridge colour range mismatch at ${label} (encoder ${got}, source ${want})`;
+              console.warn(`[ffmpeg/web] ${msg}; falling back to full re-encode`);
+              return fail(Object.assign(new Error(msg), { copying: true, videoCopyFailed: true }));
+            }
+          }
+          let matchedPts = null;
+          if (durs.has(chunk.timestamp)) {
+            matchedPts = chunk.timestamp;
+          } else {
+            for (const delta of [-1, 1, -2, 2]) {
+              if (durs.has(chunk.timestamp + delta)) {
+                matchedPts = chunk.timestamp + delta;
+                break;
+              }
+            }
+          }
+          if (matchedPts === null) {
+            const msg = `bridge frame timestamp mismatch at ${label}: unexpected ts=${chunk.timestamp}`;
+            console.warn(`[ffmpeg/web] ${msg}; falling back to full re-encode`);
+            return fail(Object.assign(browserError('encode', new Error(msg)), { copying: true, videoCopyFailed: true }));
+          }
+          prevOutPts = matchedPts;
+          const durUs = durs.get(matchedPts);
+          durs.delete(matchedPts);
+          packets.push({ bytes, ptsUs: matchedPts, durUs, key: chunk.type === 'key' });
+          bell.ring();
+        },
+        onError: (err) => fail(Object.assign(browserError('encode', err), { copying: true })),
+        onMove: bell.ring,
+      };
+      this.decHandlers.set(inputKey, {
+        onPicture: handleDecoded,
+        onError: (err) => fail(Object.assign(err, { copying: true })),
+        onMove: bell.ring,
+      });
+
+      try {
+        enc = this.ensureEncoder(encCfg);
+        dec = this.ensureDecoder(inputKey, decoderCfg);
+
+        for (let step = STEP.MORE; step !== STEP.DONE; ) {
+          check();
+          while (dec.waiting >= 8 || enc.encodeQueueSize >= 8) {
+            check();
+            await bell.wait();
+          }
+          step = demux.step();
+          if (step === STEP.PACKET) {
+            const pkt = demux.packet();
+            // A clean IDR at or past endUs is a strict decode/display barrier: nothing after it can precede endUs.
+            if (pkt.clean && pkt.ptsUs >= endUs - BRIDGE_CUT_NEAR_US) break;
+            dec.decode(pkt);
+          }
+        }
+        await Promise.race([dec.flush(), aborted]);
+        check();
+        if (prev !== null) {
+          const tailDur = outEndRounded - prev.outPtsUs;
+          if ((encodedCount === 0 && !hasCopy) || (isHeadBridge && hasCopy) || isLastRun ||
+              (tailDur >= halfFrameUs && frameTick(outEndRounded) > frameTick(prev.outPtsUs))) {
+            emitFrame(prev.frame, prev.outPtsUs, Math.max(1, tailDur));
+          }
+          prev.frame.close();
+          prev = null;
+        } else if (beforeFrame !== null) {
+          emitFrame(beforeFrame, outStartRounded, Math.max(1, outEndRounded - outStartRounded));
+          beforeFrame.close();
+          beforeFrame = null;
+        }
+        if (encodedCount === 0) {
+          if (hasCopy) return [];
+          throw Object.assign(new Error(`smart-cut bridge at ${label} produced no pictures`), { copying: true, videoCopyFailed: true });
+        }
+        await Promise.race([enc.flush(), aborted]);
+        check();
+        if (packets.length !== encodedCount || durs.size !== 0) {
+          const missing = [...durs.keys()].slice(0, 8).join(',');
+          const msg = `bridge frame mismatch at ${label}: fed ${encodedCount}, encoded ${packets.length}, missing [${missing}]`;
+          console.warn(`[ffmpeg/web] ${msg}; falling back to full re-encode`);
+          throw Object.assign(
+            browserError('encode', new Error(msg)),
+            { copying: true, videoCopyFailed: true },
+          );
+        }
+        return packets;
+      } catch (err) {
+        this.resetDecoder(inputKey);
+        this.resetEncoder();
+        throw err;
+      } finally {
+        signal?.removeEventListener('abort', bell.ring);
+        this.encHandlers = null;
+        this.decHandlers.delete(inputKey);
+        beforeFrame?.close();
+        prev?.frame.close();
+        demux.close();
+      }
+    };
+
+    try {
+      return await runOnce(this.encCfg, false);
+    } catch (err) {
+      if (err.missingHeaders) {
+        return await runOnce(this.encCfg, true);
+      }
+      if (err.disorder) {
+        const simple = await simplerEncoder(this.encCfg);
+        if (simple) return await runOnce(simple, true);
+        throw Object.assign(err, { copying: true });
+      }
+      throw err instanceof FfmpegError && err.code === NO_MEMORY ? err : Object.assign(err, { copying: true });
+    }
+  }
+
+  close() {
+    this.encHandlers = null;
+    this.decHandlers.clear();
+    for (const dec of this.decoders.values()) dec.close();
+    this.decoders.clear();
+    this.resetEncoder();
+  }
+}
+
+/**
+ * Runs an export whose pictures go into `output` as they are, with the sound too where `copy` is COPY.ALL or COPY.PARTS.
+ * Accepts either a single `{ blob, info }` or joined `{ inputs }` matching `edit.parts[{ file, ... }]`.
+ * When `smartRuns` is given, non-keyframe H.264 boundaries are bridged via WebCodecs while interior GOPs are copied verbatim.
+ * Gives what `transcode` gives. Where FFmpeg or a bridge codec finds on the way that it cannot be, the error has `copying`.
+ */
+export async function copyPictures(ff, {
+  blob, output, info, inputs = null, edit, size, copy, sound, smartRuns = null, smartDecoders = null, smartDecoder = null, smartEncoder = null, signal, onProgress,
+}) {
+  const sources = inputs && inputs.length > 0 ? inputs : [{ number: undefined, blob, info }];
+  const joined = inputs !== null && inputs.length > 0 && edit.parts.some((p) => p.file !== null && p.file !== undefined);
+  const inputOf = new Map(sources.map((s, i) => [joined ? s.number : undefined, i]));
+  const streamOf = (part) => {
+    const src = sources[inputOf.get(joined ? part.file : undefined)];
+    return src.info.video === null ? null : src.info.streams[src.info.video];
+  };
   const total = lengthUs(edit);
   // That nothing can be written, or read, or that there is no memory: this would be so in any other way too.
   const copying = (work) => {
     try {
       return work();
     } catch (error) {
-      throw error instanceof FfmpegError && !error.cause && error.code !== NO_MEMORY && error.code !== CUT_SHORT ? Object.assign(error, { copying: true }) : error;
+      if (error instanceof FfmpegError && !error.cause && error.code !== NO_MEMORY && error.code !== CUT_SHORT) {
+        error.copying = true;
+        if (error.code === FRAME_COUNT) error.videoCopyFailed = true;
+      }
+      throw error;
     }
   };
-  const parts = jobParts(stream, edit, size);
+  const parts = jobParts(streamOf, edit, size, { input: (part) => inputOf.get(joined ? part.file : undefined) });
   const copyParts = copy === COPY.ALL ? [{ ...parts[0], endUs: parts.at(-1).endUs }] : parts;
-  const job = copying(() => ff.openJob(blob, output, {
-    parts: copyParts, copy, video: true, audio: sound, cutShort: mayBreakOff(info),
+  const copyFlags = smartRuns !== null || sources.length > 1 ? copy | COPY.SMART_VIDEO : copy;
+  const from = sources.length > 1
+    ? sources.map((s) => ({ blob: s.blob, decodeOutside: true, sound: sound && s.info.audio !== null, cutShort: mayBreakOff(s.info) }))
+    : sources[0].blob;
+  const job = copying(() => ff.openJob(from, output, {
+    parts: copyParts, copy: copyFlags, joined: sources.length > 1, video: true, audio: sound && sources.some((s) => s.info.audio !== null),
+    cutShort: mayBreakOff(sources[0].info),
     decodeOutside: false, encodeOutside: false, width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0, audioBitRate: AUDIO_BIT_RATE,
     videoFilters: '', audioFilters: audioFilters(edit),
   }));
+  job.enablePrefetch();
+  const bridgeAbort = new AbortController();
   let abort;
   const aborted = new Promise((_, reject) => {
-    abort = () => reject(signal.reason);
+    abort = () => {
+      bridgeAbort.abort(signal.reason);
+      reject(signal.reason);
+    };
     signal?.addEventListener('abort', abort);
   });
   aborted.catch(() => {});
+  const bridgeAborted = new Promise((_, reject) => {
+    bridgeAbort.signal.addEventListener('abort', () => reject(bridgeAbort.signal.reason));
+  });
+  bridgeAborted.catch(() => {});
+
+  // Build ordered bridge queue so the next bridge encodes on hardware Media Engine while the current run copies.
+  const bridgeQueue = [];
+  if (smartRuns !== null) {
+    for (let i = 0; i < smartRuns.length; i++) {
+      const r = smartRuns[i];
+      if (r.headBridge) bridgeQueue.push({ runIdx: i, kind: 'head', run: r, bridge: r.headBridge });
+      if (r.tailBridge) bridgeQueue.push({ runIdx: i, kind: 'tail', run: r, bridge: r.tailBridge });
+    }
+  }
+  const coder = bridgeQueue.length > 0 ? new BridgeCoder(ff, smartEncoder) : null;
+  let nextBridgeIdx = 0;
+  let inflight = null;
+
+  const startBridge = (item) => {
+    const inputKey = item.run.input ?? 0;
+    const src = sources[inputKey];
+    const srcStream = src.info.streams[src.info.video];
+    const decoderCfg = smartDecoders ? smartDecoders.get(joined ? item.run.file : undefined) : smartDecoder;
+    const label = `run ${item.runIdx} ${item.kind} [${item.bridge.startUs}..${item.bridge.endUs}us]`;
+    const promise = coder.prepare({
+      inputKey, blob: src.blob, info: src.info, stream: srcStream, decoderCfg,
+      startUs: item.bridge.startUs, endUs: item.bridge.endUs, outStartUs: item.bridge.outStartUs,
+      isHeadBridge: item.kind === 'head', hasCopy: item.run.copyEndUs > item.run.copyStartUs,
+      isLastRun: item.runIdx === smartRuns.length - 1, label,
+      signal: bridgeAbort.signal, aborted: bridgeAborted,
+    });
+    promise.catch(() => {});
+    return promise;
+  };
+  let expectedBridgePackets = 0;
+  const prefetchNext = () => {
+    if (inflight === null && nextBridgeIdx < bridgeQueue.length && !bridgeAbort.signal.aborted) {
+      inflight = { idx: nextBridgeIdx, promise: startBridge(bridgeQueue[nextBridgeIdx]) };
+    }
+  };
+  const flushBridge = async (runIdx, kind) => {
+    const item = bridgeQueue[nextBridgeIdx];
+    if (!item || item.runIdx !== runIdx || item.kind !== kind) return;
+    prefetchNext();
+    const promise = inflight.promise;
+    inflight = null;
+    nextBridgeIdx++;
+    const packets = await promise;
+    // Kick off the subsequent bridge immediately so it runs on the GPU while packets write and the next run copies.
+    prefetchNext();
+    expectedBridgePackets += packets.length;
+    for (const pkt of packets) {
+      copying(() => job.writeBridgePacket(pkt.bytes, pkt.ptsUs, pkt.durUs, pkt.key));
+      const written = output.settle();
+      if (written) await Promise.race([written, aborted]);
+    }
+  };
   try {
     let peak = ff.memoryBytes;
     let told = performance.now();
-    while (copying(() => job.step()) !== STEP.DONE) {
+    let runIdx = 0;
+    if (smartRuns !== null) {
+      const r0 = smartRuns[0];
+      copying(() => job.setCopyWindow(r0.copyStartUs, r0.copyEndUs));
+      await flushBridge(0, 'head');
+      prefetchNext();
+    }
+    for (;;) {
+      const step = copying(() => job.step());
       const written = output.settle();
       if (written) await Promise.race([written, aborted]);
+      const ready = job.settleInputs();
+      if (ready) await Promise.race([ready, aborted]);
       await breathe();
       signal?.throwIfAborted();
       if (performance.now() - told > 100) {
@@ -559,12 +989,39 @@ export async function copyPictures(ff, { blob, output, info, edit, size, copy, s
         onProgress?.(Math.min(1, job.positionUs() / total));
         told = performance.now();
       }
+      if (step === STEP.PART && smartRuns !== null) {
+        await flushBridge(runIdx, 'tail');
+        runIdx++;
+        const nextRun = smartRuns[runIdx];
+        if (nextRun) {
+          copying(() => job.setCopyWindow(nextRun.copyStartUs, nextRun.copyEndUs));
+          await flushBridge(runIdx, 'head');
+          prefetchNext();
+        }
+        continue;
+      }
+      if (step === STEP.DONE) {
+        if (smartRuns !== null) {
+          await flushBridge(runIdx, 'tail');
+        }
+        break;
+      }
     }
     copying(() => job.finish());
+    const counts = copying(() => job.videoFrames());
+    const expectedTotal = expectedBridgePackets + counts.copied;
+    if (counts.bridge !== expectedBridgePackets || counts.muxed !== expectedTotal || counts.muxed <= 0) {
+      const msg = `copy export frame count mismatch: expected ${expectedTotal} (${expectedBridgePackets} bridge + ${counts.copied} copied), muxed ${counts.muxed} (${counts.bridge} bridge)`;
+      console.warn(`[ffmpeg/web] ${msg}; falling back to full re-encode`);
+      throw Object.assign(browserError('encode', new Error(msg)), { copying: true, videoCopyFailed: true });
+    }
     onProgress?.(1);
     return { memoryBytes: Math.max(peak, ff.memoryBytes), decodedBy: null, encodedBy: null, lengthUs: total };
   } finally {
     signal?.removeEventListener('abort', abort);
+    if (!bridgeAbort.signal.aborted) bridgeAbort.abort(new DOMException('Export finished.', 'AbortError'));
+    if (inflight !== null) await inflight.promise.catch(() => {});
+    coder?.close();
     job.close();
   }
 }
@@ -604,6 +1061,9 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   let keyAt = -Infinity;
   let ended = stream === null || encoder === null;
   let enc = null;
+  let encodedCount = 0;
+  let receivedCount = 0;
+  const pendingFrames = new Set();
 
   const encoding = (work) => {
     try {
@@ -616,9 +1076,12 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     const keyFrame = f.number - keyAt >= fps * 2;
     if (keyFrame) keyAt = f.number;
     encoding(() => {
-      const picture = pictureOf(ff, f, size, stream, Math.round((f.number * 1e6) / fps), Math.round(1e6 / fps));
+      const ts = Math.round((f.number * 1e6) / fps);
+      const picture = pictureOf(ff, f, size, stream, ts, Math.round(1e6 / fps));
       try {
         enc.encode(picture, { keyFrame });
+        encodedCount++;
+        pendingFrames.add(f.number);
       } finally {
         picture.close();
       }
@@ -670,6 +1133,12 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
           const bytes = new Uint8Array(chunk.byteLength);
           chunk.copyTo(bytes);
           const number = Math.round((chunk.timestamp * fps) / 1e6);
+          if (!pendingFrames.delete(number)) {
+            const msg = `video encoder frame index mismatch: unexpected frame ${number} (ts=${chunk.timestamp})`;
+            console.warn(`[ffmpeg/web] ${msg}`);
+            return pump.fail(Object.assign(browserError('encode', new Error(msg)), { retryEncode: true }));
+          }
+          receivedCount++;
           if (number < numberDue) return pump.fail(Object.assign(browserError('encode', new Error('pictures out of order')), { disorder: true }));
           numberDue = number + 1;
           packets.push({ bytes, number, key: chunk.type === 'key' });
@@ -694,13 +1163,26 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       await pump.settle();
     }
     pump.check();
+    if (enc !== null && (receivedCount !== encodedCount || pendingFrames.size !== 0 || packets.length !== 0)) {
+      const missing = [...pendingFrames].slice(0, 8).join(',');
+      const msg = `video encoder frame mismatch: fed ${encodedCount}, encoded ${receivedCount}, missing [${missing}]`;
+      console.warn(`[ffmpeg/web] ${msg}`);
+      throw Object.assign(browserError('encode', new Error(msg)), { retryEncode: true });
+    }
     if (stream !== null && job.positionUs() === 0) {
       const error = new FfmpegError(NO_PICTURE, 'no picture could be decoded');
       error.input = parts[0].input;
       throw inputs[error.input].decoder === null ? error : Object.assign(browserError('decode', error), { input: error.input }); // FFmpeg may see more
     }
     if (stream === null && job.positionUs() === 0) throw new FfmpegError(NO_SOUND, 'no sound could be decoded');
-    job.finish();
+    try {
+      job.finish();
+    } catch (error) {
+      if (error instanceof FfmpegError && error.code === FRAME_COUNT && encoder !== null) {
+        throw Object.assign(browserError('encode', error), { retryEncode: true });
+      }
+      throw error;
+    }
     onProgress?.(1);
     return {
       memoryBytes: Math.max(peak, ff.memoryBytes), ...madeBy(inputs, encoder), lengthUs: total,

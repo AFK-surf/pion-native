@@ -11,11 +11,12 @@ export const EOF = -541478725;
 export const INVALID_DATA = -1094995529;
 export const NO_PICTURE = -10101; // the engine's own, beyond those of the bridge
 export const NO_SOUND = -10102;
+export const FRAME_COUNT = -10103;
 export const NO_MEMORY = -10009;
 export const CUT_SHORT = -10061;
 const IO_ERROR = -29;
 const READER_CELLS = 32; // of numbers for a reader; the core checks that it takes no more
-export const COPY = { NONE: 0, PICTURES: 1, ALL: 2, PARTS: 3 };
+export const COPY = { NONE: 0, PICTURES: 1, ALL: 2, PARTS: 3, SMART_VIDEO: 4 };
 export const CUT = { OK: 0, NO: 1, HIDDEN: 2, LATE: 3, TIMES: 4 };
 
 export class FfmpegError extends Error {
@@ -114,8 +115,14 @@ class Ffmpeg {
     if (value >= 0 && !cause) return value;
     // FFmpeg may take a file that can no longer be read for one that ends there.
     const code = value >= 0 ? IO_ERROR : Number(value);
-    this.core._pion_ffmpeg_strerror(code, this.cells, 256n);
-    const error = new FfmpegError(code, this.text(this.cells), cause);
+    let message;
+    if (code === FRAME_COUNT) {
+      message = 'output video frame count did not match input';
+    } else {
+      this.core._pion_ffmpeg_strerror(code, this.cells, 256n);
+      message = this.text(this.cells);
+    }
+    const error = new FfmpegError(code, message, cause);
     if (files[which]?.input !== undefined) error.input = files[which].input;
     throw error;
   }
@@ -394,12 +401,44 @@ class Job {
     ff.withBytes(bytes, (p, n) => this.check(ff.core._pion_ffmpeg_web_job_packet(this.handle, p, n, BigInt(number), Number(key))));
   }
 
+  /** Restricts verbatim video copying of the current (or upcoming) run to `[copyStartUs, copyEndUs)` in input time. */
+  setCopyWindow(copyStartUs, copyEndUs) {
+    const [start, end] = [BigInt(Math.round(copyStartUs)), BigInt(Math.round(copyEndUs))];
+    this.check(this.ff.core._pion_ffmpeg_web_job_copy_window(this.handle, start, end));
+  }
+
+  /** Writes one H.264 Annex B bridge packet into a smart-video copy job at output `ptsUs` with duration `durUs`. */
+  writeBridgePacket(bytes, ptsUs, durUs, key) {
+    const { ff } = this;
+    const [pts, dur] = [BigInt(Math.round(ptsUs)), BigInt(Math.max(0, Math.round(durUs)))];
+    ff.withBytes(bytes, (p, n) => this.check(ff.core._pion_ffmpeg_web_job_bridge_packet(this.handle, p, n, pts, dur, Number(key))));
+  }
+
+  /** Video packet accounting for the job: `{ bridge, copied, muxed }`. */
+  videoFrames() {
+    const { ff } = this;
+    this.check(ff.core._pion_ffmpeg_web_job_video_frames(this.handle, ff.cells));
+    return { bridge: ff.cell(0), copied: ff.cell(1), muxed: ff.cell(2) };
+  }
+
   positionUs() {
     return Number(this.check(this.ff.core._pion_ffmpeg_web_job_position(this.handle)));
   }
 
   finish() {
     this.check(this.ff.core._pion_ffmpeg_web_job_finish(this.handle));
+  }
+
+  enablePrefetch() {
+    for (const f of this.files) f.file?.enablePrefetch?.();
+  }
+
+  settleInputs() {
+    for (const f of this.files) {
+      const p = f.file?.settle?.();
+      if (p) return p;
+    }
+    return null;
   }
 
   close() {

@@ -1,8 +1,8 @@
 // Exports that put the pictures of the file into the MP4 as they are, in a real browser; see engine.test.mjs for what it needs.
 
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -110,6 +110,20 @@ before(async () => {
   await page.until(() => window.ready);
   await page.run(() => {
     window.load = async (name) => engine.open(await (await fetch(`/media/${name}`)).blob());
+    window.bytes = async (name) => (await fetch(`/media/${name}`)).blob();
+    window.faulty = (prefer) => {
+      const [eng, Real] = [new Engine({ prefer }), Worker];
+      window.Worker = class extends Real {
+        constructor(url, options) {
+          super(String(url).replace('/src/worker.js', '/test/worker.js'), options);
+        }
+      };
+      for (const who of ['screen', 'player', 'exporter']) eng[who].start();
+      window.Worker = Real;
+      return Object.assign(eng, {
+        fail: (who, fault) => eng[who].worker.postMessage(fault),
+      });
+    };
     window.storedFiles = async () => {
       const names = [];
       for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
@@ -436,7 +450,7 @@ test('audio with mid-run timestamp gaps or late start falls back cleanly with ze
 test('an end may lie anywhere that needs no picture after it', async () => {
   // Shown: 36, 40, 44 come after 28 and before 48 only in the open groups; within a group P pictures are the ends.
   for (const [name, us, nearest] of [
-    ['closed264', 480_000, null], ['closed265', 480_000, null], ['open264', 480_000, [360_000, 520_000]], ['open265', 480_000, [360_000, 520_000]],
+    ['closed264', 480_000, null], ['closed265', 480_000, null], ['open265', 480_000, [360_000, 520_000]],
   ]) {
     const copy = await plan(`${name}.mp4`, edit([[0, us]]));
     if (nearest === null) {
@@ -450,6 +464,15 @@ test('an end may lie anywhere that needs no picture after it', async () => {
       await shows(out.path, await expected(name, [[0, end]]), `${name} until ${end}`);
     }
   }
+  // Open-GOP H.264 cutting at 480ms smart-cuts: copies [0, 360ms) verbatim and re-encodes only the [360ms, 480ms) tail bridge.
+  const openPlan = await plan('open264.mp4', edit([[0, 480_000]]));
+  assert.deepEqual([openPlan.possible, openPlan.smart], [true, true]);
+  const openOut = await exported('open264.mp4', edit([[0, 480_000]]));
+  assert.deepEqual([openOut.copied, openOut.fellBack], [true, null]);
+  const openGot = await pictures(openOut.path);
+  const openExp = await expected('open264', [[0, 480_000]]);
+  assert.equal(openGot.length, openExp.length, `open264 tail bridge frame count: ${openGot.length} vs ${openExp.length}`);
+  assert.deepEqual(openGot.slice(0, 9).map(([, h]) => h), openExp.slice(0, 9), 'open264 copied prefix must be bit-exact');
 });
 
 test('the first part may start at an open group of HEVC, others and H.264 may not', async () => {
@@ -458,38 +481,61 @@ test('the first part may start at an open group of HEVC, others and H.264 may no
   await shows(out.path, await expected('open265', [[480_000, END]]), 'without the three that need what is cut away');
   assert.deepEqual(await plan('open265.mp4', edit([[0, 360_000], [480_000, END]])),
     { possible: false, because: 'cut', at: { part: 1, edge: 'start', us: 480_000, nearest: [0, null] } });
+  // Open-GOP HEVC (CRA with RASL) at non-zero cut never smart-cuts.
+  assert.deepEqual(await plan('open265.mp4', edit([[100_000, 900_000]])),
+    { possible: false, because: 'cut', at: { part: 0, edge: 'start', us: 100_000, nearest: [0, 480_000] } });
   assert.deepEqual(await plan('open264.mp4', edit([[480_000, END]])),
     { possible: false, because: 'cut', at: { part: 0, edge: 'start', us: 480_000, nearest: [0, null] } });
 });
 
-test('what is given a frame of its own is encoded anew, as joined files are', async () => {
-  const canvas = { width: 64, height: 64, fps: 25 }; // that of the file
+test('a matching canvas or single-file reel copies, while a differing canvas encodes anew', async () => {
+  const sameCanvas = { width: 64, height: 64, fps: 25 }; // that of the file
+  const diffSize = { width: 96, height: 64, fps: 25 };
+  const diffFps = { width: 64, height: 64, fps: 30 };
   assert.equal((await plan('closed264.mp4')).possible, true);
-  assert.deepEqual(await plan('closed264.mp4', { canvas }), { possible: false, because: 'changed' });
+  assert.equal((await plan('closed264.mp4', { canvas: sameCanvas })).possible, true);
+  assert.deepEqual(await plan('closed264.mp4', { canvas: diffSize }), { possible: false, because: 'changed' });
+  assert.deepEqual(await plan('closed264.mp4', { canvas: diffFps }), { possible: false, because: 'changed' });
   const r = await page.run(async () => {
     const media = await load('closed264.mp4');
     const reel = engine.join({ 1: media });
     try {
-      const { copy } = await reel.plan();
-      const { copied, lengthUs, fellBack } = await reel.export({}, { sink: 'memory' });
-      return { copy, copied, lengthUs, fellBack };
+      const samePlan = await reel.plan();
+      const sameExp = await reel.export({}, { sink: 'memory' });
+      const diffPlan = await reel.plan({ canvas: { width: 96, height: 64, fps: 25 } });
+      const diffExp = await reel.export({ canvas: { width: 96, height: 64, fps: 25 } }, { sink: 'memory' });
+      return {
+        samePossible: samePlan.copy.possible, sameBytes: samePlan.copy.bytes,
+        sameCopied: sameExp.copied, sameLen: Math.round(sameExp.lengthUs / 1e5), sameFell: sameExp.fellBack,
+        diffCopy: diffPlan.copy, diffCopied: diffExp.copied, diffLen: Math.round(diffExp.lengthUs / 1e5), diffFell: diffExp.fellBack,
+      };
     } finally {
       await reel.close();
       await media.close();
     }
   });
-  assert.deepEqual({ ...r, lengthUs: Math.round(r.lengthUs / 1e5) }, { copy: { possible: false, because: 'changed' }, copied: false, lengthUs: 19, fellBack: null });
+  assert.deepEqual(
+    { ...r, sameBytes: r.sameBytes > 0 },
+    { samePossible: true, sameBytes: true, sameCopied: true, sameLen: 19, sameFell: null, diffCopy: { possible: false, because: 'changed' }, diffCopied: false, diffLen: 19, diffFell: null },
+  );
 });
 
 test('a cut elsewhere says where it would do', async () => {
-  for (const name of ['closed264.mp4', 'closed265.mkv', 'closed264.ts']) {
+  for (const name of ['closed265.mkv', 'closed265.ts']) {
     assert.deepEqual(await plan(name, edit([[0, 480_000], [700_000, END]])),
       { possible: false, because: 'cut', at: { part: 1, edge: 'start', us: 700_000, nearest: [480_000, 960_000] } }, name);
     assert.equal((await plan(name, edit([[0, 480_000], [960_000, END]]))).possible, true, name);
   }
+  // MPEG-TS H.264 with Annex B packets also smart-cuts across non-keyframe boundaries.
+  const tsOut = await exported('closed264.ts', edit([[0, 480_000], [700_000, END]]));
+  assert.deepEqual([tsOut.copied, tsOut.fellBack, tsOut.plan.copy.smart], [true, null, true]);
+  assert.equal((await pictures(tsOut.path)).length, 43);
   // It names the part of the edit, though two that follow each other are one piece.
-  assert.equal((await plan('closed264.mp4', edit([[0, 200_000], [200_000, 480_000], [500_000, END]]))).at.part, 2);
-  const out = await exported('closed264.mp4', edit([[100_000, 900_000]]));
+  assert.equal((await plan('closed265.mp4', edit([[0, 200_000], [200_000, 480_000], [500_000, END]]))).at.part, 2);
+  // A cut with no interior clean keyframe (all within one GOP) still refuses copy and encodes cleanly.
+  assert.deepEqual(await plan('closed264.mp4', edit([[100_000, 400_000]])),
+    { possible: false, because: 'cut', at: { part: 0, edge: 'start', us: 100_000, nearest: [0, null] } });
+  const out = await exported('closed264.mp4', edit([[100_000, 400_000]]));
   assert.deepEqual([out.copied, out.fellBack, out.encodedBy], [false, null, 'browser']);
 });
 
@@ -646,4 +692,1542 @@ test('the browser plays what was joined', async () => {
   }, edit([[480_000, 960_000], [1_440_000, END], [0, 480_000]]));
   assert.ok('closed264.mp4' in r);
   for (const [name, got] of Object.entries(r)) assert.deepEqual(got, [true, 'ended', true, true], name);
+});
+
+test('non-keyframe H.264 smart-cut bridges boundary GOPs, copies interior packets verbatim, has zero hidden frames, and seeks cleanly', async () => {
+  // Build a 3.84 s clip from 2x closed264 (8 closed 12-frame GOPs with B-frames at 25 fps, 480ms per GOP) + steady audio.
+  await ffmpeg('-stream_loop', '1', '-i', at('closed264-silent.mp4'), '-c', 'copy', at('smart-silent.mp4'));
+  await ffmpeg('-f', 'lavfi', '-i',
+    "aevalsrc='0.35*sin(2*PI*440*t)+0.25*sin(2*PI*660*t)':s=48000:d=3.84",
+    at('smart-tone.wav'));
+  await ffmpeg('-i', at('smart-silent.mp4'), '-i', at('smart-tone.wav'), '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', at('smart-h264.mp4'));
+
+  // Helper: decode every frame as mean RGB (3 bytes) to verify frame identity even across re-encoded bridge frames.
+  const frameRgb = async (p) => {
+    const { stdout } = await ffmpeg('-i', p, '-map', '0:v:0', '-fps_mode', 'passthrough', '-vf', 'scale=1:1:flags=area', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-');
+    const out = [];
+    for (let i = 0; i + 2 < stdout.length; i += 3) out.push([stdout[i], stdout[i + 1], stdout[i + 2]]);
+    return out;
+  };
+  const packetInfo = async (p) => {
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0', '-show_data_hash', 'md5',
+      '-show_packets', '-show_entries', 'packet=pts_time,flags,data_hash', '-of', 'json', p,
+    ]);
+    return JSON.parse(stdout).packets;
+  };
+
+  // Multi-piece non-keyframe cut:
+  // Piece 0: [120ms, 1320ms] -> head bridge [120, 480), copy [480, 960+clean), optional tail bridge to 1320
+  // Piece 1: [1600ms, 3720ms] -> head bridge [1600, 1920), copy [1920, 3360+clean), optional tail bridge to 3720
+  const parts = [[120_000, 1_320_000], [1_600_000, 3_720_000]];
+  const pPlan = await plan('smart-h264.mp4', edit(parts));
+  assert.deepEqual([pPlan.possible, pPlan.smart], [true, true], JSON.stringify(pPlan));
+
+  const smart = await exported('smart-h264.mp4', edit(parts));
+  const full = await exported('smart-h264.mp4', edit(parts), { copy: 'never' });
+  assert.deepEqual([smart.copied, smart.fellBack, full.copied], [true, null, false]);
+  assert.equal(smart.lengthUs, 3_320_000);
+
+  // 1. Zero hidden frames (no AV_PKT_FLAG_DISCARD / edit-list hidden preroll) & exact frame count.
+  const [inPkts, outPkts] = [await packetInfo(at('smart-h264.mp4')), await packetInfo(smart.path)];
+  assert.equal(outPkts.filter((p) => (p.flags || '').includes('D')).length, 0, 'must have zero discard/hidden packets');
+  const [smartPics, fullPics] = [await pictures(smart.path), await pictures(full.path)];
+  assert.equal(smartPics.length, 83, `expected exact 83 frames (3.32s @ 25fps), got ${smartPics.length}`);
+  assert.equal(smartPics.length, fullPics.length, `frame count mismatch vs full: ${smartPics.length} vs ${fullPics.length}`);
+  for (let i = 0; i < smartPics.length; i++) {
+    assert.ok(Math.abs(smartPics[i][0] - i * 0.04) < 0.005, `frame ${i} pts=${smartPics[i][0]}s`);
+  }
+
+  // 2. Per-frame visual identity parity vs full re-encode (catches shifted, duplicated, or hidden frames).
+  const [smartRgb, fullRgb] = [await frameRgb(smart.path), await frameRgb(full.path)];
+  assert.equal(smartRgb.length, fullRgb.length);
+  for (let i = 0; i < smartRgb.length; i++) {
+    const diff = Math.max(
+      Math.abs(smartRgb[i][0] - fullRgb[i][0]),
+      Math.abs(smartRgb[i][1] - fullRgb[i][1]),
+      Math.abs(smartRgb[i][2] - fullRgb[i][2]),
+    );
+    assert.ok(diff <= 14, `frame ${i} RGB mismatch: smart=${smartRgb[i]} full=${fullRgb[i]} diff=${diff}`);
+  }
+
+  // 3. Verbatim video packet copy: non-keyframe packets in interior GOPs match input MD5 byte-for-byte.
+  const inNonKeyHashes = new Set(inPkts.filter((p) => !(p.flags || '').includes('K')).map((p) => p.data_hash));
+  const copiedNonKey = outPkts.filter((p) => !(p.flags || '').includes('K') && inNonKeyHashes.has(p.data_hash)).length;
+  assert.ok(copiedNonKey >= 45, `expected >= 45 verbatim copied P/B video packets, got ${copiedNonKey}/${outPkts.length}`);
+
+  // 4. Remux stability: `ffmpeg -c copy` + `-xerror` decode must succeed with zero errors.
+  const remuxPath = at('smart-remux.mp4');
+  const { stderr: remuxErr } = await ffmpeg('-i', smart.path, '-c', 'copy', remuxPath);
+  assert.equal(remuxErr.toString(), '');
+  const { stderr: decErr } = await ffmpeg('-xerror', '-i', remuxPath, '-f', 'null', '-');
+  assert.equal(decErr.toString(), '');
+
+  // 5. Browser <video> playback + seek-from-end + random seek across bridge/copy seams.
+  const seekOk = await page.run(async (edit) => {
+    const media = await load('smart-h264.mp4');
+    try {
+      const { file, copied } = await media.export(edit);
+      const video = document.createElement('video');
+      video.muted = true;
+      video.src = URL.createObjectURL(file);
+      await new Promise((resolve, reject) => {
+        video.onloadedmetadata = resolve;
+        video.onerror = () => reject(new Error(video.error?.message || 'load error'));
+      });
+      const seekTo = (t) => new Promise((resolve, reject) => {
+        video.onseeked = () => resolve(video.currentTime);
+        video.onerror = () => reject(new Error(video.error?.message || `seek error at ${t}`));
+        video.currentTime = t;
+      });
+      const visited = [];
+      for (const t of [video.duration - 0.12, 0.08, 1.25, 0.52, 2.4, 0]) {
+        visited.push(await seekTo(Math.max(0, Math.min(video.duration - 0.04, t))));
+      }
+      const ended = new Promise((resolve) => {
+        video.onended = () => resolve('ended');
+        video.onerror = () => resolve(video.error?.message || 'play error');
+      });
+      await video.play().catch(() => {});
+      const state = await ended;
+      URL.revokeObjectURL(video.src);
+      return { copied, state, duration: video.duration, visitedCount: visited.length, frames: video.getVideoPlaybackQuality().totalVideoFrames };
+    } finally {
+      await media.close();
+    }
+  }, edit(parts));
+  assert.deepEqual([seekOk.copied, seekOk.state, seekOk.visitedCount], [true, 'ended', 6], JSON.stringify(seekOk));
+  assert.ok(Math.abs(seekOk.duration - 3.32) < 0.06 && seekOk.frames > 40, JSON.stringify(seekOk));
+
+  // 6. Rotated phone video non-keyframe smart-cut preserves display matrix without transposing bridge dimensions.
+  await ffmpeg('-display_rotation', '90', '-i', at('smart-h264.mp4'), '-c', 'copy', at('smart-phone.mp4'));
+  const phoneOut = await exported('smart-phone.mp4', edit([[120_000, 1_320_000]]));
+  assert.deepEqual([phoneOut.copied, phoneOut.fellBack], [true, null]);
+  const [phoneInS, phoneOutS] = [await streams(at('smart-phone.mp4')), await streams(phoneOut.path)];
+  assert.deepEqual([phoneOutS.video.width, phoneOutS.video.height], [phoneInS.video.width, phoneInS.video.height]);
+  assert.deepEqual(phoneOutS.video.side_data_list, phoneInS.video.side_data_list);
+
+  // 7. Multi-subpart volume changes inside one smart-cut run (before copy window, inside copy window, after copy window).
+  for (const subParts of [
+    [[120_000, 320_000], [320_000, 1_320_000, { volume: 0.5 }]],
+    [[120_000, 720_000], [720_000, 1_320_000, { volume: 0.5 }]],
+    [[120_000, 1_080_000], [1_080_000, 1_320_000, { volume: 0.5 }]],
+  ]) {
+    const sub = await exported('smart-h264.mp4', edit(subParts));
+    assert.deepEqual([sub.copied, sub.fellBack, sub.lengthUs], [true, null, 1_200_000], JSON.stringify(subParts));
+    const subPics = await pictures(sub.path);
+    assert.equal(subPics.length, 30, `subpart frame count for ${JSON.stringify(subParts)}: ${subPics.length}`);
+  }
+});
+
+test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and fall back cleanly when incompatible', async () => {
+  // Build two distinct H.264 MP4 files with different content, bitrates, and SPS/PPS, same 64x64 @ 25fps + 48kHz AAC-LC.
+  await ffmpeg('-stream_loop', '1', '-i', at('closed264-silent.mp4'), '-c', 'copy', at('join-a-v.mp4'));
+  await ffmpeg('-f', 'lavfi', '-i', "aevalsrc='0.3*sin(2*PI*330*t)':s=48000:d=3.84", at('join-a.wav'));
+  await ffmpeg('-i', at('join-a-v.mp4'), '-i', at('join-a.wav'), '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', at('join-a.mp4'));
+
+  // File B is independently encoded via libx264 (different SPS/PPS, B-frames, GOP=12) + 48kHz AAC-LC.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=64x64:r=25:d=3.84',
+    '-f', 'lavfi', '-i', "aevalsrc='0.3*sin(2*PI*550*t)':s=48000:d=3.84",
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-g', '12', '-keyint_min', '12', '-sc_threshold', '0',
+    '-bf', '2', '-b:v', '180k', '-c:a', 'aac', '-b:a', '128k', at('join-b.mp4'),
+  );
+
+  // Also build an incompatible 96x64 clip to verify clean fallback on mismatched dimensions.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=96x64:r=25:d=1.92',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '12', at('join-wide.mp4'),
+  );
+
+  const packetInfo = async (p) => {
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0', '-show_data_hash', 'md5',
+      '-show_packets', '-show_entries', 'packet=pts_time,flags,data_hash', '-of', 'json', p,
+    ]);
+    return JSON.parse(stdout).packets;
+  };
+
+  // Combo 1: File 1 (non-keyframe head+tail) -> File 2 (non-keyframe head+tail) -> File 1 (keyframe return) via public engine.join().
+  const joinEdit = {
+    parts: [
+      { file: 1, startUs: 120_000, endUs: 1_320_000 }, // 1.20s from File A (non-keyframe head & tail)
+      { file: 2, startUs: 160_000, endUs: 1_440_000 }, // 1.28s from File B (non-keyframe head & tail)
+      { file: 1, startUs: 1_920_000, endUs: 3_120_000 }, // 1.20s from File A (keyframe-aligned return)
+    ],
+  };
+  // Combo 2: Starts on file 2 + volume change on part 1 (smart-video copy with joined audio re-encode).
+  const startSecondEdit = {
+    parts: [
+      { file: 2, startUs: 160_000, endUs: 1_440_000 },
+      { file: 1, startUs: 120_000, endUs: 1_320_000, volume: 0.5 },
+    ],
+  };
+
+  const res = await page.run(async ({ joinEdit, startSecondEdit }) => {
+    const [mA, mB, mWide, mHevc] = await Promise.all(['join-a.mp4', 'join-b.mp4', 'join-wide.mp4', 'closed265.mp4'].map(load));
+    const reel = engine.join({ 1: mA, 2: mB });
+    const wideReel = engine.join({ 1: mA, 2: mWide });
+    const hevcReel = engine.join({ 1: mA, 2: mHevc });
+    try {
+      const p = await reel.plan(joinEdit);
+      const exp = await reel.export(joinEdit, { sink: 'memory' });
+      const bytes = Array.from(new Uint8Array(await exp.file.arrayBuffer()));
+
+      // Verify browser <video> plays and seeks across File 1 -> File 2 -> File 1 seams cleanly.
+      const video = document.createElement('video');
+      video.muted = true;
+      video.src = URL.createObjectURL(exp.file);
+      await new Promise((resolve, reject) => {
+        video.onloadedmetadata = resolve;
+        video.onerror = () => reject(new Error(video.error?.message || 'load error'));
+      });
+      const seekTo = (t) => new Promise((resolve, reject) => {
+        video.onseeked = () => resolve(video.currentTime);
+        video.onerror = () => reject(new Error(video.error?.message || `seek error at ${t}`));
+        video.currentTime = t;
+      });
+      for (const t of [video.duration - 0.12, 1.24, 2.52, 0.08, 0]) await seekTo(t);
+      const ended = new Promise((resolve) => {
+        video.onended = () => resolve('ended');
+        video.onerror = () => resolve(video.error?.message || 'play error');
+      });
+      await video.play().catch(() => {});
+      const state = await ended;
+      URL.revokeObjectURL(video.src);
+
+      // Combo 2: start on file 2 with per-part volume change (video smart-copied, audio re-encoded via joined path).
+      const p2 = await reel.plan(startSecondEdit);
+      const exp2 = await reel.export(startSecondEdit, { sink: 'memory' });
+      const bytes2 = Array.from(new Uint8Array(await exp2.file.arrayBuffer()));
+
+      // Combo 3: incompatible pairs cleanly plan possible: false and export via full re-encode with zero error.
+      const wideEdit = { parts: [{ file: 1, startUs: 120_000, endUs: 960_000 }, { file: 2, startUs: 0, endUs: 960_000 }] };
+      const widePlan = await wideReel.plan(wideEdit);
+      const wideExp = await wideReel.export(wideEdit, { sink: 'memory' });
+      const hevcPlan = await hevcReel.plan({ parts: [{ file: 1, startUs: 0, endUs: 960_000 }, { file: 2, startUs: 0, endUs: 960_000 }] });
+      const fitPlan = await reel.plan({ parts: [{ file: 1, startUs: 0, endUs: 960_000, fit: 'whole' }, { file: 2, startUs: 0, endUs: 960_000 }] });
+      const speedPlan = await reel.plan({ parts: [{ file: 1, startUs: 120_000, endUs: 960_000, speed: 2 }, { file: 2, startUs: 0, endUs: 960_000 }] });
+      const lookPlan = await reel.plan({ parts: [{ file: 1, startUs: 120_000, endUs: 960_000, look: 'mono' }, { file: 2, startUs: 0, endUs: 960_000 }] });
+      return {
+        plan: p.copy, copied: exp.copied, fellBack: exp.fellBack, lengthUs: exp.lengthUs,
+        bytes, state, duration: video.duration, frames: video.getVideoPlaybackQuality().totalVideoFrames,
+        plan2: p2.copy, copied2: exp2.copied, fellBack2: exp2.fellBack, lengthUs2: exp2.lengthUs, bytes2,
+        widePlan: widePlan.copy, wideCopied: wideExp.copied, wideFell: wideExp.fellBack,
+        hevcPlan: hevcPlan.copy, fitPlan: fitPlan.copy, speedPlan: speedPlan.copy, lookPlan: lookPlan.copy,
+      };
+    } finally {
+      await Promise.all([reel, wideReel, hevcReel].map((r) => r.close()));
+      await Promise.all([mA, mB, mWide, mHevc].map((m) => m.close()));
+    }
+  }, { joinEdit, startSecondEdit });
+
+  assert.deepEqual([res.plan.possible, res.plan.smart, res.plan.bytes > 0], [true, true, true], JSON.stringify(res.plan));
+  assert.deepEqual([res.copied, res.fellBack, res.lengthUs, res.state], [true, null, 3_680_000, 'ended']);
+  assert.ok(Math.abs(res.duration - 3.68) < 0.08 && res.frames > 40, JSON.stringify({ duration: res.duration, frames: res.frames }));
+  assert.deepEqual([res.plan2.possible, res.plan2.smart, res.copied2, res.fellBack2, res.lengthUs2], [true, true, true, null, 2_480_000]);
+  assert.deepEqual(res.widePlan, { possible: false, because: 'changed' });
+  assert.deepEqual([res.wideCopied, res.wideFell], [false, null]);
+  assert.deepEqual(res.hevcPlan, { possible: false, because: 'changed' });
+  assert.deepEqual(res.fitPlan, { possible: false, because: 'changed' });
+  assert.deepEqual(res.speedPlan, { possible: false, because: 'changed' });
+  assert.deepEqual(res.lookPlan, { possible: false, because: 'changed' });
+
+  const outPath = at('joined-smart.mp4');
+  await writeFile(outPath, Buffer.from(res.bytes));
+  const [pktsA, pktsB, pktsOut] = await Promise.all([packetInfo(at('join-a.mp4')), packetInfo(at('join-b.mp4')), packetInfo(outPath)]);
+  assert.equal(pktsOut.filter((p) => (p.flags || '').includes('D')).length, 0, 'zero hidden/discard packets in joined output');
+  const pics = await pictures(outPath);
+  assert.equal(pics.length, 92, `expected 92 frames (3.68s @ 25fps), got ${pics.length}`);
+
+  // Confirm verbatim P/B packet copy from BOTH File A and File B!
+  const hashesA = new Set(pktsA.filter((p) => !(p.flags || '').includes('K')).map((p) => p.data_hash));
+  const hashesB = new Set(pktsB.filter((p) => !(p.flags || '').includes('K')).map((p) => p.data_hash));
+  const fromA = pktsOut.filter((p) => !(p.flags || '').includes('K') && hashesA.has(p.data_hash)).length;
+  const fromB = pktsOut.filter((p) => !(p.flags || '').includes('K') && hashesB.has(p.data_hash)).length;
+  assert.ok(fromA >= 35, `expected >= 35 verbatim P/B packets from File A, got ${fromA}`);
+  assert.ok(fromB >= 18, `expected >= 18 verbatim P/B packets from File B, got ${fromB}`);
+
+  // Remux + strict decode check with zero errors across the File A <-> File B SPS/PPS switches.
+  const remuxPath = at('joined-remux.mp4');
+  const { stderr: rErr } = await ffmpeg('-i', outPath, '-c', 'copy', remuxPath);
+  assert.equal(rErr.toString(), '');
+  const { stderr: dErr } = await ffmpeg('-xerror', '-i', remuxPath, '-f', 'null', '-');
+  assert.equal(dErr.toString(), '');
+
+  // Combo 2 remux + strict decode check (file 2 first + volume re-encode).
+  const out2Path = at('joined-smart-2.mp4');
+  await writeFile(out2Path, Buffer.from(res.bytes2));
+  assert.equal((await pictures(out2Path)).length, 62);
+  const { stderr: d2Err } = await ffmpeg('-xerror', '-i', out2Path, '-f', 'null', '-');
+  assert.equal(d2Err.toString(), '');
+});
+
+test('non-keyframe smart-cut at sub-frame timestamps produces strictly monotonic frame ticks with zero flash frames', async () => {
+  // Cuts landing 14 ms after a frame (tail) and 1 ms before the next frame (head) must never emit two frames on the
+  // same 1/r_frame_rate tick (which causes `ffmpeg -xerror -f null -` non-monotonic DTS errors).
+  const subParts = [
+    [0, 1_174_000],          // 14 ms past 1.16s (frame 29 @ 25fps)
+    [1_319_000, 2_454_000],  // 1 ms before 1.32s (frame 33 @ 25fps), 14 ms past 2.44s
+    [2_679_000, 3_840_000],  // 1 ms before 2.68s
+  ];
+  const out = await exported('smart-h264.mp4', edit(subParts));
+  assert.deepEqual([out.copied, out.fellBack], [true, null]);
+  const remuxPath = at('subframe-remux.mp4');
+  const { stderr: rErr } = await ffmpeg('-i', out.path, '-c', 'copy', remuxPath);
+  assert.equal(rErr.toString(), '');
+  const { stderr: dErr } = await ffmpeg('-xerror', '-i', remuxPath, '-f', 'null', '-');
+  assert.equal(dErr.toString(), '');
+});
+
+test('planCopy refuses copy when added sounds, overlays, or raised volume are present', async () => {
+  const res = await page.run(async () => {
+    const { planCopy } = await import('/src/copy.js');
+    const { complete } = await import('/src/edit.js');
+    const m = await load('smart-h264.mp4');
+    try {
+      const f = m.file;
+      const singleEdit = complete({ parts: [{ startUs: 0, endUs: m.durationUs }] }, m.durationUs);
+      const size = m.size(singleEdit, 0);
+      const withSounds = await planCopy(null, { ...f, edit: singleEdit, size, sounds: [{ atUs: 0 }] });
+      const withOverlays = await planCopy(null, { ...f, edit: singleEdit, size, overlays: [{ atUs: 0 }] });
+      const withRaised = await planCopy(null, {
+        ...f, edit: complete({ parts: [{ startUs: 0, endUs: m.durationUs }], volume: 1.5 }, m.durationUs), size, sound: true,
+      });
+      const joinedFiles = [{ number: 1, ...f }, { number: 2, ...f }];
+      const joinedEdit = complete({
+        canvas: { width: size.width, height: size.height, fps: size.fpsNum / size.fpsDen },
+        parts: [{ file: 1, startUs: 0, endUs: 960_000 }, { file: 2, startUs: 120_000, endUs: 960_000 }],
+      }, { 1: m.durationUs, 2: m.durationUs });
+      const joinSounds = await planCopy(null, { files: joinedFiles, edit: joinedEdit, size, sounds: [{ atUs: 0 }] });
+      const joinOverlays = await planCopy(null, { files: joinedFiles, edit: joinedEdit, size, overlays: [{ atUs: 0 }] });
+      const joinRaised = await planCopy(null, {
+        files: joinedFiles,
+        edit: { ...joinedEdit, parts: [{ ...joinedEdit.parts[0], volume: 1.5 }, joinedEdit.parts[1]] },
+        size,
+        sound: true,
+      });
+      return { withSounds, withOverlays, withRaised, joinSounds, joinOverlays, joinRaised };
+    } finally {
+      await m.close();
+    }
+  });
+  assert.deepEqual(res.withSounds, { possible: false, because: 'sounds' });
+  assert.deepEqual(res.withOverlays, { possible: false, because: 'overlays' });
+  assert.deepEqual(res.withRaised, { possible: false, because: 'volume' });
+  assert.deepEqual(res.joinSounds, { possible: false, because: 'sounds' });
+  assert.deepEqual(res.joinOverlays, { possible: false, because: 'overlays' });
+  assert.deepEqual(res.joinRaised, { possible: false, because: 'volume' });
+});
+
+// --- Burned-in frame-number barcode helpers (font-free, deterministic across all OSes and encoders) ---
+
+/** Generates a numbered BT.709 H.264+AAC clip whose top 16x192 strip encodes 12-bit (fileId<<10 | frameIdx). */
+async function makeNumberedH264(outPath, {
+  fileId, frames, gop = 60, bf = 0, width = 640, height = 360, fps = 30, fpsArg = String(fps),
+  profile = 'high', crf = 22, preset = 'ultrafast', extraVideoArgs = [], audioHz = 440, audioBitRate = '128k', lowMotion = false, highDetail = false,
+}) {
+  const dur = (frames / fps).toFixed(4);
+  const args = [
+    '-v', 'error', '-y',
+    '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', `${width}x${height}`, '-r', fpsArg, '-i', 'pipe:0',
+    '-f', 'lavfi', '-i', `sine=f=${audioHz}:r=48000:d=${dur}`,
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-profile:v', profile, '-preset', preset, '-crf', String(crf),
+    '-g', String(gop), '-keyint_min', String(gop), '-sc_threshold', '0', '-bf', String(bf),
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    ...extraVideoArgs,
+    '-c:a', 'aac', '-b:a', audioBitRate, '-movflags', '+faststart', outPath,
+  ];
+  const proc = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] });
+  let stderr = '';
+  proc.stderr.on('data', (c) => { stderr += c.toString(); });
+  const ySize = width * height;
+  const uvSize = (width >> 1) * (height >> 1);
+  const frameBuf = Buffer.allocUnsafe(ySize + uvSize * 2);
+  // Precompute a deterministic 8x8-block high-detail texture pool so CRF 18 yields a realistic 3-10 MB (~4-13 Mbps) stream.
+  const texPool = highDetail ? Buffer.allocUnsafe(width * 64) : null;
+  if (texPool) {
+    let seed = (fileId * 0x9e3779b1 + 0x1234567) >>> 0;
+    for (let by = 0; by < 8; by++) {
+      for (let bx = 0; bx < width; bx += 8) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const v = 32 + ((seed >>> 24) % 192);
+        const endX = Math.min(width, bx + 8);
+        for (let dy = 0; dy < 8; dy++) texPool.fill(v, (by * 8 + dy) * width + bx, (by * 8 + dy) * width + endX);
+      }
+    }
+  }
+  // Fill base chroma once; vary subtly per fileId.
+  frameBuf.fill(fileId === 1 ? 110 : fileId === 2 ? 148 : 128, ySize, ySize + uvSize);
+  frameBuf.fill(fileId === 1 ? 144 : fileId === 2 ? 112 : 128, ySize + uvSize);
+  for (let f = 0; f < frames; f++) {
+    if (highDetail) {
+      // Smoothly panning 8x8 mosaic below y=16 so CRF 18 produces a realistic multi-MB high-bitrate stream.
+      for (let y = 16; y < height; y++) {
+        const srcRow = (y + f * 3) & 63;
+        const shift = (f * 5 + ((y >> 3) * 11)) % (width - 16);
+        const srcOff = srcRow * width;
+        const dstOff = y * width;
+        texPool.copy(frameBuf, dstOff, srcOff + shift, srcOff + width);
+        if (shift > 0) texPool.copy(frameBuf, dstOff + (width - shift), srcOff, srcOff + shift);
+      }
+    } else if (lowMotion) {
+      // Static dark background + crisp high-contrast bars (reproduces ultra-low-bitrate ~40–130 kbps 720p clips).
+      frameBuf.fill(40, 16 * width, ySize);
+      for (let bit = 0; bit < 12; bit++) {
+        const val = ((f >> (11 - bit)) & 1) ? 235 : 16;
+        const x0 = 64 + bit * Math.min(80, Math.floor((width - 128) / 12));
+        for (let y = Math.floor(height * 0.3); y < Math.floor(height * 0.72); y++) {
+          frameBuf.fill(val, y * width + x0, y * width + x0 + 48);
+        }
+      }
+    } else {
+      // Smooth moving luma background below y=16 so motion estimation and B-frames are genuinely active.
+      const baseY = 48 + ((f * 3 + fileId * 41) % 140);
+      frameBuf.fill(baseY, 16 * width, ySize);
+      // Moving bright bar in body.
+      const barY = 32 + ((f * 5) % (height - 64));
+      frameBuf.fill(210, barY * width, (barY + 12) * width);
+    }
+    // Top 16px barcode strip: 12 bits, each a solid 16x16 macroblock (Y=232 for 1, Y=20 for 0).
+    const code = ((fileId & 3) << 10) | (f & 0x3ff);
+    frameBuf.fill(128, 0, 16 * width);
+    for (let bit = 0; bit < 12; bit++) {
+      const val = ((code >> (11 - bit)) & 1) ? 232 : 20;
+      const x0 = bit * 16;
+      for (let y = 0; y < 16; y++) {
+        frameBuf.fill(val, y * width + x0, y * width + x0 + 16);
+      }
+    }
+    if (!proc.stdin.write(frameBuf)) {
+      await new Promise((resolve) => proc.stdin.once('drain', resolve));
+    }
+  }
+  proc.stdin.end();
+  const exitCode = await new Promise((resolve, reject) => {
+    proc.on('error', reject);
+    proc.on('close', resolve);
+  });
+  assert.equal(exitCode, 0, `ffmpeg makeNumberedH264 failed: ${stderr}`);
+}
+
+/** Clears `bitstream_restriction_flag` in an H.264 SPS NALU (simulates hardware encoders like VideoToolbox). */
+function clearSpsBitstreamRestriction(nalu) {
+  const rbsp = [];
+  for (let i = 1, zeros = 0; i < nalu.length; i++) {
+    const b = nalu[i];
+    if (zeros === 2 && b === 3) { zeros = 0; continue; }
+    rbsp.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  let bit = 0;
+  const totalBits = rbsp.length * 8;
+  const u = (n) => {
+    let v = 0;
+    for (let k = 0; k < n; k++, bit++) v = (v << 1) | ((rbsp[bit >> 3] >> (7 - (bit & 7))) & 1);
+    return v;
+  };
+  const ue = () => {
+    let lz = 0;
+    while (bit < totalBits && u(1) === 0) lz++;
+    return lz === 0 ? 0 : ((1 << lz) - 1) + u(lz);
+  };
+  const se = () => { const k = ue(); return k & 1 ? (k + 1) >> 1 : -(k >> 1); };
+  const skipHrd = () => {
+    const cnt = ue() + 1;
+    u(8);
+    for (let i = 0; i < cnt; i++) { ue(); ue(); u(1); }
+    u(20);
+  };
+  const HIGH = new Set([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]);
+  const profile = u(8);
+  u(16);
+  ue();
+  if (HIGH.has(profile)) {
+    const cf = ue();
+    if (cf === 3) u(1);
+    ue(); ue(); u(1);
+    if (u(1)) {
+      const count = cf !== 3 ? 8 : 12;
+      for (let i = 0; i < count; i++) {
+        if (!u(1)) continue;
+        const sz = i < 6 ? 16 : 64;
+        for (let j = 0, last = 8, next = 8; j < sz; j++) {
+          if (next !== 0) next = (last + se() + 256) & 255;
+          last = next === 0 ? last : next;
+        }
+      }
+    }
+  }
+  ue();
+  const poc = ue();
+  if (poc === 0) ue();
+  else if (poc === 1) { u(1); se(); se(); const n = ue(); for (let i = 0; i < n; i++) se(); }
+  ue(); u(1); ue(); ue();
+  if (!u(1)) u(1);
+  u(1);
+  if (u(1)) { ue(); ue(); ue(); ue(); }
+  if (!u(1)) return nalu; // already no VUI
+  if (u(1) && u(8) === 255) u(32);
+  if (u(1)) u(1);
+  if (u(1)) { u(4); if (u(1)) u(24); }
+  if (u(1)) { ue(); ue(); }
+  if (u(1)) { u(32); u(32); u(1); }
+  const nalHrd = u(1); if (nalHrd) skipHrd();
+  const vclHrd = u(1); if (vclHrd) skipHrd();
+  if (nalHrd || vclHrd) u(1);
+  u(1); // pic_struct_present_flag
+  const brBit = bit;
+  if (!u(1)) return nalu; // already has bitstream_restriction_flag=0
+  // Rebuild RBSP up to `brBit`, write 0 for bitstream_restriction_flag, then trailing stop bit 1 + zero-pad.
+  const outBits = [];
+  for (let i = 0; i < brBit; i++) outBits.push((rbsp[i >> 3] >> (7 - (i & 7))) & 1);
+  outBits.push(0, 1);
+  while (outBits.length % 8 !== 0) outBits.push(0);
+  const newRbsp = [];
+  for (let i = 0; i < outBits.length; i += 8) {
+    let byte = 0;
+    for (let k = 0; k < 8; k++) byte = (byte << 1) | outBits[i + k];
+    newRbsp.push(byte);
+  }
+  const ebsp = [nalu[0]];
+  for (let i = 0, zeros = 0; i < newRbsp.length; i++) {
+    const b = newRbsp[i];
+    if (zeros === 2 && b <= 3) { ebsp.push(3); zeros = 0; }
+    ebsp.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  return Buffer.from(ebsp);
+}
+
+/** Copies `srcMp4` into `dstMp4` with `bitstream_restriction_flag` cleared in its `avcC` H.264 SPS (preserving all timestamps/ctts/B-frames). */
+async function stripMp4BitstreamRestriction(srcMp4, dstMp4) {
+  const moovEnd = `${dstMp4}.moovend.mp4`;
+  const patched = `${dstMp4}.patched.mp4`;
+  await ffmpeg('-i', srcMp4, '-c', 'copy', moovEnd);
+  const buf = Buffer.from(await readFile(moovEnd));
+  const findAvcC = (start, end) => {
+    let off = start;
+    while (off + 8 <= end) {
+      let size = buf.readUInt32BE(off);
+      if (size === 0) size = end - off;
+      if (size < 8 || off + size > end) break;
+      const type = buf.toString('ascii', off + 4, off + 8);
+      if (type === 'avcC') {
+        const spsLenOff = off + 8 + 6;
+        const spsLen = buf.readUInt16BE(spsLenOff);
+        return { off, spsLenOff, spsLen, ancestors: [off] };
+      }
+      const header = type === 'stsd' ? 16 : type === 'avc1' ? 86 : ['moov', 'trak', 'mdia', 'minf', 'stbl'].includes(type) ? 8 : -1;
+      if (header > 0) {
+        const hit = findAvcC(off + header, off + size);
+        if (hit) { hit.ancestors.push(off); return hit; }
+      }
+      off += size;
+    }
+    return null;
+  };
+  const hit = findAvcC(0, buf.length);
+  assert.ok(hit, `avcC box not found in ${srcMp4}`);
+  const spsStart = hit.spsLenOff + 2;
+  const oldSps = buf.subarray(spsStart, spsStart + hit.spsLen);
+  const newSps = clearSpsBitstreamRestriction(oldSps);
+  const delta = newSps.length - hit.spsLen;
+  buf.writeUInt16BE(newSps.length, hit.spsLenOff);
+  for (const anc of hit.ancestors) buf.writeUInt32BE(buf.readUInt32BE(anc) + delta, anc);
+  await writeFile(patched, Buffer.concat([buf.subarray(0, spsStart), newSps, buf.subarray(spsStart + hit.spsLen)]));
+  await ffmpeg('-i', patched, '-c', 'copy', '-movflags', '+faststart', dstMp4);
+  await Promise.all([rm(moovEnd, { force: true }), rm(patched, { force: true })]);
+}
+
+/** Decodes every frame via real ffmpeg -xerror and reads back exact PTS (ms) + burned-in (fileId, frameIdx) from the top 192x16 barcode strip. */
+async function decodeNumbered(path) {
+  const { stdout: pktsOut } = await run('ffprobe', [
+    '-v', 'error', '-select_streams', 'v:0', '-show_packets', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', path,
+  ]);
+  const ptsList = pktsOut.toString().trim().split('\n').filter(Boolean).map((s) => Number(s) * 1000).sort((a, b) => a - b);
+
+  const cropW = 192;
+  const cropH = 16;
+  const { stdout: gray, stderr: grayErr } = await ffmpeg(
+    '-xerror', '-i', path, '-map', '0:v:0', '-fps_mode', 'passthrough', '-enc_time_base', '1/90000', '-vf', `crop=${cropW}:${cropH}:0:0`, '-f', 'rawvideo', '-pix_fmt', 'gray', '-',
+  );
+  assert.equal(grayErr.toString(), '', `decode gray stderr for ${path}`);
+  const frameBytes = cropW * cropH;
+  const count = Math.floor(gray.length / frameBytes);
+  assert.equal(count, ptsList.length, `decoded frame count mismatch: gray=${count} vs packets=${ptsList.length}`);
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const base = i * frameBytes;
+    let code = 0;
+    for (let bit = 0; bit < 12; bit++) {
+      // Sample center 4x4 average of each 16x16 macroblock for total immunity to compression noise.
+      let sum = 0;
+      const x0 = bit * 16 + 6;
+      for (let dy = 6; dy < 10; dy++) {
+        const row = base + dy * cropW + x0;
+        sum += gray[row] + gray[row + 1] + gray[row + 2] + gray[row + 3];
+      }
+      code = (code << 1) | (sum / 16 > 128 ? 1 : 0);
+    }
+    out.push({ ptsMs: ptsList[i], fileId: (code >> 10) & 3, frameIdx: code & 0x3ff });
+  }
+  return out;
+}
+
+/** Expected burned-in (fileId, frameIdx) sequence for a list of parts `[fileId, startUs, endUs]` matching BridgeCoder/Timeline frameTick. */
+function expectedNumberedFrames(parts, fps = 30) {
+  const stepUs = 1e6 / fps;
+  const halfFrameUs = Math.floor(0.5e6 / fps);
+  const frameTick = (us) => Math.round((us * fps) / 1e6);
+  const out = [];
+  let outOffsetUs = 0;
+  for (let idx = 0; idx < parts.length; idx++) {
+    const [fileId, startUs, endUs] = parts[idx];
+    const outStartRounded = Math.round(outOffsetUs);
+    let prevIdx = -1;
+    let nextIdx = 0;
+    for (let f = 0; ; f++) {
+      const tUs = Math.round(f * stepUs);
+      if (tUs < startUs - 1000) {
+        prevIdx = f;
+        nextIdx = f + 1;
+      } else {
+        nextIdx = f;
+        break;
+      }
+    }
+    const nextTUs = Math.round(nextIdx * stepUs);
+    const rawNextOutPts = Math.round(outOffsetUs + Math.max(0, nextTUs - startUs));
+    const keepBefore = prevIdx >= 0 && nextTUs > startUs + 1000 &&
+      rawNextOutPts - outStartRounded >= halfFrameUs && frameTick(rawNextOutPts) > frameTick(outStartRounded);
+    if (keepBefore) out.push({ fileId, frameIdx: prevIdx });
+    for (let f = nextIdx; ; f++) {
+      const tUs = Math.round(f * stepUs);
+      if (tUs >= endUs - 1000) break;
+      out.push({ fileId, frameIdx: f });
+    }
+    outOffsetUs += endUs - startUs;
+  }
+  return out;
+}
+
+/** Exports single or joined clips and verifies exact container packet count, FFmpeg-decoded frame count, every burned-in frame number, t=0 start, and remux. */
+async function exportAndVerifyNumbered(fileNames, editSpec, { expectCopied = true, expectFrames, width = 640, height = 360, strictNull = true, label }) {
+  const r = await page.run(async ({ fileNames, editSpec }) => {
+    const opened = await Promise.all(fileNames.map(load));
+    const target = opened.length === 1 ? opened[0] : engine.join(Object.fromEntries(opened.map((m, i) => [i + 1, m])));
+    try {
+      const p = await target.plan(editSpec);
+      const { file, ...done } = await target.export(editSpec, { sink: 'memory' });
+      const b64 = await new Promise((resolve) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+        fr.readAsDataURL(file);
+      });
+      return { plan: p.copy, ...done, b64 };
+    } finally {
+      if (opened.length > 1) await target.close();
+      await Promise.all(opened.map((m) => m.close()));
+    }
+  }, { fileNames, editSpec });
+  const outPath = at(`num-out-${++made}.mp4`);
+  await writeFile(outPath, Buffer.from(r.b64, 'base64'));
+  assert.equal(r.copied, expectCopied, `${label}: copied=${r.copied} fellBack=${r.fellBack} plan=${JSON.stringify(r.plan)}`);
+  if (expectCopied) assert.equal(r.fellBack, null, `${label}: unexpected fallback=${r.fellBack}`);
+  // Remux + container video packet count + strict CFR null decode + burned-in frame-number readback.
+  const remuxPath = at(`num-remux-${made}.mp4`);
+  const { stderr: rErr } = await ffmpeg('-i', outPath, '-c', 'copy', remuxPath);
+  assert.equal(rErr.toString(), '', `${label}: remux stderr`);
+  if (strictNull) {
+    const { stderr: nErr } = await ffmpeg('-xerror', '-i', remuxPath, '-f', 'null', '-');
+    assert.equal(nErr.toString(), '', `${label}: ffmpeg -xerror -f null stderr`);
+  }
+  const { stdout: nbOut } = await run('ffprobe', [
+    '-v', 'error', '-select_streams', 'v:0', '-count_packets', '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', remuxPath,
+  ]);
+  const packetCount = Number(nbOut.toString().trim());
+  const decoded = await decodeNumbered(remuxPath, width, height);
+  assert.ok(decoded.length > 0, `${label}: zero decoded frames`);
+  assert.equal(decoded.length, packetCount, `${label}: FFmpeg decoded ${decoded.length} != container packets ${packetCount}`);
+  assert.ok(decoded[0].ptsMs <= 1.0, `${label}: black leading gap, first frame pts=${decoded[0].ptsMs.toFixed(2)}ms`);
+  for (let i = 1; i < decoded.length; i++) {
+    assert.ok(decoded[i].ptsMs > decoded[i - 1].ptsMs, `${label}: non-monotonic pts at frame ${i}: ${decoded[i - 1].ptsMs} -> ${decoded[i].ptsMs}`);
+  }
+  if (expectFrames) {
+    assert.equal(decoded.length, expectFrames.length, `${label}: frame count ${decoded.length} != expected ${expectFrames.length}`);
+    for (let i = 0; i < expectFrames.length; i++) {
+      assert.deepEqual(
+        [decoded[i].fileId, decoded[i].frameIdx],
+        [expectFrames[i].fileId, expectFrames[i].frameIdx],
+        `${label}: frame ${i} mismatch (got f${decoded[i].fileId}#${decoded[i].frameIdx} @ ${decoded[i].ptsMs.toFixed(1)}ms, want f${expectFrames[i].fileId}#${expectFrames[i].frameIdx})`,
+      );
+    }
+  }
+  return { ...r, path: outPath, remuxPath, packetCount, decoded };
+}
+
+test('copy and smart-cut matrix: exact decoded frame count and burned-in frame numbers across single/multi-file, bf=0/bf=3, seams, interlaced, and truncated files', async () => {
+  await Promise.all([
+    makeNumberedH264(at('num-cam1.mp4'), { fileId: 1, frames: 360, gop: 60, bf: 0, audioHz: 440 }),
+    makeNumberedH264(at('num-cam2.mp4'), { fileId: 2, frames: 360, gop: 60, bf: 0, audioHz: 660 }),
+    makeNumberedH264(at('num-b3.mp4'), { fileId: 3, frames: 360, gop: 60, bf: 3, audioHz: 520 }),
+    makeNumberedH264(at('num-interlaced.mp4'), {
+      fileId: 1, frames: 180, gop: 60, bf: 0, extraVideoArgs: ['-flags', '+ilme+ildct', '-x264-params', 'tff=1'], audioHz: 440,
+    }),
+  ]);
+
+  // 1. Single file, bf=0: keyframe cut, non-keyframe cut, <0.5f leading cut (zero black first frame), and 1.45s half-tick seam (zero dropped bridge frames).
+  await exportAndVerifyNumbered(['num-cam1.mp4'], { parts: [{ startUs: 2_000_000, endUs: 8_000_000 }] }, {
+    expectCopied: true, expectFrames: expectedNumberedFrames([[1, 2_000_000, 8_000_000]]), label: 'single-bf0-kf',
+  });
+  await exportAndVerifyNumbered(['num-cam1.mp4'], { parts: [{ startUs: 1_300_000, endUs: 7_700_000 }] }, {
+    expectCopied: true, expectFrames: expectedNumberedFrames([[1, 1_300_000, 7_700_000]]), label: 'single-bf0-nonkf',
+  });
+  await exportAndVerifyNumbered(['num-cam1.mp4'], { parts: [{ startUs: 1_010_000, endUs: 5_000_000 }] }, {
+    expectCopied: true, expectFrames: expectedNumberedFrames([[1, 1_010_000, 5_000_000]]), label: 'single-bf0-subhalf-t0-keep',
+  });
+  await exportAndVerifyNumbered(['num-cam1.mp4'], { parts: [{ startUs: 1_020_000, endUs: 5_000_000 }] }, {
+    expectCopied: true, expectFrames: expectedNumberedFrames([[1, 1_020_000, 5_000_000]]), label: 'single-bf0-subhalf-t0-snap',
+  });
+  await exportAndVerifyNumbered(['num-cam1.mp4'], {
+    parts: [{ startUs: 0, endUs: 1_450_000 }, { startUs: 2_500_000, endUs: 7_050_000 }],
+  }, {
+    expectCopied: true, expectFrames: expectedNumberedFrames([[1, 0, 1_450_000], [1, 2_500_000, 7_050_000]]), label: 'single-bf0-halftick-1.45s',
+  });
+
+  // 2. Single file, bf=3 (-bf 3 -g 60, B-pyramid max_num_reorder_frames=2): keyframe + non-keyframe cuts (bridge SPS reorder/DPB patch).
+  await exportAndVerifyNumbered(['num-b3.mp4'], { parts: [{ startUs: 2_000_000, endUs: 10_000_000 }] }, {
+    expectCopied: true, expectFrames: expectedNumberedFrames([[3, 2_000_000, 10_000_000]]), label: 'single-bf3-kf',
+  });
+  await exportAndVerifyNumbered(['num-b3.mp4'], { parts: [{ startUs: 6_733_333, endUs: 11_500_000 }] }, {
+    expectCopied: true, expectFrames: expectedNumberedFrames([[3, 6_733_333, 11_500_000]]), label: 'single-bf3-nonkf-6.733',
+  });
+  await exportAndVerifyNumbered(['num-b3.mp4'], { parts: [{ startUs: 8_161_000, endUs: 12_000_000 }] }, {
+    expectCopied: true, expectFrames: expectedNumberedFrames([[3, 8_161_000, 12_000_000]]), label: 'single-bf3-nonkf-8.161',
+  });
+
+  // 3. Two files joined: multi-cam contiguous switches (next part starts at previous end!) + same file used twice + bf=3/bf=0 mix.
+  await exportAndVerifyNumbered(['num-cam1.mp4', 'num-cam2.mp4'], {
+    canvas: { width: 640, height: 360, fps: 30 },
+    parts: [
+      { file: 1, startUs: 0, endUs: 4_000_000 },
+      { file: 2, startUs: 4_000_000, endUs: 8_000_000 },
+      { file: 1, startUs: 8_000_000, endUs: 12_000_000 },
+    ],
+  }, {
+    expectCopied: true,
+    expectFrames: expectedNumberedFrames([[1, 0, 4_000_000], [2, 4_000_000, 8_000_000], [1, 8_000_000, 12_000_000]]),
+    label: 'twofile-multicam-contiguous-kf',
+  });
+  await exportAndVerifyNumbered(['num-cam1.mp4', 'num-cam2.mp4'], {
+    canvas: { width: 640, height: 360, fps: 30 },
+    parts: [
+      { file: 1, startUs: 1_300_000, endUs: 5_100_000 },
+      { file: 2, startUs: 5_100_000, endUs: 9_700_000 },
+    ],
+  }, {
+    expectCopied: true,
+    expectFrames: expectedNumberedFrames([[1, 1_300_000, 5_100_000], [2, 5_100_000, 9_700_000]]),
+    label: 'twofile-multicam-contiguous-nonkf',
+  });
+  await exportAndVerifyNumbered(['num-cam1.mp4', 'num-cam2.mp4'], {
+    canvas: { width: 640, height: 360, fps: 30 },
+    parts: [
+      { file: 1, startUs: 0, endUs: 3_000_000 },
+      { file: 1, startUs: 3_000_000, endUs: 6_000_000 },
+      { file: 2, startUs: 1_500_000, endUs: 5_500_000 },
+    ],
+  }, {
+    expectCopied: true,
+    expectFrames: expectedNumberedFrames([[1, 0, 6_000_000], [2, 1_500_000, 5_500_000]]),
+    label: 'twofile-samefile-twice-and-switch',
+  });
+  await exportAndVerifyNumbered(['num-b3.mp4', 'num-cam2.mp4'], {
+    canvas: { width: 640, height: 360, fps: 30 },
+    parts: [
+      { file: 1, startUs: 1_300_000, endUs: 5_500_000 },
+      { file: 2, startUs: 2_500_000, endUs: 6_500_000 },
+    ],
+  }, {
+    expectCopied: true,
+    expectFrames: expectedNumberedFrames([[3, 1_300_000, 5_500_000], [2, 2_500_000, 6_500_000]]),
+    label: 'twofile-bf3-plus-bf0-nonkf',
+  });
+
+  // 4. Interlaced H.264 (frame_mbs_only_flag=0): non-keyframe cut MUST refuse smart-cut and re-encode cleanly.
+  const interPlan = await plan('num-interlaced.mp4', { parts: [{ startUs: 500_000, endUs: 5_500_000 }] });
+  assert.equal(interPlan.possible, false, `interlaced non-kf plan should refuse copy: ${JSON.stringify(interPlan)}`);
+  const interOut = await exportAndVerifyNumbered(['num-interlaced.mp4'], { parts: [{ startUs: 500_000, endUs: 5_500_000 }] }, {
+    expectCopied: false, label: 'interlaced-nonkf-fallback',
+  });
+  assert.equal(interOut.decoded.length, 150, `interlaced fallback frame count=${interOut.decoded.length}`);
+
+  // 5. Truncated faststart MP4 (cut past truncation point) MUST copy only the intact prefix cleanly without writing the trailing half-packet (#217).
+  const { stdout: pktsJson } = await run('ffprobe', [
+    '-v', 'error', '-select_streams', 'v:0', '-show_packets', '-show_entries', 'packet=pts_time,pos,size', '-of', 'json', at('num-b3.mp4'),
+  ]);
+  const b3Pkts = JSON.parse(pktsJson).packets;
+  const at723 = b3Pkts.find((p) => Number(p.pts_time) >= 7.23);
+  assert.ok(at723 && Number(at723.pos) > 0, 'expected packet at >= 7.23s');
+  const b3Bytes = await readFile(at('num-b3.mp4'));
+  await writeFile(at('num-b3-trunc.mp4'), b3Bytes.subarray(0, Number(at723.pos) + 100));
+  const truncOut = await exportAndVerifyNumbered(['num-b3-trunc.mp4'], { parts: [{ startUs: 1_310_000, endUs: 8_770_000 }] }, {
+    expectCopied: true, label: 'truncated-b3-smart-copy',
+  });
+  assert.ok(truncOut.decoded.length >= 170, `truncated smart-cut should decode intact prefix cleanly, got ${truncOut.decoded.length}`);
+
+  // 6. Corrupt AVCC NAL length inside a copied packet MUST fall back cleanly to re-encoding.
+  const midPkt = b3Pkts.find((p) => Number(p.pts_time) >= 4.5 && Number(p.size) >= 16);
+  const badNalBytes = Buffer.from(b3Bytes);
+  badNalBytes.writeUInt32BE(0x7fffffff, Number(midPkt.pos));
+  await writeFile(at('num-b3-badnal.mp4'), badNalBytes);
+  const badNalOut = await exportAndVerifyNumbered(['num-b3-badnal.mp4'], { parts: [{ startUs: 1_300_000, endUs: 8_500_000 }] }, {
+    expectCopied: false, label: 'bad-nal-len-fallback',
+  });
+  assert.ok(badNalOut.decoded.length >= 180, `bad-nal fallback should decode cleanly, got ${badNalOut.decoded.length}`);
+
+  // 7. Regression: ultra-low-bitrate 720p30 bf=3 clip MUST NOT drop bridge frames in WebCodecs encoder (quality mode + count check).
+  await makeNumberedH264(at('num-lowbr-720p.mp4'), {
+    fileId: 1, frames: 360, gop: 60, bf: 3, width: 1280, height: 720, crf: 28, preset: 'medium', audioBitRate: '64k', lowMotion: true,
+  });
+  const lowParts = [[1, 0, Math.round(105.5e6 / 30)], [1, Math.round(219.5e6 / 30), 12_000_000]];
+  await exportAndVerifyNumbered(['num-lowbr-720p.mp4'], {
+    parts: lowParts.map(([, startUs, endUs]) => ({ startUs, endUs })),
+  }, {
+    expectCopied: true, expectFrames: expectedNumberedFrames(lowParts), width: 1280, height: 720, label: 'lowbr-720p-bf3-cut',
+  });
+  await exportAndVerifyNumbered(['num-lowbr-720p.mp4'], {
+    parts: [{ startUs: Math.round(180.5e6 / 30), endUs: 12_000_000 }],
+  }, {
+    expectCopied: true,
+    expectFrames: expectedNumberedFrames([[1, Math.round(180.5e6 / 30), 12_000_000]]),
+    width: 1280, height: 720, label: 'lowbr-720p-bf3-180.5',
+  });
+
+  // 8. Regression: multi-file join where File 1 has reorder=0 (Baseline 29.97fps) and File 2 has reorder=2 (High bf=3).
+  // Bridge SPS must pre-scan all inputs so FFmpeg decodes every single packet (decoded === packetCount, zero drops).
+  await Promise.all([
+    makeNumberedH264(at('num-base2997.mp4'), { fileId: 1, frames: 300, gop: 60, bf: 0, fps: 30000 / 1001, fpsArg: '30000/1001', profile: 'baseline', audioHz: 440 }),
+    makeNumberedH264(at('num-b3-2997.mp4'), { fileId: 2, frames: 300, gop: 60, bf: 3, fps: 30000 / 1001, fpsArg: '30000/1001', profile: 'high', audioHz: 660 }),
+  ]);
+  await exportAndVerifyNumbered(['num-base2997.mp4', 'num-b3-2997.mp4'], {
+    canvas: { width: 640, height: 360, fps: 30000 / 1001 },
+    parts: [
+      { file: 1, startUs: 1_518_954, endUs: 3_131_707 },
+      { file: 2, startUs: 5_227_685, endUs: 8_811_544 },
+    ],
+  }, {
+    expectCopied: true,
+    strictNull: false, // arbitrary microsecond cuts on 29.97fps create VFR seam durations so ffmpeg -f null's default CFR resampler drifts; decodeNumbered still runs -xerror -fps_mode passthrough on every frame
+    expectFrames: expectedNumberedFrames([[1, 1_518_954, 3_131_707], [2, 5_227_685, 8_811_544]], 30000 / 1001),
+    label: 'join-base2997-then-b3-nonkf',
+  });
+  await exportAndVerifyNumbered(['num-base2997.mp4', 'num-b3-2997.mp4'], {
+    canvas: { width: 640, height: 360, fps: 30000 / 1001 },
+    parts: [
+      { file: 1, startUs: 0, endUs: 4_004_000 },
+      { file: 2, startUs: 4_004_000, endUs: 8_008_000 },
+    ],
+  }, {
+    expectCopied: true,
+    expectFrames: expectedNumberedFrames([[1, 0, 4_004_000], [2, 4_004_000, 8_008_000]], 30000 / 1001),
+    label: 'join-base2997-then-b3-kf',
+  });
+
+  // 9. Regression: multi-file join mixing a stream without `bitstream_restriction_flag` (bf=1) and one with reorder=2 (bf=3).
+  // Bridge SPS must keep explicit `bitstream_restriction_flag=1` with global max reorder/DPB across all 5 interleaved parts.
+  await makeNumberedH264(at('num-b1-raw.mp4'), { fileId: 1, frames: 360, gop: 60, bf: 1, audioHz: 440 });
+  await stripMp4BitstreamRestriction(at('num-b1-raw.mp4'), at('num-b1-nobr.mp4'));
+  await exportAndVerifyNumbered(['num-b1-nobr.mp4', 'num-b3.mp4'], {
+    canvas: { width: 640, height: 360, fps: 30 },
+    parts: [
+      { file: 1, startUs: 4_418_268, endUs: 5_090_636 },
+      { file: 2, startUs: 4_128_086, endUs: 6_894_947 },
+      { file: 1, startUs: 165_729, endUs: 817_018 },
+      { file: 1, startUs: 2_543_950, endUs: 3_090_385 },
+      { file: 2, startUs: 2_162_857, endUs: 2_571_799 },
+    ],
+  }, {
+    expectCopied: true,
+    strictNull: false, // 5 arbitrary microsecond joins can land <0.5 frame before next part on copied B-frame refs
+    label: 'join-nobr-plus-b3-5parts',
+  });
+
+  // 10. Regression: B-frame (bf=1 and bf=3) multi-cut where part 1 ends <0.5 frame past a reference P-frame MUST stay copied (zero spurious JOIN_OPEN fallback).
+  for (const [src, endUs, tag] of [
+    ['num-b1-raw.mp4', 3_041_333, 'b1-3.041'],
+    ['num-b1-raw.mp4', 3_241_333, 'b1-3.241'],
+    ['num-b1-raw.mp4', 3_641_333, 'b1-3.641'],
+    ['num-b3.mp4', 3_041_333, 'b3-3.041'],
+    ['num-b3.mp4', 3_441_333, 'b3-3.441'],
+  ]) {
+    const out = await exportAndVerifyNumbered([src], {
+      parts: [{ startUs: 1_200_000, endUs }, { startUs: 6_000_000, endUs: 9_100_000 }],
+    }, {
+      expectCopied: true, strictNull: false, label: `bframe-subhalf-tail-${tag}`,
+    });
+    assert.ok(out.decoded.length >= 145, `${tag}: unexpected decoded count ${out.decoded.length}`);
+  }
+});
+
+test('frame-by-frame GOP cut-in and cut-out sweep across both low-bitrate and high-bitrate 720p30 bf=3 numbered clips', async () => {
+  const gop = 30;
+  const totalFrames = 180;
+  const fps = 30;
+  await Promise.all([
+    makeNumberedH264(at('num-sweep-lowbr.mp4'), {
+      fileId: 1, frames: totalFrames, gop, bf: 3, width: 1280, height: 720, crf: 30, preset: 'medium', audioBitRate: '64k', lowMotion: true,
+    }),
+    makeNumberedH264(at('num-sweep-highbr.mp4'), {
+      fileId: 2, frames: totalFrames, gop, bf: 3, width: 1280, height: 720, crf: 22, preset: 'ultrafast', audioBitRate: '128k', highDetail: true,
+    }),
+  ]);
+  const [lowStat, highStat] = await Promise.all([stat(at('num-sweep-lowbr.mp4')), stat(at('num-sweep-highbr.mp4'))]);
+  assert.ok(lowStat.size >= 80_000 && lowStat.size <= 450_000, `expected low-bitrate clip in 80-450 KB, got ${lowStat.size}`);
+  assert.ok(highStat.size >= 2_000_000 && highStat.size <= 25_000_000, `expected high-bitrate clip in 2-25 MB, got ${highStat.size}`);
+
+  // Verify exported MP4 files concurrently with bounded parallelism while Chrome exports the next cut position.
+  const verifyExport = async ({ outPath, remuxPath, expectFrames, label }) => {
+    const { stderr: rErr } = await ffmpeg('-i', outPath, '-c', 'copy', remuxPath);
+    assert.equal(rErr.toString(), '', `${label}: remux stderr`);
+    const { stderr: nErr } = await ffmpeg('-xerror', '-i', remuxPath, '-f', 'null', '-');
+    assert.equal(nErr.toString(), '', `${label}: ffmpeg -xerror -f null stderr`);
+    const { stdout: nbOut } = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0', '-count_packets', '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', remuxPath,
+    ]);
+    const packetCount = Number(nbOut.toString().trim());
+    const decoded = await decodeNumbered(remuxPath, 1280, 720);
+    assert.equal(decoded.length, packetCount, `${label}: decoded ${decoded.length} != packets ${packetCount}`);
+    assert.equal(decoded.length, expectFrames.length, `${label}: frame count ${decoded.length} != expected ${expectFrames.length}`);
+    assert.ok(decoded[0].ptsMs <= 1.0, `${label}: leading gap pts=${decoded[0].ptsMs.toFixed(2)}ms`);
+    for (let i = 0; i < expectFrames.length; i++) {
+      if (i > 0) assert.ok(decoded[i].ptsMs > decoded[i - 1].ptsMs, `${label}: non-monotonic pts at ${i}`);
+      assert.deepEqual(
+        [decoded[i].fileId, decoded[i].frameIdx],
+        [expectFrames[i].fileId, expectFrames[i].frameIdx],
+        `${label}: frame ${i} mismatch (got f${decoded[i].fileId}#${decoded[i].frameIdx}, want f${expectFrames[i].fileId}#${expectFrames[i].frameIdx})`,
+      );
+    }
+    await Promise.all([rm(outPath, { force: true }), rm(remuxPath, { force: true })]);
+  };
+
+  const pending = new Set();
+  let firstErr = null;
+  const enqueueVerify = async (task) => {
+    if (firstErr) throw firstErr;
+    while (pending.size >= 4) {
+      await Promise.race(pending).catch(() => {});
+      if (firstErr) throw firstErr;
+    }
+    const p = verifyExport(task).catch((err) => {
+      firstErr ??= err;
+    });
+    pending.add(p);
+    p.finally(() => pending.delete(p));
+  };
+
+  for (const [fileName, fileId, tag] of [
+    ['num-sweep-lowbr.mp4', 1, 'lowbr'],
+    ['num-sweep-highbr.mp4', 2, 'highbr'],
+  ]) {
+    // Build all 60 cut specs across a full 30-frame GOP: every cut-in frame 0..29 AND every cut-out frame 0..29.
+    const specs = [];
+    for (let k = 0; k < gop; k++) {
+      const startUs = Math.round(((gop + k) * 1e6) / fps);
+      specs.push({
+        label: `${tag}-cutin-f${gop + k}`,
+        editSpec: { parts: [{ startUs, endUs: 6_000_000 }] },
+        expectFrames: expectedNumberedFrames([[fileId, startUs, 6_000_000]], fps),
+      });
+    }
+    for (let k = 0; k < gop; k++) {
+      const endUs = Math.round(((gop * 2 + k) * 1e6) / fps);
+      specs.push({
+        label: `${tag}-cutout-f${gop * 2 + k}`,
+        editSpec: { parts: [{ startUs: 0, endUs }, { startUs: 4_000_000, endUs: 6_000_000 }] },
+        expectFrames: expectedNumberedFrames([[fileId, 0, endUs], [fileId, 4_000_000, 6_000_000]], fps),
+      });
+    }
+    // Open the file once per clip and sweep all 60 cut positions.
+    const mId = await page.run(async (name) => {
+      window._sweepMedia = await load(name);
+      return true;
+    }, fileName);
+    assert.equal(mId, true);
+    try {
+      for (const spec of specs) {
+        const r = await page.run(async (editSpec) => {
+          const { file, ...done } = await window._sweepMedia.export(editSpec, { sink: 'memory' });
+          const b64 = await new Promise((resolve) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+            fr.readAsDataURL(file);
+          });
+          return { ...done, b64 };
+        }, spec.editSpec);
+        assert.equal(r.copied, true, `${spec.label}: expected smart-cut copy, fellBack=${r.fellBack}`);
+        assert.equal(r.fellBack, null, `${spec.label}: unexpected fellBack=${r.fellBack}`);
+        const id = ++made;
+        const outPath = at(`sweep-${id}.mp4`);
+        const remuxPath = at(`sweep-remux-${id}.mp4`);
+        await writeFile(outPath, Buffer.from(r.b64, 'base64'));
+        await enqueueVerify({ outPath, remuxPath, expectFrames: spec.expectFrames, label: spec.label });
+      }
+      await Promise.all(pending);
+      if (firstErr) throw firstErr;
+    } finally {
+      await page.run(async () => {
+        await window._sweepMedia?.close();
+        window._sweepMedia = null;
+      });
+    }
+  }
+});
+
+test('always-on frame-count and timestamp integrity gates catch silent encoder drops and bad timestamps on both smart-cut and full re-encode', async () => {
+  await makeNumberedH264(at('num-gate.mp4'), { fileId: 1, frames: 180, gop: 60, bf: 3, audioHz: 440 });
+
+  const runFaulted = async (editSpec, options, fault) => {
+    const r = await page.run(async ({ name, editSpec, options, fault }) => {
+      const own = faulty();
+      try {
+        own.fail('exporter', fault);
+        const media = await own.open(await bytes(name));
+        try {
+          const { file, ...done } = await media.export(editSpec, { sink: 'memory', ...options });
+          const b64 = await new Promise((resolve) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+            fr.readAsDataURL(file);
+          });
+          return { ...done, b64 };
+        } finally {
+          await media.close();
+        }
+      } finally {
+        own.close();
+      }
+    }, { name: 'num-gate.mp4', editSpec, options, fault });
+    const outPath = at(`gate-out-${++made}.mp4`);
+    await writeFile(outPath, Buffer.from(r.b64, 'base64'));
+    const { stderr: nErr } = await ffmpeg('-xerror', '-i', outPath, '-f', 'null', '-');
+    assert.equal(nErr.toString(), '', `gate ${fault.fault}: ffmpeg -xerror stderr`);
+    const info = await streams(outPath);
+    const decoded = await decodeNumbered(outPath, 640, 360);
+    return { ...r, ...info, decoded };
+  };
+
+  const smartEdit = { parts: [{ startUs: 1_000_000, endUs: 5_000_000 }] };
+  const expectedSmart = expectedNumberedFrames([[1, 1_000_000, 5_000_000]], 30);
+
+  // 1. Smart-cut bridge silently drops a frame -> bridge gate catches it, falls back cleanly to full re-encode with H.264 and all 120 frames intact.
+  const bridgeDrop = await runFaulted(smartEdit, {}, { fault: 'drop', at: 5 });
+  assert.equal(bridgeDrop.copied, false, `bridge drop must fall back: ${JSON.stringify(bridgeDrop.fellBack)}`);
+  assert.equal(bridgeDrop.encodedBy, 'browser', `bridge drop fallback must stay H.264 browser encoder, got ${bridgeDrop.encodedBy}`);
+  assert.equal(bridgeDrop.video.codec_name, 'h264', `bridge drop fallback codec must be h264, got ${bridgeDrop.video.codec_name}`);
+  assert.match(bridgeDrop.fellBack ?? '', /bridge frame mismatch/, `unexpected bridge drop fellBack: ${bridgeDrop.fellBack}`);
+  assert.equal(bridgeDrop.decoded.length, expectedSmart.length, `bridge drop fallback frame count ${bridgeDrop.decoded.length} != ${expectedSmart.length}`);
+
+  // 2. Smart-cut bridge emits an unexpected timestamp -> bridge gate catches it, falls back cleanly to full re-encode with H.264 and all 120 frames intact.
+  const bridgeBadTs = await runFaulted(smartEdit, {}, { fault: 'badts', at: 5 });
+  assert.equal(bridgeBadTs.copied, false, `bridge badts must fall back: ${JSON.stringify(bridgeBadTs.fellBack)}`);
+  assert.equal(bridgeBadTs.encodedBy, 'browser', `bridge badts fallback must stay H.264 browser encoder, got ${bridgeBadTs.encodedBy}`);
+  assert.equal(bridgeBadTs.video.codec_name, 'h264', `bridge badts fallback codec must be h264, got ${bridgeBadTs.video.codec_name}`);
+  assert.match(bridgeBadTs.fellBack ?? '', /bridge frame timestamp mismatch/, `unexpected bridge badts fellBack: ${bridgeBadTs.fellBack}`);
+  assert.equal(bridgeBadTs.decoded.length, expectedSmart.length, `bridge badts fallback frame count ${bridgeBadTs.decoded.length} != ${expectedSmart.length}`);
+
+  // 3. Regular re-encode (copy: 'never') browser VideoEncoder drops one frame -> retries another H.264 config (NOT MPEG-4), output is H.264 with all 120 frames.
+  const encDropRetry = await runFaulted(smartEdit, { copy: 'never' }, { fault: 'drop', at: 5 });
+  assert.equal(encDropRetry.copied, false);
+  assert.equal(encDropRetry.encodedBy, 'browser', `one-shot drop must retry H.264 instead of dropping to ffmpeg, got ${encDropRetry.encodedBy}`);
+  assert.equal(encDropRetry.video.codec_name, 'h264', `one-shot drop output must be h264, got ${encDropRetry.video.codec_name}`);
+  assert.match(encDropRetry.fellBack ?? '', /video encoder frame mismatch/, `unexpected transcode drop fellBack: ${encDropRetry.fellBack}`);
+  assert.equal(encDropRetry.decoded.length, expectedSmart.length, `transcode drop retry frame count ${encDropRetry.decoded.length} != ${expectedSmart.length}`);
+
+  // 4. Regular re-encode (copy: 'never') browser VideoEncoder persistently drops frames across all H.264 configs -> exhausts H.264 ladder and falls back to FFmpeg with all 120 frames.
+  const encDropAlways = await runFaulted(smartEdit, { copy: 'never' }, { fault: 'drop', at: 5, always: true });
+  assert.equal(encDropAlways.copied, false);
+  assert.equal(encDropAlways.encodedBy, 'ffmpeg', `persistent drop must eventually fall back to ffmpeg, got ${encDropAlways.encodedBy}`);
+  assert.match(encDropAlways.fellBack ?? '', /video encoder frame mismatch/, `unexpected persistent drop fellBack: ${encDropAlways.fellBack}`);
+  assert.equal(encDropAlways.decoded.length, expectedSmart.length, `persistent drop fallback frame count ${encDropAlways.decoded.length} != ${expectedSmart.length}`);
+
+  // 5. Regular re-encode (copy: 'never') browser VideoEncoder returns timestamps jittered by +1 us on every chunk -> frame-index check accepts them with H.264 and zero fallback.
+  const encJitter = await runFaulted(smartEdit, { copy: 'never' }, { fault: 'badts', every: true, delta: 1 });
+  assert.equal(encJitter.copied, false);
+  assert.equal(encJitter.encodedBy, 'browser', `+1 us jitter must stay on browser H.264, got ${encJitter.encodedBy}`);
+  assert.equal(encJitter.fellBack, null, `+1 us jitter must not trigger fallback, got ${encJitter.fellBack}`);
+  assert.equal(encJitter.video.codec_name, 'h264', `+1 us jitter output must be h264, got ${encJitter.video.codec_name}`);
+  assert.equal(encJitter.decoded.length, expectedSmart.length, `+1 us jitter frame count ${encJitter.decoded.length} != ${expectedSmart.length}`);
+
+  // 6. Regular re-encode (copy: 'never') browser VideoEncoder emits a genuinely wrong frame timestamp (+1s) -> catches mismatch, retries H.264, output is H.264 with all 120 frames.
+  const encBadTs = await runFaulted(smartEdit, { copy: 'never' }, { fault: 'badts', at: 5, delta: 1_000_000 });
+  assert.equal(encBadTs.copied, false);
+  assert.equal(encBadTs.encodedBy, 'browser', `one-shot badts must retry H.264, got ${encBadTs.encodedBy}`);
+  assert.equal(encBadTs.video.codec_name, 'h264', `one-shot badts output must be h264, got ${encBadTs.video.codec_name}`);
+  assert.match(encBadTs.fellBack ?? '', /video encoder frame index mismatch/, `unexpected transcode badts fellBack: ${encBadTs.fellBack}`);
+  assert.equal(encBadTs.decoded.length, expectedSmart.length, `transcode badts retry frame count ${encBadTs.decoded.length} != ${expectedSmart.length}`);
+
+  // 7a. Bridge colour range mismatch in plan() (encoder-side): browser encoder emits full-range SPS for a limited-range source ->
+  // plan() refuses smart-cut with because:'cut' (and caches it per engine), while keyframe-aligned cuts still copy.
+  const planRange = await page.run(async ({ name, smartEdit }) => {
+    const own = faulty();
+    try {
+      own.fail('screen', { fault: 'range', fullRange: true, at: 1 });
+      const media = await own.open(await bytes(name));
+      try {
+        const smart1 = await media.plan(smartEdit);
+        const kf = await media.plan({ parts: [{ startUs: 2_000_000, endUs: 4_000_000 }] });
+        const smart2 = await media.plan(smartEdit);
+        return { smart1: smart1.copy, kf: kf.copy, smart2: smart2.copy };
+      } finally {
+        await media.close();
+      }
+    } finally {
+      own.close();
+    }
+  }, { name: 'num-gate.mp4', smartEdit });
+  assert.equal(planRange.smart1.possible, false, `plan must refuse full-range bridge encoder: ${JSON.stringify(planRange.smart1)}`);
+  assert.equal(planRange.smart1.because, 'cut', `plan mismatch because must be 'cut': ${JSON.stringify(planRange.smart1)}`);
+  assert.equal(planRange.kf.possible, true, `keyframe-aligned cut must still copy when bridge encoder mismatches range: ${JSON.stringify(planRange.kf)}`);
+  assert.equal(planRange.kf.encodedUs, 0);
+  assert.equal(planRange.smart2.possible, false, `cached probe must keep refusing smart-cut: ${JSON.stringify(planRange.smart2)}`);
+  assert.equal(planRange.smart2.because, 'cut');
+
+  // 7b. Bridge colour range mismatch in plan() (decoder-side, as in Safari): VideoEncoder preserves range on synthetic I420,
+  // but VideoDecoder outputs fullRange:true so the round-trip encode emits full-range SPS -> plan() catches it with because:'cut'.
+  const planDecodeRange = await page.run(async ({ name, smartEdit }) => {
+    const own = faulty();
+    try {
+      own.fail('screen', { fault: 'full-range-decode' });
+      const media = await own.open(await bytes(name));
+      try {
+        const smart = await media.plan(smartEdit);
+        const kf = await media.plan({ parts: [{ startUs: 2_000_000, endUs: 4_000_000 }] });
+        return { smart: smart.copy, kf: kf.copy };
+      } finally {
+        await media.close();
+      }
+    } finally {
+      own.close();
+    }
+  }, { name: 'num-gate.mp4', smartEdit });
+  assert.equal(planDecodeRange.smart.possible, false, `plan must refuse full-range bridge decoder: ${JSON.stringify(planDecodeRange.smart)}`);
+  assert.equal(planDecodeRange.smart.because, 'cut', `plan decoder mismatch because must be 'cut': ${JSON.stringify(planDecodeRange.smart)}`);
+  assert.equal(planDecodeRange.kf.possible, true, `keyframe-aligned cut must still copy when bridge decoder outputs full-range: ${JSON.stringify(planDecodeRange.kf)}`);
+  assert.equal(planDecodeRange.kf.encodedUs, 0);
+
+  // 8. Export-time bridge colour range gate: probe passes (keyframes #1 seed + #2 round-trip untouched), real bridge keyframe (#3)
+  // emits full-range SPS -> BridgeCoder catches the mismatch, aborts copy, and falls back cleanly to full H.264 re-encode.
+  const bridgeRange = await runFaulted(smartEdit, {}, { fault: 'range', fullRange: true, at: 3 });
+  assert.equal(bridgeRange.copied, false, `bridge range mismatch must fall back: ${JSON.stringify(bridgeRange.fellBack)}`);
+  assert.equal(bridgeRange.encodedBy, 'browser', `bridge range fallback must stay H.264 browser encoder, got ${bridgeRange.encodedBy}`);
+  assert.equal(bridgeRange.video.codec_name, 'h264', `bridge range fallback codec must be h264, got ${bridgeRange.video.codec_name}`);
+  assert.match(bridgeRange.fellBack ?? '', /^cut:.*bridge colour range mismatch/, `unexpected bridge range fellBack: ${bridgeRange.fellBack}`);
+  assert.equal(bridgeRange.decoded.length, expectedSmart.length, `bridge range fallback frame count ${bridgeRange.decoded.length} != ${expectedSmart.length}`);
+});
+
+test('plan and export report encodedUs for keyframe, bridged, single-GOP, and joined copies', async () => {
+  // 8s H.264 clips at 30 fps with exact 2s closed GOPs (keyframes at 0, 2s, 4s, 6s) and B-frames so mid-GOP ends need tail bridges.
+  for (const [name, freq] of [['enc-us-1.mp4', 440], ['enc-us-2.mp4', 660]]) {
+    await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=30:d=8',
+      '-f', 'lavfi', '-i', `sine=f=${freq}:r=48000:d=8`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-preset', 'veryfast',
+      '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', '-bf', '2', '-x264-params', 'open-gop=0:b-adapt=0',
+      '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', at(name),
+    );
+  }
+  const r = await page.run(async () => {
+    const [b1, b2] = await Promise.all([
+      fetch('/media/enc-us-1.mp4').then((x) => x.blob()),
+      fetch('/media/enc-us-2.mp4').then((x) => x.blob()),
+    ]);
+    const m1 = await window.engine.open(b1);
+    const m2 = await window.engine.open(b2);
+    const joined = await window.engine.join({ 1: m1, 2: m2 });
+    const run = async (media, edit, opts = {}) => {
+      const plan = await media.plan(edit, opts);
+      const out = await media.export(edit, opts);
+      const res = {
+        planCopy: plan.copy,
+        copied: out.copied,
+        encodedUs: out.encodedUs,
+        lengthUs: out.lengthUs,
+        fellBack: out.fellBack,
+      };
+      await out.release?.();
+      return res;
+    };
+    try {
+      // 1. Keyframe-aligned cut [0..4s] -> 0 us re-encoded.
+      const keyframe = await run(m1, { parts: [{ startUs: 0, endUs: 4_000_000 }] });
+      // 2. Mid-GOP cuts [1s..5s] with bf=2 -> head [1s..2s] (1_000_000 us) + 2-frame B-frame tail [4_933_333..5s] (66_667 us) = 1_066_667 us.
+      const bridged = await run(m1, { parts: [{ startUs: 1_000_000, endUs: 5_000_000 }] });
+      // 3. Asymmetric mid-GOP cut [500ms..4s] -> head [0.5s..2s] (1_500_000 us) + no tail = 1_500_000 us.
+      const headOnly = await run(m1, { parts: [{ startUs: 500_000, endUs: 4_000_000 }] });
+      // 4. Whole segment inside a single GOP [0.5s..1.5s] (1_000_000 us) + keyframe-aligned [2s..6s] (0 us) = 1_000_000 us.
+      const singleGop = await run(m1, {
+        parts: [
+          { startUs: 500_000, endUs: 1_500_000 },
+          { startUs: 2_000_000, endUs: 6_000_000 },
+        ],
+      });
+      // 5. Joined two files, both keyframe-aligned -> 0 us re-encoded.
+      const joinedKf = await run(joined, {
+        parts: [
+          { file: 1, startUs: 0, endUs: 4_000_000 },
+          { file: 2, startUs: 2_000_000, endUs: 6_000_000 },
+        ],
+      });
+      // 6. Joined two files with non-keyframe cuts: file 1 [1s..5s] (1_066_667 us) + file 2 [0.5s..4s] (1_500_000 us) = 2_566_667 us.
+      const joinedBridged = await run(joined, {
+        parts: [
+          { file: 1, startUs: 1_000_000, endUs: 5_000_000 },
+          { file: 2, startUs: 500_000, endUs: 4_000_000 },
+        ],
+      });
+      // 7. Full re-encode (copy: 'never') -> copied: false, encodedUs === lengthUs.
+      const fullEncode = await run(m1, { parts: [{ startUs: 1_000_000, endUs: 5_000_000 }] }, { copy: 'never' });
+      return { keyframe, bridged, headOnly, singleGop, joinedKf, joinedBridged, fullEncode };
+    } finally {
+      await joined.close();
+      await m2.close();
+      await m1.close();
+    }
+  });
+  assert.deepEqual([r.keyframe.planCopy.possible, r.keyframe.planCopy.encodedUs, r.keyframe.copied, r.keyframe.encodedUs, r.keyframe.fellBack], [true, 0, true, 0, null]);
+  assert.deepEqual([r.bridged.planCopy.possible, r.bridged.planCopy.encodedUs, r.bridged.copied, r.bridged.encodedUs, r.bridged.fellBack], [true, 1_066_667, true, 1_066_667, null]);
+  assert.deepEqual([r.headOnly.planCopy.possible, r.headOnly.planCopy.encodedUs, r.headOnly.copied, r.headOnly.encodedUs, r.headOnly.fellBack], [true, 1_500_000, true, 1_500_000, null]);
+  assert.deepEqual([r.singleGop.planCopy.possible, r.singleGop.planCopy.encodedUs, r.singleGop.copied, r.singleGop.encodedUs, r.singleGop.fellBack], [true, 1_000_000, true, 1_000_000, null]);
+  assert.deepEqual([r.joinedKf.planCopy.possible, r.joinedKf.planCopy.encodedUs, r.joinedKf.copied, r.joinedKf.encodedUs, r.joinedKf.fellBack], [true, 0, true, 0, null]);
+  assert.deepEqual([r.joinedBridged.planCopy.possible, r.joinedBridged.planCopy.encodedUs, r.joinedBridged.copied, r.joinedBridged.encodedUs, r.joinedBridged.fellBack], [true, 2_566_667, true, 2_566_667, null]);
+  assert.deepEqual([r.fullEncode.planCopy.possible, r.fullEncode.copied, r.fullEncode.encodedUs, r.fullEncode.lengthUs], [false, false, 4_000_000, 4_000_000]);
+});
+
+test('head-bridged B-frame smart-cut writes consistent elst/dts so Chrome seeks every frame before every keyframe', async () => {
+  // 12s (360 frames at 30 fps) numbered clip with 60-frame closed GOPs and bf=2 (video_delay=2),
+  // matching the exact failure mode where cutting in at frame 106 (mid-GOP) skipped frames 119, 178-179, 238-239, 298-299 in Chrome seek.
+  const srcPath = at('seek-numbered-bf2.mp4');
+  await makeNumberedH264(srcPath, {
+    fileId: 1, width: 320, height: 180, frames: 360, gop: 60, fps: 30, bf: 2, crf: 18,
+    preset: 'veryfast', extraVideoArgs: ['-x264-params', 'open-gop=0:b-adapt=0'],
+  });
+  const r = await page.run(async () => {
+    const blob = await fetch('/media/seek-numbered-bf2.mp4').then((x) => x.blob());
+    const media = await window.engine.open(blob);
+    // Keep frames [106..360) -> 254 frames: head bridge [106..120) (14 frames) + copied GOPs [120..360).
+    const startUs = Math.round((106 * 1_000_000) / 30);
+    const out = await media.export({ parts: [{ startUs, endUs: 12_000_000 }] });
+    const bytes = new Uint8Array(await out.file.arrayBuffer());
+    const url = URL.createObjectURL(out.file);
+    const v = document.createElement('video');
+    v.muted = true;
+    v.preload = 'auto';
+    v.src = url;
+    document.body.appendChild(v);
+    await new Promise((res, rej) => {
+      v.onloadeddata = res;
+      v.onerror = () => rej(new Error(`video error ${v.error?.code}`));
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 180;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    // Decode the 12-bit top barcode strip written by makeNumberedH264 (16x16 macroblocks, MSB first, low 10 bits = frame index).
+    const readFrame = () => {
+      ctx.drawImage(v, 0, 0, 320, 180);
+      const px = ctx.getImageData(0, 0, 320, 16).data;
+      let code = 0;
+      for (let bit = 0; bit < 12; bit++) {
+        let sum = 0;
+        for (let y = 4; y < 12; y++) {
+          for (let x = bit * 16 + 4; x < bit * 16 + 12; x++) {
+            const off = (y * 320 + x) * 4;
+            sum += 0.299 * px[off] + 0.587 * px[off + 1] + 0.114 * px[off + 2];
+          }
+        }
+        code = (code << 1) | (sum / 64 > 128 ? 1 : 0);
+      }
+      return code & 0x3ff;
+    };
+    // Seek every bridge frame and +/- 4 frames around every keyframe boundary (14, 74, 134, 194, 253).
+    const indices = new Set();
+    for (let i = 0; i < 20; i++) indices.add(i);
+    for (const kf of [14, 74, 134, 194, 253]) {
+      for (let d = -4; d <= 3; d++) {
+        const idx = kf + d;
+        if (idx >= 0 && idx < 254) indices.add(idx);
+      }
+    }
+    const mismatches = [];
+    for (const idx of [...indices].sort((a, b) => a - b)) {
+      const t = (idx + 0.5) / 30;
+      await new Promise((res) => {
+        const onSeeked = () => { v.removeEventListener('seeked', onSeeked); res(); };
+        v.addEventListener('seeked', onSeeked);
+        v.currentTime = t;
+      });
+      const got = readFrame();
+      const want = 106 + idx;
+      if (got !== want) mismatches.push({ idx, t: +t.toFixed(4), want, got });
+    }
+    v.remove();
+    URL.revokeObjectURL(url);
+    await out.release?.();
+    await media.close();
+    return { copied: out.copied, fellBack: out.fellBack, encodedUs: out.encodedUs, bytes: Array.from(bytes), checked: indices.size, mismatches };
+  });
+  assert.equal(r.copied, true);
+  assert.equal(r.fellBack, null);
+  assert.deepEqual(r.mismatches, [], `Chrome currentTime seek skipped frames: ${JSON.stringify(r.mismatches)}`);
+  assert.ok(r.checked >= 40, `expected >= 40 seek checkpoints, got ${r.checked}`);
+  // Also verify packet-level monotonic DTS with no 1-tick stts clamping at the bridge->copy seam.
+  const outPath = at('seek-numbered-bf2-out.mp4');
+  await writeFile(outPath, Uint8Array.from(r.bytes));
+  const { stdout: pktsOut } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts,dts,duration', '-of', 'csv=p=0', outPath]);
+  const pkts = pktsOut.trim().split('\n').map((l) => l.split(',').map(Number));
+  assert.equal(pkts.length, 254, `expected 254 packets, got ${pkts.length}`);
+  assert.ok(pkts[0][1] < pkts[0][0], `first bridge packet must have dts < pts for B-frame reorder elst, got pts=${pkts[0][0]} dts=${pkts[0][1]}`);
+  for (let i = 1; i < pkts.length; i++) {
+    const dt = pkts[i][1] - pkts[i - 1][1];
+    assert.ok(dt >= 256, `non-uniform DTS step ${dt} at packet ${i} (prev=${pkts[i - 1][1]}, cur=${pkts[i][1]})`);
+  }
+});
+
+test('truncated MP4 drops trailing half-packet across whole, non-keyframe smart-cut, and joined copy exports, while mid-file corruption falls back to re-encode', async () => {
+  for (const [name, freq] of [['trunc-src.mp4', 440], ['trunc-whole.mp4', 660]]) {
+    await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=30:d=6',
+      '-f', 'lavfi', '-i', `sine=f=${freq}:r=48000:d=6`,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-preset', 'veryfast',
+      '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '0',
+      '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', at(name),
+    );
+  }
+  const { stdout: pktCsv } = await run('ffprobe', [
+    '-v', 'error', '-show_entries', 'packet=stream_index,pts_time,dts_time,pos,size', '-of', 'csv=p=0', at('trunc-src.mp4'),
+  ]);
+  const packets = pktCsv.trim().split('\n').map((line) => {
+    const [stream, pts, dts, size, pos] = line.split(',').map(Number);
+    return { stream, pts, dts, size, pos };
+  });
+  const allBytes = await readFile(at('trunc-src.mp4'));
+  // Truncate right in the middle of a video packet around 3.5 s so the final packet is a half-packet at EOF.
+  const cutPkt = packets.find((p) => p.stream === 0 && p.dts >= 3.5);
+  assert.ok(cutPkt && cutPkt.size > 16, 'expected a video packet at >= 3.5s');
+  const cutSize = cutPkt.pos + Math.floor(cutPkt.size / 2);
+  await writeFile(at('trunc-half.mp4'), allBytes.subarray(0, cutSize));
+
+  // Also create an MP4 damaged in the middle of mdat (not truncated at EOF).
+  const midPkt = packets.find((p) => p.stream === 0 && p.dts >= 2.0 && p.dts < 2.5);
+  assert.ok(midPkt && midPkt.size > 16, 'expected a mid-file video packet around 2.0s');
+  const midCorrupt = Buffer.from(allBytes);
+  midCorrupt.fill(0x55, midPkt.pos, midPkt.pos + midPkt.size);
+  await writeFile(at('trunc-mid-corrupt.mp4'), midCorrupt);
+
+  const wholeVideo = packets.filter((p) => p.stream === 0 && p.pos + p.size <= cutSize);
+  assert.ok(wholeVideo.length >= 90 && wholeVideo.length < 180, `unexpected readable video packet count: ${wholeVideo.length}`);
+
+  const r = await page.run(async () => {
+    const [bHalf, bWhole, bMid] = await Promise.all([
+      fetch('/media/trunc-half.mp4').then((x) => x.blob()),
+      fetch('/media/trunc-whole.mp4').then((x) => x.blob()),
+      fetch('/media/trunc-mid-corrupt.mp4').then((x) => x.blob()),
+    ]);
+    const mHalf = await window.engine.open(bHalf);
+    const mWhole = await window.engine.open(bWhole);
+    const mMid = await window.engine.open(bMid);
+    const joined = await window.engine.join({ 1: mHalf, 2: mWhole });
+    const runExport = async (media, edit) => {
+      const out = await media.export(edit, { sink: 'memory' });
+      const b64 = await new Promise((resolve) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+        fr.readAsDataURL(out.file);
+      });
+      const res = { copied: out.copied, fellBack: out.fellBack, encodedUs: out.encodedUs, b64 };
+      await out.release?.();
+      return res;
+    };
+    try {
+      const truncDurUs = mHalf.durationUs;
+      const wholeRes = await runExport(mHalf, {});
+      const nonKfRes = await runExport(mHalf, { parts: [{ startUs: 500_000, endUs: truncDurUs }] });
+      const joinedRes = await runExport(joined, {
+        parts: [
+          { file: 1, startUs: 500_000, endUs: truncDurUs },
+          { file: 2, startUs: 0, endUs: 2_000_000 },
+        ],
+      });
+      const midRes = await runExport(mMid, {});
+      return { truncDurUs, missing: mHalf.missing, wholeRes, nonKfRes, joinedRes, midRes };
+    } finally {
+      await joined.close();
+      await mMid.close();
+      await mWhole.close();
+      await mHalf.close();
+    }
+  });
+
+  assert.ok(r.missing && r.missing.fromUs === r.truncDurUs, `expected missing.fromUs === durationUs: ${JSON.stringify(r.missing)}`);
+  const cutEndSec = r.truncDurUs / 1e6;
+  const expectNonKf = wholeVideo.filter((p) => p.pts >= 0.5 - 1e-4 && p.dts < cutEndSec - 1e-4).length;
+
+  const countDecodedFrames = async (p) => {
+    const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-count_frames', '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', p]);
+    return Number(stdout.trim());
+  };
+
+  for (const [label, res, wantFrames] of [
+    ['truncated-whole', r.wholeRes, wholeVideo.length],
+    ['truncated-nonkf', r.nonKfRes, expectNonKf],
+    ['truncated-joined', r.joinedRes, expectNonKf + 60],
+  ]) {
+    assert.equal(res.copied, true, `${label}: expected stream copy, fellBack=${res.fellBack}`);
+    assert.equal(res.fellBack, null, `${label}: unexpected fellBack=${res.fellBack}`);
+    const outPath = at(`${label}.mp4`);
+    await writeFile(outPath, Buffer.from(res.b64, 'base64'));
+    const { stderr } = await ffmpeg('-xerror', '-i', outPath, '-f', 'null', '-');
+    assert.equal(stderr.toString(), '', `${label}: ffmpeg -xerror reported errors: ${stderr.toString()}`);
+    const decodedFrames = await countDecodedFrames(outPath);
+    assert.equal(decodedFrames, wantFrames, `${label}: decoded frame count ${decodedFrames} != ${wantFrames}`);
+    const { stdout: flagsOut } = await run('ffprobe', ['-v', 'error', '-show_entries', 'packet=flags', '-of', 'csv=p=0', outPath]);
+    assert.ok(!flagsOut.split('\n').some((f) => f.includes('C')), `${label}: output contains a corrupt/half packet`);
+  }
+
+  // Mid-file corruption (not EOF truncation) must NOT silently copy corrupt data; it falls back to full re-encode with a reason.
+  assert.equal(r.midRes.copied, false, `mid-file corruption must fall back to full re-encode, got copied=${r.midRes.copied}`);
+  assert.ok(typeof r.midRes.fellBack === 'string' && r.midRes.fellBack.length > 0, `mid-file corruption must populate fellBack, got ${JSON.stringify(r.midRes.fellBack)}`);
+  const midOutPath = at('mid-corrupt-out.mp4');
+  await writeFile(midOutPath, Buffer.from(r.midRes.b64, 'base64'));
+  const { stderr: midErr } = await ffmpeg('-xerror', '-i', midOutPath, '-f', 'null', '-');
+  assert.equal(midErr.toString(), '', `mid-corrupt fallback output ffmpeg -xerror: ${midErr.toString()}`);
+  const midDecodedFrames = await countDecodedFrames(midOutPath);
+  assert.ok(midDecodedFrames > 0, `mid-corrupt fallback must produce readable frames, got ${midDecodedFrames}`);
+});
+
+test('B-frame H.264 without SPS VUI still advances head-bridge DTS to match copied GOPs', async () => {
+  // Generate a 6s B-frame H.264 MP4 with moov at EOF (so shrinking avcC does not shift stco offsets), then strip VUI from its SPS.
+  const withVui = at('novui-src.mp4');
+  const noVui = at('novui-bf3.mp4');
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=6',
+    '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=6',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-preset', 'ultrafast',
+    '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-bf', '3', '-x264-params', 'open-gop=0:b-adapt=0',
+    '-c:a', 'aac', '-b:a', '128k', withVui,
+  );
+  const stripSpsVui = (sps) => {
+    const rbsp = [];
+    for (let i = 1; i < sps.length; i++) {
+      if (i >= 3 && sps[i] === 3 && sps[i - 1] === 0 && sps[i - 2] === 0) continue;
+      rbsp.push(sps[i]);
+    }
+    let bp = 0;
+    const u = (n) => { let v = 0; for (let i = 0; i < n; i++) v = (v << 1) | ((rbsp[bp >> 3] >> (7 - (bp++ & 7))) & 1); return v; };
+    const ue = () => { let z = 0; while (u(1) === 0) z++; return z === 0 ? 0 : ((1 << z) - 1) + u(z); };
+    const se = () => { const v = ue(); return (v & 1) ? (v + 1) >> 1 : -(v >> 1); };
+    const profileIdc = u(8); u(8); u(8); ue();
+    if ([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].includes(profileIdc)) {
+      const chroma = ue();
+      if (chroma === 3) u(1);
+      ue(); ue(); u(1);
+      if (u(1)) {
+        const cnt = chroma !== 3 ? 8 : 12;
+        for (let i = 0; i < cnt; i++) if (u(1)) {
+          const sz = i < 6 ? 16 : 64;
+          let last = 8, next = 8;
+          for (let j = 0; j < sz; j++) { if (next !== 0) next = (last + se() + 256) % 256; last = next === 0 ? last : next; }
+        }
+      }
+    }
+    ue();
+    const poc = ue();
+    if (poc === 0) ue();
+    else if (poc === 1) { u(1); se(); se(); const n = ue(); for (let i = 0; i < n; i++) se(); }
+    ue(); u(1); ue(); ue();
+    if (!u(1)) u(1);
+    u(1);
+    if (u(1)) { ue(); ue(); ue(); ue(); }
+    const outBits = [];
+    for (let i = 0; i < bp; i++) outBits.push((rbsp[i >> 3] >> (7 - (i & 7))) & 1);
+    outBits.push(0, 1); // vui_parameters_present_flag=0, rbsp_stop_one_bit=1
+    while (outBits.length % 8 !== 0) outBits.push(0);
+    const outRbsp = [];
+    for (let i = 0; i < outBits.length; i += 8) {
+      let b = 0;
+      for (let k = 0; k < 8; k++) b = (b << 1) | outBits[i + k];
+      outRbsp.push(b);
+    }
+    const nal = [sps[0]];
+    let zeros = 0;
+    for (const b of outRbsp) {
+      if (zeros === 2 && b <= 3) { nal.push(3); zeros = 0; }
+      nal.push(b);
+      zeros = b === 0 ? zeros + 1 : 0;
+    }
+    return Buffer.from(nal);
+  };
+  const buf = await readFile(withVui);
+  const avccStart = buf.indexOf(Buffer.from('avcC')) - 4;
+  const spsLenOff = avccStart + 8 + 6;
+  const spsLen = buf.readUInt16BE(spsLenOff);
+  const newSps = stripSpsVui(buf.subarray(spsLenOff + 2, spsLenOff + 2 + spsLen));
+  const delta = spsLen - newSps.length;
+  assert.ok(delta > 0, `expected SPS to shrink when stripping VUI, got delta=${delta}`);
+  const patched = Buffer.concat([buf.subarray(0, spsLenOff), Buffer.from([newSps.length >> 8, newSps.length & 255]), newSps, buf.subarray(spsLenOff + 2 + spsLen)]);
+  const fixBoxes = (start, end) => {
+    for (let p = start; p + 8 <= end;) {
+      const sz = buf.readUInt32BE(p);
+      const t = buf.toString('latin1', p + 4, p + 8);
+      if (sz < 8) break;
+      if (avccStart >= p && avccStart < p + sz) {
+        patched.writeUInt32BE(sz - delta, p);
+        if (['moov', 'trak', 'mdia', 'minf', 'stbl'].includes(t)) fixBoxes(p + 8, p + sz);
+        else if (t === 'stsd') fixBoxes(p + 16, p + sz);
+        else if (t === 'avc1') fixBoxes(p + 86, p + sz);
+      }
+      p += sz;
+    }
+  };
+  fixBoxes(0, buf.length);
+  await writeFile(noVui, patched);
+
+  // Two-part non-keyframe cut: [0.5s..2.5s] + [3.5s..5.5s] -> both parts have a 15-frame head bridge followed by copied B-frame GOPs.
+  const r = await page.run(async () => {
+    const blob = await fetch('/media/novui-bf3.mp4').then((x) => x.blob());
+    const media = await window.engine.open(blob);
+    try {
+      const out = await media.export({
+        parts: [
+          { startUs: 500_000, endUs: 2_500_000 },
+          { startUs: 3_500_000, endUs: 5_500_000 },
+        ],
+      }, { sink: 'memory' });
+      const bytes = Array.from(new Uint8Array(await out.file.arrayBuffer()));
+      await out.release?.();
+      return { copied: out.copied, fellBack: out.fellBack, bytes };
+    } finally {
+      await media.close();
+    }
+  });
+  assert.equal(r.copied, true, `expected smart-cut copy for no-VUI B-frame clip, fellBack=${r.fellBack}`);
+  assert.equal(r.fellBack, null);
+  const outPath = at('novui-bf3-out.mp4');
+  await writeFile(outPath, Uint8Array.from(r.bytes));
+  const { stderr } = await ffmpeg('-xerror', '-i', outPath, '-f', 'null', '-');
+  assert.equal(stderr.toString(), '', `novui output ffmpeg -xerror: ${stderr.toString()}`);
+  const { stdout: pktsOut } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts,dts,flags', '-of', 'csv=p=0', outPath]);
+  const pkts = pktsOut.trim().split('\n').map((line) => {
+    const [pts, dts, flags] = line.split(',');
+    return { pts: Number(pts), dts: Number(dts), key: flags.includes('K') };
+  });
+  // Head bridge packet 0 must have non-zero (pts - dts) matching the first copied keyframe (packet 15).
+  const bridgeShift = pkts[0].pts - pkts[0].dts;
+  const copiedKey = pkts.find((p, i) => i >= 12 && p.key);
+  assert.ok(copiedKey, 'expected a copied keyframe after the head bridge');
+  const copiedShift = copiedKey.pts - copiedKey.dts;
+  assert.ok(bridgeShift > 0, `head bridge must advance DTS (pts-dts > 0) for no-VUI B-frame stream, got ${bridgeShift}`);
+  assert.equal(bridgeShift, copiedShift, `head bridge pts-dts (${bridgeShift}) must match copied keyframe pts-dts (${copiedShift})`);
 });

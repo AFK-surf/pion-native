@@ -4,11 +4,12 @@
 
 #include "pion_ffmpeg_devices.h"
 
+#if defined(__APPLE__) // reads the devices itself, without libavdevice
+#include "../../ffmpeg/native/pion_ffmpeg_system.h"
+#else
 #if defined(__has_include)
 #if !__has_include(<libavdevice/avdevice.h>)
-#if defined(__APPLE__)
-#error "ffmpeg_devices needs the headers of FFmpeg 5.1 or later. macOS: brew install ffmpeg"
-#elif defined(__linux__)
+#if defined(__linux__)
 #error "ffmpeg_devices needs the headers of libavdevice. Debian, Ubuntu: apt install libavdevice-dev. Fedora: dnf install libavdevice-free-devel"
 #elif defined(_WIN32)
 #error "ffmpeg_devices needs the headers of FFmpeg 5.1 or later. MSYS2: pacman -S mingw-w64-ucrt-x86_64-ffmpeg"
@@ -17,6 +18,7 @@
 #endif
 
 #include <libavdevice/avdevice.h>
+#endif
 #include <libavutil/bprint.h>
 #include <libavutil/mem.h>
 
@@ -41,10 +43,17 @@
 #include <windows.h>
 #endif
 
-void pion_ffmpeg_devices_register(void) { avdevice_register_all(); }
+void pion_ffmpeg_devices_register(void) {
+#if defined(__APPLE__)
+    pion_ffmpeg_use_system(&pion_ffmpeg_mac);
+#else
+    avdevice_register_all();
+#endif
+}
 void pion_ffmpeg_devices_free(void *p) { free(p); }
 
-#if defined(ON_LINUX) || defined(_WIN32)
+#if defined(ON_LINUX) || defined(_WIN32) || defined(__APPLE__)
+#define CAN_LIST 1
 typedef struct list {
     AVBPrint text;
     int32_t n;
@@ -66,7 +75,9 @@ static void put_device(list_t *l, const char *format, const char *id, const char
     av_bprintf(&l->text, "\t%d\n", is_default != 0);
     l->n++;
 }
+#endif
 
+#if defined(ON_LINUX) || defined(_WIN32)
 // What FFmpeg lists by itself. -1 = it cannot say.
 static int put_sources(list_t *l, const char *format, enum AVMediaType type) {
     const AVInputFormat *f = av_find_input_format(format);
@@ -320,6 +331,13 @@ int32_t pion_ffmpeg_devices_access(int32_t kind) {
     return denied ? PION_FFMPEG_DEVICES_DENIED : PION_FFMPEG_DEVICES_ALLOWED;
 }
 
+#elif defined(__APPLE__)
+static void put_found(void *to, const char *format, const char *id, const char *name, int is_default) {
+    put_device(to, format, id, name, is_default);
+}
+static void list_all(list_t *l, int32_t kind) { pion_ffmpeg_mac_list(kind, put_found, l); }
+int32_t pion_ffmpeg_devices_access(int32_t kind) { return pion_ffmpeg_mac_access(kind); }
+
 #else
 int32_t pion_ffmpeg_devices_access(int32_t kind) {
     (void)kind;
@@ -327,12 +345,20 @@ int32_t pion_ffmpeg_devices_access(int32_t kind) {
 }
 #endif
 
+int32_t pion_ffmpeg_devices_ask(int32_t kind) {
+#if defined(__APPLE__)
+    return pion_ffmpeg_mac_ask(kind);
+#else
+    return pion_ffmpeg_devices_access(kind);
+#endif
+}
+
 int32_t pion_ffmpeg_devices_list(int32_t kind, char **out) {
     *out = NULL;
-#if defined(ON_LINUX) || defined(_WIN32)
+#if defined(CAN_LIST)
     list_t l = {.n = 0};
     av_bprint_init(&l.text, 0, AV_BPRINT_SIZE_UNLIMITED);
-    avdevice_register_all();
+    pion_ffmpeg_devices_register();
     list_all(&l, kind);
     int whole = av_bprint_is_complete(&l.text);
     *out = whole && l.n > 0 ? malloc((size_t)l.text.len + 1) : NULL;

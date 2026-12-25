@@ -6,6 +6,7 @@
 // pictures says when it happened, and so whether both come out together, whatever the clocks of the devices did.
 #include "pion_ffmpeg.h"
 #include "pion_ffmpeg_fake.h"
+#include "pion_ffmpeg_system.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -781,7 +782,7 @@ static void test_refused(void) {
         {"v4l2", "/dev/video"}, {"v4l2", "/dev/video0/../../etc/passwd"}, {"v4l2", "http://a"}, {"gdigrab", "title=x"},
         {"alsa", "file:/tmp/x"}, {"alsa", "/tmp/x"}, {"alsa", "hw:0 /x"}, {"pulse\x7f", "a"},
         {"pulse", "source\nnewline"}, {"pulse", "a\x7f"}, {"dshow", "FakeCam:audio=RealMic"}, {"dshow", "FakeMic:video=RealCam"},
-        {"dshow", "a\x1b"}, {"avfoundation", "0:0"}, {"avfoundation", ":0"},
+        {"dshow", "a\x1b"}, {"avfoundation", "0"}, {"mac-screen", "x"}, {"mac-screen", "1:2"}, {"mac-camera", ""},
     };
     for (size_t i = 0; i < sizeof(BAD) / sizeof(BAD[0]); i++) {
         char text[128];
@@ -807,6 +808,74 @@ static void test_refused(void) {
     EQ(pion_ffmpeg_reader_open_devices("x11grab\0:0", 11, d, 1, cfg), PION_FFMPEG_E_NO_DEVICES);
 }
 
+// Devices that the package beside this one reads itself: each function is called when and with what its header says.
+static atomic_int g_system_open, g_system_gone;
+static int g_system_given;
+static int32_t system_open(const char *format, const char *id, const int64_t *cells, int (*is_over)(void *), void *opaque,
+                           AVCodecParameters *par, AVRational *rate, void **device) {
+    CHECK(strcmp(format, "mac-screen") == 0 && strcmp(id, "7") == 0 && cells[PION_FFMPEG_DCFG_X] == 2);
+    CHECK(!is_over(opaque));
+    par->codec_type = AVMEDIA_TYPE_VIDEO;
+    par->codec_id = AV_CODEC_ID_RAWVIDEO;
+    par->format = AV_PIX_FMT_BGR0;
+    par->width = 4;
+    par->height = 2;
+    *rate = av_make_q(25, 1);
+    *device = &g_system_given;
+    g_system_given = 0;
+    atomic_fetch_add(&g_system_open, 1);
+    return 0;
+}
+static int system_read(void *device, AVPacket *pkt, int64_t *now) {
+    CHECK(device == &g_system_given);
+    if (g_system_given == 3) { // it goes away once the test says so: before `open` returns that would be its error
+        return atomic_load(&g_system_gone) ? AVERROR_EOF : AVERROR(EAGAIN);
+    }
+    CHECK(av_new_packet(pkt, 32) == 0);
+    memset(pkt->data, 50 * ++g_system_given, 32);
+    pkt->pts = INT64_C(5000000000) + g_system_given * 40000; // on our clock, whatever that shows
+    *now = pkt->pts + 1000;
+    return 0;
+}
+static void system_close(void *device) {
+    CHECK(device == &g_system_given);
+    atomic_fetch_sub(&g_system_open, 1);
+}
+
+static void test_system(void) {
+    int64_t d[PION_FFMPEG_DCFG_CELLS] = {0}, cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1};
+    d[PION_FFMPEG_DCFG_FPS_DEN] = 1;
+    d[PION_FFMPEG_DCFG_X] = 2;
+    d[PION_FFMPEG_DCFG_SILENT_US] = 1000000;
+    EQ(pion_ffmpeg_reader_open_devices("mac-screen\0007", 13, d, 1, cfg), PION_FFMPEG_E_BAD_ARG); // at what rate?
+    d[PION_FFMPEG_DCFG_FPS] = 25;
+    EQ(pion_ffmpeg_reader_open_devices("mac-screen\0007", 13, d, 1, cfg), PION_FFMPEG_E_NO_DEVICES);
+    static const pion_ffmpeg_system_t OTHER = {8, system_open, system_read, system_close};
+    pion_ffmpeg_use_system(&OTHER);
+    EQ(pion_ffmpeg_reader_open_devices("mac-screen\0007", 13, d, 1, cfg), PION_FFMPEG_E_NO_DEVICES);
+    static const pion_ffmpeg_system_t SYSTEM = {sizeof(SYSTEM), system_open, system_read, system_close};
+    pion_ffmpeg_use_system(&SYSTEM);
+    d[PION_FFMPEG_DCFG_WIDTH] = 8;
+    d[PION_FFMPEG_DCFG_HEIGHT] = 2;
+    EQ(pion_ffmpeg_reader_open_devices("mac-screen\0007", 13, d, 1, cfg), PION_FFMPEG_E_DEVICE_MODE);
+    d[PION_FFMPEG_DCFG_WIDTH] = 4;
+    int64_t h = pion_ffmpeg_reader_open_devices("mac-screen\0007", 13, d, 1, cfg);
+    OPEN(h);
+    uint8_t *b = NULL;
+    int64_t in[9], info[4];
+    char name[PION_FFMPEG_NAME_CAP];
+    EQ(pion_ffmpeg_reader_info(h, info, name), 1);
+    CHECK(strcmp(name, "mac-screen") == 0);
+    for (int i = 0; i < 3; i++) {
+        CHECK(pion_ffmpeg_reader_next(h, &b, in) == 32 && b[0] == 50 * (i + 1) && in[1] == i * 40000 && in[2] == 40000);
+        pion_ffmpeg_free(b);
+    }
+    atomic_store(&g_system_gone, 1);
+    EQ(pion_ffmpeg_reader_next(h, &b, in), PION_FFMPEG_E_DEVICE_GONE);
+    EQ(pion_ffmpeg_reader_close(h), 0);
+    EQ(atomic_load(&g_system_open), 0);
+}
+
 int main(void) {
     for (int i = 0; i <= TONE; i++) {
         g_tone[i] = (int16_t)(12000 * sin(2 * 3.14159265358979 * i / TONE));
@@ -822,6 +891,7 @@ int main(void) {
     test_stuck();
     test_one_stuck();
     test_slept();
+    test_system();
     double clocks = mono();
     test_together();
     printf("pion_ffmpeg devices: all tests passed in %.1f s, %.1f s of it the clocks (FFmpeg %s)\n", mono() - from, mono() - clocks,

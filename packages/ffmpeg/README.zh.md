@@ -47,7 +47,7 @@
 | 从内存读，写进内存 | `Reader::open_bytes`；`Writer::open_memory` |
 | 一边编码一边拿到数据，例如直接送给网页 | [`Writer::open_outlet`](#一边编码一边拿到数据outletwriteropen_outlet) |
 | 读网络摄像头或直播流，把直播推出去 | `Reader::open_url`、`Writer::open_url` |
-| 录摄像头、麦克风或屏幕 | [`ffmpeg_devices`](../ffmpeg_devices/README.zh.md)（Linux、Windows） |
+| 录摄像头、麦克风或屏幕 | [`ffmpeg_devices`](../ffmpeg_devices/README.zh.md)（Linux、Windows、macOS） |
 | 录下摄像头或直播，或者转给网页，不重新编码 | [`Remuxer::open_url`](#复制一个地址里的内容remuxeropen_url) |
 | 一边换封装格式一边把影片发出去 | [`Remuxer::create_outlet`](#一边编码一边拿到数据outletwriteropen_outlet) |
 | 读网上的文件 | 地址是你自己的：`Reader::open_url`；地址是别人给的：`Feed`，数据由你的程序去取 |
@@ -55,7 +55,6 @@
 
 **还没有的**（标着「在做」的已经在写）：
 
-- 在 macOS 上录摄像头、麦克风和屏幕（在做）
 - 播放：用扬声器放出声音，在屏幕上显示画面（在做）
 - 逐个数据包、逐帧的信息（在做）
 - 画面全程留在显卡上：解码、缩放、编码之间不拷回内存

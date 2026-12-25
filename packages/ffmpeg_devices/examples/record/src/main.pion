@@ -13,6 +13,10 @@ fn print_all(world : World) -> Result[Unit, ffmpeg::FfmpegError] {
     let (word, kind) = pair
     match ffmpeg_devices::access(kind) {
       Allowed => ()
+      NotAsked => match ffmpeg_devices::ask_access(kind)? { // macOS shows its question now
+        Allowed => ()
+        _ => io_println(world, "\{word}: say yes to the question of macOS, then start this again")
+      }
       Denied => io_println(world, "\{word}: " + ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message())
       Unsupported => io_println(world, "\{word}: " + ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
     }

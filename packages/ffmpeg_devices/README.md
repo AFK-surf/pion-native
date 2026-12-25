@@ -4,19 +4,21 @@
 
 Reads cameras, microphones and the screen with [`ffmpeg`](../ffmpeg): lists what there is, says whether the program may use it, and opens a picture and a sound on one clock. What `open` gives is an ordinary `ffmpeg::Reader`, so everything behind it is the same as for a file: filters, encoding into a file, or sending a live stream.
 
-FFmpeg's `libavdevice` does the reading. It is a package of its own, so that programs which only work on files need not link that library.
+Under Linux and Windows FFmpeg's `libavdevice` does the reading; under macOS this package reads through the system's AVFoundation itself. It is a package of its own, so that programs which only work on files need not link any of that.
 
 | System | Camera | Microphone | Screen |
 | --- | --- | --- | --- |
 | Linux | V4L2 | PulseAudio, and PipeWire, which answers as PulseAudio does; without either, ALSA | X11 |
 | Windows | DirectShow | DirectShow | GDI |
-| macOS | In work | In work | In work |
+| macOS | AVFoundation | AVFoundation | AVFoundation |
 
-**Not supported:** a screen of Wayland (`Unsupported`, never a black picture), iOS, Android, the browser, and the slim FFmpeg builds of [`bundled/`](../ffmpeg/bundled/README.md), which have no `libavdevice`.
+Under macOS the screen is read with `AVCaptureScreenInput`, not with the newer ScreenCaptureKit: no SDK up to macOS 26 marks it as deprecated, and it gives pictures while nothing on the screen changes, too.
+
+**Not supported:** a screen of Wayland (`Unsupported`, never a black picture), iOS, Android, the browser, and, except under macOS, the slim FFmpeg builds of [`bundled/`](../ffmpeg/bundled/README.md), which have no `libavdevice`.
 
 ## Start
 
-1. Install [Pion](https://github.com/AFK-surf/pion) and FFmpeg's libraries. Debian, Ubuntu: `apt install libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`. Windows: MSYS2's `mingw-w64-ucrt-x86_64-ffmpeg`, or another build that has `avdevice`. More on that, and on shipping it: [Installing and licence](../ffmpeg/README.md#installing-and-licence).
+1. Install [Pion](https://github.com/AFK-surf/pion) and FFmpeg's libraries. Debian, Ubuntu: `apt install libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`. Windows: MSYS2's `mingw-w64-ucrt-x86_64-ffmpeg`, or another build that has `avdevice`. macOS: `brew install ffmpeg`. More on that, and on shipping it: [Installing and licence](../ffmpeg/README.md#installing-and-licence).
 
 2. Add both packages to your project:
 
@@ -88,6 +90,8 @@ For a live stream take `Writer::open_url` in place of `Writer::open`; the rest s
 - `list` gives the devices of a kind that are there now. Show people the `name`, give `open` the `id`. An `id` is not made for being stored: the numbers of cameras under Linux change when they are plugged in another way.
 - A camera or a screen, a microphone, or one of each go into one `open`. For more, open several readers: `CaptureStats.started_mono_us` says when time 0 of each was, by one clock for the whole machine.
 - A camera that cannot give the size or the rate asked for is the error `DEVICE_MODE`. It never gives another one instead. With 0 it chooses itself, and `Reader::info` says what that was.
+- Under macOS a microphone gives one or two channels; more is `DEVICE_MODE`.
+- A screen has its colours in sRGB. macOS gives them out in those of video, so they are turned back there; on the test machines each value came back at most 1 off, and near black at most 2.
 - `width`, `height`, `x` and `y` take a part of a screen. With `width` and `height` 0 it is all of the screen, less the last column or row where the size is odd: H.264 and most others only take even numbers.
 
 ## Permission
@@ -98,6 +102,10 @@ For a live stream take `Writer::open_url` in place of `Writer::open`; the rest s
 fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
   match ffmpeg_devices::access(kind) {
     Allowed => None
+    NotAsked => match ffmpeg_devices::ask_access(kind) { // macOS shows its question; look at `access` again later
+      Ok(_) => Some("waiting for an answer")
+      Err(e) => Some(e.message())
+    }
     Denied => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()) // says where to change it
     Unsupported => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
   }
@@ -108,8 +116,16 @@ fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
 | --- | --- |
 | Linux | The user may not open `/dev/video*`: as a rule they have to be in the group `video` |
 | Windows | Camera or microphone is switched off in Settings, Privacy & security, for the machine or for desktop programs |
+| macOS | Somebody said no, or, for the screen, nobody was asked yet. It is changed in System Settings, Privacy & Security |
 
 Nothing in Linux with X11 or in Windows asks before a program reads the screen, so there `access` is always `Allowed`.
+
+macOS asks the person at the machine, once for each kind of device:
+
+- `NotAsked` means that nobody was asked yet. `ask_access` shows the question and returns at once; look at `access` again to learn the answer. `open` never asks: until the answer is yes, it is the error `NO_ACCESS`.
+- **An app has to say what it wants them for**, in its `Info.plist`: `NSCameraUsageDescription` and `NSMicrophoneUsageDescription`. Without them `ask_access` is the error `NO_PURPOSE`, since macOS may end an app that asks without.
+- **The screen** knows no `NotAsked`: macOS does not tell. So when it is `Denied`, call `ask_access` once. A program that was then allowed has to be started anew before it can read the screen.
+- A program started in a terminal has no permission of its own. The question, and the answer, are about the terminal.
 
 ## Sound and picture stay together
 
@@ -120,6 +136,7 @@ Measured with a flash and a beep that come together, in the finished MP4 or in w
 | | Sound against picture |
 | --- | --- |
 | Three recordings of ten minutes, Linux, screen at 30 pictures a second and PulseAudio | On average 5.0, 5.4 and -10.6 ms in the first minute; 4.6, 5.0 and -12.6 ms in the last. It stays the same within a recording, and how much it is depends on where the flash falls between two pictures. Of the single ones, 2 of 601 were a picture (33 ms) off that on a quiet machine; on a busy one 30 of 1194 were more than 10 ms off, the worst 75 ms |
+| Three recordings of 40 seconds on GitHub's virtual machines, macOS 15 and 26, screen at 30 pictures a second and BlackHole, a sound device that gives back what is played | The sound on average 9 ms before the picture on macOS 15, 15 and 20 ms on macOS 26. Single pictures came up to 0.2 s late there |
 | Ten minutes of made-up devices: a sound card 0.02 % fast or slow, times that jump by 10 ms, an hour's change of the time of day | At most 20 ms; the pitch of a tone is off by at most 0.09 % |
 | The same, the sound card 0.1 % fast or slow | At most 37 ms, in the first minutes; the pitch is off by at most 0.17 % until the speed of the card is known |
 | 45 to 150 ms of sound missing or given twice | At most 20 ms from a second later on |
@@ -144,7 +161,7 @@ The queue holds half a second of pictures and 5 seconds of sound, and at most 25
 
 ## The end, and devices that go away
 
-- **`end_capture`** ends a recording. `read_frame` still gives what was taken until that moment, sound and picture to the same time, then `None`. Go on reading until there: sound comes later than pictures, so whoever stops at once loses the last of it. On the test machine that took 7 to 31 ms. In the first second of a microphone it can take up to a second.
+- **`end_capture`** ends a recording. `read_frame` still gives what was taken until that moment, sound and picture to the same time, then `None`. Go on reading until there: sound comes later than pictures, so whoever stops at once loses the last of it. On the test machines that took 7 to 31 ms under Linux, and 17 to 132 ms under macOS. In the first second of a microphone it can take up to a second.
 - **`close`** throws away what was not read. It works from any thread, and a `read_frame` that waits ends at once. When it returns the devices are free and can be opened again.
 - **A device that is unplugged**, or a sound server or a screen that ends: `read_frame` gives what came until then, of the other device too, and then `DEVICE_GONE`. `video_error` and `audio_error` of `CaptureStats` say which device it was. `finish` the writer then, and the file is whole up to there.
 - **A camera or microphone that gives nothing** for 5 seconds (`silent_ms`) is `DEVICE_SILENT`, also when it hangs in its driver while the other one goes on. `video_error` and `audio_error` say which it was.
@@ -172,5 +189,6 @@ The `ffmpeg` command gave the same there: 30 and 34 in two of these runs, as the
 
 - Linux, in CI: a screen of `Xvfb` with changing pictures, and a PulseAudio sink with beeps; both are looked for in what `read_frame` gives. By hand: the screen, the sound server and the sink taken away during a recording.
 - Windows, in CI: the screen, on GitHub's machine.
+- macOS, in CI: the screen with changing pictures, and that the microphone gives as much sound as time goes by; it hears nothing there. By hand, on macOS 15 and 26, also on GitHub's virtual machines: picture and sound together (above), and a screen that stands still for 40 seconds, which went on giving 30 pictures a second.
 - Everywhere: made-up devices that drift, stop, hang, come late or give damaged pictures.
-- **Not tried on a real device:** cameras (V4L2, DirectShow), microphones on Windows, ALSA, and devices whose name has a colon or Chinese characters. No machine with them was at hand.
+- **Not tried on a real device:** cameras (V4L2, DirectShow, AVFoundation), microphones on Windows and macOS, ALSA, a real display of a Mac (Retina, turned, or more than one), and devices whose name has a colon or Chinese characters. Nobody has answered macOS's questions for permission in a test either. No machine with them was at hand.

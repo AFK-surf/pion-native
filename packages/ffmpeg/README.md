@@ -47,7 +47,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Read from memory, write into memory | `Reader::open_bytes`; `Writer::open_memory` |
 | Have the output while it is still being encoded, to send it straight to a web page, for one | [`Writer::open_outlet`](#output-while-it-is-made-outlet-writeropen_outlet) |
 | Read a network camera or a live stream, send a live broadcast | `Reader::open_url`, `Writer::open_url` |
-| Record from a camera, a microphone or the screen | [`ffmpeg_devices`](../ffmpeg_devices) (Linux, Windows) |
+| Record from a camera, a microphone or the screen | [`ffmpeg_devices`](../ffmpeg_devices) (Linux, Windows, macOS) |
 | Record a camera or a live stream, or hand it on to a web page, without encoding | [`Remuxer::open_url`](#copying-what-an-address-gives-remuxeropen_url) |
 | Send a film on in another container while it is being copied | [`Remuxer::create_outlet`](#output-while-it-is-made-outlet-writeropen_outlet) |
 | Read a file from the network | Its address is your own: `Reader::open_url`. It came from other people: `Feed`, for which the program fetches the data |
@@ -55,7 +55,6 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 
 **Not there yet** (what is marked "in work" is being written):
 
-- Recording from cameras, microphones and the screen on macOS (in work)
 - Playing: sound on a loudspeaker, pictures on a screen (in work)
 - Information on each packet and each frame (in work)
 - Pictures that stay in the graphics card's memory from decoding through scaling to encoding

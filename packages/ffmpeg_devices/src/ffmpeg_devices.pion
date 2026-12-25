@@ -1,7 +1,8 @@
 // Cameras, microphones and screens as input of the package `ffmpeg`.
 //
 // `list` tells what there is, `open` gives a `ffmpeg::Reader` whose `read_frame` waits for what comes next. The work is
-// done in `packages/ffmpeg`, by a thread for each device; this package links FFmpeg's `libavdevice`, which knows them.
+// done in `packages/ffmpeg`, by a thread for each device; this package links FFmpeg's `libavdevice`, which knows them,
+// and on macOS reads them through the system.
 
 import "ffmpeg"
 
@@ -9,6 +10,7 @@ extern "C" fn pion_ffmpeg_devices_register() -> Unit
 extern "C" fn pion_ffmpeg_devices_list(kind : Int, out : Ptr) -> Int
 extern "C" fn pion_ffmpeg_devices_free(p : Ptr) -> Unit
 extern "C" fn pion_ffmpeg_devices_access(kind : Int) -> Int
+extern "C" fn pion_ffmpeg_devices_ask(kind : Int) -> Int
 
 #derive(Eq)
 pub enum Kind {
@@ -44,18 +46,40 @@ pub val struct Device {
 pub enum Access {
   Allowed
   /// The system or its user said no. `ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()` says where to change it.
+  /// Of a screen macOS does not tell whether anybody was asked yet: `ask_access` asks if not.
   Denied
+  /// Camera or microphone under macOS: nobody was asked yet. `ask_access` does.
+  NotAsked
   /// Nothing here can: another system, or a screen of Wayland.
   Unsupported
 }
 
 /// Whether devices of this kind may be used. Asks nobody and opens no device for long.
 pub fn access(kind : Kind) -> Access {
-  match unsafe { pion_ffmpeg_devices_access(kind.number()) } {
+  access_of(unsafe { pion_ffmpeg_devices_access(kind.number()) })
+}
+
+fn access_of(n : Int) -> Access {
+  match n {
     0 => Access::Allowed
     1 => Access::Denied
+    3 => Access::NotAsked
     _ => Access::Unsupported
   }
+}
+
+/// Lets macOS show its question whether this program may use devices of this kind, if it was not answered before. Does
+/// not wait for the person: the result is what `access` says now, so ask that again later. The screen can be read only
+/// after the program was started anew. Other systems have no such question: there this is `access`.
+///
+/// `ffmpeg::NO_PURPOSE` when an app does not say in its `Info.plist` what it wants the camera or the microphone for:
+/// macOS would end it for asking.
+pub fn ask_access(kind : Kind) -> Result[Access, ffmpeg::FfmpegError] {
+  let n = unsafe { pion_ffmpeg_devices_ask(kind.number()) }
+  if n < 0 {
+    return Err(ffmpeg::FfmpegError::Other(n))
+  }
+  Ok(access_of(n))
 }
 
 /// The devices of that kind; none is an empty list. Microphones include what Linux calls monitors: what the machine
@@ -88,7 +112,7 @@ pub fn list(kind : Kind) -> Result[Array[Device], ffmpeg::FfmpegError] {
   Ok(found)
 }
 
-// Where a screen lies on the desktop: `x11grab :0 0,0,1920x1080`.
+// Where a screen lies on the desktop: `x11grab :0 0,0,1920x1080`. Under macOS each has a place of its own.
 val struct Place {
   desktop : String
   x : Int
@@ -97,9 +121,13 @@ val struct Place {
   height : Int
 }
 
+fn is_screen(format : String) -> Bool {
+  format == "x11grab" || format == "gdigrab" || format == "mac-screen"
+}
+
 fn place_of(id : String) -> Option[Place] {
   let words = id.split(" ")
-  if words.length() != 3 || (words[0] != "x11grab" && words[0] != "gdigrab") {
+  if words.length() != 3 || !is_screen(words[0]) {
     return None
   }
   let at = words[2].split(",")
@@ -177,7 +205,7 @@ fn source(id : String, sound : Bool, o : DeviceOptions) -> Result[ffmpeg::Device
     delay_us: o.audio_delay_ms.to_int64() * 1000L,
     silent_us: o.silent_ms.to_int64() * 1000L,
   }
-  if plain.format != "x11grab" && plain.format != "gdigrab" {
+  if !is_screen(plain.format) {
     return Ok(plain)
   }
   match place_of(id) {
@@ -207,7 +235,7 @@ fn source(id : String, sound : Bool, o : DeviceOptions) -> Result[ffmpeg::Device
 fn allowed(kind : Kind) -> Result[Unit, ffmpeg::FfmpegError] {
   match access(kind) {
     Allowed => Ok(())
-    Denied => Err(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS))
+    Denied | NotAsked => Err(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS))
     Unsupported => Err(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE))
   }
 }
@@ -228,7 +256,7 @@ pub fn open(
   match video {
     Some(id) => {
       let s = source(id, false, options)?
-      allowed(if s.format == "x11grab" || s.format == "gdigrab" { Kind::Screen } else { Kind::Camera })?
+      allowed(if is_screen(s.format) { Kind::Screen } else { Kind::Camera })?
       sources.push(s)
     }
     None => ()

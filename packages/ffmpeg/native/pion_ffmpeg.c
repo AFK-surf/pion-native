@@ -519,11 +519,14 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
 #if defined(_WIN32)
         own = "the system does not allow it: Settings > Privacy & security > Camera or Microphone, also for desktop apps";
 #elif defined(__APPLE__)
-        own = "the system does not allow it: System Settings > Privacy & Security > Camera, Microphone or Screen Recording";
+        own = "the system does not allow it: System Settings > Privacy & Security > Camera, Microphone or Screen Recording, for "
+              "this app or the terminal it runs in, which then has to start anew; if nobody was asked yet, "
+              "ffmpeg_devices::ask_access does";
 #else
         own = "the system does not allow it: a camera needs the group \"video\", which counts from the next login on";
 #endif
         break;
+    case PION_FFMPEG_E_NO_PURPOSE: own = "the app's Info.plist lacks NSCameraUsageDescription or NSMicrophoneUsageDescription"; break;
     case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
     case PION_FFMPEG_E_HIDE_LATER: own = "only the first clip can hide its beginning"; break;
     case PION_FFMPEG_E_BSF_REFUSED: own = "a bitstream filter that is not allowed"; break;
@@ -3266,7 +3269,8 @@ int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format) {
     info[1] = r->fmt->bit_rate > 0 ? r->fmt->bit_rate : 0;
     info[2] = r->video.index;
     info[3] = r->audio[0].index;
-    av_strlcpy(format, r->fmt->iformat->name, PION_FFMPEG_NAME_CAP);
+    // Devices that FFmpeg does not read have no format of its own.
+    av_strlcpy(format, r->fmt->iformat != NULL ? r->fmt->iformat->name : r->capture->grabs[0].format, PION_FFMPEG_NAME_CAP);
     int32_t n = (int32_t)r->fmt->nb_streams;
     release(s);
     return n;

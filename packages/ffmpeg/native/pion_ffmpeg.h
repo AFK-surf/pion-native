@@ -75,6 +75,7 @@ extern "C" {
 #define PION_FFMPEG_E_DEVICE_GONE   (-10124) // it was unplugged, or ended by itself
 #define PION_FFMPEG_E_NO_ACCESS     (-10125) // the system does not let this program at it
 #define PION_FFMPEG_E_NO_CAPTURE    (-10126) // nothing here can: another system, or a screen of Wayland
+#define PION_FFMPEG_E_NO_PURPOSE    (-10127) // macOS: the app does not say what it wants the camera or the microphone for
 
 // Filter graphs.
 #define PION_FFMPEG_E_FILTER_REFUSED (-10020) // a filter or an option that reaches outside the graph

@@ -4,19 +4,21 @@
 
 配合 [`ffmpeg`](../ffmpeg/README.zh.md) 录摄像头、麦克风和屏幕：列出有哪些设备，查程序有没有权限用，把一路画面和一路声音放在同一条时间线上打开。`open` 返回的就是普通的 `ffmpeg::Reader`，后面的事和处理文件完全一样：加滤镜、编码成文件、推直播。
 
-读设备的是 FFmpeg 的 `libavdevice` 库。单独做成一个包，是为了让只处理文件的程序不必链接这个库。
+在 Linux 和 Windows 上，读设备的是 FFmpeg 的 `libavdevice` 库；在 macOS 上，这个包自己用系统的 AVFoundation 读。单独做成一个包，是为了让只处理文件的程序不必链接这些。
 
 | 系统 | 摄像头 | 麦克风 | 屏幕 |
 | --- | --- | --- | --- |
 | Linux | V4L2 | PulseAudio；PipeWire 兼容 PulseAudio，也能用；两个都没有时用 ALSA | X11 |
 | Windows | DirectShow | DirectShow | GDI |
-| macOS | 在做 | 在做 | 在做 |
+| macOS | AVFoundation | AVFoundation | AVFoundation |
 
-**不支持：** Wayland 的屏幕（返回 `Unsupported`，绝不会给你黑屏）、iOS、Android、浏览器，以及 [`bundled/`](../ffmpeg/bundled/README.md)（英文）里精简的 FFmpeg，那里面没有 `libavdevice`。
+macOS 上录屏用的是 `AVCaptureScreenInput`，不是更新的 ScreenCaptureKit：到 macOS 26 为止，SDK 都没有把它标为弃用，而且屏幕上没有变化时，它也照样给画面。
+
+**不支持：** Wayland 的屏幕（返回 `Unsupported`，绝不会给你黑屏）、iOS、Android、浏览器，以及 [`bundled/`](../ffmpeg/bundled/README.md)（英文）里精简的 FFmpeg，那里面没有 `libavdevice`（macOS 不需要它，所以在 macOS 上可以用）。
 
 ## 从这里开始
 
-1. 先装好 [Pion](https://github.com/AFK-surf/pion) 和 FFmpeg 的库。Debian、Ubuntu：`apt install libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`。Windows：MSYS2 的 `mingw-w64-ucrt-x86_64-ffmpeg`，或者别的带 `avdevice` 的版本。怎么装、怎么随程序自带一份，详见[安装和许可证](../ffmpeg/README.zh.md#安装和许可证)。
+1. 先装好 [Pion](https://github.com/AFK-surf/pion) 和 FFmpeg 的库。Debian、Ubuntu：`apt install libavdevice-dev libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev`。Windows：MSYS2 的 `mingw-w64-ucrt-x86_64-ffmpeg`，或者别的带 `avdevice` 的版本。macOS：`brew install ffmpeg`。怎么装、怎么随程序自带一份，详见[安装和许可证](../ffmpeg/README.zh.md#安装和许可证)。
 
 2. 在项目里加上这两个包：
 
@@ -88,6 +90,8 @@
 - `list` 列出某一类现在有哪些设备。给人看 `name`，把 `id` 交给 `open`。`id` 不适合存起来以后再用：Linux 上摄像头的编号，换个插法就会变。
 - 一次 `open` 可以给一个摄像头或屏幕、一个麦克风，或者各一个。还要更多，就开几个 `Reader`：`CaptureStats.started_mono_us` 说明每个 `Reader` 的第 0 秒是什么时刻，用的是整台机器共用的一个时钟。
 - 摄像头给不出你要的尺寸或帧率，就报错 `DEVICE_MODE`，绝不会换一个给你。填 0 表示由它自己选，选了什么看 `Reader::info`。
+- macOS 上，麦克风最多给两个声道，要更多就报错 `DEVICE_MODE`。
+- 屏幕的颜色都是 sRGB。macOS 给出的是视频用的颜色，所以在那里会换算回来；测试机器上，每个数最多差 1，接近全黑时最多差 2。
 - `width`、`height`、`x`、`y` 用来只录屏幕的一部分。`width` 和 `height` 填 0 就是整个屏幕；宽或高是单数时，会少最后一列或最后一行，因为 H.264 和大多数编码只收双数。
 
 ## 权限
@@ -98,6 +102,10 @@
 fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
   match ffmpeg_devices::access(kind) {
     Allowed => None
+    NotAsked => match ffmpeg_devices::ask_access(kind) { // macOS shows its question; look at `access` again later
+      Ok(_) => Some("waiting for an answer")
+      Err(e) => Some(e.message())
+    }
     Denied => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()) // says where to change it
     Unsupported => Some(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
   }
@@ -108,8 +116,16 @@ fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
 | --- | --- |
 | Linux | 当前用户打不开 `/dev/video*`：一般要加入 `video` 组 |
 | Windows | 在「设置 → 隐私和安全性」里，摄像头或麦克风对整台机器或者对桌面程序关掉了 |
+| macOS | 有人选了不允许；如果是屏幕，也可能是还没问过。在「系统设置 → 隐私与安全性」里改 |
 
 用 X11 的 Linux 和 Windows，程序读屏幕都不需要谁同意，所以那里的 `access` 总是 `Allowed`。
+
+macOS 会问坐在电脑前的人，每一类设备问一次：
+
+- `NotAsked` 就是还没问过。`ask_access` 会让系统弹窗去问，自己马上返回；答了什么，过后再看 `access`。`open` 从来不会弹窗：在得到同意之前，它报错 `NO_ACCESS`。
+- **应用必须说明用途**，写在 `Info.plist` 里：`NSCameraUsageDescription` 和 `NSMicrophoneUsageDescription`。没有写，`ask_access` 就报错 `NO_PURPOSE`，因为不写就去问的应用，macOS 可能会直接让它退出。
+- **屏幕**没有 `NotAsked`，因为 macOS 不说有没有问过。所以看到 `Denied` 时，调一次 `ask_access`。得到同意以后，程序要重新启动才能读屏幕。
+- 在终端里启动的程序没有自己的权限：系统问的是终端，同意的也是终端。
 
 ## 声音和画面对齐
 
@@ -120,6 +136,7 @@ fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
 | | 声音和画面差多少 |
 | --- | --- |
 | Linux 上录三次，每次十分钟，屏幕每秒 30 张，声音来自 PulseAudio | 第一分钟平均 5.0、5.4、-10.6 毫秒，最后一分钟平均 4.6、5.0、-12.6 毫秒。同一次录制里基本不变；差多少，要看闪的那一下落在两张画面之间的什么位置。单次来看，机器空闲时 601 次里有 2 次比平均多差一张画面（33 毫秒）；机器很忙时 1194 次里有 30 次比平均多差 10 毫秒以上，最多 75 毫秒 |
+| 在 GitHub 的虚拟机上录三次，每次 40 秒，macOS 15 和 26，屏幕每秒 30 张，声音来自 BlackHole（一个把播放的声音原样送回来的声音设备） | 声音平均比画面早：macOS 15 上 9 毫秒，macOS 26 上 15 和 20 毫秒。那里单张画面最多会晚 0.2 秒 |
 | 用假设备模拟十分钟：声卡快或慢 0.02%，时间有 10 毫秒的跳动，系统时间被改了一小时 | 最多 20 毫秒；音高最多偏 0.09% |
 | 同上，但声卡快或慢 0.1% | 最多 37 毫秒，出现在开头几分钟；在学会声卡的快慢之前，音高最多偏 0.17% |
 | 中途缺了 45 到 150 毫秒的声音，或者同一段给了两次 | 一秒以后最多 20 毫秒 |
@@ -144,7 +161,7 @@ fn why_not(kind : ffmpeg_devices::Kind) -> Option[String] {
 
 ## 结束，以及设备中途没了
 
-- **`end_capture`** 用来结束录制。之后 `read_frame` 会继续给出到这一刻为止录到的内容，声音和画面到同一个时间为止，然后是 `None`。请一直读到 `None`：声音比画面来得晚，马上停下就会丢掉最后一点声音。在测试机器上，这需要 7 到 31 毫秒。录麦克风时，如果刚开始第一秒就结束，最多要一秒。
+- **`end_capture`** 用来结束录制。之后 `read_frame` 会继续给出到这一刻为止录到的内容，声音和画面到同一个时间为止，然后是 `None`。请一直读到 `None`：声音比画面来得晚，马上停下就会丢掉最后一点声音。在测试机器上，Linux 需要 7 到 31 毫秒，macOS 需要 17 到 132 毫秒。录麦克风时，如果刚开始第一秒就结束，最多要一秒。
 - **`close`** 会扔掉还没读的内容。在哪个线程调都行，正在等的 `read_frame` 会马上结束。它返回时，设备已经放开，可以再次打开。
 - **设备被拔掉**，或者声音服务、屏幕没了：`read_frame` 会先给出到那时为止的内容，另一个设备的也一样，然后报错 `DEVICE_GONE`。是哪个设备，看 `CaptureStats` 的 `video_error` 和 `audio_error`。这时照常对 `Writer` 调 `finish`，文件到那里为止是完整的。
 - **摄像头或麦克风一直没有数据**，满 5 秒（`silent_ms`）就报错 `DEVICE_SILENT`。它卡死在驱动里、另一个设备还正常时，也一样。是哪个设备，看 `video_error` 和 `audio_error`。
@@ -172,5 +189,6 @@ Windows 的 GDI 很慢。GitHub 的测试机器没有显卡，跑了几次，最
 
 - Linux，在 CI 里：`Xvfb` 的屏幕上不断换画面，PulseAudio 里放提示音，再到 `read_frame` 给出的内容里去找这两样。手工测过：录制当中关掉屏幕、关掉声音服务、卸掉虚拟声卡。
 - Windows，在 CI 里：GitHub 那台机器的屏幕。
+- macOS，在 CI 里：屏幕上不断换画面，再检查麦克风给出的声音和经过的时间一样长；那里的麦克风什么也听不到。手工测过（macOS 15 和 26，也是 GitHub 的虚拟机）：声音和画面对齐（见上面），以及屏幕 40 秒没有变化，它照样每秒给 30 张。
 - 所有系统：用假设备模拟时钟不准、中途停止、卡死、来得晚、画面损坏。
-- **没在真设备上试过：** 摄像头（V4L2、DirectShow）、Windows 的麦克风、ALSA，以及名字里带冒号或中文的设备。手边没有这样的机器。
+- **没在真设备上试过：** 摄像头（V4L2、DirectShow、AVFoundation）、Windows 和 macOS 的麦克风、ALSA、Mac 的真实显示器（Retina 屏、转了方向的、接了不止一台的），以及名字里带冒号或中文的设备。macOS 询问权限的弹窗，测试里也没有人点过。手边没有这样的机器。

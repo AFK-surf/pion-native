@@ -8,7 +8,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
 
 - **[Devices](#devices)**
   - Types: [`Kind`](#kind), [`Device`](#device), [`Access`](#access), [`DeviceOptions`](#deviceoptions)
-  - Functions: [`access`](#access-1), [`list`](#list), [`device_options`](#device_options), [`open`](#open)
+  - Functions: [`access`](#access-1), [`ask_access`](#ask_access), [`list`](#list), [`device_options`](#device_options), [`open`](#open)
 
 ## Devices
 
@@ -47,7 +47,10 @@ A device that is there now.
 pub enum Access {
   Allowed
   /// The system or its user said no. `ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()` says where to change it.
+  /// Of a screen macOS does not tell whether anybody was asked yet: `ask_access` asks if not.
   Denied
+  /// Camera or microphone under macOS: nobody was asked yet. `ask_access` does.
+  NotAsked
   /// Nothing here can: another system, or a screen of Wayland.
   Unsupported
 }
@@ -62,6 +65,16 @@ pub fn access(kind : Kind) -> Access
 ```
 
 Whether devices of this kind may be used. Asks nobody and opens no device for long.
+
+### `ask_access`
+
+```pion
+pub fn ask_access(kind : Kind) -> Result[Access, ffmpeg::FfmpegError]
+```
+
+Lets macOS show its question whether this program may use devices of this kind, if it was not answered before. Does not wait for the person: the result is what `access` says now, so ask that again later. The screen can be read only after the program was started anew. Other systems have no such question: there this is `access`.
+
+`ffmpeg::NO_PURPOSE` when an app does not say in its `Info.plist` what it wants the camera or the microphone for: macOS would end it for asking.
 
 ### `list`
 

@@ -9,7 +9,8 @@
  * picture of another shape than the result gets into it: `fill` cuts off what is beyond, `whole` shows all of it between
  * black bars, which count as part of the picture for `zoom`, `center` and `tilt`, and `blur` is `whole` with the same picture,
  * larger, out of focus and darker, in the place of the bars. Where files are joined, `file` is the number of the one that it is
- * from.
+ * from. `enter` is how it takes over from the part before, null for a cut: `{ kind, lengthUs, from }`, one of ENTERS, 0.1 to 3 s,
+ * and for `push` and `wipe` the side that it comes from, one of FROM. Neither part fades there by itself (`fadeOutUs`, `fadeInUs`).
  */
 export const NO_CHANGE = {
   parts: null, // [{ startUs, endUs, speed, keepPitch, ... }]
@@ -44,15 +45,27 @@ export const LOOKS = {
 };
 
 export const PART_SETTINGS = ['look', 'brightness', 'contrast', 'saturation', 'warmth', 'volume', 'zoom', 'center', 'tilt'];
-const PART_FIELDS = ['startUs', 'endUs', 'speed', 'keepPitch', 'file', 'fit', 'fadeInUs', 'fadeOutUs', ...PART_SETTINGS];
+const PART_FIELDS = ['startUs', 'endUs', 'speed', 'keepPitch', 'file', 'fit', 'fadeInUs', 'fadeOutUs', 'enter', ...PART_SETTINGS];
 
 const FITS = ['fill', 'whole', 'blur'];
+export const ENTERS = ['dissolve', 'black', 'white', 'push', 'wipe'];
+export const FROM = ['right', 'left', 'top', 'bottom'];
+const ENTER_US = { min: 100_000, max: 3_000_000 };
 const NO_TURN = { sarNum: 1, sarDen: 1, rotation: 0 };
 
 export const SPEEDS = { min: 1 / 16, max: 16 };
 export const MAX_PARTS = 10_000;
 
 const RANGES = { zoom: [1, 8], tilt: [-45, 45], volume: [0, 4], fadeInUs: [0, Infinity], fadeOutUs: [0, Infinity], brightness: [-1, 1], contrast: [0, 2], saturation: [0, 2], warmth: [-1, 1] };
+
+/** `enter` of part `index` with the side that it leaves out, or undefined where it cannot be. */
+function completeEnter(enter, index) {
+  if (enter === null) return null;
+  if (typeof enter !== 'object' || index === 0) return undefined;
+  const { kind, lengthUs, from = FROM[0], ...others } = enter;
+  const isLong = Number.isFinite(lengthUs) && lengthUs >= ENTER_US.min && lengthUs <= ENTER_US.max;
+  return ENTERS.includes(kind) && FROM.includes(from) && isLong && Object.keys(others).length === 0 ? { kind, lengthUs, from } : undefined;
+}
 
 /**
  * `edit` with everything it and its parts leave out, for a file of `durationUs`, or for joined ones, of which each number
@@ -91,7 +104,9 @@ export function complete(edit, durationUs) {
     if (files ? !numbers.includes(file) : file !== null) bad(`parts[${i}].file`);
     if (!FITS.includes(fit)) bad(`parts[${i}].fit`);
     const lastUs = files ? files[file] : durationUs;
-    const part = { startUs: Math.round(startUs), endUs: Math.round(Math.min(endUs, lastUs)), speed, keepPitch, file, fit, fadeInUs, fadeOutUs };
+    const enter = completeEnter(given.enter ?? null, i);
+    if (enter === undefined) bad(`parts[${i}].enter`);
+    const part = { startUs: Math.round(startUs), endUs: Math.round(Math.min(endUs, lastUs)), speed, keepPitch, file, fit, fadeInUs, fadeOutUs, enter };
     for (const key of PART_SETTINGS) part[key] = given[key] ?? out[key];
     check(part, `parts[${i}].`);
     if (!isIn(startUs, 0, lastUs) || !isIn(endUs, 0, Infinity) || part.endUs <= part.startUs) bad(`parts[${i}]`);
@@ -99,6 +114,9 @@ export function complete(edit, durationUs) {
     if (typeof keepPitch !== 'boolean') bad(`parts[${i}].keepPitch`);
     if (partLengthUs(part) < 1) bad(`parts[${i}]`);
     return part;
+  });
+  out.parts.forEach((part, i) => {
+    if (part.enter) out.parts[i - 1].fadeOutUs = part.fadeInUs = 0;
   });
   return out;
 }
@@ -186,7 +204,7 @@ function shownPiece(stream, edit, part) {
 /** Whether an edit leaves every picture as it is, and only takes parts of the file(s). */
 export function picturesStay(stream, edit) {
   const streamOf = typeof stream === 'function' ? stream : () => stream;
-  if (edit.rotate !== 0 || edit.flip || fading(edit)) return false;
+  if (edit.rotate !== 0 || edit.flip || fading(edit) || entering(edit)) return false;
   return edit.parts.every((part) => {
     const s = streamOf(part);
     if (!s || part.speed !== 1 || part.tilt !== 0 || colourFilter(part) !== null) return false;
@@ -279,12 +297,112 @@ const framesIn = ({ fpsNum, fpsDen }, us) => Math.round((Math.round(us) * fpsNum
 export function shownAt(edit, size, atUs) {
   const last = Math.max(0, framesUntil(size, lengthUs(edit)) - 1);
   const number = Math.min(last, frameNumberAt(size, atUs));
-  const until = Math.ceil(((number + 0.5) * 1e6 * size.fpsDen) / size.fpsNum) - 1 - LATER_US;
   const parts = eachPart(edit, (part, fromUs) => ({ part, fromUs }));
-  const { part, fromUs } = parts.findLast((p) => p.fromUs <= until);
-  // The latest that is no later than `until` once it has the speed of the part.
-  const us = Math.ceil(part.startUs + (until - fromUs + 0.5) * part.speed) - 1;
-  return { number, part, us: Math.max(part.startUs, Math.min(part.endUs - 1, us)) };
+  const { part, fromUs } = parts.findLast((p) => p.fromUs <= lastOf(size, number));
+  return { number, part, us: Math.max(part.startUs, Math.min(part.endUs - 1, lastShown(part, fromUs, size, number))) };
+}
+
+/** The last moment of the edited video that is rounded to frame `number`. */
+const lastOf = (size, number) => Math.ceil(((number + 0.5) * 1e6 * size.fpsDen) / size.fpsNum) - 1 - LATER_US;
+
+/** The last one in the file that is no later than that once it has the speed of `part`, which begins at `fromUs`. */
+const lastShown = (part, fromUs, size, number) => Math.ceil(part.startUs + (lastOf(size, number) - fromUs + 0.5) * part.speed) - 1;
+
+/** Whether a part of `edit` takes over from the one before by anything but a cut. */
+export const entering = (edit) => edit.parts.some((part) => part.enter);
+
+/**
+ * The transitions of `edit` as they are, in frames of a result with the rate of `size`: `{ index, first, end, kind, from }` of
+ * each, with the `index` of the part that comes and the numbers of its first frame and of the one behind it. The cut is right in
+ * the middle. On neither side does one take more than half of its part, so that two never meet; where a part has only one
+ * frame, there is none.
+ */
+export function entersOf(edit, size) {
+  const parts = edit.parts ?? [];
+  const cuts = [0];
+  parts.reduce((atUs, part) => {
+    const untilUs = atUs + partLengthUs({ ...part, speed: part.speed ?? 1 });
+    cuts.push(framesUntil(size, untilUs));
+    return untilUs;
+  }, 0);
+  return parts.flatMap(({ enter }, index) => {
+    if (!enter || index === 0) return [];
+    const [before, cut, after] = cuts.slice(index - 1);
+    const half = Math.min(Math.max(1, framesIn(size, enter.lengthUs / 2)), Math.floor((cut - before) / 2), Math.floor((after - cut) / 2));
+    return half < 1 ? [] : [{ index, first: cut - half, end: cut + half, kind: enter.kind, from: enter.from ?? FROM[0] }];
+  });
+}
+
+/**
+ * How frame `number` is put together, which lies in `enter` (of `entersOf`): of a picture of the part that goes and one of the
+ * part that comes. `isLater`: the one that is played there is the latter. `share`, 0..256: how much there is of the one that
+ * comes, or of the grey that all goes through, `colour`: 0 is black, and white is `light`, as light as the film is there. `edge`: how many columns or rows, always even, the one that comes has of the
+ * frame by then, from its side on.
+ */
+export function joinOf({ first, end, kind, from }, number, { width, height }, light) {
+  const [k, frames] = [number - first, end - first];
+  const t = (k + 1) / (frames + 1);
+  const isLater = 2 * k >= frames;
+  const out = { kind, from, isLater, share: 0, edge: 0, colour: null };
+  if (kind === 'dissolve') return { ...out, share: Math.round(t * 256) };
+  // All of the colour is there in the two frames beside the cut, or it would flash through.
+  if (kind === 'black' || kind === 'white') return { ...out, share: Math.round(((isLater ? frames - k : k + 1) / frames) * 512), colour: kind === 'white' ? light : 0 };
+  const side = from === 'left' || from === 'right' ? width : height;
+  return { ...out, edge: Math.round((t * t * (3 - 2 * t) * side) / 2) * 2 };
+}
+
+/**
+ * From where on and up to where the pictures of part `index` may go on beyond its ends, in its file. What the part beside it
+ * plays of the same file is not repeated: where one file was only cut in two there would be nothing to see of a transition.
+ */
+function reachOf(parts, index, isLater) {
+  const [before, after] = isLater ? [parts[index - 1], parts[index]] : [parts[index], parts[index + 1]];
+  if (before.file !== after.file || before.endUs > after.startUs) return {};
+  return isLater ? { fromUs: before.endUs } : { untilUs: after.startUs };
+}
+
+/** `edit` for the pictures that come from beyond the ends of its parts: the fades of a part do not go on there. */
+export const besideEdit = (edit) => ({ ...edit, parts: edit.parts.map((part) => ({ ...part, fadeInUs: 0, fadeOutUs: 0 })) });
+
+/**
+ * What the transitions need beside what is played there: `{ first, end, part }` of each stretch of frames from `fromNumber` on,
+ * with a part that is as long. Up to the cut that is what comes before the part that comes, and then what follows on the
+ * one that goes: so it may begin before its file does, or go on after that, where the first and the last picture stay. So they
+ * do beyond `fromUs` and `untilUs` of the part, where it has them (see `reachOf`).
+ */
+export function besideOf(edit, size, fromNumber = 0) {
+  const at = eachPart(edit, (part, fromUs) => ({ part, fromUs }));
+  return entersOf(edit, size).flatMap(({ index, first, end, kind }) => {
+    if (kind === 'black' || kind === 'white') return [];
+    const cut = (first + end) / 2;
+    return [[first, cut, index], [cut, end, index - 1]].flatMap(([from, until, which]) => {
+      const { part, fromUs } = at[which];
+      const begin = Math.max(from, fromNumber);
+      if (begin >= until) return [];
+      const [startUs, endUs] = [begin, until].map((number) => Math.round(part.startUs + (frameStartUs(size, number) - fromUs) * part.speed));
+      const reach = reachOf(edit.parts, which, which === index);
+      // The one that is on screen there is needed in any case, also where the stretch ends right there.
+      if (reach.fromUs !== undefined) Object.assign(reach, { fromUs: Math.max(reach.fromUs, startUs), untilUs: Math.max(reach.fromUs + 1, endUs) });
+      else if (reach.untilUs !== undefined) reach.untilUs = Math.min(reach.untilUs, endUs);
+      return [{ first: begin, end: until, part: { ...part, startUs, endUs, ...reach } }];
+    });
+  });
+}
+
+/**
+ * Of a single frame, the same as `shownAt` gives of what is played: `{ enter, shown }`, where `shown` is null if it is a colour
+ * that comes in, or null where frame `number` is in no transition. `durationOf(part)` is that of its file.
+ */
+export function besideAt(edit, size, number, durationOf) {
+  const enter = entersOf(edit, size).find(({ first, end }) => number >= first && number < end);
+  if (enter === undefined) return null;
+  if (enter.kind === 'black' || enter.kind === 'white') return { enter, shown: null };
+  const at = eachPart(edit, (part, fromUs) => ({ part, fromUs }));
+  const isLater = 2 * number < enter.first + enter.end;
+  const which = isLater ? enter.index : enter.index - 1;
+  const { part, fromUs } = at[which];
+  const reach = { fromUs: 0, untilUs: durationOf(part), ...reachOf(edit.parts, which, isLater) };
+  return { enter, shown: { number, part, us: Math.max(reach.fromUs, Math.min(reach.untilUs - 1, lastShown(part, fromUs, size, number))) } };
 }
 
 const isPlainColour = (part) => part.look === 'none' && part.contrast === 1 && part.brightness === 0 && part.saturation === 1 && part.warmth === 0;
@@ -669,7 +787,7 @@ export function jobParts(stream, edit, size, { fromUs = 0, scaler, input = () =>
     if (startUs >= endUs) return [];
     const shift = skip > 0 && sound[i] !== '' ? n(skip / 1e6) : null;
     return [{
-      startUs, endUs, speed, keepPitch, input: input(part), ...(streamOf(part) === null ? { videoFilters: '' } : partVideoFilters(streamOf(part), edit, part, size, scaler)),
+      startUs, endUs, speed, keepPitch, fromUs: part.fromUs, untilUs: part.untilUs, input: input(part), ...(streamOf(part) === null ? { videoFilters: '' } : partVideoFilters(streamOf(part), edit, part, size, scaler)),
       of: part,
       audioFilters: shift === null ? sound[i] : `asetpts=PTS+${shift}/TB,${sound[i]},asetpts=PTS-${shift}/TB`,
     }];

@@ -3,10 +3,11 @@
 
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { bridgeRangeMatches, browserError, h264SpsInfo, isMadeRgb, Decoder, decoderFor, encoderFor, simplerEncoder } from './codecs.js';
-import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, entering, jobParts, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor } from './mix.js';
+import { Sides } from './side.js';
 import { mayBreakOff } from './whole.js';
 
 // WebCodecs' names for pixel formats, and FFmpeg's.
@@ -255,6 +256,7 @@ class Early {
  * What plays also gives a `pace` (see pace.js), since it cannot wait for its pictures, and where the graphics card
  * makes them the `timeline` that takes them in the place of the filters, and the `card`. `parts` are those of the job;
  * an export gives `frameOf` (see framesOf), so that what its frame rate has no room for is left out before it costs anything.
+ * `giveWay` is waited for before each step, by what others go before.
  */
 export class Pump {
   bell = new Bell();
@@ -269,8 +271,8 @@ export class Pump {
   early = null; // of the next part
   known = []; // the times of packets of the part that its decoder already has
 
-  constructor(ff, job, { inputs, fps, signal, move, pace = null, timeline = null, card = null, parts, frameOf = null }) {
-    Object.assign(this, { ff, job, inputs, fps, signal, move, pace, timeline, card, parts, frameOf });
+  constructor(ff, job, { inputs, fps, signal, move, pace = null, timeline = null, card = null, parts, frameOf = null, giveWay = null }) {
+    Object.assign(this, { ff, job, inputs, fps, signal, move, pace, timeline, card, parts, frameOf, giveWay });
     signal?.addEventListener('abort', this.bell.ring);
   }
 
@@ -371,13 +373,14 @@ export class Pump {
    */
   next(rest) {
     const { pictures } = this;
-    const { startUs, endUs } = this.parts[this.part];
-    while (pictures.length > 1 && pictures[1].timestamp <= startUs) pictures.shift().close();
-    this.kept = pictures.length === 1 && pictures[0].timestamp < startUs && rest !== 'one' ? 1 : 0;
+    const { startUs, endUs, fromUs = startUs, untilUs = endUs } = this.parts[this.part];
+    const firstUs = Math.min(fromUs, untilUs - 1); // where the first that is shown is on screen
+    while (pictures.length > 1 && pictures[1].timestamp <= firstUs) pictures.shift().close();
+    this.kept = pictures.length === 1 && pictures[0].timestamp < firstUs && rest !== 'one' ? 1 : 0;
     // Not the first of a part, which may stand in from where that begins.
     if (this.frameOf !== null && this.kept === 0 && this.begun && pictures.length > 0) {
       const number = (us) => this.frameOf(this.part, us);
-      while (pictures.length > 1 && pictures[1].timestamp < endUs && number(pictures[1].timestamp) === number(pictures[0].timestamp)) pictures.shift().close();
+      while (pictures.length > 1 && pictures[1].timestamp < untilUs && number(pictures[1].timestamp) === number(pictures[0].timestamp)) pictures.shift().close();
       const [{ timestamp, duration }] = pictures;
       if (pictures.length === 1 && rest !== 'one' && duration > 0 && number(timestamp + duration) === number(timestamp)) this.kept = 1;
     }
@@ -408,7 +411,7 @@ export class Pump {
         await this.bell.wait();
         continue;
       }
-      const picture = pace ? pace.pick(this.pictures, rest, this.dec?.waiting ?? 0) : this.next(rest);
+      const picture = pace ? pace.pick(this.pictures, rest, this.dec?.waiting ?? 0) : this.timeline?.isFull ? null : this.next(rest);
       if (picture !== null) {
         const began = performance.now();
         if (this.timeline) this.timeline.push(picture);
@@ -457,6 +460,7 @@ export class Pump {
         await breathe();
       }
       await this.settle();
+      if (this.giveWay !== null) await this.giveWay();
       this.pace?.beforeStep();
       step = this.job.step();
       this.pace?.afterStep(step);
@@ -1114,15 +1118,19 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       job.writePacket(bytes, number, key);
     }
     if (mix !== null) await mixSound();
+    // Where FFmpeg encodes, that goes on within `join`.
+    if (sides !== null && encoder === null) while (job.waits && sides.join());
     while (!ended && enc.encodeQueueSize < 8) {
       const f = job.pull();
+      if (f === null && sides !== null && job.waits && sides.join()) continue;
       if (f === null) break;
       if (f === false) ended = true;
       else give(f);
     }
     const written = output.settle();
     if (written) await Promise.race([written, aborted]);
-    return (enc?.encodeQueueSize ?? 0) < 8;
+    sides?.lookAhead(job.positionUs());
+    return (enc?.encodeQueueSize ?? 0) < 8 && !(sides !== null && job.waits);
   };
   let abort;
   const aborted = new Promise((_, reject) => {
@@ -1133,6 +1141,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   const isOutside = inputs.some((one) => one.decoder !== null);
   const mark = isOutside ? new Mark() : null;
   const pump = new Pump(ff, job, { inputs, fps, signal, move, parts, frameOf: framesOf(parts, size) });
+  const sides = stream !== null && entering(edit) ? new Sides(ff, { inputs, ofPart, joined, stream, edit, size, signal, bell: pump.bell }) : null;
 
   try {
     // One after the other, since there can be thousands: the job keeps them small until they are seen.
@@ -1143,6 +1152,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       signal?.throwIfAborted();
       job.overlay(pixels);
     }
+    sides?.begin(job);
     if (encoder !== null && stream !== null) {
       enc = encoding(() => new VideoEncoder({
         output: (chunk) => {
@@ -1171,7 +1181,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       onProgress?.(Math.min(1, job.positionUs() / total));
     });
     mark?.check(); // once is enough: every picture has been read by now
-    while (!ended || mix?.done === false) await pump.settle();
+    while (!ended || mix?.done === false || (sides !== null && job.waits)) await pump.settle();
     if (enc !== null) {
       await Promise.race([enc.flush(), aborted]).catch((error) => {
         throw signal?.aborted ? signal.reason : (pump.failure ?? browserError('encode', error));
@@ -1207,6 +1217,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     signal?.removeEventListener('abort', abort);
     pump.close();
     if (enc !== null && enc.state !== 'closed') enc.close();
+    await sides?.close();
     mix?.close();
     job.close();
   }

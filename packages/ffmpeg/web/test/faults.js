@@ -9,19 +9,22 @@ const take = (name) => {
 let release;
 
 // What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, copied into FFmpeg's memory and drawn on
-// the graphics card, the most of these that it still had to draw, decoders and pictures of theirs that nobody closed yet,
-// bytes read of files, and the milliseconds spent in FFmpeg.
-const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, asked: 0, decoders: 0, held: 0, read: 0, ffmpegMs: 0 };
+// the graphics card, the most of these that it still had to draw, decoders and pictures of theirs that nobody closed yet, the
+// most decoders at once, bytes read of files, the milliseconds spent in FFmpeg, and its memory.
+const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, ffmpegMs: 0, memoryBytes: 0 };
+let memory = null;
 
 // Ahead of the worker's own handler, which does not see these.
 let rangeKeys = 0;
+let made = 0; // decoders since a fault was armed that is for one of them
 addEventListener('message', (event) => {
   if (event.data.fault === undefined) return;
   event.stopImmediatePropagation();
   if (event.data.fault === 'release') release();
-  else if (event.data.fault === 'counts') postMessage({ ...counts });
+  else if (event.data.fault === 'counts') postMessage({ ...counts, memoryBytes: memory?.buffer.byteLength ?? 0 });
   else {
     if (event.data.fault === 'range') rangeKeys = 0;
+    if (event.data.of !== undefined) made = 0;
     armed.set(event.data.fault, event.data);
   }
 });
@@ -61,6 +64,7 @@ if (typeof VideoDecoder !== 'undefined') {
     constructor({ output, error }) {
       super({ output: (picture) => (held.add(picture), note(), output(picture)), error });
       counts.decoders++;
+      counts.mostDecoders = Math.max(counts.mostDecoders, counts.decoders);
     }
 
     close() {
@@ -163,6 +167,7 @@ for (const name of ['instantiate', 'instantiateStreaming']) {
   const real = WebAssembly[name];
   WebAssembly[name] = async (source, imports) => {
     const { module, instance } = await real.call(WebAssembly, source, crashing(imports));
+    memory = [...Object.values(instance.exports), ...Object.values(imports).flatMap((all) => Object.values(all))].find((one) => one instanceof WebAssembly.Memory);
     return { module, instance: { exports: Object.fromEntries(Object.entries(instance.exports).map(([key, f]) => [key, typeof f === 'function' ? timed(f) : f])) } };
   };
 }
@@ -296,10 +301,12 @@ const fullRangeDecode = (picture) => {
 // `few`: it stops taking packets while `most` of its pictures are not closed, beside the 16 it may need itself.
 // `pool`: it holds decoded pictures back while `most` of its pictures are not closed, and `flush()` waits for them.
 // `dies`: the decoder gives up after `after` pictures. `stuck`: it takes everything and gives nothing.
+// `slowly` and `dies` can be for one decoder alone, the `of`-th that is made from then on.
 if (typeof VideoDecoder !== 'undefined') {
   const Real = VideoDecoder;
   self.VideoDecoder = class extends Real {
     constructor({ output: give, error }) {
+      const nth = ++made;
       let given = 0;
       const kept = [];
       const held = [];
@@ -332,7 +339,7 @@ if (typeof VideoDecoder !== 'undefined') {
             this.feed();
             this.releasePool();
           };
-          if (++given <= (armed.get('dies')?.after ?? Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('misnamed') ? misnamed(picture) : armed.has('surface') ? surface(picture) : armed.has('full-range-decode') ? fullRangeDecode(picture) : picture);
+          if (++given <= (this.has('dies') ? armed.get('dies').after : Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('misnamed') ? misnamed(picture) : armed.has('surface') ? surface(picture) : armed.has('full-range-decode') ? fullRangeDecode(picture) : picture);
           picture.close();
           if (this.state === 'closed') return;
           take('dies');
@@ -341,6 +348,7 @@ if (typeof VideoDecoder !== 'undefined') {
         },
         error,
       });
+      this.has = (fault) => armed.has(fault) && (armed.get(fault).of ?? nth) === nth;
       this.releasePool = () => {
         if (this.poolBusy) return;
         this.poolBusy = true;
@@ -413,7 +421,7 @@ if (typeof VideoDecoder !== 'undefined') {
         this.todo.push(chunk);
         return this.feed();
       }
-      if (!armed.has('slowly')) return super.decode(chunk);
+      if (!this.has('slowly')) return super.decode(chunk);
       this.todo.push(chunk);
       if (!this.timer) this.work();
     }

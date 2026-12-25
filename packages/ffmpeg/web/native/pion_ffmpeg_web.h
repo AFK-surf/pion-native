@@ -19,7 +19,7 @@
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
 // export: pion_ffmpeg_web_job_overlay pion_ffmpeg_web_job_copy_window pion_ffmpeg_web_job_bridge_packet
-// export: pion_ffmpeg_web_job_video_frames
+// export: pion_ffmpeg_web_job_video_frames pion_ffmpeg_web_job_join
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
 // export: pion_ffmpeg_web_ran_out
 
@@ -95,7 +95,8 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *inf
                                  // has to give all its pictures, and starts anew with a key picture
 
 #define PION_FFMPEG_JOB_MAX_PARTS 10000
-#define PION_FFMPEG_PART_CELLS 8
+#define PION_FFMPEG_JOB_MOST_BEFORE_US 60000000 // so far ahead of its input may a part begin: its first picture stands in
+#define PION_FFMPEG_PART_CELLS 10
 #define PION_FFMPEG_JOB_MIN_SPEED 62500    // 1/16, in millionths
 #define PION_FFMPEG_JOB_MAX_SPEED 16000000
 #define PION_FFMPEG_JOB_SOUND_RATE 48000 // of what the caller pulls and pushes
@@ -161,6 +162,24 @@ int32_t pion_ffmpeg_web_job_push_sound(int64_t h, const float *samples, int32_t 
 // alpha not multiplied in, of which a copy is kept. To be called before the first step; not for a preview.
 int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t width, int32_t height, int32_t x, int32_t y,
                                     int64_t from_us, int64_t until_us);
+// Where frames of the output are made of two pictures. What the filters give waits from the frame on that was named last, and
+// `pull` answers 0 then, or FFmpeg's encoder gets nothing more. cells[PION_FFMPEG_JOIN_CELLS] say what is to be done with
+// the one that waits, and name the next: PION_FFMPEG_JOIN_*. `side` is another job, whose last pulled picture is the other one,
+// or 0: once more the one before. NULL cells only ask. 1: a picture waits now, 0: none does. Not for a job that copies.
+#define PION_FFMPEG_JOIN_NEXT   0 // the frame from which on pictures wait next; none waits yet when a job is opened
+#define PION_FFMPEG_JOIN_KIND   1
+#define PION_FFMPEG_JOIN_LATER  2 // 1: the one that waits is of the part that comes, 0: of the one that goes
+#define PION_FFMPEG_JOIN_SHARE  3 // 0..256, of the one that comes in a dissolve, or of the colour
+#define PION_FFMPEG_JOIN_EDGE   4 // the columns or rows that the one that comes has by now, even
+#define PION_FFMPEG_JOIN_FROM   5 // from which side: 0 right, 1 left, 2 top, 3 bottom
+#define PION_FFMPEG_JOIN_LIGHT  6 // of the colour, 16..235
+#define PION_FFMPEG_JOIN_CELLS  7
+#define PION_FFMPEG_JOIN_NONE     0 // it goes on as it is
+#define PION_FFMPEG_JOIN_DISSOLVE 1
+#define PION_FFMPEG_JOIN_COLOUR   2
+#define PION_FFMPEG_JOIN_PUSH     3
+#define PION_FFMPEG_JOIN_WIPE     4
+int32_t pion_ffmpeg_web_job_join(int64_t h, int64_t side, const int64_t *cells);
 // One encoded picture, in decoding order; `number` is the frame number `pull` gave.
 int32_t pion_ffmpeg_web_job_packet(int64_t h, const uint8_t *data, int64_t len, int64_t number, int32_t key);
 

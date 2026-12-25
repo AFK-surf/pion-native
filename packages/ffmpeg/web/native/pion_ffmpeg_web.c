@@ -407,6 +407,7 @@ typedef struct job {
     int64_t *parts; // PION_FFMPEG_PART_CELLS of each
     int n_parts, part;
     int64_t start_us, end_us, speed; // of the current part
+    int64_t from_us, until_us; // its pictures come from there: before and behind, the first and the last of these stay
     int64_t sound_end_us; // up to where its sound is read
     int keep_pitch;
     int64_t offset_us;               // where the current part starts in the output
@@ -428,6 +429,10 @@ typedef struct job {
     int64_t left_us;            // where the next one begins after one that was left out, or 0
     int skip;                   // the pictures up to the next key packet are not decoded
     AVFrame *out;               // the caller's encoder reads here
+    AVFrame *held;              // a picture of the output that waits, see job_join
+    AVFrame *beside;            // and what the last one was joined with
+    int64_t hold;               // the first frame that waits; INT64_MAX: none
+    int is_ready;               // `held` waits no longer
     AVFrame *sound;             // and the caller of a preview the sound here
     int64_t sound_at;           // of joined files, the samples that the filters got
     int64_t sound_until_us;     // and up to where the current part gave some, by its file
@@ -506,6 +511,8 @@ static void job_free(job_t *j) {
     av_frame_free(&j->before);
     av_frame_free(&j->late);
     av_frame_free(&j->out);
+    av_frame_free(&j->held);
+    av_frame_free(&j->beside);
     av_frame_free(&j->sound);
     av_frame_free(&j->first_sound);
     av_frame_free(&j->other_sound);
@@ -756,10 +763,113 @@ static int overlay_ready(const job_t *j, overlay_t *o) {
     return 0;
 }
 
-// The next picture of the output into `j->out`, as `chain_pull` says, with the overlays that are seen at its time.
+// The next picture of the filters into `j->out`, as `chain_pull` says; 0 too while it waits for another one.
+static int pull_joined(job_t *j) {
+    if (j->held->buf[0] == NULL) {
+        int rc = chain_pull(&j->video, j->out);
+        if (rc != 1 || j->hold == INT64_MAX ||
+            av_rescale_q(j->out->pts, av_buffersink_get_time_base(j->video.sink), av_inv_q(j->fps)) < j->hold) {
+            return rc;
+        }
+        av_frame_move_ref(j->held, j->out);
+        j->is_ready = 0;
+    }
+    if (!j->is_ready) {
+        return 0;
+    }
+    av_frame_move_ref(j->out, j->held);
+    return 1;
+}
+
+// `to`: `share` of 256 of `b`, and of `a` the rest.
+static void mix_row(uint8_t *restrict to, const uint8_t *restrict a, const uint8_t *restrict b, int share, int n) {
+    const uint16_t of_b = (uint16_t)share, of_a = (uint16_t)(256 - share);
+    for (int i = 0; i < n; i++) {
+        to[i] = (uint8_t)((uint16_t)(a[i] * of_a + b[i] * of_b + 128) >> 8);
+    }
+}
+
+static void tint_row(uint8_t *restrict to, const uint8_t *restrict a, int value, int share, int n) {
+    const uint16_t of_a = (uint16_t)(256 - share), rest = (uint16_t)(value * share + 128);
+    for (int i = 0; i < n; i++) {
+        to[i] = (uint8_t)((uint16_t)(a[i] * of_a + rest) >> 8);
+    }
+}
+
+static int to_matrix(AVFrame *f, enum AVColorSpace to);
+
+// Puts `held` together with `beside` as the cells say, see job_join.
+static int join_held(job_t *j, const int64_t *cells) {
+    const int64_t kind = cells[PION_FFMPEG_JOIN_KIND], from = cells[PION_FFMPEG_JOIN_FROM];
+    const int share = (int)cells[PION_FFMPEG_JOIN_SHARE], is_later = cells[PION_FFMPEG_JOIN_LATER] != 0;
+    const AVFrame *f = j->held, *other = j->beside;
+    const int upright = from == 2 || from == 3; // the edge between the two lies across
+    if (kind != PION_FFMPEG_JOIN_COLOUR && (other->width != f->width || other->height != f->height || other->format != f->format)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    if (f->format != AV_PIX_FMT_YUV420P || ((f->width | f->height) & 1) != 0 || cells[PION_FFMPEG_JOIN_EDGE] > (upright ? f->height : f->width)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    // A job whose pictures the caller encodes has another matrix than one with FFmpeg's encoder.
+    int rc = kind == PION_FFMPEG_JOIN_COLOUR ? 0 : to_matrix(j->beside, f->colorspace);
+    if (rc < 0) {
+        return rc;
+    }
+    AVFrame *to = av_frame_alloc();
+    if (to == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    to->format = f->format;
+    to->width = f->width;
+    to->height = f->height;
+    rc = av_frame_get_buffer(to, 0);
+    if (rc >= 0) {
+        rc = av_frame_copy_props(to, f);
+    }
+    if (rc < 0) {
+        av_frame_free(&to);
+        return rc;
+    }
+    const AVFrame *comes = is_later ? f : other, *goes = is_later ? other : f;
+    for (int plane = 0; plane < 3; plane++) {
+        const int half = plane > 0, w = f->width >> half, h = f->height >> half;
+        const int edge = (int)cells[PION_FFMPEG_JOIN_EDGE] >> half;
+        const int value = half ? 128 : (int)cells[PION_FFMPEG_JOIN_LIGHT];
+        // The one that comes has the columns or rows from `at` on; in a push they are its first or last ones, and those
+        // of the other move out of the way.
+        const int side = upright ? h : w, is_last = from == 0 || from == 3;
+        const int at = is_last ? side - edge : 0;
+        const int comes_by = kind != PION_FFMPEG_JOIN_PUSH ? 0 : is_last ? -at : side - edge;
+        const int goes_by = kind != PION_FFMPEG_JOIN_PUSH ? 0 : is_last ? edge : -edge;
+        for (int y = 0; y < h; y++) {
+            uint8_t *row = to->data[plane] + (ptrdiff_t)y * to->linesize[plane];
+            if (kind == PION_FFMPEG_JOIN_DISSOLVE) {
+                mix_row(row, goes->data[plane] + (ptrdiff_t)y * goes->linesize[plane], comes->data[plane] + (ptrdiff_t)y * comes->linesize[plane], share, w);
+            } else if (kind == PION_FFMPEG_JOIN_COLOUR) {
+                tint_row(row, f->data[plane] + (ptrdiff_t)y * f->linesize[plane], value, share, w);
+            } else if (upright) {
+                const int is_in = y >= at && y < at + edge;
+                const AVFrame *of = is_in ? comes : goes;
+                memcpy(row, of->data[plane] + (ptrdiff_t)(y + (is_in ? comes_by : goes_by)) * of->linesize[plane], (size_t)w);
+            } else {
+                const uint8_t *in = comes->data[plane] + (ptrdiff_t)y * comes->linesize[plane];
+                const uint8_t *out = goes->data[plane] + (ptrdiff_t)y * goes->linesize[plane];
+                const int rest = is_last ? 0 : edge;
+                memcpy(row + at, in + at + comes_by, (size_t)edge);
+                memcpy(row + rest, out + rest + goes_by, (size_t)(w - edge));
+            }
+        }
+    }
+    av_frame_unref(j->held);
+    av_frame_move_ref(j->held, to);
+    av_frame_free(&to);
+    return 0;
+}
+
+// The next picture of the output into `j->out`, as `pull_joined` says, with the overlays that are seen at its time.
 static int pull_video(job_t *j) {
     AVFrame *f = j->out;
-    int rc = chain_pull(&j->video, f);
+    int rc = pull_joined(j);
     if (rc != 1 || j->overlays == NULL) {
         return rc;
     }
@@ -1393,17 +1503,20 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         j->video_over = 1;
         return show_video(j, f, j->start_us, 1);
     }
-    if (pts < j->start_us || !j->begun) {
+    if (j->begun && pts >= j->until_us) {
+        return show_before(j);
+    }
+    if (pts < j->from_us || !j->begun || (pts == j->from_us && j->from_us > j->start_us)) {
         j->begun = 1;
         av_frame_unref(j->before);
         av_frame_move_ref(j->before, f);
         return 0;
     }
-    if (pts == j->start_us) {
+    if (pts == j->from_us) {
         av_frame_unref(j->before);
     }
     int rc = show_before(j);
-    return rc < 0 || pts >= j->end_us ? rc : offer_video(j, f, pts, dur);
+    return rc < 0 ? rc : offer_video(j, f, pts, dur);
 }
 
 // Leaves `n` samples of `f` from `skip` on.
@@ -4398,6 +4511,8 @@ static int enter_part(job_t *j) {
     j->end_us = p[1];
     j->speed = p[2];
     j->keep_pitch = p[3] != 0;
+    j->from_us = p[8];
+    j->until_us = p[9];
     // atempo gives less than the part is long, by half a window of 43 ms. Without more to go on, the sound of
     // what follows would come too early; drain_part_audio cuts it to the length of the part.
     j->sound_end_us = j->end_us + (j->speed == 1000000 ? 0 : j->speed > 1000000 ? j->speed / 10 : 100000);
@@ -4425,14 +4540,15 @@ static int enter_part(job_t *j) {
             j->video_over = 1;
         }
     }
-    if (!j->moved_on && j->start_us == 0) {
+    int64_t to_us = FFMAX(FFMIN(j->from_us, j->until_us - 1), 0); // the picture that is on screen there comes first
+    if (!j->moved_on && to_us == 0) {
         return 0;
     }
     j->moved_on = 1;
     // go_to looks for a keyframe of the stream that reader_start selected.
     int own = r->video.index;
     r->video.index = j->video_index;
-    int rc = go_to(r, j->start_us + r->start_us);
+    int rc = go_to(r, to_us + r->start_us);
     r->video.index = own;
     return rc;
 }
@@ -4545,7 +4661,7 @@ static int job_step(job_t *j, int64_t *info) {
                                 : j->sound_end_us)
                          : (j->copy.smart_video && j->copy.video_has_copy && j->copy.copy_end_us < j->end_us
                                 ? j->copy.copy_end_us
-                                : j->end_us);
+                                : j->until_us);
     int past = ts != AV_NOPTS_VALUE && near_us(ts, tb) - r->start_us >= end_us && j->copy.mode != PION_FFMPEG_JOB_COPY_ALL;
     if (j->joined && j->sounds && j->copy.audio == NULL && r->audio[0].index < 0 && ts != AV_NOPTS_VALUE) {
         // Silence keeps up with the pictures, else that of a long part came all at once.
@@ -4832,12 +4948,15 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
     j->late = av_frame_alloc();
     j->late_us = INT64_MIN;
     j->out = av_frame_alloc();
+    j->held = av_frame_alloc();
+    j->beside = av_frame_alloc();
+    j->hold = INT64_MAX;
     j->sound = av_frame_alloc();
     j->w = calloc(1, sizeof(*j->w));
     int first_input = (int)j->parts[6];
     char *in_url = file_url(text[first_input == 0 ? 0 : 3 + first_input]);
     char *out_url = file_url(text[1]);
-    int32_t st = j->in == NULL || j->before == NULL || j->late == NULL || j->out == NULL || j->sound == NULL ||
+    int32_t st = j->in == NULL || j->before == NULL || j->late == NULL || j->out == NULL || j->held == NULL || j->beside == NULL || j->sound == NULL ||
                          j->w == NULL || in_url == NULL || out_url == NULL
                      ? PION_FFMPEG_E_NOMEM
                      : 0;
@@ -4921,9 +5040,9 @@ static int32_t set_work(job_t *j, const char *texts, int64_t len, int own, const
     }
     for (int i = 0; i < n; i++) {
         const int64_t *p = parts + (size_t)i * PION_FFMPEG_PART_CELLS;
-        if (p[0] < 0 || p[1] <= p[0] || p[1] > INT64_MAX / 64 / n || p[2] < PION_FFMPEG_JOB_MIN_SPEED ||
+        if (p[0] < -PION_FFMPEG_JOB_MOST_BEFORE_US || p[1] <= p[0] || p[1] > INT64_MAX / 64 / n || p[2] < PION_FFMPEG_JOB_MIN_SPEED ||
             p[2] > PION_FFMPEG_JOB_MAX_SPEED || p[6] < 0 || p[6] >= j->n_inputs || p[4] < 0 || p[4] >= n_texts - own || p[5] < 0 || p[5] >= n_texts - own ||
-            p[7] < 0 || p[7] >= n_texts - own) {
+            p[7] < 0 || p[7] >= n_texts - own || p[8] < p[0] || p[8] > INT64_MAX / 64 / n || p[9] < -PION_FFMPEG_JOB_MOST_BEFORE_US || p[9] > INT64_MAX / 64 / n) {
             return PION_FFMPEG_E_BAD_ARG;
         }
     }
@@ -5037,6 +5156,9 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
     av_frame_unref(j->before);
     av_frame_unref(j->late);
     av_frame_unref(j->out);
+    av_frame_unref(j->held);
+    av_frame_unref(j->beside);
+    j->hold = INT64_MAX;
     if (j->r->video.index >= 0) {
         avcodec_flush_buffers(j->r->video.ctx);
         j->r->video.done = 0;
@@ -5439,6 +5561,64 @@ int32_t pion_ffmpeg_web_job_video_frames(int64_t h, int64_t *info) {
     }
     release(s);
     return 0;
+}
+
+int32_t pion_ffmpeg_web_job_join(int64_t h, int64_t side, const int64_t *cells) {
+    AVFrame *other = NULL;
+    if (side != 0) {
+        // The two are never held at once.
+        pion_ffmpeg_slot_t *of = acquire(side, PION_FFMPEG_SLOT_JOB);
+        if (of == NULL) {
+            return PION_FFMPEG_E_BAD_HANDLE;
+        }
+        const AVFrame *f = ((job_t *)of->obj)->out;
+        const int is_there = f != NULL && f->buf[0] != NULL;
+        other = is_there ? av_frame_clone(f) : NULL;
+        release(of);
+        if (other == NULL) {
+            return is_there ? PION_FFMPEG_E_NOMEM : PION_FFMPEG_E_BAD_ARG;
+        }
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_JOB);
+    job_t *j = s != NULL ? s->obj : NULL;
+    if (j == NULL || j->failed || j->finished) {
+        av_frame_free(&other);
+        if (s != NULL) {
+            release(s);
+        }
+        return s == NULL ? PION_FFMPEG_E_BAD_HANDLE : PION_FFMPEG_E_STATE;
+    }
+    if (other != NULL) {
+        av_frame_unref(j->beside);
+        av_frame_move_ref(j->beside, other);
+        av_frame_free(&other);
+    }
+    int rc = 0;
+    if (cells != NULL) {
+        const int64_t kind = cells[PION_FFMPEG_JOIN_KIND];
+        const int waits = j->held->buf[0] != NULL && !j->is_ready;
+        const int64_t max[PION_FFMPEG_JOIN_CELLS] = {INT64_MAX, PION_FFMPEG_JOIN_WIPE, 1, 256, 65535, 3, 235};
+        for (int i = 0; i < PION_FFMPEG_JOIN_CELLS; i++) {
+            rc = cells[i] < 0 || cells[i] > max[i] || (i == PION_FFMPEG_JOIN_EDGE && (cells[i] & 1) != 0) ? PION_FFMPEG_E_BAD_ARG : rc;
+        }
+        if (j->copy.mode != 0 || j->video_index < 0 || (kind != PION_FFMPEG_JOIN_NONE && !waits)) {
+            rc = PION_FFMPEG_E_BAD_ARG;
+        }
+        if (rc >= 0 && kind != PION_FFMPEG_JOIN_NONE) {
+            rc = join_held(j, cells);
+        }
+        if (rc >= 0) {
+            // While frame after frame is joined, the next one may have to do with the same picture.
+            const int64_t next = cells[PION_FFMPEG_JOIN_NEXT];
+            if (kind == PION_FFMPEG_JOIN_NONE || next != j->hold + 1) {
+                av_frame_unref(j->beside);
+            }
+            j->hold = next;
+            j->is_ready = 1;
+            rc = drain_video(j);
+        }
+    }
+    return leave(s, rc < 0 ? rc : j->held->buf[0] != NULL && !j->is_ready);
 }
 
 int64_t pion_ffmpeg_web_job_position(int64_t h) {

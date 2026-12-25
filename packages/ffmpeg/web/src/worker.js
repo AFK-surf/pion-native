@@ -5,8 +5,9 @@ import { cardFor } from './card.js';
 import { isWholeFile, planCopy, soundStays } from './copy.js';
 import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, loadFfmpeg, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
 import { openOutput } from './files.js';
-import { canvasOf, complete, editedSize, fitInside, outputRate, shownAt } from './edit.js';
+import { besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, shownAt } from './edit.js';
 import { decoderFor, nextEncoder } from './codecs.js';
+import { canvasSpace, Joiner } from './join.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
 import { samplesOf } from './samples.js';
@@ -178,31 +179,59 @@ async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, signa
   const canvas = canvasOf(all, streams[video]);
   const size = { ...fitInside(editedSize(canvas, all), maxWidth, maxHeight), ...outputRate(canvas) };
   const shown = shownAt(all, size, atUs);
-  const source = sources.find((one) => file.files === undefined || one.number === shown.part.file);
+  const of = (what) => single(file, { near, size, signal, ...what });
+  const beside = use === 'frames' ? besideAt(all, size, shown.number, ({ file: number }) => sources.find((one) => file.files === undefined || one.number === number).info.durationUs) : null;
+  if (beside === null) return of({ use, edit: all, shown });
+  // In a transition: two pictures at once, each by a Preview of its own, or the two would undo what the other has ready.
+  const [played, other] = await Promise.allSettled([
+    of({ use, edit: all, shown }),
+    beside.shown === null ? null : of({ use: 'frames beside', edit: besideEdit(all), shown: beside.shown }),
+  ]);
+  const failed = [played, other].find(({ status }) => status === 'rejected');
+  if (failed !== undefined || played.value === null) {
+    played.value?.close();
+    other.value?.close();
+    if (failed !== undefined) throw failed.reason;
+    return null;
+  }
+  if (beside.shown !== null && other.value === null) return played.value;
+  const how = joinOf(beside.enter, shown.number, size, fadedTo(all, size, shown.number));
+  return new Joiner(size, canvasSpace(streams[video], all.canvas !== null)).join(played.value, other.value, how);
+}
+
+/** One picture of one file: `shown` as `shownAt` gives it, for that `use`. */
+function single(file, { use, edit, size, shown, near, signal }) {
+  const source = sourcesOf(file).find((one) => file.files === undefined || one.number === shown.part.file);
   const { media } = source;
-  const joined = all.canvas !== null;
+  const isBeside = use === 'frames beside';
+  const joined = edit.canvas !== null;
   if (joined) use += ' joined';
   if (!open.has(media)) open.set(media, {});
   const m = open.get(media);
-  const what = { edit: all, size, shown, near, signal };
   return outliving(async () => {
     signal.throwIfAborted(); // the file may be closed by now
     if (joined) {
       noteJoined(media, use, file.media);
       closeAlone(media);
     }
+    const letGoOf = () => {
+      if (m[use] === opening) {
+        m[use] = undefined;
+        joinedOnes = joinedOnes.filter((one) => one.media !== media || one.use !== use);
+      }
+      letGo(opening);
+    };
     const opening = (m[use] ??= ffmpeg().then(async (ff) => {
       const preview = await Preview.open(ff, source, { joined, prefer: file.prefer });
-      return Object.assign(preview, { onRest: () => closeAlone(media) });
+      // Transitions are short: once nobody looks at one, all that was for it goes.
+      return Object.assign(preview, { onRest: isBeside ? letGoOf : () => closeAlone(media) });
     }));
     try {
-      return await (await opening).picture(what);
+      return await (await opening).picture({ edit, size, shown, near, signal });
     } catch (error) {
       if (error === signal.reason) throw error;
       error.number ??= source.number;
-      // It may never work again. The next call begins anew.
-      if (m[use] === opening) m[use] = undefined;
-      letGo(opening);
+      letGoOf(); // It may never work again. The next call begins anew.
       throw error;
     }
   });

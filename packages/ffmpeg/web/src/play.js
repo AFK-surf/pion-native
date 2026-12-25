@@ -1,16 +1,21 @@
 // The making of what plays: an export's pictures and sound, only that they go to the page and no file.
 
 import { cardFor, Painter } from './card.js';
-import { audioFilters, frameNumberAt, frameStartUs, jobParts, SOUND_RATE, videoFilters } from './edit.js';
+import { audioFilters, besideOf, entering, frameNumberAt, frameStartUs, jobParts, SOUND_RATE, videoFilters } from './edit.js';
 import { mixFor } from './mix.js';
 import { AHEAD_US, APART_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
+import { Sides } from './side.js';
 import { Timeline } from './timeline.js';
-import { jobInputs, Pump } from './transcode.js';
+import { breathe, jobInputs, Pump } from './transcode.js';
 
 // The first picture is shown from the start on, however late it begins: it is waited for longer, with
 // some 12 MB of sound at most. So is any that is due.
 const FIRST_APART_US = 30_000_000;
+// The second picture of a transition is waited for until so shortly before it is due, and where the clock stands still for
+// so long at most. Then the last one stays; before the first the other picture is alone.
+const LAST_CALL_US = 150_000;
+const STILL_MS = 2000;
 const CHUNK = SOUND_RATE / 10;
 const SCALER = 'bilinear'; // less work than an export's, and each picture is gone in a moment
 
@@ -25,12 +30,16 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   playhead.us = Math.max(playhead.us, fromUs);
   const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { fromUs, scaler: SCALER, input: ofPart });
   const isOutside = inputs[parts[0].input].decoder !== null;
-  // All of it or nothing: what the card cannot do of one file goes through the filters, and so does the rest.
-  const used = [...new Set(parts.map((part) => part.input))].map((i) => inputs[i]);
+  // All of it or nothing: what the card cannot do of one file goes through the filters, and so does the rest. Of a transition
+  // that began before `fromNumber`, one file may be there only beside what is played.
+  const beside = stream === null ? [] : besideOf(edit, size, fromNumber).map(({ part }) => ofPart(part));
+  const used = [...new Set([...parts.map((part) => part.input), ...beside])].map((i) => inputs[i]);
   const isDrawn = prefer.draw !== 'ffmpeg' && used.every((one) => one.decoder !== null && cardFor(one.stream, prefer) !== null);
   const card = isDrawn ? cardFor(used[0].stream, prefer) : null;
-  const timeline = card && new Timeline({ parts, edit, size, fromNumber });
+  const isJoined = (number) => sides?.isJoined(number) ?? false;
+  const timeline = card && new Timeline({ parts, edit, size, fromNumber, isJoined });
   const painter = card && new Painter(card);
+  let sides = null; // of the transitions, once `pump` is there to be rung
   const job = ff.openJob(jobInputs(inputs), null, {
     parts, joined, video: stream !== null, audio: hasSound, encodeOutside: true,
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
@@ -55,33 +64,46 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     return one.gap ? Math.max(one.untilUs, other.untilUs) : one.untilUs;
   };
   const soundUntil = () => (isFree() ? Infinity : until(sound, pictures));
-  const hasRoom = () => (pictures.ended && isFree()) || Math.min(until(pictures, sound), soundUntil()) < playhead.us + AHEAD_US;
+  // While a picture waits for its second one, only sound is made.
+  const needsSound = () => !isFree() && sound.untilUs < playhead.us + AHEAD_US;
+  const hasRoom = () => (sides?.isWaiting ? needsSound() : (pictures.ended && isFree()) || Math.min(until(pictures, sound), soundUntil()) < playhead.us + AHEAD_US);
   // A gap may only look like one: a picture is made once the next one is there, and decoders give theirs later still. So
   // where pictures are seconds apart, the one that is due needs what lies far behind it in the file.
-  const lacksPictures = () => !pictures.ended && pictures.untilUs < playhead.us + AHEAD_US && sound.untilUs < playhead.us + FIRST_APART_US;
+  const lacksPictures = () => !pictures.ended && !sides?.isWaiting && pictures.untilUs < playhead.us + AHEAD_US && sound.untilUs < playhead.us + FIRST_APART_US;
   const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil }, hasRoom, lacksPictures, isOutside });
   const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures), held: (saidHeld = pace?.held ?? false) }, move);
 
   // The next picture, as `job.pull` gives those of the filters.
   const draw = () => {
     if (card.isBusy) return null;
-    const next = timeline.take(playhead.moving ? frameNumberAt(size, playhead.us) : 0);
+    const next = halfDone ?? timeline.take(playhead.moving ? frameNumberAt(size, playhead.us) : 0);
     if (next === null) return timeline.isDone ? false : null;
     const { picture, isNew, part, number, until, light } = next;
-    if (isNew) {
+    if (isNew && halfDone === null) {
       painter.load(picture, inputs[parts[part].input].stream);
       picture.close(); // the decoder has only a few
     }
-    return { number, until, picture: painter.paint(edit, parts[part].of, size, light) };
+    const paint = () => painter.paint(edit, parts[part].of, size, light);
+    const drawn = sides === null ? paint() : sides.draw(number, paint);
+    halfDone = drawn === null ? next : null;
+    return drawn && { number, until, picture: drawn };
+  };
+  let halfDone = null; // what `timeline` gave, while the second picture is not there
+  const pull = () => {
+    for (;;) {
+      const f = job.pull();
+      if (f !== null || sides === null || !job.waits || !sides.join()) return f;
+    }
   };
   let saidUs = fromUs;
   let saidHeld = false;
   const move = async () => {
+    sides?.lookAhead(playhead.us);
     for (let n = 0; !pictures.ended; n++) {
       // One that stays or fades gives many. But a decoder has only so many pictures, and stops until some are drawn: where
       // the sound lies behind them in the file, it would never come. And only pictures farther ahead tell that it has a gap.
       const isEnough = Math.min(pictures.untilUs, soundUntil()) >= playhead.us + AHEAD_US && !(timeline?.shown.length > 2);
-      const f = isEnough ? null : timeline ? draw() : job.pull();
+      const f = isEnough ? null : timeline ? draw() : pull();
       if (f === null) {
         if (n > 0) pace.skipped = false;
         break;
@@ -139,9 +161,28 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     return hasRoom();
   };
 
+  // The sound, and what is played alone, come before the second pictures of a transition that is yet to come.
+  const giveWay = async () => {
+    await breathe();
+    for (let n = 0; n < 10 && (playhead.moving || !sides.isWaiting) && pace.isShort(); n++) await new Promise((resolve) => setTimeout(resolve, 5));
+  };
+  let stands = { number: -1, since: 0 };
+  const isPatient = (number) => {
+    if (playhead.moving) return frameStartUs(size, number) > playhead.us + LAST_CALL_US;
+    if (stands.number !== number) {
+      stands = { number, since: performance.now() };
+      setTimeout(pump.bell.ring, STILL_MS + 1); // nothing else may ring by then
+    }
+    return performance.now() - stands.since < STILL_MS;
+  };
+
   const pump = new Pump(ff, job, { inputs, parts, fps: size.fpsNum / size.fpsDen, signal, move, pace, timeline, card });
   playhead.bell = pump.bell;
   try {
+    if (stream !== null && entering(edit)) {
+      sides = new Sides(ff, { inputs, ofPart, joined, stream, edit, size, signal, bell: pump.bell, fromNumber, played: { card, scaler: SCALER, giveWay, isPatient } });
+      if (card === null) sides.begin(job);
+    }
     await pump.run();
     while (!pictures.ended || !sound.ended) {
       await pump.settle();
@@ -149,6 +190,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     }
   } finally {
     pump.close();
+    await sides?.close();
     painter?.close();
     mix?.close();
     job.close();

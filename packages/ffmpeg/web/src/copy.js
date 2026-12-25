@@ -2,7 +2,7 @@
 // Supports both a single file and joined files sharing the same `files` + `parts[{ file, startUs, endUs, ... }]` model.
 
 import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, h264SpsInfo, h264SpsInterlaced } from './codecs.js';
-import { AUDIO_BIT_RATE, editedSize, isRaised, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
+import { AUDIO_BIT_RATE, editedSize, entering, isRaised, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
 import { breathe } from './transcode.js';
 
@@ -56,6 +56,7 @@ export function whyNot(info, edit, size, fileBytes) {
   const own = editedSize(stream, edit);
   // A page that asks for fewer bits than the file has wants a smaller file.
   const bitRate = stream.bitRate > 0 ? stream.bitRate : (fileBytes * 8e6) / info.durationUs;
+  if (entering(edit)) return no('transition');
   if (!picturesStay(stream, edit) || size.width < own.width || size.height < own.height || size.bitRate < bitRate) return no('changed');
   if (!PICTURES[stream.codec]?.test(stream.pixelFormat)) return no('codec');
   return stream.hdr ? no('hdr') : null;
@@ -239,6 +240,7 @@ export async function planCopy(ff, given) {
     const info = byFile.get(joined ? part.file : undefined)?.info;
     return info && info.video !== null ? info.streams[info.video] : null;
   };
+  if (entering(edit)) return no('transition');
   if (!picturesStay(streamOf, edit)) return no('changed');
   for (const src of used) {
     const stream = src.info.video === null ? null : src.info.streams[src.info.video];

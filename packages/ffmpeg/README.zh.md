@@ -697,6 +697,7 @@ match s.next()? {
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.16.0 | `Writer` 写进 MP4 和 MOV 的 H.265，以及 HLS、DASH 和分段文件里 MP4 小段中的 H.265，标记是 `hev1`，iPhone 和 QuickTime 不肯播放 | 标记是 `hvc1`，和 `Remuxer` 一直以来的一样。只有编码器没把参数集（VPS、SPS、PPS）放进文件头时，才仍然是 `hev1`。直接复制的流（比如来自 MPEG-TS）如果中途换了参数集，新的那些留在画面数据里，标记也是 `hvc1` | 不用改。以前写的文件，可以用 `ffmpeg -i old.mp4 -c copy -tag:v hvc1 new.mp4` 修好 |
 | 0.15.0 | 用 `Writer` 写 `hls`、`dash`、`segment` 或 `image2` 时，如果有一段写不进去（例如磁盘满了），常常什么都不说：`finish` 成功了，那一段却没有，或者只有半截 | 下一次 `write_*` 或者 `finish` 会报告这个错误 | 不用改；想丢下那一段继续，就给 `hls` 和 `dash` 写选项 `ignore_io_errors=1` |
 | 0.15.0 | `Reader::open_url` 的 `network(options=..)` 也接受解封装器的选项（`probesize`、`analyzeduration`、`fflags`、`max_delay`），连 `enable_drefs`、`safe` 这类也接受 | `Other(INPUT_OPTION)`；任何输入都不允许的是 `Other(INPUT_REFUSED)`。都在发出任何请求之前就报告 | 前一类写进 `ReadOptions.input`：`ffmpeg::input("", [("probesize", "100000")])` |
 | 0.15.0 | `segment` 没有常用的编码器：不写名字就是 `NoCodec` | 用每一段自己的格式常用的编码器 | 不用改 |

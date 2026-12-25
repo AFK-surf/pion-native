@@ -1334,6 +1334,13 @@ static void encoder_in(const char *encoder, const char *format, int variable_rat
     }
     EQ(pion_ffmpeg_writer_finish(w), 0);
     EQ(pion_ffmpeg_writer_close(w), 0);
+    if (strstr(encoder, "hevc") != NULL || strstr(encoder, "265") != NULL) {
+        AVFormatContext *in = NULL;
+        EQ(avformat_open_input(&in, path, NULL, NULL), 0);
+        EQ(in->streams[0]->codecpar->codec_tag, MKTAG('h', 'v', 'c', '1')); // the tag that Apple's players take
+        CHECK(in->streams[0]->codecpar->extradata_size > 0);
+        avformat_close_input(&in);
+    }
     int64_t r = reader(path, 1, 0);
     CHECK(r > 0);
     int n = 0;
@@ -1356,6 +1363,52 @@ static void encoder_in(const char *encoder, const char *format, int variable_rat
     CHECK(unlink(path) == 0);
     printf("ok %s %s%s%s, %d pictures decoded in hardware\n", encoder, format, variable_rate ? ", variable rate" : "", deep ? ", 10 bits" : "", n);
 }
+
+#if defined(PION_FFMPEG_TESTING)
+int64_t pion_ffmpeg_test_hevc_tag(const char *format, const uint8_t *header, int64_t len);
+
+// `hvc1`, which Apple's players need, only where the container knows it and the header holds all three sets.
+static void test_hevc_tag(void) {
+    const int64_t hvc1 = MKTAG('h', 'v', 'c', '1');
+    static const uint8_t annex[] = {0, 0, 0, 1, 0x40, 1, 12, 0, 0, 1, 0x42, 1, 1, 0, 0, 1, 0x44, 1, 0xC1}; // VPS, SPS, PPS
+    static const uint8_t sei[] = {0, 0, 0, 1, 0x4E, 1, 5, 0, 0, 1, 0x26, 1, 1};
+    uint8_t hvcc[23 + 3 * 8] = {1};
+    hvcc[22] = 3;
+    for (int i = 0; i < 3; i++) {
+        memcpy(hvcc + 23 + 8 * i, ((uint8_t[]){(uint8_t)(0xA0 + i), 0, 1, 0, 3, (uint8_t)(0x40 + 2 * i), 1, 9}), 8);
+    }
+    static const char *const takes[] = {"mp4", "mov", "hls", "dash", "segment", "stream_segment"};
+    static const char *const others[] = {"ipod", "matroska", "mpegts", "avi", "hevc", "tee"};
+    for (size_t i = 0; i < sizeof(takes) / sizeof(takes[0]); i++) {
+        int64_t tag = pion_ffmpeg_test_hevc_tag(takes[i], annex, sizeof(annex));
+        if (tag == -1) {
+            printf("skipped: the tag of HEVC in %s, no such muxer\n", takes[i]);
+            continue;
+        }
+        EQ(tag, hvc1);
+        EQ(pion_ffmpeg_test_hevc_tag(takes[i], hvcc, sizeof(hvcc)), hvc1);
+        EQ(pion_ffmpeg_test_hevc_tag(takes[i], NULL, 0), 0);
+        EQ(pion_ffmpeg_test_hevc_tag(takes[i], sei, sizeof(sei)), 0);
+        hvcc[22] = 4; // the last list is missing
+        EQ(pion_ffmpeg_test_hevc_tag(takes[i], hvcc, sizeof(hvcc)), 0);
+        hvcc[22] = 3;
+        for (int64_t n = 0; n < (int64_t)sizeof(hvcc); n++) {
+            EQ(pion_ffmpeg_test_hevc_tag(takes[i], hvcc, n), 0); // cut short
+        }
+        for (int64_t n = 0; n <= 16; n++) {
+            EQ(pion_ffmpeg_test_hevc_tag(takes[i], annex, n), 0); // no PPS yet
+        }
+        for (int k = 0; k < 3; k++) { // one list is empty, as from an encoder that sends its sets with the pictures
+            hvcc[23 + 8 * k + 2] = 0;
+            EQ(pion_ffmpeg_test_hevc_tag(takes[i], hvcc, sizeof(hvcc)), 0);
+            hvcc[23 + 8 * k + 2] = 1;
+        }
+    }
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        CHECK(pion_ffmpeg_test_hevc_tag(others[i], annex, sizeof(annex)) <= 0);
+    }
+}
+#endif
 
 // An encoder that not every machine has: skipped where it cannot be opened.
 static void test_encoder(const char *encoder, const char *format) {
@@ -8082,6 +8135,9 @@ int main(void) {
     test_damaged();
     test_hardware();
     test_device_lost_times();
+#if defined(PION_FFMPEG_TESTING)
+    test_hevc_tag();
+#endif
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
     test_encoder("h264_videotoolbox", "videotoolbox_vld");
     test_encoder("h264_mf", "");

@@ -327,6 +327,19 @@ fn threads(io : aio::Io, w : World) -> Unit {
     io.wait(nap) + if io.wait(other) { 1 } else { 0 }
   })
   expect(r == 101 && clock_monotonic_us() - took >= 100000L, "C that sleeps: late, but right")
+  // In `blocking` it holds up nobody, whoever calls it: a task, or the body of the group.
+  for by_task in [true, false] {
+    let over = AtomicInt::new(0)
+    let word = "kept"
+    let r = io.group(fn(g) {
+      let other = must(io.concurrent(g, fn() { let _ = io.sleep(1L); over.load() }), "other")
+      let said = if by_task {
+        must(io.wait(must(io.concurrent(g, fn() { io.blocking(fn() { let _ = nap_in_c(300); over.store(1); word + "!" }) }), "long")), "blocking")
+      } else { must(io.blocking(fn() { let _ = nap_in_c(300); over.store(1); word + "!" }), "blocking") }
+      (said, io.wait(other))
+    })
+    expect(r.0 == "kept!" && r.1 == 0, "blocking holds up nobody")
+  }
 }
 
 fn wait_in(io : aio::Io, l : aio::Listener, port : Int, what : Int) -> Result[Unit, aio::IoError] {

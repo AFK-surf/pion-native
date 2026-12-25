@@ -486,7 +486,8 @@ static int32_t fiber_file(int32_t opcode, slot *s, uint8_t *p, int32_t len, int6
   errno = -n;
   return -1;
 }
-/* What sleeps in its own way (the system's resolver) gets a thread, and the task waits for that. */
+/* What sleeps in its own way (the system's resolver, `blocking`) gets a thread, and the task waits for that. With no
+ * thread left it runs here, and holds up the others. */
 typedef struct {
   int32_t (*f)(void *);
   void *with;
@@ -503,7 +504,13 @@ static void *aside_main(void *v) {
 static int32_t fiber_aside(int32_t (*f)(void *), void *with) {
   aside a = {.f = f, .with = with, .over = wake_new()};
   pthread_t th;
-  if (a.over < 0 || pthread_create(&th, NULL, aside_main, &a)) {
+  pthread_attr_t how;
+  int bad = a.over < 0 || pthread_attr_init(&how);
+  if (!bad) {
+    bad = pthread_attr_setstacksize(&how, WORKER_STACK) || pthread_create(&th, &how, aside_main, &a);
+    pthread_attr_destroy(&how);
+  }
+  if (bad) {
     if (a.over >= 0) close(a.over);
     return f(with);
   }
@@ -573,7 +580,7 @@ static void *stall_watch(void *v) {
       if (s->still != FIBER_STALL) continue;
       atomic_fetch_add(&g_stalls, 1);
       fprintf(stderr, "aio: for %d s one task has held up its thread, with %d more on it. It sleeps in something that is not of "
-              "this library, or computes without `io.check()`. Give that a thread of its own (`spawn`).\n", FIBER_STALL, busy - 1);
+              "this library, or computes without `io.check()`. Put that into `io.blocking`.\n", FIBER_STALL, busy - 1);
     }
     pthread_mutex_unlock(&g_watch_lock);
   }

@@ -39,6 +39,8 @@ int32_t pion_aio_group_enter(int64_t io);
 void pion_aio_group_exit(void);
 int32_t pion_aio_group_cancel(int64_t io);
 int64_t pion_aio_task_new(int64_t io);
+/* `run(closure)`, where `cell` holds the closure, on another thread when others have to go on on this one. */
+void pion_aio_blocking(void *run, const void *cell);
 /* Runs `run(closure)` on a thread of its own, where `cell` holds the closure; it calls `pion_aio_task_end` itself. An error:
  * it did not run, and the task is over. `waits`: the caller does nothing before it waits for the task. */
 int32_t pion_aio_task_start(int64_t task, void *run, const void *cell, int32_t waits);
@@ -54,6 +56,7 @@ int64_t pion_aio_accept(int64_t io, int64_t listener, int64_t timeout_ms);
 int64_t pion_aio_connect(int64_t io, const void *host, int32_t host_len, int32_t port, int64_t timeout_ms);
 int32_t pion_aio_recv(int64_t io, int64_t conn, void *into, int32_t len, int64_t timeout_ms);
 int32_t pion_aio_send(int64_t io, int64_t conn, const void *data, int32_t len, int64_t timeout_ms);
+/* `write`: 0 no, 1 yes, 3 and nothing of what is there stays. */
 int64_t pion_aio_open_file(int64_t io, const void *path, int32_t path_len, int32_t direct, int32_t write);
 int64_t pion_aio_size(int64_t io, int64_t file);
 int32_t pion_aio_read_at(int64_t io, int64_t file, int64_t at, void *into, int32_t len);
@@ -127,6 +130,7 @@ void pion_aio_test_post_gap(int32_t us); /* so long after a wake of `Fibers` is 
 void pion_aio_test_full(int32_t full);
 void pion_aio_test_skip_slots(int32_t to); /* no new handle gets a slot below `to` */
 int32_t pion_aio_test_parked(int64_t io);
+int64_t pion_aio_test_copied(void); /* how many direct calls went through a buffer of the library's */
 int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */
 #endif
 #endif

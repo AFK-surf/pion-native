@@ -7,7 +7,7 @@
 
 import "aio"
 
-/// How many clients the batch serves at once: each has one operation under way.
+/// How many clients are served at once: a batch has one operation under way for each, else each has a task.
 let CLIENTS : Int = 10000
 
 /// How many of a crowd the batch lets in at a time.
@@ -168,7 +168,7 @@ fn run(w : World) -> Result[Unit, aio::IoError] {
     "fibers" => aio::Backend::Fibers
     _ => aio::Backend::Auto
   }
-  let io = aio::Io::open(w, backend~)?
+  let io = aio::Io::open(w, backend~, tasks=CLIENTS)?
   let info = io.info()
   let l = io.listen("127.0.0.1", at(3, "7000").to_int().unwrap_or(7000))?
   let how = at(2, "batch")

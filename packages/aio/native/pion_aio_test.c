@@ -4,9 +4,10 @@
 #ifdef _WIN32
 #include "pion_aio_win.h" /* the same error numbers */
 #include <malloc.h>
+#else
+#include <pthread.h>
 #endif
 #include <errno.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,7 @@
 #include <linux/seccomp.h>
 #include <stddef.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #endif
@@ -45,10 +47,40 @@ static int32_t g_cores = 1; /* of `PION_AIO_FIBERS` */
     if (g_ != w_) { fprintf(stderr, "%s:%d [%s]: %s is %lld, not %lld\n", __FILE__, __LINE__, g_name, #got, g_, w_); abort(); } \
   } while (0)
 
+#ifdef _WIN32
+/* What is needed here of <pthread.h>. MinGW's own opens an event for a lock when two threads first meet there, and its
+ * calls share a lock of that kind: the event stays open, and the count of handles below would tell of a leak. */
+typedef struct { HANDLE h; void *(*f)(void *), *p, *got; } *pthread_t;
+typedef SRWLOCK pthread_mutex_t;
+#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+#define pthread_mutex_lock AcquireSRWLockExclusive
+#define pthread_mutex_unlock ReleaseSRWLockExclusive
+static unsigned __stdcall thread_main(void *p) {
+  pthread_t t = p;
+  t->got = t->f(t->p);
+  return 0;
+}
+static int pthread_create(pthread_t *to, void *none, void *(*f)(void *), void *p) {
+  pthread_t t = *to = calloc(1, sizeof *t);
+  (void)none;
+  if (!t) return ENOMEM;
+  t->f = f;
+  t->p = p;
+  return (t->h = (HANDLE)_beginthreadex(NULL, 0, thread_main, t, 0, NULL)) ? 0 : EAGAIN;
+}
+static int pthread_join(pthread_t t, void **got) {
+  if (WaitForSingleObject(t->h, INFINITE) != WAIT_OBJECT_0 || !CloseHandle(t->h)) return EINVAL;
+  if (got) *got = t->got;
+  free(t);
+  return 0;
+}
+static void nap(int ms) { Sleep((DWORD)ms); }
+#else
 static void nap(int ms) {
   struct timespec t = {ms / 1000, (ms % 1000) * 1000000L};
   nanosleep(&t, NULL);
 }
+#endif
 
 static int64_t now_us(void) {
   struct timespec t;
@@ -460,9 +492,35 @@ static void test_fake_parked(void) {
  * First what the test itself needs of the system: the file, and sockets that the library knows nothing of. */
 static int g_mode;
 #ifdef _WIN32
+/* MinGW's libgcc finds a `_Thread_local` under a lock of winpthreads, which opens an event the first time two threads meet
+ * there, one for the whole program, and never closes it. That one is no leak of ours, so the events that are open and came
+ * from `CreateEventA` do not count. The library itself calls `CreateEventW` alone. */
+static HANDLE g_theirs[64];
+static int g_ntheirs;
+static SRWLOCK g_theirs_lock = SRWLOCK_INIT;
+static HANDLE WINAPI their_event(LPSECURITY_ATTRIBUTES a, BOOL manual, BOOL set, LPCSTR name) {
+  HANDLE h = CreateEventExA(a, name, (manual ? CREATE_EVENT_MANUAL_RESET : 0) | (set ? CREATE_EVENT_INITIAL_SET : 0), EVENT_ALL_ACCESS);
+  AcquireSRWLockExclusive(&g_theirs_lock);
+  if (h) { CHECK(g_ntheirs < 64); g_theirs[g_ntheirs++] = h; }
+  ReleaseSRWLockExclusive(&g_theirs_lock);
+  return h;
+}
+static BOOL WINAPI any_close(HANDLE h) {
+  BOOL(WINAPI *real)(HANDLE) = (BOOL(WINAPI *)(HANDLE))(void (*)(void))GetProcAddress(GetModuleHandleW(L"kernel32"), "CloseHandle");
+  AcquireSRWLockExclusive(&g_theirs_lock);
+  for (int i = 0; i < g_ntheirs; i++)
+    if (g_theirs[i] == h) { g_theirs[i] = g_theirs[--g_ntheirs]; break; }
+  BOOL ok = real(h); /* under the lock, since the number may be given out again at once */
+  ReleaseSRWLockExclusive(&g_theirs_lock);
+  return ok;
+}
+void *__imp_CreateEventA = (void *)their_event, *__imp_CloseHandle = (void *)any_close; /* where calls of a DLL go through */
 static int count_fds(void) {
   DWORD n = 0;
+  AcquireSRWLockExclusive(&g_theirs_lock);
   CHECK(GetProcessHandleCount(GetCurrentProcess(), &n));
+  n -= (DWORD)g_ntheirs;
+  ReleaseSRWLockExclusive(&g_theirs_lock);
   return (int)n;
 }
 static void cut_file(int size) {
@@ -663,8 +721,16 @@ static void test_files(int64_t io) {
   if (f > 0) { /* not every file system has O_DIRECT */
     char *a = aligned(8192);
     IS(pion_aio_read_at(io, f, 0, a, 100), PION_AIO_E_INVALID);
-    IS(pion_aio_read_at(io, f, 0, a + 1, 4096), PION_AIO_E_INVALID);
+    IS(pion_aio_read_at(io, f, 1, a, 4096), PION_AIO_E_INVALID);
     IS(pion_aio_read_at(io, f, 0, a, 4096), 13);
+    memset(a, 0, 8192);
+    IS(pion_aio_read_at(io, f, 0, a + 1, 4096), 13); /* a program's own buffer lies anywhere */
+    CHECK(!memcmp(a, "\0" "0123456789abc", 15));
+    int64_t copied = pion_aio_test_copied();
+    IS(pion_aio_read_at(io, f, 0, a, 4096), 13);
+    IS(pion_aio_test_copied() - copied, 0);
+    IS(pion_aio_read_at(io, f, 0, a + 512, 4096), 13); /* not right for a disk with sectors of 4096 */
+    IS(pion_aio_test_copied() - copied, 1);
     aligned_free(a);
     b = pion_aio_batch_open(io, 4, 4096);
     sub(b, PION_AIO_READ, f, 0);
@@ -688,7 +754,36 @@ static void test_files(int64_t io) {
     }
     pion_aio_batch_close(b);
     pion_aio_close(io, f);
+    enum { BIG = (5 << 19) + 512 }; /* more than two pieces */
+    char *big = malloc(2 * BIG + 2), *to = big + ((uintptr_t)big & 1 ? 0 : 1), *back = to + BIG;
+    for (int i = 0; i < BIG; i++) to[i] = (char)(i * 7 + i / 4096);
+    f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 1, 3);
+    CHECK(f > 0);
+    IS(pion_aio_size(io, f), 0);
+    int32_t e = pion_aio_write_at(io, f, 0, to, BIG);
+    if (e != -EINVAL) { /* a disk with sectors of 4096 */
+      IS(e, 0);
+      IS(pion_aio_size(io, f), BIG);
+      memset(back, 0, BIG);
+      IS(pion_aio_read_at(io, f, 0, back, BIG), BIG);
+      CHECK(!memcmp(to, back, BIG));
+      IS(pion_aio_read_at(io, f, BIG - 512, back, 4096), 512);
+      CHECK(!memcmp(to + BIG - 512, back, 512));
+    }
+    pion_aio_close(io, f);
+    free(big);
   }
+  /* What is there stays, unless it is asked to go. */
+  cut_file(200);
+  f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 1);
+  IS(pion_aio_size(io, f), 200);
+  pion_aio_close(io, f);
+  IS(pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 2), PION_AIO_E_INVALID);
+  f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 3);
+  IS(pion_aio_size(io, f), 0);
+  IS(pion_aio_write_at(io, f, 0, "new", 3), 0);
+  IS(pion_aio_size(io, f), 3);
+  pion_aio_close(io, f);
 }
 
 /* What came is read to its end, also where the kernel stops early: at urgent data, and before the peer's end. Everything
@@ -2867,7 +2962,7 @@ static void test_system_opens(int mode) {
 }
 #else
 /* ---- When io_uring is refused ---- */
-static void expect_fallback(const char *why) {
+static void expect_fallback(const char *why, int32_t error) {
   char p[96] = "";
   int64_t io = pion_aio_open(PION_AIO_AUTO, 4);
   CHECK(io > 0);
@@ -2875,16 +2970,18 @@ static void expect_fallback(const char *why) {
   int32_t n = pion_aio_reason(io, p, 95);
   p[n] = 0;
   if (!strstr(p, why)) { fprintf(stderr, "reason: %s\n", p); abort(); }
-  IS(pion_aio_open(PION_AIO_URING, 4), -EPERM); /* asked for by name: never another one in silence */
+  IS(pion_aio_open(PION_AIO_URING, 4), error); /* asked for by name: never another one in silence */
   IS(pion_aio_shutdown(io), 0);
 }
 static void test_fallback(int uring) {
   g_name = "fallback";
   pion_aio_test_refuse_uring(1);
-  expect_fallback("io_uring_setup");
+  expect_fallback("io_uring_setup", -EPERM);
   if (uring) {
     pion_aio_test_refuse_uring(2);
-    expect_fallback("io_uring_enter");
+    expect_fallback("io_uring_enter", -EPERM);
+    pion_aio_test_refuse_uring(6);
+    expect_fallback("lacks an operation", -EOPNOTSUPP);
   }
   pion_aio_test_refuse_uring(0);
   /* As a container does it. */
@@ -2900,13 +2997,29 @@ static void test_fallback(int uring) {
       };
       struct sock_fprog prog = {4, f};
       if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) _exit(77);
-      expect_fallback(nr ? "io_uring_enter" : "io_uring_setup");
+      expect_fallback(nr ? "io_uring_enter" : "io_uring_setup", -EPERM);
       _exit(0);
     }
     int st;
     CHECK(waitpid(pid, &st, 0) == pid);
     if (WIFEXITED(st) && WEXITSTATUS(st) == 77) printf("fallback under seccomp skipped: no filter allowed here\n");
     else IS(st, 0);
+  }
+  /* Descriptors left for the ring, but not for the sockets it is tried with. */
+  if (uring) {
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+      int next = dup(0);
+      CHECK(next >= 0 && !close(next));
+      struct rlimit most = {(rlim_t)next + 1, (rlim_t)next + 1};
+      CHECK(!setrlimit(RLIMIT_NOFILE, &most));
+      expect_fallback("no sockets", -EMFILE);
+      _exit(0);
+    }
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid);
+    IS(st, 0);
   }
   printf("fallback ok\n");
 }

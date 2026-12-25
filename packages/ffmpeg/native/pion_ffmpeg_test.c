@@ -13,6 +13,7 @@
 #include <libavutil/avstring.h>
 #include <libavutil/crc.h>
 #include <libavutil/display.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 
@@ -63,6 +64,14 @@ static void sleep_ms(int ms) { sleep_us(ms * 1000); }
 enum { W = 64, H = 48, FPS = 25, FRAMES = 50, RATE = 48000, PER = RATE / FPS };
 
 static char g_dir[256];
+
+// What the leak checker is not to report: `drawtext` of FFmpeg 8.0 loses the picture of each shape it draws, libass
+// 0.17.1 a little for a font it cannot open, and fontconfig some of its configuration. The bridge calls none of them,
+// and a filter that it forgets to free is still found: the graph is libavfilter's.
+const char *__lsan_default_suppressions(void);
+const char *__lsan_default_suppressions(void) {
+    return "leak:FT_Glyph_To_Bitmap\nleak:libass\nleak:libfontconfig\n";
+}
 
 static const char *at(char *buf, const char *name) {
     snprintf(buf, 512, "%s/%s", g_dir, name);
@@ -6868,6 +6877,452 @@ static void test_chinese(void) {
     puts("ok Chinese in pictures");
 }
 
+// A font, so that what is said to be missing can be held against pictures on every system: "Pion Test" has one shape,
+// a square, for a few characters, and nothing at all for the others.
+typedef struct font_bytes {
+    uint8_t b[2048];
+    int n;
+} font_bytes_t;
+
+static void put_be(font_bytes_t *f, int bytes, uint32_t v) {
+    CHECK(f->n + bytes <= (int)sizeof(f->b));
+    while (bytes-- > 0) {
+        f->b[f->n++] = (uint8_t)(v >> (8 * bytes));
+    }
+}
+
+static void put_list(font_bytes_t *f, int bytes, int n, const int32_t *v) {
+    for (int i = 0; i < n; i++) {
+        put_be(f, bytes, (uint32_t)v[i]);
+    }
+}
+#define PUT16(f, ...) put_list(f, 2, (int)(sizeof((int32_t[]){__VA_ARGS__}) / 4), (int32_t[]){__VA_ARGS__})
+#define PUT32(f, ...) put_list(f, 4, (int)(sizeof((int32_t[]){__VA_ARGS__}) / 4), (int32_t[]){__VA_ARGS__})
+
+// The table of characters in each format: shape 1 is the square, 2 a space.
+static void put_characters(font_bytes_t *f, int format) {
+    PUT16(f, 0, 1, 3, format >= 10 ? 10 : 1);
+    PUT32(f, 12);
+    switch (format) {
+    case 4: // A and C by a list that has nothing for B, U+E010 and U+E011 by a difference, which for the latter is none
+        PUT16(f, 4, 56 + 6, 0, 10, 8, 2, 2, 0x20, 0x43, 0xE010, 0xE011, 0xFFFF, 0, 0x20, 0x41, 0xE010, 0xE011, 0xFFFF);
+        PUT16(f, 2 - 0x20, 0, 1 - 0xE010, -0xE011, 1, 0, 8, 0, 0, 0, 1, 0, 1);
+        break;
+    case 6:
+        PUT16(f, 6, 16, 0, 0x41, 3, 1, 0, 1);
+        break;
+    case 10:
+        PUT16(f, 10, 0);
+        PUT32(f, 26, 0, 0x41, 3);
+        PUT16(f, 1, 0, 1);
+        break;
+    case 12:
+        PUT16(f, 12, 0);
+        PUT32(f, 16 + 5 * 12, 0, 5, 0x20, 0x20, 2, 0x41, 0x41, 1, 0x43, 0x43, 1, 0xE010, 0xE010, 1, 0x1F600, 0x1F600, 1);
+        break;
+    default:
+        PUT16(f, 13, 0);
+        PUT32(f, 16 + 3 * 12, 0, 3, 0x41, 0x41, 1, 0x42, 0x43, 0, 0xE010, 0xE011, 1);
+    }
+}
+
+static void write_font(const char *path, int format, int in_collection) {
+    enum { TABLES = 8, SHAPE = 36 };
+    static const char *const TAGS[TABLES] = {"cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name"};
+    font_bytes_t f = {0}, t = {0};
+    int starts[TABLES + 1];
+    for (int i = 0; i < TABLES; i++) {
+        starts[i] = t.n;
+        switch (i) {
+        case 0:
+            put_characters(&t, format);
+            break;
+        case 1:
+            PUT16(&t, 1, 100, 0, 900, 700, 3, 0, 0x0101, 0x0101, 100, 0, 800, 0, 0, 700, 0, -700); // a square
+            put_be(&t, 4, 0);
+            break;
+        case 2:
+            PUT32(&t, 0x10000, 0x10000, 0, 0x5F0F3CF5);
+            PUT16(&t, 3, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 900, 700, 0, 8, 2, 1, 0);
+            break;
+        case 3:
+            PUT32(&t, 0x10000);
+            PUT16(&t, 800, -200, 0, 1000, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0, 3);
+            break;
+        case 4:
+            PUT16(&t, 1000, 0, 1000, 100, 1000, 0);
+            break;
+        case 5:
+            PUT32(&t, 0, 0, SHAPE, SHAPE);
+            break;
+        case 6:
+            PUT32(&t, 0x10000);
+            PUT16(&t, 3, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+            break;
+        default:
+            PUT16(&t, 0, 4, 6 + 4 * 12);
+            for (int id = 1; id <= 6; id += id == 2 ? 2 : id == 4 ? 2 : 1) {
+                PUT16(&t, 3, 1, 0x409, id, id == 2 ? 14 : 18, id == 2 ? 18 : 0);
+            }
+            for (const char *p = "Pion TestRegular"; *p != 0; p++) {
+                put_be(&t, 2, (uint8_t)*p);
+            }
+        }
+        while (t.n % 4 != 0) {
+            put_be(&t, 1, 0);
+        }
+    }
+    starts[TABLES] = t.n;
+    if (in_collection) {
+        PUT32(&f, 0x74746366, 0x10000, 1, 16);
+    }
+    PUT32(&f, 0x10000);
+    PUT16(&f, TABLES, 128, 3, 0);
+    int data = f.n + 16 * TABLES;
+    for (int i = 0; i < TABLES; i++) {
+        for (int k = 0; k < 4; k++) {
+            put_be(&f, 1, (uint8_t)TAGS[i][k]);
+        }
+        PUT32(&f, 0, data + starts[i], starts[i + 1] - starts[i]);
+    }
+    FILE *to = fopen(path, "wb");
+    CHECK(to != NULL && fwrite(f.b, 1, (size_t)f.n, to) == (size_t)f.n && fwrite(t.b, 1, (size_t)t.n, to) == (size_t)t.n && fclose(to) == 0);
+}
+
+// What `text` draws on a black picture, in light pixels, and in `said` what is missing: font, "|", what, ";" for each.
+static const char *g_goes; // a file that is deleted once the filter is open
+
+static int missing_of(const char *text, const char *script, const char *fonts, const char *font, char *said, size_t cap) {
+    static const int64_t cfg[] = {1, 1, 3, PION_FFMPEG_CHECK_TEXT, PION_FFMPEG_KIND_VIDEO, TW, TH, FPS, 1, 0, 0, 0};
+    static uint8_t rgba[TW * TH * 4];
+    char names[4096];
+    int len = snprintf(names, sizeof(names), "%s%cin%c%s%c%s%c%s", text, 0, 0, script, 0, fonts, 0, font) + 1;
+    int64_t f = pion_ffmpeg_filter_open(names, len, cfg), info[9];
+    uint8_t *out = NULL;
+    int light = 0;
+    if (f <= 0) {
+        fprintf(stderr, "%s: ", text);
+        EQ(f, 1);
+    }
+    CHECK(g_goes == NULL || unlink(g_goes) == 0);
+    for (int round = 0; round < 2; round++) { // what is missing on every picture is told once
+        CHECK(pion_ffmpeg_filter_video(f, 0, rgba, sizeof(rgba), TW, TH, 100000 * round) == 1);
+        EQ(pion_ffmpeg_filter_next(f, &out, info), sizeof(rgba));
+        light = 0;
+        for (int i = 0; i < TW * TH; i++) {
+            light += out[i * 4] > 128;
+        }
+        pion_ffmpeg_free(out);
+    }
+    int64_t n = pion_ffmpeg_filter_missing(f, &out);
+    CHECK(n >= 0 && out != NULL);
+    said[0] = 0;
+    for (int64_t i = 0, field = 0; i < n; i += (int64_t)strlen((char *)out + i) + 1, field++) {
+        const char *what = (char *)out + i, *name = strrchr(what, '/');
+        av_strlcat(said, field % 2 == 0 && name != NULL ? name + 1 : what, cap);
+        av_strlcat(said, field % 2 == 0 ? "|" : ";", cap);
+    }
+    pion_ffmpeg_free(out);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+    EQ(pion_ffmpeg_filter_missing(f, &out), PION_FFMPEG_E_BAD_HANDLE);
+    CHECK(out == NULL);
+    return light;
+}
+
+static void expect_said(const char *what, const char *got, const char *want) {
+    if (strcmp(got, want) != 0) {
+        fprintf(stderr, "%s: missing \"%s\", not \"%s\"\n", what, got, want);
+        exit(1);
+    }
+}
+
+#define PRIVATE  "\xEE\x80\x90"     // U+E010, in the font
+#define PRIVATE2 "\xEE\x80\x91"     // U+E011, only with format 13
+#define SMILE    "\xF0\x9F\x98\x80" // U+1F600, only with format 12
+#define NOWHERE  "\xF4\x8A\xAF\x8D" // U+10ABCD, in no font at all
+
+static void test_missing_drawtext(const char *fonts) {
+    static const struct {
+        int format, in_collection;
+        const char *lacks;
+    } FONTS[] = {{4, 0, "B" PRIVATE2 SMILE NOWHERE}, {4, 1, "B" PRIVATE2 SMILE NOWHERE}, {6, 0, "B" PRIVATE PRIVATE2 SMILE NOWHERE},
+                 {10, 0, "B" PRIVATE PRIVATE2 SMILE NOWHERE}, {12, 0, "B" PRIVATE2 NOWHERE}, {13, 0, "BC" SMILE NOWHERE}};
+    static const char *const EACH[] = {"A", "B", "C", PRIVATE, PRIVATE2, SMILE, NOWHERE};
+    char font[1024], graph[4096], said[512], want[512];
+    snprintf(font, sizeof(font), "%s/drawn.ttf", fonts);
+    for (size_t k = 0; k < sizeof(FONTS) / sizeof(FONTS[0]); k++) {
+        const char *lacks = FONTS[k].lacks;
+        write_font(font, FONTS[k].format, FONTS[k].in_collection);
+        for (size_t i = 0; i < sizeof(EACH) / sizeof(EACH[0]); i++) {
+            int has = strstr(lacks, EACH[i]) == NULL;
+            snprintf(graph, sizeof(graph), "drawtext=fontfile=%s:fontsize=100:fontcolor=white:text=%s", quoted(font), EACH[i]);
+            int light = missing_of(graph, font, fonts, font, said, sizeof(said));
+            snprintf(want, sizeof(want), "%s%s%s", has ? "" : "drawn.ttf|c", has ? "" : EACH[i], has ? "" : ";");
+            expect_said(graph, said, want);
+            CHECK(has ? light > 2000 : light == 0);
+        }
+        snprintf(graph, sizeof(graph), "drawtext=fontfile=%s:text=A" NOWHERE "ABC" SMILE PRIVATE2 PRIVATE "BB", quoted(font));
+        missing_of(graph, font, fonts, font, said, sizeof(said));
+        int n = 0;
+        for (const char *p = lacks; *p != 0; p++) {
+            n += (*p & 0xC0) != 0x80;
+        }
+        for (const char *p = said; *p != 0; p++) {
+            n -= (*p & 0xC0) != 0x80;
+        }
+        EQ(n, -(int)strlen("drawn.ttf|c;")); // each once
+    }
+    // Only what is written counts: not the name of a function, nor what shows nothing.
+    write_font(font, 12, 0);
+    static const struct {
+        const char *text, *want;
+    } TEXTS[] = {{"text=A%{frame_num}A\\\\\\\\B", "drawn.ttf|cB;"}, // two backslashes for the graph and two for the filter leave one, which escapes
+                 {"text=A%{pts\\\\:hms}C", ""},
+                 {"text=A%B:expansion=none", "drawn.ttf|c%B;"},
+                 {"text=A%YB:expansion=strftime", "drawn.ttf|cB;"},
+                 {"text=A%%A:expansion=strftime", "drawn.ttf|c%;"},
+                 {"text=A%-d%Ey%%%YB:expansion=strftime", "drawn.ttf|c%B;"},
+                 {"timecode='00\\:00\\:00\\:00':r=25", "drawn.ttf|c0123456789:;"},
+                 {"text=A\\\\\\\\B:timecode='00\\:00\\:00;00':r=30000/1001", "drawn.ttf|c\\B0123456789:;;"}, // it is written as it is then
+                 {"text=A:text_source=side_data_detection_bboxes", "drawn.ttf|u;"},
+                 {"text=A\\\\\\\\%A", "drawn.ttf|c%;"},
+                 {"text=A\n" "\xE2\x80\x8B" "\xEF\xB8\x8F" "C", ""}};
+    for (size_t i = 0; i < sizeof(TEXTS) / sizeof(TEXTS[0]); i++) {
+        snprintf(graph, sizeof(graph), "drawtext=fontfile=%s:%s", quoted(font), TEXTS[i].text);
+        missing_of(graph, font, fonts, font, said, sizeof(said));
+        expect_said(TEXTS[i].text, said, TEXTS[i].want);
+    }
+    char words[512];
+    FILE *f = fopen(at(words, "words.txt"), "wb");
+    CHECK(f != NULL && fputs("AB" NOWHERE, f) >= 0 && fclose(f) == 0);
+    char quoted_words[1024];
+    snprintf(quoted_words, sizeof(quoted_words), "%s", quoted(words));
+    snprintf(graph, sizeof(graph), "drawtext=fontfile=%s:textfile=%s", quoted(font), quoted_words);
+    missing_of(graph, words, fonts, font, said, sizeof(said));
+    expect_said("textfile", said, "drawn.ttf|cB" NOWHERE ";");
+    CHECK(unlink(words) == 0 && unlink(font) == 0);
+}
+
+static void test_missing_subtitles(const char *fonts) {
+    static const struct {
+        const char *text, *font, *lacks;
+    } TEXTS[] = {{"A " PRIVATE "A", "Pion Test", ""},
+                 {"A" NOWHERE "A" PRIVATE NOWHERE, "Pion Test", "Pion Test|c" NOWHERE ";"},
+                 {NOWHERE, "Pion Test", "Pion Test|c" NOWHERE ";"},
+                 {"\xCE\xA9", "Pion Test", "Pion Test|c\xCE\xA9;"}, // from here on only where no other font stands in
+                 {"MMM", "PingFang SC", "PingFang SC|a;"},        // macOS has it, where FreeType cannot open it
+                 {"MMM", "No Such Font", "No Such Font|a;"}};
+    char script[512], font[1024], graph[4096], quoted_script[1024], said[512];
+    snprintf(font, sizeof(font), "%s/read.ttf", fonts);
+    write_font(font, 12, 0);
+    at(script, "missing.srt");
+    snprintf(quoted_script, sizeof(quoted_script), "%s", quoted(script));
+    for (size_t i = 0; i < sizeof(TEXTS) / sizeof(TEXTS[0]); i++) {
+        FILE *f = fopen(script, "wb");
+        CHECK(f != NULL && fprintf(f, "1\n00:00:00,000 --> 00:00:01,000\n%s\n", TEXTS[i].text) > 0 && fclose(f) == 0);
+        snprintf(graph, sizeof(graph), "subtitles=%s:fontsdir=%s:force_style='FontName=%s,FontSize=60'", quoted_script, quoted(fonts), TEXTS[i].font);
+        int light = missing_of(graph, script, fonts, font, said, sizeof(said));
+        if (i >= 3 && light > 0) {
+            expect_said(TEXTS[i].text, said, "");
+            printf("another font stands in for %s\n", TEXTS[i].font);
+        } else {
+            expect_said(TEXTS[i].text, said, TEXTS[i].lacks);
+            CHECK(i == 0 || i == 1 ? light > 1000 : light == 0);
+        }
+    }
+    CHECK(unlink(script) == 0 && unlink(font) == 0);
+}
+
+#if !defined(_WIN32)
+// A font that the system lists and that cannot be opened when a line needs it: nothing of that line is drawn.
+static void test_missing_unreadable(const char *fonts) {
+    char font[1024], gone[512], script[512], quoted_script[1024], conf[512], graph[4096], said[512];
+    uint8_t bytes[4096];
+    const char *was = getenv("FONTCONFIG_FILE");
+    char *keep = was != NULL ? strdup(was) : NULL;
+    snprintf(font, sizeof(font), "%s/read.ttf", fonts);
+    write_font(font, 12, 0);
+    FILE *f = fopen(font, "rb");
+    CHECK(f != NULL);
+    size_t size = fread(bytes, 1, sizeof(bytes), f);
+    CHECK(fclose(f) == 0);
+    for (size_t i = 0; i + 8 < size; i++) { // the same font by the name of "Gone Test"
+        if (memcmp(bytes + i, "P\0i\0o\0n", 7) == 0) {
+            memcpy(bytes + i, "G\0o\0n\0e", 7);
+        }
+    }
+    f = fopen(at(gone, "gone.ttf"), "wb");
+    CHECK(f != NULL && fwrite(bytes, 1, size, f) == size && fclose(f) == 0);
+    f = fopen(at(conf, "fonts.conf"), "wb"); // for fontconfig, where libass has it: these fonts and no others
+    CHECK(f != NULL && fprintf(f, "<fontconfig><dir>%s</dir><cachedir>%s/none</cachedir></fontconfig>\n", g_dir, conf) > 0 && fclose(f) == 0);
+    CHECK(setenv("FONTCONFIG_FILE", conf, 1) == 0);
+    f = fopen(at(script, "gone.srt"), "wb"); // a character that is missing in one font, then a line that needs both
+    CHECK(f != NULL && fputs("1\n00:00:00,000 --> 00:00:01,000\n" NOWHERE "\n\n2\n00:00:00,000 --> 00:00:01,000\nA<font face=\"Gone Test\">A</font>\n", f) >= 0);
+    CHECK(fclose(f) == 0);
+    snprintf(quoted_script, sizeof(quoted_script), "%s", quoted(script));
+    snprintf(graph, sizeof(graph), "subtitles=%s:fontsdir=%s:force_style='FontName=Pion Test,FontSize=60'", quoted_script, quoted(fonts));
+    g_goes = gone;
+    int light = missing_of(graph, script, fonts, font, said, sizeof(said));
+    g_goes = NULL;
+    CHECK(keep != NULL ? setenv("FONTCONFIG_FILE", keep, 1) == 0 : unsetenv("FONTCONFIG_FILE") == 0);
+    free(keep);
+    if (light > 0) {
+        printf("another font stands in for Gone Test\n");
+    } else {
+        expect_said("a font that cannot be opened", said, "Pion Test|c" NOWHERE ";Gone Test|a;");
+    }
+    CHECK(unlink(script) == 0 && unlink(conf) == 0 && unlink(font) == 0);
+}
+#endif
+
+static void rewrite(const char *path, const uint8_t *bytes, size_t n) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(bytes, 1, n, f) == n && fclose(f) == 0);
+}
+
+typedef struct damaged {
+    const char *font, *names;
+    int len;
+    const uint8_t *good;
+    size_t size;
+} damaged_t;
+
+// Once a filter is open its font becomes these `n` bytes (NULL: it is deleted). What it has cannot be told then.
+static void expect_unknown(const damaged_t *d, const uint8_t *bytes, size_t n, const char *why, int at) {
+    static const int64_t cfg[] = {1, 1, 1, PION_FFMPEG_CHECK_TEXT, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
+    uint8_t *out = NULL;
+    rewrite(d->font, d->good, d->size);
+    int64_t f = pion_ffmpeg_filter_open(d->names, d->len, cfg);
+    CHECK(f > 0);
+    if (bytes != NULL) {
+        rewrite(d->font, bytes, n);
+    } else {
+        CHECK(unlink(d->font) == 0);
+    }
+    int64_t size = pion_ffmpeg_filter_missing(f, &out);
+    size_t len = strlen(d->font);
+    if (size != (int64_t)len + 3 || strcmp((char *)out, d->font) != 0 || strcmp((char *)out + len + 1, "u") != 0) {
+        fprintf(stderr, "%s, %d: not unknown but \"%s\"\n", why, at, size > (int64_t)len + 1 ? (char *)out + len + 1 : "");
+        exit(1);
+    }
+    pion_ffmpeg_free(out);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+}
+
+// The table of a font may say anything: it is read when the program asks, so here it is another one by then.
+static void test_missing_damaged(const char *fonts) {
+    static const int FORMATS[] = {4, 6, 10, 12, 13};
+    static const int64_t cfg[] = {1, 1, 1, PION_FFMPEG_CHECK_TEXT, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
+    char font[1024], names[4096];
+    uint8_t bytes[4096], *out = NULL;
+    snprintf(font, sizeof(font), "%s/damaged.ttf", fonts);
+    for (size_t k = 0; k < sizeof(FORMATS) / sizeof(FORMATS[0]); k++) {
+        write_font(font, FORMATS[k], k == 0);
+        FILE *file = fopen(font, "rb");
+        CHECK(file != NULL);
+        size_t size = fread(bytes, 1, sizeof(bytes), file);
+        CHECK(fclose(file) == 0 && size > 400);
+        int len = snprintf(names, sizeof(names), "drawtext=fontfile=%s:text=AB" PRIVATE SMILE "%cin%c%s", quoted(font), 0, 0, font) + 1;
+        int64_t f = pion_ffmpeg_filter_open(names, len, cfg);
+        CHECK(f > 0);
+        for (size_t i = 0; i < 300; i++) {
+            static const uint8_t PUT[] = {0xFF, 0x7F, 0};
+            for (int v = 0; v < 4; v++) {
+                uint8_t was = bytes[i];
+                bytes[i] = v < 3 ? PUT[v] : was;
+                rewrite(font, bytes, v < 3 ? size : i);
+                bytes[i] = was;
+                CHECK(pion_ffmpeg_filter_missing(f, &out) >= 0);
+                pion_ffmpeg_free(out);
+            }
+        }
+        EQ(pion_ffmpeg_filter_close(f), 0);
+        // A table that is not all there: nothing may be concluded from it, least of all that nothing is missing.
+        uint8_t good[sizeof(bytes)];
+        memcpy(good, bytes, sizeof(bytes));
+        const damaged_t d = {font, names, len, good, size};
+        uint8_t *entry = bytes + (k == 0 ? 16 : 0) + 12, *table = bytes + AV_RB32(entry + 8);
+        int whole = (int)AV_RB32(entry + 12) - (FORMATS[k] == 4 || FORMATS[k] == 10 ? 2 : 0); // the rest fills up four bytes
+        CHECK(memcmp(entry, "cmap", 4) == 0 && whole > 20 && whole < 200);
+        for (int n = 0; n < whole; n++) {
+            AV_WB32(entry + 12, n);
+            expect_unknown(&d, bytes, size, "a table cut short", n);
+        }
+        AV_WB32(entry + 12, whole);
+        for (int n = 0; n < (int)(table - bytes) + whole; n++) {
+            expect_unknown(&d, bytes, (size_t)n, "a file cut short", n);
+        }
+        AV_WB32(table + 8, 0);
+        expect_unknown(&d, bytes, size, "characters where the table starts", FORMATS[k]);
+        AV_WB32(table + 8, 12);
+        AV_WB16(table, 4);
+        expect_unknown(&d, bytes, size, "a table of another version", FORMATS[k]);
+        AV_WB16(table, 0);
+        if (k == 0) {
+            AV_WB32(bytes + 8, 0);
+            expect_unknown(&d, bytes, size, "a collection of no fonts", 0);
+        } else if (FORMATS[k] >= 12) {
+            AV_WB32(table + 12 + 16, 0x7F);
+            AV_WB32(table + 12 + 20, 0x7F);
+            expect_unknown(&d, bytes, size, "characters out of order", FORMATS[k]);
+        }
+#if !defined(_WIN32) // where a file that is open, as this one is by FFmpeg, cannot be deleted
+        expect_unknown(&d, NULL, 0, "a file that is gone", 0);
+#endif
+        remove(font); // there still on Windows; whether it is gone shows when its folder is deleted
+    }
+}
+
+// The program puts a log callback of its own in the place of the bridge's: what libass says is not heard any more.
+static void test_missing_unheard(const char *fonts) {
+    static const int64_t cfg[] = {1, 1, 2, PION_FFMPEG_CHECK_TEXT, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
+    char script[512], names[4096], quoted_script[1024];
+    uint8_t *out = NULL;
+    FILE *file = fopen(at(script, "unheard.srt"), "wb");
+    CHECK(file != NULL && fputs("1\n00:00:00,000 --> 00:00:01,000\nA\n", file) >= 0 && fclose(file) == 0);
+    snprintf(quoted_script, sizeof(quoted_script), "%s", quoted(script));
+    int len = snprintf(names, sizeof(names), "subtitles=%s:fontsdir=%s%cin%c%s%c%s", quoted_script, quoted(fonts), 0, 0, script, 0, fonts) + 1;
+    for (int round = 0; round < 2; round++) { // the next one to open is heard again
+        int64_t f = pion_ffmpeg_filter_open(names, len, cfg);
+        CHECK(f > 0);
+        EQ(pion_ffmpeg_filter_missing(f, &out), 0);
+        pion_ffmpeg_free(out);
+        av_log_set_callback(av_log_default_callback);
+        EQ(pion_ffmpeg_filter_missing(f, &out), 3);
+        CHECK(memcmp(out, "\0u", 3) == 0);
+        pion_ffmpeg_free(out);
+        EQ(pion_ffmpeg_filter_close(f), 0);
+    }
+    CHECK(unlink(script) == 0);
+}
+
+// A program that asks which characters are missing hears of them just when the picture lacks them.
+static void test_missing(void) {
+    char fonts[512];
+    static const int64_t plain[] = {1, 1, 0, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
+    uint8_t *out = NULL;
+    int64_t f = graph("null", NAMES("in"), plain);
+    EQ(pion_ffmpeg_filter_missing(f, &out), PION_FFMPEG_E_BAD_ARG); // it did not say that it would ask
+    EQ(pion_ffmpeg_filter_missing(f, NULL), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_filter_close(f), 0);
+    at(fonts, "fontsXXXXXX");
+    CHECK(make_dir(fonts) == 0);
+    int drawtext = avfilter_get_by_name("drawtext") != NULL, subtitles = avfilter_get_by_name("subtitles") != NULL;
+    if (drawtext) {
+        test_missing_drawtext(fonts);
+        test_missing_damaged(fonts);
+    }
+    if (subtitles) {
+        test_missing_subtitles(fonts);
+        test_missing_unheard(fonts);
+#if !defined(_WIN32)
+        test_missing_unreadable(fonts);
+#endif
+    }
+    CHECK(rmdir(fonts) == 0);
+    printf("%s missing characters%s%s\n", drawtext && subtitles ? "ok" : "skipped in part:", drawtext ? "" : ", no drawtext", subtitles ? "" : ", no subtitles");
+}
+
 int main(void) {
 #if defined(_WIN32)
     snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
@@ -6913,6 +7368,7 @@ int main(void) {
     test_filter_files();
     test_filter_listed();
     test_chinese();
+    test_missing();
     test_filter_model();
     test_filter_times();
     test_filter_loops();

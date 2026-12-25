@@ -390,6 +390,8 @@ if [ "$FLAVOR" = full ]; then
   cat "$S/libvpx/LICENSE" "$S/libvpx/PATENTS" >"$P/licenses/libvpx.txt"
 fi
 if [ -n "$TEXT" ]; then
+  # FreeType's licence goes together with version 3 of the LGPL, which adds to the GPL, but not surely with 2.1.
+  cp "$S/ffmpeg/COPYING.LGPLv3" "$S/ffmpeg/COPYING.GPLv3" "$P/licenses/"
   # Some files among them have a notice of their own, which has to go along: what stands before their first directive.
   with_notices() { # library, its licence, files
     l=$1; shift; cat "$S/$l/$1"; shift
@@ -421,6 +423,11 @@ fi
 # Where the source is: with the licences, since a program ships those.
 cp "$HERE/sources.tsv" "$P/licenses/"
 sed "s/@VERSION@/$(row ffmpeg | cut -f 2)/g" "$HERE/SOURCE.txt" >"$P/licenses/SOURCE.txt"
+[ -z "$TEXT" ] || cat >>"$P/licenses/SOURCE.txt" <<'E'
+
+This build contains FreeType and is passed on under version 3 of the GNU Lesser General Public License
+(COPYING.LGPLv3), which adds permissions to the GNU General Public License, version 3 (COPYING.GPLv3).
+E
 {
   echo "target: $TARGET $NAME"
   echo "compiler: $($CC --version | head -1)"

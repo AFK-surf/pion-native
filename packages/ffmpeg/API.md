@@ -11,7 +11,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
 
 - **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
-  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit)
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`NO_CAPTIONS`](#no_captions), [`CAPTIONS_708`](#captions_708), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit)
 
 - **[The FFmpeg build](#the-ffmpeg-build)**
   - Types: [`LogLevel`](#loglevel)
@@ -54,6 +54,10 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Types: [`BitmapSubtitle`](#bitmapsubtitle), [`SubtitleRect`](#subtitlerect), [`SubtitleReader`](#subtitlereader)
   - `SubtitleReader`: [`open`](#subtitlereaderopen), [`open_feed`](#subtitlereaderopen_feed), [`next`](#subtitlereadernext), [`seek`](#subtitlereaderseek), [`close`](#subtitlereaderclose)
   - `Filter`: [`send_subtitle`](#filtersend_subtitle)
+
+- **[Closed captions](#closed-captions)**
+  - Types: [`Captions`](#captions)
+  - Functions: [`read_captions`](#read_captions)
 
 - **[Output while it is made](#output-while-it-is-made)**
   - Types: [`Outlet`](#outlet), [`PieceKind`](#piecekind), [`OutletPiece`](#outletpiece), [`Taken`](#taken), [`OutletWaiting`](#outletwaiting)
@@ -492,6 +496,22 @@ pub let NO_CANVAS : Int = -10016
 ```
 
 Code in `FfmpegError::Other` when nothing in the input says how large the picture is that the places of subtitles belong to: neither they nor a video beside them.
+
+### `NO_CAPTIONS`
+
+```pion
+pub let NO_CAPTIONS : Int = -10017
+```
+
+Code in `FfmpegError::Other`: there are no closed captions, or none in the channel asked for.
+
+### `CAPTIONS_708`
+
+```pion
+pub let CAPTIONS_708 : Int = -10018
+```
+
+Code in `FfmpegError::Other`: there are closed captions, but only in the form of CEA-708, which FFmpeg does not read.
 
 ### `OUTLET_FULL`
 
@@ -2331,6 +2351,43 @@ pub fn Filter::send_subtitle(self : Filter, sub : BitmapSubtitle, input : Int = 
 ```
 
 Gives a subtitle to an input of the graph, whose size has to be `sub.width` and `sub.height` (`video_input`). The graph gets a picture that is transparent but for the subtitle, and at its end one without anything, so that FFmpeg's `overlay` shows it exactly as long as it is on; with `eof_action=pass` the film also ends when it should. Send the next one whenever `receive` says that the graph needs this input, and `end` when there are no more. `false` as with `send`.
+
+## Closed captions
+
+### `Captions`
+
+```pion
+pub struct Captions {
+  /// At least one.
+  pub cues : Array[Cue]
+  /// Which channel they are of: 1 to 4 for CC1 to CC4.
+  pub channel : Int
+  /// Some of it could not be read and was left out, or the file breaks off before its end, as far as FFmpeg can tell.
+  pub damaged : Bool
+}
+```
+
+What `read_captions` gives.
+
+### `read_captions`
+
+```pion
+pub fn read_captions(
+  source : Source,
+  stream : Option[Int] = None,
+  channel : Option[Int] = None,
+) -> Result[Captions, FfmpegError]
+```
+
+The closed captions (CEA-608) inside the pictures of H.264, HEVC, MPEG-2 and what else FFmpeg finds them in, or in a track of their own, as QuickTime has it. The cues are like those of `read_subtitles`, by the clock of the pictures.
+
+Look at `damaged` first: with it there may be captions missing.
+
+`channel` is 1 to 4 as in CC1 to CC4; `None` is the one that says something first. `stream` is a `StreamInfo.index`; `None` is a track of captions, or else the best video. It cannot be cancelled.
+
+`cues` is never empty: it is `NO_CAPTIONS` or `CAPTIONS_708` instead. Damaged places are left out, and only where nothing else is there is it `InvalidData`.
+
+Pictures of H.264 and HEVC are not decoded for this, but for raw streams and AVI, which do not say when a picture is shown. The file is read to its end.
 
 ## Output while it is made
 

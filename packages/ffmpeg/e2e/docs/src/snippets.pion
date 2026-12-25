@@ -283,6 +283,16 @@ pub fn pictures() -> Result[Unit, ffmpeg::FfmpegError] {
   Ok(())
 }
 
+/// Captions within the pictures.
+pub fn captions() -> Result[Unit, ffmpeg::FfmpegError] {
+  let found = ffmpeg::read_captions(ffmpeg::Source::File("show.ts"))? // the channel that says something first
+  let missing = found.damaged // look at this first: some of them may be missing
+  ffmpeg::write_subtitles("show.srt", found.cues)?
+  let spanish = ffmpeg::read_captions(ffmpeg::Source::File("show.ts"), channel=Some(3))? // CC3
+  let _ = (missing, spanish)
+  Ok(())
+}
+
 /// Changing packets.
 pub fn packets() -> Result[Unit, ffmpeg::FfmpegError] {
   // A file that says the wrong colours (here: it is HDR10), without its SEI messages

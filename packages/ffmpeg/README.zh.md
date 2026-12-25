@@ -32,6 +32,7 @@
 | 把字幕或文字画在画面上 | `Filter` 的 `subtitles`、`drawtext` 滤镜 |
 | 把蓝光、DVD 的字幕（它们是图片）画到画面上 | `SubtitleReader`、`Filter::send_subtitle`，完整的程序见 [`examples/burn`](examples/burn/src/main.pion) |
 | 把图片字幕一条一条读出来，得到图片和时间 | `SubtitleReader` |
+| 读出美国电视节目的隐藏字幕（closed captions，藏在画面数据里） | `read_captions` |
 | HDR：转成 SDR，或者保留 | 读：`ReadOptions.hdr`；写：`VideoConfig.transfer` 和 `VideoConfig.light` |
 | 用硬件编码、解码 | `VideoConfig.encoder`（例如 `h264_videotoolbox`）；`ReadOptions.hardware` |
 | 让文件大小接近指定的数 | 两遍编码：`Writer::measure` |
@@ -56,7 +57,6 @@
 
 - 在 macOS 上录摄像头、麦克风和屏幕（在做）
 - 播放：用扬声器放出声音，在屏幕上显示画面（在做）
-- 读出藏在画面数据里的隐藏字幕（在做）
 - 逐个数据包、逐帧的信息（在做）
 - 画面全程留在显卡上：解码、缩放、编码之间不拷回内存
 - 其他数据轨：相机记录的位置和传感器数据（GoPro 的 `gpmd`）、KLV。现在既不能读，也不会复制
@@ -500,7 +500,7 @@ for m in burnt.missing_text()? {
 - **字幕**：`read_subtitles` 给出纯文字；如果有样式，`styled` 里还有带 ASS 代码（斜体、颜色、位置）的同一段文字；写的时候会转成目标格式有的样式。这样读出来再写回去，会丢掉 ASS 脚本里的样式表、字体和注释，以及每行里除一个以外的其他字段：要保留它们，就直接复制那条流。
   - SubRip（`.srt`）和 WebVTT（`.vtt`）用空行表示一条字幕结束，所以写的时候会去掉文字里的空行（SubRip 里，只有空格的行也会去掉）。SubRip 没有办法写出字面上的 `<b>`：再读回来会变成粗体。
   - MP4 同一时间只显示一条：几条重叠时，会合成一条，包含所有文字。文件开始之前就出现的字幕，从文件开头算起；那时已经结束的不会给出。文件里只有字幕时，至少要有一条能显示出文字，否则不会产生文件（`COPY_EMPTY`）。
-  - ASS 的时间精确到 10 毫秒，SubRip 和 WebVTT 精确到 1 毫秒。文字必须是 UTF-8（或者带字节顺序标记的 UTF-16），否则是 `InvalidData`。藏在画面数据里的隐藏字幕（closed captions）不会读。
+  - ASS 的时间精确到 10 毫秒，SubRip 和 WebVTT 精确到 1 毫秒。文字必须是 UTF-8（或者带字节顺序标记的 UTF-16），否则是 `InvalidData`。藏在画面数据里的隐藏字幕（closed captions）用 [`read_captions`](#隐藏字幕read_captions) 读。
 - **ASS 脚本的颜色**：从 FFmpeg 8 开始，如果脚本的 `[Script Info]` 里没有 `YCbCr Matrix: None`，`subtitles` 和 `ass` 会按「有限范围」给文字上色，在 RGBA 画面上也一样：白色变成 235，黑色变成 16。解决办法是在滤镜前面加 `format=yuv444p,`，或者把那一行写进脚本。SRT 文件不受影响。
 - **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。`h264_nvenc` 和 `hevc_nvenc`（8 位和 10 位）在 Tesla T4 上测过。VAAPI 编码还没有在真实设备上试过。
 - **硬件解码**：在 `ReadOptions` 里写 `hardware: ffmpeg::Hardware::Auto`，如果有 VideoToolbox、VAAPI、Direct3D 11 或 CUDA 设备，而且 FFmpeg 能用它解这条流，就交给它，否则用 FFmpeg 自己的解码器；`Reader::uses_hardware` 说明实际用的是哪种。
@@ -734,6 +734,26 @@ match s.next()? {
 - **和 `ffmpeg` 命令比较**：和 `ffmpeg -filter_complex overlay`（7.1）得到的画面相同，最多差 255 级里的 1 级，时间也相同。有三处例外：命令行会在第一张画面上漏掉从 0 秒开始的字幕；字幕正好在某张画面的时刻结束时，命令行可能让它在那张画面上多留一次；不写 `eof_action=pass` 时，命令行会在末尾多加一张画面。
 - **速度**：其他流直接跳过，不解码。在一台繁忙的 8 核 x86_64 Linux 机器上，文件已经在内存里，打开一个 1 GB（400 秒）的 Matroska 文件最多用了 12 毫秒，读完里面全部 134 条字幕用了 0.8 到 1.0 秒：文件要从头到尾读一遍。
 - **做不到的**：得不到文字，那需要另外的文字识别程序。蓝光有时要求只显示图片的一部分（很少见），FFmpeg 不会裁，所以会显示整张。一条 DVB 流里装着好几套字幕时，会一起给出，和 `ffmpeg` 一样。`.idx` 需要旁边有对应的 `.sub`，所以只能用 `File` 打开。`send_subtitle` 只去掉超出画面的部分；`ffmpeg` 会丢掉那一整块图片。
+
+### 隐藏字幕（`read_captions`）
+
+北美的电视节目，以及为电视制作的影片，会把字幕藏在画面数据里（标准叫 CEA-608，放在 H.264、HEVC 或 MPEG-2 的数据包里），所以在流的列表里看不到。`read_captions` 把它读出来，得到的 `cues` 和 `read_subtitles` 给的一样（`channel` 说明它们来自哪个频道），可以写成任何一种字幕文件：
+
+```pion
+let found = ffmpeg::read_captions(ffmpeg::Source::File("show.ts"))? // the channel that says something first
+let missing = found.damaged // look at this first: some of them may be missing
+ffmpeg::write_subtitles("show.srt", found.cues)?
+let spanish = ffmpeg::read_captions(ffmpeg::Source::File("show.ts"), channel=Some(3))? // CC3
+```
+
+- **频道**：`channel` 填 1 到 4，对应 CC1 到 CC4。多数影片只有 CC1；第二种语言常常放在 CC3。不写时，选最先出现文字的那个频道。其他频道的字幕、文字服务和节目信息都会去掉。
+- **没有隐藏字幕时**返回 `Other(NO_CAPTIONS)`；别的频道有、只是你要的那个频道没有，也是它。不会给出空列表。如果只有新一代的 CEA-708，返回 `Other(CAPTIONS_708)`：FFmpeg 读不了这一种。多数带 CEA-708 的影片同时也带着老的 CEA-608，那就能读。
+- **时间**和 `Reader` 读同一个文件时给出的画面时间一致。`ffmpeg` 命令从它能显示的第一张画面算起，所以如果录像是从中间开始的，命令给出的时间会整体早一点点。到片尾还没消失的字幕，在最后一张画面结束时结束；录像的时钟往回跳时还在显示的字幕，也在跳之前的最后一张画面结束时结束。
+- **文件有损坏时**，跳过坏的地方，接着往后读。只有一条都没读出来、而且确实遇到了损坏，才返回 `InvalidData`。读完先看 `damaged`：跳过了坏的地方，或者文件没到结尾就断了，它就是 `true`。不过文件断了不一定认得出来：Matroska 和 MPEG-TS 断了，FFmpeg 不会说；MP4 正好断在两张画面之间时，也不会说。另外，如果只是画面数据里有些字节错了，外面的数据包都正常，也看不出来。
+- **选哪一条流**：不写 `stream` 时，先选只装隐藏字幕的单独一条流（QuickTime 里的 `c608`）；没有这种流，或者它是空的，就选最合适的视频流。Scenarist 字幕文件（`.scc`）也算这种流。`read_subtitles` 读不了它们。如果这种流里两个场都有字幕，FFmpeg 6.1 会把第二场的当成第一场的。
+- **和 `ffmpeg` 命令比较**：影片只有一个频道时，和 `ffmpeg -f lavfi -i "movie=show.ts[out+subcc]" -map 0:s out.srt`（7.1）得到的文字相同，时间相差不超过 1 毫秒，只有两处例外：一是上面说的开头；二是到片尾还没消失的字幕，命令会猜一个结束时间，滚动显示的则会直接漏掉。同一个场里有好几个频道时，命令会把它们混成一段文字。
+- **速度**：H.264 和 HEVC 的画面不用解码。在一台繁忙的 8 核 x86_64 Linux 机器上，文件已经在内存里，读一部 1 GB 的影片（400 秒，1080p），MP4 用了 0.5 到 1.1 秒，MPEG-TS 用了 3.5 秒。其他编码、裸流（`.h264`）和 AVI 要解码画面，解码要多久，它就要多久。
+- **做不到的**：这是一次调用，会把文件读到底，中途不能取消。位置和颜色，只保留 FFmpeg 写进 `styled` 的那些。
 
 ### 一边编码一边拿到数据（`Outlet`、`Writer::open_outlet`）
 

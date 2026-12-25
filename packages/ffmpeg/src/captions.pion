@@ -1,0 +1,55 @@
+///| Closed captions: the subtitles that North American television keeps inside the pictures.
+
+extern "C" fn pion_ffmpeg_captions(path : Ptr, path_len : Int64, data : Ptr, data_len : Int64, stream : Int, channel : Int, about : Ptr, out : Ptr) -> Int64
+
+/// Code in `FfmpegError::Other`: there are no closed captions, or none in the channel asked for.
+pub let NO_CAPTIONS : Int = -10017
+
+/// Code in `FfmpegError::Other`: there are closed captions, but only in the form of CEA-708, which FFmpeg does not read.
+pub let CAPTIONS_708 : Int = -10018
+
+/// What `read_captions` gives.
+pub struct Captions {
+  /// At least one.
+  pub cues : Array[Cue]
+  /// Which channel they are of: 1 to 4 for CC1 to CC4.
+  pub channel : Int
+  /// Some of it could not be read and was left out, or the file breaks off before its end, as far as FFmpeg can tell.
+  pub damaged : Bool
+}
+
+/// The closed captions (CEA-608) inside the pictures of H.264, HEVC, MPEG-2 and what else FFmpeg finds them in, or in a
+/// track of their own, as QuickTime has it. The cues are like those of `read_subtitles`, by the clock of the pictures.
+///
+/// Look at `damaged` first: with it there may be captions missing.
+///
+/// `channel` is 1 to 4 as in CC1 to CC4; `None` is the one that says something first. `stream` is a `StreamInfo.index`;
+/// `None` is a track of captions, or else the best video. It cannot be cancelled.
+///
+/// `cues` is never empty: it is `NO_CAPTIONS` or `CAPTIONS_708` instead. Damaged places are left out, and only where
+/// nothing else is there is it `InvalidData`.
+///
+/// Pictures of H.264 and HEVC are not decoded for this, but for raw streams and AVI, which do not say when a picture is
+/// shown. The file is read to its end.
+pub fn read_captions(
+  source : Source,
+  stream : Option[Int] = None,
+  channel : Option[Int] = None,
+) -> Result[Captions, FfmpegError] {
+  let index = stream.unwrap_or(-1)
+  let which = channel.unwrap_or(0)
+  if (stream is Some(_) && index < 0) || (channel is Some(_) && which < 1) {
+    return Err(FfmpegError::BadArg)
+  }
+  let about = unsafe { ptr_alloc(16L) }
+  let cues = cues_of(
+    source,
+    fn(s : Given, to : Cell) -> Int64 {
+      unsafe { pion_ffmpeg_captions(s.path, s.path_len, s.data, s.len, index, which, about, to.at) }
+    },
+  )
+  let of = unsafe { ptr_read_i64(about, 0L) }
+  let damaged = unsafe { ptr_read_i64(about, 8L) } != 0L
+  unsafe { ptr_free(about) }
+  Ok(Captions::{ cues: cues?, channel: of.to_int(), damaged })
+}

@@ -8248,6 +8248,7 @@ static void test_local_only(void) {
 }
 
 #include "pion_ffmpeg_bsf_test.h"
+#include "pion_ffmpeg_captions_test.h"
 #include "pion_ffmpeg_input_test.h"
 #include "pion_ffmpeg_subs_test.h"
 #include "pion_ffmpeg_outlet_test.h"
@@ -8356,6 +8357,7 @@ static const test_t TESTS[] = {
     {test_speakers, "speakers", 0},
     {test_copy_far_times, "copy far times", ONE_THREAD},
     {test_bsf, "bsf", 0},
+    {test_captions, "captions", ONE_THREAD},
     {test_input, "input", 0},
     {test_marks_table, "marks table", ONE_THREAD},
     {test_marks, "marks", ONE_THREAD},

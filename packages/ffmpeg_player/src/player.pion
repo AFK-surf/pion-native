@@ -264,6 +264,8 @@ struct PlayerCore {
   mut audio_track : Option[Int]
   mut subtitle_track : Option[Int]
   mut audio_track_gen : Int64
+  mut sub_track_gen : Int64
+  mut sub_worker_started : Bool
   mut cues : ImmArray[StoredCue]
 
   // Seek coalescing state
@@ -275,6 +277,7 @@ struct PlayerCore {
 
   // Master clock state
   mut segments : Array[RateSegment]
+  mut audio_drained_to_sys : Bool
   mut sys_base_mono_us : Int64
   mut sys_base_media_us : Int64
   mut sys_running : Bool
@@ -297,6 +300,7 @@ struct PlayerCore {
   mut dropped_frames : Int64
   mut repeated_frames : Int64
   mut preview_frames_queued : Int
+  mut refine_aborted : Int
 
   // Active reader handles so `close()` can interrupt blocked reads immediately
   mut video_reader : Option[ffmpeg::Reader]
@@ -334,36 +338,72 @@ fn PlayerCore::clock_us(
       return target
     }
   }
-  if self.has_audio {
-    match clk {
-      Some(c) => {
-        if self.segments.is_empty() {
-          return self.last_position_us
+  if self.has_audio && !self.audio_drained_to_sys {
+    let audio_done = self.audio_eof && self.audio_q.is_empty() && self.audio_seek_gen == self.seek_gen && match clk {
+      Some(c) => c.position_frames >= c.written_frames
+      None => true
+    }
+    if audio_done {
+      let final_pos = match clk {
+        Some(c) => {
+          if self.segments.is_empty() {
+            self.last_position_us
+          } else {
+            while self.segments.length() >= 2 && c.written_frames >= self.segments[1].start_frame {
+              let _ = self.segments.remove(0)
+            }
+            let seg = self.segments[0]
+            if c.written_frames < seg.start_frame {
+              seg.start_media_us
+            } else {
+              let df = c.written_frames - seg.start_frame
+              let sr = if c.sample_rate > 0 { c.sample_rate.to_int64() } else { self.sample_rate.to_int64() }
+              let whole_s = df / sr
+              let rem_f = df % sr
+              let real_us = whole_s * 1000000L + (rem_f * 1000000L) / sr
+              let media_adv = (real_us.to_double() * seg.rate.to_double()).to_int64()
+              seg.start_media_us + media_adv
+            }
+          }
         }
-        let pos_f = match at_mono_us {
-          Some(t) => c.position_at(t)
-          None => c.position_frames
-        }
-        // Trim superseded segments once playback has passed them.
-        while self.segments.length() >= 2 && pos_f >= self.segments[1].start_frame {
-          let _ = self.segments.remove(0)
-        }
-        let seg = self.segments[0]
-        if pos_f < seg.start_frame {
-          return seg.start_media_us
-        }
-        let df = pos_f - seg.start_frame
-        let sr = if c.sample_rate > 0 { c.sample_rate.to_int64() } else { self.sample_rate.to_int64() }
-        // Split whole seconds + remainder frames to avoid Int64 overflow on long playback.
-        let whole_s = df / sr
-        let rem_f = df % sr
-        let real_us = whole_s * 1000000L + (rem_f * 1000000L) / sr
-        let media_adv = (real_us.to_double() * seg.rate.to_double()).to_int64()
-        let pos = seg.start_media_us + media_adv
-        self.last_position_us = pos
-        return pos
+        None => self.last_position_us
       }
-      None => return self.last_position_us
+      self.audio_drained_to_sys = true
+      self.sys_base_media_us = final_pos
+      self.sys_base_mono_us = now_us
+      self.sys_running = self.user_playing && !self.buffering && !self.ended
+      self.last_position_us = final_pos
+    } else {
+      match clk {
+        Some(c) => {
+          if self.segments.is_empty() {
+            return self.last_position_us
+          }
+          let pos_f = match at_mono_us {
+            Some(t) => c.position_at(t)
+            None => c.position_frames
+          }
+          // Trim superseded segments once playback has passed them.
+          while self.segments.length() >= 2 && pos_f >= self.segments[1].start_frame {
+            let _ = self.segments.remove(0)
+          }
+          let seg = self.segments[0]
+          if pos_f < seg.start_frame {
+            return seg.start_media_us
+          }
+          let df = pos_f - seg.start_frame
+          let sr = if c.sample_rate > 0 { c.sample_rate.to_int64() } else { self.sample_rate.to_int64() }
+          // Split whole seconds + remainder frames to avoid Int64 overflow on long playback.
+          let whole_s = df / sr
+          let rem_f = df % sr
+          let real_us = whole_s * 1000000L + (rem_f * 1000000L) / sr
+          let media_adv = (real_us.to_double() * seg.rate.to_double()).to_int64()
+          let pos = seg.start_media_us + media_adv
+          self.last_position_us = pos
+          return pos
+        }
+        None => return self.last_position_us
+      }
     }
   }
   // No audio track: monotonic system clock.
@@ -382,6 +422,26 @@ fn PlayerCore::clock_us(
   }
 }
 
+/// Whether the video queue has hit its hard capacity (frame cap or byte cap).
+fn PlayerCore::video_q_at_cap(self : PlayerCore) -> Bool {
+  self.video_q.length() >= 64 || (self.video_q.length() >= 2 && self.video_q_bytes >= self.config.max_video_queue_bytes)
+}
+
+/// Whether the video worker should pause reading ahead.
+fn PlayerCore::video_q_enough(self : PlayerCore) -> Bool {
+  if self.video_q_at_cap() {
+    return true
+  }
+  if self.video_q.length() < 8 {
+    return false
+  }
+  let target_us = (self.config.buffer_high_ms.max(150).to_int64() + 150L) * 1000L
+  let first = self.video_q[0]
+  let last = self.video_q[self.video_q.length() - 1]
+  let span_us = last.pts_us + last.duration_us.max(16667L) - first.pts_us
+  span_us >= target_us
+}
+
 /// Estimate currently buffered media duration ahead of playback position (microseconds).
 fn PlayerCore::buffered_us(self : PlayerCore, pos_us : Int64, clk : Option[AudioClock]) -> Int64 {
   let v_buf = if !self.has_video || self.video_eof {
@@ -390,7 +450,12 @@ fn PlayerCore::buffered_us(self : PlayerCore, pos_us : Int64, clk : Option[Audio
     0L
   } else {
     let last = self.video_q[self.video_q.length() - 1]
-    (last.pts_us + last.duration_us.max(16667L) - pos_us).max(0L)
+    let ahead = (last.pts_us + last.duration_us.max(16667L) - pos_us).max(0L)
+    if ahead > 0L && self.video_q_at_cap() {
+      10000000L
+    } else {
+      ahead
+    }
   }
   let a_buf = if !self.has_audio || self.audio_eof {
     10000000L
@@ -425,6 +490,9 @@ fn PlayerCore::update_buffering(
   if self.closed || self.ended || self.failed is Some(_) || !self.user_playing {
     return None
   }
+  if (self.has_video && self.video_seek_gen != self.seek_gen) || (self.has_audio && self.audio_seek_gen != self.seek_gen) {
+    return None
+  }
   let all_eof = (!self.has_video || self.video_eof) && (!self.has_audio || self.audio_eof)
   if all_eof {
     if self.buffering {
@@ -454,9 +522,13 @@ fn PlayerCore::update_buffering(
 }
 
 /// Check if playback has completely finished (both video and audio drained).
-fn PlayerCore::check_ended(self : PlayerCore, clk : Option[AudioClock], now_us : Int64) -> Unit {
+/// Returns `true` when transitioning into `Ended` so the caller can pause the audio sink.
+fn PlayerCore::check_ended(self : PlayerCore, clk : Option[AudioClock], now_us : Int64) -> Bool {
   if self.ended || self.failed is Some(_) || self.closed {
-    return
+    return false
+  }
+  if (self.has_video && self.video_seek_gen != self.seek_gen) || (self.has_audio && self.audio_seek_gen != self.seek_gen) {
+    return false
   }
   let v_done = !self.has_video || (self.video_eof && self.video_q.is_empty())
   let a_done = if !self.has_audio {
@@ -471,9 +543,12 @@ fn PlayerCore::check_ended(self : PlayerCore, clk : Option[AudioClock], now_us :
   }
   if v_done && a_done && self.user_playing {
     self.ended = true
+    self.user_playing = false
     self.buffering = false
     self.freeze_sys_clock(now_us)
+    return true
   }
+  false
 }
 
 /// A local media player. Copies share the same player and may be called from any thread.
@@ -540,9 +615,18 @@ fn open_reader_for(
 }
 
 fn load_subtitles_for(source : PlayerSource, stream_index : Int) -> ImmArray[StoredCue] {
-  match source {
-    File(p) =>
-    match ffmpeg::read_subtitles(ffmpeg::Source::File(p), stream = Some(stream_index)) {
+  let ff_src = match source {
+    File(p) => Some(ffmpeg::Source::File(p))
+    Bytes(b) => {
+      let copy = Bytes::new(b.length())
+      b.blit_to(copy, 0, 0, b.length())
+      Some(ffmpeg::Source::Data(copy))
+    }
+    _ => None
+  }
+  match ff_src {
+    Some(s) =>
+    match ffmpeg::read_subtitles(s, stream = Some(stream_index)) {
       Ok(cs) => {
         let out : Array[StoredCue] = []
         for c in cs {
@@ -552,7 +636,53 @@ fn load_subtitles_for(source : PlayerSource, stream_index : Int) -> ImmArray[Sto
       }
       Err(_) => []
     }
-    _ => []
+    None => []
+  }
+}
+
+/// Background subtitle loader so `Player::open` and `select_subtitles` never block the UI thread.
+fn subtitle_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell) -> Unit {
+  let mut heard = 0L
+  let mut my_gen = 0L
+  while true {
+    let (closed, work) = core.with_lock(fn(c) {
+      if c.closed {
+        return (true, None)
+      }
+      if c.sub_track_gen != my_gen {
+        (false, Some((c.sub_track_gen, c.subtitle_track, c.source)))
+      } else {
+        (false, None)
+      }
+    })
+    if closed {
+      break
+    }
+    match work {
+      Some((gen, Some(idx), src)) => {
+        my_gen = gen
+        let cues = load_subtitles_for(src, idx)
+        core.with_lock(fn(c) {
+          if !c.closed && c.sub_track_gen == gen {
+            c.cues = cues
+          }
+        })
+      }
+      Some((gen, None, _)) => {
+        my_gen = gen
+        core.with_lock(fn(c) {
+          if !c.closed && c.sub_track_gen == gen {
+            c.cues = []
+          }
+        })
+      }
+      None => {
+        match bell.wait(heard, Some(50L)) {
+          Some(n) => heard = n
+          None => break
+        }
+      }
+    }
   }
 }
 
@@ -596,13 +726,14 @@ fn i16_bytes_to_f32_bytes(pcm : Bytes) -> Bytes {
   out
 }
 
-/// Write an entire f32 PCM buffer to `sink`, checking `closed` / `seek_gen` so we never hang.
+/// Write an entire f32 PCM buffer to `sink`, checking `closed` / `seek_gen` / `audio_track_gen` so we never hang.
 fn write_pcm_all(
   core : Mutex[PlayerCore],
   sink : AudioSink,
   pcm : Bytes,
   channels : Int,
   expected_seek_gen : Int64,
+  expected_track_gen : Int64 = -1L,
 ) -> Bool {
   let frame_bytes = channels * 4
   if frame_bytes <= 0 || pcm.length() == 0 {
@@ -611,7 +742,10 @@ fn write_pcm_all(
   let mut off = 0
   while off < pcm.length() {
     let abort = core.with_lock(fn(c) {
-      c.closed || c.seek_gen != expected_seek_gen || c.failed is Some(_)
+      c.closed ||
+      c.seek_gen != expected_seek_gen ||
+      (expected_track_gen >= 0L && c.audio_track_gen != expected_track_gen) ||
+      c.failed is Some(_)
     })
     if abort {
       return false
@@ -638,13 +772,13 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
   let mut heard = 0L
   let mut my_seek_gen = 0L
   while true {
-    let (closed, failed, want_seek, q_len, video_eof) = core.with_lock(fn(c) {
+    let (closed, failed, want_seek, q_enough, video_eof) = core.with_lock(fn(c) {
       let ws = if c.seek_gen != my_seek_gen {
         Some((c.seek_gen, c.pending_seek_us.unwrap_or(0L)))
       } else {
         None
       }
-      (c.closed, c.failed is Some(_), ws, c.video_q.length(), c.video_eof)
+      (c.closed, c.failed is Some(_), ws, c.video_q_enough(), c.video_eof)
     })
     if closed || failed {
       break
@@ -680,7 +814,16 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
                 let mut prev_f : Option[QueuedVideo] = None
                 let mut aborted = false
                 while true {
-                  let check_abort = core.with_lock(fn(c) { c.closed || c.seek_gen != gen })
+                  let check_abort = core.with_lock(fn(c) {
+                    if c.closed || c.seek_gen != gen {
+                      if !c.closed {
+                        c.refine_aborted = c.refine_aborted + 1
+                      }
+                      true
+                    } else {
+                      false
+                    }
+                  })
                   if check_abort {
                     aborted = true
                     break
@@ -773,7 +916,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
       continue
     }
 
-    if video_eof || q_len >= 8 {
+    if video_eof || q_enough {
       match bell.wait(heard, Some(50L)) {
         Some(n) => heard = n
         None => break
@@ -922,6 +1065,8 @@ fn audio_worker_loop(
                 start_media_us: target_us,
                 rate: my_rate,
               })
+              c.audio_written_any = false
+              c.audio_drained_to_sys = false
               c.audio_seek_gen = gen
               c.audio_eof = false
             }
@@ -945,7 +1090,7 @@ fn audio_worker_loop(
         while true {
           match f.receive() {
             Ok(ffmpeg::Filtered::Out(ffmpeg::Frame::Audio(af))) => {
-              if !write_pcm_all(core, sink, af.pcm, channels, my_seek_gen) {
+              if !write_pcm_all(core, sink, af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen) {
                 break
               }
             }
@@ -1001,7 +1146,7 @@ fn audio_worker_loop(
               while true {
                 match f.receive() {
                   Ok(ffmpeg::Filtered::Out(ffmpeg::Frame::Audio(out_af))) => {
-                    if !write_pcm_all(core, sink, out_af.pcm, channels, my_seek_gen) {
+                    if !write_pcm_all(core, sink, out_af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen) {
                       break
                     }
                   }
@@ -1011,7 +1156,7 @@ fn audio_worker_loop(
             }
           }
           None => {
-            let _ = write_pcm_all(core, sink, af.pcm, channels, my_seek_gen)
+            let _ = write_pcm_all(core, sink, af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen)
           }
         }
       }
@@ -1023,7 +1168,7 @@ fn audio_worker_loop(
           while true {
             match f.receive() {
               Ok(ffmpeg::Filtered::Out(ffmpeg::Frame::Audio(out_af))) => {
-                if !write_pcm_all(core, sink, out_af.pcm, channels, my_seek_gen) {
+                if !write_pcm_all(core, sink, out_af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen) {
                   break
                 }
               }
@@ -1070,7 +1215,7 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
         None
       }
       let audio_low = c.has_audio && !c.audio_eof && c.audio_q_us < 300000L
-      let v_room = c.video_q.length() < 8 || (audio_low && c.video_q_bytes < c.config.max_video_queue_bytes)
+      let v_room = !c.video_q_enough() || (audio_low && c.video_q_bytes < c.config.max_video_queue_bytes)
       let a_room = c.audio_q_us < 1000000L
       let cr = (c.has_video && !c.video_eof && v_room) || (c.has_audio && !c.audio_eof && a_room)
       let be = (!c.has_video || c.video_eof) && (!c.has_audio || c.audio_eof)
@@ -1195,7 +1340,7 @@ fn combined_stream_worker(
         None
       }
       let audio_low = c.has_audio && !c.audio_eof && c.audio_q_us < 300000L
-      let v_room = c.video_q.length() < 8 || (audio_low && c.video_q_bytes < c.config.max_video_queue_bytes)
+      let v_room = !c.video_q_enough() || (audio_low && c.video_q_bytes < c.config.max_video_queue_bytes)
       let a_room = c.audio_q_us < 1000000L
       let cr = (c.has_video && !c.video_eof && v_room) || (c.has_audio && !c.audio_eof && a_room)
       let be = (!c.has_video || c.video_eof) && (!c.has_audio || c.audio_eof)
@@ -1292,6 +1437,7 @@ fn audio_pump_worker(
 ) -> Unit {
   let mut heard = 0L
   let mut my_seek_gen = 0L
+  let my_track_gen = -1L
   let mut my_rate = 1.0f
   let mut atempo : Option[ffmpeg::Filter] = None
   let mut need_segment = true
@@ -1344,6 +1490,8 @@ fn audio_pump_worker(
             start_media_us: target_us,
             rate: my_rate,
           })
+          c.audio_written_any = false
+          c.audio_drained_to_sys = false
           c.audio_seek_gen = gen
         }
       })
@@ -1355,7 +1503,7 @@ fn audio_pump_worker(
         while true {
           match f.receive() {
             Ok(ffmpeg::Filtered::Out(ffmpeg::Frame::Audio(af))) => {
-              if !write_pcm_all(core, sink, af.pcm, channels, my_seek_gen) {
+              if !write_pcm_all(core, sink, af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen) {
                 break
               }
             }
@@ -1404,7 +1552,7 @@ fn audio_pump_worker(
               while true {
                 match f.receive() {
                   Ok(ffmpeg::Filtered::Out(ffmpeg::Frame::Audio(out_af))) => {
-                    if !write_pcm_all(core, sink, out_af.pcm, channels, my_seek_gen) {
+                    if !write_pcm_all(core, sink, out_af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen) {
                       break
                     }
                   }
@@ -1414,7 +1562,7 @@ fn audio_pump_worker(
             }
           }
           None => {
-            let _ = write_pcm_all(core, sink, af.pcm, channels, my_seek_gen)
+            let _ = write_pcm_all(core, sink, af.pcm, channels, my_seek_gen, expected_track_gen = my_track_gen)
           }
         }
       }
@@ -1557,7 +1705,7 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
     None
   }
 
-  // Load default text subtitle track if present.
+  // Identify default text subtitle track if present; load cues asynchronously so open() never blocks.
   let mut sub_track : Option[Int] = None
   for st in info.streams {
     if st.kind is ffmpeg::StreamKind::Subtitle && st.is_default {
@@ -1565,10 +1713,7 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
       break
     }
   }
-  let cues = match sub_track {
-    Some(idx) => load_subtitles_for(source, idx)
-    None => []
-  }
+  let has_sub_init = sub_track is Some(_)
 
   let t0 = sink.now_us()
   let core = Mutex::new(PlayerCore::{
@@ -1590,13 +1735,16 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
     audio_track: info.audio,
     subtitle_track: sub_track,
     audio_track_gen: 0L,
-    cues: cues,
+    sub_track_gen: if has_sub_init { 1L } else { 0L },
+    sub_worker_started: has_sub_init,
+    cues: [],
     seek_gen: 0L,
     pending_seek_us: None,
     video_seek_gen: 0L,
     audio_seek_gen: 0L,
     video_need_show: true,
     segments: [],
+    audio_drained_to_sys: false,
     sys_base_mono_us: t0,
     sys_base_media_us: 0L,
     sys_running: false,
@@ -1615,6 +1763,7 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
+    refine_aborted: 0,
     video_reader: v_reader,
     audio_reader: a_reader,
   })
@@ -1644,6 +1793,14 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
       let _ = bell.close()
       sink.close_nonblocking()
       return Err(PlayerError::Audio("failed to spawn audio thread: \{ec}"))
+    }
+  }
+
+  if has_sub_init {
+    let c2 = core
+    let b2 = bell
+    if spawn_worker(fn() -> Unit { subtitle_worker_loop(c2, b2) }) is Err(_) {
+      core.with_lock(fn(c) { c.sub_worker_started = false })
     }
   }
 
@@ -1736,6 +1893,8 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
     audio_track: info.audio,
     subtitle_track: None,
     audio_track_gen: 0L,
+    sub_track_gen: 0L,
+    sub_worker_started: false,
     cues: [],
     seek_gen: 0L,
     pending_seek_us: None,
@@ -1743,6 +1902,7 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
     audio_seek_gen: 0L,
     video_need_show: true,
     segments: [],
+    audio_drained_to_sys: false,
     sys_base_mono_us: t0,
     sys_base_media_us: 0L,
     sys_running: false,
@@ -1761,6 +1921,7 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
+    refine_aborted: 0,
     video_reader: Some(r),
     audio_reader: None,
   })
@@ -1823,6 +1984,8 @@ pub fn Player::open_stream(
     audio_track: None,
     subtitle_track: None,
     audio_track_gen: 0L,
+    sub_track_gen: 0L,
+    sub_worker_started: false,
     cues: [],
     seek_gen: 0L,
     pending_seek_us: None,
@@ -1830,6 +1993,7 @@ pub fn Player::open_stream(
     audio_seek_gen: 0L,
     video_need_show: true,
     segments: [],
+    audio_drained_to_sys: false,
     sys_base_mono_us: t0,
     sys_base_media_us: 0L,
     sys_running: false,
@@ -1848,6 +2012,7 @@ pub fn Player::open_stream(
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
+    refine_aborted: 0,
     video_reader: None,
     audio_reader: None,
   })
@@ -1920,22 +2085,36 @@ pub fn Player::pause(self : Player) -> Result[Unit, PlayerError] {
 pub fn Player::seek(self : Player, pos_us : Int64) -> Result[Unit, PlayerError] {
   let target = pos_us.max(0L)
   let now = self.sink.now_us()
-  let res = self.core.with_lock(fn(c) {
+  let (res, unpause_sink) = self.core.with_lock(fn(c) {
     if c.closed {
-      return Err(PlayerError::Closed)
+      return (Err(PlayerError::Closed), false)
     }
     c.seek_gen = c.seek_gen + 1L
     c.pending_seek_us = Some(target)
     c.ended = false
     c.buffering = false
+    c.video_eof = !c.has_video
+    c.audio_eof = !c.has_audio
     c.video_q.clear()
     c.video_q_bytes = 0L
+    c.audio_q.clear()
+    c.audio_q_us = 0L
+    c.audio_drained_to_sys = false
     c.video_need_show = true
     c.sys_base_media_us = target
     c.sys_base_mono_us = now
     c.last_position_us = target
-    Ok(())
+    if c.user_playing {
+      c.resume_sys_clock(now)
+      (Ok(()), true)
+    } else {
+      c.sys_running = false
+      (Ok(()), false)
+    }
   })
+  if unpause_sink {
+    let _ = self.sink.set_paused(false)
+  }
   if res is Ok(()) {
     let _ = self.bell.ring()
   }
@@ -1996,6 +2175,8 @@ pub fn Player::select_audio(self : Player, stream_index : Int) -> Result[Unit, P
     }
     c.audio_track = Some(stream_index)
     c.audio_track_gen = c.audio_track_gen + 1L
+    c.audio_drained_to_sys = false
+    c.audio_eof = false
     Ok(())
   })
   if res is Ok(()) {
@@ -2005,28 +2186,37 @@ pub fn Player::select_audio(self : Player, stream_index : Int) -> Result[Unit, P
 }
 
 /// Select a subtitle stream by its `StreamInfo.index` (or `None` to hide subtitles).
+/// Loads cues asynchronously on a background worker so this call never blocks.
 pub fn Player::select_subtitles(self : Player, stream_index : Option[Int]) -> Result[Unit, PlayerError] {
-  let (closed, src) = self.core.with_lock(fn(c) { (c.closed, c.source) })
-  if closed {
-    return Err(PlayerError::Closed)
-  }
-  let cues = match stream_index {
-    Some(idx) => {
-      if idx < 0 {
-        return Err(PlayerError::BadArg)
-      }
-      load_subtitles_for(src, idx)
+  if let Some(idx) = stream_index {
+    if idx < 0 {
+      return Err(PlayerError::BadArg)
     }
-    None => []
   }
-  self.core.with_lock(fn(c) {
+  let (res, need_spawn) = self.core.with_lock(fn(c) {
     if c.closed {
-      return Err(PlayerError::Closed)
+      return (Err(PlayerError::Closed), false)
     }
     c.subtitle_track = stream_index
-    c.cues = cues
-    Ok(())
+    c.sub_track_gen = c.sub_track_gen + 1L
+    c.cues = []
+    let do_spawn = stream_index is Some(_) && !c.sub_worker_started
+    if do_spawn {
+      c.sub_worker_started = true
+    }
+    (Ok(()), do_spawn)
   })
+  if need_spawn {
+    let c2 = self.core
+    let b2 = self.bell
+    if spawn_worker(fn() -> Unit { subtitle_worker_loop(c2, b2) }) is Err(_) {
+      self.core.with_lock(fn(c) { c.sub_worker_started = false })
+    }
+  }
+  if res is Ok(()) {
+    let _ = self.bell.ring()
+  }
+  res
 }
 
 /// Poll for the picture to display now (or at `at_mono_us`, e.g. the next vsync).
@@ -2042,28 +2232,45 @@ pub fn Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> Pict
     if c.closed || !c.has_video {
       return (0, None, false, None)
     }
-    let pos_us = c.clock_us(clk, now, at_mono_us)
-    let pause_chg = c.update_buffering(pos_us, clk, now)
-    c.check_ended(clk, now)
-
-    if c.video_q.is_empty() {
-      if !c.shown_any {
-        return (0, None, false, pause_chg)
-      }
-      if c.user_playing && !c.buffering && !c.ended {
-        c.repeated_frames = c.repeated_frames + 1L
-      }
-      return (1, None, false, pause_chg)
-    }
-
-    // Drop stale frames from an earlier seek generation.
+    // Drop stale frames from an earlier seek generation first so buffering/EOF checks stay accurate.
     while !c.video_q.is_empty() && c.video_q[0].seek_gen != c.seek_gen {
       let old = c.video_q.remove(0)
       c.video_q_bytes = (c.video_q_bytes - old.rgba.length().to_int64()).max(0L)
       ring = true
     }
+
+    let pos_us = c.clock_us(clk, now, at_mono_us)
+
+    // Drop frames already superseded by a newer frame whose time has arrived BEFORE checking
+    // buffering, so an occupied queue of overdue frames can never deadlock `Buffering`.
+    if c.user_playing && !c.ended && c.shown_any && !c.video_need_show {
+      while c.video_q.length() >= 2 && c.video_q[1].pts_us <= pos_us {
+        let dropped = c.video_q.remove(0)
+        c.video_q_bytes = (c.video_q_bytes - dropped.rgba.length().to_int64()).max(0L)
+        c.dropped_frames = c.dropped_frames + 1L
+        ring = true
+      }
+      if c.buffering && !c.video_q.is_empty() && c.video_q[0].pts_us + c.video_q[0].duration_us.max(16667L) <= pos_us {
+        let dropped = c.video_q.remove(0)
+        c.video_q_bytes = (c.video_q_bytes - dropped.rgba.length().to_int64()).max(0L)
+        c.dropped_frames = c.dropped_frames + 1L
+        ring = true
+      }
+    }
+
+    let mut pause_chg = c.update_buffering(pos_us, clk, now)
+    if c.check_ended(clk, now) {
+      pause_chg = Some(true)
+    }
+
     if c.video_q.is_empty() {
-      return (if c.shown_any { 1 } else { 0 }, None, ring, pause_chg)
+      if !c.shown_any {
+        return (0, None, ring, pause_chg)
+      }
+      if c.user_playing && !c.buffering && !c.ended {
+        c.repeated_frames = c.repeated_frames + 1L
+      }
+      return (1, None, ring, pause_chg)
     }
 
     // Immediately show first frame or newly landed seek / preview frame.
@@ -2078,14 +2285,6 @@ pub fn Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> Pict
 
     if !c.user_playing || c.buffering || c.ended {
       return (1, None, ring, pause_chg)
-    }
-
-    // Drop frames that are already superseded by a newer frame whose time has arrived.
-    while c.video_q.length() >= 2 && c.video_q[1].pts_us <= pos_us {
-      let dropped = c.video_q.remove(0)
-      c.video_q_bytes = (c.video_q_bytes - dropped.rgba.length().to_int64()).max(0L)
-      c.dropped_frames = c.dropped_frames + 1L
-      ring = true
     }
 
     if c.video_q[0].pts_us <= pos_us {
@@ -2146,10 +2345,32 @@ pub fn Player::state(self : Player) -> PlayerState {
     Some(c) => c.no_device
     None => true
   }
-  let (st, pause_chg) = self.core.with_lock(fn(c) {
+  let (st, pause_chg, should_ring) = self.core.with_lock(fn(c) {
+    let mut ring = false
+    while !c.video_q.is_empty() && c.video_q[0].seek_gen != c.seek_gen {
+      let old = c.video_q.remove(0)
+      c.video_q_bytes = (c.video_q_bytes - old.rgba.length().to_int64()).max(0L)
+      ring = true
+    }
     let pos = c.clock_us(clk, now, None)
-    let p_chg = c.update_buffering(pos, clk, now)
-    c.check_ended(clk, now)
+    if c.buffering && c.user_playing && !c.ended && c.shown_any && !c.video_need_show {
+      while c.video_q.length() >= 2 && c.video_q[1].pts_us <= pos {
+        let dropped = c.video_q.remove(0)
+        c.video_q_bytes = (c.video_q_bytes - dropped.rgba.length().to_int64()).max(0L)
+        c.dropped_frames = c.dropped_frames + 1L
+        ring = true
+      }
+      if !c.video_q.is_empty() && c.video_q[0].pts_us + c.video_q[0].duration_us.max(16667L) <= pos {
+        let dropped = c.video_q.remove(0)
+        c.video_q_bytes = (c.video_q_bytes - dropped.rgba.length().to_int64()).max(0L)
+        c.dropped_frames = c.dropped_frames + 1L
+        ring = true
+      }
+    }
+    let mut p_chg = c.update_buffering(pos, clk, now)
+    if c.check_ended(clk, now) {
+      p_chg = Some(true)
+    }
     let status = if c.failed is Some(_) {
       PlaybackStatus::Failed
     } else if c.ended {
@@ -2177,10 +2398,14 @@ pub fn Player::state(self : Player) -> PlayerState {
         error: c.failed,
       },
       p_chg,
+      ring,
     )
   })
   if let Some(p) = pause_chg {
     let _ = self.sink.set_paused(p)
+  }
+  if should_ring {
+    let _ = self.bell.ring()
   }
   st
 }

@@ -1122,6 +1122,16 @@ for (const by of ['browser', 'ffmpeg']) {
   });
 }
 
+test('playing waits for a first picture that begins seconds after the sound', async () => {
+  const at = (name) => join(dir, name);
+  await ffmpeg('-t', '4', '-i', at('beeps.wav'), '-itsoffset', '2.48', '-i', at('order.mp4'), '-map', '0:a', '-map', '1:v', '-c:v', 'copy', '-c:a', 'aac', at('later.mp4'));
+  for (const by of ['decoder', 'ffmpeg']) {
+    const r = await seen('later.mp4', {}, 1, by);
+    assert.deepEqual([r.frames[0], r.played[0]], [0, [0, 0]], by);
+    for (const [i, number] of r.played) assert.equal(number, Math.max(0, i - 62), `${by}: frame ${i}`);
+  }
+});
+
 test('the first picture is shown in containers that begin with the sound, and where the first ones are damaged', async () => {
   const at = (name) => join(dir, name);
   const source = [...SOURCE.slice(0, 4), '-itsoffset', '-0.3', ...SOURCE.slice(4), '-t', '2'];

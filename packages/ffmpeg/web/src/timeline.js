@@ -1,19 +1,19 @@
 // When each decoded picture is shown, for those that never go through FFmpeg's filters: what a job (push_video and
 // show_before in native/pion_ffmpeg_web.c) and the `fps` filter do with their times, and only that.
 
-import { fadedTo, frameStartUs } from './edit.js';
+import { fadedTo, framesUntil } from './edit.js';
 
 const sped = (us, speed) => Math.round((us * 1e6) / Math.round(speed * 1e6));
 
 /** `(part, us)`: the frame of the edited video that a picture of the part with that index begins in, at `us` of its file. */
-export function framesOf(parts, { fpsNum, fpsDen }) {
+export function framesOf(parts, size) {
   let atUs = 0;
   const begins = parts.map(({ startUs, endUs, speed }) => {
     const at = atUs;
     atUs += sped(endUs - startUs, speed);
     return at;
   });
-  return (part, us) => Math.round(((begins[part] + sped(us - parts[part].startUs, parts[part].speed)) * fpsNum) / (1e6 * fpsDen));
+  return (part, us) => framesUntil(size, begins[part] + sped(us - parts[part].startUs, parts[part].speed));
 }
 
 /**
@@ -34,7 +34,7 @@ export class Timeline {
   }
 
   numberAt(us) {
-    return this.fromNumber + Math.round((us * this.size.fpsNum) / (1e6 * this.size.fpsDen));
+    return this.fromNumber + framesUntil(this.size, us);
   }
 
   push(picture) {

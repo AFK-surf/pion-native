@@ -241,8 +241,13 @@ function eachPart(edit, f) {
   return edit.parts.map((part) => f(part, at, (at += partLengthUs(part))));
 }
 
+// Where a file has twice as many pictures as the result, every other one begins right in the middle between two frames, but
+// for what its time was rounded by: up to half a millisecond in Matroska. All of them are taken for later than they are by
+// more than that, so that they go the same way, and the same number of pictures is left out each time.
+const LATER_US = 600;
+
 /** The frames before `us` in the edited video, of which a picture there is the next one: the `fps` filter rounds. */
-export const framesUntil = ({ fpsNum, fpsDen }, us) => Math.round((us * fpsNum) / (1e6 * fpsDen));
+export const framesUntil = ({ fpsNum, fpsDen }, us) => Math.round(((us + LATER_US) * fpsNum) / (1e6 * fpsDen));
 
 /**
  * The frame of an export that is on screen `atUs`: its `number`, the `part` it is from and which moment of the
@@ -251,7 +256,7 @@ export const framesUntil = ({ fpsNum, fpsDen }, us) => Math.round((us * fpsNum) 
 export function shownAt(edit, size, atUs) {
   const last = Math.max(0, framesUntil(size, lengthUs(edit)) - 1);
   const number = Math.min(last, frameNumberAt(size, atUs));
-  const until = Math.ceil(((number + 0.5) * 1e6 * size.fpsDen) / size.fpsNum) - 1;
+  const until = Math.ceil(((number + 0.5) * 1e6 * size.fpsDen) / size.fpsNum) - 1 - LATER_US;
   const parts = eachPart(edit, (part, fromUs) => ({ part, fromUs }));
   const { part, fromUs } = parts.findLast((p) => p.fromUs <= until);
   // The latest that is no later than `until` once it has the speed of the part.
@@ -313,7 +318,7 @@ function partVideoFilters(stream, edit, part, size, scaler) {
   return edit.canvas === null ? { videoFilters: `${shape},${colours}` } : { videoFilters: shape, colourFilters: colours };
 }
 
-// Joined pictures all become BT.709; the bridge changes the matrix (see colour_video). FFmpeg's numbers of the primaries
+// Joined pictures all become BT.709; the bridge changes them (see colour_video). FFmpeg's numbers of the primaries
 // that are changed for that: those of BT.601's America (6) count as BT.709's, as in browsers.
 export const OTHER_PRIMARIES = [5, 9, 11, 12];
 
@@ -361,7 +366,6 @@ export function shapeFilters(stream, edit, part, size, scaler = 'bicubic') {
   f.push(`scale=${inner.width}:${inner.height}:flags=${scaler}:out_range=tv`);
   // By itself, since it takes less time once it is smaller.
   if (stream.hdr) f.push(`scale=out_primaries=bt709:out_transfer=bt709${joined ? ':out_color_matrix=bt709' : ''}`);
-  else if (joined && OTHER_PRIMARIES.includes(stream.primaries)) f.push('scale=out_primaries=bt709:out_color_matrix=bt709');
   f.push('setsar=1', 'format=yuv420p');
   if (isBlack) f.push('lutyuv=y=16:u=128:v=128');
   if (hasBars) f.push(`pad=${scale.width}:${scale.height}:${left}:${top}:black`);
@@ -409,7 +413,7 @@ export const fading = (edit) => [edit, ...edit.parts].some(({ fadeInUs, fadeOutU
  */
 export function videoFilters(edit, size, { still = null, fromNumber = 0 } = {}) {
   const { fpsNum, fpsDen } = size;
-  const f = [still === null ? `fps=fps=${fpsNum}/${fpsDen}:start_time=0` : `setpts=PTS+${n(frameStartUs(size, still) / 1e6)}/TB`];
+  const f = [still === null ? `setpts=PTS+${LATER_US},fps=fps=${fpsNum}/${fpsDen}:start_time=0` : `setpts=PTS+${n(frameStartUs(size, still) / 1e6)}/TB`];
   if (fromNumber > 0) f.push(`setpts=PTS+${fromNumber}`);
   const seconds = (number) => n(((number - 0.5) * fpsDen) / fpsNum);
   // The clock of an export goes in frames, and `fade` takes its times by that. A still has a finer one.

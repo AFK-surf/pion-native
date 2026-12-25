@@ -24,7 +24,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback zstd win_ops gpu sysproxy ffmpeg"
+ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback audio_out zstd win_ops gpu sysproxy ffmpeg"
 PKGS=${*:-$ALL_PKGS}
 
 trap 'wait; rm -rf "$WORK"' EXIT
@@ -201,6 +201,7 @@ libs_for() {
     netwatch) echo "$(on_darwin -lresolv "") -lpthread" ;;
     sysproxy) on_darwin "-framework CFNetwork -framework CoreFoundation" -ldl ;;
     audio_loopback) echo "$(on_darwin "-framework CoreAudio -framework CoreFoundation -lobjc" -ldl) -lm -lpthread" ;;
+    audio_out) echo "$(on_darwin "-framework AudioToolbox -framework CoreAudio -framework CoreFoundation" -ldl) -lm -lpthread" ;;
     gpu) echo "$GPU_FLAGS -lpthread" ;;
     *) echo "-lpthread" ;;
   esac
@@ -210,6 +211,7 @@ libs_for() {
 defs_for() {
   case "$1" in
     aio) echo "-DPION_AIO_TESTING" ;;
+    audio_out) echo "-DPION_AUDIO_OUT_TESTING" ;;
     ffmpeg) echo "-DPION_FFMPEG_TESTING" ;;
     fs_ops) echo "-DPION_FS_OPS_TESTING" ;;
     gpu) echo "-DPION_GPU_TESTING" ;;

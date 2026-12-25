@@ -1,5 +1,5 @@
 [workspace]
-members = ["packages/sqlite", "packages/udp", "packages/tcp", "packages/aio", "packages/netwatch", "packages/fs_ops", "packages/opus", "packages/keyring", "packages/audio_loopback", "packages/zstd", "packages/win_ops", "packages/gpu", "packages/seep_runtime", "packages/seep_blind_host", "packages/sysproxy", "packages/seep_fs_host", "packages/seep_p2p", "packages/seep_node"]
+members = ["packages/sqlite", "packages/udp", "packages/tcp", "packages/aio", "packages/netwatch", "packages/fs_ops", "packages/opus", "packages/keyring", "packages/audio_loopback", "packages/audio_out", "packages/zstd", "packages/win_ops", "packages/gpu", "packages/seep_runtime", "packages/seep_blind_host", "packages/sysproxy", "packages/seep_fs_host", "packages/seep_p2p", "packages/seep_node"]
 
 [native]
 allow_deps = ["crypto_accel"]

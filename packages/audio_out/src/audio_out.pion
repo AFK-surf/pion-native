@@ -1,0 +1,413 @@
+// PCM audio playback for Pion, with no UI framework and no build-time Linux audio library:
+// - macOS: Core Audio's default output unit; Windows: WASAPI, shared mode; Linux: `libpulse.so.0`
+//   (PulseAudio, PipeWire), else ALSA (`libasound.so.2`), loaded at run time.
+// - With no device a silent one plays in real time (`no_device`), until there is one again.
+// - iOS and Android: `Err(AudioOutError::Unsupported)`.
+
+extern "C" fn pion_audio_out_backend() -> Ptr
+extern "C" fn pion_audio_out_mono_us() -> Int64
+extern "C" fn pion_audio_out_open(sample_rate : Int, channels : Int, buffer_ms : Int, kind : Int) -> Int64
+extern "C" fn pion_audio_out_write_f32(h : Int64, pcm : Ptr, frames : Int64, timeout_ms : Int) -> Int
+extern "C" fn pion_audio_out_write_i16(h : Int64, pcm : Ptr, frames : Int64, timeout_ms : Int) -> Int
+extern "C" fn pion_audio_out_drain(h : Int64, timeout_ms : Int) -> Int
+extern "C" fn pion_audio_out_pause(h : Int64, paused : Int) -> Int
+extern "C" fn pion_audio_out_flush(h : Int64) -> Int
+extern "C" fn pion_audio_out_set_volume(h : Int64, volume : Double) -> Int
+extern "C" fn pion_audio_out_clock(h : Int64, out : Ptr) -> Int
+extern "C" fn pion_audio_out_close(h : Int64) -> Int
+extern "C" fn pion_audio_out_fake_advance(h : Int64, frames : Int, captured_out : Ptr, captured_cap : Int64) -> Int
+extern "C" fn pion_audio_out_fake_set_latency(h : Int64, latency_us : Int64) -> Int
+extern "C" fn pion_audio_out_fake_sleep(h : Int64, us : Int64) -> Int
+extern "C" fn pion_audio_out_fake_device_change(h : Int64) -> Int
+extern "C" fn pion_audio_out_fake_set_no_device(h : Int64, no_device : Int) -> Int
+
+let E_INVALID_ARG : Int = -1
+let E_CLOSED : Int = -2
+let E_BAD_HANDLE : Int = -3
+let E_UNSUPPORTED : Int = -4
+let E_NOMEM : Int = -5
+let E_TABLE_FULL : Int = -6
+let E_INTERNAL : Int = -7
+
+let CLOCK_LEN : Int = 13
+
+let DAY_US : Int64 = 86400000000L
+
+/// An audio output error.
+#derive(Eq)
+pub enum AudioOutError {
+  InvalidArg
+  Closed
+  BadHandle
+  Unsupported
+  NoMem
+  TableFull
+  Internal
+  Other(Int)
+}
+
+fn error_from_status(rc : Int) -> AudioOutError {
+  if rc == E_INVALID_ARG {
+    AudioOutError::InvalidArg
+  } else if rc == E_CLOSED {
+    AudioOutError::Closed
+  } else if rc == E_BAD_HANDLE {
+    AudioOutError::BadHandle
+  } else if rc == E_UNSUPPORTED {
+    AudioOutError::Unsupported
+  } else if rc == E_NOMEM {
+    AudioOutError::NoMem
+  } else if rc == E_TABLE_FULL {
+    AudioOutError::TableFull
+  } else if rc == E_INTERNAL {
+    AudioOutError::Internal
+  } else {
+    AudioOutError::Other(rc)
+  }
+}
+
+/// The error of a native status code; `None` for one that is no error (0 or more).
+pub fn AudioOutError::from_status(rc : Int) -> Option[AudioOutError] {
+  if rc >= 0 {
+    None
+  } else {
+    Some(error_from_status(rc))
+  }
+}
+
+/// The native status code of this error.
+pub fn AudioOutError::status(self : AudioOutError) -> Int {
+  match self {
+    InvalidArg => E_INVALID_ARG
+    Closed => E_CLOSED
+    BadHandle => E_BAD_HANDLE
+    Unsupported => E_UNSUPPORTED
+    NoMem => E_NOMEM
+    TableFull => E_TABLE_FULL
+    Internal => E_INTERNAL
+    Other(rc) => rc
+  }
+}
+
+/// A short English description.
+pub fn AudioOutError::message(self : AudioOutError) -> String {
+  match self {
+    InvalidArg => "invalid argument"
+    Closed => "audio output stream is closing"
+    BadHandle => "closed or invalid audio output stream"
+    Unsupported => "audio output is not supported here"
+    NoMem => "memory allocation failed"
+    TableFull => "too many open audio output streams"
+    Internal => "internal audio system error"
+    Other(rc) => "audio output error \{rc}"
+  }
+}
+
+/// Configuration for `AudioOut::open` and `AudioOut::open_fake`.
+pub val struct AudioOutOptions {
+  pub sample_rate : Int
+  pub channels : Int
+  pub buffer_ms : Int
+}
+
+/// Default options: 48 kHz, stereo, 40 ms target hardware buffer.
+pub fn default_options() -> AudioOutOptions {
+  AudioOutOptions::{ sample_rate: 48000, channels: 2, buffer_ms: 40 }
+}
+
+/// What is heard at the moment of the call. Frames are counted from 0 in the order they were written;
+/// `flush` does not start again. All of it means the same with and without a device.
+pub val struct AudioClock {
+  /// The frame that is heard at `at_mono_us`. Never goes back; once everything was heard it equals
+  /// `written_frames`.
+  pub position_frames : Int64
+  /// The moment of the call, on the clock of `mono_us()`.
+  pub at_mono_us : Int64
+  /// `true` while sound is heard. `false` once a pause has reached the speaker, in a gap and at the end.
+  pub advancing : Bool
+  /// Where the sound heard now began without a gap: `position_at` gives nothing before it.
+  pub start_frames : Int64
+  /// How far it goes on for certain: `position_at` gives nothing beyond it.
+  pub limit_frames : Int64
+  /// All frames taken so far, those dropped by `flush` too.
+  pub written_frames : Int64
+  /// Frames not yet handed to the device.
+  pub buffered_frames : Int64
+  /// How long until a frame handed to the device now is heard. To show, not to calculate with:
+  /// `position_frames` has it in it.
+  pub latency_us : Int64
+  pub sample_rate : Int
+  pub paused : Bool
+  /// `true` while no real device plays, for a hint to the user. A player needs no other code for it.
+  pub no_device : Bool
+  /// How often playback moved to another device, or came back after the device was lost.
+  pub device_changes : Int64
+  /// How often the sound ran out, the end included.
+  pub underruns : Int64
+}
+
+/// The frame heard at `mono_us`, for example when the next picture is shown. While `advancing` it moves
+/// with time, for moments before `at_mono_us` backwards, always within `start_frames..=limit_frames`;
+/// otherwise it is `position_frames` for every moment.
+pub fn AudioClock::position_at(self : AudioClock, mono_us : Int64) -> Int64 {
+  if !self.advancing {
+    return self.position_frames
+  }
+  let near = if mono_us > self.at_mono_us + DAY_US {
+    DAY_US
+  } else if mono_us < self.at_mono_us - DAY_US {
+    -DAY_US
+  } else {
+    mono_us - self.at_mono_us
+  }
+  let at = self.position_frames + near * self.sample_rate.to_int64() / 1000000L
+  if at > self.limit_frames {
+    self.limit_frames
+  } else if at < self.start_frames {
+    self.start_frames
+  } else {
+    at
+  }
+}
+
+/// Name of the platform backend compiled into this build (`"coreaudio"`, `"wasapi"`, `"pulse+alsa"` or `"none"`).
+pub fn backend() -> String {
+  unsafe { cstr_to_str(pion_audio_out_backend()) }
+}
+
+/// Current monotonic clock in microseconds (same clock domain as `AudioClock.at_mono_us`).
+pub fn mono_us() -> Int64 {
+  unsafe { pion_audio_out_mono_us() }
+}
+
+/// Handle to an open PCM audio output stream (`Send`, generation-checked).
+pub val struct AudioOut {
+  priv handle : Int64
+  priv channels : Int
+}
+
+/// Opens the system's default output, and follows it when it changes. Returns after at most about half a
+/// second: until the system has answered, and whenever there is no device, a silent one plays in real
+/// time, and about every second the system is asked again. `Err(Unsupported)` on iOS and Android.
+pub fn AudioOut::open(opts : AudioOutOptions) -> Result[AudioOut, AudioOutError] {
+  let h = unsafe { pion_audio_out_open(opts.sample_rate, opts.channels, opts.buffer_ms, 0) }
+  if h <= 0L {
+    Err(error_from_status(h.to_int()))
+  } else {
+    Ok(AudioOut::{ handle: h, channels: opts.channels })
+  }
+}
+
+/// Opens a deterministic fake audio output device for tests without real speakers.
+pub fn AudioOut::open_fake(opts : AudioOutOptions) -> Result[AudioOut, AudioOutError] {
+  let h = unsafe { pion_audio_out_open(opts.sample_rate, opts.channels, opts.buffer_ms, 1) }
+  if h <= 0L {
+    Err(error_from_status(h.to_int()))
+  } else {
+    Ok(AudioOut::{ handle: h, channels: opts.channels })
+  }
+}
+
+fn write_bytes(self : AudioOut, pcm : Bytes, sample_bytes : Int, timeout_ms : Int) -> Result[Int, AudioOutError] {
+  let frame_bytes = self.channels * sample_bytes
+  if frame_bytes <= 0 || pcm.length() % frame_bytes != 0 {
+    return Err(AudioOutError::InvalidArg)
+  }
+  let frames = (pcm.length() / frame_bytes).to_int64()
+  let rc = unsafe {
+    let p = if pcm.length() == 0 { ptr_null() } else { bytes_data_ptr(pcm) }
+    let r = if sample_bytes == 2 {
+      pion_audio_out_write_i16(self.handle, p, frames, timeout_ms)
+    } else {
+      pion_audio_out_write_f32(self.handle, p, frames, timeout_ms)
+    }
+    let _ = pcm.length()
+    r
+  }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(rc)
+  }
+}
+
+/// Writes interleaved little-endian float32 samples (`frames * channels * 4` bytes; the channel order is
+/// in the README). Takes as many frames as there is room for and returns their number; with no room it
+/// waits up to `timeout_ms`, then returns 0. A sample that is no finite number is played as 0.
+pub fn AudioOut::write_f32_bytes(self : AudioOut, pcm : Bytes, timeout_ms : Int = 0) -> Result[Int, AudioOutError] {
+  write_bytes(self, pcm, 4, timeout_ms)
+}
+
+/// `write_f32_bytes` for signed 16-bit little-endian samples (`frames * channels * 2` bytes). Both may
+/// be mixed.
+pub fn AudioOut::write_i16_bytes(self : AudioOut, pcm : Bytes, timeout_ms : Int = 0) -> Result[Int, AudioOutError] {
+  write_bytes(self, pcm, 2, timeout_ms)
+}
+
+/// Waits until everything written before this call was heard: `Ok(true)`, or `Ok(false)` once
+/// `timeout_ms` is over (always so while paused). It neither stops nor closes anything: to play to the
+/// end, `drain`, then `close`.
+pub fn AudioOut::drain(self : AudioOut, timeout_ms : Int) -> Result[Bool, AudioOutError] {
+  let rc = unsafe { pion_audio_out_drain(self.handle, timeout_ms) }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(rc == 1)
+  }
+}
+
+/// Pauses (`true`) or resumes (`false`); no sample is lost or played twice. What the device already has,
+/// about one buffer, is still heard.
+pub fn AudioOut::pause(self : AudioOut, paused : Bool) -> Result[Unit, AudioOutError] {
+  let rc = unsafe { pion_audio_out_pause(self.handle, if paused { 1 } else { 0 }) }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(())
+  }
+}
+
+/// Drops what was not yet handed to the device. To seek: `flush()`, then read `written_frames`; that is
+/// the number of the next frame written. The last buffer of the old sound is still heard, and
+/// `position_frames` stays below that number until then.
+pub fn AudioOut::flush(self : AudioOut) -> Result[Unit, AudioOutError] {
+  let rc = unsafe { pion_audio_out_flush(self.handle) }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(())
+  }
+}
+
+/// Packs interleaved floating-point samples into little-endian float32 PCM `Bytes`
+/// suitable for `AudioOut::write_f32_bytes`.
+pub fn f32_bytes(samples : Array[Double]) -> Bytes {
+  let n = samples.length()
+  let out = Bytes::new(n * 4)
+  if n == 0 {
+    return out
+  }
+  unsafe {
+    let p = bytes_data_ptr(out)
+    for i in 0..<n {
+      ptr_write_f32(p, (i * 4).to_int64(), samples[i])
+    }
+    let _ = out.length()
+  }
+  out
+}
+
+/// Sets linear gain in `0.0..=2.0` (reached within 256 frames, without a click).
+pub fn AudioOut::set_volume(self : AudioOut, volume : Double) -> Result[Unit, AudioOutError] {
+  let rc = unsafe { pion_audio_out_set_volume(self.handle, volume) }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(())
+  }
+}
+
+/// What is heard now. Waits for no device and no writer: ask it before every picture.
+pub fn AudioOut::clock(self : AudioOut) -> Result[AudioClock, AudioOutError] {
+  unsafe {
+    let buf = ptr_alloc(CLOCK_LEN.to_int64() * 8L)
+    let rc = pion_audio_out_clock(self.handle, buf)
+    if rc < 0 {
+      ptr_free(buf)
+      return Err(error_from_status(rc))
+    }
+    let c = AudioClock::{
+      position_frames: ptr_read_i64(buf, 0L),
+      at_mono_us: ptr_read_i64(buf, 8L),
+      advancing: ptr_read_i64(buf, 16L) != 0L,
+      start_frames: ptr_read_i64(buf, 24L),
+      limit_frames: ptr_read_i64(buf, 32L),
+      written_frames: ptr_read_i64(buf, 40L),
+      buffered_frames: ptr_read_i64(buf, 48L),
+      latency_us: ptr_read_i64(buf, 56L),
+      sample_rate: ptr_read_i64(buf, 64L).to_int(),
+      paused: ptr_read_i64(buf, 72L) != 0L,
+      no_device: ptr_read_i64(buf, 80L) != 0L,
+      device_changes: ptr_read_i64(buf, 88L),
+      underruns: ptr_read_i64(buf, 96L),
+    }
+    ptr_free(buf)
+    Ok(c)
+  }
+}
+
+/// Stops at once: what was not yet heard is lost (`drain` first to hear it). Calls that wait in other
+/// threads end with `Err(Closed)`.
+pub fn AudioOut::close(self : AudioOut) -> Result[Unit, AudioOutError] {
+  let rc = unsafe { pion_audio_out_close(self.handle) }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(())
+  }
+}
+
+/// Fake device only: it takes and plays `frames` frames, returned as interleaved float32 bytes. It says
+/// how late it is, then takes them, and holds as much silence as sound, like a real one.
+pub fn AudioOut::fake_advance(self : AudioOut, frames : Int) -> Result[Bytes, AudioOutError] {
+  if frames <= 0 {
+    return Err(AudioOutError::InvalidArg)
+  }
+  let nfloats = frames.to_int64() * self.channels.to_int64()
+  let nbytes64 = nfloats * 4L
+  if nbytes64 > 2147483647L {
+    return Err(AudioOutError::InvalidArg)
+  }
+  let nbytes = nbytes64.to_int()
+  unsafe {
+    let buf = ptr_alloc(nbytes64)
+    let rc = pion_audio_out_fake_advance(self.handle, frames, buf, nfloats)
+    if rc < 0 {
+      ptr_free(buf)
+      return Err(error_from_status(rc))
+    }
+    let out = bytes_from_ptr(buf, nbytes)
+    ptr_free(buf)
+    Ok(out)
+  }
+}
+
+/// Fake device only: sets the simulated hardware latency in microseconds.
+pub fn AudioOut::fake_set_latency(self : AudioOut, latency_us : Int64) -> Result[Unit, AudioOutError] {
+  let rc = unsafe { pion_audio_out_fake_set_latency(self.handle, latency_us) }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(())
+  }
+}
+
+/// Fake device only: the clock goes on by `us` while the device stands still, like a machine that sleeps.
+pub fn AudioOut::fake_sleep(self : AudioOut, us : Int64) -> Result[Unit, AudioOutError] {
+  let rc = unsafe { pion_audio_out_fake_sleep(self.handle, us) }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(())
+  }
+}
+
+/// Fake device only: counts a default-device hot-swap.
+pub fn AudioOut::fake_device_change(self : AudioOut) -> Result[Unit, AudioOutError] {
+  let rc = unsafe { pion_audio_out_fake_device_change(self.handle) }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(())
+  }
+}
+
+/// Fake device only: toggles the `no_device` flag.
+pub fn AudioOut::fake_set_no_device(self : AudioOut, no_device : Bool) -> Result[Unit, AudioOutError] {
+  let rc = unsafe { pion_audio_out_fake_set_no_device(self.handle, if no_device { 1 } else { 0 }) }
+  if rc < 0 {
+    Err(error_from_status(rc))
+  } else {
+    Ok(())
+  }
+}

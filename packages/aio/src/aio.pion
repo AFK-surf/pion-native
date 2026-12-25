@@ -5,7 +5,7 @@
 // The C bridge `native/pion_aio.c` owns every descriptor, ring and thread behind generation-checked handles;
 // handle fields here are `priv`, so they can neither be read nor made up.
 
-extern "C" fn pion_aio_open(backend : Int, tasks : Int) -> Int64
+extern "C" fn pion_aio_open(backend : Int, tasks : Int, cores : Int) -> Int64
 extern "C" fn pion_aio_backend(io : Int64) -> Int
 extern "C" fn pion_aio_reason(io : Int64, out : Ptr, cap : Int) -> Int
 extern "C" fn pion_aio_shutdown(io : Int64) -> Int
@@ -13,7 +13,7 @@ extern "C" fn pion_aio_group_enter(io : Int64) -> Int
 extern "C" fn pion_aio_group_exit() -> Unit
 extern "C" fn pion_aio_group_cancel(io : Int64) -> Int
 extern "C" fn pion_aio_task_new(io : Int64) -> Int64
-extern "C" fn pion_aio_task_start(task : Int64, run : Ptr, cell : Ptr) -> Int
+extern "C" fn pion_aio_task_start(task : Int64, run : Ptr, cell : Ptr, waits : Int) -> Int
 extern "C" fn pion_aio_task_run(f : () -> Unit) -> Unit { f() }
 extern "C" fn pion_aio_task_end() -> Unit
 extern "C" fn pion_aio_task_cancel(task : Int64) -> Unit
@@ -221,9 +221,10 @@ pub struct Io {
 }
 
 /// Opens an implementation. `Auto` takes io_uring where it works, else epoll; `Kqueue` on macOS and iOS, `Iocp` on Windows.
-/// `tasks`: how many may run at once, 1 to 32768.
-/// Errors: `Invalid` (`tasks` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).
-pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024) -> Result[Io, IoError] {
+/// `tasks`: how many may run at once, 1 to 32768. `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as
+/// the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it.
+/// Errors: `Invalid` (`tasks` or `cores` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).
+pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024, cores~ : Int = 1) -> Result[Io, IoError] {
   let mode = match backend {
     Auto => 0
     Uring => 1
@@ -235,7 +236,7 @@ pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024) -> Re
     Fibers => 8
     Scripted => -1
   }
-  let h = handle(unsafe { pion_aio_open(mode, tasks) })?
+  let h = handle(unsafe { pion_aio_open(mode, tasks, cores) })?
   Ok(Io::{ h: h, w: Some(w) })
 }
 
@@ -293,8 +294,9 @@ pub fn Io::group[R](self : Io, body : (Option[Scope]) -> R) -> R {
 }
 
 /// Runs `work` as that task, on a thread of its own. The C side starts it: `spawn` ends the program when the system has no
-/// thread left, and a service has to live on. An error: `work` did not run, and the task is over.
-fn start(task : Int64, move work : () -> Unit, over : Channel[Unit]) -> Int {
+/// thread left, and a service has to live on. An error: `work` did not run, and the task is over. `waits`: the caller does
+/// nothing before it waits for it, so no other thread has to hear of it.
+fn start(task : Int64, move work : () -> Unit, over : Channel[Unit], waits~ : Bool = false) -> Int {
   // C takes no closure, only the address of a place that holds one.
   let cell : Array[() -> Unit] = [
     fn() -> Unit {
@@ -303,7 +305,7 @@ fn start(task : Int64, move work : () -> Unit, over : Channel[Unit]) -> Int {
       over.close()
     },
   ]
-  let r = unsafe { pion_aio_task_start(task, c_fn_ptr(pion_aio_task_run), array_data_ptr(cell)) }
+  let r = unsafe { pion_aio_task_start(task, c_fn_ptr(pion_aio_task_run), array_data_ptr(cell), if waits { 1 } else { 0 }) }
   let _ = cell.length()
   r
 }
@@ -315,13 +317,17 @@ pub fn Io::concurrent[T : Send](
   g : Option[Scope],
   move f : () -> T,
 ) -> Result[Future[T], IoError] {
+  self.beside(g, false, f)
+}
+
+fn Io::beside[T : Send](self : Io, g : Option[Scope], waits : Bool, move f : () -> T) -> Result[Future[T], IoError] {
   match g {
     None => Err(NoConcurrency)
     Some(_) => {
       let task = handle(unsafe { pion_aio_task_new(self.h) })?
       let slot : Mutex[Option[T]] = Mutex::new(None)
       let over : Channel[Unit] = Channel::new(1)
-      nothing(start(task, fn() -> Unit { slot.set(Some((move f)())) }, over))?
+      nothing(start(task, fn() -> Unit { slot.set(Some((move f)())) }, over, waits~))?
       Ok(Future::{ slot: slot, over: over, task: task })
     }
   }
@@ -375,7 +381,7 @@ pub fn Io::all[A : Send, T : Send](
       if next < items.length() {
         let i = next
         let item = items[i]
-        match self.concurrent(g, fn() { let _ = ended.send((i, f(item))) }) {
+        match self.beside(g, items.length() == 1, fn() { let _ = ended.send((i, f(item))) }) {
           Ok(_) => { next = next + 1; running = running + 1; continue }
           Err(e) => if !e.busy() { self.cancel_group(g); return Err(e) }
         }
@@ -1143,5 +1149,7 @@ pub fn Fake::content(self : Fake, f : File) -> Bytes {
 /// closes when the code under test has let go of it, though the test still has what `Fake::conn` gave. One that the test
 /// hands over itself stays open until `Io::close`.
 pub fn Fake::is_open(_self : Fake, c : Conn) -> Bool {
-  unsafe { pion_aio_is_open(c.h) } != 0
+  let r = unsafe { pion_aio_is_open(c.h) }
+  let _ = c.h
+  r != 0
 }

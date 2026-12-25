@@ -13,6 +13,8 @@ The programs behind the numbers in the package's README. Linux only, and everyth
   - `dir`: a thread for each connection and direct calls, which is what a program with one task a connection does.
 - **`load.c`**: starts the server, connects, sends 64 bytes on each connection, waits for the answer and sends again.
   `RATE=20000` sends that many requests a second instead of as many as it can.
+  `HOT=1` lets only half of the clients go on talking, those that one thread of the server has; with `HOT=3` it is any half,
+  drawn by `SEED`.
 - **`file.c`**: reads of one file. `pread` (blocking, one thread for each read under way), `uring` (by hand),
   `pkg-direct`, `pkg-uring`, `pkg-epoll`, `pkg-single`, `pkg-threads`.
 

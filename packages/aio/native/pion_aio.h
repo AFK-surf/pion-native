@@ -30,7 +30,7 @@ typedef struct {
   int64_t target, made, buf, op, tag, at, obj;
 } pion_aio_done;
 
-int64_t pion_aio_open(int32_t backend, int32_t tasks);
+int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores);
 int32_t pion_aio_backend(int64_t io);
 int32_t pion_aio_reason(int64_t io, void *out, int32_t cap);
 int32_t pion_aio_shutdown(int64_t io);
@@ -40,8 +40,8 @@ void pion_aio_group_exit(void);
 int32_t pion_aio_group_cancel(int64_t io);
 int64_t pion_aio_task_new(int64_t io);
 /* Runs `run(closure)` on a thread of its own, where `cell` holds the closure; it calls `pion_aio_task_end` itself. An error:
- * it did not run, and the task is over. */
-int32_t pion_aio_task_start(int64_t task, void *run, const void *cell);
+ * it did not run, and the task is over. `waits`: the caller does nothing before it waits for the task. */
+int32_t pion_aio_task_start(int64_t task, void *run, const void *cell, int32_t waits);
 void pion_aio_task_begin(int64_t task);
 void pion_aio_task_end(void);
 void pion_aio_task_cancel(int64_t task);
@@ -123,6 +123,7 @@ int32_t pion_aio_test_open_handles(void);
 int32_t pion_aio_test_fd(int64_t h); /* the descriptor behind a handle that is open */
 void pion_aio_test_no_thread(void);
 void pion_aio_test_threads_left(int32_t n);
+void pion_aio_test_post_gap(int32_t us); /* so long after a wake of `Fibers` is on the list comes its signal */
 void pion_aio_test_full(int32_t full);
 void pion_aio_test_skip_slots(int32_t to); /* no new handle gets a slot below `to` */
 int32_t pion_aio_test_parked(int64_t io);

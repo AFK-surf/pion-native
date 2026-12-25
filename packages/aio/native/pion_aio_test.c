@@ -33,6 +33,8 @@
 #endif
 
 static const char *g_name = "";
+static int32_t g_cores = 1; /* of `PION_AIO_FIBERS` */
+#define pion_aio_open(backend, tasks) pion_aio_open(backend, tasks, g_cores)
 #define CHECK(x) \
   do { \
     if (!(x)) { fprintf(stderr, "%s:%d [%s]: %s\n", __FILE__, __LINE__, g_name, #x); abort(); } \
@@ -101,7 +103,12 @@ static void count_by(void *o, int by) {
   free(m);
 }
 void pion_rc_inc(void *o) { count_by(o, 1); }
-void pion_rc_dec(void *o) { count_by(o, -1); }
+static void (*_Atomic g_on_dec)(void); /* letting go of something may take its time */
+void pion_rc_dec(void *o) {
+  void (*f)(void) = atomic_load(&g_on_dec);
+  if (f) f();
+  count_by(o, -1);
+}
 static void *own(int64_t h) {
   void *o;
   CHECK(h > 0);
@@ -1022,11 +1029,11 @@ static void test_start(int64_t io) {
       CHECK(t > 0);
       pion_aio_task_cancel(t);
       w.ran = 0;
-      IS(pion_aio_task_start(t, (void *)(uintptr_t)work_run, &cell), i < left ? 0 : -EAGAIN);
+      IS(pion_aio_task_start(t, (void *)(uintptr_t)work_run, &cell, 0), i < left ? 0 : -EAGAIN);
       while (i < left && pion_aio_is_open(t)) nap(1);
       IS(w.ran, i < left);
       IS(pion_aio_is_open(t), 0);
-      IS(pion_aio_task_start(t, (void *)(uintptr_t)work_run, &cell), PION_AIO_E_CLOSED);
+      IS(pion_aio_task_start(t, (void *)(uintptr_t)work_run, &cell, 0), PION_AIO_E_CLOSED);
     }
   }
   pion_aio_test_threads_left(-1);
@@ -3021,6 +3028,9 @@ int main(void) {
     test_backend(PION_AIO_URING, "uring");
 #ifdef FIBERS
     RUN(test_fibers());
+    RUN(test_cores_usable());
+    RUN(test_cores(2));
+    RUN(test_cores(4));
     RUN(test_fibers_old());
     test_backend(PION_AIO_FIBERS, "fibers");
 #endif

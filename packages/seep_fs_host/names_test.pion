@@ -1,0 +1,153 @@
+import "fs_ops"
+import "sqlite"
+
+test "a name this system cannot store is reported and left alone" {
+  let net = Net::new(2, 600)
+  net.nodes[1].options = Options::{ ..Options::default(), windows_names: true }
+  let (a, b) = (net.fs(0), net.fs(1))
+  for name in ["aux.txt", "what?.txt", "dir/ends with a dot.", "fine.txt", "dir/fine too"] { a.text(name, name) }
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  check(b.tree().length() == 3 && b.content("fine.txt").is_some() && b.content("dir/fine too").is_some(), "wrong tree\n" + net.describe(1))
+  for name in ["aux.txt", "what?.txt", "dir/ends with a dot."] {
+    check(issue_at(net, 1, name) is Some(issue) && issue.kind == IssueKind::Name, name + " was not reported")
+    check(a.content(name).is_some(), name + " was deleted where it can be stored")
+  }
+  b.text("fine.txt", "changed")
+  a.move_to("aux.txt", "auxiliary.txt")
+  net.settle()
+  check(a.content("fine.txt") == Some("changed".to_bytes()), "an edit did not go back")
+  check(b.content("auxiliary.txt") == Some("aux.txt".to_bytes()), "a better name did not arrive")
+  check(issue_at(net, 1, "aux.txt").is_none(), "a name that is gone is still reported")
+  net.close()
+}
+
+test "a name keeps the spelling it has on each disk" {
+  let net = Net::new(2, 610)
+  let (a, b) = (net.fs(0), net.fs(1))
+  let (apart, whole) = ("cafe\u{0301}.txt", "caf\u{00e9}.txt")
+  a.text(apart, "one")
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  check(b.content(whole) == Some("one".to_bytes()), "the file did not arrive\n" + net.describe(1))
+  b.text(whole, "two")
+  net.settle()
+  check(a.content(apart) == Some("two".to_bytes()) && a.content(whole).is_none(), "the edit made a second file\n" + net.describe(0))
+  let announced = net.nodes[0].announced + net.nodes[1].announced
+  for i in 0..<2 { net.host(i).rescan() }
+  net.settle()
+  check(net.nodes[0].announced + net.nodes[1].announced == announced, "a spelling passed for a change")
+  // The same name twice on one disk: one of them counts, the other is reported.
+  a.text(whole, "three")
+  net.settle()
+  check(issue_at(net, 0, whole).is_some() || issue_at(net, 0, apart).is_some(), "two spellings of a name were not reported")
+  check(a.content(apart).is_some() && a.content(whole) == Some("three".to_bytes()), "one of two spellings was lost")
+  net.close()
+}
+
+test "whether case counts is known without the disk, and learned anew from another one" {
+  let net = Net::new(2, 615)
+  let (a, b) = (net.fs(0), net.fs(1))
+  b.fold_case = true
+  a.text("Dir/Name", "one")
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  check(net.host(1).index.case_insensitive && !net.host(0).index.case_insensitive, "the disks were taken for others")
+  // Two names for one place come while the disk is away.
+  b.mounted = false
+  net.reopen(1)
+  check(net.host(1).index.case_insensitive, "without the disk it was forgotten")
+  a.text("dir/NAME", "two")
+  let _ = net.link(0, 1)
+  net.settle()
+  b.mounted = true
+  net.pass(61000L)
+  for i in 0..<2 { net.expect_sound(i) }
+  check(all_contents(b, false).length() == 2, "one of two names was lost\n" + net.describe(1))
+  // The folder moves to a disk where both have a place of their own.
+  b.mounted = false
+  net.pass(3700000L)
+  b.fold_case = false
+  b.mounted = true
+  net.pass(61000L)
+  check(!net.host(1).index.case_insensitive, "the other disk was not asked")
+  net.expect_same()
+  net.close()
+}
+
+test "changes are found without a watcher and after one that lost some" {
+  let net = pair(620)
+  let (a, b) = (net.fs(0), net.fs(1))
+  a.lost_events = true
+  a.text("d0/f0", "one")
+  net.settle()
+  check(b.content("d0/f0") == Some("one".to_bytes()), "lost events lost a change")
+  check(!must(net.host(0).status()).watcher_degraded, "one overflow is no failure")
+  a.watching = false
+  net.pass(1000L)
+  check(must(net.host(0).status()).watcher_degraded, "a missing watcher was not reported")
+  a.text("d1/f1", "two")
+  net.pass(61000L)
+  check(b.content("d1/f1") == Some("two".to_bytes()), "no full scan took the place of the watcher")
+  net.expect_same()
+  net.close()
+}
+
+test "a clock that is set back stops nothing" {
+  let net = pair(630)
+  let (a, b) = (net.fs(0), net.fs(1))
+  b.faults.set("d1/f1", fs_ops::FsError::Busy)
+  a.text("d1/f1", "one")
+  net.settle()
+  for i in 0..<2 { net.nodes[i].skew = -365L * 86400000L }
+  net.settle()
+  a.text("d2/f2", "two")
+  b.text("d3/f3", "three")
+  net.settle()
+  check(b.content("d2/f2") == Some("two".to_bytes()) && a.content("d3/f3") == Some("three".to_bytes()), "a change got stuck")
+  b.faults.remove("d1/f1")
+  net.pass(3600000L)
+  net.pass(60000L)
+  net.expect_same()
+  check(b.content("d1/f1") == Some("one".to_bytes()), "a new try waits for a time that is a year away")
+  net.close()
+}
+
+test "content that nobody can send does not keep the rest waiting" {
+  let net = Net::new(2, 640)
+  net.nodes[0].options = Options::{ ..Options::default(), wait_for_peer: false }
+  let (a, b) = (net.fs(0), net.fs(1))
+  let count = most_active + 20
+  for i in 0..<count { a.text("d/f" + i.to_string(), "file " + i.to_string()) }
+  net.start()
+  net.settle()
+  for i in 0..<count { a.faults.set("d/f" + i.to_string(), fs_ops::FsError::PermissionDenied) }
+  let _ = net.link(0, 1)
+  net.settle()
+  check(net.host(1).active.length() <= most_active, "the engine got more than it should")
+  a.text("later", "later")
+  net.settle()
+  net.pass(patience_ms + 1000L)
+  net.pass(patience_ms + 1000L)
+  check(b.content("later") == Some("later".to_bytes()), "a file waits behind others that nobody can read")
+  for i in 0..<count { a.faults.remove("d/f" + i.to_string()) }
+  for _ in 0..<4 { net.pass(3600000L) }
+  net.expect_same()
+  net.close()
+}
+
+test "an index of another version is refused and left as it is" {
+  let net = pair(650)
+  net.shut(1)
+  let db = must(sql_result(sqlite::Db::open(net.nodes[1].db)))
+  must(sql_result(db.exec("PRAGMA user_version=77")))
+  must(sql_result(db.close()))
+  let steps = net.fs(1).steps
+  check(net.open(1) is Err(_), "an unknown index was opened")
+  check(net.fs(1).steps == steps, "the tree was changed")
+  net.close()
+}

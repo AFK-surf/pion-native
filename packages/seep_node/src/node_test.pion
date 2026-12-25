@@ -319,12 +319,15 @@ test "relay to direct switching during transfer preserves chunks without retrans
       "apply blob2",
     )
     let persisted_before_2 = match node_b.group_stats(gid) { Some(st) => st.chunks_persisted; None => 0 }
-    let _ = poll_pair_until(w, node_a, node_b, 5000L, fn() -> Bool {
-      match node_b.group_stats(gid) {
-        Some(st) => st.chunks_persisted > persisted_before_2
-        None => false
-      }
-    })
+    expect(
+      poll_pair_until(w, node_a, node_b, 5000L, fn() -> Bool {
+        match node_b.group_stats(gid) {
+          Some(st) => st.chunks_persisted > persisted_before_2
+          None => false
+        }
+      }),
+      "Blob 2 started over the relay",
+    )
 
     // Unblock UDP + trigger network change mid-transfer so QUIC upgrades back to Direct.
     expect(!(node_b.has_complete_blob(gid, man2.digest) is Ok(true)), "Blob 2 still in progress when switching to Direct")

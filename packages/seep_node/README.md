@@ -15,3 +15,15 @@ synchronous=FULL`).
   `manifest_pages`, `stages`) with host-managed blob reference counts driving
   explicit `WantBlob` / `ForgetBlob` and `DurableAck`.
 - Configurable desktop and mobile keep-alive and reconnect-backoff profiles.
+
+## Storage
+
+`add_group` keeps the content of a group in the SQLite store of the node. `add_hosted_group` gives
+it to a `GroupHost` instead, such as a folder of `seep_fs_host`. The node then hands the host every
+storage effect of the engine and feeds the host's events back.
+
+Every chunk is hashed before it is sent. If it does not match, the node drops it, tells the engine
+that it is missing and fetches it again from another peer. A peer never gets the damaged bytes.
+
+The node tells the engine how many bytes of a stream have left (`BytesWritten`), so an engine
+never queues more than its window for a slow peer.

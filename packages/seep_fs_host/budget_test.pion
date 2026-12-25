@@ -1,0 +1,261 @@
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+import "seep_fs"
+import "sqlite"
+
+test "work grows with what changed and not with the folder" {
+  let net = Net::new(2, 500)
+  net.burst = 200
+  let (a, b) = (net.fs(0), net.fs(1))
+  for i in 0..<3000 { a.text("d" + (i % 60).to_string() + "/f" + i.to_string(), "file " + i.to_string()) }
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  let (left, right) = (net.host(0), net.host(1))
+  check(left.work().hashed == 3000 && left.work().batches == 3, "a scan has to take each file once and 1024 at a time")
+  check(left.work().listed <= 63, "listed " + left.work().listed.to_string() + " directories")
+  check(right.work().projected <= 3 * 3060, "projected " + right.work().projected.to_string() + " keys")
+  check(right.work().hashed == 0, "a download was hashed as if it were new")
+  check(b.flushes < 500 && right.index.commits < 1200, b.flushes.to_string() + " flushes and " + right.index.commits.to_string() + " commits")
+  // Nothing happens, and that costs nothing.
+  let (lists, reads, commits) = (a.lists + b.lists, a.read_bytes + b.read_bytes, left.index.commits + right.index.commits)
+  net.pass(1000000L)
+  check(a.lists + b.lists == lists && a.read_bytes + b.read_bytes - reads < 2000L, "a folder at rest was read")
+  check(left.index.commits + right.index.commits - commits <= 2, "a folder at rest was written")
+  // One file.
+  let before = (left.work().listed, left.work().hashed, right.work().projected, right.index.commits, b.flushes)
+  a.text("d7/f7", "changed")
+  net.settle()
+  net.expect_same()
+  let (listed, hashed, projected, committed, flushed) = before
+  check(left.work().listed - listed <= 2 && left.work().hashed - hashed == 1, "one edit had more read than its directory")
+  check(right.work().projected - projected <= 4 && right.index.commits - committed <= 14 && b.flushes - flushed <= 4,
+    "one edit cost " + (right.work().projected - projected).to_string() + " projections, " +
+    (right.index.commits - committed).to_string() + " commits and " + (b.flushes - flushed).to_string() + " flushes")
+  // A directory with fifty files.
+  let (listed, hashed, bytes) = (left.work().listed, left.work().hashed, net.chunk_bytes)
+  a.move_to("d9", "moved")
+  net.settle()
+  net.expect_same()
+  check(left.work().listed - listed <= 5 && left.work().hashed == hashed && net.chunk_bytes == bytes, "a moved directory was read or sent again")
+  net.close()
+}
+
+test "an edit of a large file sends the chunks it touched" {
+  let net = Net::new(2, 510)
+  let (a, b) = (net.fs(0), net.fs(1))
+  let film = noise(20 * dstate_sync::fastcdc_avg_size, 511)
+  a.put("big/film.bin", film)
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  let most = 2L * dstate_sync::fastcdc_max_size.to_int64()
+  let spent = fn(what : String) -> Unit {
+    let before = net.chunk_bytes
+    net.settle()
+    net.expect_same()
+    let sent = net.chunk_bytes - before
+    check(sent > 0L && sent <= most, what + " sent " + sent.to_string() + " bytes, copied " + net.host(1).work().copied_bytes.to_string())
+  }
+  let longer = noise(100, 512).concat(film)
+  a.put("big/film.bin", longer)
+  spent("an insertion at the head")
+  let patched = longer.slice(0, longer.length())
+  for i in 0..<10 { patched[2000000 + i] = 7.to_byte() }
+  a.put("big/film.bin", patched)
+  spent("a rewrite in place")
+  a.move_to("big/film.bin", "moved.bin")
+  a.put("moved.bin", patched.concat(noise(100, 513)))
+  spent("a move and an edit")
+  let copy = patched.concat(noise(100, 513))
+  copy[5] = 9.to_byte()
+  a.put("another name.bin", copy)
+  net.settle()
+  net.expect_same()
+  check(b.content("another name.bin") == Some(copy), "the copy did not arrive")
+  net.close()
+}
+
+test "a manifest of 100 GiB is stored in pages, once" {
+  let dir = scratch_dir()
+  let index = must(Index::open(dir + "/index.db", fn() { true }))
+  let chunks = 409600
+  let packed = noise(chunks * dstate_sync::manifest_entry_bytes, 520)
+  for i in 0..<chunks { packed.write_u32_be(i * dstate_sync::manifest_entry_bytes + 32, 262144U) }
+  let digest = noise(32, 521)
+  let manifest = must(sync_result(dstate_sync::PackedBlobManifest::new(digest, 107374182400L, dstate_sync::chunking_fastcdc_256k, packed)))
+  must(index.transaction(fn() { let _ = index.save_manifest(manifest)?; Ok(()) }))
+  check(must(index.manifest(digest)) is Some(back) && back == manifest, "the manifest changed")
+  let largest = must(index.query("SELECT max(length(data)),count(*) FROM manifest_pages", params()))
+  check(first_int(largest, 0) is Some(bytes) && bytes <= 147456L && first_int(largest, 1) == Some(100L), "the manifest is not in pages")
+  must(sql_result(index.db.exec_all("PRAGMA wal_checkpoint(TRUNCATE)")))
+  let bits = Bytes::new((chunks + 7) / 8)
+  for i in 0..<20 {
+    set_bit(bits, i * 1000)
+    must(index.save_stage(digest, bits))
+  }
+  let wal = must(fs_result(fs_ops::stat(dir + "/index.db-wal"))).size
+  check(wal < 20L * 70000L, "20 chunks wrote " + wal.to_string() + " bytes")
+  must(index.close())
+  must(fs_result(fs_ops::remove(dir, true)))
+}
+
+test "a context with 300000 gaps is stored row by row" {
+  let dir = scratch_dir()
+  let index = must(Index::open(dir + "/index.db", fn() { true }))
+  let actor = noise(16, 530)
+  let ranges : Array[(Bytes, Int64, Int64)] = []
+  for i in 0..<300000 { ranges.push((actor, i.to_int64() * 2L + 1L, i.to_int64() * 2L + 1L)) }
+  let batch = dstate_sync::DeltaBatch::{ entities: [], cells: [], ctx: dstate_sync::DotContext::from_ranges(ranges) }
+  must(index.transaction(fn() { index.apply_batch(batch, []) }))
+  let one = dstate_sync::DeltaBatch::{ entities: [], cells: [], ctx: dstate_sync::DotContext::from_ranges([(actor, 2L, 2L)]) }
+  must(sql_result(index.db.exec_all("PRAGMA wal_checkpoint(TRUNCATE)")))
+  must(index.transaction(fn() { index.apply_batch(one, []) }))
+  let wal = must(fs_result(fs_ops::stat(dir + "/index.db-wal"))).size
+  check(wal < 60000L, "one more dot wrote " + wal.to_string() + " bytes")
+  must(index.close())
+  let again = must(Index::open(dir + "/index.db", fn() { true }))
+  check(again.ctx.ranges().length() == 299999, "the context changed")
+  must(again.close())
+  must(fs_result(fs_ops::remove(dir, true)))
+}
+
+let film_chunks : Int = 6
+
+fn film(seed : Int) -> Bytes { noise(film_chunks * dstate_sync::fastcdc_avg_size, seed) }
+
+test "what a device ignores or did not select is not downloaded" {
+  let net = Net::new(2, 540)
+  let (a, b) = (net.fs(0), net.fs(1))
+  a.put("skip/film.bin", film(541))
+  a.put("cache.tmp", film(542))
+  a.put("later/film.bin", film(543))
+  a.text("wanted/note", "note")
+  b.text(".seepignore", "*.tmp\n")
+  net.start()
+  must(net.host(1).select(Some(["wanted", "cache.tmp"])))
+  let _ = net.link(0, 1)
+  net.settle()
+  net.pass(7200000L)
+  check(net.chunk_bytes == 4L, net.chunk_bytes.to_string() + " bytes came that nobody asked for")
+  net.expect_tree(1, ["wanted/", a.tree()[a.tree().length() - 1]])
+  check(a.tree().length() == 7, "leaving something out deleted it elsewhere" + show(a.tree()))
+  // One more path is fetched on demand, by itself.
+  must(net.host(1).select(Some(["wanted", "cache.tmp", "later/film.bin"])))
+  net.settle()
+  check(b.content("later/film.bin") == Some(film(543)) && net.chunk_bytes == 4L + film(543).length().to_int64(), "on demand came too much or too little")
+  // Leaving it out again frees the space here and nowhere else.
+  must(net.host(1).select(Some(["wanted"])))
+  net.pass(61000L)
+  check(b.stat("later") is Err(_) && a.stat("later/film.bin") is Ok(_), "an unselected file stayed or was deleted elsewhere")
+  // No rule any more, and everything comes.
+  b.erase(".seepignore")
+  must(net.host(1).select(None))
+  net.settle()
+  net.pass(61000L)
+  net.expect_same()
+  net.close()
+}
+
+test "a folder that only sends downloads nothing, one that only receives announces nothing" {
+  let net = Net::new(2, 550)
+  let (a, b) = (net.fs(0), net.fs(1))
+  net.nodes[0].options = Options::{ ..Options::default(), direction: Direction::SendOnly }
+  net.nodes[1].options = Options::{ ..Options::default(), direction: Direction::ReceiveOnly }
+  a.text("shared", "from the sender")
+  a.text("other", "other")
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  b.text("shared", "changed at the receiver")
+  b.text("own", "new at the receiver")
+  b.erase("other")
+  net.pass(61000L)
+  check(net.nodes[1].announced == 0, "a receiver announced something")
+  check(a.content("shared") == Some("from the sender".to_bytes()) && a.stat("own") is Err(_) && a.stat("other") is Ok(_), "a local change got out")
+  check(must(net.host(1).issues()).length() == 3, "the local changes are not listed\n" + net.describe(1))
+  // A newer version does not run over the change made here.
+  a.text("shared", "second from the sender")
+  net.settle()
+  check(b.content("shared") == Some("changed at the receiver".to_bytes()), "a local change was overwritten")
+  for path in ["shared", "own", "other"] { must(net.host(1).revert_local(path)) }
+  net.settle()
+  net.expect_same()
+  check(all_contents(b, true).get(hex(whole_digest("changed at the receiver".to_bytes())).slice(0, 12)).is_some(), "the given up change is not in the trash")
+  net.close()
+
+  let net = Net::new(2, 551)
+  net.nodes[0].options = Options::{ ..Options::default(), direction: Direction::SendOnly }
+  net.start()
+  net.fs(1).put("film.bin", film(552))
+  let _ = net.link(0, 1)
+  net.settle()
+  net.pass(7200000L)
+  check(net.nodes[0].wanted == 0 && net.chunk_bytes == 0L && net.fs(0).tree().length() == 0, "a sender downloaded something")
+  check(must(net.host(0).status()).unshown == 1, "a sender does not say what it leaves out")
+  net.close()
+}
+
+///| Run until a part of this content has arrived at the second device.
+fn halfway(net : Net, digest : Bytes) -> Unit {
+  check(net.run_until(fn() { must(net.host(1).index.stage_bits(digest)) is Some(bits) && bits[0].to_int() != 0 }), "the download was over too soon")
+}
+
+test "content for two paths survives the end of one of them, and ends with the other" {
+  let net = Net::new(2, 560)
+  let (a, b) = (net.fs(0), net.fs(1))
+  let bytes = film(561)
+  a.put("one/film.bin", bytes)
+  a.put("two/film.bin", bytes)
+  a.text("three", "three")
+  net.start()
+  let _ = net.link(0, 1)
+  halfway(net, whole_digest(bytes))
+  must(net.host(1).select(Some(["two", "three"])))
+  net.settle()
+  check(b.content("two/film.bin") == Some(bytes) && b.stat("one") is Err(_), "the other path lost its content\n" + net.describe(1))
+  check(net.chunk_bytes == bytes.length().to_int64() + 5L, "the content came more than once: " + net.chunk_bytes.to_string())
+  check(net.nodes[1].faults.length() == 0, "a late receipt was a fault\n" + net.describe(1))
+  net.close()
+
+  let net = Net::new(2, 562)
+  let (a, b) = (net.fs(0), net.fs(1))
+  a.put("one/film.bin", bytes)
+  a.put("two/film.bin", bytes)
+  a.text("three", "three")
+  net.start()
+  let _ = net.link(0, 1)
+  halfway(net, whole_digest(bytes))
+  must(net.host(1).select(Some(["three"])))
+  let before = net.chunk_bytes
+  net.settle()
+  check(net.chunk_bytes - before <= 4L * dstate_sync::fastcdc_max_size.to_int64() && net.chunk_bytes < bytes.length().to_int64(), "a cancelled download went on")
+  for item in must(fs_result(b.list(""))) { check(!item.name.starts_with(stage_prefix), "a cancelled download left its bytes behind") }
+  check(must(net.host(1).index.count("SELECT count(*) FROM stages")) == 0, "a cancelled download is still in the index")
+  net.close()
+}
+
+test "a download goes on where a lost connection or a restart ended it" {
+  let net = Net::new(2, 570)
+  let bytes = noise(16 * dstate_sync::fastcdc_avg_size, 571)
+  net.fs(0).put("film.bin", bytes)
+  net.start()
+  let digest = whole_digest(bytes)
+  for round in 0..<6 {
+    let stream = net.link(0, 1)
+    let end = net.chunk_bytes + 300000L
+    let _ = net.run_until(fn() { net.chunk_bytes >= end })
+    net.cut(stream)
+    if round % 2 == 1 { net.settle(); net.reopen(1) }
+  }
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  let _ = digest
+  check(net.chunk_bytes == bytes.length().to_int64(), "chunks came twice: " + net.chunk_bytes.to_string() + " of " + bytes.length().to_string())
+  net.close()
+}

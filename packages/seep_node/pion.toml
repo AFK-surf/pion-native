@@ -23,3 +23,7 @@ quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8e
 tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/tls13" }
 netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/netaddr" }
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "387738d8eb754a756046967ecaa48b5d2560b943", subdir = "packages/base64" }
+
+[dev-dependencies]
+fs_ops = { path = "../fs_ops" }
+seep_fs_host = { path = "../seep_fs_host" }

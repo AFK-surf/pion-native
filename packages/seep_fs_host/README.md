@@ -1,29 +1,77 @@
 # Seep filesystem host
 
-`Host::open` takes a working tree, a SQLite path in a private directory outside the
-tree, and the Seep domain, identity, roster and epoch keys. Use one host per tree.
-Pass Unix milliseconds to the host methods and keep time nondecreasing. The
-initial scan and each subsequent call return Seep transport effects.
+`seep_fs_host` keeps one directory tree in step with a Seep group. It does all the storage work
+of a `seep::SeepEngine` and turns changes on disk into deltas. It owns no engine, socket or
+thread. `seep_node` runs any number of hosts, one for each group.
 
-The host negotiates only the `seep/3.1` ALPN, which acknowledges complete chunks.
-Feed connection events to `Host::step` and stream data to `Host::receive`. Keep
-each input buffer at or below `seep::max_frame_bytes`. Ready buffers can share
-one call so completed chunks can share a file flush. Handle the returned writes,
-closes and fallback dials in the transport. Drive `Timer` using
-`Host::next_deadline_ms`. Call `Host::poll` to process filesystem changes and
-`Host::scan` to request a full reconciliation. Close the host before reopening it.
+## Use
 
-The host synchronizes regular files. It reads source chunks directly from the
-working tree and verifies each chunk. Downloads are assembled in
-`.seep-tmp/` and renamed into place without replacing an untracked file.
-An update to a root-level file can use a CoW clone when the old and new versions
-have equal lengths and share a block. Other updates use positional writes into
-a new stage. The host archives remote replacements and deletions in
-`.seep-trash/` with 30-day retention. Conflict filenames and ignore rules are
-provided by `seep_fs`. Deleting a conflict copy retires its version throughout
-the share. Editing a copy makes it an ordinary file and retires the original
-conflict version in the same update.
+```pion
+let host = seep_fs_host::Host::open(root, index_path, actor_id, seep_fs_host::Options::default(), now_ms, workers=Some(workers))?
+// Start the engine of the group with this store.
+let store = host.restore()?
+```
 
-SQLite records completed chunks after the stage is flushed. Startup rechecks
-those chunks before advertising availability and resumes the watcher journal on
-platforms that supply a cursor. On journal overflow the host rescans the tree.
+The owner of the engine then does four things:
+
+- It gives each effect to `handle`. `false` means that the effect is not for the host.
+- It calls `tick` with the Unix time in milliseconds, and again at once while that returns `true`.
+- It steps the engine with the events from `take_events`, in their order.
+- It calls `caught_up` once the state of a peer was merged completely.
+
+With `seep_node` these are the four functions of a `GroupHost`:
+
+```pion
+node.add_hosted_group(config, store, seep_node::GroupHost::{
+  handle: fn(effect) { host.handle(effect) },
+  tick: fn() { host.tick(fs_ops::unix_time_ms()) },
+  take_events: fn() { host.take_events() },
+  caught_up: fn() { host.caught_up() },
+})?
+```
+
+Reading, hashing, copying and flushing happen on the threads of `Workers`, which several hosts
+can share. Without workers `tick` does that work itself. The index has to lie outside the tree.
+Use one host for each tree, and close it before you open it again.
+
+A device that may read the group but not write to it needs `Direction::ReceiveOnly`, since its
+peers refuse its deltas.
+
+## What it guarantees
+
+- **A crash loses nothing.** A delta and the rows it changes are committed in one SQLite
+  transaction (WAL, `synchronous=FULL`). New content is written to a stage, checked, flushed and
+  only then moved into place. Before a batch of moves starts, each one is written down.
+- **Nothing is overwritten unseen.** A file that changed since the last scan is scanned first.
+  What a peer replaces or deletes goes to `.seep-trash/`, for 30 days by default.
+- **An empty disk is not a deletion.** The folder has a marker file, `.seep-folder`. While it is
+  missing, nothing is read, written or announced (`accept_root` makes a new one). A scan that finds
+  too many deletions waits for `confirm_deletes` or `restore_deletes`.
+- **One path cannot stop the others.** A locked file, a name this system cannot store or a full disk
+  becomes an entry in `issues`, which is tried again later and less often each time.
+- **Damaged bytes are never served.** Every chunk is hashed against the hash the engine expects
+  before it goes out, and against the manifest before it is used.
+- **A restored backup of the index is safe.** Local changes get no sequence number before
+  `caught_up`, unless `wait_for_peer` is off.
+- **Links stay inside.** No path is followed through a symbolic link, and a link that leads out of
+  the folder is reported and not made.
+
+## What it costs
+
+A scan reads directories, and it hashes only files whose size, times or inode changed. A change
+that the watcher reports reads one directory. Without a watcher full scans find the changes
+(`unwatched_rescan_ms`). Up to 1024 files share one transaction and one delta.
+
+A new version of a file takes the chunks it can from the version before, from files with the same
+content and from the trash, and downloads the rest. An interrupted download goes on where it ended.
+Manifests are stored and read in pages, so a file of 100 GiB needs little memory. The engine gets
+at most 256 downloads at a time.
+
+## Limits
+
+- Files, directories and symbolic links are synchronized, with modification times and, depending on
+  `Permissions`, their mode. Owners, extended attributes and special files are not.
+- Two names that differ only in case, or that Windows cannot store, are kept apart or reported as
+  `seep_fs` says.
+- An index that another version of this package made is refused and left as it is. Remove it to start
+  anew. The folder is then compared with its peers, and equal files are not downloaded again.

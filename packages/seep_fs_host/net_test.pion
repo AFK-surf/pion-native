@@ -1,0 +1,437 @@
+import "crypto_accel"
+import "dstate_sync"
+import "fs_ops"
+import "seep"
+import "seep_fs"
+
+fn must[T](result : Result[T, String]) -> T {
+  match result {
+    Ok(value) => value
+    Err(e) => panic(e)
+  }
+}
+
+fn seep_ok[T](result : Result[T, seep::SeepError]) -> T { must(convert_error(result, fn(e) { e.to_string() })) }
+
+fn present[T](value : Option[T], what : String) -> T {
+  match value {
+    Some(found) => found
+    None => panic("no " + what)
+  }
+}
+
+fn check(holds : Bool, what : String) -> Unit { if !holds { panic(what) } }
+
+///| Bytes that do not compress, repeat or share chunks unless the seed is the same.
+fn noise(n : Int, seed : Int) -> Bytes {
+  let data = Bytes::new(n)
+  let mut state = seed.to_int64().to_uint64() * 11400714819323198485UL + 88172645463325252UL
+  let mut i = 0
+  while i < n {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    let mut word = state
+    let mut k = 0
+    while k < 8 && i < n {
+      data[i] = (word & 255UL).to_int64().to_int().to_byte()
+      word = word >> 8
+      i = i + 1
+      k = k + 1
+    }
+  }
+  data
+}
+
+struct Random {
+  mut state : UInt64
+}
+
+fn Random::new(seed : Int) -> Random { Random::{ state: seed.to_int64().to_uint64() * 11400714819323198485UL + 1442695040888963407UL } }
+
+fn Random::below(self : Random, n : Int) -> Int {
+  self.state = self.state * 6364136223846793005UL + 1442695040888963407UL
+  ((self.state >> 33) % n.to_int64().to_uint64()).to_int64().to_int()
+}
+
+struct Node {
+  fs : MemFs
+  db : String
+  mut options : Options
+  ///| How far the clock of this device is off. The engine counts time that nobody can set.
+  mut skew : Int64
+  mut host : Option[Host]
+  mut engine : Option[seep::SeepEngine]
+  mut caught_up : Bool
+  faults : Array[String]
+  ///| What the host asked of the engine, for budgets.
+  mut wanted : Int
+  mut announced : Int
+  ///| Jobs end in any order and take any time, as on threads.
+  mut jumbled : Bool
+  ///| How many turns a copy waits before it reads anything.
+  mut copy_turns : Int
+  mut late : Array[(Int, (Int, Job))]
+}
+
+///| Devices that keep one folder in step over a virtual network and a virtual clock.
+struct Net {
+  dir : String
+  domain : seep::AppDomain
+  ids : Array[seep::DeviceIdentity]
+  roster : seep::SignedRoster
+  nodes : Array[Node]
+  links : Map[Int, (Int, Int)]
+  ///| Bytes on their way, by stream and sender. Only different streams or directions overtake.
+  wire : Map[Int, Array[Bytes]]
+  mut chunk_bytes : Int64
+  mut wire_bytes : Int64
+  ///| At most so many deliveries between two turns of a host. Many of them stand for a slow disk.
+  mut burst : Int
+  mut now : Int64
+  mut next_stream : Int
+  ///| Connections an engine gave up, which the devices make again.
+  redial : Array[(Int, Int)]
+  random : Random
+}
+
+let start_ms : Int64 = 1700000000000L
+
+fn scratch_dir() -> String {
+  let name = "/seep-fs-host-" + hex(must(fs_result(fs_ops::random_bytes(12))))
+  // Every commit is flushed, which takes far longer on a disk.
+  if fs_ops::mkdir_exclusive("/dev/shm" + name) is Ok(_) { return "/dev/shm" + name }
+  let path = must(fs_result(fs_ops::known_dir(fs_ops::KnownDir::Temp))) + name
+  must(fs_result(fs_ops::mkdir_exclusive(path)))
+  path
+}
+
+fn Net::new(count : Int, seed : Int) -> Net {
+  let domain = seep_ok(seep::AppDomain::new(seep::SeepAppProfile::{
+    app_id: "seep-fs-host-tests", major_version: 1, invite_prefix: "SFST", legacy_invite_prefixes: [],
+  }))
+  let ids : Array[seep::DeviceIdentity] = []
+  for i in 0..<count { ids.push(seep_ok(seep::DeviceIdentity::generate(domain, noise(32, 1000 + i), noise(32, 2000 + i), noise(64, 3000 + i)))) }
+  let key = noise(32, 4)
+  let roster = seep_ok(seep::SignedRoster::create(domain, noise(32, 5), ids[0], key, noise(32, 6), noise(32, 7)))
+  for i in 1..<count {
+    let _ = seep_ok(roster.sign_admit(ids[0], ids[i].device_card(), noise(32, 4000 + i), key, noise(32, 5000 + i), noise(32, 6000 + i)))
+  }
+  let net = Net::{
+    dir: scratch_dir(), domain, ids, roster, nodes: [], links: Map::new(), wire: Map::new(), chunk_bytes: 0L, wire_bytes: 0L, burst: 6,
+    now: start_ms, next_stream: 1, redial: [], random: Random::new(seed),
+  }
+  for i in 0..<count {
+    let fs = MemFs::new()
+    fs.watching = true
+    net.nodes.push(Node::{
+      fs, db: net.dir + "/" + i.to_string() + ".db", options: Options::default(), skew: 0L, host: None, engine: None,
+      caught_up: false, faults: [], wanted: 0, announced: 0,
+      jumbled: false, copy_turns: 0, late: [],
+    })
+  }
+  net
+}
+
+fn Net::start(self : Net) -> Unit { for i in 0..<self.nodes.length() { must(self.open(i)) } }
+
+fn Net::fs(self : Net, i : Int) -> MemFs { self.nodes[i].fs }
+
+fn Net::host(self : Net, i : Int) -> Host { present(self.nodes[i].host, "host") }
+
+fn Net::engine(self : Net, i : Int) -> seep::SeepEngine { present(self.nodes[i].engine, "engine") }
+
+fn Net::actor(self : Net, i : Int) -> Bytes { self.ids[i].device_card().actor_id() }
+
+fn Net::open(self : Net, i : Int) -> Result[Unit, String] {
+  let node = self.nodes[i]
+  let fs = node.fs
+  let vfs : dyn Vfs = fs
+  let host = Host::open_on(vfs, "", node.db, self.actor(i), node.options, self.now + node.skew, None, fn() { fs.step() is Ok(_) })?
+  let engine = seep_ok(seep::SeepEngine::new_with_epoch(self.domain, self.ids[i], self.roster, self.roster.epoch_id(),
+    seep_ok(self.roster.open_epoch(self.ids[i])), host.restore()?))
+  node.host = Some(host)
+  node.engine = Some(engine)
+  node.caught_up = false
+  Ok(())
+}
+
+fn Net::shut(self : Net, i : Int) -> Unit {
+  for stream in self.links.keys() {
+    if self.links.get(stream) is Some((a, b)) && (a == i || b == i) { self.cut(stream) }
+  }
+  if self.nodes[i].host is Some(host) { must(host.close()) }
+  self.nodes[i].host = None
+  self.nodes[i].engine = None
+  self.nodes[i].late = []
+}
+
+///| Keep some jobs of a host back, and say whether any wait.
+fn Net::delay_jobs(self : Net, i : Int, host : Host) -> Bool {
+  let node = self.nodes[i]
+  if !node.jumbled && node.copy_turns == 0 { return false }
+  while host.own_jobs.pop() is Some(item) {
+    let (_, job) = item
+    let turns = if job is Copy(_, _, _, _, _) && node.copy_turns > 0 { node.copy_turns } else if node.jumbled { self.random.below(4) } else { 0 }
+    node.late.push((turns, item))
+  }
+  let rest : Array[(Int, (Int, Job))] = []
+  for entry in node.late {
+    let (turns, item) = entry
+    if turns > 0 { rest.push((turns - 1, item)) } else { host.own_jobs.push(item) }
+  }
+  node.late = rest
+  rest.length() > 0
+}
+
+fn Net::reopen(self : Net, i : Int) -> Unit {
+  self.shut(i)
+  must(self.open(i))
+}
+
+fn Net::close(self : Net) -> Unit {
+  for i in 0..<self.nodes.length() { self.shut(i) }
+  must(fs_result(fs_ops::remove(self.dir, true)))
+}
+
+fn Net::link(self : Net, a : Int, b : Int) -> Int {
+  let stream = self.next_stream
+  self.next_stream = stream + 1
+  self.links.set(stream, (a, b))
+  self.wire.set(stream * 2, [])
+  self.wire.set(stream * 2 + 1, [])
+  let exporter = noise(32, 7000 + stream)
+  self.give(b, seep::SeepEvent::OpenStream(seep::StreamOpen::{
+    stream_id: stream, outbound: false, expected_fingerprint: None, peer_tls_key: self.ids[a].device_card().tls_public_key(),
+    exporter_secret: exporter,
+  }))
+  self.give(a, seep::SeepEvent::OpenStream(seep::StreamOpen::{
+    stream_id: stream, outbound: true, expected_fingerprint: Some(self.ids[b].device_card().fingerprint()),
+    peer_tls_key: self.ids[b].device_card().tls_public_key(), exporter_secret: exporter,
+  }))
+  stream
+}
+
+fn Net::link_all(self : Net) -> Unit {
+  for a in 0..<self.nodes.length() { for b in a + 1..<self.nodes.length() { let _ = self.link(a, b) } }
+}
+
+fn Net::cut(self : Net, stream : Int) -> Unit {
+  guard self.links.get(stream) is Some((a, b)) else { return }
+  self.links.remove(stream)
+  self.wire.remove(stream * 2)
+  self.wire.remove(stream * 2 + 1)
+  self.give(a, seep::SeepEvent::StreamClosed(stream))
+  self.give(b, seep::SeepEvent::StreamClosed(stream))
+}
+
+fn Net::cut_all(self : Net) -> Unit {
+  while self.redial.pop().is_some() {}
+  for stream in self.links.keys() { self.cut(stream) }
+}
+
+///| Step the engine of a node and hand its effects on.
+fn Net::give(self : Net, i : Int, event : seep::SeepEvent) -> Unit {
+  let node = self.nodes[i]
+  if node.fs.dead { return }
+  guard node.engine is Some(engine) && node.host is Some(host) else { return }
+  match event {
+    WantBlob(_) => node.wanted = node.wanted + 1
+    LocalDelta(_) => node.announced = node.announced + 1
+    _ => ()
+  }
+  let mut rosters : Array[Int] = []
+  for effect in engine.step(event, self.now) {
+    // Whatever a dead process still meant to do does not happen.
+    if node.fs.dead { return }
+    match effect {
+      Write(stream, data) => {
+        guard self.links.get(stream) is Some((a, _)) else { continue }
+        guard self.wire.get(stream * 2 + (if a == i { 0 } else { 1 })) is Some(queue) else { continue }
+        let mut at = 0
+        while at < data.length() {
+          let end = if data.length() - at < 16384 { data.length() } else { at + 16384 }
+          queue.push(data.slice(at, end))
+          at = end
+        }
+      }
+      PersistRoster(token, _) => rosters.push(token)
+      Close(stream) => {
+        if self.links.get(stream) is Some(pair) { self.redial.push(pair) }
+        self.cut(stream)
+      }
+      Fault(_, e) => node.faults.push(event_name(event) + ": " + e.to_string())
+      other => {
+        if other is PersistChunk(_, _, _, data) { self.chunk_bytes = self.chunk_bytes + data.length().to_int64() }
+        let _ = host.handle(other)
+      }
+    }
+  }
+  for token in rosters { self.give(i, seep::SeepEvent::DurableAck(token, true)) }
+}
+
+///| Let a node work once, and say whether it had anything to do.
+fn Net::work(self : Net, i : Int) -> Bool {
+  let node = self.nodes[i]
+  if node.fs.dead { return false }
+  guard node.host is Some(host) && node.engine is Some(engine) else { return false }
+  if !node.caught_up {
+    for stream in self.links.keys() {
+      if self.links.get(stream) is Some((a, b)) && (a == i || b == i) && engine.is_synchronized(stream) { node.caught_up = true }
+    }
+    if node.caught_up { host.caught_up() }
+  }
+  let late = self.delay_jobs(i, host)
+  let busy = host.tick(self.now + node.skew) || late
+  let events = host.take_events()
+  for event in events { self.give(i, event) }
+  busy || events.length() > 0
+}
+
+///| Deliver one piece of some stream.
+fn Net::deliver(self : Net) -> Bool {
+  let ready : Array[Int] = []
+  for key in self.wire.keys() { if self.wire.get(key) is Some(queue) && queue.length() > 0 { ready.push(key) } }
+  if ready.length() == 0 { return false }
+  ready.sort()
+  let key = ready[self.random.below(ready.length())]
+  guard self.wire.get(key) is Some(queue) && self.links.get(key / 2) is Some((a, b)) else { return false }
+  // Take what lies there at once, up to a random count, so that a long transfer stays cheap.
+  let count = 1 + self.random.below(8)
+  let (from, to) = if key % 2 == 0 { (a, b) } else { (b, a) }
+  for _ in 0..<count {
+    if queue.length() == 0 || self.links.get(key / 2).is_none() { break }
+    let data = queue[0]
+    queue.remove(0)
+    self.wire_bytes = self.wire_bytes + data.length().to_int64()
+    self.give(from, seep::SeepEvent::BytesWritten(key / 2, data.length()))
+    self.give(to, seep::SeepEvent::BytesReceived(key / 2, data))
+  }
+  true
+}
+
+fn Net::any_dead(self : Net) -> Bool {
+  for node in self.nodes { if node.fs.dead { return true } }
+  false
+}
+
+///| Run until `done` or until nothing happens for a while. A dead node ends the run as well.
+fn Net::run_until(self : Net, done : () -> Bool) -> Bool {
+  let mut quiet = 0
+  let mut rounds = 0
+  while quiet < 14 {
+    rounds = rounds + 1
+    if rounds > 200000 { panic("the folders never came to rest") }
+    if done() { return true }
+    if self.any_dead() { return false }
+    let mut busy = false
+    let first = self.random.below(self.nodes.length())
+    for k in 0..<self.nodes.length() { if self.work((first + k) % self.nodes.length()) { busy = true } }
+    for _ in 0..<1 + self.random.below(self.burst) { if self.deliver() { busy = true } }
+    if busy { quiet = 0; continue }
+    while self.redial.pop() is Some((a, b)) {
+      if self.nodes[a].host.is_some() && self.nodes[b].host.is_some() { let _ = self.link(a, b) }
+    }
+    quiet = quiet + 1
+    self.wait(100L)
+  }
+  done()
+}
+
+fn Net::wait(self : Net, ms : Int64) -> Unit {
+  self.now = self.now + ms
+  for i in 0..<self.nodes.length() { self.give(i, seep::SeepEvent::Timer) }
+}
+
+fn Net::settle(self : Net) -> Unit { let _ = self.run_until(fn() { false }) }
+
+///| Let that much time go by, with rest at its end.
+fn Net::pass(self : Net, ms : Int64) -> Unit {
+  self.wait(ms)
+  self.settle()
+}
+
+fn show(lines : Array[String]) -> String { "\n  " + lines.join("\n  ") }
+
+fn Net::describe(self : Net, i : Int) -> String {
+  let node = self.nodes[i]
+  let out = ["node " + i.to_string() + ":" + show(node.fs.tree())]
+  if node.host is Some(host) {
+    for issue in must(host.issues()) { out.push("issue " + issue.path + ": " + issue.detail) }
+    let status = must(host.status())
+    let state = match status.state {
+      Scanning => "scanning"
+      Idle => "idle"
+      Waiting => "waiting for a peer"
+      ConfirmDeletes(n) => n.to_string() + " deletions held back"
+      RootMissing => "no root"
+      Broken(why) => "broken: " + why
+    }
+    out.push(state + ", wants " + host.wants.length().to_string() + ", unshown " + status.unshown.to_string())
+  }
+  for fault in node.faults { out.push("fault " + fault) }
+  out.join("\n")
+}
+
+///| All trees are alike, nothing is left to do and every context is without holes.
+fn Net::expect_same(self : Net) -> Unit {
+  let tree = self.fs(0).tree()
+  for i in 0..<self.nodes.length() {
+    if self.fs(i).tree() != tree { panic("the trees differ\n" + self.describe(0) + "\n" + self.describe(i)) }
+    self.expect_sound(i)
+  }
+}
+
+fn Net::expect_sound(self : Net, i : Int) -> Unit {
+  let host = self.host(i)
+  let status = must(host.status())
+  check(status.state == FolderState::Idle && status.issues == 0 && status.unshown == 0, "not at rest\n" + self.describe(i))
+  check(self.nodes[i].faults.length() == 0, "the engine reported a fault\n" + self.describe(i))
+  self.expect_stored(i)
+}
+
+///| The index holds exactly what the engine holds.
+fn Net::expect_stored(self : Net, i : Int) -> Unit {
+  let live = self.engine(i).snapshot()
+  let kept = must(self.host(i).restore())
+  let ctx = kept.causal_context()
+  check(ctx.equals(live.causal_context()), "the stored context differs")
+  for range in ctx.ranges() {
+    let (_, first, _) = range
+    check(first == 1L, "the context has a hole before " + first.to_string())
+  }
+  check(kept.live_state_digest() == live.live_state_digest(), "the stored versions differ")
+}
+
+fn Net::expect_tree(self : Net, i : Int, expected : Array[String]) -> Unit {
+  if self.fs(i).tree() != expected { panic("expected" + show(expected) + "\n" + self.describe(i)) }
+}
+
+///| Contents of all files, with those in the trash.
+fn all_contents(fs : MemFs, trash : Bool) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  let lines : Array[String] = []
+  fs.walk("", true, lines)
+  for line in lines {
+    if line.starts_with(trash_dir) && !trash || line.starts_with(stage_prefix) { continue }
+    if line.starts_with(marker_name) || line.ends_with("/") || line.contains(" -> ") { continue }
+    out.set(line.split(" ")[1], true)
+  }
+  out
+}
+
+fn event_name(event : seep::SeepEvent) -> String {
+  match event {
+    OpenStream(_) => "OpenStream"
+    BytesReceived(_, _) => "BytesReceived"
+    BytesWritten(_, _) => "BytesWritten"
+    RegisterBlob(_, _, _) => "RegisterBlob"
+    WantBlob(_) => "WantBlob"
+    ForgetBlob(_) => "ForgetBlob"
+    LocalDelta(_) => "LocalDelta"
+    DurableAck(_, saved) => if saved { "DurableAck" } else { "DurableAck, not saved" }
+    ChunkRead(_, _) => "ChunkRead"
+    LocalChunksResolved(_, _) => "LocalChunksResolved"
+    _ => "event"
+  }
+}

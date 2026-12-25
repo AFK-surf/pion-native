@@ -1,0 +1,105 @@
+import "seep_fs"
+
+let marker_name : String = ".seep-folder"
+let trash_dir : String = ".seep-trash"
+let stage_prefix : String = ".seep-tmp-"
+
+fn hex(bytes : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let out = StringBuilder::new()
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    out.write_string(digits.slice(b >> 4, (b >> 4) + 1))
+    out.write_string(digits.slice(b & 15, (b & 15) + 1))
+  }
+  out.to_string()
+}
+
+fn lower(s : String) -> String {
+  let mut plain = true
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 { plain = false; break }
+  }
+  if plain { return s }
+  let letters = "abcdefghijklmnopqrstuvwxyz"
+  let out = StringBuilder::new()
+  let mut from = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      out.write_string(s.slice(from, i))
+      out.write_string(letters.slice(c - 65, c - 64))
+      from = i + 1
+    }
+  }
+  out.write_string(s.slice(from, s.length()))
+  out.to_string()
+}
+
+fn parent_of(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 {
+    if path.code_unit_at(i) == 47 { return path.slice(0, i) }
+    i = i - 1
+  }
+  ""
+}
+
+fn base_of(path : String) -> String {
+  let parent = parent_of(path)
+  if parent == "" { path } else { path.slice(parent.length() + 1, path.length()) }
+}
+
+fn join(dir : String, name : String) -> String { if dir == "" { name } else { dir + "/" + name } }
+
+fn depth_of(path : String) -> Int {
+  let mut n = 0
+  for i in 0..<path.length() { if path.code_unit_at(i) == 47 { n = n + 1 } }
+  n
+}
+
+///| Names the host keeps for itself, never a synchronized path. The root marker counts in any case,
+///| since a case-insensitive disk would open it under every spelling.
+fn is_reserved(path : String) -> Bool {
+  for segment in path.split("/") {
+    let name = lower(segment)
+    if name == marker_name || name == trash_dir || name == ".seepignore" || name.starts_with(stage_prefix) {
+      return true
+    }
+  }
+  false
+}
+
+///| Files that come and go with the host's own work, where a change says nothing about the folder.
+fn is_own_file(name : String) -> Bool { name == trash_dir || name.starts_with(stage_prefix) }
+
+///| Whether a link at `path` names something inside the root, judged by its text alone.
+fn is_link_inside(path : String, target : String) -> Bool {
+  if target == "" || target.starts_with("/") || target.contains("\\") || target.contains(":") ||
+  target.contains("\u{0000}") { return false }
+  let mut depth = depth_of(path)
+  for segment in target.split("/") {
+    if segment == ".." {
+      depth = depth - 1
+      if depth < 0 { return false }
+    } else if segment != "" && segment != "." {
+      depth = depth + 1
+    }
+  }
+  true
+}
+
+///| The key of a path found on disk, or why it cannot have one.
+fn key_of(path : String) -> Result[String, String] {
+  if is_reserved(path) { return Err("reserved name") }
+  seep_fs::normalize_rel_path(path)
+}
+
+///| The normalized spelling of a path that may not be a valid key.
+fn seep_fs_key(path : String) -> String {
+  match seep_fs::normalize_rel_path(path) {
+    Ok(key) => key
+    Err(_) => path
+  }
+}

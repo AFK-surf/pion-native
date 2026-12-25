@@ -1,0 +1,178 @@
+import "fs_ops"
+
+///| What a scan needs to know about one directory entry. Links are never followed.
+#derive(Eq)
+pub struct Stat {
+  pub kind : fs_ops::FileKind
+  pub size : Int64
+  pub mtime_ns : Int64
+  pub mode : Int
+  pub dev : Int64
+  pub ino : Int64
+}
+
+pub struct DirItem {
+  pub name : String
+  pub stat : Stat
+}
+
+///| Answer of a change watcher: nothing usable, or the paths that changed since the last poll.
+///| `overflow` means that some changes were lost, so that the whole tree has to be read.
+pub enum WatchPoll {
+  Unavailable
+  Changes(Array[String], Bool)
+}
+
+///| Everything the host does to a working tree. Paths are relative to the root and `/`-separated,
+///| `""` is the root itself, and no operation follows a link. Namespace changes (`rename`, `mkdir`,
+///| `unlink`, ...) are not flushed until `sync_dir` ran for the directories they touched.
+pub trait Vfs {
+  fn list(self : Self, rel : String) -> Result[Array[DirItem], fs_ops::FsError]
+  fn stat(self : Self, rel : String) -> Result[Stat, fs_ops::FsError]
+  fn read_link(self : Self, rel : String) -> Result[String, fs_ops::FsError]
+  ///| Up to `len` bytes at `offset`, fewer only at the end of the file.
+  fn read(self : Self, rel : String, offset : Int64, len : Int) -> Result[Bytes, fs_ops::FsError]
+  ///| Create an empty file, `AlreadyExists` if the name is taken.
+  fn create(self : Self, rel : String) -> Result[Unit, fs_ops::FsError]
+  fn write(self : Self, rel : String, offset : Int64, data : Bytes) -> Result[Unit, fs_ops::FsError]
+  fn sync_file(self : Self, rel : String) -> Result[Unit, fs_ops::FsError]
+  ///| Move a regular file, never over an existing entry (`AlreadyExists`).
+  fn rename(self : Self, src : String, dst : String) -> Result[Unit, fs_ops::FsError]
+  fn unlink(self : Self, rel : String) -> Result[Unit, fs_ops::FsError]
+  fn rmdir(self : Self, rel : String) -> Result[Unit, fs_ops::FsError]
+  ///| Create one directory whose parent exists.
+  fn mkdir(self : Self, rel : String) -> Result[Unit, fs_ops::FsError]
+  fn symlink(self : Self, target : String, rel : String) -> Result[Unit, fs_ops::FsError]
+  ///| Set mode and time, and return what the filesystem kept.
+  fn set_meta(self : Self, rel : String, mode : Int, mtime_ns : Int64) -> Result[Unit, fs_ops::FsError]
+  fn sync_dir(self : Self, rel : String) -> Result[Unit, fs_ops::FsError]
+  ///| Empty the drive's own cache once at the end of a batch, where that differs from `sync_file`.
+  fn flush_drive(self : Self) -> Result[Unit, fs_ops::FsError]
+  fn watch(self : Self) -> WatchPoll
+}
+
+fn stat_of(s : fs_ops::StatEx) -> Stat {
+  Stat::{ kind: s.kind, size: s.size, mtime_ns: s.mtime_ns(), mode: s.mode & 0xFFF, dev: s.dev, ino: s.ino }
+}
+
+///| The working tree on disk, reached only through no-follow operations below `root`.
+struct DiskFs {
+  root : String
+  mut watcher : Option[fs_ops::FsWatch]
+  mut watch_tried : Bool
+}
+
+fn DiskFs::new(root : String) -> DiskFs { DiskFs::{ root, watcher: None, watch_tried: false } }
+
+impl Vfs for DiskFs {
+  fn list(self : DiskFs, rel : String) -> Result[Array[DirItem], fs_ops::FsError] {
+    let out : Array[DirItem] = []
+    for entry in fs_ops::read_dir_stat_under(self.root, rel)? {
+      out.push(DirItem::{ name: entry.name, stat: stat_of(entry.stat) })
+    }
+    Ok(out)
+  }
+
+  fn stat(self : DiskFs, rel : String) -> Result[Stat, fs_ops::FsError] {
+    Ok(stat_of(fs_ops::stat_ex_under(self.root, rel)?))
+  }
+
+  fn read_link(self : DiskFs, rel : String) -> Result[String, fs_ops::FsError] {
+    fs_ops::readlink_under_nofollow(self.root, rel)
+  }
+
+  fn read(self : DiskFs, rel : String, offset : Int64, len : Int) -> Result[Bytes, fs_ops::FsError] {
+    let file = fs_ops::open_ro_under_nofollow(self.root, rel)?
+    let data = file.read_at(offset, len)
+    let closed = file.close()
+    let bytes = data?
+    closed?
+    Ok(bytes)
+  }
+
+  fn create(self : DiskFs, rel : String) -> Result[Unit, fs_ops::FsError] {
+    fs_ops::create_excl_under_nofollow(self.root, rel)
+  }
+
+  fn write(self : DiskFs, rel : String, offset : Int64, data : Bytes) -> Result[Unit, fs_ops::FsError] {
+    fs_ops::write_at_under_nofollow(self.root, rel, data, offset)
+  }
+
+  fn sync_file(self : DiskFs, rel : String) -> Result[Unit, fs_ops::FsError] {
+    let file = fs_ops::open_ro_under_nofollow(self.root, rel)?
+    let synced = file.fsync()
+    file.close()?
+    if synced is Err(_) {
+      // Windows flushes only through a handle that may write.
+      return fs_ops::write_at_under_nofollow(self.root, rel, Bytes::new(0), 0L, sync=true)
+    }
+    synced
+  }
+
+  fn rename(self : DiskFs, src : String, dst : String) -> Result[Unit, fs_ops::FsError] {
+    fs_ops::publish_noreplace_under_nofollow(self.root, src, dst, sync_dir=false)
+  }
+
+  fn unlink(self : DiskFs, rel : String) -> Result[Unit, fs_ops::FsError] {
+    fs_ops::unlink_under_nofollow(self.root, rel)
+  }
+
+  fn rmdir(self : DiskFs, rel : String) -> Result[Unit, fs_ops::FsError] {
+    fs_ops::rmdir_under_nofollow(self.root, rel)
+  }
+
+  fn mkdir(self : DiskFs, rel : String) -> Result[Unit, fs_ops::FsError] {
+    fs_ops::mkdir_under_nofollow(self.root, rel, mode=0x1ED, sync_dir=false)
+  }
+
+  fn symlink(self : DiskFs, target : String, rel : String) -> Result[Unit, fs_ops::FsError] {
+    fs_ops::symlink_under_nofollow(self.root, target, rel, sync_dir=false)
+  }
+
+  fn set_meta(self : DiskFs, rel : String, mode : Int, mtime_ns : Int64) -> Result[Unit, fs_ops::FsError] {
+    let _ = fs_ops::set_meta_under_nofollow(self.root, rel, mode, mtime_ns)?
+    Ok(())
+  }
+
+  fn sync_dir(self : DiskFs, rel : String) -> Result[Unit, fs_ops::FsError] {
+    match fs_ops::sync_dir_under_nofollow(self.root, rel) {
+      Err(Unsupported) => Ok(())
+      other => other
+    }
+  }
+
+  fn flush_drive(self : DiskFs) -> Result[Unit, fs_ops::FsError] {
+    match fs_ops::sync_dir_under_nofollow(self.root, "", full=true) {
+      Err(Unsupported) => Ok(())
+      other => other
+    }
+  }
+
+  fn watch(self : DiskFs) -> WatchPoll {
+    if !self.watch_tried {
+      self.watch_tried = true
+      if fs_ops::FsWatch::open(self.root) is Ok(watcher) { self.watcher = Some(watcher) }
+    }
+    guard self.watcher is Some(watcher) else { return Unavailable }
+    match watcher.poll(0) {
+      Ok(batch) => {
+        let paths : Array[String] = []
+        for event in batch.events { paths.push(event.rel_path) }
+        Changes(paths, batch.overflow)
+      }
+      Err(_) => {
+        watcher.close()
+        self.watcher = None
+        Unavailable
+      }
+    }
+  }
+}
+
+///| Whether looking said that nothing has this name. Any other failure says nothing.
+fn is_gone(found : Result[Stat, fs_ops::FsError]) -> Bool {
+  match found {
+    Err(NotFound) | Err(NotDirectory) => true
+    _ => false
+  }
+}

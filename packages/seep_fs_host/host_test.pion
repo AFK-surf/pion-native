@@ -1,626 +1,81 @@
+import "crypto_accel"
 import "dstate_sync"
-import "sqlite"
 import "fs_ops"
 import "seep"
 import "seep_fs"
 
-fn require_ok[T, E](result : Result[T, E], operation : String) -> T {
-  match result {
-    Ok(value) => value
-    Err(_) => panic(operation)
-  }
+test "a folder with files, directories, links, modes and times appears on the other device" {
+  let net = Net::new(2, 1)
+  let a = net.fs(0)
+  a.text("readme.txt", "hello")
+  a.put("empty", Bytes::new(0))
+  a.put("media/film.bin", noise(3 * dstate_sync::fastcdc_avg_size + 77, 5))
+  a.text("bin/run", "#!/bin/sh")
+  a.by_user(fn() { a.set_meta("bin/run", 0x1ED, 1650000000123456789L) })
+  a.by_user(fn() { a.mkdir("nothing here") })
+  a.by_user(fn() { a.symlink("../readme.txt", "bin/link") })
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  check(a.tree().length() == 8, "something is missing" + show(a.tree()))
+  let copy = must(fs_result(net.fs(1).stat("bin/run")))
+  check(copy.mtime_ns == 1650000000123456789L && copy.mode == 0x1ED, "mode or time was not kept")
+  net.close()
 }
 
-fn host_result[T](result : Result[T, String]) -> T {
-  match result {
-    Ok(value) => value
-    Err(e) => panic(e)
-  }
+test "edits, moves and deletions follow, and what they replace goes to the trash" {
+  let net = Net::new(2, 2)
+  let (a, b) = (net.fs(0), net.fs(1))
+  let film = noise(4 * dstate_sync::fastcdc_avg_size, 6)
+  a.put("media/film.bin", film)
+  a.text("note.txt", "one")
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  b.text("note.txt", "two")
+  net.settle()
+  net.expect_same()
+  check(a.content("note.txt") == Some("two".to_bytes()), "the edit did not arrive")
+  let bytes = net.chunk_bytes
+  a.move_to("media", "archive")
+  net.settle()
+  net.expect_same()
+  check(b.content("archive/film.bin") == Some(film) && b.content("media/film.bin").is_none(), "the move did not arrive")
+  check(net.chunk_bytes == bytes, "a move downloaded content again")
+  b.erase("archive")
+  net.settle()
+  net.expect_same()
+  net.expect_tree(0, a.tree())
+  check(a.content("archive/film.bin").is_none(), "the deletion did not arrive")
+  let kept = all_contents(a, true)
+  check(kept.get(hex(crypto_accel_hash(film)).slice(0, 12)).is_some(), "the deleted file is not in the trash")
+  check(kept.get(hex(crypto_accel_hash("one".to_bytes())).slice(0, 12)).is_some(), "the replaced file is not in the trash")
+  net.pass(net.nodes[0].options.retention_ms + 60001L)
+  check(all_contents(a, true).length() == 1, "the trash outlived its time")
+  check(must(fs_result(a.list(trash_dir))).length() == 0, "empty directories were left in the trash")
+  net.close()
 }
 
-fn fixture_bytes(n : Int, seed : Int) -> Bytes {
-  let data = Bytes::new(n)
-  for i in 0..<n {
-    data[i] = ((i + seed + i / 257) & 255).to_byte()
-  }
-  data
-}
+fn crypto_accel_hash(data : Bytes) -> Bytes { crypto_accel::blake3(data) }
 
-fn identity(domain : seep::AppDomain, seed : Int) -> seep::DeviceIdentity {
-  require_ok(seep::DeviceIdentity::generate(domain, fixture_bytes(32, seed), fixture_bytes(32, seed + 32),
-    fixture_bytes(64, seed + 64)), "identity")
-}
-
-struct Group {
-  root : String
-  domain : seep::AppDomain
-  ids : Array[seep::DeviceIdentity]
-  roster : seep::SignedRoster
-  hosts : Array[Host]
-  links : Map[Int, (Int, Int)]
-  queue : Array[(Int, seep::SeepEffect)]
-  mut now : Int64
-  mut cursor : Int
-  mut next_stream : Int
-}
-
-fn temp_root() -> String {
-  let parent = require_ok(fs_ops::known_dir(fs_ops::KnownDir::Temp), "temporary directory")
-  let suffix = require_ok(fs_ops::random_bytes(16), "temporary path randomness")
-  let path = parent + "/seep-fs-host-" + hex(suffix)
-  require_ok(fs_ops::mkdir_exclusive(path), "reserve temporary root")
-  path
-}
-
-fn Group::new(count : Int) -> Group {
-  let root = temp_root()
-  let domain = require_ok(seep::AppDomain::new(seep::SeepAppProfile::{
-    app_id: "seep-fs-host-tests", major_version: 1, invite_prefix: "SFST", legacy_invite_prefixes: [],
-  }), "domain")
-  let ids : Array[seep::DeviceIdentity] = []
-  for i in 0..<count { ids.push(identity(domain, 1 + i)) }
-  let group_key = fixture_bytes(32, 4)
-  let roster = require_ok(seep::SignedRoster::create(domain, fixture_bytes(32, 5), ids[0], group_key,
-    fixture_bytes(32, 6), fixture_bytes(32, 7)), "roster")
-  for i in 1..<count {
-    let _ = require_ok(roster.sign_admit(ids[0], ids[i].device_card(), fixture_bytes(32, 8 + i), group_key,
-      fixture_bytes(32, 12 + i), fixture_bytes(32, 16 + i)), "admit peer")
-  }
-  let g = Group::{root, domain, ids, roster, hosts: [], links: Map::new(), queue: [], now: 0L, cursor: 0, next_stream: 1}
-  for i in 0..<count { require_ok(fs_ops::mkdir_exclusive(g.tree(i)), "working tree") }
-  g
-}
-
-fn Group::tree(self : Group, node : Int) -> String { self.root + "/node-" + node.to_string() }
-
-fn Group::open(self : Group, node : Int) -> Host {
-  let (host, effects) = host_result(Host::open(self.tree(node), self.tree(node) + ".db", self.domain, self.ids[node], self.roster,
-    require_ok(self.roster.open_epoch(self.ids[node]), "open epoch"), self.now))
-  self.enqueue(node, effects)
-  host
-}
-
-fn Group::start(self : Group) -> Unit {
-  for i in 0..<self.ids.length() { self.hosts.push(self.open(i)) }
-}
-
-fn Group::close(self : Group) -> Unit {
-  for node in self.hosts { host_result(node.close()) }
-  require_ok(fs_ops::remove(self.root, true), "remove temporary fixture")
-}
-
-fn Group::write(self : Group, node : Int, path : String, bytes : Bytes) -> Unit {
-  require_ok(fs_ops::write_atomic_under_nofollow(self.tree(node), path, bytes), "write " + path)
-}
-
-fn Group::expect(self : Group, node : Int, path : String, content : Bytes) -> Unit {
-  guard fs_ops::read_under_nofollow(self.tree(node), path) is Ok(read) && read.data == content else {
-    panic(self.tree(node) + "/" + path + " did not match expected bytes")
-  }
-}
-
-fn Group::expect_missing(self : Group, node : Int, path : String) -> Unit {
-  guard fs_ops::stat_ex_under(self.tree(node), path) is Err(NotFound) else { panic(path + " must be absent") }
-}
-
-fn Group::enqueue(self : Group, node : Int, effects : Array[seep::SeepEffect]) -> Unit {
-  for e in effects { self.queue.push((node, e)) }
-}
-
-fn Group::event(self : Group, node : Int, event : seep::SeepEvent) -> Unit {
-  self.enqueue(node, host_result(self.hosts[node].step(event, self.now)))
-}
-
-fn Group::connect(self : Group, left : Int, right : Int) -> Int {
-  let stream = self.next_stream
-  self.next_stream = stream + 1
-  self.links.set(stream, (left, right))
-  let exporter = fixture_bytes(32, 37 + 4 * stream)
-  self.event(right, seep::SeepEvent::OpenStream(seep::StreamOpen::{
-    stream_id: stream,
-    outbound: false,
-    expected_fingerprint: None,
-    peer_tls_key: self.ids[left].device_card().tls_public_key(),
-    exporter_secret: exporter,
-  }))
-  self.event(left, seep::SeepEvent::OpenStream(seep::StreamOpen::{
-    stream_id: stream,
-    outbound: true,
-    expected_fingerprint: Some(self.ids[right].device_card().fingerprint()),
-    peer_tls_key: self.ids[right].device_card().tls_public_key(),
-    exporter_secret: exporter,
-  }))
-  stream
-}
-
-fn Group::disconnect(self : Group, stream : Int) -> Unit {
-  guard self.links.get(stream) is Some((left, right)) else { panic("disconnect missing stream") }
-  self.links.remove(stream)
-  self.event(left, seep::SeepEvent::StreamClosed(stream))
-  self.event(right, seep::SeepEvent::StreamClosed(stream))
-}
-
-fn Group::pump_until(self : Group, done : () -> Bool) -> Unit {
-  let limit = self.cursor + 100000
-  while self.cursor < self.queue.length() && !done() {
-    if self.cursor == limit { panic("peer queue did not quiesce") }
-    let (node, effect) = self.queue[self.cursor]
-    self.cursor = self.cursor + 1
-    match effect {
-      Write(stream, data) => {
-        guard self.links.get(stream) is Some((left, right)) else { continue }
-        let target = if node == left { right } else { left }
-        let mut offset = 0
-        let buffers : Array[Bytes] = []
-        while offset < data.length() {
-          let end = if data.length() - offset < 16384 { data.length() } else { offset + 16384 }
-          buffers.push(data.slice(offset, end))
-          offset = end
-        }
-        self.enqueue(target, host_result(self.hosts[target].receive(stream, buffers, self.now)))
-      }
-      Authenticated(_, _) | RosterUpdated(_) => ()
-      Close(id) => if self.links.get(id).is_some() { panic("unexpected stream closure " + id.to_string()) }
-      Fault(_, e) => panic(e.to_string())
-      _ => panic("unexpected unhandled effect")
-    }
-  }
-}
-
-fn Group::settle(self : Group) -> Unit {
-  self.pump_until(fn() { false })
-  for _ in 0..<4 {
-    self.now = self.now + 50L
-    for i in 0..<self.hosts.length() { self.event(i, seep::SeepEvent::Timer) }
-    self.pump_until(fn() { false })
-  }
-}
-
-fn Group::scan(self : Group, node : Int) -> Unit {
-  self.now = self.now + 1L
-  self.enqueue(node, host_result(self.hosts[node].scan(self.now)))
-}
-
-test "two Seep peers synchronize a real multichunk file" {
-  let g = Group::new(2)
-  let bytes = fixture_bytes(5 * dstate_sync::fastcdc_avg_size + 107, 21)
-  g.write(0, "document.bin", bytes)
-  g.start()
-  let _ = g.connect(0, 1)
-  g.settle()
-  g.expect(1, "document.bin", bytes)
-  g.close()
-}
-
-test "watch scan syncs modifications and rename, ignores excluded files, and archives deletion" {
-  let g = Group::new(2)
-  let bytes = fixture_bytes(5 * dstate_sync::fastcdc_avg_size + 107, 23)
-  let changed = bytes.slice(0, bytes.length())
-  changed[dstate_sync::fastcdc_avg_size + 400] = 183.to_byte()
-  g.write(0, ".seepignore", "*.local\n".to_bytes())
-  g.write(0, "notes/rename.txt", "rename bytes".to_bytes())
-  g.write(0, "large.bin", bytes)
-  g.write(0, "hidden.local", "private".to_bytes())
-  g.start()
-  let _ = g.connect(0, 1)
-  g.settle()
-  g.expect(1, "large.bin", bytes)
-  g.expect_missing(1, "hidden.local")
-  g.expect_missing(1, ".seepignore")
-
-  g.write(0, "large.bin", changed)
-  let new_ref = require_ok(seep::build_blob_manifest(changed), "expected changed manifest")
-  let mut observed = false
-  for _ in 0..<20 {
-    g.now = g.now + 1L
-    g.enqueue(0, host_result(g.hosts[0].poll(200, g.now)))
-    if g.hosts[0].engine.blob_manifest(new_ref.digest).is_some() { observed = true; break }
-  }
-  if !observed { panic("watch did not reconcile the local edit") }
-  g.settle()
-  g.expect(1, "large.bin", changed)
-
-  require_ok(fs_ops::publish_noreplace_under_nofollow(g.tree(0), "notes/rename.txt", "notes/renamed.txt"), "rename locally")
-  g.scan(0)
-  g.settle()
-  g.expect_missing(1, "notes/rename.txt")
-  g.expect(1, "notes/renamed.txt", "rename bytes".to_bytes())
-
-  require_ok(fs_ops::unlink_under_nofollow(g.tree(0), "large.bin"), "delete locally")
-  g.scan(0)
-  g.settle()
-  g.expect_missing(1, "large.bin")
-  let archives = require_ok(g.hosts[1].index.query("SELECT path FROM trash ORDER BY archived_ms, path",
-    sqlite::Params::new()), "list archive index")
-  let mut found = false
-  for i in 0..<archives.rows() {
-    if archives.string(i, 0) is Some(path) && path.ends_with("/large.bin") &&
-    fs_ops::read_under_nofollow(g.tree(1), path) is Ok(saved) && saved.data == changed { found = true }
-  }
-  if !found { panic("removed version missing from trash") }
-  host_result(g.hosts[1].purge_trash(g.now + seep_fs::default_retention_ms()))
-  let entries = require_ok(g.hosts[1].index.query("SELECT path FROM trash", sqlite::Params::new()), "purged archive index")
-  if entries.rows() != 0 { panic("expired archives retained") }
-  g.close()
-}
-
-test "three offline writers converge on identical conflicts without seeding duplicate staged blobs" {
-  let g = Group::new(3)
-  g.write(0, "shared.txt", "common base".to_bytes())
-  g.start()
-  let first = g.connect(0, 1)
-  let second = g.connect(0, 2)
-  g.settle()
-  for i in 0..<3 { g.expect(i, "shared.txt", "common base".to_bytes()) }
-  g.disconnect(first)
-  g.disconnect(second)
-  g.settle()
-  for i in 0..<3 {
-    g.write(i, "shared.txt", ("offline " + i.to_string()).to_bytes())
-    g.scan(i)
-  }
-  let _ = g.connect(0, 1)
-  let _ = g.connect(0, 2)
-  let _ = g.connect(1, 2)
-  g.settle()
-  let store = g.hosts[0].engine.snapshot()
-  let view = seep_fs::project(store, "shared.txt", [])
-  if view.conflicts.length() != 2 { panic("expected two deterministic conflict copies") }
-  let expected : Map[String, Bytes] = Map::new()
-  for node in 0..<3 {
-    let entries = require_ok(fs_ops::read_dir_under_nofollow(g.tree(node), ""), "list projected files")
-    let bodies : Map[String, Bool] = Map::new()
-    for entry in entries {
-      if entry.kind != fs_ops::FileKind::File { continue }
-      let read = require_ok(fs_ops::read_under_nofollow(g.tree(node), entry.name), "read projected file")
-      bodies.set(fs_text(read.data), true)
-      if node == 0 { expected.set(entry.name, read.data) }
-      else if expected.get(entry.name) != Some(read.data) { panic("non-deterministic filename or bytes") }
-    }
-    if bodies.length() != 3 { panic("missing one concurrent edit") }
-    for i in 0..<3 {
-      if bodies.get("offline " + i.to_string()).is_none() { panic("missing edited contents") }
-    }
-    let staged = require_ok(g.hosts[node].index.stages(), "list stage index")
-    if staged.length() != 0 { panic("retained a duplicate staged blob after publication") }
-  }
-  g.close()
-}
-
-test "a receiver restores verified SQLite chunk progress across restart" {
-  let g = Group::new(2)
-  let bytes = fixture_bytes(8 * dstate_sync::fastcdc_avg_size + 83, 31)
-  let manifest = require_ok(seep::build_blob_manifest(bytes), "expected large-file manifest")
-  g.write(0, "restart.bin", bytes)
-  g.start()
-  let stream = g.connect(0, 1)
-  g.pump_until(fn() {
-    g.hosts[1].engine.bitfield(manifest.digest) is Some(bits) && bits.has(0)
-  })
-  guard g.hosts[1].engine.bitfield(manifest.digest) is Some(bits) && bits.has(0) &&
-  !bits.has(manifest.chunk_count() - 1) else { panic("could not interrupt a partial transfer") }
-  g.expect_missing(1, "restart.bin")
-  let _ = g.links.remove(stream)
-  g.cursor = g.queue.length()
-  g.event(0, seep::SeepEvent::StreamClosed(stream))
-  host_result(g.hosts[1].close())
-  g.hosts[1] = g.open(1)
-  guard g.hosts[1].engine.bitfield(manifest.digest) is Some(restored) && restored.has(0) &&
-  !restored.has(manifest.chunk_count() - 1) else { panic("verified chunk was not restored from SQLite") }
-  let _ = g.connect(0, 1)
-  g.settle()
-  g.expect(1, "restart.bin", bytes)
-  g.close()
-}
-
-test "an index hit cannot seed unchecked bytes, and watcher overflow rescans files" {
-  let g = Group::new(1)
-  let good = "first version".to_bytes()
-  let bad = "other version".to_bytes()
-  g.write(0, "seed.txt", good)
-  g.start()
-  let host = g.hosts[0]
-  let manifest = require_ok(seep::build_blob_manifest(good), "expected seed manifest")
-  let request = seep::ChunkRequest::{digest: manifest.digest, index: 0}
-  if host_result(host.read_chunk(request, 0L, good.length())) != good { panic("indexed worktree read failed") }
-  g.write(0, "seed.txt", bad)
-  if host_result(host.read_chunk(request, 0L, good.length())).length() != 0 { panic("stale file was advertised") }
-  guard host.entries.get("seed.txt") is Some(entry) else { panic("missing indexed worktree entry") }
-  let current = require_ok(fs_ops::stat_ex_under(g.tree(0), "seed.txt"), "changed file stat")
-  // Simulate a cache hit even though the disk bytes no longer match the manifest.
-  host_result(host.save_file(IndexChange::Save(IndexedFile::{..entry, stamp: stamp(current)})))
-  if host_result(host.read_chunk(request, 0L, good.length())).length() != 0 { panic("hash mismatch escaped verification") }
-  guard host_result(host.load_blob(manifest.digest)) is BlobUnavailable(_) else { panic("loaded a stale seed") }
-
-  let new = "detected after overflow".to_bytes()
-  g.write(0, "seed.txt", new)
-  let output : Array[seep::SeepEffect] = []
-  host_result(host.scan_watch(fs_ops::WatchBatch::{events: [], overflow: true, next_token: None}, output))
-  let ref = require_ok(seep::build_blob_manifest(new), "expected overflow manifest")
-  guard host.engine.blob_manifest(ref.digest).is_some() else { panic("overflow did not recover missed changes") }
-  g.close()
-}
-
-test "incoming projection preserves a file that appeared before a watcher event" {
-  let g = Group::new(2)
-  g.write(0, "occupied.txt", "remote bytes".to_bytes())
-  g.start()
-  // Put a local file in the receiver's tree after its scan and before remote
-  // content is assembled. The host must not replace it even with no index row.
-  g.write(1, "occupied.txt", "local bytes".to_bytes())
-  let _ = g.connect(0, 1)
-  g.settle()
-  g.expect(1, "occupied.txt", "local bytes".to_bytes())
-  guard g.hosts[1].entries.get("occupied.txt").is_none() else { panic("untracked file was claimed by projection") }
-  g.scan(1)
-  g.settle()
-  let store = g.hosts[1].engine.snapshot()
-  if seep_fs::project(store, "occupied.txt", []).conflicts.length() != 1 { panic("untracked local edit was not preserved as a version") }
-  g.close()
-}
-
-fn two_conflicting_editors() -> (Group, String) {
-  let g = Group::new(2)
-  g.write(0, "shared.txt", "base".to_bytes())
-  g.start()
-  let link = g.connect(0, 1)
-  g.settle()
-  g.disconnect(link)
-  g.settle()
-  for node in 0..<2 {
-    g.write(node, "shared.txt", ("offline edit " + node.to_string()).to_bytes())
-    g.scan(node)
-  }
-  let _ = g.connect(0, 1)
-  g.settle()
-  let view = seep_fs::project(g.hosts[0].engine.snapshot(), "shared.txt", [])
-  if view.conflicts.length() != 1 { panic("expected one conflict") }
-  (g, view.conflicts[0].rel_path)
-}
-
-test "deleting a conflict copy retires its birth on both peers and after reopen" {
-  let (g, conflict) = two_conflicting_editors()
-  require_ok(fs_ops::unlink_under_nofollow(g.tree(0), conflict), "delete local conflict copy")
-  g.scan(0)
-  g.settle()
-  for node in 0..<2 {
-    g.expect_missing(node, conflict)
-    host_result(g.hosts[node].close())
-    g.hosts[node] = g.open(node)
-    g.expect_missing(node, conflict)
-  }
-  g.close()
-}
-
-test "editing a conflict consumes the original conflict and syncs the ordinary file once" {
-  let (g, conflict) = two_conflicting_editors()
-  let new = "kept and edited".to_bytes()
-  g.write(0, conflict, new)
-  g.scan(0)
-  g.settle()
-  g.scan(0)
-  g.settle()
-  for node in 0..<2 {
-    g.expect(node, conflict, new)
-    let store = g.hosts[node].engine.snapshot()
-    if !store.is_live(conflict) || seep_fs::project(store, "shared.txt", []).conflicts.length() != 0 {
-      panic("edited conflict was recreated as a second copy")
-    }
-  }
-  g.close()
-}
-
-test "remote projection switches between a file and a populated directory" {
-  let g = Group::new(2)
-  g.write(0, "foo", "first file".to_bytes())
-  g.start()
-  let _ = g.connect(0, 1)
-  g.settle()
-  require_ok(fs_ops::unlink_under_nofollow(g.tree(0), "foo"), "clear source filename")
-  g.write(0, "foo/bar.txt", "nested file".to_bytes())
-  g.scan(0)
-  g.settle()
-  g.expect(1, "foo/bar.txt", "nested file".to_bytes())
-
-  require_ok(fs_ops::unlink_under_nofollow(g.tree(0), "foo/bar.txt"), "clear nested source")
-  require_ok(fs_ops::rmdir_under_nofollow(g.tree(0), "foo"), "clear empty source directory")
-  g.write(0, "foo", "final file".to_bytes())
-  g.scan(0)
-  g.settle()
-  g.expect(1, "foo", "final file".to_bytes())
-  g.close()
-}
-
-test "a case-only rename releases the former name before projection" {
-  let g = Group::new(2)
-  g.write(0, "README.md", "same bytes".to_bytes())
-  g.start()
-  let _ = g.connect(0, 1)
-  g.settle()
-  require_ok(fs_ops::publish_noreplace_under_nofollow(g.tree(0), "README.md", ".seep-tmp/rename-case"), "park source")
-  require_ok(fs_ops::publish_noreplace_under_nofollow(g.tree(0), ".seep-tmp/rename-case", "Readme.md"), "rename case")
-  g.scan(0)
-  g.settle()
-  let names = require_ok(fs_ops::read_dir_under_nofollow(g.tree(1), ""), "read exact directory names")
-  let mut found = false
-  for entry in names {
-    if entry.name == "README.md" { panic("previous spelling survived") }
-    if entry.name == "Readme.md" { found = true }
-  }
-  if !found { panic("new spelling was not published") }
-  g.expect(1, "Readme.md", "same bytes".to_bytes())
-  g.close()
-}
-
-test "unlinking an ignore file in an empty tree projects already downloaded bytes" {
-  let g = Group::new(2)
-  g.write(0, "remote.txt", "kept remotely".to_bytes())
-  g.write(1, ".seepignore", "*.txt\n".to_bytes())
-  g.start()
-  let _ = g.connect(0, 1)
-  g.settle()
-  g.expect_missing(1, "remote.txt")
-  require_ok(fs_ops::unlink_under_nofollow(g.tree(1), ".seepignore"), "remove receiver ignore")
-  g.scan(1)
-  g.expect(1, "remote.txt", "kept remotely".to_bytes())
-  g.close()
-}
-
-test "failed archive clears pending and trash rows" {
-  let g = Group::new(1)
-  g.write(0, "item.txt", "tracked bytes".to_bytes())
-  g.start()
-  let host = g.hosts[0]
-  guard host.entries.get("item.txt") is Some(file) else { panic("missing file row") }
-  let dest = ".seep-trash/0/" + host.next_sequence.to_string() + "/item.txt"
-  g.write(0, dest, "already archived bytes".to_bytes())
-  let moved = host.archive(file, None)
-  if moved == Ok(true) { panic("archive unexpectedly replaced its destination") }
-  if host_result(host.index.pending()).length() != 0 { panic("archive left a pending row") }
-  let rows = host_result(host.index.query("SELECT path FROM trash", sqlite::Params::new()))
-  if rows.rows() != 0 { panic("archive left a trash row") }
-  g.expect(0, "item.txt", "tracked bytes".to_bytes())
-  g.expect(0, dest, "already archived bytes".to_bytes())
-  g.close()
-}
-
-test "startup sweeps orphan publication files and preserves staged block files and ignore negation" {
-  let g = Group::new(1)
-  g.write(0, ".seep-tmp/publish-old", "orphan".to_bytes())
-  g.write(0, ".seep-tmp-clone-old", "orphan clone".to_bytes())
-  g.write(0, ".seep-tmp/host-other", "reserved file".to_bytes())
-  g.write(0, ".seepignore", "sub/*\n!sub/keep.txt\n".to_bytes())
-  g.write(0, "sub/drop/inner.txt", "ignored nested file".to_bytes())
-  g.write(0, "sub/keep.txt", "negation".to_bytes())
-  g.start()
-  g.expect_missing(0, ".seep-tmp/publish-old")
-  g.expect_missing(0, ".seep-tmp-clone-old")
-  g.expect(0, ".seep-tmp/host-other", "reserved file".to_bytes())
-  let store = g.hosts[0].engine.snapshot()
-  if !store.is_live("sub/keep.txt") || store.is_live("sub/drop/inner.txt") ||
-  g.hosts[0].occupied.get("sub/drop/inner.txt").is_some() {
-    panic("ignore expansion did not prune the ignored subtree")
-  }
-  g.close()
-}
-
-test "filesystem host rejects a stream with mismatched session binding" {
-  let g = Group::new(2)
-  g.start()
-  let stream = g.next_stream
-  g.next_stream = stream + 1
-  g.links.set(stream, (0, 1))
-  g.event(1, seep::SeepEvent::OpenStream(seep::StreamOpen::{
-    stream_id: stream,
-    outbound: false,
-    expected_fingerprint: None,
-    peer_tls_key: g.ids[0].device_card().tls_public_key(),
-    exporter_secret: fixture_bytes(32, 11),
-  }))
-  g.event(0, seep::SeepEvent::OpenStream(seep::StreamOpen::{
-    stream_id: stream,
-    outbound: true,
-    expected_fingerprint: Some(g.ids[1].device_card().fingerprint()),
-    peer_tls_key: g.ids[1].device_card().tls_public_key(),
-    exporter_secret: fixture_bytes(32, 99),
-  }))
-  let mut refused = false
-  while g.cursor < g.queue.length() {
-    let (node, effect) = g.queue[g.cursor]
-    g.cursor = g.cursor + 1
-    match effect {
-      Write(id, bytes) => g.event(1 - node, seep::SeepEvent::BytesReceived(id, bytes))
-      Close(_) => { refused = true; break }
-      Fault(_, _) => ()
-      Authenticated(_, _) => panic("mismatched session binding was authenticated")
-      _ => ()
-    }
-  }
-  if !refused { panic("expected session binding refusal") }
-  g.close()
-}
-
-test "archive rollback keeps a competing file and only records bytes still in trash" {
-  for occupied in [false, true] {
-    let g = Group::new(1)
-    g.write(0, "item.txt", "indexed bytes".to_bytes())
-    g.start()
-    let host = g.hosts[0]
-    guard host.entries.get("item.txt") is Some(file) else { panic("missing file row") }
-    let dest = ".seep-trash/0/1/item.txt"
-    let pending = IndexedFile::{..file, path: dest}
-    host_result(host.index.put_file("pending_publication", pending))
-    host_result(host.index.exec("INSERT INTO trash VALUES (?,0)", sqlite::Params::new().push_text(dest)))
-
-    let replacement = "bytes replaced before rename".to_bytes()
-    g.write(0, "item.txt", replacement)
-    require_ok(fs_ops::publish_noreplace_under_nofollow(g.tree(0), "item.txt", dest), "interleave a local edit with archive")
-    if occupied { g.write(0, "item.txt", "new occupant".to_bytes()) }
-    if host_result(host.confirm_archive(file, pending)) { panic("archive confirmed an unrecognized inode") }
-    if host_result(host.index.pending()).length() != 0 { panic("rollback leaked a pending row") }
-    let rows = host_result(host.index.query("SELECT path FROM trash", sqlite::Params::new()))
-    if occupied {
-      g.expect(0, "item.txt", "new occupant".to_bytes())
-      g.expect(0, dest, replacement)
-      if rows.rows() != 1 || rows.string(0, 0) != Some(dest) { panic("archive safety copy was not indexed for retention") }
-    } else {
-      g.expect(0, "item.txt", replacement)
-      g.expect_missing(0, dest)
-      if rows.rows() != 0 { panic("rollback leaked a trash row") }
-    }
-    g.close()
-  }
-}
-
-test "editing a stale conflict copy keeps the birth promoted by a remote deletion" {
-  let (g, conflict) = two_conflicting_editors()
-  let promoted = require_ok(fs_ops::read_under_nofollow(g.tree(0), conflict), "read original conflict").data
-  let edited = "edit made while the conflict was losing".to_bytes()
-  g.write(0, conflict, edited)
-  require_ok(fs_ops::unlink_under_nofollow(g.tree(1), "shared.txt"), "remove the old winner remotely")
-  g.scan(1)
-  g.settle()
-  g.expect(0, "shared.txt", promoted)
-  g.expect(0, conflict, edited)
-  g.scan(0)
-  g.settle()
-  for node in 0..<2 {
-    g.expect(node, "shared.txt", promoted)
-    g.expect(node, conflict, edited)
-  }
-  g.close()
-}
-
-test "reopening after archiving a promoted conflict retains the winner" {
-  let (g, conflict) = two_conflicting_editors()
-  let host = g.hosts[0]
-  guard host.entries.get(conflict) is Some(copy) && host.entries.get("shared.txt") is Some(old_main) else {
-    panic("missing projection in the local index")
-  }
-  let bytes = require_ok(fs_ops::read_under_nofollow(g.tree(0), conflict), "read old conflict").data
-  let promotion = host_result(seep_fs::delete(host.engine.snapshot(), old_main.entity, old_main.birth))
-  host_result(host.index.commit(promotion, false, []))
-
-  let dest = ".seep-trash/" + g.now.to_string() + "/1/" + conflict
-  let unstarted = ".seep-trash/" + g.now.to_string() + "/2/shared.txt"
-  for pending in [IndexedFile::{..copy, path: dest}, IndexedFile::{..old_main, path: unstarted}] {
-    host_result(host.index.put_file("pending_publication", pending))
-    host_result(host.index.exec("INSERT INTO trash VALUES (?,?)",
-      sqlite::Params::new().push_text(pending.path).push_int64(g.now)))
-  }
-  require_ok(fs_ops::publish_noreplace_under_nofollow(g.tree(0), conflict, dest), "move the archive before closing")
-  host_result(host.close())
-  g.hosts[0] = g.open(0)
-
-  g.expect(0, "shared.txt", bytes)
-  g.expect_missing(0, conflict)
-  let reopened = g.hosts[0]
-  guard seep_fs::project(reopened.engine.snapshot(), "shared.txt", []).winner is Some(winner) &&
-  winner.birth.dot() == copy.birth else { panic("reopen retired the promoted birth") }
-  if reopened.entries.get(conflict).is_some() || host_result(reopened.index.pending()).length() != 0 {
-    panic("reopen left an obsolete projection row")
-  }
-  let phantom = host_result(reopened.index.query("SELECT path FROM trash WHERE path=?", sqlite::Params::new().push_text(unstarted)))
-  if phantom.rows() != 0 { panic("reopen retained a trash entry for an archive that never moved") }
-  g.close()
+test "a restarted folder announces nothing and downloads nothing" {
+  let net = Net::new(2, 3)
+  for i in 0..<40 { net.fs(0).put("d" + (i % 5).to_string() + "/f" + i.to_string(), noise(500 + i, i)) }
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  let bytes = net.chunk_bytes
+  net.reopen(0)
+  net.reopen(1)
+  net.nodes[0].announced = 0
+  net.nodes[1].announced = 0
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  check(net.nodes[0].announced + net.nodes[1].announced == 0, "a restart announced changes")
+  check(net.host(0).work().hashed + net.host(1).work().hashed == 0, "a restart hashed files again")
+  check(net.chunk_bytes == bytes, "a restart downloaded content again")
+  net.close()
 }

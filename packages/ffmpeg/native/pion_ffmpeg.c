@@ -994,6 +994,14 @@ int32_t pion_ffmpeg_feed_close(int64_t h) {
 }
 #endif
 
+// The most that a reader keeps of a film a device decodes: more than a minute at 8 Mbit/s.
+#define KEPT_BYTES (INT64_C(64) << 20)
+
+typedef struct kept {
+    AVPacket *pkt; // NULL once the software decoder has it
+    int shown;     // how many pictures of this packet the device has shown
+} kept_t;
+
 typedef struct reader {
     AVFormatContext *fmt;
     AVIOContext *io; // from memory or a feed only
@@ -1006,6 +1014,15 @@ typedef struct reader {
     AVFrame *frame;
     AVFrame *fetched; // a picture out of a device's memory; NULL = decoded in software only
     int by_device;    // the last picture was decoded by one
+    // While a device decodes: the video packets from the last keyframe that it has shown, for `leave_device`.
+    kept_t *kept;
+    int n_kept, kept_cap;
+    int64_t kept_bytes;
+    int kept_gap;       // there were too many: a picture still to come may lack its packets
+    int catching_up;    // the software decoder gets `kept` from `kept_next` on, before anything new
+    int kept_next;
+    int64_t video_sent; // the number of the last video packet: they count from 1
+    int64_t kept_first; // that of `kept[0]`; the others follow without a gap
     decoder_t video;
     decoder_t audio[PION_FFMPEG_MAX_TRACKS]; // the first is -1 when no sound is decoded
     int n_audio;
@@ -1075,6 +1092,34 @@ static int feed_read(void *opaque, uint8_t *buf, int size) {
 }
 #endif
 
+// What a kept packet counts towards KEPT_BYTES: an empty one takes memory too, and a file may have any number of those.
+static int64_t kept_size(const AVPacket *pkt) {
+    int64_t n = pkt->size + 512;
+    for (int i = 0; i < pkt->side_data_elems; i++) {
+        n += (int64_t)pkt->side_data[i].size;
+    }
+    return n;
+}
+
+static void free_kept(reader_t *r, kept_t *k) {
+    if (k->pkt != NULL) {
+        r->kept_bytes -= kept_size(k->pkt);
+        av_packet_free(&k->pkt);
+    }
+}
+
+// Lets go of the first `n` packets of `r->kept`.
+static void forget_kept(reader_t *r, int n) {
+    for (int i = 0; i < n; i++) {
+        free_kept(r, &r->kept[i]);
+    }
+    r->n_kept -= n;
+    r->kept_first += n;
+    if (n > 0) {
+        memmove(r->kept, r->kept + n, (size_t)r->n_kept * sizeof(*r->kept));
+    }
+}
+
 static void reader_free(reader_t *r) {
     if (r == NULL) {
         return;
@@ -1085,6 +1130,8 @@ static void reader_free(reader_t *r) {
         feed_drop(r->feed);
     }
 #endif
+    forget_kept(r, r->n_kept);
+    free(r->kept);
     avcodec_free_context(&r->video.ctx);
     for (int i = 0; i < r->n_audio; i++) {
         avcodec_free_context(&r->audio[i].ctx);
@@ -1105,8 +1152,29 @@ static void reader_free(reader_t *r) {
     free(r);
 }
 
-// Opens the decoder of stream `wanted`, or with -1 of the best one of `type`. That there is no best one is no
-// error, but a wanted one has to be there.
+#if defined(PION_FFMPEG_TESTING)
+// A device that fails, with or without a real one: at that picture or packet from now on (-1 = never).
+static _Thread_local int t_fail_picture = -1, t_fail_packet = -1;
+static _Thread_local int64_t t_kept_bytes = KEPT_BYTES;
+void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes) {
+    t_fail_picture = picture;
+    t_fail_packet = packet;
+    t_kept_bytes = kept_bytes > 0 ? kept_bytes : KEPT_BYTES;
+}
+static int test_fails(const reader_t *r, int *at) { return r->fetched != NULL && *at >= 0 && (*at)-- == 0; }
+#define FAILS_AT_PICTURE(r) test_fails(r, &t_fail_picture)
+#define FAILS_AT_PACKET(r) test_fails(r, &t_fail_packet)
+#define PRETEND_DEVICE (t_fail_picture >= 0 || t_fail_packet >= 0)
+#define ANY_DEVICE 1
+#define KEPT_MAX t_kept_bytes
+#else
+#define FAILS_AT_PICTURE(r) 0
+#define FAILS_AT_PACKET(r) 0
+#define PRETEND_DEVICE 0
+#define ANY_DEVICE 0
+#define KEPT_MAX KEPT_BYTES
+#endif
+
 // Gives `c` the system's default device of the first kind that can decode for `codec`. FFmpeg then takes it for
 // every stream it can do, and its own decoder for the others. Without a device nothing changes.
 static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec) {
@@ -1119,6 +1187,9 @@ static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec
             r->fetched = av_frame_alloc();
             return r->fetched == NULL ? PION_FFMPEG_E_NOMEM : 0;
         }
+    }
+    if (PRETEND_DEVICE) {
+        r->fetched = av_frame_alloc();
     }
     return 0;
 }
@@ -1141,6 +1212,123 @@ static int fetch(reader_t *r) {
     return 0;
 }
 
+// A decoder for `st` into `*out`, which the caller frees whatever comes back. `device`: offer it one.
+static int32_t new_decoder(reader_t *r, const AVStream *st, int device, AVCodecContext **out) {
+    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (codec == NULL) {
+        return PION_FFMPEG_E_NO_CODEC;
+    }
+    AVCodecContext *c = *out = avcodec_alloc_context3(codec);
+    if (c == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int rc = avcodec_parameters_to_context(c, st->codecpar);
+    if (rc < 0) {
+        return status_of(rc);
+    }
+    c->pkt_timebase = st->time_base;
+    c->thread_count = r->threads;
+    c->max_pixels = PION_FFMPEG_MAX_PIXELS;
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+    c->flags |= AV_CODEC_FLAG_COPY_OPAQUE; // for `packet_of`
+#endif
+    int32_t offered = device ? offer_device(r, c, codec) : 0;
+    if (offered != 0) {
+        return offered;
+    }
+    rc = avcodec_open2(c, codec, NULL);
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+// Gives the video decoder the packet with the number `n`, which its pictures then carry (`packet_of`). Times would not
+// tell one picture from another: two may have the same, a clock may be set back, and AVI has none for B-frames.
+static int send_video(reader_t *r, AVPacket *pkt, int64_t n) {
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+    pkt->opaque = (void *)(intptr_t)n;
+#else
+    r->video.ctx->reordered_opaque = n;
+#endif
+    return avcodec_send_packet(r->video.ctx, pkt);
+}
+
+// The kept packet that the picture in `r->frame` came with; NULL = it is not kept.
+static kept_t *packet_of(const reader_t *r) {
+#if LIBAVCODEC_VERSION_MAJOR >= 60
+    int64_t n = (intptr_t)r->frame->opaque;
+#else
+    int64_t n = r->frame->reordered_opaque;
+#endif
+    return n >= r->kept_first && n - r->kept_first < r->n_kept ? &r->kept[n - r->kept_first] : NULL;
+}
+
+// Keeps the video packet that a device is about to get as number `n`. Past KEPT_BYTES all are let go, and it starts
+// anew with the next keyframe.
+static int32_t keep(reader_t *r, const AVPacket *pkt, int64_t n) {
+    int64_t size = kept_size(pkt);
+    if (r->kept_bytes + size > KEPT_MAX) {
+        forget_kept(r, r->n_kept);
+        r->kept_gap = 1;
+    }
+    if (size > KEPT_MAX || (r->kept_gap && r->n_kept == 0 && (pkt->flags & AV_PKT_FLAG_KEY) == 0)) {
+        return 0;
+    }
+    if (r->n_kept == r->kept_cap) {
+        int cap = r->kept_cap == 0 ? 64 : r->kept_cap * 2; // KEPT_BYTES bounds it
+        kept_t *more = realloc(r->kept, (size_t)cap * sizeof(*more));
+        if (more == NULL) {
+            return PION_FFMPEG_E_NOMEM;
+        }
+        r->kept = more;
+        r->kept_cap = cap;
+    }
+    AVPacket *copy = av_packet_clone(pkt); // the same bytes, not a second time
+    if (copy == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    r->kept_first = r->n_kept == 0 ? n : r->kept_first;
+    r->kept[r->n_kept++] = (kept_t){copy, 0};
+    r->kept_bytes += size;
+    return 0;
+}
+
+// The device gave a picture of `k`: all that come later can be decoded from the last keyframe shown by then.
+static void shown(reader_t *r, kept_t *k) {
+    if (k == NULL) {
+        return; // of a packet let go since
+    }
+    k->shown++;
+    int i = (int)(k - r->kept);
+    if ((k->pkt->flags & AV_PKT_FLAG_KEY) != 0 && (i > 0 || r->kept_gap)) {
+        forget_kept(r, i);
+        r->kept_gap = 0;
+    }
+}
+
+// The device failed in the middle of the film. Puts FFmpeg's own decoder in its place, for good: `reader_next` gives it
+// the packets kept, and `poll_decoder` leaves out as many pictures of each as the device has shown. 0 = that cannot be
+// done, or it was no device that failed.
+static int leave_device(reader_t *r) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(r->video.ctx->pix_fmt);
+    int device = ANY_DEVICE || (d != NULL && (d->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0);
+    if (r->fetched == NULL || !device || r->kept_gap || r->n_kept == 0) {
+        return 0;
+    }
+    AVCodecContext *c = NULL;
+    if (new_decoder(r, r->fmt->streams[r->video.index], 0, &c) != 0) {
+        avcodec_free_context(&c);
+        return 0;
+    }
+    avcodec_free_context(&r->video.ctx);
+    r->video.ctx = c;
+    av_frame_free(&r->fetched);
+    r->by_device = 0;
+    r->catching_up = 1;
+    r->kept_next = 0;
+    return 1;
+}
+
+// Opens the decoder of stream `wanted`, or with -1 of the best one of `type`. That there is no best one is no
+// error, but a wanted one has to be there.
 static int32_t open_decoder(reader_t *r, enum AVMediaType type, int64_t wanted, decoder_t *d) {
     int index = (int)wanted;
     if (wanted >= r->fmt->nb_streams || (wanted >= 0 && r->fmt->streams[wanted]->codecpar->codec_type != type)) {
@@ -1159,31 +1347,9 @@ static int32_t open_decoder(reader_t *r, enum AVMediaType type, int64_t wanted, 
     if ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
         return wanted < 0 ? 0 : PION_FFMPEG_E_NO_STREAM; // a cover, the best only when there is no real video
     }
-    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
-    if (codec == NULL) {
-        return PION_FFMPEG_E_NO_CODEC;
-    }
-    d->ctx = avcodec_alloc_context3(codec);
-    if (d->ctx == NULL) {
-        return PION_FFMPEG_E_NOMEM;
-    }
-    int rc = avcodec_parameters_to_context(d->ctx, st->codecpar);
-    if (rc < 0) {
-        return status_of(rc);
-    }
-    d->ctx->pkt_timebase = st->time_base;
-    d->ctx->thread_count = r->threads;
-    d->ctx->max_pixels = PION_FFMPEG_MAX_PIXELS;
-    int32_t device = r->hardware && type == AVMEDIA_TYPE_VIDEO ? offer_device(r, d->ctx, codec) : 0;
-    if (device != 0) {
-        return device;
-    }
-    rc = avcodec_open2(d->ctx, codec, NULL);
-    if (rc < 0) {
-        return status_of(rc);
-    }
-    d->index = index;
-    return 0;
+    int32_t rc = new_decoder(r, st, r->hardware && type == AVMEDIA_TYPE_VIDEO, &d->ctx);
+    d->index = rc == 0 ? index : d->index;
+    return rc;
 }
 
 // What decodes stream `index`; NULL = nothing does.
@@ -2193,8 +2359,18 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
             info[8] = d->index;
             return d != &r->video ? give_audio(r, d, NULL, d->next_us, out, info) : 0;
         }
+        if (rc >= 0 && d == &r->video && FAILS_AT_PICTURE(r)) {
+            av_frame_unref(r->frame);
+            rc = AVERROR_EXTERNAL;
+        }
         if (rc < 0) {
-            return status_of(rc);
+            return d == &r->video && leave_device(r) ? 0 : status_of(rc);
+        }
+        kept_t *k = d == &r->video ? packet_of(r) : NULL;
+        if (k != NULL && r->fetched == NULL && k->shown > 0) {
+            k->shown--;
+            av_frame_unref(r->frame); // the device gave it before it failed
+            continue;
         }
         int64_t pts = 0;
         int64_t dur = 0;
@@ -2203,11 +2379,17 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         if (r->skip_us == PION_FFMPEG_UNKNOWN || pts >= r->skip_us || pts + dur > r->skip_us) {
             info[8] = d->index;
             rc = d != &r->video ? 0 : fetch(r);
+            if (rc < 0 && leave_device(r)) {
+                return 0;
+            }
             n = rc < 0             ? status_of(rc)
                 : d != &r->video ? give_audio(r, d, r->frame, pts, out, info)
                                  : give_video(r, pts, dur, out, info);
         }
         av_frame_unref(r->frame);
+        if (n >= 0 && r->fetched != NULL) {
+            shown(r, k);
+        }
         if (n != 0) {
             return n;
         }
@@ -2229,6 +2411,22 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
         if (n != 0) {
             return n;
         }
+        if (r->catching_up) {
+            int more = r->kept_next < r->n_kept;
+            int rc = 0;
+            if (more) {
+                kept_t *k = &r->kept[r->kept_next];
+                rc = send_video(r, k->pkt, r->kept_first + r->kept_next++);
+                free_kept(r, k); // but what it has shown is still to be left out
+            } else {
+                rc = r->eof ? avcodec_send_packet(r->video.ctx, NULL) : 0;
+                r->catching_up = 0;
+            }
+            if (rc < 0) {
+                return status_of(rc);
+            }
+            continue;
+        }
         if (r->eof) {
             // Told to drain, a decoder only ever has a frame or its end.
             return over ? 0 : AVERROR_BUG;
@@ -2242,8 +2440,8 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             r->eof = 1;
             for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
                 decoder_t *d = decoder_of(r, (int)i);
-                if (d != NULL) {
-                    avcodec_send_packet(d->ctx, NULL);
+                if (d != NULL && avcodec_send_packet(d->ctx, NULL) < 0 && d == &r->video) {
+                    leave_device(r); // else the decoder says itself what is wrong, once asked for a picture
                 }
             }
             continue;
@@ -2252,10 +2450,19 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             return status_of(rc);
         }
         decoder_t *d = decoder_of(r, r->pkt->stream_index);
-        rc = d == NULL ? 0 : avcodec_send_packet(d->ctx, r->pkt);
+        int32_t kept = 0;
+        if (d == &r->video) {
+            kept = r->fetched != NULL ? keep(r, r->pkt, r->video_sent + 1) : 0;
+            rc = send_video(r, r->pkt, ++r->video_sent);
+        } else {
+            rc = d == NULL ? 0 : avcodec_send_packet(d->ctx, r->pkt);
+        }
         av_packet_unref(r->pkt);
-        if (rc < 0) {
-            return status_of(rc);
+        if (d == &r->video && FAILS_AT_PACKET(r)) {
+            rc = AVERROR_EXTERNAL;
+        }
+        if (kept != 0 || (rc < 0 && !(d == &r->video && leave_device(r)))) {
+            return kept != 0 ? kept : status_of(rc);
         }
     }
 }
@@ -2284,6 +2491,17 @@ int32_t pion_ffmpeg_reader_hardware(int64_t h) {
     release(s);
     return by_device;
 }
+
+#if defined(PION_FFMPEG_TESTING)
+int pion_ffmpeg_test_has_device(int64_t h) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    int has = s != NULL && ((const reader_t *)s->obj)->fetched != NULL;
+    if (s != NULL) {
+        release(s);
+    }
+    return has;
+}
+#endif
 
 // Whether the video from here on starts with a keyframe shown by `limit`. Consumes packets.
 static int starts_by(reader_t *r, int64_t limit) {
@@ -2353,6 +2571,8 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
         }
     }
     r->eof = 0;
+    forget_kept(r, r->n_kept);
+    r->kept_gap = r->catching_up = 0;
     r->skip_us = pos_us;
     rc = r->lost != 0 ? r->lost : rc;
     release(s);

@@ -1,0 +1,1324 @@
+// Standalone C11 test of what `pion_ffmpeg.c` reads and writes over connections of FFmpeg's own, with servers of its own
+// on this machine. Everything here goes over TCP; what sends datagrams (SRT) is in `e2e/net`.
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE // mkdtemp under -std=c11
+#endif
+
+#include "pion_ffmpeg.h"
+
+#include <libavformat/avformat.h>
+#include <libavutil/avstring.h>
+#include <libavutil/intreadwrite.h>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(c)                                                                                                       \
+    do {                                                                                                               \
+        if (!(c)) {                                                                                                    \
+            fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                                                    \
+            exit(1);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
+#define EQ(got, want)                                                                                                  \
+    do {                                                                                                               \
+        long long g_ = (long long)(got), w_ = (long long)(want);                                                       \
+        if (g_ != w_) {                                                                                                \
+            char why_[256];                                                                                            \
+            pion_ffmpeg_strerror((int32_t)g_, why_, sizeof(why_));                                                     \
+            fprintf(stderr, "%s:%d: %s = %lld (%s), want %lld\n", __FILE__, __LINE__, #got, g_, why_, w_);             \
+            exit(1);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
+
+#define OPEN(h)                                                                                                        \
+    do {                                                                                                               \
+        if ((h) <= 0) {                                                                                                \
+            EQ(h, 1);                                                                                                  \
+        }                                                                                                              \
+    } while (0)
+
+enum { W = 64, H = 48, FPS = 25, FRAMES = 50, RATE = 48000, PER = RATE / FPS };
+
+static char g_dir[256];
+
+static const char *at(char *buf, const char *name) {
+    snprintf(buf, 512, "%s/%s", g_dir, name);
+    return buf;
+}
+
+static int64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+static void sleep_ms(int ms) {
+    struct timespec t = {ms / 1000, ms % 1000 * 1000000L};
+    nanosleep(&t, NULL);
+}
+
+// The two strings between which a NUL lies.
+typedef struct {
+    char text[2048];
+    int64_t len;
+} pair_t;
+
+static pair_t pair(const char *a, const char *b) {
+    pair_t p;
+    memset(&p, 0, sizeof(p));
+    size_t n = strlen(a), m = strlen(b);
+    CHECK(n + m + 2 <= sizeof(p.text));
+    memcpy(p.text, a, n);
+    memcpy(p.text + n + 1, b, m);
+    p.len = (int64_t)(n + m + 2);
+    return p;
+}
+
+static int64_t open_url(const char *url, const char *protocols, const char *options, int timeout_ms, int64_t cancel) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
+    pair_t p = pair(protocols, options);
+    return pion_ffmpeg_reader_open_url(url, (int64_t)strlen(url), p.text, p.len, timeout_ms, cancel, cfg);
+}
+
+static const int64_t WCFG[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 200000, 1, 0, 0, 1, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
+
+// `names`: format, options, encoder, pixel format, options, encoder of the sound, options.
+static int64_t write_url(const char *url, const char *protocols, const char *options, int timeout_ms, int64_t cancel,
+                         const char *names, int64_t names_len) {
+    pair_t p = pair(protocols, options);
+    return pion_ffmpeg_writer_open_url(url, (int64_t)strlen(url), p.text, p.len, timeout_ms, cancel, names, names_len, WCFG,
+                                       NULL, 0, (int64_t[2]){0}, NULL, 0);
+}
+#define NAMES(s) s, (int64_t)sizeof(s) // the literal's own NUL is the last one
+#define FLV "\0\0flv\0\0\0aac\0"
+#define TS "mpegts\0\0mpeg2video\0\0\0mp2\0"
+
+static int64_t write_file(const char *path, const char *names, int64_t names_len) {
+    return pion_ffmpeg_writer_open(path, path == NULL ? 0 : (int64_t)strlen(path), names, names_len, WCFG, NULL, 0,
+                                   (int64_t[2]){0}, NULL, 0);
+}
+
+static int32_t put_frame(int64_t w, int i) {
+    static _Thread_local uint8_t rgba[W * H * 4];
+    static _Thread_local int16_t pcm[PER * 2];
+    for (int k = 0; k < W * H; k++) {
+        rgba[4 * k] = rgba[4 * k + 1] = rgba[4 * k + 2] = (uint8_t)(20 + i % 50 * 4);
+        rgba[4 * k + 3] = 255;
+    }
+    for (int k = 0; k < PER * 2; k++) {
+        pcm[k] = (int16_t)((i * PER + k) * 91 % 20000 - 10000);
+    }
+    int32_t rc = pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1);
+    return rc < 0 ? rc : pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm));
+}
+
+static void put_film(int64_t w) {
+    for (int i = 0; i < FRAMES; i++) {
+        CHECK(put_frame(w, i) >= 0);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+}
+
+// Reads to the end or an error: how many pictures, and how it ended.
+static int read_all(int64_t r, int64_t *end) {
+    int pictures = 0;
+    for (;;) {
+        uint8_t *p = NULL;
+        int64_t info[9] = {0};
+        *end = pion_ffmpeg_reader_next(r, &p, info);
+        if (*end <= 0) {
+            return pictures;
+        }
+        pictures += *end == W * H * 4;
+        pion_ffmpeg_free(p);
+    }
+}
+
+static void says(int32_t code, const char *part) {
+    char why[512];
+    pion_ffmpeg_strerror(code, why, sizeof(why));
+    if (strstr(why, part) == NULL) {
+        fprintf(stderr, "'%s' does not say '%s'\n", why, part);
+        exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A server
+// ---------------------------------------------------------------------------------------------
+
+static uint8_t *g_film; // MPEG-TS
+static int64_t g_film_len;
+static atomic_int g_came, g_stop; // how many clients came; the end of the test
+
+static int listen_at(int *port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t n = sizeof(a);
+    CHECK(fd >= 0 && bind(fd, (struct sockaddr *)&a, n) == 0 && listen(fd, 16) == 0);
+    CHECK(getsockname(fd, (struct sockaddr *)&a, &n) == 0);
+    *port = ntohs(a.sin_port);
+    return fd;
+}
+
+// One that nobody has, and that no system gives to whoever connects: a client that is given the very port it calls gets
+// through to itself when nobody listens.
+static int free_port(void) {
+    static int at;
+    at = at == 0 ? 10000 + (int)((unsigned)getpid() * 37 % 15000) : at;
+    for (int i = 0; i < 5000; i++) {
+        int port = ++at, fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons((uint16_t)port)};
+        CHECK(fd >= 0);
+        int rc = bind(fd, (struct sockaddr *)&a, sizeof(a));
+        close(fd);
+        if (rc == 0) {
+            return port;
+        }
+    }
+    CHECK(!"no free port");
+    return 0;
+}
+
+static int send_all(int fd, const void *data, int64_t len) {
+    const char *p = data;
+    while (len > 0) {
+        ssize_t n = send(fd, p, (size_t)FFMIN(len, 65536), MSG_NOSIGNAL);
+        if (n <= 0) {
+            return -1;
+        }
+        p += n;
+        len -= n;
+    }
+    return 0;
+}
+static int say(int fd, const char *s) { return send_all(fd, s, (int64_t)strlen(s)); }
+
+// Until the other side goes, or the test is over.
+static void hang(int fd) {
+    char c;
+    struct pollfd p = {fd, POLLIN, 0};
+    while (!atomic_load(&g_stop) && (poll(&p, 1, 20) <= 0 || recv(fd, &c, 1, 0) > 0)) {
+    }
+}
+
+static int read_head(int fd, char *buf, size_t cap) {
+    size_t n = 0;
+    while (n + 1 < cap) {
+        ssize_t k = recv(fd, buf + n, 1, 0);
+        if (k <= 0) {
+            return -1;
+        }
+        buf[++n] = 0;
+        if (n >= 4 && memcmp(buf + n - 4, "\r\n\r\n", 4) == 0) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static atomic_int g_goodbyes;
+
+// A camera with one track of G.711 sound over the connection itself. `kind`: 'g' answers garbage, 'b' breaks off after a
+// second of sound, 'l' has a header without end, 'e' ends as it should.
+static void rtsp(int fd, char kind) {
+    char q[4096], a[2048];
+    while (read_head(fd, q, sizeof(q)) == 0) {
+        const char *cs = av_stristr(q, "CSeq:");
+        int seq = cs == NULL ? 0 : atoi(cs + 5);
+        if (kind == 'g') {
+            for (int i = 0; i < 4000 && say(fd, "\x01$\xff\xffnothing\r\n: 99999999999999999999\r\n") == 0; i++) {
+            }
+            return;
+        }
+        if (kind == 'l') {
+            say(fd, "RTSP/1.0 200 OK\r\nPublic: ");
+            while (!atomic_load(&g_stop) && say(fd, "OPTIONS, OPTIONS, OPTIONS, OPTIONS, OPTIONS, OPTIONS, OPTIONS, ") == 0) {
+            }
+            return;
+        }
+        if (strncmp(q, "DESCRIBE", 8) == 0) {
+            const char *sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=x\r\nt=0 0\r\nm=audio 0 RTP/AVP 0\r\na=control:a\r\n";
+            snprintf(a, sizeof(a), "RTSP/1.0 200 OK\r\nCSeq: %d\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s", seq, (int)strlen(sdp), sdp);
+        } else if (strncmp(q, "SETUP", 5) == 0) {
+            snprintf(a, sizeof(a), "RTSP/1.0 200 OK\r\nCSeq: %d\r\nSession: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n", seq);
+        } else {
+            snprintf(a, sizeof(a), "RTSP/1.0 200 OK\r\nCSeq: %d\r\nSession: 1\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n", seq);
+        }
+        int over = strncmp(q, "TEARDOWN", 8) == 0;
+        atomic_fetch_add(&g_goodbyes, over);
+        if (say(fd, a) != 0 || over) {
+            return;
+        }
+        if (strncmp(q, "PLAY", 4) == 0) {
+            for (int i = 0; i < 100; i++) {
+                uint8_t p[4 + 12 + 160] = {'$', 0, 0, 172, 0x80, 0, (uint8_t)(i >> 8), (uint8_t)i};
+                AV_WB32(p + 8, i * 160);
+                p[15] = 7;
+                memset(p + 16, 0x80 + i, 160);
+                if (send_all(fd, p, kind == 'b' && i == 50 ? 90 : (int64_t)sizeof(p)) != 0 || (kind == 'b' && i == 50)) {
+                    return;
+                }
+            }
+            if (kind != 's') { // else the connection stays
+                return;
+            }
+        }
+    }
+}
+
+typedef struct {
+    int fd, other; // the client; the port of a second server
+} client_t;
+
+static int g_port;
+
+static void *serve(void *arg) {
+    client_t c = *(client_t *)arg;
+    free(arg);
+    char q[4096], a[1024], path[256] = "";
+    // An RTSP address says how it is meant with its first letter.
+    struct pollfd p = {c.fd, POLLIN, 0};
+    while (poll(&p, 1, 20) == 0 && !atomic_load(&g_stop)) {
+    }
+    ssize_t n = recv(c.fd, q, sizeof(q) - 1, MSG_PEEK);
+    q[FFMAX(n, 0)] = 0;
+    const char *camera = strstr(q, "rtsp://");
+    if (camera != NULL && (camera = strchr(camera + 7, '/')) != NULL) {
+        rtsp(c.fd, camera[1]);
+    } else if (read_head(c.fd, q, sizeof(q)) == 0 && sscanf(q, "%*s %255s", path) == 1) {
+        const char *range = av_stristr(q, "Range: bytes=");
+        int64_t from = range == NULL ? 0 : FFMIN(strtoll(range + 13, NULL, 10), g_film_len);
+        // From 6.0 to 9.0 FFmpeg takes any scheme it is led to for HTTP: these two do lead to a film then.
+        char disk[64], other[64];
+        snprintf(disk, sizeof(disk), "file://127.0.0.1:%d/film.ts", g_port);
+        snprintf(other, sizeof(other), "udp://127.0.0.1:%d/film.ts", g_port);
+        const char *to = strcmp(path, "/file") == 0      ? disk
+                         : strcmp(path, "/disk") == 0    ? "file:///etc/passwd"
+                         : strcmp(path, "/again") == 0   ? "/film.ts"
+                         : strcmp(path, "/secure") == 0  ? "https://127.0.0.1:1/"
+                         : strcmp(path, "/other") == 0   ? other
+                                                         : NULL;
+        const char *list = strcmp(path, "/list.m3u8") == 0      ? "film.ts"
+                           : strcmp(path, "/file.m3u8") == 0    ? "file:///etc/passwd"
+                           : strcmp(path, "/secure.m3u8") == 0  ? "https://127.0.0.1:1/film.ts"
+                                                                : NULL;
+        if (to != NULL) {
+            snprintf(a, sizeof(a), "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", to);
+            say(c.fd, a);
+        } else if (list != NULL) {
+            char l[512];
+            snprintf(l, sizeof(l), "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n%s\n#EXT-X-ENDLIST\n", list);
+            snprintf(a, sizeof(a), "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", (int)strlen(l), l);
+            say(c.fd, a);
+        } else if (strcmp(path, "/silent") == 0) {
+            hang(c.fd);
+        } else if (strcmp(path, "/long") == 0) {
+            say(c.fd, "HTTP/1.1 200 OK\r\nX: ");
+            while (!atomic_load(&g_stop) && say(c.fd, "a very long header, a very long header, a very long header, ") == 0) {
+            }
+        } else if (strcmp(path, "/garbage") == 0) {
+            say(c.fd, "\xff\xfe\r\n\r\n$$$$\r\nContent-Length: -5\r\n\r\nnothing at all");
+        } else {
+            int64_t len = g_film_len - from, some = len;
+            int half = strcmp(path, "/half") == 0, stall = strcmp(path, "/stall") == 0;
+            if (half || stall) {
+                some = len * 3 / 5;
+            }
+            snprintf(a, sizeof(a), "HTTP/1.1 %s\r\nContent-Type: video/mp2t\r\nAccept-Ranges: bytes\r\nContent-Length: %lld\r\nContent-Range: bytes %lld-%lld/%lld\r\nConnection: close\r\n\r\n",
+                     range == NULL ? "200 OK" : "206 Partial Content", (long long)len, (long long)from, (long long)g_film_len - 1, (long long)g_film_len);
+            if (say(c.fd, a) == 0 && send_all(c.fd, g_film + from, some) == 0 && stall) {
+                hang(c.fd);
+            }
+        }
+    }
+    shutdown(c.fd, SHUT_WR);
+    close(c.fd);
+    return NULL;
+}
+
+static void *accept_all(void *arg) {
+    int fd = *(int *)arg;
+    struct pollfd p = {fd, POLLIN, 0};
+    pthread_t t[1024];
+    int n = 0;
+    while (!atomic_load(&g_stop)) {
+        if (poll(&p, 1, 20) <= 0) {
+            continue;
+        }
+        client_t *c = malloc(sizeof(*c));
+        CHECK(c != NULL && n < 1024);
+        c->fd = accept(fd, NULL, NULL);
+        CHECK(c->fd >= 0);
+        atomic_fetch_add(&g_came, 1);
+        CHECK(pthread_create(&t[n++], NULL, serve, c) == 0);
+    }
+    while (n > 0) {
+        pthread_join(t[--n], NULL);
+    }
+    close(fd);
+    return NULL;
+}
+
+#define HAS(s) pion_ffmpeg_has_protocol(s, (int64_t)strlen(s))
+#define HAS_TLS (HAS("https") != 0)
+
+static char g_url[8][256];
+static const char *url(const char *scheme, const char *path) {
+    static int next;
+    char *s = g_url[next++ % 8];
+    snprintf(s, 256, "%s://127.0.0.1:%d/%s", scheme, g_port, path);
+    return s;
+}
+
+// ---------------------------------------------------------------------------------------------
+
+static void test_reads(void) {
+    int64_t end = 0;
+    const char *const paths[] = {"film.ts", "again", "list.m3u8"};
+    for (int i = 0; i < 3; i++) {
+        int64_t r = open_url(url("http", paths[i]), "", "", 10000, 0);
+        OPEN(r);
+        EQ(read_all(r, &end), FRAMES);
+        EQ(end, 0);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
+    // Back to the middle.
+    int64_t r = open_url(url("http", "film.ts"), "http\0", "", 10000, 0);
+    EQ(r, PION_FFMPEG_E_NET_NOT_ALLOWED); // `tcp` is needed too, and named
+    says((int32_t)r, "\"tcp\"");
+    r = open_url(url("http", "film.ts"), "http,tcp", "user_agent=test\n", 0, 0);
+    OPEN(r);
+    EQ(pion_ffmpeg_reader_seek(r, 1000000), 0);
+    int n = read_all(r, &end);
+    CHECK(n == FRAMES / 2 || n == FRAMES / 2 + 1); // the sound starts a little earlier, and with it the clock
+    EQ(end, 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
+static void refuse(int64_t got, int32_t code, const char *part) {
+    EQ(got, code);
+    says(code, part);
+}
+
+static void test_refused(void) {
+    char p[512];
+    // What is said wrongly touches no network.
+    int before = atomic_load(&g_came);
+    const char *film = url("http", "film.ts");
+    refuse(open_url(film, "tcp", "", 10000, 0), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"http\"");
+    EQ(open_url(film, "http,tcp,file", "", 10000, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(open_url(film, "http,tcp,", "", 10000, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(open_url(film, "http tcp", "", 10000, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(open_url(film, "ALL", "", 10000, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(open_url(film, "", "protocol_whitelist=file\n", 10000, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(open_url(film, "", "format_whitelist=mpegts\n", 10000, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(open_url(film, "", "", -1, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(open_url(film, "", "", 10000, 12345), PION_FFMPEG_E_BAD_HANDLE);
+    const char *const paths[] = {"data:,x", "concat:a|b", "pipe:0", "subfile,,start,0,end,9,,:x", "nothing://x", "HTTP://x", ""};
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(paths); i++) {
+        EQ(open_url(paths[i], "", "", 10000, 0), PION_FFMPEG_E_BAD_ARG);
+    }
+    refuse(open_url("crypto+http://x", "", "", 10000, 0), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"crypto\"");
+    refuse(open_url("/etc/passwd", "", "", 10000, 0), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"file\"");
+    refuse(open_url("file:/etc/passwd", "http,tcp", "", 10000, 0), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"file\"");
+    EQ(atomic_load(&g_came), before);
+    EQ(open_url(film, "", "no_such=1\n", 10000, 0), PION_FFMPEG_E_BAD_OPTION);
+
+    // Where the server leads to is held to the same list.
+    if (avformat_version() < AV_VERSION_INT(60, 0, 100)) { // these ask for HTTP by themselves, and do not say what it was
+        EQ(open_url(url("http", "file"), "", "", 10000, 0), AVERROR(EINVAL));
+        EQ(open_url(url("http", "other"), "", "", 10000, 0), AVERROR(EINVAL));
+    } else {
+        refuse(open_url(url("http", "file"), "", "", 10000, 0), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"file\"");
+        refuse(open_url(url("http", "other"), "", "", 10000, 0), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"udp\"");
+    }
+    CHECK(open_url(url("http", "disk"), "", "", 10000, 0) < 0);
+    // Some name what is underneath: "tls".
+    refuse(open_url(url("http", "secure"), "", "", 10000, 0), PION_FFMPEG_E_NET_NOT_ALLOWED, "s\" is not on the list");
+    refuse(open_url(url("http", "secure.m3u8"), "", "", 10000, 0), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"https\"");
+    CHECK(open_url(url("http", "file.m3u8"), "", "", 10000, 0) < 0); // FFmpeg's own rule may come first
+
+    // Files on the disk and in memory connect nowhere, whatever they name.
+    before = atomic_load(&g_came);
+    char list[1024], mpd[2048], other[600];
+    snprintf(list, sizeof(list), "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n%s\n#EXT-X-ENDLIST\n", url("http", "film.ts"));
+    snprintf(mpd, sizeof(mpd),
+             "<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT2S\" minBufferTime=\"PT1S\" "
+             "profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\"><Period><AdaptationSet mimeType=\"video/mp4\"><Representation id=\"1\" bandwidth=\"1000\">"
+             "<BaseURL>%s</BaseURL><SegmentList duration=\"2\"><SegmentURL media=\"%s\"/></SegmentList></Representation></AdaptationSet></Period></MPD>\n",
+             url("http", ""), url("http", "film.ts"));
+    const char *const texts[] = {list, mpd};
+    const char *const names[] = {"x.m3u8", "x.mpd"};
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+    for (int i = 0; i < 2; i++) {
+        int unguarded = i == 1 && LIBAVFORMAT_VERSION_MAJOR < 62 && av_find_input_format("dash") != NULL;
+        FILE *f = fopen(at(p, names[i]), "wb");
+        CHECK(f != NULL && fputs(texts[i], f) >= 0 && fclose(f) == 0);
+        int64_t got[2] = {pion_ffmpeg_reader_open_bytes((const uint8_t *)texts[i], (int64_t)strlen(texts[i]), cfg),
+                          pion_ffmpeg_reader_open(p, (int64_t)strlen(p), cfg)};
+        CHECK(got[0] < 0 && got[1] < 0);
+        EQ(atomic_load(&g_came), before);
+        if (unguarded) {
+            refuse(got[0], PION_FFMPEG_E_DASH, "open_url");
+            refuse(got[1], PION_FFMPEG_E_DASH, "open_url");
+        }
+        // The program may say that it is to connect. What it names has to be on the list all the same.
+        if (i == 0 || av_find_input_format("dash") != NULL) {
+            CHECK(open_url(p, "file", "", 10000, 0) < 0);
+            CHECK(open_url(p, "http,tcp", "", 10000, 0) == PION_FFMPEG_E_NET_NOT_ALLOWED);
+            EQ(atomic_load(&g_came), before);
+            snprintf(other, sizeof(other), "file:%s", p);
+            for (int k = 0; k < 2; k++) {
+                int64_t end = 0, r = open_url(k == 0 ? p : other, HAS_TLS ? "file,http,https,tls,tcp" : "file,http,tcp",
+                                              HAS_TLS ? "tls_verify=0\n" : "", 10000, 0);
+                OPEN(r);
+                EQ(read_all(r, &end), FRAMES);
+                EQ(end, 0);
+                EQ(pion_ffmpeg_reader_close(r), 0);
+            }
+            before = atomic_load(&g_came);
+        }
+        unlink(p);
+    }
+    EQ(open_url(url("http", "film.ts"), "http,tcp,file", "", 10000, 0), PION_FFMPEG_E_BAD_ARG); // no server gets at files
+}
+
+static void test_named(void) {
+    EQ(HAS("http"), 1);
+    EQ(HAS("tcp"), 1);
+    EQ(HAS("rtsp"), 1);
+    EQ(HAS("file"), 1);
+    EQ(HAS("pipe"), 0); // none of these can be allowed
+    EQ(HAS("nothing"), 0);
+    EQ(HAS(""), 0);
+    EQ(HAS("HTTP"), 0);
+    if (!HAS("rist")) {
+        int64_t r = open_url("rist://127.0.0.1:1", "", "", 1000, 0);
+        refuse(r, PION_FFMPEG_E_NET_NO_PROTOCOL, "no protocol \"rist\"");
+    }
+}
+
+static void test_bad_servers(void) {
+    int64_t end = 0;
+    // The rest never comes: that is no end of the film.
+    int64_t r = open_url(url("http", "half"), "", "", 10000, 0);
+    OPEN(r);
+    int n = read_all(r, &end);
+    CHECK(n > 0 && n < FRAMES && end < 0);
+    EQ(pion_ffmpeg_reader_next(r, &(uint8_t *){NULL}, (int64_t[9]){0}), end);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(open_url(url("http", "garbage"), "", "", 10000, 0) < 0);
+    CHECK(open_url(url("http", "long"), "", "", 1500, 0) < 0);
+    CHECK(open_url(url("http", "nothing/there"), "", "timeout=1\nno=1\n", 1500, 0) < 0);
+    int dead = free_port();
+    char u[64];
+    snprintf(u, sizeof(u), "http://127.0.0.1:%d/x", dead);
+    EQ(open_url(u, "", "", 10000, 0), AVERROR(ECONNREFUSED));
+
+    const char *over_tcp = "rtsp_transport=tcp\n";
+    r = open_url(url("rtsp", "good"), "", over_tcp, 1500, 0); // 'g': garbage
+    CHECK(r < 0);
+    CHECK(open_url(url("rtsp", "long"), "", over_tcp, 1500, 0) < 0);
+    r = open_url(url("rtsp", "breaks"), "", over_tcp, 5000, 0);
+    OPEN(r);
+    read_all(r, &end);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    r = open_url(url("rtsp", "ends"), "", over_tcp, 5000, 0);
+    OPEN(r);
+    int64_t samples = 0;
+    for (;;) {
+        uint8_t *p = NULL;
+        end = pion_ffmpeg_reader_next(r, &p, (int64_t[9]){0});
+        if (end <= 0) {
+            break;
+        }
+        samples += end / 2;
+        pion_ffmpeg_free(p);
+    }
+    EQ(samples, 100 * 160);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    refuse(open_url(url("rtsp", "ends"), "rtsp,rtp,udp", over_tcp, 5000, 0), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"tcp\"");
+}
+
+typedef struct {
+    int64_t h;
+    int kind; // 0 = cancel, 1 = close a reader, 2 = close a writer
+} later_t;
+
+static void *later(void *arg) {
+    later_t *l = arg;
+    sleep_ms(300);
+    int64_t t = now_ms();
+    EQ(l->kind == 0 ? pion_ffmpeg_cancel(l->h) : l->kind == 1 ? pion_ffmpeg_reader_close(l->h) : pion_ffmpeg_writer_close(l->h), 0);
+    CHECK(now_ms() - t < 5000);
+    return NULL;
+}
+
+static void test_ends_waiting(void) {
+    pthread_t t;
+    int64_t end = 0;
+    // Too late, at each stage.
+    int64_t since = now_ms();
+    refuse(open_url(url("http", "silent"), "", "", 300, 0), PION_FFMPEG_E_NET_TIMEOUT, "in time");
+    char u[64];
+    snprintf(u, sizeof(u), "rtsp://127.0.0.1:%d/x", free_port());
+    refuse(open_url(u, "", "rtsp_transport=tcp\nrtsp_flags=listen\n", 300, 0), PION_FFMPEG_E_NET_TIMEOUT, "in time");
+    CHECK(now_ms() - since >= 600 && now_ms() - since < 10000);
+    int64_t r = open_url(url("http", "stall"), "", "analyzeduration=100000\nprobesize=40000\nseekable=0\n", 1500, 0);
+    OPEN(r);
+    since = now_ms();
+    CHECK(read_all(r, &end) > 0);
+    EQ(end, PION_FFMPEG_E_NET_TIMEOUT);
+    CHECK(now_ms() - since >= 1400 && now_ms() - since < 10000);
+    EQ(pion_ffmpeg_reader_next(r, &(uint8_t *){NULL}, (int64_t[9]){0}), PION_FFMPEG_E_NET_TIMEOUT); // and stays so
+    EQ(pion_ffmpeg_reader_seek(r, 0), PION_FFMPEG_E_NET_TIMEOUT);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+
+    // Who closes says goodbye, also when the time of the last call is long over.
+    r = open_url(url("rtsp", "still"), "", "rtsp_transport=tcp\n", 300, 0);
+    OPEN(r);
+    sleep_ms(400);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    for (int i = 0; i < 200 && atomic_load(&g_goodbyes) == 0; i++) {
+        sleep_ms(10);
+    }
+    EQ(atomic_load(&g_goodbyes), 1);
+
+    // Cancelled while it opens, without a limit; before it opens; and once it is open that does nothing any more.
+    later_t l = {pion_ffmpeg_cancel_new(), 0};
+    CHECK(l.h > 0);
+    CHECK(pthread_create(&t, NULL, later, &l) == 0);
+    refuse(open_url(url("http", "silent"), "", "", 0, l.h), PION_FFMPEG_E_NET_CANCELLED, "cancelled");
+    pthread_join(t, NULL);
+    EQ(open_url(url("http", "film.ts"), "", "", 0, l.h), PION_FFMPEG_E_NET_CANCELLED);
+    EQ(write_url("http://127.0.0.1:1/x", "", "", 0, l.h, NAMES(TS)), PION_FFMPEG_E_NET_CANCELLED);
+    EQ(pion_ffmpeg_cancel_close(l.h), 0);
+    EQ(pion_ffmpeg_cancel_close(l.h), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_cancel(l.h), PION_FFMPEG_E_BAD_HANDLE);
+    l.h = pion_ffmpeg_cancel_new();
+    r = open_url(url("http", "film.ts"), "", "", 0, l.h);
+    OPEN(r);
+    EQ(pion_ffmpeg_cancel(l.h), 0);
+    EQ(pion_ffmpeg_reader_close(l.h), PION_FFMPEG_E_BAD_HANDLE); // of another kind
+    EQ(pion_ffmpeg_cancel_close(l.h), 0);
+    EQ(read_all(r, &end), FRAMES);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+
+    // `close` on another thread ends a read, and a write, that would wait for ever.
+    r = open_url(url("http", "stall"), "", "analyzeduration=100000\nprobesize=40000\nseekable=0\n", 0, 0);
+    OPEN(r);
+    l = (later_t){r, 1};
+    CHECK(pthread_create(&t, NULL, later, &l) == 0);
+    read_all(r, &end);
+    EQ(end, PION_FFMPEG_E_BAD_HANDLE);
+    pthread_join(t, NULL);
+    int port = 0, fd = listen_at(&port);
+    snprintf(u, sizeof(u), "tcp://127.0.0.1:%d", port); // takes nothing beyond what the system keeps
+    for (int kind = 0; kind < 2; kind++) {
+        int64_t w = write_url(u, "", "send_buffer_size=4096\n", kind == 0 ? 500 : 0, 0, NAMES("nut\0\0rawvideo\0rgb24\0\0pcm_s16le\0"));
+        OPEN(w);
+        l = (later_t){w, 2};
+        CHECK(kind == 0 || pthread_create(&t, NULL, later, &l) == 0);
+        int32_t rc = 0;
+        for (int i = 0; rc >= 0; i++) {
+            CHECK(i < 100000);
+            rc = put_frame(w, i);
+        }
+        EQ(rc, kind == 0 ? PION_FFMPEG_E_NET_TIMEOUT : PION_FFMPEG_E_BAD_HANDLE);
+        if (kind == 0) {
+            CHECK(put_frame(w, 0) < 0 && pion_ffmpeg_writer_finish(w) < 0);
+            EQ(pion_ffmpeg_writer_close(w), 0);
+        } else {
+            pthread_join(t, NULL);
+        }
+    }
+    close(fd);
+}
+
+typedef struct {
+    const char *url, *protocols, *options;
+    int pictures;
+    int64_t end;
+} taker_t;
+
+static void *take(void *arg) {
+    taker_t *t = arg;
+    int64_t r = open_url(t->url, t->protocols, t->options, 20000, 0);
+    if (r <= 0) {
+        t->end = r;
+        return NULL;
+    }
+    t->pictures = read_all(r, &t->end);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    return NULL;
+}
+
+// Until the other side listens.
+static int64_t write_soon(const char *url, const char *protocols, const char *options, const char *names, int64_t names_len) {
+    int64_t w = 0;
+    for (int i = 0; i < 400; i++) {
+        w = write_url(url, protocols, options, 10000, 0, names, names_len);
+        if (w != AVERROR(ECONNREFUSED) && w != PION_FFMPEG_E_OUTPUT) {
+            break;
+        }
+        sleep_ms(25);
+    }
+    OPEN(w);
+    return w;
+}
+
+// Gives the film to the first who comes, and is gone.
+static void *serve_once(void *arg) {
+    int fd = *(int *)arg, c = accept(fd, NULL, NULL);
+    CHECK(c >= 0);
+    close(fd);
+    char q[2048];
+    CHECK(recv(c, q, sizeof(q), 0) > 0);
+    int n = snprintf(q, sizeof(q), "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: %lld\r\n\r\n", (long long)g_film_len);
+    CHECK(send(c, q, (size_t)n, 0) == n);
+    for (int64_t at = 0; at < g_film_len;) {
+        ssize_t k = send(c, g_film + at, (size_t)(g_film_len - at), 0);
+        if (k <= 0) {
+            break;
+        }
+        at += k;
+    }
+    while (recv(c, q, sizeof(q), 0) > 0) {
+    }
+    close(c);
+    return NULL;
+}
+
+// A server that is gone when the reader goes back to it. FFmpeg calls that the end of the film.
+// Some pictures may be missing then, but never without a word.
+static void test_gone(void) {
+    int port = 0, fd = listen_at(&port);
+    char u[128];
+    pthread_t t;
+    snprintf(u, sizeof(u), "http://127.0.0.1:%d/film.ts", port);
+    CHECK(pthread_create(&t, NULL, serve_once, &fd) == 0);
+    int64_t r = open_url(u, "", "", 5000, 0), end = 0;
+    OPEN(r);
+    int seen = read_all(r, &end);
+    EQ(end, seen == FRAMES ? 0 : AVERROR(ECONNREFUSED)); // FFmpeg 9.1 goes on with the connection it has
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    pthread_join(t, NULL);
+}
+
+#define TEE NAMES("tee\0\0mpeg2video\0\0\0mp2\0")
+
+static int pictures_in(const char *path) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+    int64_t end = 0, r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    OPEN(r);
+    int n = read_all(r, &end);
+    EQ(end, 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    return n;
+}
+
+// Writes to `tee` until a call fails or takes `slow_ms`; how many frames were written.
+static int put_until(int64_t w, int32_t *rc, int slow_ms) {
+    for (int i = 0;; i++) {
+        CHECK(i < 100000);
+        int64_t t = now_ms();
+        *rc = put_frame(w, i);
+        if (*rc < 0 || now_ms() - t >= slow_ms) {
+            return i + (*rc >= 0);
+        }
+    }
+}
+
+// One output that fails ends them all, and the error names it, unless the caller allows that.
+// What starts outputs in threads of its own, or reads the address once more, would connect to whom nobody allowed.
+static void test_no_way_round(void) {
+    char p[512], path[1200], one[2000];
+    int port = 0, fd = listen_at(&port);
+#define QUEUED "use_fifo=1\nfifo_options=fifo_format=tee"
+#define CODECS "\0mpeg2video\0\0\0mp2\0"
+    snprintf(path, sizeof(path), "%s|[f=rtsp:rtsp_transport=tcp]rtsp://127.0.0.1:%d/x", at(p, "ok.ts"), port);
+    EQ(write_file(path, NAMES("fifo\0fifo_format=tee" CODECS)), PION_FFMPEG_E_BAD_ARG);
+    snprintf(path, sizeof(path), "%s\\|[f=rtsp:rtsp_transport=tcp]rtsp://127.0.0.1:%d/x", at(p, "ok.ts"), port);
+    EQ(write_file(path, NAMES("tee\0" QUEUED CODECS)), PION_FFMPEG_E_BAD_ARG);
+    EQ(write_url(path, "file", "", 5000, 0, NAMES("tee\0" QUEUED CODECS)), PION_FFMPEG_E_BAD_ARG);
+    EQ(write_url(path, "file", QUEUED "\n", 5000, 0, TEE), PION_FFMPEG_E_BAD_ARG);
+    snprintf(one, sizeof(one), "%s|[f=mpegts:use_fifo=1]%s", p, path);
+    EQ(write_file(one, TEE), PION_FFMPEG_E_BAD_ARG);
+    snprintf(one, sizeof(one), "%s|[f=mpegts:fifo_options=fifo_format=tee]%s", p, path);
+    EQ(write_file(one, TEE), PION_FFMPEG_E_BAD_ARG);
+    snprintf(one, sizeof(one), "rtsp://127.0.0.1:%d/x", port);
+    EQ(write_file(one, NAMES("rtsp\0" CODECS)), PION_FFMPEG_E_BAD_ARG);
+#undef QUEUED
+#undef CODECS
+    struct pollfd came = {fd, POLLIN, 0};
+    EQ(poll(&came, 1, 100), 0);
+    close(fd);
+}
+
+// `log` holds what this thread wrote to stderr since `hush`.
+static int g_stderr = -1, g_log = -1;
+static void hush(void) {
+    char name[512];
+    fflush(stderr);
+    g_stderr = dup(2);
+    g_log = open(at(name, "log"), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    CHECK(g_stderr >= 0 && g_log >= 0 && dup2(g_log, 2) == 2);
+    unlink(name);
+}
+
+static void speak(char *log, size_t cap) {
+    fflush(stderr);
+    CHECK(dup2(g_stderr, 2) == 2);
+    close(g_stderr);
+    ssize_t n = pread(g_log, log, cap - 1, 0);
+    CHECK(n >= 0);
+    log[n] = 0;
+    close(g_log);
+}
+
+// No part of a name, a password or a key gets into the log, whatever characters are in it. In front of the `@` is always
+// "me:", and each piece between the odd ones is one of `secrets`.
+static void test_secrets(void) {
+    static const char *const odd[] = {
+        "me:hun'ter2", "me:hun\"ter2", "me:hun ter2", "me:hun|ter2", "me:hun<ter2>", "me:hun/ter2", "me:hun: ter2",
+        "me:hun': ter2", "me:hun@ter2", "me:hun://ter2", "me:hun, ter2",
+    };
+    static const char *const secrets[] = {"hun", "ter2", "s3cr", "3tkey", "5pace", "t0ken"};
+    char u[256], both[600], text[8192];
+    int dead = free_port();
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(odd); i++) {
+        for (int k = 0; k < 2; k++) {
+            snprintf(u, sizeof(u), "rtmp://%s@127.0.0.1:%d/live/s3cr'3tkey 5pace?k=t0ken", odd[i], dead);
+            char *b = both + snprintf(both, sizeof(both), "[f=flv]");
+            for (const char *p = u; *p != 0; p++) { // for `tee`
+                if (strchr("'\\| ", *p) != NULL) {
+                    *b++ = '\\';
+                }
+                *b++ = *p;
+            }
+            *b = 0;
+            hush();
+            int64_t rc = k == 0 ? write_url(u, "", "", 5000, 0, NAMES(FLV)) : write_url(both, "", "", 5000, 0, TEE);
+            speak(text, sizeof(text));
+            CHECK(rc < 0);
+            char why[256];
+            pion_ffmpeg_strerror((int32_t)rc, why, sizeof(why));
+            CHECK(k == 0 || strstr(text, "Slave") != NULL);
+            for (size_t n = 0; n < FF_ARRAY_ELEMS(secrets); n++) {
+                if (strstr(text, secrets[n]) != NULL || strstr(why, secrets[n]) != NULL) {
+                    fprintf(stderr, "%s: %s\n%s\n", both, text, why);
+                }
+                CHECK(strstr(text, secrets[n]) == NULL);
+                CHECK(strstr(why, secrets[n]) == NULL);
+            }
+        }
+    }
+}
+
+static void test_tee(void) {
+    char p[512], both[1200], part[256];
+    int dead = free_port(), port = 0, fd = listen_at(&port);
+    const char *file = at(p, "a\\|b.ts"); // `|` and quotes stay what they were
+    // When it is opened.
+    snprintf(both, sizeof(both), "[f=mpegts]%s|'[f=mpegts]tcp://127.0.0.1:%d'", file, dead);
+    snprintf(part, sizeof(part), "output 2 of 2 (tcp://127.0.0.1:%d) failed: Connection refused", dead);
+    refuse(write_url(both, "tcp,file", "", 5000, 0, TEE), PION_FFMPEG_E_OUTPUT, part);
+    snprintf(both, sizeof(both), "%s|[f=mpegts:onfail=ignore]tcp://127.0.0.1:%d", file, dead);
+    int64_t w = write_url(both, "tcp,file", "", 5000, 0, TEE);
+    OPEN(w);
+    put_film(w);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    char whole[512];
+    EQ(pictures_in(at(whole, "a|b.ts")), FRAMES);
+    // The last one that is left cannot be ignored.
+    snprintf(both, sizeof(both), "[f=mpegts:onfail=ignore]tcp://127.0.0.1:%d|[f=mpegts:onfail=ignore]tcp://127.0.0.1:%d/x", dead, dead);
+    snprintf(part, sizeof(part), "output 2 of 2 (tcp://127.0.0.1:%d/...) failed", dead);
+    refuse(write_url(both, "", "", 5000, 0, TEE), PION_FFMPEG_E_OUTPUT, part);
+    // Two files. The path is one until the first `|`, so that the first has no options.
+    char no[512], other[512];
+    snprintf(both, sizeof(both), "%s|[f=mpegts]%s", at(other, "other.ts"), at(no, "none/x.ts"));
+    refuse(write_file(both, TEE), PION_FFMPEG_E_OUTPUT, "none/x.ts) failed: No such file");
+    unlink(other);
+
+    // Neither the error nor the log gives away what else is in an address.
+    char text[4096];
+    hush();
+    snprintf(both, sizeof(both), "[f=mpegts]%s|[f=flv]rtmp://me:hunter2@127.0.0.1:%d/live/s3cret?k=t0ken", file, dead);
+    int64_t rc = write_url(both, "tcp,file,rtmp", "", 5000, 0, TEE);
+    int64_t alone = write_url("rtmp://me:hun/ter2@127.0.0.1/live/s3cret", "", "", 5000, 0, NAMES(FLV));
+    speak(text, sizeof(text));
+    snprintf(part, sizeof(part), "output 2 of 2 (rtmp://127.0.0.1:%d/...) failed: ", dead);
+    refuse(rc, PION_FFMPEG_E_OUTPUT, part);
+    CHECK(alone < 0);
+    CHECK(strstr(text, "Slave") != NULL);
+    static const char *const secrets[] = {"hun", "ter2", "s3cret", "t0ken"};
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(secrets); i++) {
+        CHECK(strstr(text, secrets[i]) == NULL);
+    }
+
+    EQ(write_url("[f=tee]tcp://127.0.0.1:1", "", "", 5000, 0, TEE), PION_FFMPEG_E_BAD_ARG);
+    EQ(write_url("[f=rtsp]tcp://127.0.0.1:1", "", "", 5000, 0, TEE), PION_FFMPEG_E_BAD_ARG);
+    EQ(write_url("[f=dash:single_file=1]http://127.0.0.1:1/d.mpd", "", "", 5000, 0, TEE), PION_FFMPEG_E_BAD_ARG);
+    if (LIBAVFORMAT_VERSION_MAJOR < 63 && HAS("https")) { // as without `tee`
+        int64_t w0 = write_url("https://127.0.0.1:1/d.mpd", "", "tls_verify=0\n", 5000, 0, NAMES("dash\0\0mpeg4\0\0\0aac\0"));
+        EQ(w0, PION_FFMPEG_E_NET_UNGUARDED);
+        EQ(write_url("[f=dash]https://127.0.0.1:1/d.mpd", "", "tls_verify=0\n", 5000, 0, TEE), PION_FFMPEG_E_NET_UNGUARDED);
+    }
+
+    // Cancelled is not failed.
+    int64_t c0 = pion_ffmpeg_cancel_new();
+    EQ(pion_ffmpeg_cancel(c0), 0);
+    snprintf(both, sizeof(both), "%s|[f=mpegts:onfail=ignore]tcp://127.0.0.1:%d", file, dead);
+    EQ(write_url(both, "tcp,file", "", 5000, c0, TEE), PION_FFMPEG_E_NET_CANCELLED);
+    EQ(pion_ffmpeg_cancel_close(c0), 0);
+    later_t l = {pion_ffmpeg_cancel_new(), 0}; // while one of them waits for a server that says nothing
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, later, &l) == 0);
+    snprintf(both, sizeof(both), "[f=mpegts]%s|[f=flv]rtmp://127.0.0.1:%d/live/x", file, port);
+    refuse(write_url(both, "tcp,file,rtmp", "", 0, l.h, TEE), PION_FFMPEG_E_NET_CANCELLED, "cancelled");
+    pthread_join(t, NULL);
+    EQ(pion_ffmpeg_cancel_close(l.h), 0);
+    int silent = accept(fd, NULL, NULL);
+    CHECK(silent >= 0);
+    close(silent);
+#if defined(__linux__)
+    // A full disk.
+    for (int ignored = 0; ignored < 2; ignored++) {
+        snprintf(both, sizeof(both), "[f=mpegts%s]/dev/full|[f=mpegts]%s", ignored ? ":onfail=ignore" : "", file);
+        w = write_url(both, "file", "", 5000, 0, TEE);
+        int32_t full = w < 0 ? (int32_t)w : 0;
+        for (int i = 0; i < FRAMES && full >= 0; i++) {
+            full = put_frame(w, i);
+        }
+        full = full < 0 ? full : pion_ffmpeg_writer_finish(w);
+        if (ignored) {
+            EQ(full, 0);
+        } else {
+            refuse(full, PION_FFMPEG_E_OUTPUT, "output 1 of 2 (/dev/full) failed: No space left");
+        }
+        if (w > 0) {
+            EQ(pion_ffmpeg_writer_close(w), 0);
+        }
+    }
+    EQ(pictures_in(whole), FRAMES);
+#endif
+
+    // While it is written to: it goes away, or it takes nothing any more.
+    for (int slow = 0; slow < 2; slow++) {
+        for (int ignored = 0; ignored < 2; ignored++) {
+            unlink(whole);
+            snprintf(both, sizeof(both), "[f=mpegts%s:send_buffer_size=4096]tcp://127.0.0.1:%d|[f=mpegts]%s",
+                     ignored ? ":onfail=ignore" : "", port, file);
+            w = write_url(both, "tcp,file", "", 1000, 0, TEE);
+            OPEN(w);
+            int c = accept(fd, NULL, NULL);
+            CHECK(c >= 0);
+            if (!slow) {
+                close(c);
+            }
+            int32_t said = 0;
+            int n = 0;
+            if (ignored && !slow) {
+                for (; n < 500 && said >= 0; n++) {
+                    said = put_frame(w, n);
+                }
+            } else {
+                n = put_until(w, &said, 900);
+            }
+            if (ignored) {
+                EQ(said < 0 ? said : 0, 0);
+                for (int i = 0; i < 10; i++, n++) {
+                    CHECK(put_frame(w, n) >= 0);
+                }
+                EQ(pion_ffmpeg_writer_finish(w), 0);
+                EQ(pion_ffmpeg_writer_close(w), 0);
+                EQ(pictures_in(whole), n);
+            } else {
+                snprintf(part, sizeof(part), "output 1 of 2 (tcp://127.0.0.1:%d) failed: %s", port, slow ? "the other side did not" : "");
+                refuse(said, PION_FFMPEG_E_OUTPUT, part);
+                EQ(put_frame(w, n), PION_FFMPEG_E_STATE);
+                EQ(pion_ffmpeg_writer_finish(w), PION_FFMPEG_E_STATE);
+                EQ(pion_ffmpeg_writer_close(w), 0);
+                CHECK(pictures_in(whole) > 0); // what FFmpeg logs in this thread now is no business of that writer
+            }
+            if (slow) {
+                close(c);
+            }
+        }
+    }
+    unlink(whole);
+    close(fd);
+}
+
+typedef struct {
+    int64_t h, end;
+    int wait_ms;
+} race_t;
+
+static void *race_read(void *arg) {
+    race_t *x = arg;
+    read_all(x->h, &x->end);
+    return NULL;
+}
+static void *race_cancel(void *arg) {
+    race_t *x = arg;
+    sleep_ms(x->wait_ms);
+    EQ(pion_ffmpeg_cancel(x->h), 0);
+    return NULL;
+}
+
+// One thread uses what another one closes or cancels, and the place in the table is taken again at once.
+static void test_races(void) {
+    for (int i = 0; i < 60; i++) {
+        pthread_t t, u;
+        race_t x = {open_url(url("http", "film.ts"), "", "", 5000, 0), 0, 0};
+        OPEN(x.h);
+        CHECK(pthread_create(&t, NULL, race_read, &x) == 0);
+        sleep_ms(i % 6);
+        EQ(pion_ffmpeg_reader_close(x.h), 0);
+        race_t y = {pion_ffmpeg_cancel_new(), 0, i % 6};
+        CHECK(y.h > 0);
+        CHECK(pthread_create(&u, NULL, race_cancel, &y) == 0);
+        int64_t r = open_url(url("http", "film.ts"), "", "", 5000, y.h);
+        CHECK(r > 0 || r == PION_FFMPEG_E_NET_CANCELLED);
+        pthread_join(t, NULL);
+        CHECK(x.end == 0 || x.end == PION_FFMPEG_E_BAD_HANDLE);
+        pthread_join(u, NULL);
+        EQ(pion_ffmpeg_cancel_close(y.h), 0);
+        if (r > 0) { // what was opened is not cancelled any more
+            int64_t end = 0;
+            EQ(read_all(r, &end), FRAMES);
+            EQ(end, 0);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+    }
+}
+
+static void test_pushes(void) {
+    pthread_t t;
+    char u[128], l[160], p[512], both[1200];
+    snprintf(u, sizeof(u), "rtmp://127.0.0.1:%d/live/key", free_port());
+    taker_t x = {u, "", "listen=1\n", 0, 0};
+    CHECK(pthread_create(&t, NULL, take, &x) == 0);
+    int64_t w = write_soon(u, "", "", NAMES(FLV));
+    put_film(w);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    pthread_join(t, NULL);
+    EQ(x.end, AVERROR(EIO)); // FFmpeg passes over the goodbye of whoever publishes to it
+    EQ(x.pictures, FRAMES);
+
+    // The one who listens goes away.
+    snprintf(u, sizeof(u), "tcp://127.0.0.1:%d", free_port());
+    snprintf(l, sizeof(l), "%s?listen", u);
+    x = (taker_t){l, "", "", 0, 0};
+    CHECK(pthread_create(&t, NULL, take, &x) == 0);
+    w = write_soon(u, "", "", NAMES(TS));
+    put_film(w);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    pthread_join(t, NULL);
+    EQ(x.end, 0);
+    EQ(x.pictures, FRAMES);
+    int port = 0, fd = listen_at(&port);
+    snprintf(u, sizeof(u), "tcp://127.0.0.1:%d", port);
+    w = write_url(u, "", "", 5000, 0, NAMES(TS));
+    OPEN(w);
+    int c = accept(fd, NULL, NULL);
+    CHECK(c >= 0);
+    close(c);
+    int32_t rc = 0;
+    for (int i = 0; i < 100000 && rc >= 0; i++) {
+        rc = put_frame(w, i);
+    }
+    CHECK(rc < 0 && rc != PION_FFMPEG_E_NET_TIMEOUT);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    close(fd);
+
+    // Two at once: a server and a file, but only where both may be.
+    snprintf(u, sizeof(u), "tcp://127.0.0.1:%d", free_port());
+    snprintf(l, sizeof(l), "%s?listen", u);
+    x = (taker_t){l, "", "", 0, 0};
+    snprintf(both, sizeof(both), "[f=mpegts]%s|[f=mpegts]%s", u, at(p, "copy.ts"));
+    refuse(write_url(both, "tcp", "", 5000, 0, TEE), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"file\"");
+    refuse(write_url(both, "", "", 5000, 0, TEE), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"file\"");
+    CHECK(access(p, F_OK) != 0);
+    CHECK(pthread_create(&t, NULL, take, &x) == 0);
+    w = write_soon(both, "tcp,file", "", TEE);
+    put_film(w);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    pthread_join(t, NULL);
+    EQ(x.pictures, FRAMES);
+    // A file is a file: what else its format would open has to be one too.
+    int before = atomic_load(&g_came);
+    snprintf(both, sizeof(both), "[f=mpegts]%s|[f=mpegts:onfail=ignore]tcp://127.0.0.1:%d", at(p, "copy.ts"), g_port);
+    refuse(write_file(both, TEE), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"tcp\"");
+    char names[512];
+    int n = snprintf(names, sizeof(names), "hls%chls_segment_filename=http://127.0.0.1:%d/s%%d.ts%cmpeg2video%c%c%cmp2%c", 0, g_port, 0, 0, 0, 0, 0);
+    w = write_file(at(p, "x.m3u8"), names, n + 1);
+    OPEN(w); // HLS opens a segment once it is whole
+    rc = 0;
+    for (int i = 0; i < FRAMES && rc >= 0; i++) {
+        rc = put_frame(w, i);
+    }
+    rc = rc < 0 ? rc : pion_ffmpeg_writer_finish(w);
+    refuse(rc, PION_FFMPEG_E_NET_NOT_ALLOWED, "\"http\"");
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    EQ(atomic_load(&g_came), before);
+    unlink(at(p, "copy.ts"));
+    unlink(at(p, "x.m3u8"));
+
+    EQ(write_url("rtmp://127.0.0.1:1/x", "", "no_such=1\n", 1000, 0, NAMES(FLV)), AVERROR(ECONNREFUSED));
+    EQ(write_url("http://127.0.0.1:1/x.ts", "", "protocol_whitelist=file\n", 1000, 0, NAMES(TS)), PION_FFMPEG_E_BAD_ARG);
+}
+
+// Both ends of RTSP are FFmpeg's here.
+static void test_rtsp_push(void) {
+    pthread_t t;
+    char u[128];
+    snprintf(u, sizeof(u), "rtsp://127.0.0.1:%d/x", free_port());
+    taker_t x = {u, "", "rtsp_flags=listen\n", 0, 0};
+    CHECK(pthread_create(&t, NULL, take, &x) == 0);
+    int64_t w = write_soon(u, "", "rtsp_transport=tcp\n", NAMES("\0\0mpeg4\0\0\0aac\0"));
+    put_film(w);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    pthread_join(t, NULL);
+    CHECK(x.pictures >= FRAMES - 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// TLS
+// ---------------------------------------------------------------------------------------------
+
+// Made for this test, for "localhost" and "other.example", by an authority of its own; valid for 100 years.
+static const char AUTHORITY[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBijCCAS+gAwIBAgIUDWg/h5U96p0iELatHkjXH3yI7CMwCgYIKoZIzj0EAwIw\n"
+    "GTEXMBUGA1UEAwwOVGVzdCBhdXRob3JpdHkwIBcNMjYxMjI1MTY0MjQyWhgPMjEy\n"
+    "NjEyMDExNjQyNDJaMBkxFzAVBgNVBAMMDlRlc3QgYXV0aG9yaXR5MFkwEwYHKoZI\n"
+    "zj0CAQYIKoZIzj0DAQcDQgAEmWUi8SBS5+ONg6FyJj0JSb1aIQBen97lMDXD9l1O\n"
+    "bE71+wVhubhVWc2nM7dnxkFTcJ6EEACABbPo2nyUaK/YMKNTMFEwHQYDVR0OBBYE\n"
+    "FL0ECEQhnJrP9Velqtm2Jy46dfyFMB8GA1UdIwQYMBaAFL0ECEQhnJrP9Velqtm2\n"
+    "Jy46dfyFMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhANIpasaz\n"
+    "vFK6KYa3NrUmI4ywNX/gHdUo/O7sJgVZnM8VAiEA67m9hG1uFH1zblwrqMuCbTLT\n"
+    "5atdkupJvvZQC4jmoNE=\n"
+    "-----END CERTIFICATE-----\n";
+static const char FOR_LOCALHOST[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBnjCCAUSgAwIBAgIUdkqm4BlOIDkdCPKjwTpBob1RBj4wCgYIKoZIzj0EAwIw\n"
+    "GTEXMBUGA1UEAwwOVGVzdCBhdXRob3JpdHkwIBcNMjYxMjI1MTY0MjQyWhgPMjEy\n"
+    "NjEyMDExNjQyNDJaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG\n"
+    "CCqGSM49AwEHA0IABFdzx+/t375OFggJpkID35BwQoNg9S2gyPEClMJy0rmUQI1O\n"
+    "tClo+bSD63BoQ7YOX+gCa8HGQTfRtAY4zDlm6SSjbTBrMBQGA1UdEQQNMAuCCWxv\n"
+    "Y2FsaG9zdDATBgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4EFgQUHD9T8XIaE9eW\n"
+    "OZSY2D9V6+/Rr6AwHwYDVR0jBBgwFoAUvQQIRCGcms/1V6Wq2bYnLjp1/IUwCgYI\n"
+    "KoZIzj0EAwIDSAAwRQIhANP6VQCT2MPVaUDGqLnLXTmtWtlxDNUNUNVqQ1aHl9Lc\n"
+    "AiAzrK5OgvgEqYVSt8BcV4Q1FEKkhjuCHgKTHnkFOfHXhw==\n"
+    "-----END CERTIFICATE-----\n";
+static const char FOR_ANOTHER[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBpTCCAUygAwIBAgIUdkqm4BlOIDkdCPKjwTpBob1RBj8wCgYIKoZIzj0EAwIw\n"
+    "GTEXMBUGA1UEAwwOVGVzdCBhdXRob3JpdHkwIBcNMjYxMjI1MTY0MjQyWhgPMjEy\n"
+    "NjEyMDExNjQyNDJaMBgxFjAUBgNVBAMMDW90aGVyLmV4YW1wbGUwWTATBgcqhkjO\n"
+    "PQIBBggqhkjOPQMBBwNCAARXc8fv7d++ThYICaZCA9+QcEKDYPUtoMjxApTCctK5\n"
+    "lECNTrQpaPm0g+twaEO2Dl/oAmvBxkE30bQGOMw5Zukko3EwbzAYBgNVHREEETAP\n"
+    "gg1vdGhlci5leGFtcGxlMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBQc\n"
+    "P1PxchoT15Y5lJjYP1Xr79GvoDAfBgNVHSMEGDAWgBS9BAhEIZyaz/VXparZticu\n"
+    "OnX8hTAKBggqhkjOPQQDAgNHADBEAiBBB9ENMq+D8cn8KEYgUoFjj/uIXUAdxZk9\n"
+    "/Y77YrxdRgIgLgLywvCC1ysBIshYCcSqFtJMQihgQ85nVKZ1GAG8ij8=\n"
+    "-----END CERTIFICATE-----\n";
+static const char KEY[] =
+    "-----BEGIN PRIVATE KEY-----\n"
+    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxwbazWUuugD4QMeu\n"
+    "1Z9S6TyWG6JBGLs5jAA3rK3AkvShRANCAARXc8fv7d++ThYICaZCA9+QcEKDYPUt\n"
+    "oMjxApTCctK5lECNTrQpaPm0g+twaEO2Dl/oAmvBxkE30bQGOMw5Zukk\n"
+    "-----END PRIVATE KEY-----\n";
+
+static void put_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fputs(text, f) >= 0 && fclose(f) == 0);
+}
+
+typedef struct {
+    char url[128];
+    const char *cert, *key;
+    const char *to; // where it sends whoever comes
+    int port;
+} secure_t;
+
+// One client: gets the film, or is sent on.
+static void *serve_tls(void *arg) {
+    secure_t *s = arg;
+    AVDictionary *o = NULL;
+    AVIOContext *pb = NULL;
+    av_dict_set(&o, "listen", "1", 0);
+    av_dict_set(&o, "tls_verify", "0", 0); // FFmpeg 9.1 would ask the client for a certificate
+    av_dict_set(&o, "cert_file", s->cert, 0);
+    av_dict_set(&o, "key_file", s->key, 0);
+    int rc;
+    do { // `wait_for` may have the port just now
+        AVDictionary *once = NULL;
+        CHECK(av_dict_copy(&once, o, 0) >= 0);
+        rc = avio_open2(&pb, s->url, AVIO_FLAG_READ_WRITE, NULL, &once);
+        av_dict_free(&once);
+    } while (rc == AVERROR(EADDRINUSE));
+    av_dict_free(&o);
+    if (rc < 0) {
+        return NULL; // the client did not like the certificate
+    }
+    pb->direct = 1;
+    char q[2048];
+    size_t n = 0;
+    while (n + 1 < sizeof(q) && avio_read_partial(pb, (unsigned char *)q + n, 1) == 1) {
+        q[++n] = 0;
+        if (n >= 4 && memcmp(q + n - 4, "\r\n\r\n", 4) == 0) {
+            if (s->to != NULL) {
+                avio_printf(pb, "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", s->to);
+            } else {
+                avio_printf(pb, "HTTP/1.1 200 OK\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n", (long long)g_film_len);
+                avio_write(pb, g_film, (int)g_film_len);
+            }
+            avio_flush(pb);
+            break;
+        }
+    }
+    avio_close(pb);
+    return NULL;
+}
+
+// Whether the port is taken: then somebody listens. Asking by connecting would be a client.
+static void wait_for(int port) {
+    for (int i = 0; i < 400; i++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons((uint16_t)port)};
+        int taken = bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0;
+        close(fd);
+        if (taken) {
+            sleep_ms(20); // between `bind` and `listen`
+            return;
+        }
+        sleep_ms(10);
+    }
+    CHECK(!"nobody listens");
+}
+
+static int64_t open_secure(secure_t *s, const char *cert, const char *to, const char *protocols, const char *options) {
+    char u[128];
+    pthread_t t;
+    s->port = free_port();
+    s->cert = cert;
+    s->to = to;
+    snprintf(s->url, sizeof(s->url), "tls://127.0.0.1:%d", s->port);
+    CHECK(pthread_create(&t, NULL, serve_tls, s) == 0);
+    wait_for(s->port);
+    snprintf(u, sizeof(u), "https://localhost:%d/film.ts", s->port);
+    int64_t r = open_url(u, protocols, options, 20000, 0), end = 0;
+    if (r > 0) {
+        int seen = read_all(r, &end);
+        if (strstr(options, "seekable=0") != NULL) {
+            EQ(seen, FRAMES);
+            EQ(end, 0);
+        } else { // nobody is there any more once it looked at the end of the film, but that is not where it is over
+            CHECK(seen == FRAMES ? end == 0 : end == AVERROR(ECONNREFUSED));
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        r = 1;
+    }
+    pthread_join(t, NULL);
+    return r;
+}
+
+static void test_tls(void) {
+    if (!HAS("https") || !HAS("tls")) {
+        printf("tls: skipped, this FFmpeg has none\n");
+        return;
+    }
+    char ca[512], good[512], other[512], key[512], with[1024];
+    put_text(at(ca, "ca.pem"), AUTHORITY);
+    put_text(at(good, "good.pem"), FOR_LOCALHOST);
+    put_text(at(other, "other.pem"), FOR_ANOTHER);
+    put_text(at(key, "key.pem"), KEY);
+    snprintf(with, sizeof(with), "ca_file=%s\nseekable=0\n", ca);
+    secure_t s = {.key = key};
+    const char *built = avformat_configuration();
+    if (avformat_version() < AV_VERSION_INT(62, 0, 100)) {
+        refuse(open_url("rtsps://localhost:1/x", "", "", 1000, 0), PION_FFMPEG_E_NET_UNVERIFIED, "rtsps");
+    }
+    EQ(open_url("https://localhost:1/x", "", "tls_verify=no\n", 1000, 0), PION_FFMPEG_E_BAD_ARG);
+    if (strstr(built, "--enable-openssl") != NULL && avformat_version() < AV_VERSION_INT(62, 0, 100)) {
+        refuse(open_url("https://localhost:1/x", "", "", 1000, 0), PION_FFMPEG_E_NET_UNVERIFIED, "tls_verify=0");
+        refuse(open_url("https://localhost:1/x", "", with, 1000, 0), PION_FFMPEG_E_NET_UNVERIFIED, "tls_verify=0");
+        printf("tls: this FFmpeg cannot check certificates, and says so\n");
+    } else {
+        EQ(open_secure(&s, good, NULL, "", with), 1);
+        snprintf(with, sizeof(with), "ca_file=%s\n", ca);
+        EQ(open_secure(&s, good, NULL, "", with), 1);
+        snprintf(with, sizeof(with), "ca_file=%s\nseekable=0\n", ca);
+        CHECK(open_secure(&s, good, NULL, "", "") < 0);     // nobody knows who signed it
+        CHECK(open_secure(&s, other, NULL, "", with) < 0);  // it is somebody else's
+        // Sent on to a server without encryption.
+        char list[256];
+        refuse(open_secure(&s, good, url("http", "film.ts"), "", with), PION_FFMPEG_E_NET_NOT_ALLOWED, "\"http\"");
+        snprintf(list, sizeof(list), "https,http,tls,tcp");
+        EQ(open_secure(&s, good, url("http", "film.ts"), list, with), 1);
+    }
+    EQ(open_secure(&s, other, NULL, "", "tls_verify=0\nseekable=0\n"), 1);
+    unlink(ca);
+    unlink(good);
+    unlink(other);
+    unlink(key);
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    unsetenv("http_proxy");
+    snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg-net-XXXXXX", getenv("TMPDIR") != NULL ? getenv("TMPDIR") : "/tmp");
+    CHECK(mkdtemp(g_dir) != NULL);
+    int64_t w = write_file(NULL, NAMES(TS));
+    OPEN(w);
+    put_film(w);
+    uint8_t *film = NULL;
+    g_film_len = pion_ffmpeg_writer_take(w, &film);
+    CHECK(g_film_len > 0);
+    g_film = film;
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    int fd = listen_at(&g_port);
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, accept_all, &fd) == 0);
+#define RUN(f)                                                                                                         \
+    do {                                                                                                               \
+        int64_t t_ = now_ms();                                                                                         \
+        f();                                                                                                           \
+        printf("ok %s %lld ms\n", #f, (long long)(now_ms() - t_));                                                     \
+        fflush(stdout);                                                                                                \
+    } while (0)
+    RUN(test_named);
+    RUN(test_reads);
+    RUN(test_refused);
+    RUN(test_bad_servers);
+    RUN(test_ends_waiting);
+    RUN(test_gone);
+    RUN(test_pushes);
+    RUN(test_no_way_round);
+    RUN(test_secrets);
+    RUN(test_tee);
+    RUN(test_races);
+    RUN(test_rtsp_push);
+    RUN(test_tls);
+    atomic_store(&g_stop, 1);
+    pthread_join(t, NULL);
+    pion_ffmpeg_free(g_film);
+    CHECK(rmdir(g_dir) == 0);
+    return 0;
+}

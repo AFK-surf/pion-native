@@ -252,7 +252,24 @@ To encode only the sound again (louder, mixed, another codec) and copy the pictu
 
 `examples/cut` is that as a program: `pionc run examples/cut -- out.mp4 in.mp4@5.5-12.3 in.mp4@20-30`.
 
-Something that is no local file is read through a `Feed`: one thread fetches the ranges that the reader asks for, so a picture from the middle of a film takes a few hundred kilobytes, not the film.
+FFmpeg can also connect by itself, to read a camera or to send a live stream:
+
+```pion
+let camera = ffmpeg::Reader::open_url("rtsp://192.168.1.20/stream", ffmpeg::read_options())?
+
+let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1280, 720, 30), encoder: "h264_nvenc", bit_rate: 4000000L }
+let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(video), audio: [ffmpeg::audio_config(48000, 2)] }
+let live = ffmpeg::Writer::open_url("rtmps://live.example.com/app/key", config)?
+```
+
+`ffmpeg::network(..)` sets which protocols it may use, how long it waits, the options of the protocol and a `Cancel`. Which way to take depends on who gave the address:
+
+| The address comes from | Take |
+| --- | --- |
+| Your own program or its settings: a camera, your streaming server | `Reader::open_url`, `Writer::open_url` |
+| Other people: a link that somebody pasted | A `Feed` for a file, [`ffmpeg_stream`](../ffmpeg_stream) for HLS and DASH: the program connects, so it can check whom it asks |
+
+What is no local file and not to be left to FFmpeg is read through a `Feed`: one thread fetches the ranges that the reader asks for, so a picture from the middle of a film takes a few hundred kilobytes, not the film.
 
 ```pion
 let feed = ffmpeg::Feed::new(size)? // bytes in all
@@ -390,7 +407,15 @@ for m in burnt.missing_text()? {
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
 - **Hardware encoders**: `h264_videotoolbox`, `h264_mf` and the like take pictures as any encoder does. One that only takes pictures in the device's memory (`h264_vaapi`) gets them copied there, on the system's default device; without such a device `Writer::create` fails. `h264_nvenc` and `hevc_nvenc` (8 and 10 bits) were tested on a Tesla T4. Encoding through VAAPI has not been tried on a real device yet.
 - **Hardware decoding**: `hardware: ffmpeg::Hardware::Auto` in `ReadOptions` gives the pictures to VideoToolbox, VAAPI, Direct3D 11 or CUDA where there is such a device and FFmpeg can use it for the stream, and to FFmpeg's own decoder otherwise; `Reader::uses_hardware` tells which it was. When the device fails in the middle of a film, FFmpeg's own decoder goes on from the last keyframe, for the rest of the film; no picture is missing or comes twice, but the next one takes as long as decoding from that keyframe. For this the reader keeps the packets since that keyframe, at most 64 MiB; with more between two keyframes `Reader::next` fails with the device's error. Tested with VideoToolbox and with CUDA (a Tesla T4, FFmpeg 6.1). From the T4, H.264, VP9 and HEVC with 8 and 10 bits were the pictures of FFmpeg's own decoder to the last bit, and those of MPEG-2 and Motion JPEG up to 11 of 255 off in single dots. Its failures were real ones there, made in the middle of the film, and pretended ones with VideoToolbox. VAAPI and Direct3D 11 have not been tried on a real device. It is off by default: what it saves is the processor's work, more than time. On an Apple M5 Max that was busy with other things, 10 s of 3840 x 2160 at 30 pictures a second to RGBA took 0.9 s of processor time instead of 8.0 for H.264, and 12.9 instead of 26.2 for 10-bit HEVC, but H.264 was not done any sooner. Pictures come back into ordinary memory, since frames are `Bytes`. On Android nothing changes: MediaCodec is not one of these.
-- **Feed**: the package opens no connections, so whom a program may ask stays the program's own decision, and there is no second place to forget about. A playlist in a feed is refused as it is from memory: [`ffmpeg_stream`](../ffmpeg_stream) plays HLS and DASH in the same way. The size has to be known. `Reader::open_feed`, `read_frame` and `seek` wait for the serving thread: never call them on that thread, nor on one that must not wait. When the thread is gone or stuck, they fail with `FEED_TIMEOUT` once nothing they asked for came for `timeout_ms` (30 s unless given; any wanted byte starts that time again); after `Feed::fail` at once with `FEED_FAILED`. What fails so is never taken for the end of the film, and the reader stays failed. Not in the browser.
+- **Network** (`open_url`): nothing but these two calls connects to anyone, and they use only the protocols of one list, also where a playlist, a redirect or `tee` leads. Without a list the address decides: `https` for one never leads to `http`.
+  - Each call that waits gives up after `timeout_ms` (10 s unless given, 0 = never) with `NET_TIMEOUT`. `Cancel` ends the opening from another thread, `close` everything later.
+  - A connection that broke is an error of the call that found out and of all later ones, never the end of the film. Two protocols do not tell the end from a break: a reader that listens for RTMP gets `Other(-5)` when the sender is done, and SRT gives an error too. The last pictures may be missing then, and what a writer sent just before `close` may be lost with SRT and UDP.
+  - A server that says "redirect" is followed within the list. Before FFmpeg 8.1 one from `https` to `http` is refused only once the `http` address has been asked.
+  - A writer to `tee` fails with `OUTPUT_FAILED` when one of its outputs does, at the start or in the middle, and the message says which and why. Write `[onfail=ignore]` before one that may fail: the others go on, also when it only got stuck, once `timeout_ms` is over. When all have failed the writer fails too.
+  - Errors, and what FFmpeg logs during such a call, name an address by its host alone: no password, no stream key.
+  - What the linked FFmpeg speaks depends on its build: `has_protocol("srt")`. The builds of `bundled/` have none of it: `NET_NO_PROTOCOL` names what is missing.
+  - Not in the browser. `Remuxer` takes files only.
+- **Feed**: here FFmpeg connects to nobody, so whom to ask stays the program's own decision. A playlist in a feed is refused as it is from memory: [`ffmpeg_stream`](../ffmpeg_stream) plays HLS and DASH in the same way. The size has to be known. `Reader::open_feed`, `read_frame` and `seek` wait for the serving thread: never call them on that thread, nor on one that must not wait. When the thread is gone or stuck, they fail with `FEED_TIMEOUT` once nothing they asked for came for `timeout_ms` (30 s unless given; any wanted byte starts that time again); after `Feed::fail` at once with `FEED_FAILED`. What fails so is never taken for the end of the film, and the reader stays failed. Not in the browser.
 - **Parts**: for an input that comes from the first byte to the last and whose size nobody knows, as the segments of a stream one behind the other: `Parts::give` takes the pieces, `Reader::open_parts` reads them (MPEG-TS, fragmented MP4, ADTS, MP3). It never waits, so look at `Parts::waiting` to keep the memory within bounds; the `Bell` rings when a piece is used up. `seek` only goes forward there, and `info` knows no duration. `ffmpeg_stream` is made of these.
 - **Not there**: subtitles that are pictures (PGS, DVD, DVB) as text (they can be copied).
 
@@ -457,8 +482,11 @@ MPEG-TS packs sound another way than the command does by default, with or withou
 ## Safety
 
 - Handles are private, checked by generation and closed by draining: a call after `close`, on any thread, is `BadHandle`. Calls on one handle run one at a time; different handles run in parallel.
-- A path is only ever a local file, never a URL. A file that names others (a playlist) can reach local files only, and one opened from bytes can reach nothing.
-- DASH manifests (`.mpd`) are not opened at all with an FFmpeg before 8.0 (`DASH_REFUSED`): some of those versions connect to whatever a manifest names. [`ffmpeg_stream`](../ffmpeg_stream) plays them. Versions of this package before 0.11.0 do open them, so there a file from a stranger can make the program connect to any address, those of the own network too, with FFmpeg 5.1.0 to 5.1.6, 6.0, 6.1.0 to 6.1.2, 7.0.0 to 7.0.2 and 7.1.0. Ubuntu 24.04 has such a one (6.1.1). The browser build is not affected.
+- A path is only ever a local file, never a URL; so is that of a writer, with everything its format opens. A file that names others (a playlist) can reach local files only, and one opened from bytes can reach nothing. FFmpeg connects in `Reader::open_url` and `Writer::open_url` alone.
+- The list of `open_url` says which protocols, not whom: an address from a stranger, or a playlist behind it, can still lead to a machine in your own network. Take a `Feed` or `ffmpeg_stream` for those, as `examples/remote` and `examples/play` do. The system's look-up of a name cannot be interrupted: `timeout_ms`, `Cancel` and `close` take effect after it.
+- Certificates are checked, and that they are for this server. An FFmpeg before 8.0 built with OpenSSL cannot do that, nor can any before 8.0 for `rtsps`: there `open_url` fails with `NET_UNVERIFIED`, which says nothing against the server. `options=[("tls_verify", "0")]` connects all the same, without knowing to whom. One built with mbedTLS needs `("ca_file", path)`.
+- With an FFmpeg before 8.0 a DASH manifest at an address needs all of `protocols=["file", "http", "https", "tls", "tcp"]` and `("tls_verify", "0")`, else it is `NET_UNGUARDED`: those versions do not hold what it names to anything less. `ffmpeg_stream` has no such trouble.
+- DASH manifests (`.mpd`) are not opened at all with an FFmpeg before 8.0 (`DASH_REFUSED`): some of those versions connect to whatever a manifest names. [`ffmpeg_stream`](../ffmpeg_stream) plays them. Versions of this package before 0.11.0 do open them, so there a file from a stranger can make the program connect to any address, those of the own network too, with FFmpeg 5.1.0 to 5.1.6, 6.0.0 to 6.0.1, 6.1.0 to 6.1.2, 7.0.0 to 7.0.2 and 7.1.0. Ubuntu 24.04 has such a one (6.1.1). The browser build is not affected.
 - AviSynth scripts (`.avs`) are never opened (`SCRIPT_REFUSED`): FFmpeg would run them, and a script can load libraries. Only an FFmpeg built with AviSynth knows them, as many ready-made ones for Windows are; before 0.11.0 this package let them through.
 - A filter graph reads only the files whose absolute paths the caller lists in `Filter::open(.., files=[..])`, and without a list none. Only known filters are allowed, whatever way they are written, and each is checked before any of its code runs; the rest is `FilterRefused`:
 
@@ -490,6 +518,9 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.14.0 | A writer to a local file could reach the network through its format: `tee` with an address among its outputs, `hls_segment_filename` | `Other(NET_NOT_ALLOWED)` | `Writer::open_url` with `network(protocols=["file", ..])` |
+| 0.14.0 | The formats `fifo`, `rtsp` and `sap` of a writer to a local file, and `use_fifo` or `fifo_options` of `tee`: FFmpeg opens their outputs in a way that nobody can check | `BadArg` | `Writer::open_url` for RTSP. An output of `tee` that is slow holds the others up; give it a writer of its own on another thread |
+| 0.14.0 | `tee` with FFmpeg before 8.1 went on without an output that failed, and nobody was told (7.1.6 is repaired) | The writer fails with `Other(OUTPUT_FAILED)`, with every FFmpeg | Write `onfail=ignore` among the options of an output that may fail |
 | 0.11.0 | A DASH manifest was opened with any FFmpeg, and some before 8.0 connected to what it names | With FFmpeg before 8.0 it is `Other(DASH_REFUSED)`, from a file, bytes or a feed; from 8.0 on nothing changes | Play it with `ffmpeg_stream` |
 | 0.11.0 | An AviSynth script was run, where FFmpeg was built with AviSynth | `Other(SCRIPT_REFUSED)` | Run the script with AviSynth's own tools, and open the video they write |
 | 0.7.2 | A file of a variable rate with an encoder of NVIDIA (`h264_nvenc`, `hevc_nvenc`) failed with `Other(-22)` before FFmpeg 7.1 | It works; those versions then encode without B-frames, whose times they get wrong | Nothing |

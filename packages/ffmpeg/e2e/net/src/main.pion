@@ -1,0 +1,150 @@
+///| Two programs in one, over the loopback interface: a film sent by SRT and by RTMP, one fetched by SRT, and calls
+///| that wait for nobody, ended by another thread. What this FFmpeg cannot speak is left out, and said.
+///|
+///|   pionc run packages/ffmpeg/e2e/net
+///|
+///| `native/pion_ffmpeg_net_test.c` has the servers that misbehave, RTSP, and encryption. SRT sends UDP datagrams, so CI
+///| runs this after everything else.
+
+import "ffmpeg"
+
+let WIDTH : Int = 64
+let HEIGHT : Int = 48
+let FRAMES : Int = 50
+
+fn ok[T](r : Result[T, ffmpeg::FfmpegError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn config(encoder : String) -> ffmpeg::WriterConfig {
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(WIDTH, HEIGHT, 25), encoder }
+  ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(video) }
+}
+
+// Again until the other side listens.
+fn called[T](world : World, url : String, call : () -> Result[T, ffmpeg::FfmpegError]) -> T {
+  let since = clock_now_ms(world)
+  let mut r = call()
+  while r.is_err() && clock_now_ms(world) - since < 20000L {
+    sleep_ms(world, 50)
+    r = call()
+  }
+  ok(r, url)
+}
+
+fn grey(level : Int) -> Bytes {
+  let out = Bytes::new(WIDTH * HEIGHT * 4)
+  for i in 0..<out.length() {
+    out[i] = if i % 4 == 3 { 255.to_byte() } else { level.to_byte() }
+  }
+  out
+}
+
+/// How many pictures came, `most` at the most, and the code of what ended it.
+fn count(r : ffmpeg::Reader, most : Int) -> (Int, Int) {
+  let mut n = 0
+  while n < most {
+    match r.read_frame() {
+      Ok(Some(ffmpeg::Frame::Video(f))) => {
+        if f.width != WIDTH || f.height != HEIGHT {
+          panic("a picture of another size")
+        }
+        n = n + 1
+      }
+      Ok(Some(_)) => ()
+      Ok(None) => return (n, 0)
+      Err(ffmpeg::FfmpegError::Other(code)) => return (n, code)
+      Err(e) => panic("reading: " + e.message())
+    }
+  }
+  (n, 0)
+}
+
+/// One side listens and the other calls. The writer sends a stream without an end until the reader has enough of it.
+fn stream(
+  world : World,
+  to : String,
+  from : String,
+  encoder : String,
+  writer_listens : Bool,
+  listening : ImmArray[(String, String)],
+) -> Unit {
+  let left = AtomicInt::new(0)
+  let waits = ffmpeg::network(timeout_ms=20000, options=listening)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let w = if writer_listens {
+        ok(ffmpeg::Writer::open_url(to, config(encoder), network=waits), to)
+      } else {
+        called(world, to, fn() -> Result[ffmpeg::Writer, ffmpeg::FfmpegError] { ffmpeg::Writer::open_url(to, config(encoder)) })
+      }
+      let mut i = 0
+      // Once the reader has left, writing fails, unless this thread heard of it before.
+      while left.load() == 0 && w.write_video(grey(i % 50 * 4)).is_ok() {
+        sleep_ms(world, 5)
+        i = i + 1
+      }
+      ok(w.close(), "close")
+    })
+    let options = ffmpeg::read_options()
+    let r = if writer_listens {
+      called(world, from, fn() -> Result[ffmpeg::Reader, ffmpeg::FfmpegError] { ffmpeg::Reader::open_url(from, options) })
+    } else {
+      ok(ffmpeg::Reader::open_url(from, options, network=waits), from)
+    }
+    let (n, code) = count(r, FRAMES)
+    if n != FRAMES {
+      panic("\{n} pictures from " + from + ", then \{code}")
+    }
+    ok(r.close(), "close")
+    left.store(1)
+  })
+  io_println(world, from + ": ok")
+}
+
+/// Nobody ever calls, and there is no limit: `Cancel` ends it.
+fn cancelled(world : World, url : String) -> Unit {
+  let cancel = ok(ffmpeg::Cancel::new(), "Cancel::new")
+  let since = clock_now_ms(world)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      sleep_ms(world, 300)
+      ok(cancel.cancel(), "cancel")
+    })
+    let network = ffmpeg::network(timeout_ms=0, options=[("listen", "1")], cancel=Some(cancel))
+    match ffmpeg::Reader::open_url(url, ffmpeg::read_options(), network=network) {
+      Ok(_) => panic("somebody called")
+      Err(ffmpeg::FfmpegError::Other(code)) => {
+        if code != ffmpeg::NET_CANCELLED {
+          panic("cancelled: \{code}")
+        }
+      }
+      Err(e) => panic("cancelled: " + e.message())
+    }
+  })
+  if clock_now_ms(world) - since > 10000L {
+    panic("Cancel took too long")
+  }
+  ok(cancel.close(), "close")
+}
+
+pub fn main(world : World) -> Int {
+  // Below those that systems give to whoever connects, which may be taken by the time somebody listens.
+  let port = 10000 + (clock_now_ms(world) % 20000L).to_int()
+  if ffmpeg::has_protocol("srt") {
+    let there = "srt://127.0.0.1:\{port}"
+    stream(world, there, there + "?mode=listener", "mpeg2video", false, [])
+    let there = "srt://127.0.0.1:\{port + 1}"
+    stream(world, there + "?mode=listener", there, "mpeg2video", true, [])
+  } else {
+    io_println(world, "SRT: skipped, this FFmpeg has none")
+  }
+  let url = "rtmp://127.0.0.1:\{port + 2}/live/film"
+  stream(world, url, url, "flv", false, [("listen", "1")])
+  cancelled(world, "rtmp://127.0.0.1:\{port + 3}/live/film")
+  io_println(world, "ffmpeg e2e/net: ok")
+  0
+}

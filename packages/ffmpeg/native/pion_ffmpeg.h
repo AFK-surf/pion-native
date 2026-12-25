@@ -47,6 +47,17 @@ extern "C" {
 #define PION_FFMPEG_E_DASH   (-10067) // a DASH manifest, with an FFmpeg before 8.0
 #define PION_FFMPEG_E_SCRIPT (-10068) // an AviSynth script
 
+// Connections (`reader_open_url`, `writer_open_url`). NET_TIMEOUT and what broke the connection stay a reader's answer.
+#define PION_FFMPEG_E_NET_NO_PROTOCOL (-10061) // this FFmpeg build lacks a protocol of the list; strerror names it
+#define PION_FFMPEG_E_NET_NOT_ALLOWED (-10062) // the address, or one it leads to, needs a protocol that is not on the list
+#define PION_FFMPEG_E_NET_TIMEOUT     (-10063)
+#define PION_FFMPEG_E_NET_CANCELLED   (-10064)
+#define PION_FFMPEG_E_NET_UNVERIFIED  (-10065) // this FFmpeg cannot check a server's certificate; strerror says why
+#define PION_FFMPEG_E_NET_UNGUARDED   (-10066) // this FFmpeg would open what such a playlist names without asking the list
+
+// An output of the format `tee` that may not fail did, when it was opened or later; strerror says which and why.
+#define PION_FFMPEG_E_OUTPUT (-10069)
+
 // Filter graphs.
 #define PION_FFMPEG_E_FILTER_REFUSED (-10020) // a filter or an option that reaches outside the graph
 #define PION_FFMPEG_E_NO_FILTER      (-10021) // this FFmpeg build has no such filter
@@ -125,7 +136,7 @@ int64_t pion_ffmpeg_reader_open(const char *path, int64_t path_len, const int64_
 int64_t pion_ffmpeg_reader_open_bytes(const uint8_t *data, int64_t len, const int64_t *cfg);
 
 // A feed: an input of `size` bytes that the caller fetches from wherever it is, in the ranges its one reader asks
-// for. The bridge opens no connection of its own. The reader's calls (`open_feed`, `next`, `seek`) wait for what
+// for. FFmpeg connects to nobody. The reader's calls (`open_feed`, `next`, `seek`) wait for what
 // they need, so another thread has to serve the feed, from before `open_feed` until `feed_next` answers 0. No wait
 // goes on for more than `timeout_ms` (1 or more) without a byte that was wanted: then the feed is over, whatever
 // became of the serving thread. Not in the browser build, where nothing can wait.
@@ -168,6 +179,18 @@ int32_t pion_ffmpeg_parts_fail(int64_t h);
 int32_t pion_ffmpeg_parts_close(int64_t h);
 // As `reader_open_feed`. `reader_seek` cannot go back here: it leaves out what ends before that time.
 int64_t pion_ffmpeg_reader_open_parts(int64_t parts, const int64_t *cfg);
+// FFmpeg connects by itself. `text` holds two NUL-terminated strings, `text_len` bytes with both NULs: the protocols it
+// may use, with commas between them (empty: those that the address needs; "file" only if `url` is one), and options of
+// the protocol and the format as `key=value` lines. Whatever a playlist or a redirect leads to is held to the same
+// list. Certificates are checked unless the options say `tls_verify=0`. Opening may take `timeout_ms` in all, then
+// every call that reads or seeks; 0 = no limit. `cancel` is one of `cancel_new`, or 0, and ends the opening alone;
+// later `reader_close` does. The list says nothing of IP addresses, and no limit ends the system's look-up of a name.
+int64_t pion_ffmpeg_reader_open_url(const char *url, int64_t url_len, const char *text, int64_t text_len,
+                                    int32_t timeout_ms, int64_t cancel, const int64_t *cfg);
+int32_t pion_ffmpeg_has_protocol(const char *name, int64_t len);
+int64_t pion_ffmpeg_cancel_new(void);
+int32_t pion_ffmpeg_cancel(int64_t h); // for good: what is opened with it from now on fails too
+int32_t pion_ffmpeg_cancel_close(int64_t h);
 // What the input's own clock says where the reader's times are 0.
 int32_t pion_ffmpeg_reader_clock(int64_t h, int64_t *start_us);
 int32_t pion_ffmpeg_reader_close(int64_t h);
@@ -265,6 +288,12 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
                                 const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
                                 const uint8_t *cover, int64_t cover_len);
+// The same to an address, with `net`, `net_len`, `timeout_ms` and `cancel` as for `reader_open_url`; here the limit is for
+// the opening, then for each packet. Without a format RTMP gets FLV, SRT and UDP MPEG-TS, RTSP its own.
+int64_t pion_ffmpeg_writer_open_url(const char *url, int64_t url_len, const char *net, int64_t net_len, int32_t timeout_ms,
+                                    int64_t cancel, const char *names, int64_t names_len, const int64_t *cfg,
+                                    const char *text, int64_t text_len, const int64_t *cells, const uint8_t *cover,
+                                    int64_t cover_len);
 // With WCFG_PASS 1 nothing but the statistics is written, by `finish`: `path` is NULL, there are only pictures. With 2
 // they are read, and must be of the same pictures and configuration. Both need a bit rate (PION_FFMPEG_E_BAD_ARG) and one
 // of the encoders that `passes_of` lists (PION_FFMPEG_E_NO_PASSES). x264 and x265 put a second file beside the one named.

@@ -1,0 +1,6 @@
+[package]
+name = "ffmpeg_e2e_net"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg = { path = "../.." }

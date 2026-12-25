@@ -1,4 +1,4 @@
-///| Transcodes a video through filter graphs: scaled, graded, with a picture as watermark, faster.
+///| Transcodes a video through filter graphs: turned upright, scaled, graded, with a picture as watermark, faster.
 ///|
 ///|   pionc run packages/ffmpeg/examples/transcode -- IN LOGO OUT.mp4 [WIDTH [SPEED [ENCODER]]]
 ///|
@@ -11,6 +11,16 @@ fn some[T](o : Option[T], what : String) -> T {
   match o {
     Some(v) => v
     None => panic(what)
+  }
+}
+
+// Phones store the picture as the sensor sees it, and beside it how to turn it.
+fn upright(rotation : Int) -> String {
+  match rotation {
+    90 => "transpose=clock"
+    180 => "hflip,vflip"
+    270 => "transpose=cclock"
+    _ => "null"
   }
 }
 
@@ -42,7 +52,7 @@ fn transcode(
   let v = info.streams[some(info.video, "no video in " + from)]
   let mark = some(ffmpeg::picture_at(logo, 0L)?, "no picture in " + logo)
 
-  let graph = "[in]scale=\{width}:-2:flags=lanczos,curves=all='0/0 0.25/0.33 0.6/0.72 1/1',hue=s=1.25[graded];"
+  let graph = "[in]\{upright(v.rotation)},scale=\{width}:-2:flags=lanczos,curves=all='0/0 0.25/0.33 0.6/0.72 1/1',hue=s=1.25[graded];"
   + "[graded][logo]overlay=x=W-w-32:y=32,setpts=PTS/\{speed},fps=\{v.fps_num}/\{v.fps_den}"
   let picture = ffmpeg::Filter::open(
     graph,

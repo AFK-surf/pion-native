@@ -1,0 +1,13 @@
+test "docs: quick start API compiles and handles missing file cleanly" {
+  match ffmpeg_player::Player::open("/nonexistent_pion_ffmpeg_player_doc_test.mkv", ffmpeg_player::player_options()) {
+    Ok(p) => {
+      p.close()
+      panic("expected open error for nonexistent file")
+    }
+    Err(e) => {
+      if e.message().length() == 0 {
+        panic("empty error message")
+      }
+    }
+  }
+}

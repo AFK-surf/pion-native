@@ -1,0 +1,24 @@
+import "ffmpeg_player"
+
+fn main(world : World) -> Unit {
+  let p = match ffmpeg_player::Player::open("film.mkv", ffmpeg_player::player_options()) {
+    Ok(p) => p
+    Err(e) => {
+      io_println(world, e.message())
+      return
+    }
+  }
+  let _ = p.play()
+  // In your UI frame loop (non-blocking):
+  match p.picture() {
+    ffmpeg_player::PictureResult::New(frame) => {
+      // Upload `frame.rgba` (frame.width x frame.height) to your GPU texture.
+      let _ = frame.pts_us
+    }
+    ffmpeg_player::PictureResult::Unchanged => ()
+    ffmpeg_player::PictureResult::Empty => ()
+  }
+  let st = p.state()
+  let _ = st.position_us
+  p.close()
+}

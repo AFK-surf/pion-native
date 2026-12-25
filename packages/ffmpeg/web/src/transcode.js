@@ -191,7 +191,9 @@ export class Pump {
         }
         continue;
       }
-      const room = await this.move();
+      let room = await this.move();
+      // A decoder that has nothing left to do gives no more by itself.
+      if (!room && (this.dec?.waiting ?? 0) === 0) room = pace?.lacksPictures() ?? false;
       if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace ?? this).kept) && (this.dec?.waiting ?? 0) < 12) return;
       await this.bell.wait();
     }

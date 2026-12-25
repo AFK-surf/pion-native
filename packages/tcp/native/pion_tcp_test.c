@@ -2315,7 +2315,7 @@ static void test_poller_urgent_data(void) {
 typedef struct relay {
     int64_t own;
     int64_t other;
-    int wakes;
+    int wakes;      // atomic
 } relay_t;
 
 // Wakes the other poller for every wake it gets, until its own poller is closed.
@@ -2328,7 +2328,7 @@ static void *relay_thread(void *arg) {
             return NULL;
         }
         CHECK(n == 1 && ev[0].events == PION_TCP_EVENT_WAKE, "n=%d", n);
-        r->wakes++;
+        __atomic_fetch_add(&r->wakes, 1, __ATOMIC_RELAXED);
         for (int i = 0; i < 50; i++) { // far more than one: a full channel must not hold it up
             int32_t rc = pion_tcpio_poller_wake(r->other);
             CHECK(rc == 0 || rc == PION_TCP_E_BAD_HANDLE, "wake %d", rc);
@@ -2348,9 +2348,9 @@ static void *close_thread(void *arg) {
     return NULL;
 }
 
-// Two threads wake each other's pollers as fast as they can while both pollers are closed at once.
+// Two threads wake each other's pollers as fast as they can while both pollers are closed at once: in each round only
+// after each was woken twice, so that it is under way, however slow the machine is.
 static void test_poller_cross_wake(void) {
-    int wakes = 0;
     for (int round = 0; round < 30; round++) {
         int64_t p[2] = {open_poller(), open_poller()};
         relay_t r[2] = {{p[0], p[1], 0}, {p[1], p[0], 0}};
@@ -2359,7 +2359,13 @@ static void test_poller_cross_wake(void) {
             CHECK(pthread_create(&t[i], NULL, relay_thread, &r[i]) == 0, "thread");
         }
         CHECK(pion_tcpio_poller_wake(p[0]) == 0, "first wake");
-        sleep_ms(2);
+        int64_t deadline = pion_tcpio_monotonic_ns() + 5 * 1000000000LL;
+        for (int i = 0; i < 2; i++) {
+            while (__atomic_load_n(&r[i].wakes, __ATOMIC_RELAXED) < 2) {
+                CHECK(pion_tcpio_monotonic_ns() < deadline, "they do not wake each other (%d, %d)", round, i);
+                sleep_ms(1);
+            }
+        }
         close_ctx_t c[2] = {{p[0], 0}, {p[1], 0}};
         pthread_t u[2];
         for (int i = 0; i < 2; i++) {
@@ -2369,9 +2375,7 @@ static void test_poller_cross_wake(void) {
             join_soon(u[i], &c[i].done, "close under cross wakes", round, i);
             pthread_join(t[i], NULL);
         }
-        wakes += r[0].wakes + r[1].wakes;
     }
-    CHECK(wakes > 100, "they woke each other: %d", wakes);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -45,6 +45,8 @@ extern "C" {
 #define PION_FFMPEG_MAX_RATE      768000
 #define PION_FFMPEG_MAX_CHANNELS  64
 #define PION_FFMPEG_NAME_CAP      64
+#define PION_FFMPEG_MAX_TRACKS    32   // of sound, read or written at once
+#define PION_FFMPEG_MAX_TAGS      1024 // of one stream
 
 #define PION_FFMPEG_KIND_OTHER    0
 #define PION_FFMPEG_KIND_VIDEO    1
@@ -70,15 +72,16 @@ int32_t pion_ffmpeg_load_openh264(const char *path, int64_t len);
 void pion_ffmpeg_free(void *p);
 
 // Reader configuration cells.
-#define PION_FFMPEG_RCFG_VIDEO    0 // decode the best video stream
-#define PION_FFMPEG_RCFG_AUDIO    1 // decode the best audio stream
+#define PION_FFMPEG_RCFG_VIDEO    0 // 0 = no video, 1 = the best stream of it, n = stream n - 2
+#define PION_FFMPEG_RCFG_AUDIO    1 // decode sound: the streams listed, or the best one
 #define PION_FFMPEG_RCFG_WIDTH    2 // output size; 0 = the source's (one 0: keep the aspect ratio)
 #define PION_FFMPEG_RCFG_HEIGHT   3
 #define PION_FFMPEG_RCFG_RATE     4 // output sample rate; 0 = the source's
 #define PION_FFMPEG_RCFG_CHANNELS 5 // output channels; 0 = the source's
 #define PION_FFMPEG_RCFG_THREADS  6 // decoder threads; 0 = automatic
 #define PION_FFMPEG_RCFG_UPRIGHT  7 // pictures as they are shown: turned, mirrored, with square pixels
-#define PION_FFMPEG_RCFG_CELLS    8
+#define PION_FFMPEG_RCFG_TRACKS   8 // how many audio streams are listed: their indexes follow the cells
+#define PION_FFMPEG_RCFG_CELLS    9
 
 // Opens a file (only FFmpeg's `file` protocol, also for whatever the file refers to), or a copy of
 // `data` (no protocol at all). Returns a handle or a negative status.
@@ -87,7 +90,7 @@ int64_t pion_ffmpeg_reader_open_bytes(const uint8_t *data, int64_t len, const in
 int32_t pion_ffmpeg_reader_close(int64_t h);
 
 // info[4]: duration (us) or UNKNOWN, bit rate (0 = unknown), selected video stream or -1, selected
-// audio stream or -1. `format` takes NAME_CAP bytes. Returns the number of streams.
+// (first) audio stream or -1. `format` takes NAME_CAP bytes. Returns the number of streams.
 int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format);
 
 // info[14]: kind, width, height, frame rate num / den, sample aspect ratio num / den (0 = unknown),
@@ -96,9 +99,13 @@ int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format);
 // `codec` and `pixel_format` take NAME_CAP bytes each.
 int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format);
 
+// The tags of stream `index`, or of the file itself with -1: names and values in turn, each UTF-8 with a NUL, in
+// `*out` (free it with pion_ffmpeg_free). Returns the length in bytes.
+int64_t pion_ffmpeg_reader_tags(int64_t h, int32_t index, uint8_t **out);
+
 // Decodes the next frame of the selected streams. Returns its length in bytes with `*out` (free it
-// with pion_ffmpeg_free) and info[8]: kind, pts (us), duration (us, 0 = unknown), width, height,
-// sample rate, channels, samples per channel; 0 at the end; or a negative status.
+// with pion_ffmpeg_free) and info[9]: kind, pts (us), duration (us, 0 = unknown), width, height,
+// sample rate, channels, samples per channel, stream; 0 at the end; or a negative status.
 int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info);
 
 // Moves to `pos_us` (>= 0): the next frame of each stream is the first one that ends after it.
@@ -111,24 +118,30 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 #define PION_FFMPEG_WCFG_FPS_NUM   3
 #define PION_FFMPEG_WCFG_FPS_DEN   4
 #define PION_FFMPEG_WCFG_VBITRATE  5 // 0 = the encoder's default
-#define PION_FFMPEG_WCFG_AUDIO     6
-#define PION_FFMPEG_WCFG_RATE      7
-#define PION_FFMPEG_WCFG_CHANNELS  8
-#define PION_FFMPEG_WCFG_ABITRATE  9
-#define PION_FFMPEG_WCFG_THREADS   10
-#define PION_FFMPEG_WCFG_CELLS     11
+#define PION_FFMPEG_WCFG_THREADS   6
+#define PION_FFMPEG_WCFG_INDEX_FIRST 7 // MP4 and MOV: the index goes to the beginning; `finish` writes the file twice
+#define PION_FFMPEG_WCFG_VTAGS     8 // tags of the video stream
+#define PION_FFMPEG_WCFG_TRACKS    9 // audio streams: ACFG_CELLS for each follow the cells
+#define PION_FFMPEG_WCFG_CELLS     10
+#define PION_FFMPEG_ACFG_RATE      0
+#define PION_FFMPEG_ACFG_CHANNELS  1
+#define PION_FFMPEG_ACFG_BITRATE   2
+#define PION_FFMPEG_ACFG_TAGS      3
+#define PION_FFMPEG_ACFG_CELLS     4
 
-// Creates (or truncates) `path`. `names` holds six NUL-terminated strings one after another:
-// container format, video encoder, pixel format, audio encoder (each may be empty: chosen from the
-// file name / container / encoder), then the video and the audio encoder options, each a list of
-// `key=value` lines. `names_len` counts all six NULs.
+// Creates (or truncates) `path`. `names` holds NUL-terminated strings one after another: container format, its
+// options, video encoder, pixel format, video encoder options, name and value of each video tag, then for each
+// audio stream its encoder, the encoder's options, name and value of each tag. Format, encoders and pixel format may be
+// empty: chosen from the file name / container / encoder. Options are a list of `key=value` lines.
+// `names_len` counts all the NULs. What the encoders or the options refuse is refused before `path` is touched.
 int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
                                 const int64_t *cfg);
 // Encodes one picture of exactly width * height * 4 bytes. `pts_us` < 0 places it one frame after the last;
 // otherwise it goes to the nearest frame slot. Returns 1, or 0 when that slot is already taken (dropped).
 int32_t pion_ffmpeg_writer_video(int64_t h, const uint8_t *rgba, int64_t len, int64_t pts_us);
-// Encodes interleaved PCM16 that follows the samples before it; `len` is whole sample frames.
-int32_t pion_ffmpeg_writer_audio(int64_t h, const uint8_t *pcm, int64_t len);
+// Encodes interleaved PCM16 that follows the samples before it in audio stream `track` (0 = the first);
+// `len` is whole sample frames.
+int32_t pion_ffmpeg_writer_audio(int64_t h, int32_t track, const uint8_t *pcm, int64_t len);
 // Flushes the encoders, writes the trailer and closes the file. The handle stays until closed.
 int32_t pion_ffmpeg_writer_finish(int64_t h);
 // Frees the writer. A file that was not finished is left incomplete.

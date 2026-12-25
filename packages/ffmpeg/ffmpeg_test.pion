@@ -1274,3 +1274,96 @@ test "upright: a photo on its side, as stored and as shown" {
   expect(shown.width == 24 && shown.height == 32, "as shown: \{shown.width}x\{shown.height}")
   clean(dir, ["photo.mjpeg"])
 }
+
+test "tracks: one of each language is written, found by its tag and read alone or with the others" {
+  let path = tmp_dir() + "/tracks.mp4"
+  let track = fn(language : String) -> AudioConfig {
+    AudioConfig::{ ..audio_config(48000, 2), encoder: "aac", tags: [("language", language)] }
+  }
+  let config = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4", bit_rate: 2000000L }),
+    audio: [track("eng"), track("fra")],
+    options: [("brand", "mp42")],
+    index_first: true,
+  }
+  let w = ok_or_panic(Writer::open(path, config), "open")
+  let quiet = Bytes::new(1920 * 4)
+  for i in 0..<FRAMES {
+    ok_or_panic(w.write_video(grey(i)), "write_video")
+    ok_or_panic(w.write_audio(quiet), "the first track")
+    ok_or_panic(w.write_audio(sound(i), track=1), "the second track")
+  }
+  expect_err(w.write_audio(quiet, track=2), FfmpegError::NoStream, "a third track")
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+
+  let info = ok_or_panic(probe(path), "probe")
+  let mut french = -1
+  for s in info.streams {
+    if s.tag("Language") == Some("fra") {
+      french = s.index
+    }
+  }
+  expect(french == 2 && info.streams[1].tag("language") == Some("eng"), "languages")
+  expect(info.streams[1].tag("no such") == None, "a tag that is not there")
+
+  // Alone: the loud one.
+  let alone = ReadOptions::{ ..read_options(), video: false, audio_streams: [french] }
+  let r = ok_or_panic(Reader::open(path, alone), "open the French track")
+  expect(ok_or_panic(r.info(), "info").audio == Some(french), "the track of info")
+  let mut loud = 0
+  let mut open = true
+  while open {
+    match ok_or_panic(r.read_frame(), "read_frame") {
+      Some(Audio(f)) => {
+        for k in 0..<f.pcm.length() {
+          if f.pcm[k].to_int() != 0 {
+            loud = loud + 1
+          }
+        }
+      }
+      Some(Video(_)) => expect(false, "no pictures were asked for")
+      None => open = false
+    }
+  }
+  ok_or_panic(r.close(), "close")
+  expect(loud > 10000, "the loud track")
+
+  // Both, and the pictures by their number.
+  let every = ReadOptions::{ ..read_options(), video_stream: Some(0), audio_streams: [1, 2] }
+  let r = ok_or_panic(Reader::open(path, every), "open both")
+  let seen = [0, 0, 0]
+  let mut open = true
+  while open {
+    match ok_or_panic(r.read_from(), "read_from") {
+      Some((stream, Audio(f))) => {
+        seen[stream] = seen[stream] + f.samples
+        if stream == 1 {
+          for k in 0..<f.pcm.length() {
+            expect(f.pcm[k].to_int() == 0, "the quiet track is not mixed up")
+          }
+        }
+      }
+      Some((stream, Video(_))) => seen[stream] = seen[stream] + 1
+      None => open = false
+    }
+  }
+  ok_or_panic(r.close(), "close")
+  expect(seen[0] == FRAMES && seen[1] >= FRAMES * 1920 && seen[1] == seen[2], "every frame of each")
+
+  let missing = fn(o : ReadOptions, why : String) -> Unit { expect_err(Reader::open(path, o), FfmpegError::NoStream, why) }
+  missing(ReadOptions::{ ..read_options(), audio_streams: [0] }, "pictures as sound")
+  missing(ReadOptions::{ ..read_options(), audio_streams: [3] }, "a track that is not there")
+  missing(ReadOptions::{ ..read_options(), video_stream: Some(1) }, "sound as pictures")
+  expect_err(Reader::open(path, ReadOptions::{ ..read_options(), video_stream: Some(-1) }), FfmpegError::BadArg, "-1")
+  expect_err(Reader::open(path, ReadOptions::{ ..read_options(), audio_streams: [1, 1] }), FfmpegError::BadArg, "twice")
+
+  // Refused before the file is touched.
+  let refused = fn(c : WriterConfig, e : FfmpegError, why : String) -> Unit { expect_err(Writer::open(path, c), e, why) }
+  refused(WriterConfig::{ ..config, options: [("no_such", "1")] }, FfmpegError::BadOption, "an option of no container")
+  refused(WriterConfig::{ ..config, format: "matroska", options: [] }, FfmpegError::Other(COPY_MP4_ONLY), "index_first in Matroska")
+  refused(WriterConfig::{ ..config, audio: [AudioConfig::{ ..track("eng"), tags: [("", "x")] }] }, FfmpegError::BadArg, "a tag with no name")
+  refused(writer_config(), FfmpegError::BadArg, "nothing to write")
+  expect(ok_or_panic(probe(path), "probe").streams.length() == 3, "the file is as it was")
+}

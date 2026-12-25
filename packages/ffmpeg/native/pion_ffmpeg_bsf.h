@@ -793,10 +793,31 @@ typedef struct bsf_to {
     lane_t *lane;
 } bsf_to_t;
 
+#if defined(PION_FFMPEG_TESTING)
+#include <libavutil/time.h>
+// How many packets came out of filters, and the one that waits until its remuxer is being closed (0: none).
+static volatile uint64_t g_bsf_out, g_bsf_held;
+void pion_ffmpeg_test_bsf_hold(uint64_t at) {
+    a_store64(&g_bsf_out, 0);
+    a_store64(&g_bsf_held, at);
+}
+uint64_t pion_ffmpeg_test_bsf_out(void) { return a_load64(&g_bsf_out); }
+static void bsf_hold(const pion_ffmpeg_slot_t *s) {
+    uint64_t n = a_load64(&g_bsf_out) + 1u; // tests that count copy on one thread
+    a_store64(&g_bsf_out, n);
+    while (n == a_load64(&g_bsf_held) && (a_load64((volatile uint64_t *)&s->state) & PION_FFMPEG_ST_CLOSING) == 0) {
+        av_usleep(100);
+    }
+}
+#else
+#define bsf_hold(s) ((void)0)
+#endif
+
 // Takes what comes out of a lane's filters.
 static int bsf_write(void *to, AVPacket *pkt) {
     remux_t *m = ((bsf_to_t *)to)->m;
     const lane_t *lane = ((bsf_to_t *)to)->lane;
+    bsf_hold(m->slot);
     if ((a_load64(&m->slot->state) & PION_FFMPEG_ST_CLOSING) != 0) { // one packet may become thousands
         return AVERROR_EXIT;
     }

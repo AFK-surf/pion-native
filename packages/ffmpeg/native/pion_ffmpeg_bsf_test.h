@@ -1042,38 +1042,44 @@ static void test_bsf_empty(void) {
     // It would stay where it was while the others move, or come before one that waits.
     SAYS(copy_with(from, to, PION_FFMPEG_COPY_ALL, "a", "null,setts=ts=TS+100"), PION_FFMPEG_E_BSF_FAILED, "setts", "without data");
     no_trace("bsf.nut");
+    unlink(from);
     printf("ok bitstream filters and an empty packet\n");
 }
 
-static void *close_soon(void *arg) {
-    av_usleep(5000);
+#if defined(PION_FFMPEG_TESTING)
+void pion_ffmpeg_test_bsf_hold(uint64_t at);
+uint64_t pion_ffmpeg_test_bsf_out(void);
+enum { SPLIT_AT = 1000 };
+
+static void *close_within(void *arg) {
+    while (pion_ffmpeg_test_bsf_out() < SPLIT_AT) {
+        av_usleep(100);
+    }
     return close_bsf(arg);
 }
 
-// One packet that becomes 300000: a close does not wait for all of them.
+// One packet that becomes 3000. The close comes at the 1000th, which waits for it: not one more comes after that.
 static void test_bsf_split(void) {
     char from[512], to[512];
-    make_pcm(at(from, "pcm.mkv"), 1, 600000, 0);
+    int64_t actual = 0, info[3];
+    make_pcm(at(from, "pcm.mkv"), 1, 6000, 0);
     at(to, "race.mkv");
-    int64_t took[2];
     for (int k = 0; k < 2; k++) {
-        int64_t actual = 0, info[3];
         unlink(to);
         int64_t h = remuxer(to, PION_FFMPEG_COPY_ALL);
         EQ(say_filters(h, "a", "pcm_rechunk=nb_out_samples=1"), 0);
         EQ(add(h, from, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
         EQ(pion_ffmpeg_remux_start(h), 0);
+        pion_ffmpeg_test_bsf_hold(k == 0 ? 0 : SPLIT_AT);
         bsf_race_t r = {h, 1};
         pthread_t t;
-        int64_t began = av_gettime_relative();
         if (k == 1) {
-            EQ(pthread_create(&t, NULL, close_soon, &r), 0);
+            EQ(pthread_create(&t, NULL, close_within, &r), 0);
         }
         int32_t rc = 1;
         while (rc == 1) {
             rc = pion_ffmpeg_remux_step(h, 1, info);
         }
-        took[k] = av_gettime_relative() - began;
         if (k == 1) {
             EQ(rc, PION_FFMPEG_E_BAD_HANDLE);
             EQ(pthread_join(t, NULL), 0);
@@ -1083,12 +1089,15 @@ static void test_bsf_split(void) {
             EQ(rc, 0);
             EQ(pion_ffmpeg_remux_close(h), 0);
         }
+        EQ((int64_t)pion_ffmpeg_test_bsf_out(), k == 0 ? 3000 : SPLIT_AT);
     }
-    CHECK(took[1] < took[0] / 2);
+    pion_ffmpeg_test_bsf_hold(0);
     unlink(from);
-    unlink(at(from, "pcm.nut"));
-    printf("ok bitstream filters closed within a packet (%d of %d ms)\n", (int)(took[1] / 1000), (int)(took[0] / 1000));
+    printf("ok bitstream filters closed within a packet\n");
 }
+#else
+static void test_bsf_split(void) { printf("skipped: bitstream filters closed within a packet, needs PION_FFMPEG_TESTING\n"); }
+#endif
 
 static void test_bsf_race(void) {
     char v[512], to[512];

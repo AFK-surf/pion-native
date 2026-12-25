@@ -1546,3 +1546,42 @@ test "beside: only the sound is encoded again, and stays in step with the pictur
   expect_packets(was, now, 0, 0, was.length(), "the picture")
   clean(dir, ["film.mp4", "louder.m4a", "out.mp4"])
 }
+
+test "subtitles: written, read and put into a film" {
+  let dir = tmp_dir()
+  let (path, srt, words, out) = (dir + "/film.mp4", dir + "/words.srt", dir + "/words.mp4", dir + "/out.mp4")
+  let given = [cue(1000000L, 1500000L, "two\nlines"), Cue::{ ..cue(200000L, 700000L, "Hello you"), styled: "{\\i1}Hello{\\i0} you" }]
+  ok_or_panic(write_subtitles(srt, given), "write_subtitles")
+  let read = ok_or_panic(read_subtitles(Source::File(srt)), "read_subtitles")
+  expect(read.length() == 2 && read[0].text == "Hello you" && read[1].text == "two\nlines", "the texts, in order")
+  expect(read[0].start_us == 200000L && read[0].end_us == 700000L && read[1].start_us == 1000000L, "the times")
+  expect(read[0].styled.contains("{\\i1}Hello") && read[1].styled == "", "italics where they were")
+
+  make_mp4(path)
+  ok_or_panic(write_subtitles(words, read), "write_subtitles")
+  ok_or_panic(remux(out, [clip(path)], tracks=[track(words)]), "remux")
+  let info = ok_or_panic(probe(out), "probe")
+  let last = info.streams[info.streams.length() - 1]
+  expect(last.kind == StreamKind::Subtitle && last.codec == "mov_text", "subtitles behind the rest")
+  let found = ok_or_panic(read_subtitles(Source::File(out), stream=Some(last.index)), "read_subtitles")
+  expect(found.length() == 2 && found[1].text == "two\nlines" && found[0].start_us == 200000L, "the same in the film")
+
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4", bit_rate: 2000000L }
+  let german = SubtitlesConfig::{ ..subtitles_config(given), tags: [("language", "ger")] }
+  let w = ok_or_panic(Writer::open(out, WriterConfig::{ ..writer_config(), video: Some(video), subtitles: [german] }), "open")
+  for i in 0..<FRAMES {
+    ok_or_panic(w.write_video(Bytes::new(W * H * 4)), "write_video")
+  }
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  let info = ok_or_panic(probe(out), "probe")
+  expect(info.streams.length() == 2 && info.streams[1].tag("language") == Some("ger"), "one track in German")
+  expect(ok_or_panic(read_subtitles(Source::File(out)), "read").length() == 2, "both cues")
+
+  expect_err(read_subtitles(Source::File(path)), FfmpegError::NoStream, "no subtitles")
+  expect_err(read_subtitles(Source::File(srt), stream=Some(-1)), FfmpegError::BadArg, "no such number")
+  expect_err(write_subtitles(srt, [cue(5L, 5L, "x")]), FfmpegError::BadArg, "it ends as it starts")
+  expect_err(write_subtitles(dir + "/x.srt", [cue(0L, 5L, " ")]), FfmpegError::Other(COPY_EMPTY), "it shows nothing")
+  expect_err(write_subtitles(dir + "/x.ts", given), FfmpegError::Other(COPY_CONTAINER), "no text in a TS")
+  clean(dir, ["film.mp4", "words.srt", "words.mp4", "out.mp4"])
+}

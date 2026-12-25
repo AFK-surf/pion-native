@@ -185,10 +185,10 @@ build_openh264() { # its headers only: the library is Cisco's, and the program's
 }
 
 # What `slim` keeps, beside what these select.
-SLIM_DECODERS="h264 hevc vp8 vp9 av1 libdav1d mpeg4 mpeg2video ffv1 mjpeg png gif webp bmp aac mp3 mp2 opus vorbis flac alac ac3 pcm_s16le pcm_s16be pcm_s24le pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_mulaw"
-SLIM_ENCODERS="mpeg4 mpeg2video ffv1 mjpeg png gif aac mp2 flac pcm_s16le pcm_s24le pcm_f32le"
-SLIM_MUXERS="mp4 mov ipod tgp matroska matroska_audio webm mpegts mp3 wav flac ogg opus gif image2 adts avi null"
-SLIM_DEMUXERS="mov matroska mpegts mp3 wav flac ogg gif image2 image2pipe image_png_pipe image_jpeg_pipe image_webp_pipe image_bmp_pipe aac avi concat hls"
+SLIM_DECODERS="h264 hevc vp8 vp9 av1 libdav1d mpeg4 mpeg2video ffv1 mjpeg png gif webp bmp aac mp3 mp2 opus vorbis flac alac ac3 pcm_s16le pcm_s16be pcm_s24le pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_mulaw subrip ass webvtt movtext"
+SLIM_ENCODERS="mpeg4 mpeg2video ffv1 mjpeg png gif aac mp2 flac pcm_s16le pcm_s24le pcm_f32le subrip ass webvtt movtext"
+SLIM_MUXERS="mp4 mov ipod tgp matroska matroska_audio webm mpegts mp3 wav flac ogg opus gif image2 adts avi null srt ass webvtt"
+SLIM_DEMUXERS="mov matroska mpegts mp3 wav flac ogg gif image2 image2pipe image_png_pipe image_jpeg_pipe image_webp_pipe image_bmp_pipe aac avi concat hls srt ass webvtt"
 SLIM_FILTERS="buffer buffersink abuffer abuffersink scale format fps crop pad overlay rotate transpose hflip vflip setpts asetpts trim atrim fade afade setsar setdar colorbalance colorchannelmixer hue lut3d unsharp gblur drawbox concat split asplit null anull aformat aresample volume amix atempo loudnorm highpass lowpass equalizer acompressor alimiter xfade acrossfade thumbnail tile yadif bwdif palettegen paletteuse chromakey colorkey alphamerge color testsrc testsrc2 sine anullsrc hwupload hwdownload curves lut lut1d hstack vstack xstack negate normalize mix amerge pan channelmap adelay apad tpad zoompan loop aloop select aselect settb asettb copy acopy anullsink nullsink interleave ainterleave metadata ametadata psnr movie amovie arnndn exposure colortemperature colorlevels vibrance selectivecolor vignette dynaudnorm silencedetect tonemap"
 # Refused by the package whatever their options, as `hls` is behind `movie`; there so that its refusals are
 # tested on a slim build too.

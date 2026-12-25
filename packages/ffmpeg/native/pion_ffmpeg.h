@@ -32,6 +32,7 @@ extern "C" {
 #define PION_FFMPEG_E_STATE       (-10007) // a writer that is finished or that failed before
 #define PION_FFMPEG_E_BAD_OPTION  (-10008) // an encoder option the encoder does not have
 #define PION_FFMPEG_E_NOMEM       (-10009)
+#define PION_FFMPEG_E_NO_TEXT     (-10012) // subtitles that are pictures, or that nothing here can read as text
 #define PION_FFMPEG_E_BAD_COVER   (-10011) // the cover is no JPEG or PNG picture
 #define PION_FFMPEG_E_VERSION     (-10010) // a library has another major version than the headers; strerror names it
 
@@ -49,6 +50,8 @@ extern "C" {
 #define PION_FFMPEG_MAX_TRACKS    32   // of sound, read or written at once
 #define PION_FFMPEG_MAX_TAGS      1024 // of one stream, or of the file
 #define PION_FFMPEG_MAX_CHAPTERS  10000
+#define PION_FFMPEG_MAX_CUES      1000000 // of one file
+#define PION_FFMPEG_MAX_CUE_TEXT  ((int64_t)1 << 28) // bytes of all of them
 #define PION_FFMPEG_MAX_COVER     ((int64_t)1 << 26) // bytes
 
 #define PION_FFMPEG_KIND_OTHER    0
@@ -114,6 +117,13 @@ int64_t pion_ffmpeg_reader_chapters(int64_t h, uint8_t **out);
 // pion_ffmpeg_free). Returns its length, 0 with NULL when there is none.
 int64_t pion_ffmpeg_reader_cover(int64_t h, uint8_t **out);
 
+// The text of subtitle stream `stream` (-1: the default one, or the first) of a file, or of `data` when `path` is
+// NULL, which is read to its end for that. `*out` (free it with pion_ffmpeg_free) holds start and end (int64, us) of
+// each cue, then for each its plain text and the same with the codes of ASS (`{\\i1}`), empty when it has none; UTF-8
+// with a NUL. Returns how many there are.
+int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len, int32_t stream,
+                              uint8_t **out);
+
 // Decodes the next frame of the selected streams. Returns its length in bytes with `*out` (free it
 // with pion_ffmpeg_free) and info[9]: kind, pts (us), duration (us, 0 = unknown), width, height,
 // sample rate, channels, samples per channel, stream; 0 at the end; or a negative status.
@@ -133,12 +143,16 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 #define PION_FFMPEG_WCFG_INDEX_FIRST 7 // MP4 and MOV: the index goes to the beginning; `finish` writes the file twice
 #define PION_FFMPEG_WCFG_VTAGS     8 // tags of the video stream
 #define PION_FFMPEG_WCFG_TRACKS    9 // audio streams: ACFG_CELLS for each follow the cells
-#define PION_FFMPEG_WCFG_CELLS     10
+#define PION_FFMPEG_WCFG_SUBTITLES 10 // subtitle streams: SCFG_CELLS for each follow those of the audio streams
+#define PION_FFMPEG_WCFG_CELLS     11
 #define PION_FFMPEG_ACFG_RATE      0
 #define PION_FFMPEG_ACFG_CHANNELS  1
 #define PION_FFMPEG_ACFG_BITRATE   2
 #define PION_FFMPEG_ACFG_TAGS      3
 #define PION_FFMPEG_ACFG_CELLS     4
+#define PION_FFMPEG_SCFG_TAGS      0
+#define PION_FFMPEG_SCFG_CUES      1 // start and end (us) of each follow the cells
+#define PION_FFMPEG_SCFG_CELLS     2
 
 // What the output says of itself: `cells` has the numbers of tags and chapters, then start and end (us) of each
 // chapter; `text`, `text_len` bytes with all the NULs, holds name and value of each tag, then the title of each
@@ -150,8 +164,11 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 
 // Creates (or truncates) `path`. `names` holds NUL-terminated strings one after another: container format, its
 // options, video encoder, pixel format, video encoder options, name and value of each video tag, then for each
-// audio stream its encoder, the encoder's options, name and value of each tag. Format, encoders and pixel format may be
-// empty: chosen from the file name / container / encoder. Options are a list of `key=value` lines.
+// audio stream its encoder, the encoder's options, name and value of each tag, then for
+// each subtitle stream its encoder, name and value of each tag, text and styled text of each cue (as
+// pion_ffmpeg_subtitles gives them; the styled one only counts while it says the same as the text). Format, encoders
+// and pixel format may be empty: chosen from the file name / container / encoder. Options are a list of `key=value`
+// lines. The cues may come in any order; MP4 shows one at a time, so there those that overlap are shown together.
 // `names_len` counts all the NULs. What the encoders or the options refuse is refused before `path` is touched.
 int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
                                 const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
@@ -219,7 +236,7 @@ int32_t pion_ffmpeg_filter_close(int64_t h);
 // ---------------------------------------------------------------------------------------------
 
 #define PION_FFMPEG_E_CONTAINER   (-10041) // the output container cannot hold a chosen stream
-#define PION_FFMPEG_E_EMPTY       (-10042) // no packet of the input lies in the range
+#define PION_FFMPEG_E_EMPTY       (-10042) // no packet of the input lies in the range, or no cue shows text
 #define PION_FFMPEG_E_NO_TIMES    (-10043) // packets without the times a copy needs
 #define PION_FFMPEG_E_MP4_ONLY    (-10044) // PION_FFMPEG_CLIP_HIDE or PION_FFMPEG_INDEX_FIRST for another container
 #define PION_FFMPEG_E_HIDE_LATER  (-10045) // PION_FFMPEG_CLIP_HIDE for a clip after the first

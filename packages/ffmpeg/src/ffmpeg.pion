@@ -870,12 +870,45 @@ fn with_metadata[T](m : Metadata, call : (About) -> T) -> Result[T, FfmpegError]
   Ok(out)
 }
 
+/// A subtitle text and when it is shown, in microseconds. Make one with `cue`.
+pub struct Cue {
+  pub start_us : Int64
+  pub end_us : Int64
+  /// What it says, lines apart by `\n`.
+  pub text : String
+  /// The same with the codes of ASS where it has any (`{\\i1}Hello{\\i0}`), as `read_subtitles` found it. It counts
+  /// only while it says what `text` says: a new `text` needs no change here.
+  pub styled : String
+}
+
+pub fn cue(start_us : Int64, end_us : Int64, text : String) -> Cue {
+  Cue::{ start_us, end_us, text, styled: "" }
+}
+
+/// One track of subtitles. Make one with `subtitles_config`.
+pub struct SubtitlesConfig {
+  /// In any order; each ends after it starts (else `BadArg`). MP4 shows one at a time: where some overlap, the file
+  /// gets one with the text of all of them for that time.
+  pub cues : Array[Cue]
+  /// `subrip`, `ass`, `webvtt` or `mov_text`. Empty: what the container takes, SubRip in Matroska.
+  pub encoder : String
+  /// `[("language", "ger")]`, as for sound.
+  pub tags : Array[(String, String)]
+}
+
+pub fn subtitles_config(cues : Array[Cue]) -> SubtitlesConfig {
+  SubtitlesConfig::{ cues, encoder: "", tags: [] }
+}
+
 /// What goes into a file, and how. Make one with `writer_config`.
 pub struct WriterConfig {
   pub video : Option[VideoConfig]
   /// The tracks of sound, at most 32; `write_audio` takes the number of one, 0 is the first. Players start with
   /// that one.
   pub audio : Array[AudioConfig]
+  /// Tracks of subtitles, at most 32. MP4, MOV, Matroska and WebM take them, `.srt`, `.ass` and `.vtt` files one and
+  /// nothing else; `COPY_CONTAINER` for others.
+  pub subtitles : Array[SubtitlesConfig]
   /// The container (`mp4`, `matroska`). Empty: the file name decides.
   pub format : String
   /// Options of the container: `[("movflags", "frag_keyframe+empty_moov")]` for an MP4 that can be played while it
@@ -892,7 +925,7 @@ pub struct WriterConfig {
 
 /// Nothing to write yet: `WriterConfig::{ ..writer_config(), video: Some(..), audio: [..] }`.
 pub fn writer_config() -> WriterConfig {
-  WriterConfig::{ video: None, audio: [], format: "", options: [], index_first: false, threads: 0, metadata: metadata() }
+  WriterConfig::{ video: None, audio: [], subtitles: [], format: "", options: [], index_first: false, threads: 0, metadata: metadata() }
 }
 
 // Appends the names and values; false when one has no name.
@@ -948,6 +981,7 @@ pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, Ffmp
     flag(config.index_first),
     v.tags.length().to_int64(),
     config.audio.length().to_int64(),
+    config.subtitles.length().to_int64(),
   ]
   if !push_tags(names, v.tags) {
     return Err(FfmpegError::BadArg)
@@ -967,6 +1001,20 @@ pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, Ffmp
     values.push(a.channels.to_int64())
     values.push(a.bit_rate)
     values.push(a.tags.length().to_int64())
+  }
+  for s in config.subtitles {
+    names.push(s.encoder)
+    if !push_tags(names, s.tags) {
+      return Err(FfmpegError::BadArg)
+    }
+    values.push(s.tags.length().to_int64())
+    values.push(s.cues.length().to_int64())
+    for c in s.cues {
+      names.push(c.text)
+      names.push(c.styled)
+      values.push(c.start_us)
+      values.push(c.end_us)
+    }
   }
   let text = joined(names)
   let cfg = cells(values)
@@ -1289,6 +1337,7 @@ extern "C" fn pion_ffmpeg_remux_start(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_remux_step(h : Int64, budget_ms : Int, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_remux_stream(h : Int64, index : Int) -> Int
 extern "C" fn pion_ffmpeg_remux_close(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_subtitles(path : Ptr, path_len : Int64, data : Ptr, data_len : Int64, stream : Int, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_keyframes(
   path : Ptr,
   path_len : Int64,
@@ -1308,10 +1357,13 @@ pub let LIBRARY_VERSION : Int = -10010
 /// Code in `FfmpegError::Other` when `Metadata.cover` is no JPEG or PNG file.
 pub let BAD_COVER : Int = -10011
 
+/// Subtitles that are pictures (PGS, DVD, DVB), or that nothing here can read as text.
+pub let NO_TEXT : Int = -10012
+
 /// Codes in `FfmpegError::Other` when streams cannot be copied; `message` describes each.
 /// The output container cannot hold a chosen stream, or a cover.
 pub let COPY_CONTAINER : Int = -10041
-/// Nothing of the input lies in the clip's range.
+/// Nothing of the input lies in the clip's range; or a file of nothing but subtitles has none that shows text.
 pub let COPY_EMPTY : Int = -10042
 /// The input's packets lack the times a copy needs (raw streams, AVI with B-frames).
 pub let COPY_NO_TIMES : Int = -10043
@@ -1633,6 +1685,56 @@ pub fn remux(
   }
   let _ = m.close()
   out
+}
+
+/// The text of subtitles: `stream` is a `StreamInfo.index`; `None` is the default one, or the first that is text.
+/// Reads the file to its end. Cues that say nothing (drawings) are left out; one of which the file does not say the
+/// end lasts until the next, the last for 5 seconds. Text that is not UTF-8 is `InvalidData`, subtitles that are
+/// pictures are `NO_TEXT`.
+///
+/// Fonts, colours and places that an ASS file keeps in its styles are not in the cues: copy the stream (`remux`) to
+/// keep them.
+pub fn read_subtitles(source : Source, stream : Option[Int] = None) -> Result[Array[Cue], FfmpegError] {
+  let index = match stream {
+    Some(i) => if i < 0 { return Err(FfmpegError::BadArg) } else { i }
+    None => -1
+  }
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = with_source(
+    source,
+    fn(s : Input) -> Int64 {
+      unsafe { pion_ffmpeg_subtitles(s.path, s.path_len, s.data, s.len, index, cell) }
+    },
+  )
+  let list = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  let out : Array[Cue] = []
+  let mut at = n * 16L // the texts
+  for i in 0..<n.to_int() {
+    let text = unsafe { cstr_to_str(ptr_offset(list, at)) }
+    at = at + text.length().to_int64() + 1L
+    let styled = unsafe { cstr_to_str(ptr_offset(list, at)) }
+    at = at + styled.length().to_int64() + 1L
+    let times = i.to_int64() * 16L
+    out.push(
+      Cue::{ start_us: unsafe { ptr_read_i64(list, times) }, end_us: unsafe { ptr_read_i64(list, times + 8L) }, text, styled },
+    )
+  }
+  unsafe { pion_ffmpeg_free(list) }
+  Ok(out)
+}
+
+/// Writes `cues` into a file of their own: `.srt`, `.vtt`, `.ass`, or an `.mp4` that `remux` can put beside the
+/// picture of another MP4 (`Track`).
+pub fn write_subtitles(path : String, cues : Array[Cue]) -> Result[Unit, FfmpegError] {
+  let w = Writer::open(path, WriterConfig::{ ..writer_config(), subtitles: [subtitles_config(cues)] })?
+  let done = w.finish()
+  let closed = w.close()
+  done?
+  closed
 }
 
 fn key_times(source : Source, from_us : Int64, to_us : Int64, before : Int) -> Result[Array[Int64], FfmpegError] {

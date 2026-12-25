@@ -174,6 +174,13 @@ async function exported(name, out, edit, options = {}, by = 'browser') {
 let h264;
 const browserFile = () => (h264 ??= exported('mpeg4.mp4', 'h264.mp4', {}));
 
+// The same with 720 lines, where all go by BT.709.
+let tall;
+const tallFile = () => (tall ??= (async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=2', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'tall-mpeg4.mp4'));
+  return exported('tall-mpeg4.mp4', 'tall.mp4', {});
+})());
+
 /** Mean difference of two RGB pictures, 0..255. */
 function difference(a, b, channelsA = 4, channelsB = 3) {
   assert.equal(a.length / channelsA, b.length / channelsB);
@@ -1193,7 +1200,8 @@ test('HDR that the browser gives in 8-bit RGB is decoded by FFmpeg', async () =>
   await browserFile();
   const r = await exported('hlg.webm', 'shallow.mp4', {}, {}, { fault: 'shallow' });
   assert.deepEqual([r.decodedBy, r.fellBack], ['ffmpeg', 'decode: HDR in 8-bit RGB']);
-  const plain = await exported('h264.mp4', 'shallow-plain.mp4', {}, {}, { fault: 'shallow' });
+  await tallFile();
+  const plain = await exported('tall.mp4', 'shallow-plain.mp4', {}, {}, { fault: 'shallow' });
   assert.deepEqual([plain.decodedBy, plain.fellBack], ['browser', null]);
 });
 
@@ -1881,14 +1889,58 @@ test('the page says how many bits a second the picture may have', async () => {
   assert.deepEqual(said.bad, Array(12).fill('bad-edit'));
 });
 
+test('the colours go by what the file names, not by what the browser says', async () => {
+  // Two halves, so that a wrong matrix shows and the edges do not count.
+  await ffmpeg('-f', 'lavfi', '-i', 'color=red:s=640x360:r=25:d=1', '-vf', 'drawbox=w=320:c=0x00c000:t=fill', '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'halves-mpeg4.mp4'));
+  await exported('halves-mpeg4.mp4', 'halves.mp4', {}); // named SMPTE 170M, as all of ours that are this small
+  const [plain, wrong] = [await exported('halves.mp4', 'named.mp4', {}), await exported('halves.mp4', 'misnamed.mp4', {}, {}, { fault: 'misnamed' })];
+  assert.deepEqual([wrong.decodedBy, wrong.fellBack, wrong.video.color_space], ['browser', null, 'smpte170m']);
+  const off = difference(await still(wrong.path, 0.5), await still(plain.path, 0.5), 3);
+  assert.ok(off < 2, `the pictures differ by ${off}`);
+});
+
+test('a file that names no matrix, or one that FFmpeg cannot turn into another, is shown and exported all the same', async () => {
+  await browserFile();
+  const again = (from, to, ...args) => ffmpeg('-i', join(dir, from), '-c', 'copy', ...args, join(dir, to));
+  await Promise.all([
+    again('hlg-av1.mp4', 'silent-av1.mp4', '-bsf:v', 'av1_metadata=color_primaries=2:transfer_characteristics=2:matrix_coefficients=2'), // which FFmpeg cannot decode
+    again('h264.mp4', 'ycgco.mp4', '-an', '-colorspace', 'ycgco', '-bsf:v', 'h264_metadata=matrix_coefficients=8'),
+    again('h264.mp4', 'constant.mp4', '-an', '-colorspace', 'bt2020c', '-bsf:v', 'h264_metadata=matrix_coefficients=10'),
+    again('h264.mp4', 'unheard.mp4', '-an', '-colorspace', 'unknown', '-bsf:v', 'h264_metadata=matrix_coefficients=200'),
+    again('mpeg4.mp4', 'ycgco.mkv', '-an', '-colorspace', 'ycgco'),
+  ]);
+  for (const [name, by] of [['silent-av1.mp4', 'browser'], ['ycgco.mp4', 'browser'], ['constant.mp4', 'browser'], ['unheard.mp4', 'browser'], ['ycgco.mkv', 'ffmpeg']]) {
+    const edit = { parts: [{ startUs: 0, endUs: 0.12 * S }] };
+    const r = await exported(name, `exported-${name}.mp4`, edit);
+    assert.deepEqual([r.decodedBy, r.fellBack, r.video.nb_read_frames > 0], [by, null, true], name);
+    const shown = await page.run(async (name, edit) => {
+      const media = await load(name);
+      const bitmap = await media.frame(0, { edit });
+      let played = 0;
+      const how = await media.play(edit, { onPicture: (picture) => (picture.close(), played++) }).done;
+      return [bitmap.width > 0, how, played > 0];
+    }, name, edit);
+    assert.deepEqual(shown, [true, 'ended', true], name);
+  }
+});
+
 test('plain video that the browser gives as RGB looks as it does otherwise', async () => {
   await browserFile();
-  const edit = { parts: [{ startUs: 0, endUs: 2 * S }], brightness: 0.1 };
-  const [plain, rgb] = [await exported('h264.mp4', 'as-yuv.mp4', edit), await exported('h264.mp4', 'as-rgb.mp4', edit, {}, { fault: 'rgb' })];
-  assert.deepEqual([rgb.decodedBy, rgb.fellBack, rgb.video.nb_read_frames, rgb.video.color_space], ['browser', null, '50', plain.video.color_space]);
-  for (const t of [0, 1, 1.9]) {
-    const off = difference(await still(rgb.path, t), await still(plain.path, t), 3);
-    assert.ok(off < 2.5, `at ${t} s the pictures differ by ${off}`);
+  await tallFile();
+  await exported('pale.mp4', 'pale-h264.mp4', {}); // whose colours stay in RGB by the other matrix too
+  // In the stream and in the container.
+  const renamed = (from, to, matrix, name) => ffmpeg('-i', join(dir, `${from}.mp4`), '-c', 'copy', '-colorspace', name, '-bsf:v', `h264_metadata=matrix_coefficients=${matrix}`, join(dir, `${to}.mp4`));
+  await Promise.all([renamed('tall', 'tall-sd', 6, 'smpte170m'), renamed('pale-h264', 'small-hd', 1, 'bt709'), renamed('h264', 'small-unnamed', 2, 'unknown')]);
+  const edit = { parts: [{ startUs: 0, endUs: 1 * S }], brightness: 0.1 };
+  // Firefox takes all for BT.709 whose stream names nothing, so FFmpeg decodes what is in another matrix.
+  const guessed = ['ffmpeg', 'decode: RGB of colours it may have guessed'];
+  for (const [name, by, why] of [['tall', 'browser', null], ['small-hd', 'browser', null], ['h264', ...guessed], ['small-unnamed', ...guessed], ['tall-sd', ...guessed]]) {
+    const [plain, rgb] = [await exported(`${name}.mp4`, `${name}-yuv.mp4`, edit), await exported(`${name}.mp4`, `${name}-rgb.mp4`, edit, {}, { fault: 'rgb' })];
+    assert.deepEqual([rgb.decodedBy, rgb.fellBack, rgb.video.nb_read_frames, rgb.video.color_space], [by, why, '25', plain.video.color_space]);
+    for (const t of [0, 0.5, 0.9]) {
+      const off = difference(await still(rgb.path, t), await still(plain.path, t), 3);
+      assert.ok(off < 3, `${name} at ${t} s: the pictures differ by ${off}`);
+    }
   }
   // Each channel by itself, in both orders of the bytes, both matrices, and sizes that are odd.
   const found = await withFfmpeg('mpeg4.mp4', (ff, blob, config) => {

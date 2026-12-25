@@ -54,11 +54,11 @@ async function probe(ff, blob, signal) {
     const config = info.video === null ? null : reader.config(info.video);
     if (reader.config(info.video ?? info.audio ?? 0).lengthGuessed) info.durationUs = null;
     if (config) {
-      const { noMatrix, primaries, transfer } = config;
+      const { matrix, primaries, transfer } = config;
       const stream = info.streams[info.video];
       stream.onlyBrowser = !decodable.video; // nothing else can decode it
       // The pictures of HDR (HLG and PQ) are brought down to the range and the colours of others.
-      Object.assign(stream, HDR.includes(transfer) ? { noMatrix, hdr: { primaries, transfer } } : { noMatrix, primaries });
+      Object.assign(stream, HDR.includes(transfer) ? { matrix, hdr: { primaries, transfer } } : { matrix, primaries });
     }
     info.durationUs ??= await lengthOf(ff, blob, signal);
     return { info, decodable, config };

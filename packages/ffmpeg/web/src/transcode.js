@@ -47,11 +47,15 @@ export class Bell {
   }
 }
 
-/** Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `noMatrix` and `onlyBrowser` are those of its stream. */
-export async function push(ff, job, picture, ptsUs, durationUs, { hdr, noMatrix, onlyBrowser }) {
+/** Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix` and `onlyBrowser` are those of its stream. */
+export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser }) {
   const { width, height } = picture.visibleRect;
-  // Firefox makes 8-bit RGB of HDR without a conversion: skies get bands. FFmpeg keeps the 10 bits, where it can.
-  if (hdr && !onlyBrowser && /^(RGB|BGR)/.test(picture.format)) throw browserError('decode', new Error('HDR in 8-bit RGB'));
+  // Firefox makes 8-bit RGB of all. Of HDR without a conversion: skies get bands, where FFmpeg keeps the 10 bits. Of others
+  // by BT.709 where the stream itself does not name another matrix, whatever the container says. That is right only for what
+  // is in BT.709, by its name or, without one, from 720 lines on; in others red turns orange, and more so with each export.
+  if (!onlyBrowser && /^(RGB|BGR)/.test(picture.format) && (hdr || (matrix === 2 ? height < 720 : matrix !== 1))) {
+    throw browserError('decode', new Error(hdr ? 'HDR in 8-bit RGB' : 'RGB of colours it may have guessed'));
+  }
   const format = FORMATS[picture.format] ? picture.format : 'RGBA'; // a surface with no format of its own
   const options = { layout: job.frame(FORMATS[format], width, height), rect: picture.visibleRect };
   if (format !== picture.format) options.format = format;
@@ -62,11 +66,12 @@ export async function push(ff, job, picture, ptsUs, durationUs, { hdr, noMatrix,
       if (heap === ff.heap) throw browserError('decode', error);
     });
   }
-  const { matrix, fullRange } = picture.colorSpace;
+  const { matrix: named, fullRange } = picture.colorSpace;
   // As RGBA the browser gives it in sRGB, whatever it was.
   const { primaries, transfer } = format === 'RGBA' && hdr ? SRGB : (hdr ?? UNKNOWN);
-  // Browsers guess where a file does not say it, each in its way: then it is up to FFmpeg, as when that decodes.
-  const said = noMatrix && matrix !== 'rgb' ? 2 : (MATRICES[matrix] ?? 2);
+  // Browsers guess where a file does not say it, each in its way, and Safari says BT.709 even where the file names another
+  // one. So it is as the file has it, as when FFmpeg decodes; the browser is asked only where that is not known.
+  const said = matrix < 1 || named === 'rgb' ? (MATRICES[named] ?? 2) : matrix;
   job.push(ptsUs, durationUs, said, fullRange ?? false, primaries, transfer);
 }
 

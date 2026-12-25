@@ -372,6 +372,12 @@ static int feed_video(job_t *j, AVFrame *f) {
     return rc < 0 ? rc : drain_video(j);
 }
 
+// Whether swscale can turn YUV of this matrix into another: files may name any, and still be shown by a guess.
+static int is_matrix(enum AVColorSpace c) {
+    return c == AVCOL_SPC_BT709 || c == AVCOL_SPC_FCC || c == AVCOL_SPC_BT470BG || c == AVCOL_SPC_SMPTE170M ||
+           c == AVCOL_SPC_SMPTE240M || c == AVCOL_SPC_BT2020_NCL;
+}
+
 // Gives a picture of the part to the filters, with its time in the caller's microseconds.
 static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     if (!size_ok(f->width, f->height)) {
@@ -380,7 +386,7 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     int full = f->color_range == AVCOL_RANGE_JPEG;
     f->format = plain_format(f->format, &full);
     if (is_yuv(f->format)) {
-        f->colorspace = matrix_or_default(f->colorspace, f->height);
+        f->colorspace = matrix_or_default(is_matrix(f->colorspace) ? f->colorspace : AVCOL_SPC_UNSPECIFIED, f->height);
         f->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
     } else {
         f->colorspace = AVCOL_SPC_RGB;
@@ -1455,8 +1461,11 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
         info[3] = par->color_primaries;
         info[4] = par->color_trc;
         info[5] = r->fmt->duration_estimation_method == AVFMT_DURATION_FROM_BITRATE;
-        // Without a decoder FFmpeg may not have seen what the pictures say.
-        info[6] = par->color_space == AVCOL_SPC_UNSPECIFIED && avcodec_find_decoder(par->codec_id) != NULL;
+        // Without a decoder FFmpeg may not have seen what the pictures say. The enum may have no sign: -1 by itself.
+        info[6] = par->color_space;
+        if (!is_matrix(par->color_space) && (par->color_space != AVCOL_SPC_UNSPECIFIED || avcodec_find_decoder(par->codec_id) == NULL)) {
+            info[6] = -1;
+        }
         n = par->extradata_size;
         if (n > 0) {
             *out = malloc((size_t)n);

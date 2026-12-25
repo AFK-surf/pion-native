@@ -216,8 +216,8 @@ class Reader {
     const { ff } = this;
     const at = ff.cells + 128;
     const n = Number(ff.check(ff.core._pion_ffmpeg_web_reader_config(this.handle, index, at, ff.cells)));
-    const [profile, level, depth, primaries, transfer, guessed, noMatrix] = [0, 1, 2, 3, 4, 5, 6].map((i) => ff.cell(i));
-    return { profile, level, depth, primaries, transfer, lengthGuessed: guessed === 1, noMatrix: noMatrix === 1, description: n > 0 ? ff.take(at, n) : null };
+    const [profile, level, depth, primaries, transfer, guessed, matrix] = [0, 1, 2, 3, 4, 5, 6].map((i) => ff.cell(i));
+    return { profile, level, depth, primaries, transfer, lengthGuessed: guessed === 1, matrix, description: n > 0 ? ff.take(at, n) : null };
   }
 
   /**

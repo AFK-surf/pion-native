@@ -80,6 +80,7 @@ test "chunks, however they are cut" {
     expect(unpacked(body.slice(0, end), 7) == "cut off", "the first \{end}")
   }
   for bad in ["x\r\n", "\r\n", "5\r\nhelloo\r\n", "fffffffffffffffff\r\n", "-5\r\nhello\r\n", "5xyz\r\nhello\r\n0\r\n\r\n",
+    "5\rx\nhello\r\n0\r\n\r\n", "5;a\rb\r\nhello\r\n0\r\n\r\n",
     "5\r\nhello\r\r\n0\r\n\r\n", " 5\r\nhello\r\n0\r\n\r\n", "0\r\n" + many("\r"), "0\r\nA: " + many("b") + "\r\n\r\n"] {
     expect(unpacked(bad, 4) == "damaged", bad)
   }
@@ -89,5 +90,12 @@ test "lengths" {
   expect(parse_length("0") == Some(0L) && parse_length("1234567890123") == Some(1234567890123L), "digits")
   for bad in ["", "-1", "+1", "1 ", "1, 1", "0x10", "9999999999999999999"] {
     expect(parse_length(bad) is None, bad)
+  }
+}
+
+test "pauses between tries" {
+  expect(pause_ms(0) == 500L && pause_ms(1) == 1000L && pause_ms(2) == 2000L, "longer each time")
+  for tries in [3, 4, 12, 63, 64, 1000000] {
+    expect(pause_ms(tries) == MAX_PAUSE_MS, "\{tries} tries")
   }
 }

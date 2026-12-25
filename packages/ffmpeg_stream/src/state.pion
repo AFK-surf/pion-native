@@ -18,9 +18,9 @@ pub enum AskKind {
 val struct Item {
   kind : AskKind
   place : Place
-  /// Segments: the lane and the time, since an address may come twice in a playlist.
+  /// Segments: the lane and the number, since an address may come twice in a playlist.
   lane : Int
-  start_us : Int64
+  number : Int64
 }
 
 val struct Open {
@@ -33,6 +33,8 @@ val struct Open {
   pieces : ImmArray[ImmBytes]
   /// Everything is there and somebody looks at it.
   ended : Bool
+  /// When it was asked for.
+  at_ms : Int64
 }
 
 val struct Late {
@@ -40,6 +42,8 @@ val struct Late {
   tries : Int
   /// Not to be asked for again before that.
   at_ms : Int64
+  /// The most that came of it before it failed.
+  size : Int64
 }
 
 enum Got {
@@ -63,12 +67,32 @@ val struct Run {
   format : String
 }
 
+/// What a playlist that goes on needs.
+val struct Live {
+  target_us : Int64
+  back_us : Int64
+  /// When to load it again.
+  due_ms : Int64
+}
+
+/// A time of a clock within the segments, and the stream's time that belongs to it.
+val struct Tick {
+  stretch : Int64
+  clock_us : Int64
+  at_us : Int64
+}
+
 /// The segments that are played, and how far they went.
 val struct Lane {
   /// What to play from here on when nobody seeks: may begin with another quality.
   list : ImmArray[Segment]
   /// All of the playlist, for a seek.
   full : ImmArray[Segment]
+  /// None once the playlist has its end.
+  live : Option[Live]
+  /// Its playlist came again last time and said nothing new.
+  is_stale : Bool
+  tick : Option[Tick]
   url : String
   /// The next of `list` that goes to a reader.
   next : Int
@@ -85,7 +109,14 @@ val struct Lane {
 
 val struct Load {
   url : String
-  list : Option[ImmArray[Segment]]
+  list : Option[Loaded]
+}
+
+val struct Loaded {
+  list : ImmArray[Segment]
+  live : Option[Live]
+  /// Its times are the stream's already.
+  is_placed : Bool
 }
 
 /// Another quality or sound that waits for its playlists.
@@ -129,16 +160,20 @@ struct State {
   mut ready : Bool
   /// Where the last seek went, and how many there were.
   mut target_us : Int64
+  /// Whether the program chose where to begin.
+  mut sought : Bool
   mut epoch : Int64
   mut open : ImmArray[Open]
+  /// Whether the last thing asked for was a playlist that is there already.
+  mut again : Bool
   mut late : ImmArray[Late]
   mut have : ImmArray[Have]
   mut skipped : ImmArray[Skipped]
   mut failed : Option[StreamError]
   mut closed : Bool
   mut reading : Bool
-  /// When something last came or was promised.
-  mut heard_ms : Int64
+  /// For each lane, when something last came that brings it further.
+  mut heard_ms : ImmArray[Int64]
 }
 
 /// The most that a playlist, a key or an init may have.
@@ -149,6 +184,8 @@ let KEY_BYTES : Int64 = 16L
 let KEPT : Int = 16
 /// The most entries of `skipped`.
 let MOST_SKIPPED : Int = 10000
+/// How long a playlist may be due before a thread leaves a segment for it.
+let SPARE_MS : Int64 = 500L
 /// How much later than asked for a segment may begin and still be the one shown then.
 let NEAR_US : Int64 = 100000L
 
@@ -156,6 +193,9 @@ fn no_lane() -> Lane {
   Lane::{
     list: [],
     full: [],
+    live: None,
+    is_stale: false,
+    tick: None,
     url: "",
     next: 0,
     busy: false,
@@ -179,15 +219,17 @@ fn State::new(root : String, limits : Limits, now : Int64) -> State {
     side: no_lane(),
     ready: false,
     target_us: 0L,
+    sought: false,
     epoch: 0L,
     open: [],
+    again: false,
     late: [],
     have: [],
     skipped: [],
     failed: None,
     closed: false,
     reading: false,
-    heard_ms: now,
+    heard_ms: [now, now],
   }
 }
 
@@ -224,11 +266,11 @@ fn State::set_lane(self : State, n : Int, lane : Lane) -> Unit {
 }
 
 fn segment_item(n : Int, s : Segment) -> Item {
-  Item::{ kind: AskKind::Segment, place: s.place, lane: n, start_us: s.start_us }
+  Item::{ kind: AskKind::Segment, place: s.place, lane: n, number: s.number }
 }
 
 fn shared_item(kind : AskKind, place : Place) -> Item {
-  Item::{ kind, place, lane: 0, start_us: 0L }
+  Item::{ kind, place, lane: 0, number: 0L }
 }
 
 /// All that has to be there before `s` can be decoded.
@@ -275,6 +317,32 @@ fn State::playlists(self : State) -> Array[Item] {
     }
   }
   out
+}
+
+/// The playlists to be loaded again, and when.
+fn State::reloads(self : State) -> Array[(Item, Int64)] {
+  let out : Array[(Item, Int64)] = []
+  for lane in [self.main, self.side] {
+    if let Some(l) = lane.live {
+      out.push((shared_item(AskKind::Playlist, Place::{ url: lane.url, range: None }), l.due_ms))
+    }
+  }
+  out
+}
+
+fn State::is_live(self : State) -> Bool {
+  self.main.live is Some(_) || self.side.live is Some(_)
+}
+
+/// How long a reader waits for a sign of life. A live stream has none for as long as a segment lasts.
+fn State::patience_ms(self : State) -> Int {
+  let mut ms = self.limits.timeout_ms
+  for lane in [self.main, self.side] {
+    if let Some(l) = lane.live {
+      ms = ms.max((l.target_us / 1000L * 3L).to_int())
+    }
+  }
+  ms
 }
 
 /// Segments and bytes that the readers of a lane have not used.
@@ -355,7 +423,29 @@ fn State::plan(self : State, now : Int64) -> Plan {
   }
   let mut until : Option[Int64] = None
   let wanted = self.playlists()
-  let lists = wanted.length()
+  // Playlists to be loaded again go first, but by turns with the rest: on a slow connection one is always due.
+  let again : Array[Item] = []
+  let mut first = !self.again
+  let mut oldest = now
+  for r in self.reloads() {
+    for o in self.open {
+      first = first && o.item != r.0
+    }
+    if r.1 > now {
+      until = Some(r.1.min(until.unwrap_or(r.1)))
+      continue
+    }
+    again.push(r.0)
+    if r.1 < oldest {
+      again.swap(0, again.length() - 1)
+      oldest = r.1
+    }
+  }
+  if first {
+    for item in again {
+      wanted.push(item)
+    }
+  }
   let full = self.waiting() >= self.limits.waiting
   // Both lanes, by the time of their segments.
   let ends = [self.window(0), self.window(1)]
@@ -375,12 +465,17 @@ fn State::plan(self : State, now : Int64) -> Plan {
     }
     at[n] = at[n] + 1
   }
-  for i, item in wanted {
+  if !first {
+    for item in again {
+      wanted.push(item)
+    }
+  }
+  for item in wanted {
     let mut there = self.found(item) is Some(_)
     for o in self.open {
       there = there || o.item == item
     }
-    if there || (i >= lists && full && !self.is_first(item)) {
+    if there || (full && !self.is_first(item)) {
       continue
     }
     let mut tries = 0
@@ -397,7 +492,8 @@ fn State::plan(self : State, now : Int64) -> Plan {
     if !wait {
       self.last_id = self.last_id + 1L
       let id = self.last_id
-      self.open = plus(self.open, Open::{ id, item, url: item.place.url, size: 0L, pieces: [], ended: false })
+      self.again = again.contains(item)
+      self.open = plus(self.open, Open::{ id, item, url: item.place.url, size: 0L, pieces: [], ended: false, at_ms: now })
       return Plan::Ask(Ask::{ id, kind: item.kind, url: item.place.url, range: item.place.range, tries })
     }
   }
@@ -481,13 +577,70 @@ fn whole(pieces : ImmArray[ImmBytes]) -> ImmBytes {
   out.to_imm()
 }
 
-/// Says to readers that wait that more is on its way.
-fn State::heard(self : State, now : Int64) -> Unit {
-  self.heard_ms = now
-  for lane in [self.main, self.side] {
-    if let Some(r) = lane.open {
-      let _ = r.parts.give(Bytes::new(0))
+/// Something came for `item`.
+fn State::came(self : State, item : Item, now : Int64) -> Unit {
+  for n in 0..<2 {
+    if self.helps(n, item) {
+      self.heard(n, now)
     }
+  }
+}
+
+/// Whether something that comes for `item` is a reason for the reader of a lane to go on waiting. Nothing may be one that
+/// can come for ever while the lane stands still: not what the other lane gets, and not a playlist that is loaded again,
+/// which counts only when it says something new (`reloaded`).
+fn State::helps(self : State, n : Int, item : Item) -> Bool {
+  if !self.ready || self.playlists().contains(item) {
+    return true
+  }
+  if item.kind == AskKind::Playlist {
+    return false
+  }
+  // Its own. There are only so many of these before the next one is needed.
+  if self.wants(n, item) {
+    return true
+  }
+  // Something of the other lane, for which this one has to wait as long as its own was not asked for.
+  let lane = self.lane(n)
+  let mut next : Option[Item] = None
+  if lane.next < lane.list.length() {
+    for i in needs_of(n, lane.list[lane.next]) {
+      if next is None && self.found(i) is None {
+        next = Some(i)
+      }
+    }
+  } else if let Some(l) = lane.live {
+    if !lane.is_stale && l.due_ms <= ffmpeg::Bell::now_ms() {
+      next = Some(shared_item(AskKind::Playlist, Place::{ url: lane.url, range: None }))
+    }
+  }
+  match next {
+    Some(i) => {
+      for o in self.open {
+        if o.item == i {
+          return false
+        }
+      }
+      for l in self.late {
+        if l.item == i {
+          return false
+        }
+      }
+      true
+    }
+    None => false
+  }
+}
+
+/// Says to the reader of a lane, should it wait, that more is on its way.
+fn State::heard(self : State, n : Int, now : Int64) -> Unit {
+  self.heard_ms = if n == 0 {
+    [now, self.heard_ms[1]]
+  } else {
+    [self.heard_ms[0], now]
+  }
+  if let Some(r) = self.lane(n).open {
+    let _ = r.parts.give(Bytes::new(0))
   }
 }
 
@@ -496,8 +649,16 @@ fn State::give(self : State, id : Int64, piece : ImmBytes, now : Int64) -> Taken
     Some(o) => o
     None => return Taken::Unwanted
   }
-  self.heard(now)
   let size = o.size + piece.length().to_int64()
+  let mut before = 0L
+  for l in self.late {
+    if l.item == o.item {
+      before = l.size
+    }
+  }
+  if size > before { // the same beginning again and again is nothing new
+    self.came(o.item, now)
+  }
   if size > self.most(o.item) {
     self.settle(o, Got::Bad(StreamError::TooLarge(o.item.kind)))
     return Taken::Unwanted
@@ -511,7 +672,7 @@ fn State::give(self : State, id : Int64, piece : ImmBytes, now : Int64) -> Taken
 }
 
 /// Whether there is room again for more of `id`. None: not yet.
-fn State::room(self : State, id : Int64) -> Option[Bool] {
+fn State::room(self : State, id : Int64, now : Int64) -> Option[Bool] {
   let o = match self.find(id) {
     Some(o) => o
     None => return Some(false)
@@ -531,7 +692,34 @@ fn State::room(self : State, id : Int64) -> Option[Bool] {
       }
     }
   }
+  if let Some(at) = self.overdue_ms() {
+    if at <= now {
+      self.drop_open(id)
+      return Some(false)
+    }
+  }
   None
+}
+
+/// From when on nobody but those in `room` can be there to load a playlist again.
+fn State::overdue_ms(self : State) -> Option[Int64] {
+  let mut at : Option[Int64] = None
+  for r in self.reloads() {
+    let mut free = true
+    for o in self.open {
+      free = free && o.item != r.0
+    }
+    if free {
+      let mut due = r.1
+      for l in self.late {
+        if l.item == r.0 {
+          due = due.max(l.at_ms)
+        }
+      }
+      at = Some((due + SPARE_MS).min(at.unwrap_or(due + SPARE_MS)))
+    }
+  }
+  at
 }
 
 /// What became of something that was asked for.
@@ -570,7 +758,7 @@ fn State::done(self : State, id : Int64, now : Int64) -> Option[(Open, ImmArray[
     Some(o) => o
     None => return None
   }
-  self.heard(now)
+  self.came(o.item, now)
   if let Some((_, length)) = o.item.place.range {
     if o.size != length {
       self.settle(o, Got::Bad(StreamError::Failed(o.item.kind)))
@@ -596,7 +784,7 @@ fn State::done(self : State, id : Int64, now : Int64) -> Option[(Open, ImmArray[
   None
 }
 
-fn State::parsed(self : State, o : Open, parsed : Result[Parsed, StreamError]) -> Unit {
+fn State::parsed(self : State, o : Open, parsed : Result[Parsed, StreamError], now : Int64) -> Unit {
   let mut there = false
   for other in self.open {
     there = there || other.id == o.id
@@ -605,8 +793,9 @@ fn State::parsed(self : State, o : Open, parsed : Result[Parsed, StreamError]) -
     return
   }
   self.drop_open(o.id)
+  self.late = only(self.late, fn(l) { l.item != o.item })
   match parsed {
-    Ok(p) => self.loaded(o.item, o.url, p)
+    Ok(p) => self.loaded(o, p, now)
     Err(e) => self.fail(e)
   }
 }
@@ -614,14 +803,49 @@ fn State::parsed(self : State, o : Open, parsed : Result[Parsed, StreamError]) -
 fn State::info(self : State) -> Option[StreamInfo] {
   match self.menu {
     Some(m) if self.ready => {
-      let mut end = 0L
-      for lane in [self.main, self.side] {
-        end = end.max(time_of(lane.full, lane.full.length()))
-      }
-      Some(StreamInfo::{ duration_us: end, qualities: m.qualities, sounds: m.sounds, quality: self.quality })
+      let (from, end) = self.range()
+      Some(
+        StreamInfo::{
+          is_live: self.is_live(),
+          from_us: from,
+          duration_us: end,
+          qualities: m.qualities,
+          sounds: m.sounds,
+          quality: self.quality,
+        },
+      )
     }
     _ => None
   }
+}
+
+/// The times there are segments for: those that all lanes have, at least at the beginning.
+fn State::range(self : State) -> (Int64, Int64) {
+  let mut from : Option[Int64] = None
+  let mut end = 0L
+  for lane in [self.main, self.side] {
+    if !lane.full.is_empty() {
+      let begin = lane.full[0].start_us
+      from = Some(begin.max(from.unwrap_or(begin)))
+      end = end.max(time_of(lane.full, lane.full.length()))
+    }
+  }
+  (from.unwrap_or(0L), end)
+}
+
+/// Where a live stream begins to play: so far from its end that what comes next is there in time.
+fn State::edge(self : State) -> Int64 {
+  let mut at : Option[Int64] = None
+  for lane in [self.main, self.side] {
+    if let Some(l) = lane.live {
+      if !lane.full.is_empty() {
+        let last = time_of(lane.full, lane.full.length()) - l.back_us
+        let i = segment_at(lane.full, last.max(lane.full[0].start_us)).min(lane.full.length() - 1)
+        at = Some(lane.full[i].start_us.min(at.unwrap_or(lane.full[i].start_us)))
+      }
+    }
+  }
+  at.unwrap_or(0L).max(self.range().0)
 }
 
 /// What the reader finds in a lane when it has nothing left of it.
@@ -650,7 +874,7 @@ fn State::next_run(self : State, n : Int, epoch : Int64) -> Next {
   if let Some(e) = lane.broken {
     return Next::Broken(at, e)
   }
-  if self.ready && lane.next >= lane.list.length() && !lane.busy && self.change is None {
+  if self.ready && lane.live is None && lane.next >= lane.list.length() && !lane.busy && self.change is None {
     return Next::Over
   }
   match self.failed {
@@ -677,14 +901,25 @@ fn State::fail(self : State, e : StreamError) -> Unit {
   }
 }
 
-/// Whether anything within the windows needs it.
+/// Whether a lane needs it for what is within its window.
+fn State::wants(self : State, n : Int, item : Item) -> Bool {
+  let lane = self.lane(n)
+  for i in lane.next..<(lane.next + self.limits.ahead).min(lane.list.length()) {
+    if needs_of(n, lane.list[i]).contains(item) {
+      return true
+    }
+  }
+  false
+}
+
+/// Whether anything has a use for it.
 fn State::is_needed(self : State, item : Item) -> Bool {
-  for n in 0..<2 {
-    let lane = self.lane(n)
-    for i in lane.next..<(lane.next + self.limits.ahead).min(lane.list.length()) {
-      if needs_of(n, lane.list[i]).contains(item) {
-        return true
-      }
+  if self.wants(0, item) || self.wants(1, item) {
+    return true
+  }
+  for r in self.reloads() {
+    if r.0 == item {
+      return true
     }
   }
   self.playlists().contains(item)
@@ -699,15 +934,17 @@ fn State::prune(self : State) -> Unit {
 
 fn State::retry(self : State, o : Open, after_ms : Int64, now : Int64) -> Unit {
   let mut tries = 0
+  let mut size = o.size
   for l in self.late {
     if l.item == o.item {
       tries = l.tries
+      size = size.max(l.size)
     }
   }
   self.drop_open(o.id)
   self.late = plus(
     only(self.late, fn(l) { l.item != o.item }),
-    Late::{ item: o.item, tries: tries + 1, at_ms: now + after_ms },
+    Late::{ item: o.item, tries: tries + 1, at_ms: now + after_ms, size },
   )
 }
 
@@ -830,7 +1067,7 @@ fn State::choose(self : State, quality : Int, sound : Option[Int]) -> Unit {
     match url {
       Some(u) => {
         let list = if self.ready && lane.url == u {
-          Some(lane.full)
+          Some(Loaded::{ list: lane.full, live: lane.live, is_placed: true })
         } else {
           None
         }
@@ -852,31 +1089,44 @@ fn State::apply(self : State) -> Unit {
     Some(c) => c
     None => return
   }
-  let list_of = fn(load : Option[Load]) -> Option[(String, ImmArray[Segment])] {
+  let of = fn(load : Option[Load]) -> Option[(String, Loaded)] {
     match load {
       Some(l) => match l.list {
         Some(list) => Some((l.url, list))
         None => None
       }
-      None => Some(("", ImmArray::new()))
+      None => Some(("", Loaded::{ list: [], live: None, is_placed: true }))
     }
   }
-  let (main_url, main_full) = match list_of(c.main) {
+  let (main_url, main) = match of(c.main) {
     Some(p) => p
     None => return
   }
-  let (side_url, side_full) = match list_of(c.side) {
+  let (side_url, side) = match of(c.side) {
     Some(p) => p
     None => return
   }
   self.change = None
+  // Playlists of a live stream begin anywhere: they go beside the one that is known, sound beside pictures.
+  let known = if !self.main.full.is_empty() {
+    self.main.full
+  } else {
+    self.side.full
+  }
+  let live = main.live is Some(_) || side.live is Some(_)
+  let main_full = if main.is_placed || !live { main.list } else { from_zero(beside(known, main.list)) }
+  let side_full = if side.is_placed || !live {
+    side.list
+  } else {
+    from_zero(beside(if main_full.is_empty() { known } else { main_full }, side.list))
+  }
   let main_full = marked(main_full, c.quality, c.side is None)
   let side_full = marked(side_full, c.quality, true)
   if !self.ready {
     self.ready = true
-    self.main = Lane::{ ..no_lane(), url: main_url, full: main_full, list: main_full }
-    self.side = Lane::{ ..no_lane(), url: side_url, full: side_full, list: side_full }
-    self.go_to(self.target_us)
+    self.main = Lane::{ ..no_lane(), url: main_url, full: main_full, list: main_full, live: main.live }
+    self.side = Lane::{ ..no_lane(), url: side_url, full: side_full, list: side_full, live: side.live }
+    self.begin()
     return
   }
   let at = if self.main.url != "" {
@@ -884,10 +1134,128 @@ fn State::apply(self : State) -> Unit {
   } else {
     time_of(self.side.list, self.cut_of(1))
   }
-  let main = self.followed(0, at, main_url, main_full)
-  let side = self.followed(1, at, side_url, side_full)
-  self.main = main
-  self.side = side
+  let next_main = self.followed(0, at, main_url, main_full)
+  let next_side = self.followed(1, at, side_url, side_full)
+  self.main = Lane::{ ..next_main, live: main.live, is_stale: false }
+  self.side = Lane::{ ..next_side, live: side.live, is_stale: false }
+}
+
+/// A playlist of a live stream came again: what follows the segments that are known goes behind them, and those that the
+/// server has no more are left out, unless they are there or on their way.
+fn State::reloaded(self : State, n : Int, o : Open, media : Media, now : Int64) -> Result[Unit, StreamError] {
+  let lane = self.lane(n)
+  let was_live = match lane.live {
+    Some(l) => l
+    None => return Ok(())
+  }
+  let came = continued(lane.full, media.list, media.target_us)?
+  let is_new = match came {
+    Some(full) =>
+    !media.is_live || lane.full.is_empty() || full[full.length() - 1].number > lane.full[lane.full.length() - 1].number
+    None => !media.is_live && media.list.is_empty()
+  }
+  let target_ms = media.target_us / 1000L
+  let live = if media.is_live {
+    Some(
+      Live::{
+        target_us: media.target_us,
+        back_us: media.back_us,
+        due_ms: o.at_ms + (if is_new { target_ms } else { target_ms / 2L }),
+      },
+    )
+  } else if came is None && !media.list.is_empty() { // an older copy cannot have the end
+    Some(Live::{ ..was_live, due_ms: o.at_ms + target_ms / 2L })
+  } else {
+    None
+  }
+  self.set_lane(n, Lane::{ ..lane, live, is_stale: !is_new })
+  if is_new && lane.next >= lane.list.length() { // else it waits for a segment, not for the playlist
+    self.heard(n, now)
+  }
+  let full = match came {
+    Some(list) => marked(from_zero(list), self.quality_of(n), if n == 1 { true } else { self.side.url == "" })
+    None => return Ok(())
+  }
+  if lane.full.is_empty() {
+    self.set_lane(n, Lane::{ ..self.lane(n), full, list: full })
+    self.begin()
+    return Ok(())
+  }
+  let from = full[0].start_us
+  let list : Array[Segment] = []
+  if lane.next > 0 { // the one before says where the list goes on when nothing of it is left
+    list.push(lane.list[lane.next - 1])
+  }
+  let next = list.length()
+  for i in lane.next..<lane.list.length() {
+    let s = lane.list[i]
+    let item = segment_item(n, s)
+    let mut kept = s.end_us() > from || (i == lane.next && lane.busy) || self.found(item) is Some(_)
+    for other in self.open {
+      kept = kept || other.item == item
+    }
+    if kept {
+      list.push(s)
+    } else {
+      self.leave_out(n, s.start_us, s.duration_us)
+    }
+  }
+  let last = if lane.list.is_empty() {
+    None
+  } else {
+    Some(lane.list[lane.list.length() - 1])
+  }
+  let end = time_of(lane.list, lane.list.length())
+  let known = match last {
+    Some(l) => match numbered(full, l.number) {
+      Some(s) if s.place == l.place => Some(l.number)
+      _ => None
+    }
+    None => None
+  }
+  let mut first = true
+  for s in full {
+    let follows = match known {
+      Some(number) => s.number > number
+      None => s.start_us + s.duration_us / 2L >= end && s.start_us + NEAR_US >= end
+    }
+    if follows {
+      if first && s.start_us - end > NEAR_US {
+        self.leave_out(n, end, s.start_us - end)
+      }
+      first = false
+      list.push(s)
+    }
+  }
+  self.set_lane(n, Lane::{ ..self.lane(n), full, list: list.to_imm(), next })
+  Ok(())
+}
+
+/// The quality that the playlist of a lane belongs to, whatever is chosen meanwhile.
+fn State::quality_of(self : State, n : Int) -> Int {
+  let full = self.lane(n).full
+  if full.is_empty() {
+    self.quality
+  } else {
+    full[0].quality
+  }
+}
+
+/// Tells of a hole. One that goes on behind the last is the same.
+fn State::leave_out(self : State, n : Int, at_us : Int64, duration_us : Int64) -> Unit {
+  let count = self.skipped.length()
+  if count > 0 {
+    let last = self.skipped[count - 1]
+    if last.is_sound == (n == 1) && (last.at_us + last.duration_us - at_us).abs() < NEAR_US {
+      let out = self.skipped.to_array()
+      out[count - 1] = Skipped::{ ..last, duration_us: at_us + duration_us - last.at_us }
+      self.skipped = out.to_imm()
+      return
+    }
+  }
+  if count < MOST_SKIPPED {
+    self.skipped = plus(self.skipped, Skipped::{ at_us, duration_us, is_sound: n == 1 })
+  }
 }
 
 /// The lane with other segments from its cut on. One that begins or stops to be there does so at `at`.
@@ -920,7 +1288,8 @@ fn State::followed(self : State, n : Int, at : Int64, url : String, full : ImmAr
 }
 
 /// A playlist that was asked for came.
-fn State::loaded(self : State, item : Item, url : String, parsed : Parsed) -> Unit {
+fn State::loaded(self : State, o : Open, parsed : Parsed, now : Int64) -> Unit {
+  let item = o.item
   let is_root = self.menu is None && !self.ready && item.place.url == self.root && self.change is None
   match parsed {
     Menu(m) => {
@@ -941,7 +1310,32 @@ fn State::loaded(self : State, item : Item, url : String, parsed : Parsed) -> Un
       }
       self.choose(best, None)
     }
-    Segments(list) => {
+    Segments(media) => {
+      let loaded = Loaded::{
+        list: media.list,
+        live: if media.is_live {
+          Some(
+            Live::{
+              target_us: media.target_us,
+              back_us: media.back_us,
+              due_ms: o.at_ms + media.target_us / 1000L,
+            },
+          )
+        } else {
+          None
+        },
+        is_placed: false,
+      }
+      if self.ready {
+        for n in 0..<2 {
+          if self.lane(n).live is Some(_) && self.lane(n).url == item.place.url {
+            if let Err(e) = self.reloaded(n, o, media, now) {
+              self.fail(e)
+              return
+            }
+          }
+        }
+      }
       if is_root {
         let one = Quality::{
           bandwidth: 0L,
@@ -949,17 +1343,17 @@ fn State::loaded(self : State, item : Item, url : String, parsed : Parsed) -> Un
           height: 0,
           frames_per_1000_s: 0L,
           codecs: "",
-          url,
+          url: self.root,
           group: "",
         }
         self.menu = Some(Menu::{ qualities: [one], sounds: [], names: [] })
         self.change = Some(
-          Change::{ quality: 0, sound: None, main: Some(Load::{ url, list: Some(list) }), side: None },
+          Change::{ quality: 0, sound: None, main: Some(Load::{ url: self.root, list: Some(loaded) }), side: None },
         )
       } else if let Some(c) = self.change {
         let put = fn(load : Option[Load]) -> Option[Load] {
           match load {
-            Some(l) => if l.url == item.place.url { Some(Load::{ ..l, list: Some(list) }) } else { load }
+            Some(l) => if l.url == item.place.url { Some(Load::{ ..l, list: Some(loaded) }) } else { load }
             None => None
           }
         }
@@ -971,8 +1365,21 @@ fn State::loaded(self : State, item : Item, url : String, parsed : Parsed) -> Un
   }
 }
 
+/// Where to begin once there are segments.
+fn State::begin(self : State) -> Unit {
+  self.go_to(if self.is_live() && !self.sought { self.edge() } else { self.target_us })
+}
+
 /// Everything starts anew at `at_us`. The readers of before end.
 fn State::go_to(self : State, at_us : Int64) -> Unit {
+  let (from, end) = self.range()
+  let at_us = if !self.is_live() || from == end {
+    at_us
+  } else if at_us >= end {
+    self.edge()
+  } else {
+    at_us.max(from)
+  }
   self.target_us = at_us
   self.epoch = self.epoch + 1L
   for n in 0..<2 {
@@ -987,6 +1394,9 @@ fn State::go_to(self : State, at_us : Int64) -> Unit {
         url: lane.url,
         full: lane.full,
         list: lane.full,
+        live: lane.live,
+        is_stale: lane.is_stale,
+        tick: lane.tick,
         next: segment_at(lane.full, at_us),
         broken: lane.broken,
       },
@@ -1004,6 +1414,7 @@ val struct Work {
   init_key : Option[ImmBytes]
   /// None when the reader of before can go on.
   is_new : Bool
+  is_live : Bool
   epoch : Int64
 }
 
@@ -1030,7 +1441,7 @@ fn State::take_work(self : State, n : Int) -> Option[Work] {
       return None
     }
     if lane.next >= lane.list.length() {
-      if self.change is None {
+      if self.change is None && lane.live is None {
         self.end_run(n)
       }
       return None
@@ -1053,12 +1464,7 @@ fn State::take_work(self : State, n : Int) -> Option[Work] {
     if leave {
       self.end_run(n)
       self.pass(n)
-      if self.skipped.length() < MOST_SKIPPED {
-        self.skipped = plus(
-          self.skipped,
-          Skipped::{ at_us: s.start_us, duration_us: s.duration_us, is_sound: n == 1 },
-        )
-      }
+      self.leave_out(n, s.start_us, s.duration_us)
       continue
     }
     if missing {
@@ -1066,7 +1472,7 @@ fn State::take_work(self : State, n : Int) -> Option[Work] {
     }
     let goes_on = match (lane.open, lane.last) {
       (Some(_), Some(b)) =>
-      b.stretch == s.stretch && b.init == s.init && b.quality == s.quality && b.sound == s.sound
+      b.number + 1L == s.number && b.stretch == s.stretch && b.init == s.init && b.quality == s.quality && b.sound == s.sound
       _ => false
     }
     if !goes_on {
@@ -1091,6 +1497,7 @@ fn State::take_work(self : State, n : Int) -> Option[Work] {
         init,
         init_key,
         is_new: !goes_on,
+        is_live: lane.live is Some(_) || lane.tick is Some(_),
         epoch: self.epoch,
       },
     )
@@ -1126,6 +1533,8 @@ struct Piece {
   init : Option[Bytes]
   data : Bytes
   look : Sniffed
+  /// The time that its own clock has, looked for in live streams alone.
+  clock_us : Option[Int64]
 }
 
 /// Without the lock: decrypting takes its time.
@@ -1143,7 +1552,17 @@ fn Work::open(self : Work) -> Result[Piece, StreamError] {
     None => sniff(data)
   }
   match seen {
-    Some(look) => Ok(Piece::{ init: if look.format == "mov" { init } else { None }, data, look })
+    Some(look) => {
+      let init = if look.format == "mov" { init } else { None }
+      let clock_us = if !self.is_live {
+        None
+      } else if look.clock_us is Some(_) {
+        look.clock_us
+      } else {
+        clock_in(data, look.format, init)
+      }
+      Ok(Piece::{ init, data, look, clock_us })
+    }
     None => Err(StreamError::Unsupported("segments of a format that is not known"))
   }
 }
@@ -1164,7 +1583,12 @@ fn State::finish_work(self : State, n : Int, w : Work, piece : Result[Piece, Str
     return true
   }
   let done = match piece {
-    Ok(p) => self.hand_over(n, w, p, bell)
+    Ok(p) => {
+      if let Some(clock) = p.clock_us {
+        self.hear_clock(n, w.segment, clock, p.look.format != "mov")
+      }
+      self.hand_over(n, w, p, bell)
+    }
     Err(e) => Err(e)
   }
   match done {
@@ -1180,17 +1604,60 @@ fn State::finish_work(self : State, n : Int, w : Work, piece : Result[Piece, Str
   true
 }
 
+/// The lengths in a playlist are rounded, and in a stream that goes on for days that adds up to minutes. So the times of
+/// a live stream follow the clock within its segments. Those that were heard before keep the times they were played at.
+fn State::hear_clock(self : State, n : Int, s : Segment, clock_us : Int64, wraps : Bool) -> Unit {
+  let lane = self.lane(n)
+  let start = lane.list[lane.next].start_us // the playlist may have come again since the segment was taken
+  match lane.tick {
+    Some(t) if t.stretch == s.stretch => {
+      let passed = if wraps {
+        unwrap_clock(clock_us - t.clock_us, start - t.at_us)
+      } else {
+        clock_us - t.clock_us
+      }
+      let off = t.at_us + passed - start
+      if off.abs() > far_us(start - t.at_us) {
+        return
+      }
+      let at = if off.abs() <= NEAR_US {
+        start
+      } else {
+        start + off
+      }
+      self.set_lane(n, Lane::{ ..lane, full: from_zero(heard_at(lane.full, s, at)), list: timed(lane.list, lane.next, at) })
+    }
+    _ => self.set_lane(
+      n,
+      Lane::{
+        ..lane,
+        tick: Some(Tick::{ stretch: s.stretch, clock_us, at_us: start }),
+        full: heard_at(lane.full, s, start),
+        list: timed(lane.list, lane.next, start),
+      },
+    )
+  }
+}
+
+/// `timed` for `s` where the list has it. That of another quality, chosen meanwhile, waits for a segment of its own.
+fn heard_at(list : ImmArray[Segment], s : Segment, at_us : Int64) -> ImmArray[Segment] {
+  match numbered(list, s.number) {
+    Some(known) if known.place == s.place => timed(list, (s.number - list[0].number).to_int(), at_us)
+    _ => list
+  }
+}
+
 fn State::hand_over(self : State, n : Int, w : Work, p : Piece, bell : ffmpeg::Bell) -> Result[Unit, StreamError] {
   let lane = self.lane(n)
   let run = match lane.open {
     Some(r) => r
     None => {
-      let parts = of_ffmpeg(ffmpeg::Parts::new(bell, p.look.format, timeout_ms=self.limits.timeout_ms))?
+      let parts = of_ffmpeg(ffmpeg::Parts::new(bell, p.look.format, timeout_ms=self.patience_ms()))?
       self.last_id = self.last_id + 1L
       let run = Run::{
         id: self.last_id,
         parts,
-        first: w.segment,
+        first: lane.list[lane.next],
         clock_us: p.look.clock_us,
         format: p.look.format,
       }

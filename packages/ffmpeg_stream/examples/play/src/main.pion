@@ -17,8 +17,13 @@ let USAGE : String = "usage: play https://HOST/PATH.m3u8 [SECONDS [FROM [OUT.jpg
 let PIECE : Int = 65536
 let MAX_HEAD : Int = 65536
 let MAX_REDIRECTS : Int = 5
-let MAX_TRIES : Int = 3
-let SERVERS : Int = 2
+/// Between two tries it waits half a second, then longer each time, but not longer than this.
+let MAX_PAUSE_MS : Int64 = 4000L
+/// An outage of up to a minute is sat out. This is the only limit: a count of tries would be used up sooner by a network
+/// that refuses at once.
+let TIMEOUT_MS : Int = 60000
+/// A live stream with sound of its own keeps two playlists and two segments going.
+let SERVERS : Int = 4
 
 /// `https://host[:port]/path`, taken apart.
 struct Place {
@@ -276,6 +281,11 @@ fn fetch(world : World, s : ffmpeg_stream::Stream, ask : ffmpeg_stream::Ask) -> 
   Err("too many redirects")
 }
 
+/// How long to wait before the next try.
+fn pause_ms(tries : Int) -> Int64 {
+  (500L << tries.min(3)).min(MAX_PAUSE_MS)
+}
+
 /// One of the threads that serve the stream until it is over.
 fn serve(world : World, s : ffmpeg_stream::Stream) -> Unit {
   while let Some(ask) = s.next() {
@@ -286,20 +296,17 @@ fn serve(world : World, s : ffmpeg_stream::Stream) -> Unit {
     }
     if let Err(e) = fetch(world, s, ask) {
       io_eprintln(world, "\{ask.url}: \{e}")
-      s.fail(
-        ask.id,
-        if ask.tries + 1 < MAX_TRIES {
-          ffmpeg_stream::Failure::Retry(500L << ask.tries)
-        } else {
-          ffmpeg_stream::Failure::Stop
-        },
-      )
+      s.fail(ask.id, ffmpeg_stream::Failure::Retry(pause_ms(ask.tries)))
     }
   }
 }
 
 fn describe(world : World, info : ffmpeg_stream::StreamInfo) -> Unit {
-  io_println(world, "\{info.duration_us / 1000000L} s")
+  if info.is_live {
+    io_println(world, "live, \{(info.duration_us - info.from_us) / 1000000L} s to go back")
+  } else {
+    io_println(world, "\{info.duration_us / 1000000L} s")
+  }
   for i, q in info.qualities {
     let mark = if i == info.quality {
       "*"
@@ -326,16 +333,24 @@ fn look(
   if start > 0L {
     s.seek(start)
   }
-  let end = start + (seconds * 1000000.0).to_int64()
+  // A live stream begins at a time of its own.
+  let length = (seconds * 1000000.0).to_int64()
+  let mut end : Option[Int64] = None
   let mut pictures = 0
   let mut samples = 0L
   let mut save = out
   while let Some(f) = r.read_frame()? {
+    let at = match f {
+      Video(v) => v.pts_us
+      Audio(a) => a.pts_us
+    }
+    let stop = end.unwrap_or(at + length)
+    end = Some(stop)
+    if at >= stop {
+      break
+    }
     match f {
       Video(v) => {
-        if v.pts_us >= end {
-          break
-        }
         pictures = pictures + 1
         if let Some(path) = save {
           match ffmpeg::encode_image(v, "jpeg") {
@@ -349,14 +364,14 @@ fn look(
         }
       }
       Audio(a) => {
-        if a.pts_us >= end {
-          break
-        }
         samples = samples + a.samples.to_int64()
       }
     }
   }
   io_println(world, "\{pictures} pictures, \{samples} samples of sound")
+  for h in s.skipped() {
+    io_println(world, "left out: \{h.duration_us / 1000L} ms at \{h.at_us / 1000L} ms")
+  }
   r.close()
   Ok(())
 }
@@ -376,7 +391,8 @@ pub fn main(world : World) -> Int {
     io_eprintln(world, USAGE)
     return 2
   }
-  let s = match ffmpeg_stream::Stream::open(args[1], ffmpeg_stream::stream_options()) {
+  let options = ffmpeg_stream::StreamOptions::{ ..ffmpeg_stream::stream_options(), max_asks: SERVERS, timeout_ms: TIMEOUT_MS }
+  let s = match ffmpeg_stream::Stream::open(args[1], options) {
     Ok(s) => s
     Err(e) => {
       io_eprintln(world, e.message())

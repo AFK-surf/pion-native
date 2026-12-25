@@ -106,10 +106,81 @@ fn put_film(files : Array[File], name : String, film : Bytes) -> Unit {
   files.push(File::{ url: "\{HOST}\{name}.m3u8", data: text(list + "#EXT-X-ENDLIST\n") })
 }
 
+/// The playlist of a film that is made while it is watched: it grows by a segment every 300 ms.
+fn live_list(passed_ms : Int64) -> ImmBytes {
+  let there = (3L + passed_ms / 300L).min(SECONDS.to_int64()).to_int()
+  let from = (there - 4).max(0)
+  let mut list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:\{from}\n"
+  for i in from..<there {
+    list = list + "#EXTINF:1.0,\ns\{i}.ts\n"
+  }
+  text(if there == SECONDS { list + "#EXT-X-ENDLIST\n" } else { list })
+}
+
+/// `seconds` of a tone in MPEG-TS, in as many pieces. Only the first has the tables, which is enough for one run.
+fn make_sound(seconds : Int) -> Array[Bytes] {
+  let config = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "mpegts",
+    audio: [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 1), encoder: "mp2", bit_rate: 64000L }],
+  }
+  let w = ok(ffmpeg::Writer::open_memory(config), "open_memory")
+  let tone = Bytes::new(1920 * 2)
+  for i in 0..<1920 {
+    tone[i * 2 + 1] = (if i % 200 < 100 { 16 } else { 240 }).to_byte()
+  }
+  for _ in 0..<seconds * 25 {
+    ok(w.write_audio(tone), "write_audio")
+  }
+  let film = ok(w.finish_bytes(), "finish_bytes")
+  ok(w.close(), "close")
+  let out : Array[Bytes] = []
+  let mut from = 0
+  let mut at = 188
+  while at < film.length() {
+    let is_sound = (film[at + 1].to_int() & 31) << 8 + film[at + 2].to_int() == 256
+    if is_sound && (film[at + 1].to_int() & 64) != 0 && out.length() < seconds - 1 && at >= film.length() / seconds * (out.length() + 1) {
+      out.push(film.slice(from, at))
+      from = at
+    }
+    at = at + 188
+  }
+  out.push(film.slice(from, film.length()))
+  out
+}
+
+/// The film over and over, a segment more every 600 ms.
+fn endless_list(passed_ms : Int64) -> ImmBytes {
+  let there = (3L + passed_ms / 600L).to_int()
+  let from = (there - 4).max(0)
+  let mut list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:\{from}\n"
+  list = list + "#EXT-X-DISCONTINUITY-SEQUENCE:\{((from - 1).max(0)) / SECONDS}\n"
+  for i in from..<there {
+    if i > 0 && i % SECONDS == 0 {
+      list = list + "#EXT-X-DISCONTINUITY\n"
+    }
+    list = list + "#EXTINF:1.0,\ns\{i % SECONDS}.ts\n"
+  }
+  text(list)
+}
+
 /// Serves until the stream is over, or stops answering at an address that contains `silent`.
-fn serve(s : ffmpeg_stream::Stream, files : ImmArray[File], silent : String) -> Unit {
+fn serve(s : ffmpeg_stream::Stream, files : ImmArray[File], silent : String, begun_ms : Int64 = 0L, down_ms : Int64 = 0L) -> Unit {
+  let mut loads = 0 // of the live playlist
+  let mut down_at = 0L
   while let Some(ask) = s.next() {
     if silent != "" && ask.url.contains(silent) {
+      continue
+    }
+    let now = ffmpeg::Bell::now_ms()
+    if ask.url.ends_with("/live.m3u8") {
+      loads = loads + 1
+      if loads == 2 {
+        down_at = now
+      }
+    }
+    if down_at > 0L && now < down_at + down_ms { // the network is gone
+      s.fail(ask.id, ffmpeg_stream::Failure::Retry(200L))
       continue
     }
     let mut data = text("")
@@ -117,6 +188,12 @@ fn serve(s : ffmpeg_stream::Stream, files : ImmArray[File], silent : String) -> 
       if f.url == ask.url {
         data = f.data
       }
+    }
+    if ask.url.ends_with("/live.m3u8") {
+      data = live_list(ffmpeg::Bell::now_ms() - begun_ms)
+    }
+    if ask.url.ends_with("/endless.m3u8") {
+      data = endless_list(ffmpeg::Bell::now_ms() - begun_ms)
     }
     if data.length() == 0 {
       panic("nobody has " + ask.url)
@@ -177,6 +254,21 @@ pub fn main(world : World) -> Int {
       data: text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000\ns.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nl.m3u8\n"),
     },
   )
+  let sounds = make_sound(3)
+  let mut tones = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
+  for i, t in sounds {
+    list.push(File::{ url: "\{HOST}t\{i}.ts", data: t.to_imm() })
+    tones = tones + "#EXTINF:1.0,\nt\{i}.ts\n"
+  }
+  list.push(File::{ url: HOST + "stuck.m3u8", data: text(tones) })
+  list.push(
+    File::{
+      url: HOST + "half.m3u8",
+      data: text(
+        "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"g\",NAME=\"One\",DEFAULT=YES,URI=\"stuck.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,AUDIO=\"g\"\nendless.m3u8\n",
+      ),
+    },
+  )
   let files = list.to_imm()
   let films = [pictures_of(small), pictures_of(large)]
   let count = SECONDS * 25
@@ -207,6 +299,32 @@ pub fn main(world : World) -> Int {
       }
       r.close()
       s.close() // ends the servers, or this program never does
+    })
+  }
+
+  // The same film while it is still being made. Nothing but the time makes a server ask for the playlist again.
+  for servers in [1, 3] {
+    let s = good(ffmpeg_stream::Stream::open(HOST + "live.m3u8", plain), "open")
+    let begun_ms = ffmpeg::Bell::now_ms()
+    scope(world, fn(sc : Scope) -> Unit {
+      for _ in 0..<servers {
+        spawn(sc, fn() -> Unit { serve(s, files, "", begun_ms~) })
+      }
+      let r = good(s.reader(), "reader")
+      if !good(r.info(), "info").is_live {
+        panic("not live")
+      }
+      for i in 0..<count {
+        match next_picture(r, "live") {
+          Some(v) => expect_same(v, films[0][i], "live")
+          None => panic("live: over after \{i} pictures")
+        }
+      }
+      if next_picture(r, "end") is Some(_) || !s.skipped().is_empty() {
+        panic("live: more than the film, or a hole")
+      }
+      r.close()
+      s.close()
     })
   }
 
@@ -295,6 +413,53 @@ pub fn main(world : World) -> Int {
     if clock_now_ms(world) - since > 30000L {
       panic("case \{case} took too long")
     }
+  }
+
+  // Live, and something goes on for ever that brings the reader no further: the pictures get on while the playlist of the
+  // sound stays as it was; every load of the playlist fails and is to be tried again. And an outage that is over in time.
+  for case in 0..<3 {
+    let s = good(
+      ffmpeg_stream::Stream::open(
+        HOST + (if case == 0 { "half.m3u8" } else { "live.m3u8" }),
+        ffmpeg_stream::StreamOptions::{ ..plain, timeout_ms: 500 },
+      ),
+      "open",
+    )
+    let begun_ms = ffmpeg::Bell::now_ms()
+    let over = AtomicInt::new(0)
+    scope(world, fn(sc : Scope) -> Unit {
+      let down_ms = [0L, 1000000L, 1200L][case]
+      spawn(sc, fn() -> Unit { serve(s, files, "", begun_ms~, down_ms~) })
+      if case == 0 {
+        spawn(sc, fn() -> Unit { serve(s, files, "", begun_ms~, down_ms~) })
+      }
+      spawn(sc, fn() -> Unit { // else a reader that waits for ever would keep this program
+        let bell = ok(ffmpeg::Bell::new(), "bell")
+        while over.load() == 0 && ffmpeg::Bell::now_ms() - begun_ms < 20000L {
+          let _ = bell.wait(0L, Some(50L))
+        }
+        let _ = bell.close()
+        s.close()
+      })
+      let r = good(s.reader(), "reader")
+      let mut n = 0
+      let mut why = ""
+      while why == "" {
+        match r.read_frame() {
+          Ok(Some(Video(_))) => n = n + 1
+          Ok(Some(_)) => ()
+          Ok(None) => why = "the end"
+          Err(e) => why = e.message()
+        }
+      }
+      over.store(1)
+      let want = if case == 2 { "the end" } else { ffmpeg_stream::StreamError::TimedOut.message() }
+      if why != want || n < 25 || (case == 2 && n != count) {
+        panic("live and stuck, case \{case}: \{n} pictures, then \{why}")
+      }
+      r.close()
+      s.close()
+    })
   }
   io_println(world, "ffmpeg_stream e2e/threads: ok")
   0

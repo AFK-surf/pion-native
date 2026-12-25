@@ -28,10 +28,16 @@ val struct Init {
 #derive(Eq)
 val struct Segment {
   place : Place
+  /// Its media sequence number: a playlist that is loaded again has it under the same one.
+  number : Int64
+  /// The date of its first picture, in microseconds since 1970 (`EXT-X-PROGRAM-DATE-TIME`).
+  date_us : Option[Int64]
   /// Segments with the same number share one clock and one format.
   stretch : Int64
   start_us : Int64
   duration_us : Int64
+  /// Its time is that of the clock within it, not of the lengths in the playlist (`timed`).
+  is_sure : Bool
   lock : Option[Lock]
   init : Option[Init]
   /// The server says that it has none (`EXT-X-GAP`).
@@ -76,6 +82,10 @@ pub val struct Sound {
 
 /// The most time a playlist may add up to: beyond it sums of times could overflow.
 let MOST_US : Int64 = 1000000000000000L
+/// The highest number of a segment.
+let MOST_NUMBER : Int64 = 4611686018427387904L
+/// The longest target duration that is believed.
+let MOST_TARGET_S : Int64 = 3600L
 
 val struct Menu {
   qualities : ImmArray[Quality]
@@ -84,9 +94,19 @@ val struct Menu {
   names : ImmArray[(String, String)]
 }
 
+/// A playlist of segments. Times count from its first one.
+val struct Media {
+  list : ImmArray[Segment]
+  /// More segments will follow (no `EXT-X-ENDLIST`).
+  is_live : Bool
+  target_us : Int64
+  /// How far from the end to begin.
+  back_us : Int64
+}
+
 enum Parsed {
   Menu(Menu)
-  Segments(ImmArray[Segment])
+  Segments(Media)
 }
 
 fn resolve(base : String, address : String) -> Result[String, StreamError] {
@@ -195,10 +215,70 @@ fn lock_of(base : String, active : Array[hls::EncryptionKey], number : Option[In
   Err(StreamError::Unsupported("encrypted otherwise than with AES-128"))
 }
 
-fn segments_of(base : String, media : hls::MediaPlaylist) -> Result[ImmArray[Segment], StreamError] {
-  if !media.end_list {
-    return Err(StreamError::Unsupported("a live stream"))
+/// Microseconds since 1970 of "2026-12-25T13:14:15.5+07:00". None for anything else, also without a zone.
+fn parse_date(text : String) -> Option[Int64] {
+  let n = text.length()
+  let digits = fn(from : Int, count : Int) -> Option[Int64] {
+    if from + count > n {
+      return None
+    }
+    let mut v = 0L
+    for i in from..<from + count {
+      let c = text.code_unit_at(i)
+      if c < 48 || c > 57 {
+        return None
+      }
+      v = v * 10L + (c - 48).to_int64()
+    }
+    Some(v)
   }
+  let sign = fn(i : Int) -> Int { if i < n { text.code_unit_at(i) } else { 0 } }
+  match (digits(0, 4), digits(5, 2), digits(8, 2), digits(11, 2), digits(14, 2), digits(17, 2)) {
+    (Some(y), Some(m), Some(d), Some(h), Some(min), Some(sec)) if m >= 1L && m <= 12L && sign(4) == 45 && sign(7) == 45 => {
+      let mut at = 19
+      let mut fraction = 0L
+      if sign(at) == 46 || sign(at) == 44 {
+        at = at + 1
+        let mut worth = 100000L
+        while let Some(v) = digits(at, 1) {
+          fraction = fraction + v * worth
+          worth = worth / 10L
+          at = at + 1
+        }
+      }
+      let zone_min = match sign(at) {
+        90 | 122 => 0L
+        43 | 45 => {
+          let colon = if sign(at + 3) == 58 { 1 } else { 0 }
+          match (digits(at + 1, 2), digits(at + 3 + colon, 2)) {
+            (Some(a), Some(b)) => (a * 60L + b) * (if sign(at) == 45 { -1L } else { 1L })
+            (Some(a), None) => a * 60L * (if sign(at) == 45 { -1L } else { 1L })
+            _ => return None
+          }
+        }
+        _ => return None
+      }
+      // Years that begin in March have their odd day last.
+      let year = if m <= 2L { y - 1L } else { y }
+      let month = (m + 9L) % 12L
+      let days = year * 365L + year / 4L - year / 100L + year / 400L + (month * 306L + 5L) / 10L + d - 719469L
+      Some((((days * 24L + h) * 60L + min - zone_min) * 60L + sec) * 1000000L + fraction)
+    }
+    _ => None
+  }
+}
+
+fn media_of(base : String, media : hls::MediaPlaylist) -> Result[Media, StreamError] {
+  let list = segments_of(base, media)?
+  let target_us = media.target_duration.max(1L).min(MOST_TARGET_S) * 1000000L
+  let back_us = match media.server_control {
+    Some(c) => c.hold_back_us.unwrap_or(0L)
+    None => 0L
+  }
+  Ok(Media::{ list, is_live: !media.end_list, target_us, back_us: back_us.max(3L * target_us) })
+}
+
+fn segments_of(base : String, media : hls::MediaPlaylist) -> Result[ImmArray[Segment], StreamError] {
   if media.i_frames_only {
     return Err(StreamError::Unsupported("a playlist of single pictures"))
   }
@@ -209,7 +289,11 @@ fn segments_of(base : String, media : hls::MediaPlaylist) -> Result[ImmArray[Seg
   let active : Array[hls::EncryptionKey] = []
   let mut init : Option[Init] = None
   let mut stretch = media.discontinuity_sequence
+  if media.media_sequence > MOST_NUMBER || stretch > MOST_NUMBER {
+    return Err(StreamError::BadPlaylist("numbers that are too large"))
+  }
   let mut at = 0L
+  let mut date : Option[Int64] = None
   let mut last : Option[hls::ByteRange] = None
   for i, s in media.segments {
     if s.discontinuity {
@@ -228,13 +312,20 @@ fn segments_of(base : String, media : hls::MediaPlaylist) -> Result[ImmArray[Seg
     if s.duration_us < 0L || s.duration_us > MOST_US - at {
       return Err(StreamError::BadPlaylist("segments that last too long"))
     }
+    let number = media.media_sequence + i.to_int64()
+    if let Some(text) = s.program_date_time {
+      date = parse_date(text)
+    }
     out.push(
       Segment::{
         place: place_of(base, s.uri, last)?,
+        number,
+        date_us: date,
         stretch,
         start_us: at,
         duration_us: s.duration_us,
-        lock: if s.gap { None } else { lock_of(base, active, Some(media.media_sequence + i.to_int64()))? },
+        is_sure: false,
+        lock: if s.gap { None } else { lock_of(base, active, Some(number))? },
         init,
         gap: s.gap,
         quality: 0,
@@ -242,6 +333,10 @@ fn segments_of(base : String, media : hls::MediaPlaylist) -> Result[ImmArray[Seg
       },
     )
     at = at + s.duration_us
+    date = match date {
+      Some(d) => Some(d + s.duration_us)
+      None => None
+    }
   }
   Ok(out.to_imm())
 }
@@ -327,12 +422,20 @@ fn parse_playlist(base : String, data : Bytes, names : ImmArray[(String, String)
     Err(_) => []
   }
   let text = data.to_string()
-  if text.trim().starts_with("<") && (text.contains("<MPD") || text.contains("urn:mpeg:dash:schema:mpd")) {
+  // DASH may begin with a byte order mark; HLS may not (RFC 8216, section 4).
+  let marked = data.length() >= 3 && data[0].to_int() == 0xEF && data[1].to_int() == 0xBB && data[2].to_int() == 0xBF
+  let start = if marked {
+    data.slice(3, data.length()).to_string()
+  } else {
+    text
+  }
+  if start.trim().starts_with("<") && (text.contains("<MPD") || text.contains("urn:mpeg:dash:schema:mpd")) {
     return Err(StreamError::Unsupported("DASH"))
   }
-  match hls::parse_playlist_with_context(text, hls::HlsLimits::default(), names.to_array(), query) {
+  // Not the strict one: many servers break rules that change nothing about what is to be played.
+  match hls::parse_playlist_lenient(text, hls::HlsLimits::default(), names.to_array(), query) {
     Ok(Master(m)) => Ok(Parsed::Menu(menu_of(base, m, query)?))
-    Ok(Media(m)) => Ok(Parsed::Segments(segments_of(base, m)?))
+    Ok(Media(m)) => Ok(Parsed::Segments(media_of(base, m)?))
     Err(e) => Err(StreamError::BadPlaylist(hls::hls_error_to_string(e)))
   }
 }
@@ -417,6 +520,312 @@ fn sniff(data : Bytes) -> Option[Sniffed] {
       "mp3"
     }
     return Some(Sniffed::{ format, from, clock_us: clock })
+  }
+  None
+}
+
+/// `list` with all times and stretches moved.
+fn shifted(list : ImmArray[Segment], by_us : Int64, by_stretch : Int64) -> ImmArray[Segment] {
+  if by_us == 0L && by_stretch == 0L {
+    return list
+  }
+  let out : Array[Segment] = []
+  for s in list {
+    out.push(Segment::{ ..s, start_us: s.start_us + by_us, stretch: s.stretch + by_stretch })
+  }
+  out.to_imm()
+}
+
+/// The list with segment `i` at `at_us`, as the clock within it says. What is sure of others stays: the ones between
+/// give way evenly, and only those behind the last or before the first that is sure move along. The same list when that
+/// would turn the order around.
+fn timed(list : ImmArray[Segment], i : Int, at_us : Int64) -> ImmArray[Segment] {
+  let mut before = i - 1
+  while before >= 0 && !list[before].is_sure {
+    before = before - 1
+  }
+  let mut after = i + 1
+  while after < list.length() && !list[after].is_sure {
+    after = after + 1
+  }
+  let start = list[i].start_us
+  if (before >= 0 && at_us <= list[before].start_us) || (after < list.length() && at_us >= list[after].start_us) {
+    return list
+  }
+  let out : Array[Segment] = []
+  let evenly = fn(s : Segment, from : Int64, to : Int64, new_from : Int64, new_to : Int64) -> Segment {
+    let scale = (new_to - new_from).to_double() / (to - from).max(1L).to_double()
+    Segment::{
+      ..s,
+      start_us: new_from + ((s.start_us - from).to_double() * scale).to_int64(),
+      duration_us: (s.duration_us.to_double() * scale).to_int64().max(1L),
+    }
+  }
+  for k, s in list {
+    let moved = if k < before || k >= after {
+      s
+    } else if k < i {
+      if before >= 0 {
+        evenly(s, list[before].start_us, start, list[before].start_us, at_us)
+      } else {
+        Segment::{ ..s, start_us: s.start_us + at_us - start }
+      }
+    } else if after < list.length() {
+      evenly(s, start, list[after].start_us, at_us, list[after].start_us)
+    } else {
+      Segment::{ ..s, start_us: s.start_us + at_us - start }
+    }
+    out.push(if k == i { Segment::{ ..moved, start_us: at_us, is_sure: true } } else { moved })
+  }
+  out.to_imm()
+}
+
+/// Without what lies before the stream's time 0, which nobody can ask for.
+fn from_zero(list : ImmArray[Segment]) -> ImmArray[Segment] {
+  let mut n = 0
+  while n < list.length() - 1 && list[n].start_us < -NEAR_US {
+    n = n + 1
+  }
+  if n < list.length() && list[n].start_us >= 0L && n == 0 {
+    return list
+  }
+  let out : Array[Segment] = []
+  for i in n..<list.length() {
+    let s = list[i]
+    out.push(if s.start_us < 0L { Segment::{ ..s, start_us: 0L, duration_us: s.end_us().max(1L) } } else { s })
+  }
+  out.to_imm()
+}
+
+/// The segment with that number, whose numbers go up by one.
+fn numbered(list : ImmArray[Segment], number : Int64) -> Option[Segment] {
+  if list.is_empty() || number < list[0].number || number - list[0].number >= list.length().to_int64() {
+    return None
+  }
+  Some(list[(number - list[0].number).to_int()])
+}
+
+/// A playlist that was loaded again, on the times it had before. None when it is an older copy or empty. Where segments
+/// are missing in between, their dates say how much, or else the target duration.
+fn continued(old : ImmArray[Segment], new : ImmArray[Segment], target_us : Int64) -> Result[
+  Option[ImmArray[Segment]],
+  StreamError,
+] {
+  if new.is_empty() {
+    return Ok(None)
+  }
+  if old.is_empty() {
+    return Ok(Some(new))
+  }
+  let first = new[0]
+  let last = old[old.length() - 1]
+  if new[new.length() - 1].number < last.number {
+    return Ok(None)
+  }
+  let list = match (numbered(old, first.number.max(old[0].number)), numbered(new, first.number.max(old[0].number))) {
+    // What is known of a segment stays, and what follows goes on behind the last one of those.
+    (Some(a), Some(b)) => {
+      let out : Array[Segment] = []
+      let mut by_us = a.start_us - b.start_us
+      let mut by_stretch = a.stretch - b.stretch
+      for s in new {
+        match numbered(old, s.number) {
+          Some(o) => {
+            by_us = o.end_us() - s.end_us()
+            by_stretch = o.stretch - s.stretch
+            out.push(
+              Segment::{ ..s, start_us: o.start_us, duration_us: o.duration_us, stretch: o.stretch, is_sure: o.is_sure },
+            )
+          }
+          None => out.push(Segment::{ ..s, start_us: s.start_us + by_us, stretch: s.stretch + by_stretch })
+        }
+      }
+      out.to_imm()
+    }
+    _ => {
+      let missing = first.number - last.number - 1L
+      let mut start = last.end_us()
+      let by_date = match (last.date_us, first.date_us) {
+        (Some(a), Some(b)) if b - a >= last.duration_us && b - a <= MOST_US => Some(last.start_us + (b - a))
+        _ => None
+      }
+      start = match by_date {
+        Some(t) => t
+        None => {
+          if missing > MOST_US / target_us {
+            return Err(StreamError::BadPlaylist("numbers that jump too far"))
+          }
+          start + missing * target_us
+        }
+      }
+      shifted(new, start - first.start_us, (last.stretch - first.stretch).max(0L))
+    }
+  }
+  if list[list.length() - 1].end_us() > 4L * MOST_US {
+    return Err(StreamError::BadPlaylist("segments that last too long"))
+  }
+  Ok(Some(list))
+}
+
+/// The same stream in another playlist, on the times of `known`: by dates, or by numbers, or else both end together.
+/// The clocks within the segments put right what is a little off (`StreamReader::place`).
+fn beside(known : ImmArray[Segment], new : ImmArray[Segment]) -> ImmArray[Segment] {
+  if known.is_empty() || new.is_empty() {
+    return new
+  }
+  let end = known[known.length() - 1].end_us()
+  let length = new[new.length() - 1].end_us() - new[0].start_us
+  let fits = fn(by_us : Int64) -> Bool {
+    let off = (new[new.length() - 1].end_us() + by_us - end).abs()
+    off <= length.max(end - known[0].start_us)
+  }
+  if let (Some(a), Some(b)) = (known[known.length() - 1].date_us, new[new.length() - 1].date_us) {
+    let by_us = known[known.length() - 1].start_us - a + b - new[new.length() - 1].start_us
+    if (b - a).abs() <= MOST_US && fits(by_us) {
+      return shifted(new, by_us, 0L)
+    }
+  }
+  let number = known[0].number.max(new[0].number)
+  if let (Some(a), Some(b)) = (numbered(known, number), numbered(new, number)) {
+    if fits(a.start_us - b.start_us) {
+      return shifted(new, a.start_us - b.start_us, a.stretch - b.stretch)
+    }
+  }
+  shifted(new, end - new[new.length() - 1].end_us(), 0L)
+}
+
+/// The time that the clock within a segment has where it begins, or nearly so: the first one of any stream in it. Always
+/// taken in the same way, so that two segments tell how far they are apart. `init` as for `mov`.
+fn clock_in(data : Bytes, format : String, init : Option[Bytes]) -> Option[Int64] {
+  match format {
+    "mpegts" => clock_in_ts(data)
+    "mov" => match init {
+      Some(i) => clock_in_mov(data, i)
+      None => clock_in_mov(data, data)
+    }
+    _ => None
+  }
+}
+
+/// Whether the header of a packet of pictures or sound says a time: the kinds of streams that have such a header, and the
+/// bits that are the same in all of them.
+fn has_time(b : (Int) -> Int, from : Int) -> Bool {
+  let kind = b(from + 3)
+  let p = from + 9
+  (kind == 189 || kind == 253 || (kind >= 192 && kind <= 239)) &&
+  (b(from + 6) & 192) == 128 &&
+  (b(from + 7) & 128) != 0 &&
+  (b(p) & 225) == 33 &&
+  (b(p + 2) & 1) == 1 &&
+  (b(p + 4) & 1) == 1
+}
+
+fn clock_in_ts(data : Bytes) -> Option[Int64] {
+  let mut at = 0
+  while at + 188 <= data.length() {
+    let b = fn(i : Int) -> Int { data[at + i].to_int() }
+    if b(0) != 71 {
+      return None
+    }
+    let control = b(3) >> 4 & 3
+    let from = 4 + (if control == 3 { 1 + b(4) } else { 0 })
+    // The beginning of a packet of pictures or sound that says its time.
+    if (b(1) & 64) != 0 && (control & 1) != 0 && from + 14 <= 188 {
+      if b(from) == 0 && b(from + 1) == 0 && b(from + 2) == 1 && has_time(b, from) {
+        let p = from + 9
+        let ticks = (b(p) >> 1 & 7).to_int64() << 30 |
+        (b(p + 1) << 7 | b(p + 2) >> 1).to_int64() << 15 |
+        (b(p + 3) << 7 | b(p + 4) >> 1).to_int64()
+        return Some(ticks * 100L / 9L)
+      }
+    }
+    at = at + 188
+  }
+  None
+}
+
+fn number_at(data : Bytes, at : Int, bytes : Int) -> Int64 {
+  let mut v = 0L
+  if at < 0 || at > data.length() - bytes {
+    return 0L
+  }
+  for i in 0..<bytes {
+    v = v << 8 | data[at + i].to_int().to_int64()
+  }
+  v
+}
+
+/// Where the first box called `name` between two places has its content, and where that ends.
+fn box_in(data : Bytes, from : Int, to : Int, name : String) -> Option[(Int, Int)] {
+  let mut at = from
+  while at <= to - 8 {
+    let mut size = number_at(data, at, 4)
+    let mut head = 8
+    if size == 1L {
+      size = number_at(data, at + 8, 8)
+      head = 16
+    } else if size == 0L {
+      size = (to - at).to_int64()
+    }
+    if size < head.to_int64() || size > (to - at).to_int64() {
+      return None
+    }
+    let mut same = true
+    for i in 0..<4 {
+      same = same && data[at + 4 + i].to_int() == name.code_unit_at(i)
+    }
+    let end = at + size.to_int()
+    if same {
+      return Some((at + head, end))
+    }
+    at = end
+  }
+  None
+}
+
+fn box_at(data : Bytes, path : Array[String]) -> Option[(Int, Int)] {
+  let mut place = (0, data.length())
+  for name in path {
+    place = match box_in(data, place.0, place.1, name) {
+      Some(p) => p
+      None => return None
+    }
+  }
+  Some(place)
+}
+
+/// The decode time of the first fragment, in the unit of its track.
+fn clock_in_mov(data : Bytes, init : Bytes) -> Option[Int64] {
+  let track = match box_at(data, ["moof", "traf", "tfhd"]) {
+    Some((at, _)) => number_at(data, at + 4, 4)
+    None => return None
+  }
+  let time = match box_at(data, ["moof", "traf", "tfdt"]) {
+    Some((at, _)) => if number_at(data, at, 1) == 1L { number_at(data, at + 4, 8) } else { number_at(data, at + 4, 4) }
+    None => return None
+  }
+  let (begin, to) = match box_at(init, ["moov"]) {
+    Some(p) => p
+    None => return None
+  }
+  let mut from = begin
+  while let Some((at, end)) = box_in(init, from, to, "trak") {
+    from = end
+    let id = match box_in(init, at, end, "tkhd") {
+      Some((t, _)) => number_at(init, if number_at(init, t, 1) == 1L { t + 20 } else { t + 12 }, 4)
+      None => 0L
+    }
+    if id != track {
+      continue
+    }
+    if let Some((m, m_end)) = box_in(init, at, end, "mdia") {
+      if let Some((h, _)) = box_in(init, m, m_end, "mdhd") {
+        let unit = number_at(init, if number_at(init, h, 1) == 1L { h + 20 } else { h + 12 }, 4)
+        if unit > 0L && time >= 0L && time / unit <= MOST_US / 1000000L {
+          return Some(time / unit * 1000000L + time % unit * 1000000L / unit)
+        }
+      }
+    }
   }
   None
 }

@@ -1,5 +1,5 @@
 name = "ffmpeg_stream"
-version = "0.1.0"
+version = "0.2.0"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "ffmpeg_stream-v0.1.0"
+tag = "ffmpeg_stream-v0.2.0"
 subdir = "packages/ffmpeg_stream"

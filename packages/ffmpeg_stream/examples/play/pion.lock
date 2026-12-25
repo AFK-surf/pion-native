@@ -11,8 +11,8 @@ subdir = "packages/crypto"
 [[package]]
 name = "hls"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:hls-v0.1.1"
-rev = "dc81242be0cae4cbc96eee24344363db609c41c2"
+ref = "tag:hls-v0.1.2"
+rev = "d36c0806f12fd8a9ddf6300abc64f2f35b996713"
 subdir = "packages/hls"
 
 [[package]]

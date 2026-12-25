@@ -17,6 +17,8 @@ struct Chunks {
   mut digits : Int
   /// Behind the digits of a size: what follows says nothing.
   mut past : Bool
+  /// The last byte was a carriage return, which only a line feed may follow.
+  mut cr : Bool
   /// Bytes of the line so far, without its end.
   mut line : Int
   /// Bytes of all the lines behind the last chunk.
@@ -27,7 +29,7 @@ struct Chunks {
 let MOST_LINE : Int = 4096
 
 fn Chunks::new() -> Chunks {
-  Chunks::{ part: Part::Size, left: 0L, digits: 0, past: false, line: 0, tail: 0 }
+  Chunks::{ part: Part::Size, left: 0L, digits: 0, past: false, cr: false, line: 0, tail: 0 }
 }
 
 fn Chunks::is_over(self : Chunks) -> Bool {
@@ -71,6 +73,10 @@ fn Chunks::take(self : Chunks, b : Bytes) -> Result[Bytes, String] {
           -1
         }
         self.line = self.line + 1
+        if self.cr && c != 10 {
+          return Err(bad)
+        }
+        self.cr = c == 13
         if c == 10 {
           if self.digits == 0 {
             return Err(bad)

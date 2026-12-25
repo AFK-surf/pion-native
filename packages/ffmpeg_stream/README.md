@@ -4,7 +4,7 @@ Plays HLS (RFC 8216) with [`ffmpeg`](../ffmpeg): gives the pictures and the soun
 
 **It opens no connection.** It says which address it needs next, and the program fetches it, or refuses. Every address in a playlist was written by somebody else, so the program alone decides where its connections go.
 
-This version plays recordings: playlists that have an end. Not there yet: live streams, DASH. Not planned: low latency HLS, `SAMPLE-AES`, DRM. The stream fails with `Unsupported` for these, it never plays something wrong.
+It plays recordings and [live streams](#live-streams). Not there yet: DASH. Not planned: `SAMPLE-AES`, DRM; the stream fails with `Unsupported` for these, it never plays something wrong. A low latency playlist plays as an ordinary live stream, so without the low latency.
 
 ## Use
 
@@ -60,11 +60,11 @@ By default nothing is left out: the reader gives what comes before and then fail
 
 | | |
 | --- | --- |
-| `Retry(ms)` | It is asked for again after that time, under a new `id`. `Ask.tries` says how often it failed: stop somewhere |
+| `Retry(ms)` | It is asked for again after that time, under a new `id`. `Ask.tries` says how often it failed. The reader waits for `timeout_ms` all the same: a promise to try again brings nothing |
 | `Skip` | A segment is left out. What follows keeps its time, so there is a hole, and `Stream::skipped` says from when on and how long. For a playlist, a key or an initialization this is `Stop` |
 | `Stop` | The reader fails with `Failed` |
 
-When nothing at all comes for `timeout_ms` the reader fails with `TimedOut`. FFmpeg then keeps the last pictures it was still sorting, about three.
+When nothing comes for `timeout_ms` that brings the reader further it fails with `TimedOut`. What does not count: a try that fails, or that gets no further than the one before; a live playlist that says nothing new; sound that goes on while the pictures are stuck, and the other way round. So a program that wants to sit out an outage of a minute sets `timeout_ms` to more than that and answers `Retry` meanwhile. FFmpeg then keeps the last pictures it was still sorting, about three.
 
 ## Seeking, qualities, sizes
 
@@ -74,6 +74,15 @@ When nothing at all comes for `timeout_ms` the reader fails with `TimedOut`. FFm
 - Sound keeps the rate and the channels it began with, whatever the later segments have.
 - `EXT-X-DISCONTINUITY` (advertisements in between): clock, codec and size may all change there. The times that `read_frame` gives go on without a jump.
 
+## Live streams
+
+- `StreamInfo.is_live` says that more will follow. `next` then asks for the playlist again whenever it is due, also while the reader does nothing, so keep serving.
+- It begins as far from the end as the playlist says, or else three segments. `from_us` and `duration_us` are the first and the last time that can be had now: call `info` again, both grow.
+- **Times** count from the first segment of the first playlist that came, not from the start of the broadcast. They follow the clock within the segments, so they stay right for days even where the playlist rounds. What was played keeps its times. None is below 0; where the playlist gave lengths that were far off, `from_us` moves to where the first segment really begins once that was heard.
+- `seek` goes anywhere in that range. An earlier time means the first there is, a later one the place where the stream would begin: `seek(9223372036854775807L)` goes back to live.
+- **Who falls behind**, after a long pause perhaps, goes on with the first segment the server still has. `skipped` says from when on and how long the hole is.
+- When the server says it was the last segment, `is_live` becomes `false` and the reader ends with `None`. A server that lists nothing new for `timeout_ms`, or for three times the length of a segment if that is longer, counts as gone: `TimedOut`.
+
 ## Limits
 
 | `StreamOptions` | Default | At most | |
@@ -82,7 +91,7 @@ When nothing at all comes for `timeout_ms` the reader fails with `TimedOut`. FFm
 | `max_asks` | 2 | 8 | asks that are out at the same time |
 | `max_segment_bytes` | 64 MiB | 256 MiB | a larger one fails with `TooLarge` |
 | `max_waiting_bytes` | 128 MiB | 1 GiB | given and not played yet; beyond it `give` answers `Wait` |
-| `timeout_ms` | 30000 | | |
+| `timeout_ms` | 30000 | | live at least three times the length of a segment |
 
 Whoever goes on giving after `Wait` is not stopped until the segment is larger than `max_segment_bytes`. The segment that the reader needs next is always let in, or it would wait for ever.
 

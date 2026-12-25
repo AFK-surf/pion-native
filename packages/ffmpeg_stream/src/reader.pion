@@ -108,10 +108,16 @@ fn StreamReader::follow(self : StreamReader) -> Bool {
   true
 }
 
-/// Waits for news, not longer than `timeout_ms` after the last sign of life.
-fn StreamReader::wait(self : StreamReader, since : Int64) -> Result[Unit, StreamError] {
-  let (last, limit) = self.stream.state.with_lock(fn(s) { (s.heard_ms, s.limits.timeout_ms) })
-  let left = last.max(since) + limit.to_int64() - ffmpeg::Bell::now_ms()
+/// Waits for news, not longer than `timeout_ms` after the last sign of life of one of these lanes.
+fn StreamReader::wait(self : StreamReader, since : Int64, lanes : Array[Int]) -> Result[Unit, StreamError] {
+  let (last, limit) = self.stream.state.with_lock(fn(s) {
+    let mut last = since
+    for n in lanes {
+      last = last.max(s.heard_ms[n])
+    }
+    (last, s.patience_ms())
+  })
+  let left = last + limit.to_int64() - ffmpeg::Bell::now_ms()
   if left <= 0L {
     return Err(StreamError::TimedOut)
   }
@@ -134,7 +140,7 @@ pub fn StreamReader::info(self : StreamReader) -> Result[StreamInfo, StreamError
     match (info, failed) {
       (Some(i), _) => return Ok(i)
       (_, Some(e)) => return Err(e)
-      _ => self.wait(since)?
+      _ => self.wait(since, [0, 1])?
     }
   }
   Err(StreamError::Closed)
@@ -283,6 +289,16 @@ fn StreamReader::begin(self : StreamReader, n : Int) -> Pulled {
   }
 }
 
+/// Which lane has to go on before this one, that has nothing yet, does.
+fn StreamReader::held_by(self : StreamReader, n : Int) -> Int {
+  let p = self.plays[n]
+  if p.reader is Some(_) && p.zero_us is None {
+    1 - n // it is placed together with the other
+  } else {
+    n
+  }
+}
+
 /// The next frame of a lane, or none of it yet.
 fn StreamReader::pull(self : StreamReader, n : Int) -> Pulled {
   let p = self.plays[n]
@@ -428,7 +444,15 @@ pub fn StreamReader::read_frame(self : StreamReader) -> Result[Option[ffmpeg::Fr
       (Over, Over) => return Ok(None)
       (Broken(_, e), _) | (_, Broken(_, e)) => return self.give_up(e)
       _ => {
-        match self.wait(since) {
+        // Only a lane that holds the other up is waited for: while that one gets on, this one may be dead.
+        let lanes : Array[Int] = []
+        if a is Later(_) {
+          lanes.push(self.held_by(0))
+        }
+        if b is Later(_) {
+          lanes.push(self.held_by(1))
+        }
+        match self.wait(since, lanes) {
           Ok(_) => ()
           Err(e) => return self.give_up(e)
         }

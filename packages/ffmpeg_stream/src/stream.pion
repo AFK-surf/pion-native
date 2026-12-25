@@ -60,7 +60,7 @@ pub val struct StreamOptions {
   /// The most bytes that were given and wait to be played, at most 1 GiB. Beyond it `give` answers `Wait`, except to
   /// the segment that the reader needs next: there may be one more of those, two with sound of its own.
   pub max_waiting_bytes : Int64
-  /// How long the reader waits while nothing at all comes.
+  /// How long the reader waits while nothing at all comes. In a live stream at least three times the length of a segment.
   pub timeout_ms : Int
   /// What the connection carries, bits per second: the stream begins with the best quality that needs no more. 0 begins
   /// with the first of the playlist.
@@ -109,7 +109,8 @@ pub enum Taken {
 
 /// What to do about something that could not be fetched.
 pub enum Failure {
-  /// Ask for it again after so many milliseconds, under another `id`. There is no limit: look at `Ask.tries`.
+  /// Ask for it again after so many milliseconds, under another `id`. There is no limit: look at `Ask.tries`. The reader
+  /// goes on waiting only for `timeout_ms` all the same, so that has to be longer than an outage that is to be sat out.
   Retry(Int64)
   /// Leave this segment out. What follows keeps its time, and `skipped` tells of the hole. For anything but a segment
   /// this is `Stop`.
@@ -119,6 +120,12 @@ pub enum Failure {
 }
 
 pub val struct StreamInfo {
+  /// More will follow. Once the server says that it was the last, this is `false`.
+  pub is_live : Bool
+  /// The first time that can be had: 0 for a recording. In a live stream it grows, since servers keep the last part alone;
+  /// times count from the first segment of the first playlist that came.
+  pub from_us : Int64
+  /// Up to where there is something now.
   pub duration_us : Int64
   /// In the order of the playlist, which need not be by size. The index is what `pick_quality` takes.
   pub qualities : ImmArray[Quality]
@@ -230,7 +237,15 @@ pub fn Stream::give(self : Stream, id : Int64, bytes : Bytes) -> Taken {
 pub fn Stream::room(self : Stream, id : Int64) -> Bool {
   let mut heard = 0L
   while true {
-    match self.state.with_lock(fn(s) { if s.closed { Some(false) } else { s.room(id) } }) {
+    let now = ffmpeg::Bell::now_ms()
+    let (answer, until) = self.state.with_lock(fn(s) {
+      if s.closed {
+        (Some(false), None)
+      } else {
+        (s.room(id, now), s.overdue_ms())
+      }
+    })
+    match answer {
       Some(yes) => {
         if !yes {
           self.ring()
@@ -239,7 +254,11 @@ pub fn Stream::room(self : Stream, id : Int64) -> Bool {
       }
       None => ()
     }
-    heard = match self.bell.wait(heard, None) {
+    let limit = match until {
+      Some(at) => Some((at - now).max(1L))
+      None => None
+    }
+    heard = match self.bell.wait(heard, limit) {
       Some(n) => n
       None => return false
     }
@@ -268,7 +287,7 @@ pub fn Stream::done(self : Stream, id : Int64) -> Unit {
   let list = self.state.with_lock(fn(s) { s.done(id, now) })
   if let Some((o, names)) = list {
     let parsed = parse_playlist(o.url, whole(o.pieces).to_bytes(), names)
-    self.state.with_lock(fn(s) { s.parsed(o, parsed) })
+    self.state.with_lock(fn(s) { s.parsed(o, parsed, now) })
   }
   self.pump()
   self.ring()
@@ -279,10 +298,12 @@ pub fn Stream::fail(self : Stream, id : Int64, what : Failure) -> Unit {
   let now = ffmpeg::Bell::now_ms()
   self.state.with_lock(fn(s) {
     if let Some(o) = s.find(id) {
-      s.heard(now)
       match what {
         Retry(after_ms) => s.retry(o, after_ms.max(0L).min(86400000L), now)
-        Skip if o.item.kind == AskKind::Segment => s.settle(o, Got::Left)
+        Skip if o.item.kind == AskKind::Segment => {
+          s.came(o.item, now)
+          s.settle(o, Got::Left)
+        }
         _ => s.settle(o, Got::Bad(StreamError::Failed(o.item.kind)))
       }
     }
@@ -310,10 +331,12 @@ pub fn Stream::info(self : Stream) -> Option[StreamInfo] {
 /// Moves to `at_us` from the start, from any thread. Asks that are of no use for that are over. The next picture is the
 /// one shown at that time, and the next sound is the block that holds it. Where segments meet, the playlist decides
 /// which one that time is in, and it may be some milliseconds off: then the next picture is the first of the segment.
-/// Past the end nothing is left.
+/// Past the end nothing is left. In a live stream a time that is gone means the first there is, and one that is still to
+/// come the place where it would begin to play.
 pub fn Stream::seek(self : Stream, at_us : Int64) -> Unit {
   self.state.with_lock(fn(s) {
     if !s.closed {
+      s.sought = true
       s.go_to(at_us.max(0L))
     }
   })
@@ -359,7 +382,8 @@ pub fn Stream::pick_sound(self : Stream, index : Int) -> Result[Unit, StreamErro
   }
 }
 
-/// The holes so far: segments that the program left out with `Failure::Skip`, and those the playlist marks as missing.
+/// The holes so far: segments that the program left out with `Failure::Skip`, those the playlist marks as missing, and
+/// those of a live stream that the server had no more when their turn came. Neighbours are one hole.
 /// At most 10000 are kept. After a seek back they are listed again when they are passed again.
 pub fn Stream::skipped(self : Stream) -> ImmArray[Skipped] {
   self.state.with_lock(fn(s) { s.skipped })

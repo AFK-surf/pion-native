@@ -178,7 +178,8 @@ export async function plan(info, config, size, prefer = {}) {
  * room for more. Whatever it waits for rings the `bell`.
  *
  * What plays also gives a `pace` (see pace.js), since it cannot wait for its pictures, and where the graphics card
- * makes them the `timeline` that takes them in the place of the filters. What does not gives the `parts` of the job.
+ * makes them the `timeline` that takes them in the place of the filters, and the `card`. What does not gives the `parts`
+ * of the job.
  */
 export class Pump {
   bell = new Bell();
@@ -189,8 +190,8 @@ export class Pump {
   kept = 0; // how many of the pictures wait for the one behind them
   scratch = {};
 
-  constructor(ff, job, { decoder, stream, fps, signal, move, pace = null, timeline = null, parts = [] }) {
-    Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace, timeline, parts });
+  constructor(ff, job, { decoder, stream, fps, signal, move, pace = null, timeline = null, card = null, parts = [] }) {
+    Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace, timeline, card, parts });
     signal?.addEventListener('abort', this.bell.ring);
   }
 
@@ -231,6 +232,14 @@ export class Pump {
         await this.move();
         pace.leaveOut(this.pictures, rest);
         if (pace.soundFirst()) return;
+      }
+      if (this.card?.isBusy) {
+        // Those that are late by the time it can go on are left out, and the sound comes first as ever.
+        pace.leaveOut(this.pictures, rest);
+        this.card.ready().then(this.bell.ring);
+        await this.move();
+        await this.bell.wait();
+        continue;
       }
       const picture = pace ? pace.pick(this.pictures, rest, this.dec?.waiting ?? 0) : this.next(rest);
       if (picture !== null) {

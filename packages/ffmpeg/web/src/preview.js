@@ -60,7 +60,11 @@ export class Preview {
     const size = { ...fitInside(editedSize(stream, all), maxWidth, maxHeight), ...outputRate(stream) };
     const { number, part, us } = shownAt(all, size, atUs);
     if (painter) {
-      const draw = () => this.drawn(() => painter.paint(all, part, size, fadedTo(all, size, number), { fine: !near }), what);
+      const draw = async () => {
+        while (painter.card.isBusy) await painter.card.ready(); // others may have waited for it too
+        signal?.throwIfAborted();
+        return this.drawn(() => painter.paint(all, part, size, fadedTo(all, size, number), { fine: !near }), what);
+      };
       const c = this.cursor;
       const nextTs = c === null ? -Infinity : c.queued.length > 0 ? c.queued[0].timestamp : (c.eof ? Infinity : -Infinity);
       const samePicture = this.kept?.us === us || (c !== null && c.failure === null && c.bestTs <= us && us < nextTs);

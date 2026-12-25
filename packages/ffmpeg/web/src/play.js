@@ -55,6 +55,7 @@ export async function play(ff, { blob, info, edit, size, prefer = {}, decoder, h
 
   // The next picture, as `job.pull` gives those of the filters.
   const draw = () => {
+    if (card.isBusy) return null;
     const next = timeline.take(playhead.moving ? frameNumberAt(size, playhead.us) : 0);
     if (next === null) return timeline.isDone ? false : null;
     const { picture, isNew, part, number, until, light } = next;
@@ -118,7 +119,7 @@ export async function play(ff, { blob, info, edit, size, prefer = {}, decoder, h
     return hasRoom();
   };
 
-  const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps: size.fpsNum / size.fpsDen, signal, move, pace, timeline });
+  const pump = new Pump(ff, job, { decoder: stream === null ? null : decoder, stream, fps: size.fpsNum / size.fpsDen, signal, move, pace, timeline, card });
   playhead.bell = pump.bell;
   try {
     await pump.run();

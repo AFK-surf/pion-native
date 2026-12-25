@@ -2562,8 +2562,31 @@ test('the graphics card is left alone where it is slow, and with what it cannot 
     return out;
   };
   assert.deepEqual(await page.run(drawn, [['h264.mp4', {}]]), [['h264.mp4', true, 0]]);
-  const found = await runWithCard(drawn, [['h264.mp4', { draw: 'ffmpeg' }], ['hlg.webm', { draw: 'card' }], ['mpeg4.mp4', { draw: 'card' }]]);
-  assert.deepEqual(found, [['h264.mp4', true, 0], ['hlg.webm', true, 0], ['mpeg4.mp4', true, 0]]);
+  const found = await runWithCard(drawn, [['h264.mp4', {}], ['h264.mp4', { draw: 'ffmpeg' }], ['hlg.webm', { draw: 'card' }], ['mpeg4.mp4', { draw: 'card' }]]);
+  // The first one: the processor stands in for a card, whatever the browser says of that.
+  assert.deepEqual(found, [['h264.mp4', true, 0], ['h264.mp4', true, 0], ['hlg.webm', true, 0], ['mpeg4.mp4', true, 0]]);
+});
+
+test('a graphics card slower than the video is never asked for more than a few pictures, and the sound goes on', async () => {
+  await browserFile();
+  const r = await runWithCard(async () => {
+    const engine = faulty({ draw: 'card' });
+    const media = await engine.open(await bytes('h264.mp4'));
+    engine.fail('player', { fault: 'slow-card', ms: 200 });
+    engine.fail('screen', { fault: 'slow-card', ms: 50 });
+    const [at, states] = [[], []];
+    const playback = media.play({ parts: [{ startUs: 0, endUs: 4e6 }] }, { onState: (state) => states.push(state), onPicture: (picture, us) => (picture.close(), at.push(us)) });
+    const how = await playback.done;
+    let thumbs = 0;
+    await media.thumbnails(Array.from({ length: 12 }, (_, i) => i * 4e5), ({ bitmap }) => (bitmap.close(), thumbs++));
+    const [player, screen] = [await engine.counts('player'), await engine.counts('screen')];
+    engine.close();
+    return { how, at, states, thumbs, drawn: player.drawn, asked: [player.asked, screen.asked] };
+  });
+  assert.deepEqual([r.how, r.states, r.thumbs], ['ended', ['playing', 'ended'], 12]);
+  assert.ok(r.asked.every((most) => most >= 2 && most <= 3), `${r.asked}`);
+  // 20 in 4 s are all that it can do, over the whole video; the others are left out.
+  assert.ok(r.drawn >= 8 && r.drawn <= 26 && r.at.at(-1) > 3 * S, `${r.drawn}: ${r.at}`);
 });
 
 test('scrubbing forward on the graphics card reuses the decoder and matches FFmpeg on B pictures', async () => {
@@ -2895,7 +2918,8 @@ test('1920x1080 and HEVC keep their size, their pictures and the order of these'
         const [a, b] = [found, wanted].map((all) => all.subarray(i * size, (i + 1) * size));
         const last = size - width * 3 * 4;
         const off = [difference(a, b, 3), difference(a.subarray(last), b.subarray(last), 3)];
-        assert.ok(off[0] < 3 && off[1] < 3, `${codec} by ${by}, picture ${i}: ${off} off, in all and in the last four lines`);
+        const most = codec === 'h264' ? 1 : 3; // the next picture of the H.264 is only 3.2 away
+        assert.ok(off[0] < most && off[1] < most, `${codec} by ${by}, picture ${i}: ${off} off, in all and in the last four lines`);
       }
     }
   }

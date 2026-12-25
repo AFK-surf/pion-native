@@ -629,6 +629,8 @@ typedef struct reader {
     int64_t mem_pos;
     AVPacket *pkt;
     AVFrame *frame;
+    AVFrame *fetched; // a picture out of a device's memory; NULL = decoded in software only
+    int by_device;    // the last picture was decoded by one
     decoder_t video;
     decoder_t audio[PION_FFMPEG_MAX_TRACKS]; // the first is -1 when no sound is decoded
     int n_audio;
@@ -636,7 +638,7 @@ typedef struct reader {
     int64_t start_us; // the container's start time: 0 in the caller's time
     int64_t skip_us;  // after a seek, frames that end by then are dropped; UNKNOWN = none
 
-    int want_w, want_h, want_rate, want_channels, threads, upright, to_sdr;
+    int want_w, want_h, want_rate, want_channels, threads, upright, to_sdr, hardware;
 
     struct SwsContext *sws;
     int sws_src_w, sws_src_h, sws_w, sws_h, sws_full;
@@ -695,6 +697,7 @@ static void reader_free(reader_t *r) {
     free(r->mem);
     av_packet_free(&r->pkt);
     av_frame_free(&r->frame);
+    av_frame_free(&r->fetched);
     free(r->tone);
     sws_freeContext(r->sws);
     free(r);
@@ -702,6 +705,40 @@ static void reader_free(reader_t *r) {
 
 // Opens the decoder of stream `wanted`, or with -1 of the best one of `type`. That there is no best one is no
 // error, but a wanted one has to be there.
+// Gives `c` the system's default device of the first kind that can decode for `codec`. FFmpeg then takes it for
+// every stream it can do, and its own decoder for the others. Without a device nothing changes.
+static int32_t offer_device(reader_t *r, AVCodecContext *c, const AVCodec *codec) {
+    const AVCodecHWConfig *hw;
+    for (int i = 0; (hw = avcodec_get_hw_config(codec, i)) != NULL; i++) {
+        int known = hw->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX || hw->device_type == AV_HWDEVICE_TYPE_VAAPI ||
+                    hw->device_type == AV_HWDEVICE_TYPE_D3D11VA || hw->device_type == AV_HWDEVICE_TYPE_CUDA;
+        if (known && (hw->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 &&
+            av_hwdevice_ctx_create(&c->hw_device_ctx, hw->device_type, NULL, NULL, 0) >= 0) {
+            r->fetched = av_frame_alloc();
+            return r->fetched == NULL ? PION_FFMPEG_E_NOMEM : 0;
+        }
+    }
+    return 0;
+}
+
+// Brings the picture in `r->frame` out of the device's memory, if it lies there.
+static int fetch(reader_t *r) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(r->frame->format);
+    r->by_device = r->fetched != NULL && d != NULL && (d->flags & AV_PIX_FMT_FLAG_HWACCEL) != 0;
+    if (!r->by_device) {
+        return 0;
+    }
+    int rc = av_hwframe_transfer_data(r->fetched, r->frame, 0);
+    rc = rc < 0 ? rc : av_frame_copy_props(r->fetched, r->frame);
+    av_frame_unref(r->frame);
+    if (rc < 0) {
+        av_frame_unref(r->fetched);
+        return rc;
+    }
+    av_frame_move_ref(r->frame, r->fetched);
+    return 0;
+}
+
 static int32_t open_decoder(reader_t *r, enum AVMediaType type, int64_t wanted, decoder_t *d) {
     int index = (int)wanted;
     if (wanted >= r->fmt->nb_streams || (wanted >= 0 && r->fmt->streams[wanted]->codecpar->codec_type != type)) {
@@ -735,6 +772,10 @@ static int32_t open_decoder(reader_t *r, enum AVMediaType type, int64_t wanted, 
     d->ctx->pkt_timebase = st->time_base;
     d->ctx->thread_count = r->threads;
     d->ctx->max_pixels = PION_FFMPEG_MAX_PIXELS;
+    int32_t device = r->hardware && type == AVMEDIA_TYPE_VIDEO ? offer_device(r, d->ctx, codec) : 0;
+    if (device != 0) {
+        return device;
+    }
     rc = avcodec_open2(d->ctx, codec, NULL);
     if (rc < 0) {
         return status_of(rc);
@@ -800,6 +841,7 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     r->threads = (int)cfg[PION_FFMPEG_RCFG_THREADS];
     r->upright = cfg[PION_FFMPEG_RCFG_UPRIGHT] != 0;
     r->to_sdr = cfg[PION_FFMPEG_RCFG_TO_SDR] != 0;
+    r->hardware = cfg[PION_FFMPEG_RCFG_HARDWARE] != 0;
     r->pkt = av_packet_alloc();
     r->frame = av_frame_alloc();
     r->fmt = avformat_alloc_context();
@@ -1613,7 +1655,10 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         frame_times(r, d, &pts, &dur);
         if (r->skip_us == PION_FFMPEG_UNKNOWN || pts >= r->skip_us || pts + dur > r->skip_us) {
             info[8] = d->index;
-            n = d != &r->video ? give_audio(r, d, r->frame, pts, out, info) : give_video(r, pts, dur, out, info);
+            rc = d != &r->video ? 0 : fetch(r);
+            n = rc < 0             ? status_of(rc)
+                : d != &r->video ? give_audio(r, d, r->frame, pts, out, info)
+                                 : give_video(r, pts, dur, out, info);
         }
         av_frame_unref(r->frame);
         if (n != 0) {
@@ -1677,6 +1722,16 @@ int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info) {
     int64_t n = reader_next(s->obj, out, info);
     release(s);
     return n;
+}
+
+int32_t pion_ffmpeg_reader_hardware(int64_t h) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    int by_device = ((const reader_t *)s->obj)->by_device;
+    release(s);
+    return by_device;
 }
 
 // Whether the video from here on starts with a keyframe shown by `limit`. Consumes packets.

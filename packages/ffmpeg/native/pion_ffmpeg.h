@@ -88,7 +88,8 @@ void pion_ffmpeg_free(void *p);
 #define PION_FFMPEG_RCFG_UPRIGHT  7 // pictures as they are shown: turned, mirrored, with square pixels
 #define PION_FFMPEG_RCFG_TRACKS   8 // how many audio streams are listed: their indexes follow the cells
 #define PION_FFMPEG_RCFG_TO_SDR   9 // pictures of HDR (PQ, HLG) as those of SDR
-#define PION_FFMPEG_RCFG_CELLS    10
+#define PION_FFMPEG_RCFG_HARDWARE 10 // decode pictures with the system's video hardware where it can
+#define PION_FFMPEG_RCFG_CELLS    11
 
 // Opens a file (only FFmpeg's `file` protocol, also for whatever the file refers to), or a copy of
 // `data` (no protocol at all). Returns a handle or a negative status.
@@ -129,6 +130,9 @@ int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t 
 // with pion_ffmpeg_free) and info[9]: kind, pts (us), duration (us, 0 = unknown), width, height,
 // sample rate, channels, samples per channel, stream; 0 at the end; or a negative status.
 int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info);
+
+// Whether the last picture was decoded in hardware (0 / 1).
+int32_t pion_ffmpeg_reader_hardware(int64_t h);
 
 // Moves to `pos_us` (>= 0): the next frame of each stream is the first one that ends after it.
 int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);

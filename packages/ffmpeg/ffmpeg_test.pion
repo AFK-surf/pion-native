@@ -1744,3 +1744,24 @@ test "images: a picture as JPEG and PNG, a GIF and a film in memory" {
   }
   expect_err(Writer::open_memory(WriterConfig::{ ..writer_config(), video }), FfmpegError::BadArg, "no format")
 }
+
+test "hardware: the same pictures at the same times, or FFmpeg's own decoder" {
+  let path = tmp_dir() + "/hard.mkv"
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "ffv1", pixel_format: "bgr0" }
+  let w = ok_or_panic(Writer::create(path, Some(video), None), "create")
+  for i in 0..<5 {
+    ok_or_panic(w.write_video(grey(i)), "write")
+  }
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  let r = ok_or_panic(Reader::open(path, ReadOptions::{ ..read_options(), hardware: Hardware::Auto }), "open")
+  let mut n = 0
+  while let Some(Video(f)) = ok_or_panic(r.read_frame(), "read") {
+    expect(f.pts_us == n.to_int64() * 40000L, "time")
+    expect(f.rgba == grey(n), "picture")
+    n += 1
+  }
+  expect(n == 5, "all of them")
+  expect(!r.uses_hardware(), "no hardware takes FFV1")
+  ok_or_panic(r.close(), "close")
+}

@@ -518,6 +518,56 @@ static void test_hdr(void) {
 }
 
 // An encoder that not every machine has: skipped where it cannot be opened.
+// With and without hardware the same pictures come at the same times, from the start and after a seek. Returns
+// how many of them the hardware decoded.
+static int both_ways(const char *path) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1}, a[9], b[9], got = 0;
+    int64_t soft = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
+    int64_t hard = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(soft > 0 && hard > 0);
+    int by_device = 0;
+    for (int from = 0; from < 3; from++) {
+        if (from > 0) {
+            EQ(pion_ffmpeg_reader_seek(soft, from * 210000), 0);
+            EQ(pion_ffmpeg_reader_seek(hard, from * 210000), 0);
+        }
+        int n = 0;
+        uint8_t *x = NULL, *y = NULL;
+        for (; (got = pion_ffmpeg_reader_next(soft, &x, a)) > 0; n++) {
+            EQ(pion_ffmpeg_reader_next(hard, &y, b), got);
+            CHECK(memcmp(a, b, sizeof(a)) == 0);
+            int64_t off = 0;
+            for (int64_t i = 0; i < got; i++) {
+                off += abs(x[i] - y[i]);
+            }
+            CHECK(off <= 2 * got);
+            EQ(pion_ffmpeg_reader_hardware(soft), 0);
+            by_device += pion_ffmpeg_reader_hardware(hard);
+            pion_ffmpeg_free(x);
+            pion_ffmpeg_free(y);
+        }
+        EQ(got, 0);
+        EQ(pion_ffmpeg_reader_next(hard, &y, b), 0);
+        CHECK(n > 5);
+    }
+    EQ(pion_ffmpeg_reader_close(soft), 0);
+    EQ(pion_ffmpeg_reader_close(hard), 0);
+    EQ(pion_ffmpeg_reader_hardware(hard), PION_FFMPEG_E_BAD_HANDLE);
+    return by_device;
+}
+
+// What no hardware takes is decoded in software: FFV1 nowhere, MPEG-2 where there is no device.
+static void test_hardware(void) {
+    char path[512];
+    make(at(path, "soft.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
+    EQ(both_ways(path), 0);
+    CHECK(unlink(path) == 0);
+    make(at(path, "soft.ts"), NAMES("mpegts\0\0mpeg2video\0\0\0mp2\0"), 4000000);
+    printf("MPEG-2: %d pictures decoded in hardware\n", both_ways(path));
+    CHECK(unlink(path) == 0);
+}
+
 static void test_encoder(const char *encoder, const char *format) {
     enum { DW = 320, DH = 240 };
     char path[512], names[128];
@@ -556,8 +606,9 @@ static void test_encoder(const char *encoder, const char *format) {
     EQ(got, 0);
     EQ(n, FRAMES);
     EQ(pion_ffmpeg_reader_close(r), 0);
+    n = both_ways(path);
     CHECK(unlink(path) == 0);
-    printf("ok %s %s\n", encoder, format);
+    printf("ok %s %s, %d pictures decoded in hardware\n", encoder, format, n);
 }
 
 static int load_openh264(const char *path) { return pion_ffmpeg_load_openh264(path, (int64_t)strlen(path)); }
@@ -4259,7 +4310,7 @@ static void test_tracks(void) {
     free(data);
 
     // Streams that are not there, not of the kind, or listed twice.
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 2] = {0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 4, 0};
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 2] = {0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 4, 0};
 #define OPEN() pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg)
     EQ(OPEN(), PION_FFMPEG_E_NO_STREAM);
     cfg[PION_FFMPEG_RCFG_CELLS] = 0; // the pictures
@@ -5173,6 +5224,7 @@ int main(void) {
     test_lossy();
     test_no_index();
     test_damaged();
+    test_hardware();
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
     test_encoder("h264_videotoolbox", "videotoolbox_vld");
     test_encoder("h264_mf", "");

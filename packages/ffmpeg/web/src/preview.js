@@ -7,6 +7,7 @@ import { browserError, Decoder } from './codecs.js';
 import { colourFilter, fadedTo, fading, fitInside, outputRate, shapeFilters, uprightSize, videoFilters } from './edit.js';
 import { Bell, breathe, inputsOf, packed, pictureOf, push } from './transcode.js';
 
+const REST_MS = 1000; // after the last picture somebody has stopped looking for one, and the browser's decoder is let go
 const CONTINUE_MAX_US = 1_000_000; // forward scrub within this window continues decoding instead of restarting from the keyframe
 
 export class Preview {
@@ -14,6 +15,9 @@ export class Preview {
   kept = null; // the last picture without its colours: `{ key, bytes, matrix }`, or `{ us }` where `painter` has it
   colours = null; // the job for the second step, once it is needed
   scratch = {}; // the canvas by which pictures without a format are read
+  asked = 0; // pictures that are being made or wait for it
+  isResting = false; // nothing was asked for lately
+  onRest = () => {};
   cursor = null; // continuous decoder state for `painter`: `{ bestTs, queued, eof, failure, bell }`
 
   /** `source` is that of one file, as in `inputsOf`; `joined`: its pictures are to look as they do among others. */
@@ -40,6 +44,9 @@ export class Preview {
 
   /** One picture, as an ImageBitmap: `edit` is complete, `size` that of the picture, and `shown` as `shownAt` gives it. */
   async picture(what) {
+    clearTimeout(this.resting);
+    this.isResting = false;
+    this.asked++;
     const before = this.turn;
     let done;
     this.turn = new Promise((resolve) => {
@@ -52,7 +59,23 @@ export class Preview {
       return await this.make(what);
     } finally {
       done();
+      if (--this.asked === 0 && this.job !== null) this.resting = setTimeout(() => this.rest(), REST_MS);
     }
+  }
+
+  /**
+   * Lets go of what makes the next picture come sooner, unless one is being made: the browser's decoder and the pictures
+   * that it gave ahead, which can be a hundred megabytes. The last picture stays, for other colours of it.
+   */
+  rest() {
+    if (this.asked > 0 || this.job === null) return;
+    clearTimeout(this.resting);
+    this.resetCursor();
+    this.dec?.close();
+    this.dec = null;
+    this.scratch = {};
+    this.isResting = true;
+    this.onRest();
   }
 
   async make(what) {
@@ -349,6 +372,7 @@ export class Preview {
   }
 
   end() {
+    clearTimeout(this.resting);
     this.resetCursor();
     this.dec?.close();
     this.job?.close();

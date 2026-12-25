@@ -9,8 +9,9 @@ const take = (name) => {
 let release;
 
 // What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, copied into FFmpeg's memory and drawn on
-// the graphics card, the most of these that it still had to draw, bytes read of files, and the milliseconds spent in FFmpeg.
-const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, asked: 0, read: 0, ffmpegMs: 0 };
+// the graphics card, the most of these that it still had to draw, decoders and pictures of theirs that nobody closed yet,
+// bytes read of files, and the milliseconds spent in FFmpeg.
+const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, asked: 0, decoders: 0, held: 0, read: 0, ffmpegMs: 0 };
 
 // Ahead of the worker's own handler, which does not see these.
 addEventListener('message', (event) => {
@@ -38,6 +39,30 @@ if (typeof VideoFrame !== 'undefined') {
     const layout = await copyTo.apply(this, args);
     for (const until = performance.now() + (armed.get('slow')?.ms ?? 0); performance.now() < until; );
     return layout;
+  };
+}
+
+// `counts.decoders` and `counts.held`.
+if (typeof VideoDecoder !== 'undefined') {
+  const Real = VideoDecoder;
+  const { close } = VideoFrame.prototype;
+  const held = new Set();
+  const note = () => (counts.held = held.size);
+  VideoFrame.prototype.close = function () {
+    held.delete(this);
+    note();
+    return close.call(this);
+  };
+  globalThis.VideoDecoder = class extends Real {
+    constructor({ output, error }) {
+      super({ output: (picture) => (held.add(picture), note(), output(picture)), error });
+      counts.decoders++;
+    }
+
+    close() {
+      counts.decoders--;
+      return super.close();
+    }
   };
 }
 

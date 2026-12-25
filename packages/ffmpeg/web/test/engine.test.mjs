@@ -3829,6 +3829,61 @@ test('joined files have the same changed colours in a still, while they play and
   }
 });
 
+test('who stops looking at single pictures gets back the memory for them, and the next one is the same', async () => {
+  await browserFile();
+  const r = await runWithCard(async () => {
+    const S = 1e6;
+    const engine = faulty({ draw: 'card' });
+    const a = await engine.open(await bytes('h264.mp4'));
+    const now = async () => (({ decoders, held, decoded }) => ({ decoders, held, decoded }))(await engine.counts('screen'));
+    const rested = async () => {
+      for (const until = performance.now() + 5000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+        const counts = await now();
+        if (counts.decoders === 0 || performance.now() > until) return counts;
+      }
+    };
+    const pixelsAt = async (media, us, edit = {}) => new Uint8Array(await pixels(await media.frame(us, { edit })).arrayBuffer());
+    const same = (x, y) => x.length === y.length && x.every((v, i) => v === y[i]);
+    const out = {};
+    const first = await pixelsAt(a, 1.5 * S);
+    out.looking = await now();
+    out.rested = await rested();
+    await pixelsAt(a, 1.5 * S, { look: 'mono' });
+    out.recoloured = await now();
+    out.isSame = same(first, await pixelsAt(a, 1.5 * S));
+    const later = await pixelsAt(a, 1.7 * S);
+    const fresh = faulty({ draw: 'card' });
+    out.isLaterSame = same(later, await pixelsAt(await fresh.open(await bytes('h264.mp4')), 1.7 * S));
+    fresh.close();
+    // What plays has it at once, not only after a second.
+    const began = performance.now();
+    const playback = a.play({}, { onPicture: (picture) => picture.close() });
+    out.playing = await now();
+    out.playingAfterMs = performance.now() - began;
+    playback.stop();
+    // Once the file is among others, what showed it alone is closed: the same picture has to be decoded again.
+    await pixelsAt(a, 1.5 * S);
+    const b = await engine.open(await bytes('h264.mp4'));
+    const reel = engine.join({ 1: a, 2: b });
+    const edit = { canvas: { width: 640, height: 360, fps: 25 }, parts: [{ file: 1, startUs: 0, endUs: S }, { file: 2, startUs: S, endUs: 2 * S }] };
+    for (const us of [0.5 * S, 1.5 * S]) (await reel.frame(us, { edit })).close();
+    out.joined = await now();
+    out.joinedRested = await rested();
+    await pixelsAt(a, 1.5 * S);
+    out.alone = await now();
+    engine.close();
+    return out;
+  });
+  const { looking, rested, recoloured, playing, joined, joinedRested, alone } = r;
+  const what = JSON.stringify(r);
+  assert.ok(looking.decoders === 1 && looking.held > 0, what);
+  assert.deepEqual([rested.decoders, rested.held, recoloured.decoded], [0, 0, rested.decoded], what);
+  assert.ok(r.isSame && r.isLaterSame, what);
+  assert.ok(r.playingAfterMs < 900 && playing.decoders === 0 && playing.held === 0, what);
+  assert.ok(joined.decoders > 0 && joinedRested.decoders === 0 && joinedRested.held === 0, what);
+  assert.ok(alone.decoded > joinedRested.decoded, what);
+});
+
 test('closing one of the joined files ends only what is made of it', async () => {
   const names = await drawableFiles();
   const r = await page.run(async (names) => {

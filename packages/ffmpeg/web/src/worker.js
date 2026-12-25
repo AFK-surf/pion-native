@@ -149,6 +149,20 @@ function noteJoined(media, use, reel) {
   }
 }
 
+/** Closes what shows a file by itself, once nobody looks at that any more and the file is among joined ones. */
+function closeAlone(media) {
+  const m = open.get(media);
+  if (!joinedOnes.some((one) => one.media === media)) return;
+  for (const use of ['frames', 'thumbs']) {
+    const opening = m?.[use];
+    opening?.then((p) => {
+      if (!p.isResting || m[use] !== opening) return;
+      m[use] = undefined;
+      letGo(opening);
+    }, () => {});
+  }
+}
+
 /**
  * The picture `atUs` into the edited video, no larger than the box. One job per file and use, so that a strip of small
  * pictures and the large one do not wait for each other.
@@ -169,8 +183,14 @@ async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, signa
   const what = { edit: all, size, shown, near, signal };
   return outliving(async () => {
     signal.throwIfAborted(); // the file may be closed by now
-    if (joined) noteJoined(media, use, file.media);
-    const opening = (m[use] ??= ffmpeg().then((ff) => Preview.open(ff, source, { joined, prefer: file.prefer })));
+    if (joined) {
+      noteJoined(media, use, file.media);
+      closeAlone(media);
+    }
+    const opening = (m[use] ??= ffmpeg().then(async (ff) => {
+      const preview = await Preview.open(ff, source, { joined, prefer: file.prefer });
+      return Object.assign(preview, { onRest: () => closeAlone(media) });
+    }));
     try {
       return await (await opening).picture(what);
     } catch (error) {
@@ -377,6 +397,10 @@ onmessage = async ({ data: { id, op, ...message } }) => {
     const playhead = playheads.get(message.playback);
     if (playhead) Object.assign(playhead, { us: message.us, moving: message.moving });
     playhead?.bell?.ring();
+    return;
+  }
+  if (op === 'rest') {
+    for (const m of open.values()) for (const opening of Object.values(m)) opening?.then((p) => p.rest(), () => {});
     return;
   }
   const abort = new AbortController();

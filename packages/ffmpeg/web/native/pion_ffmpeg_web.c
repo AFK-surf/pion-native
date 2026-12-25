@@ -100,6 +100,15 @@ static double hdr_shown(double light) {
     return HALF_WHITE + (1 - HALF_WHITE) * log(FFMIN(light, HDR_PEAK) / SDR_WHITE) / log(HDR_PEAK / SDR_WHITE);
 }
 
+// The light of sRGB, by which browsers go for BT.709 too when they change its primaries.
+static double srgb_light(double x) {
+    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}
+
+static double srgb_signal(double x) {
+    return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055;
+}
+
 // swscale's table for a film in PQ or HLG: from the signal, `size` steps for each of blue, green and red, to sRGB.
 static void fill_hdr_table(v3u16_t *lut, int size, const SwsColor *src) {
     tone_t t = {.transfer = src->trc, .primaries = src->prim, .peak = HDR_PEAK};
@@ -132,15 +141,51 @@ static void fill_hdr_table(v3u16_t *lut, int size, const SwsColor *src) {
         uint16_t out[3];
         for (int k = 0; k < 3; k++) {
             double x = av_clipd(y + keep * (shown[k] - y), 0, 1);
-            out[k] = (uint16_t)lround(65535 * (x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055));
+            out[k] = (uint16_t)lround(65535 * srgb_signal(x));
         }
         lut[i] = (v3u16_t){out[0], out[1], out[2]};
     }
 }
 
+// The same for a film that is not HDR, from the primaries of BT.2020, P3 or BT.601's Europe to those of BT.709.
+// swscale's own takes a second or two to make, since it looks for the nearest colour where BT.709 has none; here
+// each of the three is cut off, as browsers do.
+static int fill_wide_table(v3u16_t *lut, int size, const SwsColorMap *map) {
+    enum AVColorPrimaries from = map->src.prim;
+    enum AVColorTransferCharacteristic trc = map->src.trc;
+    int usual = trc == AVCOL_TRC_BT709 || trc == AVCOL_TRC_UNSPECIFIED || trc == AVCOL_TRC_SMPTE170M ||
+                trc == AVCOL_TRC_IEC61966_2_1 || trc == AVCOL_TRC_BT2020_10 || trc == AVCOL_TRC_BT2020_12;
+    if (map->dst.prim != AVCOL_PRI_BT709 || map->dst.trc != trc || !usual ||
+        (from != AVCOL_PRI_BT470BG && from != AVCOL_PRI_BT2020 && from != AVCOL_PRI_SMPTE431 && from != AVCOL_PRI_SMPTE432)) {
+        return 0;
+    }
+    static const float from_europe[9] = {1.044043f, -0.044043f, 0, 0, 1, 0, 0, 0.011793f, 0.988207f};
+    // Cinema's P3 differs in its white, which stays white.
+    tone_t t = {.transfer = trc, .primaries = from == AVCOL_PRI_BT2020 ? from : AVCOL_PRI_SMPTE432, .peak = SDR_WHITE};
+    fill_tone(&t); // for its matrix
+    const float *to_709 = from == AVCOL_PRI_BT470BG ? from_europe : t.to_709;
+    double c[3];
+    for (int blue = 0; blue < size; blue++) {
+        c[2] = srgb_light((double)blue / (size - 1));
+        for (int green = 0; green < size; green++) {
+            c[1] = srgb_light((double)green / (size - 1));
+            for (int red = 0; red < size; red++, lut++) {
+                c[0] = srgb_light((double)red / (size - 1));
+                uint16_t out[3];
+                for (int k = 0; k < 3; k++) {
+                    const float *m = to_709 + 3 * k;
+                    out[k] = (uint16_t)lround(65535 * srgb_signal(av_clipd(m[0] * c[0] + m[1] * c[1] + m[2] * c[2], 0, 1)));
+                }
+                *lut = (v3u16_t){out[0], out[1], out[2]};
+            }
+        }
+    }
+    return 1;
+}
+
 // The table with which swscale turns HDR into plain colours takes far longer to make than a picture, and it makes
 // one for each graph, so for each picture that is shown. The linker has it ask here (`--wrap`), where the last one
-// is kept, and where HDR gets the table above. There is one thread, so no lock.
+// is kept, and where most films get one of the tables above. There is one thread, so no lock.
 int __real_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsColorMap *map);
 int __wrap_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsColorMap *map);
 
@@ -156,7 +201,7 @@ int __wrap_ff_sws_color_map_generate_static(v3u16_t *lut, int size, const SwsCol
     int rc = 0;
     if (map->src.trc == AVCOL_TRC_SMPTE2084 || map->src.trc == AVCOL_TRC_ARIB_STD_B67) {
         fill_hdr_table(lut, size, &map->src);
-    } else {
+    } else if (!fill_wide_table(lut, size, map)) {
         rc = __real_ff_sws_color_map_generate_static(lut, size, map);
     }
     if (rc >= 0) {

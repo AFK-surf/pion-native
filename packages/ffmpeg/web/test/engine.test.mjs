@@ -3480,6 +3480,53 @@ test('joined files have the same changed colours in a still, while they play and
   }
 });
 
+test('closing one of the joined files ends only what is made of it', async () => {
+  const names = await drawableFiles();
+  const r = await page.run(async (names) => {
+    const engine = new Engine();
+    const open = async (name) => engine.open(await bytes(name));
+    const [a, b, c] = await Promise.all(names.map(open));
+    const reel = engine.join({ 1: a, 2: b, 3: c });
+    const canvas = { width: 640, height: 360, fps: 30 };
+    const of = (...files) => ({ canvas, parts: files.map((file) => ({ file, startUs: 0, endUs: 1e6 })) });
+    // The state in which `edit` stops playing where `media` is closed half a second in, and up to where it came.
+    const play = async (edit, media) => {
+      let closing = null;
+      let last = 0;
+      const { done } = reel.play(edit, { onPicture: (picture, us) => {
+        picture.close();
+        last = us;
+        if (us > 0.5e6) closing ??= media.close();
+      } });
+      return [await done, last > 1.8e6];
+    };
+    const strip = async (edit, media) => {
+      let n = 0;
+      try {
+        await reel.thumbnails(Array.from({ length: 40 }, (_, i) => i * 4e4), ({ bitmap }) => {
+          bitmap.close();
+          if (++n === 3) media.close();
+        }, { edit });
+        return n;
+      } catch (error) {
+        return error.reason;
+      }
+    };
+    const out = [await play(of(1, 3), b)];
+    out.push(reel.lengthUs(of(1, 2)));
+    const again = await open(names[1]);
+    reel.add(2, again);
+    out.push(await strip(of(1, 3), again));
+    const last = await open(names[1]);
+    reel.add(2, last);
+    out.push(await strip(of(1, 2), last));
+    out.push(await play(of(1, 3), c));
+    engine.close();
+    return out;
+  }, names);
+  assert.deepEqual(r, [['ended', true], 2 * S, 40, 'cancelled', ['stopped', false]]);
+});
+
 test('of more pictures than the result has room for, an export takes the ones that are on screen', async () => {
   // Each one lighter than the last, so that every picture tells which one it is.
   await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=320x180:r=60:d=1.5', '-vf', "geq=lum='30+2*N':cb=128:cr=128,format=yuv420p", '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'steps-mpeg4.mp4'));
@@ -3530,7 +3577,14 @@ test('joined files can be added to, give small pictures, and say which one an er
     const edit = { parts: [{ file: 1, startUs: 0, endUs: 1e6 }, { file: 4, startUs: 0, endUs: 1e6 }] };
     await b.close();
     out.closed = [await why(() => reel.frame(0, { edit })), await why(() => reel.export(edit)), await why(() => reel.play(edit))];
-    reel.close();
+    // The others go on, and the number is free for another one.
+    const alone = { canvas: { width: 640, height: 360, fps: 30 }, parts: [{ file: 1, startUs: 0, endUs: 1e6 }] };
+    out.alone = [(await reel.frame(0, { edit: alone })).width, await reel.play(alone).done, await why(() => reel.plan({}))];
+    reel.add(4, await engine.open(await bytes(names[1])));
+    out.again = (await reel.frame(1.5e6, { edit: { ...alone, parts: [...alone.parts, { file: 4, startUs: 0, endUs: 1e6 }] } })).width;
+    const strip = why(() => reel.thumbnails(Array.from({ length: 40 }, (_, i) => i * 2e4), ({ bitmap }) => bitmap.close(), { edit: alone }));
+    await reel.close();
+    out.strip = await strip;
     out.over = await why(() => reel.frame(0, { edit }));
     out.others = (await a.frame(0)).width; // the files are still open
     engine.close();
@@ -3540,5 +3594,6 @@ test('joined files can be added to, give small pictures, and say which one an er
   assert.deepEqual(r.size, [[360, 640, 60, 2 * S], [640, 360, 25, r.size[1][3]]]);
   assert.deepEqual(r.small, [[0, 160, 90], [1, 160, 90], [2, 160, 90]]);
   assert.deepEqual(r.closed, Array(3).fill(['closed', 4]));
+  assert.deepEqual([r.alone, r.again, r.strip], [[640, 'ended', ['closed', 4]], 640, ['cancelled', null]]);
   assert.deepEqual([r.over, r.others], [['closed', null], 640]);
 });

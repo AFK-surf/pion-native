@@ -18,7 +18,7 @@ const HDR = [16, 18]; // FFmpeg's AVColorTransferCharacteristic: PQ, HLG
 let loading = null;
 const open = new Map(); // media -> what works on it: a Preview for each use
 const MOST_JOINED = 4; // Previews of joined files at once: each may hold a decoder
-let joinedOnes = []; // { media, use }, the last used last
+let joinedOnes = []; // { media, use, reel }, the last used last
 const running = new Map(); // id -> { abort, medias }
 const playheads = new Map(); // playback -> { us, moving, bell }
 
@@ -103,13 +103,15 @@ async function lengthOf(ff, blob, signal) {
 
 /** The files that a call is about: one, or those that are joined. */
 const sourcesOf = (file) => file.files ?? [file];
+/** Those of them that its edit takes something of: the others may be closed meanwhile. */
+const takenBy = ({ file, edit }) => (file.files && edit?.parts ? file.files.filter(({ number }) => edit.parts.some((part) => part.file === number)) : sourcesOf(file));
 const durations = (file) => (file.files ? Object.fromEntries(file.files.map(({ number, info }) => [number, info.durationUs])) : file.info.durationUs);
 
 const letGo = (opening) => opening?.then((p) => p.close(), () => {});
 
-/** Notes that a joined file is in use, and lets go of the one that was not for longest. */
-function noteJoined(media, use) {
-  joinedOnes = [...joinedOnes.filter((one) => one.media !== media || one.use !== use), { media, use }];
+/** Notes that a file is in use by those joined as `reel`, and lets go of the one that was not for longest. */
+function noteJoined(media, use, reel) {
+  joinedOnes = [...joinedOnes.filter((one) => one.media !== media || one.use !== use), { media, use, reel }];
   while (joinedOnes.length > MOST_JOINED) {
     const oldest = joinedOnes.shift();
     const m = open.get(oldest.media);
@@ -138,7 +140,7 @@ async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, signa
   const what = { edit: all, size, shown, near, signal };
   return outliving(async () => {
     signal.throwIfAborted(); // the file may be closed by now
-    if (joined) noteJoined(media, use);
+    if (joined) noteJoined(media, use, file.media);
     const opening = (m[use] ??= ffmpeg().then((ff) => Preview.open(ff, source, { joined, prefer: file.prefer })));
     try {
       return await (await opening).picture(what);
@@ -175,7 +177,14 @@ const ops = {
     for (const call of running.values()) {
       if (call.medias.includes(media)) call.abort.abort(new DOMException('The file is closed.', 'AbortError'));
     }
-    joinedOnes = joinedOnes.filter((one) => one.media !== media);
+    // Of joined ones, what was made of their files for them.
+    const made = joinedOnes.filter((one) => one.reel === media).map((one) => [open.get(one.media), one.use]);
+    joinedOnes = joinedOnes.filter((one) => one.media !== media && one.reel !== media);
+    for (const [of, use] of made) {
+      const opening = of?.[use];
+      if (of) of[use] = undefined;
+      await letGo(opening);
+    }
     for (const p of Object.values(m ?? {})) await (await p?.catch(() => null))?.close();
   },
 
@@ -341,7 +350,7 @@ onmessage = async ({ data: { id, op, ...message } }) => {
     return;
   }
   const abort = new AbortController();
-  if (op !== 'close') running.set(id, { abort, medias: message.file ? sourcesOf(message.file).map((one) => one.media) : [message.media] });
+  if (op !== 'close') running.set(id, { abort, medias: message.file ? [message.file, ...takenBy(message)].map((one) => one.media) : [message.media] });
   try {
     const tell = (progress, move = []) => postMessage({ id, progress }, move);
     const result = await ops[op]({ ...message, signal: abort.signal, tell });

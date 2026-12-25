@@ -14,6 +14,7 @@ import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
+import { samplesOf, Thinner } from '../src/samples.js';
 import { Timeline } from '../src/timeline.js';
 import { isCutShort, isIndexCutOff } from '../src/whole.js';
 import { serve } from '../serve.mjs';
@@ -979,4 +980,32 @@ test('h264SpsInfo parses VUI colour range with VUI, without VUI, and across emul
   assert.equal(bridgeRangeMatches({ fullRange: false }, true), false);
   assert.equal(bridgeRangeMatches({ fullRange: true }, true), true);
   assert.equal(bridgeRangeMatches(null, false), false);
+});
+
+test('48000 samples a second become 16000 in their places, without what 16000 cannot hold, however they come in pieces', () => {
+  const thinned = (hz, size, count = 4800) => {
+    const thinner = new Thinner(new Float32Array(count / 3));
+    const all = Float32Array.from({ length: count }, (_, i) => Math.sin((2 * Math.PI * hz * i) / 48_000));
+    for (let at = 0; at < count; at += size) thinner.take(all.subarray(at, at + size));
+    thinner.end();
+    assert.equal(thinner.made, count / 3);
+    return thinner.out;
+  };
+  const middle = (out) => out.subarray(50, -50);
+  for (const hz of [100, 1000, 6000]) {
+    const off = thinned(hz, 1024).map((v, i) => Math.abs(v - Math.sin((2 * Math.PI * hz * i) / 16_000)));
+    assert.ok(Math.max(...middle(off)) < 0.01, `${hz} Hz: ${Math.max(...middle(off))}`);
+  }
+  for (const hz of [9000, 12_000, 15_000, 20_000]) assert.ok(Math.max(...middle(thinned(hz, 1024)).map(Math.abs)) < 0.01, `${hz} Hz`);
+  for (const size of [1, 7, 100, 4800]) assert.deepEqual(thinned(1000, size), thinned(1000, 1024), `pieces of ${size}`);
+});
+
+test('reading samples ends when it is told to, and lets go of what it read from', async () => {
+  const stop = new AbortController();
+  let closed = 0;
+  const until = performance.now() + 1000; // (long enough that it has to stop before its end)
+  const job = { pullSound: () => performance.now() < until && null, step: () => {}, close: () => closed++ };
+  const reads = samplesOf({ openJob: () => job }, { blob: null }, { startUs: 0, endUs: 1e6, signal: stop.signal, breathe: async () => stop.abort(new Error('enough')) });
+  await assert.rejects(reads, /enough/);
+  assert.equal(closed, 1);
 });

@@ -19,6 +19,8 @@ import { heard } from './mix.js';
 import { Playback } from './playback.js';
 import { mayBreakOff } from './whole.js';
 
+const MAX_SAMPLES_US = 600e6; // 38 MB of samples
+
 /** `reason`: cancelled, closed, busy, not-a-video, no-decoder, no-picture, no-sound, bad-edit, no-space, file-gone, incomplete, out-of-memory or failed. */
 export class EngineError extends Error {
   constructor({ reason, code, message, outside, file, sound, atUs }) {
@@ -255,6 +257,18 @@ class Media {
   }
 
   /**
+   * The sound of the file from `startUs` to `endUs` as what recognizes speech takes it: a Float32Array, one channel, 16000
+   * samples a second, silent where there is none. At most ten minutes at once.
+   */
+  async samples({ startUs = 0, endUs = this.durationUs, signal } = {}) {
+    this.check();
+    if (!this.audio?.decodable) throw new EngineError({ reason: this.audio ? 'no-decoder' : 'no-sound', message: 'The file has no sound that can be used.' });
+    const [from, until] = [startUs, Math.min(endUs, this.durationUs)].map(Math.round);
+    if (!(from >= 0 && until > from && until - from <= MAX_SAMPLES_US)) throw new EngineError({ reason: 'bad-edit', message: 'startUs to endUs is not possible' });
+    return this.ask('samples', { startUs: from, endUs: until, cutShort: mayBreakOff(this) }, { signal });
+  }
+
+  /**
    * What `play`, `plan` and `export` get as `sounds`, for the workers: `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs }]`,
    * each a stretch of an opened file, heard from `atUs` on in the edited video beside its own sound.
    */
@@ -482,6 +496,10 @@ class Reel extends Media {
 
   peaks() {
     throw new EngineError({ reason: 'failed', message: 'Ask each file for its own.' });
+  }
+
+  samples() {
+    this.peaks();
   }
 
   // To `close` it is to end what is made of the files together, but not an export; they stay open.

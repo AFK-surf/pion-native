@@ -9,6 +9,7 @@ import { canvasOf, complete, editedSize, fitInside, outputRate, shownAt } from '
 import { decoderFor, nextEncoder } from './codecs.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
+import { samplesOf } from './samples.js';
 import { breathe, copyPictures, inputsOf, madeBy, outsideEncoder, overlayPixels, transcode } from './transcode.js';
 import { isCutShort, isIndexCutOff } from './whole.js';
 
@@ -287,6 +288,11 @@ const ops = {
     });
   },
 
+  /** A stretch of the sound, for what recognizes speech. */
+  samples({ file: { blob }, startUs, endUs, cutShort, signal }) {
+    return outliving(async () => samplesOf(await ffmpeg(), { blob, cutShort }, { startUs, endUs, signal, breathe }));
+  },
+
   async plan({ file, edit, size, sound = true, sounds = [], overlays = [], copy: wanted, signal }) {
     const { inputs } = await inputsFor(file, edit);
     const raw = wanted === 'never'
@@ -418,7 +424,7 @@ onmessage = async ({ data: { id, op, ...message } }) => {
   try {
     const tell = (progress, move = []) => postMessage({ id, progress }, move);
     const result = await ops[op]({ ...message, signal: abort.signal, tell });
-    postMessage({ id, result }, result instanceof ImageBitmap ? [result] : []);
+    postMessage({ id, result }, result instanceof ImageBitmap ? [result] : result instanceof Float32Array ? [result.buffer] : []);
   } catch (error) {
     const { number: file, atUs = null } = error; // `file`: of joined ones, the one that it is about
     postMessage({ id, error: { reason: reason(error), code: error.code, outside: error.outside, file, atUs, sound: error.sound, message: `${file === undefined ? '' : `file ${file}: `}${error.message}${atUs === null ? '' : `, ${(atUs / 1e6).toFixed(1)} s into it`}${error.cause ? ` (${error.cause.message})` : ''}` } });

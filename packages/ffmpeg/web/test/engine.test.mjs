@@ -1396,6 +1396,46 @@ test('the sound goes on where the pictures take too long, and those that come ar
   assert.ok(r.late.every((ms) => ms < 900), `${r.late}`);
 });
 
+test('pictures that are shown for long all come in time, though the decoder keeps some to itself', async () => {
+  await browserFile();
+  const late = await page.run(async () => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('h264.mp4'));
+    engine.fail('player', { fault: 'reserved', most: 3 });
+    const late = [];
+    const playback = media.play({ parts: [{ startUs: 0, endUs: 1.6e6, speed: 0.25 }] }, {
+      onPicture: (picture, us) => (picture.close(), late.push(Math.round((playback?.positionUs ?? 0) - us) / 1000)),
+    });
+    await playback.done;
+    engine.close();
+    return late;
+  });
+  assert.ok(late.length >= 38, `${late.length}`);
+  assert.ok(late.every((ms) => ms < 500), `${late}`);
+});
+
+test('a decoder starts over only with a key picture that nothing behind refers past', async () => {
+  await browserFile();
+  const [whole, open] = await withFfmpeg('h264.mp4', async (ff, blob, config) => {
+    const file = new Uint8Array(await blob.arrayBuffer());
+    const keys = () => {
+      const job = ff.openJob(new Blob([file]), null, { ...config, parts: [{ startUs: 0, endUs: 1e7, speed: 1 }], decodeOutside: true });
+      const out = [];
+      for (let step; (step = job.step()) !== 0; ) if (step === 2) out.push(job.packet());
+      job.close();
+      return out.filter(({ key }) => key);
+    };
+    const before = keys();
+    // The second one becomes a plain I picture, as in an open GOP: its slices are 1 instead of 5.
+    const { data } = before[1];
+    const at = file.findIndex((_, i) => data.subarray(0, 64).every((x, k) => x === file[i + k]));
+    for (let i = 0; i < data.length; i += 4 + new DataView(data.buffer, data.byteOffset + i).getUint32(0)) if ((data[i + 4] & 31) === 5) file[at + i + 4] -= 4;
+    return [before, keys()].map((all) => all.map(({ clean }) => clean));
+  });
+  assert.ok(whole.length > 1 && whole.every((clean) => clean), `${whole}`);
+  assert.deepEqual(open, whole.map((_, i) => i !== 1));
+});
+
 test('where FFmpeg decodes, late pictures are left out ahead of the filters, and it goes on with a key picture when told', async () => {
   const [all, late, skipped] = await withFfmpeg('mpeg4.mp4', (ff, blob, config) => [[null, false], [500_000, false], [null, true]].map(([lateUs, skip]) => {
     const job = ff.openJob(blob, null, { ...config, parts: [{ startUs: 0, endUs: 3e6, speed: 1 }] });

@@ -6,6 +6,8 @@ import { SOUND_RATE } from './edit.js';
 const READY_US = 250_000; // in hand before it starts, or goes on after it ran dry
 // How long that much of the pictures is waited for once the first one is there: some devices never have it.
 const PATIENCE_MS = 300;
+// And the last one, which stays, once the clock is at the end.
+const LAST_MS = 2000;
 // The most that the clock of an AudioContext is taken to be behind between two of its steps.
 const STEP_S = 0.1;
 
@@ -36,7 +38,7 @@ export class Playback {
   }
 
   start(fromUs, again = false) {
-    Object.assign(this, { fromUs, origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs, begun: false, slowSince: null });
+    Object.assign(this, { fromUs, origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs, begun: false, slowSince: null, endSince: null });
     // A context may only be woken in a click, which this still is.
     if (!this.paused) this.wake();
     this.make({ signal: this.abort.signal, onProgress: (what) => this.take(what), fromUs, again }).then(
@@ -144,8 +146,16 @@ export class Playback {
     if (this.finished) return;
     const latencyUs = (this.context.outputLatency || 0) * 1e6; // what is heard now left the context before
     if (this.moving) {
-      if (this.clock() >= this.lengthUs + latencyUs) return this.finish('ended');
-      if (this.untilUs <= this.clock() && !this.over) {
+      if (this.clock() >= this.lengthUs + latencyUs) {
+        if (this.endSince === null) {
+          this.endSince = performance.now();
+          setTimeout(this.tick, LAST_MS); // a page in the background has nothing else that ticks
+        }
+        if (this.over || this.picturesUntilUs === Infinity || performance.now() - this.endSince >= LAST_MS) {
+          this.show(Infinity);
+          return this.finish('ended');
+        }
+      } else if (this.untilUs <= this.clock() && !this.over) {
         this.halt();
         this.say('waiting');
       }

@@ -131,12 +131,18 @@ const asRgb = (picture) => {
   return new VideoFrame(data, { format: 'BGRX', codedWidth, codedHeight, timestamp, duration });
 };
 
+// `reserved`: the decoder keeps that many pictures (`most`) to itself until more follow, as for B pictures.
 // `dies`: the decoder gives up after `after` pictures. `stuck`: it takes everything and gives nothing.
 if (typeof VideoDecoder !== 'undefined') {
   const Real = VideoDecoder;
   self.VideoDecoder = class extends Real {
-    constructor({ output, error }) {
+    constructor({ output: give, error }) {
       let given = 0;
+      const kept = [];
+      const output = (picture) => {
+        kept.push(picture);
+        while (kept.length > (armed.get('reserved')?.most ?? 0)) give(kept.shift());
+      };
       super({
         output: (picture) => {
           counts.decoded++;
@@ -149,6 +155,7 @@ if (typeof VideoDecoder !== 'undefined') {
         },
         error,
       });
+      this.giveAll = () => kept.splice(0).forEach(give);
     }
 
     decode(chunk) {
@@ -161,7 +168,7 @@ if (typeof VideoDecoder !== 'undefined') {
     }
 
     flush() {
-      return armed.has('stuck') ? new Promise(() => {}) : super.flush();
+      return armed.has('stuck') ? new Promise(() => {}) : super.flush().then(this.giveAll);
     }
   };
 }

@@ -200,7 +200,7 @@ export class Pump {
       this.pace?.afterStep(step);
       if (step === STEP.PACKET) {
         const packet = this.job.packet();
-        if (packet.key && this.dec.waiting > 0 && this.pace?.isBehind()) {
+        if (packet.clean && this.dec.waiting > 0 && this.pace?.isBehind()) {
           this.dec.restart();
           this.pace.restarted(packet);
         }

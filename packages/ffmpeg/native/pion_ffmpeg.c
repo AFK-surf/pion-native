@@ -2064,7 +2064,12 @@ typedef struct writer {
     int n_subtitles;
     AVFrame *surface; // the picture in the device's memory, for encoders that take no other
     struct SwsContext *sws;
+    AVFilterGraph *palette; // of GIF: gives each picture its own 256 colours, from `colours` to `indexed`
+    AVFilterContext *colours, *indexed;
     AVPacket *cover; // until it is written, behind the header
+    int in_memory;   // there is no file: the output collects in `fmt->pb`, and is in `data` once it is finished
+    uint8_t *data;
+    int size;
     int over; // finished or failed: nothing more can be written
 } writer_t;
 
@@ -2079,6 +2084,25 @@ static void encoder_free(encoder_t *e) {
         av_freep(&e->conv[0]);
         av_freep(&e->conv);
     }
+}
+
+// Closes the file, or puts what there is instead of one into `data`. Here a full disk shows at the latest.
+static int end_output(writer_t *w) {
+    if (w->fmt->pb == NULL || (w->fmt->oformat->flags & AVFMT_NOFILE) != 0) {
+        return 0;
+    }
+    if (!w->in_memory) {
+        return avio_closep(&w->fmt->pb);
+    }
+    avio_flush(w->fmt->pb);
+    int rc = w->fmt->pb->error;
+    // Closing puts some zeros behind the place where the last write went. For a format that goes back at the end to
+    // fill in its header (FLV) that is not the end.
+    uint8_t *so_far;
+    avio_seek(w->fmt->pb, avio_get_dyn_buf(w->fmt->pb, &so_far), SEEK_SET);
+    w->size = avio_close_dyn_buf(w->fmt->pb, &w->data);
+    w->fmt->pb = NULL;
+    return rc;
 }
 
 static void writer_free(writer_t *w) {
@@ -2100,12 +2124,12 @@ static void writer_free(writer_t *w) {
     av_packet_free(&w->pkt);
     av_packet_free(&w->cover);
     sws_freeContext(w->sws);
+    avfilter_graph_free(&w->palette);
     if (w->fmt != NULL) {
-        if ((w->fmt->oformat->flags & AVFMT_NOFILE) == 0) {
-            avio_closep(&w->fmt->pb);
-        }
+        end_output(w);
         avformat_free_context(w->fmt);
     }
+    av_free(w->data);
     free(w);
 }
 
@@ -2326,6 +2350,38 @@ static int32_t open_encoder(encoder_t *e, const AVCodec *codec, const char *opti
     return st < 0 ? st : 0;
 }
 
+// A GIF has 256 colours a picture. `swscale` takes the same for all pictures; these filters look for the best ones.
+static int open_palette(writer_t *w, const AVCodecContext *c) {
+    static const char *const CHAIN[][2] = {{"buffer", NULL},
+                                           {"split", NULL},
+                                           {"palettegen", "stats_mode=single"},
+                                           {"paletteuse", "new=1"},
+                                           {"buffersink", NULL}};
+    static const int LINKS[][4] = {{0, 0, 1, 0}, {1, 0, 2, 0}, {1, 1, 3, 0}, {2, 0, 3, 1}, {3, 0, 4, 0}};
+    AVFilterContext *made[5] = {NULL};
+    char source[128];
+    snprintf(source, sizeof(source), "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d", c->width, c->height, AV_PIX_FMT_RGBA,
+             c->time_base.num, c->time_base.den);
+    w->palette = avfilter_graph_alloc();
+    if (w->palette == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    w->palette->nb_threads = c->thread_count;
+    int rc = 0;
+    for (int i = 0; i < 5 && rc >= 0; i++) {
+        const AVFilter *filter = avfilter_get_by_name(CHAIN[i][0]);
+        rc = filter == NULL ? AVERROR_FILTER_NOT_FOUND
+                            : avfilter_graph_create_filter(&made[i], filter, NULL, i == 0 ? source : CHAIN[i][1], NULL,
+                                                           w->palette);
+    }
+    for (int i = 0; i < 5 && rc >= 0; i++) {
+        rc = avfilter_link(made[LINKS[i][0]], (unsigned)LINKS[i][1], made[LINKS[i][2]], (unsigned)LINKS[i][3]);
+    }
+    w->colours = made[0];
+    w->indexed = made[4];
+    return rc < 0 ? rc : avfilter_graph_config(w->palette, NULL);
+}
+
 static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, const char *pixel_format,
                           const char *options) {
     const AVCodec *codec = NULL;
@@ -2336,7 +2392,13 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     }
     AVCodecContext *c = e->ctx;
     const AVCodecHWConfig *hw = NULL;
-    st = pick_pixel_format(c, codec, pixel_format, &c->pix_fmt);
+    int palette = codec->id == AV_CODEC_ID_GIF && (pixel_format[0] == 0 || strcmp(pixel_format, "pal8") == 0) &&
+                  avfilter_get_by_name("palettegen") != NULL && avfilter_get_by_name("paletteuse") != NULL;
+    if (palette) {
+        c->pix_fmt = AV_PIX_FMT_PAL8;
+    } else {
+        st = pick_pixel_format(c, codec, pixel_format, &c->pix_fmt);
+    }
     if (st != 0) {
         hw = device_config(codec, pixel_format);
         if (hw == NULL) {
@@ -2362,6 +2424,9 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
     int full = 0;
     enum AVPixelFormat plain = plain_format(format, &full);
     enum AVColorSpace matrix = matrix_or_default(AVCOL_SPC_UNSPECIFIED, c->height);
+    if (codec->id == AV_CODEC_ID_MJPEG || codec->id == AV_CODEC_ID_WEBP) {
+        matrix = AVCOL_SPC_SMPTE170M; // whatever the size: these formats know no other
+    }
     if (is_yuv(plain)) {
         c->colorspace = matrix;
         c->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
@@ -2377,6 +2442,13 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         return st;
     }
     e->st->avg_frame_rate = c->framerate;
+    if (palette) {
+        format = plain = AV_PIX_FMT_RGBA; // the graph does the rest
+        int made = open_palette(w, c);
+        if (made < 0) {
+            return status_of(made);
+        }
+    }
     e->frame->format = format;
     e->frame->width = c->width;
     e->frame->height = c->height;
@@ -2915,9 +2987,13 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
         return PION_FFMPEG_E_NOMEM;
     }
     const char *format = next_name(&names);
+    w->in_memory = url == NULL;
     int rc = avformat_alloc_output_context2(&w->fmt, NULL, format[0] != 0 ? format : NULL, url);
     if (rc < 0) {
         return status_of(rc);
+    }
+    if (w->in_memory && ((w->fmt->oformat->flags & AVFMT_NOFILE) != 0 || cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0)) {
+        return PION_FFMPEG_E_BAD_ARG; // FFmpeg reads the file again to move the index
     }
     int32_t st = set_container(w->fmt, next_name(&names), cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0);
     const char *encoder = next_name(&names), *pixel_format = next_name(&names), *options = next_name(&names);
@@ -2966,7 +3042,7 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
         return st;
     }
     if ((of->flags & AVFMT_NOFILE) == 0) {
-        rc = avio_open(&w->fmt->pb, url, AVIO_FLAG_WRITE);
+        rc = w->in_memory ? avio_open_dyn_buf(&w->fmt->pb) : avio_open(&w->fmt->pb, url, AVIO_FLAG_WRITE);
     }
     if (rc >= 0) {
         rc = avformat_write_header(w->fmt, NULL);
@@ -2989,7 +3065,8 @@ int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *
     if (st != 0) {
         return st;
     }
-    if (!is_text(path, path_len) || path_len == 0 || names == NULL || names_len <= 0 || names[names_len - 1] != 0) {
+    if ((path != NULL ? !is_text(path, path_len) || path_len == 0 : path_len != 0) || names == NULL || names_len <= 0 ||
+        names[names_len - 1] != 0 || (path == NULL && names[0] == 0)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     int64_t given = 0;
@@ -3003,9 +3080,9 @@ int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *
     if (st != 0) {
         return st;
     }
-    char *url = file_url(path);
+    char *url = path != NULL ? file_url(path) : NULL;
     writer_t *w = calloc(1, sizeof(*w));
-    if (url == NULL || w == NULL) {
+    if ((path != NULL && url == NULL) || w == NULL) {
         av_free(url);
         free(w);
         return PION_FFMPEG_E_NOMEM;
@@ -3045,6 +3122,35 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
     return rc;
 }
 
+// Turns the caller's picture into what the encoder takes, in its frame.
+static int convert_picture(writer_t *w, const uint8_t *rgba) {
+    encoder_t *e = &w->video;
+    const uint8_t *planes[4] = {rgba, NULL, NULL, NULL};
+    int strides[4] = {e->ctx->width * 4, 0, 0, 0};
+    int rc = av_frame_make_writable(e->frame);
+    return rc < 0 ? rc : sws_scale(w->sws, planes, strides, 0, e->ctx->height, e->frame->data, e->frame->linesize);
+}
+
+// Encodes the pictures that have their colours. The last one comes only behind the end, `frame` = NULL.
+static int encode_indexed(writer_t *w, AVFrame *frame) {
+    AVFrame *out = av_frame_alloc();
+    int rc = out == NULL ? AVERROR(ENOMEM) : av_buffersrc_add_frame_flags(w->colours, frame, AV_BUFFERSRC_FLAG_KEEP_REF);
+    while (rc >= 0) {
+        rc = av_buffersink_get_frame(w->indexed, out);
+        if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
+            rc = 0;
+            break;
+        }
+        if (rc >= 0) {
+            out->pts = av_rescale_q(out->pts, av_buffersink_get_time_base(w->indexed), w->video.ctx->time_base);
+            rc = encode(w, &w->video, out);
+            av_frame_unref(out);
+        }
+    }
+    av_frame_free(&out);
+    return rc;
+}
+
 static int32_t write_video(writer_t *w, const uint8_t *rgba, int64_t len, int64_t pts_us) {
     encoder_t *e = &w->video;
     if (e->ctx == NULL) {
@@ -3057,19 +3163,15 @@ static int32_t write_video(writer_t *w, const uint8_t *rgba, int64_t len, int64_
     if (pts < e->next_pts) {
         return 0;
     }
-    int rc = av_frame_make_writable(e->frame);
-    if (rc < 0) {
-        return status_of(rc);
-    }
-    const uint8_t *planes[4] = {rgba, NULL, NULL, NULL};
-    int strides[4] = {e->ctx->width * 4, 0, 0, 0};
-    rc = sws_scale(w->sws, planes, strides, 0, e->ctx->height, e->frame->data, e->frame->linesize);
+    int rc = convert_picture(w, rgba);
     if (rc < 0) {
         return status_of(rc);
     }
     e->frame->pts = pts;
     e->next_pts = pts + 1;
-    if (w->surface == NULL) {
+    if (w->palette != NULL) {
+        rc = encode_indexed(w, e->frame);
+    } else if (w->surface == NULL) {
         rc = encode(w, e, e->frame);
     } else {
         rc = av_hwframe_get_buffer(e->ctx->hw_frames_ctx, w->surface, 0);
@@ -3208,7 +3310,10 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
     int rc = PION_FFMPEG_E_STATE;
     if (!w->over) {
         w->over = 1;
-        rc = w->video.ctx != NULL ? encode(w, &w->video, NULL) : 0;
+        rc = w->palette != NULL ? encode_indexed(w, NULL) : 0;
+        if (rc >= 0 && w->video.ctx != NULL) {
+            rc = encode(w, &w->video, NULL);
+        }
         for (int i = 0; i < w->n_audio && rc >= 0; i++) {
             encoder_t *e = &w->audio[i];
             rc = resample(e, NULL, 0);
@@ -3225,19 +3330,113 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
         if (rc >= 0) {
             rc = av_write_trailer(w->fmt);
         }
-        if ((w->fmt->oformat->flags & AVFMT_NOFILE) == 0) {
-            int closed = avio_closep(&w->fmt->pb); // where a full disk shows at the latest
-            rc = rc < 0 ? rc : closed;
+        int closed = end_output(w);
+        rc = rc < 0 ? rc : closed;
+        if (rc < 0) {
+            av_freep(&w->data);
         }
     }
     release(s);
     return rc < 0 ? status_of(rc) : 0;
 }
 
+// `n` bytes in a new `*out`, or an error.
+static int64_t give_bytes(const uint8_t *from, int64_t n, uint8_t **out) {
+    *out = malloc((size_t)n + 1);
+    if (*out == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    memcpy(*out, from, (size_t)n);
+    return n;
+}
+
+int64_t pion_ffmpeg_writer_take(int64_t h, uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_WRITER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    writer_t *w = s->obj;
+    int64_t n = w->data != NULL ? give_bytes(w->data, w->size, out) : PION_FFMPEG_E_STATE;
+    if (n >= 0) {
+        av_freep(&w->data);
+    }
+    release(s);
+    return n;
+}
+
 int32_t pion_ffmpeg_writer_close(int64_t h) {
     int32_t rc = 0;
     writer_free(unpublish(h, PION_FFMPEG_SLOT_WRITER, &rc));
     return rc;
+}
+
+// Quality 1 to 100, about as other programs count it, as the encoder's step (1 is the finest, 31 the coarsest).
+static int jpeg_step(int quality) {
+    int step = quality < 50 ? 400 / quality : (412 - 4 * quality) / 25;
+    return step < 1 ? 1 : step > 31 ? 31 : step;
+}
+
+int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width, int32_t height, const char *format,
+                                 int64_t format_len, int32_t quality, uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {0};
+    cfg[PION_FFMPEG_WCFG_VIDEO] = cfg[PION_FFMPEG_WCFG_FPS_DEN] = cfg[PION_FFMPEG_WCFG_THREADS] = 1;
+    cfg[PION_FFMPEG_WCFG_FPS_NUM] = 25;
+    cfg[PION_FFMPEG_WCFG_WIDTH] = width;
+    cfg[PION_FFMPEG_WCFG_HEIGHT] = height;
+    int32_t st = check_writer_cfg(cfg);
+    if (st != 0) {
+        return st;
+    }
+    if (rgba == NULL || len != (int64_t)width * height * 4 || quality < 1 || quality > 100 || !is_text(format, format_len)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    char options[64] = "";
+    const char *encoder = NULL, *pixels = "rgba";
+    if (strcmp(format, "jpeg") == 0) {
+        encoder = "mjpeg";
+        pixels = "yuvj444p"; // takes odd sizes too, and keeps red text sharp
+        snprintf(options, sizeof(options), "qmin=%d\nqmax=%d\n", jpeg_step(quality), jpeg_step(quality));
+    } else if (strcmp(format, "png") == 0) {
+        encoder = "png";
+    } else if (strcmp(format, "webp") == 0) {
+        encoder = "libwebp";
+        pixels = "bgra";
+        snprintf(options, sizeof(options), "quality=%d\n", quality);
+    } else {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    st = begin();
+    if (st != 0) {
+        return st;
+    }
+    writer_t *w = calloc(1, sizeof(*w));
+    if (w == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    // What the encoder gives is the file: no container writes anything.
+    w->pkt = av_packet_alloc();
+    int rc = w->pkt == NULL ? AVERROR(ENOMEM) : avformat_alloc_output_context2(&w->fmt, NULL, "null", NULL);
+    st = rc < 0 ? status_of(rc) : open_video(w, cfg, encoder, pixels, options);
+    if (st == 0) {
+        AVCodecContext *c = w->video.ctx;
+        rc = convert_picture(w, rgba);
+        w->video.frame->pts = 0;
+        rc = rc < 0 ? rc : avcodec_send_frame(c, w->video.frame);
+        rc = rc < 0 ? rc : avcodec_send_frame(c, NULL);
+        rc = rc < 0 ? rc : avcodec_receive_packet(c, w->pkt);
+        st = rc < 0 ? status_of(rc) : 0;
+    }
+    int64_t n = st == 0 ? give_bytes(w->pkt->data, w->pkt->size, out) : st;
+    writer_free(w);
+    return n;
 }
 
 // ---------------------------------------------------------------------------------------------

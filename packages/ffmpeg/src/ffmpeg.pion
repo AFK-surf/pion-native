@@ -45,6 +45,17 @@ extern "C" fn pion_ffmpeg_writer_open(
 extern "C" fn pion_ffmpeg_writer_video(h : Int64, rgba : Ptr, len : Int64, pts_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_audio(h : Int64, track : Int, pcm : Ptr, len : Int64) -> Int
 extern "C" fn pion_ffmpeg_writer_finish(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_writer_take(h : Int64, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_encode_image(
+  rgba : Ptr,
+  len : Int64,
+  width : Int,
+  height : Int,
+  format : Ptr,
+  format_len : Int64,
+  quality : Int,
+  out : Ptr,
+) -> Int64
 extern "C" fn pion_ffmpeg_writer_close(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_filter_open(names : Ptr, names_len : Int64, cfg : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_output(h : Int64, info : Ptr) -> Int
@@ -983,6 +994,17 @@ pub fn Writer::create(
 /// Creates the file at `path`, replacing one that is there. Nothing is created or replaced when an encoder or an
 /// option is refused.
 pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, FfmpegError] {
+  start_writer(Some(path), config)
+}
+
+/// Writes into memory instead of a file; `finish_bytes` gives the result, 2 GiB at most. `WriterConfig.format` has to
+/// be given (`BadArg` without). `index_first` is refused, as are formats that write several files.
+pub fn Writer::open_memory(config : WriterConfig) -> Result[Writer, FfmpegError] {
+  start_writer(None, config)
+}
+
+fn start_writer(file : Option[String], config : WriterConfig) -> Result[Writer, FfmpegError] {
+  let path = file.unwrap_or("")
   let v = match config.video {
     Some(c) => c
     None => video_config(0, 0, 0)
@@ -1045,7 +1067,7 @@ pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, Ffmp
     config.metadata,
     fn(a : About) -> Int64 {
       unsafe { pion_ffmpeg_writer_open(
-        str_data_ptr(path),
+        if file.is_none() { ptr_null() } else { str_data_ptr(path) },
         path.length().to_int64(),
         bytes_data_ptr(text),
         text.length().to_int64(),
@@ -1103,6 +1125,46 @@ pub fn Writer::write_audio(self : Writer, pcm : Bytes, track : Int = 0) -> Resul
 /// Writes what the encoders still hold and completes the file. Then `close`.
 pub fn Writer::finish(self : Writer) -> Result[Unit, FfmpegError] {
   status_unit(unsafe { pion_ffmpeg_writer_finish(self.handle) })
+}
+
+/// `finish` for a writer of `open_memory`: gives the whole file. Then `close`.
+pub fn Writer::finish_bytes(self : Writer) -> Result[Bytes, FfmpegError] {
+  self.finish()?
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_writer_take(self.handle, cell) }
+  unsafe { take_bytes(cell, n) }
+}
+
+/// A picture as a whole file: `format` is `jpeg`, `png` or `webp`. `quality`, from 1 to 100, is about what other
+/// programs call that; PNG loses nothing whatever it is. PNG and WebP keep alpha, JPEG leaves it out. WebP needs an
+/// FFmpeg with `libwebp` (`has_encoder("libwebp")`), else `NoCodec`.
+pub fn encode_image(frame : VideoFrame, format : String, quality : Int = 90) -> Result[Bytes, FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_encode_image(
+    bytes_data_ptr(frame.rgba),
+    frame.rgba.length().to_int64(),
+    frame.width,
+    frame.height,
+    str_data_ptr(format),
+    format.length().to_int64(),
+    quality,
+    cell,
+  ) }
+  let _ = frame.rgba.length()
+  let _ = format.length()
+  unsafe { take_bytes(cell, n) }
+}
+
+// The `n` bytes that a call put into `cell`, or its error. Frees both.
+unsafe fn take_bytes(cell : Ptr, n : Int64) -> Result[Bytes, FfmpegError] {
+  let data = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  let out = unsafe { bytes_from_ptr(data, n.to_int()) }
+  unsafe { pion_ffmpeg_free(data) }
+  Ok(out)
 }
 
 /// Closes the writer; later calls on any copy return `Err(BadHandle)`. Without `finish` before it,

@@ -170,7 +170,8 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 // pion_ffmpeg_subtitles gives them; the styled one only counts while it says the same as the text). Format, encoders
 // and pixel format may be empty: chosen from the file name / container / encoder. Options are a list of `key=value`
 // lines. The cues may come in any order; MP4 shows one at a time, so there those that overlap are shown together.
-// `names_len` counts all the NULs. What the encoders or the options refuse is refused before `path` is touched.
+// `names_len` counts all the NULs. With `path` NULL there is no file: `format` has to be given, one that writes a single
+// file, without INDEX_FIRST, and pion_ffmpeg_writer_take gives the result, 2 GiB at most. What the encoders or the options refuse is refused before `path` is touched.
 int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
                                 const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
                                 const uint8_t *cover, int64_t cover_len);
@@ -183,7 +184,14 @@ int32_t pion_ffmpeg_writer_audio(int64_t h, int32_t track, const uint8_t *pcm, i
 // Flushes the encoders, writes the trailer and closes the file. The handle stays until closed.
 int32_t pion_ffmpeg_writer_finish(int64_t h);
 // Frees the writer. A file that was not finished is left incomplete.
+// Once it is finished, what was written instead of a file: how many bytes, and `*out` to free with pion_ffmpeg_free. Only once.
+int64_t pion_ffmpeg_writer_take(int64_t h, uint8_t **out);
 int32_t pion_ffmpeg_writer_close(int64_t h);
+// One picture (as pion_ffmpeg_writer_video takes it) as a whole file: `format` "jpeg", "png" or "webp" (by libwebp, which
+// not every build has). `quality` from 1 to 100; PNG loses nothing whatever it is. JPEG leaves out alpha. Returns how
+// many bytes, and `*out` to free with pion_ffmpeg_free.
+int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width, int32_t height, const char *format,
+                                 int64_t format_len, int32_t quality, uint8_t **out);
 
 // Filter configuration cells: how many inputs, threads (0 = automatic), how many files, then FIN_CELLS
 // for each input.

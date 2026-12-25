@@ -1694,3 +1694,53 @@ test "subtitles: written, read and put into a film" {
   expect_err(write_subtitles(dir + "/x.ts", given), FfmpegError::Other(COPY_CONTAINER), "no text in a TS")
   clean(dir, ["film.mp4", "words.srt", "words.mp4", "out.mp4"])
 }
+
+test "images: a picture as JPEG and PNG, a GIF and a film in memory" {
+  let rgba = Bytes::new(W * H * 4)
+  for i in 0..<W * H {
+    rgba[i * 4] = (i % W * 4).to_byte()
+    rgba[i * 4 + 1] = (i / W * 5).to_byte()
+    rgba[i * 4 + 3] = (255 - i % 3).to_byte()
+  }
+  let frame = VideoFrame::{ pts_us: 0L, duration_us: 0L, width: W, height: H, rgba }
+  let only_picture = fn(data : Bytes) -> VideoFrame {
+    let r = ok_or_panic(Reader::open_bytes(data, read_options()), "open")
+    let out = match ok_or_panic(r.read_frame(), "read") {
+      Some(Video(f)) => f
+      _ => panic("no picture")
+    }
+    let _ = r.close()
+    out
+  }
+  let png = ok_or_panic(encode_image(frame, "png"), "png")
+  expect(only_picture(png).rgba == rgba, "PNG keeps every bit")
+  let fine = ok_or_panic(encode_image(frame, "jpeg"), "jpeg")
+  let rough = ok_or_panic(encode_image(frame, "jpeg", quality=10), "jpeg")
+  expect(rough.length() < fine.length(), "a lower quality is smaller")
+  let photo = only_picture(fine)
+  expect(photo.width == W && photo.height == H && photo.rgba[3].to_int() == 255, "JPEG has no alpha")
+  if !has_encoder("libwebp") {
+    expect_err(encode_image(frame, "webp"), FfmpegError::NoCodec, "webp")
+  }
+  expect_err(encode_image(frame, "tiff"), FfmpegError::BadArg, "tiff")
+  expect_err(encode_image(frame, "png", quality=0), FfmpegError::BadArg, "quality")
+
+  let video = Some(VideoConfig::{ ..video_config(W, H, 10), bit_rate: 1000000L })
+  for format in ["gif", "matroska"] {
+    let w = ok_or_panic(Writer::open_memory(WriterConfig::{ ..writer_config(), video, format }), format)
+    for _ in 0..<3 {
+      ok_or_panic(w.write_video(rgba), "write")
+    }
+    let data = ok_or_panic(w.finish_bytes(), "finish")
+    expect(w.finish_bytes().is_err(), "only once")
+    ok_or_panic(w.close(), "close")
+    let r = ok_or_panic(Reader::open_bytes(data, read_options()), "open")
+    let mut n = 0
+    while ok_or_panic(r.read_frame(), "read").is_some() {
+      n = n + 1
+    }
+    let _ = r.close()
+    expect(n == 3, format + ": three pictures")
+  }
+  expect_err(Writer::open_memory(WriterConfig::{ ..writer_config(), video }), FfmpegError::BadArg, "no format")
+}

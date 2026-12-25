@@ -1086,6 +1086,184 @@ static void test_filter_notes(void) {
     EQ(pion_ffmpeg_filter_notes(f, &out), PION_FFMPEG_E_BAD_HANDLE);
 }
 
+// The only picture of a file in memory, which has to be of that size. Free it with pion_ffmpeg_free.
+static uint8_t *picture_in(const uint8_t *data, int64_t len, int w, int h) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1}, info[9];
+    uint8_t *out = NULL, *more = NULL;
+    int64_t r = pion_ffmpeg_reader_open_bytes(data, len, cfg);
+    CHECK(r > 0);
+    EQ(pion_ffmpeg_reader_next(r, &out, info), (int64_t)w * h * 4);
+    CHECK(info[3] == w && info[4] == h);
+    EQ(pion_ffmpeg_reader_next(r, &more, info), 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    return out;
+}
+
+// How far two pictures are apart on average, in hundredths of a step, colours only.
+static int64_t apart(const uint8_t *a, const uint8_t *b, int64_t len) {
+    int64_t sum = 0;
+    for (int64_t i = 0; i < len; i++) {
+        sum += i % 4 == 3 ? 0 : abs(a[i] - b[i]);
+    }
+    return sum * 100 / (len / 4 * 3);
+}
+
+// Soft ramps of all colours, with `turn` in one of them.
+static void ramps(uint8_t *p, int w, int h, int turn) {
+    for (int i = 0; i < w * h; i++, p += 4) {
+        p[0] = (uint8_t)(i % w * 255 / (w - 1));
+        p[1] = (uint8_t)(i / w * 255 / (h - 1));
+        p[2] = (uint8_t)turn;
+        p[3] = 255;
+    }
+}
+
+#define ENCODE(p, w, h, f, q, out) pion_ffmpeg_encode_image(p, (int64_t)(w) * (h) * 4, w, h, f, (int64_t)strlen(f), q, out)
+
+static void test_images(void) {
+    enum { IW = 65, IH = 723 }; // odd, and high enough for the matrix of HD, which these formats do not know
+    static uint8_t rgba[IW * IH * 4];
+    uint8_t *file = NULL, *back = NULL;
+    ramps(rgba, IW, IH, 40);
+    if (pion_ffmpeg_has_codec("mjpeg", 5, 1) == 1) {
+        int64_t fine = ENCODE(rgba, IW, IH, "jpeg", 90, &file);
+        CHECK(fine > 4 && file[0] == 0xFF && file[1] == 0xD8 && file[fine - 2] == 0xFF && file[fine - 1] == 0xD9);
+        back = picture_in(file, fine, IW, IH);
+        CHECK(apart(rgba, back, (int64_t)sizeof(rgba)) < 200);
+        pion_ffmpeg_free(back);
+        pion_ffmpeg_free(file);
+        int64_t rough = ENCODE(rgba, IW, IH, "jpeg", 20, &file);
+        CHECK(rough > 0 && rough < fine);
+        pion_ffmpeg_free(file);
+    }
+    for (int i = 0; i < IW * IH; i++) {
+        rgba[i * 4 + 3] = (uint8_t)(i % 256);
+    }
+    static const char *const KINDS[][2] = {{"png", "png"}, {"webp", "libwebp"}};
+    for (int k = 0; k < 2; k++) {
+        const char *format = KINDS[k][0], *encoder = KINDS[k][1];
+        int64_t n = ENCODE(rgba, IW, IH, format, 90, &file);
+        if (pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1) != 1) {
+            EQ(n, PION_FFMPEG_E_NO_CODEC);
+            printf("skipped: %s, no encoder\n", format);
+            continue;
+        }
+        CHECK(n > 0);
+        back = picture_in(file, n, IW, IH);
+        if (k == 0) {
+            CHECK(memcmp(rgba, back, sizeof(rgba)) == 0);
+        }
+        for (int i = 3; i < (int)sizeof(rgba); i += 4) {
+            EQ(back[i], rgba[i]);
+        }
+        pion_ffmpeg_free(back);
+        pion_ffmpeg_free(file);
+    }
+    EQ(ENCODE(rgba, IW, IH, "gif", 90, &file), PION_FFMPEG_E_BAD_ARG);
+    EQ(ENCODE(rgba, IW, IH, "png", 0, &file), PION_FFMPEG_E_BAD_ARG);
+    EQ(ENCODE(rgba, IW, IH, "png", 101, &file), PION_FFMPEG_E_BAD_ARG);
+    EQ(ENCODE(rgba, 0, IH, "png", 90, &file), PION_FFMPEG_E_BAD_ARG);
+    EQ(ENCODE(NULL, IW, IH, "png", 90, &file), PION_FFMPEG_E_BAD_ARG);
+    EQ(ENCODE(rgba, IW, IH, "png", 90, NULL), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_encode_image(rgba, 8, IW, IH, "png", 3, 90, &file), PION_FFMPEG_E_BAD_ARG);
+    EQ(ENCODE(rgba, 1 << 20, 1 << 20, "png", 90, &file), PION_FFMPEG_E_LIMIT);
+    CHECK(file == NULL);
+}
+
+// Pictures whose colours have nothing in common: with the same 256 for all they would be far off.
+static void test_gif(void) {
+    static uint8_t rgba[W * H * 4];
+    const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 0, 1};
+    uint8_t *file = NULL, *out = NULL;
+    int64_t info[9];
+    if (pion_ffmpeg_has_codec("gif", 3, 1) != 1) {
+        printf("skipped: GIF, no encoder\n");
+        return;
+    }
+    int64_t w = pion_ffmpeg_writer_open(NULL, 0, NAMES("gif\0\0\0\0"), cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
+    CHECK(w > 0);
+    for (int i = 0; i < 6; i++) {
+        ramps(rgba, W, H, i * 51);
+        memset(rgba, 0, 4); // a corner to see through
+        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    int64_t n = pion_ffmpeg_writer_take(w, &file);
+    CHECK(n > 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+    int64_t r = pion_ffmpeg_reader_open_bytes(file, n, rcfg);
+    CHECK(r > 0);
+    for (int i = 0; i < 6; i++) {
+        ramps(rgba, W, H, i * 51);
+        EQ(pion_ffmpeg_reader_next(r, &out, info), (int64_t)sizeof(rgba));
+        EQ(info[1], i * 40000);
+        EQ(out[3], 0);
+        EQ(out[7], 255);
+        int64_t off = apart(rgba + 4, out + 4, (int64_t)sizeof(rgba) - 4);
+        if (off >= 800) {
+            EQ(off, 0);
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(pion_ffmpeg_reader_next(r, &out, info), 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    pion_ffmpeg_free(file);
+}
+
+// What is written into memory is what a file would hold.
+static void test_memory(void) {
+    static uint8_t rgba[W * H * 4];
+    static const int64_t none[2] = {0};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 500000, 1};
+    char path[512];
+    uint8_t *data = NULL;
+    int64_t w[2];
+    static const char *const FORMATS[][2] = {{"mp4", "mpeg4"}, {"flv", "flv"}}; // FLV fills in its header at the end
+    for (int f = 0; f < 2; f++) {
+        char names[64];
+        int64_t names_len = snprintf(names, sizeof(names), "%s%c%c%s%c%c", FORMATS[f][0], 0, 0, FORMATS[f][1], 0, 0) + 1;
+        if (pion_ffmpeg_has_codec(FORMATS[f][1], (int64_t)strlen(FORMATS[f][1]), 1) != 1) {
+            printf("skipped: %s in memory, no encoder\n", FORMATS[f][0]);
+            continue;
+        }
+        w[0] = writer(at(path, "same.bin"), names, names_len, cfg);
+        w[1] = pion_ffmpeg_writer_open(NULL, 0, names, names_len, cfg, NULL, 0, none, NULL, 0);
+        for (int k = 0; k < 2; k++) {
+            CHECK(w[k] > 0);
+            for (int i = 0; i < 10; i++) {
+                paint(rgba, i);
+                EQ(pion_ffmpeg_writer_video(w[k], rgba, sizeof(rgba), -1), 1);
+            }
+            EQ(pion_ffmpeg_writer_take(w[k], &data), PION_FFMPEG_E_STATE);
+            EQ(pion_ffmpeg_writer_finish(w[k]), 0);
+        }
+        EQ(pion_ffmpeg_writer_take(w[0], &data), PION_FFMPEG_E_STATE); // that one is a file
+        EQ(pion_ffmpeg_writer_close(w[0]), 0);
+        int64_t len = 0, n = pion_ffmpeg_writer_take(w[1], &data);
+        uint8_t *file = slurp(path, &len);
+        EQ(n, len);
+        CHECK(memcmp(data, file, (size_t)len) == 0);
+        free(file);
+        pion_ffmpeg_free(data);
+        EQ(pion_ffmpeg_writer_take(w[1], &data), PION_FFMPEG_E_STATE); // once
+        EQ(pion_ffmpeg_writer_take(w[1], NULL), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_writer_close(w[1]), 0);
+        EQ(pion_ffmpeg_writer_take(w[1], &data), PION_FFMPEG_E_BAD_HANDLE);
+        CHECK(unlink(path) == 0);
+    }
+
+    // Given up before the end, and what cannot be written there.
+    w[0] = pion_ffmpeg_writer_open(NULL, 0, NAMES("mp4\0\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0);
+    CHECK(w[0] > 0);
+    EQ(pion_ffmpeg_writer_close(w[0]), 0);
+    EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("\0\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("null\0\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+    cfg[PION_FFMPEG_WCFG_INDEX_FIRST] = 1;
+    EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("mp4\0\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+    unlink(path);
+}
+
 static void test_filter(void) {
     static uint8_t rgba[W * H * 4];
     static const int64_t two[] = {2, 1, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0,
@@ -4992,6 +5170,9 @@ int main(void) {
     test_times();
     test_far_times();
     test_race();
+    test_images();
+    test_gif();
+    test_memory();
     test_filter();
     test_filter_notes();
     test_transcode();

@@ -192,7 +192,7 @@ libs_for() {
     sqlite) echo "-lsqlite3 -lpthread" ;;
     opus) echo "-lm -lpthread" ;;
     zstd) echo "$ZSTD_FLAGS -lpthread" ;;
-    ffmpeg) echo "$FFMPEG_FLAGS -lm -lpthread" ;;
+    ffmpeg) echo "$FFMPEG_FLAGS -lm -lpthread$(on_darwin "" " -ldl")" ;;
     keyring) echo "$(on_darwin "-framework Security -framework CoreFoundation" -ldl) -lpthread" ;;
     fs_ops) echo "$(on_darwin "-framework CoreServices -framework CoreFoundation" "") -lpthread" ;;
     netwatch) echo "$(on_darwin -lresolv "") -lpthread" ;;
@@ -302,6 +302,16 @@ sqlite_link() {
       return 0 ;;
   esac
   $CC "$@" $extra -o "$bin" && release_slot && "$bin"
+}
+# }}}
+
+# {{{ ffmpeg
+# The bridge with libraries of another major version than its headers.
+ffmpeg_versions() {
+  # shellcheck disable=SC2046 # word-split flag lists on purpose
+  $CC -std=c11 -O2 -Wall -Wextra -Werror "$ROOT/packages/ffmpeg/native/pion_ffmpeg.c" \
+    "$ROOT/packages/ffmpeg/native/pion_ffmpeg_version_test.c" $(libs_for ffmpeg) -o "$WORK/ffmpeg_versions" &&
+    release_slot && "$WORK/ffmpeg_versions"
 }
 # }}}
 
@@ -763,6 +773,11 @@ if [ "$OS" = Darwin ] && has gpu; then
   variants gpu_tests
 fi
 # }}}
+# {{{ ffmpeg
+if has ffmpeg; then
+  submit ffmpeg piece "$WORK/ffmpeg_versions.o2" ffmpeg_versions
+fi
+# }}}
 for pkg in $PKGS; do
   case "$pkg" in
     udp|sqlite|opus|gpu) continue ;;
@@ -791,6 +806,11 @@ fi
 # {{{ opus
 if has opus; then
   summarize "$opus" "opus link-modes" "embedded (o2) + external (host copy${OPUS_SYS:+, system}) + conflict refused"
+fi
+# }}}
+# {{{ ffmpeg
+if has ffmpeg; then
+  summarize "$WORK/ffmpeg_versions" "ffmpeg versions" "libraries of another major version refused"
 fi
 # }}}
 if [ -n "${ios_count:-}" ]; then

@@ -281,6 +281,8 @@ test "refusals" {
   expect(has_encoder("mpeg4") && has_decoder("aac") && !has_encoder("no_such"), "codecs by name")
   expect(version().length() > 0 && license().contains("GPL"), "version and licence")
   expect(FfmpegError::Other(-5).message().length() > 0, "FFmpeg's own messages")
+  let versions = FfmpegError::Other(LIBRARY_VERSION).message()
+  expect(versions == "an FFmpeg library of another major version than its headers", "LIBRARY_VERSION: " + versions)
 }
 
 // ---------------------------------------------------------------------------------------------

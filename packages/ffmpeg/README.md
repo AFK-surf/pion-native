@@ -108,7 +108,8 @@ let look = ffmpeg::Filter::open(
 - **Writer**: any container and encoder this FFmpeg build has (`has_encoder`). Without an encoder name the container's usual one is used, which depends on the build. `write_video` places a picture one frame after the last, `write_video_at` at the frame nearest to a time.
 - **Filter**: a graph in FFmpeg's own [filter language](https://ffmpeg.org/ffmpeg-filters.html), with up to 64 inputs of RGBA pictures or PCM16 samples and one output of either. Times go in and come out in microseconds, so `setpts`, `atempo`, `fps` and `trim` do to them what they say. Which filters there are depends on the build: `eq` and `boxblur`, for two, only in GPL ones, `drawtext` only with FreeType, `subtitles` and `ass` only with libass (`NoFilter`).
 - **Colours of ASS scripts**: from FFmpeg 8 on, `subtitles` and `ass` give the text of a script without `YCbCr Matrix: None` in its `[Script Info]` the colours of limited range, on RGBA pictures too: white comes out as 235, black as 16. Put `format=yuv444p,` in front of the filter, or that line into the script. SRT files are not affected.
-- **Not there**: network input, hardware frames, and decoding or encoding subtitle streams (they can be copied).
+- **Hardware encoders**: `h264_videotoolbox`, `h264_mf` and the like take pictures as any encoder does. One that only takes pictures in the device's memory (`h264_vaapi`) gets them copied there, on the system's default device; without such a device `Writer::create` fails. Encoding through VAAPI has not been tried on a real device yet.
+- **Not there**: network input, decoding in hardware, and decoding or encoding subtitle streams (they can be copied).
 
 ### Copying without encoding (`Remuxer`, `remux`)
 
@@ -161,6 +162,6 @@ FFmpeg 5.1 or later, as shared libraries of the system:
 | macOS | `brew install ffmpeg` |
 | Windows | `pacman -S mingw-w64-ucrt-x86_64-ffmpeg` in MSYS2, with the UCRT64 GCC that Pion links with; its `ucrt64/bin` on `PATH` to run |
 
-There is no iOS or Android target yet: neither system has these libraries.
+iOS and Android have no such libraries. A program for them, or one that should not ask its users to install anything, ships its own: [`bundled/`](bundled/README.md) builds FFmpeg under the LGPL for that, and says what the program has to add to its `pion.toml` and do for the licence. The system's directories are searched last, so the program's own copy wins. Should another dependency bring in an FFmpeg of another major version all the same, every open fails with `Other(ffmpeg::LIBRARY_VERSION)`, whose `message` names the library and both versions.
 
-This package is MIT and contains no FFmpeg code. FFmpeg itself is LGPL 2.1 or later, and GPL when built with parts such as `libx264`, as Debian's and Homebrew's are. A program shipped together with it has to keep that licence; `license()` returns the one of the copy in use. The program does not start where the libraries are missing.
+This package is MIT and contains no FFmpeg code. FFmpeg itself is LGPL 2.1 or later, as the builds of `bundled/` are, and GPL when built with parts such as `libx264`, as Debian's and Homebrew's are. A program shipped together with it has to keep that licence; `license()` returns the one of the copy in use. The program does not start where the libraries are missing.

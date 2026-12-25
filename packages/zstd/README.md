@@ -7,7 +7,7 @@ only):
 | Target | Link | Install |
 | --- | --- | --- |
 | Linux | `zstd`, `pthread` | `apt install libzstd-dev` / `dnf install libzstd-devel` / `apk add zstd-dev` |
-| macOS | `zstd`, Homebrew `/opt/homebrew` and `/usr/local` include / library paths | `brew install zstd` |
+| macOS | `zstd`, Homebrew `/opt/homebrew` and `/usr/local` include / library paths, searched last | `brew install zstd` |
 | iOS | `zstd` | a `libzstd` built for the SDK on the library path |
 | Windows | `zstd` | `vcpkg install zstd` (or any `zstd.lib` on the include / library paths) |
 

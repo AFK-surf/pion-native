@@ -2693,6 +2693,68 @@ test('sound is read right with more than 2 GiB in use', async () => {
   assert.deepEqual(many, few);
 });
 
+test('a stretch of the sound comes with 16000 samples a second, each in its place', async () => {
+  await ffmpeg('-i', join(dir, 'beeps.wav'), '-t', '10', '-c:a', 'aac', join(dir, 'beeps.m4a'));
+  await ffmpeg('-i', join(dir, 'red.mp4'), '-itsoffset', '1', '-i', join(dir, 'tone.wav'), '-t', '3', '-c:v', 'copy', '-c:a', 'aac', join(dir, 'late-sound.mp4'));
+  await ffmpeg('-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*200*t)|0.2*sin(2*PI*200*t):s=44100:d=2', join(dir, 'two.wav'));
+  const r = await page.run(async () => {
+    /** Where the sound begins and ends, in seconds, by what is louder than a tenth. */
+    const heard = (all) => {
+      const out = [];
+      let last = -Infinity;
+      all.forEach((v, i) => {
+        if (Math.abs(v) < 0.1) return;
+        if (i - last > 800) out.push([i / 16_000, 0]);
+        out.at(-1)[1] = (last = i) / 16_000;
+      });
+      return out;
+    };
+    const loudest = (all) => all.reduce((most, v) => Math.max(most, Math.abs(v)), 0);
+    const of = async (name, options) => {
+      const media = await load(name);
+      const all = await media.samples(options);
+      const out = { count: all.length, heard: heard(all), loudest: loudest(all) };
+      await media.close();
+      return out;
+    };
+    const beeps = await load('beeps.wav');
+    const stop = new AbortController();
+    const stopped = why(() => beeps.samples({ signal: stop.signal }));
+    stop.abort();
+    return {
+      beeps: await of('beeps.wav', { startUs: 3.1e6, endUs: 4.6e6 }), aac: await of('beeps.m4a', { startUs: 3.1e6, endUs: 4.6e6 }), hole: await of('hole.mkv'),
+      late: await of('late-sound.mp4', { endUs: 2.5e6 }), short: await of('short-sound.mp4'), after: await of('short-sound.mp4', { startUs: 3e6, endUs: 4e6 }), two: await of('two.wav'),
+      why: [
+        await stopped, await why(() => beeps.samples({ startUs: 5e6, endUs: 5e6 })), await why(() => beeps.samples({ startUs: -1 })), await why(() => beeps.samples({ startUs: NaN })),
+        await why(async () => (await load('silent.mp4')).samples()), await why(() => beeps.samples({ startUs: 19e6, endUs: 99e6 })),
+      ],
+    };
+  });
+  const near = (found, wanted, off, what) => {
+    assert.equal(found.length, wanted.length, `${what}: ${JSON.stringify(found)}`);
+    wanted.flat().forEach((at, i) => assert.ok(Math.abs(found.flat()[i] - at) < off, `${what}: ${JSON.stringify(found)}`));
+  };
+  const three = [[0.15, 0.2], [0.65, 0.7], [1.15, 1.2]];
+  near(r.beeps.heard, three, 0.001, 'beeps');
+  near(r.aac.heard, three, 0.003, 'aac');
+  near(r.hole.heard, [[0, 1], [5, 6]], 0.03, 'hole');
+  near(r.late.heard, [[1, 2.5]], 0.03, 'late');
+  assert.deepEqual([r.beeps.count, r.short.count >= 95_900, r.after.count, r.after.loudest], [24_000, true, 16_000, 0]);
+  assert.ok(Math.abs(r.two.loudest - 0.3) < 0.01, `both channels: ${r.two.loudest}`);
+  assert.deepEqual(r.why, ['cancelled', 'bad-edit', 'bad-edit', 'bad-edit', 'no-sound', 'none']);
+});
+
+test('the sound of a file that breaks off is what is there of it', async () => {
+  const part = await cutTo('lossless.mkv', 0.6);
+  const r = await page.run(async (name) => {
+    const media = await load(name);
+    const out = { begin: await media.samples({ endUs: 2e6 }).then((all) => all.length, (error) => error.reason), all: await why(() => media.samples()), again: (await media.samples({ endUs: 1e6 })).length };
+    await media.close();
+    return out;
+  }, part);
+  assert.deepEqual(r, { begin: 32_000, all: 'incomplete', again: 16_000 });
+});
+
 test('a file without sound has no peaks, and one of an unknown codec no decoder', async () => {
   const file = await readFile(join(dir, 'mpeg4.mp4'));
   const at = file.indexOf('mp4v');
@@ -4219,7 +4281,7 @@ test('joined files can be added to, give small pictures, and say which one an er
     const out = {};
     out.refused = [
       await why(() => engine.join({})), await why(() => reel.add(4, c)), await why(() => reel.add(5, sound)), await why(() => reel.add(5, {})), await why(() => reel.add(5, reel)),
-      await why(() => reel.lengthUs({ parts: [{ file: 9, startUs: 0, endUs: 1e6 }] })), await why(() => reel.peaks(10)),
+      await why(() => reel.lengthUs({ parts: [{ file: 9, startUs: 0, endUs: 1e6 }] })), await why(() => reel.peaks(10)), await why(() => reel.samples()),
     ];
     reel.add(9, c);
     // Without a canvas it is that of the first part.
@@ -4245,7 +4307,7 @@ test('joined files can be added to, give small pictures, and say which one an er
     engine.close();
     return out;
   }, names);
-  assert.deepEqual(r.refused, [['bad-edit', null], ['bad-edit', 4], ['no-picture', 5], ['bad-edit', 5], ['bad-edit', 5], ['bad-edit', null], ['failed', null]]);
+  assert.deepEqual(r.refused, [['bad-edit', null], ['bad-edit', 4], ['no-picture', 5], ['bad-edit', 5], ['bad-edit', 5], ['bad-edit', null], ['failed', null], ['failed', null]]);
   assert.deepEqual(r.size, [[360, 640, 60, 2 * S], [640, 360, 25, r.size[1][3]]]);
   assert.deepEqual(r.small, [[0, 160, 90], [1, 160, 90], [2, 160, 90]]);
   assert.deepEqual(r.closed, Array(3).fill(['closed', 4]));

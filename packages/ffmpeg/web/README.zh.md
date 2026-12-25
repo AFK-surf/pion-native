@@ -37,10 +37,11 @@ const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, sig
 | `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState })` | 一个 `Playback`，见下文；它会结束上一个 |
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | 对每个时间调用一次 `onPicture({ index, atUs, bitmap })`；如果要由 FFmpeg 解码，给的是那个时间之前的关键帧 |
 | `media.peaks(count, { onProgress, signal })` | 一个 `Float32Array`：把文件分成若干段，每段最响的值，0 到 1；没有声音就报 `no-sound` |
+| `media.samples({ startUs, endUs, signal })` | 一个 `Float32Array`：文件里这一段的声音，最多十分钟，格式是语音识别要的：单声道、每秒 16000 个采样，没有声音的地方是静音；整个文件没有声音就报 `no-sound`，文件在这一段里断掉就报 `incomplete` |
 | `media.lengthUs(edit)` | 剪辑后的视频有多长 |
 | `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`、`height`、`lengthUs`、`bytes`（估计值）、`decodedBy` 和 `encodedBy`（`browser` 或 `ffmpeg`）、`roomBytes`、`copy`（`{ possible: true, bytes, encodedUs }`，其中 `encodedUs` 是非关键帧剪口附近需要重编的成片时间线微秒数，画面全部原样复制时为 0；或 `{ possible: false, because, at? }`） |
 | `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`、`bytes`、`lengthUs`、`width`、`height`、`ms`、`copied`、`encodedUs`、`decodedBy`、`encodedBy`、`storedIn`、`fellBack`（复制或浏览器的编解码器在哪一步失败、因此换了别的办法；没有就是 null）、`release()`；同一时间只能导出一个。`copy` 默认是 `'auto'`：原样复制没有改动的画面，非关键帧 H.264 剪切点仅重编边界 GOP 桥接，并在没有 `sounds`、没有 `overlays`、没有大于 1 的 `volume` 时对 AAC-LC 声音只重编剪切处（截断输入与损坏的 NAL 长度会回退到重编，而 NAL 长度完好的包内负载损坏仅在重编时检出）；`'never'` 则一律重新编码，用在 `plan` 里还可以免去为此读文件 |
-| `engine.join({ 1: media, 2: another })` | 把几个文件当成一个用，media 的调用除了 `peaks` 都有；见下文 |
+| `engine.join({ 1: media, 2: another })` | 把几个文件当成一个用，media 的调用除了 `peaks` 和 `samples` 都有；见下文 |
 | `media.close()`、`engine.close()` | 之后再用就会抛出 `closed` |
 
 **播放**：每张画面到该显示的时候，会交给 `onPicture(picture, atUs, { width, height })`。画面是 `ImageBitmap` 或 `VideoFrame`，用完**必须调用它的 `close()`**，否则存放画面的内存很快就会用光。两种都能画到 canvas 上。声音由引擎播放，画面跟着声音的时钟走。来不及做出画面时，声音继续，跳过一些画面，但大约每半秒仍会有一张（如果由 FFmpeg 解码，而且光解码就太慢，那就是每个关键帧一张）；结尾的最后一张会等，最多等两秒。这时画面可能会晚：一台处理起来要花视频时长九倍时间的设备，会晚 0.2 到 0.3 秒左右。

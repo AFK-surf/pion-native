@@ -4000,8 +4000,9 @@ static int32_t set_container(AVFormatContext *fmt, const char *options, int inde
         }
         st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? PION_FFMPEG_E_BAD_OPTION : 0;
     }
-    if (st == 0 && in_memory && is_mp4(fmt->oformat) && av_opt_flag_is_set(fmt->priv_data, "movflags", "faststart")) {
-        st = PION_FFMPEG_E_BAD_ARG; // it reads the file again to move the index
+    if (st == 0 && in_memory && is_mov(fmt->oformat) && strcmp(fmt->oformat->name, "ismv") != 0 &&
+        av_opt_flag_is_set(fmt->priv_data, "movflags", "faststart")) {
+        st = PION_FFMPEG_E_BAD_ARG; // it reads the file again to move the index; ISMV has none and ignores the flag
     }
     av_dict_free(&dict);
     return st;

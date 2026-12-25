@@ -1,15 +1,18 @@
 #!/bin/sh
 # Builds the FFmpeg libraries this package can bring along: shared, LGPL 2.1 or later, no network,
 # devices or programs.
-#   sh build.sh <target> <full|slim> <out-dir>
+#   sh build.sh <target> <full|slim|full-text|slim-text> <out-dir>
+# `-text`: also draws text and subtitles (`drawtext`, `subtitles`, `ass`), with FreeType and libass.
 # Targets: linux-x86_64, linux-arm64, windows-x86_64 (in the container of Containerfile), macos-arm64,
 # macos-x86_64, ios-arm64, ios-simulator-arm64 (on a Mac), android-arm64 (ANDROID_NDK: an NDK r27 or
 # later). Sources are pinned by SHA-256 in sources.tsv.
 # FFMPEG_SOURCES: a directory that keeps the downloaded archives. JOBS: parallel compiles.
 set -eu
 umask 022
-TARGET=${1:?target} FLAVOR=${2:?full or slim} OUT=${3:?output directory}
-case "$FLAVOR" in full|slim) ;; *) echo "full or slim, not $FLAVOR" >&2; exit 2 ;; esac
+TARGET=${1:?target} NAME=${2:?full or slim, with -text or without} OUT=${3:?output directory}
+FLAVOR=${NAME%-text} TEXT=""
+[ "$FLAVOR" = "$NAME" ] || TEXT=yes
+case "$FLAVOR" in full|slim) ;; *) echo "full, slim, full-text or slim-text, not $NAME" >&2; exit 2 ;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -108,9 +111,9 @@ step() { # name command...: quiet unless it fails
   if [ "$rc" -ne 0 ]; then tail -40 "$WORK/$name.log" >&2; echo "FAIL $name" >&2; exit 1; fi
   echo "done $name"
 }
-pc() { # name version libs [private libs]
-  printf 'Name: %s\nDescription: %s\nVersion: %s\nCflags: -I%s/include\nLibs: -L%s/lib %s\n' \
-    "$1" "$1" "$2" "$D" "$D" "$3" >"$D/lib/pkgconfig/$1.pc"
+pc() { # name version libs [flags]
+  printf 'Name: %s\nDescription: %s\nVersion: %s\nCflags: -I%s/include %s\nLibs: -L%s/lib %s\n' \
+    "$1" "$1" "$2" "$D" "${4:-}" "$D" "$3" >"$D/lib/pkgconfig/$1.pc"
 }
 
 build_zlib() {
@@ -164,6 +167,68 @@ build_libvpx() {
   sed "s,^prefix=.*,prefix=$D," "$D/lib/pkgconfig/vpx.pc" >"$WORK/vpx.pc"
   cp "$WORK/vpx.pc" "$D/lib/pkgconfig/vpx.pc"
 }
+# FreeType, HarfBuzz, FriBidi and libunibreak are a few files each: compiled here, as zlib is, since their own
+# build systems need newer tools than the container has or look at the machine they run on.
+build_freetype() {
+  s=$(source_of freetype); cd "$s"
+  mkdir obj
+  # TrueType and OpenType fonts, .woff too; none of the old formats. Without PNG there is no colour emoji.
+  for m in "Module_Class, autofit_module" "Driver_ClassRec, tt_driver" "Driver_ClassRec, cff_driver" \
+    "Module_Class, psaux_module" "Module_Class, psnames_module" "Module_Class, pshinter_module" "Module_Class, sfnt_module" \
+    "Renderer_Class, ft_smooth_renderer" "Renderer_Class, ft_raster1_renderer"; do
+    echo "FT_USE_MODULE( FT_$m""_class )"
+  done >obj/modules.h
+  for f in base/ftbase base/ftinit base/ftsystem base/ftdebug base/ftbbox base/ftbitmap base/ftglyph base/ftmm base/ftstroke \
+    base/ftsynth base/fttype1 autofit/autofit truetype/truetype cff/cff psaux/psaux psnames/psnames pshinter/pshinter \
+    sfnt/sfnt smooth/smooth raster/raster gzip/ftgzip; do
+    $CC $CFLAGS -DFT2_BUILD_LIBRARY -DFT_CONFIG_OPTION_SYSTEM_ZLIB -DFT_CONFIG_MODULES_H='"modules.h"' \
+      -Iobj -Iinclude -I"$D/include" -c "src/$f.c" -o "obj/$(basename "$f").o"
+  done
+  "$AR" rcs "$D/lib/libfreetype.a" obj/*.o
+  cp -R include/ft2build.h include/freetype "$D/include/"
+  pc freetype2 26.7.20 "-lfreetype -lz"
+}
+build_harfbuzz() {
+  s=$(source_of harfbuzz); cd "$s"
+  threads=-DHAVE_PTHREAD
+  [ "$OS" != windows ] || threads=""
+  # No C++ runtime: the libraries here need none.
+  $CXX $CFLAGS -std=c++11 -fno-exceptions -fno-rtti -fno-threadsafe-statics -DHAVE_FREETYPE $threads -I"$D/include" -Isrc \
+    -c src/harfbuzz.cc -o harfbuzz.o
+  "$AR" rcs "$D/lib/libharfbuzz.a" harfbuzz.o
+  cp src/hb.h src/hb-*.h "$D/include/"
+  pc harfbuzz 15.2.0 "-lharfbuzz -lfreetype -lz -lm"
+}
+build_fribidi() {
+  s=$(source_of fribidi); cd "$s/lib"
+  sed -e 's/@PACKAGE@/fribidi/' -e 's/@PACKAGE_NAME@/GNU FriBidi/' -e 's/@PACKAGE_BUGREPORT@//' -e 's/@FRIBIDI_VERSION@/1.0.18/' \
+    -e 's/@FRIBIDI_MAJOR_VERSION@/1/' -e 's/@FRIBIDI_MINOR_VERSION@/0/' -e 's/@FRIBIDI_MICRO_VERSION@/18/' \
+    -e 's/@FRIBIDI_INTERFACE_VERSION@/4/' -e 's/@SIZEOF_INT@/4/' -e 's/^@FRIBIDI_MSVC.*//' fribidi-config.h.in >fribidi-config.h
+  for f in *.c; do
+    $CC $CFLAGS -DHAVE_STDLIB_H -DHAVE_STRING_H -DHAVE_STRINGIZE -DFRIBIDI_LIB_STATIC -I. -c "$f" -o "${f%.c}.o"
+  done
+  "$AR" rcs "$D/lib/libfribidi.a" *.o
+  cp fribidi*.h "$D/include/"
+  pc fribidi 1.0.18 -lfribidi -DFRIBIDI_LIB_STATIC
+}
+build_libunibreak() { # where a line may end in Chinese or Japanese, which have no spaces
+  s=$(source_of libunibreak); cd "$s/src"
+  for f in unibreakbase unibreakdef linebreak linebreakdata linebreakdef eastasianwidthdef emojidef graphemebreak wordbreak; do
+    $CC $CFLAGS -c "$f.c" -o "$f.o"
+  done
+  "$AR" rcs "$D/lib/libunibreak.a" *.o
+  cp unibreakbase.h unibreakdef.h linebreak.h linebreakdef.h graphemebreak.h wordbreak.h "$D/include/"
+  pc libunibreak 8.0.1 -lunibreak
+}
+build_libass() {
+  s=$(source_of libass); mkdir -p "$WORK/libass"; cd "$WORK/libass"
+  # Fonts come from the system on Windows and Apple's; elsewhere from the folder the program names.
+  # Text is UTF-8 when it gets here, so nothing needs iconv, which on Apple's systems is a library of its own.
+  ac_cv_header_iconv_h=no "$s/configure" --host="$HOST" --prefix="$D" --disable-shared --enable-static --with-pic --disable-fontconfig \
+    --disable-require-system-font-provider --enable-libunibreak PKG_CONFIG="pkg-config --static"
+  make -j"$JOBS" install
+}
+build_text() { for d in freetype harfbuzz fribidi libunibreak libass; do "build_$d"; done; }
 build_vaapi() {
   s=$(source_of libva)
   mkdir -p "$D/include/va"
@@ -219,6 +284,10 @@ configure_ffmpeg() {
     for x in $SLIM_DEMUXERS; do set -- "$@" --enable-demuxer="$x"; done
     for x in $SLIM_FILTERS; do set -- "$@" --enable-filter="$x"; done
   fi
+  if [ -n "$TEXT" ]; then
+    set -- "$@" --enable-libfreetype --enable-libharfbuzz --enable-libfribidi --enable-libass
+    [ "$FLAVOR" = full ] || set -- "$@" --enable-filter=drawtext --enable-filter=subtitles --enable-filter=ass
+  fi
   env -u CFLAGS -u LDFLAGS ../src/ffmpeg/configure "$@"
   grep -q '^#define FFMPEG_LICENSE "LGPL version 2.1 or later"$' config.h || { echo "not LGPL 2.1+" >&2; return 1; }
 }
@@ -234,12 +303,13 @@ pids=""
 deps=dav1d
 [ "$FLAVOR" = slim ] || deps="$deps opus lame libvpx"
 [ "$OS" != linux ] || deps="$deps vaapi openh264"
+[ -z "$TEXT" ] || deps="$deps text"
 for d in $deps; do (step "$d" "build_$d") & pids="$pids $!"; done
 for p in $pids; do wait "$p"; done
 step configure configure_ffmpeg
 step ffmpeg build_ffmpeg
 
-P="$OUT/pkg/ffmpeg-$TARGET-$FLAVOR"
+P="$OUT/pkg/ffmpeg-$TARGET-$NAME"
 mkdir -p "$P/lib" "$P/licenses"
 cp -R "$WORK/stage/ffmpeg/include" "$P/include"
 # One file per library, under the name programs load it by, and the plain name for the linker.
@@ -301,7 +371,7 @@ needs() {
   esac
 }
 case "$OS" in
-  windows) have='(kernel32|msvcrt|ole32|user32|bcrypt|(av|sw)[a-z]*-[0-9]+)\.dll' ;;
+  windows) have='(kernel32|msvcrt|ole32|user32|gdi32|bcrypt|(av|sw)[a-z]*-[0-9]+)\.dll' ;;
   macos|ios*) have='/usr/lib/libSystem\.B\.dylib|/System/Library/Frameworks/[A-Za-z]+\.framework/.*|@rpath/lib(av|sw)[a-z]*\.[a-z0-9/.]*' ;;
   android) have='lib(c|m|dl|android|mediandk|(av|sw)[a-z]*)\.so' ;;
   linux) have='lib(c|m|dl|pthread)\.so\.6|lib(dl|pthread)\.so\.[02]|ld-linux-[a-z0-9-]+\.so\.[12]|lib(av|sw)[a-z]*\.so\.[0-9]+' ;;
@@ -319,6 +389,25 @@ if [ "$FLAVOR" = full ]; then
   cp "$S/lame/COPYING" "$P/licenses/lame-LGPL.txt"
   cat "$S/libvpx/LICENSE" "$S/libvpx/PATENTS" >"$P/licenses/libvpx.txt"
 fi
+if [ -n "$TEXT" ]; then
+  # Some files among them have a notice of their own, which has to go along: what stands before their first directive.
+  with_notices() { # library, its licence, files
+    l=$1; shift; cat "$S/$l/$1"; shift
+    for f in "$@"; do
+      printf '\n---- %s ----\n\n' "$f"
+      sed '/^[#%]/,$d' "$S/$l/$f" >"$WORK/notice"
+      grep -q "Copyright" "$WORK/notice" || { echo "FAIL: no notice in $l/$f" >&2; exit 1; }
+      cat "$WORK/notice"
+    done
+  }
+  with_notices libass COPYING libass/ass_strtod.c libass/x86/x86inc.asm libass/aarch64/asm.S >"$P/licenses/libass.txt"
+  with_notices freetype LICENSE.TXT src/base/fthash.c src/autofit/ft-hb-ft.c >"$P/licenses/freetype.txt"
+  cp "$S/freetype/docs/FTL.TXT" "$P/licenses/freetype-FTL.txt"
+  with_notices harfbuzz COPYING src/hb-ucd.cc >"$P/licenses/harfbuzz.txt"
+  cp "$S/harfbuzz/src/ms-use/COPYING" "$P/licenses/harfbuzz-ms-use.txt"
+  cp "$S/fribidi/COPYING" "$P/licenses/fribidi-LGPL.txt"
+  cp "$S/libunibreak/LICENCE" "$P/licenses/libunibreak.txt"
+fi
 if [ "$OS" = linux ]; then
   cp "$S/libva/COPYING" "$P/licenses/libva.txt"
   cp "$S/openh264/LICENSE" "$P/licenses/openh264-headers.txt"
@@ -333,17 +422,17 @@ fi
 cp "$HERE/sources.tsv" "$P/licenses/"
 sed "s/@VERSION@/$(row ffmpeg | cut -f 2)/g" "$HERE/SOURCE.txt" >"$P/licenses/SOURCE.txt"
 {
-  echo "target: $TARGET $FLAVOR"
+  echo "target: $TARGET $NAME"
   echo "compiler: $($CC --version | head -1)"
   sed -n 's/^#define FFMPEG_CONFIGURATION "\(.*\)"$/configure: \1/p' "$WORK/ffmpeg/config.h"
 } >"$P/licenses/BUILD.txt"
 cd "$OUT/pkg"
-find "ffmpeg-$TARGET-$FLAVOR" \( -type f -o -type l \) | LC_ALL=C sort >"$WORK/files"
+find "ffmpeg-$TARGET-$NAME" \( -type f -o -type l \) | LC_ALL=C sort >"$WORK/files"
 if tar --version | grep -q GNU; then
   tar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --mode='u=rwX,go=rX' \
-    -cJf "$OUT/ffmpeg-$TARGET-$FLAVOR.tar.xz" -T "$WORK/files"
+    -cJf "$OUT/ffmpeg-$TARGET-$NAME.tar.xz" -T "$WORK/files"
 else
   xargs touch -h -t 202611280000 <"$WORK/files"
-  tar --no-mac-metadata --uid 0 --gid 0 --numeric-owner -cJf "$OUT/ffmpeg-$TARGET-$FLAVOR.tar.xz" -T "$WORK/files"
+  tar --no-mac-metadata --uid 0 --gid 0 --numeric-owner -cJf "$OUT/ffmpeg-$TARGET-$NAME.tar.xz" -T "$WORK/files"
 fi
-sha "$OUT/ffmpeg-$TARGET-$FLAVOR.tar.xz"
+sha "$OUT/ffmpeg-$TARGET-$NAME.tar.xz"

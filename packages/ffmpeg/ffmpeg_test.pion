@@ -1342,7 +1342,7 @@ test "upright: a photo on its side, as stored and as shown" {
     return
   }
   let dir = tmp_dir()
-  let path = dir + "/photo.mjpeg"
+  let path = dir + "/photo.jpg"
   let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "mjpeg", bit_rate: 2000000L }
   let w = ok_or_panic(Writer::create(path, Some(video), None), "create")
   ok_or_panic(w.write_video(grey(3)), "write")
@@ -1366,7 +1366,7 @@ test "upright: a photo on its side, as stored and as shown" {
   expect(stored.width == W && stored.height == H, "as stored by default")
   let shown = some_picture(picture_at(path, 0L, width=24, upright=true))
   expect(shown.width == 24 && shown.height == 32, "as shown: \{shown.width}x\{shown.height}")
-  clean(dir, ["photo.mjpeg"])
+  clean(dir, ["photo.jpg"])
 }
 
 // The note `name` of every frame that comes out of one, with the frame's time.
@@ -1437,6 +1437,9 @@ test "notes: silence, a cut, black and loudness are found" {
 
   // Measured, then brought to -23 LUFS and measured again, as the README has it.
   let meter = "ebur128=metadata=1"
+  if Filter::open(meter, [audio_input(48000, 1)]) is Err(FfmpegError::NoFilter) {
+    return // the slim build of bundled/ has none of the filters below
+  }
   let voice = tone(150, fn(i) { i * 440 % 48000 / 3 - 8000 })
   let loud = noted(meter, audio_input(48000, 1), voice, "lavfi.r128.I")
   let loudness = loud[loud.length() - 1].1

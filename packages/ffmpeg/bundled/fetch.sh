@@ -1,10 +1,10 @@
 #!/bin/sh
 # Puts the bundled FFmpeg of a target into a directory (include/, lib/, licenses/):
-#   sh fetch.sh <target> <full|slim> <dir>
+#   sh fetch.sh <target> <full|slim|full-text|slim-text> <dir>
 # The archive is the one prebuilt.tsv names, checked against its SHA-256 before it is unpacked.
 # FFMPEG_ARCHIVE: a local archive to use in place of the download (checked too, when it is listed).
 set -eu
-TARGET=${1:?target} FLAVOR=${2:?full or slim} DIR=${3:?directory}
+TARGET=${1:?target} FLAVOR=${2:?flavour} DIR=${3:?directory}
 HERE=$(cd "$(dirname "$0")" && pwd)
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1; }
 want=$(awk -F '\t' -v t="$TARGET" -v f="$FLAVOR" '$1 == t && $2 == f { print $3 }' "$HERE/prebuilt.tsv")

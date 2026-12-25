@@ -30,7 +30,8 @@ export class Playback {
   abort = new AbortController();
 
   /**
-   * `make({ signal, onProgress, fromUs })` starts what is in play.js, at a time that `align` gave;
+   * `make({ signal, onProgress, fromUs, without })` starts what is in play.js, at a time that `align` gave, `without` what
+   * the browser failed at: 'decode' or 'draw';
    * `tellPlayhead(us, moving)` keeps it going.
    */
   constructor({ context, fromUs, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState }) {
@@ -39,24 +40,25 @@ export class Playback {
     this.start(fromUs);
   }
 
-  start(fromUs, again = false) {
+  start(fromUs, without = []) {
     Object.assign(this, { fromUs, origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs, begun: false, slowSince: null, endSince: null, held: false });
     // A context may only be woken in a click, which this still is.
     if (!this.paused) this.wake();
-    this.make({ signal: this.abort.signal, onProgress: (what) => this.take(what), fromUs, again }).then(
+    this.make({ signal: this.abort.signal, onProgress: (what) => this.take(what), fromUs, without }).then(
       () => {
         this.over = true;
         this.tick();
       },
       (error) => {
         if (this.finished) return;
-        if (error.outside !== 'decode' || again) return this.finish('stopped', error);
-        // The browser said it can decode this and then could not: FFmpeg goes on from here.
+        const { outside } = error;
+        if ((outside !== 'decode' && outside !== 'draw') || without.includes(outside)) return this.finish('stopped', error);
+        // The browser said it can do this and then could not: FFmpeg goes on from here.
         const at = this.align(this.positionUs);
         this.halt();
         this.drop();
         if (!this.paused) this.say('waiting');
-        this.start(at, true);
+        this.start(at, [...without, outside]);
       },
     );
     this.watch();

@@ -8,9 +8,9 @@ const take = (name) => {
 };
 let release;
 
-// What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, those copied into FFmpeg's
-// memory, bytes read of files.
-const counts = { fault: 'counts', decoded: 0, copied: 0, read: 0 };
+// What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, copied into FFmpeg's memory and drawn on
+// the graphics card, bytes read of files.
+const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, read: 0 };
 
 // Ahead of the worker's own handler, which does not see these.
 addEventListener('message', (event) => {
@@ -38,6 +38,21 @@ if (typeof VideoFrame !== 'undefined') {
     const layout = await copyTo.apply(this, args);
     for (const until = performance.now() + (armed.get('slow')?.ms ?? 0); performance.now() < until; );
     return layout;
+  };
+}
+
+// `gone`: the graphics card goes away as it draws the picture behind `after` others, which comes out black then.
+if (typeof WebGL2RenderingContext !== 'undefined') {
+  const { drawArrays } = WebGL2RenderingContext.prototype;
+  WebGL2RenderingContext.prototype.drawArrays = function (...args) {
+    const fault = armed.get('gone');
+    if (fault !== undefined && fault.after-- <= 0) {
+      take('gone');
+      this.getExtension('WEBGL_lose_context').loseContext();
+    } else {
+      counts.drawn++;
+    }
+    return drawArrays.apply(this, args);
   };
 }
 
@@ -161,6 +176,7 @@ const i420 = (rgba, { codedWidth: w, codedHeight: h, timestamp, duration }) => {
 
 // `reserved`: the decoder keeps that many pictures (`most`) to itself until more follow, as for B pictures.
 // `slowly`: it takes `ms` for each picture, beside the worker.
+// `few`: it stops taking packets while `most` of its pictures are not closed, beside the 16 it may need itself.
 // `dies`: the decoder gives up after `after` pictures. `stuck`: it takes everything and gives nothing.
 if (typeof VideoDecoder !== 'undefined') {
   const Real = VideoDecoder;
@@ -175,6 +191,14 @@ if (typeof VideoDecoder !== 'undefined') {
       super({
         output: (picture) => {
           counts.decoded++;
+          const { close } = picture;
+          let isOpen = true;
+          picture.close = () => {
+            if (isOpen) this.lent--;
+            isOpen = false;
+            close.call(picture);
+            this.feed();
+          };
           if (++given <= (armed.get('dies')?.after ?? Infinity)) return output(armed.has('shallow') ? shallow(picture) : armed.has('rgb') ? asRgb(picture) : armed.has('misnamed') ? misnamed(picture) : picture);
           picture.close();
           if (this.state === 'closed') return;
@@ -186,6 +210,15 @@ if (typeof VideoDecoder !== 'undefined') {
       });
       this.giveAll = () => kept.splice(0).forEach(give);
       this.todo = [];
+      this.lent = 0; // packets and pictures of them that are not closed
+    }
+
+    feed() {
+      while (armed.has('few') && this.todo.length > 0 && this.lent < armed.get('few').most + 16) {
+        this.lent++;
+        super.decode(this.todo.shift());
+        if (this.todo.length === 0) this.rested?.();
+      }
     }
 
     get decodeQueueSize() {
@@ -207,6 +240,7 @@ if (typeof VideoDecoder !== 'undefined') {
       clearTimeout(this.timer);
       this.timer = null;
       this.todo = [];
+      this.lent = 0;
       super.reset();
     }
 
@@ -215,6 +249,10 @@ if (typeof VideoDecoder !== 'undefined') {
         if (!armed.get('stuck').told) postMessage({ fault: 'stuck' });
         armed.get('stuck').told = true;
         return;
+      }
+      if (armed.has('few')) {
+        this.todo.push(chunk);
+        return this.feed();
       }
       if (!armed.has('slowly')) return super.decode(chunk);
       this.todo.push(chunk);

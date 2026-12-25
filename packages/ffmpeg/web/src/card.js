@@ -1,0 +1,326 @@
+// Pictures of the browser's decoder made on the graphics card, as FFmpeg's filters would make them: nothing is copied
+// into FFmpeg's memory nor read back. What is to be done to them, and with which numbers, says edit.js for both.
+
+import { isMadeRgb, matrixOf } from './codecs.js';
+import { colourFilter, placeOf } from './edit.js';
+import { spaceOf } from './transcode.js';
+
+// What red and blue are of the light, by the name that a picture of the browser gives its matrix, and FFmpeg's number.
+const [HD, SD, WIDE] = [[0.2126, 0.0722], [0.299, 0.114], [0.2627, 0.0593]];
+const MATRICES = { bt709: HD, smpte170m: SD, bt470bg: SD, 'bt2020-ncl': WIDE, 1: HD, 5: SD, 6: SD, 9: WIDE };
+// The spaces in which a canvas can hold what a file with such primaries has, by FFmpeg's numbers (2: it does not say).
+// BT.601's of America are taken for those of BT.709, as browsers do; but see `curveOf` for Safari.
+const SPACES = { 1: 'srgb', 2: 'srgb', 6: 'srgb', 12: 'display-p3' };
+
+const VERTEX = `#version 300 es
+in vec2 corner;
+out vec2 at;
+void main() {
+  at = vec2(corner.x + 1.0, 1.0 - corner.y) / 2.0;
+  gl_Position = vec4(corner, 0, 1);
+}`;
+
+// One picture at one go. It is made smaller or larger as swscale does it, which looks at all the pixels that go into
+// one: `bilinear` weighs them by a tent, `bicubic` by its curve with 0 and 0.6. What the browser made of its YUV is
+// turned back with the matrix of the browser and rounded, so that the tables get the very numbers of the file.
+const FRAGMENT = `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 at;
+out vec4 result;
+uniform sampler2D picture;
+uniform sampler2D tables; // 256 x 3, for Y, U and V
+uniform vec3 placeX, placeY; // see placeOf
+uniform vec2 pixels; // of the picture that go into one of the result, at least 1
+uniform bool cubic, tabled;
+uniform mat3 toYuv, toRgb;
+uniform float light;
+uniform bool bent, american;
+uniform sampler2D curve; // see curveOf
+
+float weight(float x) {
+  x = abs(x);
+  if (!cubic) return max(0.0, 1.0 - x);
+  if (x < 1.0) return 1.0 + x * x * (1.4 * x - 2.4);
+  return x < 2.0 ? 2.4 + x * (-4.8 + x * (3.0 - 0.6 * x)) : 0.0;
+}
+
+vec3 scaled(vec2 where) {
+  ivec2 size = textureSize(picture, 0);
+  vec2 centre = where * vec2(size) - 0.5;
+  vec2 reach = pixels * (cubic ? 2.0 : 1.0);
+  ivec2 first = ivec2(floor(centre - reach)) + 1;
+  ivec2 last = ivec2(ceil(centre + reach)) - 1;
+  vec3 sum = vec3(0);
+  float all = 0.0;
+  for (int y = first.y; y <= last.y; y++) {
+    float down = weight((float(y) - centre.y) / pixels.y);
+    if (down == 0.0) continue;
+    vec3 row = vec3(0);
+    float along = 0.0;
+    for (int x = first.x; x <= last.x; x++) {
+      float w = weight((float(x) - centre.x) / pixels.x);
+      row += w * texelFetch(picture, clamp(ivec2(x, y), ivec2(0), size - 1), 0).rgb;
+      along += w;
+    }
+    sum += down * row;
+    all += down * along;
+  }
+  return clamp(sum / all, 0.0, 1.0);
+}
+
+void main() {
+  vec3 rgb = scaled(vec2(dot(placeX, vec3(at, 1)), dot(placeY, vec3(at, 1))));
+  if (tabled) {
+    ivec3 n = ivec3(clamp(floor(toYuv * rgb * vec3(219, 224, 224) + vec3(16.5, 128.5, 128.5)), 0.0, 255.0));
+    vec3 yuv = vec3(texelFetch(tables, ivec2(n.x, 0), 0).r, texelFetch(tables, ivec2(n.y, 1), 0).r, texelFetch(tables, ivec2(n.z, 2), 0).r) * 255.0;
+    rgb = toRgb * ((yuv - vec3(16, 128, 128)) / vec3(219, 224, 224));
+  }
+  rgb = clamp(rgb, 0.0, 1.0) * light;
+  if (bent) {
+    vec3 x = (rgb * 219.0 + 0.5) / 220.0;
+    rgb = vec3(texture(curve, vec2(x.r, 0.5)).r, texture(curve, vec2(x.g, 0.5)).r, texture(curve, vec2(x.b, 0.5)).r);
+    if (american) {
+      vec3 y = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, rgb));
+      y = clamp(mat3(0.9395, 0.0178, -0.0016, 0.0502, 0.9658, -0.0044, 0.0103, 0.0164, 1.0060) * y, 0.0, 1.0);
+      rgb = mix(y * 12.92, 1.055 * pow(y, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, y));
+    }
+  }
+  result = vec4(rgb, 1);
+}`;
+
+/** Marks what went wrong here: FFmpeg can do it in its place. */
+const cardError = (message) => Object.assign(new Error(`draw: ${message}`), { outside: 'draw' });
+
+// Column by column, as WebGL wants them.
+const toYuv = ([r, b]) => {
+  const g = 1 - r - b;
+  const [u, v] = [2 * (1 - b), 2 * (1 - r)];
+  return [r, -r / u, (1 - r) / v, g, -g / u, -g / v, b, (1 - b) / u, -b / v];
+};
+const toRgb = ([r, b]) => {
+  const g = 1 - r - b;
+  const [u, v] = [2 * (1 - b), 2 * (1 - r)];
+  return [1, 1, 1, 0, (-b * u) / g, u, v, (-r * v) / g, 0];
+};
+
+/**
+ * What this browser shows for each of the 220 greys of a video, of black to white; null where that is what the file says.
+ * Safari shows BT.709 lighter than that wherever it knows it for a video: in a <video>, in a picture that FFmpeg made and
+ * in one of an export. A canvas is none, so what is drawn there has to be as light by itself. Safari also takes the
+ * primaries of BT.601's America for what they are (`american`), of the light itself.
+ */
+function curveOf() {
+  const [width, height] = [220, 2];
+  const yuv = new Uint8Array(width * height * 1.5).fill(128);
+  for (let i = 0; i < width * height; i++) yuv[i] = 16 + (i % width);
+  const picture = new VideoFrame(yuv, { format: 'I420', codedWidth: width, codedHeight: height, timestamp: 0, colorSpace: spaceOf(1) });
+  const c = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+  c.drawImage(picture, 0, 0);
+  picture.close();
+  const { data } = c.getImageData(0, 0, width, 1);
+  const shown = Uint8Array.from({ length: width }, (_, i) => data[i * 4]);
+  return shown.every((v, i) => Math.abs(v - (i * 255) / 219) <= 1.5) ? null : shown;
+}
+
+let shared = null; // one canvas for a worker: browsers let a page have only a few
+let losses = 0;
+// Of what kinds of streams the pictures came with another matrix: Safari calls H.264 in BT.601 BT.709, told or not.
+const misnamed = new Set();
+const kindOf = (stream) => `${stream.codec} ${matrixOf(stream)}`;
+
+/**
+ * The graphics card, for pictures of `stream`; null where it cannot be had, or is not to be trusted with them. With
+ * `draw: 'card'` one that the processor stands in for will do, though it is slower than FFmpeg.
+ */
+export function cardFor(stream, { draw } = {}) {
+  if (stream.hdr || SPACES[stream.primaries ?? 2] === undefined || typeof OffscreenCanvas === 'undefined' || losses > 1 || misnamed.has(kindOf(stream))) return null;
+  if (shared?.gl.isContextLost()) shared = null;
+  try {
+    shared ??= new Card(draw === 'card');
+  } catch {
+    return null;
+  }
+  return Math.max(stream.width, stream.height) <= shared.largest ? shared : null;
+}
+
+class Card {
+  constructor(anyCard) {
+    this.canvas = new OffscreenCanvas(16, 16);
+    const gl = this.canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, failIfMajorPerformanceCaveat: !anyCard });
+    if (gl === null) throw cardError('no WebGL 2');
+    this.gl = gl;
+    this.largest = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const program = gl.createProgram();
+    for (const [kind, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+      const shader = gl.createShader(kind);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw cardError(gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    this.at = Object.fromEntries(['picture', 'tables', 'placeX', 'placeY', 'pixels', 'cubic', 'tabled', 'toYuv', 'toRgb', 'light', 'bent', 'american', 'curve'].map((name) => [name, gl.getUniformLocation(program, name)]));
+    gl.uniform1i(this.at.tables, 1);
+    gl.uniform1i(this.at.curve, 2);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const corner = gl.getAttribLocation(program, 'corner');
+    gl.enableVertexAttribArray(corner);
+    gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const curve = curveOf();
+    gl.uniform1i(this.at.bent, curve !== null);
+    if (curve === null) return;
+    gl.activeTexture(gl.TEXTURE2);
+    this.texture(gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, curve.length, 1, 0, gl.RED, gl.UNSIGNED_BYTE, curve);
+  }
+
+  texture(filter = this.gl.NEAREST) {
+    const { gl } = this;
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    for (const [name, value] of [
+      [gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
+    ]) gl.texParameteri(gl.TEXTURE_2D, name, value);
+    return texture;
+  }
+
+  /** Throws when the card has gone: what was drawn since may be black. */
+  check() {
+    if (!this.gl.isContextLost()) return;
+    if (shared === this) {
+      shared = null;
+      losses++;
+    }
+    throw cardError('the graphics card has gone');
+  }
+}
+
+/** The pictures of one file, for one that shows them. It holds a picture and the tables of the looks. */
+export class Painter {
+  tables = new Map(); // of each colour filter
+  picture = null; // { width, height, matrix } of what is in the texture
+
+  /** `openJob()`: one for a single picture from outside, in which FFmpeg works the tables out. */
+  constructor(card, stream, openJob) {
+    Object.assign(this, { card, stream, openJob, texture: null });
+  }
+
+  /** Takes on a picture of the decoder, which is no longer needed then. */
+  load(frame) {
+    const { gl } = this.card;
+    const { stream } = this;
+    const { width, height } = frame.visibleRect;
+    const matrix = MATRICES[stream.matrix < 1 ? frame.colorSpace.matrix : matrixOf(stream)];
+    const isRgb = isMadeRgb(frame, stream);
+    // Firefox makes RGB by the matrix of the file and then says BT.709 of all, and that no range is full.
+    if (isRgb && stream.fullRange) throw cardError('RGB that was made of a full range');
+    const isNamed = matrix !== undefined && (isRgb || MATRICES[frame.colorSpace.matrix] === matrix);
+    if (!isNamed) {
+      misnamed.add(kindOf(stream));
+      throw cardError(`a picture in ${frame.colorSpace.matrix}, ${stream.matrix}`);
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    this.texture ??= this.card.texture();
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    const isAnother = this.picture?.width !== width || this.picture?.height !== height;
+    // The browser makes RGB of it, by the matrix and the range that it says the picture has, and nothing else. By another
+    // one than the file's, strong colours are cut off there for good.
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+    this.picture = null;
+    // Asking waits for the card, so only where something is new.
+    const error = isAnother ? gl.getError() : gl.NO_ERROR;
+    this.card.check();
+    if (error !== gl.NO_ERROR) throw cardError(`WebGL ${error}`);
+    this.picture = { width, height, matrix };
+  }
+
+  /** The picture as `part` of `edit` shows it, with that much `light`, as an ImageBitmap; `fine`: scaled as in an export. */
+  paint(edit, part, size, light, { fine = false } = {}) {
+    const { card, picture, stream } = this;
+    const { gl, canvas, at } = card;
+    this.card.check();
+    if (canvas.width !== size.width || canvas.height !== size.height) Object.assign(canvas, { width: size.width, height: size.height });
+    const space = SPACES[stream.primaries ?? 2];
+    if ((gl.drawingBufferColorSpace ?? 'srgb') !== space) {
+      gl.drawingBufferColorSpace = space;
+      if (gl.drawingBufferColorSpace !== space) throw cardError(`no canvas in ${space}`);
+    }
+    gl.viewport(0, 0, size.width, size.height);
+    const filter = colourFilter(part);
+    if (filter !== null) this.useTables(filter);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    const { ax, bx, cx, ay, by, cy } = placeOf(stream, edit, part, size, picture);
+    gl.uniform3f(at.placeX, ax, bx, cx);
+    gl.uniform3f(at.placeY, ay, by, cy);
+    gl.uniform2f(at.pixels, Math.max(1, Math.hypot(ax / size.width, bx / size.height) * picture.width), Math.max(1, Math.hypot(ay / size.width, by / size.height) * picture.height));
+    gl.uniform1i(at.cubic, fine);
+    gl.uniform1i(at.tabled, filter !== null);
+    gl.uniformMatrix3fv(at.toYuv, false, toYuv(picture.matrix));
+    gl.uniformMatrix3fv(at.toRgb, false, toRgb(picture.matrix));
+    gl.uniform1f(at.light, light);
+    gl.uniform1i(at.american, stream.primaries === 6);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    let bitmap = null;
+    try {
+      bitmap = canvas.transferToImageBitmap();
+      card.check();
+      return bitmap;
+    } catch (error) {
+      bitmap?.close();
+      card.check(); // it says no more than that there is no picture
+      throw error.outside ? error : cardError(error.message);
+    }
+  }
+
+  useTables(filter) {
+    const { gl } = this.card;
+    gl.activeTexture(gl.TEXTURE1);
+    let texture = this.tables.get(filter);
+    if (texture !== undefined) return gl.bindTexture(gl.TEXTURE_2D, texture);
+    const bytes = tablesOf(this.openJob, filter);
+    if (this.tables.size > 32) this.forgetTables(); // a slider makes ever new ones
+    texture = this.card.texture();
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 256, 3, 0, gl.RED, gl.UNSIGNED_BYTE, bytes);
+    this.tables.set(filter, texture);
+  }
+
+  forgetTables() {
+    for (const texture of this.tables.values()) this.card.gl.deleteTexture(texture);
+    this.tables.clear();
+  }
+
+  close() {
+    this.forgetTables();
+    this.card.gl.deleteTexture(this.texture);
+    this.texture = this.picture = null;
+  }
+}
+
+const known = new Map(); // filter -> its tables
+
+/** What `filter` makes of each value of Y, U and V, 768 bytes: FFmpeg's own answer, from one small picture that holds them all. */
+function tablesOf(openJob, filter) {
+  if (known.has(filter)) return known.get(filter);
+  const job = openJob();
+  const { ff } = job;
+  job.restart([{ startUs: 0, endUs: 1, speed: 1, videoFilters: filter }], '');
+  const values = (count) => Uint8Array.from({ length: count }, (_, i) => i);
+  // Two rows of 512: the light twice over, and 256 of each colour.
+  for (const [i, { offset, stride }] of job.frame('yuv420p', 512, 2).entries()) {
+    for (const row of i === 0 ? [0, stride] : [0]) for (let x = 0; x < (i === 0 ? 512 : 256); x += 256) ff.heap.set(values(256), offset + row + x);
+  }
+  job.push(0, 1, 6, false, 2, 2);
+  job.pushEnd();
+  const f = job.pull();
+  if (!f) throw cardError('no tables');
+  const out = new Uint8Array(768);
+  f.planes.forEach(({ offset }, i) => out.set(ff.heap.subarray(offset, offset + 256), i * 256));
+  if (known.size > 64) known.clear(); // a slider makes ever new ones
+  known.set(filter, out);
+  return out;
+}

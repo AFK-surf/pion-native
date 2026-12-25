@@ -245,6 +245,35 @@ export function shapeFilters(stream, edit, part, { width, height }, scaler = 'bi
   return f.join(',');
 }
 
+/**
+ * The same as numbers, for a picture that is drawn on the graphics card: where in the decoded picture of `width` x
+ * `height` each point of the result is. `at(x, y)`, both 0..1 from the top left, are `[ax * x + bx * y + cx,
+ * ay * x + by * y + cy]`, 0..1 as well. It cuts at the whole pixels at which the `crop` filter does.
+ */
+export function placeOf(stream, edit, part, size, { width, height }) {
+  const quarters = (((stream.rotation / 90) | 0) + edit.rotate) % 4;
+  const [w, h] = quarters % 2 === 0 ? [width, height] : [height, width]; // as it is turned
+  const piece = shownPiece(stream, edit, part);
+  const { all, box } = piece;
+  let [cw, ch, x, y] = [w, h, 0, 0];
+  if (box.width < all.width - 0.5 || box.height < all.height - 0.5) {
+    const whole = (part, of) => Math.round(Number(n(part / of[0])) * of[1]) & ~1;
+    [cw, ch] = [whole(box.width, [all.width, w]), whole(box.height, [all.height, h])];
+    x = Math.min(w - cw, whole(box.x, [all.width, w]));
+    y = Math.min(h - ch, whole(box.y, [all.height, h]));
+  }
+  const tilt = (part.tilt * Math.PI) / 180;
+  const [cos, sin] = [Math.cos(tilt), Math.sin(tilt)];
+  // How large the piece is made before it is tilted.
+  const scaled = part.tilt === 0 ? size : { width: even((box.width * size.width) / piece.width), height: even((box.height * size.height) / piece.height) };
+  let [ax, bx] = [(cos * size.width * cw) / scaled.width / w, (sin * size.height * cw) / scaled.width / w];
+  let [ay, by] = [(-sin * size.width * ch) / scaled.height / h, (cos * size.height * ch) / scaled.height / h];
+  let [cx, cy] = [(x + cw / 2) / w - (ax + bx) / 2, (y + ch / 2) / h - (ay + by) / 2];
+  if (edit.flip) [ax, bx, cx] = [-ax, -bx, 1 - cx];
+  for (let i = 0; i < quarters; i++) [ax, bx, cx, ay, by, cy] = [ay, by, cy, -ax, -bx, 1 - cx];
+  return { ax, bx, cx, ay, by, cy };
+}
+
 /** Whether anything fades in `edit`. */
 export const fading = (edit) => [edit, ...edit.parts].some(({ fadeInUs, fadeOutUs }) => fadeInUs > 0 || fadeOutUs > 0);
 
@@ -257,14 +286,40 @@ export function videoFilters(edit, size, { still = null, fromNumber = 0 } = {}) 
   const f = [still === null ? `fps=fps=${fpsNum}/${fpsDen}:start_time=0` : `setpts=PTS+${n(frameStartUs(size, still) / 1e6)}/TB`];
   if (fromNumber > 0) f.push(`setpts=PTS+${fromNumber}`);
   const seconds = (number) => n(((number - 0.5) * fpsDen) / fpsNum);
+  // The clock of an export goes in frames, and `fade` takes its times by that. A still has a finer one.
+  const onFrame = still === null ? undefined : (s) => (Math.round((Number(n(s)) * fpsNum) / fpsDen) * fpsDen) / fpsNum;
   eachPart(edit, (part, fromUs, untilUs) => {
     const [first, end] = [framesUntil(size, fromUs), framesUntil(size, untilUs)];
     if (first === end) return;
     const only = `:enable=gte(t\\,${seconds(first)})*lt(t\\,${seconds(end)})`;
-    f.push(...fades('fade', part, fromUs / 1e6, untilUs / 1e6).map((fade) => fade + only));
+    f.push(...fades('fade', part, fromUs / 1e6, untilUs / 1e6, onFrame).map((fade) => fade + only));
   });
-  f.push(...fades('fade', edit, 0, lengthUs(edit) / 1e6));
+  f.push(...fades('fade', edit, 0, lengthUs(edit) / 1e6, onFrame));
   return f.join(',');
+}
+
+/**
+ * How much light the fades leave in frame `number` of the edited video, 0..1: the product of the factors of the `fade`
+ * filters in `videoFilters`, each as FFmpeg works it out, whole frames and 16 bits.
+ */
+export function fadedTo(edit, size, number) {
+  if (!fading(edit)) return 1;
+  const frames = (us) => Math.round((Number(n(us / 1e6)) * size.fpsNum) / size.fpsDen);
+  const factor = (into, startUs, lengthUs) => {
+    const [from, length] = [frames(startUs), frames(lengthUs)];
+    const on = length > 0 ? Math.floor(((number - from) * 65535) / length) : number > from ? 65535 : 0;
+    const clipped = Math.min(65535, Math.max(0, on));
+    return (into ? clipped : 65535 - clipped) / 65535;
+  };
+  const both = ({ fadeInUs, fadeOutUs }, fromUs, untilUs) => {
+    const [into, out] = [fadeInUs, fadeOutUs].map((us) => Math.min(us, untilUs - fromUs));
+    return (into > 0 ? factor(true, fromUs, into) : 1) * (out > 0 ? factor(false, untilUs - out, out) : 1);
+  };
+  let light = both(edit, 0, lengthUs(edit));
+  eachPart(edit, (part, fromUs, untilUs) => {
+    if (number >= framesUntil(size, fromUs) && number < framesUntil(size, untilUs)) light *= both(part, fromUs, untilUs);
+  });
+  return light;
 }
 
 const ownVolumes = (edit) => edit.parts.some((part) => part.volume !== edit.volume);
@@ -312,7 +367,7 @@ function partAudioFilters(edit) {
   });
 }
 
-/** The parts as a job takes them, each with its filters; `fromUs`: those left from there on in the edited video. */
+/** The parts as a job takes them, each with its filters and the one of the edit that it is `of`; `fromUs`: those left from there on in the edited video. */
 export function jobParts(stream, edit, size, { fromUs = 0, scaler } = {}) {
   const sound = partAudioFilters(edit);
   let left = fromUs;
@@ -325,18 +380,19 @@ export function jobParts(stream, edit, size, { fromUs = 0, scaler } = {}) {
     const shift = skip > 0 && sound[i] !== '' ? n(skip / 1e6) : null;
     return [{
       startUs, endUs, speed, keepPitch, videoFilters: stream === null ? '' : partVideoFilters(stream, edit, part, size, scaler),
+      of: part,
       audioFilters: shift === null ? sound[i] : `asetpts=PTS+${shift}/TB,${sound[i]},asetpts=PTS-${shift}/TB`,
     }];
   });
 }
 
-/** `name` filters for the fades of an edit or a part that lies between these seconds. */
-function fades(name, { fadeInUs, fadeOutUs }, from, until) {
+/** `name` filters for the fades of an edit or a part that lies between these seconds, whose own ones go through `on`. */
+function fades(name, { fadeInUs, fadeOutUs }, from, until, on = (s) => s) {
   const f = [];
   const longest = until - from;
   const [into, out] = [Math.min(fadeInUs / 1e6, longest), Math.min(fadeOutUs / 1e6, longest)];
-  if (into > 0) f.push(`${name}=t=in:st=${n(from)}:d=${n(into)}`);
-  if (out > 0) f.push(`${name}=t=out:st=${n(until - out)}:d=${n(out)}`);
+  if (into > 0) f.push(`${name}=t=in:st=${n(on(from))}:d=${n(on(into) || 1e-6)}`);
+  if (out > 0) f.push(`${name}=t=out:st=${n(on(until - out))}:d=${n(on(out) || 1e-6)}`);
   return f;
 }
 

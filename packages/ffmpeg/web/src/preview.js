@@ -1,14 +1,15 @@
 // Single pictures of a file as an edit shows them. They go through the very filters of an export, in two steps: the
 // picture as it is before its colours change is kept, for whoever drags a slider asks for it again and again.
 
+import { cardFor, Painter } from './card.js';
 import { STEP } from './ffmpeg.js';
 import { browserError, Decoder, decoderFor } from './codecs.js';
-import { colourFilter, complete, editedSize, fading, fitInside, outputRate, shapeFilters, shownAt, uprightSize, videoFilters } from './edit.js';
+import { colourFilter, complete, editedSize, fadedTo, fading, fitInside, outputRate, shapeFilters, shownAt, uprightSize, videoFilters } from './edit.js';
 import { Bell, breathe, packed, pictureOf, push } from './transcode.js';
 
 export class Preview {
   turn = Promise.resolve(); // until the last picture that was asked for is made or given up
-  kept = null; // the last picture without its colours: `{ key, bytes, matrix }`, its planes packed
+  kept = null; // the last picture without its colours: `{ key, bytes, matrix }`, its planes packed; no bytes where `painter` has it
   colours = null; // the job for the second step, once it is needed
 
   static async open(ff, blob, info, config, prefer = {}) {
@@ -26,7 +27,9 @@ export class Preview {
     const job = ff.openJob(blob, null, work);
     const openColours = () => ff.openJob(blob, null, { ...work, decodeOutside: true });
     const withoutBrowser = () => this.start(ff, blob, info, config, { ...prefer, decode: 'ffmpeg' });
-    return Object.assign(this, { ff, job, stream, info, decoder, dec: null, openColours, withoutBrowser });
+    const card = decoder === null || prefer.draw === 'ffmpeg' ? null : cardFor(stream, prefer);
+    const painter = card && new Painter(card, stream, () => (this.colours ??= openColours()));
+    return Object.assign(this, { ff, job, stream, info, decoder, painter, dec: null, openColours, withoutBrowser });
   }
 
   /** The picture `atUs` into the edited video, no larger than the box, as an ImageBitmap. */
@@ -46,15 +49,19 @@ export class Preview {
     }
   }
 
-  async make({ atUs, edit, maxWidth, maxHeight, near = false, signal }) {
-    const { ff, job, stream } = this;
+  async make(what) {
+    const { atUs, edit, maxWidth, maxHeight, near = false, signal } = what;
+    const { ff, job, stream, painter } = this;
     const all = complete(edit, this.info.durationUs);
     const size = { ...fitInside(editedSize(stream, all), maxWidth, maxHeight), ...outputRate(stream) };
     const { number, part, us } = shownAt(all, size, atUs);
     const shape = shapeFilters(stream, all, part, size);
     const colours = colourFilter(part);
     const plain = colours === null && !fading(all);
-    const key = JSON.stringify([us, near, size, shape]);
+    // The graphics card keeps the picture as the decoder gave it: another shape is only drawn anew.
+    const key = JSON.stringify(painter ? us : [us, near, size, shape]);
+    const draw = () => this.drawn(() => painter.paint(all, part, size, fadedTo(all, size, number), { fine: !near }), what);
+    if (this.kept?.key === key && painter) return draw();
     if (this.kept?.key === key) return this.colour(colours, videoFilters(all, size, { still: number }), size);
     this.kept = null;
     job.restart([{ startUs: us, endUs: us + 1, speed: 1, videoFilters: shape }], '', near && this.decoder === null);
@@ -62,21 +69,42 @@ export class Preview {
       await this.decodeInside(signal);
     } else {
       try {
-        await this.decodeOutside(us, signal);
+        await this.decodeOutside(us, signal, async (picture) => {
+          if (painter) return painter.load(picture);
+          await push(ff, job, picture, Math.min(picture.timestamp, us), Math.max(0, us - picture.timestamp) + 1, stream);
+          job.pushEnd();
+        });
       } catch (error) {
         signal?.throwIfAborted();
+        if (error.outside === 'draw') return this.drawn(() => { throw error; }, what);
         if (error.outside !== 'decode') throw error;
         // The browser said it can and then could not.
         this.end();
         await this.withoutBrowser();
-        return this.make({ atUs, edit, maxWidth, maxHeight, near, signal });
+        return this.make(what);
       }
     }
     signal?.throwIfAborted();
+    if (painter) {
+      this.kept = { key };
+      return draw();
+    }
     const f = job.pull();
     if (!f) return null;
     this.kept = { key, matrix: f.matrix, bytes: packed(ff.heap, f, size) };
     return plain ? toBitmap(ff, f, size, stream) : this.colour(colours, videoFilters(all, size, { still: number }), size);
+  }
+
+  /** What `draw` gives; what the graphics card cannot do is left to FFmpeg from then on. */
+  drawn(draw, what) {
+    try {
+      return draw();
+    } catch (error) {
+      if (error.outside !== 'draw') throw error;
+      this.painter.close();
+      this.painter = this.kept = null;
+      return this.make(what);
+    }
   }
 
   /** The second step: the kept picture with its colours, and as light as it is where the video fades. */
@@ -105,8 +133,9 @@ export class Preview {
     this.job.pushEnd();
   }
 
-  async decodeOutside(us, signal) {
-    const { ff, job, stream } = this;
+  /** Decodes up to `us`, and gives `take` the picture that is on screen then. */
+  async decodeOutside(us, signal, take) {
+    const { job } = this;
     const bell = new Bell();
     let best = null; // the last picture that begins by then, else the first one
     let failure = null;
@@ -150,8 +179,7 @@ export class Preview {
       await orAbort(this.dec.flush());
       check();
       if (best === null) throw browserError('decode', new Error('no picture')); // FFmpeg may see one
-      await push(ff, job, best, Math.min(best.timestamp, us), Math.max(0, us - best.timestamp) + 1, stream);
-      job.pushEnd();
+      await take(best);
     } finally {
       signal?.removeEventListener('abort', abort);
       best?.close();
@@ -171,7 +199,8 @@ export class Preview {
     this.dec?.close();
     this.job?.close();
     this.colours?.close();
-    this.job = this.colours = this.kept = null;
+    this.painter?.close();
+    this.job = this.colours = this.kept = this.painter = null;
   }
 }
 

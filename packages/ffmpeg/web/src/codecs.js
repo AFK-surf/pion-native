@@ -44,12 +44,32 @@ function named(stream, config) {
   }
 }
 
+// FFmpeg's numbers for colours, by WebCodecs' names.
+const MATRICES = { 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m' };
+const PRIMARIES = { 5: 'bt470bg', 6: 'smpte170m', 12: 'smpte432' };
+
+/** FFmpeg's number of the matrix that a stream goes by, here and in exports: where the file does not say it, by its height. */
+export const matrixOf = ({ matrix, height }) => (matrix === 2 ? (height >= 720 ? 1 : 6) : matrix);
+
+/**
+ * What the colours of `stream` go by, as FFmpeg has it. A browser looks only into the packets, and takes what says nothing
+ * there for BT.709, whatever the container names and however small it is. Undefined where that is left to the browser.
+ */
+function colorSpaceOf(stream) {
+  const { hdr, primaries, fullRange } = stream;
+  const name = MATRICES[matrixOf(stream)];
+  if (hdr || name === undefined) return undefined;
+  return { matrix: name, primaries: PRIMARIES[primaries] ?? 'bt709', transfer: 'bt709', fullRange: fullRange ?? false };
+}
+
 /** The configuration with which this browser decodes `stream`, or null. */
 export async function decoderFor(stream, config) {
   if (typeof VideoDecoder === 'undefined') return null;
   const name = named(stream, config);
   if (name === null) return null;
   const full = { ...name, codedWidth: stream.width, codedHeight: stream.height };
+  const colorSpace = colorSpaceOf(stream);
+  if (colorSpace !== undefined) full.colorSpace = colorSpace;
   try {
     return (await VideoDecoder.isConfigSupported(full)).supported ? full : null;
   } catch {
@@ -94,6 +114,19 @@ export async function encoderFor({ width, height, fps, bitRate }) {
 export function browserError(where, error) {
   if (error.outside !== undefined) return error;
   return Object.assign(new Error(`${where}: ${error.message}`, { cause: error }), { outside: where });
+}
+
+/**
+ * Whether `picture` is RGB that the browser made of what is in the file, as Firefox does with all. It throws where FFmpeg
+ * has to decode instead. HDR in 8 bits: skies get bands, where FFmpeg keeps the 10 bits. Of others Firefox goes by BT.709
+ * where the stream itself does not name another matrix, whatever the container says. That is right only for what is in
+ * BT.709, by its name or, without one, from 720 lines on; in others red turns orange, and more so with each export.
+ */
+export function isMadeRgb({ format, visibleRect }, { hdr, matrix, onlyBrowser }) {
+  if (!/^(RGB|BGR)/.test(format)) return false;
+  if (!onlyBrowser && hdr) throw browserError('decode', new Error('HDR in 8-bit RGB'));
+  if (!onlyBrowser && (matrix === 2 ? visibleRect.height < 720 : matrix !== 1)) throw browserError('decode', new Error('RGB of colours it may have guessed'));
+  return true;
 }
 
 /** The browser's decoder, for the packets of a job. It throws, and gives to `onError`, only errors marked by `browserError`. */

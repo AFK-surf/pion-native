@@ -23,7 +23,7 @@ export class EngineError extends Error {
     this.name = 'EngineError';
     this.reason = reason;
     this.code = code; // FFmpeg's, where it was FFmpeg
-    this.outside = outside; // 'decode' or 'encode', where it was the browser
+    this.outside = outside; // 'decode', 'encode' or 'draw', where it was the browser
   }
 }
 
@@ -102,7 +102,7 @@ export class Engine {
   last = 0;
   closed = false;
 
-  /** `prefer`: `{ decode: 'ffmpeg', encode: 'ffmpeg' }` leaves the browser's codecs alone. */
+  /** `prefer`: `{ decode: 'ffmpeg', encode: 'ffmpeg' }` leaves the browser's codecs alone, `draw: 'ffmpeg'` the graphics card. */
   constructor({ prefer = {} } = {}) {
     this.prefer = prefer;
   }
@@ -121,7 +121,8 @@ export class Engine {
     if (this.closed) throw closed('engine');
     const { info, decodable, config } = await this.screen.call('open', { blob, prefer: this.prefer }, { signal });
     if (this.closed) throw closed('engine');
-    this.player.call('load').catch(() => {}); // so that the first play starts at once; an error shows then
+    const draws = info.video === null ? null : { stream: info.streams[info.video], prefer: this.prefer };
+    this.player.call('load', { draws }).catch(() => {}); // so that the first play starts at once; an error shows then
     return new Media(this, ++this.last, blob, info, decodable, config);
   }
 
@@ -225,8 +226,7 @@ class Media {
   /**
    * Plays the edited video from `fromUs` on, with its sound; it ends what played before. Call it in a
    * click: browsers let no page make a sound by itself. `onPicture(picture, atUs, { width, height })` gets
-   * each picture when it is due, a VideoFrame (an ImageBitmap where the browser has none), and has to close
-   * it. Gives a `Playback`: `pause()`, `resume()`, `stop()`, `positionUs`, `state`, `done`. To play an edit that has changed, play again from `positionUs`.
+   * each picture when it is due, an ImageBitmap or a VideoFrame, and has to close it. Gives a `Playback`: `pause()`, `resume()`, `stop()`, `positionUs`, `state`, `done`. To play an edit that has changed, play again from `positionUs`.
    */
   play(edit = {}, { fromUs = 0, maxWidth = 1280, maxHeight = 1280, onPicture, onState } = {}) {
     this.check();
@@ -245,10 +245,13 @@ class Media {
     engine.playing = new Playback({
       context: engine.sound, fromUs: align(fromUs), align, lengthUs: length, hasSound, onState,
       onPicture: onPicture && ((picture, atUs) => onPicture(picture, atUs, { width: size.width, height: size.height })),
-      make: ({ fromUs, again, ...how }) => engine.player.call('play', {
-        playback, file: this.file, edit, size, hasSound, fromNumber: numberAt(fromUs),
-        prefer: again ? { ...engine.prefer, decode: 'ffmpeg' } : engine.prefer,
-      }, how),
+      make: ({ fromUs, without, ...how }) => {
+        this.noCard ||= without.includes('draw'); // nor for what plays next
+        const prefer = { ...engine.prefer };
+        if (without.includes('decode')) prefer.decode = 'ffmpeg';
+        if (this.noCard) prefer.draw = 'ffmpeg';
+        return engine.player.call('play', { playback, file: this.file, edit, size, hasSound, fromNumber: numberAt(fromUs), prefer }, how);
+      },
       tellPlayhead: (us, moving) => engine.player.tell('playhead', { playback, us, moving }),
     });
     engine.playing.media = this;

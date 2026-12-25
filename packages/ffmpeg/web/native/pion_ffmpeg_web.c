@@ -1494,6 +1494,7 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
         if (!is_matrix(par->color_space) && (par->color_space != AVCOL_SPC_UNSPECIFIED || avcodec_find_decoder(par->codec_id) == NULL)) {
             info[6] = -1;
         }
+        info[7] = par->color_range == AVCOL_RANGE_JPEG;
         n = par->extradata_size;
         if (n > 0) {
             *out = malloc((size_t)n);

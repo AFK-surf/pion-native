@@ -145,6 +145,9 @@ same code on every backend: one thread that waits for one thing gains nothing fr
 There are no performance numbers yet: they wait for measurements on an idle machine, and so does the last word on what
 `Auto` prefers.
 
+On Windows nothing about speed has been measured at all. What was checked there is that it works: the test suite runs on
+GitHub's Windows Server 2025 machines, for every change.
+
 ## Limits
 
 - `ops` is 1 to 32000 a batch, `tasks` 1 to 32768 an `Io`.

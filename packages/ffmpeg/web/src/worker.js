@@ -195,7 +195,7 @@ const ops = {
   },
 
   async play({ playback, file: { blob, info, config }, prefer, edit, ...what }) {
-    const playhead = { us: 0, moving: false };
+    const playhead = { us: 0, moving: false, at: performance.now() };
     playheads.set(playback, playhead);
     try {
       const decoder = info.video === null || prefer.decode === 'ffmpeg' ? null : await decoderFor(info.streams[info.video], config);
@@ -256,7 +256,10 @@ onmessage = async ({ data: { id, op, ...message } }) => {
   }
   if (op === 'playhead') {
     const playhead = playheads.get(message.playback);
-    if (playhead) Object.assign(playhead, { us: message.us, moving: message.moving });
+    if (playhead) {
+      Object.assign(playhead, { us: message.us, moving: message.moving, at: performance.now() });
+      if (message.directClosed > 0) playhead.onDirectClosed?.(message.directClosed);
+    }
     playhead?.bell?.ring();
     return;
   }

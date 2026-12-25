@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { test } from 'node:test';
+import { canDirectEdit, checkDirectPicture } from '../src/card.js';
 import { decoderFor } from '../src/codecs.js';
 import { colourTables, complete, jobParts, LOOKS, placeOf, shapeFilters, uprightSize } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
@@ -438,4 +439,94 @@ test('colour tables stay in studio range and leave plain edits alone', () => {
   }
   const mono = colourTables(complete({ look: 'mono' }, S).parts[0]);
   for (let i = 0; i < 256; i++) assert.deepEqual([mono[256 + i], mono[512 + i]], [128, 128]);
+});
+
+test('canDirectEdit and checkDirectPicture allow only untouched SDR frames matching stream metadata', () => {
+  const sdr = { width: 1920, height: 1080, hdr: false, primaries: 1, matrix: 1, fullRange: false, rotation: 0, sarNum: 1, sarDen: 1 };
+  const plain = complete({}, 5 * S);
+  assert.equal(canDirectEdit(sdr, plain, plain.parts[0], 1), true);
+  assert.equal(canDirectEdit(sdr, plain, plain.parts[0], 0.5), false);
+  assert.equal(canDirectEdit({ ...sdr, hdr: true }, plain, plain.parts[0], 1), false);
+  assert.equal(canDirectEdit({ ...sdr, rotation: 90 }, plain, plain.parts[0], 1), false);
+  assert.equal(canDirectEdit({ ...sdr, sarNum: 4, sarDen: 3 }, plain, plain.parts[0], 1), false);
+  for (const tweak of [{ rotate: 90 }, { flip: true }, { aspect: 1 }, { brightness: 0.2 }, { look: 'mono' }, { parts: [{ startUs: 0, endUs: S, zoom: 1.5 }] }, { parts: [{ startUs: 0, endUs: S, tilt: 5 }] }]) {
+    const ed = complete(tweak, 5 * S);
+    assert.equal(canDirectEdit(sdr, ed, ed.parts[0], 1), false, JSON.stringify(tweak));
+  }
+  const origVF = globalThis.VideoFrame;
+  class FakeVideoFrame {
+    constructor({ visibleRect = { x: 0, y: 0, width: 1920, height: 1080 }, displayWidth = 1920, displayHeight = 1080, format = 'NV12', colorSpace = { primaries: 'bt709', matrix: 'bt709', fullRange: false } } = {}) {
+      Object.assign(this, { visibleRect, displayWidth, displayHeight, format, colorSpace });
+    }
+  }
+  globalThis.VideoFrame = FakeVideoFrame;
+  try {
+    assert.equal(checkDirectPicture(sdr, new FakeVideoFrame()), true);
+    assert.equal(checkDirectPicture(sdr, { visibleRect: { x: 0, y: 0, width: 1920, height: 1080 } }), false);
+    assert.equal(checkDirectPicture(sdr, new FakeVideoFrame({ visibleRect: { x: 2, y: 0, width: 1920, height: 1080 } })), false);
+    assert.equal(checkDirectPicture(sdr, new FakeVideoFrame({ visibleRect: { x: 0, y: 0, width: 1280, height: 720 }, displayWidth: 1280, displayHeight: 720 })), false);
+    assert.equal(checkDirectPicture(sdr, new FakeVideoFrame({ displayWidth: 1280 })), false);
+    assert.equal(checkDirectPicture(sdr, new FakeVideoFrame({ format: 'RGBA' })), false);
+    assert.equal(checkDirectPicture(sdr, new FakeVideoFrame({ colorSpace: { primaries: 'bt709', matrix: 'bt709', fullRange: true } })), false);
+    assert.equal(checkDirectPicture(sdr, new FakeVideoFrame({ colorSpace: { primaries: 'smpte170m', matrix: 'bt709', fullRange: false } })), false);
+    assert.throws(() => checkDirectPicture(sdr, new FakeVideoFrame({ colorSpace: { primaries: 'bt709', matrix: 'smpte170m', fullRange: false } })), { outside: 'draw' });
+  } finally {
+    globalThis.VideoFrame = origVF;
+  }
+});
+
+test('Playback starts on 3 pictures, throttles tellPlayhead, and acknowledges direct frames once replaced', async (t) => {
+  let ms = 1000;
+  t.mock.method(performance, 'now', () => ms);
+  const told = [];
+  const shown = [];
+  const closed = [];
+  const asked = [];
+  const context = { currentTime: 0, resume: () => Promise.resolve(), suspend: () => Promise.resolve(), createBuffer: () => ({ copyToChannel() {} }) };
+  const origRAF = globalThis.requestAnimationFrame;
+  const origCAF = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => (asked.push(fn), asked.length);
+  globalThis.cancelAnimationFrame = () => {};
+  try {
+    let makeArgs;
+    const playback = new Playback({
+      context, fromUs: 0, align: (u) => u, lengthUs: 2 * S, hasSound: false,
+      make: (args) => { makeArgs = args; return new Promise(() => {}); },
+      tellPlayhead: (us, moving, directClosed) => told.push([Math.round(us / 1000), moving, directClosed]),
+      onPicture: (p, atUs) => shown.push(atUs / 1000),
+    });
+    const mk = (id) => ({ id, close: () => closed.push(id) });
+    // Frame 1 at 0 is shown right away; 3 queued future frames (< 250 ms at 60 fps) start playback without waiting PATIENCE_MS.
+    makeArgs.onProgress({ picture: mk(1), atUs: 0, direct: true, picturesUntilUs: 16_667, soundUntilUs: Infinity });
+    assert.deepEqual([playback.moving, shown], [false, [0]]);
+    makeArgs.onProgress({ picture: mk(2), atUs: 16_667, direct: true, picturesUntilUs: 33_333, soundUntilUs: Infinity });
+    assert.equal(playback.moving, false);
+    makeArgs.onProgress({ picture: mk(3), atUs: 33_333, direct: true, picturesUntilUs: 50_000, soundUntilUs: Infinity });
+    assert.equal(playback.moving, false);
+    makeArgs.onProgress({ picture: mk(4), atUs: 50_000, direct: true, picturesUntilUs: 100_000, soundUntilUs: Infinity });
+    assert.equal(playback.moving, true);
+    // Frame 1 is still displayed -> not yet acknowledged as closed.
+    const callsAfterStart = told.length;
+    // Steady ticks within 50 ms without directClosed do not spam tellPlayhead.
+    ms += 16;
+    context.currentTime = 0.012;
+    playback.tick();
+    assert.equal(told.length, callsAfterStart);
+    // Advancing past origin (0.01) + 16.7 ms replaces frame 1 with frame 2 -> 1 closed direct frame is batched within 50 ms.
+    ms += 16;
+    context.currentTime = 0.030;
+    playback.tick();
+    assert.equal(shown.length, 2);
+    assert.equal(told.length, callsAfterStart);
+    // Skipping past frame 3 directly to frame 4 closes dropped frame 3 and replaced frame 2 -> 3 total closed frames flush immediately.
+    ms += 16;
+    context.currentTime = 0.070;
+    playback.tick();
+    assert.deepEqual(closed, [3]);
+    assert.equal(told[told.length - 1][2], 3);
+    playback.stop();
+  } finally {
+    globalThis.requestAnimationFrame = origRAF;
+    globalThis.cancelAnimationFrame = origCAF;
+  }
 });

@@ -59,7 +59,7 @@ class Remote {
   }
 
   /** `settle`: a cancelled call waits until the worker has cleaned up. */
-  call(op, message, { onProgress, signal, settle = false } = {}) {
+  call(op, message, { onProgress, signal, settle = false, transfer = [] } = {}) {
     if (signal?.aborted) return Promise.reject(cancelled());
     if (this.worker === undefined) this.start();
     const id = ++this.last;
@@ -78,7 +78,7 @@ class Remote {
         end(value);
       };
       this.waiting.set(id, { resolve: ending(resolve), reject: ending(reject), onProgress });
-      this.worker.postMessage({ id, op, ...message });
+      this.worker.postMessage({ id, op, ...message }, transfer);
       signal?.addEventListener('abort', cancel);
     });
   }
@@ -126,10 +126,36 @@ export class Engine {
     return new Media(this, ++this.last, blob, info, decodable, config);
   }
 
+  ensureWorklet(context) {
+    if (!context.audioWorklet || typeof AudioWorkletNode === 'undefined' || context.sampleRate !== SOUND_RATE || this.prefer.sound === 'buffer') return null;
+    if (this.worklet !== undefined) return this.worklet;
+    const loading = context.audioWorklet
+      .addModule(new URL('./audio-worklet.js', import.meta.url))
+      .then(() => {
+        if (this.closed || this.sound !== context) return null;
+        const node = new AudioWorkletNode(context, 'pion-ffmpeg-sound', {
+          numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
+        });
+        node.connect(context.destination);
+        if (this.worklet === loading) this.worklet = node;
+        return node;
+      })
+      .catch(() => {
+        if (this.worklet === loading) this.worklet = null;
+        return null;
+      });
+    this.worklet = loading;
+    return loading;
+  }
+
   /** Ends everything that runs. */
   close() {
     this.closed = true;
     this.playing?.stop();
+    const w = this.worklet;
+    this.worklet = undefined;
+    if (w && typeof w.then === 'function') w.then((n) => n?.disconnect(), () => {});
+    else w?.disconnect?.();
     this.sound?.close();
     this.sound = undefined;
     for (const remote of [this.screen, this.player, this.exporter]) remote.stop({ reason: 'cancelled', message: 'The engine is closed.' });
@@ -226,7 +252,7 @@ class Media {
   /**
    * Plays the edited video from `fromUs` on, with its sound; it ends what played before. Call it in a
    * click: browsers let no page make a sound by itself. `onPicture(picture, atUs, { width, height })` gets
-   * each picture when it is due, an ImageBitmap or a VideoFrame, and has to close it. Gives a `Playback`: `pause()`, `resume()`, `stop()`, `positionUs`, `state`, `done`. To play an edit that has changed, play again from `positionUs`.
+   * each picture when it is due, an ImageBitmap or a VideoFrame (which may be at the file's full size when untouched), and has to close it. Gives a `Playback`: `pause()`, `resume()`, `stop()`, `positionUs`, `state`, `done`. To play an edit that has changed, play again from `positionUs`.
    */
   play(edit = {}, { fromUs = 0, maxWidth = 1280, maxHeight = 1280, onPicture, onState } = {}) {
     this.check();
@@ -243,16 +269,17 @@ class Media {
     engine.sound ??= new AudioContext({ sampleRate: SOUND_RATE, latencyHint: 'playback' });
     const playback = ++engine.last;
     engine.playing = new Playback({
-      context: engine.sound, fromUs: align(fromUs), align, lengthUs: length, hasSound, onState,
+      context: engine.sound, worklet: hasSound ? engine.ensureWorklet(engine.sound) : null, fromUs: align(fromUs), align, lengthUs: length, hasSound, onState,
       onPicture: onPicture && ((picture, atUs) => onPicture(picture, atUs, { width: size.width, height: size.height })),
-      make: ({ fromUs, without, ...how }) => {
+      make: ({ fromUs, without, soundPort, soundGen, ...how }) => {
         this.noCard ||= without.includes('draw'); // nor for what plays next
         const prefer = { ...engine.prefer };
         if (without.includes('decode')) prefer.decode = 'ffmpeg';
         if (this.noCard) prefer.draw = 'ffmpeg';
-        return engine.player.call('play', { playback, file: this.file, edit, size, hasSound, fromNumber: numberAt(fromUs), prefer }, how);
+        const transfer = soundPort ? [soundPort] : [];
+        return engine.player.call('play', { playback, file: this.file, edit, size, hasSound, fromNumber: numberAt(fromUs), prefer, soundPort, soundGen }, { ...how, transfer });
       },
-      tellPlayhead: (us, moving) => engine.player.tell('playhead', { playback, us, moving }),
+      tellPlayhead: (us, moving, directClosed) => engine.player.tell('playhead', { playback, us, moving, directClosed }),
     });
     engine.playing.media = this;
     return engine.playing;

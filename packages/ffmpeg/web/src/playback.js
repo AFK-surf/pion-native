@@ -28,40 +28,76 @@ export class Playback {
   samples = 0;
   sources = new Set();
   abort = new AbortController();
+  soundGen = 0;
+  workletNode = null;
+  startId = 0;
+  pendingDirectClosed = 0;
+  shownDirectPending = false;
+  lastToldAt = 0;
+  lastToldMoving = null;
+  dryCheck = false;
 
   /**
-   * `make({ signal, onProgress, fromUs, without })` starts what is in play.js, at a time that `align` gave, `without` what
+   * `make({ signal, onProgress, fromUs, without, soundPort, soundGen })` starts what is in play.js, at a time that `align` gave, `without` what
    * the browser failed at: 'decode' or 'draw';
-   * `tellPlayhead(us, moving)` keeps it going.
+   * `tellPlayhead(us, moving, directClosed)` keeps it going.
    */
-  constructor({ context, fromUs, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState }) {
-    Object.assign(this, { context, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState });
+  constructor({ context, worklet = null, fromUs, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState }) {
+    Object.assign(this, { context, worklet, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState });
     this.done = new Promise((resolve, reject) => Object.assign(this, { resolve, reject }));
     this.start(fromUs);
   }
 
   start(fromUs, without = []) {
-    Object.assign(this, { fromUs, origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs, begun: false, slowSince: null, endSince: null, held: false });
+    const myStart = ++this.startId;
+    Object.assign(this, {
+      fromUs, origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs,
+      begun: false, slowSince: null, endSince: null, held: false, pendingDirectClosed: 0, shownDirectPending: false,
+      lastToldAt: 0, lastToldMoving: null, dryCheck: false,
+    });
     // A context may only be woken in a click, which this still is.
     if (!this.paused) this.wake();
-    this.make({ signal: this.abort.signal, onProgress: (what) => this.take(what), fromUs, without }).then(
-      () => {
-        this.over = true;
-        this.tick();
-      },
-      (error) => {
-        if (this.finished) return;
-        const { outside } = error;
-        if ((outside !== 'decode' && outside !== 'draw') || without.includes(outside)) return this.finish('stopped', error);
-        // The browser said it can do this and then could not: FFmpeg goes on from here.
-        const at = this.align(this.positionUs);
-        this.halt();
-        this.drop();
-        if (!this.paused) this.say('waiting');
-        this.start(at, [...without, outside]);
-      },
-    );
-    this.watch();
+    const launch = (node) => {
+      if (this.finished || myStart !== this.startId) return;
+      this.workletNode = node ?? null;
+      let soundPort = null;
+      let soundGen = 0;
+      if (this.workletNode && this.hasSound) {
+        const ch = new MessageChannel();
+        soundGen = ++this.soundGen;
+        this.workletNode.port.postMessage({ op: 'attach', port: ch.port2, gen: soundGen }, [ch.port2]);
+        soundPort = ch.port1;
+      }
+      this.make({ signal: this.abort.signal, onProgress: (what) => this.take(what), fromUs, without, soundPort, soundGen }).then(
+        () => {
+          this.over = true;
+          this.tick();
+        },
+        (error) => {
+          if (this.finished) return;
+          const { outside } = error;
+          if ((outside !== 'decode' && outside !== 'draw') || without.includes(outside)) return this.finish('stopped', error);
+          // The browser said it can do this and then could not: FFmpeg goes on from here.
+          const at = this.align(this.positionUs);
+          this.halt();
+          this.drop();
+          if (!this.paused) this.say('waiting');
+          this.start(at, [...without, outside]);
+        },
+      );
+      this.watch();
+    };
+    if (this.hasSound && this.worklet && typeof this.worklet.then === 'function') {
+      this.worklet.then((node) => {
+        this.worklet = node ?? null;
+        launch(this.worklet);
+      }, () => {
+        this.worklet = null;
+        launch(null);
+      });
+    } else {
+      launch(this.hasSound ? this.worklet : null);
+    }
   }
 
   /** `tick` runs with the frames of the screen, except while it is paused. */
@@ -87,7 +123,7 @@ export class Playback {
 
   get ready() {
     const due = this.positionUs + READY_US;
-    if (this.over || Math.min(this.untilUs, this.picturesUntilUs) >= due) return true;
+    if (this.over || (!this.held && (this.hasSound ? this.soundUntilUs >= due : true) && (this.picturesUntilUs >= due || this.pictures.length >= 3))) return true;
     if (this.untilUs < due || !this.begun || this.held) return false;
     this.slowSince ??= performance.now();
     return performance.now() - this.slowSince >= PATIENCE_MS;
@@ -114,7 +150,7 @@ export class Playback {
     this.paused = true;
     if (this.finished) return;
     this.halt();
-    this.tellPlayhead(this.positionUs, false);
+    this.flushPlayhead(true);
     this.say('paused');
   }
 
@@ -129,7 +165,7 @@ export class Playback {
     this.finish('stopped');
   }
 
-  take({ picture, atUs, sound, picturesUntilUs, soundUntilUs, held = false }) {
+  take({ picture, atUs, direct = false, sound, picturesUntilUs, soundUntilUs, held = false }) {
     if (this.finished) return picture?.close();
     Object.assign(this, { picturesUntilUs, soundUntilUs, held });
     if (held && this.moving) {
@@ -137,7 +173,7 @@ export class Playback {
       this.say('waiting');
     }
     if (picture) {
-      this.pictures.push({ picture, atUs });
+      this.pictures.push({ picture, atUs, direct });
       this.begun = true;
     }
     if (sound) {
@@ -146,6 +182,16 @@ export class Playback {
     }
     if (!this.moving) this.tick();
     else if (sound) this.schedule(); // at once: the page may be too busy to give every frame of the screen
+  }
+
+  flushPlayhead(force = false) {
+    const now = performance.now();
+    if (!force && this.pendingDirectClosed < 3 && this.moving === this.lastToldMoving && now - this.lastToldAt < 50) return;
+    const closed = this.pendingDirectClosed;
+    this.pendingDirectClosed = 0;
+    this.lastToldAt = now;
+    this.lastToldMoving = this.moving;
+    this.tellPlayhead(this.positionUs, this.moving, closed);
   }
 
   // Runs with every frame of the screen, and as sounds end: a page in the background has no frames.
@@ -164,8 +210,16 @@ export class Playback {
           return this.finish('ended');
         }
       } else if (this.untilUs <= this.clock() && !this.over) {
-        this.halt();
-        this.say('waiting');
+        if (this.workletNode && !this.dryCheck) {
+          this.dryCheck = true;
+          setTimeout(this.tick, 0);
+        } else {
+          this.dryCheck = false;
+          this.halt();
+          this.say('waiting');
+        }
+      } else {
+        this.dryCheck = false;
       }
     } else if (!this.paused && this.ready) {
       this.go();
@@ -173,7 +227,7 @@ export class Playback {
     if (this.moving) this.schedule();
     this.show(Math.max(this.fromUs, this.smoothClock() - latencyUs));
     if (this.finished) return; // onPicture may stop it
-    this.tellPlayhead(this.positionUs, this.moving);
+    this.flushPlayhead();
     this.watch();
   };
 
@@ -182,7 +236,8 @@ export class Playback {
     this.moving = false;
     // Where the clock has to go on when it runs past this before it stands still.
     if (this.over || this.untilUs === Infinity) this.dryUs = Infinity;
-    else this.dryUs = this.hasSound ? this.scheduledUntilUs : this.picturesUntilUs;
+    else this.dryUs = this.hasSound ? (this.workletNode ? this.soundUntilUs : this.scheduledUntilUs) : this.picturesUntilUs;
+    if (this.workletNode && this.hasSound) this.workletNode.port.postMessage({ op: 'halt', gen: this.soundGen });
     this.context.suspend();
   }
 
@@ -191,6 +246,9 @@ export class Playback {
     if (this.origin === null) this.setOrigin(now + 0.01);
     else if (this.clock() > this.dryUs) this.setOrigin(now - (this.dryUs - this.fromUs) / 1e6);
     Object.assign(this, { moving: true, slowSince: null, wokeAt: now, leads: { since: 0, last: -Infinity, now: -Infinity } });
+    if (this.workletNode && this.hasSound) {
+      this.workletNode.port.postMessage({ op: 'go', gen: this.soundGen, originFrame: Math.round(this.origin * SOUND_RATE) });
+    }
     this.wake();
   }
 
@@ -228,20 +286,37 @@ export class Playback {
   show(us) {
     let due = null;
     while (this.pictures.length > 0 && this.pictures[0].atUs <= us + 1000) {
-      due?.picture.close();
+      if (due !== null) {
+        due.picture.close();
+        if (due.direct) this.pendingDirectClosed++;
+      }
       due = this.pictures.shift();
     }
     if (due === null) return;
-    if (this.onPicture) this.onPicture(due.picture, due.atUs); // who closes it
-    else due.picture.close();
+    if (this.onPicture) {
+      if (this.shownDirectPending) this.pendingDirectClosed++;
+      this.shownDirectPending = Boolean(due.direct);
+      this.onPicture(due.picture, due.atUs); // who closes it
+    } else {
+      due.picture.close();
+      if (due.direct) this.pendingDirectClosed++;
+    }
   }
 
   drop() {
-    for (const { picture } of this.pictures) picture.close();
+    for (const { picture, direct } of this.pictures) {
+      picture.close();
+      if (direct) this.pendingDirectClosed++;
+    }
+    if (this.shownDirectPending) {
+      this.pendingDirectClosed++;
+      this.shownDirectPending = false;
+    }
     for (const source of this.sources) {
       source.onended = null;
       source.stop();
     }
+    this.workletNode?.port.postMessage({ op: 'reset', gen: this.soundGen });
     this.pictures = [];
     this.sounds = [];
     this.sources.clear();

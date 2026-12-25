@@ -46,7 +46,12 @@ function named(stream, config) {
 
 // FFmpeg's numbers for colours, by WebCodecs' names.
 const MATRICES = { 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m' };
-const PRIMARIES = { 5: 'bt470bg', 6: 'smpte170m', 12: 'smpte432' };
+export const PRIMARIES = { 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020', 12: 'smpte432' };
+
+/** What the browser is told of the colours of FFmpeg's pictures, by FFmpeg's numbers. */
+export const spaceOf = (matrix, primaries) => ({
+  matrix: matrix === 1 ? 'bt709' : 'smpte170m', primaries: PRIMARIES[primaries] ?? 'bt709', transfer: 'bt709', fullRange: false,
+});
 
 /** FFmpeg's number of the matrix that a stream goes by, here and in exports: where the file does not say it, by its height. */
 export const matrixOf = ({ matrix, height }) => (matrix === 2 ? (height >= 720 ? 1 : 6) : matrix);

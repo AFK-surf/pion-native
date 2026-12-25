@@ -1,9 +1,8 @@
 // Pictures of the browser's decoder made on the graphics card, as FFmpeg's filters would make them: nothing is copied
 // into FFmpeg's memory nor read back. What is to be done to them, and with which numbers, says edit.js for both.
 
-import { isMadeRgb, matrixOf } from './codecs.js';
+import { isMadeRgb, matrixOf, PRIMARIES, spaceOf } from './codecs.js';
 import { colourTables, placeOf } from './edit.js';
-import { spaceOf } from './transcode.js';
 
 // What red and blue are of the light, by the name that a picture of the browser gives its matrix, and FFmpeg's number.
 const [HD, SD, WIDE] = [[0.2126, 0.0722], [0.299, 0.114], [0.2627, 0.0593]];
@@ -142,6 +141,39 @@ export function cardFor(stream, { draw } = {}) {
     return null;
   }
   return Math.max(stream.width, stream.height) <= shared.largest ? shared : null;
+}
+
+/** Whether `part` of `edit` leaves a picture of `stream` untouched so a VideoFrame can pass through directly. */
+export function canDirectEdit(stream, edit, part, light = 1) {
+  if (!stream || stream.hdr || SPACES[stream.primaries ?? 2] === undefined || misnamed.has(kindOf(stream))) return false;
+  if (stream.rotation === 90 || stream.rotation === 180 || stream.rotation === 270) return false;
+  if (stream.sarNum > 0 && stream.sarDen > 0 && stream.sarNum !== stream.sarDen) return false;
+  if (edit.rotate !== 0 || edit.flip || edit.aspect !== null) return false;
+  if (part.zoom !== 1 || part.tilt !== 0 || light !== 1) return false;
+  return colourKey(part) === null;
+}
+
+/**
+ * Checks whether a decoded VideoFrame matches `stream` closely enough to pass straight through without shader or
+ * FFmpeg conversion. Throws a `draw` error when the browser misnamed the matrix (matching `Painter.load`).
+ */
+export function checkDirectPicture(stream, frame) {
+  if (typeof VideoFrame === 'undefined' || !(frame instanceof VideoFrame)) return false;
+  const r = frame.visibleRect;
+  if (!r || r.x !== 0 || r.y !== 0 || r.width !== stream.width || r.height !== stream.height || frame.displayWidth !== r.width || frame.displayHeight !== r.height) return false;
+  const isRgb = isMadeRgb(frame, stream);
+  if (isRgb && stream.fullRange) throw cardError('RGB that was made of a full range');
+  const cs = frame.colorSpace;
+  const matrix = MATRICES[stream.matrix < 1 ? cs?.matrix : matrixOf(stream)];
+  const isNamed = matrix !== undefined && (isRgb || MATRICES[cs?.matrix] === matrix);
+  if (!isNamed) {
+    misnamed.add(kindOf(stream));
+    throw cardError(`a picture in ${cs?.matrix}, ${stream.matrix}`);
+  }
+  if (isRgb) return false;
+  if (Boolean(cs?.fullRange) !== Boolean(stream.fullRange)) return false;
+  const wantPrimaries = PRIMARIES[stream.primaries] ?? 'bt709';
+  return cs?.primaries === wantPrimaries;
 }
 
 class Card {

@@ -633,6 +633,22 @@ const played = (name, edit, options = {}, by = 'browser') => page.run(async (nam
     pieces.push({ when: when - offset, late: offset > 0, buffer: this.buffer });
     return start.call(this, when, offset);
   };
+  const workletChunks = [];
+  const { postMessage: portPost } = MessagePort.prototype;
+  MessagePort.prototype.postMessage = function (data, transfer) {
+    if (data && data.op === 'attach' && data.port instanceof MessagePort) {
+      const tap = new MessageChannel();
+      const src = data.port;
+      src.onmessage = ({ data: msg }) => {
+        if (msg?.channels?.length > 0) {
+          workletChunks.push({ at: msg.at, ch0: msg.channels[0].slice() });
+          tap.port1.postMessage(msg, msg.channels.map((c) => c.buffer));
+        }
+      };
+      return portPost.call(this, { ...data, port: tap.port2 }, [tap.port2]);
+    }
+    return portPost.call(this, data, transfer);
+  };
   try {
     const at = [];
     const states = [];
@@ -642,7 +658,7 @@ const played = (name, edit, options = {}, by = 'browser') => page.run(async (nam
       onPicture: (picture, us) => {
         at.push(us);
         if (at.length !== 5) return picture.close();
-        const c = new OffscreenCanvas(picture.displayWidth, picture.displayHeight).getContext('2d');
+        const c = new OffscreenCanvas(picture.displayWidth ?? picture.width, picture.displayHeight ?? picture.height).getContext('2d');
         c.drawImage(picture, 0, 0);
         shown = { us, pixels: new Blob([c.getImageData(0, 0, c.canvas.width, c.canvas.height).data]) };
         picture.close();
@@ -653,20 +669,34 @@ const played = (name, edit, options = {}, by = 'browser') => page.run(async (nam
     const ms = performance.now() - started;
     const same = shown && (await media.frame(shown.us, { edit, ...options }));
     await media.close();
-    const length = pieces.reduce((sum, { buffer }) => sum + buffer.length, 0);
-    const sound = new Float32Array(length);
-    let gaps = 0;
-    pieces.reduce((n, { when, buffer }, i) => {
-      sound.set(buffer.getChannelData(0), n);
-      if (i > 0 && Math.abs(when - pieces[i - 1].when - pieces[i - 1].buffer.duration) > 1e-6) gaps++;
-      return n + buffer.length;
-    }, 0);
+    let sound, gaps = 0, late = false;
+    if (pieces.length > 0) {
+      const length = pieces.reduce((sum, { buffer }) => sum + buffer.length, 0);
+      sound = new Float32Array(length);
+      pieces.reduce((n, { when, buffer }, i) => {
+        sound.set(buffer.getChannelData(0), n);
+        if (i > 0 && Math.abs(when - pieces[i - 1].when - pieces[i - 1].buffer.duration) > 1e-6) gaps++;
+        return n + buffer.length;
+      }, 0);
+      late = pieces.some((p) => p.late);
+    } else {
+      workletChunks.sort((a, b) => a.at - b.at);
+      const length = workletChunks.reduce((sum, c) => sum + c.ch0.length, 0);
+      sound = new Float32Array(length);
+      let cursor = 0;
+      for (const c of workletChunks) {
+        if (c.at !== cursor) gaps++;
+        sound.set(c.ch0, cursor);
+        cursor += c.ch0.length;
+      }
+    }
     return {
-      how, ms, at, states, gaps, late: pieces.some((p) => p.late), positionUs: playback.positionUs, sound: await base64(new Blob([sound])),
+      how, ms, at, states, gaps, late, positionUs: playback.positionUs, sound: await base64(new Blob([sound])),
       picture: shown && [await base64(shown.pixels), await base64(pixels(same))],
     };
   } finally {
     AudioBufferSourceNode.prototype.start = start;
+    MessagePort.prototype.postMessage = portPost;
   }
 }, name, edit, options, by);
 
@@ -2913,4 +2943,48 @@ test('an export takes no longer because of the matrix or the range that the file
     best[name] = Math.min(best[name] ?? Infinity, ms);
   }
   for (const name of ['sd', 'sdFull', 'full']) assert.ok(best[name] < 4 * best.plain, `${JSON.stringify(best)} ms in FFmpeg`);
+});
+
+test('unedited playback passes VideoFrames straight through and streams audio via AudioWorklet at 3x under main-thread jank', async () => {
+  await browserFile();
+  const r = await page.run(async () => {
+    const media = await load('h264.mp4', 'browser');
+    // 1. Steady 1x playback must pass 100% of frames straight through as VideoFrame with AudioWorklet active.
+    let steadyDirect = 0;
+    let steadyTotal = 0;
+    const how1 = await media.play({ parts: [{ startUs: 0, endUs: 1.2e6 }] }, {
+      onPicture: (picture) => {
+        if (picture instanceof VideoFrame) steadyDirect++;
+        steadyTotal++;
+        picture.close();
+      },
+    }).done;
+    // 2. 3x playback with a 200 ms main-thread freeze must finish cleanly via AudioWorklet without stalling sound.
+    const states3 = [];
+    let jankDirect = 0;
+    let jankTotal = 0;
+    let janked = false;
+    const how3 = await media.play({ parts: [{ startUs: 0, endUs: 3e6, speed: 3 }] }, {
+      onState: (s) => states3.push(s),
+      onPicture: (picture) => {
+        if (picture instanceof VideoFrame) jankDirect++;
+        jankTotal++;
+        if (!janked && jankTotal === 4) {
+          janked = true;
+          const end = performance.now() + 200;
+          while (performance.now() < end) {}
+        }
+        picture.close();
+      },
+    }).done;
+    const usedWorklet = Boolean(media.engine.worklet);
+    await media.close();
+    return { how1, steadyDirect, steadyTotal, how3, states3, jankDirect, jankTotal, usedWorklet };
+  });
+  assert.equal(r.how1, 'ended');
+  assert.equal(r.how3, 'ended');
+  assert.equal(r.usedWorklet, true);
+  assert.deepEqual(r.states3, ['playing', 'ended'], JSON.stringify(r));
+  assert.ok(r.steadyTotal > 5 && r.steadyDirect === r.steadyTotal, JSON.stringify(r));
+  assert.ok(r.jankTotal > 5 && r.jankDirect > 0, JSON.stringify(r));
 });

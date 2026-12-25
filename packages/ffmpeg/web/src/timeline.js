@@ -99,8 +99,14 @@ export class Timeline {
       while (end < until && fadedTo(this.edit, this.size, end) === light) end++;
       const isNew = first.drawn === undefined;
       first.drawn = this.next = end;
-      return { picture: first.picture, isNew, part: first.part, number, until: end, light };
+      return { picture: first.picture, isNew, isLast: end >= until, part: first.part, number, until: end, light };
     }
+  }
+
+  /** Transfers ownership of the head picture (after `take` returned `isLast: true`) without closing it. */
+  detach() {
+    const first = this.shown.shift();
+    return first?.picture ?? null;
   }
 
   /** All of them were given. */

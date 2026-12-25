@@ -188,10 +188,30 @@ export class Pump {
   part = 0;
   kept = 0; // how many of the pictures wait for the one behind them
   scratch = {};
+  packets = [];
 
-  constructor(ff, job, { decoder, stream, fps, signal, move, pace = null, timeline = null, parts = [] }) {
-    Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace, timeline, parts });
+  constructor(ff, job, { decoder, stream, fps, signal, move, pace = null, timeline = null, parts = [], pauseDecode = null }) {
+    Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace, timeline, parts, pauseDecode });
     signal?.addEventListener('abort', this.bell.ring);
+  }
+
+  feedPackets(flushing = false) {
+    while (this.packets.length > 0 && !this.pauseDecode?.(flushing) && (this.dec?.waiting ?? 0) < 12) {
+      if (this.pace?.isBehind()) {
+        let lastClean = -1;
+        for (let i = this.packets.length - 1; i >= 0; i--) {
+          if (this.packets[i].clean) { lastClean = i; break; }
+        }
+        if (lastClean > 0) this.packets.splice(0, lastClean);
+      }
+      const packet = this.packets.shift();
+      if (packet.clean && this.dec.waiting > 0 && this.pace?.isBehind()) {
+        this.dec.restart();
+        this.pace.restarted();
+      }
+      const isTaken = this.dec.decode(packet);
+      this.pace?.read(packet, isTaken);
+    }
   }
 
   /** Ends the work with an error of the browser's. The first one counts: others may only follow from it. */
@@ -226,6 +246,7 @@ export class Pump {
     const { pace } = this;
     for (;;) {
       this.check();
+      if (rest === null) this.feedPackets();
       pace?.look(this.dec?.waiting ?? 0);
       if (rest === null && pace?.soundFirst()) {
         await this.move();
@@ -254,7 +275,7 @@ export class Pump {
       let room = await this.move();
       // A decoder that has nothing left to do gives no more by itself.
       if (!room && (this.dec?.waiting ?? 0) === 0) room = pace?.lacksPictures() ?? false;
-      if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace ?? this).kept) && (this.dec?.waiting ?? 0) < 12) return;
+      if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace ?? this).kept) && (this.dec?.waiting ?? 0) < 12 && (rest !== null || this.packets.length < 300)) return;
       await this.bell.wait();
     }
   }
@@ -287,28 +308,49 @@ export class Pump {
       this.pace?.afterStep(step);
       if (step === STEP.PACKET) {
         const packet = this.job.packet();
-        if (packet.clean && this.dec.waiting > 0 && this.pace?.isBehind()) {
-          this.dec.restart();
-          this.pace.restarted();
+        if (this.pauseDecode) {
+          if (packet.clean && this.pace?.playhead.moving && this.pace.at(packet.ptsUs) <= this.pace.playhead.us) {
+            this.packets.length = 0;
+          }
+          this.packets.push(packet);
+          this.feedPackets();
+        } else {
+          if (packet.clean && this.dec.waiting > 0 && this.pace?.isBehind()) {
+            this.dec.restart();
+            this.pace.restarted();
+          }
+          const isTaken = this.dec.decode(packet);
+          this.pace?.read(packet, isTaken);
         }
-        const isTaken = this.dec.decode(packet);
-        this.pace?.read(packet, isTaken);
       } else if (step === STEP.PART) {
-        if (this.dec !== null) await this.finishDecoding();
+        if (this.dec !== null) await this.finishDecoding(true);
         this.timeline?.endPart();
         this.pace?.nextPart();
         this.part++;
       }
     }
     if (this.dec !== null) {
-      await this.finishDecoding();
+      await this.finishDecoding(false);
       this.timeline?.end();
       this.job.pushEnd();
     }
   }
 
   // Waits for the last pictures of a part; they go into the filters as they come.
-  async finishDecoding() {
+  async finishDecoding(moreParts = false) {
+    while (this.packets.length > 0) {
+      this.check();
+      this.feedPackets(moreParts);
+      if (this.packets.length === 0) break;
+      await this.settle();
+      if (this.pace?.isLost() || (moreParts && this.pace?.isShort() && this.pauseDecode?.(moreParts))) {
+        this.packets.length = 0;
+        while (this.pictures.length > 0) this.pictures.shift().close();
+        this.dec.restart();
+        return;
+      }
+      if (this.packets.length > 0 && this.pauseDecode?.(moreParts)) await this.bell.wait();
+    }
     if (this.pace) await this.move(); // which says how much sound there is
     let done = false;
     const flushed = this.dec.flush().then(() => {
@@ -316,7 +358,7 @@ export class Pump {
       this.bell.ring();
     }, (error) => done || this.fail(error));
     while (!done) {
-      if (this.pace?.isLost()) {
+      if (this.pace?.isLost() || (moreParts && this.pace?.isShort() && this.pauseDecode?.(moreParts))) {
         done = true; // before the flush fails for it
         this.dec.restart();
         break;

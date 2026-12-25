@@ -11,6 +11,7 @@ export const EOF = -541478725;
 export const INVALID_DATA = -1094995529;
 export const NO_PICTURE = -10101; // the engine's own, beyond those of the bridge
 export const NO_SOUND = -10102;
+export const NO_MEMORY = -10009;
 const IO_ERROR = -29;
 const READER_CELLS = 32; // of numbers for a reader; the core checks that it takes no more
 
@@ -27,10 +28,11 @@ export class FfmpegError extends Error {
  * nothing more can be done with this instance; a new one is as good as ever.
  */
 export class CrashError extends Error {
-  constructor(cause, late) {
+  constructor(cause, late, ranOut = false) {
     super('FFmpeg stopped', { cause });
     this.name = 'CrashError';
     this.late = late;
+    if (ranOut) this.code = NO_MEMORY;
   }
 }
 
@@ -43,17 +45,25 @@ class Ffmpeg {
 
   constructor(core) {
     this.core = core;
+    const ranOut = core._pion_ffmpeg_web_ran_out;
     for (const [name, call] of Object.entries(core)) {
       if (name[0] !== '_' || typeof call !== 'function') continue;
       const letsGo = /_(free|close)$/.test(name); // of what went with the instance
+      const works = /_(reader|job)_/.test(name) && !letsGo;
       core[name] = (...args) => {
         if (this.crash !== null && letsGo) return 0;
         if (this.crash !== null) throw new CrashError(this.crash, true);
         try {
-          return call(...args);
+          if (!works) return call(...args);
+          ranOut();
+          const value = call(...args);
+          if (!ranOut()) return value;
+          // Even if it says that all went well, something may be missing. What it opened nobody will close.
+          if (name.endsWith('_open') && value > 0) core[name.replace(/open$/, 'close')](value);
+          return typeof value === 'bigint' ? BigInt(NO_MEMORY) : NO_MEMORY;
         } catch (error) {
           this.crash = error;
-          throw new CrashError(error, false);
+          throw new CrashError(error, false, works && ranOut() !== 0);
         }
       };
     }
@@ -106,7 +116,7 @@ class Ffmpeg {
   /** Calls `f(pointer, length)` with a copy of `bytes`, NUL-terminated beyond its length. */
   withBytes(bytes, f) {
     const p = this.core._malloc(bytes.length + 1);
-    if (p === 0) throw new FfmpegError(-10009, 'memory allocation failed');
+    if (p === 0) throw new FfmpegError(NO_MEMORY, 'memory allocation failed');
     this.heap.set(bytes, p);
     this.heap[p + bytes.length] = 0;
     try {
@@ -122,7 +132,7 @@ class Ffmpeg {
 
   /** The buffer that the pointer cell names, copied and freed. */
   take(cell, size) {
-    const p = this.core.HEAP32[cell >> 2];
+    const p = this.core.HEAP32[cell >> 2] >>> 0; // beyond 2 GiB it would be negative
     const out = this.heap.slice(p, p + size);
     this.core._pion_ffmpeg_free(p);
     return out;

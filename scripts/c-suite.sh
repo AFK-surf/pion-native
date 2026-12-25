@@ -207,6 +207,7 @@ libs_for() {
 defs_for() {
   case "$1" in
     aio) echo "-DPION_AIO_TESTING" ;;
+    ffmpeg) echo "-DPION_FFMPEG_TESTING" ;;
     fs_ops) echo "-DPION_FS_OPS_TESTING" ;;
     gpu) echo "-DPION_GPU_TESTING" ;;
     netwatch) echo "-DPION_NETWATCH_TESTING" ;;

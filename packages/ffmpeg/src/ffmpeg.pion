@@ -306,7 +306,8 @@ pub enum Hdr {
 pub enum Hardware {
   /// FFmpeg's own decoders, on the processor.
   Off
-  /// The system's video hardware for every stream it takes, FFmpeg's own decoders for the others.
+  /// The system's video hardware for every stream it takes, FFmpeg's own decoders for the others and for the rest of a
+  /// film in which the hardware fails.
   Auto
 }
 

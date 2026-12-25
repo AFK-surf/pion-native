@@ -891,14 +891,235 @@ static int both_ways(const char *path) {
     return by_device;
 }
 
+// FFmpeg's threads look like races to a sanitizer that did not see FFmpeg being built.
+#if defined(__SANITIZE_THREAD__)
+#define THREADS 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define THREADS 1
+#endif
+#endif
+#if !defined(THREADS)
+#define THREADS 4
+#endif
+
+#if defined(PION_FFMPEG_TESTING)
+void pion_ffmpeg_test_device_fails(int picture, int packet, int64_t kept_bytes);
+
+// A device that fails at some picture or packet, after a seek to `from` where that is not 0: the same pictures and
+// sound come as without one, none twice, and the rest in software. Returns whether it failed at all.
+static int device_lost(const char *path, int threads, int picture, int packet, int64_t from) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, threads}, a[9], b[9], got = 0;
+    int64_t soft = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
+    pion_ffmpeg_test_device_fails(1 << 30, -1, 0); // a pretended one, if there is no other
+    int64_t hard = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(soft > 0 && hard > 0);
+    uint8_t *x = NULL, *y = NULL;
+    if (from > 0) {
+        for (int i = 0; i < 5; i++) { // so that something is kept that no longer counts
+            CHECK(pion_ffmpeg_reader_next(hard, &y, b) > 0);
+            pion_ffmpeg_free(y);
+        }
+        EQ(pion_ffmpeg_reader_seek(soft, from), 0);
+        EQ(pion_ffmpeg_reader_seek(hard, from), 0);
+    }
+    pion_ffmpeg_test_device_fails(picture, packet, 0);
+    // Around the failure the sound may come a little earlier or later among the pictures.
+    enum { MOST = 400 };
+    static int64_t when[2][2][MOST];
+    static uint32_t what[2][MOST], level[2][MOST];
+    static int soft_one[MOST];
+    int n[2][2] = {{0}};
+    for (int k = 0; k < 2; k++) {
+        while ((got = pion_ffmpeg_reader_next(k == 0 ? soft : hard, &x, a)) > 0) {
+            int sound = a[0] == PION_FFMPEG_KIND_AUDIO, i = n[k][sound]++;
+            CHECK(i < MOST);
+            when[k][sound][i] = a[1];
+            if (!sound) {
+                int64_t sum = 0;
+                for (int64_t at = 0; at < got; at++) {
+                    sum += x[at];
+                }
+                level[k][i] = (uint32_t)(sum * 16 / got);
+                what[k][i] = av_crc(av_crc_get_table(AV_CRC_32_IEEE), 0, x, (size_t)got);
+                soft_one[i] = pion_ffmpeg_reader_hardware(k == 0 ? soft : hard) == 0;
+            }
+            pion_ffmpeg_free(x);
+        }
+        EQ(got, 0);
+    }
+    EQ(n[1][0], n[0][0]);
+    EQ(n[1][1], n[0][1]);
+    CHECK(n[0][0] > 5);
+    for (int sound = 0; sound < 2; sound++) {
+        CHECK(memcmp(when[0][sound], when[1][sound], (size_t)n[0][sound] * sizeof(int64_t)) == 0);
+    }
+    for (int i = 0; i < n[0][0]; i++) {
+        CHECK(soft_one[i] ? what[0][i] == what[1][i] : abs((int)level[0][i] - (int)level[1][i]) <= 32);
+    }
+    // It is out of use for good, after a seek too.
+    extern int pion_ffmpeg_test_has_device(int64_t h);
+    int failed = !pion_ffmpeg_test_has_device(hard);
+    if (failed) {
+        EQ(pion_ffmpeg_reader_hardware(hard), 0);
+        EQ(pion_ffmpeg_reader_seek(hard, 0), 0);
+        CHECK(pion_ffmpeg_reader_next(hard, &y, b) > 0);
+        pion_ffmpeg_free(y);
+        EQ(pion_ffmpeg_reader_hardware(hard), 0);
+    }
+    pion_ffmpeg_test_device_fails(-1, -1, 0);
+    EQ(pion_ffmpeg_reader_close(soft), 0);
+    EQ(pion_ffmpeg_reader_close(hard), 0);
+    return failed;
+}
+
+// Whatever the times of its pictures are, they say nothing about which of them came already.
+static void device_lost_everywhere(const char *path) {
+    int64_t n = 0;
+    for (int at = 0; device_lost(path, 1, at, -1, 0); at++) {
+        CHECK(device_lost(path, THREADS, -1, at, 0));
+        n++;
+    }
+    CHECK(n >= FRAMES);
+}
+
+static void device_lost_anywhere(const char *path) {
+    static const int at[] = {0, 1, 2, 7, 12, 13, 14, 36, FRAMES - 2, FRAMES - 1};
+    int failed = 0;
+    for (int i = 0; i < (int)(sizeof(at) / sizeof(at[0])); i++) {
+        for (int several = 0; several < 2; several++) { // then pictures come packets later
+            int threads = several ? THREADS : 1;
+            failed += device_lost(path, threads, at[i], -1, 0) + device_lost(path, threads, -1, at[i], 0);
+        }
+    }
+    EQ(failed, 40);
+    CHECK(device_lost(path, 1, 2, -1, 420000) && device_lost(path, THREADS, -1, 4, 420000));
+}
+
+// Too much between two keyframes to keep: the device's error comes out, and nothing worse. After the next keyframe that
+// fits (`roomy` pictures later there is room again), or after a seek, FFmpeg's own decoder can take over once more.
+static void device_lost_for_good(const char *path, int roomy, int seek, int fails, int64_t end) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1}, info[9], got = 0;
+    cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
+    pion_ffmpeg_test_device_fails(1 << 30, -1, 1);
+    int64_t h = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(h > 0);
+    uint8_t *out = NULL;
+    int n = 0;
+    while ((got = pion_ffmpeg_reader_next(h, &out, info)) > 0) {
+        pion_ffmpeg_free(out);
+        if (info[0] == PION_FFMPEG_KIND_VIDEO && ++n == roomy) {
+            pion_ffmpeg_test_device_fails(fails, -1, 0);
+            EQ(seek ? pion_ffmpeg_reader_seek(h, 0) : 0, 0);
+        }
+    }
+    EQ(got, end);
+    EQ(n, end != 0 ? roomy + fails : seek ? roomy + FRAMES : FRAMES);
+    pion_ffmpeg_test_device_fails(-1, -1, 0);
+    EQ(pion_ffmpeg_reader_close(h), 0);
+}
+
+// A device that fails at some picture when no more than `kept_bytes` may be kept: how the film ends.
+static void device_lost_small(const char *path, int picture, int64_t kept_bytes, int64_t end) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1}, info[9], got = 0;
+    cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
+    pion_ffmpeg_test_device_fails(picture, -1, kept_bytes);
+    int64_t h = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(h > 0);
+    uint8_t *out = NULL;
+    while ((got = pion_ffmpeg_reader_next(h, &out, info)) > 0) {
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, end);
+    pion_ffmpeg_test_device_fails(-1, -1, 0);
+    EQ(pion_ffmpeg_reader_close(h), 0);
+}
+#else
+static void device_lost_everywhere(const char *path) { (void)path; }
+static void device_lost_small(const char *path, int picture, int64_t kept_bytes, int64_t end) {
+    (void)path, (void)picture, (void)kept_bytes, (void)end;
+}
+static void device_lost_anywhere(const char *path) { (void)path; }
+static void device_lost_for_good(const char *path, int roomy, int seek, int fails, int64_t end) {
+    (void)path, (void)roomy, (void)seek, (void)fails, (void)end;
+}
+#endif
+
+// Copies the video of `from`; packet `same` gets the time of the one before it.
+static void same_time(const char *from, const char *to, int same) {
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL);
+    EQ(avformat_open_input(&in, from, NULL, NULL), 0);
+    CHECK(avformat_find_stream_info(in, NULL) >= 0 && avformat_alloc_output_context2(&out, NULL, NULL, to) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[0]->codecpar) >= 0);
+    st->codecpar->codec_tag = 0;
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    int64_t last = 0;
+    for (int i = 0; av_read_frame(in, pkt) >= 0; av_packet_unref(pkt)) {
+        if (pkt->stream_index == 0) {
+            av_packet_rescale_ts(pkt, in->streams[0]->time_base, st->time_base);
+            pkt->pts = pkt->dts = last = i++ == same ? last : pkt->pts;
+            pkt->stream_index = 0;
+            pkt->pos = -1;
+            CHECK(av_write_frame(out, pkt) >= 0);
+        }
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+}
+
+// A device that fails in files whose times tell little: they start over, two pictures have the same, or B-frames in AVI
+// have none.
+static void test_device_lost_times(void) {
+    char path[512], other[512];
+    make(at(path, "one.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\0mp2\0"), 4000000);
+    FILE *f = fopen(at(other, "twice.ts"), "wb");
+    int64_t len = 0;
+    uint8_t *data = slurp(path, &len);
+    CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len && fwrite(data, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+    free(data);
+    device_lost_everywhere(other);
+    CHECK(unlink(path) == 0 && unlink(other) == 0);
+    make(at(path, "plain.mkv"), NAMES("matroska\0\0mpeg4\0\0g=100\0pcm_s16le\0"), 4000000);
+    same_time(path, at(other, "same.mkv"), 9);
+    device_lost_everywhere(other);
+    CHECK(unlink(path) == 0 && unlink(other) == 0);
+    make(at(path, "b.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nbf=2\0pcm_s16le\0"), 4000000);
+    device_lost_everywhere(path);
+    device_lost_for_good(path, 3, 0, 22, 0); // there is room again from the next keyframe on
+    CHECK(unlink(path) == 0);
+    // Packets of a few bytes count for more than those, so that they are not kept without end either.
+    make(at(path, "small.mkv"), NAMES("matroska\0\0mpeg4\0\0g=600\nsc_threshold=1000000000\nqmin=31\nqmax=31\0pcm_s16le\0"), 1000);
+    device_lost_small(path, 40, 16000, AVERROR_EXTERNAL);
+    CHECK(unlink(path) == 0);
+    // Those before the last keyframe are let go: there is always room for the next ones.
+    make(at(path, "many.mkv"), NAMES("matroska\0\0mpeg4\0\0g=10\nsc_threshold=1000000000\nqmin=31\nqmax=31\0pcm_s16le\0"), 1000);
+    for (int i = 0; i < FRAMES; i++) {
+        device_lost_small(path, i, 8000, 0);
+    }
+    CHECK(unlink(path) == 0);
+}
+
 // What no hardware takes is decoded in software: FFV1 nowhere, MPEG-2 where there is no device.
 static void test_hardware(void) {
     char path[512];
     make(at(path, "soft.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
     EQ(both_ways(path), 0);
+    device_lost_anywhere(path);
     CHECK(unlink(path) == 0);
     make(at(path, "soft.ts"), NAMES("mpegts\0\0mpeg2video\0\0\0mp2\0"), 4000000);
     printf("MPEG-2: %d pictures decoded in hardware\n", both_ways(path));
+    device_lost_anywhere(path);
+    device_lost_for_good(path, 3, 0, 2, AVERROR_EXTERNAL);
+    device_lost_for_good(path, 3, 0, 7, AVERROR_EXTERNAL); // the next keyframe (picture 10) is there, but not yet shown
+    device_lost_for_good(path, 3, 0, 14, 0);
+    device_lost_for_good(path, 3, 1, 0, 0);
     CHECK(unlink(path) == 0);
 }
 
@@ -944,6 +1165,7 @@ static void encoder_in(const char *encoder, const char *format, int variable_rat
     EQ(n, FRAMES);
     EQ(pion_ffmpeg_reader_close(r), 0);
     n = both_ways(path);
+    device_lost_anywhere(path);
     CHECK(unlink(path) == 0);
     printf("ok %s %s%s, %d pictures decoded in hardware\n", encoder, format, variable_rate ? ", variable rate" : "", n);
 }
@@ -1691,22 +1913,10 @@ static void faster_than_the_container(void) {
     pion_ffmpeg_free(file);
 }
 
-// FFmpeg's encoder threads look like races to a sanitizer that did not see FFmpeg being built.
-#if defined(__SANITIZE_THREAD__)
-#define ENCODER_THREADS 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define ENCODER_THREADS 1
-#endif
-#endif
-#if !defined(ENCODER_THREADS)
-#define ENCODER_THREADS 4
-#endif
-
 // How large a film of a wanted bit rate gets, of more pictures than `TIMES` in the bridge. Those of a variable rate
 // have to come back with their times.
 static int64_t size_at(const char *names, int64_t names_len, int variable_rate) {
-    const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 200000, ENCODER_THREADS, 0, 0, 0, 0, variable_rate};
+    const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 200000, THREADS, 0, 0, 0, 0, variable_rate};
     static uint8_t rgba[W * H * 4];
     uint8_t *file = NULL;
     uint32_t noise = 1;
@@ -6135,6 +6345,7 @@ int main(void) {
     test_no_index();
     test_damaged();
     test_hardware();
+    test_device_lost_times();
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
     test_encoder("h264_videotoolbox", "videotoolbox_vld");
     test_encoder("h264_mf", "");

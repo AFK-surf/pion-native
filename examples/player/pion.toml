@@ -1,0 +1,21 @@
+[package]
+name = "player"
+version = "0.1.0"
+edition = "2026"
+license = "MIT"
+
+[native]
+allow_deps = ["halt", "host", "hostapi"]
+
+[dependencies]
+ffmpeg = { path = "../../packages/ffmpeg" }
+ffmpeg_player = { path = "../../packages/ffmpeg_player" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "904512fe6d2a276addbec318df25c9a0c21362a2", subdir = "packages/host" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "904512fe6d2a276addbec318df25c9a0c21362a2", subdir = "packages/hostapi" }
+headless = { git = "https://github.com/AFK-surf/invar.git", rev = "904512fe6d2a276addbec318df25c9a0c21362a2", subdir = "packages/headless" }
+icons = { git = "https://github.com/AFK-surf/invar.git", rev = "904512fe6d2a276addbec318df25c9a0c21362a2", subdir = "packages/icons" }
+paint = { git = "https://github.com/AFK-surf/invar.git", rev = "904512fe6d2a276addbec318df25c9a0c21362a2", subdir = "packages/paint" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "904512fe6d2a276addbec318df25c9a0c21362a2", subdir = "packages/signals" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "904512fe6d2a276addbec318df25c9a0c21362a2", subdir = "packages/view" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "904512fe6d2a276addbec318df25c9a0c21362a2", subdir = "packages/ui" }
+lg = { git = "https://github.com/AFK-surf/invar.git", rev = "904512fe6d2a276addbec318df25c9a0c21362a2", subdir = "packages/lg" }

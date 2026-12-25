@@ -1,0 +1,189 @@
+///| Deterministic UI, keyboard, HUD auto-hide, and Liquid Glass audit test for `examples/player`
+///| using `FakeAudioOut`, `ui::Worker::inline`, and `ui::Tester`.
+
+import "ffmpeg"
+import "ffmpeg_player"
+import "lg"
+import "ui"
+import "view"
+
+fn make_test_mkv_bytes(with_subs : Bool) -> Bytes {
+  let w = 160
+  let h = 90
+  let fps = 20
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, fps),
+    encoder: "mpeg4",
+    bit_rate: 400000L,
+    options: [("g", "20"), ("bf", "0")],
+  }
+  let acfg = [
+    ffmpeg::AudioConfig::{
+      ..ffmpeg::audio_config(48000, 2),
+      encoder: "aac",
+      bit_rate: 96000L,
+    },
+  ]
+  let scfg = if with_subs {
+    [
+      ffmpeg::subtitles_config([
+        ffmpeg::cue(0L, 1_500_000L, "你好，世界"),
+        ffmpeg::cue(1_600_000L, 3_000_000L, "Hello world"),
+      ]),
+    ]
+  } else {
+    []
+  }
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(vcfg),
+    audio: acfg,
+    subtitles: scfg,
+  }
+  let wr = match ffmpeg::Writer::open_memory(cfg) {
+    Ok(w) => w
+    Err(e) => panic("open_memory: \{e.message()}")
+  }
+  let pic = Bytes::new(w * h * 4)
+  for f in 0..<40 {
+    for i in 0..<(w * h) {
+      pic[i * 4] = ((f * 6) & 255).to_byte()
+      pic[i * 4 + 1] = 80.to_byte()
+      pic[i * 4 + 2] = 160.to_byte()
+      pic[i * 4 + 3] = 255.to_byte()
+    }
+    let _ = wr.write_video(pic)
+  }
+  let pcm = Bytes::new(1024 * 4)
+  for _ in 0..<94 {
+    let _ = wr.write_audio(pcm)
+  }
+  match wr.finish_bytes() {
+    Ok(b) => b
+    Err(e) => panic("finish_bytes: \{e.message()}")
+  }
+}
+
+test "format_time_us formats seconds, minutes, and hours" {
+  debug_assert(format_time_us(-500_000L) == "00:00", "negative clamps to 00:00")
+  debug_assert(format_time_us(0L) == "00:00", "0s format")
+  debug_assert(format_time_us(65_000_000L) == "01:05", "65s format")
+  debug_assert(format_time_us(3_661_000_000L) == "1:01:01", "1h1m1s format")
+}
+
+test "player UI plays, handles keyboard shortcuts, hides subtitle button when absent, and passes LG audit" {
+  lg::set_dark(Some(true))
+  let sink = ffmpeg_player::FakeAudioOut::new(
+    sample_rate = 48000,
+    channels = 2,
+    buffer_ms = 200,
+    latency_ms = 20,
+    virtual_clock = true,
+  )
+  let opts = ffmpeg_player::PlayerOptions::{
+    ..ffmpeg_player::player_options(),
+    audio_sink: Some(sink),
+  }
+  let app = PlayerApp::new(zh=false)
+  let worker = ui::Worker::inline(fn(cmd : PlayerCmd, emit : (PlayerEv) -> Unit) -> Unit {
+    handle_player_cmd(cmd, emit, opts, false)
+  })
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_player_view(root, app, worker) },
+    w=960.0,
+    h=540.0,
+    theme=lg::ui_theme,
+  )
+
+  // Attach a clip without subtitles: Subtitles button must stay hidden.
+  let p_nosub = match ffmpeg_player::Player::open_bytes(make_test_mkv_bytes(false), opts) {
+    Ok(p) => p
+    Err(e) => panic("open nosub: \{e.message()}")
+  }
+  app.attach(p_nosub, "clip.mkv", [].to_imm())
+  t.frame(ms=16.0)
+  debug_assert(t.find("Subtitles").is_none(), "subtitle menu hidden when media has no subtitle tracks")
+
+  // Attach a clip with subtitles: Subtitles button appears and video uploads.
+  // Use a fresh FakeAudioOut because closing p_nosub closes its audio sink.
+  let sink2 = ffmpeg_player::FakeAudioOut::new(
+    sample_rate = 48000,
+    channels = 2,
+    buffer_ms = 200,
+    latency_ms = 20,
+    virtual_clock = true,
+  )
+  let opts2 = ffmpeg_player::PlayerOptions::{
+    ..ffmpeg_player::player_options(),
+    audio_sink: Some(sink2),
+  }
+  let p_sub = match ffmpeg_player::Player::open_bytes(make_test_mkv_bytes(true), opts2) {
+    Ok(p) => p
+    Err(e) => panic("open sub: \{e.message()}")
+  }
+  app.attach(p_sub, "sub.mkv", [(2, "中文")].to_imm())
+  let mut advanced = 0L
+  let deadline = ffmpeg_player::mono_us() + 3_000_000L
+  while !app.has_frame.get() && ffmpeg_player::mono_us() < deadline {
+    if advanced < 200_000L {
+      sink2.advance_us(20_000L)
+      advanced = advanced + 20_000L
+    }
+    app.poll_frame()
+    t.frame(ms=16.0)
+  }
+  debug_assert(app.has_frame.get(), "video frame uploaded")
+  debug_assert(app.is_playing.get(), "playing after attach")
+  debug_assert(t.find("Subtitles").is_some(), "subtitle menu shown when media has subtitle tracks")
+  debug_assert(t.find("1×").is_some(), "speed button shows 1×")
+  lg::assert_no_nested_glass(t, label="player_hud")
+
+  // Space pauses & resumes
+  debug_assert(app.handle_key(ui::key_space, 0), "Space handled")
+  t.frame(ms=16.0)
+  debug_assert(!app.is_playing.get(), "Space paused")
+  debug_assert(app.handle_key(ui::key_space, 0), "Space handled again")
+  t.frame(ms=16.0)
+  debug_assert(app.is_playing.get(), "Space resumed")
+
+  // Volume Up/Down & Mute (`M`)
+  debug_assert(app.handle_key(ui::key_code_down, 0), "Down arrow handled")
+  debug_assert(app.volume_pct.get() < 96.0, "Down reduced volume")
+  debug_assert(app.handle_key(1109, 0), "M handled")
+  debug_assert(app.muted.get(), "M muted")
+  debug_assert(app.handle_key(1109, 0), "M unmuted")
+  debug_assert(!app.muted.get(), "M restored volume")
+
+  // Speed `[` / `]`
+  debug_assert(app.handle_key(1093, 0), "] handled")
+  debug_assert(app.rate_index.get() == 2, "] bumped speed to 1.5x")
+  debug_assert(app.handle_key(1091, 0), "[ handled")
+  debug_assert(app.rate_index.get() == 1, "[ lowered speed back to 1x")
+
+  // Audio-only file keeps title bar and HUD visible even after inactivity timeout.
+  let sink3 = ffmpeg_player::FakeAudioOut::new(
+    sample_rate = 48000,
+    channels = 2,
+    buffer_ms = 200,
+    latency_ms = 20,
+    virtual_clock = true,
+  )
+  let opts3 = ffmpeg_player::PlayerOptions::{
+    ..ffmpeg_player::player_options(),
+    audio_sink: Some(sink3),
+  }
+  let p_audio = match ffmpeg_player::Player::open_bytes(make_test_mkv_bytes(false), opts3) {
+    Ok(p) => p
+    Err(e) => panic("open audio-only: \{e.message()}")
+  }
+  app.attach(p_audio, "song.flac", [].to_imm(), has_video=false)
+  app.last_activity_us = ffmpeg_player::mono_us() - 5_000_000L
+  app.poll_frame()
+  t.frame(ms=16.0)
+  debug_assert(app.hud_visible.get(), "audio-only keeps title and HUD visible after inactivity")
+
+  app.close()
+  worker.close()
+  t.dispose()
+}

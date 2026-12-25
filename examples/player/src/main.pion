@@ -1,0 +1,943 @@
+///| Minimal desktop video player built on `ffmpeg_player` + `AFK-surf/invar`.
+///| Run: `pionc run examples/player -- /path/to/video.mkv`
+
+import "ffmpeg"
+import "ffmpeg_player"
+import "headless"
+import "host"
+import "hostapi"
+import "icons"
+import "lg"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+pub enum PlayerCmd {
+  OpenFile(String)
+}
+
+pub enum PlayerEv {
+  Opened(ffmpeg_player::Player, String, Bool, ImmArray[(Int, String)])
+  OpenFailed(String)
+}
+
+pub fn format_time_us(us : Int64) -> String {
+  let clamped = if us < 0L { 0L } else { us }
+  let total_s = clamped / 1_000_000L
+  let hrs = total_s / 3600L
+  let mins = (total_s % 3600L) / 60L
+  let secs = total_s % 60L
+  let s = if secs < 10L { "0\{secs}" } else { "\{secs}" }
+  let m = if mins < 10L { "0\{mins}" } else { "\{mins}" }
+  if hrs > 0L { "\{hrs}:\{m}:\{s}" } else { "\{m}:\{s}" }
+}
+
+fn basename(path : String) -> String {
+  let mut last = -1
+  let n = path.length()
+  for i in 0..<n {
+    let b = path.code_unit_at(i).to_int()
+    if b == 47 || b == 92 { last = i }
+  }
+  if last >= 0 && last + 1 < n { path.slice(last + 1, n) } else { path }
+}
+
+fn is_zh_env(world : World) -> Option[Bool] {
+  match env_get(world, "LC_ALL") {
+    Some(v) if v != "" => return Some(v.starts_with("zh"))
+    _ => ()
+  }
+  match env_get(world, "LANG") {
+    Some(v) if v != "" => return Some(v.starts_with("zh"))
+    _ => ()
+  }
+  None
+}
+
+fn is_zh_locale() -> Bool {
+  let langs = hostapi::preferred_languages()
+  if langs.length() > 0 && langs[0].starts_with("zh") {
+    return true
+  }
+  hostapi::system_locale().starts_with("zh")
+}
+
+fn tr(zh : Bool, c : String, e : String) -> String {
+  if zh { c } else { e }
+}
+
+fn rate_for(idx : Int) -> Float {
+  match idx {
+    0 => 0.5
+    1 => 1.0
+    2 => 1.5
+    3 => 2.0
+    _ => 1.0
+  }
+}
+
+fn rate_label(idx : Int) -> String {
+  match idx {
+    0 => "0.5×"
+    1 => "1×"
+    2 => "1.5×"
+    3 => "2×"
+    _ => "1×"
+  }
+}
+
+fn tabular_look(size : Double, weight : Int) -> view::WordsLook {
+  view::WordsLook::{ ..lg::words_at(size, weight=weight), tabular: Some(true) }
+}
+
+/// Probe video presence and subtitle tracks before handing the file to `Player::open`.
+fn probe_media(path : String, zh : Bool) -> (Bool, ImmArray[(Int, String)]) {
+  let out : Array[(Int, String)] = []
+  let mut has_video = false
+  match ffmpeg::Reader::open(path, ffmpeg::read_options()) {
+    Ok(r) => {
+      match r.info() {
+        Ok(info) => {
+          let mut idx = 0
+          for st in info.streams {
+            if st.kind == ffmpeg::StreamKind::Video {
+              has_video = true
+            } else if st.kind == ffmpeg::StreamKind::Subtitle {
+              let label = match st.tag("title") {
+                Some(t) if t != "" => t
+                _ => match st.tag("language") {
+                  Some(l) if l != "" => l
+                  _ => tr(zh, "字幕 \{idx + 1}", "Track \{idx + 1}")
+                }
+              }
+              out.push((st.index, label))
+              idx = idx + 1
+            }
+          }
+        }
+        Err(_) => ()
+      }
+      let _ = r.close()
+    }
+    Err(_) => ()
+  }
+  (has_video, out.to_imm())
+}
+
+/// Pure worker handler: keeps blocking file open off the UI thread.
+pub fn handle_player_cmd(
+  cmd : PlayerCmd,
+  emit : (PlayerEv) -> Unit,
+  opts : ffmpeg_player::PlayerOptions,
+  zh : Bool = false,
+) -> Unit {
+  match cmd {
+    PlayerCmd::OpenFile(path) => {
+      let (has_video, subs) = probe_media(path, zh)
+      match ffmpeg_player::Player::open(path, opts) {
+        Ok(p) => emit(PlayerEv::Opened(p, basename(path), has_video, subs))
+        Err(e) => emit(PlayerEv::OpenFailed(tr(zh, "无法打开：\{e.message()}", "Cannot open: \{e.message()}")))
+      }
+    }
+  }
+}
+
+/// Target presentation timestamp for `Player::picture(at_mono_us=...)` derived from Invar's
+/// frame target clock (`ui::clock_now()`) relative to `hostapi::now()`.
+fn next_present_mono_us() -> Option[Int64] {
+  let lead_ms = ui::clock_now() - hostapi::now()
+  if lead_ms > 0.0 && lead_ms <= 100.0 {
+    Some(ffmpeg_player::mono_us() + (lead_ms * 1000.0).to_int64())
+  } else {
+    None
+  }
+}
+
+pub struct PlayerApp {
+  mut player : Option[ffmpeg_player::Player]
+  mut video_target : Option[ui::ShaderTarget]
+  mut active_pick : Option[hostapi::Pick]
+  mut pick_exit_on_cancel : Bool
+  mut window_sized : Bool
+  mut scrubbing : Bool
+  mut saved_volume : Double
+  mut last_activity_us : Int64
+  zh : Bool
+  pub title : signals::Signal[String]
+  pub error_text : signals::Signal[String]
+  pub has_video : signals::Signal[Bool]
+  pub has_frame : signals::Signal[Bool]
+  pub frames_uploaded : signals::Signal[Int]
+  pub subtitle_text : signals::Signal[String]
+  pub is_playing : signals::Signal[Bool]
+  pub position_ms : signals::Signal[Double]
+  pub duration_ms : signals::Signal[Double]
+  pub progress : signals::Signal[Double]
+  pub volume_pct : signals::Signal[Double]
+  pub muted : signals::Signal[Bool]
+  pub rate_index : signals::Signal[Int]
+  pub sub_tracks : signals::Signal[ImmArray[(Int, String)]]
+  pub active_sub : signals::Signal[Option[Int]]
+  pub hud_visible : signals::Signal[Bool]
+  pub bar_hovered : signals::Signal[Bool]
+  pub speed_open : signals::Signal[Bool]
+  pub sub_open : signals::Signal[Bool]
+  pub is_fullscreen : signals::Signal[Bool]
+  pub pick_open : signals::Signal[Bool]
+  pub opening : signals::Signal[Bool]
+}
+
+pub fn PlayerApp::new(zh : Bool = is_zh_locale()) -> PlayerApp {
+  PlayerApp::{
+    player: None,
+    video_target: None,
+    active_pick: None,
+    pick_exit_on_cancel: false,
+    window_sized: false,
+    scrubbing: false,
+    saved_volume: 100.0,
+    last_activity_us: ffmpeg_player::mono_us(),
+    zh,
+    title: signals::signal(""),
+    error_text: signals::signal(""),
+    has_video: signals::signal(true),
+    has_frame: signals::signal(false),
+    frames_uploaded: signals::signal(0),
+    subtitle_text: signals::signal(""),
+    is_playing: signals::signal(false),
+    position_ms: signals::signal(0.0),
+    duration_ms: signals::signal(0.0),
+    progress: signals::signal(0.0),
+    volume_pct: signals::signal(100.0),
+    muted: signals::signal(false),
+    rate_index: signals::signal(1),
+    sub_tracks: signals::signal([].to_imm()),
+    active_sub: signals::signal(None),
+    hud_visible: signals::signal(true),
+    bar_hovered: signals::signal(false),
+    speed_open: signals::signal(false),
+    sub_open: signals::signal(false),
+    is_fullscreen: signals::signal(false),
+    pick_open: signals::signal(false),
+    opening: signals::signal(false),
+  }
+}
+
+pub fn PlayerApp::touch_hud(self : PlayerApp) -> Unit {
+  self.last_activity_us = ffmpeg_player::mono_us()
+  if !self.hud_visible.get() {
+    self.hud_visible.set(true)
+  }
+}
+
+pub fn PlayerApp::open_dialog(self : PlayerApp, exit_on_cancel : Bool) -> Unit {
+  if self.active_pick is Some(_) { return }
+  match hostapi::pick(hostapi::PickKind::Files, by_path=true) {
+    Some(pk) => {
+      self.active_pick = Some(pk)
+      self.pick_open.set(true)
+      self.pick_exit_on_cancel = exit_on_cancel
+    }
+    None => if exit_on_cancel { hostapi::exit(0) }
+  }
+}
+
+pub fn PlayerApp::attach(
+  self : PlayerApp,
+  p : ffmpeg_player::Player,
+  label : String,
+  subs : ImmArray[(Int, String)],
+  has_video : Bool = true,
+) -> Unit {
+  if let Some(old) = self.player { old.close() }
+  self.player = Some(p)
+  self.window_sized = false
+  self.title.set(label)
+  ui::set_window_title(label)
+  self.error_text.set("")
+  self.has_video.set(has_video)
+  self.has_frame.set(false)
+  self.rate_index.set(1)
+  self.muted.set(false)
+  self.volume_pct.set(100.0)
+  self.saved_volume = 100.0
+  self.sub_tracks.set(subs)
+  if subs.length() > 0 {
+    let first_id = subs[0].0
+    let _ = p.select_subtitles(Some(first_id))
+    self.active_sub.set(Some(first_id))
+  } else {
+    self.active_sub.set(None)
+    self.subtitle_text.set("")
+  }
+  self.touch_hud()
+  let _ = p.play()
+  self.poll_frame()
+}
+
+pub fn PlayerApp::close(self : PlayerApp) -> Unit {
+  if let Some(p) = self.player {
+    p.close()
+    self.player = None
+  }
+  if let Some(t) = self.video_target {
+    t.destroy()
+    self.video_target = None
+  }
+}
+
+/// Resize the window once per opened file to match the video aspect ratio (<= 80% of screen).
+fn PlayerApp::fit_window(self : PlayerApp, vw : Int, vh : Int) -> Unit {
+  if self.window_sized || vw <= 0 || vh <= 0 || ui::full_screen() { return }
+  self.window_sized = true
+  let (sx, sy, sw, sh) = hostapi::screen_work_area_at_cursor()
+  if sw < 320.0 || sh < 240.0 { return }
+  let max_w = sw * 0.8
+  let max_h = sh * 0.8
+  let scale = (max_w / vw.to_double()).min(max_h / vh.to_double()).min(1.0)
+  let w = (vw.to_double() * scale).max(480.0)
+  let h = (vh.to_double() * scale).max(270.0)
+  let x = sx + (sw - w) * 0.5
+  let y = sy + (sh - h) * 0.5
+  hostapi::window_set_frame(0, x, y, w, h)
+}
+
+pub fn PlayerApp::poll_frame(self : PlayerApp) -> Unit {
+  self.is_fullscreen.set(ui::full_screen())
+  // Auto-hide floating HUD after 2.5s of pointer inactivity while playing video.
+  // Audio-only files keep the title bar and controls visible permanently.
+  let keep_hud = !self.is_playing.get() ||
+  !self.has_video.get() ||
+  self.bar_hovered.get() ||
+  self.speed_open.get() ||
+  self.sub_open.get() ||
+  self.scrubbing ||
+  self.error_text.get() != ""
+  if keep_hud {
+    if !self.hud_visible.get() { self.hud_visible.set(true) }
+  } else if ffmpeg_player::mono_us() - self.last_activity_us >= 2_500_000L {
+    if self.hud_visible.get() { self.hud_visible.set(false) }
+  }
+
+  let p = match self.player {
+    Some(p) => p
+    None => return
+  }
+  match p.picture(at_mono_us=next_present_mono_us()) {
+    ffmpeg_player::PictureResult::New(frame) => {
+      if let Some(target) = self.video_target {
+        let _ = target.upload_rgba(frame.rgba, frame.width, frame.height)
+      }
+      self.fit_window(frame.width, frame.height)
+      self.frames_uploaded.set(self.frames_uploaded.get() + 1)
+      if !self.has_frame.get() { self.has_frame.set(true) }
+    }
+    _ => ()
+  }
+  let st = p.state()
+  let playing = st.status == ffmpeg_player::PlaybackStatus::Playing ||
+  st.status == ffmpeg_player::PlaybackStatus::Buffering
+  self.is_playing.set(playing)
+  if st.status == ffmpeg_player::PlaybackStatus::Failed {
+    let at = format_time_us(st.position_us)
+    self.error_text.set(
+      tr(self.zh, "视频在 \{at} 处损坏，无法继续播放", "Video damaged at \{at}"),
+    )
+  }
+  let dur_ms = (st.duration_us.unwrap_or(0L).max(0L)).to_double() / 1000.0
+  self.duration_ms.set(dur_ms)
+  if !self.scrubbing {
+    let pos_ms = (st.position_us.max(0L)).to_double() / 1000.0
+    self.position_ms.set(pos_ms)
+    let ratio = if dur_ms > 0.0 { (pos_ms / dur_ms).max(0.0).min(1.0) } else { 0.0 }
+    self.progress.set(ratio)
+  }
+  if self.active_sub.get() is Some(_) {
+    match p.subtitle() {
+      Some(cue) => self.subtitle_text.set(cue.text)
+      None => self.subtitle_text.set("")
+    }
+  } else {
+    self.subtitle_text.set("")
+  }
+}
+
+pub fn PlayerApp::toggle_play_pause(self : PlayerApp) -> Unit {
+  self.touch_hud()
+  let p = match self.player {
+    Some(p) => p
+    None => return
+  }
+  if self.is_playing.get() {
+    let _ = p.pause()
+    self.is_playing.set(false)
+  } else {
+    let st = p.state()
+    if st.status == ffmpeg_player::PlaybackStatus::Ended {
+      let _ = p.seek(0L)
+    }
+    let _ = p.play()
+    self.is_playing.set(true)
+  }
+}
+
+pub fn PlayerApp::seek_ms(self : PlayerApp, target_ms : Double) -> Unit {
+  let p = match self.player {
+    Some(p) => p
+    None => return
+  }
+  let dur = self.duration_ms.get()
+  let clamped = if dur > 0.0 { target_ms.max(0.0).min(dur) } else { target_ms.max(0.0) }
+  let _ = p.seek((clamped * 1000.0).to_int64())
+  self.position_ms.set(clamped)
+  if dur > 0.0 { self.progress.set((clamped / dur).max(0.0).min(1.0)) }
+}
+
+pub fn PlayerApp::seek_ratio(self : PlayerApp, ratio : Double) -> Unit {
+  let dur = self.duration_ms.get()
+  if dur <= 0.0 { return }
+  let r = ratio.max(0.0).min(1.0)
+  self.progress.set(r)
+  self.seek_ms(r * dur)
+}
+
+pub fn PlayerApp::set_volume_pct(self : PlayerApp, pct : Double) -> Unit {
+  let clamped = pct.max(0.0).min(100.0)
+  self.volume_pct.set(clamped)
+  self.muted.set(clamped <= 0.01)
+  if clamped > 0.01 { self.saved_volume = clamped }
+  if let Some(p) = self.player {
+    let _ = p.set_volume((clamped / 100.0).to_float())
+  }
+}
+
+pub fn PlayerApp::toggle_mute(self : PlayerApp) -> Unit {
+  if self.muted.get() {
+    let v = if self.saved_volume > 1.0 { self.saved_volume } else { 100.0 }
+    self.set_volume_pct(v)
+  } else {
+    self.saved_volume = self.volume_pct.get()
+    self.set_volume_pct(0.0)
+  }
+}
+
+pub fn PlayerApp::select_rate_index(self : PlayerApp, idx : Int) -> Unit {
+  let clamped = idx.max(0).min(3)
+  self.rate_index.set(clamped)
+  if let Some(p) = self.player {
+    let _ = p.set_rate(rate_for(clamped))
+  }
+}
+
+pub fn PlayerApp::select_subtitles(self : PlayerApp, id : Option[Int]) -> Unit {
+  self.active_sub.set(id)
+  if id is None { self.subtitle_text.set("") }
+  if let Some(p) = self.player {
+    let _ = p.select_subtitles(id)
+  }
+}
+
+pub fn PlayerApp::toggle_fullscreen(self : PlayerApp) -> Unit {
+  hostapi::set_full_screen(!ui::full_screen())
+  self.is_fullscreen.set(ui::full_screen())
+}
+
+pub fn PlayerApp::handle_key(self : PlayerApp, code : Int, mods : Int) -> Bool {
+  self.touch_hud()
+  let has_cmd_or_ctrl = (mods & (ui::mod_cmd | ui::mod_ctrl)) != 0
+  if has_cmd_or_ctrl && (code == 1111 || code == 1079) {
+    self.open_dialog(false)
+    return true
+  }
+  if mods != 0 { return false }
+  if code == ui::key_space { self.toggle_play_pause(); return true }
+  if code == ui::key_code_left { self.seek_ms(self.position_ms.get() - 5000.0); return true }
+  if code == ui::key_code_right { self.seek_ms(self.position_ms.get() + 5000.0); return true }
+  if code == ui::key_code_up { self.set_volume_pct(self.volume_pct.get() + 5.0); return true }
+  if code == ui::key_code_down { self.set_volume_pct(self.volume_pct.get() - 5.0); return true }
+  if code == 1109 || code == 1077 { self.toggle_mute(); return true } // M
+  if code == 1102 || code == 1070 { self.toggle_fullscreen(); return true } // F
+  if code == ui::key_escape && ui::full_screen() { hostapi::set_full_screen(false); return true }
+  if code == 1091 { self.select_rate_index(self.rate_index.get() - 1); return true } // [
+  if code == 1093 { self.select_rate_index(self.rate_index.get() + 1); return true } // ]
+  false
+}
+
+/// Two-corner fullscreen vector glyph matching `icons::icon_node` stroke weight.
+fn fullscreen_icon(parent : view::View, ink : () -> Int64, active : () -> Bool) -> Unit {
+  let shapes = fn() -> Array[paint::Shape] {
+    let c = ink()
+    let lines : Array[(Array[Double], Bool)] = if active() {
+      [
+        ([6.0, 2.5, 6.0, 6.0, 2.5, 6.0], false),
+        ([10.0, 13.5, 10.0, 10.0, 13.5, 10.0], false),
+        ([10.0, 2.5, 10.0, 6.0, 13.5, 6.0], false),
+        ([6.0, 13.5, 6.0, 10.0, 2.5, 10.0], false),
+      ]
+    } else {
+      [
+        ([2.5, 6.0, 2.5, 2.5, 6.0, 2.5], false),
+        ([10.0, 2.5, 13.5, 2.5, 13.5, 6.0], false),
+        ([13.5, 10.0, 13.5, 13.5, 10.0, 13.5], false),
+        ([6.0, 13.5, 2.5, 13.5, 2.5, 10.0], false),
+      ]
+    }
+    [paint::shape_of(lines, stroke=c, width=1.6)]
+  }
+  let _ = parent.box(fn(n : view::View) -> Unit {
+    let _ = n
+    .width(view::Live::Is(Some(16.0)))
+    .height(view::Live::Is(Some(16.0)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .shapes(view::Live::By(shapes))
+  })
+}
+
+/// White subtitle text with a crisp 4-way black outline so it reads cleanly over any frame.
+fn build_subtitle(stage : view::View, app : PlayerApp) -> Unit {
+  stage.show(
+    fn() -> Bool { app.subtitle_text.get() != "" },
+    fn(wrap : view::View) -> Unit {
+      let _ = wrap
+      .over(true)
+      .over_at(view::Live::By(fn() {
+        (Some(32.0), None, Some(32.0), Some(if app.hud_visible.get() { 86.0 } else { 28.0 }))
+      }))
+      .align_items(view::Along::Middle)
+      .points(view::Live::Is(false))
+      let look = lg::words_at(20.0, weight=600, wrap=true)
+      wrap.box(fn(stack : view::View) -> Unit {
+        let _ = stack.points(view::Live::Is(false))
+        let offsets : Array[(Double, Double)] = [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2)]
+        for off in offsets {
+          let _ = stack.box(fn(o : view::View) -> Unit {
+            let _ = o
+            .over(true, edges=(Some(off.0), Some(off.1), None, None))
+            .points(view::Live::Is(false))
+            .words(app.subtitle_text, look=look, ink=0x000000E8L)
+            .words_centered(view::Live::Is(true))
+          })
+        }
+        let _ = stack.box(fn(fg : view::View) -> Unit {
+          let _ = fg
+          .points(view::Live::Is(false))
+          .words(app.subtitle_text, look=look, ink=0xFFFFFFFFL)
+          .words_centered(view::Live::Is(true))
+        })
+      })
+    },
+  )
+}
+
+pub fn build_player_view(
+  root : view::View,
+  app : PlayerApp,
+  worker : ui::Worker[PlayerCmd, PlayerEv],
+  initial_path : String = "",
+) -> Unit {
+  let target = ui::ShaderTarget::new(2, 2)
+  app.video_target = Some(target)
+
+  worker.bind(fn(ev : PlayerEv) -> Unit {
+    app.opening.set(false)
+    match ev {
+      PlayerEv::Opened(p, label, has_video, subs) => app.attach(p, label, subs, has_video=has_video)
+      PlayerEv::OpenFailed(msg) => app.error_text.set(msg)
+    }
+  })
+
+  if initial_path != "" {
+    app.opening.set(true)
+    let _ = worker.send(PlayerCmd::OpenFile(initial_path))
+  }
+
+  // Poll native file picker when open.
+  let _ = ui::on_before_frame(fn() -> Unit {
+    if let Some(pk) = app.active_pick {
+      if let Some(files) = pk.files() {
+        app.active_pick = None
+        app.pick_open.set(false)
+        if files.length() > 0 && files[0].src != "" {
+          app.opening.set(true)
+          let _ = worker.send(PlayerCmd::OpenFile(files[0].src))
+        } else if app.pick_exit_on_cancel && app.player is None {
+          hostapi::exit(0)
+        }
+      }
+    }
+  })
+
+  // Drive ~60 Hz polling ONLY while playing, opening, or picking a file so paused CPU stays near 0%.
+  root.show(
+    fn() -> Bool { app.is_playing.get() || app.opening.get() || app.pick_open.get() },
+    fn(ticker : view::View) -> Unit {
+      let _ = ticker
+      .over(true, edges=(Some(0.0), Some(0.0), None, None))
+      .width(1.0)
+      .height(1.0)
+      .points(view::Live::Is(false))
+      .while_active_every(16.0, fn() -> Unit { app.poll_frame() })
+    },
+  )
+
+  let _ = root.on_window_pointer(fn(pt : Option[(Double, Double)]) -> Unit {
+    if pt is Some(_) { app.touch_hud() }
+  })
+
+  // Accept drag-and-drop video files anywhere on the window.
+  let _ = ui::paths_onto(
+    root,
+    held=fn(_pt) { () },
+    take=fn(_x, _y) {
+      Some(fn(paths : Array[ui::DroppedPath]) -> Unit {
+        for p in paths {
+          if !p.dir && p.path != "" {
+            let _ = worker.send(PlayerCmd::OpenFile(p.path))
+            break
+          }
+        }
+      })
+    },
+  )
+
+  // Full-bleed cinema stage: pure black letterbox, zero borders or cards.
+  let _ = root.fill().ground(0x000000FFL).clip()
+
+  root.box(fn(pic : view::View) -> Unit {
+    target.bind(pic)
+    let _ = ui::shader_view(pic, target)
+    .fill()
+    .image_contains(true)
+    .image_fades(false)
+    .group_alpha(view::Live::By(fn() { if app.has_video.get() { 1.0 } else { 0.0 } }))
+    .says(view::Live::Is(Some(view::said(view::Role::Button, label=tr(app.zh, "视频画面", "Video")))))
+    .on_press(fn() { app.toggle_play_pause() })
+  })
+
+  // Audio-only files: keep the track title centered on the stage so the window is never blank black.
+  root.show(
+    fn() -> Bool { !app.has_video.get() && app.title.get() != "" && app.error_text.get() == "" },
+    fn(audio_box : view::View) -> Unit {
+      let _ = audio_box
+      .over(true, edges=(Some(32.0), Some(32.0), Some(32.0), Some(88.0)))
+      .lies_along(view::Lies::Middle)
+      .align_items(view::Along::Middle)
+      .points(view::Live::Is(false))
+      let _ = audio_box.box(fn(t : view::View) -> Unit {
+        let _ = t
+        .words(app.title, look=lg::words_at(22.0, weight=600, wrap=true), ink=0xF5F5F7E8L)
+        .words_centered(view::Live::Is(true))
+      })
+    },
+  )
+
+  // Corrupt / open error: one concise sentence on black, still allowing Cmd+O or drag-drop.
+  root.show(
+    fn() -> Bool { app.error_text.get() != "" },
+    fn(err_box : view::View) -> Unit {
+      let _ = err_box
+      .over(true, edges=(Some(32.0), Some(32.0), Some(32.0), Some(32.0)))
+      .lies_along(view::Lies::Middle)
+      .align_items(view::Along::Middle)
+      .points(view::Live::Is(false))
+      let _ = err_box.box(fn(t : view::View) -> Unit {
+        let _ = t.words(app.error_text, look=lg::words_at(15.0, weight=500, wrap=true), ink=0xF5F5F7E0L)
+      })
+    },
+  )
+
+  build_subtitle(root, app)
+
+  // Transparent overlay titlebar with subtle top-to-bottom dark gradient scrim (fades out with HUD).
+  root.box(fn(top : view::View) -> Unit {
+    let _ = top
+    .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None))
+    .height(56.0)
+    .padding((0.0, 0.0, 0.0, 18.0))
+    .row(true)
+    .lies_along(view::Lies::Middle)
+    .align_items(view::Along::Middle)
+    .gradient(view::Live::Is(Some(paint::linear_gradient(from=0x000000D0L, to=0x00000000L, angle=180.0))))
+    .group_alpha(view::Live::By(fn() { if app.hud_visible.get() { 1.0 } else { 0.0 } }))
+    .points(view::Live::By(fn() { app.hud_visible.get() }))
+    .on_drag(fn(_d : view::Drag) -> Unit { hostapi::window_drag() })
+    let _ = top.box(fn(lbl : view::View) -> Unit {
+      let _ = lbl
+      .points(view::Live::Is(false))
+      .words(app.title, look=lg::words_at(13.0, weight=500), ink=0xFFFFFFEBL)
+    })
+  })
+
+  // Floating bottom Liquid Glass control bar (packages/lg).
+  root.box(fn(hud : view::View) -> Unit {
+    let _ = hud
+    .over(true, edges=(Some(20.0), None, Some(20.0), Some(20.0)))
+    .align_items(view::Along::Middle)
+    .group_alpha(view::Live::By(fn() { if app.hud_visible.get() { 1.0 } else { 0.0 } }))
+    .points(view::Live::By(fn() { app.hud_visible.get() }))
+
+    let _ = lg::liquid_capsule_node(
+      hud,
+      fn(bar : view::View) -> Unit {
+        let _ = bar
+        .width(view::Live::By(fn() { Some((ui::window_size_now().0 - 48.0).min(740.0).max(400.0)) }))
+        .padding((14.0, 6.0, 14.0, 6.0))
+        .row(true)
+        .align_items(view::Along::Middle)
+        .gap(10.0)
+        let _ = bar.reacts(fn() { bar.pointer_within() }, fn(h : Bool) -> Unit { app.bar_hovered.set(h) })
+
+        // Play / Pause (primary control: one size larger than adjacent icons)
+        let _ = lg::liquid_icon_button_node(
+          bar,
+          fn() {
+            if app.is_playing.get() {
+              tr(app.zh, "暂停", "Pause")
+            } else {
+              tr(app.zh, "播放", "Play")
+            }
+          },
+          fn(slot, ink) {
+            slot.show(fn() { app.is_playing.get() }, fn(v) {
+              let _ = icons::icon_node(v, "pause", size=20.0, ink=ink)
+            })
+            slot.show(fn() { !app.is_playing.get() }, fn(v) {
+              let _ = icons::icon_node(v, "play", size=20.0, ink=ink)
+            })
+          },
+          fn() { app.toggle_play_pause() },
+          side=36.0,
+          flat=true,
+          ghost=true,
+        )
+
+        // Elapsed time (tabular numerals)
+        let _ = bar.box(fn(cur : view::View) -> Unit {
+          let _ = cur
+          .min_width(42.0)
+          .rigid()
+          .words(
+            fn() { format_time_us((app.position_ms.get() * 1000.0).to_int64()) },
+            look=tabular_look(12.0, 500),
+            ink=0xFFFFFFFFL,
+          )
+        })
+
+        // Timeline scrubber with hover/drag timestamp bubble
+        let _ = bar.box(fn(sl : view::View) -> Unit {
+          let _ = sl.fill()
+          let _ = lg::liquid_slider_node(
+            sl,
+            fn() { app.progress.get() },
+            fn(v : Double) -> Unit {
+              app.scrubbing = true
+              app.seek_ratio(v)
+            },
+            fn() { tr(app.zh, "进度", "Timeline") },
+            least=0.0,
+            most=1.0,
+            track_h=5.0,
+            thumb_w_px=14.0,
+            thumb_h_px=14.0,
+            track_color=fn() -> Int64 { 0xFFFFFF45L },
+            fill_color=fn() -> Int64 { 0xFFFFFFFFL },
+            value_bubble=fn(v : Double) -> String {
+              format_time_us((v * app.duration_ms.get() * 1000.0).to_int64())
+            },
+            committed=fn(v : Double) -> Unit {
+              app.scrubbing = false
+              app.seek_ratio(v)
+            },
+          )
+        })
+
+        // Total duration (tabular numerals)
+        let _ = bar.box(fn(tot : view::View) -> Unit {
+          let _ = tot
+          .min_width(42.0)
+          .rigid()
+          .words(
+            fn() { format_time_us((app.duration_ms.get() * 1000.0).to_int64()) },
+            look=tabular_look(12.0, 500),
+            ink=0xFFFFFFA8L,
+          )
+        })
+
+        // Volume mute button + compact slider
+        let _ = lg::liquid_icon_button_node(
+          bar,
+          fn() {
+            if app.muted.get() { tr(app.zh, "取消静音", "Unmute") } else { tr(app.zh, "静音", "Mute") }
+          },
+          fn(slot, ink) {
+            slot.show(fn() { app.muted.get() }, fn(v) {
+              let _ = icons::icon_node(v, "volume-mute", size=15.0, ink=ink)
+            })
+            slot.show(fn() { !app.muted.get() }, fn(v) {
+              let _ = icons::icon_node(v, "volume", size=15.0, ink=ink)
+            })
+          },
+          fn() { app.toggle_mute() },
+          side=28.0,
+          flat=true,
+          ghost=true,
+        )
+        bar.show(
+          fn() -> Bool { ui::window_size_now().0 >= 580.0 },
+          fn(vol : view::View) -> Unit {
+            let _ = vol.width(64.0).rigid()
+            let _ = lg::liquid_slider_node(
+              vol,
+              fn() { app.volume_pct.get() },
+              fn(v : Double) -> Unit { app.set_volume_pct(v) },
+              fn() { tr(app.zh, "音量", "Volume") },
+              least=0.0,
+              most=100.0,
+              track_h=4.0,
+              thumb_w_px=12.0,
+              thumb_h_px=12.0,
+              track_color=fn() -> Int64 { 0xFFFFFF45L },
+              fill_color=fn() -> Int64 { 0xFFFFFFFFL },
+            )
+          },
+        )
+
+        // Speed menu (`1×`)
+        let _ = lg::liquid_menu_button_node(
+          bar,
+          root,
+          fn() { app.speed_open.get() },
+          fn(o : Bool) { app.speed_open.set(o) },
+          fn() { rate_label(app.rate_index.get()) },
+          fn() {
+            let items : Array[lg::LiquidMenuEntry] = []
+            for i in 0..<4 {
+              let idx = i
+              items.push(
+                lg::LiquidMenuEntry::check(
+                  label=rate_label(idx),
+                  checked=fn() { app.rate_index.get() == idx },
+                  on_toggle=fn() {
+                    app.select_rate_index(idx)
+                    app.speed_open.set(false)
+                  },
+                ),
+              )
+            }
+            items
+          },
+          flat=true,
+          ghost=true,
+          height=30.0,
+          pad_x=8.0,
+          placement=headless::Placement::AboveCenter,
+          min_width=96.0,
+        )
+
+        // Subtitle track menu (hidden when media has no subtitle tracks)
+        bar.show(
+          fn() -> Bool { app.sub_tracks.get().length() > 0 },
+          fn(sub_slot : view::View) -> Unit {
+            let _ = lg::liquid_menu_button_node(
+              sub_slot,
+              root,
+              fn() { app.sub_open.get() },
+              fn(o : Bool) { app.sub_open.set(o) },
+              fn() { tr(app.zh, "字幕", "Subtitles") },
+              fn() {
+                let items : Array[lg::LiquidMenuEntry] = [
+                  lg::LiquidMenuEntry::check(
+                    label=tr(app.zh, "关闭", "Off"),
+                    checked=fn() { app.active_sub.get() is None },
+                    on_toggle=fn() {
+                      app.select_subtitles(None)
+                      app.sub_open.set(false)
+                    },
+                  ),
+                ]
+                for t in app.sub_tracks.get() {
+                  let tid = t.0
+                  items.push(
+                    lg::LiquidMenuEntry::check(
+                      label=t.1,
+                      checked=fn() { app.active_sub.get() == Some(tid) },
+                      on_toggle=fn() {
+                        app.select_subtitles(Some(tid))
+                        app.sub_open.set(false)
+                      },
+                    ),
+                  )
+                }
+                items
+              },
+              flat=true,
+              ghost=true,
+              height=30.0,
+              pad_x=8.0,
+              placement=headless::Placement::AboveCenter,
+              min_width=116.0,
+            )
+          },
+        )
+
+        // Fullscreen toggle
+        let _ = lg::liquid_icon_button_node(
+          bar,
+          fn() { tr(app.zh, "全屏", "Fullscreen") },
+          fn(slot, ink) { fullscreen_icon(slot, ink, fn() { app.is_fullscreen.get() }) },
+          fn() { app.toggle_fullscreen() },
+          side=28.0,
+          flat=true,
+          ghost=true,
+        )
+      },
+      tone=lg::LiquidCapsuleTone::Floating,
+      min_height=Some(48.0),
+      radius=Some(24.0),
+      sharing=false,
+    )
+  })
+}
+
+pub fn main(world : World) -> Int {
+  host::install()
+  ui::enable_drive()
+  lg::set_dark(Some(true))
+  hostapi::window_setup(480.0, 270.0, 960.0, 540.0, inset=true)
+
+  let args = args_get(world)
+  let initial_path = if args.length() > 1 { args[1] } else { "" }
+  let zh = match is_zh_env(world) {
+    Some(b) => b
+    None => is_zh_locale()
+  }
+  let app = PlayerApp::new(zh=zh)
+  let (worker, ctx) : (ui::Worker[PlayerCmd, PlayerEv], ui::WorkerCtx[PlayerCmd, PlayerEv]) = ui::Worker::pair()
+  let opts = ffmpeg_player::player_options()
+
+  let _ = ui::on_before_frame(fn() -> Unit { app.poll_frame() })
+  ui::set_window_key_left_handler(fn(code : Int, mods : Int) -> Bool {
+    app.handle_key(code, mods)
+  })
+
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      ctx.run_loop(fn(cmd : PlayerCmd, emit : (PlayerEv) -> Unit) -> Unit {
+        handle_player_cmd(cmd, emit, opts, zh)
+      })
+    })
+    if initial_path == "" {
+      app.open_dialog(true)
+    }
+    ui::run(
+      tr(zh, "播放器", "Player"),
+      fn(root : view::View) -> Unit { build_player_view(root, app, worker, initial_path=initial_path) },
+      theme=lg::ui_theme,
+    )
+    worker.close()
+    app.close()
+  })
+  0
+}

@@ -1143,7 +1143,7 @@ static void test_bsf(void) {
         {test_bsf_split, "bsf split", 0},
         {test_bsf_race, "bsf race", 0},
     };
-    run_tests(all, (int)(sizeof(all) / sizeof(all[0])), 1, 1);
+    run_tests(all, (int)(sizeof(all) / sizeof(all[0])), NULL);
     static const char *const made[] = {"bsf.mkv", "bsf.mp4", "bsf.ts", "bsf.h264", "bsf.mov", "h264.mp4", "h264.mkv", "tiny.mp4",
                                        "media100.mov", "damaged.mkv", "race.mkv"};
     char path[512];

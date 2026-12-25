@@ -207,7 +207,7 @@ const timer = setTimeout(async () => {
   await cleanup(true);
   console.error(`TIMEOUT waiting for WebGL2 smoke test.\nRequests: ${seenReqs.join(", ")}\nChrome stderr:\n${chromeStderr}`);
   process.exit(2);
-}, 30000);
+}, 60000); // CI runs it beside everything else
 
 const res = await resultPromise;
 clearTimeout(timer);

@@ -84,10 +84,25 @@ int pthread_create(pthread_t *t, const pthread_attr_t *how, void *(*run)(void *)
 #define COUNTS_THREADS 0
 #endif
 
-static void run_tests(const test_t *all, int n, int part, int of) {
-    for (int i = 0, k = 0; i < n; i++) {
+// The parts that run side by side share the tests over an empty directory: whoever makes a test's file there runs it.
+static int is_mine(const char *shared, int i) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%d", shared, i);
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0 && errno == EEXIST) {
+        return 0;
+    }
+    if (fd < 0 || close(fd) != 0) { // never left out without a word
+        fprintf(stderr, "%s: %s\n", path, strerror(errno));
+        exit(1);
+    }
+    return 1;
+}
+
+static void run_tests(const test_t *all, int n, const char *shared) {
+    for (int i = 0; i < n; i++) {
         int every = (all[i].how & MAKES_FILES) != 0, idle = WITH_TSAN && (all[i].how & ONE_THREAD) != 0;
-        if (!every && (idle || k++ % of != part - 1)) {
+        if (!every && (idle || (shared != NULL && !is_mine(shared, i)))) {
             continue;
         }
         int before = atomic_load(&g_started);
@@ -5575,10 +5590,11 @@ static void test_slow_pictures(void) {
 
 // Pictures that the first input hides come out where the output cannot hide them, and all times say so.
 static void test_unhidden(void) {
-    char full[512], hid[512], out[512];
+    char v[512], full[512], hid[512], out[512];
     int64_t actual = 0, info[3];
     static const char *const to[] = {"un.mkv", "un.ts", "un.mp4"};
-    int64_t h = add_hidden(at(hid, "hid.mp4"), PION_FFMPEG_COPY_ALL, 0, at(full, "full.mp4"), 700000, PION_FFMPEG_UNKNOWN, &actual);
+    dress(at(v, "v.mp4"), at(full, "dressed.mp4"), "mp4", DRESSED | SECOND_AUDIO | COVER | TURNED | TAGGED, 0);
+    int64_t h = add_hidden(at(hid, "hid.mp4"), PION_FFMPEG_COPY_ALL, 0, full, 700000, PION_FFMPEG_UNKNOWN, &actual);
     EQ(actual, 680000); // the keyframe is at 480 ms
     EQ(run(h), 0);
     EQ(pion_ffmpeg_remux_close(h), 0);
@@ -5604,6 +5620,7 @@ static void test_unhidden(void) {
         unlink(out);
     }
     unlink(hid);
+    unlink(full);
 }
 
 // A container that does not say how long it is: the chapters of the first clip are certain, no others.
@@ -8575,13 +8592,8 @@ static const test_t TESTS[] = {
     {test_inspect_regressions_and_data, "inspect regressions and data", 0},
 };
 
-// `pion_ffmpeg_test 2/3` runs the second of three parts, which can run side by side.
+// `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.
 int main(int argc, char **argv) {
-    int part = 1, of = 1;
-    if (argc > 1 && (sscanf(argv[1], "%d/%d", &part, &of) != 2 || part < 1 || part > of)) {
-        fprintf(stderr, "expected a part such as 2/3, not %s\n", argv[1]);
-        return 2;
-    }
 #if defined(_WIN32)
     snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
 #else
@@ -8595,7 +8607,7 @@ int main(int argc, char **argv) {
     CHECK(memcmp(&mine, &theirs, sizeof(mine)) == 0);
 #endif
     pion_ffmpeg_set_log_level(getenv("PION_FFMPEG_TEST_LOG") != NULL ? 32 : -8);
-    run_tests(TESTS, (int)(sizeof(TESTS) / sizeof(TESTS[0])), part, of);
+    run_tests(TESTS, (int)(sizeof(TESTS) / sizeof(TESTS[0])), argc > 1 ? argv[1] : NULL);
     static const char *const made[] = {"a.mkv", "b.mp4", "c.ts", "t.mkv", "s.wav", "v.mp4", "w.mkv", "x.mp4", "s.m4a",
                                        "m.ts", "m.mkv", "m.mp4", "n.mp4", "n.mkv", "n.ts", "wrap.ts", "wrap.mp4",
                                        "j.mp4", "j.mkv", "j.ts", "full.mp4", "carried.mp4", "carried.mkv", "kept.mp4",

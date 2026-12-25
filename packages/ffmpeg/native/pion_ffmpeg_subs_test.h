@@ -1286,6 +1286,6 @@ static void test_bitmaps(void) {
     if (!has_bitmaps()) {
         return;
     }
-    run_tests(all, (int)(sizeof(all) / sizeof(all[0])), 1, 1);
+    run_tests(all, (int)(sizeof(all) / sizeof(all[0])), NULL);
 }
 #undef U

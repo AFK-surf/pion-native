@@ -1,0 +1,132 @@
+// Tests of `src/captions.pion` on an MPEG-2 film whose captions are written into it here. Every container, H.264 and HEVC,
+// damage, text services and tracks of their own: `native/pion_ffmpeg_captions_test.h`.
+
+// A byte of captions has an odd number of bits set.
+fn odd(b : Int) -> Int {
+  let mut left = b
+  let mut is_odd = false
+  while left > 0 {
+    is_odd = is_odd != (left % 2 == 1)
+    left = left / 2
+  }
+  if is_odd { b } else { b + 128 }
+}
+
+// `film` (raw MPEG-2) with the pair `pairs[field][i]` in picture `i`, as ATSC broadcasts have them (A/53, 6.2.3).
+fn with_captions(film : Bytes, pairs : Array[Array[(Int, Int)]]) -> Bytes {
+  let out : Array[Byte] = []
+  let mut picture = 0
+  for i in 0..<film.length() {
+    // Behind all headers of a picture, before its first slice.
+    if i + 3 < film.length() && film[i].to_int() == 0 && film[i + 1].to_int() == 0 && film[i + 2].to_int() == 1 && film[i + 3].to_int() == 1 {
+      let said = [0, 0, 1, 0xB2, 0x47, 0x41, 0x39, 0x34, 3, 0x42, 0xFF]
+      for field in 0..<2 {
+        let (hi, lo) = if picture < pairs[field].length() { pairs[field][picture] } else { (0, 0) }
+        for b in [0xFC + field, odd(hi), odd(lo)] {
+          said.push(b)
+        }
+      }
+      said.push(0xFF)
+      for b in said {
+        out.push(b.to_byte())
+      }
+      picture = picture + 1
+    }
+    out.push(film[i])
+  }
+  expect(picture == FRAMES, "pictures: \{picture}")
+  bytes_of(out)
+}
+
+fn bytes_of(from : Array[Byte]) -> Bytes {
+  let out = Bytes::new(from.length())
+  for i in 0..<from.length() {
+    out[i] = from[i]
+  }
+  out
+}
+
+// Where the pair is, as it lies in the pictures.
+fn find_pair(film : Bytes, hi : Int, lo : Int) -> Int {
+  for i in 1..<film.length() - 1 {
+    if film[i - 1].to_int() == 0xFC && film[i].to_int() == hi && film[i + 1].to_int() == lo {
+      return i
+    }
+  }
+  expect(false, "no such pair")
+  0
+}
+
+fn plain_film() -> Bytes {
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg2video", bit_rate: 2000000L }
+  let w = ok_or_panic(Writer::open_memory(WriterConfig::{ ..writer_config(), format: "mpeg2video", video: Some(video) }), "open_memory")
+  for i in 0..<FRAMES {
+    ok_or_panic(w.write_video(grey(i)), "write_video")
+  }
+  let film = ok_or_panic(w.finish_bytes(), "finish_bytes")
+  ok_or_panic(w.close(), "close")
+  film
+}
+
+// When a `Reader` shows the pictures of `film`.
+fn times_of(film : Bytes) -> Array[Int64] {
+  let r = ok_or_panic(Reader::open_bytes(film, ReadOptions::{ ..read_options(), audio: false }), "open_bytes")
+  let out : Array[Int64] = []
+  while true {
+    match ok_or_panic(r.read_frame(), "read_frame") {
+      Some(Video(f)) => out.push(f.pts_us)
+      Some(Audio(_)) => ()
+      None => break
+    }
+  }
+  ok_or_panic(r.close(), "close")
+  out
+}
+
+test "closed captions of each channel" {
+  let nothing = (0, 0)
+  // Loaded out of sight and shown at picture 6; wiped at 15.
+  let first = [(0x14, 0x20), (0x14, 0x70), ('H'.to_int(), 'e'.to_int()), ('l'.to_int(), 'l'.to_int()), ('o'.to_int(), 0), nothing, (0x14, 0x2F)]
+  for _ in 7..<15 {
+    first.push(nothing)
+  }
+  first.push((0x14, 0x2C))
+  // CC3 is the first channel of the second field; this one says it later, and it stays on.
+  let second = [nothing, nothing, nothing, nothing, (0x15, 0x20), (0x15, 0x70), ('Y'.to_int(), 'o'.to_int()), (0x15, 0x2F)]
+  let bytes = with_captions(plain_film(), [first, second])
+  let shown = times_of(bytes)
+  expect(shown.length() == FRAMES, "pictures shown")
+  let film = Source::Data(bytes)
+  for channel in [None, Some(1)] {
+    let found = ok_or_panic(read_captions(film, channel=channel), "read_captions")
+    expect(found.channel == 1 && !found.damaged, "channel \{found.channel}, damaged \{found.damaged}")
+    let cues = found.cues
+    expect(cues.length() == 1 && cues[0].text == "Hello", "the text")
+    expect(cues[0].start_us == shown[6] && cues[0].end_us == shown[15], "the times: \{cues[0].start_us} to \{cues[0].end_us}, not \{shown[6]} to \{shown[15]}, first \{shown[0]} \{shown[1]}")
+  }
+  let other = ok_or_panic(read_captions(film, stream=Some(0), channel=Some(3)), "CC3")
+  expect(other.channel == 3 && !other.damaged, "CC3 is channel \{other.channel}")
+  expect(other.cues.length() == 1 && other.cues[0].text == "Yo" && other.cues[0].start_us == shown[7], "the text of CC3")
+  // The same with a character whose parity is wrong: left out, and told.
+  let broken = Bytes::new(bytes.length())
+  for i in 0..<bytes.length() {
+    broken[i] = bytes[i]
+  }
+  let at = find_pair(broken, odd('l'.to_int()), odd('l'.to_int()))
+  broken[at + 1] = 'l'.to_int().to_byte()
+  let rest = ok_or_panic(read_captions(Source::Data(broken)), "damaged")
+  expect(rest.damaged && rest.channel == 1 && rest.cues.length() == 1, "damage is told")
+  expect_err(read_captions(film, channel=Some(2)), FfmpegError::Other(NO_CAPTIONS), "CC2")
+}
+
+test "closed captions: none, and what is refused" {
+  let film = Source::Data(plain_film())
+  expect_err(read_captions(film), FfmpegError::Other(NO_CAPTIONS), "a film without")
+  for channel in [-1, 0, 5] {
+    expect_err(read_captions(film, channel=Some(channel)), FfmpegError::BadArg, "channel \{channel}")
+  }
+  expect_err(read_captions(film, stream=Some(-1)), FfmpegError::BadArg, "stream -1")
+  expect_err(read_captions(film, stream=Some(1)), FfmpegError::NoStream, "stream 1")
+  expect(FfmpegError::Other(NO_CAPTIONS).message().contains("captions"), "words for it")
+  expect(FfmpegError::Other(CAPTIONS_708).message().contains("708"), "words for CEA-708")
+}

@@ -2846,11 +2846,26 @@ pub fn read_subtitles(source : Source, stream : Option[Int] = None) -> Result[Ar
     Some(i) => if i < 0 { return Err(FfmpegError::BadArg) } else { i }
     None => -1
   }
+  cues_of(
+    source,
+    fn(s : Given, to : Cell) -> Int64 {
+      unsafe { pion_ffmpeg_subtitles(s.path, s.path_len, s.data, s.len, index, to.at) }
+    },
+  )
+}
+
+// Where the bridge puts the address of what it made.
+struct Cell {
+  at : Ptr
+}
+
+// The cues that `read` makes: the times of all, and behind them their texts.
+fn cues_of(source : Source, read : (Given, Cell) -> Int64) -> Result[Array[Cue], FfmpegError] {
   let cell = unsafe { ptr_alloc(8L) }
   let n = with_source(
     source,
     fn(s : Given) -> Int64 {
-      unsafe { pion_ffmpeg_subtitles(s.path, s.path_len, s.data, s.len, index, cell) }
+      read(s, Cell::{ at: cell })
     },
   )
   let list = unsafe { ptr_read_ptr(cell, 0L) }

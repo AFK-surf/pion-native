@@ -37,6 +37,8 @@ extern "C" {
 #define PION_FFMPEG_E_NO_TEXT     (-10012) // subtitles that are pictures, or that nothing here can read as text
 #define PION_FFMPEG_E_NO_BITMAPS  (-10015) // subtitles that are text where pictures were asked for
 #define PION_FFMPEG_E_NO_CANVAS   (-10016) // subtitles in a file that says no size, neither theirs nor that of a picture
+#define PION_FFMPEG_E_NO_CAPTIONS (-10017) // no closed captions, or none in that channel
+#define PION_FFMPEG_E_CAPTIONS_708 (-10018) // none of CEA-608, but some of CEA-708
 #define PION_FFMPEG_E_BAD_COVER   (-10011) // the cover is no JPEG or PNG picture
 #define PION_FFMPEG_E_VERSION     (-10010) // a library has another major version than the headers; strerror names it
 
@@ -306,6 +308,13 @@ int64_t pion_ffmpeg_reader_bitmap(int64_t h, uint8_t **out, int64_t *info);
 // with a NUL. Returns how many there are.
 int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len, int32_t stream,
                               uint8_t **out);
+
+// The closed captions (CEA-608) in the pictures of stream `stream`, or in a track of their own; -1: such a track, or else the
+// best video. `channel`: 1 to 4 as in CC1 to CC4, 0 = the one that says something first. As pion_ffmpeg_subtitles, but never
+// 0 cues: E_NO_CAPTIONS, E_CAPTIONS_708, or AVERROR_INVALIDDATA where damage was left out and nothing else is there.
+// `about` gets two cells: the channel they are of, and whether damage was left out or the file breaks off.
+int64_t pion_ffmpeg_captions(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len, int32_t stream,
+                             int32_t channel, int64_t *about, uint8_t **out);
 
 // Decodes the next frame of the selected streams. Returns its length in bytes with `*out` (free it
 // with pion_ffmpeg_free) and info[9]: kind, pts (us), duration (us, 0 = unknown), width, height,

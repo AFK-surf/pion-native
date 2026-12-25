@@ -498,6 +498,8 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_NO_DEPTH: own = "HDR needs an encoder and a pixel format with 10 bits a colour"; break;
     case PION_FFMPEG_E_NO_BITMAPS: own = "these subtitles are text, not pictures"; break;
     case PION_FFMPEG_E_NO_CANVAS: own = "nothing in the input says how large the picture under these subtitles is"; break;
+    case PION_FFMPEG_E_NO_CAPTIONS: own = "no closed captions in these pictures, or none in the channel asked for"; break;
+    case PION_FFMPEG_E_CAPTIONS_708: own = "closed captions, but only in the form of CEA-708, which FFmpeg does not read"; break;
     case PION_FFMPEG_E_NO_TEXT: own = "these subtitles cannot be read as text"; break;
     case PION_FFMPEG_E_NOMEM: own = "memory allocation failed"; break;
     case PION_FFMPEG_E_FEED_TIMEOUT: own = "the feed gave nothing for too long"; break;
@@ -9410,17 +9412,26 @@ static void fix_duration(const AVStream *st, AVPacket *pkt) {
     }
 }
 
+// How many bytes of length are before each unit of H.264 or HEVC, 0 = there are start codes (Annex B). FFmpeg's own way
+// to tell: `avcC` starts with 1, and `hvcC` with 0 in old Matroska files.
+static int unit_prefix(const AVCodecParameters *par) {
+    const uint8_t *p = par->extradata;
+    int hevc = par->codec_id == AV_CODEC_ID_HEVC, size_at = hevc ? 21 : 4;
+    if (par->extradata_size <= size_at || !(hevc ? p[0] != 0 || p[1] != 0 || p[2] > 1 : p[0] == 1)) {
+        return 0;
+    }
+    return (p[size_at] & 3) + 1;
+}
+
 // The NAL unit type of the first slice in a packet of H.264 or HEVC, -1 = there is none.
 static int slice_type(const AVCodecParameters *par, const AVPacket *pkt) {
     int hevc = par->codec_id == AV_CODEC_ID_HEVC;
-    int size_at = hevc ? 21 : 4; // in hvcC / avcC, which start with 1; else Annex B
-    int prefixed = par->extradata_size > size_at && par->extradata[0] == 1;
-    int len_size = prefixed ? (par->extradata[size_at] & 3) + 1 : 0;
+    int len_size = unit_prefix(par);
     const uint8_t *p = pkt->data;
     const uint8_t *end = p + pkt->size;
     while (p < end) {
         int64_t len = 0;
-        if (prefixed) {
+        if (len_size > 0) {
             if (end - p <= len_size) {
                 return -1;
             }
@@ -9695,6 +9706,19 @@ static int64_t settle_cues(int64_t *times, int64_t n, char *texts, unsigned *len
     return kept;
 }
 
+// The times of settled cues and behind them their texts, as the caller gets them; NULL = no memory.
+static uint8_t *pack_cues(const int64_t *times, int64_t n, const AVBPrint *texts) {
+    size_t head = (size_t)n * 2 * sizeof(*times);
+    uint8_t *out = malloc(head + texts->len + 1);
+    if (out != NULL) {
+        if (n > 0) {
+            memcpy(out, times, head);
+        }
+        memcpy(out + head, texts->str, texts->len);
+    }
+    return out;
+}
+
 int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len, int32_t stream,
                               uint8_t **out) {
     if (out == NULL) {
@@ -9765,16 +9789,8 @@ int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t 
     if (st == 0) {
         int complete = av_bprint_is_complete(&texts);
         n = complete ? settle_cues(times, n, texts.str, &texts.len) : 0;
-        size_t head = (size_t)n * 2 * sizeof(*times);
-        *out = complete ? malloc(head + texts.len + 1) : NULL;
-        if (*out == NULL) {
-            st = PION_FFMPEG_E_NOMEM;
-        } else {
-            if (n > 0) {
-                memcpy(*out, times, head);
-            }
-            memcpy(*out + head, texts.str, texts.len);
-        }
+        *out = complete ? pack_cues(times, n, &texts) : NULL;
+        st = *out == NULL ? PION_FFMPEG_E_NOMEM : 0;
     }
     free(times);
     av_bprint_finalize(&texts, NULL);
@@ -11356,6 +11372,7 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 }
 
 #include "pion_ffmpeg_bsf.h"
+#include "pion_ffmpeg_captions.h"
 #include "pion_ffmpeg_pieces.h"
 #include "pion_ffmpeg_streams.h"
 #if !defined(__EMSCRIPTEN__)

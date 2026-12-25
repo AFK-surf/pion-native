@@ -722,7 +722,7 @@ static int bsf_nth(const remux_t *m, enum AVMediaType type, int index) {
 static const char *bsf_unboxer(const AVCodecParameters *par) {
     int first = par->extradata_size > 0 ? par->extradata[0] : 0;
     return par->codec_id == AV_CODEC_ID_H264 && first == 1   ? "h264_mp4toannexb"
-           : par->codec_id == AV_CODEC_ID_HEVC && first == 1 ? "hevc_mp4toannexb"
+           : par->codec_id == AV_CODEC_ID_HEVC && unit_prefix(par) > 0 ? "hevc_mp4toannexb"
            : par->codec_id == AV_CODEC_ID_VVC && first >= 0xF8 ? "vvc_mp4toannexb"
                                                                : NULL;
 }

@@ -1,0 +1,146 @@
+# 浏览器里的 FFmpeg
+
+[English](README.md)
+
+把 FFmpeg 编译成 WebAssembly（浏览器能直接运行的二进制程序），再加上一个引擎：打开本地文件、显示画面、剪辑、拼接、调整、导出 MP4。文件不离开用户的设备。引擎不带任何界面，长什么样由网页自己决定。
+
+```sh
+sh build.sh          # 下载 emscripten 和 FFmpeg（版本固定，核对校验和），生成 dist/
+node serve.mjs       # http://localhost:8080，一个很简单的测试页
+node --test test/*.test.mjs                      # 需要 Chrome、ffmpeg 和 ffprobe
+node bench/bench.mjs video.mp4 60 both           # 体积、加载时间、导出时间、内存
+node bench/steps.mjs ../older-web                # 和那个版本相比，导出有没有变慢
+```
+
+网页只需要 `dist/` 和 `src/` 两个文件夹，放在同一个源（协议、域名和端口都相同）下，彼此相邻。
+
+## 用法
+
+```js
+import { Engine } from './src/engine.js';
+
+const engine = new Engine();
+const media = await engine.open(file); // a File or Blob
+const edit = {
+  parts: [{ startUs: 0, endUs: 2e6 }, { startUs: 5e6, endUs: 9e6, speed: 2 }],
+  brightness: 0.1,
+};
+const bitmap = await media.frame(1.5e6, { edit, maxWidth: 1280 });
+const { file: mp4 } = await media.export(edit, { shortSide: 720, onProgress, signal });
+```
+
+| 调用 | 得到什么 |
+| --- | --- |
+| `engine.load()` | `{ version, license }`；在打开第一个文件之前先把 FFmpeg 加载好 |
+| `engine.open(blob, { signal })` | 一个 media（打开的文件）：`durationUs`、`format`、`bitRate`（整个文件的）、`video`（`width`、`height`、`fps`、`codec`、`bitRate`（文件没写就是 0）、`decodable`）或 null、`audio`（`codec`、`sampleRate`、`channels`、`decodable`）或 null |
+| `media.frame(atUs, { edit, maxWidth, maxHeight })` | 剪辑后的视频在那个时间的画面，是一个 `ImageBitmap`；如果后来又调用了一次，前一次就作废，得到 null |
+| `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState })` | 一个 `Playback`，见下文；它会结束上一个 |
+| `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | 对每个时间调用一次 `onPicture({ index, atUs, bitmap })`；如果要由 FFmpeg 解码，给的是那个时间之前的关键帧 |
+| `media.peaks(count, { onProgress, signal })` | 一个 `Float32Array`：把文件分成若干段，每段最响的值，0 到 1；没有声音就报 `no-sound` |
+| `media.lengthUs(edit)` | 剪辑后的视频有多长 |
+| `media.plan(edit, { shortSide, videoBitRate, sounds, overlays, copy })` | `width`、`height`、`lengthUs`、`bytes`（估计值）、`decodedBy` 和 `encodedBy`（`browser` 或 `ffmpeg`）、`roomBytes`、`copy`（`{ possible: true, bytes }` 或 `{ possible: false, because, at? }`） |
+| `media.export(edit, { shortSide, videoBitRate, sounds, overlays, copy, handle, onProgress, signal })` | `file`、`bytes`、`lengthUs`、`width`、`height`、`ms`、`copied`、`decodedBy`、`encodedBy`、`storedIn`、`fellBack`（复制或浏览器的编解码器在哪一步失败、因此换了别的办法；没有就是 null）、`release()`；同一时间只能导出一个。`copy` 默认是 `'auto'`：如果剪切点正好在关键帧上，而且没有 `sounds`、没有 `overlays`、没有大于 1 的 `volume`，就原样复制没有改动的画面，AAC-LC 声音只重新编码剪切处；`'never'` 则一律重新编码，用在 `plan` 里还可以免去为此读文件 |
+| `engine.join({ 1: media, 2: another })` | 把几个文件当成一个用，media 的调用除了 `peaks` 都有；见下文 |
+| `media.close()`、`engine.close()` | 之后再用就会抛出 `closed` |
+
+**播放**：每张画面到该显示的时候，会交给 `onPicture(picture, atUs, { width, height })`。画面是 `ImageBitmap` 或 `VideoFrame`，用完**必须调用它的 `close()`**，否则存放画面的内存很快就会用光。两种都能画到 canvas 上。声音由引擎播放，画面跟着声音的时钟走。来不及做出画面时，声音继续，跳过一些画面，但大约每半秒仍会有一张（如果由 FFmpeg 解码，而且光解码就太慢，那就是每个关键帧一张）；结尾的最后一张会等，最多等两秒。这时画面可能会晚：一台处理起来要花视频时长九倍时间的设备，会晚 0.2 到 0.3 秒左右。
+
+声音和画面一起停下来等，只有这几种情况：
+
+- 没有声音；
+- 视频里一张画面都没有出来；
+- 为了保证**画面最多晚一秒左右**：浏览器解码比播放慢，而且两秒内没有可以接着解码的关键帧。关键帧很少、只有一个，或者是开放式 GOP（关键帧后面的画面还要参考它前面的内容）时，会这样。这时声音和画面都会停下，等解码追上来，状态是 `waiting`。
+
+`Playback` 有 `pause()`、`resume()`、`stop()`、`positionUs`、`state`（`waiting`、`playing`、`paused`、`ended`、`stopped`；每次变化都会通知 `onState`）和 `done`（一个 promise，结果是 `ended` 或 `stopped`）。请在点击事件里调用 `play`：在用户点击之前，浏览器不让网页出声，状态会一直是 `waiting`。剪辑改了之后，从 `positionUs` 重新播放。
+
+时间的单位都是微秒。给了剪辑（`edit`），就是剪辑后视频的时间，否则是文件里的时间。
+
+**如果文件的画面比声音开始得晚**，在画面开始之前一直显示第一张：取画面、缩略图、播放和导出都是这样。声音的位置不动。（只有播放时，如果画面晚 30 秒以上才开始，才不等它，先只放声音。）
+
+**剪辑（edit）只是普通数据**，所以能存成 JSON、发送、撤销。没写的部分保持原样：
+
+| 字段 | 取值 |
+| --- | --- |
+| `parts` | `[{ startUs, endUs, speed, keepPitch }]`，按播放顺序排列，`speed` 从 1/16 到 16；`keepPitch: false` 时音调随速度变化。同一段可以出现多次 |
+| `rotate`、`flip` | 顺时针转几个 90 度；然后 `true` 表示左右翻转 |
+| `aspect` | 结果的宽 / 高，0.1 到 10；`null` 就是旋转后画面的比例。结果的尺寸只由它和 `rotate` 决定 |
+| `zoom`、`center` | 1 到 8；`{ x, y }`，是旋转翻转后画面里的位置，0 到 1，为了不超出边缘会自动移动 |
+| `tilt` | 顺时针 -45 到 45 度；会放大到四个角都没有空白 |
+| `look` | `none`、`film`、`warm`、`cool`、`fade`、`mono`；下面两行会叠加在它上面 |
+| `brightness`、`warmth` | -1 到 1 |
+| `contrast`、`saturation` | 0 到 2，1 表示不变 |
+| `volume` | 0 到 4 |
+| `fadeInUs`、`fadeOutUs` | 整个视频开头和结尾的淡入淡出，画面和声音都有 |
+
+**每一段可以有自己的设置**：段里写了 `look`、`brightness`、`contrast`、`saturation`、`warmth`、`volume`、`zoom`、`center` 和 `tilt`，就代替整个剪辑的同名设置。段里的 `fadeInUs` 和 `fadeOutUs` 是这一段自己的淡入淡出，按剪辑后视频的时间算，和整个视频的淡入淡出叠加。`aspect`、`rotate` 和 `flip` 只能用于整个视频，写在段里会报 `bad-edit`。设置从这一段的第一帧开始生效。在设置改变的地方，或者一段在文件里不是紧接着上一段的结尾，两边各有 5 毫秒的音量渐变，免得声音「咔」的一响；这不占用时间。其他的段直接接上。
+
+**在视频下面垫声音**，比如音乐：`sounds` 是 `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs }]`，最多 100 个，`play`、`plan` 和 `export` 的写法一样。`media` 是一个打开的、有声音的文件；`startUs` 到 `endUs` 是取其中哪一段（不写就是全部）；`atUs` 是它在剪辑后的视频里什么时候开始。除了 `media` 都可以不写。它们可以重叠，和视频自己的声音相加；视频的 `volume` 不影响它们，整个视频的淡入淡出会影响。超出视频结尾的部分会剪掉，`fadeOutUs` 也就在那里结束。没有声音的视频这样就有了声音。这时导出的声音是双声道、48 kHz。其中某一个出错时，错误的 `sound` 里有它的编号。它们不属于剪辑（edit），因为文件不是普通数据。
+
+**太响的地方**会压到 -3 dB：在它到来前 5 毫秒压下来，过后再慢慢恢复，而不是直接削掉。只在有 `sounds`，或者有大于 1 的 `volume` 时才这样做。这时导出的声音是双声道、48 kHz，画面会重新编码（问能不能复制时，`plan` 给的原因是 `volume`）。两样都没有，声音就保持原来的响度。
+
+**在视频上叠图片**，比如标题：`overlays` 是 `[{ image, x, y, width, height, fromUs, untilUs }]`，最多 200 个，用于 `plan` 和 `export`。`image` 是一个 `ImageBitmap`，仍然归网页所有；位置按画面的比例写（0 到 1，可以伸出边缘，超出的部分剪掉）；时间是剪辑后视频的时间，不包含 `untilUs` 那一刻。都不写，就是从头到尾盖住整个画面。后面的叠在前面的上面。图片的像素数和它盖住的区域正好一样时，会原样放上去，所以网页应该按 `plan` 给的 `width` 和 `height` 来画标题，边缘对齐整数像素；不一样的会放大或缩小。**网页要自己显示同样的图片**，放在 `frame` 和 `play` 的画面上方：这样拖动图片时，不用每一步都重新取画面。视频的淡入淡出不影响它们。完全看不到的图片（在画面外，或者在视频结束后才开始）会略过。
+
+`src/edit.js` 里的 `turned(edit, quarters)` 和 `flipped(edit)` 返回一个新的剪辑，画面按用户看到的样子旋转或翻转，各段的设置也一起处理，可以直接给旋转、翻转按钮用。
+
+**一个剪辑用几个文件**：`engine.join` 按网页自己选的编号接收 media；在它返回的对象上调用 `add(number, media)` 可以再加一个。每个文件都必须有画面（否则报 `no-picture`）。关闭它不会关闭那些 media；关闭某个 media，会结束正在用它的东西。下面这些字段是给它用的；`canvas` 和 `fit` 对单个文件也能用：
+
+| 字段 | 取值 |
+| --- | --- |
+| `canvas` | `{ width, height, fps }`，结果的尺寸和帧率，代替文件自己的；`rotate`、`aspect` 和 `shortSide` 在此基础上生效。不写就用第一段所在文件的 |
+| 段里的 `file` | 这一段来自几号文件。不写 `parts` 就是按编号顺序放完所有文件 |
+| 段里的 `fit` | 比例不同的画面怎么放进去：`fill`（不写时也是它）剪掉超出的部分；`whole` 显示全部，两边加黑边，对 `zoom`、`center` 和 `tilt` 来说黑边也是画面的一部分 |
+
+帧率比 canvas 高的会丢掉一些画面，低的会重复一些，都按时间来算。颜色全部变成 BT.709，转换时以每个文件自己写明的颜色为准；如果由 FFmpeg 编码，而且高度不到 720 行，用的是 BT.601，文件里也会这样标明。声音是双声道、48 kHz；没有声音的段，在它的画面期间是静音；如果所有文件都没有声音，结果也没有。和某一个文件有关的 `EngineError`，它的 `file` 里有那个文件的编号。一个文件关闭之后，正在用它做的东西都会结束，导出除外；用到它的剪辑会以 `closed` 失败；其他的照常，`lengthUs` 仍然能回答，`add` 也可以把它的编号给别的文件。`close` 会结束用这几个文件一起做的东西，但不包括导出；文件本身仍然开着。
+
+**错误**都是带 `reason` 的 `EngineError`：`cancelled`、`closed`（文件或引擎已经关闭）、`busy`（上一个导出还没完成）、`not-a-video`、`no-decoder`、`no-picture`（文件里没有画面，或者没有一张完整的）、`no-sound`（声音同理）、`bad-edit`、`no-space`、`file-gone`、`out-of-memory`、`failed`。剪辑里如果有表格中没有的字段、数值或类型，就是 `bad-edit`；引擎不会去猜。
+
+**导出的文件有多大**：`videoBitRate` 是画面编码器的平均目标，单位是比特每秒，1000 到 1e9；画面很短或者变化很多时，实际会超过它。这个数是按 H.264 定的；如果只能由 FFmpeg 编码成 MPEG-4 Part 2，会用它的两倍。不写的话，是每像素 0.1 比特，至少 400 kbit/s，和原文件的码率无关。声音另加 160 kbit/s。如果要的码率超过浏览器的 H.264 编码器能接受的（Chrome 接受了 100 Mbit/s，没有接受 300），导出就变成 MPEG-4 Part 2。`plan` 的 `encodedBy` 会事先说明，除非浏览器要到编码时才发现（Chrome 在 370 Mbit/s 时就是这样）：以导出结果里的为准。
+
+**导出到哪里**：给了 `handle`（来自 `showSaveFilePicker`）就写到那里；否则写到浏览器给这个网站的私有磁盘空间；再不行就放在内存里，最多 1 GiB。前两种情况下，`file` 在磁盘上。**私有空间里的那份，只保留到下一次导出成功、调用 `release()` 或者网页关闭为止**；失败或取消的导出不会动它。在那之前请另存一份，或者让用户保存。网页用完后调用 `release()`，把磁盘空间还回去。导出到 `handle` 失败或取消之后，用户刚起名的文件可能会留下，大小是 0 字节：那是文件选择框创建的。引擎分不清它是不是原来就有的，所以如果它仍然是空的，由网页来删掉。
+
+## 它怎么工作
+
+FFmpeg 负责读写封装格式、运行滤镜和处理声音。只要浏览器做得到，就由 WebCodecs（浏览器自带的编解码接口）解码画面，再编码成 H.264；`src/codecs.js` 会拿这条流的具体参数去问浏览器。做不到，或者中途失败，就由 FFmpeg 接手。**它编码的 MPEG-4 Part 2 画面在桌面播放器里能放，在浏览器里放不了**：这份构建没有 H.264 编码器，因为 x264 是 GPL 许可。`encodedBy` 说明用的是哪一个。
+
+**颜色**：输出的画面是 8 位的 BT.601 或 BT.709，基色按文件写明的来，没写就当作 BT.709。HDR（HLG 和 PQ）会转成 BT.709，屏幕显示和导出都一样。由 FFmpeg 转换时，亮度和浏览器在普通屏幕上显示这种影片时一样：SDR 的白色（203 cd/m²）变成最大亮度的一半，也就是 255 里的 187，剩下的留给更亮的内容，最高到 1000 cd/m²。屏幕显示不了的鲜艳颜色，会比浏览器里淡一些；浏览器是直接截断。
+
+**实际由谁来做**，取决于浏览器，以及系统能解码什么；具体到某个文件，由 `media.plan` 说明。下面这些是在 `test/smoke.html` 上试过的：
+
+| | Chrome 158、159 | Safari 27.2 | Firefox 162（Linux） |
+|---|---|---|---|
+| H.264、VP9 | 浏览器 | 浏览器 | 浏览器；不是 BT.709 的由 FFmpeg 来做（没写明颜色的，低于 720 行就算不是），因为 Firefox 转成 RGB 时，颜色是猜的 |
+| HEVC | Mac 上是浏览器 | 浏览器 | FFmpeg |
+| MPEG-4 Part 2 | FFmpeg | FFmpeg | FFmpeg |
+| HEVC 的 HDR | Mac 上是浏览器 | 浏览器，8 位：在 255 级里最多差 7 | FFmpeg |
+| VP9 的 HDR | 浏览器 | FFmpeg：浏览器给的画面不说明格式 | FFmpeg：浏览器给的是 8 位 RGB，有色带 |
+| 编码成 H.264 | 浏览器 | 浏览器 | 浏览器；第一次尝试时画面顺序是乱的，第二次用 Baseline 就好了 |
+
+还没有在任何手机或平板上试过，也没有试过 Windows 上的 Chrome。
+
+**要多长时间**：一分钟 1920x1080、每秒 30 张的视频（H.264 加 AAC），调高饱和度，用 `bench/bench.mjs` 在 Chrome 159 里测了一次，机器是 Apple M5 Pro，当时还在忙别的：
+
+| | 时间 | 比浏览器原来多用的内存 |
+|---|---|---|
+| 解码和编码都由浏览器做 | 12 秒 | 430 MiB |
+| 都由 FFmpeg 做 | 132 秒 | 281 MiB |
+
+**播放跟着声音的时钟走。** 没有点击过，或者没有声音设备时，Firefox 会让这个时钟停着，播放就一直是 `waiting`，直到停止它。
+
+**显卡**：取画面、缩略图和播放时，用 WebGL 2 直接画浏览器解码出来的画面（`src/card.js`），不用复制到 FFmpeg 的内存里。导出则经过 FFmpeg 的滤镜。两种方式的结果相同，只有舍入，以及改变尺寸时的锐利边缘会有差别：位置、淡入淡出和颜色滤镜的表（`colourTables`）来自同一份代码（`src/edit.js`），和 FFmpeg 的 `lutyuv` 表逐字节一致。拼接几个文件时，显卡还会按这个包里的数值（`to_primaries`），把它们的基色（P3、BT.2020、欧洲的 BT.601）换成 BT.709 的。这些情况由 FFmpeg 的滤镜来做画面：由 FFmpeg 解码时；HDR；单个文件，而且基色是 BT.2020 或欧洲的 BT.601；没有 WebGL 2，或者它很慢，或者是由处理器代替显卡在算；以及显卡出错之后。`prefer: { draw: 'ffmpeg' }` 总是用滤镜，`draw: 'card'` 则不管什么样的 WebGL 2 都用。最多有三张画面在等显卡：如果显卡比视频慢，交给它的活会在内存里无限堆积。所以手里有三张时，不再要新的，到时候已经迟了的就跳过。
+
+所有工作都在 worker（浏览器的后台线程）里：取单张画面一个，播放一个，导出一个。
+
+有的文件没写自己有多长，比如浏览器录制的。`open` 会把这种文件从头到尾读一遍，找出最后的时间，但不解码。
+
+`native/pion_ffmpeg_web.c` 原封不动地包含了原生包的 C 代码，所以 `src/ffmpeg.js` 里的 `Reader`，选项、时间和错误码都和 Pion 包一样。
+
+**损坏的文件**：解码不了的数据包，只损失它自己的画面或声音，后面继续；再也读不了的文件报 `file-gone`。如果中途画面的尺寸变了，或者声音的采样率、声道数变了，全部统一成开头的样子。
+
+**已知的限制**
+
+- 文件的声音里如果有很长一段空白（根本没有数据包），会在内存里一次做出整段静音：30 分钟大约要 1 GB，60 分钟大约 2 GB，再长就可能以 `out-of-memory` 结束。
+- 如果每一段都有淡入淡出（`fadeInUs`、`fadeOutUs`），超过大约 500 段就会失败：每个淡入或淡出是一个滤镜，而滤镜的数量有上限。
+
+## 许可证
+
+`build.sh` 配置 FFmpeg 时没有用 `--enable-gpl`，也没有用外部的库：许可是 LGPL 2.1 或更高版本。网页如果带着 `dist/` 发布，就必须说明自己使用了 LGPL 许可的 FFmpeg，以及源码在哪里。源码是 <https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>、`patches/` 里的补丁（每个都写明了改动的文件、日期、原因和对应的 FFmpeg 准确版本），以及 `build.sh`。

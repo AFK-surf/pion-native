@@ -30,8 +30,11 @@
 
 #include <dispatch/dispatch.h>
 #include <os/lock.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if !__has_feature(objc_arc)
 #error "pion_gpu_metal.m must be compiled with -fobjc-arc"
@@ -68,22 +71,51 @@ _Static_assert(PG_VERTEX_BUFFER_INDEX + PION_GPU_MAX_VERTEX_BUFFERS <= 31,
   NSMutableDictionary<NSString *, PGLibEntry *> *libs;
   NSMutableArray<PGLibEntry *> *lib_order;
   size_t lib_bytes;
+  /* Persistent on-disk MTLBinaryArchive cache: `ro_archive`, `rw_archive`, and `archive_path` are
+   * initialized once at device creation and never reassigned (`ro_archive` is read lock-free in
+   * `build_pipeline`); `archive_lock` (leaf, never nested with `lib_lock`) serializes mutations
+   * and serialization of `rw_archive` along with `archive_dirty`. Concurrent flushes from separate
+   * devices use process-unique staging paths (`g_archive_tmp_seq`) and publish best-effort
+   * last-writer-wins via atomic `rename`. */
+  os_unfair_lock archive_lock;
+  id ro_archive;
+  id rw_archive;
+  NSString *archive_path;
+  BOOL archive_dirty;
   BOOL adopted;
 }
 @end
 @implementation PGDevice
 @end
 
+/* Process-wide unique sequence for atomic archive temp files so multiple PGDevices in the
+ * same process never contend on the same staging filename. */
+static _Atomic unsigned long long g_archive_tmp_seq;
+
 #ifdef PION_GPU_TESTING
 /* Test hooks (C suite only): library compiles so far, and a smaller cache to reach eviction. */
-#include <stdatomic.h>
 static _Atomic long long g_test_msl_compiles;
+static _Atomic long long g_test_archive_hits;
+static _Atomic long long g_test_archive_flushes;
+typedef void (*pg_test_flush_hook_fn)(const char *);
+static _Atomic(pg_test_flush_hook_fn) g_test_flush_hook;
 static _Atomic int g_test_cache_max = PG_LIB_CACHE_MAX;
 static _Atomic int g_test_fail_index_copy;
 static _Atomic int g_test_force_dev_mismatch;
 static _Atomic int g_test_last_color_load;
 static _Atomic int g_test_last_depth_load;
 long long pion_gpu_test_msl_compiles(void) { return atomic_load(&g_test_msl_compiles); }
+long long pion_gpu_test_metal_archive_hits(void) { return atomic_load(&g_test_archive_hits); }
+long long pion_gpu_test_metal_archive_flushes(void) { return atomic_load(&g_test_archive_flushes); }
+void pion_gpu_test_set_metal_flush_hook(void (*fn)(const char *)) {
+  atomic_store(&g_test_flush_hook, fn);
+}
+int pion_gpu_test_metal_archive_supported(void) {
+  if (@available(macOS 13.0, iOS 16.0, *)) {
+    return 1;
+  }
+  return 0;
+}
 void pion_gpu_test_set_lib_cache_max(int n) {
   atomic_store(&g_test_cache_max, n > 0 && n <= PG_LIB_CACHE_MAX ? n : PG_LIB_CACHE_MAX);
 }
@@ -99,6 +131,15 @@ void pion_gpu_test_last_load_actions(int *color_load, int *depth_load) {
 }
 #define PG_CACHE_MAX ((NSUInteger)atomic_load(&g_test_cache_max))
 #define PG_COUNT_COMPILE() ((void)atomic_fetch_add(&g_test_msl_compiles, 1))
+#define PG_COUNT_ARCHIVE_HIT() ((void)atomic_fetch_add(&g_test_archive_hits, 1))
+#define PG_COUNT_ARCHIVE_FLUSH() ((void)atomic_fetch_add(&g_test_archive_flushes, 1))
+#define PG_ON_ARCHIVE_STAGED(tmp_cstr)               \
+  do {                                               \
+    pg_test_flush_hook_fn fn = atomic_load(&g_test_flush_hook); \
+    if (fn) {                                        \
+      fn(tmp_cstr);                                  \
+    }                                                \
+  } while (0)
 #define PG_TAKE_FAIL_INDEX_COPY() (atomic_exchange(&g_test_fail_index_copy, 0) != 0)
 #define PG_TAKE_FORCE_DEV_MISMATCH() (atomic_exchange(&g_test_force_dev_mismatch, 0) != 0)
 #define PG_RECORD_LOAD_ACTIONS(c_has, c_clear, d_has, d_clear)               \
@@ -109,6 +150,9 @@ void pion_gpu_test_last_load_actions(int *color_load, int *depth_load) {
 #else
 #define PG_CACHE_MAX ((NSUInteger)PG_LIB_CACHE_MAX)
 #define PG_COUNT_COMPILE() ((void)0)
+#define PG_COUNT_ARCHIVE_HIT() ((void)0)
+#define PG_COUNT_ARCHIVE_FLUSH() ((void)0)
+#define PG_ON_ARCHIVE_STAGED(tmp_cstr) ((void)0)
 #define PG_TAKE_FAIL_INDEX_COPY() (0)
 #define PG_TAKE_FORCE_DEV_MISMATCH() (0)
 #define PG_RECORD_LOAD_ACTIONS(c_has, c_clear, d_has, d_clear) ((void)0)
@@ -245,6 +289,124 @@ static void fill_caps(id<MTLDevice> dev, pgb_caps *caps, BOOL adopted) {
   caps->bgra8_targets = adopted ? 1 : 0;
 }
 
+static uint64_t pg_fnv1a64(const char *s) {
+  uint64_t h = 14695981039346656037ULL;
+  if (!s) {
+    return h;
+  }
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    h ^= (uint64_t)*p;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static void init_binary_archive(PGDevice *d) {
+  d->archive_lock = OS_UNFAIR_LOCK_INIT;
+  if (@available(macOS 13.0, iOS 16.0, *)) {
+    const char *no_cache = getenv("PION_GPU_NO_DISK_CACHE");
+    if (no_cache && !strcmp(no_cache, "1")) {
+      return;
+    }
+    NSString *dir = nil;
+    const char *env_dir = getenv("PION_GPU_CACHE_DIR");
+    if (env_dir && env_dir[0]) {
+      dir = [NSString stringWithUTF8String:env_dir];
+    } else {
+#ifdef PION_GPU_TESTING
+      /* Keep unit / job tests isolated from ~/Library/Caches unless PION_GPU_CACHE_DIR is set. */
+      return;
+#else
+      NSArray<NSString *> *caches =
+          NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+      if (caches.count == 0) {
+        return;
+      }
+      dir = [caches[0] stringByAppendingPathComponent:@"pion-gpu"];
+#endif
+    }
+    if (!dir) {
+      return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+      return;
+    }
+    NSString *ident =
+        [NSString stringWithFormat:@"%@|%@", d->dev.name ? d->dev.name : @"unknown",
+                                   [NSProcessInfo processInfo].operatingSystemVersionString];
+    uint64_t dh = pg_fnv1a64(ident.UTF8String);
+    NSString *path =
+        [dir stringByAppendingPathComponent:
+                 [NSString stringWithFormat:@"metal-v1-%016llx.metalbin", (unsigned long long)dh]];
+    d->archive_path = path;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    if ([fm fileExistsAtPath:path]) {
+      MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+      ad.url = url;
+      NSError *ae = nil;
+      id<MTLBinaryArchive> ro = [d->dev newBinaryArchiveWithDescriptor:ad error:&ae];
+      if (ro) {
+        id<MTLBinaryArchive> rw = [d->dev newBinaryArchiveWithDescriptor:ad error:&ae];
+        d->ro_archive = ro;
+        if (rw) {
+          d->rw_archive = rw;
+          return;
+        }
+      }
+    }
+    MTLBinaryArchiveDescriptor *empty = [MTLBinaryArchiveDescriptor new];
+    NSError *ae = nil;
+    d->rw_archive = [d->dev newBinaryArchiveWithDescriptor:empty error:&ae];
+  }
+}
+
+static void archive_record_pipeline(PGDevice *d, MTLRenderPipelineDescriptor *rd) {
+  if (@available(macOS 13.0, iOS 16.0, *)) {
+    if (!d->rw_archive || !d->archive_path) {
+      return;
+    }
+    os_unfair_lock_lock(&d->archive_lock);
+    NSError *ae = nil;
+    if ([(id<MTLBinaryArchive>)d->rw_archive addRenderPipelineFunctionsWithDescriptor:rd
+                                                                                error:&ae]) {
+      d->archive_dirty = YES;
+    }
+    os_unfair_lock_unlock(&d->archive_lock);
+  }
+}
+
+static void archive_flush_if_dirty(PGDevice *d) {
+  if (@available(macOS 13.0, iOS 16.0, *)) {
+    if (!d->rw_archive || !d->archive_path) {
+      return;
+    }
+    os_unfair_lock_lock(&d->archive_lock);
+    if (!d->archive_dirty) {
+      os_unfair_lock_unlock(&d->archive_lock);
+      return;
+    }
+    unsigned long long seq = atomic_fetch_add_explicit(&g_archive_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
+    NSString *tmp =
+        [NSString stringWithFormat:@"%@.tmp.%d.%llu", d->archive_path, (int)getpid(), seq];
+    NSError *se = nil;
+    BOOL ok = [(id<MTLBinaryArchive>)d->rw_archive serializeToURL:[NSURL fileURLWithPath:tmp]
+                                                            error:&se];
+    if (ok) {
+      PG_ON_ARCHIVE_STAGED(tmp.UTF8String);
+      if (rename(tmp.UTF8String, d->archive_path.UTF8String) == 0) {
+        d->archive_dirty = NO;
+        PG_COUNT_ARCHIVE_FLUSH();
+      } else {
+        unlink(tmp.UTF8String);
+      }
+    } else {
+      unlink(tmp.UTF8String);
+    }
+    os_unfair_lock_unlock(&d->archive_lock);
+  }
+}
+
 int pgb_device_new(void **out, pgb_caps *caps, char **err) {
 #ifdef PION_GPU_HOST_ONLY
   (void)out, (void)caps;
@@ -262,6 +424,7 @@ int pgb_device_new(void **out, pgb_caps *caps, char **err) {
     d->libs = [NSMutableDictionary new];
     d->lib_order = [NSMutableArray new];
     d->lib_lock = OS_UNFAIR_LOCK_INIT;
+    init_binary_archive(d);
     d->queue = [dev newCommandQueue];
     if (!d->queue) {
       pgb_set_err(err, "Metal unavailable: cannot create a command queue");
@@ -301,6 +464,7 @@ int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_c
     d->libs = [NSMutableDictionary new];
     d->lib_order = [NSMutableArray new];
     d->lib_lock = OS_UNFAIR_LOCK_INIT;
+    init_binary_archive(d);
     d->adopted = YES;
     fill_caps(dev, caps, YES);
     *out = (__bridge_retained void *)d;
@@ -995,33 +1159,62 @@ static int build_pipeline(PGDevice *d, id<MTLLibrary> lib, const pgb_pipeline_de
     }
     PGPipeline *p = [PGPipeline new];
     int have_refl = 0;
+    BOOL archive_hit = NO;
     PG_COMPILE_POINT(2);
     if (@available(macOS 13.0, iOS 16.0, *)) {
-      MTLAutoreleasedRenderPipelineReflection refl = nil;
-      p->pso = [d->dev newRenderPipelineStateWithDescriptor:rd
-                                                    options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo
-                                                 reflection:&refl
-                                                      error:&e];
-      if (p->pso && refl) {
-        record_bindings(refl.vertexBindings, ub_min_size);
-        record_bindings(refl.fragmentBindings, ub_min_size);
-        have_refl = 1;
+      if (d->ro_archive) {
+        rd.binaryArchives = @[ (id<MTLBinaryArchive>)d->ro_archive ];
+        NSError *miss_err = nil;
+        MTLAutoreleasedRenderPipelineReflection refl = nil;
+        p->pso = [d->dev
+            newRenderPipelineStateWithDescriptor:rd
+                                         options:MTLPipelineOptionBindingInfo |
+                                                 MTLPipelineOptionBufferTypeInfo |
+                                                 MTLPipelineOptionFailOnBinaryArchiveMiss
+                                      reflection:&refl
+                                           error:&miss_err];
+        if (p->pso && refl) {
+          record_bindings(refl.vertexBindings, ub_min_size);
+          record_bindings(refl.fragmentBindings, ub_min_size);
+          have_refl = 1;
+          archive_hit = YES;
+          PG_COUNT_ARCHIVE_HIT();
+        } else {
+          p->pso = nil;
+        }
+        rd.binaryArchives = nil;
       }
-    } else {
+    }
+    if (!archive_hit) {
+      if (@available(macOS 13.0, iOS 16.0, *)) {
+        MTLAutoreleasedRenderPipelineReflection refl = nil;
+        p->pso = [d->dev newRenderPipelineStateWithDescriptor:rd
+                                                      options:MTLPipelineOptionBindingInfo |
+                                                              MTLPipelineOptionBufferTypeInfo
+                                                   reflection:&refl
+                                                        error:&e];
+        if (p->pso && refl) {
+          record_bindings(refl.vertexBindings, ub_min_size);
+          record_bindings(refl.fragmentBindings, ub_min_size);
+          have_refl = 1;
+        }
+      } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      /* Before macOS 13 / iOS 16: the argument reflection (deprecated since, same sizes). */
-      MTLAutoreleasedRenderPipelineReflection refl = nil;
-      p->pso = [d->dev newRenderPipelineStateWithDescriptor:rd
-                                                    options:MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo
-                                                 reflection:&refl
-                                                      error:&e];
-      if (p->pso && refl) {
-        record_arguments(refl.vertexArguments, ub_min_size);
-        record_arguments(refl.fragmentArguments, ub_min_size);
-        have_refl = 1;
-      }
+        /* Before macOS 13 / iOS 16: the argument reflection (deprecated since, same sizes). */
+        MTLAutoreleasedRenderPipelineReflection refl = nil;
+        p->pso = [d->dev newRenderPipelineStateWithDescriptor:rd
+                                                      options:MTLPipelineOptionArgumentInfo |
+                                                              MTLPipelineOptionBufferTypeInfo
+                                                   reflection:&refl
+                                                        error:&e];
+        if (p->pso && refl) {
+          record_arguments(refl.vertexArguments, ub_min_size);
+          record_arguments(refl.fragmentArguments, ub_min_size);
+          have_refl = 1;
+        }
 #pragma clang diagnostic pop
+      }
     }
     PG_COMPILE_POINT(3);
     if (!p->pso) {
@@ -1034,6 +1227,9 @@ static int build_pipeline(PGDevice *d, id<MTLLibrary> lib, const pgb_pipeline_de
       p->pso = nil;
       pgb_set_err(err, "pipeline: Metal returned no binding reflection");
       return PION_GPU_E_UNSUPPORTED;
+    }
+    if (!archive_hit) {
+      archive_record_pipeline(d, rd);
     }
     MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
     dd.depthCompareFunction = pd->depth_test ? compare_fn(pd->depth_compare) : MTLCompareFunctionAlways;
@@ -1169,7 +1365,11 @@ int pgb_pipeline_new(void *dev, const pgb_pipeline_desc *pd, void **out, int64_t
       }
       lib_cache_put(d, src, strlen(pd->msl_source), lib);
     }
-    return build_pipeline(d, lib, pd, out, ub_min_size, err);
+    int rc = build_pipeline(d, lib, pd, out, ub_min_size, err);
+    if (rc == PION_GPU_OK) {
+      archive_flush_if_dirty(d);
+    }
+    return rc;
   }
 }
 
@@ -1306,6 +1506,9 @@ static int build_batch(PGDevice *d, const pgb_pipeline_desc *pds, int n, void **
       } else if (pres[i].obj) {
         pgb_pipeline_free(NULL, pres[i].obj);
       }
+    }
+    if (rc == PION_GPU_OK) {
+      archive_flush_if_dirty(d);
     }
     return rc;
   }

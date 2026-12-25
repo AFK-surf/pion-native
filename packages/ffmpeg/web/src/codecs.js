@@ -125,10 +125,12 @@ export class Decoder {
     }
   }
 
+  /** Whether it takes the packet on. */
   decode({ key, ptsUs, durationUs, data }) {
-    if (this.wantsKey && !key) return;
+    if (this.wantsKey && !key) return false;
     this.wantsKey = false;
     this.ask(() => this.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ptsUs, duration: durationUs, data })));
+    return true;
   }
 
   /** Until all its pictures have come. */

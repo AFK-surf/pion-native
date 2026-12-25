@@ -1396,6 +1396,45 @@ test('the sound goes on where the pictures take too long, and those that come ar
   assert.ok(r.late.every((ms) => ms < 900), `${r.late}`);
 });
 
+test('a decoder slower than the video is waited for only where no key picture lets it go on', async () => {
+  await browserFile();
+  const { path } = await exported('mpeg4.mp4', 'onekey.mp4', {}, {}, { fault: 'onekey' });
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=flags', '-of', 'csv=p=0', path]);
+  assert.equal(stdout.match(/K/g).length, 1);
+  const [often, once] = await page.run(() => Promise.all(['h264.mp4', 'onekey.mp4'].map(async (name) => {
+    const engine = faulty();
+    const media = await engine.open(await bytes(name));
+    engine.fail('player', { fault: 'slowly', ms: 70 }); // 40 are between two
+    const [states, late, at] = [[], [], []];
+    const playback = media.play({ parts: [{ startUs: 0, endUs: 5e6 }] }, {
+      onState: (state) => states.push(state),
+      onPicture: (picture, us) => (picture.close(), at.push(us), late.push(Math.round((playback?.positionUs ?? 0) - us) / 1000)),
+    });
+    await playback.done;
+    engine.close();
+    return { states, late, last: at.at(-1) };
+  })));
+  assert.deepEqual(often.states, ['playing', 'ended']);
+  assert.ok(once.states.length > 3 && once.states.every((state, i) => state === (i === once.states.length - 1 ? 'ended' : i % 2 ? 'waiting' : 'playing')), `${once.states}`);
+  assert.ok(once.late.every((ms) => ms < 1500), `${once.late}`);
+  assert.deepEqual([often.last, once.last], [4.96 * S, 4.96 * S]);
+});
+
+test('a part that begins long after its key picture does not stop the sound', async () => {
+  await browserFile();
+  await exported('mpeg4.mp4', 'onekey.mp4', {}, {}, { fault: 'onekey' });
+  const states = await page.run(async () => {
+    const engine = new Engine();
+    const media = await engine.open(await bytes('onekey.mp4'));
+    const all = [];
+    const parts = [[0.5, 1.5], [3.8, 4.8], [2.5, 3.5], [4, 5]].map(([from, to]) => ({ startUs: from * 1e6, endUs: to * 1e6 }));
+    await media.play({ parts }, { onState: (state) => all.push(state), onPicture: (picture) => picture.close() }).done;
+    engine.close();
+    return all;
+  });
+  assert.deepEqual(states, ['playing', 'ended']);
+});
+
 test('pictures that are shown for long all come in time, though the decoder keeps some to itself', async () => {
   await browserFile();
   const late = await page.run(async () => {

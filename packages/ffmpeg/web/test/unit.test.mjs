@@ -243,6 +243,63 @@ test('a picture is left out once the next one is late too, and never all of them
   assert.equal(pace.pick([picture(2 * S)], null, 3), null);
 });
 
+test('the clock waits for pictures that are ever later, and only for those', (t) => {
+  let ms = 5000;
+  t.mock.method(performance, 'now', () => ms);
+  const playhead = { us: 0, moving: true };
+  const made = { pictures: { untilUs: 0 }, sound: { untilUs: 9 * S }, soundUntil: () => 9 * S };
+  const from = (keys) => {
+    const pace = new Pace({ job: null, parts: [{ startUs: 0, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead, made, hasRoom: () => true, isOutside: true });
+    for (let us = 0; us < 5 * S; us += 0.04 * S) pace.read({ ptsUs: us, clean: keys.includes(us) }, true);
+    pace.decoded({ timestamp: 3 * S });
+    return pace;
+  };
+  const isHeld = (pace, us, waiting = 20) => {
+    playhead.us = us;
+    pace.look(waiting);
+    return pace.held;
+  };
+  let pace = from([0]); // a key picture that others refer past, as in an open GOP, is none of them
+  assert.deepEqual([isHeld(pace, 3.9 * S), isHeld(pace, 4.1 * S)], [false, true]);
+  playhead.moving = false;
+  // Those that nobody sees any more are left out, but for one now and then.
+  const pictures = [3.04, 3.08, 3.12].map((s) => ({ timestamp: s * S, close() {} }));
+  pace.gave();
+  assert.deepEqual([pace.pick(pictures, null, 20), pictures.length], [null, 1]);
+  ms += 501;
+  assert.equal(pace.pick(pictures, null, 20).timestamp, 3.12 * S);
+  pace.decoded({ timestamp: 4 * S });
+  assert.equal(isHeld(pace, 4.1 * S), true);
+  pace.decoded({ timestamp: 4.12 * S });
+  assert.equal(isHeld(pace, 4.1 * S), false);
+  playhead.moving = true;
+  assert.equal(isHeld(from([0, 4 * S]), 4.1 * S), false); // more key pictures will come
+  assert.equal(isHeld(from([0]), 4.1 * S, 0), false); // the decoder has nothing left
+  pace = from([0]);
+  assert.equal(isHeld(pace, 4.1 * S), true);
+  ms += 2001; // it is stuck
+  assert.equal(isHeld(pace, 4.1 * S), false);
+  // A picture that is simply shown for long is not late.
+  pace = from([0]);
+  pace.restarted();
+  pace.read({ ptsUs: 8 * S, clean: false }, true);
+  assert.equal(isHeld(pace, 7 * S), false);
+  // Nor are those that lead up to a cut and are not shown: the first one that is shown is due where the part begins.
+  pace = new Pace({ job: null, parts: [{ startUs: 0, endUs: S, speed: 1 }, { startUs: 9 * S, endUs: 10 * S, speed: 1 }], fromUs: 0, playhead, made, hasRoom: () => true, isOutside: true });
+  pace.nextPart();
+  for (let us = 5 * S; us < 10 * S; us += 0.04 * S) pace.read({ ptsUs: us, clean: us === 5 * S }, true);
+  assert.deepEqual([isHeld(pace, 0.9 * S), pace.isBehind()], [false, false]);
+  pace.decoded({ timestamp: 8 * S });
+  assert.deepEqual([isHeld(pace, 1.9 * S), isHeld(pace, 2.1 * S)], [false, true]);
+  // One of them may be all that there is to show for long.
+  pace = new Pace({ job: null, parts: [{ startUs: 3 * S, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead, made, hasRoom: () => true, isOutside: true });
+  for (const s of [0, 8]) pace.read({ ptsUs: s * S, clean: s === 0 }, true);
+  pace.gaveAt = ms;
+  assert.equal(isHeld(pace, 2 * S), true);
+  pace.decoded({ timestamp: 0 });
+  assert.equal(isHeld(pace, 2 * S), false);
+});
+
 test('a pause after everything has come does not move the clock back', async () => {
   const { context, makes, playback, give, soon } = playing();
   give(0, 0.5); // the sound ends here, and the picture goes on to the end

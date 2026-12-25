@@ -193,7 +193,7 @@ static int32_t inspect_add_decoder(inspect_t *in, int index) {
     int is_ts = in->r->fmt->iformat != NULL && in->r->fmt->iformat->name != NULL &&
                 strstr(in->r->fmt->iformat->name, "mpegts") != NULL;
     int defer_explode = is_video && ((in->start_us != PION_FFMPEG_UNKNOWN && in->start_us > 0) || is_ts);
-    if (!defer_explode) {
+    if (!defer_explode && s->codecpar->codec_id != AV_CODEC_ID_H264) {
         ctx->err_recognition |= AV_EF_EXPLODE;
     }
     rc = avcodec_open2(ctx, codec, NULL);

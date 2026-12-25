@@ -123,6 +123,7 @@ say "formatted and checked"
 start test no_failed "$PIONC" test --json $(flags --exclude) .
 start build build_rest
 start aio run_aio
+start web node --test packages/ffmpeg/web/test/unit.test.mjs # the rest needs what build.sh makes, and Chrome
 if with_ffmpeg; then start ffmpeg no_failed "$PIONC" test --json packages/ffmpeg; fi
 finish
 say "tests and e2e without UDP or tight limits run, the others built"

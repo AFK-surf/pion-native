@@ -1910,6 +1910,47 @@ test "hardware: the same pictures at the same times, or FFmpeg's own decoder" {
   ok_or_panic(r.close(), "close")
 }
 
+fn lit(light : Option[Light]) -> Light {
+  match light {
+    Some(l) => l
+    None => panic("the file says nothing of its light")
+  }
+}
+
+test "light: how bright a film gets goes into the file, out of it, and into the next one" {
+  let screen = Screen::{ red: (34000, 16000), green: (13250, 34500), blue: (7500, 3000), white: (15635, 16450), max: 10000000, min: 50 }
+  let film = Light::{ brightest: 900, brightest_average: 300, screen: Some(screen) }
+  let made = fn(transfer : Transfer, light : Option[Light]) -> Result[Bytes, FfmpegError] {
+    let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "ffv1", transfer, light }
+    let w = Writer::open_memory(WriterConfig::{ ..writer_config(), format: "matroska", video: Some(video) })?
+    w.write_video(grey(100))?
+    let out = w.finish_bytes()?
+    w.close()?
+    Ok(out)
+  }
+  let told = fn(data : Bytes) -> Option[Light] {
+    let r = ok_or_panic(Reader::open_bytes(data, read_options()), "open")
+    let info = ok_or_panic(r.info(), "info")
+    ok_or_panic(r.close(), "close")
+    info.streams[0].light
+  }
+  let first = lit(told(ok_or_panic(made(Transfer::Pq, Some(film)), "HDR10")))
+  let again = lit(told(ok_or_panic(made(Transfer::Pq, Some(first)), "once more")))
+  for l in [first, again] {
+    expect(l.brightest == 900 && l.brightest_average == 300, "light")
+    let s = match l.screen {
+      Some(s) => s
+      None => panic("no screen")
+    }
+    expect(s.red == (34000, 16000) && s.green == (13250, 34500) && s.blue == (7500, 3000) && s.white == (15635, 16450), "colours")
+    expect(s.max == 10000000 && s.min == 50, "screen")
+  }
+  let some = lit(told(ok_or_panic(made(Transfer::Hlg, Some(Light::{ ..film, screen: None })), "no screen")))
+  expect(some.brightest == 900 && some.screen is None, "no screen")
+  expect(told(ok_or_panic(made(Transfer::Pq, None), "nothing said")) is None, "nothing said")
+  expect_err(made(Transfer::Sdr, Some(film)), FfmpegError::BadArg, "SDR")
+}
+
 // How a feed is served by another thread is in e2e/threads: tests have no `World`.
 test "feed: refusals, and nobody who serves it" {
   expect_err(Feed::new(0L), FfmpegError::BadArg, "nothing")

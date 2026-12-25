@@ -30,6 +30,7 @@ extern "C" fn pion_ffmpeg_feed_give(h : Int64, offset : Int64, data : Ptr, len :
 extern "C" fn pion_ffmpeg_feed_fail(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_feed_close(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_info(h : Int64, info : Ptr, format : Ptr) -> Int
+extern "C" fn pion_ffmpeg_reader_light(h : Int64, index : Int, light : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_stream(h : Int64, index : Int, info : Ptr, codec : Ptr, pixel_format : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_next(h : Int64, out : Ptr, info : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_tags(h : Int64, index : Int, out : Ptr) -> Int64
@@ -340,6 +341,27 @@ pub enum Transfer {
   Hlg
 }
 
+/// How bright an HDR film gets: what televisions go by when they fit it to their screen. 0 is not known.
+pub val struct Light {
+  /// The brightest pixel of the film, cd/m2 (MaxCLL).
+  pub brightest : Int
+  /// The brightest of its pictures on average, cd/m2 (MaxFALL).
+  pub brightest_average : Int
+  /// The screen it was made on.
+  pub screen : Option[Screen]
+}
+
+/// A screen that a film was made on, as SMPTE ST 2086 and `libx265` count: colours as x and y in steps of 1 / 50000,
+/// light in steps of 1 / 10000 cd/m2.
+pub val struct Screen {
+  pub red : (Int, Int)
+  pub green : (Int, Int)
+  pub blue : (Int, Int)
+  pub white : (Int, Int)
+  pub max : Int
+  pub min : Int
+}
+
 /// What a reader decodes, and into what.
 pub val struct ReadOptions {
   /// Decode pictures: of `video_stream`, or else of the best video stream.
@@ -417,6 +439,9 @@ pub val struct StreamInfo {
   pub hdr : Bool
   /// Which kind of HDR that is: for `VideoConfig.transfer`, when pictures read with `Hdr::Keep` are written again.
   pub transfer : Transfer
+  /// How bright it gets, for `VideoConfig.light`; `None` when the file does not say. MPEG-TS and bare HEVC files say so
+  /// only in their pictures: ask again once the first one was read.
+  pub light : Option[Light]
   /// Frames per second as a fraction.
   pub fps_num : Int
   pub fps_den : Int
@@ -735,8 +760,27 @@ fn Reader::tags(self : Reader, index : Int) -> Result[ImmArray[(String, String)]
   Ok(pairs.to_imm())
 }
 
+fn Reader::light(self : Reader, index : Int) -> Option[Light] {
+  let cells = unsafe { ptr_alloc(96L) }
+  let rc = unsafe { pion_ffmpeg_reader_light(self.handle, index, cells) }
+  let at = fn(i : Int) -> Int { unsafe { ptr_read_i64(cells, (i * 8).to_int64()) }.to_int() }
+  let out = if rc == 1 {
+    let screen = if at(3) != 0 || at(10) != 0 {
+      Some(Screen::{ red: (at(2), at(3)), green: (at(4), at(5)), blue: (at(6), at(7)), white: (at(8), at(9)), max: at(10), min: at(11) })
+    } else {
+      None
+    }
+    Some(Light::{ brightest: at(0), brightest_average: at(1), screen })
+  } else {
+    None
+  }
+  unsafe { ptr_free(cells) }
+  out
+}
+
 fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError] {
   let tags = self.tags(index)?
+  let light = self.light(index)
   let info = unsafe { ptr_alloc(120L + 2L * NAME_CAP) }
   let codec = unsafe { ptr_offset(info, 120L) }
   let pixel_format = unsafe { ptr_offset(info, 120L + NAME_CAP) }
@@ -766,6 +810,7 @@ fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError]
           2 => Transfer::Hlg
           _ => Transfer::Sdr
         },
+        light,
         fps_num: at(3),
         fps_den: at(4),
         sar_num: at(5),
@@ -940,6 +985,9 @@ pub struct VideoConfig {
   /// What the pictures are, for the file to say; nothing is converted. `Pq` and `Hlg` are HDR in the colours of BT.2020,
   /// as `Hdr::Keep` reads it. They need an encoder with 10 bits, `NO_DEPTH` otherwise, and `Rgba16` to look like it.
   pub transfer : Transfer
+  /// How bright the film gets, for the file to say; nothing is measured. Only with `Pq` or `Hlg` (`BadArg`). Matroska, WebM,
+  /// MP4 and MOV keep it; with FFmpeg 7.1 or later the encoders for HEVC and AV1 also write it into the pictures.
+  pub light : Option[Light]
   /// `yuv420p` and the like. Empty: 4:2:0 where the encoder has it, else its first one.
   pub pixel_format : String
   /// Bits per second. 0 is the encoder's own default, very low for some (`mpeg4`: 200,000).
@@ -968,7 +1016,7 @@ pub struct AudioConfig {
 }
 
 pub fn video_config(width : Int, height : Int, fps : Int) -> VideoConfig {
-  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixels: Pixels::Rgba8, transfer: Transfer::Sdr, pixel_format: "", bit_rate: 0L, options: [], tags: [] }
+  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixels: Pixels::Rgba8, transfer: Transfer::Sdr, light: None, pixel_format: "", bit_rate: 0L, options: [], tags: [] }
 }
 
 pub fn audio_config(sample_rate : Int, channels : Int) -> AudioConfig {
@@ -1168,6 +1216,21 @@ pub fn Writer::open_memory(config : WriterConfig) -> Result[Writer, FfmpegError]
   start_writer(None, config)
 }
 
+fn push_light(values : Array[Int64], light : Option[Light]) -> Unit {
+  let none = Light::{ brightest: 0, brightest_average: 0, screen: None }
+  let l = light.unwrap_or(none)
+  values.push(l.brightest.to_int64())
+  values.push(l.brightest_average.to_int64())
+  let s = l.screen.unwrap_or(Screen::{ red: (0, 0), green: (0, 0), blue: (0, 0), white: (0, 0), max: 0, min: 0 })
+  for color in [s.red, s.green, s.blue, s.white] {
+    let (x, y) = color
+    values.push(x.to_int64())
+    values.push(y.to_int64())
+  }
+  values.push(s.max.to_int64())
+  values.push(s.min.to_int64())
+}
+
 fn start_writer(file : Option[String], config : WriterConfig) -> Result[Writer, FfmpegError] {
   let path = file.unwrap_or("")
   let v = match config.video {
@@ -1200,6 +1263,7 @@ fn start_writer(file : Option[String], config : WriterConfig) -> Result[Writer, 
       Hlg => 2L
     },
   ]
+  push_light(values, v.light)
   if !push_tags(names, v.tags) {
     return Err(FfmpegError::BadArg)
   }

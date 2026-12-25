@@ -1,5 +1,5 @@
 name = "ffmpeg"
-version = "0.5.8"
+version = "0.5.9"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "ffmpeg-v0.5.8"
+tag = "ffmpeg-v0.5.9"
 subdir = "packages/ffmpeg"

@@ -71,6 +71,14 @@ extern "C" {
 #define PION_FFMPEG_TRANSFER_PQ   1 // HDR10: SMPTE ST 2084, BT.2020
 #define PION_FFMPEG_TRANSFER_HLG  2 // ARIB STD-B67, BT.2020
 
+// How bright an HDR film gets, and the display it was made on (SMPTE ST 2086).
+#define PION_FFMPEG_LIGHT_MOST     0 // the brightest pixel, cd/m2 (MaxCLL)
+#define PION_FFMPEG_LIGHT_AVERAGE  1 // the brightest picture on average, cd/m2 (MaxFALL)
+#define PION_FFMPEG_LIGHT_COLORS   2 // x and y of red, green, blue and white, in steps of 1/50000
+#define PION_FFMPEG_LIGHT_MAX      10 // the display's own, in steps of 1/10000 cd/m2
+#define PION_FFMPEG_LIGHT_MIN      11
+#define PION_FFMPEG_LIGHT_CELLS    12
+
 // What is not known in an int64 cell.
 #define PION_FFMPEG_UNKNOWN INT64_MIN
 
@@ -141,6 +149,10 @@ int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format);
 // `codec` and `pixel_format` take NAME_CAP bytes each.
 int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format);
 
+// light[PION_FFMPEG_LIGHT_CELLS] of video stream `index`: what the container says, or the last picture read where that
+// says something itself. 0 for what nobody says. Returns 1 when anything is known, else 0.
+int32_t pion_ffmpeg_reader_light(int64_t h, int32_t index, int64_t *light);
+
 // The tags of stream `index`, or of the file itself with -1: names and values in turn, each UTF-8 with a NUL, in
 // `*out` (free it with pion_ffmpeg_free). Returns the length in bytes.
 int64_t pion_ffmpeg_reader_tags(int64_t h, int32_t index, uint8_t **out);
@@ -186,7 +198,8 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 #define PION_FFMPEG_WCFG_VARIABLE  11 // pictures keep the times they are given; the rate is only what to expect
 #define PION_FFMPEG_WCFG_DEEP      12 // the pictures given have 16 bits a colour
 #define PION_FFMPEG_WCFG_TRANSFER  13 // what they are, for the file to say: PION_FFMPEG_TRANSFER_*
-#define PION_FFMPEG_WCFG_CELLS     14
+#define PION_FFMPEG_WCFG_LIGHT     14 // LIGHT_CELLS of an HDR film, for the file to say; all 0 = nothing is said
+#define PION_FFMPEG_WCFG_CELLS     (PION_FFMPEG_WCFG_LIGHT + PION_FFMPEG_LIGHT_CELLS)
 #define PION_FFMPEG_ACFG_RATE      0
 #define PION_FFMPEG_ACFG_CHANNELS  1
 #define PION_FFMPEG_ACFG_BITRATE   2

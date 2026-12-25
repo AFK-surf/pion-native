@@ -91,6 +91,61 @@ static void fake_batch_reader(void *p) {
   j->got[0] = pion_aio_batch_wait(b, &d, 1, -1);
   pion_aio_batch_close(b);
 }
+/* Threads that open things while the Io is shut down: whatever they got is closed, and nothing comes later. */
+typedef struct { int64_t io; int file; _Atomic int on; } opener;
+static char g_path[64];
+static void *open_things(void *p) {
+  opener *o = p;
+  int64_t h = 0;
+  o->on++;
+  while (h != PION_AIO_E_CLOSED) {
+    h = o->file ? pion_aio_open_file(o->io, g_path, (int32_t)strlen(g_path), 0, 0) : pion_aio_fake_conn(o->io, -1);
+    CHECK(h > 0 || h == PION_AIO_E_CLOSED || h == -ENFILE || h == -EMFILE);
+  }
+  return NULL;
+}
+static void shutdown_against(int64_t io, int file) {
+  opener o = {.io = io, .file = file};
+  pthread_t t[3];
+  int before = pion_aio_test_open_handles();
+  for (int i = 0; i < 3; i++) CHECK(!pthread_create(&t[i], NULL, open_things, &o));
+  while (o.on < 3) nap(0);
+  IS(pion_aio_shutdown(io), 0);
+  for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+  IS(pion_aio_test_open_handles(), before - 1); /* the Io's own */
+}
+static void test_handles(void) {
+  g_name = "handles";
+  IS(pion_aio_is_open(60000), 0); /* a place never used, generation 0 */
+  pion_aio_close(0, 60000);
+  for (int i = 0; i < 30; i++) shutdown_against(pion_aio_fake_open(NULL, 0, 4), 0);
+  /* The place of a closed one is used again: its old handle reaches nothing. */
+  int64_t io = pion_aio_fake_open(NULL, 0, 4), a = pion_aio_fake_file(io, "old", 3, -1);
+  char p[4];
+  pion_aio_close(io, a);
+  int64_t n = pion_aio_fake_file(io, "new", 3, -1), b = pion_aio_batch_open(io, 1, 4);
+  IS(n & 0xffff, a & 0xffff);
+  IS(pion_aio_read_at(io, a, 0, p, 3), PION_AIO_E_CLOSED);
+  IS(pion_aio_batch_submit(b, PION_AIO_SYNC, a, 0, 0, 0, 0, 0), PION_AIO_E_CLOSED);
+  pion_aio_close(io, a);
+  IS(pion_aio_read_at(io, n, 0, p, 3), 3);
+  CHECK(!memcmp(p, "new", 3));
+  pion_aio_batch_close(b);
+  /* Far out, where a sum of position and length does not fit. */
+  a = pion_aio_fake_file(io, "abc", 3, INT64_MAX);
+  IS(pion_aio_write_at(io, a, INT64_MAX - 1, "xy", 2), -EIO);
+  IS(pion_aio_read_at(io, a, INT64_MAX - 1, p, 2), 0);
+  IS(pion_aio_reason(io, p, -1), 0);
+  IS(pion_aio_fake_content(io, a, p, -1), 3);
+  /* The same answers on every system. */
+  b = pion_aio_batch_open(io, 2, 1);
+  IS(pion_aio_batch_connect(b, "localhost", 9, 1, 0), PION_AIO_E_INVALID);
+  IS(pion_aio_batch_connect(b, "127.0.0.1", 9, 65536, 0), PION_AIO_E_INVALID);
+  CHECK(pion_aio_batch_connect(b, "127.0.0.1", 9, 1, 0) > 0);
+  IS(pion_aio_listen(io, "127.0.0.1", 9, 0), PION_AIO_E_INVALID);
+  pion_aio_batch_close(b);
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_fake(void) {
   g_name = "fake";
   int before = pion_aio_test_open_handles();
@@ -172,7 +227,6 @@ static void test_fake(void) {
 #ifdef __linux__
 /* ---- Every real implementation ---- */
 static int g_mode, g_tmp;
-static char g_path[64];
 static int count_fds(void) {
   DIR *d = opendir("/proc/self/fd");
   int n = 0;
@@ -319,9 +373,10 @@ static void test_files(int64_t io) {
     b = pion_aio_batch_open(io, 4, 4096);
     sub(b, PION_AIO_READ, f, 0);
     IS(one(b).res, 13);
-    /* The disk is waited for by a thread, never by the batch: that would let one read run at a time. Whole blocks and
-     * the second read count: a short one, or one that finds unwritten pages in the cache, goes to a thread anyway. */
-    IS(truncate(g_path, 8192), 0);
+    /* The disk is waited for by a thread, never by the batch: that would let one read run at a time. Whole blocks that
+     * are on the disk: a short read, or one that finds unwritten pages in the cache, goes to a thread anyway. */
+    int raw = open(g_path, O_WRONLY);
+    CHECK(raw >= 0 && !ftruncate(raw, 8192) && !fsync(raw) && !close(raw));
     int64_t before = pion_aio_test_pool_ops();
     for (int i = 0; i < 2; i++) {
       sub(b, PION_AIO_READ, f, 0);
@@ -330,7 +385,43 @@ static void test_files(int64_t io) {
     if (g_mode == PION_AIO_EPOLL || g_mode == PION_AIO_THREADS) IS(pion_aio_test_pool_ops() - before, 2);
     IS(truncate(g_path, 13), 0);
     pion_aio_batch_close(b);
+    b = pion_aio_batch_open(io, 3, 600); /* every buffer is aligned, whatever their size */
+    for (int i = 0; i < 3; i++) {
+      CHECK(pion_aio_batch_submit(b, PION_AIO_READ, f, buf_of(b), 0, 512, 0, 0) > 0);
+      IS(one(b).res, 13);
+    }
+    pion_aio_batch_close(b);
     pion_aio_close(io, f);
+  }
+}
+
+/* What came is read to its end, also where the kernel stops early: at urgent data, and before the peer's end. Everything
+ * is there before the first read, so that it all came with one signal. */
+static void test_short_reads(int64_t io, int64_t l) {
+  for (int urgent = 0; urgent < 2; urgent++) {
+    int raw;
+    int64_t c = pair(io, l, &raw), b = pion_aio_batch_open(io, 4, 64);
+    pion_aio_done d;
+    sub(b, PION_AIO_RECV, c, 0);
+    IS(pion_aio_batch_wait(b, &d, 1, 20), 0);
+    CHECK(write(raw, "x", 1) == 1);
+    IS(one(b).res, 1);
+    sub(b, PION_AIO_TIMER, 0, 0);
+    IS(one(b).res, 0); /* the signals so far are taken */
+    CHECK(write(raw, "AA", 2) == 2);
+    if (urgent) {
+      CHECK(send(raw, "X", 1, MSG_OOB) == 1);
+      CHECK(write(raw, "BB", 2) == 2);
+    } else shutdown(raw, SHUT_WR);
+    nap(20);
+    sub(b, PION_AIO_RECV, c, 1);
+    IS(one(b).res, 2);
+    sub(b, PION_AIO_RECV, c, 2);
+    IS(pion_aio_batch_wait(b, &d, 1, 2000), 1);
+    IS(d.res, urgent ? 2 : 0);
+    pion_aio_batch_close(b);
+    pion_aio_close(io, c);
+    close(raw);
   }
 }
 
@@ -347,6 +438,7 @@ static void test_batch_net(int64_t io, int64_t l) {
   for (int i = 0; i < 2; i++) {
     d = one(b);
     IS(d.res, 0);
+    IS(d.at, 0);
     *(d.tag == 1 ? &in : &out) = d.made;
   }
   CHECK(in > 0 && out > 0);
@@ -521,6 +613,155 @@ static void t_shutdown(void *p) {
   job *j = p;
   j->got[0] = pion_aio_shutdown(j->io);
 }
+/* Told to stop once, and goes on: only the end of the Io may end it now. */
+static void t_stubborn(void *p) {
+  job *j = p;
+  char c[8];
+  pion_aio_done d;
+  int64_t b = pion_aio_batch_open(j->io, 1, 1);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 3000, 0) > 0);
+  j->step = 1;
+  j->got[0] = pion_aio_sleep(j->io, 3000);
+  j->step = 2;
+  j->got[1] = j->b == 0 ? pion_aio_sleep(j->io, 3000) : j->b == 1 ? pion_aio_recv(j->io, j->a, c, 8, 3000)
+                                                                 : pion_aio_batch_wait(b, &d, 1, 3000);
+  pion_aio_batch_close(b);
+}
+static void test_stubborn(void) {
+  int64_t io = io_open(8), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int raw;
+  int64_t c = pair(io, l, &raw);
+  job j[3] = {{0}};
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 3; i++) go(&j[i], io, t_stubborn, c, i);
+  for (int i = 0; i < 3; i++) {
+    while (j[i].step < 1) nap(1);
+    pion_aio_task_cancel(j[i].id);
+    while (j[i].step < 2) nap(1);
+  }
+  nap(20);
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_group_exit();
+  for (int i = 0; i < 3; i++) {
+    done_with(&j[i]);
+    IS(j[i].got[0], PION_AIO_E_CANCELED);
+    IS(j[i].got[1], PION_AIO_E_CLOSED);
+  }
+  close(raw);
+}
+/* A cancel is for calls on the task's own Io. */
+static void t_other_io(void *p) {
+  job *j = p;
+  char c[8];
+  while (!j->step) nap(1);
+  j->got[0] = pion_aio_check(j->a);
+  j->got[1] = pion_aio_recv(j->a, j->b, c, 8, 0);
+  j->got[2] = pion_aio_sleep(j->a, 1);
+  j->got[3] = pion_aio_check(j->io);
+}
+static void test_other_io(void) {
+  int64_t io = io_open(4), other = io_open(4), l = pion_aio_listen(other, "127.0.0.1", 9, 0);
+  int raw;
+  int64_t c = pair(other, l, &raw);
+  job j = {0};
+  IS(pion_aio_group_enter(io), 0);
+  go(&j, io, t_other_io, other, c);
+  pion_aio_task_cancel(j.id);
+  j.step = 1;
+  done_with(&j);
+  pion_aio_group_exit();
+  IS(j.got[0], 0);
+  IS(j.got[1], PION_AIO_E_TIMED_OUT);
+  IS(j.got[2], 0);
+  IS(j.got[3], PION_AIO_E_CANCELED);
+  close(raw);
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_shutdown(other), 0);
+}
+static void *cancel_soon(void *p) {
+  nap(50);
+  pion_aio_task_cancel(*(int64_t *)p);
+  return NULL;
+}
+/* One thread, one batch, one task after another: each can be canceled in it. */
+static void test_next_task(int64_t io) {
+  int64_t b = pion_aio_batch_open(io, 1, 1);
+  pthread_t t;
+  pion_aio_done d;
+  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 3000, 0) > 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) {
+    int64_t id = pion_aio_task_new(io);
+    CHECK(id > 0);
+    CHECK(!pthread_create(&t, NULL, cancel_soon, &id));
+    pion_aio_task_begin(id);
+    if (i == 0) IS(pion_aio_batch_wait(b, &d, 1, 10), 0);
+    IS(pion_aio_batch_wait(b, &d, 1, -1), PION_AIO_E_CANCELED);
+    pion_aio_task_end();
+    pthread_join(t, NULL);
+  }
+  pion_aio_group_exit();
+  pion_aio_batch_close(b);
+}
+/* What this kernel does not answer by itself, but another may. */
+static void test_kernel_answers(void) {
+  static const int32_t gone[] = {-EAGAIN, -EINTR, -ECONNABORTED};
+  int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, 2, 8);
+  pion_aio_done d;
+  int raw;
+  for (int i = 0; i < 3; i++) {
+    int64_t o = sub(b, PION_AIO_ACCEPT, l, 0);
+    IS(pion_aio_batch_wait(b, &d, 1, 10), 0);
+    pion_aio_test_uring_answer(gone[i]);
+    pion_aio_batch_cancel(b, o);
+    IS(one(b).res, PION_AIO_E_CANCELED);
+  }
+  pion_aio_test_uring_answer(-EINTR); /* tried again */
+  CHECK(pion_aio_batch_connect(b, "127.0.0.1", 9, pion_aio_port(io, l), 0) > 0);
+  d = one(b);
+  IS(d.res, 0);
+  pion_aio_close(io, d.made);
+  pion_aio_close(io, pion_aio_accept(io, l, 1000)); /* the first try */
+  pion_aio_close(io, pion_aio_accept(io, l, 1000));
+  int64_t c = pair(io, l, &raw);
+  pion_aio_test_uring_answer(-EAGAIN); /* waits for the socket, then tries again; the byte before is lost with the lie */
+  sub(b, PION_AIO_RECV, c, 0);
+  CHECK(write(raw, "x", 1) == 1);
+  IS(pion_aio_batch_wait(b, &d, 1, 20), 0);
+  CHECK(write(raw, "yz", 2) == 2);
+  IS(one(b).res, 2);
+  pion_aio_batch_close(b);
+  close(raw);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* The ring is lost under a batch: whoever waits is told, nothing hangs, no descriptor is lost and the handle is over. */
+static void test_lost_ring(void) {
+  int64_t io = io_open(4), b = pion_aio_batch_open(io, 6, 1), o[3];
+  int ring = -1, null = open("/dev/null", O_RDWR | O_CLOEXEC);
+  for (int fd = 3; fd < 1024 && ring < 0; fd++) {
+    char at[32], to[64] = "";
+    snprintf(at, sizeof at, "/proc/self/fd/%d", fd);
+    if (readlink(at, to, sizeof to - 1) > 0 && strstr(to, "io_uring")) ring = fd;
+  }
+  CHECK(ring > 0);
+  CHECK(dup2(null, ring) == ring);
+  close(null);
+  /* Room for 8: one waits for wake-ups, 3 connect, 3 cancel them, one more connects. Then there is none, for good. */
+  for (int i = 0; i < 3; i++) o[i] = pion_aio_batch_connect(b, "127.0.0.1", 9, 1, i);
+  for (int i = 0; i < 3; i++) pion_aio_batch_cancel(b, o[i]);
+  CHECK(pion_aio_batch_connect(b, "127.0.0.1", 9, 1, 8) > 0);
+  int fds = count_fds();
+  CHECK(pion_aio_batch_connect(b, "127.0.0.1", 9, 1, 9) > 0);
+  IS(count_fds(), fds);
+  pion_aio_done d = one(b);
+  IS(d.tag, 9);
+  CHECK(d.res < 0);
+  CHECK(pion_aio_batch_wait(b, &d, 1, -1) < 0);
+  pion_aio_batch_close(b);
+  IS(pion_aio_batch_buf(b), PION_AIO_E_CLOSED);
+  IS(pion_aio_is_open(b), 0);
+  IS(pion_aio_shutdown(io), 0);
+}
 static void *late_sender(void *p) {
   nap(150);
   CHECK(write(*(int *)p, "late", 4) == 4);
@@ -674,6 +915,16 @@ static void test_unheard_accept(int64_t io, int64_t l) {
   }
 }
 
+/* Canceled before the kernel ever saw it: it reports the cancel, not what the kernel answered. */
+static void test_cancel_at_once(int64_t io, int64_t l) {
+  int64_t b = pion_aio_batch_open(io, 2, 1);
+  for (int i = 0; i < 20; i++) {
+    pion_aio_batch_cancel(b, sub(b, PION_AIO_ACCEPT, l, 0));
+    IS(one(b).res, PION_AIO_E_CANCELED);
+  }
+  pion_aio_batch_close(b);
+}
+
 /* Random work on a few connections with cancels and closes in between. Every operation ends exactly once, and a
  * buffer that came back never changes again under the program. */
 static void test_random(int64_t io, int64_t l) {
@@ -779,14 +1030,22 @@ static void test_backend(int mode, const char *name) {
   test_direct(io, l);
   test_files(io);
   test_batch_net(io, l);
+  test_short_reads(io, l);
   test_order(io, l);
   test_limits(io, l);
+  test_cancel_at_once(io, l);
   test_unheard_accept(io, l);
   test_random(io, l);
   test_races(io, l);
+  if (mode != PION_AIO_SINGLE) test_next_task(io);
   test_tasks(io, l);
   IS(pion_aio_shutdown(io), 0);
   test_shutdown();
+  if (mode != PION_AIO_SINGLE) {
+    test_stubborn();
+    test_other_io();
+  }
+  for (int i = 0; i < 20; i++) shutdown_against(io_open(4), 1);
   test_must_be_concurrent();
   test_pool_wakeup();
   IS(pion_aio_test_open_handles(), handles);
@@ -828,13 +1087,14 @@ static void test_fallback(int uring) {
           BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
       };
       struct sock_fprog prog = {4, f};
-      if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) _exit(0);
+      if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) _exit(77);
       expect_fallback(nr ? "io_uring_enter" : "io_uring_setup");
       _exit(0);
     }
     int st;
     CHECK(waitpid(pid, &st, 0) == pid);
-    IS(st, 0);
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 77) printf("fallback under seccomp skipped: no filter allowed here\n");
+    else IS(st, 0);
   }
   printf("fallback ok\n");
 }
@@ -843,6 +1103,7 @@ static void test_fallback(int uring) {
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   test_fake();
+  test_handles();
   printf("fake ok\n");
 #ifdef __linux__
   snprintf(g_path, sizeof g_path, "/tmp/pion_aio_test_XXXXXX");
@@ -853,15 +1114,18 @@ int main(void) {
   CHECK(io > 0 || !getenv("PION_AIO_REQUIRE_URING"));
   if (io > 0) pion_aio_shutdown(io);
   test_fallback(io > 0);
-  if (io > 0) test_backend(PION_AIO_URING, "uring");
-  else printf("uring skipped: %s\n", strerror((int)-io));
+  if (io > 0) {
+    test_backend(PION_AIO_URING, "uring");
+    test_kernel_answers();
+    test_lost_ring();
+  } else printf("uring skipped: %s\n", strerror((int)-io));
   test_backend(PION_AIO_EPOLL, "epoll");
   test_backend(PION_AIO_THREADS, "threads");
   test_backend(PION_AIO_SINGLE, "single");
   close(g_tmp);
   unlink(g_path);
 #else
-  IS(pion_aio_open(PION_AIO_AUTO, 1), -ENOSYS);
+  IS(pion_aio_open(PION_AIO_AUTO, 1), PION_AIO_E_UNSUPPORTED);
 #endif
   printf("aio: all tests passed\n");
   return 0;

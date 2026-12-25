@@ -109,6 +109,8 @@ pub enum IoError {
   Full
   /// An argument out of range, or a buffer or position not aligned for direct IO.
   Invalid
+  /// This system has no implementation yet.
+  Unsupported
   /// An `errno` of the system.
   Os(Int)
 }
@@ -135,6 +137,7 @@ pub fn IoError::message(self : IoError) -> String {
     StaleBuffer => "buffer was handed over already"
     Full => "batch is full"
     Invalid => "invalid argument"
+    Unsupported => "not supported on this system"
     Os(e) => "system error " + e.to_string()
   }
 }
@@ -149,6 +152,7 @@ fn error_of(code : Int) -> IoError {
     -5006 => StaleBuffer
     -5007 => Full
     -5008 => Invalid
+    -5009 => Unsupported
     _ => Os(-code)
   }
 }
@@ -163,6 +167,7 @@ fn code_of(e : IoError) -> Int {
     StaleBuffer => -5006
     Full => -5007
     Invalid => -5008
+    Unsupported => -5009
     Os(n) => -n
   }
 }

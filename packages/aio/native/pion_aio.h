@@ -14,6 +14,7 @@
 #define PION_AIO_E_STALE (-5006)
 #define PION_AIO_E_FULL (-5007)
 #define PION_AIO_E_INVALID (-5008)
+#define PION_AIO_E_UNSUPPORTED (-5009) /* nothing here works on this system */
 
 enum { PION_AIO_AUTO, PION_AIO_URING, PION_AIO_EPOLL, PION_AIO_THREADS, PION_AIO_SINGLE, PION_AIO_FAKE };
 enum {
@@ -82,6 +83,8 @@ int32_t pion_aio_is_open(int64_t handle);
 #ifdef PION_AIO_TESTING
 /* 1: io_uring_setup is refused; 2: the first real operation on the ring is. */
 void pion_aio_test_refuse_uring(int32_t stage);
+/* The next completion of an operation of a batch says `res`, whatever the kernel said. */
+void pion_aio_test_uring_answer(int32_t res);
 int32_t pion_aio_test_open_handles(void);
 int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */
 #endif

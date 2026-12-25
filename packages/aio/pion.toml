@@ -12,3 +12,12 @@ libs = ["pthread"]
 
 [link.macos]
 c_sources = ["native/pion_aio.c"]
+
+[link.ios]
+c_sources = ["native/pion_aio.c"]
+
+[link.android]
+c_sources = ["native/pion_aio_none.c"]
+
+[link.windows]
+c_sources = ["native/pion_aio_none.c"]

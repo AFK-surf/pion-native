@@ -543,6 +543,23 @@ test('what alters a picture, and files that do not allow it', async () => {
   ]) assert.deepEqual(await plan('closed264.mp4', change), { possible: false, because: 'changed' }, JSON.stringify(change));
   assert.equal((await plan('closed264.mp4', {}, { shortSide: 32 })).because, 'changed');
   assert.equal((await plan('closed264.mp4', {}, { videoBitRate: 2000 })).because, 'changed');
+  // With sounds under the video its own is mixed with them, which copying does not do.
+  const mixed = await page.run(async () => {
+    const [video, sound] = [await load('closed264.mp4'), await load('beeps.wav')];
+    const more = { sounds: [{ media: sound }] };
+    const { copy } = await video.plan({}, more);
+    const done = await video.export({}, more);
+    await done.release();
+    for (const media of [video, sound]) await media.close();
+    return { copy, copied: done.copied };
+  });
+  assert.deepEqual(mixed, { copy: { possible: false, because: 'sounds' }, copied: false });
+  // So it is where its own is made louder; a file without any has nothing that could be too loud.
+  for (const louder of [{ volume: 1.5 }, edit([[0, END, { volume: 2 }]])]) {
+    assert.deepEqual(await plan('closed264.mp4', louder), { possible: false, because: 'volume' });
+    assert.equal((await exported('closed264.mp4', louder)).copied, false);
+  }
+  assert.equal((await plan('closed264-silent.mp4', { volume: 1.5 })).possible, true);
   for (const same of [{ volume: 0.5 }, { aspect: 1 }, { rotate: 4 }]) assert.equal((await plan('closed264.mp4', same)).possible, true, JSON.stringify(same));
   assert.equal((await plan('closed264.mp4', {}, { shortSide: 720, videoBitRate: 1e8 })).possible, true);
 

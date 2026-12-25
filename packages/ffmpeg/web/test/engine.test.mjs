@@ -127,6 +127,7 @@ before(async () => {
       '-color_primaries', 'smpte170m', '-color_trc', 'smpte170m', '-colorspace', 'smpte170m', at('red-tv.mp4')),
     ffmpeg(...SOURCE.slice(0, 4), '-vf', 'format=yuv420p,lutyuv=u=(val-128)*0.4+128:v=(val-128)*0.4+128', '-t', '1', '-c:v', 'mpeg4', '-q:v', '2', at('pale.mp4')),
     ffmpeg('-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*200*t):s=48000:d=10', at('tone.wav')),
+    ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=4', '-f', 'lavfi', '-i', 'aevalsrc=0.95*sin(2*PI*t*300):s=48000:d=4', '-c:v', 'mpeg4', '-c:a', 'aac', '-b:a', '256k', at('loud.mp4')),
     // A short beep in the middle of each half second.
     ffmpeg('-f', 'lavfi', '-i', "aevalsrc='if(lt(mod(t+0.25,0.5),0.05),0.5*sin(2*PI*1000*t),0)':s=48000:d=20", at('beeps.wav')),
     // Red, green, blue and white, 2 s each: a picture says when it begins, and nothing how long it stays.
@@ -189,6 +190,7 @@ async function enginePage(chrome) {
         },
       });
     };
+    window.opened = (sounds, by) => Promise.all(sounds.map(async ({ name, ...sound }) => ({ ...sound, media: await load(name, by) })));
     window.bytes = async (name) => (await fetch(`/media/${name}`)).blob();
     window.why = (work) => Promise.resolve().then(work).then(() => 'none', (error) => error.reason ?? String(error));
     window.storedFiles = async () => {
@@ -223,7 +225,8 @@ async function exported(name, out, edit, options = {}, by = 'browser') {
     if (own) own.fail('exporter', by);
     const media = own ? await own.open(await bytes(name)) : await load(name, by);
     const progress = [];
-    const { file, ...done } = await media.export(edit, { ...options, onProgress: (p) => progress.push(p.progress) });
+    const sounds = options.sounds && (await opened(options.sounds, by));
+    const { file, ...done } = await media.export(edit, { ...options, sounds, onProgress: (p) => progress.push(p.progress) });
     const data = await base64(file);
     await media.close();
     own?.close();
@@ -357,20 +360,20 @@ const waveOf = async (path) => {
 
 test('volumes change where the parts meet, and are not heard to', async () => {
   const parts = [
-    { startUs: 0, endUs: S }, { startUs: S, endUs: 2 * S, volume: 0.25 }, { startUs: 2 * S, endUs: 3 * S, volume: 2 },
+    { startUs: 0, endUs: S }, { startUs: S, endUs: 2 * S, volume: 0.25 }, { startUs: 2 * S, endUs: 3 * S, volume: 1.5 },
     { startUs: 3 * S, endUs: 4.5 * S, speed: 1.5, volume: 1 }, { startUs: 4.5 * S, endUs: 5.5 * S, volume: 0 },
     { startUs: 7.1234 * S, endUs: 8.1234 * S, fadeInUs: 0.5 * S, fadeOutUs: 0.25 * S }, { startUs: 8.1234 * S, endUs: 9.1234 * S },
   ];
-  const wave = await waveOf((await exported('tone.wav', 'volumes.mp4', { volume: 0.5, parts })).path);
+  const [wave] = await sidesOf(await exported('tone.wav', 'volumes.mp4', { volume: 0.5, parts }));
   const loud = (from, to = from + 0.05) => {
     const piece = wave.subarray(Math.round(from * 48000), Math.round(to * 48000));
     return Math.sqrt((2 * piece.reduce((sum, x) => sum + x * x, 0)) / piece.length);
   };
   for (const [at, is] of [
-    [0.5, 0.2], [0.94, 0.2], [1.01, 0.1], [1.94, 0.1], [2.01, 0.8], [2.94, 0.8], [3.02, 0.4], [3.93, 0.4], [4.02, 0], [4.9, 0],
+    [0.5, 0.2], [0.94, 0.2], [1.01, 0.1], [1.94, 0.1], [2.01, 0.6], [2.94, 0.6], [3.02, 0.4], [3.93, 0.4], [4.02, 0], [4.9, 0],
     [5.225, 0.1], [5.6, 0.2], [5.85, 0.1], [6.01, 0.2], [6.9, 0.2],
   ]) assert.ok(Math.abs(loud(at) - is) < 0.02, `${loud(at)} loud at ${at} s instead of ${is}`);
-  // A click is a bend in the wave; that of the tone itself is 0.00055 at a volume of 2.
+  // A click is a bend in the wave; that of the tone itself is 0.00041 at a volume of 1.5.
   let [worst, where] = [0, 0];
   for (let i = 2; i < 6.95 * 48000; i++) {
     const bend = Math.abs(wave[i] - 2 * wave[i - 1] + wave[i - 2]);
@@ -635,6 +638,7 @@ test('thumbnails, peaks, plan, and a frame that is overtaken', async () => {
 const played = (name, edit, options = {}, by = 'browser') => page.run(async (name, edit, options, by) => {
   const media = await load(name, by);
   if (options.claim) media.info.streams[media.info.video].codec = options.claim;
+  const sounds = options.sounds && (await opened(options.sounds, by));
   const pieces = [];
   const { start } = AudioBufferSourceNode.prototype;
   AudioBufferSourceNode.prototype.start = function (when, offset) {
@@ -646,7 +650,7 @@ const played = (name, edit, options = {}, by = 'browser') => page.run(async (nam
     const states = [];
     let shown = null;
     const playback = media.play(edit, {
-      ...options, onState: (state) => states.push(state),
+      ...options, sounds, onState: (state) => states.push(state),
       onPicture: (picture, us) => {
         at.push(us);
         if (at.length !== 5) return picture.close();
@@ -662,15 +666,16 @@ const played = (name, edit, options = {}, by = 'browser') => page.run(async (nam
     const same = shown && (await media.frame(shown.us, { edit, ...options }));
     await media.close();
     const length = pieces.reduce((sum, { buffer }) => sum + buffer.length, 0);
-    const sound = new Float32Array(length);
+    const [sound, right] = [new Float32Array(length), new Float32Array(length)];
     let gaps = 0;
     pieces.reduce((n, { when, buffer }, i) => {
       sound.set(buffer.getChannelData(0), n);
+      right.set(buffer.getChannelData(buffer.numberOfChannels - 1), n);
       if (i > 0 && Math.abs(when - pieces[i - 1].when - pieces[i - 1].buffer.duration) > 1e-6) gaps++;
       return n + buffer.length;
     }, 0);
     return {
-      how, ms, at, states, gaps, late: pieces.some((p) => p.late), positionUs: playback.positionUs, sound: await base64(new Blob([sound])),
+      how, ms, at, states, gaps, late: pieces.some((p) => p.late), positionUs: playback.positionUs, sound: await base64(new Blob([sound])), right: await base64(new Blob([right])),
       picture: shown && [await base64(shown.pixels), await base64(pixels(same))],
     };
   } finally {
@@ -1872,7 +1877,7 @@ test('handles of another kind are no jobs, nor jobs something else', async () =>
       frame: () => { ff.heap.set([110, 118, 49, 50, 0], p); return c._pion_ffmpeg_web_job_frame(h, p, 4n, 2, 2, p); }, // nv12
       push: () => c._pion_ffmpeg_web_job_push(h, 0n, 0n, 1, 0, 2, 2),
       pushEnd: () => c._pion_ffmpeg_web_job_push_end(h), pull: () => c._pion_ffmpeg_web_job_pull(h, p),
-      pullSound: () => c._pion_ffmpeg_web_job_pull_sound(h, p), packet: () => c._pion_ffmpeg_web_job_packet(h, p, 1n, 0n, 0),
+      pullSound: () => c._pion_ffmpeg_web_job_pull_sound(h, p), pushSound: () => c._pion_ffmpeg_web_job_push_sound(h, p, 1), packet: () => c._pion_ffmpeg_web_job_packet(h, p, 1n, 0n, 0),
       position: () => c._pion_ffmpeg_web_job_position(h), finish: () => c._pion_ffmpeg_web_job_finish(h), close: () => c._pion_ffmpeg_web_job_close(h),
       readsJob: () => c._pion_ffmpeg_reader_info(job.handle, p, p + 136), scansJob: () => c._pion_ffmpeg_web_reader_scan(job.handle, p),
       closesJob: () => c._pion_ffmpeg_reader_close(job.handle),
@@ -1881,8 +1886,185 @@ test('handles of another kind are no jobs, nor jobs something else', async () =>
     out.good = reader.info().streams.length > 0 && job.step() >= 0;
     return out;
   });
-  assert.ok(good && Object.keys(calls).length === 14);
+  assert.ok(good && Object.keys(calls).length === 15);
   for (const [name, code] of Object.entries(calls)) assert.equal(code, -10001, name);
+});
+
+// Each side of the sound that a playback gave, or that is in a file.
+const sidesOf = async (r) => {
+  if (r.path === undefined) {
+    return [r.sound, r.right].map((side) => {
+      const bytes = Buffer.from(side, 'base64');
+      return new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
+    });
+  }
+  const { stdout } = await ffmpeg('-i', r.path, '-ar', '48000', '-f', 'f32le', '-');
+  const all = new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.length));
+  return [0, 1].map((side) => all.filter((_, i) => i % 2 === side));
+};
+
+/** How loud a tone of `hz` is in a tenth of a second of `wave`, `at` seconds in. */
+function tone(wave, hz, at) {
+  let [a, b] = [0, 0];
+  const from = Math.round(at * 48000);
+  for (let i = 0; i < 4800; i++) {
+    a += wave[from + i] * Math.sin((2 * Math.PI * hz * i) / 48000);
+    b += wave[from + i] * Math.cos((2 * Math.PI * hz * i) / 48000);
+  }
+  return Math.hypot(a, b) / 2400;
+}
+
+// 0.25 loud: 1000 Hz up to 2 s and then 3000 Hz on the left, 1500 Hz on the right; and 5 s of 2000 Hz on one channel at another rate.
+const music = async () => {
+  const at = (name) => join(dir, name);
+  await Promise.all([
+    ffmpeg('-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*t*if(lt(t\\,2)\\,1000\\,3000))|0.25*sin(2*PI*t*1500):s=48000:d=8', at('music.wav')),
+    ffmpeg('-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*t*2000):s=44100:d=5', '-c:a', 'alac', at('one-side.m4a')),
+  ]);
+};
+
+test('a video without sound plays from behind the end of its music as it does without any', async () => {
+  await music();
+  const r = await page.run(async () => {
+    const [video, sound] = [await load('silent.mp4'), await load('music.wav')];
+    const playback = video.play({}, { fromUs: 1e6, sounds: [{ media: sound, endUs: 0.5e6 }] });
+    const { isHeard } = playback;
+    const how = await playback.done;
+    for (const media of [video, sound]) await media.close();
+    return [isHeard, how];
+  });
+  assert.deepEqual(r, [false, 'ended']);
+});
+
+test('sounds laid under a video play as they are exported, whoever does the pictures', async () => {
+  await music();
+  const edit = { parts: [{ startUs: 0, endUs: S }, { startUs: S, endUs: 5 * S, speed: 2 }], volume: 0.5, fadeOutUs: 0.5 * S }; // 3 s
+  const sounds = [
+    { name: 'music.wav', startUs: 1.5 * S, endUs: 3.5 * S, atUs: 0.5 * S, volume: 0.8, fadeInUs: 0.5 * S }, // 0.5 to 2.5 s
+    { name: 'one-side.m4a', atUs: 2 * S, volume: 0.4 }, // cut where the video ends
+    { name: 'music.wav', atUs: 9 * S }, // never heard
+  ];
+  const ways = [
+    await exported('mpeg4.mp4', 'mixed.mp4', edit, { sounds }), await exported('mpeg4.mp4', 'mixed-ffmpeg.mp4', edit, { sounds }, 'ffmpeg'),
+    await played('mpeg4.mp4', edit, { sounds }), await played('mpeg4.mp4', edit, { sounds }, 'ffmpeg'),
+  ];
+  for (const r of ways.slice(0, 2)) {
+    assert.deepEqual([r.audio.codec_name, r.audio.sample_rate, r.audio.channels, r.video.nb_read_frames], ['aac', '48000', 2, '75']);
+    assert.ok(Math.abs(r.seconds - 3) < 0.06, `${r.seconds} s`);
+  }
+  for (const r of ways.slice(2)) assert.deepEqual([r.how, r.gaps, r.sound.length], ['ended', 0, Buffer.alloc(3 * 48000 * 4).toString('base64').length]);
+  for (const [i, r] of ways.entries()) {
+    const [left, right] = await sidesOf(r);
+    for (const [wave, hz, at, is] of [
+      [left, 1000, 0.3, 0], [left, 1000, 0.7, 0.1], [left, 1000, 0.89, 0.176], [left, 3000, 1.2, 0.2], [left, 3000, 2.3, 0.2], [left, 3000, 2.52, 0], [left, 1000, 1.2, 0],
+      [right, 1500, 0.3, 0], [right, 1500, 0.7, 0.1], [right, 1500, 1.5, 0.2], [right, 1500, 2.52, 0], // the fade of the video begins at 2.5 s
+      [left, 2000, 1.85, 0], [left, 2000, 2.2, 0.1], [right, 2000, 2.2, 0.1], [left, 2000, 2.7, 0.05], [right, 2000, 2.7, 0.05],
+      [left, 300, 0.3, 0.2], [right, 300, 0.3, 0.2], // the video's own
+    ]) {
+      const loud = tone(wave, hz, at);
+      assert.ok(Math.abs(loud - is) < 0.02, `way ${i}: ${hz} Hz is ${loud} loud at ${at} s, not ${is}`);
+    }
+  }
+  // To the sample, but for what the encoder changes.
+  const [[file], [heard]] = [await sidesOf(ways[0]), await sidesOf(ways[2])];
+  let off = 0;
+  for (let i = 4800; i < 3 * 48000 - 4800; i++) off += (file[i] - heard[i]) ** 2;
+  off = Math.sqrt(off / (3 * 48000));
+  assert.ok(off < 0.01, `${off} apart`);
+});
+
+test('sounds go on where the video has none, where its own ends or has a hole, and from where the playing begins', async () => {
+  await music();
+  const under = { sounds: [{ name: 'one-side.m4a' }] };
+  const edit = (seconds) => ({ parts: [{ startUs: 0, endUs: seconds * S }] });
+  for (const [name, seconds] of [['silent.mp4', 2], ['short-sound.mp4', 3], ['hole.mkv', 5.5], ['tone.wav', 2]]) {
+    for (const r of [await exported(name, `under-${name}.mp4`, edit(seconds), under), await played(name, edit(seconds), under)]) {
+      const [left, right] = await sidesOf(r);
+      const until = Math.min(seconds, 5) - 0.1;
+      for (let at = 0.05; at < until; at += 0.1) for (const side of [left, right]) assert.ok(Math.abs(tone(side, 2000, at) - 0.25) < 0.02, `${name}: ${tone(side, 2000, at)} at ${at} s`);
+      if (r.path) assert.ok(Math.abs(r.seconds - seconds) < 0.06, `${name}: ${r.seconds} s`);
+      else assert.deepEqual([r.how, r.gaps, r.late], ['ended', 0, false], name);
+    }
+  }
+  const late = await played('silent.mp4', edit(2), { fromUs: S, sounds: [{ name: 'music.wav', atUs: 0.5 * S }] }); // 0.5 s into it
+  const [left] = await sidesOf(late);
+  assert.equal(left.length, 48000);
+  assert.ok(Math.abs(tone(left, 1000, 0) - 0.25) < 0.02 && Math.abs(tone(left, 1000, 0.85) - 0.25) < 0.02);
+});
+
+test('what is too loud together does not clip: the same in playing and in the file, whatever the sound under it is', async () => {
+  const at = (name) => join(dir, name);
+  const loud = (hz) => `aevalsrc=0.95*sin(2*PI*t*${hz})`;
+  await Promise.all([
+    ffmpeg('-f', 'lavfi', '-i', `${loud(1000)}|0.95*sin(2*PI*t*1500):s=48000:d=9`, at('loud-longer.wav')),
+    ffmpeg('-f', 'lavfi', '-i', `${loud(1000)}:s=44100:d=2`, at('loud-shorter.wav')), // one channel, another rate
+  ]);
+  const peak = (wave, from = 0, until = wave.length / 48000) => {
+    let most = 0;
+    for (let i = Math.round(from * 48000); i < Math.round(until * 48000); i++) most = Math.max(most, Math.abs(wave[i]));
+    return most;
+  };
+  for (const name of ['loud-longer.wav', 'loud-shorter.wav']) {
+    const under = { sounds: [{ name, volume: 1.54 }] }; // together 0.95 + 1.46 = 2.41, 7.7 dB too loud
+    for (const r of [await played('loud.mp4', {}, under), await exported('loud.mp4', `${name}.mp4`, {}, under)]) {
+      const what = `${name}, ${r.path ? 'the file' : 'played'}`;
+      for (const side of await sidesOf(r)) {
+        const most = peak(side);
+        console.log(`# ${what}: peak ${most.toFixed(3)}, ${(20 * Math.log10(most)).toFixed(1)} dB`);
+        // Exactly -3 dB; an encoder adds up to that much of its own.
+        assert.ok(most > 0.65 && most < (r.path ? 1 : 0.708), `${what}: ${most}`);
+        // Turned down, not cut off: a clipped wave has the third harmonic of what is loudest.
+        for (const hz of [900, 3000, 4500]) assert.ok(tone(side, hz, 1) < 0.01, `${what}: ${tone(side, hz, 1)} of ${hz} Hz`);
+        if (name === 'loud-shorter.wav') assert.ok(Math.abs(peak(side, 3.4, 3.8) - 0.708) < 0.05, `${what}: ${peak(side, 3.4, 3.8)} after it`);
+      }
+    }
+  }
+});
+
+test('a video that is made too loud does not clip either, with nothing under it, and has its pictures encoded for that', async () => {
+  const one = [{ startUs: 0, endUs: 2 * S }, { startUs: 2 * S, endUs: 4 * S, volume: 2 }];
+  for (const [i, edit] of [{ volume: 2 }, { parts: one }].entries()) {
+    const file = await exported('loud.mp4', `louder-${i}.mp4`, edit);
+    assert.deepEqual([file.copied, file.audio.sample_rate, file.audio.channels], [false, '48000', 2]);
+    for (const r of [await played('loud.mp4', edit), file]) {
+      for (const side of await sidesOf(r)) {
+        const most = side.subarray(3 * 48000).reduce((max, x) => Math.max(max, Math.abs(x)), 0);
+        const what = `${i}, ${r.path ? 'the file' : 'played'}`;
+        console.log(`# at 200 %, ${what}: peak ${most.toFixed(3)}`);
+        assert.ok(most > 0.65 && most < (r.path ? 1 : 0.708), `${what}: ${most}`);
+        for (const hz of [900, 1500]) assert.ok(tone(side, hz, 3) < 0.01, `${what}: ${tone(side, hz, 3)} of ${hz} Hz`);
+      }
+    }
+  }
+});
+
+test('a sound that cannot be is refused, and one that is gone is told apart from the video', async () => {
+  const r = await page.run(async () => {
+    const [video, silent, sound] = [await load('mpeg4.mp4'), await load('silent.mp4'), await load('tone.wav')];
+    const why = async (...sounds) => {
+      const said = [];
+      for (const work of [() => video.export({}, { sounds }), () => video.play({}, { sounds }).done, () => video.plan({}, { sounds })]) {
+        said.push(await Promise.resolve().then(work).then(() => 'none', (error) => `${error.reason} ${error.sound}`));
+      }
+      return [...new Set(said)].join();
+    };
+    const good = { media: sound };
+    const out = [
+      await why(good, {}), await why({ media: silent }), await why({ ...good, volume: 5 }), await why({ ...good, startUs: 11e6 }), await why({ ...good, speed: 2 }), await why(null), await why(good, null),
+    ];
+    const plans = [await silent.plan(), await silent.plan({}, { sounds: [good] })];
+    out.push(plans[1].bytes - plans[0].bytes === 40_000); // 2 s of 160 kbit/s
+    sound.blob = new Blob(['This is no sound any more.']);
+    out.push(await why({ ...good, atUs: 1e6 }));
+    await sound.close();
+    out.push(await why({ ...good, volume: 5 }));
+    for (const media of [video, silent]) await media.close();
+    out.push(await why({ ...good, volume: 5 }));
+    return out;
+  });
+  assert.deepEqual(r.slice(0, 8), ['bad-edit 1', 'no-sound 0', 'bad-edit 0', 'bad-edit 0', 'bad-edit 0', 'bad-edit 0', 'bad-edit 1', true]);
+  assert.equal(r[8].split(',')[0], 'not-a-video 0');
+  assert.deepEqual(r.slice(9), ['closed 0', 'closed undefined']);
 });
 
 test('sizes that are odd are refused, and pictures for a job that takes none', async () => {
@@ -3047,33 +3229,38 @@ for (const by of ['browser', 'ffmpeg']) {
     }
   });
 
-  test(`joined files play on where they meet, by ${by}`, async () => {
+  // Alone, with music that is too loud for it, and so from the middle of the first file, as after a pause.
+  for (const [how, under, fromUs] of [['', false, 0], [' with music', true, 0], [' with music, from the middle', true, 0.7 * S]]) test(`joined files play on where they meet${how}, by ${by}`, async () => {
     const names = await unlikeFiles();
-    const r = await page.run(async (names, edit, by) => {
+    await ffmpeg('-f', 'lavfi', '-i', 'aevalsrc=0.95*sin(2*PI*t*1000):s=44100:d=9', join(dir, 'loud-seam.wav'));
+    const r = await page.run(async (names, edit, by, under, fromUs) => {
       const medias = await Promise.all(names.map((name) => load(name, by)));
       const reel = engines[by].join(Object.fromEntries(medias.map((media, i) => [i + 1, media])));
+      const sounds = under && (await opened([{ name: 'loud-seam.wav', volume: 1.54 }], by));
       const pieces = [];
       const { start } = AudioBufferSourceNode.prototype;
       AudioBufferSourceNode.prototype.start = function (when, offset) {
-        pieces.push({ from: when - offset, until: when - offset + this.buffer.duration, late: offset > 0 });
+        const wave = this.buffer.getChannelData(0);
+        pieces.push({ from: when - offset, until: when - offset + this.buffer.duration, late: offset > 0, peak: wave.reduce((most, x) => Math.max(most, Math.abs(x)), 0) });
         return start.call(this, when, offset);
       };
       try {
         const [at, states] = [[], []];
-        const playback = reel.play(edit, { onState: (state) => states.push(state === 'waiting' ? `waiting at ${Math.round(playback.positionUs / 1000)}` : state), onPicture: (picture, us, { width }) => (at.push([us, width, performance.now()]), picture.close()) });
+        const playback = reel.play(edit, { fromUs, ...(under && { sounds }), onState: (state) => states.push(state === 'waiting' ? `waiting at ${Math.round(playback.positionUs / 1000)}` : state), onPicture: (picture, us, { width }) => (at.push([us, width, performance.now()]), picture.close()) });
         const how = await playback.done;
-        return { how, at, states, late: pieces.some((p) => p.late), gaps: pieces.filter((p, i) => i > 0 && Math.abs(p.from - pieces[i - 1].until) > 1e-6).length, seconds: pieces.at(-1).until - pieces[0].from };
+        return { how, at, states, peaks: pieces.map((p) => p.peak), late: pieces.some((p) => p.late), gaps: pieces.filter((p, i) => i > 0 && Math.abs(p.from - pieces[i - 1].until) > 1e-6).length, seconds: pieces.at(-1).until - pieces[0].from };
       } finally {
         AudioBufferSourceNode.prototype.start = start;
         reel.close();
         for (const media of medias) await media.close();
       }
-    }, names, REEL, by);
+    }, names, REEL, by, under, fromUs);
     assert.deepEqual([r.how, r.states, r.late, r.gaps], ['ended', ['playing', 'ended'], false, 0], `pictures at ${r.at.slice(-20).map(([us, , ms]) => `${us / 1000 | 0}/${ms | 0}`)}`);
-    assert.ok(Math.abs(r.seconds - 5) < 1e-4, `${r.seconds} s of sound`);
+    assert.ok(Math.abs(r.seconds - 5 + fromUs / S) < 1e-4, `${r.seconds} s of sound`);
     const us = r.at.map(([at]) => at);
     const longest = us.slice(1).reduce((most, at, i) => Math.max(most, at - us[i]), 0);
-    assert.ok(us[0] === 0 && us.at(-1) > 4.9 * S && longest < 0.25 * S && us.length > 75, `${us.length} pictures, at most ${longest} us apart`);
+    assert.ok(us[0] <= fromUs && us[0] > fromUs - 0.1 * S && us.at(-1) > 4.9 * S && longest < 0.25 * S && us.length > (fromUs ? 60 : 75), `${us.length} pictures, at most ${longest} us apart`);
+    if (under) assert.ok(r.peaks.every((peak) => peak > 0.5 && peak < 0.708), `peaks ${r.peaks.map((peak) => peak.toFixed(3))}`);
   });
 }
 

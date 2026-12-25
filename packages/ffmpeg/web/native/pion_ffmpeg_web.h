@@ -17,7 +17,7 @@
 // export: pion_ffmpeg_web_reader_config pion_ffmpeg_web_reader_scan pion_ffmpeg_web_job_open pion_ffmpeg_web_job_restart
 // export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
-// export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_packet
+// export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
 // export: pion_ffmpeg_web_job_position pion_ffmpeg_web_job_finish pion_ffmpeg_web_job_close
 // export: pion_ffmpeg_web_ran_out
 
@@ -68,7 +68,8 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *inf
 #define PION_FFMPEG_JCFG_THREADS   10
 #define PION_FFMPEG_JCFG_COPY      11 // 0: encode, 1: copy pictures (re-encode sound), 2: copy both (whole file), 3: copy pictures + smart-cut AAC sound
 #define PION_FFMPEG_JCFG_INPUTS    12 // 0: one input as it is; else how many are joined, see job_open
-#define PION_FFMPEG_JCFG_CELLS     13
+#define PION_FFMPEG_JCFG_MIX       13 // 1: the output has sound, whether the input has any or not, and the caller gives it; not with COPY
+#define PION_FFMPEG_JCFG_CELLS     14
 
 #define PION_FFMPEG_JOB_COPY_PICTURES 1
 #define PION_FFMPEG_JOB_COPY_ALL      2
@@ -86,7 +87,7 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t reader, uint8_t **out, int64_t *inf
 #define PION_FFMPEG_PART_CELLS 8
 #define PION_FFMPEG_JOB_MIN_SPEED 62500    // 1/16, in millionths
 #define PION_FFMPEG_JOB_MAX_SPEED 16000000
-#define PION_FFMPEG_JOB_SOUND_RATE 48000 // of a preview
+#define PION_FFMPEG_JOB_SOUND_RATE 48000 // of what the caller pulls and pushes
 
 // `texts` holds NUL-terminated strings one after another: input path, output path (MP4), video filters,
 // sound filters, and then those that parts name. `parts` holds `n_parts` times eight numbers: start and end
@@ -136,10 +137,13 @@ int32_t pion_ffmpeg_web_job_push_end(int64_t h);
 // above in 0..5, frame number in 6, matrix in 7; 0 when more input is needed; AVERROR_EOF at the end.
 // It stays valid until the next pull.
 int32_t pion_ffmpeg_web_job_pull(int64_t h, int64_t *info);
-// The next filtered sound of a preview, as `pull`: 1 with info[4]: the 32-bit float samples of the first
+// The next filtered sound of a preview or with PION_FFMPEG_JCFG_MIX, as `pull`: 1 with info[4]: the 32-bit float samples of the first
 // and of the second channel, how many each has, and the number of channels (as in an export: one stays
 // one, more than two become two), at PION_FFMPEG_JOB_SOUND_RATE. No gap comes between two calls. It stays valid until the next one.
 int32_t pion_ffmpeg_web_job_pull_sound(int64_t h, int64_t *info);
+// With PION_FFMPEG_JCFG_MIX, the next sound for the file, which has two channels: `n` 32-bit float samples of the first and
+// behind them those of the second, at PION_FFMPEG_JOB_SOUND_RATE, at most a second of each.
+int32_t pion_ffmpeg_web_job_push_sound(int64_t h, const float *samples, int32_t n);
 // One encoded picture, in decoding order; `number` is the frame number `pull` gave.
 int32_t pion_ffmpeg_web_job_packet(int64_t h, const uint8_t *data, int64_t len, int64_t number, int32_t key);
 

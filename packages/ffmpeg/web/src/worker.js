@@ -226,9 +226,9 @@ const ops = {
     });
   },
 
-  async plan({ file, edit, size, copy: wanted, signal }) {
+  async plan({ file, edit, size, sounds, copy: wanted, signal }) {
     const { inputs } = await inputsFor(file, edit);
-    const copy = wanted === 'never' ? { possible: false, because: 'never' } : await outliving(async () => planCopy(await ffmpeg(), { ...file, edit: complete(edit, durations(file)), size, signal }));
+    const copy = wanted === 'never' ? { possible: false, because: 'never' } : await outliving(async () => planCopy(await ffmpeg(), { ...file, edit: complete(edit, durations(file)), size, sounds, signal }));
     return { ...madeBy(inputs, await outsideEncoder(size, file.prefer)), copy };
   },
 
@@ -244,13 +244,13 @@ const ops = {
     }
   },
 
-  async export({ file, edit: given, size, copy, sound, handle, name, sink, signal, tell }) {
+  async export({ file, edit: given, size, copy, sound, sounds, handle, name, sink, signal, tell }) {
     const ff = await ffmpeg();
     const started = performance.now();
     const edit = complete(given, durations(file));
     let fellBack = null;
     // First without encoding anything (whole file or multi-part cut), then with new sound, and only then with new pictures.
-    const can = copy === 'auto' && (await planCopy(ff, { ...file, edit, size, signal })).possible;
+    const can = copy === 'auto' && (await planCopy(ff, { ...file, edit, size, sounds, signal })).possible;
     const { blob, info } = file; // of one file: joined ones are never copied
     const lossless = can && sound && soundStays(info, edit) ? [isWholeFile(info, edit) ? COPY.ALL : COPY.PARTS] : [];
     for (const what of can ? [...lossless, COPY.PICTURES] : []) {
@@ -278,7 +278,7 @@ const ops = {
       const output = await openOutput(handle, name, sink);
       try {
         const done = await naming(how, () => transcode(ff, {
-          ...how, output, edit, size, sound, encoder, signal,
+          ...how, output, edit, size, sound, sounds, encoder, signal,
           onProgress: (progress) => tell({ progress, ...madeBy(inputs, encoder) }),
         }));
         const made = await output.close();
@@ -342,7 +342,7 @@ onmessage = async ({ data: { id, op, ...message } }) => {
     postMessage({ id, result }, result instanceof ImageBitmap ? [result] : []);
   } catch (error) {
     const { number: file } = error; // of joined ones, the one that it is about
-    postMessage({ id, error: { reason: reason(error), code: error.code, outside: error.outside, file, message: `${file === undefined ? '' : `file ${file}: `}${error.message}${error.cause ? ` (${error.cause.message})` : ''}` } });
+    postMessage({ id, error: { reason: reason(error), code: error.code, outside: error.outside, file, sound: error.sound, message: `${file === undefined ? '' : `file ${file}: `}${error.message}${error.cause ? ` (${error.cause.message})` : ''}` } });
   } finally {
     running.delete(id);
   }

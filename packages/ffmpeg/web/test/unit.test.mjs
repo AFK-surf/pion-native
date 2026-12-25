@@ -9,8 +9,9 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { decoderFor } from '../src/codecs.js';
-import { canvasOf, colourTables, complete, editedSize, jobParts, LOOKS, placeOf, shapeFilters, uprightSize } from '../src/edit.js';
+import { canvasOf, colourTables, complete, completeSound, editedSize, jobParts, LOOKS, placeOf, shapeFilters, soundFilters, uprightSize } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
+import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
 import { Timeline } from '../src/timeline.js';
@@ -176,7 +177,7 @@ function playing(options = {}) {
   const makes = [];
   const shown = [];
   const playback = new Playback({
-    context, fromUs: 0, align: (us) => Math.floor(us / 40000) * 40000, lengthUs: S, hasSound: true, tellPlayhead() {}, onPicture: (_, us) => shown.push(us),
+    context, fromUs: 0, align: (us) => Math.floor(us / 40000) * 40000, lengthUs: S, hasSound: () => true, tellPlayhead() {}, onPicture: (_, us) => shown.push(us),
     make: (how) => new Promise((resolve, reject) => makes.push({ ...how, resolve, reject })), ...options,
   });
   const soon = () => new Promise((resolve) => setTimeout(resolve));
@@ -273,7 +274,7 @@ test('pictures are shown one after the other though the clock of the sound goes 
 });
 
 test('a video without sound plays no further than there are pictures', async () => {
-  const { context, makes, playback, soon } = playing({ hasSound: false });
+  const { context, makes, playback, soon } = playing({ hasSound: () => false });
   makes[0].onProgress({ picture: { close() {} }, atUs: 0, picturesUntilUs: 0.4 * S, soundUntilUs: Infinity });
   await soon();
   assert.equal(playback.state, 'playing');
@@ -517,4 +518,170 @@ test('build.sh check-patches validates version and headers and fails on mismatch
   } finally {
     rmSync(badDir, { recursive: true, force: true });
   }
+});
+
+test('a sound under the video that cannot be is refused, and what it leaves out is filled in', () => {
+  assert.deepEqual(completeSound({}, 0, 3 * S), { startUs: 0, endUs: 3 * S, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0 });
+  assert.equal(completeSound({ endUs: 99 * S }, 0, 3 * S).endUs, 3 * S);
+  for (const sound of [
+    { atUs: -1 }, { atUs: '0' }, { startUs: NaN }, { endUs: Infinity }, { endUs: 0 }, { startUs: 3 * S }, { volume: 5 }, { volume: null }, { fadeInUs: -1 }, { speed: 2 },
+  ]) assert.throws(() => completeSound(sound, 4, 3 * S), { name: 'RangeError', message: /^edit\.sounds\[4\].* is not possible$/ }, JSON.stringify(sound));
+});
+
+// An FFmpeg whose jobs give `value` in pieces of `size` samples, and notes which are open.
+const tones = (open = new Set()) => ({
+  open,
+  openJob({ value, size, sides = 1 }, _, { parts: [{ startUs, endUs }] }) {
+    let left = Math.round(((endUs - startUs) * 48000) / S);
+    let ready = false;
+    const job = {
+      step: () => (ready = true),
+      pullSound() {
+        if (left === 0) return false;
+        if (!ready) return null;
+        ready = false;
+        const count = Math.min(size, left);
+        left -= count;
+        return Array.from({ length: sides }, (_, side) => new Float32Array(count).fill(value * (side + 1)));
+      },
+      close: () => assert.ok(open.delete(job)),
+    };
+    open.add(job);
+    return job;
+  },
+});
+
+const everything = (mix, silentUs = Infinity) => {
+  const out = [];
+  for (let piece; (piece = mix.next(silentUs)) !== null; ) out.push(piece);
+  return [0, 1].map((side) => out.flatMap((piece) => [...piece[side]]));
+};
+
+test('sounds lie where they are put, to the sample, and their files are open no longer than needed', () => {
+  const edit = complete({ parts: [{ startUs: 0, endUs: S }] }, S);
+  const all = [
+    { ...completeSound({ atUs: 0.25 * S }, 0, 0.5 * S), blob: { value: 0.25, size: 1111 } },
+    { ...completeSound({ startUs: S, atUs: 0.5 * S }, 1, 9 * S), blob: { value: 0.125, size: 7000, sides: 2 } },
+    { ...completeSound({ atUs: S }, 2, S), blob: null }, // begins as the video ends
+  ];
+  const sounds = heard(all, edit);
+  assert.equal(sounds.length, 2);
+  for (const fromUs of [0, 0.3 * S]) {
+    const ff = tones();
+    const mix = new Mix(ff, sounds, edit, fromUs);
+    mix.take([new Float32Array(9600).fill(0.25)]);
+    assert.deepEqual([mix.next(0)[0].length, mix.next(0), mix.untilUs], [4800, null, fromUs + 0.1 * S]); // it looks a little ahead
+    mix.take(false);
+    const [left, right] = everything(mix);
+    assert.ok(mix.done && ff.open.size === 0);
+    const begin = fromUs * 0.048 + 4800;
+    for (const [i, value] of left.entries()) {
+      const at = begin + i;
+      const [first, second] = [at >= 12000 && at < 36000 ? 0.25 : 0, at >= 24000 ? 0.125 : 0];
+      const own = i < 4800 ? 0.25 : 0;
+      if (value !== own + first + second || right[i] !== own + first + 2 * second) assert.fail(`${value}, ${right[i]} at sample ${at}`);
+    }
+    assert.equal(left.length, 48000 - begin);
+  }
+});
+
+test('where the sound of the video did not come it is silent, and what comes late for that is left out', () => {
+  const edit = complete({ parts: [{ startUs: 0, endUs: S }] }, S);
+  const mix = new Mix(tones(), [{ ...completeSound({}, 0, S), blob: { value: 0.25, size: 1024 } }], edit);
+  assert.equal(mix.next(0.05 * S), null); // no whole piece
+  assert.equal(everything(mix, 0.31 * S)[0].length, 0.3 * 48000);
+  mix.take([new Float32Array(0.45 * 48000).fill(0.25)]);
+  const [rest] = everything(mix, 0);
+  assert.ok(rest.length === 4800 && rest.every((x, i) => x === (i < 240 ? 0.25 : 0.5))); // it had looked 5 ms ahead
+  mix.take(false);
+  const [end] = everything(mix);
+  assert.deepEqual([end.length, end[0], end[2399], end[2400], end.at(-1), mix.own.length], [0.6 * 48000, 0.5, 0.5, 0.25, 0.25, 0]);
+  const early = new Mix(tones(), [{ ...completeSound({}, 0, S), blob: { value: 0.25, size: 1024 } }], edit);
+  early.next(S);
+  early.close();
+  assert.equal(early.sounds[0].ff.open.size, 0);
+});
+
+test('what is too loud together is turned down slowly, by as much as it takes, and is as loud as before soon after', () => {
+  const edit = complete({ parts: [{ startUs: 0, endUs: 3 * S }] }, 3 * S);
+  const laid = [{ ...completeSound({ atUs: S }, 0, S), blob: { value: 0.77, size: 1024, sides: 2 } }]; // 0.77 and 1.54
+  const own = new Float32Array(3 * 48000).map((_, i) => 0.5 * Math.sin((2 * Math.PI * 440 * i) / 48000));
+  const mixed = (cuts) => {
+    const mix = new Mix(tones(), laid, edit);
+    for (let at = 0; at < own.length; at += cuts) mix.take([own.slice(at, at + cuts)]);
+    mix.take(false);
+    return everything(mix);
+  };
+  const sides = mixed(1024);
+  const plain = (side, i) => own[i] + (i >= 48000 && i < 96000 ? 0.77 * (side + 1) : 0);
+  const loudest = 10 ** (-3 / 20);
+  let [before, last, most, least] = [1, 0, 0, 1];
+  for (let i = 0; i < own.length; i++) {
+    most = Math.max(most, Math.abs(sides[0][i]), Math.abs(sides[1][i]));
+    if (Math.abs(plain(1, i)) < 0.2) continue;
+    const gain = sides[1][i] / plain(1, i);
+    if (Math.abs(plain(0, i)) > 0.2) assert.ok(Math.abs(sides[0][i] / plain(0, i) - gain) < 1e-4, `the sides apart at ${i}`);
+    // From all to nothing takes 5 ms, and back 200 ms.
+    const step = (gain - before) / (i - last);
+    assert.ok(step > -1 / 240 - 1e-5 && step < 1 / 9600 + 1e-5, `a step of ${step} at ${i}`);
+    [before, last, least] = [gain, i, Math.min(least, gain)];
+  }
+  assert.ok(most <= loudest + 1e-6 && most > loudest - 0.01, `${most}`);
+  assert.ok(Math.abs(least - loudest / 2.04) < 0.001, `${least}`);
+  // Up to 5 ms before it, and from 200 ms after it, nothing has changed.
+  for (const side of sides) for (let i = 0; i < own.length; i++) if ((i < 48000 - 240 || i >= 96000 + 9600) && side[i] !== own[i]) assert.fail(`${side[i]}, not ${own[i]}, at ${i}`);
+  // Nor anywhere, where nothing is too loud.
+  const quiet = new Mix(tones(), [{ ...laid[0], blob: { value: 0.125, size: 1024 } }], edit);
+  quiet.take([own]);
+  quiet.take(false);
+  const [left] = everything(quiet);
+  assert.ok(left.every((x, i) => x === Math.fround(own[i] + (i >= 48000 && i < 96000 ? 0.125 : 0))));
+  // However the pieces come, it is the same.
+  assert.deepEqual(mixed(7777), sides);
+});
+
+test('only what can be too loud goes through the mix: sounds under the video, and its own where that is made louder', () => {
+  const edit = (more) => complete({ parts: [{ startUs: 0, endUs: S }, { startUs: S, endUs: 2 * S, ...more?.part }], ...more?.all }, 2 * S);
+  const isMixed = (...how) => mixFor(tones(), ...how) !== null;
+  const under = [completeSound({}, 0, S)];
+  for (const one of [edit(), edit({ all: { volume: 0.5 } }), edit({ part: { volume: 0 } })]) {
+    assert.deepEqual([isMixed([], one, true), isMixed([], one, false), isMixed(under, one, true), isMixed(under, one, false)], [false, false, true, true]);
+    assert.equal(isMixed(under, one, true, S), false); // it is over by then
+  }
+  for (const one of [edit({ all: { volume: 1.01 } }), edit({ part: { volume: 2 } })]) assert.deepEqual([isMixed([], one, true), isMixed([], one, false)], [true, false]);
+  const mix = mixFor(tones(), [], edit({ all: { volume: 2 } }), true);
+  mix.take([new Float32Array(48000).fill(1.5)]);
+  mix.take(false);
+  assert.ok(everything(mix)[0].slice(0, 48000).every((x) => Math.abs(x - 10 ** (-3 / 20)) < 1e-6));
+});
+
+test('what is left of a sound is rounded as what is left of the video is', () => {
+  // The last picture of these begins 4 us before the end, which is no sample any more.
+  const edit = complete({ parts: [{ startUs: 0, endUs: 133471 }] }, S);
+  const sound = completeSound({}, 0, S);
+  assert.equal(mixFor(tones(), [sound], edit, false, 133467), null);
+  for (let fromUs = 133300; fromUs < 133471; fromUs++) {
+    for (const endUs of [133440, 133455, S]) {
+      const mix = mixFor(tones(), [{ ...sound, endUs, blob: { value: 0.25, size: 1024 } }], edit, false, fromUs);
+      if (mix === null) continue;
+      assert.ok(!mix.done && mix.sounds[0].until > mix.sounds[0].at, `${fromUs} to ${endUs}`);
+    }
+  }
+});
+
+test('the fades of the video count for what lies under it, on top of its own', () => {
+  const edit = complete({ parts: [{ startUs: 0, endUs: 4 * S }], fadeInUs: S, fadeOutUs: 2 * S }, 4 * S);
+  assert.deepEqual(soundFilters(completeSound({ atUs: S, fadeInUs: 0.5 * S }, 0, 9 * S), edit, S).split(',').slice(2), ['afade=t=in:st=1:d=0.5', 'afade=t=in:st=0:d=1', 'afade=t=out:st=2:d=2']);
+});
+
+test('where nothing is heard from there on, the clock waits for the pictures', async () => {
+  // Music for the first 0.3 s, and it plays from 0.4 s on.
+  const { context, makes, playback, soon } = playing({ fromUs: 0.4 * S, hasSound: (us) => us < 0.3 * S });
+  makes[0].onProgress({ picturesUntilUs: 0.72 * S, soundUntilUs: Infinity });
+  await soon();
+  assert.equal(playback.state, 'playing');
+  context.currentTime = 0.6;
+  playback.tick();
+  assert.deepEqual([playback.state, playback.positionUs], ['waiting', 0.72 * S]);
+  playback.stop();
 });

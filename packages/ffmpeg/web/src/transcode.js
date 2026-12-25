@@ -6,6 +6,7 @@ import { browserError, isMadeRgb, Decoder, decoderFor, encoderFor } from './code
 import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, OTHER_PRIMARIES, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
+import { mixFor } from './mix.js';
 
 // WebCodecs' names for pixel formats, and FFmpeg's.
 const FORMATS = {
@@ -571,12 +572,13 @@ export async function copyPictures(ff, { blob, output, info, edit, size, copy, s
  * Runs the export into `output`: `inputs`, `ofPart`, `joined` and `stream` are as `inputsOf` gives them. Returns what was
  * done; throws the signal's reason when it is aborted.
  */
-export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, signal, onProgress }) {
+export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, sounds = [], signal, onProgress }) {
   const total = lengthUs(edit);
   const fps = size.fpsNum / size.fpsDen;
   const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { input: ofPart });
+  const mix = mixFor(ff, sounds, edit, sound);
   const job = ff.openJob(jobInputs(inputs), output, {
-    parts, joined, video: stream !== null, audio: sound, encodeOutside: encoder !== null,
+    parts, joined, video: stream !== null, audio: sound, mix: mix !== null, encodeOutside: encoder !== null,
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen,
     videoBitRate: videoBitRate(size, encoder !== null), audioBitRate: AUDIO_BIT_RATE,
     videoFilters: stream === null ? '' : videoFilters(edit, size),
@@ -608,11 +610,24 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       }
     });
   };
+  const mixSound = async () => {
+    for (let n = 1; !mix.done; n++) {
+      for (let own = null; !mix.ended && (own = job.pullSound()) !== null; ) mix.take(own);
+      // Where the video has no sound of its own, this keeps in step with the pictures, for the order in the file.
+      const piece = mix.next(mix.ended ? total : sound ? 0 : job.positionUs() + 1e6);
+      if (piece === null) break;
+      job.pushSound(piece);
+      if (n % 50 > 0) continue;
+      await breathe(); // it can be an hour of it at once, where the video's own sound ended early
+      pump.check();
+    }
+  };
   const move = async () => {
     while (packets.length > 0) {
       const { bytes, number, key } = packets.shift();
       job.writePacket(bytes, number, key);
     }
+    if (mix !== null) await mixSound();
     while (!ended && enc.encodeQueueSize < 8) {
       const f = job.pull();
       if (f === null) break;
@@ -656,7 +671,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       onProgress?.(Math.min(1, job.positionUs() / total));
     });
     mark?.check(); // once is enough: every picture has been read by now
-    while (!ended) await pump.settle();
+    while (!ended || mix?.done === false) await pump.settle();
     if (enc !== null) {
       await Promise.race([enc.flush(), aborted]).catch((error) => {
         throw signal?.aborted ? signal.reason : (pump.failure ?? browserError('encode', error));
@@ -679,6 +694,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     signal?.removeEventListener('abort', abort);
     pump.close();
     if (enc !== null && enc.state !== 'closed') enc.close();
+    mix?.close();
     job.close();
   }
 }

@@ -12,30 +12,32 @@
 // All times are microseconds. An edit is plain data; `NO_CHANGE` in edit.js lists what it may hold.
 
 import {
-  AUDIO_BIT_RATE, canvasOf, complete, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, lengthUs, outputRate, SOUND_RATE, uprightSize, videoBitRate,
+  AUDIO_BIT_RATE, canvasOf, complete, completeSound, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, lengthUs, MAX_SOUNDS, outputRate, SOUND_RATE, uprightSize, videoBitRate,
 } from './edit.js';
 import { MEMORY_LIMIT, reserve } from './files.js';
+import { heard } from './mix.js';
 import { Playback } from './playback.js';
 
 /** `reason`: cancelled, closed, busy, not-a-video, no-decoder, no-picture, no-sound, bad-edit, no-space, file-gone, out-of-memory or failed. */
 export class EngineError extends Error {
-  constructor({ reason, code, message, outside, file }) {
+  constructor({ reason, code, message, outside, file, sound }) {
     super(message);
     this.name = 'EngineError';
     this.reason = reason;
     this.code = code; // FFmpeg's, where it was FFmpeg
     this.outside = outside; // 'decode', 'encode' or 'draw', where it was the browser
     if (file !== undefined) this.file = file; // of joined ones, the number of the one that it is about
+    this.sound = sound; // the number of the one among `sounds` that it was, where it was one
   }
 }
 
 const cancelled = () => new EngineError({ reason: 'cancelled', message: 'Cancelled.' });
 const closed = (what) => new EngineError({ reason: 'closed', message: `The ${what} is closed.` });
-const checked = (work) => {
+const checked = (work, about) => {
   try {
     return work();
   } catch (error) {
-    throw error instanceof RangeError ? new EngineError({ reason: 'bad-edit', message: error.message }) : error;
+    throw error instanceof RangeError ? new EngineError({ reason: 'bad-edit', message: error.message, ...about }) : error;
   }
 };
 
@@ -249,19 +251,39 @@ class Media {
   }
 
   /**
+   * What `play`, `plan` and `export` get as `sounds`, for the workers: `[{ media, startUs, endUs, atUs, volume, fadeInUs, fadeOutUs }]`,
+   * each a stretch of an opened file, heard from `atUs` on in the edited video beside its own sound.
+   */
+  under(sounds, edit) {
+    const no = (reason, message, sound) => new EngineError({ reason, message, sound });
+    if (!Array.isArray(sounds) || sounds.length > MAX_SOUNDS) throw no('bad-edit', 'edit.sounds is not possible');
+    const all = this.completed(edit);
+    return heard(sounds.map((given, index) => {
+      const { media, ...sound } = given ?? {};
+      if (!(media instanceof Media) || media.files !== undefined) throw no('bad-edit', `edit.sounds[${index}].media is not possible`, index);
+      if (media.closing !== null) throw no('closed', 'The file is closed.', index);
+      if (!media.audio?.decodable) throw no(media.audio ? 'no-decoder' : 'no-sound', 'The file has no sound that can be used.', index);
+      return { ...checked(() => completeSound(sound, index, media.durationUs), { sound: index }), blob: media.blob, index };
+    }), all);
+  }
+
+  /**
    * What an export would give, before it is started. `copy` says whether the pictures can go into it as they are:
    * `{ possible: true, bytes }`, with about the size it then has, or `{ possible: false, because }`; for `cut` also
    * `at: { part, edge, us, nearest: [before, after] }`, the first cut that needs new pictures. With `copy: 'never'`, for an
    * export that gets the same, the file is not read for that.
    */
-  async plan(edit = {}, { shortSide = 0, videoBitRate: bitRate, copy = 'auto' } = {}) {
+  async plan(edit = {}, { shortSide = 0, videoBitRate: bitRate, sounds = [], copy = 'auto' } = {}) {
+    this.check();
     checkCopy(copy);
+    const others = this.under(sounds, edit);
+    const hasSound = others.length > 0 || this.hasSound(this.completed(edit));
     const size = this.size(edit, shortSide, bitRate);
     const length = this.lengthUs(edit);
-    const how = await this.ask('plan', { edit: this.given(edit), size, copy });
+    const how = await this.ask('plan', { edit: this.given(edit), size, sounds: others, copy });
     if (how.copy.possible) how.copy.bytes ??= Math.round((this.blob.size * length) / this.durationUs);
     const video = this.stream ? videoBitRate(size, how.encodedBy === 'browser') : 0;
-    const bytes = Math.round(((video + (this.hasSound(this.completed(edit)) ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
+    const bytes = Math.round(((video + (hasSound ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
     const { usage = 0, quota = 0 } = (await navigator.storage?.estimate?.().catch(() => null)) ?? {};
     const { width, height, fpsNum, fpsDen } = size;
     return { width, height, fpsNum, fpsDen, lengthUs: length, bytes, ...how, roomBytes: Math.max(MEMORY_LIMIT, quota - usage) };
@@ -272,8 +294,9 @@ class Media {
    * click: browsers let no page make a sound by itself. `onPicture(picture, atUs, { width, height })` gets
    * each picture when it is due, an ImageBitmap or a VideoFrame, and has to close it. Gives a `Playback`: `pause()`, `resume()`, `stop()`, `positionUs`, `state`, `done`. To play an edit that has changed, play again from `positionUs`.
    */
-  play(edit = {}, { fromUs = 0, maxWidth = 1280, maxHeight = 1280, onPicture, onState } = {}) {
+  play(edit = {}, { fromUs = 0, maxWidth = 1280, maxHeight = 1280, sounds, onPicture, onState } = {}) {
     this.check();
+    const others = this.under(sounds ?? [], edit);
     const { engine } = this;
     const all = this.completed(edit);
     const full = this.size(edit, 0);
@@ -287,14 +310,14 @@ class Media {
     engine.sound ??= new AudioContext({ sampleRate: SOUND_RATE, latencyHint: 'playback' });
     const playback = ++engine.last;
     engine.playing = new Playback({
-      context: engine.sound, fromUs: align(fromUs), align, lengthUs: length, hasSound, onState,
+      context: engine.sound, fromUs: align(fromUs), align, lengthUs: length, hasSound: (us) => hasSound || heard(others, all, us).length > 0, onState,
       onPicture: onPicture && ((picture, atUs) => onPicture(picture, atUs, { width: size.width, height: size.height })),
       make: ({ fromUs, without, ...how }) => {
         this.noCard ||= without.includes('draw'); // nor for what plays next
         const prefer = { ...engine.prefer };
         if (without.includes('decode')) prefer.decode = 'ffmpeg';
         if (this.noCard) prefer.draw = 'ffmpeg';
-        return engine.player.call('play', { playback, file: this.file, edit: this.given(edit), size, hasSound, fromNumber: numberAt(fromUs), prefer }, how);
+        return engine.player.call('play', { playback, file: this.file, edit: this.given(edit), size, hasSound, sounds: others, fromNumber: numberAt(fromUs), prefer }, how);
       },
       tellPlayhead: (us, moving) => engine.player.tell('playhead', { playback, us, moving }),
     });
@@ -322,28 +345,29 @@ class Media {
    * `file` is good until a later export is done; `release()` removes it sooner. An export that fails or is
    * cancelled leaves nothing behind and takes nothing away. An engine makes one at a time.
    */
-  async export(edit = {}, { shortSide = 0, videoBitRate, copy = 'auto', handle, onProgress, signal, sink } = {}) {
+  async export(edit = {}, { shortSide = 0, videoBitRate, sounds, copy = 'auto', handle, onProgress, signal, sink } = {}) {
     this.check();
     checkCopy(copy);
+    const others = this.under(sounds ?? [], edit);
     const size = this.size(edit, shortSide, videoBitRate);
     const { engine } = this;
     if (engine.exporting) throw new EngineError({ reason: 'busy', message: 'Another export is not done yet.' });
     engine.exporting = true;
     try {
-      return await this.exportAlone(edit, size, { copy, handle, onProgress, signal, sink });
+      return await this.exportAlone(edit, size, { sounds: others, copy, handle, onProgress, signal, sink });
     } finally {
       engine.exporting = false;
     }
   }
 
-  async exportAlone(edit, size, { copy, handle, onProgress, signal, sink }) {
+  async exportAlone(edit, size, { sounds, copy, handle, onProgress, signal, sink }) {
     const { engine } = this;
     const place = handle || sink === 'memory' ? null : await reserve();
     let result;
     try {
       if (engine.closed) throw closed('engine'); // meanwhile, and nothing would end what begins now
       result = await engine.exporter.call('export', {
-        file: this.file, edit: this.given(edit), size, copy, sound: this.hasSound(this.completed(edit)), handle, name: place?.name, sink,
+        file: this.file, edit: this.given(edit), size, copy, sound: this.hasSound(this.completed(edit)), sounds, handle, name: place?.name, sink,
       }, { onProgress, signal, settle: true });
     } catch (error) {
       await place?.letGo();

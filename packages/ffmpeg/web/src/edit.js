@@ -460,6 +460,43 @@ export function audioFilters(edit, fromUs = 0) {
   return f.join(',');
 }
 
+/** Whether some of the video's own sound is made louder than it is in the file, and so may be too loud. */
+export const isRaised = (edit) => edit.parts.some((part) => part.volume > 1);
+
+/** The most sounds that can lie under a video. */
+export const MAX_SOUNDS = 100;
+
+const SOUND = { startUs: 0, atUs: 0, volume: 1, fadeInUs: 0, fadeOutUs: 0 };
+
+/**
+ * Number `i` of the sounds laid under the edited video, with everything that `sound` leaves out: `startUs` to `endUs` of a
+ * file of `durationUs`, heard from `atUs` on in the edited video. Throws as `complete` does.
+ */
+export function completeSound(sound, i, durationUs) {
+  const bad = (what) => {
+    throw new RangeError(`edit.sounds[${i}]${what} is not possible`);
+  };
+  for (const key of Object.keys(sound)) if (key !== 'endUs' && !(key in SOUND)) bad(`.${key}`);
+  const all = { ...SOUND, endUs: durationUs, ...sound };
+  for (const [key, value] of Object.entries(all)) if (!Number.isFinite(value) || value < 0) bad(`.${key}`);
+  if (all.volume > RANGES.volume[1]) bad('.volume');
+  for (const key of ['startUs', 'endUs', 'atUs']) all[key] = Math.round(all[key]);
+  all.endUs = Math.min(all.endUs, Math.round(durationUs));
+  if (all.endUs <= all.startUs) bad('');
+  return all;
+}
+
+/** Where a sound ends in the edited video: with it at the latest. */
+export const soundEndUs = ({ startUs, endUs, atUs }, edit) => Math.min(lengthUs(edit), atUs + endUs - startUs);
+
+/** The filters of a sound that is laid under the video and heard from `fromUs` on. The fades of the video count for it too. */
+export function soundFilters(sound, edit, fromUs) {
+  const f = ['aresample=async=1:first_pts=0', `asetpts=PTS+${n(fromUs / 1e6)}/TB`];
+  if (sound.volume !== 1) f.push(`volume=${n(sound.volume)}`);
+  f.push(...fades('afade', sound, sound.atUs / 1e6, soundEndUs(sound, edit) / 1e6), ...fades('afade', edit, 0, lengthUs(edit) / 1e6));
+  return f.join(',');
+}
+
 const RAMP_US = 5000;
 
 /**

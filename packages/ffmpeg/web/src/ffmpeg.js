@@ -174,8 +174,8 @@ class Ffmpeg {
     const work = jobWork([first, target?.path ?? '', o.videoFilters, o.audioFilters, ...others], o.parts);
     const cfg = [
       Number(inputs[0].decodeOutside), Number(o.encodeOutside), Number(o.video), Number(o.audio),
-      o.width, o.height, o.fpsNum, o.fpsDen, o.videoBitRate, o.audioBitRate, o.threads ?? 1, o.copy ?? COPY.NONE,
-      ...(o.joined ? [inputs.length, ...inputs.map(({ decodeOutside, sound }) => Number(decodeOutside) + 2 * Number(sound))] : [0]),
+      o.width, o.height, o.fpsNum, o.fpsDen, o.videoBitRate, o.audioBitRate, o.threads ?? 1, o.copy ?? COPY.NONE, o.joined ? inputs.length : 0,
+      Number(o.mix ?? false), ...(o.joined ? inputs.map(({ decodeOutside, sound }) => Number(decodeOutside) + 2 * Number(sound)) : []),
     ];
     try {
       const h = this.withBytes(work.texts, (t, n) =>
@@ -355,13 +355,22 @@ class Job {
     return { planes: this.planes(3), number: ff.cell(6), matrix: ff.cell(7) };
   }
 
-  /** The next filtered sound of a preview, one Float32Array per channel (1 or 2) at 48 kHz; null and `false` as `pull`. */
+  /** The next filtered sound of a preview or of an export with `mix`, one Float32Array per channel (1 or 2) at 48 kHz; null and `false` as `pull`. */
   pullSound() {
     const { ff } = this;
     const rc = ff.core._pion_ffmpeg_web_job_pull_sound(this.handle, ff.cells);
     if (rc === EOF) return false;
     if (this.check(rc) === 0) return null;
     return [0, 1].slice(0, ff.cell(3)).map((i) => new Float32Array(ff.heap.slice(ff.cell(i), ff.cell(i) + ff.cell(2) * 4).buffer));
+  }
+
+  /** With `mix`: the next sound for the file, a Float32Array for each side at 48 kHz. */
+  pushSound([left, right]) {
+    const { ff } = this;
+    const both = new Float32Array(left.length * 2);
+    both.set(left);
+    both.set(right, left.length);
+    ff.withBytes(new Uint8Array(both.buffer), (p) => this.check(ff.core._pion_ffmpeg_web_job_push_sound(this.handle, p, left.length)));
   }
 
   writePacket(bytes, number, key) {

@@ -1,0 +1,50 @@
+# `ffmpeg_player` API Reference
+
+## Core Types
+
+- `Player`: Thread-safe (`Send`) media player handle. Copies share the same underlying player.
+- `PlayerOptions` / `player_options()`:
+  - `width`, `height`: target RGBA output dimensions (`0` keeps source size).
+  - `upright`: auto-rotate phone recordings (`true` by default).
+  - `hdr`: `ffmpeg::Hdr` (`ToSdr` by default).
+  - `hardware`: `ffmpeg::Hardware` (`Auto` by default).
+  - `sample_rate`, `channels`: audio output format (`48000`, `2` by default).
+  - `audio_buffer_ms`: audio ring buffer target in ms (`40` by default).
+  - `buffer_low_ms` / `buffer_high_ms`: buffering watermarks (`40` / `150` ms).
+  - `max_video_queue_bytes`: hard memory cap for queued decoded RGBA video frames (`128 MiB` by default, at least 2 frames allowed so 4K/8K never stall).
+  - `audio_out`: optional caller-provided `audio_out::AudioOut` (e.g. `AudioOut::open_fake`).
+  - `audio_sink`: optional `FakeAudioOut` for deterministic virtual-clock tests.
+- `PlaybackStatus`: `Paused | Playing | Buffering | Ended | Failed`.
+- `PlayerState`: snapshot returned by `Player::state()` (`status`, `position_us`, `duration_us`, `buffered_us`, `rate`, `volume`, `audio_track`, `subtitle_track`, `no_audio_device`, `dropped_frames`, `repeated_frames`, `error`).
+- `PictureResult`: `New(ffmpeg::VideoFrame) | Unchanged | Empty`.
+- `PlayerError`: `BadArg | Closed | NoMedia | Unsupported(String) | Media(ffmpeg::FfmpegError) | Stream(ffmpeg_stream::StreamError) | Audio(String) | Corrupt(Int64, String)`.
+
+## Opening & Closing
+
+- `Player::open(path : String, options : PlayerOptions = player_options()) -> Result[Player, PlayerError]`
+- `Player::open_bytes(data : Bytes, options : PlayerOptions = player_options()) -> Result[Player, PlayerError]`
+- `Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_options()) -> Result[Player, PlayerError]`
+- `Player::open_stream(stream : ffmpeg_stream::Stream, options : PlayerOptions = player_options()) -> Result[Player, PlayerError]`
+- `Player::close(self : Player) -> Unit` — non-blocking from any thread; stops audio immediately and exits workers promptly.
+
+## Transport & Tracks (All Non-Blocking)
+
+- `Player::play(self : Player) -> Result[Unit, PlayerError]` — starts or resumes playback; calling `play()` while `Ended` automatically rewinds to 0 and replays.
+- `Player::pause(self : Player) -> Result[Unit, PlayerError]`
+- `Player::seek(self : Player, pos_us : Int64) -> Result[Unit, PlayerError]` — clamps to `[0, duration_us]`, coalesces rapid seeks, clears `Corrupt` failures.
+- `Player::set_rate(self : Player, rate : Float) -> Result[Unit, PlayerError]` — `[0.25, 4.0]` via pitch-preserving `atempo`.
+- `Player::set_volume(self : Player, volume : Float) -> Result[Unit, PlayerError]` — `[0.0, 2.0]`.
+- `Player::select_audio(self : Player, stream_index : Int) -> Result[Unit, PlayerError]` — validates stream index (`BadArg` if nonexistent), seeks new track to current position.
+- `Player::select_subtitles(self : Player, stream_index : Option[Int]) -> Result[Unit, PlayerError]` — validates stream index (`BadArg` if nonexistent), loads cues asynchronously.
+
+## Polling (All Non-Blocking)
+
+- `Player::picture(self : Player, at_mono_us : Option[Int64] = None) -> PictureResult`
+- `Player::subtitle(self : Player) -> Option[ffmpeg::Cue]`
+- `Player::state(self : Player) -> PlayerState`
+
+## Clock & Testing Helpers
+
+- `AudioClock` / `AudioClock::position_at(self : AudioClock, at_us : Int64) -> Int64`
+- `FakeAudioOut` (`new`, `advance_us`, `now_us`, `set_no_device`, `simulate_device_change`, `records`, `flush_count`, `is_closed`, `write_f32_bytes`, `clock`, `flush`, `set_paused`, `set_volume`, `close`)
+- `mono_us() -> Int64`, `live_workers() -> Int64`

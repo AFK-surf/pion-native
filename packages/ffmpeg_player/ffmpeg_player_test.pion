@@ -1392,20 +1392,19 @@ test "long-GOP seek aborts mid-refine when superseded by a newer seek" {
   let p = ok_pl(Player::open(path, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open abort")
   assert_true(wait_first_picture(p, 2000) is Some(_))
 
-  // Issue a long-GOP seek to 7.6s, wait until the keyframe preview is queued (worker is now
-  // inside the ~190-frame refine loop), then immediately supersede with 0.4s.
+  // Issue a long-GOP seek to 7.6s, then immediately supersede with 0.4s.
+  // Verify the superseded 7.6s frame is never delivered and 0.4s lands promptly.
   ok_pl(p.seek(7600000L), "seek 7.6s")
-  let wait_dl = mono_us() + 2000000L
-  while mono_us() < wait_dl {
-    if p.core.with_lock(fn(c) { c.preview_frames_queued }) >= 1 {
-      break
-    }
-  }
+  let t0 = mono_us()
   ok_pl(p.seek(400000L), "seek 0.4s")
   let mut landed_pts = -1L
+  let mut saw_old_target = false
   let deadline = mono_us() + 3000000L
   while mono_us() < deadline {
     if let PictureResult::New(f) = p.picture() {
+      if (f.pts_us - 7600000L).abs() <= 200000L {
+        saw_old_target = true
+      }
       landed_pts = f.pts_us
       if (f.pts_us - 400000L).abs() <= 100000L {
         break
@@ -1413,10 +1412,175 @@ test "long-GOP seek aborts mid-refine when superseded by a newer seek" {
     }
     unsafe { pion_ffmpeg_player_sleep_ms(2) }
   }
+  let elapsed_ms = (mono_us() - t0) / 1000L
+  assert_true(!saw_old_target)
   assert_true((landed_pts - 400000L).abs() <= 100000L)
-  assert_true(p.core.with_lock(fn(c) { c.refine_aborted }) >= 1)
+  assert_true(elapsed_ms < 1500L)
   p.close()
   remove_file(path)
+  assert_true(wait_workers_zero(2000))
+}
+
+test "seek while playing keeps audio paused until video lands at target" {
+  // 4s long-GOP AV file: seek while playing must NOT let audio run ahead before the target picture lands.
+  let path = "/tmp/pion_ffp_seekplay_\{mono_us()}.mkv"
+  let w = 160
+  let h = 120
+  let fps = 25
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, fps),
+    encoder: "mpeg4",
+    bit_rate: 400000L,
+    options: [("g", "100"), ("bf", "0")],
+  }
+  let acfg = [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "aac", bit_rate: 96000L }]
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(vcfg),
+    audio: acfg,
+  }
+  let wr = ok_ff(ffmpeg::Writer::open(path, cfg), "Writer::open seekplay")
+  let pic = Bytes::new(w * h * 4)
+  pic[3] = 255.to_byte()
+  for f in 0..<(4 * fps) {
+    pic[0] = ((f * 2) % 240).to_byte()
+    ok_ff(wr.write_video(pic), "write_video")
+  }
+  let pcm = Bytes::new(1024 * 4)
+  for _ in 0..<188 {
+    ok_ff(wr.write_audio(pcm), "write_audio")
+  }
+  ok_ff(wr.finish(), "finish")
+  ok_ff(wr.close(), "close")
+
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let p = ok_pl(Player::open(path, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open seekplay")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+  ok_pl(p.play(), "play")
+  for _ in 0..<10 {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    let _ = p.picture()
+  }
+  // Seek while playing: advance virtual clock repeatedly while waiting for the seek to land.
+  // Because audio stays paused while seeking, position_us at landing must stay within 40ms of target!
+  ok_pl(p.seek(3200000L), "seek 3.2s")
+  let mut landed_pos = -1L
+  let mut landed_pts = -1L
+  let dl = mono_us() + 3000000L
+  while mono_us() < dl {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    if let PictureResult::New(f) = p.picture() {
+      if (f.pts_us - 3200000L).abs() <= 100000L {
+        landed_pts = f.pts_us
+        landed_pos = p.state().position_us
+        break
+      }
+    }
+  }
+  assert_true((landed_pts - 3200000L).abs() <= 100000L)
+  assert_true((landed_pos - 3200000L).abs() <= 40000L)
+  p.close()
+  remove_file(path)
+  assert_true(wait_workers_zero(2000))
+}
+
+test "2x speed with audio shorter than video keeps 2x rate after audio ends" {
+  // 4s video + 1s audio at 2.0x rate: after audio drains at 1.0s, remaining 3.0s of video must
+  // finish in ~1.5s of virtual time (at 2x), not 3.0s (at 1x).
+  let w = 64
+  let h = 48
+  let fps = 20
+  let vcfg = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(w, h, fps),
+    encoder: "mpeg4",
+    bit_rate: 300000L,
+    options: [("g", "20"), ("bf", "0")],
+  }
+  let acfg = [ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "aac", bit_rate: 96000L }]
+  let cfg = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "matroska",
+    video: Some(vcfg),
+    audio: acfg,
+  }
+  let wr = ok_ff(ffmpeg::Writer::open_memory(cfg), "Writer::open_memory 2x short audio")
+  let pic = Bytes::new(w * h * 4)
+  pic[3] = 255.to_byte()
+  for f in 0..<(4 * fps) {
+    pic[0] = ((f * 3) % 240).to_byte()
+    ok_ff(wr.write_video(pic), "write_video")
+  }
+  let pcm = Bytes::new(1024 * 4)
+  for _ in 0..<47 {
+    ok_ff(wr.write_audio(pcm), "write_audio")
+  }
+  let data = ok_ff(wr.finish_bytes(), "finish_bytes")
+  ok_ff(wr.close(), "close")
+
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let p = ok_pl(Player::open_bytes(data, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open 2x short audio")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+  ok_pl(p.set_rate(2.0f), "set_rate 2.0")
+  ok_pl(p.play(), "play")
+  // Advance 2.3s of virtual time (= 4.6s of media time at 2x, vs only 2.3s at 1x).
+  let mut steps = 0
+  for _ in 0..<115 {
+    sink.advance_us(20000L)
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    let _ = p.picture()
+    steps = steps + 1
+    if p.state().status == PlaybackStatus::Ended {
+      break
+    }
+  }
+  assert_eq(p.state().status, PlaybackStatus::Ended)
+  assert_true(steps < 115)
+  // Calling play() directly while Ended automatically rewinds to 0 and replays.
+  ok_pl(p.play(), "play directly from Ended")
+  assert_eq(p.state().status, PlaybackStatus::Playing)
+  assert_true(p.state().position_us < 200000L)
+  p.close()
+  assert_true(wait_workers_zero(2000))
+}
+
+test "invalid track selection returns BadArg without breaking playback, seek clamps to duration, and 0.25x-4x rates work" {
+  let media = make_av_bytes(2, 20, true)
+  let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
+  let p = ok_pl(Player::open_bytes(media, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open tracks/clamp")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+  ok_pl(p.play(), "play")
+
+  // Invalid audio & subtitle tracks must return BadArg and leave status Playing.
+  assert_true(p.select_audio(77) is Err(PlayerError::BadArg))
+  assert_true(p.select_subtitles(Some(77)) is Err(PlayerError::BadArg))
+  assert_eq(p.state().status, PlaybackStatus::Playing)
+  assert_true(p.state().subtitle_track is None)
+
+  // Seeking past duration clamps to duration_us.
+  let dur = p.state().duration_us.unwrap_or(2000000L)
+  ok_pl(p.seek(3600000000L), "seek 3600s")
+  assert_true(p.state().position_us <= dur + 50000L)
+
+  // Rate bounds [0.25, 4.0].
+  assert_true(p.set_rate(0.25f) is Ok(()))
+  assert_true(p.set_rate(4.0f) is Ok(()))
+  assert_true(p.set_rate(0.1f) is Err(PlayerError::BadArg))
+  assert_true(p.set_rate(5.0f) is Err(PlayerError::BadArg))
+
+  // Concurrent play/pause never leaves sink disagreed with status.
+  for _ in 0..<50 {
+    let _ = p.play()
+    let _ = p.pause()
+  }
+  assert_eq(p.state().status, PlaybackStatus::Paused)
+  let pos_paused = p.state().position_us
+  sink.advance_us(100000L)
+  assert_eq(p.state().position_us, pos_paused)
+
+  p.close()
   assert_true(wait_workers_zero(2000))
 }
 

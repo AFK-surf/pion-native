@@ -37,7 +37,7 @@ fn main(world : World) -> Unit {
 
 - **Audio is the master clock**: video presentation follows `AudioClock::position_frames` (or `position_at(vsync_mono_us)` for next-vsync prediction). Video-only inputs fall back to the monotonic system clock.
 - **No audio starvation on lagged containers**:
-  - `Player::open` (file) and `Player::open_bytes` (memory) run separate video and audio readers on separate threads, so a full video queue never blocks audio.
+  - `Player::open` (file) and `Player::open_bytes` (memory) run separate video and audio readers on separate threads, so a full video queue never blocks audio. The decoded video queue is capped by `max_video_queue_bytes` (default **128 MiB**, minimum 2 frames) to bound 4K memory use.
   - `Player::open_feed` and `Player::open_stream` run a single reader thread plus an audio pump thread, dynamically expanding the video queue (up to `max_video_queue_bytes`) whenever audio runs low.
 - **Non-blocking UI calls**: `picture()`, `subtitle()`, `state()`, `play()`, `pause()`, `seek()`, `set_rate()`, `set_volume()`, `select_audio()`, `select_subtitles()`, and `close()` never block on decoding or I/O.
 - **Coalesced seeks & keyframe-first preview**: rapid `seek()` calls coalesce so only the latest target is decoded; when a file's nearest keyframe is >2 s before the target, the keyframe is shown immediately as a preview while decoding refines to the exact frame.

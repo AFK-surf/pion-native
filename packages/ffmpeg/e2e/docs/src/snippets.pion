@@ -1,0 +1,279 @@
+// What README.md and README.zh.md show beside the program in main.pion. It only has to compile: `packages/aio/e2e/docs`
+// checks that each of their blocks is a piece of it.
+
+import "ffmpeg"
+
+/// The basics.
+pub fn basics() -> Result[Unit, ffmpeg::FfmpegError] {
+  // What is in it
+  let info = ffmpeg::probe("in.mp4")?
+
+  // One picture, 320 pixels wide, as players show it
+  let thumb = ffmpeg::picture_at("in.mp4", 1500000L, width=320, upright=true)?
+
+  // It as a file: JPEG, PNG or WebP
+  match thumb {
+    Some(picture) => {
+      let jpeg = ffmpeg::encode_image(picture, "jpeg", quality=85)?
+    }
+    None => () // the file ends before 1.5 s
+  }
+
+  // Pictures and sound of another size and rate, for a writer that is configured like that
+  let same = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), width: 1920, height: 1080, sample_rate: 48000, channels: 2 }
+  let r = ffmpeg::Reader::open("in.mp4", same)?
+
+  // An encoder of your choice, with its options
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1920, 1080, 30), encoder: "libx264", options: [("crf", "20")] }
+  let w = ffmpeg::Writer::create("out.mp4", Some(video), Some(ffmpeg::audio_config(48000, 2)))?
+  Ok(())
+}
+
+/// A file in memory.
+pub fn in_memory(rgba : Bytes) -> Result[Bytes, ffmpeg::FfmpegError] {
+  let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(ffmpeg::video_config(320, 180, 10)), format: "gif" }
+  let w = ffmpeg::Writer::open_memory(config)?
+  w.write_video(rgba)? // and the others
+  let gif = w.finish_bytes()?
+  w.close()?
+  Ok(gif)
+}
+
+/// Two languages.
+pub fn languages(video : ffmpeg::VideoConfig, same : ffmpeg::ReadOptions, english : Bytes, french : Bytes) -> Result[Unit, ffmpeg::FfmpegError] {
+  let track = fn(language : String) -> ffmpeg::AudioConfig {
+    ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), tags: [("language", language)] }
+  }
+  let both = ffmpeg::Writer::open(
+    "out.mp4",
+    ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(video), audio: [track("eng"), track("fra")], index_first: true },
+  )?
+  both.write_audio(english)?
+  both.write_audio(french, track=1)?
+
+  // The French sound of a file, whatever its place
+  let info = ffmpeg::probe("out.mp4")?
+  for s in info.streams {
+    if s.kind == ffmpeg::StreamKind::Audio && s.tag("language") == Some("fra") {
+      let r = ffmpeg::Reader::open("out.mp4", ffmpeg::ReadOptions::{ ..same, audio_streams: [s.index] })?
+    }
+  }
+  Ok(())
+}
+
+/// Tags, chapters and a cover.
+pub fn tags(jpeg : Bytes) -> Result[Unit, ffmpeg::FfmpegError] {
+  let about = ffmpeg::Metadata::{
+    tags: [("title", "A walk"), ("artist", "Somebody")],
+    chapters: [
+      ffmpeg::Chapter::{ start_us: 0L, end_us: 60000000L, title: "Uphill" },
+      ffmpeg::Chapter::{ start_us: 60000000L, end_us: 90000000L, title: "The view" },
+    ],
+    cover: Some(jpeg), // the bytes of a JPEG or PNG file
+  }
+  ffmpeg::remux("walk.mp4", [ffmpeg::clip("out.mp4")], metadata=Some(about))?
+
+  // What a file says, and its cover as a picture file
+  let info = ffmpeg::probe("walk.mp4")?
+  let title = info.tag("title")
+  let picture = ffmpeg::cover("walk.mp4")?
+
+  // Another title, the rest as it was
+  let retitled = ffmpeg::Metadata::{ tags: [("title", "Our walk")], chapters: info.chapters, cover: picture }
+  ffmpeg::remux("ours.mp4", [ffmpeg::clip("walk.mp4")], metadata=Some(retitled))?
+  Ok(())
+}
+
+/// Subtitles.
+pub fn subtitles(world : World, video : ffmpeg::VideoConfig) -> Result[Unit, ffmpeg::FfmpegError] {
+  let cues = ffmpeg::read_subtitles(ffmpeg::Source::File("in.mkv"))? // or a .srt, .vtt or .ass file
+  for c in cues {
+    io_println(world, "\{c.start_us} \{c.end_us} \{c.text}")
+  }
+  ffmpeg::write_subtitles("words.vtt", cues)? // .srt, .ass; the styles that both know stay
+
+  // Into an MP4 that is there, without encoding the picture again
+  ffmpeg::write_subtitles("words.mp4", cues)?
+  let words = ffmpeg::Track::{ ..ffmpeg::track("words.mp4"), tags: [("language", "eng")] }
+  ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mp4")], tracks=[words])?
+
+  // Into a new file with a `Writer`
+  let own = [ffmpeg::cue(0L, 2000000L, "Hello"), ffmpeg::cue(2500000L, 4000000L, "two\nlines")]
+  let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(video), subtitles: [ffmpeg::subtitles_config(own)] }
+  Ok(())
+}
+
+/// Copying without encoding.
+pub fn copies() -> Result[Unit, ffmpeg::FfmpegError] {
+  // Another container; only the sound
+  ffmpeg::remux("out.mp4", [ffmpeg::clip("in.mkv")])?
+  ffmpeg::remux("sound.m4a", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Audio)?
+
+  // 5.5 s to 12.3 s, really from the keyframe before 5.5 s: `starts[0]`
+  let piece = ffmpeg::Clip::{ ..ffmpeg::clip("in.mp4"), start_us: 5500000L, end_us: Some(12300000L) }
+  let starts = ffmpeg::remux("piece.mp4", [piece])?
+  // Played from 5.5 s, for a web page. The pictures from the keyframe on stay in the file: see below
+  let exact = ffmpeg::Clip::{ ..piece, hide_before_start: true }
+  ffmpeg::remux("exact.mp4", [exact], index_first=true)?
+  let snap = ffmpeg::keyframes(ffmpeg::Source::File("in.mp4"), from_us=0L, to_us=Some(60000000L))?
+
+  // Several, with progress; `close` before `done` cancels
+  let m = ffmpeg::Remuxer::create("joined.mp4", [piece, ffmpeg::clip("in.mp4")])?
+  while true {
+    let p = m.step()?
+    if p.done {
+      break
+    }
+  }
+  m.close()?
+  Ok(())
+}
+
+/// Other files beside the clips.
+pub fn tracks() -> Result[Unit, ffmpeg::FfmpegError] {
+  // Other music in place of the sound, from 2 s on
+  let music = ffmpeg::Track::{ ..ffmpeg::track("music.m4a"), offset_us: 2000000L }
+  ffmpeg::remux("music.mp4", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Video, tracks=[music])?
+
+  // Another language and subtitles as well
+  let german = ffmpeg::Track::{ ..ffmpeg::track("german.m4a"), tags: [("language", "ger")] }
+  let words = ffmpeg::Track::{ ..ffmpeg::track("words.srt"), tags: [("language", "eng")] }
+  ffmpeg::remux("both.mkv", [ffmpeg::clip("in.mp4")], tracks=[german, words])?
+  Ok(())
+}
+
+/// Addresses that the program trusts.
+pub fn addresses() -> Result[Unit, ffmpeg::FfmpegError] {
+  let camera = ffmpeg::Reader::open_url("rtsp://192.168.1.20/stream", ffmpeg::read_options())?
+
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(1280, 720, 30), encoder: "h264_nvenc", bit_rate: 4000000L }
+  let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: Some(video), audio: [ffmpeg::audio_config(48000, 2)] }
+  let live = ffmpeg::Writer::open_url("rtmps://live.example.com/app/key", config)?
+  Ok(())
+}
+
+fn fetch(_ : World, range : ffmpeg::FeedRange, feed : ffmpeg::Feed) -> Unit {
+  let _ = feed.give(range.offset, Bytes::new(0))
+}
+
+fn read(feed : ffmpeg::Feed) -> Unit {
+  let _ = ffmpeg::Reader::open_feed(feed, ffmpeg::read_options())
+}
+
+/// Bytes that the program fetches.
+pub fn feeds(world : World, size : Int64) -> Result[Unit, ffmpeg::FfmpegError] {
+  let feed = ffmpeg::Feed::new(size)? // bytes in all
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        match feed.next() {
+          Some(range) => fetch(world, range, feed) // yours: calls `feed.give(offset, bytes)` as they come
+          None => break
+        }
+      }
+    })
+    read(feed) // `ffmpeg::Reader::open_feed(feed, ffmpeg::read_options())`, then as any reader
+    let _ = feed.close() // ends the thread, whatever happened
+  })
+  Ok(())
+}
+
+fn use_it(_ : ffmpeg::Frame) -> Unit {}
+
+fn save(_ : Bytes) -> Unit {}
+
+/// A filter with two inputs.
+pub fn filters(logo : ffmpeg::VideoFrame) -> Result[Unit, ffmpeg::FfmpegError] {
+  let f = ffmpeg::Filter::open(
+    "[in]scale=1280:-2[a];[a][logo]overlay=W-w-32:32,setpts=PTS/2,fps=30",
+    [ffmpeg::video_input(1920, 1080, 30), ffmpeg::video_input(200, 80, 30, label="logo")],
+  )?
+  let size = f.output()? // width, height, frame rate: to configure the writer with
+  let _ = f.send(ffmpeg::Frame::Video(logo), input=1)?
+  f.end(input=1)?
+  while true {
+    match f.receive()? {
+      Out(frame) => use_it(frame)
+      Needs(i) => { // input i: send its next frame, or `f.end(input=i)` when there is none
+      }
+      End => break
+    }
+  }
+  f.close()?
+  Ok(())
+}
+
+/// One with several outputs.
+pub fn outputs(v : ffmpeg::StreamInfo, hd : ffmpeg::Writer, sd : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
+  let f = ffmpeg::Filter::open(
+    "[in]split=3[a][b][c];[a]scale=-2:1080[hd];[b]scale=-2:720[sd];[c]fps=1,scale=320:-2[thumbs]",
+    [ffmpeg::video_input(v.width, v.height, v.fps_num, fps_den=v.fps_den)],
+    outputs=["hd", "sd", "thumbs"], // their order gives the numbers below
+  )?
+  let small = f.output(index=1)? // to configure the second writer with
+  while true {
+    match f.receive_any()? {
+      Out(0, Video(p)) => { let _ = hd.write_video_at(p.rgba, p.pts_us)? }
+      Out(1, Video(p)) => { let _ = sd.write_video_at(p.rgba, p.pts_us)? }
+      Out(_, Video(p)) => save(ffmpeg::encode_image(p, "jpeg")?)
+      Needs(i) => { // as above
+      }
+      End => break // all of them
+      _ => () // `OutputEnd(n)`: that one has no more, the others may
+    }
+  }
+  Ok(())
+}
+
+/// Loudness.
+pub fn loudness() -> Result[Unit, ffmpeg::FfmpegError] {
+  let mut loudness = ""
+  let meter = ffmpeg::Filter::open("ebur128=metadata=1", [ffmpeg::audio_input(48000, 2)])?
+  // Send all the sound, and behind each frame that comes out:
+  match meter.note("lavfi.r128.I")? { // LUFS up to there, so the last one counts
+    Some(value) => loudness = value
+    None => ()
+  }
+  // Then once more through this, into the writer; the limiter catches what gets too loud:
+  let even = ffmpeg::Filter::open(
+    "volume='pow(10,(-16-(\{loudness}))/20)',alimiter=limit=0.89:level=false",
+    [ffmpeg::audio_input(48000, 2)],
+  )?
+  Ok(())
+}
+
+/// Filters that read files.
+pub fn files(cube : String, srt : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let look = ffmpeg::Filter::open(
+    "lut3d=\{ffmpeg::filter_path(cube)},subtitles=\{ffmpeg::filter_path(srt)}",
+    [ffmpeg::video_input(1920, 1080, 30)],
+    files=[cube, srt], // absolute paths
+  )?
+  Ok(())
+}
+
+/// Letters that a font lacks.
+pub fn missing(world : World, graph : String, video : ffmpeg::FilterInput, srt : String, fonts : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let burnt = ffmpeg::Filter::open(graph, [video], files=[srt, fonts], check_text=true)?
+  // ... all pictures through it, as in the example below
+  for m in burnt.missing_text()? {
+    match m.what {
+      Characters(text) => io_println(world, "\{m.font} has no \{text}")
+      Everything => io_println(world, "no font \{m.font}: the lines that use it are not in the film")
+      Unknown => io_println(world, "cannot tell what \{m.font} has")
+    }
+  }
+  Ok(())
+}
+
+/// Changing packets.
+pub fn packets() -> Result[Unit, ffmpeg::FfmpegError] {
+  // A file that says the wrong colours (here: it is HDR10), without its SEI messages
+  let hdr = "h264_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9"
+  ffmpeg::remux("right.mp4", [ffmpeg::clip("in.mp4")], bsf=[("v", hdr + ",filter_units=remove_types=6")])?
+
+  // The bare H.264 of a file, and an MPEG-TS
+  ffmpeg::remux("out.h264", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Video, bsf=[("v", "h264_mp4toannexb")])?
+  ffmpeg::remux("out.ts", [ffmpeg::clip("in.mp4")])? // what a container needs happens by itself, as ever
+  Ok(())
+}

@@ -86,11 +86,26 @@ check() {
       ok_json "$PIONC" check --json packages/ffmpeg/examples/cut &&
       ok_json "$PIONC" check --json packages/ffmpeg/examples/outputs &&
       ok_json "$PIONC" test --json packages/ffmpeg/examples/remote &&
+      ok_json "$PIONC" check --json packages/ffmpeg/e2e/docs &&
       "$PIONC" run packages/ffmpeg/e2e/threads &&
       ok_json "$PIONC" check --json packages/ffmpeg_stream &&
       ok_json "$PIONC" test --json packages/ffmpeg_stream/examples/play &&
+      ok_json "$PIONC" check --json packages/ffmpeg_stream/e2e/docs &&
       "$PIONC" run packages/ffmpeg_stream/e2e/threads
   fi
+}
+
+# Who has no FFmpeg is told what to install. The macOS runner has none.
+ffmpeg_missing() {
+  for dir in /opt/homebrew/include /usr/local/include; do
+    [ ! -e "$dir/libavcodec/avcodec.h" ] || { echo "skipped: $dir has FFmpeg"; return 0; }
+  done
+  if "$PIONC" build -o "$DIR/ffmpeg-missing" packages/ffmpeg/e2e/docs >"$DIR/missing.out" 2>&1; then
+    echo "built without FFmpeg's headers"
+    return 1
+  fi
+  cat "$DIR/missing.out"
+  grep -q "macOS: brew install ffmpeg" "$DIR/missing.out"
 }
 
 build_rest() {
@@ -162,6 +177,7 @@ start test no_failed "$PIONC" test --json $(flags --exclude) .
 start build build_rest
 start aio run_aio
 start docs "$PIONC" run packages/aio/e2e/docs # aio, ffmpeg and ffmpeg_stream: only text, so no FFmpeg is needed
+[ "$(uname -s)" != Darwin ] || start ffmpeg_missing ffmpeg_missing
 start web node --test packages/ffmpeg/web/test/unit.test.mjs # the rest needs what build.sh makes, and Chrome
 if with_ffmpeg; then
   start ffmpeg no_failed "$PIONC" test --json packages/ffmpeg

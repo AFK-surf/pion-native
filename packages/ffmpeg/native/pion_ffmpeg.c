@@ -21,6 +21,26 @@
 
 #include "pion_ffmpeg.h"
 
+// Said before the compiler's own "No such file", which does not tell what to install. In two steps, since a
+// compiler that does not know `__has_include` fails on a line that uses it.
+#if defined(__has_include)
+#if !__has_include(<libavcodec/avcodec.h>) || !__has_include(<libavfilter/avfilter.h>) || \
+    !__has_include(<libavformat/avformat.h>) || !__has_include(<libavutil/avutil.h>) || \
+    !__has_include(<libswresample/swresample.h>) || !__has_include(<libswscale/swscale.h>)
+#if defined(__ANDROID__)
+#error "FFmpeg's headers are missing. Android has no FFmpeg: bring one with the program, see 'Installing and licence' in the README.md of the ffmpeg package"
+#elif defined(__linux__)
+#error "FFmpeg's headers are missing. Debian, Ubuntu: apt install libavfilter-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev. Alpine: apk add ffmpeg-dev"
+#elif defined(__APPLE__)
+#error "FFmpeg's headers are missing. macOS: brew install ffmpeg. iOS has none: bring one with the program, see 'Installing and licence' in the README.md of the ffmpeg package"
+#elif defined(_WIN32)
+#error "FFmpeg's headers are missing. In MSYS2: pacman -S mingw-w64-ucrt-x86_64-ffmpeg. Or bring one with the program: see 'Installing and licence' in the README.md of the ffmpeg package"
+#else
+#error "FFmpeg's headers are missing. See 'Installing and licence' in the README.md of the ffmpeg package"
+#endif
+#endif
+#endif
+
 #include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>

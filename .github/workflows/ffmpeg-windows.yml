@@ -45,6 +45,17 @@ jobs:
           (Get-CimInstance Win32_OperatingSystem).Caption
           Get-Item -ErrorAction Stop C:\Windows\System32\mfplat.dll, C:\Windows\System32\mfh264enc.dll | Format-List Name, Length
 
+      - name: Without FFmpeg's headers, the error says what to install
+        run: |
+          set -euo pipefail
+          export PATH="/c/msys64/ucrt64/bin:/c/msys64/mingw64/bin:$PATH"
+          if gcc -std=c11 -fsyntax-only packages/ffmpeg/native/pion_ffmpeg.c 2>"$RUNNER_TEMP/missing.log"; then
+            echo "compiled without FFmpeg's headers"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/missing.log"
+          grep -q "pacman -S mingw-w64-ucrt-x86_64-ffmpeg" "$RUNNER_TEMP/missing.log"
+
       - name: Run the C tests, with h264_mf required
         run: |
           set -euo pipefail

@@ -1,5 +1,7 @@
 # FFmpeg in the browser
 
+[中文说明](README.zh.md)
+
 FFmpeg built for WebAssembly and an engine on top of it: open a local file, show frames, cut, join and
 adjust, export an MP4. Files stay on the device. The engine draws nothing; a page brings its own looks.
 
@@ -47,14 +49,21 @@ a `VideoFrame`, and **has to `close()` it**, else the memory for pictures soon r
 canvas. The engine makes the sound, whose clock the pictures follow. Where making them cannot keep up, the sound
 goes on and pictures are left out, but one still comes every half a second or so (every key picture where FFmpeg
 decodes and that alone takes too long), and the last one is waited for at the end, for two seconds at most. They can
-then be late: by a fifth to a third of a second where a device needs nine times as long as the video has. Both wait
-only when there is no sound, or in a video without any no picture, and in one more case, so that **pictures are about
-a second late at most**: where the browser decodes more slowly than the video plays and there was no key picture for
-two seconds to go on with (few key pictures, a single one, open GOPs), sound and pictures stop until those have caught
-up, and the state is `waiting`. A `Playback` has `pause()`, `resume()`, `stop()`,
-`positionUs`, `state` (`waiting`, `playing`, `paused`, `ended`, `stopped`; `onState` hears of each change) and
-`done`, a promise of `ended` or `stopped`. Call `play` in a click: until there was one, browsers keep a page
-silent and the state stays `waiting`. For an edit that changed, play again from `positionUs`.
+then be late: by a fifth to a third of a second where a device needs nine times as long as the video has.
+
+Sound and pictures wait together only in these cases:
+
+- there is no sound;
+- not one picture of the video has come out;
+- to keep **pictures about a second late at most**: the browser decodes more slowly than the video plays, and for two
+  seconds there was no key picture to go on with. That happens with few key pictures, a single one, or open GOPs
+  (pictures after a key picture that still need what came before it). Sound and pictures then stop until decoding has
+  caught up, and the state is `waiting`.
+
+A `Playback` has `pause()`, `resume()`, `stop()`, `positionUs`, `state` (`waiting`, `playing`, `paused`, `ended`,
+`stopped`; `onState` hears of each change) and `done`, a promise of `ended` or `stopped`. Call `play` in a click:
+until there was one, browsers keep a page silent and the state stays `waiting`. For an edit that changed, play again
+from `positionUs`.
 
 Times are microseconds. Where there is an edit they are times of the edited video, else of the file.
 

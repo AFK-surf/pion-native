@@ -1,0 +1,53 @@
+// What README.md and README.zh.md show. It only has to compile: `packages/aio/e2e/docs` checks that each of their
+// blocks is a piece of it.
+
+import "ffmpeg_stream"
+
+fn allowed(url : String) -> Bool {
+  url.starts_with("https://example.com/")
+}
+
+fn fetch(_ : World, s : ffmpeg_stream::Stream, ask : ffmpeg_stream::Ask) -> Unit {
+  s.fail(ask.id, ffmpeg_stream::Failure::Stop)
+}
+
+fn play(s : ffmpeg_stream::Stream) -> Unit {
+  let _ = s.reader()
+}
+
+fn serve(world : World, s : ffmpeg_stream::Stream) -> Unit {
+  while let Some(ask) = s.next() {
+    if !allowed(ask.url) {
+      s.refuse(ask.id)
+      continue
+    }
+    // `ask.range` is the part that is wanted, if not all of it. For each piece that comes:
+    //   match s.give(ask.id, bytes) {
+    //     More => ()
+    //     Wait => if !s.room(ask.id) { break } // enough is waiting: read no more until there is room
+    //     Unwanted => break                    // the reader went elsewhere: hang up
+    //   }
+    // Then `s.done(ask.id)`, or `s.fail(ask.id, what)` when it did not work.
+    fetch(world, s, ask)
+  }
+}
+
+/// Both sides at once.
+pub fn watch(world : World) -> Result[Unit, ffmpeg_stream::StreamError] {
+  let s = ffmpeg_stream::Stream::open("https://example.com/film.m3u8", ffmpeg_stream::stream_options())?
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<2 {
+      spawn(sc, fn() -> Unit { serve(world, s) })
+    }
+    play(s) // `s.reader()`, then `read_frame` until it answers `None`
+    s.close() // ends the threads, whatever happened
+  })
+  Ok(())
+}
+
+pub fn main(world : World) -> Int {
+  match watch(world) {
+    Ok(_) => 0
+    Err(_) => 1
+  }
+}

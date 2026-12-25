@@ -1,8 +1,8 @@
 ///| Holds the documents of `aio`, `ffmpeg` and `ffmpeg_stream` against their code. API.md is written from what lies in
 ///| src/: every public type, function and constant with its signature and the comment above it. For `aio` that comment has
-///| to say `Errors:` where a `Result` is returned, and `Buffer:` where a `Bytes` or `Buf` goes in or out, and every Pion
-///| block in its READMEs has to be a piece of a file that is compiled. README.md and README.zh.md of each package have to
-///| show the same headings, tables, examples and commands. Only text is read: FFmpeg need not be there.
+///| to say `Errors:` where a `Result` is returned, and `Buffer:` where a `Bytes` or `Buf` goes in or out. Every Pion block
+///| in a README has to be a piece of a file that CI compiles. README.md and README.zh.md of each package have to show the
+///| same headings, tables, examples and commands. Only text is read: FFmpeg need not be there.
 ///|
 ///|   pionc run packages/aio/e2e/docs                    # from the root of the repository: tells what does not match
 ///|   pionc run packages/aio/e2e/docs -- write           # writes every API.md anew
@@ -21,8 +21,10 @@ struct Package {
   errors : Array[(String, String)]
   /// With a list of what there is, and items without a comment allowed.
   has_contents : Bool
-  /// The files that the blocks of the READMEs are pieces of; empty where nothing compiles them yet.
+  /// The files that the blocks of the READMEs are pieces of. `check` in scripts/ci-tests.sh compiles them.
   compiled : Array[String]
+  /// Folders with a README.md and a README.zh.md of their own.
+  folders : Array[String]
 }
 
 fn packages() -> Array[Package] {
@@ -35,6 +37,7 @@ fn packages() -> Array[Package] {
       errors: [],
       has_contents: false,
       compiled: ["examples/hello/src/main.pion", "examples/echo/src/main.pion", "e2e/docs/src/snippets.pion"],
+      folders: [],
     },
     Package::{
       name: "ffmpeg",
@@ -65,7 +68,8 @@ fn packages() -> Array[Package] {
         ("Other", "Everything else, as a number: one of the [constants below](#codes-in-ffmpegerrorother), or FFmpeg's own code (`AVERROR`)"),
       ],
       has_contents: true,
-      compiled: [],
+      compiled: ["e2e/docs/src/main.pion", "e2e/docs/src/snippets.pion"],
+      folders: ["web/"],
     },
     Package::{
       name: "ffmpeg_stream",
@@ -79,7 +83,8 @@ fn packages() -> Array[Package] {
       constants: "",
       errors: [],
       has_contents: true,
-      compiled: [],
+      compiled: ["e2e/docs/src/main.pion"],
+      folders: [],
     },
   ]
 }
@@ -569,26 +574,27 @@ fn difference(a : Array[String], b : Array[String]) -> String {
   "\n  " + at(a) + "\n  " + at(b)
 }
 
-fn check_readmes(w : World, p : Package, wrong : Array[String]) -> Unit {
-  let en = read(w, p, "README.md")
-  let zh = read(w, p, "README.zh.md")
-  let both = p.name + "/README.md and README.zh.md "
-  if p.compiled.length() > 0 {
-    let mut code = ""
-    for f in p.compiled {
-      code = code + plain(read(w, p, f))
-    }
-    for page in [("README.md", en), ("README.zh.md", zh)] {
-      let (name, text) = page
-      for b in blocks(text, "pion") {
-        if !code.contains(b) {
-          wrong.push(p.name + "/" + name + ": no compiled file has this:" + b)
-        }
+/// `dir` is empty, or a folder of the package that has READMEs of its own, with a `/` at the end.
+fn check_readmes(w : World, p : Package, dir : String, wrong : Array[String]) -> Unit {
+  let en = read(w, p, dir + "README.md")
+  let zh = read(w, p, dir + "README.zh.md")
+  let both = p.name + "/" + dir + "README.md and README.zh.md "
+  let mut code = ""
+  for f in p.compiled {
+    code = code + plain(read(w, p, f))
+  }
+  for page in [("README.md", en), ("README.zh.md", zh)] {
+    let (name, text) = page
+    for b in blocks(text, "pion") {
+      if !code.contains(b) {
+        wrong.push(p.name + "/" + dir + name + ": no compiled file has this:" + b)
       }
     }
   }
-  if blocks(en, "pion").join("") != blocks(zh, "pion").join("") {
-    wrong.push(both + "show different examples")
+  for language in ["pion", "js"] {
+    if blocks(en, language).join("") != blocks(zh, language).join("") {
+      wrong.push(both + "show different examples")
+    }
   }
   if commands(en) != commands(zh) {
     wrong.push(both + "show different commands:" + commands(en) + "\n  and" + commands(zh))
@@ -627,7 +633,10 @@ pub fn main(world : World) -> Int {
     } else if read(world, p, "API.md") != made {
       wrong.push(p.name + "/API.md is not what its src says: run `pionc run packages/aio/e2e/docs -- write`")
     }
-    check_readmes(world, p, wrong)
+    check_readmes(world, p, "", wrong)
+    for dir in p.folders {
+      check_readmes(world, p, dir, wrong)
+    }
     if wrong.length() == before {
       io_println(world, p.name + " docs: they match the code, " + n.to_string() + " public types, functions and constants")
     }

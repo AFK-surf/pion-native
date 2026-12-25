@@ -85,7 +85,7 @@ static const char *quoted(const char *path) {
 }
 
 static int64_t writer(const char *path, const char *names, int64_t names_len, const int64_t *cfg) {
-    return pion_ffmpeg_writer_open(path, (int64_t)strlen(path), names, names_len, cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
+    return pion_ffmpeg_writer_open(path, path != NULL ? (int64_t)strlen(path) : 0, names, names_len, cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
 }
 #define NAMES(s) s, (int64_t)sizeof(s) // the literal's own NUL is the last one
 
@@ -759,7 +759,99 @@ static void test_light(void) {
     }
 }
 
-// An encoder that not every machine has: skipped where it cannot be opened.
+enum { PW = 320, PH = 240, PASSED = 100 };
+
+// Easy pictures, then ones that take many bits: grey, then noise that changes.
+static void hard_later(uint8_t *p, int frame) {
+    uint32_t x = 1u + (uint32_t)frame;
+    for (int i = 0; i < PW * PH; i++, p += 4) {
+        x = x * 1664525u + 1013904223u;
+        p[0] = p[1] = p[2] = frame < PASSED / 2 ? (uint8_t)(i % PW / 2 + frame) : (uint8_t)(100 + (x >> 26));
+        p[3] = 255;
+    }
+}
+
+// Writes `n` of them: pass 0 (of one), 1 or 2, whose statistics are at `stats`. Returns the first failure.
+static int32_t pass(const char *path, const char *encoder, int number, const char *stats, int n, int64_t bit_rate) {
+    static uint8_t rgba[PW * PH * 4];
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, PW, PH, FPS, 1, bit_rate, 1};
+    char names[1200];
+    cfg[PION_FFMPEG_WCFG_PASS] = number;
+    int len = snprintf(names, sizeof(names), "matroska%c%c%s%cyuv420p%c%c%s", 0, 0, encoder, 0, 0, 0, number > 0 ? stats : "");
+    int64_t w = writer(number == 1 ? NULL : path, names, len + (number > 0), cfg);
+    int32_t st = w < 0 ? (int32_t)w : 0;
+    for (int i = 0; i < n && st == 0; i++) {
+        hard_later(rgba, i);
+        st = pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1);
+        st = st < 0 ? st : 0;
+    }
+    st = st < 0 ? st : pion_ffmpeg_writer_finish(w);
+    if (w > 0) {
+        uint8_t *none = NULL;
+        CHECK(number != 1 || pion_ffmpeg_writer_take(w, &none) == PION_FFMPEG_E_STATE);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+    }
+    return st;
+}
+
+static int64_t bytes_of_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    CHECK(f != NULL && fseek(f, 0, SEEK_END) == 0);
+    int64_t n = ftell(f);
+    fclose(f);
+    return n;
+}
+
+// The second pass knows what comes: it is nearer to the bit rate asked for than one pass, which spends too much on the
+// easy half or too little.
+static void two_passes(const char *encoder) {
+    enum { BIT_RATE = 3000000 }; // less, and even the coarsest noise takes more than its share
+    char stats[512], one[512], two[512];
+    at(stats, "passes.log");
+    at(one, "one.mkv");
+    at(two, "two.mkv");
+    EQ(pass(one, encoder, 0, NULL, PASSED, BIT_RATE), 0);
+    EQ(pass(NULL, encoder, 1, stats, PASSED, BIT_RATE), 0);
+    CHECK(bytes_of_file(stats) > 0);
+    EQ(pass(two, encoder, 2, stats, PASSED, BIT_RATE), 0);
+    int64_t want = (int64_t)BIT_RATE / 8 * PASSED / FPS, a = bytes_of_file(one), b = bytes_of_file(two);
+    printf("%s: %lld bytes in one pass, %lld in two, %lld asked for\n", encoder, (long long)a, (long long)b, (long long)want);
+    CHECK(llabs(b - want) < want / 10 && llabs(b - want) < llabs(a - want));
+    CHECK(unlink(one) == 0 && unlink(two) == 0 && unlink(stats) == 0);
+}
+
+static void test_passes(void) {
+    char stats[512], out[512];
+    at(stats, "passes.log");
+    at(out, "out.mkv");
+    two_passes("mpeg4");
+    two_passes("mpeg2video");
+    EQ(pass(out, "mpeg4", 2, stats, 1, 100000), AVERROR(ENOENT)); // no first pass
+    EQ(pass(out, "ffv1", 2, stats, 1, 100000), PION_FFMPEG_E_NO_PASSES);
+    EQ(pass(NULL, "ffv1", 1, stats, 1, 100000), PION_FFMPEG_E_NO_PASSES);
+    EQ(pass(NULL, "mpeg4", 1, stats, 1, 0), PION_FFMPEG_E_BAD_ARG); // no bit rate
+    EQ(pass(out, "mpeg4", 2, stats, 1, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pass(out, "mpeg4", 3, stats, 1, 100000), PION_FFMPEG_E_BAD_ARG);
+    EQ(pass(out, "mpeg4", 2, "", 1, 100000), PION_FFMPEG_E_BAD_ARG);
+    CHECK(access(stats, F_OK) != 0 && access(out, F_OK) != 0);
+    char nowhere[600];
+    snprintf(nowhere, sizeof(nowhere), "%s/none/passes.log", g_dir);
+    EQ(pass(NULL, "mpeg4", 1, nowhere, 1, 100000), AVERROR(ENOENT)); // before a picture was encoded in vain
+
+    // A first pass writes no file and takes no sound.
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, 100000, 1, [PION_FFMPEG_WCFG_CELLS] = RATE, 2};
+    cfg[PION_FFMPEG_WCFG_PASS] = 1;
+    EQ(writer(out, NAMES("matroska\0\0mpeg4\0\0\0log"), cfg), PION_FFMPEG_E_BAD_ARG);
+    cfg[PION_FFMPEG_WCFG_TRACKS] = 1;
+    EQ(writer(NULL, NAMES("matroska\0\0mpeg4\0\0\0log\0\0"), cfg), PION_FFMPEG_E_BAD_ARG);
+
+    // A film that goes on longer than it did fails, and one that is shorter does not.
+    EQ(pass(NULL, "mpeg4", 1, stats, 10, 100000), 0);
+    CHECK(pass(out, "mpeg4", 2, stats, 20, 100000) < 0);
+    EQ(pass(out, "mpeg4", 2, stats, 8, 100000), 0);
+    CHECK(unlink(out) == 0 && unlink(stats) == 0);
+}
+
 // With and without hardware the same pictures come at the same times, from the start and after a seek. Returns
 // how many of them the hardware decoded.
 static int both_ways(const char *path) {
@@ -856,6 +948,7 @@ static void encoder_in(const char *encoder, const char *format, int variable_rat
     printf("ok %s %s%s, %d pictures decoded in hardware\n", encoder, format, variable_rate ? ", variable rate" : "", n);
 }
 
+// An encoder that not every machine has: skipped where it cannot be opened.
 static void test_encoder(const char *encoder, const char *format) {
     encoder_in(encoder, format, 0);
     encoder_in(encoder, format, 1);
@@ -6037,6 +6130,7 @@ int main(void) {
     test_hdr();
     test_deep_color();
     test_light();
+    test_passes();
     test_lossy();
     test_no_index();
     test_damaged();

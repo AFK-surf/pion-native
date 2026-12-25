@@ -992,6 +992,9 @@ pub struct VideoConfig {
   pub pixel_format : String
   /// Bits per second. 0 is the encoder's own default, very low for some (`mpeg4`: 200,000).
   pub bit_rate : Int64
+  /// The file that `Writer::measure` wrote for the same pictures and configuration: this is then the second of two
+  /// passes. Empty: there is one.
+  pub measured : String
   /// Options of the encoder: `[("crf", "20"), ("preset", "fast")]` for `libx264`.
   pub options : Array[(String, String)]
   /// What the file says of the stream, such as `[("title", "Camera 1")]`. Containers keep the names they know.
@@ -1016,7 +1019,7 @@ pub struct AudioConfig {
 }
 
 pub fn video_config(width : Int, height : Int, fps : Int) -> VideoConfig {
-  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixels: Pixels::Rgba8, transfer: Transfer::Sdr, light: None, pixel_format: "", bit_rate: 0L, options: [], tags: [] }
+  VideoConfig::{ width, height, fps_num: fps, fps_den: 1, variable_rate: false, encoder: "", pixels: Pixels::Rgba8, transfer: Transfer::Sdr, light: None, pixel_format: "", bit_rate: 0L, measured: "", options: [], tags: [] }
 }
 
 pub fn audio_config(sample_rate : Int, channels : Int) -> AudioConfig {
@@ -1207,13 +1210,30 @@ pub fn Writer::create(
 /// Creates the file at `path`, replacing one that is there. Nothing is created or replaced when an encoder or an
 /// option is refused.
 pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, FfmpegError] {
-  start_writer(Some(path), config)
+  start_writer(Some(path), config, false)
 }
 
 /// Writes into memory instead of a file; `finish_bytes` gives the result, 2 GiB at most. `WriterConfig.format` has to
 /// be given (`BadArg` without). `index_first` is refused, as are formats that write several files.
 pub fn Writer::open_memory(config : WriterConfig) -> Result[Writer, FfmpegError] {
-  start_writer(None, config)
+  start_writer(None, config, false)
+}
+
+/// The first of two passes: finds out how hard the pictures are to encode and writes that, and no film, to the file
+/// `stats`. Give it all pictures as you would write them, then `finish`. Then write the film with the same `video` and
+/// `measured: stats`: the encoder now spends its bits where they are needed, and the file gets the size that `bit_rate`
+/// says. For a given quality instead of a given size, one pass with the encoder's `crf` does as well in half the time.
+///
+/// `video` has to name its encoder and a `bit_rate` (`BadArg`). `libx264`, `libx265`, `libvpx`, `libvpx-vp9`,
+/// `libaom-av1`, `mpeg4`, `mpeg2video` and `mpeg1video` can do it, `NO_PASSES` for others. `libx264` and `libx265` put a
+/// second file beside `stats`, with a longer name: use a folder of your own and remove it afterwards. The encoder trusts
+/// what it reads there.
+pub fn Writer::measure(stats : String, video : VideoConfig, threads : Int = 0) -> Result[Writer, FfmpegError] {
+  if video.encoder.is_empty() || stats.is_empty() {
+    return Err(FfmpegError::BadArg)
+  }
+  let config = WriterConfig::{ ..writer_config(), format: "matroska", video: Some(VideoConfig::{ ..video, measured: stats }), threads }
+  start_writer(None, config, true)
 }
 
 fn push_light(values : Array[Int64], light : Option[Light]) -> Unit {
@@ -1231,7 +1251,7 @@ fn push_light(values : Array[Int64], light : Option[Light]) -> Unit {
   values.push(s.min.to_int64())
 }
 
-fn start_writer(file : Option[String], config : WriterConfig) -> Result[Writer, FfmpegError] {
+fn start_writer(file : Option[String], config : WriterConfig, measures : Bool) -> Result[Writer, FfmpegError] {
   let path = file.unwrap_or("")
   let v = match config.video {
     Some(c) => c
@@ -1264,6 +1284,10 @@ fn start_writer(file : Option[String], config : WriterConfig) -> Result[Writer, 
     },
   ]
   push_light(values, v.light)
+  values.push(if v.measured.is_empty() { 0L } else if measures { 1L } else { 2L })
+  if !v.measured.is_empty() {
+    names.push(v.measured)
+  }
   if !push_tags(names, v.tags) {
     return Err(FfmpegError::BadArg)
   }
@@ -1713,6 +1737,9 @@ pub let BAD_COVER : Int = -10011
 /// Code in `FfmpegError::Other` when `VideoConfig.transfer` is HDR and the encoder, or the `pixel_format` named, has less
 /// than 10 bits a colour.
 pub let NO_DEPTH : Int = -10013
+
+/// Code in `FfmpegError::Other` when an encoder cannot work in two passes (`Writer::measure`).
+pub let NO_PASSES : Int = -10014
 
 /// Subtitles that are pictures (PGS, DVD, DVB), or that nothing here can read as text.
 pub let NO_TEXT : Int = -10012

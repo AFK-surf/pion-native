@@ -33,6 +33,7 @@ extern "C" {
 #define PION_FFMPEG_E_BAD_OPTION  (-10008) // an encoder option the encoder does not have
 #define PION_FFMPEG_E_NOMEM       (-10009)
 #define PION_FFMPEG_E_NO_DEPTH    (-10013) // HDR, and the encoder or the pixel format named has less than 10 bits a colour
+#define PION_FFMPEG_E_NO_PASSES   (-10014) // two passes, and the encoder cannot, or not with statistics in a file of the caller's
 #define PION_FFMPEG_E_NO_TEXT     (-10012) // subtitles that are pictures, or that nothing here can read as text
 #define PION_FFMPEG_E_BAD_COVER   (-10011) // the cover is no JPEG or PNG picture
 #define PION_FFMPEG_E_VERSION     (-10010) // a library has another major version than the headers; strerror names it
@@ -199,7 +200,8 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 #define PION_FFMPEG_WCFG_DEEP      12 // the pictures given have 16 bits a colour
 #define PION_FFMPEG_WCFG_TRANSFER  13 // what they are, for the file to say: PION_FFMPEG_TRANSFER_*
 #define PION_FFMPEG_WCFG_LIGHT     14 // LIGHT_CELLS of an HDR film, for the file to say; all 0 = nothing is said
-#define PION_FFMPEG_WCFG_CELLS     (PION_FFMPEG_WCFG_LIGHT + PION_FFMPEG_LIGHT_CELLS)
+#define PION_FFMPEG_WCFG_PASS      (PION_FFMPEG_WCFG_LIGHT + PION_FFMPEG_LIGHT_CELLS) // 0 = there is one; or 1 or 2 of two
+#define PION_FFMPEG_WCFG_CELLS     (PION_FFMPEG_WCFG_PASS + 1)
 #define PION_FFMPEG_ACFG_RATE      0
 #define PION_FFMPEG_ACFG_CHANNELS  1
 #define PION_FFMPEG_ACFG_BITRATE   2
@@ -219,7 +221,8 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 #define PION_FFMPEG_MCFG_CELLS     2
 
 // Creates (or truncates) `path`. `names` holds NUL-terminated strings one after another: container format, its
-// options, video encoder, pixel format, video encoder options, name and value of each video tag, then for each
+// options, video encoder, pixel format, video encoder options, the file of statistics (only with WCFG_PASS), name and
+// value of each video tag, then for each
 // audio stream its encoder, the encoder's options, name and value of each tag, then for
 // each subtitle stream its encoder, name and value of each tag, text and styled text of each cue (as
 // pion_ffmpeg_subtitles gives them; the styled one only counts while it says the same as the text). Format, encoders
@@ -230,6 +233,9 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 int64_t pion_ffmpeg_writer_open(const char *path, int64_t path_len, const char *names, int64_t names_len,
                                 const int64_t *cfg, const char *text, int64_t text_len, const int64_t *cells,
                                 const uint8_t *cover, int64_t cover_len);
+// With WCFG_PASS 1 nothing but the statistics is written, by `finish`: `path` is NULL, there are only pictures. With 2
+// they are read, and must be of the same pictures and configuration. Both need a bit rate (PION_FFMPEG_E_BAD_ARG) and one
+// of the encoders that `passes_of` lists (PION_FFMPEG_E_NO_PASSES). x264 and x265 put a second file beside the one named.
 // Encodes one picture of exactly width * height * 4 bytes, or * 8 with WCFG_DEEP. `pts_us` < 0 places it one frame after the last;
 // otherwise it goes to the nearest frame slot. Returns 1, or 0 when that slot is already taken (dropped).
 int32_t pion_ffmpeg_writer_video(int64_t h, const uint8_t *rgba, int64_t len, int64_t pts_us);

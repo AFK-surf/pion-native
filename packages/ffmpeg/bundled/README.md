@@ -8,7 +8,7 @@ Builds of FFmpeg 9.0.3 that a program ships, so that its users install nothing. 
 sh bundled/fetch.sh windows-x86_64 slim ffmpeg-libs   # checked against the SHA-256 in prebuilt.tsv
 ```
 
-`prebuilt.tsv` names the archives that are published. So far that is `windows-x86_64 slim` alone, in a prerelease made for this repository's CI, which may be removed again. The licences of the MinGW-w64 and GCC runtime, parts of which are in the DLLs, are missing from that archive: ship `licenses/windows-runtime/` from the `licenses.tar.gz` on the same release page with it. Archives that `build.sh` makes now contain them. Build any other as below and name it with `FFMPEG_ARCHIVE=<archive>`.
+`prebuilt.tsv` names the archives that are published. So far that is `windows-x86_64 slim` alone, in a prerelease made for this repository's CI, which may be removed again. Its `licenses/` are complete, those of the MinGW-w64 and GCC runtime included, parts of which are in the DLLs. Build any other as below and name it with `FFMPEG_ARCHIVE=<archive>`.
 
 Then in the program's own `pion.toml` (a whole one: [`e2e/bundled/pion.toml`](../e2e/bundled/pion.toml)):
 
@@ -100,6 +100,8 @@ What they add, in KB (1024 bytes):
 | Android arm64, `slim` | 11,027 | 13,480 | +2,453 (+22%) | +750 |
 
 The builds without `-text` are as before.
+
+The table was made with 0.12. What `slim` got since (subtitles that are pictures, closed captions, raw streams, DASH, segments) adds 147 KB to the six libraries on macOS arm64, 156 on Windows and 164 on Linux.
 
 | Library | Version | Licence |
 | --- | --- | --- |

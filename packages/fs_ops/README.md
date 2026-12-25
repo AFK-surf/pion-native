@@ -7,9 +7,13 @@ safe Pion API. The native layer (`native/pion_fs_ops.{h,c}`, C11) talks to the O
 | --- | --- | --- | --- |
 | Root-confined no-follow walks | `openat(O_DIRECTORY \| O_NOFOLLOW)` per component | same | held parent `CreateFileW` handles (no `FILE_SHARE_DELETE`, `FILE_FLAG_OPEN_REPARSE_POINT`) |
 | No-replace publish | `renameat2(RENAME_NOREPLACE)`, `linkat` + `unlinkat` fallback | `renameatx_np(RENAME_EXCL)`, `linkat` fallback | `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` |
+| Directory flush | `fsync` of the directory | same | `MOVEFILE_WRITE_THROUGH`; `FlushFileBuffers` on the directory by itself |
+| Flush through the drive's cache | `fsync` | `fcntl(F_FULLFSYNC)` on Apple's systems, else `fsync` | `FlushFileBuffers` |
 | Copy-on-write clone | `ioctl(FICLONE)` (Btrfs, XFS reflink, ...) | `clonefile(CLONE_NOFOLLOW)` (APFS) | byte copy only (`Unsupported` without fallback) |
 | Advisory locks | `flock(LOCK_EX/LOCK_SH \| LOCK_NB)` | same | `LockFileEx(LOCKFILE_FAIL_IMMEDIATELY)` |
 | Times | `utimensat` (`AT_SYMLINK_NOFOLLOW`) | same | `SetFileTime` + `FILE_FLAG_BACKUP_SEMANTICS` |
+| Long paths | as the system | as the system | every path made absolute and given the `\\?\` or `\\?\UNC\` prefix |
+| `FsWatch` | `inotify` | FSEvents on macOS; `Unsupported` on iOS and BSD | `ReadDirectoryChangesW` |
 | Random bytes | `getrandom` | `arc4random_buf` | `BCryptGenRandom` |
 | Wall clock | `clock_gettime(CLOCK_REALTIME)` | same | `GetSystemTimePreciseAsFileTime` |
 
@@ -64,6 +68,23 @@ fn publish(root : String, data : Bytes) -> Result[Unit, fs_ops::FsError] {
   their no-follow counterparts below. POSIX uses descriptor-relative lookups. On Darwin,
   bulk records for uncompressed regular files on the same device with complete attributes
   avoid individual lookups. Unsupported bulk scans restart with ordinary enumeration.
+- **Durability (v0.5.0)**: `publish_noreplace_under_nofollow`, `publish_replace_under_nofollow` and
+  `write_atomic_under_nofollow` take `sync_dir` (default `true`): after the move they fsync the
+  directories whose entries changed, and the parent of each directory they made. For many files pass
+  `false` and call `sync_dir_under_nofollow(root, rel, full=false)` once for each directory at the
+  end. An error of the flush after a move is returned though the move happened; where the
+  filesystem cannot flush a directory (EINVAL, ENOTSUP, ...) a move ignores that as `rename` does,
+  but `sync_dir_under_nofollow` answers `Unsupported`. On Apple's systems `fsync` stops at the
+  drive, whose cache can still lose the data with the power: `File::full_fsync` and
+  `sync_dir_under_nofollow(full=true)` go through it (`F_FULLFSYNC`), and one such call covers all
+  that was fsynced before. Where that is not supported they answer `Unsupported` and do nothing
+  weaker instead, so the caller decides whether `fsync` will do. On Windows `File::full_fsync`
+  needs a writable handle.
+- **Exact times (v0.5.0)**: `set_meta_under_nofollow(root, rel, mode, mtime_ns)` sets both on a
+  regular file or directory (mode -1 keeps it) and returns `FileMeta { mode, mtime_ns }` read back
+  through the same descriptor, so a filesystem that rounds times or drops mode bits shows at once.
+  `utimes_ns` is `utimes` in `Int64` nanoseconds. A `Double` of milliseconds is exact only to some
+  200 ns today; `StatEx::mtime_ns` reads every digit.
 - **Directories**: `read_dir(sorted?)` → `Array[DirEntry { name, kind, mode }]` (byte order or disk
   order), `mkdir_p(mode?)`, `mkdir_exclusive`, `mkdir_mode`, `remove(recursive?)` (a tree is removed
   without following links), `rename(sync_dir?)`.
@@ -84,6 +105,9 @@ fn publish(root : String, data : Bytes) -> Result[Unit, fs_ops::FsError] {
   `write_at_under_nofollow(sync?)`, `publish_noreplace_under_nofollow`,
   `publish_replace_under_nofollow` (never over a link or directory), `write_atomic_under_nofollow`,
   `unlink_under_nofollow`, `rmdir_under_nofollow`, `ensure_dir_mode_under_nofollow`,
+  `mkdir_under_nofollow` / `mkdir_p_under_nofollow` (with missing parents), `symlink_under_nofollow`
+  (the target is stored as given and may name anything: no operation here ever follows it),
+  `readlink_under_nofollow` (these four since v0.5.0),
   `read_dir_under_nofollow` (entries lstat'ed on the one directory descriptor, with modes),
   `stat_under_nofollow` / allocation-free `stat_under_nofollow_into(StatBuf)` (since v0.1.1: the
   `lstat` record of `rel` without opening it; `""` or `"."` is the root itself, a final link is
@@ -103,6 +127,13 @@ fn publish(root : String, data : Bytes) -> Result[Unit, fs_ops::FsError] {
 Paths are `String`s passed byte-for-byte: on POSIX a `String` holding non-UTF-8 bytes (built with
 `StringBuilder::write_byte`) names a non-UTF-8 file, and names read back keep their bytes. Windows
 converts strict UTF-8 to UTF-16 (`MB_ERR_INVALID_CHARS`). An embedded NUL is `InvalidInput`.
+Since v0.5.0 Windows paths may be longer than `MAX_PATH` without any setting of the system or the
+program; one that starts with `\\?\` or `\\.\` is used unchanged. Since then a file that another
+process holds without sharing it (`ERROR_SHARING_VIOLATION`) is `Busy` rather than
+`PermissionDenied`, like a locked range: both can end by themselves.
+
+`FsWatch::open` answers `Unsupported` exactly where the platform has no watcher; every other error
+is about that one directory. Callers then poll, or go without.
 
 ## Safety model
 
@@ -129,7 +160,7 @@ converts strict UTF-8 to UTF-16 (`MB_ERR_INVALID_CHARS`). An embedded NUL is `In
 
 ```sh
 pionc test --json packages/fs_ops                 # Pion integration tests
-pionc run packages/fs_ops/e2e/threads             # shared-handle pwrite/pread, flock contention, close race
+pionc run packages/fs_ops/e2e/threads             # shared-handle pwrite/pread, flock contention, close race, batched publish
 cc -std=c11 -O2 -Wall -Wextra -Werror packages/fs_ops/native/pion_fs_ops.c packages/fs_ops/native/pion_fs_ops_test.c -lpthread -o /tmp/t && /tmp/t
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined packages/fs_ops/native/pion_fs_ops.c packages/fs_ops/native/pion_fs_ops_test.c -lpthread -o /tmp/a && /tmp/a
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread packages/fs_ops/native/pion_fs_ops.c packages/fs_ops/native/pion_fs_ops_test.c -lpthread -o /tmp/ts && /tmp/ts

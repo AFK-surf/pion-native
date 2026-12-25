@@ -1,6 +1,7 @@
 #ifndef PION_NATIVE_FS_OPS_H
 #define PION_NATIVE_FS_OPS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -24,11 +25,14 @@ extern "C" {
 //
 // Every path crosses the boundary as `(ptr, len)`: `ptr` must be NUL-terminated at `ptr[len]`
 // and hold no NUL before it (PION_FS_OPS_E_INVALID_INPUT otherwise). Bytes are passed through
-// unchanged on POSIX (non-UTF-8 names work); Windows converts strict UTF-8 to UTF-16.
+// unchanged on POSIX (non-UTF-8 names work); Windows converts strict UTF-8 to UTF-16, makes the path
+// absolute and gives it the `\\?\` (`\\?\UNC\`) prefix, so that paths may be longer than MAX_PATH. A
+// path that has a prefix already is used as it is.
 
 // Negative status codes. Unmapped OS errors are `PION_FS_OPS_E_OS_BASE - errno`
 // (Windows: `PION_FS_OPS_E_OS_BASE - GetLastError()`).
-#define PION_FS_OPS_E_BUSY            (-1)   // lock held elsewhere (EWOULDBLOCK / ERROR_LOCK_VIOLATION)
+#define PION_FS_OPS_E_BUSY            (-1)   // in use elsewhere: a lock (EWOULDBLOCK / ERROR_LOCK_VIOLATION),
+                                              // or a file open without sharing (ERROR_SHARING_VIOLATION)
 #define PION_FS_OPS_E_NOT_FOUND       (-2)   // ENOENT, ENOTDIR on a path component
 #define PION_FS_OPS_E_PERMISSION      (-3)   // EACCES, EPERM, EROFS
 #define PION_FS_OPS_E_IS_DIR          (-4)   // a directory where a file was required
@@ -97,6 +101,9 @@ int32_t pion_fs_ops_hard_link(const char *from, int64_t from_len, const char *to
 int32_t pion_fs_ops_chmod(const char *path, int64_t path_len, int32_t mode);
 // Times are signed fractional Unix milliseconds; `nofollow` changes a link itself.
 int32_t pion_fs_ops_utimes(const char *path, int64_t path_len, double atime_ms, double mtime_ms, int32_t nofollow);
+// The same with signed Unix nanoseconds, which lose nothing on the way (what a filesystem keeps is
+// its own matter: NTFS 100 ns, others coarser).
+int32_t pion_fs_ops_utimes_ns(const char *path, int64_t path_len, int64_t atime_ns, int64_t mtime_ns, int32_t nofollow);
 // Cuts a regular file to `size` in place (same inode); FIFOs and devices are refused.
 int32_t pion_fs_ops_truncate(const char *path, int64_t path_len, int64_t size);
 // `sorted` 1 orders entries by their name bytes, 0 keeps the order the filesystem gives.
@@ -139,10 +146,17 @@ int32_t pion_fs_ops_clone_file(const char *from, int64_t from_len, const char *t
 // ---- Root-confined no-follow operations ----------------------------------------------------
 // `rel` is relative to `root` (`/` or `\` separated, at most 128 components; no empty (`a//b`),
 // `.` or `..` component; no trailing separator except one on the directory operations
-// `rmdir_under`, `ensure_dir_mode_under`, `read_dir_under`, and on `stat_under`). `root` must be a
+// `rmdir_under`, `mkdir_under`, `ensure_dir_mode_under`, `read_dir_under`, `sync_dir_under`, and on
+// `stat_under`). `root` must be a
 // directory, not a link (trailing separators are stripped before it is opened no-follow); no
 // component of `rel` is followed if it is a link (PION_FS_OPS_E_SYMLINK_LOOP). Operations marked
 // (mk) create missing parent directories 0755.
+//
+// `sync_dir` makes the change to the names itself last: once it happened, every directory whose
+// entries changed is fsynced (also the parent of each directory made on the way), with the errors
+// `pion_fs_ops_write_file_atomic` ignores there ignored here too. An error of that fsync is returned
+// though the change has happened. Windows moves with MOVEFILE_WRITE_THROUGH instead. Whoever makes
+// many changes passes 0 and calls `pion_fs_ops_sync_dir_under` once for each directory at the end.
 
 // Reads up to `max_bytes` from `offset` of a regular file; `*out_size` is the file size.
 // flags bit 0: refuse a file with no group/other permission bits (owner-only).
@@ -159,19 +173,47 @@ int32_t pion_fs_ops_create_excl_under(const char *root, int64_t root_len, const 
 // Writes into an existing regular file at `offset`, then fsyncs it with `sync`.
 int32_t pion_fs_ops_write_at_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
                                const uint8_t *data, int64_t len, int64_t offset, int32_t sync);
-// (mk for dst) Moves regular file `src` to `dst` only if `dst` does not exist.
+// (mk for dst) Moves regular file `src` to `dst` only if `dst` does not exist. What the file holds is
+// the caller's to fsync before.
 int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
-                                        const char *dst, int64_t dst_len);
+                                        const char *dst, int64_t dst_len, int32_t sync_dir);
 // (mk for dst) Moves regular file `src` over `dst` (which must be absent or a regular file).
 int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
-                                      const char *dst, int64_t dst_len);
+                                      const char *dst, int64_t dst_len, int32_t sync_dir);
 // (mk) Atomic temp + fsync + rename inside the confined parent; `mode <= 0`: 0600.
 int32_t pion_fs_ops_write_atomic_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
-                                   const uint8_t *data, int64_t len, int32_t mode);
+                                   const uint8_t *data, int64_t len, int32_t mode, int32_t sync_dir);
 int32_t pion_fs_ops_unlink_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len);
 int32_t pion_fs_ops_rmdir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len);
 // (mk) Creates the directory if missing, then fchmods it (no-follow) to `mode & 0777`.
 int32_t pion_fs_ops_ensure_dir_mode_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t mode);
+// Creates the directory `rel`. `recursive` 0: its parent must exist and it must not
+// (PION_FS_OPS_E_ALREADY_EXISTS); 1: (mk), and a directory that is there is success, a link
+// PION_FS_OPS_E_SYMLINK_LOOP. `mode <= 0` means 0755 recursive, 0700 single; the umask applies.
+int32_t pion_fs_ops_mkdir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t mode,
+                            int32_t recursive, int32_t sync_dir);
+// (mk) Creates the symbolic link `rel` (never over an existing entry). `target` is stored as given
+// (Windows: with `\` for `/`) and never looked at, so it may name anything, also outside `root`;
+// following it is what the other `_under` operations refuse. `is_dir` only matters on Windows.
+int32_t pion_fs_ops_symlink_under(const char *root, int64_t root_len, const char *target, int64_t target_len,
+                              const char *rel, int64_t rel_len, int32_t is_dir, int32_t sync_dir);
+// The target of the link `rel`, malloc'd (PION_FS_OPS_E_INVALID_INPUT when it is no link).
+void *pion_fs_ops_readlink_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int64_t *out_len,
+                             int32_t *out_status);
+// Sets the mode (0..=07777, -1 keeps it) and the modification time (signed Unix nanoseconds) of a
+// regular file or directory, keeps its access time, and writes what the system made of them to the 16
+// bytes at `out` (mode, then nanoseconds; Int64 each, no alignment needed), read back through the same
+// descriptor. A filesystem may round the time and drop mode bits, so compare. A link is
+// PION_FS_OPS_E_SYMLINK_LOOP. Only where a file its owner may not open cannot be held otherwise
+// (Apple's systems, Linux without /proc) it goes by name, no-follow, and a name that turns out to mean
+// another file afterwards is PION_FS_OPS_E_SYMLINK_LOOP too. Windows keeps of the mode the owner's write
+// bit, and that for files only. Not flushed, and after an error the mode may have changed already.
+int32_t pion_fs_ops_set_meta_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t mode,
+                               int64_t mtime_ns, uint8_t *out);
+// Flushes the entries of the directory `rel` (empty `rel` or `.`: the root). `full` also flushes the
+// drive's cache, as `pion_fs_ops_file_full_fsync` does. Every error is returned;
+// PION_FS_OPS_E_UNSUPPORTED means the filesystem cannot do it.
+int32_t pion_fs_ops_sync_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len, int32_t full);
 // Lists the directory at `rel` (empty `rel` or `.`: the root), each entry lstat'd on the one
 // directory descriptor (records carry the mode).
 void *pion_fs_ops_read_dir_under(const char *root, int64_t root_len, const char *rel, int64_t rel_len,
@@ -197,7 +239,14 @@ int64_t pion_fs_ops_create_excl_open_under(const char *root, int64_t root_len, c
 int64_t pion_fs_ops_file_pread(int64_t handle, uint8_t *buf, int64_t len, int64_t offset);
 // Writes all `len` bytes at `offset` (read-write handles only).
 int32_t pion_fs_ops_file_pwrite(int64_t handle, const uint8_t *data, int64_t len, int64_t offset);
+// fsync(2) (Windows: FlushFileBuffers, nothing for a read-only handle). On Apple's systems that hands
+// the data to the drive, whose own cache can still lose it with the power.
 int32_t pion_fs_ops_file_fsync(int64_t handle);
+// Flushes the file and the drive's cache: fcntl(F_FULLFSYNC) on Apple's systems, where it takes
+// milliseconds and covers everything the drive was given before (so once for a whole batch, after an
+// fsync of each file), fsync(2) / FlushFileBuffers elsewhere. PION_FS_OPS_E_UNSUPPORTED where the
+// filesystem has no F_FULLFSYNC: nothing weaker is done in its place, that is up to the caller.
+int32_t pion_fs_ops_file_full_fsync(int64_t handle);
 int64_t pion_fs_ops_file_size(int64_t handle);
 // The size the file had when it was opened (no system call).
 int64_t pion_fs_ops_file_size_at_open(int64_t handle);
@@ -273,7 +322,8 @@ int32_t pion_fs_ops_probe_writable(const char *dir, int64_t dir_len);
 
 // Opens a recursive watcher confined to directory `root` (no-follow: a symlink/reparse root is
 // PION_FS_OPS_E_SYMLINK_LOOP, a non-directory PION_FS_OPS_E_NOT_DIR). `since_token` may be NULL
-// with `since_token_len == 0`. Returns a handle (> 0) or a negative status.
+// with `since_token_len == 0`. Returns a handle (> 0) or a negative status. Platforms without a
+// watcher (iOS, BSDs) answer PION_FS_OPS_E_UNSUPPORTED to every valid argument: scan instead.
 int64_t pion_fs_ops_watch_open(const char *root, int64_t root_len,
                                const uint8_t *since_token, int64_t since_token_len);
 // Blocks up to `timeout_ms` (< 0: until event, wake or close; 0: non-blocking check) and returns
@@ -301,9 +351,25 @@ int64_t pion_fs_ops_test_blocks_512(int64_t bytes);
 // The conversions behind pion_fs_ops_unix_time_ns, POSIX and Windows, on every platform.
 int64_t pion_fs_ops_test_unix_ns_from_timespec(int64_t sec, int64_t nsec);
 int64_t pion_fs_ops_test_unix_ns_from_filetime(uint64_t ticks);
+uint64_t pion_fs_ops_test_filetime_from_unix_ns(int64_t ns);
+// What Windows builds make of a GetLastError() code and of a path (UTF-16 code units, `out` has room
+// for n + 6): the status, the long-path form, the length of the volume part, and the length without
+// trailing separators.
+int32_t pion_fs_ops_test_status_of_win(uint32_t code);
+size_t pion_fs_ops_test_verbatim_path(const uint16_t *p, size_t n, uint16_t *out);
+size_t pion_fs_ops_test_root_units(const uint16_t *p, size_t n);
+size_t pion_fs_ops_test_trimmed_units(const uint16_t *p, size_t n);
+// Directory fsyncs asked for, and full flushes done, by this thread (POSIX), and the errno its next
+// one fails with instead (0: none).
+int64_t pion_fs_ops_test_dir_syncs(void);
+int64_t pion_fs_ops_test_full_syncs(void);
+void pion_fs_ops_test_fail_next_sync(int32_t dir_error, int32_t full_error);
 #if !defined(_WIN32)
 // pion_fs_ops_unix_time_ns read from another clock id.
 int64_t pion_fs_ops_test_unix_ns_of_clock(int32_t clock);
+// For this thread's pion_fs_ops_set_meta_under calls: `flags` 1 has the first open refused, 2 has /proc
+// missing; `hook` runs once, between the look at such a file and its change.
+void pion_fs_ops_test_set_meta(int32_t flags, void (*hook)(void));
 #endif
 // Entries this thread's Darwin listings described from bulk attributes without a per-entry
 // lookup (always 0 elsewhere).

@@ -7,7 +7,9 @@
 ///|   3. close race: 4 readers hammer a shared handle while another thread closes it; every
 ///|      `pread` either returns the full block or `BadHandle`, never anything else, and every
 ///|      call after the close is `BadHandle`.
-///| Exits 0 when all three hold.
+///|   4. batches: 4 threads publish files without a directory flush each, flushing the directory
+///|      now and then and once at the end: every file is there and no call failed.
+///| Exits 0 when all four hold.
 ///|
 ///|   pionc run packages/fs_ops/e2e/threads
 
@@ -20,6 +22,7 @@ let LOCKERS : Int = 4
 let LOCK_ITERS : Int = 400
 let READERS : Int = 4
 let READS : Int = 2000
+let BATCH : Int = 32
 
 fn block(k : Int) -> Bytes {
   let b = Bytes::new(BLOCK)
@@ -43,6 +46,15 @@ fn hex(b : Bytes) -> String {
 fn fail(world : World, what : String, e : fs_ops::FsError) -> Int {
   io_eprintln(world, what + ": " + e.message())
   1
+}
+
+fn note(errors : AtomicInt, r : Result[Unit, fs_ops::FsError]) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(_) => {
+      let _ = errors.fetch_add(1)
+    }
+  }
 }
 
 pub fn main(world : World) -> Int {
@@ -229,11 +241,48 @@ pub fn main(world : World) -> Int {
   let race_ok = other.load() == 0 && full.load() + bad_handle.load() == READERS * READS &&
   close_rc.load() == 0 && after == fs_ops::FsError::BadHandle.status().to_int64()
 
+  // 4. Publishing in batches next to directory flushes.
+  let batch_errors = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for w in 0..<WRITERS {
+      spawn(sc, fn() -> Unit {
+        for i in 0..<BATCH {
+          let name = w.to_string() + "-" + i.to_string()
+          note(batch_errors, fs_ops::write_atomic_under_nofollow(root, "stage/" + name, block(i), sync_dir=false))
+          note(batch_errors, fs_ops::publish_noreplace_under_nofollow(root, "stage/" + name, "store/" + name, sync_dir=false))
+          if i % 8 == 0 {
+            note(batch_errors, fs_ops::sync_dir_under_nofollow(root, "store"))
+          }
+        }
+      })
+    }
+  })
+  note(batch_errors, fs_ops::sync_dir_under_nofollow(root, "store"))
+  note(batch_errors, fs_ops::sync_dir_under_nofollow(root, "stage"))
+  let count = fn(rel : String) -> Int {
+    match fs_ops::read_dir_under_nofollow(root, rel) {
+      Ok(es) => es.length()
+      Err(_) => -1
+    }
+  }
+  let published = count("store")
+  let left = count("stage")
+  io_println(
+    world,
+    "batched publish: published=" +
+    published.to_string() +
+    " left=" +
+    left.to_string() +
+    " errors=" +
+    batch_errors.load().to_string(),
+  )
+  let batch_ok = published == WRITERS * BATCH && left == 0 && batch_errors.load() == 0
+
   match fs_ops::remove(root, recursive=true) {
     Ok(_) => ()
     Err(e) => return fail(world, "cleanup", e)
   }
-  if io_ok && lock_ok && race_ok {
+  if io_ok && lock_ok && race_ok && batch_ok {
     0
   } else {
     1

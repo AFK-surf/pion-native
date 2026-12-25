@@ -1041,3 +1041,103 @@ test "unix_time_ms lies between two readings of unix_time_ns" {
   // Room for a clock step while the test runs.
   expect(ms >= before - 2000L && ms <= after + 2000L, "whole milliseconds of the same clock")
 }
+
+test "moves and atomic writes with and without the directory flush" {
+  let root = tmp_dir()
+  ok_or_panic(write_atomic_under_nofollow(root, "in/a", b("one")), "durable write")
+  ok_or_panic(write_atomic_under_nofollow(root, "in/b", b("two"), sync_dir=false), "write")
+  ok_or_panic(publish_noreplace_under_nofollow(root, "in/a", "out/x/a"), "durable publish")
+  ok_or_panic(publish_noreplace_under_nofollow(root, "in/b", "out/x/b", sync_dir=false), "publish")
+  expect_err(publish_noreplace_under_nofollow(root, "out/x/a", "out/x/b"), FsError::AlreadyExists, "taken")
+  ok_or_panic(publish_replace_under_nofollow(root, "out/x/a", "out/x/b"), "durable replace")
+  expect(read_text(root + "/out/x/b") == "one", "replaced")
+  // The flush at the end of a batch.
+  for rel in ["", ".", "in", "out/x", "out/x/"] {
+    ok_or_panic(sync_dir_under_nofollow(root, rel), "sync '" + rel + "'")
+  }
+  expect_err(sync_dir_under_nofollow(root, "out/x/b"), FsError::NotDirectory, "sync a file")
+  expect_err(sync_dir_under_nofollow(root, "none"), FsError::NotFound, "sync nothing")
+  expect_err(sync_dir_under_nofollow(root, "../x"), FsError::InvalidInput, "sync outside")
+  cleanup(root)
+}
+
+test "full_fsync reaches the drive or says that it cannot" {
+  let root = tmp_dir()
+  let f = ok_or_panic(create_excl_open_under_nofollow(root, "f"), "create")
+  ok_or_panic(f.pwrite(b("data"), 0L), "write")
+  // (a temporary directory on a share may refuse it; nothing else is an answer)
+  match f.full_fsync() {
+    Ok(_) => ok_or_panic(sync_dir_under_nofollow(root, "", full=true), "full directory flush")
+    Err(e) => expect(e == FsError::Unsupported, "full_fsync: " + e.message())
+  }
+  ok_or_panic(f.close(), "close")
+  expect_err(f.full_fsync(), FsError::BadHandle, "closed")
+  cleanup(root)
+}
+
+test "mode and nanosecond time are read back as kept" {
+  let root = tmp_dir()
+  ok_or_panic(write_atomic_under_nofollow(root, "d/f", b("x")), "write")
+  // Whole nanoseconds that a Double of milliseconds cannot hold.
+  let exact = 1798208146463016789L
+  for t in [exact, 1700000000000000001L, 0L, -1L, -1500000001L] {
+    let m = ok_or_panic(set_meta_under_nofollow(root, "d/f", 416, t), "set")
+    // NTFS keeps 100 ns.
+    expect(m.mtime_ns <= t && t - m.mtime_ns < 100L, "time kept")
+    if is_macos() || is_linux() {
+      expect(m == FileMeta::{ mode: 416, mtime_ns: t }, "every digit")
+    }
+    expect(ok_or_panic(stat_ex_under(root, "d/f"), "stat").mtime_ns() == m.mtime_ns, "what it says is there")
+  }
+  let kept = ok_or_panic(set_meta_under_nofollow(root, "d/f", -1, 5000000000L), "keep the mode")
+  expect(kept.mtime_ns == 5000000000L, "time")
+  if !is_windows() {
+    expect(kept.mode == 416, "mode kept")
+  }
+  expect(ok_or_panic(set_meta_under_nofollow(root, "d", -1, 7000000000L), "directory").mtime_ns == 7000000000L, "directory")
+  expect_err(set_meta_under_nofollow(root, "none", 420, 0L), FsError::NotFound, "missing")
+  expect_err(set_meta_under_nofollow(root, "../f", 420, 0L), FsError::InvalidInput, "outside")
+  expect_err(set_meta_under_nofollow(root, "d/f", 4096, 0L), FsError::InvalidInput, "mode")
+  ok_or_panic(utimes_ns(root + "/d/f", 1600000000123456700L, 1600000000987654300L), "utimes_ns")
+  expect(ok_or_panic(stat_ex(root + "/d/f"), "stat").mtime_ns() == 1600000000987654300L, "utimes_ns")
+  cleanup(root)
+}
+
+test "links and directories under a root never lead out of it" {
+  let root = tmp_dir()
+  let outside = tmp_dir()
+  expect_err(mkdir_under_nofollow(root, "a/b"), FsError::NotFound, "no parent")
+  ok_or_panic(mkdir_under_nofollow(root, "a"), "mkdir")
+  expect_err(mkdir_under_nofollow(root, "a"), FsError::AlreadyExists, "again")
+  ok_or_panic(mkdir_p_under_nofollow(root, "a/b/c", mode=448), "mkdir -p")
+  ok_or_panic(mkdir_p_under_nofollow(root, "a/b/c", sync_dir=false), "mkdir -p again")
+  expect(kind_of(root + "/a/b/c") == FileKind::Dir, "made")
+  for bad in ["../n", "/n", "a/../n", "a//n", ""] {
+    expect_err(mkdir_p_under_nofollow(root, bad), FsError::InvalidInput, "mkdir '" + bad + "'")
+    expect_err(symlink_under_nofollow(root, "t", bad), FsError::InvalidInput, "symlink '" + bad + "'")
+    expect_err(readlink_under_nofollow(root, bad), FsError::InvalidInput, "readlink '" + bad + "'")
+  }
+  // Windows makes links only for those it lets.
+  if !is_windows() {
+    for target in ["f", "../../../escape", "/etc/passwd", outside] {
+      ok_or_panic(symlink_under_nofollow(root, target, "links/l"), "symlink")
+      expect(ok_or_panic(readlink_under_nofollow(root, "links/l"), "readlink") == target, "target as given")
+      expect_err(symlink_under_nofollow(root, "x", "links/l"), FsError::AlreadyExists, "taken")
+      ok_or_panic(unlink_under_nofollow(root, "links/l"), "unlink")
+    }
+    ok_or_panic(symlink_under_nofollow(root, outside, "way", is_dir=true), "a way out")
+    expect_err(mkdir_under_nofollow(root, "way/n"), FsError::SymlinkLoop, "mkdir")
+    expect_err(mkdir_p_under_nofollow(root, "way/n/m"), FsError::SymlinkLoop, "mkdir -p")
+    expect_err(mkdir_p_under_nofollow(root, "way"), FsError::SymlinkLoop, "mkdir -p on the link")
+    expect_err(symlink_under_nofollow(root, "t", "way/n"), FsError::SymlinkLoop, "symlink")
+    expect_err(readlink_under_nofollow(root, "way/n"), FsError::SymlinkLoop, "readlink")
+    expect_err(set_meta_under_nofollow(root, "way", 511, 0L), FsError::SymlinkLoop, "set_meta")
+    expect_err(sync_dir_under_nofollow(root, "way"), FsError::SymlinkLoop, "sync_dir")
+    expect_err(write_atomic_under_nofollow(root, "way/n", b("x")), FsError::SymlinkLoop, "write")
+    expect_err(mkdir_under_nofollow(root + "/way", "n"), FsError::SymlinkLoop, "linked root")
+    expect(ok_or_panic(read_dir(outside), "list").length() == 0, "nothing got out")
+  }
+  expect_err(readlink_under_nofollow(root, "a"), FsError::InvalidInput, "no link")
+  cleanup(root)
+  cleanup(outside)
+}

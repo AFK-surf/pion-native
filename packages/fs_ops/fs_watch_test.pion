@@ -257,3 +257,23 @@ test "watch since_token mismatch reports overflow and macOS token resumes" {
 
   cleanup(root)
 }
+
+test "Unsupported tells a platform without a watcher from a watch that failed" {
+  // What `watch_open` answers there (iOS, BSDs), as `FsWatch::open` decodes it.
+  match FsError::from_status(-8) {
+    Some(FsError::Unsupported) => ()
+    _ => panic("status -8 is Unsupported")
+  }
+  let dir = tmp_dir()
+  match FsWatch::open(dir) {
+    Ok(w) => {
+      expect(is_macos() || is_linux() || is_windows(), "a watcher")
+      w.close()
+    }
+    Err(e) => {
+      expect(e == FsError::Unsupported, "open: " + e.message())
+      expect(!(is_macos() || is_linux() || is_windows()), "these have a watcher")
+    }
+  }
+  cleanup(dir)
+}

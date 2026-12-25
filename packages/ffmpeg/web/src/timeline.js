@@ -5,6 +5,17 @@ import { fadedTo, frameStartUs } from './edit.js';
 
 const sped = (us, speed) => Math.round((us * 1e6) / Math.round(speed * 1e6));
 
+/** `(part, us)`: the frame of the edited video that a picture of the part with that index begins in, at `us` of its file. */
+export function framesOf(parts, { fpsNum, fpsDen }) {
+  let atUs = 0;
+  const begins = parts.map(({ startUs, endUs, speed }) => {
+    const at = atUs;
+    atUs += sped(endUs - startUs, speed);
+    return at;
+  });
+  return (part, us) => Math.round(((begins[part] + sped(us - parts[part].startUs, parts[part].speed)) * fpsNum) / (1e6 * fpsDen));
+}
+
 /**
  * Takes the pictures of each of `parts` in the order they are shown, which are its own from then on, and says which one
  * is on screen in which frame. `fromNumber` is the first frame, where the first part begins.

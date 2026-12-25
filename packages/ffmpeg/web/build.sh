@@ -90,7 +90,7 @@ pcm_s16le pcm_s16be pcm_s24le pcm_s24be pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_
 # The second line is for MPEG program streams, which do not name the codec of their picture: FFmpeg asks these.
 DEMUXERS="mov matroska avi mpegts mpegps flv asf ogg wav mp3 aac flac amr \
 mpegvideo m4v h264 hevc"
-FILTERS="scale format setsar lutyuv setpts fps transpose hflip vflip crop rotate aresample asetrate aformat atempo asetpts volume fade afade"
+FILTERS="scale format setsar lutyuv setpts fps transpose hflip vflip crop pad rotate aresample asetrate aformat atempo asetpts volume fade afade"
 PARSERS="h264 hevc vp8 vp9 av1 mpeg4video mpegvideo h263 vc1 mjpeg dnxhd aac aac_latm mpegaudio ac3 flac vorbis opus"
 
 list() { # list <kind> <names>

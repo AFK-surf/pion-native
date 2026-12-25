@@ -3,9 +3,9 @@
 
 import { cardFor, Painter } from './card.js';
 import { STEP } from './ffmpeg.js';
-import { browserError, Decoder, decoderFor } from './codecs.js';
-import { colourFilter, complete, editedSize, fadedTo, fading, fitInside, outputRate, shapeFilters, shownAt, uprightSize, videoFilters } from './edit.js';
-import { Bell, breathe, packed, pictureOf, push } from './transcode.js';
+import { browserError, Decoder } from './codecs.js';
+import { colourFilter, fadedTo, fading, fitInside, outputRate, shapeFilters, uprightSize, videoFilters } from './edit.js';
+import { Bell, breathe, inputsOf, packed, pictureOf, push } from './transcode.js';
 
 const CONTINUE_MAX_US = 1_000_000; // forward scrub within this window continues decoding instead of restarting from the keyframe
 
@@ -16,27 +16,29 @@ export class Preview {
   scratch = {}; // the canvas by which pictures without a format are read
   cursor = null; // continuous decoder state for `painter`: `{ bestTs, queued, eof, failure, bell }`
 
-  static async open(ff, blob, info, config, prefer = {}) {
-    return new Preview().start(ff, blob, info, config, prefer);
+  /** `source` is that of one file, as in `inputsOf`; `joined`: its pictures are to look as they do among others. */
+  static async open(ff, source, { joined = false, prefer = {} } = {}) {
+    return new Preview().start(ff, source, joined, prefer);
   }
 
-  async start(ff, blob, info, config, prefer) {
-    const stream = info.streams[info.video];
-    const decoder = prefer.decode === 'ffmpeg' ? null : await decoderFor(stream, config);
+  async start(ff, source, joined, prefer) {
+    const { info } = source;
+    const { inputs: [input], stream: like } = await inputsOf([source], { canvas: joined ? {} : null }, prefer);
+    const { stream, decoder } = input;
     const { width, height } = fitInside(uprightSize(stream));
     const work = {
-      parts: [{ startUs: 0, endUs: 1, speed: 1 }], video: true, audio: false, decodeOutside: decoder !== null, encodeOutside: true,
+      parts: [{ startUs: 0, endUs: 1, speed: 1 }], joined, video: true, audio: false, encodeOutside: true,
       width, height, ...outputRate(stream), videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
     };
-    const job = ff.openJob(blob, null, work);
-    const openColours = () => ff.openJob(blob, null, { ...work, decodeOutside: true });
-    const withoutBrowser = () => this.start(ff, blob, info, config, { ...prefer, decode: 'ffmpeg' });
+    const job = ff.openJob([{ blob: source.blob, decodeOutside: decoder !== null, sound: false }], null, work);
+    const openColours = () => ff.openJob([{ blob: source.blob, decodeOutside: true, sound: false }], null, work);
+    const withoutBrowser = () => this.start(ff, source, joined, { ...prefer, decode: 'ffmpeg' });
     const card = decoder === null || prefer.draw === 'ffmpeg' ? null : cardFor(stream, prefer);
-    const painter = card && new Painter(card, stream);
-    return Object.assign(this, { ff, job, stream, info, decoder, painter, dec: null, openColours, withoutBrowser });
+    const painter = card && new Painter(card);
+    return Object.assign(this, { ff, job, stream, like, info, decoder, painter, dec: null, openColours, withoutBrowser });
   }
 
-  /** The picture `atUs` into the edited video, no larger than the box, as an ImageBitmap. */
+  /** One picture, as an ImageBitmap: `edit` is complete, `size` that of the picture, and `shown` as `shownAt` gives it. */
   async picture(what) {
     const before = this.turn;
     let done;
@@ -54,11 +56,10 @@ export class Preview {
   }
 
   async make(what) {
-    const { atUs, edit, maxWidth, maxHeight, near = false, signal } = what;
-    const { ff, job, stream, painter } = this;
-    const all = complete(edit, this.info.durationUs);
-    const size = { ...fitInside(editedSize(stream, all), maxWidth, maxHeight), ...outputRate(stream) };
-    const { number, part, us } = shownAt(all, size, atUs);
+    const { edit: all, size, shown: { number, part, us }, near = false, signal } = what;
+    const { ff, job, stream, like } = this;
+    const painter = this.painter;
+    if (!painter) this.resetCursor();
     if (painter) {
       const draw = async () => {
         while (painter.card.isBusy) await painter.card.ready(); // others may have waited for it too
@@ -114,7 +115,7 @@ export class Preview {
     const f = job.pull();
     if (!f) return null;
     this.kept = { key, matrix: f.matrix, bytes: packed(ff.heap, f, size) };
-    return plain ? toBitmap(ff, f, size, stream) : this.colour(colours, videoFilters(all, size, { still: number }), size);
+    return plain ? toBitmap(ff, f, size, like) : this.colour(colours, videoFilters(all, size, { still: number }), size);
   }
 
   /** What `draw` gives; what the graphics card cannot do is left to FFmpeg from then on. */
@@ -248,7 +249,7 @@ export class Preview {
       check();
       if (best === null && cursor.bestTs === -Infinity) throw browserError('decode', new Error('no picture'));
       if (best !== null) {
-        painter.load(best);
+        painter.load(best, this.stream);
         cursor.bestTs = best.timestamp;
       }
       if (flushedEarly) this.resetCursor();
@@ -261,7 +262,7 @@ export class Preview {
 
   /** The second step: the kept picture with its colours, and as light as it is where the video fades. */
   async colour(colours, filters, size) {
-    const { ff, stream, kept } = this;
+    const { ff, like, kept } = this;
     const job = (this.colours ??= this.openColours());
     job.restart([{ startUs: 0, endUs: 1, speed: 1, videoFilters: colours ?? '' }], filters);
     let at = 0;
@@ -272,7 +273,7 @@ export class Preview {
     job.push(0, 1, kept.matrix, false, 2, 2);
     job.pushEnd();
     const f = job.pull();
-    return f ? toBitmap(ff, f, size, stream) : null;
+    return f ? toBitmap(ff, f, size, like) : null;
   }
 
   async decodeInside(signal) {

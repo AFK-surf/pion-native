@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { decoderFor } from '../src/codecs.js';
-import { colourTables, complete, jobParts, LOOKS, placeOf, shapeFilters, uprightSize } from '../src/edit.js';
+import { canvasOf, colourTables, complete, editedSize, jobParts, LOOKS, placeOf, shapeFilters, uprightSize } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
@@ -55,6 +55,57 @@ test('a picture at an angle that is no quarter turn is left as it lies by the ca
   };
   for (const angle of [30, 135, 210, 300, 359]) assert.deepEqual(laid(angle), laid(0), `${angle}`);
   for (const angle of [90, 180, 270]) for (const i of [1, 2]) assert.notDeepEqual(laid(angle)[i], laid(0)[i], `${angle}`);
+});
+
+test('joined files need a number that there is, and a canvas that can be', () => {
+  const files = { 1: 2 * S, 7: 5 * S };
+  const canvas = { width: 640, height: 360, fps: 30 };
+  const part = { file: 7, startUs: 0, endUs: S };
+  const bad = [
+    { parts: [{ startUs: 0, endUs: S }] }, { parts: [{ ...part, file: 2 }] }, { parts: [{ ...part, file: '7' }] }, { parts: [{ ...part, file: 1, startUs: 3 * S, endUs: 4 * S }] },
+    { parts: [{ ...part, fit: 'stretch' }] }, { fit: 'whole' },
+    ...[{ width: 0 }, { width: 640.5 }, { height: NaN }, { height: '360' }, { width: 1e6 }, { fps: 0 }, { fps: 500 }, { fps: NaN }].map((o) => ({ canvas: { ...canvas, ...o } })),
+  ];
+  for (const edit of bad) assert.throws(() => complete(edit, files), { name: 'RangeError', message: /^edit\..* is not possible$/ }, JSON.stringify(edit));
+  assert.throws(() => complete({ parts: [part] }, S), /parts\[0\]\.file/); // where nothing is joined
+  assert.deepEqual(complete({}, files).parts.map(({ file, startUs, endUs }) => [file, startUs, endUs]), [[1, 0, 2 * S], [7, 0, 5 * S]]);
+  assert.equal(complete({ parts: [{ ...part, endUs: 9 * S }] }, files).parts[0].endUs, 5 * S); // each has its own length
+  assert.equal(complete({ parts: [{ startUs: 0, endUs: S }] }, { 7: S }).parts[0].file, 7);
+  const rate = (fps) => { const { fpsNum, fpsDen } = canvasOf(complete({ canvas: { ...canvas, fps } }, files)); return [fpsNum, fpsDen]; };
+  assert.deepEqual([30, 29.97, 30000 / 1001, 23.976, 25, 12.5].map(rate), [[30, 1], [30000, 1001], [30000, 1001], [24000, 1001], [25, 1], [12500, 1000]]);
+});
+
+test('a picture of another shape is cut to that of the result, or shown whole between bars, by the card as by the filters', () => {
+  const canvas = { width: 640, height: 360, fps: 30 };
+  const size = { width: 640, height: 360 };
+  const stream = { width: 360, height: 640, sarNum: 1, sarDen: 1, rotation: 0 };
+  /** Where the corners and the middle of the result lie in the picture, in its pixels. */
+  const laid = (edit, part, of = stream) => {
+    const all = complete({ canvas, ...edit, parts: [{ startUs: 0, endUs: S, ...part }] }, S);
+    const { ax, bx, cx, ay, by, cy } = placeOf(of, all, all.parts[0], size, of);
+    return [[0, 0], [1, 1], [0.5, 0.5]].map(([x, y]) => [Math.round((ax * x + bx * y + cx) * of.width), Math.round((ay * x + by * y + cy) * of.height)]);
+  };
+  const filters = (edit, part, of = stream) => {
+    const all = complete({ canvas, ...edit, parts: [{ startUs: 0, endUs: S, ...part }] }, S);
+    return shapeFilters(of, all, all.parts[0], size).split(',').filter((f) => /^(crop|scale|pad|lutyuv)/.test(f)).map((f) => f.replace(/:flags.*/, ''));
+  };
+  // 360 x 640 becomes 202 x 360 (even), 218 or 220 from the left; on that side the result goes on beyond the picture.
+  assert.deepEqual(filters({}, { fit: 'whole' }), ['scale=202:360', 'pad=640:360:218:0:black']);
+  const [first, last] = laid({}, { fit: 'whole' });
+  assert.deepEqual([first, last], [[Math.round((-218 * 360) / 202), 0], [Math.round((422 * 360) / 202), 640]]);
+  assert.deepEqual(laid({}, { fit: 'fill' }), [[0, 218], [360, 420], [180, 319]]);
+  // A picture of the same shape is the same either way, and so is what a zoom shows once it is inside of the bars.
+  const alike = { ...stream, width: 1280, height: 720 };
+  assert.deepEqual(filters({}, { fit: 'whole' }, alike), filters({}, { fit: 'fill' }, alike));
+  assert.ok(!filters({}, { fit: 'whole', zoom: 4 }).some((f) => f.startsWith('pad')));
+  // Far to the side there is nothing but the bar.
+  const beside = { fit: 'whole', zoom: 4, center: { x: 0, y: 0.5 } };
+  assert.ok(filters({}, beside).includes('lutyuv=y=16:u=128:v=128'));
+  assert.ok(laid({}, beside).every(([x, y]) => x < 0 && y < 0));
+  // Turned by a quarter the frame is turned with what is in it.
+  const turned = complete({ canvas, rotate: 1, parts: [{ startUs: 0, endUs: S, fit: 'whole' }] }, S);
+  assert.deepEqual(editedSize(canvasOf(turned, stream), turned), { width: 360, height: 640 });
+  assert.match(shapeFilters(stream, turned, turned.parts[0], { width: 360, height: 640 }), /^transpose=clock,scale=360:202:.*,pad=360:640:0:218:black$/);
 });
 
 test('the sound of parts is only ramped where it jumps', () => {

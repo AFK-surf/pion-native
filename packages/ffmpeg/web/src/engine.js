@@ -7,23 +7,25 @@
 //   const bitmap = await media.frame(1.5e6, { edit, maxWidth: 1280 });
 //   media.play(edit, { fromUs: 1e6, onPicture });
 //   const { file } = await media.export(edit, { shortSide: 720, onProgress: (p) => ..., signal });
+//   const reel = engine.join({ 1: media, 2: another }); // does the same with several files, see `Engine.join`
 //
 // All times are microseconds. An edit is plain data; `NO_CHANGE` in edit.js lists what it may hold.
 
 import {
-  AUDIO_BIT_RATE, complete, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, lengthUs, outputRate, SOUND_RATE, uprightSize, videoBitRate,
+  AUDIO_BIT_RATE, canvasOf, complete, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, lengthUs, outputRate, SOUND_RATE, uprightSize, videoBitRate,
 } from './edit.js';
 import { MEMORY_LIMIT, reserve } from './files.js';
 import { Playback } from './playback.js';
 
 /** `reason`: cancelled, closed, busy, not-a-video, no-decoder, no-picture, no-sound, bad-edit, no-space, file-gone, out-of-memory or failed. */
 export class EngineError extends Error {
-  constructor({ reason, code, message, outside }) {
+  constructor({ reason, code, message, outside, file }) {
     super(message);
     this.name = 'EngineError';
     this.reason = reason;
     this.code = code; // FFmpeg's, where it was FFmpeg
     this.outside = outside; // 'decode', 'encode' or 'draw', where it was the browser
+    if (file !== undefined) this.file = file; // of joined ones, the number of the one that it is about
   }
 }
 
@@ -126,6 +128,17 @@ export class Engine {
     return new Media(this, ++this.last, blob, info, decodable, config);
   }
 
+  /**
+   * Several open files as one: `{ 1: media, 2: another }`. What it gives is used like one of them, only that each part of an
+   * edit says by its `file` which number it is from, and that `edit.canvas`, `{ width, height, fps }`, is what the size and
+   * the frame rate of the result go by; without, that is the file of the first part. The files need not be alike: the
+   * result is BT.709 with 48 kHz stereo sound, silent where a file has none. `add(3, media)` adds one more.
+   */
+  join(files) {
+    if (this.closed) throw closed('engine');
+    return new Reel(this, ++this.last, files);
+  }
+
   /** Ends everything that runs. */
   close() {
     this.closed = true;
@@ -134,6 +147,10 @@ export class Engine {
     this.sound = undefined;
     for (const remote of [this.screen, this.player, this.exporter]) remote.stop({ reason: 'cancelled', message: 'The engine is closed.' });
   }
+}
+
+function checkCopy(copy) {
+  if (copy !== 'auto' && copy !== 'never') throw new EngineError({ reason: 'bad-edit', message: 'copy' });
 }
 
 class Media {
@@ -165,7 +182,27 @@ class Media {
 
   get file() {
     const { id, blob, info, config } = this;
-    return { media: id, blob, info, config, prefer: this.engine.prefer };
+    return { media: id, blob, info, config, sound: this.audio?.decodable ?? false, prefer: this.engine.prefer };
+  }
+
+  /** `edit` as the workers get it. */
+  given(edit) {
+    return edit;
+  }
+
+  /** `edit` with everything it leaves out. */
+  completed(edit) {
+    return checked(() => complete(this.given(edit), this.durationUs));
+  }
+
+  /** Whether there is sound in what `all`, a complete edit, takes. */
+  hasSound() {
+    return this.audio?.decodable ?? false;
+  }
+
+  /** Whether it needs `media` to be open. */
+  uses(media) {
+    return media === this;
   }
 
   check(needsPicture = false) {
@@ -176,7 +213,7 @@ class Media {
 
   /** How long the edited video is. */
   lengthUs(edit = {}) {
-    return checked(() => lengthUs(complete(edit, this.durationUs)));
+    return lengthUs(this.completed(edit));
   }
 
   /**
@@ -188,7 +225,7 @@ class Media {
     this.asked?.abort();
     const { signal } = (this.asked = new AbortController());
     try {
-      return await this.ask('frame', { atUs, edit, maxWidth, maxHeight }, { signal });
+      return await this.ask('frame', { atUs, edit: this.given(edit), maxWidth, maxHeight }, { signal });
     } catch (error) {
       if (signal.aborted) return null;
       throw error;
@@ -201,7 +238,7 @@ class Media {
    */
   async thumbnails(times, onPicture, { edit = {}, maxWidth = 320, maxHeight = 120, signal } = {}) {
     this.check(true);
-    return this.ask('thumbnails', { times, edit, maxWidth, maxHeight }, { onProgress: onPicture, signal });
+    return this.ask('thumbnails', { times, edit: this.given(edit), maxWidth, maxHeight }, { onProgress: onPicture, signal });
   }
 
   /** The shape of the sound: the loudest of each of `count` equal stretches of the file, 0..1, as a Float32Array. */
@@ -214,15 +251,17 @@ class Media {
   /**
    * What an export would give, before it is started. `copy` says whether the pictures can go into it as they are:
    * `{ possible: true, bytes }`, with about the size it then has, or `{ possible: false, because }`; for `cut` also
-   * `at: { part, edge, us, nearest: [before, after] }`, the first cut that needs new pictures.
+   * `at: { part, edge, us, nearest: [before, after] }`, the first cut that needs new pictures. With `copy: 'never'`, for an
+   * export that gets the same, the file is not read for that.
    */
-  async plan(edit = {}, { shortSide = 0, videoBitRate: bitRate } = {}) {
+  async plan(edit = {}, { shortSide = 0, videoBitRate: bitRate, copy = 'auto' } = {}) {
+    checkCopy(copy);
     const size = this.size(edit, shortSide, bitRate);
     const length = this.lengthUs(edit);
-    const how = await this.ask('plan', { edit, size });
+    const how = await this.ask('plan', { edit: this.given(edit), size, copy });
     if (how.copy.possible) how.copy.bytes ??= Math.round((this.blob.size * length) / this.durationUs);
     const video = this.stream ? videoBitRate(size, how.encodedBy === 'browser') : 0;
-    const bytes = Math.round(((video + (this.audio?.decodable ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
+    const bytes = Math.round(((video + (this.hasSound(this.completed(edit)) ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
     const { usage = 0, quota = 0 } = (await navigator.storage?.estimate?.().catch(() => null)) ?? {};
     const { width, height, fpsNum, fpsDen } = size;
     return { width, height, fpsNum, fpsDen, lengthUs: length, bytes, ...how, roomBytes: Math.max(MEMORY_LIMIT, quota - usage) };
@@ -236,11 +275,11 @@ class Media {
   play(edit = {}, { fromUs = 0, maxWidth = 1280, maxHeight = 1280, onPicture, onState } = {}) {
     this.check();
     const { engine } = this;
-    const all = checked(() => complete(edit, this.durationUs));
+    const all = this.completed(edit);
     const full = this.size(edit, 0);
     const size = { ...full, ...fitInside(full, maxWidth, maxHeight) };
     const length = lengthUs(all);
-    const hasSound = this.audio?.decodable ?? false;
+    const hasSound = this.hasSound(all);
     const last = Math.max(0, framesUntil(size, length) - 1);
     const numberAt = (us) => Math.min(last, frameNumberAt(size, us));
     const align = (us) => frameStartUs(size, numberAt(us));
@@ -255,7 +294,7 @@ class Media {
         const prefer = { ...engine.prefer };
         if (without.includes('decode')) prefer.decode = 'ffmpeg';
         if (this.noCard) prefer.draw = 'ffmpeg';
-        return engine.player.call('play', { playback, file: this.file, edit, size, hasSound, fromNumber: numberAt(fromUs), prefer }, how);
+        return engine.player.call('play', { playback, file: this.file, edit: this.given(edit), size, hasSound, fromNumber: numberAt(fromUs), prefer }, how);
       },
       tellPlayhead: (us, moving) => engine.player.tell('playhead', { playback, us, moving }),
     });
@@ -266,10 +305,11 @@ class Media {
   size(edit, shortSide, bitRate) {
     if (bitRate !== undefined && !(typeof bitRate === 'number' && bitRate >= 1e3 && bitRate <= 1e9)) throw new EngineError({ reason: 'bad-edit', message: 'videoBitRate' });
     if (!this.stream) return { width: 0, height: 0, fpsNum: 30, fpsDen: 1 };
-    const all = checked(() => complete(edit, this.durationUs));
+    const all = this.completed(edit);
+    const stream = canvasOf(all, this.stream);
     // A codec that FFmpeg does not know leaves no size either.
-    if (!(this.stream.width > 0 && this.stream.height > 0)) throw new EngineError({ reason: 'no-decoder', message: 'The size of the picture is not known.' });
-    return { ...fitShortSide(editedSize(this.stream, all), shortSide), ...outputRate(this.stream), ...(bitRate === undefined ? {} : { bitRate }) };
+    if (!(stream.width > 0 && stream.height > 0)) throw new EngineError({ reason: 'no-decoder', message: 'The size of the picture is not known.' });
+    return { ...fitShortSide(editedSize(stream, all), shortSide), ...outputRate(stream), ...(bitRate === undefined ? {} : { bitRate }) };
   }
 
   /**
@@ -284,7 +324,7 @@ class Media {
    */
   async export(edit = {}, { shortSide = 0, videoBitRate, copy = 'auto', handle, onProgress, signal, sink } = {}) {
     this.check();
-    if (copy !== 'auto' && copy !== 'never') throw new EngineError({ reason: 'bad-edit', message: 'copy' });
+    checkCopy(copy);
     const size = this.size(edit, shortSide, videoBitRate);
     const { engine } = this;
     if (engine.exporting) throw new EngineError({ reason: 'busy', message: 'Another export is not done yet.' });
@@ -303,7 +343,7 @@ class Media {
     try {
       if (engine.closed) throw closed('engine'); // meanwhile, and nothing would end what begins now
       result = await engine.exporter.call('export', {
-        file: this.file, edit, size, copy, sound: this.audio?.decodable ?? false, handle, name: place?.name, sink,
+        file: this.file, edit: this.given(edit), size, copy, sound: this.hasSound(this.completed(edit)), handle, name: place?.name, sink,
       }, { onProgress, signal, settle: true });
     } catch (error) {
       await place?.letGo();
@@ -322,9 +362,74 @@ class Media {
   /** Ends what is made of the file, but not an export. */
   close() {
     this.asked?.abort();
-    if (this.engine.playing?.media === this) this.engine.playing.stop();
+    if (this.engine.playing?.media.uses(this)) this.engine.playing.stop();
     const { screen } = this.engine;
     this.closing ??= screen.worker === undefined ? Promise.resolve() : screen.call('close', { media: this.id });
     return this.closing;
   }
 }
+
+/** What `Engine.join` gives. */
+class Reel extends Media {
+  constructor(engine, id, files) {
+    super(engine, id, null, NOTHING, {}, null);
+    this.files = new Map(); // number -> media
+    this.durationUs = {}; // of each
+    for (const [number, media] of Object.entries(files)) this.add(Number(number), media);
+    if (this.files.size === 0) throw new EngineError({ reason: 'bad-edit', message: 'There is nothing to join.' });
+  }
+
+  /** Adds an open file under a number that is not taken. */
+  add(number, media) {
+    this.check();
+    const bad = (reason, message) => new EngineError({ reason, message: `file ${number}: ${message}`, file: number });
+    if (!Number.isInteger(number) || number < 0 || this.files.has(number)) throw bad('bad-edit', 'not a number for another file');
+    if (!(media instanceof Media) || media.files !== undefined || media.engine !== this.engine) throw bad('bad-edit', 'not a file that this engine opened');
+    if (media.closing !== null) throw bad('closed', 'The file is closed.');
+    if (!media.stream) throw bad('no-picture', 'The file has no picture.');
+    this.files.set(number, media);
+    this.durationUs[number] = media.durationUs;
+    this.stream ??= media.stream;
+  }
+
+  get file() {
+    return { files: [...this.files].map(([number, media]) => ({ number, ...media.file })), prefer: this.engine.prefer };
+  }
+
+  given(edit) {
+    if ((edit.canvas ?? null) !== null) return edit;
+    const [{ file }] = checked(() => complete(edit, this.durationUs)).parts;
+    const { stream } = this.files.get(file);
+    const { fpsNum, fpsDen } = outputRate(stream);
+    return { ...edit, canvas: { ...fitShortSide(uprightSize(stream), 0), fps: fpsNum / fpsDen } };
+  }
+
+  hasSound({ parts }) {
+    return parts.some(({ file }) => this.files.get(file).hasSound());
+  }
+
+  uses(media) {
+    return media === this || [...this.files.values()].includes(media);
+  }
+
+  check(needsPicture) {
+    super.check(needsPicture);
+    for (const [number, media] of this.files ?? []) {
+      if (media.closing !== null) throw new EngineError({ reason: 'closed', message: `file ${number}: The file is closed.`, file: number });
+    }
+  }
+
+  peaks() {
+    throw new EngineError({ reason: 'failed', message: 'Ask each file for its own.' });
+  }
+
+  /** Ends what is made of the files together; they stay open. */
+  close() {
+    this.asked?.abort();
+    if (this.engine.playing?.media === this) this.engine.playing.stop();
+    this.closing ??= Promise.resolve();
+    return this.closing;
+  }
+}
+
+const NOTHING = { streams: [], video: null, audio: null, durationUs: 0, format: '', bitRate: 1 };

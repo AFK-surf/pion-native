@@ -1495,6 +1495,20 @@ test('an export whose pictures the graphics card lost at its very end is made ag
   assert.deepEqual([well.decodedBy, well.fellBack ?? null], ['browser', null]);
 });
 
+test('what was decoded before a part began is not decoded again, unless the part begins elsewhere', async () => {
+  assert.deepEqual(await page.run(async () => {
+    const { Pump } = await import('/src/transcode.js');
+    return [[0, 40, 20, 60], [1000, 1040, 1020]].map((times) => {
+      let restarts = 0;
+      let closed = 0;
+      const picture = () => ({ close: () => { closed++; } });
+      const pump = new Pump(null, null, { inputs: [], fps: 30, parts: [] });
+      Object.assign(pump, { known: [0, 40, 20], pictures: [picture(), picture()], dec: { restart: () => { restarts++; } } });
+      return [times.map((ptsUs) => pump.isKnown({ ptsUs })), restarts, closed, pump.pictures.length];
+    });
+  }), [[[true, true, true, false], 0, 0, 2], [[false, false, false], 1, 2, 0]]);
+});
+
 test('a single HDR picture without a format is read by a canvas, as in an export', async () => {
   const r = await page.run(async () => {
     const engine = faulty();
@@ -2946,4 +2960,327 @@ test('an export takes no longer because of the matrix or the range that the file
     best[name] = Math.min(best[name] ?? Infinity, ms);
   }
   for (const name of ['sd', 'sdFull', 'full']) assert.ok(best[name] < 4 * best.plain, `${JSON.stringify(best)} ms in FFmpeg`);
+});
+
+// Files that have nothing in common: size, shape, rate, codec, colours, and sound or none.
+let unlike;
+const unlikeFiles = () => (unlike ??= (async () => {
+  const at = (name) => join(dir, name);
+  await Promise.all([
+    browserFile(),
+    ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=854x480:r=24:d=2', '-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*440*t):s=44100:d=2', '-c:v', 'mpeg4', '-q:v', '2', '-c:a', 'pcm_s16le', at('wide24.mkv')),
+    ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=360x640:r=60:d=1.5', '-c:v', 'mpeg4', '-q:v', '2', at('tall60.mp4')),
+  ]);
+  return ['wide24.mkv', 'tall60.mp4', 'h264.mp4', 'hevc.mp4', 'hlg.webm'];
+})());
+
+const REEL = {
+  canvas: { width: 640, height: 360, fps: 30 },
+  parts: [
+    { file: 1, startUs: 0, endUs: S }, // 0
+    { file: 2, startUs: 0.25 * S, endUs: 1.25 * S, fit: 'whole' }, // 1
+    { file: 3, startUs: 1.5 * S, endUs: 2.5 * S }, // 2
+    { file: 1, startUs: 1 * S, endUs: 1.5 * S, look: 'film' }, // 3
+    { file: 4, startUs: 0, endUs: 0.3 * S }, // 3.5
+    { file: 3, startUs: 3 * S, endUs: 4 * S, speed: 2 }, // 3.8
+    { file: 2, startUs: 0, endUs: 0.5 * S, zoom: 1.5, center: { x: 0.5, y: 0.2 } }, // 4.3
+    { file: 5, startUs: 0, endUs: 0.2 * S }, // 4.8 to 5
+  ],
+};
+
+/** Like `exported`, of several files, with single pictures of the same edit as RGBA. */
+async function exportedReel(names, out, edit, { by = 'browser', times = [], ...options } = {}) {
+  const { data, shown, ...result } = await page.run(async (names, edit, by, times, options) => {
+    const medias = await Promise.all(names.map((name) => load(name, by)));
+    const reel = engines[by].join(Object.fromEntries(medias.map((media, i) => [i + 1, media])));
+    try {
+      const { file, ...done } = await reel.export(edit, options);
+      const shown = [];
+      for (const t of times) shown.push(await base64(pixels(await reel.frame(t, { edit }))));
+      return { ...done, plan: await reel.plan(edit, options), shown, data: await base64(file) };
+    } finally {
+      reel.close();
+      for (const media of medias) await media.close();
+    }
+  }, names, edit, by, times, options);
+  const path = join(dir, out);
+  await writeFile(path, Buffer.from(data, 'base64'));
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-count_frames', '-show_streams', '-show_format', '-of', 'json', path]);
+  const { streams } = JSON.parse(stdout);
+  const find = (type) => streams.find((s) => s.codec_type === type);
+  return { ...result, path, shown: shown.map((x) => Buffer.from(x, 'base64')), video: find('video'), audio: find('audio') };
+}
+
+for (const by of ['browser', 'ffmpeg']) {
+  test(`files that have nothing in common are joined, by ${by}`, async () => {
+    const names = await unlikeFiles();
+    const numbers = [0, 13, 29, 30, 31, 59, 60, 61, 89, 90, 104, 105, 108, 113, 114, 120, 128, 129, 143, 144, 149];
+    const r = await exportedReel(names, `joined-${by}.mp4`, REEL, { by, times: numbers.map((i) => (i * S) / 30 + 100) });
+    const { video, audio } = r;
+    assert.deepEqual([r.lengthUs, r.width, r.height, video.width, video.height, video.nb_read_frames, video.r_frame_rate], [5 * S, 640, 360, 640, 360, '150', '30/1']);
+    assert.deepEqual([r.encodedBy, r.plan.encodedBy, r.plan.lengthUs], [by, by, 5 * S]);
+    if (by === 'browser') assert.deepEqual([video.color_space, video.color_primaries, video.color_transfer, video.color_range], ['bt709', 'bt709', 'bt709', 'tv']);
+    assert.deepEqual([audio.sample_rate, audio.channels], ['48000', 2]);
+    const { stdout } = await ffmpeg('-i', r.path, '-vf', 'scale=out_range=pc,format=rgb24', '-f', 'rawvideo', '-');
+    const one = 640 * 360 * 3;
+    const frame = (i) => stdout.subarray(i * one, (i + 1) * one);
+    const offs = numbers.map((number, i) => difference(r.shown[i], frame(number)));
+    assert.ok(offs.every((off) => off < 8), `${offs.map((off, i) => `${numbers[i]}: ${off.toFixed(1)}`)}`);
+    // The tall one stands between black bars, all of it.
+    const column = (i, x) => {
+      let sum = 0;
+      for (let y = 0; y < 360; y++) for (let c = 0; c < 3; c++) sum += frame(i)[(y * 640 + x) * 3 + c];
+      return sum / 360 / 3;
+    };
+    assert.ok([0, 100, 215, 424, 639].every((x) => column(45, x) < 3), `${[0, 100, 215, 424, 639].map((x) => column(45, x))}`);
+    assert.ok([222, 320, 417].every((x) => column(45, x) > 40), `${[222, 320, 417].map((x) => column(45, x))}`);
+    // The sound is there where the file has some, as loud as in it, and silent elsewhere, for as long as the pictures.
+    const left = (await ffmpeg('-i', r.path, '-af', 'pan=mono|c0=c0', '-f', 'f32le', '-')).stdout;
+    const wave = new Float32Array(left.buffer.slice(left.byteOffset, left.byteOffset + left.length));
+    assert.ok(Math.abs(wave.length - 5 * 48000) <= 1024, `${wave.length} samples`);
+    const loud = (from, to) => {
+      const piece = wave.subarray(Math.round(from * 48000), Math.round(to * 48000));
+      return Math.sqrt((2 * piece.reduce((sum, x) => sum + x * x, 0)) / piece.length);
+    };
+    for (const [from, to, is] of [[0.05, 0.95, 0.4], [1.02, 1.98, 0], [2.05, 2.95, 0.4], [3.05, 3.45, 0.4], [3.52, 3.78, 0], [3.9, 4.2, 0.4], [4.32, 4.98, 0]]) {
+      assert.ok(Math.abs(loud(from, to) - is) < 0.03, `${loud(from, to)} loud from ${from} to ${to} s instead of ${is}`);
+    }
+  });
+
+  test(`joined files play on where they meet, by ${by}`, async () => {
+    const names = await unlikeFiles();
+    const r = await page.run(async (names, edit, by) => {
+      const medias = await Promise.all(names.map((name) => load(name, by)));
+      const reel = engines[by].join(Object.fromEntries(medias.map((media, i) => [i + 1, media])));
+      const pieces = [];
+      const { start } = AudioBufferSourceNode.prototype;
+      AudioBufferSourceNode.prototype.start = function (when, offset) {
+        pieces.push({ from: when - offset, until: when - offset + this.buffer.duration, late: offset > 0 });
+        return start.call(this, when, offset);
+      };
+      try {
+        const [at, states] = [[], []];
+        const playback = reel.play(edit, { onState: (state) => states.push(state === 'waiting' ? `waiting at ${Math.round(playback.positionUs / 1000)}` : state), onPicture: (picture, us, { width }) => (at.push([us, width, performance.now()]), picture.close()) });
+        const how = await playback.done;
+        return { how, at, states, late: pieces.some((p) => p.late), gaps: pieces.filter((p, i) => i > 0 && Math.abs(p.from - pieces[i - 1].until) > 1e-6).length, seconds: pieces.at(-1).until - pieces[0].from };
+      } finally {
+        AudioBufferSourceNode.prototype.start = start;
+        reel.close();
+        for (const media of medias) await media.close();
+      }
+    }, names, REEL, by);
+    assert.deepEqual([r.how, r.states, r.late, r.gaps], ['ended', ['playing', 'ended'], false, 0], `pictures at ${r.at.slice(-20).map(([us, , ms]) => `${us / 1000 | 0}/${ms | 0}`)}`);
+    assert.ok(Math.abs(r.seconds - 5) < 1e-4, `${r.seconds} s of sound`);
+    const us = r.at.map(([at]) => at);
+    const longest = us.slice(1).reduce((most, at, i) => Math.max(most, at - us[i]), 0);
+    assert.ok(us[0] === 0 && us.at(-1) > 4.9 * S && longest < 0.25 * S && us.length > 75, `${us.length} pictures, at most ${longest} us apart`);
+  });
+}
+
+// Of other shapes, rates and colours, which the browser decodes: BT.601 lying, BT.601 standing with 60 pictures a second, BT.709.
+let drawable;
+const drawableFiles = () => (drawable ??= (async () => {
+  await unlikeFiles(); // an engine makes one export at a time
+  await tallFile();
+  await exported('tall60.mp4', 'tall60-h264.mp4', {});
+  return ['h264.mp4', 'tall60-h264.mp4', 'tall.mp4'];
+})());
+
+test('joined files are drawn on the graphics card as FFmpeg makes them, with their bars and in one kind of colours', async () => {
+  const names = await drawableFiles();
+  const part = (file, more) => ({ file, startUs: 0.5 * S, endUs: 1.4 * S, ...more });
+  const cases = [
+    [part(1)], [part(2)], [part(3)],
+    [part(2, { fit: 'whole' })], [part(2, { fit: 'whole', look: 'fade' })], [part(1, { fit: 'whole' }), { aspect: 1 }], [part(2, { fit: 'whole', zoom: 1.3, center: { x: 0.3, y: 0.6 } })],
+    [part(2, { fit: 'whole', tilt: 9 })], [part(2, { fit: 'whole' }), { rotate: 1 }], [part(1, { fit: 'whole' }), { rotate: 1, flip: true }], [part(2, { fit: 'whole', zoom: 5, center: { x: 0, y: 0.5 } })],
+    [part(1, { look: 'warm' })], [part(3, { look: 'film', saturation: 1.6 })],
+  ].map(([one, more]) => ({ canvas: { width: 640, height: 360, fps: 30 }, parts: [part(3), one], ...more }));
+  const r = await runWithCard(async (names, cases) => {
+    const engines = ['card', 'ffmpeg'].map((draw) => faulty({ draw }));
+    const reels = [];
+    for (const engine of engines) {
+      const files = {};
+      for (const [i, name] of names.entries()) files[i + 1] = await engine.open(await bytes(name));
+      reels.push(engine.join(files));
+    }
+    const offs = [];
+    for (const edit of cases) {
+      const [x, y] = await Promise.all(reels.map(async (reel) => new Uint8Array(await pixels(await reel.frame(1.25e6, { edit })).arrayBuffer())));
+      let sum = 0;
+      for (let i = 0; i < x.length; i++) sum += Math.abs(x[i] - y[i]);
+      offs.push(x.length === y.length ? (sum / x.length) * (4 / 3) : Infinity);
+    }
+    const played = [];
+    const how = await reels[0].play({ canvas: cases[0].canvas, parts: cases.slice(1, 5).map((edit) => edit.parts[1]) }, { onPicture: (picture, us) => (played.push(us), picture.close()) }).done;
+    const counts = [await engines[0].counts('screen'), await engines[1].counts('screen'), await engines[0].counts('player')];
+    engines.forEach((engine) => engine.close());
+    return { offs, how, played: played.length, counts };
+  }, names, cases);
+  // As above, FFmpeg has the colours of a picture that is made smaller at half its size.
+  r.offs.forEach((off, i) => assert.ok(off < (cases[i].parts[1].file === 3 ? 3.5 : 1.5), `${JSON.stringify(cases[i])}: the pictures differ by ${off}`));
+  const [card, ff, player] = r.counts;
+  assert.deepEqual([card.copied, card.drawn, ff.drawn, r.how, player.copied], [0, cases.length, 0, 'ended', 0]);
+  assert.ok(r.played > 3 && player.drawn >= r.played, `${r.played} of ${player.drawn}`);
+});
+
+test('one colour stays the same one in joined files, whichever matrix each of them has', async () => {
+  const colour = [200, 60, 40]; // which is another one when BT.601 is taken for BT.709, by up to 20
+  for (const [name, size, matrix] of [['small', '640x360', 'smpte170m'], ['big', '1280x720', 'bt709']]) {
+    await ffmpeg('-f', 'lavfi', '-i', `color=c=0xc83c28:s=${size}:r=25:d=1`, '-c:v', 'ffv1', '-pix_fmt', 'gbrp', join(dir, `flat-${name}.mkv`));
+    const { video } = await exported(`flat-${name}.mkv`, `flat-${name}.mp4`, {});
+    assert.equal(video.color_space, matrix);
+  }
+  for (const by of ['browser', 'ffmpeg']) {
+    const parts = [1, 2, 1].map((file) => ({ file, startUs: 0, endUs: 0.4 * S }));
+    const r = await exportedReel(['flat-small.mp4', 'flat-big.mp4'], `flat-${by}.mp4`, { canvas: { width: 640, height: 360, fps: 25 }, parts }, { by, times: [0.2 * S, 0.6 * S, S] });
+    const { stdout } = await ffmpeg('-i', r.path, '-vf', 'crop=2:2:320:180,scale=out_range=pc,format=rgb24', '-f', 'rawvideo', '-');
+    assert.equal(stdout.length, 30 * 12);
+    const seen = [5, 15, 25].map((i) => [...stdout.subarray(i * 12, i * 12 + 3)]);
+    const shown = r.shown.map((rgba) => [...rgba.subarray((180 * 640 + 320) * 4, (180 * 640 + 320) * 4 + 3)]);
+    for (const rgb of [...seen, ...shown]) assert.ok(rgb.every((x, i) => Math.abs(x - colour[i]) <= 5), `${by}: ${JSON.stringify({ seen, shown })}`);
+  }
+});
+
+test('joined files have the same changed colours in a still, while they play and in an export, whichever matrix each has', async () => {
+  // Far from grey, so that a change of the colours in another matrix gives other ones: by up to 20.
+  const colour = [20, 180, 40];
+  const flat = (name, size, matrix, format, codec, args = [], rgb = colour, primaries = 'bt709') => ffmpeg('-f', 'lavfi', '-i',
+    `color=c=0x${Buffer.from(rgb).toString('hex')}:s=${size}:r=25:d=1,format=gbrp,scale=out_color_matrix=${matrix}:out_range=tv:flags=accurate_rnd+full_chroma_int,format=${format}${codec === 'ffv1' ? `,setparams=color_primaries=${primaries}:color_trc=bt709` : ''}`,
+    '-c:v', codec, ...(codec === 'mpeg4' ? ['-q:v', '2'] : []), ...args, join(dir, name));
+  const named = (matrix) => ['-colorspace', matrix, '-color_range', 'tv'];
+  // Of BT.2020's primaries, and what BT.709's have to be for the same colour.
+  const wide = [170, 150, 130];
+  const light = wide.map((x) => (x / 255) ** 2.4);
+  const narrow = [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]].map((row) => Math.round(255 * row.reduce((sum, x, i) => sum + x * light[i], 0) ** (1 / 2.4)));
+  await Promise.all([
+    flat('tint-601.mkv', '640x360', 'smpte170m', 'yuv420p', 'ffv1', named('smpte170m')),
+    flat('tint-709.mkv', '1280x720', 'bt709', 'yuv420p', 'ffv1', named('bt709')),
+    flat('tint-unnamed.mp4', '640x360', 'smpte170m', 'yuv420p', 'mpeg4'),
+    flat('tint-deep.mkv', '640x360', 'smpte170m', 'yuv422p10le', 'ffv1', named('smpte170m')),
+    flat('tint-2020.mkv', '640x360', 'bt2020', 'yuv420p10le', 'ffv1', named('bt2020nc')),
+    flat('tint-wide.mkv', '640x360', 'bt2020', 'yuv420p', 'ffv1', named('bt2020nc'), wide, 'bt2020'),
+    flat('tint-240.mkv', '640x360', 'smpte240m', 'yuv420p', 'ffv1', named('smpte240m')),
+    ffmpeg('-f', 'lavfi', '-i', `color=c=0x${Buffer.from(colour).toString('hex')}:s=640x360:r=25:d=1`, '-c:v', 'ffv1', '-pix_fmt', 'gbrp', join(dir, 'tint-rgb.mkv')),
+  ]);
+  await exported('tint-601.mkv', 'tint-601.mp4', {});
+  await exported('tint-709.mkv', 'tint-709.mp4', {});
+  await ffmpeg('-display_rotation', '90', '-i', join(dir, 'tint-601.mp4'), '-c', 'copy', join(dir, 'tint-turned.mp4'));
+  const looks = [{}, { look: 'mono' }, { look: 'film' }, { saturation: 0.47, brightness: 0.325 }];
+  const forBrowser = ['tint-601.mp4', 'tint-turned.mp4', 'tint-709.mp4'];
+  const cases = [
+    [{ draw: 'card' }, forBrowser, 360], [{ draw: 'ffmpeg' }, forBrowser, 360],
+    // By height, since FFmpeg's own encoder names BT.601 below 720 lines, and BT.709 from there on.
+    ...[360, 720].map((height) => [{ decode: 'ffmpeg', encode: 'ffmpeg' }, ['tint-601.mkv', 'tint-turned.mp4', 'tint-unnamed.mp4', 'tint-deep.mkv', 'tint-2020.mkv', 'tint-wide.mkv', 'tint-240.mkv', 'tint-rgb.mkv', 'tint-709.mkv'], height]),
+  ];
+  for (const [n, [prefer, names, height]] of cases.entries()) {
+    const width = (height / 9) * 16;
+    const parts = names.flatMap((_, i) => looks.map((look) => ({ file: i + 1, startUs: 0, endUs: 0.2 * S, ...look })));
+    const times = parts.map((_, i) => (i * 0.2 + 0.1) * S);
+    const { data, stills, played } = await runWithCard(async (prefer, names, edit, times) => {
+      const engine = new Engine({ prefer });
+      const files = {};
+      for (const [i, name] of names.entries()) files[i + 1] = await engine.open(await bytes(name));
+      const reel = engine.join(files);
+      const canvas = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+      const middle = (picture, width, height) => {
+        canvas.drawImage(picture, 0, 0, width, height, -width / 2, -height / 2, width, height);
+        picture.close();
+        return [...canvas.getImageData(0, 0, 1, 1).data.subarray(0, 3)];
+      };
+      const { file } = await reel.export(edit);
+      const stills = [];
+      for (const us of times) {
+        const bitmap = await reel.frame(us, { edit });
+        stills.push(middle(bitmap, bitmap.width, bitmap.height));
+      }
+      const played = times.map(() => null);
+      // A slow machine leaves pictures out, and a part has only five.
+      for (let n = 0; n < 10 && played.includes(null); n++) {
+        await reel.play(edit, { onPicture: (picture, us, { width, height }) => {
+          const i = times.findIndex((t) => Math.abs(us - t) < 0.09e6);
+          if (i < 0) picture.close();
+          else played[i] = middle(picture, width, height);
+        }, fromUs: Math.max(0, times[played.indexOf(null)] - 0.3e6) }).done;
+      }
+      const data = await base64(file);
+      engine.close();
+      return { data, stills, played };
+    }, prefer, names, { canvas: { width, height, fps: 25 }, parts }, times);
+    const path = join(dir, `tint-${n}.mp4`);
+    await writeFile(path, Buffer.from(data, 'base64'));
+    const { stdout } = await ffmpeg('-i', path, '-vf', `crop=2:2:${width / 2}:${height / 2},scale=out_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24`, '-f', 'rawvideo', '-');
+    const wrong = parts.flatMap((part, i) => {
+      const name = names[part.file - 1];
+      const all = { exported: [...stdout.subarray((i * 5 + 2) * 12, (i * 5 + 2) * 12 + 3)], still: stills[i], played: played[i] };
+      if (i % looks.length === 0) all.file = name === 'tint-wide.mkv' ? narrow : colour;
+      const near = (a, b, most) => a !== null && b !== null && a.every((x, c) => Math.abs(x - b[c]) <= most);
+      // The browser itself makes RGB of what plays where FFmpeg made it, less exactly. swscale changes primaries by a table,
+      // which is up to two off, and the encoder adds its own.
+      return near(all.exported, all.still, 3) && near(all.exported, all.played, 6) && near(all.exported, all.file ?? all.exported, name === 'tint-wide.mkv' ? 4 : 3) ? [] : [`${name} ${JSON.stringify(looks[i % looks.length])}: ${JSON.stringify(all)}`];
+    });
+    assert.deepEqual(wrong, [], `${JSON.stringify(prefer)}, ${height} lines`);
+  }
+});
+
+test('of more pictures than the result has room for, an export takes the ones that are on screen', async () => {
+  // Each one lighter than the last, so that every picture tells which one it is.
+  await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=320x180:r=60:d=1.5', '-vf', "geq=lum='30+2*N':cb=128:cr=128,format=yuv420p", '-c:v', 'mpeg4', '-q:v', '2', join(dir, 'steps-mpeg4.mp4'));
+  await exported('steps-mpeg4.mp4', 'steps.mp4', {});
+  const parts = [{ file: 1, startUs: 0.1 * S, endUs: 0.7 * S }, { file: 1, startUs: 0.2 * S, endUs: 1.4 * S, speed: 2 }, { file: 1, startUs: 1 * S, endUs: 1.25 * S, speed: 0.5 }];
+  for (const fps of [30, 25, 60]) {
+    const canvas = { width: 320, height: 180, fps };
+    const lights = {};
+    for (const by of ['browser', 'ffmpeg']) {
+      const r = await exportedReel(['steps.mp4'], `steps-${fps}-${by}.mp4`, { canvas, parts }, { by });
+      assert.equal(r.decodedBy, by);
+      const { stdout } = await ffmpeg('-i', r.path, '-vf', 'scale=1:1:flags=area,format=gray', '-f', 'rawvideo', '-');
+      lights[by] = [...stdout];
+    }
+    assert.equal(lights.browser.length, Math.round(1.7 * fps));
+    const off = Math.max(...lights.browser.map((light, i) => Math.abs(light - lights.ffmpeg[i])));
+    assert.ok(off <= 1, `at ${fps}: ${off} off\n${lights.browser}\n${lights.ffmpeg}`);
+  }
+});
+
+test('joined files can be added to, give small pictures, and say which one an error is about', async () => {
+  const names = await drawableFiles();
+  await ffmpeg('-f', 'lavfi', '-i', 'sine=d=1', join(dir, 'only-sound.wav'));
+  const r = await page.run(async (names) => {
+    const why = async (work) => {
+      try {
+        return `no error: ${await work()}`;
+      } catch (error) {
+        return [error.reason, error.file ?? null];
+      }
+    };
+    const engine = new Engine();
+    const [a, b, c, sound] = await Promise.all([...names, 'only-sound.wav'].map(async (name) => engine.open(await bytes(name))));
+    const reel = engine.join({ 1: a, 4: b });
+    const out = {};
+    out.refused = [
+      await why(() => engine.join({})), await why(() => reel.add(4, c)), await why(() => reel.add(5, sound)), await why(() => reel.add(5, {})), await why(() => reel.add(5, reel)),
+      await why(() => reel.lengthUs({ parts: [{ file: 9, startUs: 0, endUs: 1e6 }] })), await why(() => reel.peaks(10)),
+    ];
+    reel.add(9, c);
+    // Without a canvas it is that of the first part.
+    out.size = [await reel.plan({ parts: [{ file: 4, startUs: 0, endUs: 1e6 }, { file: 9, startUs: 0, endUs: 1e6 }] }), await reel.plan({})].map(({ width, height, fpsNum, fpsDen, lengthUs }) => [width, height, fpsNum / fpsDen, lengthUs]);
+    const small = [];
+    await reel.thumbnails([0.2e6, 1.1e6, 2.1e6], ({ index, bitmap }) => small.push([index, bitmap.width, bitmap.height]), {
+      edit: { canvas: { width: 640, height: 360, fps: 30 }, parts: [1, 4, 9].map((file) => ({ file, startUs: 0, endUs: 1e6 })) }, maxWidth: 160, maxHeight: 90,
+    });
+    out.small = small;
+    const edit = { parts: [{ file: 1, startUs: 0, endUs: 1e6 }, { file: 4, startUs: 0, endUs: 1e6 }] };
+    await b.close();
+    out.closed = [await why(() => reel.frame(0, { edit })), await why(() => reel.export(edit)), await why(() => reel.play(edit))];
+    reel.close();
+    out.over = await why(() => reel.frame(0, { edit }));
+    out.others = (await a.frame(0)).width; // the files are still open
+    engine.close();
+    return out;
+  }, names);
+  assert.deepEqual(r.refused, [['bad-edit', null], ['bad-edit', 4], ['no-picture', 5], ['bad-edit', 5], ['bad-edit', 5], ['bad-edit', null], ['failed', null]]);
+  assert.deepEqual(r.size, [[360, 640, 60, 2 * S], [640, 360, 25, r.size[1][3]]]);
+  assert.deepEqual(r.small, [[0, 160, 90], [1, 160, 90], [2, 160, 90]]);
+  assert.deepEqual(r.closed, Array(3).fill(['closed', 4]));
+  assert.deepEqual([r.over, r.others], [['closed', null], 640]);
 });

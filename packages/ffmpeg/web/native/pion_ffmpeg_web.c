@@ -331,12 +331,20 @@ typedef struct job {
     chain_t video;
     chain_t audio;
     chain_t part_video; // what only the current part goes through, ahead of `video` and `audio`
+    chain_t part_colours; // of joined files, what changes the colours of `part_video`, once they are BT.709
     chain_t part_audio; // with its speed
     const char **texts; // the filters
     const char **part_texts; // among them, where those that parts name begin
     int near_ok;     // of a preview: the first picture that comes will do
     int preview;     // nothing is written: the caller takes the pictures and the sound
     int bt709;       // the matrix of the output, else BT.601
+    int joined;      // of files that need not be alike: all becomes BT.709 and sound of one kind without a gap
+    int sounds;      // the output has sound
+    int threads;
+    int want_video;
+    int64_t *inputs; // of each, PION_FFMPEG_INPUT_* bits
+    int n_inputs;
+    int input;       // the one that is open: one at a time, since each holds memory
     AVRational fps;  // of the output
     int video_index; // input stream, -1 = none
     int decode;      // the caller decodes
@@ -365,6 +373,8 @@ typedef struct job {
     int skip;                   // the pictures up to the next key packet are not decoded
     AVFrame *out;               // the caller's encoder reads here
     AVFrame *sound;             // and the caller of a preview the sound here
+    int64_t sound_at;           // of joined files, the samples that the filters got
+    int64_t sound_until_us;     // and up to where the current part gave some, by its file
     AVFrame *first_sound;       // has the format, rate and channels that all sound is brought to
     AVFrame *other_sound;       // and this one those that `to_first` was made for
     SwrContext *to_first;       // while the sound of the input is another than at first
@@ -429,6 +439,7 @@ static void job_free(job_t *j) {
     chain_reset(&j->video);
     chain_reset(&j->audio);
     chain_reset(&j->part_video);
+    chain_reset(&j->part_colours);
     chain_reset(&j->part_audio);
     av_frame_free(&j->in);
     av_frame_free(&j->before);
@@ -444,6 +455,7 @@ static void job_free(job_t *j) {
     smart_free(&j->copy.smart);
     free(j->parts);
     free(j->texts);
+    free(j->inputs);
     writer_free(j->w);
     reader_free(j->r);
     free(j);
@@ -592,8 +604,8 @@ static int drain_video(job_t *j) {
 }
 
 static int drain_audio(job_t *j) {
-    while (!j->preview && j->r->audio[0].index >= 0) {
-        AVFrame *f = j->r->frame;
+    while (!j->preview && j->sounds) {
+        AVFrame *f = j->sound; // the reader's may hold sound that waits for silence to go first
         int rc = chain_pull(&j->audio, f);
         if (rc <= 0) {
             return rc == AVERROR_EOF ? 0 : rc;
@@ -711,12 +723,12 @@ static int to_matrix(AVFrame *f, enum AVColorSpace to) {
 // Gives a picture of the part, with its time in the output, to the filters that see all of it.
 static int feed_video(job_t *j, AVFrame *f) {
     f->time_base = US;
-    int rc = j->preview ? 0 : to_matrix(f, j->bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M);
+    int rc = j->preview && !j->joined ? 0 : to_matrix(f, j->bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M);
     if (rc >= 0 && j->video.graph == NULL) {
         // Whatever the filters do, what comes out is what the output says it is. A preview says it of each picture:
         // there the matrix of the file stays, so that colours change in the one in which an export changes them.
         int bt709 = j->bt709;
-        if (j->preview && is_yuv(f->format) &&
+        if (j->preview && !j->joined && is_yuv(f->format) &&
             (f->colorspace == AVCOL_SPC_BT709 || f->colorspace == AVCOL_SPC_SMPTE170M || f->colorspace == AVCOL_SPC_BT470BG)) {
             bt709 = f->colorspace == AVCOL_SPC_BT709;
         }
@@ -763,6 +775,41 @@ static int add_colours(AVFrame *f) {
     return 0;
 }
 
+// Takes a picture through the filters of `c`, and gives all that comes out to `next`.
+static int through(job_t *j, chain_t *c, AVFrame *f, int (*next)(job_t *, AVFrame *)) {
+    if (c->text[0] == 0) {
+        return next(j, f);
+    }
+    if (c->graph != NULL && !chain_fits(c, f)) {
+        chain_reset(c); // it keeps no picture back: each one came out before the next went in
+    }
+    int rc = c->graph == NULL ? chain_open(c, f, 1, "", "") : 0;
+    if (rc >= 0) {
+        rc = av_buffersrc_add_frame_flags(c->src, f, AV_BUFFERSRC_FLAG_PUSH);
+    }
+    while (rc >= 0) {
+        rc = chain_pull(c, f);
+        if (rc <= 0) {
+            break;
+        }
+        f->pts = av_rescale_q(f->pts, av_buffersink_get_time_base(c->sink), US);
+        f->time_base = US;
+        rc = next(j, f);
+        av_frame_unref(f);
+    }
+    return rc;
+}
+
+// Changes the colours of a picture that has the size and the shape of the result. Those of joined files are BT.709 by
+// then, as in a preview: in another matrix the same change gives other colours.
+static int colour_video(job_t *j, AVFrame *f) {
+    if (j->joined && is_yuv(f->format) && !is_matrix(f->colorspace)) {
+        f->colorspace = AVCOL_SPC_SMPTE170M; // swscale made it of RGB, always by this one, and does not say so
+    }
+    int rc = j->joined ? to_matrix(f, AVCOL_SPC_BT709) : 0;
+    return rc < 0 ? rc : through(j, &j->part_colours, f, feed_video);
+}
+
 // Gives a picture of the part to the filters, with its time in the caller's microseconds.
 static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     if (!size_ok(f->width, f->height)) {
@@ -795,27 +842,7 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     f->pts = j->offset_us + sped(j, pts - j->start_us);
     f->duration = sped(j, dur);
     f->time_base = US;
-    chain_t *c = &j->part_video;
-    if (c->text[0] == 0) {
-        return feed_video(j, f);
-    }
-    if (c->graph != NULL && !chain_fits(c, f)) {
-        chain_reset(c); // it keeps no picture back: each one came out before the next went in
-    }
-    rc = c->graph == NULL ? chain_open(c, f, 1, "", "") : 0;
-    if (rc >= 0) {
-        rc = av_buffersrc_add_frame_flags(c->src, f, AV_BUFFERSRC_FLAG_PUSH);
-    }
-    while (rc >= 0) {
-        rc = chain_pull(c, f);
-        if (rc <= 0) {
-            break;
-        }
-        f->pts = av_rescale_q(f->pts, av_buffersink_get_time_base(c->sink), US);
-        rc = feed_video(j, f);
-        av_frame_unref(f);
-    }
-    return rc;
+    return through(j, &j->part_video, f, colour_video);
 }
 
 // The picture that `push_video` keeps becomes the first of the part, if there is one.
@@ -920,6 +947,61 @@ static int feed_audio(job_t *j, AVFrame *f) {
     return rc < 0 ? rc : drain_audio(j);
 }
 
+// Makes `*to` an empty frame of the kind that `f` is.
+static int note_sound(AVFrame **to, const AVFrame *f) {
+    if (*to == NULL && (*to = av_frame_alloc()) == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    av_frame_unref(*to);
+    (*to)->format = f->format;
+    (*to)->sample_rate = f->sample_rate;
+    return av_channel_layout_copy(&(*to)->ch_layout, &f->ch_layout);
+}
+
+// Gives silence to the filters up to sample `until` of the output, but never beyond the part.
+static int feed_silence(job_t *j, int64_t until) {
+    int64_t end = av_rescale(part_end(j), PION_FFMPEG_JOB_SOUND_RATE, 1000000);
+    until = until < end ? until : end;
+    int rc = 0;
+    while (rc >= 0 && j->sound_at < until) {
+        AVFrame *f = NULL;
+        rc = note_sound(&f, j->first_sound);
+        if (rc >= 0) {
+            f->nb_samples = (int)FFMIN(until - j->sound_at, PION_FFMPEG_JOB_SOUND_RATE / 10);
+            rc = av_frame_get_buffer(f, 0);
+        }
+        if (rc >= 0) {
+            av_samples_set_silence(f->extended_data, 0, f->nb_samples, f->ch_layout.nb_channels, f->format);
+            f->pts = av_rescale(j->sound_at, 1000000, PION_FFMPEG_JOB_SOUND_RATE);
+            j->sound_at += f->nb_samples;
+            rc = feed_audio(j, f);
+        }
+        av_frame_free(&f);
+    }
+    return rc;
+}
+
+// Gives sound of a part to the filters. That of joined files goes on sample after sample, for exactly as long as the
+// pictures: what is missing is silent. Times in files are only so exact, so a hundredth of a second is no gap yet.
+static int place_audio(job_t *j, AVFrame *f) {
+    if (!j->joined) {
+        return feed_audio(j, f);
+    }
+    const int64_t near = PION_FFMPEG_JOB_SOUND_RATE / 100;
+    int64_t at = av_rescale(f->pts, PION_FFMPEG_JOB_SOUND_RATE, 1000000);
+    int rc = at - j->sound_at > near ? feed_silence(j, at) : 0;
+    int64_t skip = j->sound_at - at > near ? j->sound_at - at : 0;
+    int64_t room = av_rescale(part_end(j), PION_FFMPEG_JOB_SOUND_RATE, 1000000) - j->sound_at;
+    int64_t n = FFMIN(f->nb_samples - skip, room);
+    if (rc < 0 || n <= 0) {
+        return rc;
+    }
+    cut_samples(f, (int)skip, (int)n);
+    f->pts = av_rescale(j->sound_at, 1000000, PION_FFMPEG_JOB_SOUND_RATE);
+    j->sound_at += n;
+    return feed_audio(j, f);
+}
+
 // Moves on what the part's own filters give, no more of it than the part is long.
 static int drain_part_audio(job_t *j) {
     while (j->part_audio.graph != NULL) {
@@ -932,7 +1014,7 @@ static int drain_part_audio(job_t *j) {
         int64_t room = av_rescale(part_end(j) - f->pts, f->sample_rate, 1000000);
         if (room > 0) {
             cut_samples(f, 0, room < f->nb_samples ? (int)room : f->nb_samples);
-            rc = feed_audio(j, f);
+            rc = place_audio(j, f);
         }
         av_frame_unref(f);
         if (rc < 0) {
@@ -944,17 +1026,6 @@ static int drain_part_audio(job_t *j) {
 
 static int same_sound(const AVFrame *a, const AVFrame *b) {
     return a->format == b->format && a->sample_rate == b->sample_rate && av_channel_layout_compare(&a->ch_layout, &b->ch_layout) == 0;
-}
-
-// Makes `*to` an empty frame of the kind that `f` is.
-static int note_sound(AVFrame **to, const AVFrame *f) {
-    if (*to == NULL && (*to = av_frame_alloc()) == NULL) {
-        return AVERROR(ENOMEM);
-    }
-    av_frame_unref(*to);
-    (*to)->format = f->format;
-    (*to)->sample_rate = f->sample_rate;
-    return av_channel_layout_copy(&(*to)->ch_layout, &f->ch_layout);
 }
 
 // Broadcasts and joined recordings change the rate or the channels of their sound on the way, which the filters do
@@ -973,6 +1044,13 @@ static int like_first(job_t *j, AVFrame *f, int64_t *pts, int64_t *dur) {
         rc = note_sound(&j->other_sound, f);
         if (rc >= 0) {
             rc = new_swr(&j->to_first, &to->ch_layout, to->format, to->sample_rate, &f->ch_layout, f->format, f->sample_rate);
+        }
+        if (rc >= 0 && j->joined && f->ch_layout.nb_channels == 1 && to->ch_layout.nb_channels == 2) {
+            // As loud on both sides as players make it; by itself it would be 3 dB less.
+            static const double both[2] = {1, 1};
+            swr_close(j->to_first);
+            rc = swr_set_matrix(j->to_first, both, 1);
+            rc = rc < 0 ? rc : swr_init(j->to_first);
         }
         if (rc < 0) {
             swr_free(&j->to_first);
@@ -994,6 +1072,8 @@ static int like_first(job_t *j, AVFrame *f, int64_t *pts, int64_t *dur) {
     return rc;
 }
 
+static int take_audio(job_t *j, AVFrame *f, int64_t pts, int64_t dur);
+
 static int push_audio(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     if (pts >= j->sound_end_us || pts + dur <= j->start_us || j->audio.closed) {
         return 0;
@@ -1005,9 +1085,31 @@ static int push_audio(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         av_channel_layout_default(&f->ch_layout, f->ch_layout.nb_channels);
     }
     int rc = like_first(j, f, &pts, &dur);
-    if (rc < 0) {
-        return rc;
+    j->sound_until_us = pts + dur;
+    return rc < 0 ? rc : take_audio(j, f, pts, dur);
+}
+
+// What the change to another rate still holds when a part of joined files ends.
+static int push_last_audio(job_t *j) {
+    if (!j->joined || j->to_first == NULL) {
+        return 0;
     }
+    AVFrame *f = NULL;
+    int rc = note_sound(&f, j->first_sound);
+    if (rc >= 0) {
+        rc = swr_convert_frame(j->to_first, f, NULL);
+    }
+    if (rc >= 0 && f->nb_samples > 0) {
+        rc = take_audio(j, f, j->sound_until_us, av_rescale(f->nb_samples, 1000000, f->sample_rate));
+    }
+    av_frame_free(&f);
+    swr_free(&j->to_first);
+    return rc;
+}
+
+// Gives sound to the filters that is like all other.
+static int take_audio(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
+    int rc = 0;
     // Cut to the sample, so that parts join without an overlap.
     int64_t skip = pts < j->start_us ? av_rescale(j->start_us - pts, f->sample_rate, 1000000) : 0;
     int64_t stop = pts + dur > j->sound_end_us ? av_rescale(j->sound_end_us - pts, f->sample_rate, 1000000) : f->nb_samples;
@@ -1020,7 +1122,7 @@ static int push_audio(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     f->pts = pts < j->start_us ? 0 : pts - j->start_us;
     if (j->speed == 1000000 && j->part_audio.text[0] == 0) {
         f->pts += j->offset_us;
-        return feed_audio(j, f);
+        return place_audio(j, f);
     }
     f->time_base = US;
     if (j->part_audio.graph == NULL) {
@@ -2599,10 +2701,55 @@ static int end_copy(job_t *j) {
     return rc;
 }
 
+// Opens input `i`, in the place of the one before.
+static int32_t open_file(job_t *j, int i) {
+    reader_free(j->r);
+    j->r = calloc(1, sizeof(*j->r));
+    char *url = file_url(j->texts[i == 0 ? 0 : 3 + i]);
+    if (j->r == NULL || url == NULL) {
+        av_free(url);
+        return PION_FFMPEG_E_NOMEM;
+    }
+    j->input = i;
+    j->moved_on = 0;
+    j->skip = 0;
+    j->video_index = -1;
+    j->decode = (j->inputs[i] & PION_FFMPEG_INPUT_DECODE) != 0;
+    int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {0};
+    rcfg[PION_FFMPEG_RCFG_VIDEO] = j->want_video && !j->decode;
+    rcfg[PION_FFMPEG_RCFG_AUDIO] = (j->inputs[i] & PION_FFMPEG_INPUT_SOUND) != 0;
+    rcfg[PION_FFMPEG_RCFG_THREADS] = j->threads;
+    int32_t st = reader_start(j->r, url, rcfg);
+    av_free(url);
+    if (st == PION_FFMPEG_E_NO_STREAM && j->want_video && j->decode) {
+        st = 0; // there is no sound; the video is looked for below
+    }
+    if (st != 0 || !j->want_video) {
+        return st;
+    }
+    j->video_index = j->r->video.index;
+    if (j->decode) {
+        int index = av_find_best_stream(j->r->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+        if (index < 0 || (j->r->fmt->streams[index]->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
+            return PION_FFMPEG_E_NO_STREAM;
+        }
+        j->video_index = index;
+        j->r->fmt->streams[index]->discard = AVDISCARD_DEFAULT;
+    }
+    return j->joined && j->video_index < 0 ? PION_FFMPEG_E_NO_STREAM : 0;
+}
+
 // Puts the demuxer at the current part.
 static int enter_part(job_t *j) {
-    reader_t *r = j->r;
     const int64_t *p = j->parts + (size_t)j->part * PION_FFMPEG_PART_CELLS;
+    if (p[6] != j->input) {
+        chain_reset(&j->part_video); // it may go by more than what `chain_fits` looks at
+        int32_t st = open_file(j, (int)p[6]);
+        if (st != 0) {
+            return st;
+        }
+    }
+    reader_t *r = j->r;
     j->start_us = p[0];
     j->end_us = p[1];
     j->speed = p[2];
@@ -2613,6 +2760,10 @@ static int enter_part(job_t *j) {
     if (j->part_video.text != j->part_texts[p[4]]) { // else its graph goes on
         chain_reset(&j->part_video);
         j->part_video.text = j->part_texts[p[4]];
+    }
+    if (j->part_colours.text != j->part_texts[p[7]]) {
+        chain_reset(&j->part_colours);
+        j->part_colours.text = j->part_texts[p[7]];
     }
     j->part_audio.text = j->part_texts[p[5]];
     j->begun = 0;
@@ -2657,12 +2808,18 @@ static int end_part(job_t *j) {
     if (rc >= 0) {
         rc = show_late(j);
     }
+    if (rc >= 0) {
+        rc = push_last_audio(j);
+    }
     if (rc >= 0 && j->part_audio.graph != NULL) {
         rc = chain_close(&j->part_audio, j->sound_end_us - j->start_us);
         if (rc >= 0) {
             rc = drain_part_audio(j);
         }
         chain_reset(&j->part_audio);
+    }
+    if (rc >= 0 && j->joined && j->sounds) {
+        rc = feed_silence(j, INT64_MAX);
     }
     return rc;
 }
@@ -2723,6 +2880,15 @@ static int job_step(job_t *j, int64_t *info) {
                                 : j->sound_end_us)
                          : j->end_us;
     int past = ts != AV_NOPTS_VALUE && near_us(ts, tb) - r->start_us >= end_us && j->copy.mode != PION_FFMPEG_JOB_COPY_ALL;
+    if (j->joined && j->sounds && r->audio[0].index < 0 && ts != AV_NOPTS_VALUE) {
+        // Silence keeps up with the pictures, else that of a long part came all at once.
+        int64_t us = clamp_us(near_us(ts, tb) - r->start_us);
+        us = us < j->start_us ? j->start_us : us > j->end_us ? j->end_us : us;
+        rc = feed_silence(j, av_rescale(j->offset_us + sped(j, us - j->start_us), PION_FFMPEG_JOB_SOUND_RATE, 1000000));
+        if (rc < 0) {
+            return rc;
+        }
+    }
     if (p->stream_index == j->video_index && !j->video_over) {
         if (past && p->dts == AV_NOPTS_VALUE && j->undated < MOST_AHEAD) {
             j->undated++; // as the first in Matroska after a seek: pictures of the part may follow
@@ -2776,7 +2942,7 @@ static enum AVColorPrimaries primaries_of(const AVCodecParameters *in) {
 }
 
 // The output with a video stream that the caller encodes.
-static int32_t start_outside(writer_t *w, const char *url, const int64_t *cfg, const AVCodecParameters *in) {
+static int32_t start_outside(writer_t *w, const char *url, const int64_t *cfg, const AVCodecParameters *in, int joined) {
     w->pkt = av_packet_alloc();
     if (w->pkt == NULL) {
         return PION_FFMPEG_E_NOMEM;
@@ -2796,9 +2962,9 @@ static int32_t start_outside(writer_t *w, const char *url, const int64_t *cfg, c
     par->height = (int)cfg[PION_FFMPEG_WCFG_HEIGHT];
     par->format = AV_PIX_FMT_YUV420P;
     par->sample_aspect_ratio = (AVRational){1, 1};
-    par->color_space = matrix_or_default(AVCOL_SPC_UNSPECIFIED, par->height);
+    par->color_space = joined ? AVCOL_SPC_BT709 : matrix_or_default(AVCOL_SPC_UNSPECIFIED, par->height);
     par->color_range = AVCOL_RANGE_MPEG;
-    par->color_primaries = primaries_of(in);
+    par->color_primaries = joined ? AVCOL_PRI_BT709 : primaries_of(in);
     par->color_trc = AVCOL_TRC_BT709; // the same curve as that of SMPTE 170M
     st->avg_frame_rate = (AVRational){(int)cfg[PION_FFMPEG_WCFG_FPS_NUM], (int)cfg[PION_FFMPEG_WCFG_FPS_DEN]};
     st->time_base = av_inv_q(st->avg_frame_rate);
@@ -2890,8 +3056,16 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
 
 static int32_t job_start(job_t *j, const int64_t *cfg) {
     const char *const *text = j->texts;
-    j->decode = cfg[PION_FFMPEG_JCFG_DECODE] != 0;
     j->encode = cfg[PION_FFMPEG_JCFG_ENCODE] != 0;
+    j->want_video = cfg[PION_FFMPEG_JCFG_VIDEO] != 0;
+    j->threads = (int)cfg[PION_FFMPEG_JCFG_THREADS];
+    j->joined = cfg[PION_FFMPEG_JCFG_INPUTS] != 0;
+    if (j->joined) {
+        memcpy(j->inputs, cfg + PION_FFMPEG_JCFG_CELLS, (size_t)j->n_inputs * sizeof(*j->inputs));
+    } else {
+        j->inputs[0] = (cfg[PION_FFMPEG_JCFG_DECODE] != 0 ? PION_FFMPEG_INPUT_DECODE : 0) |
+                       (cfg[PION_FFMPEG_JCFG_AUDIO] != 0 ? PION_FFMPEG_INPUT_SOUND : 0);
+    }
     j->preview = text[1][0] == 0;
     j->copy.mode = (int)cfg[PION_FFMPEG_JCFG_COPY];
     if (j->copy.mode != 0) { // no decoder and no encoder of FFmpeg's either
@@ -2906,39 +3080,29 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
     j->late_us = INT64_MIN;
     j->out = av_frame_alloc();
     j->sound = av_frame_alloc();
-    j->r = calloc(1, sizeof(*j->r));
     j->w = calloc(1, sizeof(*j->w));
     char *in_url = file_url(text[0]);
     char *out_url = file_url(text[1]);
     int32_t st = j->in == NULL || j->before == NULL || j->late == NULL || j->out == NULL || j->sound == NULL ||
-                         j->r == NULL || j->w == NULL || in_url == NULL || out_url == NULL
+                         j->w == NULL || in_url == NULL || out_url == NULL
                      ? PION_FFMPEG_E_NOMEM
                      : 0;
-    int want_video = cfg[PION_FFMPEG_JCFG_VIDEO] != 0;
-    int want_audio = cfg[PION_FFMPEG_JCFG_AUDIO] != 0;
     if (st == 0) {
-        int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {0};
-        rcfg[PION_FFMPEG_RCFG_VIDEO] = want_video && !j->decode;
-        rcfg[PION_FFMPEG_RCFG_AUDIO] = want_audio;
-        rcfg[PION_FFMPEG_RCFG_THREADS] = cfg[PION_FFMPEG_JCFG_THREADS];
-        st = reader_start(j->r, in_url, rcfg);
-        if (st == PION_FFMPEG_E_NO_STREAM && want_video && j->decode) {
-            st = 0; // there is no sound; the video is looked for below
-        }
-    }
-    if (st == 0 && want_video) {
-        j->video_index = j->r->video.index;
-        if (j->decode) {
-            int index = av_find_best_stream(j->r->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-            if (index < 0 || (j->r->fmt->streams[index]->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
-                st = PION_FFMPEG_E_NO_STREAM;
-            } else {
-                j->video_index = index;
-                j->r->fmt->streams[index]->discard = AVDISCARD_DEFAULT;
-            }
-        }
+        st = open_file(j, (int)j->parts[6]);
     }
     int has_audio = st == 0 && j->r->audio[0].index >= 0;
+    if (st == 0 && j->joined) {
+        has_audio = cfg[PION_FFMPEG_JCFG_AUDIO] != 0;
+        j->first_sound = av_frame_alloc();
+        if (j->first_sound == NULL) {
+            st = PION_FFMPEG_E_NOMEM;
+        } else {
+            j->first_sound->format = AV_SAMPLE_FMT_FLTP;
+            j->first_sound->sample_rate = PION_FFMPEG_JOB_SOUND_RATE;
+            av_channel_layout_default(&j->first_sound->ch_layout, 2);
+        }
+    }
+    j->sounds = has_audio;
     if (st == 0) {
         int64_t wcfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0};
         if (j->video_index >= 0 && j->copy.mode == 0) {
@@ -2953,8 +3117,8 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
             const AVCodecContext *a = j->r->audio[0].ctx;
             int64_t *track = wcfg + PION_FFMPEG_WCFG_CELLS;
             wcfg[PION_FFMPEG_WCFG_TRACKS] = 1;
-            track[PION_FFMPEG_ACFG_RATE] = a->sample_rate;
-            track[PION_FFMPEG_ACFG_CHANNELS] = a->ch_layout.nb_channels > 2 ? 2 : a->ch_layout.nb_channels;
+            track[PION_FFMPEG_ACFG_RATE] = j->joined ? PION_FFMPEG_JOB_SOUND_RATE : a->sample_rate;
+            track[PION_FFMPEG_ACFG_CHANNELS] = j->joined || a->ch_layout.nb_channels > 2 ? 2 : a->ch_layout.nb_channels;
             track[PION_FFMPEG_ACFG_BITRATE] = cfg[PION_FFMPEG_JCFG_ABITRATE];
         }
         wcfg[PION_FFMPEG_WCFG_THREADS] = cfg[PION_FFMPEG_JCFG_THREADS];
@@ -2964,14 +3128,15 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
         }
         if (st == 0 && j->copy.mode == 0 && j->video_index >= 0) {
             j->fps = (AVRational){(int)wcfg[PION_FFMPEG_WCFG_FPS_NUM], (int)wcfg[PION_FFMPEG_WCFG_FPS_DEN]};
-            j->bt709 = matrix_or_default(AVCOL_SPC_UNSPECIFIED, (int)wcfg[PION_FFMPEG_WCFG_HEIGHT]) == AVCOL_SPC_BT709;
+            // An encoder of FFmpeg's says by itself which matrix it is, by the height.
+            j->bt709 = (j->joined && j->encode) || matrix_or_default(AVCOL_SPC_UNSPECIFIED, (int)wcfg[PION_FFMPEG_WCFG_HEIGHT]) == AVCOL_SPC_BT709;
         }
         if (st == 0 && j->copy.mode != 0) {
             st = j->preview || j->video_index < 0 ? PION_FFMPEG_E_BAD_ARG : start_copy(j, in_url, out_url, wcfg);
         } else if (st == 0 && j->preview) {
             st = j->encode ? 0 : PION_FFMPEG_E_BAD_ARG;
         } else if (st == 0 && j->encode && j->video_index >= 0) {
-            st = start_outside(j->w, out_url, wcfg, j->r->fmt->streams[j->video_index]->codecpar);
+            st = start_outside(j->w, out_url, wcfg, j->r->fmt->streams[j->video_index]->codecpar, j->joined);
             j->out_video = st == 0 ? j->w->fmt->streams[0] : NULL;
         } else if (st == 0) {
             static const int64_t none[PION_FFMPEG_MCFG_CELLS] = {0};
@@ -3003,7 +3168,8 @@ static int32_t set_work(job_t *j, const char *texts, int64_t len, int own, const
     for (int i = 0; i < n; i++) {
         const int64_t *p = parts + (size_t)i * PION_FFMPEG_PART_CELLS;
         if (p[0] < 0 || p[1] <= p[0] || p[1] > INT64_MAX / 64 / n || p[2] < PION_FFMPEG_JOB_MIN_SPEED ||
-            p[2] > PION_FFMPEG_JOB_MAX_SPEED || p[4] < 0 || p[4] >= n_texts - own || p[5] < 0 || p[5] >= n_texts - own) {
+            p[2] > PION_FFMPEG_JOB_MAX_SPEED || p[6] < 0 || p[6] >= j->n_inputs || p[4] < 0 || p[4] >= n_texts - own || p[5] < 0 || p[5] >= n_texts - own ||
+            p[7] < 0 || p[7] >= n_texts - own) {
             return PION_FFMPEG_E_BAD_ARG;
         }
     }
@@ -3023,7 +3189,9 @@ static int32_t set_work(job_t *j, const char *texts, int64_t len, int own, const
         copy += strlen(copy) + 1;
     }
     chain_reset(&j->part_video);
+    chain_reset(&j->part_colours);
     j->part_video.text = NULL;
+    j->part_colours.text = NULL;
     free(j->parts);
     free(j->texts);
     j->parts = cells;
@@ -3035,8 +3203,9 @@ static int32_t set_work(job_t *j, const char *texts, int64_t len, int own, const
 
 int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int64_t *parts, int32_t n_parts,
                                  const int64_t *cfg) {
-    if (cfg == NULL || cfg[PION_FFMPEG_JCFG_THREADS] < 0 ||
-        cfg[PION_FFMPEG_JCFG_THREADS] > 1024) {
+    if (cfg == NULL || cfg[PION_FFMPEG_JCFG_THREADS] < 0 || cfg[PION_FFMPEG_JCFG_THREADS] > 1024 ||
+        cfg[PION_FFMPEG_JCFG_INPUTS] < 0 || cfg[PION_FFMPEG_JCFG_INPUTS] > PION_FFMPEG_JOB_MAX_PARTS ||
+        (cfg[PION_FFMPEG_JCFG_INPUTS] > 0 && cfg[PION_FFMPEG_JCFG_VIDEO] == 0)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     default_log_level();
@@ -3044,12 +3213,14 @@ int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int
     if (j == NULL) {
         return PION_FFMPEG_E_NOMEM;
     }
-    int32_t st = set_work(j, texts, texts_len, 4, parts, n_parts);
+    j->n_inputs = cfg[PION_FFMPEG_JCFG_INPUTS] > 0 ? (int)cfg[PION_FFMPEG_JCFG_INPUTS] : 1;
+    j->inputs = calloc((size_t)j->n_inputs, sizeof(*j->inputs));
+    int32_t st = j->inputs == NULL ? PION_FFMPEG_E_NOMEM : set_work(j, texts, texts_len, 3 + j->n_inputs, parts, n_parts);
     if (st == 0 && j->texts[0][0] == 0) {
         st = PION_FFMPEG_E_BAD_ARG; // no input
     }
     int64_t copy = cfg[PION_FFMPEG_JCFG_COPY];
-    if (copy < 0 || copy > PION_FFMPEG_JOB_COPY_PARTS || (copy == PION_FFMPEG_JOB_COPY_ALL && n_parts != 1)) {
+    if (copy < 0 || copy > PION_FFMPEG_JOB_COPY_PARTS || (copy != 0 && cfg[PION_FFMPEG_JCFG_INPUTS] != 0) || (copy == PION_FFMPEG_JOB_COPY_ALL && n_parts != 1)) {
         st = st != 0 ? st : PION_FFMPEG_E_BAD_ARG;
     }
     for (int i = 0; st == 0 && copy != 0 && i < n_parts; i++) {
@@ -3089,7 +3260,7 @@ static int32_t leave(pion_ffmpeg_slot_t *s, int rc) {
 int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_len, const int64_t *parts,
                                     int32_t n_parts, int32_t near_ok) {
     ENTER_JOB(j)
-    if (!j->preview || j->r->audio[0].index >= 0) {
+    if (!j->preview || j->sounds || j->n_inputs != 1) {
         return leave(s, PION_FFMPEG_E_BAD_ARG);
     }
     int32_t st = set_work(j, texts, texts_len, 1, parts, n_parts);

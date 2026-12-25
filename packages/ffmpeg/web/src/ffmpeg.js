@@ -107,12 +107,16 @@ class Ffmpeg {
 
   /** `value` when it is no failure and all went well with the `files` it worked on. */
   check(value, files = []) {
-    const cause = files.map((file) => file.takeFailure()).find(Boolean);
+    const failures = files.map((file) => file.takeFailure());
+    const which = failures.findIndex(Boolean);
+    const cause = failures[which];
     if (value >= 0 && !cause) return value;
     // FFmpeg may take a file that can no longer be read for one that ends there.
     const code = value >= 0 ? IO_ERROR : Number(value);
     this.core._pion_ffmpeg_strerror(code, this.cells, 256n);
-    throw new FfmpegError(code, this.text(this.cells), cause);
+    const error = new FfmpegError(code, this.text(this.cells), cause);
+    if (files[which]?.input !== undefined) error.input = files[which].input;
+    throw error;
   }
 
   /** Calls `f(pointer, length)` with a copy of `bytes`, NUL-terminated beyond its length. */
@@ -156,14 +160,22 @@ class Ffmpeg {
     }
   }
 
-  openJob(blob, output, o) {
-    const input = this.files.add(inputFile(blob));
+  /**
+   * `inputs`: `{ blob, decodeOutside, sound }` of each file; `joined`: they need not be alike, see job_open in
+   * native/pion_ffmpeg_web.h. An error of one of them says which in `input`. A single file may be given as its Blob, with
+   * the rest in `o`.
+   */
+  openJob(from, output, o) {
+    const inputs = from instanceof Blob ? [{ blob: from, decodeOutside: o.decodeOutside, sound: o.audio }] : from;
+    const opened = inputs.map(({ blob }, input) => Object.assign(this.files.add(inputFile(blob)), { input }));
     const target = output && this.files.add(output); // none: a preview
-    const files = target ? [input, target] : [input];
-    const work = jobWork([input.path, target?.path ?? '', o.videoFilters, o.audioFilters], o.parts);
+    const files = target ? [...opened, target] : opened;
+    const [first, ...others] = opened.map((file) => file.path);
+    const work = jobWork([first, target?.path ?? '', o.videoFilters, o.audioFilters, ...others], o.parts);
     const cfg = [
-      Number(o.decodeOutside), Number(o.encodeOutside), Number(o.video), Number(o.audio),
+      Number(inputs[0].decodeOutside), Number(o.encodeOutside), Number(o.video), Number(o.audio),
       o.width, o.height, o.fpsNum, o.fpsDen, o.videoBitRate, o.audioBitRate, o.threads ?? 1, o.copy ?? COPY.NONE,
+      ...(o.joined ? [inputs.length, ...inputs.map(({ decodeOutside, sound }) => Number(decodeOutside) + 2 * Number(sound))] : [0]),
     ];
     try {
       const h = this.withBytes(work.texts, (t, n) =>
@@ -171,8 +183,8 @@ class Ffmpeg {
           this.withNumbers(cfg, (c) => this.check(this.core._pion_ffmpeg_web_job_open(t, n, p, o.parts.length, c), files))));
       return new Job(this, h, files);
     } catch (error) {
-      input.remove();
-      target?.remove();
+      for (const file of files) file.remove();
+      error.input ??= o.parts[0].input ?? 0;
       throw error;
     }
   }
@@ -188,7 +200,7 @@ function jobWork(first, parts) {
     return filters.get(text);
   };
   const cells = parts.flatMap((p) => [
-    p.startUs, p.endUs, p.speed * 1e6, Number(p.keepPitch ?? true), named(p.videoFilters), named(p.audioFilters),
+    p.startUs, p.endUs, p.speed * 1e6, Number(p.keepPitch ?? true), named(p.videoFilters), named(p.audioFilters), p.input ?? 0, named(p.colourFilters),
   ]);
   return { cells, texts: encode([...first, ...filters.keys()].map((s) => `${s}\0`).join('')) };
 }

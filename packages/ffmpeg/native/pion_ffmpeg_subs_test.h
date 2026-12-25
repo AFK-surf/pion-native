@@ -1268,30 +1268,24 @@ static int has_bitmaps(void) {
 }
 
 static void test_bitmaps(void) {
-    static const struct {
-        void (*run)(void);
-        const char *what;
-    } all[] = {
-        {test_bitmaps_pgs, "PGS"},
-        {test_bitmaps_choice, "which stream"},
-        {test_bitmaps_long, "seeks in a long film"},
-        {test_bitmaps_dvd, "DVD"},
-        {test_bitmaps_dvb, "DVB"},
-        {test_bitmaps_idx, "an .idx with its .sub"},
-        {test_bitmaps_damaged, "damaged and cut off"},
-        {test_bitmaps_silent, "damage that FFmpeg says nothing of"},
-        {test_bitmaps_cancel, "closed at work"},
-        {test_bitmaps_burnt, "burnt in"},
-        {test_bitmaps_hdr, "on HDR"},
-        {test_bitmaps_deep, "on a film of 10 bits"},
-        {test_bitmaps_race, "from several threads"},
+    static const test_t all[] = {
+        {test_bitmaps_pgs, "PGS", 0},
+        {test_bitmaps_choice, "which stream", ONE_THREAD},
+        {test_bitmaps_long, "seeks in a long film", ONE_THREAD},
+        {test_bitmaps_dvd, "DVD", ONE_THREAD},
+        {test_bitmaps_dvb, "DVB", ONE_THREAD},
+        {test_bitmaps_idx, "an .idx with its .sub", ONE_THREAD},
+        {test_bitmaps_damaged, "damaged and cut off", ONE_THREAD},
+        {test_bitmaps_silent, "damage that FFmpeg says nothing of", ONE_THREAD},
+        {test_bitmaps_cancel, "closed at work", 0},
+        {test_bitmaps_burnt, "burnt in", ONE_THREAD},
+        {test_bitmaps_hdr, "on HDR", ONE_THREAD},
+        {test_bitmaps_deep, "on a film of 10 bits", ONE_THREAD},
+        {test_bitmaps_race, "from several threads", 0},
     };
     if (!has_bitmaps()) {
         return;
     }
-    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
-        all[i].run();
-        printf("ok subtitles that are pictures: %s\n", all[i].what);
-    }
+    run_tests(all, (int)(sizeof(all) / sizeof(all[0])), 1, 1);
 }
 #undef U

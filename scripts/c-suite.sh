@@ -151,6 +151,8 @@ fi
 FFMPEG_LIBS="libavfilter libavformat libavcodec libswscale libswresample libavutil"
 # shellcheck disable=SC2086 # word-split the list on purpose
 FFMPEG_FLAGS=$(pkg-config --cflags --libs $FFMPEG_LIBS 2>/dev/null || true)
+# shellcheck disable=SC2086 # word-split the list on purpose
+FFMPEG_CFLAGS=$(pkg-config --cflags $FFMPEG_LIBS 2>/dev/null || true)
 case " $PKGS " in
   *" ffmpeg "*)
     if [ -z "$FFMPEG_FLAGS" ]; then
@@ -232,6 +234,12 @@ run_one() { # pkg variant flags...
   shift 2
   bin="$WORK/${pkg}_$variant"
   log="$bin.log"
+  # {{{ ffmpeg
+  if [ "$pkg" = ffmpeg ]; then
+    ffmpeg_one "$@"
+    return
+  fi
+  # }}}
   src="$ROOT/packages/$pkg/native"
   if [ "$pkg" = gpu ] && [ "$OS" = Darwin ]; then
     set -- "$@" "$bin.core.o" "$bin.metal.o"
@@ -309,6 +317,21 @@ sqlite_link() {
 # }}}
 
 # {{{ ffmpeg
+# The tests of one build in three parts side by side: a test alone may take 10 s. It passes when all of them do.
+ffmpeg_parts() { # command...
+  part_pids=""
+  for part in 1 2 3; do
+    "$@" "$part/3" >"$log.$part" 2>&1 &
+    part_pids="$part_pids $!"
+  done
+  parts_rc=0
+  for pid in $part_pids; do
+    wait "$pid" || parts_rc=1
+  done
+  cat "$log.1" "$log.2" "$log.3"
+  return "$parts_rc"
+}
+
 # The bridge with libraries of another major version than its headers.
 ffmpeg_versions() {
   # shellcheck disable=SC2046 # word-split flag lists on purpose
@@ -317,20 +340,51 @@ ffmpeg_versions() {
     release_slot && "$WORK/ffmpeg_versions"
 }
 
-# Reading and writing over the network, with servers of its own on the loopback interface (TCP only).
-ffmpeg_net() { # variant flags...
-  bin="$WORK/ffmpeg_net_$1"
-  runner=""
-  if [ "$1" = tsan ]; then runner=$TSAN_RUN; fi
+ffmpeg_compile() { # unit flags...
+  unit=$1
   shift
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
-  $CC -std=c11 "$@" -Wall -Wextra -Werror "$ROOT/packages/ffmpeg/native/pion_ffmpeg.c" \
-    "$ROOT/packages/ffmpeg/native/pion_ffmpeg_net_test.c" $(libs_for ffmpeg) -o "$bin" &&
-    release_slot && $runner "$bin"
+  $CC -std=c11 "$@" -Wall -Wextra -Werror $(defs_for ffmpeg) $FFMPEG_CFLAGS \
+    -c "$ROOT/packages/ffmpeg/native/$unit.c" -o "$bin.$unit.o" >"$bin.$unit.log" 2>&1
 }
 
-ffmpeg_net_variant() { # variant flags...
-  submit ffmpeg piece "$WORK/ffmpeg_net.$1" ffmpeg_net "$@"
+# Reading and writing over the network, with servers of its own on the loopback interface (TCP only).
+ffmpeg_net() { # flags...
+  # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
+  $CC "$@" "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_net_test.o" $(libs_for ffmpeg) -o "${bin}_net" &&
+    $runner "${bin}_net"
+}
+
+# One build of the bridge, linked into its tests and into those over the network. The tests take the compiler longest,
+# so the other two files are compiled beside them.
+ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
+  runner=""
+  if [ "$variant" = tsan ]; then runner=$TSAN_RUN; fi
+  { ffmpeg_compile pion_ffmpeg "$@" && ffmpeg_compile pion_ffmpeg_net_test "$@"; } &
+  others=$!
+  compiled=0
+  ffmpeg_compile pion_ffmpeg_test "$@" || compiled=1
+  wait "$others" || compiled=1
+  cat "$bin".pion_ffmpeg*.log >"$log"
+  # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
+  if [ "$compiled" = 0 ] &&
+    $CC "$@" "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_test.o" $(libs_for ffmpeg) -o "$bin" >>"$log" 2>&1; then
+    piece "$WORK/ffmpeg_net.$variant" ffmpeg_net "$@" &
+    net=$!
+    release_slot
+    if run_test ffmpeg ffmpeg_parts $runner "$bin" >>"$log" 2>&1; then
+      echo "ok   ffmpeg $variant: $(tail -n 1 "$log")"
+      wait "$net" || return 1
+      return 0
+    fi
+    wait "$net" || :
+  else
+    echo "not built" >"$WORK/ffmpeg_net.$variant.log"
+    touch "$WORK/ffmpeg_net.$variant.error"
+  fi
+  echo "FAIL ffmpeg $variant" >"$bin.failed"
+  echo "FAIL ffmpeg $variant"
+  return 1
 }
 # }}}
 
@@ -806,7 +860,6 @@ fi
 # {{{ ffmpeg
 if has ffmpeg; then
   submit ffmpeg piece "$WORK/ffmpeg_versions.o2" ffmpeg_versions
-  variants ffmpeg_net_variant
 fi
 # }}}
 # {{{ fs_ops

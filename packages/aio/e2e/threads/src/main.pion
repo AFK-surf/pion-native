@@ -335,6 +335,49 @@ fn tasks(io : aio::Io, w : World) -> Unit {
   io.close_listener(l)
 }
 
+/// `Io::all`, also with more items than tasks, and where nothing runs side by side.
+fn everyone(w : World, backend : aio::Backend) -> Unit {
+  let io = must(aio::Io::open(w, backend~, tasks=3), "open for all")
+  let items = []
+  for i in 0..<20 {
+    items.push(i)
+  }
+  let got = must(io.all(items, fn(i) { io.sleep((i % 3).to_int64())?; Ok(i * i) }), "all")
+  expect(got.length() == 20, "one result for each")
+  for i in 0..<20 {
+    expect(got[i] == i * i, "in the order of the items")
+  }
+  expect(must(io.all([], fn(i : Int) { Ok(i) }), "none").is_empty(), "nothing to do")
+  // The first error stops those that wait, and those behind them never start.
+  let ran = AtomicInt::new(0)
+  let t = clock_monotonic_us()
+  let r = io.all(
+    items,
+    fn(i) {
+      ran.fetch_add(1)
+      if i == 0 {
+        Err(aio::IoError::Os(2))
+      } else {
+        io.sleep(3600000L)
+      }
+    },
+  )
+  refused(r, aio::IoError::Os(2), "the first error")
+  expect(ran.load() <= 4, "no new ones after an error")
+  expect(clock_monotonic_us() - t < 20000000L, "nobody waited to the end")
+  // All of them have ended, and `io` goes on.
+  must(io.all([1, 2, 3], fn(_i) { io.check() }), "after an error")
+  if backend != aio::Backend::Single {
+    // Whoever is canceled while it waits for its own ones stops them, too.
+    io.group(fn(g) {
+      let f = must(io.concurrent(g, fn() { io.all([1, 2], fn(_i) { io.sleep(3600000L) }) is Err(aio::IoError::Canceled) }), "outer")
+      expect(io.cancel(f), "canceled from outside")
+    })
+  }
+  must(io.shutdown(), "shutdown after all")
+  refused(io.all([], fn(i : Int) { Ok(i) }), aio::IoError::Closed, "all of nothing after shutdown")
+}
+
 /// Both ends of one connection, made in one batch: that works on one thread too.
 fn pair(io : aio::Io, l : aio::Listener, port : Int) -> (aio::Conn, aio::Conn) {
   let b = must(io.batch(ops=2), "batch")
@@ -488,6 +531,7 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
   alone(io)
   mixed_up(io)
   files(io, dir + "/" + name)
+  everyone(w, backend)
   if backend == aio::Backend::Single {
     let r = io.group(fn(g) { io.concurrent(g, fn() { 1 }) is Err(aio::IoError::NoConcurrency) })
     expect(r, "one thread cannot promise side by side")

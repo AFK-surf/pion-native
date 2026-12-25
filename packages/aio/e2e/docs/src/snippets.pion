@@ -30,3 +30,9 @@ pub fn read_two(io : aio::Io, file : aio::File, into : Bytes) -> Result[Unit, ai
   b.close()
   Ok(())
 }
+
+/// How long some files are.
+pub fn sizes(io : aio::Io, files : Array[aio::File]) -> Result[Array[Int64], aio::IoError] {
+  let sizes = io.all(files, fn(f) { io.size(f) })?
+  Ok(sizes)
+}

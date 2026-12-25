@@ -77,6 +77,7 @@ check_fmt() {
 check() {
   ok_json "$PIONC" check --json . &&
     ok_json "$PIONC" check --json packages/aio/examples/echo &&
+    ok_json "$PIONC" check --json packages/aio/examples/fetch &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke || return 1
   if with_ffmpeg; then

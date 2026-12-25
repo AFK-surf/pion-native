@@ -350,6 +350,58 @@ pub fn Io::wait[T : Send](_self : Io, f : Future[T]) -> T {
   }
 }
 
+/// Runs `f` for each of `items` side by side and gives what they returned, in the order of `items`. The first error stops
+/// the others, and is returned once all of them have ended. With no room for a task of its own, the next item waits until
+/// one is done; so no item may wait for one behind it. What the others had returned before an error is dropped: a `Conn` or
+/// `File` among it stays open until `Io::shutdown`.
+/// Errors: those of `f`, `Canceled`, `Closed` (the `Io` was shut down).
+pub fn Io::all[A : Send, T : Send](
+  self : Io,
+  items : Array[A],
+  move f : (A) -> Result[T, IoError],
+) -> Result[Array[T], IoError] {
+  self.check()?
+  let out : Array[Option[T]] = []
+  for _ in items {
+    out.push(None)
+  }
+  self.group(fn(g) {
+    let ended : Channel[(Int, Result[T, IoError])] = Channel::new(items.length() + 1)
+    let mut next = 0
+    let mut running = 0
+    while next < items.length() || running > 0 {
+      if next < items.length() {
+        let i = next
+        let item = items[i]
+        match self.concurrent(g, fn() { let _ = ended.send((i, f(item))) }) {
+          Ok(_) => { next = next + 1; running = running + 1; continue }
+          Err(e) => if !e.busy() { self.cancel_group(g); return Err(e) }
+        }
+        if running == 0 {
+          match f(item) {
+            Ok(v) => out[i] = Some(v)
+            Err(e) => return Err(e)
+          }
+          next = next + 1
+          continue
+        }
+      }
+      match ended.recv() {
+        Some((i, Ok(v))) => out[i] = Some(v)
+        Some((_, Err(e))) => { self.cancel_group(g); return Err(e) }
+        None => panic("aio: a task ended without a result")
+      }
+      running = running - 1
+    }
+    Ok(())
+  })?
+  let got : Array[T] = []
+  for v in out {
+    if v is Some(x) { got.push(x) }
+  }
+  Ok(got)
+}
+
 /// Asks the task to stop, waits until it has returned, and gives what it returned.
 pub fn Io::cancel[T : Send](self : Io, f : Future[T]) -> T {
   if f.task > 0L {

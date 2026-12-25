@@ -175,6 +175,20 @@ pub fn Io::wait[T : Send](_self : Io, f : Future[T]) -> T
 
 What the task returned; may be asked again. Waits as long as it takes: a thread outside of this Io may still bring what the task waits for.
 
+### `Io::all`
+
+```pion
+pub fn Io::all[A : Send, T : Send](
+  self : Io,
+  items : Array[A],
+  move f : (A) -> Result[T, IoError],
+) -> Result[Array[T], IoError]
+```
+
+Runs `f` for each of `items` side by side and gives what they returned, in the order of `items`. The first error stops the others, and is returned once all of them have ended. With no room for a task of its own, the next item waits until one is done; so no item may wait for one behind it. What the others had returned before an error is dropped: a `Conn` or `File` among it stays open until `Io::shutdown`.
+
+- **Errors**: those of `f`, `Canceled`, `Closed` (the `Io` was shut down).
+
 ### `Io::cancel`
 
 ```pion

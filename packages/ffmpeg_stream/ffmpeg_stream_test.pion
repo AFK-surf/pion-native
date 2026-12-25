@@ -384,11 +384,15 @@ fn put_parts(site : Site, name : String, parts : Array[Bytes], ending : String) 
 // Playlists
 // ---------------------------------------------------------------------------------------------
 
-fn segments(s : String) -> ImmArray[Segment] {
+fn media(s : String) -> Media {
   match good(parse_playlist(ROOT, text(s), []), "parse") {
-    Segments(list) => list
+    Segments(m) => m
     Menu(_) => panic("a menu")
   }
+}
+
+fn segments(s : String) -> ImmArray[Segment] {
+  media(s).list
 }
 
 fn refused(s : String) -> String {
@@ -402,8 +406,11 @@ test "the examples of RFC 8216, section 8" {
   expect(simple.length() == 3 && simple[2].start_us == 18018000L && simple[2].duration_us == 3003000L, "8.1")
   expect(simple[0].place.url == "http://media.example.com/first.ts" && simple[0].lock is None, "8.1 address")
 
-  let live = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:8\n#EXT-X-MEDIA-SEQUENCE:2680\n#EXTINF:7.975,\nhttps://priv.example.com/fileSequence2680.ts\n#EXTINF:7.941,\nhttps://priv.example.com/fileSequence2681.ts\n"
-  expect(refused(live) == "not supported: a live stream", "8.2: " + refused(live))
+  let live = media(
+    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:8\n#EXT-X-MEDIA-SEQUENCE:2680\n#EXTINF:7.975,\nhttps://priv.example.com/fileSequence2680.ts\n#EXTINF:7.941,\nhttps://priv.example.com/fileSequence2681.ts\n#EXTINF:7.975,\nhttps://priv.example.com/fileSequence2682.ts\n",
+  )
+  expect(live.is_live && live.target_us == 8000000L && live.back_us == 24000000L, "8.2")
+  expect(live.list[2].number == 2682L && live.list[2].start_us == 15916000L, "8.2 numbers")
 
   // 8.3, with the end that makes it one on demand.
   let locked = segments(
@@ -478,9 +485,19 @@ test "playlists that are damaged or cannot be played say so" {
   expect(some(two[0].lock).key.url == "https://media.example.com/show/k", "the key it knows")
 }
 
+test "playlists that break a rule which changes nothing are played" {
+  let m = media("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:3.5,\na.ts\n#EXTINF:2,\nb.ts\n#EXT-X-ENDLIST\n")
+  expect(m.list.length() == 2 && m.list[1].start_us == 3500000L, "longer than the target")
+  let data = text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,CLOSED-CAPTIONS=NONE\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000,SUBTITLES=\"none\"\nb.m3u8\n")
+  match good(parse_playlist(ROOT, data, []), "a menu") {
+    Menu(m) => expect(m.qualities.length() == 2, "\{m.qualities.length()} qualities")
+    Segments(_) => panic("no menu")
+  }
+}
+
 test "DASH is not HLS" {
   let mpd = "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\"><Period/></MPD>"
-  for list in [mpd, "<?xml version=\"1.0\"?>\n" + mpd, "\n <?xml version=\"1.0\"?><d:MPD xmlns:d=\"urn:mpeg:dash:schema:mpd:2011\"/>"] {
+  for list in [mpd, "\u{FEFF}" + mpd, "<?xml version=\"1.0\"?>\n" + mpd, "\n <?xml version=\"1.0\"?><d:MPD xmlns:d=\"urn:mpeg:dash:schema:mpd:2011\"/>"] {
     expect(refused(list) == "not supported: DASH", refused(list))
   }
   expect(refused("<html></html>").starts_with("the playlist is damaged"), "a page is no playlist")
@@ -994,6 +1011,26 @@ test "what cannot be fetched: again, left out, or the end" {
   let third = must_ask(s, "the one after it")
   expect(third.url.ends_with("a2.ts") && third.tries == 0, "others go on")
   s.close()
+
+  // Only what an earlier try did not have is a reason to go on waiting.
+  let (s, _, a) = begin()
+  let is_heard = fn(a : Ask, bytes : Int) -> Bool {
+    s.state.with_lock(fn(st) { st.heard_ms = [5L, 5L] })
+    let _ = s.give(a.id, Bytes::new(bytes))
+    s.state.with_lock(fn(st) { st.heard_ms[0] }) != 5L
+  }
+  expect(is_heard(a, 500), "500 more")
+  s.fail(a.id, Failure::Retry(0L))
+  let a = must_ask(s, "again")
+  expect(!is_heard(a, 1000) && !is_heard(a, 500), "the same 1500")
+  expect(is_heard(a, 1), "one more")
+  s.fail(a.id, Failure::Retry(0L))
+  let a = must_ask(s, "and again")
+  expect(!is_heard(a, 1000), "the same 1000")
+  s.fail(a.id, Failure::Retry(0L))
+  let a = must_ask(s, "a third time")
+  expect(!is_heard(a, 1501) && is_heard(a, 1), "the most there ever was counts")
+  s.close()
   let _ = r
 
   let (s, r, a) = begin()
@@ -1114,7 +1151,7 @@ test "memory: one thread is sent for a key, not left waiting for room" {
   s.fail(k.id, Failure::Retry(20L)) // not yet, so the second segment is next
   let b = must_ask(s, "second")
   expect(b.url.ends_with("a1.ts") && s.give(b.id, Bytes::new(5000)) == Taken::Wait, "too much")
-  expect(s.state.with_lock(fn(st) { st.room(b.id) }) is Some(false), "leaves the second one")
+  expect(s.state.with_lock(fn(st) { st.room(b.id, 0L) }) is Some(false), "leaves the second one")
   let pause = right(ffmpeg::Bell::new(), "bell")
   let _ = pause.wait(0L, Some(30L))
   let _ = pause.close()
@@ -1167,4 +1204,613 @@ test "a redirect moves what a playlist names" {
   expect(urls[0] == "https://cdn.example.net/v2/seg.ts" && urls[1] == "https://cdn.example.net/top.ts", urls[0] + " " + urls[1])
   let _ = site
   s.close()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live streams. Here the tests say what time it is when something is asked for.
+// ---------------------------------------------------------------------------------------------
+
+/// The segments `from` to before `to` of a film in seconds, as a server lists them at some moment.
+fn live_list(name : String, from : Int, to : Int, ended : Bool = false, extinf : String = "1.0", first : Int = 0, date : Bool = false) -> String {
+  let mut out = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:\{from + first}\n"
+  for i in from..<to {
+    if date {
+      let s = if i < 10 { "0\{i}" } else { "\{i}" }
+      out = out + "#EXT-X-PROGRAM-DATE-TIME:2026-12-25T10:00:\{s}.000Z\n"
+    }
+    out = out + "#EXTINF:" + extinf + ",\n\{name}\{i}.ts\n"
+  }
+  if ended { out + "#EXT-X-ENDLIST\n" } else { out }
+}
+
+fn ask_at(s : Stream, now : Int64) -> Option[Ask] {
+  s.pump()
+  match s.state.with_lock(fn(st) { st.plan(now) }) {
+    Ask(a) => Some(a)
+    _ => None
+  }
+}
+
+fn Site::serve_at(self : Site, s : Stream, now : Int64) -> Unit {
+  while let Some(a) = ask_at(s, now) {
+    self.answer(s, a)
+  }
+}
+
+/// When it looks at the playlist again if nothing else happens.
+fn due(s : Stream) -> Int64 {
+  match s.state.with_lock(fn(st) { st.reloads() }) {
+    list => {
+      expect(!list.is_empty(), "nothing is to be loaded again")
+      list[0].1
+    }
+  }
+}
+
+/// Reads up to the picture at `until_us`, which it takes too.
+fn read_to(r : StreamReader, seen : Seen, until_us : Int64) -> Unit {
+  while seen.pictures.is_empty() || seen.pictures[seen.pictures.length() - 1].pts_us < until_us - 25L {
+    seen.take(some(good(r.read_frame(), "read to \{until_us}")))
+  }
+}
+
+/// The same while the server answers between any two frames.
+fn play_to(site : Site, s : Stream, now : Int64, r : StreamReader, seen : Seen, until_us : Int64) -> Unit {
+  while seen.pictures.is_empty() || seen.pictures[seen.pictures.length() - 1].pts_us < until_us - 25L {
+    site.serve_at(s, now)
+    seen.take(some(good(r.read_frame(), "play to \{until_us}")))
+  }
+}
+
+fn play_out(site : Site, s : Stream, now : Int64, r : StreamReader, seen : Seen) -> Unit {
+  while true {
+    site.serve_at(s, now)
+    match good(r.read_frame(), "play to the end") {
+      Some(f) => seen.take(f)
+      None => return
+    }
+  }
+}
+
+/// How much later than in the film pictures come: a stream begins where its first segment does, whose sound may be a
+/// little ahead.
+fn late_by(seen : Seen, first : ffmpeg::VideoFrame) -> Int64 {
+  let by = seen.pictures[0].pts_us - first.pts_us
+  expect(by.abs() < 100000L, "\{by} us off")
+  by
+}
+
+test "live: begins near the end, looks for more in time, and ends when the server says so" {
+  let whole = film("mpegts", 64, 48, 12)
+  let want = read_file(whole, ffmpeg::read_options())
+  let site = Site::new()
+  let _ = put_parts(site, "a", cut_ts(whole), "ts")
+  site.put("index.m3u8", text(live_list("a", 0, 6)))
+  let s = good(Stream::open(ROOT, options()), "open")
+  let t = 1000000L
+  site.serve_at(s, t)
+  expect(site.asked.length() == 4 && site.asked[1].ends_with("/a3.ts") && site.asked[3].ends_with("/a5.ts"), "from the third last")
+  let info = some(s.info())
+  expect(info.is_live && info.from_us == 0L && info.duration_us == 6000000L, "info")
+  expect(due(s) == t + 1000L, "after a target duration")
+  expect(ask_at(s, t + 999L) is None, "not before")
+
+  // Nothing new: again after half of it. An older copy is nothing new either.
+  site.serve_at(s, t + 1000L)
+  expect(due(s) == t + 1500L && site.asked.length() == 5, "after half of it")
+  site.put("index.m3u8", text(live_list("a", 0, 5)))
+  site.serve_at(s, t + 1500L)
+  expect(due(s) == t + 2000L && some(s.info()).duration_us == 6000000L, "an older copy")
+
+  site.put("index.m3u8", text(live_list("a", 2, 8)))
+  site.serve_at(s, t + 2000L)
+  expect(site.asked[site.asked.length() - 1].ends_with("/a7.ts") && due(s) == t + 3000L, "two more")
+  let info = some(s.info())
+  expect(info.from_us == 2000000L && info.duration_us == 8000000L, "the range moves")
+  let r = good(s.reader(), "reader")
+  let seen = Seen::{ pictures: [], sounds: [] }
+  read_to(r, seen, 6000000L)
+  site.put("index.m3u8", text(live_list("a", 6, 12, ended=true)))
+  site.serve_at(s, t + 3000L)
+  expect(!some(s.info()).is_live && ask_at(s, t + 99999L) is None, "it is over")
+  while let Some(f) = good(r.read_frame(), "the rest") {
+    seen.take(f)
+  }
+  in_order(seen, "live")
+  same_pictures(seen.pictures, part(want.pictures, 75, 300, []), late_by(seen, want.pictures[75]), "live")
+  for h in s.skipped() {
+    panic("a hole at \{h.at_us} for \{h.duration_us}, sound: \{h.is_sound}")
+  }
+  let mut n = 0
+  for a in site.asked {
+    if a.ends_with("/a7.ts") {
+      n = n + 1
+    }
+  }
+  expect(n == 1, "each segment once")
+  s.close()
+}
+
+test "live: seeks stay within what the server has" {
+  let site = Site::new()
+  let _ = put_parts(site, "a", cut_ts(film("mpegts", 64, 48, 12)), "ts")
+  site.put("index.m3u8", text(live_list("a", 0, 4)))
+  let s = good(Stream::open(ROOT, options()), "open")
+  let t = 1000000L
+  site.serve_at(s, t)
+  site.put("index.m3u8", text(live_list("a", 3, 11)))
+  site.serve_at(s, t + 1000L)
+  let r = good(s.reader(), "reader")
+  for c in [(0L, 3000000L), (5520000L, 5520000L), (99000000L, 8000000L)] {
+    s.seek(c.0)
+    site.serve_at(s, t + 1000L)
+    let seen = Seen::{ pictures: [], sounds: [] }
+    read_to(r, seen, 0L)
+    let off = seen.pictures[0].pts_us - c.1
+    expect(off > -40025L && off < 100000L, "seek to \{c.0}: \{seen.pictures[0].pts_us}")
+  }
+  s.close()
+
+  // A seek before the playlist is there counts, and one of a playlist that keeps everything goes to the start.
+  let s = good(Stream::open(ROOT, options()), "open")
+  s.seek(0L)
+  site.serve_at(s, t)
+  expect(site.asked[site.asked.length() - 8].ends_with("/a3.ts"), "from the start")
+  s.close()
+}
+
+test "live: who is too slow goes on with the first there is, and is told of the hole" {
+  let site = Site::new()
+  let _ = put_parts(site, "a", cut_ts(film("mpegts", 64, 48, 20)), "ts")
+  site.put("index.m3u8", text(live_list("a", 0, 5)))
+  let s = good(Stream::open(ROOT, StreamOptions::{ ..options(), ahead: 2 }), "open")
+  let t = 1000000L
+  site.serve_at(s, t) // 2 and 3
+  let r = good(s.reader(), "reader")
+  site.put("index.m3u8", text(live_list("a", 6, 11)))
+  site.serve_at(s, t + 1000L)
+  let holes = s.skipped()
+  expect(holes.length() == 1 && holes[0].at_us == 4000000L && holes[0].duration_us == 2000000L, "the hole")
+  let seen = Seen::{ pictures: [], sounds: [] }
+  play_to(site, s, t + 1000L, r, seen, 7000000L)
+  in_order(seen, "hole")
+  expect((seen.pictures[50].pts_us - 6000000L).abs() < 100000L, "goes on at \{seen.pictures[50].pts_us}")
+  // Again, further than any number both playlists have.
+  site.put("index.m3u8", text(live_list("a", 14, 20, ended=true)))
+  site.serve_at(s, t + 2000L)
+  play_out(site, s, t + 2000L, r, seen)
+  let last = seen.pictures[seen.pictures.length() - 1].pts_us
+  expect((last - 19960000L).abs() < 100000L, "ends at \{last}")
+  let holes = s.skipped()
+  expect(holes.length() == 2 && holes[1].at_us + holes[1].duration_us == 14000000L, "\{holes.length()} holes")
+  in_order(seen, "two holes")
+  s.close()
+}
+
+test "live: sound and other qualities whose playlists begin elsewhere" {
+  for case in 0..<3 { // dates; the same numbers; neither: they end together
+    let site = Site::new()
+    let small = film("mpegts", 64, 48, 12, sound=false)
+    let large = film("mpegts", 128, 96, 12, sound=false)
+    let sound = film("mpegts", 64, 48, 12, pictures=false)
+    let _ = put_parts(site, "s", cut_ts(small), "ts")
+    let _ = put_parts(site, "l", cut_ts(large), "ts")
+    let tones = cut_ts_each_second(sound)
+    let _ = put_parts(site, "t", tones, "ts")
+    let date = case == 0
+    let first = if case == 1 { 0 } else { 500 }
+    site.put(
+      "index.m3u8",
+      text(
+        "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"g\",NAME=\"One\",DEFAULT=YES,URI=\"t.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO=\"g\"\ns.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"g\"\nl.m3u8\n",
+      ),
+    )
+    let lists = fn(from : Int, to : Int, ended : Bool) -> Unit {
+      let other = if case == 2 { from } else { from + 1 }
+      site.put("s.m3u8", text(live_list("s", from, to, ended~, date~)))
+      site.put("l.m3u8", text(live_list("l", other, to, ended~, date~, first~)))
+      site.put("t.m3u8", text(live_list("t", other, to, ended~, date~, first=first * 2)))
+    }
+    lists(0, 6, false)
+    let s = good(Stream::open(ROOT, StreamOptions::{ ..options(), ahead: 2 }), "open")
+    let t = 1000000L
+    site.serve_at(s, t)
+    let r = good(s.reader(), "reader")
+    let seen = Seen::{ pictures: [], sounds: [] }
+    read_to(r, seen, 3000000L)
+    good(s.pick_quality(1), "pick")
+    site.serve_at(s, t)
+    lists(3, 9, false)
+    play_to(site, s, t + 1000L, r, seen, 6000000L)
+    lists(6, 12, true)
+    site.serve_at(s, t + 2000L)
+    play_out(site, s, t + 2000L, r, seen)
+    in_order(seen, "case \{case}")
+    for h in s.skipped() {
+      panic("case \{case}: a hole at \{h.at_us} for \{h.duration_us}, sound: \{h.is_sound}")
+    }
+    let a = read_file(small, ffmpeg::read_options()).pictures
+    let b = read_file(large, ffmpeg::read_options()).pictures
+    let mut turned = 0
+    while seen.pictures[turned].width == 64 {
+      turned = turned + 1
+    }
+    expect(turned == 50, "case \{case}: large from picture \{turned}")
+    same_pictures(seen.pictures, part(a, 75, 125, part(b, 125, 300, [])), late_by(seen, a[75]), "case \{case}")
+    let mut heard = 0L
+    for f in seen.sounds {
+      heard = heard + f.duration_us
+    }
+    expect((heard - 9000000L).abs() < 60000L, "case \{case}: \{heard} us of sound")
+    s.close()
+  }
+}
+
+/// MPEG-TS of sound alone, cut at the first packet of each second.
+fn cut_ts_each_second(whole : Bytes) -> Array[Bytes] {
+  let cuts : Array[Int] = []
+  let mut tables = 0
+  let mut at = 0
+  let mut begin = 0L
+  while at + 188 <= whole.length() {
+    let pid = (whole[at + 1].to_int() & 31) << 8 | whole[at + 2].to_int()
+    if pid == 0 {
+      tables = at
+    }
+    if pid == 256 && (whole[at + 1].to_int() & 64) != 0 {
+      let clock = some(clock_in(whole.slice(at, at + 188), "mpegts", None))
+      if cuts.is_empty() {
+        begin = clock
+      }
+      if clock - begin >= cuts.length().to_int64() * 1000000L {
+        cuts.push(if cuts.is_empty() { 0 } else { at })
+      }
+    }
+    at = at + 188
+  }
+  let _ = tables
+  // Each piece needs the tables of the first one.
+  let out : Array[Bytes] = []
+  let mut head = 0
+  while ((whole[head + 1].to_int() & 31) << 8 | whole[head + 2].to_int()) != 256 {
+    head = head + 188
+  }
+  for i, p in pieces_of(whole, cuts) {
+    if i == 0 {
+      out.push(p)
+    } else {
+      let all = Bytes::new(head + p.length())
+      for k in 0..<head {
+        all[k] = whole[k]
+      }
+      for k in 0..<p.length() {
+        all[head + k] = p[k]
+      }
+      out.push(all)
+    }
+  }
+  out
+}
+
+test "live: times follow the clock of the segments, not the rounded lengths of the playlist" {
+  let whole = film("mpegts", 64, 48, 20)
+  let site = Site::new()
+  let _ = put_parts(site, "a", cut_ts(whole), "ts")
+  let want = read_file(whole, ffmpeg::read_options()).pictures
+  site.put("index.m3u8", text(live_list("a", 0, 4, extinf="1.25")))
+  let s = good(Stream::open(ROOT, options()), "open")
+  let t = 1000000L
+  site.serve_at(s, t)
+  let r = good(s.reader(), "reader")
+  let seen = Seen::{ pictures: [], sounds: [] }
+  for i in 1..<17 {
+    site.put("index.m3u8", text(live_list("a", i, i + 4, extinf="1.25", ended=i == 16)))
+    site.serve_at(s, t + i.to_int64() * 1000L)
+    if i < 16 {
+      play_to(site, s, t + i.to_int64() * 1000L, r, seen, i.to_int64() * 1000000L + 250000L)
+    }
+  }
+  let shift = seen.pictures[0].pts_us - want[25].pts_us // the first that is played is the second
+  expect((shift - 250000L).abs() < 100000L, "\{shift}")
+  let end = some(s.info()).duration_us
+  expect((end - 20000000L - shift).abs() < 1000000L, "it ends at \{end}")
+  s.seek(17500000L)
+  site.serve_at(s, t + 20000L)
+  let f = Seen::{ pictures: [], sounds: [] }
+  read_to(r, f, 17400000L)
+  expect(f.pictures.length() == 1, "a seek finds its segment")
+  let i = ((f.pictures[0].pts_us - shift) / 40000L).to_int()
+  expect(f.pictures[0].rgba == want[i].rgba, "the picture of that time")
+  s.close()
+}
+
+test "live: lengths that are far off do not take the beginning away" {
+  let whole = film("mpegts", 64, 48, 11)
+  let want = read_file(whole, ffmpeg::read_options()).pictures
+  let site = Site::new()
+  let _ = put_parts(site, "a", cut_ts(whole), "ts")
+  let list = fn(to : Int) -> String {
+    let mut out = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MEDIA-SEQUENCE:0\n"
+    for i in 0..<to {
+      out = out + "#EXTINF:1.6,\na\{i}.ts\n"
+    }
+    out
+  }
+  site.put("index.m3u8", text(list(10)))
+  let s = good(Stream::open(ROOT, options()), "open")
+  let t = 1000000L
+  site.serve_at(s, t)
+  let r = good(s.reader(), "reader")
+  let seen = Seen::{ pictures: [], sounds: [] }
+  read_to(r, seen, 13000000L)
+  site.put("index.m3u8", text(list(11) + "#EXT-X-ENDLIST\n"))
+  site.serve_at(s, t + 5000L)
+  play_out(site, s, t + 5000L, r, seen)
+  in_order(seen, "to the end")
+  expect(seen.pictures[seen.pictures.length() - 1].rgba == want[274].rgba, "the last picture")
+  let info = some(s.info())
+  expect(info.from_us == 0L, "it goes back to \{info.from_us}")
+  s.seek(0L)
+  let all = Seen::{ pictures: [], sounds: [] }
+  play_out(site, s, t + 6000L, r, all)
+  in_order(all, "from the beginning")
+  expect(all.pictures.length() == 275 && all.pictures[0].rgba == want[0].rgba, "\{all.pictures.length()} pictures")
+  for i, p in all.pictures {
+    expect(p.rgba == want[i].rgba, "picture \{i}")
+  }
+  // 4 s less than the playlist says lie before what was played first, and that keeps its times.
+  let off = some(s.info()).from_us - all.pictures[0].pts_us
+  expect(off.abs() < 100000L, "it says that it begins \{off} us later than it does")
+  s.close()
+}
+
+test "live: another quality that goes further back begins at 0 too" {
+  let site = Site::new()
+  let _ = put_parts(site, "s", cut_ts(film("mpegts", 64, 48, 9)), "ts")
+  let _ = put_parts(site, "l", cut_ts(film("mpegts", 128, 96, 9)), "ts")
+  site.put(
+    "index.m3u8",
+    text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\ns.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nl.m3u8\n"),
+  )
+  site.put("s.m3u8", text(live_list("s", 3, 9, date=true)))
+  site.put("l.m3u8", text(live_list("l", 0, 9, date=true)))
+  let s = good(Stream::open(ROOT, options()), "open")
+  let t = 1000000L
+  site.serve_at(s, t)
+  let r = good(s.reader(), "reader")
+  let seen = Seen::{ pictures: [], sounds: [] }
+  read_to(r, seen, 3500000L)
+  good(s.pick_quality(1), "pick")
+  site.serve_at(s, t)
+  let from_us = some(s.info()).from_us
+  expect(from_us == 0L, "it goes back to \{from_us}")
+  s.seek(0L)
+  site.serve_at(s, t)
+  let first = Seen::{ pictures: [], sounds: [] }
+  read_to(r, first, 0L)
+  let p = first.pictures[0]
+  expect(p.width == 128 && p.pts_us >= 0L && p.pts_us < 100000L, "\{p.width} wide at \{p.pts_us}")
+  s.close()
+}
+
+test "live: breaks that leave the playlist without a word keep their clocks apart" {
+  let main = film("mpegts", 64, 48, 6)
+  let spot = film("mpegts", 96, 32, 6)
+  let site = Site::new()
+  let _ = put_parts(site, "a", cut_ts(main), "ts")
+  let _ = put_parts(site, "b", cut_ts(spot), "ts")
+  let head = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:"
+  let line = fn(n : String) -> String { "#EXTINF:1.0,\n" + n + ".ts\n" }
+  let cut = "#EXT-X-DISCONTINUITY\n"
+  site.put("index.m3u8", text(head + "0\n" + line("a0") + line("a1") + cut + line("b0") + line("b1")))
+  let s = good(Stream::open(ROOT, options()), "open")
+  let t = 1000000L
+  site.serve_at(s, t)
+  let r = good(s.reader(), "reader")
+  let seen = Seen::{ pictures: [], sounds: [] }
+  read_to(r, seen, 1500000L)
+  // No EXT-X-DISCONTINUITY-SEQUENCE says that one is gone.
+  site.put("index.m3u8", text(head + "3\n" + line("b1") + cut + line("a2") + line("a3") + "#EXT-X-ENDLIST\n"))
+  site.serve_at(s, t + 1000L)
+  while let Some(f) = good(r.read_frame(), "the rest") {
+    seen.take(f)
+  }
+  in_order(seen, "breaks")
+  expect(seen.pictures.length() == 125, "\{seen.pictures.length()} pictures")
+  for i, p in seen.pictures {
+    expect(p.width == (if i >= 25 && i < 75 { 96 } else { 64 }), "picture \{i} is \{p.width} wide")
+    let off = p.pts_us - 1000000L - i.to_int64() * 40000L
+    expect(off >= -25L && off < 150000L, "picture \{i} is \{off} us off")
+  }
+  s.close()
+}
+
+test "live: a server that has nothing new to say is as good as gone, one that fails is asked again" {
+  let site = Site::new()
+  let _ = put_parts(site, "a", cut_ts(film("mpegts", 64, 48, 6)), "ts")
+  site.put("index.m3u8", text(live_list("a", 0, 3)))
+  let s = good(Stream::open(ROOT, options()), "open")
+  let t = 1000000L
+  site.serve_at(s, t)
+  let heard = s.state.with_lock(fn(st) { st.heard_ms })
+  expect(s.state.with_lock(fn(st) { st.patience_ms() }) == 3000, "three segments")
+  s.state.with_lock(fn(st) { st.heard_ms = [heard[0] - 5L, heard[1]] })
+  site.serve_at(s, t + 1000L)
+  expect(s.state.with_lock(fn(st) { st.heard_ms[0] }) == heard[0] - 5L, "the same playlist is no sign of life")
+  let a = some(ask_at(s, t + 1500L))
+  s.fail(a.id, Failure::Retry(0L))
+  expect(s.state.with_lock(fn(st) { st.heard_ms[0] }) == heard[0] - 5L, "nor is the promise to try again")
+  let now = (ffmpeg::Bell::now_ms() + 10L).max(t + 1600L) // that clock is behind `t` where the system just started
+  let again = some(ask_at(s, now))
+  expect(again.kind == AskKind::Playlist && again.tries == 1, "again")
+  site.answer(s, again)
+  let next = some(ask_at(s, now + 1000L))
+  expect(next.tries == 0, "it counts anew")
+  s.fail(next.id, Failure::Stop)
+  let r = good(s.reader(), "reader")
+  let mut n = 0
+  let mut end = ""
+  while end == "" {
+    match r.read_frame() {
+      Ok(Some(Video(_))) => n = n + 1
+      Ok(Some(_)) => ()
+      Ok(None) => end = "the end"
+      Err(e) => end = e.message()
+    }
+  }
+  expect(n == 75 && end == "a playlist could not be fetched", "\{n} pictures, then \{end}")
+  s.close()
+}
+
+test "live: on a slow connection playlists leave room for what they list" {
+  let site = Site::new()
+  let _ = put_parts(site, "a", cut_ts(film("mpegts", 64, 48, 12)), "ts")
+  for most in [1, 2] {
+    site.put("index.m3u8", text(live_list("a", 0, 9)))
+    let s = good(Stream::open(ROOT, StreamOptions::{ ..options(), max_asks: most }), "open")
+    let mut now = 1000000L
+    let going : Array[Ask] = []
+    let mut parts = 0
+    let mut lists = 0
+    for _ in 0..<12 { // each answer takes three times as long as a segment lasts
+      while let Some(a) = ask_at(s, now) {
+        going.push(a)
+      }
+      expect(!going.is_empty() && going.length() <= most, "\{going.length()} asks")
+      now = now + 3000L
+      for a in going {
+        if a.kind == AskKind::Playlist {
+          lists = lists + 1
+        } else {
+          parts = parts + 1
+        }
+        site.answer(s, a)
+      }
+      going.clear()
+    }
+    expect(parts == 3 && lists >= 5, "\{most}: \{parts} segments, \{lists} playlists")
+    s.close()
+  }
+}
+
+test "live: a thread that waits for room still loads the playlist again" {
+  let site = Site::new()
+  let _ = put_parts(site, "a", cut_ts(film("mpegts", 64, 48, 12)), "ts")
+  site.put("index.m3u8", text(live_list("a", 0, 9)))
+  let s = good(Stream::open(ROOT, StreamOptions::{ ..options(), max_waiting_bytes: 1000L }), "open")
+  let now = 1000000L
+  site.answer(s, some(ask_at(s, now)))
+  site.answer(s, some(ask_at(s, now))) // the first segment, and nobody reads
+  let a = ask_at(s, now)
+  expect(a is None, "full")
+  s.state.with_lock(fn(st) {
+    let id = 1000L
+    st.open = plus(
+      st.open,
+      Open::{ id, item: segment_item(0, st.main.list[st.main.next]), url: "", size: 0L, pieces: [], ended: false, at_ms: now },
+    )
+    let at = some(st.overdue_ms())
+    expect(st.room(id, at - 1L) is None && st.room(id, at) is Some(false) && st.find(id) is None, "leaves in time")
+  })
+  expect(some(ask_at(s, due(s))).kind == AskKind::Playlist, "for the playlist")
+  s.close()
+}
+
+test "dates and the clocks within segments" {
+  expect(parse_date("1970-01-01T00:00:00Z") == Some(0L), "0")
+  expect(parse_date("2010-02-19T14:54:23.031+08:00") == Some(1266562463031000L), "RFC 8216, 4.3.2.6")
+  expect(parse_date("2024-02-29T23:59:59.5-0530") == Some(1709270999500000L), "a leap day")
+  for bad in ["", "2010", "2010-02-19", "2010-02-19T14:54:23", "2010-13-19T14:54:23Z", "2010-02-19T14:54:23+x", "x010-02-19T14:54:23Z"] {
+    expect(parse_date(bad) is None, bad)
+  }
+  let ts = cut_ts(film("mpegts", 64, 48, 3))
+  let a = some(clock_in(ts[0], "mpegts", None))
+  for i in 1..<3 {
+    let passed = some(clock_in(ts[i], "mpegts", None)) - a
+    expect((passed - i.to_int64() * 1000000L).abs() < 50000L, "ts \{i}: \{passed}")
+  }
+  // Only a header that is one, of pictures or sound, says a time.
+  let mut at = 0
+  while (ts[0][at + 1].to_int() & 95) != 65 || ts[0][at + 2].to_int() != 0 {
+    at = at + 188
+  }
+  let from = 4 + (if (ts[0][at + 3].to_int() & 32) != 0 { 1 + ts[0][at + 4].to_int() } else { 0 })
+  let clock = fn(k : Int, v : Int) -> Option[Int64] {
+    let p = ts[0].slice(at, at + 188)
+    if k >= 0 {
+      p[from + k] = v.to_byte()
+    }
+    clock_in(p, "mpegts", None)
+  }
+  expect(clock(-1, 0) == Some(a), "the first packet")
+  for id in [189, 192, 224, 239, 253] {
+    expect(clock(3, id) == Some(a), "stream \{id}")
+  }
+  for id in [188, 190, 191, 240, 248, 255] {
+    expect(clock(3, id) is None, "stream \{id}")
+  }
+  for case in [(6, 0), (6, 64), (7, 0), (9, 1), (9, 32), (11, 0), (13, 0)] {
+    expect(clock(case.0, case.1) is None, "byte \{case.0}")
+  }
+  let mp4 = cut_mp4(film("mp4", 64, 48, 3))
+  for i in 1..<4 {
+    let clock = some(clock_in(mp4[i], "mov", Some(mp4[0])))
+    expect((clock - (i - 1).to_int64() * 1000000L).abs() < 50000L, "mp4 \{i}: \{clock}")
+  }
+  // Damaged ones give any number or none.
+  let mut seed = 5L
+  for _ in 0..<3000 {
+    let init = mp4[0].slice(0, mp4[0].length())
+    let body = mp4[1].slice(0, 400)
+    for b in [init, body] {
+      seed = (seed * 1103515245L + 12345L) & 2147483647L
+      b[((seed >> 8) % b.length().to_int64()).to_int()] = ((seed >> 4) & 255L).to_int().to_byte()
+    }
+    let _ = clock_in(body, "mov", Some(init))
+  }
+}
+
+test "live: playlists that contradict each other are taken or refused, never a crash" {
+  let mut seed = 3L
+  let dice = fn(n : Int) -> Int {
+    seed = (seed * 1103515245L + 12345L) & 2147483647L
+    ((seed >> 8) % n.to_int64()).to_int()
+  }
+  let numbers = ["0", "1", "2", "5", "7", "100", "4611686018427387903", "9223372036854775807"]
+  for round in 0..<400 {
+    let s = good(Stream::open(ROOT, options()), "open")
+    let mut now = 1000000L
+    for step in 0..<12 {
+      let a = match ask_at(s, now) {
+        Some(a) => a
+        None => {
+          now = now + 1000L
+          if dice(4) == 0 {
+            s.seek(dice(20).to_int64() * 1000000L)
+          }
+          continue
+        }
+      }
+      if a.kind != AskKind::Playlist {
+        s.fail(a.id, if dice(2) == 0 { Failure::Skip } else { Failure::Retry(0L) })
+        continue
+      }
+      let mut list = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:\{1 + dice(3)}\n#EXT-X-MEDIA-SEQUENCE:\{numbers[dice(numbers.length())]}\n"
+      for i in 0..<dice(6) {
+        if dice(4) == 0 {
+          list = list + "#EXT-X-DISCONTINUITY\n"
+        }
+        if dice(4) == 0 {
+          list = list + "#EXT-X-PROGRAM-DATE-TIME:\{dice(10000) + 1000}-01-01T00:00:00Z\n"
+        }
+        list = list + "#EXTINF:\{dice(2)}.\{dice(5)},\nx\{i}.ts\n"
+      }
+      let _ = s.give(a.id, text(if dice(8) == 0 { list + "#EXT-X-ENDLIST\n" } else { list }))
+      s.done(a.id)
+      let _ = s.info()
+      let _ = step
+    }
+    let _ = round
+    s.close()
+  }
 }

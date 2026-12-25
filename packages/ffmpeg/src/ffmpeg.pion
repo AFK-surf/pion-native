@@ -1273,6 +1273,18 @@ extern "C" fn pion_ffmpeg_remux_describe(
   cover : Ptr,
   cover_len : Int64,
 ) -> Int
+extern "C" fn pion_ffmpeg_remux_track(
+  h : Int64,
+  path : Ptr,
+  path_len : Int64,
+  data : Ptr,
+  data_len : Int64,
+  stream : Int,
+  offset_us : Int64,
+  tags : Ptr,
+  tags_len : Int64,
+  n_tags : Int64,
+) -> Int
 extern "C" fn pion_ffmpeg_remux_start(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_remux_step(h : Int64, budget_ms : Int, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_remux_stream(h : Int64, index : Int) -> Int
@@ -1347,6 +1359,22 @@ pub fn clip(path : String) -> Clip {
   Clip::{ source: Source::File(path), start_us: 0L, end_us: None, hide_before_start: false }
 }
 
+/// Sound or subtitles of another file, beside all the clips. Make one with `track`.
+pub struct Track {
+  pub source : Source
+  /// `StreamInfo.index`. `None` is the best sound, else the first subtitles.
+  pub stream : Option[Int]
+  /// Where its beginning lies in the new file. Below 0, that much of it is left out.
+  pub offset_us : Int64
+  /// Its tags in the new file (`[("language", "ger"), ("title", "Commentary")]`). Empty: those it has.
+  pub tags : Array[(String, String)]
+}
+
+/// The best sound of the file at `path`, from the beginning on.
+pub fn track(path : String) -> Track {
+  Track::{ source: Source::File(path), stream: None, offset_us: 0L, tags: [] }
+}
+
 /// Which streams to copy.
 pub enum Streams {
   /// All video and audio; subtitles and covers where the container takes them.
@@ -1417,6 +1445,11 @@ fn or_unknown(v : Option[Int64]) -> Int64 {
 /// `metadata` it has those given there and none of the clips' (`Some(metadata())`: nothing, so
 /// no `location` either). What a stream says of itself, such as its language, goes along either way.
 ///
+/// `tracks` go in beside the streams of the clips, behind them in the new file: other music
+/// (`streams=Streams::Video` leaves out the clips' own sound), another language, subtitles. They run through all
+/// clips, end with the last one and never make the file longer. One of which nothing lies in the file is
+/// `COPY_EMPTY`. Nothing is encoded, so the container has to take them as they are (`COPY_CONTAINER`).
+///
 /// The data goes to a temporary file beside `path`, which takes its place only once complete: until
 /// then, and after a failure or an early `close`, whatever was at `path` is untouched.
 pub fn Remuxer::create(
@@ -1426,6 +1459,7 @@ pub fn Remuxer::create(
   format : String = "",
   index_first : Bool = false,
   metadata : Option[Metadata] = None,
+  tracks : Array[Track] = [],
 ) -> Result[Remuxer, FfmpegError] {
   let (which, only) = match streams {
     All => (0, [])
@@ -1481,6 +1515,37 @@ pub fn Remuxer::create(
     }
   }
   unsafe { ptr_free(actual) }
+  for t in tracks {
+    let names : Array[String] = []
+    if rc == 0 && !push_tags(names, t.tags) {
+      rc = E_BAD_ARG
+    }
+    if rc == 0 {
+      let text = joined(names)
+      let stream = match t.stream {
+        Some(i) => if i < 0 { -2 } else { i } // -1 would be the best
+        None => -1
+      }
+      rc = with_source(
+        t.source,
+        fn(s : Input) -> Int {
+          unsafe { pion_ffmpeg_remux_track(
+            h,
+            s.path,
+            s.path_len,
+            s.data,
+            s.len,
+            stream,
+            t.offset_us,
+            bytes_data_ptr(text),
+            text.length().to_int64(),
+            t.tags.length().to_int64(),
+          ) }
+        },
+      )
+      let _ = text.length()
+    }
+  }
   if rc == 0 {
     rc = unsafe { pion_ffmpeg_remux_start(h) }
   }
@@ -1550,8 +1615,9 @@ pub fn remux(
   format : String = "",
   index_first : Bool = false,
   metadata : Option[Metadata] = None,
+  tracks : Array[Track] = [],
 ) -> Result[Array[Int64], FfmpegError] {
-  let m = Remuxer::create(path, clips, streams=streams, format=format, index_first=index_first, metadata=metadata)?
+  let m = Remuxer::create(path, clips, streams=streams, format=format, index_first=index_first, metadata=metadata, tracks=tracks)?
   let mut out : Result[Array[Int64], FfmpegError] = Ok(m.starts)
   let mut open = true
   while open {

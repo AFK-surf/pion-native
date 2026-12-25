@@ -261,6 +261,12 @@ int32_t pion_ffmpeg_remux_describe(int64_t h, const char *text, int64_t text_len
 // first one.
 int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
                               int64_t start_us, int64_t end_us, int32_t flags, int64_t *actual_us);
+// Puts a stream of another file (or of a copy of `data` when `path` is NULL) beside all the clips: sound or
+// subtitles, `stream` or with -1 the best sound, else the first subtitles. Its beginning lies `offset_us` behind the
+// output's; below 0, that much of it is left out. It ends where the clips do. With `n_tags` > 0 it gets these tags (name
+// and value of each, `tags_len` bytes with all the NULs) in place of its own. After the inputs.
+int32_t pion_ffmpeg_remux_track(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                                int32_t stream, int64_t offset_us, const char *tags, int64_t tags_len, int64_t n_tags);
 // Creates a temporary file beside the output and writes the header. No input can be added after it.
 int32_t pion_ffmpeg_remux_start(int64_t h);
 // Copies for about `budget_ms`. 1: more to do; 0: complete, and the file is at its path (replacing one

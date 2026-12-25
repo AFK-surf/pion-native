@@ -1444,3 +1444,105 @@ test "metadata: tags, chapters and a cover go into a file, along with a copy, an
   expect_err(ts, FfmpegError::Other(COPY_CONTAINER), "a cover where there is no place for one")
   expect(ok_or_panic(probe(path), "probe").tag("title") == Some("Un été"), "the file is as it was")
 }
+
+// When the first loud sample of the best sound is heard, in microseconds.
+fn click_at(path : String) -> Int64 {
+  let r = ok_or_panic(Reader::open(path, ReadOptions::{ ..read_options(), video: false }), "open " + path)
+  let mut found = -1L
+  while found < 0L {
+    match ok_or_panic(r.read_frame(), "read_frame") {
+      Some(Audio(f)) => {
+        for k in 0..<(f.pcm.length() / 2) {
+          if found < 0L && (sample_at(f.pcm, k) > 3000 || sample_at(f.pcm, k) < -3000) {
+            found = f.pts_us + (k / f.channels).to_int64() * 1000000L / f.sample_rate.to_int64()
+          }
+        }
+      }
+      Some(Video(_)) => ()
+      None => panic("no click in " + path)
+    }
+  }
+  ok_or_panic(r.close(), "close")
+  found
+}
+
+test "beside: other sound for a picture, in place of its own or as one more" {
+  let dir = tmp_dir()
+  let (path, music, out) = (dir + "/film.mp4", dir + "/music.m4a", dir + "/dubbed.mkv")
+  make_mp4(path)
+  let aac = AudioConfig::{ ..audio_config(48000, 2), encoder: "aac" }
+  let w = ok_or_panic(Writer::open(music, WriterConfig::{ ..writer_config(), audio: [aac] }), "open")
+  for i in 0..<(FRAMES * 2) {
+    ok_or_panic(w.write_audio(sound(i)), "write_audio")
+  }
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+
+  ok_or_panic(remux(out, [clip(path)], streams=Streams::Video, tracks=[track(music)]), "replace")
+  let info = ok_or_panic(probe(out), "probe")
+  expect(info.streams.length() == 2 && info.streams[1].codec == "aac", "a picture and a sound")
+  let (all, given) = (packets(out, 1), packets(music, 0))
+  expect(all.length() * 40 > given.length() * 18 && all.length() * 40 < given.length() * 23, "it ends with the picture")
+  expect_packets(given, all, 0, 0, all.length(), "the music")
+
+  let later = Track::{ ..track(music), offset_us: 400000L, stream: Some(0), tags: [("language", "ger")] }
+  ok_or_panic(remux(out, [clip(path)], tracks=[later]), "add")
+  let info = ok_or_panic(probe(out), "probe")
+  expect(info.streams.length() == 3 && info.streams[2].tag("language") == Some("ger"), "a second sound in German")
+  let r = ok_or_panic(Reader::open(out, ReadOptions::{ ..read_options(), video: false, audio_streams: [2] }), "open")
+  match ok_or_panic(r.read_frame(), "read_frame") {
+    Some(Audio(a)) => expect(near(a.pts_us, 400000L, 45000L), "it starts later")
+    _ => panic("no sound")
+  }
+  ok_or_panic(r.close(), "close")
+
+  let minus = Track::{ ..track(music), stream: Some(-1) }
+  expect_err(remux(out, [clip(path)], tracks=[minus]), FfmpegError::BadArg, "no such number")
+  let nameless = Track::{ ..track(music), tags: [("", "x")] }
+  expect_err(remux(out, [clip(path)], tracks=[nameless]), FfmpegError::BadArg, "a tag with no name")
+  let gone = Track::{ ..track(music), offset_us: 60000000L }
+  expect_err(remux(out, [clip(path)], tracks=[gone]), FfmpegError::Other(COPY_EMPTY), "all of it behind the end")
+  clean(dir, ["film.mp4", "music.m4a", "dubbed.mkv"])
+}
+
+test "beside: only the sound is encoded again, and stays in step with the picture" {
+  let dir = tmp_dir()
+  let (path, louder, out) = (dir + "/film.mp4", dir + "/louder.m4a", dir + "/out.mp4")
+  let aac = AudioConfig::{ ..audio_config(48000, 2), encoder: "aac", bit_rate: 192000L }
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4", bit_rate: 2000000L }
+  let w = ok_or_panic(Writer::create(path, Some(video), Some(aac)), "create")
+  for i in 0..<FRAMES {
+    let pcm = Bytes::new(1920 * 4) // silence
+    if i == 20 {
+      for k in 0..<1920 {
+        pcm[k * 4 + 1] = (if k / 24 % 2 == 0 { 32 } else { 224 }).to_byte() // 1 kHz on the left
+      }
+    }
+    ok_or_panic(w.write_video(grey(i)), "write_video")
+    ok_or_panic(w.write_audio(pcm), "write_audio")
+  }
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+
+  let r = ok_or_panic(Reader::open(path, ReadOptions::{ ..read_options(), video: false }), "open")
+  let w = ok_or_panic(Writer::open(louder, WriterConfig::{ ..writer_config(), audio: [aac] }), "open")
+  let mut open = true
+  while open {
+    match ok_or_panic(r.read_frame(), "read_frame") {
+      Some(Audio(f)) => ok_or_panic(w.write_audio(f.pcm), "write_audio")
+      Some(Video(_)) => ()
+      None => open = false
+    }
+  }
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  ok_or_panic(r.close(), "close")
+  ok_or_panic(remux(out, [clip(path)], streams=Streams::Video, tracks=[track(louder)]), "remux")
+  let at = click_at(path)
+  expect(near(at, 800000L, 3000L), "the click is where it was put")
+  expect(near(click_at(out), at, 3000L), "and stays there")
+  let (was, now) = (packets(path, 0), packets(out, 0))
+  expect(was.length() == now.length(), "every picture")
+  expect_packets(was, now, 0, 0, was.length(), "the picture")
+  clean(dir, ["film.mp4", "louder.m4a", "out.mp4"])
+}

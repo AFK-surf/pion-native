@@ -1,5 +1,6 @@
 // The page's side of playing: the sound goes to an AudioContext, whose clock says which picture is due. That clock
 // goes on while there is sound, however few pictures there are: a gap in the sound is heard, a picture left out hardly seen.
+// Only where they would be ever later (`held`, see pace.js) does it wait for them.
 
 import { SOUND_RATE } from './edit.js';
 
@@ -20,6 +21,7 @@ export class Playback {
   paused = false;
   moving = false; // the clock is meant to run
   over = false; // everything has arrived
+  held = false; // it waits for the pictures, which came too late
   origin = null; // when `fromUs` was, by the clock of the context
   pictures = [];
   sounds = []; // not yet given to the context
@@ -38,7 +40,7 @@ export class Playback {
   }
 
   start(fromUs, again = false) {
-    Object.assign(this, { fromUs, origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs, begun: false, slowSince: null, endSince: null });
+    Object.assign(this, { fromUs, origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs, begun: false, slowSince: null, endSince: null, held: false });
     // A context may only be woken in a click, which this still is.
     if (!this.paused) this.wake();
     this.make({ signal: this.abort.signal, onProgress: (what) => this.take(what), fromUs, again }).then(
@@ -84,7 +86,7 @@ export class Playback {
   get ready() {
     const due = this.positionUs + READY_US;
     if (this.over || Math.min(this.untilUs, this.picturesUntilUs) >= due) return true;
-    if (this.untilUs < due || !this.begun) return false;
+    if (this.untilUs < due || !this.begun || this.held) return false;
     this.slowSince ??= performance.now();
     return performance.now() - this.slowSince >= PATIENCE_MS;
   }
@@ -125,9 +127,13 @@ export class Playback {
     this.finish('stopped');
   }
 
-  take({ picture, atUs, sound, picturesUntilUs, soundUntilUs }) {
+  take({ picture, atUs, sound, picturesUntilUs, soundUntilUs, held = false }) {
     if (this.finished) return picture?.close();
-    Object.assign(this, { picturesUntilUs, soundUntilUs });
+    Object.assign(this, { picturesUntilUs, soundUntilUs, held });
+    if (held && this.moving) {
+      this.halt();
+      this.say('waiting');
+    }
     if (picture) {
       this.pictures.push({ picture, atUs });
       this.begun = true;

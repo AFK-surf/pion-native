@@ -145,6 +145,7 @@ export class Pump {
     const { pace } = this;
     for (;;) {
       this.check();
+      pace?.look(this.dec?.waiting ?? 0);
       if (rest === null && pace?.soundFirst()) {
         await this.move();
         pace.leaveOut(this.pictures, rest);
@@ -202,10 +203,10 @@ export class Pump {
         const packet = this.job.packet();
         if (packet.clean && this.dec.waiting > 0 && this.pace?.isBehind()) {
           this.dec.restart();
-          this.pace.restarted(packet);
+          this.pace.restarted();
         }
-        this.pace?.read(packet);
-        this.dec.decode(packet);
+        const isTaken = this.dec.decode(packet);
+        this.pace?.read(packet, isTaken);
       } else if (step === STEP.PART) {
         if (this.dec !== null) await this.finishDecoding();
         this.pace?.nextPart();

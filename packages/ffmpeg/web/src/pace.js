@@ -11,6 +11,12 @@ const SHORT_US = 400_000;
 const HARDLY_US = 200_000;
 // A decoder that is this late goes on with the next key picture, else it would be ever later.
 const BEHIND_US = 500_000;
+// Where no key picture has come for this long to go on with, the clock waits for one that is this late. Without that it
+// would be ever later, and those of the end never be seen.
+const TOO_LATE_US = 1_000_000;
+const KEYS_APART_US = 2_000_000;
+// But not for a decoder that has given nothing for so long.
+const STUCK_MS = 2000;
 // The most that a picture is begun ahead of when it is due, on devices that take long for one.
 const MOST_EARLY_US = 400_000;
 // So often is a picture made though it is late: else a device that is always late showed none. Two a second still look
@@ -29,6 +35,10 @@ export class Pace {
   part = 0;
   costMs = 0; // of a picture
   madeAt = 0; // when the last one was, by the clock of the worker
+  owed = []; // when those that the decoder still has are due
+  gaveAt = 0; // when it last gave one
+  cleanUs = 0; // where the last key picture was with which it could go on
+  held = false; // the clock is to wait for the decoder
 
   constructor({ job, parts, fromUs, playhead, made, hasRoom, isOutside }) {
     Object.assign(this, { job, playhead, made, hasRoom, isOutside, fromUs });
@@ -38,7 +48,7 @@ export class Pace {
       at += (endUs - startUs) / speed;
       return part;
     });
-    this.readUs = this.decodedUs = fromUs;
+    this.readUs = fromUs;
   }
 
   /** When a moment of the file is shown in the edited video. */
@@ -65,8 +75,23 @@ export class Pace {
     return this.playhead.moving && this.soundInHandUs < HARDLY_US && this.isShort();
   }
 
+  /**
+   * How late the next picture of the decoder is by now; below 0 where it is not. Those before the part only lead up to
+   * the first one that is shown, which is due where the part begins.
+   */
+  get behindUs() {
+    return this.playhead.us - Math.max(this.parts[this.part].atUs, Math.min(...this.owed, Infinity));
+  }
+
   isBehind() {
-    return this.playhead.moving && this.playhead.us - this.decodedUs > BEHIND_US;
+    return (this.playhead.moving || this.held) && this.behindUs > BEHIND_US;
+  }
+
+  /** Decides on `held`; the decoder has `waiting` more to do. */
+  look(waiting) {
+    const isAtWork = waiting > 0 && performance.now() - this.gaveAt < STUCK_MS;
+    if (this.held) this.held = isAtWork && this.behindUs > 0;
+    else this.held = isAtWork && this.playhead.moving && this.behindUs > TOO_LATE_US && this.readUs - this.cleanUs > KEYS_APART_US;
   }
 
   /** Whether a picture has to come now, however late it is. */
@@ -82,7 +107,7 @@ export class Pace {
   /** Closes the decoded `pictures` that are not to be made; see Pump.settle for `rest`. */
   leaveOut(pictures, rest) {
     const { atUs, endUs } = this.parts[this.part];
-    let late = atUs;
+    let late = this.held ? Math.max(atUs, this.playhead.us) : atUs;
     if (this.playhead.moving) late = rest !== null && this.isShort() ? Infinity : Math.max(atUs, this.lateUs);
     while (pictures.length > 1 && this.at(pictures[1].timestamp) <= late && pictures[1].timestamp < endUs) {
       pictures.shift().close();
@@ -106,7 +131,8 @@ export class Pace {
       // gets on while nothing is made, may soon have a better one. It gets as long as a picture takes, no longer: one
       // that is slower than the film would else never have a picture in time.
       const isEarly = us < this.parts[this.part].atUs;
-      const isLate = this.playhead.moving && us <= this.playhead.us && waiting > 0 && performance.now() - this.madeAt < Math.min(LATE_MS, this.costMs);
+      const patienceMs = this.held ? LATE_MS : this.playhead.moving ? Math.min(LATE_MS, this.costMs) : 0;
+      const isLate = us <= this.playhead.us && waiting > 0 && performance.now() - this.madeAt < patienceMs;
       if (isEarly || isLate) {
         this.kept = 1;
         return null;
@@ -122,20 +148,26 @@ export class Pace {
   }
 
   decoded(picture) {
-    this.decodedUs = this.at(picture.timestamp);
+    const atUs = this.at(picture.timestamp);
+    this.owed = this.owed.filter((us) => us > atUs); // one that is damaged never comes
+    this.gaveAt = performance.now();
   }
 
-  restarted({ ptsUs }) {
-    this.decodedUs = this.at(ptsUs);
+  restarted() {
+    this.owed = [];
   }
 
-  read({ ptsUs }) {
-    this.readUs = Math.max(this.readUs, this.at(ptsUs));
+  /** `isTaken`: the decoder took it on. */
+  read({ ptsUs, clean }, isTaken) {
+    const us = this.at(ptsUs);
+    this.readUs = Math.max(this.readUs, us);
+    if (clean) this.cleanUs = us;
+    if (isTaken) this.owed.push(us);
   }
 
   nextPart() {
     this.part++;
-    this.decodedUs = Math.max(this.decodedUs, this.parts[this.part].atUs);
+    this.owed = [];
   }
 
   // Where FFmpeg decodes, it leaves them out by itself.

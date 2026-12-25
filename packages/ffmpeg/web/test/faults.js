@@ -132,6 +132,7 @@ const asRgb = (picture) => {
 };
 
 // `reserved`: the decoder keeps that many pictures (`most`) to itself until more follow, as for B pictures.
+// `slowly`: it takes `ms` for each picture, beside the worker.
 // `dies`: the decoder gives up after `after` pictures. `stuck`: it takes everything and gives nothing.
 if (typeof VideoDecoder !== 'undefined') {
   const Real = VideoDecoder;
@@ -156,6 +157,29 @@ if (typeof VideoDecoder !== 'undefined') {
         error,
       });
       this.giveAll = () => kept.splice(0).forEach(give);
+      this.todo = [];
+    }
+
+    get decodeQueueSize() {
+      return this.todo.length + super.decodeQueueSize;
+    }
+
+    work() {
+      const { ms } = armed.get('slowly');
+      this.nextAt = Math.max(this.nextAt ?? 0, performance.now()) + ms;
+      this.timer = setTimeout(() => {
+        super.decode(this.todo.shift());
+        this.timer = null;
+        if (this.todo.length > 0) this.work();
+        else this.rested?.();
+      }, this.nextAt - performance.now());
+    }
+
+    reset() {
+      clearTimeout(this.timer);
+      this.timer = null;
+      this.todo = [];
+      super.reset();
     }
 
     decode(chunk) {
@@ -164,16 +188,21 @@ if (typeof VideoDecoder !== 'undefined') {
         armed.get('stuck').told = true;
         return;
       }
-      super.decode(chunk);
+      if (!armed.has('slowly')) return super.decode(chunk);
+      this.todo.push(chunk);
+      if (!this.timer) this.work();
     }
 
-    flush() {
-      return armed.has('stuck') ? new Promise(() => {}) : super.flush().then(this.giveAll);
+    async flush() {
+      if (armed.has('stuck')) return new Promise(() => {});
+      if (this.todo.length > 0) await new Promise((resolve) => (this.rested = resolve));
+      return super.flush().then(this.giveAll);
     }
   };
 }
 
 // `encoder`: it cannot be configured (`after` 0), or gives up after that many pictures.
+// `onekey`: it makes no key picture but the first.
 // `reorder`: an encoder that gives every other picture before the one ahead of it, as one with B pictures
 // does. With `always` it does so in the Baseline profile too, which has none.
 if (typeof VideoEncoder !== 'undefined') {
@@ -198,6 +227,10 @@ if (typeof VideoEncoder !== 'undefined') {
         },
         error,
       });
+    }
+
+    encode(picture, options) {
+      return super.encode(picture, armed.has('onekey') ? {} : options);
     }
 
     configure(config) {

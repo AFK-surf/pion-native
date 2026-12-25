@@ -14,7 +14,8 @@ const SCALER = 'bilinear'; // less work than an export's, and each picture is go
 /**
  * Makes everything from frame `fromNumber` of the edited video on, never far ahead of `playhead.us`,
  * which rings `playhead.bell` and says whether it is `moving`. `tell({ picture, atUs })`,
- * `tell({ sound: [samples of each channel] })`, `tell({})`, each with `picturesUntilUs` and `soundUntilUs`.
+ * `tell({ sound: [samples of each channel] })`, `tell({})`, each with `picturesUntilUs`, `soundUntilUs` and `held`: whether
+ * the clock is to stand still until the pictures have caught up.
  */
 export async function play(ff, { blob, info, edit, size, decoder, hasSound, fromNumber, playhead, signal, tell }) {
   const stream = info.video === null ? null : info.streams[info.video];
@@ -35,14 +36,17 @@ export async function play(ff, { blob, info, edit, size, decoder, hasSound, from
   // Up to where nothing more is to come of `one`. Once there is a gap, no more than usual is made ahead of it.
   const until = (one, other) => {
     if (one.ended) return Infinity;
-    if (!other.ended && other.untilUs - one.untilUs > (one.none ? FIRST_APART_US : APART_US)) one.gap = true;
+    // Those that the clock waits for are late, not missing.
+    if (one === pictures && pace?.held) one.gap = false;
+    else if (!other.ended && other.untilUs - one.untilUs > (one.none ? FIRST_APART_US : APART_US)) one.gap = true;
     return one.gap ? Math.max(one.untilUs, other.untilUs) : one.untilUs;
   };
   const hasRoom = () => (pictures.ended && sound.ended) || Math.min(until(pictures, sound), until(sound, pictures)) < playhead.us + AHEAD_US;
   const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil: () => until(sound, pictures) }, hasRoom, isOutside: decoder !== null });
-  const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures) }, move);
+  const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures), held: (saidHeld = pace?.held ?? false) }, move);
 
   let saidUs = fromUs;
+  let saidHeld = false;
   const move = async () => {
     for (let n = 0; !pictures.ended; n++) {
       const f = job.pull();
@@ -61,9 +65,9 @@ export async function play(ff, { blob, info, edit, size, decoder, hasSound, from
       saidUs = pictures.untilUs;
       pace.gave();
     }
-    if (pictures.untilUs > saidUs) {
+    if (pictures.untilUs > saidUs || (pace?.held ?? false) !== saidHeld) {
       saidUs = pictures.untilUs;
-      say({}); // pictures were left out
+      say({}); // pictures were left out, or are waited for
     }
     while (!sound.ended) {
       const channels = job.pullSound();

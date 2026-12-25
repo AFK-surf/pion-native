@@ -1,7 +1,7 @@
 // Standalone C11 test of `pion_ffmpeg.c` with encoders every FFmpeg build has (ffv1, mpeg4, mpeg2video,
 // aac, mp2, pcm_s16le). It makes its own media in a fresh temporary directory and removes it.
-#ifndef _DEFAULT_SOURCE
-#define _DEFAULT_SOURCE // mkdtemp under -std=c11
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // mkdtemp under -std=c11, and RTLD_NEXT
 #endif
 
 #include "pion_ffmpeg.h"
@@ -22,6 +22,9 @@
 #endif
 
 #include <dirent.h>
+#if defined(__GLIBC__)
+#include <dlfcn.h>
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -45,6 +48,56 @@ static int make_dir(char *path) { return _mkdir(path); }
 #include <sys/socket.h>
 static int make_dir(char *path) { return mkdtemp(path) != NULL ? 0 : -1; }
 #endif
+
+#if defined(__SANITIZE_THREAD__)
+#define WITH_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define WITH_TSAN 1
+#endif
+#endif
+#if !defined(WITH_TSAN)
+#define WITH_TSAN 0
+#endif
+
+// A test always runs, unless it says otherwise.
+#define ONE_THREAD 1  // no second thread is ever there, not one of FFmpeg's either: nothing to find for ThreadSanitizer
+#define MAKES_FILES 2 // others read what it leaves behind, so every part has it
+typedef struct {
+    void (*run)(void);
+    const char *name;
+    int how;
+} test_t;
+
+// Every thread of the process is counted, FFmpeg's too, since the program's own function comes before that of libc. A
+// sanitizer brings one itself, so the plain build is the one that checks what ONE_THREAD says.
+static atomic_int g_started;
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !WITH_TSAN
+#define COUNTS_THREADS 1
+int pthread_create(pthread_t *t, const pthread_attr_t *how, void *(*run)(void *), void *arg) {
+    int (*real)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+    *(void **)&real = dlsym(RTLD_NEXT, "pthread_create");
+    atomic_fetch_add(&g_started, 1);
+    return real(t, how, run, arg);
+}
+#else
+#define COUNTS_THREADS 0
+#endif
+
+static void run_tests(const test_t *all, int n, int part, int of) {
+    for (int i = 0, k = 0; i < n; i++) {
+        int every = (all[i].how & MAKES_FILES) != 0, idle = WITH_TSAN && (all[i].how & ONE_THREAD) != 0;
+        if (!every && (idle || k++ % of != part - 1)) {
+            continue;
+        }
+        int before = atomic_load(&g_started);
+        all[i].run();
+        if ((all[i].how & ONE_THREAD) && atomic_load(&g_started) != before) {
+            fprintf(stderr, "%s: marked ONE_THREAD, but started %d threads\n", all[i].name, atomic_load(&g_started) - before);
+            exit(1);
+        }
+    }
+}
 
 static void sleep_us(int us) {
     struct timespec t = {0, us * 1000L};
@@ -8143,29 +8196,7 @@ static void test_local_only(void) {
 #include "pion_ffmpeg_subs_test.h"
 #include "pion_ffmpeg_outlet_test.h"
 
-int main(void) {
-#if defined(_WIN32)
-    snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
-#else
-    const char *tmp = getenv("TMPDIR");
-    snprintf(g_dir, sizeof(g_dir), "%s/pion:\\ffmpeg.XXXXXX", tmp != NULL && *tmp != 0 ? tmp : "/tmp");
-#endif
-    CHECK(make_dir(g_dir) == 0);
-    pion_ffmpeg_set_log_level(getenv("PION_FFMPEG_TEST_LOG") != NULL ? 32 : -8);
-    test_lossless();
-    test_upright();
-    test_hdr();
-    test_deep_color();
-    test_light();
-    test_passes();
-    test_lossy();
-    test_no_index();
-    test_damaged();
-    test_hardware();
-    test_device_lost_times();
-#if defined(PION_FFMPEG_TESTING)
-    test_hevc_tag();
-#endif
+static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
     test_encoder("h264_videotoolbox", "videotoolbox_vld");
     test_encoder("h264_mf", "");
@@ -8173,79 +8204,125 @@ int main(void) {
     test_encoder("hevc_videotoolbox", "");
     test_encoder("h264_nvenc", "");
     test_encoder("hevc_nvenc", "");
-    test_openh264();
-    test_refusals();
-    test_times();
-    test_far_times();
-    test_race();
-    test_feed();
-    test_local_only();
-    test_parts();
-    test_images();
-    test_gif();
-    test_variable_rate();
-    test_memory();
-    test_outlet();
-    test_filter();
-    test_filter_notes();
-    test_transcode();
-    test_float_sound();
-    test_filter_files();
-    test_filter_listed();
-    test_chinese();
-    test_missing();
-    test_filter_model();
-    test_filter_times();
-    test_filter_loops();
-    test_filter_chain();
-    test_filter_damaged();
-    test_filter_race();
-    test_outputs();
-    test_output_ends();
-    test_output_full();
-    test_output_notes();
-    test_output_fails();
-    test_output_race();
-    test_copy_whole();
-    test_cut();
-    test_wrap();
-    test_join();
-    test_carried();
-    test_cancel();
-    test_copy_sound();
-    test_copy_damaged();
-    test_hidden();
-    test_join_ts();
-    test_subtitles();
-    test_long_subtitles();
-    test_tracks();
-    test_described();
-    test_beside();
-    test_words();
-    test_cues();
-    test_cues_kept();
-    test_cue_times();
+}
+
+static void test_cues_in_steps(void) {
     for (int slow = 1; slow <= 25; slow += 24) {
         test_cues_in_step(slow);
     }
-    test_cues_read();
-    test_bitmaps();
-    test_gaps();
-    test_sound_gaps();
-    test_no_picture();
-    test_early_dts();
-    test_undated();
-    test_slow_pictures();
-    test_unhidden();
-    test_no_length();
-    test_two_videos();
-    test_set_back();
-    test_edits();
-    test_flood();
-    test_speakers();
-    test_copy_far_times();
-    test_bsf();
-    test_input();
+}
+
+// In this order. `made` in `main` is what they leave behind.
+static const test_t TESTS[] = {
+    {test_lossless, "lossless", MAKES_FILES},
+    {test_upright, "upright", ONE_THREAD},
+    {test_hdr, "hdr", ONE_THREAD},
+    {test_deep_color, "deep color", ONE_THREAD},
+    {test_light, "light", ONE_THREAD},
+    {test_passes, "passes", ONE_THREAD},
+    {test_lossy, "lossy", MAKES_FILES},
+    {test_no_index, "no index", MAKES_FILES},
+    {test_damaged, "damaged", ONE_THREAD},
+    {test_hardware, "hardware", 0},
+    {test_device_lost_times, "device lost times", 0},
+#if defined(PION_FFMPEG_TESTING)
+    {test_hevc_tag, "hevc tag", 0},
+#endif
+    {test_encoders, "encoders", 0},
+    {test_openh264, "openh264", 0},
+    {test_refusals, "refusals", 0},
+    {test_times, "times", 0},
+    {test_far_times, "far times", ONE_THREAD},
+    {test_race, "race", 0},
+    {test_feed, "feed", 0},
+    {test_local_only, "local only", 0},
+    {test_parts, "parts", 0},
+    {test_images, "images", 0},
+    {test_gif, "gif", 0},
+    {test_variable_rate, "variable rate", 0},
+    {test_memory, "memory", 0},
+    {test_outlet, "outlet", 0},
+    {test_filter, "filter", 0},
+    {test_filter_notes, "filter notes", 0},
+    {test_transcode, "transcode", 0},
+    {test_float_sound, "float sound", 0},
+    {test_filter_files, "filter files", 0},
+    {test_filter_listed, "filter listed", 0},
+    {test_chinese, "chinese", 0},
+    {test_missing, "missing", ONE_THREAD},
+    {test_filter_model, "filter model", ONE_THREAD},
+    {test_filter_times, "filter times", ONE_THREAD},
+    {test_filter_loops, "filter loops", 0},
+    {test_filter_chain, "filter chain", 0},
+    {test_filter_damaged, "filter damaged", ONE_THREAD},
+    {test_filter_race, "filter race", 0},
+    {test_outputs, "outputs", 0},
+    {test_output_ends, "output ends", 0},
+    {test_output_full, "output full", ONE_THREAD},
+    {test_output_notes, "output notes", 0},
+    {test_output_fails, "output fails", 0},
+    {test_output_race, "output race", 0},
+    {test_copy_whole, "copy whole", MAKES_FILES},
+    {test_cut, "cut", MAKES_FILES},
+    {test_wrap, "wrap", ONE_THREAD},
+    {test_join, "join", ONE_THREAD},
+    {test_carried, "carried", ONE_THREAD},
+    {test_cancel, "cancel", 0},
+    {test_copy_sound, "copy sound", ONE_THREAD},
+    {test_copy_damaged, "copy damaged", ONE_THREAD},
+    {test_hidden, "hidden", ONE_THREAD},
+    {test_join_ts, "join ts", 0},
+    {test_subtitles, "subtitles", ONE_THREAD},
+    {test_long_subtitles, "long subtitles", ONE_THREAD},
+    {test_tracks, "tracks", ONE_THREAD},
+    {test_described, "described", ONE_THREAD},
+    {test_beside, "beside", ONE_THREAD},
+    {test_words, "words", ONE_THREAD},
+    {test_cues, "cues", 0},
+    {test_cues_kept, "cues kept", 0},
+    {test_cue_times, "cue times", 0},
+    {test_cues_in_steps, "cues in steps", ONE_THREAD},
+    {test_cues_read, "cues read", 0},
+    {test_bitmaps, "bitmaps", 0},
+    {test_gaps, "gaps", ONE_THREAD},
+    {test_sound_gaps, "sound gaps", ONE_THREAD},
+    {test_no_picture, "no picture", 0},
+    {test_early_dts, "early dts", 0},
+    {test_undated, "undated", ONE_THREAD},
+    {test_slow_pictures, "slow pictures", ONE_THREAD},
+    {test_unhidden, "unhidden", ONE_THREAD},
+    {test_no_length, "no length", 0},
+    {test_two_videos, "two videos", 0},
+    {test_set_back, "set back", ONE_THREAD},
+    {test_edits, "edits", ONE_THREAD},
+    {test_flood, "flood", ONE_THREAD},
+    {test_speakers, "speakers", 0},
+    {test_copy_far_times, "copy far times", ONE_THREAD},
+    {test_bsf, "bsf", 0},
+    {test_input, "input", 0},
+};
+
+// `pion_ffmpeg_test 2/3` runs the second of three parts, which can run side by side.
+int main(int argc, char **argv) {
+    int part = 1, of = 1;
+    if (argc > 1 && (sscanf(argv[1], "%d/%d", &part, &of) != 2 || part < 1 || part > of)) {
+        fprintf(stderr, "expected a part such as 2/3, not %s\n", argv[1]);
+        return 2;
+    }
+#if defined(_WIN32)
+    snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
+#else
+    const char *tmp = getenv("TMPDIR");
+    snprintf(g_dir, sizeof(g_dir), "%s/pion:\\ffmpeg.XXXXXX", tmp != NULL && *tmp != 0 ? tmp : "/tmp");
+#endif
+    CHECK(make_dir(g_dir) == 0);
+#if COUNTS_THREADS
+    int (*mine)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) = pthread_create;
+    void *theirs = dlsym(RTLD_DEFAULT, "pthread_create"); // what the libraries call
+    CHECK(memcmp(&mine, &theirs, sizeof(mine)) == 0);
+#endif
+    pion_ffmpeg_set_log_level(getenv("PION_FFMPEG_TEST_LOG") != NULL ? 32 : -8);
+    run_tests(TESTS, (int)(sizeof(TESTS) / sizeof(TESTS[0])), part, of);
     static const char *const made[] = {"a.mkv", "b.mp4", "c.ts", "t.mkv", "s.wav", "v.mp4", "w.mkv", "x.mp4", "s.m4a",
                                        "m.ts", "m.mkv", "m.mp4", "n.mp4", "n.mkv", "n.ts", "wrap.ts", "wrap.mp4",
                                        "j.mp4", "j.mkv", "j.ts", "full.mp4", "carried.mp4", "carried.mkv", "kept.mp4",

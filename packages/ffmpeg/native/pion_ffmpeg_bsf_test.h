@@ -1130,17 +1130,20 @@ static void test_bsf_race(void) {
 }
 
 static void test_bsf(void) {
-    test_bsf_listed();
-    test_bsf_words();
-    test_bsf_copy();
-    test_bsf_labels();
-    test_bsf_cues();
-    test_bsf_codec();
-    test_bsf_join();
-    test_bsf_refused();
-    test_bsf_empty();
-    test_bsf_split();
-    test_bsf_race();
+    static const test_t all[] = {
+        {test_bsf_listed, "bsf listed", ONE_THREAD},
+        {test_bsf_words, "bsf words", ONE_THREAD},
+        {test_bsf_copy, "bsf copy", ONE_THREAD},
+        {test_bsf_labels, "bsf labels", ONE_THREAD},
+        {test_bsf_cues, "bsf cues", ONE_THREAD},
+        {test_bsf_codec, "bsf codec", ONE_THREAD},
+        {test_bsf_join, "bsf join", ONE_THREAD},
+        {test_bsf_refused, "bsf refused", ONE_THREAD},
+        {test_bsf_empty, "bsf empty", ONE_THREAD},
+        {test_bsf_split, "bsf split", 0},
+        {test_bsf_race, "bsf race", 0},
+    };
+    run_tests(all, (int)(sizeof(all) / sizeof(all[0])), 1, 1);
     static const char *const made[] = {"bsf.mkv", "bsf.mp4", "bsf.ts", "bsf.h264", "bsf.mov", "h264.mp4", "h264.mkv", "tiny.mp4",
                                        "media100.mov", "damaged.mkv", "race.mkv"};
     char path[512];

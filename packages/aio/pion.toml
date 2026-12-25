@@ -1,6 +1,6 @@
 [package]
 name = "aio"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
 description = "One IO interface for sockets, files and tasks over io_uring, epoll, kqueue, IOCP, threads or a single thread, with a scripted fake for tests"
 

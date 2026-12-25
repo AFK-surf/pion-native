@@ -2601,3 +2601,117 @@ test('colourTables matches FFmpeg lutyuv byte for byte', async () => {
   assert.ok(r.checked >= 10, `checked=${r.checked}`);
   assert.deepEqual(r.mismatches, []);
 });
+
+test('push reads format-less pictures through OffscreenCanvas with copyTo fallback', async () => {
+  const r = await page.run(async () => {
+    const { push } = await import('/src/transcode.js');
+    // Real VideoFrame with a non-zero visibleRect crop (x=2, y=1, 2x2 inside 6x4) and distinct pixels.
+    const raw = new Uint8Array(6 * 4 * 4);
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 6; x++) {
+        const i = (y * 6 + x) * 4;
+        raw[i] = 20 + x * 30;
+        raw[i + 1] = 40 + y * 50;
+        raw[i + 2] = 60 + (x + y) * 15;
+        raw[i + 3] = 255;
+      }
+    }
+    const vf = new VideoFrame(raw, {
+      format: 'RGBA',
+      codedWidth: 6,
+      codedHeight: 4,
+      visibleRect: { x: 2, y: 1, width: 2, height: 2 },
+      displayWidth: 4,
+      displayHeight: 2,
+      timestamp: 0,
+    });
+    try {
+      const expected = new Uint8Array(16);
+      await vf.copyTo(expected, { format: 'RGBA', rect: vf.visibleRect });
+      // Override format to null -> exercises real OffscreenCanvas drawImage + getImageData + padded stride.
+      let copyCalls = 0;
+      const origCopyTo = vf.copyTo.bind(vf);
+      Object.defineProperty(vf, 'format', { value: null, configurable: true });
+      Object.defineProperty(vf, 'copyTo', {
+        value: async (buf, opts) => { copyCalls++; return origCopyTo(buf, opts); },
+        configurable: true,
+      });
+      const heap = new Uint8Array(96);
+      const pushed = [];
+      const job = {
+        frame: (fmt, w, h) => (fmt === 'rgba' && w === 2 && h === 2 ? [{ offset: 8, stride: 12 }] : []),
+        push: (...args) => pushed.push(args),
+      };
+      const scratch = {};
+      await push({ heap }, job, vf, 1000, 33333, { hdr: { primaries: 9, transfer: 18 }, matrix: 9, onlyBrowser: false }, scratch);
+      const canvasRows = [...heap.subarray(8, 16), ...heap.subarray(20, 28)];
+      // Fallback path: when OffscreenCanvas is unavailable, falls back cleanly to copyTo.
+      const savedOC = globalThis.OffscreenCanvas;
+      const heap2 = new Uint8Array(96);
+      const pushed2 = [];
+      globalThis.OffscreenCanvas = undefined;
+      try {
+        await push(
+          { heap: heap2 },
+          { frame: () => [{ offset: 8, stride: 12 }], push: (...args) => pushed2.push(args) },
+          vf, 2000, 33333, { hdr: { primaries: 9, transfer: 18 }, matrix: 9, onlyBrowser: false }, {},
+        );
+      } finally {
+        globalThis.OffscreenCanvas = savedOC;
+      }
+      const fallbackRows = [...heap2.subarray(8, 16), ...heap2.subarray(20, 28)];
+      // Context-lost fallback: if the 2D canvas context loses GPU backing during draw/readback and returns zeros
+      // without throwing, readViaCanvas must detect isContextLost() and fall back to copyTo (no silent black frame).
+      const heap3 = new Uint8Array(96);
+      const lostScratch = {
+        canvas: { width: 2, height: 2 },
+        ctx: {
+          lost: false,
+          isContextLost() { return this.lost; },
+          drawImage() {},
+          getImageData() {
+            this.lost = true;
+            return { data: new Uint8ClampedArray(16) }; // all zeros, no throw
+          },
+        },
+      };
+      await push(
+        { heap: heap3 },
+        { frame: () => [{ offset: 8, stride: 12 }], push: () => {} },
+        vf, 3000, 33333, { hdr: { primaries: 9, transfer: 18 }, matrix: 9, onlyBrowser: false }, lostScratch,
+      );
+      const lostRows = [...heap3.subarray(8, 16), ...heap3.subarray(20, 28)];
+      const lostCleared = lostScratch.ctx === null && lostScratch.canvas === null;
+      // Context already lost before draw: recreated canvas must also be rejected if still lost.
+      const heap4 = new Uint8Array(96);
+      globalThis.OffscreenCanvas = class {
+        constructor(w, h) { this.width = w; this.height = h; }
+        getContext() { return { isContextLost: () => true, drawImage() { throw new Error('must not draw'); } }; }
+      };
+      try {
+        await push(
+          { heap: heap4 },
+          { frame: () => [{ offset: 8, stride: 12 }], push: () => {} },
+          vf, 4000, 33333, { hdr: { primaries: 9, transfer: 18 }, matrix: 9, onlyBrowser: false }, {},
+        );
+      } finally {
+        globalThis.OffscreenCanvas = savedOC;
+      }
+      const preLostRows = [...heap4.subarray(8, 16), ...heap4.subarray(20, 28)];
+      return {
+        copyCalls, canvasRows, fallbackRows, lostRows, lostCleared, preLostRows,
+        expected: [...expected], pushed: pushed[0], pushed2: pushed2[0],
+      };
+    } finally {
+      vf.close();
+    }
+  });
+  assert.equal(r.copyCalls, 3); // 0 on canvas path, 1 each on unavailable / post-read lost / pre-draw lost
+  assert.deepEqual(r.canvasRows, r.expected);
+  assert.deepEqual(r.fallbackRows, r.expected);
+  assert.deepEqual(r.lostRows, r.expected);
+  assert.equal(r.lostCleared, true);
+  assert.deepEqual(r.preLostRows, r.expected);
+  assert.deepEqual(r.pushed, [1000, 33333, 0, true, 1, 1]);
+  assert.deepEqual(r.pushed2, [2000, 33333, 0, true, 1, 1]);
+});

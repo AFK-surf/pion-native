@@ -47,19 +47,56 @@ export class Bell {
   }
 }
 
+/** Reads a format-less hardware surface (e.g. 10-bit HLG CVPixelBuffer) via GPU 2D canvas instead of slow CPU copyTo. */
+function readViaCanvas(ff, [plane], picture, scratch) {
+  if (!scratch || typeof OffscreenCanvas !== 'function') return false;
+  const { width, height } = picture.visibleRect;
+  try {
+    if (!scratch.ctx || scratch.ctx.isContextLost?.() || scratch.canvas.width !== width || scratch.canvas.height !== height) {
+      scratch.canvas = new OffscreenCanvas(width, height);
+      scratch.ctx = scratch.canvas.getContext('2d', { willReadFrequently: false });
+      if (scratch.ctx) scratch.ctx.globalCompositeOperation = 'copy';
+    }
+    if (!scratch.ctx || scratch.ctx.isContextLost?.()) {
+      scratch.ctx = null;
+      scratch.canvas = null;
+      return false;
+    }
+    // Canvas 2D draws a VideoFrame's visibleRect onto (0, 0, width, height); passing visibleRect.x/y would double-offset.
+    scratch.ctx.drawImage(picture, 0, 0, width, height);
+    const { data } = scratch.ctx.getImageData(0, 0, width, height);
+    if (scratch.ctx.isContextLost?.()) {
+      scratch.ctx = null;
+      scratch.canvas = null;
+      return false;
+    }
+    const rowBytes = width * 4;
+    if (plane.stride === rowBytes) ff.heap.set(data, plane.offset);
+    else for (let r = 0; r < height; r++) ff.heap.set(data.subarray(r * rowBytes, (r + 1) * rowBytes), plane.offset + r * plane.stride);
+    return true;
+  } catch {
+    scratch.ctx = null;
+    scratch.canvas = null;
+    return false;
+  }
+}
+
 /** Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix` and `onlyBrowser` are those of its stream. */
-export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser }) {
+export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser }, scratch = null) {
   const { width, height } = picture.visibleRect;
   const isRgb = isMadeRgb(picture, { hdr, matrix, onlyBrowser }); // throws where FFmpeg is to decode
   const format = FORMATS[picture.format] ? picture.format : 'RGBA'; // a surface with no format of its own
-  const options = { layout: job.frame(FORMATS[format], width, height), rect: picture.visibleRect };
-  if (format !== picture.format) options.format = format;
-  // Another job may make the memory grow meanwhile, which leaves the copy in the old one.
-  for (let heap = null; heap !== ff.heap; ) {
-    heap = ff.heap;
-    await picture.copyTo(heap, options).catch((error) => {
-      if (heap === ff.heap) throw browserError('decode', error);
-    });
+  const layout = job.frame(FORMATS[format], width, height);
+  if (format === picture.format || !readViaCanvas(ff, layout, picture, scratch)) {
+    const options = { layout, rect: picture.visibleRect };
+    if (format !== picture.format) options.format = format;
+    // Another job may make the memory grow meanwhile, which leaves the copy in the old one.
+    for (let heap = null; heap !== ff.heap; ) {
+      heap = ff.heap;
+      await picture.copyTo(heap, options).catch((error) => {
+        if (heap === ff.heap) throw browserError('decode', error);
+      });
+    }
   }
   const { matrix: named, fullRange } = picture.colorSpace;
   // As RGBA the browser gives it in sRGB, whatever it was.
@@ -128,6 +165,7 @@ export class Pump {
   dec = null;
   part = 0;
   kept = 0; // how many of the pictures wait for the one behind them
+  scratch = {};
 
   constructor(ff, job, { decoder, stream, fps, signal, move, pace = null, timeline = null, parts = [] }) {
     Object.assign(this, { ff, job, decoder, stream, fps, signal, move, pace, timeline, parts });
@@ -178,7 +216,7 @@ export class Pump {
         if (this.timeline) this.timeline.push(picture);
         else {
           try {
-            await push(this.ff, this.job, picture, picture.timestamp, picture.duration ?? 1e6 / this.fps, this.stream);
+            await push(this.ff, this.job, picture, picture.timestamp, picture.duration ?? 1e6 / this.fps, this.stream, this.scratch);
           } finally {
             picture.close();
           }
@@ -273,6 +311,8 @@ export class Pump {
     for (const picture of this.pictures) picture.close();
     this.timeline?.close();
     this.dec?.close();
+    this.scratch.ctx = null;
+    this.scratch.canvas = null;
   }
 }
 

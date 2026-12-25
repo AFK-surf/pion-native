@@ -1021,6 +1021,8 @@ typedef struct reader {
     enum AVColorSpace sws_matrix;
     turn_t turn; // of the pictures that come out of `sws`
     tone_t *tone; // for HDR as SDR, once there is some
+    int lit;      // the cells below are filled: by the container, then by each picture that says something itself
+    int64_t light[PION_FFMPEG_LIGHT_CELLS];
 } reader_t;
 
 static int mem_read(void *opaque, uint8_t *buf, int size) {
@@ -1448,6 +1450,51 @@ static const void *stream_data(const AVStream *st, enum AVPacketSideDataType typ
     return size < least ? NULL : data;
 }
 
+// `q` in steps of 1/`steps`, 0 when it is none from 0 to `most`: what a file says may be nonsense.
+static int64_t in_steps(AVRational q, int steps, int64_t most) {
+    int64_t n = q.den > 0 && q.num > 0 ? av_rescale(q.num, steps, q.den) : 0;
+    return n <= most ? n : 0;
+}
+
+#define COLOR_STEPS 50000
+#define LIGHT_STEPS 10000
+#define LIGHT_MOST  ((int64_t)10000 * LIGHT_STEPS) // PQ knows nothing brighter
+
+static AVRational *color_of(AVMasteringDisplayMetadata *display, int i) {
+    return i < 6 ? &display->display_primaries[i / 2][i % 2] : &display->white_point[i - 6];
+}
+
+// Puts what the two (each NULL or of FFmpeg) say of the light into the LIGHT cells, and leaves the others alone.
+static void put_light(const AVContentLightMetadata *level, const AVMasteringDisplayMetadata *display, int64_t *light) {
+    if (level != NULL && level->MaxCLL <= UINT16_MAX && level->MaxFALL <= UINT16_MAX && (level->MaxCLL | level->MaxFALL) != 0) {
+        light[PION_FFMPEG_LIGHT_MOST] = level->MaxCLL;
+        light[PION_FFMPEG_LIGHT_AVERAGE] = level->MaxFALL;
+    }
+    if (display != NULL && display->has_luminance) {
+        light[PION_FFMPEG_LIGHT_MAX] = in_steps(display->max_luminance, LIGHT_STEPS, LIGHT_MOST);
+        light[PION_FFMPEG_LIGHT_MIN] = in_steps(display->min_luminance, LIGHT_STEPS, LIGHT_MOST);
+    }
+    if (display != NULL && display->has_primaries) {
+        AVMasteringDisplayMetadata copy = *display;
+        for (int i = 0; i < 8; i++) {
+            light[PION_FFMPEG_LIGHT_COLORS + i] = in_steps(*color_of(&copy, i), COLOR_STEPS, COLOR_STEPS);
+        }
+    }
+}
+
+static void stream_light(const AVStream *st, int64_t *light) {
+    put_light(stream_data(st, AV_PKT_DATA_CONTENT_LIGHT_LEVEL, sizeof(AVContentLightMetadata)),
+              stream_data(st, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, sizeof(AVMasteringDisplayMetadata)), light);
+}
+
+static void frame_light(const AVFrame *f, int64_t *light) {
+    const AVFrameSideData *level = av_frame_get_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    const AVFrameSideData *display = av_frame_get_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    put_light(level != NULL && level->size >= sizeof(AVContentLightMetadata) ? (const void *)level->data : NULL,
+              display != NULL && display->size >= sizeof(AVMasteringDisplayMetadata) ? (const void *)display->data : NULL,
+              light);
+}
+
 // The display matrix of a stream; 0 = it has none.
 static int stream_matrix(const AVStream *st, int32_t *matrix) {
     const void *data = stream_data(st, AV_PKT_DATA_DISPLAYMATRIX, 9 * sizeof(int32_t));
@@ -1513,6 +1560,32 @@ static int shown_as(reader_t *r, AVStream *st, AVFrame *f, int64_t *w, int64_t *
         FFSWAP(int64_t, *w, *h);
     }
     return done;
+}
+
+int32_t pion_ffmpeg_reader_light(int64_t h, int32_t index, int64_t *light) {
+    if (light == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const reader_t *r = s->obj;
+    int32_t st = PION_FFMPEG_E_BAD_ARG;
+    memset(light, 0, PION_FFMPEG_LIGHT_CELLS * sizeof(*light));
+    if (index >= 0 && (unsigned)index < r->fmt->nb_streams) {
+        if (index == r->video.index && r->lit) {
+            memcpy(light, r->light, sizeof(r->light));
+        } else {
+            stream_light(r->fmt->streams[index], light);
+        }
+        st = 0;
+        for (int i = 0; i < PION_FFMPEG_LIGHT_CELLS; i++) {
+            st |= light[i] != 0;
+        }
+    }
+    release(s);
+    return st;
 }
 
 int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format) {
@@ -1785,26 +1858,14 @@ static void fill_tone(tone_t *t) {
     }
 }
 
-// The brightest light in the video, cd/m2; 0 = nothing tells. What a file says may be nonsense.
-static double told_peak(const AVFrame *f, const AVStream *st) {
-    const AVFrameSideData *own = av_frame_get_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
-    const AVContentLightMetadata *level =
-        own != NULL && own->size >= sizeof(*level)
-            ? (const void *)own->data
-            : stream_data(st, AV_PKT_DATA_CONTENT_LIGHT_LEVEL, sizeof(*level));
-    if (level != NULL && level->MaxCLL > 0 && level->MaxCLL <= 10000) {
-        return level->MaxCLL;
+// The brightest light in the video, cd/m2; 0 = nothing tells.
+static double told_peak(const reader_t *r) {
+    int64_t most = r->light[PION_FFMPEG_LIGHT_MOST];
+    if (most > 0 && most <= 10000) {
+        return (double)most;
     }
-    own = av_frame_get_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
-    const AVMasteringDisplayMetadata *display =
-        own != NULL && own->size >= sizeof(*display)
-            ? (const void *)own->data
-            : stream_data(st, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, sizeof(*display));
-    if (display != NULL && display->has_luminance && display->max_luminance.num > 0 && display->max_luminance.den > 0) {
-        double peak = av_q2d(display->max_luminance);
-        return peak >= 1 && peak <= 10000 ? peak : 0;
-    }
-    return 0;
+    double peak = (double)r->light[PION_FFMPEG_LIGHT_MAX] / LIGHT_STEPS;
+    return peak >= 1 ? peak : 0;
 }
 
 // Makes `r->tone` right for the frame, an HDR one.
@@ -1813,11 +1874,9 @@ static int32_t setup_tone(reader_t *r, enum AVColorTransferCharacteristic transf
     const AVStream *st = r->fmt->streams[r->video.index];
     enum AVColorPrimaries primaries =
         f->color_primaries != AVCOL_PRI_UNSPECIFIED ? f->color_primaries : st->codecpar->color_primaries;
-    double peak = transfer == AVCOL_TRC_SMPTE2084 ? told_peak(f, st) : HDR_PEAK;
+    double peak = transfer == AVCOL_TRC_SMPTE2084 ? told_peak(r) : 0;
+    peak = peak == 0 ? HDR_PEAK : peak;
     tone_t *t = r->tone;
-    if (peak == 0) { // a frame that says nothing is like those before it
-        peak = t != NULL && t->transfer == transfer ? t->peak : HDR_PEAK;
-    }
     if (t == NULL) {
         t = r->tone = calloc(1, sizeof(*t));
         if (t == NULL) {
@@ -1912,6 +1971,11 @@ static int32_t setup_sws(reader_t *r) {
     int full = f->color_range == AVCOL_RANGE_JPEG;
     enum AVPixelFormat format = plain_format(f->format, &full);
     enum AVColorSpace matrix = matrix_or_default(f->colorspace, f->height);
+    if (!r->lit) {
+        stream_light(r->fmt->streams[r->video.index], r->light);
+        r->lit = 1;
+    }
+    frame_light(f, r->light);
     if (out == AV_PIX_FMT_RGBA64 && is_hdr(transfer)) {
         int32_t st = r->to_sdr ? setup_tone(r, transfer) : 0;
         if (st != 0) {
@@ -3033,6 +3097,95 @@ static int keeps_times(const AVOutputFormat *format) {
     return is_mov(format) || (format->flags & AVFMT_VARIABLE_FPS) != 0;
 }
 
+// The LIGHT cells of a writer: 0 when they can be written.
+static int32_t check_light(const int64_t *light) {
+    const int64_t *display = light + PION_FFMPEG_LIGHT_COLORS;
+    int64_t most[PION_FFMPEG_LIGHT_CELLS] = {UINT16_MAX, UINT16_MAX};
+    int named = 0;
+    for (int i = 0; i < PION_FFMPEG_LIGHT_CELLS; i++) {
+        most[i] = i >= PION_FFMPEG_LIGHT_MAX ? LIGHT_MOST : i >= PION_FFMPEG_LIGHT_COLORS ? COLOR_STEPS : most[i];
+        if (light[i] < 0 || light[i] > most[i]) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+    }
+    for (int i = 0; i < 4; i++) { // each colour has a y, or none of them is given
+        named += display[2 * i + 1] > 0;
+        if (display[2 * i + 1] == 0 && display[2 * i] != 0) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+    }
+    int64_t max = light[PION_FFMPEG_LIGHT_MAX], min = light[PION_FFMPEG_LIGHT_MIN];
+    return (named != 0 && named != 4) || (max > 0 ? min >= max : min > 0) ? PION_FFMPEG_E_BAD_ARG : 0;
+}
+
+static int has_light(const int64_t *cells, int from, int to) {
+    for (int i = from; i < to; i++) {
+        if (cells[i] != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Says something of the stream in its container and, where the encoder asks for it, in the pictures.
+static int say(AVCodecContext *c, AVStream *st, int in_pictures, const void *data, size_t size) {
+    static const struct {
+        enum AVPacketSideDataType in_stream;
+        enum AVFrameSideDataType in_frame;
+    } LIGHT[2] = {{AV_PKT_DATA_CONTENT_LIGHT_LEVEL, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL},
+                  {AV_PKT_DATA_MASTERING_DISPLAY_METADATA, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA}};
+    int which = size != sizeof(AVContentLightMetadata);
+    uint8_t *to = NULL;
+    if (in_pictures) {
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 19, 100) // 7.1; before, only the container has it
+        AVFrameSideData *sd = av_frame_side_data_new(&c->decoded_side_data, &c->nb_decoded_side_data,
+                                                     LIGHT[which].in_frame, size, AV_FRAME_SIDE_DATA_FLAG_UNIQUE);
+        to = sd == NULL ? NULL : sd->data;
+#else
+        (void)c;
+        return 0;
+#endif
+    } else {
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 31, 0)
+        AVPacketSideData *sd = av_packet_side_data_new(&st->codecpar->coded_side_data, &st->codecpar->nb_coded_side_data,
+                                                       LIGHT[which].in_stream, size, 0);
+        to = sd == NULL ? NULL : sd->data;
+#else
+        to = av_stream_new_side_data(st, LIGHT[which].in_stream, size);
+#endif
+    }
+    if (to == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    memcpy(to, data, size);
+    return 0;
+}
+
+static int32_t say_light(encoder_t *e, const int64_t *light, int in_pictures) {
+    int rc = 0;
+    if (has_light(light, PION_FFMPEG_LIGHT_MOST, PION_FFMPEG_LIGHT_COLORS)) {
+        const AVContentLightMetadata level = {.MaxCLL = (unsigned)light[PION_FFMPEG_LIGHT_MOST],
+                                              .MaxFALL = (unsigned)light[PION_FFMPEG_LIGHT_AVERAGE]};
+        rc = say(e->ctx, e->st, in_pictures, &level, sizeof(level));
+    }
+    if (rc >= 0 && has_light(light, PION_FFMPEG_LIGHT_COLORS, PION_FFMPEG_LIGHT_CELLS)) {
+        AVMasteringDisplayMetadata *display = av_mastering_display_metadata_alloc();
+        if (display == NULL) {
+            return PION_FFMPEG_E_NOMEM;
+        }
+        display->has_primaries = light[PION_FFMPEG_LIGHT_COLORS + 1] > 0;
+        display->has_luminance = light[PION_FFMPEG_LIGHT_MAX] > 0;
+        for (int i = 0; i < 8; i++) {
+            *color_of(display, i) = (AVRational){(int)light[PION_FFMPEG_LIGHT_COLORS + i], COLOR_STEPS};
+        }
+        display->max_luminance = (AVRational){(int)light[PION_FFMPEG_LIGHT_MAX], LIGHT_STEPS};
+        display->min_luminance = (AVRational){(int)light[PION_FFMPEG_LIGHT_MIN], LIGHT_STEPS};
+        rc = say(e->ctx, e->st, in_pictures, display, sizeof(*display));
+        av_free(display);
+    }
+    return status_of(rc);
+}
+
 static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, const char *pixel_format,
                           const char *options) {
     const AVCodec *codec = NULL;
@@ -3112,11 +3265,14 @@ static int32_t open_video(writer_t *w, const int64_t *cfg, const char *name, con
         c->color_primaries = AVCOL_PRI_BT2020;
         c->color_trc = cfg[PION_FFMPEG_WCFG_TRANSFER] == PION_FFMPEG_TRANSFER_PQ ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_ARIB_STD_B67;
     }
+    const int64_t *light = cfg + PION_FFMPEG_WCFG_LIGHT;
     st = hw != NULL ? use_device(w, c, hw) : 0;
+    st = st == 0 ? say_light(e, light, 1) : st;
     if (st == 0) {
         st = open_encoder(e, codec, options);
         c = e->ctx;
     }
+    st = st == 0 ? say_light(e, light, 0) : st;
     if (st != 0) {
         return st;
     }
@@ -3198,7 +3354,8 @@ static int32_t check_writer_cfg(const int64_t *cfg) {
         cfg[PION_FFMPEG_WCFG_TRACKS] < 0 || cfg[PION_FFMPEG_WCFG_SUBTITLES] < 0 ||
         (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_TRACKS] == 0 && cfg[PION_FFMPEG_WCFG_SUBTITLES] == 0) ||
         cfg[PION_FFMPEG_WCFG_TRANSFER] < PION_FFMPEG_TRANSFER_SDR || cfg[PION_FFMPEG_WCFG_TRANSFER] > PION_FFMPEG_TRANSFER_HLG ||
-        cfg[PION_FFMPEG_WCFG_VTAGS] < 0 || (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_VARIABLE] != 0)) {
+        cfg[PION_FFMPEG_WCFG_VTAGS] < 0 || (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_VARIABLE] != 0) ||
+        (cfg[PION_FFMPEG_WCFG_TRANSFER] == PION_FFMPEG_TRANSFER_SDR && has_light(cfg, PION_FFMPEG_WCFG_LIGHT, PION_FFMPEG_WCFG_CELLS))) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     if (cfg[PION_FFMPEG_WCFG_TRACKS] > PION_FFMPEG_MAX_TRACKS ||
@@ -3210,6 +3367,9 @@ static int32_t check_writer_cfg(const int64_t *cfg) {
         int64_t den = cfg[PION_FFMPEG_WCFG_FPS_DEN];
         if (cfg[PION_FFMPEG_WCFG_WIDTH] <= 0 || cfg[PION_FFMPEG_WCFG_HEIGHT] <= 0 || num <= 0 || den <= 0 ||
             num > INT32_MAX || den > INT32_MAX || num / den > 1000 || cfg[PION_FFMPEG_WCFG_VBITRATE] < 0) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+        if (check_light(cfg + PION_FFMPEG_WCFG_LIGHT) != 0) {
             return PION_FFMPEG_E_BAD_ARG;
         }
         if (!size_ok(cfg[PION_FFMPEG_WCFG_WIDTH], cfg[PION_FFMPEG_WCFG_HEIGHT])) {

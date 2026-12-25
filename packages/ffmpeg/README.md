@@ -398,6 +398,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.7.1 | `open_memory` of `f4v` and `psp` with the option `movflags=+faststart` failed in `finish_bytes`, as `mp4` did before 0.6.0 | `BadArg` from `open_memory` | Leave the option out, or write to a file |
 | 0.7.0 | With `upright`, a picture whose pixels are narrower than high was made narrower | It gets higher, so no line of it is lost. Where that is more than the limit it gets narrower, as before | Take the size from `Reader::info` or the picture, and round it to even numbers for an encoder |
 | 0.6.0 | `video: false` with a negative `video_stream`: the number was ignored | `BadArg` | Leave `video_stream` at `None` |
 | 0.6.0 | A second pass (`measured`) without an `encoder` used the container's usual one | `BadArg` | Name the encoder, the same as for `Writer::measure` |

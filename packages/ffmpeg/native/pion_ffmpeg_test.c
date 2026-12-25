@@ -710,7 +710,7 @@ static void test_deep_color(void) {
         const char *names;
         int64_t len;
         int deep, off;
-    } KINDS[] = {{NAMES("matroska\0\0ffv1\0bgra\0"), 0, 130},         {NAMES("matroska\0\0ffv1\0yuva420p\0"), 0, 257},
+    } KINDS[] = {{NAMES("matroska\0\0ffv1\0bgra\0"), 0, 64},          {NAMES("matroska\0\0ffv1\0yuva420p\0"), 0, 257},
                  {NAMES("matroska\0\0ffv1\0yuva420p10le\0"), 1, 65}, {NAMES("matroska\0\0ffv1\0gbrap10le\0"), 1, 65},
                  {NAMES("matroska\0\0ffv1\0gbrap16le\0"), 1, 2},     {NAMES("matroska\0\0ffv1\0gbrp10le\0"), 1, -1},
                  {NAMES("matroska\0\0ffv1\0gray10le\0"), 1, -1}};
@@ -862,10 +862,13 @@ static void test_light(void) {
         }
     }
 
-    // What a file says that cannot be counts as not said, each part for itself.
+    // What a file says that cannot be counts as not said, each part for itself. Matroska's reader and writer leave
+    // some of it out by themselves, MOV's hand on all.
     char from[512];
     make(at(from, "from.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < 10; k++) {
+        int bad = k % 5;
+        at(path, k < 5 ? "bad.mkv" : "bad.mov");
         AVMasteringDisplayMetadata *d = av_mastering_display_metadata_alloc();
         CHECK(d != NULL);
         d->has_luminance = d->has_primaries = 1;
@@ -873,10 +876,10 @@ static void test_light(void) {
             AVRational q = {(int)ALL[PION_FFMPEG_LIGHT_COLORS + i], 50000};
             *(i < 6 ? &d->display_primaries[i / 2][i % 2] : &d->white_point[i - 6]) = q;
         }
-        d->max_luminance = (AVRational){k == 1 ? 0 : 4000, 1};
-        d->min_luminance = (AVRational){k == 2 ? 4000 : 1, k == 2 ? 1 : 200};
-        if (k >= 3) {
-            *(k == 3 ? &d->display_primaries[0][1] : &d->white_point[1]) = (AVRational){0, 1};
+        d->max_luminance = (AVRational){bad == 1 ? 0 : 4000, 1};
+        d->min_luminance = (AVRational){bad == 2 ? 4000 : 1, bad == 2 ? 1 : 200};
+        if (bad >= 3) {
+            *(bad == 3 ? &d->display_primaries[0][1] : &d->white_point[1]) = (AVRational){0, 1};
         }
         lay_out(from, path, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, d, sizeof(*d), SQUARE);
         av_free(d);
@@ -884,7 +887,7 @@ static void test_light(void) {
         CHECK(r > 0);
         EQ(pion_ffmpeg_reader_light(r, 0, got), 1);
         for (int i = PION_FFMPEG_LIGHT_COLORS; i < PION_FFMPEG_LIGHT_CELLS; i++) {
-            int left_out = i >= PION_FFMPEG_LIGHT_MAX ? k == 1 || k == 2 : k >= 3;
+            int left_out = i >= PION_FFMPEG_LIGHT_MAX ? bad == 1 || bad == 2 : bad >= 3;
             EQ(got[i], left_out ? 0 : ALL[i]);
         }
         EQ(pion_ffmpeg_reader_close(r), 0);
@@ -2197,6 +2200,17 @@ static void test_memory(void) {
     EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("\0\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("null\0\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+    if (av_guess_format("psp", NULL, NULL) != NULL) { // a small build leaves these out
+        EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("psp\0movflags=+faststart\n\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+    }
+    if (av_guess_format("f4v", NULL, NULL) != NULL) {
+        EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("f4v\0movflags=+faststart\n\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+    }
+    if (av_guess_format("ismv", NULL, NULL) != NULL) {
+        w[0] = pion_ffmpeg_writer_open(NULL, 0, NAMES("ismv\0movflags=+faststart\n\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0);
+        CHECK(w[0] > 0); // written in pieces, without an index to move
+        EQ(pion_ffmpeg_writer_close(w[0]), 0);
+    }
     w[0] = pion_ffmpeg_writer_open(NULL, 0, NAMES("mp4\0movflags=+frag_keyframe\n\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0);
     CHECK(w[0] > 0);
     EQ(pion_ffmpeg_writer_close(w[0]), 0);

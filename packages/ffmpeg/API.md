@@ -1,0 +1,1900 @@
+# ffmpeg: every public type and function
+
+<!-- Written from src/ by `pionc run packages/aio/e2e/docs -- write`. Do not edit it here. -->
+
+How they work together, with examples: [README.md](README.md), [中文说明](README.zh.md).
+
+## What there is
+
+- **[Errors](#errors)**
+  - Types: [`FfmpegError`](#ffmpegerror)
+  - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
+
+- **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed)
+
+- **[The FFmpeg build](#the-ffmpeg-build)**
+  - Types: [`LogLevel`](#loglevel)
+  - Functions: [`version`](#version), [`license`](#license), [`has_encoder`](#has_encoder), [`has_decoder`](#has_decoder), [`has_protocol`](#has_protocol), [`load_openh264`](#load_openh264), [`set_log_level`](#set_log_level)
+
+- **[Reading: files, bytes, feeds and parts](#reading-files-bytes-feeds-and-parts)**
+  - Types: [`Hdr`](#hdr), [`Hardware`](#hardware), [`SampleFormat`](#sampleformat), [`Pixels`](#pixels), [`Transfer`](#transfer), [`Light`](#light), [`Screen`](#screen), [`ReadOptions`](#readoptions), [`StreamKind`](#streamkind), [`StreamInfo`](#streaminfo), [`MediaInfo`](#mediainfo), [`Chapter`](#chapter), [`VideoFrame`](#videoframe), [`AudioFrame`](#audioframe), [`Frame`](#frame), [`Reader`](#reader), [`Network`](#network), [`Cancel`](#cancel), [`Feed`](#feed), [`FeedRange`](#feedrange), [`Bell`](#bell), [`Parts`](#parts), [`PartsWaiting`](#partswaiting)
+  - Functions: [`read_options`](#read_options), [`network`](#network-1), [`cover`](#cover), [`probe`](#probe), [`picture_at`](#picture_at)
+  - `StreamInfo`: [`tag`](#streaminfotag)
+  - `MediaInfo`: [`tag`](#mediainfotag)
+  - `Reader`: [`open`](#readeropen), [`open_bytes`](#readeropen_bytes), [`open_feed`](#readeropen_feed), [`open_url`](#readeropen_url), [`open_parts`](#readeropen_parts), [`clock_us`](#readerclock_us), [`cover`](#readercover), [`info`](#readerinfo), [`read_frame`](#readerread_frame), [`read_from`](#readerread_from), [`uses_hardware`](#readeruses_hardware), [`seek`](#readerseek), [`close`](#readerclose)
+  - `Cancel`: [`new`](#cancelnew), [`cancel`](#cancelcancel), [`close`](#cancelclose)
+  - `Feed`: [`new`](#feednew), [`next`](#feednext), [`give`](#feedgive), [`fail`](#feedfail), [`close`](#feedclose)
+  - `Bell`: [`new`](#bellnew), [`ring`](#bellring), [`wait`](#bellwait), [`now_ms`](#bellnow_ms), [`close`](#bellclose)
+  - `Parts`: [`new`](#partsnew), [`give`](#partsgive), [`waiting`](#partswaiting-1), [`end`](#partsend), [`fail`](#partsfail), [`close`](#partsclose)
+
+- **[Writing: files, tags, subtitles and pictures](#writing-files-tags-subtitles-and-pictures)**
+  - Types: [`VideoConfig`](#videoconfig), [`AudioConfig`](#audioconfig), [`Writer`](#writer), [`Metadata`](#metadata), [`Cue`](#cue), [`SubtitlesConfig`](#subtitlesconfig), [`WriterConfig`](#writerconfig)
+  - Functions: [`video_config`](#video_config), [`audio_config`](#audio_config), [`metadata`](#metadata-1), [`cue`](#cue-1), [`subtitles_config`](#subtitles_config), [`writer_config`](#writer_config), [`encode_image`](#encode_image)
+  - `Writer`: [`create`](#writercreate), [`open`](#writeropen), [`open_url`](#writeropen_url), [`open_memory`](#writeropen_memory), [`measure`](#writermeasure), [`write_video`](#writerwrite_video), [`write_video_at`](#writerwrite_video_at), [`write_audio`](#writerwrite_audio), [`finish`](#writerfinish), [`finish_bytes`](#writerfinish_bytes), [`close`](#writerclose)
+
+- **[Filter graphs](#filter-graphs)**
+  - Types: [`FilterInput`](#filterinput), [`FilterOutput`](#filteroutput), [`Filtered`](#filtered), [`AnyFiltered`](#anyfiltered), [`Missing`](#missing), [`MissingText`](#missingtext), [`Filter`](#filter)
+  - Functions: [`video_input`](#video_input), [`audio_input`](#audio_input), [`filter_path`](#filter_path)
+  - `Filter`: [`open`](#filteropen), [`output`](#filteroutput-1), [`send`](#filtersend), [`end`](#filterend), [`receive`](#filterreceive), [`receive_any`](#filterreceive_any), [`close_output`](#filterclose_output), [`notes`](#filternotes), [`note`](#filternote), [`missing_text`](#filtermissing_text), [`close`](#filterclose)
+
+- **[Copying without encoding, and subtitles as text](#copying-without-encoding-and-subtitles-as-text)**
+  - Types: [`Source`](#source), [`Clip`](#clip), [`Track`](#track), [`Streams`](#streams), [`CopyProgress`](#copyprogress), [`Remuxer`](#remuxer)
+  - Functions: [`clip`](#clip-1), [`track`](#track-1), [`remux`](#remux), [`read_subtitles`](#read_subtitles), [`write_subtitles`](#write_subtitles), [`keyframes`](#keyframes), [`keyframe_before`](#keyframe_before)
+  - `Remuxer`: [`create`](#remuxercreate), [`starts`](#remuxerstarts), [`streams`](#remuxerstreams), [`step`](#remuxerstep), [`close`](#remuxerclose)
+
+- **[Changing packets while copying](#changing-packets-while-copying)**
+  - Functions: [`has_bsf`](#has_bsf)
+
+## What the errors mean
+
+What can fail returns `Result[.., FfmpegError]`. `message()` describes any of them in words, `status()` gives its number.
+
+| | What it means |
+| --- | --- |
+| `BadHandle` | `close` was called on it, on this copy or another. Open a new one |
+| `TableFull` | 1,024 are open at once, all kinds together (readers, writers, filters, remuxers, feeds, ...). Close those that are done with: nothing closes by itself |
+| `BadArg` | An argument that cannot be: a negative size, a `Bytes` of the wrong length, options that exclude each other. The comment of the function says what else it takes for one |
+| `NoStream` | The input has none of the streams asked for, or the writer was opened without the one that is written to |
+| `NoCodec` | This build of FFmpeg has no such decoder or encoder. `has_decoder` and `has_encoder` tell beforehand |
+| `Limit` | Too large: a picture above 2^28 pixels or 65,535 on a side, a graph of more than 1024 filters, or a copy for which more than 64 MiB would have to wait in memory |
+| `Finished` | The writer is finished, or an earlier call on it failed. Only `close` is left |
+| `BadOption` | The encoder has no option of that name |
+| `NoMemory` | The system gave no memory |
+| `NotFound` | There is no such file |
+| `InvalidData` | The input is damaged, or no media file. After it `read_frame` can be called again, and goes on behind the damage |
+| `FilterRefused` | The graph names a filter, an option or a file that is not allowed. The README says [what is](README.md#safety) |
+| `NoFilter` | This build of FFmpeg has no such filter |
+| `BadFilterOption` | The filter has no such option |
+| `BadGraph` | The graph is malformed, has a loop, does not use every input once, or leaves other ends open than its outputs |
+| `Other` | Everything else, as a number: one of the [constants below](#codes-in-ffmpegerrorother), or FFmpeg's own code (`AVERROR`) |
+
+## Errors
+
+### `FfmpegError`
+
+```pion
+pub enum FfmpegError {
+  /// The handle is closed.
+  BadHandle
+  /// 1,024 readers and writers are open.
+  TableFull
+  BadArg
+  /// The input has none of the requested streams, or the writer was opened without that one.
+  NoStream
+  /// This FFmpeg build has no such decoder or encoder.
+  NoCodec
+  /// A picture above 2^28 pixels or 65,535 on a side.
+  Limit
+  /// The writer is finished, or an earlier call on it failed.
+  Finished
+  /// An encoder option that the encoder does not have.
+  BadOption
+  NoMemory
+  NotFound
+  /// The input is damaged or no media file. After `read_frame`, the next call goes on behind it.
+  InvalidData
+  /// The graph names a filter, an option or a file that is not allowed: one that opens files the
+  /// caller did not list, devices, codecs or libraries, that waits for a time of day, or that changes other filters while they run.
+  FilterRefused
+  /// This FFmpeg build has no such filter.
+  NoFilter
+  /// The filter has no such option.
+  BadFilterOption
+  /// The graph is malformed, does not use every input once, or has a loop; or what it leaves open is not one output,
+  /// nor those that `outputs` names.
+  BadGraph
+  Other(Int)
+}
+```
+
+Why a call failed. `Other` carries FFmpeg's own code (`AVERROR`), which `message` describes.
+
+### `FfmpegError::status`
+
+```pion
+pub fn FfmpegError::status(self : FfmpegError) -> Int
+```
+
+The native status code of this error.
+
+### `FfmpegError::message`
+
+```pion
+pub fn FfmpegError::message(self : FfmpegError) -> String
+```
+
+Human-readable description. Of a refused connection it names the protocol, as long as that was the last one refused on this thread.
+
+## Codes in `FfmpegError::Other`
+
+### `LIBRARY_VERSION`
+
+```pion
+pub let LIBRARY_VERSION : Int = -10010
+```
+
+Code in `FfmpegError::Other` when an FFmpeg library has another major version than the headers this program was built with: nothing can be opened. `message` names the library and both versions. Usually another dependency's `search_paths` made the program link a different FFmpeg.
+
+### `BAD_COVER`
+
+```pion
+pub let BAD_COVER : Int = -10011
+```
+
+Code in `FfmpegError::Other` when `Metadata.cover` is no JPEG or PNG file.
+
+### `NO_DEPTH`
+
+```pion
+pub let NO_DEPTH : Int = -10013
+```
+
+Code in `FfmpegError::Other` when `VideoConfig.transfer` is HDR and the encoder, or the `pixel_format` named, has less than 10 bits a colour.
+
+### `NO_PASSES`
+
+```pion
+pub let NO_PASSES : Int = -10014
+```
+
+Code in `FfmpegError::Other` when an encoder cannot work in two passes (`Writer::measure`).
+
+### `OUTPUT_FULL`
+
+```pion
+pub let OUTPUT_FULL : Int = -10024
+```
+
+Code in `FfmpegError::Other` when `Filter::receive` cannot go on, because more than 256 MiB of frames wait in the other outputs. Take them, or close those outputs.
+
+### `NO_TEXT`
+
+```pion
+pub let NO_TEXT : Int = -10012
+```
+
+Subtitles that are pictures (PGS, DVD, DVB), or that nothing here can read as text.
+
+### `FEED_TIMEOUT`
+
+```pion
+pub let FEED_TIMEOUT : Int = -10051
+```
+
+Codes in `FfmpegError::Other` of a reader with a `Feed` or `Parts`. Nothing came for their timeout.
+
+### `FEED_FAILED`
+
+```pion
+pub let FEED_FAILED : Int = -10052
+```
+
+`Feed::fail` or `Parts::fail` was called.
+
+### `FEED_CLOSED`
+
+```pion
+pub let FEED_CLOSED : Int = -10053
+```
+
+`Feed::close` or `Parts::close` was called while the reader still needed something.
+
+### `NET_NO_PROTOCOL`
+
+```pion
+pub let NET_NO_PROTOCOL : Int = -10061
+```
+
+Codes in `FfmpegError::Other` of `Reader::open_url` and `Writer::open_url`. This FFmpeg build lacks a protocol of the list; `message` names it, here and in the next one.
+
+### `NET_NOT_ALLOWED`
+
+```pion
+pub let NET_NOT_ALLOWED : Int = -10062
+```
+
+The address, or one that it leads to, needs a protocol that is not on the list.
+
+### `NET_TIMEOUT`
+
+```pion
+pub let NET_TIMEOUT : Int = -10063
+```
+
+Nothing came of it within `Network.timeout_ms`.
+
+### `NET_CANCELLED`
+
+```pion
+pub let NET_CANCELLED : Int = -10064
+```
+
+`Cancel::cancel` was called.
+
+### `NET_UNVERIFIED`
+
+```pion
+pub let NET_UNVERIFIED : Int = -10065
+```
+
+This FFmpeg cannot check certificates, or not whom they are for: nothing is wrong with the server's. `message` says what helps.
+
+### `NET_UNGUARDED`
+
+```pion
+pub let NET_UNGUARDED : Int = -10066
+```
+
+This FFmpeg would open what a playlist of this kind names without asking the list; `message` says what to do.
+
+### `OUTPUT_FAILED`
+
+```pion
+pub let OUTPUT_FAILED : Int = -10069
+```
+
+Code in `FfmpegError::Other` of a writer to `tee`, one of whose outputs failed, when it was opened or later. `message` says which one and why, without the name, the password or the key of a stream in its address.
+
+### `DASH_REFUSED`
+
+```pion
+pub let DASH_REFUSED : Int = -10067
+```
+
+Codes in `FfmpegError::Other` of a file that no reader opens. A DASH manifest, with an FFmpeg before 8.0: some of those versions connect to whatever a manifest names, also when it is a local file. `ffmpeg_stream` plays DASH; `Reader::open_url` opens a manifest that the program trusts, as `message` says.
+
+### `SCRIPT_REFUSED`
+
+```pion
+pub let SCRIPT_REFUSED : Int = -10068
+```
+
+An AviSynth script, with any FFmpeg: to open it is to run it.
+
+### `COPY_CONTAINER`
+
+```pion
+pub let COPY_CONTAINER : Int = -10041
+```
+
+Codes in `FfmpegError::Other` when streams cannot be copied; `message` describes each. The output container cannot hold a chosen stream, or a cover.
+
+### `COPY_EMPTY`
+
+```pion
+pub let COPY_EMPTY : Int = -10042
+```
+
+Nothing of the input lies in the clip's range; or a file of nothing but subtitles has none that shows text.
+
+### `COPY_NO_TIMES`
+
+```pion
+pub let COPY_NO_TIMES : Int = -10043
+```
+
+The input's packets lack the times a copy needs (raw streams, AVI with B-frames).
+
+### `COPY_MP4_ONLY`
+
+```pion
+pub let COPY_MP4_ONLY : Int = -10044
+```
+
+`Clip.hide_before_start` or `index_first` with an output that is neither MP4 nor MOV.
+
+### `COPY_HIDE_LATER`
+
+```pion
+pub let COPY_HIDE_LATER : Int = -10045
+```
+
+`Clip.hide_before_start` of a clip after the first: only the beginning of a file can be hidden.
+
+### `JOIN_STREAM`, `JOIN_CODEC`, `JOIN_VIDEO`, `JOIN_COLOR`, `JOIN_ROTATION`, `JOIN_AUDIO`, `JOIN_HEADER`
+
+```pion
+pub let JOIN_STREAM : Int = -10031
+pub let JOIN_CODEC : Int = -10032
+pub let JOIN_VIDEO : Int = -10033
+pub let JOIN_COLOR : Int = -10034
+pub let JOIN_ROTATION : Int = -10035
+pub let JOIN_AUDIO : Int = -10036
+pub let JOIN_HEADER : Int = -10037
+```
+
+A clip cannot follow the first one in one file: it lacks a stream, or differs in its codec, picture size or format, colour tags, rotation, sound format, or codec headers.
+
+### `JOIN_OPEN_GOP`
+
+```pion
+pub let JOIN_OPEN_GOP : Int = -10038
+```
+
+A clip after the first would start at an open GOP's keyframe (H.264 and HEVC): pictures behind it would decode wrongly. As the first clip it is fine.
+
+### `BSF_REFUSED`
+
+```pion
+pub let BSF_REFUSED : Int = -10071
+```
+
+`FfmpegError::Other` with this code: a bitstream filter that is not one of those allowed. After this one and the next four, `message()` names the filter, and the option or stream, as long as the same thread had no newer such error.
+
+### `BSF_MISSING`
+
+```pion
+pub let BSF_MISSING : Int = -10072
+```
+
+This FFmpeg build has no such bitstream filter (`has_bsf`).
+
+### `BSF_OPTION`
+
+```pion
+pub let BSF_OPTION : Int = -10073
+```
+
+The bitstream filter has no such option, or it cannot have that value.
+
+### `BSF_STREAM`
+
+```pion
+pub let BSF_STREAM : Int = -10074
+```
+
+No copied stream is the one named, or the bitstream filter does not take it: another codec, or damaged headers.
+
+### `BSF_FAILED`
+
+```pion
+pub let BSF_FAILED : Int = -10075
+```
+
+The bitstream filter failed on a packet, left nothing of the stream, or gave times that no file can have.
+
+## The FFmpeg build
+
+### `version`
+
+```pion
+pub fn version() -> String
+```
+
+Version of the linked FFmpeg (for example `7.1.1`).
+
+### `license`
+
+```pion
+pub fn license() -> String
+```
+
+Licence of the linked FFmpeg build (for example `GPL version 2 or later`), which a program shipped with it has to keep.
+
+### `has_encoder`
+
+```pion
+pub fn has_encoder(name : String) -> Bool
+```
+
+Whether this FFmpeg build has the encoder of that name (`libx264`, `h264_videotoolbox`, `aac`).
+
+### `has_decoder`
+
+```pion
+pub fn has_decoder(name : String) -> Bool
+```
+
+Whether this FFmpeg build has the decoder of that name (`h264`, `libdav1d`).
+
+### `has_protocol`
+
+```pion
+pub fn has_protocol(name : String) -> Bool
+```
+
+Whether this FFmpeg build speaks that protocol, by the name an address begins with (`srt`, `rtmps`, `rtsp`, `https`). `false` as well for those that no list may hold; see `Network.protocols`.
+
+### `load_openh264`
+
+```pion
+pub fn load_openh264(path : String) -> Result[Unit, FfmpegError]
+```
+
+Loads Cisco's OpenH264 from an absolute path, on Linux with an FFmpeg of `bundled/`; from then on its encoder `libopenh264` works in this process. `InvalidData` when the file is no OpenH264 of the version FFmpeg was built for (2.7), even when another one was loaded before. Loading the same file again is fine; a second OpenH264 is an error, since the encoder would go on using the first. The package neither contains nor downloads it: see `bundled/README.md` for what Cisco's licence asks of a program that does.
+
+### `LogLevel`
+
+```pion
+pub enum LogLevel {
+  Quiet
+  Error
+  Warning
+  Info
+  Debug
+}
+```
+
+What FFmpeg prints to stderr.
+
+### `set_log_level`
+
+```pion
+pub fn set_log_level(level : LogLevel) -> Unit
+```
+
+Sets what FFmpeg prints to stderr, for the whole process. Until the first call, opening a reader or a writer sets `Error`.
+
+## Reading: files, bytes, feeds and parts
+
+### `Hdr`
+
+```pion
+pub enum Hdr {
+  /// The colours as they are stored. Shown as SDR they look grey and pale.
+  Keep
+  /// SDR (BT.709, for sRGB screens): what is dark stays as bright as it was, highlights are squeezed in below white.
+  ToSdr
+}
+```
+
+What becomes of HDR pictures (PQ and HLG: those of phones, films, game consoles).
+
+### `Hardware`
+
+```pion
+pub enum Hardware {
+  /// FFmpeg's own decoders, on the processor.
+  Off
+  /// The system's video hardware for every stream it takes, FFmpeg's own decoders for the others and for the rest of a
+  /// film in which the hardware fails.
+  Auto
+}
+```
+
+What decodes the pictures.
+
+### `SampleFormat`
+
+```pion
+pub enum SampleFormat {
+  /// 16-bit integers, 2 bytes each.
+  I16
+  /// 32-bit floats, 4 bytes each, where full scale is from -1.0 to 1.0. What is louder is kept, not cut off, and
+  /// what is quiet is not rounded: for work in several steps, 24-bit recordings and measurements.
+  F32
+}
+```
+
+What a sample of sound is. All are little-endian, those of several channels side by side.
+
+### `Pixels`
+
+```pion
+pub enum Pixels {
+  /// 8 bits, 4 bytes a pixel.
+  Rgba8
+  /// 16 bits, 8 bytes a pixel, each colour little-endian from 0 to 65535: for HDR, for 10-bit recordings, and for work
+  /// in several steps that would leave steps in a sky.
+  Rgba16
+}
+```
+
+How many bits a colour of a picture has. Four colours make a pixel: red, green, blue, alpha.
+
+### `Transfer`
+
+```pion
+pub enum Transfer {
+  /// Everything that is not HDR.
+  Sdr
+  /// HDR10 (SMPTE ST 2084): films, consoles, most televisions.
+  Pq
+  /// HLG (ARIB STD-B67): phones and broadcast.
+  Hlg
+}
+```
+
+How the numbers of a picture stand for light.
+
+### `Light`
+
+```pion
+pub val struct Light {
+  /// The brightest pixel of the film, cd/m2 (MaxCLL).
+  pub brightest : Int
+  /// The brightest of its pictures on average, cd/m2 (MaxFALL).
+  pub brightest_average : Int
+  /// The screen it was made on.
+  pub screen : Option[Screen]
+}
+```
+
+How bright an HDR film gets: what televisions go by when they fit it to their screen. 0 is not known.
+
+### `Screen`
+
+```pion
+pub val struct Screen {
+  pub red : (Int, Int)
+  pub green : (Int, Int)
+  pub blue : (Int, Int)
+  pub white : (Int, Int)
+  pub max : Int
+  pub min : Int
+}
+```
+
+A screen that a film was made on, as SMPTE ST 2086 and `libx265` count: colours as x and y in steps of 1 / 50000, light in steps of 1 / 10000 cd/m2.
+
+### `ReadOptions`
+
+```pion
+pub val struct ReadOptions {
+  /// Decode pictures: of `video_stream`, or else of the best video stream.
+  pub video : Bool
+  /// Decode sound: of `audio_streams`, or else of the best audio stream.
+  pub audio : Bool
+  /// `StreamInfo.index` of the video stream to take. One that is not there is `NoStream`.
+  pub video_stream : Option[Int]
+  /// `StreamInfo.index` of each audio stream to take, at most 32, all with the same `sample_rate` and
+  /// `channels` below. `read_from` tells which one a frame is of.
+  pub audio_streams : ImmArray[Int]
+  /// Picture size. 0 is the source's own; with one of them 0, that one keeps the aspect ratio.
+  pub width : Int
+  pub height : Int
+  /// Sample rate (Hz) and channels. 0 is the source's own.
+  pub sample_rate : Int
+  pub channels : Int
+  pub sample_format : SampleFormat
+  /// Decoder threads. 0 is automatic.
+  pub threads : Int
+  /// Pictures as players show them: turned the way the recording says (phones), mirrored where it says so, and
+  /// with square pixels: the side that is too short for that gets longer. The size may be odd, which most encoders
+  /// do not take. `width`, `height` and `Reader::info` are then about these: `rotation` is 0. Off, so
+  /// that programs which turn pictures by `StreamInfo.rotation` do not turn them twice.
+  pub upright : Bool
+  /// What to make of HDR. Other pictures are the same either way.
+  pub hdr : Hdr
+  /// `Rgba16` doubles the memory of a picture. To pass HDR on, take it with `hdr: Hdr::Keep`.
+  pub pixels : Pixels
+  /// `Auto` takes work off the processor, for large pictures above all. Off, since it is not always faster and
+  /// the hardware's rounding may differ. `Reader::uses_hardware` tells what came of it.
+  pub hardware : Hardware
+}
+```
+
+What a reader decodes, and into what.
+
+### `read_options`
+
+```pion
+pub fn read_options() -> ReadOptions
+```
+
+Both streams, pictures and samples as the source has them, but HDR as SDR.
+
+### `StreamKind`
+
+```pion
+pub enum StreamKind {
+  Video
+  Audio
+  Subtitle
+  Other
+}
+```
+
+### `StreamInfo`
+
+```pion
+pub val struct StreamInfo {
+  pub index : Int
+  pub kind : StreamKind
+  /// FFmpeg's codec name (`h264`, `aac`).
+  pub codec : String
+  pub duration_us : Option[Int64]
+  pub bit_rate : Int64
+  /// Size of the coded picture, before `rotation`; as shown for a reader with `ReadOptions.upright`.
+  pub width : Int
+  pub height : Int
+  pub pixel_format : String
+  /// The source is HDR (PQ or HLG), whatever `ReadOptions.hdr` makes of it.
+  pub hdr : Bool
+  /// Which kind of HDR that is: for `VideoConfig.transfer`, when pictures read with `Hdr::Keep` are written again.
+  pub transfer : Transfer
+  /// How bright it gets, for `VideoConfig.light`; `None` when the file does not say. MPEG-TS and bare HEVC files say so
+  /// only in their pictures: ask again once the first one was read.
+  pub light : Option[Light]
+  /// Frames per second as a fraction.
+  pub fps_num : Int
+  pub fps_den : Int
+  /// Shape of one pixel as a fraction (1 / 1 for square ones).
+  pub sar_num : Int
+  pub sar_den : Int
+  /// Clockwise degrees (0..359) to turn the decoded pictures by; phones record this way.
+  pub rotation : Int
+  pub sample_rate : Int
+  pub channels : Int
+  /// A cover picture, not a video. It is never decoded by `read_frame`.
+  pub attached_picture : Bool
+  pub is_default : Bool
+  /// What the file says of the stream, as `(name, value)`: `language` (`eng`), `title` and others. `tag` looks one up.
+  pub tags : ImmArray[(String, String)]
+}
+```
+
+One stream of the input. What does not apply to its kind, or is not known, is 0 or empty.
+
+### `StreamInfo::tag`
+
+```pion
+pub fn StreamInfo::tag(self : StreamInfo, name : String) -> Option[String]
+```
+
+The value of the tag `name`, in capitals or not; `None` when the stream has none.
+
+### `MediaInfo::tag`
+
+```pion
+pub fn MediaInfo::tag(self : MediaInfo, name : String) -> Option[String]
+```
+
+The value of the file's own tag `name`, in capitals or not; `None` when it has none.
+
+### `MediaInfo`
+
+```pion
+pub struct MediaInfo {
+  /// FFmpeg's names of the container (`mov,mp4,m4a,3gp,3g2,mj2`).
+  pub format : String
+  pub duration_us : Option[Int64]
+  pub bit_rate : Int64
+  pub streams : Array[StreamInfo]
+  /// Index of the streams `read_frame` decodes: of several audio streams the first.
+  pub video : Option[Int]
+  pub audio : Option[Int]
+  /// What the file says of itself, as `(name, value)`: `title`, `artist`, `date`, `location` and others. `tag` looks
+  /// one up. Streams have their own.
+  pub tags : Array[(String, String)]
+  pub chapters : Array[Chapter]
+}
+```
+
+What the input is.
+
+### `Chapter`
+
+```pion
+pub struct Chapter {
+  pub start_us : Int64
+  pub end_us : Int64
+  /// Empty when it has none.
+  pub title : String
+}
+```
+
+A part of a recording, in microseconds from its start.
+
+### `VideoFrame`
+
+```pion
+pub struct VideoFrame {
+  /// When it is shown, from the start of the input.
+  pub pts_us : Int64
+  /// 0 = unknown.
+  pub duration_us : Int64
+  pub width : Int
+  pub height : Int
+  pub rgba : Bytes
+}
+```
+
+A decoded picture: `width * height * 4` bytes, or `* 8` where `Rgba16` was asked for, rows top-down without padding, alpha 255 where the source has none.
+
+### `AudioFrame`
+
+```pion
+pub struct AudioFrame {
+  pub pts_us : Int64
+  pub duration_us : Int64
+  pub sample_rate : Int
+  pub channels : Int
+  /// Samples per channel.
+  pub samples : Int
+  pub pcm : Bytes
+}
+```
+
+Decoded sound, interleaved: `samples * channels * 2` bytes, or `* 4` where `F32` was asked for.
+
+### `Frame`
+
+```pion
+pub enum Frame {
+  Video(VideoFrame)
+  Audio(AudioFrame)
+}
+```
+
+### `Reader`
+
+```pion
+pub val struct Reader
+```
+
+An open input. Copies share one native reader.
+
+### `Reader::open`
+
+```pion
+pub fn Reader::open(path : String, options : ReadOptions) -> Result[Reader, FfmpegError]
+```
+
+Opens the file at `path` and the decoders `options` asks for. A stream that the file does not have is left out; `NoStream` when it has none of them.
+
+### `Reader::open_bytes`
+
+```pion
+pub fn Reader::open_bytes(data : Bytes, options : ReadOptions) -> Result[Reader, FfmpegError]
+```
+
+`open` on a copy of `data`.
+
+### `Reader::open_feed`
+
+```pion
+pub fn Reader::open_feed(feed : Feed, options : ReadOptions) -> Result[Reader, FfmpegError]
+```
+
+`open` on an input that the program fetches itself while it is read: from a web server, a store of its own, a device. Another thread has to serve `feed` by then, since this and the calls on the reader wait for what they need; see `Feed`. A feed has one reader ever (`BadArg` for a second one), and is over once that is closed or could not be opened.
+
+### `Reader::open_url`
+
+```pion
+pub fn Reader::open_url(url : String, options : ReadOptions, network : Network = network()) -> Result[Reader, FfmpegError]
+```
+
+`open` on an address, to which FFmpeg connects by itself: `Reader::open_url("rtsp://...", ffmpeg::read_options())`. `network` says what it may use for that. For addresses that the program trusts, such as its own camera: the list of protocols says nothing of who is asked, so an address of somebody else's could lead into the program's own network. Take a `Feed` for those, or the package `ffmpeg_stream` for HLS and DASH.
+
+`NET_NO_PROTOCOL` when this FFmpeg build lacks a protocol of the list, `NET_NOT_ALLOWED` when the address, a redirect or a playlist asks for one that is not on it, `NET_UNVERIFIED` when this FFmpeg cannot check a certificate. `close` on another thread ends a call that waits for the other side; that call answers `BadHandle`. A connection that broke is an error of the call that found out, and of all later ones, never the end of the film.
+
+### `Network`
+
+```pion
+pub val struct Network {
+  /// The protocols it may use, those underneath too: `["https", "tls", "tcp"]`. It holds wherever a playlist, a redirect
+  /// or `tee` leads. Empty, the address decides: `rtsp` allows rtsp, rtp, udp and tcp; `rtmp` and `http` themselves and
+  /// tcp; `rtmps` and `https` themselves, tls and tcp, so that an encrypted address never leads to an open one; `srt`,
+  /// `rist` and `udp` themselves. Only protocols of the network can be on it, and `file` where the address is a file of
+  /// the program's own that names others; `BadArg` for the rest (`concat`, `subfile`, `data`).
+  pub protocols : ImmArray[String]
+  /// How long opening may take in all, and after that each call that reads, seeks or writes. Then it fails with
+  /// `NET_TIMEOUT`. 0 is no limit, as a listener needs that waits for somebody to call (`srt://:9000?mode=listener`). The
+  /// system's look-up of a name cannot be interrupted, neither by this nor by `Cancel` or `close`.
+  pub timeout_ms : Int
+  /// Options of the protocol and of the format, `[("rtsp_transport", "tcp")]`. Certificates are checked, and whom they are
+  /// for: `("tls_verify", "0")` stops that, `("ca_file", path)` names other authorities.
+  pub options : ImmArray[(String, String)]
+  /// Ends the opening from another thread. Later `close` of the reader or writer does.
+  pub cancel : Option[Cancel]
+}
+```
+
+What FFmpeg may do to reach an address. Make one with `network`.
+
+### `network`
+
+```pion
+pub fn network(
+  protocols : ImmArray[String] = [],
+  timeout_ms : Int = 10000,
+  options : ImmArray[(String, String)] = [],
+  cancel : Option[Cancel] = None,
+) -> Network
+```
+
+The protocols that the address needs, 10 seconds a call, certificates checked.
+
+### `Cancel`
+
+```pion
+pub val struct Cancel
+```
+
+Lets another thread give up on `Reader::open_url` and `Writer::open_url` while they connect. Copies share one.
+
+### `Cancel::new`
+
+```pion
+pub fn Cancel::new() -> Result[Cancel, FfmpegError]
+```
+
+### `Cancel::cancel`
+
+```pion
+pub fn Cancel::cancel(self : Cancel) -> Result[Unit, FfmpegError]
+```
+
+What is being opened with it fails with `NET_CANCELLED`, and so does all that is opened with it from now on. What is open already goes on.
+
+### `Cancel::close`
+
+```pion
+pub fn Cancel::close(self : Cancel) -> Result[Unit, FfmpegError]
+```
+
+Frees it. What is being opened with it goes on.
+
+### `Feed`
+
+```pion
+pub val struct Feed
+```
+
+An input of a known size that is fetched in the ranges its reader asks for (`Reader::open_feed`). FFmpeg connects to nobody then: the program decides where the bytes come from, who may be asked and how. One thread serves it:
+
+```pion
+while true {
+  match feed.next() {
+    Some(range) => fetch(range.offset, range.length) // calls `feed.give(offset, bytes)` with each piece that comes
+    None => break // the reader is closed, or the feed is over for another reason
+  }
+}
+```
+
+The reader never waits for longer than `timeout_ms` without a byte that it asked for. Whatever became of the serving thread, its call then fails with `FEED_TIMEOUT`, and so do all later ones. Copies share one native feed.
+
+### `FeedRange`
+
+```pion
+pub val struct FeedRange {
+  offset : Int64
+  length : Int64
+}
+```
+
+What the reader wants now: `length` bytes from `offset` on, at most 2 MiB.
+
+### `Feed::new`
+
+```pion
+pub fn Feed::new(size : Int64, timeout_ms : Int = 30000) -> Result[Feed, FfmpegError]
+```
+
+A feed for an input of `size` bytes. Up to 16 MiB of what came is kept for the way back.
+
+### `Feed::next`
+
+```pion
+pub fn Feed::next(self : Feed) -> Option[FeedRange]
+```
+
+Waits until the reader wants something. `None` once the feed is over. A range that was not given in full comes again, from where it broke off, so a lost connection needs no more than another try.
+
+### `Feed::give`
+
+```pion
+pub fn Feed::give(self : Feed, offset : Int64, data : Bytes) -> Result[Bool, FfmpegError]
+```
+
+Bytes of the input from `offset` on, in pieces of any size, each behind the last. `false` when none of them were wanted: the reader went elsewhere or has enough for now. Stop that download and ask `next`. `BadArg` when they lie outside the input, `BadHandle` after `close`.
+
+### `Feed::fail`
+
+```pion
+pub fn Feed::fail(self : Feed) -> Result[Unit, FfmpegError]
+```
+
+The rest cannot be had. The reader fails with `FEED_FAILED` at once, instead of after the timeout.
+
+### `Feed::close`
+
+```pion
+pub fn Feed::close(self : Feed) -> Result[Unit, FfmpegError]
+```
+
+Ends every wait on the feed, in `next` and in its reader, on any thread. A reader that needs more after this fails with `FEED_CLOSED`.
+
+### `Reader::open_parts`
+
+```pion
+pub fn Reader::open_parts(parts : Parts, options : ReadOptions) -> Result[Reader, FfmpegError]
+```
+
+`open` on an input that comes from the first byte to the last, of any size: see `Parts`. `seek` cannot go back on such a reader; it leaves out what ends before that time. `info` knows no duration. Parts have one reader ever, as a feed.
+
+### `Reader::clock_us`
+
+```pion
+pub fn Reader::clock_us(self : Reader) -> Result[Int64, FfmpegError]
+```
+
+The time, by the input's own clock, that this reader calls 0. Inputs cut out of one long recording, as the segments of a stream are, can be put in their places by it.
+
+### `Bell`
+
+```pion
+pub val struct Bell
+```
+
+Wakes threads that wait for one of several things: `Parts` ring theirs, and so may the program. Copies share one native bell.
+
+### `Bell::new`
+
+```pion
+pub fn Bell::new() -> Result[Bell, FfmpegError]
+```
+
+### `Bell::ring`
+
+```pion
+pub fn Bell::ring(self : Bell) -> Result[Unit, FfmpegError]
+```
+
+Wakes everyone in `wait`.
+
+### `Bell::wait`
+
+```pion
+pub fn Bell::wait(self : Bell, heard : Int64, timeout_ms : Option[Int64]) -> Option[Int64]
+```
+
+Waits until it rang more often than `heard` says, at most `timeout_ms` (`None` = no limit), and answers how often that is now. To miss nothing, look at what may have changed between two waits, and give each what the last one answered (0 at first). `None` once it is closed.
+
+### `Bell::now_ms`
+
+```pion
+pub fn Bell::now_ms() -> Int64
+```
+
+Milliseconds by a clock that is never set back, to tell how long to `wait`. Its 0 means nothing.
+
+### `Bell::close`
+
+```pion
+pub fn Bell::close(self : Bell) -> Result[Unit, FfmpegError]
+```
+
+Ends every wait. `Parts` with this bell go on without a sound.
+
+### `Parts`
+
+```pion
+pub val struct Parts
+```
+
+An input that the program brings from the first byte to the last without being asked, in pieces of any size: the segments of a stream, one behind the other (`Reader::open_parts`). Giving never waits, so whoever gives must look at `waiting` to keep the memory within bounds. The reader waits for the next piece, at most `timeout_ms`; then its call and all later ones fail with `FEED_TIMEOUT`. For an input of a known size that can be fetched in ranges, use `Feed`. Copies share one native object.
+
+### `PartsWaiting`
+
+```pion
+pub val struct PartsWaiting {
+  pieces : Int64
+  bytes : Int64
+}
+```
+
+What was given and is not used up yet.
+
+### `Parts::new`
+
+```pion
+pub fn Parts::new(bell : Bell, format : String, timeout_ms : Int = 30000) -> Result[Parts, FfmpegError]
+```
+
+`format` is what the pieces make up: "mpegts", "mov" (fragmented MP4, the initialization first), "aac" (ADTS) or "mp3"; `BadArg` for any other. `bell` rings when a piece is used up, and when the reader is closed.
+
+### `Parts::give`
+
+```pion
+pub fn Parts::give(self : Parts, data : Bytes) -> Result[Bool, FfmpegError]
+```
+
+The next piece, which is copied. `false` when nobody wants it any more: the reader is closed or failed. `BadArg` after `end`, `BadHandle` after `close`. Empty `data` only says that more is on its way: the reader's `timeout_ms` begins anew.
+
+### `Parts::waiting`
+
+```pion
+pub fn Parts::waiting(self : Parts) -> Result[PartsWaiting, FfmpegError]
+```
+
+### `Parts::end`
+
+```pion
+pub fn Parts::end(self : Parts) -> Result[Unit, FfmpegError]
+```
+
+That was the last piece.
+
+### `Parts::fail`
+
+```pion
+pub fn Parts::fail(self : Parts) -> Result[Unit, FfmpegError]
+```
+
+The next piece cannot be had. The reader still gives what came before it, then fails with `FEED_FAILED`.
+
+### `Parts::close`
+
+```pion
+pub fn Parts::close(self : Parts) -> Result[Unit, FfmpegError]
+```
+
+Ends the wait of its reader, which then fails with `FEED_CLOSED`.
+
+### `Reader::cover`
+
+```pion
+pub fn Reader::cover(self : Reader) -> Result[Option[Bytes], FfmpegError]
+```
+
+The cover picture (of several the first), a whole JPEG or PNG file as a rule; `None` when there is none.
+
+### `Reader::info`
+
+```pion
+pub fn Reader::info(self : Reader) -> Result[MediaInfo, FfmpegError]
+```
+
+Describes the container and every stream of it.
+
+### `Reader::read_frame`
+
+```pion
+pub fn Reader::read_frame(self : Reader) -> Result[Option[Frame], FfmpegError]
+```
+
+Decodes the next frame, video and audio as they come in the input; `None` at the end. After `InvalidData` the next call goes on behind the damage.
+
+### `Reader::read_from`
+
+```pion
+pub fn Reader::read_from(self : Reader) -> Result[Option[(Int, Frame)], FfmpegError]
+```
+
+`read_frame` for a reader of several audio streams: the index of the stream (`StreamInfo.index`), then the frame.
+
+### `Reader::uses_hardware`
+
+```pion
+pub fn Reader::uses_hardware(self : Reader) -> Bool
+```
+
+Whether the last picture was decoded in hardware. `false` before the first one.
+
+### `Reader::seek`
+
+```pion
+pub fn Reader::seek(self : Reader, pos_us : Int64) -> Result[Unit, FfmpegError]
+```
+
+Moves to `pos_us` from the start. The next picture is the one shown at that time, wherever the keyframes are, and the next sound is the block that holds it. Past the end nothing is left.
+
+### `Reader::close`
+
+```pion
+pub fn Reader::close(self : Reader) -> Result[Unit, FfmpegError]
+```
+
+Closes the reader; later calls on any copy return `Err(BadHandle)`.
+
+### `cover`
+
+```pion
+pub fn cover(path : String) -> Result[Option[Bytes], FfmpegError]
+```
+
+The cover picture of the file at `path`: see `Reader::cover`.
+
+### `probe`
+
+```pion
+pub fn probe(path : String) -> Result[MediaInfo, FfmpegError]
+```
+
+Describes the file at `path` without decoding it.
+
+### `picture_at`
+
+```pion
+pub fn picture_at(
+  path : String,
+  pos_us : Int64,
+  width : Int = 0,
+  height : Int = 0,
+  upright : Bool = false,
+) -> Result[Option[VideoFrame], FfmpegError]
+```
+
+The picture shown at `pos_us`; with a size, scaled to it, and with `upright` turned as players show it (see `ReadOptions`): what a thumbnail of a phone's video needs. HDR comes as SDR. `None` past the end of the video. To take many from one file, keep a `Reader` and `seek`.
+
+## Writing: files, tags, subtitles and pictures
+
+### `VideoConfig`
+
+```pion
+pub struct VideoConfig {
+  pub width : Int
+  pub height : Int
+  /// Frames per second as a fraction (30000 / 1001 for 29.97).
+  pub fps_num : Int
+  pub fps_den : Int
+  /// Pictures keep the times given to `write_video_at`, to 16 us or what the container counts in (a millisecond in
+  /// Matroska), instead of going to the nearest frame of the rate. That one still says how long the last picture is
+  /// shown and how many to expect for `bit_rate`: give the usual one. MP4, MOV, Matroska, WebM, MPEG-TS, FLV and GIF
+  /// can do it, `COPY_CONTAINER` for others, such as AVI.
+  pub variable_rate : Bool
+  /// Encoder name (`libx264`, `h264_videotoolbox`). Empty: the container's usual one.
+  pub encoder : String
+  /// What `write_video` gets. With `Rgba16` the encoder takes 10 bits where it can (`libx265`, `libsvtav1`,
+  /// `hevc_videotoolbox`). `libx264` can too, but few players and no phone show H.264 with 10 bits: name `yuv420p` for it.
+  pub pixels : Pixels
+  /// What the pictures are, for the file to say; nothing is converted. `Pq` and `Hlg` are HDR in the colours of BT.2020,
+  /// as `Hdr::Keep` reads it. They need an encoder with 10 bits, `NO_DEPTH` otherwise, and `Rgba16` to look like it.
+  pub transfer : Transfer
+  /// How bright the film gets, for the file to say; nothing is measured. Only with `Pq` or `Hlg` (`BadArg`). Matroska, WebM,
+  /// MP4 and MOV keep it; with FFmpeg 7.1 or later the encoders for HEVC and AV1 also write it into the pictures.
+  pub light : Option[Light]
+  /// `yuv420p` and the like. Empty: 4:2:0 where the encoder has it, else its first one.
+  pub pixel_format : String
+  /// Bits per second. 0 is the encoder's own default, very low for some (`mpeg4`: 200,000).
+  pub bit_rate : Int64
+  /// The file that `Writer::measure` wrote for the same pictures and configuration: this is then the second of two
+  /// passes. Empty: there is one.
+  pub measured : String
+  /// Options of the encoder: `[("crf", "20"), ("preset", "fast")]` for `libx264`.
+  pub options : Array[(String, String)]
+  /// What the file says of the stream, such as `[("title", "Camera 1")]`. Containers keep the names they know.
+  pub tags : Array[(String, String)]
+}
+```
+
+How to encode the pictures. Make one with `video_config`.
+
+### `AudioConfig`
+
+```pion
+pub struct AudioConfig {
+  /// Rate (Hz) and channels of the samples given to `write_audio` (`ReadOptions` can ask for them). A rate the encoder does not take
+  /// is resampled to the next one it does.
+  pub sample_rate : Int
+  pub channels : Int
+  /// What `write_audio` gets. The encoder takes the format of its own that keeps most of it: with `F32`, `flac` writes 24
+  /// bits. The usual one of WAV still has 16: name `pcm_s24le` or `pcm_f32le`.
+  pub sample_format : SampleFormat
+  pub encoder : String
+  pub bit_rate : Int64
+  pub options : Array[(String, String)]
+  /// What the file says of the track: `[("language", "fra"), ("title", "Commentary")]`. Languages have the three
+  /// letters of ISO 639-2. Containers keep the names they know.
+  pub tags : Array[(String, String)]
+}
+```
+
+How to encode one track of sound. Make one with `audio_config`.
+
+### `video_config`
+
+```pion
+pub fn video_config(width : Int, height : Int, fps : Int) -> VideoConfig
+```
+
+### `audio_config`
+
+```pion
+pub fn audio_config(sample_rate : Int, channels : Int) -> AudioConfig
+```
+
+### `Writer`
+
+```pion
+pub val struct Writer
+```
+
+An output file being written. Copies share one native writer.
+
+### `Metadata`
+
+```pion
+pub struct Metadata {
+  /// `[("title", "A walk"), ("artist", "Somebody"), ("date", "2026")]`. Those that tell what wrote a file
+  /// (`encoder`, `major_brand`) are left out.
+  pub tags : Array[(String, String)]
+  /// In the order they start, each later than the one before (else `BadArg`). One that ends behind the start of the
+  /// next is cut there.
+  pub chapters : Array[Chapter]
+  /// A JPEG or PNG file (else `BAD_COVER`) of at most 64 MiB, for MP4, M4A, MP3, FLAC and Matroska: `COPY_CONTAINER`
+  /// for others, MOV too.
+  pub cover : Option[Bytes]
+}
+```
+
+What a new file says of itself. Make one with `metadata`; `MediaInfo` has the tags and chapters of a file that is there, `cover` its picture. Containers drop the tags and chapters they have no place for.
+
+### `metadata`
+
+```pion
+pub fn metadata() -> Metadata
+```
+
+Nothing: `Metadata::{ ..metadata(), tags: [("title", "A walk")] }`.
+
+### `Cue`
+
+```pion
+pub struct Cue {
+  pub start_us : Int64
+  pub end_us : Int64
+  /// What it says, lines apart by `\n`.
+  pub text : String
+  /// The same with the codes of ASS where it has any (`{\\i1}Hello{\\i0}`), as `read_subtitles` found it. It counts
+  /// only while it says what `text` says: a new `text` needs no change here.
+  pub styled : String
+}
+```
+
+A subtitle text and when it is shown, in microseconds. Make one with `cue`.
+
+### `cue`
+
+```pion
+pub fn cue(start_us : Int64, end_us : Int64, text : String) -> Cue
+```
+
+### `SubtitlesConfig`
+
+```pion
+pub struct SubtitlesConfig {
+  /// In any order; each ends after it starts (else `BadArg`). MP4 shows one at a time: where some overlap, the file
+  /// gets one with the text of all of them for that time.
+  pub cues : Array[Cue]
+  /// `subrip`, `ass`, `webvtt` or `mov_text`. Empty: what the container takes, SubRip in Matroska.
+  pub encoder : String
+  /// `[("language", "ger")]`, as for sound.
+  pub tags : Array[(String, String)]
+}
+```
+
+One track of subtitles. Make one with `subtitles_config`.
+
+### `subtitles_config`
+
+```pion
+pub fn subtitles_config(cues : Array[Cue]) -> SubtitlesConfig
+```
+
+### `WriterConfig`
+
+```pion
+pub struct WriterConfig {
+  pub video : Option[VideoConfig]
+  /// The tracks of sound, at most 32; `write_audio` takes the number of one, 0 is the first. Players start with
+  /// that one.
+  pub audio : Array[AudioConfig]
+  /// Tracks of subtitles, at most 32. MP4, MOV, Matroska and WebM take them, `.srt`, `.ass` and `.vtt` files one and
+  /// nothing else; `COPY_CONTAINER` for others.
+  pub subtitles : Array[SubtitlesConfig]
+  /// The container (`mp4`, `matroska`). Empty: the file name decides.
+  pub format : String
+  /// Options of the container: `[("movflags", "frag_keyframe+empty_moov")]` for an MP4 that can be played while it
+  /// is being written.
+  pub options : Array[(String, String)]
+  /// MP4 and MOV (else `COPY_MP4_ONLY`): puts the index at the beginning, so that a player can start before it has
+  /// the whole file. `finish` then writes the file a second time.
+  pub index_first : Bool
+  /// Encoder threads. 0 is automatic.
+  pub threads : Int
+  /// What the file says of itself.
+  pub metadata : Metadata
+}
+```
+
+What goes into a file, and how. Make one with `writer_config`.
+
+### `writer_config`
+
+```pion
+pub fn writer_config() -> WriterConfig
+```
+
+Nothing to write yet: `WriterConfig::{ ..writer_config(), video: Some(..), audio: [..] }`.
+
+### `Writer::create`
+
+```pion
+pub fn Writer::create(
+  path : String,
+  video : Option[VideoConfig],
+  audio : Option[AudioConfig],
+  format : String = "",
+  threads : Int = 0,
+) -> Result[Writer, FfmpegError]
+```
+
+Creates the file at `path`, replacing one that is there, with one track of sound at most; `open` has more to choose. `format` names the container (`mp4`, `matroska`); empty, the file name decides.
+
+### `Writer::open`
+
+```pion
+pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, FfmpegError]
+```
+
+Creates the file at `path`, replacing one that is there. Nothing is created or replaced when an encoder or an option is refused.
+
+### `Writer::open_url`
+
+```pion
+pub fn Writer::open_url(url : String, config : WriterConfig, network : Network = network()) -> Result[Writer, FfmpegError]
+```
+
+Sends what it writes to an address, to which FFmpeg connects by itself: RTMP, RTSP, SRT and what else this build speaks. `network` and the errors are as for `Reader::open_url`. Without a `format` RTMP gets FLV, SRT, RIST, UDP and TCP get MPEG-TS, RTSP its own. A server wants pictures no faster than they are shown: the program keeps the time.
+
+`close` does not wait until the other side has everything where the protocol has no end, as with SRT and UDP: what is still under way may be lost.
+
+Each call fails with `NET_TIMEOUT` once one packet took longer than `Network.timeout_ms`, and a writer that failed stays `Finished`; open another one to go on.
+
+The format `tee` writes to several places at once, files among them, each of which has to be allowed by the list: `Writer::open_url("[f=flv]rtmp://...|[f=mpegts]copy.ts", config, network=network(protocols=["rtmp", "tcp", "file"]))`. Its `use_fifo` and `fifo_options` are `BadArg`: FFmpeg would open the outputs where nobody can check them.
+
+### `Writer::open_memory`
+
+```pion
+pub fn Writer::open_memory(config : WriterConfig) -> Result[Writer, FfmpegError]
+```
+
+Writes into memory instead of a file; `finish_bytes` gives the result, 2 GiB at most. `WriterConfig.format` has to be given (`BadArg` without). `index_first` is refused, and so is `movflags=+faststart` among the options, as are formats that write several files.
+
+### `Writer::measure`
+
+```pion
+pub fn Writer::measure(stats : String, video : VideoConfig, threads : Int = 0) -> Result[Writer, FfmpegError]
+```
+
+The first of two passes: finds out how hard the pictures are to encode and writes that, and no film, to the file `stats`. Give it all pictures as you would write them, then `finish`. Then write the film with the same `video` and `measured: stats`: the encoder now spends its bits where they are needed, and the file gets the size that `bit_rate` says. For a given quality instead of a given size, one pass with the encoder's `crf` does as well in half the time.
+
+`video` has to name its encoder and a `bit_rate` (`BadArg`). `libx264`, `libx265`, `libvpx`, `libvpx-vp9`, `libaom-av1`, `mpeg4`, `mpeg2video` and `mpeg1video` can do it, `NO_PASSES` for others. `libx264` and `libx265` put a second file beside `stats`, with a longer name: use a folder of your own and remove it afterwards. The encoder trusts what it reads there.
+
+### `Writer::write_video`
+
+```pion
+pub fn Writer::write_video(self : Writer, rgba : Bytes) -> Result[Unit, FfmpegError]
+```
+
+Encodes the next picture (`width * height * 4` bytes, or `* 8` with `Rgba16`, rows top-down) one frame after the last. With `VideoConfig.variable_rate` and more frames a second than the container can tell apart (100 in a GIF), it comes at the next time that the container has.
+
+### `Writer::write_video_at`
+
+```pion
+pub fn Writer::write_video_at(self : Writer, rgba : Bytes, pts_us : Int64) -> Result[Bool, FfmpegError]
+```
+
+Encodes a picture shown from `pts_us` on, at the nearest frame of the configured rate. Returns `false`, and drops it, when that frame is already written. With `VideoConfig.variable_rate` it stays at its time, and is dropped when the one before has the same or a later one. MP4 and MOV hold no picture for longer than about nine hours: `BadArg`, and the writer goes on. GIF shows one for at most 655 s, whatever comes after.
+
+### `Writer::write_audio`
+
+```pion
+pub fn Writer::write_audio(self : Writer, pcm : Bytes, track : Int = 0) -> Result[Unit, FfmpegError]
+```
+
+Encodes interleaved samples of the configured format that follow those before them in the same track (0 is the first of the configuration). With pictures or several tracks, write all in step: the file interleaves them, and holds back what is ahead.
+
+### `Writer::finish`
+
+```pion
+pub fn Writer::finish(self : Writer) -> Result[Unit, FfmpegError]
+```
+
+Writes what the encoders still hold and completes the file. Then `close`.
+
+### `Writer::finish_bytes`
+
+```pion
+pub fn Writer::finish_bytes(self : Writer) -> Result[Bytes, FfmpegError]
+```
+
+`finish` for a writer of `open_memory`: gives the whole file. Then `close`.
+
+### `encode_image`
+
+```pion
+pub fn encode_image(frame : VideoFrame, format : String, quality : Int = 90) -> Result[Bytes, FfmpegError]
+```
+
+A picture as a whole file: `format` is `jpeg`, `png` or `webp`. `quality`, from 1 to 100, is about what other programs call that; PNG loses nothing whatever it is. PNG and WebP keep alpha, JPEG leaves it out. Of an `Rgba16` picture PNG keeps all 16 bits, the others 8. WebP needs an FFmpeg with `libwebp` (`has_encoder("libwebp")`), else `NoCodec`.
+
+### `Writer::close`
+
+```pion
+pub fn Writer::close(self : Writer) -> Result[Unit, FfmpegError]
+```
+
+Closes the writer; later calls on any copy return `Err(BadHandle)`. Without `finish` before it, the file is left incomplete.
+
+## Filter graphs
+
+### `FilterInput`
+
+```pion
+pub val struct FilterInput {
+  /// Its name in the description: `in` is `[in]` there.
+  pub label : String
+  pub kind : StreamKind
+  pub width : Int
+  pub height : Int
+  pub fps_num : Int
+  pub fps_den : Int
+  pub sample_rate : Int
+  pub channels : Int
+  pub sample_format : SampleFormat
+  pub pixels : Pixels
+}
+```
+
+One input of a filter graph. Make one with `video_input` or `audio_input`.
+
+### `video_input`
+
+```pion
+pub fn video_input(
+  width : Int,
+  height : Int,
+  fps_num : Int,
+  fps_den : Int = 1,
+  label : String = "in",
+  pixels : Pixels = Pixels::Rgba8,
+) -> FilterInput
+```
+
+Pictures of that size, `fps_num / fps_den` a second.
+
+### `audio_input`
+
+```pion
+pub fn audio_input(
+  sample_rate : Int,
+  channels : Int,
+  label : String = "in",
+  sample_format : SampleFormat = SampleFormat::I16,
+) -> FilterInput
+```
+
+### `FilterOutput`
+
+```pion
+pub val struct FilterOutput {
+  pub kind : StreamKind
+  pub width : Int
+  pub height : Int
+  /// Frames per second as a fraction; 0 / 0 when the graph does not say (after `setpts`, for one).
+  /// End the graph with `fps` to have it.
+  pub fps_num : Int
+  pub fps_den : Int
+  pub sample_rate : Int
+  pub channels : Int
+}
+```
+
+What comes out of a filter graph, to configure a `Writer` with. What does not apply is 0.
+
+### `Filtered`
+
+```pion
+pub enum Filtered {
+  Out(Frame)
+  /// The graph gives nothing more before the input of that index gets a frame, or its `end`.
+  Needs(Int)
+  End
+}
+```
+
+### `AnyFiltered`
+
+```pion
+pub enum AnyFiltered {
+  Out(Int, Frame)
+  /// The graph gives nothing more before the input of that index gets a frame, or its `end`.
+  Needs(Int)
+  /// That output has no more frames; it is told once. The others may have.
+  OutputEnd(Int)
+  /// No output has more.
+  End
+}
+```
+
+What `Filter::receive_any` gives. The first number is that of the output.
+
+### `Missing`
+
+```pion
+pub enum Missing {
+  /// These have no shape in the font, nor in one that could stand in. A box is in their place, or nothing.
+  Characters(String)
+  /// There was no such font, and none that could stand in: every line that uses it is missing, as a whole.
+  Everything
+  /// It cannot be told: `drawtext` was given no `fontfile`, or one that is not a TrueType or OpenType font.
+  Unknown
+}
+```
+
+### `MissingText`
+
+```pion
+pub val struct MissingText {
+  /// The font that was asked for by name; for `drawtext`, its file.
+  pub font : String
+  pub what : Missing
+}
+```
+
+What of the text is not in the pictures.
+
+### `Filter`
+
+```pion
+pub val struct Filter
+```
+
+A running filter graph with any number of inputs and outputs. Copies share one native graph.
+
+### `filter_path`
+
+```pion
+pub fn filter_path(path : String) -> String
+```
+
+`path` as it has to stand in a filter graph, whatever characters it has: `"lut3d=\{filter_path(path)}"`, with no quotes around it. It is right for the value of any option.
+
+### `Filter::open`
+
+```pion
+pub fn Filter::open(
+  graph : String,
+  inputs : Array[FilterInput],
+  files : Array[String] = [],
+  threads : Int = 0,
+  sample_format : SampleFormat = SampleFormat::I16,
+  pixels : Pixels = Pixels::Rgba8,
+  check_text : Bool = false,
+  outputs : Array[String] = [],
+) -> Result[Filter, FfmpegError]
+```
+
+Builds the graph that `graph` describes in FFmpeg's language: `scale=640:-2,hflip`, or with labels `[in]scale=640:-2[a];[a][logo]overlay=10:10`. An input whose label is not in it goes to the first open end without one. It must use every input once (`split` makes more of one) and leave one output open. Sound comes out as `sample_format`, pictures as `pixels`, whatever the inputs have.
+
+For several outputs, at most 64, name them all in `outputs`, by their labels in the graph: `[in]split[a][b];[b]scale=640:-2[small]` with `outputs=["a", "small"]`. Their order gives the numbers that `output`, `receive`, `receive_any` and `close_output` go by. The input is decoded and the shared part of the graph run once for all of them.
+
+The graph may read the files whose absolute paths are in `files`, and no others: `lut3d`, `subtitles`, `ass`, `movie`, `arnndn`, `fontfile` of `drawtext`. Write a path into it with `filter_path`. Only regular files, and folders for `fontsdir`, can be listed (`BadArg`), and nobody you do not trust may be able to change or replace them while the filter is open. Without the list these are refused (`FilterRefused`), and so are always filters that write files or open devices or libraries; the README has them all. That is all it guards against: a graph may still take any time and memory it likes, so put numbers of strangers into one, never their text.
+
+With `check_text`, `missing_text` tells which characters of `subtitles`, `ass` and `drawtext` are not in the pictures. FFmpeg has one log callback for the whole process, and this puts one there that hands all on to FFmpeg's own; a callback that other code of the program had set is gone then. FFmpeg reads it without a lock, so open the first such filter before other threads use this package.
+
+### `Filter::output`
+
+```pion
+pub fn Filter::output(self : Filter, index : Int = 0) -> Result[FilterOutput, FfmpegError]
+```
+
+What comes out of the output of that number, known before the first frame goes in.
+
+### `Filter::send`
+
+```pion
+pub fn Filter::send(self : Filter, frame : Frame, input : Int = 0) -> Result[Bool, FfmpegError]
+```
+
+Gives a frame of the configured size and `pixels`, or rate, channels and sample format, to an input. `false` when the graph takes nothing more from it (a `trim` has its end): the frame is dropped, and so are later ones. Send what `receive` asks for; what is sent ahead of that waits in memory.
+
+### `Filter::end`
+
+```pion
+pub fn Filter::end(self : Filter, input : Int = 0) -> Result[Unit, FfmpegError]
+```
+
+Tells the graph that an input has no more frames. `receive` still gives what is in it.
+
+### `Filter::receive`
+
+```pion
+pub fn Filter::receive(self : Filter, output : Int = 0) -> Result[Filtered, FfmpegError]
+```
+
+The next frame that comes out, or which input has to get one first. Of several outputs it is the first unless `output` says another, and `End` is the end of that one alone.
+
+What comes out of the others meanwhile waits in memory, up to 256 MiB for all of them. Then this fails with `Other(OUTPUT_FULL)` and nothing is lost: take from the others, or `close_output` them, and go on. `receive_any` never comes to that.
+
+### `Filter::receive_any`
+
+```pion
+pub fn Filter::receive_any(self : Filter) -> Result[AnyFiltered, FfmpegError]
+```
+
+The next frame that comes out of any output, and of which; or which input has to get one first. A frame that came out comes before a wish for more, so what the outputs give does not pile up.
+
+### `Filter::close_output`
+
+```pion
+pub fn Filter::close_output(self : Filter, output : Int) -> Result[Unit, FfmpegError]
+```
+
+Says that nobody takes from this output any more: the frames that wait in it are freed, and later ones dropped. An input that only led to it is over (`send` answers `false`). This saves memory, not work: FFmpeg goes on making the frames where the inputs lead to other outputs too.
+
+### `Filter::notes`
+
+```pion
+pub fn Filter::notes(self : Filter) -> Result[Array[(String, String)], FfmpegError]
+```
+
+What the filters measured, as `(name, value)`: they write it on the frames that pass, and this is what stands on the one that `receive` or `receive_any` gave last, whichever output it came from. `ebur128=metadata=1` writes `lavfi.r128.I` on each, the loudness up to there; `silencedetect`, `blackdetect` and `scdet` write only where something begins, ends or changes.
+
+### `Filter::note`
+
+```pion
+pub fn Filter::note(self : Filter, name : String) -> Result[Option[String], FfmpegError]
+```
+
+The value of the note `name`; `None` when the last frame has none of that name.
+
+### `Filter::missing_text`
+
+```pion
+pub fn Filter::missing_text(self : Filter) -> Result[Array[MissingText], FfmpegError]
+```
+
+What `subtitles`, `ass` and `drawtext` had to write so far and could not, a line for each font; nothing when all of it is in the pictures. FFmpeg draws on without a word, so ask once the last picture came out, before the film is given to anyone: `open` needs `check_text=true` for it (else `BadArg`). `subtitles` and `ass` tell of the lines that were on so far, `drawtext` of its whole text, but not of what `%{...}` in it stands for, nor `%Y` and the like with `expansion=strftime`. `Unknown` without a font: the program has set a log callback of its own. Characters that show nothing (joiners, direction marks) are left out, and more than 4096 are not kept.
+
+### `Filter::close`
+
+```pion
+pub fn Filter::close(self : Filter) -> Result[Unit, FfmpegError]
+```
+
+Closes the graph; later calls on any copy return `Err(BadHandle)`.
+
+## Copying without encoding, and subtitles as text
+
+### `Source`
+
+```pion
+pub enum Source {
+  File(String)
+  /// Held in memory until the remuxer is closed.
+  Data(Bytes)
+}
+```
+
+### `Clip`
+
+```pion
+pub struct Clip {
+  pub source : Source
+  /// Video starts at the last keyframe shown by then: see `Remuxer::starts` and `keyframe_before`.
+  pub start_us : Int64
+  /// `None` is the end of the input. Pictures shown from here on are left out, save the few that one
+  /// before it is decoded from.
+  pub end_us : Option[Int64]
+  /// Play from the very picture shown at `start_us` on, and the sound with it (sound alone: from exactly
+  /// there). The pictures between the keyframe before and that one are STILL IN THE FILE, and players are
+  /// only told to skip them: anyone can get them back, and a player that ignores the note shows them. Never
+  /// use it to remove something private; for that encode the piece again (`Reader`, `Writer`). MP4 and MOV
+  /// only, and only the first clip.
+  pub hide_before_start : Bool
+}
+```
+
+A piece of an input, in microseconds from its start. Make one with `clip`.
+
+### `clip`
+
+```pion
+pub fn clip(path : String) -> Clip
+```
+
+The whole file at `path`.
+
+### `Track`
+
+```pion
+pub struct Track {
+  pub source : Source
+  /// `StreamInfo.index`. `None` is the best sound, else the first subtitles.
+  pub stream : Option[Int]
+  /// Where its beginning lies in the new file. Below 0, that much of it is left out.
+  pub offset_us : Int64
+  /// Its tags in the new file (`[("language", "ger"), ("title", "Commentary")]`). Empty: those it has.
+  pub tags : Array[(String, String)]
+}
+```
+
+Sound or subtitles of another file, beside all the clips. Make one with `track`.
+
+### `track`
+
+```pion
+pub fn track(path : String) -> Track
+```
+
+The best sound of the file at `path`, from the beginning on.
+
+### `Streams`
+
+```pion
+pub enum Streams {
+  /// All video and audio; subtitles and covers where the container takes them.
+  All
+  /// No sound and no subtitles.
+  Video
+  /// Every audio stream, no video.
+  Audio
+  /// These of the first input (`StreamInfo.index`); one that the container cannot hold is an error.
+  Only(Array[Int])
+}
+```
+
+Which streams to copy.
+
+### `CopyProgress`
+
+```pion
+pub val struct CopyProgress {
+  /// The file is complete and at its path.
+  pub done : Bool
+  pub copied_us : Int64
+  /// An estimate until `done`.
+  pub total_us : Int64
+  pub bytes_written : Int64
+}
+```
+
+How far a copy is.
+
+### `Remuxer`
+
+```pion
+pub struct Remuxer
+```
+
+A new file made of packets copied from others, without decoding them. Copies share one native remuxer.
+
+### `Remuxer::create`
+
+```pion
+pub fn Remuxer::create(
+  path : String,
+  clips : Array[Clip],
+  streams : Streams = Streams::All,
+  format : String = "",
+  index_first : Bool = false,
+  metadata : Option[Metadata] = None,
+  tracks : Array[Track] = [],
+  bsf : Array[(String, String)] = [],
+) -> Result[Remuxer, FfmpegError]
+```
+
+Prepares the file at `path` from `clips`, one after another: one clip changes the container or trims, several join. `format` names the container (`mp4`, `matroska`, `mpegts`); empty, the file name decides. Clips that cannot be joined are refused here, with a `JOIN_*` code.
+
+`index_first` puts the index of an MP4 or MOV at its beginning, so that a web page can play it while it loads. The file is written a second time for that, in the last `step`.
+
+The new file takes over tags, chapters and covers from its clips, of the tags and covers those of the first. With `metadata` it has those given there and none of the clips' (`Some(metadata())`: nothing, so no `location` either). What a stream says of itself, such as its language, goes along either way.
+
+`tracks` go in beside the streams of the clips, behind them in the new file: other music (`streams=Streams::Video` leaves out the clips' own sound), another language, subtitles. They run through all clips, end with the last one and never make the file longer. One of which nothing lies in the file is `COPY_EMPTY`. Nothing is encoded, so the container has to take them as they are (`COPY_CONTAINER`).
+
+`bsf` names bitstream filters as FFmpeg's `-bsf` does, for each which streams of the new file and their filters: `[("v", "h264_metadata=colour_primaries=9,filter_units=remove_types=6")]`. Streams are `""` (all), `v`, `a`, `s`, one of a kind (`a:1`) or a number (`2`), covers never; the last one that fits a stream counts, and one that fits none is `BSF_STREAM`. The README lists the filters.
+
+The data goes to a temporary file beside `path`, which takes its place only once complete: until then, and after a failure or an early `close`, whatever was at `path` is untouched.
+
+### `Remuxer::starts`
+
+```pion
+pub fn Remuxer::starts(self : Remuxer) -> Array[Int64]
+```
+
+Where each clip really starts, from the start of its input: at a keyframe, never later than asked unless the input has none before. With `hide_before_start`, where it is shown from. Below 0 for one that begins with pictures its file hides.
+
+### `Remuxer::streams`
+
+```pion
+pub fn Remuxer::streams(self : Remuxer) -> Result[Array[Int], FfmpegError]
+```
+
+The streams of the first input that are copied, in the order the output has them.
+
+### `Remuxer::step`
+
+```pion
+pub fn Remuxer::step(self : Remuxer, budget_ms : Int = 50) -> Result[CopyProgress, FfmpegError]
+```
+
+Copies for about `budget_ms` and says how far it is; the last step also finishes the file, and with `index_first` writes it again, however long that takes. Call it until `done`, then `close`. To cancel, `close` instead, from any thread.
+
+### `Remuxer::close`
+
+```pion
+pub fn Remuxer::close(self : Remuxer) -> Result[Unit, FfmpegError]
+```
+
+Closes the remuxer; later calls on any copy return `Err(BadHandle)`. Before `done` this cancels: the temporary file is removed.
+
+### `remux`
+
+```pion
+pub fn remux(
+  path : String,
+  clips : Array[Clip],
+  streams : Streams = Streams::All,
+  format : String = "",
+  index_first : Bool = false,
+  metadata : Option[Metadata] = None,
+  tracks : Array[Track] = [],
+  bsf : Array[(String, String)] = [],
+) -> Result[Array[Int64], FfmpegError]
+```
+
+`Remuxer` from beginning to end. Returns where each clip really starts.
+
+### `read_subtitles`
+
+```pion
+pub fn read_subtitles(source : Source, stream : Option[Int] = None) -> Result[Array[Cue], FfmpegError]
+```
+
+The text of subtitles: `stream` is a `StreamInfo.index`; `None` is the default one, or the first that is text. Reads the file to its end. Cues that say nothing (drawings) are left out; one of which the file does not say the end lasts until the next, the last for 5 seconds. Text that is not UTF-8 is `InvalidData`, subtitles that are pictures are `NO_TEXT`.
+
+Fonts, colours and places that an ASS file keeps in its styles are not in the cues: copy the stream (`remux`) to keep them.
+
+### `write_subtitles`
+
+```pion
+pub fn write_subtitles(path : String, cues : Array[Cue]) -> Result[Unit, FfmpegError]
+```
+
+Writes `cues` into a file of their own: `.srt`, `.vtt`, `.ass`, or an `.mp4` that `remux` can put beside the picture of another MP4 (`Track`).
+
+### `keyframes`
+
+```pion
+pub fn keyframes(
+  source : Source,
+  from_us : Int64 = 0L,
+  to_us : Option[Int64] = None,
+) -> Result[Array[Int64], FfmpegError]
+```
+
+When the keyframes of the best video stream shown in [`from_us`, `to_us`) are shown. Reads that part of the input: for a long file ask for the part that is looked at. A range that ends before it begins, or is empty, is `BadArg`.
+
+### `keyframe_before`
+
+```pion
+pub fn keyframe_before(source : Source, pos_us : Int64) -> Result[Option[Int64], FfmpegError]
+```
+
+The keyframe a clip that asks for `pos_us` starts with: the last one shown by then, or the first of all. `None` when the video has none.
+
+## Changing packets while copying
+
+### `has_bsf`
+
+```pion
+pub fn has_bsf(name : String) -> Bool
+```
+
+Whether `remux` can use the bitstream filter of that name: this FFmpeg build has it, and it is one of those allowed.

@@ -3114,6 +3114,34 @@ static void test_last_port(void) {
 }
 #endif
 
+/* Skipping slots must drop freed slots below `to` while keeping those at or above `to`, even once `g_used == SLOTS`. */
+static void test_skip_slots_keeps_free(void) {
+  g_name = "skip slots";
+  pion_aio_test_skip_slots((1 << 20) - 16);
+  int64_t io = pion_aio_fake_open(NULL, 0, 1);
+  CHECK(io > 0);
+  CHECK((io & ((1 << 20) - 1)) >= (1 << 20) - 16);
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_skip_slots((1 << 20) - 8);
+  io = pion_aio_fake_open(NULL, 0, 1);
+  CHECK(io > 0);
+  CHECK((io & ((1 << 20) - 1)) >= (1 << 20) - 8);
+  int n = 0;
+  int64_t c;
+  while ((c = pion_aio_fake_conn(io, -1)) > 0) {
+    CHECK((c & ((1 << 20) - 1)) >= (1 << 20) - 8);
+    n++;
+  }
+  IS(c, -ENFILE);
+  CHECK(n >= 1 && n <= 7);
+  IS(pion_aio_shutdown(io), 0); /* freed slots remain on `g_free`, while `g_used == SLOTS` */
+  pion_aio_test_skip_slots(65530);
+  io = pion_aio_fake_open(NULL, 0, 1);
+  CHECK(io > 0);
+  CHECK((io & ((1 << 20) - 1)) >= 65530);
+  IS(pion_aio_shutdown(io), 0);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   pthread_t watcher;
@@ -3157,6 +3185,7 @@ int main(void) {
   } else printf("uring skipped: %s\n", strerror((int)-io));
   test_backend(PION_AIO_EPOLL, "epoll");
 #elif defined(_WIN32)
+  g_name = "iocp";
   char dir[200];
   CHECK(GetTempPathA(sizeof dir, dir) > 0);
   CHECK(GetTempFileNameA(dir, "aio", 0, g_path) > 0);
@@ -3171,11 +3200,13 @@ int main(void) {
   g_name = "last port";
   RUN(test_last_port());
 #else
+  g_name = "kqueue";
   IS(linux_error(11), 35); /* EDEADLK, which Linux numbers like EAGAIN here */
   IS(linux_error(35), 11);
   IS(linux_error(34), 34);
   IS(pion_aio_open(PION_AIO_EPOLL, 1), PION_AIO_E_UNSUPPORTED);
   int64_t io = pion_aio_open(PION_AIO_AUTO, 1);
+  CHECK(io > 0);
   IS(pion_aio_backend(io), PION_AIO_KQUEUE);
   IS(pion_aio_shutdown(io), 0);
   RUN(test_system_opens(PION_AIO_KQUEUE));
@@ -3183,6 +3214,7 @@ int main(void) {
 #endif
   test_backend(PION_AIO_THREADS, "threads");
   test_backend(PION_AIO_SINGLE, "single");
+  RUN(test_skip_slots_keeps_free());
   remove(g_path);
   printf("aio: all tests passed\n");
   return 0;

@@ -3366,7 +3366,16 @@ void pion_aio_test_threads_left(int32_t n) { atomic_store(&g_threads_left, n); }
 void pion_aio_test_full(int32_t full) { atomic_store(&g_full, full); }
 void pion_aio_test_skip_slots(int32_t to) {
   mu_lock(&g_table_lock);
-  for (g_free = -1; g_used < to; g_used++) if (!has_slot()) abort();
+  int32_t keep = -1;
+  for (int32_t i = g_free; i >= 0; ) {
+    slot *s = slot_at(i);
+    int32_t next = s->next_free;
+    if (i >= to) { s->next_free = keep; keep = i; }
+    i = next;
+  }
+  g_free = -1;
+  for (; g_used < to; g_used++) if (!has_slot()) abort();
+  g_free = keep;
   mu_unlock(&g_table_lock);
 }
 int32_t pion_aio_test_parked(int64_t io) { return atomic_load(&((io_t *)slot_at(io)->p)->nparked); }

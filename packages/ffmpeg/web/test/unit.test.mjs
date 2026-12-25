@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { decoderFor } from '../src/codecs.js';
-import { canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, isSeen, jobParts, LOOKS, overlayBox, placeOf, shapeFilters, soundFilters, uprightSize } from '../src/edit.js';
+import { canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, fadedTo, isSeen, jobParts, LOOKS, overlayBox, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
@@ -500,6 +500,17 @@ test('each picture is on screen from its own time to that of the next', () => {
   closed.length = 0;
   t.close();
   assert.deepEqual(closed, [0, 320]);
+});
+
+test('a fade begins with the frame that its part begins with, also where the cut lies in the middle of one', () => {
+  const size = { width: 64, height: 64, fpsNum: 30, fpsDen: 1 };
+  const cut = Math.round((41 * S) / 60); // half a frame: the next part begins with frame 21
+  const parts = [{ startUs: 0, endUs: cut, fadeOutUs: 0.2 * S }, { startUs: S, endUs: 2 * S, fadeInUs: 0.2 * S }];
+  const edit = complete({ parts }, 9 * S);
+  const lights = [14, 15, 16, 20, 21, 22, 27].map((number) => Math.round(fadedTo(edit, size, number) * 6));
+  assert.deepEqual(lights, [6, 6, 5, 1, 0, 1, 6]);
+  assert.deepEqual(videoFilters(edit, size).match(/fade=[^,]*?(?=:enable)/g), ['fade=t=out:st=0.5:d=0.2', 'fade=t=in:st=0.7:d=0.2']);
+  assert.match(videoFilters(edit, size, { still: 21 }), /fade=t=in:st=0\.7:d=0\.2/); // a still by the same numbers
 });
 
 test('colour tables stay in studio range and leave plain edits alone', () => {

@@ -1527,6 +1527,10 @@ static int take_frames(job_t *j, decoder_t *d) {
         int64_t pts = 0;
         int64_t dur = 0;
         frame_times(r, d, &pts, &dur);
+        const enum AVColorPrimaries named = r->fmt->streams[d->index]->codecpar->color_primaries;
+        if (d == &r->video && named != AVCOL_PRI_UNSPECIFIED) {
+            r->frame->color_primaries = named; // as the browser's decoder and the graphics card take them, whatever the stream says
+        }
         j->usual |= d == &r->video && (int64_t)r->frame->width * r->frame->height <= MOST_PIXELS;
         rc = d == &r->audio[0] ? push_audio(j, r->frame, pts, dur) : push_video(j, r->frame, pts, dur);
         av_frame_unref(r->frame);

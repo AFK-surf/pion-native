@@ -1,0 +1,11 @@
+[package]
+name = "ffmpeg_stream"
+version = "0.1.0"
+license = "MIT"
+description = "Plays HLS with packages/ffmpeg: the program fetches what it is asked for, so it decides which addresses may be used"
+
+[dependencies]
+ffmpeg = { path = "../ffmpeg" }
+hls = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "hls-v0.1.1", subdir = "packages/hls" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.6", subdir = "packages/url" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.9", subdir = "packages/crypto" }

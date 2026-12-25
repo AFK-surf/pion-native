@@ -1,0 +1,93 @@
+fn expect(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic(what)
+  }
+}
+
+test "only addresses of the public internet" {
+  for ip in [
+    "8.8.8.8", "1.1.1.1", "100.63.255.255", "100.128.0.1", "172.15.0.1", "172.32.0.1", "192.167.1.1", "198.17.0.1",
+    "223.255.255.255", "2606:4700::1111", "2001:4860:4860::8888", "2a00::1", "2001:200::1",
+  ] {
+    expect(is_public(ip), ip)
+  }
+  for ip in [
+    "0.0.0.0", "10.1.2.3", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.169.254", "172.16.0.1",
+    "172.31.255.255", "192.168.0.1", "192.0.0.1", "192.0.2.1", "198.18.0.1", "198.19.255.255", "198.51.100.1",
+    "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "::1", "::ffff:8.8.8.8", "::ffff:10.0.0.1",
+    "64:ff9b::a00:1", "fc00::1", "fd12::1", "fe80::1", "fe80::1%eth0", "ff02::1", "2001::1", "2001:db8::1",
+    "2002:a00:1::", "3fff::1", "1.2.3", "1.2.3.4.5", "1.2.3.256", "01x.2.3.4", "", "localhost", ":", "g::1",
+  ] {
+    expect(!is_public(ip), ip)
+  }
+}
+
+test "addresses that a playlist or a redirect may name" {
+  match parse_place("https://EXAMPLE.com:8443/a/../b c.ts?d=e#f") {
+    Ok(p) => expect(p.host == "example.com" && p.port == 8443 && p.path == "/b%20c.ts?d=e", p.host + p.path)
+    Err(e) => panic(e)
+  }
+  for address in [
+    "http://example.com/", "file:///etc/passwd", "https://", "https://a@example.com/", "https://a:b@example.com/",
+    "https://[::1]/", "https://example.com:x/", "https://example.com:99999/", "data:text/plain,x", "a.ts", "",
+  ] {
+    expect(parse_place(address) is Err(_), address)
+  }
+  // However a number is written, `connect` sees the address it is.
+  for address in ["https://2130706433/", "https://0x7f.1/", "https://127.1/"] {
+    match parse_place(address) {
+      Ok(p) => expect(!is_public(p.host), address)
+      Err(_) => ()
+    }
+  }
+}
+
+fn unpacked(body : String, step : Int) -> String {
+  let c = Chunks::new()
+  let all = body.to_bytes()
+  let mut out = ""
+  let mut at = 0
+  while at < all.length() {
+    let end = (at + step).min(all.length())
+    match c.take(all.slice(at, end)) {
+      Ok(b) => out = out + b.to_string()
+      Err(_) => return "damaged"
+    }
+    at = end
+  }
+  if c.is_over() {
+    out
+  } else {
+    "cut off"
+  }
+}
+
+fn many(s : String) -> String {
+  let mut out = s
+  while out.length() < 5000 {
+    out = out + out
+  }
+  out
+}
+
+test "chunks, however they are cut" {
+  let body = "5\r\nhello\r\n0A;x=1\r\n, chunks 1\r\n0\r\nA: b\r\n\r\n"
+  for step in 1..<body.length() + 1 {
+    expect(unpacked(body, step) == "hello, chunks 1", "\{step} at a time")
+  }
+  expect(unpacked("0\r\n\r\n", 3) == "", "empty")
+  for end in 1..<body.length() {
+    expect(unpacked(body.slice(0, end), 7) == "cut off", "the first \{end}")
+  }
+  for bad in ["x\r\n", "\r\n", "5\r\nhelloo\r\n", "fffffffffffffffff\r\n", "-5\r\nhello\r\n", "5xyz\r\nhello\r\n0\r\n\r\n",
+    "5\r\nhello\r\r\n0\r\n\r\n", " 5\r\nhello\r\n0\r\n\r\n", "0\r\n" + many("\r"), "0\r\nA: " + many("b") + "\r\n\r\n"] {
+    expect(unpacked(bad, 4) == "damaged", bad)
+  }
+}
+
+test "lengths" {
+  expect(parse_length("0") == Some(0L) && parse_length("1234567890123") == Some(1234567890123L), "digits")
+  for bad in ["", "-1", "+1", "1 ", "1, 1", "0x10", "9999999999999999999"] {
+    expect(parse_length(bad) is None, bad)
+  }
+}

@@ -12,8 +12,8 @@
 #include <libavutil/csp.h>
 
 // No other kind of the bridge may have this number: its handles would pass for jobs. 4 is that of its remuxers.
-#define PION_FFMPEG_SLOT_JOB 6u
-_Static_assert(PION_FFMPEG_SLOT_JOB > PION_FFMPEG_SLOT_FEED, "a job needs a slot kind that the bridge does not use");
+#define PION_FFMPEG_SLOT_JOB 8u
+_Static_assert(PION_FFMPEG_SLOT_JOB > PION_FFMPEG_SLOT_PARTS, "a job needs a slot kind that the bridge does not use");
 
 // The engine gives this many numbers (READER_CELLS in web/src/ffmpeg.js) and leaves those it does not know at 0.
 _Static_assert(PION_FFMPEG_RCFG_CELLS <= 32, "web/src/ffmpeg.js gives a reader too few numbers");

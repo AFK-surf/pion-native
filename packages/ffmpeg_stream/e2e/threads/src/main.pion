@@ -1,0 +1,301 @@
+///| A stream read by one thread while others serve it (tests have no `World`, so this runs as a program): it reads as the
+///| film does, with little memory too, while a third thread seeks and changes the quality; and whatever ends it, ends
+///| every thread that waits.
+///|
+///|   pionc run packages/ffmpeg_stream/e2e/threads
+
+import "ffmpeg"
+import "ffmpeg_stream"
+
+let SECONDS : Int = 6
+let HOST : String = "https://media.example.com/"
+
+fn ok[T](r : Result[T, ffmpeg::FfmpegError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+fn good[T](r : Result[T, ffmpeg_stream::StreamError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message())
+  }
+}
+
+/// Noise, which stays large, with a keyframe each second.
+fn make_film(width : Int, height : Int) -> Bytes {
+  let video = ffmpeg::VideoConfig::{
+    ..ffmpeg::video_config(width, height, 25),
+    encoder: "mpeg2video",
+    bit_rate: 4000000L,
+    options: [("g", "25"), ("bf", "0"), ("sc_threshold", "1000000000")],
+  }
+  let config = ffmpeg::WriterConfig::{
+    ..ffmpeg::writer_config(),
+    format: "mpegts",
+    options: [("mpegts_flags", "+pat_pmt_at_frames")],
+    video: Some(video),
+  }
+  let w = ok(ffmpeg::Writer::open_memory(config), "open_memory")
+  let picture = Bytes::new(width * height * 4)
+  let mut seed = 7L
+  for _ in 0..<SECONDS * 25 {
+    for i in 0..<picture.length() {
+      picture[i] = if i % 4 == 3 {
+        255.to_byte()
+      } else {
+        seed = (seed * 1103515245L + 12345L) & 2147483647L
+        (seed >> 16).to_int().to_byte()
+      }
+    }
+    ok(w.write_video(picture), "write_video")
+  }
+  let film = ok(w.finish_bytes(), "finish_bytes")
+  ok(w.close(), "close")
+  film
+}
+
+/// Where the tables in front of each keyframe are.
+fn cuts_of(film : Bytes) -> Array[Int] {
+  let cuts : Array[Int] = []
+  let mut tables = 0
+  let mut at = 0
+  while at + 188 <= film.length() {
+    let pid = (film[at + 1].to_int() & 31) << 8 | film[at + 2].to_int()
+    if pid == 0 {
+      tables = at
+    }
+    if pid == 256 && (film[at + 3].to_int() & 32) != 0 && film[at + 4].to_int() > 0 && (film[at + 5].to_int() & 64) != 0 {
+      cuts.push(if cuts.is_empty() { 0 } else { tables })
+    }
+    at = at + 188
+  }
+  cuts
+}
+
+val struct File {
+  url : String
+  data : ImmBytes
+}
+
+fn text(s : String) -> ImmBytes {
+  let out = Bytes::new(s.length())
+  for i in 0..<s.length() {
+    out[i] = s.code_unit_at(i).to_byte()
+  }
+  out.to_imm()
+}
+
+fn put_film(files : Array[File], name : String, film : Bytes) -> Unit {
+  let cuts = cuts_of(film)
+  if cuts.length() != SECONDS {
+    panic("\{cuts.length()} segments")
+  }
+  let mut list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
+  for i in 0..<cuts.length() {
+    let end = if i + 1 < cuts.length() {
+      cuts[i + 1]
+    } else {
+      film.length()
+    }
+    files.push(File::{ url: "\{HOST}\{name}\{i}.ts", data: film.slice(cuts[i], end).to_imm() })
+    list = list + "#EXTINF:1.0,\n\{name}\{i}.ts\n"
+  }
+  files.push(File::{ url: "\{HOST}\{name}.m3u8", data: text(list + "#EXT-X-ENDLIST\n") })
+}
+
+/// Serves until the stream is over, or stops answering at an address that contains `silent`.
+fn serve(s : ffmpeg_stream::Stream, files : ImmArray[File], silent : String) -> Unit {
+  while let Some(ask) = s.next() {
+    if silent != "" && ask.url.contains(silent) {
+      continue
+    }
+    let mut data = text("")
+    for f in files {
+      if f.url == ask.url {
+        data = f.data
+      }
+    }
+    if data.length() == 0 {
+      panic("nobody has " + ask.url)
+    }
+    let mut at = 0
+    while at < data.length() {
+      let n = (data.length() - at).min(1316)
+      let piece = Bytes::new(n)
+      data.blit_to(piece, at, 0, n)
+      match s.give(ask.id, piece) {
+        More => ()
+        Wait => if !s.room(ask.id) { break }
+        Unwanted => break
+      }
+      at = at + n
+    }
+    if at >= data.length() {
+      s.done(ask.id)
+    }
+  }
+}
+
+fn pictures_of(film : Bytes) -> Array[ffmpeg::VideoFrame] {
+  let r = ok(ffmpeg::Reader::open_bytes(film, ffmpeg::read_options()), "open_bytes")
+  let out : Array[ffmpeg::VideoFrame] = []
+  while let Some(f) = ok(r.read_frame(), "read") {
+    if let Video(v) = f {
+      out.push(v)
+    }
+  }
+  ok(r.close(), "close")
+  out
+}
+
+fn next_picture(r : ffmpeg_stream::StreamReader, what : String) -> Option[ffmpeg::VideoFrame] {
+  match good(r.read_frame(), what) {
+    Some(Video(v)) => Some(v)
+    Some(_) => panic(what + ": sound")
+    None => None
+  }
+}
+
+fn expect_same(a : ffmpeg::VideoFrame, b : ffmpeg::VideoFrame, what : String) -> Unit {
+  if (a.pts_us - b.pts_us).abs() > 25L || a.rgba != b.rgba {
+    panic("\{what}: the picture at \{a.pts_us} is not the one at \{b.pts_us}")
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let small = make_film(64, 48)
+  let large = make_film(128, 96)
+  let list : Array[File] = []
+  put_film(list, "s", small)
+  put_film(list, "l", large)
+  list.push(
+    File::{
+      url: HOST + "index.m3u8",
+      data: text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000\ns.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nl.m3u8\n"),
+    },
+  )
+  let files = list.to_imm()
+  let films = [pictures_of(small), pictures_of(large)]
+  let count = SECONDS * 25
+  let plain = ffmpeg_stream::stream_options()
+
+  // All of it, by one server or three, with room for much or for less than a segment.
+  for case in 0..<4 {
+    let servers = [1, 3, 1, 3][case]
+    let options = if case < 2 {
+      plain
+    } else {
+      ffmpeg_stream::StreamOptions::{ ..plain, max_waiting_bytes: 20000L, max_asks: 3 }
+    }
+    let s = good(ffmpeg_stream::Stream::open(HOST + "index.m3u8", options), "open")
+    scope(world, fn(sc : Scope) -> Unit {
+      for _ in 0..<servers {
+        spawn(sc, fn() -> Unit { serve(s, files, "") })
+      }
+      let r = good(s.reader(), "reader")
+      for i in 0..<count {
+        match next_picture(r, "read") {
+          Some(v) => expect_same(v, films[0][i], "case \{case}")
+          None => panic("case \{case}: over after \{i} pictures")
+        }
+      }
+      if next_picture(r, "end") is Some(_) {
+        panic("more than the film")
+      }
+      r.close()
+      s.close() // ends the servers, or this program never does
+    })
+  }
+
+  // Somebody else seeks and picks while it is read. Each picture has to be the one of its time and size.
+  let s = good(ffmpeg_stream::Stream::open(HOST + "index.m3u8", plain), "open")
+  let over = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit { serve(s, files, "") })
+    spawn(sc, fn() -> Unit { serve(s, files, "") })
+    let r = good(s.reader(), "reader")
+    let _ = good(r.info(), "info")
+    spawn(sc, fn() -> Unit {
+      for i in 0..<60 {
+        if i % 3 == 0 {
+          s.seek((i * 7 % (SECONDS * 10)).to_int64() * 100000L)
+        } else {
+          good(s.pick_quality(i % 2), "pick")
+        }
+        let bell = ok(ffmpeg::Bell::new(), "bell")
+        let _ = bell.wait(0L, Some(i.to_int64() % 7L)) // some milliseconds
+        let _ = bell.close()
+      }
+      over.store(1)
+    })
+    let mut n = 0
+    let mut last = false
+    while !last {
+      last = over.load() == 1
+      if last {
+        s.seek(0L)
+      }
+      while let Some(v) = next_picture(r, "read on") {
+        let film = films[if v.width == 64 { 0 } else { 1 }]
+        let i = ((v.pts_us + 20000L) / 40000L).to_int()
+        expect_same(v, film[i], "after a seek")
+        n = n + 1
+      }
+    }
+    if n < count {
+      panic("only \{n} pictures")
+    }
+    r.close()
+    s.close()
+  })
+
+  // The servers leave in the middle, or the stream is closed while everyone waits.
+  for case in 0..<2 {
+    let timeout_ms = if case == 0 { 300 } else { 60000 }
+    let s = good(
+      ffmpeg_stream::Stream::open(HOST + "s.m3u8", ffmpeg_stream::StreamOptions::{ ..plain, timeout_ms }),
+      "open",
+    )
+    let since = clock_now_ms(world)
+    scope(world, fn(sc : Scope) -> Unit {
+      spawn(sc, fn() -> Unit { serve(s, files, "s3.ts") })
+      spawn(sc, fn() -> Unit { serve(s, files, "s3.ts") })
+      let r = good(s.reader(), "reader")
+      let mut n = 0
+      let mut why = ""
+      while why == "" {
+        match r.read_frame() {
+          Ok(Some(_)) => {
+            n = n + 1
+            if case == 1 && n == 60 {
+              spawn(sc, fn() -> Unit {
+                let bell = ok(ffmpeg::Bell::new(), "bell")
+                let _ = bell.wait(0L, Some(200L))
+                let _ = bell.close()
+                s.close()
+              })
+            }
+          }
+          Ok(None) => panic("it takes the hole for the end")
+          Err(TimedOut) if case == 0 => why = "timeout"
+          Err(Closed) if case == 1 => why = "closed"
+          Err(e) => panic("case \{case}: " + e.message())
+        }
+      }
+      // FFmpeg still holds the last few: it waits for what follows them.
+      if n < 60 || n > 75 {
+        panic("case \{case}: \{n} pictures before the hole")
+      }
+      r.close()
+      s.close()
+    })
+    if clock_now_ms(world) - since > 30000L {
+      panic("case \{case} took too long")
+    }
+  }
+  io_println(world, "ffmpeg_stream e2e/threads: ok")
+  0
+}

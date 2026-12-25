@@ -1,0 +1,1215 @@
+///| What the stream knows and what it wants next. Nothing here waits, and nothing here calls anyone but the parts it
+///| gives bytes to: `Stream` does all of this under its lock.
+
+import "ffmpeg"
+
+/// What an `Ask` is for.
+#derive(Eq)
+pub enum AskKind {
+  Playlist
+  Key
+  /// What decoders need before the first segment.
+  Init
+  Segment
+}
+
+/// Something that is wanted. Two that are the same thing are equal.
+#derive(Eq)
+val struct Item {
+  kind : AskKind
+  place : Place
+  /// Segments: the lane and the time, since an address may come twice in a playlist.
+  lane : Int
+  start_us : Int64
+}
+
+val struct Open {
+  id : Int64
+  item : Item
+  /// Where it came from in the end.
+  url : String
+  size : Int64
+  /// All that came, in pieces of falling size.
+  pieces : ImmArray[ImmBytes]
+  /// Everything is there and somebody looks at it.
+  ended : Bool
+}
+
+val struct Late {
+  item : Item
+  tries : Int
+  /// Not to be asked for again before that.
+  at_ms : Int64
+}
+
+enum Got {
+  Data(ImmBytes)
+  Left
+  Bad(StreamError)
+}
+
+val struct Have {
+  item : Item
+  got : Got
+}
+
+/// Segments that one reader decodes without a break.
+val struct Run {
+  id : Int64
+  parts : ffmpeg::Parts
+  first : Segment
+  /// What a tag in front of plain sound says of its time.
+  clock_us : Option[Int64]
+  format : String
+}
+
+/// The segments that are played, and how far they went.
+val struct Lane {
+  /// What to play from here on when nobody seeks: may begin with another quality.
+  list : ImmArray[Segment]
+  /// All of the playlist, for a seek.
+  full : ImmArray[Segment]
+  url : String
+  /// The next of `list` that goes to a reader.
+  next : Int
+  /// Somebody decrypts that one.
+  busy : Bool
+  /// What the last segment went to, unless its end was said.
+  open : Option[Run]
+  /// The one before `next`, when `open` can go on behind it.
+  last : Option[Segment]
+  /// Made and not read to their end.
+  runs : ImmArray[Run]
+  broken : Option[StreamError]
+}
+
+val struct Load {
+  url : String
+  list : Option[ImmArray[Segment]]
+}
+
+/// Another quality or sound that waits for its playlists.
+val struct Change {
+  quality : Int
+  sound : Option[Int]
+  main : Option[Load]
+  side : Option[Load]
+}
+
+/// A part of the stream that is not played.
+pub val struct Skipped {
+  pub at_us : Int64
+  pub duration_us : Int64
+  /// Whether it is of the sound that comes in segments of its own.
+  pub is_sound : Bool
+}
+
+val struct Limits {
+  ahead : Int
+  asks : Int
+  segment : Int64
+  waiting : Int64
+  timeout_ms : Int
+  bandwidth : Int64
+  read : ffmpeg::ReadOptions
+}
+
+struct State {
+  limits : Limits
+  root : String
+  mut last_id : Int64
+  mut menu : Option[Menu]
+  mut quality : Int
+  mut sound : Option[Int]
+  mut change : Option[Change]
+  /// The segments of the pictures, or of everything; then those of the sound when it has its own.
+  mut main : Lane
+  mut side : Lane
+  /// Both lanes are filled from then on.
+  mut ready : Bool
+  /// Where the last seek went, and how many there were.
+  mut target_us : Int64
+  mut epoch : Int64
+  mut open : ImmArray[Open]
+  mut late : ImmArray[Late]
+  mut have : ImmArray[Have]
+  mut skipped : ImmArray[Skipped]
+  mut failed : Option[StreamError]
+  mut closed : Bool
+  mut reading : Bool
+  /// When something last came or was promised.
+  mut heard_ms : Int64
+}
+
+/// The most that a playlist, a key or an init may have.
+let MOST_PLAYLIST : Int64 = 16777216L
+let MOST_INIT : Int64 = 4194304L
+let KEY_BYTES : Int64 = 16L
+/// Keys and inits that are kept for later segments.
+let KEPT : Int = 16
+/// The most entries of `skipped`.
+let MOST_SKIPPED : Int = 10000
+/// How much later than asked for a segment may begin and still be the one shown then.
+let NEAR_US : Int64 = 100000L
+
+fn no_lane() -> Lane {
+  Lane::{
+    list: [],
+    full: [],
+    url: "",
+    next: 0,
+    busy: false,
+    open: None,
+    last: None,
+    runs: [],
+    broken: None,
+  }
+}
+
+fn State::new(root : String, limits : Limits, now : Int64) -> State {
+  State::{
+    limits,
+    root,
+    last_id: 0L,
+    menu: None,
+    quality: 0,
+    sound: None,
+    change: None,
+    main: no_lane(),
+    side: no_lane(),
+    ready: false,
+    target_us: 0L,
+    epoch: 0L,
+    open: [],
+    late: [],
+    have: [],
+    skipped: [],
+    failed: None,
+    closed: false,
+    reading: false,
+    heard_ms: now,
+  }
+}
+
+fn plus[T](a : ImmArray[T], v : T) -> ImmArray[T] {
+  let out = a.to_array()
+  out.push(v)
+  out.to_imm()
+}
+
+fn only[T](a : ImmArray[T], keep : (T) -> Bool) -> ImmArray[T] {
+  let out : Array[T] = []
+  for v in a {
+    if keep(v) {
+      out.push(v)
+    }
+  }
+  out.to_imm()
+}
+
+fn State::lane(self : State, n : Int) -> Lane {
+  if n == 0 {
+    self.main
+  } else {
+    self.side
+  }
+}
+
+fn State::set_lane(self : State, n : Int, lane : Lane) -> Unit {
+  if n == 0 {
+    self.main = lane
+  } else {
+    self.side = lane
+  }
+}
+
+fn segment_item(n : Int, s : Segment) -> Item {
+  Item::{ kind: AskKind::Segment, place: s.place, lane: n, start_us: s.start_us }
+}
+
+fn shared_item(kind : AskKind, place : Place) -> Item {
+  Item::{ kind, place, lane: 0, start_us: 0L }
+}
+
+/// All that has to be there before `s` can be decoded.
+fn needs_of(n : Int, s : Segment) -> Array[Item] {
+  let out : Array[Item] = []
+  if s.gap {
+    return out
+  }
+  if let Some(l) = s.lock {
+    out.push(shared_item(AskKind::Key, l.key))
+  }
+  if let Some(i) = s.init {
+    if let Some(l) = i.lock {
+      out.push(shared_item(AskKind::Key, l.key))
+    }
+    out.push(shared_item(AskKind::Init, i.place))
+  }
+  out.push(segment_item(n, s))
+  out
+}
+
+fn State::found(self : State, item : Item) -> Option[Got] {
+  for h in self.have {
+    if h.item == item {
+      return Some(h.got)
+    }
+  }
+  None
+}
+
+/// The playlists that are missing.
+fn State::playlists(self : State) -> Array[Item] {
+  let out : Array[Item] = []
+  if self.menu is None && !self.ready {
+    out.push(shared_item(AskKind::Playlist, Place::{ url: self.root, range: None }))
+  }
+  if let Some(c) = self.change {
+    for load in [c.main, c.side] {
+      if let Some(l) = load {
+        if l.list is None {
+          out.push(shared_item(AskKind::Playlist, Place::{ url: l.url, range: None }))
+        }
+      }
+    }
+  }
+  out
+}
+
+/// Segments and bytes that the readers of a lane have not used.
+fn Lane::unread(self : Lane) -> (Int, Int64) {
+  let mut pieces = 0L
+  let mut bytes = 0L
+  for r in self.runs {
+    if let Ok(w) = r.parts.waiting() {
+      pieces = pieces + w.pieces
+      bytes = bytes + w.bytes
+    }
+  }
+  (pieces.min(1000000L).to_int(), bytes)
+}
+
+/// The segments of a lane that there is a reason to have now: at least one while its readers have nothing.
+fn State::window(self : State, n : Int) -> Int {
+  let lane = self.lane(n)
+  if lane.broken is Some(_) {
+    return lane.next
+  }
+  let (unread, _) = lane.unread()
+  let more = self.limits.ahead - unread
+  let least = if unread == 0 {
+    1
+  } else {
+    0
+  }
+  (lane.next + more.max(least)).min(lane.list.length())
+}
+
+/// All bytes that were given and not used.
+fn State::waiting(self : State) -> Int64 {
+  let mut sum = 0L
+  for o in self.open {
+    sum = sum + o.size
+  }
+  for h in self.have {
+    if let Got::Data(b) = h.got {
+      sum = sum + b.length().to_int64()
+    }
+  }
+  let (_, a) = self.main.unread()
+  let (_, b) = self.side.unread()
+  sum + a + b
+}
+
+/// Whether readers of the lane have nothing and wait for `item`.
+fn State::is_first(self : State, item : Item) -> Bool {
+  if item.kind != AskKind::Segment {
+    return true
+  }
+  let lane = self.lane(item.lane)
+  let (unread, _) = lane.unread()
+  unread == 0 && lane.next < lane.list.length() && segment_item(item.lane, lane.list[lane.next]) == item
+}
+
+enum Plan {
+  Ask(Ask)
+  /// Until something happens, or until then.
+  Wait(Option[Int64])
+  Over
+}
+
+/// The next thing to ask for: playlists, then what is played first.
+fn State::plan(self : State, now : Int64) -> Plan {
+  if self.closed || self.failed is Some(_) {
+    return Plan::Over
+  }
+  let mut busy = 0
+  for o in self.open {
+    if !o.ended {
+      busy = busy + 1
+    }
+  }
+  if busy >= self.limits.asks {
+    return Plan::Wait(None)
+  }
+  let mut until : Option[Int64] = None
+  let wanted = self.playlists()
+  let lists = wanted.length()
+  let full = self.waiting() >= self.limits.waiting
+  // Both lanes, by the time of their segments.
+  let ends = [self.window(0), self.window(1)]
+  let at = [self.main.next, self.side.next]
+  while at[0] < ends[0] || at[1] < ends[1] {
+    let n = if at[1] >= ends[1] {
+      0
+    } else if at[0] >= ends[0] {
+      1
+    } else if self.side.list[at[1]].start_us < self.main.list[at[0]].start_us {
+      1
+    } else {
+      0
+    }
+    for item in needs_of(n, self.lane(n).list[at[n]]) {
+      wanted.push(item)
+    }
+    at[n] = at[n] + 1
+  }
+  for i, item in wanted {
+    let mut there = self.found(item) is Some(_)
+    for o in self.open {
+      there = there || o.item == item
+    }
+    if there || (i >= lists && full && !self.is_first(item)) {
+      continue
+    }
+    let mut tries = 0
+    let mut wait = false
+    for l in self.late {
+      if l.item == item {
+        tries = l.tries
+        wait = l.at_ms > now
+        if wait {
+          until = Some(l.at_ms.min(until.unwrap_or(l.at_ms)))
+        }
+      }
+    }
+    if !wait {
+      self.last_id = self.last_id + 1L
+      let id = self.last_id
+      self.open = plus(self.open, Open::{ id, item, url: item.place.url, size: 0L, pieces: [], ended: false })
+      return Plan::Ask(Ask::{ id, kind: item.kind, url: item.place.url, range: item.place.range, tries })
+    }
+  }
+  Plan::Wait(until)
+}
+
+fn State::find(self : State, id : Int64) -> Option[Open] {
+  for o in self.open {
+    if o.id == id && !o.ended {
+      return Some(o)
+    }
+  }
+  None
+}
+
+fn State::put(self : State, open : Open) -> Unit {
+  let out = self.open.to_array()
+  for i in 0..<out.length() {
+    if out[i].id == open.id {
+      out[i] = open
+    }
+  }
+  self.open = out.to_imm()
+}
+
+fn State::drop_open(self : State, id : Int64) -> Unit {
+  self.open = only(self.open, fn(o) { o.id != id })
+}
+
+fn State::most(self : State, item : Item) -> Int64 {
+  let limit = match item.kind {
+    Playlist => MOST_PLAYLIST
+    Key => KEY_BYTES
+    Init => MOST_INIT.min(self.limits.segment)
+    Segment => self.limits.segment
+  }
+  match item.place.range {
+    Some((_, length)) => limit.min(length)
+    None => limit
+  }
+}
+
+fn join(a : ImmBytes, b : ImmBytes) -> ImmBytes {
+  let out = Bytes::new(a.length() + b.length())
+  a.blit_to(out, 0, 0, a.length())
+  b.blit_to(out, 0, a.length(), b.length())
+  out.to_imm()
+}
+
+/// Keeps few pieces, and copies each byte only a few times.
+fn add_piece(pieces : ImmArray[ImmBytes], piece : ImmBytes) -> ImmArray[ImmBytes] {
+  if piece.length() == 0 {
+    return pieces
+  }
+  let out = pieces.to_array()
+  let mut last = piece
+  while out.length() > 0 && out[out.length() - 1].length() <= last.length() {
+    match out.pop() {
+      Some(before) => last = join(before, last)
+      None => break
+    }
+  }
+  out.push(last)
+  out.to_imm()
+}
+
+fn whole(pieces : ImmArray[ImmBytes]) -> ImmBytes {
+  let mut n = 0
+  for p in pieces {
+    n = n + p.length()
+  }
+  if pieces.length() == 1 {
+    return pieces[0]
+  }
+  let out = Bytes::new(n)
+  let mut at = 0
+  for p in pieces {
+    p.blit_to(out, 0, at, p.length())
+    at = at + p.length()
+  }
+  out.to_imm()
+}
+
+/// Says to readers that wait that more is on its way.
+fn State::heard(self : State, now : Int64) -> Unit {
+  self.heard_ms = now
+  for lane in [self.main, self.side] {
+    if let Some(r) = lane.open {
+      let _ = r.parts.give(Bytes::new(0))
+    }
+  }
+}
+
+fn State::give(self : State, id : Int64, piece : ImmBytes, now : Int64) -> Taken {
+  let o = match self.find(id) {
+    Some(o) => o
+    None => return Taken::Unwanted
+  }
+  self.heard(now)
+  let size = o.size + piece.length().to_int64()
+  if size > self.most(o.item) {
+    self.settle(o, Got::Bad(StreamError::TooLarge(o.item.kind)))
+    return Taken::Unwanted
+  }
+  self.put(Open::{ ..o, size, pieces: add_piece(o.pieces, piece) })
+  if self.waiting() > self.limits.waiting && !self.is_first(o.item) {
+    Taken::Wait
+  } else {
+    Taken::More
+  }
+}
+
+/// Whether there is room again for more of `id`. None: not yet.
+fn State::room(self : State, id : Int64) -> Option[Bool] {
+  let o = match self.find(id) {
+    Some(o) => o
+    None => return Some(false)
+  }
+  if self.waiting() <= self.limits.waiting || self.is_first(o.item) {
+    return Some(true)
+  }
+  // Somebody may have only one thread, and that must not stand here while a reader starves: this can be had later.
+  for n in 0..<2 {
+    let lane = self.lane(n)
+    if lane.next < lane.list.length() && lane.broken is None && !lane.busy && lane.unread().0 == 0 {
+      for item in needs_of(n, lane.list[lane.next]) {
+        if self.found(item) is None {
+          self.drop_open(id)
+          return Some(false)
+        }
+      }
+    }
+  }
+  None
+}
+
+/// What became of something that was asked for.
+fn State::settle(self : State, o : Open, got : Got) -> Unit {
+  self.drop_open(o.id)
+  self.late = only(self.late, fn(l) { l.item != o.item })
+  if o.item.kind == AskKind::Playlist {
+    if let Got::Bad(e) = got {
+      self.fail(e)
+    }
+    return
+  }
+  let kept = self.have.to_array()
+  if o.item.kind != AskKind::Segment {
+    let mut n = 0
+    for h in kept {
+      if h.item.kind != AskKind::Segment {
+        n = n + 1
+      }
+    }
+    for i in 0..<kept.length() {
+      if n >= KEPT && kept[i].item.kind != AskKind::Segment && !self.is_needed(kept[i].item) {
+        kept.swap(i, kept.length() - 1)
+        let _ = kept.pop()
+        break
+      }
+    }
+  }
+  kept.push(Have::{ item: o.item, got })
+  self.have = kept.to_imm()
+}
+
+/// All bytes of `id` came. A playlist is still to be parsed, with these names.
+fn State::done(self : State, id : Int64, now : Int64) -> Option[(Open, ImmArray[(String, String)])] {
+  let o = match self.find(id) {
+    Some(o) => o
+    None => return None
+  }
+  self.heard(now)
+  if let Some((_, length)) = o.item.place.range {
+    if o.size != length {
+      self.settle(o, Got::Bad(StreamError::Failed(o.item.kind)))
+      return None
+    }
+  }
+  if o.item.kind == AskKind::Playlist {
+    self.put(Open::{ ..o, ended: true })
+    let names = match self.menu {
+      Some(m) => m.names
+      None => []
+    }
+    return Some((o, names))
+  }
+  self.settle(
+    o,
+    if o.item.kind == AskKind::Key && o.size != KEY_BYTES {
+      Got::Bad(StreamError::Decrypt)
+    } else {
+      Got::Data(whole(o.pieces))
+    },
+  )
+  None
+}
+
+fn State::parsed(self : State, o : Open, parsed : Result[Parsed, StreamError]) -> Unit {
+  let mut there = false
+  for other in self.open {
+    there = there || other.id == o.id
+  }
+  if !there || self.closed {
+    return
+  }
+  self.drop_open(o.id)
+  match parsed {
+    Ok(p) => self.loaded(o.item, o.url, p)
+    Err(e) => self.fail(e)
+  }
+}
+
+fn State::info(self : State) -> Option[StreamInfo] {
+  match self.menu {
+    Some(m) if self.ready => {
+      let mut end = 0L
+      for lane in [self.main, self.side] {
+        end = end.max(time_of(lane.full, lane.full.length()))
+      }
+      Some(StreamInfo::{ duration_us: end, qualities: m.qualities, sounds: m.sounds, quality: self.quality })
+    }
+    _ => None
+  }
+}
+
+/// What the reader finds in a lane when it has nothing left of it.
+enum Next {
+  Run(Run)
+  /// Nothing before that time is still to come.
+  Nothing(Int64)
+  Over
+  Broken(Int64, StreamError)
+}
+
+/// For a reader that has followed `epoch` seeks. One that has yet to hear of the last gets nothing: it would throw the
+/// run away with those of before.
+fn State::next_run(self : State, n : Int, epoch : Int64) -> Next {
+  let lane = self.lane(n)
+  let at = time_of(lane.list, lane.next)
+  if epoch != self.epoch {
+    return Next::Nothing(at)
+  }
+  if lane.runs.length() > 0 {
+    return Next::Run(lane.runs[0])
+  }
+  if self.closed {
+    return Next::Broken(at, StreamError::Closed)
+  }
+  if let Some(e) = lane.broken {
+    return Next::Broken(at, e)
+  }
+  if self.ready && lane.next >= lane.list.length() && !lane.busy && self.change is None {
+    return Next::Over
+  }
+  match self.failed {
+    Some(e) => Next::Broken(at, e)
+    None => Next::Nothing(at)
+  }
+}
+
+fn State::drop_run(self : State, n : Int, id : Int64) -> Unit {
+  let lane = self.lane(n)
+  for r in lane.runs {
+    if r.id == id {
+      let _ = r.parts.close()
+    }
+  }
+  self.set_lane(n, Lane::{ ..lane, runs: only(lane.runs, fn(r) { r.id != id }) })
+}
+
+fn State::fail(self : State, e : StreamError) -> Unit {
+  if self.failed is None {
+    self.end_run(0) // what came is still played
+    self.end_run(1)
+    self.failed = Some(e)
+  }
+}
+
+/// Whether anything within the windows needs it.
+fn State::is_needed(self : State, item : Item) -> Bool {
+  for n in 0..<2 {
+    let lane = self.lane(n)
+    for i in lane.next..<(lane.next + self.limits.ahead).min(lane.list.length()) {
+      if needs_of(n, lane.list[i]).contains(item) {
+        return true
+      }
+    }
+  }
+  self.playlists().contains(item)
+}
+
+/// Forgets what no longer has a use: after a seek, or another choice.
+fn State::prune(self : State) -> Unit {
+  self.open = only(self.open, fn(o) { self.is_needed(o.item) })
+  self.late = only(self.late, fn(l) { self.is_needed(l.item) })
+  self.have = only(self.have, fn(h) { h.item.kind != AskKind::Segment || self.is_needed(h.item) })
+}
+
+fn State::retry(self : State, o : Open, after_ms : Int64, now : Int64) -> Unit {
+  let mut tries = 0
+  for l in self.late {
+    if l.item == o.item {
+      tries = l.tries
+    }
+  }
+  self.drop_open(o.id)
+  self.late = plus(
+    only(self.late, fn(l) { l.item != o.item }),
+    Late::{ item: o.item, tries: tries + 1, at_ms: now + after_ms },
+  )
+}
+
+/// The last segment that begins by `at_us`.
+fn segment_at(list : ImmArray[Segment], at_us : Int64) -> Int {
+  let mut lo = 0
+  let mut hi = list.length()
+  while hi - lo > 1 {
+    let mid = (lo + hi) / 2
+    if list[mid].start_us <= at_us {
+      lo = mid
+    } else {
+      hi = mid
+    }
+  }
+  if hi > 0 && list[hi - 1].end_us() <= at_us {
+    hi
+  } else {
+    lo
+  }
+}
+
+/// The first segment that did not come whole yet, and so can still be another.
+fn State::cut_of(self : State, n : Int) -> Int {
+  let lane = self.lane(n)
+  let mut i = lane.next
+  if lane.busy {
+    i = i + 1
+  }
+  while i < lane.list.length() && self.found(segment_item(n, lane.list[i])) is Some(_) {
+    i = i + 1
+  }
+  i.min(lane.list.length())
+}
+
+fn time_of(list : ImmArray[Segment], i : Int) -> Int64 {
+  if i < list.length() {
+    list[i].start_us
+  } else if list.is_empty() {
+    0L
+  } else {
+    list[list.length() - 1].end_us()
+  }
+}
+
+/// `before` up to `cut`, then `after` from that time on.
+fn splice(before : ImmArray[Segment], cut : Int, after : ImmArray[Segment]) -> ImmArray[Segment] {
+  let out : Array[Segment] = []
+  for i in 0..<cut {
+    out.push(before[i])
+  }
+  let at = time_of(before, cut)
+  for i in segment_at(after, at + NEAR_US)..<after.length() {
+    if i >= 0 && after[i].end_us() > at {
+      out.push(after[i])
+    }
+  }
+  out.to_imm()
+}
+
+fn marked(list : ImmArray[Segment], quality : Int, sound : Bool) -> ImmArray[Segment] {
+  let out : Array[Segment] = []
+  for s in list {
+    out.push(Segment::{ ..s, quality, sound })
+  }
+  out.to_imm()
+}
+
+/// The sound that goes with a quality: the picked one, or else the one to begin with.
+fn pick_sound(menu : Menu, q : Quality, sound : Option[Int]) -> Option[Sound] {
+  if q.group == "" {
+    return None
+  }
+  let mut first : Option[Sound] = None
+  let mut preset : Option[Sound] = None
+  for s in menu.sounds {
+    if s.group != q.group {
+      continue
+    }
+    if let Some(i) = sound {
+      if i < menu.sounds.length() && menu.sounds[i].name == s.name && menu.sounds[i].language == s.language {
+        return Some(s)
+      }
+    }
+    if first is None {
+      first = Some(s)
+    }
+    if preset is None && s.is_default {
+      preset = Some(s)
+    }
+  }
+  if preset is Some(_) {
+    preset
+  } else {
+    first
+  }
+}
+
+/// Starts to load what `quality` and `sound` need. What is loaded already is not loaded again.
+fn State::choose(self : State, quality : Int, sound : Option[Int]) -> Unit {
+  let menu = match self.menu {
+    Some(m) => m
+    None => return
+  }
+  let q = menu.qualities[quality]
+  let mut main = Some(q.url)
+  let mut side : Option[String] = None
+  if self.limits.read.audio {
+    if let Some(s) = pick_sound(menu, q, sound) {
+      side = s.url
+    }
+  }
+  if is_sound_only(q.codecs) && side is Some(_) {
+    main = side // the same sound in the language that was picked
+    side = None
+  } else if !self.limits.read.video && side is Some(_) {
+    main = None
+  }
+  let load = fn(url : Option[String], lane : Lane) -> Option[Load] {
+    match url {
+      Some(u) => {
+        let list = if self.ready && lane.url == u {
+          Some(lane.full)
+        } else {
+          None
+        }
+        Some(Load::{ url: u, list })
+      }
+      None => None
+    }
+  }
+  self.change = Some(Change::{ quality, sound, main: load(main, self.main), side: load(side, self.side) })
+  self.quality = quality
+  self.sound = sound
+  self.apply()
+  self.prune()
+}
+
+/// The new segments take their places once all playlists are there.
+fn State::apply(self : State) -> Unit {
+  let c = match self.change {
+    Some(c) => c
+    None => return
+  }
+  let list_of = fn(load : Option[Load]) -> Option[(String, ImmArray[Segment])] {
+    match load {
+      Some(l) => match l.list {
+        Some(list) => Some((l.url, list))
+        None => None
+      }
+      None => Some(("", ImmArray::new()))
+    }
+  }
+  let (main_url, main_full) = match list_of(c.main) {
+    Some(p) => p
+    None => return
+  }
+  let (side_url, side_full) = match list_of(c.side) {
+    Some(p) => p
+    None => return
+  }
+  self.change = None
+  let main_full = marked(main_full, c.quality, c.side is None)
+  let side_full = marked(side_full, c.quality, true)
+  if !self.ready {
+    self.ready = true
+    self.main = Lane::{ ..no_lane(), url: main_url, full: main_full, list: main_full }
+    self.side = Lane::{ ..no_lane(), url: side_url, full: side_full, list: side_full }
+    self.go_to(self.target_us)
+    return
+  }
+  let at = if self.main.url != "" {
+    time_of(self.main.list, self.cut_of(0))
+  } else {
+    time_of(self.side.list, self.cut_of(1))
+  }
+  let main = self.followed(0, at, main_url, main_full)
+  let side = self.followed(1, at, side_url, side_full)
+  self.main = main
+  self.side = side
+}
+
+/// The lane with other segments from its cut on. One that begins or stops to be there does so at `at`.
+fn State::followed(self : State, n : Int, at : Int64, url : String, full : ImmArray[Segment]) -> Lane {
+  let lane = self.lane(n)
+  let list = match (lane.url != "", url != "") {
+    (true, true) => splice(lane.list, self.cut_of(n), full)
+    (true, false) => {
+      let out : Array[Segment] = []
+      for i, s in lane.list {
+        if i < lane.next || s.start_us < at {
+          out.push(s)
+        }
+      }
+      out.to_imm()
+    }
+    (false, true) => {
+      let out = lane.list.to_array()
+      let end = time_of(lane.list, lane.list.length()).max(at)
+      for i in segment_at(full, end + NEAR_US)..<full.length() {
+        if full[i].end_us() > end {
+          out.push(full[i])
+        }
+      }
+      out.to_imm()
+    }
+    (false, false) => lane.list
+  }
+  Lane::{ ..lane, url, full, list }
+}
+
+/// A playlist that was asked for came.
+fn State::loaded(self : State, item : Item, url : String, parsed : Parsed) -> Unit {
+  let is_root = self.menu is None && !self.ready && item.place.url == self.root && self.change is None
+  match parsed {
+    Menu(m) => {
+      if !is_root {
+        self.fail(StreamError::BadPlaylist("a list of qualities within another"))
+        return
+      }
+      self.menu = Some(m)
+      let mut best = 0
+      if self.limits.bandwidth > 0L { // the best that fits, or else the smallest
+        for i, q in m.qualities {
+          let b = m.qualities[best].bandwidth
+          let fits = q.bandwidth <= self.limits.bandwidth
+          if (fits && (b > self.limits.bandwidth || q.bandwidth > b)) || (!fits && q.bandwidth < b) {
+            best = i
+          }
+        }
+      }
+      self.choose(best, None)
+    }
+    Segments(list) => {
+      if is_root {
+        let one = Quality::{
+          bandwidth: 0L,
+          width: 0,
+          height: 0,
+          frames_per_1000_s: 0L,
+          codecs: "",
+          url,
+          group: "",
+        }
+        self.menu = Some(Menu::{ qualities: [one], sounds: [], names: [] })
+        self.change = Some(
+          Change::{ quality: 0, sound: None, main: Some(Load::{ url, list: Some(list) }), side: None },
+        )
+      } else if let Some(c) = self.change {
+        let put = fn(load : Option[Load]) -> Option[Load] {
+          match load {
+            Some(l) => if l.url == item.place.url { Some(Load::{ ..l, list: Some(list) }) } else { load }
+            None => None
+          }
+        }
+        self.change = Some(Change::{ ..c, main: put(c.main), side: put(c.side) })
+      }
+      self.apply()
+      self.prune()
+    }
+  }
+}
+
+/// Everything starts anew at `at_us`. The readers of before end.
+fn State::go_to(self : State, at_us : Int64) -> Unit {
+  self.target_us = at_us
+  self.epoch = self.epoch + 1L
+  for n in 0..<2 {
+    let lane = self.lane(n)
+    for r in lane.runs {
+      let _ = r.parts.close()
+    }
+    self.set_lane(
+      n,
+      Lane::{
+        ..no_lane(),
+        url: lane.url,
+        full: lane.full,
+        list: lane.full,
+        next: segment_at(lane.full, at_us),
+        broken: lane.broken,
+      },
+    )
+  }
+  self.prune()
+}
+
+/// What a segment that is next needs, once it is all there.
+val struct Work {
+  segment : Segment
+  data : ImmBytes
+  key : Option[ImmBytes]
+  init : Option[ImmBytes]
+  init_key : Option[ImmBytes]
+  /// None when the reader of before can go on.
+  is_new : Bool
+  epoch : Int64
+}
+
+fn State::data_of(self : State, item : Item) -> Option[ImmBytes] {
+  match self.found(item) {
+    Some(Data(b)) => Some(b)
+    _ => None
+  }
+}
+
+fn State::end_run(self : State, n : Int) -> Unit {
+  let lane = self.lane(n)
+  if let Some(r) = lane.open {
+    let _ = r.parts.end()
+  }
+  self.set_lane(n, Lane::{ ..lane, open: None, last: None })
+}
+
+/// Goes past segments that are not played, and takes the next one that is, when all of it is there.
+fn State::take_work(self : State, n : Int) -> Option[Work] {
+  while true {
+    let lane = self.lane(n)
+    if lane.busy || lane.broken is Some(_) || self.closed || self.failed is Some(_) {
+      return None
+    }
+    if lane.next >= lane.list.length() {
+      if self.change is None {
+        self.end_run(n)
+      }
+      return None
+    }
+    let s = lane.list[lane.next]
+    let mut leave = s.gap
+    let mut missing = false
+    for item in needs_of(n, s) {
+      match self.found(item) {
+        Some(Data(_)) => ()
+        Some(Left) => leave = true
+        Some(Bad(e)) => {
+          self.end_run(n)
+          self.set_lane(n, Lane::{ ..self.lane(n), broken: Some(e) })
+          return None
+        }
+        None => missing = true
+      }
+    }
+    if leave {
+      self.end_run(n)
+      self.pass(n)
+      if self.skipped.length() < MOST_SKIPPED {
+        self.skipped = plus(
+          self.skipped,
+          Skipped::{ at_us: s.start_us, duration_us: s.duration_us, is_sound: n == 1 },
+        )
+      }
+      continue
+    }
+    if missing {
+      return None
+    }
+    let goes_on = match (lane.open, lane.last) {
+      (Some(_), Some(b)) =>
+      b.stretch == s.stretch && b.init == s.init && b.quality == s.quality && b.sound == s.sound
+      _ => false
+    }
+    if !goes_on {
+      self.end_run(n)
+    }
+    self.set_lane(n, Lane::{ ..self.lane(n), busy: true })
+    let key_of = fn(l : Option[Lock]) -> Option[ImmBytes] {
+      match l {
+        Some(l) => self.data_of(shared_item(AskKind::Key, l.key))
+        None => None
+      }
+    }
+    let (init, init_key) = match s.init {
+      Some(i) => (self.data_of(shared_item(AskKind::Init, i.place)), key_of(i.lock))
+      None => (None, None)
+    }
+    return Some(
+      Work::{
+        segment: s,
+        data: self.data_of(segment_item(n, s)).unwrap_or(Bytes::new(0).to_imm()),
+        key: key_of(s.lock),
+        init,
+        init_key,
+        is_new: !goes_on,
+        epoch: self.epoch,
+      },
+    )
+  }
+  None
+}
+
+/// The same, and whether anything changed that a reader may wait for.
+fn State::step(self : State, n : Int) -> (Option[Work], Bool) {
+  let a = self.lane(n)
+  let work = self.take_work(n)
+  let b = self.lane(n)
+  (work, a.next != b.next || (a.broken is None && b.broken is Some(_)) || (a.open is Some(_) && b.open is None))
+}
+
+/// Behind the next segment.
+fn State::pass(self : State, n : Int) -> Unit {
+  let lane = self.lane(n)
+  let item = segment_item(n, lane.list[lane.next])
+  self.have = only(self.have, fn(h) { h.item != item })
+  self.set_lane(n, Lane::{ ..lane, next: lane.next + 1 })
+}
+
+fn unlock(data : ImmBytes, lock : Option[Lock], key : Option[ImmBytes]) -> Result[Bytes, StreamError] {
+  match (lock, key) {
+    (Some(l), Some(k)) => decrypt(data.to_bytes(), k, l.iv)
+    _ => Ok(data.to_bytes())
+  }
+}
+
+/// What a segment gives to a reader: what goes in front of it, itself, and how it looks.
+struct Piece {
+  init : Option[Bytes]
+  data : Bytes
+  look : Sniffed
+}
+
+/// Without the lock: decrypting takes its time.
+fn Work::open(self : Work) -> Result[Piece, StreamError] {
+  let data = unlock(self.data, self.segment.lock, self.key)?
+  let init = match (self.segment.init, self.init) {
+    (Some(i), Some(b)) => Some(unlock(b, i.lock, self.init_key)?)
+    _ => None
+  }
+  let seen = match init {
+    Some(b) => match sniff(b) {
+      Some(l) if l.format == "mov" => Some(l)
+      _ => sniff(data)
+    }
+    None => sniff(data)
+  }
+  match seen {
+    Some(look) => Ok(Piece::{ init: if look.format == "mov" { init } else { None }, data, look })
+    None => Err(StreamError::Unsupported("segments of a format that is not known"))
+  }
+}
+
+/// Hands the opened segment to its reader. False when it was not wanted any more.
+fn State::finish_work(self : State, n : Int, w : Work, piece : Result[Piece, StreamError], bell : ffmpeg::Bell) -> Bool {
+  if w.epoch != self.epoch || self.closed {
+    return false
+  }
+  let lane = self.lane(n)
+  self.set_lane(n, Lane::{ ..lane, busy: false })
+  let mut wanted = false
+  if lane.next < lane.list.length() {
+    let s = lane.list[lane.next]
+    wanted = segment_item(n, s) == segment_item(n, w.segment) && s.quality == w.segment.quality
+  }
+  if !wanted { // another choice was made meanwhile, and this lane ends before the segment
+    return true
+  }
+  let done = match piece {
+    Ok(p) => self.hand_over(n, w, p, bell)
+    Err(e) => Err(e)
+  }
+  match done {
+    Ok(_) => {
+      self.pass(n)
+      self.set_lane(n, Lane::{ ..self.lane(n), last: Some(w.segment) })
+    }
+    Err(e) => {
+      self.end_run(n)
+      self.set_lane(n, Lane::{ ..self.lane(n), broken: Some(e) })
+    }
+  }
+  true
+}
+
+fn State::hand_over(self : State, n : Int, w : Work, p : Piece, bell : ffmpeg::Bell) -> Result[Unit, StreamError] {
+  let lane = self.lane(n)
+  let run = match lane.open {
+    Some(r) => r
+    None => {
+      let parts = of_ffmpeg(ffmpeg::Parts::new(bell, p.look.format, timeout_ms=self.limits.timeout_ms))?
+      self.last_id = self.last_id + 1L
+      let run = Run::{
+        id: self.last_id,
+        parts,
+        first: w.segment,
+        clock_us: p.look.clock_us,
+        format: p.look.format,
+      }
+      self.set_lane(n, Lane::{ ..lane, open: Some(run), runs: plus(lane.runs, run) })
+      run
+    }
+  }
+  if w.is_new {
+    if let Some(b) = p.init {
+      let _ = of_ffmpeg(run.parts.give(b))?
+    }
+  }
+  let _ = of_ffmpeg(run.parts.give(if p.look.from == 0 { p.data } else { p.data.slice(p.look.from, p.data.length()) }))?
+  Ok(())
+}
+
+fn of_ffmpeg[T](r : Result[T, ffmpeg::FfmpegError]) -> Result[T, StreamError] {
+  match r {
+    Ok(v) => Ok(v)
+    Err(e) => Err(StreamError::Media(e))
+  }
+}

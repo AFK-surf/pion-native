@@ -3212,6 +3212,205 @@ static void test_feed(void) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Parts
+// ---------------------------------------------------------------------------------------------
+
+typedef struct giver {
+    int64_t bell, parts;
+    const uint8_t *data;
+    int64_t len, piece;
+    int most; // pieces that may wait at once
+    int then; // after the last one: 0 `parts_end`, 1 `parts_fail`, 2 nothing
+} giver_t;
+
+static void *give_parts(void *arg) {
+    giver_t *g = arg;
+    int64_t waiting[2], heard = 0;
+    for (int64_t from = 0; from < g->len; from += g->piece) {
+        for (;;) {
+            int64_t rings = pion_ffmpeg_bell_wait(g->bell, -1, 0);
+            CHECK(rings >= heard);
+            EQ(pion_ffmpeg_parts_waiting(g->parts, waiting), 0);
+            CHECK(waiting[0] <= g->most && waiting[1] <= g->piece * g->most && (waiting[0] == 0) == (waiting[1] == 0));
+            if (waiting[0] < g->most) {
+                break;
+            }
+            heard = pion_ffmpeg_bell_wait(g->bell, rings, 60000);
+            CHECK(heard > rings);
+        }
+        int64_t n = g->len - from < g->piece ? g->len - from : g->piece;
+        int32_t rc = pion_ffmpeg_parts_give(g->parts, g->data + from, n);
+        if (rc == 0) {
+            return NULL;
+        }
+        EQ(rc, 1);
+    }
+    EQ(g->then == 0 ? pion_ffmpeg_parts_end(g->parts) : g->then == 1 ? pion_ffmpeg_parts_fail(g->parts) : 0, 0);
+    return NULL;
+}
+
+static int64_t parts_of(giver_t *g, const char *format, int32_t timeout_ms, pthread_t *t) {
+    g->bell = pion_ffmpeg_bell_new();
+    CHECK(g->bell > 0);
+    g->parts = pion_ffmpeg_parts_new(g->bell, format, (int64_t)strlen(format), timeout_ms);
+    CHECK(g->parts > 0 && pthread_create(t, NULL, give_parts, g) == 0);
+    return g->parts;
+}
+
+static void parts_gone(giver_t *g, pthread_t t) {
+    pthread_join(t, NULL);
+    EQ(pion_ffmpeg_parts_close(g->parts), 0);
+    EQ(pion_ffmpeg_parts_close(g->parts), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_bell_close(g->bell), 0);
+    EQ(pion_ffmpeg_bell_wait(g->bell, 0, -1), PION_FFMPEG_E_BAD_HANDLE);
+}
+
+static void *close_parts(void *arg) {
+    sleep_ms(20);
+    EQ(pion_ffmpeg_parts_close(*(int64_t *)arg), 0);
+    return NULL;
+}
+
+static void *close_bell(void *arg) {
+    sleep_ms(20);
+    EQ(pion_ffmpeg_bell_ring(*(int64_t *)arg), 0);
+    sleep_ms(20);
+    EQ(pion_ffmpeg_bell_close(*(int64_t *)arg), 0);
+    return NULL;
+}
+
+static void *still_coming(void *arg) {
+    int64_t p = *(int64_t *)arg;
+    for (int i = 0; i < 12; i++) {
+        usleep(100000);
+        CHECK(pion_ffmpeg_parts_give(p, NULL, 0) == 1);
+    }
+    CHECK(pion_ffmpeg_parts_fail(p) == 0);
+    return NULL;
+}
+
+static void test_parts(void) {
+    char path[512];
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
+    int64_t info[15], clock = -1, other = -1;
+    uint8_t *out = NULL;
+    pthread_t t, u;
+    make(at(path, "frag.mp4"), NAMES("\0movflags=+frag_keyframe+empty_moov+default_base_moof\0mpeg4\0\0g=12\nqmax=4\0aac\0"), 4000000);
+
+    // The same as from memory, whatever the pieces; a seek leaves out what ends before it.
+    static const char *const files[] = {"c.ts", "frag.mp4"}, *const formats[] = {"mpegts", "mov"};
+    static const int64_t pieces[] = {977, 65536, 1 << 24};
+    for (int i = 0; i < 12; i++) {
+        giver_t g = {.piece = pieces[i % 3], .most = 1 + i % 2};
+        uint8_t *data = slurp(at(path, files[i / 6]), &g.len);
+        g.data = data;
+        int64_t r = pion_ffmpeg_reader_open_bytes(data, g.len, cfg);
+        int64_t p = pion_ffmpeg_reader_open_parts(parts_of(&g, formats[i / 6], 60000, &t), cfg);
+        CHECK(r > 0);
+        if (p <= 0) {
+            EQ(p, 1);
+        }
+        EQ(pion_ffmpeg_reader_open_parts(g.parts, cfg), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_reader_clock(r, &clock), 0);
+        EQ(pion_ffmpeg_reader_clock(p, &other), 0);
+        EQ(other, clock);
+        if (i % 6 < 3) {
+            expect_same(r, p, 1000);
+        } else {
+            int64_t first[2] = {-1, -1}, n = 0;
+            EQ(pion_ffmpeg_reader_seek(p, 1000000), 0);
+            while ((n = pion_ffmpeg_reader_next(p, &out, info)) > 0) {
+                CHECK(info[1] + info[2] > 1000000);
+                int k = info[0] == PION_FFMPEG_KIND_AUDIO;
+                first[k] = first[k] < 0 ? info[1] : first[k];
+                pion_ffmpeg_free(out);
+            }
+            EQ(n, 0);
+            CHECK(first[0] >= 0 && first[0] <= 1000000 && first[1] >= 0 && first[1] <= 1000000);
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(pion_ffmpeg_reader_close(p), 0);
+        parts_gone(&g, t);
+        free(data);
+    }
+
+    // It fails, or nothing more comes, in the middle or before anything did; and it is closed while the reader waits.
+    static const int32_t why[] = {PION_FFMPEG_E_FEED_FAILED, PION_FFMPEG_E_FEED_TIMEOUT, PION_FFMPEG_E_BAD_HANDLE};
+    for (int i = 0; i < 5; i++) {
+        giver_t g = {.piece = 65536, .most = 2, .then = i % 3 == 0 ? 1 : 2};
+        uint8_t *data = slurp(at(path, "frag.mp4"), &g.len);
+        g.data = data;
+        g.len = i < 3 ? g.len / 2 : 0;
+        int64_t since = now_ms();
+        int64_t n = pion_ffmpeg_reader_open_parts(parts_of(&g, "mov", i % 3 == 1 ? 150 : 60000, &t), cfg);
+        if (i >= 3) {
+            EQ(n, why[i % 3]);
+        } else {
+            int64_t r = n;
+            CHECK(r > 0);
+            if (i == 2) {
+                CHECK(pthread_create(&u, NULL, close_reader, &r) == 0);
+            }
+            while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+                pion_ffmpeg_free(out);
+            }
+            EQ(n, why[i]);
+            EQ(pion_ffmpeg_reader_next(r, &out, info), n);
+            EQ(pion_ffmpeg_reader_seek(r, 0), n);
+            if (i == 2) {
+                pthread_join(u, NULL);
+            } else {
+                EQ(pion_ffmpeg_reader_close(r), 0);
+            }
+        }
+        CHECK(now_ms() - since < 30000);
+        parts_gone(&g, t);
+        free(data);
+    }
+
+    int64_t bell = pion_ffmpeg_bell_new();
+    int64_t waits = pion_ffmpeg_parts_new(bell, "mov", 3, 60000);
+    CHECK(bell > 0 && waits > 0 && pthread_create(&t, NULL, close_parts, &waits) == 0);
+    EQ(pion_ffmpeg_reader_open_parts(waits, cfg), PION_FFMPEG_E_FEED_CLOSED);
+    pthread_join(t, NULL);
+    waits = pion_ffmpeg_parts_new(bell, "mov", 3, 800); // less than it takes until the end comes
+    CHECK(waits > 0 && pthread_create(&t, NULL, still_coming, &waits) == 0);
+    EQ(pion_ffmpeg_reader_open_parts(waits, cfg), PION_FFMPEG_E_FEED_FAILED);
+    pthread_join(t, NULL);
+    EQ(pion_ffmpeg_parts_close(waits), 0);
+    EQ(pion_ffmpeg_bell_close(bell), 0);
+    bell = pion_ffmpeg_bell_new();
+    CHECK(bell > 0);
+    EQ(pion_ffmpeg_bell_wait(bell, 0, 5), 0);
+    EQ(pion_ffmpeg_bell_wait(bell, 7, 60000), 0);
+    CHECK(pthread_create(&t, NULL, close_bell, &bell) == 0);
+    EQ(pion_ffmpeg_bell_wait(bell, 0, -1), 1);
+    EQ(pion_ffmpeg_bell_wait(bell, 1, -1), PION_FFMPEG_E_BAD_HANDLE);
+    pthread_join(t, NULL);
+    EQ(pion_ffmpeg_parts_new(bell, "mpegts", 6, 1000), PION_FFMPEG_E_BAD_HANDLE);
+    bell = pion_ffmpeg_bell_new();
+    static const char *const refused[] = {"hls", "matroska", "", "mpegts,mov", "concat"};
+    for (int i = 0; i < 5; i++) {
+        EQ(pion_ffmpeg_parts_new(bell, refused[i], (int64_t)strlen(refused[i]), 1000), PION_FFMPEG_E_BAD_ARG);
+    }
+    EQ(pion_ffmpeg_parts_new(bell, "mpegts", 6, 0), PION_FFMPEG_E_BAD_ARG);
+    int64_t p = pion_ffmpeg_parts_new(bell, "mpegts", 6, 1000);
+    CHECK(p > 0);
+    EQ(pion_ffmpeg_bell_close(bell), 0); // the parts keep what they need of it
+    EQ(pion_ffmpeg_parts_give(p, NULL, 1), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_parts_give(p, NULL, 0), 1);
+    EQ(pion_ffmpeg_parts_give(p, (const uint8_t *)"x", 1), 1);
+    EQ(pion_ffmpeg_parts_end(p), 0);
+    EQ(pion_ffmpeg_parts_end(p), 0);
+    EQ(pion_ffmpeg_parts_give(p, (const uint8_t *)"x", 1), PION_FFMPEG_E_BAD_ARG);
+    CHECK(pion_ffmpeg_reader_open_parts(p, cfg) < 0);
+    EQ(pion_ffmpeg_reader_open_parts(p, cfg), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_feed_close(p), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_parts_close(p), 0);
+    unlink(at(path, "frag.mp4"));
+}
+
+// ---------------------------------------------------------------------------------------------
 // Remuxer
 // ---------------------------------------------------------------------------------------------
 
@@ -6702,6 +6901,7 @@ int main(void) {
     test_far_times();
     test_race();
     test_feed();
+    test_parts();
     test_images();
     test_gif();
     test_variable_rate();

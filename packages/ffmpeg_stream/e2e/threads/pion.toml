@@ -1,0 +1,7 @@
+[package]
+name = "ffmpeg_stream_e2e_threads"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg_stream = { path = "../.." }
+ffmpeg = { path = "../../../ffmpeg" }

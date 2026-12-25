@@ -13,6 +13,7 @@
 #include <libavutil/avstring.h>
 #include <libavutil/crc.h>
 #include <libavutil/display.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 
 #include <dirent.h>
@@ -140,7 +141,7 @@ static void test_lossless(void) {
     make(at(path, "a.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
     int64_t r = reader(path, 1, 1);
     CHECK(r > 0);
-    int64_t info[14];
+    int64_t info[15];
     char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
     EQ(pion_ffmpeg_reader_info(r, info, codec), 2);
     CHECK(strstr(codec, "matroska") != NULL);
@@ -272,7 +273,7 @@ static uint8_t *third(const char *path, int upright, int width, int64_t *info, i
 // Pictures come as they are stored, and with `upright` as they are shown: by all eight ways to lay one down.
 static void test_upright(void) {
     char from[512], path[512];
-    int64_t info[9], stream[14];
+    int64_t info[9], stream[15];
     static uint8_t want[W * H * 4];
     paint(want, 2);
     make(at(from, "flat.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
@@ -358,6 +359,164 @@ static void test_upright(void) {
 
 static int near(int a, int b, int by) { return abs(a - b) <= by; }
 
+// Fields of one colour, `n` of them side by side, as HDR: 10 bits of `format`, whose planes hold `px`. `cll` and
+// `mastering` are its peak in the container, 0 = not told.
+#define FIELD 16
+static void make_hdr(const char *path, enum AVPixelFormat format, enum AVColorSpace matrix,
+                     enum AVColorPrimaries primaries, enum AVColorTransferCharacteristic transfer, int cll,
+                     int mastering, const int (*px)[3], int n) {
+    const AVCodec *codec = avcodec_find_encoder_by_name("ffv1");
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    AVFormatContext *out = NULL;
+    AVFrame *f = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(c != NULL && f != NULL && pkt != NULL && avformat_alloc_output_context2(&out, NULL, "matroska", path) >= 0);
+    c->width = f->width = n * FIELD;
+    c->height = f->height = FIELD;
+    c->pix_fmt = f->format = format;
+    c->colorspace = f->colorspace = matrix;
+    c->color_primaries = f->color_primaries = primaries;
+    c->color_trc = f->color_trc = transfer;
+    c->color_range = f->color_range = format == AV_PIX_FMT_GBRP10 ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    c->time_base = (AVRational){1, FPS};
+    c->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+    EQ(avcodec_open2(c, codec, NULL), 0);
+    EQ(av_frame_get_buffer(f, 0), 0);
+    for (int k = 0; k < 3; k++) {
+        for (int y = 0; y < FIELD; y++) {
+            uint16_t *row = (uint16_t *)(void *)(f->data[k] + y * f->linesize[k]);
+            for (int x = 0; x < n * FIELD; x++) {
+                row[x] = (uint16_t)px[x / FIELD][k];
+            }
+        }
+    }
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL && avcodec_parameters_from_context(st->codecpar, c) >= 0);
+    st->time_base = c->time_base;
+    size_t size = 0;
+    AVContentLightMetadata *light = av_content_light_metadata_alloc(&size);
+    AVMasteringDisplayMetadata display = {.has_luminance = 1, .min_luminance = {1, 100}, .max_luminance = {mastering, 1}};
+    CHECK(light != NULL && size == sizeof(*light));
+    light->MaxCLL = light->MaxFALL = (unsigned)cll; // Matroska's demuxer wants both
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 31, 0)
+#define TELL(type, from)                                                                                               \
+    memcpy(av_packet_side_data_new(&st->codecpar->coded_side_data, &st->codecpar->nb_coded_side_data, type,            \
+                                   sizeof(*(from)), 0)                                                                 \
+               ->data,                                                                                                 \
+           from, sizeof(*(from)))
+#else
+#define TELL(type, from) memcpy(av_stream_new_side_data(st, type, sizeof(*(from))), from, sizeof(*(from)))
+#endif
+    if (cll != 0) {
+        TELL(AV_PKT_DATA_CONTENT_LIGHT_LEVEL, light);
+    }
+    if (mastering != 0) {
+        TELL(AV_PKT_DATA_MASTERING_DISPLAY_METADATA, &display);
+    }
+    av_free(light);
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    for (int i = 0; i < 3; i++) {
+        f->pts = i;
+        EQ(avcodec_send_frame(c, f), 0);
+        EQ(avcodec_receive_packet(c, pkt), 0);
+        av_packet_rescale_ts(pkt, c->time_base, st->time_base);
+        CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avcodec_free_context(&c);
+    av_frame_free(&f);
+    av_packet_free(&pkt);
+}
+
+// The first picture of `path`; its fields go to `got`.
+static void read_hdr(const char *path, int sdr, int (*got)[3], int n) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1, 0, 0, sdr}, info[15];
+    char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
+    int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(r > 0);
+    EQ(pion_ffmpeg_reader_stream(r, 0, info, codec, pix), 0);
+    EQ(info[14], 1);
+    uint8_t *data = NULL;
+    EQ(pion_ffmpeg_reader_next(r, &data, info), (int64_t)n * FIELD * FIELD * 4);
+    for (int i = 0; i < n; i++) {
+        const uint8_t *p = data + ((FIELD / 2 * n + i) * FIELD + FIELD / 2) * 4;
+        for (int k = 0; k < 3; k++) {
+            got[i][k] = p[k];
+        }
+        EQ(p[3], 255);
+    }
+    pion_ffmpeg_free(data);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
+static void test_hdr(void) {
+    char path[512];
+    at(path, "hdr.mkv");
+    // Fields and what they become, worked out apart from the code: BT.2100, the curve of BT.2390, BT.709 in sRGB.
+    enum { MOST = 15 };
+    static const struct {
+        enum AVColorTransferCharacteristic transfer;
+        enum AVColorPrimaries primaries;
+        int cll, mastering, n, px[MOST][3], want[MOST][3];
+    } CASES[] = {
+        // Greys of 0, 1, 10, 50, 100, 203, 400 and 1000 cd/m2, then colours: the last ones are none of BT.709.
+        {AVCOL_TRC_SMPTE2084, AVCOL_PRI_BT2020, 0, 0, 15,
+         {{0, 0, 0}, {153, 153, 153}, {307, 307, 307}, {450, 450, 450}, {520, 520, 520}, {594, 594, 594}, {668, 668, 668},
+          {769, 769, 769}, {592, 429, 429}, {429, 592, 429}, {429, 429, 592}, {592, 0, 0}, {0, 592, 0}, {0, 0, 769},
+          {769, 729, 636}},
+         {{0, 0, 0}, {15, 15, 15}, {63, 63, 63}, {136, 136, 136}, {186, 186, 186}, {229, 229, 229}, {250, 250, 250},
+          {255, 255, 255}, {255, 101, 118}, {0, 229, 130}, {94, 108, 237}, {248, 0, 67}, {0, 220, 124}, {0, 47, 193},
+          {255, 219, 186}}},
+        // The peak: of the display it was made on, or better of the pictures; below SDR's white there is nothing to do.
+        {AVCOL_TRC_SMPTE2084, AVCOL_PRI_BT2020, 0, 4000, 4, {{450, 450, 450}, {594, 594, 594}, {769, 769, 769}, {923, 923, 923}},
+         {{135, 135, 135}, {208, 208, 208}, {250, 250, 250}, {255, 255, 255}}},
+        {AVCOL_TRC_SMPTE2084, AVCOL_PRI_BT2020, 150, 4000, 4, {{450, 450, 450}, {520, 520, 520}, {562, 562, 562}, {668, 668, 668}},
+         {{136, 136, 136}, {186, 186, 186}, {223, 223, 223}, {255, 255, 255}}},
+        {AVCOL_TRC_SMPTE2084, AVCOL_PRI_SMPTE432, 0, 0, 3, {{520, 365, 365}, {520, 0, 0}, {497, 497, 497}},
+         {{200, 80, 85}, {192, 0, 24}, {168, 168, 168}}},
+        {AVCOL_TRC_SMPTE2084, AVCOL_PRI_BT709, 0, 0, 2, {{520, 365, 365}, {520, 0, 0}}, {{186, 88, 88}, {186, 0, 0}}},
+        // Phones: 75 % is white, whatever peak is told.
+        {AVCOL_TRC_ARIB_STD_B67, AVCOL_PRI_BT2020, 400, 400, 11,
+         {{0, 0, 0}, {102, 102, 102}, {256, 256, 256}, {512, 512, 512}, {767, 767, 767}, {921, 921, 921},
+          {1023, 1023, 1023}, {710, 396, 396}, {396, 710, 396}, {0, 0, 892}, {1023, 849, 557}},
+         {{0, 0, 0}, {16, 16, 16}, {62, 62, 62}, {137, 137, 137}, {229, 229, 229}, {253, 253, 253}, {255, 255, 255},
+          {240, 85, 104}, {0, 211, 119}, {0, 43, 180}, {255, 175, 145}}}};
+    int got[MOST][3];
+    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
+        int n = CASES[i].n, gbr[MOST][3];
+        for (int k = 0; k < n * 3; k++) {
+            gbr[k / 3][k % 3] = CASES[i].px[k / 3][(k % 3 + 1) % 3];
+        }
+        make_hdr(path, AV_PIX_FMT_GBRP10, AVCOL_SPC_RGB, CASES[i].primaries, CASES[i].transfer, CASES[i].cll,
+                 CASES[i].mastering, gbr, n);
+        read_hdr(path, 1, got, n);
+        for (int k = 0; k < n * 3; k++) {
+            if (!near(got[k / 3][k % 3], CASES[i].want[k / 3][k % 3], 2)) {
+                fprintf(stderr, "case %d, field %d, colour %d: ", (int)i, k / 3, k % 3);
+                EQ(got[k / 3][k % 3], CASES[i].want[k / 3][k % 3]);
+            }
+        }
+        read_hdr(path, 0, got, n); // as it is
+        for (int k = 0; k < n * 3; k++) {
+            CHECK(near(got[k / 3][k % 3], CASES[i].px[k / 3][k % 3] / 4, 1));
+        }
+    }
+    // As video is stored; without a matrix, or with one that video cannot have, it is that of BT.2020, however few lines
+    // there are.
+    static const enum AVColorSpace TOLD[] = {AVCOL_SPC_BT2020_NCL, AVCOL_SPC_UNSPECIFIED, AVCOL_SPC_RGB, AVCOL_SPC_RESERVED};
+    for (int k = 0; k < 4; k++) {
+        const int yuv[2][3] = {{573, 512, 512}, {468, 492, 584}};
+        make_hdr(path, AV_PIX_FMT_YUV444P10, TOLD[k], AVCOL_PRI_BT2020,
+                 AVCOL_TRC_SMPTE2084, 0, 0, yuv, 2);
+        read_hdr(path, 1, got, 2);
+        CHECK(got[0][0] == 229 && got[0][1] == 229 && got[0][2] == 229); // 228 with the white of swscale
+        CHECK(near(got[1][0], 255, 3) && near(got[1][1], 101, 3) && near(got[1][2], 118, 3));
+    }
+    unlink(path);
+}
+
 // An encoder that not every machine has: skipped where it cannot be opened.
 static void test_encoder(const char *encoder, const char *format) {
     enum { DW = 320, DH = 240 };
@@ -386,7 +545,7 @@ static void test_encoder(const char *encoder, const char *format) {
     int64_t r = reader(path, 1, 0);
     CHECK(r > 0);
     int n = 0;
-    int64_t info[14], got = 0;
+    int64_t info[15], got = 0;
     uint8_t *out = NULL;
     for (; (got = pion_ffmpeg_reader_next(r, &out, info)) > 0; n++) {
         EQ(got, sizeof(rgba));
@@ -457,7 +616,7 @@ static int picture(int64_t r, int64_t *info, int *grey, uint8_t red[4]) {
 
 static void test_lossy(void) {
     char path[512];
-    int64_t info[14];
+    int64_t info[15];
     int grey = 0;
     uint8_t red[4];
     make(at(path, "b.mp4"), NAMES("\0\0mpeg4\0\0g=12\nqmax=4\0aac\0"), 4000000);
@@ -518,7 +677,7 @@ static void test_lossy(void) {
 // MPEG-TS has no index, and B-frames come out of order: still the very picture, for every one.
 static void test_no_index(void) {
     char path[512];
-    int64_t info[14];
+    int64_t info[15];
     int grey = 0;
     uint8_t red[4];
     make(at(path, "c.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\nbf=2\nqmax=4\0mp2\0"), 4000000);
@@ -588,7 +747,7 @@ static void test_damaged(void) {
 
 static void test_refusals(void) {
     char path[512], other[1200];
-    int64_t info[14];
+    int64_t info[15];
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
     CHECK(reader("/nonexistent/x.mp4", 1, 1) == -2); // ENOENT
     // A path, never a URL: no such file, or on Windows no valid name.
@@ -670,7 +829,7 @@ static void test_times(void) {
     EQ(pion_ffmpeg_writer_finish(w), 0);
     EQ(pion_ffmpeg_writer_close(w), 0);
     int64_t r = reader(path, 1, 1);
-    int64_t info[14];
+    int64_t info[15];
     int grey = 0;
     uint8_t red[4];
     for (int i = 0; i < 4; i++) {
@@ -804,7 +963,7 @@ static void test_transcode(void) {
     if (w <= 0) {
         EQ(w, 1);
     }
-    int64_t info[14], got = 0;
+    int64_t info[15], got = 0;
     uint8_t *out = NULL;
     int sent = 0, ended = 0;
     for (;;) {
@@ -1770,7 +1929,7 @@ static void test_copy_whole(void) {
 // Cuts `from` (FRAMES pictures from `first` on, a keyframe every 12) and compares with what is there.
 static void cut(const char *from, const char *to, int start, int end) {
     char path[512];
-    int64_t actual = -1, info[14];
+    int64_t actual = -1, info[15];
     media_t *m = load(from);
     int64_t origin = m->f->start_time, first = INT64_MAX;
     for (int i = 0; i < count(m, 0); i++) {
@@ -2020,7 +2179,7 @@ static const char *tag(const AVDictionary *d, const char *key) {
 
 static void test_carried(void) {
     char v[512], full[512], out[512];
-    int64_t actual = 0, info[14];
+    int64_t actual = 0, info[15];
     char codec[PION_FFMPEG_NAME_CAP], pix[PION_FFMPEG_NAME_CAP];
     dress(at(v, "v.mp4"), at(full, "full.mp4"), "mp4", DRESSED | SECOND_AUDIO | COVER | TURNED | TAGGED, 0);
     for (int k = 0; k < 2; k++) {
@@ -2300,7 +2459,7 @@ static int64_t offset_of(const uint8_t *data, int64_t len, const char *box) {
 // A beginning between two keyframes, hidden by an edit list; and the index in front.
 static void test_hidden(void) {
     char v[512], out[512];
-    int64_t actual = 0, info[14], len = 0;
+    int64_t actual = 0, info[15], len = 0;
     at(v, "v.mp4");
     media_t *m = load(v);
     static const int64_t asked[] = {700000, 680000, 480000, 960001, 20000};
@@ -3847,7 +4006,7 @@ static void test_tracks(void) {
     free(data);
 
     // Streams that are not there, not of the kind, or listed twice.
-    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 2] = {0, 1, 0, 0, 0, 0, 1, 0, 1, 4, 0};
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS + 2] = {0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 4, 0};
 #define OPEN() pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg)
     EQ(OPEN(), PION_FFMPEG_E_NO_STREAM);
     cfg[PION_FFMPEG_RCFG_CELLS] = 0; // the pictures
@@ -4757,6 +4916,7 @@ int main(void) {
     pion_ffmpeg_set_log_level(-8);
     test_lossless();
     test_upright();
+    test_hdr();
     test_lossy();
     test_no_index();
     test_damaged();

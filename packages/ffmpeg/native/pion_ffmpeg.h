@@ -87,7 +87,8 @@ void pion_ffmpeg_free(void *p);
 #define PION_FFMPEG_RCFG_THREADS  6 // decoder threads; 0 = automatic
 #define PION_FFMPEG_RCFG_UPRIGHT  7 // pictures as they are shown: turned, mirrored, with square pixels
 #define PION_FFMPEG_RCFG_TRACKS   8 // how many audio streams are listed: their indexes follow the cells
-#define PION_FFMPEG_RCFG_CELLS    9
+#define PION_FFMPEG_RCFG_TO_SDR   9 // pictures of HDR (PQ, HLG) as those of SDR
+#define PION_FFMPEG_RCFG_CELLS    10
 
 // Opens a file (only FFmpeg's `file` protocol, also for whatever the file refers to), or a copy of
 // `data` (no protocol at all). Returns a handle or a negative status.
@@ -99,9 +100,9 @@ int32_t pion_ffmpeg_reader_close(int64_t h);
 // (first) audio stream or -1. `format` takes NAME_CAP bytes. Returns the number of streams.
 int32_t pion_ffmpeg_reader_info(int64_t h, int64_t *info, char *format);
 
-// info[14]: kind, width, height, frame rate num / den, sample aspect ratio num / den (0 = unknown),
+// info[15]: kind, width, height, frame rate num / den, sample aspect ratio num / den (0 = unknown),
 // clockwise rotation in degrees to show the picture upright (0..359), sample rate, channels,
-// duration (us) or UNKNOWN, bit rate, attached picture (0 / 1), default (0 / 1).
+// duration (us) or UNKNOWN, bit rate, attached picture (0 / 1), default (0 / 1), HDR (0 / 1).
 // `codec` and `pixel_format` take NAME_CAP bytes each.
 int32_t pion_ffmpeg_reader_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format);
 

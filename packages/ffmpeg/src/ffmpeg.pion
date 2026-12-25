@@ -272,6 +272,15 @@ pub fn set_log_level(level : LogLevel) -> Unit {
 // Reader
 // ---------------------------------------------------------------------------------------------
 
+/// What becomes of HDR pictures (PQ and HLG: those of phones, films, game consoles).
+#derive(Eq)
+pub enum Hdr {
+  /// The colours as they are stored. Shown as SDR they look grey and pale.
+  Keep
+  /// SDR (BT.709, for sRGB screens): what is dark stays as bright as it was, highlights are squeezed in below white.
+  ToSdr
+}
+
 /// What a reader decodes, and into what.
 pub val struct ReadOptions {
   /// Decode pictures: of `video_stream`, or else of the best video stream.
@@ -295,9 +304,11 @@ pub val struct ReadOptions {
   /// with square pixels. `width`, `height` and `Reader::info` are then about these: `rotation` is 0. Off, so
   /// that programs which turn pictures by `StreamInfo.rotation` do not turn them twice.
   pub upright : Bool
+  /// What to make of HDR. Other pictures are the same either way.
+  pub hdr : Hdr
 }
 
-/// Both streams, pictures and samples as the source has them.
+/// Both streams, pictures and samples as the source has them, but HDR as SDR.
 pub fn read_options() -> ReadOptions {
   ReadOptions::{
     video: true,
@@ -310,6 +321,7 @@ pub fn read_options() -> ReadOptions {
     channels: 0,
     threads: 0,
     upright: false,
+    hdr: Hdr::ToSdr,
   }
 }
 
@@ -333,6 +345,8 @@ pub val struct StreamInfo {
   pub width : Int
   pub height : Int
   pub pixel_format : String
+  /// The source is HDR (PQ or HLG), whatever `ReadOptions.hdr` makes of it.
+  pub hdr : Bool
   /// Frames per second as a fraction.
   pub fps_num : Int
   pub fps_den : Int
@@ -470,6 +484,7 @@ fn read_cells(o : ReadOptions) -> Result[Ptr, FfmpegError] {
     o.threads.to_int64(),
     flag(o.upright),
     o.audio_streams.length().to_int64(),
+    flag(o.hdr == Hdr::ToSdr),
   ]
   for i in o.audio_streams {
     values.push(i.to_int64())
@@ -563,9 +578,9 @@ fn Reader::tags(self : Reader, index : Int) -> Result[ImmArray[(String, String)]
 
 fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError] {
   let tags = self.tags(index)?
-  let info = unsafe { ptr_alloc(112L + 2L * NAME_CAP) }
-  let codec = unsafe { ptr_offset(info, 112L) }
-  let pixel_format = unsafe { ptr_offset(info, 112L + NAME_CAP) }
+  let info = unsafe { ptr_alloc(120L + 2L * NAME_CAP) }
+  let codec = unsafe { ptr_offset(info, 120L) }
+  let pixel_format = unsafe { ptr_offset(info, 120L + NAME_CAP) }
   let rc = unsafe { pion_ffmpeg_reader_stream(self.handle, index, info, codec, pixel_format) }
   let out = if rc < 0 {
     Err(error_from_status(rc))
@@ -586,6 +601,7 @@ fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError]
         width: at(1),
         height: at(2),
         pixel_format: unsafe { cstr_to_str(pixel_format) },
+        hdr: at(14) == 1,
         fps_num: at(3),
         fps_den: at(4),
         sar_num: at(5),
@@ -709,7 +725,7 @@ pub fn probe(path : String) -> Result[MediaInfo, FfmpegError] {
 }
 
 /// The picture shown at `pos_us`; with a size, scaled to it, and with `upright` turned as players show it (see
-/// `ReadOptions`): what a thumbnail of a phone's video needs. `None` past the end of the video. To take many from one file, keep a `Reader` and `seek`.
+/// `ReadOptions`): what a thumbnail of a phone's video needs. HDR comes as SDR. `None` past the end of the video. To take many from one file, keep a `Reader` and `seek`.
 pub fn picture_at(
   path : String,
   pos_us : Int64,

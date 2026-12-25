@@ -11,6 +11,9 @@
 #define PION_FFMPEG_SLOT_JOB 5u
 _Static_assert(PION_FFMPEG_SLOT_JOB > PION_FFMPEG_SLOT_REMUX, "a job needs a slot kind that the bridge does not use");
 
+// The engine gives this many numbers (READER_CELLS in web/src/ffmpeg.js) and leaves those it does not know at 0.
+_Static_assert(PION_FFMPEG_RCFG_CELLS <= 32, "web/src/ffmpeg.js gives a reader too few numbers");
+
 // How long the last picture stays that does not say so.
 #define LAST_US 33333
 

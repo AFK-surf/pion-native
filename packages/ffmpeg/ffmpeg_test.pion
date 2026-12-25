@@ -1275,6 +1275,32 @@ test "upright: a photo on its side, as stored and as shown" {
   clean(dir, ["photo.mjpeg"])
 }
 
+test "hdr: as SDR by default, or as it is stored" {
+  let dir = tmp_dir()
+  let path = dir + "/hdr.mkv"
+  let made = [("color_trc", "smpte2084"), ("color_primaries", "bt2020")]
+  let video = VideoConfig::{ ..video_config(W, H, 25), encoder: "ffv1", pixel_format: "bgr0", options: made }
+  let w = ok_or_panic(Writer::create(path, Some(video), None), "create")
+  ok_or_panic(w.write_video(picture(W, H, fn(_ : Int, _ : Int) -> (Int, Int, Int, Int) { (148, 148, 148, 255) })), "write") // 203 cd/m2: SDR's white
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  for hdr in [Hdr::Keep, Hdr::ToSdr] {
+    let r = ok_or_panic(Reader::open(path, ReadOptions::{ ..read_options(), hdr }), "open")
+    expect(ok_or_panic(r.info(), "info").streams[0].hdr, "the source is HDR")
+    match ok_or_panic(r.read_frame(), "read") {
+      Some(Video(f)) => {
+        let light = f.rgba[0].to_int()
+        expect(if hdr == Hdr::Keep { light == 148 } else { light > 225 && light < 233 }, "\{light}")
+      }
+      _ => panic("no picture")
+    }
+    ok_or_panic(r.close(), "close")
+  }
+  let light = some_picture(picture_at(path, 0L)).rgba[0].to_int()
+  expect(light > 225 && light < 233, "picture_at: \{light}")
+  clean(dir, ["hdr.mkv"])
+}
+
 test "tracks: one of each language is written, found by its tag and read alone or with the others" {
   let path = tmp_dir() + "/tracks.mp4"
   let track = fn(language : String) -> AudioConfig {

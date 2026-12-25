@@ -75,6 +75,7 @@ check_fmt() {
 
 check() {
   ok_json "$PIONC" check --json . &&
+    ok_json "$PIONC" check --json packages/aio/examples/echo &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke || return 1
   if with_ffmpeg; then
@@ -95,7 +96,7 @@ build_rest() {
   "$PIONC" run packages/win_ops/e2e/threads
 }
 
-# The runner has io_uring, so a run that leaves it out is a failure. Elsewhere only the fake exists, which has tests.
+# The Linux runner has io_uring, so a run that leaves it out is a failure.
 run_aio() { PION_AIO_REQUIRE_URING=1 "$PIONC" run packages/aio/e2e/threads; }
 
 flags() { # option: once for every package of UDP_PKGS
@@ -117,7 +118,7 @@ say "formatted and checked"
 # shellcheck disable=SC2046 # word-split package lists on purpose
 start test no_failed "$PIONC" test --json $(flags --exclude) .
 start build build_rest
-if [ "$(uname -s)" = Linux ]; then start aio run_aio; fi
+start aio run_aio
 if with_ffmpeg; then start ffmpeg no_failed "$PIONC" test --json packages/ffmpeg; fi
 finish
 say "tests and e2e without UDP or tight limits run, the others built"

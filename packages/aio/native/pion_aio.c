@@ -1,7 +1,7 @@
 /* See pion_aio.h, and "aio" in AGENTS.md for the rules this file keeps.
  *
  * Parts: handles | the Io, its tasks and groups | the fake | direct calls | the thread pool |
- * batches (common) | batches over epoll and threads | batches over io_uring | entry points.
+ * batches (common) | batches over epoll, kqueue and threads | batches over io_uring | entry points.
  * Windows' own part is pion_aio_iocp.h. */
 #define _GNU_SOURCE
 #include "pion_aio.h"
@@ -17,25 +17,25 @@
 #include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
-#include <netdb.h>
-#include <sys/socket.h>
-#endif
-#if defined(__linux__) || defined(_WIN32)
-#define REAL 1 /* elsewhere there is only the fake */
-#endif
-#ifdef __linux__
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <fcntl.h>
-#include <linux/io_uring.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#endif
+#ifdef __linux__
+#include <linux/io_uring.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#endif
+#ifdef __APPLE__
+#include "pion_aio_mac.h" /* the last one: it changes the error numbers */
 #endif
 
 #define CANCELED PION_AIO_E_CANCELED
@@ -58,9 +58,7 @@ static void cv_init(cv *c) { pthread_cond_init(c, NULL); }
 static void cv_destroy(cv *c) { pthread_cond_destroy(c); }
 static void cv_wait(cv *c, mu *m) { pthread_cond_wait(c, m); }
 static void cv_all(cv *c) { pthread_cond_broadcast(c); }
-#ifdef REAL
 static void cv_one(cv *c) { pthread_cond_signal(c); }
-#endif
 static int64_t now_ns(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -84,6 +82,9 @@ typedef struct {
   int32_t fd, next_free;
   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
   void *p; /* an io, task, batch or fake object */
+#ifdef __APPLE__
+  _Atomic int32_t bell; /* of a listener, rung by its close: `shutdown` wakes nobody who waits for clients there */
+#endif
 } slot;
 static slot g_slots[SLOTS];
 static mu g_table_lock = MU_INIT; /* a leaf: nothing is locked under it */
@@ -108,6 +109,9 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
     s->fd = fd;
     s->p = p;
     s->direct = s->six = s->over = 0;
+#ifdef __APPLE__
+    atomic_store(&s->bell, -1);
+#endif
     atomic_store(&s->kind, kind);
     atomic_store(&s->owner, owner);
     atomic_store(&s->state, gen << 17 | pins);
@@ -217,13 +221,38 @@ static void io_unref(io_t *io) {
   free(io);
 }
 
-/* What ends the wait of one task: an eventfd, or an event of Windows. */
+/* What ends the wait of one task: an eventfd, a kqueue with one user event (both can be polled), an event of Windows. */
 #ifdef _WIN32
 static void poke(int fd) { if (fd >= 0) SetEvent((HANDLE)(intptr_t)fd); }
 static void drain(int fd) { ResetEvent((HANDLE)(intptr_t)fd); }
 static void wake_free(int fd) { if (fd >= 0) CloseHandle((HANDLE)(intptr_t)fd); }
 #else
 static void wake_free(int fd) { if (fd >= 0) close(fd); }
+#ifdef __APPLE__
+static int wake_new(void) {
+  struct kevent e;
+  int fd = kqueue(); /* no child process gets it */
+  if (fd < 0) return -errno;
+  EV_SET(&e, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  if (!kevent(fd, &e, 1, NULL, 0, NULL)) return fd;
+  int err = errno;
+  close(fd);
+  return -err;
+}
+static void poke(int fd) {
+  struct kevent e;
+  EV_SET(&e, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  if (fd >= 0) while (kevent(fd, &e, 1, NULL, 0, NULL) < 0 && errno == EINTR) {}
+}
+static void drain(int fd) {
+  struct kevent e;
+  while (kevent(fd, NULL, 0, &e, 1, &(struct timespec){0, 0}) < 0 && errno == EINTR) {}
+}
+#else
+static int wake_new(void) {
+  int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  return fd < 0 ? -errno : fd;
+}
 static void poke(int fd) {
   uint64_t one = 1;
   if (fd >= 0) while (write(fd, &one, 8) < 0 && errno == EINTR) {}
@@ -232,6 +261,7 @@ static void drain(int fd) {
   uint64_t x;
   while (read(fd, &x, 8) < 0 && errno == EINTR) {}
 }
+#endif
 #endif
 static void wake_batch(batch *b);
 
@@ -263,7 +293,7 @@ static int take_cancel(task *t) {
   return 1;
 }
 
-#ifdef __linux__
+#ifndef _WIN32
 /* A cancel sets the flag, then signals; whoever sees the signal drains it and looks at the flag again. */
 static void drain_task(void) {
   if (t_task && atomic_load(&t_task->wake_fd) >= 0) drain(atomic_load(&t_task->wake_fd));
@@ -395,22 +425,69 @@ static int32_t client_came(void) { return 0; }
  * Try first, wait only when the kernel has nothing: with one operation under way there is nothing to gain from
  * io_uring. The task is given, since a pool thread works for an operation of a batch, not for a task. */
 static int32_t backend_refuses(int32_t mode) {
-  if (mode < PION_AIO_AUTO || mode > PION_AIO_IOCP || mode == PION_AIO_FAKE) return INVALID;
-#if defined(__linux__)
-  return mode == PION_AIO_IOCP ? UNSUPPORTED : 0;
-#elif defined(_WIN32)
-  return mode == PION_AIO_URING || mode == PION_AIO_EPOLL ? UNSUPPORTED : 0;
+  if (mode < PION_AIO_AUTO || mode > PION_AIO_KQUEUE || mode == PION_AIO_FAKE) return INVALID;
+#if defined(_WIN32)
+  return mode == PION_AIO_URING || mode == PION_AIO_EPOLL || mode == PION_AIO_KQUEUE ? UNSUPPORTED : 0;
+#elif defined(__APPLE__)
+  return mode == PION_AIO_URING || mode == PION_AIO_EPOLL || mode == PION_AIO_IOCP ? UNSUPPORTED : 0;
 #else
-  return UNSUPPORTED;
+  return mode == PION_AIO_IOCP || mode == PION_AIO_KQUEUE ? UNSUPPORTED : 0;
 #endif
 }
 
-#ifdef __linux__
+#ifndef _WIN32
+/* ---- What Linux says in one call ----
+ * A socket: TCP_NODELAY, not blocking, closed in child processes, and no signal when the peer is gone. Those of
+ * macOS stay that way, since `send` does not heed MSG_DONTWAIT there; a client gets it from its listener. */
+#ifdef __APPLE__
+#define SEND_FLAGS MSG_DONTWAIT
+static int tcp_socket(int family) {
+  int one = 1, fd = socket(family, SOCK_STREAM, 0);
+  if (fd < 0) return -errno;
+  if (!fcntl(fd, F_SETFD, FD_CLOEXEC) && !fcntl(fd, F_SETFL, O_NONBLOCK) &&
+      !setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) && !setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one))
+    return fd;
+  int e = errno;
+  close(fd);
+  return -e;
+}
+static int take_client(int listener) {
+  int fd = accept(listener, NULL, NULL);
+  if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+  return fd;
+}
+static int settle(int fd) { (void)fd; return 0; }
+#else
+#define SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL)
+static int tcp_socket(int family) {
+  int one = 1, fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return -errno;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  return fd;
+}
+static int take_client(int listener) { return accept4(listener, NULL, NULL, SOCK_CLOEXEC); }
+/* Connected, or opened: from here on it blocks. io_uring would take the other as an answer EAGAIN. */
+static int settle(int fd) { return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK) ? -errno : 0; }
+#endif
+/* `poll` with a deadline. */
+static int poll_until(struct pollfd *p, nfds_t n, int64_t deadline) {
+  int64_t left = deadline == FOREVER ? -1 : deadline == 0 ? 0 : deadline - now_ns();
+  if (deadline != FOREVER && left < 0) left = 0;
+#ifdef __APPLE__
+  int64_t ms = left < 0 ? -1 : left / 1000000 + (left % 1000000 != 0);
+  int r = poll(p, n, ms > INT32_MAX ? INT32_MAX : (int)ms);
+  return r == 0 && ms > INT32_MAX ? poll_until(p, n, deadline) : r;
+#else
+  struct timespec ts = {.tv_sec = (time_t)(left / 1000000000), .tv_nsec = (long)(left % 1000000000)};
+  return ppoll(p, n, left < 0 ? NULL : &ts, NULL);
+#endif
+}
+
 static int wake_fd_of(task *t) {
   int fd = atomic_load(&t->wake_fd);
   if (fd < 0) {
-    fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (fd < 0) return -errno;
+    fd = wake_new();
+    if (fd < 0) return fd;
     atomic_store(&t->wake_fd, fd); /* a cancel before this is seen by the check after it */
   }
   return fd;
@@ -418,20 +495,15 @@ static int wake_fd_of(task *t) {
 
 /* Waits until `fd` (or nothing, -1) is ready: 0, or why the call has to end. */
 static int32_t wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline) {
-  struct pollfd p[2] = {{.fd = fd, .events = events}, {.fd = -1, .events = POLLIN}};
+  struct pollfd p[3] = {{.fd = fd, .events = events}, {.fd = -1, .events = POLLIN}, {.fd = -1, .events = POLLIN}};
+#ifdef __APPLE__
+  if (s) p[2].fd = atomic_load(&s->bell);
+#endif
   if (t && (p[1].fd = wake_fd_of(t)) < 0) return p[1].fd;
   for (;;) {
     if (take_cancel(t)) return CANCELED;
     if (s ? is_closing(s) : io && atomic_load(&io->closing)) return CLOSED;
-    struct timespec ts, *tp = NULL;
-    if (deadline != FOREVER) {
-      int64_t left = deadline == 0 ? 0 : deadline - now_ns();
-      if (left < 0) left = 0;
-      ts.tv_sec = (time_t)(left / 1000000000);
-      ts.tv_nsec = (long)(left % 1000000000);
-      tp = &ts;
-    }
-    int n = ppoll(p, 2, tp, NULL);
+    int n = poll_until(p, 3, deadline);
     if (n < 0 && errno != EINTR) return -errno;
     if (n == 0) return TIMED_OUT;
     if (n < 0) continue;
@@ -443,9 +515,12 @@ static int32_t wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t
 /* Errors of `accept` that belong to one client, not to the listener (accept(2), "Error handling"). */
 static int client_gone(int e) {
   return e == ECONNABORTED || e == EPROTO || e == EPERM || e == ENETDOWN || e == ENOPROTOOPT || e == EHOSTDOWN ||
-         e == ENONET || e == EHOSTUNREACH || e == EOPNOTSUPP || e == ENETUNREACH || e == EINTR;
+#ifdef ENONET
+         e == ENONET ||
+#endif
+         e == EHOSTUNREACH || e == EOPNOTSUPP || e == ENETUNREACH || e == EINTR;
 }
-/* Owns `fd`. The descriptor blocks; every call says MSG_DONTWAIT itself. TCP_NODELAY comes from the listener. */
+/* Owns `fd`. On Linux the descriptor blocks; every call says MSG_DONTWAIT itself. TCP_NODELAY comes from the listener. */
 static int64_t conn_new(int64_t io, int fd) {
   int64_t h = slot_new(K_CONN, io, fd, NULL, 0);
   if (h < 0) close(fd);
@@ -454,7 +529,7 @@ static int64_t conn_new(int64_t io, int fd) {
 static int64_t do_accept(slot *s, task *t, int64_t deadline) {
   for (;;) {
     if (take_cancel(t)) return CANCELED;
-    int fd = accept4(s->fd, NULL, NULL, SOCK_CLOEXEC);
+    int fd = take_client(s->fd);
     if (fd >= 0) client_came();
     if (is_closing(s)) {
       if (fd >= 0) close(fd);
@@ -484,7 +559,7 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
 static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline) {
   for (int32_t done = 0; done < len;) {
     if (take_cancel(t)) return CANCELED;
-    ssize_t n = send(s->fd, p + done, (size_t)(len - done), MSG_DONTWAIT | MSG_NOSIGNAL);
+    ssize_t n = send(s->fd, p + done, (size_t)(len - done), SEND_FLAGS);
     if (n >= 0) { done += (int32_t)n; continue; }
     int e = errno;
     if (is_closing(s)) return CLOSED;
@@ -495,12 +570,19 @@ static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t 
   }
   return 0;
 }
-/* A descriptor that is no handle yet; blocking again once connected. */
+static int32_t connect_result(int fd) {
+  int err = 0;
+  socklen_t n = sizeof err;
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &n)) return -errno;
+#ifdef __APPLE__
+  err = linux_error(err);
+#endif
+  return -err;
+}
 static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a, socklen_t len, int64_t deadline) {
   if (take_cancel(t)) return CANCELED;
-  int fd = socket(a->ss_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), one = 1;
-  if (fd < 0) return -errno;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  int fd = tcp_socket(a->ss_family);
+  if (fd < 0) return fd;
   slot *s = NULL;
   int32_t e = 0;
   /* As a handle from the start, so that `shutdown` of the Io ends the wait. */
@@ -509,10 +591,9 @@ static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a,
   s = &g_slots[h & 0xffff];
   if (connect(fd, (const struct sockaddr *)a, len)) {
     e = errno == EINPROGRESS || errno == EINTR ? wait_fd(fd, POLLOUT, s, NULL, t, deadline) : -errno;
-    socklen_t n = sizeof one;
-    if (!e && (getsockopt(fd, SOL_SOCKET, SO_ERROR, &one, &n) || one)) e = one ? -one : -errno;
+    if (!e) e = connect_result(fd);
   }
-  if (!e && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)) e = -errno;
+  if (!e) e = settle(fd);
   if (!e && is_closing(s)) e = CLOSED;
   if (e) pion_aio_close(0, h);
   unpin(s);
@@ -540,6 +621,11 @@ static int32_t do_write(slot *s, const uint8_t *p, int32_t len, int64_t at) {
   return 0;
 }
 static int32_t do_sync(slot *s) {
+#ifdef __APPLE__ /* `fsync` leaves it in the drive's own memory there; some file systems know no more than that */
+  int r;
+  do r = fcntl(s->fd, F_FULLFSYNC); while (r < 0 && errno == EINTR);
+  if (r >= 0) return 0;
+#endif
   while (fsync(s->fd))
     if (errno != EINTR) return -errno;
   return 0;
@@ -551,10 +637,9 @@ static void sock_close(int fd) { close(fd); }
 static void file_close(int fd) { close(fd); }
 static int open_listener(io_t *io, const struct sockaddr *a, socklen_t len) {
   (void)io;
-  int one = 1, fd = socket(a->sa_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-  if (fd < 0) return -errno;
-  if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) || setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) ||
-      bind(fd, a, len) || listen(fd, 4096)) {
+  int one = 1, fd = tcp_socket(a->sa_family);
+  if (fd < 0) return fd;
+  if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) || bind(fd, a, len) || listen(fd, 4096)) {
     int e = errno;
     close(fd);
     return -e;
@@ -563,14 +648,21 @@ static int open_listener(io_t *io, const struct sockaddr *a, socklen_t len) {
 }
 static int open_path(io_t *io, const char *name, int write, int *direct) {
   (void)io;
-  int fd;
-  do fd = open(name, O_CLOEXEC | O_NONBLOCK | (write ? O_RDWR | O_CREAT : O_RDONLY) | (*direct ? O_DIRECT : 0), 0666);
+  int fd, how = O_CLOEXEC | O_NONBLOCK | (write ? O_RDWR | O_CREAT : O_RDONLY); /* O_NONBLOCK: a pipe must not hold up `open` */
+#ifndef __APPLE__
+  if (*direct) how |= O_DIRECT;
+#endif
+  do fd = open(name, how, 0666);
   while (fd < 0 && errno == EINTR);
   if (fd < 0) return -errno;
   struct stat st;
-  int32_t e = fstat(fd, &st) ? -errno : S_ISREG(st.st_mode) || S_ISBLK(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? -EISDIR : INVALID;
-  /* O_NONBLOCK only kept a pipe from blocking `open`; io_uring would take it as an answer EAGAIN. */
-  if (!e && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)) e = -errno;
+  int32_t e = fstat(fd, &st) ? -errno : S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? -EISDIR : INVALID;
+#ifdef __APPLE__ /* nothing here could tell how long a block device is */
+  if (!e && *direct && fcntl(fd, F_NOCACHE, 1) < 0) e = -errno;
+#else
+  if (e == INVALID && S_ISBLK(st.st_mode)) e = 0;
+#endif
+  if (!e) e = settle(fd);
   if (!e) return fd;
   close(fd);
   return e;
@@ -582,12 +674,10 @@ static int64_t size_of(slot *s) {
 static int32_t rest(io_t *io, task *t, int64_t deadline) { return wait_fd(-1, 0, NULL, io, t, deadline); }
 #endif
 
-#ifdef REAL
 /* O_DIRECT wants everything on a sector; 512 is the smallest there is, the device may want more (EINVAL). */
 static int misaligned(const slot *s, const uint8_t *p, int32_t len, int64_t at) {
   return s->direct && (((uintptr_t)p | (uint64_t)len | (uint64_t)at) & 511);
 }
-#endif
 #ifdef _WIN32
 static int32_t net_init(void);
 #else
@@ -631,10 +721,8 @@ struct op {
   op *job_next;
   batch *b;
   task waiter; /* threads: what a cancel wakes */
-#ifdef REAL
   struct sockaddr_storage addr;
   socklen_t addr_len;
-#endif
 #ifdef _WIN32
   OVERLAPPED ov;
   int32_t flying; /* the kernel has it: only its packet ends it */
@@ -669,7 +757,7 @@ struct batch {
   pthread_t thread;
 #endif
   int32_t nops, buf_size, nfree_bufs, timers, pending, skipped;
-  int64_t watched_task; /* whose wake descriptor is in the epoll set or the ring, 0 for nobody's */
+  int64_t watched_task; /* whose wake descriptor is in the epoll set, the kqueue or the ring, 0 for nobody's */
   size_t stride;        /* from one buffer to the next */
   op *ops;
   int32_t free_op;
@@ -681,7 +769,7 @@ struct batch {
   watch *watches;
   /* what other threads finished, under the Io's lock */
   op *over;
-  int wake_fd, ep;
+  int wake_fd, ep; /* ep: the epoll set, or the kqueue, whose own user event is then what wakes the batch */
 #ifdef __linux__
   ring r;
 #endif
@@ -768,11 +856,11 @@ static void start_waiting(batch *b) {
 #ifndef _WIN32
 static void wake_batch(batch *b) { poke(b->wake_fd); }
 #endif
-#ifdef REAL
 static uint8_t *op_ptr(batch *b, const op *o) {
   return buf_ptr(b, o->buf) + o->from + o->done;
 }
 
+#ifndef __APPLE__ /* only where the kernel does the work and then tells */
 /* The kernel moved `n` bytes for `i`: ends it, or goes on with the rest. */
 static void moved(batch *b, int32_t i, int64_t n) {
   op *o = &b->ops[i];
@@ -790,9 +878,16 @@ static void moved(batch *b, int32_t i, int64_t n) {
   }
   start(b, i);
 }
+#endif
 
 #ifdef PION_AIO_TESTING
 static _Atomic int64_t g_pool_ops;
+static _Atomic int32_t g_no_thread;
+#ifdef __APPLE__
+#define NO_THREAD 35 /* the system's own EAGAIN */
+#else
+#define NO_THREAD EAGAIN
+#endif
 #ifdef _WIN32
 static _Atomic int32_t g_lost_port, g_abort_next;
 #endif
@@ -845,6 +940,9 @@ static void pool_run(io_t *io) {
 #ifdef _WIN32
 static DWORD WINAPI pool_thread(void *io) { pool_run(io); return 0; }
 static int pool_grow(io_t *io) {
+#ifdef PION_AIO_TESTING
+  if (atomic_exchange(&g_no_thread, 0)) return NO_THREAD;
+#endif
   HANDLE t = CreateThread(NULL, 0, pool_thread, io, 0, NULL);
   if (!t) return EAGAIN;
   CloseHandle(t);
@@ -860,9 +958,17 @@ static int pool_grow(io_t *io) {
   pthread_attr_init(&a);
   pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
   pthread_sigmask(SIG_SETMASK, &all, &old);
-  int err = pthread_create(&t, &a, pool_thread, io);
+  int err;
+#ifdef PION_AIO_TESTING
+  if (atomic_exchange(&g_no_thread, 0)) err = NO_THREAD;
+  else
+#endif
+    err = pthread_create(&t, &a, pool_thread, io);
   pthread_sigmask(SIG_SETMASK, &old, NULL);
   pthread_attr_destroy(&a);
+#ifdef __APPLE__
+  err = linux_error(err); /* it is returned, not in `errno` */
+#endif
   return err;
 }
 #endif
@@ -910,22 +1016,62 @@ static void take_over(batch *b) {
   }
 }
 
-#endif
-#ifdef __linux__
-/* ---- Batches over epoll ----
+
+#ifndef _WIN32
+/* ---- Batches over epoll and kqueue ----
  * Edge-triggered, each socket registered once; `can` remembers whether trying is worth it. */
 #define EV_WAKE UINT64_MAX
 #define EV_TASK (UINT64_MAX - 1)
 #define EV_CONNECT (UINT64_C(1) << 63)
+
+#ifdef __APPLE__
+static int kq_add(batch *b, int fd, int16_t filter, uint16_t flags, uint64_t id) {
+  struct kevent e;
+  EV_SET(&e, (uintptr_t)fd, filter, EV_ADD | flags, 0, 0, (void *)(uintptr_t)id);
+  return kevent(b->ep, &e, 1, NULL, 0, NULL) ? -errno : 0;
+}
+static int32_t set_open(batch *b) {
+  b->ep = b->wake_fd = wake_new();
+  if (b->ep < 0) return b->ep;
+  return 0;
+}
+static int32_t set_task(batch *b, int fd) { return kq_add(b, fd, EVFILT_READ, 0, EV_TASK); }
+static int32_t set_connect(batch *b, int fd, int32_t i) { return kq_add(b, fd, EVFILT_WRITE, EV_ONESHOT, EV_CONNECT | (uint64_t)i); }
+static int32_t set_socket(batch *b, slot *s, int64_t h) {
+  int bell = atomic_load(&s->bell);
+  int32_t e = kq_add(b, s->fd, EVFILT_READ, EV_CLEAR, (uint64_t)h);
+  if (e) return e;
+  return bell >= 0 ? kq_add(b, bell, EVFILT_READ, EV_CLEAR, (uint64_t)h) : kq_add(b, s->fd, EVFILT_WRITE, EV_CLEAR, (uint64_t)h);
+}
+#else
+static int32_t set_add(batch *b, int fd, uint32_t events, uint64_t id) {
+  struct epoll_event e = {.events = events, .data.u64 = id};
+  return epoll_ctl(b->ep, EPOLL_CTL_ADD, fd, &e) ? -errno : 0;
+}
+static int32_t set_open(batch *b) {
+  if ((b->wake_fd = wake_new()) < 0) return b->wake_fd;
+  b->ep = epoll_create1(EPOLL_CLOEXEC);
+  return b->ep < 0 ? -errno : set_add(b, b->wake_fd, EPOLLIN, EV_WAKE);
+}
+static int32_t set_task(batch *b, int fd) {
+  int32_t e = set_add(b, fd, EPOLLIN, EV_TASK);
+  return e == -EEXIST ? 0 : e;
+}
+static int32_t set_connect(batch *b, int fd, int32_t i) { return set_add(b, fd, EPOLLOUT | EPOLLONESHOT, EV_CONNECT | (uint64_t)i); }
+static int32_t set_socket(batch *b, slot *s, int64_t h) {
+  return set_add(b, s->fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, (uint64_t)h);
+}
+#endif
 
 static int attempt(batch *b, int32_t i, watch *w) {
   op *o = &b->ops[i];
   int side = side_of(o->kind);
   for (;;) {
     int64_t n;
-    if (o->kind == PION_AIO_ACCEPT) n = accept4(o->s->fd, NULL, NULL, SOCK_CLOEXEC);
+    if (is_closing(o->s)) { finish(b, i, CLOSED); return 1; } /* the bell of a listener says only that */
+    if (o->kind == PION_AIO_ACCEPT) n = take_client(o->s->fd);
     else if (o->kind == PION_AIO_RECV) n = recv(o->s->fd, op_ptr(b, o), (size_t)o->len, MSG_DONTWAIT);
-    else n = send(o->s->fd, op_ptr(b, o), (size_t)(o->len - o->done), MSG_DONTWAIT | MSG_NOSIGNAL);
+    else n = send(o->s->fd, op_ptr(b, o), (size_t)(o->len - o->done), SEND_FLAGS);
     if (n >= 0) {
       if (o->kind == PION_AIO_ACCEPT) { finish(b, i, conn_new(b->io->self, (int)n)); return 1; }
       /* A short read says nothing: it also ends at urgent data, and at what came before the peer finished. */
@@ -941,26 +1087,23 @@ static int attempt(batch *b, int32_t i, watch *w) {
     return 1;
   }
 }
-static void epoll_start(batch *b, int32_t i) {
+static void set_start(batch *b, int32_t i) {
   op *o = &b->ops[i];
   int side = side_of(o->kind);
   if (o->kind == PION_AIO_CONNECT) {
-    int one = 1;
-    o->fd = socket(o->addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (o->fd < 0) { finish(b, i, -errno); return; }
-    setsockopt(o->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    struct epoll_event e = {.events = EPOLLOUT | EPOLLONESHOT, .data.u64 = EV_CONNECT | (uint64_t)i};
-    int bad = connect(o->fd, (struct sockaddr *)&o->addr, o->addr_len) && errno != EINPROGRESS;
-    if (bad || epoll_ctl(b->ep, EPOLL_CTL_ADD, o->fd, &e)) {
-      int err = errno;
+    o->fd = tcp_socket(o->addr.ss_family);
+    if (o->fd < 0) { int e = o->fd; o->fd = -1; finish(b, i, e); return; }
+    int32_t bad = connect(o->fd, (struct sockaddr *)&o->addr, o->addr_len) && errno != EINPROGRESS ? -errno : set_connect(b, o->fd, i);
+    if (bad) {
       close(o->fd);
       o->fd = -1;
-      finish(b, i, -err);
+      finish(b, i, bad);
     }
     return;
   }
   if (side < 0) {
     if (b->io->mode == PION_AIO_SINGLE) { o->waiter = (task){0}; finish(b, i, run_op(o)); return; }
+#ifdef __linux__
     /* What the page cache holds needs no thread. Past the cache RWF_NOWAIT still waits for the disk. */
     if (o->kind == PION_AIO_READ && !o->s->direct) {
       struct iovec v = {op_ptr(b, o), (size_t)(o->len - o->done)};
@@ -968,56 +1111,71 @@ static void epoll_start(batch *b, int32_t i) {
       if (n == (ssize_t)v.iov_len) { finish(b, i, o->len); return; }
       if (n > 0) o->done += (int32_t)n;
     }
+#endif
     to_pool(b, i);
     return;
   }
   watch *w = &b->watches[o->target & 0xffff];
   if (!w->watched) {
-    struct epoll_event e = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.u64 = (uint64_t)o->target};
-    if (epoll_ctl(b->ep, EPOLL_CTL_ADD, o->s->fd, &e)) { finish(b, i, -errno); return; }
+    int32_t e = set_socket(b, o->s, o->target);
+    if (e) { finish(b, i, e); return; }
     w->watched = w->can[0] = w->can[1] = 1;
   }
   if (w->can[side]) attempt(b, i, w);
 }
-static void epoll_event_in(batch *b, uint64_t id, uint32_t e) {
+static void set_event(batch *b, uint64_t id, int in, int out) {
   if (id == EV_WAKE) { drain(b->wake_fd); return; }
   if (id == EV_TASK) { drain_task(); return; }
   if (id & EV_CONNECT) {
     int32_t i = (int32_t)(id & INT32_MAX);
     op *o = &b->ops[i];
-    int err = 0;
-    socklen_t n = sizeof err;
     if (o->kind != PION_AIO_CONNECT || o->state != RUN || o->fd < 0) return;
     int fd = o->fd;
     o->fd = -1;
+#ifdef __linux__
     epoll_ctl(b->ep, EPOLL_CTL_DEL, fd, NULL);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &n)) err = errno;
-    if (!err && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)) err = errno;
-    if (err) close(fd);
-    finish(b, i, err ? -err : conn_new(b->io->self, fd));
+#endif
+    int32_t e = connect_result(fd);
+    if (!e) e = settle(fd);
+    if (e) close(fd);
+    finish(b, i, e ? e : conn_new(b->io->self, fd));
     return;
   }
   watch *w = &b->watches[id & 0xffff];
   if (w->h != (int64_t)id) return;
-  if (e & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) w->can[0] = 1;
-  if (e & (EPOLLOUT | EPOLLHUP | EPOLLERR)) w->can[1] = 1;
+  if (in) w->can[0] = 1;
+  if (out) w->can[1] = 1;
   for (int side = 0; side < 2; side++) {
     int32_t i = w->head[side];
     if (w->can[side] && i >= 0 && b->ops[i].state == RUN) attempt(b, i, w);
   }
 }
 /* 0 or an error; the caller looks at the lists again. */
-static int32_t epoll_step(batch *b, int64_t deadline) {
-  struct epoll_event ev[128];
+static int32_t set_step(batch *b, int64_t deadline) {
   int64_t left = deadline == FOREVER ? -1 : deadline == 0 ? 0 : deadline - now_ns();
   if (deadline != FOREVER && left < 0) left = 0;
+#ifdef __APPLE__
+  struct kevent ev[128];
+  struct timespec ts = {.tv_sec = left / 1000000000, .tv_nsec = left % 1000000000};
+  int n = kevent(b->ep, NULL, 0, ev, 128, left < 0 ? NULL : &ts);
+  for (int k = 0; k < n; k++) {
+    if (ev[k].filter == EVFILT_USER) continue; /* the wake of this batch, over by being told */
+    set_event(b, (uint64_t)(uintptr_t)ev[k].udata, ev[k].filter == EVFILT_READ, ev[k].filter == EVFILT_WRITE); /* a lost connection says both */
+  }
+#else
+  struct epoll_event ev[128];
   int64_t ms = left < 0 ? -1 : (left + 999999) / 1000000;
   int n = epoll_wait(b->ep, ev, 128, ms > INT32_MAX ? INT32_MAX : (int)ms);
-  if (n < 0) return errno == EINTR ? 0 : -errno;
-  for (int k = 0; k < n; k++) epoll_event_in(b, ev[k].data.u64, ev[k].events);
-  return 0;
+  for (int k = 0; k < n; k++) {
+    uint32_t e = ev[k].events;
+    set_event(b, ev[k].data.u64, (e & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0, (e & (EPOLLOUT | EPOLLHUP | EPOLLERR)) != 0);
+  }
+#endif
+  return n < 0 && errno != EINTR ? -errno : 0;
 }
+#endif
 
+#ifdef __linux__
 /* ---- Batches over io_uring ----
  * Raw system calls; the memory order of the two queues follows liburing. The ring has one issuer, and
  * completions are run only when this thread asks for them, so nothing interrupts it. */
@@ -1252,17 +1410,18 @@ static void start(batch *b, int32_t i) {
   if (o->canceled) { finish(b, i, CANCELED); return; }
   if (o->s && side_of(o->kind) >= 0 && is_closing(o->s)) { finish(b, i, CLOSED); return; }
   o->state = RUN;
-#ifdef __linux__
   switch (b->io->mode) {
+#ifdef __linux__
     case PION_AIO_URING: uring_start(b, i); break;
+#endif
     case PION_AIO_THREADS: to_pool(b, i); break;
     case PION_AIO_FAKE: break;
-    default: epoll_start(b, i);
-  }
-#elif defined(_WIN32)
-  if (b->io->mode == PION_AIO_THREADS) to_pool(b, i);
-  else if (b->io->mode != PION_AIO_FAKE) port_start(b, i);
+#ifdef _WIN32
+    default: port_start(b, i);
+#else
+    default: set_start(b, i);
 #endif
+  }
 }
 
 /* The fake's turn: which pending operation ends next was written down by the test. */
@@ -1324,7 +1483,6 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
       if (!last && atomic_load(&io->closing) && !(t && atomic_load(&t->cancel) == 1)) return CLOSED;
       continue;
     }
-#ifdef REAL
     int have = b->done.first >= 0;
     if (!have && !b->pending) return 0;
     if (!have && take_cancel(t)) return CANCELED;
@@ -1342,33 +1500,26 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
     if (t && b->watched_task != t->self && !have) {
       int fd = wake_fd_of(t);
       if (fd < 0) return fd;
+#ifdef __linux__
       if (io->mode == PION_AIO_URING) uring_poll(b, fd, POLLIN, UD_TASK);
-      else if (b->ep >= 0) {
-        struct epoll_event ev = {.events = EPOLLIN, .data.u64 = EV_TASK};
-        if (epoll_ctl(b->ep, EPOLL_CTL_ADD, fd, &ev) && errno != EEXIST) return -errno;
-      }
+#endif
+      if (b->ep >= 0 && (e = set_task(b, fd))) return e;
       b->watched_task = t->self;
       if (take_cancel(t)) return CANCELED;
     }
     switch (io->mode) {
+#ifdef __linux__
       case PION_AIO_URING: e = uring_step(b, until); break;
+#endif
       case PION_AIO_THREADS: {
         if (have) break;
         struct pollfd p[2] = {{.fd = b->wake_fd, .events = POLLIN}, {.fd = t ? wake_fd_of(t) : -1, .events = POLLIN}};
-        struct timespec ts, *tp = NULL;
-        if (until != FOREVER) {
-          int64_t left = until == 0 ? 0 : until - now_ns();
-          if (left < 0) left = 0;
-          ts.tv_sec = (time_t)(left / 1000000000);
-          ts.tv_nsec = (long)(left % 1000000000);
-          tp = &ts;
-        }
-        if (ppoll(p, 2, tp, NULL) < 0 && errno != EINTR) e = -errno;
+        if (poll_until(p, 2, until) < 0 && errno != EINTR) e = -errno;
         if (p[0].revents) drain(b->wake_fd);
         if (p[1].revents) drain_task();
         break;
       }
-      default: e = epoll_step(b, until);
+      default: e = set_step(b, until);
     }
     if (io->mode != PION_AIO_SINGLE && io->mode != PION_AIO_URING) take_over(b);
 #endif
@@ -1376,7 +1527,6 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
     start_waiting(b);
     if (b->done.first >= 0) return 0;
     if (deadline != FOREVER && !by_timer && (deadline == 0 || now_ns() >= deadline)) return 0;
-#endif
   }
 }
 
@@ -1399,11 +1549,11 @@ static void cancel_op(batch *b, int32_t i) {
     }
   }
   if (io->mode == PION_AIO_FAKE) { finish(b, i, CANCELED); return; }
-#ifdef REAL
 #ifdef _WIN32
   if (o->flying) { CancelIoEx(handle_in(o), &o->ov); return; } /* its own completion ends it */
   if (io->mode != PION_AIO_THREADS && (side >= 0 || o->kind == PION_AIO_CONNECT)) return; /* waits to be started again */
 #else
+#ifdef __linux__
   if (io->mode == PION_AIO_URING) {
     struct io_uring_sqe *q = o->state == RUN || o->state == POLLING ? ring_sqe(&b->r) : NULL;
     if (q) {
@@ -1413,6 +1563,7 @@ static void cancel_op(batch *b, int32_t i) {
     }
     return; /* its own completion ends it; one that waits to be started again sees `canceled` */
   }
+#endif
   if (io->mode != PION_AIO_THREADS && (side >= 0 || o->kind == PION_AIO_CONNECT)) {
     if (o->fd >= 0) { close(o->fd); o->fd = -1; }
     finish(b, i, CANCELED);
@@ -1433,19 +1584,18 @@ static void cancel_op(batch *b, int32_t i) {
   }
   mu_unlock(&io->lock);
   if (queued) finish(b, i, CANCELED);
-#endif
 }
 
 static void batch_free_all(batch *b) {
 #ifdef __linux__
   if (b->io->mode == PION_AIO_URING) ring_close(&b->r);
-  if (b->ep >= 0) close(b->ep);
-  if (b->wake_fd >= 0) close(b->wake_fd);
-  if (b->mem) munmap(b->mem, b->mem_len);
-#elif defined(_WIN32)
+#endif
+#ifdef _WIN32
   if (b->mem) VirtualFree(b->mem, 0, MEM_RELEASE);
 #else
-  free(b->mem);
+  if (b->ep >= 0 && b->ep != b->wake_fd) close(b->ep);
+  wake_free(b->wake_fd);
+  if (b->mem) munmap(b->mem, b->mem_len);
 #endif
   free(b->ops);
   free(b->in_use);
@@ -1476,6 +1626,9 @@ static void destroy(slot *s) {
       else closesocket(sock_of(s->fd));
 #else
       close(s->fd);
+#endif
+#ifdef __APPLE__
+      wake_free(atomic_load(&s->bell));
 #endif
   }
 }
@@ -1521,7 +1674,11 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks) {
   }
 #else
   if ((e = net_init())) return e;
+#ifdef _WIN32
   if (backend == PION_AIO_AUTO) backend = PION_AIO_IOCP;
+#else
+  if (backend == PION_AIO_AUTO) backend = PION_AIO_KQUEUE;
+#endif
 #endif
   return io_new(backend, tasks, why, NULL, 0);
 }
@@ -1544,11 +1701,13 @@ int32_t pion_aio_reason(int64_t h, void *out, int32_t cap) {
 static void close_handle(int64_t h) {
   slot *s = pin_with(h, 0, CLOSING);
   if (!s) return;
-#ifdef __linux__
   int32_t k = atomic_load(&s->kind);
+#ifndef _WIN32
   if ((k == K_CONN || k == K_LISTENER) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) shutdown(s->fd, SHUT_RDWR);
-#elif defined(_WIN32)
-  int32_t k = atomic_load(&s->kind);
+#ifdef __APPLE__
+  if (k == K_LISTENER) poke(atomic_load(&s->bell)); /* it stays rung */
+#endif
+#else
   /* Who starts something after this sees the close itself. */
   if ((k == K_CONN || k == K_LISTENER) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) CancelIoEx((HANDLE)sock_of(s->fd), NULL);
 #endif
@@ -1735,7 +1894,6 @@ int32_t pion_aio_sleep(int64_t h, int64_t ms) {
   slot *s = pin(h, K_IO);
   if (!s) return CLOSED;
   io_t *io = s->p;
-#ifdef REAL
   if (io->mode != PION_AIO_FAKE) {
     /* A thread that is no task has nothing to wake it when the Io closes: it looks now and then. */
     int64_t end = deadline_of(ms);
@@ -1746,8 +1904,6 @@ int32_t pion_aio_sleep(int64_t h, int64_t ms) {
     } while (r == TIMED_OUT && end != 0 && now_ns() < end);
     if (r == TIMED_OUT) r = 0;
   }
-#endif
-  (void)io;
   unpin(s);
   return r;
 }
@@ -1779,7 +1935,6 @@ static int64_t call(int64_t io, int64_t h, int32_t slot_kind, int32_t kind, uint
     if (si) unpin(si);
     goto out;
   }
-#ifdef REAL
   task *t = task_in(io);
   if (slot_kind == K_FILE) {
     if (take_cancel(t)) { r = CANCELED; goto out; }
@@ -1793,7 +1948,6 @@ static int64_t call(int64_t io, int64_t h, int32_t slot_kind, int32_t kind, uint
     case PION_AIO_WRITE: r = do_write(s, p, len, at); break;
     default: r = do_sync(s);
   }
-#endif
 out:
   unpin(s);
   return r;
@@ -1817,9 +1971,7 @@ int64_t pion_aio_size(int64_t io, int64_t h) {
   slot *s = target_of(io, h, K_FILE);
   if (!s) return CLOSED;
   int64_t r = s->p ? pion_aio_fake_content(io, h, NULL, 0) : 0;
-#ifdef REAL
   if (!s->p) r = size_of(s);
-#endif
   unpin(s);
   return r;
 }
@@ -1832,7 +1984,6 @@ static int32_t real_io(int64_t h) {
   unpin(s);
   return r;
 }
-#ifdef REAL
 int64_t pion_aio_listen(int64_t io, const void *host, int32_t len, int32_t port) {
   struct addrinfo *a;
   int32_t e = real_io(io);
@@ -1845,9 +1996,14 @@ int64_t pion_aio_listen(int64_t io, const void *host, int32_t len, int32_t port)
   if (fd < 0) return fd;
   int64_t h = slot_new(K_LISTENER, io, fd, NULL, 1);
   if (h < 0) { sock_close(fd); return h; }
-  g_slots[h & 0xffff].six = (uint8_t)six;
-  unpin(&g_slots[h & 0xffff]);
-  return h;
+  slot *s = &g_slots[h & 0xffff];
+  s->six = (uint8_t)six;
+#ifdef __APPLE__
+  atomic_store(&s->bell, e = wake_new()); /* nobody knows the handle yet but `shutdown`, and that ends it as well */
+  if (e < 0) pion_aio_close(0, h);
+#endif
+  unpin(s);
+  return e < 0 ? e : h;
 }
 int32_t pion_aio_port(int64_t io, int64_t l) {
   slot *s = target_of(io, l, K_LISTENER);
@@ -1892,23 +2048,6 @@ int64_t pion_aio_open_file(int64_t io, const void *path, int32_t len, int32_t di
   unpin(&g_slots[h & 0xffff]);
   return h;
 }
-#else
-/* Only a fake can be open here, and it answers as it does on Linux. */
-static int32_t none(int64_t io) {
-  int32_t e = real_io(io);
-  return e ? e : UNSUPPORTED;
-}
-int64_t pion_aio_listen(int64_t io, const void *h, int32_t n, int32_t p) { (void)h, (void)n, (void)p; return none(io); }
-int32_t pion_aio_port(int64_t io, int64_t l) { (void)io, (void)l; return 0; }
-int64_t pion_aio_connect(int64_t io, const void *h, int32_t n, int32_t p, int64_t ms) {
-  (void)h, (void)n, (void)p, (void)ms;
-  return none(io);
-}
-int64_t pion_aio_open_file(int64_t io, const void *p, int32_t n, int32_t d, int32_t w) {
-  (void)p, (void)n, (void)d, (void)w;
-  return none(io);
-}
-#endif
 
 /* ---- Entry points: batches ---- */
 /* The batch, for the thread it belongs to; any other gets NULL. Pinned. */
@@ -1955,24 +2094,22 @@ int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
   int64_t e = b->ops && b->in_use && b->buf_gen && b->free_bufs && b->heap && b->watches ? 0 : -ENOMEM;
 #ifdef __linux__
   b->r.fd = -1;
+#endif
+#ifdef _WIN32
+  b->mem = VirtualAlloc(NULL, b->mem_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (!b->mem) e = -ENOMEM;
+#else
   b->mem = mmap(NULL, b->mem_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (b->mem == MAP_FAILED) { b->mem = NULL; e = -ENOMEM; }
-  if (!e && io->mode != PION_AIO_FAKE && (b->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) < 0) e = -errno;
+  int own_wake = io->mode == PION_AIO_URING || io->mode == PION_AIO_THREADS;
+  if (!e && own_wake && (b->wake_fd = wake_new()) < 0) e = b->wake_fd;
+  if (!e && !own_wake && io->mode != PION_AIO_FAKE) e = set_open(b);
+#endif
+#ifdef __linux__
   if (!e && io->mode == PION_AIO_URING) {
     e = ring_open(&b->r, ops < 4094 ? (unsigned)ops + 2 : 4096, 2 * (unsigned)ops + 8);
     if (!e) uring_poll(b, b->wake_fd, POLLIN, UD_WAKE);
   }
-  if (!e && (io->mode == PION_AIO_EPOLL || io->mode == PION_AIO_SINGLE)) {
-    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = EV_WAKE};
-    b->ep = epoll_create1(EPOLL_CLOEXEC);
-    if (b->ep < 0 || epoll_ctl(b->ep, EPOLL_CTL_ADD, b->wake_fd, &ev)) e = -errno;
-  }
-#elif defined(_WIN32)
-  b->mem = VirtualAlloc(NULL, b->mem_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-  if (!b->mem) e = -ENOMEM;
-#else
-  b->mem = calloc(n, b->stride);
-  if (!b->mem) e = -ENOMEM;
 #endif
   if (!e) {
     for (int32_t i = 0; i < ops; i++) {
@@ -2073,9 +2210,7 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
   else if (atomic_load(&io->closing)) r = CLOSED;
   else if (on[kind] && !(s = target_of(io->self, target, on[kind]))) r = CLOSED;
   else if (b->free_op < 0) r = PION_AIO_E_FULL;
-#ifdef REAL
   else if (has_buf && side < 0 && !s->p && misaligned(s, buf_ptr(b, bi) + from, len, at)) r = INVALID;
-#endif
   int32_t i = b->free_op;
   op *o = &b->ops[i < 0 ? 0 : i];
   if (!r && kind != PION_AIO_TIMER) r = take_place(io, o);
@@ -2099,10 +2234,8 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
   o->s = s;
   o->b = b;
   if (addr_len) {
-#ifdef REAL
     memcpy(&o->addr, addr, (size_t)addr_len);
     o->addr_len = (socklen_t)addr_len;
-#endif
   }
   if (bi >= 0) { b->in_use[bi] = 2; b->buf_gen[bi]++; }
   if (io->mode == PION_AIO_FAKE) {
@@ -2328,12 +2461,9 @@ void pion_aio_test_lose_port(int32_t lost) {
   (void)lost;
 #endif
 }
+void pion_aio_test_no_thread(void) { atomic_store(&g_no_thread, 1); }
 int64_t pion_aio_test_pool_ops(void) {
-#ifdef REAL
   return atomic_load(&g_pool_ops);
-#else
-  return 0;
-#endif
 }
 int32_t pion_aio_test_fd(int64_t h) { return g_slots[h & 0xffff].fd; }
 int32_t pion_aio_test_open_handles(void) {

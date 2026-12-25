@@ -1,10 +1,11 @@
-///| Reads an HLS stream from a web server: says what there is to watch, decodes some seconds of it, and saves a picture.
+///| Reads an HLS or DASH stream from a web server: says what there is to watch, decodes some seconds of it, and saves a
+///| picture.
 ///|
 ///|   pionc run packages/ffmpeg_stream/examples/play -- https://example.com/index.m3u8 [SECONDS [FROM [OUT.jpg]]]
 ///|
 ///| `packages/ffmpeg_stream` opens no connections. This program does, and so it also says where they may go. Every
-///| address in a playlist was written by somebody else, and so was every redirect: HTTPS only, and never to an address
-///| that is not public. What a redirect names is checked BEFORE the connection to it, like the first address.
+///| address in a playlist or a manifest was written by somebody else, and so was every redirect: HTTPS only, and never to
+///| an address that is not public. What a redirect names is checked BEFORE the connection to it, like the first address.
 
 import "ffmpeg"
 import "ffmpeg_stream"
@@ -13,7 +14,7 @@ import "dial"
 import "http"
 import "tls"
 
-let USAGE : String = "usage: play https://HOST/PATH.m3u8 [SECONDS [FROM [OUT.jpg]]]"
+let USAGE : String = "usage: play https://HOST/PATH.m3u8|.mpd [SECONDS [FROM [OUT.jpg]]]"
 let PIECE : Int = 65536
 let MAX_HEAD : Int = 65536
 let MAX_REDIRECTS : Int = 5
@@ -46,16 +47,42 @@ fn parse_place(address : String) -> Result[Place, String] {
   Ok(Place::{ host: u.hostname(), port: u.port().unwrap_or(443), path: u.pathname() + u.search() })
 }
 
+/// 4 or 6.
+fn kind_of(ip : String) -> Int {
+  if ip.contains(":") {
+    6
+  } else {
+    4
+  }
+}
+
+/// The addresses of the kind that answered last come first. Many networks have IPv6 addresses and no way out for them:
+/// a connection to one takes seconds to fail, and a live stream does not wait that long for each segment.
+fn in_order(addresses : Array[String], kind : Int) -> Array[String] {
+  let out : Array[String] = []
+  for ip in addresses {
+    if kind_of(ip) == kind {
+      out.push(ip)
+    }
+  }
+  for ip in addresses {
+    if kind_of(ip) != kind {
+      out.push(ip)
+    }
+  }
+  out
+}
+
 /// Connects to `place` if it is public. The name is looked up once: the address that was checked is the one that is
 /// connected to. Looking at the name and then connecting to the name would ask twice, and the second answer can be
-/// another one. The certificate has to be that of the name.
-fn connect(world : World, place : Place) -> Result[tls::TlsConn, String] {
+/// another one. The certificate has to be that of the name. `kind` is what answered last, or 0.
+fn connect(world : World, place : Place, kind : AtomicInt) -> Result[tls::TlsConn, String] {
   let addresses = match dial::resolve_host(world, place.host) {
     Ok(a) => a
     Err(e) => return Err(e.message)
   }
   let mut why = "no address"
-  for ip in addresses {
+  for ip in in_order(addresses, kind.load()) {
     if !is_public(ip) {
       why = "\{place.host} is at \{ip}, which is not public"
       continue
@@ -74,7 +101,10 @@ fn connect(world : World, place : Place) -> Result[tls::TlsConn, String] {
       write_timeout_ms: 8000,
     }
     match tls::tls_wrap_fd_with(world, fd, place.host, place.port, config) {
-      Ok(conn) => return Ok(conn)
+      Ok(conn) => {
+        kind.store(kind_of(ip))
+        return Ok(conn)
+      }
       Err(e) => {
         tcp_close(world, fd)
         why = e
@@ -254,11 +284,16 @@ fn body(
 
 /// Fetches one thing. Each address of a chain of redirects goes through `parse_place` and `connect`, which look at it
 /// first; only then does the stream hear that it moved.
-fn fetch(world : World, s : ffmpeg_stream::Stream, ask : ffmpeg_stream::Ask) -> Result[Unit, String] {
+fn fetch(
+  world : World,
+  s : ffmpeg_stream::Stream,
+  ask : ffmpeg_stream::Ask,
+  kind : AtomicInt,
+) -> Result[Unit, String] {
   let mut address = ask.url
   for _ in 0..<MAX_REDIRECTS + 1 {
     let place = parse_place(address)?
-    let conn = connect(world, place)?
+    let conn = connect(world, place, kind)?
     if address != ask.url {
       s.moved(ask.id, address)
     }
@@ -287,14 +322,14 @@ fn pause_ms(tries : Int) -> Int64 {
 }
 
 /// One of the threads that serve the stream until it is over.
-fn serve(world : World, s : ffmpeg_stream::Stream) -> Unit {
+fn serve(world : World, s : ffmpeg_stream::Stream, kind : AtomicInt) -> Unit {
   while let Some(ask) = s.next() {
     if let Err(e) = parse_place(ask.url) {
       io_eprintln(world, e)
       s.refuse(ask.id)
       continue
     }
-    if let Err(e) = fetch(world, s, ask) {
+    if let Err(e) = fetch(world, s, ask, kind) {
       io_eprintln(world, "\{ask.url}: \{e}")
       s.fail(ask.id, ffmpeg_stream::Failure::Retry(pause_ms(ask.tries)))
     }
@@ -400,9 +435,10 @@ pub fn main(world : World) -> Int {
     }
   }
   let failed = AtomicInt::new(0)
+  let kind = AtomicInt::new(0)
   scope(world, fn(sc : Scope) -> Unit {
     for _ in 0..<SERVERS {
-      spawn(sc, fn() -> Unit { serve(world, s) })
+      spawn(sc, fn() -> Unit { serve(world, s, kind) })
     }
     let out = if args.length() == 5 {
       Some(args[4])

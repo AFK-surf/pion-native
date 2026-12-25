@@ -216,6 +216,22 @@ fn StreamReader::place(self : StreamReader, n : Int) -> Result[Unit, StreamError
   let stretch = run.first.stretch
   let zero = match clock_of(p)? {
     None => start
+    Some(clock) if run.first.bounds is Some(_) => {
+      let zero = match run.first.bounds {
+        Some(b) => b.zero_us
+        None => 0L
+      }
+      let at = if run.format == "mov" {
+        clock - zero
+      } else {
+        unwrap_clock(clock - zero, start)
+      }
+      if (at - start).abs() > FAR_US + run.first.duration_us {
+        start
+      } else {
+        at
+      }
+    }
     Some(clock) => {
       let known = match self.clocks.get(stretch) {
         Some(c) => c
@@ -324,7 +340,7 @@ fn StreamReader::pull(self : StreamReader, n : Int) -> Pulled {
       None => {
         // The first run of a stretch is placed together with the one of the sound beside it.
         let known = match p.run {
-          Some(run) => self.clocks.get(run.first.stretch) is Some(_)
+          Some(run) => run.first.bounds is Some(_) || self.clocks.get(run.first.stretch) is Some(_)
           None => true
         }
         if !known && self.plays[1 - n].reader is None {
@@ -343,7 +359,7 @@ fn StreamReader::pull(self : StreamReader, n : Int) -> Pulled {
     match r.read_frame() {
       Ok(Some(f)) => {
         let moved = moved_frame(f, zero)
-        if self.is_new(moved) {
+        if self.is_new(moved) && is_within(p, moved) {
           p.frame = Some(moved)
         }
       }
@@ -372,6 +388,23 @@ fn moved_frame(f : ffmpeg::Frame, by : Int64) -> ffmpeg::Frame {
   match f {
     Video(v) => ffmpeg::Frame::Video(ffmpeg::VideoFrame::{ ..v, pts_us: v.pts_us + by })
     Audio(a) => ffmpeg::Frame::Audio(ffmpeg::AudioFrame::{ ..a, pts_us: a.pts_us + by })
+  }
+}
+
+/// Segments of DASH may begin before their period and end behind it.
+fn is_within(p : Play, f : ffmpeg::Frame) -> Bool {
+  let bounds = match p.run {
+    Some(r) => r.first.bounds
+    None => None
+  }
+  let (at, lasts) = match f {
+    Video(v) => (v.pts_us, v.duration_us)
+    Audio(a) => (a.pts_us, a.duration_us)
+  }
+  match bounds {
+    // Rounded to a tick of the clock, or half a block of sound.
+    Some(b) => at + lasts / 2L >= b.from_us && at + (lasts / 2L).min(1000L) < b.until_us
+    None => true
   }
 }
 

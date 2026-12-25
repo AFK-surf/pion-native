@@ -1,0 +1,1184 @@
+///| DASH (ISO/IEC 23009-1): what a manifest says, as values that may go from one thread to another, and the segments it
+///| means. Times in here are those of the presentation, in microseconds, until `Dash::segments` counts them from where
+///| the stream begins.
+
+import "dash"
+
+/// The most segments of one lane. A window without a limit keeps the last ones.
+let MOST_SEGMENTS : Int64 = 100000L
+/// Times before anything was subtracted: they may count from 1970.
+let MOST_AT_US : Int64 = 1152921504606846976L
+let MOST_UNIT : Int64 = 1000000000000L
+/// Segments of a live stream count as there so much later than the manifest says: clocks differ a little.
+let SLACK_US : Int64 = 500000L
+/// A manifest is not loaded again sooner than that.
+let LEAST_UPDATE_MS : Int64 = 1000L
+
+/// Addresses that are made from numbers and times (`SegmentTemplate`).
+val struct Pattern {
+  media : String
+  first : Int64
+  /// The length of each segment, unless `times` has them.
+  length : Int64
+  times : ImmArray[dash::SegmentTimelineEntry]
+}
+
+/// How the segments of a `Way` are found.
+enum Shape {
+  Made(Pattern)
+  /// One address after the other, each segment of that length (`SegmentList`).
+  Listed(ImmArray[Place], Int64)
+  /// The index of the file it lies in (`SegmentBase`).
+  Indexed(Place)
+  /// One file that is a single segment.
+  Whole(Place)
+}
+
+/// One version of the pictures or of a sound in one period (`Representation`).
+val struct Way {
+  id : String
+  bandwidth : Int64
+  width : Int
+  height : Int
+  frames_per_1000_s : Int64
+  codecs : String
+  /// What addresses in `shape` count from.
+  base : String
+  shape : Shape
+  /// Ticks a second.
+  unit : Int64
+  /// The time within the segments at which the period begins, in ticks.
+  offset : Int64
+  init : Option[Init]
+}
+
+/// The versions of one sound (`AdaptationSet`).
+val struct Voice {
+  name : String
+  language : String
+  channels : String
+  is_default : Bool
+  ways : ImmArray[Way]
+}
+
+val struct Period {
+  start_us : Int64
+  /// None: nobody knows yet.
+  end_us : Option[Int64]
+  pictures : ImmArray[Way]
+  voices : ImmArray[Voice]
+}
+
+/// Where the time of day can be had.
+#derive(Eq)
+enum Watch {
+  /// The clock of this machine.
+  Own
+  /// Microseconds since 1970, when the manifest was made.
+  Said(Int64)
+  /// An address that answers with it.
+  At(Place)
+}
+
+val struct Film {
+  /// Where it is loaded again, "" = where it was.
+  url : String
+  is_live : Bool
+  periods : ImmArray[Period]
+  /// Microseconds since 1970 at which the time of the presentation is 0.
+  since_us : Int64
+  /// None: this is all, there will be no other.
+  update_ms : Option[Int64]
+  /// None: everything stays there.
+  depth_us : Option[Int64]
+  /// How far from the end to begin, 0 = it does not say.
+  back_us : Int64
+  watch : Watch
+}
+
+/// A piece of a file that its index names: where it lies, and when it begins and how long it lasts, in ticks.
+val struct Slice {
+  from : Int64
+  length : Int64
+  start : Int64
+  duration : Int64
+  unit : Int64
+}
+
+val struct Index {
+  place : Place
+  slices : ImmArray[Slice]
+}
+
+/// `ticks` in microseconds, rounded down. None beyond what a presentation can have. `unit` is at most `MOST_UNIT`, so that
+/// the product of a rest and a million fits.
+fn ticks_us(ticks : Int64, unit : Int64) -> Option[Int64] {
+  let seconds = ticks / unit
+  if seconds.abs() > MOST_AT_US / 1000000L {
+    return None
+  }
+  Some(seconds * 1000000L + ticks % unit * 1000000L / unit)
+}
+
+fn bad_film(what : String) -> StreamError {
+  StreamError::BadPlaylist(what)
+}
+
+/// "12-345", as in a header of HTTP.
+fn parse_range(text : String) -> Result[(Int64, Int64), StreamError] {
+  let ends = text.trim().split("-")
+  if ends.length() == 2 {
+    if let (Some(a), Some(b)) = (parse_number(ends[0]), parse_number(ends[1])) {
+      if a <= b && b < MOST_NUMBER {
+        return Ok((a, b - a + 1L))
+      }
+    }
+  }
+  Err(bad_film("a byte range that is none"))
+}
+
+fn parse_number(text : String) -> Option[Int64] {
+  if text == "" || text.length() > 18 {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<text.length() {
+    let c = text.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10L + (c - 48).to_int64()
+  }
+  Some(v)
+}
+
+fn ranged(url : String, range : Option[String]) -> Result[Place, StreamError] {
+  match range {
+    Some(r) => Ok(Place::{ url, range: Some(parse_range(r)?) })
+    None => Ok(Place::{ url, range: None })
+  }
+}
+
+/// What a level of the manifest says, or else the one above it.
+fn or[T](own : Option[T], above : Option[T]) -> Option[T] {
+  if own is Some(_) {
+    own
+  } else {
+    above
+  }
+}
+
+/// The same three elements may stand at the period, at the set and at the version; each level adds to the one above.
+struct Rules {
+  mut made : Option[dash::SegmentTemplate]
+  mut listed : Option[dash::SegmentList]
+  mut based : Option[dash::SegmentBase]
+}
+
+fn Rules::with(
+  self : Rules,
+  made : Option[dash::SegmentTemplate],
+  listed : Option[dash::SegmentList],
+  based : Option[dash::SegmentBase],
+) -> Rules {
+  Rules::{
+    made: match (self.made, made) {
+      (Some(a), Some(b)) =>
+      Some(
+        dash::SegmentTemplate::{
+          timescale: or(b.timescale, a.timescale),
+          duration: or(b.duration, a.duration),
+          start_number: or(b.start_number, a.start_number),
+          presentation_time_offset: or(b.presentation_time_offset, a.presentation_time_offset),
+          initialization: or(b.initialization, a.initialization),
+          media: or(b.media, a.media),
+          timeline: if b.timeline.is_empty() { a.timeline } else { b.timeline },
+        },
+      )
+      _ => or(made, self.made)
+    },
+    listed: match (self.listed, listed) {
+      (Some(a), Some(b)) =>
+      Some(
+        dash::SegmentList::{
+          timescale: or(b.timescale, a.timescale),
+          duration: or(b.duration, a.duration),
+          start_number: or(b.start_number, a.start_number),
+          presentation_time_offset: or(b.presentation_time_offset, a.presentation_time_offset),
+          initialization_source_url: or(b.initialization_source_url, a.initialization_source_url),
+          initialization_range: or(b.initialization_range, a.initialization_range),
+          segment_urls: if b.segment_urls.is_empty() { a.segment_urls } else { b.segment_urls },
+        },
+      )
+      _ => or(listed, self.listed)
+    },
+    based: match (self.based, based) {
+      (Some(a), Some(b)) =>
+      Some(
+        dash::SegmentBase::{
+          timescale: or(b.timescale, a.timescale),
+          presentation_time_offset: or(b.presentation_time_offset, a.presentation_time_offset),
+          index_range: or(b.index_range, a.index_range),
+          index_range_exact: or(b.index_range_exact, a.index_range_exact),
+          initialization_source_url: or(b.initialization_source_url, a.initialization_source_url),
+          initialization_range: or(b.initialization_range, a.initialization_range),
+        },
+      )
+      _ => or(based, self.based)
+    },
+  }
+}
+
+fn below(base : String, more : Array[String]) -> Result[String, StreamError] {
+  if more.is_empty() {
+    Ok(base)
+  } else {
+    resolve(base, more[0])
+  }
+}
+
+fn expand(text : String, id : String, number : Int64, bandwidth : Int64, time : Int64) -> Result[String, StreamError] {
+  match dash::expand_template(text, id, number, bandwidth, time) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(bad_film(dash::dash_error_to_string(e)))
+  }
+}
+
+fn way_of(set : dash::AdaptationSet, r : dash::Representation, base : String, rules : Rules) -> Result[Way, StreamError] {
+  let rules = rules.with(r.segment_template, r.segment_list, r.segment_base)
+  let base = below(base, r.base_urls)?
+  let (shape, unit, offset, init) = match (rules.made, rules.listed, rules.based) {
+    (Some(t), _, _) => {
+      let first = t.start_number.unwrap_or(1L)
+      let media = match t.media {
+        Some(m) => m
+        None => return Err(bad_film("a template without addresses"))
+      }
+      let length = t.duration.unwrap_or(0L)
+      let init = match t.initialization {
+        Some(i) => Some(ranged(resolve(base, expand(i, r.id, first, r.bandwidth, 0L)?)?, None)?)
+        None => None
+      }
+      (
+        Shape::Made(Pattern::{ media, first, length, times: t.timeline.to_imm() }),
+        t.timescale,
+        t.presentation_time_offset,
+        init,
+      )
+    }
+    (None, Some(l), _) => {
+      let places : Array[Place] = []
+      for s in l.segment_urls {
+        places.push(ranged(below(base, match s.media { Some(m) => [m], None => [] })?, s.media_range)?)
+      }
+      if places.length() > 1 && l.duration.unwrap_or(0L) <= 0L {
+        return Err(StreamError::Unsupported("a list of segments that does not say how long they are"))
+      }
+      let init = match (l.initialization_source_url, l.initialization_range) {
+        (None, None) => None
+        (Some(u), range) => Some(ranged(resolve(base, u)?, range)?)
+        (None, range) => Some(ranged(base, range)?)
+      }
+      (Shape::Listed(places.to_imm(), l.duration.unwrap_or(0L)), l.timescale, l.presentation_time_offset, init)
+    }
+    (None, None, Some(b)) => {
+      match b.index_range {
+        Some(text) => {
+          let (from, length) = parse_range(text)?
+          let init = match (b.initialization_source_url, b.initialization_range) {
+            (Some(u), range) => Some(ranged(resolve(base, u)?, range)?)
+            (None, Some(range)) => Some(ranged(base, Some(range))?)
+            // What lies in front of the index.
+            (None, None) => if from > 0L { Some(Place::{ url: base, range: Some((0L, from)) }) } else { None }
+          }
+          (
+            Shape::Indexed(Place::{ url: base, range: Some((from, length)) }),
+            b.timescale,
+            b.presentation_time_offset,
+            init,
+          )
+        }
+        None => (Shape::Whole(Place::{ url: base, range: None }), b.timescale, b.presentation_time_offset, None)
+      }
+    }
+    _ => (Shape::Whole(Place::{ url: base, range: None }), None, None, None)
+  }
+  let unit = unit.unwrap_or(1L)
+  if unit < 1L || unit > MOST_UNIT {
+    return Err(bad_film("a unit of time that is none"))
+  }
+  let rate = or(r.frame_rate, set.frame_rate)
+  Ok(
+    Way::{
+      id: r.id,
+      bandwidth: r.bandwidth,
+      width: or(r.width, set.width).unwrap_or(0L).max(0L).min(1000000L).to_int(),
+      height: or(r.height, set.height).unwrap_or(0L).max(0L).min(1000000L).to_int(),
+      frames_per_1000_s: match rate {
+        Some(f) if f.den > 0L && f.num >= 0L && f.num <= 1000000000L => f.num * 1000L / f.den
+        _ => 0L
+      },
+      codecs: or(r.codecs, set.codecs).unwrap_or(""),
+      base,
+      shape,
+      unit,
+      offset: offset.unwrap_or(0L),
+      init: match init {
+        Some(place) => Some(Init::{ place, lock: None })
+        None => None
+      },
+    },
+  )
+}
+
+// ---------------------------------------------------------------------------------------------
+// The whole manifest
+// ---------------------------------------------------------------------------------------------
+
+enum Sort {
+  Pictures
+  Sounds
+  Neither
+}
+
+fn sort_of(set : dash::AdaptationSet, r : dash::Representation) -> Sort {
+  let kind = or(r.mime_type, set.mime_type).unwrap_or("")
+  let codecs = or(r.codecs, set.codecs).unwrap_or("")
+  match set.content_type {
+    Some(Video) => Sort::Pictures
+    Some(Audio) => Sort::Sounds
+    Some(_) => Sort::Neither
+    None =>
+    if kind.starts_with("audio/") || (!kind.starts_with("video/") && is_sound_only(codecs)) {
+      Sort::Sounds
+    } else if kind.starts_with("video/") {
+      Sort::Pictures
+    } else {
+      Sort::Neither
+    }
+  }
+}
+
+/// Whether there is something about a set without which it must not be played: single pictures for winding, tiles.
+fn is_special(set : dash::AdaptationSet) -> Bool {
+  for p in set.essential_properties {
+    if !p.scheme_id_uri.starts_with("urn:mpeg:mpegB:cicp:") {
+      return true
+    }
+  }
+  for p in set.supplemental_properties {
+    if p.scheme_id_uri == "http://dashif.org/guidelines/trickmode" {
+      return true
+    }
+  }
+  false
+}
+
+/// The number of channels, where the manifest says it as a number that is known.
+fn channels_of(set : dash::AdaptationSet, r : dash::Representation) -> String {
+  let said = if r.audio_channel_configurations.is_empty() {
+    set.audio_channel_configurations
+  } else {
+    r.audio_channel_configurations
+  }
+  for c in said {
+    if c.scheme_id_uri == "urn:mpeg:dash:23003:3:audio_channel_configuration:2011" {
+      let v = c.value.unwrap_or("")
+      return match v {
+        "1" | "2" | "3" | "4" | "5" | "6" => v
+        "7" => "8"
+        _ => ""
+      }
+    }
+  }
+  ""
+}
+
+/// Why nothing of a period can be played, if so.
+struct Left {
+  mut locked : Bool
+  mut other : Bool
+}
+
+fn is_readable(set : dash::AdaptationSet, r : dash::Representation) -> Bool {
+  let kind = or(r.mime_type, set.mime_type).unwrap_or("video/mp4").split(";")[0].split(" ")[0]
+  kind.ends_with("/mp4") || kind.ends_with("/mp2t")
+}
+
+fn period_of(p : dash::Period, base : String, start_us : Int64, end_us : Option[Int64], left : Left) -> Result[
+  Period,
+  StreamError,
+] {
+  let base = below(base, p.base_urls)?
+  let rules = Rules::{ made: None, listed: None, based: None }.with(p.segment_template, p.segment_list, p.segment_base)
+  let pictures : Array[Way] = []
+  let voices : Array[Voice] = []
+  for set in p.adaptation_sets {
+    if is_special(set) {
+      continue
+    }
+    let base = below(base, set.base_urls)?
+    let rules = rules.with(set.segment_template, set.segment_list, set.segment_base)
+    let ways : Array[Way] = []
+    let mut channels = ""
+    for r in set.representations {
+      let sort = sort_of(set, r)
+      if sort is Neither {
+        continue
+      }
+      if !set.content_protections.is_empty() || !r.content_protections.is_empty() {
+        left.locked = true
+        continue
+      }
+      if !is_readable(set, r) {
+        left.other = true
+        continue
+      }
+      let way = way_of(set, r, base, rules)?
+      if sort is Pictures {
+        pictures.push(way)
+      } else {
+        channels = channels_of(set, r)
+        ways.push(way)
+      }
+    }
+    if !ways.is_empty() {
+      let mut role = ""
+      let mut is_main = false
+      for r in set.roles {
+        if r.scheme_id_uri == "urn:mpeg:dash:role:2011" {
+          is_main = is_main || r.value.unwrap_or("") == "main"
+          if role == "" {
+            role = r.value.unwrap_or("")
+          }
+        }
+      }
+      let language = set.lang.unwrap_or("")
+      let name = if language == "" {
+        set.id.unwrap_or("")
+      } else {
+        language
+      }
+      voices.push(
+        Voice::{
+          name: if role == "" || role == "main" { name } else { (name + " " + role).trim() },
+          language,
+          channels,
+          is_default: is_main,
+          ways: ways.to_imm(),
+        },
+      )
+    }
+  }
+  Ok(Period::{ start_us, end_us, pictures: pictures.to_imm(), voices: voices.to_imm() })
+}
+
+fn watch_of(base : String, m : dash::Mpd) -> Watch {
+  for t in m.utc_timings {
+    let v = t.value.unwrap_or("").trim()
+    match t.scheme_id_uri {
+      "urn:mpeg:dash:utc:direct:2014" | "urn:mpeg:dash:utc:direct:2012" => {
+        if let Some(us) = parse_date(v) {
+          return Watch::Said(us)
+        }
+      }
+      "urn:mpeg:dash:utc:http-xsdate:2014"
+      | "urn:mpeg:dash:utc:http-xsdate:2012"
+      | "urn:mpeg:dash:utc:http-iso:2014"
+      | "urn:mpeg:dash:utc:http-iso:2012" => {
+        if let Ok(url) = resolve(base, v.split(" ")[0]) {
+          return Watch::At(Place::{ url, range: None })
+        }
+      }
+      _ => ()
+    }
+  }
+  Watch::Own
+}
+
+/// `base` is where the manifest came from.
+fn parse_film(base : String, text : String) -> Result[Film, StreamError] {
+  if text.contains("xlink:href") {
+    return Err(StreamError::Unsupported("a DASH manifest whose parts lie elsewhere"))
+  }
+  let m = match dash::parse_with_limits(text, dash::DashLimits::default()) {
+    Ok(m) => m
+    Err(e) => return Err(bad_film(dash::dash_error_to_string(e)))
+  }
+  let is_live = m.mpd_type is dash::MpdType::Dynamic
+  let url = if m.locations.is_empty() {
+    ""
+  } else {
+    resolve(base, m.locations[0])?
+  }
+  let inner = below(base, m.base_urls)?
+  let whole = m.media_presentation_duration_us
+  let periods : Array[Period] = []
+  let left = Left::{ locked: false, other: false }
+  let mut at = Some(0L)
+  let n = m.periods.length()
+  for i, p in m.periods {
+    let start = match or(p.start_us, at) {
+      Some(s) => s
+      None => break // a period that is announced, and nobody knows for when
+    }
+    let next = if i + 1 < n {
+      m.periods[i + 1].start_us
+    } else {
+      None
+    }
+    let end = match (next, p.duration_us) {
+      (Some(e), _) => Some(e)
+      (None, Some(d)) => if d > MOST_AT_US { None } else { Some(start + d) }
+      (None, None) => if i + 1 < n { None } else { whole }
+    }
+    if start < 0L || start > MOST_AT_US || end.unwrap_or(start) > MOST_AT_US {
+      return Err(bad_film("times that are too large"))
+    }
+    if !periods.is_empty() {
+      let last = periods[periods.length() - 1]
+      if start < last.end_us.unwrap_or(last.start_us) {
+        return Err(bad_film("periods that go back"))
+      }
+    }
+    at = end
+    if end.unwrap_or(start + 1L) > start {
+      periods.push(period_of(p, inner, start, end, left)?)
+    }
+  }
+  let mut any = false
+  let check = fn(ways : ImmArray[Way]) -> Result[Unit, StreamError] {
+    for w in ways {
+      match w.shape {
+        Whole(place) if place.url == base => return Err(bad_film("a version that does not say where it is"))
+        // A live stream has none yet.
+        Made(t) if !is_live && t.times.is_empty() && t.length <= 0L =>
+        return Err(bad_film("a template that does not say how long segments are"))
+        _ => ()
+      }
+    }
+    Ok(())
+  }
+  for p in periods {
+    any = any || !p.pictures.is_empty() || !p.voices.is_empty()
+    check(p.pictures)?
+    for v in p.voices {
+      check(v.ways)?
+    }
+  }
+  if !any && left.locked {
+    return Err(StreamError::Unsupported("DRM"))
+  }
+  if !any && left.other {
+    return Err(StreamError::Unsupported("DASH with segments that are neither MP4 nor MPEG-TS"))
+  }
+  if !any {
+    return Err(bad_film("nothing to play"))
+  }
+  let since = m.availability_start_time_us.unwrap_or(0L)
+  if since.abs() > MOST_AT_US {
+    return Err(bad_film("times that are too large"))
+  }
+  Ok(
+    Film::{
+      url,
+      is_live,
+      periods: periods.to_imm(),
+      since_us: since,
+      update_ms: match m.minimum_update_period_us {
+        Some(us) if is_live => Some((us / 1000L).max(LEAST_UPDATE_MS))
+        _ => None
+      },
+      depth_us: m.time_shift_buffer_depth_us,
+      back_us: m.suggested_presentation_delay_us.unwrap_or(0L).min(MOST_US),
+      watch: if is_live { watch_of(base, m) } else { Watch::Own },
+    },
+  )
+}
+
+/// The index of a file (`sidx`), which came from `from` on.
+fn parse_index(data : Bytes, from : Int64) -> Result[ImmArray[Slice], StreamError] {
+  let bad = "an index that is damaged"
+  let (at, end) = match box_in(data, 0, data.length(), "sidx") {
+    Some(p) => p
+    None => return Err(bad_film(bad))
+  }
+  let wide = match number_at(data, at, 1) {
+    0L => 4
+    1L => 8
+    _ => return Err(bad_film("an index of a version that is not known"))
+  }
+  let head = at + 12 + 2 * wide
+  if head + 4 > end {
+    return Err(bad_film(bad))
+  }
+  let unit = number_at(data, at + 8, 4)
+  let mut start = number_at(data, at + 12, wide)
+  let first = number_at(data, at + 12 + wide, wide)
+  let count = number_at(data, head + 2, 2).to_int()
+  if unit < 1L || start < 0L || start > MOST_NUMBER || first < 0L || first > MOST_NUMBER / 2L || head + 4 + count * 12 > end {
+    return Err(bad_film(bad))
+  }
+  let mut place = from + end.to_int64() + first
+  let out : Array[Slice] = []
+  for i in 0..<count {
+    let p = head + 4 + i * 12
+    let size = number_at(data, p, 4)
+    let duration = number_at(data, p + 4, 4)
+    if size >= 2147483648L {
+      return Err(StreamError::Unsupported("an index of indexes"))
+    }
+    if size == 0L {
+      return Err(bad_film(bad))
+    }
+    out.push(Slice::{ from: place, length: size, start, duration, unit })
+    place = place + size
+    start = start + duration
+  }
+  Ok(out.to_imm())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Segments
+// ---------------------------------------------------------------------------------------------
+
+/// A film that is played. Its lanes have names in place of addresses: "v2" is the quality 2, "a1" the sound 1.
+val struct Dash {
+  film : Film
+  /// By quality, and by sound: what was found first, and what is looked for in every period.
+  ways : ImmArray[Way]
+  voices : ImmArray[Voice]
+  has_pictures : Bool
+  /// The time of the presentation at which the stream has 0.
+  origin_us : Int64
+  /// A live stream that has no segment yet has its 0 where the first one will begin.
+  is_begun : Bool
+  indexes : ImmArray[Index]
+  /// Indexes that are missing.
+  wanted : ImmArray[Place]
+  /// Nothing begins before the time of day came from there.
+  clock : Option[Place]
+  /// When to load the manifest again.
+  due_ms : Option[Int64]
+}
+
+val struct Listing {
+  list : ImmArray[Segment]
+  /// The time of the presentation at which there will be one more, without another manifest.
+  next_us : Option[Int64]
+  missing : ImmArray[Place]
+}
+
+fn family(codecs : String) -> String {
+  codecs.split(".")[0].split(",")[0].trim()
+}
+
+/// The version that is most like `like`: by its name, its codec, its height, and what it needs.
+fn nearest(ways : ImmArray[Way], like : Way) -> Option[Way] {
+  let mut best : Option[Way] = None
+  let far = fn(w : Way) -> (Int, Int, Int64) {
+    let other = family(w.codecs) != family(like.codecs)
+    let same = w.id == like.id && w.height == like.height && !other
+    (
+      if same { 0 } else if other { 2 } else { 1 },
+      if same { 0 } else { (w.height - like.height).abs() },
+      (w.bandwidth - like.bandwidth).abs(),
+    )
+  }
+  for w in ways {
+    match best {
+      Some(b) => {
+        let x = far(w)
+        let y = far(b)
+        if x.0 < y.0 || (x.0 == y.0 && (x.1 < y.1 || (x.1 == y.1 && x.2 < y.2))) {
+          best = Some(w)
+        }
+      }
+      None => best = Some(w)
+    }
+  }
+  best
+}
+
+/// The same sound in another period: by its name, its language, or else the one to begin with.
+fn same_voice(voices : ImmArray[Voice], like : Voice) -> Option[Voice] {
+  let mut best : Option[Voice] = None
+  let mut most = -1
+  for v in voices {
+    let mut n = if v.is_default { 1 } else { 0 }
+    n = n + (if v.language == like.language { 8 } else { 0 })
+    n = n + (if v.name == like.name { 4 } else { 0 })
+    n = n + (if v.channels == like.channels { 2 } else { 0 })
+    if n > most {
+      best = Some(v)
+      most = n
+    }
+  }
+  best
+}
+
+/// The best sound for a connection: an eighth of it at most, if there is one so small.
+fn sound_way(v : Voice, bandwidth : Int64) -> Way {
+  let mut best = v.ways[0]
+  for w in v.ways {
+    let fits = bandwidth == 0L || w.bandwidth <= bandwidth / 8L
+    let fitted = bandwidth == 0L || best.bandwidth <= bandwidth / 8L
+    if (fits && (!fitted || w.bandwidth > best.bandwidth)) || (!fits && !fitted && w.bandwidth < best.bandwidth) {
+      best = w
+    }
+  }
+  best
+}
+
+/// What the lane called `name` plays in a period.
+fn Dash::way_in(self : Dash, p : Period, name : String, bandwidth : Int64) -> Option[Way] {
+  let i = parse_number(name.slice(1, name.length())).unwrap_or(0L).to_int()
+  if name.starts_with("a") {
+    return match same_voice(p.voices, self.voices[i]) {
+      Some(v) => Some(sound_way(v, bandwidth))
+      None => None
+    }
+  }
+  if self.has_pictures {
+    return nearest(p.pictures, self.ways[i])
+  }
+  match same_voice(p.voices, self.voices[0]) {
+    Some(v) => nearest(v.ways, self.ways[i])
+    None => None
+  }
+}
+
+/// Segments of equal length: the tick at which the first begins, their length, how many there are, and the number of the
+/// first.
+val struct Row {
+  start : Int64
+  length : Int64
+  count : Int64
+  number : Int64
+}
+
+/// How many segments of `length` it takes to reach `us` from `from`, in ticks of `unit`. The last may go beyond it.
+fn count_to(us : Int64, unit : Int64, length : Int64) -> Int64 {
+  if us <= 0L {
+    return 0L
+  }
+  let ticks = us / 1000000L
+  if ticks >= MOST_NUMBER / unit {
+    return MOST_NUMBER / length
+  }
+  let n = ticks * unit + (us % 1000000L * unit + 999999L) / 1000000L
+  (n - 1L) / length + 1L
+}
+
+/// Without the first `n`.
+fn Row::without(self : Row, n : Int64) -> Row {
+  Row::{ start: self.start + n * self.length, length: self.length, count: self.count - n, number: self.number + n }
+}
+
+/// What of a row may be shown between two times of its own clock. A row can say billions, so nobody may walk along it to
+/// find out. Times are cut to whole microseconds here and there, hence a little more; `Maker::add` is exact.
+fn Row::between(self : Row, unit : Int64, from_us : Int64, until_us : Int64) -> Result[Row, StreamError] {
+  let begins = at_us(self.start, unit)?
+  let count = self.count.min(count_to(until_us - begins + 2L, unit, self.length))
+  let skip = (count_to(from_us - begins - 2L, unit, self.length) - 1L).max(0L).min(count)
+  Ok(Row::{ ..self, count }.without(skip))
+}
+
+struct Maker {
+  out : Array[Segment]
+  period : Period
+  way : Way
+  bounds : Bounds
+  origin_us : Int64
+  stretch : Int64
+  sound : Bool
+}
+
+/// One more segment, if any of it is shown in its period.
+fn Maker::add(self : Maker, place : Place, from_us : Int64, to_us : Int64) -> Result[Unit, StreamError] {
+  let start = self.period.start_us + from_us - self.origin_us
+  let end = self.period.start_us + to_us - self.origin_us
+  if start.abs() > MOST_US || end.abs() > MOST_US {
+    return Err(bad_film("times that are too large"))
+  }
+  if end <= self.bounds.from_us || start >= self.bounds.until_us || end <= start {
+    return Ok(())
+  }
+  // What lies outside is not shown.
+  let start = start.max(self.bounds.from_us)
+  let end = end.min(self.bounds.until_us)
+  if self.out.length().to_int64() >= MOST_SEGMENTS {
+    return Err(bad_film("too many segments"))
+  }
+  self.out.push(
+    Segment::{
+      place,
+      number: self.out.length().to_int64(),
+      date_us: None,
+      stretch: self.stretch,
+      start_us: start,
+      duration_us: end - start,
+      lock: None,
+      init: self.way.init,
+      gap: false,
+      quality: 0,
+      sound: self.sound,
+      is_sure: true,
+      bounds: Some(self.bounds),
+    },
+  )
+  Ok(())
+}
+
+fn at_us(ticks : Int64, unit : Int64) -> Result[Int64, StreamError] {
+  match ticks_us(ticks, unit) {
+    Some(us) => Ok(us)
+    None => Err(bad_film("times that are too large"))
+  }
+}
+
+fn sound_number(v : Int64) -> Result[Int64, StreamError] {
+  if v < 0L || v > MOST_NUMBER / 2L {
+    Err(bad_film("numbers that are too large"))
+  } else {
+    Ok(v)
+  }
+}
+
+/// The rows of a template. `now_us` counts from the start of the period, None for a recording. Also when there will be
+/// one more, by the same count.
+fn rows_of(p : Period, way : Way, t : Pattern, now_us : Option[Int64], depth_us : Option[Int64]) -> Result[
+  (Array[Row], Option[Int64]),
+  StreamError,
+] {
+  let rows : Array[Row] = []
+  let lasts = match p.end_us {
+    Some(e) => Some(e - p.start_us)
+    None => None
+  }
+  let offset = sound_number(way.offset)?
+  let mut number = sound_number(t.first)?
+  // How many of `length` from `start` on: up to the end, or as many as there are now.
+  let open_end = fn(start : Int64, length : Int64) -> Result[(Int64, Option[Int64]), StreamError] {
+    let begins = at_us(start - offset, way.unit)?
+    let all = match lasts {
+      Some(l) => Some(count_to(l - begins, way.unit, length))
+      None => None
+    }
+    match (now_us, all) {
+      (Some(now), _) => {
+        let there = (count_to(now - begins + 1L, way.unit, length) - 1L).max(0L)
+        if there >= all.unwrap_or(MOST_NUMBER) {
+          Ok((all.unwrap_or(0L), None))
+        } else {
+          if there + 1L > MOST_NUMBER / length {
+            return Err(bad_film("times that are too large"))
+          }
+          Ok((there, Some(begins + at_us((there + 1L) * length, way.unit)?)))
+        }
+      }
+      (None, Some(n)) => Ok((n, None))
+      (None, None) => Err(bad_film("a period that does not say how long it is"))
+    }
+  }
+  // How many of those that the clock alone counts are gone by now, where a live stream says how long it keeps them.
+  let gone = fn(begins : Int64, length : Int64, count : Int64) -> Int64 {
+    match (now_us, depth_us) {
+      (Some(now), Some(depth)) => (count_to(now - depth - begins, way.unit, length) - 1L).max(0L).min(count)
+      _ => 0L
+    }
+  }
+  let mut next : Option[Int64] = None
+  if t.times.is_empty() {
+    let length = sound_number(t.length)?
+    if length == 0L {
+      return Ok((rows, None))
+    }
+    let (count, more) = open_end(offset, length)?
+    if count > MOST_NUMBER / length || number > MOST_NUMBER - count {
+      return Err(bad_film("times that are too large"))
+    }
+    rows.push(Row::{ start: offset, length, count, number }.without(gone(0L, length, count)))
+    return Ok((rows, more))
+  }
+  let mut at = 0L
+  for i, e in t.times {
+    at = sound_number(e.t.unwrap_or(at))?
+    let length = e.d
+    if length <= 0L || length > MOST_NUMBER / 2L {
+      return Err(bad_film("a segment without a length"))
+    }
+    let mut skip = 0L
+    let count = if e.r >= 0L {
+      sound_number(e.r)? + 1L
+    } else {
+      let until = if i + 1 < t.times.length() {
+        t.times[i + 1].t
+      } else {
+        None
+      }
+      match until {
+        Some(u) => if u > at { (u - at - 1L) / length + 1L } else { 0L }
+        None => {
+          let (n, more) = open_end(at, length)?
+          next = more
+          skip = gone(at_us(at - offset, way.unit)?, length, n)
+          n
+        }
+      }
+    }
+    if count > MOST_NUMBER / 2L / length || number > MOST_NUMBER - count {
+      return Err(bad_film("times that are too large"))
+    }
+    if count > 0L {
+      rows.push(Row::{ start: at, length, count, number }.without(skip))
+    }
+    at = at + count * length
+    number = number + count
+  }
+  Ok((rows, next))
+}
+
+/// All segments of a lane, as far as they are there at `now_us`, a time of the presentation.
+fn Dash::segments(self : Dash, name : String, bandwidth : Int64, now_us : Int64) -> Result[Listing, StreamError] {
+  let out : Array[Segment] = []
+  let missing : Array[Place] = []
+  let mut next : Option[Int64] = None
+  let makers : Array[(Maker, Array[Row])] = []
+  for p in self.film.periods {
+    let way = match self.way_in(p, name, bandwidth) {
+      Some(w) => w
+      None => continue
+    }
+    let offset_us = at_us(way.offset, way.unit)?
+    let until = match p.end_us {
+      Some(e) => e - self.origin_us
+      None => MOST_AT_US
+    }
+    let maker = Maker::{
+      out,
+      period: p,
+      way,
+      bounds: Bounds::{
+        zero_us: offset_us - p.start_us + self.origin_us,
+        // Sound may be listed from a little earlier than the pictures: no time is below 0.
+        from_us: if self.film.is_live && self.is_begun {
+          (p.start_us - self.origin_us).max(0L)
+        } else {
+          p.start_us - self.origin_us
+        },
+        until_us: until,
+      },
+      origin_us: self.origin_us,
+      stretch: p.start_us,
+      sound: name.starts_with("a") || p.voices.is_empty() || !self.has_pictures,
+    }
+    let mut shown : Array[Row] = []
+    match way.shape {
+      Made(t) => {
+        let now = if self.film.is_live {
+          Some(now_us - SLACK_US - p.start_us)
+        } else {
+          None
+        }
+        let (rows, more) = rows_of(p, way, t, now, self.film.depth_us)?
+        if let Some(m) = more {
+          let at = m + p.start_us + SLACK_US
+          next = Some(at.min(next.unwrap_or(at)))
+        }
+        for r in rows {
+          let bounds = maker.bounds
+          let r = r.between(way.unit, bounds.from_us + bounds.zero_us, bounds.until_us + bounds.zero_us)?
+          if r.count > 0L {
+            shown.push(r)
+          }
+        }
+      }
+      _ => ()
+    }
+    makers.push((maker, shown))
+  }
+  // From the end: of a live stream the last ones are kept, a recording with too many is refused. No sum of all counts is
+  // made, which could be too large for a number. Some may be too short to be shown at all: they count too.
+  let mut room = if self.film.is_live { MOST_SEGMENTS / 2L } else { 2L * MOST_SEGMENTS }
+  for i in 0..<makers.length() {
+    let rows = makers[makers.length() - 1 - i].1
+    for j in 0..<rows.length() {
+      let r = rows[rows.length() - 1 - j]
+      let taken = r.count.min(room)
+      if taken < r.count && !self.film.is_live {
+        return Err(bad_film("too many segments"))
+      }
+      rows[rows.length() - 1 - j] = r.without(r.count - taken)
+      room = room - taken
+    }
+  }
+  for m in makers {
+    let (maker, rows) = m
+    let p = maker.period
+    let way = maker.way
+    let offset_us = at_us(way.offset, way.unit)?
+    match way.shape {
+      Made(t) => {
+        for r in rows {
+          if r.count == 0L {
+            continue
+          }
+          let mut from = at_us(r.start, way.unit)? - offset_us
+          for k in 0L..<r.count {
+            let tick = r.start + k * r.length
+            let to = at_us(tick + r.length, way.unit)? - offset_us
+            let time = if t.times.is_empty() { tick - way.offset } else { tick }
+            let address = expand(t.media, way.id, r.number + k, way.bandwidth, time)?
+            maker.add(Place::{ url: resolve(way.base, address)?, range: None }, from, to)?
+            from = to
+          }
+        }
+      }
+      Listed(places, length) => {
+        for i, place in places {
+          if places.length() == 1 && length <= 0L {
+            maker.add(place, 0L, lasting(p)?)?
+          } else {
+            let _ = sound_number(length)?
+            if length > MOST_NUMBER / (places.length().to_int64() + 1L) {
+              return Err(bad_film("times that are too large"))
+            }
+            maker.add(place, at_us(i.to_int64() * length, way.unit)?, at_us((i.to_int64() + 1L) * length, way.unit)?)?
+          }
+        }
+      }
+      Whole(place) => maker.add(place, 0L, lasting(p)?)?
+      Indexed(place) => {
+        let mut found = false
+        for x in self.indexes {
+          if x.place == place {
+            found = true
+            for s in x.slices {
+              let from = at_us(s.start, s.unit)? - offset_us
+              let to = at_us(s.start + s.duration, s.unit)? - offset_us
+              maker.add(Place::{ url: place.url, range: Some((s.from, s.length)) }, from, to)?
+            }
+            break
+          }
+        }
+        if !found && !missing.contains(place) {
+          missing.push(place)
+        }
+      }
+    }
+  }
+  Ok(Listing::{ list: out.to_imm(), next_us: next, missing: missing.to_imm() })
+}
+
+fn lasting(p : Period) -> Result[Int64, StreamError] {
+  match p.end_us {
+    Some(e) => Ok(e - p.start_us)
+    None => Err(bad_film("a period that does not say how long it is"))
+  }
+}
+
+/// `new` with the numbers that its segments have in `old`: a manifest gives them none that would last, only times.
+fn renumbered(old : ImmArray[Segment], new : ImmArray[Segment]) -> ImmArray[Segment] {
+  if old.is_empty() || new.is_empty() {
+    return new
+  }
+  let last = old[old.length() - 1]
+  let first = new[0]
+  let middle = first.start_us + first.duration_us / 2L
+  let by = if middle >= last.end_us() {
+    last.number + (if first.start_us - last.end_us() > NEAR_US { 2L } else { 1L })
+  } else if middle >= old[0].start_us {
+    old[segment_at(old, middle).min(old.length() - 1)].number
+  } else {
+    old[0].number - segment_at(new, old[0].start_us + old[0].duration_us / 2L).to_int64()
+  }
+  let out : Array[Segment] = []
+  for s in new {
+    out.push(Segment::{ ..s, number: s.number + by })
+  }
+  out.to_imm()
+}
+
+/// What there is to choose from: the period with the most versions says it.
+fn dash_of(film : Film, bandwidth : Int64) -> (Dash, Menu) {
+  let mut has_pictures = false
+  for p in film.periods {
+    has_pictures = has_pictures || !p.pictures.is_empty()
+  }
+  let mut best = film.periods[0]
+  let count = fn(p : Period) -> Int {
+    if has_pictures {
+      p.pictures.length() * 1000 + p.voices.length().min(999)
+    } else {
+      p.voices.length()
+    }
+  }
+  for p in film.periods {
+    if count(p) > count(best) {
+      best = p
+    }
+  }
+  let mut preset = 0
+  for i, v in best.voices {
+    if v.is_default && !best.voices[preset].is_default {
+      preset = i
+    }
+  }
+  // Several sounds without pictures are a choice of sounds, each in the version that fits.
+  let ways = if has_pictures {
+    best.pictures
+  } else if best.voices.length() == 1 {
+    best.voices[0].ways
+  } else {
+    [sound_way(best.voices[preset], bandwidth)]
+  }
+  let beside = if has_pictures && !best.voices.is_empty() {
+    sound_way(best.voices[preset], bandwidth).bandwidth
+  } else {
+    0L
+  }
+  let has_sounds = !best.voices.is_empty() && (has_pictures || best.voices.length() > 1)
+  let qualities : Array[Quality] = []
+  for i, w in ways {
+    qualities.push(
+      Quality::{
+        bandwidth: w.bandwidth + beside,
+        width: w.width,
+        height: w.height,
+        frames_per_1000_s: w.frames_per_1000_s,
+        codecs: w.codecs,
+        url: "v\{i}",
+        group: if has_sounds { "a" } else { "" },
+      },
+    )
+  }
+  let sounds : Array[Sound] = []
+  if has_sounds {
+    for i, v in best.voices {
+      sounds.push(
+        Sound::{
+          name: v.name,
+          language: v.language,
+          channels: v.channels,
+          is_default: i == preset,
+          group: "a",
+          url: Some("a\{i}"),
+        },
+      )
+    }
+  }
+  let dash = Dash::{
+    film,
+    ways,
+    voices: best.voices,
+    has_pictures,
+    origin_us: 0L,
+    is_begun: !film.is_live,
+    indexes: [],
+    wanted: [],
+    clock: None,
+    due_ms: None,
+  }
+  (dash, Menu::{ qualities: qualities.to_imm(), sounds: sounds.to_imm(), names: [] })
+}

@@ -150,6 +150,10 @@ struct State {
   root : String
   mut last_id : Int64
   mut menu : Option[Menu]
+  /// None: it is HLS.
+  mut dash : Option[Dash]
+  /// Microseconds since 1970 when `Bell::now_ms` was 0.
+  mut unix_us : Int64
   mut quality : Int
   mut sound : Option[Int]
   mut change : Option[Change]
@@ -184,6 +188,8 @@ let KEY_BYTES : Int64 = 16L
 let KEPT : Int = 16
 /// The most entries of `skipped`.
 let MOST_SKIPPED : Int = 10000
+/// No time at all.
+let NEVER_MS : Int64 = 9223372036854775807L
 /// How long a playlist may be due before a thread leaves a segment for it.
 let SPARE_MS : Int64 = 500L
 /// How much later than asked for a segment may begin and still be the one shown then.
@@ -206,12 +212,14 @@ fn no_lane() -> Lane {
   }
 }
 
-fn State::new(root : String, limits : Limits, now : Int64) -> State {
+fn State::new(root : String, limits : Limits, now : Int64, unix_us : Int64) -> State {
   State::{
     limits,
     root,
     last_id: 0L,
     menu: None,
+    dash: None,
+    unix_us: unix_us - now * 1000L,
     quality: 0,
     sound: None,
     change: None,
@@ -307,6 +315,15 @@ fn State::playlists(self : State) -> Array[Item] {
   if self.menu is None && !self.ready {
     out.push(shared_item(AskKind::Playlist, Place::{ url: self.root, range: None }))
   }
+  if let Some(d) = self.dash {
+    if let Some(place) = d.clock {
+      out.push(shared_item(AskKind::Playlist, place))
+    }
+    for place in d.wanted {
+      out.push(shared_item(AskKind::Playlist, place))
+    }
+    return out
+  }
   if let Some(c) = self.change {
     for load in [c.main, c.side] {
       if let Some(l) = load {
@@ -322,6 +339,12 @@ fn State::playlists(self : State) -> Array[Item] {
 /// The playlists to be loaded again, and when.
 fn State::reloads(self : State) -> Array[(Item, Int64)] {
   let out : Array[(Item, Int64)] = []
+  if let Some(d) = self.dash {
+    if let Some(at) = d.due_ms {
+      out.push((shared_item(AskKind::Playlist, Place::{ url: d.film.url, range: None }), at))
+    }
+    return out
+  }
   for lane in [self.main, self.side] {
     if let Some(l) = lane.live {
       out.push((shared_item(AskKind::Playlist, Place::{ url: lane.url, range: None }), l.due_ms))
@@ -418,10 +441,10 @@ fn State::plan(self : State, now : Int64) -> Plan {
       busy = busy + 1
     }
   }
+  let mut until = self.grows_ms()
   if busy >= self.limits.asks {
-    return Plan::Wait(None)
+    return Plan::Wait(until)
   }
-  let mut until : Option[Int64] = None
   let wanted = self.playlists()
   // Playlists to be loaded again go first, but by turns with the rest: on a slow connection one is always due.
   let again : Array[Item] = []
@@ -610,7 +633,8 @@ fn State::helps(self : State, n : Int, item : Item) -> Bool {
       }
     }
   } else if let Some(l) = lane.live {
-    if !lane.is_stale && l.due_ms <= ffmpeg::Bell::now_ms() {
+    // Segments of DASH that the clock brings are nothing that anybody asks for.
+    if self.dash is None && !lane.is_stale && l.due_ms <= ffmpeg::Bell::now_ms() {
       next = Some(shared_item(AskKind::Playlist, Place::{ url: lane.url, range: None }))
     }
   }
@@ -703,7 +727,10 @@ fn State::room(self : State, id : Int64, now : Int64) -> Option[Bool] {
 
 /// From when on nobody but those in `room` can be there to load a playlist again.
 fn State::overdue_ms(self : State) -> Option[Int64] {
-  let mut at : Option[Int64] = None
+  let mut at = match self.grows_ms() {
+    Some(t) => Some(t + SPARE_MS)
+    None => None
+  }
   for r in self.reloads() {
     let mut free = true
     for o in self.open {
@@ -727,6 +754,10 @@ fn State::settle(self : State, o : Open, got : Got) -> Unit {
   self.drop_open(o.id)
   self.late = only(self.late, fn(l) { l.item != o.item })
   if o.item.kind == AskKind::Playlist {
+    if self.is_clock(o.item) { // the machine has a clock of its own
+      self.start_dash(o.at_ms)
+      return
+    }
     if let Got::Bad(e) = got {
       self.fail(e)
     }
@@ -752,8 +783,16 @@ fn State::settle(self : State, o : Open, got : Got) -> Unit {
   self.have = kept.to_imm()
 }
 
-/// All bytes of `id` came. A playlist is still to be parsed, with these names.
-fn State::done(self : State, id : Int64, now : Int64) -> Option[(Open, ImmArray[(String, String)])] {
+/// What is to be read out of something that came whole.
+enum Reading {
+  /// With the names that it may use.
+  List(ImmArray[(String, String)])
+  Index(Int64)
+  Clock
+}
+
+/// All bytes of `id` came. A playlist is still to be parsed.
+fn State::done(self : State, id : Int64, now : Int64) -> Option[(Open, Reading)] {
   let o = match self.find(id) {
     Some(o) => o
     None => return None
@@ -771,7 +810,15 @@ fn State::done(self : State, id : Int64, now : Int64) -> Option[(Open, ImmArray[
       Some(m) => m.names
       None => []
     }
-    return Some((o, names))
+    return Some(
+      (
+        o,
+        match o.item.place.range {
+          Some((from, _)) => Reading::Index(from)
+          None => if self.is_clock(o.item) { Reading::Clock } else { Reading::List(names) }
+        },
+      ),
+    )
   }
   self.settle(
     o,
@@ -798,6 +845,34 @@ fn State::parsed(self : State, o : Open, parsed : Result[Parsed, StreamError], n
     Ok(p) => self.loaded(o, p, now)
     Err(e) => self.fail(e)
   }
+}
+
+/// An index, or the time of day, came and was read.
+fn State::read(self : State, o : Open, what : Read, now : Int64) -> Unit {
+  let mut there = false
+  for other in self.open {
+    there = there || other.id == o.id
+  }
+  if !there || self.closed {
+    return
+  }
+  self.drop_open(o.id)
+  self.late = only(self.late, fn(l) { l.item != o.item })
+  match what {
+    Slices(Ok(list)) => self.index_came(o.item.place, list, now)
+    Slices(Err(e)) => self.fail(e)
+    Time(us) => {
+      if let Some(t) = us {
+        self.unix_us = t - now * 1000L
+      }
+      self.start_dash(now)
+    }
+  }
+}
+
+enum Read {
+  Slices(Result[ImmArray[Slice], StreamError])
+  Time(Option[Int64])
 }
 
 fn State::info(self : State) -> Option[StreamInfo] {
@@ -1008,7 +1083,8 @@ fn splice(before : ImmArray[Segment], cut : Int, after : ImmArray[Segment]) -> I
 fn marked(list : ImmArray[Segment], quality : Int, sound : Bool) -> ImmArray[Segment] {
   let out : Array[Segment] = []
   for s in list {
-    out.push(Segment::{ ..s, quality, sound })
+    // A period of DASH without sound of its own has it among the pictures.
+    out.push(Segment::{ ..s, quality, sound: sound || (s.bounds is Some(_) && s.sound) })
   }
   out.to_imm()
 }
@@ -1044,7 +1120,7 @@ fn pick_sound(menu : Menu, q : Quality, sound : Option[Int]) -> Option[Sound] {
 }
 
 /// Starts to load what `quality` and `sound` need. What is loaded already is not loaded again.
-fn State::choose(self : State, quality : Int, sound : Option[Int]) -> Unit {
+fn State::choose(self : State, quality : Int, sound : Option[Int], now : Int64) -> Unit {
   let menu = match self.menu {
     Some(m) => m
     None => return
@@ -1063,13 +1139,16 @@ fn State::choose(self : State, quality : Int, sound : Option[Int]) -> Unit {
   } else if !self.limits.read.video && side is Some(_) {
     main = None
   }
+  if let Some(d) = self.dash {
+    self.dash = Some(Dash::{ ..d, wanted: [] })
+  }
   let load = fn(url : Option[String], lane : Lane) -> Option[Load] {
     match url {
       Some(u) => {
         let list = if self.ready && lane.url == u {
           Some(Loaded::{ list: lane.full, live: lane.live, is_placed: true })
         } else {
-          None
+          self.listed(u, now)
         }
         Some(Load::{ url: u, list })
       }
@@ -1168,18 +1247,28 @@ fn State::reloaded(self : State, n : Int, o : Open, media : Media, now : Int64) 
   } else {
     None
   }
+  self.renewed(n, came, live, is_new, now)
+  Ok(())
+}
+
+/// Puts what a lane has now, on the times it had, in the place of what it had before.
+fn State::renewed(self : State, n : Int, came : Option[ImmArray[Segment]], live : Option[Live], is_new : Bool, now : Int64) -> Unit {
+  let lane = self.lane(n)
   self.set_lane(n, Lane::{ ..lane, live, is_stale: !is_new })
   if is_new && lane.next >= lane.list.length() { // else it waits for a segment, not for the playlist
     self.heard(n, now)
   }
   let full = match came {
     Some(list) => marked(from_zero(list), self.quality_of(n), if n == 1 { true } else { self.side.url == "" })
-    None => return Ok(())
+    None => return
   }
   if lane.full.is_empty() {
     self.set_lane(n, Lane::{ ..self.lane(n), full, list: full })
     self.begin()
-    return Ok(())
+    return
+  }
+  if full.is_empty() {
+    return
   }
   let from = full[0].start_us
   let list : Array[Segment] = []
@@ -1228,7 +1317,6 @@ fn State::reloaded(self : State, n : Int, o : Open, media : Media, now : Int64) 
     }
   }
   self.set_lane(n, Lane::{ ..self.lane(n), full, list: list.to_imm(), next })
-  Ok(())
 }
 
 /// The quality that the playlist of a lane belongs to, whatever is chosen meanwhile.
@@ -1287,6 +1375,227 @@ fn State::followed(self : State, n : Int, at : Int64, url : String, full : ImmAr
   Lane::{ ..lane, url, full, list }
 }
 
+/// The best quality that fits, or else the smallest.
+fn State::first_quality(self : State, m : Menu) -> Int {
+  let mut best = 0
+  if self.limits.bandwidth > 0L {
+    for i, q in m.qualities {
+      let b = m.qualities[best].bandwidth
+      let fits = q.bandwidth <= self.limits.bandwidth
+      if (fits && (b > self.limits.bandwidth || q.bandwidth > b)) || (!fits && q.bandwidth < b) {
+        best = i
+      }
+    }
+  }
+  best
+}
+
+// ---------------------------------------------------------------------------------------------
+// DASH
+// ---------------------------------------------------------------------------------------------
+
+/// The time of the presentation.
+fn State::film_time(self : State, film : Film, now : Int64) -> Int64 {
+  self.unix_us + now * 1000L - film.since_us
+}
+
+fn State::is_clock(self : State, item : Item) -> Bool {
+  match self.dash {
+    Some(d) => match d.clock {
+      Some(place) => shared_item(AskKind::Playlist, place) == item
+      None => false
+    }
+    None => false
+  }
+}
+
+fn due_after(film : Film, at_ms : Int64) -> Option[Int64] {
+  match film.update_ms {
+    Some(ms) => Some(at_ms + ms.min(MOST_US / 1000L))
+    None => None
+  }
+}
+
+/// The first manifest. A live one needs the time of day, since it does not list what is there.
+fn State::film_came(self : State, film : Film, asked_ms : Int64, now : Int64) -> Unit {
+  let (dash, menu) = dash_of(film, self.limits.bandwidth)
+  self.menu = Some(menu)
+  let mut clock : Option[Place] = None
+  match film.watch {
+    Said(us) => self.unix_us = us - now * 1000L
+    At(place) => clock = Some(place)
+    Own => ()
+  }
+  self.dash = Some(Dash::{ ..dash, clock, due_ms: due_after(film, asked_ms) })
+  if clock is None {
+    self.start_dash(now)
+  }
+}
+
+/// Where the stream has its 0: with the first segment there is, or with the first period of a recording.
+fn State::start_dash(self : State, now : Int64) -> Unit {
+  let (d, m) = match (self.dash, self.menu) {
+    (Some(d), Some(m)) => (d, m)
+    _ => return
+  }
+  let d = Dash::{ ..d, clock: None, origin_us: d.film.periods[0].start_us }
+  self.dash = Some(d)
+  let quality = self.first_quality(m)
+  if d.film.is_live {
+    // Times that count from 1970 are too large before the origin is known: so it is looked for near now.
+    self.dash = Some(Dash::{ ..d, origin_us: self.film_time(d.film, now).max(d.origin_us) })
+  }
+  self.choose(quality, None, now)
+}
+
+/// The segments of a lane of DASH. None: an index is missing, which is then asked for, or it failed.
+fn State::listed(self : State, name : String, now : Int64) -> Option[Loaded] {
+  let d = match self.dash {
+    Some(d) => d
+    None => return None
+  }
+  let time = self.film_time(d.film, now)
+  let l = match d.segments(name, self.limits.bandwidth, time) {
+    Ok(l) => l
+    Err(e) => {
+      self.fail(e)
+      return None
+    }
+  }
+  if !d.is_begun && !l.list.is_empty() {
+    self.dash = Some(Dash::{ ..d, origin_us: d.origin_us + l.list[0].start_us, is_begun: true })
+    return self.listed(name, now)
+  }
+  if !l.missing.is_empty() {
+    let wanted = d.wanted.to_array()
+    for place in l.missing {
+      if !wanted.contains(place) {
+        wanted.push(place)
+      }
+    }
+    self.dash = Some(Dash::{ ..d, wanted: wanted.to_imm() })
+    return None
+  }
+  let mut target = 1000000L
+  for s in l.list {
+    target = target.max(s.duration_us)
+  }
+  let live = if d.film.is_live && (d.film.update_ms is Some(_) || l.next_us is Some(_)) {
+    Some(
+      Live::{
+        target_us: target.min(MOST_TARGET_S * 1000000L),
+        back_us: if d.film.back_us > 0L { d.film.back_us } else { 3L * target },
+        due_ms: match l.next_us {
+          Some(us) => ((us + d.film.since_us - self.unix_us) / 1000L + 1L).max(now + 1L)
+          None => NEVER_MS
+        },
+      },
+    )
+  } else {
+    None
+  }
+  Some(Loaded::{ list: l.list, live, is_placed: true })
+}
+
+/// When there will be more segments without another manifest.
+fn State::grows_ms(self : State) -> Option[Int64] {
+  let mut at : Option[Int64] = None
+  if self.dash is Some(_) {
+    for lane in [self.main, self.side] {
+      if let Some(l) = lane.live {
+        if l.due_ms != NEVER_MS {
+          at = Some(l.due_ms.min(at.unwrap_or(l.due_ms)))
+        }
+      }
+    }
+  }
+  at
+}
+
+/// Looks what there is by now. Whether there was anything to look at: it may have ended a lane, or the stream.
+fn State::grow(self : State, now : Int64) -> Bool {
+  let mut looked = false
+  if self.dash is Some(_) && self.ready && !self.closed && self.failed is None {
+    for n in 0..<2 {
+      if let Some(l) = self.lane(n).live {
+        if l.due_ms <= now {
+          self.regrow(n, now)
+          looked = true
+        }
+      }
+    }
+  }
+  looked
+}
+
+fn State::regrow(self : State, n : Int, now : Int64) -> Unit {
+  let lane = self.lane(n)
+  let l = match self.listed(lane.url, now) {
+    Some(l) => l
+    None => {
+      if let Some(live) = lane.live { // an index has to come first
+        self.set_lane(n, Lane::{ ..lane, live: Some(Live::{ ..live, due_ms: NEVER_MS }) })
+      }
+      return
+    }
+  }
+  let list = renumbered(lane.full, l.list)
+  let is_older = !list.is_empty() &&
+  !lane.full.is_empty() &&
+  list[list.length() - 1].number < lane.full[lane.full.length() - 1].number
+  let is_new = l.live is None ||
+  (!list.is_empty() && (lane.full.is_empty() || list[list.length() - 1].number > lane.full[lane.full.length() - 1].number))
+  self.renewed(n, if is_older && l.live is Some(_) { None } else { Some(list) }, l.live, is_new, now)
+}
+
+/// The manifest of a live stream came again.
+fn State::film_again(self : State, film : Film, asked_ms : Int64, now : Int64) -> Unit {
+  let d = match self.dash {
+    Some(d) => d
+    None => return
+  }
+  self.dash = Some(Dash::{ ..d, film, due_ms: due_after(film, asked_ms) })
+  for n in 0..<2 {
+    if self.ready && self.lane(n).live is Some(_) && self.failed is None {
+      self.regrow(n, now)
+    }
+  }
+  self.refill(now)
+}
+
+fn State::index_came(self : State, place : Place, slices : ImmArray[Slice], now : Int64) -> Unit {
+  let d = match self.dash {
+    Some(d) => d
+    None => return
+  }
+  self.dash = Some(
+    Dash::{ ..d, indexes: plus(d.indexes, Index::{ place, slices }), wanted: only(d.wanted, fn(p) { p != place }) },
+  )
+  self.refill(now)
+  for n in 0..<2 {
+    if self.ready && self.lane(n).live is Some(_) && self.failed is None {
+      self.regrow(n, now)
+    }
+  }
+}
+
+/// Tries again to list what a choice waits for.
+fn State::refill(self : State, now : Int64) -> Unit {
+  if let Some(c) = self.change {
+    let fill = fn(load : Option[Load]) -> Option[Load] {
+      match load {
+        Some(l) if l.list is None => Some(Load::{ ..l, list: self.listed(l.url, now) })
+        _ => load
+      }
+    }
+    self.change = Some(Change::{ ..c, main: fill(c.main), side: fill(c.side) })
+    if self.failed is None {
+      self.apply()
+    }
+  }
+  self.prune()
+}
+
 /// A playlist that was asked for came.
 fn State::loaded(self : State, o : Open, parsed : Parsed, now : Int64) -> Unit {
   let item = o.item
@@ -1298,18 +1607,19 @@ fn State::loaded(self : State, o : Open, parsed : Parsed, now : Int64) -> Unit {
         return
       }
       self.menu = Some(m)
-      let mut best = 0
-      if self.limits.bandwidth > 0L { // the best that fits, or else the smallest
-        for i, q in m.qualities {
-          let b = m.qualities[best].bandwidth
-          let fits = q.bandwidth <= self.limits.bandwidth
-          if (fits && (b > self.limits.bandwidth || q.bandwidth > b)) || (!fits && q.bandwidth < b) {
-            best = i
-          }
-        }
-      }
-      self.choose(best, None)
+      self.choose(self.first_quality(m), None, now)
     }
+    Film(film) => {
+      let film = if film.url == "" { Film::{ ..film, url: item.place.url } } else { film }
+      if self.dash is Some(_) {
+        self.film_again(film, o.at_ms, now)
+      } else if is_root {
+        self.film_came(film, o.at_ms, now)
+      } else {
+        self.fail(StreamError::BadPlaylist("a DASH manifest within a playlist"))
+      }
+    }
+    _ if self.dash is Some(_) => self.fail(StreamError::BadPlaylist("a playlist in the place of a DASH manifest"))
     Segments(media) => {
       let loaded = Loaded::{
         list: media.list,
@@ -1497,7 +1807,8 @@ fn State::take_work(self : State, n : Int) -> Option[Work] {
         init,
         init_key,
         is_new: !goes_on,
-        is_live: lane.live is Some(_) || lane.tick is Some(_),
+        // DASH says exactly when a segment is.
+        is_live: s.bounds is None && (lane.live is Some(_) || lane.tick is Some(_)),
         epoch: self.epoch,
       },
     )

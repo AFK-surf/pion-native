@@ -99,3 +99,11 @@ test "pauses between tries" {
     expect(pause_ms(tries) == MAX_PAUSE_MS, "\{tries} tries")
   }
 }
+
+test "the kind of address that answered last comes first" {
+  let all = ["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"]
+  assert(in_order(all, 0).join(" ") == all.join(" "))
+  assert(in_order(all, 4).join(" ") == "192.0.2.1 192.0.2.2 2001:db8::1 2001:db8::2")
+  assert(in_order(all, 6).join(" ") == "2001:db8::1 2001:db8::2 192.0.2.1 192.0.2.2")
+  assert(in_order([], 4).length() == 0)
+}

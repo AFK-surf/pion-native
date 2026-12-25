@@ -9,10 +9,17 @@ rev = "5600daca55e2118d61f851ce35bdbd31e94ab6a9"
 subdir = "packages/crypto"
 
 [[package]]
+name = "dash"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:dash-v0.2.0"
+rev = "fb0bc0658502440fee3b52766f1aff54e18d0e43"
+subdir = "packages/dash"
+
+[[package]]
 name = "hls"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:hls-v0.1.2"
-rev = "d36c0806f12fd8a9ddf6300abc64f2f35b996713"
+ref = "tag:hls-v0.1.3"
+rev = "fb0bc0658502440fee3b52766f1aff54e18d0e43"
 subdir = "packages/hls"
 
 [[package]]

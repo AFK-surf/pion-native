@@ -45,6 +45,18 @@ val struct Segment {
   quality : Int
   /// Whether its sound is to be played. Not when that comes in segments of its own.
   sound : Bool
+  /// DASH alone.
+  bounds : Option[Bounds]
+}
+
+/// How a period of DASH lies on the stream's time.
+#derive(Eq)
+val struct Bounds {
+  /// What the clock within the segments says at the stream's time 0.
+  zero_us : Int64
+  /// Nothing before and nothing behind is shown.
+  from_us : Int64
+  until_us : Int64
 }
 
 fn Segment::end_us(self : Segment) -> Int64 {
@@ -107,6 +119,7 @@ val struct Media {
 enum Parsed {
   Menu(Menu)
   Segments(Media)
+  Film(Film)
 }
 
 fn resolve(base : String, address : String) -> Result[String, StreamError] {
@@ -330,6 +343,7 @@ fn segments_of(base : String, media : hls::MediaPlaylist) -> Result[ImmArray[Seg
         gap: s.gap,
         quality: 0,
         sound: true,
+        bounds: None,
       },
     )
     at = at + s.duration_us
@@ -430,7 +444,7 @@ fn parse_playlist(base : String, data : Bytes, names : ImmArray[(String, String)
     text
   }
   if start.trim().starts_with("<") && (text.contains("<MPD") || text.contains("urn:mpeg:dash:schema:mpd")) {
-    return Err(StreamError::Unsupported("DASH"))
+    return Ok(Parsed::Film(parse_film(base, start)?))
   }
   // Not the strict one: many servers break rules that change nothing about what is to be played.
   match hls::parse_playlist_lenient(text, hls::HlsLimits::default(), names.to_array(), query) {

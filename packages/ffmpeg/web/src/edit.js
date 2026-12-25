@@ -584,8 +584,8 @@ export function soundFilters(sound, edit, fromUs) {
   return f.join(',');
 }
 
-/** The most images that can lie on a video. */
-export const MAX_OVERLAYS = 200;
+/** The most images that can lie on a video: hours of captions, each of which is one. */
+export const MAX_OVERLAYS = 10_000;
 
 /**
  * Number `i` of the images laid on the edited video, but for the image: where it lies, in shares of the picture (it may

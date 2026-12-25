@@ -287,7 +287,7 @@ class Media {
 
   /**
    * What `plan` and `export` get as `overlays`, for the worker: `[{ image, x, y, width, height, fromUs, untilUs }]`, each an ImageBitmap
-   * that lies on the edited video for a while, later ones on top. Those that are not seen are left out.
+   * or a Blob of an image file that lies on the edited video for a while, later ones on top. Those that are not seen are left out.
    */
   over(overlays, edit, size) {
     if (!Array.isArray(overlays) || overlays.length > MAX_OVERLAYS) throw new EngineError({ reason: 'bad-edit', message: 'edit.overlays is not possible' });
@@ -295,7 +295,7 @@ class Media {
     const all = this.completed(edit);
     return overlays.map((given, index) => {
       const { image, ...overlay } = given ?? {};
-      if (!(image instanceof ImageBitmap) || image.width === 0) throw new EngineError({ reason: 'bad-edit', message: `edit.overlays[${index}].image is not possible` });
+      if (!(image instanceof Blob ? image.size > 0 : image instanceof ImageBitmap && image.width > 0)) throw new EngineError({ reason: 'bad-edit', message: `edit.overlays[${index}].image is not possible` });
       return { ...checked(() => completeOverlay(overlay, index)), image };
     }).filter((overlay) => isSeen(overlay, all, size));
   }

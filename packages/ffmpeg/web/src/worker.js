@@ -10,7 +10,7 @@ import { decoderFor, nextEncoder } from './codecs.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
 import { samplesOf } from './samples.js';
-import { breathe, copyPictures, inputsOf, madeBy, outsideEncoder, overlayPixels, transcode } from './transcode.js';
+import { breathe, copyPictures, inputsOf, madeBy, outsideEncoder, transcode } from './transcode.js';
 import { isCutShort, isIndexCutOff } from './whole.js';
 
 const NO_STREAM = -10004;
@@ -314,68 +314,70 @@ const ops = {
     }
   },
 
-  async export({ file, edit: given, size, copy, sound, sounds = [], overlays = [], handle, name, sink, signal, tell }) {
-    const ff = await ffmpeg();
-    const started = performance.now();
-    const edit = complete(given, durations(file));
-    let fellBack = null;
-    let pixels;
+  async export(what) {
     try {
-      pixels = overlayPixels(overlays, size);
+      return await exported(what);
     } finally {
-      for (const { image } of overlays) image.close();
-    }
-    // First without encoding anything (whole file or multi-part cut, with H.264 GOP bridges when cuts are non-keyframe),
-    // then with new sound, and only then with new pictures.
-    const copyPlan = copy === 'auto' ? await planCopy(ff, { ...file, edit, size, sound, sounds, overlays, signal }) : { possible: false };
-    const can = copyPlan.possible;
-    const lossless = can && sound && soundStays(file, edit) ? [!copyPlan.smart && isWholeFile(file, edit) ? COPY.ALL : COPY.PARTS] : [];
-    for (const what of can ? [...lossless, COPY.PICTURES] : []) {
-      signal.throwIfAborted();
-      const output = await openOutput(handle, name, sink);
-      try {
-        const done = await copyPictures(ff, {
-          blob: file.blob, info: file.info, inputs: copyPlan.inputs ?? null, output, edit, size, copy: what, sound,
-          smartRuns: copyPlan.runs ?? null, smartDecoders: copyPlan.smartDecoders ?? null, smartEncoder: copyPlan.smartEncoder ?? null,
-          signal,
-          onProgress: (progress) => tell({ progress, decodedBy: null, encodedBy: null }),
-        });
-        const made = await output.close();
-        return { ...done, copied: true, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
-      } catch (error) {
-        await output.abort();
-        signal.throwIfAborted();
-        if (!error.copying) throw error;
-        fellBack = error.message;
-        if (error.videoCopyFailed) break;
-      }
-    }
-    const how = await inputsOf(sourcesOf(file), edit, file.prefer);
-    const { inputs } = how;
-    let encoder = inputs[0].stream === null ? null : await outsideEncoder(size, file.prefer);
-    for (;;) {
-      signal.throwIfAborted();
-      const output = await openOutput(handle, name, sink);
-      try {
-        const done = await naming(how, () => transcode(ff, {
-          ...how, output, edit, size, sound, sounds, overlays: pixels, encoder, signal,
-          onProgress: (progress) => tell({ progress, ...madeBy(inputs, encoder) }),
-        }));
-        const made = await output.close();
-        return { ...done, copied: false, encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
-      } catch (error) {
-        await output.abort();
-        signal.throwIfAborted();
-        // The browser said it can and then could not: once more with FFmpeg in its place, for that file.
-        const failed = error.input === undefined ? inputs : [inputs[error.input]];
-        if (error.outside === 'decode' && failed.some((one) => one.decoder !== null)) for (const one of failed) one.decoder = null;
-        else if (error.outside === 'encode' && encoder !== null) encoder = await nextEncoder(encoder);
-        else throw error;
-        fellBack = error.message;
-      }
+      for (const { image } of what.overlays ?? []) if (image instanceof ImageBitmap) image.close();
     }
   },
 };
+
+async function exported({ file, edit: given, size, copy, sound, sounds = [], overlays = [], handle, name, sink, signal, tell }) {
+  const ff = await ffmpeg();
+  const started = performance.now();
+  const edit = complete(given, durations(file));
+  let fellBack = null;
+  // First without encoding anything (whole file or multi-part cut, with H.264 GOP bridges when cuts are non-keyframe),
+  // then with new sound, and only then with new pictures.
+  const copyPlan = copy === 'auto' ? await planCopy(ff, { ...file, edit, size, sound, sounds, overlays, signal }) : { possible: false };
+  const can = copyPlan.possible;
+  const lossless = can && sound && soundStays(file, edit) ? [!copyPlan.smart && isWholeFile(file, edit) ? COPY.ALL : COPY.PARTS] : [];
+  for (const what of can ? [...lossless, COPY.PICTURES] : []) {
+    signal.throwIfAborted();
+    const output = await openOutput(handle, name, sink);
+    try {
+      const done = await copyPictures(ff, {
+        blob: file.blob, info: file.info, inputs: copyPlan.inputs ?? null, output, edit, size, copy: what, sound,
+        smartRuns: copyPlan.runs ?? null, smartDecoders: copyPlan.smartDecoders ?? null, smartEncoder: copyPlan.smartEncoder ?? null,
+        signal,
+        onProgress: (progress) => tell({ progress, decodedBy: null, encodedBy: null }),
+      });
+      const made = await output.close();
+      return { ...done, copied: true, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
+    } catch (error) {
+      await output.abort();
+      signal.throwIfAborted();
+      if (!error.copying) throw error;
+      fellBack = error.message;
+      if (error.videoCopyFailed) break;
+    }
+  }
+  const how = await inputsOf(sourcesOf(file), edit, file.prefer);
+  const { inputs } = how;
+  let encoder = inputs[0].stream === null ? null : await outsideEncoder(size, file.prefer);
+  for (;;) {
+    signal.throwIfAborted();
+    const output = await openOutput(handle, name, sink);
+    try {
+      const done = await naming(how, () => transcode(ff, {
+        ...how, output, edit, size, sound, sounds, overlays, encoder, signal,
+        onProgress: (progress) => tell({ progress, ...madeBy(inputs, encoder) }),
+      }));
+      const made = await output.close();
+      return { ...done, copied: false, encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack };
+    } catch (error) {
+      await output.abort();
+      signal.throwIfAborted();
+      // The browser said it can and then could not: once more with FFmpeg in its place, for that file.
+      const failed = error.input === undefined ? inputs : [inputs[error.input]];
+      if (error.outside === 'decode' && failed.some((one) => one.decoder !== null)) for (const one of failed) one.decoder = null;
+      else if (error.outside === 'encode' && encoder !== null) encoder = await nextEncoder(encoder);
+      else throw error;
+      fellBack = error.message;
+    }
+  }
+}
 
 const inputsFor = (file, edit) => inputsOf(sourcesOf(file), complete(edit, durations(file)), file.prefer);
 

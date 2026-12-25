@@ -364,10 +364,19 @@ typedef struct copied {
 typedef struct overlay {
     int64_t from_us, until_us; // in the output
     int x, y, width, height;   // all even
-    uint8_t *stays[2];         // of the light and of the colours
+    uint8_t *stays[2];         // of the light and of the colours; NULL until the first picture it lies on
     uint16_t *adds[3];
+    uint8_t *packed; // the image as it was given, by `pack`, until then
+    int left, top;   // of the pixels at its left and above it, 1 where it begins between those that share colours
+    int given_width, given_height;
     struct overlay *next; // lies on this one
 } overlay_t;
+
+static void overlay_free(overlay_t *o) {
+    free(o->adds[0]); // and what the others point to
+    free(o->packed);
+    free(o);
+}
 
 typedef struct job {
     reader_t *r;
@@ -510,7 +519,7 @@ static void job_free(job_t *j) {
     while (j->overlays != NULL) {
         overlay_t *o = j->overlays;
         j->overlays = o->next;
-        free(o); // and what it points to
+        overlay_free(o);
     }
     free(j->parts);
     free(j->texts);
@@ -646,6 +655,107 @@ static void lay_row(uint8_t *below, const uint8_t *stays, const uint16_t *adds, 
     }
 }
 
+// `n` pixels, those that are alike one after the other as one. An image of words is nearly all of them, and a video can
+// have thousands: each piece is a number and that many pixels, or, with the highest bit set, one that is there so many times.
+static uint8_t *pack(const uint8_t *rgba, size_t n) {
+    size_t size = 0;
+    uint8_t *out = NULL;
+    for (int writes = 0; writes < 2; writes++) {
+        size_t to = 0;
+        for (size_t i = 0; i < n;) {
+            size_t same = 1;
+            while (i + same < n && same < 128 && memcmp(rgba + i * 4, rgba + (i + same) * 4, 4) == 0) {
+                same++;
+            }
+            size_t others = 0;
+            while (same < 2 && i + others < n && others < 128 &&
+                   (i + others + 1 == n || memcmp(rgba + (i + others) * 4, rgba + (i + others + 1) * 4, 4) != 0)) {
+                others++;
+            }
+            const size_t bytes = same < 2 ? others * 4 : 4;
+            if (writes) {
+                out[to] = (uint8_t)(same < 2 ? others - 1 : 128 + same - 1);
+                memcpy(out + to + 1, rgba + i * 4, bytes);
+            }
+            to += 1 + bytes;
+            i += same < 2 ? others : same;
+        }
+        size = to;
+        if (!writes && (out = malloc(size)) == NULL) {
+            return NULL;
+        }
+    }
+    return out;
+}
+
+static void unpack(const uint8_t *packed, uint8_t *rgba, size_t n) {
+    for (size_t i = 0; i < n;) {
+        const size_t many = (size_t)(*packed & 127) + 1;
+        if (*packed++ & 128) {
+            for (size_t k = 0; k < many; k++) {
+                memcpy(rgba + (i + k) * 4, packed, 4);
+            }
+            packed += 4;
+        } else {
+            memcpy(rgba + i * 4, packed, many * 4);
+            packed += many * 4;
+        }
+        i += many;
+    }
+}
+
+// Makes what is laid on the pictures of the image `o` was given.
+static int overlay_ready(const job_t *j, overlay_t *o) {
+    const size_t w = (size_t)o->width, tall = (size_t)o->height, n = w * tall;
+    const size_t left = (size_t)o->left, top = (size_t)o->top, width = (size_t)o->given_width, height = (size_t)o->given_height;
+    uint8_t *rgba = malloc(width * height * 4);
+    uint16_t *adds = calloc(1, n * 2 + n / 4 * 2 * 2 + n + n / 4);
+    if (rgba == NULL || adds == NULL) {
+        free(rgba);
+        free(adds);
+        return AVERROR(ENOMEM);
+    }
+    unpack(o->packed, rgba, width * height);
+    free(o->packed);
+    o->packed = NULL;
+    o->adds[0] = adds;
+    o->adds[1] = o->adds[0] + n;
+    o->adds[2] = o->adds[1] + n / 4;
+    o->stays[0] = (uint8_t *)(o->adds[2] + n / 4);
+    o->stays[1] = o->stays[0] + n;
+    // Light and colours in studio range, in the matrix of the output.
+    const AVLumaCoefficients *of = av_csp_luma_coeffs_from_avcsp(j->bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M);
+    const double kr = av_q2d(of->cr), kg = av_q2d(of->cg), kb = av_q2d(of->cb);
+    memset(o->stays[0], 255, n);
+    for (size_t row = 0; row < tall; row += 2) {
+        for (size_t col = 0; col < w; col += 2) {
+            int alpha = 0;
+            double u = 0, v = 0; // of the four, each times its alpha
+            for (size_t i = 0; i < 4; i++) {
+                const size_t to_x = col + (i & 1), to_y = row + (i >> 1);
+                if (to_x < left || to_y < top || to_x >= left + width || to_y >= top + height) {
+                    continue;
+                }
+                const uint8_t *p = rgba + ((to_y - top) * width + to_x - left) * 4;
+                const double light = kr * p[0] + kg * p[1] + kb * p[2];
+                o->stays[0][to_y * w + to_x] = (uint8_t)(255 - p[3]);
+                o->adds[0][to_y * w + to_x] = (uint16_t)lrint((16 + light * 219 / 255) * p[3]);
+                alpha += p[3];
+                u += (128 + (p[2] - light) / (2 * (1 - kb)) * 224 / 255) * p[3];
+                v += (128 + (p[0] - light) / (2 * (1 - kr)) * 224 / 255) * p[3];
+            }
+            const size_t to = row / 2 * (w / 2) + col / 2;
+            const int mean = (alpha + 2) / 4;
+            o->stays[1][to] = (uint8_t)(255 - mean);
+            // As much as goes away comes back, else what is below would get a tint.
+            o->adds[1][to] = (uint16_t)(alpha == 0 ? 0 : lrint(u / alpha * mean));
+            o->adds[2][to] = (uint16_t)(alpha == 0 ? 0 : lrint(v / alpha * mean));
+        }
+    }
+    free(rgba);
+    return 0;
+}
+
 // The next picture of the output into `j->out`, as `chain_pull` says, with the overlays that are seen at its time.
 static int pull_video(job_t *j) {
     AVFrame *f = j->out;
@@ -655,8 +765,15 @@ static int pull_video(job_t *j) {
     }
     const int64_t us = av_rescale_q(f->pts, av_buffersink_get_time_base(j->video.sink), US);
     int is_mine = 0; // a picture that is shown again shares its memory with the one before
-    for (const overlay_t *o = j->overlays; o != NULL; o = o->next) {
-        if (us < o->from_us || us >= o->until_us) {
+    for (overlay_t **at = &j->overlays; *at != NULL;) {
+        overlay_t *o = *at;
+        if (us >= o->until_us) { // the pictures only go on
+            *at = o->next;
+            overlay_free(o);
+            continue;
+        }
+        at = &o->next;
+        if (us < o->from_us) {
             continue;
         }
         if (f->format != AV_PIX_FMT_YUV420P || o->x + o->width > f->width || o->y + o->height > f->height) {
@@ -669,13 +786,16 @@ static int pull_video(job_t *j) {
             }
             is_mine = 1;
         }
+        if (o->adds[0] == NULL && (rc = overlay_ready(j, o)) < 0) {
+            return rc;
+        }
         for (int plane = 0; plane < 3; plane++) {
             const int half = plane > 0;
             const int w = o->width >> half, h = o->height >> half;
             for (int y = 0; y < h; y++) {
-                const size_t at = (size_t)y * (size_t)w;
-                lay_row(f->data[plane] + (ptrdiff_t)((o->y >> half) + y) * f->linesize[plane] + (o->x >> half), o->stays[half] + at,
-                        o->adds[plane] + at, w);
+                const size_t row = (size_t)y * (size_t)w;
+                lay_row(f->data[plane] + (ptrdiff_t)((o->y >> half) + y) * f->linesize[plane] + (o->x >> half), o->stays[half] + row,
+                        o->adds[plane] + row, w);
             }
         }
     }
@@ -5125,49 +5245,16 @@ int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t widt
         (int64_t)y + height > out->height || from_us < 0 || until_us <= from_us) {
         return leave(s, PION_FFMPEG_E_BAD_ARG);
     }
-    // Colours belong to four pixels, so the image gets an empty line where it begins or ends between them.
-    const int left = x & 1, top = y & 1;
-    const size_t w = (size_t)(left + width + 1) & ~(size_t)1, tall = (size_t)(top + height + 1) & ~(size_t)1;
-    const size_t n = w * tall;
-    overlay_t *o = calloc(1, sizeof(*o) + n * 2 + n / 4 * 2 * 2 + n + n / 4);
-    if (o == NULL) {
+    overlay_t *o = calloc(1, sizeof(*o));
+    uint8_t *packed = o == NULL ? NULL : pack(rgba, (size_t)width * (size_t)height);
+    if (packed == NULL) {
+        free(o);
         return leave(s, PION_FFMPEG_E_NOMEM);
     }
-    *o = (overlay_t){.from_us = from_us, .until_us = until_us, .x = x - left, .y = y - top, .width = (int)w, .height = (int)tall};
-    o->adds[0] = (uint16_t *)(o + 1);
-    o->adds[1] = o->adds[0] + n;
-    o->adds[2] = o->adds[1] + n / 4;
-    o->stays[0] = (uint8_t *)(o->adds[2] + n / 4);
-    o->stays[1] = o->stays[0] + n;
-    // Light and colours in studio range, in the matrix of the output.
-    const AVLumaCoefficients *of = av_csp_luma_coeffs_from_avcsp(j->bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M);
-    const double kr = av_q2d(of->cr), kg = av_q2d(of->cg), kb = av_q2d(of->cb);
-    memset(o->stays[0], 255, n);
-    for (size_t row = 0; row < tall; row += 2) {
-        for (size_t col = 0; col < w; col += 2) {
-            int alpha = 0;
-            double u = 0, v = 0; // of the four, each times its alpha
-            for (size_t i = 0; i < 4; i++) {
-                const size_t to_x = col + (i & 1), to_y = row + (i >> 1);
-                if (to_x < (size_t)left || to_y < (size_t)top || to_x >= (size_t)(left + width) || to_y >= (size_t)(top + height)) {
-                    continue;
-                }
-                const uint8_t *p = rgba + ((to_y - (size_t)top) * (size_t)width + to_x - (size_t)left) * 4;
-                const double light = kr * p[0] + kg * p[1] + kb * p[2];
-                o->stays[0][to_y * w + to_x] = (uint8_t)(255 - p[3]);
-                o->adds[0][to_y * w + to_x] = (uint16_t)lrint((16 + light * 219 / 255) * p[3]);
-                alpha += p[3];
-                u += (128 + (p[2] - light) / (2 * (1 - kb)) * 224 / 255) * p[3];
-                v += (128 + (p[0] - light) / (2 * (1 - kr)) * 224 / 255) * p[3];
-            }
-            const size_t to = row / 2 * (w / 2) + col / 2;
-            const int mean = (alpha + 2) / 4;
-            o->stays[1][to] = (uint8_t)(255 - mean);
-            // As much as goes away comes back, else what is below would get a tint.
-            o->adds[1][to] = (uint16_t)(alpha == 0 ? 0 : lrint(u / alpha * mean));
-            o->adds[2][to] = (uint16_t)(alpha == 0 ? 0 : lrint(v / alpha * mean));
-        }
-    }
+    // Colours belong to four pixels, so the image gets an empty line where it begins or ends between them.
+    const int left = x & 1, top = y & 1;
+    *o = (overlay_t){.from_us = from_us, .until_us = until_us, .x = x - left, .y = y - top, .width = (left + width + 1) & ~1,
+                     .height = (top + height + 1) & ~1, .packed = packed, .left = left, .top = top, .given_width = width, .given_height = height};
     overlay_t **last = &j->overlays;
     while (*last != NULL) {
         last = &(*last)->next;

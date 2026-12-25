@@ -107,8 +107,9 @@ They are no part of the edit, since files are no plain data.
 where there are `sounds`, and where a `volume` is above 1. The sound of the export has two channels at 48 kHz then, and its
 pictures are encoded (`plan` says `volume` for a copy). Without either the sound is left as loud as it is.
 
-**Images on the video**, such as titles: `overlays` is `[{ image, x, y, width, height, fromUs, untilUs }]`, at most 200, for
-`plan` and `export`. `image` is an `ImageBitmap`, which stays the page's; where it lies is said in shares of the picture (0 to 1; it may
+**Images on the video**, such as titles: `overlays` is `[{ image, x, y, width, height, fromUs, untilUs }]`, at most 10,000, for
+`plan` and `export`. `image` is an `ImageBitmap`, which stays the page's, or a `Blob` of an image file (a PNG), which takes far less
+memory where there are hundreds, as with captions; where it lies is said in shares of the picture (0 to 1; it may
 reach beyond the edges, which cut it) and when in the edited video, `untilUs` not included. Without these it covers all of
 it, from beginning to end. A later one lies on top. An image that has exactly the pixels it covers is laid on as it is, so a
 page draws a title for the `width` and `height` of `plan`, on edges that are whole pixels; others are made larger or

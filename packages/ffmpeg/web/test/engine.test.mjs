@@ -191,15 +191,15 @@ async function enginePage(chrome) {
       });
     };
     window.opened = (sounds, by) => Promise.all(sounds.map(async ({ name, ...sound }) => ({ ...sound, media: await load(name, by) })));
-    /** An overlay whose image has `pixels` and is of one `colour`, but for a black dot in its middle. */
-    window.painted = async ({ pixels: [w, h], colour, ...place }) => {
+    /** An overlay whose image has `pixels` and is of one `colour`, but for a black dot in its middle; as `file`, that of a PNG. */
+    window.painted = async ({ pixels: [w, h], colour, file = false, ...place }) => {
       const c = new OffscreenCanvas(w, h).getContext('2d');
       c.fillStyle = colour;
       c.fillRect(0, 0, w, h);
       c.clearRect(w / 2 - 4, h / 2 - 4, 8, 8);
       c.fillStyle = '#000';
       c.fillRect(w / 2 - 4, h / 2 - 4, 8, 8);
-      return { ...place, image: await createImageBitmap(c.canvas) };
+      return { ...place, image: await (file ? c.canvas.convertToBlob() : createImageBitmap(c.canvas)) };
     };
     window.bytes = async (name) => (await fetch(`/media/${name}`)).blob();
     window.why = (work) => Promise.resolve().then(work).then(() => 'none', (error) => error.reason ?? String(error));
@@ -2339,8 +2339,8 @@ test('images lie on an export where and as long as they are to, whoever encodes 
   const boxes = [ // [left, top, width, height], colour, alpha, from, until
     [[101, 51, 121, 61], [255, 255, 255], 1, 0.4, 1.2], [[300, 200, 100, 80], [230, 30, 60], 0.5, 0, 9], [[-20, 300, 100, 100], [20, 90, 220], 1, 0.4, 1.2],
   ];
-  const overlays = boxes.map(([[x, y, w, h], colour, alpha, from, until]) => ({
-    pixels: [w, h], colour: `rgb(${colour.join(' ')} / ${alpha})`, x: x / W, y: y / H, width: w / W, height: h / H, fromUs: from * S, untilUs: until * S,
+  const overlays = boxes.map(([[x, y, w, h], colour, alpha, from, until], i) => ({
+    file: i > 0, pixels: [w, h], colour: `rgb(${colour.join(' ')} / ${alpha})`, x: x / W, y: y / H, width: w / W, height: h / H, fromUs: from * S, untilUs: until * S,
   }));
   for (const by of ['browser', 'ffmpeg']) {
     const how = { videoBitRate: 2e7 };
@@ -2383,11 +2383,38 @@ test('an image that cannot be is refused, and the page keeps those it gave', asy
       await asked(video, { ...good, turn: 1 }), await asked(sound, good),
     ];
     good.image.close();
-    out.push(await asked(video, good));
+    out.push(await asked(video, good), await asked(video, { ...good, image: new Blob(['not an image']) }), await asked(video, { ...good, image: new Blob() }));
     for (const media of [video, sound]) await media.close();
     return out;
   });
-  assert.deepEqual(r, ['none', 'none', 'none', 20, 'bad-edit', 'bad-edit', 'bad-edit', 'bad-edit', 'bad-edit', 'no-picture', 'bad-edit']);
+  assert.deepEqual(r, ['none', 'none', 'none', 20, 'bad-edit', 'bad-edit', 'bad-edit', 'bad-edit', 'bad-edit', 'no-picture', 'bad-edit', 'bad-edit', 'bad-edit']);
+});
+
+test('captions of hours are laid on one after the other, and take the room of the few that are seen', async () => {
+  const [W, H, N] = [640, 360, 1500];
+  const edit = { parts: [{ startUs: 0, endUs: 2 * S }] };
+  // Each is as wide as the picture, takes 163 KB ready to be laid on, and is there as long as a picture is, so that each
+  // is seen once, on those before it; every other one is red.
+  const overlays = Array.from({ length: N }, (_, i) => ({
+    file: true, pixels: [W, 60], colour: i % 2 ? 'rgb(230 30 60)' : 'rgb(20 90 220)', x: 0, y: 200 / H, width: 1, height: 60 / H,
+    fromUs: Math.round((i * 2 * S) / N), untilUs: Math.round((i * 2 * S) / N) + S / 25,
+  }));
+  const how = { videoBitRate: 2e7 };
+  const plain = await exported('lossless.mkv', 'uncaptioned.mp4', edit, how, 'ffmpeg');
+  const r = await exported('lossless.mkv', 'captioned.mp4', edit, { ...how, overlays }, 'ffmpeg');
+  assert.equal(r.video.nb_read_frames, plain.video.nb_read_frames);
+  const more = r.memoryBytes - plain.memoryBytes;
+  assert.ok(more < 24e6, `${(more / 1e6).toFixed(1)} MB more for ${N} images`);
+  for (const t of [0.2, 1, 1.8]) {
+    const [below, is] = [await still(plain.path, t), await still(r.path, t)];
+    const at = (x, y) => (y * W + x) * 3;
+    const [red, , blue] = is.subarray(at(100, 230), at(100, 230) + 3);
+    const nth = Math.floor((t * N) / 2 + 1e-6);
+    assert.equal(red > blue, nth % 2 === 1, `${t} s: ${red}, ${blue}`);
+    let off = 0;
+    for (let x = 0; x < W; x++) off += Math.abs(is[at(x, 100)] - below[at(x, 100)]);
+    assert.ok(off / W < 3, `${t} s: ${off / W} off where nothing lies`);
+  }
 });
 
 test('sizes that are odd are refused, and pictures for a job that takes none', async () => {

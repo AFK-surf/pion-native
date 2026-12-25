@@ -2,6 +2,7 @@ import "dstate_sync"
 import "fs_ops"
 import "seep"
 import "seep_fs"
+import "sqlite"
 
 ///| One entry the tree should have.
 struct Target {
@@ -34,6 +35,8 @@ struct Plan {
   used : Map[String, Bytes]
   ///| Digests whose bytes another change of this batch brings.
   taken : Map[String, String]
+  ///| What each key had asked for before this plan.
+  asked : Array[(String, Array[String])]
 }
 
 let batch_keys : Int = 256
@@ -41,7 +44,7 @@ let batch_keys : Int = 256
 fn Plan::new() -> Plan {
   Plan::{
     keys: [], changes: [], rows: Map::new(), drops: Map::new(), replaced: [], moves: [], waits: Map::new(), again: Map::new(), leave: Map::new(), relabel: [], used: Map::new(),
-    taken: Map::new(),
+    taken: Map::new(), asked: [],
   }
 }
 
@@ -78,6 +81,7 @@ fn Host::project_step(self : Host) -> Result[Unit, String] {
       return self.commit_plan(plan)
     }
     // Nothing of this plan was done yet, so the rest gets one of its own.
+    self.ask_as_before(plan)
     let free : Array[String] = []
     for key in left { if self.held.get(key).is_none() { free.push(key) } }
     left = free
@@ -104,6 +108,7 @@ fn Host::plan_batch(self : Host, keys : Array[String]) -> Result[Plan, String] {
   let by_fold : Map[String, Target] = Map::new()
   for key in keys {
     self.work.projected = self.work.projected + 1
+    if self.want_of.get(key) is Some(names) { plan.asked.push((key, names.copy())) }
     self.unwant(key)
     plan.keys.push(key)
     for target in self.targets_of(key, plan)? {
@@ -353,7 +358,7 @@ fn Host::want(self : Host, key : String, reference : dstate_sync::BlobRef) -> Re
   let digest = reference.digest.to_bytes()
   let name = hex(digest)
   let fresh = !(self.wants.get(name) is Some(old) && old.asked)
-  if self.wants.get(name).is_none() { self.wants.set(name, Want::{ digest, reference, keys: Map::new(), asked: true }) }
+  if self.wants.get(name).is_none() { self.wants.set(name, Want::{ digest, reference, keys: Map::new(), asked: true, damaged: 0 }) }
   if self.wants.get(name) is Some(want) {
     want.keys.set(key, true)
     want.asked = true
@@ -365,8 +370,9 @@ fn Host::want(self : Host, key : String, reference : dstate_sync::BlobRef) -> Re
   if !fresh || self.filling.get(name).is_some() { return Ok(()) }
   let manifest = self.index.manifest(digest)?
   if manifest is Some(known) {
-    if self.index.stage_bits(digest)? is Some(bits) && is_full(bits, known.chunk_count()) { return self.stage_full(digest) }
-    if self.index.files("digest=? LIMIT 1", params().push_blob(digest.as_view()))?.length() > 0 {
+    let bits = self.index.stage_bits(digest)?
+    if bits is Some(here) && is_full(here, known.chunk_count()) { return self.stage_full(digest) }
+    if bits.is_none() || self.index.files("digest=? LIMIT 1", params().push_blob(digest.as_view()))?.length() > 0 {
       return self.resolve(known, None)
     }
   }
@@ -394,6 +400,21 @@ fn Host::unwant(self : Host, key : String) -> Unit {
       want.keys.remove(key)
       if want.keys.length() == 0 { self.unwanted.push(name) }
     }
+  }
+}
+
+///| A plan was dropped: its keys want again what they wanted before, or a stage that only waits for its
+///| turn would be thrown away and fetched once more.
+fn Host::ask_as_before(self : Host, plan : Plan) -> Unit {
+  for item in plan.asked {
+    let (key, before) = item
+    let names = self.want_of.get(key).unwrap_or([])
+    for name in before {
+      guard self.wants.get(name) is Some(want) else { continue }
+      want.keys.set(key, true)
+      if !names.contains(name) { names.push(name) }
+    }
+    if names.length() > 0 { self.want_of.set(key, names) }
   }
 }
 
@@ -448,9 +469,13 @@ fn Host::commit_plan(self : Host, plan : Plan) -> Result[Unit, String] {
       let (path, to, digest) = moves[i]
       seq = seq + 1L
       let mut end = to
+      let mut fresh : Option[Bytes] = None
       if digest is Some(bytes) {
         // From now on these bytes are a complete stage, which outlives a crash in the middle.
-        if self.index.blob_size(bytes)? is Some((_, count)) { self.index.save_stage(bytes, full_bits(count))? }
+        if self.index.blob_size(bytes)? is Some((_, count)) {
+          self.index.save_stage(bytes, full_bits(count))?
+          if plan.drops.get(path) is Some(row) { self.index.seal_stage(bytes, row.stat.mtime_ns)? }
+        }
       } else {
         guard plan.drops.get(path) is Some(row) else { continue }
         let local = seep_fs::FileMeta::{
@@ -461,10 +486,10 @@ fn Host::commit_plan(self : Host, plan : Plan) -> Result[Unit, String] {
           return Err("no place in the trash for " + path)
         }
         end = archive
-        changes.push(Take(path, row.stat, end))
+        fresh = trade(changes, path, row.stat, end)
       }
-      self.index.exec("INSERT OR REPLACE INTO trash VALUES (?,?,?,?,0)",
-        params().push_int64(seq).push_text(path).push_text(end).push_int64(self.now_ms))?
+      self.index.exec("INSERT OR REPLACE INTO trash VALUES (?,?,?,?,0,?)",
+        push_opt(params().push_int64(seq).push_text(path).push_text(end).push_int64(self.now_ms), fresh))?
     }
     self.index.set_int_setting("trash", seq)?
     for row in plan.relabel {
@@ -487,14 +512,28 @@ fn Host::commit_plan(self : Host, plan : Plan) -> Result[Unit, String] {
   for change in rest { first.push(change) }
   for change in first { self.busy.set(self.index.fold(change.path()), true) }
   self.publishing = true
-  self.start(Publish(first.to_imm()), PublishFor(plan))
+  self.start(Publish(first.to_imm(), self.swaps), PublishFor(plan))
   Ok(())
+}
+
+///| Send the file at `path` to the trash. If another one comes to the same path, the two trade places, and
+///| the answer is the digest of the new one.
+fn trade(changes : Array[Change], path : String, stat : Stat, archive : String) -> Option[Bytes] {
+  for i in 0..<changes.length() {
+    if changes[i] is PutFile(at, digest, size, mode, mtime_ns) && at == path && size > 0L {
+      changes[i] = Swap(path, stat, archive, digest, size, mode, mtime_ns)
+      return Some(digest.to_bytes())
+    }
+  }
+  changes.push(Take(path, stat, archive))
+  None
 }
 
 fn Host::published(self : Host, plan : Plan, outcome : Outcome) -> Result[Unit, String] {
   self.publishing = false
   for fold in self.busy.keys() { self.busy.remove(fold) }
-  guard outcome is Published(results, made, problem) else { return Err("unexpected result") }
+  guard outcome is Published(results, made, problem, swaps) else { return Err("unexpected result") }
+  if !swaps { self.swaps = false }
   if problem is Some(why) { return self.forget_plan(plan, why) }
   let removed : Map[String, Result[Option[Stat], Trouble]] = Map::new()
   let placed : Map[String, Result[Option[Stat], Trouble]] = Map::new()
@@ -511,11 +550,16 @@ fn Host::published(self : Host, plan : Plan, outcome : Outcome) -> Result[Unit, 
         } else {
           self.trouble_at(path, row.key, why, failed)?
         }
-        self.index.exec("DELETE FROM trash WHERE state=0 AND path=?", params().push_text(path))?
+        self.close_moves("state=0 AND path=?", params().push_text(path))?
         if row.digest is Some(digest) && plan.taken.get(hex(digest)) == Some(path) { self.index.drop_stage(digest)? }
         continue
       }
       self.index.drop_file(path)?
+      if row.digest is Some(digest) && self.wants.get(hex(digest)) is Some(want) && self.sealed.get(hex(digest)).is_none() {
+        // A copy could not read it here. It may well read it in the trash.
+        want.asked = false
+        self.index.exec("UPDATE versions SET settled=0 WHERE digest=? AND settled=2", params().push_blob(digest.as_view()))?
+      }
       self.index.exec("DELETE FROM trash WHERE state=0 AND path=? AND archive LIKE '.seep-tmp-%'", params().push_text(path))?
       self.index.exec("UPDATE trash SET state=1 WHERE state=0 AND path=?", params().push_text(path))?
       self.free_parent(parent_of(path))?
@@ -531,8 +575,12 @@ fn Host::published(self : Host, plan : Plan, outcome : Outcome) -> Result[Unit, 
             retired.push(digest)
           }
         }
-        Some(Err(why)) => if removed.get(path) is Some(Err(_)) { failed.set(row.key, true) } else {
-          self.trouble_at(path, row.key, why, failed)?
+        Some(Err(why)) => {
+          if removed.get(path) is Some(Err(_)) { failed.set(row.key, true) } else { self.trouble_at(path, row.key, why, failed)? }
+          if row.digest is Some(digest) && plan.used.get(hex(digest)).is_some() && is_gone(self.fs.stat(stage_name(digest))) {
+            self.index.drop_stage(digest)?
+            self.sealed.remove(hex(digest))
+          }
         }
         _ => ()
       }
@@ -565,13 +613,7 @@ fn Host::published(self : Host, plan : Plan, outcome : Outcome) -> Result[Unit, 
 fn Host::forget_plan(self : Host, plan : Plan, why : Trouble) -> Result[Unit, String] {
   self.index.transaction(fn() {
     for path in plan.drops.keys() { self.doubt_row(path)? }
-    let moves = self.index.query("SELECT seq,archive FROM trash WHERE state=0", params())?
-    for r in 0..<moves.rows() {
-      let archive = moves.string(r, 1).unwrap_or("")
-      let kept = !archive.starts_with(stage_prefix) && self.fs.stat(archive) is Ok(_)
-      self.index.exec(if kept { "UPDATE trash SET state=1 WHERE seq=?" } else { "DELETE FROM trash WHERE seq=?" },
-        params().push_int64(moves.int64(r, 0).unwrap_or(0L)))?
-    }
+    self.close_moves("state=0", params())?
     for name in plan.used.keys() {
       if plan.used.get(name) is Some(digest) && !(self.fs.stat(stage_name(digest)) is Ok(_)) {
         self.index.drop_stage(digest)?
@@ -582,6 +624,18 @@ fn Host::forget_plan(self : Host, plan : Plan, why : Trouble) -> Result[Unit, St
     self.scan.full_due = 0L
     self.note("", issue_of(why), why.text())
   })
+}
+
+///| Moves that failed or may have: what lies in the trash is kept there.
+fn Host::close_moves(self : Host, which : String, p : sqlite::Params) -> Result[Unit, String] {
+  let moves = self.index.query("SELECT seq,archive FROM trash WHERE " + which, p)?
+  for r in 0..<moves.rows() {
+    let archive = moves.string(r, 1).unwrap_or("")
+    let kept = !archive.starts_with(stage_prefix) && self.fs.stat(archive) is Ok(_)
+    self.index.exec(if kept { "UPDATE trash SET state=1 WHERE seq=?" } else { "DELETE FROM trash WHERE seq=?" },
+      params().push_int64(moves.int64(r, 0).unwrap_or(0L)))?
+  }
+  Ok(())
 }
 
 fn Host::is_live(self : Host, row : FileRow) -> Result[Bool, String] {

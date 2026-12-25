@@ -1,0 +1,435 @@
+import "netaddr"
+import "seep_quic"
+
+test "a bucket gives its rate, whatever the steps" {
+  for step in [7L, 1000L, 90000L] {
+    let bucket = Bucket::new()
+    bucket.set_rate(100000L)
+    let mut now = 5000000L
+    let mut got = bucket.room(now, false).to_int64()
+    expect(got == 0L, "a new limit begins with nothing saved")
+    let end = now + 3000000L
+    while now < end {
+      now = now + step
+      let room = bucket.room(now, false)
+      bucket.spend(room)
+      got = got + room.to_int64()
+    }
+    expect(got >= 299000L && got <= 310000L, "100 kB/s gave " + got.to_string() + " in 3 s, in steps of " + step.to_string())
+  }
+}
+
+test "a bucket saves little and forgets a large debt" {
+  let bucket = Bucket::new()
+  bucket.set_rate(100000L)
+  let _ = bucket.room(0L, false)
+  expect(bucket.room(3600000000L, false) == 25000, "an hour of rest saves more than a quarter of a second")
+  bucket.spend(100000000)
+  expect(bucket.room(3600000000L, true) == 0 && bucket.room(3603000000L, false) == 0, "a debt was forgotten at once")
+  expect(bucket.room(3603000000L, true) == 300000, "what is urgent may not use what came in since")
+  expect(bucket.room(3608100000L, false) > 0, "a debt lasts longer than 8 s")
+  bucket.spend(100000000)
+  bucket.set_rate(1000L)
+  expect(bucket.room(3608100000L, false) == 0 && bucket.room(3617000000L, false) > 0, "the debt of a higher rate stays")
+  bucket.set_rate(0L)
+  expect(bucket.room(3617000000L, false) == no_limit, "no limit")
+}
+
+test "private and link-local addresses are the local network" {
+  let class = fn(address : String) -> Bool {
+    guard netaddr::SocketAddr::parse(address) is Some(a) else { panic(address) }
+    class_of(Some(seep_quic::PathKind::Direct(a))) is PathClass::Lan
+  }
+  for address in ["127.0.0.1:1", "10.1.2.3:1", "172.16.0.9:1", "192.168.1.2:1", "169.254.3.4:1", "[fe80::1]:1", "[fd00::7]:1", "[::1]:1"] {
+    expect(class(address), address + " is not the local network")
+  }
+  for address in ["8.8.8.8:1", "100.64.0.1:1", "172.32.0.1:1", "[2600::1]:1"] {
+    expect(!class(address), address + " is the local network")
+  }
+  expect(class_of(Some(seep_quic::PathKind::Relay("wss://relay.example"))) is PathClass::Wan, "a relay")
+  expect(class_of(None) is PathClass::Wan, "no path")
+}
+
+///| A message of `size` bytes that carries its number, in frames as the engine makes them.
+fn message_of(is_piece : Bool, number : Int, size : Int) -> Bytes {
+  let payload = det_bytes(number, size)
+  payload[0] = (if is_piece { 3 } else { 4 }).to_byte()
+  for i in 0..<4 { payload[1 + i] = ((number >> (24 - 8 * i)) & 255).to_byte() }
+  payload[5] = 11.to_byte()
+  let mut wire = Bytes::new(0)
+  let mut from = 0
+  while from < size {
+    let left = size - from
+    let length = if left > 65532 { 65532 } else { left }
+    let header = Bytes::new(4)
+    header[0] = (if length < left { 128 } else { 0 }).to_byte()
+    header[1] = ((length >> 16) & 255).to_byte()
+    header[2] = ((length >> 8) & 255).to_byte()
+    header[3] = (length & 255).to_byte()
+    wire = wire.concat(header).concat(payload.slice(from, from + length))
+    from = from + length
+  }
+  wire
+}
+
+test "a lane keeps every message whole and lets only pieces wait" {
+  for seed in 1..<30 {
+    let entropy = NodeTestEntropy::{ state: seed.to_int64().to_uint64() * 77777UL }
+    let below = fn(n : Int) -> Int {
+      let b = entropy.random_bytes(3)
+      (b[0].to_int() << 16 | b[1].to_int() << 8 | b[2].to_int()) % n
+    }
+    let expected : Map[Int, Bytes] = Map::new()
+    let mut wire = Bytes::new(0)
+    let count = 24
+    for number in 0..<count {
+      let is_piece = below(3) > 0
+      let size = match below(4) {
+        0 => 6 + below(20)
+        1 => 65520 + below(30)
+        2 => 131050 + below(30)
+        _ => 200 + below(3000)
+      }
+      let message = message_of(is_piece, (if is_piece { 1000 } else { 0 }) + number, size)
+      expected.set((if is_piece { 1000 } else { 0 }) + number, message)
+      wire = wire.concat(message)
+    }
+    let lane = Lane::outgoing(0L)
+    let bucket = Bucket::new()
+    bucket.set_rate(3000000L)
+    let mut out = Bytes::new(0)
+    let mut from = 0
+    let mut now = 0L
+    while from < wire.length() || lane.size > 0 {
+      now = now + 1000L
+      if from < wire.length() {
+        let end = from + 1 + below(if below(2) == 0 { 12 } else { 90000 })
+        let data = wire.slice(from, if end < wire.length() { end } else { wire.length() })
+        from = from + data.length()
+        if lane.size == 0 && below(2) == 0 {
+          lane.feed(data, false)
+          out = out.concat(data)
+        } else {
+          lane.feed(data, true)
+        }
+      }
+      let mut share = 1 + below(40000)
+      while true {
+        let ready = lane.ready(bucket, share, now)
+        if ready.length() == 0 { break }
+        let taken = 1 + below(ready.length())
+        out = out.concat(ready.slice(0, taken))
+        lane.moved(bucket, taken, now)
+        share = if share > taken { share - taken } else { 0 }
+      }
+      expect(lane.urgent.first() is None || lane.begun is Some(_), "something urgent waits for nothing")
+    }
+    // Take the messages out again: each is whole, and those of a kind are in their order.
+    let mut at = 0
+    let mut last_piece = -1
+    let mut last_urgent = -1
+    let mut seen = 0
+    while at < out.length() {
+      let number = out[at + 5].to_int() << 24 | out[at + 6].to_int() << 16 | out[at + 7].to_int() << 8 | out[at + 8].to_int()
+      guard expected.get(number) is Some(message) else { panic("no such message: " + number.to_string()) }
+      expect(at + message.length() <= out.length() && out.slice(at, at + message.length()) == message, "a message is torn")
+      at = at + message.length()
+      seen = seen + 1
+      if number >= 1000 {
+        expect(number > last_piece, "pieces changed places")
+        last_piece = number
+      } else {
+        expect(number > last_urgent, "messages changed places")
+        last_urgent = number
+      }
+    }
+    expect(seen == count, "messages are missing")
+    expect(lane.begun is None && lane.filling is None, "something is left over")
+  }
+}
+
+test "something urgent ends a begun piece and goes before the others" {
+  let lane = Lane::outgoing(0L)
+  let bucket = Bucket::new()
+  bucket.set_rate(100000L)
+  let _ = bucket.room(0L, false)
+  let first = message_of(true, 1, 200000)
+  let second = message_of(true, 2, 1000)
+  let urgent = message_of(false, 3, 5000)
+  lane.feed(first, true)
+  lane.feed(second, true)
+  let mut out = Bytes::new(0)
+  let take = fn(now : Int64) {
+    while true {
+      let ready = lane.ready(bucket, quantum, now)
+      if ready.length() == 0 { break }
+      out = out.concat(ready)
+      lane.moved(bucket, ready.length(), now)
+    }
+  }
+  take(0L)
+  expect(out.length() == 0, "a piece left without tokens")
+  take(100000L)
+  expect(out.length() == 10000, "a tenth of a second gave " + out.length().to_string())
+  lane.feed(urgent, true)
+  take(100001L)
+  expect(out == first.concat(urgent), "the urgent message did not come right behind the piece")
+  take(1000000L)
+  expect(out.length() == first.length() + urgent.length(), "the debt was not paid")
+  take(2200000L)
+  expect(out == first.concat(urgent).concat(second), "a silent stream did not go on")
+}
+
+test "something urgent on its way in does not wait long for the end of a piece" {
+  let first = message_of(true, 1, 200000)
+  let second = message_of(true, 2, 200000)
+  let urgent = message_of(false, 3, 5000)
+  for is_incoming in [true, false] {
+    let lane = Lane::new(0L, is_incoming)
+    let bucket = Bucket::new()
+    bucket.set_rate(1L)
+    lane.feed(first, true)
+    lane.feed(second, true)
+    let mut out = 0
+    let take = fn(now : Int64) {
+      while true {
+        let ready = lane.ready(bucket, quantum, now)
+        if ready.length() == 0 { break }
+        out = out + ready.length()
+        lane.moved(bucket, ready.length(), now)
+      }
+    }
+    take(0L)
+    take(2000000L)
+    expect(out > 0 && out < 2000, "the piece did not begin")
+    lane.feed(urgent, true)
+    take(3000000L)
+    take(7900000L)
+    expect(out < 4000, "the piece ended too early")
+    take(8000000L)
+    let both = first.length() + urgent.length()
+    if is_incoming { expect(out == both, "the urgent message still waits, or too much went with it") }
+    else { expect(out < 5000, "the limit did not hold on the way out") }
+    // The next one has to wait for its end anew.
+    take(10000000L)
+    lane.feed(urgent, true)
+    take(11000000L)
+    if is_incoming { expect(out > both && out < both + 4000, "the next piece did not wait") }
+  }
+}
+
+test "a lane passes on what is no frame" {
+  let lane = Lane::outgoing(0L)
+  let bucket = Bucket::new()
+  bucket.set_rate(1L)
+  let nonsense = det_bytes(9, 3000)
+  nonsense[0] = 127.to_byte()
+  lane.feed(nonsense.slice(0, 2), true)
+  lane.feed(nonsense.slice(2, 3000), true)
+  let mut out = Bytes::new(0)
+  while true {
+    let ready = lane.ready(bucket, 0, 0L)
+    if ready.length() == 0 { break }
+    out = out.concat(ready)
+    lane.moved(bucket, ready.length(), 0L)
+  }
+  expect(out == nonsense, "bytes are missing")
+}
+
+test "a lane keeps moving at any limit" {
+  for rate in [1L, 200L, 400L, 600L] {
+    for step in [5000L, 90000L] {
+      let lane = Lane::outgoing(0L)
+      let bucket = Bucket::new()
+      bucket.set_rate(rate)
+      // Long after the lane was made, which is no reason to begin with a gift.
+      let begin = 60000000L
+      let _ = bucket.room(begin, false)
+      lane.feed(message_of(true, 1, 100000), true)
+      let mut now = begin
+      let mut out = 0
+      let mut mark = (begin, 0)
+      while now < begin + 60000000L {
+        while true {
+          let ready = lane.ready(bucket, quantum, now)
+          if ready.length() == 0 { break }
+          // The other side may take less than it is offered.
+          let taken = if ready.length() > 300 { 300 } else { ready.length() }
+          lane.moved(bucket, taken, now)
+          out = out + taken
+        }
+        if now - begin < 1900000L { expect(out.to_int64() <= rate * 2L, "too much at the start") }
+        let (since, before) = mark
+        if out - before >= 4096 { mark = (now, out) }
+        else { expect(now - since < 9500000L, "less than 4096 bytes in 9.5 s at " + rate.to_string() + " B/s") }
+        now = now + step
+      }
+      let most = if rate > 512L { rate } else { 512L }
+      expect(out.to_int64() <= most * 61L + 1024L, rate.to_string() + " B/s gave " + out.to_string() + " bytes in a minute")
+    }
+  }
+}
+
+///| Two nodes that go by a clock of their own, so that a long wait takes no time.
+struct Pair {
+  a : SeepNode
+  b : SeepNode
+  group : Bytes
+  actor : Bytes
+  other_actor : Bytes
+  mut now : Int64
+  mut writes : Int64
+}
+
+fn Pair::new(w : World, seed : Int) -> Pair {
+  let domain = test_domain()
+  let id_a = make_identity(domain, seed)
+  let id_b = make_identity(domain, seed + 10)
+  let (roster, keys) = make_group(domain, id_a, id_b, seed + 20)
+  let now = now_us()
+  let a = bind_node(w, id_a, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, seed + 50)
+  let b = bind_node(w, id_b, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, seed + 51)
+  let group = ok(a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now))
+  let _ = ok(b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now))
+  ok(b.add_peer(w, a.addr(), Some(id_a.device_card().fingerprint()), [group], now))
+  Pair::{ a, b, group, actor: id_a.device_card().actor_id(), other_actor: id_b.device_card().actor_id(), now, writes: 0L }
+}
+
+///| Seconds until `pred` holds, or none within `most`.
+fn Pair::wait(self : Pair, w : World, most : Int64, pred : () -> Bool) -> Option[Double] {
+  let begin = self.now
+  while self.now - begin < most * 1000000L {
+    if pred() { return Some((self.now - begin).to_double() / 1000000.0) }
+    self.now = self.now + 5000L
+    ok(self.a.poll(w, self.now))
+    ok(self.b.poll(w, self.now))
+  }
+  None
+}
+
+///| `a` gets a file, and tells `b` of it.
+fn Pair::share(self : Pair, w : World, data : Bytes) -> dstate_sync::PackedBlobManifest {
+  let manifest = ok(self.a.put_local_blob(w, self.group, data, self.now))
+  guard manifest.blob_ref() is Ok(reference) else { panic("reference") }
+  self.writes = self.writes + 1L
+  ok(self.a.apply_local_delta(w, self.group,
+    make_blob_delta(self.actor, self.writes, "file/" + self.writes.to_string(), "content", reference), self.now))
+  manifest
+}
+
+fn Pair::has(self : Pair, manifest : dstate_sync::PackedBlobManifest) -> Bool {
+  ok(self.b.has_complete_blob(self.group, manifest.digest))
+}
+
+fn Pair::is_level(self : Pair) -> Bool {
+  ok(self.a.group_projection(self.group)) == ok(self.b.group_projection(self.group))
+}
+
+fn Pair::stream_ids(self : Pair) -> Array[Int] {
+  let ids = self.a.streams_by_id.keys()
+  for id in self.b.streams_by_id.keys() { ids.push(id) }
+  ids
+}
+
+fn Pair::close(self : Pair, w : World) -> Unit {
+  self.a.close(w, self.now)
+  self.b.close(w, self.now)
+}
+
+fn RateLimits::both(rate : Int64) -> RateLimits {
+  RateLimits::{ upload: rate, download: rate }
+}
+
+test "each class of path has its own limits, which change during a transfer" (w : World) {
+  let pair = Pair::new(w, 3000)
+  expect(pair.a.set_rate_limits(PathClass::Lan, RateLimits::both(-1L)) is Err(NodeError::Invalid(_)), "a limit below 0")
+  // The nodes meet on a loopback address, so the limits of the internet are none of theirs.
+  for node in [pair.a, pair.b] { ok(node.set_rate_limits(PathClass::Wan, RateLimits::both(1L))) }
+  let free = pair.share(w, det_bytes(3001, 1000000))
+  expect(pair.wait(w, 3L, fn() { pair.has(free) }) is Some(_), "the limit of the other class held up a file")
+
+  ok(pair.a.set_rate_limits(PathClass::Lan, RateLimits::{ upload: 200000L, download: 0L }))
+  expect(pair.a.rate_limits(PathClass::Lan).upload == 200000L && pair.a.rate_limits(PathClass::Wan).upload == 1L, "the limits read back")
+  let slow = pair.share(w, det_bytes(3002, 1000000))
+  guard pair.wait(w, 20L, fn() { pair.has(slow) }) is Some(uploaded) else { panic("the limited file never came") }
+  expect(uploaded > 4.5 && uploaded < 6.0, "1 MB at 200 kB/s took " + uploaded.to_string() + " s")
+
+  // The same on the other side.
+  ok(pair.a.set_rate_limits(PathClass::Lan, RateLimits::unlimited()))
+  ok(pair.b.set_rate_limits(PathClass::Lan, RateLimits::{ upload: 0L, download: 200000L }))
+  let held = pair.share(w, det_bytes(3003, 1000000))
+  guard pair.wait(w, 20L, fn() { pair.has(held) }) is Some(downloaded) else { panic("the held file never came") }
+  expect(downloaded > 4.5 && downloaded < 6.0, "1 MB at 200 kB/s took " + downloaded.to_string() + " s to come in")
+
+  // Without the limit the rest comes at once.
+  let changed = pair.share(w, det_bytes(3004, 4000000))
+  expect(pair.wait(w, 2L, fn() { pair.has(changed) }) is None, "4 MB came in 2 s")
+  ok(pair.b.set_rate_limits(PathClass::Lan, RateLimits::unlimited()))
+  expect(pair.wait(w, 2L, fn() { pair.has(changed) }) is Some(_), "the limit still holds after it was lifted")
+  pair.close(w)
+}
+
+test "a slow transfer neither delays changes nor ends the stream" (w : World) {
+  for is_upload in [true, false] {
+    let pair = Pair::new(w, 3100)
+    let limited = if is_upload { pair.a } else { pair.b }
+    let first = pair.share(w, det_bytes(3101, 1000))
+    expect(pair.wait(w, 5L, fn() { pair.has(first) }) is Some(_), "the first file")
+    let streams = pair.stream_ids()
+    // Fast enough for the debt to cover the largest chunk.
+    ok(limited.set_rate_limits(PathClass::Lan, RateLimits::both(132000L)))
+    let large = pair.share(w, det_bytes(3102, 8000000))
+    for round in 0..<6 {
+      let _ = pair.wait(w, 7L, fn() { false })
+      pair.writes = pair.writes + 1L
+      ok(pair.a.apply_local_delta(w, pair.group,
+        make_text_delta(pair.actor, pair.writes, "note/" + round.to_string(), "text", "hello"), pair.now))
+      guard pair.wait(w, 20L, fn() { pair.is_level() }) is Some(delay) else { panic("a change never came") }
+      expect(delay < 1.0, "a change took " + delay.to_string() + " s")
+    }
+    expect(!pair.has(large), "8 MB came too fast")
+    // Next to nothing, for longer than any timeout, while each side has something to ask of the other.
+    let mut round = 0L
+    for rate in [1L, 200L] {
+      ok(limited.set_rate_limits(PathClass::Lan, RateLimits::both(rate)))
+      let _ = pair.wait(w, 1L, fn() { false })
+      round = round + 1L
+      pair.writes = pair.writes + 1L
+      ok(pair.a.apply_local_delta(w, pair.group,
+        make_text_delta(pair.actor, pair.writes, "here/" + round.to_string(), "text", "hello"), pair.now))
+      ok(pair.b.apply_local_delta(w, pair.group,
+        make_text_delta(pair.other_actor, round, "there/" + round.to_string(), "text", "hello"), pair.now))
+      let _ = pair.wait(w, 22L, fn() { false })
+      expect(pair.stream_ids() == streams, "a stream was opened anew at " + rate.to_string() + " B/s")
+    }
+    ok(limited.set_rate_limits(PathClass::Lan, RateLimits::unlimited()))
+    expect(pair.wait(w, 5L, fn() { pair.has(large) }) is Some(_), "the file did not come after the limit was lifted")
+    expect(pair.wait(w, 5L, fn() { pair.is_level() }) is Some(_), "a change is missing")
+    expect(pair.stream_ids() == streams, "a stream was opened anew")
+    guard pair.a.group_stats(pair.group) is Some(stats) else { panic("stats") }
+    expect(stats.chunks_read == first.chunk_count() + large.chunk_count(), "a chunk was asked for twice")
+    pair.close(w)
+  }
+}
+
+test "streams share a low limit evenly" (w : World) {
+  let pair = Pair::new(w, 3200)
+  let domain = test_domain()
+  let id_a = make_identity(domain, 3200)
+  let id_b = make_identity(domain, 3210)
+  let (roster, keys) = make_group(domain, id_a, id_b, 3290)
+  let other = ok(pair.a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, pair.now))
+  let _ = ok(pair.b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, pair.now))
+  ok(pair.b.add_peer(w, pair.a.addr(), None, [other], pair.now))
+  for is_upload in [true, false] {
+    let limited = if is_upload { pair.a } else { pair.b }
+    ok(limited.set_rate_limits(PathClass::Lan, RateLimits::both(300000L)))
+    let first = pair.share(w, det_bytes(3201 + pair.writes.to_int(), 1500000))
+    let twin = Pair::{ a: pair.a, b: pair.b, group: other, actor: pair.actor, other_actor: pair.other_actor, now: pair.now, writes: pair.writes }
+    let second = twin.share(w, det_bytes(3221 + pair.writes.to_int(), 1500000))
+    guard pair.wait(w, 20L, fn() { pair.has(first) || twin.has(second) }) is Some(_) else { panic("neither file came") }
+    guard pair.wait(w, 4L, fn() { pair.has(first) && twin.has(second) }) is Some(_) else { panic("one stream waited for the other") }
+    ok(limited.set_rate_limits(PathClass::Lan, RateLimits::unlimited()))
+  }
+  pair.close(w)
+}

@@ -38,6 +38,8 @@ pub trait Vfs {
   fn sync_file(self : Self, rel : String) -> Result[Unit, fs_ops::FsError]
   ///| Move a regular file, never over an existing entry (`AlreadyExists`).
   fn rename(self : Self, src : String, dst : String) -> Result[Unit, fs_ops::FsError]
+  ///| Let two regular files trade names in one step, or answer `Unsupported` and change nothing.
+  fn exchange(self : Self, a : String, b : String) -> Result[Unit, fs_ops::FsError]
   fn unlink(self : Self, rel : String) -> Result[Unit, fs_ops::FsError]
   fn rmdir(self : Self, rel : String) -> Result[Unit, fs_ops::FsError]
   ///| Create one directory whose parent exists.
@@ -111,6 +113,10 @@ impl Vfs for DiskFs {
 
   fn rename(self : DiskFs, src : String, dst : String) -> Result[Unit, fs_ops::FsError] {
     fs_ops::publish_noreplace_under_nofollow(self.root, src, dst, sync_dir=false)
+  }
+
+  fn exchange(self : DiskFs, a : String, b : String) -> Result[Unit, fs_ops::FsError] {
+    fs_ops::exchange_under_nofollow(self.root, a, b, sync_dir=false)
   }
 
   fn unlink(self : DiskFs, rel : String) -> Result[Unit, fs_ops::FsError] {

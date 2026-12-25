@@ -8,13 +8,15 @@ enum Job {
   Hash(String, Stat)
   ///| Write chunks into their stages and flush them all at once.
   Store(ImmArray[StageWrite])
-  ///| Fill the stage of a manifest from files that may hold some of its chunks.
-  Copy(ImmBytes, Int64, ImmBytes, ImmBytes, ImmArray[String])
-  ///| Check the whole stage against its digest.
-  Seal(ImmBytes, Int64)
+  ///| Fill the stage of a manifest: first with chunks whose place in a file is known, then from files
+  ///| that may hold some of the rest.
+  Copy(ImmBytes, ImmBytes, ImmBytes, ImmArray[Piece], ImmArray[String])
+  ///| Check the whole stage against its digest and, if it is another one, each chunk against the manifest.
+  Seal(ImmBytes, Int64, ImmBytes)
   ///| Read one chunk to serve it.
   Read(Int, String, Int64, Int, Option[ImmBytes])
-  Publish(ImmArray[Change])
+  ///| With whether files can trade places on this disk, as far as is known.
+  Publish(ImmArray[Change], Bool)
 }
 
 struct StageWrite {
@@ -30,15 +32,28 @@ struct ChunkWrite {
   data : ImmBytes
 }
 
+///| Chunk `index` of the manifest should lie at `offset` of a file.
+struct Piece {
+  path : String
+  offset : Int64
+  index : Int
+}
+
 enum Outcome {
   Hashed(ImmBytes, ImmBytes)
   ///| What went wrong with each stage.
   Stored(ImmArray[Option[Trouble]])
-  ///| Chunks now in the stage, and how many bytes were read to find them.
-  Copied(ImmBytes, Int64)
-  Sealed(Bool)
+  ///| Chunks now in the stage, how many bytes were read to find them, and the files that could not be
+  ///| read though chunks are still missing.
+  Copied(ImmBytes, Int64, ImmArray[String])
+  ///| The stage is what its digest says, and had this time.
+  Sealed(Int64)
+  ///| It is not, and only these of its chunks are what the manifest says.
+  Damaged(ImmBytes)
   Bytes(ImmBytes)
-  Published(ImmArray[Applied], ImmArray[String], Option[Trouble])
+  ///| What became of each change, directories made on the way, why nothing could be flushed, and whether files
+  ///| can trade places here.
+  Published(ImmArray[Applied], ImmArray[String], Option[Trouble], Bool)
   Failed(Trouble)
 }
 
@@ -72,6 +87,9 @@ enum Change {
   Remove(String, Stat)
   ///| Move the stage of a digest to a path that must be free. An empty file has no stage.
   PutFile(String, ImmBytes, Int64, Int, Int64)
+  ///| `Take` and `PutFile` of one path in one step, during which the path always leads to a file: what is
+  ///| there and how it looked, where it goes, then as in `PutFile`.
+  Swap(String, Stat, String, ImmBytes, Int64, Int, Int64)
   PutDir(String, Int)
   PutLink(String, String)
   SetMeta(String, Stat, Int, Int64)
@@ -106,10 +124,10 @@ fn run_job(fs : dyn Vfs, job : Job) -> Outcome {
   let result = match job {
     Hash(path, stat) => hash_file(fs, path, stat)
     Store(stages) => store_chunks(fs, stages)
-    Copy(digest, size, packed, bits, sources) => copy_chunks(fs, digest.to_bytes(), size, packed.to_bytes(), bits.to_bytes(), sources)
-    Seal(digest, size) => seal(fs, digest.to_bytes(), size)
+    Copy(digest, packed, bits, pieces, sources) => copy_chunks(fs, digest.to_bytes(), packed.to_bytes(), bits.to_bytes(), pieces, sources)
+    Seal(digest, size, packed) => seal(fs, digest.to_bytes(), size, packed.to_bytes())
     Read(_, path, offset, len, expected) => read_chunk(fs, path, offset, len, expected)
-    Publish(changes) => Ok(publish(fs, changes))
+    Publish(changes, swaps) => Ok(publish(fs, changes, swaps))
   }
   match result {
     Ok(outcome) => outcome
@@ -216,70 +234,123 @@ fn store_stage(fs : dyn Vfs, stage : StageWrite) -> Result[Unit, fs_ops::FsError
   fs.sync_file(name)
 }
 
-///| Look for the missing chunks of a manifest in files that are here already. A chunk counts only
-///| after its hash was checked, so a source that changed meanwhile does no harm.
-fn copy_chunks(
-  fs : dyn Vfs, digest : Bytes, size : Int64, packed : Bytes, bits : Bytes, sources : ImmArray[String],
-) -> Result[Outcome, fs_ops::FsError] {
-  let entry = dstate_sync::manifest_entry_bytes
-  let chunks = packed.length() / entry
-  let wanted : Map[String, Array[Int]] = Map::new()
-  let offsets : Array[Int64] = Array::with_capacity(chunks)
+fn entry_hash(packed : Bytes, index : Int) -> Bytes {
+  let at = index * dstate_sync::manifest_entry_bytes
+  packed.slice(at, at + 32)
+}
+
+fn entry_len(packed : Bytes, index : Int) -> Int {
+  packed.read_u32_be(index * dstate_sync::manifest_entry_bytes + 32).to_int()
+}
+
+///| Where each chunk of a manifest begins.
+fn chunk_starts(packed : Bytes) -> Array[Int64] {
+  let chunks = packed.length() / dstate_sync::manifest_entry_bytes
+  let out : Array[Int64] = Array::with_capacity(chunks)
   let mut at = 0L
-  let mut missing = 0
   for i in 0..<chunks {
-    offsets.push(at)
-    at = at + packed.read_u32_be(i * entry + 32).to_int64()
-    if bit(bits, i) { continue }
+    out.push(at)
+    at = at + entry_len(packed, i).to_int64()
+  }
+  out
+}
+
+///| Fill the missing chunks of a manifest from files that are here already. A chunk counts only after its
+///| whole hash was checked, so a source that changed meanwhile does no harm.
+fn copy_chunks(
+  fs : dyn Vfs, digest : Bytes, packed : Bytes, bits : Bytes, pieces : ImmArray[Piece], sources : ImmArray[String],
+) -> Result[Outcome, fs_ops::FsError] {
+  let offsets = chunk_starts(packed)
+  let out = bits.slice(0, bits.length())
+  let name = stage_name(digest)
+  let mut opened = false
+  let mut read = 0L
+  let failed : Map[String, Bool] = Map::new()
+  let place = fn(index : Int, chunk : Bytes) -> Result[Unit, fs_ops::FsError] {
+    if !opened {
+      open_stage(fs, name)?
+      opened = true
+    }
+    fs.write(name, offsets[index], chunk)?
+    set_bit(out, index)
+    Ok(())
+  }
+  for piece in pieces {
+    if bit(out, piece.index) || failed.get(piece.path).is_some() { continue }
+    match fs.read(piece.path, piece.offset, entry_len(packed, piece.index)) {
+      Ok(chunk) => {
+        read = read + chunk.length().to_int64()
+        if crypto_accel::blake3(chunk) == entry_hash(packed, piece.index) { place(piece.index, chunk)? }
+      }
+      Err(e) => if trouble(e) != Trouble::Moved { failed.set(piece.path, true) }
+    }
+  }
+  let wanted : Map[String, Array[Int]] = Map::new()
+  let mut missing = 0
+  for i in 0..<offsets.length() {
+    if bit(out, i) { continue }
     missing = missing + 1
-    let key = hex(packed.slice(i * entry, i * entry + 32))
+    let key = hex(entry_hash(packed, i))
     match wanted.get(key) {
       Some(places) => places.push(i)
       None => wanted.set(key, [i])
     }
   }
-  let out = bits.slice(0, bits.length())
-  let name = stage_name(digest)
-  let mut opened = false
-  let mut read = 0L
   for path in sources {
     if missing == 0 { break }
-    guard fs.stat(path) is Ok(stat) && stat.kind == fs_ops::FileKind::File else { continue }
+    let stat = match fs.stat(path) {
+      Ok(stat) if stat.kind == fs_ops::FileKind::File => stat
+      Err(e) => {
+        if trouble(e) != Trouble::Moved { failed.set(path, true) }
+        continue
+      }
+      _ => continue
+    }
     let cutter = Cutter::{ fs, path, size: stat.size, window: Bytes::new(0), start: 0L }
     while missing > 0 {
-      guard cutter.next() is Ok(Some((_, chunk))) else { break }
+      let chunk = match cutter.next() {
+        Ok(Some((_, chunk))) => chunk
+        Ok(None) => break
+        Err(e) => {
+          if trouble(e) != Trouble::Moved { failed.set(path, true) }
+          break
+        }
+      }
       read = read + chunk.length().to_int64()
       guard wanted.get(hex(crypto_accel::blake3(chunk))) is Some(places) else { continue }
-      if !opened {
-        open_stage(fs, name)?
-        opened = true
-      }
       for i in places {
         if bit(out, i) { continue }
-        fs.write(name, offsets[i], chunk)?
-        set_bit(out, i)
+        place(i, chunk)?
         missing = missing - 1
       }
     }
   }
   if opened { flush_stage(fs, name, true)? }
-  let _ = size
-  Ok(Copied(out.to_imm(), read))
+  Ok(Copied(out.to_imm(), read, (if missing == 0 { [] } else { failed.keys() }).to_imm()))
 }
 
-fn seal(fs : dyn Vfs, digest : Bytes, size : Int64) -> Result[Outcome, fs_ops::FsError] {
+fn seal(fs : dyn Vfs, digest : Bytes, size : Int64, packed : Bytes) -> Result[Outcome, fs_ops::FsError] {
   let name = stage_name(digest)
-  let full = crypto_accel::Blake3Hasher::new()
-  let mut at = 0L
-  while at < size {
-    let left = size - at
-    let want = if left < window_bytes.to_int64() { left.to_int() } else { window_bytes }
-    let data = fs.read(name, at, want)?
-    if data.length() != want { return Ok(Sealed(false)) }
-    full.update(data)
-    at = at + want.to_int64()
+  let stat = fs.stat(name)?
+  if stat.size == size {
+    let full = crypto_accel::Blake3Hasher::new()
+    let mut at = 0L
+    while at < size {
+      let left = size - at
+      let want = if left < window_bytes.to_int64() { left.to_int() } else { window_bytes }
+      let data = fs.read(name, at, want)?
+      if data.length() != want { break }
+      full.update(data)
+      at = at + want.to_int64()
+    }
+    if at == size && full.finalize() == digest { return Ok(Sealed(stat.mtime_ns)) }
   }
-  Ok(Sealed(fs.stat(name)?.size == size && full.finalize() == digest))
+  let offsets = chunk_starts(packed)
+  let good = Bytes::new((offsets.length() + 7) / 8)
+  for i in 0..<offsets.length() {
+    if crypto_accel::blake3(fs.read(name, offsets[i], entry_len(packed, i))?) == entry_hash(packed, i) { set_bit(good, i) }
+  }
+  Ok(Damaged(good.to_imm()))
 }
 
 fn read_chunk(
@@ -300,6 +371,8 @@ struct Touched {
   lost : Map[String, Bool]
   ///| Directories nobody asked for by name.
   made : Array[String]
+  ///| Whether two files can trade places here, as far as is known.
+  mut swaps : Bool
 }
 
 fn make_dirs(fs : dyn Vfs, path : String, touched : Touched) -> Result[Unit, fs_ops::FsError] {
@@ -323,11 +396,11 @@ fn make_dirs(fs : dyn Vfs, path : String, touched : Touched) -> Result[Unit, fs_
 
 ///| Apply every change that can be applied. One path in trouble stops only the later changes of the
 ///| same path. The third part of the answer is set when the batch could not be flushed.
-fn publish(fs : dyn Vfs, changes : ImmArray[Change]) -> Outcome {
-  let touched = Touched::{ gained: Map::new(), lost: Map::new(), made: [] }
+fn publish(fs : dyn Vfs, changes : ImmArray[Change], swaps : Bool) -> Outcome {
+  let touched = Touched::{ gained: Map::new(), lost: Map::new(), made: [], swaps }
   let failed : Map[String, Trouble] = Map::new()
   let results : Array[Applied] = []
-  for change in changes {
+  let apply = fn(change : Change) -> Unit {
     let path = change.path()
     let result : Result[Option[Stat], Trouble] = match failed.get(path) {
       Some(before) => Err(before)
@@ -338,6 +411,22 @@ fn publish(fs : dyn Vfs, changes : ImmArray[Change]) -> Outcome {
     }
     if result is Err(why) { failed.set(path, why) }
     results.push(Applied::{ path, removes: change is Take(_, _, _) || change is Remove(_, _), result })
+  }
+  for change in changes {
+    guard change is Swap(path, stat, to, digest, size, mode, mtime_ns) else { apply(change); continue }
+    if touched.swaps && failed.get(path).is_none() {
+      match swap_file(fs, change, touched) {
+        Ok(now) => {
+          results.push(Applied::{ path, removes: true, result: Ok(None) })
+          results.push(Applied::{ path, removes: false, result: Ok(Some(now)) })
+          continue
+        }
+        Err(Unsupported) => touched.swaps = false
+        Err(e) => failed.set(path, trouble(e))
+      }
+    }
+    apply(Take(path, stat, to))
+    apply(PutFile(path, digest, size, mode, mtime_ns))
   }
   let mut flushed : Result[Unit, fs_ops::FsError] = Ok(())
   for dir in touched.gained.keys() { if flushed is Ok(_) { flushed = fs.sync_dir(dir) } }
@@ -355,7 +444,7 @@ fn publish(fs : dyn Vfs, changes : ImmArray[Change]) -> Outcome {
     Ok(_) => None
     Err(e) => Some(trouble(e))
   }
-  Published(results.to_imm(), touched.made.to_imm(), problem)
+  Published(results.to_imm(), touched.made.to_imm(), problem, touched.swaps)
 }
 
 fn Change::path(self : Change) -> String {
@@ -363,6 +452,7 @@ fn Change::path(self : Change) -> String {
     Take(path, _, _) => path
     Remove(path, _) => path
     PutFile(path, _, _, _, _) => path
+    Swap(path, _, _, _, _, _, _) => path
     PutDir(path, _) => path
     PutLink(path, _) => path
     SetMeta(path, _, _, _) => path
@@ -374,6 +464,32 @@ fn expect_stat(fs : dyn Vfs, path : String, stat : Stat) -> Result[Unit, fs_ops:
   // The time of a directory changes with its entries.
   let same = if stat.kind == fs_ops::FileKind::Dir { now.kind == stat.kind } else { now == stat }
   if same { Ok(()) } else { Err(fs_ops::FsError::AlreadyExists) }
+}
+
+///| Put a stage where the replaced file is to go and let the two trade places. So a crash finds the file
+///| at its path or in the trash, and `Host::put_back` knows which of them the stage is.
+fn swap_file(fs : dyn Vfs, change : Change, touched : Touched) -> Result[Stat, fs_ops::FsError] {
+  guard change is Swap(path, stat, to, digest, _, mode, mtime_ns) else { return Err(fs_ops::FsError::InvalidInput) }
+  let stage = stage_name(digest.to_bytes())
+  expect_stat(fs, path, stat)?
+  make_dirs(fs, parent_of(to), touched)?
+  fs.set_meta(stage, mode, mtime_ns)?
+  fs.sync_file(stage)?
+  fs.rename(stage, to)?
+  touched.gained.set(parent_of(to), true)
+  touched.lost.set("", true)
+  let mut done = fs.exchange(to, path)
+  if done is Ok(_) && !(fs.stat(to) is Ok(old) && old == stat) {
+    // Somebody was faster, and what they wrote goes back to its place.
+    fs.exchange(to, path)?
+    done = Err(fs_ops::FsError::AlreadyExists)
+  }
+  if done is Err(e) {
+    fs.rename(to, stage)?
+    return Err(e)
+  }
+  touched.lost.set(parent_of(path), true)
+  fs.stat(path)
 }
 
 fn apply_change(fs : dyn Vfs, change : Change, touched : Touched) -> Result[Option[Stat], fs_ops::FsError] {
@@ -404,6 +520,7 @@ fn apply_change(fs : dyn Vfs, change : Change, touched : Touched) -> Result[Opti
       touched.lost.set("", true)
       Ok(Some(fs.stat(path)?))
     }
+    Swap(_, _, _, _, _, _, _) => Err(fs_ops::FsError::InvalidInput)
     PutDir(path, mode) => {
       let before = touched.made.length()
       make_dirs(fs, path, touched)?

@@ -1042,6 +1042,25 @@ test "unix_time_ms lies between two readings of unix_time_ns" {
   expect(ms >= before - 2000L && ms <= after + 2000L, "whole milliseconds of the same clock")
 }
 
+test "two files below a root trade names in one step" {
+  let root = tmp_dir()
+  ok_or_panic(write_atomic_under_nofollow(root, "in/a", b("one")), "write")
+  ok_or_panic(write_atomic_under_nofollow(root, "b", b("two")), "write")
+  match exchange_under_nofollow(root, "in/a", "b") {
+    Ok(_) => {
+      expect(read_text(root + "/in/a") == "two" && read_text(root + "/b") == "one", "exchanged")
+      ok_or_panic(exchange_under_nofollow(root, "in/a", "b", sync_dir=false), "exchange back")
+    }
+    Err(Unsupported) => ()
+    Err(e) => panic(e.message())
+  }
+  expect(read_text(root + "/in/a") == "one" && read_text(root + "/b") == "two", "as before")
+  expect_err(exchange_under_nofollow(root, "in/a", "none"), FsError::NotFound, "nothing there")
+  expect_err(exchange_under_nofollow(root, "in", "b"), FsError::IsDirectory, "a directory")
+  expect_err(exchange_under_nofollow(root, "in/a", "../b"), FsError::InvalidInput, "outside")
+  cleanup(root)
+}
+
 test "moves and atomic writes with and without the directory flush" {
   let root = tmp_dir()
   ok_or_panic(write_atomic_under_nofollow(root, "in/a", b("one")), "durable write")

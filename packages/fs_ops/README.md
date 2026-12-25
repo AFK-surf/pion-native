@@ -103,7 +103,9 @@ fn publish(root : String, data : Bytes) -> Result[Unit, fs_ops::FsError] {
   `read_under_nofollow(offset?, max_bytes?)` / `read_public_under_nofollow` (refuses owner-only
   files) → `UnderRead { data, size }`, `write_under_nofollow`, `create_excl_under_nofollow`,
   `write_at_under_nofollow(sync?)`, `publish_noreplace_under_nofollow`,
-  `publish_replace_under_nofollow` (never over a link or directory), `write_atomic_under_nofollow`,
+  `publish_replace_under_nofollow` (never over a link or directory), `exchange_under_nofollow`
+  (two regular files trade names in one step; `Unsupported` on Windows and on filesystems
+  without it), `write_atomic_under_nofollow`,
   `unlink_under_nofollow`, `rmdir_under_nofollow`, `ensure_dir_mode_under_nofollow`,
   `mkdir_under_nofollow` / `mkdir_p_under_nofollow` (with missing parents), `symlink_under_nofollow`
   (the target is stored as given and may name anything: no operation here ever follows it),

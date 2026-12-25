@@ -27,3 +27,25 @@ that it is missing and fetches it again from another peer. A peer never gets the
 
 The node tells the engine how many bytes of a stream have left (`BytesWritten`), so an engine
 never queues more than its window for a slow peer.
+
+## Limits of speed
+
+```pion
+node.set_rate_limits(PathClass::Wan, RateLimits::{ upload: 500000L, download: 0L })?
+```
+
+Limits are bytes per second, and 0 means none. `PathClass::Lan` holds for direct connections to
+private, link-local and loopback addresses, `PathClass::Wan` for all others and for relays. Each
+class has its own token bucket for each direction, which all groups and peers share. Limits may
+change at any time, and a connection that moves to another path goes by the limits of that one.
+
+- Only the content of files waits. Changes, manifests and requests are counted, but go first, and end
+  a chunk that is under way ahead of its time. What goes over the limit for that is made up for
+  afterwards, up to 8 seconds' worth. Below 128 KiB/s that may not cover a large chunk (they have at
+  most 1 MiB), and a change then waits for its end. On the way in it waits 5 seconds at most, since the
+  peer would take the silence for a dead stream: the rest of that chunk, which is here already, goes
+  to the engine at once.
+- A stream that has to wait still moves 1 KiB every 2 seconds, so that no peer takes it for dead. A
+  limit below 512 B/s is therefore not kept.
+- A limit for downloads holds back what the engine gets, which then asks for less. What it asked for
+  already, at most 16 MiB, arrives as fast as the peer sends it, and waits in memory.

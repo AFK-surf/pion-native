@@ -196,6 +196,21 @@ while true {
 m.close()?
 ```
 
+With streams of other files beside those of the clips:
+
+```pion
+// Other music in place of the sound, from 2 s on
+let music = ffmpeg::Track::{ ..ffmpeg::track("music.m4a"), offset_us: 2000000L }
+ffmpeg::remux("music.mp4", [ffmpeg::clip("in.mp4")], streams=ffmpeg::Streams::Video, tracks=[music])?
+
+// Another language and subtitles as well
+let german = ffmpeg::Track::{ ..ffmpeg::track("german.m4a"), tags: [("language", "ger")] }
+let words = ffmpeg::Track::{ ..ffmpeg::track("words.srt"), tags: [("language", "eng")] }
+ffmpeg::remux("both.mkv", [ffmpeg::clip("in.mp4")], tracks=[german, words])?
+```
+
+To encode only the sound again (louder, mixed, another codec) and copy the picture: read the file with `video: false`, write the sound with a `Writer` into a file of its own (`.m4a` for AAC), and put that beside the picture as the music above.
+
 `examples/cut` is that as a program: `pionc run examples/cut -- out.mp4 in.mp4@5.5-12.3 in.mp4@20-30`.
 
 A `Filter` goes between the two. This one scales, puts a logo on and doubles the speed:
@@ -251,6 +266,7 @@ let look = ffmpeg::Filter::open(
 - **Exact start** (`hide_before_start`, off by default): the file still begins with the keyframe, and an MP4 edit list tells players to begin with the picture shown at `start_us`, and the sound with it. **What comes before stays in the file. It is hidden from the audience, not removed: anyone can take it out again, and a player that ignores edit lists shows it. Never use this to cut something private away; encode the piece again for that.** Only the first clip can do it (`COPY_HIDE_LATER`: an edit list for the middle of a file would stop at every join), and only MP4 and MOV (`COPY_MP4_ONLY`); it never falls back to the keyframe silently.
 - **End of a clip**: pictures shown from `end_us` on are left out, except those up to the next one that a B-frame before the end is decoded from (1 to 3, as a rule).
 - **Joining**: every clip needs the streams of the first, with the same codec, size, format, colour tags, rotation, sound format (speaker layouts are compared where both files name one) and codec headers; otherwise a `JOIN_*` code says what differs and nothing is written. That fits clips of one recording, one camera setting or one export. A later clip of H.264 or HEVC must also start at an IDR picture: at the keyframe of an open GOP the decoder would go on with pictures of the clip before (`JOIN_OPEN_GOP`).
+- **Sound and subtitles of other files** (`tracks`): lie beside all the clips, behind their streams in the new file, from `offset_us` on, and end where the last clip does. With a negative `offset_us`, subtitles are read from the beginning of their file, since one that began long before may still be on. Players start with the clips' own sound where there is any: `streams=Streams::Video` leaves it out. Nothing repeats, fades or is mixed: encode the sound for that, as shown above.
 - **Times**: start at 0 in every container that allows it, whatever the input's clock (also an MPEG-TS clock that starts again after 26.5 hours). Where clips meet, the next one starts with the end of the picture, and the sound goes on without a gap; it moves against the picture by less than half a packet (11 ms for AAC), and not more with every clip. An input whose decode times jump back by more than a second within a clip, or whose times would make a file of more than 35 years, is refused as `InvalidData`. **A clock that was set back is not always found by that**: the usual step from one picture to the next hides as much of the jump, and Matroska stores no decode times, so they are worked out from the times shown. With pictures seconds apart (slides, time lapse, some surveillance cameras) the copy can succeed and pictures lie over each other: by 9.2 s in an MPEG-TS file with pictures 1 to 12 s apart whose clock went back 11 s, by 3.1 s in a Matroska file with a picture every 3 s and 6.1 s back. A gap in the sound stays where it is; only for codecs in MP4 or MOV whose packets do not say how long they are (QCELP, EVRC, DTS without a plain core), a clip that starts inside one can get its sound seconds late.
 - **Kept**: rotation, colour tags, HDR metadata, pixel shape, languages and other stream tags, title and other tags the output container knows, and chapters, cut and moved with the clips. Covers in MP4, M4A, MP3, FLAC and Matroska. With `metadata`, what is given there takes the place of the clips' own tags, chapters and covers. Subtitles where the container takes their format (no conversion; MPEG-TS takes DVB subtitles and teletext); one that is on when its clip ends ends with it, and none moves the next clip. Where another clip follows, they end with the picture and sound that are copied, also when those are over before the end asked for. That is read from the packets around that end when the next clip is added; where they do not tell (a live recording that states no length), from the whole clip once more. PGS subtitles (Blu-ray) are the exception: an empty one behind each takes it off the screen, and when a clip ends between the two, the subtitle stays until the next one comes, also over the next clip.
 - **Lost**: covers in other containers, timecode and other data tracks, attached fonts, tags the output container has no place for (QuickTime's own keys, `com.apple.*`), tags and covers of all clips but the first. `metadata=Some(..)` leaves nothing of what the file said of itself, but the streams keep their tags. Chapters of the clips behind one whose length its file does not tell for certain (a live recording in Matroska, some MPEG-TS): where they belong is not known when they are written. Matroska rounds times to milliseconds. FFmpeg 5.1 writes no rotation into Matroska (6.1 does).

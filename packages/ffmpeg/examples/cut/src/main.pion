@@ -5,6 +5,7 @@
 //   cut --exact OUT IN@START ...      MP4 / MOV: play from START, not from the keyframe before it. The
 //                                     pictures between stay in the file, for anyone to find
 //   cut --web OUT IN ...              MP4 / MOV: the index first, to play while loading
+//   cut --sound FILE OUT IN ...       with the sound of FILE in place of its own
 //   cut --keys IN                     the keyframes, where a piece can start
 import "ffmpeg"
 
@@ -41,6 +42,7 @@ fn run(world : World, args : Array[String]) -> Result[Unit, ffmpeg::FfmpegError]
   let mut streams = ffmpeg::Streams::All
   let mut exact = false
   let mut web = false
+  let tracks : Array[ffmpeg::Track] = []
   let mut at = 0
   while at < args.length() && args[at].starts_with("--") {
     match args[at] {
@@ -52,6 +54,14 @@ fn run(world : World, args : Array[String]) -> Result[Unit, ffmpeg::FfmpegError]
       }
       "--exact" => {
         exact = true
+      }
+      "--sound" => {
+        at = at + 1
+        if at == args.length() {
+          return Err(ffmpeg::FfmpegError::BadArg)
+        }
+        streams = ffmpeg::Streams::Video
+        tracks.push(ffmpeg::track(args[at]))
       }
       "--web" => {
         web = true
@@ -70,7 +80,7 @@ fn run(world : World, args : Array[String]) -> Result[Unit, ffmpeg::FfmpegError]
       None => return Err(ffmpeg::FfmpegError::BadArg)
     }
   }
-  let m = ffmpeg::Remuxer::create(args[at], clips, streams=streams, index_first=web)?
+  let m = ffmpeg::Remuxer::create(args[at], clips, streams=streams, index_first=web, tracks=tracks)?
   for t in m.starts() {
     print_line(world, "starts at " + t.to_string() + " us")
   }

@@ -3735,6 +3735,8 @@ typedef struct packets {
 
 // One output stream, and where the current clip is in it.
 typedef struct lane {
+    int out;         // stream of the output
+    int beside;      // of a track_t: it says nothing about how long the output is
     int source;      // stream of the first input
     int type_nth;    // the how manieth of its type there
     int in;          // stream of the current input
@@ -3760,9 +3762,22 @@ typedef struct clip {
     int64_t zero_us;  // rel time that lands on the clip's place in the output
     int64_t dur_us;   // estimate
     int64_t stop_us;  // rel, where its subtitles end when a clip follows; UNKNOWN = not known
+    int64_t over_us;  // rel, where its picture and sound end, as `find_stop` read it; UNKNOWN = not yet
     int whole_start;  // from the first packet on
     int hide;         // shown from `zero_us` on, though it starts at the keyframe before
 } clip_t;
+
+// A stream of another file that goes along with all the clips, up to where they end.
+typedef struct track {
+    lane_t lane;
+    reader_t *in; // open from the start to the end
+    uint8_t *mem;
+    AVPacket *pkt; // the next one, in input ticks, when `ready`
+    int ready, over;
+    int64_t at_us; // where it lies in the output
+    int64_t offset_us;
+    int64_t wrote;
+} track_t;
 
 typedef struct remux {
     AVFormatContext *fmt;
@@ -3776,8 +3791,10 @@ typedef struct remux {
     int which;
     int64_t only[COPY_MAX_STREAMS];
     int n_only;
-    lane_t *lanes;
+    lane_t *lanes; // the output's first streams
     int n_lanes;
+    track_t *tracks; // the next ones
+    int n_tracks;
     clip_t *clips;
     int n_clips;
     int header, over, complete;
@@ -3904,6 +3921,20 @@ static int close_output(remux_t *m) {
     return rc;
 }
 
+static void close_source(reader_t **r) {
+    if (*r != NULL) {
+        (*r)->mem = NULL; // the clip's
+        reader_free(*r);
+        *r = NULL;
+    }
+}
+
+static void track_free(track_t *t) {
+    close_source(&t->in);
+    free(t->mem);
+    av_packet_free(&t->pkt);
+}
+
 static void remux_free(remux_t *m) {
     if (m == NULL) {
         return;
@@ -3922,6 +3953,10 @@ static void remux_free(remux_t *m) {
         av_free(m->clips[i].url);
         free(m->clips[i].mem);
     }
+    for (int i = 0; i < m->n_tracks; i++) {
+        track_free(&m->tracks[i]);
+    }
+    free(m->tracks);
     free(m->lanes);
     free(m->clips);
     av_free(m->path);
@@ -3954,15 +3989,6 @@ static int32_t open_source(const char *url, uint8_t *mem, int64_t mem_len, reade
     *out = r;
     return 0;
 }
-
-static void close_source(reader_t **r) {
-    if (*r != NULL) {
-        (*r)->mem = NULL; // the clip's
-        reader_free(*r);
-        *r = NULL;
-    }
-}
-
 
 // The demuxer reports a failed read as the end of the file.
 static int next_packet(reader_t *r, AVPacket *pkt) {
@@ -4343,26 +4369,13 @@ static int copy_params(AVStream *to, const AVStream *from) {
     return rc;
 }
 
-static int32_t add_lane(remux_t *m, const reader_t *r, int index) {
-    AVFormatContext *out = m->fmt;
-    AVStream *from = r->fmt->streams[index];
-    AVStream *to = avformat_new_stream(out, NULL);
-    AVStream *like = avformat_new_stream(m->like, NULL);
-    if (to == NULL || like == NULL) {
-        return PION_FFMPEG_E_NOMEM;
-    }
-    lane_t *lane = &m->lanes[m->n_lanes++];
-    lane->source = index;
-    lane->cover = is_cover(from);
-    lane->last_dts = PION_FFMPEG_UNKNOWN;
-    for (int i = 0; i < index; i++) {
-        const AVStream *st = r->fmt->streams[i];
-        lane->type_nth += st->codecpar->codec_type == from->codecpar->codec_type && !is_cover(st);
+// Makes a stream of the output that takes the packets of `from`. A cover comes without its picture.
+static int add_stream(AVFormatContext *out, const AVStream *from, AVStream **made) {
+    AVStream *to = *made = avformat_new_stream(out, NULL);
+    if (to == NULL) {
+        return AVERROR(ENOMEM);
     }
     int rc = copy_params(to, from);
-    if (rc >= 0) {
-        rc = copy_params(like, from);
-    }
     if (rc >= 0) {
         rc = av_dict_copy(&to->metadata, from->metadata, 0);
     }
@@ -4385,9 +4398,39 @@ static int32_t add_lane(remux_t *m, const reader_t *r, int index) {
     to->avg_frame_rate = from->avg_frame_rate;
     to->r_frame_rate = from->r_frame_rate;
     to->disposition = from->disposition;
-    if (rc >= 0 && lane->cover && cover_place(out->oformat) == COVER_ATTACHMENT) {
-        rc = attach_cover(to, from->attached_pic.data, from->attached_pic.size, id);
-    } else if (rc >= 0 && lane->cover) {
+    return rc;
+}
+
+static void lane_init(lane_t *lane, const AVStream *out, int source) {
+    lane->out = out->index;
+    lane->source = lane->in = source;
+    lane->last_dts = lane->key_pts = lane->reach = lane->clip_dts = PION_FFMPEG_UNKNOWN;
+}
+
+static int32_t add_lane(remux_t *m, const reader_t *r, int index) {
+    const AVStream *from = r->fmt->streams[index];
+    AVStream *to = NULL;
+    AVStream *like = avformat_new_stream(m->like, NULL);
+    if (like == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int rc = add_stream(m->fmt, from, &to);
+    if (rc >= 0) {
+        rc = copy_params(like, from);
+    }
+    if (rc < 0) {
+        return status_of(rc);
+    }
+    lane_t *lane = &m->lanes[m->n_lanes++];
+    lane_init(lane, to, index);
+    lane->cover = is_cover(from);
+    for (int i = 0; i < index; i++) {
+        const AVStream *st = r->fmt->streams[i];
+        lane->type_nth += st->codecpar->codec_type == from->codecpar->codec_type && !is_cover(st);
+    }
+    if (lane->cover && cover_place(m->fmt->oformat) == COVER_ATTACHMENT) {
+        rc = attach_cover(to, from->attached_pic.data, from->attached_pic.size, from->codecpar->codec_id);
+    } else if (lane->cover) {
         rc = av_packet_ref(m->pkt, &from->attached_pic);
         if (rc >= 0) {
             rc = hold(m, &lane->held, m->pkt);
@@ -4677,16 +4720,17 @@ static int read_stop(remux_t *m, reader_t *r, const clip_t *c, int64_t *stop) {
     return 1;
 }
 
-// Finds where the subtitles of a clip end that another one follows (`stop_us`): at the clip's end, or where
-// its picture and sound are over before that. The file's length does not tell, since subtitles that go on
-// longer count in it: only its last packets do, or all of them where those cannot be found. Reads the clip
-// once at most: a stream may have been announced and never come.
-static int find_stop(remux_t *m, clip_t *c) {
-    int subtitles = 0;
+// Finds where the subtitles of a clip end that another one follows (`stop_us`), and those of other files
+// (`beside`): at the clip's end, or where its picture and sound are over before that. The file's length does
+// not tell, since subtitles that go on longer count in it: only its last packets do, or all of them where those
+// cannot be found. Reads the clip once at most: a stream may have been announced and never come.
+static int32_t find_stop(remux_t *m, clip_t *c, int beside) {
+    int subtitles = beside;
     for (int i = 0; i < m->n_lanes; i++) {
         subtitles |= !m->lanes[i].cover && m->like->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
     }
-    if (!subtitles || m->like->streams[m->primary]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+    if (!subtitles || c->over_us != PION_FFMPEG_UNKNOWN ||
+        m->like->streams[m->primary]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
         return 0;
     }
     int found = 0;
@@ -4708,7 +4752,7 @@ static int find_stop(remux_t *m, clip_t *c) {
         }
         close_source(&r);
         if (found > 0 || (whole && found == 0 && stop != PION_FFMPEG_UNKNOWN)) { // sound alone goes on without a picture
-            c->stop_us = stop;
+            c->stop_us = c->over_us = stop;
         }
     }
     return found == AVERROR_EXIT ? PION_FFMPEG_E_BAD_HANDLE : found == AVERROR(ENOMEM) ? PION_FFMPEG_E_NOMEM : 0;
@@ -4786,7 +4830,8 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
     close_source(&r);
     st = st != 0 ? st : rc < 0 ? status_of(rc) : 0;
     c->stop_us = c->end_us;
-    return st != 0 || first ? st : find_stop(m, &m->clips[m->n_clips - 1]); // now that one follows it
+    c->over_us = PION_FFMPEG_UNKNOWN;
+    return st != 0 || first ? st : find_stop(m, &m->clips[m->n_clips - 1], 0); // now that one follows it
 }
 
 int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
@@ -4838,9 +4883,110 @@ int32_t pion_ffmpeg_remux_add(int64_t h, const char *path, int64_t path_len, con
     return st;
 }
 
+static int32_t track_open(remux_t *m, track_t *t, const char *url, int64_t mem_len, int32_t stream) {
+    t->pkt = av_packet_alloc();
+    if (t->pkt == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int32_t st = open_source(url, t->mem, mem_len, &t->in);
+    if (st != 0) {
+        return st;
+    }
+    AVFormatContext *in = t->in->fmt;
+    if (stream < 0) {
+        stream = av_find_best_stream(in, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+        stream = stream < 0 ? av_find_best_stream(in, AVMEDIA_TYPE_SUBTITLE, -1, -1, NULL, 0) : stream;
+    }
+    if (stream < 0 || (unsigned)stream >= in->nb_streams) {
+        return PION_FFMPEG_E_NO_STREAM;
+    }
+    AVStream *from = in->streams[stream], *to = NULL;
+    enum AVMediaType type = from->codecpar->codec_type;
+    if (type != AVMEDIA_TYPE_AUDIO && type != AVMEDIA_TYPE_SUBTITLE) {
+        return PION_FFMPEG_E_NO_STREAM;
+    }
+    if (!container_takes(m, from)) {
+        return PION_FFMPEG_E_CONTAINER;
+    }
+    from->discard = AVDISCARD_DEFAULT;
+    int rc = add_stream(m->fmt, from, &to);
+    if (rc < 0) {
+        return status_of(rc);
+    }
+    // Players start with the first of its kind.
+    to->disposition &= ~AV_DISPOSITION_DEFAULT;
+    int first = 1;
+    for (int i = 0; i < to->index; i++) {
+        first &= m->fmt->streams[i]->codecpar->codec_type != type;
+    }
+    to->disposition |= first ? AV_DISPOSITION_DEFAULT : 0;
+    lane_init(&t->lane, to, stream);
+    t->lane.beside = 1;
+    if (t->offset_us < 0 && type == AVMEDIA_TYPE_AUDIO) { // a subtitle that is on then may have begun any time before
+        rc = go_near(t->in, stream, -t->offset_us - COPY_MARGIN_US);
+    }
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+int32_t pion_ffmpeg_remux_track(int64_t h, const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                                int32_t stream, int64_t offset_us, const char *tags, int64_t tags_len, int64_t n_tags) {
+    const about_t about = {tags, tags_len, (int64_t[PION_FFMPEG_MCFG_CELLS]){n_tags}, NULL, 0};
+    int32_t st = check_about(&about);
+    if (st != 0) {
+        return st;
+    }
+    if (stream < -1 || offset_us > FAR_US / 2 || offset_us < -FAR_US / 2 ||
+        (path == NULL ? data == NULL || data_len <= 0 || (uint64_t)data_len > SIZE_MAX
+                      : !is_text(path, path_len) || path_len == 0)) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    remux_t *m = s->obj;
+    st = m->over || m->header || m->n_clips == 0 ? PION_FFMPEG_E_STATE : 0;
+    track_t *more = st == 0 ? realloc(m->tracks, ((size_t)m->n_tracks + 1u) * sizeof(*more)) : NULL;
+    if (st == 0 && more == NULL) {
+        st = PION_FFMPEG_E_NOMEM;
+    }
+    if (st == 0) {
+        m->tracks = more;
+        track_t *t = &m->tracks[m->n_tracks++];
+        memset(t, 0, sizeof(*t));
+        t->offset_us = offset_us;
+        char *url = path == NULL ? NULL : file_url(path);
+        t->mem = path == NULL ? malloc((size_t)data_len) : NULL;
+        if (t->mem != NULL) {
+            memcpy(t->mem, data, (size_t)data_len);
+        }
+        st = url == NULL && t->mem == NULL ? PION_FFMPEG_E_NOMEM : track_open(m, t, url, data_len, stream);
+        av_free(url);
+        if (st == 0 && n_tags > 0) {
+            AVDictionary **own = &m->fmt->streams[t->lane.out]->metadata;
+            av_dict_free(own);
+            st = next_tags(&tags, n_tags, own);
+        }
+        m->over = st != 0; // half of it may be in the output's description
+    }
+    release(s);
+    return st;
+}
+
 // A FLAC header says how long the whole input is, and its checksum: 0 is unknown. Its frames are
 // numbered too, which other containers ignore but FLAC's own does not.
+static void forget_flac_length(AVCodecParameters *par) {
+    if (par->codec_id == AV_CODEC_ID_FLAC && par->extradata_size >= FLAC_INFO) {
+        memset(par->extradata + 4, 0, 6);
+        par->extradata[13] &= 0xF0;
+        memset(par->extradata + 14, 0, 20);
+    }
+}
+
 static int32_t forget_length(remux_t *m) {
+    for (int i = 0; i < m->n_tracks; i++) {
+        forget_flac_length(m->fmt->streams[m->tracks[i].lane.out]->codecpar); // they end with the clips
+    }
     const clip_t *c = &m->clips[0];
     if (m->n_clips == 1 && c->whole_start && c->end_us == PION_FFMPEG_UNKNOWN) {
         return 0;
@@ -4850,17 +4996,20 @@ static int32_t forget_length(remux_t *m) {
         if (par->codec_id == AV_CODEC_ID_FLAC && av_match_name("flac", m->fmt->oformat->name)) {
             return PION_FFMPEG_E_CONTAINER;
         }
-        if (par->codec_id == AV_CODEC_ID_FLAC && par->extradata_size >= FLAC_INFO) {
-            memset(par->extradata + 4, 0, 6);
-            par->extradata[13] &= 0xF0;
-            memset(par->extradata + 14, 0, 20);
-        }
+        forget_flac_length(par);
     }
     return 0;
 }
 
 static int32_t remux_start(remux_t *m) {
     int32_t st = forget_length(m);
+    for (int i = 0; i < m->n_tracks; i++) {
+        const track_t *t = &m->tracks[i];
+        int words = t->in->fmt->streams[t->lane.in]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+        for (int k = 0; words && st == 0 && k < m->n_clips; k++) {
+            st = find_stop(m, &m->clips[k], 1);
+        }
+    }
     if (st != 0) {
         return st;
     }
@@ -4888,6 +5037,11 @@ static int32_t remux_start(remux_t *m) {
     }
     av_dict_free(&opts);
     m->header = rc >= 0; // without it there is no trailer to write
+    for (int i = 0; rc >= 0 && i < m->n_tracks; i++) {
+        track_t *t = &m->tracks[i]; // the muxer has just chosen the ticks
+        t->lane.off = av_rescale_q(t->in->start_us - t->offset_us, US, m->fmt->streams[t->lane.out]->time_base);
+        rc = is_far(t->lane.off) ? AVERROR_INVALIDDATA : rc;
+    }
     for (int i = 0; rc >= 0 && i < m->n_lanes; i++) {
         lane_t *lane = &m->lanes[i];
         if (lane->cover && lane->held.n > 0) {
@@ -4906,6 +5060,9 @@ static int32_t remux_start(remux_t *m) {
 static void remux_fail(remux_t *m) {
     m->over = 1;
     close_source(&m->in);
+    for (int i = 0; i < m->n_tracks; i++) {
+        close_source(&m->tracks[i].in);
+    }
     close_output(m);
 }
 
@@ -4986,14 +5143,12 @@ static int headers_in_band(const remux_t *m, const AVStream *out, AVPacket *pkt)
 
 // Subtitles beside pictures or sound: they last as long as those, and say nothing about the length.
 static int rides(const remux_t *m, const lane_t *lane) {
-    int i = (int)(lane - m->lanes);
-    return i != m->primary && m->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+    return lane != &m->lanes[m->primary] && m->fmt->streams[lane->out]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
 }
 
 // Writes `pkt` (output ticks, complete times) and leaves it empty.
 static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
-    int index = (int)(lane - m->lanes);
-    const AVStream *out = m->fmt->streams[index];
+    const AVStream *out = m->fmt->streams[lane->out];
     enum AVMediaType type = out->codecpar->codec_type;
     if (!lane->started) {
         // The first packet of a clip: sound goes on where the last clip's ended when that is less than
@@ -5047,11 +5202,11 @@ static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
         lane->end = pkt->pts + dur;
     }
     int64_t shown = near_us(lane->end, out->time_base);
-    if (shown > m->shown_us && !rides(m, lane)) {
+    if (shown > m->shown_us && !lane->beside && !rides(m, lane)) {
         m->shown_us = shown;
     }
-    m->wrote++;
-    pkt->stream_index = index;
+    m->wrote += !lane->beside;
+    pkt->stream_index = lane->out;
     pkt->pos = -1;
     int rc = headers_in_band(m, out, pkt);
     if (rc >= 0) {
@@ -5071,7 +5226,7 @@ static int put_undated(remux_t *m, lane_t *lane, int64_t next) {
     if (q->n == 0) {
         return 0;
     }
-    int64_t step = av_rescale_q(COPY_STEP_US, US, m->fmt->streams[lane - m->lanes]->time_base);
+    int64_t step = av_rescale_q(COPY_STEP_US, US, m->fmt->streams[lane->out]->time_base);
     for (int i = 0; i < q->n; i++) {
         int64_t dur = q->at[i]->duration;
         step = dur > 0 && dur < step ? dur : step;
@@ -5096,10 +5251,10 @@ static int64_t placed(const lane_t *lane, int64_t ts, AVRational from, AVRationa
     return is_far(t) ? FAR_US : t - lane->off;
 }
 
-// Takes a packet of the current clip, in input ticks.
-static int give(remux_t *m, lane_t *lane, AVPacket *pkt) {
-    const AVStream *in = m->in->fmt->streams[lane->in];
-    const AVStream *out = m->fmt->streams[lane - m->lanes];
+// Takes a packet of `r`, in input ticks.
+static int give(remux_t *m, const reader_t *r, lane_t *lane, AVPacket *pkt) {
+    const AVStream *in = r->fmt->streams[lane->in];
+    const AVStream *out = m->fmt->streams[lane->out];
     if (pkt->pts == AV_NOPTS_VALUE) {
         if (pkt->dts == AV_NOPTS_VALUE || in->codecpar->video_delay > 0) {
             return PION_FFMPEG_E_NO_TIMES;
@@ -5137,7 +5292,7 @@ static int give_held(remux_t *m, lane_t *lane, int64_t before_us) {
         int64_t t = rel_us(m->in, in, shown_at(pkt));
         if (before_us == PION_FFMPEG_UNKNOWN || t < before_us) {
             lane->reach = t > lane->reach ? t : lane->reach;
-            rc = give(m, lane, pkt);
+            rc = give(m, m->in, lane, pkt);
         }
     }
     drop_held(m, &lane->held);
@@ -5173,7 +5328,7 @@ static int set_back(const remux_t *m, const lane_t *lane, const AVPacket *pkt) {
     if (lane->clip_dts == PION_FFMPEG_UNKNOWN || pkt->dts == AV_NOPTS_VALUE) {
         return 0;
     }
-    AVRational tb = m->fmt->streams[lane - m->lanes]->time_base;
+    AVRational tb = m->fmt->streams[lane->out]->time_base;
     int64_t dts = placed(lane, pkt->dts, m->in->fmt->streams[lane->in]->time_base, tb);
     if (is_far(dts) || dts >= lane->clip_dts) {
         return 0;
@@ -5238,7 +5393,7 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
             return hold(m, &lane->held, pkt);
         }
         int rc = give_held(m, lane, PION_FFMPEG_UNKNOWN);
-        return rc < 0 ? rc : give(m, lane, pkt);
+        return rc < 0 ? rc : give(m, m->in, lane, pkt);
     }
     int64_t dur = near_us(pkt->duration, in->time_base);
     // Behind a hidden start one more packet of sound: the first one a decoder gets is not whole.
@@ -5262,7 +5417,7 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
             return 0;
         }
         int rc = stop != PION_FFMPEG_UNKNOWN && t + dur > stop ? cut_subtitle(m->in, in, pkt, stop) : 0;
-        return rc < 0 ? rc : give(m, lane, pkt);
+        return rc < 0 ? rc : give(m, m->in, lane, pkt);
     }
     if (bounded && t >= c->end_us) {
         const lane_t *lead = &m->lanes[m->primary];
@@ -5276,7 +5431,7 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
             return rc;
         }
     }
-    return give(m, lane, pkt);
+    return give(m, m->in, lane, pkt);
 }
 
 static int end_clip(remux_t *m, clip_t *c) {
@@ -5304,7 +5459,97 @@ static int end_clip(remux_t *m, clip_t *c) {
     return rc;
 }
 
+// Reads the next packet of a track, and drops what lies before the output's beginning.
+static int track_read(track_t *t) {
+    const AVStream *in = t->in->fmt->streams[t->lane.in];
+    int rc = next_packet(t->in, t->pkt);
+    if (rc < 0) {
+        t->over = 1;
+        return rc == AVERROR_EOF ? 0 : rc;
+    }
+    if (t->pkt->stream_index != t->lane.in) {
+        av_packet_unref(t->pkt);
+        return 0;
+    }
+    int64_t ts = shown_at(t->pkt);
+    if (ts == AV_NOPTS_VALUE) {
+        return PION_FFMPEG_E_NO_TIMES;
+    }
+    fix_duration(in, t->pkt);
+    if (is_far_ts(t->pkt->pts, in) || is_far_ts(t->pkt->dts, in) || is_far_ts(t->pkt->duration, in)) {
+        return AVERROR_INVALIDDATA;
+    }
+    t->at_us = rel_us(t->in, in, ts) + t->offset_us;
+    int64_t end = t->at_us + near_us(t->pkt->duration, in->time_base);
+    int words = in->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+    if (t->at_us < 0 && end <= 0 && (words || t->offset_us < 0)) { // a decoder needs the sound before a file's start
+        av_packet_unref(t->pkt);
+        return 0;
+    }
+    if (t->at_us < 0 && words) { // it was on already
+        int64_t from = av_rescale_q(t->in->start_us - t->offset_us, US, in->time_base);
+        if (is_far(from)) {
+            return AVERROR_INVALIDDATA;
+        }
+        t->pkt->duration = t->pkt->duration > from - ts ? t->pkt->duration - (from - ts) : 0;
+        t->pkt->pts = t->pkt->dts = from;
+        t->at_us = 0;
+    }
+    t->ready = 1;
+    return 0;
+}
+
+// Where the last clip ends in the output, as far as that can be told now.
+static int64_t output_end(const remux_t *m) {
+    int64_t end = m->base_us;
+    for (int i = m->clip; i < m->n_clips; i++) {
+        const clip_t *c = &m->clips[i];
+        if (c->over_us == PION_FFMPEG_UNKNOWN) {
+            return m->unsure ? PION_FFMPEG_UNKNOWN : m->total_us;
+        }
+        end = clamp_us(end + (c->over_us > c->zero_us ? c->over_us - c->zero_us : 0));
+    }
+    return end;
+}
+
+// Takes one packet of a track on, if one is behind the clips. 1 = there was one, 0 or an error. What the clips
+// show so far is all there is to lie beside: it also ends the tracks where the last clip ends.
+static int track_one(remux_t *m) {
+    for (int i = 0; i < m->n_tracks; i++) {
+        track_t *t = &m->tracks[i];
+        if (t->over) {
+            continue;
+        }
+        if (!t->ready) {
+            int rc = track_read(t);
+            return rc < 0 ? rc : 1;
+        }
+        if (t->at_us >= m->shown_us) {
+            continue;
+        }
+        const AVStream *in = t->in->fmt->streams[t->lane.in];
+        if (in->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+            int64_t end = output_end(m);
+            int64_t left = end > t->at_us ? end - t->at_us : 0;
+            if (end != PION_FFMPEG_UNKNOWN && near_us(t->pkt->duration, in->time_base) > left) {
+                t->pkt->duration = av_rescale_q(left, US, in->time_base);
+            }
+        }
+        t->ready = 0;
+        t->wrote++;
+        int rc = give(m, t->in, &t->lane, t->pkt);
+        return rc < 0 ? rc : 1;
+    }
+    return 0;
+}
+
 static int finish_file(remux_t *m) {
+    for (int i = 0; i < m->n_tracks; i++) {
+        close_source(&m->tracks[i].in); // it may be the file that the output replaces
+        if (m->tracks[i].wrote == 0) {
+            return PION_FFMPEG_E_EMPTY;
+        }
+    }
     m->ending = 1;
     int rc = av_write_trailer(m->fmt);
     rc = rc >= 0 && is_cancelled(m) ? AVERROR_EXIT : rc; // moving the index stops without a word
@@ -5323,11 +5568,15 @@ static int finish_file(remux_t *m) {
 
 // One packet on. 1 = more, 0 = complete.
 static int remux_one(remux_t *m) {
+    int rc = track_one(m);
+    if (rc != 0) {
+        return rc;
+    }
     if (m->clip == m->n_clips) {
-        int rc = finish_file(m);
+        rc = finish_file(m);
         return rc < 0 ? rc : 0;
     }
-    int rc = m->in == NULL ? begin_clip(m) : 0;
+    rc = m->in == NULL ? begin_clip(m) : 0;
     if (rc < 0) {
         return rc;
     }

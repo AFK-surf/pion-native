@@ -152,17 +152,48 @@ static void shutdown_against(int64_t io, int file) {
   for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
   IS(pion_aio_test_open_handles(), before - 1); /* the Io's own */
 }
+/* The handle that `shutdown` is about to close goes, and its place is another Io's by then. Relaxed: nothing here may put the
+ * two threads in an order that they do not have by themselves, or ThreadSanitizer sees no race. */
+void pion_aio_test_on_sweep(void (*f)(void));
+static struct { int64_t io, other, h, got; _Atomic int go, done; } g_reuse;
+static void swept(void) {
+  atomic_store_explicit(&g_reuse.go, 1, memory_order_relaxed);
+  while (!atomic_load_explicit(&g_reuse.done, memory_order_relaxed)) {}
+}
+static void *reuse(void *p) {
+  while (!atomic_load_explicit(&g_reuse.go, memory_order_relaxed)) {}
+  pion_aio_close(g_reuse.io, g_reuse.h);
+  g_reuse.got = pion_aio_fake_conn(g_reuse.other, -1);
+  atomic_store_explicit(&g_reuse.done, 1, memory_order_relaxed);
+  return p;
+}
+static void test_shutdown_reuse(void) {
+  pthread_t t;
+  g_reuse.io = pion_aio_fake_open(NULL, 0, 4);
+  g_reuse.other = pion_aio_fake_open(NULL, 0, 4);
+  CHECK((g_reuse.h = pion_aio_fake_conn(g_reuse.io, -1)) > 0);
+  CHECK(!pthread_create(&t, NULL, reuse, NULL));
+  pion_aio_test_on_sweep(swept);
+  IS(pion_aio_shutdown(g_reuse.io), 0);
+  pthread_join(t, NULL);
+  IS(g_reuse.got & 0xfffff, g_reuse.h & 0xfffff); /* the same place */
+  IS(pion_aio_is_open(g_reuse.got), 1);
+  IS(pion_aio_shutdown(g_reuse.other), 0);
+}
 static void test_handles(void) {
   g_name = "handles";
   IS(pion_aio_is_open(60000), 0); /* a place never used, generation 0 */
   pion_aio_close(0, 60000);
+  IS(pion_aio_is_open((INT64_C(1) << 20) + 1000000), 0); /* in a part of the table that was not made yet */
+  pion_aio_close(1, (INT64_C(1) << 20) + 1000000);
   for (int i = 0; i < 30; i++) shutdown_against(pion_aio_fake_open(NULL, 0, 4), 0);
+  test_shutdown_reuse();
   /* The place of a closed one is used again: its old handle reaches nothing. */
   int64_t io = pion_aio_fake_open(NULL, 0, 4), a = pion_aio_fake_file(io, "old", 3, -1);
   char p[4];
   pion_aio_close(io, a);
   int64_t n = pion_aio_fake_file(io, "new", 3, -1), b = pion_aio_batch_open(io, 1, 4);
-  IS(n & 0xffff, a & 0xffff);
+  IS(n & 0xfffff, a & 0xfffff);
   IS(pion_aio_read_at(io, a, 0, p, 3), PION_AIO_E_CLOSED);
   IS(pion_aio_batch_submit(b, PION_AIO_SYNC, a, 0, 0, 0, 0, 0), PION_AIO_E_CLOSED);
   pion_aio_close(io, a);
@@ -1127,6 +1158,7 @@ static void test_lost_ring(void) {
 static void test_table(void) {
   int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), fake = pion_aio_fake_open(NULL, 0, 1), c;
   int raw = raw_to(pion_aio_port(io, l)), n = 0;
+  pion_aio_test_skip_slots((1 << 20) - 70000); /* the rest is enough to see the end of it */
   while ((c = pion_aio_fake_conn(fake, -1)) > 0) n++;
   IS(c, -ENFILE);
   CHECK(n > 60000);
@@ -2079,36 +2111,114 @@ static void test_random(int64_t io, int64_t l) {
 #undef RND
 }
 
-/* Threads that use, close and reopen the same handles. */
-typedef struct { int64_t io, l; _Atomic int64_t c; _Atomic int over; } shared;
-static void *racer(void *p) {
+/* Close against use: threads read, write, wait in a batch and are canceled on one connection while another closes it and its
+ * place is taken again, there and by an Io that is shut down under its own users. Meant for the thread and address sanitizers.
+ * Each connection carries a byte of its own, so whoever reads from the one that took its place is found out. */
+typedef struct { int64_t io, l; _Atomic int64_t c, io2, c2; _Atomic int over; } shared;
+static char mark(int64_t h) { return (char)('A' + (((uint64_t)h >> 20) ^ (uint64_t)h) % 53); }
+static int over_or(int32_t r, int32_t also) {
+  if (r == also || r == PION_AIO_E_CLOSED) return 1;
+  fprintf(stderr, "answered %d\n", r);
+  return 0;
+}
+static void *cu_uses(void *p) {
   shared *s = p;
   char x[16];
   while (!s->over) {
     int64_t c = s->c;
     int32_t r = pion_aio_recv(s->io, c, x, 16, 1);
-    CHECK(r == PION_AIO_E_TIMED_OUT || r == PION_AIO_E_CLOSED || r > 0);
+    CHECK(r > 0 || over_or(r, PION_AIO_E_TIMED_OUT)); /* never what somebody else's cancel says */
+    for (int i = 0; i < r; i++) CHECK(x[i] == mark(c));
     r = pion_aio_send(s->io, c, "y", 1, 1);
-    CHECK(r == 0 || r == PION_AIO_E_CLOSED);
+    CHECK(over_or(r, 0));
   }
   return NULL;
 }
-static void test_races(int64_t io, int64_t l) {
+static void *cu_batch(void *p) {
+  shared *s = p;
+  int64_t b = pion_aio_batch_open(s->io, 4, 16);
+  for (int i = 0; !s->over; i++) {
+    int64_t c = s->c, buf = buf_of(b), o = pion_aio_batch_submit(b, PION_AIO_RECV, c, buf, 0, -1, 0, i);
+    char x[16];
+    if (o < 0) { IS(o, PION_AIO_E_CLOSED); pion_aio_batch_free(b, buf); continue; }
+    pion_aio_done d;
+    int n = pion_aio_batch_wait(b, &d, 1, i % 3);
+    if (!n) { pion_aio_batch_cancel(b, o); d = one(b); }
+    IS(d.tag, i);
+    CHECK(d.res > 0 || over_or(d.res, PION_AIO_E_CANCELED));
+    if (d.res > 0) IS(pion_aio_batch_copy_out(b, d.buf, 0, x, d.res), 0);
+    for (int k = 0; k < d.res; k++) CHECK(x[k] == mark(c));
+    if (d.buf) pion_aio_batch_free(b, d.buf);
+  }
+  pion_aio_batch_close(b);
+  return NULL;
+}
+static void cu_reads(void *p) {
+  job *j = p;
+  char x[16];
+  j->step = 1;
+  int32_t r = pion_aio_recv(j->io, j->a, x, 16, -1);
+  CHECK(r > 0 || over_or(r, PION_AIO_E_CANCELED));
+  for (int i = 0; i < r; i++) CHECK(x[i] == mark(j->a));
+}
+static void *cu_cancels(void *p) {
+  shared *s = p;
+  IS(pion_aio_group_enter(s->io), 0);
+  for (int i = 0; !s->over; i++) {
+    job j = {0};
+    go(&j, s->io, cu_reads, s->c, 0);
+    if (i & 1) while (!j.step) nap(0);
+    pion_aio_task_cancel(j.id);
+    done_with(&j);
+  }
+  pion_aio_group_exit();
+  return NULL;
+}
+static void *cu_ends(void *p) { /* an Io whose own users are still at it */
+  shared *s = p;
+  while (!s->over) {
+    int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000);
+    CHECK(l > 0 && c > 0);
+    s->io2 = io;
+    s->c2 = c;
+    nap(0);
+    IS(pion_aio_shutdown(io), 0);
+  }
+  return NULL;
+}
+static void *cu_uses2(void *p) {
+  shared *s = p;
+  char x[16];
+  while (!s->over) {
+    int32_t r = pion_aio_recv(s->io2, s->c2, x, 16, 1);
+    CHECK(r <= 0 && r != PION_AIO_E_CANCELED); /* the other end goes too, and then the system resets it */
+    r = pion_aio_send(s->io2, s->c2, "y", 1, 1);
+    CHECK(r <= 0 && r != PION_AIO_E_CANCELED);
+  }
+  return NULL;
+}
+static void test_close_in_use(int64_t io, int64_t l) {
+  static void *(*const role[])(void *) = {cu_uses, cu_uses, cu_batch, cu_ends, cu_uses2, cu_cancels};
+  int n = g_mode == PION_AIO_SINGLE ? 5 : 6; /* no task runs beside another one there */
   shared s = {.io = io, .l = l};
   int raw, next;
-  pthread_t t[3];
+  pthread_t t[6];
   s.c = pair(io, l, &raw);
-  for (int i = 0; i < 3; i++) CHECK(!pthread_create(&t[i], NULL, racer, &s));
-  for (int i = 0; i < 100; i++) {
+  for (int i = 0; i < n; i++) CHECK(!pthread_create(&t[i], NULL, role[i], &s));
+  for (int i = 0; i < 300; i++) {
     int64_t old = s.c;
-    CHECK(put(raw, "x", 1) == 1);
-    s.c = pair(io, l, &next);
+    char x = mark(old);
+    CHECK(put(raw, &x, 1) == 1);
+    if (i % 3 == 0) nap(1);
+    int64_t c = pair(io, l, &next);
+    if (i & 1) s.c = c;
     pion_aio_close(io, old);
+    s.c = c;
     hang_up(raw);
     raw = next;
   }
   s.over = 1;
-  for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+  for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
   pion_aio_close(io, s.c);
   hang_up(raw);
 }
@@ -2462,7 +2572,7 @@ static void test_far(void) {
   RUN(test_closed_under_batch(io));
   RUN(test_reset_under_sends(io, l));
   RUN(test_random(io, l));
-  RUN(test_races(io, l));
+  RUN(test_close_in_use(io, l));
   RUN(test_many_batches(io, l));
   RUN(test_far_told_late(io, l));
   RUN(test_far_broken(io, l));
@@ -2510,7 +2620,7 @@ static void test_backend(int mode, const char *name) {
   RUN(test_closed_under_batch(io));
   RUN(test_reset_under_sends(io, l));
   RUN(test_random(io, l));
-  RUN(test_races(io, l));
+  RUN(test_close_in_use(io, l));
   RUN(test_many_batches(io, l));
   if (mode != PION_AIO_SINGLE) {
     RUN(test_next_task(io));
@@ -2659,6 +2769,7 @@ int main(void) {
   RUN(test_fake_parked());
   RUN(test_handles());
   printf("fake ok\n");
+  pion_aio_test_skip_slots(65530); /* all that follows has handles on both sides of where the tables grow */
 #ifndef _WIN32
   snprintf(g_path, sizeof g_path, "/tmp/pion_aio_test_XXXXXX");
   int tmp = mkstemp(g_path);

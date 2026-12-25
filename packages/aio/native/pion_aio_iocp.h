@@ -333,7 +333,7 @@ static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a,
   /* As a handle from the start, so that `shutdown` of the Io ends the wait. */
   int64_t h = slot_new(K_CONN, io, fd, NULL, 1);
   if (h < 0) { sock_close(fd); return h; }
-  slot *s = &g_slots[h & 0xffff];
+  slot *s = slot_at(h);
   single o;
   int32_t e = connect_ready(fd, a);
   if (!e) e = single_new(&o, 0);

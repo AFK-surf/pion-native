@@ -1094,7 +1094,7 @@ static int feed_read(void *opaque, uint8_t *buf, int size) {
 
 // What a kept packet counts towards KEPT_BYTES: an empty one takes memory too, and a file may have any number of those.
 static int64_t kept_size(const AVPacket *pkt) {
-    int64_t n = pkt->size + 512;
+    int64_t n = (int64_t)pkt->size + 512;
     for (int i = 0; i < pkt->side_data_elems; i++) {
         n += (int64_t)pkt->side_data[i].size;
     }
@@ -1630,20 +1630,31 @@ static AVRational *color_of(AVMasteringDisplayMetadata *display, int i) {
     return i < 6 ? &display->display_primaries[i / 2][i % 2] : &display->white_point[i - 6];
 }
 
-// Puts what the two (each NULL or of FFmpeg) say of the light into the LIGHT cells, and leaves the others alone.
+// Puts what the two (each NULL or of FFmpeg) say of the light into the LIGHT cells, and leaves the others alone, also
+// where it cannot be: what a reader gives is what a writer takes (`check_light`).
 static void put_light(const AVContentLightMetadata *level, const AVMasteringDisplayMetadata *display, int64_t *light) {
     if (level != NULL && level->MaxCLL <= UINT16_MAX && level->MaxFALL <= UINT16_MAX && (level->MaxCLL | level->MaxFALL) != 0) {
         light[PION_FFMPEG_LIGHT_MOST] = level->MaxCLL;
         light[PION_FFMPEG_LIGHT_AVERAGE] = level->MaxFALL;
     }
     if (display != NULL && display->has_luminance) {
-        light[PION_FFMPEG_LIGHT_MAX] = in_steps(display->max_luminance, LIGHT_STEPS, LIGHT_MOST);
-        light[PION_FFMPEG_LIGHT_MIN] = in_steps(display->min_luminance, LIGHT_STEPS, LIGHT_MOST);
+        int64_t max = in_steps(display->max_luminance, LIGHT_STEPS, LIGHT_MOST);
+        int64_t min = in_steps(display->min_luminance, LIGHT_STEPS, LIGHT_MOST);
+        if (min < max) {
+            light[PION_FFMPEG_LIGHT_MAX] = max;
+            light[PION_FFMPEG_LIGHT_MIN] = min;
+        }
     }
     if (display != NULL && display->has_primaries) {
         AVMasteringDisplayMetadata copy = *display;
+        int64_t colors[8];
+        int real = 1;
         for (int i = 0; i < 8; i++) {
-            light[PION_FFMPEG_LIGHT_COLORS + i] = in_steps(*color_of(&copy, i), COLOR_STEPS, COLOR_STEPS);
+            colors[i] = in_steps(*color_of(&copy, i), COLOR_STEPS, COLOR_STEPS);
+            real &= i % 2 == 0 || colors[i] > 0;
+        }
+        if (real) {
+            memcpy(light + PION_FFMPEG_LIGHT_COLORS, colors, sizeof(colors));
         }
     }
 }
@@ -1711,8 +1722,12 @@ static int shown_as(reader_t *r, AVStream *st, AVFrame *f, int64_t *w, int64_t *
     }
     AVRational sar = av_guess_sample_aspect_ratio(r->fmt, st, f);
     if (sar.num > 0 && sar.den > 0) {
-        int64_t wide = av_rescale(*w, sar.num, sar.den);
-        *w = wide > 0 && size_ok(wide, *h) ? wide : *w; // else the shape is nonsense
+        int64_t wide = av_rescale(*w, sar.num, sar.den), low = av_rescale(*h, sar.den, sar.num);
+        if (size_ok(wide, *h)) {
+            *w = wide;
+        } else if (wide > *w && size_ok(*w, low)) { // too large that way
+            *h = low;
+        } // else the shape is nonsense
     }
     int32_t matrix[9];
     const AVFrameSideData *own = f == NULL ? NULL : av_frame_get_side_data(f, AV_FRAME_DATA_DISPLAYMATRIX);
@@ -2106,19 +2121,34 @@ static void to_sdr(const tone_t *t, uint8_t *rgba, int64_t n, int deep) {
 }
 
 // In 16 bits, swscale moves the bits of a number up and leaves those below empty: white comes out as this, not as
-// 65535. Limited range counts there as 8 bits, whatever the format has. RGB of more than 8 bits is right.
-static int white_of(enum AVPixelFormat format, int full) {
+// 65535. Limited range counts there as 8 bits, whatever the format has. RGB in planes of more than 8 bits is right,
+// unless it is `scaled`.
+static int white_of(enum AVPixelFormat format, int full, int scaled) {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
     int bits = d == NULL ? 8 : av_clip(d->comp[0].depth, 8, 16);
-    return bits > 8 && !is_yuv(format) ? 65535 : is_yuv(format) && !full ? 255 << 8 : ((1 << bits) - 1) << (16 - bits);
+    if (d != NULL && (d->flags & AV_PIX_FMT_FLAG_RGB) != 0 && (d->flags & AV_PIX_FMT_FLAG_PLANAR) != 0 && bits > 8 && !scaled) {
+        return 65535;
+    }
+    return is_yuv(format) && !full ? 255 << 8 : ((1 << bits) - 1) << (16 - bits);
 }
 
-// `n` colours of 16 bits from 0 to `white`, in place: from 0 to 65535.
-static void stretch(uint8_t *data, int64_t n, int white) {
+// The same for what nothing shows through. It has no limited range, and in the 8 bits of a packed format other gaps.
+static int opaque_of(enum AVPixelFormat format, int scaled) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
+    int packed = d != NULL && (d->flags & AV_PIX_FMT_FLAG_RGB) != 0 && (d->flags & AV_PIX_FMT_FLAG_PLANAR) == 0;
+    return packed && d->comp[0].depth == 8 ? 65532 : white_of(format, 1, scaled);
+}
+
+// `n` pixels of 16 bits, in place: from 0 to `white`, and to `opaque`, they come to be from 0 to 65535.
+static void stretch(uint8_t *data, int64_t n, int white, int opaque) {
     uint16_t *v = (uint16_t *)(void *)data;
-    uint32_t more = (uint32_t)(((65535 - (uint64_t)white) * 65536 + (uint64_t)white / 2) / (uint64_t)white);
-    for (int64_t i = 0; more != 0 && i < n; i++) {
-        uint32_t x = v[i] + ((v[i] * more + 32768) >> 16);
+    uint32_t more[4];
+    for (int k = 0; k < 4; k++) {
+        uint64_t top = (uint64_t)(k == 3 ? opaque : white);
+        more[k] = (uint32_t)(((65535 - top) * 65536 + top / 2) / top);
+    }
+    for (int64_t i = 0; (more[0] | more[3]) != 0 && i < n * 4; i++) {
+        uint32_t x = v[i] + ((v[i] * more[i % 4] + 32768) >> 16);
         v[i] = (uint16_t)FFMIN(x, 65535);
     }
 }
@@ -2248,7 +2278,8 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
         return rc < 0 ? status_of(rc) : AVERROR_EXTERNAL;
     }
     if (r->sws_out == AV_PIX_FMT_RGBA64) {
-        stretch(rgba, (int64_t)r->sws_w * r->sws_h * 4, white_of(r->sws_format, r->sws_full));
+        int scaled = r->sws_w != r->sws_src_w || r->sws_h != r->sws_src_h;
+        stretch(rgba, (int64_t)r->sws_w * r->sws_h, white_of(r->sws_format, r->sws_full, scaled), opaque_of(r->sws_format, scaled));
     }
     if (r->to_sdr && is_hdr(transfer_of(r))) {
         to_sdr(r->tone, rgba, (int64_t)r->sws_w * r->sws_h, r->deep);
@@ -2375,11 +2406,13 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         int64_t pts = 0;
         int64_t dur = 0;
         int64_t n = 0;
+        int64_t next_us = d->next_us;
         frame_times(r, d, &pts, &dur);
         if (r->skip_us == PION_FFMPEG_UNKNOWN || pts >= r->skip_us || pts + dur > r->skip_us) {
             info[8] = d->index;
             rc = d != &r->video ? 0 : fetch(r);
             if (rc < 0 && leave_device(r)) {
+                d->next_us = next_us; // the picture comes once more
                 return 0;
             }
             n = rc < 0             ? status_of(rc)
@@ -2763,6 +2796,11 @@ static void put_line(AVBPrint *to, const char *p, enum AVCodecID id) {
             av_bprintf(to, "\\N");
         }
         breaks = fresh = 0;
+        if (id != AV_CODEC_ID_ASS && p[0] == '\\' && p[1] == 'h') { // no other format knows it
+            av_bprintf(to, "\xC2\xA0");
+            p += 2;
+            continue;
+        }
         if (web && (*p == '&' || *p == '<' || *p == '>')) {
             av_bprintf(to, *p == '&' ? "&amp;" : *p == '<' ? "&lt;" : "&gt;");
         } else if (id == AV_CODEC_ID_ASS && p[0] == '\\' && p[1] == '}') { // in a script that is a brace alone
@@ -3662,6 +3700,7 @@ static int32_t check_writer_cfg(const int64_t *cfg) {
         (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_TRACKS] == 0 && cfg[PION_FFMPEG_WCFG_SUBTITLES] == 0) ||
         cfg[PION_FFMPEG_WCFG_TRANSFER] < PION_FFMPEG_TRANSFER_SDR || cfg[PION_FFMPEG_WCFG_TRANSFER] > PION_FFMPEG_TRANSFER_HLG ||
         cfg[PION_FFMPEG_WCFG_VTAGS] < 0 || (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 && cfg[PION_FFMPEG_WCFG_VARIABLE] != 0) ||
+        check_light(cfg + PION_FFMPEG_WCFG_LIGHT) != 0 ||
         (cfg[PION_FFMPEG_WCFG_TRANSFER] == PION_FFMPEG_TRANSFER_SDR && has_light(cfg, PION_FFMPEG_WCFG_LIGHT, PION_FFMPEG_WCFG_PASS)) ||
         cfg[PION_FFMPEG_WCFG_PASS] < 0 || cfg[PION_FFMPEG_WCFG_PASS] > 2 ||
         (cfg[PION_FFMPEG_WCFG_PASS] != 0 && (cfg[PION_FFMPEG_WCFG_VIDEO] == 0 || cfg[PION_FFMPEG_WCFG_VBITRATE] <= 0)) ||
@@ -3677,9 +3716,6 @@ static int32_t check_writer_cfg(const int64_t *cfg) {
         int64_t den = cfg[PION_FFMPEG_WCFG_FPS_DEN];
         if (cfg[PION_FFMPEG_WCFG_WIDTH] <= 0 || cfg[PION_FFMPEG_WCFG_HEIGHT] <= 0 || num <= 0 || den <= 0 ||
             num > INT32_MAX || den > INT32_MAX || num / den > 1000 || cfg[PION_FFMPEG_WCFG_VBITRATE] < 0) {
-            return PION_FFMPEG_E_BAD_ARG;
-        }
-        if (check_light(cfg + PION_FFMPEG_WCFG_LIGHT) != 0) {
             return PION_FFMPEG_E_BAD_ARG;
         }
         if (!size_ok(cfg[PION_FFMPEG_WCFG_WIDTH], cfg[PION_FFMPEG_WCFG_HEIGHT])) {
@@ -3842,6 +3878,10 @@ static enum AVCodecID picture_of(const uint8_t *data, int64_t len, int *width, i
             if (marker == 0xda || marker == 0xd9) { // pixels, or the end
                 break;
             }
+            if (marker == 0x01) { // stands alone, without a length
+                at += 2;
+                continue;
+            }
             at += 2 + big16(data + at + 2);
         }
     }
@@ -3945,7 +3985,7 @@ static int is_mp4(const AVOutputFormat *of) {
 }
 
 // Sets the container's options now, before the file is touched, and not with the header.
-static int32_t set_container(AVFormatContext *fmt, const char *options, int index_first) {
+static int32_t set_container(AVFormatContext *fmt, const char *options, int index_first, int in_memory) {
     if (index_first && !is_mp4(fmt->oformat)) {
         return PION_FFMPEG_E_MP4_ONLY;
     }
@@ -3957,6 +3997,9 @@ static int32_t set_container(AVFormatContext *fmt, const char *options, int inde
             rc = av_opt_set(fmt->priv_data, "movflags", "+faststart", 0);
         }
         st = rc < 0 ? status_of(rc) : av_dict_count(dict) != 0 ? PION_FFMPEG_E_BAD_OPTION : 0;
+    }
+    if (st == 0 && in_memory && is_mp4(fmt->oformat) && av_opt_flag_is_set(fmt->priv_data, "movflags", "faststart")) {
+        st = PION_FFMPEG_E_BAD_ARG; // it reads the file again to move the index
     }
     av_dict_free(&dict);
     return st;
@@ -4154,9 +4197,9 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
         return status_of(rc);
     }
     if (w->in_memory && ((w->fmt->oformat->flags & AVFMT_NOFILE) != 0 || cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0)) {
-        return PION_FFMPEG_E_BAD_ARG; // FFmpeg reads the file again to move the index
+        return PION_FFMPEG_E_BAD_ARG;
     }
-    int32_t st = set_container(w->fmt, next_name(&names), cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0);
+    int32_t st = set_container(w->fmt, next_name(&names), cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0, w->in_memory);
     const char *encoder = next_name(&names), *pixel_format = next_name(&names), *options = next_name(&names);
     const char *stats = cfg[PION_FFMPEG_WCFG_PASS] != 0 ? next_name(&names) : NULL;
     if (stats != NULL && stats[0] == 0) {
@@ -4283,6 +4326,9 @@ static int encode(writer_t *w, encoder_t *e, const AVFrame *frame) {
         if (w->stats != NULL && e->ctx->stats_out != NULL && (rc >= 0 || rc == AVERROR_EOF)) {
             avio_write(w->stats, (const unsigned char *)e->ctx->stats_out, (int)strlen(e->ctx->stats_out));
             e->ctx->stats_out[0] = 0; // some give all at the end, others leave there what was taken before
+            if (w->stats->error < 0) { // a full disk: not only after an hour of work
+                return w->stats->error;
+            }
         }
         if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
             return 0;
@@ -4326,7 +4372,7 @@ static int convert_picture(writer_t *w, const uint8_t *rgba) {
         for (int64_t i = 0; i < (int64_t)e->ctx->width * e->ctx->height * 4; i++) {
             uint16_t v;
             memcpy(&v, rgba + i * 2, sizeof(v));
-            w->squeezed[i] = (uint16_t)(v - ((v * 255u + 32768) >> 16));
+            w->squeezed[i] = i % 4 == 3 ? v : (uint16_t)(v - ((v * 255u + 32768) >> 16));
         }
         rgba = (const uint8_t *)w->squeezed;
     }
@@ -5793,7 +5839,7 @@ int32_t pion_ffmpeg_filter_audio(int64_t h, int32_t index, const uint8_t *pcm, i
     int32_t rc = PION_FFMPEG_E_BAD_ARG;
     if (in != NULL && rate == in->rate && channels == in->channels && len >= 0 && len <= INT32_MAX / 2 &&
         (pcm != NULL || len == 0) && len % (channels * bytes_of(in->is_float)) == 0 &&
-        (samples <= 0 || len != (int64_t)samples * channels * bytes_of(!in->is_float))) {
+        (samples == 0 || len == (int64_t)samples * channels * bytes_of(in->is_float))) {
         int n = (int)(len / (channels * bytes_of(in->is_float)));
         rc = in->over ? 0 : n == 0 ? 1 : filter_send(s->obj, in, pcm, n, pts_us);
     }
@@ -7043,6 +7089,13 @@ static int add_chapters(remux_t *m, const reader_t *r, const clip_t *c, int64_t 
     return 0;
 }
 
+// Whether the video of a clip starts at this packet, which is shown at `t`. Where one edit of a MOV file follows
+// another, a later keyframe can come first, as the end of the edit before that is not shown.
+static int starts_clip(const clip_t *c, const AVPacket *pkt, int64_t t) {
+    return (pkt->flags & AV_PKT_FLAG_KEY) != 0 &&
+           (c->whole_start || t == c->start_us || (t > c->start_us && (pkt->flags & AV_PKT_FLAG_DISCARD) == 0));
+}
+
 // Whether each video beside the primary one can follow the clip before: it starts at its own first
 // keyframe from the clip's start on. 1, 0 or an error.
 static int others_break(remux_t *m, reader_t *r, const clip_t *c) {
@@ -7064,8 +7117,8 @@ static int others_break(remux_t *m, reader_t *r, const clip_t *c) {
         int clean = 1;
         for (int i = 0; i < m->n_lanes; i++) {
             lane_t *lane = &m->lanes[i];
-            if (lane->in == m->pkt->stream_index && !lane->started && (m->pkt->flags & AV_PKT_FLAG_KEY) != 0 &&
-                ts != AV_NOPTS_VALUE && (c->whole_start || t >= c->start_us)) {
+            if (lane->in == m->pkt->stream_index && !lane->started && ts != AV_NOPTS_VALUE &&
+                starts_clip(c, m->pkt, t)) {
                 lane->started = 1;
                 left--;
                 clean = (c->end_us != PION_FFMPEG_UNKNOWN && t >= c->end_us) || is_clean_break(in->codecpar, m->pkt);
@@ -7112,7 +7165,7 @@ static int read_stop(remux_t *m, reader_t *r, const clip_t *c, int64_t *stop) {
             ours |= m->lanes[i].in == index;
         }
         if (index == primary && !begun) {
-            begun = (m->pkt->flags & AV_PKT_FLAG_KEY) != 0 && (c->whole_start || t >= c->start_us);
+            begun = starts_clip(c, m->pkt, t);
         }
         if (ours && ts != AV_NOPTS_VALUE && in->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE && (index != primary || begun)) {
             if (bounded && t >= c->end_us) {
@@ -7783,12 +7836,7 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
     int64_t t = rel_us(m->in, in, ts);
     if (type == AVMEDIA_TYPE_VIDEO) {
         if (lane->key_pts == PION_FFMPEG_UNKNOWN) {
-            if ((pkt->flags & AV_PKT_FLAG_KEY) == 0 || (!c->whole_start && t < c->start_us)) {
-                return 0;
-            }
-            // Where one edit of a MOV file follows another, a later keyframe can come first, as the end of the
-            // edit before that is not shown.
-            if (!c->whole_start && t > c->start_us && (pkt->flags & AV_PKT_FLAG_DISCARD) != 0) {
+            if (!starts_clip(c, pkt, t)) {
                 return 0;
             }
             if (bounded && t >= c->end_us) {

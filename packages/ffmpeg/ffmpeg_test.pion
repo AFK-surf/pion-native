@@ -1610,6 +1610,8 @@ test "tracks: one of each language is written, found by its tag and read alone o
   missing(ReadOptions::{ ..read_options(), audio_streams: [3] }, "a track that is not there")
   missing(ReadOptions::{ ..read_options(), video_stream: Some(1) }, "sound as pictures")
   expect_err(Reader::open(path, ReadOptions::{ ..read_options(), video_stream: Some(-1) }), FfmpegError::BadArg, "-1")
+  let no_pictures = ReadOptions::{ ..read_options(), video: false, video_stream: Some(-1) }
+  expect_err(Reader::open(path, no_pictures), FfmpegError::BadArg, "-1, without pictures")
   expect_err(Reader::open(path, ReadOptions::{ ..read_options(), audio_streams: [1, 1] }), FfmpegError::BadArg, "twice")
 
   // Refused before the file is touched.
@@ -1965,6 +1967,8 @@ test "two passes: measured first, then written to the size asked for" {
   let film = dir + "/film.mp4"
   let second = WriterConfig::{ ..writer_config(), video: Some(VideoConfig::{ ..video, measured: stats }) }
   expect(Writer::open(film, second) is Err(_), "nothing measured yet")
+  let unnamed = WriterConfig::{ ..writer_config(), video: Some(VideoConfig::{ ..video, measured: stats, encoder: "" }) }
+  expect_err(Writer::open(film, unnamed), FfmpegError::BadArg, "no encoder, second pass")
   give(ok_or_panic(Writer::measure(stats, video), "measure"))
   give(ok_or_panic(Writer::open(film, second), "second pass"))
   expect(ok_or_panic(probe(film), "probe").streams[0].codec == "mpeg4", "a film")

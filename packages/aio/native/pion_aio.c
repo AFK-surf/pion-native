@@ -68,60 +68,81 @@ static int64_t now_ns(void) {
 #endif
 
 /* ---- Handles ----
- * handle = generation << 16 | slot. A slot's state word is generation << 17 | closing << 16 | pins.
+ * handle = generation << SLOT_BITS | slot. A slot's state word is generation << GEN_AT | closing | pins.
  * Closing never waits: it ends the handle at once, and whoever lets go of the last pin frees what is behind
  * it. So a descriptor stays open, and its number unused, for as long as any call or the kernel uses it. */
 enum { K_IO = 1, K_TASK, K_LISTENER, K_CONN, K_FILE, K_BATCH };
-#define SLOTS 65536
-#define MAX_GEN ((INT64_C(1) << 46) - 1)
-#define CLOSING UINT64_C(0x10000)
-#define PINS UINT64_C(0xffff)
+#define SLOT_BITS 20
+#define SLOTS (1 << SLOT_BITS)
+#define MAX_GEN ((INT64_C(1) << 42) - 1)
+#define PINS UINT64_C(0xfffff) /* one for each slot: every task may be inside a call on the same Io */
+#define CLOSING (PINS + 1)
+#define GEN_AT (SLOT_BITS + 1)
+#define CHUNK 65536 /* tables with a place for each slot grow by so many */
+#define CHUNKS (SLOTS / CHUNK)
 typedef struct {
   _Atomic uint64_t state;
   _Atomic int64_t owner; /* handle of the Io it belongs to */
   _Atomic int32_t kind;
-  int32_t fd, next_free;
+  int32_t fd, next_free, at; /* at: which slot this is */
   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
   void *p; /* an io, task, batch or fake object */
 #ifdef __APPLE__
   _Atomic int32_t bell; /* of a listener, rung by its close: `shutdown` wakes nobody who waits for clients there */
 #endif
 } slot;
-static slot g_slots[SLOTS];
+static slot g_first[CHUNK];
+static slot *_Atomic g_slots[CHUNKS] = {g_first}; /* made when they are needed, never freed: a handle may outlive all else */
+static slot *slot_at(int64_t h) {
+  int32_t i = (int32_t)(h & (SLOTS - 1));
+  slot *c = atomic_load_explicit(&g_slots[i / CHUNK], memory_order_acquire);
+  return c ? &c[i % CHUNK] : NULL;
+}
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_full;
+static void (*_Atomic g_on_sweep)(void); /* `shutdown` has found a handle and is about to close it */
+void pion_aio_test_on_sweep(void (*f)(void));
+void pion_aio_test_on_sweep(void (*f)(void)) { atomic_store(&g_on_sweep, f); }
 #endif
 static mu g_table_lock = MU_INIT; /* a leaf: nothing is locked under it */
 static int32_t g_free = -1, g_used = 1;                          /* slot 0 stays unused, so 0 is no handle */
 static void destroy(slot *s);
 static void close_handle(int64_t h);
 
+/* Whether there is a slot to take, under the table's lock. */
+static int has_slot(void) {
+  if (g_free >= 0) return 1;
+  if (g_used == SLOTS) return 0;
+  if (slot_at(g_used)) return 1;
+  slot *c = calloc(CHUNK, sizeof *c);
+  if (c) atomic_store_explicit(&g_slots[g_used / CHUNK], c, memory_order_release);
+  return c != NULL;
+}
 /* Whether nothing more can be opened. Asked before a client is taken: one that waits outside can still be let in later. */
 static int table_full(void) {
 #ifdef PION_AIO_TESTING
   if (atomic_load(&g_full)) return 1;
 #endif
   mu_lock(&g_table_lock);
-  int full = g_free < 0 && g_used == SLOTS;
+  int full = !has_slot();
   mu_unlock(&g_table_lock);
   return full;
 }
 
-static int64_t handle_of(const slot *s, uint64_t state) { return (int64_t)(state >> 17 << 16) | (int64_t)(s - g_slots); }
+static int64_t handle_of(const slot *s, uint64_t state) { return (int64_t)(state >> GEN_AT << SLOT_BITS) | s->at; }
 
 /* Takes over `fd` / `p` only when it succeeds. The new handle starts with `pins` pins. All under the lock, so that
  * `shutdown` finds every handle of its Io whole, and none comes after it looked. */
 static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned pins) {
   int64_t h = -ENFILE;
   mu_lock(&g_table_lock);
-  const slot *io = &g_slots[owner & 0xffff];
-  int32_t i = g_free;
-  if (owner && (atomic_load(&io->state) >> 17 != (uint64_t)owner >> 16 || io->over)) h = CLOSED;
-  else if (i >= 0) g_free = g_slots[i].next_free;
-  else if (g_used < SLOTS) i = g_used++;
-  if (h != CLOSED && i >= 0) {
-    slot *s = &g_slots[i];
-    uint64_t gen = (atomic_load(&s->state) >> 17) + 1;
+  const slot *io = slot_at(owner);
+  if (owner && (!io || atomic_load(&io->state) >> GEN_AT != (uint64_t)owner >> SLOT_BITS || io->over)) h = CLOSED;
+  else if (has_slot()) {
+    slot *s = slot_at(g_free >= 0 ? g_free : g_used);
+    if (g_free >= 0) g_free = s->next_free;
+    else s->at = g_used++; /* once: `shutdown` reads it without the lock */
+    uint64_t gen = (atomic_load(&s->state) >> GEN_AT) + 1;
     s->fd = fd;
     s->p = p;
     s->direct = s->six = s->over = 0;
@@ -130,19 +151,20 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
 #endif
     atomic_store(&s->kind, kind);
     atomic_store(&s->owner, owner);
-    atomic_store(&s->state, gen << 17 | pins);
-    h = handle_of(s, gen << 17);
+    atomic_store(&s->state, gen << GEN_AT | pins);
+    h = handle_of(s, gen << GEN_AT);
   }
   mu_unlock(&g_table_lock);
   return h;
 }
 
 static slot *pin_with(int64_t h, int32_t kind, uint64_t also) {
-  if (h <= 0xffff) return NULL; /* generation 0: a slot never used */
-  slot *s = &g_slots[h & 0xffff];
+  if (h < SLOTS) return NULL; /* generation 0: a slot never used */
+  slot *s = slot_at(h);
+  if (!s) return NULL;
   uint64_t v = atomic_load(&s->state);
   do {
-    if (v >> 17 != (uint64_t)h >> 16 || (v & CLOSING) || (v & PINS) == PINS) return NULL;
+    if (v >> GEN_AT != (uint64_t)h >> SLOT_BITS || (v & CLOSING) || (v & PINS) == PINS) return NULL;
     if (kind && atomic_load(&s->kind) != kind) return NULL;
   } while (!atomic_compare_exchange_weak(&s->state, &v, (v + 1) | also));
   return s;
@@ -154,14 +176,14 @@ static void unpin(slot *s) {
   uint64_t v = atomic_fetch_sub(&s->state, 1) - 1;
   if (!(v & CLOSING) || (v & PINS)) return;
   destroy(s);
-  uint64_t gen = v >> 17;
+  uint64_t gen = v >> GEN_AT;
   atomic_store(&s->owner, 0);
   s->p = NULL;
   s->fd = -1;
   mu_lock(&g_table_lock);
   if (gen < (uint64_t)MAX_GEN) { /* a slot whose generations are used up is retired, never reused */
     s->next_free = g_free;
-    g_free = (int32_t)(s - g_slots);
+    g_free = s->at;
   }
   mu_unlock(&g_table_lock);
 }
@@ -690,7 +712,7 @@ static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a,
   /* As a handle from the start, so that `shutdown` of the Io ends the wait. */
   int64_t h = slot_new(K_CONN, io, fd, NULL, 1);
   if (h < 0) { close(fd); return h; }
-  s = &g_slots[h & 0xffff];
+  s = slot_at(h);
   if (connect(fd, (const struct sockaddr *)a, len)) {
     e = errno == EINPROGRESS || errno == EINTR ? wait_fd(fd, POLLOUT, s, NULL, t, deadline) : -errno;
     if (!e) e = connect_result(fd);
@@ -910,7 +932,7 @@ struct batch {
   size_t mem_len;
   int64_t *buf_gen;
   int32_t *free_bufs, *heap;
-  watch *watches;
+  watch *watches[CHUNKS]; /* by the slot of the connection or listener, see `watch_of` */
   /* what other threads finished, under the Io's lock */
   op *over;
   int wake_fd, ep; /* ep: the epoll set, or the kqueue, whose own user event is then what wakes the batch */
@@ -940,6 +962,15 @@ static void append(batch *b, list *l, int32_t i, int by_start) {
   if (l->first < 0) l->first = i;
   else *link_of(b, l->last, by_start) = i;
   l->last = i;
+}
+/* What a batch knows of a socket. There from the first operation of a chain on it (`watch_room`) to the batch's end. */
+static watch *watch_of(const batch *b, int64_t target) {
+  int32_t i = (int32_t)(target & (SLOTS - 1));
+  return b->watches[i / CHUNK] ? &b->watches[i / CHUNK][i % CHUNK] : NULL;
+}
+static int watch_room(batch *b, int64_t target) {
+  watch **c = &b->watches[(target & (SLOTS - 1)) / CHUNK];
+  return *c || (*c = calloc(CHUNK, sizeof **c));
 }
 static uint8_t *buf_ptr(const batch *b, int32_t i) { return b->mem + (size_t)i * b->stride; }
 static int side_of(int32_t kind) { return kind == PION_AIO_SEND ? 1 : kind == PION_AIO_RECV || kind == PION_AIO_ACCEPT ? 0 : -1; }
@@ -1059,7 +1090,7 @@ static void finish(batch *b, int32_t i, int64_t res) {
       if (res <= 0) res = CLOSED;
     }
     if (chain_of(b, o->kind) >= 0) {
-      watch *w = &b->watches[o->target & 0xffff];
+      watch *w = watch_of(b, o->target);
       if (w->head[side] == i) { /* one canceled further back was taken out already */
         w->head[side] = o->next;
         if (o->next >= 0) append(b, &b->to_start, o->next, 1);
@@ -1392,7 +1423,7 @@ static void set_start(batch *b, int32_t i) {
     to_pool(b, i);
     return;
   }
-  watch *w = &b->watches[o->target & 0xffff];
+  watch *w = watch_of(b, o->target);
   if (!w->watched) {
     int32_t e = set_socket(b, o->s, o->target);
     if (e) { finish(b, i, e); return; }
@@ -1418,7 +1449,7 @@ static void set_event(batch *b, uint64_t id, int in, int out) {
     finish(b, i, e ? e : conn_new(b->io->self, fd));
     return;
   }
-  watch *w = &b->watches[id & 0xffff];
+  watch *w = watch_of(b, id);
   if (w->h != (int64_t)id) return;
   if (in) w->can[0] = 1;
   if (out) w->can[1] = 1;
@@ -1694,7 +1725,7 @@ static void uring_start(batch *b, int32_t i) {
 #endif
   }
   /* As `look_behind`: not tried first where nothing was left, but behind those that have something. */
-  if (o->kind == PION_AIO_RECV && !o->all && b->watches[o->target & 0xffff].empty) q->ioprio = IORING_RECVSEND_POLL_FIRST;
+  if (o->kind == PION_AIO_RECV && !o->all && watch_of(b, o->target)->empty) q->ioprio = IORING_RECVSEND_POLL_FIRST;
   if (o->buf >= 0) {
     q->addr = (uint64_t)(uintptr_t)op_ptr(b, o);
     q->len = (uint32_t)(o->len - o->done);
@@ -1768,7 +1799,7 @@ static void uring_result(batch *b, uint64_t id, int32_t res, unsigned flags) {
     if (res >= 0) { finish(b, i, conn_new(b->io->self, fd)); return; }
     close(fd);
   }
-  if (o->kind == PION_AIO_RECV && !o->all) b->watches[o->target & 0xffff].empty = b->r.tells && res > 0 && !(flags & IORING_CQE_F_SOCK_NONEMPTY);
+  if (o->kind == PION_AIO_RECV && !o->all) watch_of(b, o->target)->empty = b->r.tells && res > 0 && !(flags & IORING_CQE_F_SOCK_NONEMPTY);
   if (res >= 0) {
     if (o->kind == PION_AIO_ACCEPT) finish(b, i, conn_new(b->io->self, res));
     else moved(b, i, res);
@@ -2016,9 +2047,9 @@ static void cancel_op(batch *b, int32_t i) {
   o->canceled = 1;
   if (o->heap >= 0) { heap_remove(b, i); finish(b, i, CANCELED); return; }
   int side = side_of(o->kind);
-  if (o->all && o->state == QUEUED && b->watches[o->target & 0xffff].head[0] == i) return; /* `start` ends it */
+  if (o->all && o->state == QUEUED && watch_of(b, o->target)->head[0] == i) return; /* `start` ends it */
   if (chain_of(b, o->kind) >= 0) { /* not started yet: out of the chain */
-    watch *w = &b->watches[o->target & 0xffff];
+    watch *w = watch_of(b, o->target);
     if (w->head[side] != i) {
       int32_t p = w->head[side];
       while (b->ops[p].next != i) p = b->ops[p].next;
@@ -2086,7 +2117,7 @@ static void batch_free_all(batch *b) {
   free(b->free_bufs);
   free(b->heap);
   free(b->pieces);
-  free(b->watches);
+  for (int k = 0; k < CHUNKS; k++) free(b->watches[k]);
   io_unref(b->io);
   free(b);
 }
@@ -2155,7 +2186,7 @@ static int64_t io_new(int32_t mode, int32_t tasks, const char *reason, int32_t *
   int64_t h = slot_new(K_IO, 0, -1, io, 1);
   if (h < 0) { io->order = NULL; io_unref(io); return h; }
   io->self = h;
-  unpin(&g_slots[h & 0xffff]);
+  unpin(slot_at(h));
   return h;
 }
 int64_t pion_aio_open(int32_t backend, int32_t tasks) {
@@ -2225,10 +2256,11 @@ static void close_handle(int64_t h) {
   unpin(s);
 }
 void pion_aio_close(int64_t h, int64_t what) {
-  if (h <= 0 || what <= 0) return;
+  const slot *w = what > 0 ? slot_at(what) : NULL;
+  if (h <= 0 || !w) return;
   /* Whoever got the slot since then has another generation, which `close_handle` sees. */
-  int32_t k = atomic_load(&g_slots[what & 0xffff].kind);
-  if ((k != K_CONN && k != K_LISTENER && k != K_FILE) || atomic_load(&g_slots[what & 0xffff].owner) != h) return;
+  int32_t k = atomic_load(&w->kind);
+  if ((k != K_CONN && k != K_LISTENER && k != K_FILE) || atomic_load(&w->owner) != h) return;
   close_handle(what);
   slot *s = pin(h, K_IO); /* a fake wait sleeps on the Io's condition */
   if (!s) return;
@@ -2266,10 +2298,16 @@ int32_t pion_aio_shutdown(int64_t h) {
   int32_t used = g_used;
   mu_unlock(&g_table_lock);
   for (int32_t i = 1; i < used; i++) {
-    uint64_t v = atomic_load(&g_slots[i].state); /* first: closing checks that the owner was of this generation */
-    int32_t k = atomic_load(&g_slots[i].kind);
-    if (atomic_load(&g_slots[i].owner) == h && !(v & CLOSING) && (k == K_CONN || k == K_LISTENER || k == K_FILE))
-      close_handle(handle_of(&g_slots[i], v));
+    const slot *o = slot_at(i);
+    uint64_t v = atomic_load(&o->state); /* first: closing checks that the owner was of this generation */
+    int32_t k = atomic_load(&o->kind);
+    if (atomic_load(&o->owner) == h && !(v & CLOSING) && (k == K_CONN || k == K_LISTENER || k == K_FILE)) {
+#ifdef PION_AIO_TESTING
+      void (*f)(void) = atomic_exchange(&g_on_sweep, NULL);
+      if (f) f();
+#endif
+      close_handle(handle_of(o, v));
+    }
   }
   mu_lock(&io->lock);
   cv_all(&io->cond);
@@ -2417,7 +2455,7 @@ void pion_aio_task_begin(int64_t h) {
 /* With its pin. */
 static void task_over(task *t) {
   io_t *io = t->io;
-  slot *s = &g_slots[t->self & 0xffff];
+  slot *s = slot_at(t->self);
 #ifdef FIBERS
   if (t->fib) {
     t->fib->of = NULL;
@@ -2648,7 +2686,7 @@ int64_t pion_aio_listen(int64_t io, const void *host, int32_t len, int32_t port)
   if (fd < 0) return fd;
   int64_t h = slot_new(K_LISTENER, io, fd, NULL, 1);
   if (h < 0) { sock_close(fd); return h; }
-  slot *s = &g_slots[h & 0xffff];
+  slot *s = slot_at(h);
   s->six = (uint8_t)six;
 #ifdef __APPLE__
   atomic_store(&s->bell, e = wake_new()); /* nobody knows the handle yet but `shutdown`, and that ends it as well */
@@ -2696,8 +2734,8 @@ int64_t pion_aio_open_file(int64_t io, const void *path, int32_t len, int32_t di
   if (fd < 0) return fd;
   int64_t h = slot_new(K_FILE, io, fd, NULL, 1);
   if (h < 0) { file_close(fd); return h; }
-  g_slots[h & 0xffff].direct = (uint8_t)past_cache;
-  unpin(&g_slots[h & 0xffff]);
+  slot_at(h)->direct = (uint8_t)past_cache;
+  unpin(slot_at(h));
   return h;
 }
 
@@ -2741,11 +2779,10 @@ int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
   b->free_bufs = calloc(n, sizeof *b->free_bufs);
   b->heap = calloc(n, sizeof *b->heap);
   b->pieces = calloc(n, sizeof *b->pieces);
-  b->watches = calloc(SLOTS, sizeof *b->watches);
   /* Each on a sector, for files opened past the cache; below one sector none can be used there. */
   b->stride = buf_size < 512 ? (size_t)buf_size : ((size_t)buf_size + 511) & ~(size_t)511;
   b->mem_len = n * b->stride;
-  int64_t e = b->ops && b->in_use && b->buf_gen && b->free_bufs && b->heap && b->pieces && b->watches ? 0 : -ENOMEM;
+  int64_t e = b->ops && b->in_use && b->buf_gen && b->free_bufs && b->heap && b->pieces ? 0 : -ENOMEM;
 #ifdef __linux__
   b->r.fd = -1;
 #endif
@@ -2852,8 +2889,8 @@ static int32_t take_place(io_t *io, op *o) {
 }
 /* A standing receive is under way there, so nothing behind it could ever start. */
 static int is_taken(const batch *b, int64_t target) {
-  const watch *w = &b->watches[target & 0xffff];
-  return w->h == target && w->head[0] >= 0 && b->ops[w->tail[0]].all;
+  const watch *w = watch_of(b, target);
+  return w && w->h == target && w->head[0] >= 0 && b->ops[w->tail[0]].all;
 }
 static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32_t from, int32_t len, int64_t at, int64_t tag,
                       const void *addr, int32_t addr_len) {
@@ -2873,6 +2910,7 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
   else if (atomic_load(&io->closing)) r = CLOSED;
   else if (on[kind] && !(s = target_of(io->self, target, on[kind]))) r = CLOSED;
   else if (kind == PION_AIO_RECV && is_taken(b, target)) r = INVALID;
+  else if (chain_of(b, kind) >= 0 && !watch_room(b, target)) r = -ENOMEM;
   else if (!has_buf && b->nplain == b->nops) r = PION_AIO_E_FULL;
   else if (has_buf && side < 0 && !s->p && misaligned(s, buf_ptr(b, bi) + from, len, at)) r = INVALID;
   int32_t i = b->free_op;
@@ -2922,7 +2960,7 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
     return r;
   }
   if (chain_of(b, kind) >= 0) {
-    watch *w = &b->watches[target & 0xffff];
+    watch *w = watch_of(b, target);
     if (w->h != target) *w = (watch){.h = target, .head = {-1, -1}};
     if (w->head[side] >= 0) { /* one like it is under way on this socket: after that one */
       b->ops[w->tail[side]].next = i;
@@ -3166,7 +3204,12 @@ void pion_aio_test_lose_port(int32_t lost) {
 void pion_aio_test_no_thread(void) { atomic_store(&g_no_thread, 1); }
 void pion_aio_test_threads_left(int32_t n) { atomic_store(&g_threads_left, n); }
 void pion_aio_test_full(int32_t full) { atomic_store(&g_full, full); }
-int32_t pion_aio_test_parked(int64_t io) { return atomic_load(&((io_t *)g_slots[io & 0xffff].p)->nparked); }
+void pion_aio_test_skip_slots(int32_t to) {
+  mu_lock(&g_table_lock);
+  for (g_free = -1; g_used < to; g_used++) if (!has_slot()) abort();
+  mu_unlock(&g_table_lock);
+}
+int32_t pion_aio_test_parked(int64_t io) { return atomic_load(&((io_t *)slot_at(io)->p)->nparked); }
 int64_t pion_aio_test_pool_ops(void) {
   return atomic_load(&g_pool_ops);
 }
@@ -3191,7 +3234,7 @@ int32_t pion_aio_test_batch(int64_t h, int32_t idle) {
     op *o = &b->ops[i];
     if (!o->all || o->state == FREE || o->state == DONE) continue;
     nall++;
-    if (o->state == QUEUED && b->watches[o->target & 0xffff].head[0] != i) continue; /* behind a plain one */
+    if (o->state == QUEUED && watch_of(b, o->target)->head[0] != i) continue; /* behind a plain one */
     MUST(where[i] + (o->resting != 0) + (o->state == RUN || o->state == POLLING) == 1); /* in one place, so never forgotten */
   }
   for (int32_t i = 0; i < b->nops; i++) in[b->in_use[i]]++;
@@ -3205,11 +3248,11 @@ int32_t pion_aio_test_batch(int64_t h, int32_t idle) {
   unpin(s);
   return bad;
 }
-int32_t pion_aio_test_fd(int64_t h) { return g_slots[h & 0xffff].fd; }
+int32_t pion_aio_test_fd(int64_t h) { return slot_at(h)->fd; }
 int32_t pion_aio_test_open_handles(void) {
   mu_lock(&g_table_lock);
   int32_t n = g_used - 1;
-  for (int32_t i = g_free; i >= 0; i = g_slots[i].next_free) n--;
+  for (int32_t i = g_free; i >= 0; i = slot_at(i)->next_free) n--;
   mu_unlock(&g_table_lock);
   return n;
 }

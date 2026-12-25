@@ -114,6 +114,7 @@ int32_t pion_aio_test_fd(int64_t h); /* the descriptor behind a handle that is o
 void pion_aio_test_no_thread(void);
 void pion_aio_test_threads_left(int32_t n);
 void pion_aio_test_full(int32_t full);
+void pion_aio_test_skip_slots(int32_t to); /* no new handle gets a slot below `to` */
 int32_t pion_aio_test_parked(int64_t io);
 int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */
 #endif

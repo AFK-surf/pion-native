@@ -449,7 +449,9 @@ C part was compiled, for devices and for the simulator; nothing ever ran there, 
 What only `Fibers` has is [above](#fibers-an-experiment).
 
 - `ops` is 1 to 32000 a batch, `tasks` 1 to 32768 an `Io`.
-- A process has 65535 handles at most, for everything together: connections, listeners, files, tasks, batches and `Io`s.
+- A process has 1,048,575 handles at most, for everything together: connections, listeners, files, tasks, batches and
+  `Io`s. Each further 65,536 at one time take about 3 MB, and up to 2 MB in each batch that uses them; the memory is not
+  given back.
   A connection with a task of its own takes two. With none left, everything that opens something answers `Os(23)`
   (`busy()`), and new clients wait in the listener's queue instead of being taken and dropped; only those of an `accept`
   that was under way in a batch by then are lost.

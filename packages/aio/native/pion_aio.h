@@ -17,7 +17,7 @@
 #define PION_AIO_E_UNSUPPORTED (-5009) /* nothing here works on this system */
 
 enum { PION_AIO_AUTO, PION_AIO_URING, PION_AIO_EPOLL, PION_AIO_THREADS, PION_AIO_SINGLE, PION_AIO_FAKE, PION_AIO_IOCP,
-       PION_AIO_KQUEUE };
+       PION_AIO_KQUEUE, PION_AIO_FIBERS };
 enum {
   PION_AIO_ACCEPT = 1, PION_AIO_CONNECT, PION_AIO_RECV, PION_AIO_SEND,
   PION_AIO_READ, PION_AIO_WRITE, PION_AIO_SYNC, PION_AIO_TIMER, PION_AIO_RECV_ALL
@@ -95,6 +95,7 @@ void pion_aio_test_refuse_uring(int32_t stage);
 void pion_aio_test_uring_answer(int32_t res);
 /* `wait` finds the ring failed, once: the kernel itself is fine again at once. */
 void pion_aio_test_lose_ring(void);
+void pion_aio_test_old_ring(int32_t old); /* rings are opened as Linux 5.15 has them */
 /* `f` runs once, when the next client has come and before the library looks whether the listener is still open. Unless
  * it gives 0, Windows is taken to answer that when it is told which listener the client came from. */
 void pion_aio_test_on_client(int32_t (*f)(void));

@@ -91,6 +91,8 @@ pub enum Backend {
   Threads
   /// The calling thread alone: nothing runs in the background.
   Single
+  /// An experiment, on Linux only (x86-64 and arm64): tasks that are no threads, and io_uring for direct calls too. Read what the README says of it first.
+  Fibers
   /// `Fake`. `Io::info` tells it; only `Fake::new` opens one.
   Scripted
 }
@@ -227,6 +229,7 @@ pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024) -> Re
     Single => 4
     Iocp => 6
     Kqueue => 7
+    Fibers => 8
     Scripted => -1
   }
   let h = handle(unsafe { pion_aio_open(mode, tasks) })?
@@ -246,6 +249,7 @@ pub fn Io::info(self : Io) -> Info {
     5 => Scripted
     6 => Iocp
     7 => Kqueue
+    8 => Fibers
     _ => Auto
   }
   Info::{ backend: backend, reason: text.slice(0, n).to_string() }

@@ -2,7 +2,7 @@
 ///| (one thread, for thousands), and a batch with one standing receive for each client (less work for the processor).
 ///| It says what it runs on and serves until it is stopped.
 ///|
-///|   pionc run packages/aio/examples/echo -- [auto|uring|epoll|kqueue|iocp|threads|single] [tasks|batch|standing] [port]
+///|   pionc run packages/aio/examples/echo -- [auto|uring|epoll|kqueue|iocp|threads|single|fibers] [tasks|batch|standing] [port]
 ///|   nc 127.0.0.1 7000
 
 import "aio"
@@ -208,6 +208,7 @@ fn name_of(b : aio::Backend) -> String {
     aio::Backend::Iocp => "iocp"
     aio::Backend::Threads => "threads"
     aio::Backend::Single => "single"
+    aio::Backend::Fibers => "fibers"
     aio::Backend::Scripted => "scripted"
   }
 }
@@ -222,6 +223,7 @@ fn run(w : World) -> Result[Unit, aio::IoError] {
     "iocp" => aio::Backend::Iocp
     "threads" => aio::Backend::Threads
     "single" => aio::Backend::Single
+    "fibers" => aio::Backend::Fibers
     _ => aio::Backend::Auto
   }
   let io = aio::Io::open(w, backend~)?

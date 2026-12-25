@@ -6,7 +6,8 @@ pub fn choose(world : World) -> Result[Array[aio::Io], aio::IoError] {
   let chosen = aio::Io::open(world)? // the library chooses
   let yours = aio::Io::open(world, backend=aio::Backend::Epoll)? // or you do
   let scripted = aio::Fake::new().io() // or a test writes down what happens
-  Ok([chosen, yours, scripted])
+  let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
+  Ok([chosen, yours, scripted, many])
 }
 
 /// The first 32 KB of a file, in two reads that go on together.

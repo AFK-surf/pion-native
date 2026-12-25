@@ -1123,7 +1123,6 @@ static void test_lost_ring(void) {
   IS(pion_aio_is_open(b), 0);
   IS(pion_aio_shutdown(io), 0);
 }
-/* What was parked in a batch that is closed with a lost ring is not looked for any more. */
 /* The table really full, not only said to be: the client stays outside until there is room. */
 static void test_table(void) {
   int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), fake = pion_aio_fake_open(NULL, 0, 1), c;
@@ -1137,6 +1136,7 @@ static void test_table(void) {
   hang_up(raw);
   IS(pion_aio_shutdown(io), 0);
 }
+/* What was parked in a batch that is closed with a lost ring is not looked for any more. */
 static void test_lost_parked(void) {
   int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), b = pion_aio_batch_open(io, 1, 8);
   int raw;
@@ -2471,6 +2471,10 @@ static void test_far(void) {
 }
 #endif
 
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include "pion_aio_fiber_test.h"
+#define FIBERS 1
+#endif
 static void test_backend(int mode, const char *name) {
   g_mode = mode;
   g_name = name;
@@ -2518,7 +2522,7 @@ static void test_backend(int mode, const char *name) {
   RUN(test_full(io));
   RUN(test_six(io));
   RUN(test_direct_write(io));
-  if (mode != PION_AIO_SINGLE) RUN(test_start(io));
+  if (mode != PION_AIO_SINGLE && mode != PION_AIO_FIBERS) RUN(test_start(io));
   IS(pion_aio_shutdown(io), 0);
   RUN(test_shutdown());
   RUN(test_close_own());
@@ -2668,6 +2672,11 @@ int main(void) {
   RUN(test_fallback(io > 0));
   if (io > 0) {
     test_backend(PION_AIO_URING, "uring");
+#ifdef FIBERS
+    RUN(test_fibers());
+    RUN(test_fibers_old());
+    test_backend(PION_AIO_FIBERS, "fibers");
+#endif
     RUN(test_kernel_answers());
     RUN(test_ring_fails_once());
     test_old_kernel();

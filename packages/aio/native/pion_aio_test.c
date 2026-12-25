@@ -955,9 +955,8 @@ static void test_kernel_answers(void) {
   hang_up(raw);
   IS(pion_aio_shutdown(io), 0);
 }
-/* The ring is lost under a batch: whoever waits is told, nothing hangs, no descriptor is lost and the handle is over. */
-static void test_lost_ring(void) {
-  int64_t io = io_open(4), b = pion_aio_batch_open(io, 6, 1), o[3];
+/* From now on the kernel takes nothing from the one ring there is. */
+static void end_ring(void) {
   int ring = -1, null = open("/dev/null", O_RDWR | O_CLOEXEC);
   for (int fd = 3; fd < 1024 && ring < 0; fd++) {
     char at[32], to[64] = "";
@@ -967,6 +966,11 @@ static void test_lost_ring(void) {
   CHECK(ring > 0);
   CHECK(dup2(null, ring) == ring);
   close(null);
+}
+/* The ring is lost under a batch: whoever waits is told, nothing hangs, no descriptor is lost and the handle is over. */
+static void test_lost_ring(void) {
+  int64_t io = io_open(4), b = pion_aio_batch_open(io, 6, 1), o[3];
+  end_ring();
   /* Room for 8: one waits for wake-ups, 3 connect, 3 cancel them, one more connects. Then there is none, for good. */
   for (int i = 0; i < 3; i++) o[i] = pion_aio_batch_connect(b, "127.0.0.1", 9, 1, i);
   for (int i = 0; i < 3; i++) pion_aio_batch_cancel(b, o[i]);
@@ -2208,6 +2212,62 @@ static void test_late_cancel(int64_t io, int64_t l) {
 }
 
 #ifdef __linux__
+static int64_t g_ready_io, g_ready_conn, g_ready_batch, g_ready_op;
+static void then_taken(void) {
+  char x;
+  IS(pion_aio_recv(g_ready_io, g_ready_conn, &x, 1, 1000), 1);
+}
+static void then_canceled(void) { pion_aio_batch_cancel(g_ready_batch, g_ready_op); }
+static void then_closed(void) { pion_aio_close(g_ready_io, g_ready_conn); }
+/* A batch learns from the first answer of the kernel that it reads far ahead. */
+static int64_t far_batch(int64_t io, int ops) {
+  int64_t b = pion_aio_batch_open(io, ops, 16);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 1, 0) > 0);
+  IS(one(b).res, 0);
+  return b;
+}
+/* The ring says that there is something, but by then another reader has it, or nobody wants it any more. */
+static void test_far_told_late(int64_t io, int64_t l) {
+  for (int how = 0; how < 3; how++) {
+    int raw;
+    char x;
+    int64_t c = pair(io, l, &raw), b = far_batch(io, 2), o = sub(b, PION_AIO_RECV, c, 0);
+    pion_aio_done d;
+    IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+    CHECK(put(raw, "x", 1) == 1);
+    nap(5);
+    g_ready_io = io;
+    g_ready_conn = c;
+    g_ready_batch = b;
+    g_ready_op = o;
+    pion_aio_test_on_ready(how == 0 ? then_taken : how == 1 ? then_canceled : then_closed);
+    if (how == 0) {
+      IS(pion_aio_batch_wait(b, &d, 1, 20), 0);
+      CHECK(put(raw, "yz", 2) == 2);
+      IS(one(b).res, 2);
+    } else IS(one(b).res, how == 1 ? PION_AIO_E_CANCELED : PION_AIO_E_CLOSED);
+    if (how == 1) { IS(pion_aio_recv(io, c, &x, 1, 1000), 1); CHECK(x == 'x'); } /* nothing was taken */
+    pion_aio_batch_close(b);
+    pion_aio_close(io, c);
+    hang_up(raw);
+  }
+}
+/* The ring takes no more waits: who asks for one is told, not left to wait. */
+static void test_far_broken(int64_t io, int64_t l) {
+  int raw[6];
+  int64_t c[6], o[6], b = far_batch(io, 6);
+  for (int i = 0; i < 6; i++) c[i] = pair(io, l, &raw[i]);
+  end_ring();
+  /* Room for 8: 5 wait for a socket each, 3 cancel. */
+  for (int i = 0; i < 5; i++) o[i] = sub(b, PION_AIO_RECV, c[i], i);
+  for (int i = 0; i < 3; i++) pion_aio_batch_cancel(b, o[i]);
+  sub(b, PION_AIO_RECV, c[5], 9);
+  pion_aio_done d = one(b);
+  IS(d.tag, 9);
+  CHECK(d.res < 0);
+  pion_aio_batch_close(b);
+  for (int i = 0; i < 6; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+}
 /* A kernel that reads far ahead, or here: says that it does. Receives and accepts only wait in the ring.
  * Without `test_no_jump`: a wait for what is there already ends as it is handed over, before the kernel tells of those
  * that came since it was asked last. It tells of all of them when asked next, and `owed` sees to that. */
@@ -2229,11 +2289,14 @@ static void test_far(void) {
   RUN(test_standing_closed(io, l));
   RUN(test_cancel_at_once(io, l));
   RUN(test_unheard_accept(io, l));
+  RUN(test_at_accept(io));
   RUN(test_closed_under_batch(io));
   RUN(test_reset_under_sends(io, l));
   RUN(test_random(io, l));
   RUN(test_races(io, l));
   RUN(test_many_batches(io, l));
+  RUN(test_far_told_late(io, l));
+  RUN(test_far_broken(io, l));
   pion_aio_test_refuse_uring(0);
   IS(pion_aio_shutdown(io), 0);
 }

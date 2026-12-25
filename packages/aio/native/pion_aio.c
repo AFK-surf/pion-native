@@ -419,6 +419,7 @@ static int32_t client_came(void) {
   int32_t (*f)(void) = atomic_exchange(&g_on_client, NULL);
   return f ? f() : 0;
 }
+static void (*_Atomic g_on_ready)(void);
 #else
 static int32_t client_came(void) { return 0; }
 #endif
@@ -1456,13 +1457,20 @@ static struct io_uring_sqe *ring_sqe(ring *r) {
   memset(q, 0, sizeof *q);
   return q;
 }
-static void uring_poll(batch *b, int fd, unsigned events, uint64_t id) {
+static int uring_poll(batch *b, int fd, unsigned events, uint64_t id) {
   struct io_uring_sqe *q = ring_sqe(&b->r);
-  if (!q) return;
+  if (!q) return 0;
   q->opcode = IORING_OP_POLL_ADD;
   q->fd = fd;
   q->poll32_events = events;
   q->user_data = id;
+  return 1;
+}
+/* The operation waits for its socket, and is tried when that can be used. */
+static void uring_wait(batch *b, int32_t i) {
+  op *o = &b->ops[i];
+  o->state = POLLING;
+  if (!uring_poll(b, o->s->fd, o->kind == PION_AIO_SEND ? POLLOUT : POLLIN, (uint64_t)i)) finish(b, i, b->r.broken);
 }
 static void tell_lent(batch *b) {
   atomic_store_explicit((_Atomic uint16_t *)(void *)&b->lent[0].resv, b->lent_tail, memory_order_release);
@@ -1535,8 +1543,7 @@ static void uring_start(batch *b, int32_t i) {
   if (o->all ? b->no_lent : b->far && (o->kind == PION_AIO_RECV || o->kind == PION_AIO_ACCEPT)) {
     /* The ring is long then, and a client would wait at its end twice: for the poll and for the accept. */
     if (o->kind == PION_AIO_ACCEPT && client_now(b, i)) { b->unasked = TURN; return; } /* what waits in the ring has its turn too */
-    o->state = POLLING;
-    uring_poll(b, o->s->fd, POLLIN, (uint64_t)i);
+    uring_wait(b, i);
     return;
   }
   if (o->kind == PION_AIO_CONNECT) {
@@ -1603,6 +1610,10 @@ static int uring_piece(batch *b, int32_t i, int32_t res, unsigned flags) {
  * there itself: from the kernel it would come later, and `uring_step` could not count it. */
 static void poll_ended(batch *b, int32_t i, int32_t res) {
   op *o = &b->ops[i];
+#ifdef PION_AIO_TESTING
+  void (*f)(void) = atomic_exchange(&g_on_ready, NULL);
+  if (f) f();
+#endif
   o->state = QUEUED;
   if (res < 0) { finish(b, i, res); return; }
   if (o->kind != PION_AIO_RECV || o->canceled || is_closing(o->s)) { start(b, i); return; }
@@ -1612,8 +1623,7 @@ static void poll_ended(batch *b, int32_t i, int32_t res) {
     int32_t n = recv_now(o->s->fd, op_ptr(b, o), o->len);
     if (n != -EAGAIN) { finish(b, i, n); return; }
   }
-  o->state = POLLING; /* another reader was faster */
-  uring_poll(b, o->s->fd, POLLIN, (uint64_t)i);
+  uring_wait(b, i); /* another reader was faster */
 }
 /* Takes the kernel's answer; an operation that was canceled is not tried again. */
 static void uring_result(batch *b, uint64_t id, int32_t res, unsigned flags) {
@@ -1644,8 +1654,7 @@ static void uring_result(batch *b, uint64_t id, int32_t res, unsigned flags) {
   if (o->canceled && (again || later)) { finish(b, i, CANCELED); return; }
   if (again) { o->state = QUEUED; start(b, i); return; }
   if (later) { /* a non-blocking descriptor, or another reader was faster */
-    o->state = POLLING;
-    uring_poll(b, o->s->fd, o->kind == PION_AIO_SEND ? POLLOUT : POLLIN, (uint64_t)i);
+    uring_wait(b, i);
     return;
   }
   finish(b, i, res);
@@ -2840,6 +2849,7 @@ void pion_aio_test_lose_ring(void) {
 #endif
 }
 void pion_aio_test_on_client(int32_t (*f)(void)) { atomic_store(&g_on_client, f); }
+void pion_aio_test_on_ready(void (*f)(void)) { atomic_store(&g_on_ready, f); }
 void pion_aio_test_abort_next(void) {
 #ifdef _WIN32
   atomic_store(&g_abort_next, 1);

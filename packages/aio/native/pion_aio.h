@@ -95,6 +95,9 @@ void pion_aio_test_lose_ring(void);
 /* `f` runs once, when the next client has come and before the library looks whether the listener is still open. Unless
  * it gives 0, Windows is taken to answer that when it is told which listener the client came from. */
 void pion_aio_test_on_client(int32_t (*f)(void));
+/* io_uring: `f` runs once, when the ring says that a socket which an operation waited for can be used, and before the
+ * library looks at either. */
+void pion_aio_test_on_ready(void (*f)(void));
 /* Windows: the next end of an operation of a batch says that it was aborted, however much it moved. */
 void pion_aio_test_abort_next(void);
 /* Windows: looking at the completion port fails from now on, or no longer. */

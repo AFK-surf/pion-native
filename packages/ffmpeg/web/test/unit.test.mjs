@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bridgeEncoderFor, bridgeRangeMatches, decoderFor, h264SpsInfo, nextEncoder } from '../src/codecs.js';
-import { BEHIND, canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, fadedTo, isSeen, jobParts, LOOKS, overlayBox, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters } from '../src/edit.js';
+import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, editedSize, entersOf, fadedTo, isSeen, jobParts, joinOf, LOOKS, overlayBox, picturesStay, placeBehind, placeOf, shapeFilters, soundFilters, uprightSize, videoFilters } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { heard, Mix, mixFor } from '../src/mix.js';
 import { Pace } from '../src/pace.js';
@@ -548,6 +548,92 @@ test('each picture is on screen from its own time to that of the next', () => {
   closed.length = 0;
   t.close();
   assert.deepEqual(closed, [0, 320]);
+  // And so does one in frames that are made of two pictures.
+  const all = complete({ parts: [{ startUs: 0, endUs: 0.4 * S }] }, S);
+  t = new Timeline({ parts: all.parts, edit: all, size, fromNumber: 0, isJoined: (number) => number >= 3 && number < 5 });
+  for (const ms of [0, 40, 320]) t.push(picture(ms));
+  assert.equal(t.isFull, true);
+  t.end();
+  assert.deepEqual(taken(t), [[0, 0, 1, 0], [40, 1, 3, 0], [40, 3, 4, 0], [40, 4, 5, 0], [40, 5, 8, 0], [320, 8, 10, 0]]);
+});
+
+const JOINED = { fpsNum: 25, fpsDen: 1, width: 320, height: 180 };
+/** Two parts that meet at frame 30, the second with `enter` and whatever else is given. */
+const meeting = (enter, second = {}, first = {}) => complete({ parts: [{ startUs: 0, endUs: 1.2 * S, ...first }, { startUs: 0.4 * S, endUs: 1.6 * S, enter, ...second }] }, 9 * S);
+const DISSOLVE = { kind: 'dissolve', lengthUs: 0.4 * S };
+
+test('a transition that cannot be is refused, and neither part fades there', () => {
+  for (const enter of [{}, { kind: 'dissolve' }, { kind: 'none', lengthUs: S }, { ...DISSOLVE, lengthUs: 99_999 }, { ...DISSOLVE, lengthUs: 3_000_001 }, { ...DISSOLVE, lengthUs: '1' }, { kind: 'push', lengthUs: S, from: 'up' },
+    { ...DISSOLVE, from: null }, { ...DISSOLVE, ease: 'in' }, false, 0, '', true, 'dissolve', [DISSOLVE]]) {
+    assert.throws(() => meeting(enter), { name: 'RangeError', message: 'edit.parts[1].enter is not possible' }, JSON.stringify(enter));
+  }
+  assert.throws(() => complete({ parts: [{ startUs: 0, endUs: S, enter: DISSOLVE }] }, S), { name: 'RangeError', message: 'edit.parts[0].enter is not possible' });
+  const fades = (edit) => edit.parts.map(({ fadeInUs, fadeOutUs }) => [fadeInUs, fadeOutUs]);
+  const both = { fadeInUs: 1000, fadeOutUs: 2000 };
+  assert.deepEqual(fades(meeting(DISSOLVE, both, both)), [[1000, 0], [0, 2000]]);
+  assert.deepEqual(fades(meeting(null, both, both)), [[1000, 2000], [1000, 2000]]);
+  assert.equal(meeting({ kind: 'wipe', lengthUs: S }).parts[1].enter.from, 'right');
+  assert.equal(meeting({ ...DISSOLVE, from: undefined }).parts[1].enter.from, 'right');
+  assert.equal(meeting(undefined).parts[1].enter, null);
+});
+
+test('a transition lies around its cut and takes at most half of a part', () => {
+  const places = (edit, size = JOINED) => entersOf(edit, size).map(({ index, first, end }) => [index, first, end]);
+  assert.deepEqual(places(meeting(DISSOLVE)), [[1, 25, 35]]);
+  assert.deepEqual(places(meeting(null)), []);
+  assert.deepEqual(places(meeting({ ...DISSOLVE, lengthUs: 3 * S })), [[1, 15, 45]]);
+  assert.deepEqual(places(meeting({ ...DISSOLVE, lengthUs: 0.1 * S }), { fpsNum: 5, fpsDen: 1 }), [[1, 5, 7]]); // never less than two
+  // The speed counts: at double speed there are 15 frames, of which it takes 7.
+  assert.deepEqual(places(meeting({ ...DISSOLVE, lengthUs: 3 * S }, { speed: 2 })), [[1, 23, 37]]);
+  const part = (frames, enter = DISSOLVE) => ({ startUs: 0, endUs: frames * 40_000, enter });
+  const row = (...parts) => places(complete({ parts }, 9 * S));
+  assert.deepEqual(row(part(30, null), part(5), part(6), part(30)), [[1, 28, 32], [2, 33, 37], [3, 38, 44]]);
+  assert.deepEqual(row(part(30, null), part(1), part(30)), []);
+  // Of an edit as the page has it, with nothing filled in.
+  assert.deepEqual(entersOf({ parts: [{ startUs: 0, endUs: S }, { startUs: 0, endUs: S, enter: { kind: 'push', lengthUs: 0.4 * S } }] }, JOINED), [{ index: 1, first: 20, end: 30, kind: 'push', from: 'right' }]);
+  assert.deepEqual(entersOf({}, JOINED), []);
+});
+
+test('each frame of a transition is one step on', () => {
+  const steps = (kind, from, what) => Array.from({ length: 10 }, (_, k) => joinOf({ first: 25, end: 35, kind, from }, 25 + k, JOINED, 0.5)[what]);
+  assert.deepEqual(steps('dissolve', 'right', 'share'), [23, 47, 70, 93, 116, 140, 163, 186, 209, 233]);
+  assert.deepEqual(steps('black', 'right', 'share'), [51, 102, 154, 205, 256, 256, 205, 154, 102, 51]);
+  assert.deepEqual(steps('white', 'right', 'colour'), Array(10).fill(0.5));
+  assert.deepEqual(steps('black', 'right', 'colour'), Array(10).fill(0));
+  assert.deepEqual(steps('push', 'left', 'edge'), [8, 28, 58, 96, 138, 182, 224, 262, 292, 312]);
+  assert.deepEqual(steps('wipe', 'top', 'edge'), [4, 16, 32, 54, 78, 102, 126, 148, 164, 176]);
+  assert.deepEqual(steps('dissolve', 'right', 'isLater'), [false, false, false, false, false, true, true, true, true, true]);
+});
+
+test('beside a transition goes what lies beyond the ends of its parts', () => {
+  const beside = (edit, from) => besideOf(edit, JOINED, from).map(({ first, end, part }) => [first, end, part.startUs / S, part.endUs / S]);
+  assert.deepEqual(beside(meeting(DISSOLVE)), [[25, 30, 0.2, 0.4], [30, 35, 1.2, 1.4]]);
+  assert.deepEqual(beside(meeting(DISSOLVE), 27), [[27, 30, 0.28, 0.4], [30, 35, 1.2, 1.4]]);
+  assert.deepEqual(beside(meeting(DISSOLVE), 32), [[32, 35, 1.28, 1.4]]);
+  assert.deepEqual(beside(meeting(DISSOLVE), 35), []);
+  assert.deepEqual(beside(meeting({ kind: 'black', lengthUs: 0.4 * S })), []);
+  // Before the file begins, and at the speeds of the parts: 0.6 s of the first at half speed are 30 frames too.
+  assert.deepEqual(beside(meeting(DISSOLVE, { startUs: 0.1 * S, speed: 2 }, { endUs: 0.6 * S, speed: 0.5 })), [[25, 30, -0.3, 0.1], [30, 35, 0.6, 0.7]]);
+  // Never what the part beside it plays of the same file, or a film that was only cut in two shows nothing of it.
+  const reach = (first, second) => besideOf(meeting(DISSOLVE, second, first), JOINED).map(({ part }) => [part.startUs, part.fromUs, part.untilUs, part.endUs].map((us) => us && us / S));
+  assert.deepEqual(reach({}, { startUs: 1.2 * S, endUs: 2.4 * S }), [[1, 1.2, 1.200001, 1.2], [1.2, undefined, 1.2, 1.4]]);
+  assert.deepEqual(reach({}, { startUs: 1.3 * S, endUs: 2.5 * S }), [[1.1, 1.2, 1.3, 1.3], [1.2, undefined, 1.3, 1.4]]);
+  assert.deepEqual(reach({}, { startUs: 2 * S, endUs: 3.2 * S }), [[1.8, 1.8, 2, 2], [1.2, undefined, 1.4, 1.4]]);
+  assert.deepEqual(reach({ startUs: 2 * S, endUs: 3.2 * S }, { startUs: 0.8 * S, endUs: 2 * S }), [[0.6, undefined, undefined, 0.8], [3.2, undefined, undefined, 3.4]]);
+  // The fades of a part end with it, those of the whole do not.
+  const { fadeOutUs, parts } = besideEdit(meeting(DISSOLVE, { fadeOutUs: S }, { fadeInUs: S }));
+  assert.deepEqual([fadeOutUs, ...parts.map((part) => part.fadeInUs + part.fadeOutUs)], [0, 0, 0]);
+
+  // A single one shows the picture that is played there; pictures of 40 ms.
+  const single = (edit, number, duration = 9 * S) => {
+    const at = besideAt(edit, JOINED, number, () => duration);
+    return at && at.shown && [at.shown.part.startUs, Math.floor(at.shown.us / 40_000)];
+  };
+  assert.deepEqual([24, 25, 29, 30, 34, 35].map((number) => single(meeting(DISSOLVE), number)), [null, [0.4 * S, 5], [0.4 * S, 9], [0, 30], [0, 34], null]);
+  assert.deepEqual([25, 34].map((number) => single(meeting(DISSOLVE, { startUs: 0.1 * S }), number, 1.3 * S)), [[0.1 * S, 0], [0, 32]]);
+  const inOne = meeting(DISSOLVE, { startUs: 1.2 * S, endUs: 2.4 * S });
+  assert.deepEqual([25, 29, 30, 34].map((number) => single(inOne, number)), [[1.2 * S, 30], [1.2 * S, 30], [0, 29], [0, 29]]);
+  assert.equal(besideAt(meeting({ kind: 'white', lengthUs: 0.4 * S }), JOINED, 26, () => S).shown, null);
 });
 
 test('a fade begins with the frame that its part begins with, also where the cut lies in the middle of one', () => {

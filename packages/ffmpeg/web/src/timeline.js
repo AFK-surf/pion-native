@@ -29,8 +29,9 @@ export class Timeline {
   over = false;
   next = null; // the frame that `take` gives next, once a picture gave more than one
 
-  constructor({ parts, edit, size, fromNumber }) {
-    Object.assign(this, { parts, edit, size, fromNumber });
+  /** `isJoined(number)`: that frame is made of two pictures, and so given by itself. */
+  constructor({ parts, edit, size, fromNumber, isJoined = () => false }) {
+    Object.assign(this, { parts, edit, size, fromNumber, isJoined });
   }
 
   numberAt(us) {
@@ -38,21 +39,24 @@ export class Timeline {
   }
 
   push(picture) {
-    const { startUs, endUs, speed } = this.parts[this.part];
+    const { startUs, endUs, speed, fromUs = startUs, untilUs = endUs } = this.parts[this.part];
     const us = picture.timestamp;
-    if (us < startUs || !this.begun) {
+    if (this.begun && us >= untilUs) {
+      picture.close();
+      return this.showBefore();
+    }
+    if (us < fromUs || !this.begun || (us === fromUs && fromUs > startUs)) {
       this.begun = true;
       this.before?.close();
       this.before = picture;
       return;
     }
-    if (us === startUs) {
+    if (us === fromUs) {
       this.before?.close();
       this.before = null;
     }
     this.showBefore();
-    if (us >= endUs) picture.close();
-    else this.show(picture, this.atUs + sped(us - startUs, speed));
+    this.show(picture, this.atUs + sped(us - startUs, speed));
   }
 
   showBefore() {
@@ -107,11 +111,16 @@ export class Timeline {
       number = Math.max(number, Math.min(dueNumber, until - 1));
       const light = fadedTo(this.edit, this.size, number);
       let end = number + 1;
-      while (end < until && fadedTo(this.edit, this.size, end) === light) end++;
+      while (end < until && !this.isJoined(number) && !this.isJoined(end) && fadedTo(this.edit, this.size, end) === light) end++;
       const isNew = first.drawn === undefined;
       first.drawn = this.next = end;
       return { picture: first.picture, isNew, part: first.part, number, until: end, light };
     }
+  }
+
+  /** Enough of them wait for `take`, for whoever has no other bound: a decoder has only so many. */
+  get isFull() {
+    return this.shown.length > 2;
   }
 
   /** All of them were given. */

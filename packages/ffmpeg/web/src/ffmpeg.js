@@ -2,6 +2,7 @@
 // and `Job` is the transcoder of the browser build.
 
 import createCore from '../dist/ffmpeg-core.mjs';
+import { FROM } from './edit.js';
 import { inputFile, mountFiles } from './files.js';
 
 const NAME_CAP = 64;
@@ -209,7 +210,7 @@ function jobWork(first, parts) {
     return filters.get(text);
   };
   const cells = parts.flatMap((p) => [
-    p.startUs, p.endUs, p.speed * 1e6, Number(p.keepPitch ?? true), named(p.videoFilters), named(p.audioFilters), p.input ?? 0, named(p.colourFilters),
+    p.startUs, p.endUs, p.speed * 1e6, Number(p.keepPitch ?? true), named(p.videoFilters), named(p.audioFilters), p.input ?? 0, named(p.colourFilters), p.fromUs ?? p.startUs, p.untilUs ?? p.endUs,
   ]);
   return { cells, texts: encode([...first, ...filters.keys()].map((s) => `${s}\0`).join('')) };
 }
@@ -394,6 +395,30 @@ class Job {
   overlay({ data, width, height, x, y, fromUs, untilUs }) {
     const { ff } = this;
     ff.withBytes(data, (p) => this.check(ff.core._pion_ffmpeg_web_job_overlay(this.handle, p, width, height, x, y, BigInt(fromUs), BigInt(untilUs))));
+  }
+
+  /**
+   * Puts the picture that `waits` together with the one that `side`, another job, gave last (null: a colour, none, or the one kept), as `how`
+   * of `joinOf` says, or lets it go on as it is; the filters then wait with that of frame `next` (null: with none).
+   */
+  join(side, how, next) {
+    const { ff } = this;
+    const { kind, isLater, share, edge, from, colour } = how ?? { kind: null, isLater: false, share: 0, edge: 0, from: 'right', colour: null };
+    const cells = [
+      next ?? Number.MAX_SAFE_INTEGER, kind === null ? 0 : { dissolve: 1, black: 2, white: 2, push: 3, wipe: 4 }[kind], Number(isLater), share, edge,
+      FROM.indexOf(from), 16 + Math.round(219 * (colour ?? 0)),
+    ];
+    return this.check(ff.withNumbers(cells, (p) => ff.core._pion_ffmpeg_web_job_join(this.handle, side === null ? 0n : side.handle, p))) === 1;
+  }
+
+  /** Keeps the picture that `side`, another job, gave last for the next `join` without one. */
+  keep(side) {
+    this.check(this.ff.core._pion_ffmpeg_web_job_join(this.handle, side.handle, 0));
+  }
+
+  /** Whether a picture waits for `join`: more input gives no further ones. */
+  get waits() {
+    return this.check(this.ff.core._pion_ffmpeg_web_job_join(this.handle, 0n, 0)) === 1;
   }
 
   writePacket(bytes, number, key) {

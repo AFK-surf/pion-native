@@ -137,6 +137,25 @@ its number as `file`. Once a file is closed, what is made of it ends, except an 
 edits that take something of it fail as `closed`; all others go on, `lengthUs` still answers, and `add` may give its
 number to another file. `close` ends what is made of the files together, but not an export; they stay open.
 
+**Transitions**: `enter` in a part says how it takes over from the one before, `{ kind, lengthUs, from }`; null, as without it,
+is a cut. The first part cannot have one.
+
+| Field | Values |
+| --- | --- |
+| `kind` | `dissolve`: one becomes the other; `black`, `white`: through that colour; `push`: the one that comes pushes the other out; `wipe`: it is uncovered, and neither moves |
+| `lengthUs` | 0.1 to 3 s |
+| `from` | the side that it comes from in a `push` or `wipe`: `right` (as without it), `left`, `top`, `bottom`; it changes nothing in the others |
+
+- **How long the video is stays as it is, and so does the sound**, which is cut. A transition lies around its cut, half of it on either
+  side. It takes no more than half of each of the two parts, and gets shorter where that is less: `entersOf(edit, { fpsNum, fpsDen })`
+  in `src/edit.js` says which frames each one really has, for whoever draws them.
+- **The other picture of each frame is what the file has beyond the end of its part.** Where nothing is left there, the first or
+  the last picture stays. So it does where the part beside it goes on in the same file: of a file that was only cut in two, the
+  last picture before the cut becomes the first one behind it.
+- The fades of the two parts at that cut (`fadeOutUs`, `fadeInUs`) do not count; those of the whole video do, also for the white in between.
+- `frame`, `play` and `export` show them, `thumbnails` do not. A device too slow for two pictures at a time shows an older
+  one of the second, or none, and the sound goes on; an export waits for each. It is never a copy (`plan` says `transition`).
+
 **Errors** are `EngineError`s with a `reason`: `cancelled`, `closed` (the file or the engine), `busy` (an export is
 not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or none that is whole), `no-sound` (likewise), `bad-edit`,
 `no-space`, `file-gone`, `incomplete` (see below), `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the

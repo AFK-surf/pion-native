@@ -1,0 +1,403 @@
+///| Reads an HLS stream from a web server: says what there is to watch, decodes some seconds of it, and saves a picture.
+///|
+///|   pionc run packages/ffmpeg_stream/examples/play -- https://example.com/index.m3u8 [SECONDS [FROM [OUT.jpg]]]
+///|
+///| `packages/ffmpeg_stream` opens no connections. This program does, and so it also says where they may go. Every
+///| address in a playlist was written by somebody else, and so was every redirect: HTTPS only, and never to an address
+///| that is not public. What a redirect names is checked BEFORE the connection to it, like the first address.
+
+import "ffmpeg"
+import "ffmpeg_stream"
+import "url"
+import "dial"
+import "http"
+import "tls"
+
+let USAGE : String = "usage: play https://HOST/PATH.m3u8 [SECONDS [FROM [OUT.jpg]]]"
+let PIECE : Int = 65536
+let MAX_HEAD : Int = 65536
+let MAX_REDIRECTS : Int = 5
+let MAX_TRIES : Int = 3
+let SERVERS : Int = 2
+
+/// `https://host[:port]/path`, taken apart.
+struct Place {
+  host : String
+  port : Int
+  path : String
+}
+
+fn parse_place(address : String) -> Result[Place, String] {
+  let u = match url::Url::parse(address) {
+    Ok(u) => u
+    Err(_) => return Err("no address: " + address)
+  }
+  if u.protocol() != "https:" {
+    return Err("only https:// is allowed: " + address)
+  }
+  if u.username() != "" || u.password() is Some(_) || u.hostname().contains("[") || u.hostname() == "" {
+    return Err("no user names and no IPv6 literals in the URL")
+  }
+  Ok(Place::{ host: u.hostname(), port: u.port().unwrap_or(443), path: u.pathname() + u.search() })
+}
+
+/// Connects to `place` if it is public. The name is looked up once: the address that was checked is the one that is
+/// connected to. Looking at the name and then connecting to the name would ask twice, and the second answer can be
+/// another one. The certificate has to be that of the name.
+fn connect(world : World, place : Place) -> Result[tls::TlsConn, String] {
+  let addresses = match dial::resolve_host(world, place.host) {
+    Ok(a) => a
+    Err(e) => return Err(e.message)
+  }
+  let mut why = "no address"
+  for ip in addresses {
+    if !is_public(ip) {
+      why = "\{place.host} is at \{ip}, which is not public"
+      continue
+    }
+    let fd = match dial::tcp_connect_timeout(world, ip, place.port, 5000) {
+      Ok(fd) => fd
+      Err(e) => {
+        why = e.message
+        continue
+      }
+    }
+    let config = tls::TlsConfig::{
+      ..tls::tls_config_default(),
+      connect_timeout_ms: 5000,
+      read_timeout_ms: 8000,
+      write_timeout_ms: 8000,
+    }
+    match tls::tls_wrap_fd_with(world, fd, place.host, place.port, config) {
+      Ok(conn) => return Ok(conn)
+      Err(e) => {
+        tcp_close(world, fd)
+        why = e
+      }
+    }
+  }
+  Err(why)
+}
+
+/// An answer, its body still on the way.
+struct Answer {
+  head : http::ResponseHead
+  /// What came of the body along with the head.
+  first : Bytes
+}
+
+fn Answer::field(self : Answer, name : String) -> Option[String] {
+  for i in 0..<self.head.names.length() {
+    if http::ascii_lower(self.head.names[i]) == name {
+      return Some(self.head.values[i])
+    }
+  }
+  None
+}
+
+/// Some bytes, or none at the end.
+fn read_some(world : World, conn : tls::TlsConn) -> Result[Option[Bytes], String] {
+  match tls::tls_read_bytes_result(world, conn, PIECE, 8000) {
+    Data(d) => Ok(Some(d))
+    Eof => Ok(None)
+    Timeout => Err("the server says nothing")
+    Woken => Err("interrupted")
+    Error(e) => Err(e)
+  }
+}
+
+fn request(world : World, conn : tls::TlsConn, place : Place, range : Option[(Int64, Int64)]) -> Result[Answer, String] {
+  let port = if place.port == 443 {
+    ""
+  } else {
+    ":\{place.port}"
+  }
+  let part = match range {
+    Some((from, length)) => "Range: bytes=\{from}-\{from + length - 1L}\r\n"
+    None => ""
+  }
+  let _ = tls::tls_write(
+    world,
+    conn,
+    "GET \{place.path} HTTP/1.1\r\nHost: \{place.host}\{port}\r\n\{part}Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
+  )?
+  let got = StringBuilder()
+  while true {
+    match read_some(world, conn)? {
+      Some(b) => got.write_bytes(b)
+      None => break
+    }
+    let all = got.to_bytes()
+    for i in 0..<all.length() - 3 {
+      if all[i].to_int() == 13 && all[i + 1].to_int() == 10 && all[i + 2].to_int() == 13 && all[i + 3].to_int() == 10 {
+        let head = http::parse_response_head(all.slice(0, i).to_string())?
+        return Ok(Answer::{ head, first: all.slice(i + 4, all.length()) })
+      }
+    }
+    if all.length() > MAX_HEAD {
+      break
+    }
+  }
+  Err("the server's answer has no end")
+}
+
+/// `Content-Length`: digits alone.
+fn parse_length(text : String) -> Option[Int64] {
+  if text == "" || text.length() > 18 {
+    return None
+  }
+  let mut n = 0L
+  for i in 0..<text.length() {
+    let c = text.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    n = n * 10L + (c - 48).to_int64()
+  }
+  Some(n)
+}
+
+/// What became of one address.
+enum Fetched {
+  Done
+  Elsewhere(String)
+}
+
+/// Gives the body of the answer to the stream, if it is the one that was asked for.
+fn body(
+  world : World,
+  conn : tls::TlsConn,
+  s : ffmpeg_stream::Stream,
+  ask : ffmpeg_stream::Ask,
+  a : Answer,
+) -> Result[Fetched, String] {
+  if [301, 302, 303, 307, 308].contains(a.head.status) {
+    return match a.field("location") {
+      Some(to) => Ok(Fetched::Elsewhere(to))
+      None => Err("a redirect to nowhere")
+    }
+  }
+  match ask.range {
+    Some((from, length)) => {
+      let want = "bytes \{from}-\{from + length - 1L}/"
+      if a.head.status != 206 || !a.field("content-range").unwrap_or("").starts_with(want) {
+        return Err("the server gives another range than it was asked for")
+      }
+    }
+    None => if a.head.status != 200 { return Err("the server answers \{a.head.status}") }
+  }
+  if a.field("content-encoding").unwrap_or("identity") != "identity" {
+    return Err("the server packs its answer, which was not asked for")
+  }
+  let chunks = match a.field("transfer-encoding") {
+    Some(how) => {
+      if http::ascii_lower(how) != "chunked" {
+        return Err("the server packs its answer, which was not asked for")
+      }
+      Some(Chunks::new())
+    }
+    None => None
+  }
+  let length = match (chunks, a.field("content-length")) {
+    (None, Some(text)) => match parse_length(text) {
+      Some(n) => Some(n)
+      None => return Err("the server does not say how long its answer is")
+    }
+    _ => None
+  }
+  let mut size = 0L
+  let mut piece = a.first
+  while true {
+    let data = match chunks {
+      Some(c) => c.take(piece)?
+      None => piece
+    }
+    size = size + data.length().to_int64()
+    if let Some(n) = length {
+      if size > n {
+        return Err("the server sends more than it said")
+      }
+    }
+    let wanted = match s.give(ask.id, data) {
+      More => true
+      Wait => s.room(ask.id)
+      Unwanted => false
+    }
+    if !wanted {
+      return Ok(Fetched::Done) // the reader went elsewhere: leave the rest
+    }
+    let over = match chunks {
+      Some(c) => c.is_over()
+      None => length == Some(size)
+    }
+    if over {
+      break
+    }
+    match read_some(world, conn)? {
+      Some(b) => piece = b
+      None => {
+        if chunks is Some(_) || length is Some(_) {
+          return Err("the server hung up")
+        }
+        break
+      }
+    }
+  }
+  s.done(ask.id)
+  Ok(Fetched::Done)
+}
+
+/// Fetches one thing. Each address of a chain of redirects goes through `parse_place` and `connect`, which look at it
+/// first; only then does the stream hear that it moved.
+fn fetch(world : World, s : ffmpeg_stream::Stream, ask : ffmpeg_stream::Ask) -> Result[Unit, String] {
+  let mut address = ask.url
+  for _ in 0..<MAX_REDIRECTS + 1 {
+    let place = parse_place(address)?
+    let conn = connect(world, place)?
+    if address != ask.url {
+      s.moved(ask.id, address)
+    }
+    let result = match request(world, conn, place, ask.range) {
+      Ok(a) => body(world, conn, s, ask, a)
+      Err(e) => Err(e)
+    }
+    tls::tls_close(world, conn)
+    match result? {
+      Done => return Ok(())
+      Elsewhere(to) => address = match url::Url::parse(address) {
+        Ok(base) => match base.join(to) {
+          Ok(u) => u.href()
+          Err(_) => return Err("a redirect to no address")
+        }
+        Err(_) => return Err("a redirect to no address")
+      }
+    }
+  }
+  Err("too many redirects")
+}
+
+/// One of the threads that serve the stream until it is over.
+fn serve(world : World, s : ffmpeg_stream::Stream) -> Unit {
+  while let Some(ask) = s.next() {
+    if let Err(e) = parse_place(ask.url) {
+      io_eprintln(world, e)
+      s.refuse(ask.id)
+      continue
+    }
+    if let Err(e) = fetch(world, s, ask) {
+      io_eprintln(world, "\{ask.url}: \{e}")
+      s.fail(
+        ask.id,
+        if ask.tries + 1 < MAX_TRIES {
+          ffmpeg_stream::Failure::Retry(500L << ask.tries)
+        } else {
+          ffmpeg_stream::Failure::Stop
+        },
+      )
+    }
+  }
+}
+
+fn describe(world : World, info : ffmpeg_stream::StreamInfo) -> Unit {
+  io_println(world, "\{info.duration_us / 1000000L} s")
+  for i, q in info.qualities {
+    let mark = if i == info.quality {
+      "*"
+    } else {
+      " "
+    }
+    io_println(world, "\{mark} \{q.width}x\{q.height}, \{q.bandwidth / 1000L} kbit/s, \{q.codecs}")
+  }
+  for a in info.sounds {
+    io_println(world, "  sound: \{a.name} \{a.language}")
+  }
+}
+
+fn look(
+  world : World,
+  s : ffmpeg_stream::Stream,
+  seconds : Double,
+  from : Double,
+  out : Option[String],
+) -> Result[Unit, ffmpeg_stream::StreamError] {
+  let r = s.reader()?
+  describe(world, r.info()?)
+  let start = (from * 1000000.0).to_int64()
+  if start > 0L {
+    s.seek(start)
+  }
+  let end = start + (seconds * 1000000.0).to_int64()
+  let mut pictures = 0
+  let mut samples = 0L
+  let mut save = out
+  while let Some(f) = r.read_frame()? {
+    match f {
+      Video(v) => {
+        if v.pts_us >= end {
+          break
+        }
+        pictures = pictures + 1
+        if let Some(path) = save {
+          match ffmpeg::encode_image(v, "jpeg") {
+            Ok(jpeg) => match fs_write_bytes(world, path, jpeg) {
+              Ok(_) => io_println(world, "\{path}: \{v.width}x\{v.height}, at \{v.pts_us / 1000L} ms")
+              Err(e) => io_eprintln(world, "\{path}: \{e}")
+            }
+            Err(e) => io_eprintln(world, e.message())
+          }
+          save = None
+        }
+      }
+      Audio(a) => {
+        if a.pts_us >= end {
+          break
+        }
+        samples = samples + a.samples.to_int64()
+      }
+    }
+  }
+  io_println(world, "\{pictures} pictures, \{samples} samples of sound")
+  r.close()
+  Ok(())
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let number = fn(i : Int, preset : Double) -> Double {
+    if i < args.length() {
+      args[i].to_double().unwrap_or(-1.0)
+    } else {
+      preset
+    }
+  }
+  let seconds = number(2, 10.0)
+  let from = number(3, 0.0)
+  if args.length() < 2 || args.length() > 5 || seconds < 0.0 || from < 0.0 {
+    io_eprintln(world, USAGE)
+    return 2
+  }
+  let s = match ffmpeg_stream::Stream::open(args[1], ffmpeg_stream::stream_options()) {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln(world, e.message())
+      return 1
+    }
+  }
+  let failed = AtomicInt::new(0)
+  scope(world, fn(sc : Scope) -> Unit {
+    for _ in 0..<SERVERS {
+      spawn(sc, fn() -> Unit { serve(world, s) })
+    }
+    let out = if args.length() == 5 {
+      Some(args[4])
+    } else {
+      None
+    }
+    if let Err(e) = look(world, s, seconds, from, out) {
+      io_eprintln(world, e.message())
+      failed.store(1)
+    }
+    s.close() // the others end, whatever happened
+  })
+  failed.load()
+}

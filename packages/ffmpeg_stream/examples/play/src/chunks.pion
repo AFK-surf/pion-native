@@ -1,0 +1,117 @@
+///| Takes `Transfer-Encoding: chunked` apart, piece by piece as it comes.
+
+enum Part {
+  /// In the line with the size of the next chunk.
+  Size
+  Data
+  /// In the line end behind a chunk.
+  Gap
+  /// In the lines behind the last chunk.
+  Tail
+  Over
+}
+
+struct Chunks {
+  mut part : Part
+  mut left : Int64
+  mut digits : Int
+  /// Behind the digits of a size: what follows says nothing.
+  mut past : Bool
+  /// Bytes of the line so far, without its end.
+  mut line : Int
+  /// Bytes of all the lines behind the last chunk.
+  mut tail : Int
+}
+
+/// The most bytes of a line with a size, and of all that follows the last chunk.
+let MOST_LINE : Int = 4096
+
+fn Chunks::new() -> Chunks {
+  Chunks::{ part: Part::Size, left: 0L, digits: 0, past: false, line: 0, tail: 0 }
+}
+
+fn Chunks::is_over(self : Chunks) -> Bool {
+  self.part is Over
+}
+
+/// The data in `b`.
+fn Chunks::take(self : Chunks, b : Bytes) -> Result[Bytes, String] {
+  let bad = "the server's chunks are damaged"
+  let out = StringBuilder()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    match self.part {
+      Data => {
+        let n = self.left.min((b.length() - i).to_int64()).to_int()
+        out.write_bytes(b.slice(i, i + n))
+        self.left = self.left - n.to_int64()
+        i = i + n
+        if self.left == 0L {
+          self.part = Part::Gap
+        }
+        continue
+      }
+      Gap => if c == 10 {
+        self.part = Part::Size
+        self.line = 0
+      } else if c == 13 && self.line == 0 {
+        self.line = 1
+      } else {
+        return Err(bad)
+      }
+      Size => {
+        let digit = if c >= 48 && c <= 57 {
+          c - 48
+        } else if c >= 97 && c <= 102 {
+          c - 87
+        } else if c >= 65 && c <= 70 {
+          c - 55
+        } else {
+          -1
+        }
+        self.line = self.line + 1
+        if c == 10 {
+          if self.digits == 0 {
+            return Err(bad)
+          }
+          self.part = if self.left == 0L {
+            Part::Tail
+          } else {
+            Part::Data
+          }
+          self.digits = 0
+          self.past = false
+          self.line = 0
+        } else if digit >= 0 && !self.past {
+          self.digits = self.digits + 1
+          self.left = self.left * 16L + digit.to_int64()
+        } else if self.past || (self.digits > 0 && (c == 59 || c == 32 || c == 9 || c == 13)) {
+          self.past = true // an extension, or the end of the line
+        } else {
+          return Err(bad)
+        }
+        if self.digits > 12 || self.line > MOST_LINE {
+          return Err(bad)
+        }
+      }
+      Tail => {
+        self.tail = self.tail + 1
+        if self.tail > MOST_LINE {
+          return Err(bad)
+        }
+        if c == 10 {
+          if self.line == 0 {
+            self.part = Part::Over
+          }
+          self.line = 0
+        } else if c != 13 {
+          self.line = self.line + 1
+        }
+      }
+      Over => return Ok(out.to_bytes())
+    }
+    i = i + 1
+  }
+  Ok(out.to_bytes())
+}

@@ -29,6 +29,19 @@ extern "C" fn pion_ffmpeg_feed_next(h : Int64, range : Ptr) -> Int
 extern "C" fn pion_ffmpeg_feed_give(h : Int64, offset : Int64, data : Ptr, len : Int64) -> Int
 extern "C" fn pion_ffmpeg_feed_fail(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_feed_close(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_bell_new() -> Int64
+extern "C" fn pion_ffmpeg_now_ms() -> Int64
+extern "C" fn pion_ffmpeg_bell_ring(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_bell_wait(h : Int64, heard : Int64, timeout_ms : Int64) -> Int64
+extern "C" fn pion_ffmpeg_bell_close(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_parts_new(bell : Int64, format : Ptr, format_len : Int64, timeout_ms : Int) -> Int64
+extern "C" fn pion_ffmpeg_parts_give(h : Int64, data : Ptr, len : Int64) -> Int
+extern "C" fn pion_ffmpeg_parts_waiting(h : Int64, out : Ptr) -> Int
+extern "C" fn pion_ffmpeg_parts_end(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_parts_fail(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_parts_close(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_reader_open_parts(parts : Int64, cfg : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_clock(h : Int64, start_us : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_info(h : Int64, info : Ptr, format : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_light(h : Int64, index : Int, light : Ptr) -> Int
 extern "C" fn pion_ffmpeg_reader_stream(h : Int64, index : Int, info : Ptr, codec : Ptr, pixel_format : Ptr) -> Int
@@ -693,6 +706,132 @@ pub fn Feed::fail(self : Feed) -> Result[Unit, FfmpegError] {
 /// with `FEED_CLOSED`.
 pub fn Feed::close(self : Feed) -> Result[Unit, FfmpegError] {
   status_unit(unsafe { pion_ffmpeg_feed_close(self.handle) })
+}
+
+/// `open` on an input that comes from the first byte to the last, of any size: see `Parts`. `seek` cannot go back on such
+/// a reader; it leaves out what ends before that time. `info` knows no duration. Parts have one reader ever, as a feed.
+pub fn Reader::open_parts(parts : Parts, options : ReadOptions) -> Result[Reader, FfmpegError] {
+  let cfg = read_cells(options)?
+  let h = unsafe { pion_ffmpeg_reader_open_parts(parts.handle, cfg) }
+  unsafe { ptr_free(cfg) }
+  reader_from(h)
+}
+
+/// The time, by the input's own clock, that this reader calls 0. Inputs cut out of one long recording, as the segments
+/// of a stream are, can be put in their places by it.
+pub fn Reader::clock_us(self : Reader) -> Result[Int64, FfmpegError] {
+  let cell = cells([0L])
+  let rc = unsafe { pion_ffmpeg_reader_clock(self.handle, cell) }
+  let at = unsafe { ptr_read_i64(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  status_unit(rc)?
+  Ok(at)
+}
+
+/// Wakes threads that wait for one of several things: `Parts` ring theirs, and so may the program. Copies share one
+/// native bell.
+pub val struct Bell {
+  priv handle : Int64
+}
+
+pub fn Bell::new() -> Result[Bell, FfmpegError] {
+  let h = unsafe { pion_ffmpeg_bell_new() }
+  if h > 0L {
+    Ok(Bell::{ handle: h })
+  } else {
+    Err(error_from_status(h.to_int()))
+  }
+}
+
+/// Wakes everyone in `wait`.
+pub fn Bell::ring(self : Bell) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_bell_ring(self.handle) })
+}
+
+/// Waits until it rang more often than `heard` says, at most `timeout_ms` (`None` = no limit), and answers how often
+/// that is now. To miss nothing, look at what may have changed between two waits, and give each what the last one
+/// answered (0 at first). `None` once it is closed.
+pub fn Bell::wait(self : Bell, heard : Int64, timeout_ms : Option[Int64]) -> Option[Int64] {
+  let limit = match timeout_ms {
+    Some(ms) => ms.max(0L)
+    None => -1L
+  }
+  let n = unsafe { pion_ffmpeg_bell_wait(self.handle, heard, limit) }
+  if n >= 0L {
+    Some(n)
+  } else {
+    None
+  }
+}
+
+/// Milliseconds by a clock that is never set back, to tell how long to `wait`. Its 0 means nothing.
+pub fn Bell::now_ms() -> Int64 {
+  unsafe { pion_ffmpeg_now_ms() }
+}
+
+/// Ends every wait. `Parts` with this bell go on without a sound.
+pub fn Bell::close(self : Bell) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_bell_close(self.handle) })
+}
+
+/// An input that the program brings from the first byte to the last without being asked, in pieces of any size: the
+/// segments of a stream, one behind the other (`Reader::open_parts`). Giving never waits, so whoever gives must look at
+/// `waiting` to keep the memory within bounds. The reader waits for the next piece, at most `timeout_ms`; then its call
+/// and all later ones fail with `FEED_TIMEOUT`. For an input of a known size that can be fetched in ranges, use `Feed`.
+/// Copies share one native object.
+pub val struct Parts {
+  priv handle : Int64
+}
+
+/// What was given and is not used up yet.
+pub val struct PartsWaiting {
+  pieces : Int64
+  bytes : Int64
+}
+
+/// `format` is what the pieces make up: "mpegts", "mov" (fragmented MP4, the initialization first), "aac" (ADTS) or
+/// "mp3"; `BadArg` for any other. `bell` rings when a piece is used up, and when the reader is closed.
+pub fn Parts::new(bell : Bell, format : String, timeout_ms : Int = 30000) -> Result[Parts, FfmpegError] {
+  let h = unsafe { pion_ffmpeg_parts_new(bell.handle, str_data_ptr(format), format.length().to_int64(), timeout_ms) }
+  let _ = format.length()
+  if h > 0L {
+    Ok(Parts::{ handle: h })
+  } else {
+    Err(error_from_status(h.to_int()))
+  }
+}
+
+/// The next piece, which is copied. `false` when nobody wants it any more: the reader is closed or failed. `BadArg` after
+/// `end`, `BadHandle` after `close`. Empty `data` only says that more is on its way: the reader's `timeout_ms` begins anew.
+pub fn Parts::give(self : Parts, data : Bytes) -> Result[Bool, FfmpegError] {
+  let rc = unsafe { pion_ffmpeg_parts_give(self.handle, bytes_data_ptr(data), data.length().to_int64()) }
+  let _ = data.length()
+  status_unit(rc)?
+  Ok(rc == 1)
+}
+
+pub fn Parts::waiting(self : Parts) -> Result[PartsWaiting, FfmpegError] {
+  let out = cells([0L, 0L])
+  let rc = unsafe { pion_ffmpeg_parts_waiting(self.handle, out) }
+  let got = PartsWaiting::{ pieces: unsafe { ptr_read_i64(out, 0L) }, bytes: unsafe { ptr_read_i64(out, 8L) } }
+  unsafe { ptr_free(out) }
+  status_unit(rc)?
+  Ok(got)
+}
+
+/// That was the last piece.
+pub fn Parts::end(self : Parts) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_parts_end(self.handle) })
+}
+
+/// The next piece cannot be had. The reader still gives what came before it, then fails with `FEED_FAILED`.
+pub fn Parts::fail(self : Parts) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_parts_fail(self.handle) })
+}
+
+/// Ends the wait of its reader, which then fails with `FEED_CLOSED`.
+pub fn Parts::close(self : Parts) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_parts_close(self.handle) })
 }
 
 fn Reader::chapters(self : Reader) -> Result[Array[Chapter], FfmpegError] {
@@ -1746,11 +1885,11 @@ pub let NO_PASSES : Int = -10014
 /// Subtitles that are pictures (PGS, DVD, DVB), or that nothing here can read as text.
 pub let NO_TEXT : Int = -10012
 
-/// Codes in `FfmpegError::Other` of a reader with a `Feed`. Nothing came for the feed's timeout.
+/// Codes in `FfmpegError::Other` of a reader with a `Feed` or `Parts`. Nothing came for their timeout.
 pub let FEED_TIMEOUT : Int = -10051
-/// `Feed::fail` was called.
+/// `Feed::fail` or `Parts::fail` was called.
 pub let FEED_FAILED : Int = -10052
-/// `Feed::close` was called while the reader still needed something.
+/// `Feed::close` or `Parts::close` was called while the reader still needed something.
 pub let FEED_CLOSED : Int = -10053
 
 /// Codes in `FfmpegError::Other` when streams cannot be copied; `message` describes each.

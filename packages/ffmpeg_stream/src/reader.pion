@@ -1,0 +1,464 @@
+///| The side that reads: one FFmpeg reader for each run of segments, put on the stream's own time.
+
+import "ffmpeg"
+
+/// Clocks of MPEG-TS start again after so many microseconds.
+let WRAP_US : Int64 = 95443717689L
+/// A segment whose clock is further off than this from where the playlist has it does not mean it.
+let FAR_US : Int64 = 10000000L
+
+/// The same for one that lies `after_us` behind the place where both agreed: lengths in playlists are rounded.
+fn far_us(after_us : Int64) -> Int64 {
+  FAR_US + after_us.abs() / 20L
+}
+
+/// A stretch that follows another may begin so much later than the playlist says, when the one before lasts longer.
+let LATE_US : Int64 = 1000000L
+
+struct Play {
+  mut run : Option[Run]
+  mut reader : Option[ffmpeg::Reader]
+  /// The stream's time where the reader's is 0. None until it is known.
+  mut zero_us : Option[Int64]
+  mut frame : Option[ffmpeg::Frame]
+}
+
+/// Decodes a stream. Belongs to one thread.
+pub struct StreamReader {
+  priv stream : Stream
+  priv plays : Array[Play]
+  /// For each stretch what its clock says at the stream's time 0.
+  priv clocks : Map[Int64, Int64]
+  priv mut epoch : Int64
+  priv mut target_us : Int64
+  priv mut shown_us : Option[Int64]
+  priv mut picture_end_us : Int64
+  priv mut sound_end_us : Int64
+  priv mut rate : Int
+  priv mut channels : Int
+  priv mut quality : Int
+  priv mut heard : Int64
+  priv mut failed : Option[StreamError]
+}
+
+/// The one reader of the stream; `BadArg` for a second one.
+pub fn Stream::reader(self : Stream) -> Result[StreamReader, StreamError] {
+  let read = self.state.with_lock(fn(s) {
+    if s.reading {
+      None
+    } else {
+      s.reading = true
+      Some(s.limits.read)
+    }
+  })
+  match read {
+    Some(o) => {
+      let play = fn() -> Play { Play::{ run: None, reader: None, zero_us: None, frame: None } }
+      Ok(
+        StreamReader::{
+          stream: self,
+          plays: [play(), play()],
+          clocks: Map([]),
+          epoch: 0L,
+          target_us: 0L,
+          shown_us: None,
+          picture_end_us: 0L,
+          sound_end_us: 0L,
+          rate: o.sample_rate,
+          channels: o.channels,
+          quality: 0,
+          heard: 0L,
+          failed: None,
+        },
+      )
+    }
+    None => Err(StreamError::BadArg)
+  }
+}
+
+fn StreamReader::drop_play(self : StreamReader, n : Int) -> Unit {
+  let p = self.plays[n]
+  if let Some(r) = p.reader {
+    let _ = r.close()
+  }
+  if let Some(run) = p.run {
+    let id = run.id
+    self.stream.state.with_lock(fn(s) { s.drop_run(n, id) })
+    self.stream.ring()
+  }
+  p.run = None
+  p.reader = None
+  p.zero_us = None
+  p.frame = None
+}
+
+/// Whether a seek came: then nothing that was open is of use.
+fn StreamReader::follow(self : StreamReader) -> Bool {
+  let (epoch, target) = self.stream.state.with_lock(fn(s) { (s.epoch, s.target_us) })
+  if epoch == self.epoch {
+    return false
+  }
+  self.drop_play(0)
+  self.drop_play(1)
+  self.epoch = epoch
+  self.target_us = target
+  self.shown_us = None
+  self.picture_end_us = 0L
+  self.sound_end_us = 0L
+  true
+}
+
+/// Waits for news, not longer than `timeout_ms` after the last sign of life.
+fn StreamReader::wait(self : StreamReader, since : Int64) -> Result[Unit, StreamError] {
+  let (last, limit) = self.stream.state.with_lock(fn(s) { (s.heard_ms, s.limits.timeout_ms) })
+  let left = last.max(since) + limit.to_int64() - ffmpeg::Bell::now_ms()
+  if left <= 0L {
+    return Err(StreamError::TimedOut)
+  }
+  match self.stream.bell.wait(self.heard, Some(left)) {
+    Some(n) => {
+      self.heard = n
+      Ok(())
+    }
+    None => Err(StreamError::Closed)
+  }
+}
+
+/// Waits for the playlists.
+pub fn StreamReader::info(self : StreamReader) -> Result[StreamInfo, StreamError] {
+  let since = ffmpeg::Bell::now_ms()
+  while true {
+    let (info, failed) = self.stream.state.with_lock(fn(s) {
+      (s.info(), if s.closed { Some(StreamError::Closed) } else { s.failed })
+    })
+    match (info, failed) {
+      (Some(i), _) => return Ok(i)
+      (_, Some(e)) => return Err(e)
+      _ => self.wait(since)?
+    }
+  }
+  Err(StreamError::Closed)
+}
+
+fn StreamReader::error_of(self : StreamReader, e : ffmpeg::FfmpegError) -> StreamError {
+  match e {
+    Other(code) if code == ffmpeg::FEED_TIMEOUT => StreamError::TimedOut
+    Other(code) if code == ffmpeg::FEED_CLOSED => StreamError::Closed
+    _ => StreamError::Media(e)
+  }
+}
+
+fn StreamReader::open_run(self : StreamReader, n : Int, run : Run) -> Result[Unit, StreamError] {
+  let p = self.plays[n]
+  p.run = Some(run)
+  let read = self.stream.state.with_lock(fn(s) { s.limits.read })
+  let options = ffmpeg::ReadOptions::{
+    ..read,
+    video: read.video && n == 0,
+    audio: read.audio && (n == 1 || run.first.sound),
+    sample_rate: self.rate,
+    channels: self.channels,
+  }
+  match ffmpeg::Reader::open_parts(run.parts, options) {
+    Ok(r) => {
+      p.reader = Some(r)
+      Ok(())
+    }
+    Err(e) => Err(self.error_of(e))
+  }
+}
+
+/// Where the clock of the stream would have the start of this run, if a clock is known.
+fn clock_of(p : Play) -> Result[Option[Int64], StreamError] {
+  match (p.reader, p.run) {
+    (Some(r), Some(run)) => {
+      let own = of_ffmpeg(r.clock_us())?
+      if run.format == "mpegts" || run.format == "mov" {
+        Ok(Some(own))
+      } else {
+        match run.clock_us {
+          Some(c) => Ok(Some(c + own))
+          None => Ok(None)
+        }
+      }
+    }
+    _ => Ok(None)
+  }
+}
+
+/// `at` moved by whole turns of the clock to be nearest to `near`.
+fn unwrap_clock(at : Int64, near : Int64) -> Int64 {
+  let off = near - at
+  let half = WRAP_US / 2L
+  let turns = if off >= 0L {
+    (off + half) / WRAP_US
+  } else {
+    -((-off + half) / WRAP_US)
+  }
+  at + turns * WRAP_US
+}
+
+/// Puts a run in its place. All runs of a stretch share one clock, so pictures and sound stay together, whatever the
+/// rounded lengths in the playlist add up to.
+fn StreamReader::place(self : StreamReader, n : Int) -> Result[Unit, StreamError] {
+  let p = self.plays[n]
+  let run = match p.run {
+    Some(r) => r
+    None => return Ok(())
+  }
+  let start = run.first.start_us
+  let stretch = run.first.stretch
+  let zero = match clock_of(p)? {
+    None => start
+    Some(clock) => {
+      let known = match self.clocks.get(stretch) {
+        Some(c) => c
+        None => {
+          // It goes on where the stretch before ended, which the playlist may have a little too early.
+          let end = self.picture_end_us.max(self.sound_end_us)
+          let from = if end > start && end - start < LATE_US {
+            end
+          } else {
+            start
+          }
+          let mut c = clock - from
+          let other = self.plays[1 - n]
+          if let Some(o) = other.run {
+            if other.zero_us is None && o.first.stretch == stretch {
+              if let Some(theirs) = clock_of(other)? {
+                let near = unwrap_clock(theirs, clock)
+                if (near - o.first.start_us - (clock - start)).abs() < LATE_US {
+                  c = c.min(near - o.first.start_us + start - from)
+                }
+              }
+            }
+          }
+          self.clocks.set(stretch, c)
+          c
+        }
+      }
+      let at = if run.format == "mov" {
+        clock - known
+      } else {
+        unwrap_clock(clock - known, start)
+      }
+      if (at - start).abs() > far_us(start) {
+        start
+      } else {
+        at
+      }
+    }
+  }
+  p.zero_us = Some(zero)
+  if self.target_us > zero {
+    if let Some(r) = p.reader {
+      match r.seek(self.target_us - zero) {
+        Ok(_) => ()
+        Err(e) => return Err(self.error_of(e))
+      }
+    }
+  }
+  Ok(())
+}
+
+/// What a lane has to say next.
+enum Pulled {
+  Frame(Int64)
+  Later(Int64)
+  Over
+  Broken(Int64, StreamError)
+}
+
+/// Opens the next run of a lane that has none open.
+fn StreamReader::begin(self : StreamReader, n : Int) -> Pulled {
+  let epoch = self.epoch
+  match self.stream.state.with_lock(fn(s) { s.next_run(n, epoch) }) {
+    Run(run) => match self.open_run(n, run) {
+      Ok(_) => Pulled::Later(run.first.start_us)
+      Err(e) => Pulled::Broken(run.first.start_us, e)
+    }
+    Nothing(at) => Pulled::Later(at)
+    Over => Pulled::Over
+    Broken(at, e) => Pulled::Broken(at, e)
+  }
+}
+
+/// The next frame of a lane, or none of it yet.
+fn StreamReader::pull(self : StreamReader, n : Int) -> Pulled {
+  let p = self.plays[n]
+  while true {
+    if let Some(f) = p.frame {
+      if self.is_new(f) {
+        return Pulled::Frame(time_of_frame(f))
+      }
+      p.frame = None // the other lane had the same sound meanwhile
+    }
+    let r = match p.reader {
+      Some(r) => r
+      None => match self.begin(n) {
+        Later(at) => match p.reader {
+          Some(r) => r
+          None => return Pulled::Later(at)
+        }
+        other => return other
+      }
+    }
+    let zero = match p.zero_us {
+      Some(z) => z
+      None => {
+        // The first run of a stretch is placed together with the one of the sound beside it.
+        let known = match p.run {
+          Some(run) => self.clocks.get(run.first.stretch) is Some(_)
+          None => true
+        }
+        if !known && self.plays[1 - n].reader is None {
+          if let Later(at) = self.begin(1 - n) {
+            if self.plays[1 - n].reader is None {
+              return Pulled::Later(at.min(start_of(p)))
+            }
+          }
+        }
+        match self.place(n) {
+          Ok(_) => p.zero_us.unwrap_or(0L)
+          Err(e) => return Pulled::Broken(start_of(p), e)
+        }
+      }
+    }
+    match r.read_frame() {
+      Ok(Some(f)) => {
+        let moved = moved_frame(f, zero)
+        if self.is_new(moved) {
+          p.frame = Some(moved)
+        }
+      }
+      Ok(None) => self.drop_play(n)
+      Err(e) => return Pulled::Broken(self.picture_end_us.max(self.sound_end_us), self.error_of(e))
+    }
+  }
+  Pulled::Over
+}
+
+fn start_of(p : Play) -> Int64 {
+  match p.run {
+    Some(r) => r.first.start_us
+    None => 0L
+  }
+}
+
+fn time_of_frame(f : ffmpeg::Frame) -> Int64 {
+  match f {
+    Video(v) => v.pts_us
+    Audio(a) => a.pts_us
+  }
+}
+
+fn moved_frame(f : ffmpeg::Frame, by : Int64) -> ffmpeg::Frame {
+  match f {
+    Video(v) => ffmpeg::Frame::Video(ffmpeg::VideoFrame::{ ..v, pts_us: v.pts_us + by })
+    Audio(a) => ffmpeg::Frame::Audio(ffmpeg::AudioFrame::{ ..a, pts_us: a.pts_us + by })
+  }
+}
+
+/// Another quality may begin with what the last one had already.
+fn StreamReader::is_new(self : StreamReader, f : ffmpeg::Frame) -> Bool {
+  match f {
+    Video(v) => match self.shown_us {
+      Some(last) => v.pts_us > last
+      None => true
+    }
+    Audio(a) => a.pts_us + a.duration_us / 2L >= self.sound_end_us
+  }
+}
+
+/// How much earlier the pictures' lane has to be to go first. Where the sound moves from one lane to the other both may
+/// have it for a while: then it comes from one of them, not from both by turns.
+fn StreamReader::lead(self : StreamReader) -> Int64 {
+  match self.plays[0].frame {
+    Some(Audio(a)) => a.duration_us / 2L
+    _ => 0L
+  }
+}
+
+fn StreamReader::take(self : StreamReader, n : Int) -> Option[ffmpeg::Frame] {
+  let p = self.plays[n]
+  let f = p.frame
+  p.frame = None
+  match f {
+    Some(Video(v)) => {
+      self.shown_us = Some(v.pts_us)
+      self.picture_end_us = v.pts_us + v.duration_us
+      if let Some(r) = p.run {
+        self.quality = r.first.quality
+      }
+    }
+    Some(Audio(a)) => {
+      self.sound_end_us = a.pts_us + a.duration_us
+      self.rate = a.sample_rate
+      self.channels = a.channels
+    }
+    None => ()
+  }
+  f
+}
+
+/// The next picture or block of sound, by their times, which count from the start of the stream; `None` at the end, from
+/// where `Stream::seek` still leads back. Waits while its bytes are on their way.
+///
+/// After `Media(InvalidData)` the next call goes on behind the damage. Every other error is for good.
+pub fn StreamReader::read_frame(self : StreamReader) -> Result[Option[ffmpeg::Frame], StreamError] {
+  let since = ffmpeg::Bell::now_ms()
+  while true {
+    let _ = self.follow()
+    if let Some(e) = self.failed {
+      return Err(e)
+    }
+    let a = self.pull(0)
+    let b = self.pull(1)
+    if self.follow() {
+      continue
+    }
+    let frame = match (a, b) {
+      (Frame(x), Frame(y)) => if y < x + self.lead() { self.take(1) } else { self.take(0) }
+      (Frame(_), Over) => self.take(0)
+      (Over, Frame(_)) => self.take(1)
+      (Frame(x), Later(y)) if x < y => self.take(0)
+      (Later(x), Frame(y)) if y < x => self.take(1)
+      (Frame(x), Broken(y, _)) if x < y => self.take(0)
+      (Broken(x, _), Frame(y)) if y < x => self.take(1)
+      (Over, Over) => return Ok(None)
+      (Broken(_, e), _) | (_, Broken(_, e)) => return self.give_up(e)
+      _ => {
+        match self.wait(since) {
+          Ok(_) => ()
+          Err(e) => return self.give_up(e)
+        }
+        continue
+      }
+    }
+    return Ok(frame)
+  }
+  Ok(None)
+}
+
+fn StreamReader::give_up(self : StreamReader, e : StreamError) -> Result[Option[ffmpeg::Frame], StreamError] {
+  let passes = match e {
+    Media(InvalidData) => self.plays[0].reader is Some(_) || self.plays[1].reader is Some(_)
+    _ => false
+  }
+  if !passes {
+    self.failed = Some(e)
+  }
+  Err(e)
+}
+
+/// The quality of the last picture: an index into `StreamInfo.qualities`.
+pub fn StreamReader::quality(self : StreamReader) -> Int {
+  self.quality
+}
+
+/// Frees what the reader holds. The stream needs its own `close`.
+pub fn StreamReader::close(self : StreamReader) -> Unit {
+  self.drop_play(0)
+  self.drop_play(1)
+  self.failed = Some(StreamError::Closed)
+}

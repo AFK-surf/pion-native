@@ -1992,6 +1992,84 @@ test "two passes: measured first, then written to the size asked for" {
   clean(dir, ["passes.log", "film.mp4"])
 }
 
+// How threads wait for each other over parts and a bell is in native/pion_ffmpeg_test.c.
+test "parts: a film in pieces, and refusals" {
+  let film = ts_film()
+  let bell = ok_or_panic(Bell::new(), "Bell::new")
+  expect_err(Parts::new(bell, "matroska"), FfmpegError::BadArg, "a format without segments")
+  let parts = ok_or_panic(Parts::new(bell, "mpegts", timeout_ms=30), "Parts::new")
+  let half = film.length() / 2
+  for cut in [(0, half), (half, film.length())] {
+    let (from, to) = cut
+    let piece = Bytes::new(to - from)
+    for i in from..<to {
+      piece[i - from] = film[i]
+    }
+    expect(ok_or_panic(parts.give(piece), "give"), "taken")
+  }
+  let waiting = ok_or_panic(parts.waiting(), "waiting")
+  expect(waiting.pieces == 2L && waiting.bytes == film.length().to_int64(), "nothing read")
+  ok_or_panic(parts.end(), "end")
+  expect_err(parts.give(Bytes::new(1)), FfmpegError::BadArg, "behind the end")
+  let r = ok_or_panic(Reader::open_parts(parts, read_options()), "open_parts")
+  let whole = ok_or_panic(Reader::open_bytes(film, read_options()), "open_bytes")
+  let mut n = 0
+  while true {
+    match (ok_or_panic(r.read_frame(), "read"), ok_or_panic(whole.read_frame(), "read the whole")) {
+      (Some(Video(a)), Some(Video(b))) => expect(a.pts_us == b.pts_us && a.rgba == b.rgba, "picture \{n}")
+      (None, None) => break
+      _ => panic("not the same frames")
+    }
+    n = n + 1
+  }
+  expect(n == 25, "all pictures")
+  let clock = ok_or_panic(r.clock_us(), "clock_us")
+  expect(clock == ok_or_panic(whole.clock_us(), "clock_us") && clock > 0L, "its clock: \{clock}")
+  expect(bell.wait(0L, Some(0L)).unwrap_or(0L) >= 2L, "it rang for each piece")
+  expect_err(Reader::open_parts(parts, read_options()), FfmpegError::BadArg, "a second reader")
+  ok_or_panic(r.close(), "close")
+  ok_or_panic(whole.close(), "close")
+  ok_or_panic(parts.close(), "close the parts")
+  expect_err(parts.waiting(), FfmpegError::BadHandle, "closed")
+
+  let failed = ok_or_panic(Parts::new(bell, "mov"), "Parts::new")
+  ok_or_panic(failed.fail(), "fail")
+  expect_err(Reader::open_parts(failed, read_options()), FfmpegError::Other(FEED_FAILED), "parts that failed")
+  let late = ok_or_panic(Parts::new(bell, "mp3", timeout_ms=30), "Parts::new")
+  expect_err(Reader::open_parts(late, read_options()), FfmpegError::Other(FEED_TIMEOUT), "nobody gives")
+  expect(!ok_or_panic(late.give(Bytes::new(1)), "give"), "too late")
+  let heard = bell.wait(0L, None).unwrap_or(-1L)
+  expect(bell.wait(heard, Some(1L)) == Some(heard), "silence")
+  ok_or_panic(bell.ring(), "ring")
+  expect(bell.wait(heard, None) == Some(heard + 1L), "a ring")
+  ok_or_panic(bell.close(), "close the bell")
+  expect(bell.wait(heard, None) is None, "a closed bell")
+  ok_or_panic(late.close(), "close")
+  ok_or_panic(failed.close(), "close")
+}
+
+fn ts_film() -> Bytes {
+  let video = VideoConfig::{ ..video_config(64, 48, 25), encoder: "mpeg2video" }
+  let w = ok_or_panic(
+    Writer::open_memory(WriterConfig::{ ..writer_config(), format: "mpegts", video: Some(video) }),
+    "open_memory",
+  )
+  let picture = Bytes::new(64 * 48 * 4)
+  for n in 0..<25 {
+    for i in 0..<picture.length() {
+      picture[i] = if i % 4 == 3 {
+        255.to_byte()
+      } else {
+        (i / 7 * (n + 3) & 255).to_byte()
+      }
+    }
+    ok_or_panic(w.write_video(picture), "write_video")
+  }
+  let film = ok_or_panic(w.finish_bytes(), "finish_bytes")
+  ok_or_panic(w.close(), "close")
+  film
+}
+
 // How a feed is served by another thread is in e2e/threads: tests have no `World`.
 test "feed: refusals, and nobody who serves it" {
   expect_err(Feed::new(0L), FfmpegError::BadArg, "nothing")

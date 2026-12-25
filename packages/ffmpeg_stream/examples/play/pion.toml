@@ -1,0 +1,11 @@
+[package]
+name = "ffmpeg_play"
+version = "0.1.0"
+
+[dependencies]
+ffmpeg_stream = { path = "../.." }
+ffmpeg = { path = "../../../ffmpeg" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.6", subdir = "packages/url" }
+dial = { std = true }
+http = { std = true }
+tls = { std = true }

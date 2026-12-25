@@ -66,11 +66,12 @@ finish() {
   fi
 }
 
-# ffmpeg is no workspace member, since it needs FFmpeg's libraries: only the Linux job installs them.
+# ffmpeg and ffmpeg_stream are no workspace members, since they need FFmpeg's libraries: only the Linux job installs them.
 with_ffmpeg() { [ "$(uname -s)" = Linux ]; }
 
 check_fmt() {
-  ok_json "$PIONC" fmt --check --json . && ok_json "$PIONC" fmt --check --json packages/ffmpeg
+  ok_json "$PIONC" fmt --check --json . && ok_json "$PIONC" fmt --check --json packages/ffmpeg &&
+    ok_json "$PIONC" fmt --check --json packages/ffmpeg_stream
 }
 
 check() {
@@ -83,7 +84,10 @@ check() {
       ok_json "$PIONC" check --json packages/ffmpeg/examples/transcode &&
       ok_json "$PIONC" check --json packages/ffmpeg/examples/cut &&
       ok_json "$PIONC" test --json packages/ffmpeg/examples/remote &&
-      "$PIONC" run packages/ffmpeg/e2e/threads
+      "$PIONC" run packages/ffmpeg/e2e/threads &&
+      ok_json "$PIONC" check --json packages/ffmpeg_stream &&
+      ok_json "$PIONC" test --json packages/ffmpeg_stream/examples/play &&
+      "$PIONC" run packages/ffmpeg_stream/e2e/threads
   fi
 }
 
@@ -124,7 +128,10 @@ start test no_failed "$PIONC" test --json $(flags --exclude) .
 start build build_rest
 start aio run_aio
 start web node --test packages/ffmpeg/web/test/unit.test.mjs # the rest needs what build.sh makes, and Chrome
-if with_ffmpeg; then start ffmpeg no_failed "$PIONC" test --json packages/ffmpeg; fi
+if with_ffmpeg; then
+  start ffmpeg no_failed "$PIONC" test --json packages/ffmpeg
+  start ffmpeg_stream no_failed "$PIONC" test --json packages/ffmpeg_stream
+fi
 finish
 say "tests and e2e without UDP or tight limits run, the others built"
 

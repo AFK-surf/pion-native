@@ -138,6 +138,33 @@ int32_t pion_ffmpeg_feed_fail(int64_t h);
 int32_t pion_ffmpeg_feed_close(int64_t h);
 // As `reader_open`. A feed takes one reader ever (PION_FFMPEG_E_BAD_ARG for a second one); closing that ends it.
 int64_t pion_ffmpeg_reader_open_feed(int64_t feed, const int64_t *cfg);
+
+// A bell: `bell_wait` answers how often it rang, once that is no longer `heard` or after `timeout_ms` (negative = no
+// limit); PION_FFMPEG_E_BAD_HANDLE once it is closed, which wakes everyone.
+int64_t pion_ffmpeg_bell_new(void);
+// A clock that is never set back, to say when to wake up. Its 0 means nothing.
+int64_t pion_ffmpeg_now_ms(void);
+int32_t pion_ffmpeg_bell_ring(int64_t h);
+int64_t pion_ffmpeg_bell_wait(int64_t h, int64_t heard, int64_t timeout_ms);
+int32_t pion_ffmpeg_bell_close(int64_t h);
+
+// Parts: an input whose bytes the caller brings from the first to the last, in pieces, without being asked. `format`:
+// mpegts, mov, aac or mp3. `bell` rings when the reader has used up a piece and when the parts are over. The reader's
+// calls wait for the next piece, at most `timeout_ms` (1 or more). Not in the browser build.
+int64_t pion_ffmpeg_parts_new(int64_t bell, const char *format, int64_t format_len, int32_t timeout_ms);
+// 1 when it was taken (it never waits), 0 when nobody wants it: the reader is closed, or the parts failed. No bytes at
+// all (`len` 0) only say that more is on its way: the reader's `timeout_ms` begins anew.
+int32_t pion_ffmpeg_parts_give(int64_t h, const uint8_t *data, int64_t len);
+// out[2]: how many pieces and bytes the reader has not used up.
+int32_t pion_ffmpeg_parts_waiting(int64_t h, int64_t *out);
+// Behind the last piece the reader finds the end, or PION_FFMPEG_E_FEED_FAILED. Idempotent; the first one stays.
+int32_t pion_ffmpeg_parts_end(int64_t h);
+int32_t pion_ffmpeg_parts_fail(int64_t h);
+int32_t pion_ffmpeg_parts_close(int64_t h);
+// As `reader_open_feed`. `reader_seek` cannot go back here: it leaves out what ends before that time.
+int64_t pion_ffmpeg_reader_open_parts(int64_t parts, const int64_t *cfg);
+// What the input's own clock says where the reader's times are 0.
+int32_t pion_ffmpeg_reader_clock(int64_t h, int64_t *start_us);
 int32_t pion_ffmpeg_reader_close(int64_t h);
 
 // info[4]: duration (us) or UNKNOWN, bit rate (0 = unknown), selected video stream or -1, selected

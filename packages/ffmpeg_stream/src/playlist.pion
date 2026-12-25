@@ -1,0 +1,422 @@
+///| What a playlist says, as values that may go from one thread to another.
+
+import "crypto"
+import "hls"
+import "url"
+
+/// Something to fetch: an address, and the offset and the length of the part of it that is meant.
+#derive(Eq)
+val struct Place {
+  url : String
+  range : Option[(Int64, Int64)]
+}
+
+/// AES-128: where the key is, and the first block to decrypt with.
+#derive(Eq)
+val struct Lock {
+  key : Place
+  iv : ImmBytes
+}
+
+/// What decoders need before the first segment (`EXT-X-MAP`).
+#derive(Eq)
+val struct Init {
+  place : Place
+  lock : Option[Lock]
+}
+
+#derive(Eq)
+val struct Segment {
+  place : Place
+  /// Segments with the same number share one clock and one format.
+  stretch : Int64
+  start_us : Int64
+  duration_us : Int64
+  lock : Option[Lock]
+  init : Option[Init]
+  /// The server says that it has none (`EXT-X-GAP`).
+  gap : Bool
+  quality : Int
+  /// Whether its sound is to be played. Not when that comes in segments of its own.
+  sound : Bool
+}
+
+fn Segment::end_us(self : Segment) -> Int64 {
+  self.start_us + self.duration_us
+}
+
+/// One way to watch the stream.
+pub val struct Quality {
+  /// What the connection has to carry at most, bits per second. 0 = the playlist does not say.
+  pub bandwidth : Int64
+  /// 0 = the playlist does not say.
+  pub width : Int
+  pub height : Int
+  /// Pictures per 1000 seconds, 0 = the playlist does not say.
+  pub frames_per_1000_s : Int64
+  /// As in the playlist: "avc1.64001f,mp4a.40.2".
+  pub codecs : String
+  priv url : String
+  priv group : String
+}
+
+/// One of several languages, or of several mixes.
+pub val struct Sound {
+  pub name : String
+  /// "en", "zh-Hans"; "" = the playlist does not say.
+  pub language : String
+  /// As in the playlist: "2", "6". "" = it does not say.
+  pub channels : String
+  /// The one to begin with.
+  pub is_default : Bool
+  priv group : String
+  /// None: it lies in the segments of the pictures.
+  priv url : Option[String]
+}
+
+/// The most time a playlist may add up to: beyond it sums of times could overflow.
+let MOST_US : Int64 = 1000000000000000L
+
+val struct Menu {
+  qualities : ImmArray[Quality]
+  sounds : ImmArray[Sound]
+  /// Names that the playlists it refers to may use (`EXT-X-DEFINE`).
+  names : ImmArray[(String, String)]
+}
+
+enum Parsed {
+  Menu(Menu)
+  Segments(ImmArray[Segment])
+}
+
+fn resolve(base : String, address : String) -> Result[String, StreamError] {
+  let whole = match url::Url::parse(base) {
+    Ok(b) => b.join(address)
+    Err(e) => Err(e)
+  }
+  match whole {
+    Ok(u) => {
+      u.set_fragment(None)
+      Ok(u.href())
+    }
+    Err(_) => Err(StreamError::BadPlaylist("an address that is none"))
+  }
+}
+
+fn place_of(base : String, address : String, range : Option[hls::ByteRange]) -> Result[Place, StreamError] {
+  let part = match range {
+    Some(r) => {
+      let from = r.offset.unwrap_or(0L)
+      if from < 0L || r.length <= 0L || from > 4611686018427387904L || r.length > 4611686018427387904L {
+        return Err(StreamError::BadPlaylist("a byte range that is none"))
+      }
+      Some((from, r.length))
+    }
+    None => None
+  }
+  Ok(Place::{ url: resolve(base, address)?, range: part })
+}
+
+/// 16 bytes from "0x" and up to 32 digits.
+fn parse_iv(text : String) -> Option[ImmBytes] {
+  if text.length() < 3 || text.length() > 34 || !(text.starts_with("0x") || text.starts_with("0X")) {
+    return None
+  }
+  let out = Bytes::new(16)
+  let digits = text.length() - 2
+  for i in 0..<digits {
+    let c = text.code_unit_at(2 + i)
+    let v = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else {
+      return None
+    }
+    let place = 32 - digits + i
+    let old = out[place / 2].to_int()
+    out[place / 2] = (old * 16 + v).to_byte()
+  }
+  Some(out.to_imm())
+}
+
+/// Without an IV of its own a segment is decrypted with its number.
+fn iv_of_number(n : Int64) -> ImmBytes {
+  let out = Bytes::new(16)
+  for i in 0..<8 {
+    out[15 - i] = ((n >> (8 * i)) & 255L).to_int().to_byte()
+  }
+  out.to_imm()
+}
+
+/// The keys in force, one for each system that could decrypt the segments.
+fn put_key(active : Array[hls::EncryptionKey], k : hls::EncryptionKey) -> Unit {
+  if k.method is hls::KeyMethod::None {
+    active.clear()
+    return
+  }
+  let system = k.keyformat.unwrap_or("identity")
+  for i in 0..<active.length() {
+    if active[i].keyformat.unwrap_or("identity") == system {
+      active[i] = k
+      return
+    }
+  }
+  active.push(k)
+}
+
+fn lock_of(base : String, active : Array[hls::EncryptionKey], number : Option[Int64]) -> Result[
+  Option[Lock],
+  StreamError,
+] {
+  if active.is_empty() {
+    return Ok(None)
+  }
+  for k in active {
+    if !(k.method is hls::KeyMethod::Aes128) || k.keyformat.unwrap_or("identity") != "identity" {
+      continue
+    }
+    let address = match k.uri {
+      Some(a) => a
+      None => return Err(StreamError::BadPlaylist("a key without an address"))
+    }
+    let iv = match (k.iv, number) {
+      (Some(text), _) => parse_iv(text)
+      (None, Some(n)) => Some(iv_of_number(n))
+      (None, None) => None
+    }
+    return match iv {
+      Some(b) => Ok(Some(Lock::{ key: Place::{ url: resolve(base, address)?, range: None }, iv: b }))
+      None => Err(StreamError::BadPlaylist("a key without a proper IV"))
+    }
+  }
+  Err(StreamError::Unsupported("encrypted otherwise than with AES-128"))
+}
+
+fn segments_of(base : String, media : hls::MediaPlaylist) -> Result[ImmArray[Segment], StreamError] {
+  if !media.end_list {
+    return Err(StreamError::Unsupported("a live stream"))
+  }
+  if media.i_frames_only {
+    return Err(StreamError::Unsupported("a playlist of single pictures"))
+  }
+  if media.skip is Some(_) {
+    return Err(StreamError::Unsupported("a playlist that leaves out segments"))
+  }
+  let out : Array[Segment] = []
+  let active : Array[hls::EncryptionKey] = []
+  let mut init : Option[Init] = None
+  let mut stretch = media.discontinuity_sequence
+  let mut at = 0L
+  let mut last : Option[hls::ByteRange] = None
+  for i, s in media.segments {
+    if s.discontinuity {
+      stretch = stretch + 1L
+    }
+    for n, k in s.keys {
+      if n == s.keys_before_map {
+        init = init_of(base, s.map, active, init)?
+      }
+      put_key(active, k)
+    }
+    if s.keys_before_map >= s.keys.length() {
+      init = init_of(base, s.map, active, init)?
+    }
+    last = s.byterange
+    if s.duration_us < 0L || s.duration_us > MOST_US - at {
+      return Err(StreamError::BadPlaylist("segments that last too long"))
+    }
+    out.push(
+      Segment::{
+        place: place_of(base, s.uri, last)?,
+        stretch,
+        start_us: at,
+        duration_us: s.duration_us,
+        lock: if s.gap { None } else { lock_of(base, active, Some(media.media_sequence + i.to_int64()))? },
+        init,
+        gap: s.gap,
+        quality: 0,
+        sound: true,
+      },
+    )
+    at = at + s.duration_us
+  }
+  Ok(out.to_imm())
+}
+
+fn init_of(
+  base : String,
+  map : Option[hls::MediaMap],
+  active : Array[hls::EncryptionKey],
+  before : Option[Init],
+) -> Result[Option[Init], StreamError] {
+  match map {
+    Some(m) => Ok(Some(Init::{ place: place_of(base, m.uri, m.byterange)?, lock: lock_of(base, active, None)? }))
+    None => Ok(before)
+  }
+}
+
+fn menu_of(
+  base : String,
+  master : hls::MasterPlaylist,
+  query : Array[(String, String)],
+) -> Result[Menu, StreamError] {
+  let qualities : Array[Quality] = []
+  for v in master.variants {
+    let (width, height) = match v.resolution {
+      Some(r) => (r.width.min(1000000L).to_int(), r.height.min(1000000L).to_int())
+      None => (0, 0)
+    }
+    qualities.push(
+      Quality::{
+        bandwidth: v.bandwidth,
+        width,
+        height,
+        frames_per_1000_s: v.frame_rate_mhz.unwrap_or(0L),
+        codecs: v.codecs.unwrap_or(""),
+        url: resolve(base, v.uri)?,
+        group: v.audio.unwrap_or(""),
+      },
+    )
+  }
+  if qualities.is_empty() {
+    return Err(StreamError::BadPlaylist("nothing to play"))
+  }
+  let sounds : Array[Sound] = []
+  for m in master.media {
+    if m.media_type is hls::MediaType::Audio {
+      sounds.push(
+        Sound::{
+          name: m.name,
+          language: m.language.unwrap_or(""),
+          channels: m.channels.unwrap_or(""),
+          is_default: m.is_default,
+          group: m.group_id,
+          url: match m.uri {
+            Some(u) => Some(resolve(base, u)?)
+            None => None
+          },
+        },
+      )
+    }
+  }
+  let names : Array[(String, String)] = []
+  for d in master.defines {
+    match d.kind {
+      Value(v) => names.push((d.name, v))
+      QueryParam => {
+        for q in query {
+          if q.0 == d.name {
+            names.push(q)
+            break
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  Ok(Menu::{ qualities: qualities.to_imm(), sounds: sounds.to_imm(), names: names.to_imm() })
+}
+
+/// `base` is where the playlist came from.
+fn parse_playlist(base : String, data : Bytes, names : ImmArray[(String, String)]) -> Result[Parsed, StreamError] {
+  let query = match url::Url::parse(base) {
+    Ok(u) => u.query_params().pairs()
+    Err(_) => []
+  }
+  let text = data.to_string()
+  if text.trim().starts_with("<") && (text.contains("<MPD") || text.contains("urn:mpeg:dash:schema:mpd")) {
+    return Err(StreamError::Unsupported("DASH"))
+  }
+  match hls::parse_playlist_with_context(text, hls::HlsLimits::default(), names.to_array(), query) {
+    Ok(Master(m)) => Ok(Parsed::Menu(menu_of(base, m, query)?))
+    Ok(Media(m)) => Ok(Parsed::Segments(segments_of(base, m)?))
+    Err(e) => Err(StreamError::BadPlaylist(hls::hls_error_to_string(e)))
+  }
+}
+
+/// `CODECS` that name no format of pictures.
+fn is_sound_only(codecs : String) -> Bool {
+  if codecs == "" {
+    return false
+  }
+  for c in codecs.split(",") {
+    let name = c.trim()
+    let mut sound = false
+    for known in ["mp4a", "ac-3", "ec-3", "ac-4", "fLaC", "flac", "Opus", "opus", "alac", "dts"] {
+      sound = sound || name.starts_with(known)
+    }
+    if !sound {
+      return false
+    }
+  }
+  true
+}
+
+fn decrypt(data : Bytes, key : ImmBytes, iv : ImmBytes) -> Result[Bytes, StreamError] {
+  match crypto::aes128_cbc_decrypt(key.to_bytes(), iv.to_bytes(), data) {
+    Ok(plain) => Ok(plain)
+    Err(_) => Err(StreamError::Decrypt)
+  }
+}
+
+/// What a segment is made of, by its first bytes, and without the tags in front of plain sound: the format as
+/// `ffmpeg::Parts` calls it, where the sound begins, and the time that the tag gives it.
+val struct Sniffed {
+  format : String
+  from : Int
+  clock_us : Option[Int64]
+}
+
+fn sniff(data : Bytes) -> Option[Sniffed] {
+  let n = data.length()
+  let at = fn(i : Int) -> Int { if i < n { data[i].to_int() } else { -1 } }
+  let same = fn(from : Int, text : String) -> Bool {
+    for i in 0..<text.length() {
+      if at(from + i) != text.code_unit_at(i) {
+        return false
+      }
+    }
+    true
+  }
+  if at(0) == 71 && (n < 189 || at(188) == 71) {
+    return Some(Sniffed::{ format: "mpegts", from: 0, clock_us: None })
+  }
+  for name in ["ftyp", "styp", "moof", "moov", "sidx", "emsg", "prft", "free"] {
+    if same(4, name) {
+      return Some(Sniffed::{ format: "mov", from: 0, clock_us: None })
+    }
+  }
+  let mut from = 0
+  let mut clock : Option[Int64] = None
+  while same(from, "ID3") && from + 10 <= n {
+    let size = (at(from + 6) & 127) << 21 | (at(from + 7) & 127) << 14 | (at(from + 8) & 127) << 7 | at(from + 9) & 127
+    let end = from.to_int64() + 10L + size.to_int64()
+    if end > n.to_int64() {
+      return None
+    }
+    let owner = "com.apple.streaming.transportStreamTimestamp"
+    for i in from + 10..<end.to_int() - owner.length() - 8 {
+      if at(i) == 99 && same(i, owner) {
+        let mut ticks = 0L
+        for k in 0..<8 {
+          ticks = ticks << 8 | at(i + owner.length() + 1 + k).to_int64()
+        }
+        clock = Some((ticks & 8589934591L) * 100L / 9L)
+        break
+      }
+    }
+    from = end.to_int()
+  }
+  if from + 1 < n && at(from) == 255 && (at(from + 1) & 224) == 224 {
+    let format = if (at(from + 1) & 6) == 0 {
+      "aac"
+    } else {
+      "mp3"
+    }
+    return Some(Sniffed::{ format, from, clock_us: clock })
+  }
+  None
+}

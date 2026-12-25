@@ -11,7 +11,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
 
 - **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
-  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken)
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`NO_DEVICES`](#no_devices), [`DEVICE_MODE`](#device_mode), [`DEVICE_SILENT`](#device_silent), [`DEVICE_GONE`](#device_gone), [`NO_ACCESS`](#no_access), [`NO_CAPTURE`](#no_capture), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken), [`DISPOSITION_NAME`](#disposition_name), [`DISPOSITION_STREAM`](#disposition_stream), [`DISPOSITION_FORMAT`](#disposition_format), [`ATTACHMENT_REFUSED`](#attachment_refused), [`ATTACHMENT_LIMIT`](#attachment_limit)
 
 - **[The FFmpeg build](#the-ffmpeg-build)**
   - Types: [`LogLevel`](#loglevel)
@@ -59,6 +59,11 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Types: [`Outlet`](#outlet), [`PieceKind`](#piecekind), [`OutletPiece`](#outletpiece), [`Taken`](#taken), [`OutletWaiting`](#outletwaiting)
   - `Outlet`: [`new`](#outletnew), [`next`](#outletnext), [`waiting`](#outletwaiting-1), [`close`](#outletclose)
   - `Writer`: [`open_outlet`](#writeropen_outlet)
+
+- **[Marks, attachments and timecode](#marks-attachments-and-timecode)**
+  - Types: [`Attachment`](#attachment), [`AttachmentInfo`](#attachmentinfo)
+  - Functions: [`attachment`](#attachment-1), [`attachments`](#attachments), [`read_attachment`](#read_attachment)
+  - `Reader`: [`attachments`](#readerattachments), [`read_attachment`](#readerread_attachment)
 
 ## What the errors mean
 
@@ -508,6 +513,46 @@ pub let OUTLET_BROKEN : Int = -10093
 
 To whoever takes: the writer failed, or was closed before `finish`. There is no more.
 
+### `DISPOSITION_NAME`
+
+```pion
+pub let DISPOSITION_NAME : Int = -10085
+```
+
+`FfmpegError::Other` with this code: FFmpeg has no disposition of that name, or it is one that cannot be given (`attached_pic`: use `Metadata.cover`). After this one and the next four, `message()` names the disposition, stream or attachment, as long as the same thread had no newer such error.
+
+### `DISPOSITION_STREAM`
+
+```pion
+pub let DISPOSITION_STREAM : Int = -10086
+```
+
+The new file has no stream like the one that the dispositions are for.
+
+### `DISPOSITION_FORMAT`
+
+```pion
+pub let DISPOSITION_FORMAT : Int = -10087
+```
+
+The container does not keep that disposition for such a stream, or not beside another one that it has. FFmpeg's command leaves it out without a word.
+
+### `ATTACHMENT_REFUSED`
+
+```pion
+pub let ATTACHMENT_REFUSED : Int = -10088
+```
+
+An attachment without a name, without data, or whose type its name does not tell; or the container holds none.
+
+### `ATTACHMENT_LIMIT`
+
+```pion
+pub let ATTACHMENT_LIMIT : Int = -10089
+```
+
+More than 256 MiB or 1000 attachments for one file, those of the inputs included; or, for `read_attachment`, one larger than `max_bytes`.
+
 ## The FFmpeg build
 
 ### `version`
@@ -776,6 +821,8 @@ pub val struct StreamInfo {
   /// A cover picture, not a video. It is never decoded by `read_frame`.
   pub attached_picture : Bool
   pub is_default : Bool
+  /// How the file marks it, by FFmpeg's names: `default`, `forced`, `hearing_impaired`, `original`, `dub`, `comment`, ...
+  pub dispositions : ImmArray[String]
   /// What the file says of the stream, as `(name, value)`: `language` (`eng`), `title` and others. `tag` looks one up.
   pub tags : ImmArray[(String, String)]
 }
@@ -1528,6 +1575,10 @@ pub struct WriterConfig {
   pub threads : Int
   /// What the file says of itself.
   pub metadata : Metadata
+  /// How streams are marked, as for `Remuxer::create`: `[("a:1", "comment"), ("s", "+forced")]`.
+  pub dispositions : Array[(String, String)]
+  /// Files to put in, fonts for its subtitles as a rule. Matroska alone holds them (`ATTACHMENT_REFUSED`).
+  pub attachments : Array[Attachment]
 }
 ```
 
@@ -2011,6 +2062,8 @@ pub fn Remuxer::create(
   metadata : Option[Metadata] = None,
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
+  dispositions : Array[(String, String)] = [],
+  attachments : Array[Attachment] = [],
 ) -> Result[Remuxer, FfmpegError]
 ```
 
@@ -2023,6 +2076,10 @@ The new file takes over tags, chapters and covers from its clips, of the tags an
 `tracks` go in beside the streams of the clips, behind them in the new file: other music (`streams=Streams::Video` leaves out the clips' own sound), another language, subtitles. They run through all clips, end with the last one and never make the file longer. One of which nothing lies in the file is `COPY_EMPTY`. Nothing is encoded, so the container has to take them as they are (`COPY_CONTAINER`).
 
 `bsf` names bitstream filters as FFmpeg's `-bsf` does, for each which streams of the new file and their filters: `[("v", "h264_metadata=colour_primaries=9,filter_units=remove_types=6")]`. Streams are `""` (all), `v`, `a`, `s`, one of a kind (`a:1`) or a number (`2`), covers never; the last one that fits a stream counts, and one that fits none is `BSF_STREAM`. The README lists the filters.
+
+`dispositions` marks streams of the new file as FFmpeg's `-disposition` does: `[("a", "0"), ("s:0", "default+forced")]`. Streams are named as for `bsf`. `+x` adds to what the stream has from its input, `-x` takes away, `0` is none. Without a rule a stream keeps those that the container has a place for; one asked for that it does not keep is `DISPOSITION_FORMAT`.
+
+The files inside Matroska clips and tracks go along into a Matroska file with `Streams::All`, the same one (name and bytes) once; `attachments` go in behind them, which other containers refuse (`ATTACHMENT_REFUSED`). A timecode of the first clip is moved on to where the new file begins.
 
 The data goes to a temporary file beside `path`, which takes its place only once complete: until then, and after a failure or an early `close`, whatever was at `path` is untouched.
 
@@ -2070,6 +2127,8 @@ pub fn remux(
   metadata : Option[Metadata] = None,
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
+  dispositions : Array[(String, String)] = [],
+  attachments : Array[Attachment] = [],
 ) -> Result[Array[Int64], FfmpegError]
 ```
 
@@ -2375,3 +2434,74 @@ pub fn Writer::open_outlet(outlet : Outlet, config : WriterConfig) -> Result[Wri
 `open` into an outlet, which takes one writer ever. `WriterConfig.format` has to be "mpegts", "flv", "mp4", "mov", "matroska" or "webm" (`BadArg` otherwise). MP4 and MOV come in fragments, as pages play them: a new one begins at each keyframe, or each second where there are no pictures, so a piece comes only as often as that; `movflags`, `frag_duration` and `frag_size` among the options cut elsewhere. Refused is what goes back in the file: `index_first`, `global_sidx`, `hybrid_fragmented`, `add_keyframe_index`, `cues_to_front`, `reserve_index_space`.
 
 `finish` tells that everything is in the outlet, not that it was taken. `close` before `finish` ends the outlet with `OUTLET_BROKEN`, so that nobody takes half a film for a whole one.
+
+## Marks, attachments and timecode
+
+### `Attachment`
+
+```pion
+pub struct Attachment {
+  pub name : String
+  /// Empty: told by the name of a font.
+  pub mime : String
+  pub data : Bytes
+}
+```
+
+A file to put into another one. Make one with `attachment`.
+
+### `attachment`
+
+```pion
+pub fn attachment(name : String, data : Bytes, mime : String = "") -> Attachment
+```
+
+A font for subtitles, as a rule. `mime` may be left out where `name` ends with `.ttf`, `.ttc`, `.otf` or `.otc`.
+
+### `AttachmentInfo`
+
+```pion
+pub val struct AttachmentInfo {
+  /// `StreamInfo.index`: for `read_attachment` and `Streams::Only`.
+  pub index : Int
+  /// As the file says it, which may be anything: `../../x`, the name of a device, that of another attachment. Never
+  /// write to a path made of it.
+  pub name : String
+  pub mime : String
+  pub bytes : Int64
+}
+```
+
+A file inside a Matroska file.
+
+### `Reader::attachments`
+
+```pion
+pub fn Reader::attachments(self : Reader) -> Result[Array[AttachmentInfo], FfmpegError]
+```
+
+The files inside the input, in their order.
+
+### `Reader::read_attachment`
+
+```pion
+pub fn Reader::read_attachment(self : Reader, index : Int, max_bytes : Int64 = 67108864L) -> Result[Bytes, FfmpegError]
+```
+
+The bytes of the attachment with that `index`; `NoStream` when there is none, `ATTACHMENT_LIMIT` when it is larger than `max_bytes`.
+
+### `attachments`
+
+```pion
+pub fn attachments(source : Source) -> Result[Array[AttachmentInfo], FfmpegError]
+```
+
+`Reader::attachments` of a file or bytes.
+
+### `read_attachment`
+
+```pion
+pub fn read_attachment(source : Source, index : Int, max_bytes : Int64 = 67108864L) -> Result[Bytes, FfmpegError]
+```
+
+`Reader::read_attachment` of a file or bytes.

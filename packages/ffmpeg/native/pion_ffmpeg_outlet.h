@@ -427,9 +427,7 @@ static void outlet_give_up(outlet_t *o) {
     outlet_drop(o);
 }
 
-int64_t pion_ffmpeg_writer_open_outlet(int64_t outlet, const char *names, int64_t names_len, const int64_t *cfg,
-                                       const char *text, int64_t text_len, const int64_t *cells, const uint8_t *cover,
-                                       int64_t cover_len) {
+static int64_t outlet_open(int64_t outlet, const char *names, int64_t names_len, const int64_t *cfg, const about_t *about) {
     outlet_t *o = NULL;
     int32_t st = outlet_take(outlet, &o);
     if (st != 0) {
@@ -441,19 +439,34 @@ int64_t pion_ffmpeg_writer_open_outlet(int64_t outlet, const char *names, int64_
         return PION_FFMPEG_E_NOMEM;
     }
     w->outlet = o;
-    about_t about = {text, text_len, cells, cover, cover_len};
-    st = check_writer(NULL, 0, names, names_len, cfg, &about);
+    st = check_writer(NULL, 0, names, names_len, cfg, about);
     if (st == 0 && cfg[PION_FFMPEG_WCFG_PASS] == 1) {
         st = PION_FFMPEG_E_BAD_ARG; // it has no output
     }
     if (st == 0) {
-        st = writer_start(w, NULL, names, cfg, &about);
+        st = writer_start(w, NULL, names, cfg, about);
     }
     int64_t h = st == 0 ? publish(w, PION_FFMPEG_SLOT_WRITER) : st;
     if (h <= 0) {
         writer_free(w);
     }
     return h;
+}
+
+int64_t pion_ffmpeg_writer_open_outlet_with(void *extras, int64_t outlet, const char *names, int64_t names_len, const int64_t *cfg,
+                                            const char *text, int64_t text_len, const int64_t *cells, const uint8_t *cover,
+                                            int64_t cover_len) {
+    extras_t *x = extras;
+    about_t about = {text, text_len, cells, cover, cover_len, x};
+    int64_t h = outlet_open(outlet, names, names_len, cfg, &about);
+    extras_free(&x);
+    return h;
+}
+
+int64_t pion_ffmpeg_writer_open_outlet(int64_t outlet, const char *names, int64_t names_len, const int64_t *cfg,
+                                       const char *text, int64_t text_len, const int64_t *cells, const uint8_t *cover,
+                                       int64_t cover_len) {
+    return pion_ffmpeg_writer_open_outlet_with(NULL, outlet, names, names_len, cfg, text, text_len, cells, cover, cover_len);
 }
 
 #endif

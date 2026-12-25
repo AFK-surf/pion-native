@@ -4,7 +4,8 @@ extern "C" fn pion_ffmpeg_outlet_new(max_bytes : Int64, timeout_ms : Int) -> Int
 extern "C" fn pion_ffmpeg_outlet_next(h : Int64, timeout_ms : Int64, out : Ptr, kind : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_outlet_waiting(h : Int64, out : Ptr) -> Int
 extern "C" fn pion_ffmpeg_outlet_close(h : Int64) -> Int
-extern "C" fn pion_ffmpeg_writer_open_outlet(
+extern "C" fn pion_ffmpeg_writer_open_outlet_with(
+  extras : Ptr,
   outlet : Int64,
   names : Ptr,
   names_len : Int64,
@@ -136,7 +137,8 @@ pub fn Writer::open_outlet(outlet : Outlet, config : WriterConfig) -> Result[Wri
   if opened.is_err() {
     // What is refused before the bridge is asked would leave whoever takes waiting for ever. This is refused too, for want
     // of a configuration, and ends the outlet as every refusal does, unless it is another writer's.
-    let _ = unsafe { pion_ffmpeg_writer_open_outlet(
+    let _ = unsafe { pion_ffmpeg_writer_open_outlet_with(
+      ptr_null(),
       outlet.handle,
       ptr_null(),
       0L,

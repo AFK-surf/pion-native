@@ -41,6 +41,8 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Read pictures or samples without a header (YUV, PCM), or wrap them in a container as they are | [`raw_video`, `raw_audio`](#saying-what-an-input-is-input-raw_video-raw_audio) as `input` of `ReadOptions`, or of a `Clip` or `Track` |
 | Make a film of numbered pictures | `Reader` with `input("image2", ..)`, then `Writer` |
 | Correct what a stream says of its colours, pixel shape and so on, without encoding | [`bsf` of `remux`](#changing-packets-while-copying-bsf) |
+| Say which sound or subtitles are the default, forced, a commentary and so on | [`dispositions`](#marks-attachments-and-timecode-dispositions-attachments) of `remux` and `WriterConfig` |
+| Put fonts for subtitles into a Matroska file, or take them out | [`attachments`](#marks-attachments-and-timecode-dispositions-attachments) of `remux` and `WriterConfig`; `read_attachment` |
 | Read from memory, write into memory | `Reader::open_bytes`; `Writer::open_memory` |
 | Have the output while it is still being encoded, to send it straight to a web page, for one | [`Writer::open_outlet`](#output-while-it-is-made-outlet-writeropen_outlet) |
 | Read a network camera or a live stream, send a live broadcast | `Reader::open_url`, `Writer::open_url` |
@@ -55,6 +57,7 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 - Closed captions, which lie within the data of the pictures (in work)
 - Information on each packet and each frame (in work)
 - Pictures that stay in the graphics card's memory from decoding through scaling to encoding
+- Tracks of other data: positions and sensors of cameras (`gpmd` of GoPro), KLV. They are neither read nor copied
 
 ## Start
 
@@ -481,7 +484,7 @@ for m in burnt.missing_text()? {
 - **Sound and subtitles of other files** (`tracks`): lie beside all the clips, behind their streams in the new file, from `offset_us` on, and end where the last clip does. With a negative `offset_us`, subtitles are read from the beginning of their file, since one that began long before may still be on. Players start with the clips' own sound where there is any: `streams=Streams::Video` leaves it out. Nothing repeats, fades or is mixed: encode the sound for that, as shown above.
 - **Times**: start at 0 in every container that allows it, whatever the input's clock (also an MPEG-TS clock that starts again after 26.5 hours). Where clips meet, the next one starts with the end of the picture, and the sound goes on without a gap; it moves against the picture by less than half a packet (11 ms for AAC), and not more with every clip. An input whose decode times jump back by more than a second within a clip, or whose times would make a file of more than 35 years, is refused as `InvalidData`. **A clock that was set back is not always found by that**: the usual step from one picture to the next hides as much of the jump, and Matroska stores no decode times, so they are worked out from the times shown. With pictures seconds apart (slides, time lapse, some surveillance cameras) the copy can succeed and pictures lie over each other: by 9.2 s in an MPEG-TS file with pictures 1 to 12 s apart whose clock went back 11 s, by 3.1 s in a Matroska file with a picture every 3 s and 6.1 s back. A gap in the sound stays where it is; only for codecs in MP4 or MOV whose packets do not say how long they are (QCELP, EVRC, DTS without a plain core), a clip that starts inside one can get its sound seconds late.
 - **Kept**: rotation, colour tags, HDR metadata, pixel shape, languages and other stream tags, title and other tags the output container knows, and chapters, cut and moved with the clips. Covers in MP4, M4A, MP3, FLAC and Matroska. With `metadata`, what is given there takes the place of the clips' own tags, chapters and covers. Subtitles where the container takes their format (no conversion; MPEG-TS takes DVB subtitles and teletext); one that is on when its clip ends ends with it, and none moves the next clip. Where another clip follows, they end with the picture and sound that are copied, also when those are over before the end asked for. That is read from the packets around that end when the next clip is added; where they do not tell (a live recording that states no length), from the whole clip once more. PGS subtitles (Blu-ray) are the exception: an empty one behind each takes it off the screen, and when a clip ends between the two, the subtitle stays until the next one comes, also over the next clip.
-- **Lost**: covers in other containers, timecode and other data tracks, attached fonts, tags the output container has no place for (QuickTime's own keys, `com.apple.*`), tags and covers of all clips but the first. `metadata=Some(..)` leaves nothing of what the file said of itself, but the streams keep their tags. Chapters of the clips behind one whose length its file does not tell for certain (a live recording in Matroska, some MPEG-TS): where they belong is not known when they are written. Matroska rounds times to milliseconds. FFmpeg 5.1 writes no rotation into Matroska (6.1 does).
+- **Lost**: covers in other containers, tracks of other data (the timecode stays, [see below](#marks-attachments-and-timecode-dispositions-attachments)), attached files outside Matroska, tags the output container has no place for (QuickTime's own keys, `com.apple.*`), tags and covers of all clips but the first. `metadata=Some(..)` leaves nothing of what the file said of itself, but the streams keep their tags. Chapters of the clips behind one whose length its file does not tell for certain (a live recording in Matroska, some MPEG-TS): where they belong is not known when they are written. Matroska rounds times to milliseconds. FFmpeg 5.1 writes no rotation into Matroska (6.1 does).
 - **Hidden beginnings**: pictures that an MP4 edit list hides stay hidden when the output is MP4 or MOV and they come first. Elsewhere they are shown, and `starts` is below 0 for such a clip. That is so for a film of several edits too: what lies between them is copied and shown, since only the beginning can be hidden. Decode and encode such a film to have exactly what players show.
 - **Refused**: raw H.264 and AVI with B-frames, whose packets have no times (`COPY_NO_TIMES`); part of a FLAC stream in a `.flac` file, whose frames are numbered (`COPY_CONTAINER`: use `.mka` or `.mp4`); a file whose streams lie so far apart that more than 64 MiB would have to wait in memory for the end of the picture (`Limit`; the file itself may be fine).
 - **Index of an MP4**: at the end, as FFmpeg does by default, so a web page has to ask for the end of the file before it can play. `index_first` puts it at the beginning: the file is then written twice, the second time in the last `step`, which can take as long as copying it (a `close` stops that too). MP4 and MOV only (`COPY_MP4_ONLY`).
@@ -530,6 +533,50 @@ Compared with the `ffmpeg` command (7.1.6, both with the same libraries): 31 com
 | `mov2textsub`, `text2movsub` | Take any stream and leave the codec's name as it was: the file says MP4 subtitles and holds plain text | Take subtitles of that format only, and the file says what it holds |
 
 MPEG-TS packs sound another way than the command does by default, with or without filters: one packet of sound in each PES packet, as with its `-muxdelay 0`. The sound is the same.
+
+### Marks, attachments and timecode (`dispositions`, `attachments`)
+
+```pion
+// The second sound is a commentary, the first subtitles are on by themselves, the fonts they need go in
+let font = ffmpeg::attachment("Noto Sans.ttf", bytes) // its MIME type is told by the name; otherwise mime="..."
+ffmpeg::remux("film.mkv", [ffmpeg::clip("in.mkv")], dispositions=[("a:1", "comment"), ("s", "0"), ("s:0", "default+forced")], attachments=[font])?
+
+// What a file has
+for s in ffmpeg::probe("film.mkv")?.streams {
+  io_println(world, "\{s.index}: \{s.dispositions.to_array().join(", ")}")
+}
+for a in ffmpeg::attachments(ffmpeg::Source::File("film.mkv"))? {
+  let data = ffmpeg::read_attachment(ffmpeg::Source::File("film.mkv"), a.index)? // never write to a path made of a.name
+}
+```
+
+**Dispositions** are FFmpeg's word for how a file marks a stream, and are written as for its option `-disposition`: names joined by `+`; `+dub` adds one to those of the input and `-dub` takes it away; `0` is none. Which streams is said as for `bsf`, by their place in the new file (`v`, `a:1`, `s`, `2`, or `""` for all); the last rule that fits counts. Without a rule a stream keeps its own, as far as the container has a place for them. Asked for by name, one that the container does not keep is `DISPOSITION_FORMAT`, where the `ffmpeg` command drops it without a word:
+
+| Container | Keeps |
+| --- | --- |
+| Matroska | `default`, `forced`, `dub`, `original`, `comment`, `hearing_impaired`, `visual_impaired`; for subtitles `descriptions` too |
+| WebM | `default`, `forced`; for subtitles `captions`, `descriptions` and `metadata` too |
+| MP4 | `default`, `forced`, `dub`, `comment`, `hearing_impaired`, `visual_impaired`, `captions`, `descriptions` |
+| MOV, M4A, 3GP | `default` |
+| MPEG-TS | For sound: `hearing_impaired`, `visual_impaired`, `clean_effects` |
+| NUT | `default`, `dub`, `original`, `comment`, `lyrics`, `karaoke` |
+| All others | None |
+
+- MP4 and MOV always have a default: where no stream of a kind is marked, FFmpeg marks the first. In MP4 `hearing_impaired` and `captions` are one mark, as are `visual_impaired` and `descriptions`, so both come back. FFmpeg 5.1 writes `descriptions` for WebVTT in Matroska, but does not read it there, so a copy made with 5.1 loses it.
+- Only one of these at a time, and asking for a second is `DISPOSITION_FORMAT`: `dub` and `original` in Matroska (FFmpeg writes neither when a stream has both); the three of MPEG-TS; `captions`, `descriptions` and `metadata` in WebM.
+- `attached_pic`, `timed_thumbnails` and `still_image` say what a stream is and cannot be given (`DISPOSITION_NAME`). A cover goes in with `Metadata.cover`.
+- `tee`, `hls` and `segment` keep none by this table, whatever their pieces are: rules that take away work, others are `DISPOSITION_FORMAT`.
+
+**Attachments** are files inside a Matroska file, fonts as a rule; other containers hold none (`ATTACHMENT_REFUSED`).
+
+- From Matroska into Matroska they go along, those of every clip and track, as long as `streams` is `Streams::All`. The same file, by name and every byte, goes in once; of two with the same name and other bytes both stay, one behind the other, and which one a player takes is its own affair. `Streams::Only` takes those of the first clip whose numbers it lists, `Video` and `Audio` none.
+- New ones go in behind those. `mime` may be left out where the name ends with `.ttf`, `.ttc`, `.otf` or `.otc`; with any other it is needed.
+- At most 256 MiB and 1000 of them in a file; beyond that nothing is written, and `ATTACHMENT_LIMIT` names the one that was too much.
+- **The name comes from the file and may be anything**, `../../.bashrc` too: never write to a path made of it. `read_attachment` gives at most `max_bytes`, 64 MiB unless said otherwise. Pictures come back as covers, not as attachments: that is how FFmpeg reads them.
+
+**Timecode**: a clip that begins later than its file gets the timecode of the picture that the new file begins with. That is the keyframe the clip really starts at, or with `hide_before_start` the moment asked for. It stays what it was in the file: a track of its own in MOV and MP4, a tag in Matroska. Numbers left out at 29.97 and 59.94 pictures a second (drop frame, `;` before the last two digits) are counted as SMPTE does, and after 23:59:59 comes 00:00:00. Joined clips have that of the first. In Matroska it goes with the other tags where `metadata=Some(..)` takes their place. What is no timecode stays as it is, and so does the one that some MPEG-2 and H.264 have within their pictures.
+
+Compared with the `ffmpeg` command (7.1.6, the same libraries; 12 values of `-disposition` on sound and subtitles in five containers, attachments copied and added, timecode): 54 files say the same of every stream, with the same packets and attachments. Two were refused here, `original` in MP4 and `forced` in MOV, where the command leaves the mark out and says nothing. Cut at 1.5 s, a file with timecode 10:00:00:00 keeps that with the command, though its first picture is the one of 10:00:01:11; here it says 10:00:01:11.
 
 ### Saying what an input is (`input`, `raw_video`, `raw_audio`)
 
@@ -650,6 +697,7 @@ match outlet.next()? {
 - **Either side may leave** at any time: `Outlet::close` ends the wait of the writer, and that of a `next` on another thread (`Other(OUTLET_CLOSED)` for both; calls of `next` after it are `BadHandle`). `Writer::close` ends that of `next` as well (`Other(OUTLET_BROKEN)`). An outlet takes one writer, once.
 - In MP4 with AAC the first picture is shown some 20 ms longer, by which the sound begins earlier. `movflags=+delay_moov` avoids that, and the header then comes with the first fragment.
 - A cover goes into Matroska only: in fragments of MP4 FFmpeg would leave it out without a word, so it is `Other(COPY_CONTAINER)`. With subtitles all of it comes about a second later, and in MP4 with AC-3, E-AC-3 or TrueHD beside them nothing before the first cue.
+- Tags, `dispositions` and `attachments` go in as into a file; attachments are part of the `Header`, so everybody who comes gets them.
 - Only `Writer` can do this so far, `Remuxer` cannot. Not in the browser.
 
 ## Safety
@@ -692,6 +740,8 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.19.0 | Copying from Matroska into Matroska left the attached files (fonts) out | They go along with `Streams::All`, so the new file is larger by them, and has more streams | Nothing. Without them: `Streams::Only` with the streams wanted |
+| 0.19.0 | A clip that begins later than its file kept the timecode of the file's beginning | It has the timecode of its own first picture | Nothing, unless a program moved it on itself |
 | 0.16.0 | `Writer` marked H.265 in MP4 and MOV, and in the MP4 pieces of HLS, DASH and segments, as `hev1`, which iPhones and QuickTime refuse to play | It is `hvc1`, as from `Remuxer` before. Only an encoder that does not put its parameter sets in the header (VPS, SPS, PPS) still gives `hev1`. Parameter sets that change on the way in a copied stream (MPEG-TS) stay in its pictures, also under `hvc1` | Nothing. `ffmpeg -i old.mp4 -c copy -tag:v hvc1 new.mp4` mends files made before |
 | 0.15.0 | A `Writer` of `hls`, `dash`, `segment` or `image2` that could not write one of its pieces, on a full disk for one, often said nothing: `finish` succeeded and the piece was missing or cut | That error comes from the next `write_*` or from `finish` | Nothing, or the option `ignore_io_errors=1` of `hls` and `dash` to go on without the piece |
 | 0.15.0 | `network(options=..)` of `Reader::open_url` took options of the demuxer too (`probesize`, `analyzeduration`, `fflags`, `max_delay`), `enable_drefs`, `safe` and the like among them | `Other(INPUT_OPTION)`, or `Other(INPUT_REFUSED)` for those that no input may have, before anything is asked | Give the first to `ReadOptions.input`: `ffmpeg::input("", [("probesize", "100000")])` |

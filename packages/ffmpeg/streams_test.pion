@@ -1,0 +1,81 @@
+// Tests for `src/streams.pion`. What containers keep, joins and timecodes are checked in
+// `native/pion_ffmpeg_streams_test.h`; here that all of it reaches the bridge, and what comes back.
+
+fn marks(path : String, stream : Int) -> String {
+  ok_or_panic(probe(path), "probe " + path).streams[stream].dispositions.to_array().join("+")
+}
+
+test "dispositions" {
+  let dir = tmp_dir()
+  let from = dir + "/a.mp4"
+  let to = dir + "/a.mkv"
+  make_mp4(from)
+  expect(marks(from, 0) == "default", "as made: " + marks(from, 0))
+  ok_or_panic(remux(to, [clip(from)], dispositions=[("", "0"), ("a:0", "original+forced")]), "marked")
+  expect(marks(to, 1) == "original+forced", "the sound: " + marks(to, 1))
+  expect(!ok_or_panic(probe(to), "probe").streams[1].is_default, "no default")
+  ok_or_panic(remux(dir + "/b.mkv", [clip(to)], dispositions=[("1", "+comment-forced")]), "changed")
+  expect(marks(dir + "/b.mkv", 1) == "original+comment", "changed: " + marks(dir + "/b.mkv", 1))
+
+  expect_says(remux(to, [clip(from)], dispositions=[("a", "loud")]), DISPOSITION_NAME, ["loud"], "no such name")
+  expect_says(remux(to, [clip(from)], dispositions=[("v", "attached_pic")]), DISPOSITION_NAME, ["attached_pic", "cover"], "a cover")
+  expect_says(remux(to, [clip(from)], dispositions=[("s", "forced")]), DISPOSITION_STREAM, ["'s'"], "no subtitles")
+  expect_says(remux(dir + "/c.mp4", [clip(from)], dispositions=[("a", "original")]), DISPOSITION_FORMAT, ["mp4", "original"], "MP4")
+  expect_says(remux(dir + "/c.mkv", [clip(to)], dispositions=[("a", "+dub")]), DISPOSITION_FORMAT, ["dub", "original"], "both")
+  expect_err(remux(to, [clip(from)], dispositions=[("a\u{0}", "0")]), FfmpegError::BadArg, "a NUL")
+  expect(marks(to, 1) == "original+forced", "what was there stays")
+  clean(dir, ["a.mp4", "a.mkv", "b.mkv"])
+}
+
+test "attachments" {
+  let dir = tmp_dir()
+  let from = dir + "/a.mp4"
+  let to = dir + "/a.mkv"
+  make_mp4(from)
+  let font = "not really a font".to_bytes()
+  let files = [attachment("Some Font.ttf", font), attachment("notes.txt", "hello".to_bytes(), mime="text/plain")]
+  ok_or_panic(remux(to, [clip(from)], attachments=files), "attached")
+  ok_or_panic(remux(dir + "/b.mkv", [clip(to), clip(to)]), "joined")
+  for source in [Source::File(to), Source::Data(slurp(dir + "/b.mkv"))] {
+    let list = ok_or_panic(attachments(source), "attachments")
+    expect(list.length() == 2 && list[0].index == 2 && list[1].index == 3, "two, behind the streams")
+    expect(list[0].name == "Some Font.ttf" && list[0].mime == "application/x-truetype-font" && list[0].bytes == 17L, "the font")
+    expect(list[1].name == "notes.txt" && list[1].mime == "text/plain" && list[1].bytes == 5L, "the notes")
+    expect(ok_or_panic(read_attachment(source, 2), "read") == font, "its bytes")
+    expect(ok_or_panic(read_attachment(source, 3, max_bytes=5L), "read").to_string() == "hello", "just as many")
+    expect_says(read_attachment(source, 3, max_bytes=4L), ATTACHMENT_LIMIT, ["notes.txt"], "too large")
+    expect_err(read_attachment(source, 0), FfmpegError::NoStream, "a video")
+    expect_err(read_attachment(source, -1), FfmpegError::NoStream, "none")
+  }
+  expect(ok_or_panic(attachments(Source::File(from)), "attachments").is_empty(), "none in an MP4")
+  expect_says(remux(to, [clip(from)], attachments=[attachment("notes.txt", font)]), ATTACHMENT_REFUSED, ["notes.txt"], "what is it?")
+  expect_says(remux(to, [clip(from)], attachments=[attachment("a.ttf", Bytes::new(0))]), ATTACHMENT_REFUSED, ["a.ttf"], "empty")
+  expect_says(remux(dir + "/c.mp4", [clip(from)], attachments=files), ATTACHMENT_REFUSED, ["mp4", "Some Font.ttf"], "MP4")
+  clean(dir, ["a.mp4", "a.mkv", "b.mkv"])
+}
+
+test "a writer's dispositions and attachments" {
+  let dir = tmp_dir()
+  let path = dir + "/a.mkv"
+  let config = WriterConfig::{
+    ..writer_config(),
+    video: Some(VideoConfig::{ ..video_config(W, H, 25), encoder: "mpeg4" }),
+    audio: [audio_config(48000, 2), audio_config(48000, 2)],
+    dispositions: [("a:1", "comment")],
+    attachments: [attachment("a.otf", "font".to_bytes())],
+  }
+  let w = ok_or_panic(Writer::open(path, config), "open")
+  for i in 0..<5 {
+    ok_or_panic(w.write_video(grey(i)), "video")
+    ok_or_panic(w.write_audio(sound(i)), "sound")
+    ok_or_panic(w.write_audio(sound(i), track=1), "more sound")
+  }
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  expect(marks(path, 2) == "comment", "marked: " + marks(path, 2))
+  expect(ok_or_panic(attachments(Source::File(path)), "attachments")[0].name == "a.otf", "attached")
+  expect_says(Writer::open(path, WriterConfig::{ ..config, dispositions: [("a:2", "comment")] }), DISPOSITION_STREAM, ["a:2"], "no third")
+  expect_says(Writer::open_memory(WriterConfig::{ ..config, format: "mp4" }), ATTACHMENT_REFUSED, ["mp4"], "MP4")
+  expect(marks(path, 2) == "comment", "what was there stays")
+  clean(dir, ["a.mkv"])
+}

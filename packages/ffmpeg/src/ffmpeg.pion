@@ -68,21 +68,10 @@ extern "C" fn pion_ffmpeg_reader_chapters(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_cover(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_hardware(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_reader_seek(h : Int64, pos_us : Int64) -> Int
-extern "C" fn pion_ffmpeg_writer_open(
+extern "C" fn pion_ffmpeg_writer_open_with(
+  extras : Ptr,
   path : Ptr,
   path_len : Int64,
-  names : Ptr,
-  names_len : Int64,
-  cfg : Ptr,
-  text : Ptr,
-  text_len : Int64,
-  cells : Ptr,
-  cover : Ptr,
-  cover_len : Int64,
-) -> Int64
-extern "C" fn pion_ffmpeg_writer_open_url(
-  url : Ptr,
-  url_len : Int64,
   net : Ptr,
   net_len : Int64,
   timeout_ms : Int,
@@ -518,6 +507,8 @@ pub val struct StreamInfo {
   /// A cover picture, not a video. It is never decoded by `read_frame`.
   pub attached_picture : Bool
   pub is_default : Bool
+  /// How the file marks it, by FFmpeg's names: `default`, `forced`, `hearing_impaired`, `original`, `dub`, `comment`, ...
+  pub dispositions : ImmArray[String]
   /// What the file says of the stream, as `(name, value)`: `language` (`eng`), `title` and others. `tag` looks one up.
   pub tags : ImmArray[(String, String)]
 }
@@ -1213,6 +1204,7 @@ fn Reader::light(self : Reader, index : Int) -> Option[Light] {
 
 fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError] {
   let tags = self.tags(index)?
+  let dispositions = self.dispositions(index)?
   let light = self.light(index)
   let info = unsafe { ptr_alloc(120L + 2L * NAME_CAP) }
   let codec = unsafe { ptr_offset(info, 120L) }
@@ -1253,6 +1245,7 @@ fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError]
         channels: at(9),
         attached_picture: at(12) == 1,
         is_default: at(13) == 1,
+        dispositions,
         tags,
       },
     )
@@ -1604,11 +1597,26 @@ pub struct WriterConfig {
   pub threads : Int
   /// What the file says of itself.
   pub metadata : Metadata
+  /// How streams are marked, as for `Remuxer::create`: `[("a:1", "comment"), ("s", "+forced")]`.
+  pub dispositions : Array[(String, String)]
+  /// Files to put in, fonts for its subtitles as a rule. Matroska alone holds them (`ATTACHMENT_REFUSED`).
+  pub attachments : Array[Attachment]
 }
 
 /// Nothing to write yet: `WriterConfig::{ ..writer_config(), video: Some(..), audio: [..] }`.
 pub fn writer_config() -> WriterConfig {
-  WriterConfig::{ video: None, audio: [], subtitles: [], format: "", options: [], index_first: false, threads: 0, metadata: metadata() }
+  WriterConfig::{
+    video: None,
+    audio: [],
+    subtitles: [],
+    format: "",
+    options: [],
+    index_first: false,
+    threads: 0,
+    metadata: metadata(),
+    dispositions: [],
+    attachments: [],
+  }
 }
 
 // Appends the names and values; false when one has no name.
@@ -1791,26 +1799,13 @@ fn start_writer(
   let opened = with_metadata(
     config.metadata,
     fn(a : About) -> Int64 {
-      if network.is_some() {
-        return unsafe { pion_ffmpeg_writer_open_url(
-          str_data_ptr(path),
-          path.length().to_int64(),
-          bytes_data_ptr(net),
-          net.length().to_int64(),
-          timeout_ms,
-          cancel,
-          bytes_data_ptr(text),
-          text.length().to_int64(),
-          cfg,
-          a.text,
-          a.text_len,
-          a.cells,
-          a.cover,
-          a.cover_len,
-        ) }
+      let extras = match extras_of(config.dispositions, config.attachments) {
+        Ok(p) => p
+        Err(e) => return e.status().to_int64()
       }
       match outlet {
-        Some(o) => return unsafe { pion_ffmpeg_writer_open_outlet(
+        Some(o) => return unsafe { pion_ffmpeg_writer_open_outlet_with(
+          extras,
           o.handle,
           bytes_data_ptr(text),
           text.length().to_int64(),
@@ -1823,9 +1818,14 @@ fn start_writer(
         ) }
         None => ()
       }
-      unsafe { pion_ffmpeg_writer_open(
+      unsafe { pion_ffmpeg_writer_open_with(
+        extras,
         if file.is_none() { ptr_null() } else { str_data_ptr(path) },
         path.length().to_int64(),
+        if network.is_none() { ptr_null() } else { bytes_data_ptr(net) },
+        net.length().to_int64(),
+        timeout_ms,
+        cancel,
         bytes_data_ptr(text),
         text.length().to_int64(),
         cfg,
@@ -2547,6 +2547,15 @@ fn or_unknown(v : Option[Int64]) -> Int64 {
 /// of a kind (`a:1`) or a number (`2`), covers never; the last one that fits a stream counts, and one that fits none is
 /// `BSF_STREAM`. The README lists the filters.
 ///
+/// `dispositions` marks streams of the new file as FFmpeg's `-disposition` does: `[("a", "0"), ("s:0", "default+forced")]`.
+/// Streams are named as for `bsf`. `+x` adds to what the stream has from its input, `-x` takes away, `0` is none. Without a
+/// rule a stream keeps those that the container has a place for; one asked for that it does not keep is
+/// `DISPOSITION_FORMAT`.
+///
+/// The files inside Matroska clips and tracks go along into a Matroska file with `Streams::All`, the same one (name and
+/// bytes) once; `attachments` go in behind them, which other containers refuse (`ATTACHMENT_REFUSED`). A timecode of the
+/// first clip is moved on to where the new file begins.
+///
 /// The data goes to a temporary file beside `path`, which takes its place only once complete: until
 /// then, and after a failure or an early `close`, whatever was at `path` is untouched.
 pub fn Remuxer::create(
@@ -2558,6 +2567,8 @@ pub fn Remuxer::create(
   metadata : Option[Metadata] = None,
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
+  dispositions : Array[(String, String)] = [],
+  attachments : Array[Attachment] = [],
 ) -> Result[Remuxer, FfmpegError] {
   let (which, only) = match streams {
     All => (0, [])
@@ -2654,6 +2665,9 @@ pub fn Remuxer::create(
     }
   }
   if rc == 0 {
+    rc = give_extras(h, dispositions, attachments)
+  }
+  if rc == 0 {
     rc = unsafe { pion_ffmpeg_remux_start(h) }
   }
   if rc < 0 {
@@ -2724,8 +2738,21 @@ pub fn remux(
   metadata : Option[Metadata] = None,
   tracks : Array[Track] = [],
   bsf : Array[(String, String)] = [],
+  dispositions : Array[(String, String)] = [],
+  attachments : Array[Attachment] = [],
 ) -> Result[Array[Int64], FfmpegError] {
-  let m = Remuxer::create(path, clips, streams=streams, format=format, index_first=index_first, metadata=metadata, tracks=tracks, bsf=bsf)?
+  let m = Remuxer::create(
+    path,
+    clips,
+    streams=streams,
+    format=format,
+    index_first=index_first,
+    metadata=metadata,
+    tracks=tracks,
+    bsf=bsf,
+    dispositions=dispositions,
+    attachments=attachments,
+  )?
   let mut out : Result[Array[Int64], FfmpegError] = Ok(m.starts)
   let mut open = true
   while open {

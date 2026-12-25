@@ -41,6 +41,8 @@
 | 读没有文件头的裸数据（YUV、PCM），或者把它原样装进封装格式 | [`raw_video`、`raw_audio`](#说明输入是什么inputraw_videoraw_audio)，填进 `ReadOptions`、`Clip` 或 `Track` 的 `input` |
 | 把一串编了号的图片做成视频 | `Reader`，配 `input("image2", ..)`，再用 `Writer` |
 | 改正视频里写错的颜色、像素形状等标记，不重新编码 | [`remux` 的 `bsf`](#复制时改数据包bsf) |
+| 说明哪条声音或字幕是默认的、强制显示的、评论音轨等等 | `remux` 和 `WriterConfig` 的 [`dispositions`](#标记附件和时间码dispositionsattachments) |
+| 把字幕要用的字体放进 Matroska 文件，或者取出来 | `remux` 和 `WriterConfig` 的 [`attachments`](#标记附件和时间码dispositionsattachments)；`read_attachment` |
 | 从内存读，写进内存 | `Reader::open_bytes`；`Writer::open_memory` |
 | 一边编码一边拿到数据，例如直接送给网页 | [`Writer::open_outlet`](#一边编码一边拿到数据outletwriteropen_outlet) |
 | 读网络摄像头或直播流，把直播推出去 | `Reader::open_url`、`Writer::open_url` |
@@ -55,6 +57,7 @@
 - 读出藏在画面数据里的隐藏字幕（在做）
 - 逐个数据包、逐帧的信息（在做）
 - 画面全程留在显卡上：解码、缩放、编码之间不拷回内存
+- 其他数据轨：相机记录的位置和传感器数据（GoPro 的 `gpmd`）、KLV。现在既不能读，也不会复制
 
 ## 从这里开始
 
@@ -512,7 +515,7 @@ for m in burnt.missing_text()? {
 - **会保留的**：旋转、颜色标记、HDR 信息、像素形状、每条流的语言和其他标签；标题，以及输出格式认识的其他标签；章节会随片段一起剪切和移动。MP4、M4A、MP3、FLAC 和 Matroska 里的封面也保留。给了 `metadata` 时，就用它代替片段自己的标签、章节和封面。
   - 封装格式能直接放下的字幕会保留（不做转换；MPEG-TS 能放 DVB 字幕和图文电视）。片段结束时还在显示的字幕，随片段一起结束，不会推迟下一个片段。后面还有片段时，字幕在实际复制的画面和声音结束时结束，即使它们比你要的结尾更早结束。这个位置在加入下一个片段时，从结尾附近的数据包里读出；读不出来（例如没写总长度的直播录像），就把整个片段再读一遍。
   - PGS 字幕（蓝光）是例外：每条后面跟着一条空的，用来把它从屏幕上去掉。如果片段正好在两者之间结束，这条字幕会一直显示到下一条出现，也就是会盖在下一个片段上。
-- **会丢失的**：其他封装格式里的封面、时间码和其他数据轨、附带的字体、输出格式没有地方放的标签（QuickTime 自己的那些，`com.apple.*`），以及除第一个以外所有片段的标签和封面。写了 `metadata=Some(..)`，文件原来关于自己的说明就一点都不留，但每条流保留自己的标签。如果某个片段的文件没有确切写明总长度（Matroska 里的直播录像、某些 MPEG-TS），它后面那些片段的章节也会丢：写的时候还不知道该放在哪里。Matroska 的时间会四舍五入到毫秒。FFmpeg 5.1 不会把旋转写进 Matroska（6.1 会）。
+- **会丢失的**：其他封装格式里的封面、其他数据轨（时间码会保留，[见下文](#标记附件和时间码dispositionsattachments)）、Matroska 以外的附件、输出格式没有地方放的标签（QuickTime 自己的那些，`com.apple.*`），以及除第一个以外所有片段的标签和封面。写了 `metadata=Some(..)`，文件原来关于自己的说明就一点都不留，但每条流保留自己的标签。如果某个片段的文件没有确切写明总长度（Matroska 里的直播录像、某些 MPEG-TS），它后面那些片段的章节也会丢：写的时候还不知道该放在哪里。Matroska 的时间会四舍五入到毫秒。FFmpeg 5.1 不会把旋转写进 Matroska（6.1 会）。
 - **原来就藏着的开头**：MP4 编辑列表藏起来的画面，如果输出是 MP4 或 MOV，而且它们排在最前面，就继续藏着。其他情况下会显示出来，这种片段的 `starts` 小于 0。有多段编辑的影片也是这样：各段之间的内容会被复制，也会显示出来，因为只有开头能藏。想得到和播放器里完全一样的内容，就解码后重新编码。
 - **会拒绝的**：带 B 帧的裸 H.264 和 AVI，它们的数据包没有时间（`COPY_NO_TIMES`）；把 FLAC 流的一部分写成 `.flac` 文件，因为它的帧带编号（`COPY_CONTAINER`：改用 `.mka` 或 `.mp4`）；各条流在文件里离得太远，要在内存里等超过 64 MiB 才能等到对应画面的文件（`Limit`；文件本身可能没有问题）。
 - **MP4 的索引**：默认放在末尾，和 FFmpeg 一样，所以网页要先去取文件末尾才能播放。`index_first` 把它放到开头：为此文件会写两遍，第二遍在最后一次 `step` 里进行，可能和复制整个文件一样久（这时调用 `close` 也能停下）。只有 MP4 和 MOV 可以（否则 `COPY_MP4_ONLY`）。
@@ -563,6 +566,52 @@ ffmpeg::remux("out.ts", [ffmpeg::clip("in.mp4")])? // what a container needs hap
 | `mov2textsub`、`text2movsub` | 什么流都收，编码名字也不改：文件说自己是 MP4 字幕，里面却是纯文字 | 只收对应格式的字幕，文件里写的和实际内容一致 |
 
 MPEG-TS 装声音的方式和命令行的默认方式不同，用不用滤镜都一样：每个 PES 包（MPEG-TS 里的一层包装）只放一个声音数据包，相当于命令行加 `-muxdelay 0`。声音本身相同。
+
+### 标记、附件和时间码（`dispositions`、`attachments`）
+
+下面依次是：把第二条声音标成评论音轨，让第一条字幕自动显示，并放进字幕要用的字体；看一个文件有哪些标记；取出它的附件。
+
+```pion
+// The second sound is a commentary, the first subtitles are on by themselves, the fonts they need go in
+let font = ffmpeg::attachment("Noto Sans.ttf", bytes) // its MIME type is told by the name; otherwise mime="..."
+ffmpeg::remux("film.mkv", [ffmpeg::clip("in.mkv")], dispositions=[("a:1", "comment"), ("s", "0"), ("s:0", "default+forced")], attachments=[font])?
+
+// What a file has
+for s in ffmpeg::probe("film.mkv")?.streams {
+  io_println(world, "\{s.index}: \{s.dispositions.to_array().join(", ")}")
+}
+for a in ffmpeg::attachments(ffmpeg::Source::File("film.mkv"))? {
+  let data = ffmpeg::read_attachment(ffmpeg::Source::File("film.mkv"), a.index)? // never write to a path made of a.name
+}
+```
+
+**标记**：文件用它说明一条流的用途，FFmpeg 叫 disposition，写法和它的 `-disposition` 选项一样：几个名字用 `+` 连起来；`+dub` 在输入原有的标记上加一个，`-dub` 去掉一个；`0` 表示一个都不要。给哪些流，写法和 `bsf` 一样，按它们在新文件里的位置（`v`、`a:1`、`s`、`2`，`""` 是全部）；有几条规则都符合时，以最后一条为准。没写规则的流保留原来的标记，只要封装格式有地方放。点名要一个封装格式存不下的标记，会得到 `DISPOSITION_FORMAT`；`ffmpeg` 命令则是一声不响地丢掉：
+
+| 封装格式 | 能存下的 |
+| --- | --- |
+| Matroska | `default`、`forced`、`dub`、`original`、`comment`、`hearing_impaired`、`visual_impaired`；字幕还有 `descriptions` |
+| WebM | `default`、`forced`；字幕还有 `captions`、`descriptions` 和 `metadata` |
+| MP4 | `default`、`forced`、`dub`、`comment`、`hearing_impaired`、`visual_impaired`、`captions`、`descriptions` |
+| MOV、M4A、3GP | `default` |
+| MPEG-TS | 声音：`hearing_impaired`、`visual_impaired`、`clean_effects` |
+| NUT | `default`、`dub`、`original`、`comment`、`lyrics`、`karaoke` |
+| 其他 | 都存不下 |
+
+- MP4 和 MOV 里总有一条默认的：同一类流一条都没标时，FFmpeg 会标上第一条。在 MP4 里，`hearing_impaired` 和 `captions` 是同一个标记，`visual_impaired` 和 `descriptions` 也是，所以读回来时两个名字都有。FFmpeg 5.1 能给 Matroska 里的 WebVTT 写上 `descriptions`，但读不出来，所以用 5.1 复制时会丢掉它。
+- 下面这些同一条流只能有一个，再要第二个会得到 `DISPOSITION_FORMAT`：Matroska 的 `dub` 和 `original`（两个都有时，FFmpeg 一个也不写）；MPEG-TS 的那三个；WebM 的 `captions`、`descriptions` 和 `metadata`。
+- `attached_pic`、`timed_thumbnails` 和 `still_image` 说的是这条流本身是什么，不能由你来写（`DISPOSITION_NAME`）。封面用 `Metadata.cover` 放进去。
+- `tee`、`hls` 和 `segment` 按这张表算作都存不下，不管每一段是什么格式：去掉标记的规则可以用，其他的会得到 `DISPOSITION_FORMAT`。
+
+**附件**是放在 Matroska 文件里的文件，通常是字体；其他封装格式放不了（`ATTACHMENT_REFUSED`）。
+
+- 从 Matroska 复制到 Matroska 时，只要 `streams` 是 `Streams::All`，所有片段和 `Track` 的附件都会带过去。名字和内容完全相同的只放一份；名字相同、内容不同的两份都保留，先后排列，播放器用哪一份由它自己决定。`Streams::Only` 只带第一个片段里编号列出来的附件，`Video` 和 `Audio` 一个都不带。
+- 新加的排在它们后面。名字以 `.ttf`、`.ttc`、`.otf` 或 `.otc` 结尾时，`mime` 可以不写；其他名字必须写。
+- 一个文件最多放 256 MiB、1000 个附件；超出时什么都不写，`ATTACHMENT_LIMIT` 会指出是哪一个放不下。
+- **附件的名字是文件里写的，可能是任何内容**，包括 `../../.bashrc`：绝不要用它拼出路径来写文件。`read_attachment` 最多读 `max_bytes`，不写就是 64 MiB。图片会作为封面读出来，不算附件：FFmpeg 就是这样读的。
+
+**时间码**：片段从文件中间开始时，新文件的时间码就是它第一张画面的时间码。这张画面是片段实际开始的那个关键帧；用了 `hide_before_start`，就是你要的那一刻。它原来怎么存就还怎么存：在 MOV 和 MP4 里是单独的一条轨，在 Matroska 里是一个标签。每秒 29.97 和 59.94 张画面时跳过的号码（drop frame，最后两位数字前面是 `;`）按 SMPTE 的规则计算，23:59:59 之后回到 00:00:00。拼接时用第一个片段的。在 Matroska 里，写了 `metadata=Some(..)`，它就和其他标签一起被取代。内容不是时间码的，原样保留；有些 MPEG-2 和 H.264 还在画面数据里带着时间码，那个也不会改。
+
+和 `ffmpeg` 命令比较（7.1.6，用的是同一套库；在五种封装格式里给声音和字幕试了 12 种 `-disposition` 写法，还有复制和添加附件、时间码）：54 个文件里，每条流的说明、数据包和附件都一样。有两个在这里被拒绝：MP4 的 `original` 和 MOV 的 `forced`，命令会去掉标记，什么也不说。时间码是 10:00:00:00 的文件从 1.5 秒处剪开，第一张画面其实是 10:00:01:11 那一张：命令写的仍是 10:00:00:00，这里写 10:00:01:11。
 
 ### 说明输入是什么（`input`、`raw_video`、`raw_audio`）
 
@@ -685,6 +734,7 @@ match outlet.next()? {
 - **任何一边都可以随时离开**：`Outlet::close` 会结束 `Writer` 的等待，也会结束另一个线程上正在等的 `next`（两边都得到 `Other(OUTLET_CLOSED)`；之后再调用 `next` 是 `BadHandle`）。`Writer::close` 也会结束 `next` 的等待（`Other(OUTLET_BROKEN)`）。一个 `Outlet` 只能给一个 `Writer` 用，而且只能用一次。
 - MP4 配 AAC 时，第一张画面会多显示约 20 毫秒，也就是声音提前开始的那一点。加上 `movflags=+delay_moov` 可以避免，这时文件头和第一个片段一起来。
 - 封面只能放进 Matroska：对切成片段的 MP4，FFmpeg 会不作声地漏掉它，所以这里返回 `Other(COPY_CONTAINER)`。带字幕时，所有数据都会晚一秒左右；MP4 里除了字幕还有 AC-3、E-AC-3 或 TrueHD 声音时，第一条字幕之前什么都不会来。
+- 标签、`dispositions` 和 `attachments` 和写文件时一样；附件在 `Header` 里，所以每个观众都会收到。
 - 目前只有 `Writer` 能这样用，`Remuxer` 还不行。浏览器里没有这个功能。
 
 ## 安全
@@ -727,6 +777,8 @@ match outlet.next()? {
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.19.0 | 从 Matroska 复制到 Matroska 时，附件（字体）会丢掉 | 用 `Streams::All` 时会带过去，所以新文件会大一些，流也多几条 | 不用改；不想要就用 `Streams::Only` 列出要的流 |
+| 0.19.0 | 片段从文件中间开始时，时间码仍是整个文件开头的 | 是片段自己第一张画面的时间码 | 不用改，除非程序自己已经把它往后推过 |
 | 0.16.0 | `Writer` 写进 MP4 和 MOV 的 H.265，以及 HLS、DASH 和分段文件里 MP4 小段中的 H.265，标记是 `hev1`，iPhone 和 QuickTime 不肯播放 | 标记是 `hvc1`，和 `Remuxer` 一直以来的一样。只有编码器没把参数集（VPS、SPS、PPS）放进文件头时，才仍然是 `hev1`。直接复制的流（比如来自 MPEG-TS）如果中途换了参数集，新的那些留在画面数据里，标记也是 `hvc1` | 不用改。以前写的文件，可以用 `ffmpeg -i old.mp4 -c copy -tag:v hvc1 new.mp4` 修好 |
 | 0.15.0 | 用 `Writer` 写 `hls`、`dash`、`segment` 或 `image2` 时，如果有一段写不进去（例如磁盘满了），常常什么都不说：`finish` 成功了，那一段却没有，或者只有半截 | 下一次 `write_*` 或者 `finish` 会报告这个错误 | 不用改；想丢下那一段继续，就给 `hls` 和 `dash` 写选项 `ignore_io_errors=1` |
 | 0.15.0 | `Reader::open_url` 的 `network(options=..)` 也接受解封装器的选项（`probesize`、`analyzeduration`、`fflags`、`max_delay`），连 `enable_drefs`、`safe` 这类也接受 | `Other(INPUT_OPTION)`；任何输入都不允许的是 `Other(INPUT_REFUSED)`。都在发出任何请求之前就报告 | 前一类写进 `ReadOptions.input`：`ffmpeg::input("", [("probesize", "100000")])` |

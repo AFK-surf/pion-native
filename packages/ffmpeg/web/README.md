@@ -117,6 +117,8 @@ which one it was.
 
 **Colours**: pictures come out as 8-bit BT.601 or BT.709 with the primaries that the file names, BT.709 where it
 names none. HDR (HLG and PQ) is brought down to BT.709, for the screen and the export alike.
+Where FFmpeg does that, it is as bright as browsers show such a film on a plain screen: SDR's white (203 cd/m²) comes out at
+half of full light, 187 of 255, which leaves room for what is brighter, up to 1000 cd/m².
 
 **Which way it goes** depends on the browser and on what the system can decode; `media.plan` says it for a file.
 These were tried on `test/smoke.html`:

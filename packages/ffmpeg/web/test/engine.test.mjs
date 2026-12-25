@@ -1265,8 +1265,9 @@ for (const by of ['browser', 'ffmpeg']) {
       return { decodedBy, frame, exported: four(await made.frame(4e5)), again: Math.min(...again) };
     }, by);
     assert.equal(r.decodedBy, by);
-    // Of white, grey of 18 %, a red and a blue of 60 and 50 %, where plain video has them; without a conversion white is 179.
-    const wanted = [[250, 253, 249], [121, 123, 120], [208, 51, 45], [46, 48, 184]];
+    // White, grey of 18 %, a red and a blue of 60 and 50 % with 2 % of the others, all with half the light (0.4975) that
+    // plain video gives them; without a conversion white is 179.
+    const wanted = [[187, 187, 187], [84, 84, 84], [149, 25, 25], [25, 25, 137]];
     for (const what of ['frame', 'exported']) {
       const off = Math.max(...wanted.flat().map((x, i) => Math.abs(x - r[what].flat()[i])));
       assert.ok(off <= 10, `${what}: ${JSON.stringify(r[what])}`);

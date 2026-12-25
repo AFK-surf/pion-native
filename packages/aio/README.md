@@ -128,6 +128,9 @@ called `shutdown` on the `Io` it runs in.
 tells which one runs and why. Asking for `Uring` by name fails instead of quietly taking another. Direct calls are the
 same code on every backend: one thread that waits for one thing gains nothing from io_uring.
 
+There are no performance numbers yet: they wait for measurements on an idle machine, and so does the last word on what
+`Auto` prefers.
+
 ## Limits
 
 - `ops` is 1 to 32000 a batch, `tasks` 1 to 32768 an `Io`.

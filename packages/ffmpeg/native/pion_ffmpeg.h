@@ -174,7 +174,8 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 #define PION_FFMPEG_WCFG_VTAGS     8 // tags of the video stream
 #define PION_FFMPEG_WCFG_TRACKS    9 // audio streams: ACFG_CELLS for each follow the cells
 #define PION_FFMPEG_WCFG_SUBTITLES 10 // subtitle streams: SCFG_CELLS for each follow those of the audio streams
-#define PION_FFMPEG_WCFG_CELLS     11
+#define PION_FFMPEG_WCFG_VARIABLE  11 // pictures keep the times they are given; the rate is only what to expect
+#define PION_FFMPEG_WCFG_CELLS     12
 #define PION_FFMPEG_ACFG_RATE      0
 #define PION_FFMPEG_ACFG_CHANNELS  1
 #define PION_FFMPEG_ACFG_BITRATE   2

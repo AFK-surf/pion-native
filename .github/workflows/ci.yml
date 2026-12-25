@@ -50,18 +50,20 @@ jobs:
           path: ${{ runner.temp }}/debs
           key: ${{ steps.apt.outputs.key }}
 
-      - name: Install system packages
-        if: steps.apt.outputs.packages != ''
+      # In the background: the next steps need none of them, and scripts/ci-tests.sh waits where it does.
+      - name: Start installing the system packages
         env:
           PACKAGES: ${{ steps.apt.outputs.packages }}
-        run: sh scripts/ci-apt.sh install "$RUNNER_TEMP/debs" "$PACKAGES"
-
-      - name: Save system packages
-        if: github.ref == 'refs/heads/main' && steps.apt.outputs.packages != '' && steps.debs.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/debs
-          key: ${{ steps.apt.outputs.key }}
+        run: |
+          mkdir "$RUNNER_TEMP/ci-tests"
+          cd "$RUNNER_TEMP/ci-tests"
+          echo "$PACKAGES" >packages.want
+          (
+            rc=0
+            [ -z "$PACKAGES" ] || sh "$GITHUB_WORKSPACE/scripts/ci-apt.sh" install "$RUNNER_TEMP/debs" "$PACKAGES" || rc=$?
+            echo "$rc" >packages.rc.part
+            mv packages.rc.part packages.rc
+          ) >packages.log 2>&1 </dev/null &
 
       # Which packages' C suites already passed on main, and on which inputs (see scripts/c-suite.sh).
       - name: Restore C suite passes
@@ -79,15 +81,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/c-passes.sh
 
-      # It goes on in the background while the next steps set the toolchain up; scripts/ci-tests.sh waits for its end.
+      # It goes on in the background too, once the packages are there; scripts/ci-tests.sh waits for its end.
       - name: Start the C sanitizer suite
         run: |
-          mkdir "$RUNNER_TEMP/ci-tests"
           cd "$RUNNER_TEMP/ci-tests"
           (
-            rc=0
-            PION_GPU_REQUIRE_DEVICE=1 PION_AIO_REQUIRE_URING=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" \
-              C_SUITE_UDP_DONE="$RUNNER_TEMP/ci-tests/c-suite-udp.done" \
+            while [ ! -e packages.rc ]; do sleep 0.2; done
+            rc=$(cat packages.rc)
+            [ "$rc" != 0 ] || PION_GPU_REQUIRE_DEVICE=1 PION_AIO_REQUIRE_URING=1 \
+              C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" C_SUITE_UDP_DONE="$RUNNER_TEMP/ci-tests/c-suite-udp.done" \
               sh "$GITHUB_WORKSPACE/scripts/c-suite.sh" || rc=$?
             echo "$rc" >c-suite.rc.part
             mv c-suite.rc.part c-suite.rc
@@ -189,6 +191,13 @@ jobs:
 
       - name: Format, check, test, WebGL2 smoke, and end of the C sanitizer suite
         run: CI_WEBGL2=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/ci-tests.sh "$RUNNER_TEMP/ci-tests"
+
+      - name: Save system packages
+        if: github.ref == 'refs/heads/main' && steps.apt.outputs.packages != '' && steps.debs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/debs
+          key: ${{ steps.apt.outputs.key }}
 
       # Named by the passes and the runs that made them, so a run that adds none saves nothing.
       # Also after a failure or a timeout: the packages that did pass need not run again.

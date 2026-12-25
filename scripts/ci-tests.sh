@@ -4,19 +4,23 @@
 #
 #   sh scripts/ci-tests.sh <dir>
 #
-# <dir>/c-suite.log is the output of the C suite and <dir>/c-suite.rc its exit status, written once it has ended.
-# When the caller sets C_SUITE_UDP_DONE=<dir>/c-suite-udp.done for scripts/c-suite.sh, that marker is written once the
-# udp C test is skipped or done. PIONC is the compiler. Exits non-zero if anything fails, the C suite included, and
-# prints every log.
+# <dir>/c-suite.log is the output of the C suite and <dir>/c-suite.rc its exit status, written once it has ended. When
+# the caller sets C_SUITE_UDP_DONE=<dir>/c-suite-udp.done for scripts/c-suite.sh, that marker is written once the udp C
+# test is skipped or done. On Linux the packages of the system are still being installed (<dir>/packages.log), which the
+# C suite waits for too; <dir>/packages.want names them, and <dir>/packages.rc is written once they are there. Only what
+# needs none of them begins before that. PIONC is the compiler. Exits non-zero if anything fails, the C suite included,
+# and prints every log.
 #
 # Some runs wait until what would disturb them has ended, and only their builds overlap earlier work:
 # - UDP_PKGS (`udp`, `seep_p2p`, `seep_node`): the udp C test floods the loopback interface, and macOS then silently
-#   drops datagrams of other processes (see `run_test` in c-suite.sh). Once the udp C test is done (`c-suite-udp.done`,
-#   or `c-suite.rc` as fallback), they run one after the other while slower C suites (aio, ffmpeg) finish in the
-#   background;
-# - LATE_E2E (`packages/tcp/e2e/threads`, `packages/seep_runtime/e2e/threads`), `packages/ffmpeg/e2e/net`, and
-#   `run-devices`: wait for the full C suite to end so relays (2 to 3 s limits) and live screen/sound capture clocks
-#   are not starved. When C_SUITE_PASSED is set, `run-devices` skips on identical inputs just like scripts/c-suite.sh.
+#   drops datagrams of other processes (see `run_test` in c-suite.sh). They wait for all other tests and for that one
+#   (`c-suite-udp.done`, or `c-suite.rc` as fallback), and overlap slower C suites (aio, ffmpeg);
+# - LATE_E2E (`packages/tcp/e2e/threads`, `packages/seep_runtime/e2e/threads`), `packages/ffmpeg/e2e/net`, and the
+#   screen and the sound (`run_devices`, `record_both`): wait for the full C suite to end so relays (2 to 3 s limits)
+#   and live capture clocks are not starved. When C_SUITE_PASSED is set, the screen and the sound are skipped on
+#   identical inputs just like scripts/c-suite.sh.
+# On macOS they run one after the other, since the datagrams of one would be lost by another. On Linux a datagram is lost
+# only where its own socket is full, and they do little but wait, so they run side by side (`late`).
 set -eu
 
 DIR=$1
@@ -40,6 +44,21 @@ no_failed() { # command...
   case "$out" in *'"failed":0'*) ;; *) return 1 ;; esac
 }
 
+# Linux installs its packages meanwhile (see above). Some of them an image may have from the start, and then they are not
+# in packages.want. Never look for a file of theirs instead: it is there before the package is whole.
+packages_ready() { # [package..]: all of them without one
+  [ "$(uname -s)" = Linux ] || return 0
+  if [ $# -gt 0 ] && [ -e "$DIR/packages.want" ]; then
+    missing=""
+    for package in "$@"; do
+      case " $(cat "$DIR/packages.want") " in *" $package "*) missing=1 ;; esac
+    done
+    [ -n "$missing" ] || return 0
+  fi
+  while [ ! -e "$DIR/packages.rc" ]; do sleep 0.2; done
+  [ "$(cat "$DIR/packages.rc")" = 0 ] || { cat "$DIR/packages.log"; echo "the system's packages are not installed"; return 1; }
+}
+
 # Runs a command in the background with a log of its own; `finish` waits for all of them and prints the logs.
 start() { # name command...
   name=$1
@@ -52,6 +71,12 @@ start() { # name command...
     exit "$status"
   ) >"$DIR/$name.log" 2>&1 &
   jobs="$jobs $name:$!"
+}
+
+# What has to wait for the end of everything else: side by side on Linux, else one after the other.
+late() { # name command...
+  start "$@"
+  [ "$(uname -s)" = Linux ] || finish
 }
 
 finish() {
@@ -84,59 +109,30 @@ check() {
   ok_json "$PIONC" check --json . &&
     ok_json "$PIONC" check --json packages/aio/examples/echo &&
     ok_json "$PIONC" check --json packages/aio/examples/fetch &&
-    ok_json "$PIONC" test --json packages/audio_out/e2e/docs &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
     ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke
 }
 
+# No C is compiled for a check, so FFmpeg need not be there yet.
+check_ffmpeg() {
+  for dir in packages/ffmpeg packages/ffmpeg/examples/transcode packages/ffmpeg/examples/cut \
+    packages/ffmpeg/examples/outputs packages/ffmpeg/examples/pieces packages/ffmpeg/examples/burn \
+    packages/ffmpeg/examples/live packages/ffmpeg/e2e/docs packages/ffmpeg_stream packages/ffmpeg_stream/e2e/docs \
+    packages/ffmpeg_devices packages/ffmpeg_devices/e2e/docs packages/ffmpeg_devices/examples/record; do
+    ok_json "$PIONC" check --json "$dir" || return 1
+  done
+}
+
 run_ffmpeg() {
-  ok_json "$PIONC" check --json packages/ffmpeg &&
-    ok_json "$PIONC" check --json packages/ffmpeg/examples/transcode &&
-    ok_json "$PIONC" check --json packages/ffmpeg/examples/cut &&
-    ok_json "$PIONC" check --json packages/ffmpeg/examples/outputs &&
-    ok_json "$PIONC" check --json packages/ffmpeg/examples/pieces &&
-    ok_json "$PIONC" check --json packages/ffmpeg/examples/burn &&
-    ok_json "$PIONC" check --json packages/ffmpeg/examples/live &&
+  no_failed "$PIONC" test --json packages/ffmpeg &&
     ok_json "$PIONC" test --json packages/ffmpeg/examples/remote &&
-    ok_json "$PIONC" check --json packages/ffmpeg/e2e/docs &&
-    "$PIONC" run packages/ffmpeg/e2e/threads &&
-    no_failed "$PIONC" test --json packages/ffmpeg
+    "$PIONC" run packages/ffmpeg/e2e/threads
 }
 
 run_ffmpeg_stream() {
-  ok_json "$PIONC" check --json packages/ffmpeg_stream &&
+  no_failed "$PIONC" test --json packages/ffmpeg_stream &&
     ok_json "$PIONC" test --json packages/ffmpeg_stream/examples/play &&
-    ok_json "$PIONC" check --json packages/ffmpeg_stream/e2e/docs &&
-    "$PIONC" run packages/ffmpeg_stream/e2e/threads &&
-    no_failed "$PIONC" test --json packages/ffmpeg_stream
-}
-
-run_ffmpeg_devices() {
-  ok_json "$PIONC" check --json packages/ffmpeg_devices &&
-    ok_json "$PIONC" check --json packages/ffmpeg_devices/e2e/docs &&
-    ok_json "$PIONC" check --json packages/ffmpeg_devices/examples/record &&
-    no_failed "$PIONC" test --json packages/ffmpeg_devices
-}
-
-# pionc writes the web runtime of its own revision (share/pion/pion_wasm_rt_web.mjs), so nothing is downloaded.
-run_webgl2() {
-  wasm_out="$DIR/gpu_wasm_smoke.wasm"
-  rt_web="$DIR/pion_wasm_rt_web.mjs"
-  status=0
-  node --check packages/gpu/web/pion_gpu_webgl2.mjs &&
-    node --check packages/gpu/wasm_smoke/run_web.mjs &&
-    node packages/gpu/web/pion_gpu_webgl2_test.mjs &&
-    "$PIONC" build --target wasm32 --emit-web-rt="$rt_web" -o "$wasm_out" packages/gpu/wasm_smoke &&
-    node packages/gpu/wasm_smoke/run_web.mjs "$rt_web" packages/gpu/web/pion_gpu_webgl2.mjs "$wasm_out" || status=$?
-  rm -f "$wasm_out" "$rt_web"
-  return "$status"
-}
-
-run_web() {
-  node --test packages/ffmpeg/web/test/unit.test.mjs || return 1 # the rest needs what build.sh makes, and Chrome
-  if [ "${CI_WEBGL2:-0}" = 1 ]; then
-    run_webgl2 || return 1
-  fi
+    "$PIONC" run packages/ffmpeg_stream/e2e/threads
 }
 
 # Who has no FFmpeg is told what to install. The macOS runner has none.
@@ -153,8 +149,8 @@ ffmpeg_missing() {
 }
 
 build_rest() {
-  # shellcheck disable=SC2046 # word-split package lists on purpose
-  ok_json "$PIONC" test --no-run --json $(flags --package) . || return 1
+  # shellcheck disable=SC2046,SC2086 # word-split package lists on purpose
+  ok_json "$PIONC" test --no-run --json $(flags --package $UDP_PKGS) . || return 1
   for pkg in $LATE_E2E; do
     "$PIONC" build -o "$DIR/e2e-$pkg" "packages/$pkg/e2e/threads" || return 1
   done
@@ -203,17 +199,30 @@ devices_key() {
 
 build_devices() {
   "$PIONC" build -o "$DIR/record" packages/ffmpeg_devices/examples/record || return 1
-  # shellcheck disable=SC2046 # word-split flag lists on purpose
-  cc -std=c11 -O2 -Wall -Wextra -Werror packages/ffmpeg/native/pion_ffmpeg.c packages/ffmpeg_devices/native/*.c \
-    $(pkg-config --cflags --libs libavdevice libavfilter libavformat libavcodec libswscale libswresample libavutil) \
-    -lm -lpthread -ldl -o "$DIR/devices"
+  # The bridge is not optimized: the C suite has that build, and here nearly all is waiting.
+  libs="libavdevice libavfilter libavformat libavcodec libswscale libswresample libavutil"
+  # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
+  cc -std=c11 -O0 -Wall -Wextra -Werror $(pkg-config --cflags $libs) -c packages/ffmpeg/native/pion_ffmpeg.c \
+    -o "$DIR/bridge.o" &&
+    cc -std=c11 -O2 -Wall -Wextra -Werror $(pkg-config --cflags $libs) packages/ffmpeg_devices/native/*.c \
+      "$DIR/bridge.o" $(pkg-config --libs $libs) -lm -lpthread -ldl -o "$DIR/devices"
 }
 
-# The screen and the sound of a machine, on one made for the test. Where pictures and sound come out in time is
-# measured, so it runs alone.
+# The screen and the sound of a machine, on one made for the test: its parts side by side, each on one of its own.
 run_devices() {
-  PION_FFMPEG_DEVICES_SECONDS=4 PION_FFMPEG_DEVICES_REQUIRE=screen,sound sh scripts/devices-test.sh "$DIR/devices" &&
-    record_both
+  devices_part rate >"$DIR/devices.rate" 2>&1 &
+  rate=$!
+  devices_part rest >"$DIR/devices.rest" 2>&1 &
+  rest=$!
+  status=0
+  devices_part when || status=1
+  wait "$rate" || status=1
+  wait "$rest" || status=1
+  cat "$DIR/devices.rate" "$DIR/devices.rest"
+  return "$status"
+}
+devices_part() {
+  PION_FFMPEG_DEVICES_SECONDS=4 PION_FFMPEG_DEVICES_REQUIRE=screen,sound sh scripts/devices-test.sh "$DIR/devices" "$1"
 }
 record_both() {
   record_screen 1280x720 1280x720 &
@@ -263,11 +272,71 @@ aio_none() {
   done
 }
 
-flags() { # option: once for every package of UDP_PKGS
-  for pkg in $UDP_PKGS; do
-    printf ' %s %s' "$1" "$pkg"
+# `--isolate` gives each test a process, and they then run side by side: one of seep_node's is idle for 10 s.
+run_udp_pkg() { # pkg
+  if [ "$(uname -s)" = Linux ]; then set -- "$1" --isolate; fi
+  no_failed "$PIONC" test --json --package "$@" .
+}
+
+# The packages of the workspace whose tests open a library that Linux installs, and skip a part without a word
+# elsewhere, and all the others.
+LIB_PKGS="gpu audio_loopback audio_out"
+test_rest() {
+  packages_ready libsqlite3-dev libzstd-dev || return 1
+  # shellcheck disable=SC2046,SC2086 # word-split package lists on purpose
+  no_failed "$PIONC" test --json $(flags --exclude $UDP_PKGS $LIB_PKGS) .
+}
+test_libs() {
+  # shellcheck disable=SC2046,SC2086 # word-split package lists on purpose
+  no_failed "$PIONC" test --json $(flags --package $LIB_PKGS) .
+}
+
+# pionc writes the web runtime of its own revision (share/pion/pion_wasm_rt_web.mjs), so nothing is downloaded.
+run_webgl2() {
+  wasm_out="$DIR/gpu_wasm_smoke.wasm"
+  rt_web="$DIR/pion_wasm_rt_web.mjs"
+  status=0
+  node --check packages/gpu/web/pion_gpu_webgl2.mjs &&
+    node --check packages/gpu/wasm_smoke/run_web.mjs &&
+    node packages/gpu/web/pion_gpu_webgl2_test.mjs &&
+    "$PIONC" build --target wasm32 --emit-web-rt="$rt_web" -o "$wasm_out" packages/gpu/wasm_smoke &&
+    node packages/gpu/wasm_smoke/run_web.mjs "$rt_web" packages/gpu/web/pion_gpu_webgl2.mjs "$wasm_out" || status=$?
+  rm -f "$wasm_out" "$rt_web"
+  return "$status"
+}
+
+run_web() {
+  node --test packages/ffmpeg/web/test/unit.test.mjs || return 1 # the rest needs what build.sh makes, and Chrome
+  if [ "${CI_WEBGL2:-0}" = 1 ]; then
+    run_webgl2 || return 1
+  fi
+}
+
+flags() { # option package..: the option once for each
+  option=$1
+  shift
+  for pkg in "$@"; do
+    printf ' %s %s' "$option" "$pkg"
   done
 }
+
+rc=0
+jobs=""
+start fmt check_fmt
+start check check
+start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out and the packages of FFmpeg: only text, so no FFmpeg is needed
+start web run_web
+start test test_rest
+start aio run_aio
+if with_ffmpeg; then
+  start check_ffmpeg check_ffmpeg
+fi
+if ! packages_ready; then
+  rc=1
+  finish
+  exit 1
+fi
+say "the system's packages are there"
 
 DEVICES_KEY=""
 DEVICES_SAME=""
@@ -278,30 +347,17 @@ if with_ffmpeg && [ -n "${C_SUITE_PASSED:-}" ]; then
   fi
 fi
 
-rc=0
-jobs=""
-start fmt check_fmt
-start check check
-finish
-if [ "$rc" -ne 0 ]; then
-  exit 1
-fi
-say "formatted and checked"
-
-# shellcheck disable=SC2046 # word-split package lists on purpose
-start test no_failed "$PIONC" test --json $(flags --exclude) .
+start test_libs test_libs
 start build build_rest
-start aio run_aio
-start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out and the packages of FFmpeg: only text, so no FFmpeg is needed
+start audio_out_docs ok_json "$PIONC" test --json packages/audio_out/e2e/docs
 [ "$(uname -s)" != Darwin ] || start ffmpeg_missing ffmpeg_missing
-start web run_web
 if with_ffmpeg; then
   start ffmpeg run_ffmpeg
   start ffmpeg_stream run_ffmpeg_stream
-  start ffmpeg_devices run_ffmpeg_devices
+  start ffmpeg_devices no_failed "$PIONC" test --json packages/ffmpeg_devices
 fi
 finish
-say "tests and e2e without UDP or tight limits run, the others built"
+say "formatted, checked and tested, but for what comes last"
 
 # Overlap UDP_PKGS with any remaining non-UDP C suites once the udp C test has finished (or been skipped).
 if [ "$rc" -eq 0 ]; then
@@ -310,8 +366,7 @@ if [ "$rc" -eq 0 ]; then
   done
   if [ ! -f "$DIR/c-suite.rc" ] || [ "$(cat "$DIR/c-suite.rc")" = 0 ]; then
     for pkg in $UDP_PKGS; do
-      start "test-$pkg" no_failed "$PIONC" test --json --package "$pkg" .
-      finish
+      late "test-$pkg" run_udp_pkg "$pkg"
     done
   fi
 fi
@@ -332,30 +387,28 @@ if [ "$(cat "$DIR/c-suite.rc")" != 0 ]; then
   say "FAIL: C suite"
   rc=1
 fi
-if [ "$rc" -ne 0 ]; then
-  exit 1
-fi
 say "C suite ended"
+finish # of UDP_PKGS: they outlast a C suite that passed before, and would disturb what comes now
+[ "$rc" -eq 0 ] || exit 1
 
 for pkg in $LATE_E2E; do
-  start "run-$pkg" "$DIR/e2e-$pkg"
-  finish
+  late "run-$pkg" "$DIR/e2e-$pkg"
 done
 if with_ffmpeg; then
-  start run-ffmpeg-net "$DIR/e2e-ffmpeg-net"
-  finish
+  late run-ffmpeg-net "$DIR/e2e-ffmpeg-net"
   if [ -n "$DEVICES_SAME" ]; then
     echo "same ffmpeg_devices_live: passed before on the same inputs ($DEVICES_SAME)"
   else
-    start run-devices run_devices
-    finish
-    if [ "$rc" -eq 0 ] && [ -n "$DEVICES_KEY" ]; then
-      mkdir -p "$C_SUITE_PASSED"
-      record=$(mktemp "${C_SUITE_PASSED%/}.XXXXXX")
-      echo "$DEVICES_KEY $(date +%s) run ${GITHUB_RUN_ID:-local}" >"$record"
-      mv -f "$record" "$C_SUITE_PASSED/$DEVICES_KEY"
-    fi
+    late run-devices run_devices
+    late run-record record_both
   fi
+fi
+finish
+if [ "$rc" -eq 0 ] && [ -n "$DEVICES_KEY" ] && [ -z "$DEVICES_SAME" ]; then
+  mkdir -p "$C_SUITE_PASSED"
+  record=$(mktemp "${C_SUITE_PASSED%/}.XXXXXX")
+  echo "$DEVICES_KEY $(date +%s) run ${GITHUB_RUN_ID:-local}" >"$record"
+  mv -f "$record" "$C_SUITE_PASSED/$DEVICES_KEY"
 fi
 say "all done"
 exit "$rc"

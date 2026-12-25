@@ -318,11 +318,13 @@ sqlite_link() {
 # }}}
 
 # {{{ ffmpeg
-# The tests of one build in three parts side by side: a test alone may take 10 s. It passes when all of them do.
+# The tests of one build in three parts side by side, each of which takes the next test that no other has: a test alone
+# may take 10 s. It passes when all of them do.
 ffmpeg_parts() { # command...
+  mkdir "$bin.shared" || return 1
   part_pids=""
   for part in 1 2 3; do
-    "$@" "$part/3" >"$log.$part" 2>&1 &
+    "$@" "$bin.shared" >"$log.$part" 2>&1 &
     part_pids="$part_pids $!"
   done
   parts_rc=0
@@ -336,7 +338,7 @@ ffmpeg_parts() { # command...
 # The bridge with libraries of another major version than its headers.
 ffmpeg_versions() {
   # shellcheck disable=SC2046 # word-split flag lists on purpose
-  $CC -std=c11 -O2 -Wall -Wextra -Werror "$ROOT/packages/ffmpeg/native/pion_ffmpeg.c" \
+  $CC -std=c11 -O0 -Wall -Wextra -Werror "$ROOT/packages/ffmpeg/native/pion_ffmpeg.c" \
     "$ROOT/packages/ffmpeg/native/pion_ffmpeg_version_test.c" $(libs_for ffmpeg) -o "$WORK/ffmpeg_versions" &&
     release_slot && "$WORK/ffmpeg_versions"
 }
@@ -359,14 +361,15 @@ ffmpeg_beside() { # net|device flags...
     $runner "${bin}_$unit"
 }
 
-# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. The largest file of tests is not
-# optimized: that takes the compiler three to five times as long and makes the tests no faster, since the time goes into
-# FFmpeg. The bridge under test is, always.
+# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. The files of tests are not optimized:
+# that takes the compiler three to five times as long and makes the tests no faster, since the time goes into FFmpeg.
+# The bridge is in the plain build; the sanitizers see at least as much without, and it takes them half as long.
 ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   runner=""
   if [ "$variant" = tsan ]; then runner=$TSAN_RUN; fi
-  { ffmpeg_compile pion_ffmpeg "$@" && ffmpeg_compile pion_ffmpeg_net_test "$@" &&
-    ffmpeg_compile pion_ffmpeg_device_test "$@"; } &
+  if [ "$variant" != o2 ]; then set -- "$@" -O0; fi
+  { ffmpeg_compile pion_ffmpeg "$@" && ffmpeg_compile pion_ffmpeg_net_test "$@" -O0 &&
+    ffmpeg_compile pion_ffmpeg_device_test "$@" -O0; } &
   others=$!
   compiled=0
   ffmpeg_compile pion_ffmpeg_test "$@" -O0 || compiled=1

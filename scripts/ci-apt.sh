@@ -37,13 +37,14 @@ missing() {
   } >>"$GITHUB_OUTPUT"
 }
 
-# Runs a command as root for at most $1 seconds and says how long it took.
+# Runs a command as root for at most $1 seconds and says how long it took. Tests run beside it, and more wait for it, so
+# it goes first.
 timed() {
   limit=$1
   shift
   began=$(date +%s)
   rc=0
-  sudo timeout -k 2 "$limit" "$@" || rc=$?
+  sudo nice -n -10 timeout -k 2 "$limit" "$@" || rc=$?
   echo "$(basename "$1") $2: $(($(date +%s) - began)) s, exit $rc"
   return "$rc"
 }

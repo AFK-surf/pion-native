@@ -558,6 +558,10 @@ static int run(int argc, char **argv) {
     if (argc == 3) {
         return look_at_file(argv[1], argv[2]);
     }
+    // `when`, `rate` or `rest` runs that part alone, so that they can wait side by side, each on a screen of its own.
+    int when = argc < 2 || strcmp(argv[1], "when") == 0, rate = argc < 2 || strcmp(argv[1], "rate") == 0;
+    int rest = argc < 2 || strcmp(argv[1], "rest") == 0;
+    CHECK(when || rate || rest);
     pion_ffmpeg_devices_register();
     screen_t of[3];
     memset(of, 0, sizeof(of));
@@ -591,11 +595,15 @@ static int run(int argc, char **argv) {
     CHECK(can_hear || !is_required("sound"));
     if (can_see) {
         const screen_t *s = &of[PION_FFMPEG_DEVICES_SCREEN];
-        test_when(s, can_hear ? &of[PION_FFMPEG_DEVICES_MICROPHONE] : NULL, 30, seconds);
-        test_when(s, NULL, 60, 2); // opened again at once
-        measure(s, s->w, s->h, seconds / 4);
-        measure(s, 1280, 720, seconds / 4);
-        measure(s, 640, 360, seconds / 4);
+        if (when) {
+            test_when(s, can_hear ? &of[PION_FFMPEG_DEVICES_MICROPHONE] : NULL, 30, seconds);
+            test_when(s, NULL, 60, 2); // opened again at once
+        }
+        if (rate) {
+            measure(s, s->w, s->h, seconds / 4);
+            measure(s, 1280, 720, seconds / 4);
+            measure(s, 640, 360, seconds / 4);
+        }
     } else {
         printf("skipped: no screen\n");
     }
@@ -604,15 +612,15 @@ static int run(int argc, char **argv) {
         CHECK(pthread_join(t[i], NULL) == 0);
     }
 #if defined(__APPLE__)
-    if (can_see) {
+    if (can_see && rest) {
         test_parts(&of[PION_FFMPEG_DEVICES_SCREEN]);
         test_closing(&of[PION_FFMPEG_DEVICES_SCREEN], can_hear ? &of[PION_FFMPEG_DEVICES_MICROPHONE] : NULL);
     }
 #endif
-    if (can_see) {
+    if (can_see && rest) {
         test_still(&of[PION_FFMPEG_DEVICES_SCREEN], seconds);
     }
-    printf("pion_ffmpeg_devices: all tests passed (FFmpeg %s)\n", pion_ffmpeg_version());
+    printf("pion_ffmpeg_devices: %s%s passed (FFmpeg %s)\n", argc < 2 ? "all" : argv[1], argc < 2 ? " tests" : "", pion_ffmpeg_version());
     return 0;
 }
 

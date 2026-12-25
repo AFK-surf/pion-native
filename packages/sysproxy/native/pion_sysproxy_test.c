@@ -77,6 +77,11 @@ static void test_kde(void) {
 #endif
 
 int main(void) {
+#if defined(__linux__) && defined(__SANITIZE_THREAD__)
+    // Where GNOME's settings are installed, dconf answers from threads of GLib, which TSan cannot see into: it reports
+    // races between two of them. This asks the same functions without such threads; the other builds ask dconf.
+    assert(setenv("GSETTINGS_BACKEND", "memory", 1) == 0);
+#endif
     void *data = NULL;
     int64_t error = 0;
     int64_t n = pion_sysproxy_read(&data, &error);

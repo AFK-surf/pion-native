@@ -1,13 +1,14 @@
 # Encodes H.264 through Media Foundation with the slim Windows FFmpeg that bundled/prebuilt.tsv names. It is not
-# built here: that takes longer than a job may.
+# built here: that takes longer than a job may. That one has no libavdevice, so the screen is read with the build of
+# FFmpeg that its download page names for Windows, on the desktop that GitHub's machines have.
 name: ffmpeg-windows
 
 on:
   push:
     branches: [main]
-    paths: ["packages/ffmpeg/bundled/**", "packages/ffmpeg/native/**", ".github/workflows/ffmpeg-windows.yml"]
+    paths: ["packages/ffmpeg/bundled/**", "packages/ffmpeg/native/**", "packages/ffmpeg_devices/native/**", ".github/workflows/ffmpeg-windows.yml"]
   pull_request:
-    paths: ["packages/ffmpeg/bundled/**", "packages/ffmpeg/native/**", ".github/workflows/ffmpeg-windows.yml"]
+    paths: ["packages/ffmpeg/bundled/**", "packages/ffmpeg/native/**", "packages/ffmpeg_devices/native/**", ".github/workflows/ffmpeg-windows.yml"]
   workflow_dispatch:
 
 permissions:
@@ -83,4 +84,76 @@ jobs:
           echo "Job h264 duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::h264 took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  devices:
+    name: Screen through gdigrab
+    runs-on: windows-latest
+    timeout-minutes: 3
+    env:
+      FFMPEG: ffmpeg-7.1.1-full_build-shared
+      FFMPEG_SHA256: b73e7ed754d7aae42783bb3d768c33f0c8dbe53ed9859b7cf910a23d442780b3
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the pinned FFmpeg
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 -o ff.7z "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/$FFMPEG.7z"
+          echo "$FFMPEG_SHA256  ff.7z" | sha256sum --check
+          7z x -y -bso0 ff.7z "$FFMPEG/bin" "$FFMPEG/include" "$FFMPEG/lib"
+          mv "$FFMPEG" ff
+
+      - name: A screen of 1920x1080
+        shell: pwsh
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+
+      - name: Compile
+        run: |
+          set -euo pipefail
+          export PATH="/c/msys64/ucrt64/bin:$PATH"
+          FF=$(cygpath -m "$RUNNER_TEMP/ff")
+          A=packages/ffmpeg/native D=packages/ffmpeg_devices/native
+          LIBS="-L$FF/lib -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lpthread"
+          FLAGS="-std=c11 -O2 -Wall -Wextra -Werror -I$FF/include"
+          gcc $FLAGS -DPION_FFMPEG_TESTING "$A/pion_ffmpeg.c" "$A/pion_ffmpeg_device_test.c" $LIBS -o "$FF/bin/clocks.exe" &
+          gcc $FLAGS "$A/pion_ffmpeg.c" "$D/pion_ffmpeg_devices.c" "$D/pion_ffmpeg_devices_test.c" $LIBS \
+            -lavdevice -luser32 -lgdi32 -ladvapi32 -o "$FF/bin/screen.exe"
+          wait $!
+
+      - name: Read the screen
+        env:
+          PION_FFMPEG_DEVICES_REQUIRE: screen
+        run: |
+          export PATH="/c/msys64/ucrt64/bin:$PATH"
+          "$RUNNER_TEMP/ff/bin/screen.exe"
+
+      - name: The ffmpeg command, for comparison
+        run: |
+          "$RUNNER_TEMP/ff/bin/ffmpeg.exe" -hide_banner -f gdigrab -framerate 240 -t 3 -i desktop -c copy -f null - 2>&1 | tr '\r' '\n' | tail -n 12
+
+      - name: Made-up devices with clocks of their own
+        run: |
+          export PATH="/c/msys64/ucrt64/bin:$PATH"
+          "$RUNNER_TEMP/ff/bin/clocks.exe"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job devices duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::devices took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi

@@ -1,4 +1,4 @@
-///| Holds the documents of `aio`, `ffmpeg` and `ffmpeg_stream` against their code. API.md is written from what lies in
+///| Holds the documents of `aio`, `ffmpeg`, `ffmpeg_stream` and `ffmpeg_devices` against their code. API.md is written from what lies in
 ///| src/: every public type, function and constant with its signature and the comment above it. For `aio` that comment has
 ///| to say `Errors:` where a `Result` is returned, and `Buffer:` where a `Bytes` or `Buf` goes in or out. Every Pion block
 ///| in a README has to be a piece of a file that CI compiles. README.md and README.zh.md of each package have to show the
@@ -79,6 +79,16 @@ fn packages() -> Array[Package] {
         ("playlist.pion", "Qualities and sounds"),
         ("state.pion", "What is asked for, and what was left out"),
       ],
+      titles: [],
+      constants: "",
+      errors: [],
+      has_contents: true,
+      compiled: ["e2e/docs/src/main.pion"],
+      folders: [],
+    },
+    Package::{
+      name: "ffmpeg_devices",
+      files: [("ffmpeg_devices.pion", "Devices")],
       titles: [],
       constants: "",
       errors: [],

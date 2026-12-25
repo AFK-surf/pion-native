@@ -1,0 +1,131 @@
+///| Records a screen or a camera, with a microphone, into a file, or sends both to an address:
+///|
+///|   record                                   what there is
+///|   record OUT.mp4 SECONDS [VIDEO [AUDIO]]   VIDEO: screen (the default) or camera, or a part of a device's name;
+///|                                            AUDIO: a part of a microphone's name, none for no sound
+///|   record rtmp://host/app/key SECONDS ..    the same as a live stream
+
+import "ffmpeg"
+import "ffmpeg_devices"
+
+fn print_all(world : World) -> Result[Unit, ffmpeg::FfmpegError] {
+  for pair in [("camera", ffmpeg_devices::Kind::Camera), ("microphone", ffmpeg_devices::Kind::Microphone), ("screen", ffmpeg_devices::Kind::Screen)] {
+    let (word, kind) = pair
+    match ffmpeg_devices::access(kind) {
+      Allowed => ()
+      Denied => io_println(world, "\{word}: " + ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message())
+      Unsupported => io_println(world, "\{word}: " + ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE).message())
+    }
+    for d in ffmpeg_devices::list(kind)? {
+      let size = if d.width > 0 { " \{d.width}x\{d.height}" } else { "" }
+      let mark = if d.is_default { " (default)" } else { "" }
+      io_println(world, "\{word}: \{d.name}\{size}\{mark}")
+    }
+  }
+  Ok(())
+}
+
+// The default of a kind, or the first whose name holds `name`.
+fn pick(kind : ffmpeg_devices::Kind, name : String) -> Result[Option[ffmpeg_devices::Device], ffmpeg::FfmpegError] {
+  let mut found : Option[ffmpeg_devices::Device] = None
+  for d in ffmpeg_devices::list(kind)? {
+    if (name.is_empty() && (found.is_none() || d.is_default)) || (!name.is_empty() && found.is_none() && d.name.contains(name)) {
+      found = Some(d)
+    }
+  }
+  Ok(found)
+}
+
+fn record(world : World, to : String, seconds : Int, video : String, audio : String) -> Result[Unit, ffmpeg::FfmpegError] {
+  let picture = match video {
+    "screen" => pick(ffmpeg_devices::Kind::Screen, "")?
+    "camera" => pick(ffmpeg_devices::Kind::Camera, "")?
+    name => match pick(ffmpeg_devices::Kind::Camera, name)? {
+      Some(id) => Some(id)
+      None => pick(ffmpeg_devices::Kind::Screen, name)?
+    }
+  }
+  let sound = if audio == "none" { None } else { pick(ffmpeg_devices::Kind::Microphone, audio)? }
+  if picture.is_none() {
+    return Err(ffmpeg::FfmpegError::NotFound)
+  }
+  let r = ffmpeg_devices::open(ffmpeg_devices::device_options(0, 0, 0), video=id_of(picture), audio=id_of(sound))?
+  let info = r.info()?
+  let mut video_config : Option[ffmpeg::VideoConfig] = None
+  let tracks : Array[ffmpeg::AudioConfig] = []
+  for s in info.streams {
+    if s.kind == ffmpeg::StreamKind::Video {
+      // Times come with the pictures, since a device may leave one out.
+      video_config = Some(
+        ffmpeg::VideoConfig::{ ..ffmpeg::video_config(s.width, s.height, 0), fps_num: s.fps_num, fps_den: s.fps_den, bit_rate: 6000000L },
+      )
+    } else {
+      tracks.push(ffmpeg::audio_config(s.sample_rate, s.channels))
+    }
+  }
+  let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), video: video_config, audio: tracks }
+  let w = if to.contains("://") { ffmpeg::Writer::open_url(to, config)? } else { ffmpeg::Writer::open(to, config)? }
+  let end_us = seconds.to_int64() * 1000000L
+  let mut is_ending = false
+  let mut failed : Option[ffmpeg::FfmpegError] = None
+  while true {
+    match r.read_frame() {
+      Ok(Some(Video(v))) => {
+        let _ = w.write_video_at(v.rgba, v.pts_us)?
+        if v.pts_us >= end_us && !is_ending {
+          is_ending = true
+          r.end_capture()? // what was taken until now still comes, then `None`
+        }
+      }
+      Ok(Some(Audio(a))) => w.write_audio(a.pcm)?
+      Ok(None) => break
+      Err(e) => {
+        failed = Some(e)
+        break
+      }
+    }
+  }
+  let s = r.capture_stats()?
+  r.close()?
+  // What was recorded before a device went away is a whole file, too.
+  w.finish()?
+  w.close()?
+  io_println(world, "\{to}: left out \{s.dropped_frames} pictures and \{s.dropped_samples} samples, missing \{s.missing_frames} and \{s.missing_samples}, \{s.surplus_samples} samples too many")
+  for pair in [(picture, s.video_error), (sound, s.audio_error)] {
+    match pair {
+      (Some(d), Some(e)) => io_eprintln(world, "\{d.name}: \{e.message()}. The recording ends there.")
+      _ => ()
+    }
+  }
+  match failed {
+    Some(e) => Err(e)
+    None => Ok(())
+  }
+}
+
+fn id_of(d : Option[ffmpeg_devices::Device]) -> Option[String] {
+  match d {
+    Some(d) => Some(d.id)
+    None => None
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  let done = if args.length() < 3 {
+    print_all(world)
+  } else {
+    let seconds = match args[2].to_int() {
+      Some(n) => n
+      None => 10
+    }
+    record(world, args[1], seconds, if args.length() > 3 { args[3] } else { "screen" }, if args.length() > 4 { args[4] } else { "" })
+  }
+  match done {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "record: " + e.message())
+      1
+    }
+  }
+}

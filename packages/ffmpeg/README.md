@@ -44,12 +44,13 @@ Audio and video files for Pion: see what is in a file, transcode, cut and join, 
 | Read from memory, write into memory | `Reader::open_bytes`; `Writer::open_memory` |
 | Have the output while it is still being encoded, to send it straight to a web page, for one | [`Writer::open_outlet`](#output-while-it-is-made-outlet-writeropen_outlet) |
 | Read a network camera or a live stream, send a live broadcast | `Reader::open_url`, `Writer::open_url` |
+| Record from a camera, a microphone or the screen | [`ffmpeg_devices`](../ffmpeg_devices) (Linux, Windows) |
 | Read a file from the network | Its address is your own: `Reader::open_url`. It came from other people: `Feed`, for which the program fetches the data |
 | Read what is no local file for another reason | `Feed` (the size is known, any part can be asked for) or `Parts` (from the first byte to the last): the program fetches the data |
 
 **Not there yet** (what is marked "in work" is being written):
 
-- Recording from cameras, microphones and the screen
+- Recording from cameras, microphones and the screen on macOS (in work)
 - Playing: sound on a loudspeaker, pictures on a screen (in work)
 - Closed captions, which lie within the data of the pictures (in work)
 - Information on each packet and each frame (in work)

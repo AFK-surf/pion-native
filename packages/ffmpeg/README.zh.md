@@ -44,12 +44,13 @@
 | 从内存读，写进内存 | `Reader::open_bytes`；`Writer::open_memory` |
 | 一边编码一边拿到数据，例如直接送给网页 | [`Writer::open_outlet`](#一边编码一边拿到数据outletwriteropen_outlet) |
 | 读网络摄像头或直播流，把直播推出去 | `Reader::open_url`、`Writer::open_url` |
+| 录摄像头、麦克风或屏幕 | [`ffmpeg_devices`](../ffmpeg_devices/README.zh.md)（Linux、Windows） |
 | 读网上的文件 | 地址是你自己的：`Reader::open_url`；地址是别人给的：`Feed`，数据由你的程序去取 |
 | 读别的不在本地文件里的内容 | `Feed`（知道总大小，可以跳着读）或 `Parts`（从头到尾依次到来）：数据由你的程序去取 |
 
 **还没有的**（标着「在做」的已经在写）：
 
-- 采集：摄像头、麦克风、屏幕
+- 在 macOS 上录摄像头、麦克风和屏幕（在做）
 - 播放：用扬声器放出声音，在屏幕上显示画面（在做）
 - 读出藏在画面数据里的隐藏字幕（在做）
 - 逐个数据包、逐帧的信息（在做）

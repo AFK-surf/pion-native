@@ -66,6 +66,14 @@ extern "C" {
 #define PION_FFMPEG_E_OUTLET_BROKEN (-10093) // to the one who takes: the writer failed, or was closed before `finish`
 #define PION_FFMPEG_E_OUTLET_EMPTY  (-10094) // `outlet_next`: nothing came in that time; ask again
 
+// Cameras, microphones and screens.
+#define PION_FFMPEG_E_NO_DEVICES    (-10121) // no such kind of device: nobody registered those of libavdevice, or this FFmpeg lacks it
+#define PION_FFMPEG_E_DEVICE_MODE   (-10122) // the device does not give that size, rate or number of channels
+#define PION_FFMPEG_E_DEVICE_SILENT (-10123) // it gave nothing for as long as the caller allows
+#define PION_FFMPEG_E_DEVICE_GONE   (-10124) // it was unplugged, or ended by itself
+#define PION_FFMPEG_E_NO_ACCESS     (-10125) // the system does not let this program at it
+#define PION_FFMPEG_E_NO_CAPTURE    (-10126) // nothing here can: another system, or a screen of Wayland
+
 // Filter graphs.
 #define PION_FFMPEG_E_FILTER_REFUSED (-10020) // a filter or an option that reaches outside the graph
 #define PION_FFMPEG_E_NO_FILTER      (-10021) // this FFmpeg build has no such filter
@@ -179,6 +187,40 @@ int64_t pion_ffmpeg_now_ms(void);
 int32_t pion_ffmpeg_bell_ring(int64_t h);
 int64_t pion_ffmpeg_bell_wait(int64_t h, int64_t heard, int64_t timeout_ms);
 int32_t pion_ffmpeg_bell_close(int64_t h);
+
+// Devices as one input. `text`: for each its FFmpeg format and its id, both with their NUL. `cells`: DCFG_CELLS for each,
+// at most one of pictures and one of sound. Only the formats of a short list, only fixed options. Second 0 is when all
+// of them had something; it returns no sooner.
+#define PION_FFMPEG_DCFG_SOUND     0
+#define PION_FFMPEG_DCFG_WIDTH     1 // with HEIGHT; 0 = as the device likes
+#define PION_FFMPEG_DCFG_HEIGHT    2
+#define PION_FFMPEG_DCFG_FPS       3 // FPS / FPS_DEN pictures a second; 0 = as the device likes
+#define PION_FFMPEG_DCFG_FPS_DEN   4
+#define PION_FFMPEG_DCFG_CURSOR    5 // of screens: draw it
+#define PION_FFMPEG_DCFG_X         6 // of screens: the corner of the part wanted
+#define PION_FFMPEG_DCFG_Y         7
+#define PION_FFMPEG_DCFG_RATE      8 // 0 = as the device likes
+#define PION_FFMPEG_DCFG_CHANNELS  9
+#define PION_FFMPEG_DCFG_DELAY_US  10 // sound comes that much later than the device says
+#define PION_FFMPEG_DCFG_SILENT_US 11 // nothing for that long is E_DEVICE_SILENT
+#define PION_FFMPEG_DCFG_CELLS     12
+int64_t pion_ffmpeg_reader_open_devices(const char *text, int64_t text_len, const int64_t *cells, int32_t n,
+                                        const int64_t *cfg);
+// What a reader of devices has done so far, CAPTURE_CELLS; BAD_ARG for any other. Does not wait for a read.
+#define PION_FFMPEG_CAPTURE_STARTED_US      0 // second 0 by the clock that nobody sets
+#define PION_FFMPEG_CAPTURE_DROPPED_FRAMES  1 // no room: the caller read too slowly
+#define PION_FFMPEG_CAPTURE_DROPPED_SAMPLES 2 // .. by the device's rate
+#define PION_FFMPEG_CAPTURE_DAMAGED_FRAMES  3 // the device said so
+#define PION_FFMPEG_CAPTURE_MISSING_FRAMES  4 // by the gaps in the device's times
+#define PION_FFMPEG_CAPTURE_MISSING_SAMPLES 5 // .. filled with silence, by the caller's rate
+#define PION_FFMPEG_CAPTURE_PICTURE_STATUS  6 // why that device gives nothing any more, 0 while nothing is wrong with it
+#define PION_FFMPEG_CAPTURE_SOUND_STATUS    7
+#define PION_FFMPEG_CAPTURE_SURPLUS_SAMPLES 8 // more than time went by: cut out, by the caller's rate
+#define PION_FFMPEG_CAPTURE_CELLS           9
+int32_t pion_ffmpeg_reader_capture(int64_t h, int64_t *cells);
+// The recording ends at this moment. Returns at once; the reader still gives what the devices took until then, pictures
+// and sound to the same moment, and after it its end (0). An error of a device ends the others in the same way.
+int32_t pion_ffmpeg_reader_capture_end(int64_t h);
 
 // Parts: an input whose bytes the caller brings from the first to the last, in pieces, without being asked. `format`:
 // mpegts, mov, aac, mp3, or one without a header (rawvideo, s16le, ...). `bell` rings when the reader has used up a piece and when the parts are over. The reader's

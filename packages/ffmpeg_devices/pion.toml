@@ -1,0 +1,23 @@
+[package]
+name = "ffmpeg_devices"
+version = "0.1.0"
+license = "MIT"
+description = "Cameras, microphones and screens as input of packages/ffmpeg, over FFmpeg's libavdevice: lists them, asks the system for access and opens a picture and a sound on one clock"
+
+[dependencies]
+ffmpeg = { path = "../ffmpeg" }
+
+[link.linux]
+c_sources = ["native/pion_ffmpeg_devices.c"]
+cc_flags = ["-idirafter/usr/include/ffmpeg"]
+libs = ["avdevice", "avformat", "avutil", "dl"]
+
+[link.macos]
+c_sources = ["native/pion_ffmpeg_devices.c"]
+cc_flags = ["-idirafter/opt/homebrew/include", "-idirafter/usr/local/include"]
+flags = ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+libs = ["avdevice", "avformat", "avutil"]
+
+[link.windows]
+c_sources = ["native/pion_ffmpeg_devices.c"]
+libs = ["avdevice", "avformat", "avutil", "user32", "advapi32"]

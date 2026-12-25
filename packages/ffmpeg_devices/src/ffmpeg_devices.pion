@@ -1,0 +1,245 @@
+// Cameras, microphones and screens as input of the package `ffmpeg`.
+//
+// `list` tells what there is, `open` gives a `ffmpeg::Reader` whose `read_frame` waits for what comes next. The work is
+// done in `packages/ffmpeg`, by a thread for each device; this package links FFmpeg's `libavdevice`, which knows them.
+
+import "ffmpeg"
+
+extern "C" fn pion_ffmpeg_devices_register() -> Unit
+extern "C" fn pion_ffmpeg_devices_list(kind : Int, out : Ptr) -> Int
+extern "C" fn pion_ffmpeg_devices_free(p : Ptr) -> Unit
+extern "C" fn pion_ffmpeg_devices_access(kind : Int) -> Int
+
+#derive(Eq)
+pub enum Kind {
+  Camera
+  Microphone
+  Screen
+}
+
+fn Kind::number(self : Kind) -> Int {
+  match self {
+    Camera => 0
+    Microphone => 1
+    Screen => 2
+  }
+}
+
+/// A device that is there now.
+pub val struct Device {
+  pub kind : Kind
+  /// For `open`. It stays the same as long as the device is plugged in; do not take it apart.
+  pub id : String
+  /// For people: `HD Webcam C920`.
+  pub name : String
+  /// The one the system prefers; for cameras under Linux the first.
+  pub is_default : Bool
+  /// Size of a screen in pixels; 0 for others.
+  pub width : Int
+  pub height : Int
+}
+
+/// What this program may do.
+#derive(Eq)
+pub enum Access {
+  Allowed
+  /// The system or its user said no. `ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS).message()` says where to change it.
+  Denied
+  /// Nothing here can: another system, or a screen of Wayland.
+  Unsupported
+}
+
+/// Whether devices of this kind may be used. Asks nobody and opens no device for long.
+pub fn access(kind : Kind) -> Access {
+  match unsafe { pion_ffmpeg_devices_access(kind.number()) } {
+    0 => Access::Allowed
+    1 => Access::Denied
+    _ => Access::Unsupported
+  }
+}
+
+/// The devices of that kind; none is an empty list. Microphones include what Linux calls monitors: what the machine
+/// itself plays.
+pub fn list(kind : Kind) -> Result[Array[Device], ffmpeg::FfmpegError] {
+  let out = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out, 0L, 0L) }
+  let n = unsafe { pion_ffmpeg_devices_list(kind.number(), out) }
+  let text = unsafe { ptr_read_ptr(out, 0L) }
+  unsafe { ptr_free(out) }
+  if n < 0 {
+    return Err(ffmpeg::FfmpegError::NoMemory)
+  }
+  let found : Array[Device] = []
+  if n > 0 {
+    let lines = unsafe { cstr_to_str(text) }
+    unsafe { pion_ffmpeg_devices_free(text) }
+    for line in lines.split("\n") {
+      let f = line.split("\t")
+      if f.length() == 4 {
+        let id = f[0] + " " + f[1]
+        let (width, height) = match place_of(id) {
+          Some(p) => (p.width, p.height)
+          None => (0, 0)
+        }
+        found.push(Device::{ kind, id, name: f[2], is_default: f[3] == "1", width, height })
+      }
+    }
+  }
+  Ok(found)
+}
+
+// Where a screen lies on the desktop: `x11grab :0 0,0,1920x1080`.
+val struct Place {
+  desktop : String
+  x : Int
+  y : Int
+  width : Int
+  height : Int
+}
+
+fn place_of(id : String) -> Option[Place] {
+  let words = id.split(" ")
+  if words.length() != 3 || (words[0] != "x11grab" && words[0] != "gdigrab") {
+    return None
+  }
+  let at = words[2].split(",")
+  if at.length() != 3 {
+    return None
+  }
+  let size = at[2].split("x")
+  if size.length() != 2 {
+    return None
+  }
+  Some(Place::{ desktop: words[1], x: at[0].to_int()?, y: at[1].to_int()?, width: size[0].to_int()?, height: size[1].to_int()? })
+}
+
+/// How to open devices. Make one with `device_options`.
+pub val struct DeviceOptions {
+  /// Size of the pictures. 0 is all of a screen, and what a camera likes. H.264 and most others only take even numbers,
+  /// so with 0 a screen of an odd size lacks its last column or row. A camera that does not have the size is
+  /// `ffmpeg::DEVICE_MODE`; it never gives another one instead.
+  pub width : Int
+  pub height : Int
+  /// Pictures a second, as a fraction. 0 is what a camera likes, and 30 for a screen.
+  pub fps_num : Int
+  pub fps_den : Int
+  /// Of a screen: the corner of the part to take, from the screen's own, with `width` and `height`.
+  pub x : Int
+  pub y : Int
+  /// Of a screen: draw the mouse pointer.
+  pub cursor : Bool
+  /// Samples a second and channels of the microphone. 0 is what the system likes.
+  pub sample_rate : Int
+  pub channels : Int
+  /// Gives the sound that much later. A camera needs some time from the light to the picture, 30 to 100 ms, and does
+  /// not say how much; here the program makes up for it. Below 0, earlier.
+  pub audio_delay_ms : Int
+  /// How long a device may give nothing before that is the error `ffmpeg::DEVICE_SILENT`.
+  pub silent_ms : Int
+}
+
+/// Pictures of that size and rate (0 as in `DeviceOptions`), with the mouse pointer, and an error after 5 seconds of
+/// nothing.
+pub fn device_options(width : Int, height : Int, fps : Int) -> DeviceOptions {
+  DeviceOptions::{
+    width,
+    height,
+    fps_num: fps,
+    fps_den: 1,
+    x: 0,
+    y: 0,
+    cursor: true,
+    sample_rate: 0,
+    channels: 0,
+    audio_delay_ms: 0,
+    silent_ms: 5000,
+  }
+}
+
+fn source(id : String, sound : Bool, o : DeviceOptions) -> Result[ffmpeg::DeviceSource, ffmpeg::FfmpegError] {
+  let cut = id.index_of(" ")
+  if cut <= 0 {
+    return Err(ffmpeg::FfmpegError::BadArg)
+  }
+  let plain = ffmpeg::DeviceSource::{
+    format: id.slice(0, cut),
+    id: id.slice(cut + 1, id.length()),
+    sound,
+    width: o.width,
+    height: o.height,
+    fps_num: o.fps_num,
+    fps_den: o.fps_den,
+    sample_rate: o.sample_rate,
+    channels: o.channels,
+    cursor: o.cursor,
+    x: o.x,
+    y: o.y,
+    delay_us: o.audio_delay_ms.to_int64() * 1000L,
+    silent_us: o.silent_ms.to_int64() * 1000L,
+  }
+  if plain.format != "x11grab" && plain.format != "gdigrab" {
+    return Ok(plain)
+  }
+  match place_of(id) {
+    Some(p) => {
+      let width = if o.width == 0 { (p.width - o.x) / 2 * 2 } else { o.width }
+      let height = if o.height == 0 { (p.height - o.y) / 2 * 2 } else { o.height }
+      if sound || o.x < 0 || o.y < 0 || width <= 0 || height <= 0 || width > p.width - o.x || height > p.height - o.y {
+        return Err(ffmpeg::FfmpegError::BadArg)
+      }
+      Ok(
+        ffmpeg::DeviceSource::{
+          ..plain,
+          id: p.desktop,
+          width,
+          height,
+          fps_num: if o.fps_num == 0 { 30 } else { o.fps_num },
+          fps_den: if o.fps_num == 0 { 1 } else { o.fps_den },
+          x: p.x + o.x,
+          y: p.y + o.y,
+        },
+      )
+    }
+    None => Err(ffmpeg::FfmpegError::BadArg)
+  }
+}
+
+fn allowed(kind : Kind) -> Result[Unit, ffmpeg::FfmpegError] {
+  match access(kind) {
+    Allowed => Ok(())
+    Denied => Err(ffmpeg::FfmpegError::Other(ffmpeg::NO_ACCESS))
+    Unsupported => Err(ffmpeg::FfmpegError::Other(ffmpeg::NO_CAPTURE))
+  }
+}
+
+/// Opens a camera or a screen (`video`), a microphone (`audio`), or one of each, by their `Device.id`. Both are on one
+/// clock: time 0 is when both had something to give, and the sound is kept beside the pictures from then on.
+///
+/// `read_frame` waits for what comes next. `Reader::end_capture` ends a recording with nothing lost; `close` ends it at
+/// once, also on another thread, and returns when the devices are free again. A device that is unplugged is
+/// `ffmpeg::DEVICE_GONE`.
+pub fn open(
+  options : DeviceOptions,
+  video : Option[String] = None,
+  audio : Option[String] = None,
+  read : ffmpeg::ReadOptions = ffmpeg::read_options(),
+) -> Result[ffmpeg::Reader, ffmpeg::FfmpegError] {
+  let sources : Array[ffmpeg::DeviceSource] = []
+  match video {
+    Some(id) => {
+      let s = source(id, false, options)?
+      allowed(if s.format == "x11grab" || s.format == "gdigrab" { Kind::Screen } else { Kind::Camera })?
+      sources.push(s)
+    }
+    None => ()
+  }
+  match audio {
+    Some(id) => {
+      allowed(Kind::Microphone)?
+      sources.push(source(id, true, options)?)
+    }
+    None => ()
+  }
+  unsafe { pion_ffmpeg_devices_register() }
+  ffmpeg::Reader::open_devices(sources.to_imm(), read)
+}

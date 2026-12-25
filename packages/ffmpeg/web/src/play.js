@@ -37,7 +37,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     videoFilters: stream === null ? '' : videoFilters(edit, size, { fromNumber }), audioFilters: audioFilters(edit, fromUs),
   });
   const pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null, none: true, gap: false };
-  const mix = mixFor(ff, sounds, edit, hasSound, fromUs);
+  const mix = mixFor(ff, sounds.map((one) => ({ ...one, cutShort: false })), edit, hasSound, fromUs); // what is there of them, as of the video
   if (!hasSound) mix?.take(false);
   const sound = { untilUs: hasSound || mix ? fromUs : Infinity, ended: mix ? mix.done : !hasSound, gap: false };
   // Nothing in the file is waited for: what is left are sounds laid under the video, which are there at any time.

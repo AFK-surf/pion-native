@@ -1,12 +1,13 @@
 // One export: FFmpeg takes the container apart, runs the filters, does the sound and writes the MP4;
 // the pictures are decoded and encoded by the browser where it can, else by FFmpeg.
 
-import { COPY, FfmpegError, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
+import { COPY, CUT_SHORT, FfmpegError, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { browserError, isMadeRgb, Decoder, decoderFor, encoderFor } from './codecs.js';
 import { AUDIO_BIT_RATE, audioFilters, jobParts, lengthUs, OTHER_PRIMARIES, overlayBox, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor } from './mix.js';
+import { mayBreakOff } from './whole.js';
 
 // WebCodecs' names for pixel formats, and FFmpeg's.
 const FORMATS = {
@@ -529,13 +530,13 @@ export async function copyPictures(ff, { blob, output, info, edit, size, copy, s
     try {
       return work();
     } catch (error) {
-      throw error instanceof FfmpegError && !error.cause && error.code !== NO_MEMORY ? Object.assign(error, { copying: true }) : error;
+      throw error instanceof FfmpegError && !error.cause && error.code !== NO_MEMORY && error.code !== CUT_SHORT ? Object.assign(error, { copying: true }) : error;
     }
   };
   const parts = jobParts(stream, edit, size);
   const copyParts = copy === COPY.ALL ? [{ ...parts[0], endUs: parts.at(-1).endUs }] : parts;
   const job = copying(() => ff.openJob(blob, output, {
-    parts: copyParts, copy, video: true, audio: sound,
+    parts: copyParts, copy, video: true, audio: sound, cutShort: mayBreakOff(info),
     decodeOutside: false, encodeOutside: false, width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0, audioBitRate: AUDIO_BIT_RATE,
     videoFilters: '', audioFilters: audioFilters(edit),
   }));
@@ -590,7 +591,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   const fps = size.fpsNum / size.fpsDen;
   const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { input: ofPart });
   const mix = mixFor(ff, sounds, edit, sound);
-  const job = ff.openJob(jobInputs(inputs), output, {
+  const job = ff.openJob(jobInputs(inputs).map((one, i) => ({ ...one, cutShort: mayBreakOff(inputs[i].info) })), output, {
     parts, joined, video: stream !== null, audio: sound, mix: mix !== null, encodeOutside: encoder !== null,
     width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen,
     videoBitRate: videoBitRate(size, encoder !== null), audioBitRate: AUDIO_BIT_RATE,

@@ -1438,6 +1438,254 @@ test('files that do not say how long they are', async () => {
   assert.ok(Math.abs(live.seconds - 6) < 0.06 && live.audio, `${live.seconds} s`);
 });
 
+/** `name` once more, only up to `share` of it; `out` begins with it. */
+async function cutTo(name, share) {
+  const all = await readFile(join(dir, name));
+  const out = `${Math.round(share * 1e6) / 1e4}-of-${name}`;
+  await writeFile(join(dir, out), all.subarray(0, Math.round(all.length * share)));
+  return out;
+}
+
+/** What an export of `name` came to: its length, or why there is none; and what opening said is missing. */
+const tried = (name, by, edit = {}, options = { copy: 'never' }) => page.run(async (name, by, edit, options) => {
+  const engine = new Engine({ prefer: by === 'ffmpeg' ? { decode: 'ffmpeg', encode: 'ffmpeg' } : {} });
+  try {
+    const media = await engine.open(await bytes(name));
+    const { missing, durationUs } = media;
+    const before = await storedFiles();
+    const how = await media.export(edit, options).then(() => ({ reason: 'none' }), ({ reason, atUs, message }) => ({ reason, atUs, message }));
+    return { missing, durationUs, ...how, left: how.reason !== 'none' && (await storedFiles()) !== before };
+  } catch ({ reason, message }) {
+    return { opening: reason, message };
+  } finally {
+    engine.close();
+  }
+}, name, by, edit, options);
+
+test('of a film that breaks off, what is there is the film, if an index tells', async () => {
+  const at = (name) => join(dir, name);
+  await browserFile();
+  await ffmpeg('-i', at('h264.mp4'), '-c', 'copy', '-movflags', '+faststart', at('front.mp4'));
+  for (const share of [0.1, 0.6, 0.99]) {
+    const name = await cutTo('front.mp4', share);
+    // The packets that are whole, by ffprobe: the film ends with the first one of either stream that is not.
+    const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'packet=dts_time,pos,size', '-of', 'csv=p=0', at('front.mp4')]);
+    const size = (await readFile(at(name))).length;
+    const gone = stdout.trim().split('\n').map((line) => line.split(',').map(Number)).filter(([, bytes, pos]) => pos + bytes > size).map(([dts]) => Math.max(0, dts));
+    const ends = Math.min(...gone);
+    assert.ok(ends < 5.99, `${ends}`);
+    const media = await page.run(async (name) => {
+      const { missing, durationUs } = await load(name);
+      return { missing, durationUs };
+    }, name);
+    assert.ok(Math.abs(media.durationUs / S - ends) < 0.001 && media.missing.fromUs === media.durationUs, `${share}: ${JSON.stringify(media)}, not ${ends}`);
+    assert.ok(Math.abs(media.missing.lengthUs - 6 * S) < 0.05 * S);
+    if (ends < 0.1) continue;
+    for (const by of ['browser', 'ffmpeg']) {
+      const r = await exported(name, `whole-${by}.mp4`, {}, {}, by);
+      assert.ok(Math.abs(r.seconds - ends) < 0.06 && Math.abs(Number(r.video.nb_read_frames) - ends * 25) <= 1.01, `${share}, ${by}: ${r.seconds} s, ${r.video.nb_read_frames} pictures, not ${ends} s`);
+      assert.ok(Math.abs(Number(r.audio.duration) - ends) < 0.06, `${share}, ${by}: ${r.audio.duration} s of sound`);
+      const last = (Math.floor(ends * 25) - 1) / 25;
+      const off = difference(await still(r.path, last), await still(at('front.mp4'), last), 3);
+      assert.ok(off < 4, `${share}, ${by}: the last picture is off by ${off}`);
+    }
+  }
+  // Behind all the rest the index is what is missing, or a piece of it. FFmpeg opens one that has the pictures, and not the sound.
+  await ffmpeg('-i', at('h264.mp4'), '-c', 'copy', at('behind.mp4'));
+  const all = await readFile(at('behind.mp4'));
+  const boxes = (from, end) => {
+    const found = [];
+    for (let i = from; i < end; i += all.readUInt32BE(i)) found.push({ type: all.toString('latin1', i + 4, i + 8), at: i });
+    return found;
+  };
+  const moov = boxes(0, all.length).find(({ type }) => type === 'moov').at;
+  const inside = boxes(moov + 8, all.length);
+  const [, sound] = inside.filter(({ type }) => type === 'trak');
+  const tags = inside.find(({ type }) => type === 'udta');
+  const opened = async (size) => tried(await cutTo('behind.mp4', size / all.length), 'browser');
+  for (const size of [0.1 * all.length, 0.6 * all.length, moov, moov + 60, sound.at, sound.at + 60, sound.at + 600]) {
+    const r = await opened(size);
+    assert.equal(r.opening, 'incomplete', `${size} of ${all.length}: ${JSON.stringify(r)}`);
+  }
+  const untagged = await opened(tags.at + 20); // nothing of the film is missing
+  assert.deepEqual([untagged.missing, untagged.reason], [null, 'none'], JSON.stringify(untagged));
+});
+
+test('an export says from when on a film is missing that breaks off where no index tells', async () => {
+  const at = (name) => join(dir, name);
+  await browserFile();
+  await ffmpeg('-i', at('h264.mp4'), '-c', 'copy', at('film.mkv'));
+  await ffmpeg('-i', at('h264.mp4'), '-c', 'copy', '-movflags', 'frag_keyframe+empty_moov', at('fragments.mp4'));
+  await ffmpeg('-i', at('h264.mp4'), '-c', 'copy', at('film.ts'));
+  for (const name of ['film.mkv', 'fragments.mp4']) {
+    for (const by of ['browser', 'ffmpeg']) {
+      const whole = await tried(name, by);
+      assert.deepEqual([whole.missing, whole.reason], [null, 'none'], `${name}, ${by}: ${whole.message}`);
+    }
+    for (const share of [0.1, 0.6, 0.99]) {
+      const part = await cutTo(name, share);
+      const { stdout } = await run('ffprobe', ['-v', 'quiet', '-show_entries', 'packet=pts_time,duration_time,stream_index', '-of', 'csv=p=0', at(part)]).catch((error) => error);
+      const until = [0, 0];
+      for (const line of stdout.trim().split('\n').filter(Boolean)) {
+        const [stream, pts, duration] = line.split(',').map(Number);
+        if (pts + duration > until[stream]) until[stream] = pts + duration;
+      }
+      const ends = Math.min(...until);
+      for (const by of ['browser', 'ffmpeg']) {
+        const r = await tried(part, by);
+        if (name === 'fragments.mp4') { // as FFmpeg writes them they do not say how long all is
+          if (ends === 0) { // the first fragment is not whole, and has its sound behind its pictures
+            assert.equal(r.opening, 'incomplete', `${part}: ${JSON.stringify(r)}`);
+            continue;
+          }
+          assert.deepEqual([r.reason, r.missing, Math.abs(r.durationUs / S - ends) < 0.05], ['none', { fromUs: r.durationUs, lengthUs: null }, true], `${part}: ${JSON.stringify(r)}, not ${until}`);
+          continue;
+        }
+        assert.ok(r.missing && r.missing.fromUs === null, `${part}: ${JSON.stringify(r)}`);
+        if (Math.max(...until) > 5.85) continue; // next to nothing is lost
+        assert.deepEqual([r.reason, r.left], ['incomplete', false], `${part}, ${by}: ${JSON.stringify(r)}`);
+        assert.ok(Math.abs(r.atUs / S - ends) < 0.15 && r.message.includes(' s into it'), `${part}, ${by}: ${r.atUs} (${r.message}), not ${ends}`);
+        // What lies before that is as good as ever.
+        if (ends > 1) assert.equal((await tried(part, by, { parts: [{ startUs: 0, endUs: r.atUs }] })).reason, 'none');
+      }
+    }
+  }
+  // A transport stream never says how long it is: the film is as long as what is there.
+  for (const share of [0.1, 0.6, 0.99]) {
+    const part = await cutTo('film.ts', share);
+    const r = await tried(part, 'browser');
+    assert.ok(r.missing === null && r.reason === 'none' && r.durationUs < (share + 0.15) * 6 * S, `${part}: ${JSON.stringify(r)}`);
+  }
+});
+
+/** Rows of ffprobe: `stream_index,dts_time,duration_time,size,pos`. What only leads in to the sound has no duration. */
+const packetsOf = (rows) => rows.trim().split('\n').map((row) => row.split(',').map((v) => Number(v) || 0))
+  .map(([stream, dts, duration, bytes, pos]) => ({ stream, dts, bytes, pos, ends: dts + duration }));
+
+test('the copy of a film that breaks off has no packet of which only a part is there', async () => {
+  const at = (name) => join(dir, name);
+  await browserFile();
+  for (const [name, flags] of [['front.mp4', '+faststart'], ['fragments.mp4', 'frag_keyframe+empty_moov']]) {
+    await ffmpeg('-i', at('h264.mp4'), '-c', 'copy', '-movflags', flags, at(name));
+    const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'packet=stream_index,dts_time,duration_time,pos,size', '-of', 'csv=p=0', at(name)]);
+    const packets = packetsOf(stdout);
+    const all = await readFile(at(name));
+    // In the middle of a picture and in that of a piece of sound.
+    for (const stream of [0, 1]) {
+      const cut = packets.find((p) => p.stream === stream && p.dts >= 3.5);
+      const size = cut.pos + Math.floor(cut.bytes / 2);
+      const part = `half-${stream}-${name}`;
+      await writeFile(at(part), all.subarray(0, size));
+      const r = await exported(part, `copy-${part}`, {}, { copy: 'auto', videoBitRate: 1e9 }); // which asks FFmpeg whether all of it can be decoded
+      assert.ok(r.copied, `${part}: ${JSON.stringify(r)}`);
+      // As far as there are pictures and sound (in a fragment the sound may come behind all pictures), or on to the next key
+      // picture, where a copy may end.
+      const there = packets.filter((p) => p.pos + p.bytes <= size);
+      const heard = Math.max(...there.filter((p) => p.stream === 1).map((p) => p.ends));
+      const pictures = there.filter((p) => p.stream === 0);
+      const [least, most] = [pictures.filter((p) => p.dts < heard).length, pictures.length];
+      const made = Number(r.video.nb_read_frames);
+      assert.ok(made >= least && made <= most, `${part}: ${made} pictures, not ${least} to ${most}`);
+    }
+  }
+});
+
+test('a film in fragments that breaks off between two of them is told by the list at its beginning', async () => {
+  const at = (name) => join(dir, name);
+  await browserFile();
+  await ffmpeg('-i', at('h264.mp4'), '-c', 'copy', '-movflags', 'dash+global_sidx', '-frag_duration', '1000000', at('listed.mp4'));
+  const all = await readFile(at('listed.mp4'));
+  const fragments = [];
+  for (let i = 0; i + 8 <= all.length; i += all.readUInt32BE(i)) if (all.toString('latin1', i + 4, i + 8) === 'moof') fragments.push(i);
+  assert.ok(fragments.length > 5, `${fragments}`);
+  assert.deepEqual([(await tried('listed.mp4', 'browser')).missing, (await tried('listed.mp4', 'browser')).reason], [null, 'none']);
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'packet=stream_index,dts_time,duration_time,pos,size', '-of', 'csv=p=0', at('listed.mp4')]);
+  const packets = packetsOf(stdout);
+  const film = await exported('listed.mp4', 'of-listed.mp4', {}, { copy: 'never' });
+  // Between two of them, and in what one begins with: FFmpeg only sees those before.
+  for (const size of [fragments[2], fragments[3], fragments.at(-2), fragments.at(-1), fragments[4] + 60]) {
+    const part = await cutTo('listed.mp4', size / all.length);
+    const there = packets.filter((p) => p.pos + p.bytes <= size);
+    const ends = Math.min(...[0, 1].map((stream) => Math.max(0, ...there.filter((p) => p.stream === stream).map((p) => p.ends))));
+    for (const options of [{ copy: 'never' }, { copy: 'auto', videoBitRate: 1e9 }]) {
+      const r = await tried(part, 'browser', {}, options);
+      assert.ok(r.missing?.lengthUs === null && r.missing.fromUs === r.durationUs && Math.abs(r.durationUs / S - ends) < 0.05, `${size}: ${JSON.stringify(r)}, not ${ends}`);
+      assert.equal(r.reason, 'none', `${size}: ${JSON.stringify(r)}`);
+    }
+    const made = await exported(part, `of-${part}`, {}, { copy: 'never' });
+    assert.ok(Math.abs(made.seconds - ends) < 0.06, `${size}: ${made.seconds} s, not ${ends}`);
+    const last = (Math.floor(ends * 25) - 1) / 25;
+    const off = difference(await still(made.path, last), await still(film.path, last), 3);
+    assert.ok(off < 4, `${size}: the last picture is off by ${off}`);
+  }
+});
+
+test('a film of thousands of fragments opens as fast as without the look at its end', async () => {
+  const at = (name) => join(dir, name);
+  await ffmpeg('-f', 'lavfi', '-i', 'color=c=gray:s=64x36:r=5:d=7200', '-c:v', 'mpeg4', '-g', '5', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', at('thousands.mp4'));
+  const all = await readFile(at('thousands.mp4'));
+  await writeFile(at('thousands-cut.mp4'), all.subarray(0, all.length - 1000));
+  const r = await page.run(async () => {
+    const { isCutShort } = await import('/src/whole.js');
+    const out = {};
+    for (const name of ['thousands.mp4', 'thousands-cut.mp4']) {
+      const file = await bytes(name);
+      const [opening, looking] = [[], []];
+      for (let i = 0; i < 5; i++) {
+        const engine = new Engine();
+        await engine.load();
+        let t = performance.now();
+        const media = await engine.open(file);
+        opening.push(performance.now() - t);
+        out[name] = { missing: media.missing !== null };
+        engine.close();
+        t = performance.now();
+        await isCutShort(file, 'mov,mp4');
+        looking.push(performance.now() - t);
+      }
+      const middle = (a) => a.sort((x, y) => x - y)[2];
+      Object.assign(out[name], { opening: middle(opening), looking: middle(looking) });
+    }
+    return out;
+  });
+  assert.deepEqual([r['thousands.mp4'].missing, r['thousands-cut.mp4'].missing], [false, true]);
+  // Without the look opening takes the rest of that time. Going through all of them took 20 to 100 times as long.
+  for (const { opening, looking } of Object.values(r)) assert.ok(looking < 0.5 * (opening - looking), JSON.stringify(r));
+});
+
+test('an export says that a sound under the video breaks off, and joined files lack nothing', async () => {
+  await browserFile();
+  await ffmpeg('-i', join(dir, 'h264.mp4'), '-c', 'copy', join(dir, 'film.mkv'));
+  const part = await cutTo('film.mkv', 0.6);
+  const r = await page.run(async (name) => {
+    const [video, sound] = [await load('h264.mp4'), await load(name)];
+    const how = (options) => video.export({}, { sounds: [{ media: sound, ...options }] }).then(() => ['none'], ({ reason, sound, file, atUs }) => [reason, sound, file ?? null, atUs]);
+    const reel = engines.browser.join({ 1: video });
+    const out = { all: await how({}), begin: await how({ endUs: 2e6 }), played: await video.play({ parts: [{ startUs: 0, endUs: 0.5e6 }] }, { sounds: [{ media: sound, startUs: 5e6 }], onPicture: (picture) => picture.close() }).done, joined: reel.missing };
+    reel.close();
+    await video.close();
+    await sound.close();
+    return out;
+  }, part);
+  assert.deepEqual(r.all.slice(0, 3), ['incomplete', 0, null], JSON.stringify(r));
+  assert.ok(r.all[3] > 2 * S && r.all[3] < 5 * S, JSON.stringify(r));
+  assert.deepEqual([r.begin, r.played, r.joined], [['none'], 'ended', null]);
+});
+
+test('a film that is damaged in its middle does not count as one that breaks off', async () => {
+  await browserFile();
+  await ffmpeg('-i', join(dir, 'h264.mp4'), '-c', 'copy', '-movflags', '+faststart', join(dir, 'front.mp4'));
+  await ffmpeg('-i', join(dir, 'h264.mp4'), '-c', 'copy', join(dir, 'film.mkv'));
+  for (const name of ['front.mp4', 'film.mkv']) {
+    const all = await readFile(join(dir, name));
+    all.fill(0x55, Math.round(all.length * 0.5), Math.round(all.length * 0.55));
+    await writeFile(join(dir, `damaged-${name}`), all);
+    const r = await tried(`damaged-${name}`, 'browser');
+    assert.deepEqual([r.missing, r.reason], [null, 'none'], JSON.stringify(r));
+    assert.ok(Math.abs(r.durationUs - 6 * S) < 0.05 * S);
+  }
+});
+
 test('a sound that nothing can decode does not stop the picture', async () => {
   const r = await exported('odd-sound.mkv', 'without-sound.mp4', { parts: [{ startUs: S, endUs: 2 * S }] });
   assert.deepEqual([r.video.nb_read_frames, r.audio], ['25', undefined]);

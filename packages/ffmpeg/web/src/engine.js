@@ -17,10 +17,11 @@ import {
 import { MEMORY_LIMIT, reserve } from './files.js';
 import { heard } from './mix.js';
 import { Playback } from './playback.js';
+import { mayBreakOff } from './whole.js';
 
-/** `reason`: cancelled, closed, busy, not-a-video, no-decoder, no-picture, no-sound, bad-edit, no-space, file-gone, out-of-memory or failed. */
+/** `reason`: cancelled, closed, busy, not-a-video, no-decoder, no-picture, no-sound, bad-edit, no-space, file-gone, incomplete, out-of-memory or failed. */
 export class EngineError extends Error {
-  constructor({ reason, code, message, outside, file, sound }) {
+  constructor({ reason, code, message, outside, file, sound, atUs }) {
     super(message);
     this.name = 'EngineError';
     this.reason = reason;
@@ -28,6 +29,7 @@ export class EngineError extends Error {
     this.outside = outside; // 'decode', 'encode' or 'draw', where it was the browser
     if (file !== undefined) this.file = file; // of joined ones, the number of the one that it is about
     this.sound = sound; // the number of the one among `sounds` that it was, where it was one
+    this.atUs = atUs ?? null; // how far the file could be read, where reading it failed
   }
 }
 
@@ -164,6 +166,8 @@ class Media {
     const audio = info.audio === null ? null : info.streams[info.audio];
     this.stream = video;
     this.durationUs = info.durationUs;
+    /** What is not there of a file that breaks off, or null: `{ fromUs, lengthUs }`, see README.md. */
+    this.missing = info.missing;
     this.format = info.format;
     /** Of the whole file, in bits per second. */
     this.bitRate = info.bitRate > 0 ? info.bitRate : Math.round((blob.size * 8e6) / info.durationUs);
@@ -263,7 +267,7 @@ class Media {
       if (!(media instanceof Media) || media.files !== undefined) throw no('bad-edit', `edit.sounds[${index}].media is not possible`, index);
       if (media.closing !== null) throw no('closed', 'The file is closed.', index);
       if (!media.audio?.decodable) throw no(media.audio ? 'no-decoder' : 'no-sound', 'The file has no sound that can be used.', index);
-      return { ...checked(() => completeSound(sound, index, media.durationUs), { sound: index }), blob: media.blob, index };
+      return { ...checked(() => completeSound(sound, index, media.durationUs), { sound: index }), blob: media.blob, index, cutShort: mayBreakOff(media) };
     }), all);
   }
 
@@ -470,4 +474,4 @@ class Reel extends Media {
   // To `close` it is to end what is made of the files together, but not an export; they stay open.
 }
 
-const NOTHING = { streams: [], video: null, audio: null, durationUs: 0, format: '', bitRate: 1 };
+const NOTHING = { streams: [], video: null, audio: null, durationUs: 0, format: '', bitRate: 1, missing: null };

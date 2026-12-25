@@ -6570,6 +6570,105 @@ static void test_cues_read(void) {
     }
 }
 
+// How `graph`, which may read `script`, the folder `fonts` and the file `font`, draws on a black picture: how many of its
+// pixels are light, and in `box` the first and last column and row that has one.
+enum { TW = 640, TH = 360 };
+static int drawn(const char *text, const char *script, const char *fonts, const char *font, uint8_t **out, int *box) {
+    static const int64_t cfg[] = {1, 1, 3, 0, PION_FFMPEG_KIND_VIDEO, TW, TH, FPS, 1, 0, 0, 0};
+    static uint8_t rgba[TW * TH * 4];
+    char names[2048];
+    int len = snprintf(names, sizeof(names), "in%c%s%c%s%c%s", 0, script, 0, fonts, 0, font) + 1;
+    int64_t f = graph(text, names, len, cfg), info[9];
+    if (f <= 0) {
+        fprintf(stderr, "%s: ", text);
+        EQ(f, 1);
+    }
+    for (int i = 0; i < TW * TH; i++) {
+        rgba[i * 4 + 3] = 255;
+    }
+    EQ(pion_ffmpeg_filter_video(f, 0, rgba, sizeof(rgba), TW, TH, 500000), 1);
+    EQ(pion_ffmpeg_filter_end(f, 0), 0);
+    EQ(pion_ffmpeg_filter_next(f, out, info), sizeof(rgba));
+    EQ(pion_ffmpeg_filter_close(f), 0);
+    int light = 0;
+    box[0] = TW, box[1] = -1, box[2] = TH, box[3] = -1;
+    for (int i = 0; i < TW * TH; i++) {
+        if ((*out)[i * 4] > 128) {
+            int x = i % TW, y = i / TW;
+            light++;
+            box[0] = x < box[0] ? x : box[0];
+            box[1] = x > box[1] ? x : box[1];
+            box[2] = y < box[2] ? y : box[2];
+            box[3] = y > box[3] ? y : box[3];
+        }
+    }
+    return light;
+}
+
+// PION_FFMPEG_TEST_FONT: the full path of a font with Chinese, in a folder of fonts. Chinese is written into a picture with
+// it, by `subtitles` and `drawtext`, which a build without them then fails; without that font nothing is tested.
+// PION_FFMPEG_TEST_FONT_NAME: its name, which `subtitles` has to be told: SRT files ask for Arial.
+static void test_chinese(void) {
+    const char *font = getenv("PION_FFMPEG_TEST_FONT"), *name = getenv("PION_FFMPEG_TEST_FONT_NAME");
+    if (font == NULL || *font == 0) {
+        puts("skipped: Chinese in pictures, no font named");
+        return;
+    }
+    char script[512], fonts[512], text[4096], quoted_font[1024];
+    at(script, "zh.srt");
+    snprintf(fonts, sizeof(fonts), "%s", font);
+    char *end = strrchr(fonts, '/');
+#if defined(_WIN32)
+    char *other = strrchr(fonts, '\\');
+    end = end == NULL || (other != NULL && other > end) ? other : end;
+#endif
+    CHECK(end != NULL);
+    *end = 0;
+    snprintf(quoted_font, sizeof(quoted_font), "%s", quoted(font));
+    // The same characters in another order: a font without them would show the same boxes twice. Then a line that is too
+    // long and has no space to end it at.
+    static const char *const LINES[] = {"\xE5\xAD\x97\xE5\xB9\x95\xE5\x86\x99\xE8\xBF\x9B\xE7\x94\xBB\xE9\x9D\xA2", // 字幕写进画面
+                                        "\xE7\x94\xBB\xE9\x9D\xA2\xE5\x86\x99\xE8\xBF\x9B\xE5\xAD\x97\xE5\xB9\x95", // 画面写进字幕
+                                        NULL};
+    for (int way = 0; way < 2; way++) {
+        uint8_t *out[3] = {NULL, NULL, NULL};
+        int box[3][4], light[3];
+        for (int i = 0; i < (way == 0 ? 3 : 2); i++) {
+            FILE *f = fopen(script, "wb");
+            CHECK(f != NULL && fputs("1\n00:00:00,000 --> 00:00:01,000\n", f) >= 0);
+            for (int k = 0; k < (i == 2 ? 12 : 1); k++) {
+                CHECK(fputs(LINES[i % 2], f) >= 0);
+            }
+            CHECK(fputs(way == 0 ? "\n" : "", f) >= 0 && fclose(f) == 0);
+            if (way == 0) {
+                snprintf(text, sizeof(text), "subtitles=%s", quoted(script));
+                snprintf(text + strlen(text), sizeof(text) - strlen(text), ":fontsdir=%s", quoted(fonts));
+                if (name != NULL && *name != 0) {
+                    snprintf(text + strlen(text), sizeof(text) - strlen(text), ":force_style='FontName=%s'", name);
+                }
+            } else {
+                snprintf(text, sizeof(text), "drawtext=fontfile=%s:fontsize=32:fontcolor=white:x=20:y=20:text=%s", quoted_font, LINES[i % 2]);
+            }
+            light[i] = drawn(text, script, fonts, font, &out[i], box[i]);
+        }
+        for (int i = 0; i < 2; i++) {
+            CHECK(light[i] > 150 && box[i][0] > 0 && box[i][1] < TW - 1);
+            CHECK(box[i][1] - box[i][0] > 4 * (box[i][3] - box[i][2])); // six characters beside each other
+        }
+        CHECK(near(light[0], light[1], light[0] / 5)); // the same strokes
+        CHECK(memcmp(out[0], out[1], TW * TH * 4) != 0);
+        if (way == 0) {
+            CHECK(light[2] > light[0] * 8 && box[2][0] > 0 && box[2][1] < TW - 1); // nothing is cut off
+            CHECK(box[2][3] - box[2][2] > 2 * (box[0][3] - box[0][2]));              // but on several lines
+        }
+        for (int i = 0; i < 3; i++) {
+            pion_ffmpeg_free(out[i]);
+        }
+    }
+    CHECK(unlink(script) == 0);
+    puts("ok Chinese in pictures");
+}
+
 int main(void) {
 #if defined(_WIN32)
     snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
@@ -6613,6 +6712,7 @@ int main(void) {
     test_float_sound();
     test_filter_files();
     test_filter_listed();
+    test_chinese();
     test_filter_model();
     test_filter_times();
     test_filter_loops();

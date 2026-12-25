@@ -34,6 +34,8 @@ and copy the libraries next to the program, into the directory that `rpaths` nam
 | Files | all | mp4, m4a, mov, 3gp, mkv, mka, webm, ts, mp3, aac, wav, flac, ogg, gif, avi, images |
 | Filters | all that LGPL allows | about 110 common ones |
 
+Neither can write text into pictures. `full-text` and `slim-text` can, and are the same otherwise; see [Text and subtitles](#text-and-subtitles).
+
 FFmpeg has no H.264 or H.265 encoder of its own, and the usual ones are GPL. The system's encoder does it instead:
 
 | System | Encoder |
@@ -57,9 +59,59 @@ How far each target is proven:
 | iOS arm64 | the tests and the example link; not run |
 | Windows x86_64 | the C tests on Windows Server, encoding H.264 with Media Foundation in software: `slim` in CI, `full` in one separate run, with the example; no graphics card |
 | Linux arm64 | built; not run |
+| `full-text`, `slim-text` | Linux x86_64: all of the tests above, and Chinese drawn by `subtitles` and `drawtext`. macOS arm64: the C tests, Chinese included. Windows x86_64: the same with `slim-text` under wine, but for one refusal that wine words otherwise. iOS, Android, Linux arm64: built; not run |
 | VAAPI encoding | not verified on a device; copying pictures to one and back is tested with a mock libva, as before 2.21 (Debian 12, Ubuntu 24.04) and newer |
 
 libva is loaded when it is first used, so a Linux program starts without it. `libopenh264` is there for Linux machines without such a device; see below. The Linux libraries need glibc 2.31 or later.
+
+### Text and subtitles
+
+`full-text` and `slim-text` have three filters more: `subtitles` and `ass` burn a subtitle file into the pictures, `drawtext` writes a line of text. Shaping (Arabic, Indic scripts), text from right to left and lines of Chinese or Japanese that have no space to end at are in. Colour emoji are not. The subtitle file has to be UTF-8.
+
+A font is never part of it:
+
+| | Where fonts come from |
+| --- | --- |
+| `subtitles`, `ass` on Windows, macOS, iOS | the system's, and the folder `fontsdir` if one is given |
+| `subtitles`, `ass` on Linux, Android | only the folder `fontsdir`, and fonts that the subtitle file brings, by the name the subtitles ask for |
+| `drawtext` everywhere | the file `fontfile`, which has to be named. Of a `.ttc` with several fonts it takes the first, which in `NotoSansCJK-Regular.ttc` is the Japanese one: for Chinese shapes name a file with that font alone |
+
+Name the font of Chinese, Japanese or Korean text yourself, on every system. An SRT file asks for Arial, which has none of these characters. On Linux and Android nothing stands in for a font that is not there, and macOS (seen on 27) offers one in its place that FreeType cannot open. The whole text is then missing from the picture, Latin letters too. A font that is there but lacks the characters shows boxes in their place. Neither is an error: for `subtitles` and `ass` FFmpeg logs a warning, which is printed only after `set_log_level(Warning)`, and `drawtext` says nothing at all. So look at a picture once for each font and language. `force_style` names the font. On macOS it can be one of the system's, `Heiti SC` or `Hiragino Sans GB`, and needs no `fontsdir` then. The styles of an ASS script name their own, and `force_style` replaces those too:
+
+```pion
+let fonts = "/opt/app/fonts" // with NotoSansCJK-Regular.ttc in it, for example
+let text = ffmpeg::filter_path(srt)
+let graph = "subtitles=\{text}:fontsdir=\{ffmpeg::filter_path(fonts)}:force_style='FontName=Noto Sans CJK SC'"
+let f = ffmpeg::Filter::open(graph, [video], files=[srt, fonts])?
+```
+
+What they add, in KB (1024 bytes):
+
+| | The six libraries | With text | More | The packed archive |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x86_64, `slim` | 14,640 | 17,235 | +2,595 (+18%) | +881 |
+| Linux x86_64, `full` | 29,112 | 31,703 | +2,591 (+9%) | +880 |
+| Linux arm64, `slim` | 11,220 | 13,678 | +2,459 (+22%) | +827 |
+| Windows x86_64, `slim` | 14,090 | 16,546 | +2,456 (+17%) | +837 |
+| Windows x86_64, `full` | 28,798 | 31,252 | +2,454 (+9%) | +873 |
+| macOS arm64, `slim` | 11,172 | 13,465 | +2,293 (+21%) | +708 |
+| macOS arm64, `full` | 24,773 | 27,049 | +2,276 (+9%) | +690 |
+| iOS arm64, `slim` | 10,963 | 13,190 | +2,227 (+20%) | +693 |
+| Android arm64, `slim` | 11,027 | 13,480 | +2,453 (+22%) | +750 |
+
+The builds without `-text` are as before.
+
+| Library | Version | Licence |
+| --- | --- | --- |
+| libass | 0.17.5 | ISC |
+| FreeType | 2.15.0 | FreeType Licence (its other choice, GPL 2, is not taken) |
+| HarfBuzz | 15.2.0 | "Old MIT" |
+| FriBidi | 1.0.18 | LGPL 2.1 or later |
+| libunibreak | 8.0.1 | zlib |
+
+FFmpeg's configure counts none of them as GPL or nonfree, nor asks for LGPL 3 because of one. FriBidi asks for the same as FFmpeg does, and since it lies in `avfilter`, which the user can replace, the same steps satisfy it. The others ask only that their notices go along: they are in `licenses/`, with those of single files that have their own.
+
+FreeType's licence asks for one thing more, that the program's documentation names it: "Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved." For this condition FreeType itself and the FSF call the licence compatible with GPL 3, but not with GPL 2. LGPL 2.1 forbids further restrictions in words like those of GPL 2, so read strictly it does not go together with FreeType's licence either. FFmpeg and FriBidi are under LGPL 2.1 *or later*: who wants to be on the safe side ships the `-text` builds under LGPL 3. That is an opinion, not legal advice: have it checked before you sell a program with them.
 
 ### OpenH264 on Linux
 
@@ -92,7 +144,7 @@ The licence is LGPL 2.1 ([text](https://www.gnu.org/licenses/old-licenses/lgpl-2
 2. Offer the exact sources where the program is offered: the archives of `sources.tsv` and this directory (`build.sh`, `shims/`, `Containerfile`).
 3. Allow in the terms of use that users modify the program for their own use, and reverse engineer it to debug such changes.
 4. Leave the libraries as separate files under their names, and do not stop a user's own build of them from loading. On macOS the hardened runtime does stop it: such a program needs the `com.apple.security.cs.disable-library-validation` entitlement.
-5. Credit the Independent JPEG Group in the program's documentation: a few files of FFmpeg are based on its work.
+5. Credit the Independent JPEG Group in the program's documentation: a few files of FFmpeg are based on its work. With a `-text` build credit FreeType there too, in the words [above](#text-and-subtitles).
 6. On iOS users cannot replace a library in a signed app: also offer what is needed to link and sign the app again with a changed FFmpeg. Whether the App Store's terms agree with the LGPL is disputed; ask a lawyer first.
 
 ### Patents (not legal advice)

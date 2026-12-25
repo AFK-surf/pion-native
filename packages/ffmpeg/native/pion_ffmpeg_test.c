@@ -1023,6 +1023,69 @@ static void test_transcode(void) {
            (double)duration / 1e6, codec);
 }
 
+// What is written on the frame that came out last, "" if nothing is: `key` and its value, or whether it is there.
+static int noted(int64_t f, const char *key, const char **value) {
+    static char text[4096];
+    uint8_t *notes = NULL;
+    int64_t n = pion_ffmpeg_filter_notes(f, &notes);
+    CHECK(n >= 0 && n < (int64_t)sizeof(text) && notes != NULL);
+    memcpy(text, notes, (size_t)n);
+    pion_ffmpeg_free(notes);
+    int found = 0;
+    for (int64_t at = 0; at < n;) {
+        const char *name = text + at;
+        at += (int64_t)strlen(name) + 1;
+        CHECK(at < n);
+        if (strcmp(name, key) == 0) {
+            found = 1;
+            *value = text + at;
+        }
+        at += (int64_t)strlen(text + at) + 1;
+    }
+    return *key == 0 ? n > 0 : found;
+}
+
+// A filter's notes belong to the frame that came out last: none before the first, none after the end.
+static void test_filter_notes(void) {
+    static uint8_t rgba[W * H * 4];
+    int64_t info[9];
+    uint8_t *out = NULL;
+    const char *value = NULL;
+    EQ(pion_ffmpeg_filter_notes(0, &out), PION_FFMPEG_E_BAD_HANDLE);
+    int64_t f = graph1("metadata=add:key=lavfi.first:value=100:enable='not(mod(n,2))'");
+    CHECK(f > 0);
+    EQ(pion_ffmpeg_filter_notes(f, NULL), PION_FFMPEG_E_BAD_ARG);
+    CHECK(!noted(f, "", &value));
+    int sent = 0, got = 0;
+    for (;;) {
+        int64_t n = pion_ffmpeg_filter_next(f, &out, info);
+        if (n == 0 && info[0] == 0) {
+            break;
+        }
+        if (n == 0) {
+            EQ(info[0], -1);
+            if (sent == 4) {
+                EQ(pion_ffmpeg_filter_end(f, 0), 0);
+                continue;
+            }
+            paint(rgba, sent++);
+            EQ(pion_ffmpeg_filter_video(f, 0, rgba, sizeof(rgba), W, H, PION_FFMPEG_UNKNOWN), 1);
+            continue;
+        }
+        CHECK(n > 0);
+        pion_ffmpeg_free(out);
+        EQ(noted(f, "lavfi.first", &value), got % 2 == 0);
+        if (got % 2 == 0) {
+            CHECK(strcmp(value, "100") == 0);
+        }
+        got++;
+    }
+    EQ(got, 4);
+    CHECK(!noted(f, "", &value));
+    EQ(pion_ffmpeg_filter_close(f), 0);
+    EQ(pion_ffmpeg_filter_notes(f, &out), PION_FFMPEG_E_BAD_HANDLE);
+}
+
 static void test_filter(void) {
     static uint8_t rgba[W * H * 4];
     static const int64_t two[] = {2, 1, 0, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0,
@@ -4930,6 +4993,7 @@ int main(void) {
     test_far_times();
     test_race();
     test_filter();
+    test_filter_notes();
     test_transcode();
     test_filter_files();
     test_filter_listed();

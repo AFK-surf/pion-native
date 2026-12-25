@@ -52,6 +52,7 @@ extern "C" fn pion_ffmpeg_filter_video(h : Int64, index : Int, rgba : Ptr, len :
 extern "C" fn pion_ffmpeg_filter_audio(h : Int64, index : Int, pcm : Ptr, len : Int64, rate : Int, channels : Int, pts_us : Int64) -> Int
 extern "C" fn pion_ffmpeg_filter_end(h : Int64, index : Int) -> Int
 extern "C" fn pion_ffmpeg_filter_next(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_filter_notes(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_close(h : Int64) -> Int
 
 let E_BAD_HANDLE : Int = -10001
@@ -555,9 +556,8 @@ pub fn Reader::cover(self : Reader) -> Result[Option[Bytes], FfmpegError] {
   Ok(Some(out))
 }
 
-fn Reader::tags(self : Reader, index : Int) -> Result[ImmArray[(String, String)], FfmpegError] {
-  let cell = unsafe { ptr_alloc(8L) }
-  let n = unsafe { pion_ffmpeg_reader_tags(self.handle, index, cell) }
+// The names and values that a call put into `cell`, of `n` bytes in all, or its error. Frees both.
+unsafe fn take_pairs(cell : Ptr, n : Int64) -> Result[Array[(String, String)], FfmpegError] {
   let text = unsafe { ptr_read_ptr(cell, 0L) }
   unsafe { ptr_free(cell) }
   if n < 0L {
@@ -573,7 +573,14 @@ fn Reader::tags(self : Reader, index : Int) -> Result[ImmArray[(String, String)]
     out.push((key, value))
   }
   unsafe { pion_ffmpeg_free(text) }
-  Ok(out.to_imm())
+  Ok(out)
+}
+
+fn Reader::tags(self : Reader, index : Int) -> Result[ImmArray[(String, String)], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_reader_tags(self.handle, index, cell) }
+  let pairs = unsafe { take_pairs(cell, n) }?
+  Ok(pairs.to_imm())
 }
 
 fn Reader::stream(self : Reader, index : Int) -> Result[StreamInfo, FfmpegError] {
@@ -1297,6 +1304,20 @@ pub fn Filter::receive(self : Filter) -> Result[Filtered, FfmpegError] {
   }
   unsafe { ptr_free(cell) }
   out
+}
+
+/// What the filters measured, as `(name, value)`: they write it on the frames that pass, and this is what stands on
+/// the one that `receive` gave last. `ebur128=metadata=1` writes `lavfi.r128.I` on each, the loudness up to there;
+/// `silencedetect`, `blackdetect` and `scdet` write only where something begins, ends or changes.
+pub fn Filter::notes(self : Filter) -> Result[Array[(String, String)], FfmpegError] {
+  let cell = unsafe { ptr_alloc(8L) }
+  let n = unsafe { pion_ffmpeg_filter_notes(self.handle, cell) }
+  unsafe { take_pairs(cell, n) }
+}
+
+/// The value of the note `name`; `None` when the last frame has none of that name.
+pub fn Filter::note(self : Filter, name : String) -> Result[Option[String], FfmpegError] {
+  Ok(find_tag(self.notes()?.to_imm(), name))
 }
 
 /// Closes the graph; later calls on any copy return `Err(BadHandle)`.

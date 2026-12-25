@@ -1275,6 +1275,89 @@ test "upright: a photo on its side, as stored and as shown" {
   clean(dir, ["photo.mjpeg"])
 }
 
+// The note `name` of every frame that comes out of one, with the frame's time.
+fn noted(graph : String, input : FilterInput, given : Array[Frame], name : String) -> Array[(Int64, String)] {
+  let f = ok_or_panic(Filter::open(graph, [input]), graph)
+  let out : Array[(Int64, String)] = []
+  let mut sent = 0
+  let mut open = true
+  while open {
+    match ok_or_panic(f.receive(), "receive") {
+      Out(frame) => {
+        let at = match frame {
+          Video(v) => v.pts_us
+          Audio(a) => a.pts_us
+        }
+        match ok_or_panic(f.note(name), "note") {
+          Some(value) => out.push((at, value))
+          None => ()
+        }
+      }
+      Needs(_) =>
+      if sent < given.length() {
+        let _ = ok_or_panic(f.send(given[sent]), "send")
+        sent = sent + 1
+      } else {
+        ok_or_panic(f.end(), "end")
+      }
+      End => {
+        open = false
+      }
+    }
+  }
+  expect(ok_or_panic(f.notes(), "notes at the end").length() == 0, "nothing is left at the end")
+  ok_or_panic(f.close(), "close")
+  expect_err(f.notes(), FfmpegError::BadHandle, "notes when closed")
+  out
+}
+
+// A number such as `-18.25`, in thousandths.
+fn number(text : String) -> Int {
+  let mut n = 0
+  let mut left = -1 // digits still to come once the point was there
+  for i in 0..<text.length() {
+    let c = text.code_unit_at(i).to_int()
+    if c == 46 {
+      left = 3
+    } else if c >= 48 && c <= 57 && left != 0 {
+      n = n * 10 + c - 48
+      left = left - 1
+    }
+  }
+  for _i in 0..<(if left < 0 { 3 } else { left }) {
+    n = n * 10
+  }
+  if text.starts_with("-") { -n } else { n }
+}
+
+test "notes: silence, a cut, black and loudness are found" {
+  // Loud for 1 s, silent for 1 s, loud again.
+  let saw = fn(i : Int) -> Int { if i >= 48000 && i < 96000 { 0 } else { i * 440 % 48000 / 3 - 8000 } }
+  let sound = tone(150, saw)
+  let begins = noted("silencedetect=noise=-50dB:d=0.5", audio_input(48000, 1), sound, "lavfi.silence_start")
+  let ends = noted("silencedetect=noise=-50dB:d=0.5", audio_input(48000, 1), sound, "lavfi.silence_end")
+  expect(begins.length() == 1 && ends.length() == 1, "\{begins.length()} silences")
+  let from = number(begins[0].1)
+  let to = number(ends[0].1)
+  expect(from > 950 && from < 1050 && to > 1950 && to < 2050, "silent from \{from} to \{to}")
+
+  // Measured, then brought to -23 LUFS and measured again, as the README has it.
+  let meter = "ebur128=metadata=1"
+  let voice = tone(150, fn(i) { i * 440 % 48000 / 3 - 8000 })
+  let loud = noted(meter, audio_input(48000, 1), voice, "lavfi.r128.I")
+  let loudness = loud[loud.length() - 1].1
+  let even = noted("volume='pow(10,(-23-(\{loudness}))/20)',\{meter}", audio_input(48000, 1), voice, "lavfi.r128.I")
+  let now = number(even[even.length() - 1].1)
+  expect(number(loudness) > -20000 && now > -23100 && now < -22900, "from \{loudness} to \{now} mLUFS")
+
+  let scenes = film(20, fn(i) { if i < 10 { plain(250, 30, 30) } else { plain(20, 60, 240) } })
+  let cuts = noted("scdet", video_input(W, H, 25), scenes, "lavfi.scd.time")
+  expect(cuts.length() == 1 && cuts[0].0 == 400000L, "\{cuts.length()} cuts")
+  let night = film(20, fn(i) { if i < 10 { plain(0, 0, 0) } else { plain(200, 200, 200) } })
+  let dark = noted("blackdetect=d=0.2", video_input(W, H, 25), night, "lavfi.black_end")
+  expect(dark.length() == 1, "\{dark.length()} black parts")
+}
+
 test "hdr: as SDR by default, or as it is stored" {
   let dir = tmp_dir()
   let path = dir + "/hdr.mkv"

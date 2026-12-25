@@ -230,6 +230,8 @@ int32_t pion_ffmpeg_filter_end(int64_t h, int32_t index);
 // The next frame out, as pion_ffmpeg_reader_next gives it. 0 with info[0] = 0 at the end, or with
 // info[0] = -1 when the graph first needs input info[1].
 int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info);
+// What the filters wrote on the frame that came out last, as pion_ffmpeg_reader_tags gives tags.
+int64_t pion_ffmpeg_filter_notes(int64_t h, uint8_t **out);
 int32_t pion_ffmpeg_filter_close(int64_t h);
 
 // ---------------------------------------------------------------------------------------------

@@ -1096,6 +1096,26 @@ static void put_text(AVBPrint *to, const char *text) {
     av_bprint_append_data(to, "", 1);
 }
 
+// Names and values in turn, each with its NUL, in a new `*out`: how long they are, or an error.
+static int64_t give_dict(const AVDictionary *from, uint8_t **out) {
+    const AVDictionaryEntry *tag = NULL;
+    AVBPrint text;
+    av_bprint_init(&text, 0, INT32_MAX);
+    while ((tag = av_dict_get(from, "", tag, AV_DICT_IGNORE_SUFFIX)) != NULL) {
+        put_text(&text, tag->key);
+        put_text(&text, tag->value);
+    }
+    int64_t n = text.len;
+    *out = av_bprint_is_complete(&text) ? malloc((size_t)n + 1) : NULL;
+    if (*out == NULL) {
+        n = PION_FFMPEG_E_NOMEM;
+    } else {
+        memcpy(*out, text.str, (size_t)n);
+    }
+    av_bprint_finalize(&text, NULL);
+    return n;
+}
+
 int64_t pion_ffmpeg_reader_tags(int64_t h, int32_t index, uint8_t **out) {
     if (out == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -1108,22 +1128,7 @@ int64_t pion_ffmpeg_reader_tags(int64_t h, int32_t index, uint8_t **out) {
     const reader_t *r = s->obj;
     int64_t n = PION_FFMPEG_E_BAD_ARG;
     if (index >= -1 && (index < 0 || (unsigned)index < r->fmt->nb_streams)) {
-        const AVDictionary *tags = index < 0 ? r->fmt->metadata : r->fmt->streams[index]->metadata;
-        const AVDictionaryEntry *tag = NULL;
-        AVBPrint text;
-        av_bprint_init(&text, 0, INT32_MAX);
-        while ((tag = av_dict_get(tags, "", tag, AV_DICT_IGNORE_SUFFIX)) != NULL) {
-            put_text(&text, tag->key);
-            put_text(&text, tag->value);
-        }
-        n = text.len;
-        *out = av_bprint_is_complete(&text) ? malloc((size_t)n + 1) : NULL;
-        if (*out == NULL) {
-            n = PION_FFMPEG_E_NOMEM;
-        } else {
-            memcpy(*out, text.str, (size_t)n);
-        }
-        av_bprint_finalize(&text, NULL);
+        n = give_dict(index < 0 ? r->fmt->metadata : r->fmt->streams[index]->metadata, out);
     }
     release(s);
     return n;
@@ -3950,6 +3955,7 @@ typedef struct filter {
     AVFrame *frame;
     int kind;        // of what comes out
     int64_t next_us; // where the next frame starts if it does not say
+    AVDictionary *notes; // what the filters wrote on the last frame that came out
     int n;
     filter_input_t in[PION_FFMPEG_MAX_INPUTS];
 } filter_t;
@@ -3958,6 +3964,7 @@ static void filter_free(filter_t *f) {
     if (f != NULL) {
         avfilter_graph_free(&f->graph);
         av_frame_free(&f->frame);
+        av_dict_free(&f->notes);
         free(f);
     }
 }
@@ -4205,6 +4212,20 @@ int64_t pion_ffmpeg_filter_open(const char *names, int64_t names_len, const int6
     return h;
 }
 
+int64_t pion_ffmpeg_filter_notes(int64_t h, uint8_t **out) {
+    if (out == NULL) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_FILTER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    int64_t n = give_dict(((filter_t *)s->obj)->notes, out);
+    release(s);
+    return n;
+}
+
 int32_t pion_ffmpeg_filter_close(int64_t h) {
     int32_t rc = 0;
     filter_free(unpublish(h, PION_FFMPEG_SLOT_FILTER, &rc));
@@ -4422,7 +4443,9 @@ int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
     }
     filter_t *f = s->obj;
     int64_t n = av_buffersink_get_frame(f->sink, f->frame);
+    av_dict_free(&f->notes);
     if (n >= 0) {
+        FFSWAP(AVDictionary *, f->notes, f->frame->metadata);
         n = give_filtered(f, out, info);
         av_frame_unref(f->frame);
     } else if (n == AVERROR_EOF) {

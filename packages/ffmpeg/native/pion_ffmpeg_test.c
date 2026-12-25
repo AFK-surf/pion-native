@@ -217,7 +217,7 @@ static uint8_t *slurp(const char *path, int64_t *len) {
 }
 
 // The pictures of `from` with another display matrix (NULL: none) and pixels of `wide` to 1.
-static void lay(const char *from, const char *to, const int32_t *matrix, int wide) {
+static void lay_out(const char *from, const char *to, enum AVPacketSideDataType type, const void *side, size_t size, int wide) {
     AVFormatContext *in = NULL, *out = NULL;
     AVPacket *pkt = av_packet_alloc();
     CHECK(pkt != NULL);
@@ -228,16 +228,16 @@ static void lay(const char *from, const char *to, const int32_t *matrix, int wid
     st->codecpar->codec_tag = 0;
     st->time_base = in->streams[0]->time_base;
     st->sample_aspect_ratio = st->codecpar->sample_aspect_ratio = (AVRational){wide, 1};
-    if (matrix != NULL) {
+    if (side != NULL) {
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 31, 0)
         AVPacketSideData *sd = av_packet_side_data_new(&st->codecpar->coded_side_data, &st->codecpar->nb_coded_side_data,
-                                                       AV_PKT_DATA_DISPLAYMATRIX, 9 * sizeof(int32_t), 0);
+                                                       type, size, 0);
         CHECK(sd != NULL);
-        memcpy(sd->data, matrix, 9 * sizeof(int32_t));
+        memcpy(sd->data, side, size);
 #else
-        uint8_t *sd = av_stream_new_side_data(st, AV_PKT_DATA_DISPLAYMATRIX, 9 * sizeof(int32_t));
+        uint8_t *sd = av_stream_new_side_data(st, type, size);
         CHECK(sd != NULL);
-        memcpy(sd, matrix, 9 * sizeof(int32_t));
+        memcpy(sd, side, size);
 #endif
     }
     CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
@@ -254,6 +254,10 @@ static void lay(const char *from, const char *to, const int32_t *matrix, int wid
     avformat_free_context(out);
     avformat_close_input(&in);
     av_packet_free(&pkt);
+}
+
+static void lay(const char *from, const char *to, const int32_t *matrix, int wide) {
+    lay_out(from, to, AV_PKT_DATA_DISPLAYMATRIX, matrix, 9 * sizeof(*matrix), wide);
 }
 
 // The third picture of `path`, scaled to `width` unless that is 0, and what the reader says of its stream.
@@ -273,6 +277,31 @@ static uint8_t *third(const char *path, int upright, int width, int64_t *info, i
 
 // Pictures come as they are stored, and with `upright` as they are shown: by all eight ways to lay one down.
 static int near(int a, int b, int by) { return abs(a - b) <= by; }
+
+// Shown so wide that no picture may be: as wide as it is stored, and lower. And a shape that cannot be.
+static void test_wide_pixels(const char *path) {
+    int64_t info[9], stream[15];
+    enum { LONG = 4096, FLAT = 64 };
+    static uint8_t flat[LONG * FLAT * 4];
+    char strip[512];
+    const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, LONG, FLAT, FPS, 1, 0, 1};
+    int64_t w = writer(at(strip, "strip.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0"), cfg);
+    CHECK(w > 0);
+    for (int i = 0; i < 3; i++) {
+        EQ(pion_ffmpeg_writer_video(w, flat, sizeof(flat), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    for (int k = 0; k < 3; k++) {
+        lay(strip, path, NULL, k == 0 ? 4 : k == 1 ? 32 : 1000);
+        uint8_t *shown = third(path, 1, 0, info, stream);
+        CHECK(info[3] == (k == 0 ? 4 * LONG : LONG) && info[4] == (k == 1 ? FLAT / 32 : FLAT));
+        CHECK(stream[1] == info[3] && stream[2] == info[4]);
+        pion_ffmpeg_free(shown);
+    }
+    unlink(strip);
+    unlink(path);
+}
 
 static void test_upright(void) {
     char from[512], path[512];
@@ -338,6 +367,8 @@ static void test_upright(void) {
     CHECK(info[3] == W && info[4] == H && stream[5] == 2 && stream[6] == 1 && stream[7] == 90);
     pion_ffmpeg_free(is);
     unlink(path);
+
+    test_wide_pixels(path);
 
     // At an angle: left as it is, and said so.
     av_display_rotation_set(matrix, 30);
@@ -657,6 +688,54 @@ static void test_deep_color(void) {
         }
     }
 
+    // White is white and opaque is opaque in every format, scaled or not (then swscale is not exact to the last bits); and
+    // what lies between is where it was.
+    static const struct {
+        const char *names;
+        int64_t len;
+        int deep, off;
+    } KINDS[] = {{NAMES("matroska\0\0ffv1\0bgra\0"), 0, 130},         {NAMES("matroska\0\0ffv1\0yuva420p\0"), 0, 257},
+                 {NAMES("matroska\0\0ffv1\0yuva420p10le\0"), 1, 65}, {NAMES("matroska\0\0ffv1\0gbrap10le\0"), 1, 65},
+                 {NAMES("matroska\0\0ffv1\0gbrap16le\0"), 1, 2},     {NAMES("matroska\0\0ffv1\0gbrp10le\0"), 1, -1},
+                 {NAMES("matroska\0\0ffv1\0gray10le\0"), 1, -1}};
+    static uint8_t clear[W * H * 8];
+    at(path, "clear.mkv");
+    for (size_t k = 0; k < sizeof(KINDS) / sizeof(KINDS[0]); k++) {
+        const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 0, 1, 0, 0, 0, 0, 0, KINDS[k].deep};
+        for (int i = 0; i < W * H * 4; i++) {
+            int v = i % 4 != 3 || i / 4 % W < W / 2 ? 65535 : 128 * 257;
+            if (KINDS[k].deep) {
+                ((uint16_t *)(void *)clear)[i] = (uint16_t)v;
+            } else {
+                clear[i] = (uint8_t)(v / 257);
+            }
+        }
+        int64_t w = writer(path, KINDS[k].names, KINDS[k].len, cfg);
+        CHECK(w > 0);
+        EQ(pion_ffmpeg_writer_video(w, clear, W * H * 4 * (1 + KINDS[k].deep), -1), 1);
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        for (int width = W; width >= W / 2; width -= W / 2) {
+            int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, width, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1}, info[9];
+            int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), rcfg);
+            uint8_t *is = NULL;
+            CHECK(r > 0);
+            int64_t n = pion_ffmpeg_reader_next(r, &is, info);
+            EQ(n, info[3] * info[4] * 8);
+            for (int i = 0; i < n / 2; i++) {
+                int x = i / 4 % width, half = i % 4 == 3 && x >= width / 2 && KINDS[k].off >= 0;
+                int got = ((uint16_t *)(void *)is)[i];
+                if ((x < width / 2 - 4 || x >= width / 2 + 4) && !near(got, half ? 128 * 257 : 65535, half ? KINDS[k].off : width == W ? 0 : 4)) {
+                    printf("%s, %d wide, part %d: %d\n", KINDS[k].names + 15, width, i % 4, got);
+                    CHECK(0);
+                }
+            }
+            pion_ffmpeg_free(is);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        CHECK(unlink(path) == 0);
+    }
+
     // PNG has 16 bits too, and JPEG takes the pictures.
     uint8_t *file = NULL, *back = NULL;
     if (pion_ffmpeg_has_codec("png", 3, 1) == 1) {
@@ -756,7 +835,46 @@ static void test_light(void) {
         cfg[PION_FFMPEG_WCFG_LIGHT + BAD[i].cell] = BAD[i].value;
         EQ(writer(path, NAMES("matroska\0\0ffv1\0\0"), cfg), PION_FFMPEG_E_BAD_ARG);
         CHECK(access(path, F_OK) != 0);
+        if (BAD[i].transfer != 0) { // nor of sound alone
+            const int64_t track[PION_FFMPEG_ACFG_CELLS] = {RATE, 2};
+            int64_t sound[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0};
+            memcpy(sound + 1, cfg + 1, (PION_FFMPEG_WCFG_CELLS - 1) * sizeof(*cfg));
+            sound[PION_FFMPEG_WCFG_TRACKS] = 1;
+            memcpy(sound + PION_FFMPEG_WCFG_CELLS, track, sizeof(track));
+            EQ(writer(path, NAMES("matroska\0\0\0\0\0pcm_s16le\0"), sound), PION_FFMPEG_E_BAD_ARG);
+            CHECK(access(path, F_OK) != 0);
+        }
     }
+
+    // What a file says that cannot be counts as not said, each part for itself.
+    char from[512];
+    make(at(from, "from.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
+    for (int k = 0; k < 5; k++) {
+        AVMasteringDisplayMetadata *d = av_mastering_display_metadata_alloc();
+        CHECK(d != NULL);
+        d->has_luminance = d->has_primaries = 1;
+        for (int i = 0; i < 8; i++) {
+            AVRational q = {(int)ALL[PION_FFMPEG_LIGHT_COLORS + i], 50000};
+            *(i < 6 ? &d->display_primaries[i / 2][i % 2] : &d->white_point[i - 6]) = q;
+        }
+        d->max_luminance = (AVRational){k == 1 ? 0 : 4000, 1};
+        d->min_luminance = (AVRational){k == 2 ? 4000 : 1, k == 2 ? 1 : 200};
+        if (k >= 3) {
+            *(k == 3 ? &d->display_primaries[0][1] : &d->white_point[1]) = (AVRational){0, 1};
+        }
+        lay_out(from, path, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, d, sizeof(*d), 1);
+        av_free(d);
+        int64_t r = reader(path, 0, 0), got[PION_FFMPEG_LIGHT_CELLS];
+        CHECK(r > 0);
+        EQ(pion_ffmpeg_reader_light(r, 0, got), 1);
+        for (int i = PION_FFMPEG_LIGHT_COLORS; i < PION_FFMPEG_LIGHT_CELLS; i++) {
+            int left_out = i >= PION_FFMPEG_LIGHT_MAX ? k == 1 || k == 2 : k >= 3;
+            EQ(got[i], left_out ? 0 : ALL[i]);
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        CHECK(unlink(path) == 0);
+    }
+    unlink(from);
 }
 
 enum { PW = 320, PH = 240, PASSED = 100 };
@@ -850,6 +968,22 @@ static void test_passes(void) {
     CHECK(pass(out, "mpeg4", 2, stats, 20, 100000) < 0);
     EQ(pass(out, "mpeg4", 2, stats, 8, 100000), 0);
     CHECK(unlink(out) == 0 && unlink(stats) == 0);
+
+    // A full disk is told while there is work left to save.
+    if (access("/dev/full", W_OK) == 0) {
+        static uint8_t rgba[W * H * 4];
+        const int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 200000, 1, [PION_FFMPEG_WCFG_PASS] = 1};
+        int64_t w = writer(NULL, NAMES("matroska\0\0mpeg4\0\0\0/dev/full"), cfg);
+        CHECK(w > 0);
+        int n = 0;
+        int32_t st = 1;
+        for (; n < 5000 && st == 1; n++) {
+            paint(rgba, n % FRAMES);
+            st = pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1);
+        }
+        EQ(st, AVERROR(ENOSPC));
+        EQ(pion_ffmpeg_writer_close(w), 0);
+    }
 }
 
 // With and without hardware the same pictures come at the same times, from the start and after a seek. Returns
@@ -2046,6 +2180,10 @@ static void test_memory(void) {
     EQ(pion_ffmpeg_writer_close(w[0]), 0);
     EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("\0\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("null\0\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
+    w[0] = pion_ffmpeg_writer_open(NULL, 0, NAMES("mp4\0movflags=+frag_keyframe\n\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0);
+    CHECK(w[0] > 0);
+    EQ(pion_ffmpeg_writer_close(w[0]), 0);
     cfg[PION_FFMPEG_WCFG_INDEX_FIRST] = 1;
     EQ(pion_ffmpeg_writer_open(NULL, 0, NAMES("mp4\0\0mpeg4\0\0"), cfg, NULL, 0, none, NULL, 0), PION_FFMPEG_E_BAD_ARG);
     unlink(path);
@@ -2284,6 +2422,8 @@ static void test_float_sound(void) {
         int64_t f = graph("volume=2:precision=float", NAMES("in"), cfg), n = 0, at = 0;
         CHECK(f > 0);
         EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)in, sizeof(in), N * 2, RATE, 2, 0), PION_FFMPEG_E_BAD_ARG); // says i16
+        EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)in, sizeof(in), N - 1, RATE, 2, 0), PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)in, sizeof(in), -N, RATE, 2, 0), PION_FFMPEG_E_BAD_ARG);
         EQ(pion_ffmpeg_filter_audio(f, 0, (uint8_t *)in, sizeof(in), N, RATE, 2, 0), 1);
         EQ(pion_ffmpeg_filter_end(f, 0), 0);
         while ((n = pion_ffmpeg_filter_next(f, &out, info)) > 0) {
@@ -5374,6 +5514,26 @@ static void read_tracks(const char *path, int video, const int *streams, int n, 
     EQ(pion_ffmpeg_reader_close(r), 0);
 }
 
+// Counts the samples of each track, brought to `rate` (0 = as they are).
+static void count_samples(const char *path, int rate, int64_t *samples) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS + TRACKS] = {0, 1, 0, 0, rate, 0, 1, 0, TRACKS}, info[9];
+    for (int i = 0; i < TRACKS; i++) {
+        cfg[PION_FFMPEG_RCFG_CELLS + i] = i + 1;
+        samples[i] = 0;
+    }
+    int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg), n;
+    uint8_t *out = NULL;
+    CHECK(r > 0);
+    while ((n = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+        CHECK(info[8] >= 1 && info[8] <= TRACKS);
+        CHECK(info[6] == TRACK_CHANNELS[info[8] - 1] && info[5] == (rate == 0 ? TRACK_RATE[info[8] - 1] : rate));
+        samples[info[8] - 1] += info[7];
+        pion_ffmpeg_free(out);
+    }
+    EQ(n, 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
 // Whether the tags of stream `index` have `key` with `value`.
 static int has_tag(int64_t r, int index, const char *key, const char *value) {
     uint8_t *out = NULL;
@@ -5400,6 +5560,14 @@ static void test_tracks(void) {
     read_tracks(path, 1, all, 3, 0);
     read_tracks(path, 0, two, 2, 1000000);
     read_tracks(path, 1, one, 1, 400000);
+
+    // What a resampler still holds at the end goes to its own track.
+    int64_t is[TRACKS], at_rate[TRACKS];
+    count_samples(path, 0, is);
+    count_samples(path, 22050, at_rate);
+    for (int t = 0; t < TRACKS; t++) {
+        CHECK(llabs(at_rate[t] - is[t] * 22050 / TRACK_RATE[t]) <= 1);
+    }
 
     int64_t r = reader(path, 0, 0);
     CHECK(r > 0);
@@ -5612,6 +5780,9 @@ static void test_described(void) {
             EQ(pion_ffmpeg_remux_close(h), 0);
             if (own != 1) {
                 check_described(out, sound, own == 0 ? jpeg : RED, own == 0 ? jpeg_len : (int64_t)sizeof(RED));
+                int64_t r = reader(out, 0, 0); // that is said of the MP4 it came from
+                CHECK(i == 3 || (!has_tag(r, -1, "major_brand", "isom") && !has_tag(r, -1, "MAJOR_BRAND", "isom")));
+                EQ(pion_ffmpeg_reader_close(r), 0);
                 continue;
             }
             int64_t r = reader(out, 0, 0);
@@ -5643,6 +5814,28 @@ static void test_described(void) {
     EQ(NAMED("mp4\0", RED + 1, sizeof(RED) - 1), PION_FFMPEG_E_BAD_COVER);
     EQ(NAMED("mp4\0", NULL, 5), PION_FFMPEG_E_BAD_ARG);
     EQ(NAMED("mp4\0", RED, PION_FFMPEG_MAX_COVER + 1), PION_FFMPEG_E_LIMIT);
+    // No picture has a side of 0. A mark that stands alone in a JPEG has no length to skip.
+    int64_t sof = offset_of(jpeg, jpeg_len, "\xFF\xC0\x00\x11");
+    CHECK(sof > 0);
+    for (int side = 0; side < 5; side++) {
+        uint8_t png[sizeof(RED)], *odd = malloc((size_t)jpeg_len + 2);
+        CHECK(odd != NULL);
+        memcpy(png, RED, sizeof(RED));
+        memcpy(odd, jpeg, (size_t)jpeg_len);
+        if (side < 2) {
+            memset(png + 16 + 4 * side, 0, 4);
+        } else if (side < 4) {
+            memset(odd + sof + 5 + 2 * (side - 2), 0, 2);
+        } else {
+            memcpy(odd + 2, "\xFF\x01", 2);
+            memcpy(odd + 4, jpeg + 2, (size_t)jpeg_len - 2);
+        }
+        EQ(side < 2 ? NAMED("mp4\0", png, sizeof(png)) : described(at(out, "odd.mp4"), NAMES("mp4\0\0mpeg4\0\0\0aac\0"), 0, odd, jpeg_len + (side == 4 ? 2 : 0)),
+           side < 4 ? PION_FFMPEG_E_BAD_COVER : 0);
+        CHECK((access(at(out, "odd.mp4"), F_OK) == 0) == (side == 4));
+        free(odd);
+    }
+    unlink(out);
     for (int64_t n = 1; n < jpeg_len; n++) { // cut anywhere: refused, or its size was there
         uint8_t *part = malloc((size_t)n);
         CHECK(part != NULL);
@@ -6055,6 +6248,8 @@ static void test_cues_kept(void) {
         {"srt mkv", "a\n \nb", "{\\i1}a{\\i0}\\N{\\fad(9,9)} \\Nb", "a\nb", NULL},
         {"vtt ass mp4", "a\n \nb", "", NULL, ""},
         {"srt mkv vtt ass mp4", "\\{hello\\} \\} \\\\} {\\} \\", "", NULL, ""},
+        {"srt mkv vtt mp4", "a b c", "{\\i1}a\\hb{\\i0} c", "a\xC2\xA0" "b c", NULL}, // only a script has a code for it
+        {"ass", "a b c", "{\\i1}a\\hb{\\i0} c", NULL, "{\\i1}a\\hb{\\i0} c"},
         {"mp4", "A\nB C", "{\\b1\\i1\\u1\\fs30\\fnCourier\\c&H0000FF&\\1a&H80&}A\\NB{\\rDefault} C", NULL, "+C"},
         {"mp4", "A\nB C", "{\\i1}A{\\r\\b1}\\NB{\\r} C", NULL, "{\\i1}A{\\r}{\\b1}\\NB{\\r} C"},
     };

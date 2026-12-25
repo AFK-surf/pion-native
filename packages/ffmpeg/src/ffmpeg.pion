@@ -561,14 +561,10 @@ fn cells(values : Array[Int64]) -> Ptr {
 
 fn read_cells(o : ReadOptions) -> Result[Ptr, FfmpegError] {
   let video = match (o.video, o.video_stream) {
+    (_, Some(i)) if i < 0 => return Err(FfmpegError::BadArg)
     (false, _) => 0L
     (true, None) => 1L
-    (true, Some(i)) => {
-      if i < 0 {
-        return Err(FfmpegError::BadArg)
-      }
-      i.to_int64() + 2L
-    }
+    (true, Some(i)) => i.to_int64() + 2L
   }
   let values = [
     video,
@@ -1215,7 +1211,8 @@ pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, Ffmp
 }
 
 /// Writes into memory instead of a file; `finish_bytes` gives the result, 2 GiB at most. `WriterConfig.format` has to
-/// be given (`BadArg` without). `index_first` is refused, as are formats that write several files.
+/// be given (`BadArg` without). `index_first` is refused, and so is `movflags=+faststart` among the options, as are
+/// formats that write several files.
 pub fn Writer::open_memory(config : WriterConfig) -> Result[Writer, FfmpegError] {
   start_writer(None, config, false)
 }
@@ -1230,7 +1227,7 @@ pub fn Writer::open_memory(config : WriterConfig) -> Result[Writer, FfmpegError]
 /// second file beside `stats`, with a longer name: use a folder of your own and remove it afterwards. The encoder trusts
 /// what it reads there.
 pub fn Writer::measure(stats : String, video : VideoConfig, threads : Int = 0) -> Result[Writer, FfmpegError] {
-  if video.encoder.is_empty() || stats.is_empty() {
+  if stats.is_empty() {
     return Err(FfmpegError::BadArg)
   }
   let config = WriterConfig::{ ..writer_config(), format: "matroska", video: Some(VideoConfig::{ ..video, measured: stats }), threads }
@@ -1257,6 +1254,9 @@ fn start_writer(file : Option[String], config : WriterConfig, measures : Bool) -
   let v = match config.video {
     Some(c) => c
     None => video_config(0, 0, 0)
+  }
+  if !v.measured.is_empty() && v.encoder.is_empty() {
+    return Err(FfmpegError::BadArg)
   }
   let options = match (option_lines(config.options), option_lines(v.options)) {
     (Some(of_file), Some(of_video)) => (of_file, of_video)

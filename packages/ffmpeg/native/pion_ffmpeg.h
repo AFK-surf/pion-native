@@ -297,7 +297,7 @@ int32_t pion_ffmpeg_filter_output(int64_t h, int64_t *info);
 // or 0 when the graph takes nothing more from that input (dropped).
 int32_t pion_ffmpeg_filter_video(int64_t h, int32_t index, const uint8_t *rgba, int64_t len, int32_t width,
                                  int32_t height, int64_t pts_us);
-// `samples` per channel, 0 = as many as `len` holds: a block of the other sample format is refused by it.
+// `samples` per channel, 0 = as many as `len` holds; else both have to agree.
 int32_t pion_ffmpeg_filter_audio(int64_t h, int32_t index, const uint8_t *pcm, int64_t len, int32_t samples, int32_t rate,
                                  int32_t channels, int64_t pts_us);
 // No more comes to input `index`.

@@ -392,6 +392,21 @@ let look = ffmpeg::Filter::open(
 - `WriterConfig.options`, `format` and the options of encoders are the program's own: never put what strangers write there. Some name more files to write (`hls`, `segment`, `tee`).
 - FFmpeg decodes untrusted input in this process. Keep the copy you link up to date.
 
+## Changed behaviour
+
+What a program written for an older version may notice, and what to do about it.
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.6.0 | `video: false` with a negative `video_stream`: the number was ignored | `BadArg` | Leave `video_stream` at `None` |
+| 0.6.0 | A second pass (`measured`) without an `encoder` used the container's usual one | `BadArg` | Name the encoder, the same as for `Writer::measure` |
+| 0.6.0 | `Filter::send` took sound whose `samples` did not fit the length of `pcm`, and went by the length | `BadArg` | Give the real number per channel, or 0 for as many as `pcm` holds |
+| 0.6.0 | `open_memory` with the option `movflags=+faststart` failed in `finish_bytes` | `BadArg` from `open_memory` | Leave the option out, or write to a file |
+| 0.6.0 | With `Pixels::Rgba16`, white was 65472 from 10-bit grey and from 10-bit RGB that is scaled; an alpha between 0 and full was up to 0.2 % off | White is 65535, the alpha is right | Nothing, unless a program compares exact numbers or made up for it itself. `Rgba8` is as before |
+| 0.6.0 | With `upright`, a picture whose wide pixels would make it larger than the limit kept its stored size, so its shape was wrong | It keeps its width and gets lower | Take the size from `Reader::info` or the picture, not from a constant |
+| 0.6.0 | `\h` in `Cue.styled` was written as these two characters into SubRip, WebVTT and MP4 | A space that does not break (U+00A0) | Nothing; a program that replaced it itself need not any more |
+| 0.5.0 | HDR pictures came with their colours as stored | They come as SDR | `hdr: ffmpeg::Hdr::Keep` for the old way |
+
 ## Linking and licence
 
 FFmpeg 5.1 or later, as shared libraries of the system:

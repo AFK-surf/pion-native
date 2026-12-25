@@ -2,6 +2,7 @@
 
 import { cardFor, Painter } from './card.js';
 import { audioFilters, frameNumberAt, frameStartUs, jobParts, SOUND_RATE, videoFilters } from './edit.js';
+import { mixFor } from './mix.js';
 import { AHEAD_US, APART_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
 import { Timeline } from './timeline.js';
@@ -19,7 +20,7 @@ const SCALER = 'bilinear'; // less work than an export's, and each picture is go
  * `tell({ sound: [samples of each channel] })`, `tell({})`, each with `picturesUntilUs`, `soundUntilUs` and `held`: whether
  * the clock is to stand still until the pictures have caught up.
  */
-export async function play(ff, { inputs, ofPart, joined, stream, edit, size, prefer = {}, hasSound, fromNumber, playhead, signal, tell }) {
+export async function play(ff, { inputs, ofPart, joined, stream, edit, size, prefer = {}, hasSound, sounds = [], fromNumber, playhead, signal, tell }) {
   const fromUs = frameStartUs(size, fromNumber);
   playhead.us = Math.max(playhead.us, fromUs);
   const parts = jobParts((part) => inputs[ofPart(part)].stream, edit, size, { fromUs, scaler: SCALER, input: ofPart });
@@ -36,7 +37,11 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     videoFilters: stream === null ? '' : videoFilters(edit, size, { fromNumber }), audioFilters: audioFilters(edit, fromUs),
   });
   const pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null, none: true, gap: false };
-  const sound = { untilUs: hasSound ? fromUs : Infinity, ended: !hasSound, gap: false };
+  const mix = mixFor(ff, sounds, edit, hasSound, fromUs);
+  if (!hasSound) mix?.take(false);
+  const sound = { untilUs: hasSound || mix ? fromUs : Infinity, ended: mix ? mix.done : !hasSound, gap: false };
+  // Nothing in the file is waited for: what is left are sounds laid under the video, which are there at any time.
+  const isFree = () => sound.ended || (mix?.ended ?? false);
   let samples = 0; // told
   let waiting = [];
   let waitingFor = 0;
@@ -46,14 +51,15 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     if (one.ended) return Infinity;
     // Those that the clock waits for are late, not missing.
     if (one === pictures && pace?.held) one.gap = false;
-    else if (!other.ended && other.untilUs - one.untilUs > (one.none ? FIRST_APART_US : APART_US)) one.gap = true;
+    else if (!other.ended && !(other === sound && isFree()) && other.untilUs - one.untilUs > (one.none ? FIRST_APART_US : APART_US)) one.gap = true;
     return one.gap ? Math.max(one.untilUs, other.untilUs) : one.untilUs;
   };
-  const hasRoom = () => (pictures.ended && sound.ended) || Math.min(until(pictures, sound), until(sound, pictures)) < playhead.us + AHEAD_US;
+  const soundUntil = () => (isFree() ? Infinity : until(sound, pictures));
+  const hasRoom = () => (pictures.ended && isFree()) || Math.min(until(pictures, sound), soundUntil()) < playhead.us + AHEAD_US;
   // A gap may only look like one: a picture is made once the next one is there, and decoders give theirs later still. So
   // where pictures are seconds apart, the one that is due needs what lies far behind it in the file.
   const lacksPictures = () => !pictures.ended && pictures.untilUs < playhead.us + AHEAD_US && sound.untilUs < playhead.us + FIRST_APART_US;
-  const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil: () => until(sound, pictures) }, hasRoom, lacksPictures, isOutside });
+  const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil }, hasRoom, lacksPictures, isOutside });
   const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures), held: (saidHeld = pace?.held ?? false) }, move);
 
   // The next picture, as `job.pull` gives those of the filters.
@@ -74,7 +80,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     for (let n = 0; !pictures.ended; n++) {
       // One that stays or fades gives many. But a decoder has only so many pictures, and stops until some are drawn: where
       // the sound lies behind them in the file, it would never come. And only pictures farther ahead tell that it has a gap.
-      const isEnough = Math.min(pictures.untilUs, until(sound, pictures)) >= playhead.us + AHEAD_US && !(timeline?.shown.length > 2);
+      const isEnough = Math.min(pictures.untilUs, soundUntil()) >= playhead.us + AHEAD_US && !(timeline?.shown.length > 2);
       const f = isEnough ? null : timeline ? draw() : job.pull();
       if (f === null) {
         if (n > 0) pace.skipped = false;
@@ -95,7 +101,18 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
       saidUs = pictures.untilUs;
       say({}); // pictures were left out, or are waited for
     }
-    while (!sound.ended) {
+    while (mix && !sound.ended) {
+      for (let own = null; !mix.ended && (own = job.pullSound()) !== null; ) {
+        mix.take(own);
+        sound.gap = false;
+      }
+      // In a hole of the video's own sound the others go on, as far as the pictures are.
+      const joined = mix.next(mix.ended ? playhead.us + AHEAD_US + 1e5 : until(sound, pictures));
+      if (joined === null) break;
+      Object.assign(sound, { untilUs: mix.untilUs, ended: mix.done });
+      say({ sound: joined }, joined.map((c) => c.buffer));
+    }
+    while (!mix && !sound.ended) {
       const channels = job.pullSound();
       if (channels === null) break;
       if (channels === false) sound.ended = true;
@@ -126,10 +143,14 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   playhead.bell = pump.bell;
   try {
     await pump.run();
-    while (!pictures.ended || !sound.ended) await pump.settle();
+    while (!pictures.ended || !sound.ended) {
+      await pump.settle();
+      if (pictures.ended && !sound.ended) await pump.bell.wait(); // which the clock rings
+    }
   } finally {
     pump.close();
     painter?.close();
+    mix?.close();
     job.close();
   }
 }

@@ -1,6 +1,6 @@
 // Exports that do not encode the pictures anew: whether an edit allows it, and how its parts go into the file.
 
-import { AUDIO_BIT_RATE, editedSize, lengthUs, picturesStay } from './edit.js';
+import { AUDIO_BIT_RATE, editedSize, isRaised, lengthUs, picturesStay } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
 import { breathe } from './transcode.js';
 
@@ -51,8 +51,10 @@ export function isWholeFile(info, edit) {
  * `{ possible: true, bytes? }`, or the first reason why the pictures of this edit have to be encoded anew. For `cut`
  * it says `at` which end of which part, and the nearest places before and after where a cut would do, null where none is near.
  */
-export async function planCopy(ff, { blob, info, edit, size, signal }) {
+export async function planCopy(ff, { blob, info, edit, size, sounds = [], signal }) {
+  if (sounds.length > 0) return no('sounds'); // they are mixed with the video's own, which copying does not do
   if (edit.canvas !== null) return no('changed'); // so it is for joined files, which have no `blob` here
+  if (info.audio !== null && isRaised(edit)) return no('volume'); // nor does it keep a louder one from clipping
   const against = whyNot(info, edit, size, blob.size);
   if (against !== null) return against;
   const reader = ff.openReader(blob, { video: false, audio: false });

@@ -337,6 +337,7 @@ typedef struct job {
     const char **part_texts; // among them, where those that parts name begin
     int near_ok;     // of a preview: the first picture that comes will do
     int preview;     // nothing is written: the caller takes the pictures and the sound
+    int mix;         // the caller takes the sound of the filters and gives what is written
     int bt709;       // the matrix of the output, else BT.601
     int joined;      // of files that need not be alike: all becomes BT.709 and sound of one kind without a gap
     int sounds;      // the output has sound
@@ -604,7 +605,7 @@ static int drain_video(job_t *j) {
 }
 
 static int drain_audio(job_t *j) {
-    while (!j->preview && j->sounds) {
+    while (!j->preview && !j->mix && j->sounds) {
         AVFrame *f = j->sound; // the reader's may hold sound that waits for silence to go first
         int rc = chain_pull(&j->audio, f);
         if (rc <= 0) {
@@ -931,7 +932,7 @@ static int feed_audio(job_t *j, AVFrame *f) {
         const AVCodecContext *c = j->w->audio[0].ctx;
         char layout[128];
         char end[256];
-        if (j->preview) {
+        if (j->preview || j->mix) {
             snprintf(end, sizeof(end), "aformat=sample_fmts=fltp:sample_rates=%d:channel_layouts=%s", PION_FFMPEG_JOB_SOUND_RATE,
                      f->ch_layout.nb_channels == 1 ? "mono" : "stereo");
         } else {
@@ -3071,6 +3072,7 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
     if (j->copy.mode != 0) { // no decoder and no encoder of FFmpeg's either
         j->decode = j->encode = 1;
     }
+    j->mix = !j->preview && cfg[PION_FFMPEG_JCFG_MIX] != 0;
     j->video_index = -1;
     j->video.text = text[2];
     j->audio.text = text[3];
@@ -3113,12 +3115,12 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
             wcfg[PION_FFMPEG_WCFG_FPS_DEN] = cfg[PION_FFMPEG_JCFG_FPS_DEN];
             wcfg[PION_FFMPEG_WCFG_VBITRATE] = cfg[PION_FFMPEG_JCFG_VBITRATE];
         }
-        if (has_audio) {
+        if (has_audio || j->mix) {
             const AVCodecContext *a = j->r->audio[0].ctx;
             int64_t *track = wcfg + PION_FFMPEG_WCFG_CELLS;
             wcfg[PION_FFMPEG_WCFG_TRACKS] = 1;
-            track[PION_FFMPEG_ACFG_RATE] = j->joined ? PION_FFMPEG_JOB_SOUND_RATE : a->sample_rate;
-            track[PION_FFMPEG_ACFG_CHANNELS] = j->joined || a->ch_layout.nb_channels > 2 ? 2 : a->ch_layout.nb_channels;
+            track[PION_FFMPEG_ACFG_RATE] = j->joined || j->mix ? PION_FFMPEG_JOB_SOUND_RATE : a->sample_rate;
+            track[PION_FFMPEG_ACFG_CHANNELS] = j->joined || j->mix || a->ch_layout.nb_channels > 2 ? 2 : a->ch_layout.nb_channels;
             track[PION_FFMPEG_ACFG_BITRATE] = cfg[PION_FFMPEG_JCFG_ABITRATE];
         }
         wcfg[PION_FFMPEG_WCFG_THREADS] = cfg[PION_FFMPEG_JCFG_THREADS];
@@ -3132,7 +3134,7 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
             j->bt709 = (j->joined && j->encode) || matrix_or_default(AVCOL_SPC_UNSPECIFIED, (int)wcfg[PION_FFMPEG_WCFG_HEIGHT]) == AVCOL_SPC_BT709;
         }
         if (st == 0 && j->copy.mode != 0) {
-            st = j->preview || j->video_index < 0 ? PION_FFMPEG_E_BAD_ARG : start_copy(j, in_url, out_url, wcfg);
+            st = j->preview || j->mix || j->video_index < 0 ? PION_FFMPEG_E_BAD_ARG : start_copy(j, in_url, out_url, wcfg);
         } else if (st == 0 && j->preview) {
             st = j->encode ? 0 : PION_FFMPEG_E_BAD_ARG;
         } else if (st == 0 && j->encode && j->video_index >= 0) {
@@ -3492,7 +3494,7 @@ int32_t pion_ffmpeg_web_job_pull_sound(int64_t h, int64_t *info) {
     }
     ENTER_JOB(j)
     av_frame_unref(j->sound);
-    int rc = j->preview ? chain_pull(&j->audio, j->sound) : PION_FFMPEG_E_BAD_ARG;
+    int rc = j->preview || j->mix ? chain_pull(&j->audio, j->sound) : PION_FFMPEG_E_BAD_ARG;
     if (rc == 1) {
         info[0] = (int64_t)(uintptr_t)j->sound->data[0];
         info[1] = (int64_t)(uintptr_t)j->sound->data[1];
@@ -3500,6 +3502,21 @@ int32_t pion_ffmpeg_web_job_pull_sound(int64_t h, int64_t *info) {
         info[3] = j->sound->ch_layout.nb_channels;
     }
     return leave(s, rc);
+}
+
+int32_t pion_ffmpeg_web_job_push_sound(int64_t h, const float *samples, int32_t n) {
+    if (samples == NULL || n <= 0 || n > PION_FFMPEG_JOB_SOUND_RATE) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    ENTER_JOB(j)
+    encoder_t *e = &j->w->audio[0];
+    if (!j->mix || e->ctx->sample_fmt != AV_SAMPLE_FMT_FLTP || e->ctx->sample_rate != PION_FFMPEG_JOB_SOUND_RATE) {
+        return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    void *sides[2] = {(void *)(uintptr_t)samples, (void *)(uintptr_t)(samples + n)};
+    int put = av_audio_fifo_write(e->fifo, sides, n);
+    int rc = put < 0 ? put : put < n ? AVERROR(ENOMEM) : drain_fifo(j->w, e, 0);
+    return leave(s, rc < 0 ? rc : 0);
 }
 
 int32_t pion_ffmpeg_web_job_packet(int64_t h, const uint8_t *data, int64_t len, int64_t number, int32_t key) {

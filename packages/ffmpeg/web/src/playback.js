@@ -32,7 +32,7 @@ export class Playback {
   /**
    * `make({ signal, onProgress, fromUs, without })` starts what is in play.js, at a time that `align` gave, `without` what
    * the browser failed at: 'decode' or 'draw';
-   * `tellPlayhead(us, moving)` keeps it going.
+   * `tellPlayhead(us, moving)` keeps it going. `hasSound(fromUs)` says whether anything is heard from there on.
    */
   constructor({ context, fromUs, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState }) {
     Object.assign(this, { context, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState });
@@ -41,7 +41,7 @@ export class Playback {
   }
 
   start(fromUs, without = []) {
-    Object.assign(this, { fromUs, origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs, begun: false, slowSince: null, endSince: null, held: false });
+    Object.assign(this, { fromUs, isHeard: this.hasSound(fromUs), origin: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, scheduledUntilUs: fromUs, begun: false, slowSince: null, endSince: null, held: false });
     // A context may only be woken in a click, which this still is.
     if (!this.paused) this.wake();
     this.make({ signal: this.abort.signal, onProgress: (what) => this.take(what), fromUs, without }).then(
@@ -82,7 +82,7 @@ export class Playback {
   /** How far the clock can go: to where there is sound, or in a video without any to where the pictures were taken on. */
   get untilUs() {
     if (this.over) return this.lengthUs;
-    return this.hasSound ? this.soundUntilUs : this.picturesUntilUs;
+    return this.isHeard ? this.soundUntilUs : this.picturesUntilUs;
   }
 
   get ready() {
@@ -182,7 +182,7 @@ export class Playback {
     this.moving = false;
     // Where the clock has to go on when it runs past this before it stands still.
     if (this.over || this.untilUs === Infinity) this.dryUs = Infinity;
-    else this.dryUs = this.hasSound ? this.scheduledUntilUs : this.picturesUntilUs;
+    else this.dryUs = this.isHeard ? this.scheduledUntilUs : this.picturesUntilUs;
     this.context.suspend();
   }
 

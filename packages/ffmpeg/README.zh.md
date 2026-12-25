@@ -42,6 +42,7 @@
 | 把一串编了号的图片做成视频 | `Reader`，配 `input("image2", ..)`，再用 `Writer` |
 | 改正视频里写错的颜色、像素形状等标记，不重新编码 | [`remux` 的 `bsf`](#复制时改数据包bsf) |
 | 从内存读，写进内存 | `Reader::open_bytes`；`Writer::open_memory` |
+| 一边编码一边拿到数据，例如直接送给网页 | [`Writer::open_outlet`](#一边编码一边拿到数据outletwriteropen_outlet) |
 | 读网络摄像头或直播流，把直播推出去 | `Reader::open_url`、`Writer::open_url` |
 | 读网上的文件 | 地址是你自己的：`Reader::open_url`；地址是别人给的：`Feed`，数据由你的程序去取 |
 | 读别的不在本地文件里的内容 | `Feed`（知道总大小，可以跳着读）或 `Parts`（从头到尾依次到来）：数据由你的程序去取 |
@@ -52,7 +53,6 @@
 - 播放：用扬声器放出声音，在屏幕上显示画面（在做）
 - 读出藏在画面数据里的隐藏字幕（在做）
 - 逐个数据包、逐帧的信息（在做）
-- 一边编码一边把数据交给程序，例如直接送给网页（在做）
 - 画面全程留在显卡上：解码、缩放、编码之间不拷回内存
 
 ## 从这里开始
@@ -656,6 +656,35 @@ match s.next()? {
 - **和 `ffmpeg` 命令比较**：和 `ffmpeg -filter_complex overlay`（7.1）得到的画面相同，最多差 255 级里的 1 级，时间也相同。有三处例外：命令行会在第一张画面上漏掉从 0 秒开始的字幕；字幕正好在某张画面的时刻结束时，命令行可能让它在那张画面上多留一次；不写 `eof_action=pass` 时，命令行会在末尾多加一张画面。
 - **速度**：其他流直接跳过，不解码。在一台繁忙的 8 核 x86_64 Linux 机器上，文件已经在内存里，打开一个 1 GB（400 秒）的 Matroska 文件最多用了 12 毫秒，读完里面全部 134 条字幕用了 0.8 到 1.0 秒：文件要从头到尾读一遍。
 - **做不到的**：得不到文字，那需要另外的文字识别程序。蓝光有时要求只显示图片的一部分（很少见），FFmpeg 不会裁，所以会显示整张。一条 DVB 流里装着好几套字幕时，会一起给出，和 `ffmpeg` 一样。`.idx` 需要旁边有对应的 `.sub`，所以只能用 `File` 打开。`send_subtitle` 只去掉超出画面的部分；`ffmpeg` 会丢掉那一整块图片。
+
+### 一边编码一边拿到数据（`Outlet`、`Writer::open_outlet`）
+
+适合还在编码就开始播放的网页，或者程序自己管的任何连接。一个线程写，另一个线程把写出来的数据一块一块取走、发出去：
+
+```pion
+let outlet = ffmpeg::Outlet::new()?
+// The encoder's thread, with `write_video`, `write_audio` and `finish` as for a file:
+let w = ffmpeg::Writer::open_outlet(outlet, ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "mp4", video, audio })?
+// The other one:
+match outlet.next()? {
+  Piece(p) => send(p.data)
+  Nothing => () // only with `timeout_ms`
+  End => () // the film is whole
+}
+```
+
+[`examples/live`](examples/live/src/main.pion) 是完整的程序：编码在单独的线程上进行，`aio` 把每一块发给浏览器（`pionc run examples/live -- film.mov`）。
+
+- **封装格式**：`mpegts`、`flv`、`mp4`、`mov`、`matroska`、`webm`；其他格式返回 `BadArg`，需要回头改写文件的选项也是（`index_first`、`global_sidx`、`hybrid_fragmented`、`add_keyframe_index`、`cues_to_front`、`reserve_index_space`）。MP4 和 MOV 会切成片段：每个关键帧开始一段，没有画面时每秒一段。所以第二个关键帧出现之前什么都不会来：请把编码器的 `g` 设成一秒以内的画面数。用 `movflags`、`frag_duration` 和 `frag_size` 可以换别的切法。
+- **中途加入的观众**：先给他所有的 `Header`，再从任意一个 `Start` 开始往后全部给他。MPEG-TS 没有 `Header`，因为它的信息表在每个 `Start` 前面都会再来一次。Matroska 和 WebM 里，最后一个关键帧往后的画面没有自己的 `Start`；FFmpeg 6.1 之前的版本，在这两种格式里一个 `Start` 都没有（它忘了标）：请改用 MP4 或 MPEG-TS。时间仍然是整部影片的时间，所以对这样的观众来说不是从 0 开始。
+- **内存**：写入时如果已经有 `max_bytes`（默认 16 MiB）或更多数据没人取，这次调用会先等，等到少于这个数。所以积压的最多就是这么多，再加上一次调用产生的数据；很长的声音请分几次给。`timeout_ms`（默认 30 秒）内没有任何人来取，`Writer` 就以 `Other(OUTLET_FULL)` 失败。两个数都必须大于 0，否则是 `BadArg`。不能等的程序，例如画面来自直播，可以先问 `waiting`，积压多了就跳过一些画面。
+- **读写都在一个线程**也可以：每次调用 `Writer` 之后，用 `next(timeout_ms=Some(0L))` 一直取到 `Nothing`。这样不管 `max_bytes` 是多少，它都不会等。
+- **和 `aio` 一起用**：编码要放在单独的线程上（`concurrent`），绝不要放在 `Fibers` 的任务里。那里所有任务共用一个线程，`Writer` 一等，来取数据的任务也停了，直到 `timeout_ms` 到期。
+- **结束**：`finish` 只说明数据都已放进 `Outlet`，不说明已经被取走。只有 `End` 才表示影片完整。如果 `Writer` 失败了、没有 `finish` 就关闭，或者根本没能打开，`Outlet` 会在已经产生的数据之后以 `Other(OUTLET_BROKEN)` 结束。请让观众那边也知道，例子的做法是不发 HTTP 的最后一个分块。
+- **任何一边都可以随时离开**：`Outlet::close` 会结束 `Writer` 的等待，也会结束另一个线程上正在等的 `next`（两边都得到 `Other(OUTLET_CLOSED)`；之后再调用 `next` 是 `BadHandle`）。`Writer::close` 也会结束 `next` 的等待（`Other(OUTLET_BROKEN)`）。一个 `Outlet` 只能给一个 `Writer` 用，而且只能用一次。
+- MP4 配 AAC 时，第一张画面会多显示约 20 毫秒，也就是声音提前开始的那一点。加上 `movflags=+delay_moov` 可以避免，这时文件头和第一个片段一起来。
+- 封面只能放进 Matroska：对切成片段的 MP4，FFmpeg 会不作声地漏掉它，所以这里返回 `Other(COPY_CONTAINER)`。带字幕时，所有数据都会晚一秒左右；MP4 里除了字幕还有 AC-3、E-AC-3 或 TrueHD 声音时，第一条字幕之前什么都不会来。
+- 目前只有 `Writer` 能这样用，`Remuxer` 还不行。浏览器里没有这个功能。
 
 ## 安全
 

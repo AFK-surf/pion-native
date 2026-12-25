@@ -1,0 +1,148 @@
+// Tests for `Outlet`, on one thread: whatever is written waits in it. Two threads: `e2e/threads`.
+
+let OUT_FRAMES : Int = 30
+
+fn film_config(format : String, options : Array[(String, String)]) -> WriterConfig {
+  let video = VideoConfig::{
+    ..video_config(64, 48, 25),
+    encoder: "mpeg4",
+    options: [("g", "10"), ("sc_threshold", "1000000000")],
+  }
+  WriterConfig::{ ..writer_config(), format, options, video: Some(video) }
+}
+
+fn write_pictures(w : Writer, n : Int) -> Unit {
+  for i in 0..<n {
+    let picture = Bytes::new(64 * 48 * 4)
+    for k in 0..<picture.length() {
+      picture[k] = if k % 4 == 3 { 255.to_byte() } else { (20 + i * 5).to_byte() }
+    }
+    ok_or_panic(w.write_video(picture), "write_video")
+  }
+}
+
+/// Everything that is there, and the code behind it: 0 = the end, 1 = nothing yet.
+fn take_all(outlet : Outlet) -> (Array[OutletPiece], Int) {
+  let pieces : Array[OutletPiece] = []
+  while true {
+    match outlet.next(timeout_ms=Some(0L)) {
+      Ok(Taken::Piece(p)) => pieces.push(p)
+      Ok(Taken::Nothing) => return (pieces, 1)
+      Ok(Taken::End) => return (pieces, 0)
+      Err(e) => return (pieces, e.status())
+    }
+  }
+  (pieces, 0)
+}
+
+fn shown(pieces : Array[OutletPiece]) -> Int {
+  let mut n = 0
+  for p in pieces {
+    n = n + p.data.length()
+  }
+  let whole = Bytes::new(n)
+  let mut at = 0
+  for p in pieces {
+    for i in 0..<p.data.length() {
+      whole[at + i] = p.data[i]
+    }
+    at = at + p.data.length()
+  }
+  let r = ok_or_panic(Reader::open_bytes(whole, ReadOptions::{ ..read_options(), audio: false }), "open_bytes")
+  let mut count = 0
+  while ok_or_panic(r.read_frame(), "read_frame").is_some() {
+    count = count + 1
+  }
+  ok_or_panic(r.close(), "close")
+  count
+}
+
+test "an outlet gives the film while it is written, and who comes late can go on" {
+  let outlet = ok_or_panic(Outlet::new(), "Outlet::new")
+  let w = ok_or_panic(Writer::open_outlet(outlet, film_config("mp4", [])), "open_outlet")
+  write_pictures(w, 15)
+  let waiting = ok_or_panic(outlet.waiting(), "waiting")
+  let (first, open) = take_all(outlet)
+  expect(open == 1, "more is to come")
+  expect(waiting.pieces == first.length().to_int64() && waiting.bytes > 0L, "header and a fragment before the end")
+  let header : Array[OutletPiece] = []
+  for p in first {
+    if p.kind == PieceKind::Header {
+      header.push(p)
+    }
+  }
+  let n = header.length()
+  expect(n > 0 && n < first.length() && first[n - 1].kind == PieceKind::Header, "the header comes first")
+  expect(first[n].kind == PieceKind::Start, "and then a place to start")
+  write_pictures(w, OUT_FRAMES - 15)
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+  let (rest, end) = take_all(outlet)
+  expect(end == 0, "the end")
+  for p in rest {
+    first.push(p)
+    header.push(p)
+  }
+  expect(shown(first) == OUT_FRAMES, "all pictures")
+  expect(rest[0].kind == PieceKind::Start && shown(header) == OUT_FRAMES - 10, "from the second keyframe on")
+  ok_or_panic(outlet.close(), "close")
+  expect_err(outlet.next(), FfmpegError::BadHandle, "next after close")
+  expect_err(outlet.waiting(), FfmpegError::BadHandle, "waiting after close")
+}
+
+test "an outlet that fails says why to both sides" {
+  expect_err(Outlet::new(max_bytes=0L), FfmpegError::BadArg, "no room")
+  expect_err(Outlet::new(max_bytes=-1L), FfmpegError::BadArg, "less than none")
+  expect_err(Outlet::new(timeout_ms=0), FfmpegError::BadArg, "no time")
+  expect_err(Outlet::new(timeout_ms=-1), FfmpegError::BadArg, "less than none")
+  let refused = ok_or_panic(Outlet::new(), "Outlet::new")
+  expect_err(Writer::open_outlet(refused, film_config("avi", [])), FfmpegError::BadArg, "a format that goes back")
+  let (_, why) = take_all(refused)
+  expect(why == OUTLET_BROKEN, "whoever takes is told")
+  ok_or_panic(refused.close(), "close")
+  let first = WriterConfig::{ ..film_config("mp4", []), index_first: true }
+  let other = ok_or_panic(Outlet::new(), "Outlet::new")
+  expect_err(Writer::open_outlet(other, first), FfmpegError::BadArg, "the index first")
+  ok_or_panic(other.close(), "close")
+
+  // The same for what is refused before the bridge sees it: a line break in an option, a NUL in a tag.
+  let tagged = WriterConfig::{ ..film_config("mp4", []), metadata: Metadata::{ ..metadata(), tags: [("title", "a\u{0}b")] } }
+  for config in [film_config("mp4", [("movflags", "a\nb")]), tagged] {
+    let refused = ok_or_panic(Outlet::new(), "Outlet::new")
+    expect_err(Writer::open_outlet(refused, config), FfmpegError::BadArg, "text that cannot be passed on")
+    let (_, why) = take_all(refused)
+    expect(why == OUTLET_BROKEN, "whoever takes is told: \{why}")
+    ok_or_panic(refused.close(), "close")
+  }
+  // A writer that comes second ends nothing for the first.
+  let shared = ok_or_panic(Outlet::new(), "Outlet::new")
+  let w = ok_or_panic(Writer::open_outlet(shared, film_config("mpegts", [])), "open_outlet")
+  expect_err(Writer::open_outlet(shared, tagged), FfmpegError::BadArg, "a second writer")
+  write_pictures(w, 1)
+  ok_or_panic(w.finish(), "finish")
+  let (_, end) = take_all(shared)
+  expect(end == 0, "the film of the first is whole: \{end}")
+  ok_or_panic(w.close(), "close")
+  ok_or_panic(shared.close(), "close")
+
+  // Nobody takes, and the header has all the room.
+  let full = ok_or_panic(Outlet::new(max_bytes=1L, timeout_ms=30), "Outlet::new")
+  let w = ok_or_panic(Writer::open_outlet(full, film_config("mp4", [])), "open_outlet")
+  write_pictures(w, 1)
+  match w.finish() {
+    Err(e) => expect(e.status() == OUTLET_FULL, "full: " + e.message())
+    Ok(_) => panic("a full outlet is no success")
+  }
+  ok_or_panic(w.close(), "close")
+  ok_or_panic(full.close(), "close")
+
+  // Nobody wants it any more.
+  let left = ok_or_panic(Outlet::new(), "Outlet::new")
+  let w = ok_or_panic(Writer::open_outlet(left, film_config("mpegts", [])), "open_outlet")
+  ok_or_panic(left.close(), "close")
+  match w.finish() {
+    Err(e) => expect(e.status() == OUTLET_CLOSED, "closed: " + e.message())
+    Ok(_) => panic("a closed outlet is no success")
+  }
+  ok_or_panic(w.close(), "close")
+}

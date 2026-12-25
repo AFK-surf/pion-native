@@ -530,6 +530,10 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_JOIN_AUDIO: own = "an input's sample rate, channels or format differ from the first one's"; break;
     case PION_FFMPEG_E_JOIN_HEADER: own = "an input's codec headers differ from the first one's"; break;
     case PION_FFMPEG_E_JOIN_OPEN: own = "a later clip starts at an open GOP's keyframe, no clean break"; break;
+    case PION_FFMPEG_E_OUTLET_FULL: own = "nobody took the output for too long, and no more of it may wait"; break;
+    case PION_FFMPEG_E_OUTLET_CLOSED: own = "the outlet was closed while its writer went on"; break;
+    case PION_FFMPEG_E_OUTLET_BROKEN: own = "the writer failed or was closed before its end"; break;
+    case PION_FFMPEG_E_OUTLET_EMPTY: own = "no output yet"; break;
     case PION_FFMPEG_E_NET_TIMEOUT: own = "the other side did not answer in time"; break;
     case PION_FFMPEG_E_NET_CANCELLED: own = "opening was cancelled"; break;
     default: break;
@@ -4537,12 +4541,20 @@ typedef struct writer {
     int (*open_piece)(struct AVFormatContext *f, AVIOContext **pb, const char *url, int flags, AVDictionary **options); // FFmpeg's
     struct renamed *pieces; // those that get their names once they are whole
     int n_pieces;
+    struct outlet *outlet; // the output goes there while it is made (pion_ffmpeg_outlet.h); immutable while published
 } writer_t;
 
 // Files that the muxer opens itself: pion_ffmpeg_pieces.h, at the end.
 static void watch_pieces(writer_t *w);
 static void pieces_forget(writer_t *w);
 static int or_lost(writer_t *w, int rc, int last);
+
+static int32_t outlet_prepare(AVFormatContext *fmt);
+static int outlet_pb(struct outlet *o, AVFormatContext *fmt, int has_video);
+static int32_t outlet_room(struct outlet *o);
+static int outlet_flush(AVFormatContext *fmt);
+static void outlet_over(struct outlet *o, int32_t end, int32_t over);
+static void outlet_drop(struct outlet *o);
 
 static void close_encoder(encoder_t *e) {
     if (e->ctx != NULL) {
@@ -4569,6 +4581,9 @@ static void encoder_free(encoder_t *e) {
 static int end_output(writer_t *w) {
     if (w->fmt->pb == NULL || (w->fmt->oformat->flags & AVFMT_NOFILE) != 0) {
         return 0;
+    }
+    if (w->outlet != NULL) {
+        return outlet_flush(w->fmt);
     }
     if (!w->in_memory) {
         return avio_closep(&w->fmt->pb);
@@ -4613,11 +4628,13 @@ static void writer_free(writer_t *w) {
     if (w->tee_open) { // those that did not fail end as they should
         av_write_trailer(w->fmt);
     }
+    outlet_over(w->outlet, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_STATE); // so that nothing waits for room
     if (w->fmt != NULL) {
         end_output(w);
         avformat_free_context(w->fmt);
     }
     pieces_forget(w);
+    outlet_drop(w->outlet);
     av_free(w->data);
 #if !defined(__EMSCRIPTEN__)
     net_free(w->net);
@@ -5903,6 +5920,9 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
         return PION_FFMPEG_E_BAD_ARG;
     }
     int32_t st = set_container(w->fmt, next_name(&names), cfg[PION_FFMPEG_WCFG_INDEX_FIRST] != 0, w->in_memory);
+    if (st == 0 && w->outlet != NULL) {
+        st = outlet_prepare(w->fmt);
+    }
 #if !defined(__EMSCRIPTEN__)
     if (st == 0 && w->net != NULL) {
         st = prepare_output(w, url);
@@ -5965,7 +5985,9 @@ static int32_t writer_start(writer_t *w, const char *url, const char *names, con
     if (st != 0) {
         return st;
     }
-    if ((of->flags & AVFMT_NOFILE) == 0) {
+    if (w->outlet != NULL) {
+        rc = outlet_pb(w->outlet, w->fmt, w->video.ctx != NULL);
+    } else if ((of->flags & AVFMT_NOFILE) == 0) {
 #if defined(__EMSCRIPTEN__)
         rc = w->in_memory ? avio_open_dyn_buf(&w->fmt->pb) : avio_open(&w->fmt->pb, url, AVIO_FLAG_WRITE);
 #else
@@ -6198,7 +6220,10 @@ static int32_t write_video(writer_t *w, const uint8_t *rgba, int64_t len, int64_
             return PION_FFMPEG_E_BAD_ARG;
         }
     }
-    int rc = convert_picture(w, rgba);
+    int rc = outlet_room(w->outlet); // behind every refusal: one neither waits nor ends anything
+    if (rc >= 0) {
+        rc = convert_picture(w, rgba);
+    }
     if (rc < 0) {
         return status_of(rc);
     }
@@ -6242,6 +6267,7 @@ int32_t pion_ffmpeg_writer_video(int64_t h, const uint8_t *rgba, int64_t len, in
     }
     if (rc < 0 && rc != PION_FFMPEG_E_BAD_ARG && rc != PION_FFMPEG_E_NO_STREAM) {
         w->over = 1;
+        outlet_over(w->outlet, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_STATE);
     }
     release(s);
     return rc;
@@ -6315,6 +6341,10 @@ static int32_t write_audio(writer_t *w, int32_t track, const uint8_t *pcm, int64
     if (len < 0 || (pcm == NULL && len > 0) || len % width != 0) {
         return PION_FFMPEG_E_BAD_ARG;
     }
+    int32_t room = outlet_room(w->outlet); // behind every refusal, as for pictures
+    if (room < 0) {
+        return room;
+    }
     // In pieces, so that no length overflows a sample count.
     while (len > 0) {
         int n = len / width > 65536 ? 65536 : (int)(len / width);
@@ -6344,6 +6374,7 @@ int32_t pion_ffmpeg_writer_audio(int64_t h, int32_t track, const uint8_t *pcm, i
     }
     if (rc < 0 && rc != PION_FFMPEG_E_BAD_ARG && rc != PION_FFMPEG_E_NO_STREAM) {
         w->over = 1;
+        outlet_over(w->outlet, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_STATE);
     }
     release(s);
     return rc;
@@ -6369,7 +6400,10 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
     if (!w->over) {
         w->over = 1;
         NET_ENTER(w);
-        rc = w->palette != NULL ? encode_indexed(w, NULL) : 0;
+        rc = outlet_room(w->outlet);
+        if (rc >= 0 && w->palette != NULL) {
+            rc = encode_indexed(w, NULL);
+        }
         if (rc >= 0 && w->video.ctx != NULL) {
             rc = encode(w, &w->video, NULL);
         }
@@ -6395,6 +6429,7 @@ int32_t pion_ffmpeg_writer_finish(int64_t h) {
         }
         int closed = end_output(w);
         rc = (int)NET_LEAVE(w, rc < 0 ? rc : closed);
+        outlet_over(w->outlet, rc < 0 ? PION_FFMPEG_E_OUTLET_BROKEN : 1, PION_FFMPEG_E_STATE);
         if (rc < 0) {
             av_freep(&w->data);
         }
@@ -6440,6 +6475,7 @@ int32_t pion_ffmpeg_writer_close(int64_t h) {
         if (n != NULL && n->remote) {
             a_store64(&n->over, 1);
         }
+        outlet_over(((writer_t *)s->obj)->outlet, PION_FFMPEG_E_OUTLET_BROKEN, PION_FFMPEG_E_BAD_HANDLE);
         unpin(s);
     }
 #endif
@@ -10916,3 +10952,4 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 #include "pion_ffmpeg_input.h"
 #endif
 #include "pion_ffmpeg_subs.h" // subtitles that are pictures
+#include "pion_ffmpeg_outlet.h"

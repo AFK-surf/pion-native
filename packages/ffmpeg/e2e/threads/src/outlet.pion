@@ -1,0 +1,68 @@
+// `Outlet` with a thread that writes and one that takes.
+
+import "ffmpeg"
+
+let PICTURES : Int = 100
+
+fn write_live(outlet : ffmpeg::Outlet) -> Unit {
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(WIDTH, HEIGHT, 25), encoder: "mpeg2video", options: [("g", "10")] }
+  let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "mpegts", video: Some(video) }
+  let w = ok(ffmpeg::Writer::open_outlet(outlet, config), "open_outlet")
+  for n in 0..<PICTURES {
+    let picture = Bytes::new(WIDTH * HEIGHT * 4)
+    for i in 0..<picture.length() {
+      picture[i] = if i % 4 == 3 { 255.to_byte() } else { (20 + n * 2).to_byte() }
+    }
+    ok(w.write_video(picture), "write_video")
+  }
+  ok(w.finish(), "finish")
+  ok(w.close(), "close")
+}
+
+/// A film goes through an outlet with room for far less than all of it, and all pictures come out in their order.
+fn check_outlet(world : World) -> Unit {
+  let outlet = ok(ffmpeg::Outlet::new(max_bytes=4000L), "Outlet::new")
+  let pieces : Array[Bytes] = []
+  let mut size = 0
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { write_live(outlet) })
+    while true {
+      match ok(outlet.next(), "next") {
+        Piece(p) => {
+          size = size + p.data.length()
+          pieces.push(p.data)
+        }
+        Nothing => panic("nothing, without a limit")
+        End => return
+      }
+    }
+  })
+  ok(outlet.close(), "close")
+  let film = Bytes::new(size)
+  let mut at = 0
+  for piece in pieces {
+    for i in 0..<piece.length() {
+      film[at + i] = piece[i]
+    }
+    at = at + piece.length()
+  }
+  let r = ok(ffmpeg::Reader::open_bytes(film, ffmpeg::read_options()), "open_bytes")
+  let mut seen = 0
+  while true {
+    match ok(r.read_frame(), "read_frame") {
+      Some(Video(f)) => {
+        let got = f.rgba[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4].to_int()
+        if (got - 20 - seen * 2).abs() > 3 {
+          panic("picture \{seen} is \{got}")
+        }
+        seen = seen + 1
+      }
+      Some(_) => ()
+      None => break
+    }
+  }
+  ok(r.close(), "close")
+  if seen != PICTURES {
+    panic("\{seen} pictures came through the outlet")
+  }
+}

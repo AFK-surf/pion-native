@@ -1516,7 +1516,7 @@ pub fn Writer::create(
 /// Creates the file at `path`, replacing one that is there. Nothing is created or replaced when an encoder or an
 /// option is refused.
 pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, FfmpegError] {
-  start_writer(Some(path), config, false, None)
+  start_writer(Some(path), config, false, None, None)
 }
 
 /// Sends what it writes to an address, to which FFmpeg connects by itself: RTMP, RTSP, SRT and what else this build
@@ -1533,14 +1533,14 @@ pub fn Writer::open(path : String, config : WriterConfig) -> Result[Writer, Ffmp
 /// `Writer::open_url("[f=flv]rtmp://...|[f=mpegts]copy.ts", config, network=network(protocols=["rtmp", "tcp", "file"]))`.
 /// Its `use_fifo` and `fifo_options` are `BadArg`: FFmpeg would open the outputs where nobody can check them.
 pub fn Writer::open_url(url : String, config : WriterConfig, network : Network = network()) -> Result[Writer, FfmpegError] {
-  start_writer(Some(url), config, false, Some(network))
+  start_writer(Some(url), config, false, Some(network), None)
 }
 
 /// Writes into memory instead of a file; `finish_bytes` gives the result, 2 GiB at most. `WriterConfig.format` has to
 /// be given (`BadArg` without). `index_first` is refused, and so is `movflags=+faststart` among the options, as are
 /// formats that write several files.
 pub fn Writer::open_memory(config : WriterConfig) -> Result[Writer, FfmpegError] {
-  start_writer(None, config, false, None)
+  start_writer(None, config, false, None, None)
 }
 
 /// The first of two passes: finds out how hard the pictures are to encode and writes that, and no film, to the file
@@ -1557,7 +1557,7 @@ pub fn Writer::measure(stats : String, video : VideoConfig, threads : Int = 0) -
     return Err(FfmpegError::BadArg)
   }
   let config = WriterConfig::{ ..writer_config(), format: "matroska", video: Some(VideoConfig::{ ..video, measured: stats }), threads }
-  start_writer(None, config, true, None)
+  start_writer(None, config, true, None, None)
 }
 
 fn push_light(values : Array[Int64], light : Option[Light]) -> Unit {
@@ -1580,6 +1580,7 @@ fn start_writer(
   config : WriterConfig,
   measures : Bool,
   network : Option[Network],
+  outlet : Option[Outlet],
 ) -> Result[Writer, FfmpegError] {
   let path = file.unwrap_or("")
   let v = match config.video {
@@ -1680,6 +1681,20 @@ fn start_writer(
           a.cover,
           a.cover_len,
         ) }
+      }
+      match outlet {
+        Some(o) => return unsafe { pion_ffmpeg_writer_open_outlet(
+          o.handle,
+          bytes_data_ptr(text),
+          text.length().to_int64(),
+          cfg,
+          a.text,
+          a.text_len,
+          a.cells,
+          a.cover,
+          a.cover_len,
+        ) }
+        None => ()
       }
       unsafe { pion_ffmpeg_writer_open(
         if file.is_none() { ptr_null() } else { str_data_ptr(path) },

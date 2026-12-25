@@ -11,7 +11,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `FfmpegError`: [`status`](#ffmpegerrorstatus), [`message`](#ffmpegerrormessage)
 
 - **[Codes in `FfmpegError::Other`](#codes-in-ffmpegerrorother)**
-  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas)
+  - Constants: [`LIBRARY_VERSION`](#library_version), [`BAD_COVER`](#bad_cover), [`NO_DEPTH`](#no_depth), [`NO_PASSES`](#no_passes), [`OUTPUT_FULL`](#output_full), [`NO_TEXT`](#no_text), [`FEED_TIMEOUT`](#feed_timeout), [`FEED_FAILED`](#feed_failed), [`FEED_CLOSED`](#feed_closed), [`NET_NO_PROTOCOL`](#net_no_protocol), [`NET_NOT_ALLOWED`](#net_not_allowed), [`NET_TIMEOUT`](#net_timeout), [`NET_CANCELLED`](#net_cancelled), [`NET_UNVERIFIED`](#net_unverified), [`NET_UNGUARDED`](#net_unguarded), [`OUTPUT_FAILED`](#output_failed), [`DASH_REFUSED`](#dash_refused), [`SCRIPT_REFUSED`](#script_refused), [`COPY_CONTAINER`](#copy_container), [`COPY_EMPTY`](#copy_empty), [`COPY_NO_TIMES`](#copy_no_times), [`COPY_MP4_ONLY`](#copy_mp4_only), [`COPY_HIDE_LATER`](#copy_hide_later), [`JOIN_STREAM`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_CODEC`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_VIDEO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_COLOR`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_ROTATION`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_AUDIO`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_HEADER`](#join_stream-join_codec-join_video-join_color-join_rotation-join_audio-join_header), [`JOIN_OPEN_GOP`](#join_open_gop), [`INPUT_CUT`](#input_cut), [`INPUT_REFUSED`](#input_refused), [`INPUT_OPTION`](#input_option), [`INPUT_FORMAT`](#input_format), [`BSF_REFUSED`](#bsf_refused), [`BSF_MISSING`](#bsf_missing), [`BSF_OPTION`](#bsf_option), [`BSF_STREAM`](#bsf_stream), [`BSF_FAILED`](#bsf_failed), [`NO_BITMAPS`](#no_bitmaps), [`NO_CANVAS`](#no_canvas), [`OUTLET_FULL`](#outlet_full), [`OUTLET_CLOSED`](#outlet_closed), [`OUTLET_BROKEN`](#outlet_broken)
 
 - **[The FFmpeg build](#the-ffmpeg-build)**
   - Types: [`LogLevel`](#loglevel)
@@ -54,6 +54,11 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Types: [`BitmapSubtitle`](#bitmapsubtitle), [`SubtitleRect`](#subtitlerect), [`SubtitleReader`](#subtitlereader)
   - `SubtitleReader`: [`open`](#subtitlereaderopen), [`open_feed`](#subtitlereaderopen_feed), [`next`](#subtitlereadernext), [`seek`](#subtitlereaderseek), [`close`](#subtitlereaderclose)
   - `Filter`: [`send_subtitle`](#filtersend_subtitle)
+
+- **[Output while it is made](#output-while-it-is-made)**
+  - Types: [`Outlet`](#outlet), [`PieceKind`](#piecekind), [`OutletPiece`](#outletpiece), [`Taken`](#taken), [`OutletWaiting`](#outletwaiting)
+  - `Outlet`: [`new`](#outletnew), [`next`](#outletnext), [`waiting`](#outletwaiting-1), [`close`](#outletclose)
+  - `Writer`: [`open_outlet`](#writeropen_outlet)
 
 ## What the errors mean
 
@@ -430,6 +435,30 @@ pub let NO_CANVAS : Int = -10016
 ```
 
 Code in `FfmpegError::Other` when nothing in the input says how large the picture is that the places of subtitles belong to: neither they nor a video beside them.
+
+### `OUTLET_FULL`
+
+```pion
+pub let OUTLET_FULL : Int = -10091
+```
+
+As much waited as may, and nobody took any for the outlet's `timeout_ms`.
+
+### `OUTLET_CLOSED`
+
+```pion
+pub let OUTLET_CLOSED : Int = -10092
+```
+
+To the writer, and to a `next` that was waiting: `Outlet::close` was called.
+
+### `OUTLET_BROKEN`
+
+```pion
+pub let OUTLET_BROKEN : Int = -10093
+```
+
+To whoever takes: the writer failed, or was closed before `finish`. There is no more.
 
 ## The FFmpeg build
 
@@ -2104,3 +2133,114 @@ pub fn Filter::send_subtitle(self : Filter, sub : BitmapSubtitle, input : Int = 
 ```
 
 Gives a subtitle to an input of the graph, whose size has to be `sub.width` and `sub.height` (`video_input`). The graph gets a picture that is transparent but for the subtitle, and at its end one without anything, so that FFmpeg's `overlay` shows it exactly as long as it is on; with `eof_action=pass` the film also ends when it should. Send the next one whenever `receive` says that the graph needs this input, and `end` when there are no more. `false` as with `send`.
+
+## Output while it is made
+
+### `Outlet`
+
+```pion
+pub val struct Outlet
+```
+
+Where a writer puts what it makes, piece by piece, for the program to take and send as it likes: to a page that plays it meanwhile, over a connection of its own. One thread writes (`Writer::open_outlet`) and another one takes:
+
+```
+loop {
+  match outlet.next()? {
+    Taken::Piece(p) => send(p.data)
+    Taken::Nothing => ()
+    Taken::End => break
+  }
+}
+```
+
+A call of the writer that finds `max_bytes` or more in it waits first, until less is there, and fails with `OUTLET_FULL` once nobody took anything for `timeout_ms`: whoever takes is gone or far too slow. So the most that ever waits is that and what one call makes. A program that must not wait, as with a live picture, asks `waiting` first and leaves pictures out. One thread can do both: after each call of the writer it takes all there is (`next(timeout_ms=Some(0L))`), and never waits for itself, whatever `max_bytes` is.
+
+Do not write in a task of `aio` with `Fibers`: a writer that waits stops every task of its thread, the one that takes among them. Copies share one native outlet.
+
+### `PieceKind`
+
+```pion
+pub enum PieceKind {
+  /// Everybody needs it first, whenever they come: one piece or several, all at the beginning. MPEG-TS has none.
+  Header
+  /// Who comes late can go on from here, behind the header: a keyframe comes first, in MPEG-TS the tables before it.
+  Start
+  /// What follows on the piece before.
+  More
+}
+```
+
+### `OutletPiece`
+
+```pion
+pub struct OutletPiece {
+  data : Bytes
+  kind : PieceKind
+}
+```
+
+All pieces, one behind the other, are the file.
+
+### `Taken`
+
+```pion
+pub enum Taken {
+  Piece(OutletPiece)
+  /// None came within the time given.
+  Nothing
+  /// The writer finished, and everything was taken.
+  End
+}
+```
+
+### `OutletWaiting`
+
+```pion
+pub val struct OutletWaiting {
+  pieces : Int64
+  bytes : Int64
+}
+```
+
+What the writer made and nobody took yet.
+
+### `Outlet::new`
+
+```pion
+pub fn Outlet::new(max_bytes : Int64 = 16777216L, timeout_ms : Int = 30000) -> Result[Outlet, FfmpegError]
+```
+
+`BadArg` unless both are above 0.
+
+### `Outlet::next`
+
+```pion
+pub fn Outlet::next(self : Outlet, timeout_ms : Option[Int64] = None) -> Result[Taken, FfmpegError]
+```
+
+The next piece, for which it waits at most `timeout_ms` (`None` = no limit; 0 or less = not at all). What was made before a failure comes before the failure: `OUTLET_BROKEN` when the writer failed or was closed before `finish`, `OUTLET_FULL` when it gave up waiting. A call that waits when `close` comes ends with `OUTLET_CLOSED`, later ones are `BadHandle`.
+
+### `Outlet::waiting`
+
+```pion
+pub fn Outlet::waiting(self : Outlet) -> Result[OutletWaiting, FfmpegError]
+```
+
+### `Outlet::close`
+
+```pion
+pub fn Outlet::close(self : Outlet) -> Result[Unit, FfmpegError]
+```
+
+Ends every wait on it, on any thread, and forgets what nobody took. A writer that has more after this fails with `OUTLET_CLOSED`.
+
+### `Writer::open_outlet`
+
+```pion
+pub fn Writer::open_outlet(outlet : Outlet, config : WriterConfig) -> Result[Writer, FfmpegError]
+```
+
+`open` into an outlet, which takes one writer ever. `WriterConfig.format` has to be "mpegts", "flv", "mp4", "mov", "matroska" or "webm" (`BadArg` otherwise). MP4 and MOV come in fragments, as pages play them: a new one begins at each keyframe, or each second where there are no pictures, so a piece comes only as often as that; `movflags`, `frag_duration` and `frag_size` among the options cut elsewhere. Refused is what goes back in the file: `index_first`, `global_sidx`, `hybrid_fragmented`, `add_keyframe_index`, `cues_to_front`, `reserve_index_space`.
+
+`finish` tells that everything is in the outlet, not that it was taken. `close` before `finish` ends the outlet with `OUTLET_BROKEN`, so that nobody takes half a film for a whole one.

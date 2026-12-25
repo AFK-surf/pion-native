@@ -60,6 +60,12 @@ extern "C" {
 // An output of the format `tee` that may not fail did, when it was opened or later; strerror says which and why.
 #define PION_FFMPEG_E_OUTPUT (-10069)
 
+// An outlet (`writer_open_outlet`).
+#define PION_FFMPEG_E_OUTLET_FULL   (-10091) // as much waits as may, and nobody took any for the outlet's timeout
+#define PION_FFMPEG_E_OUTLET_CLOSED (-10092) // `outlet_close` was called while the writer went on
+#define PION_FFMPEG_E_OUTLET_BROKEN (-10093) // to the one who takes: the writer failed, or was closed before `finish`
+#define PION_FFMPEG_E_OUTLET_EMPTY  (-10094) // `outlet_next`: nothing came in that time; ask again
+
 // Filter graphs.
 #define PION_FFMPEG_E_FILTER_REFUSED (-10020) // a filter or an option that reaches outside the graph
 #define PION_FFMPEG_E_NO_FILTER      (-10021) // this FFmpeg build has no such filter
@@ -331,6 +337,28 @@ int32_t pion_ffmpeg_writer_finish(int64_t h);
 // Once it is finished, what was written instead of a file: how many bytes, and `*out` to free with pion_ffmpeg_free. Only once.
 int64_t pion_ffmpeg_writer_take(int64_t h, uint8_t **out);
 int32_t pion_ffmpeg_writer_close(int64_t h);
+
+// Output that the program takes while it is made. A call of the writer that finds `max_bytes` or more waiting in it waits
+// first, until less does, and fails once nobody took anything for `timeout_ms`. So no more ever waits than that and what
+// one call makes, and a thread that takes all there is after each call never waits. BAD_ARG unless both are above 0.
+int64_t pion_ffmpeg_outlet_new(int64_t max_bytes, int32_t timeout_ms);
+// The next piece: how many bytes, `*out` to free with pion_ffmpeg_free, and in `*kind` one of the numbers below. Waits
+// for it at most `timeout_ms` (negative = no limit). 0 is the end of an output that is whole. What was made before a
+// failure is given before the failure is told.
+#define PION_FFMPEG_PIECE_MORE   0 // what follows on the one before
+#define PION_FFMPEG_PIECE_HEADER 1 // everybody needs it first, whenever they come: one piece or several, all at the beginning
+#define PION_FFMPEG_PIECE_START  2 // who comes late can go on from here, after the header if there is one
+int64_t pion_ffmpeg_outlet_next(int64_t h, int64_t timeout_ms, uint8_t **out, int32_t *kind);
+// How many pieces and how many bytes wait, in `out[0]` and `out[1]`.
+int32_t pion_ffmpeg_outlet_waiting(int64_t h, int64_t *out);
+// Ends every wait on it, on any thread. Its writer then fails with OUTLET_CLOSED.
+int32_t pion_ffmpeg_outlet_close(int64_t h);
+// `writer_open` into an outlet, which takes one writer ever. The format has to be named, one of mpegts, flv, mp4, mov,
+// matroska and webm; MP4 and MOV are written in fragments, a new one at each keyframe, or each second where there are no
+// pictures, unless the options say how. BAD_ARG for a first pass and for options that go back in the file.
+int64_t pion_ffmpeg_writer_open_outlet(int64_t outlet, const char *names, int64_t names_len, const int64_t *cfg,
+                                       const char *text, int64_t text_len, const int64_t *cells, const uint8_t *cover,
+                                       int64_t cover_len);
 // One picture (as pion_ffmpeg_writer_video takes it) as a whole file: `format` "jpeg", "png" or "webp" (by libwebp, which
 // not every build has). `quality` from 1 to 100; PNG loses nothing whatever it is, and
 // keeps 16 bits a colour where `len` is that of such a picture. JPEG leaves out alpha. Returns how
@@ -366,7 +394,11 @@ int64_t pion_ffmpeg_encode_image(const uint8_t *rgba, int64_t len, int32_t width
 #define PION_FFMPEG_MAX_FILTERS  1024  // filters in one
 // Frames that came out of a graph with several outputs and were not taken. A call that finds more than that in the
 // others gives E_OUTPUT_FULL; the one that went past it may have added a few.
+#if defined(PION_FFMPEG_TESTING)
+#define PION_FFMPEG_FILTER_HELD_BYTES ((int64_t)32 << 20) // so that a test of it takes seconds, not a minute
+#else
 #define PION_FFMPEG_FILTER_HELD_BYTES ((int64_t)256 << 20)
+#endif
 
 // Builds a filter graph from FFmpeg's description language. `names` holds NUL-terminated strings one
 // after another: the description, the label of each input ("in" is `[in]` in the description), then the

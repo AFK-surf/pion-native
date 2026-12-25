@@ -1,0 +1,160 @@
+// Output that the program takes while it is made (`Outlet`, `Writer::open_outlet`).
+
+extern "C" fn pion_ffmpeg_outlet_new(max_bytes : Int64, timeout_ms : Int) -> Int64
+extern "C" fn pion_ffmpeg_outlet_next(h : Int64, timeout_ms : Int64, out : Ptr, kind : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_outlet_waiting(h : Int64, out : Ptr) -> Int
+extern "C" fn pion_ffmpeg_outlet_close(h : Int64) -> Int
+extern "C" fn pion_ffmpeg_writer_open_outlet(
+  outlet : Int64,
+  names : Ptr,
+  names_len : Int64,
+  cfg : Ptr,
+  text : Ptr,
+  text_len : Int64,
+  cells : Ptr,
+  cover : Ptr,
+  cover_len : Int64,
+) -> Int64
+
+/// Where a writer puts what it makes, piece by piece, for the program to take and send as it likes: to a page that plays
+/// it meanwhile, over a connection of its own. One thread writes (`Writer::open_outlet`) and another one takes:
+///
+/// ```
+/// loop {
+///   match outlet.next()? {
+///     Taken::Piece(p) => send(p.data)
+///     Taken::Nothing => ()
+///     Taken::End => break
+///   }
+/// }
+/// ```
+///
+/// A call of the writer that finds `max_bytes` or more in it waits first, until less is there, and fails with
+/// `OUTLET_FULL` once nobody took anything for `timeout_ms`: whoever takes is gone or far too slow. So the most that ever
+/// waits is that and what one call makes. A program that must not wait, as with a live picture, asks `waiting` first and
+/// leaves pictures out. One thread can do both: after each call of the writer it takes all there is
+/// (`next(timeout_ms=Some(0L))`), and never waits for itself, whatever `max_bytes` is.
+///
+/// Do not write in a task of `aio` with `Fibers`: a writer that waits stops every task of its thread, the one that takes
+/// among them. Copies share one native outlet.
+pub val struct Outlet {
+  priv handle : Int64
+}
+
+pub enum PieceKind {
+  /// Everybody needs it first, whenever they come: one piece or several, all at the beginning. MPEG-TS has none.
+  Header
+  /// Who comes late can go on from here, behind the header: a keyframe comes first, in MPEG-TS the tables before it.
+  Start
+  /// What follows on the piece before.
+  More
+}
+
+/// All pieces, one behind the other, are the file.
+pub struct OutletPiece {
+  data : Bytes
+  kind : PieceKind
+}
+
+pub enum Taken {
+  Piece(OutletPiece)
+  /// None came within the time given.
+  Nothing
+  /// The writer finished, and everything was taken.
+  End
+}
+
+/// What the writer made and nobody took yet.
+pub val struct OutletWaiting {
+  pieces : Int64
+  bytes : Int64
+}
+
+/// `BadArg` unless both are above 0.
+pub fn Outlet::new(max_bytes : Int64 = 16777216L, timeout_ms : Int = 30000) -> Result[Outlet, FfmpegError] {
+  let h = unsafe { pion_ffmpeg_outlet_new(max_bytes, timeout_ms) }
+  if h > 0L {
+    Ok(Outlet::{ handle: h })
+  } else {
+    Err(error_from_status(h.to_int()))
+  }
+}
+
+/// The next piece, for which it waits at most `timeout_ms` (`None` = no limit; 0 or less = not at all). What was made before a
+/// failure comes before the failure: `OUTLET_BROKEN` when the writer failed or was closed before `finish`, `OUTLET_FULL`
+/// when it gave up waiting. A call that waits when `close` comes ends with `OUTLET_CLOSED`, later ones are `BadHandle`.
+pub fn Outlet::next(self : Outlet, timeout_ms : Option[Int64] = None) -> Result[Taken, FfmpegError] {
+  let limit = match timeout_ms {
+    Some(ms) => ms.max(0L)
+    None => -1L
+  }
+  let out = cells([0L, 0L])
+  let n = unsafe { pion_ffmpeg_outlet_next(self.handle, limit, out, ptr_offset(out, 8L)) }
+  let data = unsafe { ptr_read_ptr(out, 0L) }
+  let kind = unsafe { ptr_read_i32(out, 8L) }
+  unsafe { ptr_free(out) }
+  if n == 0L {
+    return Ok(Taken::End)
+  }
+  if n == OUTLET_EMPTY.to_int64() {
+    return Ok(Taken::Nothing)
+  }
+  if n < 0L {
+    return Err(error_from_status(n.to_int()))
+  }
+  let bytes = unsafe { bytes_from_ptr(data, n.to_int()) }
+  unsafe { pion_ffmpeg_free(data) }
+  let kind = if kind == 1 { PieceKind::Header } else if kind == 2 { PieceKind::Start } else { PieceKind::More }
+  Ok(Taken::Piece(OutletPiece::{ data: bytes, kind }))
+}
+
+pub fn Outlet::waiting(self : Outlet) -> Result[OutletWaiting, FfmpegError] {
+  let out = cells([0L, 0L])
+  let rc = unsafe { pion_ffmpeg_outlet_waiting(self.handle, out) }
+  let got = OutletWaiting::{ pieces: unsafe { ptr_read_i64(out, 0L) }, bytes: unsafe { ptr_read_i64(out, 8L) } }
+  unsafe { ptr_free(out) }
+  status_unit(rc)?
+  Ok(got)
+}
+
+/// Ends every wait on it, on any thread, and forgets what nobody took. A writer that has more after this fails with
+/// `OUTLET_CLOSED`.
+pub fn Outlet::close(self : Outlet) -> Result[Unit, FfmpegError] {
+  status_unit(unsafe { pion_ffmpeg_outlet_close(self.handle) })
+}
+
+/// `open` into an outlet, which takes one writer ever. `WriterConfig.format` has to be "mpegts", "flv", "mp4", "mov",
+/// "matroska" or "webm" (`BadArg` otherwise). MP4 and MOV come in fragments, as pages play them: a new one begins at each
+/// keyframe, or each second where there are no pictures, so a piece comes only as often as that; `movflags`,
+/// `frag_duration` and `frag_size` among the options cut elsewhere. Refused is what goes back in the file: `index_first`,
+/// `global_sidx`, `hybrid_fragmented`, `add_keyframe_index`, `cues_to_front`, `reserve_index_space`.
+///
+/// `finish` tells that everything is in the outlet, not that it was taken. `close` before `finish` ends the outlet with
+/// `OUTLET_BROKEN`, so that nobody takes half a film for a whole one.
+pub fn Writer::open_outlet(outlet : Outlet, config : WriterConfig) -> Result[Writer, FfmpegError] {
+  let opened = start_writer(None, config, false, None, Some(outlet))
+  if opened.is_err() {
+    // What is refused before the bridge is asked would leave whoever takes waiting for ever. This is refused too, for want
+    // of a configuration, and ends the outlet as every refusal does, unless it is another writer's.
+    let _ = unsafe { pion_ffmpeg_writer_open_outlet(
+      outlet.handle,
+      ptr_null(),
+      0L,
+      ptr_null(),
+      ptr_null(),
+      0L,
+      ptr_null(),
+      ptr_null(),
+      0L,
+    ) }
+  }
+  opened
+}
+
+/// As much waited as may, and nobody took any for the outlet's `timeout_ms`.
+pub let OUTLET_FULL : Int = -10091
+/// To the writer, and to a `next` that was waiting: `Outlet::close` was called.
+pub let OUTLET_CLOSED : Int = -10092
+/// To whoever takes: the writer failed, or was closed before `finish`. There is no more.
+pub let OUTLET_BROKEN : Int = -10093
+let OUTLET_EMPTY : Int = -10094

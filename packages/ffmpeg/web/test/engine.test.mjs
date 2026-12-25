@@ -3405,29 +3405,47 @@ test('joined files have the same changed colours in a still, while they play and
     `color=c=0x${Buffer.from(rgb).toString('hex')}:s=${size}:r=25:d=1,format=gbrp,scale=out_color_matrix=${matrix}:out_range=tv:flags=accurate_rnd+full_chroma_int,format=${format}${codec === 'ffv1' ? `,setparams=color_primaries=${primaries}:color_trc=bt709` : ''}`,
     '-c:v', codec, ...(codec === 'mpeg4' ? ['-q:v', '2'] : []), ...args, join(dir, name));
   const named = (matrix) => ['-colorspace', matrix, '-color_range', 'tv'];
-  // Of BT.2020's primaries, and what BT.709's have to be for the same colour.
-  const wide = [170, 150, 130];
-  const light = wide.map((x) => (x / 255) ** 2.4);
-  const narrow = [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]].map((row) => Math.round(255 * row.reduce((sum, x, i) => sum + x * light[i], 0) ** (1 / 2.4)));
+  // Of the primaries of BT.2020, of P3 (many a phone's film that is not HDR) and of PAL.
+  const others = {
+    wide: { rgb: [165, 159, 122], to709: [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]] },
+    p3: { rgb: [184, 128, 93], to709: [[1.2249, -0.2249, 0], [-0.0421, 1.0421, 0], [-0.0196, -0.0786, 1.0983]] },
+    pal: { rgb: [98, 162, 63], to709: [[1.044, -0.044, 0], [0, 1, 0], [0, 0.0118, 0.9882]] },
+  };
+  const light = (x) => (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
+  // What BT.709's have to be for the colour that `name` really has: 8 bits are up to 1.5 off, and new primaries make that more.
+  const inside = async (name, { to709 }, [r, b]) => {
+    const { stdout } = await ffmpeg('-i', join(dir, name), '-frames:v', '1', '-vf', 'crop=2:2:320:180', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-');
+    const [y, u, v] = [(stdout[0] - 16) / 219, (stdout[4] - 128) / 224, (stdout[5] - 128) / 224];
+    const [red, blue] = [y + 2 * (1 - r) * v, y + 2 * (1 - b) * u];
+    const rgb = [red, (y - r * red - b * blue) / (1 - r - b), blue].map(light);
+    return to709.map((row) => 255 * (1.055 * row.reduce((sum, x, i) => sum + x * rgb[i], 0) ** (1 / 2.4) - 0.055));
+  };
   await Promise.all([
     flat('tint-601.mkv', '640x360', 'smpte170m', 'yuv420p', 'ffv1', named('smpte170m')),
     flat('tint-709.mkv', '1280x720', 'bt709', 'yuv420p', 'ffv1', named('bt709')),
     flat('tint-unnamed.mp4', '640x360', 'smpte170m', 'yuv420p', 'mpeg4'),
     flat('tint-deep.mkv', '640x360', 'smpte170m', 'yuv422p10le', 'ffv1', named('smpte170m')),
     flat('tint-2020.mkv', '640x360', 'bt2020', 'yuv420p10le', 'ffv1', named('bt2020nc')),
-    flat('tint-wide.mkv', '640x360', 'bt2020', 'yuv420p', 'ffv1', named('bt2020nc'), wide, 'bt2020'),
+    flat('tint-wide.mkv', '640x360', 'bt2020', 'yuv420p', 'ffv1', named('bt2020nc'), others.wide.rgb, 'bt2020'),
+    flat('tint-p3.mkv', '640x360', 'bt709', 'yuv420p', 'ffv1', named('bt709'), others.p3.rgb, 'smpte432'),
+    flat('tint-pal.mkv', '640x360', 'smpte170m', 'yuv420p', 'ffv1', named('bt470bg'), others.pal.rgb, 'bt470bg'),
     flat('tint-240.mkv', '640x360', 'smpte240m', 'yuv420p', 'ffv1', named('smpte240m')),
     ffmpeg('-f', 'lavfi', '-i', `color=c=0x${Buffer.from(colour).toString('hex')}:s=640x360:r=25:d=1`, '-c:v', 'ffv1', '-pix_fmt', 'gbrp', join(dir, 'tint-rgb.mkv')),
   ]);
   await exported('tint-601.mkv', 'tint-601.mp4', {});
   await exported('tint-709.mkv', 'tint-709.mp4', {});
+  const own = {
+    'tint-wide.mkv': await inside('tint-wide.mkv', others.wide, [0.2627, 0.0593]),
+    'tint-p3.mkv': await inside('tint-p3.mkv', others.p3, [0.2126, 0.0722]),
+    'tint-pal.mkv': await inside('tint-pal.mkv', others.pal, [0.299, 0.114]),
+  };
   await ffmpeg('-display_rotation', '90', '-i', join(dir, 'tint-601.mp4'), '-c', 'copy', join(dir, 'tint-turned.mp4'));
   const looks = [{}, { look: 'mono' }, { look: 'film' }, { saturation: 0.47, brightness: 0.325 }];
   const forBrowser = ['tint-601.mp4', 'tint-turned.mp4', 'tint-709.mp4'];
   const cases = [
     [{ draw: 'card' }, forBrowser, 360], [{ draw: 'ffmpeg' }, forBrowser, 360],
     // By height, since FFmpeg's own encoder names BT.601 below 720 lines, and BT.709 from there on.
-    ...[360, 720].map((height) => [{ decode: 'ffmpeg', encode: 'ffmpeg' }, ['tint-601.mkv', 'tint-turned.mp4', 'tint-unnamed.mp4', 'tint-deep.mkv', 'tint-2020.mkv', 'tint-wide.mkv', 'tint-240.mkv', 'tint-rgb.mkv', 'tint-709.mkv'], height]),
+    ...[360, 720].map((height) => [{ decode: 'ffmpeg', encode: 'ffmpeg' }, ['tint-601.mkv', 'tint-turned.mp4', 'tint-unnamed.mp4', 'tint-deep.mkv', 'tint-2020.mkv', 'tint-wide.mkv', 'tint-p3.mkv', 'tint-pal.mkv', 'tint-240.mkv', 'tint-rgb.mkv', 'tint-709.mkv'], height]),
   ];
   for (const [n, [prefer, names, height]] of cases.entries()) {
     const width = (height / 9) * 16;
@@ -3470,11 +3488,10 @@ test('joined files have the same changed colours in a still, while they play and
     const wrong = parts.flatMap((part, i) => {
       const name = names[part.file - 1];
       const all = { exported: [...stdout.subarray((i * 5 + 2) * 12, (i * 5 + 2) * 12 + 3)], still: stills[i], played: played[i] };
-      if (i % looks.length === 0) all.file = name === 'tint-wide.mkv' ? narrow : colour;
+      if (i % looks.length === 0) all.file = own[name] ?? colour;
       const near = (a, b, most) => a !== null && b !== null && a.every((x, c) => Math.abs(x - b[c]) <= most);
-      // The browser itself makes RGB of what plays where FFmpeg made it, less exactly. swscale changes primaries by a table,
-      // which is up to two off, and the encoder adds its own.
-      return near(all.exported, all.still, 3) && near(all.exported, all.played, 6) && near(all.exported, all.file ?? all.exported, name === 'tint-wide.mkv' ? 4 : 3) ? [] : [`${name} ${JSON.stringify(looks[i % looks.length])}: ${JSON.stringify(all)}`];
+      // The browser itself makes RGB of what plays where FFmpeg made it, less exactly.
+      return near(all.exported, all.still, 3) && near(all.exported, all.played, 6) && near(all.exported, all.file ?? all.exported, 3) ? [] : [`${name} ${JSON.stringify(looks[i % looks.length])}: ${JSON.stringify(all)}`];
     });
     assert.deepEqual(wrong, [], `${JSON.stringify(prefer)}, ${height} lines`);
   }

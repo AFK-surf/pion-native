@@ -314,7 +314,7 @@ function partVideoFilters(stream, edit, part, size, scaler) {
 }
 
 // Joined pictures all become BT.709; the bridge changes the matrix (see colour_video). FFmpeg's numbers of the primaries
-// that differ enough for a filter: those of BT.601's America count as BT.709's, as in browsers.
+// that are changed for that: those of BT.601's America (6) count as BT.709's, as in browsers.
 export const OTHER_PRIMARIES = [5, 9, 11, 12];
 
 /**

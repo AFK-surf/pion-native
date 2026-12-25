@@ -249,6 +249,9 @@ const LATER_US = 600;
 /** The frames before `us` in the edited video, of which a picture there is the next one: the `fps` filter rounds. */
 export const framesUntil = ({ fpsNum, fpsDen }, us) => Math.round(((us + LATER_US) * fpsNum) / (1e6 * fpsDen));
 
+/** How many frames something lasts, to the nearest; whole microseconds, so that a half is one however it was reckoned. */
+const framesIn = ({ fpsNum, fpsDen }, us) => Math.round((Math.round(us) * fpsNum) / (1e6 * fpsDen));
+
 /**
  * The frame of an export that is on screen `atUs`: its `number`, the `part` it is from and which moment of the
  * file, `us`, is on screen in it. It is the last picture that the `fps` filter rounds to that frame.
@@ -416,15 +419,16 @@ export function videoFilters(edit, size, { still = null, fromNumber = 0 } = {}) 
   const f = [still === null ? `setpts=PTS+${LATER_US},fps=fps=${fpsNum}/${fpsDen}:start_time=0` : `setpts=PTS+${n(frameStartUs(size, still) / 1e6)}/TB`];
   if (fromNumber > 0) f.push(`setpts=PTS+${fromNumber}`);
   const seconds = (number) => n(((number - 0.5) * fpsDen) / fpsNum);
-  // The clock of an export goes in frames, and `fade` takes its times by that. A still has a finer one.
-  const onFrame = still === null ? undefined : (s) => (Math.round((Number(n(s)) * fpsNum) / fpsDen) * fpsDen) / fpsNum;
+  // A fade begins with the frame that a part would begin with there, so that a cut and its fade are on the same one, and
+  // lasts whole frames, whatever the clock: that of an export goes in frames, that of a still is finer.
+  const onFrame = [(s) => framesUntil(size, s * 1e6), (s) => framesIn(size, s * 1e6)].map((of) => (s) => (of(s) * fpsDen) / fpsNum);
   eachPart(edit, (part, fromUs, untilUs) => {
     const [first, end] = [framesUntil(size, fromUs), framesUntil(size, untilUs)];
     if (first === end) return;
     const only = `:enable=gte(t\\,${seconds(first)})*lt(t\\,${seconds(end)})`;
-    f.push(...fades('fade', part, fromUs / 1e6, untilUs / 1e6, onFrame).map((fade) => fade + only));
+    f.push(...fades('fade', part, fromUs / 1e6, untilUs / 1e6, ...onFrame).map((fade) => fade + only));
   });
-  f.push(...fades('fade', edit, 0, lengthUs(edit) / 1e6, onFrame));
+  f.push(...fades('fade', edit, 0, lengthUs(edit) / 1e6, ...onFrame));
   return f.join(',');
 }
 
@@ -434,9 +438,8 @@ export function videoFilters(edit, size, { still = null, fromNumber = 0 } = {}) 
  */
 export function fadedTo(edit, size, number) {
   if (!fading(edit)) return 1;
-  const frames = (us) => Math.round((Number(n(us / 1e6)) * size.fpsNum) / size.fpsDen);
   const factor = (into, startUs, lengthUs) => {
-    const [from, length] = [frames(startUs), frames(lengthUs)];
+    const [from, length] = [framesUntil(size, startUs), framesIn(size, lengthUs)];
     const on = length > 0 ? Math.floor(((number - from) * 65535) / length) : number > from ? 65535 : 0;
     const clipped = Math.min(65535, Math.max(0, on));
     return (into ? clipped : 65535 - clipped) / 65535;
@@ -594,12 +597,12 @@ export function jobParts(stream, edit, size, { fromUs = 0, scaler, input = () =>
 }
 
 /** `name` filters for the fades of an edit or a part that lies between these seconds, whose own ones go through `on`. */
-function fades(name, { fadeInUs, fadeOutUs }, from, until, on = (s) => s) {
+function fades(name, { fadeInUs, fadeOutUs }, from, until, at = (s) => s, long = at) {
   const f = [];
   const longest = until - from;
   const [into, out] = [Math.min(fadeInUs / 1e6, longest), Math.min(fadeOutUs / 1e6, longest)];
-  if (into > 0) f.push(`${name}=t=in:st=${n(on(from))}:d=${n(on(into) || 1e-6)}`);
-  if (out > 0) f.push(`${name}=t=out:st=${n(on(until - out))}:d=${n(on(out) || 1e-6)}`);
+  if (into > 0) f.push(`${name}=t=in:st=${n(at(from))}:d=${n(long(into) || 1e-6)}`);
+  if (out > 0) f.push(`${name}=t=out:st=${n(at(until - out))}:d=${n(long(out) || 1e-6)}`);
   return f;
 }
 

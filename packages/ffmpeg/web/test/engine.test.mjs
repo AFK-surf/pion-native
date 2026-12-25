@@ -3669,6 +3669,32 @@ test('the graphics card changes the primaries of joined files as FFmpeg does', a
   }
 });
 
+test('joined files go by the primaries that the file names, also where the stream in it names others', async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'color=c=0xc83c28:s=1280x720:r=25:d=1', '-c:v', 'ffv1', '-pix_fmt', 'gbrp', join(dir, 'named.mkv'));
+  await exported('named.mkv', 'named.mp4', {});
+  const seen = {};
+  for (const [name, stream, file] of [['stream-p3', 12, 1], ['file-p3', 1, 12]]) {
+    await ffmpeg('-i', join(dir, 'named.mp4'), '-c', 'copy', '-bsf:v', `h264_metadata=colour_primaries=${stream}:transfer_characteristics=1:matrix_coefficients=1`, join(dir, `${name}.mp4`));
+    const data = await readFile(join(dir, `${name}.mp4`));
+    const at = data.indexOf('colrnclx') + 8;
+    assert.ok(at > 8, 'the file names its colours');
+    data.writeUInt16BE(file, at);
+    await writeFile(join(dir, `${name}.mp4`), data);
+    for (const by of ['browser', 'ffmpeg']) {
+      const edit = { canvas: { width: 1280, height: 720, fps: 25 }, parts: [{ file: 1, startUs: 0, endUs: 0.4 * S }] };
+      const r = await exportedReel([`${name}.mp4`], `${name}-${by}.mp4`, edit, { by, times: [0.2 * S] });
+      assert.equal(r.decodedBy, by);
+      const { stdout } = await ffmpeg('-i', r.path, '-frames:v', '1', '-vf', 'crop=2:2:640:360,scale=out_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24', '-f', 'rawvideo', '-');
+      const middle = (360 * 1280 + 640) * 4;
+      seen[`${name}, export by ${by}`] = [...stdout.subarray(0, 3)];
+      seen[`${name}, still by ${by}`] = [...r.shown[0].subarray(middle, middle + 3)];
+    }
+  }
+  // The red of P3 is a stronger one than that of BT.709: worked out from both primaries, with light as sRGB has it.
+  const wanted = { 'stream-p3': [200, 60, 40], 'file-p3': [217, 42, 23] };
+  for (const [what, rgb] of Object.entries(seen)) assert.ok(rgb.every((v, i) => Math.abs(v - wanted[what.split(',')[0]][i]) <= 5), JSON.stringify(seen));
+});
+
 test('strong colours side by side stay apart when the primaries change', async () => {
   // Three rows of fields, in each of which only V, U or the light goes on from one to the next.
   const at = 'floor(X/16)';

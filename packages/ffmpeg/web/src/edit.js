@@ -413,6 +413,18 @@ export function placeOf(stream, edit, part, size, { width, height }) {
   return { ax, bx, cx, ay, by, cy };
 }
 
+/**
+ * The fades of the picture, of an edit or a part that lies between these times: `[{ into, first, frames }]`. A cut and its
+ * fade are on the same frame, at either end, and one of less than half a frame is none.
+ */
+function pictureFades(size, { fadeInUs, fadeOutUs }, fromUs, untilUs) {
+  const [into, out] = [fadeInUs, fadeOutUs].map((us) => framesIn(size, Math.min(us, untilUs - fromUs)));
+  return [
+    { into: true, first: framesUntil(size, fromUs), frames: into },
+    { into: false, first: framesUntil(size, untilUs) - out, frames: out },
+  ].filter(({ frames }) => frames > 0);
+}
+
 /** Whether anything fades in `edit`. */
 export const fading = (edit) => [edit, ...edit.parts].some(({ fadeInUs, fadeOutUs }) => fadeInUs > 0 || fadeOutUs > 0);
 
@@ -425,16 +437,16 @@ export function videoFilters(edit, size, { still = null, fromNumber = 0 } = {}) 
   const f = [still === null ? `setpts=PTS+${LATER_US},fps=fps=${fpsNum}/${fpsDen}:start_time=0` : `setpts=PTS+${n(frameStartUs(size, still) / 1e6)}/TB`];
   if (fromNumber > 0) f.push(`setpts=PTS+${fromNumber}`);
   const seconds = (number) => n(((number - 0.5) * fpsDen) / fpsNum);
-  // A fade begins with the frame that a part would begin with there, so that a cut and its fade are on the same one, and
-  // lasts whole frames, whatever the clock: that of an export goes in frames, that of a still is finer.
-  const onFrame = [(s) => framesUntil(size, s * 1e6), (s) => framesIn(size, s * 1e6)].map((of) => (s) => (of(s) * fpsDen) / fpsNum);
+  // In whole frames, whatever the clock: that of an export goes in frames, that of a still is finer.
+  const fadesOf = (what, fromUs, untilUs) => pictureFades(size, what, fromUs, untilUs)
+    .map(({ into, first, frames }) => `fade=t=${into ? 'in' : 'out'}:st=${n((first * fpsDen) / fpsNum)}:d=${n((frames * fpsDen) / fpsNum)}`);
   eachPart(edit, (part, fromUs, untilUs) => {
     const [first, end] = [framesUntil(size, fromUs), framesUntil(size, untilUs)];
     if (first === end) return;
     const only = `:enable=gte(t\\,${seconds(first)})*lt(t\\,${seconds(end)})`;
-    f.push(...fades('fade', part, fromUs / 1e6, untilUs / 1e6, ...onFrame).map((fade) => fade + only));
+    f.push(...fadesOf(part, fromUs, untilUs).map((fade) => fade + only));
   });
-  f.push(...fades('fade', edit, 0, lengthUs(edit) / 1e6, ...onFrame));
+  f.push(...fadesOf(edit, 0, lengthUs(edit)));
   return f.join(',');
 }
 
@@ -444,16 +456,10 @@ export function videoFilters(edit, size, { still = null, fromNumber = 0 } = {}) 
  */
 export function fadedTo(edit, size, number) {
   if (!fading(edit)) return 1;
-  const factor = (into, startUs, lengthUs) => {
-    const [from, length] = [framesUntil(size, startUs), framesIn(size, lengthUs)];
-    const on = length > 0 ? Math.floor(((number - from) * 65535) / length) : number > from ? 65535 : 0;
-    const clipped = Math.min(65535, Math.max(0, on));
-    return (into ? clipped : 65535 - clipped) / 65535;
-  };
-  const both = ({ fadeInUs, fadeOutUs }, fromUs, untilUs) => {
-    const [into, out] = [fadeInUs, fadeOutUs].map((us) => Math.min(us, untilUs - fromUs));
-    return (into > 0 ? factor(true, fromUs, into) : 1) * (out > 0 ? factor(false, untilUs - out, out) : 1);
-  };
+  const both = (what, fromUs, untilUs) => pictureFades(size, what, fromUs, untilUs).reduce((light, { into, first, frames }) => {
+    const on = Math.min(65535, Math.max(0, Math.floor(((number - first) * 65535) / frames)));
+    return (light * (into ? on : 65535 - on)) / 65535;
+  }, 1);
   let light = both(edit, 0, lengthUs(edit));
   eachPart(edit, (part, fromUs, untilUs) => {
     if (number >= framesUntil(size, fromUs) && number < framesUntil(size, untilUs)) light *= both(part, fromUs, untilUs);
@@ -469,7 +475,7 @@ export function audioFilters(edit, fromUs = 0) {
   const f = ['aresample=async=1:first_pts=0'];
   if (fromUs > 0) f.push(`asetpts=PTS+${n(fromUs / 1e6)}/TB`);
   if (edit.volume !== 1 && !ownVolumes(edit)) f.push(`volume=${n(edit.volume)}`);
-  f.push(...fades('afade', edit, 0, lengthUs(edit) / 1e6));
+  f.push(...soundFades(edit, 0, lengthUs(edit) / 1e6));
   return f.join(',');
 }
 
@@ -506,7 +512,7 @@ export const soundEndUs = ({ startUs, endUs, atUs }, edit) => Math.min(lengthUs(
 export function soundFilters(sound, edit, fromUs) {
   const f = ['aresample=async=1:first_pts=0', `asetpts=PTS+${n(fromUs / 1e6)}/TB`];
   if (sound.volume !== 1) f.push(`volume=${n(sound.volume)}`);
-  f.push(...fades('afade', sound, sound.atUs / 1e6, soundEndUs(sound, edit) / 1e6), ...fades('afade', edit, 0, lengthUs(edit) / 1e6));
+  f.push(...soundFades(sound, sound.atUs / 1e6, soundEndUs(sound, edit) / 1e6), ...soundFades(edit, 0, lengthUs(edit) / 1e6));
   return f.join(',');
 }
 
@@ -569,7 +575,7 @@ function partAudioFilters(edit) {
   return parts.map((part, i) => {
     const length = partLengthUs(part) / 1e6;
     const ramp = Math.min(RAMP_US / 1e6, length / 2);
-    const f = fades('afade', part, 0, length);
+    const f = soundFades(part, 0, length);
     const [into, out] = [meeting[i] ?? null, meeting[i + 1] ?? null];
     if (into !== null && into < part.volume && part.fadeInUs === 0) f.push(`afade=t=in:d=${n(ramp)}:silence=${n(into / part.volume)}`);
     if (out !== null && out < part.volume && part.fadeOutUs === 0) f.push(`afade=t=out:st=${n(length - ramp)}:d=${n(ramp)}:silence=${n(out / part.volume)}`);
@@ -602,13 +608,13 @@ export function jobParts(stream, edit, size, { fromUs = 0, scaler, input = () =>
   });
 }
 
-/** `name` filters for the fades of an edit or a part that lies between these seconds, whose own ones go through `on`. */
-function fades(name, { fadeInUs, fadeOutUs }, from, until, at = (s) => s, long = at) {
+/** The filters for the fades of the sound of an edit or a part that lies between these seconds. */
+function soundFades({ fadeInUs, fadeOutUs }, from, until) {
   const f = [];
   const longest = until - from;
   const [into, out] = [Math.min(fadeInUs / 1e6, longest), Math.min(fadeOutUs / 1e6, longest)];
-  if (into > 0) f.push(`${name}=t=in:st=${n(at(from))}:d=${n(long(into) || 1e-6)}`);
-  if (out > 0) f.push(`${name}=t=out:st=${n(at(until - out))}:d=${n(long(out) || 1e-6)}`);
+  if (into > 0) f.push(`afade=t=in:st=${n(from)}:d=${n(into)}`);
+  if (out > 0) f.push(`afade=t=out:st=${n(until - out)}:d=${n(out)}`);
   return f;
 }
 

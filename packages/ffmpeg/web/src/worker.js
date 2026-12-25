@@ -95,8 +95,11 @@ async function missingOf(reader, blob, info, isLengthSaid) {
   const isShort = await isCutShort(blob, info.format);
   if (fromUs < Infinity) return fromUs < info.durationUs ? { fromUs, lengthUs: isShort ? null : info.durationUs } : null;
   if (!isShort) return null;
-  // Between two fragments, or in the head of one: up to there all is whole.
-  if (info.format.includes('mp4')) return { fromUs: Math.min(least('indexedUntilUs'), info.durationUs), lengthUs: null };
+  // Between two fragments, or in the head of one: up to there all is whole. Nothing is there in the head of the first.
+  if (info.format.includes('mp4')) {
+    const untilUs = least('indexedUntilUs');
+    return { fromUs: untilUs < Infinity ? Math.min(untilUs, info.durationUs) : 0, lengthUs: null };
+  }
   return isLengthSaid ? { fromUs: null, lengthUs: info.durationUs } : { fromUs: info.durationUs, lengthUs: null };
 }
 

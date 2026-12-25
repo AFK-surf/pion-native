@@ -1618,6 +1618,9 @@ test('a film in fragments that breaks off between two of them is told by the lis
     const off = difference(await still(made.path, last), await still(film.path, last), 3);
     assert.ok(off < 4, `${size}: the last picture is off by ${off}`);
   }
+  // In the head of the first one, with no picture and no sound yet.
+  const r = await tried(await cutTo('listed.mp4', (fragments[0] + 60) / all.length), 'browser');
+  assert.equal(r.opening, 'incomplete', JSON.stringify(r));
 });
 
 test('a film of thousands of fragments opens as fast as without the look at its end', async () => {
